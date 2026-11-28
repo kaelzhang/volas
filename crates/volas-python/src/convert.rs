@@ -919,8 +919,8 @@ pub(crate) fn head_tail_window(n: isize, len: usize, is_head: bool) -> (usize, u
         let end = if n >= 0 { n.min(l) } else { (l + n).max(0) };
         (0, end as usize)
     } else {
-        let start = if n >= 0 { (l - n).max(0) } else { (-n).min(l) };
-        (start as usize, len)
+        let start = if n >= 0 { len.saturating_sub(n.unsigned_abs()) } else { n.unsigned_abs().min(len) };
+        (start, len)
     }
 }
 

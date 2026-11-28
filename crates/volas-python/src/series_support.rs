@@ -261,7 +261,7 @@ pub(crate) fn bool_mask_key<'a, 'py>(
             _ => None,
         });
     }
-    if let Ok(arr) = key.extract::<PyReadonlyArray1<bool>>() {
+    if let Some(arr) = crate::coerce::numpy_input::<bool>(key)? {
         // MaskedArray is an ndarray subclass: read validity before taking its buffer.
         if let Some(col) = crate::coerce::masked_array_column(key)? {
             return Ok(Some(BoolMask::Owned(bool_mask_vec(&col)?)));

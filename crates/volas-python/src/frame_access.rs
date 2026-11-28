@@ -240,22 +240,22 @@ impl PyDataFrame {
                 // `df.append(df)` needs an owned snapshot before taking `self` mutably.
                 let rows = df.read()?.into_owned();
                 drop(df);
-                slf.borrow_mut().append_rows(&rows)?;
+                slf.try_borrow_mut()?.append_rows(&rows)?;
                 return Ok(slf);
             }
             // Normal live path: append a distinct frame without cloning it.
             let rows = df.read()?;
-            slf.borrow_mut().append_rows(&rows)?;
+            slf.try_borrow_mut()?.append_rows(&rows)?;
             return Ok(slf);
         }
         if let Ok(row) = other.extract::<PyRef<PyRow>>() {
-            slf.borrow_mut().append_rows(&row.inner)?;
+            slf.try_borrow_mut()?.append_rows(&row.inner)?;
             return Ok(slf);
         }
         // A scalar bar dict — the timestamp under the index-name key. Built straight into a
         // one-row frame (no intermediate Python DataFrame), then folded / appended.
         if let Ok(dict) = other.downcast::<pyo3::types::PyDict>() {
-            let mut me = slf.borrow_mut();
+            let mut me = slf.try_borrow_mut()?;
             let bar = me.bar_from_dict(dict)?;
             me.append_rows(&bar)?;
             return Ok(slf);

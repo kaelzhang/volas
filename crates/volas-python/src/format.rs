@@ -75,6 +75,11 @@ pub(crate) fn index_label_csv(index: &Index, i: usize) -> String {
     }
 }
 
+/// The most digits after the decimal point a `float_format` may ask for: the count the
+/// smallest float64 (2^-1074) needs to be written exactly, so no value has a digit past
+/// it. A longer field is zero padding only — and one row of it has no bound.
+pub(crate) const MAX_FLOAT_PRECISION: usize = 1074;
+
 /// Parse a printf-style float format `%[.prec](f|e|g)` (the common pandas
 /// `float_format` forms) into `(precision, kind)`; `None` if unrecognized.
 pub(crate) fn parse_float_format(fmt: &str) -> Option<(Option<usize>, char)> {
@@ -84,7 +89,7 @@ pub(crate) fn parse_float_format(fmt: &str) -> Option<(Option<usize>, char)> {
         return None;
     }
     let prec = match body.strip_prefix('.') {
-        Some(rest) => Some(rest[..rest.len() - 1].parse().ok()?),
+        Some(rest) => Some(rest[..rest.len() - 1].parse().ok().filter(|p| *p <= MAX_FLOAT_PRECISION)?),
         None if body.len() == 1 => None,
         None => return None,
     };

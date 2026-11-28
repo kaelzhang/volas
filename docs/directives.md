@@ -210,6 +210,15 @@ except DirectiveSyntaxError as e:
     ...                          # message carries the line / column of the error
 ```
 
+A period is any integer its argument admits, but a directive must be one a frame can
+meet: its lookback — the rows before its first value, summed down its `@` operands —
+may not exceed the rows a float64 column can hold (2⁶⁰ − 1 on a 64-bit build). A longer
+one raises `DirectiveValueError` when the directive is bound (`df[...]`, `exec`,
+`directive_lookback`, a `max_lookback` declaration); it never wraps into a short
+warm-up. Below that bound a period longer than the frame is the ordinary case: every
+row is missing until the frame has the rows, and what the frame carries for the
+column is sized by the rows it holds, not by the period.
+
 A directive may nest at most 128 levels (each parenthesised group, `@(...)` series
 group, unary operator and binary operator adds one) and hold at most 4096 nodes.
 Real directives stay far below both; anything beyond them raises

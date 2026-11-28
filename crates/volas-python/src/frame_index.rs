@@ -430,12 +430,13 @@ pub(crate) fn loc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<A
         } else {
             pos_of(&start.extract::<String>()?)?
         };
-        let hi = if stop.is_none() {
-            df.width().saturating_sub(1)
+        // exclusive end: an open stop takes every column (none of a frame without any)
+        let end = if stop.is_none() {
+            df.width()
         } else {
-            pos_of(&stop.extract::<String>()?)?
+            pos_of(&stop.extract::<String>()?)? + 1
         };
-        return Ok(AxisSel::Many((lo..=hi).collect()));
+        return Ok(AxisSel::Many((lo..end).collect()));
     }
     Err(PyTypeError::new_err(
         "loc column selector must be a name, name list, or name slice",
@@ -522,7 +523,7 @@ pub struct DataFrameILoc {
 #[pymethods]
 impl DataFrameILoc {
     fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let pf = self.parent.borrow(py);
+        let pf = self.parent.try_borrow(py)?;
         // Position the read against the logical M view (zero-cost borrow when
         // unbounded), so `iloc[i]` indexes the visible window, never the margin.
         let view = pf.read()?;
@@ -550,7 +551,7 @@ impl DataFrameILoc {
         key: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let mut pf = self.parent.borrow_mut(py);
+        let mut pf = self.parent.try_borrow_mut(py)?;
         let (rows, col) = split_row_col(key, "iloc")?;
         // Positions of the visible rows; the write path maps them onto the frame.
         let columns = match as_bool_mask(&col, pf.inner.width(), || Index::new(None, volas_core::IndexKind::Str(pf.inner.names().to_vec())).map(std::borrow::Cow::Owned).map_err(pyerr))? {
@@ -697,7 +698,7 @@ pub struct DataFrameLoc {
 #[pymethods]
 impl DataFrameLoc {
     fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let pf = self.parent.borrow(py);
+        let pf = self.parent.try_borrow(py)?;
         // Resolve labels against the logical M view (zero-cost borrow when
         // unbounded), so a margin label is never addressable through `loc`.
         let view = pf.read()?;
@@ -726,7 +727,7 @@ impl DataFrameLoc {
         key: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let mut pf = self.parent.borrow_mut(py);
+        let mut pf = self.parent.try_borrow_mut(py)?;
         let (rows, col) = split_row_col(key, "loc")?;
         let columns = match as_bool_mask(&col, pf.inner.width(), || Index::new(None, volas_core::IndexKind::Str(pf.inner.names().to_vec())).map(std::borrow::Cow::Owned).map_err(pyerr))? {
             Some(selected) => AxisSel::Many(selected),
@@ -750,7 +751,7 @@ pub struct DataFrameIat {
 #[pymethods]
 impl DataFrameIat {
     fn __getitem__(&self, py: Python<'_>, key: (isize, isize)) -> PyResult<Py<PyAny>> {
-        let pf = self.parent.borrow(py);
+        let pf = self.parent.try_borrow(py)?;
         let view = pf.read()?;
         let i = norm_idx(key.0, view.rows())?;
         let (col, at) = view.cells(norm_idx(key.1, view.width())?);
@@ -764,7 +765,7 @@ impl DataFrameIat {
         key: (isize, isize),
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let mut pf = self.parent.borrow_mut(py);
+        let mut pf = self.parent.try_borrow_mut(py)?;
         let i = norm_idx(key.0, pf.meta().range().1)?;
         let j = norm_idx(key.1, pf.inner.width())?;
         let target = pf.inner.columns()[j].dtype();
@@ -782,7 +783,7 @@ pub struct DataFrameAt {
 #[pymethods]
 impl DataFrameAt {
     fn __getitem__(&self, py: Python<'_>, key: (Py<PyAny>, String)) -> PyResult<Py<PyAny>> {
-        let pf = self.parent.borrow(py);
+        let pf = self.parent.try_borrow(py)?;
         let view = pf.read()?;
         let i = pf.meta().labels().locate(key.0.bind(py))?;
         let j = PyDataFrame::column_position(&view, &key.1)?;
@@ -798,7 +799,7 @@ impl DataFrameAt {
         key: (Py<PyAny>, String),
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let mut pf = self.parent.borrow_mut(py);
+        let mut pf = self.parent.try_borrow_mut(py)?;
         let i = pf.meta().labels().locate(key.0.bind(py))?;
         let j = PyDataFrame::column_position(&pf.inner, &key.1)?;
         let target = pf.inner.columns()[j].dtype();

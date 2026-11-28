@@ -228,7 +228,7 @@ impl PyDataFrame {
         // indicators that emit from a partial first difference) and doubles that as
         // margin. The decision is structural (`evaluates_on_a_window`, the rule a resume
         // reads its operands by), never inferred from the values. It carries no state.
-        let win = 2 * (lb + 1);
+        let win = volas_directive::lookback::warm_span(lb);
         if vr > win && volas_directive::lookback::evaluates_on_a_window(node) {
             let start = vr - win;
             // `slice_data` skips the per-cached-column ComputedMeta clone; the window is

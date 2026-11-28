@@ -867,3 +867,10 @@ Window computations treat NaN and ±inf as missing inputs. One intentional panda
 infinities; volas excludes them. pandas `sem()` inherits that raw-infinity
 count in its `std / sqrt(count)` denominator. Compare `count()` and `sem()`
 against pandas after replacing ±inf with NaN. Element-wise column arithmetic and comparisons keep IEEE behavior.
+
+## `float_format` precision stops where a float64 does
+
+`to_csv` / `to_string` take the printf forms `%[.N]f`, `%[.N]e` and `%[.N]g`. pandas
+passes any `N` to the formatter, so `'%.100000000f'` writes a hundred megabytes of zeros
+per cell. volas accepts `N` up to 1074 — the decimal places of the smallest float64, past
+which no value has a digit — and raises `ValueError` beyond it.

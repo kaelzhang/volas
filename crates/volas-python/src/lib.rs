@@ -147,7 +147,10 @@ pub(crate) use volas_directive::Replayer;
 fn parse_ff(float_format: Option<&str>) -> PyResult<Option<(Option<usize>, char)>> {
     match float_format {
         Some(f) => Ok(Some(parse_float_format(f).ok_or_else(|| {
-            PyValueError::new_err(format!("unsupported float_format \"{f}\""))
+            PyValueError::new_err(format!(
+                "unsupported float_format \"{f}\": expected %[.N]f, %[.N]e or %[.N]g with N <= {}",
+                format::MAX_FLOAT_PRECISION
+            ))
         })?)),
         None => Ok(None),
     }

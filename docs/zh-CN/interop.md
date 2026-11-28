@@ -104,7 +104,7 @@ pdf = df.to_pandas(dtype_backend='numpy_nullable')  # 无损 masked Int64 / bool
 - **header?** `bool = True` 是否写列名表头行。
 - **na_rep?** `str = ''` 缺失值写成的占位符。
 - **columns?** `list[str] | None = None` 要写出的列及其顺序；`None`（默认）写出**所有**列。
-- **float_format?** `str | None = None` printf 风格的浮点格式，例如 `'%.2f'`。
+- **float_format?** `str | None = None` printf 风格的浮点格式，例如 `'%.2f'`：`%[.N]f`、`%[.N]e` 或 `%[.N]g`。`N` 最大为 1074——最小的 float64 所需的小数位数，任何值在此之后都没有有效数字；更大的 `N` 会抛 `ValueError`。
 
 默认情况下，`to_csv` 会写出 **frame 持有的每一列——包括 directive（计算）列**。像 `ma:3` 这样的 directive 列一旦物化就是一个真实的列（计入 `df.columns`），因此会和原始 OHLCV 列一起被导出；它的预热期（warm-up）行渲染成空的 `na_rep`。想精确控制写哪些列，传 `columns=`——比如只导出原始列。和所有批量读取一样，`to_csv` 也要求 frame 处于刷新态：`append` 之后请先调用 `fulfill()`，否则在缓存列过期时会直接报错。
 

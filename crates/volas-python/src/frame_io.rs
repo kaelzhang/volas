@@ -2,7 +2,7 @@
 
 
 use volas_core::ColumnView;
-use numpy::{IntoPyArray, PyReadwriteArray2};
+use numpy::IntoPyArray;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyDict, PyList};
@@ -406,7 +406,9 @@ impl PyDataFrame {
     ///
     /// Args:
     ///     out (numpy.ndarray): the destination, shape ``(len(df), k)``, dtype
-    ///         ``float32`` or ``float64``.
+    ///         ``float32`` or ``float64``. It is written in place, so a read-only
+    ///         array, or one whose memory is not whole aligned elements, raises
+    ///         ``ValueError`` and is left untouched.
     ///     columns (list[str], optional): the columns to export, in order. Defaults
     ///         to every column (a string column raises — there is no float meaning).
     #[pyo3(signature = (out, columns = None))]
@@ -428,7 +430,7 @@ impl PyDataFrame {
         }
         let (h, w) = (df.height(), positions.len());
         // f32 first (the common NN dtype), then f64; anything else is rejected.
-        if let Ok(mut arr) = out.extract::<PyReadwriteArray2<f32>>() {
+        if let Some(mut arr) = crate::coerce::numpy_output::<f32>(out, "fill_into: `out`")? {
             let mut a = arr.as_array_mut();
             check_fill_shape(a.shape(), h, w)?;
             for (jj, &j) in positions.iter().enumerate() {
@@ -452,7 +454,7 @@ impl PyDataFrame {
             }
             return Ok(());
         }
-        if let Ok(mut arr) = out.extract::<PyReadwriteArray2<f64>>() {
+        if let Some(mut arr) = crate::coerce::numpy_output::<f64>(out, "fill_into: `out`")? {
             let mut a = arr.as_array_mut();
             check_fill_shape(a.shape(), h, w)?;
             for (jj, &j) in positions.iter().enumerate() {

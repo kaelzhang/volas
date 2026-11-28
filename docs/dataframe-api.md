@@ -251,7 +251,7 @@ Contract:
   existing values and never computes a missing directive.
 - **`out`** must be a `float32` **or** `float64` 2-D array whose shape is **exactly**
   `(len(df), k)`, where `k` is the number of exported columns (strides are respected, so a
-  non-contiguous or Fortran-order view works too). A wrong shape or dtype raises.
+  non-contiguous or Fortran-order view works too). A wrong shape or dtype raises; so does (`ValueError`, the array untouched) a read-only array or one whose memory is not whole aligned elements (a packed-record field, a buffer at an odd offset).
 - **`columns`** selects which columns to export, in order (default: every column). A
   **string column has no float meaning and is rejected** — list the numeric ones in
   `columns=` to exclude it.
@@ -735,7 +735,7 @@ file and returns `None`; with `path=None` it returns the CSV as a `str`.
 - **na_rep?** `str = ''` the token written for a missing value.
 - **columns?** `list[str] | None = None` the columns to write, in order; `None`
   (the default) writes **every** column.
-- **float_format?** `str | None = None` a printf-style float format, e.g. `'%.2f'`.
+- **float_format?** `str | None = None` a printf-style float format, e.g. `'%.2f'`: `%[.N]f`, `%[.N]e` or `%[.N]g`, `N` at most 1074 (the decimal places the smallest float64 has — no value has a digit past it; a larger `N` raises `ValueError`).
 
 By default `to_csv` writes **every column the frame holds — directive (computed)
 columns included**. A directive column like `ma:3` is a real column once

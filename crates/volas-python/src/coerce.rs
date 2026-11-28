@@ -1,7 +1,7 @@
 //! Coerce Python objects into volas columns / dtypes for construction.
 
 
-use numpy::{Element, PyReadonlyArray1};
+use numpy::{Element, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadwriteArray2, PyUntypedArrayMethods};
 use std::borrow::Cow;
 
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
@@ -20,6 +20,40 @@ pub(crate) fn numpy_values<'a, T: Element + Copy>(a: &'a PyReadonlyArray1<'_, T>
         Ok(values) => Cow::Borrowed(values),
         Err(_) => Cow::Owned(a.as_array().iter().copied().collect()),
     }
+}
+
+/// Whether Rust may see the array at `data` as `T` values: its first element is aligned
+/// and every stride is a whole number of elements. NumPy guarantees neither (a field of a
+/// packed record, a buffer read at an odd offset), and a Rust reference to anything else
+/// is undefined behaviour. The one rule every NumPy buffer crossing into Rust passes.
+fn element_layout<T>(data: *const T, strides: &[isize]) -> bool {
+    let size = std::mem::size_of::<T>() as isize;
+    (data as usize).is_multiple_of(std::mem::align_of::<T>()) && strides.iter().all(|s| s % size == 0)
+}
+
+/// A 1-D NumPy array of exactly `T` as a readable input (`None` for any other value). An
+/// array Rust cannot see as `T` values ([`element_layout`]) is read through NumPy's own
+/// copy of it, which is aligned and contiguous.
+pub(crate) fn numpy_input<'py, T: Element>(v: &Bound<'py, PyAny>) -> PyResult<Option<PyReadonlyArray1<'py, T>>> {
+    let Ok(array) = v.downcast::<PyArray1<T>>() else { return Ok(None) };
+    if element_layout(array.data(), array.strides()) {
+        return Ok(Some(array.try_readonly()?));
+    }
+    let copy = array.call_method0("copy")?;
+    Ok(Some(copy.downcast::<PyArray1<T>>()?.try_readonly()?))
+}
+
+/// A 2-D NumPy array of exactly `T` as a destination Rust writes in place (`None` for any
+/// other value). A read-only array, or one Rust cannot see as `T` values
+/// ([`element_layout`]), is refused: the caller asked for its own buffer to be filled.
+pub(crate) fn numpy_output<'py, T: Element>(out: &Bound<'py, PyAny>, what: &str) -> PyResult<Option<PyReadwriteArray2<'py, T>>> {
+    let Ok(array) = out.downcast::<PyArray2<T>>() else { return Ok(None) };
+    if !element_layout(array.data(), array.strides()) {
+        return Err(PyValueError::new_err(format!(
+            "{what} must be an aligned array whose strides are whole elements; pass a regular array"
+        )));
+    }
+    array.try_readwrite().map(Some).map_err(|_| PyValueError::new_err(format!("{what} must be writeable")))
 }
 
 /// The `(unit, count)` of a NumPy datetime64 (`kind == "M"`) / timedelta64
@@ -161,26 +195,27 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     // by NumPy's `astype('datetime64[ns]')`, which wraps out-of-range values silently.
     if let Some((unit, count)) = numpy_time_unit(v, "M")? {
         let view = v.call_method1("view", ("int64",))?;
-        let a = view.extract::<PyReadonlyArray1<i64>>()?;
+        let a = numpy_input::<i64>(&view)?
+            .ok_or_else(|| PyTypeError::new_err("column values must be a 1-D array"))?;
         let ns = datetime::datetime64_values_to_ns(&numpy_values(&a), &unit, count).map_err(pyerr)?;
         return Ok(Column::datetime(ns));
     }
     if let Some(col) = exact_array_kind(v)? {
         return Ok(col);
     }
-    if let Ok(a) = v.extract::<PyReadonlyArray1<f64>>() {
+    if let Some(a) = numpy_input::<f64>(v)? {
         return Ok(Column::f64(numpy_values(&a).into_owned()));
     }
-    if let Ok(a) = v.extract::<PyReadonlyArray1<f32>>() {
+    if let Some(a) = numpy_input::<f32>(v)? {
         return Ok(Column::f32(numpy_values(&a).into_owned()));
     }
-    if let Ok(a) = v.extract::<PyReadonlyArray1<i64>>() {
+    if let Some(a) = numpy_input::<i64>(v)? {
         return Ok(Column::i64(numpy_values(&a).into_owned()));
     }
-    if let Ok(a) = v.extract::<PyReadonlyArray1<i32>>() {
+    if let Some(a) = numpy_input::<i32>(v)? {
         return Ok(Column::i32(numpy_values(&a).into_owned()));
     }
-    if let Ok(a) = v.extract::<PyReadonlyArray1<bool>>() {
+    if let Some(a) = numpy_input::<bool>(v)? {
         return Ok(Column::bool(numpy_values(&a).into_owned()));
     }
     // A Python list infers its dtype like pandas/NumPy: all-bool -> bool, all-int
@@ -274,10 +309,16 @@ fn exact_array_kind(v: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
         "c" => Err(PyTypeError::new_err(
             "complex values have no volas dtype; take .real / .imag / abs() explicitly",
         )),
+        // Only a 1-D array's `tolist()` is a list of its values: a 0-D one returns its
+        // single element (itself, for an array holding itself) and a deeper one nests.
+        "O" if v.getattr("ndim")?.extract::<usize>()? != 1 => Err(PyTypeError::new_err(
+            "column values must be a 1-D numeric array, a list of numbers, or a list of strings",
+        )),
         "O" => pyany_to_column(&v.call_method0("tolist")?).map(Some),
         "u" if size < 8 => pyany_to_column(&v.call_method1("astype", ("int64",))?).map(Some),
         "u" => {
-            let a = v.extract::<PyReadonlyArray1<u64>>()?;
+            let a = numpy_input::<u64>(v)?
+                .ok_or_else(|| PyTypeError::new_err("column values must be a 1-D array"))?;
             let vals = numpy_values(&a)
                 .iter()
                 .map(|&x| i64::try_from(x).map_err(|_| int64_overflow()))
