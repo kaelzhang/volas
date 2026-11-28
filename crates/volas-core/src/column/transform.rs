@@ -162,10 +162,7 @@ impl Column {
         let nulls = || {
             Validity::from_valid_iter(
                 len,
-                (0..len).map(|i| {
-                    let s = i as isize - n;
-                    s >= 0 && (s as usize) < len && self.is_valid(s as usize)
-                }),
+                (0..len).map(|i| super::shift_source(i, n, len).is_some_and(|s| self.is_valid(s))),
             )
         };
         match self {
@@ -177,14 +174,8 @@ impl Column {
             Column { data: ColumnData::Datetime(v) } => Column::datetime(shift_fill(v, n, i64::MIN)),
             Column { data: ColumnData::Str(v, _) } => {
                 let shifted = (0..len)
-                    .map(|i| {
-                        let s = i as isize - n;
-                        if s >= 0 && (s as usize) < len {
-                            v.get(s as usize)
-                        } else {
-                            "" // placeholder, masked by the gap validity
-                        }
-                    })
+                    // a gap cell holds a placeholder, masked by the gap validity
+                    .map(|i| super::shift_source(i, n, len).map_or("", |s| v.get(s)))
                     .collect();
                 Column { data: ColumnData::Str(shifted, nulls()) }
             }

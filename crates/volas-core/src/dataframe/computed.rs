@@ -200,15 +200,15 @@ impl DataFrame {
         name: &str,
         step: impl FnOnce(&DataFrame, &[f64], usize, &mut [f64]) -> Option<f64>,
     ) -> Option<f64> {
-        self.step_cached_state(name, step, |_, _, _, _, value| value)
+        self.step_cached_state(name, step, |_, _, _, _, value| Ok(value)).and_then(Result::ok)
     }
 
     fn step_cached_state<R>(
         &mut self,
         name: &str,
         step: impl FnOnce(&DataFrame, &[f64], usize, &mut [f64]) -> Option<f64>,
-        finish: impl FnOnce(&mut ComputedMeta, &mut [Column], usize, usize, f64) -> R,
-    ) -> Option<R> {
+        finish: impl FnOnce(&mut ComputedMeta, &mut [Column], usize, usize, f64) -> Result<R>,
+    ) -> Option<Result<R>> {
         let origin = self.origin;
         let meta = self.computed.get_mut(name)?;
         if !meta.resume_ready(origin) {
@@ -227,13 +227,22 @@ impl DataFrame {
         };
         let meta = self.computed.get_mut(name)?;
         match out {
-            Some(value) => {
-                meta.scratch = meta.state_before_last.take();
-                meta.state_before_last = Some(prev);
-                meta.state = Some(next);
-                meta.state_at += 1;
-                Some(finish(meta, &mut self.columns, origin, self.height, value))
-            }
+            // The row is written first: the states advance only past a row the column
+            // holds, so a write that fails leaves them as they were.
+            Some(value) => match finish(meta, &mut self.columns, origin, self.height, value) {
+                Ok(done) => {
+                    meta.scratch = meta.state_before_last.take();
+                    meta.state_before_last = Some(prev);
+                    meta.state = Some(next);
+                    meta.state_at += 1;
+                    Some(Ok(done))
+                }
+                Err(e) => {
+                    meta.state = Some(prev);
+                    meta.scratch = Some(next);
+                    Some(Err(e))
+                }
+            },
             None => {
                 meta.state = Some(prev);
                 meta.scratch = Some(next);

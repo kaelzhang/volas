@@ -581,6 +581,13 @@ fn widen_i64<T: Copy + Into<i64>>(v: &[T]) -> Vec<i64> {
     v.iter().map(|&x| x.into()).collect()
 }
 
+/// The row a cell at `i` reads after a shift by `n` (`i - n`), when the column of `len`
+/// rows holds it: every `n` is a shift, however large.
+pub(crate) fn shift_source(i: usize, n: isize, len: usize) -> Option<usize> {
+    let s = if n >= 0 { i.checked_sub(n.unsigned_abs())? } else { i.checked_add(n.unsigned_abs())? };
+    (s < len).then_some(s)
+}
+
 /// Shift `v` by `n` (pandas `shift`), filling vacated cells with `fill`; the kept
 /// region moves as a single `memcpy`.
 fn shift_fill<T: Copy>(v: &[T], n: isize, fill: T) -> Vec<T> {
@@ -590,7 +597,7 @@ fn shift_fill<T: Copy>(v: &[T], n: isize, fill: T) -> Vec<T> {
         let n = (n as usize).min(len);
         out[n..].copy_from_slice(&v[..len - n]);
     } else {
-        let n = ((-n) as usize).min(len);
+        let n = n.unsigned_abs().min(len);
         out[..len - n].copy_from_slice(&v[n..]);
     }
     out
@@ -606,7 +613,7 @@ fn diff_kernel<T: Copy + std::ops::Sub<Output = T>>(v: &[T], n: isize, missing: 
             out[i] = v[i] - v[i - k];
         }
     } else {
-        let k = (-n) as usize;
+        let k = n.unsigned_abs();
         for i in 0..len.saturating_sub(k) {
             out[i] = v[i] - v[i + k];
         }

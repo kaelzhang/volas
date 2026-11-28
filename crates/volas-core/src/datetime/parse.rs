@@ -203,16 +203,19 @@ impl Fields {
                 })
                 .zip(self.iso_week.zip(self.weekday))
             {
+                // checked: a year at the edge of the calendar is no instant, never a wrap
                 let jan4 = civil::checked_days_from_civil(y, 1, 4)?;
-                from_days(jan4 - (jan4 + 3).rem_euclid(7) + (week - 1) * 7 + weekday)?
+                let monday = jan4.checked_sub(jan4.checked_add(3)?.rem_euclid(7))?;
+                from_days(monday.checked_add((week - 1).checked_mul(7)?)?.checked_add(weekday)?)?
             } else if let Some((y, weekday)) = self.year().zip(self.weekday) {
                 let jan1 = civil::checked_days_from_civil(y, 1, 1)?;
                 let (week, jan_weekday, weekday) = if let Some(week) = self.week_sun {
-                    (week, (jan1 + 4).rem_euclid(7), (weekday + 1) % 7)
+                    (week, jan1.checked_add(4)?.rem_euclid(7), (weekday + 1) % 7)
                 } else {
-                    (self.week_mon?, (jan1 + 3).rem_euclid(7), weekday)
+                    (self.week_mon?, jan1.checked_add(3)?.rem_euclid(7), weekday)
                 };
-                from_days(jan1 + (7 - jan_weekday) % 7 + (week - 1) * 7 + weekday)?
+                let first = jan1.checked_add((7 - jan_weekday) % 7)?;
+                from_days(first.checked_add((week - 1).checked_mul(7)?)?.checked_add(weekday)?)?
             } else {
                 return None;
             };

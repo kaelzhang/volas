@@ -818,9 +818,11 @@ impl DataFrame {
         let meta = self.computed.get_mut(name).expect("tracked above");
         meta.note_written(&self.columns[pos], origin, from, height);
         meta.valid_rows = height;
-        meta.state_at = origin + height - 1;
+        // a state describes the last row: a frame without rows carries none
+        let last = meta.last_valid(origin);
+        meta.state_at = last.unwrap_or(origin);
         meta.state_before_last = before_last.filter(|_| height > 1 && state.is_some()).map(Arc::from);
-        meta.state = state.map(Arc::from);
+        meta.state = state.filter(|_| last.is_some()).map(Arc::from);
         #[cfg(debug_assertions)]
         self.debug_check();
         Ok(())
