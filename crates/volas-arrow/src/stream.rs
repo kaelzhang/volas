@@ -144,6 +144,13 @@ pub unsafe fn frame_from_c_stream_with_copy(
         height = height.checked_add(data.len()).ok_or_else(|| {
             ArrowError::InvalidArgumentError("stream row count overflow".into())
         })?;
+        if data.null_count() > 0 {
+            // A stream's batch is a struct of its columns: a null row names no value in
+            // any of them, so it is no record batch.
+            return Err(ArrowError::InvalidArgumentError(
+                "a stream batch cannot hold null rows (a top-level struct with nulls is not a record batch)".into(),
+            ));
+        }
         batches.push(RecordBatch::from(StructArray::from(data)));
     }
     let names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();

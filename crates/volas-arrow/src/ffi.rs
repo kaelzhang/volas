@@ -62,7 +62,14 @@ pub unsafe fn column_from_c_data_with_copy(
 pub(crate) fn validate_imported(data: &ArrayData) -> Result<(), ArrowError> {
     if data.is_empty() && matches!(data.data_type(), DataType::Utf8 | DataType::LargeUtf8) {
         // Valid Arrow, and never read: a zero-length slice keeps its parent's offset,
-        // which arrow-rs's C-Data import pairs with an empty value buffer.
+        // which arrow-rs's C-Data import pairs with an empty value buffer. Its two
+        // buffers (offsets, values) must still be there for the array to be built.
+        if data.buffers().len() != 2 {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "a string array has 2 buffers (offsets and values), got {}",
+                data.buffers().len()
+            )));
+        }
         return Ok(());
     }
     data.validate()?;
@@ -254,5 +261,57 @@ mod tests {
         let mut with_dict = raw(fmt, std::ptr::null());
         with_dict.dictionary = &mut dict_value;
         assert!(check(&with_dict).contains("format"));
+    }
+
+    /// The C-Data array struct, as a producer fills it.
+    #[repr(C)]
+    struct RawArray {
+        length: i64,
+        null_count: i64,
+        offset: i64,
+        n_buffers: i64,
+        n_children: i64,
+        buffers: *mut *const c_void,
+        children: *mut *mut RawArray,
+        dictionary: *mut RawArray,
+        release: Option<unsafe extern "C" fn(*mut RawArray)>,
+        private_data: *mut c_void,
+    }
+
+    unsafe extern "C" fn released(array: *mut RawArray) {
+        // SAFETY: the consumer passes the live struct it is releasing.
+        unsafe { (*array).release = None };
+    }
+
+    /// An empty string array still has its two buffers (offsets, values): a producer
+    /// handing over none is refused before arrow-rs builds — and asserts on — the array.
+    #[test]
+    fn an_empty_string_array_without_its_buffers_is_refused() {
+        for dtype in [DataType::Utf8, DataType::LargeUtf8] {
+            let bare = RawArray {
+                length: 0,
+                null_count: 0,
+                offset: 0,
+                n_buffers: 0,
+                n_children: 0,
+                buffers: null_mut(),
+                children: null_mut(),
+                dictionary: null_mut(),
+                release: Some(released),
+                private_data: null_mut(),
+            };
+            // SAFETY: `RawArray` is the C-Data array struct `FFI_ArrowArray` wraps, field
+            // for field; the array is live until its `release` runs.
+            let array = unsafe { std::mem::transmute::<RawArray, FFI_ArrowArray>(bare) };
+            let schema = FFI_ArrowSchema::try_from(&dtype).unwrap();
+            // SAFETY: a live C-Data pair, as a faulty producer exports it.
+            let err = unsafe { column_from_c_data_with_copy(array, &schema, true) }.unwrap_err();
+            assert!(err.to_string().contains("2 buffers"), "{err}");
+            // the empty array a real producer exports is still read
+            let whole = column_to_arrow(&Column::str(Vec::new()));
+            let (array, schema) = to_ffi(&whole.to_data()).unwrap();
+            // SAFETY: a live, just-exported C-Data pair.
+            assert_eq!(unsafe { column_from_c_data_with_copy(array, &schema, true) }.unwrap().len(), 0);
+        }
     }
 }
