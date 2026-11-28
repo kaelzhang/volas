@@ -1,12 +1,14 @@
 """The normal gate must fail closed when Rust budgets disappear or are ignored."""
 import importlib.util
 from pathlib import Path
+import sys
 
 import pytest
 
 
-SPEC = importlib.util.spec_from_file_location(
-    'python_budgets', Path(__file__).resolve().parents[1] / 'scripts/test_python_budgets.py')
+SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
+sys.path.insert(0, str(SCRIPTS))  # the driver imports the environment owner beside it
+SPEC = importlib.util.spec_from_file_location('python_budgets', SCRIPTS / 'test_python_budgets.py')
 DRIVER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(DRIVER)
 NAMES = ('entry_budget::explicit_export_queries_missing_only_when_needed',
@@ -49,7 +51,7 @@ def test_driver_main_rejects_silent_success(monkeypatch, tmp_path, execution):
 def test_embed_link_arguments_apply_only_to_final_test(monkeypatch, tmp_path):
     monkeypatch.chdir(Path(__file__).resolve().parents[1])
     calls = []
-    monkeypatch.setattr(DRIVER.subprocess, 'run', lambda *a, **k: None)
+    monkeypatch.setattr(DRIVER, 'run_child', lambda *a, **k: None)
     def capture(command, **kwargs):
         calls.append((command, kwargs))
         if command[0] == 'cargo':
@@ -67,4 +69,4 @@ def test_embed_link_arguments_apply_only_to_final_test(monkeypatch, tmp_path):
     final = command[command.index('--') + 1:]
     assert any(arg.endswith('.o') for arg in final)
     assert 'link-arg=-lpython-test' in final
-    assert options['env'] is env
+    assert options['owned'] is env

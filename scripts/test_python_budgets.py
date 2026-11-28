@@ -5,13 +5,14 @@ The tests observe deterministic buffer facts and snapshot allocations.
 """
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import shlex
 import subprocess
 import sys
 import sysconfig
+
+from build_config import run_child
 
 
 REQUIRED = {
@@ -32,8 +33,9 @@ def check_executed(output):
         raise RuntimeError(f'required budget tests not executed and passed: {sorted(REQUIRED - passed)}')
 
 
-def run(args, **kwargs):
-    result = subprocess.run(args, check=True, text=True, capture_output=True, **kwargs)
+def run(args, owned=None):
+    # The environment owner admits ambient inputs; `owned` adds this runner's own.
+    result = run_child(args, owned=owned, check=True, text=True, capture_output=True)
     if result.stderr:
         print(result.stderr, file=sys.stderr, end='')
     return result.stdout
@@ -41,7 +43,7 @@ def run(args, **kwargs):
 
 def interpreter_environment():
     import numpy as np
-    env = os.environ.copy()
+    env = {}
     for name in ('executable', 'prefix', 'exec_prefix', 'base_prefix', 'base_exec_prefix'):
         env[f'VOLAS_BUDGET_{name.upper()}'] = getattr(sys, name)
     paths = [str(Path(p).absolute()) for p in sys.path if p]
@@ -65,15 +67,15 @@ def build(env, target):
     source = Path('crates/volas-python/tests/entry_budget/python.c')
     identity = source.read_bytes() + sys.version.encode() + sys.executable.encode()
     obj = target / f'python-{hashlib.sha256(identity).hexdigest()[:16]}.o'
-    subprocess.run([*shlex.split(sysconfig.get_config_var('CC')), *includes, '-c',
-                    'crates/volas-python/tests/entry_budget/python.c', '-o', str(obj)], check=True)
+    run_child([*shlex.split(sysconfig.get_config_var('CC')), *includes, '-c',
+               'crates/volas-python/tests/entry_budget/python.c', '-o', str(obj)], check=True)
     flags = ['-C', f'link-arg={obj}']
     for flag in ldflags:
         flags += ['-C', f'link-arg={flag}']
     env['CARGO_TARGET_DIR'] = str(target)
     print(f'CPython embed link flags: {ldflags}', flush=True)
     output = run(['cargo', 'rustc', '-p', 'volas-python', '--lib', '--profile', 'test',
-                  '--message-format=json-render-diagnostics', '--', *flags], env=env)
+                  '--message-format=json-render-diagnostics', '--', *flags], owned=env)
     artifacts = [json.loads(line) for line in output.splitlines() if line.startswith('{')]
     executables = [a['executable'] for a in artifacts
                    if a.get('reason') == 'compiler-artifact' and a.get('executable')]
@@ -87,8 +89,8 @@ def main():
     target.mkdir(parents=True, exist_ok=True)
     env = interpreter_environment()
     executable = build(env, target)
-    check_discovered(run([executable, 'entry_budget::', '--list'], env=env))
-    output = run([executable, 'entry_budget::', '--test-threads=1', '--nocapture'], env=env)
+    check_discovered(run([executable, 'entry_budget::', '--list'], owned=env))
+    output = run([executable, 'entry_budget::', '--test-threads=1', '--nocapture'], owned=env)
     print(output, flush=True)
     check_executed(output)
 
