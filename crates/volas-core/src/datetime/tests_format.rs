@@ -219,3 +219,20 @@ fn native_text_helpers_keep_fraction_groups_nat_and_zone_parts() {
         assert!(parse_ns_format(text, fmt).is_err());
     }
 }
+
+#[test]
+fn a_plain_fraction_field_is_left_aligned_like_the_text_strftime_writes() {
+    let base = parse_ns("2024-01-07").unwrap();
+    for (digits, nano) in [("5", 500_000_000), ("123", 123_000_000), ("123456", 123_456_000), ("123456789", 123_456_789), ("000000001", 1)] {
+        assert_eq!(parse_ns_format(&format!("2024-01-07 00:00:00.{digits}"), "%F %T.%f").unwrap(), base + nano, "{digits}");
+    }
+    // nine digits at most; a padded field stays the nanosecond count strftime writes for it
+    assert!(parse_ns_format("2024-01-07 00:00:00.1234567890", "%F %T.%f").is_err());
+    assert!(parse_ns_format("2024-01-07 00:00:00.", "%F %T.%f").is_err());
+    let ns = base + 123_456_000;
+    for fmt in ["%F %T.%f", "%F %T %0f", "%F %T %-f", "%F %T %_f", "%F %T%.f", "%F %T.%3f", "%F %T.%6f", "%F %T.%9f"] {
+        let text = strftime(ns, &Tz::Utc, fmt).unwrap();
+        let back = parse_ns_format(&text, fmt).unwrap();
+        assert_eq!(back, if fmt.ends_with("%3f") { base + 123_000_000 } else { ns }, "{fmt}: {text}");
+    }
+}
