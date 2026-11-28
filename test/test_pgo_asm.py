@@ -139,7 +139,7 @@ def test_real_hot_shell_checks_body_after_sanitizing_target(tmp_path, changed_ta
     deps = target / "release/deps"
     deps.mkdir(parents=True)
     (deps / "volas_core-old.s").write_text(
-        "_execute17h123456E:\n.cfi_startproc\n"
+        "__ZN1x7execute17h1234567890abcdefE:\n.cfi_startproc\n"
         + ("\tret\n" if changed_target else "")
         + ".cfi_endproc\n"
     )
@@ -154,10 +154,10 @@ if '--version' in sys.argv:
  sys.exit(0)
 p=pathlib.Path(os.environ['CARGO_TARGET_DIR'])/'cross-target/release/deps'
 p.mkdir(parents=True,exist_ok=True)
-(p/'volas_core-built.s').write_text('_execute17h123456E:\\n.cfi_startproc\\n\\tnop\\n\\tret\\n.cfi_endproc\\n')
+(p/'volas_core-built.s').write_text('__ZN1x7execute17h1234567890abcdefE:\\n.cfi_startproc\\n\\tnop\\n\\tret\\n.cfi_endproc\\n')
 for a in sys.argv:
  if a.startswith('asm='):
-  pathlib.Path(a[4:]).write_text('_execute17h123456E:\\n.cfi_startproc\\n' + {instructions!r} + '.cfi_endproc\\n')
+  pathlib.Path(a[4:]).write_text('__ZN1x7execute17h1234567890abcdefE:\\n.cfi_startproc\\n' + {instructions!r} + '.cfi_endproc\\n')
 """)
     for p in bin_.iterdir():
         p.chmod(0o755)
