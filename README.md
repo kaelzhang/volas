@@ -3,17 +3,17 @@
 [![PyPI version](https://img.shields.io/pypi/v/volas.svg)](https://pypi.org/project/volas/)
 [![Python versions](https://img.shields.io/pypi/pyversions/volas.svg)](https://pypi.org/project/volas/)
 
-# [![volas](docs/social.png)](https://github.com/kaelzhang/volas)
+# [![volas](https://raw.githubusercontent.com/kaelzhang/volas/main/docs/social.png)](https://github.com/kaelzhang/volas)
 
-English | [简体中文](README.zh-CN.md)
+English | [简体中文](https://github.com/kaelzhang/volas/blob/main/README.zh-CN.md)
 
 > High-performance, Rust-backed columnar kernel for stock / candlestick (OHLCV) time-series data.
 
-**volas** is a Rust-backed, pandas-shaped `DataFrame` for live OHLCV pipelines: [**254** trading-indicators](INDICATORS.md), incremental O(lookback) refresh, and NumPy/Torch-ready output.
+**volas** is a Rust-backed, pandas-shaped `DataFrame` for live OHLCV pipelines: [**254** trading-indicators](https://github.com/kaelzhang/volas/blob/main/INDICATORS.md), incremental O(lookback) refresh, and NumPy/Torch-ready output.
 
 It is **not** a general-purpose pandas replacement. It is a narrow, fast DataFrame for candlestick / OHLCV workflows: append a new bar, keep indicator columns cached, and refresh only the stale tail.
 
-**volas** is also a Rust [crate](crates/volas/README.md).
+**volas** is also a Rust [crate](https://github.com/kaelzhang/volas/blob/main/crates/volas/README.md).
 
 Indexes are checked at construction and after row selection: datetime labels must
 strictly increase and cannot contain NaT; integer and string labels must be unique.
@@ -24,7 +24,7 @@ an invalid column position, like indexing `columns()`. Arbitrary independent
 parts still use checked `Series::new`.
 
 The Rust data model exposes checked constructors and read-only Column / Series
-accessors; see the [Rust data-model guide](crates/volas/README.md#the-data-model).
+accessors; see the [Rust data-model guide](https://github.com/kaelzhang/volas/blob/main/crates/volas/README.md#the-data-model).
 
 Rust writes validate the complete selection before publication: `Column::scatter`
 checks positions and value counts, and `DataFrame::append` checks schema, values
@@ -52,6 +52,11 @@ groups and every position once; their immutable proof can reduce any column of
 the admitted height via `reduce` or `reduce_with_spare`. Arbitrary iterators
 cannot supply either admission proof.
 
+<!-- doc-example: setup
+bars = DataFrame({name: df[name].to_numpy() for name in df.columns})
+bars.to_csv("aapl_1m.csv", index=False)
+new_bar = DataFrame({"open": [101.0], "high": [101.6], "low": [100.7], "close": [101.2], "volume": [1500.0]})
+-->
 ```python
 from volas import read_csv
 
@@ -64,6 +69,7 @@ df[["macd", "macd.signal", "atr:14"]]
 # In a live loop:
 df.append(new_bar)     # one-row OHLCV frame
 df["rsi:14"]           # refreshes only the affected tail, O(lookback)
+df.fulfill()           # refreshes every other cached indicator before a bulk read
 features = df.to_numpy()
 ```
 
@@ -84,7 +90,7 @@ On our reproducible benchmark suite, **volas** is faster than pandas, polars, st
 - **pandas-shaped API.** The same `.loc` / `.iloc` / `.at`, `read_csv`,
   `to_numpy` and resampling — for OHLCV workflows, change the import and keep
   your code. It is **not** a general-purpose pandas replacement. (See
-  [what's not covered](PANDAS-DIFFERENCES.md#index-limitations))
+  [what's not covered](https://github.com/kaelzhang/volas/blob/main/PANDAS-DIFFERENCES.md#index-limitations))
 - **Fast on live OHLCV indicator workloads**, with reproducible benchmarks —
   see the always-current [live benchmark report](https://volas.ost.ai).
   - On the current published report, volas beats TA-Lib on **139 / 157**
@@ -144,28 +150,28 @@ where a **new OHLCV bar arrives and indicators must refresh now**:
 
 ## Table of Content
 
-The reference sections live in focused guides under [`docs/`](docs/index.md); each
+The reference sections live in focused guides under [`docs/`](https://github.com/kaelzhang/volas/blob/main/docs/index.md); each
 entry below links into its guide.
 
-- [Installation](#installation)
-- [Quick start](#quick-start)
-- [Usage](docs/dataframe-api.md#usage)
-- [Bounded rolling window](docs/dataframe-api.md#bounded-rolling-window)
-- [Cumulation and DatetimeIndex](docs/cumulation.md#cumulation-and-datetimeindex)
-- [TimeFrame](docs/cumulation.md#timeframe)
-- [Syntax of directive](docs/directives.md#syntax-of-directive)
-- [Indexing & selection](docs/pandas-compatibility.md#indexing--selection)
-- [Writing & assignment](docs/pandas-compatibility.md#writing--assignment)
-- [Timezones](docs/cumulation.md#timezones)
-- [Reproducible timezone deployment](docs/cumulation.md#reproducible-timezone-deployment)
-- [Missing values (`volas.NA`)](docs/pandas-compatibility.md#missing-values-volasna)
-- [pandas interop](docs/interop.md#pandas-interop)
-  - [Datetime columns are UTC instants](docs/interop.md#datetime-columns-are-utc-instants)
-- [Arrow & DLPack interop (zero-copy)](docs/interop.md#arrow--dlpack-interop-zero-copy)
-- [Error handling](docs/directives.md#error-handling)
-- [Built-in Indicators](#built-in-indicators)
-- [License](#license)
-- [For Developers](#for-developers)
+- [Installation](https://github.com/kaelzhang/volas#installation)
+- [Quick start](https://github.com/kaelzhang/volas#quick-start)
+- [Usage](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#usage)
+- [Bounded rolling window](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#bounded-rolling-window)
+- [Cumulation and DatetimeIndex](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#cumulation-and-datetimeindex)
+- [TimeFrame](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#timeframe)
+- [Syntax of directive](https://github.com/kaelzhang/volas/blob/main/docs/directives.md#syntax-of-directive)
+- [Indexing & selection](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#indexing--selection)
+- [Writing & assignment](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#writing--assignment)
+- [Timezones](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#timezones)
+- [Reproducible timezone deployment](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#reproducible-timezone-deployment)
+- [Missing values (`volas.NA`)](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#missing-values-volasna)
+- [pandas interop](https://github.com/kaelzhang/volas/blob/main/docs/interop.md#pandas-interop)
+  - [Datetime columns are UTC instants](https://github.com/kaelzhang/volas/blob/main/docs/interop.md#datetime-columns-are-utc-instants)
+- [Arrow & DLPack interop (zero-copy)](https://github.com/kaelzhang/volas/blob/main/docs/interop.md#arrow--dlpack-interop-zero-copy)
+- [Error handling](https://github.com/kaelzhang/volas/blob/main/docs/directives.md#error-handling)
+- [Built-in Indicators](https://github.com/kaelzhang/volas#built-in-indicators)
+- [License](https://github.com/kaelzhang/volas#license)
+- [For Developers](https://github.com/kaelzhang/volas#for-developers)
 
 ## Installation
 
@@ -175,9 +181,9 @@ pip install volas
 
 Requires Python >= 3.11. Wheels are published for Linux (x86_64 / aarch64),
 macOS (x86_64 / arm64) and Windows (x86_64). For a local build from source, see
-[For Developers](#for-developers).
+[For Developers](https://github.com/kaelzhang/volas#for-developers).
 
-Verify the install in 30 seconds, then see the [`examples/`](examples/) — each
+Verify the install in 30 seconds, then see the [`examples/`](https://github.com/kaelzhang/volas/tree/main/examples) — each
 is self-contained and prints an `OK:` line:
 
 [![Try the quickstart in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/kaelzhang/volas/blob/main/examples/notebooks/volas_quickstart.ipynb)
@@ -189,10 +195,10 @@ python examples/00_install_check.py
 python examples/03_live_ohlcv_append.py   # append a bar, refresh only the stale tail
 ```
 
-More docs: [TA-Lib migration](docs/migration-talib.md),
-[pandas migration](docs/migration-pandas.md),
-[directive cheat sheet](docs/directive-cheatsheet.md), and
-[when not to use volas](docs/when-not-to-use.md).
+More docs: [TA-Lib migration](https://github.com/kaelzhang/volas/blob/main/docs/migration-talib.md),
+[pandas migration](https://github.com/kaelzhang/volas/blob/main/docs/migration-pandas.md),
+[directive cheat sheet](https://github.com/kaelzhang/volas/blob/main/docs/directive-cheatsheet.md), and
+[when not to use volas](https://github.com/kaelzhang/volas/blob/main/docs/when-not-to-use.md).
 
 ## Quick start
 
@@ -239,14 +245,14 @@ df['close'].to_numpy()           # 1-D ndarray
 df.to_numpy()                    # 2-D ndarray (rows x columns)
 ```
 
-[Cumulation](docs/cumulation.md) accepts empty datetime frames and applies the
+[Cumulation](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md) accepts empty datetime frames and applies the
 requested aggregation rules. At the same time frame, an identical effective spec
 copies the frame's data and open fine bars; a different spec raises. Window declarations
 also accept raw columns (`max_lookback=['close']`, lookback zero). A physical data
 column owns every equivalent directive spelling; schemas reject two labels for
 one identity (for example, `ema:2` and `EMA:02`). Column projections preserve
 labels and values and start a new computation series. See
-[derived frames](docs/dataframe-api.md#derived-frames). NumPy bool masks on either
+[derived frames](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#derived-frames). NumPy bool masks on either
 indexing axis respect positive and negative strides.
 
 Arrow imports borrow matching buffers by default (`copy=False`). Arrow data is
@@ -254,25 +260,29 @@ immutable: the producer and every alias must never write borrowed memory while
 imported objects or views survive. `copy=True` takes an owned snapshot; conversion
 layouts still copy. For example:
 
+<!-- doc-example: setup
+import pyarrow as pa
+pa_array = pa.array([1.0, 2.0, 3.0])
+-->
 ```py
 Series.from_arrow(pa_array, name='close')              # borrows matching buffers
 Series.from_arrow(pa_array, name='close', copy=True)   # owned snapshot
 ```
 
 Direct NumPy imports copy. See the
-[interop contract](docs/interop.md#arrow--dlpack-interop-zero-copy).
+[interop contract](https://github.com/kaelzhang/volas/blob/main/docs/interop.md#arrow--dlpack-interop-zero-copy).
 
 
 Python selection preserves boolean Series labels and NumPy masked-array validity.
 Equality compares labels and rejects naive / aware datetime pairs. Constructor
 `columns=` shares directive projection with `df[[...]]`; explicit NumPy `na_value`
 fills use the requested dtype, with each source column retaining its time unit
-and native representation until the common target is resolved. See [selection](docs/pandas-compatibility.md#indexing--selection)
-and [interop](docs/interop.md).
+and native representation until the common target is resolved. See [selection](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#indexing--selection)
+and [interop](https://github.com/kaelzhang/volas/blob/main/docs/interop.md).
 
 ## Built-in Indicators
 
-The complete directive reference lives in [INDICATORS.md](INDICATORS.md). It
+The complete directive reference lives in [INDICATORS.md](https://github.com/kaelzhang/volas/blob/main/INDICATORS.md). It
 covers Volas-exclusive indicators, built-in statistical commands, and
 TA-Lib-compatible directives.
 
@@ -285,7 +295,7 @@ accepts `&Ast` or a lenient `&Form` using the same canonical renderer.
 
 Rust `compute::window` helpers return typed `WindowError` results for invalid
 window, decay, quantile, rank, or input-shape parameters; see the
-[compute crate guide](crates/volas-compute/README.md). `time::Agg::reduce` rejects
+[compute crate guide](https://github.com/kaelzhang/volas/blob/main/crates/volas-compute/README.md). `time::Agg::reduce` rejects
 empty or out-of-range selections. `time::aggregate_period` requires non-empty,
 strictly increasing, NaT-free datetime bars within one period; consecutive raw
 re-sends enter through `time::RawFineInput` before checked frame construction.
@@ -297,20 +307,20 @@ selected values.
 # Contributing & feedback
 
 Issues, indicator requests, benchmark challenges, and PRs are welcome — see
-[CONTRIBUTING.md](CONTRIBUTING.md) and open an
+[CONTRIBUTING.md](https://github.com/kaelzhang/volas/blob/main/CONTRIBUTING.md) and open an
 [issue](https://github.com/kaelzhang/volas/issues/new/choose). The most useful feedback
-is on the API surface and the [benchmark methodology](docs/benchmark-faq.md).
+is on the API surface and the [benchmark methodology](https://github.com/kaelzhang/volas/blob/main/docs/benchmark-faq.md).
 
 If you build live OHLCV / technical-indicator pipelines in Python, star the repo
 to follow new indicators, benchmark results, and releases.
 
 # License
 
-[MIT](LICENSE)
+[MIT](https://github.com/kaelzhang/volas/blob/main/LICENSE)
 
 # For Developers
 
 Developer notes, local build commands, dependency groups, and benchmark report
-guidance live in [DEVELOPMENT.md](DEVELOPMENT.md).
+guidance live in [DEVELOPMENT.md](https://github.com/kaelzhang/volas/blob/main/DEVELOPMENT.md).
 
 Raw missing-placeholder growth is internal to admitted frame writes; public column extension uses `Column::append` with a typed missing column.
