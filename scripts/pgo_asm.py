@@ -25,8 +25,8 @@ def inline_carriers(source, functions):
     """
     mappings = {
         "fold_forming_row": (
-            "crates/volas-python/src/frame_tf.rs",
-            "inner.fold_forming_row(inner.height() - 1, bar, 0, ops)",
+            "crates/volas-core/src/dataframe/fold_input.rs",
+            "frame.fold_forming_row(row, &self.rows, 0, &self.layout.ops, false)",
             (
                 "volas_rs::frame_tf::_$LT$impl$u20$volas_rs..frame..PyDataFrame$GT$::fold_bars",
                 "volas_rs::frame_tf::<impl volas_rs::frame::PyDataFrame>::fold_bars",
