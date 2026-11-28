@@ -29,6 +29,22 @@ impl<'a> TzCursor<'a> {
             ns.rem_euclid(1_000_000_000) as u32)
     }
 
+    /// The local calendar day (days since 1970-01-01) an instant belongs to: its civil
+    /// date on a calendar that never runs backwards. Where a backward transition sets
+    /// the wall clock back across midnight (America/St_Johns left 2009-11-01 00:01 for
+    /// 2009-10-31 23:01), the repeated stretch stays in the day that had already begun.
+    /// It never decreases as the instant increases, so the day-and-longer periods
+    /// built on it are contiguous instant intervals.
+    #[inline]
+    pub fn calendar_day(&mut self, ns: i64) -> i64 {
+        let seconds = ns.div_euclid(1_000_000_000);
+        let day = (seconds + self.offset_secs_at(ns) as i64).div_euclid(86_400);
+        match self.zone {
+            Tz::Named(rules) => rules.day_reached(self.utc, seconds, day),
+            _ => day,
+        }
+    }
+
     pub(super) fn localize_wall_ns(&mut self, wall: i128) -> Result<i64> {
         match self.zone {
             Tz::Named(rules) => {

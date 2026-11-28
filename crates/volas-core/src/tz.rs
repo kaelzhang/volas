@@ -215,6 +215,10 @@ impl Tz {
         };
         let mut fields: Vec<u32> = Vec::with_capacity(6);
         for (i, part) in date.split('-').enumerate() {
+            // a date is at most year-month-day: a fourth dashed field is no period
+            if i == 3 {
+                return None;
+            }
             fields.push(digits(part, if i == 0 { 4 } else { 2 })?);
         }
         if let Some(time) = time {

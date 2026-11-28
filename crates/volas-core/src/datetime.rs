@@ -144,8 +144,9 @@ fn parse_offset_aware(s: &str) -> Option<(parse::ParsedWall, i32)> {
     if let Some(wall) = s.strip_suffix(['Z', 'z']).and_then(|w| parse::naive_wall(w.trim_end())) {
         return Some((wall, 0));
     }
-    // the offset's sign comes after the date's own dashes (`YYYY-MM-DD`)
-    let at = s.rfind(['+', '-']).filter(|&i| i > 10)?;
+    // The last sign splits the text: what precedes it must be a complete wall clock
+    // (a date's own dash never leaves one — `2024-01` is no date), what follows an offset.
+    let at = s.rfind(['+', '-'])?;
     let wall = parse::naive_wall(s[..at].trim_end())?;
     Some((wall, crate::tz::parse_offset_seconds(&s[at..])?))
 }
@@ -170,12 +171,22 @@ fn unit_ns(unit: &str) -> Option<(i128, i128)> {
     })
 }
 
+/// `value` × `count`: how many single units a `[count unit]` value spans (wide, exact).
+/// A unit multiple is a positive count (NumPy's own rule); any other is a `Value` error.
+fn unit_steps(value: i64, count: i64) -> Result<i128> {
+    if count <= 0 {
+        return Err(VolasError::Value(format!("a time unit multiple must be positive, got {count}")));
+    }
+    Ok(value as i128 * count as i128)
+}
+
 /// `value` × `count` fixed `unit`s as an exact nanosecond count (wide): a
-/// sub-nanosecond unit must divide exactly — precision is never dropped.
+/// sub-nanosecond unit must divide exactly — precision is never dropped. A count
+/// past the wide range is the same `Overflow` error as an instant past the i64 one.
 fn fixed_unit_ns(value: i64, unit: &str, count: i64) -> Result<i128> {
     let (num, den) = unit_ns(unit)
         .ok_or_else(|| VolasError::Value(format!("unsupported time unit {unit:?}")))?;
-    let scaled = value as i128 * count as i128 * num;
+    let scaled = unit_steps(value, count)?.checked_mul(num).ok_or_else(out_of_range)?;
     if scaled % den != 0 {
         return Err(VolasError::Value(format!(
             "{value} × {count}{unit} is not a whole number of nanoseconds"
@@ -189,8 +200,8 @@ fn fixed_unit_ns(value: i64, unit: &str, count: i64) -> Result<i128> {
 /// the result passes the [`instant`] gate.
 pub fn datetime64_to_ns(value: i64, unit: &str, count: i64) -> Result<i64> {
     let months = match unit {
-        "Y" => value as i128 * count as i128 * 12,
-        "M" => value as i128 * count as i128,
+        "Y" => unit_steps(value, count)?.checked_mul(12).ok_or_else(out_of_range)?,
+        "M" => unit_steps(value, count)?,
         _ => return instant_wide(fixed_unit_ns(value, unit, count)?),
     };
     let year = i64::try_from(1970 + months.div_euclid(12)).map_err(|_| out_of_range())?;
