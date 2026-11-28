@@ -122,3 +122,32 @@ def test_failed_constructor_preserves_source_staleness_as_well_as_schema():
     df.fulfill()
     before.fulfill()
     assert df.equals(before)
+
+
+@pytest.mark.parametrize('entry', ['frame', 'series'])
+@pytest.mark.parametrize('source', ['float64', 'datetime64[ns]', 'int64'])
+def test_filled_object_export_never_builds_cells_for_filled_slots(entry, source):
+    # A fill replaces every missing slot, so no Python cell may be created for
+    # one: the export of an all-missing column holds only the output array.
+    import tracemalloc
+
+    length = 200_000
+    if source == 'int64':
+        frame = DataFrame({'x': np.zeros(length, dtype='int64')})
+        frame['x'] = frame['x'].where(frame['x'] != 0)
+        assert frame['x'].isna().all()
+    else:
+        missing = np.nan if source == 'float64' else np.datetime64('NaT')
+        frame = DataFrame({'x': np.full(length, missing, dtype=source)})
+    obj = frame if entry == 'frame' else frame['x']
+    obj.to_numpy(dtype='object', na_value=0)  # imports and caches outside the trace
+    tracemalloc.start()
+    try:
+        got = obj.to_numpy(dtype='object', na_value=0)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert got.dtype == object and got.shape[0] == length and (got == 0).all()
+    # The output holds one pointer per slot; a second pointer per slot (a list
+    # or an intermediate array of discarded cells) fails this budget.
+    assert peak < 1.5 * 8 * length, peak

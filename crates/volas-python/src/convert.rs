@@ -367,20 +367,29 @@ pub(crate) fn columns_to_numpy_with<'py>(
         {
             return Err(bool_na_err());
         }
-        let values = if target == ExportTarget::Object {
-            let cells = (0..col.len()).map(|i| ExportCell(scalar_to_py(py, col, i)));
-            let kwargs = PyDict::new(py);
-            kwargs.set_item("dtype", &requested)?;
-            np.call_method("array", (PyList::new(py, cells)?,), Some(&kwargs))?
-        } else {
-            column_values_native(py, col)?
-        };
         // Native floats and datetimes already carry their default NA in-band.
         // Mask only when a fill or a different missing representation needs it.
         let separate_missing = na_value.is_some()
             || (target != ExportTarget::Object && (matches!(col.view(), ColumnView::I64(..) | ColumnView::I32(..) | ColumnView::Bool(..) | ColumnView::Str(..))
                 || (frame && target == ExportTarget::Float && matches!(col.view(), ColumnView::Datetime(_)))));
         let mask = (separate_missing && *missing).then(|| na_mask(py, col));
+        // Object cells are Python objects: build only the slots that survive. A
+        // masked slot receives the fill, so its cell is never created.
+        let selected = target == ExportTarget::Object && mask.is_some();
+        let values = if target == ExportTarget::Object {
+            let cell = |i| ExportCell(scalar_to_py(py, col, i));
+            let cells = if selected {
+                let kept: Vec<usize> = (0..col.len()).filter(|&i| col.is_valid(i)).collect();
+                PyList::new(py, kept.into_iter().map(cell))?
+            } else {
+                PyList::new(py, (0..col.len()).map(cell))?
+            };
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("dtype", &requested)?;
+            np.call_method("array", (cells,), Some(&kwargs))?
+        } else {
+            column_values_native(py, col)?
+        };
         let default_missing = if na_value.is_none() && mask.is_some() {
             // Convert only the chosen missing representation, never valid values
             // through the default whole-column export (not even for text/time).
@@ -395,8 +404,8 @@ pub(crate) fn columns_to_numpy_with<'py>(
             None
         };
         let values = match &mask {
-            Some(mask) => values.get_item(mask.call_method0("__invert__")?)?,
-            None => values,
+            Some(mask) if !selected => values.get_item(mask.call_method0("__invert__")?)?,
+            _ => values,
         };
         prepared.push(ExportColumn { values, missing: mask, converted: None, default_missing });
     }
