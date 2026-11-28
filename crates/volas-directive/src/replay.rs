@@ -160,8 +160,12 @@ impl Replayed<'_> {
     fn at(&self, at: usize) -> Option<volas_core::Checkpoint> {
         let h = &self.history;
         let spacing = volas_core::dataframe::ANCHOR_SPACING;
+        // a frame without rows keeps no history; a row before the history's start has none
+        let last_row = (h.frame.origin() + h.frame.height()).checked_sub(1)?;
+        if at < h.since {
+            return None;
+        }
         let mut from = self.nearest(at);
-        let last_row = h.frame.origin() + h.frame.height() - 1;
         loop {
             let done = from.as_ref().map_or(h.since, |cp| cp.at + 1); // the next row to replay
             let stop = ((done / spacing + 1) * spacing - 1).min(at); // the next anchor row, or `at`

@@ -8,7 +8,7 @@ pub(super) fn recursive_pass(df: &volas_core::DataFrame, cmd: &BoundCommand, mar
     use volas_compute::missing::{CompleteRows, Input};
     let ops = Operands::new(df, cmd.series);
     ops.probe();
-    super::initial_state::state_of(&ops, cmd.name, cmd.sub, cmd.args);
+    super::initial_state::state_of(&ops, cmd);
     if ops.failed() { return None; }
     let reads: Vec<_> = ops.reads().collect();
     let inputs: Vec<_> = reads.iter().map(|(_, r)| Input::known(r.view(), r.has_nonfinite())).collect();
@@ -256,26 +256,7 @@ fn averages(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Option<Kerne
 fn mavp(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Option<KernelPass> {
     let data = ops.f64(0, "close").ok()?;
     let periods = ops.f64_required(1).ok()?;
-    let p = |i| arg_usize(cmd.args, i);
-    let (lo, hi, mt) = (p(0), p(1), p(2));
-    let lb = ind::generic_ma_lookback(hi, mt);
-    let n = data.len();
-    let mut result = KernelPass { values: vec![f64::NAN; n], after: vec![n as f64], before: vec![n.checked_sub(1)? as f64], points: { let mut points = volas_compute::pass::KernelPoints::with_capacity(marks.len()); for &end in marks { points.capture(end, |words| words.push(end as f64)); } points } };
-    // Classify the output rows once. Each stage writes only its selected rows,
-    // rather than re-reading and clamping every period for every stage.
-    let mut selected = vec![Vec::new(); hi - lo + 1];
-    for (i, &period) in periods.iter().enumerate().skip(lb) {
-        if let Some(q) = ind::mavp_period(period, lo, hi) { selected[q - lo].push(i); }
-    }
-    for q in lo..=hi {
-        let start = lb - ind::generic_ma_lookback(q, mt);
-        let pass = stage(ind::MaStage::new(q, mt)?, data.get(start..)?, ops.origin() + start, &marks.iter().filter_map(|&end| end.checked_sub(start).filter(|&end| end > 0)).collect::<Vec<_>>())?;
-        merge_points(&mut result.points, &pass.points, start);
-        result.after.extend(pass.after);
-        result.before.extend(pass.before);
-        for &i in &selected[q - lo] { result.values[i] = pass.values[i - start]; }
-    }
-    Some(result)
+    super::mavp::Mavp::new(cmd.args).pass(&data, &periods, ops.origin(), marks)
 }
 
 fn stochastic(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Option<KernelPass> {

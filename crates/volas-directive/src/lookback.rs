@@ -22,8 +22,18 @@ fn command_of(node: &BoundNode) -> Option<(Cow<'_, CommandSpec>, Cow<'_, [ArgVal
 
 /// Lookback for a bound directive: a command's own lookback plus the largest lookback
 /// among its series operands; an operator takes the max of its operands plus the earlier
-/// rows it reads itself ([`crate::types::Op::lookback`]: a cross reads one).
+/// rows it reads itself ([`crate::types::Op::lookback`]: a cross reads one). The sums
+/// saturate, and a bound directive's is at most [`crate::spec::MAX_LOOKBACK`].
 pub fn lookback(node: &Ast) -> usize { lookback_node(node.node()) }
+
+/// The rows a consumer reads to be past a warm-up of `lookback` rows with a margin: twice
+/// the rows through the first value, `2·(lookback + 1)`. The head a one-pass computation
+/// seeds on, the window a continuation or a stateless recompute reads, the tail a chain
+/// keeps, and the longest unseeded tail a state carries are all this span. Saturating:
+/// past `usize` it is every row there is.
+pub fn warm_span(lookback: usize) -> usize {
+    lookback.saturating_add(1).saturating_mul(2)
+}
 
 pub(crate) fn lookback_node(node: &BoundNode) -> usize {
     match node {
@@ -32,10 +42,10 @@ pub(crate) fn lookback_node(node: &BoundNode) -> usize {
         Node::Name(_) => command_of(node).map_or(0, |(spec, args)| spec.lookback_of(&args)),
         Node::Command(c) => {
             let own = c.args.spec.lookback_of(&c.args);
-            own + c.series.iter().map(lookback_node).max().unwrap_or(0)
+            own.saturating_add(c.series.iter().map(lookback_node).max().unwrap_or(0))
         }
         Node::Unary { operand, .. } => lookback_node(operand),
-        Node::Binary { left, op, right } => op.lookback() + lookback_node(left).max(lookback_node(right)),
+        Node::Binary { left, op, right } => op.lookback().saturating_add(lookback_node(left).max(lookback_node(right))),
     }
 }
 
@@ -90,12 +100,23 @@ pub fn history(node: &Ast) -> volas_core::History {
         _ if recursions == 0 => return History::Counted,
         _ => {}
     }
-    let operands = match node.continuation() {
-        Continuation::Own(_) => series_of(node.node()).iter().map(lookback_node).max().unwrap_or(0),
+    if matches!(node.continuation(), Continuation::None) {
+        unreachable!("every recursive line has a continuation"); // LCOV_EXCL_LINE
+    }
+    History::Carried { operands: node.operand_rows() }
+}
+
+/// The rows of raw history a continuation reads before its first new row: the window of
+/// a carried command's operands, or of a chain's stateless remainder and its nodes'
+/// operands (a carried kernel's own rows are in its state). The one count behind
+/// [`volas_core::History::Carried`] and the rows a resume requires of its frame.
+pub(crate) fn operand_rows(root: &BoundNode, continuation: &crate::types::Continuation) -> usize {
+    use crate::types::Continuation;
+    match continuation {
+        Continuation::Own(_) => series_of(root).iter().map(lookback_node).max().unwrap_or(0),
         Continuation::Chain(p) => p.frame_span,
-        Continuation::None => unreachable!("every recursive line has a continuation"), // LCOV_EXCL_LINE
-    };
-    History::Carried { operands }
+        Continuation::None => 0,
+    }
 }
 
 /// The `@` operands of a command node (none for anything else).
@@ -131,7 +152,7 @@ fn classes(node: &BoundNode) -> (u8, usize) {
 /// input tails carry those kernel rows across missing runs and head compaction.
 fn resume_reach(node: &BoundNode) -> usize {
     match command_of(node) {
-        Some((spec, args)) => spec.resume_reach(&args) + series_of(node).iter().map(lookback_node).max().unwrap_or(0),
+        Some((spec, args)) => spec.resume_reach(&args).saturating_add(series_of(node).iter().map(lookback_node).max().unwrap_or(0)),
         _ => 0,
     }
 }

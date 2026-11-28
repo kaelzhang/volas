@@ -1,0 +1,149 @@
+//! Whole-inventory checks of the continuation layer: every output line of the command
+//! table, bound here without the binder's last check so the kernels behind it are driven
+//! with arguments no directive can carry.
+
+use volas_core::{Column, DataFrame};
+
+use crate::spec::{command_spec, ArgBound, CommandSpec, COMMANDS};
+use crate::types::{ArgValue, Ast, Bound, Command, Node};
+
+/// Every output line: each command with no sub-command and with every sub-command
+/// token the table names.
+fn every_line() -> Vec<(&'static str, Option<String>, CommandSpec)> {
+    let src = include_str!("../spec/table.rs");
+    let mut tokens: Vec<String> = Vec::new();
+    for part in src.split('"').skip(1).step_by(2) {
+        if !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') && !tokens.iter().any(|t| t == part) {
+            tokens.push(part.to_string());
+        }
+    }
+    let mut out = Vec::new();
+    for &c in COMMANDS {
+        for sub in std::iter::once(None).chain(tokens.iter().map(|t| Some(t.clone()))) {
+            if let Some(spec) = command_spec(c, sub.as_deref()) {
+                out.push((c, sub, spec));
+            }
+        }
+    }
+    out
+}
+
+/// A line's arguments at their defaults (a required one at a small in-domain value).
+fn defaults(spec: &CommandSpec) -> Vec<ArgValue> {
+    spec.args
+        .iter()
+        .map(|a| {
+            a.default.value().unwrap_or_else(|| match a.bound {
+                ArgBound::IntMin(m) | ArgBound::IntRange(m, _) => ArgValue::Usize(m.max(4)),
+                _ => unreachable!("every required argument is an integer"), // LCOV_EXCL_LINE
+            })
+        })
+        .collect()
+}
+
+/// The line as a directive over the frame's columns: its required operands filled.
+fn directive(name: &str, sub: &Option<String>, spec: CommandSpec, values: Vec<ArgValue>) -> Ast {
+    let series = spec.series.iter().map(|s| Node::Name(if s.is_empty() { "close".to_string() } else { String::new() })).collect();
+    Ast::bound(Node::Command(Command {
+        name: name.to_string(),
+        sub: sub.clone(),
+        args: Bound { values: values.into_boxed_slice(), spec, bare: None },
+        series,
+    }))
+}
+
+fn frame(n: usize) -> DataFrame {
+    let names = ["open", "high", "low", "close", "volume"];
+    let cols = names.iter().enumerate().map(|(k, _)| {
+        Column::f64((0..n).map(|i| 100.0 + ((i * 7 + k * 3) % 13) as f64 + if k == 1 { 20.0 } else if k == 2 { -20.0 } else { 0.0 }).collect())
+    }).collect();
+    DataFrame::new(names.iter().map(|s| s.to_string()).collect(), cols, None).unwrap()
+}
+
+/// Periods at and past everything a frame can hold, up to the last `usize`.
+const EXTREME: [usize; 8] = [
+    crate::spec::MAX_LOOKBACK + 2,
+    1 << 62,
+    usize::MAX / 3 + 1,
+    isize::MAX as usize,
+    isize::MAX as usize + 1,
+    isize::MAX as usize + 2,
+    usize::MAX - 1,
+    usize::MAX,
+];
+
+/// Every line with each of its period arguments (and all of them at once) at `extreme`.
+fn extreme_lines(extreme: usize) -> Vec<(String, Ast)> {
+    let mut out = Vec::new();
+    for (name, sub, spec) in every_line() {
+        let periods: Vec<usize> = (0..spec.args.len()).filter(|&i| matches!(spec.args[i].bound, ArgBound::IntMin(_))).collect();
+        let mut sets: Vec<Vec<usize>> = periods.iter().map(|&i| vec![i]).collect();
+        if periods.len() > 1 { sets.push(periods.clone()); }
+        for set in sets {
+            let mut values = defaults(&spec);
+            for &i in &set { values[i] = ArgValue::Usize(extreme); }
+            let text = format!("{name}.{sub:?} {values:?}");
+            out.push((text, directive(name, &sub, spec.clone(), values)));
+        }
+    }
+    out
+}
+
+/// What went wrong computing `node` over `df`, by every path a frame takes: the plain
+/// computation, the computation that captures a cached column's states, the state alone,
+/// and both resumes from it. A period no row can meet is a column of missing values or
+/// an error — and a state no larger than the rows read.
+fn faults(df: &DataFrame, node: &Ast) -> Vec<String> {
+    let rows = df.height();
+    // `kdj` seeds its recursion at row 0 and reads the window it has so far: it
+    // publishes from the first row whatever its period.
+    let seeded = matches!(node.node(), Node::Command(c) if c.name == "kdj");
+    let unmet = crate::lookback::lookback(node) >= rows && !seeded;
+    let state_bound = 64 + 16 * (rows + 2) * df.width();
+    let missing = |what: &str, col: &Column| {
+        let present = col.as_f64().map_or(0, |v| v.iter().filter(|x| !x.is_nan()).count());
+        (unmet && present > 0).then(|| format!("{what}: {present} value(s) before the lookback"))
+    };
+    let sized = |what: &str, state: Option<&Vec<f64>>| {
+        state.filter(|s| s.len() > state_bound).map(|s| format!("{what}: a state of {} words over {rows} rows", s.len()))
+    };
+    let mut faults = Vec::new();
+    faults.extend(crate::exec::execute(df, node).ok().and_then(|col| missing("execute", &col)));
+    let cached = super::execute_for_cache(df, node).ok();
+    faults.extend(cached.iter().flat_map(|(col, after, before, _)| {
+        [missing("execute_for_cache", col), sized("state", after.as_ref()), sized("state before", before.as_ref())]
+    }).flatten());
+    let state = super::initial_state(df, node, rows);
+    faults.extend(sized("initial_state", state.as_ref()));
+    // a carried state continues over one more row, by both resumes
+    let longer = frame(rows + 1);
+    let resumed = state.as_ref().and_then(|state| super::execute_resume(&longer, node, state, rows, rows + 1, 0));
+    faults.extend(resumed.iter().flat_map(|(col, next)| [missing("execute_resume", col), sized("resumed state", Some(next))]).flatten());
+    let stepped = state.as_ref().and_then(|state| super::execute_resume_step(&longer, node, state, (rows, 0), &mut state.clone()));
+    faults.extend(stepped.filter(|value| unmet && rows < crate::lookback::lookback(node) && !value.is_nan()).map(|value| format!("execute_resume_step: {value} before the lookback")));
+    faults
+}
+
+/// No period — however far past what a frame can hold — makes a kernel wrap its row
+/// arithmetic, read out of bounds, allocate by the period or publish a value: the
+/// kernels are public, and are driven here past the binder's own refusal.
+#[test]
+fn an_unmeetable_period_is_missing_values_on_every_path() {
+    let frames = [frame(0), frame(1), frame(2), frame(10)];
+    // keep the panics quiet, and where each was raised for the report
+    static RAISED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    let quiet = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|info| *RAISED.lock().unwrap() = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default()));
+    let (mut failures, mut cases) = (Vec::new(), 0);
+    for extreme in EXTREME {
+        for (text, node) in extreme_lines(extreme) {
+            cases += 1;
+            let all = || frames.iter().flat_map(|df| faults(df, &node)).collect::<Vec<_>>();
+            let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(all)).unwrap_or_else(|_| vec![format!("PANIC at {}", RAISED.lock().unwrap())]);
+            failures.extend(found.into_iter().map(|fault| format!("{text}: {fault}")));
+        }
+    }
+    std::panic::set_hook(quiet);
+    assert!(cases > 1000, "{cases}");
+    assert!(failures.is_empty(), "{} of {cases} cases:\n{}", failures.len(), failures.join("\n"));
+}

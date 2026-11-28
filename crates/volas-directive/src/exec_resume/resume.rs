@@ -35,6 +35,9 @@ pub fn execute_resume(
     end: usize,
     since: usize,
 ) -> Option<(Column, Vec<f64>)> {
+    if !super::holds_operands(df, node, from_row, since) {
+        return None;
+    }
     if super::chain::chained(node) {
         return super::chain::resume(df, node, prev_state, from_row, end, since);
     }
@@ -187,9 +190,9 @@ fn resume_rows(
             // the ATR first, into its own rows: a decline leaves `out` untouched
             let mut atr = Vec::new();
             let atr_state =
-                ind::atr_resume(&high, &low, &close, arg_usize(args, 1), from_row, &prev_state[1..2], &mut atr)?;
+                ind::atr_resume(&high, &low, &close, arg_usize(args, 1), from_row, prev_state.get(1..2)?, &mut atr)?;
             let at = out.len();
-            let ema_state = ind::ema_resume(&close, arg_usize(args, 0), from_row, &prev_state[0..1], out);
+            let ema_state = ind::ema_resume(&close, arg_usize(args, 0), from_row, prev_state.get(0..1)?, out);
             let m = arg_f64(args, 2);
             for (e, a) in out[at..].iter_mut().zip(atr) {
                 *e = ind::kcw_value(*e, a, m);

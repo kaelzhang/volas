@@ -76,7 +76,9 @@ impl<'a> Node<'a> {
         let mask = *words.get(2)? as usize;
         let count = *words.get(3)? as usize;
         let stride = *words.get(4)? as usize;
-        if mask >= 256 || count > reach || words.len() != 6 + len + (reach + stride) * mask.count_ones() as usize {
+        // The words are a caller's: every length they name is checked, never trusted.
+        let tails = reach.checked_add(stride)?.checked_mul(mask.count_ones() as usize)?;
+        if mask >= 256 || count > reach || Some(words.len()) != len.checked_add(6)?.checked_add(tails) {
             return None;
         }
         Some(Self { words, kernel: words.get(6..6 + len)?, reach, mask, count, stride, origin: *words.get(5)? as usize })
@@ -134,12 +136,29 @@ pub(super) fn capture(df: &DataFrame, cmd: &BoundCommand, end: usize, kernel: Ve
     let ops = Operands::rows(df, cmd.series, 0, end);
     ops.probe();
     if recursive {
-        let _ = super::initial_state::state_of(&ops, cmd.name, cmd.sub, cmd.args);
+        let _ = super::initial_state::state_of(&ops, cmd);
     } else {
         for (slot, default) in cmd.spec.series.iter().enumerate() { ops.f64(slot, default).ok()?; }
     }
     if ops.failed() { return None; }
     capture_read(&ops, cmd, end, kernel, recursive)
+}
+
+/// The complete rows a line must have read for its kernel state to be framed: a
+/// recursion's resume reach, a window line's reach or lookback. Before them a recursion
+/// carries its rows alone (the unseeded form) and a window line nothing — so no kernel
+/// state is built before them either ([`kept`]): a kernel's state is sized by its periods
+/// (a ring of its window, a seed tail of its warm-up), and what a frame carries is
+/// bounded by the rows it holds, whatever the periods.
+pub(super) fn kept_from(cmd: &BoundCommand, recursive: bool) -> usize {
+    if recursive { cmd.reach() } else { cmd.reach().max(cmd.spec.lookback_of(cmd.args)) }
+}
+
+/// Whether the rows `ops` reads are enough for `cmd`'s kernel state to be kept
+/// ([`kept_from`]).
+pub(super) fn kept(ops: &Operands, cmd: &BoundCommand) -> bool {
+    let recursive = cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
+    ops.len() >= kept_from(cmd, recursive)
 }
 
 /// Frame the states published by a kernel using its already-resolved input reads.
@@ -170,17 +189,17 @@ impl<'a> FrameEncoder<'a> {
             let inputs: Vec<_> = ops.reads().map(|(_, r)| volas_compute::missing::Input::known(r.view(), r.has_nonfinite())).collect();
             Cow::Owned(volas_compute::missing::CompleteRows::of(&inputs))
         }, Cow::Borrowed));
-        let reach = if recursive { cmd.reach() } else { cmd.reach().max(cmd.spec.lookback_of(cmd.args)) };
-        Self { reads, slots, header: [0.0, reach as f64, mask as f64, reach as f64, (reach + 1) as f64, ops.origin() as f64],
-            size: 6 + (2 * reach + 1) * slots, kernel_len: 0, reach,
-            warm_limit: 2 * (cmd.spec.lookback_of(cmd.args) + 1), rows }
+        let reach = kept_from(cmd, recursive);
+        Self { reads, slots, header: [0.0, reach as f64, mask as f64, reach as f64, reach.saturating_add(1) as f64, ops.origin() as f64],
+            size: reach.saturating_mul(2).saturating_add(1).saturating_mul(slots).saturating_add(6), kernel_len: 0, reach,
+            warm_limit: crate::lookback::warm_span(cmd.spec.lookback_of(cmd.args)), rows }
     }
 
     /// All seeded publications use the producing kernel's fixed wire width.
     pub fn with_kernel(mut self, kernel: &[f64]) -> Self {
         self.kernel_len = kernel.len();
         self.header[0] = kernel.len() as f64;
-        self.size += kernel.len();
+        self.size = self.size.saturating_add(kernel.len());
         self
     }
 
@@ -281,7 +300,7 @@ pub(super) fn resume(
             return Some(next);
         }
         let values = crate::complete::into_f64(crate::exec::execute_inputs(&gather, cmd).ok()?);
-        let kernel = super::initial_state::state_of(&gather, cmd.name, cmd.sub, cmd.args).unwrap_or_default();
+        let kernel = super::initial_state::state_of(&gather, cmd).unwrap_or_default();
         out.resize(at + end - from, f64::NAN);
         for (row, value) in rows.into_iter().zip(values.iter().skip(prev.count)) { out[at + row - local] = *value; }
         return capture_read(&gather, cmd, gather.len(), kernel, true);
@@ -311,9 +330,12 @@ pub(super) fn push_chain(chain: &mut Vec<f64>, state: &[f64], ring: impl Iterato
 
 pub(super) fn chain_node<'a>(chain: &'a [f64], at: &mut usize, span: usize) -> Option<(&'a [f64], &'a [f64])> {
     let len = *chain.get(*at)? as usize;
-    let state = chain.get(*at + 1..*at + 1 + len)?;
-    let ring = chain.get(*at + 1 + len..*at + 1 + len + span)?;
-    *at += 1 + len + span;
+    // the lengths are the chain's own words: checked, never trusted
+    let state_end = at.checked_add(1)?.checked_add(len)?;
+    let ring_end = state_end.checked_add(span)?;
+    let state = chain.get(*at + 1..state_end)?;
+    let ring = chain.get(state_end..ring_end)?;
+    *at = ring_end;
     Some((state, ring))
 }
 

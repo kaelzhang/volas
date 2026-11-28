@@ -60,7 +60,11 @@ pub fn replay(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize) -> Option
     if !supported(node) { return None; }
     let first = (cp.at + 1).checked_sub(df.origin())?;
     if first > end || end > df.height() { return None; }
-    if first == end { return Some((Column::f64(Vec::new()), cp.clone())); }
+    if first == end {
+        // no rows: no values, of the dtype the directive's own rows have
+        let none = crate::exec::execute(&df.slice_data(first, first), node).ok()?;
+        return Some((none, cp.clone()));
+    }
     if let Some(state) = &cp.state {
         let (values, state) = super::execute_resume(df, node, state, first, end, 0)?;
         return Some((values, Checkpoint { at: df.origin() + end - 1, state: Some(state.into()), raw: Vec::new() }));

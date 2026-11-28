@@ -135,7 +135,7 @@ pub fn parse(input: &str) -> Result<Rc<Ast>> {
         }
     }
     let (cst, nodes) = parse_tree(input)?;
-    let ast = Rc::new(crate::bind::finish(bind_node(&cst)?));
+    let ast = Rc::new(crate::bind::finish(bind_node(&cst)?)?);
     if memoize {
         let cost = memo_cost(input, nodes, &ast);
         if cost <= MEMO_MAX_BYTES {

@@ -29,9 +29,12 @@ pub fn execute_resume_step(
     df: &DataFrame,
     node: &Ast,
     prev_state: &[f64],
-    (row, _since): (usize, usize),
+    (row, since): (usize, usize),
     next: &mut [f64],
 ) -> Option<f64> {
+    if !super::holds_operands(df, node, row, since) {
+        return None;
+    }
     if super::chain::chained(node) {
         return super::chain::step(df, node, prev_state, row, next);
     }
@@ -158,9 +161,10 @@ pub(super) fn step_of(
         // kcw = 2·mult·ATR/EMA over the Keltner band's EMA + ATR pair
         ("kcw", _) => {
             let (h, l, c) = hlc()?;
-            let (n_ema, n_atr) = next.split_at_mut(1);
-            let ema = ind::ema_resume_one(&c, p(0), row, &prev[..1], n_ema)?;
-            let atr = ind::atr_resume_one(&h, &l, &c, p(1), row, &prev[1..2], n_atr)?;
+            // the pair of states: one that is not a pair is declined
+            let (n_ema, n_atr) = next.split_at_mut_checked(1)?;
+            let ema = ind::ema_resume_one(&c, p(0), row, prev.get(..1)?, n_ema)?;
+            let atr = ind::atr_resume_one(&h, &l, &c, p(1), row, prev.get(1..2)?, n_atr)?;
             Some(ind::kcw_value(ema, atr, arg_f64(args, 2)))
         }
         // the middle line is the EMA of close

@@ -23,6 +23,7 @@ mod chain;
 pub(crate) use chain::plan;
 mod history;
 mod initial_state;
+mod mavp;
 mod resume;
 mod scalar;
 mod states;
@@ -30,6 +31,8 @@ mod batch;
 mod state;
 mod row;
 mod window;
+#[cfg(test)]
+mod sweep_tests;
 
 pub use history::{capture, checkpoint, checkpoints, replay};
 pub use initial_state::initial_state;
@@ -81,9 +84,18 @@ fn recursive(cmd: &Command<Bound>) -> bool {
     cmd.args.spec.history(&cmd.args) == History::Recursive
 }
 
+/// Whether `df` holds the rows a continuation of `node` from its row `from` reads before
+/// it ([`Ast::operand_rows`]): that many, or every row its history has — one starting at
+/// `since`, at or after the frame's first row, has none before it. A frame that dropped
+/// rows the continuation reads cannot continue it: an operand evaluated over the rows
+/// left would read as still warming up, and a recursion would skip rows it has.
+fn holds_operands(df: &volas_core::DataFrame, node: &Ast, from: usize, since: usize) -> bool {
+    from >= node.operand_rows() || df.origin() <= since
+}
+
 /// The first frame row read by a continuation: a bounded operand window. Binding
 /// excludes recursive operands without carried state, so no resume reads from row 0
 /// merely because its inputs contain a missing row.
 fn window_start(node: &Ast, _cmd: &Command<Bound>, row: usize) -> usize {
-    row.saturating_sub(2 * (lookback(node) + 1))
+    row.saturating_sub(crate::lookback::warm_span(lookback(node)))
 }

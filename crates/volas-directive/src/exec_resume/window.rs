@@ -7,17 +7,26 @@
 //!
 //! The states and steps live next to their kernels in `volas_compute::raw`; this module
 //! binds a command's arguments and inputs to them. The commands composed of moving
-//! averages here (`apo`, `ppo`, `bias`, `dma`, `macdext`, `mavp`, `ma`) compose
-//! [`MaStage`] stages, as their dispatch arms compose `ma_typed`.
+//! averages here (`apo`, `ppo`, `bias`, `dma`, `macdext`, `ma`) compose
+//! [`MaStage`] stages, as their dispatch arms compose `ma_typed`; `mavp`'s stages are
+//! [`Mavp`]'s.
 
 use crate::exec::{arg_f64, arg_usize, hv_annualization, percent_oscillator};
 use crate::operands::Operands;
+use crate::complete::BoundCommand;
 use crate::types::ArgValue;
+use super::mavp::Mavp;
 use volas_compute::raw::indicators::{self as ind, BollLine, MaStage, LinregLine};
 
 /// The resumable state of the window or composite command `name` / `sub` over the rows `ops`
 /// reads, or `None` when it carries none (a pure per-window command).
-pub(crate) fn state(ops: &Operands, name: &str, sub: Option<&str>, args: &[ArgValue]) -> Option<Vec<f64>> {
+///
+/// The lines of generic averages are recursions at a recursive MA type; their states —
+/// sized by the averages' periods — are built only when the rows keep them
+/// ([`super::state::kept`]), after the arm has read its inputs.
+pub(crate) fn state(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
+    let (name, sub, args) = (cmd.name, cmd.sub, cmd.args);
+    let kept = super::state::kept(ops, cmd);
     let p = |i| arg_usize(args, i);
     let close = || ops.f64(0, "close").ok();
     let hl = || Some((ops.f64(0, "high").ok()?, ops.f64(1, "low").ok()?));
@@ -96,14 +105,21 @@ pub(crate) fn state(ops: &Operands, name: &str, sub: Option<&str>, args: &[ArgVa
         ("vr", _) => ind::vr_state(&close()?, &ops.f64(1, "volume").ok()?, p(0), ops.origin()),
         ("stoch", Some("k" | "d")) | ("stochf", Some("d")) => {
             let (h, l, c) = hlc()?;
+            if !kept { return None; }
             let (stages, k) = stoch_stages(name, sub, args);
             ind::stoch_state(&h, &l, &c, p(0), &stages[..k], ops.origin())
         }
-        ("apo" | "ppo" | "bias" | "dma" | "macdext" | "mavp", _) => {
-            if name == "mavp" { ops.f64_required(1).ok()?; }
+        ("mavp", _) => {
+            let (real, periods) = (close()?, ops.f64_required(1).ok()?);
+            if !kept { return None; }
+            Mavp::new(args).state(&real, &periods, ops.origin())
+        }
+        ("apo" | "ppo" | "bias" | "dma" | "macdext", _) => {
+            let rows = close()?.len();
+            if !kept { return None; }
             let mut prev = composite_initial(name, sub, args, ops.origin())?;
             let mut next = prev.clone();
-            for row in 0..close()?.len() {
+            for row in 0..rows {
                 composite_step(ops, name, sub, args, &prev, row, &mut next)?;
                 std::mem::swap(&mut prev, &mut next);
             }
@@ -244,9 +260,8 @@ pub(crate) fn step(
             let step = if ops.all_finite() { ind::stoch_step_complete } else { ind::stoch_step };
             step(&h, &l, &c, p(0), &stages[..k], row, prev, next)
         }
-        ("apo" | "ppo" | "bias" | "dma" | "macdext" | "mavp", _) => {
-            composite_step(ops, name, sub, args, prev, row, next)
-        }
+        ("mavp", _) => Mavp::new(args).step(&close()?, &ops.f64_required(1).ok()?, prev, row, next),
+        ("apo" | "ppo" | "bias" | "dma" | "macdext", _) => composite_step(ops, name, sub, args, prev, row, next),
         _ => None, // LCOV_EXCL_LINE every line whose spec declares a step has an arm
     }
 }
@@ -295,31 +310,16 @@ pub(super) fn averages(name: &str, sub: Option<&str>, args: &[ArgValue]) -> Opti
     })
 }
 
-/// The length of a composite command's state (`mavp`: one average per period).
+/// The length of a composite command's state.
 fn composite_len(name: &str, sub: Option<&str>, args: &[ArgValue]) -> Option<usize> {
-    if name == "mavp" {
-        let (lo, hi, mt) = (arg_usize(args, 0), arg_usize(args, 1), arg_usize(args, 2));
-        let stages: Option<usize> = (lo..=hi).map(|q| Some(MaStage::new(q, mt)?.state_len())).sum();
-        return Some(1 + stages?);
-    }
     let a = averages(name, sub, args)?;
     let smooth = a.smooth.map_or(0, |s| s.chained_len());
     Some(a.fast.state_len() + a.slow.state_len() + smooth)
 }
 
 /// A composite command's state before its first row, at absolute position `origin`:
-/// each average's own (a `mavp` average starts at its own first row, see
-/// [`mavp_step`]).
+/// each average's own.
 fn composite_initial(name: &str, sub: Option<&str>, args: &[ArgValue], origin: usize) -> Option<Vec<f64>> {
-    if name == "mavp" {
-        let (lo, hi, mt) = (arg_usize(args, 0), arg_usize(args, 1), arg_usize(args, 2));
-        let lb = ind::generic_ma_lookback(hi, mt);
-        let mut v = vec![0.0];
-        for q in lo..=hi {
-            v.extend(MaStage::new(q, mt)?.initial(origin + lb - ind::generic_ma_lookback(q, mt)));
-        }
-        return Some(v);
-    }
     let a = averages(name, sub, args)?;
     let mut v = a.fast.initial(origin);
     v.extend(a.slow.initial(origin));
@@ -343,9 +343,6 @@ fn composite_step(
         return None;
     }
     let data = ops.f64(0, "close").ok()?;
-    if name == "mavp" {
-        return mavp_step(&data, &ops.f64_required(1).ok()?, args, prev, row, next);
-    }
     let a = averages(name, sub, args)?;
     let term = |j: usize| data[j];
     let (lf, ls) = (a.fast.state_len(), a.slow.state_len());
@@ -365,43 +362,4 @@ fn composite_step(
             }
         }
     })
-}
-
-/// One row of `mavp` at `row`: every period's average advances (each started where its
-/// first value lands at the output start, as the dispatch arm does), and the row reads
-/// the one its `periods` value selects ([`ind::mavp_period`]; none for a missing one).
-/// `prev[0]` counts the rows seen.
-fn mavp_step(
-    real: &[f64],
-    periods: &[f64],
-    args: &[ArgValue],
-    prev: &[f64],
-    row: usize,
-    next: &mut [f64],
-) -> Option<f64> {
-    let (lo, hi, mt) = (arg_usize(args, 0), arg_usize(args, 1), arg_usize(args, 2));
-    let lb = ind::generic_ma_lookback(hi, mt);
-    let seen = prev[0] as usize;
-    next[0] = (seen + 1) as f64;
-    let mut at = 1;
-    let mut value = f64::NAN;
-    let want = ind::mavp_period(periods[row], lo, hi);
-    for q in lo..=hi {
-        let stage = MaStage::new(q, mt)?;
-        let len = stage.state_len();
-        let (s, n) = (&prev[at..at + len], &mut next[at..at + len]);
-        at += len;
-        let start = lb - ind::generic_ma_lookback(q, mt);
-        if seen < start {
-            n.copy_from_slice(s);
-            continue;
-        }
-        // the stage's own row `seen - start` is this frame's `row`
-        let off = seen - start;
-        let v = stage.step(off, |j| real[row + j - off], s, n)?;
-        if Some(q) == want {
-            value = v;
-        }
-    }
-    Some(if seen >= lb { value } else { f64::NAN })
 }

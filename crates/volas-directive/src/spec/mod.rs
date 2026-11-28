@@ -296,8 +296,57 @@ enum HistoryRule {
     Averages(&'static [(usize, usize)], History),
 }
 
+/// A count of rows in a line's reach arithmetic. A period is any integer its slot
+/// admits, so every sum and product here saturates: a reach past `usize` reads as more
+/// rows than any frame holds — never as a wrapped, small count. [`MAX_LOOKBACK`] then
+/// refuses such a directive where it is bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Rows(pub usize);
+
+impl std::ops::Add for Rows {
+    type Output = Rows;
+    fn add(self, other: Rows) -> Rows { Rows(self.0.saturating_add(other.0)) }
+}
+
+impl std::ops::Add<usize> for Rows {
+    type Output = Rows;
+    fn add(self, other: usize) -> Rows { Rows(self.0.saturating_add(other)) }
+}
+
+impl std::ops::Add<Rows> for usize {
+    type Output = Rows;
+    fn add(self, other: Rows) -> Rows { Rows(self.saturating_add(other.0)) }
+}
+
+impl std::ops::Sub<usize> for Rows {
+    type Output = Rows;
+    fn sub(self, other: usize) -> Rows { Rows(self.0.saturating_sub(other)) }
+}
+
+impl std::ops::Mul<Rows> for usize {
+    type Output = Rows;
+    fn mul(self, other: Rows) -> Rows { Rows(self.saturating_mul(other.0)) }
+}
+
+impl std::ops::Mul<usize> for Rows {
+    type Output = Rows;
+    fn mul(self, other: usize) -> Rows { Rows(self.0.saturating_mul(other)) }
+}
+
+impl std::ops::Div<usize> for Rows {
+    type Output = Rows;
+    fn div(self, other: usize) -> Rows { Rows(self.0 / other) }
+}
+
+/// The longest lookback a directive may have: the most rows a float64 column can hold
+/// (an allocation is at most `isize::MAX` bytes). A longer one can be met by no frame, so
+/// binding refuses it ([`crate::bind`]) — and every reach derived from a bound
+/// directive's lookback (a resume's, a recompute window's `2·(lookback + 1)`) is far
+/// inside `usize`.
+pub const MAX_LOOKBACK: usize = isize::MAX as usize / std::mem::size_of::<f64>();
+
 /// A command line's lookback (warm-up rows) from its bound arguments.
-pub type Lookback = fn(&[ArgValue]) -> usize;
+pub type Lookback = fn(&[ArgValue]) -> Rows;
 
 /// The command a line runs as under its bound arguments, with that command's own
 /// arguments (`None` when it runs as itself).
@@ -471,7 +520,7 @@ impl CommandSpec {
     /// The lookback under the bound arguments `args`: the rows before its first value.
     pub fn lookback_of(&self, args: &[ArgValue]) -> usize {
         match self.lookback {
-            LookbackRule::Of(f) => f(args),
+            LookbackRule::Of(f) => f(args).0,
             LookbackRule::Fixed(rows) => rows,
         }
     }
@@ -489,8 +538,8 @@ impl CommandSpec {
 
     /// Complete input rows a resume reads before its first new row.
     pub fn resume_reach(&self, args: &[ArgValue]) -> usize {
-        if let Some(reads) = self.resume_inputs { return reads(args); }
-        if self.reads_past() { self.lookback_of(args) + 1 } else { self.resume_before }
+        if let Some(reads) = self.resume_inputs { return reads(args).0; }
+        if self.reads_past() { self.lookback_of(args).saturating_add(1) } else { self.resume_before }
     }
 
     pub(crate) fn resume_rows(mut self, rows: usize) -> Self {

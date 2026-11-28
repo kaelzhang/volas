@@ -48,10 +48,11 @@ pub(crate) fn plan(node: &BoundNode) -> Continuation {
     let own_only = nodes.len() == 1 && std::ptr::eq(nodes[0], node);
     if !nodes.is_empty() && !own_only {
         return Continuation::Chain(ChainPlan {
-            nodes: (0..nodes.len()).map(|k| crate::bind::finish(own_node(&nodes, k))).collect(),
+            // each a part of the tree being sealed, whose lookback bounds its own
+            nodes: (0..nodes.len()).map(|k| Ast::bound(own_node(&nodes, k))).collect(),
             top: Box::new(substitute(node, &nodes)),
             names: (0..nodes.len()).map(hidden).collect(),
-            span: 2 * (lookback_node(node) + 1),
+            span: crate::lookback::warm_span(lookback_node(node)),
             frame_span: lookback_node(&substitute(node, &nodes)).max(nodes.iter().enumerate().map(|(k, _)| {
                 let own = own_node(&nodes, k);
                 as_command(&own).expect("own_node constructs a command").series.iter().map(lookback_node).max().unwrap_or(0)

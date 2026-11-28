@@ -336,19 +336,24 @@ pub type Cst = Node<Vec<Option<String>>>;
 pub struct Ast {
     root: BoundNode,
     continuation: Continuation,
+    operand_rows: usize,
 }
 
 impl Ast {
     // Only the binder publishes executable trees; this constructor is crate-private.
     pub(crate) fn bound(root: BoundNode) -> Self {
         let continuation = crate::exec_resume::plan(&root);
-        Self { root, continuation }
+        let operand_rows = crate::lookback::operand_rows(&root, &continuation);
+        Self { root, continuation, operand_rows }
     }
 
     /// Read the validated root. A detached clone is not an executable directive.
     pub fn node(&self) -> &Node<Bound> { &self.root }
     /// The continuation selected once when this directive was bound.
     pub fn continuation(&self) -> &Continuation { &self.continuation }
+    /// The rows of its history a continuation reads before its first new row — the rows
+    /// a frame must hold before it (0 with no continuation). Decided once, at binding.
+    pub fn operand_rows(&self) -> usize { self.operand_rows }
 }
 
 impl PartialEq for Ast {

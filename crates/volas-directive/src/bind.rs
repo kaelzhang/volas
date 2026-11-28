@@ -17,7 +17,7 @@
 
 use crate::spec::{
     canon_sub, command_spec, is_command, normalize, CommandSpec, HV_SESSION_MINUTES,
-    HV_TRADING_DAYS,
+    HV_TRADING_DAYS, MAX_LOOKBACK,
 };
 use crate::types::{ArgValue, Ast, Bound, BoundNode, Command, Cst, Form, FormArgs, Node};
 use volas_core::{Result, VolasError};
@@ -143,7 +143,7 @@ pub fn bind_command(
     args: &[Option<String>],
     series: &[Cst],
 ) -> Result<Ast> {
-    bind_command_node(name, sub, args, series).map(|cmd| finish(Node::Command(cmd)))
+    finish(Node::Command(bind_command_node(name, sub, args, series)?))
 }
 
 /// The command a bare `name` runs as: every argument at its default, the spelling kept.
@@ -194,11 +194,24 @@ pub fn bind_frame(node: &Ast, is_column: &impl Fn(&str) -> bool, directive: &str
 /// expression levels use this one resolver; a resolved data node never becomes a
 /// command again when continuation or lookback facts are selected.
 pub fn bind_frame_resolved(node: &Ast, resolve: &impl Fn(&str) -> Option<String>, _directive: &str) -> Result<Ast> {
-    bind_frame_node(node.node(), resolve).map(finish)
+    finish(bind_frame_node(node.node(), resolve)?)
 }
 
-/// Seal a validated tree together with its continuation decision.
-pub(crate) fn finish(node: BoundNode) -> Ast { Ast::bound(node) }
+/// Seal a validated tree together with its continuation decision. The last check of a
+/// directive is on the whole tree: its lookback — each command's own (saturating
+/// arithmetic on its periods) summed down its operands — must be one a frame can meet
+/// ([`MAX_LOOKBACK`]). Past it no frame can ever hold a value of the directive, and the
+/// row arithmetic of every consumer is only defined below it.
+pub(crate) fn finish(node: BoundNode) -> Result<Ast> {
+    let lookback = crate::lookback::lookback_node(&node);
+    if lookback > MAX_LOOKBACK {
+        return Err(VolasError::Value(format!(
+            "\"{}\" needs more rows before its first value than a frame can hold (at most {MAX_LOOKBACK})",
+            crate::stringify::stringify_node(&node)
+        )));
+    }
+    Ok(Ast::bound(node))
+}
 
 fn bind_frame_node(node: &BoundNode, resolve: &impl Fn(&str) -> Option<String>) -> Result<BoundNode> {
     let canonical = crate::stringify::stringify_node(node);

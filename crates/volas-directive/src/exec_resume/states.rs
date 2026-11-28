@@ -94,8 +94,8 @@ fn one_pass(df: &DataFrame, node: &Ast, marks: &[usize]) -> Option<WithAnchors> 
     }
     let crate::types::Continuation::Own(cmd) = node.continuation() else { return None; };
     let h = df.height();
-    let head = 2 * (lookback(node) + 1);
-    if h < head + 2 { return None; }
+    let head = crate::lookback::warm_span(lookback(node));
+    if h < head.saturating_add(2) { return None; }
     let bc = super::bound(cmd);
     if bc.spec.history(bc.args) == crate::spec::History::Recursive {
         if let Some(pass) = super::batch::recursive_pass(df, &bc, marks) { return Some(pass); }

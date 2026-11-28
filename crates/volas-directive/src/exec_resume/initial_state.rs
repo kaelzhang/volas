@@ -3,7 +3,8 @@
 
 use crate::exec::{arg_f64, arg_usize};
 use crate::operands::Operands;
-use crate::types::{ArgValue, Ast};
+use crate::complete::BoundCommand;
+use crate::types::Ast;
 use volas_compute::raw::indicators as ind;
 use volas_core::DataFrame;
 
@@ -27,18 +28,27 @@ pub fn initial_state(df: &DataFrame, node: &Ast, end: usize) -> Option<Vec<f64>>
     }
     let crate::types::Continuation::Own(cmd) = node.continuation() else { return None; };
     let end = end.min(df.height());
-    let (name, sub, args) = (cmd.name.as_str(), cmd.sub.as_deref(), &cmd.args.values[..]);
-    if recursive(cmd) {
-        let kernel = crate::complete::state(df, &cmd.series, end, |ops| state_of(ops, name, sub, args)).unwrap_or_default();
-        return super::state::capture(df, &bound(cmd), end, kernel, true);
+    let recursive = recursive(cmd);
+    let cmd = &bound(cmd);
+    if recursive {
+        let kernel = crate::complete::state(df, cmd.series, end, |ops| state_of(ops, cmd)).unwrap_or_default();
+        return super::state::capture(df, cmd, end, kernel, true);
     }
-    let ops = Operands::rows(df, &cmd.series, 0, end);
-    let kernel = super::window::state(&ops, name, sub, args).or_else(|| state_of(&ops, name, sub, args))?;
-    super::state::capture(df, &bound(cmd), end, kernel, false)
+    let ops = Operands::rows(df, cmd.series, 0, end);
+    if !super::state::kept(&ops, cmd) {
+        return None; // a window line frames no state before its reach
+    }
+    let kernel = super::window::state(&ops, cmd).or_else(|| state_of(&ops, cmd))?;
+    super::state::capture(df, cmd, end, kernel, false)
 }
 
-/// The final state of the bound command `name`/`sub` over every row `ops` reads.
-pub(super) fn state_of(ops: &Operands, name: &str, sub: Option<&str>, args: &[ArgValue]) -> Option<Vec<f64>> {
+/// The final state of the bound command `cmd` over every row `ops` reads. A state sized
+/// by the command's periods is built only when those rows keep it
+/// ([`super::state::kept`]) — after the arm has read its inputs, which a recursion's
+/// frame records.
+pub(super) fn state_of(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
+    let (name, sub, args) = (cmd.name, cmd.sub, cmd.args);
+    let kept = super::state::kept(ops, cmd);
     match (name, sub) {
         ("obv", _) => {
             let real = ops.f64(0, "close").ok()?;
@@ -63,9 +73,11 @@ pub(super) fn state_of(ops: &Operands, name: &str, sub: Option<&str>, args: &[Ar
         }
 
         ("crsi", _) => ind::crsi_final_state(&ops.f64(0, "close").ok()?, arg_usize(args, 0), arg_usize(args, 1), arg_usize(args, 2)),
-        ("stoch_momentum", sub) => ind::stoch_momentum_final_state(
-            &ops.f64(0, "high").ok()?, &ops.f64(1, "low").ok()?, &ops.f64(2, "close").ok()?,
-            arg_usize(args, 0), arg_usize(args, 1), sub.map(|_| arg_usize(args, 2))),
+        ("stoch_momentum", sub) => {
+            let (high, low, close) = (ops.f64(0, "high").ok()?, ops.f64(1, "low").ok()?, ops.f64(2, "close").ok()?);
+            if !kept { return None; }
+            ind::stoch_momentum_final_state(&high, &low, &close, arg_usize(args, 0), arg_usize(args, 1), sub.map(|_| arg_usize(args, 2)))
+        }
 
         // Group A cumulative / EMA-recursion family (volas-exclusive).
         ("pvt", _) => {
@@ -328,8 +340,10 @@ pub(super) fn state_of(ops: &Operands, name: &str, sub: Option<&str>, args: &[Ar
         // StochRSI — carry the RSI Wilder pair + the recent RSI tail feeding the windows.
         ("stochrsi", Some(line @ ("k" | "d"))) => {
             let is_d = line == "d";
+            let close = ops.f64(0, "close").ok()?;
+            if !kept { return None; }
             ind::stochrsi_final_state(
-                &ops.f64(0, "close").ok()?,
+                &close,
                 arg_usize(args, 0),
                 arg_usize(args, 1),
                 is_d,
@@ -361,6 +375,6 @@ pub(super) fn state_of(ops: &Operands, name: &str, sub: Option<&str>, args: &[Ar
             )
         }
 
-        _ => super::window::state(ops, name, sub, args),
+        _ => super::window::state(ops, cmd),
     }
 }
