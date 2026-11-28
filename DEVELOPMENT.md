@@ -62,21 +62,28 @@ benchmark-only dependencies are installed.
 
 ### Timezone data
 
-Named zones read the tzdb release that `chrono-tz` bundles. Its compiled tables hold
-explicit transitions through 2099; from 2100 a zone follows its TZif footer rule (a
-POSIX TZ string, as Python's `zoneinfo` does), which
-`crates/volas-core/src/tz/footers.rs` records for every zone. After upgrading
-`chrono-tz`, regenerate that file from the new release (needs `zic`):
+volas bundles no timezone database and has nothing to regenerate when the IANA
+database changes. A named zone is compiled from its TZif file the first time the
+process uses it:
 
-```sh
-python scripts/gen_tz_footers.py
-```
+- **Python** — `volas/_timezone.py` resolves the key the way the standard
+  `zoneinfo` module does: the first directory of `zoneinfo.TZPATH` that holds the
+  file, then the `tzdata` package (a runtime dependency of the wheel). It hands the
+  bytes, their source and the release (`# version` in that directory's `tzdata.zi`,
+  or `tzdata.IANA_VERSION`) to the kernel through `Tz::from_tzif`.
+- **Rust** — `Tz::parse` (`crates/volas-core/src/tz.rs`) reads a named zone's file
+  from the directory named by `TZDIR`, or from the usual system zoneinfo directories.
 
-The file's header records the tzdb release and the `zic` that compiled it (the current
-file: tzdb 2025b, `zic (tzcode) 2022g`, the one macOS ships). Any `zic` that compiles the
-release will do: the `footers_*` tests in `volas-core` check that the file comes from the
-bundled release and that each footer continues the table exactly, so they fail until the
-file is regenerated after an upgrade.
+The kernel compiles the file's explicit transitions and, past the last one, its
+footer rule (a POSIX TZ string, as `zoneinfo` does). A key keeps the rules of its
+first use for the life of the process, so existing frames never change under a
+data update: configure the sources before the first timezone use and restart the
+process to pick up new data. `volas.tz_database(key)` reports the source and the
+release in use; the deployment guidance is in
+[Reproducible timezone deployment](docs/cumulation.md#reproducible-timezone-deployment).
+
+To test against another IANA release, install that `tzdata` version (or point
+`PYTHONTZPATH` / `TZDIR` at a compiled zoneinfo tree) and run the suite.
 
 ### Releasing
 
