@@ -35,10 +35,10 @@ impl PyRow {
         np_scalar_to_py(py, col, 0)
     }
 
-    /// The row's values as a ``(1, n_columns)`` float64 NumPy array. Only valid for
+    /// The row's values as a 1-D ``(n_columns,)`` float64 NumPy array. Only valid for
     /// an all-numeric row — a str / datetime cell cannot be represented as float64
-    /// without a silent NaN, so it errors (contract R2 / C4); read those via
-    /// ``to_dict()`` or ``row[col]`` instead.
+    /// without a silent NaN, so it errors; read those via ``to_dict()`` or
+    /// ``row[col]`` instead.
     ///
     /// Returns:
     ///     numpy.ndarray

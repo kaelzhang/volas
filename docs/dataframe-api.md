@@ -3,24 +3,22 @@
 ## Usage
 
 ```py
-from volas import (
-    DataFrame, Series, read_csv, to_datetime, TimeFrame, Timestamp,
-)
+from volas import DataFrame, Series, read_csv, to_datetime, TimeFrame, Timestamp
 ```
 
 The sub-sections below follow volas's public surface in order: the `DataFrame`
 class, then its instance methods, its static methods, the other classes, and the
 top-level package functions — closing with the rest of the **pandas-compatible**
 API that behaves exactly as it does in pandas. (A top-level name imported from
-`volas`, such as `read_csv`, is written without a `volas.`
-prefix.)
+`volas`, such as `read_csv`, is written without a `volas.` prefix.)
 
-### DataFrame(data, columns=None, time_frame=None, cumulators=None)
+### DataFrame(data, columns=None, index=None, time_frame=None, cumulators=None, dtype=None, window=None, max_lookback=None)
 
 `DataFrame` has a **pandas-compatible API**, so if you are familiar with
 `pandas.DataFrame`, you are already ready to use volas. Unlike pandas, volas is
 backed by a Rust kernel and has no pandas runtime dependency.
 
+<!-- doc-example: illustrative -->
 ```py
 df = read_csv('stock.csv')
 ```
@@ -30,22 +28,17 @@ We can use `[]`, which is called **pandas indexing** (a.k.a.
 indexing with `colname` (the column name of the `DataFrame`), we could also do
 indexing by `directive`s.
 
+<!-- doc-example: illustrative -->
 ```py
 df[directive]                  # Gets a Series
 
 df[[directive0, directive1]]   # Gets a DataFrame
 ```
 
-
 We have an example to show the most basic indexing using `[directive]`
 
 ```py
-df = DataFrame({
-    'open' : ...,
-    'high' : ...,
-    'low'  : ...,
-    'close': [5, 6, 7, 8, 9]
-})
+df = DataFrame({'close': [5, 6, 7, 8, 9]})
 
 df['ma:2']
 
@@ -84,9 +77,8 @@ Which gets the 2-period simple moving average on column `"close"`.
   is refreshed first), never continued; a bounded-window source gives its visible rows.
   On a DataFrame source, valid directives are computed on first request; an invalid entry raises the same error as `df[[...]]`, with no partial source changes. Source cache writes are committed only after every constructor argument, including window declarations, succeeds.
   Dict sources require existing keys (`KeyError` for a missing key). Duplicate identities raise, an empty list keeps no column, and absent columns are never silently filled.
-  With `index=`, `dtype=`
-  or `window=`, a source `DataFrame` is read like any bulk read: it raises while one
-  of its cached directive columns is stale.
+  With `index=`, `dtype=` or `window=`, a source `DataFrame` is read like any bulk read:
+  it raises while one of its cached directive columns is stale.
 - **index** `Optional[list | np.ndarray] = None` Row labels (int64, string or datetime),
   one per row. A label names one row: a repeated label raises `ValueError`, consecutive
   or not. Datetime labels must strictly increase and cannot contain NaT; missing or out-of-order labels raise `ValueError` at construction. `set_index`, `read_csv(index_col=...)` and
@@ -114,6 +106,8 @@ Which gets the 2-period simple moving average on column `"close"`.
   batch `cumulate` agree. A `datetime` column has no `'sum'`, and a `bool` / `str`
   column only `'first'` / `'last'`; an unsupported pair is rejected when the frame
   is built (see [Cumulation](cumulation.md)).
+- **dtype** `Optional[str] = None` Cast every column to this one dtype at construction
+  (e.g. `'float32'`), like pandas `DataFrame(data, dtype=...)`.
 - **window** `Optional[int] = None` Make this a **bounded rolling-window** frame
   showing only the last `window` rows (see [Bounded rolling window](#bounded-rolling-window)).
   Requires `max_lookback`.
@@ -124,9 +118,9 @@ Which gets the 2-period simple moving average on column `"close"`.
   directives** to **declare** them: the margin is the largest of their
   lookbacks (e.g. `['atr:14', 'ma:50']` → margin 49), and each is computed at
   construction over all the given rows and cached — a running accumulator or a recursive
-  one (`ma`, EMA, Wilder
-  smoothing, a cumulative line, …) can only be computed this way. Or pass an **int**: the
-  margin alone, declaring nothing. A raw-column directive (`'close'`) is also valid:
+  one (`ma`, EMA, Wilder smoothing, a cumulative line, …) can only be computed this way.
+  Or pass an **int**: the margin alone, declaring nothing. A raw-column directive
+  (`'close'`) is also valid:
   its lookback is zero and it stays a data column. Equivalent spellings of a physical
   data column are also data declarations, with no computed warm-up. Unknown columns (`'ma50'`) and an
   empty list are rejected, and so is a
@@ -143,6 +137,12 @@ holds twice that it drops its head back to it, amortized O(1) per bar. Every ind
 it computes equals what an unbounded frame fed the same rows computes, **bit for bit**,
 across every drop, re-sent row, missing value and write.
 
+<!-- doc-example: setup
+bars = sample_bars()
+seed, feed = bars.iloc[:300].cumulate('15m'), [bars.iloc[i:i + 1] for i in range(300, 600)]
+history, stream, one_minute, new_candle_1m = bars.iloc[:300], feed, bars.iloc[:-1], bars.iloc[-1:]
+pandas_df, model = bars.to_pandas(), np.sum
+-->
 ```py
 # A bounded 30-bar window; the margin is sized from the indicators you declare.
 wf = DataFrame(seed, time_frame='15m', window=30, max_lookback=['atr:14'])
@@ -315,6 +315,7 @@ A null string slot's bytes are unspecified in Arrow and are never read.
 - **data** the Arrow source — any object implementing `__arrow_c_stream__`.
 - **copy** keyword-only `bool = False`. `True` takes an owned snapshot, including multi-chunk sources. `False` borrows matching numeric and dense ns-datetime buffers. Arrow data is immutable. The producer and every alias must never write borrowed memory again while any imported object or view survives. Other layouts still copy.
 
+<!-- doc-example: illustrative -->
 ```py
 df = DataFrame.from_arrow(pa_table)        # pyarrow.Table     -> DataFrame
 df = DataFrame.from_arrow(polars_df)       # polars.DataFrame  -> DataFrame
@@ -323,7 +324,7 @@ df = DataFrame.from_arrow(polars_df)       # polars.DataFrame  -> DataFrame
 > Arrow is **not** accepted by the `DataFrame(data=...)` constructor (which takes a
 > `dict` or another `DataFrame`); use `from_arrow` for whole Arrow tables. Arrow arrays inside a `dict` are supported and copied.
 
-### df.exec(directive: str) -> np.ndarray
+### df.exec(directive: str, dtype=None, na_value=None) -> np.ndarray
 
 Evaluates the given directive and returns its values as a numpy ndarray. It is a
 pure, **stateless** evaluation — the frame is never modified (no column is
@@ -333,9 +334,15 @@ fresh even while the frame is stale (see
 [Names](directives.md#names-a-data-column-or-a-built-in-command)). A bounded-window
 frame returns its visible rows.
 
+The result is exported exactly like [`series.to_numpy`](series-api.md): **dtype**
+`str | None = None` is the NumPy dtype to export as, and **na_value** the value of each
+missing cell. A boolean result holding a missing truth (the warm-up rows of
+`'close > ma:20'`) raises unless one of them says what a missing cell is.
+
 ```py
 # Compute the directive without touching the frame
 df.exec('ma:20')
+df.exec('close > ma:20', na_value=False)
 ```
 
 The difference between `df[directive]` and `df.exec(directive)` is that
@@ -361,12 +368,7 @@ to look like a directive (e.g. `"ma:5"`) can never silently trigger a
 computation.
 
 ```py
-df = DataFrame({
-    'open' : ...,
-    'high' : ...,
-    'low'  : ...,
-    'close': [5, 6, 7, 8, 9]
-})
+df = DataFrame({'close': [5, 6, 7, 8, 9]})
 
 df.get_column('close')
 # 0    5
@@ -388,6 +390,7 @@ possible. Use `copy()` first when the original frame must stay unchanged.
 (a `RangeIndex` auto-increments). The dict form is the fast live path — it builds the
 bar straight into the frame with no per-bar 1-row `DataFrame`:
 
+<!-- doc-example: illustrative -->
 ```python
 df.append({'time_key': ts, 'open': o, 'high': h, 'low': l, 'close': c, 'volume': v})
 ```
@@ -479,12 +482,7 @@ Cumulate (resample) the data frame to a coarser `time_frame`, returning a new
 - **cumulators?** `dict[str, str] | None = None` per-column aggregator overrides
   (e.g. `{'amount': 'sum'}`). Defaults to OHLCV semantics (`open`=first, `high`=max,
   `low`=min, `close`=last, `volume`=sum; any other column `last`). Each dict **value**
-  is one of:
-  - `'first'` — the first value in the bucket
-  - `'last'` — the last value in the bucket
-  - `'max'` — the maximum
-  - `'min'` — the minimum
-  - `'sum'` — the sum
+  is `'first'`, `'last'`, `'max'`, `'min'` or `'sum'`, as for the constructor's `cumulators`.
 
   Every aggregate of a bucket holding a missing value is missing, and an aggregator
   the column's dtype does not support raises up front (see
@@ -530,6 +528,9 @@ Since `append` is lazy, the cache becomes fresh in one of two ways:
   of silently returning stale values, and you control when the (bounded) refresh
   cost is paid — which matters on a latency-sensitive live path.
 
+<!-- doc-example: setup
+df, new_bar = bars.iloc[:-1], bars.iloc[-1:]
+-->
 ```py
 df['ma:20']              # cache + read the 20-period SMA (fresh)
 df.append(new_bar)       # lazy: the new row's ma:20 is now stale
@@ -694,8 +695,9 @@ name containing a NUL byte cannot cross the Arrow C interface and raises `ValueE
 import pyarrow as pa
 tbl = df.to_arrow()        # -> pyarrow.Table (shares the column buffers)
 tbl = pa.table(df)         # identical, via the __arrow_c_stream__ protocol
-pdf = pl.from_dataframe(df)  # polars reads it through the same protocol
 ```
+
+polars reads the frame through the same protocol: `polars.from_dataframe(df)`.
 
 Returns a `pyarrow.Table`. See [Arrow & DLPack interop](interop.md#arrow--dlpack-interop-zero-copy)
 for the full zero-copy contract and the DLPack export.
@@ -851,8 +853,8 @@ its last row is their cumulation. On a tf-aware frame:
 df = history.cumulate('5m')   # a tf-aware 5m frame (history is finer, e.g. 1m)
 for bar in stream:            # each `bar` is a finer DataFrame
     df.append(bar)            # folds into the forming 5m bar
+    df['macd']                # indicators over the cumulated frame (refreshes its tail)
     df.iloc[-1]               # the live, still-forming bar
-    df['macd']               # indicators over the cumulated frame
 ```
 
 volas cannot tell how your rows were produced, so it relies on two conventions and
@@ -894,12 +896,10 @@ dtypes — a fast, pandas-subset CSV reader.
   - an IANA timezone name, e.g. `'America/New_York'` / `'Asia/Shanghai'` / `'UTC'`
 - **date_unit?** `str | None = None` read `index_col` as an epoch number in this unit,
   exactly from its text (absolute UTC, a fractional epoch kept to the nearest
-  nanosecond; `tz` then only sets the display zone). One of:
-  - `'s'` — seconds
-  - `'ms'` — milliseconds
-  - `'us'` — microseconds
-  - `'ns'` — nanoseconds
+  nanosecond; `tz` then only sets the display zone). One of `'s'` (seconds), `'ms'`
+  (milliseconds), `'us'` (microseconds) and `'ns'` (nanoseconds).
 
+<!-- doc-example: illustrative -->
 ```py
 from volas import read_csv
 
@@ -921,11 +921,8 @@ int column) becomes `NaT`, like `pd.to_datetime`.
 - **obj** the values to convert — numeric epochs, datetime strings, or an
   already-datetime `Series` (returned unchanged).
 - **unit?** `str = 'ns'` the epoch unit for **numeric** input (sub-unit fractions are
-  preserved, like `pd.to_datetime`). One of:
-  - `'s'` — seconds
-  - `'ms'` — milliseconds
-  - `'us'` — microseconds
-  - `'ns'` — nanoseconds (the default)
+  preserved, like `pd.to_datetime`). One of `'s'` (seconds), `'ms'` (milliseconds),
+  `'us'` (microseconds) and `'ns'` (nanoseconds, the default).
 - **format?** `str | None = None` an explicit datetime format for **string** input
   (pandas `format=`, e.g. `'%Y-%m-%d %H:%M:%S'`) — faster and unambiguous; ignored for
   numeric input. Any `strftime`/`strptime` directive string; `None` auto-infers. Every
@@ -941,6 +938,9 @@ Naive strings parse as UTC and offset-aware strings (`…+08:00`) are absolute. 
 *display* the resulting index in a zone, make it the index and tag the zone with
 `tz_localize` / `tz_convert` (see [Timezones](cumulation.md#timezones)).
 
+<!-- doc-example: setup
+df = DataFrame({'time': [1704187800, 1704187860], 'close': [100.0, 100.5]})
+-->
 ```py
 from volas import to_datetime
 

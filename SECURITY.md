@@ -2,8 +2,7 @@
 
 ## Supported versions
 
-volas is pre-1.x in API-stability terms (currently published as Beta). Security
-fixes target the latest released version on PyPI.
+Security fixes target the latest released version on PyPI and crates.io.
 
 ## Reporting a vulnerability
 

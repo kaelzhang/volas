@@ -5,6 +5,9 @@
 pandas is **not** a runtime dependency; these bridges import it lazily, only when
 called, so `import volas` stays pandas-free.
 
+<!-- doc-example: setup
+pandas_df = df.to_pandas()
+-->
 ```py
 from volas import DataFrame
 
@@ -59,6 +62,9 @@ pandas `datetime64[ns, Asia/Shanghai]` column comes back `datetime64[ns, UTC]` (
 same instants). Restore the zone by converting — in pandas, or in volas through the
 index:
 
+<!-- doc-example: setup
+df = DataFrame({'t': to_datetime(['2024-01-02 09:30', '2024-01-02 09:31']), 'close': [1.0, 2.0]})
+-->
 ```py
 pdf = df.to_pandas()
 pdf['t'] = pdf['t'].dt.tz_convert('Asia/Shanghai')      # pandas: restate the zone
@@ -76,6 +82,11 @@ A volas column owns one contiguous buffer per dtype (Arrow-native string layout
 included), so it crosses to Arrow and DLPack consumers **without a copy** — the
 consumer borrows the same bytes, kept alive by volas.
 
+<!-- doc-example: setup
+import pyarrow
+pa_array = pyarrow.array([1.0, 2.0])
+pa_table = pyarrow.table({'close': pa_array})
+-->
 ```py
 import pyarrow as pa, numpy as np
 
@@ -154,8 +165,11 @@ export), so a downstream `is_null` / `null_count` sees them all consistently. DL
 an integer `to_numpy` have no null channel, so they raise on a missing value — pass
 `na_value=`, or use the Arrow path, which carries the null bitmap losslessly:
 
+<!-- doc-example: setup
+df = DataFrame({'qty': [1, None, 3]})
+-->
 ```py
-df['qty'].to_numpy(dtype='int64')                # raises if any value is NA (pandas-aligned)
+df['qty'].to_numpy(dtype='int64')                # ValueError when any value is NA (pandas-aligned)
 df['qty'].to_numpy(dtype='int64', na_value=0)    # or fill the holes with na_value
 pa.array(df['qty'])                              # lossless: keeps int64 + the null bitmap
 ```

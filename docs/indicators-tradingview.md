@@ -5,7 +5,7 @@ The full indicator index is [INDICATORS.md](https://github.com/kaelzhang/volas/b
 These directives mirror TradingView **Pine Script** `ta.*` indicators that have
 no TA-Lib equivalent. Each is validated against the canonical Pine formula
 (and, where the convention agrees, against `pandas-ta`). Argument notation is
-the same as the [TA-Lib-compatible](https://github.com/kaelzhang/volas/blob/main/INDICATORS.md#ta-lib-compatible-directives) table:
+the same as the [TA-Lib-compatible](indicators-talib.md) table:
 `<name=value>` is an optional argument with its default; a `<name>` **without
 an equals sign is required**.
 

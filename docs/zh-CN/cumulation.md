@@ -6,6 +6,12 @@
 
 假设有一个 csv 文件，里面是某只股票的 1 分钟 K 线数据：
 
+<!-- doc-example: setup
+minutes = [0, 1, 2, 3, 4, 4, *range(5, 20)]
+rows = [f'2020-01-01 00:{m:02d}:00,329.4,331.6,327.6,328.8,14202519' for m in minutes]
+csv_path = 'kline_1m.csv'
+open(csv_path, 'w').write('\n'.join(['date,open,high,low,close,volume', *rows]) + '\n')
+-->
 ```py
 csv = read_csv(csv_path)
 
@@ -29,6 +35,10 @@ print(csv)
 
 在原始数据中为每个时间戳保留最终记录后，读取整理好的 csv，并把 `date` 列解析为 `DatetimeIndex`：
 
+<!-- doc-example: setup
+del rows[4]
+open(csv_path, 'w').write('\n'.join(['date,open,high,low,close,volume', *rows]) + '\n')
+-->
 ```py
 df = read_csv(
     csv_path,
@@ -47,8 +57,7 @@ print(df)
 2020-01-01 00:19:00  327.0  327.2  322.0  323.0  15086985
 ```
 
-此时，这个 data frame 已经带上了
-[`DatetimeIndex`](https://pandas.pydata.org/docs/reference/api/pandas.DatetimeIndex.html)。
+此时，这个 data frame 已经带上了 [`DatetimeIndex`](https://pandas.pydata.org/docs/reference/api/pandas.DatetimeIndex.html)。
 
 但它还不是 5 分钟 K 线；需要显式累积：
 
@@ -68,24 +77,22 @@ print(df_5m)
 2020-01-01 00:15:00  330.0  335.2  322.0  323.0  82452902.0
 ```
 
-`cumulate` 默认采用 OHLCV 语义：`open`=first、`high`=max、`low`=min、
-`close`=last、`volume`=sum；**其他列默认回退为 `last`**。可以用 `cumulators=`
-覆盖某列的聚合器。最常见的场景是非 OHLCV 列本应求和，却会默认成 `last`，例如成交额（`amount`）列：
+`cumulate` 默认采用 OHLCV 语义：`open`=first、`high`=max、`low`=min、`close`=last、`volume`=sum；**其他列默认回退为 `last`**。可以用 `cumulators=` 覆盖某列的聚合器。最常见的场景是非 OHLCV 列本应求和，却会默认成 `last`，例如成交额（`amount`）列：
 
+<!-- doc-example: setup
+df['amount'] = df['close'] * df['volume']
+-->
 ```py
 df.cumulate('1h', cumulators={'amount': 'sum'})
 ```
 
 支持的聚合器包括 `first`、`max`、`min`、`last` 和 `sum`。
 
-`time_frame` 可以是字符串标签，也可以是 `TimeFrame` 常量；完整列表见
-[TimeFrame](#timeframe)。
+`time_frame` 可以是字符串标签，也可以是 `TimeFrame` 常量；完整列表见 [TimeFrame](#timeframe)。
 
 #### bar 标签是周期起点
 
-每个时间框都落在一个**固定网格**上。被累积出来的 bar 会以所在周期的网格**起点**
-作为标签，即使第一根原始 bar 是在周期中途才到。一根 `15m` bar 如果第一笔 tick 在
-`09:07`，它的标签仍然是 `09:00`，绝不会是 `09:07`；因此 volas 的 bar 会与交易所 K 线以及 pandas `resample`（`label='left'`）完全对齐。
+每个时间框都落在一个**固定网格**上。被累积出来的 bar 会以所在周期的网格**起点** 作为标签，即使第一根原始 bar 是在周期中途才到。一根 `15m` bar 如果第一笔 tick 在 `09:07`，它的标签仍然是 `09:00`，绝不会是 `09:07`；因此 volas 的 bar 会与交易所 K 线以及 pandas `resample`（`label='left'`）完全对齐。
 
 各时间框的网格原点如下：日内时间框锚定在该索引所属（带时区的）交易日**午夜**——`15m` bar 起于 `:00`/`:15`/`:30`/`:45`，`4h` bar 起于 `00:00`/`04:00`/…；`1d` 起于午夜；`1w` 起于**周一**；`3d` 使用从 Unix 纪元开始的连续网格；`1M` / `1y` 起于日历月 / 年。
 
@@ -93,11 +100,7 @@ df.cumulate('1h', cumulators={'amount': 'sum'})
 
 传给 `DataFrame(data, time_frame=...)` 的各行遵循同一规则：volas 会把每行的标签当作周期起点（它无法校验这一点），因此以周期**终点**标注的数据必须先向前平移一个周期。
 
-在**实时**流式场景中，不应该每个 tick 都重新累积整段历史。更自然的做法是让当前
-5 分钟 bar 保持*正在形成*的状态，并随着更细 bar 到来而更新。**带 tf 的 DataFrame**
-正是为此设计：它仍然是普通 DataFrame（读列、跑 directive、切片都一样），只是
-`append` 会把更细 bar **折叠**进正在形成的 bar，而不是新增一行。用
-`df.cumulate('5m')` 或 `DataFrame(data, time_frame='5m')` 构造后，实时循环只剩下：
+在**实时**流式场景中，不应该每个 tick 都重新累积整段历史。更自然的做法是让当前 5 分钟 bar 保持*正在形成*的状态，并随着更细 bar 到来而更新。**带 tf 的 DataFrame** 正是为此设计：它仍然是普通 DataFrame（读列、跑 directive、切片都一样），只是 `append` 会把更细 bar **折叠**进正在形成的 bar，而不是新增一行。用 `df.cumulate('5m')` 或 `DataFrame(data, time_frame='5m')` 构造后，实时循环只剩下：
 
 | 步骤                           | 调用                      |
 | ------------------------------ | ------------------------- |
@@ -108,9 +111,7 @@ df.cumulate('1h', cumulators={'amount': 'sum'})
 
 #### 看着正在形成的 bar 长大
 
-从上面的 1 分钟 `df` 出发，一根一根构建 5 分钟 frame。先用 `00:00` bar 播种（`DataFrame(df.iloc[0:1], time_frame='5m')` 也以同样方式播种：它的最后一行就是正在形成的 bar），再折叠进 `00:01`。两者都落在同一个 `00:00`–`00:05` 窗口内，所以 frame 仍然只有**一**
-行，也就是那根正在形成的 bar；它已经被更新（`high` 涨到 `332.0`，`close` 到
-`331.0`，`volume` 已求和）：
+从上面的 1 分钟 `df` 出发，一根一根构建 5 分钟 frame。先用 `00:00` bar 播种（`DataFrame(df.iloc[0:1], time_frame='5m')` 也以同样方式播种：它的最后一行就是正在形成的 bar），再折叠进 `00:01`。两者都落在同一个 `00:00`–`00:05` 窗口内，所以 frame 仍然只有**一** 行，也就是那根正在形成的 bar；它已经被更新（`high` 涨到 `332.0`，`close` 到 `331.0`，`volume` 已求和）：
 
 ```py
 cum = df.iloc[0:1].cumulate('5m')   # 用 00:00 bar 播种 5m frame
@@ -124,8 +125,7 @@ print(cum)
 2020-01-01 00:00:00  329.4  332.0  327.6  331.0  28155710.0
 ```
 
-再折叠进 `00:02`、`00:03` 和 `00:04`，这个窗口就填满了。那一行正在形成的 bar 此时就是
-**已完成**的第一根 5 分钟 bar，和之前一次性 `df.cumulate('5m')` 打印出来的第一行完全一致：
+再折叠进 `00:02`、`00:03` 和 `00:04`，这个窗口就填满了。那一行正在形成的 bar 此时就是 **已完成**的第一根 5 分钟 bar，和之前一次性 `df.cumulate('5m')` 打印出来的第一行完全一致：
 
 ```py
 for i in range(2, 5):
@@ -139,8 +139,7 @@ print(cum)
 2020-01-01 00:00:00  329.4  334.2  324.8  324.8  62346461.0
 ```
 
-现在折叠进 `00:05`。它会开启**下一个**窗口，于是 `00:00` bar 定型，一根新的、正在形成的 bar 开始；frame 增长到两行，`cum.iloc[-1]` 就是那根新的、仍在形成的
-`00:05` bar：
+现在折叠进 `00:05`。它会开启**下一个**窗口，于是 `00:00` bar 定型，一根新的、正在形成的 bar 开始；frame 增长到两行，`cum.iloc[-1]` 就是那根新的、仍在形成的 `00:05` bar：
 
 ```py
 cum.append(df.iloc[5:6])
@@ -156,13 +155,10 @@ print(cum)
 
 下面两个性质让它适合实时数据流：
 
-- **指标是惰性的，并且读取时保持最新。** `append` 不做任何重算，只把依赖的
-  directive 列标记为过期（它们的有效行游标落后于 frame 高度）。真正的重算发生在你
-  **读取** `cum['ema:9']`（或任何 directive）时：只刷新过期尾部，即
-  `O(lookback)`，不是整列重算；计算对象包含正在形成的那一行，结果与一次性「先累积再计算」逐位相同。（`to_numpy()` 这类批量读取不会自动刷新；请先调用 `cum.fulfill()`，或者直接读取一次 directive。）
+- **指标是惰性的，并且读取时保持最新。** `append` 不做任何重算，只把依赖的 directive 列标记为过期（它们的有效行游标落后于 frame 高度）。真正的重算发生在你 **读取** `cum['ema:9']`（或任何 directive）时：只刷新过期尾部，即 `O(lookback)`，不是整列重算；计算对象包含正在形成的那一行，结果与一次性「先累积再计算」逐位相同。（`to_numpy()` 这类批量读取不会自动刷新；请先调用 `cum.fulfill()`，或者直接读取一次 directive。）
 - **重发的 bar 不会重复计入。**正在形成的周期保存着它的各根 bar，折叠一根时间戳已在其中的 bar 会**替换**那根 bar，而不是继续累加——这就是本节开头展示的同一条去重规则，适合会修订最近一根 bar 的交易所。重发一根与 frame 自身时间框相同的 bar（这里是 `5m`，时间戳为 `00:05`）会替换整行正在形成的 bar。
 
-API 概览见[实时累积](../../README.zh-CN.md#实时累积--一个-tf-aware-dataframe)。
+API 概览见[实时累积](../../README.zh-CN.md#实时累积一个-tf-aware-dataframe)。
 
 目标周期与源 frame 相同时，`cumulate` 比较每个数据列的有效聚合规则：相同则复制数据列并保留未收口周期的细 bar，不同则在任何变更前报错。省略覆盖项仍使用 OHLCV 默认规则；缓存指标列不携带到结果。
 

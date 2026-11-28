@@ -200,7 +200,7 @@ built-in `ValueError`, so existing `except ValueError` handling keeps working.
 from volas import DirectiveSyntaxError, DirectiveValueError
 
 try:
-    df['ma:2,3']                 # too many arguments
+    df['rsi:2,3']                # too many arguments
 except DirectiveValueError as e:
     ...                          # unknown command/sub-command, bad arg, bad value
 

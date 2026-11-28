@@ -17,9 +17,9 @@ use crate::*;
 impl PySeries {
 
     /// The distinct values in order of first appearance (pandas `unique`), as a
-    /// **`Series`** that preserves the dtype and `volas.NA` (API contract C1: a
-    /// variable-length column result stays a `Series`, not a numpy array that would
-    /// collapse a nullable int/bool to float64 + NaN). One missing slot is kept if
+    /// **`Series`** that preserves the dtype and `volas.NA` (a variable-length
+    /// column result stays a `Series`, not a numpy array that would collapse a
+    /// nullable int/bool to float64 + NaN). One missing slot is kept if
     /// the series has any NA; the result carries a fresh `RangeIndex` (the distinct
     /// values have no row correspondence to the original).
     pub(crate) fn unique(&self) -> PyResult<PySeries> {

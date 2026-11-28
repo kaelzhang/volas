@@ -732,7 +732,7 @@ def directive_stringify(directive: str) -> str: ...
 def directive_lookback(directive: str) -> int: ...
 
 
-# Machine-readable audit vocabularies (SPEC §6.3 external anchors): the dtype
+# Machine-readable vocabularies the test suite generates its matrices from: the dtype
 # names generated from the Rust DType enum, the directive command registry, the
 # commands usable as a bare name, and a command line's structural facts.
 _dtypes: list[str]

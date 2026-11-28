@@ -8,6 +8,11 @@ bars arrive and indicator columns must refresh quickly.
 
 These pandas-style patterns are the intended surface:
 
+<!-- doc-example: setup
+bars = DataFrame({name: df[name].to_numpy() for name in df.columns})
+bars.to_csv("bars.csv", index=False)
+new_bar = DataFrame({"open": [101.0], "high": [101.6], "low": [100.7], "close": [101.2], "volume": [1500.0]})
+-->
 ```py
 from volas import read_csv
 
@@ -40,6 +45,7 @@ features = df[["close", "rsi:14", "macd.signal"]].to_numpy()
 
 Replace pandas-only indicator code with directives:
 
+<!-- doc-example: illustrative -->
 ```py
 # pandas-style pipeline
 pdf["rsi_14"] = compute_rsi(pdf["close"], 14)

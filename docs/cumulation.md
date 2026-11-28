@@ -5,6 +5,12 @@
 Suppose we have a csv file containing kline data of a stock in the 1-minute time
 frame:
 
+<!-- doc-example: setup
+minutes = [0, 1, 2, 3, 4, 4, *range(5, 20)]
+rows = [f'2020-01-01 00:{m:02d}:00,329.4,331.6,327.6,328.8,14202519' for m in minutes]
+csv_path = 'kline_1m.csv'
+open(csv_path, 'w').write('\n'.join(['date,open,high,low,close,volume', *rows]) + '\n')
+-->
 ```py
 csv = read_csv(csv_path)
 
@@ -36,6 +42,10 @@ uses the validated index's stored order fact. In Python, send updates through
 After normalizing the raw records to their final row per timestamp, read that csv
 and parse `date` into a `DatetimeIndex`:
 
+<!-- doc-example: setup
+del rows[4]
+open(csv_path, 'w').write('\n'.join(['date,open,high,low,close,volume', *rows]) + '\n')
+-->
 ```py
 df = read_csv(
     csv_path,
@@ -90,6 +100,9 @@ Unknown columns or aggregator names raise on every target.
 column that should be summed, such as a turnover (`amount`) column that would
 otherwise default to `last`:
 
+<!-- doc-example: setup
+df['amount'] = df['close'] * df['volume']
+-->
 ```py
 df.cumulate('1h', cumulators={'amount': 'sum'})
 ```
@@ -417,6 +430,9 @@ axis in another zone (the instant is unchanged). Each refuses the other state â€
 converting an unanchored clock or re-anchoring an anchored one would silently
 shift instants:
 
+<!-- doc-example: setup
+df = sample_bars()
+-->
 ```py
 naive = df                                   # df.tz is None
 aware = naive.tz_localize('America/New_York')   # anchor: instants move, wall-clock kept
@@ -441,6 +457,7 @@ PYTHONTZPATH="" python your_service.py
 
 Assert the chosen source and IANA version at startup:
 
+<!-- doc-example: illustrative -->
 ```py
 import volas
 

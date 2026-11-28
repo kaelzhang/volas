@@ -73,7 +73,7 @@ dev = [
   # and TA-Lib. The `TA-Lib` wheel bundles the TA-Lib C library, so no separate
   # system install is needed in CI.
   #
-  # Oracles are PINNED to the verified stream (owner decision D3, 2026-06-12): a
+  # Oracles are PINNED to the verified stream: a
   # silently-newer oracle changes the expected answers and turns CI red (or worse,
   # silently moves the contract) without any code change. Upgrading an oracle is an
   # explicit maintenance commit that re-runs the full suite and updates snapshots,

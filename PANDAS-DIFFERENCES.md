@@ -236,6 +236,10 @@ and large volumes lose precision on the float days (§2.1).
 volas decides a column's dtype from the **values**, and a gap is `volas.NA` without
 changing it — the column is the same dtype on every load:
 
+<!-- doc-example: setup
+open('clean.csv', 'w').write(clean)
+open('gappy.csv', 'w').write(gappy)
+-->
 ```py
 >>> import volas
 >>> volas.read_csv('clean.csv')['volume'].dtype
@@ -460,6 +464,9 @@ export. NumPy has no missing bool, and any placeholder reads as a decided truth 
 the NA-mask rule above rejects). `to_numpy()`, `np.asarray(...)` and `df.exec(...)`
 therefore raise for it until you say what a missing cell means:
 
+<!-- doc-example: setup
+df = sample_bars()
+-->
 ```py
 >>> sig = df['close > ma:20']            # the warm-up rows are volas.NA
 >>> np.asarray(sig)
@@ -532,7 +539,7 @@ the pandas side).
 A tz-aware **index** exports by the same rule: `df.index` is its UTC instants as
 `datetime64[ns]` (NumPy has no zone slot), while a row's `.name` and a cell are aware
 `Timestamp`s. A label read back from `df.index` is the same label: a label written to a
-frame follows contract #17 — an aware value is an instant, a naive `Timestamp` /
+frame follows one rule — an aware value is an instant, a naive `Timestamp` /
 `datetime` / string a wall clock (a naive / aware mix raises) — and a raw epoch-ns count,
 an integer or an `np.datetime64`, is read in the frame's zone. A frame built with
 `index=df.index` of an aware frame is naive (UTC instants) and does not align with it;
@@ -564,7 +571,7 @@ that the target lacks is **rejected**, not silently dropped:
 
 ```py
 >>> volas.DataFrame({'x': [1.0]}).append(volas.DataFrame({'x': [2.0], 'z': [9.0]}))
-ValueError: append: column 'z' is not in the target frame — appended rows must not
+ValueError: append: column "z" is not in the target frame — appended rows must not
             introduce a new column ...
 ```
 

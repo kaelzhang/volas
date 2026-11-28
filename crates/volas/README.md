@@ -9,9 +9,8 @@ volas is intentionally narrow — not a general-purpose DataFrame. It targets li
 pipelines: compute an indicator by naming its *directive* (`"ma:20"`, `"macd.signal"`,
 `"close > open"`), and resample / cumulate bars to a coarser time frame.
 
-```toml
-[dependencies]
-volas = "1"
+```sh
+cargo add volas
 ```
 
 > There is also a Python package named `volas` — the same Rust kernels exposed via
@@ -44,7 +43,7 @@ assert_eq!(ma.to_f64_vec()[3], 3.5);  // (3.0 + 4.0) / 2
 
 A `DataFrame` is a set of equal-length, named, typed `Column`s over a shared row
 `Index`. A `Column` is a contiguous typed buffer; any cell can be `NA` (missing)
-independently of its value — see [Missing values](#missing-values-na) below.
+independently of its value — see [Missing values](https://github.com/kaelzhang/volas/blob/main/crates/volas/README.md#missing-values-na) below.
 
 ```rust
 use volas::{Column, DataFrame, DType};
