@@ -42,7 +42,7 @@ impl MaKind {
         })
     }
 
-    fn lookback(self, period: usize) -> usize {
+    pub(super) fn lookback(self, period: usize) -> usize {
         match self {
             Self::Finite(_) => period.saturating_sub(1),
             Self::Recursive(kind) => kind.lookback(period),
@@ -63,11 +63,11 @@ impl RecursiveKind {
     pub(super) fn lookback(self, period: usize) -> usize {
         match self {
             Self::Ema => period.saturating_sub(1),
-            Self::Dema => 2 * period.saturating_sub(1),
-            Self::Tema => 3 * period.saturating_sub(1),
+            Self::Dema => period.saturating_sub(1).saturating_mul(2),
+            Self::Tema => period.saturating_sub(1).saturating_mul(3),
             Self::Kama => period,
             Self::Mama => 32,
-            Self::T3 => 6 * period.saturating_sub(1),
+            Self::T3 => period.saturating_sub(1).saturating_mul(6),
         }
     }
 
@@ -91,7 +91,8 @@ pub fn is_recursive_generic_ma(period: usize, matype: usize) -> bool {
 
 /// The generic MA's lookback: DEMA `2·(period-1)`, TEMA `3·(period-1)`, KAMA `period`,
 /// T3 `6·(period-1)`, MAMA a fixed `32` (period-independent), SMA / EMA / WMA / TRIMA
-/// `period-1` — and 0 for any type at period 1.
+/// `period-1` — and 0 for any type at period 1. Saturating: a lookback past `usize` is
+/// `usize::MAX` (more rows than any series has), never a wrapped count.
 pub fn generic_ma_lookback(period: usize, matype: usize) -> usize {
     MaKind::new(period, matype).map_or(period.saturating_sub(1), |kind| kind.lookback(period))
 }

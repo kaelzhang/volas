@@ -177,9 +177,10 @@ fn values<'a>(inputs: &[Input<'a>]) -> Vec<&'a [f64]> {
     inputs.iter().map(|x| x.values).collect()
 }
 
-/// The common length of `inputs` (`0` for none).
+/// The rows every one of `inputs` has: their common length (`0` for none) — the
+/// shortest's, should they differ, so no row is read past an input's end.
 fn height(inputs: &[&[f64]]) -> usize {
-    inputs.first().map_or(0, |x| x.len())
+    inputs.iter().map(|x| x.len()).min().unwrap_or(0)
 }
 
 /// The complete rows of a set of equal-length inputs.

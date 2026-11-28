@@ -486,7 +486,7 @@ pub fn mass_index_final_state(high: &[f64], low: &[f64], n: usize, origin: usize
     let double = super::ema(&single, 9);
     let ratio: Vec<f64> = (0..len).map(|i| single[i] / double[i]).collect();
     let start = ratio.iter().position(|x| !x.is_nan()).unwrap_or(len);
-    if start + n > len {
+    if start.saturating_add(n) > len {
         return None; // the n-window sum has not emitted a valid value yet
     }
     let slide = state_after(Slide::<1>::initial(origin), len, |row, prev, next| {

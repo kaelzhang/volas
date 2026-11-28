@@ -139,13 +139,17 @@ fn linreg_ieee_fit(p: f64, sum_x: f64, divisor: f64, total: f64, total_xy: f64) 
 
 /// The fit's closed-form `x` sums over ages `0..period`: `(Σx, Σx·Σx − period·Σx²)`.
 /// `Σx² = (period−1)·period·(2·period−1)/6` is formed in `u128` — exact for every
-/// `period` — and rounded to `f64` once (in `usize` it overflows from period
-/// 2,097,153).
+/// period a series can have (in `usize` it overflows from period 2,097,153) — and
+/// rounded to `f64` once. Past 2⁴² the product leaves `u128` too: a period no series
+/// meets, whose sums are formed in `f64` so the function stays total.
 fn linreg_x_sums(period: usize) -> (f64, f64) {
     let p = period as f64;
-    let sum_x = p * (period - 1) as f64 * 0.5;
+    let sum_x = p * period.saturating_sub(1) as f64 * 0.5;
     let q = period as u128;
-    let sum_x_sqr = (q * (q - 1) * (2 * q - 1) / 6) as f64;
+    let sum_x_sqr = q
+        .checked_mul(q.saturating_sub(1))
+        .and_then(|v| v.checked_mul((2 * q).saturating_sub(1)))
+        .map_or_else(|| (p - 1.0) * p * (2.0 * p - 1.0) / 6.0, |v| (v / 6) as f64);
     (sum_x, sum_x * sum_x - p * sum_x_sqr)
 }
 
@@ -444,7 +448,7 @@ pub fn beta(x: &[f64], y: &[f64], period: usize, origin: usize) -> Vec<f64> {
 /// Batch computation with terminal-state publication.
 pub fn beta_pass<S: crate::pass::StateSink>(x: &[f64], y: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
     let n = x.len();
-    if period == 0 || period + 1 > n {
+    if period == 0 || period >= n {
         return vec![f64::NAN; n];
     }
     let p = period as f64;
@@ -737,7 +741,7 @@ pub fn beta_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if period == 0 || row >= x.len() || next.len() != Slide::<4>::STATE {
+    if period == 0 || row >= x.len() || next.len() != Slide::<4>::STATE || state.len() != next.len() {
         return None;
     }
     if row == 0 {

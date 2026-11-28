@@ -15,7 +15,7 @@ fn rsi_pairs<S: crate::pass::StateSink>(close: &[f64], streak: &[f64], rsi_len: 
     let (mut a, mut b) = (states.child(), states.child());
     let rsi_close = crate::raw::indicators::rsi_pass(close, rsi_len, &mut a);
     let rsi_streak = crate::raw::indicators::rsi_pass(streak, streak_len, &mut b);
-    if close.len() > rank_len + 2 { states.compose(close.len(), &[&a, &b], |end, s| append_streak(streak, end, s)); }
+    if close.len() > rank_len.saturating_add(2) { states.compose(close.len(), &[&a, &b], |end, s| append_streak(streak, end, s)); }
     (rsi_close, rsi_streak)
 }
 
@@ -23,7 +23,7 @@ fn rsi_pairs<S: crate::pass::StateSink>(close: &[f64], streak: &[f64], rsi_len: 
 // their stack frame separate lets that numerical loop use the value-only layout.
 #[inline(never)]
 fn captured_rsi_pairs<S: crate::pass::StateSink>(close: &[f64], streak: &[f64], rsi_len: usize, streak_len: usize, rank_len: usize, states: &mut S) -> (Vec<f64>, Vec<f64>) {
-    if close.len() > rank_len + 2 {
+    if close.len() > rank_len.saturating_add(2) {
         if let Some(pair) = super::super::oscillators::rsi_pair_pass(close, streak, rsi_len, streak_len, states,
             |end, out| append_streak(streak, end, out)) { return pair; }
     }
@@ -66,15 +66,15 @@ pub fn crsi_pass<S: crate::pass::StateSink>(close: &[f64], rsi_len: usize, strea
     };
     let mut prank = if S::CAPTURE { Vec::with_capacity(len) } else { vec![f64::NAN; len] };
     if S::CAPTURE {
-        prank.resize((rank_len + 1).min(len), f64::NAN);
-        prank.extend(roc1.windows(rank_len + 1).skip(1).map(|window| {
+        prank.resize((rank_len.saturating_add(1)).min(len), f64::NAN);
+        prank.extend(roc1.windows(rank_len.saturating_add(1)).skip(1).map(|window| {
             let (&current, history) = window.split_last().expect("rank window includes current");
             rank_window(current, history)
         }));
     } else {
         // Preserve the value-only numerical loop's original indexed stores.
         #[allow(clippy::needless_range_loop)]
-        for i in (rank_len + 1)..len { prank[i] = rank_window(roc1[i], &roc1[i - rank_len..i]); }
+        for i in (rank_len.saturating_add(1))..len { prank[i] = rank_window(roc1[i], &roc1[i - rank_len..i]); }
     }
     (0..len)
         .map(|i| (rsi_close[i] + rsi_streak[i] + prank[i]) / 3.0)
@@ -85,7 +85,7 @@ pub fn crsi_pass<S: crate::pass::StateSink>(close: &[f64], rsi_len: usize, strea
 /// [close RSI gain/loss, streak RSI gain/loss, last streak]. Both RSI seeds
 /// include row 0; the streak starts at zero, exactly as in the full computation.
 pub fn crsi_final_state(close: &[f64], rp: usize, sp: usize, rank: usize) -> Option<Vec<f64>> {
-    if close.len() <= rp.max(sp).max(rank + 1) { return None; }
+    if close.len() <= rp.max(sp).max(rank.saturating_add(1)) { return None; }
     let mut streak = vec![0.0; close.len()];
     for i in 1..close.len() { streak[i] = streak_next(close[i - 1], close[i], streak[i - 1]); }
     let mut state = rsi_final_state(close, rp)?;

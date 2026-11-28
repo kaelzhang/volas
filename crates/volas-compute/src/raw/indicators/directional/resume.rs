@@ -298,7 +298,7 @@ pub fn adxr_final_state(
     period: usize,
 ) -> Option<Vec<f64>> {
     let n = high.len();
-    if period == 0 || 3 * period - 2 >= n {
+    if period == 0 || period.saturating_mul(3).saturating_sub(2) >= n {
         return None;
     }
     // the last `period` ADX values all exist: n-1 >= 3·period-2 >= (2·period-1) + (period-1)

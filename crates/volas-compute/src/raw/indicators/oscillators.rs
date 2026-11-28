@@ -121,7 +121,7 @@ pub fn stochrsi_d_sma(
 pub fn stochrsi_final_state(close: &[f64], rsi_period: usize, fastk_period: usize, is_d: bool, fastd_period: usize, matype: usize, origin: usize) -> Option<Vec<f64>> {
     let c = fastk_period.checked_sub(1)?;
     let n = close.len();
-    if n < rsi_period + c || fastd_period == 0 { return None; }
+    if n < rsi_period.saturating_add(c) || fastd_period == 0 { return None; }
     let mut state = rsi_final_state(close, rsi_period)?;
     let rsi = rsi(close, rsi_period);
     state.extend_from_slice(&rsi[n - c..]);
@@ -520,7 +520,7 @@ fn cog_row(close: &[f64], period: usize, i: usize, st: &mut [f64; COG_STATE]) ->
     num.write_state(&mut st[0..2]);
     den.write_state(&mut st[2..4]);
     st[4] = bad as f64;
-    st[5] = (seen + 1).min(period + 1) as f64;
+    st[5] = (seen + 1).min(period.saturating_add(1)) as f64;
     st[6] = f64::from(u8::from(valid));
     value
 }
@@ -651,7 +651,7 @@ pub fn pivot(source: &[f64], left: usize, right: usize, high: bool) -> Vec<f64> 
 /// Classification and missing-window repair stay outside the numerical loop.
 pub fn pivot_with(source: &[f64], left: usize, right: usize, high: bool, complete: bool) -> Vec<f64> {
     let out = pivot_ieee(source, left, right, high);
-    let span = left + right + 1;
+    let span = left.saturating_add(right).saturating_add(1);
     if complete { out }
     else { missing::blank_owned_windows(out, source, span) }
 }
@@ -660,7 +660,8 @@ pub fn pivot_with(source: &[f64], left: usize, right: usize, high: bool, complet
 fn pivot_ieee(source: &[f64], left: usize, right: usize, high: bool) -> Vec<f64> {
     let n = source.len();
     let mut out = vec![f64::NAN; n];
-    let win = left + right;
+    // saturating: a window past `usize` is one no series holds
+    let win = left.saturating_add(right);
     #[allow(clippy::needless_range_loop)] // numeric kernel: index-loop kept for hot-path codegen stability
     for i in win..n {
         let p = i - right; // candidate pivot position

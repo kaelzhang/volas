@@ -211,7 +211,8 @@ pub(crate) fn cascade_warmup<const S: usize>(
         return None;
     }
     let start = data.iter().position(|x| !x.is_nan()).unwrap_or(n);
-    let lookback = start + S * (period - 1);
+    // a lookback past `usize` is past every row
+    let lookback = (period - 1).checked_mul(S)?.checked_add(start)?;
     if lookback >= n {
         return None;
     }
@@ -320,8 +321,8 @@ pub fn ema_cascade_step<const S: usize>(e: &mut [f64; S], x: f64, period: usize)
 pub fn ewma_with_init(data: &[f64], period: usize, init: f64) -> Vec<f64> {
     let n = data.len();
     let mut result = vec![f64::NAN; n];
-    if n == 0 {
-        return result;
+    if n == 0 || period == 0 {
+        return result; // a zero period has no weight
     }
     let alpha = 1.0 / period as f64;
     let base = 1.0 - alpha;

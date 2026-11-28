@@ -505,9 +505,11 @@ pub fn keltner_band_resume(
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     let at = out.len();
-    let e_state = super::ema_resume(close, ema_period, from, &state[0..1], out);
+    // the EMA's state, then the ATR's: a state that is not the pair is declined
+    let [ema, atr_state] = state else { return None };
+    let e_state = super::ema_resume(close, ema_period, from, std::slice::from_ref(ema), out);
     let mut atr = Vec::new();
-    let Some(a_state) = super::atr_resume(high, low, close, atr_period, from, &state[1..2], &mut atr) else {
+    let Some(a_state) = super::atr_resume(high, low, close, atr_period, from, std::slice::from_ref(atr_state), &mut atr) else {
         out.truncate(at);
         return None;
     };
@@ -710,7 +712,7 @@ pub fn supertrend(
     let len = close.len();
     let mut out = vec![f64::NAN; len];
     let atr = super::atr(high, low, close, period);
-    if period >= len {
+    if period == 0 || period >= len {
         return out; // ATR never seeds
     }
     let hl2 = |i: usize| (high[i] + low[i]) / 2.0;

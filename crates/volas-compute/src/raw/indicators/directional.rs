@@ -218,7 +218,8 @@ fn adx_fold(
     period: usize,
     mut row: impl FnMut(usize, [f64; 3], f64),
 ) {
-    let (pf, first) = (period as f64, (2 * period).saturating_sub(1));
+    // saturating: a first row past `usize` is one no series reaches
+    let (pf, first) = (period as f64, period.saturating_mul(2).saturating_sub(1));
     let average = smoothing::Wilder::new(period);
     let (mut sum, mut avg) = (0.0, 0.0);
     dm_tr_fold(high, low, close, period, |i, sp, sm, st| {
@@ -254,7 +255,8 @@ pub fn adxr(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64>
         return out;
     }
     let off = period - 1;
-    for i in (3 * period - 2)..n {
+    // saturating: a first row past `usize` is one no series reaches
+    for i in period.saturating_mul(3).saturating_sub(2)..n {
         out[i] = (a[i] + a[i - off]) / 2.0;
     }
     out

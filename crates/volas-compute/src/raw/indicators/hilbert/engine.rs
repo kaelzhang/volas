@@ -377,6 +377,13 @@ impl HtCoreState {
         let q1v = HilbertVar::from_state(s, &mut off);
         let ji = HilbertVar::from_state(s, &mut off);
         let jq = HilbertVar::from_state(s, &mut off);
+        // The cycle period and its smoothing never pass `SMOOTH_PRICE_SIZE` bars (the
+        // transform clamps the period to 6..=50; a non-finite price leaves them NaN,
+        // which reads as no window): they size the DFT's window and index its table
+        // unchecked, so a state naming a longer cycle is validated away here too.
+        if s[off] > SMOOTH_PRICE_SIZE as f64 || s[off + 1] > SMOOTH_PRICE_SIZE as f64 {
+            return None;
+        }
         Some(HtCoreState {
             wma,
             hilbert_idx,

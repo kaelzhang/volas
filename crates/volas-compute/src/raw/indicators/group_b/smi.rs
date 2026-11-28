@@ -54,6 +54,9 @@ pub fn stoch_momentum_resume(high: &[f64], low: &[f64], close: &[f64], k: usize,
 #[allow(clippy::too_many_arguments)]
 pub fn stoch_momentum_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f64], k: usize, d: usize, signal: Option<usize>, states: &mut S) -> Vec<f64> {
     let n = close.len();
+    if k == 0 || d == 0 || signal == Some(0) {
+        return vec![f64::NAN; n]; // a zero window or smoothing has no value
+    }
     let hh = crate::raw::indicators::hhv(high, k);
     let ll = crate::raw::indicators::llv(low, k);
     let rdiff: Vec<_> = (0..n).map(|i| close[i] - (hh[i] + ll[i]) / 2.0).collect();

@@ -293,8 +293,8 @@ pub fn adosc(
 ) -> Vec<f64> {
     let n = close.len();
     let mut out = vec![f64::NAN; n];
-    if n == 0 {
-        return out;
+    if n == 0 || fast == 0 || slow == 0 {
+        return out; // an EMA over no bar is no average
     }
     // Fuse the Chaikin A/D line into the oscillator's single pass: accumulate the A/D
     // value on the fly and feed both EMAs, so the intermediate A/D array is never

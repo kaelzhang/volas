@@ -160,7 +160,15 @@ pub fn trima_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, origin
         states.record(i, n, |out| {
             Slide::append_components(out, [sum1], 0, origin + i + 1);
             Slide::append_components(out, [sum2], b.min(i + 1).saturating_sub(inner_cnt), origin + i + 1);
-            out.extend((0..b).map(|k| ring[(slot + k) % b]));
+            // The inner means of the last `b` rows, oldest first, as the step keeps
+            // them: zero before the first row, missing for a row before the first inner
+            // mean (the rows the outer window counts as bad), else the mean — the
+            // `m`-th one sits at `ring[m % b]`.
+            out.extend((i + 1..=i + b).map(|at| match at.checked_sub(b) {
+                None => 0.0,
+                Some(row) if row + 1 < a => f64::NAN,
+                Some(row) => ring[(row + 1 - a) % b],
+            }));
         });
     }
     if clean && sum1.value().is_finite() && sum2.value().is_finite() {
@@ -483,6 +491,39 @@ mod publication_tests {
             assert_eq!(pass.before, state(199));
             assert_eq!(pass.points.at(33), Some(state(33).as_slice()));
             assert_eq!(pass.points.at(100), Some(state(100).as_slice()));
+        }
+    }
+
+    /// The fused TRIMA pass publishes, at every row — the warm-up rows included — the
+    /// state the step builds: a row that has no inner mean yet is missing in the ring of
+    /// inner means, as the step leaves it, so a resume from it counts that row out of
+    /// its window when it leaves.
+    #[test]
+    fn the_fused_trima_pass_publishes_the_states_the_step_builds() {
+        let data: Vec<_> = (0..60).map(|i| 100.0 + 9.0 * (i as f64 / 3.0).sin() + (i % 4) as f64).collect();
+        let bits = |v: &[f64]| v.iter().map(|x| if x.is_nan() { None } else { Some(x.to_bits()) }).collect::<Vec<_>>();
+        for period in [2, 5, 8, 9, 16] {
+            let marks: Vec<usize> = (1..data.len()).collect();
+            let pass = KernelPass::run_marked(&marks, |states| trima_pass(&data, period, 3, states)).unwrap();
+            assert_eq!(bits(&pass.values), bits(&trima(&data, period, 3)));
+            for end in 1..=data.len() {
+                let stepped = trima_state(&data[..end], period, 3).unwrap();
+                let published = match end {
+                    e if e == data.len() => pass.after.as_slice(),
+                    e if e + 1 == data.len() => pass.before.as_slice(),
+                    e => pass.points.at(e).unwrap(),
+                };
+                assert_eq!(bits(published), bits(&stepped), "period {period}: the state after {end} rows");
+            }
+            // and a state published inside the warm-up continues like the stepped one
+            let mut state = pass.points.at(period / 2 + 1).unwrap().to_vec();
+            let mut next = state.clone();
+            for (row, want) in pass.values.iter().enumerate().skip(period / 2 + 1) {
+                let got = trima_step(&data, period, row, &state, &mut next).unwrap();
+                assert!(got.to_bits() == want.to_bits() || got.is_nan() && want.is_nan(), "period {period} row {row}");
+                std::mem::swap(&mut state, &mut next);
+            }
+            assert_eq!(bits(&state), bits(&trima_state(&data, period, 3).unwrap()), "period {period}: the resumed state");
         }
     }
 }

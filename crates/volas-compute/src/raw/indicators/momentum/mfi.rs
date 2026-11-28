@@ -39,7 +39,7 @@ fn mfi_pass_rows<const COMPLETE: bool, S: crate::pass::StateSink>(high: &[f64], 
         return Vec::new();
     }
     let n = close.len();
-    if period == 0 || period + 1 > n {
+    if period == 0 || period >= n {
         return vec![f64::NAN; n];
     }
     // Single-write (D2): NaN warm-up `[0, period)`, valid region written once via
@@ -245,7 +245,7 @@ pub fn mfi_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if period == 0 || row >= close.len() || next.len() != Slide::<2>::STATE {
+    if period == 0 || row >= close.len() || next.len() != Slide::<2>::STATE || state.len() != next.len() {
         return None;
     }
     if row == 0 {

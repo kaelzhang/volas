@@ -21,7 +21,7 @@ pub fn kama(data: &[f64], period: usize, _origin: usize) -> Vec<f64> {
 pub fn kama_pass(data: &[f64], period: usize, _origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
     let n = data.len();
     let mut out = vec![f64::NAN; n];
-    if period == 0 || period + 1 > n {
+    if period == 0 || period >= n {
         return out;
     }
     // The caller runs KAMA on the complete rows of its input (see `crate::missing`).
@@ -118,7 +118,7 @@ fn kama_sc(period_roc: f64, sum_roc1: f64) -> f64 {
 /// all-NaN, keep the fallback).
 pub fn kama_final_state(data: &[f64], period: usize, _origin: usize) -> Option<Vec<f64>> {
     let n = data.len();
-    if period == 0 || period + 1 > n {
+    if period == 0 || period >= n {
         return None;
     }
     // Mirror `kama`'s leading-NaN skip: seed over the first finite values.

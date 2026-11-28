@@ -551,10 +551,11 @@ pub(crate) fn wma_row(period: usize, row: usize, term: &impl Fn(usize) -> f64, s
 /// [`crate::missing`]); a cast would read it as `0` and clamp it to `min_period`.
 #[inline]
 pub fn mavp_period(value: f64, min_period: usize, max_period: usize) -> Option<usize> {
-    if missing::is_missing(value) {
-        return None;
+    if missing::is_missing(value) || min_period > max_period {
+        return None; // limits out of order hold no period
     }
-    Some((value as i64).clamp(min_period as i64, max_period as i64) as usize)
+    let limit = |p: usize| i64::try_from(p).unwrap_or(i64::MAX);
+    Some((value as i64).clamp(limit(min_period), limit(max_period)) as usize)
 }
 
 /// [`ma`]'s state after the rows of `close` (row 0 at absolute position `origin`) —

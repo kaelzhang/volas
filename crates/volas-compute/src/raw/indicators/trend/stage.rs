@@ -48,6 +48,22 @@ impl MaStage {
         }
     }
 
+    /// How many words its state ends with that are the series' own values: a recursive
+    /// stage keeps the last present inputs of its warm-up (oldest first, zero before the
+    /// first) after its kernel words; a finite one keeps none. Stages over one series
+    /// keep the same rows, so their owner may hold them once.
+    pub fn carried_inputs(&self) -> usize {
+        match self.kind {
+            MaKind::Finite(_) => 0,
+            MaKind::Recursive(kind) => kind.seed_len(self.period).saturating_add(1),
+        }
+    }
+
+    /// The rows before its first value ([`super::generic_ma_lookback`]).
+    pub fn lookback(&self) -> usize {
+        self.kind.lookback(self.period)
+    }
+
     /// How many rows before the current one its step reads (a stage over another
     /// stage's output keeps that many of them).
     pub fn reach(&self) -> usize {
@@ -99,7 +115,7 @@ impl MaStage {
     /// The length of its state as a stage over a series produced one row at a time:
     /// its own state, then the last [`reach`](Self::reach) values of that series.
     pub fn chained_len(&self) -> usize {
-        self.state_len() + self.reach()
+        self.state_len().saturating_add(self.reach())
     }
 
     /// One row of the average of a series produced one row at a time — `newest` is its
@@ -136,8 +152,14 @@ impl RecursiveKind {
             Self::T3 => 6,
         }
     }
-    fn seed_len(self, period: usize) -> usize { self.lookback(period) + 1 }
-    fn state_len(self, period: usize) -> usize { 1 + self.kernel_len() + self.seed_len(period) + 1 }
+    /// Whether the raw kernel starts at the first non-NaN input itself (the EMA cascades
+    /// do; KAMA and MAMA read their first rows as given), so a series with a leading-NaN
+    /// prefix runs through it as it is.
+    fn skips_leading_nan(self) -> bool {
+        !matches!(self, Self::Kama | Self::Mama)
+    }
+    fn seed_len(self, period: usize) -> usize { self.lookback(period).saturating_add(1) }
+    fn state_len(self, period: usize) -> usize { self.seed_len(period).saturating_add(self.kernel_len() + 2) }
 
     // [complete count (saturated), kernel..., complete tail + newest scratch].
     // The seed uses exactly the same rows and kernels as generic_ma. NaN stage
@@ -186,10 +208,11 @@ impl RecursiveKind {
         let rows = CompleteRows::of(&[Input::new(data)]);
         if !S::CAPTURE {
             // A value-only pass needs no terminal-state publications. Preserve the
-            // raw kernel's NaN warm-up prefix without a second output allocation;
-            // a prefix containing infinity still goes through the shared row map.
+            // raw kernel's NaN warm-up prefix without a second output allocation — for
+            // a kernel that skips such a prefix itself; a prefix containing infinity,
+            // or any prefix of the others, goes through the shared row map.
             if let CompleteRows::After(start) = &rows {
-                if data[..*start].iter().all(|v| v.is_nan()) {
+                if self.skips_leading_nan() && data[..*start].iter().all(|v| v.is_nan()) {
                     return Some(self.compute(data, p, 0));
                 }
             }
@@ -267,6 +290,41 @@ mod nonfinite_tests {
                         assert!(a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan(),
                             "lane={lane}, bad={bad}: {a} vs {b}");
                     }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod leading_missing_tests {
+    use super::*;
+    use crate::pass::States;
+
+    /// A stage over a series that starts with missing rows publishes the same values by
+    /// every path: the value-only pass, the pass that captures its states, and the step.
+    #[test]
+    fn a_leading_missing_prefix_is_skipped_by_every_path_of_every_type() {
+        let rest: Vec<f64> = (0..80).map(|i| 50.0 + 7.0 * (i as f64 * 0.61).sin() + (i % 5) as f64).collect();
+        for matype in 0..9 {
+            for period in [2, 3, 6] {
+                let stage = MaStage::new(period, matype).unwrap();
+                for prefix in [1, 2, 5] {
+                    let mut data = vec![f64::NAN; prefix];
+                    data.extend_from_slice(&rest);
+                    let plain = stage.pass(&data, 0, &mut ()).unwrap();
+                    let captured = stage.pass(&data, 0, &mut States::default()).unwrap();
+                    let mut state = stage.initial(0);
+                    let mut next = state.clone();
+                    let mut stepped = Vec::new();
+                    for row in 0..data.len() {
+                        stepped.push(stage.step(row, |i| data[i], &state, &mut next).unwrap());
+                        std::mem::swap(&mut state, &mut next);
+                    }
+                    let bits = |v: &[f64]| v.iter().map(|x| if x.is_nan() { None } else { Some(x.to_bits()) }).collect::<Vec<_>>();
+                    assert!(stepped.iter().any(|x| !x.is_nan()), "matype {matype} period {period}: no value");
+                    assert_eq!(bits(&plain), bits(&stepped), "matype {matype} period {period} prefix {prefix}: value-only pass");
+                    assert_eq!(bits(&captured), bits(&stepped), "matype {matype} period {period} prefix {prefix}: capturing pass");
                 }
             }
         }
