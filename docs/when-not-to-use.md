@@ -15,6 +15,10 @@ general analytics. volas intentionally does not implement the full pandas API.
 
 If you only need one-off array calculations such as:
 
+<!-- doc-example: setup
+import talib
+close = df["close"].to_numpy()
+-->
 ```py
 talib.RSI(close, timeperiod=14)
 ```

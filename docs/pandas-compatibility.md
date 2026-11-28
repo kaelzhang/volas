@@ -6,6 +6,7 @@ The interfaces below follow their `pandas` calling conventions. The strict
 [index rules](#indexing--selection) and deliberate
 [NA-model divergences](#known-pandas-divergences-the-volasna-model) still apply.
 
+<!-- doc-example: illustrative -->
 ```py
 # --- DataFrame: metadata --------------------------------------------------
 df.columns / df.shape / len(df) / df.dtypes      # dtypes -> dict
@@ -55,6 +56,7 @@ s.isna() / s.notna() / s.dropna() / s.equals(t)
 > `df['stddev:20']`, …): same kernels, plus caching and `O(lookback)` per-bar
 > refresh.
 
+<!-- doc-example: illustrative -->
 ```py
 s.rolling(window, min_periods=None, center=False)   # int window; min_periods defaults to window
 s.expanding(min_periods=1)
@@ -161,6 +163,9 @@ Column names in `loc`, `at` and export selections resolve equivalent directive
 spellings to the stored physical label; these reads never materialize a missing
 column (use `df[directive]` first).
 
+<!-- doc-example: setup
+label, lo, hi, col, i, j = df.index[5], df.index[5], df.index[9], 'close', 3, 0
+-->
 ```py
 df.iloc[2]          # a Row by position (row.name is its index label)
 df.iloc[10:]        # a DataFrame slice by position
@@ -275,6 +280,9 @@ selects no row changes nothing. On a bounded (`window=`) frame a whole-column as
 writes the visible rows only and keeps the hidden margin's history (see
 [Bounded rolling window](dataframe-api.md#bounded-rolling-window)).
 
+<!-- doc-example: setup
+df = sample_bars()
+-->
 ```py
 df['signal'] = 0.0                      # add / replace a column (scalar | array | Series)
 df.iat[3, 0] = 99.0                     # one cell by position (one value: an array raises)
@@ -297,9 +305,9 @@ crucially, a missing value **never changes the column's dtype**:
 
 | dtype | how missing is stored | element access | console display |
 |---|---|---|---|
-| `float64` / `float32` | `NaN`, in-band | `np.float64(nan)` | `<NA>` |
+| `float64` / `float32` | `NaN`, in-band | `np.float64(nan)` / `np.float32(nan)` | `<NA>` |
 | `int64` / `int32` / `bool` / `str` | a validity mask (dtype kept) | `volas.NA` | `<NA>` |
-| `datetime64[ns]` | `NaT` | `np.datetime64('NaT')` | `<NA>` |
+| `datetime64[ns]` | `NaT` | `volas.NA` | `<NA>` |
 
 Whatever the storage, the **console always prints `<NA>`** — one symbol for a
 missing value, regardless of dtype (a float `NaN`, a datetime `NaT`, and an int /

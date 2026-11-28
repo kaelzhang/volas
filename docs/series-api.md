@@ -37,6 +37,9 @@ predicates (`is_month_start` … `is_year_end`, `is_leap_year`), names
 (`floor(freq)` / `ceil(freq)` / `round(freq)` / `normalize()`), and
 `isocalendar()`. A missing element yields `NA` in every component:
 
+<!-- doc-example: setup
+df = DataFrame({'time': ['2024-01-02 09:30:00', '2024-01-02 09:47:00'], 'close': [1.0, 2.0]})
+-->
 ```py
 t = volas.to_datetime(df['time'])
 t.dt.hour                  # int64 Series, 0..23
@@ -57,6 +60,10 @@ Arrow **C-Data** array protocol (`__arrow_c_array__`) — a `pyarrow.Array`, a p
 - **name?** `str | None = None` the name for the resulting `Series`.
 - **copy** keyword-only `bool = False`. `True` takes an owned snapshot. Arrow data is immutable: the producer and every alias must never write borrowed memory while imported objects or views survive. Conversion layouts still copy.
 
+<!-- doc-example: setup
+import pyarrow as pa
+pa_array = pa.array([1.0, 2.0])
+-->
 ```py
 s = Series.from_arrow(pa_array, name='close')   # pyarrow.Array -> Series
 ```
@@ -96,8 +103,7 @@ series.to_numpy(dtype='int64', na_value=0) # -> array([1, 0, 3])         (int64;
 series.to_numpy(na_value=-1)               # -> array([ 1., -1.,  3.])   (default float export, NA -> -1)
 
 # without na_value, an integer dtype over a missing value raises
-series.to_numpy(dtype='int64')
-# ValueError: cannot convert a column with missing values to integer NumPy dtype 'int64' ...
+series.to_numpy(dtype='int64')   # ValueError: cannot convert a column with missing values to NumPy dtype 'int64' ...
 ```
 
 Default string Series / `exec` exports use object arrays with `None`; explicit

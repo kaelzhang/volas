@@ -21,6 +21,9 @@ indicators also accept short aliases where documented by the parser, for example
 `macd.s` for `macd.signal`, `boll.u` for `boll.upper`, `aroon.d` for
 `aroon.down`, and `style.<pattern>` as an alias for `cdl.<pattern>`.
 
+<!-- doc-example: setup
+df['periods'] = np.full(len(df), 10.0)
+-->
 ```py
 # Ordinary defaulted positional arguments
 df['macd.signal:12,26,9@close']
@@ -144,7 +147,7 @@ Every `<name=value>` argument has a default and can be omitted; a `<name>`
 | <a id="indicator-linearreg_angle"></a>`linearreg_angle` | `LINEARREG_ANGLE` | Linear regression angle. | `:<period>@<series=close>` |
 | <a id="indicator-tsf"></a>`tsf` | `TSF` | Time Series Forecast. | `:<period>@<series=close>` |
 | <a id="indicator-var"></a>`var` | `VAR` | Variance. | `:<period>@<series=close>` |
-| <a id="indicator-stddev"></a>`stddev` | `STDDEV` | Standard deviation. | `:<period>,<nbdev>@<series=close>` |
+| <a id="indicator-stddev"></a>`stddev` | `STDDEV` | Standard deviation. | `:<period>,<nbdev=1>@<series=close>` |
 | <a id="indicator-correl"></a>`correl` | `CORREL` | Pearson correlation coefficient. | `:<period>@<series=close>,<series_other>` |
 | <a id="indicator-beta"></a>`beta` | `BETA` | Beta. | `:<period>@<series=close>,<series_other>` |
 | <a id="indicator-sum"></a>`sum` | `SUM` | Rolling sum. | `:<period>@<series=close>` |

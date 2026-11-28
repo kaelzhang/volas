@@ -4,6 +4,10 @@ TA-Lib is a function library over arrays. volas is an OHLCV-native `DataFrame`
 that owns cached indicator columns. You ask for an indicator as a directive,
 then the frame keeps that column fresh after `append`.
 
+<!-- doc-example: setup
+open_, high, low, close, volume = (df[name].to_numpy() for name in ("open", "high", "low", "close", "volume"))
+new_bar = DataFrame({"open": [101.0], "high": [101.6], "low": [100.7], "close": [101.2], "volume": [1500.0]})
+-->
 ```py
 from volas import DataFrame
 
@@ -40,6 +44,10 @@ df[["boll.upper", "boll", "boll.lower"]]
 
 Use `@` to choose a different input column:
 
+<!-- doc-example: setup
+df["settle"] = close
+df["typical_price"] = (high + low + close) / 3
+-->
 ```py
 df["rsi:14@settle"]
 df["boll.upper:20,2@typical_price"]

@@ -8,6 +8,9 @@
 
 **volas 独有的静态方法**——从 `pandas.DataFrame`（`pdf`）构造 volas `DataFrame`，是 `df.to_pandas()` 的逆操作。pandas 仅在此处惰性 import（所以 `import volas` 保持 pandas-free）。nullable 列保留其 dtype + `volas.NA`，合法的 `DatetimeIndex`（含带时区）可往返；导入时检查 datetime 标签严格递增且不含 NaT，整数和字符串标签唯一，无效标签立即抛出 `ValueError`。索引始终作为索引、保留自己的名字（无名索引保持无名），与列相互独立——与索引同名的列照样作为列保留。参见[与 pandas 互操作](#与-pandas-互操作)。
 
+<!-- doc-example: setup
+pandas_df = df.to_pandas()
+-->
 ```py
 df = DataFrame.from_pandas(pandas_df)   # pandas.DataFrame -> volas DataFrame
 ```
@@ -18,6 +21,7 @@ df = DataFrame.from_pandas(pandas_df)   # pandas.DataFrame -> volas DataFrame
 
 - **data** Arrow 来源——任何实现 `__arrow_c_stream__` 的对象。
 
+<!-- doc-example: illustrative -->
 ```py
 df = DataFrame.from_arrow(pa_table)        # pyarrow.Table     -> DataFrame
 df = DataFrame.from_arrow(polars_df)       # polars.DataFrame  -> DataFrame
@@ -69,8 +73,9 @@ DataFrame({'a': [1, None]}).to_numpy(dtype='int64', na_value=0)   # -> [[1], [0]
 import pyarrow as pa
 tbl = df.to_arrow()        # -> pyarrow.Table（共享列缓冲区）
 tbl = pa.table(df)         # 等价，经 __arrow_c_stream__ 协议
-pdf = pl.from_dataframe(df)  # polars 经同一协议读取
 ```
+
+polars 经同一协议读取这个 frame：`polars.from_dataframe(df)`。
 
 返回一个 `pyarrow.Table`。完整零拷贝契约与 DLPack 导出见[与 Arrow、DLPack 互操作](#与-arrowdlpack-互操作零拷贝)。
 
@@ -145,6 +150,9 @@ df['high'].sqrt()
 
 `datetime64[ns]` Series 暴露 pandas 风格的 `.dt` 访问器：日历分量（`year` `month` `day` `hour` `minute` `second` `microsecond` `nanosecond` `quarter` `dayofweek` `dayofyear` `days_in_month`）、日历谓词（`is_month_start` …`is_year_end`、`is_leap_year`）、名称（`day_name()` / `month_name()`）、格式化（`strftime(fmt)`）、bar 对齐（`floor(freq)` / `ceil(freq)` / `round(freq)` /`normalize()`）以及 `isocalendar()`。某个元素缺失时，各分量都返回 `NA`：
 
+<!-- doc-example: setup
+df = DataFrame({'time': ['2024-01-02 09:30:00', '2024-01-02 09:47:00'], 'close': [1.0, 2.0]})
+-->
 ```py
 t = volas.to_datetime(df['time'])
 t.dt.hour                  # int64 Series，0..23
@@ -159,6 +167,10 @@ t.dt.floor('15min')        # 对齐到 15 分钟 bar
 - **data** Arrow 来源——任何实现 `__arrow_c_array__` 的对象。
 - **name?** `str | None = None` 结果 `Series` 的名字。
 
+<!-- doc-example: setup
+pa_array = pa.array([1.0, 2.0])
+pa_table = pa.table({'close': pa_array})
+-->
 ```py
 s = Series.from_arrow(pa_array, name='close')   # pyarrow.Array -> Series
 ```
@@ -183,8 +195,7 @@ series.to_numpy(dtype='int64', na_value=0) # -> array([1, 0, 3])         （int6
 series.to_numpy(na_value=-1)               # -> array([ 1., -1.,  3.])   （默认 float 导出，NA -> -1）
 
 # 不给 na_value 时，整型 dtype 遇缺失值会抛错
-series.to_numpy(dtype='int64')
-# ValueError: cannot convert a column with missing values to integer NumPy dtype 'int64' ...
+series.to_numpy(dtype='int64')   # ValueError: cannot convert a column with missing values to NumPy dtype 'int64' ...
 ```
 
 默认字符串导出与显式 object 的区别如下（Frame 默认混合／字符串导出也使用类型化单元格）：
@@ -221,6 +232,9 @@ arr = pa.array(series)     # 等价，经 __arrow_c_array__ 协议
 
 `df.iloc[i]` 和 `df.loc[label]` 返回一个 `Row`：一条单独记录，`.name` 是它的索引标签。`Row` **没有公开构造函数**（`Row(...)` 会抛`TypeError: No constructor defined for Row`）；只能通过索引 frame 获得，也可以把它传给 `df.append`。
 
+<!-- doc-example: setup
+df = sample_bars()
+-->
 ```py
 row = df.iloc[-1]      # 最新 bar
 row.name               # 它的索引标签（DatetimeIndex 下是一个 Timestamp）
@@ -232,6 +246,9 @@ row.to_numpy()         # 数值单元格组成的 1 维 ndarray
 
 pandas **不是**运行时依赖；这些桥接只在被调用时才惰性 import pandas，所以`import volas` 仍然不需要 pandas。
 
+<!-- doc-example: setup
+pandas_df = sample_bars().to_pandas()
+-->
 ```py
 from volas import DataFrame
 
@@ -257,6 +274,9 @@ datetime **列**存储的是绝对瞬时（UTC 纪元纳秒），本身不带时
 
 因此瞬时永远没有歧义，但**源列的时区不会被保存**：pandas 的 `datetime64[ns, Asia/Shanghai]` 列会以 `datetime64[ns, UTC]`（相同瞬时）返回。通过转换恢复时区——在 pandas 中，或在 volas 中经由索引：
 
+<!-- doc-example: setup
+df = DataFrame({'t': to_datetime(['2024-01-02 09:30', '2024-01-02 09:31']), 'close': [1.0, 2.0]})
+-->
 ```py
 pdf = df.to_pandas()
 pdf['t'] = pdf['t'].dt.tz_convert('Asia/Shanghai')      # pandas：重新标注时区
@@ -306,8 +326,11 @@ np.from_dlpack(df['close'])        # 零拷贝 ndarray 视图
 
 **边界上的 NA。**每一个缺失值——int、bool、**以及 float**——都跨越为真正的 Arrow null（缺失的 float 即带内 `NaN`，导出时扫描进空值位图），因此下游的 `is_null` / `null_count`能一致地看见它们。DLPack 与整型 `to_numpy` 没有空值通道，遇缺失值会抛错——请传`na_value=`，或用 Arrow 路径（它无损携带空值位图）：
 
+<!-- doc-example: setup
+df = DataFrame({'qty': [1, None, 3]})
+-->
 ```py
-df['qty'].to_numpy(dtype='int64')                # 任一值为 NA 时抛错（与 pandas 对齐）
+df['qty'].to_numpy(dtype='int64')                # ValueError：任一值为 NA 时抛出（与 pandas 对齐）
 df['qty'].to_numpy(dtype='int64', na_value=0)    # 或用 na_value 填充空洞
 pa.array(df['qty'])                              # 无损：保留 int64 + 空值位图
 ```

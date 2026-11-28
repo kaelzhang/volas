@@ -4,6 +4,9 @@ Directive names are stable column names. Multi-output indicators expose each
 line as its own directive, so code should request the exact line it needs rather
 than rely on vague aliases.
 
+<!-- doc-example: setup
+df["settle"] = df["close"].to_numpy()
+-->
 ```py
 df["rsi:14"]                         # one output
 df[["macd", "macd.signal"]]          # several outputs

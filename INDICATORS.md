@@ -435,7 +435,6 @@ How choppy versus trending the market is over `period` bars:
 - **high? / low? / close?** `str` the input columns; default to the like-named frame columns.
 
 ```py
-df['chop']
 df['chop:14']
 ```
 
@@ -471,7 +470,6 @@ volume scale) — how easily price moves.
 - **high? / low? / volume?** `str` the input columns; default to the like-named frame columns.
 
 ```py
-df['emv']
 df['emv:14']
 ```
 
@@ -775,8 +773,8 @@ Six support / resistance bands around the typical price `TYP = (H+L+C)/3`, using
 - **high? / low? / close?** `str` the input columns.
 
 ```py
-df['mike.strongr']   # strong resistance
-df['mike.weaks']     # weak support
+df['mike.strongr:12']   # strong resistance
+df['mike.weaks:12']     # weak support
 ```
 
 ### <a id="indicator-keltner"></a>`keltner`, Keltner Channels
