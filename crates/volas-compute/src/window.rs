@@ -11,6 +11,7 @@
 //! position / count kernels instead).
 
 mod params;
+mod range;
 pub use params::{validate_alpha, validate_window, WindowError};
 use params::{validate_pair, validate_quantile, validate_rank};
 
@@ -171,7 +172,11 @@ pub fn sum(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, 
 /// the count ([`Csum::mean`] — a flat window has its value as mean).
 pub fn mean(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok(present_sums(data, window, min_periods, |x| [x], |[s], n| s.mean(n as f64)))
+    Ok(present_sums_at(data, window, min_periods, |x| [x], |i, [s], n| {
+        let mean = s.mean(n as f64);
+        // present rows are finite: only a sum past the f64 range reads non-finite
+        if mean.is_finite() { mean } else { range::mean_at(data, window, i) }
+    }))
 }
 
 // --- min / max (monotonic deque, O(n)) ---------------------------------------
@@ -236,7 +241,9 @@ fn is_constant(b: &[f64]) -> bool {
 /// EXACTLY — a rounded `sum / n` would leave a residue (`101.37 × 20 / 20 ≠ 101.37`)
 /// that the deviations then mistake for dispersion.
 fn window_mean(b: &[f64]) -> f64 {
-    Csum::of(b.iter().copied()).mean(b.len() as f64)
+    let mean = Csum::of(b.iter().copied()).mean(b.len() as f64);
+    // the rows are finite: only a sum past the f64 range reads non-finite
+    if mean.is_finite() || b.is_empty() { mean } else { range::mean_of(b) }
 }
 
 /// The two-pass variance of a window with `ddof` degrees of freedom: the exact sum of
@@ -253,36 +260,44 @@ fn buf_var(b: &[f64], ddof: usize) -> f64 {
 /// their exact sums `[Σx, Σx²]` ([`square_terms`]): `(n·Σx² − (Σx)²) / (n·(n − ddof))`
 /// by [`comoment`] — within an ulp or two of the exact variance however the window's
 /// level dwarfs its spread, exactly zero for a constant window, NaN when the window
-/// holds an infinity or no more than `ddof` values. A function of the window's values
-/// alone (no shift by an absolute position: this API is a stateless snapshot). O(n):
-/// one exact sliding pass, no per-window rescan.
-fn present_var(data: &[f64], window: usize, min_periods: usize, ddof: usize, read: impl Fn(f64, usize) -> f64) -> Vec<f64> {
-    present_sums(data, window, min_periods, square_terms, |sums, n| {
+/// holds no more than `ddof` values. A function of the window's values alone (no shift
+/// by an absolute position: this API is a stateless snapshot). O(n): one exact sliding
+/// pass, no per-window rescan — but for a window whose sums left the f64 range, which
+/// is read from its own rows ([`range`]): `read(variance, count)` is the statistic, of
+/// degree `degree` in the data (2 a variance, 1 a standard deviation or error).
+fn present_var(data: &[f64], window: usize, min_periods: usize, ddof: usize, degree: u8, read: impl Fn(f64, usize) -> f64) -> Vec<f64> {
+    present_sums_at(data, window, min_periods, square_terms, |i, sums, n| {
         if n <= ddof {
             return f64::NAN;
         }
         let nf = n as f64;
         let s = sums[0].words();
-        read((comoment(nf, s, s, &sums[1..]) / (nf * (n - ddof) as f64)).max(0.0), n)
+        let variance = comoment(nf, s, s, &sums[1..]) / (nf * (n - ddof) as f64);
+        // Present rows are finite: a non-finite variance is an overflowed sum, never a
+        // variance of zero (`NaN.max(0.0)` is `0.0`).
+        if !variance.is_finite() {
+            return range::var_at(data, window, i, ddof, degree, &read);
+        }
+        read(variance.max(0.0), n)
     })
 }
 
 /// Rolling / expanding sample variance (pandas `var`, default ddof=1).
 pub fn var(data: &[f64], window: usize, min_periods: usize, ddof: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok(present_var(data, window, min_periods, ddof, |v, _| v))
+    Ok(present_var(data, window, min_periods, ddof, 2, |v, _| v))
 }
 
 /// Rolling / expanding standard deviation (pandas `std`).
 pub fn std(data: &[f64], window: usize, min_periods: usize, ddof: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok(present_var(data, window, min_periods, ddof, |v, _| v.sqrt()))
+    Ok(present_var(data, window, min_periods, ddof, 1, |v, _| v.sqrt()))
 }
 
 /// Standard error of the mean (pandas `sem`): `std(ddof) / sqrt(count)`.
 pub fn sem(data: &[f64], window: usize, min_periods: usize, ddof: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok(present_var(data, window, min_periods, ddof, |v, n| (v / n as f64).sqrt()))
+    Ok(present_var(data, window, min_periods, ddof, 1, |v, n| (v / n as f64).sqrt()))
 }
 
 /// Mean absolute deviation about the window mean (TradingView `ta.dev`):
@@ -674,13 +689,7 @@ pub fn corr(x: &[f64], y: &[f64], window: usize, min_periods: usize) -> Result<V
     validate_window(window, min_periods)?;
     validate_pair(x, y)?;
     Ok(pairwise(x, y, window, min_periods, |bx, by| {
-        let sx = buf_var(bx, 1).sqrt();
-        let sy = buf_var(by, 1).sqrt();
-        // A zero *or NaN* std has no correlation; the negated form catches both.
-        #[allow(clippy::neg_cmp_op_on_partial_ord)]
-        if !(sx > 0.0) || !(sy > 0.0) {
-            return f64::NAN;
-        }
+        let (vx, vy) = (buf_var(bx, 1), buf_var(by, 1));
         let n = bx.len() as f64;
         let (mx, my) = (
             window_mean(bx),
@@ -692,7 +701,14 @@ pub fn corr(x: &[f64], y: &[f64], window: usize, min_periods: usize) -> Result<V
             .map(|(a, b)| (a - mx) * (b - my))
             .sum::<f64>()
             / (n - 1.0);
-        c / (sx * sy)
+        // A moment outside the normal range — a zero variance, or squared deviations
+        // that overflowed or underflowed — is settled on scaled deviations, where a
+        // zero variance (or a single row) has no correlation.
+        if !(vx.is_normal() && vy.is_normal() && c.is_finite()) {
+            return volas_core::stats::corr(bx, by);
+        }
+        // Cauchy–Schwarz holds for the exact moments; rounding can overshoot it.
+        (c / (vx.sqrt() * vy.sqrt())).clamp(-1.0, 1.0)
     }))
 }
 
@@ -872,7 +888,10 @@ pub fn ewm_var(
 }
 
 /// pandas `ewm(...).corr(other)`: `cov / sqrt(var_x · var_y)` with the biased
-/// (bias=true) building blocks. Divide before multiplying to retain range.
+/// (bias=true) building blocks. Divide before multiplying to retain range. The result
+/// does not depend on either side's scale, so a series whose moments leave the normal
+/// range (values beyond `1e154`, or a spread so small that its variance is subnormal)
+/// is read from inputs scaled into range ([`range::scaled_present`]).
 pub fn ewm_corr(
     x: &[f64],
     y: &[f64],
@@ -883,33 +902,49 @@ pub fn ewm_corr(
 ) -> Result<Vec<f64>, WindowError> {
     validate_alpha(alpha)?;
     validate_pair(x, y)?;
-    Ok({
-        let cv = ewm_cov(x, y, alpha, adjust, ignore_na, true, min_periods)?;
-        // pandas masks each side to the PAIRWISE-present rows before the marginal
-        // variances, so a row missing in `y` does not perturb `var(x)`.
-        let n = x.len();
-        let (mut xp, mut yp) = (vec![f64::NAN; n], vec![f64::NAN; n]);
-        for i in 0..n {
-            if !crate::missing::is_missing(x[i]) && !crate::missing::is_missing(y[i]) {
-                xp[i] = x[i];
-                yp[i] = y[i];
-            }
+    let (out, beyond_range) = ewm_corr_pass(x, y, alpha, adjust, ignore_na, min_periods)?;
+    if !beyond_range {
+        return Ok(out);
+    }
+    let (x, y) = (range::scaled_present(x), range::scaled_present(y));
+    Ok(ewm_corr_pass(&x, &y, alpha, adjust, ignore_na, min_periods)?.0)
+}
+
+/// One evaluation of [`ewm_corr`], and whether a moment left the normal range along
+/// the way (present rows are finite: an infinite moment overflowed; a variance that is
+/// subnormal but not zero has lost its precision).
+fn ewm_corr_pass(x: &[f64], y: &[f64], alpha: f64, adjust: bool, ignore_na: bool, min_periods: usize) -> Result<(Vec<f64>, bool), WindowError> {
+    let cv = ewm_cov(x, y, alpha, adjust, ignore_na, true, min_periods)?;
+    // pandas masks each side to the PAIRWISE-present rows before the marginal
+    // variances, so a row missing in `y` does not perturb `var(x)`.
+    let n = x.len();
+    let (mut xp, mut yp) = (vec![f64::NAN; n], vec![f64::NAN; n]);
+    for i in 0..n {
+        if !crate::missing::is_missing(x[i]) && !crate::missing::is_missing(y[i]) {
+            xp[i] = x[i];
+            yp[i] = y[i];
         }
-        let vx = ewm_cov(&xp, &xp, alpha, adjust, ignore_na, true, min_periods)?;
-        let vy = ewm_cov(&yp, &yp, alpha, adjust, ignore_na, true, min_periods)?;
-        cv.iter()
-            .zip(vx.iter().zip(&vy))
-            .map(|(&c, (&a, &b))| {
-                if a > 0.0 && b > 0.0 {
-                    // Divide by standard deviations separately: the variance product
-                    // need never be representable. Equal variances preserve c/a exactly.
-                    if a == b { c / a } else { (c / a.sqrt()) / b.sqrt() }
-                } else {
-                    f64::NAN
-                }
-            })
-            .collect()
-    })
+    }
+    let vx = ewm_cov(&xp, &xp, alpha, adjust, ignore_na, true, min_periods)?;
+    let vy = ewm_cov(&yp, &yp, alpha, adjust, ignore_na, true, min_periods)?;
+    let mut beyond_range = false;
+    let subnormal = |v: f64| v > 0.0 && v < f64::MIN_POSITIVE;
+    let out = cv
+        .iter()
+        .zip(vx.iter().zip(&vy))
+        .map(|(&c, (&a, &b))| {
+            beyond_range |= c.is_infinite() | a.is_infinite() | b.is_infinite() | subnormal(a) | subnormal(b);
+            if a > 0.0 && b > 0.0 {
+                // Divide by standard deviations separately: the variance product
+                // need never be representable. Equal variances preserve c/a exactly.
+                // Cauchy–Schwarz holds for the exact moments; rounding can overshoot it.
+                (if a == b { c / a } else { (c / a.sqrt()) / b.sqrt() }).clamp(-1.0, 1.0)
+            } else {
+                f64::NAN
+            }
+        })
+        .collect();
+    Ok((out, beyond_range))
 }
 
 #[cfg(test)]

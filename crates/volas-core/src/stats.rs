@@ -285,7 +285,11 @@ pub fn cov(x: &[f64], y: &[f64]) -> f64 {
 }
 
 /// Pairwise Pearson correlation (pandas `corr`); NaN with fewer than two finite
-/// pairs or a zero-variance input. `x` / `y` are aligned positionally.
+/// pairs or a zero-variance input. `x` / `y` are aligned positionally. The result is
+/// a ratio of second moments, so it does not depend on either side's scale: where a
+/// moment leaves the normal `f64` range (squared deviations beyond `1e±154`, or their
+/// product) it is read from deviations scaled into range ([`corr_scaled`]) — never
+/// from an overflowed or underflowed moment.
 pub fn corr(x: &[f64], y: &[f64]) -> f64 {
     let p = pairs(x, y);
     let n = p.len();
@@ -301,11 +305,51 @@ pub fn corr(x: &[f64], y: &[f64]) -> f64 {
         sxx += dx * dx;
         syy += dy * dy;
     }
-    if sxx == 0.0 || syy == 0.0 {
-        return f64::NAN;
-    }
     // sqrt(sxx*syy) (not sqrt(sxx)*sqrt(syy)) so a column with itself is exactly
     // 1.0; clamp to [-1, 1] against rounding (matching NumPy / pandas).
+    let product = sxx * syy;
+    if product.is_normal() && sxy.is_finite() {
+        return (sxy / product.sqrt()).clamp(-1.0, 1.0);
+    }
+    corr_scaled(&p)
+}
+
+/// The power of two a magnitude is scaled by to land in `[1, 2)` — dividing by it is
+/// exact. A subnormal magnitude takes the smallest normal power; zero has none (1).
+pub fn binade(magnitude: f64) -> f64 {
+    let power = f64::from_bits(magnitude.to_bits() & 0x7ff0_0000_0000_0000);
+    if power > 0.0 {
+        power
+    } else if magnitude > 0.0 {
+        f64::MIN_POSITIVE
+    } else {
+        1.0
+    }
+}
+
+/// [`corr`] where a moment left the normal range: each side is scaled by the binade
+/// of its largest value (so its center is a number), then its deviations by the binade
+/// of the largest deviation — every moment is then at most the pair count.
+#[cold]
+#[inline(never)]
+fn corr_scaled(p: &[(f64, f64)]) -> f64 {
+    let largest = |values: &mut dyn Iterator<Item = f64>| values.fold(0.0f64, |m, v| m.max(v.abs()));
+    let (kx, ky) = (binade(largest(&mut p.iter().map(|t| t.0))), binade(largest(&mut p.iter().map(|t| t.1))));
+    let mx = deviation_center(p.iter().map(|t| t.0 / kx));
+    let my = deviation_center(p.iter().map(|t| t.1 / ky));
+    let deviations: Vec<(f64, f64)> = p.iter().map(|(a, b)| (a / kx - mx, b / ky - my)).collect();
+    let (ux, uy) = (largest(&mut deviations.iter().map(|d| d.0)), largest(&mut deviations.iter().map(|d| d.1)));
+    if ux == 0.0 || uy == 0.0 {
+        return f64::NAN;
+    }
+    let (ux, uy) = (binade(ux), binade(uy));
+    let (mut sxy, mut sxx, mut syy) = (0.0, 0.0, 0.0);
+    for (dx, dy) in &deviations {
+        let (dx, dy) = (dx / ux, dy / uy);
+        sxy += dx * dy;
+        sxx += dx * dx;
+        syy += dy * dy;
+    }
     (sxy / (sxx * syy).sqrt()).clamp(-1.0, 1.0)
 }
 
@@ -406,6 +450,39 @@ mod tests {
 
     fn nan() -> f64 {
         f64::NAN
+    }
+
+    #[test]
+    fn correlation_does_not_depend_on_either_scale() {
+        let (x, y) = ([1.0, 2.0, 3.0, 5.0], [1.0, 3.0, 2.0, 5.0]);
+        let want = corr(&x, &y);
+        assert!(want > 0.5 && want < 1.0);
+        let scaled = |v: &[f64], k: f64| v.iter().map(|a| a * k).collect::<Vec<_>>();
+        for (kx, ky) in [(1e100, 1e100), (1e-100, 1e-100), (1e160, 1e160), (1e-170, 1e-170), (1e100, 1e160),
+            (1e160, 1e-160), (1e300, 1.0), (5e-324, 1.0), (1e307, 1e307), (3e307, 3e307)] {
+            let (sx, sy) = (scaled(&x, kx), scaled(&y, ky));
+            let got = corr(&sx, &sy);
+            assert!((got - want).abs() <= 1e-14, "{kx} {ky}: {got}");
+            assert_eq!(corr(&sx, &sx), 1.0, "{kx}");
+            assert_eq!(corr(&sx, &scaled(&sx, -1.0)), -1.0, "{kx}");
+        }
+        // the review's cases: an overflowed product was 0.0, an underflowed one ±1.0
+        assert_eq!(corr(&[1e100, 2e100, 3e100], &[1e100, 2e100, 3e100]), 1.0);
+        assert_eq!(corr(&[1e-100, 2e-100, 3e-100], &[1e-100, 3e-100, 2e-100]), 0.5);
+        // a constant side has no correlation at any magnitude; an ordinary one keeps its bits
+        for flat in [1e-200, 0.0, 1e200, 5e-324] {
+            assert!(corr(&[flat; 4], &y).is_nan() && corr(&y, &[flat; 4]).is_nan(), "{flat}");
+        }
+        let (sxy, sxx, syy) = (7.75f64, 8.75f64, 8.75f64);
+        assert_eq!(want.to_bits(), (sxy / (sxx * syy).sqrt()).to_bits());
+    }
+
+    #[test]
+    fn a_binade_is_the_power_of_two_under_a_magnitude() {
+        for (magnitude, power) in [(1.0, 1.0), (1.999, 1.0), (2.0, 2.0), (1e154, 2f64.powi(511)), (0.75, 0.5),
+            (f64::MAX, 2f64.powi(1023)), (f64::MIN_POSITIVE, f64::MIN_POSITIVE), (5e-324, f64::MIN_POSITIVE), (0.0, 1.0)] {
+            assert_eq!(binade(magnitude), power, "{magnitude}");
+        }
     }
 
     #[test]

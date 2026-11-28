@@ -1,0 +1,145 @@
+//! Finite inputs never read as a plausible wrong number: a window statistic whose
+//! sums leave the `f64` range is computed from its rows scaled into range, a
+//! correlation does not depend on its inputs' scale and stays within `[-1, 1]`, a
+//! window holding a missing row is missing whatever its other side holds, and a bar
+//! without range has no swing.
+
+use volas_compute::raw::indicators as ind;
+use volas_compute::window;
+
+const NAN: f64 = f64::NAN;
+const INF: f64 = f64::INFINITY;
+
+fn same(got: &[f64], want: &[f64]) {
+    assert_eq!(got.len(), want.len());
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        assert!(g.to_bits() == w.to_bits() || (g.is_nan() && w.is_nan()), "row {i}: {g} != {w}");
+    }
+}
+
+fn close_to(got: f64, want: f64) {
+    assert!(((got - want) / want).abs() <= 4e-16, "{got} != {want}");
+}
+
+#[test]
+fn a_spread_whose_squares_overflow_is_never_zero() {
+    let data = [1e154, 2e154, 3e154];
+    let var = window::var(&data, 2, 2, 1).unwrap();
+    assert!(var[0].is_nan());
+    close_to(var[1], 5e307);
+    close_to(var[2], 5e307);
+    let std = window::std(&data, 2, 2, 1).unwrap();
+    close_to(std[1], 0.5f64.sqrt() * 1e154);
+    let sem = window::sem(&data, 2, 2, 1).unwrap();
+    close_to(sem[2], 5e153);
+    // a variance past the range is infinite; its root is an ordinary number
+    let data = [1e160, 2e160, 3e160, 4e160];
+    same(&window::var(&data, 3, 3, 1).unwrap(), &[NAN, NAN, INF, INF]);
+    close_to(window::std(&data, 3, 3, 1).unwrap()[3], 1e160);
+    close_to(window::sem(&data, usize::MAX, 2, 1).unwrap()[1], 0.5f64.sqrt() * 1e160 / 2f64.sqrt());
+    same(&window::var(&data, usize::MAX, 1, 1).unwrap()[..2], &[NAN, INF]);
+    // a constant window is exactly flat at any magnitude, and missing rows stay out
+    same(&window::var(&[1e200, NAN, 1e200, INF, 1e200], 5, 1, 1).unwrap(), &[NAN, NAN, 0.0, 0.0, 0.0]);
+    // the windows clear of a huge row read exactly what they read without it
+    let mixed = window::var(&[1.0, 2.0, 4.0, 1e200, 3.0, 5.0, 9.0], 2, 2, 1).unwrap();
+    same(&mixed[1..3], &[0.5, 2.0]);
+    same(&mixed[5..], &[2.0, 8.0]);
+}
+
+#[test]
+fn a_mean_whose_sum_overflows_is_the_mean() {
+    let data = [1e308, 1e308, 1.5e308, -1e308, NAN];
+    same(&window::mean(&data, 2, 2).unwrap(), &[NAN, 1e308, 1.25e308, 2.5e307, NAN]);
+    same(&window::mean(&data, usize::MAX, 1).unwrap()[..2], &[1e308, 1e308]);
+    same(&window::sum(&data, 2, 2).unwrap()[..3], &[NAN, INF, INF]);
+    // the deviation-based statistics center on that mean
+    same(&window::dev(&[1e308, 1e308, 1.5e308], 2, 2).unwrap(), &[NAN, 0.0, 2.5e307]);
+    same(&window::cov(&[1e308, 1e308, 1.5e308], &[1.0, 1.0, 3.0], 2, 2, 1).unwrap()[..2], &[NAN, 0.0]);
+}
+
+#[test]
+fn a_window_correlation_does_not_depend_on_scale_and_stays_within_one() {
+    let (x, y) = ([1.0, 2.0, 3.0, 5.0], [1.0, 3.0, 2.0, 5.0]);
+    let want = window::corr(&x, &y, 4, 4).unwrap()[3];
+    let ewm = window::ewm_corr(&x, &y, 0.5, true, false, 0).unwrap();
+    let scaled = |v: &[f64], k: f64| v.iter().map(|a| a * k).collect::<Vec<_>>();
+    for (kx, ky) in [(1e100, 1e100), (1e-100, 1e-100), (1e160, 1e160), (1e-170, 1e-170), (1e100, 1e160), (1e300, 1e-300)] {
+        let (sx, sy) = (scaled(&x, kx), scaled(&y, ky));
+        let got = window::corr(&sx, &sy, 4, 4).unwrap()[3];
+        assert!((got - want).abs() <= 1e-14, "{kx} {ky}: {got}");
+        if kx.min(ky) > 1e-161 {
+            let got = window::ewm_corr(&sx, &sy, 0.5, true, false, 0).unwrap();
+            for (g, w) in got.iter().zip(&ewm).skip(1) {
+                assert!((g - w).abs() <= 1e-13, "{kx} {ky}: {g} != {w}");
+            }
+        }
+    }
+    // rounding cannot carry a correlation past one
+    same(&window::corr(&[1e100, 2e100, 3e100], &[1e100, 2e100, 3e100], 3, 3).unwrap(), &[NAN, NAN, 1.0]);
+    let tiny = [1e-100, 3e-100, 2e-100];
+    let got = window::ewm_corr(&[1e-100, 2e-100, 3e-100], &tiny, 0.5, true, false, 0).unwrap();
+    assert!(got[1..].iter().all(|r| (-1.0..=1.0).contains(r)) && got[1] == 1.0, "{got:?}");
+    // no correlation: a constant side, a single row
+    assert!(window::corr(&[1e-200; 4], &y, 4, 1).unwrap().iter().all(|r| r.is_nan()));
+    assert!(window::corr(&x, &y, 1, 1).unwrap().iter().all(|r| r.is_nan()));
+}
+
+#[test]
+fn correl_and_beta_windows_holding_a_missing_row_are_missing() {
+    for bad in [NAN, INF, -INF] {
+        // the other side is constant: its zero variance is no value for an incomplete window
+        same(&ind::correl(&[1.0; 4], &[1.0, bad, 2.0, 3.0], 2, 0), &[NAN, NAN, NAN, 0.0]);
+        same(&ind::correl(&[1.0, bad, 2.0, 3.0], &[1.0; 4], 2, 0), &[NAN, NAN, NAN, 0.0]);
+        same(&ind::beta(&[1.0; 6], &[1.0, 2.0, bad, 3.0, 4.0, 5.0], 2, 0), &[NAN, NAN, NAN, NAN, NAN, 0.0]);
+        // a return after a zero price is 0 only when the price it leads to is present
+        let (x, y) = ([10.0, 20.0, 0.0, bad, 5.0, 6.0, 9.0], [10.0, 20.0, 30.0, 40.0, 50.0, 70.0, 80.0]);
+        let full = ind::beta(&x, &y, 2, 0);
+        let missing: Vec<bool> = full.iter().map(|v| v.is_nan()).collect();
+        assert_eq!(missing, [true, true, false, true, true, true, false], "{bad}: {full:?}");
+        // one row at a time agrees
+        let mut state = ind::beta_state(&x[..3], &y[..3], 2, 0).unwrap();
+        for (row, want) in full.iter().enumerate().skip(3) {
+            let mut next = vec![0.0; state.len()];
+            let got = ind::beta_step(&x, &y, 2, row, &state, &mut next).unwrap();
+            same(&[got], &[*want]);
+            state = next;
+        }
+        let mut state = ind::correl_state(&[1.0; 2], &[1.0, bad], 2, 0).unwrap();
+        for (row, want) in [(2, NAN), (3, 0.0)] {
+            let mut next = vec![0.0; state.len()];
+            let got = ind::correl_step(&[1.0; 4], &[1.0, bad, 2.0, 3.0], 2, row, &state, &mut next).unwrap();
+            same(&[got], &[want]);
+            state = next;
+        }
+    }
+}
+
+#[test]
+fn dpo_carries_an_infinite_displaced_price_as_missing() {
+    for n in 1..=4 {
+        let inf = ind::dpo(&[INF, 10.0, 20.0, 30.0, 40.0, 50.0], n, 0);
+        same(&inf, &ind::dpo(&[NAN, 10.0, 20.0, 30.0, 40.0, 50.0], n, 0));
+        assert!(inf.iter().all(|v| !v.is_infinite()), "dpo:{n} {inf:?}");
+    }
+    let close = [10.0, 20.0, -INF, 30.0, 40.0, 50.0];
+    let full = ind::dpo(&close, 2, 0);
+    let mut state = ind::dpo_state(&close[..2], 2, 0).unwrap();
+    for (row, want) in full.iter().enumerate().skip(2) {
+        let mut next = vec![0.0; state.len()];
+        same(&[ind::dpo_step(&close, 2, row, &state, &mut next).unwrap()], &[*want]);
+        state = next;
+    }
+}
+
+#[test]
+fn asi_has_no_swing_on_a_bar_without_range() {
+    let (open, high, low, close) = ([100.0, 100.0, 100.0, 100.0], [100.0, 100.0, 105.0, 106.0], [100.0, 100.0, 99.0, 101.0], [100.0, 100.0, 104.0, 105.0]);
+    let got = ind::asi(&open, &high, &low, &close, 3.0);
+    assert_eq!(&got[..2], &[0.0, 0.0]);
+    assert!(got.iter().all(|v| v.is_finite()) && got[2] != 0.0, "{got:?}");
+    same(&got[1..], &ind::asi(&open[1..], &high[1..], &low[1..], &close[1..], 3.0));
+    let state = ind::asi_final_state(&open[..2], &high[..2], &low[..2], &close[..2], 3.0).unwrap();
+    let mut out = Vec::new();
+    ind::asi_resume(&open, &high, &low, &close, 3.0, 2, &state, &mut out);
+    same(&out, &got[2..]);
+}

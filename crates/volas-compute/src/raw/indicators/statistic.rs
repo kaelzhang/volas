@@ -416,8 +416,8 @@ fn correl_of_sums(s: &[Csum; 5], (kx, ky): (f64, f64), p: f64) -> f64 {
 }
 
 /// One row of [`correl`] at `i`, resumed from `slide` (drop, then add) — the careful
-/// slide, which the fast loop follows on clean windows. A window holding a non-finite
-/// row takes the value of its own sums.
+/// slide, which the fast loop follows on clean windows. A window holding a missing
+/// row is missing: its zero-variance result (0) is a value of complete windows only.
 fn correl_row(slide: &mut Slide<5>, x: &[f64], y: &[f64], period: usize, i: usize) -> f64 {
     let a = shift_row(i, slide.pos(), period);
     let k = (x[a], y[a]);
@@ -425,7 +425,7 @@ fn correl_row(slide: &mut Slide<5>, x: &[f64], y: &[f64], period: usize, i: usiz
     match slide.row_shifted(Order::DropAdd, period, i, |j| (term(j), !crate::missing::is_missing(x[j]) && !crate::missing::is_missing(y[j]))) {
         Window::Partial => f64::NAN,
         Window::Sums(s) => correl_of_sums(&s, k, period as f64),
-        Window::Bad => correl_of_sums(&Csum::of_rows((i + 1 - period..=i).map(term)), k, period as f64),
+        Window::Bad => f64::NAN,
     }
 }
 
@@ -508,11 +508,13 @@ fn beta_nonfinite(x: &[f64], y: &[f64], period: usize, origin: usize, states: &m
     out.finish()
 }
 
-/// The one-bar return of `arr` at bar `i` (`>= 1`); 0 after a (near-)zero price.
+/// The one-bar return of `arr` at bar `i` (`>= 1`); 0 after a (near-)zero price. A
+/// missing price on either side is a missing return: the zero-price branch reads the
+/// current price too (the division carries a missing value by itself).
 #[inline(always)]
 fn beta_return(arr: &[f64], i: usize) -> f64 {
     let prev = arr[i - 1];
-    if prev.abs() < 1e-14 { 0.0 } else { (arr[i] - prev) / prev }
+    if prev.abs() < 1e-14 { crate::missing::term(&[arr[i]], 0.0) } else { (arr[i] - prev) / prev }
 }
 
 /// The returns `(rx, ry)` of return `j` (bar `j + 1`).
@@ -551,7 +553,7 @@ fn beta_row(slide: &mut Slide<4>, x: &[f64], y: &[f64], period: usize, j: usize)
     match slide.row_shifted(Order::AddReadDrop, period, j, |t| (term(t), finite(t))) {
         Window::Partial => f64::NAN,
         Window::Sums(s) => beta_of_sums(&s, k, period as f64),
-        Window::Bad => beta_of_sums(&Csum::of_rows((j + 1 - period..=j).map(term)), k, period as f64),
+        Window::Bad => f64::NAN,
     }
 }
 

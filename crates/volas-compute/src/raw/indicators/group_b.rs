@@ -297,7 +297,7 @@ pub fn wad_resume(
 
 /// One Wilder Swing Index increment. `op` / `cp` are the prior bar's open / close; `t` is the
 /// limit-move scaling. `SI = 50·(N/R)·(K/T)` with Wilder's R selected by the largest of
-/// `|H−Cp|`, `|L−Cp|`, `|H−L|`.
+/// `|H−Cp|`, `|L−Cp|`, `|H−L|`; `SI = 0` where `R = 0`.
 fn asi_si(o: f64, h: f64, l: f64, c: f64, op: f64, cp: f64, t: f64) -> f64 {
     let n = (c - cp) + 0.5 * (c - o) + 0.25 * (cp - op);
     let (tr1, tr2, tr3) = ((h - cp).abs(), (l - cp).abs(), (h - l).abs());
@@ -310,6 +310,11 @@ fn asi_si(o: f64, h: f64, l: f64, c: f64, op: f64, cp: f64, t: f64) -> f64 {
         tr3 + move_term
     };
     let k = tr1.max(tr2);
+    // A bar with no range and no gap from the bar before has `R = 0` (and `N = 0`):
+    // no swing — never `0 / 0`, which would stay in the cumulative sum for good.
+    if r == 0.0 {
+        return 0.0;
+    }
     50.0 * (n / r) * (k / t)
 }
 
