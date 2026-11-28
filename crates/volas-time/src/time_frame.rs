@@ -94,7 +94,11 @@ impl TimeFrame {
     /// - **Day-and-longer** frames follow the local civil calendar: Day1 starts at
     ///   local midnight, Day3 on the Unix-epoch-anchored 3-day grid, Week1 on
     ///   Monday, Month1 / Year1 on the calendar; a DST anomaly at that midnight
-    ///   resolves to the day's earliest real instant ([`Tz::day_start`]).
+    ///   resolves to the day's earliest real instant ([`Tz::day_start`]). A day that
+    ///   has begun is never reopened: where a fall-back sets the wall clock back
+    ///   across midnight, the repeated stretch of the evening before belongs to the
+    ///   new day ([`volas_core::tz::TzCursor::calendar_day`]), so period starts never
+    ///   decrease along increasing instants.
     ///
     /// A period starting outside the datetime64[ns] range is an `Overflow` error.
     pub fn period_start(&self, ns: i64, tz: &Tz) -> Result<i64> {
@@ -111,16 +115,19 @@ impl TimeFrame {
         if let Some(step) = self.sub_day_ns() {
             return cursor.floor_local_grid(ns, step).map_err(|_| self.out_of_range(ns));
         }
-        let civil = cursor.civil(ns);
-        let (y, mo, d) = (civil.year(), civil.month(), civil.day());
-        let days = volas_core::datetime::days_from_civil(y, mo, d);
-        let (y, mo, d) = match self {
-            Day3 => volas_core::datetime::civil_from_days(days.div_euclid(3) * 3),
+        // The zone's monotone calendar day: a fall-back across midnight never reopens
+        // the day before, so consecutive instants never step back a period.
+        let days = cursor.calendar_day(ns);
+        let (y, mo, d) = volas_core::datetime::civil_from_days(match self {
+            Day3 => days.div_euclid(3) * 3,
             // 1970-01-01 is a Thursday, so `+3` anchors week boundaries on Monday.
-            Week1 => volas_core::datetime::civil_from_days((days + 3).div_euclid(7) * 7 - 3),
-            Month1 => (y, mo, 1),
-            Year1 => (y, 1, 1),
-            _ => (y, mo, d), // Day1
+            Week1 => (days + 3).div_euclid(7) * 7 - 3,
+            _ => days, // Day1, and the day inside its Month1 / Year1
+        });
+        let (mo, d) = match self {
+            Month1 => (mo, 1),
+            Year1 => (1, 1),
+            _ => (mo, d),
         };
         // the civil date of an instant is a valid date: only the range can fail
         tz.day_start(y, mo, d).map_err(|_| self.out_of_range(ns))
@@ -284,6 +291,33 @@ mod tests {
         assert_eq!(start(TimeFrame::Week1), at("2024-05-20 00:00:00"));
         assert_eq!(start(TimeFrame::Month1), at("2024-05-01 00:00:00"));
         assert_eq!(start(TimeFrame::Year1), at("2024-01-01 00:00:00"));
+    }
+
+    /// A fall-back across local midnight (St John's left 2009-11-01 00:01 for
+    /// 2009-10-31 23:01) does not reopen the day, week, month or year before: period
+    /// starts never decrease along increasing instants.
+    #[test]
+    fn day_and_longer_periods_never_step_back_across_a_midnight_fall_back() {
+        let tz = Tz::parse("America/St_Johns").unwrap();
+        let at = |s: &str| datetime::parse_ns(s).unwrap();
+        let (oct31, nov1) = (at("2009-10-31T02:30:00Z"), at("2009-11-01T02:30:00Z"));
+        for (instant, day) in [("2009-11-01T02:29:30Z", oct31), ("2009-11-01T02:30:30Z", nov1),
+            ("2009-11-01T02:31:30Z", nov1), ("2009-11-01T03:29:30Z", nov1), ("2009-11-01T03:30:30Z", nov1)] {
+            assert_eq!(TimeFrame::Day1.period_start(at(instant), &tz).unwrap(), day, "{instant}");
+        }
+        assert_eq!(TimeFrame::Month1.period_start(at("2009-11-01T02:31:30Z"), &tz).unwrap(), nov1);
+        assert_eq!(TimeFrame::Month1.period_start(at("2009-11-01T02:29:30Z"), &tz).unwrap(), at("2009-10-01T02:30:00Z"));
+        for tf in [TimeFrame::Day1, TimeFrame::Day3, TimeFrame::Week1, TimeFrame::Month1, TimeFrame::Year1] {
+            let mut cursor = tf.period_cursor(&tz);
+            let mut last = i64::MIN;
+            for minute in 0..4 * 1440 {
+                let ns = at("2009-10-30T00:00:00Z") + minute * 60_000_000_000;
+                let start = cursor.period_start(ns).unwrap();
+                assert!(last <= start && start <= ns, "{} at minute {minute}", tf.label());
+                assert_eq!(start, tf.period_start(ns, &tz).unwrap());
+                last = start;
+            }
+        }
     }
 
     /// In a named zone the grid is the LOCAL wall-clock (a Shanghai daily bar

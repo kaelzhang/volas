@@ -918,6 +918,7 @@ asi:<limit_move>@<open>,<high>,<low>,<close>
 Welles Wilder's cumulative Swing Index, `ASI = Σ SI`, where each
 `SI = 50 · (N / R) · (K / limit_move)` weighs the bar's directional move (`N`) against a
 Wilder true-range denominator (`R`). `limit_move` is Wilder's per-market limit-move scaling.
+A bar with no range and no gap from the bar before (`R = 0`) has no swing: `SI = 0`.
 
 - **limit_move?** `float=3.0`
 - **open? / high? / low? / close?** `str` the input columns.

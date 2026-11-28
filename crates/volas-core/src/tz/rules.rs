@@ -23,6 +23,9 @@ pub struct ZoneRules {
     types: Vec<TimeType>,
     utc: Vec<UtcSpan>,
     local: Vec<LocalSpan>,
+    /// The widest setback of the wall clock a transition can make, in seconds: the
+    /// spread of the zone's offsets.
+    setback: i64,
 }
 
 impl fmt::Debug for ZoneRules {
@@ -102,7 +105,9 @@ impl ZoneRules {
             spans.push(span);
         }
         let local = local_index(&spans, &types, last + 1);
-        Ok(Self { key, bytes, source, version, types, utc: spans, local })
+        let offsets = || spans.iter().map(|s| i64::from(types[s.kind].offset));
+        let setback = offsets().max().unwrap_or(0) - offsets().min().unwrap_or(0);
+        Ok(Self { key, bytes, source, version, types, utc: spans, local, setback })
     }
 
     /// The name supplied with the snapshot (aliases keep their own names).
@@ -149,6 +154,30 @@ impl ZoneRules {
     }
 
     pub(super) fn interval_start(&self, at: usize) -> i64 { self.utc[at].start }
+
+    /// The latest local day reached by `seconds`, an instant of interval `at` whose own
+    /// civil day is `day`: that day, or a later one an earlier interval had already
+    /// reached before a transition set the wall clock back. Only an interval ending
+    /// within the zone's widest setback can have, so an instant further from its last
+    /// transition costs one comparison.
+    #[inline]
+    pub(super) fn day_reached(&self, at: usize, seconds: i64, day: i64) -> i64 {
+        if at == 0 || self.utc[at].start <= seconds - self.setback {
+            return day;
+        }
+        self.day_reached_before(at, seconds, day)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn day_reached_before(&self, mut at: usize, seconds: i64, mut day: i64) -> i64 {
+        while at > 0 && self.utc[at].start > seconds - self.setback {
+            let last = self.utc[at].start - 1 + i64::from(self.types[self.utc[at - 1].kind].offset);
+            day = day.max(last.div_euclid(86_400));
+            at -= 1;
+        }
+        day
+    }
 
     pub(super) fn previous_offset(&self, at: usize) -> Option<i32> {
         at.checked_sub(1).map(|i| self.types[self.utc[i].kind].offset)

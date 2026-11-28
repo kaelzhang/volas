@@ -203,7 +203,8 @@ fn a_partial_date_text_names_its_period() {
     assert_eq!(period("2024-02-29T23"), Some((ns("2024-02-29 23:00:00"), ns("2024-03-01 00:00:00"), 4)));
     assert_eq!(period("2024-02-29 23:59"), Some((ns("2024-02-29 23:59:00"), ns("2024-03-01 00:00:00"), 5)));
     assert_eq!(period("2024-02-29 23:59:59"), Some((ns("2024-02-29 23:59:59"), ns("2024-03-01 00:00:00"), 6)));
-    for t in ["2024-02 10", "2024-01-02 10:00:00:00", "2024-13", "24-01", "2024-01-02 10:00:00.5", "x"] {
+    for t in ["2024-02 10", "2024-01-02 10:00:00:00", "2024-13", "24-01", "2024-01-02 10:00:00.5", "x",
+        "2024-01-02-03", "2024-01-02-03-04", "2024-01-02-03 10"] {
         assert_eq!(period(t), None, "{t}");
     }
     // a wall clock in a DST gap or fold names no instant, so no period; a day does
@@ -211,4 +212,41 @@ fn a_partial_date_text_names_its_period() {
     assert_eq!(ny.period_of_text("2024-03-10 02:30"), None);
     assert_eq!(ny.period_of_text("2024-11-03 01:30"), None);
     assert!(ny.period_of_text("2024-03-10").is_some());
+}
+
+/// The calendar day of an instant never runs backwards: a fall-back across midnight
+/// keeps the repeated stretch in the day that had begun.
+#[test]
+fn the_calendar_day_never_decreases_across_a_midnight_fall_back() {
+    let ns = |s: &str| crate::datetime::parse_ns(s).unwrap();
+    let day = |s: &str| crate::datetime::days_from_civil(s[..4].parse().unwrap(), s[5..7].parse().unwrap(), s[8..10].parse().unwrap());
+    // St John's left 2009-11-01 00:01 NDT (-02:30) for 2009-10-31 23:01 NST (-03:30) at 02:31Z
+    let st_johns = Tz::parse("America/St_Johns").unwrap();
+    let mut cursor = st_johns.cursor();
+    for (instant, date) in [("2009-11-01T02:29:59Z", "2009-10-31"), ("2009-11-01T02:30:00Z", "2009-11-01"),
+        ("2009-11-01T02:30:59Z", "2009-11-01"), ("2009-11-01T02:31:00Z", "2009-11-01"),
+        ("2009-11-01T03:29:59Z", "2009-11-01"), ("2009-11-01T03:30:00Z", "2009-11-01"),
+        ("2009-11-02T03:29:59Z", "2009-11-01"), ("2009-11-02T03:30:00Z", "2009-11-02")] {
+        assert_eq!(cursor.calendar_day(ns(instant)), day(date), "{instant}");
+        assert_eq!(st_johns.cursor().calendar_day(ns(instant)), day(date), "{instant} (fresh cursor)");
+    }
+    // the wall clock itself does read the evening before again
+    assert_eq!(st_johns.civil(ns("2009-11-01T02:31:30Z")).day(), 31);
+    // an ordinary fall-back, a fixed offset and the instants before any transition are civil
+    let ny = Tz::parse("America/New_York").unwrap();
+    for instant in ["2024-11-03T05:30:00Z", "2024-11-03T06:30:00Z", "2024-11-04T04:59:59Z"] {
+        assert_eq!(ny.cursor().calendar_day(ns(instant)), day("2024-11-03"), "{instant}");
+    }
+    let first = ny.civil(i64::MIN + 1);
+    assert_eq!(ny.cursor().calendar_day(i64::MIN + 1), crate::datetime::days_from_civil(first.year(), first.month(), first.day()));
+    assert_eq!(Tz::Offset(-3600).cursor().calendar_day(ns("2024-01-01T00:30:00Z")), day("2023-12-31"));
+    assert_eq!(Tz::Utc.cursor().calendar_day(-1), -1);
+    // monotone over every minute around the transition, in either cursor order
+    let mut last = i64::MIN;
+    for minute in 0..3 * 1440 {
+        let at = ns("2009-10-31T00:00:00Z") + minute * 60_000_000_000;
+        let today = cursor.calendar_day(at);
+        assert!(today >= last && today - st_johns.cursor().calendar_day(at) == 0);
+        last = today;
+    }
 }

@@ -370,17 +370,21 @@ fn read_field(text: &mut &str, p: &mut Fields, spec: Spec) -> Option<()> {
         'b' | 'B' | 'h' => put(&mut p.month, read_name(text, &MONTHS, code == 'B')? + 1),
         'p' | 'P' => put(&mut p.pm, read_name(text, &["AM", "PM"], true)?),
         'z' => put(&mut p.offset, read_offset(text, spec)?),
-        'f' if spec.dot || spec.digits != 0 => {
+        // A fraction of a second is left-aligned (`.5` is half a second): `%.f`, a
+        // fixed-width `%3f` / `%6f` / `%9f`, and the plain `%f` of Python and pandas,
+        // which reads one to nine digits. Only a padded `%-f` / `%_f` / `%0f` — the
+        // nanosecond count `strftime` writes for them — is a right-aligned number.
+        'f' if spec.dot || spec.digits != 0 || spec.pad.is_none() => {
             if spec.dot {
                 if !text.starts_with('.') {
                     return Some(());
                 }
                 *text = &text[1..];
             }
-            let max = if spec.digits == 0 {
-                usize::MAX
-            } else {
-                spec.digits
+            let max = match spec.digits {
+                0 if spec.dot => usize::MAX,
+                0 => 9,
+                digits => digits,
             };
             let count = text
                 .bytes()

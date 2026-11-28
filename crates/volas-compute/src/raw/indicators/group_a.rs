@@ -87,8 +87,16 @@ pub fn dpo_pass<S: crate::pass::StateSink>(close: &[f64], n: usize, origin: usiz
     let sma = kernels::sma_pass(close, n, origin, states);
     let shift = n / 2 + 1;
     (0..close.len())
-        .map(|i| if i >= shift { close[i - shift] - sma[i] } else { f64::NAN })
+        .map(|i| if i >= shift { dpo_value(close[i - shift], sma[i], shift < n) } else { f64::NAN })
         .collect()
+}
+
+/// One row of [`dpo`]: the displaced price less the average. With `n < 3` the displaced
+/// price lies before the averaged window (`averaged` is false), which then does not
+/// carry its missing value: the term rule does.
+#[inline(always)]
+fn dpo_value(displaced: f64, sma: f64, averaged: bool) -> f64 {
+    if averaged { displaced - sma } else { missing::term(&[displaced], displaced - sma) }
 }
 
 /// CMF Chaikin Money Flow: `sum_n(MFV) / sum_n(volume)`, `MFV = ((C-L)-(H-C))/(H-L) * V`
@@ -749,7 +757,7 @@ pub fn dpo_state(close: &[f64], n: usize, origin: usize) -> Option<Vec<f64>> {
 pub fn dpo_step(close: &[f64], n: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
     let sma = super::ma_step(close, n, 0, row, state, next)?;
     let shift = n / 2 + 1;
-    Some(if row >= shift { close[row - shift] - sma } else { f64::NAN })
+    Some(if row >= shift { dpo_value(close[row - shift], sma, shift < n) } else { f64::NAN })
 }
 
 /// One bar's ease of movement, as [`emv`] averages it.

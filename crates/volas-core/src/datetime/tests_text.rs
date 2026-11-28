@@ -115,3 +115,44 @@ fn one_exact_float_epoch_rule() {
     assert!(epoch_to_ns_f64(1e300, "s").is_err());
     assert!(epoch_to_ns_f64(9.3e9, "s").is_err());
 }
+
+#[test]
+fn an_offset_may_follow_a_date_directly() {
+    let at = |s: &str| parse_ns(s).unwrap();
+    for (text, utc) in [("2024-01-01+08:00", "2023-12-31 16:00:00"), ("2024-01-01-08:00", "2024-01-01 08:00:00"),
+        ("2024-1-1+0800", "2023-12-31 16:00:00"), ("2024/01/01-05", "2024-01-01 05:00:00"),
+        ("2024-01-01 +08", "2023-12-31 16:00:00"), ("2024-01-01T10:00-03:30", "2024-01-01 13:30:00")] {
+        assert_eq!(at(text), at(utc), "{text}");
+        assert!(offset_suffix_secs(text).is_some(), "{text}");
+    }
+    // a date's own dashes never read as an offset, whatever the year's sign or width
+    for text in ["2024-01-01", "-2024-01-01", "+12024-01-01", "2024-1-1"] {
+        assert_eq!(offset_suffix_secs(text), None, "{text}");
+    }
+    assert_eq!(at("2024-01-01"), at("2024-01-01 00:00:00"));
+    for text in ["2024-01+08:00", "+08:00", "2024-01-01+", "2024-01-01+8:0", "2024-01-01-08:00-01"] {
+        assert!(parse_ns(text).is_err(), "{text}");
+    }
+}
+
+#[test]
+fn a_time_unit_count_past_the_wide_range_is_an_overflow_not_a_wrapped_instant() {
+    let overflow = |r: Result<i64>| matches!(r, Err(VolasError::Overflow(_)));
+    for (value, unit, count) in [(8_037_430_197_594_752_760, "W", 70_002), (i64::MAX, "W", 1_000_000),
+        (i64::MIN + 1, "W", 1_000_000), (i64::MAX, "D", i64::MAX), (i64::MAX, "Y", i64::MAX),
+        (i64::MAX, "M", i64::MAX), (1 << 62, "Y", 1_000_000)] {
+        assert!(overflow(datetime64_to_ns(value, unit, count)), "{value} {count}{unit}");
+    }
+    assert!(overflow(timedelta64_to_ns(i64::MAX, "W", 1_000_000)));
+    assert!(overflow(datetime64_values_to_ns(&[0, i64::MAX], "W", 1_000_000).map(|v| v[0])));
+    // a unit multiple is positive
+    for count in [0, -1] {
+        for unit in ["s", "Y", "M"] {
+            assert!(matches!(datetime64_to_ns(1, unit, count), Err(VolasError::Value(_))), "{count}{unit}");
+        }
+        assert!(matches!(timedelta64_to_ns(1, "s", count), Err(VolasError::Value(_))));
+    }
+    assert_eq!(datetime64_to_ns(2, "W", 2).unwrap(), 4 * 604_800 * 1_000_000_000);
+    assert_eq!(datetime64_to_ns(1, "Y", 2).unwrap(), parse_ns("1972-01-01").unwrap());
+    assert_eq!(timedelta64_to_ns(-3, "h", 2).unwrap(), -6 * 3_600 * 1_000_000_000);
+}
