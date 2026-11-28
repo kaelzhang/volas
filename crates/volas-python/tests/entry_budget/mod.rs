@@ -4,7 +4,7 @@ mod allocation;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyModule};
-use volas_core::Column;
+use volas_core::{Column, ColumnView};
 
 use crate::{columns_to_numpy_with, PyDataFrame};
 
@@ -69,7 +69,7 @@ fn explicit_export_queries_missing_only_when_needed() {
                         // A fresh owned buffer starts with an unknown NaN fact.
                         // has_missing learns that fact; copying/converting values does not.
                         let col = Column::f64(vec![1., if nan { f64::NAN } else { 2. }, 3.]);
-                        let Column::F64(values) = &col else {
+                        let ColumnView::F64(values) = col.view() else {
                             unreachable!()
                         };
                         assert_eq!(values.known_has_nan(), None);
@@ -97,8 +97,7 @@ fn explicit_export_queries_missing_only_when_needed() {
             }
             for filled in [false, true] {
                 for missing in [false, true] {
-                    let col =
-                        Column::Datetime(vec![1, if missing { i64::MIN } else { 2 }, 3].into());
+                    let col = Column::datetime(vec![1, if missing { i64::MIN } else { 2 }, 3]);
                     let fill = 0i64.into_pyobject(py).unwrap().into_any();
                     for dtype in ["float64", "datetime64[ns]", "timedelta64[ns]", "U", "object"] {
                         let out = columns_to_numpy_with(
@@ -119,7 +118,7 @@ fn explicit_export_queries_missing_only_when_needed() {
             let result =
                 columns_to_numpy_with(py, std::slice::from_ref(&col), 3, "int64", None, frame);
             assert!(result.unwrap_err().to_string().contains("missing"));
-            let Column::F64(values) = &col else {
+            let ColumnView::F64(values) = col.view() else {
                 unreachable!()
             };
             assert_eq!(values.known_has_nan(), Some(true));
