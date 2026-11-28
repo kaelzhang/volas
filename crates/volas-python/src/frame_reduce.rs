@@ -26,8 +26,8 @@ impl PyDataFrame {
     }
 
     /// Per-column sum (pandas `df.sum()`; str / datetime skipped, bool counts), in the columns'
-    /// own dtype: an all-int frame sums in int64, exactly (contract #26), and an
-    /// int64 overflow raises (#25).
+    /// own dtype: an all-int frame sums in int64, exactly, and an int64 overflow
+    /// raises.
     pub(crate) fn sum(&self) -> PyResult<PySeries> {
         self.reduce_typed(|c| c.sum().map(|s| (s.dtype(), s)))
     }
@@ -57,7 +57,7 @@ impl PyDataFrame {
         self.try_reduce_with(|s| s.quantile_f64(q))
     }
     /// Per-column minimum (pandas `df.min()`; numeric columns), in the columns'
-    /// own dtype: an all-int frame stays int, exactly (contract #26).
+    /// own dtype: an all-int frame stays int, exactly.
     pub(crate) fn min(&self) -> PyResult<PySeries> {
         self.reduce_typed(|c| Ok((c.dtype(), c.extreme(false))))
     }
