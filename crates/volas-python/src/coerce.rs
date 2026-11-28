@@ -34,6 +34,17 @@ pub(crate) fn numpy_time_unit(obj: &Bound<'_, PyAny>, kind: &str) -> PyResult<Op
     Ok(Some(numpy.call_method1("datetime_data", (dtype,))?.extract()?))
 }
 
+/// A NumPy datetime64 / timedelta64 ARRAY's raw counts as an int64 array in machine
+/// byte order: a same-unit cast to the native dtype (the array itself when it already
+/// is native, a byte-swapped copy otherwise), then its int64 view. A view alone would
+/// reinterpret the bytes of a non-native array (`>M8[ns]` on a little-endian host).
+pub(crate) fn numpy_time_counts<'py>(array: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let native = array.getattr("dtype")?.call_method1("newbyteorder", ("=",))?;
+    let kwargs = pyo3::types::PyDict::new(array.py());
+    kwargs.set_item("copy", false)?;
+    array.call_method("astype", (native,), Some(&kwargs))?.call_method1("view", ("int64",))
+}
+
 /// A NumPy datetime64 / timedelta64 SCALAR of `kind` as `(unit, count, raw)` —
 /// its raw count in its native unit (`NaT` is `i64::MIN`); `None` for any other
 /// object. The core unit owner then scales `raw` (checked).
@@ -160,8 +171,8 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     // view) and scaled by the core unit owner — checked, exact for sub-ns units — never
     // by NumPy's `astype('datetime64[ns]')`, which wraps out-of-range values silently.
     if let Some((unit, count)) = numpy_time_unit(v, "M")? {
-        let view = v.call_method1("view", ("int64",))?;
-        let a = view.extract::<PyReadonlyArray1<i64>>()?;
+        let a = numpy_time_counts(v)?;
+        let a = a.extract::<PyReadonlyArray1<i64>>()?;
         let ns = datetime::datetime64_values_to_ns(&numpy_values(&a), &unit, count).map_err(pyerr)?;
         return Ok(Column::datetime(ns));
     }
