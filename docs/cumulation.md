@@ -155,8 +155,11 @@ the gap ends. A fall-back that does not repeat a grid point stays inside one bar
 (the `2h` bar of `00:00` spans three real hours that day). **Day-and-coarser**
 frames stay on the local civil calendar: the 25-hour fall-back day is one `1d`
 bar, labelled at its local midnight (or, where midnight itself is skipped, at
-the first real instant of the day). Live folding and `cumulate` bucket
-identically.
+the first real instant of the day). A day that has begun is never reopened: where
+a fall-back sets the wall clock back across midnight (`America/St_Johns` left
+`2009-11-01 00:01` for `2009-10-31 23:01`), the repeated stretch of the evening
+before belongs to the new day, so bars in time order never step back a period.
+Live folding and `cumulate` bucket identically.
 
 The rows given to `DataFrame(data, time_frame=...)` follow the same rule: volas
 reads each row's label as its period start (it cannot check this), so data

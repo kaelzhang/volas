@@ -928,13 +928,16 @@ int column) becomes `NaT`, like `pd.to_datetime`.
   numeric input. Any `strftime`/`strptime` directive string; `None` auto-infers. Every
   parsed field is honored: an offset (`%z` / `%:z`) makes the value an absolute instant,
   exactly like an offset-aware string without `format`; time fields the format omits
-  are zero. `%Z` (a zone *name*) raises `ValueError` — use a numeric offset.
+  are zero. `%f` reads a fraction of a second of one to nine digits (`.5` is half a
+  second, as in Python and pandas) — the text `strftime('%f')` writes parses back to
+  the same instant. `%Z` (a zone *name*) raises `ValueError` — use a numeric offset.
 
 Empty, blank and missing string cells become `NaT` before format validation.
 An empty or all-missing string input therefore does not raise for an invalid
 format. Otherwise errors follow input order and name the first failing text.
 
-Naive strings parse as UTC and offset-aware strings (`…+08:00`) are absolute. To
+Naive strings parse as UTC and offset-aware strings (`…+08:00`) are absolute; the
+offset may follow a time or a bare date (`2024-01-01+08:00`). To
 *display* the resulting index in a zone, make it the index and tag the zone with
 `tz_localize` / `tz_convert` (see [Timezones](cumulation.md#timezones)).
 

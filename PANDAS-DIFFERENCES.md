@@ -691,7 +691,11 @@ while volas keeps every bar on it —
   pandas `resample('2h')` labels `00:00`, `01:00`, `03:00`, …; volas `00:00`, `02:00`,
   `04:00`, …, the `00:00` bar spanning three real hours that day);
 - a half-hour DST (`Australia/Lord_Howe`) under `1h` or coarser, and historical LMT
-  offsets that are not whole minutes, under any step.
+  offsets that are not whole minutes, under any step;
+- a fall-back across local midnight (`America/St_Johns` until 2010, set back at
+  `00:01`) under `1d` or coarser: the repeated last hour of the evening before stays
+  in the day that had already begun, so the day's bar starts at its first midnight
+  and periods never step back.
 
 So a bar's period never depends on where the data happens to start, and live folding
 can place each bar on its own.
@@ -734,6 +738,17 @@ The window API is pandas-aligned and differential-tested method by method
   (within an ulp or two of exact, exactly 0 for a constant window, the same bits on a
   slice or a bounded frame — see [centred moments](docs/indicator-inputs.md#why-two-methods)),
   where pandas's running moments lose digits when a window's mean dwarfs its spread.
+  A window whose sums leave the float range — squares of values beyond `1.3e154`, or a
+  sum past `1.8e308` — is computed from its own rows scaled into range, so the result
+  is the statistic itself: `[1e308, 1e308]` has the mean `1e308`, and `[1e160, 2e160]`
+  the standard deviation `7.07e159` (pandas 3.0.3: `inf`). Only a statistic that is
+  itself past the range is `inf` (the variance of that window).
+- **A correlation does not depend on its inputs' scale and stays within `[-1, 1]`.**
+  `Series.corr`, `rolling(...).corr` and `ewm(...).corr` read a window whose second
+  moments leave the normal float range (values beyond `1e154`, or as small as
+  `1e-154`) from deviations scaled into range, and clamp the rounding of the final
+  ratio. pandas 3.0.3's window correlations return `0.0` (`rolling`, values near
+  `1e100`), `inf` (values near `1e-100`) or `nan` (values near `1e160`) there.
 
 - **`count()` / `nunique()` return `int64`** with native NA in the warm-up
   region. pandas returns `float64` (NaN-padded) because numpy ints cannot hold
@@ -756,7 +771,7 @@ The window API is pandas-aligned and differential-tested method by method
   window's own `count()`); volas ranks within the clipped window.
 - **EWM correlation divides by standard deviations separately** to avoid overflow
   or underflow in their product; equal variances use `cov / variance`, preserving
-  exact self-correlation where the finite covariance itself is representable.
+  exact self-correlation.
 
 ## Integer exactness
 

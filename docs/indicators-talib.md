@@ -148,8 +148,8 @@ Every `<name=value>` argument has a default and can be omitted; a `<name>`
 | <a id="indicator-tsf"></a>`tsf` | `TSF` | Time Series Forecast. | `:<period>@<series=close>` |
 | <a id="indicator-var"></a>`var` | `VAR` | Variance. | `:<period>@<series=close>` |
 | <a id="indicator-stddev"></a>`stddev` | `STDDEV` | Standard deviation. | `:<period>,<nbdev=1>@<series=close>` |
-| <a id="indicator-correl"></a>`correl` | `CORREL` | Pearson correlation coefficient. | `:<period>@<series=close>,<series_other>` |
-| <a id="indicator-beta"></a>`beta` | `BETA` | Beta. | `:<period>@<series=close>,<series_other>` |
+| <a id="indicator-correl"></a>`correl` | `CORREL` | Pearson correlation coefficient; 0 for a complete window where either series is constant. | `:<period>@<series=close>,<series_other>` |
+| <a id="indicator-beta"></a>`beta` | `BETA` | Beta of the one-bar returns; 0 for a complete window where the first series' returns are constant. | `:<period>@<series=close>,<series_other>` |
 | <a id="indicator-sum"></a>`sum` | `SUM` | Rolling sum. | `:<period>@<series=close>` |
 | <a id="indicator-maxindex"></a>`maxindex` | `MAXINDEX` | Index of the rolling maximum; a tie reports the latest equal high, so a value depends on its window alone (TA-Lib reports the earliest after its tracker rebuilds, a deliberate divergence). | `:<period>@<series=close>` |
 | <a id="indicator-minindex"></a>`minindex` | `MININDEX` | Index of the rolling minimum; a tie reports the latest equal low (see `maxindex`). | `:<period>@<series=close>` |
