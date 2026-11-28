@@ -1,6 +1,7 @@
 //! DataFrame: ordered, named columns sharing a single row index.
 
 
+use crate::column::ColumnData;
 use std::sync::Arc;
 
 use crate::column::Column;
@@ -224,6 +225,16 @@ fn duplicate_name(names: &[String]) -> VolasError {
 impl DataFrame {
     /// Construct a frame from parallel `names` / `columns`, validating shape.
     pub fn new(names: Vec<String>, columns: Vec<Column>, index: Option<Index>) -> Result<Self> {
+        Self::admit(names, columns, index, None)
+    }
+
+    /// Admit columns with an explicit row count and a checked positional index.
+    /// The row count also preserves zero-column Arrow tables.
+    pub fn from_columns(names: Vec<String>, columns: Vec<Column>, height: usize) -> Result<Self> {
+        Self::admit(names, columns, None, Some(height))
+    }
+
+    fn admit(names: Vec<String>, columns: Vec<Column>, index: Option<Index>, height: Option<usize>) -> Result<Self> {
         if names.len() != columns.len() {
             return Err(VolasError::Shape(format!(
                 "{} names but {} columns",
@@ -232,13 +243,15 @@ impl DataFrame {
             )));
         }
         // a frame of no columns is as tall as its index (pandas `df[[]]`)
-        let height = columns.first().map(|c| c.len()).or(index.as_ref().map(Index::len)).unwrap_or(0);
-        for (n, c) in names.iter().zip(&columns) {
-            if c.len() != height {
+        let extent = columns.first().map(Column::extent);
+        let height = height.or_else(|| extent.map(|e| e.len())).or_else(|| index.as_ref().map(Index::len)).unwrap_or(0);
+        for (pos, (n, c)) in names.iter().zip(&columns).enumerate() {
+            let len = if pos == 0 { extent.unwrap().len() } else { c.len() };
+            if len != height {
                 return Err(VolasError::Shape(format!(
                     "column \"{}\" has length {} but frame height is {}",
                     n,
-                    c.len(),
+                    len,
                     height
                 )));
             }
@@ -246,6 +259,7 @@ impl DataFrame {
         }
         let index = match index {
             Some(ix) => {
+                ix.validate()?;
                 if ix.len() != height {
                     return Err(VolasError::Shape(format!(
                         "index length {} != frame height {}",
@@ -255,7 +269,7 @@ impl DataFrame {
                 }
                 ix
             }
-            None => Index::range(height),
+            None => match extent { Some(extent) => Index::for_extent(extent), None => Index::positional(height)? },
         };
         let mut name_to_idx = FxHashMap::with_capacity_and_hasher(names.len(), Default::default());
         for (i, n) in names.iter().enumerate() {
@@ -385,24 +399,50 @@ impl DataFrame {
     }
 
     /// Extract a column as a [`Series`] sharing this frame's index.
-    pub fn series(&self, name: &str) -> Result<Series> {
-        let col = self.column(name)?.clone();
-        Ok(Series::new(
-            Some(name.to_string()),
-            col,
-            Arc::clone(&self.index),
-        ))
+    pub fn series(&self, name: impl Into<String>) -> Result<Series> {
+        let name = name.into();
+        let col = self.column(&name)?.clone();
+        Ok(Series::from_frame_parts(Some(name), col, Arc::clone(&self.index)))
+    }
+
+    /// Extract a column by position, carrying the frame's admitted shape.
+    /// Panics if `position` is outside the column axis, like indexing `columns()`.
+    #[inline]
+    pub fn series_at(&self, position: usize) -> Series {
+        Series::from_frame_parts(Some(self.names[position].clone()), self.columns[position].clone(), Arc::clone(&self.index))
+    }
+
+    /// Extract one column's contiguous rows, clamped to the frame's height.
+    /// The same admitted extent supplies both values and labels, without first
+    /// constructing a full Series or rechecking their equal length.
+    pub fn series_rows(&self, name: impl Into<String>, start: usize, end: usize) -> Result<Series> {
+        let name = name.into();
+        let col = self.column(&name)?;
+        let start = start.min(self.height);
+        let end = end.max(start).min(self.height);
+        Ok(Series::from_frame_parts(Some(name), col.slice(start, end), Arc::new(self.index.slice(start, end))))
     }
 
     /// Add a new column or replace an existing one (must match `height`, unless
     /// the frame currently has no columns). Replacing a column invalidates the
     /// directive cache (see `invalidate_computed_on_write`); adding one leaves it.
     pub fn set_column(&mut self, name: &str, col: Column) -> Result<()> {
+        self.install_column(name, col, false)
+    }
+
+    /// Install values and computed identity in one schema transaction.
+    pub fn set_computed_column(&mut self, name: &str, col: Column, directive: Directive, reach: Reach) -> Result<()> {
+        self.install_column(name, col, true)?;
+        self.record_computed(name, directive, reach);
+        Ok(())
+    }
+
+    fn install_column(&mut self, name: &str, col: Column, computed: bool) -> Result<()> {
         admit_layout(name, &col)?;
         if self.columns.is_empty() {
             self.height = col.len();
             if self.index.len() != self.height {
-                self.index = Arc::new(Index::range(self.height));
+                self.index = Arc::new(Index::new(None, crate::IndexKind::Range { start: 0, len: self.height })?);
             }
         } else if col.len() != self.height {
             return Err(VolasError::Shape(format!(
@@ -420,8 +460,21 @@ impl DataFrame {
                 // A replaced column may feed any cached directive: `name` loses its own
                 // computed status and every other cache goes stale (one rule for every
                 // writer — `df[name] = …`, `astype`, …).
+                // Retire any reusable schema proof before changing the dtype or
+                // turning a cached column into data.
+                if self.columns[i].dtype() != col.dtype() || self.computed.contains_key(name) != computed {
+                    Arc::make_mut(&mut self.names);
+                }
                 self.columns[i] = col;
-                self.invalidate_computed_on_write(name);
+                if computed {
+                    // The same computed role survives. Other dependencies still
+                    // become stale when its installed values are replaced.
+                    self.stale_every_computed();
+                } else {
+                    self.computed.remove(name);
+                    self.note_computed();
+                    self.stale_every_computed();
+                }
             }
             None => {
                 Arc::make_mut(&mut self.name_to_idx).insert(name.to_string(), self.columns.len());
@@ -459,7 +512,7 @@ impl DataFrame {
         let mut out = vec![0.0f64; h * w];
         for (j, c) in self.columns.iter().enumerate() {
             let col = match c {
-                Column::F64(v) => std::borrow::Cow::Borrowed(v.as_slice()),
+                Column { data: ColumnData::F64(v) } => std::borrow::Cow::Borrowed(v.as_slice()),
                 _ => std::borrow::Cow::Owned(c.to_f64_vec()),
             };
             for i in 0..h {
@@ -484,13 +537,13 @@ impl DataFrame {
         for (j, c) in self.columns.iter().enumerate() {
             for i in 0..h {
                 out[i * w + j] = match c {
-                    Column::Datetime(v) => v[i],
-                    Column::I64(v, _) => v[i],
-                    Column::I32(v, _) => v[i] as i64,
-                    Column::Bool(v, _) => v[i] as i64,
-                    Column::F64(v) => v[i] as i64,
-                    Column::F32(v) => v[i] as i64,
-                    Column::Str(..) => 0,
+                    Column { data: ColumnData::Datetime(v) } => v[i],
+                    Column { data: ColumnData::I64(v, _) } => v[i],
+                    Column { data: ColumnData::I32(v, _) } => v[i] as i64,
+                    Column { data: ColumnData::Bool(v, _) } => v[i] as i64,
+                    Column { data: ColumnData::F64(v) } => v[i] as i64,
+                    Column { data: ColumnData::F32(v) } => v[i] as i64,
+                    Column { data: ColumnData::Str(..) } => 0,
                 };
             }
         }
@@ -498,7 +551,10 @@ impl DataFrame {
     }
 }
 
+mod fold_input;
+pub use fold_input::{AdmittedAppend, AdmittedBar, AdmittedBars, CheckpointFold, FoldLayout};
 mod admit;
+pub use admit::{FoldedRow, FormingFold};
 pub use admit::Retained;
 mod cells;
 pub use cells::{CellWrite, CellWrites};
@@ -515,6 +571,9 @@ mod history;
 pub use history::{Anchors, Checkpoint, CheckpointRef, History, ANCHOR_SPACING};
 #[doc(hidden)]
 pub use history::ANCHOR_CHUNK_POINTS;
+
+#[cfg(test)]
+pub(crate) use derive::NoReplay;
 
 #[cfg(test)]
 mod tests;

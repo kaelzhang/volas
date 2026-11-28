@@ -259,6 +259,7 @@ class DatetimeAccessor:
 
 @final
 class Series:
+    """An indexed column: labels stay unique; datetime labels stay strictly increasing without NaT."""
     @staticmethod
     def from_arrow(data: Any, name: str | None = ..., *, copy: bool = False) -> Series:
         """Borrow immutable matching Arrow buffers; copy=True takes an owned snapshot.
@@ -318,8 +319,12 @@ class Series:
     def isin(self, values: Any) -> Series: ...
     def between(self, left: float, right: float, inclusive: str = ...) -> Series: ...
     def replace(self, to_replace: Any, value: Any) -> Series: ...
-    def nlargest(self, n: int) -> Series: ...
-    def nsmallest(self, n: int) -> Series: ...
+    def nlargest(self, n: int) -> Series:
+        """Sort missing values last, truncate, then validate the selected index."""
+        ...
+    def nsmallest(self, n: int) -> Series:
+        """Sort missing values last, truncate, then validate the selected index."""
+        ...
     def drop_duplicates(self, keep: str = ...) -> Series: ...
     def duplicated(self, keep: str = ...) -> Series: ...
     @property
@@ -473,6 +478,7 @@ class Row:
 
 @final
 class DataFrame:
+    """A columnar frame with unique labels; datetime indexes are strictly increasing without NaT."""
     def __new__(
         cls,
         data: dict[str, Any] | DataFrame,

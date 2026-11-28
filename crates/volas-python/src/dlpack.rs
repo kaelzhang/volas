@@ -21,98 +21,16 @@ use std::sync::Arc;
 use pyo3::exceptions::PyBufferError;
 use pyo3::ffi;
 use pyo3::prelude::*;
-use volas_core::{Buffer, Column};
+use volas_core::{Buffer, Column, ColumnBorrowExport, Element, StrBuffer, Validity};
 
 /// (`kDLCPU`, device 0) — the only device volas data lives on.
-pub(crate) const DEVICE_CPU: (i32, i32) = (1, 0);
+pub(crate) use crate::dlpack_tensor::DEVICE_CPU;
 
 const KDL_INT: u8 = 0;
 const KDL_FLOAT: u8 = 2;
 const KDL_BOOL: u8 = 6;
-/// `DLPACK_FLAG_BITMASK_READ_ONLY` — set on a borrowed (non-copy) versioned export.
-const DLPACK_FLAG_READ_ONLY: u64 = 1;
-/// `DLPACK_FLAG_BITMASK_IS_COPIED` — set when the producer materialised an owned copy,
-/// the standard signal a consumer reads to tell a copy from a view.
-const DLPACK_FLAG_IS_COPIED: u64 = 1 << 1;
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct DLDevice {
-    device_type: i32,
-    device_id: i32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct DLDataType {
-    code: u8,
-    bits: u8,
-    lanes: u16,
-}
-
-#[repr(C)]
-struct DLTensor {
-    data: *mut c_void,
-    device: DLDevice,
-    ndim: i32,
-    dtype: DLDataType,
-    shape: *mut i64,
-    strides: *mut i64,
-    byte_offset: u64,
-}
-
-#[repr(C)]
-struct DLManagedTensor {
-    dl_tensor: DLTensor,
-    manager_ctx: *mut c_void,
-    deleter: Option<unsafe extern "C" fn(*mut DLManagedTensor)>,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct DLPackVersion {
-    major: i32,
-    minor: i32,
-}
-
-#[repr(C)]
-struct DLManagedTensorVersioned {
-    version: DLPackVersion,
-    manager_ctx: *mut c_void,
-    deleter: Option<unsafe extern "C" fn(*mut DLManagedTensorVersioned)>,
-    flags: u64,
-    dl_tensor: DLTensor,
-}
-
-/// Owns everything the `DLTensor` points at: the keep-alive holding the volas (or, for a
-/// copy, a fresh) allocation, and the boxed `shape`.
-struct Manager {
-    _keepalive: Arc<dyn Any + Send + Sync>,
-    _shape: Box<[i64; 1]>,
-}
-
-/// Reclaim a `Manager` (keep-alive + shape) from a raw `manager_ctx`.
-unsafe fn drop_manager(ctx: *mut c_void) {
-    if !ctx.is_null() {
-        drop(Box::from_raw(ctx as *mut Manager));
-    }
-}
-
-unsafe extern "C" fn deleter(tensor: *mut DLManagedTensor) {
-    if tensor.is_null() {
-        return;
-    }
-    drop_manager((*tensor).manager_ctx);
-    drop(Box::from_raw(tensor));
-}
-
-unsafe extern "C" fn deleter_versioned(tensor: *mut DLManagedTensorVersioned) {
-    if tensor.is_null() {
-        return;
-    }
-    drop_manager((*tensor).manager_ctx);
-    drop(Box::from_raw(tensor));
-}
+use crate::dlpack_tensor::*;
 
 /// Capsule destructor for the unversioned tensor: free it only while still un-taken
 /// (named `"dltensor"`); once a consumer renames it to `"used_dltensor"` it owns it.
@@ -152,33 +70,37 @@ fn dl_parts(
     col: &Column,
     copy: bool,
 ) -> PyResult<(*mut c_void, DLDataType, usize, Arc<dyn Any + Send + Sync>)> {
-    macro_rules! parts {
-        ($buf:expr, $code:expr, $bits:expr) => {{
-            let b = if copy { Buffer::from_vec($buf.to_vec()) } else { $buf.clone() };
-            // DLPack requires a size-0 tensor's data pointer to be NULL; a Rust empty
-            // slice's pointer is a non-null dangling address, so normalise it here.
-            let data = if b.len() == 0 { ptr::null_mut() } else { b.as_ptr() as *mut c_void };
-            Ok((data, DLDataType { code: $code, bits: $bits, lanes: 1 }, b.len(), b.keepalive()))
-        }};
+    col.export(DlExport { copy })
+}
+
+struct DlExport { copy: bool }
+type DlParts = PyResult<(*mut c_void, DLDataType, usize, Arc<dyn Any + Send + Sync>)>;
+impl DlExport {
+    fn parts<T: Element + Clone + Send + Sync + 'static>(self, buffer: &Buffer<T>, code: u8, bits: u8) -> DlParts {
+        let owned;
+        let b = if self.copy { owned = Buffer::from_vec(buffer.to_vec()); &owned } else { buffer };
+        let data = if b.is_empty() { ptr::null_mut() } else { b.as_ptr() as *mut c_void };
+        Ok((data, DLDataType { code, bits, lanes: 1 }, b.len(), b.keepalive()))
     }
-    let na = || {
-        PyBufferError::new_err(
-            "cannot export a column with missing values via DLPack (DLPack has no null \
-             mask) — fill the NA first",
-        )
-    };
-    match col {
-        Column::F64(b) => parts!(b, KDL_FLOAT, 64),
-        Column::F32(b) => parts!(b, KDL_FLOAT, 32),
-        Column::I64(_, v) | Column::I32(_, v) | Column::Bool(_, v) if v.has_nulls() => Err(na()),
-        Column::I64(b, _) => parts!(b, KDL_INT, 64),
-        Column::I32(b, _) => parts!(b, KDL_INT, 32),
-        Column::Bool(b, _) => parts!(b, KDL_BOOL, 8),
-        Column::Str(..) | Column::Datetime(..) => Err(PyBufferError::new_err(format!(
-            "cannot export a {} column via DLPack (only numeric / bool dtypes are supported)",
-            col.dtype()
-        ))),
+    fn present(self, valid: &Validity) -> PyResult<Self> {
+        if valid.has_nulls() {
+            return Err(PyBufferError::new_err("cannot export a column with missing values via DLPack (DLPack has no null mask) — fill the NA first"));
+        }
+        Ok(self)
     }
+}
+impl ColumnBorrowExport for DlExport {
+    type Output = DlParts;
+    fn f64(self, v: &Buffer<f64>) -> DlParts { self.parts(v, KDL_FLOAT, 64) }
+    fn f32(self, v: &Buffer<f32>) -> DlParts { self.parts(v, KDL_FLOAT, 32) }
+    fn i64(self, v: &Buffer<i64>, valid: &Validity) -> DlParts { self.present(valid)?.parts(v, KDL_INT, 64) }
+    fn i32(self, v: &Buffer<i32>, valid: &Validity) -> DlParts { self.present(valid)?.parts(v, KDL_INT, 32) }
+    fn bool(self, v: &Buffer<bool>, valid: &Validity) -> DlParts { self.present(valid)?.parts(v, KDL_BOOL, 8) }
+    fn str(self, _: &StrBuffer, _: &Validity) -> DlParts { Err(unsupported("str")) }
+    fn datetime(self, _: &Buffer<i64>) -> DlParts { Err(unsupported("datetime64[ns]")) }
+}
+fn unsupported(dtype: &str) -> PyErr {
+    PyBufferError::new_err(format!("cannot export a {dtype} column via DLPack (only numeric / bool dtypes are supported)"))
 }
 
 /// The `__dlpack__` payload: a `"dltensor(_versioned)"` PyCapsule over the column.
@@ -217,36 +139,13 @@ pub(crate) fn column_to_dlpack<'py>(
     }
     let do_copy = copy == Some(true) || !versioned;
     let (data, dtype, len, keepalive) = dl_parts(col, do_copy)?;
-    let shape = Box::new([len as i64]);
-    let shape_ptr = shape.as_ptr() as *mut i64;
-    let manager_ctx = Box::into_raw(Box::new(Manager { _keepalive: keepalive, _shape: shape }))
-        as *mut c_void;
-    let dl_tensor = DLTensor {
-        data,
-        device: DLDevice { device_type: DEVICE_CPU.0, device_id: DEVICE_CPU.1 },
-        ndim: 1,
-        dtype,
-        shape: shape_ptr,
-        strides: ptr::null_mut(), // contiguous
-        byte_offset: 0,
-    };
-    // A consumer that negotiated DLPack ≥ 1.0 gets the versioned tensor (read-only for a
-    // borrow); otherwise the legacy unversioned one (always a copy, see above).
-    // SAFETY: the boxed tensor carries a valid deleter; the capsule takes the pointer and
-    // its destructor reclaims it (tensor + Manager) if the consumer never takes it.
+    // Native metadata is built after the optional data copy, in one owned block.
     unsafe {
-        let (ptr, name, dtor): (*mut c_void, &CStr, ffi::PyCapsule_Destructor) = if versioned {
-            let t = Box::new(DLManagedTensorVersioned {
-                version: DLPackVersion { major: 1, minor: 0 },
-                manager_ctx,
-                deleter: Some(deleter_versioned),
-                flags: if do_copy { DLPACK_FLAG_IS_COPIED } else { DLPACK_FLAG_READ_ONLY },
-                dl_tensor,
-            });
-            (Box::into_raw(t) as *mut c_void, c"dltensor_versioned", capsule_destructor_versioned)
+        let ptr = managed_tensor(data, dtype, len, keepalive, versioned, do_copy);
+        let (name, dtor): (&CStr, ffi::PyCapsule_Destructor) = if versioned {
+            (c"dltensor_versioned", capsule_destructor_versioned)
         } else {
-            let t = Box::new(DLManagedTensor { dl_tensor, manager_ctx, deleter: Some(deleter) });
-            (Box::into_raw(t) as *mut c_void, c"dltensor", capsule_destructor)
+            (c"dltensor", capsule_destructor)
         };
         let cap = ffi::PyCapsule_New(ptr, name.as_ptr(), Some(dtor));
         if cap.is_null() {

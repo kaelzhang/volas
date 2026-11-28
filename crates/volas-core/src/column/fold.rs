@@ -72,35 +72,39 @@ impl CombineOp {
 }
 
 impl Column {
+    #[inline]
+    pub(crate) fn check_row(&self, row: usize) -> Result<()> {
+        if row >= self.len() { return Err(row_error()); }
+        Ok(())
+    }
+
+    /// Reduce a checked nonempty selection into a new column. Only positions need
+    /// a separate preflight: arithmetic may fail on the unpublished candidate.
+    pub fn reduce_selection(&self, op: CombineOp, kept: &[usize]) -> Result<Column> {
+        if !op.supports(self.dtype()) { return Err(op.unsupported(self.dtype())); }
+        let first = kept.first().ok_or_else(|| VolasError::Value("aggregation requires at least one row".into()))?;
+        if kept.iter().any(|&i| i >= self.len()) {
+            return Err(VolasError::Value("aggregation row is outside the column".into()));
+        }
+        let mut out = self.take(&[*first]);
+        out.reduce_into(0, op, self, kept.iter().copied())?;
+        Ok(out)
+    }
+
     /// Whether this cell is a missing aggregation input. Raw storage validity is
     /// unchanged; floating inputs use the shared non-finite computation rule.
     #[inline]
     pub fn is_missing_input(&self, row: usize) -> bool {
         match self {
-            Column::F64(s) => s[row].is_missing_value(),
-            Column::F32(s) => s[row].is_missing_value(),
+            Column { data: ColumnData::F64(s) } => s[row].is_missing_value(),
+            Column { data: ColumnData::F32(s) } => s[row].is_missing_value(),
             _ => !self.is_valid(row),
         }
     }
 
-    /// Reduce ordered, nonempty groups into one typed output buffer. Each group is
-    /// a slice of source row positions (duplicates can already have been removed).
-    /// The caller owns grouping; the fold and its exact arithmetic stay here. An
-    /// error carries its group number so column-wise callers can preserve the
-    /// period-then-column error priority without materializing period frames.
-    /// The repeatable group iterator also supplies a density estimate, so a shared
-    /// finite-input fact is learned once without scanning a sparse source.
-    pub fn reduce_groups<'a>(
-        &self,
-        op: CombineOp,
-        groups: impl ExactSizeIterator<Item = &'a [usize]> + Clone,
-    ) -> std::result::Result<Column, (usize, VolasError)> {
-        self.reduce_groups_with_spare(op, groups, 0, 0)
-    }
-
     /// The grouped fold with capacity for a following append. `spare_bytes` is
     /// the additional UTF-8 payload size; fixed-width columns only use `spare_rows`.
-    pub fn reduce_groups_with_spare<'a>(
+    pub(crate) fn reduce_groups_with_spare<'a>(
         &self,
         op: CombineOp,
         groups: impl ExactSizeIterator<Item = &'a [usize]> + Clone,
@@ -111,25 +115,25 @@ impl Column {
             return Err((0, op.unsupported(self.dtype())));
         }
         let finite = match self {
-            Column::F64(s) => finite_group_inputs(s, &groups),
-            Column::F32(s) => finite_group_inputs(s, &groups),
+            Column { data: ColumnData::F64(s) } => finite_group_inputs(s, &groups),
+            Column { data: ColumnData::F32(s) } => finite_group_inputs(s, &groups),
             _ => false,
         };
         if op.is_endpoint() {
             return Ok(self.endpoint_columns(op, groups, spare_rows, spare_bytes, finite));
         }
         Ok(match self {
-            Column::F64(s) => Column::f64(collect_with_spare(groups.map(|r| float_reduce(op, s, r[0], r[1..].iter().copied(), finite)), spare_rows)),
-            Column::F32(s) => Column::f32(collect_with_spare(groups.map(|r| float_reduce(op, s, r[0], r[1..].iter().copied(), finite)), spare_rows)),
-            Column::I64(s, sv) => {
+            Column { data: ColumnData::F64(s) } => Column::f64(collect_with_spare(groups.map(|r| float_reduce(op, s, r[0], r[1..].iter().copied(), finite)), spare_rows)),
+            Column { data: ColumnData::F32(s) } => Column::f32(collect_with_spare(groups.map(|r| float_reduce(op, s, r[0], r[1..].iter().copied(), finite)), spare_rows)),
+            Column { data: ColumnData::I64(s, sv) } => {
                 let (values, valid) = int_groups(op, s, sv, groups, DType::I64, spare_rows)?;
                 Column::i64_masked(values, valid)
             }
-            Column::I32(s, sv) => {
+            Column { data: ColumnData::I32(s, sv) } => {
                 let (values, valid) = int_groups(op, s, sv, groups, DType::I32, spare_rows)?;
                 Column::i32_masked(values, valid)
             }
-            Column::Datetime(s) => Column::datetime(collect_with_spare(groups.map(|r| instant_reduce(op, s, r[0], r[1..].iter().copied())), spare_rows)),
+            Column { data: ColumnData::Datetime(s) } => Column::datetime(collect_with_spare(groups.map(|r| instant_reduce(op, s, r[0], r[1..].iter().copied())), spare_rows)),
             _ => unreachable!("the support table admits no other pair"), // LCOV_EXCL_LINE
         })
     }
@@ -141,39 +145,39 @@ impl Column {
         spare: usize, bytes: usize, finite: bool,
     ) -> Column {
         match self {
-            Column::F64(s) => {
+            Column { data: ColumnData::F64(s) } => {
                 let (values, _, missing) = float_endpoint_values(op, groups, s, spare, finite);
                 let mut out = Column::f64(values);
                 // Match the original builder's learned NaN fact as well as its bits.
-                if let (Some(row), Column::F64(v)) = (missing, &mut out) { v.set(row, f64::NAN); }
+                if let (Some(row), Column { data: ColumnData::F64(v) }) = (missing, &mut out) { v.set(row, f64::NAN); }
                 out
             }
-            Column::F32(s) => {
+            Column { data: ColumnData::F32(s) } => {
                 let (values, _, missing) = float_endpoint_values(op, groups, s, spare, finite);
                 let mut out = Column::f32(values);
-                if let (Some(row), Column::F32(v)) = (missing, &mut out) { v.set(row, f32::NAN); }
+                if let (Some(row), Column { data: ColumnData::F32(v) }) = (missing, &mut out) { v.set(row, f32::NAN); }
                 out
             }
-            Column::Datetime(s) => {
+            Column { data: ColumnData::Datetime(s) } => {
                 let (values, _, _) = endpoint_values(op, groups, s, |r| s[r] != i64::MIN, |_| i64::MIN, spare);
                 Column::datetime(values)
             }
-            Column::I64(s, v) => {
+            Column { data: ColumnData::I64(s, v) } => {
                 let (values, valid, _) = endpoint_values(op, groups, s, |r| v.is_valid(r), |x| x, spare);
                 Column::i64_masked(values, valid)
             }
-            Column::I32(s, v) => {
+            Column { data: ColumnData::I32(s, v) } => {
                 let (values, valid, _) = endpoint_values(op, groups, s, |r| v.is_valid(r), |x| x, spare);
                 Column::i32_masked(values, valid)
             }
-            Column::Bool(s, v) => {
+            Column { data: ColumnData::Bool(s, v) } => {
                 let (values, valid, _) = endpoint_values(op, groups, s, |r| v.is_valid(r), |x| x, spare);
                 Column::bool_masked(values, valid)
             }
-            Column::Str(_, v) => {
+            Column { data: ColumnData::Str(_, v) } => {
                 let (positions, valid) = endpoint_groups(op, groups, |r| v.is_valid(r));
                 let mut out = self.take_with_spare(&positions, spare, bytes);
-                if let Column::Str(_, v) = &mut out { *v = valid; }
+                if let Column { data: ColumnData::Str(_, v) } = &mut out { *v = valid; }
                 out
             }
         }
@@ -184,7 +188,7 @@ impl Column {
     /// value). [`combine_at`](Self::combine_at) then folds each later value in. A
     /// `Str` cell is written in place only as the column's last row (the forming
     /// row; a [`VolasError::Shape`] error elsewhere).
-    pub fn init_at(&mut self, row: usize, op: CombineOp, src: &Column, src_row: usize) -> Result<()> {
+    pub(crate) fn init_at(&mut self, row: usize, op: CombineOp, src: &Column, src_row: usize) -> Result<()> {
         if src.dtype() != self.dtype() || !op.supports(self.dtype()) {
             return self.fold_converted(row, op, src, src_row, true);
         }
@@ -202,7 +206,7 @@ impl Column {
     /// uniquely-owned buffer. One dtype dispatch per call; another source dtype or
     /// an unsupported `op` takes the cold path. A `Str` cell folds in place only as
     /// the last row.
-    pub fn combine_at(
+    pub(crate) fn combine_at(
         &mut self,
         row: usize,
         op: CombineOp,
@@ -213,31 +217,41 @@ impl Column {
         match (&mut *self, src) {
             // `make_mut` forgets the column's NaN fact; a resume then checks its few
             // rows directly (tracking it here would grow this per-bar hot path).
-            (Column::F64(buf), Column::F64(s)) => float_fold(buf, row, op, s[r]),
-            (Column::F32(buf), Column::F32(s)) => float_fold(buf, row, op, s[r]),
-            (Column::I64(buf, val), Column::I64(s, sv)) => {
+            (Column { data: ColumnData::F64(buf) }, Column { data: ColumnData::F64(s) }) => float_fold(buf, row, op, s[r]),
+            (Column { data: ColumnData::F32(buf) }, Column { data: ColumnData::F32(s) }) => float_fold(buf, row, op, s[r]),
+            (Column { data: ColumnData::I64(buf, val) }, Column { data: ColumnData::I64(s, sv) }) => {
                 int_step(buf, val, row, op, s[r], sv.is_valid(r), DType::I64)?
             }
-            (Column::I32(buf, val), Column::I32(s, sv)) => {
+            (Column { data: ColumnData::I32(buf, val) }, Column { data: ColumnData::I32(s, sv) }) => {
                 int_step(buf, val, row, op, s[r], sv.is_valid(r), DType::I32)?
             }
-            (Column::Datetime(buf), Column::Datetime(s)) if op != CombineOp::Sum => {
+            (Column { data: ColumnData::Datetime(buf) }, Column { data: ColumnData::Datetime(s) }) if op != CombineOp::Sum => {
                 if let Some(v) = instant_step(op, buf[row], s[r]) {
                     buf.make_mut()[row] = v;
                 }
             }
-            (Column::Bool(..), Column::Bool(..)) | (Column::Str(..), Column::Str(..)) if op.is_endpoint() => {
-                if !self.is_valid(row) {
-                    return Ok(()); // a missing aggregate stays missing
-                }
-                if !src.is_valid(r) {
-                    return self.set_missing_at(row);
-                }
-                if op == CombineOp::Replace {
-                    self.write_present(row, src, r)?;
-                }
+            (Column { data: ColumnData::Bool(..) }, Column { data: ColumnData::Bool(..) }) | (Column { data: ColumnData::Str(..) }, Column { data: ColumnData::Str(..) }) if op.is_endpoint() => {
+                return self.combine_endpoint(row, op, src, r);
             }
             _ => return self.fold_converted(row, op, src, src_row, false),
+        }
+        Ok(())
+    }
+
+    // Boolean/string endpoints do not belong in the numeric per-bar body.
+    // Keep their complete presence/UTF-8 handling together, without conversion
+    // or a temporary Column on this already matching-dtype branch.
+    #[cold]
+    #[inline(never)]
+    fn combine_endpoint(&mut self, row: usize, op: CombineOp, src: &Column, r: usize) -> Result<()> {
+        if !self.is_valid(row) {
+            return Ok(()); // a missing aggregate stays missing
+        }
+        if !src.is_valid(r) {
+            return self.set_missing_at(row);
+        }
+        if op == CombineOp::Replace {
+            self.write_present(row, src, r)?;
         }
         Ok(())
     }
@@ -247,17 +261,17 @@ impl Column {
     /// intermediate produced by finite inputs, which must still visit later inputs. Endpoints use
     /// the same canonical missing value as `reduce_into`. This preserves even NaN
     /// payloads and signed zeros when a cached prefix replaces a full re-reduction.
-    pub fn combine_reduced_at(&mut self, row: usize, op: CombineOp, src: &Column, r: usize, had_missing: bool) -> Result<()> {
+    pub(crate) fn combine_reduced_at(&mut self, row: usize, op: CombineOp, src: &Column, r: usize, had_missing: bool) -> Result<()> {
         if op.is_endpoint() && (!self.is_valid(row) || src.is_missing_input(r)) {
             return self.set_missing_at(row);
         }
         if !op.is_endpoint() {
             match (&mut *self, src) {
-                (Column::F64(a), Column::F64(b)) => {
+                (Column { data: ColumnData::F64(a) }, Column { data: ColumnData::F64(b) }) => {
                     if !had_missing { a.set(row, if b[r].is_missing_value() { missing_float(b[r]) } else { float_combine(op, a[row], b[r]).unwrap_or(a[row]) }); }
                     return Ok(());
                 }
-                (Column::F32(a), Column::F32(b)) => {
+                (Column { data: ColumnData::F32(a) }, Column { data: ColumnData::F32(b) }) => {
                     if !had_missing { a.set(row, if b[r].is_missing_value() { missing_float(b[r]) } else { float_combine(op, a[row], b[r]).unwrap_or(a[row]) }); }
                     return Ok(());
                 }
@@ -293,22 +307,24 @@ impl Column {
         &self, row: usize, op: CombineOp, restart: bool,
         cells: impl IntoIterator<Item = (&'c Column, usize)>,
     ) -> Result<Option<i64>> {
+        self.check_row(row)?;
         let dtype = self.dtype();
         if !op.supports(dtype) {
             return Err(op.unsupported(dtype));
         }
-        if matches!(self, Column::Str(..)) && row + 1 != self.len() {
+        if matches!(self, Column { data: ColumnData::Str(..) }) && row + 1 != self.len() {
             return Err(str_not_last(row, self.len()));
         }
         // the integer aggregate (`None` once missing); only an integer fold can overflow
         let mut acc = match self {
-            Column::I64(buf, val) => val.is_valid(row).then(|| buf[row]),
-            Column::I32(buf, val) => val.is_valid(row).then(|| i64::from(buf[row])),
+            Column { data: ColumnData::I64(buf, val) } => val.is_valid(row).then(|| buf[row]),
+            Column { data: ColumnData::I32(buf, val) } => val.is_valid(row).then(|| i64::from(buf[row])),
             _ => None,
         };
         let integer = matches!(dtype, DType::I64 | DType::I32);
         let mut first = restart;
         for (src, r) in cells {
+            src.check_row(r)?;
             let converted;
             let (src, r) = if src.dtype() == dtype {
                 (src, r)
@@ -342,11 +358,8 @@ impl Column {
     /// [`init_at`](Self::init_at) with the first row and
     /// [`combine_at`](Self::combine_at) with each later one. An empty `rows` leaves
     /// the cell unchanged.
-    pub fn reduce_into(
-        &mut self,
-        row: usize,
-        op: CombineOp,
-        src: &Column,
+    pub(crate) fn reduce_into(
+        &mut self, row: usize, op: CombineOp, src: &Column,
         rows: impl IntoIterator<Item = usize>,
     ) -> Result<()> {
         let mut rows = rows.into_iter();
@@ -359,15 +372,15 @@ impl Column {
             // first / last: the endpoint cell, missing unless every row is present
             // (presence read once per dtype, not dispatched per row)
             let (present, last) = match src {
-                Column::F64(s) => float_endpoint_scan(s, first, rows),
-                Column::F32(s) => float_endpoint_scan(s, first, rows),
-                Column::Datetime(s) => endpoint_scan(first, rows, |r| s[r] != i64::MIN),
-                Column::I64(_, v) | Column::I32(_, v) | Column::Bool(_, v) | Column::Str(_, v)
+                Column { data: ColumnData::F64(s) } => float_endpoint_scan(s, first, rows),
+                Column { data: ColumnData::F32(s) } => float_endpoint_scan(s, first, rows),
+                Column { data: ColumnData::Datetime(s) } => endpoint_scan(first, rows, |r| s[r] != i64::MIN),
+                Column { data: ColumnData::I64(_, v) } | Column { data: ColumnData::I32(_, v) } | Column { data: ColumnData::Bool(_, v) } | Column { data: ColumnData::Str(_, v) }
                     if !v.has_nulls() =>
                 {
                     endpoint_scan(first, rows, |_| true)
                 }
-                Column::I64(_, v) | Column::I32(_, v) | Column::Bool(_, v) | Column::Str(_, v) => {
+                Column { data: ColumnData::I64(_, v) } | Column { data: ColumnData::I32(_, v) } | Column { data: ColumnData::Bool(_, v) } | Column { data: ColumnData::Str(_, v) } => {
                     endpoint_scan(first, rows, |r| v.is_valid(r))
                 }
             };
@@ -377,23 +390,23 @@ impl Column {
             return self.write_present(row, src, endpoint_position(op, first, last, true));
         }
         match (&mut *self, src) {
-            (Column::F64(buf), Column::F64(s)) => {
+            (Column { data: ColumnData::F64(buf) }, Column { data: ColumnData::F64(s) }) => {
                 let finite = finite_inputs(s, rows.size_hint().0.saturating_add(1));
                 buf.set(row, float_reduce(op, s, first, rows, finite));
             },
-            (Column::F32(buf), Column::F32(s)) => {
+            (Column { data: ColumnData::F32(buf) }, Column { data: ColumnData::F32(s) }) => {
                 let finite = finite_inputs(s, rows.size_hint().0.saturating_add(1));
                 buf.set(row, float_reduce(op, s, first, rows, finite));
             },
-            (Column::I64(buf, val), Column::I64(s, sv)) => {
+            (Column { data: ColumnData::I64(buf, val) }, Column { data: ColumnData::I64(s, sv) }) => {
                 let v = int_reduce(op, s, sv, first, rows, DType::I64)?;
                 write_int(buf, val, row, v)
             }
-            (Column::I32(buf, val), Column::I32(s, sv)) => {
+            (Column { data: ColumnData::I32(buf, val) }, Column { data: ColumnData::I32(s, sv) }) => {
                 let v = int_reduce(op, s, sv, first, rows, DType::I32)?;
                 write_int(buf, val, row, v)
             }
-            (Column::Datetime(buf), Column::Datetime(s)) => {
+            (Column { data: ColumnData::Datetime(buf) }, Column { data: ColumnData::Datetime(s) }) => {
                 buf.make_mut()[row] = instant_reduce(op, s, first, rows);
             }
             _ => unreachable!("the support table admits no other pair"), // LCOV_EXCL_LINE
@@ -405,21 +418,21 @@ impl Column {
     fn write_present(&mut self, row: usize, src: &Column, r: usize) -> Result<()> {
         let n = self.len();
         match (self, src) {
-            (Column::F64(buf), Column::F64(s)) => buf.set(row, s[r]),
-            (Column::F32(buf), Column::F32(s)) => buf.set(row, s[r]),
-            (Column::Datetime(buf), Column::Datetime(s)) => buf.make_mut()[row] = s[r],
-            (Column::I64(buf, val), Column::I64(s, _)) => write_int(buf, val, row, Some(s[r])),
-            (Column::I32(buf, val), Column::I32(s, _)) => write_int(buf, val, row, Some(s[r])),
-            (Column::Bool(buf, val), Column::Bool(s, _)) => {
+            (Column { data: ColumnData::F64(buf) }, Column { data: ColumnData::F64(s) }) => buf.set(row, s[r]),
+            (Column { data: ColumnData::F32(buf) }, Column { data: ColumnData::F32(s) }) => buf.set(row, s[r]),
+            (Column { data: ColumnData::Datetime(buf) }, Column { data: ColumnData::Datetime(s) }) => buf.make_mut()[row] = s[r],
+            (Column { data: ColumnData::I64(buf, val) }, Column { data: ColumnData::I64(s, _) }) => write_int(buf, val, row, Some(s[r])),
+            (Column { data: ColumnData::I32(buf, val) }, Column { data: ColumnData::I32(s, _) }) => write_int(buf, val, row, Some(s[r])),
+            (Column { data: ColumnData::Bool(buf, val) }, Column { data: ColumnData::Bool(s, _) }) => {
                 buf.make_mut()[row] = s[r];
-                val.set(row, n, true);
+                val.set_in_bounds(row, n, true);
             }
-            (Column::Str(buf, val), Column::Str(s, _)) => {
+            (Column { data: ColumnData::Str(buf, val) }, Column { data: ColumnData::Str(s, _) }) => {
                 if row + 1 != n {
                     return Err(str_not_last(row, n));
                 }
                 buf.set_last(s.get(r));
-                val.set(row, n, true);
+                val.set_in_bounds(row, n, true);
             }
             _ => unreachable!("the caller matched the dtypes"), // LCOV_EXCL_LINE
         }
@@ -433,12 +446,12 @@ impl Column {
     fn set_missing_at(&mut self, row: usize) -> Result<()> {
         let n = self.len();
         match self {
-            Column::F64(a) => a.set(row, f64::NAN),
-            Column::F32(a) => a.set(row, f32::NAN),
-            Column::Datetime(a) => a.make_mut()[row] = i64::MIN,
-            Column::Str(_, _) if row + 1 != n => return Err(str_not_last(row, n)),
-            Column::Bool(_, v) | Column::I64(_, v) | Column::I32(_, v) | Column::Str(_, v) => {
-                v.set(row, n, false)
+            Column { data: ColumnData::F64(a) } => a.set(row, f64::NAN),
+            Column { data: ColumnData::F32(a) } => a.set(row, f32::NAN),
+            Column { data: ColumnData::Datetime(a) } => a.make_mut()[row] = i64::MIN,
+            Column { data: ColumnData::Str(_, _) } if row + 1 != n => return Err(str_not_last(row, n)),
+            Column { data: ColumnData::Bool(_, v) } | Column { data: ColumnData::I64(_, v) } | Column { data: ColumnData::I32(_, v) } | Column { data: ColumnData::Str(_, v) } => {
+                v.set_in_bounds(row, n, false)
             }
         }
         Ok(())
@@ -471,7 +484,7 @@ fn endpoint_groups<'a>(op: CombineOp, groups: impl ExactSizeIterator<Item = &'a 
     let positions = groups.enumerate().map(|(i, rows)| {
         let first = rows[0];
         let (present, last) = endpoint_scan(first, rows[1..].iter().copied(), &present);
-        valid.set(i, n, present);
+        valid.set_in_bounds(i, n, present);
         endpoint_position(op, first, last, present)
     }).collect();
     (positions, valid)
@@ -490,7 +503,7 @@ fn int_groups<'a, T: crate::buffer::Element + Copy + Into<i64> + TryFrom<i64>>(
     let mut values = Vec::with_capacity(reserved_capacity::<T>(n, spare));
     for (i, rows) in groups.enumerate() {
         let value = int_reduce(op, s, sv, rows[0], rows[1..].iter().copied(), dtype).map_err(|e| (i, e))?;
-        valid.set(i, n, value.is_some());
+        valid.set_in_bounds(i, n, value.is_some());
         values.push(value.unwrap_or(s[rows[0]]));
     }
     Ok((values, valid))
@@ -572,9 +585,6 @@ fn float_endpoint_values<'a, T: FloatInput>(
         let values = collect_with_spare(groups.map(|rows| {
             let first = rows[0];
             let last = rows[rows.len() - 1];
-            let len = s.len();
-            let in_bounds = rows.iter().fold(true, |ok, &r| ok & (r < len));
-            assert!(in_bounds, "aggregation row is outside the column");
             s[endpoint_position(op, first, last, true)]
         }), spare);
         (values, Validity::default(), None)
@@ -777,9 +787,9 @@ fn write_int<T: crate::buffer::Element + Copy>(buf: &mut Buffer<T>, val: &mut Va
     match v {
         Some(v) => {
             buf.make_mut()[row] = v;
-            val.set(row, n, true);
+            val.set_in_bounds(row, n, true);
         }
-        None => val.set(row, n, false),
+        None => val.set_in_bounds(row, n, false),
     }
 }
 
@@ -815,7 +825,7 @@ fn endpoint_values<'a, T: Copy>(
         let first = rows[0];
         let (present, last) = endpoint_scan(first, rows[1..].iter().copied(), &present);
         let row = endpoint_position(op, first, last, present);
-        valid.set(i, n, present);
+        valid.set_in_bounds(i, n, present);
         values.push(if present { source[row] } else { missing.get_or_insert(i); absent(source[row]) });
     }
     (values, valid, missing)
@@ -866,11 +876,11 @@ mod aggregation_fact_tests {
             let known = Column::known_has_nonfinite;
             assert_eq!(known(&col), None);
             let sparse = [vec![0, 99]];
-            let out = col.reduce_groups(CombineOp::Sum, sparse.iter().map(Vec::as_slice)).unwrap();
+            let out = RowGroups::new(&sparse, col.len()).unwrap().reduce(&col, CombineOp::Sum).unwrap();
             assert_eq!(out.get_f64(0), 2.);
             assert_eq!(known(&col), None, "a sparse selection must not scan the source");
             let dense = [(0..100).collect::<Vec<_>>()];
-            let out = col.reduce_groups(CombineOp::Sum, dense.iter().map(Vec::as_slice)).unwrap();
+            let out = RowGroups::new(&dense, col.len()).unwrap().reduce(&col, CombineOp::Sum).unwrap();
             assert_eq!(out.get_f64(0), 100.);
             assert_eq!(known(&col), Some(false), "dense groups reuse one finite-input fact");
         }
@@ -881,7 +891,7 @@ mod aggregation_fact_tests {
         for col in [Column::f64(vec![1., 2., f64::INFINITY, 4.]),
                     Column::f32(vec![1., 2., f32::INFINITY, 4.])] {
             let groups = [vec![0, 1], vec![3]];
-            let out = col.reduce_groups(CombineOp::Sum, groups.iter().map(Vec::as_slice)).unwrap();
+            let out = RowGroups::new(&groups, col.len()).unwrap().reduce(&col, CombineOp::Sum).unwrap();
             assert_eq!(out.get_f64(0), 3.);
             assert_eq!(out.get_f64(1), 4.);
         }
@@ -893,12 +903,20 @@ mod endpoint_bounds_tests {
     use super::*;
 
     #[test]
-    #[should_panic]
     fn finite_endpoints_validate_the_middle_positions_too() {
         let col = Column::f64(vec![1.; 100]);
         let dense = [(0..100).collect::<Vec<_>>()];
-        col.reduce_groups(CombineOp::Sum, dense.iter().map(Vec::as_slice)).unwrap();
+        let out = RowGroups::new(&dense, col.len()).unwrap().reduce(&col, CombineOp::Sum).unwrap();
+        assert_eq!(out.as_f64(), Some(&[100.][..]));
+        let valid = [vec![0, 99, 1]];
+        let out = RowGroups::new(&valid, col.len()).unwrap().reduce(&col, CombineOp::Sum).unwrap();
+        assert_eq!(out.as_f64(), Some(&[3.][..]));
         let invalid = [vec![0, 1000, 1]];
-        col.reduce_groups(CombineOp::Keep, invalid.iter().map(Vec::as_slice)).unwrap();
+        assert!(matches!(RowGroups::new(&invalid, col.len()),
+            Err((0, VolasError::Shape(message))) if message == "invalid aggregation group or source height"));
     }
 }
+
+#[cold]
+#[inline(never)]
+fn row_error() -> VolasError { VolasError::Shape("column row position out of bounds".into()) }

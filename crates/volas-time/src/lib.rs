@@ -7,15 +7,20 @@
 
 pub mod agg;
 pub mod cumulate;
+mod raw_input;
+pub use raw_input::RawFineInput;
 pub mod open_period;
 mod period_aggregate;
 pub mod time_frame;
 
 pub use agg::{Agg, AggSpec};
 pub use cumulate::{aggregate_period, cumulate, Cumulator};
-pub use open_period::OpenPeriod;
-pub use period_aggregate::PeriodAggregate;
+pub use open_period::{OpenBar, OpenPeriod};
+pub use period_aggregate::{PeriodAggregate, PeriodPush, PeriodRestart};
 pub use time_frame::{Span, TimeFrame};
 
 #[cfg(test)]
 mod cumulate_regression_tests;
+
+mod timed_bar;
+pub use timed_bar::TimedBar;

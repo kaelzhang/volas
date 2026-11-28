@@ -11,6 +11,7 @@
 //! - warm-up is counted on the column's processed history (`since` to the last valid
 //!   row, absolute positions), never on a slice's local row numbers.
 
+use crate::column::ColumnData;
 use std::sync::Arc;
 
 use crate::column::Column;
@@ -101,12 +102,12 @@ fn write_cached_at(
 
 fn write_scalar_value(name: &str, col: &mut Column, row: usize, value: f64) -> Result<()> {
     match col {
-        Column::F64(buf) => {
+        Column { data: ColumnData::F64(buf) } => {
             buf.set(row, value);
             Ok(())
         }
-        Column::Bool(buf, valid) => {
-            valid.set(row, buf.len(), !value.is_nan());
+        Column { data: ColumnData::Bool(buf, valid) } => {
+            valid.set_in_bounds(row, buf.len(), !value.is_nan());
             buf.make_mut()[row] = value != 0.0;
             Ok(())
         }
@@ -128,6 +129,12 @@ impl DataFrame {
     /// current rows), its history starting at this frame's row 0, reading `reach` rows
     /// around its own.
     pub fn set_computed(&mut self, name: &str, directive: Directive, reach: Reach) {
+        if !self.computed.contains_key(name) { Arc::make_mut(&mut self.names); }
+        self.record_computed(name, directive, reach);
+    }
+
+    /// The schema installer already decided and published the final column role.
+    pub(super) fn record_computed(&mut self, name: &str, directive: Directive, reach: Reach) {
         self.computed.insert(
             Arc::from(name),
             ComputedMeta {
@@ -402,14 +409,6 @@ impl DataFrame {
         self.write_computed(name, row, 1, |column| write_scalar_value(name, column, row, value))
     }
 
-    /// Drop the computed (cached-directive) status of the column at `col`, if any.
-    fn drop_computed_at(&mut self, col: usize) {
-        if let Some(name) = self.names.get(col) {
-            self.computed.remove(name.as_str());
-            self.note_computed();
-        }
-    }
-
     /// The last row changed in place (a time-frame forming bar folded or replaced, or a
     /// row appended with the last row's label): mark each cached column stale from
     /// `last_row` on but **keep** what it carries. A column that was valid through that
@@ -441,19 +440,23 @@ impl DataFrame {
     /// read raises until `fulfill`, exactly like an append). Conservative (no per-column
     /// dependency tracking), but writes are rare relative to reads.
     pub(super) fn invalidate_computed_on_write_at(&mut self, col: usize) {
-        self.drop_computed_at(col);
+        // Only CellWrites::land calls this: its opaque plan has already
+        // checked every column position and cannot change the schema's width.
+        let name = &self.names[col];
+        if self.computed.remove(name.as_str()).is_some() { Arc::make_mut(&mut self.names); }
+        self.note_computed();
         self.stale_every_computed();
     }
 
     /// Name-based variant for the `df[name] = value` whole-column replace path.
     pub fn invalidate_computed_on_write(&mut self, written_name: &str) {
-        self.computed.remove(written_name);
+        if self.computed.remove(written_name).is_some() { Arc::make_mut(&mut self.names); }
         self.note_computed();
         self.stale_every_computed();
     }
 
     /// Every cached column is stale from row 0, carrying nothing.
-    fn stale_every_computed(&mut self) {
+    pub(super) fn stale_every_computed(&mut self) {
         self.stale_by = STALE_BY_WRITE;
         for meta in self.computed.values_mut() {
             meta.valid_rows = 0;

@@ -72,6 +72,20 @@ assert_eq!(close.as_f64(), Some(&[10.5, 10.5, 13.0][..])); // 借用切片（仅
 `Column::to_f64_vec`（拥有所有权）、`Column::as_f64`（借用，非 `f64` 返回 `None`）、
 `Column::is_valid`（逐单元格 NA 检查）、`Column::len`、`Column::dtype`。
 
+
+`DataFrame::series(name)` 和 `series_at(position)` 将 Frame 已接纳的形状传给 Series；`series_rows(name, start, end)` 直接提取最终夹取的行范围，不先克隆完整索引。`series_at` 对越界列位置会像索引 `columns()` 一样 panic；任意独立 parts 仍使用受检的 `Series::new`。
+
+`Column` 的存储配对及 `Series` 的结构均不公开；通过列的只读类型访问器或借用的 `ColumnView` 读取数据。`Series::new` 在所有构建模式下检查数据与索引的长度，使用 `name()`、`data()` 和 `index()` 借用各部分；受检的 `Series::scatter` 仅更新选中的值，保持结构和标签不变。
+
+带标签的索引统一使用 `Index::new(name, IndexKind::...)` 构造：datetime 标签必须严格递增且不含 NaT，整数和字符串标签必须唯一但不限制顺序。`DataFrame::new` 也验证索引；`Index::take`、`extend` 及 frame 行选择若产生无效标签则返回错误，因此 datetime 索引不能逆序排列。
+
+
+Rust 写入会在发布前检查完整选择：`Column::scatter` 检查位置和值数量，`DataFrame::append` 在提交前检查 schema、值和一份索引接纳计划；`OpenPeriod::push` 复用相同的受检追加。已聚合行通过 `check_folded_row(...).land()` 发布，原始追加及聚合提交 helper 为私有。`Series::from_column` 和 `DataFrame::from_columns` 根据接纳的形状构建受检位置索引；NumPy 与 DLPack 导出由 Column owner 完成一次类型分派。
+
+组合式实时 fold 使用不可伪造的 `FoldLayout`、`AdmittedBars`、`TimedBar` 与 `OpenBar` 凭证：schema、位置与浮点 fold 不失败的结论接纳一次，周期 key 计算一次，下游消费凭证；schema 变更使旧计划失效，独立受检写入口保留。单条替换消费不增长索引的凭证，Range 延长仅执行一次常数时间受检步骤。DLPack tensor、shape 和 keepalive 共用一份分配；Series factory 继承物理列存储的长度可表示性，任意独立位置长度仍需受检；源缓存列若属于目标的数据列，会按普通值接纳，源计算身份与历史不会进入 open period。
+
+单元格 fold 经 `Column::check_fold_cell` / `check_reduced_cell` 接纳，已有目标的完整归约经 `check_reduction` 接纳；返回的凭证绑定原目标，通过 `land()` 完成检查和提交，原始 fold 提交方法为私有。运行中聚合对象经 `check_push(bar, resent).land()` 接纳单条 fine bar，并检查 schema、周期与重发时间；`check_restart(bar, &spec)` 只归约一次新周期首条 bar，可先追加其 `current()`，再以 `land()` 发布 restart。
+
 ### 缺失值(NA)
 
 单元格的缺失与其取值无关。浮点列用 `NaN` 作为 NA 标记；整数 / 布尔 / 字符串列携带一个
@@ -79,7 +93,7 @@ assert_eq!(close.as_f64(), Some(&[10.5, 10.5, 13.0][..])); // 借用切片（仅
 
 ```rust
 use volas::Column;
-use volas::core::Validity;
+use volas::Validity;
 
 // 浮点列：NaN 即缺失标记。
 let prices = Column::f64(vec![1.0, f64::NAN, 3.0]);
@@ -216,6 +230,8 @@ Rust 增量输入可用 `volas::time::Cumulator::append`，它保留开放周期
 普通 `new` / `append` 构建器保留既有快照容量预算。
 
 
+原始细粒度数据若包含连续重发，使用 `volas::time::RawFineInput::new(names, columns, timestamps, tz, index_name)`：该入口检查时间非递减且不含 NaT，并在每组连续相等时间戳中保留最后一行，再构造合法 frame。通过 `Cumulator::from_raw(&input, tf, spec)` 或 `append_raw(&input)` 送入累积器；普通 `Index` 与 `DataFrame` 构造始终要求标签唯一。
+
 ## 错误处理
 
 可失败的函数返回 `Result<_, VolasError>`（单一错误枚举）——对非法输入不 panic。未知或
@@ -239,11 +255,16 @@ assert!(bad.is_err());
 - `directive`——`parse` / `execute` / `stringify` / `lookback`，以及 `Ast`；
 - `compute`——数值内核与技术指标（纯函数）；
 - `time`——时间框架累积（OHLCV 重采样）；
-- `core`——完整的 `volas-core` 表面，用于不常用的类型。
 
-本 crate 是一个轻量门面，把 volas workspace（`volas-core`、`volas-compute`、
-`volas-directive`、`volas-time`、`volas-io`）重导出到单一依赖之后。
+
+本 crate 通过单一依赖提供经过选择的受检接口，不再重导出完整 core 或其底层存储类型。
 
 ## 许可证
 
 [MIT](https://github.com/kaelzhang/volas/blob/main/LICENSE)
+
+Rust 归约接纳保存不可变位置切片或拥有型 Range，不能依赖任意 Clone 迭代器。`RowGroups::new` / `from_offsets` 一次验证分组数量、非空及每个位置；不可变凭证经 `groups.reduce(&column, op)` / `groups.reduce_with_spare(&column, op, spare_rows, spare_bytes)` 可供同一已接纳源高度的各列复用。
+
+`DataFrame::set_computed_column` 一次安装列值和 computed 身份；`FoldLayout::admit_cached` 一次选择并接纳缓存 schema，`AdmittedBar::prepare_append_cached` / `prepare_checkpoint` 返回持有目标独占借用的提交计划。列值缓冲区和 validity 的增长容量先准备完毕，随后才发布索引、替换值和缓存游标。
+
+底层缺失占位增长仅供已接纳的 frame 写入内部使用；公开列扩展经 `Column::append` 追加同 dtype 的缺失列。

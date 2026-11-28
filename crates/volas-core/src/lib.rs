@@ -4,6 +4,7 @@
 //! it builds and unit-tests with plain `cargo test` and is reusable as a library.
 
 pub mod buffer;
+mod capacity;
 pub mod column;
 pub mod dataframe;
 pub mod datetime;
@@ -22,11 +23,11 @@ pub mod validity;
 
 pub use buffer::{Buffer, Element, Float, NanFact};
 pub use strbuf::{StrBuffer, StrBufferBuilder};
-pub use column::{BinOp, BoolOp, CmpOp, Column, CombineOp, Scalar};
+pub use column::{BinOp, BoolOp, CmpOp, Column, ColumnExport, ColumnBorrowExport, RowGroups, ColumnView, CombineOp, Scalar};
 pub use numeric::{binary_supertype, fits, Numeric};
 pub use validity::{Bitmap, Validity};
 pub use dataframe::{
-    Anchors, CellWrite, CellWrites, Checkpoint, CheckpointRef, DataFrame, Directive, History, Reach, Replay, Retained, StaleComputed, StateWords,
+    AdmittedAppend, AdmittedBar, AdmittedBars, CheckpointFold, FoldLayout, Anchors, CellWrite, CellWrites, Checkpoint, CheckpointRef, DataFrame, Directive, History, Reach, Replay, Retained, StaleComputed, StateWords,
 };
 pub use dtype::DType;
 pub use error::{Result, VolasError};

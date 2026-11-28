@@ -3,6 +3,7 @@
 //! across `frame_construct` / `frame_reduce` / `frame_transform` / `frame_reshape`
 //! / `frame_io` / `frame_repr` / `frame_access` / `frame_index` / `frame_window`.
 
+use volas_core::ColumnView;
 use std::sync::Arc;
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -260,23 +261,16 @@ impl PyDataFrame {
         Meta(self)
     }
 
-    /// Present a full-length column as a Series sliced to the logical M view (with
-    /// the matching sliced index) — identity (a plain `wrap_series`) when unbounded.
-    /// Backs windowed `df[name]` so a column read never exposes the hidden margin.
-    pub(crate) fn present_series(&self, name: String, col: Column) -> PySeries {
-        match &self.window {
+    /// Extract the final logical extent from its frame owner, carrying its shape.
+    pub(crate) fn present_series(&self, name: String) -> PyResult<PySeries> {
+        let inner = match &self.window {
             Some(_) => {
                 let (start, len) = self.logical_range();
-                PySeries {
-                    inner: Series::new(
-                        Some(name),
-                        col.slice(start, start + len),
-                        Arc::new(self.inner.index().slice(start, start + len)),
-                    ),
-                }
+                self.inner.series_rows(name, start, start + len).map_err(pyerr)?
             }
-            None => self.wrap_series(name, col),
-        }
+            None => self.inner.series(name).map_err(pyerr)?,
+        };
+        Ok(PySeries { inner })
     }
 
     /// Element-wise comparison backing `__eq__` / `__ne__`: against another
@@ -335,16 +329,12 @@ impl PyDataFrame {
     /// rejects (e.g. a string column under a numeric transform) propagates its error.
     pub(crate) fn map_cols(&self, op: impl Fn(&PySeries) -> PyResult<PySeries>) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        let idx = df.index();
-        let cols = df
-            .names()
-            .iter()
-            .zip(df.columns())
-            .map(|(name, col)| {
+        let cols = (0..df.width())
+            .map(|position| {
                 let s = PySeries {
-                    inner: Series::new(Some(name.clone()), col.clone(), Arc::clone(idx)),
+                    inner: df.series_at(position),
                 };
-                Ok(op(&s)?.inner.data)
+                Ok(op(&s)?.inner.into_data())
             })
             .collect::<PyResult<Vec<_>>>()?;
         cells(df, cols)
@@ -364,7 +354,7 @@ impl PyDataFrame {
             vals.push(op(&col.to_f64_domain(op_name).map_err(pyerr)?));
         }
         Ok(PySeries {
-            inner: Series::new(None, Column::f64(vals), Arc::new(Index::str(names))),
+            inner: Series::new(None, Column::f64(vals), Arc::new(Index::new(None, volas_core::IndexKind::Str(names)).map_err(pyerr)?)).map_err(pyerr)?,
         })
     }
 
@@ -395,7 +385,7 @@ impl PyDataFrame {
             .iter()
             .map(|(_, cj)| Column::f64(numeric.iter().map(|(_, ci)| op(ci, cj)).collect()))
             .collect();
-        DataFrame::new(names.clone(), cols, Some(Index::str(names)))
+        DataFrame::new(names.clone(), cols, Some(Index::new(None, volas_core::IndexKind::Str(names)).map_err(pyerr)?))
             .map(PyDataFrame::plain)
             .map_err(pyerr)
     }
@@ -447,7 +437,7 @@ impl PyDataFrame {
             .inner
             .columns()
             .iter()
-            .find(|c| !matches!(c, Column::Bool(..)))
+            .find(|c| !matches!(c.view(), ColumnView::Bool(..)))
         {
             return Err(PyTypeError::new_err(format!(
                 "where/mask: `cond` must be a boolean frame, got a {} column",
@@ -577,7 +567,7 @@ impl PyDataFrame {
             cview.select(self.inner.names()).map_err(pyerr)?
         };
         self.meta().labels().index().require_aligned(cond_df.index()).map_err(pyerr)?;
-        if let Some(cc) = cond_df.columns().iter().find(|c| !matches!(c, Column::Bool(..))) {
+        if let Some(cc) = cond_df.columns().iter().find(|c| !matches!(c.view(), ColumnView::Bool(..))) {
             return Err(PyTypeError::new_err(format!(
                 "df[mask] = v: `mask` must be a boolean frame, got a {} column",
                 cc.dtype()
@@ -660,7 +650,7 @@ impl PyDataFrame {
                             crate::convert::Zone::Unzoned => frame_tz.clone(),
                         };
                         let ns = crate::convert::parse_ts_in_tz(&ts, &tz)?;
-                        Index::datetime(vec![ns], tz)
+                        Index::new(None, volas_core::IndexKind::Datetime(vec![ns], tz)).map_err(pyerr)?
                     }
                     IndexKind::Int64(_) => {
                         Index::from_column(&crate::coerce::bar_scalar_to_column(&ts, DType::I64)?)
@@ -675,12 +665,5 @@ impl PyDataFrame {
             }
         };
         DataFrame::new(names, cols, index).map_err(pyerr)
-    }
-
-
-    pub(crate) fn wrap_series(&self, name: String, col: Column) -> PySeries {
-        PySeries {
-            inner: Series::new(Some(name), col, Arc::clone(self.inner.index())),
-        }
     }
 }

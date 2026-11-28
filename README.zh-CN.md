@@ -15,6 +15,10 @@
 
 **volas** 同时也是一个 Rust [crate](crates/volas/README.zh-CN.md)。
 
+`DataFrame::series(name)` 和 `series_at(position)` 将 Frame 已接纳的形状传给 Series；`series_rows(name, start, end)` 直接提取最终夹取的行范围，不先克隆完整索引。`series_at` 对越界列位置会像索引 `columns()` 一样 panic；任意独立 parts 仍使用受检的 `Series::new`。
+
+索引在构造及行选择后统一受检：datetime 标签必须严格递增且不能包含 NaT，整数和字符串标签必须唯一。Rust 数据模型通过受检构造器和只读 Column / Series 访问器使用，详见 [Rust 数据模型](crates/volas/README.zh-CN.md#数据模型)。
+
 ```python
 from volas import read_csv
 
@@ -41,6 +45,11 @@ pip install volas
 ```
 
 在可复现的 benchmark 套件中，**volas** 在大多数实时更新指标场景下都快于 pandas、polars、stock-pandas 和 TA-Lib。
+
+Rust 写入会在发布前检查完整选择：`Column::scatter` 检查位置和值数量，`DataFrame::append` 在提交前检查 schema、值和一份索引接纳计划；`OpenPeriod::push` 复用相同的受检追加。已聚合行通过 `check_folded_row(...).land()` 发布，原始追加及聚合提交 helper 为私有。`Series::from_column` 和 `DataFrame::from_columns` 根据接纳的形状构建受检位置索引；NumPy 与 DLPack 导出由 Column owner 完成一次类型分派。
+
+组合式实时 fold 使用不可伪造的 `FoldLayout`、`AdmittedBars`、`TimedBar` 与 `OpenBar` 凭证：schema、位置与浮点 fold 不失败的结论接纳一次，周期 key 计算一次，下游消费凭证；schema 变更使旧计划失效，独立受检写入口保留。单条替换消费不增长索引的凭证，Range 延长仅执行一次常数时间受检步骤。DLPack tensor、shape 和 keepalive 共用一份分配；Series factory 继承物理列存储的长度可表示性，任意独立位置长度仍需受检；源缓存列若属于目标的数据列，会按普通值接纳，源计算身份与历史不会进入 open period。
+
 
 ## 为什么选 volas
 
@@ -224,6 +233,7 @@ df['ma:2']
   - 另一个 volas **`DataFrame`**，此时会被拷贝（如同 `pandas.DataFrame(df)`）。
 
   构造函数**不接受** `pandas.DataFrame` 或 Arrow 对象——请改用专门的 [`DataFrame.from_pandas`](docs/zh-CN/interop.md#dataframefrom_pandaspdf---dataframe) / [`DataFrame.from_arrow`](docs/zh-CN/interop.md#dataframefrom_arrowdata-copyfalse---dataframe) 桥接。如果要附加 [`DatetimeIndex`](https://pandas.pydata.org/docs/reference/api/pandas.DatetimeIndex.html)，用 `to_datetime` 解析某一列，用 `set_index` 把它提升为索引，再用 `tz_localize` / `tz_convert` 打上时区标记。参见[时区](#时区)。
+- **index** `Optional[list | np.ndarray] = None` 每行一个标签；datetime 标签必须严格递增且不含 NaT，整数和字符串标签必须唯一但不限制顺序。无效标签在构造、`set_index`、`read_csv(index_col=...)` 或 `from_pandas` 的最早入口抛出 `ValueError`。
 - **columns** `Optional[list[str]] = None` 选择并排列要保留的列。DataFrame 源与 `df[[...]]` 共用投影事务：有效指令在首次请求时计算，结果保留为普通数据列；任一条目无效时源不变，异常也与投影相同。dict 源只接受已存在的键，缺失键抛 `KeyError`。空 list 保留零列；重复身份会被拒绝，缺失列绝不会被静默填充。
 - **time_frame** `Optional[str | TimeFrame] = None` 若设置，则把它变成一个在该 bar 间隔上**支持 tf 累积**的 DataFrame：给定的各行是该 frame 下的 bar，每行以所在周期的**起点**为标签，最后一行是**正在形成**的 bar——之后 `append` 进来、落在它所在周期内的更细 bar 会折叠进这一行（这一行不能已经包含那根 bar）。
   需要一个 `DatetimeIndex`。参见[实时累积](#实时累积--一个-tf-aware-dataframe)。
@@ -589,8 +599,7 @@ directive_lookback('repeat:5@(close > boll.upper)')
 
 ### 其余与 pandas 一致的 API
 
-下面列出的接口都与对应的 `pandas` 行为一致——如果你在 pandas 里会用它，在 volas 里用法也相同，除了列表之后特别说明的
-[NA 模型差异](#已知的-pandas-差异volasna-模型)。
+下面列出的接口沿用对应的 `pandas` 用法；需要遵守[索引与选择](#索引与选择)中的严格标签约束，以及列表之后说明的 [NA 模型差异](#已知的-pandas-差异volasna-模型)。
 
 ```py
 # --- DataFrame：元数据 ----------------------------------------------------
@@ -790,7 +799,9 @@ df.loc[0:1, 'x'] = 99  # 只写这两行：x == [20, 99, 99]
 df.loc[0:5]            # KeyError：5 不是这个无序索引中的标签
 ```
 
-含 `NaT` 的 datetime 索引视为无序，与 pandas 一致。在非递增（递减、无序或含 `NaT`）的 datetime 索引上，以**字符串**写出的边界会抛出 `KeyError`：pandas 把它当作部分日期的值来读，可能选出不连续的行，volas 不复现这一行为，宁可报错也不选出不同的行。这种索引请用 `Timestamp` 作边界，或先排序。边界的标签类型与索引不符（整数索引配字符串边界、字符串索引配整数边界）时抛出 `TypeError`。
+datetime 索引在所有构造入口都必须严格递增且不能含 NaT；重复、倒序或缺失的标签立即抛出 `ValueError`，不能先构造无效索引再靠 `Timestamp` 边界或排序修复。日期字符串可作为部分日期边界，按完整日期范围选择行。边界的标签类型与索引不符（整数索引配字符串边界、字符串索引配整数边界）时抛出 `TypeError`。
+
+DataFrame 与 Series 的派生结果也遵守同一规则：重复选取同一行会抛出 `ValueError`；逆序切片、`sort_index(ascending=False)` 或按值排序若导致 datetime 标签不再严格递增，也会抛错，源对象保持不变。整数和字符串索引允许倒序及任意顺序，只要标签仍然唯一。
 
 ### 与 pandas 的差异（vs pandas）
 
@@ -804,7 +815,7 @@ pandas 类型系统的问题在哪里，以及迁移时需要注意什么。**
 - **任意标签 dtype**——索引只能是 range、datetime（`datetime64[ns]`）、整数或字符串之一。没有 float、categorical、interval、period、timedelta，也没有混合类型
   `object` 索引。
 - **索引代数**——重索引（reindex）、索引集合运算（并 / 交），以及在合并 frame 时的自动按索引对齐。
-- **重复标签**的查找（标签访问假定标签唯一）。
+- **重复标签**——不支持构造或派生重复标签索引，标签访问始终对应唯一一行。
 
 如果你的工作流依赖以上能力，请继续使用 pandas；volas 面向的是 K 线数据里常见的单层 OHLCV 索引形态。
 
@@ -954,7 +965,7 @@ Python 选择会检查布尔 Series 的索引对齐，并读取 NumPy MaskedArra
 ## 内置指标
 完整 directive 参考见 [INDICATORS.md](INDICATORS.md)，其中覆盖 Volas 独有指标、内置统计命令，以及与 TA-Lib 兼容的 directive。
 
-Rust 调用方通过 `parse` 或 `bind_frame` 获得经过校验、不可变更内部表示的 `volas_directive::Ast`。通过 `node()` 与 `continuation()` 查看它；命令参数提供只读的 `values()`、`spec()` 与 `bare()` 访问器。执行、lookback 与续算 API 都接受 `&Ast`。binder 在绑定时一次性准备续算计划，包括其中的有状态子树及其隐藏输入列。`stringify` 接受 `&Ast` 或宽松的 `&Form`，使用同一个规范渲染器。底层 Rust 分组 `Column` 归约的分组迭代器须可重复遍历（`Clone`）；密集选择复用输入有限性事实，稀疏选择不会扫描整列。
+Rust 调用方通过 `parse` 或 `bind_frame` 获得经过校验、不可变更内部表示的 `volas_directive::Ast`。通过 `node()` 与 `continuation()` 查看它；命令参数提供只读的 `values()`、`spec()` 与 `bare()` 访问器。执行、lookback 与续算 API 都接受 `&Ast`。binder 在绑定时一次性准备续算计划，包括其中的有状态子树及其隐藏输入列。`stringify` 接受 `&Ast` 或宽松的 `&Form`，使用同一个规范渲染器。底层 Rust 分组归约先构造绑定源高度的不可变 `RowGroups`，再经 `reduce` / `reduce_with_spare` 在同高各列复用；密集选择复用输入有限性事实，稀疏选择不会扫描整列。
 
 # 参与与反馈
 
@@ -970,3 +981,9 @@ Rust 调用方通过 `parse` 或 `bind_frame` 获得经过校验、不可变更�
 # 面向开发者
 开发者说明、本地构建命令、依赖分组和 benchmark 报告指引都在
 [DEVELOPMENT.md](DEVELOPMENT.md) 中。
+
+Rust 归约接纳保存不可变位置切片或拥有型 Range，不能依赖任意 Clone 迭代器。`RowGroups::new` / `from_offsets` 一次验证分组数量、非空及每个位置；不可变凭证经 `reduce` / `reduce_with_spare` 可供同一已接纳高度的各列复用。
+
+`DataFrame::set_computed_column` 一次安装列值和 computed 身份；`FoldLayout::admit_cached` 一次选择并接纳缓存 schema，`AdmittedBar::prepare_append_cached` / `prepare_checkpoint` 返回持有目标独占借用的提交计划。列值缓冲区和 validity 的增长容量先准备完毕，随后才发布索引、替换值和缓存游标。
+
+底层缺失占位增长仅供已接纳的 frame 写入内部使用；公开列扩展经 `Column::append` 追加同 dtype 的缺失列。

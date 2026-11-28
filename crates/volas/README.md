@@ -73,6 +73,76 @@ Column constructors: `Column::f64`, `Column::i64`, `Column::bool`,
 (borrowed, `None` for non-`f64`), `Column::is_valid` (per-cell NA check),
 `Column::len`, and `Column::dtype`.
 
+`DataFrame::series(name)` and `series_at(position)` carry the frame's checked
+shape into a Series. `series_rows(name, start, end)` extracts only the final,
+clamped row extent, without first cloning the full index. `series_at` panics for
+an invalid column position, like indexing `columns()`. Arbitrary independent
+parts still use checked `Series::new`.
+
+`Column` storage and `Series` structure are opaque. Inspect a column with typed
+slice accessors or its borrowed `ColumnView`; constructing that view cannot create
+a `Column`. `Series::new` checks value / index lengths in every build, while
+`name()`, `data()` and `index()` borrow its parts. Checked `Series::scatter`
+writes selected values while preserving the structure and labels.
+
+Explicit index labels are built with `Index::new(name, IndexKind::...)`. Datetime
+labels must strictly increase and contain no NaT; integer and string labels must
+be unique (their order is unrestricted). `DataFrame::new` validates its index too.
+`Index::take`, `extend` and frame row selection return an error if the resulting
+labels violate these rules. Sorting a datetime index backwards therefore fails.
+
+```rust
+use std::sync::Arc;
+use volas::{Column, Index, IndexKind, Series, Tz};
+
+let index = Index::new(Some("time".into()), IndexKind::Datetime(vec![1, 2].into(), Tz::Utc)).unwrap();
+let series = Series::new(Some("close".into()), Column::f64(vec![10.0, 11.0]), Arc::new(index)).unwrap();
+assert_eq!(series.name(), Some("close"));
+assert_eq!(series.data().len(), series.index().len());
+assert!(series.index().take(&[1, 0]).is_err());
+assert!(Index::new(None, IndexKind::Int64(vec![1, 1].into())).is_err());
+```
+
+Rust writes validate the complete selection before publication: `Column::scatter`
+checks positions and value counts, and `DataFrame::append` checks schema, values
+and one index admission plan before committing. `OpenPeriod::push` uses that same
+checked append. Reduced rows use `check_folded_row(...).land()`; raw append and
+fold publication helpers are private. `Series::from_column` and
+`DataFrame::from_columns` build checked positional indexes from the admitted shape.
+NumPy and DLPack exports dispatch the storage type once inside the Column owner.
+Composed live folds use opaque `FoldLayout`, `AdmittedBars`, `TimedBar`
+and `OpenBar` proofs: schema, positions and floating-fold infallibility are admitted once, a grid key is computed once,
+and downstream folds consume the proof. Schema changes retire existing layouts;
+independent checked write entries remain available. Scalar replacements consume
+a zero-growth proof; Range continuation uses one checked constant-time step. DLPack tensors own shape and keepalive in the
+same allocation. `Series::from_column` inherits the representable length
+of physical column storage; arbitrary positional lengths remain checked. Source
+caches enter as plain values when those columns belong to the target data.
+`DataFrame::set_computed_column` installs values and computed identity together.
+`FoldLayout::admit_cached` selects and admits a cached schema once;
+`AdmittedBar::prepare_append_cached` and `prepare_checkpoint` return plans holding
+exclusive destination borrows through commit. Column storage and bitmap growth
+are prepared before labels, replacement values or cache cursors are published.
+Reduction admissions retain an immutable positions slice or an owned range.
+`RowGroups::new` and `RowGroups::from_offsets` validate group counts, nonempty
+groups and every position once; their immutable proof can reduce any column of
+the admitted source height via `groups.reduce(&column, op)` or
+`groups.reduce_with_spare(&column, op, spare_rows, spare_bytes)`. Arbitrary iterators
+cannot supply either admission proof.
+
+Cell folds use `Column::check_fold_cell` or `check_reduced_cell`; a reduction
+into an existing cell uses `check_reduction`. Each returns a target-bound plan
+whose `land()` checks and publishes the operation. Raw fold commits are private.
+
+```rust
+use volas::Column;
+use volas::time::Agg;
+let input = Column::i64(vec![2, 3]);
+let mut sum = Column::i64(vec![0]);
+sum.check_reduction(0, Agg::Sum.as_combine_op(), &input, 0..2).unwrap().land().unwrap();
+assert_eq!(sum.as_i64(), Some(&[5][..]));
+```
+
 ### Missing values (NA)
 
 A cell can be missing independently of its value. Float columns use `NaN` as the NA
@@ -85,7 +155,7 @@ any frame column whose mask does not cover it). Check missingness per cell with
 
 ```rust
 use volas::Column;
-use volas::core::Validity;
+use volas::Validity;
 
 // Float columns: NaN is the missing marker.
 let prices = Column::f64(vec![1.0, f64::NAN, 3.0]);
@@ -228,11 +298,23 @@ period's fine bars. `frame(&self)` returns an independent snapshot while the
 cumulator remains usable. When finished, `into_frame(self)` consumes the
 cumulator and transfers its output buffers. `into_parts(self)` additionally
 returns the open period and its running aggregate for live continuation.
+The running aggregate admits one bar through `check_push(bar, resent).land()`.
+`check_restart(bar, &spec)` reduces a later period's first bar once; its `current()`
+can be appended to the output before `land()` publishes that restart.
+
 
 `Cumulator::from_frame(&fine, tf, spec)` constructs and ingests an initial batch
 with output capacity for consuming materialization and the first live append.
 It validates like `new` followed by `append`, including deferred open-period errors.
 Ordinary `new` / `append` builders retain their existing snapshot capacity budget.
+
+For raw feeds that contain consecutive retransmissions, build a
+`volas::time::RawFineInput` with `new(names, columns, timestamps, tz, index_name)`.
+This input checks non-decreasing, NaT-free timestamps and keeps the last row in
+each consecutive equal-timestamp group before creating a checked frame.
+`Cumulator::from_raw(&input, tf, spec)` and `append_raw(&input)` ingest it.
+The retransmission exception belongs to this raw cumulation entry; ordinary
+`Index` and `DataFrame` construction always enforce unique labels.
 
 
 ## Error handling
@@ -259,11 +341,13 @@ assert!(bad.is_err());
 - `directive` — `parse` / `execute` / `stringify` / `lookback`, and the `Ast`;
 - `compute` — numeric kernels and technical indicators (pure functions);
 - `time` — time-frame cumulation (OHLCV resampling);
-- `core` — the full `volas-core` surface, for the less-common types.
 
-This crate is a thin facade re-exporting the volas workspace (`volas-core`,
-`volas-compute`, `volas-directive`, `volas-time`, `volas-io`) behind one dependency.
+
+This crate exposes a selected, validated interface from the volas workspace behind
+one dependency. Low-level core storage types are not exported by the facade.
 
 ## License
 
 [MIT](https://github.com/kaelzhang/volas/blob/main/LICENSE)
+
+Raw missing-placeholder growth is internal to admitted frame writes; public column extension uses `Column::append` with a typed missing column.

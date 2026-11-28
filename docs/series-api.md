@@ -8,6 +8,11 @@ pandas-compatible: arithmetic / comparison / logical operators, `.sum()` /
 for the full list. There is no public `Series` constructor — a `Series` is
 always obtained by indexing a `DataFrame`.
 
+Derived Series preserve checked index labels: selecting a row twice raises
+`ValueError`; a reverse slice or sort raises if its resulting datetime labels
+no longer strictly increase. Datetime labels always strictly increase without NaT. Integer and
+string labels may be reordered while they remain unique; the source is unchanged.
+
 ```py
 s = df['close']
 s.name                 # 'close'
@@ -144,3 +149,8 @@ Returns a `pyarrow.Array`. The column also exports zero-copy to NumPy / PyTorch 
 via DLPack (`np.from_dlpack(series)`) — see
 [Arrow & DLPack interop](interop.md#arrow--dlpack-interop-zero-copy).
 
+
+`nlargest(n)` and `nsmallest(n)` keep missing values last and validate only the final
+selection after truncation. With a datetime index, an empty or single-row result
+is valid; a longer result must retain increasing timestamps, even if sorting all
+values would produce an invalid index.

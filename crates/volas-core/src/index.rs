@@ -1,9 +1,12 @@
 //! Index: the row labels shared by a frame and the series drawn from it.
 
-use crate::column::Column;
-use crate::datetime::{format_ns_offset, NAT};
+use crate::column::{Column, ColumnView};
+use crate::datetime::NAT;
 use crate::error::{Result, VolasError};
 use crate::tz::Tz;
+mod admission;
+pub(crate) use admission::{AppendMode, AppendPlan, AppendTail, IndexInput, RowPlan};
+use admission::ValidatedLabels;
 
 /// Row labels plus an optional name.
 ///
@@ -26,7 +29,7 @@ use crate::tz::Tz;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Index {
     /// Optional index name (pandas `Index.name`); `None` when unnamed.
-    pub name: Option<String>,
+    name: Option<String>,
     /// The label storage / kind.
     kind: IndexKind,
     /// Whether the labels are non-decreasing / non-increasing.
@@ -35,8 +38,7 @@ pub struct Index {
 
 /// The monotonicity of an index's labels (pandas `is_monotonic_increasing` /
 /// `is_monotonic_decreasing`): numeric labels by value, string labels by code
-/// point. An empty or constant index is both; a datetime index holding `NaT` is
-/// neither (pandas). A label slice searches by this order — see
+/// point. An empty or single-label index is both. A label slice searches by this order — see
 /// [`Index::label_slice`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LabelOrder {
@@ -73,25 +75,8 @@ impl LabelOrder {
         LabelOrder::EMPTY.extended(None, labels)
     }
 
-    /// The order after datetime labels `added` follow `last`: a `NaT` makes the
-    /// labels unordered (pandas).
-    fn extended_datetime(self, last: Option<&i64>, added: &[i64]) -> LabelOrder {
-        if added.contains(&NAT) {
-            LabelOrder::NONE
-        } else {
-            self.extended(last, added)
-        }
-    }
-
-    /// The order of the labels of `kind`.
-    fn of_kind(kind: &IndexKind) -> LabelOrder {
-        match kind {
-            IndexKind::Range { len, .. } => LabelOrder { increasing: true, decreasing: *len <= 1 },
-            IndexKind::Int64(v) => LabelOrder::of(v),
-            IndexKind::Datetime(v, _) => LabelOrder::EMPTY.extended_datetime(None, v),
-            IndexKind::Str(v) => LabelOrder::of(v),
-        }
-    }
+    /// A proven strictly increasing sequence (empty/singleton also decreases).
+    fn ascending(len: usize) -> Self { Self { increasing: true, decreasing: len <= 1 } }
 
     /// The first position of `x` in `labels`, labels of this order: a binary search
     /// when they are monotonic — O(log n) — a scan otherwise.
@@ -136,7 +121,7 @@ impl IndexKind {
     /// kind has no i64 labels (its callers guard against it).
     fn to_i64_labels(&self) -> Vec<i64> {
         match self {
-            IndexKind::Range { start, len } => (*start..*start + *len as i64).collect(),
+            IndexKind::Range { start, len } => (0..*len).map(|i| *start + i as i64).collect(),
             IndexKind::Int64(v) => v.clone(),
             IndexKind::Datetime(v, _) => v.clone(),
             IndexKind::Str(_) => unreachable!("string indexes have no i64 labels"), // LCOV_EXCL_LINE
@@ -200,41 +185,51 @@ impl SliceBound {
 }
 
 impl Index {
-    /// In an ordered index, equal labels are adjacent. Uses the stored order,
-    /// without rescanning the labels during row admission.
-    pub(crate) fn labels_are_ordered(&self) -> bool {
-        self.order.increasing || self.order.decreasing
+    /// Construct an index after validating every label invariant.
+    /// Datetime labels are present and strictly increasing; integer and string
+    /// labels are unique. All explicit-label construction uses this owner.
+    #[inline]
+    pub fn new(name: Option<String>, kind: IndexKind) -> Result<Index> {
+        ValidatedLabels::check(kind).map(|labels| Self::from_validated(name, labels))
     }
 
-    /// An index over `kind`'s labels with `name`, its label order computed once.
-    fn new(name: Option<String>, kind: IndexKind) -> Index {
-        let order = LabelOrder::of_kind(&kind);
-        Index { name, kind, order }
+    /// Construct a checked, unnamed positional index without moving a generic
+    /// label descriptor across the admission boundary.
+    #[inline]
+    pub fn positional(len: usize) -> Result<Self> {
+        ValidatedLabels::range(0, len).map(|labels| Self::from_validated(None, labels))
     }
 
-    /// An unnamed index over `kind`'s labels.
-    fn unnamed(kind: IndexKind) -> Index {
-        Index::new(None, kind)
+    /// Inherit the representable length of admitted physical column storage.
+    #[inline]
+    pub(crate) fn for_column(column: &Column) -> Self {
+        Self::for_extent(column.extent())
     }
 
-    /// An unnamed implicit `0..n` range index.
-    pub fn range(n: usize) -> Index {
-        Index::unnamed(IndexKind::Range { start: 0, len: n })
+    /// Consume an already admitted physical extent without reading storage again.
+    #[inline]
+    pub(crate) fn for_extent(extent: crate::column::ColumnExtent) -> Self {
+        Self::from_validated(None, ValidatedLabels::extent(extent))
     }
 
-    /// An unnamed explicit integer index.
-    pub fn int64(labels: Vec<i64>) -> Index {
-        Index::unnamed(IndexKind::Int64(labels))
+    /// Whether this index carries the checked strictly increasing datetime fact.
+    pub fn is_strict_datetime(&self) -> bool {
+        matches!(self.kind, IndexKind::Datetime(..)) && self.order.increasing
     }
 
-    /// An unnamed datetime index (UTC-ns `labels`, tagged with `tz`).
-    pub fn datetime(labels: Vec<i64>, tz: Tz) -> Index {
-        Index::unnamed(IndexKind::Datetime(labels, tz))
+    /// Check the opaque construction fact in O(1), including internal admissions.
+    #[inline]
+    pub(crate) fn validate(&self) -> Result<()> {
+        if matches!(self.kind, IndexKind::Datetime(..)) && !self.order.increasing {
+            return Err(datetime_order_error());
+        }
+        Ok(())
     }
 
-    /// An unnamed string index.
-    pub fn str(labels: Vec<String>) -> Index {
-        Index::unnamed(IndexKind::Str(labels))
+    /// The only publication point for owned labels and their validation proof.
+    fn from_validated(name: Option<String>, labels: ValidatedLabels) -> Self {
+        let (kind, order) = labels.into_parts();
+        Self { name, kind, order }
     }
 
     /// The label storage / kind.
@@ -266,37 +261,26 @@ impl Index {
     /// An `I64` / `Str` column carrying `volas.NA` is rejected: an int/str index
     /// has no missing-label representation, so building one would silently turn
     /// each NA into its physical placeholder (`0` / `""`) — an ordinary label a
-    /// `.loc` lookup can match (C2/C4). Datetime is the one nullable index kind:
-    /// `NaT` is a physical sentinel inside the label vector itself, rendered as
-    /// `NaT` and sorted last.
+    /// `.loc` lookup can match (C2/C4). Datetime labels cannot contain `NaT`.
     pub fn from_column_tz(col: &Column, tz: Tz) -> Result<Index> {
-        let kind = match col {
-            // Every index kind has unique labels (a label names one row); `NaT` is no
-            // label.
-            Column::Datetime(v) => {
-                let present: Vec<i64> = v.iter().copied().filter(|&ns| ns != crate::datetime::NAT).collect();
-                require_unique_labels(&present, "datetime")?;
-                IndexKind::Datetime(v.to_vec(), tz)
-            }
-            Column::I64(v, _) => {
+        let kind = match col.view() {
+            ColumnView::Datetime(v) => IndexKind::Datetime(v.to_vec(), tz),
+            ColumnView::I64(v, _) => {
                 require_no_missing_labels(col, "int64")?;
-                require_unique_labels(v, "int64")?;
                 IndexKind::Int64(v.to_vec())
             }
-            Column::Str(v, _) => {
+            ColumnView::Str(v, _) => {
                 require_no_missing_labels(col, "str")?;
-                let labels = v.to_vec();
-                require_unique_labels(&labels, "str")?;
-                IndexKind::Str(labels)
+                IndexKind::Str(v.to_vec())
             }
-            other => {
+            _ => {
                 return Err(VolasError::DType(format!(
                     "cannot use a {} column as an index (only datetime / int64 / string)",
-                    other.dtype()
+                    col.dtype()
                 )))
             }
         };
-        Ok(Index::unnamed(kind))
+        Index::new(None, kind)
     }
 
     /// The timezone of a `Datetime` index ([`Tz::Naive`] for every other kind).
@@ -328,6 +312,8 @@ impl Index {
 
     /// The label at position `i` (for membership tests like `drop`).
     pub fn label_at(&self, i: usize) -> Label {
+        #[cfg(test)]
+        tests_cost::record_label_read();
         match &self.kind {
             IndexKind::Range { start, .. } => Label::I64(start + i as i64),
             IndexKind::Int64(v) => Label::I64(v[i]),
@@ -347,25 +333,17 @@ impl Index {
         self.kind.to_i64_labels()
     }
 
-    /// A `[start, end)` slice (the name and a datetime tz are preserved).
+    /// A `[start, end)` slice, clamped to the available rows like frame slices.
+    /// The name and a datetime timezone are preserved.
     pub fn slice(&self, start: usize, end: usize) -> Index {
-        let kind = match &self.kind {
-            // A range starting at 0 stays an (implicit) range; a non-zero start
-            // cannot be expressed as `Range`, so it materializes the actual labels
-            // (`start..end`) — e.g. `tail(2)` of `0..7` keeps labels `[5, 6]`, not
-            // a reset `[0, 1]`, matching pandas.
-            IndexKind::Range { start: first, .. } => {
-                IndexKind::Range { start: first + start as i64, len: end - start }
-            }
-            IndexKind::Int64(v) => IndexKind::Int64(v[start..end].to_vec()),
-            IndexKind::Datetime(v, tz) => IndexKind::Datetime(v[start..end].to_vec(), tz.clone()),
-            IndexKind::Str(v) => IndexKind::Str(v[start..end].to_vec()),
-        };
-        Index::new(self.name.clone(), kind)
+        self.validated_slice(start, end).to_index(self.name.clone())
     }
 
     /// Gather the given positions (the name and a datetime tz are preserved).
-    pub fn take(&self, idx: &[usize]) -> Index {
+    pub fn take(&self, idx: &[usize]) -> Result<Index> {
+        if idx.iter().any(|&i| i >= self.len()) {
+            return Err(VolasError::Shape("index selection position out of bounds".into()));
+        }
         let kind = match &self.kind {
             IndexKind::Range { start, .. } => {
                 IndexKind::Int64(idx.iter().map(|&i| start + i as i64).collect())
@@ -430,21 +408,11 @@ impl Index {
         let cmp_dir = |o: std::cmp::Ordering| if ascending { o } else { o.reverse() };
         match &self.kind {
             IndexKind::Str(v) => idx.sort_by(|&a, &b| cmp_dir(v[a].cmp(&v[b]))),
-            // a datetime index sinks a NaT label (i64::MIN) to the end in both
-            // directions — matching sort_values / pandas na_position='last' (V9) —
-            // rather than sorting it as the smallest i64, which put NaT first.
-            IndexKind::Datetime(v, _) => idx.sort_by(|&a, &b| {
-                use std::cmp::Ordering::*;
-                match (v[a] == i64::MIN, v[b] == i64::MIN) {
-                    (true, true) => Equal,
-                    (true, false) => Greater,
-                    (false, true) => Less,
-                    (false, false) => cmp_dir(v[a].cmp(&v[b])),
+            IndexKind::Int64(v) | IndexKind::Datetime(v, _) => idx.sort_by(|&a, &b| cmp_dir(v[a].cmp(&v[b]))),
+            IndexKind::Range { .. } => {
+                if !ascending {
+                    idx.reverse();
                 }
-            }),
-            _ => {
-                let labels = self.to_i64_labels();
-                idx.sort_by(|&a, &b| cmp_dir(labels[a].cmp(&labels[b])));
             }
         }
         idx
@@ -453,7 +421,7 @@ impl Index {
     /// Materialize the labels as a [`Column`] (for `reset_index`).
     pub fn to_column(&self) -> Column {
         match &self.kind {
-            IndexKind::Range { start, len } => Column::i64((*start..*start + *len as i64).collect()),
+            IndexKind::Range { start, len } => Column::i64((0..*len).map(|i| *start + i as i64).collect()),
             IndexKind::Int64(v) => Column::i64(v.clone()),
             IndexKind::Datetime(v, _) => Column::datetime(v.clone()),
             IndexKind::Str(v) => Column::str(v.clone()),
@@ -472,33 +440,25 @@ impl Index {
     /// - a `RangeIndex` takes unlabelled or integer rows; a string index string rows.
     ///
     /// The order of explicit labels (a datetime index only increases, an integer or
-    /// string one stays unique) is the frame's append rule, decided per row there.
+    /// string one stays unique) is checked by this owner's append admission plan.
     pub fn check_append(&self, other: &Index) -> Result<()> {
         use IndexKind::*;
-        if !other.is_unlabelled() && matches!(other.kind, Range { .. }) {
-            return self.check_append(&other.labelled());
-        }
-        if let Datetime(b, _) = &other.kind {
-            if b.contains(&i64::MIN) {
-                return Err(VolasError::Value(
-                    "cannot append a row labelled NaT: a missing instant has no place in \
-                     the index (drop it or supply a real timestamp)"
-                        .into(),
-                ));
-            }
+        if let Range { start, len } = &other.kind {
+            if *start != 0 && *len > isize::MAX as usize / std::mem::size_of::<i64>() { return Err(integer_capacity_error(*len)); }
         }
         match (&self.kind, &other.kind) {
             (Range { .. }, Range { .. } | Int64(_))
             | (Int64(_), Int64(_))
             | (Str(_), Str(_)) => Ok(()),
             (Datetime(_, a), Datetime(_, b)) if a.is_aware() == b.is_aware() => Ok(()),
-            (Int64(a), Range { len: k, .. }) => continuation(a, *k).map(drop),
+            (Int64(a), Range { start: 0, len: k }) => continuation(a, *k).map(drop),
+            (Int64(_), Range { .. }) => Ok(()),
             (mine, theirs) => Err(VolasError::Value(format!(
                 "cannot append rows with a {} to a frame with a {}{}",
-                other.kind_text(),
+                if matches!(&other.kind, Range { start, .. } if *start != 0) { "integer index" } else { other.kind_text() },
                 self.kind_text(),
                 match (mine, theirs) {
-                    (Datetime(..), Range { .. }) => " — label the rows with their timestamps",
+                    (Datetime(..), Range { start: 0, .. }) => " — label the rows with their timestamps",
                     (Datetime(_, a), Datetime(..)) if a.is_aware() => {
                         " — tz_localize the rows to their zone first"
                     }
@@ -514,11 +474,6 @@ impl Index {
     /// A `RangeIndex` starting later (a slice) carries its labels.
     pub fn is_unlabelled(&self) -> bool {
         matches!(self.kind, IndexKind::Range { start: 0, .. })
-    }
-
-    /// These labels as explicit integer labels (a sliced `RangeIndex` appended).
-    fn labelled(&self) -> Index {
-        Index::new(self.name.clone(), IndexKind::Int64(self.to_i64_labels()))
     }
 
     /// How the index kind reads in a message.
@@ -538,54 +493,8 @@ impl Index {
     /// [`check_append`](Self::check_append), which this checks first, so on an error
     /// the index is unchanged.
     pub fn extend(&mut self, other: &Index) -> Result<()> {
-        use IndexKind::*;
-        if !other.is_unlabelled() && matches!(other.kind, Range { .. }) {
-            return self.extend(&other.labelled());
-        }
-        self.check_append(other)?;
-        let order = self.order;
-        match (&mut self.kind, &other.kind) {
-            (Range { len: a, .. }, Range { len: b, .. }) => {
-                *a += b;
-                self.order = LabelOrder { increasing: true, decreasing: *a <= 1 };
-            }
-            (Datetime(a, _), Datetime(b, _)) => {
-                self.order = order.extended_datetime(a.last(), b);
-                a.extend_from_slice(b);
-            }
-            (Int64(a), Int64(b)) => {
-                self.order = order.extended(a.last(), b);
-                a.extend_from_slice(b);
-            }
-            (Str(a), Str(b)) => {
-                self.order = order.extended(a.last(), b);
-                a.extend(b.iter().cloned());
-            }
-            // An implicit positional (Range) index appended to explicit Int64 labels
-            // continues the sequence (last + 1, ...), mirroring Range+Range's auto-
-            // increment — so a sliced / compacted frame (whose Range collapsed to
-            // absolute Int64 labels) keeps assigning monotonic labels to appended bars
-            // instead of restarting at the bar's own 0. The bare-RangeIndex bar is the
-            // "no explicit label, take the next row position" signal; honoring it keeps
-            // a windowed (rolling-compacted) RangeIndex frame's labels absolute and
-            // gap-free, matching pandas' last-M view of a RangeIndex.
-            (Int64(a), Range { len: bn, .. }) => {
-                let next = continuation(a, *bn)?;
-                let start = a.len();
-                a.extend((0..*bn as i64).map(|k| next + k));
-                let (head, added) = a.split_at(start);
-                self.order = order.extended(head.last(), added);
-            }
-            // explicit integer labels after implicit positions: the positions become labels
-            (slot @ Range { .. }, Int64(_)) => {
-                let mut labels = slot.to_i64_labels();
-                labels.extend(other.to_i64_labels());
-                *slot = Int64(labels);
-                self.order = LabelOrder::of_kind(slot);
-            }
-            _ => unreachable!("rejected by check_append"), // LCOV_EXCL_LINE
-        }
-        Ok(())
+        let plan = self.plan_append(other, AppendMode::Extend)?;
+        self.apply_append(plan)
     }
 
     /// The first label among the positions `rows` (a window's retained rows) that `k`
@@ -600,7 +509,7 @@ impl Index {
             return None;
         }
         let next = continuation(labels, k).ok()?;
-        let end = next + (k as i64 - 1);
+        let end = next + (k - 1) as i64;
         labels.get(rows)?.iter().find(|&&l| l >= next && l <= end).copied()
     }
 
@@ -642,12 +551,6 @@ impl Index {
     ///   [`VolasError::Key`] — an ordered comparison would select rows outside the
     ///   requested labels.
     ///
-    /// A datetime index that is not non-decreasing (decreasing, unordered, or
-    /// holding `NaT`) rejects a bound written as text with a [`VolasError::Key`]:
-    /// pandas reads such a bound as a partial-date value and selects every row it
-    /// covers, which may be non-contiguous and which this exact-label search cannot
-    /// reproduce, so it fails closed instead of selecting different rows.
-    ///
     /// A bound of the other label kind (a string against a numeric index, or the
     /// reverse) is a [`VolasError::DType`].
     pub fn label_slice(
@@ -659,28 +562,18 @@ impl Index {
             IndexKind::Range { start: first, len } => {
                 let (lo, hi) = (i64_bound(lo, "a range")?, i64_bound(hi, "a range")?);
                 // the labels are first..first + len, at positions 0..len
-                let clamp = |x: i64| x.saturating_sub(*first).clamp(0, *len as i64) as usize;
-                let start = lo.map_or(0, clamp);
-                let end = hi.map_or(*len, |h| clamp(h.saturating_add(1)));
+                let clamp = |x: i128| (x - *first as i128).clamp(0, *len as i128) as usize;
+                let start = lo.map_or(0, |l| clamp(l as i128));
+                let end = hi.map_or(*len, |h| clamp(h as i128 + 1));
                 Ok((start, end.max(start)))
             }
             IndexKind::Int64(v) => {
                 let (lo, hi) = (i64_bound(lo, "an int64")?, i64_bound(hi, "an int64")?);
                 slice_bounds(v, self.order, lo.as_ref(), hi.as_ref(), |x| x.to_string())
             }
-            IndexKind::Datetime(v, tz) => {
-                let text = |b: Option<&SliceBound>| b.is_some_and(|b| b.from_text);
-                if !self.order.increasing && (text(lo) || text(hi)) {
-                    return Err(VolasError::Key(
-                        "Value based partial slicing on non-monotonic DatetimeIndexes with \
-                         non-existing keys is not allowed."
-                            .into(),
-                    ));
-                }
+            IndexKind::Datetime(v, _) => {
                 let (lo, hi) = (i64_bound(lo, "a datetime")?, i64_bound(hi, "a datetime")?);
-                slice_bounds(v, self.order, lo.as_ref(), hi.as_ref(), |&x| {
-                    format_ns_offset(x, tz)
-                })
+                Ok(increasing_bounds(v, lo.as_ref(), hi.as_ref()))
             }
             IndexKind::Str(v) => {
                 let (lo, hi) = (str_bound(lo)?, str_bound(hi)?);
@@ -714,6 +607,14 @@ fn str_bound(bound: Option<&SliceBound>) -> Result<Option<&String>> {
     }
 }
 
+/// Search present increasing labels; datetime construction already proves this
+/// order, while the generic integer/string search selects it from its fact.
+fn increasing_bounds<T: Ord>(labels: &[T], lo: Option<&T>, hi: Option<&T>) -> (usize, usize) {
+    let start = lo.map_or(0, |lo| labels.partition_point(|x| x < lo));
+    let end = hi.map_or(labels.len(), |hi| labels.partition_point(|x| x <= hi));
+    (start, end.max(start))
+}
+
 /// The `[start, end)` positions of the inclusive slice `[lo, hi]` over `labels`
 /// whose monotonicity is `order` (the rule of [`Index::label_slice`]). An ordered
 /// index is binary-searched; an unordered one locates each bound exactly.
@@ -727,10 +628,7 @@ fn slice_bounds<T: Ord>(
 ) -> Result<(usize, usize)> {
     let n = labels.len();
     let (start, end) = if order.increasing {
-        (
-            lo.map_or(0, |lo| labels.partition_point(|x| x < lo)),
-            hi.map_or(n, |hi| labels.partition_point(|x| x <= hi)),
-        )
+        return Ok(increasing_bounds(labels, lo, hi));
     } else if order.decreasing {
         (
             lo.map_or(0, |lo| labels.partition_point(|x| x > lo)),
@@ -738,16 +636,11 @@ fn slice_bounds<T: Ord>(
         )
     } else {
         let exact = |bound: &T, side: &str| -> Result<usize> {
-            let mut hits = labels.iter().enumerate().filter(|(_, x)| *x == bound);
-            match (hits.next(), hits.next()) {
-                (Some((p, _)), None) => Ok(p),
-                (None, _) => Err(VolasError::Key(format!(
+            match labels.iter().position(|x| x == bound) {
+                Some(p) => Ok(p),
+                None => Err(VolasError::Key(format!(
                     "Cannot get {side} slice bound for non-monotonic index with a missing \
                      label {}. Either sort the index or specify an existing label.",
-                    render(bound)
-                ))),
-                (Some(_), Some(_)) => Err(VolasError::Key(format!(
-                    "Cannot get {side} slice bound for non-unique label: {}",
                     render(bound)
                 ))),
             }
@@ -758,6 +651,58 @@ fn slice_bounds<T: Ord>(
         )
     };
     Ok((start, end.max(start)))
+}
+
+/// The single label-invariant owner, used by every explicit constructor.
+fn validate_labels(kind: &IndexKind) -> Result<LabelOrder> {
+    match kind {
+        IndexKind::Datetime(labels, _) => {
+            if labels.first() == Some(&NAT) || labels.windows(2).any(|w| w[1] == NAT || w[0] >= w[1]) {
+                return invalid_datetime_labels(labels);
+            }
+            Ok(LabelOrder::ascending(labels.len()))
+        }
+        IndexKind::Int64(labels) => require_unique_labels(labels, "int64"),
+        IndexKind::Str(labels) => require_unique_labels(labels, "str"),
+        IndexKind::Range { start, len } => {
+            validate_range(*start, *len)?;
+            Ok(LabelOrder::ascending(*len))
+        }
+    }
+}
+
+/// The range invariant shared by explicit construction and append plans.
+#[inline]
+fn validate_range(start: i64, len: usize) -> Result<()> {
+    if len > 0 && i64::try_from(len - 1).ok().and_then(|span| start.checked_add(span)).is_none() {
+        return Err(range_overflow());
+    }
+    Ok(())
+}
+
+/// Keep allocation and error construction out of positional factories and steps.
+#[cold]
+#[inline(never)]
+fn range_overflow() -> VolasError { VolasError::Overflow("range index labels overflow int64".into()) }
+
+/// Detailed failures stay off the valid, single-pass datetime construction path.
+#[cold]
+#[inline(never)]
+fn invalid_datetime_labels(labels: &[i64]) -> Result<LabelOrder> {
+    if labels.contains(&NAT) {
+        return Err(VolasError::Value(
+            "time_frame requires a DatetimeIndex without NaT; drop or fill the missing index timestamps first".into()));
+    }
+    require_unique_labels(labels, "datetime")?;
+    Err(datetime_order_error())
+}
+
+fn datetime_order_error() -> VolasError {
+    VolasError::Value("time_frame requires a monotonic (time-sorted) DatetimeIndex; sort the bars by time first".into())
+}
+
+fn duplicate_label_error(kind: &str) -> VolasError {
+    VolasError::Value(format!("cannot use a {kind} column with duplicate labels as an index (label access assumes unique labels)"))
 }
 
 /// Reject building an index from a column that carries `volas.NA`: with no
@@ -776,20 +721,57 @@ fn require_no_missing_labels(col: &Column, kind: &str) -> Result<()> {
 /// Label access assumes unique labels (F34, decision 1B): a duplicate-label
 /// index makes `.loc[label]` ill-defined (one row or many?), so it is rejected
 /// at creation — the same creation-time guard as the NA-label rule above.
-fn require_unique_labels<T: std::hash::Hash + Ord>(labels: &[T], kind: &str) -> Result<()> {
+fn require_unique_labels<T: std::hash::Hash + Ord>(labels: &[T], kind: &str) -> Result<LabelOrder> {
     if labels.windows(2).all(|w| w[0] < w[1]) {
-        return Ok(()); // increasing labels (the usual time series): unique in one pass
+        // The same pass proves uniqueness and order for an increasing index.
+        return Ok(LabelOrder { increasing: true, decreasing: labels.len() <= 1 });
+    }
+    unique_unordered_labels(labels, kind)
+}
+
+/// Strictly decreasing labels also prove uniqueness without a set. Only
+/// unordered labels need hashing; carry their order in that same pass.
+#[cold]
+#[inline(never)]
+fn unique_unordered_labels<T: std::hash::Hash + Ord>(labels: &[T], kind: &str) -> Result<LabelOrder> {
+    if labels.windows(2).all(|w| w[0] > w[1]) {
+        return Ok(LabelOrder { increasing: labels.len() <= 1, decreasing: true });
     }
     let mut seen = std::collections::HashSet::with_capacity(labels.len());
-    for l in labels {
-        if !seen.insert(l) {
-            return Err(VolasError::Value(format!(
-                "cannot use a {kind} column with duplicate labels as an index \
-                 (label access assumes unique labels)"
-            )));
+    let mut order = LabelOrder::EMPTY;
+    let mut previous = None;
+    for label in labels {
+        if !seen.insert(label) {
+            return Err(duplicate_label_error(kind));
         }
+        order = order.extended(previous, std::slice::from_ref(label));
+        previous = Some(label);
     }
-    Ok(())
+    Ok(order)
+}
+
+/// Convert a checked implicit Range to explicit labels, reserving both its
+/// labels and any incoming tail before writing the local candidate.
+fn materialize_range(start: i64, len: usize, tail: usize) -> Result<Vec<i64>> {
+    let mut labels = Vec::new();
+    let needed = len.saturating_add(tail);
+    labels.try_reserve(crate::capacity::growth_capacity(len, needed))
+        .map_err(|_| integer_capacity_error(needed))?;
+    labels.extend((0..len).map(|i| start + i as i64));
+    Ok(labels)
+}
+
+/// Reserve before writing labels or order. A valid nominal Range can be wider
+/// than an explicit Vec can represent; capacity overflow is a normal error.
+fn reserve_integer_labels(labels: &mut Vec<i64>, count: usize) -> Result<()> {
+    labels.try_reserve(count).map_err(|_| integer_capacity_error(count))
+}
+
+#[cold]
+fn integer_capacity_error(count: usize) -> VolasError {
+    VolasError::Overflow(format!(
+        "cannot extend the integer index by {count} labels: allocation capacity exceeded"
+    ))
 }
 
 /// The first label `k` unlabelled rows take after the integer labels `labels`
@@ -819,3 +801,9 @@ mod tests_order;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tests_invariants;
+
+#[cfg(test)]
+mod tests_cost;

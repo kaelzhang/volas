@@ -10,16 +10,17 @@
 //! by steps that cannot fail on admitted rows. So a rejected row set leaves the frame
 //! exactly as it was: columns, index, validity and cache cursors.
 
+use crate::column::ColumnData;
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::column::Column;
 use crate::column::CombineOp;
 use crate::error::{Result, VolasError};
-use crate::index::{IndexKind, Label};
+use crate::index::{AppendMode, AppendPlan, AppendTail, IndexInput, RowPlan};
 
-use super::DataFrame;
+use super::{DataFrame, Replay};
 
 /// The rows a frame keeps (see [`DataFrame::append_retaining`]): those from `from` on
 /// are retained, those from `shown` on are visible.
@@ -31,22 +32,40 @@ pub struct Retained {
     pub shown: usize,
 }
 
-/// What [`DataFrame::append`] does with each admitted row.
-enum Route {
-    /// Every row is appended (no label repeats the last).
-    Append,
-    /// The one row replaces the current last row (the live re-sent bar).
-    ReplaceLast,
-    /// Per row: `true` replaces the current last row, `false` appends.
-    Rows(Vec<bool>),
-}
-
 /// Rows admitted for a frame (`DataFrame::admit_rows`), with whether they carry its
 /// leading columns in order — decided once, so the commit maps their columns
 /// positionally without comparing the names again.
-struct Admitted<'a> {
+struct Admitted<'a, 'target> {
     rows: Cow<'a, DataFrame>,
     leads: bool,
+    index: IndexInput<'target, 'a>,
+}
+
+/// An admitted reduced row, bound by exclusive borrow to its destination.
+/// Only `DataFrame::check_folded_row` can construct it.
+pub struct FoldedRow<'a> {
+    frame: &'a mut DataFrame,
+    src: &'a DataFrame,
+    ops: &'a [(usize, usize, CombineOp)],
+}
+impl FoldedRow<'_> {
+    /// Publish the checked row on the same destination.
+    pub fn land(self) -> Result<()> { self.frame.write_folded_row(self.src, self.ops) }
+}
+
+/// A target-bound forming-row position plan. Landing still checks every column's
+/// aggregation before the first write, without adding guards to the hot fold body.
+pub struct FormingFold<'a> {
+    frame: &'a mut DataFrame,
+    row: usize,
+    source: &'a DataFrame,
+    source_row: usize,
+    ops: &'a [(usize, usize, CombineOp)],
+}
+impl FormingFold<'_> {
+    /// Check the arithmetic and publish the admitted fold atomically.
+    #[inline]
+    pub fn land(self) -> Result<()> { self.frame.fold_forming_row(self.row, self.source, self.source_row, self.ops, true) }
 }
 
 impl DataFrame {
@@ -82,7 +101,10 @@ impl DataFrame {
     pub fn admit_data_rows<'a>(&self, rows: &'a DataFrame) -> Result<Cow<'a, DataFrame>> {
         let admitted = self.admit_rows(rows)?;
         if admitted.leads && admitted.rows.width() == self.width() - self.computed.len() {
-            return Ok(admitted.rows); // the leading columns, none cached: all the data columns
+            // These are this target's data columns, even if the source computed
+            // some of them. Its cache/history identity must not enter a raw bar.
+            return Ok(if admitted.rows.computed.is_empty() { admitted.rows }
+                else { Cow::Owned(admitted.rows.admitted_values()) });
         }
         let rows = admitted.rows.as_ref();
         let (mut names, mut columns) = (Vec::new(), Vec::new());
@@ -92,11 +114,27 @@ impl DataFrame {
             }
             columns.push(match rows.column_pos(name) {
                 Some(j) => rows.columns[j].clone(),
-                None => Column::na_of(col.dtype(), rows.height),
+                None => {
+                    let mut missing = Column::na_of(col.dtype(), 0);
+                    missing.prepare_growth(rows.height, None, None, false)?;
+                    missing.append_na(rows.height);
+                    missing
+                },
             });
             names.push(name.clone());
         }
         DataFrame::new(names, columns, Some((*rows.index).clone())).map(Cow::Owned)
+    }
+
+    /// The already admitted physical values as a new plain row set. Share the
+    /// checked labels and buffers; no historical values or labels are copied.
+    fn admitted_values(&self) -> DataFrame {
+        DataFrame {
+            names: self.names.clone(), name_to_idx: self.name_to_idx.clone(),
+            columns: self.columns.clone(), index: self.index.clone(), height: self.height,
+            computed: Default::default(), first_computed: None, origin: 0,
+            stale_by: super::STALE_BY_APPEND, lead: None,
+        }
     }
 
     /// Admit `rows` for appending to (or replacing the last row of) this frame — the
@@ -108,7 +146,7 @@ impl DataFrame {
     /// contract #20 — a lossy value raises). Returns the rows with this frame's dtypes,
     /// borrowed when nothing needed converting (the live single-bar path), and whether
     /// they lead with this frame's columns.
-    fn admit_rows<'a>(&self, rows: &'a DataFrame) -> Result<Admitted<'a>> {
+    fn admit_rows<'a, 't>(&'t self, rows: &'a DataFrame) -> Result<Admitted<'a, 't>> {
         // One pass over the rows' columns: each is looked up once — positionally when the
         // rows carry the frame's leading columns in order (the live bar of a frame whose
         // cached columns follow its data columns) — and its dtype compared. Errors are
@@ -148,14 +186,14 @@ impl DataFrame {
                  is rejected so data is never silently dropped)"
             )));
         }
-        self.index.check_append(&rows.index)?;
+        let index = self.index.admit_input(&rows.index)?;
         if !convert {
             if self.lead.is_some() {
                 for (name, col) in rows.names.iter().zip(&rows.columns) {
                     self.check_lead_values(name, col, 0, col.len())?;
                 }
             }
-            return Ok(Admitted { rows: Cow::Borrowed(rows), leads: prefix });
+            return Ok(Admitted { rows: Cow::Borrowed(rows), leads: prefix, index });
         }
         let mut columns = rows.columns.clone();
         for (k, name) in rows.names.iter().enumerate() {
@@ -167,10 +205,11 @@ impl DataFrame {
             }
             self.check_lead_values(name, &columns[k], 0, columns[k].len())?;
         }
-        Ok(Admitted {
-            rows: Cow::Owned(rows.same_schema(columns, (*rows.index).clone(), rows.origin)),
-            leads: prefix,
-        })
+        let mut converted = rows.same_schema(columns, (*rows.index).clone(), rows.origin);
+        // `convert` already proves a dtype changed. Retire the schema here,
+        // rather than re-reading every dtype on all schema-preserving derivations.
+        converted.names = Arc::new((*rows.names).clone());
+        Ok(Admitted { rows: Cow::Owned(converted), leads: prefix, index })
     }
 
     /// Append `other`'s rows in place, keyed by their labels: a row labelled like the
@@ -185,7 +224,9 @@ impl DataFrame {
     /// decided before the first write, so on an error the frame is unchanged. Deciding
     /// a datetime row is O(1); an integer / string row looks its label up.
     pub fn append(&mut self, other: &DataFrame) -> Result<()> {
-        self.append_retaining(other, Retained { from: 0, shown: 0 })
+        let Admitted { rows, leads, index } = self.admit_rows(other)?;
+        let plan = index.row_plan(0, 0)?;
+        self.commit_rows(&rows, leads, plan)
     }
 
     /// [`append`](Self::append) to a frame that retains only its rows from
@@ -193,36 +234,64 @@ impl DataFrame {
     /// rows before count as dropped, whenever they are physically compacted) and shows
     /// them from `retained.shown` on: an integer / string label stays unique over the
     /// retained rows only, and a clash with a retained but hidden row says so.
-    pub fn append_retaining(&mut self, other: &DataFrame, retained: Retained) -> Result<()> {
-        let admitted = self.admit_rows(other)?;
-        self.commit_rows(&admitted.rows, admitted.leads, retained)
+    /// Reusing a dropped label physically compacts that prefix through `replay`
+    /// before the new rows are committed, so even physical indexes stay unique.
+    pub fn append_retaining(&mut self, other: &DataFrame, retained: Retained, replay: &dyn Replay) -> Result<()> {
+        if retained.from > retained.shown || retained.shown > self.height {
+            return Err(VolasError::Shape("retained rows must satisfy from <= shown <= frame height".into()));
+        }
+        let Admitted { rows, leads, index } = self.admit_rows(other)?;
+        let plan = index.row_plan(retained.from, retained.shown)?;
+        let from = plan.compact_from();
+        if from == 0 {
+            return self.commit_rows(&rows, leads, plan);
+        }
+        // The same plan proves that only dropped labels collide. Compact through
+        // the derivation owner on a candidate, then consume it without re-routing.
+        let mut candidate = self.clone();
+        candidate.compact_tail(self.height - from, replay);
+        candidate.commit_rows(&rows, leads, plan)?;
+        *self = candidate;
+        Ok(())
     }
 
-    /// [`append`](Self::append) of rows already admitted against a frame with this
-    /// frame's columns and index (a time-frame frame's open period takes the bars the
-    /// frame admitted): only the label routing and the commit. Columns the rows carry
-    /// that this frame lacks are not kept.
-    pub fn append_admitted(&mut self, rows: &DataFrame) -> Result<()> {
-        let leads = self.leads_with(rows);
-        self.commit_rows(rows, leads, Retained { from: 0, shown: 0 })
+    pub(super) fn commit_rows(&mut self, rows: &DataFrame, leads: bool, plan: RowPlan<'_>) -> Result<()> {
+        self.prepare_columns(rows, leads, plan.appended(), plan.replaces(), None)?;
+        let result = self.commit_prepared_rows(rows, leads, plan);
+        if result.is_err() { for col in &mut self.columns { col.finish_growth(); } }
+        result
     }
 
-    /// Route admitted rows (`leads`: they carry this frame's leading columns) by label
-    /// and write them.
-    fn commit_rows(&mut self, rows: &DataFrame, leads: bool, retained: Retained) -> Result<()> {
-        match self.route(rows, retained)? {
-            Route::Append => self.push_rows(rows, leads),
-            Route::ReplaceLast => self.write_last_row(rows, 0, leads),
-            Route::Rows(replaces) => {
-                for (k, replace) in replaces.into_iter().enumerate() {
-                    if replace {
-                        self.write_last_row(rows, k, leads)?;
-                    } else {
-                        self.push_rows(&rows.slice_data(k, k + 1), leads)?;
-                    }
-                }
-                Ok(())
+    /// Consume the Column owners' capacity preparation exactly once.
+    pub(super) fn commit_prepared_rows(&mut self, rows: &DataFrame, leads: bool, plan: RowPlan<'_>) -> Result<()> {
+        let added = plan.appended();
+        match plan {
+            RowPlan::Range(step) => {
+                Arc::make_mut(&mut self.index).apply_range_step(step);
+                self.push_columns::<0>(rows, leads, added)
             }
+            RowPlan::Replacement(_) => {
+                self.write_last_row(rows, 0, leads)?;
+                for col in &mut self.columns { col.finish_growth(); }
+                #[cfg(debug_assertions)]
+                self.debug_check();
+                Ok(())
+            },
+            RowPlan::Append(plan) => self.commit_plan(rows, leads, plan),
+        }
+    }
+
+    fn commit_plan(&mut self, rows: &DataFrame, leads: bool, tail: AppendTail<'_>) -> Result<()> {
+        let plan = tail.into_plan();
+        let replaces = plan.replaces();
+        if replaces {
+            // All label checks precede the replacement. Resource preparation also
+            // precedes it, so a representability/capacity error cannot publish it.
+            Arc::make_mut(&mut self.index).prepare_replacement(&plan)?;
+            self.write_last_row(rows, 0, leads)?;
+            self.push_prepared_rows::<1>(rows, leads, plan)
+        } else {
+            self.push_prepared_rows::<0>(rows, leads, plan)
         }
     }
 
@@ -233,117 +302,49 @@ impl DataFrame {
     pub fn append_new(&mut self, other: &DataFrame) -> Result<()> {
         let admitted = self.admit_rows(other)?;
         let rows = admitted.rows.as_ref();
-        let mut prev = self.height.checked_sub(1).map(|i| self.index.label_at(i));
-        for k in 0..rows.height {
-            let label = rows.index.label_at(k);
-            if let Some(p) = &prev {
-                if !label_precedes(p, &label) {
-                    return Err(VolasError::Value(format!(
-                        "cannot start a new row labelled {}: it does not follow the last row \
-                         (labelled {})",
-                        label_text(&label),
-                        label_text(p)
-                    )));
-                }
-            }
-            prev = Some(label);
-        }
-        self.push_rows(rows, admitted.leads)
-    }
-
-    /// Decide, for each admitted row, whether it replaces the last row or is appended
-    /// (see [`append`](Self::append)), or reject the row set. Writes nothing.
-    fn route(&self, rows: &DataFrame, retained: Retained) -> Result<Route> {
-        let held = |label: &Label| self.index.position_in(label, retained.from..self.height);
-        if rows.index.is_unlabelled() || rows.height == 0 {
-            // unlabelled rows continue the last label: unique over the retained rows
-            if let Some(dup) = self.index.continuation_clash(rows.height, retained.from..self.height) {
-                return Err(VolasError::Value(format!(
-                    "cannot append unlabelled rows: the next label {dup} is already in the index \
-                     (label the rows explicitly)"
-                )));
-            }
-            return Ok(Route::Append);
-        }
-        let datetime = matches!(rows.index.kind(), IndexKind::Datetime(..));
-        if rows.height == 1 && self.height > 0 {
-            // The live single-bar path: one comparison with the last label.
-            let label = rows.index.label_at(0);
-            let last = self.index.label_at(self.height - 1);
-            if label == last {
-                return Ok(Route::ReplaceLast);
-            }
-            let fresh = if datetime {
-                !label_precedes(&label, &last)
-            } else {
-                held(&label).is_none()
-            };
-            if fresh {
-                return Ok(Route::Append);
-            }
-        }
-        let mut replaces = Vec::with_capacity(rows.height);
-        // Ordered labels can repeat only next to each other (the replacement
-        // case below). Otherwise remember the incoming labels once, rather than
-        // looking through the whole preceding batch for every row.
-        let mut seen = (!datetime && !rows.index.labels_are_ordered())
-            .then(|| HashSet::with_capacity(rows.height));
-        for k in 0..rows.height {
-            let label = rows.index.label_at(k);
-            let prev = if k > 0 {
-                Some(rows.index.label_at(k - 1))
-            } else {
-                self.height.checked_sub(1).map(|i| self.index.label_at(i))
-            };
-            let replace = prev.as_ref() == Some(&label);
-            if !replace && datetime && prev.as_ref().is_some_and(|p| label_precedes(&label, p)) {
-                return Err(VolasError::Value(format!(
-                    "cannot append a row labelled {}: a datetime index only increases \
-                     (only the last row can be replaced)",
-                    label_text(&label)
-                )));
-            }
-            let seen_before = seen.as_mut().is_some_and(|seen| !seen.insert(label.clone()));
-            if !replace && !datetime {
-                let held = held(&label);
-                if held.is_some_and(|p| p < retained.shown) {
-                    return Err(VolasError::Value(format!(
-                        "cannot append label {}: an earlier row with that label is still \
-                         retained in the window's hidden margin (max_lookback)",
-                        label_text(&label)
-                    )));
-                }
-                let earlier = held.is_some() || seen_before;
-                if earlier {
-                    return Err(VolasError::Value(format!(
-                        "cannot append a row labelled {}: an earlier row has that label \
-                         (only the last row can be replaced)",
-                        label_text(&label)
-                    )));
-                }
-            }
-            replaces.push(replace);
-        }
-        Ok(if replaces.contains(&true) {
-            Route::Rows(replaces)
-        } else {
-            Route::Append
-        })
+        let plan = admitted.index.plan(AppendMode::NewRows)?;
+        self.push_rows(rows, admitted.leads, plan)
     }
 
     /// Append admitted rows (see `admit_rows`) at the end — the commit step:
-    /// the index is extended first (the one step that checks anything), then every
+    /// the validated index plan is consumed first, then every
     /// column grows. Columns `rows` lacks are padded; computed metadata is retained,
     /// leaving the new rows stale.
-    fn push_rows(&mut self, rows: &DataFrame, leads: bool) -> Result<()> {
-        Arc::make_mut(&mut self.index).extend(&rows.index)?;
-        let oh = rows.height;
+    pub(super) fn push_rows(&mut self, rows: &DataFrame, leads: bool, plan: AppendPlan<'_>) -> Result<()> {
+        self.prepare_columns(rows, leads, plan.appended(), false, None)?;
+        let result = self.push_prepared_rows::<0>(rows, leads, plan);
+        if result.is_err() { for col in &mut self.columns { col.finish_growth(); } }
+        result
+    }
+
+    fn push_prepared_rows<const START: usize>(&mut self, rows: &DataFrame, leads: bool, plan: AppendPlan<'_>) -> Result<()> {
+        let added = plan.appended();
+        Arc::make_mut(&mut self.index).apply_append(plan)?;
+        self.push_columns::<START>(rows, leads, added)
+    }
+
+    /// Column owns storage bounds, COW, payload and bitmap reservation. Every
+    /// fallible reservation precedes index, replacement values, height and cache writes.
+    pub(super) fn prepare_columns(&mut self, rows: &DataFrame, leads: bool, added: usize, replaces: bool, cell: Option<usize>) -> Result<()> {
+        if added == 0 && !replaces { return Ok(()); }
+        for pos in 0..self.columns.len() {
+            if added == 0 && self.computed.contains_key(self.names[pos].as_str()) { continue; }
+            let source = Self::source_of(&self.names[pos], pos, rows, leads).map(|j| &rows.columns[j]);
+            if let Err(error) = self.columns[pos].prepare_growth(added, source, cell, replaces) {
+                for col in &mut self.columns { col.finish_growth(); }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn push_columns<const START: usize>(&mut self, rows: &DataFrame, leads: bool, oh: usize) -> Result<()> {
         if leads {
             // The rows carry the leading columns in order (the live-streaming case):
             // append them positionally and pad the rest.
             let w = rows.width();
             for (dst, src) in self.columns.iter_mut().zip(&rows.columns) {
-                dst.append(src)?;
+                if START == 0 { dst.append_whole(src.whole())?; } else { dst.append_from::<START>(src)?; }
             }
             for pos in w..self.names.len() {
                 self.pad_rows(pos, oh)?;
@@ -352,7 +353,7 @@ impl DataFrame {
             for pos in 0..self.names.len() {
                 let n = &self.names[pos];
                 match rows.column_pos(n) {
-                    Some(j) => self.columns[pos].append(&rows.columns[j])?,
+                    Some(j) => if START == 0 { self.columns[pos].append_whole(rows.columns[j].whole())?; } else { self.columns[pos].append_from::<START>(&rows.columns[j])?; },
                     None => self.pad_rows(pos, oh)?,
                 }
             }
@@ -380,8 +381,8 @@ impl DataFrame {
     /// Replace the last row whole with `src`'s row `src_row`, in place: each data column
     /// takes `src`'s value of the same name, or a missing value when `src` lacks it; a
     /// cached directive column is left to its refresh. The label is unchanged. `src`'s
-    /// columns must already have this frame's dtypes (`admit_rows` converts
-    /// them); every column is checked before the first write, so on an error nothing
+    /// values are admitted once, including lossless dtype conversion; every
+    /// column is checked before the first write, so on an error nothing
     /// changes. Only the last row changed, so each cached column keeps what it carries
     /// and is stale from that row on (see `invalidate_computed_forming_row`).
     pub fn replace_last_row(&mut self, src: &DataFrame, src_row: usize) -> Result<()> {
@@ -395,19 +396,32 @@ impl DataFrame {
             )));
         }
         let leads = self.leads_with(src);
+        let mut converted: Option<HashMap<usize, Column>> = None;
         for pos in 0..self.columns.len() {
+            if self.computed.contains_key(self.names[pos].as_str()) { continue; }
             if let Some(j) = Self::source_of(&self.names[pos], pos, src, leads) {
                 let to = self.columns[pos].dtype();
-                if !self.computed.contains_key(self.names[pos].as_str()) {
-                    self.check_lead_values(&self.names[pos], &src.columns[j], src_row, src_row + 1)?;
-                }
-                if src.columns[j].dtype() != to && !self.computed.contains_key(self.names[pos].as_str()) {
-                    // a differently typed value converts losslessly (as an append does)
-                    src.columns[j].slice(src_row, src_row + 1).convert_lossless(to)?;
+                self.check_lead_values(&self.names[pos], &src.columns[j], src_row, src_row + 1)?;
+                if src.columns[j].dtype() != to {
+                    let cell = src.columns[j].slice(src_row, src_row + 1).convert_lossless(to)?;
+                    converted.get_or_insert_with(HashMap::new).insert(j, cell);
                 }
             }
         }
-        self.write_last_row(src, src_row, leads)
+        self.prepare_columns(src, leads, 0, true, Some(src_row))?;
+        let result = match converted {
+            None => self.write_last_row(src, src_row, leads),
+            Some(cells) => self.write_last_row_with(|pos, name| {
+                Self::source_of(name, pos, src, leads).map(|j| match cells.get(&j) {
+                    Some(cell) => (cell, 0),
+                    None => (&src.columns[j], src_row),
+                })
+            }),
+        };
+        for col in &mut self.columns { col.finish_growth(); }
+        #[cfg(debug_assertions)]
+        self.debug_check();
+        result
     }
 
     /// `src`'s column for this frame's column `pos` (named `name`): positional when
@@ -423,20 +437,29 @@ impl DataFrame {
     /// `src` whose columns already have this frame's dtypes (admitted rows): each data
     /// column takes its value, or a missing one; a cached column is left to its refresh.
     fn write_last_row(&mut self, src: &DataFrame, src_row: usize, leads: bool) -> Result<()> {
+        self.write_last_row_with(|pos, name| Self::source_of(name, pos, src, leads).map(|j| (&src.columns[j], src_row)))
+    }
+
+    fn write_last_row_with<'a>(&mut self, mut source: impl FnMut(usize, &str) -> Option<(&'a Column, usize)>) -> Result<()> {
         let last = self.height - 1;
         for pos in 0..self.columns.len() {
             if !self.computed.is_empty() && self.computed.contains_key(self.names[pos].as_str()) {
                 continue;
             }
-            match Self::source_of(&self.names[pos], pos, src, leads) {
-                Some(j) => self.columns[pos].set_last_from(&src.columns[j], src_row)?,
-                None => self.columns[pos].set_last_na(),
+            match source(pos, &self.names[pos]) {
+                Some((column, row)) => self.columns[pos].set_last_from_admitted(last, column, row),
+                None => self.columns[pos].set_last_na_admitted(last),
             }
         }
         self.invalidate_computed_forming_row(last);
-        #[cfg(debug_assertions)]
-        self.debug_check();
         Ok(())
+    }
+
+    /// Admit the complete position plan against this exact destination before a
+    /// forming-row fold. The returned plan cannot land on another frame.
+    pub fn check_forming_fold<'a>(&'a mut self, row: usize, src: &'a DataFrame, src_row: usize, ops: &'a [(usize, usize, CombineOp)]) -> Result<FormingFold<'a>> {
+        self.check_fold_positions(row, src, Some(src_row), ops)?;
+        Ok(FormingFold { frame: self, row, source: src, source_row: src_row, ops })
     }
 
     /// Fold `src[src_row]` into the forming aggregate at `row`, in place, per the
@@ -446,25 +469,36 @@ impl DataFrame {
     /// forming row changed: it goes stale while each cached column keeps its carried
     /// states. The caller guarantees each `op` is supported for its column's dtype
     /// ([`CombineOp::supports`]); an unsupported pair is the fold's error.
-    pub fn fold_forming_row(
+    // Keep the gated commit body present after sealing it behind the position plan.
+    #[inline(never)]
+    pub(crate) fn fold_forming_row(
         &mut self,
         row: usize,
         src: &DataFrame,
         src_row: usize,
         ops: &[(usize, usize, CombineOp)],
+        arithmetic: bool,
     ) -> Result<()> {
-        for &(dst_col, src_col, op) in ops {
-            let (dst, from) = (&self.columns[dst_col], &src.columns[src_col]);
-            if !cannot_fail(dst, from) {
-                self.check_fold_with_lead(dst_col, dst, (row, op, false), [(from, src_row)])?;
-            }
-        }
+        if arithmetic { self.check_forming_arithmetic(row, src, src_row, ops)?; }
         for &(dst_col, src_col, op) in ops {
             self.columns[dst_col].combine_at(row, op, &src.columns[src_col], src_row)?;
         }
         self.invalidate_computed_forming_row(row);
         #[cfg(debug_assertions)]
         self.debug_check();
+        Ok(())
+    }
+
+    // Schema-admitted floating plans have already proved this loop vacuous.
+    // Independent checked entries and fallible layouts retain the full preflight.
+    #[inline(never)]
+    fn check_forming_arithmetic(&self, row: usize, src: &DataFrame, src_row: usize, ops: &[(usize, usize, CombineOp)]) -> Result<()> {
+        for &(dst_col, src_col, op) in ops {
+            let (dst, from) = (&self.columns[dst_col], &src.columns[src_col]);
+            if !cannot_fail(dst, from) {
+                self.check_fold_with_lead(dst_col, dst, (row, op, false), [(from, src_row)])?;
+            }
+        }
         Ok(())
     }
 
@@ -476,16 +510,27 @@ impl DataFrame {
     /// Both snapshots change only after every fold passes. All rows have already
     /// been admitted, and `ops` matches their schemas, as for `fold_forming_row`.
     pub fn fold_with_checkpoint(&mut self, before: &mut DataFrame, src: &DataFrame, ops: &[(usize, usize, CombineOp)], missing: &[bool], replace: bool) -> Result<()> {
-        for &(dst_col, src_col, op) in ops {
-            let dst = if replace { &before.columns[dst_col] } else { &self.columns[dst_col] };
-            let from = &src.columns[src_col];
-            if !cannot_fail(dst, from) { self.check_fold_with_lead(dst_col, dst, (0, op, false), [(from, 0)])?; }
+        self.check_fold_positions(0, src, Some(0), ops)?;
+        before.check_fold_positions(0, src, Some(0), ops)?;
+        if self.height != 1 || before.height != 1 || self.names != before.names || self.columns.iter().zip(&before.columns).any(|(a, b)| a.dtype() != b.dtype()) || missing.len() < src.width() {
+            return Err(VolasError::Shape("fold checkpoint schema or missing mask does not match".into()));
+        }
+        self.fold_checkpoint_admitted(before, src, ops, missing, replace, true)
+    }
+
+    pub(super) fn fold_checkpoint_admitted(&mut self, before: &mut DataFrame, src: &DataFrame, ops: &[(usize, usize, CombineOp)], missing: &[bool], replace: bool, arithmetic: bool) -> Result<()> {
+        if arithmetic {
+            for &(dst_col, src_col, op) in ops {
+                let dst = if replace { &before.columns[dst_col] } else { &self.columns[dst_col] };
+                let from = &src.columns[src_col];
+                if !cannot_fail(dst, from) { self.check_fold_with_lead(dst_col, dst, (0, op, false), [(from, 0)])?; }
+            }
         }
         for &(dst_col, src_col, op) in ops {
             if replace {
-                self.columns[dst_col].set_last_from(&before.columns[dst_col], 0)?;
+                self.columns[dst_col].set_last_from_admitted(0, &before.columns[dst_col], 0);
             } else {
-                before.columns[dst_col].set_last_from(&self.columns[dst_col], 0)?;
+                before.columns[dst_col].set_last_from_admitted(0, &self.columns[dst_col], 0);
             }
             self.columns[dst_col].combine_reduced_at(0, op, &src.columns[src_col], 0, missing[src_col])?;
         }
@@ -507,7 +552,9 @@ impl DataFrame {
     /// `None` starts a one-bar reduction (a correction with no earlier prefix).
     /// Prefix and source use the source positions in `ops`, with matching dtypes.
     pub fn check_fold_from(&self, prefix: Option<&DataFrame>, src: &DataFrame, ops: &[(usize, usize, CombineOp)]) -> Result<()> {
-        let row = self.height - 1;
+        let row = self.height.checked_sub(1).ok_or_else(|| VolasError::Shape("no last row to fold".into()))?;
+        self.check_fold_positions(row, src, Some(0), ops)?;
+        if let Some(prefix) = prefix { self.check_fold_positions(row, prefix, Some(0), ops)?; }
         for &(dst_col, src_col, op) in ops {
             let (dst, from) = (&self.columns[dst_col], &src.columns[src_col]);
             if !cannot_fail(dst, from) {
@@ -518,24 +565,35 @@ impl DataFrame {
         Ok(())
     }
 
+    /// Admit a reduced row against this exact target before any value is written.
+    pub fn check_folded_row<'a>(&'a mut self, src: &'a DataFrame, ops: &'a [(usize, usize, CombineOp)]) -> Result<FoldedRow<'a>> {
+        let row = self.height.checked_sub(1).ok_or_else(|| VolasError::Shape("no last row to replace".into()))?;
+        self.check_fold_positions(row, src, Some(0), ops)?;
+        for &(dst_col, src_col, _) in ops {
+            if self.columns[dst_col].dtype() != src.columns[src_col].dtype() {
+                return Err(VolasError::DType("folded row must have the target column dtypes".into()));
+            }
+            self.check_lead_values(&self.names[dst_col], &src.columns[src_col], 0, 1)?;
+        }
+        Ok(FoldedRow { frame: self, src, ops })
+    }
+
     /// Publish an already reduced, admitted row at the forming row, using the
     /// fold plan's positions. The source has this frame's data dtypes and every
     /// aggregation check has succeeded, so neither conversion nor reduction is
     /// repeated. Missing integer / bool / string cells retain the destination's
     /// unused payload, as `refold_forming_row` does; floats keep the reduced NaN bits.
-    pub fn write_folded_row(&mut self, src: &DataFrame, ops: &[(usize, usize, CombineOp)]) -> Result<()> {
-        for &(dst_col, src_col, _) in ops {
-            self.check_lead_values(&self.names[dst_col], &src.columns[src_col], 0, 1)?;
-        }
+    pub(crate) fn write_folded_row(&mut self, src: &DataFrame, ops: &[(usize, usize, CombineOp)]) -> Result<()> {
+        let last = self.height - 1;
         for &(dst_col, src_col, _) in ops {
             let from = &src.columns[src_col];
-            if matches!(from, Column::F64(_) | Column::F32(_)) || from.is_valid(0) {
-                self.columns[dst_col].set_last_from(from, 0)?;
+            if matches!(from, Column { data: ColumnData::F64(_) } | Column { data: ColumnData::F32(_) }) || from.is_valid(0) {
+                self.columns[dst_col].set_last_from_admitted(last, from, 0);
             } else {
-                self.columns[dst_col].set_last_na();
+                self.columns[dst_col].set_last_na_admitted(last);
             }
         }
-        self.invalidate_computed_forming_row(self.height - 1);
+        self.invalidate_computed_forming_row(last);
         Ok(())
     }
 
@@ -551,6 +609,8 @@ impl DataFrame {
         last: &DataFrame,
         ops: &[(usize, usize, CombineOp)],
     ) -> Result<()> {
+        self.check_fold_positions(row, src, None, ops)?;
+        if last.height == 0 { return Err(VolasError::Shape("no replacement row to fold".into())); }
         let Some(h) = src.height.checked_sub(1) else {
             return Ok(());
         };
@@ -581,10 +641,17 @@ impl DataFrame {
         src: &DataFrame,
         ops: &[(usize, usize, CombineOp)],
     ) -> Result<()> {
-        for &(dst_col, src_col, op) in ops {
-            let (dst, from) = (&self.columns[dst_col], &src.columns[src_col]);
-            if !cannot_fail(dst, from) {
-                self.check_fold_with_lead(dst_col, dst, (row, op, true), (0..src.height).map(|r| (from, r)))?;
+        self.check_fold_positions(row, src, None, ops)?;
+        self.refold_admitted(row, src, ops, true)
+    }
+
+    pub(super) fn refold_admitted(&mut self, row: usize, src: &DataFrame, ops: &[(usize, usize, CombineOp)], arithmetic: bool) -> Result<()> {
+        if arithmetic {
+            for &(dst_col, src_col, op) in ops {
+                let (dst, from) = (&self.columns[dst_col], &src.columns[src_col]);
+                if !cannot_fail(dst, from) {
+                    self.check_fold_with_lead(dst_col, dst, (row, op, true), (0..src.height).map(|r| (from, r)))?;
+                }
             }
         }
         for &(dst_col, src_col, op) in ops {
@@ -595,6 +662,18 @@ impl DataFrame {
         self.debug_check();
         Ok(())
     }
+    fn check_fold_positions(&self, row: usize, src: &DataFrame, src_row: Option<usize>, ops: &[(usize, usize, CombineOp)]) -> Result<()> {
+        if row >= self.height || src_row.is_some_and(|r| r >= src.height) {
+            return Err(VolasError::Shape("fold row position out of bounds".into()));
+        }
+        for (i, &(dst, from, _)) in ops.iter().enumerate() {
+            if dst >= self.width() || from >= src.width() || ops[..i].iter().any(|&(previous, _, _)| previous == dst) {
+                return Err(VolasError::Shape("fold columns must be in bounds with distinct destinations".into()));
+            }
+        }
+        Ok(())
+    }
+
 }
 
 /// A conversion error, naming the column it happened in.
@@ -642,25 +721,11 @@ fn py_str(s: &str) -> String {
     out
 }
 
-/// Whether datetime label `a` orders before `b` (only a datetime index is ordered by
-/// the append rule; a label of another kind never precedes).
-fn label_precedes(a: &Label, b: &Label) -> bool {
-    matches!((a, b), (Label::I64(x), Label::I64(y)) if x < y)
-}
-
-/// A label as written in a message.
-fn label_text(label: &Label) -> String {
-    match label {
-        Label::I64(v) => v.to_string(),
-        Label::Str(s) => format!("{s:?}"),
-    }
-}
-
 /// Whether folding `src` into `dst` cannot fail, so its check is skipped (the live
 /// float bar): a float column of the source's own dtype takes every aggregation.
 #[inline]
-fn cannot_fail(dst: &Column, src: &Column) -> bool {
-    dst.dtype().is_float() && std::mem::discriminant(dst) == std::mem::discriminant(src)
+pub(super) fn cannot_fail(dst: &Column, src: &Column) -> bool {
+    dst.dtype().is_float() && dst.dtype() == src.dtype()
 }
 
 #[cfg(test)]
