@@ -53,7 +53,8 @@ def test_directive_matches_reference(ohlcv, directive, fn, tol):
     try:
         got = np.asarray(df[directive].to_numpy(), dtype=float)
     except DirectiveValueError as e:
-        if 'unknown command' in str(e):
+        # an indicator that has not landed: an explicit command form or a bare name
+        if 'unknown command' in str(e) or 'neither a column nor a built-in command' in str(e):
             pytest.skip(f'{directive}: not yet implemented (oracle pinned; activates on landing)')
         raise
     want = _reference(fn, ohlcv)

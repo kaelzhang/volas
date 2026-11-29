@@ -16,7 +16,6 @@ porting brief allows adjusting these); each is root-caused in
     the frame (``df.iloc/.loc/.iat/.at[...] = v``), not ``series.iloc[i] = v``.
   * ``iloc``/``loc`` assignment targets a single column; multi-column block
     assignment and frame-level arithmetic (``df + 1``) are not supported.
-  * ``loc`` label slices are forward-only (a negative/!=1 step is dropped).
   * a 0-column projection (``iloc[:, []]``) is not representable (a frame's
     height comes from its columns).
 """
@@ -342,6 +341,7 @@ def test_documented_differences():
     with pytest.raises(TypeError):
         df + 1
 
-    # (5) loc label slices are forward-only: a reverse step yields no rows
-    # (root cause: label_bounds drops the slice step).
-    assert len(df.loc[3:1:-1]) == 0
+    # (5) no longer a difference: a loc label slice honours its step as pandas does
+    # (a negative step walks from the far end, `start` being the upper bound).
+    assert list(df.loc[3:1:-1].index) == [3, 2, 1]
+    assert list(df.loc[1:3:-1].index) == []

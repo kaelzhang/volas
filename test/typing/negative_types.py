@@ -28,3 +28,7 @@ _directive_facts("ema:2", columns=iter(["close"]))  # type: ignore[call-overload
 _directive_facts("ema:2")["lookback"]  # type: ignore[typeddict-item]
 _directive_facts("ema:2", ["close"])["resume"]  # type: ignore[typeddict-item]
 _wrong_fact: str = _directive_facts("ema:2", ["close"])["shadows"]  # type: ignore[assignment]
+
+df["close"].sum(axis=1)  # type: ignore[arg-type]
+df["close"].std(out=np.empty(1))  # type: ignore[arg-type]
+df.tz_localize(8)  # type: ignore[arg-type]

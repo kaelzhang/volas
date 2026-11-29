@@ -27,7 +27,8 @@ def _frame():
     ("a >", volas.DirectiveSyntaxError, "unexpected end"),
     ("ma:0", volas.DirectiveValueError, ">= 1"),
     ("ma:-1", volas.DirectiveValueError, ">= 1"),
-    ("notacommand", volas.DirectiveValueError, "unknown command"),
+    ("notacommand", volas.DirectiveValueError, '"notacommand" is neither a column nor a built-in command'),
+    ("notacommand:5", volas.DirectiveValueError, "unknown command"),
 ])
 def test_malformed_directive_raises_typed(directive, exc, fragment):
     with pytest.raises(exc) as ei:

@@ -92,7 +92,7 @@ CLASSIFICATION: dict[str, dict[str, str]] = {
         "isna": "T5", "notna": "T5",
         "sort_values": "T6", "rank": "T6", "unique": "T6", "head": "T6", "tail": "T6",
         "iloc": "T7", "loc": "T7",
-        "to_numpy": "T8", "to_list": "T8", "astype": "T8",
+        "to_numpy": "T8", "to_list": "T8", "astype": "T8", "to_pandas": "T8",
         "to_arrow": "T8", "from_arrow": "T8",
         "__arrow_c_array__": "T8", "__arrow_c_schema__": "T8",
         "__dlpack__": "T8", "__dlpack_device__": "T8",
