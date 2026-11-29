@@ -13,7 +13,7 @@ use crate::*;
 /// A single DataFrame row (the result of `df.iloc[i]` / `df.loc[label]`): a
 /// faithful 1-row frame carrying its index label and every column's *typed*
 /// value (no lossy f64 coercion, no flag pair to remember the index kind).
-#[pyclass(name = "Row")]
+#[pyclass(name = "Row", module = "volas_rs")]
 pub struct PyRow {
     pub(crate) inner: DataFrame,
 }

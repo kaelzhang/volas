@@ -169,41 +169,16 @@ impl PyDataFrame {
     pub(crate) fn to_pandas<'py>(&self, py: Python<'py>, dtype_backend: &str) -> PyResult<Bound<'py, PyAny>> {
         let view = self.read()?;
         let df = view.as_ref();
-        // 'numpy' (default): int with NA exports as float64+NaN; bool with NA
-        // stays masked boolean+pd.NA. 'numpy_nullable': a faithful, lossless
-        // masked Int64 / boolean. Mirrors pandas' own `dtype_backend`.
-        let nullable = match dtype_backend {
-            "numpy" => false,
-            "numpy_nullable" => true,
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "dtype_backend must be 'numpy' or 'numpy_nullable', got {other:?}"
-                )))
-            }
-        };
+        let nullable = crate::pandas::nullable_backend(dtype_backend)?;
         let pd = py.import("pandas")?;
         let data = PyDict::new(py);
         for (name, col) in df.names().iter().zip(df.columns()) {
-            data.set_item(name, column_to_pandas(py, &pd, col, nullable)?)?;
+            data.set_item(name, crate::pandas::column_to_pandas(py, &pd, col, nullable)?)?;
         }
+        // the index in its own zone and under its name ([`index_to_pandas`])
         let kwargs = PyDict::new(py);
-        kwargs.set_item("index", index_values(py, df.index())?)?;
-        let pdf = pd.call_method("DataFrame", (data,), Some(&kwargs))?;
-        // A tz-aware frame exports a UTC-naive datetime64 index (index_values); restore the
-        // display zone so the pandas index is tz-aware — a faithful round-trip with from_pandas.
-        if let Some(tz) = crate::timezone::to_python(py, &df.index().tz())? {
-            let aware = pdf
-                .getattr("index")?
-                .call_method1("tz_localize", ("UTC",))?
-                .call_method1("tz_convert", (&tz,))?;
-            pdf.setattr("index", aware)?;
-        }
-        // Carry the index name onto the pandas index (pandas parity).
-        if let Some(name) = df.index().name() {
-            let renamed = pdf.getattr("index")?.call_method1("rename", (name,))?;
-            pdf.setattr("index", renamed)?;
-        }
-        Ok(pdf)
+        kwargs.set_item("index", crate::pandas::index_to_pandas(py, &pd, df.index())?)?;
+        pd.call_method("DataFrame", (data,), Some(&kwargs))
     }
 
     /// Write the frame as CSV (pandas-subset). With no `path`, returns the CSV
@@ -263,7 +238,7 @@ impl PyDataFrame {
         }
         match path {
             Some(p) => {
-                std::fs::write(&p, out).map_err(|e| PyValueError::new_err(e.to_string()))?;
+                std::fs::write(&p, out).map_err(|e| pyerr(VolasError::io(&e, &p)))?;
                 Ok(None)
             }
             None => Ok(Some(out)),
@@ -295,7 +270,7 @@ impl PyDataFrame {
     /// stays pandas-free at import.
     #[staticmethod]
     pub(crate) fn from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
-        crate::convert::frame_from_pandas(py, pdf)
+        crate::pandas::frame_from_pandas(py, pdf)
     }
 
     /// Build a DataFrame from any object exposing the Arrow stream protocol

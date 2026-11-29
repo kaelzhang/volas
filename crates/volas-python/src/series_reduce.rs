@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use volas_core::{
     stats, Column, Index, Series,
@@ -9,6 +10,36 @@ use volas_core::{
 
 #[allow(unused_imports)]
 use crate::*;
+
+/// The arguments NumPy's reduction functions pass when they delegate to the method
+/// of the same name (`np.sum(s)` calls `s.sum(axis=None, dtype=None, out=None)`), as
+/// a Series can honour them: it has one axis and reduces in its own dtype into a new
+/// scalar, so `axis` is `None` or `0` and `dtype` / `out` are `None`. Anything else
+/// raises — never an argument silently ignored.
+fn numpy_reduction(
+    name: &str,
+    axis: Option<&Bound<'_, PyAny>>,
+    dtype: Option<&Bound<'_, PyAny>>,
+    out: Option<&Bound<'_, PyAny>>,
+) -> PyResult<()> {
+    if let Some(axis) = axis {
+        let first = !crate::convert::is_bool_scalar(axis) && axis.extract::<i64>().is_ok_and(|a| a == 0);
+        if !first {
+            return Err(PyValueError::new_err(format!(
+                "No axis named {} for object type Series",
+                axis.repr()?
+            )));
+        }
+    }
+    for (given, what) in [(dtype, "dtype"), (out, "out")] {
+        if given.is_some() {
+            return Err(PyValueError::new_err(format!(
+                "the '{what}' parameter is not supported by Series.{name}()"
+            )));
+        }
+    }
+    Ok(())
+}
 
 #[pymethods]
 impl PySeries {
@@ -22,18 +53,24 @@ impl PySeries {
     // which the API contract (C4) forbids (V3).
 
     /// NaN-skipping mean (pandas `mean`) -> `np.float64`.
-    pub(crate) fn mean(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    #[pyo3(signature = (axis = None, dtype = None, out = None))]
+    pub(crate) fn mean(&self, py: Python<'_>, axis: Option<&Bound<'_, PyAny>>, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+        numpy_reduction("mean", axis, dtype, out)?;
         self.inner.data().require_numeric().map_err(pyerr)?;
         self.box_float(py, self.mean_f64()?)
     }
     /// Sum (pandas `sum`), dtype-preserving: float -> `np.float64`, int / bool ->
     /// `np.int64` (computed natively).
-    pub(crate) fn sum(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    #[pyo3(signature = (axis = None, dtype = None, out = None))]
+    pub(crate) fn sum(&self, py: Python<'_>, axis: Option<&Bound<'_, PyAny>>, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+        numpy_reduction("sum", axis, dtype, out)?;
         self.inner.data().require_numeric().map_err(pyerr)?;
         scalar_to_numpy(py, self.inner.data().sum().map_err(pyerr)?)
     }
     /// Product (pandas `prod`), dtype-preserving.
-    pub(crate) fn prod(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    #[pyo3(signature = (axis = None, dtype = None, out = None))]
+    pub(crate) fn prod(&self, py: Python<'_>, axis: Option<&Bound<'_, PyAny>>, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+        numpy_reduction("prod", axis, dtype, out)?;
         self.inner.data().require_numeric().map_err(pyerr)?;
         scalar_to_numpy(py, self.inner.data().prod().map_err(pyerr)?)
     }
@@ -41,22 +78,33 @@ impl PySeries {
     /// numeric/bool reduce to a numpy scalar (int -> `np.int64`, exact even past
     /// 2^53), str to a Python str, datetime to `np.datetime64` — not the f64
     /// funnel. See [`extreme_value`].
-    pub(crate) fn min(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    #[pyo3(signature = (axis = None, dtype = None, out = None))]
+    pub(crate) fn min(&self, py: Python<'_>, axis: Option<&Bound<'_, PyAny>>, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+        numpy_reduction("min", axis, dtype, out)?;
         extreme_value(py, self.inner.data(), false)
     }
     /// Maximum (pandas `max`), order-based and dtype-typed. See [`extreme_value`].
-    pub(crate) fn max(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    #[pyo3(signature = (axis = None, dtype = None, out = None))]
+    pub(crate) fn max(&self, py: Python<'_>, axis: Option<&Bound<'_, PyAny>>, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+        numpy_reduction("max", axis, dtype, out)?;
         extreme_value(py, self.inner.data(), true)
     }
-    /// Sample variance (`ddof=1`, pandas `var`) -> `np.float64`.
-    pub(crate) fn var(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    /// Variance (pandas `var`) -> `np.float64`: the squared deviations over
+    /// `n - ddof` — the sample variance by default (`ddof=1`), the population one for
+    /// `ddof=0` (what `np.var(s)` asks for).
+    #[pyo3(signature = (axis = None, dtype = None, out = None, ddof = 1))]
+    pub(crate) fn var(&self, py: Python<'_>, axis: Option<&Bound<'_, PyAny>>, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, ddof: usize) -> PyResult<Py<PyAny>> {
+        numpy_reduction("var", axis, dtype, out)?;
         self.inner.data().require_numeric().map_err(pyerr)?;
-        self.box_float(py, self.var_f64()?)
+        self.box_float(py, self.var_ddof_f64(ddof)?)
     }
-    /// Sample standard deviation (`ddof=1`, pandas `std`) -> `np.float64`.
-    pub(crate) fn std(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    /// Standard deviation (pandas `std`) -> `np.float64`: the square root of
+    /// [`var`](Self::var), with the same `ddof` (`np.std(s)` asks for `ddof=0`).
+    #[pyo3(signature = (axis = None, dtype = None, out = None, ddof = 1))]
+    pub(crate) fn std(&self, py: Python<'_>, axis: Option<&Bound<'_, PyAny>>, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, ddof: usize) -> PyResult<Py<PyAny>> {
+        numpy_reduction("std", axis, dtype, out)?;
         self.inner.data().require_numeric().map_err(pyerr)?;
-        self.box_float(py, self.var_f64()?.sqrt())
+        self.box_float(py, self.var_ddof_f64(ddof)?.sqrt())
     }
     /// Median (pandas `median`) -> `np.float64`.
     pub(crate) fn median(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -139,7 +187,9 @@ impl PySeries {
     /// True if any element is truthy (NaN skipped) — pandas `any` -> `np.bool_`.
     /// A bool/numeric truthiness reduction, so str/datetime raise rather than
     /// funnel to a silent (and dtype-dependent) answer (C4).
-    pub(crate) fn any(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    #[pyo3(signature = (axis = None, out = None))]
+    pub(crate) fn any(&self, py: Python<'_>, axis: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+        numpy_reduction("any", axis, None, out)?;
         self.inner.data().require_numeric().map_err(pyerr)?;
         // skipna: only a *present* true counts (the core truth owner, #27)
         let c = self.inner.data();
@@ -148,7 +198,9 @@ impl PySeries {
 
     /// True if every non-missing element is truthy (empty / all-NA -> True) — pandas
     /// `all` -> `np.bool_`, default `skipna=True`. Bool/numeric only (see `any`).
-    pub(crate) fn all(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    #[pyo3(signature = (axis = None, out = None))]
+    pub(crate) fn all(&self, py: Python<'_>, axis: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+        numpy_reduction("all", axis, None, out)?;
         self.inner.data().require_numeric().map_err(pyerr)?;
         // skipna: a NA is ignored (vacuously satisfies), only a present false fails.
         let c = self.inner.data();

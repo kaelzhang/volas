@@ -23,15 +23,18 @@ use crate::{norm_idx, pyerr, PyDataFrame};
 ///         columns, from their text tokens (an all-missing column is all NaT).
 ///     index_col (str | int, optional): a column name or integer position to
 ///         move into the row index; applied after ``parse_dates``, so naming a
-///         parsed date column yields a DatetimeIndex.
-///     na_values (str | list[str], optional): extra missing-value tokens.
+///         parsed date column yields a DatetimeIndex. ``False`` (like ``None``)
+///         keeps every column as data; ``True`` raises ``ValueError``.
+///     na_values (str | list[str], optional): extra missing-value tokens. A token
+///         matches a cell exactly as written: surrounding whitespace is data, so a
+///         ``" "`` cell is the string ``" "`` unless ``" "`` is listed here.
 ///     keep_default_na (bool): also treat the default tokens as missing
 ///         (default True).
-///     tz (str, optional): timezone for the ``index_col`` datetime — a *naive*
+///     tz (str | tzinfo, optional): timezone for the ``index_col`` datetime — a *naive*
 ///         date string is interpreted in ``tz`` (stored UTC, the index tagged
 ///         with ``tz``, ``'UTC'`` included);
-///         accepts a fixed offset (``'+08:00'``) or IANA name
-///         (``'America/New_York'``). The column may also be listed in
+///         accepts a fixed offset (``'+08:00'``), an IANA name
+///         (``'America/New_York'``), a ``zoneinfo.ZoneInfo`` or any ``tzinfo``. The column may also be listed in
 ///         ``parse_dates``.
 ///     date_unit (str, optional): read ``index_col`` as an epoch number in this
 ///         unit, exactly from its text (``'s'`` / ``'ms'`` / ``'us'`` / ``'ns'``,
@@ -61,7 +64,6 @@ use crate::{norm_idx, pyerr, PyDataFrame};
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn read_csv(
-    py: Python<'_>,
     path: std::path::PathBuf,
     sep: Option<String>,
     delimiter: Option<String>,
@@ -70,7 +72,7 @@ pub fn read_csv(
     index_col: Option<Bound<'_, PyAny>>,
     na_values: Option<Bound<'_, PyAny>>,
     keep_default_na: bool,
-    tz: Option<String>,
+    tz: Option<Bound<'_, PyAny>>,
     date_unit: Option<String>,
 ) -> PyResult<PyDataFrame> {
     // Resolve the delimiter (a single byte).
@@ -111,6 +113,17 @@ pub fn read_csv(
     let table = volas_io::read_csv_table(&path, &opts).map_err(pyerr)?;
 
     // index_col: a column name or position (resolved against the header).
+    // A bool is not a position (Python's `bool` is an `int`): `False` asks for no
+    // index column, as in pandas, and `True` names nothing.
+    let index_col = match index_col {
+        Some(ic) if ic.is_instance_of::<pyo3::types::PyBool>() => {
+            if ic.is_truthy()? {
+                return Err(PyValueError::new_err("The value of index_col couldn't be 'True'"));
+            }
+            None
+        }
+        other => other,
+    };
     let index_name = match index_col {
         None => None,
         Some(ic) => Some(if let Ok(s) = ic.extract::<String>() {
@@ -123,7 +136,7 @@ pub fn read_csv(
             ));
         }),
     };
-    let tzv = tz.as_deref().map(|name| crate::timezone::parse(py, name)).transpose()?;
+    let tzv = tz.as_ref().map(crate::scalar::tz_from_py).transpose()?;
     if index_name.is_none() && (tzv.is_some() || date_unit.is_some()) {
         return Err(PyValueError::new_err(
             "tz / date_unit require index_col (the column to use as the datetime index)",

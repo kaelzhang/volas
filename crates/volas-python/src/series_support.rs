@@ -38,6 +38,8 @@ pub(crate) fn series_rhs_col(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<C
     if let Ok(o) = other.extract::<PyRef<PySeries>>() {
         require_aligned(s.index(), o.inner.index())?;
         Ok(o.inner.data().clone())
+    } else if let Some(values) = array_operand(s, other)? {
+        Ok(values)
     } else if other.is_none()
         || other.is(crate::scalar::na(other.py()).bind(other.py()))
         || other.get_type().name().map(|n| n == "NAType").unwrap_or(false)
@@ -57,6 +59,25 @@ pub(crate) fn series_rhs_col(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<C
             "unsupported operand for a Series operation",
         ))
     }
+}
+
+/// An array operand of a Series binary operator (arithmetic, comparison, logic) — a
+/// 1-D NumPy array, a list or a tuple — as a column: it has no labels, so it pairs
+/// with the series by position and must have its length (a `ValueError` otherwise).
+/// `None` for any other operand (a scalar, a 0-d array).
+pub(crate) fn array_operand(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
+    if !crate::frame_index::is_array(other) {
+        return Ok(None);
+    }
+    let values = pyany_to_column(other)?;
+    if values.len() != s.len() {
+        return Err(PyValueError::new_err(format!(
+            "operands have different lengths: a Series of {} and an array of {}",
+            s.len(),
+            values.len()
+        )));
+    }
+    Ok(Some(values))
 }
 
 /// Guard a positional binary op between two labelled operands — the single
@@ -164,6 +185,9 @@ pub(crate) fn compare_rhs_col(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<
     if let Ok(o) = other.extract::<PyRef<PySeries>>() {
         require_aligned(s.index(), o.inner.index())?;
         return Ok(o.inner.data().clone());
+    }
+    if let Some(values) = array_operand(s, other)? {
+        return Ok(values);
     }
     cmp_scalar_col(other, s.data().dtype(), s.len())
 }
@@ -328,12 +352,13 @@ pub(crate) fn scalar_fill_col(
             Ok((Column::str(vec![v; n]), DType::Utf8))
         }
         DType::Datetime => {
-            // a bare number is not a datetime — require a volas.Timestamp or a
-            // datetime string (parse_ts handles both); reject the rest so a number
-            // cannot silently become an epoch-ns instant.
-            if o.extract::<PyRef<PyTimestamp>>().is_err() && o.extract::<String>().is_err() {
+            // a bare number is not a datetime — require an instant (a volas.Timestamp,
+            // a datetime / date, an np.datetime64) or a datetime string (parse_ts
+            // reads them all); reject the rest so a number cannot silently become an
+            // epoch-ns instant.
+            if !crate::coerce::is_datetime_like(o) && o.extract::<String>().is_err() {
                 return Err(PyTypeError::new_err(
-                    "fill for a datetime column must be a Timestamp or datetime string, not a number",
+                    "fill for a datetime column must be a Timestamp, a datetime or a datetime string, not a number",
                 ));
             }
             let ts = parse_ts(o)?;
@@ -392,6 +417,8 @@ pub(crate) fn series_logical(s: &Series, other: &Bound<'_, PyAny>, op: BoolOp) -
     let rhs: Column = if let Ok(o) = other.extract::<PyRef<PySeries>>() {
         require_aligned(s.index(), o.inner.index())?;
         o.inner.data().clone()
+    } else if let Some(values) = array_operand(s, other)? {
+        values
     } else if is_na_like_py(other) {
         // a missing scalar (None / NaN / volas.NA / pd.NA) is an unknown truth
         // value: Kleene NA, never a present `NaN != 0 == True` (contract #27)

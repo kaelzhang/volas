@@ -122,7 +122,9 @@ impl PySeries {
             ColumnView::I32(v, _) => Index::new(None, volas_core::IndexKind::Int64(v.iter().map(|&x| x as i64).collect())).map_err(pyerr)?,
             ColumnView::Bool(v, _) => Index::new(None, volas_core::IndexKind::Int64(v.iter().map(|&b| b as i64).collect())).map_err(pyerr)?,
             ColumnView::Str(v, _) => Index::new(None, volas_core::IndexKind::Str(v.to_vec())).map_err(pyerr)?,
-            ColumnView::Datetime(v) => Index::new(None, volas_core::IndexKind::Datetime(v.to_vec(), self.inner.index().tz())).map_err(pyerr)?,
+            // the labels are the column's values: instants in the zone of a datetime
+            // column, never the zone of this series' own row index
+            ColumnView::Datetime(v) => Index::new(None, volas_core::IndexKind::Datetime(v.to_vec(), volas_core::Tz::DATETIME_COLUMN)).map_err(pyerr)?,
             _ => {
                 return Err(PyTypeError::new_err(
                     "value_counts needs discrete labels; volas has no float index — \
@@ -156,7 +158,9 @@ impl PySeries {
             .map(|(k, _)| sample[k])
             .collect();
         positions.sort_unstable();
-        let data = self.inner.data().take(&positions);
+        // ascending by value (the tied values are distinct, so the order is total)
+        let tied = self.inner.data().take(&positions);
+        let data = tied.take(&tied.argsort(true));
         let h = positions.len();
         Ok(PySeries { inner: Series::new(self.inner.name().map(str::to_owned), data, Arc::new(Index::new(None, volas_core::IndexKind::Range { start: 0, len: h }).map_err(pyerr)?)).map_err(pyerr)? })
     }

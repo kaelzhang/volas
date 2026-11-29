@@ -87,6 +87,17 @@ fn replays_from(m: &ComputedMeta) -> Option<usize> {
 }
 
 impl Lead {
+    /// A lead of `rows` rows over a frame's schema (`name_to_idx`): `columns` holds, per
+    /// column of the frame, its `rows` rows before row 0 (`None` where none is held).
+    pub(super) fn holding(name_to_idx: Arc<FxHashMap<String, usize>>, columns: Vec<Option<Column>>, rows: usize) -> Lead {
+        Lead { name_to_idx, columns, height: rows, from: 0, to: rows }
+    }
+
+    /// The rows the lead keeps of column `name`, if it holds the column.
+    pub(super) fn rows_of(&self, name: &str) -> Option<Column> {
+        self.column(name).map(|column| column.slice(self.from, self.to))
+    }
+
     /// How many rows the lead keeps.
     pub(super) fn len(&self) -> usize {
         self.to - self.from

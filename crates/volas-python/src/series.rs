@@ -31,7 +31,7 @@ use crate::*;
 ///     (close - df['open'])    # element-wise difference
 ///     close.shift(1)          # lag by one bar
 ///     close.iloc[-1]          # last value
-#[pyclass(name = "Series")]
+#[pyclass(name = "Series", module = "volas_rs")]
 pub struct PySeries {
     pub(crate) inner: Series,
 }
@@ -84,7 +84,11 @@ impl PySeries {
         })
     }
     pub(crate) fn var_f64(&self) -> PyResult<f64> {
-        Ok(stats::var(&self.f64_domain("var")?))
+        self.var_ddof_f64(1)
+    }
+    /// The variance over `n - ddof` (`ddof = 1`: the sample variance).
+    pub(crate) fn var_ddof_f64(&self, ddof: usize) -> PyResult<f64> {
+        Ok(stats::var_ddof(&self.f64_domain("var")?, ddof))
     }
     pub(crate) fn median_f64(&self) -> PyResult<f64> {
         let mut v = non_nan(self.inner.data(), "median")?;
@@ -194,7 +198,7 @@ impl PySeries {
 }
 
 /// `series.iloc[...]` positional indexer.
-#[pyclass]
+#[pyclass(module = "volas_rs")]
 pub struct SeriesILoc {
     pub(crate) inner: Series,
 }
@@ -202,7 +206,7 @@ pub struct SeriesILoc {
 #[pymethods]
 impl SeriesILoc {
     pub(crate) fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        if let Ok(i) = key.extract::<isize>() {
+        if let Some(i) = position_key(key)? {
             let i = norm_idx(i, self.inner.len())?;
             return np_scalar_to_py(py, self.inner.data(), i);
         }

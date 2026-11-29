@@ -2,6 +2,7 @@
 
 
 use volas_core::ColumnView;
+#[cfg(test)]
 use crate::bind::bind_command_node;
 use crate::operands::Operands;
 use crate::spec::History;
@@ -37,8 +38,8 @@ pub(crate) fn execute_node(df: &DataFrame, node: &BoundNode) -> Result<Column> {
                 Ok(df.column(name)?.clone())
             } else {
                 // not bound against a frame (`crate::bind::bind_frame`): a bare name that
-                // is no column is the command it names
-                dispatch(df, &bind_command_node(name, None, &[], &[])?)
+                // is no column is the command it names — or names nothing
+                dispatch(df, &crate::bind::bind_unowned(name)?)
             }
         }
         Node::Command(cmd) => dispatch(df, cmd),

@@ -34,6 +34,34 @@ pub enum VolasError {
     /// annotated with line / column), as opposed to a [`Value`](Self::Value) error
     /// for a well-formed directive with an invalid command / argument.
     Parse(String),
+
+    /// The operating system refused a file operation ([`IoFailure`]). Boxed: file
+    /// access is the rare, cold failure, and every other error — and every `Result`
+    /// on a hot path — keeps the size of one message.
+    Io(Box<IoFailure>),
+}
+
+/// A file operation the operating system refused.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IoFailure {
+    /// The OS error number (`errno`), if the failure carried one.
+    pub errno: Option<i32>,
+    /// The OS's description of the failure.
+    pub message: String,
+    /// The path the operation named.
+    pub path: String,
+}
+
+impl VolasError {
+    /// The failure `error` of a file operation on `path`.
+    pub fn io(error: &std::io::Error, path: &std::path::Path) -> VolasError {
+        // the OS text without Rust's " (os error N)" suffix: the number is carried apart
+        let message = match error.raw_os_error() {
+            Some(code) => error.to_string().trim_end_matches(&format!(" (os error {code})")).to_string(),
+            None => error.to_string(),
+        };
+        VolasError::Io(Box::new(IoFailure { errno: error.raw_os_error(), message, path: path.display().to_string() }))
+    }
 }
 
 /// Convenience result alias used throughout the core.
@@ -50,6 +78,7 @@ impl fmt::Display for VolasError {
             Self::Value(message) => write!(f, "value error: {message}"),
             Self::Overflow(message) => write!(f, "overflow: {message}"),
             Self::Parse(message) => write!(f, "parse error: {message}"),
+            Self::Io(failure) => write!(f, "io error: {}: {:?}", failure.message, failure.path),
         }
     }
 }
@@ -74,10 +103,25 @@ mod tests {
             (VolasError::Value("detail".into()), "value error: detail"),
             (VolasError::Overflow("detail".into()), "overflow: detail"),
             (VolasError::Parse("detail".into()), "parse error: detail"),
+            // an I/O failure keeps the OS text, its error number apart
+            (
+                VolasError::io(&std::io::Error::from_raw_os_error(2), std::path::Path::new("a.csv")),
+                "io error: No such file or directory: \"a.csv\"",
+            ),
+            (
+                VolasError::io(&std::io::Error::other("closed"), std::path::Path::new("a.csv")),
+                "io error: closed: \"a.csv\"",
+            ),
         ] {
             assert_eq!(error.to_string(), text);
             let error: &dyn std::error::Error = &error;
             assert!(error.source().is_none());
         }
+    }
+
+    #[test]
+    fn an_error_is_no_larger_than_one_message() {
+        // every `Result` on a hot path carries this type: the rare I/O failure is boxed
+        assert!(std::mem::size_of::<VolasError>() <= std::mem::size_of::<String>() + std::mem::size_of::<usize>());
     }
 }

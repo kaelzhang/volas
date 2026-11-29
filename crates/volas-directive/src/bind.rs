@@ -153,6 +153,18 @@ pub(crate) fn bind_bare(name: &str) -> Result<Command<Bound>> {
     Ok(cmd)
 }
 
+/// The command a bare `name` that is no column of the frame runs as. A name that is
+/// no built-in command either names nothing: the error says so in the spelling the
+/// user wrote (a column name is case-sensitive, so `Close` is not `close`).
+pub(crate) fn bind_unowned(name: &str) -> Result<Command<Bound>> {
+    if !is_command(&normalize(name)) {
+        return Err(VolasError::Value(format!(
+            "\"{name}\" is neither a column nor a built-in command"
+        )));
+    }
+    bind_command_node(name, None, &[], &[])
+}
+
 /// Whether `name` written bare (no colon, no arguments) is a built-in command it can
 /// run as: every argument has a default and every input a default column (`repeat`,
 /// whose input is a required `@` operand, cannot run bare).

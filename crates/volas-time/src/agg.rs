@@ -32,6 +32,17 @@ impl Agg {
         })
     }
 
+    /// The aggregator's name, as [`from_name`](Self::from_name) reads it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Agg::First => "first",
+            Agg::Max => "max",
+            Agg::Min => "min",
+            Agg::Last => "last",
+            Agg::Sum => "sum",
+        }
+    }
+
     /// The in-place single-cell combine op equivalent to this aggregator — the
     /// incremental dual of [`Self::reduce`], used by the live tf-fold to update the
     /// forming bar without re-reducing the whole period.
@@ -81,6 +92,20 @@ impl AggSpec {
             default: Agg::Last,
             by_name,
         }
+    }
+
+    /// The spec with this default aggregator and these per-column ones — the inverse
+    /// of [`assignments`](Self::assignments).
+    pub fn from_assignments(default: Agg, by_name: impl IntoIterator<Item = (String, Agg)>) -> Self {
+        AggSpec { default, by_name: by_name.into_iter().collect() }
+    }
+
+    /// The default aggregator and every per-column one, by column name in order: the
+    /// spec as plain data.
+    pub fn assignments(&self) -> (Agg, Vec<(String, Agg)>) {
+        let mut by_name: Vec<(String, Agg)> = self.by_name.iter().map(|(name, agg)| (name.clone(), *agg)).collect();
+        by_name.sort_by(|a, b| a.0.cmp(&b.0));
+        (self.default, by_name)
     }
 
     /// Override (or add) a column's aggregator.

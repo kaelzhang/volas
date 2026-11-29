@@ -194,6 +194,13 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     if let Ok(a) = v.extract::<PyReadonlyArray1<bool>>() {
         return Ok(Column::bool(numpy_values(&a).into_owned()));
     }
+    // A bytes object is one binary value, not a sequence of integer cells (iterating
+    // it yields its byte values): volas has no binary dtype.
+    if v.is_instance_of::<pyo3::types::PyBytes>() || v.is_instance_of::<pyo3::types::PyByteArray>() {
+        return Err(PyTypeError::new_err(
+            "bytes have no volas dtype; decode them to str, or pass a list of integers",
+        ));
+    }
     // A Python list infers its dtype like pandas/NumPy: all-bool -> bool, all-int
     // -> int64, else float64 (empty -> float64). Bool / int are tried before float
     // because a strict bool/int extraction won't match a float list.
@@ -285,6 +292,7 @@ fn exact_array_kind(v: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
         "c" => Err(PyTypeError::new_err(
             "complex values have no volas dtype; take .real / .imag / abs() explicitly",
         )),
+        "m" => Err(no_timedelta_dtype()),
         "O" => pyany_to_column(&v.call_method0("tolist")?).map(Some),
         "u" if size < 8 => pyany_to_column(&v.call_method1("astype", ("int64",))?).map(Some),
         "u" => {
@@ -297,6 +305,17 @@ fn exact_array_kind(v: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
         }
         _ => Ok(None),
     }
+}
+
+/// The error for a duration (`np.timedelta64`, `datetime.timedelta`) given as a
+/// column value: volas has no timedelta dtype, and a duration is never read as a
+/// bare number of its unit.
+pub(crate) fn no_timedelta_dtype() -> PyErr {
+    PyTypeError::new_err(
+        "timedelta values have no volas dtype; convert them explicitly, e.g. \
+         arr / np.timedelta64(1, 's') for float seconds or arr.astype('int64') for \
+         integer counts of the array's unit",
+    )
 }
 
 /// The error for an integer past int64 (volas has no uint64 / big-int dtype).
@@ -324,7 +343,8 @@ fn list_special_cases(list: &Bound<'_, PyList>) -> PyResult<Option<Column>> {
     let mut any_present = false;
     let (mut ints, mut any_float) = (Vec::new(), false);
     for item in list.iter() {
-        if item.get_type().name()? == "Decimal" {
+        let kind = item.get_type().name()?;
+        if kind == "Decimal" {
             return Err(PyTypeError::new_err(
                 "Decimal has no exact volas dtype (no object dtype); convert explicitly \
                  (e.g. float(x) for a float64 column) if lossy float is acceptable",
@@ -334,6 +354,11 @@ fn list_special_cases(list: &Bound<'_, PyList>) -> PyResult<Option<Column>> {
             return Err(PyTypeError::new_err(
                 "complex values have no volas dtype; take .real / .imag / abs() explicitly",
             ));
+        }
+        // a duration: `np.timedelta64`, `datetime.timedelta` or a subclass of it
+        // (`pd.Timedelta`) — read off the type name already in hand, then the type
+        if kind.to_str().is_ok_and(|kind| kind.starts_with("timedelta")) || item.is_instance_of::<pyo3::types::PyDelta>() {
+            return Err(no_timedelta_dtype());
         }
         // An integer element (a Python int or a NumPy integer) that does not fit
         // i64 has no exact volas representation (no uint64) -> error per item, so
@@ -392,7 +417,7 @@ fn type_name_starts(item: &Bound<'_, PyAny>, prefixes: &[&str]) -> bool {
 
 /// Whether a scalar is datetime-like: python datetime/date (and subclasses, e.g.
 /// pd.Timestamp), volas.Timestamp, or a numpy datetime64 scalar.
-fn is_datetime_like(item: &Bound<'_, PyAny>) -> bool {
+pub(crate) fn is_datetime_like(item: &Bound<'_, PyAny>) -> bool {
     if item.is_instance_of::<pyo3::types::PyDate>()
         || item.is_instance_of::<pyo3::types::PyDateTime>()
         || item.extract::<PyRef<crate::scalar::PyTimestamp>>().is_ok()

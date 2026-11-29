@@ -424,7 +424,8 @@ impl DataFrame {
     }
 
     /// Add a new column or replace an existing one (must match `height`, unless
-    /// the frame currently has no columns). Replacing a column invalidates the
+    /// the frame has neither columns nor rows: a column-less frame that has rows
+    /// keeps them and their labels). Replacing a column invalidates the
     /// directive cache (see `invalidate_computed_on_write`); adding one leaves it.
     pub fn set_column(&mut self, name: &str, col: Column) -> Result<()> {
         self.install_column(name, col, false)
@@ -439,7 +440,7 @@ impl DataFrame {
 
     fn install_column(&mut self, name: &str, col: Column, computed: bool) -> Result<()> {
         admit_layout(name, &col)?;
-        if self.columns.is_empty() {
+        if self.columns.is_empty() && self.height == 0 {
             self.height = col.len();
             if self.index.len() != self.height {
                 self.index = Arc::new(Index::new(None, crate::IndexKind::Range { start: 0, len: self.height })?);
@@ -569,6 +570,8 @@ pub use state_words::StateWords;
 pub use state_words::StateWordArena;
 mod history;
 pub use history::{Anchors, Checkpoint, CheckpointRef, History, ANCHOR_SPACING};
+mod snapshot;
+pub use snapshot::{ComputedContinuation, Continuation};
 #[doc(hidden)]
 pub use history::ANCHOR_CHUNK_POINTS;
 

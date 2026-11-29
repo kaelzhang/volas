@@ -199,7 +199,7 @@ impl<'a> Meta<'a> {
 ///         trailing window of at most the margin's rows, else it raises. A list entry must
 ///         be a valid directive: a raw column (``'close'``) has lookback zero and stays
 ///         data; an unknown name (``'ma50'``) and an empty list are rejected.
-#[pyclass(name = "DataFrame")]
+#[pyclass(name = "DataFrame", module = "volas_rs")]
 pub struct PyDataFrame {
     pub(crate) inner: DataFrame,
     /// Cumulation state when this is a tf-aware frame; `None` for a plain frame.

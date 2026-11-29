@@ -89,6 +89,21 @@ impl PySeries {
         col_to_series(&self.inner, self.inner.data().not())
     }
 
+    /// `-s`: element-wise negation, dtype-preserving ([`Column::neg`]).
+    pub(crate) fn __neg__(&self) -> PyResult<PySeries> {
+        col_to_series(&self.inner, self.inner.data().neg().map_err(pyerr)?)
+    }
+
+    /// NumPy defers a binary operator whose LEFT operand is an array or a NumPy
+    /// scalar to this class (`arr + s`, `np.float64(2) * s`, `arr > s`), so the
+    /// reflected form returns a Series like the direct one — instead of NumPy
+    /// converting the Series to an array first. Ufuncs called by name
+    /// (`np.sqrt(s)`, `np.isnan(s)`) still take the values through `__array__`.
+    #[classattr]
+    fn __array_priority__() -> f64 {
+        1000.0
+    }
+
     /// `series[key]`: an integer position, a datetime label, or a slice.
     pub(crate) fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         // boolean mask -> the True rows, as a new Series (pandas `s[bool_mask]`)
@@ -96,7 +111,7 @@ impl PySeries {
             let sub = self.inner.filter_mask(&mask.values()).map_err(pyerr)?;
             return Ok(Py::new(py, PySeries { inner: sub })?.into_any());
         }
-        if let Ok(i) = key.extract::<isize>() {
+        if let Some(i) = position_key(key)? {
             let i = norm_idx(i, self.inner.len())?;
             return np_scalar_to_py(py, self.inner.data(), i);
         }
@@ -118,9 +133,18 @@ impl PySeries {
     /// the value fits (an integral number stays in an int series), `NaN` upcasts
     /// an int series to float, and a lossy write (e.g. `2.5` into an int series)
     /// raises `TypeError`.
-    pub(crate) fn __setitem__(&mut self, key: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        let n = self.inner.len();
-        let positions: Vec<usize> = if let Some(mask) = bool_mask_key(key, || Ok(std::borrow::Cow::Borrowed(self.inner.index())))? {
+    pub(crate) fn __setitem__(slf: &Bound<'_, Self>, key: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        // `s[s] = v`: the mask is this series, which the write below borrows
+        // exclusively — so its values are read first, through a copy sharing them.
+        let own = match slf.is(key) {
+            true => Some(Py::new(slf.py(), slf.borrow().copy()?)?),
+            false => None,
+        };
+        let key = own.as_ref().map_or(key, |mask| mask.bind(slf.py()).as_any());
+        let mut this = slf.borrow_mut();
+        let this = &mut *this;
+        let n = this.inner.len();
+        let positions: Vec<usize> = if let Some(mask) = bool_mask_key(key, || Ok(std::borrow::Cow::Borrowed(this.inner.index())))? {
             let mask = mask.values();
             if mask.len() != n {
                 return Err(PyValueError::new_err(format!(
@@ -132,7 +156,7 @@ impl PySeries {
                 .enumerate()
                 .filter_map(|(i, &m)| m.then_some(i))
                 .collect()
-        } else if let Ok(i) = key.extract::<isize>() {
+        } else if let Some(i) = position_key(key)? {
             vec![norm_idx(i, n)?]
         } else {
             return Err(PyTypeError::new_err(
@@ -146,7 +170,7 @@ impl PySeries {
         if positions.is_empty() {
             return Ok(());
         }
-        let values = scalar_to_column(value, self.inner.dtype())?;
-        self.inner.scatter(&positions, &values).map_err(pyerr)
+        let values = scalar_to_column(value, this.inner.dtype())?;
+        this.inner.scatter(&positions, &values).map_err(pyerr)
     }
 }

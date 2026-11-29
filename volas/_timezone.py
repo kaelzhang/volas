@@ -36,7 +36,7 @@ def _resolve(key: str) -> tuple[bytes, str, str | None]:
         path = os.path.join(directory, key)
         if os.path.isfile(path):
             with open(path, "rb") as stream:
-                return stream.read(), directory, _version(directory)
+                return _zone_data(key, stream.read()), directory, _version(directory)
     try:
         package = "tzdata.zoneinfo"
         components = key.split("/")
@@ -44,9 +44,20 @@ def _resolve(key: str) -> tuple[bytes, str, str | None]:
             package += "." + ".".join(components[:-1])
         data = resources.files(package).joinpath(components[-1]).read_bytes()
         import tzdata
-        return data, "tzdata", getattr(tzdata, "IANA_VERSION", None)
-    except (ImportError, FileNotFoundError, UnicodeEncodeError):
+    # A key naming no readable resource — absent, a directory of zones
+    # ("America"), a file used as a directory — names no zone: never an OSError
+    # carrying this machine's paths.
+    except (ImportError, OSError, UnicodeEncodeError):
         raise ValueError(f"unknown timezone {key!r}") from None
+    return _zone_data(key, data), "tzdata", getattr(tzdata, "IANA_VERSION", None)
+
+
+def _zone_data(key: str, data: bytes) -> bytes:
+    """The bytes of a zone file: any other file under a search root is no zone."""
+    # `tzdata.zi`, `zone.tab`, a package's `__init__.py`, … sit beside the zones.
+    if not data.startswith(b"TZif"):
+        raise ValueError(f"unknown timezone {key!r}")
+    return data
 
 
 def _pin(key: str) -> zoneinfo.ZoneInfo:

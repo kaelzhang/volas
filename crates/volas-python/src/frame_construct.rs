@@ -119,7 +119,14 @@ impl PyDataFrame {
             Some(ix) => {
                 let col = pyany_to_column(ix)?;
                 let tz = crate::convert::labels_zone(ix)?.unwrap_or(Tz::Naive);
-                df.with_labels(&col, tz, None).map_err(pyerr)?
+                if df.width() == 0 && df.height() == 0 {
+                    // a frame of no columns is as tall as its index (pandas
+                    // `DataFrame({}, index=[...])`): the labels are its rows
+                    let index = volas_core::Index::from_column_tz(&col, tz).map_err(pyerr)?;
+                    DataFrame::new(Vec::new(), Vec::new(), Some(index)).map_err(pyerr)?
+                } else {
+                    df.with_labels(&col, tz, None).map_err(pyerr)?
+                }
             }
         };
         // `dtype=` casts every column to a single dtype (pandas `DataFrame(data,
@@ -187,8 +194,8 @@ impl PyDataFrame {
     /// Reinterpret the index wall-clock as `tz` (pandas `tz_localize`): the
     /// displayed wall-clock is unchanged, each instant is recomputed. Use when
     /// data was ingested without a tz. Returns a new frame.
-    pub(crate) fn tz_localize(&self, py: Python<'_>, tz: &str) -> PyResult<PyDataFrame> {
-        let tzv = crate::timezone::parse(py, tz)?;
+    pub(crate) fn tz_localize(&self, tz: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
+        let tzv = tz_from_py(tz)?;
         let inner = self.read()?.tz_localize(tzv.clone()).map_err(pyerr)?;
         self.derive_rezoned(inner, |bars| bars.tz_localize(tzv.clone()))
     }
@@ -205,8 +212,8 @@ impl PyDataFrame {
         ))
     }
 
-    pub(crate) fn tz_convert(&self, py: Python<'_>, tz: &str) -> PyResult<PyDataFrame> {
-        let tzv = crate::timezone::parse(py, tz)?;
+    pub(crate) fn tz_convert(&self, tz: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
+        let tzv = tz_from_py(tz)?;
         let inner = self.read()?.tz_convert(tzv.clone()).map_err(pyerr)?;
         self.derive_rezoned(inner, |bars| bars.tz_convert(tzv.clone()))
     }

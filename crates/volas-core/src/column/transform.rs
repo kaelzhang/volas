@@ -87,6 +87,29 @@ impl Column {
         }
     }
 
+    /// Element-wise negation (unary `-`), dtype-preserving: a float flips its sign
+    /// (`0.0` gives `-0.0`; a missing value stays missing), and `-i64::MIN` has no
+    /// int64 result, so it is an overflow error (contract #25). A bool, str or
+    /// datetime column has no negation (pandas raises for all three).
+    pub fn neg(&self) -> Result<Column> {
+        match self {
+            Column { data: ColumnData::F64(v) } => Ok(Column::f64(v.iter().map(|&x| -x).collect())),
+            Column { data: ColumnData::F32(v) } => Ok(Column::f32(v.iter().map(|&x| -x).collect())),
+            Column { data: ColumnData::I64(v, val) } => Ok(Column::i64_masked(
+                map_present(v, val, i64::checked_neg, "neg")?,
+                val.clone(),
+            )),
+            Column { data: ColumnData::I32(v, val) } => Ok(Column::i32_masked(
+                map_present(v, val, i32::checked_neg, "neg")?,
+                val.clone(),
+            )),
+            other => Err(VolasError::DType(format!(
+                "cannot negate a {} column",
+                other.dtype()
+            ))),
+        }
+    }
+
     /// Round to `decimals` places (pandas `round`), dtype-preserving: for floats the
     /// correctly rounded decimal ([`decimal::round`]: half-to-even on the exact value,
     /// Python's `round`), and for ints an identity at `decimals >= 0` or a banker's round
@@ -121,7 +144,12 @@ impl Column {
     /// Clamp to `[lower, upper]` (either bound optional), pandas `clip`. Stays in
     /// the column dtype when every present bound fits it losslessly; otherwise (an
     /// int column with a non-integral bound) promotes to float, matching pandas.
+    ///
+    /// A `NaN` bound is no bound (pandas). A float32 column keeps its dtype only while
+    /// every bound lies in the float32 range: a finite bound past it would clamp
+    /// finite values to `±inf`, so the result is float64.
     pub fn clip(&self, lower: Option<f64>, upper: Option<f64>) -> Result<Column> {
+        let (lower, upper) = (lower.filter(|x| !x.is_nan()), upper.filter(|x| !x.is_nan()));
         match self {
             // bool stays bool (pandas): a True lower bound forces all true, a
             // False upper bound forces all false, otherwise unchanged.
@@ -136,10 +164,16 @@ impl Column {
                 )))
             }
         }
-        let bound_fits = |b: Option<f64>| b.is_none_or(|x| fits(self.dtype(), x));
-        // Stay in dtype when every present bound fits it losslessly (a float dtype
-        // always does); an int column with a non-integral bound promotes to float.
-        let stay = self.dtype().is_float() || (bound_fits(lower) && bound_fits(upper));
+        let bound_fits = |b: Option<f64>| {
+            b.is_none_or(|x| match self.dtype() {
+                DType::F32 => crate::numeric::f64_to_f32_in_range(x).is_some(),
+                dtype => fits(dtype, x),
+            })
+        };
+        // Stay in dtype when every present bound fits it (float64 always; float32 a
+        // bound in its range; an integer dtype an integral bound it holds); otherwise
+        // the result is float64.
+        let stay = bound_fits(lower) && bound_fits(upper);
         if stay {
             let validity = self.validity().cloned().unwrap_or_default();
             numeric_dispatch!(self, v => Numeric::into_column(clip_vec(v, lower, upper)))

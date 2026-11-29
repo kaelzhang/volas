@@ -197,13 +197,20 @@ pub fn sorted_median(sorted: &[f64]) -> f64 {
 /// Sample variance (pandas `var`, ddof=1) of the finite values; NaN with fewer
 /// than two. A constant sample is exactly `0`.
 pub fn var(v: &[f64]) -> f64 {
+    var_ddof(v, 1)
+}
+
+/// Variance of the finite values with `ddof` delta degrees of freedom — the squared
+/// deviations over `n - ddof` (`1`: the sample variance, `0`: the population one);
+/// NaN when `n - ddof` is not positive. A constant sample is exactly `0`.
+pub fn var_ddof(v: &[f64], ddof: usize) -> f64 {
     let xs = non_nan(v);
     let n = xs.len();
-    if n < 2 {
+    if n <= ddof {
         return f64::NAN;
     }
     let mean = deviation_center(xs.iter().copied());
-    xs.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / (n - 1) as f64
+    xs.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / (n - ddof) as f64
 }
 
 /// Standard error of the mean (pandas `sem`, ddof=1): `sample_std / sqrt(n)`.

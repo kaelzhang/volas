@@ -375,17 +375,23 @@ impl Column {
         };
         match to {
             DType::F64 | DType::F32 => {
+                let target = if to == DType::F32 { "float32" } else { "float64" };
                 let mut out = vec![f64::NAN; v.len()];
                 for (i, slot) in out.iter_mut().enumerate() {
                     if parse_me[i] {
-                        *slot = v.get(i).trim().parse::<f64>().map_err(|_| bad(i, "float64"))?;
+                        *slot = v.get(i).trim().parse::<f64>().map_err(|_| bad(i, target))?;
                     }
                 }
-                Ok(if to == DType::F32 {
-                    Column::f32(out.iter().map(|&x| x as f32).collect())
+                if to == DType::F32 {
+                    // a finite number past the float32 range raises, like every
+                    // float64 -> float32 conversion (never a silent `inf`)
+                    let narrow = |(i, &x): (usize, &f64)| {
+                        crate::numeric::f64_to_f32_in_range(x).ok_or_else(|| bad(i, target))
+                    };
+                    Ok(Column::f32(out.iter().enumerate().map(narrow).collect::<Result<_>>()?))
                 } else {
-                    Column::f64(out)
-                })
+                    Ok(Column::f64(out))
+                }
             }
             // int targets: parse an integer literal (no funnel, so "1.5" raises
             // rather than truncating), carrying the blank/missing cells as NA.

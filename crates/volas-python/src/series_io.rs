@@ -46,8 +46,10 @@ impl PySeries {
                  copy=True/None, or use __dlpack__ / to_arrow for a borrowed view",
             ));
         }
+        // any dtype spelling NumPy takes — a name, an `np.dtype`, a scalar type
+        // (`np.float32`) or a Python type (`float`) — under its canonical name
         let dt: Option<String> = match dtype {
-            Some(dt) => Some(dt.call_method0(py, "__str__")?.extract(py)?),
+            Some(dt) => Some(py.import("numpy")?.call_method1("dtype", (dt,))?.str()?.extract()?),
             None => None,
         };
         column_to_numpy_with(py, self.inner.data(), dt.as_deref(), None)
@@ -81,6 +83,21 @@ impl PySeries {
     pub(crate) fn from_arrow(data: &Bound<'_, PyAny>, name: Option<String>, copy: bool) -> PyResult<PySeries> {
         let col = crate::arrow::column_from_arrow_obj(data, copy)?;
         Ok(PySeries { inner: Series::from_column(name, col).map_err(pyerr)? })
+    }
+
+    /// Convert to a `pandas.Series` — the single-column form of
+    /// `DataFrame.to_pandas`, with the same `dtype_backend` (`'numpy'` /
+    /// `'numpy_nullable'`): the values as that method exports a column, the index in
+    /// its own zone and the name carried. pandas is imported lazily, here only.
+    #[pyo3(signature = (dtype_backend = "numpy"))]
+    pub(crate) fn to_pandas<'py>(&self, py: Python<'py>, dtype_backend: &str) -> PyResult<Bound<'py, PyAny>> {
+        let nullable = crate::pandas::nullable_backend(dtype_backend)?;
+        let pd = py.import("pandas")?;
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("index", crate::pandas::index_to_pandas(py, &pd, self.inner.index())?)?;
+        kwargs.set_item("name", self.inner.name())?;
+        let values = crate::pandas::column_to_pandas(py, &pd, self.inner.data(), nullable)?;
+        pd.call_method("Series", (values,), Some(&kwargs))
     }
 
     /// Export as a `pyarrow.Array` (zero-copy where dtypes match; requires pyarrow).

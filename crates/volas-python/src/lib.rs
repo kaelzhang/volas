@@ -9,7 +9,7 @@ use volas_core::ColumnView;
 use std::sync::Arc;
 
 use pyo3::create_exception;
-use pyo3::exceptions::{PyKeyError, PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyKeyError, PyOSError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
 use volas_core::{datetime, Column, Index, Series, VolasError};
@@ -40,6 +40,9 @@ pub(crate) fn pyerr(e: VolasError) -> PyErr {
         | VolasError::Index(m)
         | VolasError::Value(m)
         | VolasError::Parse(m) => PyValueError::new_err(m),
+        // `OSError(errno, strerror, filename)`: Python picks the subclass the error
+        // number names (`FileNotFoundError`, `PermissionError`, `IsADirectoryError`, …).
+        VolasError::Io(failure) => PyOSError::new_err((failure.errno, failure.message, failure.path)),
     }
 }
 
@@ -341,6 +344,10 @@ fn volas_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(directive_stringify, m)?)?;
     m.add_function(wrap_pyfunction!(directive_lookback, m)?)?;
     m.add_function(wrap_pyfunction!(_directive_facts, m)?)?;
+    m.add_function(wrap_pyfunction!(pickle::_unpickle, m)?)?;
+    // Pickles name their reader as `volas_rs._unpickle` — the name the classes carry
+    // (`module = "volas_rs"`) — whatever file layout the extension is installed in.
+    m.getattr("_unpickle")?.setattr("__module__", "volas_rs")?;
     m.add_class::<NaType>()?;
     // Machine-readable vocabularies for the systematic audit's external anchors
     // (SPEC §6.3): the dtype set is generated FROM the Rust enum (a new dtype
@@ -374,3 +381,5 @@ fn volas_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 mod numpy_export;
+mod pandas;
+mod pickle;
