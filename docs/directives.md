@@ -210,6 +210,15 @@ except DirectiveSyntaxError as e:
     ...                          # message carries the line / column of the error
 ```
 
+A name that is neither a column of the frame nor a built-in command raises
+`DirectiveValueError` too — not the `KeyError` pandas raises for a missing column —
+and the message keeps the spelling you wrote (a column name is case-sensitive, so
+`Close` is not `close`):
+
+```py
+df['Close']   # DirectiveValueError: "Close" is neither a column nor a built-in command
+```
+
 A directive may nest at most 128 levels (each parenthesised group, `@(...)` series
 group, unary operator and binary operator adds one) and hold at most 4096 nodes.
 Real directives stay far below both; anything beyond them raises

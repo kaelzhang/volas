@@ -21,7 +21,8 @@ df.to_csv('out.csv', index=True)   # subset of pandas to_csv; returns a str if p
 `to_pandas`'s **dtype_backend** (`'numpy'` vs the lossless `'numpy_nullable'`) governs
 how a missing value crosses into pandas — see
 [`df.to_pandas`](dataframe-api.md#dfto_pandasdtype_backendnumpy---pandasdataframe) for the per-value
-breakdown.
+breakdown. A single column exports the same way with
+{ref}`series.to_pandas <series-to-pandas>`.
 
 `from_pandas` keeps index labels and their name, including non-default
 `RangeIndex` labels and frames containing only an index. Import checks labels:

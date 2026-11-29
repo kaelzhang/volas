@@ -24,6 +24,8 @@ This document explains:
 | Catch-all `object` dtype | yes (and it is everywhere) | **never** — no `object` dtype exists |
 | Missing → dtype change | implicit and silent | never internal; only at an explicit export boundary |
 | Datetime storage | `datetime64[ns]` (`i64`) | `i64` UTC epoch-ns (never funneled through `f64`) |
+| `df[name]` for a name that is no column | `KeyError` | a directive is tried: neither a column nor a built-in command raises `DirectiveValueError` (a `ValueError`) |
+| A `timedelta64` array as a column | a `timedelta64[ns]` column | raises `TypeError` — there is no timedelta dtype |
 
 The rest of this document is the *why* behind that table.
 
@@ -617,6 +619,32 @@ producing a `NaT` period row or a non-monotonic index. Re-sending the current fo
 bar (same timestamp) is still accepted. Handle late / re-ordered data explicitly
 before folding.
 
+### A missing column name raises `DirectiveValueError`, not `KeyError`
+
+`df[name]` first looks for a column, then reads `name` as an indicator directive
+(`df['ma:5']`, `df['close > open']`). A name that is neither — a typo, a column of
+another frame — therefore raises `DirectiveValueError`, a `ValueError` subclass,
+where pandas raises `KeyError`. The message keeps the spelling you wrote and says
+what was tried:
+
+```python
+df['Close']   # DirectiveValueError: "Close" is neither a column nor a built-in command
+```
+
+Catch `ValueError` (or `volas.DirectiveError`) where pandas code catches `KeyError`
+for a missing column. The label accessors keep `KeyError`: `df.loc[label]`,
+`df.at[label, col]`, `df.get_column(name)`, `df.drop([...])`.
+
+### Durations and bytes are not column values
+
+volas has no timedelta dtype (and no binary one). A `timedelta64` array, a list of
+`np.timedelta64` / `datetime.timedelta` values or a `bytes` object given as column
+values raises `TypeError` instead of being read as bare numbers; convert explicitly
+first — `arr / np.timedelta64(1, 's')` for float seconds, `arr.astype('int64')` for
+integer counts. A `Timestamp` still adds and subtracts a duration
+(`np.timedelta64`, `datetime.timedelta`, an integer nanosecond count), and the
+difference of two timestamps is an `np.timedelta64` scalar.
+
 ### Index limitations
 
 The index is deliberately a **single level** of one homogeneous label type. Relative
@@ -640,9 +668,10 @@ to pandas, volas does **not** support:
   Construction and row derivation reject repeated labels, including a gather that
   selects the same row twice.
 - **Unordered datetime labels or NaT index labels** — datetime indexes strictly
-  increase and contain no NaT. Reverse slices, descending index sorting and value
-  sorting that reverses datetime labels raise `ValueError`, leaving the source
-  unchanged. Integer and string indexes permit arbitrary order if unique.
+  increase and contain no NaT. Reverse slices (`df.iloc[::-1]`, `df.loc[::-1]`),
+  descending index sorting and value sorting that reverses datetime labels raise
+  `ValueError`, leaving the source unchanged. Integer and string indexes permit
+  arbitrary order if unique.
 
 ---
 
@@ -839,7 +868,10 @@ rules:
 
 `astype('int64')` from a float still truncates toward zero (`2.7 → 2`, as pandas),
 but a value past int64 raises instead of saturating to `±2⁶³`; a float epoch past
-int64 is unconvertible for `astype('datetime64[...]')` likewise.
+int64 is unconvertible for `astype('datetime64[...]')` likewise. The float32 range
+is guarded the same way wherever a float64 value could enter a float32 column: text
+cast with `astype('float32')` raises for a number past it (`'1e40'`), and `clip` on
+a float32 column with a bound past it returns float64 — pandas gives `inf` in both.
 
 `read_csv` never rounds an integer token either: a column whose integer tokens
 float64 cannot hold exactly (past int64, or past 2⁵³ next to a float token) is read

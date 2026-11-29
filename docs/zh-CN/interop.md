@@ -92,6 +92,8 @@ pdf = df.to_pandas()                                # 'numpy' 后端（基于 Na
 pdf = df.to_pandas(dtype_backend='numpy_nullable')  # 无损 masked Int64 / boolean / string
 ```
 
+单独一列也以同样的方式导出：`series.to_pandas(dtype_backend=...)` 就是本方法对该列给出的 `pandas.Series`，带有它的名字和索引。
+
 往返细节见[与 pandas 互操作](#与-pandas-互操作)。
 
 ### df.to_csv(path=None, ...) -> str | None

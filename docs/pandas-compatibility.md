@@ -37,10 +37,10 @@ df.loc[mask, col] = value ; df.iloc[i, j] = value ; df.at[label, col] = value
 s.name / s.dtype / len(s) / s.tz / s.index
 s.to_list()                       # to_numpy has NA caveats -> see its own section (dtype, na_value)
 s.iloc[...] / s.loc[...]
-s + s, s - 1, -s, ...             # elementwise arithmetic
+s + s, s - 1, -s, ...             # elementwise arithmetic (an equal-length array / list pairs by position)
 s > 0, s == t, s != t, ...        # comparison -> bool Series
 s & t, s | t, ~s, s ^ t           # logical -> bool Series
-s.sum() / s.mean() / s.min() / s.max() / s.std() / s.var() / s.median()   # skip missing
+s.sum() / s.mean() / s.min() / s.max() / s.std(ddof=1) / s.var(ddof=1) / s.median()   # skip missing
 s.shift(n=1) / s.diff(n=1) / s.fillna(v) / s.ffill() / s.bfill()           # see Missing values: NA keeps the dtype
 s.isna() / s.notna() / s.dropna() / s.equals(t)
 ```
@@ -83,9 +83,16 @@ The window preparation matches pandas 3.0.3; volas also excludes infinities in
 pandas `sem()` uses the same raw count as its denominator; volas excludes infinities there too.
 
 Scalar `replace` preserves dtypes: a matched column that cannot hold the new value
-raises and leaves the source frame unchanged. Numeric membership and replacement
+raises and leaves the source frame unchanged. A value matches only a column of its
+own kind, so `df.replace(0, 1)` works on a frame that also holds text and datetime
+columns: a `str` column matches text only; a datetime column matches an instant
+(`Timestamp`, `datetime`, `np.datetime64`) or text that reads as a datetime, never a
+number; a numeric or bool column matches neither text nor an instant. Numeric membership and replacement
 match equal integer / float values across storage dtypes without rounding large
-integers. `rank(na_option='top'|'bottom')` treats missing cells as one tie group,
+integers. `Series.mode()` lists tied modes in ascending order. `clip` treats a `NaN`
+bound as no bound, and a float32 column clipped to a bound outside the float32 range
+gives float64 (a finite value never becomes `inf`); `astype('float32')` of text
+raises for a number past the float32 range, like every other narrowing. `rank(na_option='top'|'bottom')` treats missing cells as one tie group,
 including percentile ranks. `DataFrame.mode()` keeps one mode per column; a
 missing-only column is padded with NA when another column has a mode, and a frame
 with only missing values returns zero rows.
@@ -204,6 +211,15 @@ df.loc[0:1, 'x'] = 99  # writes those two rows only: x == [20, 99, 99]
 df.loc[0:5]            # KeyError: 5 is not a label of this unordered index
 ```
 
+A label slice takes a **step**, as in pandas: the (inclusive) bounds select the rows,
+the step then walks them — `df.loc[::2]` is every second row, `df.loc['a':'e':2]`
+every second row between two labels. A negative step walks from the far end, with
+`start` as the upper bound: `df.loc['e':'a':-1]` (and `df.loc[::-1]`) on a string or
+integer index, `df.loc[:, ::-1]` for the columns in reverse. A zero step raises
+`ValueError`. Because a frame's datetime labels only increase, a reversed selection
+of a `DatetimeIndex` **frame** raises, exactly as `df.iloc[::-1]` does (reverse the
+values instead: `df['close'].to_numpy()[::-1]`).
+
 On an increasing datetime index a bound written as a **partial date** names a whole
 period, as in pandas: a year (`'2024'`), a month (`'2024-01'`), a day, an hour
 (`'2024-01-02 10'`), a minute or a second; a start bound is the period's first instant
@@ -290,6 +306,15 @@ df.at[label, 'close'] = 99.0            # one cell by label + column
 df.iloc[10:20, 0] = 0.0                 # a column slice
 df.loc[df['close'] > df['open'], 'signal'] = 1.0   # masked column assignment
 ```
+
+A scalar assigned to a whole column broadcasts in its own type: a number, bool or
+string as that dtype, an instant (`Timestamp`, `datetime`, `date`, `np.datetime64`)
+as a datetime column, and `None` / `volas.NA` as a float64 column of `NaN`. A
+position is an integer, never a bool — `s[True]`, `s.iloc[False]` and
+`df.iat[True, 0]` raise `TypeError` instead of reading row 1 or 0 — and a duration
+(`np.timedelta64`, `datetime.timedelta`) or a `bytes` object is not a column value:
+volas has no timedelta or binary dtype, so both raise `TypeError` rather than being
+read as bare numbers.
 
 Writing a fractional value into an integer column **raises** — the int dtype is
 kept, and a lossy write errors rather than silently widening to float (see
