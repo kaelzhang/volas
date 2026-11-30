@@ -15,48 +15,78 @@
 
 mod engine;
 use engine::*;
+
+/// The prices a full Hilbert pass reads, and its discriminator: `price` itself with the
+/// plain body for every series of ordinary magnitudes (zero or in `[2⁻³⁸⁰, 2⁴⁸⁰]`,
+/// [`crate::range::ordinary`]) — the pass compiled for it alone — else, out of line,
+/// the prices at their lowering ([`lowering`]) with the careful discriminator
+/// ([`HtCoreState::follow`]).
+macro_rules! ht_pass {
+    ($price:expr, $pass:ident($($arg:expr),*)) => {{
+        let price: &[f64] = $price;
+        if crate::range::ordinary(price) {
+            $pass::<false>(price, 0 $(, $arg)*)
+        } else {
+            careful_pass(price, |price, by| $pass::<true>(price, by $(, $arg)*))
+        }
+    }};
+}
+
+/// A pass over prices not all of ordinary magnitudes ([`ht_pass`]).
+#[cold]
+#[inline(never)]
+fn careful_pass<T>(price: &[f64], pass: impl FnOnce(&[f64], i32) -> T) -> T {
+    let by = lowering(price);
+    pass(&lowered(price, by), by)
+}
+
 /// Serialized MAMA kernel words, owned by the Hilbert family.
 pub const MAMA_STATE_LEN: usize = CORE_STATE_LEN + 3;
 use crate::raw::smoothing::Weighted;
 
 /// `HT_DCPERIOD`: the smoothed dominant-cycle period.
 pub fn ht_dcperiod(price: &[f64]) -> Vec<f64> {
+    ht_pass!(price, ht_dcperiod_as())
+}
+
+fn ht_dcperiod_as<const CAREFUL: bool>(price: &[f64], lowered_by: i32) -> Vec<f64> {
     let n = price.len();
     if n <= LB_PERIOD {
         return vec![f64::NAN; n];
     }
     let mut out = Vec::with_capacity(n);
     out.resize(LB_PERIOD, f64::NAN);
-    let mut core = HtCoreState::seed(price, PERIOD_START);
-    for i in PERIOD_START..LB_PERIOD {
-        let _ = core.step(price, i);
-    }
-    for i in LB_PERIOD..n {
-        // TA-Lib's HT_DCPERIOD writes the smoothed period directly from the
-        // Hilbert loop; streaming here avoids materialising the shared HtBar vector.
-        out.push(core.step(price, i).smooth_period);
-    }
+    let mut core = HtCoreState::seed(price, PERIOD_START, lowered_by, CAREFUL);
+    core.steps::<CAREFUL>(price, PERIOD_START..LB_PERIOD, |_, _, _| {});
+    // TA-Lib's HT_DCPERIOD writes the smoothed period directly from the Hilbert loop;
+    // streaming here avoids materialising the shared HtBar vector.
+    core.steps::<CAREFUL>(price, LB_PERIOD..n, |_, _, b| out.push(b.smooth_period));
     out
 }
 
 /// `HT_PHASOR`: the in-phase and quadrature components `(inPhase, quadrature)`.
 pub fn ht_phasor(price: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    ht_pass!(price, ht_phasor_as())
+}
+
+fn ht_phasor_as<const CAREFUL: bool>(price: &[f64], lowered_by: i32) -> (Vec<f64>, Vec<f64>) {
     let n = price.len();
     let mut inphase = vec![f64::NAN; n];
     let mut quad = vec![f64::NAN; n];
     if n <= PERIOD_START {
         return (inphase, quad);
     }
-    let mut core = HtCoreState::seed(price, PERIOD_START);
-    for i in PERIOD_START..n {
-        // PHASOR is also a direct TA-Lib Hilbert-loop output; keep both lines in
-        // the same pass but skip the full-history HtBar scratch vector.
-        let b = core.step(price, i);
+    let mut core = HtCoreState::seed(price, PERIOD_START, lowered_by, CAREFUL);
+    // PHASOR is also a direct TA-Lib Hilbert-loop output; keep both lines in the same
+    // pass but skip the full-history HtBar scratch vector.
+    core.steps::<CAREFUL>(price, PERIOD_START..n, |_, i, b| {
         if i >= LB_PERIOD {
             inphase[i] = b.i1;
             quad[i] = b.q1;
         }
-    }
+    });
+    raise_all(&mut inphase, lowered_by);
+    raise_all(&mut quad, lowered_by);
     (inphase, quad)
 }
 
@@ -64,25 +94,32 @@ pub fn ht_phasor(price: &[f64]) -> (Vec<f64>, Vec<f64>) {
 /// arrays, but a directive requests one line at a time; avoid allocating and
 /// writing the sibling line on that hot path.
 pub fn ht_phasor_line(price: &[f64], quadrature: bool) -> Vec<f64> {
+    ht_pass!(price, ht_phasor_line_as(quadrature))
+}
+
+fn ht_phasor_line_as<const CAREFUL: bool>(price: &[f64], lowered_by: i32, quadrature: bool) -> Vec<f64> {
     let n = price.len();
     let mut out = vec![f64::NAN; n];
     if n <= PERIOD_START {
         return out;
     }
-    let mut core = HtCoreState::seed(price, PERIOD_START);
-    #[allow(clippy::needless_range_loop)] // numeric kernel: index-loop kept for hot-path codegen stability
-    for i in PERIOD_START..n {
-        let b = core.step(price, i);
+    let mut core = HtCoreState::seed(price, PERIOD_START, lowered_by, CAREFUL);
+    core.steps::<CAREFUL>(price, PERIOD_START..n, |_, i, b| {
         if i >= LB_PERIOD {
             out[i] = if quadrature { b.q1 } else { b.i1 };
         }
-    }
+    });
+    raise_all(&mut out, lowered_by);
     out
 }
 
 /// `HT_DCPHASE`: the dominant-cycle phase in degrees.
 pub fn ht_dcphase(price: &[f64]) -> Vec<f64> {
-    let core = ht_core(price, PHASE_START);
+    ht_pass!(price, ht_dcphase_as())
+}
+
+fn ht_dcphase_as<const CAREFUL: bool>(price: &[f64], lowered_by: i32) -> Vec<f64> {
+    let core = ht_core::<CAREFUL>(price, PHASE_START, lowered_by);
     let phase = dcphase_all(&core);
     let mut out = vec![f64::NAN; price.len()];
     if price.len() > LB_PHASE {
@@ -94,7 +131,11 @@ pub fn ht_dcphase(price: &[f64]) -> Vec<f64> {
 /// `HT_SINE`: `(sine, leadSine)` where `sine = sin(DCPhase)` and
 /// `leadSine = sin(DCPhase + 45°)`.
 pub fn ht_sine(price: &[f64]) -> (Vec<f64>, Vec<f64>) {
-    let core = ht_core(price, PHASE_START);
+    ht_pass!(price, ht_sine_as())
+}
+
+fn ht_sine_as<const CAREFUL: bool>(price: &[f64], lowered_by: i32) -> (Vec<f64>, Vec<f64>) {
+    let core = ht_core::<CAREFUL>(price, PHASE_START, lowered_by);
     let phase = dcphase_all(&core);
     let n = price.len();
     let mut sine = vec![f64::NAN; n];
@@ -108,33 +149,40 @@ pub fn ht_sine(price: &[f64]) -> (Vec<f64>, Vec<f64>) {
 
 /// `HT_TRENDLINE`: the instantaneous trendline (a dominant-cycle-window average).
 pub fn ht_trendline(price: &[f64]) -> Vec<f64> {
+    ht_pass!(price, ht_trendline_as())
+}
+
+fn ht_trendline_as<const CAREFUL: bool>(price: &[f64], lowered_by: i32) -> Vec<f64> {
     let n = price.len();
     let mut out = vec![f64::NAN; n];
     if n <= PHASE_START {
         return out;
     }
-    let mut core = HtCoreState::seed(price, PHASE_START);
+    let mut core = HtCoreState::seed(price, PHASE_START, lowered_by, CAREFUL);
     let mut itrend = ITrend::default();
-    #[allow(clippy::needless_range_loop)] // numeric kernel: `today` indexes `price` too
-    for today in PHASE_START..n {
-        let b = core.step(price, today);
+    core.steps::<CAREFUL>(price, PHASE_START..n, |_, today, b| {
         // TA-Lib's iTrend recurrence is per-bar, but only bars >= LB_PHASE are visible.
         let v = itrend.push(price, today, b.smooth_period);
         if today >= LB_PHASE {
             out[today] = v;
         }
-    }
+    });
+    raise_all(&mut out, lowered_by);
     out
 }
 
 /// `HT_TRENDMODE`: `1.0` when the market is trending, `0.0` when cycling.
 pub fn ht_trendmode(price: &[f64]) -> Vec<f64> {
+    ht_pass!(price, ht_trendmode_as())
+}
+
+fn ht_trendmode_as<const CAREFUL: bool>(price: &[f64], lowered_by: i32) -> Vec<f64> {
     let n = price.len();
     let mut out = vec![f64::NAN; n];
     if n <= PHASE_START {
         return out;
     }
-    let mut run = TrendModeRun::seed(price);
+    let mut run = TrendModeRun::seed(price, lowered_by, CAREFUL);
     for (today, slot) in out.iter_mut().enumerate().skip(PHASE_START) {
         let trend = run.step(price, today);
         if today >= LB_PHASE {
@@ -148,6 +196,10 @@ pub fn ht_trendmode(price: &[f64]) -> Vec<f64> {
 /// returned as `(mama, fama)`. `fast_limit`/`slow_limit` bound the adaptive alpha
 /// (TA-Lib defaults 0.5 / 0.05).
 pub fn mama(price: &[f64], fast_limit: f64, slow_limit: f64) -> (Vec<f64>, Vec<f64>) {
+    ht_pass!(price, mama_as(fast_limit, slow_limit))
+}
+
+fn mama_as<const CAREFUL: bool>(price: &[f64], lowered_by: i32, fast_limit: f64, slow_limit: f64) -> (Vec<f64>, Vec<f64>) {
     let n = price.len();
     let mut mama_out = vec![f64::NAN; n];
     let mut fama_out = vec![f64::NAN; n];
@@ -157,12 +209,11 @@ pub fn mama(price: &[f64], fast_limit: f64, slow_limit: f64) -> (Vec<f64>, Vec<f
     let mut mama = 0.0f64;
     let mut fama = 0.0f64;
     let mut prev_phase = 0.0f64;
-    let mut core = HtCoreState::seed(price, PERIOD_START);
-    for i in PERIOD_START..n {
-        // TA-Lib advances the Hilbert core and MAMA recurrence in one pass; keeping
-        // that order avoids the temporary `HtBar` vector without changing the
-        // per-bar state transition used by parity and resume.
-        let b = core.step(price, i);
+    let mut core = HtCoreState::seed(price, PERIOD_START, lowered_by, CAREFUL);
+    // TA-Lib advances the Hilbert core and MAMA recurrence in one pass; keeping that
+    // order avoids the temporary `HtBar` vector without changing the per-bar state
+    // transition used by parity and resume.
+    core.steps::<CAREFUL>(price, PERIOD_START..n, |_, i, b| {
         mama_step(
             &b,
             price[i],
@@ -176,7 +227,9 @@ pub fn mama(price: &[f64], fast_limit: f64, slow_limit: f64) -> (Vec<f64>, Vec<f
             mama_out[i] = mama;
             fama_out[i] = fama;
         }
-    }
+    });
+    raise_all(&mut mama_out, lowered_by);
+    raise_all(&mut fama_out, lowered_by);
     (mama_out, fama_out)
 }
 
@@ -189,6 +242,10 @@ pub fn mama_line(price: &[f64], fast_limit: f64, slow_limit: f64, want_fama: boo
 
 /// MAMA batch values and the same terminal state used by row continuation.
 pub fn mama_pass(price: &[f64], fast_limit: f64, slow_limit: f64, want_fama: bool, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+    ht_pass!(price, mama_pass_as(fast_limit, slow_limit, want_fama, states))
+}
+
+fn mama_pass_as<const CAREFUL: bool>(price: &[f64], lowered_by: i32, fast_limit: f64, slow_limit: f64, want_fama: bool, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
     let n = price.len();
     let mut out = vec![f64::NAN; n];
     if n <= PERIOD_START {
@@ -197,9 +254,8 @@ pub fn mama_pass(price: &[f64], fast_limit: f64, slow_limit: f64, want_fama: boo
     let mut mama = 0.0f64;
     let mut fama = 0.0f64;
     let mut prev_phase = 0.0f64;
-    let mut core = HtCoreState::seed(price, PERIOD_START);
-    for i in PERIOD_START..n {
-        let b = core.step(price, i);
+    let mut core = HtCoreState::seed(price, PERIOD_START, lowered_by, CAREFUL);
+    core.steps::<CAREFUL>(price, PERIOD_START..n, |core, i, b| {
         mama_step(
             &b,
             price[i],
@@ -213,7 +269,8 @@ pub fn mama_pass(price: &[f64], fast_limit: f64, slow_limit: f64, want_fama: boo
         if i >= LB_PERIOD {
             out[i] = if want_fama { fama } else { mama };
         }
-    }
+    });
+    raise_all(&mut out, lowered_by);
     out
 }
 
@@ -234,14 +291,16 @@ pub fn mama_pass(price: &[f64], fast_limit: f64, slow_limit: f64, want_fama: boo
 /// `n-1`). `None` for a series at/under the warm-up (no resumable state). Shared by
 /// the core-only outputs (DCPERIOD / PHASOR) whose state is exactly the core.
 fn ht_core_final_state(price: &[f64]) -> Option<Vec<f64>> {
+    ht_pass!(price, ht_core_final_state_as())
+}
+
+fn ht_core_final_state_as<const CAREFUL: bool>(price: &[f64], lowered_by: i32) -> Option<Vec<f64>> {
     let n = price.len();
     if n <= PERIOD_START {
         return None;
     }
-    let mut core = HtCoreState::seed(price, PERIOD_START);
-    for today in PERIOD_START..n {
-        let _ = core.step(price, today);
-    }
+    let mut core = HtCoreState::seed(price, PERIOD_START, lowered_by, CAREFUL);
+    core.steps::<CAREFUL>(price, PERIOD_START..n, |_, _, _| {});
     Some(core.serialize())
 }
 
@@ -255,6 +314,24 @@ fn masked(today: usize, mask: usize, v: f64) -> f64 {
     } else {
         f64::NAN
     }
+}
+
+/// The prices a resume at `from` of a core lowered by `by` reads; `None` (the caller
+/// recomputes) where an unlowered core meets a new price above `2^1000`, which a full
+/// pass over the longer series lowers.
+fn resume_prices(price: &[f64], from: usize, by: i32) -> Option<std::borrow::Cow<'_, [f64]>> {
+    if by == 0 && lowering(&price[from.min(price.len())..]) != 0 {
+        return None;
+    }
+    Some(lowered(price, by))
+}
+
+/// [`resume_prices`] for `core`, which it also makes careful as they need
+/// ([`HtCoreState::follow`]).
+fn resume_core_prices<'a>(core: &mut HtCoreState, price: &'a [f64], from: usize) -> Option<std::borrow::Cow<'a, [f64]>> {
+    let prices = resume_prices(price, from, core.lowered())?;
+    core.follow(&prices[from.min(prices.len())..]);
+    Some(prices)
 }
 
 /// Reconstruct [`HtCoreState`] for a resume at `from` (state as of bar `from-1`),
@@ -284,6 +361,7 @@ pub fn ht_dcperiod_resume(
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     let mut core = ht_core_resume_setup(state, from, PERIOD_START)?;
+    let price = &*resume_core_prices(&mut core, price, from)?;
     let n = price.len();
     out.reserve(n.saturating_sub(from));
     for today in from..n {
@@ -304,11 +382,13 @@ pub fn ht_phasor_resume(
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     let mut core = ht_core_resume_setup(state, from, PERIOD_START)?;
+    let lowered_by = core.lowered();
+    let price = &*resume_core_prices(&mut core, price, from)?;
     let n = price.len();
     out.reserve(n.saturating_sub(from));
     for today in from..n {
         let b = core.step(price, today);
-        out.push(masked(today, LB_PERIOD, if quad { b.q1 } else { b.i1 }));
+        out.push(masked(today, LB_PERIOD, raise(if quad { b.q1 } else { b.i1 }, lowered_by)));
     }
     Some(core.serialize())
 }
@@ -316,15 +396,19 @@ pub fn ht_phasor_resume(
 /// Final state for `HT_DCPHASE` / `HT_SINE`: the core followed by the [`DcPhase`]
 /// accumulator (`DCPHASE_STATE_LEN` words). `None` under the warm-up.
 fn ht_dcphase_final_state(price: &[f64]) -> Option<Vec<f64>> {
+    ht_pass!(price, ht_dcphase_final_state_as())
+}
+
+fn ht_dcphase_final_state_as<const CAREFUL: bool>(price: &[f64], lowered_by: i32) -> Option<Vec<f64>> {
     let n = price.len();
     if n <= PHASE_START {
         return None;
     }
-    let mut core = HtCoreState::seed(price, PHASE_START);
+    let mut core = HtCoreState::seed(price, PHASE_START, lowered_by, CAREFUL);
     let mut dc = DcPhase::new();
     let mut v = Vec::with_capacity(CORE_STATE_LEN + DCPHASE_STATE_LEN);
     for today in PHASE_START..n {
-        let b = core.step(price, today);
+        let b = core.step_as::<CAREFUL>(price, today);
         let _ = dc.push(b.smoothed, b.smooth_period);
     }
     v.extend(core.serialize());
@@ -347,6 +431,7 @@ pub fn ht_dcphase_resume(
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     let mut core = ht_core_resume_setup(state, from, PHASE_START)?;
+    let price = &*resume_core_prices(&mut core, price, from)?;
     let mut off = CORE_STATE_LEN;
     if state.len() < CORE_STATE_LEN + DCPHASE_STATE_LEN {
         return None;
@@ -380,6 +465,7 @@ pub fn ht_sine_resume(
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     let mut core = ht_core_resume_setup(state, from, PHASE_START)?;
+    let price = &*resume_core_prices(&mut core, price, from)?;
     let mut off = CORE_STATE_LEN;
     if state.len() < CORE_STATE_LEN + DCPHASE_STATE_LEN {
         return None;
@@ -406,14 +492,18 @@ pub fn ht_sine_resume(
 /// price-window average reads raw `price[today-j]` (`j < dcPeriod <= SMOOTH_PRICE_SIZE`),
 /// in range on a resume guarded by `from >= SMOOTH_PRICE_SIZE`. `None` under the warm-up.
 fn ht_trendline_final_state(price: &[f64]) -> Option<Vec<f64>> {
+    ht_pass!(price, ht_trendline_final_state_as())
+}
+
+fn ht_trendline_final_state_as<const CAREFUL: bool>(price: &[f64], lowered_by: i32) -> Option<Vec<f64>> {
     let n = price.len();
     if n <= PHASE_START {
         return None;
     }
-    let mut core = HtCoreState::seed(price, PHASE_START);
+    let mut core = HtCoreState::seed(price, PHASE_START, lowered_by, CAREFUL);
     let mut itrend = ITrend::default();
     for today in PHASE_START..n {
-        let b = core.step(price, today);
+        let b = core.step_as::<CAREFUL>(price, today);
         let _ = itrend.push(price, today, b.smooth_period);
     }
     let mut v = core.serialize();
@@ -440,13 +530,15 @@ pub fn ht_trendline_resume(
         return None;
     }
     let mut core = ht_core_resume_setup(state, from, PHASE_START)?;
+    let lowered_by = core.lowered();
+    let price = &*resume_core_prices(&mut core, price, from)?;
     let mut off = CORE_STATE_LEN;
     let mut itrend = ITrend::from_state(state, &mut off)?;
     let n = price.len();
     out.reserve(n.saturating_sub(from));
     for today in from..n {
         let b = core.step(price, today);
-        out.push(masked(today, LB_PHASE, itrend.push(price, today, b.smooth_period)));
+        out.push(masked(today, LB_PHASE, raise(itrend.push(price, today, b.smooth_period), lowered_by)));
     }
     let mut v = core.serialize();
     itrend.push_state(&mut v);
@@ -515,9 +607,9 @@ impl TrendModeRun {
     const STATE_LEN: usize = CORE_STATE_LEN + DCPHASE_STATE_LEN + ITrend::STATE_LEN + TrendMode::STATE_LEN;
 
     /// The recurrence positioned at bar [`PHASE_START`]; requires `price.len() > PHASE_START`.
-    fn seed(price: &[f64]) -> Self {
+    fn seed(price: &[f64], lowered_by: i32, careful: bool) -> Self {
         TrendModeRun {
-            core: HtCoreState::seed(price, PHASE_START),
+            core: HtCoreState::seed(price, PHASE_START, lowered_by, careful),
             dc: DcPhase::new(),
             itrend: ITrend::default(),
             mode: TrendMode::default(),
@@ -560,11 +652,15 @@ impl TrendModeRun {
 
 /// Final state for `HT_TRENDMODE` ([`TrendModeRun`]'s). `None` under the warm-up.
 pub fn ht_trendmode_state(price: &[f64]) -> Option<Vec<f64>> {
+    ht_pass!(price, ht_trendmode_state_as())
+}
+
+fn ht_trendmode_state_as<const CAREFUL: bool>(price: &[f64], lowered_by: i32) -> Option<Vec<f64>> {
     let n = price.len();
     if n <= PHASE_START {
         return None;
     }
-    let mut run = TrendModeRun::seed(price);
+    let mut run = TrendModeRun::seed(price, lowered_by, CAREFUL);
     for today in PHASE_START..n {
         let _ = run.step(price, today);
     }
@@ -584,6 +680,7 @@ pub fn ht_trendmode_resume(
         return None;
     }
     let mut run = TrendModeRun::deserialize(state, from)?;
+    let price = &*resume_core_prices(&mut run.core, price, from)?;
     let n = price.len();
     out.reserve(n.saturating_sub(from));
     out.extend((from..n).map(|today| masked(today, LB_PHASE, run.step(price, today))));
@@ -594,14 +691,18 @@ pub fn ht_trendmode_resume(
 /// `alpha` is a pure function of the (carried) core's `i1`/`q1`, so only the two
 /// running averages and the previous phase are carried. `None` under the warm-up.
 fn mama_final_state(price: &[f64], fast_limit: f64, slow_limit: f64) -> Option<Vec<f64>> {
+    ht_pass!(price, mama_final_state_as(fast_limit, slow_limit))
+}
+
+fn mama_final_state_as<const CAREFUL: bool>(price: &[f64], lowered_by: i32, fast_limit: f64, slow_limit: f64) -> Option<Vec<f64>> {
     let n = price.len();
     if n <= PERIOD_START {
         return None;
     }
-    let mut core = HtCoreState::seed(price, PERIOD_START);
+    let mut core = HtCoreState::seed(price, PERIOD_START, lowered_by, CAREFUL);
     let (mut mama, mut fama, mut prev_phase) = (0.0f64, 0.0f64, 0.0f64);
     for today in PERIOD_START..n {
-        let b = core.step(price, today);
+        let b = core.step_as::<CAREFUL>(price, today);
         mama_step(
             &b,
             price[today],
@@ -653,8 +754,10 @@ fn mama_step(
         fast_limit
     };
     // `ta_MAMA.c`'s weighted form `(a·x) + ((1 − a)·prev)` for both averages
-    *mama = Weighted::new(alpha).step(*mama, price_today);
-    *fama = Weighted::new(0.5 * alpha).step(*fama, *mama);
+    // the prices are at most `2^1000` here (a pass lowers a series past that), so the
+    // averages cannot leave the range (no rescue)
+    *mama = Weighted::new(alpha).plain(*mama, price_today);
+    *fama = Weighted::new(0.5 * alpha).plain(*fama, *mama);
 }
 
 /// Resume `MAMA`/`FAMA` over `[from, n)`, emitting `mama` (`want_fama == false`) or
@@ -670,6 +773,8 @@ pub fn mama_resume(
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     let mut core = ht_core_resume_setup(state, from, PERIOD_START)?;
+    let lowered_by = core.lowered();
+    let price = &*resume_core_prices(&mut core, price, from)?;
     if state.len() < CORE_STATE_LEN + 3 {
         return None;
     }
@@ -691,7 +796,7 @@ pub fn mama_resume(
             &mut fama,
             &mut prev_phase,
         );
-        out.push(masked(today, LB_PERIOD, if want_fama { fama } else { mama }));
+        out.push(masked(today, LB_PERIOD, raise(if want_fama { fama } else { mama }, lowered_by)));
     }
     let mut v = core.serialize();
     v.push(mama);
@@ -705,12 +810,14 @@ pub fn mama_resume(
 pub fn mama_resume_one(price: &[f64], fast: f64, slow: f64, fama_line: bool, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
     if state.len() != MAMA_STATE_LEN || next.len() != MAMA_STATE_LEN || row >= price.len() { return None; }
     let mut core = ht_core_resume_setup(state, row, PERIOD_START)?;
+    let lowered_by = core.lowered();
+    let price = &*resume_core_prices(&mut core, price, row)?;
     let (mut mama, mut fama, mut phase) = (state[CORE_STATE_LEN], state[CORE_STATE_LEN + 1], state[CORE_STATE_LEN + 2]);
     let bar = core.step(price, row);
     mama_step(&bar, price[row], fast, slow, &mut mama, &mut fama, &mut phase);
     core.write_state(&mut next[..CORE_STATE_LEN]);
     next[CORE_STATE_LEN..].copy_from_slice(&[mama, fama, phase]);
-    Some(masked(row, LB_PERIOD, if fama_line { fama } else { mama }))
+    Some(masked(row, LB_PERIOD, raise(if fama_line { fama } else { mama }, lowered_by)))
 }
 
 

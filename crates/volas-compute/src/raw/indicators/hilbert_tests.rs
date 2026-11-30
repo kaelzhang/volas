@@ -6,7 +6,7 @@ fn ht_core_short_input_returns_warmup_only() {
     // early return); every bar stays at the HtBar default.
     for (n, start) in [(0usize, PERIOD_START), (1, PERIOD_START), (PERIOD_START, PERIOD_START), (PHASE_START, PHASE_START)] {
         let price: Vec<f64> = (0..n).map(|i| 100.0 + i as f64).collect();
-        let bars = ht_core(&price, start);
+        let bars = ht_core::<false>(&price, start, 0);
         assert_eq!(bars.len(), n);
         assert!(bars.iter().all(|b| b.smooth_period == 0.0 && b.q1 == 0.0));
     }
