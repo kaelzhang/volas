@@ -18,6 +18,7 @@ import tomllib
 import zipfile
 
 DRIVER = Path(__file__).resolve().parent.parent
+MANIFEST_SCHEMA = 3
 
 
 def digest(path):
@@ -308,7 +309,7 @@ def build(root, artifacts, mode, target, ident, profile=None):
         release_artifacts.check([wheel], root, release_artifacts.cargo_home())
     lib = install(wheel, stage / "site", root, stage / "install.log")
     manifest = {
-        "schema": 2,
+        "schema": MANIFEST_SCHEMA,
         "environment": environment_record(owned={k: v for k, v in env.items()
                                                    if build_environment().get(k) != v}),
         "argv_sha256": digest(stage / "rustc-argv.jsonl"),

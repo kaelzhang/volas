@@ -5,17 +5,21 @@ import argparse
 import json
 from pathlib import Path
 
-from build_release import verify_library
+from build_release import MANIFEST_SCHEMA, verify_library
 
 
 def manifest(site):
     site = Path(site).resolve()
     data = json.loads((site / "volas-build.json").read_text())
-    if data["schema"] != 2 or data["mode"] not in ("normal", "use"):
+    if data["schema"] != MANIFEST_SCHEMA or data["mode"] not in ("normal", "use"):
         raise ValueError("performance requires a final normal/use build")
-    config = data['identity']['configuration']
-    if not {'flags', 'release', 'features', 'tools'} <= config.keys() or not isinstance(config['flags'], list):
-        raise ValueError('missing effective build configuration')
+    config = data["identity"]["configuration"]
+    if (
+        not {"flags", "release", "workspace_features", "tools"} <= config.keys()
+        or not isinstance(config["flags"], list)
+        or not isinstance(config["workspace_features"], dict)
+    ):
+        raise ValueError("missing effective build configuration")
     native = list(site.rglob("volas_rs*.so")) + list(site.rglob("volas_rs*.pyd"))
     if len(native) != 1:
         raise ValueError("missing or ambiguous native library")

@@ -10,6 +10,66 @@ import pytest
 from scripts import build_release as B
 
 from test.pgo_toolchain import ROOT, HOST, clean_env, extension_link_flags
+from test.test_pgo_entrypoints import site
+
+
+def test_regression_pair_allows_dependency_changes_but_rejects_workspace_features(
+    tmp_path, monkeypatch
+):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    from build_pair import validate
+
+    def crate(directory, name, version, manifest):
+        (directory / "src").mkdir(parents=True)
+        (directory / "src/lib.rs").touch()
+        (directory / "Cargo.toml").write_text(
+            f'[package]\nname="{name}"\nversion="{version}"\nedition="2021"\n' + manifest
+        )
+
+    crate(
+        tmp_path / "external", "external", "0.0.1",
+        '[features]\ndefault=["external-default"]\nexternal-default=[]\n',
+    )
+
+    def build_site(label, version, third_party="", member_features=""):
+        source = tmp_path / f"{label}-source"
+        source.mkdir()
+        (source / "Cargo.toml").write_text(
+            '[workspace]\nmembers=["binding","core"]\nresolver="2"\n'
+            '[profile.release]\nlto=true\ncodegen-units=1\nopt-level=3\n'
+        )
+        (source / "pyproject.toml").write_text(
+            '[tool.maturin]\nmanifest-path="binding/Cargo.toml"\n'
+        )
+        crate(
+            source / "binding", "volas-python", version,
+            '[dependencies]\nvolas-core={path="../core"' + member_features + '}\n'
+            + third_party,
+        )
+        crate(source / "core", "volas-core", version, '[features]\nengine=[]\n')
+        B.run_child(
+            ["cargo", "generate-lockfile", "--offline"],
+            cwd=source, env=clean_env(), check=True, capture_output=True,
+        )
+        ident, _ = B.identity(source, HOST)
+        return site(tmp_path / label, source=ident["source"], config=ident["configuration"])
+
+    base = build_site("base", "0.0.1", 'external={path="../../external"}\n')
+    head = build_site("head", "0.0.1")
+    pair = validate(base, head)
+    assert pair["base"]["identity"]["source"] != pair["head"]["identity"]["source"]
+    assert pair["head"]["identity"]["configuration"]["workspace_features"] == {}
+
+    bumped = build_site("bumped", "0.0.2")
+    assert validate(head, bumped)["comparison"] == "regression"
+
+    enabled = build_site("enabled", "0.0.1", member_features=',features=["engine"]')
+    meta = json.loads((enabled / "volas-build.json").read_text())
+    assert meta["identity"]["configuration"]["workspace_features"] == {
+        "volas-core": [["engine"]],
+    }
+    with pytest.raises(ValueError, match="build provenance mismatch"):
+        validate(head, enabled)
 
 
 def test_argv_validator_has_one_required_trace_protocol():

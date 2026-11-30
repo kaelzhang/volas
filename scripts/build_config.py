@@ -355,6 +355,44 @@ def trace_codegen(mode, is_target, target, config):
     return owned
 
 
+def workspace_features(root, target):
+    """Record active feature sets by crate, independent of source paths and versions."""
+    tree = out(
+        [
+            "cargo",
+            "tree",
+            "--locked",
+            "--target",
+            target,
+            "-p",
+            "volas-python",
+            "--edges",
+            "normal,build",
+            "--depth",
+            "workspace",
+            "--prefix",
+            "none",
+            "--color",
+            "never",
+            "--format",
+            "{p}|{f}",
+        ],
+        cwd=root,
+    )
+    by_crate = {}
+    for line in tree.splitlines():
+        package, enabled = line.removesuffix(" (*)").rsplit("|", 1)
+        name = package.split(maxsplit=1)[0]
+        features = tuple(sorted(enabled.split(","))) if enabled else ()
+        by_crate.setdefault(name, set()).add(features)
+    # A crate can be built with distinct host and target feature sets.
+    return {
+        name: [list(features) for features in sorted(sets)]
+        for name, sets in sorted(by_crate.items())
+        if any(sets)
+    }
+
+
 def configuration(root, target, log):
     import tomllib
 
@@ -373,26 +411,10 @@ def configuration(root, target, log):
         "include",
     }:
         raise ValueError("unbound maturin configuration rejected")
-    features = out(
-        [
-            "cargo",
-            "tree",
-            "--locked",
-            "--target",
-            target,
-            "-p",
-            "volas-python",
-            "--prefix",
-            "none",
-            "--format",
-            "{p} features={f}",
-        ],
-        cwd=root,
-    ).replace(str(root), "<source>")
     return {
         "flags": flags,
         "release": profile,
-        "features": features,
+        "workspace_features": workspace_features(root, target),
         "tools": tools(),
         "deployment_target": os.environ.get("MACOSX_DEPLOYMENT_TARGET"),
     }

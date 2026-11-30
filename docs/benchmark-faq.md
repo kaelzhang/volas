@@ -40,6 +40,13 @@ The geometric-mean ratio limit is 1.10; the individual-item limit is 1.60.
 Items below the 5 µs floor are summed by section **within each pair**, then gated
 using the median paired ratio with the same limits.
 
+The regression comparison requires matching compiler flags, release profile,
+toolchain, target, Python ABI, build mode and enabled Cargo features of the
+workspace crates in the wheel build. Changes to the third-party Cargo
+dependency graph are part of the source revision being compared. If reusing a
+`BASE_SITE`, build it with the current release driver so both manifests use
+the same schema.
+
 The API section includes DataFrame and Series Arrow import / export and DLPack
 import / export at the API fixture length and 1,000,000 rows. Arrow frames carry
 five dense float64 columns. Setup is outside timing; exports use owned dense

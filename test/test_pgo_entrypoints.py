@@ -18,11 +18,11 @@ def site(path, mode="normal", source="same", config=None):
     config = config or {
         "flags": [],
         "release": {"lto": True, "codegen-units": 1, "opt-level": 3},
-        "features": "extension-module",
+        "workspace_features": {"volas-python": [["extension-module"]]},
         "tools": {"rustc": "pinned"},
     }
     data = {
-        "schema": 2,
+        "schema": 3,
         "mode": mode,
         "flags": config["flags"],
         "identity": {"source": source, "configuration": config},
@@ -53,8 +53,17 @@ def test_pair_contract_actually_exercises_native_guard(tmp_path, monkeypatch):
     assert calls, "pair tests bypassed real native hash validation"
 
 
-@pytest.mark.parametrize("damage", ["native", "schema", "flags", "release", "mode"])
-def test_cpu_entry_rejects_before_manifest_or_worker(tmp_path, damage):
+@pytest.mark.parametrize(("damage", "message"), [
+    ("native", "library identity mismatch"),
+    ("schema", "requires a final normal/use build"),
+    ("old_schema", "requires a final normal/use build"),
+    ("flags", "build provenance mismatch"),
+    ("release", "build provenance mismatch"),
+    ("tools", "build provenance mismatch"),
+    ("workspace_features", "build provenance mismatch"),
+    ("mode", "requires matching build modes"),
+])
+def test_cpu_entry_rejects_before_manifest_or_worker(tmp_path, damage, message):
     base, head = site(tmp_path / "base"), site(tmp_path / "head")
     meta = head / "volas-build.json"
     data = json.loads(meta.read_text())
@@ -62,10 +71,16 @@ def test_cpu_entry_rejects_before_manifest_or_worker(tmp_path, damage):
         (head / "volas_rs.so").write_bytes(b"corrupt")
     elif damage == "schema":
         data["schema"] = 900
+    elif damage == "old_schema":
+        data["schema"] = 2
     elif damage == "flags":
         data["identity"]["configuration"]["flags"] = ["-Ctarget-feature=-crc,+crc"]
     elif damage == "release":
         data["identity"]["configuration"]["release"]["lto"] = "thin"
+    elif damage == "tools":
+        data["identity"]["configuration"]["tools"]["rustc"] = "different"
+    elif damage == "workspace_features":
+        data["identity"]["configuration"]["workspace_features"] = {}
     else:
         data["mode"] = "use"
         data["profile_sha256"] = "profile"
@@ -83,6 +98,7 @@ def test_cpu_entry_rejects_before_manifest_or_worker(tmp_path, damage):
         capture_output=True,
     )
     assert result.returncode != 0
+    assert message in result.stderr
     assert "NO_MANIFEST" not in result.stderr and "worker" not in result.stdout
     assert not (tmp_path / "output.builds.json").exists()
 
