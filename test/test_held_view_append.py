@@ -12,7 +12,7 @@ Storage identity is checked by address, never by a timer.
 import numpy as np
 import pytest
 
-from volas import DataFrame
+from volas import NA, DataFrame
 
 OHLCV = ("open", "high", "low", "close", "volume")
 T0 = np.datetime64("2026-01-01T00:00", "ns")
@@ -156,3 +156,68 @@ def test_a_held_string_or_integer_column_is_a_snapshot_too():
     assert held["qty"].to_list() == [1, 2, 3]
     assert held["px"].to_list() == [1.0, 2.0, 3.0]
     assert df["sym"].to_list()[-1] == "s11" and len(df) == 11
+
+
+def _qty(i):
+    """The test rows' nullable quantity: missing every seventh row."""
+    return None if i % 7 == 0 else i
+
+
+def _qty_frame(lo, hi, index):
+    qty = [_qty(i) for i in range(lo, hi)]
+    cells = {"px": np.arange(lo, hi, dtype=float), "qty": [NA if q is None else q for q in qty]}
+    if index == "range":
+        return DataFrame(cells)
+    return DataFrame(cells, index=T0 + np.arange(lo, hi) * MINUTE)
+
+
+def _qty_list(lo, hi):
+    return [NA if _qty(i) is None else _qty(i) for i in range(lo, hi)]
+
+
+@pytest.mark.parametrize("index", ["range", "datetime"])
+def test_held_snapshots_of_a_nullable_column_never_see_later_bars(index):
+    """A missing-value mask is a view like its values: every bar's Series stays the
+    snapshot of its moment while appends cross several 64-row mask words."""
+    df = _qty_frame(0, N, index)
+    held = []
+    for i in range(N, N + 150):
+        held.append((i, df["qty"]))
+        df.append(_qty_frame(i, i + 1, index))
+    for rows, series in held:
+        assert series.to_list() == _qty_list(0, rows), f"the snapshot of {rows} rows changed"
+    assert df["qty"].to_list() == _qty_list(0, N + 150)
+    assert df["qty"].to_list() == _qty_frame(0, N + 150, index)["qty"].to_list()
+
+
+@pytest.mark.parametrize("rows", [N + 7, N + 8])
+def test_a_forming_rewrite_of_a_masked_cell_is_invisible_to_a_held_view(rows):
+    """The forming row's presence flips in place; the held view keeps its own."""
+    df = _qty_frame(0, rows, "datetime")
+    held = df["qty"]
+    snapshot = held.to_list()
+    for tick in range(4):
+        qty = NA if tick % 2 == 0 else 5 + tick
+        df.append(DataFrame({"px": [0.5], "qty": [qty]}, index=[T0 + (rows - 1) * MINUTE]))
+        last = df["qty"].to_list()[-1]
+        assert last is NA if tick % 2 == 0 else last == qty
+    assert held.to_list() == snapshot
+    assert df["qty"].to_list()[:-1] == snapshot[:-1]
+
+
+def test_held_series_keep_their_string_index_while_labelled_bars_append():
+    """String labels are views too: each Series keeps the labels of its moment, the
+    frame appends new labels and revises the forming one in place of a copy."""
+    label = lambda i: f"s{i:05d}"
+    df = DataFrame({"px": np.arange(N, dtype=float)}, index=[label(i) for i in range(N)])
+    held = []
+    for i in range(N, N + 40):
+        held.append((i, df["px"]))
+        df.append(DataFrame({"px": [float(i)]}, index=[label(i)]))
+        df.append(DataFrame({"px": [float(i) + 0.5]}, index=[label(i)]))     # the forming bar, revised
+    for rows, series in held:
+        assert list(series.index) == [label(i) for i in range(rows)]
+        assert series.to_list()[-1] == (rows - 1 if rows == N else rows - 1 + 0.5)
+    assert list(df.index) == [label(i) for i in range(N + 40)]
+    assert df["px"].to_list() == [float(i) for i in range(N)] + [i + 0.5 for i in range(N, N + 40)]
+    assert df.loc[label(N + 20), "px"] == N + 20.5
