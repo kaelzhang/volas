@@ -47,7 +47,7 @@ fn obv_move(prev: f64, real: f64, volume: f64) -> f64 {
     select_unpredictable(ordered_move, moved, -0.0)
 }
 
-/// Final OBV state `[running_obv, prev_real]` after a full [`obv`] compute over
+/// Final OBV state `[running_obv, scale, prev_real]` after a full [`obv`] compute over
 /// `real`/`volume` — the seed an [`obv_resume`] needs to continue at row `n`.
 /// Mirrors [`obv`]'s recurrence exactly (seed `obv = volume[0]`, `prev = real[0]`).
 /// `None` for an empty series (no state to carry).
@@ -97,9 +97,9 @@ pub fn adosc_final_state(
 }
 
 /// Resume OBV from a carried state over the new rows `[from, n)`, bit-identical to
-/// a full [`obv`] recompute. `state = [running_obv, prev_real]` is the internal
+/// a full [`obv`] recompute. `state = [running_obv, scale, prev_real]` is the internal
 /// state as of row `from - 1` (the last valid row). Appends rows `[from, n)` to
-/// `out` and returns the new `[running_obv, prev_real]` state as of row `n - 1`.
+/// `out` and returns the updated state as of row `n - 1`.
 ///
 /// `from >= 1` always (a fresh compute, `from == 0`, uses [`obv`] directly), and
 /// the recurrence reads only `real[from..]`/`volume[from..]` plus the carried
@@ -107,6 +107,33 @@ pub fn adosc_final_state(
 /// slice that retained none of the pre-`from` rows.
 /// Appends rows `[from, n)` to `out` and returns the carried state.
 pub fn obv_resume(
+    real: &[f64],
+    volume: &[f64],
+    from: usize,
+    state: &[f64; 3],
+    out: &mut Vec<f64>,
+) -> Vec<f64> {
+    if state[1] == 0.0 {
+        let start = out.len();
+        let [mut total, _, mut prev] = *state;
+        out.extend((from..real.len()).map(|i| {
+            total += obv_move(prev, real[i], volume[i]);
+            prev = real[i];
+            total
+        }));
+        // A non-finite sum stays non-finite in plain arithmetic. Only this span
+        // needs to run again with the recoverable running total.
+        if total.is_finite() {
+            return Total::of(total).state_with(&[prev]);
+        }
+        out.truncate(start);
+    }
+    obv_resume_scaled(real, volume, from, state, out)
+}
+
+#[cold]
+#[inline(never)]
+fn obv_resume_scaled(
     real: &[f64],
     volume: &[f64],
     from: usize,
@@ -470,6 +497,25 @@ mod tests {
         assert!(obv_final_state(&[], &[]).is_none()); // volume.rs:38
         assert!(ad_final_state(&[], &[], &[], &[]).is_none()); // volume.rs:55
         assert!(adosc_final_state(&[], &[], &[], &[], 3, 10).is_none()); // volume.rs:77
+    }
+
+    #[test]
+    fn obv_resume_preserves_an_output_prefix_and_a_scale_crossing() {
+        let large = 2.0_f64.powi(1022);
+        let close = [1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0, 2.0];
+        let volume = [large, large, large, large, large, large, large, 1.0];
+        let full = obv(&close, &volume);
+        assert_eq!(full[3], f64::INFINITY);
+        assert_eq!(full[4], 3.0 * large);
+        let wanted_state = obv_final_state(&close, &volume).unwrap();
+        for from in 1..=close.len() {
+            let state = obv_final_state(&close[..from], &volume[..from]).unwrap();
+            let mut out = vec![-1.0];
+            let next = obv_resume(&close, &volume, from, state.as_slice().try_into().unwrap(), &mut out);
+            assert_eq!(out[0], -1.0);
+            assert_bits(&out[1..], &full[from..], "OBV resumed values");
+            assert_bits(&next, &wanted_state, "OBV resumed state");
+        }
     }
 
     /// Each resume, fed the carried state of a full compute over the head, reproduces
