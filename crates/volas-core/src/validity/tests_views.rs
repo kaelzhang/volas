@@ -126,8 +126,7 @@ fn mask_snapshots_stay_fixed_under_a_concurrent_writer() {
 }
 
 #[test]
-#[cfg(debug_assertions)]
-#[should_panic(expected = "validity word 2 is out of bounds for a mask of 70 bits")]
-fn a_bit_past_the_last_word_is_a_checked_build_error() {
+#[should_panic(expected = "validity index 133 out of bounds for length 70")]
+fn a_bit_past_the_last_word_is_out_of_bounds() {
     Bitmap::all_valid(70).get(128 + 5);
 }

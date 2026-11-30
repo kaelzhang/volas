@@ -101,6 +101,8 @@ assert_eq!(checked.unwrap(), volume);
 assert!(Column::i64_with(vec![1], Validity::from_valid_iter(3, [true, false, true])).is_err());
 ```
 
+在所有构建模式下，`Column::is_valid` 和 `Bitmap::get` 收到越界下标都会触发 panic。`Validity::is_valid` 会检查实际位图的长度。独立的全有效掩码没有长度，读取对应列时才会检查行下标。
+
 指标的预热行也是 NA——例如 2 周期 SMA 在头部有一个 NA 行：
 
 ```rust

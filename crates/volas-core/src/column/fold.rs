@@ -6,15 +6,15 @@
 //! aggregation exactly, for every dtype.
 //!
 //! The rules, held here once:
-//! - support ([`CombineOp::supports`], contract #24): `first` / `last` any dtype,
+//! - support ([`CombineOp::supports`]): `first` / `last` any dtype,
 //!   `max` / `min` the numeric dtypes and datetime, `sum` the numeric dtypes; each
 //!   keeps its column's dtype;
-//! - missing values (contract #23): an aggregate is missing as soon as any of the
+//! - missing values: an aggregate is missing as soon as any of the
 //!   period's values is — `first` / `last` / `max` / `min` / `sum` alike, never a
 //!   skipped value, non-finite inputs included, whatever payload a missing cell holds;
-//! - an integer `sum` is checked (contract #25): an overflow raises;
+//! - an integer `sum` is checked: an overflow raises;
 //! - a source of another dtype converts to the cell's dtype losslessly first
-//!   (contract #20) — never truncated or saturated.
+//!   — never truncated or saturated.
 
 use super::*;
 use crate::buffer::Float;
@@ -37,7 +37,7 @@ pub enum CombineOp {
 }
 
 impl CombineOp {
-    /// The aggregation support table (contract #24), owned here once: `first` /
+    /// The aggregation support table, owned here once: `first` /
     /// `last` (`Keep` / `Replace`) take any dtype; `max` / `min` the four numeric
     /// dtypes and datetime; `sum` the four numeric dtypes only (a sum of instants is
     /// not an instant). Each keeps its column's dtype.
@@ -93,12 +93,25 @@ impl Column {
 
     /// Whether this cell is a missing aggregation input. Raw storage validity is
     /// unchanged; floating inputs use the shared non-finite computation rule.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `row >= self.len()`.
     #[inline]
     pub fn is_missing_input(&self, row: usize) -> bool {
         match self {
             Column { data: ColumnData::F64(s) } => s[row].is_missing_value(),
             Column { data: ColumnData::F32(s) } => s[row].is_missing_value(),
             _ => !self.is_valid(row),
+        }
+    }
+
+    #[inline]
+    fn is_missing_input_in_bounds(&self, row: usize) -> bool {
+        match self {
+            Column { data: ColumnData::F64(s) } => s[row].is_missing_value(),
+            Column { data: ColumnData::F32(s) } => s[row].is_missing_value(),
+            _ => !self.is_valid_in_bounds(row),
         }
     }
 
@@ -192,7 +205,7 @@ impl Column {
         if src.dtype() != self.dtype() || !op.supports(self.dtype()) {
             return self.fold_converted(row, op, src, src_row, true);
         }
-        if src.is_missing_input(src_row) {
+        if src.is_missing_input_in_bounds(src_row) {
             return self.set_missing_at(row);
         }
         self.write_present(row, src, src_row)
@@ -220,10 +233,10 @@ impl Column {
             (Column { data: ColumnData::F64(buf) }, Column { data: ColumnData::F64(s) }) => float_fold(buf, row, op, s[r]),
             (Column { data: ColumnData::F32(buf) }, Column { data: ColumnData::F32(s) }) => float_fold(buf, row, op, s[r]),
             (Column { data: ColumnData::I64(buf, val) }, Column { data: ColumnData::I64(s, sv) }) => {
-                int_step(buf, val, row, op, s[r], sv.is_valid(r), DType::I64)?
+                int_step(buf, val, row, op, s[r], sv.is_valid_in_bounds(r), DType::I64)?
             }
             (Column { data: ColumnData::I32(buf, val) }, Column { data: ColumnData::I32(s, sv) }) => {
-                int_step(buf, val, row, op, s[r], sv.is_valid(r), DType::I32)?
+                int_step(buf, val, row, op, s[r], sv.is_valid_in_bounds(r), DType::I32)?
             }
             (Column { data: ColumnData::Datetime(buf) }, Column { data: ColumnData::Datetime(s) }) if op != CombineOp::Sum => {
                 if let Some(v) = instant_step(op, buf[row], s[r]) {
@@ -244,10 +257,10 @@ impl Column {
     #[cold]
     #[inline(never)]
     fn combine_endpoint(&mut self, row: usize, op: CombineOp, src: &Column, r: usize) -> Result<()> {
-        if !self.is_valid(row) {
+        if !self.is_valid_in_bounds(row) {
             return Ok(()); // a missing aggregate stays missing
         }
-        if !src.is_valid(r) {
+        if !src.is_valid_in_bounds(r) {
             return self.set_missing_at(row);
         }
         if op == CombineOp::Replace {
@@ -262,7 +275,7 @@ impl Column {
     /// the same canonical missing value as `reduce_into`. This preserves even NaN
     /// payloads and signed zeros when a cached prefix replaces a full re-reduction.
     pub(crate) fn combine_reduced_at(&mut self, row: usize, op: CombineOp, src: &Column, r: usize, had_missing: bool) -> Result<()> {
-        if op.is_endpoint() && (!self.is_valid(row) || src.is_missing_input(r)) {
+        if op.is_endpoint() && (!self.is_valid_in_bounds(row) || src.is_missing_input_in_bounds(r)) {
             return self.set_missing_at(row);
         }
         if !op.is_endpoint() {
@@ -458,7 +471,7 @@ impl Column {
     }
 
     /// Off the live path: the support table's error for an unsupported `op`, else
-    /// `src[src_row]` converted losslessly to this column's dtype (contract #20) and
+    /// `src[src_row]` converted losslessly to this column's dtype and
     /// then initialized (`init`) or combined into cell `row`.
     #[cold]
     #[inline(never)]
@@ -740,7 +753,7 @@ fn int_step<T: crate::buffer::Element + Copy + Into<i64> + TryFrom<i64>>(
     x_valid: bool,
     dtype: DType,
 ) -> Result<()> {
-    if !val.is_valid(row) {
+    if !val.is_valid_in_bounds(row) {
         return Ok(()); // a missing aggregate stays missing
     }
     if !x_valid {

@@ -104,8 +104,19 @@ impl Bitmap {
         self.full.get(w).copied().unwrap_or(self.last)
     }
 
-    /// Whether element `i` is present (valid). `i` is assumed in bounds.
+    /// Whether element `i` is present (valid).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i >= self.len()`.
     pub fn get(&self, i: usize) -> bool {
+        assert!(i < self.len, "validity index {i} out of bounds for length {}", self.len);
+        self.get_in_bounds(i)
+    }
+
+    #[inline]
+    fn get_in_bounds(&self, i: usize) -> bool {
+        debug_assert!(i < self.len);
         (self.word(i / 64) >> (i % 64)) & 1 == 1
     }
 
@@ -113,7 +124,7 @@ impl Bitmap {
     /// count. `i` in bounds. The last word is this view's own; a full word is
     /// written in place unless a snapshot can read it, which copies first.
     pub(crate) fn set(&mut self, i: usize, valid: bool) {
-        if self.get(i) == valid {
+        if self.get_in_bounds(i) == valid {
             return;
         }
         let (w, bit) = (i / 64, 1u64 << (i % 64));
@@ -214,11 +225,23 @@ impl Validity {
         Validity::from_bitmap(Bitmap::from_valid_iter(len, valid))
     }
 
-    /// Whether element `i` is present. Dense ⇒ always true. `i` in bounds.
+    /// Whether element `i` is present. A standalone dense mask has no length
+    /// and reports every position as present. Use [`crate::Column::is_valid`]
+    /// to check a position against its column even when the mask is dense.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a backing bitmap exists and `i` is outside its length.
     pub fn is_valid(&self, i: usize) -> bool {
+        self.0.as_ref().is_none_or(|bm| bm.get(i))
+    }
+
+    /// Read a cell whose bounds the owning column has established.
+    #[inline]
+    pub(crate) fn is_valid_in_bounds(&self, i: usize) -> bool {
         match &self.0 {
             None => true,
-            Some(bm) => bm.get(i),
+            Some(bm) => bm.get_in_bounds(i),
         }
     }
 
@@ -295,7 +318,7 @@ impl Validity {
         let count = rows.len();
         let bitmap = Arc::make_mut(self.0.get_or_insert_with(|| Arc::new(Bitmap::all_valid(len))));
         bitmap.grow_missing(count);
-        for (offset, row) in rows.enumerate() { if source.is_valid(row) { bitmap.set(len + offset, true); } }
+        for (offset, row) in rows.enumerate() { if source.is_valid_in_bounds(row) { bitmap.set(len + offset, true); } }
         self.finish_growth();
     }
 
@@ -447,7 +470,7 @@ mod tests {
         assert!(!v.is_valid(1) && v.is_valid(0));
         v.set(1, 3, true).unwrap(); // Some(bitmap) branch -> back to present
         assert!(v.is_valid(1));
-        // Clearing the LAST hole re-collapses to dense (C1): the `Some ⇒ has a
+        // Clearing the LAST hole re-collapses to dense: the `Some ⇒ has a
         // missing value` invariant holds, so has_nulls/null_count stay canonical.
         assert!(!v.has_nulls() && v.bitmap().is_none() && v.null_count() == 0);
     }

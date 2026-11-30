@@ -175,6 +175,10 @@ assert_eq!(checked.unwrap(), volume);
 assert!(Column::i64_with(vec![1], Validity::from_valid_iter(3, [true, false, true])).is_err());
 ```
 
+In every build, out-of-range reads panic in `Column::is_valid` and `Bitmap::get`. A
+`Validity::is_valid` read checks the backing bitmap's length when it has one. A
+standalone dense mask has no length, so read it through its column to check bounds.
+
 Indicator warm-up rows are NA too — e.g. a 2-period SMA has one NA row at the head:
 
 ```rust

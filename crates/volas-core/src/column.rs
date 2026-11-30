@@ -210,15 +210,25 @@ impl Column {
 
     /// Whether the value at `i` is present (not `volas.NA`). Each dtype reads its
     /// natural missing representation: a float `NaN`, an int/bool validity mask,
-    /// or a datetime `NaT` (`i64::MIN`). `i` is assumed in bounds.
+    /// or a datetime `NaT` (`i64::MIN`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i >= self.len()`.
     pub fn is_valid(&self, i: usize) -> bool {
+        assert!(i < self.len(), "column row index {i} out of bounds for length {}", self.len());
+        self.is_valid_in_bounds(i)
+    }
+
+    #[inline]
+    pub(crate) fn is_valid_in_bounds(&self, i: usize) -> bool {
         match self {
             Column { data: ColumnData::F64(v) } => !v[i].is_nan(),
             Column { data: ColumnData::F32(v) } => !v[i].is_nan(),
             Column { data: ColumnData::Bool(_, val) }
             | Column { data: ColumnData::I64(_, val) }
             | Column { data: ColumnData::I32(_, val) }
-            | Column { data: ColumnData::Str(_, val) } => val.is_valid(i),
+            | Column { data: ColumnData::Str(_, val) } => val.is_valid_in_bounds(i),
             Column { data: ColumnData::Datetime(v) } => v[i] != i64::MIN,
         }
     }
@@ -416,7 +426,7 @@ impl Column {
     /// The values as `f64` for an operation computed in float64 (`op` names it in
     /// the error): mean / var / std / quantiles / moments / corr / cov / the math
     /// transforms / true division / the window aggregations. A present int64 with
-    /// `|x| > 2^53` raises ([`outside_f64_domain`], contract #26) — its float64
+    /// `|x| > 2^53` raises ([`outside_f64_domain`]) — its float64
     /// image is not the value, so the result would not be a function of the input.
     /// int32 / bool / float inputs always fit; missing cells read as `NaN`.
     pub fn to_f64_domain(&self, op: &str) -> Result<Vec<f64>> {
@@ -629,7 +639,7 @@ fn append_validity(av: &mut Validity, alen: usize, bv: &Validity, rows: std::ops
 }
 
 /// Sum of the present values in their element type (skip `volas.NA`), checked
-/// (an overflow is an error, contract #25). Dense ⇒ the plain kernel.
+/// (an overflow is an error). Dense ⇒ the plain kernel.
 fn sum_valid<T: Numeric>(v: &[T], val: &Validity) -> Result<T> {
     if !val.has_nulls() {
         return stats::sum(v);
@@ -720,7 +730,7 @@ fn cum_valid<T: Copy>(
 
 /// Dtype-preserving cumulative for a numeric column: the dense kernel when fully
 /// present, else a skip-and-propagate fold carrying the input validity through.
-/// `op` is checked: a `None` step is an overflow error named `name` (#25).
+/// `op` is checked: a `None` step is an overflow error named `name`.
 fn cum<T: Numeric>(
     v: &[T],
     val: &Validity,
@@ -764,9 +774,8 @@ fn clip_vec<T: Numeric>(v: &[T], lo: Option<f64>, hi: Option<f64>) -> Vec<T> {
 }
 
 /// Integer floor division (toward negative infinity, unlike Rust's truncating
-/// `/`); `None` for the one overflowing quotient, `i64::MIN // -1` (contract #25;
-/// NumPy wraps it). The divisor is non-zero (callers route a zero divisor through
-/// the float path).
+/// `/`). Returns `None` for the overflowing quotient `i64::MIN // -1`, which
+/// NumPy wraps. Callers route a zero divisor through the float path.
 fn ifloordiv(a: i64, b: i64) -> Option<i64> {
     let q = a.checked_div(b)?;
     let r = a % b; // cannot overflow: the only overflowing pair failed above
@@ -872,7 +881,7 @@ fn float_output<T: Copy, U>(a: &[T], b: &[T], f: impl Fn(T, T) -> U) -> Vec<U> {
 
 /// Element-wise `a ∘ b` for `Add` / `Sub` / `Mul` over the positions `valid`
 /// marks present: checked, so an integer overflow at a present position is an
-/// error (contract #25); a missing position holds a `0` placeholder (masked by the
+/// error; a missing position holds a `0` placeholder (masked by the
 /// result validity) and is never computed, so its payload cannot raise.
 fn binary_kernel<T: Numeric>(a: &[T], b: &[T], op: BinOp, valid: &Validity) -> Result<Vec<T>> {
     type Op<T> = fn(T, T) -> Option<T>;
