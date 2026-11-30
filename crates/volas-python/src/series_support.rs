@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PySlice;
+use pyo3::types::{PySlice, PyString};
 use volas_core::{
     fits, BinOp, BoolOp, CmpOp, Column, DType, Index, Series,
 };
@@ -240,23 +240,22 @@ pub(crate) fn argext(col: &Column, want_max: bool) -> PyResult<usize> {
         .ok_or_else(|| PyValueError::new_err("Encountered all NA values"))
 }
 
-/// A boolean mask / condition column as a `Vec<bool>`, rejecting any missing
-/// cell through the core truth owner ([`Column::truth_at`]). A
+/// A boolean mask / condition column as a `Vec<bool>`, rejecting any missing cell. A
 /// missing condition is an *unknown* signal — silently reading it as `False`
 /// would drop a row (filtering) or fill it in the `False` direction (`where` /
 /// `mask`) exactly like a deliberate negative, which in a live system turns a
 /// data gap into a trade signal. The user must fill or drop the NA first.
 pub(crate) fn bool_mask_vec(col: &Column) -> PyResult<Vec<bool>> {
-    (0..col.len())
-        .map(|i| {
-            col.truth_at(i).ok_or_else(|| {
-                PyValueError::new_err(
-                    "boolean mask/condition contains volas.NA; an unknown signal is not \
-                     treated as False — fill or drop the NA before masking",
-                )
-            })
-        })
-        .collect()
+    let ColumnView::Bool(values, validity) = col.view() else {
+        return Err(PyTypeError::new_err("boolean mask/condition must be a boolean column"));
+    };
+    if validity.has_nulls() {
+        return Err(PyValueError::new_err(
+            "boolean mask/condition contains volas.NA; an unknown signal is not \
+             treated as False — fill or drop the NA before masking",
+        ));
+    }
+    Ok(values.to_vec())
 }
 
 /// A recognized boolean-mask key's values. A NumPy bool array is read by value
@@ -276,6 +275,9 @@ pub(crate) fn bool_mask_key<'a>(
     key: &Bound<'_, PyAny>,
     labels: impl FnOnce() -> PyResult<std::borrow::Cow<'a, Index>>,
 ) -> PyResult<Option<BoolMask>> {
+    if key.is_instance_of::<PyString>() || key.is_instance_of::<PySlice>() {
+        return Ok(None);
+    }
     if let Ok(s) = key.extract::<PyRef<PySeries>>() {
         return Ok(match s.inner.data().view() {
             ColumnView::Bool(..) => {

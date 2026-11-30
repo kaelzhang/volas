@@ -184,8 +184,8 @@ impl PyDataFrame {
         // column name or directive — materialize + auto-refresh a stale cached
         // directive (O(lookback), not O(n)) on the physical frame, then present the
         // result sliced to the logical M view.
-        if let Ok(name) = key.extract::<String>() {
-            let cached = self.materialize_refresh(&name)?;
+        if let Ok(name) = key.extract::<&str>() {
+            let cached = self.materialize_refresh(name)?;
             return Ok(Py::new(py, self.present_cached(cached)?)?.into_any());
         }
         // list of names / directives — each entry auto-refreshes exactly like the
