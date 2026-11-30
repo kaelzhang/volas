@@ -471,6 +471,7 @@ pub fn rolling_max(data: &[f64], period: usize) -> Vec<f64> {
 /// The length of [`mean_std_row`]'s resumable state: the [`Slide`] of `[Σx, Σ(x − K)²]`.
 pub(crate) const MEAN_STD_STATE: usize = Slide::<2>::STATE;
 
+volas_core::fma_dispatch! {
 /// The window statistics of [`rolling_mean_std`] at row `i` of `data`, resumed from
 /// `slide` (`[Σx, Σ(x − K)²]` over the window's finite rows, `K` the value at the
 /// window's anchor row — [`shift_row`]): `(mean, std)`.
@@ -496,6 +497,7 @@ pub(crate) fn mean_std_row(
         }),
         Window::Bad => dispersion::window_mean_std_of((i + 1 - period..=i).map(&term), k, p, denom),
     }
+}
 }
 
 mod dispersion;

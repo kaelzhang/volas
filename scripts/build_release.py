@@ -40,7 +40,7 @@ from scripts.build_config import (  # noqa: E402
     validate_flags,
 )
 from scripts.pgo_diagnostics import audit, coverage  # noqa: E402
-from scripts import build_install, pgo_dependencies  # noqa: E402
+from scripts import build_install, pgo_dependencies, release_artifacts  # noqa: E402
 from scripts.toolchain import RUST, MATURIN  # noqa: E402
 
 
@@ -85,12 +85,12 @@ def output(cmd, **kwargs):
 
 
 def source_hash(root):
-    paths = [
+    paths = [root / n for n in ("Cargo.toml", "Cargo.lock", "pyproject.toml")]
+    paths += [
         root / n
-        for n in ("Cargo.toml", "Cargo.lock", "pyproject.toml", ".cargo/config.toml")
+        for n in (".cargo/config.toml", "rust-toolchain.toml")
+        if (root / n).is_file()
     ]
-    if (root / "rust-toolchain.toml").is_file():
-        paths.append(root / "rust-toolchain.toml")
     paths += sorted((root / "crates").rglob("*.rs")) + sorted(
         (root / "crates").rglob("Cargo.toml")
     )
@@ -129,6 +129,7 @@ def identity(root, target):
         DRIVER / "scripts/toolchain.py",
         DRIVER / "rust-toolchain.toml",
         DRIVER / "scripts/release_smoke.py",
+        DRIVER / "scripts/release_artifacts.py",
         DRIVER / "scripts/rustc_record.py",
         DRIVER / "scripts/pgo_diagnostics.py",
         DRIVER / "scripts/pgo_dependencies.py",
@@ -268,6 +269,8 @@ def build(root, artifacts, mode, target, ident, profile=None):
     feedback = (
         stage / "raw" if mode == "generate" else profile if mode == "use" else None
     )
+    # No build-machine path enters the library (see scripts/release_artifacts.py).
+    flags += release_artifacts.rustflags(root, release_artifacts.cargo_home())
     resolved = [*base, *flags]
     validate_flags(
         resolved,
@@ -298,6 +301,11 @@ def build(root, artifacts, mode, target, ident, profile=None):
     with zipfile.ZipFile(wheel) as z:
         if not any(n.endswith(".pyi") for n in z.namelist()):
             raise ValueError("wheel missing stubs")
+    if mode != "generate":
+        # A deliverable wheel carries no build-machine path. The instrumented training
+        # build is never delivered: it records profiles under its own stage directory.
+        release_artifacts.normalize(wheel, root)
+        release_artifacts.check([wheel], root, release_artifacts.cargo_home())
     lib = install(wheel, stage / "site", root, stage / "install.log")
     manifest = {
         "schema": 2,
@@ -502,6 +510,7 @@ def main():
         sdists = list((artifacts / "sdist").glob("*.tar.gz"))
         if len(sdists) != 1:
             raise ValueError("expected exactly one source distribution")
+        release_artifacts.check(sdists, root, release_artifacts.cargo_home())
         delivery += sdists
     write(
         artifacts / "delivery.json",

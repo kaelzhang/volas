@@ -158,9 +158,10 @@ pub fn stoch_d_default_sma(high: &[f64], low: &[f64], close: &[f64], _origin: us
     stoch_d_sma_fused::<2>(high, low, close)
 }
 
+volas_core::fma_dispatch! {
 /// The fused default stochastic smoothing: each
 /// 3-bar SMA is `kernels::sma`'s fast path over the line it smooths ([`StreamMean`]).
-fn stoch_d_sma_fused<const STAGES: usize>(
+fn stoch_d_sma_fused[const STAGES: usize]::[STAGES](
     high: &[f64],
     low: &[f64],
     close: &[f64],
@@ -270,6 +271,7 @@ fn stoch_d_sma_fused<const STAGES: usize>(
     }
     Some(out)
 }
+}
 
 fn stoch_fastk_same_series_small_window(data: &[f64], period: usize) -> Option<Vec<f64>> {
     let n = data.len();
@@ -366,6 +368,7 @@ pub fn stochrsi_from_rsi(rsi: &[f64], fastk_period: usize) -> Vec<f64> {
     fk
 }
 
+volas_core::fma_dispatch! {
 /// Default STOCHRSI `.d` (`rsi=14, fastk=5, fastd=3, SMA`) with the stochastic
 /// and D-smoothing stages fused over the finite RSI tail. RSI itself remains the
 /// single recursive source of truth; this only removes the intermediate fastK Vec.
@@ -448,6 +451,7 @@ pub fn stochrsi_d_default_sma(close: &[f64], _origin: usize) -> Option<Vec<f64>>
         today += 1;
     }
     Some(out)
+}
 }
 
 

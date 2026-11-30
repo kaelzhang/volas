@@ -81,9 +81,8 @@ impl TimeFrame {
 
     /// The UTC epoch-ns instant at which the period holding `ns` **starts** on
     /// `tz`'s local grid — at once the period's identity (two instants share a
-    /// period iff their starts are equal) and its bar label (owner decision
-    /// 2026-06-12: a bar is labelled with its grid period start, origin + n·delta,
-    /// never its first raw timestamp).
+    /// period iff their starts are equal) and its bar label (a bar is labelled with
+    /// its grid period start, origin + n·delta, never its first raw timestamp).
     ///
     /// - **Sub-day** frames bucket by real instants on the local grid anchored at
     ///   local midnight (a 15-minute bar starts at :00/:15/:30/:45, multi-hour bars
@@ -266,7 +265,7 @@ mod tests {
     use volas_core::datetime;
 
     /// `period_start` floors an off-grid instant to its grid origin + n·delta
-    /// for every frame kind — the bar-label contract (owner decision 2026-06-12).
+    /// for every frame kind — a bar's label is its grid period start.
     #[test]
     fn period_start_floors_to_the_grid() {
         let ns = datetime::parse_ns("2024-05-22 13:47:23").unwrap(); // a Wednesday

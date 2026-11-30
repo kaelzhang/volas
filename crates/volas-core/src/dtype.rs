@@ -27,9 +27,9 @@ pub enum DType {
 }
 
 impl DType {
-    /// Every dtype variant — the single machine-readable source the audit's D
-    /// vocabulary is generated from (SPEC §6.3): adding a variant here
-    /// auto-extends the Python-side audit matrix.
+    /// Every dtype variant — the single machine-readable source the dtype
+    /// vocabulary of the Python-side test matrix is generated from: adding a variant
+    /// here auto-extends that matrix.
     pub const ALL: [DType; 7] = [
         DType::F64,
         DType::F32,

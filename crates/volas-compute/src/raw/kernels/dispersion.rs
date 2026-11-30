@@ -119,7 +119,9 @@ pub fn rolling_dispersion_pass(data: &[f64], period: usize, ddof: usize, origin:
     out
 }
 
-fn rolling_mean_std_each(data: &[f64], period: usize, ddof: usize, origin: usize, states: &mut impl crate::pass::StateSink, mut emit: impl FnMut(usize, f64, f64)) {
+volas_core::fma_dispatch! {
+fn rolling_mean_std_each(data: &[f64], period: usize, ddof: usize, origin: usize, states: &mut impl crate::pass::StateSink, emit: impl FnMut(usize, f64, f64)) {
+    let mut emit = emit;
     let n = data.len();
     if period == 0 || period > n || period <= ddof {
         return;
@@ -182,4 +184,5 @@ fn rolling_mean_std_each(data: &[f64], period: usize, ddof: usize, origin: usize
         emit(i, m, d);
         states.record(i, n, |out| slide.append_state(out));
     }
+}
 }

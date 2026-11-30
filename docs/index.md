@@ -19,8 +19,11 @@ methodology, and supported pandas behavior.
 | Check benchmark claims and methodology | [Benchmark FAQ](benchmark-faq.md) |
 | Move TA-Lib calls into volas directives | [TA-Lib migration](migration-talib.md) |
 | Move a pandas OHLCV pipeline into volas | [pandas migration](migration-pandas.md) |
+| Upgrade code written for volas 3.0.4 | [Upgrading from 3.0.4 to 4.0.0](migration-3-to-4.md) |
 | Find output names for multi-output indicators | [Directive cheat sheet](directive-cheatsheet.md) |
 | See how indicators treat missing and infinite inputs, keep window sums exact and take variances | [Missing values and exact window sums](indicator-inputs.md) |
+| Look up a Volas-exclusive indicator | [Volas-exclusive indicators](indicators-volas.md) |
+| Look up a rolling statistics or candle-condition command | [Built-in commands for statistics](indicators-statistics.md) |
 | Look up a TradingView Pine `ta.*` directive | [TradingView-compatible directives](indicators-tradingview.md) |
 | Look up a directive that corresponds to a TA-Lib function | [TA-Lib-compatible directives](indicators-talib.md) |
 | Decide whether volas is the wrong tool | [When not to use volas](when-not-to-use.md) |
@@ -43,8 +46,11 @@ interop
 benchmark-faq
 migration-talib
 migration-pandas
+migration-3-to-4
 directive-cheatsheet
 indicator-inputs
+indicators-volas
+indicators-statistics
 indicators-tradingview
 indicators-talib
 when-not-to-use

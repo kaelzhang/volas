@@ -14,6 +14,8 @@ members = [
 [workspace.package]
 version = "3.0.4"
 edition = "2021"
+# The oldest compiler the workspace is built and tested with: the rust-toolchain.toml pin.
+rust-version = "1.96"
 authors = ["Kael Zhang <i+pypi@kael.me>"]
 license = "MIT"
 homepage = "https://github.com/kaelzhang/volas"

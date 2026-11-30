@@ -202,6 +202,7 @@ pub fn accbands_band_state(
     })
 }
 
+volas_core::fma_dispatch! {
 /// One row of the upper (`upper`) or lower acceleration band at `row`, from `state` into
 /// `next`.
 pub fn accbands_band_step(
@@ -217,4 +218,5 @@ pub fn accbands_band_step(
         return None;
     }
     kernels::sma_internal_step(period, row, |j| accband_edge(high[j], low[j], upper), state, next)
+}
 }

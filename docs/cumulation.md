@@ -315,7 +315,7 @@ A `TimeFrame` names a bar interval. It is accepted anywhere volas resamples —
 constant or as its equivalent **string label**. There is no `TimeFrame(...)`
 constructor — use one of the constants below or a label string. The `hv`
 indicator takes the label inside its directive; see its
-[reference entry](https://github.com/kaelzhang/volas/blob/main/INDICATORS.md#user-content-indicator-hv)
+[reference entry](https://github.com/kaelzhang/volas/blob/main/docs/indicators-volas.md#user-content-indicator-hv)
 for how each frame is annualized.
 
 ```py

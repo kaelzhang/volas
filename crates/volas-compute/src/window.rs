@@ -103,14 +103,16 @@ fn present_sums<const K: usize>(
     present_sums_at(data, window, min_periods, terms, |_, sums, count| read(sums, count))
 }
 
+volas_core::fma_dispatch! {
 /// The same exact slide, with the window's endpoint available to its reader.
-fn present_sums_at<const K: usize>(
+fn present_sums_at[const K: usize]::[K](
     data: &[f64],
     window: usize,
     min_periods: usize,
     terms: impl Fn(f64) -> [f64; K],
-    mut read: impl FnMut(usize, &[Csum; K], usize) -> f64,
+    read: impl FnMut(usize, &[Csum; K], usize) -> f64,
 ) -> Vec<f64> {
+    let mut read = read;
     let rolling = window != usize::MAX;
     let mut sums = [Csum::default(); K];
     let mut expansion: Option<[Exact; K]> = None;
@@ -160,6 +162,7 @@ fn present_sums_at<const K: usize>(
         out.push(if count >= min_periods { read(i, &sums, count) } else { f64::NAN });
     }
     out
+}
 }
 
 /// Rolling / expanding sum of the present values (pandas `sum`): the exact sum of the
@@ -257,6 +260,7 @@ fn buf_var(b: &[f64], ddof: usize) -> f64 {
     Csum::of(b.iter().map(|x| (x - m) * (x - m))).value() / (b.len() - ddof) as f64
 }
 
+volas_core::fma_dispatch! {
 /// The variance with `ddof` degrees of freedom of each window's present values, from
 /// their exact sums `[Σx, Σx²]` ([`square_terms`]): `(n·Σx² − (Σx)²) / (n·(n − ddof))`
 /// by [`comoment`] — within an ulp or two of the exact variance however the window's
@@ -284,6 +288,7 @@ fn present_var(data: &[f64], window: usize, min_periods: usize, ddof: usize, deg
         }
         read(moment / (nf * (n - ddof) as f64), n)
     })
+}
 }
 
 /// Rolling / expanding sample variance (pandas `var`, default ddof=1).

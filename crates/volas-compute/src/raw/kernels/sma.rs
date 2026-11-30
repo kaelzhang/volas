@@ -31,8 +31,9 @@ pub(crate) fn sma_internal_pass<S: crate::pass::StateSink>(data: &[f64], period:
     sma_pass_with::<true, S>(data, period, origin, states)
 }
 
+volas_core::fma_dispatch! {
 #[inline]
-fn sma_pass_with<const INTERNAL: bool, S: crate::pass::StateSink>(data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
+fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S](data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
     let n = data.len();
     if period == 0 || period > n {
         return vec![f64::NAN; n];
@@ -111,6 +112,7 @@ fn sma_pass_with<const INTERNAL: bool, S: crate::pass::StateSink>(data: &[f64], 
         sma_careful::<false, S>(data, period, origin, states)
     }
 }
+}
 
 #[cold]
 #[inline(never)]
@@ -157,8 +159,9 @@ pub(crate) fn sma_row(
     sma_row_with::<false>(slide, period, i, term)
 }
 
+volas_core::fma_dispatch! {
 #[inline]
-fn sma_row_with<const INTERNAL: bool>(slide: &mut Slide<1>, period: usize, i: usize, term: impl Fn(usize) -> f64) -> f64 {
+fn sma_row_with[const INTERNAL: bool]::[INTERNAL](slide: &mut Slide<1>, period: usize, i: usize, term: impl Fn(usize) -> f64) -> f64 {
     match slide.row(Order::AddDrop, period, i, |j| {
         let x = term(j);
         ([x], !crate::missing::is_missing(x))
@@ -168,6 +171,7 @@ fn sma_row_with<const INTERNAL: bool>(slide: &mut Slide<1>, period: usize, i: us
         Window::Bad if INTERNAL => crate::guard::own_sums(i + 1 - period..=i, |j| [term(j)])[0] / period as f64,
         Window::Bad => f64::NAN,
     }
+}
 }
 
 /// The length of [`sma`]'s resumable state: the [`Slide`] of the sum.

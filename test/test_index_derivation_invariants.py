@@ -78,7 +78,8 @@ def test_readme_grouped_reductions_describe_rowgroups():
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[1]
-    for name in ("README.md", "README.zh-CN.md", "crates/volas/README.md", "crates/volas/README.zh-CN.md"):
+    # The Rust data model is described in the crate guide, not on the Python front page.
+    for name in ("crates/volas/README.md", "crates/volas/README.zh-CN.md"):
         text = (root / name).read_text()
         assert "RowGroups::new" in text and "reduce_with_spare" in text
         assert "repeatable (`Clone`) group iterators" not in text

@@ -205,10 +205,11 @@ fn wma_publish_prefix<S: crate::pass::StateSink>(states: &mut S, start: usize, l
     }
 }
 
+volas_core::fma_dispatch! {
 /// The sliding WMA under a row guard (`period <= data.len()`); also returns whether
 /// the running sums stayed finite. A window holding a non-finite row is weighted
 /// directly on its own rows.
-fn wma_with<G: RowGuard>(data: &[f64], period: usize, states: &mut impl crate::pass::StateSink, start: usize, len: usize) -> (Vec<f64>, bool) {
+fn wma_with[G: RowGuard]::[G](data: &[f64], period: usize, states: &mut impl crate::pass::StateSink, start: usize, len: usize) -> (Vec<f64>, bool) {
     let n = data.len();
     let mut out = vec![f64::NAN; n];
     let denom = wma_weight_sum(period);
@@ -254,6 +255,7 @@ fn wma_with<G: RowGuard>(data: &[f64], period: usize, states: &mut impl crate::p
     }
     (out, finite && sum.value().is_finite() && wsum.value().is_finite())
 }
+}
 
 /// The weighted mean `Σw·x / denom` of a clean window from its exact weighted sum — or,
 /// where finite rows carried that sum past the `f64` range, from the window's own `rows`
@@ -277,8 +279,9 @@ fn wma_sums(rows: impl Iterator<Item = f64> + Clone, admit: impl Fn(f64) -> bool
     (sum, wsum)
 }
 
+volas_core::fma_dispatch! {
 /// [`wma_sums`] over an [`Accumulator`].
-fn wma_sums_in<A: Accumulator>(rows: impl Iterator<Item = f64>, admit: &impl Fn(f64) -> bool) -> [A; 2] {
+fn wma_sums_in[A: Accumulator]::[A](rows: impl Iterator<Item = f64>, admit: &impl Fn(f64) -> bool) -> [A; 2] {
     let (mut sum, mut wsum) = (A::default(), A::default());
     for (j, x) in rows.enumerate() {
         if admit(x) {
@@ -286,6 +289,7 @@ fn wma_sums_in<A: Accumulator>(rows: impl Iterator<Item = f64>, admit: &impl Fn(
         }
     }
     [sum, wsum]
+}
 }
 
 /// The sum of the WMA weights `1..=period`, `period·(period+1)/2`, formed in `u128` —
@@ -500,6 +504,7 @@ pub(crate) fn wma_initial() -> Vec<f64> {
     WMA_INITIAL.to_vec()
 }
 
+volas_core::fma_dispatch! {
 /// One row of [`wma`] over the series `term` (the careful [`wma_with`] loop, its
 /// leading-NaN skip included), from `state` into `next`.
 pub(crate) fn wma_row(period: usize, row: usize, term: &impl Fn(usize) -> f64, state: &[f64], next: &mut [f64]) -> Option<f64> {
@@ -556,6 +561,7 @@ pub(crate) fn wma_row(period: usize, row: usize, term: &impl Fn(usize) -> f64, s
     next[4] = bad as f64;
     next[5] = (seen + 1).min(period) as f64;
     Some(value)
+}
 }
 
 /// The period `mavp` (TA-Lib MAVP) averages a row over: the row's `periods` value
@@ -686,6 +692,7 @@ pub fn bbi_state(close: &[f64], a: usize, b: usize, c: usize, d: usize, origin: 
     })
 }
 
+volas_core::fma_dispatch! {
 /// One row of [`bbi`] at `row`, from `state` into `next`.
 #[allow(clippy::too_many_arguments)]
 pub fn bbi_step(
@@ -708,6 +715,7 @@ pub fn bbi_step(
         m[k] = kernels::sma_step(p, row, term, &state[k * S..(k + 1) * S], &mut next[k * S..(k + 1) * S])?;
     }
     Some((m[0] + m[1] + m[2] + m[3]) / 4.0)
+}
 }
 
 #[cfg(test)]

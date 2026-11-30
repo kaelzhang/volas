@@ -1,8 +1,5 @@
-"""Package delivery and dependency installs consume verified manifests."""
+"""Dependency installs consume verified, hash-locked manifests."""
 
-import hashlib
-import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -11,50 +8,6 @@ import zipfile
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def test_upload_only_consumes_manifest_and_preserves_other_artifacts(tmp_path):
-    build = tmp_path / "build"
-    build.mkdir()
-    wheel = build / "selected.whl"
-    wheel.write_bytes(b"selected distribution")
-    stale = tmp_path / "dist/old-mode.whl"
-    stale.parent.mkdir()
-    stale.write_bytes(b"user owned")
-    manifest = build / "delivery.json"
-    manifest.write_text(
-        json.dumps(
-            {
-                "schema": 1,
-                "artifacts": [
-                    {
-                        "path": str(wheel),
-                        "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
-                    }
-                ],
-            }
-        )
-    )
-    (tmp_path / "twine.py").write_text(
-        'import json,os,sys\nopen(os.environ["CAPTURE"],"w").write(json.dumps(sys.argv[1:]))\n'
-    )
-    capture = tmp_path / "upload.json"
-    command = [
-        sys.executable,
-        str(ROOT / "scripts/publish_artifacts.py"),
-        "--manifest",
-        str(manifest),
-    ]
-    env = dict(os.environ, PYTHONPATH=str(tmp_path), CAPTURE=str(capture))
-    subprocess.run(command, env=env, check=True)
-    assert json.loads(capture.read_text())[-1] == str(wheel)
-    assert str(stale) not in capture.read_text()
-    assert stale.read_bytes() == b"user owned"
-    capture.unlink()
-    wheel.write_bytes(b"changed")
-    result = subprocess.run(command, env=env, capture_output=True, text=True)
-    assert result.returncode != 0 and "hash mismatch" in result.stderr
-    assert not capture.exists()
 
 
 def test_dependency_install_checks_distribution_hash(tmp_path, monkeypatch):

@@ -315,7 +315,8 @@ fn range_at_for<const R: u8>(o: &[f64], h: &[f64], l: &[f64], c: &[f64], i: usiz
     range_at(match R { 0 => RangeType::RealBody, 1 => RangeType::HighLow, _ => RangeType::Shadows }, o, h, l, c, i)
 }
 
-fn range_mean_for<const R: u8>(p: usize, o: &[f64], h: &[f64], l: &[f64], c: &[f64], origin: usize) -> Vec<f64> {
+volas_core::fma_dispatch! {
+fn range_mean_for[const R: u8]::[R](p: usize, o: &[f64], h: &[f64], l: &[f64], c: &[f64], origin: usize) -> Vec<f64> {
     let n = c.len();
     let r = |i: usize| range_at_for::<R>(o, h, l, c, i);
     if p == 0 {
@@ -352,6 +353,7 @@ fn range_mean_for<const R: u8>(p: usize, o: &[f64], h: &[f64], l: &[f64], c: &[f
     }
     let ranges: Vec<f64> = (0..n).map(r).collect();
     kernels::sma_internal(&ranges, p, origin)
+}
 }
 
 /// A setting's average at bar `i` from its range's mean series `mean` ([`range_mean`]):

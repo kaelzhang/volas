@@ -13,11 +13,7 @@
 
 它**不是**通用 pandas 替代品，而是一个窄而快、专服务于 K 线 / OHLCV 工作流的 DataFrame：append 一根新 bar，指标列保持缓存，只刷新受影响的尾部。
 
-**volas** 同时也是一个 Rust [crate](crates/volas/README.zh-CN.md)。
-
-`DataFrame::series(name)` 和 `series_at(position)` 将 Frame 已接纳的形状传给 Series；`series_rows(name, start, end)` 直接提取最终夹取的行范围，不先克隆完整索引。`series_at` 对越界列位置会像索引 `columns()` 一样 panic；任意独立 parts 仍使用受检的 `Series::new`。
-
-索引在构造及行选择后统一受检：datetime 标签必须严格递增且不能包含 NaT，整数和字符串标签必须唯一。Rust 数据模型通过受检构造器和只读 Column / Series 访问器使用，详见 [Rust 数据模型](crates/volas/README.zh-CN.md#数据模型)。
+**volas** 同时也是一个 Rust [crate](crates/volas/README.zh-CN.md)，它的数据模型、受检写入与 directive API 见该指南。
 
 <!-- doc-example: setup
 bars = DataFrame({name: df[name].to_numpy() for name in df.columns})
@@ -51,11 +47,6 @@ pip install volas
 ```
 
 在可复现的 benchmark 套件中，**volas** 在大多数实时更新指标场景下都快于 pandas、polars、stock-pandas 和 TA-Lib。
-
-Rust 写入会在发布前检查完整选择：`Column::scatter` 检查位置和值数量，`DataFrame::append` 在提交前检查 schema、值和一份索引接纳计划；`OpenPeriod::push` 复用相同的受检追加。已聚合行通过 `check_folded_row(...).land()` 发布，原始追加及聚合提交 helper 为私有。`Series::from_column` 和 `DataFrame::from_columns` 根据接纳的形状构建受检位置索引；NumPy 与 DLPack 导出由 Column owner 完成一次类型分派。
-
-组合式实时 fold 使用不可伪造的 `FoldLayout`、`AdmittedBars`、`TimedBar` 与 `OpenBar` 凭证：schema、位置与浮点 fold 不失败的结论接纳一次，周期 key 计算一次，下游消费凭证；schema 变更使旧计划失效，独立受检写入口保留。单条替换消费不增长索引的凭证，Range 延长仅执行一次常数时间受检步骤。DLPack tensor、shape 和 keepalive 共用一份分配；Series factory 继承物理列存储的长度可表示性，任意独立位置长度仍需受检；源缓存列若属于目标的数据列，会按普通值接纳，源计算身份与历史不会进入 open period。
-
 
 ## 为什么选 volas
 
@@ -961,8 +952,6 @@ Python 选择会检查布尔 Series 的索引对齐，并读取 NumPy MaskedArra
 ## 内置指标
 完整 directive 参考见 [INDICATORS.md](INDICATORS.md)，其中覆盖 Volas 独有指标、内置统计命令，以及与 TA-Lib 兼容的 directive。
 
-Rust 调用方通过 `parse` 或 `bind_frame` 获得经过校验、不可变更内部表示的 `volas_directive::Ast`。通过 `node()` 与 `continuation()` 查看它；命令参数提供只读的 `values()`、`spec()` 与 `bare()` 访问器。执行、lookback 与续算 API 都接受 `&Ast`。binder 在绑定时一次性准备续算计划，包括其中的有状态子树及其隐藏输入列。`stringify` 接受 `&Ast` 或宽松的 `&Form`，使用同一个规范渲染器。底层 Rust 分组归约先构造绑定源高度的不可变 `RowGroups`，再经 `reduce` / `reduce_with_spare` 在同高各列复用；密集选择复用输入有限性事实，稀疏选择不会扫描整列。
-
 # 参与与反馈
 
 欢迎提 issue、指标请求、benchmark 挑战和 PR——参见 [CONTRIBUTING.md](CONTRIBUTING.md)，并通过 [issue](https://github.com/kaelzhang/volas/issues/new/choose) 选择合适的模板提交。最有价值的反馈是关于 API 设计和 [benchmark 方法论](docs/benchmark-faq.md)的。
@@ -975,9 +964,3 @@ Rust 调用方通过 `parse` 或 `bind_frame` 获得经过校验、不可变更�
 
 # 面向开发者
 开发者说明、本地构建命令、依赖分组和 benchmark 报告指引都在 [DEVELOPMENT.md](DEVELOPMENT.md) 中。
-
-Rust 归约接纳保存不可变位置切片或拥有型 Range，不能依赖任意 Clone 迭代器。`RowGroups::new` / `from_offsets` 一次验证分组数量、非空及每个位置；不可变凭证经 `reduce` / `reduce_with_spare` 可供同一已接纳高度的各列复用。
-
-`DataFrame::set_computed_column` 一次安装列值和 computed 身份；`FoldLayout::admit_cached` 一次选择并接纳缓存 schema，`AdmittedBar::prepare_append_cached` / `prepare_checkpoint` 返回持有目标独占借用的提交计划。列值缓冲区和 validity 的增长容量先准备完毕，随后才发布索引、替换值和缓存游标。
-
-底层缺失占位增长仅供已接纳的 frame 写入内部使用；公开列扩展经 `Column::append` 追加同 dtype 的缺失列。

@@ -127,7 +127,8 @@ Reduction admissions retain an immutable positions slice or an owned range.
 groups and every position once; their immutable proof can reduce any column of
 the admitted source height via `groups.reduce(&column, op)` or
 `groups.reduce_with_spare(&column, op, spare_rows, spare_bytes)`. Arbitrary iterators
-cannot supply either admission proof.
+cannot supply either admission proof. Dense selections reuse finite-input facts;
+sparse selections inspect only their selected values.
 
 Cell folds use `Column::check_fold_cell` or `check_reduced_cell`; a reduction
 into an existing cell uses `check_reduction`. Each returns a target-bound plan
@@ -239,6 +240,13 @@ default, e.g. `close`). Multi-output indicators expose each line as `name.subcom
 for all directives are in
 [INDICATORS.md](https://github.com/kaelzhang/volas/blob/main/INDICATORS.md).
 
+Rust callers obtain a validated, opaque `volas_directive::Ast` through `parse` or
+`bind_frame`. Inspect it through `node()` and `continuation()`; command arguments
+expose read-only `values()`, `spec()`, and `bare()` accessors. Execution, lookback,
+and continuation APIs accept `&Ast`. The binder prepares the continuation plan
+once, including any stateful subtrees and their hidden input columns. `stringify`
+accepts `&Ast` or a lenient `&Form` using the same canonical renderer.
+
 Warm-up length (rows before the first valid value) is available without computing:
 
 ```rust
@@ -257,6 +265,10 @@ and identical to the Python surface. The kernels follow the directive engine's
 missing-row rule: a row where any input of a recursive indicator is NaN outputs NaN,
 and the recursion continues from the last complete row as if that row did not exist
 (see [Missing and non-finite inputs](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#missing-and-non-finite-inputs)).
+
+Rust `compute::window` helpers return typed `WindowError` results for invalid
+window, decay, quantile, rank, or input-shape parameters; see the
+[compute crate guide](https://github.com/kaelzhang/volas/blob/main/crates/volas-compute/README.md).
 
 ## Reading CSV
 
@@ -314,6 +326,11 @@ each consecutive equal-timestamp group before creating a checked frame.
 `Cumulator::from_raw(&input, tf, spec)` and `append_raw(&input)` ingest it.
 The retransmission exception belongs to this raw cumulation entry; ordinary
 `Index` and `DataFrame` construction always enforce unique labels.
+
+`time::Agg::reduce` rejects empty or out-of-range selections.
+`time::aggregate_period` requires non-empty, strictly increasing, NaT-free datetime
+bars within one period; consecutive raw re-sends enter through `time::RawFineInput`
+before checked frame construction.
 
 
 ## Error handling

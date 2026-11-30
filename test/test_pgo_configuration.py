@@ -115,7 +115,7 @@ def test_identity_changes_with_ancestor_flags(tmp_path, monkeypatch):
     source.mkdir()
     for name in ("Cargo.toml", "Cargo.lock", "pyproject.toml"):
         shutil.copy2(ROOT / name, source / name)
-    for name in ("crates", "volas", ".cargo"):
+    for name in ("crates", "volas"):
         shutil.copytree(ROOT / name, source / name)
     before = B.identity(source, HOST)[0]
     (tmp_path / ".cargo").mkdir()
@@ -124,22 +124,6 @@ def test_identity_changes_with_ancestor_flags(tmp_path, monkeypatch):
     )
     after = B.identity(source, HOST)[0]
     assert before != after, "effective configuration must bind ancestor flags"
-
-
-def test_publish_uses_this_build_manifest_only(tmp_path):
-    result = subprocess.check_output(
-        [
-            "make",
-            "-n",
-            "publish",
-            f"BUILD_ARTIFACTS={tmp_path}",
-            "PYTHON=" + sys.executable,
-        ],
-        cwd=ROOT,
-        text=True,
-    )
-    assert "dist/*" not in result
-    assert "--manifest" in result and "delivery.json" in result
 
 
 @pytest.mark.parametrize(

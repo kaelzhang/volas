@@ -314,9 +314,8 @@ impl PeriodRuns {
 /// Aggregate one period's raw bars into a single coarse row (1-row frame) on the
 /// period grid of `tz` — the zone that owns the grid (a tf frame's own zone, never
 /// an incoming bar's). The index label is the period's grid **start**,
-/// [`TimeFrame::period_start`] of the first raw timestamp (owner decision
-/// 2026-06-12: every TimeFrame has a fixed grid origin and a bar's label is
-/// origin + n·delta, e.g. a 15-minute bar labels :00/:15/:30/:45 — never the first
+/// [`TimeFrame::period_start`] of the first raw timestamp (every TimeFrame has a
+/// fixed grid origin and a bar's label is origin + n·delta, e.g. a 15-minute bar labels :00/:15/:30/:45 — never the first
 /// raw timestamp, which can sit anywhere inside the period), in `tz`.
 pub fn aggregate_period(period: &DataFrame, spec: &AggSpec, tf: TimeFrame, tz: &Tz) -> Result<DataFrame> {
     let ts: &[i64] = match period.index().kind() {
@@ -740,8 +739,8 @@ mod tests {
         assert!(matches!(err, VolasError::Overflow(_)), "{err}");
     }
 
-    /// Owner decision 2026-06-12: a coarse bar is labelled with its grid period
-    /// START (origin + n·delta), not the first raw timestamp. A 5-minute period
+    /// A coarse bar is labelled with its grid period START (origin + n·delta), not
+    /// the first raw timestamp. A 5-minute period
     /// whose first bar arrives mid-period (09:07) still labels 09:05.
     #[test]
     fn label_is_period_start_not_first_bar() {

@@ -3,6 +3,7 @@ name = "volas"
 description = "Rust-backed, OHLCV-shaped DataFrame with a technical-indicator directive engine"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 homepage.workspace = true

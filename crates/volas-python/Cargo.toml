@@ -4,6 +4,7 @@ publish = false  # PyO3 cdylib (Python extension), not a crates.io library
 description = "PyO3 bindings exposing volas DataFrame / Series to Python"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 homepage.workspace = true

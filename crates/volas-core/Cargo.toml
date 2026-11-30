@@ -3,6 +3,7 @@ name = "volas-core"
 description = "Pure-Rust data model for volas: DataFrame / Series / Index"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 homepage.workspace = true

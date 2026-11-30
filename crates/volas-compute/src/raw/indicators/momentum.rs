@@ -359,6 +359,7 @@ pub fn cci(high: &[f64], low: &[f64], close: &[f64], period: usize, origin: usiz
     cci_pass(high, low, close, period, origin, &mut ())
 }
 
+volas_core::fma_dispatch! {
 /// CCI batch pass with terminal-state publication.
 pub fn cci_pass(high: &[f64], low: &[f64], close: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
     let n = close.len();
@@ -397,6 +398,7 @@ pub fn cci_pass(high: &[f64], low: &[f64], close: &[f64], period: usize, origin:
         return out.finish();
     }
     cci_nonfinite(&tp, period, origin, states)
+}
 }
 
 #[cold]
@@ -864,6 +866,7 @@ pub fn cci_state(high: &[f64], low: &[f64], close: &[f64], period: usize, origin
     })
 }
 
+volas_core::fma_dispatch! {
 /// One row of [`cci`] at `row` (add, read, drop), from `state` into `next`.
 pub fn cci_step(
     high: &[f64],
@@ -882,6 +885,7 @@ pub fn cci_step(
     let value = cci_row(&mut slide, period, row, tp);
     slide.write_state(next);
     Some(value)
+}
 }
 
 mod mfi;
