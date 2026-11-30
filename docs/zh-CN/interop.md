@@ -317,7 +317,11 @@ np.from_dlpack(df['close'])        # 零拷贝 ndarray 视图
 - **`DataFrame.__arrow_c_stream__`**——Arrow C-Stream 协议；frame 作为单个`RecordBatch`，让 `pa.table(df)` / `pl.from_dataframe(df)` 读取一个 frame。
 - **`Series.__dlpack__` / `Series.__dlpack_device__`**——DLPack 协议，让`np.from_dlpack(s)` / `torch.from_dlpack(s)` 借用一个稠密的数值 / bool 列。借来的视图是**只读**的（带版本号 DLPack 的标志位），写穿它无法绕过写时复制而改坏帧；无法接收该标志位的 1.0 之前的旧消费方，则改为得到一份独立副本。`np.from_dlpack(s, copy=True)` 返回一份独立的**可写**副本。非 CPU 设备或 stream 会被拒绝（`BufferError`）；含缺失值的 int/bool 列（DLPack 无空值掩码）或 str/datetime 列会抛错。
 
-**Arrow 导入契约。**Arrow 数据不可变。`Series.from_arrow(array)`／`DataFrame.from_arrow(table)` 默认 `copy=False`，借用匹配数值与密集 ns-datetime 的缓冲区；生产方及所有别名在任何导入对象或视图存活期间都不得写借用内存。`copy=True` 创建 owned 快照，隔离后续生产方写入对原列、缓存、续算状态或检查点的影响；导入期间不得并发写输入。需转换的布局和多 chunk 列仍可能复制。直接 NumPy 导入保持复制。**零拷贝导出契约**：原生数值、ns-datetime 和字符串数据共享只读缓冲区。其余重打包有：
+**Arrow 导入契约。**Arrow 数据不可变。`Series.from_arrow(array)`／`DataFrame.from_arrow(table)` 默认 `copy=False`，借用匹配数值与密集 ns-datetime 的缓冲区；生产方及所有别名在任何导入对象或视图存活期间都不得写借用内存。`copy=True` 创建 owned 快照，隔离后续生产方写入对原列、缓存、续算状态或检查点的影响；导入期间不得并发写输入。需转换的布局和多 chunk 列仍可能复制。直接 NumPy 导入保持复制。
+
+**持有的 Series 或导出是快照。**`df['close']`、`np.from_dlpack(df['close'])` 和 `to_arrow()` 与列共享存储，持有的是取出那一刻帧里的行。之后的 `append` 在同一块存储里写到这些行之后——持有 Series 或导出不会让 append 复制整列或整个索引标签——并且透过快照看不到新行。改写一个仍存活的快照可能持有的行（用最后一个标签重发的 bar、单元格写入）会先把该列复制一次：此后帧的这一列拥有自己的存储，后续改写重新原地进行，直到又保留了新的快照。在最后一次取快照之后追加的行原地改写。如果循环里每个 tick 都修订正在形成的 bar，请读取标量（`df['rsi:14'].iloc[-1]`）或在下一次 `append` 之前释放上一个 Series，而不要一直持有覆盖形成行的 Series：这样的 Series 每个 tick 都要让该列付出一次 O(行数) 的复制。空值位图（`n/8` 字节，仅含缺失值的 `int` / `bool` / `str` 列才有）和字符串索引标签在被快照持有时，append 仍会复制它们。
+
+**零拷贝导出契约**：原生数值、ns-datetime 和字符串数据共享只读缓冲区。其余重打包有：
 
 - **导入时**的每个字符串列（`string` / `large_string`，无论是否切片）——拷贝进 volas 自有缓冲区并在拷贝上校验（offsets 在范围内且单调、每个非空值是合法 UTF-8；null 槽位未作规定的字节被丢弃），因此生产方在导入之后改写自己的缓冲区不会影响 volas 列；
 - **`bool`**——volas 每个值存一个字节，Arrow 存一个*位*；
