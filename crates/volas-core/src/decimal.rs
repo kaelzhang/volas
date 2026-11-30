@@ -135,8 +135,9 @@ fn whole_from<F: RoundFloat>(k: i32) -> f64 {
     2f64.powi(e)
 }
 
+crate::fma_dispatch! {
 /// [`round_slice`] at `0 <= k <= F::EXACT_POW10`.
-fn round_places_slice<F: RoundFloat>(v: &[F], k: i32) -> Vec<F> {
+fn round_places_slice[F: RoundFloat](v: &[F], k: i32) -> Vec<F> {
     let (scale, whole) = (POW10[k as usize], whole_from::<F>(k));
     // one straight select-only loop: the compiler vectorizes it
     v.iter()
@@ -156,10 +157,12 @@ fn round_places_slice<F: RoundFloat>(v: &[F], k: i32) -> Vec<F> {
         })
         .collect()
 }
+}
 
+crate::fma_dispatch! {
 /// [`round_slice`] at `-15 <= -j < 0` for `|v| <` [`TENS_FAST_BELOW`], and whether any
 /// other value (past it, NaN, ±inf) is left for the caller to fill in.
-fn round_tens_slice<F: RoundFloat>(v: &[F], j: u32) -> (Vec<F>, bool) {
+fn round_tens_slice[F: RoundFloat](v: &[F], j: u32) -> (Vec<F>, bool) {
     let tens = POW10[j as usize];
     let half = tens / 2.0;
     let mut rest = false;
@@ -178,6 +181,7 @@ fn round_tens_slice<F: RoundFloat>(v: &[F], j: u32) -> (Vec<F>, bool) {
         })
         .collect();
     (out, rest)
+}
 }
 
 /// [`round`] at `k >= 0` places.
@@ -347,7 +351,7 @@ pub fn scaled_text_to_f64(mantissa: &str, scale: i32) -> Option<f64> {
 /// `decimals`, banker's round to the nearest `10^|decimals|` multiple (integer
 /// arithmetic, exact for all i64 — no f64 round-trip). `None` when that multiple
 /// lies past `i64` (`round(i64::MAX, -1)`, or `round(6e18, -19)` = 1e19), an
-/// overflow (contract #25).
+/// overflow — an error, never a wrapped value.
 ///
 /// The rounding runs on the magnitude in `u128` ([`nearest_multiple_u128`]; banker's
 /// rounding is symmetric), where `10^k` and the rounded multiple are exact for every `k`

@@ -470,6 +470,7 @@ pub fn cog_pass<S: crate::pass::StateSink>(close: &[f64], period: usize, _origin
 /// window.
 const COG_STATE: usize = 2 * Csum::STATE + 3;
 
+volas_core::fma_dispatch! {
 /// One row of [`cog`] at `i`, advancing `st` (bars `0..i` already seen).
 ///
 /// The first full window is seeded newest-first, then each bar slides it: dropping the
@@ -524,6 +525,7 @@ fn cog_row(close: &[f64], period: usize, i: usize, st: &mut [f64; COG_STATE]) ->
     st[6] = f64::from(u8::from(valid));
     value
 }
+}
 
 /// `-num / den`, `NaN` for a window whose prices sum to zero.
 #[inline]
@@ -545,8 +547,9 @@ fn cog_sums(close: &[f64], i: usize, period: usize) -> [Csum; 2] {
     Csum::settle(cog_seed(close, i, period), || cog_seed(close, i, period))
 }
 
+volas_core::fma_dispatch! {
 /// [`cog_sums`] over an [`Accumulator`].
-fn cog_seed<A: Accumulator>(close: &[f64], i: usize, period: usize) -> [A; 2] {
+fn cog_seed[A: Accumulator]::[A](close: &[f64], i: usize, period: usize) -> [A; 2] {
     let (mut num, mut den) = (A::default(), A::default());
     for age in 0..period {
         let price = close[i - age]; // age 0 = newest
@@ -554,6 +557,7 @@ fn cog_seed<A: Accumulator>(close: &[f64], i: usize, period: usize) -> [A; 2] {
         den.add(price);
     }
     [num, den]
+}
 }
 
 /// [`cog`]'s state after the rows of `close`.

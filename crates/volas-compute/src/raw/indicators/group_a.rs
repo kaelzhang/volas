@@ -509,6 +509,7 @@ pub fn mass_index_final_state(high: &[f64], low: &[f64], n: usize, origin: usize
 /// Where the carried ratios start in a [`mass_index`] state.
 const MASS_RATIOS: usize = 2 + kernels::SMA_STATE;
 
+volas_core::fma_dispatch! {
 /// One row of [`mass_index`] from the carried `state` (see [`mass_index_final_state`]):
 /// advance the EMA9 cascade by the row's range, form its ratio, and slide the guarded
 /// `n`-sum over the window of carried ratios plus the new one; the state as of the row is
@@ -526,6 +527,7 @@ fn mass_index_step(range: f64, n: usize, row: usize, state: &[f64], next: &mut [
     next[MASS_RATIOS..MASS_RATIOS + n - 1].copy_from_slice(&ring[1..]);
     next[MASS_RATIOS + n - 1] = ratio;
     Some(mean * n as f64)
+}
 }
 
 /// Resume [`mass_index`] over `[from, n)`: one [`mass_index_step`] per row — bit-identical
@@ -804,6 +806,7 @@ pub fn emv_state(high: &[f64], low: &[f64], volume: &[f64], n: usize, origin: us
     })
 }
 
+volas_core::fma_dispatch! {
 /// One row of [`emv`] at `row`, from `state` into `next`.
 pub fn emv_step(
     high: &[f64],
@@ -818,6 +821,7 @@ pub fn emv_step(
         return None;
     }
     kernels::sma_internal_step(n, row, |j| emv_term(high, low, volume, j), state, next)
+}
 }
 
 /// KST's four `(rate-of-change period, SMA period)` pairs.
@@ -836,6 +840,7 @@ pub fn kst_state(close: &[f64], origin: usize) -> Option<Vec<f64>> {
     })
 }
 
+volas_core::fma_dispatch! {
 /// One row of [`kst`] at `row`, from `state` into `next`.
 pub fn kst_step(close: &[f64], row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
     const S: usize = kernels::SMA_STATE;
@@ -848,6 +853,7 @@ pub fn kst_step(close: &[f64], row: usize, state: &[f64], next: &mut [f64]) -> O
         r[k] = kernels::sma_internal_step(sma, row, |j| kst_roc(close, roc, j), s, n)?;
     }
     Some(r[0] + 2.0 * r[1] + 3.0 * r[2] + 4.0 * r[3])
+}
 }
 
 

@@ -22,6 +22,7 @@ fn linreg_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut imp
     linreg_fit_with::<NonFiniteRows>(data, period, origin, states, project).0
 }
 
+volas_core::fma_dispatch! {
 /// The sliding fit under a row guard (row 0 at absolute position `origin`); also returns
 /// whether both running sums stayed finite. A window holding a non-finite row is fitted
 /// directly on its own rows.
@@ -35,7 +36,7 @@ fn linreg_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut imp
 /// window's anchor-row value `K` ([`linreg_fit_of`]), so the slope's numerator carries
 /// no cancellation between the level and the trend. Shared by linearreg / slope /
 /// intercept / angle / tsf.
-fn linreg_fit_with<G: RowGuard>(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, project: &impl Fn(f64, f64) -> f64) -> (Vec<f64>, bool) {
+fn linreg_fit_with[G: RowGuard]::[G](data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, project: &impl Fn(f64, f64) -> f64) -> (Vec<f64>, bool) {
     let n = data.len();
     if period == 0 || period > n {
         return (vec![project(f64::NAN, f64::NAN); n], true);
@@ -85,6 +86,7 @@ fn linreg_fit_with<G: RowGuard>(data: &[f64], period: usize, origin: usize, stat
     let finite = finite && sum_d.value().is_finite() && sum_ad.value().is_finite();
     (out.finish(), finite)
 }
+}
 
 /// The fit sums `(Σy, Σ age·y)` of one window's `rows` (oldest first, the newest at age
 /// 0), of the rows `admit` keeps — every re-sum, and a window holding a bad row (out of
@@ -96,8 +98,9 @@ fn linreg_sums(rows: &[f64], admit: impl Fn(f64) -> bool) -> (Csum, Csum) {
     (sum_y, sum_xy)
 }
 
+volas_core::fma_dispatch! {
 /// [`linreg_sums`] over an [`Accumulator`].
-fn linreg_sums_in<A: Accumulator>(rows: &[f64], admit: &impl Fn(f64) -> bool) -> [A; 2] {
+fn linreg_sums_in[A: Accumulator]::[A](rows: &[f64], admit: &impl Fn(f64) -> bool) -> [A; 2] {
     let (mut sum_y, mut sum_xy) = (A::default(), A::default());
     for (j, &y) in rows.iter().enumerate() {
         if admit(y) {
@@ -106,6 +109,7 @@ fn linreg_sums_in<A: Accumulator>(rows: &[f64], admit: &impl Fn(f64) -> bool) ->
         }
     }
     [sum_y, sum_xy]
+}
 }
 
 /// The fit `(m, b)` of a window of `p` rows from its exact sums `Σy`, `Σ age·y`
@@ -225,12 +229,13 @@ fn var_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl c
     rolling_var_with::<NonFiniteRows>(data, period, origin, states).0
 }
 
+volas_core::fma_dispatch! {
 /// The sliding variance under a row guard (row 0 at absolute position `origin`); also
 /// returns whether both running sums stayed finite. The sums are `[Σx, Σ(x − K)²]` with
 /// `K` the value at the window's anchor row ([`shift_row`]): the latest row whose
 /// absolute position is a multiple of `period` (the first row before one). They are
 /// rebuilt at every anchor — where `K` changes — and whenever one went inexact.
-fn rolling_var_with<G: RowGuard>(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> (Vec<f64>, bool) {
+fn rolling_var_with[G: RowGuard]::[G](data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> (Vec<f64>, bool) {
     let n = data.len();
     if period == 0 || period > n {
         return (vec![f64::NAN; n], true);
@@ -277,6 +282,7 @@ fn rolling_var_with<G: RowGuard>(data: &[f64], period: usize, origin: usize, sta
         out.set(i, value);
     }
     (out.finish(), finite && sums.iter().all(|s| s.value().is_finite()))
+}
 }
 
 /// The population variance of a window of `p` rows from its exact sums
@@ -333,8 +339,9 @@ pub fn correl(x: &[f64], y: &[f64], period: usize, origin: usize) -> Vec<f64> {
     correl_pass(x, y, period, origin, &mut ())
 }
 
+volas_core::fma_dispatch! {
 /// Batch computation with terminal-state publication.
-pub fn correl_pass<S: crate::pass::StateSink>(x: &[f64], y: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
+pub fn correl_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
     if !super::same_len(&[x, y]) {
         return Vec::new();
     }
@@ -381,6 +388,7 @@ pub fn correl_pass<S: crate::pass::StateSink>(x: &[f64], y: &[f64], period: usiz
     }
     correl_nonfinite(x, y, period, origin, states)
 }
+}
 
 #[cold]
 #[inline(never)]
@@ -419,6 +427,7 @@ fn correl_of_sums(s: &[Csum; 5], (kx, ky): (f64, f64), p: f64) -> f64 {
     (cxy / (cxx.sqrt() * cyy.sqrt())).clamp(-1.0, 1.0)
 }
 
+volas_core::fma_dispatch! {
 /// One row of [`correl`] at `i`, resumed from `slide` (drop, then add) — the careful
 /// slide, which the fast loop follows on clean windows. A window holding a missing
 /// row is missing: its zero-variance result (0) is a value of complete windows only.
@@ -431,6 +440,7 @@ fn correl_row(slide: &mut Slide<5>, x: &[f64], y: &[f64], period: usize, i: usiz
         Window::Sums(s) => correl_of_sums(&s, k, period as f64),
         Window::Bad => f64::NAN,
     }
+}
 }
 
 /// Rolling beta of `x` against `y` over `period` (TA-Lib BETA): the slope
@@ -445,8 +455,9 @@ pub fn beta(x: &[f64], y: &[f64], period: usize, origin: usize) -> Vec<f64> {
     beta_pass(x, y, period, origin, &mut ())
 }
 
+volas_core::fma_dispatch! {
 /// Batch computation with terminal-state publication.
-pub fn beta_pass<S: crate::pass::StateSink>(x: &[f64], y: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
+pub fn beta_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
     let n = x.len();
     if period == 0 || period >= n {
         return vec![f64::NAN; n];
@@ -492,6 +503,7 @@ pub fn beta_pass<S: crate::pass::StateSink>(x: &[f64], y: &[f64], period: usize,
         return out.finish();
     }
     beta_nonfinite(x, y, period, origin, states)
+}
 }
 
 #[cold]
@@ -546,6 +558,7 @@ fn beta_of_sums(s: &[Csum; 4], (kx, ky): (f64, f64), p: f64) -> f64 {
     centred(p, (&s[0], kx), (&s[1], ky), &s[3]) / cxx
 }
 
+volas_core::fma_dispatch! {
 /// One row of [`beta`] over return `j`, resumed from `slide` (add, read, drop).
 fn beta_row(slide: &mut Slide<4>, x: &[f64], y: &[f64], period: usize, j: usize) -> f64 {
     let k = beta_returns(x, y, shift_row(j, slide.pos(), period));
@@ -559,6 +572,7 @@ fn beta_row(slide: &mut Slide<4>, x: &[f64], y: &[f64], period: usize, j: usize)
         Window::Sums(s) => beta_of_sums(&s, k, period as f64),
         Window::Bad => f64::NAN,
     }
+}
 }
 
 // ---------------------------------------------------------------------------
@@ -595,6 +609,7 @@ pub fn linreg_state(data: &[f64], period: usize, origin: usize) -> Option<Vec<f6
     })
 }
 
+volas_core::fma_dispatch! {
 /// One row of the linear-regression `line` at `row` — the careful [`linreg_fit_with`]
 /// loop's row — from `state` into `next`.
 pub fn linreg_step(
@@ -657,6 +672,7 @@ pub fn linreg_step(
     next[6] = (pos + 1) as f64;
     Some(value)
 }
+}
 
 /// [`rolling_var`]'s state after the rows of `data`: the [`Slide`] of `[Σx, Σ(x − K)²]`
 /// (see [`rolling_var_with`]).
@@ -666,6 +682,7 @@ pub fn var_state(data: &[f64], period: usize, origin: usize) -> Option<Vec<f64>>
     })
 }
 
+volas_core::fma_dispatch! {
 /// One row of [`var`] (or, with `Some(nbdev)`, [`stddev`]) at `row`, from `state` into
 /// `next` — the careful [`rolling_var_with`] loop's row.
 pub fn var_step(
@@ -697,6 +714,7 @@ pub fn var_step(
         Some(nbdev) if variance > 0.0 => variance.sqrt() * nbdev,
         Some(_) => 0.0,
     })
+}
 }
 
 /// [`correl`]'s state after the rows of `x` / `y`: the [`Slide`] of its exact shifted

@@ -168,3 +168,22 @@ fn the_column_form_is_the_scalar_form() {
         }
     }
 }
+
+/// The baseline and FMA builds of the slice rounding loops (see [`crate::isa`]) give
+/// the same bits, at every place count the loops take, on halves, near-halves, huge,
+/// tiny and non-finite values, in both float widths.
+#[test]
+fn slice_rounding_is_the_same_on_the_baseline_and_the_fma_build() {
+    let mut v: Vec<f64> = vec![2.675, 0.125, -0.375, 85062.45, 1e300, 5e-324, f64::NAN, f64::INFINITY, -0.0, 4.5e15];
+    v.extend((0..500).map(|i| f64::from(i) * 0.005 - 1.2345));
+    v.extend((0..200).map(|i| (f64::from(i) + 0.5) * 10f64.powi(i % 9)));
+    let narrow: Vec<f32> = v.iter().map(|&x| x as f32).collect();
+    for k in -16..=24 {
+        let selected = round_slice(&v, k).map(|r| r.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+        let baseline = crate::isa::baseline(|| round_slice(&v, k)).map(|r| r.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+        assert_eq!(selected, baseline, "f64 at {k} places");
+        let selected = round_slice(&narrow, k).map(|r| r.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+        let baseline = crate::isa::baseline(|| round_slice(&narrow, k)).map(|r| r.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+        assert_eq!(selected, baseline, "f32 at {k} places");
+    }
+}

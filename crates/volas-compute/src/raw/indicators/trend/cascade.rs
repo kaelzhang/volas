@@ -92,8 +92,9 @@ pub fn trima(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
     trima_pass(data, period, origin, &mut ())
 }
 
+volas_core::fma_dispatch! {
 /// Fused TRIMA batch pass with terminal-state publication.
-pub fn trima_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
+pub fn trima_pass[S: crate::pass::StateSink](data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
     let n = data.len();
     let mut out = vec![f64::NAN; n];
     if period == 0 || period > n {
@@ -178,6 +179,7 @@ pub fn trima_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, origin
     // is bit-identical to. Both SMAs are window-local (see `crate::guard`), so a bad
     // row reaches only the windows holding it.
     trima_composed(data, period, origin, states)
+}
 }
 
 fn trima_composed<S: crate::pass::StateSink>(data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {

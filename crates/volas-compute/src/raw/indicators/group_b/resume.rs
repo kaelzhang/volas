@@ -126,6 +126,7 @@ pub fn relative_vigor_state(
     })
 }
 
+volas_core::fma_dispatch! {
 /// One row of [`super::relative_vigor`] (or its `signal`) at `row`, from `state` into
 /// `next`.
 #[allow(clippy::too_many_arguments)]
@@ -160,6 +161,7 @@ pub fn relative_vigor_step(
     let value = swma4_at(at, row);
     ring_push(ring, rvi, n_ring);
     Some(value)
+}
 }
 
 /// The length of [`super::dkx`]'s state (its WMA), plus with `ma` (the period of
@@ -225,6 +227,7 @@ pub fn wvad_state(
     })
 }
 
+volas_core::fma_dispatch! {
 /// One row of [`super::wvad`] at `row`, from `state` into `next`.
 #[allow(clippy::too_many_arguments)]
 pub fn wvad_step(
@@ -243,6 +246,7 @@ pub fn wvad_step(
     }
     rolling_sum_row(n, row, |j| wvad_term(open, high, low, close, volume, j), state, next)
 }
+}
 
 /// [`super::vr`]'s state after the rows: its three rolling sums'.
 pub fn vr_state(close: &[f64], volume: &[f64], n: usize, origin: usize) -> Option<Vec<f64>> {
@@ -251,6 +255,7 @@ pub fn vr_state(close: &[f64], volume: &[f64], n: usize, origin: usize) -> Optio
     })
 }
 
+volas_core::fma_dispatch! {
 /// One row of [`super::vr`] at `row`, from `state` into `next`.
 pub fn vr_step(close: &[f64], volume: &[f64], n: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
     const S: usize = SMA_STATE;
@@ -264,4 +269,5 @@ pub fn vr_step(close: &[f64], volume: &[f64], n: usize, row: usize, state: &[f64
     }
     let [suv, sdv, spv] = sums;
     Some((suv + 0.5 * spv) / (sdv + 0.5 * spv) * 100.0)
+}
 }
