@@ -61,7 +61,7 @@ def test_frame_nlargest_nsmallest_are_exact():
     df = volas.DataFrame({"a": [T, B, None]})
     assert df.nlargest(1, "a")["a"].to_list() == [B]
     assert df.nsmallest(1, "a")["a"].to_list() == [T]
-    assert df.nlargest(5, "a")["a"].to_list() == [B, T]
+    assert df.nlargest(5, "a")["a"].to_list() == [B, T, volas.NA]
 
 
 # --- exact reductions --------------------------------------------------------

@@ -21,6 +21,7 @@ mod entry_budget;
 
 mod format;
 mod readers;
+mod reduction;
 mod timeframe;
 mod timezone;
 

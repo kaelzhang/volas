@@ -148,6 +148,27 @@ fn reduction_scalars_keep_bool_and_missing() {
 }
 
 #[test]
+fn concatenated_cells_keep_a_shared_dtype_or_take_the_supertype_exactly() {
+    let bools = Column::concat(&[&Column::bool(vec![true]), &Column::bool_from_options([None, Some(false)])]).unwrap();
+    assert_eq!((bools.dtype(), bools.len(), bools.is_valid(1)), (DType::Bool, 3, false));
+    let mixed = Column::concat(&[&Column::i64(vec![1 << 53]), &Column::bool(vec![true])]).unwrap();
+    assert_eq!(mixed, Column::i64(vec![1 << 53, 1]));
+    let floats = Column::concat(&[&Column::f64(vec![0.5]), &Column::i64(vec![2])]).unwrap();
+    assert_eq!(floats, Column::f64(vec![0.5, 2.0]));
+    assert!(Column::concat(&[&Column::f64(vec![0.5]), &Column::i64(vec![(1 << 53) + 1])]).is_err());
+    let none = Column::concat(&[]).unwrap();
+    assert_eq!((none.dtype(), none.len()), (DType::F64, 0));
+}
+
+#[test]
+fn top_positions_keep_missing_rows_last_in_position_order() {
+    let col = Column::i64_from_options([Some(2), None, Some(3), Some(2), None]);
+    assert_eq!(col.top_positions(10, false).unwrap(), vec![2, 0, 3, 1, 4]);
+    assert_eq!(col.top_positions(4, true).unwrap(), vec![0, 3, 2, 1]);
+    assert!(matches!(Column::str(vec!["a".into()]).top_positions(1, false), Err(VolasError::DType(_))));
+}
+
+#[test]
 fn default_rank_keeps_missing_and_orders_large_integers_exactly() {
     let a = 1_i64 << 53;
     let col = Column::i64_from_options([Some(a + 1), None, Some(a), Some(a + 1)]);

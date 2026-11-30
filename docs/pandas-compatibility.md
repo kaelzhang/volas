@@ -82,6 +82,24 @@ The window preparation matches pandas 3.0.3; volas also excludes infinities in
 `count()`, whereas pandas builds that method's non-NA mask before window preparation.
 pandas `sem()` uses the same raw count as its denominator; volas excludes infinities there too.
 
+A `DataFrame` reduction (`sum` `prod` `mean` `median` `var` `std` `sem` `skew` `kurt`
+`min` `max` `any` `all`) reduces each column by default (`axis=0`: a Series indexed
+by column name) and every cell to one scalar with `axis=None`, as pandas 3 does, so
+NumPy's reduction functions take a frame: `np.sum(df)` is the sum of every cell and
+`np.std(df)` the population standard deviation of every cell
+(`df.std(axis=None, ddof=0)`). Both forms read the same columns — numeric and bool;
+text and datetime columns are skipped — and `axis=None` reduces their cells in their
+common dtype, exactly: an integer sum stays `int64` (an overflow raises) and an
+integer a float64 cannot hold exactly raises. `count`, `nunique`, `idxmax`, `idxmin`
+and `quantile` take `axis=0` only, as in pandas; a row-wise reduction (`axis=1`) is
+not supported. Like the Series reductions, they accept the arguments NumPy passes at
+their defaults (`dtype=None`, `out=None`, `keepdims=False`) and raise for anything
+else.
+
+`nlargest(n, column)` on a frame and `nlargest(n)` on a Series (and `nsmallest`)
+select the same rows: ties in position order, and missing values after every
+present one, in position order — never dropped (pandas 3.0.3).
+
 Scalar `replace` preserves dtypes: a matched column that cannot hold the new value
 raises and leaves the source frame unchanged. A value matches only a column of its
 own kind, so `df.replace(0, 1)` works on a frame that also holds text and datetime

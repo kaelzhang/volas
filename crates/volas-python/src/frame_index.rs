@@ -17,15 +17,20 @@ use crate::*;
 /// `volas.NA` singleton. The one predicate every scalar boundary shares, so the
 /// canonical `volas.NA` symbol (what `to_list()` returns) is usable wherever
 /// `None` is — constructor, Series setitem, DataFrame indexers, mask assignment,
-/// and `where` / `mask` `other`.
-pub(crate) fn is_na_like_py(v: &Bound<'_, PyAny>) -> bool {
+/// and `where` / `mask` `other`. A value that is no number is not `NaN`, nor is an
+/// array ([`is_array`]: it is many values, never converted to one); an error the
+/// value's own `__float__` raises is the caller's ([`applies`]).
+pub(crate) fn is_na_like_py(v: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if let Ok(f) = v.downcast_exact::<pyo3::types::PyFloat>() {
+        return Ok(f.value().is_nan()); // the live bar cells
+    }
     let py = v.py();
-    v.is_none()
+    Ok(v.is_none()
         || v.is(na(py).bind(py))
-        || v.extract::<f64>().is_ok_and(|x| x.is_nan())
+        || (!is_array(v) && applies(v.extract::<f64>())?.is_some_and(|x| x.is_nan()))
         // pd.NA (pandas's NAType) is a legitimate missing-value synonym at the
         // boundary (F42) — volas's own NAType is already covered by `is(na)`.
-        || v.get_type().name().map(|n| n == "NAType").unwrap_or(false)
+        || v.get_type().name().map(|n| n == "NAType").unwrap_or(false))
 }
 
 /// Whether an assigned value is an array of values rather than one value — the one
@@ -67,7 +72,7 @@ pub(crate) fn scalar_to_column(v: &Bound<'_, PyAny>, target: DType) -> PyResult<
     // `None` / `NaN` / `volas.NA` -> a typed single-cell NA (marks the position
     // missing while keeping the dtype), so `x[i] = None / nan / volas.NA` is
     // uniform across every dtype and every assignment surface.
-    if is_na_like_py(v) {
+    if is_na_like_py(v)? {
         return Ok(Column::na_of(target, 1));
     }
     if is_array(v) {
@@ -222,14 +227,14 @@ pub(crate) fn iloc_positions(sel: &Bound<'_, PyAny>, labels: &Labels<'_>) -> PyR
     if let Some(pos) = as_bool_mask(sel, height, || Ok(labels.index()))? {
         return Ok(pos);
     }
-    if let Ok(i) = sel.extract::<isize>() {
+    if let Some(i) = applies(sel.extract::<isize>())? {
         return Ok(vec![norm_idx(i, height)?]);
     }
     if let Ok(slice) = sel.downcast::<PySlice>() {
         let info = slice.indices(height as isize)?;
         return Ok(strided(info.start, info.stop, info.step));
     }
-    if let Ok(idxs) = sel.extract::<Vec<isize>>() {
+    if let Some(idxs) = applies(sel.extract::<Vec<isize>>())? {
         return idxs.into_iter().map(|i| norm_idx(i, height)).collect();
     }
     Err(PyTypeError::new_err(
@@ -311,7 +316,7 @@ pub(crate) fn iloc_row_axis(sel: &Bound<'_, PyAny>, index: &Index) -> PyResult<R
     if let Some(positions) = as_bool_mask(sel, height, || Ok(std::borrow::Cow::Borrowed(index)))? {
         return Ok(RowAxis::Rows(RowSel::Positions(positions)));
     }
-    if let Ok(i) = sel.extract::<isize>() {
+    if let Some(i) = applies(sel.extract::<isize>())? {
         return Ok(RowAxis::One(norm_idx(i, height)?));
     }
     if let Ok(slice) = sel.downcast::<PySlice>() {
@@ -339,14 +344,14 @@ pub(crate) fn iloc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<
     if let Some(positions) = as_bool_mask(sel, width, || Index::new(None, volas_core::IndexKind::Str(df.names().to_vec().into())).map(std::borrow::Cow::Owned).map_err(pyerr))? {
         return Ok(AxisSel::Many(positions));
     }
-    if let Ok(j) = sel.extract::<isize>() {
+    if let Some(j) = applies(sel.extract::<isize>())? {
         return Ok(AxisSel::One(norm_idx(j, width)?));
     }
     if let Ok(slice) = sel.downcast::<PySlice>() {
         let info = slice.indices(width as isize)?;
         return Ok(AxisSel::Many(strided(info.start, info.stop, info.step)));
     }
-    if let Ok(idxs) = sel.extract::<Vec<isize>>() {
+    if let Some(idxs) = applies(sel.extract::<Vec<isize>>())? {
         return Ok(AxisSel::Many(
             idxs.into_iter()
                 .map(|j| norm_idx(j, width))
@@ -419,7 +424,7 @@ pub(crate) fn loc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<A
     if let Ok(name) = sel.extract::<String>() {
         return Ok(AxisSel::One(pos_of(&name)?));
     }
-    if let Ok(names) = sel.extract::<Vec<String>>() {
+    if let Some(names) = applies(sel.extract::<Vec<String>>())? {
         return Ok(AxisSel::Many(
             names.iter().map(|n| pos_of(n)).collect::<PyResult<_>>()?,
         ));
@@ -634,7 +639,7 @@ pub(crate) fn slice_step(slice: &Bound<'_, PySlice>) -> PyResult<isize> {
     if step.is_instance_of::<pyo3::types::PyBool>() {
         return Err(PyTypeError::new_err("slice step must be an integer"));
     }
-    match step.extract::<isize>().map_err(|_| PyTypeError::new_err("slice step must be an integer"))? {
+    match applies(step.extract::<isize>())?.ok_or_else(|| PyTypeError::new_err("slice step must be an integer"))? {
         0 => Err(PyValueError::new_err("slice step cannot be zero")),
         step => Ok(step),
     }
@@ -687,9 +692,9 @@ fn label_bounds(
         let text = obj.is_instance_of::<PyString>();
         let label = match index.kind() {
             IndexKind::Range { .. } | IndexKind::Int64(_) if text => Label::Str(obj.extract()?),
-            IndexKind::Str(_) if !text => match obj.extract::<i64>() {
-                Ok(x) => Label::I64(x),
-                Err(_) => parse_label(&obj, index)?,
+            IndexKind::Str(_) if !text => match applies(obj.extract::<i64>())? {
+                Some(x) => Label::I64(x),
+                None => parse_label(&obj, index)?,
             },
             // a partial date names a period: its first instant starts, its last stops
             IndexKind::Datetime(_, tz)

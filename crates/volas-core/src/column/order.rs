@@ -179,6 +179,18 @@ impl Column {
         idx
     }
 
+    /// The positions of the `n` largest (or, `smallest`, the `n` smallest) values
+    /// (pandas `nlargest` / `nsmallest`), for a `Series` and a `DataFrame` column
+    /// alike: a numeric or bool column only, in its own exact order, ties by position,
+    /// and every missing value after the present ones (in position order) — a row is
+    /// not dropped for being missing, as pandas 3 keeps it.
+    pub fn top_positions(&self, n: usize, smallest: bool) -> Result<Vec<usize>> {
+        self.require_numeric()?;
+        let mut positions = self.argsort(smallest);
+        positions.truncate(n);
+        Ok(positions)
+    }
+
     /// Order two **present** values at `a` / `b` (helper for [`argsort`](Self::argsort);
     /// floats are non-`NaN` here, so `partial_cmp` is total).
     fn cmp_at(&self, a: usize, b: usize) -> Ordering {

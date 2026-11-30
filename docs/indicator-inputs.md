@@ -51,7 +51,11 @@ only the outputs whose definition reads it:
   later output of a recursive indicator.
 
 The pandas-style `rolling` / `expanding` / `ewm` APIs skip non-finite inputs and
-count finite observations toward `min_periods`. Element-wise column arithmetic and
+count finite observations toward `min_periods`. The rule ends there: a whole-column
+reduction — `Series.sum()` / `mean()` / `var()` / `std()` / `cov()` / `corr()`, the
+`DataFrame` reductions and `DataFrame.cov()` / `corr()` — skips NaN only and keeps
+`±inf` as a value, as pandas does (`sum` is `inf`; `var`, `cov` and `corr` of a column
+holding one are `nan`). Element-wise column arithmetic and
 comparisons keep IEEE behavior (`close * 2` can remain infinite); the separate
 [cumulation aggregation rule](cumulation.md#cumulation-and-datetimeindex) is unchanged.
 

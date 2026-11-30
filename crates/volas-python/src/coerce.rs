@@ -180,7 +180,7 @@ fn masked_typed_column(t: &Bound<'_, pyo3::types::PyTuple>) -> PyResult<Option<C
     let Ok(dtype) = t.get_item(2)?.extract::<String>() else {
         return Ok(None);
     };
-    let Ok(mask) = t.get_item(1)?.extract::<Vec<bool>>() else {
+    let Some(mask) = applies(t.get_item(1)?.extract::<Vec<bool>>())? else {
         return Ok(None);
     };
     let dt = parse_dtype(&dtype)?;

@@ -666,9 +666,11 @@ and `tz`), and what makes it continue: `origin`, `lead`, `computed` (per cached
 column its canonical directive, cursor, carried states and history checkpoint),
 `time_frame`, `window`, and `volas` — the version that wrote it. The carried states
 are a version's own, so a frame pickled **with cached directive columns** is read
-only by the volas version that wrote it (any other raises `ValueError`); to move data
-between versions, pickle the data columns (`df[[...]]` of them) and compute the
-directives again. A named zone is stored by its key and resolved in the reader's
+only by the volas version that wrote it: any other raises a `ValueError` that names
+both versions and the cached columns. To move such a frame between versions, re-create
+its cached columns on the reading side — in the writing version, pickle the frame
+without them (`df.drop([...cached columns], axis=1)`), then load it and compute them
+again (`df['ma:5']`). A named zone is stored by its key and resolved in the reader's
 timezone database. As with every pickle, load only data you trust.
 
 ### df.to_numpy(dtype=None, na_value=...) -> np.ndarray

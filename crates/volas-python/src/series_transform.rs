@@ -71,7 +71,7 @@ impl PySeries {
     ) -> PyResult<PySeries> {
         let n = self.inner.len();
         let dtype = self.inner.data().dtype();
-        let old = if is_na_like_py(to_replace) {
+        let old = if is_na_like_py(to_replace)? {
             Column::na_of(dtype, 1)
         } else {
             let is_text = to_replace.extract::<String>().is_ok();

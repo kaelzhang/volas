@@ -110,6 +110,15 @@ def check_optional_fact_columns(columns: Sequence[str] | None) -> None:
 assert_type(s.std(ddof=0), np.float64 | np.float32)
 assert_type(s.sum(axis=0), np.float64 | np.float32 | np.int64)
 assert_type(s.any(axis=None), np.bool_)
+assert_type(s.sum(keepdims=False), np.float64 | np.float32 | np.int64)
+# A frame reduction: each column (axis=0, the default) or every cell (axis=None).
+assert_type(df.sum(), Series)
+assert_type(df.mean(axis=0), Series)
+assert_type(df.sum(axis=None), np.float64 | np.int64)
+assert_type(df.std(axis=None, ddof=0), np.float64)
+assert_type(df.all(axis=None), np.bool_)
+assert_type(df.median(None), np.float64)
+assert_type(df.quantile(0.5, axis=0), Series)
 assert_type(-s, Series)
 assert_type(s.to_pandas(), Any)
 

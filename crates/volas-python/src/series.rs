@@ -83,15 +83,13 @@ impl PySeries {
             v.iter().sum::<f64>() / v.len() as f64
         })
     }
-    pub(crate) fn var_f64(&self) -> PyResult<f64> {
-        self.var_ddof_f64(1)
-    }
     /// The variance over `n - ddof` (`ddof = 1`: the sample variance).
     pub(crate) fn var_ddof_f64(&self, ddof: usize) -> PyResult<f64> {
         Ok(stats::var_ddof(&self.f64_domain("var")?, ddof))
     }
+    /// The sample standard deviation ([`stats::std_ddof`] with `ddof = 1`).
     pub(crate) fn std_f64(&self) -> PyResult<f64> {
-        self.std_ddof_f64(1)
+        Ok(stats::std_ddof(&self.f64_domain("var")?, 1))
     }
     pub(crate) fn std_ddof_f64(&self, ddof: usize) -> PyResult<f64> {
         Ok(stats::std_ddof(&self.f64_domain("var")?, ddof))
@@ -161,18 +159,20 @@ impl PySeries {
     /// `mask` / `fillna`, so all three resolve a fill the same dtype-typed way
     /// (str scalar, parsed timestamp, NA-preserving) instead of funnelling to f64.
     pub(crate) fn select_with(&self, keep: &[bool], other: Option<&Bound<'_, PyAny>>) -> PyResult<PySeries> {
-        // Lazy: if every cell is kept, no fill is applied, so the fill's type /
-        // alignment is irrelevant — return self unchanged (dtype intact). This keeps
-        // an all-keep where/mask (and a dense-column fillna) from type-checking a
-        // fill it never uses, matching the per-column DataFrame surface.
+        // The fill is read first, whatever the data ([`Fill::of`]): a value that is no
+        // fill, or a misaligned Series, raises even when every cell is kept.
+        let fill = Fill::of(other, &self.inner)?;
+        // Lazy: if every cell is kept, no fill is applied, so whether the fill suits
+        // the dtype is irrelevant — return self unchanged (dtype intact), matching the
+        // per-column DataFrame surface.
         if keep.iter().all(|&b| b) {
             return Ok(PySeries { inner: self.inner.clone() });
         }
-        let (other_col, other_dt) = where_other_resolve(other, &self.inner)?;
+        let self_dt = self.inner.data().dtype();
+        let (other_col, other_dt) = fill.column(self_dt, self.inner.len())?;
         // A float column keeps its float dtype (it absorbs any fill); a same-dtype
         // `other` (incl. the default NA, and bool/str/datetime) keeps that dtype so
         // it is not funneled to f64; a mixed int/float promotes by the supertype.
-        let self_dt = self.inner.data().dtype();
         let target = if self_dt.is_float() || self_dt == other_dt {
             self_dt
         } else {
