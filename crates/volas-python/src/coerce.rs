@@ -236,6 +236,9 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     if let Some(col) = masked_array_column(v)? {
         return Ok(col);
     }
+    if let Some(bits) = numpy_bools(v)? {
+        return Ok(Column::bool(bits));
+    }
     // A numpy datetime64 array -> a Datetime column (carried as epoch-ns). This is the
     // pandas-aligned ingestion (`pd.DataFrame` accepts datetime64 arrays) and the path
     // `from_pandas` relies on. The raw values are read in their NATIVE unit (the int64
@@ -262,9 +265,6 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     }
     if let Some(a) = numpy_input::<i32>(v)? {
         return Ok(Column::i32(numpy_values(&a).into_owned()));
-    }
-    if let Some(bits) = numpy_bools(v)? {
-        return Ok(Column::bool(bits));
     }
     // A bytes object is one binary value, not a sequence of integer cells (iterating
     // it yields its byte values): volas has no binary dtype.

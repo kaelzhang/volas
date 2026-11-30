@@ -60,10 +60,10 @@ fn scalar_cell(value: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
     {
         return pyany_to_column(&PyList::new(py, [value])?.into_any()).map(Some);
     }
-    let np = py.import("numpy")?;
     if crate::frame_index::is_array(value) {
         return Ok(None);
     }
+    let np = py.import("numpy")?;
     if value.is_instance(&np.getattr("ndarray")?)? || value.is_instance(&np.getattr("generic")?)? {
         // one element of the value's own dtype
         return pyany_to_column(
