@@ -310,10 +310,10 @@ impl HtCoreState {
         }
     }
 
-    /// Make the discriminator careful for the prices `price` a resume reads (see the
-    /// field): a carried spread or lowering, or new prices not all ordinary.
-    pub(super) fn follow(&mut self, price: &[f64]) {
-        self.careful = self.spread != 0 || self.lowered != 0 || !crate::range::ordinary(price);
+    /// Make the discriminator careful for a carried spread or lowering, or
+    /// when the incoming prices lie outside the ordinary magnitude range.
+    pub(super) fn follow(&mut self, ordinary: bool) {
+        self.careful = self.spread != 0 || self.lowered != 0 || !ordinary;
     }
 
     /// The lowering of the prices this core reads ([`lowering`]).
@@ -495,6 +495,15 @@ impl HtCoreState {
         v
     }
 
+    /// Serialise into a buffer that also holds a derived indicator's state.
+    pub(super) fn serialize_with_tail(&self, tail: &[f64]) -> Vec<f64> {
+        let mut v = vec![0.0; CORE_STATE_LEN + tail.len()];
+        let (core, rest) = v.split_at_mut(CORE_STATE_LEN);
+        self.write_state(core);
+        rest.copy_from_slice(tail);
+        v
+    }
+
     pub(super) fn write_state(&self, v: &mut [f64]) {
         v[..5].copy_from_slice(&[self.wma.sub, self.wma.sum, self.wma.trailing,
             self.hilbert_idx as f64, if self.even { 1.0 } else { 0.0 }]);
@@ -542,9 +551,11 @@ impl HtCoreState {
         // is `0` or `HT_LOWERED`: any other word is no state a computation wrote.
         let spread = s[off + 10];
         let lowered = s[off + 11];
-        if !(spread.fract() == 0.0 && spread.abs() <= 1100.0) || !(lowered == 0.0 || lowered == HT_LOWERED as f64) {
-            return None;
-        }
+        let (spread, lowered) = if spread == 0.0 && lowered == 0.0 {
+            (0, 0)
+        } else {
+            Self::decode_scale(spread, lowered)?
+        };
         Some(HtCoreState {
             wma,
             hilbert_idx,
@@ -563,11 +574,21 @@ impl HtCoreState {
             i1_even_prev3: s[off + 7],
             i1_odd_prev2: s[off + 8],
             i1_even_prev2: s[off + 9],
-            spread: spread as i32,
-            lowered: lowered as i32,
+            spread,
+            lowered,
             // a resume decides it from the prices it reads ([`HtCoreState::follow`])
             careful: true,
         })
+    }
+
+    /// Validate the scale words carried only by extreme-magnitude histories.
+    #[cold]
+    #[inline(never)]
+    fn decode_scale(spread: f64, lowered: f64) -> Option<(i32, i32)> {
+        if spread.fract() != 0.0 || spread.abs() > 1100.0 || (lowered != 0.0 && lowered != HT_LOWERED as f64) {
+            return None;
+        }
+        Some((spread as i32, lowered as i32))
     }
 }
 
@@ -783,7 +804,11 @@ impl ITrend {
 
     /// Append the three carried averages to `v`, for state-carry serialisation.
     pub(super) fn push_state(&self, v: &mut Vec<f64>) {
-        v.extend_from_slice(&[self.it1, self.it2, self.it3]);
+        v.extend_from_slice(&self.words());
+    }
+
+    pub(super) fn words(&self) -> [f64; Self::STATE_LEN] {
+        [self.it1, self.it2, self.it3]
     }
 
     /// Reconstruct from [`ITrend::STATE_LEN`] words at `s[*off..]`, advancing `off`;

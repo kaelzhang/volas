@@ -28,6 +28,7 @@ const CHAINED: &[&str] = &[
     "stddev:4@(macd.signal:5,9,3)",
     "-obv",
     "ema:3@(ema:2@(ema:2))",
+    "ht_dcperiod > 20",
 ];
 
 fn same(a: f64, b: f64) -> bool {
@@ -71,21 +72,27 @@ fn a_chain_continues_bit_for_bit() {
                     fails.push(format!("{text} [{}]: chains differ from a fresh capture", data.name));
                 }
             }
-            for from in [40, 75, 119] {
+            let span = volas_directive::lookback::warm_span(volas_directive::lookback::lookback(&node));
+            for from in [40, 66, 75, 119] {
                 let Some(mut chain) = initial_state(df, &node, from) else { continue };
-                // one row at a time
-                for (row, &want) in whole.iter().enumerate().skip(from) {
+                if from < span {
+                    // A partial chain can resume a range and grows its retained window.
                     let mut next = chain.clone();
-                    match execute_resume_step(df, &node, &chain, (row, 0), &mut next) {
-                        Some(v) if same(v, want) => chain = next,
-                        other => {
-                            fails.push(format!("{text} [{}] step at {row}: {other:?} != {want}", data.name));
-                            break;
+                    assert!(execute_resume_step(df, &node, &chain, (from, 0), &mut next).is_none());
+                } else {
+                    for (row, &want) in whole.iter().enumerate().skip(from) {
+                        let mut next = chain.clone();
+                        match execute_resume_step(df, &node, &chain, (row, 0), &mut next) {
+                            Some(v) if same(v, want) => chain = next,
+                            other => {
+                                fails.push(format!("{text} [{}] step at {row}: {other:?} != {want}", data.name));
+                                break;
+                            }
                         }
                     }
-                }
-                if !same_chain(Some(&chain), initial_state(df, &node, n).as_ref()) {
-                    fails.push(format!("{text} [{}] from {from}: stepped chain != fresh", data.name));
+                    if !same_chain(Some(&chain), initial_state(df, &node, n).as_ref()) {
+                        fails.push(format!("{text} [{}] from {from}: stepped chain != fresh", data.name));
+                    }
                 }
                 // several rows at once
                 let start = initial_state(df, &node, from).unwrap();
@@ -159,7 +166,7 @@ fn chains_replay_from_a_window_checkpoint() {
 #[test]
 fn rows_only_chain_nodes_decline_scalar_execution() {
     let df = matrix::classes(300).remove(0).frame;
-    for text in ["asi > 0", "kdj.k > 50", "ht_dcperiod > 20"] {
+    for text in ["asi > 0", "kdj.k > 50", "ht_trendline > 20"] {
         let node = parse(text).unwrap();
         let state = initial_state(&df, &node, 200).unwrap();
         let mut next = state.clone();

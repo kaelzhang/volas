@@ -316,22 +316,26 @@ fn masked(today: usize, mask: usize, v: f64) -> f64 {
     }
 }
 
-/// The prices a resume at `from` of a core lowered by `by` reads; `None` (the caller
-/// recomputes) where an unlowered core meets a new price above `2^1000`, which a full
-/// pass over the longer series lowers.
-fn resume_prices(price: &[f64], from: usize, by: i32) -> Option<std::borrow::Cow<'_, [f64]>> {
-    if by == 0 && lowering(&price[from.min(price.len())..]) != 0 {
+/// Prepare the discriminator for incoming prices. Ordinary prices already
+/// prove that the scale can stay unchanged. An unlowered core that meets a
+/// price above 2^1000 declines so the caller can recompute.
+fn resume_scale(core: &mut HtCoreState, tail: &[f64]) -> Option<i32> {
+    let by = core.lowered();
+    if by != 0 {
+        core.follow(false);
+        return Some(by);
+    }
+    let ordinary = crate::range::ordinary(tail);
+    if !ordinary && lowering(tail) != 0 {
         return None;
     }
-    Some(lowered(price, by))
+    core.follow(ordinary);
+    Some(by)
 }
 
-/// [`resume_prices`] for `core`, which it also makes careful as they need
-/// ([`HtCoreState::follow`]).
 fn resume_core_prices<'a>(core: &mut HtCoreState, price: &'a [f64], from: usize) -> Option<std::borrow::Cow<'a, [f64]>> {
-    let prices = resume_prices(price, from, core.lowered())?;
-    core.follow(&prices[from.min(prices.len())..]);
-    Some(prices)
+    let by = resume_scale(core, &price[from.min(price.len())..])?;
+    Some(lowered(price, by))
 }
 
 /// Reconstruct [`HtCoreState`] for a resume at `from` (state as of bar `from-1`),
@@ -369,6 +373,25 @@ pub fn ht_dcperiod_resume(
         out.push(masked(today, LB_PERIOD, p));
     }
     Some(core.serialize())
+}
+
+/// Continue `HT_DCPERIOD` for one row, writing the new core state into `next`.
+pub fn ht_dcperiod_resume_one(price: &[f64], row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
+    if row >= price.len() || next.len() != CORE_STATE_LEN {
+        return None;
+    }
+    let mut core = ht_core_resume_setup(state, row, PERIOD_START)?;
+    let by = resume_scale(&mut core, &price[row..=row])?;
+    let bar = if by == 0 {
+        core.step(price, row)
+    } else {
+        // The carried core reads only the current price and its WMA's
+        // trailing input three rows earlier. Its parity is part of the state.
+        let tail: [f64; 4] = std::array::from_fn(|i| crate::range::lower(price[row - 3 + i]));
+        core.step(&tail, 3)
+    };
+    core.write_state(next);
+    Some(masked(row, LB_PERIOD, bar.smooth_period))
 }
 
 /// Resume `HT_PHASOR` over `[from, n)`, emitting the in-phase (`quad == false`) or
@@ -506,9 +529,7 @@ fn ht_trendline_final_state_as<const CAREFUL: bool>(price: &[f64], lowered_by: i
         let b = core.step_as::<CAREFUL>(price, today);
         let _ = itrend.push(price, today, b.smooth_period);
     }
-    let mut v = core.serialize();
-    itrend.push_state(&mut v);
-    Some(v)
+    Some(core.serialize_with_tail(&itrend.words()))
 }
 
 /// Final state for `HT_TRENDLINE` (alias used by the dispatch table).
@@ -540,9 +561,7 @@ pub fn ht_trendline_resume(
         let b = core.step(price, today);
         out.push(masked(today, LB_PHASE, raise(itrend.push(price, today, b.smooth_period), lowered_by)));
     }
-    let mut v = core.serialize();
-    itrend.push_state(&mut v);
-    Some(v)
+    Some(core.serialize_with_tail(&itrend.words()))
 }
 
 /// `HT_TRENDMODE`'s trend / cycle decision state: the days since the last SineWave

@@ -503,7 +503,8 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         // Hilbert-transform cycle suite: a single price series, no numeric args (MAMA
         // takes fast/slow limits); fixed warm-up — DCPERIOD / PHASOR / MAMA 32, the
         // phase-dependent DCPHASE / SINE / TRENDLINE / TRENDMODE 63.
-        ("ht_dcperiod", None) | ("ht_phasor", None | Some("quadrature")) => {
+        ("ht_dcperiod", None) => line(&[], &["close"]).recursive().resume_rows(32).step().fixed_lookback(32),
+        ("ht_phasor", None | Some("quadrature")) => {
             line(&[], &["close"]).recursive().resume_rows(32).rows().fixed_lookback(32)
         }
         ("ht_dcphase" | "ht_trendline" | "ht_trendmode", None) | ("ht_sine", None | Some("leadsine")) => {

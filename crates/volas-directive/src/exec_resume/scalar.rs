@@ -91,6 +91,7 @@ pub(super) fn step_of(
         ("tema", _) => ind::tema_resume_one(&close()?, p(0), row, prev, next),
         ("t3", _) => ind::t3_resume_one(&close()?, p(0), arg_f64(args, 1), row, prev, next),
         ("kama", _) => ind::kama_resume_one(&close()?, p(0), row, prev, next),
+        ("ht_dcperiod", _) => ind::ht_dcperiod_resume_one(&close()?, row, prev, next),
         ("macd", None) => ind::macd_resume_one(&close()?, p(0), p(1), row, prev, next),
         ("macdfix", None) => ind::macd_resume_one(&close()?, 12, 26, row, prev, next),
         ("macd", Some(line)) => {

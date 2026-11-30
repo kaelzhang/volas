@@ -237,6 +237,23 @@ fn ht_resume_declines_on_short_state() {
     assert!(mama_resume(&price, 0.5, 0.05, false, 20, &core_only, &mut Vec::new()).is_none());
 }
 
+#[test]
+fn dcperiod_single_row_matches_the_batch_resume_state() {
+    for scale in [1.0, 2f64.powi(-800), 2f64.powi(1001)] {
+        let prices: Vec<_> = series(120).into_iter().map(|x| x * scale).collect();
+        let row = prices.len() - 1;
+        let state = ht_core_state(&prices[..row]).unwrap();
+        let mut out = Vec::new();
+        let expected = ht_dcperiod_resume(&prices, row, &state, &mut out).unwrap();
+        let mut next = vec![0.0; state.len()];
+        let value = ht_dcperiod_resume_one(&prices, row, &state, &mut next).unwrap();
+        assert_eq!(value.to_bits(), out[0].to_bits());
+        assert_bits(&next, &expected, "single-row state");
+        assert!(ht_dcperiod_resume_one(&prices, row + 1, &state, &mut next).is_none());
+        assert!(ht_dcperiod_resume_one(&prices, row, &state, &mut next[..1]).is_none());
+    }
+}
+
 /// A carried state no computation wrote — a ring cursor or DC-phase index out of its
 /// ring, a parity not 0 / 1 — is refused by every resume, never used to index.
 #[test]
@@ -252,6 +269,11 @@ fn a_forged_state_is_refused() {
         let st = forge(core.clone(), at, v);
         assert!(ht_dcperiod_resume(&price, 80, &st, &mut Vec::new()).is_none(), "cursor {at}={v}");
         assert!(ht_phasor_resume(&price, true, 80, &st, &mut Vec::new()).is_none());
+    }
+    for (at, v) in [(CORE_STATE_LEN - 2, 1101.0), (CORE_STATE_LEN - 2, 0.5),
+        (CORE_STATE_LEN - 2, f64::NAN), (CORE_STATE_LEN - 1, 1.0)] {
+        let st = forge(core.clone(), at, v);
+        assert!(ht_dcperiod_resume(&price, 80, &st, &mut Vec::new()).is_none(), "scale word {at}={v}");
     }
     let mama_st = forge(mama_state(head, 0.5, 0.05).unwrap(), 3, 7.0);
     assert!(mama_resume(&price, 0.5, 0.05, false, 80, &mama_st, &mut Vec::new()).is_none());
