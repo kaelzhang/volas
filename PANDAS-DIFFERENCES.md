@@ -431,6 +431,17 @@ is far better than a silent `0.0` or an all-`NaN` column.
 *Gotcha:* this also applies inside the directive engine — `ma:20@symbol` over a
 string `symbol` column raises rather than producing a silent all-`NaN` feature.
 
+A `DataFrame` reduction reads its numeric and bool columns and skips the rest, per
+column (`axis=0`) and over every cell (`axis=None`, what `np.sum(df)` asks for)
+alike. pandas 3 reduces a frame's `str` or `datetime` column under `axis=None` too
+(and so raises, or concatenates); volas pools only the columns `df.sum()` reads, in
+their common dtype, exactly:
+
+```py
+>>> np.sum(volas.DataFrame({'qty': [1, 2], 'sym': ['a', 'b'], 'px': [0.5, 1.5]}))
+np.float64(5.0)
+```
+
 ### Value-returning methods stay Series, not arrays
 
 ```py
@@ -776,9 +787,13 @@ The window API is pandas-aligned and differential-tested method by method
   of those windows). `skew()` / `kurt()`, `ewm(...).std()` and the whole-column
   `Series.std()` / `sem()` / `skew()` / `kurt()` (and their `DataFrame` forms) follow
   the same rule: pandas 3.0.3 returns `nan`, `inf` or `0.0` for values near `1e±160`
-  (`kurt` already near `1e±80`). A whole-column reduction keeps `±inf` as a value, as
-  pandas does (`sum` is `inf`; `var`, `cov` and `corr` of a column holding one are
-  `nan`).
+  (`kurt` already near `1e±80`).
+- **The missing-input rule stops at whole-column reductions.** NaN and both infinity
+  signs are missing inputs for the directives and these window methods only. A
+  whole-column reduction — `Series.sum()` / `mean()` / `var()` / `std()` / `cov()` /
+  `corr()`, the `DataFrame` reductions and `DataFrame.cov()` / `corr()` — skips NaN
+  and keeps `±inf` as a value, as pandas does: `sum` is `inf`, and `var`, `cov` and
+  `corr` of a column holding one are `nan`.
 - **A correlation does not depend on its inputs' scale and stays within `[-1, 1]`.**
   `Series.corr`, `rolling(...).corr` and `ewm(...).corr` read a window whose second
   moments leave the normal float range (values beyond `1e154`, or as small as

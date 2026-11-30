@@ -25,7 +25,10 @@ NumPy's reduction functions are the Series methods: `np.sum(s)`, `np.mean(s)`,
 values exactly like `s.sum()` …, and `np.std(s)` / `np.var(s)` are the population
 forms `s.std(ddof=0)` / `s.var(ddof=0)` (NumPy's default `ddof`; the methods default
 to the sample form, `ddof=1`). The methods accept what NumPy passes — `axis=None` or
-`0`, `dtype=None`, `out=None` — and raise for anything else. A binary operator takes
+`0`, `dtype=None`, `out=None`, `keepdims=False` — and raise for anything else; a
+`DataFrame` follows the same rule (see
+[the rest of the pandas-compatible API](pandas-compatibility.md#the-rest-of-the-pandas-compatible-api)).
+A binary operator takes
 an equal-length 1-D array, list or tuple on either side, paired by position
 (`s + arr`, `arr + s`, `s > arr`, `np.float64(2) * s`), and returns a `Series`; a
 ufunc called by name (`np.sqrt(s)`, `np.isnan(s)`) takes the values and returns an
@@ -191,7 +194,8 @@ via DLPack (`np.from_dlpack(series)`) — see
 [Arrow & DLPack interop](interop.md#arrow--dlpack-interop-zero-copy).
 
 
-`nlargest(n)` and `nsmallest(n)` keep missing values last and validate only the final
-selection after truncation. With a datetime index, an empty or single-row result
+`nlargest(n)` and `nsmallest(n)` keep missing values last (after every present value,
+in position order, as pandas 3.0.3 does; `DataFrame.nlargest(n, column)` selects the
+same rows) and validate only the final selection after truncation. With a datetime index, an empty or single-row result
 is valid; a longer result must retain increasing timestamps, even if sorting all
 values would produce an invalid index.
