@@ -178,21 +178,25 @@ impl StrBuffer {
         (start..end).map(|i| self.get(i)).collect()
     }
 
-    pub(crate) fn prepare_growth(&mut self, rows: usize, bytes: usize) -> Result<()> {
-        self.offsets.try_reserve(rows)?;
-        self.data.try_reserve(bytes)
+    /// Reserve `rows` more cells of `bytes` more payload; with `replaces`, the last
+    /// cell (its end offset and its bytes) is prepared for an in-place rewrite too.
+    pub(crate) fn prepare_growth(&mut self, rows: usize, bytes: usize, replaces: bool) -> Result<()> {
+        let cells = self.len();
+        let last = if replaces && cells > 0 { cells - 1 } else { cells };
+        self.offsets.try_reserve_from(last + 1, rows)?;
+        let start = self.offsets.get(last).map_or(self.data.len(), |&offset| offset as usize);
+        self.data.try_reserve_from(start, bytes)
     }
 
-    /// Append the cells of `items` **in place** — the offset and data buffers grow via
-    /// copy-on-write rather than being rebuilt, so a live row-by-row append stays
+    /// Append the cells of `items` **in place** — the offset and data buffers grow past
+    /// every other view rather than being rebuilt, so a live row-by-row append stays
     /// amortised `O(1)` per cell instead of `O(n)` (which made repeated append `O(n²)`).
-    /// A borrowed (or shared) buffer materialises once on the first append.
+    /// A borrowed buffer materialises once on the first append.
     pub fn extend<S: AsRef<str>>(&mut self, items: impl IntoIterator<Item = S>) {
-        let data = self.data.make_mut();
-        let offsets = self.offsets.make_mut();
+        let (mut data, mut offsets) = (self.data.appender(), self.offsets.appender());
         for s in items {
             data.extend_from_slice(s.as_ref().as_bytes());
-            offsets.push(data.len() as i64);
+            offsets.extend_from_slice(&[data.len() as i64]);
         }
     }
 }
@@ -207,11 +211,10 @@ impl StrBuffer {
             return;
         }
         let start = self.offsets.as_slice()[n - 1] as usize;
-        let data = self.data.make_mut();
-        data.truncate(start);
-        data.extend_from_slice(s.as_bytes());
-        let end = data.len() as i64;
-        self.offsets.make_mut()[n] = end;
+        self.data.truncate(start);
+        self.data.extend_from_slice(s.as_bytes());
+        let end = self.data.len() as i64;
+        self.offsets.put(n, end);
     }
 }
 

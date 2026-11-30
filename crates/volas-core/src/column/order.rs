@@ -277,8 +277,8 @@ impl Column {
         )
     }
 
-    /// Append another column, copy-on-write (grows in place when the buffer is
-    /// uniquely owned). A column of the same dtype appends as-is (the live fast
+    /// Append another column (grows in place past every other view of the buffer
+    /// while it has room). A column of the same dtype appends as-is (the live fast
     /// path); another dtype converts to this one through the lossless owner
     /// ([`convert_lossless`](Self::convert_lossless), contract #20) — `2.0` into an
     /// int column appends `2`, `2.5` raises — so a frame append agrees with a dict /
@@ -315,17 +315,17 @@ impl Column {
             }
             (Column { data: ColumnData::Bool(a, av) }, Column { data: ColumnData::Bool(b, bv) }) => {
                 append_validity(av, a.len(), bv, start..b.len());
-                a.make_mut().extend_from_slice(&b[start..]);
+                a.extend_from_slice(&b[start..]);
                 Ok(())
             }
             (Column { data: ColumnData::I64(a, av) }, Column { data: ColumnData::I64(b, bv) }) => {
                 append_validity(av, a.len(), bv, start..b.len());
-                a.make_mut().extend_from_slice(&b[start..]);
+                a.extend_from_slice(&b[start..]);
                 Ok(())
             }
             (Column { data: ColumnData::I32(a, av) }, Column { data: ColumnData::I32(b, bv) }) => {
                 append_validity(av, a.len(), bv, start..b.len());
-                a.make_mut().extend_from_slice(&b[start..]);
+                a.extend_from_slice(&b[start..]);
                 Ok(())
             }
             (Column { data: ColumnData::Str(a, av) }, Column { data: ColumnData::Str(b, bv) }) => {
@@ -334,7 +334,7 @@ impl Column {
                 Ok(())
             }
             (Column { data: ColumnData::Datetime(a) }, Column { data: ColumnData::Datetime(b) }) => {
-                a.make_mut().extend_from_slice(&b[start..]);
+                a.extend_from_slice(&b[start..]);
                 Ok(())
             }
             _ => unreachable!("dtypes matched above"), // LCOV_EXCL_LINE
@@ -382,17 +382,17 @@ impl Column {
         match (self, src) {
             (Column { data: ColumnData::F64(a) }, Column { data: ColumnData::F64(b) }) => a.set(last, b[src_row]),
             (Column { data: ColumnData::F32(a) }, Column { data: ColumnData::F32(b) }) => a.set(last, b[src_row]),
-            (Column { data: ColumnData::Datetime(a) }, Column { data: ColumnData::Datetime(b) }) => a.make_mut()[last] = b[src_row],
+            (Column { data: ColumnData::Datetime(a) }, Column { data: ColumnData::Datetime(b) }) => a.put(last, b[src_row]),
             (Column { data: ColumnData::Bool(a, av) }, Column { data: ColumnData::Bool(b, bv) }) => {
-                a.make_mut()[last] = b[src_row];
+                a.put(last, b[src_row]);
                 av.set_in_bounds(last, n, bv.is_valid(src_row));
             }
             (Column { data: ColumnData::I64(a, av) }, Column { data: ColumnData::I64(b, bv) }) => {
-                a.make_mut()[last] = b[src_row];
+                a.put(last, b[src_row]);
                 av.set_in_bounds(last, n, bv.is_valid(src_row));
             }
             (Column { data: ColumnData::I32(a, av) }, Column { data: ColumnData::I32(b, bv) }) => {
-                a.make_mut()[last] = b[src_row];
+                a.put(last, b[src_row]);
                 av.set_in_bounds(last, n, bv.is_valid(src_row));
             }
             (Column { data: ColumnData::Str(a, av) }, Column { data: ColumnData::Str(b, bv) }) => {
@@ -418,7 +418,7 @@ impl Column {
         match self {
             Column { data: ColumnData::F64(a) } => a.set(last, f64::NAN),
             Column { data: ColumnData::F32(a) } => a.set(last, f32::NAN),
-            Column { data: ColumnData::Datetime(a) } => a.make_mut()[last] = i64::MIN,
+            Column { data: ColumnData::Datetime(a) } => a.put(last, i64::MIN),
             Column { data: ColumnData::Bool(_, v) } | Column { data: ColumnData::I64(_, v) } | Column { data: ColumnData::I32(_, v) } | Column { data: ColumnData::Str(_, v) } => {
                 v.set_in_bounds(last, n, false)
             }
@@ -436,18 +436,18 @@ impl Column {
         match self {
             Column { data: ColumnData::F64(v) } => v.append_repeated(f64::NAN, len),
             Column { data: ColumnData::F32(v) } => v.append_repeated(f32::NAN, len),
-            Column { data: ColumnData::Datetime(v) } => v.make_mut().extend(std::iter::repeat_n(i64::MIN, len)),
+            Column { data: ColumnData::Datetime(v) } => v.extend_repeated(i64::MIN, len),
             Column { data: ColumnData::I64(v, val) } => {
                 val.extend_missing(old, len);
-                v.make_mut().extend(std::iter::repeat_n(0, len));
+                v.extend_repeated(0, len);
             }
             Column { data: ColumnData::I32(v, val) } => {
                 val.extend_missing(old, len);
-                v.make_mut().extend(std::iter::repeat_n(0, len));
+                v.extend_repeated(0, len);
             }
             Column { data: ColumnData::Bool(v, val) } => {
                 val.extend_missing(old, len);
-                v.make_mut().extend(std::iter::repeat_n(false, len));
+                v.extend_repeated(false, len);
             }
             Column { data: ColumnData::Str(v, val) } => {
                 val.extend_missing(old, len);
@@ -470,19 +470,19 @@ impl Column {
             }
         };
         match (self, src) {
-            (Column { data: ColumnData::F64(a) }, Column { data: ColumnData::F64(b) }) => a.make_mut()[from..from + k].copy_from_slice(&b[..k]),
-            (Column { data: ColumnData::F32(a) }, Column { data: ColumnData::F32(b) }) => a.make_mut()[from..from + k].copy_from_slice(&b[..k]),
-            (Column { data: ColumnData::Datetime(a) }, Column { data: ColumnData::Datetime(b) }) => a.make_mut()[from..from + k].copy_from_slice(&b[..k]),
+            (Column { data: ColumnData::F64(a) }, Column { data: ColumnData::F64(b) }) => a.tail_mut(from)[..k].copy_from_slice(&b[..k]),
+            (Column { data: ColumnData::F32(a) }, Column { data: ColumnData::F32(b) }) => a.tail_mut(from)[..k].copy_from_slice(&b[..k]),
+            (Column { data: ColumnData::Datetime(a) }, Column { data: ColumnData::Datetime(b) }) => a.tail_mut(from)[..k].copy_from_slice(&b[..k]),
             (Column { data: ColumnData::I64(a, av) }, Column { data: ColumnData::I64(b, bv) }) => {
-                a.make_mut()[from..from + k].copy_from_slice(&b[..k]);
+                a.tail_mut(from)[..k].copy_from_slice(&b[..k]);
                 presence(av, bv);
             }
             (Column { data: ColumnData::I32(a, av) }, Column { data: ColumnData::I32(b, bv) }) => {
-                a.make_mut()[from..from + k].copy_from_slice(&b[..k]);
+                a.tail_mut(from)[..k].copy_from_slice(&b[..k]);
                 presence(av, bv);
             }
             (Column { data: ColumnData::Bool(a, av) }, Column { data: ColumnData::Bool(b, bv) }) => {
-                a.make_mut()[from..from + k].copy_from_slice(&b[..k]);
+                a.tail_mut(from)[..k].copy_from_slice(&b[..k]);
                 presence(av, bv);
             }
             (Column { data: ColumnData::Str(a, av) }, Column { data: ColumnData::Str(b, bv) }) => {
@@ -550,8 +550,8 @@ impl Column {
     ///   a `DType` error); a missing source marks the cell NA (`NaT` for datetime).
     ///
     /// All or nothing: the source is converted before the first write, so an error
-    /// leaves the column unchanged. The write costs O(positions) on a uniquely-owned
-    /// buffer (a shared one is copied once, copy-on-write); a float column keeps its
+    /// leaves the column unchanged. The write costs O(positions) when no other view
+    /// can read the written rows (else the buffer is copied once, copy-on-write); a float column keeps its
     /// NaN fact. A `str` column rebuilds its contiguous bytes.
     ///
     /// Positions and source length are checked before conversion or the first write.
@@ -591,23 +591,17 @@ impl Column {
         match (self, src) {
             (Column { data: ColumnData::F64(v) }, Column { data: ColumnData::F64(s) }) => v.scatter(positions, |k| s[pick(k)]),
             (Column { data: ColumnData::F32(v) }, Column { data: ColumnData::F32(s) }) => v.scatter(positions, |k| s[pick(k)]),
-            (Column { data: ColumnData::Datetime(v) }, Column { data: ColumnData::Datetime(s) }) => {
-                let w = v.make_mut();
-                positions.iter().enumerate().for_each(|(k, &p)| w[p] = s[pick(k)]);
-            }
+            (Column { data: ColumnData::Datetime(v) }, Column { data: ColumnData::Datetime(s) }) => v.write_at(positions, |k| s[pick(k)]),
             (Column { data: ColumnData::I64(v, val) }, Column { data: ColumnData::I64(s, sv) }) => {
-                let w = v.make_mut();
-                positions.iter().enumerate().for_each(|(k, &p)| w[p] = s[pick(k)]);
+                v.write_at(positions, |k| s[pick(k)]);
                 presence(val, sv);
             }
             (Column { data: ColumnData::I32(v, val) }, Column { data: ColumnData::I32(s, sv) }) => {
-                let w = v.make_mut();
-                positions.iter().enumerate().for_each(|(k, &p)| w[p] = s[pick(k)]);
+                v.write_at(positions, |k| s[pick(k)]);
                 presence(val, sv);
             }
             (Column { data: ColumnData::Bool(v, val) }, Column { data: ColumnData::Bool(s, sv) }) => {
-                let w = v.make_mut();
-                positions.iter().enumerate().for_each(|(k, &p)| w[p] = s[pick(k)]);
+                v.write_at(positions, |k| s[pick(k)]);
                 presence(val, sv);
             }
             (Column { data: ColumnData::Str(v, val) }, Column { data: ColumnData::Str(s, sv) }) => {

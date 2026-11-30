@@ -469,7 +469,7 @@ fn a_time_zone_change_is_a_new_series() {
     let mut df = DataFrame::new(
         vec!["close".into(), "ma".into()],
         vec![Column::f64(vec![1.0, 2.0]); 2],
-        Some(Index::new(None, crate::IndexKind::Datetime(vec![0, 60_000_000_000], Tz::Naive)).unwrap()),
+        Some(Index::new(None, crate::IndexKind::Datetime(vec![0, 60_000_000_000].into(), Tz::Naive)).unwrap()),
     )
     .unwrap();
     df.set_computed("ma", std::sync::Arc::new(()), Reach { lookback: 1, resume: 0, continuation: 1, history: History::Window });
@@ -978,7 +978,7 @@ fn reusing_a_dropped_label_keeps_the_compacted_recursive_checkpoint() {
     let mut target = frame(10);
     target.set_computed_checkpoint("ema", Ok(Checkpoint { at: 3, state: Some(vec![3.].into()), raw: vec![] }));
     let rows = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![100., 101.])],
-        Some(Index::new(None, crate::IndexKind::Int64(vec![1, 11])).unwrap())).unwrap();
+        Some(Index::new(None, crate::IndexKind::Int64(vec![1, 11].into())).unwrap())).unwrap();
     target.append_retaining(&rows, Retained { from: 4, shown: 6 }, &Replayed).unwrap();
     assert_eq!((target.origin(), target.height()), (4, 8));
     assert_eq!(target.index().to_i64_labels(), vec![4, 5, 6, 7, 8, 9, 1, 11]);

@@ -108,10 +108,10 @@ pub enum IndexKind {
         len: usize,
     },
     /// Explicit integer labels.
-    Int64(Vec<i64>),
+    Int64(crate::buffer::Buffer<i64>),
     /// Datetime labels as i64 nanoseconds since the Unix epoch, with a display /
     /// matching timezone (UTC by default).
-    Datetime(Vec<i64>, Tz),
+    Datetime(crate::buffer::Buffer<i64>, Tz),
     /// String labels (pandas object/string index).
     Str(Vec<String>),
 }
@@ -122,8 +122,8 @@ impl IndexKind {
     fn to_i64_labels(&self) -> Vec<i64> {
         match self {
             IndexKind::Range { start, len } => (0..*len).map(|i| *start + i as i64).collect(),
-            IndexKind::Int64(v) => v.clone(),
-            IndexKind::Datetime(v, _) => v.clone(),
+            IndexKind::Int64(v) => v.to_vec(),
+            IndexKind::Datetime(v, _) => v.to_vec(),
             IndexKind::Str(_) => unreachable!("string indexes have no i64 labels"), // LCOV_EXCL_LINE
         }
     }
@@ -264,10 +264,10 @@ impl Index {
     /// `.loc` lookup can match (C2/C4). Datetime labels cannot contain `NaT`.
     pub fn from_column_tz(col: &Column, tz: Tz) -> Result<Index> {
         let kind = match col.view() {
-            ColumnView::Datetime(v) => IndexKind::Datetime(v.to_vec(), tz),
+            ColumnView::Datetime(v) => IndexKind::Datetime(v.to_vec().into(), tz),
             ColumnView::I64(v, _) => {
                 require_no_missing_labels(col, "int64")?;
-                IndexKind::Int64(v.to_vec())
+                IndexKind::Int64(v.to_vec().into())
             }
             ColumnView::Str(v, _) => {
                 require_no_missing_labels(col, "str")?;
@@ -422,8 +422,8 @@ impl Index {
     pub fn to_column(&self) -> Column {
         match &self.kind {
             IndexKind::Range { start, len } => Column::i64((0..*len).map(|i| *start + i as i64).collect()),
-            IndexKind::Int64(v) => Column::i64(v.clone()),
-            IndexKind::Datetime(v, _) => Column::datetime(v.clone()),
+            IndexKind::Int64(v) => Column::i64(v.to_vec()),
+            IndexKind::Datetime(v, _) => Column::datetime(v.to_vec()),
             IndexKind::Str(v) => Column::str(v.clone()),
         }
     }
@@ -763,7 +763,7 @@ fn materialize_range(start: i64, len: usize, tail: usize) -> Result<Vec<i64>> {
 
 /// Reserve before writing labels or order. A valid nominal Range can be wider
 /// than an explicit Vec can represent; capacity overflow is a normal error.
-fn reserve_integer_labels(labels: &mut Vec<i64>, count: usize) -> Result<()> {
+fn reserve_integer_labels(labels: &mut crate::buffer::Buffer<i64>, count: usize) -> Result<()> {
     labels.try_reserve(count).map_err(|_| integer_capacity_error(count))
 }
 

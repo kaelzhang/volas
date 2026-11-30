@@ -7,7 +7,7 @@ fn bars(ts: &[i64], volume: &[f64]) -> DataFrame {
     DataFrame::new(
         vec!["volume".into()],
         vec![Column::f64(volume.to_vec())],
-        Some(Index::new(None, volas_core::IndexKind::Datetime(ts.to_vec(), Tz::Utc)).unwrap()),
+        Some(Index::new(None, volas_core::IndexKind::Datetime(ts.to_vec().into(), Tz::Utc)).unwrap()),
     )
     .unwrap()
 }
@@ -37,7 +37,7 @@ fn new_keeps_already_validated_bars() {
 fn new_rejects_what_is_not_an_open_period() {
     let empty = OpenPeriod::new(bars(&[], &[])).unwrap_err();
     assert!(empty.to_string().contains("at least one bar"), "{empty}");
-    let disorder = Index::new(None, IndexKind::Datetime(vec![MIN, 0], Tz::Utc)).unwrap_err();
+    let disorder = Index::new(None, IndexKind::Datetime(vec![MIN, 0].into(), Tz::Utc)).unwrap_err();
     assert!(disorder.to_string().contains("monotonic"), "{disorder}");
     let ranged = DataFrame::new(vec!["volume".into()], vec![Column::f64(vec![1.0])], None).unwrap();
     let err = OpenPeriod::new(ranged).unwrap_err();
@@ -62,7 +62,7 @@ fn select_projects_every_bar() {
     let two = DataFrame::new(
         vec!["close".into(), "volume".into()],
         vec![Column::f64(vec![1.0, 2.0]), Column::f64(vec![3.0, 4.0])],
-        Some(Index::new(None, volas_core::IndexKind::Datetime(vec![0, MIN], Tz::Utc)).unwrap()),
+        Some(Index::new(None, volas_core::IndexKind::Datetime(vec![0, MIN].into(), Tz::Utc)).unwrap()),
     )
     .unwrap();
     let open = OpenPeriod::new(two).unwrap().select(&["volume".to_string()]).unwrap();

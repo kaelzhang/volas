@@ -108,7 +108,7 @@ fn write_scalar_value(name: &str, col: &mut Column, row: usize, value: f64) -> R
         }
         Column { data: ColumnData::Bool(buf, valid) } => {
             valid.set_in_bounds(row, buf.len(), !value.is_nan());
-            buf.make_mut()[row] = value != 0.0;
+            buf.put(row, value != 0.0);
             Ok(())
         }
         col => Err(VolasError::DType(format!(

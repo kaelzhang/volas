@@ -163,7 +163,7 @@ impl Cumulator {
         if key != open_key {
             // Release the unused target-bound plan after its boundary check.
             drop(push);
-            let index = Index::new(None, IndexKind::Datetime(ts.to_vec(), tz.clone()))?.with_name(open.bars().index().name().map(String::from));
+            let index = Index::new(None, IndexKind::Datetime(ts.to_vec().into(), tz.clone()))?.with_name(open.bars().index().name().map(String::from));
             let columns = bars.columns().iter().map(|c| c.slice(0, 1)).collect();
             let next = OpenPeriod::new(DataFrame::new(bars.names().to_vec(), columns, Some(index))?)?;
             let next_aggregate = PeriodAggregate::from_bar(&timed, open.bars().index().name().map(String::from)).ok();
@@ -306,7 +306,7 @@ impl PeriodRuns {
         let capacity = if materializing { (count * 2).max(4) } else { count };
         let mut keys = Vec::with_capacity(capacity);
         keys.extend_from_slice(&self.keys[..count]);
-        let index = Index::new(None, IndexKind::Datetime(keys, tz.clone()))?.with_name(raw.index().name().map(String::from));
+        let index = Index::new(None, IndexKind::Datetime(keys.into(), tz.clone()))?.with_name(raw.index().name().map(String::from));
         DataFrame::new(raw.names().to_vec(), columns, Some(index))
     }
 }
@@ -345,7 +345,7 @@ pub fn aggregate_period(period: &DataFrame, spec: &AggSpec, tf: TimeFrame, tz: &
         columns.push(spec.agg_for(name).reduce(col, &kept)?);
     }
     // The aggregated index keeps the source index's name (pandas resample parity).
-    let index = Index::new(None, IndexKind::Datetime(vec![start_ns], tz.clone()))?.with_name(period.index().name().map(String::from));
+    let index = Index::new(None, IndexKind::Datetime(vec![start_ns].into(), tz.clone()))?.with_name(period.index().name().map(String::from));
     DataFrame::new(names, columns, Some(index))
 }
 
@@ -357,21 +357,26 @@ mod tests {
     #[test]
     fn consumption_keeps_closed_buffers_and_snapshot_isolation() {
         let fine = DataFrame::new(vec!["volume".into()], vec![Column::f64(vec![1., 2., 3.])],
-            Some(Index::new(None, IndexKind::Datetime(vec![0, 60_000_000_000, 120_000_000_000], Tz::Utc)).unwrap())).unwrap();
+            Some(Index::new(None, IndexKind::Datetime(vec![0, 60_000_000_000, 120_000_000_000].into(), Tz::Utc)).unwrap())).unwrap();
         let cum = Cumulator::from_frame(&fine, TimeFrame::Min1, AggSpec::ohlcv()).unwrap();
         let closed = cum.closed.as_ref().unwrap();
         let values = closed.columns()[0].as_f64().unwrap().as_ptr();
         let labels = match closed.index().kind() { IndexKind::Datetime(v, _) => v.as_ptr(), _ => unreachable!() };
-        let snapshot = cum.frame().unwrap();
         let (out, open, aggregate) = cum.into_parts().unwrap();
         assert_eq!(values, out.columns()[0].as_f64().unwrap().as_ptr());
         match out.index().kind() { IndexKind::Datetime(v, _) => assert_eq!(labels, v.as_ptr()), _ => unreachable!() }
-        assert!(out.equals(&snapshot));
+        assert!(out.equals(&fine));
         assert_eq!(open.unwrap().bars().height(), 1);
         assert!(aggregate.is_some());
+        // A snapshot taken first holds the forming row it appended: consuming the
+        // cumulator afterwards yields equal rows of its own.
+        let viewed = Cumulator::from_frame(&fine, TimeFrame::Min1, AggSpec::ohlcv()).unwrap();
+        let earlier = viewed.frame().unwrap();
+        assert!(viewed.into_frame().unwrap().equals(&earlier) && earlier.equals(&fine));
+        let snapshot = out.clone();
         let mut changed = out;
         let next = DataFrame::new(vec!["volume".into()], vec![Column::f64(vec![4.])],
-            Some(Index::new(None, IndexKind::Datetime(vec![180_000_000_000], Tz::Utc)).unwrap())).unwrap();
+            Some(Index::new(None, IndexKind::Datetime(vec![180_000_000_000].into(), Tz::Utc)).unwrap())).unwrap();
         changed.append(&next).unwrap();
         assert!(snapshot.equals(&fine));
         assert_eq!(changed.height(), 4);
@@ -386,7 +391,7 @@ mod tests {
     #[test]
     fn empty_batch_keeps_its_schema_and_grid_without_an_open_period() {
         let empty = DataFrame::new(vec!["volume".into()], vec![Column::i64(vec![])],
-            Some(Index::new(None, IndexKind::Datetime(vec![], Tz::Utc)).unwrap().with_name(Some("time".into())))).unwrap();
+            Some(Index::new(None, IndexKind::Datetime(vec![].into(), Tz::Utc)).unwrap().with_name(Some("time".into())))).unwrap();
         let mut cum = Cumulator::from_frame(&empty, TimeFrame::Min5, AggSpec::ohlcv()).unwrap();
         assert!(cum.frame().unwrap().equals(&empty));
         assert!(cum.last().unwrap().is_none());
@@ -394,13 +399,13 @@ mod tests {
         assert!(cum.period_aggregate().is_none());
         assert!(cum.append(&empty).is_err());
         let next = DataFrame::new(vec!["volume".into()], vec![Column::i64(vec![2])],
-            Some(Index::new(None, IndexKind::Datetime(vec![0], Tz::Utc)).unwrap().with_name(Some("time".into())))).unwrap();
+            Some(Index::new(None, IndexKind::Datetime(vec![0].into(), Tz::Utc)).unwrap().with_name(Some("time".into())))).unwrap();
         cum.append(&next).unwrap();
         assert!(cum.period_aggregate().unwrap().current().equals(&next));
         // The public snapshot accessor and consuming output expose the same revised
         // forming value, without adding a re-sent timestamp to the period's sum.
         let revised = DataFrame::new(vec!["volume".into()], vec![Column::i64(vec![3])],
-            Some(Index::new(None, IndexKind::Datetime(vec![0], Tz::Utc)).unwrap().with_name(Some("time".into())))).unwrap();
+            Some(Index::new(None, IndexKind::Datetime(vec![0].into(), Tz::Utc)).unwrap().with_name(Some("time".into())))).unwrap();
         cum.append(&revised).unwrap();
         assert!(cum.period_aggregate().unwrap().current().equals(&revised));
         assert!(cum.into_frame().unwrap().equals(&revised));
@@ -408,22 +413,22 @@ mod tests {
         let plain = DataFrame::new(vec!["volume".into()], vec![Column::i64(vec![])], None).unwrap();
         assert!(Cumulator::from_frame(&plain, TimeFrame::Min5, AggSpec::ohlcv()).is_err());
         let text = DataFrame::new(vec!["volume".into()], vec![Column::str(vec![])],
-            Some(Index::new(None, IndexKind::Datetime(vec![], Tz::Utc)).unwrap())).unwrap();
+            Some(Index::new(None, IndexKind::Datetime(vec![].into(), Tz::Utc)).unwrap())).unwrap();
         assert!(Cumulator::from_frame(&text, TimeFrame::Min5, AggSpec::ohlcv()).is_err());
     }
 
     #[test]
     fn an_empty_cumulator_uses_its_seed_timezone_for_the_first_bucket() {
         let empty = DataFrame::new(vec!["volume".into()], vec![Column::i64(vec![])],
-            Some(Index::new(None, IndexKind::Datetime(vec![], Tz::Utc)).unwrap())).unwrap();
+            Some(Index::new(None, IndexKind::Datetime(vec![].into(), Tz::Utc)).unwrap())).unwrap();
         let mut cum = Cumulator::from_frame(&empty, TimeFrame::Hour1, AggSpec::ohlcv()).unwrap();
         let next = DataFrame::new(vec!["volume".into()], vec![Column::i64(vec![2])],
-            Some(Index::new(None, IndexKind::Datetime(vec![600_000_000_000], Tz::fixed(1800).unwrap())).unwrap())).unwrap();
+            Some(Index::new(None, IndexKind::Datetime(vec![600_000_000_000].into(), Tz::fixed(1800).unwrap())).unwrap())).unwrap();
         cum.append(&next).unwrap();
         let out = cum.into_frame().unwrap();
         match out.index().kind() {
             IndexKind::Datetime(stamps, tz) => {
-                assert_eq!(stamps, &[0]);
+                assert_eq!(stamps.as_slice(), &[0]);
                 assert_eq!(tz, &Tz::Utc);
             }
             _ => panic!("expected datetime index"), // LCOV_EXCL_LINE
@@ -457,7 +462,7 @@ mod tests {
                 Column::f64(close.to_vec()),
                 Column::f64(vol.to_vec()),
             ],
-            Some(Index::new(None, IndexKind::Datetime(idx, Tz::Utc)).unwrap()),
+            Some(Index::new(None, IndexKind::Datetime(idx.into(), Tz::Utc)).unwrap()),
         )
         .unwrap()
     }
@@ -619,7 +624,7 @@ mod tests {
             DataFrame::new(
                 vec!["volume".into()],
                 vec![Column::i64(v.to_vec())],
-                Some(Index::new(None, IndexKind::Datetime(ts.to_vec(), Tz::Utc)).unwrap()),
+                Some(Index::new(None, IndexKind::Datetime(ts.to_vec().into(), Tz::Utc)).unwrap()),
             )
             .unwrap()
         };
@@ -630,7 +635,7 @@ mod tests {
         let overflow = vol(&[at("2020-01-01 00:01:00"), at("2020-01-01 00:05:00")], &[1, 1]);
         assert!(matches!(cum.append(&overflow).unwrap_err(), VolasError::Overflow(_)));
         // a NaT bar, judged after the open period is extended
-        assert!(Index::new(None, IndexKind::Datetime(vec![i64::MIN], Tz::Utc)).is_err());
+        assert!(Index::new(None, IndexKind::Datetime(vec![i64::MIN].into(), Tz::Utc)).is_err());
         assert!(cum.frame().unwrap().equals(&before));
         cum.append(&vol(&[at("2020-01-01 00:06:00")], &[2])).unwrap();
         let out = cum.frame().unwrap();
@@ -643,7 +648,7 @@ mod tests {
         let empty = DataFrame::new(
             vec!["open".into()],
             vec![Column::f64(vec![])],
-            Some(Index::new(None, IndexKind::Datetime(vec![], Tz::Utc)).unwrap()),
+            Some(Index::new(None, IndexKind::Datetime(vec![].into(), Tz::Utc)).unwrap()),
         )
         .unwrap();
         assert!(cum.append(&empty).is_err());
@@ -682,7 +687,7 @@ mod tests {
         match out.index().kind() {
             IndexKind::Datetime(v, tz) => {
                 // 20:00Z is 04:00 on 01-03 in +08:00, whose day starts at 01-02 16:00Z
-                assert_eq!(v, &vec![datetime::parse_ns("2024-01-02 16:00:00").unwrap()]);
+                assert_eq!(v.as_slice(), &[datetime::parse_ns("2024-01-02 16:00:00").unwrap()]);
                 assert_eq!(*tz, sh);
             }
             other => panic!("{other:?}"), // LCOV_EXCL_LINE
@@ -705,13 +710,13 @@ mod tests {
         let df = DataFrame::new(
             vec!["volume".into()],
             vec![Column::f64(vec![1.0; n])],
-            Some(Index::new(None, IndexKind::Datetime(times, ny)).unwrap()),
+            Some(Index::new(None, IndexKind::Datetime(times.into(), ny)).unwrap()),
         )
         .unwrap();
         let spec = AggSpec::ohlcv();
         let hourly = cumulate(&df, TimeFrame::Hour1, &spec).unwrap();
         let labels: Vec<i64> = match hourly.index().kind() {
-            IndexKind::Datetime(v, _) => v.clone(),
+            IndexKind::Datetime(v, _) => v.to_vec(),
             _ => unreachable!(), // LCOV_EXCL_LINE
         };
         let at = |s: &str| datetime::parse_ns(s).unwrap();
@@ -728,7 +733,7 @@ mod tests {
         let df = DataFrame::new(
             vec!["volume".into()],
             vec![Column::f64(vec![1.0])],
-            Some(Index::new(None, IndexKind::Datetime(vec![i64::MIN + 1], Tz::Utc)).unwrap()),
+            Some(Index::new(None, IndexKind::Datetime(vec![i64::MIN + 1].into(), Tz::Utc)).unwrap()),
         )
         .unwrap();
         let err = cumulate(&df, TimeFrame::Week1, &AggSpec::ohlcv()).unwrap_err();
@@ -750,7 +755,7 @@ mod tests {
         );
         let out = cumulate(&df, TimeFrame::Min5, &AggSpec::ohlcv()).unwrap();
         let labels: Vec<i64> = match out.index().kind() {
-            IndexKind::Datetime(v, _) => v.clone(),
+            IndexKind::Datetime(v, _) => v.to_vec(),
             _ => unreachable!(), // LCOV_EXCL_LINE
         };
         assert_eq!(

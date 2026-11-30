@@ -11,7 +11,7 @@ fn checked_frame(labels: &[i64], strings: bool) -> Result<DataFrame> {
     let kind = if strings {
         IndexKind::Str(labels.iter().map(|n| n.to_string()).collect())
     } else {
-        IndexKind::Int64(labels.to_vec())
+        IndexKind::Int64(labels.to_vec().into())
     };
     DataFrame::new(
         vec!["x".into()],
@@ -78,7 +78,7 @@ fn retained_margin_errors_and_conversion_errors_keep_their_priority() {
     let rows = DataFrame::new(
         vec!["x".into()],
         vec![Column::i64(vec![(1 << 53) + 1, 1])],
-        Some(Index::new(None, IndexKind::Int64(vec![2, 3])).unwrap()),
+        Some(Index::new(None, IndexKind::Int64(vec![2, 3].into())).unwrap()),
     ).unwrap();
     let before = target.clone();
     let err = target.append(&rows).unwrap_err();

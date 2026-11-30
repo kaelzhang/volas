@@ -207,7 +207,7 @@ fn virtual_range_replacement_needs_no_label_materialization() {
     let held = isize::MAX as usize + 1;
     let mut target = DataFrame::new(vec![], vec![], Some(Index::new(None, IndexKind::Range { start: 0, len: held }).unwrap())).unwrap();
     let last = i64::try_from(held - 1).unwrap();
-    let row = DataFrame::new(vec![], vec![], Some(Index::new(None, IndexKind::Int64(vec![last])).unwrap())).unwrap();
+    let row = DataFrame::new(vec![], vec![], Some(Index::new(None, IndexKind::Int64(vec![last].into())).unwrap())).unwrap();
     let index = target.index().clone();
     target.append(&row).unwrap();
     assert_eq!(target.height(), held);
@@ -258,7 +258,7 @@ fn admitted_numeric_proofs_keep_float32_and_mixed_overflow_atomicity() {
 fn checked_replacement_lands_converted_cells_once_and_keeps_missing_payloads() {
     let mut target = DataFrame::new(vec!["y".into(), "x".into(), "z".into(), "cache".into()],
         vec![Column::f64(vec![1.]), Column::i64(vec![2]), Column::bool(vec![false]), Column::f64(vec![99.])],
-        Some(Index::new(None, IndexKind::Datetime(vec![17], Tz::Utc)).unwrap())).unwrap();
+        Some(Index::new(None, IndexKind::Datetime(vec![17].into(), Tz::Utc)).unwrap())).unwrap();
     target.set_computed("cache", Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window });
     let source = DataFrame::new(vec!["extra".into(), "z".into(), "y".into(), "x".into(), "cache".into()],
         vec![Column::str(vec!["a".into(), "b".into()]), Column::bool(vec![false, true]), Column::i64(vec![7, 8]),

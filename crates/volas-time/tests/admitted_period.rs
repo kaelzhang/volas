@@ -3,7 +3,7 @@ use volas_core::{Column, CombineOp, DataFrame, FoldLayout, Index, IndexKind, Tz}
 use volas_time::{Agg, AggSpec, OpenPeriod, PeriodAggregate, TimeFrame, TimedBar};
 const MIN: i64 = 60_000_000_000;
 fn bar(t: i64, v: f64) -> DataFrame {
-    DataFrame::new(vec!["volume".into()], vec![Column::f64(vec![v])], Some(Index::new(None, IndexKind::Datetime(vec![t], Tz::Utc)).unwrap())).unwrap()
+    DataFrame::new(vec!["volume".into()], vec![Column::f64(vec![v])], Some(Index::new(None, IndexKind::Datetime(vec![t].into(), Tz::Utc)).unwrap())).unwrap()
 }
 #[test]
 fn admitted_push_and_correction_match_the_raw_period() {

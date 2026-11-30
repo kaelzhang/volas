@@ -888,10 +888,10 @@ pub(crate) fn parse_label_in_tz(key: &Bound<'_, PyAny>, tz: &Tz) -> PyResult<i64
 pub(crate) fn index_values<'py>(py: Python<'py>, index: &Index) -> PyResult<Bound<'py, PyAny>> {
     match index.kind() {
         IndexKind::Datetime(v, _) => {
-            let arr = v.clone().into_pyarray(py);
+            let arr = v.to_vec().into_pyarray(py);
             Ok(arr.call_method1("astype", ("datetime64[ns]",))?)
         }
-        IndexKind::Int64(v) => Ok(v.clone().into_pyarray(py).into_any()),
+        IndexKind::Int64(v) => Ok(v.to_vec().into_pyarray(py).into_any()),
         IndexKind::Range { start, len } => Ok((0..*len)
             .map(|i| *start + i as i64)
             .collect::<Vec<_>>()

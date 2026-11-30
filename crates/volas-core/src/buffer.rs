@@ -1,19 +1,24 @@
-//! [`Buffer<T>`]: a typed, contiguous value buffer that is either **owned**
-//! (`Arc<Vec<T>>`, the volas-computed case) or **holds a guarded range**
-//! zero-copy (e.g. an Arrow / NumPy buffer, or immutable copied slice slab).
+//! [`Buffer<T>`]: a typed, contiguous value buffer — a **view** (`ptr`, `len`) of
+//! either a volas-owned growable allocation shared by every view cloned from it,
+//! or a **guarded range** held zero-copy (e.g. an Arrow / NumPy buffer, or an
+//! immutable copied slice slab).
 //!
 //! Reads go through a slice uniformly ([`Deref`] to `[T]`), so every kernel —
-//! which already takes `&[T]` — is unaffected by where the bytes live. Mutation is
-//! copy-on-write: a borrowed (or shared-owned) buffer materialises to a uniquely
-//! owned `Vec` on the first write ([`Buffer::make_mut`]). This is the foundation
-//! for zero-copy ingest, zero-copy slicing, and zero-copy export.
+//! which already takes `&[T]` — is unaffected by where the bytes live. A view is a
+//! snapshot: the rows it holds never change while it lives. A clone or an export
+//! shares the allocation and keeps its own length, so the view that sits at the end
+//! of the allocation appends in place into the spare capacity (no other view can
+//! read those bytes), and only a write into rows another view can read copies
+//! first (see `buffer/shared.rs` for the rule and its soundness argument). This is
+//! the foundation for zero-copy ingest, zero-copy slicing, and zero-copy export.
 //!
 //! A float buffer also remembers whether it holds a NaN ([`Buffer::has_nan`]): the
 //! fact is computed on the first query and kept until the values change. It lives in
-//! the buffer value, not in the shared allocation — the bytes behind an `Arc` never
-//! change while shared, and every write goes through `&mut self` — so a clone carries
-//! the fact, and [`Buffer::make_mut`] (the one way to write) forgets it. The tracked
-//! writes ([`Buffer::append`], [`Buffer::set`]) keep it current in O(1) instead.
+//! the view, not in the shared allocation — the rows a view holds never change while
+//! another view can read them, and every write goes through `&mut self` — so a clone
+//! carries the fact, and the untracked writes ([`Buffer::tail_mut`],
+//! [`Buffer::extend_from_slice`]) forget it. The tracked writes ([`Buffer::append`],
+//! [`Buffer::set`]) keep it current in O(1) instead.
 //!
 //! The fact is only ever remembered for bytes volas owns. A zero-copy view of foreign
 //! memory requires immutability: the producer and every alias must never write it
@@ -26,25 +31,19 @@ use std::any::Any;
 use std::fmt;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
-/// Where a buffer's bytes live.
-enum Data<T> {
-    /// volas-owned, `Arc`-shared (cheap clone, copy-on-write mutation).
-    Owned { values: Arc<Vec<T>>, unique: AtomicBool },
-    /// A guarded zero-copy range of foreign or immutable Rust-owned memory.
-    Borrowed {
-        ptr: NonNull<T>,
-        len: usize,
-        guard: Arc<dyn Any + Send + Sync>,
-    },
-}
+#[path = "buffer/shared.rs"]
+mod shared;
+use shared::Allocation;
 
-impl<T> Data<T> {
-    fn owned(values: Vec<T>) -> Self {
-        Self::Owned { values: Arc::new(values), unique: AtomicBool::new(true) }
-    }
+/// What keeps a view's bytes alive.
+enum Owner<T> {
+    /// A volas-owned growable allocation, shared by every view cloned from it.
+    Shared(Arc<Allocation<T>>),
+    /// The guard of a zero-copy range of foreign or immutable Rust-owned memory.
+    Foreign(Arc<dyn Any + Send + Sync>),
 }
 
 /// Whether the values hold a NaN: not yet known, known not to, or known to.
@@ -94,8 +93,8 @@ impl NanFact for AtomicU8 {
     }
 }
 
-/// A buffer element, with where its NaN fact lives (see [`NanFact`]).
-pub trait Element {
+/// A buffer element — plain data — with where its NaN fact lives (see [`NanFact`]).
+pub trait Element: Copy {
     #[doc(hidden)]
     type Nan: NanFact;
 }
@@ -106,24 +105,31 @@ macro_rules! element {
 element!(AtomicU8: f64, f32);
 element!((): i64, i32, u8, bool);
 
-/// A typed contiguous buffer: owned or a zero-copy borrow of foreign memory.
+/// A typed contiguous buffer: a view of a shared volas-owned allocation, or a
+/// zero-copy borrow of foreign memory.
 pub struct Buffer<T: Element> {
-    data: Data<T>,
+    /// The first value; valid for `len` reads for as long as `owner` lives.
+    ptr: NonNull<T>,
+    len: usize,
+    owner: Owner<T>,
     /// The memoized NaN fact (`UNKNOWN` / `NO_NAN` / `SOME_NAN`) of a float buffer.
     nan: T::Nan,
     missing: T::Nan,
 }
 
-// SAFETY: `Borrowed` is only constructed (via `from_foreign`) with a `Send + Sync`
-// guard that owns the pointed-to memory; the elements are `T`, so the buffer is
-// `Send`/`Sync` exactly when `T` is (the NaN fact is `Send + Sync` by its bound).
+// SAFETY: a foreign view is only constructed (via `from_foreign`) with a `Send + Sync`
+// guard that owns the pointed-to memory, and a shared allocation is `Send + Sync`
+// (see `buffer/shared.rs`); the elements are `T`, so the buffer is `Send`/`Sync`
+// exactly when `T` is (the NaN fact is `Send + Sync` by its bound).
 unsafe impl<T: Element + Send + Sync> Send for Buffer<T> {}
 unsafe impl<T: Element + Send + Sync> Sync for Buffer<T> {}
 
 impl<T: Element> Buffer<T> {
-    fn with(data: Data<T>, nan: u8) -> Self {
+    fn with(ptr: NonNull<T>, len: usize, owner: Owner<T>, nan: u8) -> Self {
         Buffer {
-            data,
+            ptr,
+            len,
+            owner,
             nan: T::Nan::new(nan),
             missing: T::Nan::new(if nan == IMMUTABLE_UNKNOWN { IMMUTABLE_UNKNOWN } else { UNKNOWN }),
         }
@@ -132,7 +138,9 @@ impl<T: Element> Buffer<T> {
     /// An owned buffer from a `Vec` (the volas-computed path).
     #[inline]
     pub fn from_vec(v: Vec<T>) -> Self {
-        Buffer::with(Data::owned(v), UNKNOWN)
+        let len = v.len();
+        let alloc = Allocation::new(v);
+        Buffer::with(alloc.ptr(), len, Owner::Shared(Arc::new(alloc)), UNKNOWN)
     }
 
     /// A zero-copy borrow of foreign memory.
@@ -147,15 +155,12 @@ impl<T: Element> Buffer<T> {
         len: usize,
         guard: Arc<dyn Any + Send + Sync>,
     ) -> Self {
-        Buffer::with(Data::Borrowed { ptr, len, guard }, UNKNOWN)
+        Buffer::with(ptr, len, Owner::Foreign(guard), UNKNOWN)
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        match &self.data {
-            Data::Owned { values, .. } => values.len(),
-            Data::Borrowed { len, .. } => *len,
-        }
+        self.len
     }
 
     #[inline]
@@ -165,14 +170,11 @@ impl<T: Element> Buffer<T> {
 
     #[inline]
     pub fn as_slice(&self) -> &[T] {
-        match &self.data {
-            Data::Owned { values, .. } => values.as_slice(),
-            // SAFETY: `from_foreign` or checked `from_shared_range` gives a guard
-            // that keeps these `len` initialized, immutable values alive.
-            Data::Borrowed { ptr, len, .. } => unsafe {
-                std::slice::from_raw_parts(ptr.as_ptr(), *len)
-            },
-        }
+        // SAFETY: `from_foreign` or checked `from_shared_range` gives a guard that
+        // keeps these `len` initialized, immutable values alive; a shared allocation
+        // keeps the rows of every view initialized and unwritten while another view
+        // can read them (`buffer/shared.rs`), and this view's own writes need `&mut`.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 
     /// Pointer to the first element (valid for [`len`](Self::len) reads).
@@ -184,7 +186,7 @@ impl<T: Element> Buffer<T> {
     /// Whether the bytes are a guarded zero-copy view.
     #[inline]
     pub fn is_borrowed(&self) -> bool {
-        matches!(self.data, Data::Borrowed { .. })
+        matches!(self.owner, Owner::Foreign(_))
     }
 
     #[inline]
@@ -208,7 +210,7 @@ impl<T: Element + Send + Sync + 'static> Buffer<T> {
         // A slice reference always has a non-null aligned pointer, including when empty.
         let ptr = NonNull::new(values.as_ptr() as *mut T).expect("slice pointer");
         let len = values.len();
-        Some(Buffer::with(Data::Borrowed { ptr, len, guard: owner }, IMMUTABLE_UNKNOWN))
+        Some(Buffer::with(ptr, len, Owner::Foreign(owner), IMMUTABLE_UNKNOWN))
     }
 
     /// Carry only absence facts into a copied subrange. A present bad value may be
@@ -226,46 +228,27 @@ impl<T: Element + Send + Sync + 'static> Buffer<T> {
     /// zero-copy foreign export (Arrow / DLPack) hands the consumer alongside the raw
     /// [`as_ptr`](Self::as_ptr) pointer, so the bytes outlive this `Buffer`. Cloning is
     /// `O(1)` (an `Arc` bump) and exposes no volas-internal type to the export crate.
+    /// The export reads the rows this view holds, so they are published: a later
+    /// write into them copies first, and appends still land past them in place.
     #[inline]
     pub fn keepalive(&self) -> Arc<dyn Any + Send + Sync> {
-        match &self.data {
-            Data::Owned { values, unique } => {
-                unique.store(false, Ordering::Relaxed);
-                values.clone()
+        match &self.owner {
+            Owner::Shared(alloc) => {
+                alloc.publish(self.len);
+                alloc.clone()
             },
-            Data::Borrowed { guard, .. } => guard.clone(),
+            Owner::Foreign(guard) => guard.clone(),
         }
     }
 }
 
 impl<T: Element + Clone> Buffer<T> {
-    /// Mutable owned access, copy-on-write: materialises a borrowed buffer (or an
-    /// aliased owned one) to a uniquely-owned `Vec` first, then hands out `&mut`.
-    /// The values may change, so the NaN fact is forgotten.
-    #[inline]
-    pub fn make_mut(&mut self) -> &mut Vec<T> {
-        self.set_nan_state(UNKNOWN);
-        self.missing.set(UNKNOWN);
-        if self.is_borrowed() {
-            let owned = self.as_slice().to_vec();
-            self.data = Data::owned(owned);
-        }
-        match &mut self.data {
-            Data::Owned { values, unique } => {
-                let values = Arc::make_mut(values);
-                unique.store(true, Ordering::Relaxed);
-                values
-            },
-            Data::Borrowed { .. } => unreachable!("materialised to Owned above"), // LCOV_EXCL_LINE
-        }
-    }
-
     /// Consume into an owned `Vec` — no copy when uniquely owned, else one copy.
     #[inline]
-    pub fn into_vec(self) -> Vec<T> {
-        match self.data {
-            Data::Owned { values, .. } => Arc::try_unwrap(values).unwrap_or_else(|a| (*a).clone()),
-            Data::Borrowed { .. } => self.as_slice().to_vec(),
+    pub fn into_vec(mut self) -> Vec<T> {
+        match self.with_sole_vec(std::mem::take) {
+            Some(values) => values,
+            None => self.as_slice().to_vec(),
         }
     }
 
@@ -285,10 +268,8 @@ impl<T: Element + Clone> Buffer<T> {
         } else {
             UNKNOWN
         };
-        let out = Buffer::with(
-            Data::owned(values),
-            nan,
-        );
+        let out = Buffer::from_vec(values);
+        out.set_nan_state(nan);
         if self.missing.get() == NO_NAN { out.missing.set(NO_NAN); }
         out
     }
@@ -298,19 +279,18 @@ impl<T: Element + Clone> Buffer<T> {
     where T: Copy {
         let nan = self.nan_state();
         let missing = self.missing.get();
-        if let Data::Owned { values, unique } = &mut self.data {
-            // A unique seed may still be enormous. Keep only bounded capacity,
-            // just as for borrowed or shared sources, rather than pin that seed.
-            if values.capacity() <= (end - start).saturating_add(spare) {
-                if let Some(values) = Arc::get_mut(values) {
-                    values.copy_within(start..end, 0);
-                    values.truncate(end - start);
-                    values.reserve_exact(spare);
-                    unique.store(true, Ordering::Relaxed);
-                    self.nan.set(if nan == NO_NAN { NO_NAN } else { UNKNOWN });
-                    self.missing.set(if missing == NO_NAN { NO_NAN } else { UNKNOWN });
-                    return;
-                }
+        // A unique seed may still be enormous. Keep only bounded capacity,
+        // just as for borrowed or shared sources, rather than pin that seed.
+        if self.capacity() <= (end - start).saturating_add(spare) {
+            let compacted = self.with_sole_vec(|values| {
+                values.copy_within(start..end, 0);
+                values.truncate(end - start);
+                values.reserve_exact(spare);
+            });
+            if compacted.is_some() {
+                self.nan.set(if nan == NO_NAN { NO_NAN } else { UNKNOWN });
+                self.missing.set(if missing == NO_NAN { NO_NAN } else { UNKNOWN });
+                return;
             }
         }
         *self = self.slice_with_spare(start, end, spare);
@@ -435,12 +415,13 @@ impl<T: Float> Buffer<T> {
     fn copy_in(&mut self) {
         let owned = self.as_slice().to_vec();
         let state = if scan_nan(&owned) { SOME_NAN } else { NO_NAN };
-        self.data = Data::owned(owned);
+        self.replace_storage(owned);
         self.set_nan_state(state);
         self.missing.set(if T::scan_missing(self.as_slice()) { SOME_NAN } else { NO_NAN });
     }
 
-    /// Append `other`'s values (copy-on-write), keeping the NaN fact in O(`other`): it
+    /// Append `other`'s values (in place when this view sits at the end of its
+    /// allocation with room, else into a copy), keeping the NaN fact in O(`other`): it
     /// holds a NaN once either part does, and is otherwise what it was. (The states are
     /// ordered `UNKNOWN < NO_NAN < SOME_NAN`, so that is one `max`.)
     pub fn append(&mut self, other: &[T]) {
@@ -448,12 +429,12 @@ impl<T: Float> Buffer<T> {
         let missing = self.missing.get().max(if T::scan_missing(other) { SOME_NAN } else { UNKNOWN });
         let added = if scan_nan(other) { SOME_NAN } else { UNKNOWN };
         let state = self.nan_state().max(added);
-        self.make_mut().extend_from_slice(other);
+        self.push_slice(other);
         self.set_nan_state(state);
         self.missing.set(missing);
     }
 
-    /// Append `len` copies of `value` (copy-on-write), keeping the NaN fact.
+    /// Append `len` copies of `value`, keeping the NaN fact.
     pub fn append_repeated(&mut self, value: T, len: usize) {
         self.own();
         let missing = self.missing.get().max(if len > 0 && value.is_missing_value() { SOME_NAN } else { UNKNOWN });
@@ -463,12 +444,13 @@ impl<T: Float> Buffer<T> {
             UNKNOWN
         };
         let state = self.nan_state().max(added);
-        self.make_mut().extend(std::iter::repeat_n(value, len));
+        self.push_repeated(value, len);
         self.set_nan_state(state);
         self.missing.set(missing);
     }
 
-    /// Overwrite the value at `i` (copy-on-write), keeping the NaN fact where one
+    /// Overwrite the value at `i` (copying first only when another view can read
+    /// that row), keeping the NaN fact where one
     /// write decides it: a NaN written means some NaN; a number written over a
     /// NaN-free buffer keeps it NaN-free; overwriting an old NaN may remove the
     /// last one, so only that case forgets a known NaN.
@@ -477,8 +459,8 @@ impl<T: Float> Buffer<T> {
     }
 
     /// Overwrite the value at each of `positions` with `value(k)` for the `k`-th of
-    /// them (copy-on-write; a later repeat of a position wins), in O(`positions`) on a
-    /// uniquely-owned buffer, keeping the NaN fact where the writes decide it, as
+    /// them (a later repeat of a position wins), in O(`positions`) when no other view
+    /// can read the written rows, keeping the NaN fact where the writes decide it, as
     /// [`set`](Self::set) does for one — judged by the values the written positions
     /// hold afterwards, never by a value a later repeat replaced: a written position
     /// left NaN means some NaN; numbers left over a NaN-free buffer keep it NaN-free;
@@ -488,18 +470,20 @@ impl<T: Float> Buffer<T> {
         self.own();
         let before = self.nan_state();
         let missing_before = self.missing.get();
-        let w = self.make_mut();
+        // The rows from the lowest written position on are the ones a write touches.
+        let from = positions.iter().copied().min().unwrap_or(self.len);
+        let w = self.writable(from);
         // Inspect the old cells before any write: a repeated position may hold a
         // temporary NaN which a later write removes, without touching an old NaN.
         let covered_nan = before == SOME_NAN
-            && positions.iter().any(|&p| w[p].is_nan_value());
+            && positions.iter().any(|&p| w[p - from].is_nan_value());
         let covered_missing = missing_before == SOME_NAN
-            && positions.iter().any(|&p| w[p].is_missing_value());
+            && positions.iter().any(|&p| w[p - from].is_missing_value());
         for (k, &p) in positions.iter().enumerate() {
-            w[p] = value(k);
+            w[p - from] = value(k);
         }
-        let left_missing = positions.iter().any(|&p| w[p].is_missing_value());
-        let left_nan = positions.iter().any(|&p| w[p].is_nan_value());
+        let left_missing = positions.iter().any(|&p| w[p - from].is_missing_value());
+        let left_nan = positions.iter().any(|&p| w[p - from].is_nan_value());
         self.missing.set(if left_missing { SOME_NAN } else if covered_missing { UNKNOWN } else { missing_before });
         self.set_nan_state(if left_nan {
             SOME_NAN
@@ -520,22 +504,18 @@ impl<T: Element> Deref for Buffer<T> {
 }
 
 impl<T: Element + Clone> Clone for Buffer<T> {
-    /// Shares the bytes (an `Arc` bump) and carries the NaN fact.
+    /// Shares the bytes (an `Arc` bump) and carries the NaN fact. The clone is a
+    /// second view of the same rows, so they are published before it exists.
     #[inline]
     fn clone(&self) -> Self {
-        let data = match &self.data {
-            Data::Owned { values, unique } => {
-                // Retire the admitted uniqueness fact before exposing an alias.
-                unique.store(false, Ordering::Relaxed);
-                Data::Owned { values: Arc::clone(values), unique: AtomicBool::new(false) }
+        let owner = match &self.owner {
+            Owner::Shared(alloc) => {
+                alloc.publish(self.len);
+                Owner::Shared(Arc::clone(alloc))
             },
-            Data::Borrowed { ptr, len, guard } => Data::Borrowed {
-                ptr: *ptr,
-                len: *len,
-                guard: Arc::clone(guard),
-            },
+            Owner::Foreign(guard) => Owner::Foreign(Arc::clone(guard)),
         };
-        let out = Buffer::with(data, self.nan_state());
+        let out = Buffer::with(self.ptr, self.len, owner, self.nan_state());
         out.missing.set(self.missing.get());
         out
     }
@@ -558,6 +538,13 @@ impl<T: Element> From<Vec<T>> for Buffer<T> {
     #[inline]
     fn from(v: Vec<T>) -> Self {
         Buffer::from_vec(v)
+    }
+}
+
+impl<T: Element> FromIterator<T> for Buffer<T> {
+    #[inline]
+    fn from_iter<I: IntoIterator<Item = T>>(values: I) -> Self {
+        Buffer::from_vec(values.into_iter().collect())
     }
 }
 
@@ -622,7 +609,7 @@ mod tests {
         assert!(b.has_nonfinite());
         assert_eq!(clean.known_has_nonfinite(), Some(false));
         assert_eq!(clean.slice(0, 2).known_has_nonfinite(), Some(false));
-        b.make_mut().truncate(4);
+        b.truncate(4);
         assert_eq!(b.known_has_nonfinite(), None);
         assert!(!b.has_nonfinite());
         let mut f = Buffer::from_vec(vec![1.0f32]);
@@ -719,15 +706,20 @@ mod tests {
     }
 
     #[test]
-    fn borrowed_make_mut_materialises_cow() {
+    fn borrowed_write_materialises_cow() {
         let mut b = borrowed(vec![1.0, 2.0]);
         assert!(b.is_borrowed());
-        b.make_mut().push(3.0); // copy-on-write: becomes Owned
+        b.extend_from_slice(&[3.0]); // copy-on-write: becomes Owned
         assert!(!b.is_borrowed());
         assert_eq!(b.as_slice(), &[1.0, 2.0, 3.0]);
-        // an owned buffer's make_mut grows in place
-        b.make_mut().push(4.0);
-        assert_eq!(b.as_slice(), &[1.0, 2.0, 3.0, 4.0]);
+        // an owned buffer grows in place
+        let at = b.as_ptr();
+        b.extend_from_slice(&[4.0]);
+        assert_eq!((b.as_slice(), b.as_ptr()), (&[1.0, 2.0, 3.0, 4.0][..], at));
+        let mut w = borrowed(vec![1.0, 2.0]);
+        w.tail_mut(1)[0] = 5.0; // a write copies foreign bytes too
+        assert!(!w.is_borrowed());
+        assert_eq!(w.as_slice(), &[1.0, 5.0]);
     }
 
     #[test]
@@ -804,17 +796,28 @@ mod tests {
     }
 
     #[test]
-    fn make_mut_forgets_the_fact() {
+    fn an_untracked_write_forgets_the_fact() {
         let mut b = Buffer::from_vec(vec![1.0, 2.0]);
         assert!(!b.has_nan());
-        b.make_mut()[0] = NAN;
+        b.tail_mut(0)[0] = NAN;
         assert_eq!(b.known_has_nan(), None);
         assert!(b.has_nan());
         // copy-on-write of a borrowed buffer, too
         let mut f = borrowed(vec![1.0]);
         assert!(!f.has_nan());
-        f.make_mut().push(NAN);
+        f.extend_from_slice(&[NAN]);
         assert!(f.has_nan());
+        let mut r = Buffer::from_vec(vec![1.0]);
+        assert!(!r.has_nan());
+        r.extend_repeated(NAN, 2);
+        assert_eq!(r.known_has_nan(), None);
+        assert!(r.has_nan());
+        let mut w = Buffer::from_vec(vec![1.0, 2.0, 3.0]);
+        assert!(!w.has_nan());
+        w.write_at(&[2, 1, 2], |k| [7.0, NAN, 9.0][k]); // a later repeat wins
+        assert_eq!(w.known_has_nan(), None);
+        assert_eq!(w.as_slice()[2], 9.0);
+        assert!(w.has_nan());
     }
 
     #[test]
@@ -937,3 +940,7 @@ mod tests {
 #[cfg(test)]
 #[path = "buffer/capacity_tests.rs"]
 mod capacity_tests;
+
+#[cfg(test)]
+#[path = "buffer/shared_tests.rs"]
+mod shared_tests;

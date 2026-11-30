@@ -30,7 +30,7 @@ fn column_scatter_rejects_short_sources_before_writing() {
 
 #[test]
 fn open_period_rejects_unadmitted_schema_atomically() {
-    let index = |t| Some(Index::new(None, IndexKind::Datetime(vec![t], Tz::Utc)).unwrap());
+    let index = |t| Some(Index::new(None, IndexKind::Datetime(vec![t].into(), Tz::Utc)).unwrap());
     let seed = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1])], index(1)).unwrap();
     let bad = DataFrame::new(vec!["x".into()], vec![Column::str(vec!["bad".into()])], index(2)).unwrap();
     let mut open = OpenPeriod::new(seed).unwrap();
@@ -74,7 +74,7 @@ fn invalid_column_write(action: usize) {
 #[test]
 fn aggregate_push_does_not_treat_another_schema_as_admitted_bars() {
     let make = |name: &str, value, time| DataFrame::new(vec![name.into()], vec![Column::i64(vec![value])],
-        Some(Index::new(None, IndexKind::Datetime(vec![time], Tz::Utc)).unwrap())).unwrap();
+        Some(Index::new(None, IndexKind::Datetime(vec![time].into(), Tz::Utc)).unwrap())).unwrap();
     let seed = make("close", 1, 1);
     let (_, _, aggregate) = volas::time::Cumulator::from_frame(&seed, volas::TimeFrame::Min1, volas::time::AggSpec::ohlcv()).unwrap().into_parts().unwrap();
     let mut aggregate = aggregate.unwrap();
@@ -85,7 +85,7 @@ fn aggregate_push_does_not_treat_another_schema_as_admitted_bars() {
 
 #[test]
 fn aggregate_restart_cannot_publish_an_unchecked_shape() {
-    let index = || Some(Index::new(None, IndexKind::Datetime(vec![1], Tz::Utc)).unwrap());
+    let index = || Some(Index::new(None, IndexKind::Datetime(vec![1].into(), Tz::Utc)).unwrap());
     let seed = DataFrame::new(vec!["close".into()], vec![Column::i64(vec![1])], index()).unwrap();
     let (_, _, aggregate) = volas::time::Cumulator::from_frame(&seed, volas::TimeFrame::Min1, volas::time::AggSpec::ohlcv()).unwrap().into_parts().unwrap();
     let mut aggregate = aggregate.unwrap();
@@ -97,7 +97,7 @@ fn aggregate_restart_cannot_publish_an_unchecked_shape() {
 
 fn invalid_aggregate_timestamp(timestamp: i64, resent: bool) {
     let make = |time, value| DataFrame::new(vec!["close".into()], vec![Column::i64(vec![value])],
-        Some(Index::new(None, IndexKind::Datetime(vec![time], Tz::Utc)).unwrap())).unwrap();
+        Some(Index::new(None, IndexKind::Datetime(vec![time].into(), Tz::Utc)).unwrap())).unwrap();
     let seed = make(1, 1);
     let (_, _, aggregate) = volas::time::Cumulator::from_frame(&seed, volas::TimeFrame::Min1, volas::time::AggSpec::ohlcv()).unwrap().into_parts().unwrap();
     let mut aggregate = aggregate.unwrap();
@@ -140,7 +140,7 @@ fn checked_fold_plans_reject_bad_shapes_and_positions_atomically() {
 fn replacing_then_appending_materializes_a_range_only_once() {
     let mut target = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1, 2, 3])], None).unwrap();
     let rows = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![9, 8, 7])],
-        Some(Index::new(None, IndexKind::Int64(vec![2, 3, 4])).unwrap())).unwrap();
+        Some(Index::new(None, IndexKind::Int64(vec![2, 3, 4].into())).unwrap())).unwrap();
     target.append(&rows).unwrap();
     assert_eq!(target.index().to_i64_labels(), [0, 1, 2, 3, 4]);
     assert_eq!(target.columns()[0].as_i64(), Some(&[1, 2, 9, 8, 7][..]));

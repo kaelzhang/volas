@@ -9,7 +9,7 @@ fn empty_reduction_returns_an_error() {
 #[test]
 fn one_period_aggregator_rejects_multiple_periods() {
     let frame = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![10., 20.])],
-        Some(Index::new(None, volas_core::IndexKind::Datetime(vec![0, 300_000_000_000], Tz::Utc)).unwrap())).unwrap();
+        Some(Index::new(None, volas_core::IndexKind::Datetime(vec![0, 300_000_000_000].into(), Tz::Utc)).unwrap())).unwrap();
     assert!(aggregate_period(&frame, &AggSpec::ohlcv(), TimeFrame::Min5, &Tz::Utc).is_err());
 }
 
@@ -26,7 +26,7 @@ fn reduction_rejects_out_of_range_positions_for_every_aggregator() {
 #[test]
 fn one_period_aggregator_rejects_unordered_and_missing_timestamps() {
     for ts in [vec![60_000_000_000, 0], vec![0, i64::MIN]] {
-        assert!(Index::new(None, volas_core::IndexKind::Datetime(ts, Tz::Utc)).is_err());
+        assert!(Index::new(None, volas_core::IndexKind::Datetime(ts.into(), Tz::Utc)).is_err());
     }
 }
 

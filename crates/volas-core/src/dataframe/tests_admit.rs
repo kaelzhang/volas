@@ -166,16 +166,16 @@ fn string_labels_follow_the_same_rule() {
 
 #[test]
 fn a_datetime_index_only_increases() {
-    let mut df = labelled(Index::new(None, crate::IndexKind::Datetime(vec![10, 20], Tz::Naive)).unwrap(), 1.0);
-    assert!(Index::new(None, crate::IndexKind::Datetime(vec![50, 45], Tz::Naive)).is_err());
-    assert!(Index::new(None, crate::IndexKind::Datetime(vec![20, 30, 30, 40], Tz::Naive)).is_err());
-    let batch = labelled(Index::new(None, crate::IndexKind::Datetime(vec![20, 30, 40], Tz::Naive)).unwrap(), 2.0);
+    let mut df = labelled(Index::new(None, crate::IndexKind::Datetime(vec![10, 20].into(), Tz::Naive)).unwrap(), 1.0);
+    assert!(Index::new(None, crate::IndexKind::Datetime(vec![50, 45].into(), Tz::Naive)).is_err());
+    assert!(Index::new(None, crate::IndexKind::Datetime(vec![20, 30, 30, 40].into(), Tz::Naive)).is_err());
+    let batch = labelled(Index::new(None, crate::IndexKind::Datetime(vec![20, 30, 40].into(), Tz::Naive)).unwrap(), 2.0);
     df.append(&batch).unwrap();
     assert_eq!(df.height(), 4); // 20 replaced, 30 appended then replaced, 40 appended
                                 // earlier than the last: an error, a new label or not, single or in a batch
     for labels in [vec![15], vec![20]] {
         let err = df
-            .append(&labelled(Index::new(None, crate::IndexKind::Datetime(labels, Tz::Naive)).unwrap(), 3.0))
+            .append(&labelled(Index::new(None, crate::IndexKind::Datetime(labels.into(), Tz::Naive)).unwrap(), 3.0))
             .unwrap_err();
         assert!(err.to_string().contains("only increases"), "{err}");
         assert_eq!(df.height(), 4);
@@ -184,27 +184,27 @@ fn a_datetime_index_only_increases() {
 
 #[test]
 fn integer_batches_replace_and_raise_atomically() {
-    let mut df = labelled(Index::new(None, crate::IndexKind::Int64(vec![10, 20])).unwrap(), 1.0);
-    assert!(Index::new(None, crate::IndexKind::Int64(vec![20, 30, 30, 25])).is_err());
-    let batch = labelled(Index::new(None, crate::IndexKind::Int64(vec![20, 30, 25])).unwrap(), 2.0);
+    let mut df = labelled(Index::new(None, crate::IndexKind::Int64(vec![10, 20].into())).unwrap(), 1.0);
+    assert!(Index::new(None, crate::IndexKind::Int64(vec![20, 30, 30, 25].into())).is_err());
+    let batch = labelled(Index::new(None, crate::IndexKind::Int64(vec![20, 30, 25].into())).unwrap(), 2.0);
     df.append(&batch).unwrap();
     assert_eq!(df.height(), 4); // 20 replaced, 30 appended then replaced, 25 appended
     let before = df.height();
-    let bad = labelled(Index::new(None, crate::IndexKind::Int64(vec![40, 10])).unwrap(), 3.0);
+    let bad = labelled(Index::new(None, crate::IndexKind::Int64(vec![40, 10].into())).unwrap(), 3.0);
     let err = df.append(&bad).unwrap_err();
     assert!(err.to_string().contains("10"), "{err}");
     assert_eq!(df.height(), before);
     // after a smaller label, a label above the last can still be an earlier row's:
     // the index stays unique, singly and in a batch
-    df.append(&labelled(Index::new(None, crate::IndexKind::Int64(vec![5])).unwrap(), 4.0)).unwrap(); // [10, 20, 30, 25, 5]
+    df.append(&labelled(Index::new(None, crate::IndexKind::Int64(vec![5].into())).unwrap(), 4.0)).unwrap(); // [10, 20, 30, 25, 5]
     for labels in [vec![20], vec![7, 30]] {
-        let err = df.append(&labelled(Index::new(None, crate::IndexKind::Int64(labels)).unwrap(), 5.0)).unwrap_err();
+        let err = df.append(&labelled(Index::new(None, crate::IndexKind::Int64(labels.into())).unwrap(), 5.0)).unwrap_err();
         assert!(err.to_string().contains("earlier row"), "{err}");
         assert_eq!(df.height(), before + 1);
     }
     // an empty frame takes the rows as they come; a mismatched label kind never compares
-    let mut empty = labelled(Index::new(None, crate::IndexKind::Int64(vec![])).unwrap(), 0.0);
-    empty.append(&labelled(Index::new(None, crate::IndexKind::Int64(vec![5])).unwrap(), 1.0)).unwrap();
+    let mut empty = labelled(Index::new(None, crate::IndexKind::Int64(vec![].into())).unwrap(), 0.0);
+    empty.append(&labelled(Index::new(None, crate::IndexKind::Int64(vec![5].into())).unwrap(), 1.0)).unwrap();
     assert_eq!(empty.height(), 1);
     let wrong = labelled(Index::new(None, crate::IndexKind::Str(vec!["a".into()])).unwrap(), 1.0);
     assert!(empty.append(&wrong).is_err());
@@ -220,7 +220,7 @@ fn a_rejected_column_leaves_every_column_and_the_index_as_they_were() {
     let bad = DataFrame::new(
         bad.names().to_vec(),
         bad.columns().to_vec(),
-        Some(Index::new(None, crate::IndexKind::Int64(vec![99])).unwrap()),
+        Some(Index::new(None, crate::IndexKind::Int64(vec![99].into())).unwrap()),
     )
     .unwrap();
     let err = df.append(&bad).unwrap_err();
@@ -230,20 +230,20 @@ fn a_rejected_column_leaves_every_column_and_the_index_as_they_were() {
     let lossy = frame(
         &["i64"],
         vec![Column::f64(vec![2.5])],
-        Index::new(None, crate::IndexKind::Int64(vec![99])).unwrap(),
+        Index::new(None, crate::IndexKind::Int64(vec![99].into())).unwrap(),
     );
     assert!(matches!(df.append(&lossy), Err(VolasError::DType(_))));
     let big = frame(
         &["i32"],
         vec![Column::i64(vec![1 << 40])],
-        Index::new(None, crate::IndexKind::Int64(vec![99])).unwrap(),
+        Index::new(None, crate::IndexKind::Int64(vec![99].into())).unwrap(),
     );
     assert!(matches!(df.append(&big), Err(VolasError::Overflow(_))));
     assert_eq!(snapshot(&df), before);
     let exact = frame(
         &["i64", "f64"],
         vec![Column::f64(vec![3.0]), Column::i64(vec![4])],
-        Index::new(None, crate::IndexKind::Int64(vec![99])).unwrap(),
+        Index::new(None, crate::IndexKind::Int64(vec![99].into())).unwrap(),
     );
     df.append(&exact).unwrap();
     assert_eq!(
@@ -261,14 +261,14 @@ fn a_rejected_index_leaves_the_columns_unchanged() {
     let mut df = frame(
         &["x"],
         vec![Column::f64(vec![1.0, 2.0])],
-        Index::new(None, crate::IndexKind::Datetime(vec![1, 2], Tz::Utc)).unwrap(),
+        Index::new(None, crate::IndexKind::Datetime(vec![1, 2].into(), Tz::Utc)).unwrap(),
     );
     let before = snapshot(&df);
     for bad in [
         labelled(Index::new(None, crate::IndexKind::Str(vec!["x".into()])).unwrap(), 3.0),
         labelled(Index::new(None, crate::IndexKind::Range { start: 0, len: 1 }).unwrap(), 3.0),
-        labelled(Index::new(None, crate::IndexKind::Int64(vec![3])).unwrap(), 3.0),
-        labelled(Index::new(None, crate::IndexKind::Datetime(vec![3], Tz::Naive)).unwrap(), 3.0),
+        labelled(Index::new(None, crate::IndexKind::Int64(vec![3].into())).unwrap(), 3.0),
+        labelled(Index::new(None, crate::IndexKind::Datetime(vec![3].into(), Tz::Naive)).unwrap(), 3.0),
 
         labelled(Index::new(None, crate::IndexKind::Range { start: 0, len: 0 }).unwrap(), 3.0), // zero rows, but still the wrong kind (A-8)
     ] {
@@ -276,19 +276,19 @@ fn a_rejected_index_leaves_the_columns_unchanged() {
         assert_eq!(snapshot(&df), before);
     }
     // the same-label replacement checks the index kind too (A-6)
-    let mut ints = labelled(Index::new(None, crate::IndexKind::Int64(vec![1, 2, 3])).unwrap(), 1.0);
+    let mut ints = labelled(Index::new(None, crate::IndexKind::Int64(vec![1, 2, 3].into())).unwrap(), 1.0);
     let before = snapshot(&ints);
     assert!(ints
-        .append(&labelled(Index::new(None, crate::IndexKind::Datetime(vec![3], Tz::Naive)).unwrap(), 9.0))
+        .append(&labelled(Index::new(None, crate::IndexKind::Datetime(vec![3].into(), Tz::Naive)).unwrap(), 9.0))
         .is_err());
     assert_eq!(snapshot(&ints), before);
-    let mut naive = labelled(Index::new(None, crate::IndexKind::Datetime(vec![1, 2], Tz::Naive)).unwrap(), 1.0);
+    let mut naive = labelled(Index::new(None, crate::IndexKind::Datetime(vec![1, 2].into(), Tz::Naive)).unwrap(), 1.0);
     assert!(naive
-        .append(&labelled(Index::new(None, crate::IndexKind::Datetime(vec![2], Tz::Utc)).unwrap(), 9.0))
+        .append(&labelled(Index::new(None, crate::IndexKind::Datetime(vec![2].into(), Tz::Utc)).unwrap(), 9.0))
         .is_err());
     assert_eq!(naive.column("x").unwrap().get_f64(1), 1.0);
     // unlabelled rows continue the labels, never onto an existing one
-    let mut unsorted = labelled(Index::new(None, crate::IndexKind::Int64(vec![1, 0])).unwrap(), 1.0);
+    let mut unsorted = labelled(Index::new(None, crate::IndexKind::Int64(vec![1, 0].into())).unwrap(), 1.0);
     let err = unsorted
         .append(&labelled(Index::new(None, crate::IndexKind::Range { start: 0, len: 1 }).unwrap(), 2.0))
         .unwrap_err();
@@ -297,7 +297,7 @@ fn a_rejected_index_leaves_the_columns_unchanged() {
     // an empty positional frame is still positional: timestamps are another index kind
     let mut empty = labelled(Index::new(None, crate::IndexKind::Range { start: 0, len: 0 }).unwrap(), 0.0);
     assert!(empty
-        .append(&labelled(Index::new(None, crate::IndexKind::Datetime(vec![5], Tz::Utc)).unwrap(), 1.0))
+        .append(&labelled(Index::new(None, crate::IndexKind::Datetime(vec![5].into(), Tz::Utc)).unwrap(), 1.0))
         .is_err());
     assert_eq!(empty.height(), 0);
 }
@@ -312,14 +312,14 @@ fn a_rejected_batch_writes_no_row() {
             Column::str(vec!["a".into(), "b".into()]),
             Column::f64(vec![1.0, 2.0]),
         ],
-        Index::new(None, crate::IndexKind::Int64(vec![1, 2])).unwrap(),
+        Index::new(None, crate::IndexKind::Int64(vec![1, 2].into())).unwrap(),
     );
     df.set_computed("x", std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window });
     let before = snapshot(&df);
     let batch = frame(
         &["s", "x"],
         vec![Column::i64(vec![7, 8]), Column::f64(vec![9.0, 10.0])],
-        Index::new(None, crate::IndexKind::Int64(vec![2, 3])).unwrap(),
+        Index::new(None, crate::IndexKind::Int64(vec![2, 3].into())).unwrap(),
     );
     assert!(df.append(&batch).is_err());
     assert_eq!(snapshot(&df), before);
@@ -491,11 +491,11 @@ fn refolding_the_forming_row_is_the_period_reduce() {
 
 #[test]
 fn a_new_row_never_replaces_or_precedes_the_last() {
-    let mut df = labelled(Index::new(None, crate::IndexKind::Datetime(vec![10, 20], Tz::Utc)).unwrap(), 1.0);
+    let mut df = labelled(Index::new(None, crate::IndexKind::Datetime(vec![10, 20].into(), Tz::Utc)).unwrap(), 1.0);
     let before = snapshot(&df);
     for label in [20, 15] {
         let err = df
-            .append_new(&labelled(Index::new(None, crate::IndexKind::Datetime(vec![label], Tz::Utc)).unwrap(), 9.0))
+            .append_new(&labelled(Index::new(None, crate::IndexKind::Datetime(vec![label].into(), Tz::Utc)).unwrap(), 9.0))
             .unwrap_err();
         assert!(
             err.to_string().contains("does not follow the last row"),
@@ -503,13 +503,13 @@ fn a_new_row_never_replaces_or_precedes_the_last() {
         );
         assert_eq!(snapshot(&df), before);
     }
-    assert!(Index::new(None, crate::IndexKind::Datetime(vec![30, 30], Tz::Utc)).is_err());
-    df.append_new(&labelled(Index::new(None, crate::IndexKind::Datetime(vec![30, 40], Tz::Utc)).unwrap(), 9.0))
+    assert!(Index::new(None, crate::IndexKind::Datetime(vec![30, 30].into(), Tz::Utc)).is_err());
+    df.append_new(&labelled(Index::new(None, crate::IndexKind::Datetime(vec![30, 40].into(), Tz::Utc)).unwrap(), 9.0))
         .unwrap();
     assert_eq!(df.height(), 4);
-    let mut empty = labelled(Index::new(None, crate::IndexKind::Datetime(vec![], Tz::Utc)).unwrap(), 0.0);
+    let mut empty = labelled(Index::new(None, crate::IndexKind::Datetime(vec![].into(), Tz::Utc)).unwrap(), 0.0);
     empty
-        .append_new(&labelled(Index::new(None, crate::IndexKind::Datetime(vec![5], Tz::Utc)).unwrap(), 1.0))
+        .append_new(&labelled(Index::new(None, crate::IndexKind::Datetime(vec![5].into(), Tz::Utc)).unwrap(), 1.0))
         .unwrap();
     assert_eq!(empty.height(), 1);
 }

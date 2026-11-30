@@ -30,7 +30,7 @@ impl<'b, 'a, 'p, 'z> TimedBar<'b, 'a, 'p, 'z> {
     }
 
     pub(crate) fn reduced_named(&self, name: Option<String>) -> Result<AdmittedBar<'static, '_>> {
-        let index = volas_core::Index::new(name, IndexKind::Datetime(vec![self.key], self.tz.clone()))?;
+        let index = volas_core::Index::new(name, IndexKind::Datetime(vec![self.key].into(), self.tz.clone()))?;
         self.bar.reduced(index)
     }
 
