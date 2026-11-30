@@ -9,6 +9,7 @@ file also executes cleanly as a smoke test. Not collected by pytest (no ``test_`
 from __future__ import annotations
 
 from collections.abc import Sequence
+import datetime
 from typing import Any, Literal, assert_type
 
 import numpy as np
@@ -33,22 +34,25 @@ assert_type(df.exec("ma:5"), npt.NDArray[Any])
 
 # Series surfaces
 s = df["close"]
-assert_type(s[0], float | int | bool | str | Timestamp | NAType)
+assert_type(s[0], float | int | bool | str | Timestamp | NAType | np.float64 | np.float32 | np.int64 | np.int32 | np.bool_)
 assert_type(s[1:5], Series)
 assert_type(s + 1, Series)
 assert_type(s * 2.0, Series)
 assert_type(s > 0.0, Series)
 assert_type(~(s > 0.0), Series)
-assert_type(s.mean(), np.float64)
+assert_type(s.mean(), np.float64 | np.float32)
+assert_type(s.min(), np.float64 | np.float32 | np.int64 | np.int32 | np.bool_ | str | Timestamp | NAType)
 assert_type(s.shift(1), Series)
 assert_type(s.sqrt(), Series)
-assert_type(s.iloc[0], float | int | bool | str | Timestamp | NAType)
+assert_type(s.iloc[0], float | int | bool | str | Timestamp | NAType | np.float64 | np.float32 | np.int64 | np.int32 | np.bool_)
 assert_type(s.to_numpy(), npt.NDArray[Any])
 
 # indexers
 assert_type(df.iloc[0], Row)
+assert_type(df.loc[[0, 1]], DataFrame)
+assert_type(df.loc[0], Row)
 assert_type(df.iloc[0:5], DataFrame)
-assert_type(df.iat[0, 0], float | int | bool | str | Timestamp | NAType)
+assert_type(df.iat[0, 0], float | int | bool | str | Timestamp | NAType | np.float64 | np.float32 | np.int64 | np.int32 | np.bool_)
 
 # misc precise returns
 assert_type(df.copy(), DataFrame)
@@ -97,3 +101,19 @@ assert_type(volas_rs._directive_facts("ema:2", shadow=None)["position"], bool)
 def check_optional_fact_columns(columns: Sequence[str] | None) -> None:
     # A caller's optional schema must also resolve across both overloads.
     volas_rs._directive_facts("ema:2", columns, shadow=None)
+
+
+def check_cell_writes(series: Series, when: datetime.datetime) -> None:
+    # A Series cell takes every scalar a column holds (not executed: the column's
+    # dtype decides at run time which of them it accepts).
+    series[0] = 1.5
+    series[0] = "z"
+    series[0] = Timestamp("2021-01-01")
+    series[0] = when
+    series[0] = None
+    series[0] = volas.NA
+    series[0] = np.float32(1.5)
+
+
+def check_directive_errors_are_value_errors(error: volas.DirectiveError) -> ValueError:
+    return error
