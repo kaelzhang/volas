@@ -56,7 +56,7 @@ impl PySeries {
     /// Sample standard deviation (`ddof=1`, pandas `std`) -> `np.float64`.
     pub(crate) fn std(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.inner.data().require_numeric().map_err(pyerr)?;
-        self.box_float(py, self.var_f64()?.sqrt())
+        self.box_float(py, self.std_f64()?)
     }
     /// Median (pandas `median`) -> `np.float64`.
     pub(crate) fn median(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -109,7 +109,7 @@ impl PySeries {
         let vals = vec![
             count,
             self.mean_f64()?,
-            self.var_f64()?.sqrt(),
+            self.std_f64()?,
             stats::extreme(&v, false).unwrap_or(f64::NAN),
             self.quantile_f64(0.25)?,
             self.quantile_f64(0.5)?,

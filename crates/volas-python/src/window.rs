@@ -510,15 +510,14 @@ impl PyEwm {
     /// Exponentially-weighted standard deviation.
     #[pyo3(signature = (bias = false))]
     pub(crate) fn std(&self, bias: bool) -> PyResult<PySeries> {
-        let v = w::ewm_var(
+        self.wrap(w::ewm_std(
             &self.data()?,
             self.alpha,
             self.adjust,
             self.ignore_na,
             bias,
             self.min_periods.max(1),
-        ).map_err(window_err)?;
-        self.wrap(v.into_iter().map(f64::sqrt).collect())
+        ).map_err(window_err)?)
     }
     /// Exponentially-weighted covariance against another series.
     #[pyo3(signature = (other, bias = false))]

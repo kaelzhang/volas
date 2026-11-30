@@ -45,7 +45,7 @@ impl PyDataFrame {
     }
     /// Per-column sample standard deviation (pandas `df.std()`).
     pub(crate) fn std(&self) -> PyResult<PySeries> {
-        self.try_reduce_with(|s| Ok(s.var_f64()?.sqrt()))
+        self.try_reduce_with(|s| s.std_f64())
     }
     /// Per-column NaN-skipping median (pandas `df.median()`).
     pub(crate) fn median(&self) -> PyResult<PySeries> {

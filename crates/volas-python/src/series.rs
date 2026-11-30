@@ -86,6 +86,9 @@ impl PySeries {
     pub(crate) fn var_f64(&self) -> PyResult<f64> {
         Ok(stats::var(&self.f64_domain("var")?))
     }
+    pub(crate) fn std_f64(&self) -> PyResult<f64> {
+        Ok(stats::std(&self.f64_domain("var")?))
+    }
     pub(crate) fn median_f64(&self) -> PyResult<f64> {
         let mut v = non_nan(self.inner.data(), "median")?;
         v.sort_by(|a, b| a.partial_cmp(b).unwrap());
