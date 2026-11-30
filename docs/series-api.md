@@ -79,14 +79,14 @@ The column values as a 1-D NumPy array — `pandas.Series.to_numpy` semantics:
   - `'int64'`, `'int32'`, `'int16'`, `'int8'` (and the unsigned `'uint64'`, `'uint32'`,
     `'uint16'`, `'uint8'`) — integer. Over a column with missing values this **raises**
     unless `na_value` is given (an NA has no integer representation).
-  - `'float64'`, `'float32'`, `'float16'` — floating point; missing numeric / bool
-    cells are `NaN`. Without `na_value`, datetime Series / `exec` follow NumPy:
-    `NaT` casts to its epoch-ns sentinel as a float (or complex); Frame float /
-    complex exports instead map `NaT` to `NaN`.
+  - `'float64'`, `'float32'`, `'float16'` — floating point; a missing cell is
+    `NaN`, a datetime `NaT` included (a present datetime is its epoch-ns count).
 
   - `'bool'` — boolean. Over a column with missing values this **raises** unless
     `na_value` is given (an NA has no boolean representation).
-  - `'datetime64[ns]'` — datetime nanoseconds; a missing cell is `NaT`.
+  - `'datetime64[ns]'` — datetime nanoseconds; a missing cell is `NaT`, and so is
+    a float that names no instant (`NaN`, `+inf`, `-inf`). A finite float is its
+    integral part, held at the `int64` bounds when it lies outside them.
   - `'object'` (or `'O'`) — Python objects, each cell its own typed value (lossless).
 - **na_value** `Any` — the value to substitute for each missing cell. Default: the
   NA-model representation (`NaN` for floats; `None` for default string export).

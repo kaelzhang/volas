@@ -171,7 +171,7 @@ def reference(columns, dtype, filled, frame):
             holes.append(None)
         elif target.kind == 'O':
             holes.append(s.objects()[s.mask])
-        elif s.kind in 'ib' or (frame and s.kind == 'M' and target.kind in 'fc'):
+        elif s.kind in 'ib' or (s.kind == 'M' and target.kind in 'fc'):
             holes.append(np.full(s.mask.sum(), np.nan))
         elif s.kind == 'U':
             holes.append(np.full(s.mask.sum(), None, dtype=object))

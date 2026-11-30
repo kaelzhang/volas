@@ -202,10 +202,12 @@ changes a valid value in a target that holds it losslessly (including time and
 text targets); integers never pass through the default float64 export.
 Default missing representations are chosen separately: integer / bool holes
 use NaN, string holes use None, and datetime holes retain NaT. Missing bools
-only allow float / complex / object targets unless a fill is supplied. Frames
-have two datetime exceptions: integer / bool targets keep NaT's epoch-ns
-sentinel, and float / complex targets replace NaT with NaN. Series / `exec`
-float / complex casts without a fill retain NumPy's epoch-ns NaT sentinel.
+only allow float / complex / object targets unless a fill is supplied. Missing
+is one rule between the float and the temporal representation, for Frame,
+Series and `exec` alike: float / complex targets export NaT as NaN, and
+datetime / timedelta targets export a float that names no instant (NaN, +inf,
+-inf) as NaT. Frames have one datetime exception: integer / bool targets keep
+NaT's epoch-ns sentinel.
 These missing representations are converted into the requested target;
 `na_value` replaces the original missing slots when supplied.
 A Frame containing strings rejects numeric / temporal targets (even all-NA
