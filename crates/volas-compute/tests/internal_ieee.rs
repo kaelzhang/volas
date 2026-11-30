@@ -291,7 +291,7 @@ fn trix_keeps_zero_base_and_generated_infinity_before_internal_nan() {
         assert!(full[5..].iter().all(|x| x.is_nan()));
         let state = ind::trix_final_state(&close[..4], 1).unwrap();
         let mut resumed = full[..4].to_vec();
-        ind::trix_resume(&close, 1, 4, &state, &mut resumed);
+        ind::trix_resume(&close, 1, 4, state.as_slice().try_into().unwrap(), &mut resumed);
         for (got, expected) in resumed.iter().zip(&full) {
             assert_eq!(got.is_nan(), expected.is_nan());
             if !expected.is_nan() { assert_eq!(got.to_bits(), expected.to_bits()); }

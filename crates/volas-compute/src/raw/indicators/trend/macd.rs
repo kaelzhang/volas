@@ -93,7 +93,7 @@ pub fn macd_resume(
     fast: usize,
     slow: usize,
     from: usize,
-    state: &[f64],
+    state: &[f64; 2],
     out: &mut Vec<f64>,
 ) -> Vec<f64> {
     let (fast, slow) = oscillator_periods(fast, slow);
@@ -141,7 +141,7 @@ pub fn macd_signal_resume(
     signal: usize,
     histogram: bool,
     from: usize,
-    state: &[f64],
+    state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Vec<f64> {
     let (fast, slow) = oscillator_periods(fast, slow);

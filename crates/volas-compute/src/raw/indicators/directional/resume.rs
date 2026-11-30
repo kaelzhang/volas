@@ -74,10 +74,11 @@ pub fn plus_dm_resume(
     state: &[f64],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
+    let &[carried] = state else { return None };
     if from == 0 {
         return None;
     }
-    let s = wilder_sum_resume(high.len(), period, from, state[0], |i| dm1(high, low, i).0, out);
+    let s = wilder_sum_resume(high.len(), period, from, carried, |i| dm1(high, low, i).0, out);
     Some(vec![s])
 }
 
@@ -97,10 +98,11 @@ pub fn minus_dm_resume(
     state: &[f64],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
+    let &[carried] = state else { return None };
     if from == 0 {
         return None;
     }
-    let s = wilder_sum_resume(high.len(), period, from, state[0], |i| dm1(high, low, i).1, out);
+    let s = wilder_sum_resume(high.len(), period, from, carried, |i| dm1(high, low, i).1, out);
     Some(vec![s])
 }
 
@@ -156,7 +158,8 @@ pub fn plus_di_resume(
     let n = high.len();
     let pf = period as f64;
     // s = [sp, sm, st]; +DI ignores the −DM component but shares the fused step.
-    let mut s = [state[0], 0.0, state[1]];
+    let &[sp, st] = state else { return None };
+    let mut s = [sp, 0.0, st];
     out.reserve(n.saturating_sub(from));
     for i in from..n {
         dm_tr_step(high, low, close, i, pf, &mut s);
@@ -194,7 +197,8 @@ pub fn minus_di_resume(
     let n = high.len();
     let pf = period as f64;
     // s = [sp, sm, st]; −DI ignores the +DM component but shares the fused step.
-    let mut s = [0.0, state[0], state[1]];
+    let &[sm, st] = state else { return None };
+    let mut s = [0.0, sm, st];
     out.reserve(n.saturating_sub(from));
     for i in from..n {
         dm_tr_step(high, low, close, i, pf, &mut s);
@@ -232,8 +236,8 @@ pub fn dx_resume(
     }
     let n = high.len();
     let pf = period as f64;
-    let mut s = [state[0], state[1], state[2]];
-    let mut prev = state[3];
+    let &[sp, sm, st, mut prev] = state else { return None };
+    let mut s = [sp, sm, st];
     out.reserve(n.saturating_sub(from));
     for i in from..n {
         dm_tr_step(high, low, close, i, pf, &mut s);
@@ -276,8 +280,8 @@ pub fn adx_resume(
     let n = high.len();
     let pf = period as f64;
     let average = smoothing::Wilder::new(period);
-    let mut s = [state[0], state[1], state[2]];
-    let mut adx = state[3];
+    let &[sp, sm, st, mut adx] = state else { return None };
+    let mut s = [sp, sm, st];
     out.reserve(n.saturating_sub(from));
     for i in from..n {
         dm_tr_step(high, low, close, i, pf, &mut s);
@@ -332,11 +336,14 @@ pub fn adxr_resume(
     let n = high.len();
     let pf = period as f64;
     let average = smoothing::Wilder::new(period);
-    let mut s = [state[0], state[1], state[2]];
     // `win` carries the last `period` ADX values, adx[from-period .. from-1] (oldest
-    // first), so adx[from-1] (the newest) is `win[period-1]`.
-    let mut win: Vec<f64> = state[3..].to_vec();
-    let mut adx = win[period - 1]; // the newest carried ADX (= adx[from-1])
+    // first), so adx[from-1] (the newest) is its last.
+    let [sp, sm, st, ring @ ..] = state else { return None };
+    let (mut s, mut win) = ([*sp, *sm, *st], ring.to_vec());
+    if win.len() != period {
+        return None;
+    }
+    let mut adx = *win.last()?; // the newest carried ADX (= adx[from-1])
     out.reserve(n.saturating_sub(from));
     for i in from..n {
         dm_tr_step(high, low, close, i, pf, &mut s);

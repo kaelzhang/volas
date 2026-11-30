@@ -55,7 +55,7 @@ pub fn ema_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
 /// Resume [`ema`] from `state = [ema_{from-1}]` over rows `[from, n)`, bit-identical to a
 /// full recompute. Reads only `data[from..]`.
 /// Appends rows `[from, n)` to `out` and returns the carried state.
-pub fn ema_resume(data: &[f64], period: usize, from: usize, state: &[f64], out: &mut Vec<f64>) -> Vec<f64> {
+pub fn ema_resume(data: &[f64], period: usize, from: usize, state: &[f64; 1], out: &mut Vec<f64>) -> Vec<f64> {
     let k = smoothing::ema_k(period);
     let n = data.len();
     let mut e = state[0];
@@ -98,7 +98,7 @@ pub fn smma_resume(
     data: &[f64],
     period: usize,
     from: usize,
-    state: &[f64],
+    state: &[f64; 1],
     out: &mut Vec<f64>,
 ) -> Vec<f64> {
     let wilder = smoothing::Wilder::new(period);
@@ -238,7 +238,7 @@ fn wma_with<G: RowGuard>(data: &[f64], period: usize, states: &mut impl crate::p
         }
     }
     states.record(start + period - 1, len, |out| Slide::append_components(out, [sum, wsum], guard.bad(), period));
-    out[period - 1] = if guard.clean() { wsum.mean(denom) } else { f64::NAN };
+    out[period - 1] = if guard.clean() { wma_mean(&wsum, denom, guard.counts(false), data[..period].iter().copied()) } else { f64::NAN };
     // Slide: dropping the oldest (weight 1) raises every retained weight by one.
     for i in period..n {
         let entering = data[i];
@@ -249,10 +249,22 @@ fn wma_with<G: RowGuard>(data: &[f64], period: usize, states: &mut impl crate::p
         if !exact(&sum, &wsum) {
             reanchor(&guard, &mut sum, &mut wsum, i);
         }
-        out[i] = if guard.clean() { wsum.mean(denom) } else { f64::NAN };
+        out[i] = if guard.clean() { wma_mean(&wsum, denom, guard.counts(false), data[i + 1 - period..=i].iter().copied()) } else { f64::NAN };
         states.record(start + i, len, |out| Slide::append_components(out, [sum, wsum], guard.bad(), period));
     }
     (out, finite && sum.value().is_finite() && wsum.value().is_finite())
+}
+
+/// The weighted mean `Σw·x / denom` of a clean window from its exact weighted sum — or,
+/// where finite rows carried that sum past the `f64` range, from the window's own `rows`
+/// (oldest first, weight `1..`) scaled into it ([`crate::range::mean`]). The `fast` pass
+/// reads its sum as it is: a poisoned one is left to the careful pass.
+#[inline(always)]
+fn wma_mean(wsum: &Csum, denom: f64, fast: bool, rows: impl Iterator<Item = f64>) -> f64 {
+    if fast {
+        return wsum.mean(denom);
+    }
+    crate::range::mean(wsum, denom, || rows.enumerate().map(|(j, x)| ((j + 1) as f64, x)))
 }
 
 /// The WMA sums `(Σx, Σw·x)` of one window, its rows oldest first (weight `1..`),
@@ -495,7 +507,7 @@ pub(crate) fn wma_row(period: usize, row: usize, term: &impl Fn(usize) -> f64, s
     debug_assert!(state.len() == WMA_STATE && next.len() == WMA_STATE);
     let mut sum = Csum::from_state(&state[..2])?;
     let mut wsum = Csum::from_state(&state[2..4])?;
-    let (mut bad, seen) = (state[4] as usize, state[5] as usize);
+    let (mut bad, seen) = (crate::guard::count(state[4])?, crate::guard::count(state[5])?);
     if !crate::guard::holds_window(row, seen, period) {
         return None;
     }
@@ -518,7 +530,7 @@ pub(crate) fn wma_row(period: usize, row: usize, term: &impl Fn(usize) -> f64, s
             if !(sum.is_exact() && wsum.is_exact()) {
                 (sum, wsum) = wma_sums((row + 1 - period..=row).map(term), |v| !crate::missing::is_missing(v));
             }
-            if bad == 0 { wsum.mean(denom) } else { f64::NAN }
+            if bad == 0 { wma_mean(&wsum, denom, false, (row + 1 - period..=row).map(term)) } else { f64::NAN }
         } else {
             f64::NAN
         }
@@ -526,17 +538,18 @@ pub(crate) fn wma_row(period: usize, row: usize, term: &impl Fn(usize) -> f64, s
         let leaving = term(row - period);
         let came_in = !crate::missing::is_missing(x);
         let went_out = !crate::missing::is_missing(leaving);
+        if !went_out {
+            // a state counting no non-finite row against one leaving is not this window's
+            bad = bad.checked_sub(1)?;
+        }
         if !came_in {
             bad += 1;
-        }
-        if !went_out {
-            bad -= 1;
         }
         wma_slide(&mut sum, &mut wsum, pf, came_in.then_some(x), went_out.then_some(leaving));
         if !(sum.is_exact() && wsum.is_exact()) {
             (sum, wsum) = wma_sums((row + 1 - period..=row).map(term), |v| !crate::missing::is_missing(v));
         }
-        if bad == 0 { wsum.mean(denom) } else { f64::NAN }
+        if bad == 0 { wma_mean(&wsum, denom, false, (row + 1 - period..=row).map(term)) } else { f64::NAN }
     };
     sum.write_state(&mut next[..2]);
     wsum.write_state(&mut next[2..4]);
@@ -599,7 +612,7 @@ pub fn vwma_step(
         return None;
     }
     let term = |i: usize| crate::missing::terms(&[close[i], volume[i]], [close[i] * volume[i], volume[i]]);
-    let mut slide = Slide::<2>::from_state(state)?;
+    let mut slide = Slide::<2>::from_state(state)?.counting(Order::AddDrop, period, row, |j| all_finite([close[j] * volume[j], volume[j]]).1)?;
     let value = match slide.row(Order::AddDrop, period, row, |j| {
         // Any missing operand makes at least one numerical term non-finite.
         // The slide rejects it already; original-input admission is only needed

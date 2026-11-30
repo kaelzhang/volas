@@ -12,6 +12,7 @@
 
 mod params;
 mod range;
+pub use range::ewm_std;
 pub use params::{validate_alpha, validate_window, WindowError};
 use params::{validate_pair, validate_quantile, validate_rank};
 
@@ -262,23 +263,26 @@ fn buf_var(b: &[f64], ddof: usize) -> f64 {
 /// level dwarfs its spread, exactly zero for a constant window, NaN when the window
 /// holds no more than `ddof` values. A function of the window's values alone (no shift
 /// by an absolute position: this API is a stateless snapshot). O(n): one exact sliding
-/// pass, no per-window rescan — but for a window whose sums left the f64 range, which
-/// is read from its own rows ([`range`]): `read(variance, count)` is the statistic, of
-/// degree `degree` in the data (2 a variance, 1 a standard deviation or error).
+/// pass, no per-window rescan — but for a window whose sums left the trusted range
+/// ([`crate::range`]: squares that overflowed, or underflowed), which is a constant
+/// window or is read from its own rows ([`range`]): `read(variance, count)` is the
+/// statistic, of degree `degree` in the data (2 a variance, 1 a standard deviation or
+/// error).
 fn present_var(data: &[f64], window: usize, min_periods: usize, ddof: usize, degree: u8, read: impl Fn(f64, usize) -> f64) -> Vec<f64> {
+    let mut run = crate::range::Flat::default();
     present_sums_at(data, window, min_periods, square_terms, |i, sums, n| {
         if n <= ddof {
             return f64::NAN;
         }
         let nf = n as f64;
         let s = sums[0].words();
-        let variance = comoment(nf, s, s, &sums[1..]) / (nf * (n - ddof) as f64);
-        // Present rows are finite: a non-finite variance is an overflowed sum, never a
-        // variance of zero (`NaN.max(0.0)` is `0.0`).
-        if !variance.is_finite() {
-            return range::var_at(data, window, i, ddof, degree, &read);
+        let moment = comoment(nf, s, s, &sums[1..]);
+        // Present rows are finite: a moment that is not a trusted number is an
+        // overflowed or underflowed sum, or a constant window — never rounding noise.
+        if !crate::range::trusted(moment) {
+            return range::var_at(data, window, i, (ddof, degree), (moment, s.0 / nf, n), &mut run, &read);
         }
-        read(variance.max(0.0), n)
+        read(moment / (nf * (n - ddof) as f64), n)
     })
 }
 
@@ -365,12 +369,11 @@ pub fn skew(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>,
         if is_constant(b) {
             return 0.0;
         }
-        let m2 = b.iter().map(|x| (x - m).powi(2)).sum::<f64>() / n;
-        let m3 = b.iter().map(|x| (x - m).powi(3)).sum::<f64>() / n;
-        if m2 <= 0.0 {
-            return f64::NAN;
-        }
-        (n * (n - 1.0)).sqrt() / (n - 2.0) * m3 / m2.powf(1.5)
+        range::scale_free(b, m, |b, m| {
+            let m2 = b.iter().map(|x| (x - m).powi(2)).sum::<f64>() / n;
+            let m3 = b.iter().map(|x| (x - m).powi(3)).sum::<f64>() / n;
+            (m2, m3)
+        }, |m2, m3| (n * (n - 1.0)).sqrt() / (n - 2.0) * m3 / m2.powf(1.5))
     }))
 }
 
@@ -386,13 +389,11 @@ pub fn kurt(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>,
         if is_constant(b) {
             return -3.0;
         }
-        let m2 = b.iter().map(|x| (x - m).powi(2)).sum::<f64>() / n;
-        let m4 = b.iter().map(|x| (x - m).powi(4)).sum::<f64>() / n;
-        if m2 <= 0.0 {
-            return f64::NAN;
-        }
-        ((n + 1.0) * m4 / (m2 * m2) - 3.0 * (n - 1.0)) * (n - 1.0)
-            / ((n - 2.0) * (n - 3.0))
+        range::scale_free(b, m, |b, m| {
+            let m2 = b.iter().map(|x| (x - m).powi(2)).sum::<f64>() / n;
+            let m4 = b.iter().map(|x| (x - m).powi(4)).sum::<f64>() / n;
+            (m2, m4)
+        }, |m2, m4| ((n + 1.0) * m4 / (m2 * m2) - 3.0 * (n - 1.0)) * (n - 1.0) / ((n - 2.0) * (n - 3.0)))
     }))
 }
 
@@ -906,13 +907,14 @@ pub fn ewm_corr(
     if !beyond_range {
         return Ok(out);
     }
-    let (x, y) = (range::scaled_present(x), range::scaled_present(y));
+    let (x, y) = (range::scaled_present(x).0, range::scaled_present(y).0);
     Ok(ewm_corr_pass(&x, &y, alpha, adjust, ignore_na, min_periods)?.0)
 }
 
 /// One evaluation of [`ewm_corr`], and whether a moment left the normal range along
 /// the way (present rows are finite: an infinite moment overflowed; a variance that is
-/// subnormal but not zero has lost its precision).
+/// subnormal, or zero although the paired rows so far are not constant, has lost its
+/// precision to underflow).
 fn ewm_corr_pass(x: &[f64], y: &[f64], alpha: f64, adjust: bool, ignore_na: bool, min_periods: usize) -> Result<(Vec<f64>, bool), WindowError> {
     let cv = ewm_cov(x, y, alpha, adjust, ignore_na, true, min_periods)?;
     // pandas masks each side to the PAIRWISE-present rows before the marginal
@@ -928,12 +930,15 @@ fn ewm_corr_pass(x: &[f64], y: &[f64], alpha: f64, adjust: bool, ignore_na: bool
     let vx = ewm_cov(&xp, &xp, alpha, adjust, ignore_na, true, min_periods)?;
     let vy = ewm_cov(&yp, &yp, alpha, adjust, ignore_na, true, min_periods)?;
     let mut beyond_range = false;
+    let mut zero = None;
     let subnormal = |v: f64| v > 0.0 && v < f64::MIN_POSITIVE;
     let out = cv
         .iter()
         .zip(vx.iter().zip(&vy))
-        .map(|(&c, (&a, &b))| {
+        .enumerate()
+        .map(|(i, (&c, (&a, &b)))| {
             beyond_range |= c.is_infinite() | a.is_infinite() | b.is_infinite() | subnormal(a) | subnormal(b);
+            zero = if (a == 0.0) | (b == 0.0) { Some(i) } else { zero };
             if a > 0.0 && b > 0.0 {
                 // Divide by standard deviations separately: the variance product
                 // need never be representable. Equal variances preserve c/a exactly.
@@ -944,6 +949,13 @@ fn ewm_corr_pass(x: &[f64], y: &[f64], alpha: f64, adjust: bool, ignore_na: bool
             }
         })
         .collect();
+    // a variance of exactly zero is a constant series' — or, judged once against the
+    // rows, squares that underflowed
+    let beyond_range = beyond_range
+        || zero.is_some_and(|i| {
+            let floor = f64::from_bits((1023 - 960) << 52);
+            range::underflowed(&xp[..=i], &vx[..=i], floor) || range::underflowed(&yp[..=i], &vy[..=i], floor)
+        });
     Ok((out, beyond_range))
 }
 

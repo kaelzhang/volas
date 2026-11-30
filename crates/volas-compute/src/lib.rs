@@ -23,5 +23,6 @@ pub mod indicators;
 pub mod kernels;
 pub mod missing;
 pub mod pass;
+mod range;
 pub mod raw;
 pub mod window;

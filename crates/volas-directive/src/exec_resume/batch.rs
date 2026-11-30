@@ -109,12 +109,9 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
         }
         ("var" | "stddev", _) => {
             let x = close()?;
-            KernelPass::run_marked(marks, |s| {
-                let mut v = ind::var_pass(&x, p(0), origin, s);
-                if cmd.name == "stddev" {
-                    for x in &mut v { *x = if x.is_nan() { f64::NAN } else if *x > 0.0 { x.sqrt() * arg_f64(cmd.args, 1) } else { 0.0 }; }
-                }
-                v
+            KernelPass::run_marked(marks, |s| match cmd.name {
+                "stddev" => ind::stddev_pass(&x, p(0), arg_f64(cmd.args, 1), origin, s),
+                _ => ind::var_pass(&x, p(0), origin, s),
             })
         }
         ("linearreg" | "linearreg_slope" | "linearreg_intercept" | "linearreg_angle" | "tsf", _) => {

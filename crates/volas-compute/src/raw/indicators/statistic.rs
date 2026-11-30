@@ -2,6 +2,7 @@ use crate::accum::{centred, deviation, shift_row, spread, Accumulator, Anchors, 
 use crate::raw::kernels::shifted_terms;
 use crate::guard::{state_after, Order, Slide, Window};
 use crate::guard::{NonFiniteRows, RowGuard, Unguarded};
+use crate::range::Flat;
 
 // ---------------------------------------------------------------------------
 // Statistic — rolling regression & dispersion
@@ -76,7 +77,8 @@ fn linreg_fit_with<G: RowGuard>(data: &[f64], period: usize, origin: usize, stat
             continue;
         }
         let (m, b) = if guard.clean() {
-            linreg_fit_of(p, sum_x, divisor, k, &sum_d, &sum_ad)
+            // the fast pass leaves a poisoned window to the careful one
+            linreg_fit_in_range(linreg_fit_of(p, sum_x, divisor, k, &sum_d, &sum_ad), guard.counts(false), rows, k, sum_x, divisor)
         } else {
             (f64::NAN, f64::NAN)
         };
@@ -128,6 +130,27 @@ fn linreg_fit_of(p: f64, sum_x: f64, divisor: f64, k: f64, sum_y: &Csum, sum_xy:
     let dy = deviation(sum_y, p, k);
     let m = (p * deviation(sum_xy, sum_x, k) - sum_x * dy) / divisor;
     (m, k + (dy - m * sum_x) / p)
+}
+
+/// `fit` when it is a pair of numbers (or the `fast` pass's, whatever it is): a window
+/// of finite rows whose fit is not one carried its sums past the `f64` range, and is
+/// fitted on its own rows scaled into it ([`crate::range`]), the fit — of degree one in
+/// the data — scaled back.
+#[inline(always)]
+fn linreg_fit_in_range(fit: (f64, f64), fast: bool, rows: &[f64], k: f64, sum_x: f64, divisor: f64) -> (f64, f64) {
+    // Self-subtraction is zero exactly for a finite value.
+    #[allow(clippy::eq_op)]
+    let finite = (fit.0 - fit.0 == 0.0) & (fit.1 - fit.1 == 0.0);
+    if fast || finite { fit } else { linreg_scaled_fit(rows, k, sum_x, divisor) }
+}
+
+#[cold]
+#[inline(never)]
+fn linreg_scaled_fit(rows: &[f64], k: f64, sum_x: f64, divisor: f64) -> (f64, f64) {
+    let (rows, scale) = crate::range::scaled(rows.iter().copied());
+    let (sum_y, sum_xy) = linreg_sums(&rows, |_| true);
+    let (m, b) = linreg_fit_of(rows.len() as f64, sum_x, divisor, k / scale, &sum_y, &sum_xy);
+    (m * scale, b * scale)
 }
 
 #[cold]
@@ -204,33 +227,45 @@ pub fn tsf(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
 /// noise, which can be negative). NaN during warm-up. Shared by `var` and
 /// `stddev`. Window-local: a non-finite row affects only the windows holding it (a
 /// window holding one is NaN — see [`crate::guard`]).
-fn rolling_var(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    var_pass(data, period, origin, &mut ())
+fn rolling_var(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, stddev: Option<f64>) -> Vec<f64> {
+    // the fast pass reads variances; a deviation is read from each afterwards
+    let (mut out, finite) = rolling_var_with::<Unguarded>(data, period, origin, states, None);
+    if !finite {
+        return var_nonfinite(data, period, origin, states, stddev);
+    }
+    if stddev.is_some() {
+        for v in &mut out {
+            *v = var_read(*v, stddev);
+        }
+    }
+    out
 }
 
 /// Variance batch pass with terminal-state publication.
 pub fn var_pass(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
-    let (out, finite) = rolling_var_with::<Unguarded>(data, period, origin, states);
-    if finite {
-        out
-    } else {
-        var_nonfinite(data, period, origin, states)
-    }
+    rolling_var(data, period, origin, states, None)
+}
+
+/// Standard-deviation batch pass ([`stddev`]) with terminal-state publication: the
+/// variance pass, each row read as `nbdev` standard deviations.
+pub fn stddev_pass(data: &[f64], period: usize, nbdev: f64, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+    rolling_var(data, period, origin, states, Some(nbdev))
 }
 
 #[cold]
 #[inline(never)]
-fn var_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+fn var_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, stddev: Option<f64>) -> Vec<f64> {
     states.restart();
-    rolling_var_with::<NonFiniteRows>(data, period, origin, states).0
+    rolling_var_with::<NonFiniteRows>(data, period, origin, states, stddev).0
 }
 
 /// The sliding variance under a row guard (row 0 at absolute position `origin`); also
 /// returns whether both running sums stayed finite. The sums are `[Σx, Σ(x − K)²]` with
 /// `K` the value at the window's anchor row ([`shift_row`]): the latest row whose
 /// absolute position is a multiple of `period` (the first row before one). They are
-/// rebuilt at every anchor — where `K` changes — and whenever one went inexact.
-fn rolling_var_with<G: RowGuard>(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> (Vec<f64>, bool) {
+/// rebuilt at every anchor — where `K` changes — and whenever one went inexact. With
+/// `Some(nbdev)` each row is `nbdev` standard deviations ([`var_read`]).
+fn rolling_var_with<G: RowGuard>(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, stddev: Option<f64>) -> (Vec<f64>, bool) {
     let n = data.len();
     if period == 0 || period > n {
         return (vec![f64::NAN; n], true);
@@ -241,6 +276,8 @@ fn rolling_var_with<G: RowGuard>(data: &[f64], period: usize, origin: usize, sta
     let mut anchors = Anchors::from(origin, period);
     let mut k = data[0];
     let mut finite = true;
+    // the careful pass's constant-window run; whether every shift was at an ordinary level
+    let (mut run, mut level) = (Flat::default(), true);
     let mut out = crate::buf::OutBuf::warmup(n, period - 1);
     for i in 0..n {
         let x = data[i];
@@ -256,6 +293,7 @@ fn rolling_var_with<G: RowGuard>(data: &[f64], period: usize, origin: usize, sta
         let full = i + 1 >= period;
         let rows = &data[(i + 1).saturating_sub(period)..=i];
         if anchor || (full && !sums.iter().all(Csum::is_exact)) {
+            level &= crate::range::level(k);
             // the fast pass stops re-summing once poisoned (see `linreg_fit_with`)
             finite &= sums.iter().all(|s| s.value().is_finite());
             if finite || !guard.counts(false) {
@@ -266,7 +304,14 @@ fn rolling_var_with<G: RowGuard>(data: &[f64], period: usize, origin: usize, sta
         if !full {
             continue;
         }
-        let value = if guard.clean() { var_of_sums(&sums, k, p) } else { var_of_window(rows, k, p) };
+        let value = if !guard.clean() {
+            var_read(var_of_window(rows, k, p), stddev)
+        } else if guard.counts(false) {
+            // the fast pass reads every window's variance as it is (see `crate::range`)
+            spread(p, &sums[0], k, &sums[1]).1 / p
+        } else {
+            var_of_sums(&sums, k, p, stddev, |c| var_doubted(data, i, period, k, c, stddev, &mut run))
+        };
         let old = data[i + 1 - period];
         if guard.leave(!crate::missing::is_missing(old)) {
             for (s, t) in sums.iter_mut().zip(shifted_terms(old, k)) {
@@ -276,44 +321,69 @@ fn rolling_var_with<G: RowGuard>(data: &[f64], period: usize, origin: usize, sta
         states.record(i, n, |out| Slide::append_components(out, sums, guard.bad(), origin + i + 1));
         out.set(i, value);
     }
-    (out.finish(), finite && sums.iter().all(|s| s.value().is_finite()))
+    let finite = finite && sums.iter().all(|s| s.value().is_finite());
+    (out.finish(), finite && (level || crate::range::ordinary(data)))
 }
 
-/// The population variance of a window of `p` rows from its exact sums
-/// `[Σx, Σ(x − k)²]` ([`shifted_terms`]): `(Σd² − (Σd)²/p) / p`.
+/// The statistic a variance kernel emits for the population variance `variance`: the
+/// variance itself, or with `Some(nbdev)` that many standard deviations (0 for a flat
+/// window, whose variance is not positive).
 #[inline(always)]
-fn var_of_sums([sum, sq]: &[Csum; 2], k: f64, p: f64) -> f64 {
-    spread(p, sum, k, sq).1 / p
+fn var_read(variance: f64, stddev: Option<f64>) -> f64 {
+    match stddev {
+        None => variance,
+        Some(_) if variance.is_nan() => f64::NAN,
+        Some(nbdev) if variance > 0.0 => variance.sqrt() * nbdev,
+        Some(_) => 0.0,
+    }
+}
+
+/// The variance statistic ([`var_read`]) of a window of `p` rows from its exact sums
+/// `[Σx, Σ(x − k)²]` ([`shifted_terms`]): `(Σd² − (Σd)²/p) / p` where that centred sum
+/// is in the trusted range ([`crate::range`]), else whatever `doubt` settles it as.
+#[inline(always)]
+fn var_of_sums([sum, sq]: &[Csum; 2], k: f64, p: f64, stddev: Option<f64>, doubt: impl FnOnce(f64) -> f64) -> f64 {
+    let c = spread(p, sum, k, sq).1;
+    if crate::range::trusted(c) { var_read(c / p, stddev) } else { doubt(c) }
 }
 
 /// The population variance of a window holding a non-finite row, on its own rows: its
-/// exact sums, then [`var_of_sums`] (the IEEE value of that window: NaN).
+/// exact sums' reading (the IEEE value of that window: NaN).
 fn var_of_window(rows: &[f64], k: f64, p: f64) -> f64 {
-    var_of_sums(&Csum::of_rows(rows.iter().map(|&x| shifted_terms(x, k))), k, p)
+    let [sum, sq] = Csum::of_rows(rows.iter().map(|&x| shifted_terms(x, k)));
+    spread(p, &sum, k, &sq).1 / p
+}
+
+/// The variance statistic of the window of finite rows ending at `i` whose centred sum
+/// `c` read outside the trusted range: a constant window's reading stands; any other is
+/// read from its rows scaled into range ([`crate::range`]) and scaled back — a standard
+/// deviation is a number wherever the variance it is the root of leaves the range.
+#[cold]
+#[inline(never)]
+fn var_doubted(data: &[f64], i: usize, period: usize, k: f64, c: f64, stddev: Option<f64>, run: &mut Flat) -> f64 {
+    let p = period as f64;
+    if c.is_finite() && crate::range::constant(k, || run.equal(i, period, k, |j| data[j])) {
+        return var_read(c / p, stddev);
+    }
+    let (rows, scale) = crate::range::scaled(data[i + 1 - period..=i].iter().copied());
+    let variance = var_of_window(&rows, k / scale, p);
+    match stddev {
+        None => variance * scale * scale,
+        Some(_) => var_read(variance, stddev) * scale,
+    }
 }
 
 /// Rolling population variance over `period` (TA-Lib VAR). Lookback period-1.
 /// (TA-Lib's `nbdev` parameter is a no-op on the variance; it is dropped here.)
 pub fn var(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    rolling_var(data, period, origin)
+    var_pass(data, period, origin, &mut ())
 }
 
 /// Rolling standard deviation: `nbdev · sqrt(variance)` over `period` (TA-Lib STDDEV),
 /// the variance of [`rolling_var`]; a flat window (zero variance) yields 0. Lookback
 /// period-1.
 pub fn stddev(data: &[f64], period: usize, nbdev: f64, origin: usize) -> Vec<f64> {
-    rolling_var(data, period, origin)
-        .into_iter()
-        .map(|v| {
-            if v.is_nan() {
-                f64::NAN
-            } else if v > 0.0 {
-                v.sqrt() * nbdev
-            } else {
-                0.0
-            }
-        })
-        .collect()
+    stddev_pass(data, period, nbdev, origin, &mut ())
 }
 
 // ---------------------------------------------------------------------------
@@ -350,6 +420,8 @@ pub fn correl_pass<S: crate::pass::StateSink>(x: &[f64], y: &[f64], period: usiz
     let mut anchors = Anchors::from(origin, period);
     let mut k = (x[0], y[0]);
     let mut clean = true;
+    // whether every shift so far was at an ordinary level (see `crate::range`)
+    let mut level = true;
     for i in 0..n {
         let anchor = anchors.tick();
         if anchor {
@@ -365,6 +437,7 @@ pub fn correl_pass<S: crate::pass::StateSink>(x: &[f64], y: &[f64], period: usiz
         }
         let full = i + 1 >= period;
         if anchor || (full && !s.iter().all(Csum::is_exact)) {
+            level &= crate::range::level(k.0) && crate::range::level(k.1);
             clean &= s.iter().all(|a| a.value().is_finite());
             if clean {
                 let rows = (i + 1).saturating_sub(period)..i + 1;
@@ -372,11 +445,13 @@ pub fn correl_pass<S: crate::pass::StateSink>(x: &[f64], y: &[f64], period: usiz
             }
         }
         if full {
-            out.set(i, correl_of_sums(&s, k, p));
+            // the fast pass reads every window as it is (see `crate::range`)
+            let (cxx, cyy) = correl_moments(&s, k, p);
+            out.set(i, if cxx <= 0.0 || cyy <= 0.0 { 0.0 } else { correl_ratio(&s, k, p, (cxx, cyy)) });
         }
         states.record(i, n, |out| Slide::append_components(out, s, 0, origin + i + 1));
     }
-    if clean && s.iter().all(|a| a.value().is_finite()) {
+    if clean && s.iter().all(|a| a.value().is_finite()) && (level || (crate::range::ordinary(x) && crate::range::ordinary(y))) {
         return out.finish();
     }
     correl_nonfinite(x, y, period, origin, states)
@@ -404,19 +479,54 @@ fn correl_terms(x: f64, y: f64, (kx, ky): (f64, f64)) -> [f64; 5] {
     [x, y, dx * dx, dy * dy, dx * dy]
 }
 
-/// Pearson's r of a window of `p` rows from its exact sums ([`correl_terms`]); 0 when
-/// either variance is exactly zero. Clamped to `[-1, 1]` as a last resort: each centred
-/// moment is within `(36p + 2)·2⁻⁵³` of exact relative to `sqrt(Cxx·Cyy)`, so
-/// Cauchy–Schwarz can only be overshot by that rounding.
+/// Pearson's r of a window of `p` rows from its exact sums ([`correl_terms`]) where both
+/// variances' centred sums are in the trusted range ([`crate::range`]), else whatever
+/// `doubt` settles the window as (0 when either variance is exactly zero). Clamped to
+/// `[-1, 1]` as a last resort: each centred moment is within `(36p + 2)·2⁻⁵³` of exact
+/// relative to `sqrt(Cxx·Cyy)`, so Cauchy–Schwarz can only be overshot by that rounding.
 #[inline]
-fn correl_of_sums(s: &[Csum; 5], (kx, ky): (f64, f64), p: f64) -> f64 {
-    let cxx = centred(p, (&s[0], kx), (&s[0], kx), &s[2]);
-    let cyy = centred(p, (&s[1], ky), (&s[1], ky), &s[3]);
-    if cxx <= 0.0 || cyy <= 0.0 {
-        return 0.0;
+fn correl_of_sums(s: &[Csum; 5], k: (f64, f64), p: f64, doubt: impl FnOnce((f64, f64)) -> f64) -> f64 {
+    let (cxx, cyy) = correl_moments(s, k, p);
+    if !(crate::range::trusted(cxx) && crate::range::trusted(cyy)) {
+        return doubt((cxx, cyy));
     }
+    correl_ratio(s, k, p, (cxx, cyy))
+}
+
+/// The two variances' centred sums `(Cxx, Cyy)` of a window from its exact sums.
+#[inline(always)]
+fn correl_moments(s: &[Csum; 5], (kx, ky): (f64, f64), p: f64) -> (f64, f64) {
+    (centred(p, (&s[0], kx), (&s[0], kx), &s[2]), centred(p, (&s[1], ky), (&s[1], ky), &s[3]))
+}
+
+/// `Cxy / sqrt(Cxx·Cyy)` for positive variances' sums, clamped to `[-1, 1]`.
+#[inline(always)]
+fn correl_ratio(s: &[Csum; 5], (kx, ky): (f64, f64), p: f64, (cxx, cyy): (f64, f64)) -> f64 {
     let cxy = centred(p, (&s[0], kx), (&s[1], ky), &s[4]);
     (cxy / (cxx.sqrt() * cyy.sqrt())).clamp(-1.0, 1.0)
+}
+
+/// Pearson's r of the window of finite rows ending at `i` one of whose variances'
+/// centred sums `(cxx, cyy)` read outside the trusted range: 0 when that side is a
+/// constant window (TA-Lib CORREL's result there); else r of the window's own rows, each
+/// side scaled into range ([`crate::range`] — r does not depend on either scale).
+#[cold]
+#[inline(never)]
+fn correl_doubted(x: &[f64], y: &[f64], i: usize, period: usize, (kx, ky): (f64, f64), (cxx, cyy): (f64, f64), runs: &mut [Flat; 2]) -> f64 {
+    let [run_x, run_y] = runs;
+    let flat = |c: f64, k: f64, data: &[f64], run: &mut Flat| {
+        !crate::range::trusted(c) && c.is_finite() && crate::range::constant(k, || run.equal(i, period, k, |j| data[j]))
+    };
+    if flat(cxx, kx, x, run_x) || flat(cyy, ky, y, run_y) {
+        return 0.0;
+    }
+    let rows = i + 1 - period..=i;
+    let (xs, sx) = crate::range::scaled(x[rows.clone()].iter().copied());
+    let (ys, sy) = crate::range::scaled(y[rows].iter().copied());
+    let k = (kx / sx, ky / sy);
+    let s = Csum::of_rows(xs.iter().zip(&ys).map(|(&a, &b)| correl_terms(a, b, k)));
+    // neither side is constant here, and scaled into range neither variance is zero
+    correl_ratio(&s, k, period as f64, correl_moments(&s, k, period as f64))
 }
 
 /// One row of [`correl`] at `i`, resumed from `slide` (drop, then add) — the careful
@@ -428,7 +538,7 @@ fn correl_row(slide: &mut Slide<5>, x: &[f64], y: &[f64], period: usize, i: usiz
     let term = |j: usize| correl_terms(x[j], y[j], k);
     match slide.row_shifted(Order::DropAdd, period, i, |j| (term(j), !crate::missing::is_missing(x[j]) && !crate::missing::is_missing(y[j]))) {
         Window::Partial => f64::NAN,
-        Window::Sums(s) => correl_of_sums(&s, k, period as f64),
+        Window::Sums(s) => correl_of_sums(&s, k, period as f64, |c| correl_doubted(x, y, i, period, k, c, &mut [Flat::default(), Flat::default()])),
         Window::Bad => f64::NAN,
     }
 }
@@ -461,6 +571,8 @@ pub fn beta_pass<S: crate::pass::StateSink>(x: &[f64], y: &[f64], period: usize,
     let mut anchors = Anchors::from(origin, period);
     let mut k = beta_returns(x, y, 0);
     let mut clean = true;
+    // whether every shift so far was at an ordinary level (see `crate::range`)
+    let mut level = true;
     for j in 0..n - 1 {
         let r = beta_returns(x, y, j);
         ring[j % period] = r;
@@ -473,6 +585,7 @@ pub fn beta_pass<S: crate::pass::StateSink>(x: &[f64], y: &[f64], period: usize,
         }
         let full = j + 1 >= period;
         if anchor || (full && !s.iter().all(Csum::is_exact)) {
+            level &= crate::range::level(k.0) && crate::range::level(k.1);
             clean &= s.iter().all(|a| a.value().is_finite());
             if clean {
                 let rows = (j + 1).saturating_sub(period)..j + 1;
@@ -482,13 +595,18 @@ pub fn beta_pass<S: crate::pass::StateSink>(x: &[f64], y: &[f64], period: usize,
         if !full {
             continue;
         }
-        out.set(j + 1, beta_of_sums(&s, k, p));
+        // the fast pass reads every window as it is (see `crate::range`)
+        let (cxx, cxy) = beta_moments(&s, k, p);
+        out.set(j + 1, if cxx <= 0.0 { 0.0 } else { cxy / cxx });
         for (a, v) in s.iter_mut().zip(beta_terms(ring[(j + 1 - period) % period], k)) {
             a.sub(v);
         }
         states.record(j + 1, n, |out| Slide::append_components(out, s, 0, origin + j + 1));
     }
-    if clean && s.iter().all(|a| a.value().is_finite()) {
+    // prices within `[2⁻²⁰⁰, 2²⁰⁰]` (or zero) have ordinary returns: none below `2⁻⁵³`
+    // in magnitude but zero, none above `2⁴⁰¹`
+    let prices = || crate::range::within(x, -200, 200) && crate::range::within(y, -200, 200);
+    if clean && s.iter().all(|a| a.value().is_finite()) && (level || prices()) {
         return out.finish();
     }
     beta_nonfinite(x, y, period, origin, states)
@@ -535,15 +653,55 @@ fn beta_terms((rx, ry): (f64, f64), (kx, ky): (f64, f64)) -> [f64; 4] {
     [rx, ry, dx * dx, dx * dy]
 }
 
-/// Beta of a window of `p` returns from its exact sums ([`beta_terms`]); 0 when the `x`
-/// returns' variance is exactly zero.
+/// Beta of a window of `p` returns from its exact sums ([`beta_terms`]) where the `x`
+/// returns' centred sum of squares and the cross moment are in the trusted range
+/// ([`crate::range`]), else whatever `doubt` settles the window as (0 when the `x`
+/// returns' variance is exactly zero).
 #[inline]
-fn beta_of_sums(s: &[Csum; 4], (kx, ky): (f64, f64), p: f64) -> f64 {
-    let cxx = centred(p, (&s[0], kx), (&s[0], kx), &s[2]);
-    if cxx <= 0.0 {
-        return 0.0;
+fn beta_of_sums(s: &[Csum; 4], k: (f64, f64), p: f64, doubt: impl FnOnce((f64, f64)) -> f64) -> f64 {
+    let (cxx, cxy) = beta_moments(s, k, p);
+    if !(crate::range::trusted(cxx) && crate::range::trusted(cxy.abs())) {
+        return doubt((cxx, cxy));
     }
-    centred(p, (&s[0], kx), (&s[1], ky), &s[3]) / cxx
+    cxy / cxx
+}
+
+/// The `x` returns' centred sum of squares and the cross moment `(Cxx, Cxy)` of a window
+/// from its exact sums.
+#[inline(always)]
+fn beta_moments(s: &[Csum; 4], (kx, ky): (f64, f64), p: f64) -> (f64, f64) {
+    (centred(p, (&s[0], kx), (&s[0], kx), &s[2]), centred(p, (&s[0], kx), (&s[1], ky), &s[3]))
+}
+
+/// Beta of the window of finite returns ending at return `j` whose moments `(cxx, cxy)`
+/// read outside the trusted range: 0 when the `x` returns are constant (TA-Lib BETA's
+/// result there), the reading itself when the `y` returns are (a zero cross moment);
+/// else beta of the window's own returns, each side scaled into range and the slope
+/// scaled back ([`crate::range`]).
+///
+/// A return of finite prices is 0 or at least `2⁻⁵³` in magnitude (the price change is
+/// at least an ulp of the prior price, or the prior price is under `1e-14` and the
+/// return 0), so two distinct returns differ by more than `2⁻¹⁰⁶`: a finite `Cxx` below
+/// the trusted range is the zero of constant `x` returns.
+#[cold]
+#[inline(never)]
+fn beta_doubted(x: &[f64], y: &[f64], j: usize, period: usize, (kx, ky): (f64, f64), (cxx, cxy): (f64, f64), run_y: &mut Flat) -> f64 {
+    if cxx.is_finite() && cxy.is_finite() {
+        if !crate::range::trusted(cxx) {
+            return 0.0;
+        }
+        if run_y.equal(j, period, ky, |t| beta_returns(x, y, t).1) {
+            return cxy / cxx;
+        }
+    }
+    let returns = || (j + 1 - period..=j).map(|t| beta_returns(x, y, t));
+    let (rx, sx) = crate::range::scaled(returns().map(|r| r.0));
+    let (ry, sy) = crate::range::scaled(returns().map(|r| r.1));
+    let k = (kx / sx, ky / sy);
+    let s = Csum::of_rows(rx.iter().zip(&ry).map(|(&a, &b)| beta_terms((a, b), k)));
+    // the `x` returns are not constant here, and scaled into range their variance is not zero
+    let (cxx, cxy) = beta_moments(&s, k, period as f64);
+    cxy / cxx * (sy / sx)
 }
 
 /// One row of [`beta`] over return `j`, resumed from `slide` (add, read, drop).
@@ -556,7 +714,7 @@ fn beta_row(slide: &mut Slide<4>, x: &[f64], y: &[f64], period: usize, j: usize)
     };
     match slide.row_shifted(Order::AddReadDrop, period, j, |t| (term(t), finite(t))) {
         Window::Partial => f64::NAN,
-        Window::Sums(s) => beta_of_sums(&s, k, period as f64),
+        Window::Sums(s) => beta_of_sums(&s, k, period as f64, |c| beta_doubted(x, y, j, period, k, c, &mut Flat::default())),
         Window::Bad => f64::NAN,
     }
 }
@@ -613,7 +771,7 @@ pub fn linreg_step(
     }
     let mut sum_d = Csum::from_state(&state[..2])?;
     let mut sum_ad = Csum::from_state(&state[2..4])?;
-    let (mut bad, seen, pos) = (state[4] as usize, state[5] as usize, state[6] as usize);
+    let (mut bad, seen, pos) = (crate::guard::count(state[4])?, crate::guard::count(state[5])?, crate::guard::count(state[6])?);
     if !crate::guard::holds_window(row, seen, period) {
         return None;
     }
@@ -621,12 +779,13 @@ pub fn linreg_step(
     let (sum_x, divisor) = linreg_x_sums(period);
     let k = data[shift_row(row, pos, period)];
     let y = data[row];
-    if crate::missing::is_missing(y) {
-        bad += 1;
-    }
     let leaving = (seen >= period).then(|| data[row - period]);
     if leaving.is_some_and(crate::missing::is_missing) {
-        bad -= 1;
+        // a state counting no non-finite row against one leaving is not this window's
+        bad = bad.checked_sub(1)?;
+    }
+    if crate::missing::is_missing(y) {
+        bad += 1;
     }
     linreg_slide(&mut sum_d, &mut sum_ad, p, (!crate::missing::is_missing(y)).then_some(y), leaving.filter(|&l| !crate::missing::is_missing(l)));
     let full = seen + 1 >= period;
@@ -638,7 +797,7 @@ pub fn linreg_step(
         f64::NAN
     } else {
         let (m, b) = if bad == 0 {
-            linreg_fit_of(p, sum_x, divisor, k, &sum_d, &sum_ad)
+            linreg_fit_in_range(linreg_fit_of(p, sum_x, divisor, k, &sum_d, &sum_ad), false, rows, k, sum_x, divisor)
         } else {
             (f64::NAN, f64::NAN)
         };
@@ -680,23 +839,18 @@ pub fn var_step(
         return None;
     }
     let p = period as f64;
-    let mut slide = Slide::<2>::from_state(state)?;
+    let mut slide = Slide::<2>::from_state(state)?.counting(Order::AddReadDrop, period, row, |j| !crate::missing::is_missing(data[j]))?;
     let k = data[shift_row(row, slide.pos(), period)];
-    let variance = match slide.row_shifted(Order::AddReadDrop, period, row, |j| {
+    let value = match slide.row_shifted(Order::AddReadDrop, period, row, |j| {
         let x = data[j];
         (shifted_terms(x, k), !crate::missing::is_missing(x))
     }) {
         Window::Partial => f64::NAN,
-        Window::Sums(sums) => var_of_sums(&sums, k, p),
-        Window::Bad => var_of_window(&data[row + 1 - period..=row], k, p),
+        Window::Sums(sums) => var_of_sums(&sums, k, p, stddev_nbdev, |c| var_doubted(data, row, period, k, c, stddev_nbdev, &mut Flat::default())),
+        Window::Bad => var_read(var_of_window(&data[row + 1 - period..=row], k, p), stddev_nbdev),
     };
     slide.write_state(next);
-    Some(match stddev_nbdev {
-        None => variance,
-        Some(_) if variance.is_nan() => f64::NAN,
-        Some(nbdev) if variance > 0.0 => variance.sqrt() * nbdev,
-        Some(_) => 0.0,
-    })
+    Some(value)
 }
 
 /// [`correl`]'s state after the rows of `x` / `y`: the [`Slide`] of its exact shifted
@@ -720,7 +874,8 @@ pub fn correl_step(
     if period == 0 || row >= x.len() || next.len() != Slide::<5>::STATE {
         return None;
     }
-    let mut slide = Slide::<5>::from_state(state)?;
+    let finite = |j: usize| !crate::missing::is_missing(x[j]) && !crate::missing::is_missing(y[j]);
+    let mut slide = Slide::<5>::from_state(state)?.counting(Order::DropAdd, period, row, finite)?;
     let out = correl_row(&mut slide, x, y, period, row);
     slide.write_state(next);
     Some(out)
@@ -750,7 +905,11 @@ pub fn beta_step(
         next.copy_from_slice(state);
         return Some(f64::NAN);
     }
-    let mut slide = Slide::<4>::from_state(state)?;
+    let finite = |t: usize| {
+        let (rx, ry) = beta_returns(x, y, t);
+        !crate::missing::is_missing(rx) && !crate::missing::is_missing(ry)
+    };
+    let mut slide = Slide::<4>::from_state(state)?.counting(Order::AddReadDrop, period, row - 1, finite)?;
     let out = beta_row(&mut slide, x, y, period, row - 1);
     slide.write_state(next);
     Some(out)

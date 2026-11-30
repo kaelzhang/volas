@@ -54,13 +54,14 @@ macro_rules! on_complete_rows {
         -> $ret:ty $(= $total:ident)?;)*) => {$(
         #[doc = concat!("[`raw::", stringify!($name), "`] over the complete rows of its inputs: ")]
         #[doc = "`state` is the state as of the last complete row before `from`; a missing"]
-        #[doc = "new row is NaN. Appends rows `[from, n)` to `out` and returns the state."]
+        #[doc = "new row is NaN. Appends rows `[from, n)` to `out` and returns the state;"]
+        #[doc = "`None`, with `out` untouched, for a state that is not this kernel's."]
         #[allow(clippy::too_many_arguments)] // the raw function's own signature
-        pub fn $name($($s: &[f64],)+ $($p: $t,)* $from: usize, $state: &[f64], out: &mut Vec<f64>) -> $ret {
-            let next = resume_on_complete_rows(&[$($s),+], $from, $state, out, |rows, $from, out| {
-                on_complete_rows!(@wrap $($total)? call_raw!(rows, $name($($s),+; $($p,)* $from, $state, out)))
-            });
-            on_complete_rows!(@unwrap $($total)? next)
+        pub fn $name($($s: &[f64],)+ $($p: $t,)* $from: usize, $state: &[f64], out: &mut Vec<f64>) -> Option<Vec<f64>> {
+            let typed = on_complete_rows!(@state $($total)? $state);
+            resume_on_complete_rows(&[$($s),+], $from, $state, out, |rows, $from, out| {
+                on_complete_rows!(@wrap $($total)? call_raw!(rows, $name($($s),+; $($p,)* $from, typed, out)))
+            })
         }
     )*};
     (step: $($name:ident($($s:ident),+; $($p:ident: $t:ty),*))*) => {$(
@@ -86,10 +87,13 @@ macro_rules! on_complete_rows {
             out
         }
     )*};
+    // A total kernel always resumes: it takes its state as the array it is (`&[f64; N]`),
+    // so the words handed in are checked against that shape here, once — a state of
+    // another length is declined before the kernel reads a word of it.
+    (@state total $state:ident) => { $state.try_into().ok()? };
+    (@state $state:ident) => { $state };
     (@wrap total $e:expr) => { Some($e) };
     (@wrap $e:expr) => { $e };
-    (@unwrap total $e:expr) => { $e.expect("a total resume always resumes") };
-    (@unwrap $e:expr) => { $e };
 }
 
 on_complete_rows! { series:

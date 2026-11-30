@@ -1,5 +1,5 @@
 
-use crate::guard::{state_after, Slide};
+use crate::guard::{state_after, Order, Slide};
 use crate::raw::kernels;
 
 // ---------------------------------------------------------------------------
@@ -143,7 +143,7 @@ pub fn boll_band_step(
     if period == 0 || row >= close.len() || next.len() != kernels::MEAN_STD_STATE {
         return None;
     }
-    let mut slide = Slide::<2>::from_state(state)?;
+    let mut slide = Slide::<2>::from_state(state)?.counting(Order::AddDrop, period, row, |j| !crate::missing::is_missing(close[j]))?;
     let (ma, std) = kernels::mean_std_row(&mut slide, period, 0, row, |j| close[j]);
     slide.write_state(next);
     Some(match line {
@@ -182,7 +182,7 @@ pub fn hv_step(
     if period <= 1 || row >= close.len() || next.len() != kernels::MEAN_STD_STATE {
         return None;
     }
-    let mut slide = Slide::<2>::from_state(state)?;
+    let mut slide = Slide::<2>::from_state(state)?.counting(Order::AddDrop, period, row, |j| !crate::missing::is_missing(log_return(close, j)))?;
     let (_, std) = kernels::mean_std_row(&mut slide, period, 1, row, |j| log_return(close, j));
     slide.write_state(next);
     Some(std * annualization)

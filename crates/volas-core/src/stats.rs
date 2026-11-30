@@ -206,11 +206,59 @@ pub fn var(v: &[f64]) -> f64 {
     xs.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / (n - 1) as f64
 }
 
+/// Sample standard deviation (pandas `std`, ddof=1): the root of [`var`]; NaN with
+/// fewer than two finite values. A number wherever the variance it is the root of
+/// leaves the `f64` range ([`root_of_var`]).
+pub fn std(v: &[f64]) -> f64 {
+    root_of_var(v, 1.0)
+}
+
 /// Standard error of the mean (pandas `sem`, ddof=1): `sample_std / sqrt(n)`.
 /// NaN with fewer than two finite values.
 pub fn sem(v: &[f64]) -> f64 {
-    let n = v.iter().filter(|x| !x.is_nan()).count();
-    (var(v) / n as f64).sqrt()
+    root_of_var(v, v.iter().filter(|x| !x.is_nan()).count() as f64)
+}
+
+/// `2⁻⁹⁶⁰`: a sum of squared deviations from there up to the largest `f64` was formed
+/// from squares that kept their precision; one below it (a zero included) or past the
+/// range came from squares that underflowed or overflowed — or is a constant sample's.
+const LOWEST_MOMENT: f64 = f64::from_bits((1023 - 960) << 52);
+
+/// `sqrt(var(v) / over)`. Where the variance is out of the range its squares keep
+/// their precision in, it is taken of the values scaled by the [`binade`] of their
+/// largest magnitude (an exact scaling) and the root scaled back: the root is a number
+/// although the variance itself overflowed or underflowed.
+fn root_of_var(v: &[f64], over: f64) -> f64 {
+    let variance = var(v);
+    if variance.is_nan() || (LOWEST_MOMENT..=f64::MAX).contains(&variance) {
+        return (variance / over).sqrt();
+    }
+    let (xs, scale) = scaled(&non_nan(v));
+    (var(&xs) / over).sqrt() * scale
+}
+
+/// `xs` divided by the [`binade`] of their largest magnitude, and that power of two.
+fn scaled(xs: &[f64]) -> (Vec<f64>, f64) {
+    let scale = binade(xs.iter().fold(0.0f64, |m, x| m.max(x.abs())));
+    (xs.iter().map(|x| x / scale).collect(), scale)
+}
+
+/// A statistic that does not depend on its sample's scale: `moments(xs)` gives the sum
+/// of squared deviations and the higher central sum it reads, `read(m2, mk)` the
+/// statistic. Where `m2` lies in `[2⁻²⁴⁰, 2²⁴⁰]` every power up to the fourth was formed
+/// in range and the statistic is read from it — the one branch, in place of the test
+/// for a zero variance; else it is read from the scaled sample ([`scaled`]), and a
+/// sample with no variance there is `flat`.
+#[inline(always)]
+fn scale_free(xs: &[f64], flat: f64, moments: impl Fn(&[f64]) -> (f64, f64), read: impl Fn(f64, f64) -> f64) -> f64 {
+    let (m2, mk) = moments(xs);
+    // one comparison of the bits: `2⁻²⁴⁰ <= m2 <= 2²⁴⁰` (false for a negative or NaN one)
+    const LOW: u64 = (1023 - 240) << 52;
+    if m2.to_bits().wrapping_sub(LOW) <= (480 << 52) {
+        return read(m2, mk);
+    }
+    let (m2, mk) = moments(&scaled(xs).0);
+    if m2 == 0.0 { flat } else { read(m2, mk) }
 }
 
 /// Adjusted Fisher-Pearson sample skewness (pandas `skew`). NaN with fewer than
@@ -222,13 +270,12 @@ pub fn skew(v: &[f64]) -> f64 {
         return f64::NAN;
     }
     let nf = n as f64;
-    let mean = deviation_center(xs.iter().copied());
-    let m2: f64 = xs.iter().map(|&x| (x - mean).powi(2)).sum();
-    let m3: f64 = xs.iter().map(|&x| (x - mean).powi(3)).sum();
-    if m2 == 0.0 {
-        return 0.0;
-    }
-    (nf * (nf - 1.0).sqrt() / (nf - 2.0)) * (m3 / m2.powf(1.5))
+    scale_free(&xs, 0.0, |xs| {
+        let mean = deviation_center(xs.iter().copied());
+        let m2: f64 = xs.iter().map(|&x| (x - mean).powi(2)).sum();
+        let m3: f64 = xs.iter().map(|&x| (x - mean).powi(3)).sum();
+        (m2, m3)
+    }, |m2, m3| (nf * (nf - 1.0).sqrt() / (nf - 2.0)) * (m3 / m2.powf(1.5)))
 }
 
 /// Bias-corrected excess kurtosis (pandas `kurt`, Fisher's definition). NaN with
@@ -240,16 +287,17 @@ pub fn kurt(v: &[f64]) -> f64 {
         return f64::NAN;
     }
     let nf = n as f64;
-    let mean = deviation_center(xs.iter().copied());
-    let m2: f64 = xs.iter().map(|&x| (x - mean).powi(2)).sum();
-    let m4: f64 = xs.iter().map(|&x| (x - mean).powi(4)).sum();
-    if m2 == 0.0 {
-        return 0.0;
-    }
-    let num = nf * (nf + 1.0) * (nf - 1.0) * m4;
-    let den = (nf - 2.0) * (nf - 3.0) * m2 * m2;
-    let adj = 3.0 * (nf - 1.0).powi(2) / ((nf - 2.0) * (nf - 3.0));
-    num / den - adj
+    scale_free(&xs, 0.0, |xs| {
+        let mean = deviation_center(xs.iter().copied());
+        let m2: f64 = xs.iter().map(|&x| (x - mean).powi(2)).sum();
+        let m4: f64 = xs.iter().map(|&x| (x - mean).powi(4)).sum();
+        (m2, m4)
+    }, |m2, m4| {
+        let num = nf * (nf + 1.0) * (nf - 1.0) * m4;
+        let den = (nf - 2.0) * (nf - 3.0) * m2 * m2;
+        let adj = 3.0 * (nf - 1.0).powi(2) / ((nf - 2.0) * (nf - 3.0));
+        num / den - adj
+    })
 }
 
 /// Element-wise choose: `cond[i] ? a[i] : b[i]`. Backs `where` / `mask`. Generic

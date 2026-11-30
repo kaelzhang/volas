@@ -140,6 +140,6 @@ fn asi_has_no_swing_on_a_bar_without_range() {
     same(&got[1..], &ind::asi(&open[1..], &high[1..], &low[1..], &close[1..], 3.0));
     let state = ind::asi_final_state(&open[..2], &high[..2], &low[..2], &close[..2], 3.0).unwrap();
     let mut out = Vec::new();
-    ind::asi_resume(&open, &high, &low, &close, 3.0, 2, &state, &mut out);
+    ind::asi_resume(&open, &high, &low, &close, 3.0, 2, state.as_slice().try_into().unwrap(), &mut out);
     same(&out, &got[2..]);
 }

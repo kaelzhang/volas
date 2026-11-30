@@ -80,7 +80,7 @@ fn smma_one_skips_missing_inputs_and_resumes() {
     for from in 1..x.len() {
         let state = ind::smma_final_state(&x[..from], 1).unwrap();
         let mut tail = Vec::new();
-        let end = ind::smma_resume(&x, 1, from, &state, &mut tail);
+        let end = ind::smma_resume(&x, 1, from, &state, &mut tail).unwrap();
         same(&tail, &want[from..]);
         same(&end, &[-0.]);
         let mut live = state;

@@ -277,7 +277,7 @@ pub fn dema_resume(
     data: &[f64],
     period: usize,
     from: usize,
-    state: &[f64],
+    state: &[f64; 2],
     out: &mut Vec<f64>,
 ) -> Vec<f64> {
     let n = data.len();
@@ -303,7 +303,7 @@ pub fn tema_resume(
     data: &[f64],
     period: usize,
     from: usize,
-    state: &[f64],
+    state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Vec<f64> {
     let n = data.len();
@@ -331,7 +331,7 @@ pub fn t3_resume(
     period: usize,
     vfactor: f64,
     from: usize,
-    state: &[f64],
+    state: &[f64; 6],
     out: &mut Vec<f64>,
 ) -> Vec<f64> {
     let t3 = T3::new(period, vfactor);

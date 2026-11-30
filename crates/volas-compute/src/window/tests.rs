@@ -1,16 +1,13 @@
 use super::*;
 
 /// The pre-slide evaluation: gather the present rows and compute their mean
-/// directly before reducing central powers in source row order.
+/// directly before reducing central powers in source row order. A window whose mean
+/// square deviation is outside `[2⁻²⁴⁰, 2²⁴⁰]` — its higher powers may have left the
+/// `f64` range — is evaluated the same way on its rows divided by the binade of the
+/// largest (these statistics do not depend on their window's scale).
 fn direct_moment(data: &[f64], p: usize, min: usize, kurtosis: bool) -> Vec<f64> {
-    per_window(data, p, min, |b| {
+    let moment = |b: &[f64]| {
         let n = b.len() as f64;
-        if b.len() < if kurtosis { 4 } else { 3 } {
-            return f64::NAN;
-        }
-        if is_constant(b) {
-            return if kurtosis { -3.0 } else { 0.0 };
-        }
         let m = window_mean(b);
         let m2 = b.iter().map(|x| (x - m).powi(2)).sum::<f64>() / n;
         let higher = b
@@ -18,14 +15,28 @@ fn direct_moment(data: &[f64], p: usize, min: usize, kurtosis: bool) -> Vec<f64>
             .map(|x| (x - m).powi(if kurtosis { 4 } else { 3 }))
             .sum::<f64>()
             / n;
-        if m2 <= 0.0 {
-            return f64::NAN;
-        }
-        if kurtosis {
+        let value = if m2 <= 0.0 {
+            f64::NAN
+        } else if kurtosis {
             ((n + 1.0) * higher / (m2 * m2) - 3.0 * (n - 1.0)) * (n - 1.0) / ((n - 2.0) * (n - 3.0))
         } else {
             (n * (n - 1.0)).sqrt() / (n - 2.0) * higher / m2.powf(1.5)
+        };
+        (value, m2)
+    };
+    per_window(data, p, min, |b| {
+        if b.len() < if kurtosis { 4 } else { 3 } {
+            return f64::NAN;
         }
+        if is_constant(b) {
+            return if kurtosis { -3.0 } else { 0.0 };
+        }
+        let (value, m2) = moment(b);
+        if (2f64.powi(-240)..=2f64.powi(240)).contains(&m2) {
+            return value;
+        }
+        let scale = volas_core::stats::binade(b.iter().fold(0.0f64, |m, x| m.max(x.abs())));
+        moment(&b.iter().map(|x| x / scale).collect::<Vec<_>>()).0
     })
 }
 

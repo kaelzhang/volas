@@ -423,7 +423,7 @@ fn sum_row_with<const INTERNAL: bool>(period: usize, row: usize, term: impl Fn(u
     if period == 0 || next.len() != SUM_STATE {
         return None;
     }
-    let mut slide = Slide::<1>::from_state(state)?;
+    let mut slide = Slide::<1>::from_state(state)?.counting(Order::AddReadDrop, period, row, |j| !crate::missing::is_missing(term(j)))?;
     let value = match slide.row(Order::AddReadDrop, period, row, |j| {
         let x = term(j);
         ([x], !crate::missing::is_missing(x))

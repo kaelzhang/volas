@@ -436,10 +436,10 @@ fn a_resume_continues_over_the_complete_rows() {
     resume("ad_resume", &[&d.high[..], &d.low[..], &d.close[..], &d.volume[..]], &|x|
         raw::ad_final_state(x[0], x[1], x[2], x[3]), &|x, from, st, out| ind::ad_resume(x[0],
         x[1], x[2], x[3], from, st, out).into_option(), &|x, from, st, out| raw::ad_resume(x[0], x[1],
-        x[2], x[3], from, st, out).into_option());
+        x[2], x[3], from, st.try_into().unwrap(), out).into_option());
     resume("adosc_resume", &[&d.high[..], &d.low[..], &d.close[..], &d.volume[..]], &|x|
         raw::adosc_final_state(x[0], x[1], x[2], x[3], 3, 6), &|x, from, st, out|
-        ind::adosc_resume(x[0], x[1], x[2], x[3], 3, 6, from, st, out).into_option(), &|x, from, st, out| raw::adosc_resume(x[0], x[1], x[2], x[3], 3, 6, from, st, out).into_option());
+        ind::adosc_resume(x[0], x[1], x[2], x[3], 3, 6, from, st, out).into_option(), &|x, from, st, out| raw::adosc_resume(x[0], x[1], x[2], x[3], 3, 6, from, st.try_into().unwrap(), out).into_option());
     resume("adx_resume", &[&d.high[..], &d.low[..], &d.close[..]], &|x|
         raw::adx_final_state(x[0], x[1], x[2], 5), &|x, from, st, out| ind::adx_resume(x[0],
         x[1], x[2], 5, from, st, out).into_option(), &|x, from, st, out| raw::adx_resume(x[0], x[1],
@@ -450,7 +450,7 @@ fn a_resume_continues_over_the_complete_rows() {
         x[2], 5, from, st, out).into_option());
     resume("asi_resume", &[&d.open[..], &d.high[..], &d.low[..], &d.close[..]], &|x|
         raw::asi_final_state(x[0], x[1], x[2], x[3], 300.0), &|x, from, st, out|
-        ind::asi_resume(x[0], x[1], x[2], x[3], 300.0, from, st, out).into_option(), &|x, from, st, out| raw::asi_resume(x[0], x[1], x[2], x[3], 300.0, from, st, out).into_option());
+        ind::asi_resume(x[0], x[1], x[2], x[3], 300.0, from, st, out).into_option(), &|x, from, st, out| raw::asi_resume(x[0], x[1], x[2], x[3], 300.0, from, st.try_into().unwrap(), out).into_option());
     resume("atr_resume", &[&d.high[..], &d.low[..], &d.close[..]], &|x|
         raw::atr_final_state(x[0], x[1], x[2], 5), &|x, from, st, out| ind::atr_resume(x[0],
         x[1], x[2], 5, from, st, out).into_option(), &|x, from, st, out| raw::atr_resume(x[0], x[1],
@@ -459,17 +459,17 @@ fn a_resume_continues_over_the_complete_rows() {
         ind::cmo_resume(x[0], 5, from, st, out).into_option(), &|x, from, st, out|
         raw::cmo_resume(x[0], 5, from, st, out).into_option());
     resume("dema_resume", &[&d.close[..]], &|x| raw::dema_final_state(x[0], 5), &|x, from, st, out| ind::dema_resume(x[0], 5, from, st, out).into_option(), &|x, from, st, out|
-        raw::dema_resume(x[0], 5, from, st, out).into_option());
+        raw::dema_resume(x[0], 5, from, st.try_into().unwrap(), out).into_option());
     resume("dx_resume", &[&d.high[..], &d.low[..], &d.close[..]], &|x|
         raw::dx_final_state(x[0], x[1], x[2], 5), &|x, from, st, out| ind::dx_resume(x[0], x[1],
         x[2], 5, from, st, out).into_option(), &|x, from, st, out| raw::dx_resume(x[0], x[1], x[2], 5,
         from, st, out).into_option());
     resume("efi_resume", &[&d.close[..], &d.volume[..]], &|x| raw::efi_final_state(x[0],
         x[1], 5), &|x, from, st, out| ind::efi_resume(x[0], x[1], 5, from, st, out).into_option(),
-        &|x, from, st, out| raw::efi_resume(x[0], x[1], 5, from, st, out).into_option());
+        &|x, from, st, out| raw::efi_resume(x[0], x[1], 5, from, st.try_into().unwrap(), out).into_option());
     resume("ema_resume", &[&d.close[..]], &|x| raw::ema_final_state(x[0], 5), &|x, from, st, out|
         ind::ema_resume(x[0], 5, from, st, out).into_option(), &|x, from, st, out|
-        raw::ema_resume(x[0], 5, from, st, out).into_option());
+        raw::ema_resume(x[0], 5, from, st.try_into().unwrap(), out).into_option());
     resume("ht_dcperiod_resume", &[&d.close[..]], &|x| raw::ht_core_state(x[0]), &|x, from, st, out| ind::ht_dcperiod_resume(x[0], from, st, out).into_option(), &|x, from, st, out|
         raw::ht_dcperiod_resume(x[0], from, st, out).into_option());
     resume("ht_dcphase_resume", &[&d.close[..]], &|x| raw::ht_dcphase_state(x[0]), &|x, from, st, out| ind::ht_dcphase_resume(x[0], from, st, out).into_option(), &|x, from, st, out|
@@ -495,11 +495,11 @@ fn a_resume_continues_over_the_complete_rows() {
         &|x, from, st, out| raw::keltner_band_resume(x[0], x[1], x[2], 5, 5, 2.0, true, from,
         st, out).into_option());
     resume("macd_resume", &[&d.close[..]], &|x| raw::macd_final_state(x[0], 3, 6), &|x, from, st, out| ind::macd_resume(x[0], 3, 6, from, st, out).into_option(), &|x, from, st, out|
-        raw::macd_resume(x[0], 3, 6, from, st, out).into_option());
+        raw::macd_resume(x[0], 3, 6, from, st.try_into().unwrap(), out).into_option());
     resume("macd_signal_resume", &[&d.close[..]], &|x| raw::macd_signal_final_state(x[0], 3,
         6, 4), &|x, from, st, out| ind::macd_signal_resume(x[0], 3, 6, 4, true, from,
         st, out).into_option(), &|x, from, st, out| raw::macd_signal_resume(x[0], 3, 6, 4, true, from,
-        st, out).into_option());
+        st.try_into().unwrap(), out).into_option());
     resume("mama_resume", &[&d.close[..]], &|x| raw::mama_state(x[0], 0.5, 0.05), &|x, from, st, out| ind::mama_resume(x[0], 0.5, 0.05, true, from, st, out).into_option(), &|x, from, st, out|
         raw::mama_resume(x[0], 0.5, 0.05, true, from, st, out).into_option());
     resume("mass_index_resume", &[&d.high[..], &d.low[..]], &|x|
@@ -519,9 +519,9 @@ fn a_resume_continues_over_the_complete_rows() {
         x[1], x[2], 5, from, st, out).into_option(), &|x, from, st, out| raw::natr_resume(x[0], x[1],
         x[2], 5, from, st, out).into_option());
     resume("nvi_resume", &[&d.close[..], &d.volume[..]], &|x| raw::nvi_final_state(x[0],
-        x[1]), &|x, from, st, out| ind::nvi_resume(x[0], x[1], from, st, out).into_option(), &|x, from, st, out| raw::nvi_resume(x[0], x[1], from, st, out).into_option());
+        x[1]), &|x, from, st, out| ind::nvi_resume(x[0], x[1], from, st, out).into_option(), &|x, from, st, out| raw::nvi_resume(x[0], x[1], from, st.try_into().unwrap(), out).into_option());
     resume("obv_resume", &[&d.close[..], &d.volume[..]], &|x| raw::obv_final_state(x[0],
-        x[1]), &|x, from, st, out| ind::obv_resume(x[0], x[1], from, st, out).into_option(), &|x, from, st, out| raw::obv_resume(x[0], x[1], from, st, out).into_option());
+        x[1]), &|x, from, st, out| ind::obv_resume(x[0], x[1], from, st, out).into_option(), &|x, from, st, out| raw::obv_resume(x[0], x[1], from, st.try_into().unwrap(), out).into_option());
     resume("plus_di_resume", &[&d.high[..], &d.low[..], &d.close[..]], &|x|
         raw::plus_di_final_state(x[0], x[1], x[2], 5), &|x, from, st, out|
         ind::plus_di_resume(x[0], x[1], x[2], 5, from, st, out).into_option(), &|x, from, st, out|
@@ -530,9 +530,9 @@ fn a_resume_continues_over_the_complete_rows() {
         x[1], 5), &|x, from, st, out| ind::plus_dm_resume(x[0], x[1], 5, from, st, out).into_option(),
         &|x, from, st, out| raw::plus_dm_resume(x[0], x[1], 5, from, st, out).into_option());
     resume("pvi_resume", &[&d.close[..], &d.volume[..]], &|x| raw::pvi_final_state(x[0],
-        x[1]), &|x, from, st, out| ind::pvi_resume(x[0], x[1], from, st, out).into_option(), &|x, from, st, out| raw::pvi_resume(x[0], x[1], from, st, out).into_option());
+        x[1]), &|x, from, st, out| ind::pvi_resume(x[0], x[1], from, st, out).into_option(), &|x, from, st, out| raw::pvi_resume(x[0], x[1], from, st.try_into().unwrap(), out).into_option());
     resume("pvt_resume", &[&d.close[..], &d.volume[..]], &|x| raw::pvt_final_state(x[0],
-        x[1]), &|x, from, st, out| ind::pvt_resume(x[0], x[1], from, st, out).into_option(), &|x, from, st, out| raw::pvt_resume(x[0], x[1], from, st, out).into_option());
+        x[1]), &|x, from, st, out| ind::pvt_resume(x[0], x[1], from, st, out).into_option(), &|x, from, st, out| raw::pvt_resume(x[0], x[1], from, st.try_into().unwrap(), out).into_option());
     resume("rsi_resume", &[&d.close[..]], &|x| raw::rsi_final_state(x[0], 5), &|x, from, st, out|
         ind::rsi_resume(x[0], 5, from, st, out).into_option(), &|x, from, st, out|
         raw::rsi_resume(x[0], 5, from, st, out).into_option());
@@ -546,7 +546,7 @@ fn a_resume_continues_over_the_complete_rows() {
         st, out).into_option(), &|x, from, st, out| raw::sarext_resume(x[0], x[1], 0.0, 0.02, 0.02,
         0.2, 0.02, 0.02, 0.2, from, st, out).into_option());
     resume("smma_resume", &[&d.close[..]], &|x| raw::smma_final_state(x[0], 5), &|x, from, st, out| ind::smma_resume(x[0], 5, from, st, out).into_option(), &|x, from, st, out|
-        raw::smma_resume(x[0], 5, from, st, out).into_option());
+        raw::smma_resume(x[0], 5, from, st.try_into().unwrap(), out).into_option());
     resume("stochrsi_resume", &[&d.close[..]], &|x| raw::stochrsi_final_state(x[0], 5, 3, true, 3, 0, 0), &|x, from, st, out| ind::stochrsi_resume(x[0], 5, 3, true, 3, 0, from,
         st, out).into_option(), &|x, from, st, out| raw::stochrsi_resume(x[0], 5, 3, true, 3, 0, from,
         st, out).into_option());
@@ -557,17 +557,17 @@ fn a_resume_continues_over_the_complete_rows() {
         st, out).into_option());
     resume("t3_resume", &[&d.close[..]], &|x| raw::t3_final_state(x[0], 5), &|x, from, st, out|
         ind::t3_resume(x[0], 5, 0.7, from, st, out).into_option(), &|x, from, st, out|
-        raw::t3_resume(x[0], 5, 0.7, from, st, out).into_option());
+        raw::t3_resume(x[0], 5, 0.7, from, st.try_into().unwrap(), out).into_option());
     resume("tema_resume", &[&d.close[..]], &|x| raw::tema_final_state(x[0], 5), &|x, from, st, out| ind::tema_resume(x[0], 5, from, st, out).into_option(), &|x, from, st, out|
-        raw::tema_resume(x[0], 5, from, st, out).into_option());
+        raw::tema_resume(x[0], 5, from, st.try_into().unwrap(), out).into_option());
     resume("trix_resume", &[&d.close[..]], &|x| raw::trix_final_state(x[0], 5), &|x, from, st, out| ind::trix_resume(x[0], 5, from, st, out).into_option(), &|x, from, st, out|
-        raw::trix_resume(x[0], 5, from, st, out).into_option());
+        raw::trix_resume(x[0], 5, from, st.try_into().unwrap(), out).into_option());
     resume("tsi_resume", &[&d.close[..]], &|x| raw::tsi_final_state(x[0], 6, 3), &|x, from, st, out| ind::tsi_resume(x[0], 6, 3, from, st, out).into_option(), &|x, from, st, out|
-        raw::tsi_resume(x[0], 6, 3, from, st, out).into_option());
+        raw::tsi_resume(x[0], 6, 3, from, st.try_into().unwrap(), out).into_option());
     resume("wad_resume", &[&d.high[..], &d.low[..], &d.close[..]], &|x|
         raw::wad_final_state(x[0], x[1], x[2]), &|x, from, st, out| ind::wad_resume(x[0], x[1],
         x[2], from, st, out).into_option(), &|x, from, st, out| raw::wad_resume(x[0], x[1], x[2],
-        from, st, out).into_option());
+        from, st.try_into().unwrap(), out).into_option());
 }
 
 #[test]

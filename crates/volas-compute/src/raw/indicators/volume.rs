@@ -118,7 +118,7 @@ pub fn obv_resume(
     real: &[f64],
     volume: &[f64],
     from: usize,
-    state: &[f64],
+    state: &[f64; 2],
     out: &mut Vec<f64>,
 ) -> Vec<f64> {
     let n = real.len();
@@ -145,7 +145,7 @@ pub fn ad_resume(
     close: &[f64],
     volume: &[f64],
     from: usize,
-    state: &[f64],
+    state: &[f64; 1],
     out: &mut Vec<f64>,
 ) -> Vec<f64> {
     let n = close.len();
@@ -176,7 +176,7 @@ pub fn adosc_resume(
     fast: usize,
     slow: usize,
     from: usize,
-    state: &[f64],
+    state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Vec<f64> {
     let mut a = Adosc { ad_line: state[0], fast_ema: state[1], slow_ema: state[2] };
@@ -447,12 +447,12 @@ mod tests {
 
             let st = obv_final_state(head, &vol[..from]).unwrap();
             let mut tail = Vec::new();
-            let _ = obv_resume(&close, &vol, from, &st, &mut tail);
+            let _ = obv_resume(&close, &vol, from, st.as_slice().try_into().unwrap(), &mut tail);
             assert_bits(&tail, &obv_full[from..], "obv");
 
             let st = ad_final_state(&high[..from], &low[..from], head, &vol[..from]).unwrap();
             let mut tail = Vec::new();
-            let _ = ad_resume(&high, &low, &close, &vol, from, &st, &mut tail);
+            let _ = ad_resume(&high, &low, &close, &vol, from, st.as_slice().try_into().unwrap(), &mut tail);
             assert_bits(&tail, &ad_full[from..], "ad");
         }
 
@@ -470,7 +470,7 @@ mod tests {
             )
             .unwrap();
             let mut tail = Vec::new();
-            let _ = adosc_resume(&high, &low, &close, &vol, fast, slow, from, &st, &mut tail);
+            let _ = adosc_resume(&high, &low, &close, &vol, fast, slow, from, st.as_slice().try_into().unwrap(), &mut tail);
             assert_bits(&tail, &adosc_full[from..], "adosc");
         }
     }

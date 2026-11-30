@@ -148,14 +148,13 @@ impl<const K: usize> Slide<K> {
     }
 
     /// A slide from its state (`[sum, comp, …, count, position]`); `None` for a
-    /// malformed one.
+    /// malformed one: another length, or a count or position that is not a [`count`].
     pub(crate) fn from_state(state: &[f64]) -> Option<Self> {
         if state.len() != Self::STATE {
             return None;
         }
-        let whole = |x: f64| (x.fract() == 0.0 && x >= 0.0).then_some(x as usize);
-        let bad = whole(state[K * Csum::STATE])?;
-        let pos = whole(state[K * Csum::STATE + 1])?;
+        let bad = count(state[K * Csum::STATE])?;
+        let pos = count(state[K * Csum::STATE + 1])?;
         let mut sums = [Csum::default(); K];
         for (k, s) in sums.iter_mut().enumerate() {
             *s = Csum::from_state(&state[k * Csum::STATE..(k + 1) * Csum::STATE])?;
@@ -182,6 +181,20 @@ impl<const K: usize> Slide<K> {
     /// Append the batch loop's running components in this owner's wire layout.
     pub(crate) fn append_components(out: &mut Vec<f64>, sums: [Csum; K], bad: usize, pos: usize) {
         Self { sums, bad, pos }.append_state(out);
+    }
+
+    /// This carried slide, if its count of non-finite rows agrees with the row its next
+    /// step retires — the step over row `i` of `period`-row windows in `order`, `finite`
+    /// the kernel's own test of a row. A count of none against a non-finite leaving row
+    /// contradicts the rows the state claims to have slid over: declined here, where the
+    /// state's words meet the rows, so a count never goes below zero.
+    pub(crate) fn counting(self, order: Order, period: usize, i: usize, finite: impl Fn(usize) -> bool) -> Option<Self> {
+        let leaving = match order {
+            Order::AddDrop | Order::DropAdd => i.checked_sub(period),
+            Order::AddReadDrop => (i + 1).checked_sub(period),
+        };
+        // a one-row window retires the row it has just admitted (and counted)
+        (self.bad > 0 || leaving.is_none_or(|j| j == i || finite(j))).then_some(self)
     }
 
     /// The absolute position of the next row to slide.
@@ -308,6 +321,15 @@ impl<const K: usize> Slide<K> {
             }
         }
     }
+}
+
+/// A count carried in a state word (rows seen, non-finite rows held, an absolute
+/// position): a whole number from 0 to 2⁵³, which a `usize` and an `f64` both hold
+/// exactly — so counting on from it leaves neither. `None` for any other word: a state
+/// a caller hands back names its counts in words, and they are checked, never trusted.
+#[inline]
+pub(crate) fn count(word: f64) -> Option<usize> {
+    ((0.0..=9_007_199_254_740_992.0).contains(&word) && word.fract() == 0.0).then_some(word as usize)
 }
 
 /// Whether a frame holds the rows a carried window state reads at `row` (the frame's

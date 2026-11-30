@@ -89,6 +89,14 @@ fn recursive(cmd: &Command<Bound>) -> bool {
 /// `since`, at or after the frame's first row, has none before it. A frame that dropped
 /// rows the continuation reads cannot continue it: an operand evaluated over the rows
 /// left would read as still warming up, and a recursion would skip rows it has.
+/// The words of a carried state as the array a kernel declares for it (`&[f64; N]`), or
+/// `None` for words of any other length. A kernel that reads its state by position takes
+/// it typed, so the words a caller hands back are checked against that shape here, once,
+/// where they enter: a state of another line is declined before a word of it is read.
+fn shape<const N: usize>(words: &[f64]) -> Option<&[f64; N]> {
+    words.try_into().ok()
+}
+
 fn holds_operands(df: &volas_core::DataFrame, node: &Ast, from: usize, since: usize) -> bool {
     from >= node.operand_rows() || df.origin() <= since
 }

@@ -303,7 +303,7 @@ pub fn pvt_resume(
     close: &[f64],
     volume: &[f64],
     from: usize,
-    state: &[f64],
+    state: &[f64; 2],
     out: &mut Vec<f64>,
 ) -> Vec<f64> {
     let mut acc = state[0];
@@ -344,7 +344,7 @@ fn volume_index_resume(
     close: &[f64],
     volume: &[f64],
     from: usize,
-    state: &[f64],
+    state: &[f64; 3],
     on_down: bool,
     out: &mut Vec<f64>,
 ) -> Vec<f64> {
@@ -379,7 +379,7 @@ pub fn nvi_resume(
     close: &[f64],
     volume: &[f64],
     from: usize,
-    state: &[f64],
+    state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Vec<f64> {
     volume_index_resume(close, volume, from, state, true, out)
@@ -396,7 +396,7 @@ pub fn pvi_resume(
     close: &[f64],
     volume: &[f64],
     from: usize,
-    state: &[f64],
+    state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Vec<f64> {
     volume_index_resume(close, volume, from, state, false, out)
@@ -418,7 +418,7 @@ pub fn efi_resume(
     volume: &[f64],
     n: usize,
     from: usize,
-    state: &[f64],
+    state: &[f64; 2],
     out: &mut Vec<f64>,
 ) -> Vec<f64> {
     let k = smoothing::ema_k(n);
@@ -458,7 +458,7 @@ pub fn tsi_resume(
     long: usize,
     short: usize,
     from: usize,
-    state: &[f64],
+    state: &[f64; 5],
     out: &mut Vec<f64>,
 ) -> Vec<f64> {
     let kl = smoothing::ema_k(long);
@@ -909,27 +909,27 @@ mod tests {
 
             let st = pvt_final_state(c, v).unwrap();
             let mut tail = Vec::new();
-            pvt_resume(&close, &vol, from, &st, &mut tail);
+            pvt_resume(&close, &vol, from, st.as_slice().try_into().unwrap(), &mut tail);
             assert_bits(&tail, &pvt_full[from..], "pvt");
 
             let st = nvi_final_state(c, v).unwrap();
             let mut tail = Vec::new();
-            nvi_resume(&close, &vol, from, &st, &mut tail);
+            nvi_resume(&close, &vol, from, st.as_slice().try_into().unwrap(), &mut tail);
             assert_bits(&tail, &nvi_full[from..], "nvi");
 
             let st = pvi_final_state(c, v).unwrap();
             let mut tail = Vec::new();
-            pvi_resume(&close, &vol, from, &st, &mut tail);
+            pvi_resume(&close, &vol, from, st.as_slice().try_into().unwrap(), &mut tail);
             assert_bits(&tail, &pvi_full[from..], "pvi");
 
             let st = efi_final_state(c, v, 13).unwrap();
             let mut tail = Vec::new();
-            efi_resume(&close, &vol, 13, from, &st, &mut tail);
+            efi_resume(&close, &vol, 13, from, st.as_slice().try_into().unwrap(), &mut tail);
             assert_bits(&tail, &efi_full[from..], "efi");
 
             let st = tsi_final_state(c, 25, 13).unwrap();
             let mut tail = Vec::new();
-            tsi_resume(&close, 25, 13, from, &st, &mut tail);
+            tsi_resume(&close, 25, 13, from, st.as_slice().try_into().unwrap(), &mut tail);
             assert_bits(&tail, &tsi_full[from..], "tsi");
 
             let st = mass_index_final_state(&high[..from], &low[..from], 25, 0).unwrap();

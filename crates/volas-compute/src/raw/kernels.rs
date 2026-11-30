@@ -490,8 +490,11 @@ pub(crate) fn mean_std_row(
         (dispersion::shifted_terms(x, k), !crate::missing::is_missing(x))
     }) {
         Window::Partial => (f64::NAN, f64::NAN),
-        Window::Sums(sums) => dispersion::mean_std_of_sums(&sums, k, p, denom),
-        Window::Bad => dispersion::window_mean_std_of(i + 1 - period..=i, &term, k, p, denom),
+        Window::Sums(sums) => dispersion::mean_std_of_sums(&sums, k, p, denom, |mean, c| {
+            let run = &mut crate::range::Flat::default();
+            dispersion::Doubted { term: &term, i, period, k, denom, run }.mean_std(&sums[0], mean, c)
+        }),
+        Window::Bad => dispersion::window_mean_std_of((i + 1 - period..=i).map(&term), k, p, denom),
     }
 }
 

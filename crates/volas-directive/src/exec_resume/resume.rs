@@ -9,7 +9,7 @@ use crate::types::Ast;
 use volas_compute::raw::indicators as ind;
 use volas_core::{Column, DataFrame};
 
-use super::{bound, recursive, resume_of, window_start};
+use super::{bound, recursive, resume_of, shape, window_start};
 
 /// Resume `node` from `prev_state` over rows `[from_row, end)` (`end` at most the
 /// frame's height), returning those rows as a [`Column`] and the state as of the last
@@ -112,7 +112,7 @@ fn resume_rows(
         ("obv", _) => {
             let real = ops.f64(0, "close").ok()?;
             let volume = ops.f64(1, "volume").ok()?;
-            let st = ind::obv_resume(&real, &volume, from_row, prev_state, out);
+            let st = ind::obv_resume(&real, &volume, from_row, shape(prev_state)?, out);
             Some(st)
         }
         ("ad", _) => {
@@ -120,7 +120,7 @@ fn resume_rows(
             let low = ops.f64(1, "low").ok()?;
             let close = ops.f64(2, "close").ok()?;
             let volume = ops.f64(3, "volume").ok()?;
-            let st = ind::ad_resume(&high, &low, &close, &volume, from_row, prev_state, out);
+            let st = ind::ad_resume(&high, &low, &close, &volume, from_row, shape(prev_state)?, out);
             Some(st)
         }
         ("adosc", _) => {
@@ -131,7 +131,7 @@ fn resume_rows(
             let fast = arg_usize(args, 0);
             let slow = arg_usize(args, 1);
             let st = ind::adosc_resume(
-                &high, &low, &close, &volume, fast, slow, from_row, prev_state,
+                &high, &low, &close, &volume, fast, slow, from_row, shape(prev_state)?,
                 out,
             );
             Some(st)
@@ -141,26 +141,26 @@ fn resume_rows(
         ("pvt", _) => {
             let close = ops.f64(0, "close").ok()?;
             let volume = ops.f64(1, "volume").ok()?;
-            let st = ind::pvt_resume(&close, &volume, from_row, prev_state, out);
+            let st = ind::pvt_resume(&close, &volume, from_row, shape(prev_state)?, out);
             Some(st)
         }
         ("nvi", _) => {
             let close = ops.f64(0, "close").ok()?;
             let volume = ops.f64(1, "volume").ok()?;
-            let st = ind::nvi_resume(&close, &volume, from_row, prev_state, out);
+            let st = ind::nvi_resume(&close, &volume, from_row, shape(prev_state)?, out);
             Some(st)
         }
         ("pvi", _) => {
             let close = ops.f64(0, "close").ok()?;
             let volume = ops.f64(1, "volume").ok()?;
-            let st = ind::pvi_resume(&close, &volume, from_row, prev_state, out);
+            let st = ind::pvi_resume(&close, &volume, from_row, shape(prev_state)?, out);
             Some(st)
         }
         ("efi", _) => {
             let close = ops.f64(0, "close").ok()?;
             let volume = ops.f64(1, "volume").ok()?;
             let st =
-                ind::efi_resume(&close, &volume, arg_usize(args, 0), from_row, prev_state, out);
+                ind::efi_resume(&close, &volume, arg_usize(args, 0), from_row, shape(prev_state)?, out);
             Some(st)
         }
         ("tsi", _) => {
@@ -169,7 +169,7 @@ fn resume_rows(
                 arg_usize(args, 0),
                 arg_usize(args, 1),
                 from_row,
-                prev_state,
+                shape(prev_state)?,
                 out,
             );
             Some(st)
@@ -192,7 +192,7 @@ fn resume_rows(
             let atr_state =
                 ind::atr_resume(&high, &low, &close, arg_usize(args, 1), from_row, prev_state.get(1..2)?, &mut atr)?;
             let at = out.len();
-            let ema_state = ind::ema_resume(&close, arg_usize(args, 0), from_row, prev_state.get(0..1)?, out);
+            let ema_state = ind::ema_resume(&close, arg_usize(args, 0), from_row, shape(prev_state.get(0..1)?)?, out);
             let m = arg_f64(args, 2);
             for (e, a) in out[at..].iter_mut().zip(atr) {
                 *e = ind::kcw_value(*e, a, m);
@@ -205,7 +205,7 @@ fn resume_rows(
                 &ops.f64(0, "close").ok()?,
                 arg_usize(args, 0),
                 from_row,
-                prev_state,
+                shape(prev_state)?,
                 out,
             );
             Some(st)
@@ -233,7 +233,7 @@ fn resume_rows(
             let high = ops.f64(0, "high").ok()?;
             let low = ops.f64(1, "low").ok()?;
             let close = ops.f64(2, "close").ok()?;
-            let st = ind::wad_resume(&high, &low, &close, from_row, prev_state, out);
+            let st = ind::wad_resume(&high, &low, &close, from_row, shape(prev_state)?, out);
             Some(st)
         }
         ("asi", _) => {
@@ -248,7 +248,7 @@ fn resume_rows(
                 &close,
                 arg_f64(args, 0),
                 from_row,
-                prev_state,
+                shape(prev_state)?,
                 out,
             );
             Some(st)
@@ -312,7 +312,7 @@ fn resume_rows(
                 &close().ok()?,
                 arg_usize(args, 0),
                 from_row,
-                prev_state,
+                shape(prev_state)?,
                 out,
             );
             Some(st)
@@ -322,7 +322,7 @@ fn resume_rows(
                 &close().ok()?,
                 arg_usize(args, 0),
                 from_row,
-                prev_state,
+                shape(prev_state)?,
                 out,
             );
             Some(st)
@@ -332,7 +332,7 @@ fn resume_rows(
                 &close().ok()?,
                 arg_usize(args, 0),
                 from_row,
-                prev_state,
+                shape(prev_state)?,
                 out,
             );
             Some(st)
@@ -342,7 +342,7 @@ fn resume_rows(
                 &close().ok()?,
                 arg_usize(args, 0),
                 from_row,
-                prev_state,
+                shape(prev_state)?,
                 out,
             );
             Some(st)
@@ -353,7 +353,7 @@ fn resume_rows(
                 arg_usize(args, 0),
                 arg_f64(args, 1),
                 from_row,
-                prev_state,
+                shape(prev_state)?,
                 out,
             );
             Some(st)
@@ -363,7 +363,7 @@ fn resume_rows(
                 &close().ok()?,
                 arg_usize(args, 0),
                 from_row,
-                prev_state,
+                shape(prev_state)?,
                 out,
             );
             Some(st)
@@ -385,7 +385,7 @@ fn resume_rows(
                 arg_usize(args, 0),
                 arg_usize(args, 1),
                 from_row,
-                prev_state,
+                shape(prev_state)?,
                 out,
             );
             Some(st)
@@ -398,13 +398,13 @@ fn resume_rows(
                 arg_usize(args, 2),
                 line == "histogram",
                 from_row,
-                prev_state,
+                shape(prev_state)?,
                 out,
             );
             Some(st)
         }
         ("macdfix", None) => {
-            let st = ind::macd_resume(&close().ok()?, 12, 26, from_row, prev_state, out);
+            let st = ind::macd_resume(&close().ok()?, 12, 26, from_row, shape(prev_state)?, out);
             Some(st)
         }
         ("macdfix", Some(line @ ("signal" | "histogram"))) => {
@@ -415,7 +415,7 @@ fn resume_rows(
                 arg_usize(args, 0),
                 line == "histogram",
                 from_row,
-                prev_state,
+                shape(prev_state)?,
                 out,
             );
             Some(st)

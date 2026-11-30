@@ -164,7 +164,7 @@ fn sma_row_with<const INTERNAL: bool>(slide: &mut Slide<1>, period: usize, i: us
         ([x], !crate::missing::is_missing(x))
     }) {
         Window::Partial => f64::NAN,
-        Window::Sums([sum]) => sum.mean(period as f64),
+        Window::Sums([sum]) => crate::range::mean(&sum, period as f64, || (i + 1 - period..=i).map(|j| (1.0, term(j)))),
         Window::Bad if INTERNAL => crate::guard::own_sums(i + 1 - period..=i, |j| [term(j)])[0] / period as f64,
         Window::Bad => f64::NAN,
     }
@@ -195,7 +195,7 @@ fn sma_step_with<const INTERNAL: bool>(period: usize, row: usize, term: impl Fn(
     if period == 0 || next.len() != SMA_STATE {
         return None;
     }
-    let mut slide = Slide::<1>::from_state(state)?;
+    let mut slide = Slide::<1>::from_state(state)?.counting(Order::AddDrop, period, row, |j| !crate::missing::is_missing(term(j)))?;
     let value = if INTERNAL { sma_row_with::<true>(&mut slide, period, row, term) } else { super::sma_row(&mut slide, period, row, term) };
     slide.write_state(next);
     Some(value)

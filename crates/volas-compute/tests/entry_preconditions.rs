@@ -103,3 +103,133 @@ fn a_hilbert_resume_declines_a_state_outside_the_cycle_range() {
         assert!(ind::ht_dcphase_resume(&price, 150, &undefined, &mut Vec::new()).is_some(), "word {word}");
     }
 }
+
+/// A resume that reads its state by position takes it as words a caller hands back: at
+/// the published entries ([`volas_compute::indicators`]) words of any other length are
+/// declined with the output untouched, and words of the kernel's own length resume.
+#[test]
+fn a_resume_declines_a_state_of_another_length() {
+    use volas_compute::indicators as pubd;
+    type Resume<'a> = Box<dyn Fn(&[f64], &mut Vec<f64>) -> Option<Vec<f64>> + 'a>;
+    let [h, l, c, v] = bars(60);
+    let (h, l, c, v) = (&h[..], &l[..], &c[..], &v[..]);
+    let from = 40;
+    let entries: Vec<(&str, usize, Resume)> = vec![
+        ("ad", 1, Box::new(|s, o| pubd::ad_resume(h, l, c, v, from, s, o))),
+        ("adosc", 3, Box::new(|s, o| pubd::adosc_resume(h, l, c, v, 3, 10, from, s, o))),
+        ("asi", 3, Box::new(|s, o| pubd::asi_resume(c, h, l, c, 3.0, from, s, o))),
+        ("dema", 2, Box::new(|s, o| pubd::dema_resume(c, 5, from, s, o))),
+        ("efi", 2, Box::new(|s, o| pubd::efi_resume(c, v, 5, from, s, o))),
+        ("ema", 1, Box::new(|s, o| pubd::ema_resume(c, 5, from, s, o))),
+        ("macd", 2, Box::new(|s, o| pubd::macd_resume(c, 3, 6, from, s, o))),
+        ("macd_signal", 3, Box::new(|s, o| pubd::macd_signal_resume(c, 3, 6, 4, true, from, s, o))),
+        ("nvi", 3, Box::new(|s, o| pubd::nvi_resume(c, v, from, s, o))),
+        ("obv", 2, Box::new(|s, o| pubd::obv_resume(c, v, from, s, o))),
+        ("pvi", 3, Box::new(|s, o| pubd::pvi_resume(c, v, from, s, o))),
+        ("pvt", 2, Box::new(|s, o| pubd::pvt_resume(c, v, from, s, o))),
+        ("smma", 1, Box::new(|s, o| pubd::smma_resume(c, 5, from, s, o))),
+        ("t3", 6, Box::new(|s, o| pubd::t3_resume(c, 5, 0.7, from, s, o))),
+        ("tema", 3, Box::new(|s, o| pubd::tema_resume(c, 5, from, s, o))),
+        ("trix", 3, Box::new(|s, o| pubd::trix_resume(c, 5, from, s, o))),
+        ("tsi", 5, Box::new(|s, o| pubd::tsi_resume(c, 6, 3, from, s, o))),
+        ("wad", 2, Box::new(|s, o| pubd::wad_resume(h, l, c, from, s, o))),
+        ("plus_dm", 1, Box::new(|s, o| pubd::plus_dm_resume(h, l, 5, from, s, o))),
+        ("minus_dm", 1, Box::new(|s, o| pubd::minus_dm_resume(h, l, 5, from, s, o))),
+        ("plus_di", 2, Box::new(|s, o| pubd::plus_di_resume(h, l, c, 5, from, s, o))),
+        ("minus_di", 2, Box::new(|s, o| pubd::minus_di_resume(h, l, c, 5, from, s, o))),
+        ("dx", 4, Box::new(|s, o| pubd::dx_resume(h, l, c, 5, from, s, o))),
+        ("adx", 4, Box::new(|s, o| pubd::adx_resume(h, l, c, 5, from, s, o))),
+        ("adxr", 8, Box::new(|s, o| pubd::adxr_resume(h, l, c, 5, from, s, o))),
+        ("sar", 6, Box::new(|s, o| pubd::sar_resume(h, l, 0.02, 0.2, from, s, o))),
+        ("sarext", 7, Box::new(|s, o| pubd::sarext_resume(h, l, 0.0, 0.02, 0.02, 0.2, 0.02, 0.02, 0.2, from, s, o))),
+        ("supertrend", 5, Box::new(|s, o| pubd::supertrend_resume(h, l, c, 5, 3.0, false, from, s, o))),
+    ];
+    // a state of the kernel's own length is still declined where a resume has no prior bar
+    let mut out = Vec::new();
+    assert!(pubd::plus_dm_resume(h, l, 5, 0, &[1.0], &mut out).is_none() && out.is_empty());
+    assert!(pubd::minus_dm_resume(h, l, 5, 0, &[1.0], &mut out).is_none() && out.is_empty());
+    for (name, own, resume) in &entries {
+        for len in 0..=10 {
+            let mut out = vec![7.0];
+            let next = resume(&vec![1.0; len], &mut out);
+            if len == *own {
+                assert_eq!((next.map(|s| s.len()), out.len()), (Some(*own), 1 + 60 - from), "{name}: its own {own} words");
+            } else {
+                assert_eq!((next, &out[..]), (None, &[7.0][..]), "{name}: {len} words");
+            }
+        }
+    }
+    // the raw kernels of the always-resuming lines take their state as the array it is
+    let mut out = Vec::new();
+    assert_eq!(ind::ema_resume(c, 5, from, &[c[from - 1]], &mut out).len(), 1);
+    assert_eq!(ind::t3_resume(c, 5, 0.7, from, &[1.0; 6], &mut out).len(), 6);
+}
+
+/// A carried count is a whole number of rows; a state naming any other is declined at
+/// the step that receives it, before a counter is advanced from it.
+#[test]
+fn a_step_declines_a_count_that_is_not_one() {
+    let [h, l, c, v] = bars(40);
+    let row = 20;
+    let hostile = [-1.0, 0.5, f64::NAN, f64::INFINITY, 1.8446744073709552e19, 9007199254740994.0];
+    let own = ind::var_state(&c[..row], 5, 0).unwrap();
+    let mut next = own.clone();
+    assert!(ind::var_step(&c, 5, None, row, &own, &mut next).is_some());
+    for bad in hostile {
+        for word in [4, 5] {
+            let mut state = own.clone();
+            state[word] = bad;
+            assert!(ind::var_step(&c, 5, None, row, &state, &mut next).is_none(), "var: word {word} = {bad}");
+        }
+        let mut state = ind::linreg_state(&c[..row], 5, 0).unwrap();
+        for word in [4, 5, 6] {
+            let kept = std::mem::replace(&mut state[word], bad);
+            let mut next = state.clone();
+            assert!(ind::linreg_step(&c, 5, ind::LinregLine::Slope, row, &state, &mut next).is_none(), "linreg: word {word} = {bad}");
+            state[word] = kept;
+        }
+        let mut state = ind::cog_state(&c[..row], 5, 0).unwrap();
+        for word in [4, 5] {
+            let kept = std::mem::replace(&mut state[word], bad);
+            let mut next = state.clone();
+            assert!(ind::cog_step(&c, 5, row, &state, &mut next).is_none(), "cog: word {word} = {bad}");
+            state[word] = kept;
+        }
+        for matype in [0, 2] {
+            let mut state = ind::ma_state(&c[..row], 5, matype, 0).unwrap();
+            let last = state.len() - 1;
+            for word in [last - 1, last] {
+                let kept = std::mem::replace(&mut state[word], bad);
+                let mut next = state.clone();
+                assert!(ind::ma_step(&c, 5, matype, row, &state, &mut next).is_none(), "ma {matype}: word {word} = {bad}");
+                state[word] = kept;
+            }
+        }
+    }
+    // a state counting no missing row against one that leaves its window is not that
+    // window's state: declined, never counted below zero. `gap` loses the row a kernel
+    // that drops before it reads retires at `row`; `late` the row one that reads first does.
+    let (mut gap, mut late) = (c.clone(), c.clone());
+    gap[row - 5] = f64::NAN;
+    late[row - 4] = f64::NAN;
+    let clean = |state: Option<Vec<f64>>| state.unwrap();
+    let (mut n2, mut n5, mut n7) = (vec![0.0; 6], vec![0.0; 12], vec![0.0; 7]);
+    assert!(ind::var_step(&late, 5, None, row, &clean(ind::var_state(&c[..row], 5, 0)), &mut n2).is_none());
+    assert!(ind::var_step(&late, 5, None, row, &clean(ind::var_state(&late[..row], 5, 0)), &mut n2).is_some());
+    assert!(ind::correl_step(&gap, &h, 5, row, &clean(ind::correl_state(&c[..row], &h[..row], 5, 0)), &mut n5).is_none());
+    assert!(ind::correl_step(&gap, &h, 5, row, &clean(ind::correl_state(&gap[..row], &h[..row], 5, 0)), &mut n5).is_some());
+    assert!(ind::linreg_step(&gap, 5, ind::LinregLine::Slope, row, &clean(ind::linreg_state(&c[..row], 5, 0)), &mut n7).is_none());
+    assert!(ind::cog_step(&gap, 5, row, &clean(ind::cog_state(&c[..row], 5, 0)), &mut n7).is_none());
+    assert!(ind::cog_step(&gap, 5, row, &clean(ind::cog_state(&gap[..row], 5, 0)), &mut n7).is_some());
+    for matype in [0, 2] {
+        let state = clean(ind::ma_state(&c[..row], 5, matype, 0));
+        let mut next = state.clone();
+        assert!(ind::ma_step(&gap, 5, matype, row, &state, &mut next).is_none(), "ma {matype}");
+    }
+    let state = clean(ind::boll_band_state(&c[..row], 5, 0));
+    assert!(ind::boll_band_step(&gap, 5, 2.0, ind::BollLine::Upper, row, &state, &mut n2).is_none());
+    let state = clean(ind::cci_state(&h[..row], &l[..row], &c[..row], 5, 0));
+    let mut next = state.clone();
+    assert!(ind::cci_step(&h, &l, &late, 5, row, &state, &mut next).is_none());
+    let _ = v;
+}

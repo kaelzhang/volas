@@ -93,6 +93,21 @@ impl MaStage {
         }
     }
 
+    /// One complete row of a recursive stage whose inputs its owner holds: `own` is the
+    /// stage's state without its [`carried_inputs`](Self::carried_inputs), `tail` those
+    /// inputs as of this row (the row's own value last), and `next` receives the own
+    /// words as of the row. What [`step`](Self::step) computes, without moving the
+    /// inputs through the stage's state. `None` for a finite stage or words of another
+    /// length.
+    pub fn step_over(&self, own: &[f64], tail: &[f64], next: &mut [f64]) -> Option<f64> {
+        let MaKind::Recursive(kind) = self.kind else { return None };
+        let len = kind.kernel_len() + 1;
+        if own.len() != len || next.len() != len || tail.len() != self.carried_inputs() {
+            return None;
+        }
+        kind.advance(self.period, own, tail, next)
+    }
+
     /// Its state before its first row, at absolute position `origin`.
     pub fn initial(&self, origin: usize) -> Vec<f64> {
         match self.kind {
@@ -167,15 +182,25 @@ impl RecursiveKind {
     fn step(self, p: usize, x: f64, state: &[f64], next: &mut [f64]) -> Option<f64> {
         next.copy_from_slice(state);
         if crate::missing::is_missing(x) { return Some(f64::NAN); }
-        let seed = self.seed_len(p);
-        let seen = state[0] as usize;
-        let k = self.kernel_len();
+        let (seed, k) = (self.seed_len(p), self.kernel_len());
         let (head, tail) = next.split_at_mut(1 + k);
         tail.copy_within(1.., 0);
         tail[seed] = x;
-        head[0] = (seen + 1).min(seed) as f64;
+        self.advance(p, &state[..1 + k], tail, head)
+    }
+
+    /// One complete row from the stage's own words `own` (`[complete count, kernel…]`)
+    /// into `next`, reading the series' last `seed + 1` complete values `tail`, this
+    /// row's last. The tail is only read: an owner of several stages over one series
+    /// holds it once and advances each stage in the time of its kernel, not of its seed.
+    fn advance(self, p: usize, own: &[f64], tail: &[f64], next: &mut [f64]) -> Option<f64> {
+        next.copy_from_slice(own);
+        let seed = self.seed_len(p);
+        let seen = crate::guard::count(own[0])?;
+        let k = self.kernel_len();
+        next[0] = (seen + 1).min(seed) as f64;
         if seen + 1 < seed { return Some(f64::NAN); }
-        let kernel = &mut head[1..];
+        let kernel = &mut next[1..];
         if seen < seed {
             let data = &tail[1..];
             let captured = match self {
@@ -189,7 +214,7 @@ impl RecursiveKind {
             kernel.copy_from_slice(&captured);
             return self.compute(data, p, 0).last().copied();
         }
-        let prev = &state[1..1 + k];
+        let prev = &own[1..1 + k];
         match self {
             Self::Ema => super::ema_resume_one(tail, p, seed, prev, kernel),
             Self::Dema => super::dema_resume_one(tail, p, seed, prev, kernel),
@@ -244,12 +269,14 @@ impl RecursiveKind {
                 state.extend_from_slice(&input[count.saturating_sub(seed + 1)..count]);
                 state
             } else {
+                // Not seeded yet. `step` leaves, after `count` complete rows short of the
+                // seed, their count, a zero kernel and those rows at the end of the
+                // zeroed tail: formed here directly, in the state's own length — not by
+                // stepping `count` times through a state of that length.
                 let mut state = vec![0.0; self.state_len(p)];
-                let mut next = state.clone();
-                for &x in &input[..count] {
-                    self.step(p, x, &state, &mut next)?;
-                    std::mem::swap(&mut state, &mut next);
-                }
+                state[0] = count as f64;
+                let at = state.len() - count;
+                state[at..].copy_from_slice(&input[..count]);
                 state
             };
             states.record(end - 1, data.len(), |out| out.extend_from_slice(&state));
@@ -300,6 +327,36 @@ mod nonfinite_tests {
 mod leading_missing_tests {
     use super::*;
     use crate::pass::States;
+
+    /// A recursive stage advanced over inputs its owner holds reads the bits its own
+    /// step does, from its own words alone; a finite stage, or words of another length,
+    /// are declined.
+    #[test]
+    fn a_stage_advanced_over_shared_inputs_is_its_own_step() {
+        let data: Vec<f64> = (0..90).map(|i| 50.0 + 7.0 * (i as f64 * 0.61).sin() + (i % 5) as f64).collect();
+        for matype in [1, 3, 4, 6, 7, 8] {
+            let stage = MaStage::new(4, matype).unwrap();
+            let held = stage.carried_inputs();
+            let own = stage.state_len() - held;
+            let mut state = stage.initial(0);
+            let mut next = state.clone();
+            let (mut words, mut after) = (vec![0.0; own], vec![0.0; own]);
+            let mut inputs = vec![0.0; held];
+            for (row, &x) in data.iter().enumerate() {
+                let want = stage.step(row, |i| data[i], &state, &mut next).unwrap();
+                std::mem::swap(&mut state, &mut next);
+                inputs.rotate_left(1);
+                inputs[held - 1] = x;
+                let got = stage.step_over(&words, &inputs, &mut after).unwrap();
+                std::mem::swap(&mut words, &mut after);
+                assert!(got.to_bits() == want.to_bits() || got.is_nan() && want.is_nan(), "matype {matype} row {row}: {got} != {want}");
+                assert_eq!(words, state[..own], "matype {matype} row {row}");
+            }
+            assert!(stage.step_over(&words[1..], &inputs, &mut after).is_none());
+            assert!(stage.step_over(&words, &inputs[1..], &mut after).is_none());
+        }
+        assert!(MaStage::new(4, 0).unwrap().step_over(&[], &[], &mut []).is_none());
+    }
 
     /// A stage over a series that starts with missing rows publishes the same values by
     /// every path: the value-only pass, the pass that captures its states, and the step.

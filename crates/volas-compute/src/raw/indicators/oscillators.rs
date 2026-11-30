@@ -569,7 +569,12 @@ pub fn cog_step(close: &[f64], period: usize, row: usize, state: &[f64], next: &
         return None;
     }
     let mut st = <[f64; COG_STATE]>::try_from(state).ok()?;
-    if !crate::guard::holds_window(row, st[5] as usize, period) {
+    let (bad, seen) = (crate::guard::count(st[4])?, crate::guard::count(st[5])?);
+    if !crate::guard::holds_window(row, seen, period) {
+        return None;
+    }
+    // a state counting no non-finite row against one leaving is not this window's
+    if bad == 0 && seen >= period && crate::missing::is_missing(close[row - period]) {
         return None;
     }
     let value = cog_row(close, period, row, &mut st);

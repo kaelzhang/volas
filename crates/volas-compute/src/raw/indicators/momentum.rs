@@ -420,7 +420,7 @@ fn cci_row(slide: &mut Slide<1>, period: usize, i: usize, tp: impl Fn(usize) -> 
     let p = period as f64;
     match slide.row(Order::AddReadDrop, period, i, |j| all_finite([tp(j)])) {
         Window::Partial => f64::NAN,
-        Window::Sums([sum]) => cci_value(&tp, period, i, sum.mean(p)),
+        Window::Sums([sum]) => cci_value(&tp, period, i, crate::range::mean(&sum, p, || (i + 1 - period..=i).map(|j| (1.0, tp(j))))),
         Window::Bad => cci_value(&tp, period, i, own_sums(i + 1 - period..=i, |j| [tp(j)])[0] / p),
     }
 }
@@ -453,7 +453,7 @@ pub fn trix_resume(
     close: &[f64],
     period: usize,
     from: usize,
-    state: &[f64],
+    state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Vec<f64> {
     let n = close.len();
@@ -811,11 +811,15 @@ pub fn ultosc_step(
     if periods.contains(&0) || row >= close.len() || state.len() != 3 * S || next.len() != 3 * S {
         return None;
     }
+    let term = |j: usize| ultosc_term(high, low, close, j + 1);
     let mut slides = [Slide::<2>::at(0); 3];
     for (k, slide) in slides.iter_mut().enumerate() {
         *slide = Slide::from_state(&state[k * S..(k + 1) * S])?;
+        if let Some(j) = row.checked_sub(1) {
+            *slide = slide.counting(Order::AddReadDrop, periods[k], j, |i| all_finite(term(i)).1)?;
+        }
     }
-    let value = ultosc_row(|j| ultosc_term(high, low, close, j + 1), periods, p1.max(p2).max(p3), row, &mut slides);
+    let value = ultosc_row(term, periods, p1.max(p2).max(p3), row, &mut slides);
     for (k, slide) in slides.iter().enumerate() {
         slide.write_state(&mut next[k * S..(k + 1) * S]);
     }
@@ -836,7 +840,7 @@ pub fn imi_step(open: &[f64], close: &[f64], period: usize, row: usize, state: &
         return None;
     }
     let term = |i: usize| imi_term(open[i], close[i]);
-    let mut slide = Slide::<2>::from_state(state)?;
+    let mut slide = Slide::<2>::from_state(state)?.counting(Order::AddReadDrop, period, row, |j| all_finite(imi_updown(open[j], close[j])).1)?;
     let value = match slide.row(Order::AddReadDrop, period, row, |j| {
         // A missing price makes the selected difference non-finite. The slide
         // rejects it; only the cold re-sum needs original-price admission.
@@ -960,7 +964,7 @@ pub fn cci_step(
         return None;
     }
     let tp = |j: usize| typical(high, low, close, j);
-    let mut slide = Slide::<1>::from_state(state)?;
+    let mut slide = Slide::<1>::from_state(state)?.counting(Order::AddReadDrop, period, row, |j| !crate::missing::is_missing(tp(j)))?;
     let value = cci_row(&mut slide, period, row, tp);
     slide.write_state(next);
     Some(value)

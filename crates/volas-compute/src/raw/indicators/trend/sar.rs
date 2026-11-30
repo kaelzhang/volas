@@ -72,7 +72,7 @@ pub fn sar_resume(
     }
     let n = high.len();
     let af_init = acceleration.min(maximum);
-    let mut st = [state[0], state[1], state[2], state[3], state[4], state[5]];
+    let mut st = <[f64; 6]>::try_from(state).ok()?;
     out.reserve(n.saturating_sub(from));
     for today in from..n {
         out.push(sar_step(&mut st, high[today], low[today], af_init, maximum));
@@ -257,7 +257,7 @@ pub fn sarext_resume(
         offset_on_reverse, accel_init_long, accel_long, accel_max_long, accel_init_short,
         accel_short, accel_max_short,
     );
-    let mut st = [state[0], state[1], state[2], state[3], state[4], state[5], state[6]];
+    let mut st = <[f64; 7]>::try_from(state).ok()?;
     out.reserve(n.saturating_sub(from));
     for today in from..n {
         out.push(sarext_step(&mut st, high[today], low[today], &p));

@@ -253,8 +253,8 @@ pub fn mfi_step(
         return Some(f64::NAN);
     }
     let flow = |j: usize| mfi_flow(high, low, close, volume, j);
-    let mut slide = Slide::<2>::from_state(state)?;
     let j = row - 1;
+    let mut slide = Slide::<2>::from_state(state)?.counting(Order::DropAdd, period, j, |k| all_finite(flow(k)).1)?;
     let out = match slide.row(Order::DropAdd, period, j, |k| all_finite(flow(k))) {
         Window::Partial => f64::NAN,
         Window::Sums(s) => mfi_value(s.map(|c| c.value())),

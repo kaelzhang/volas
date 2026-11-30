@@ -281,7 +281,7 @@ pub fn wad_resume(
     low: &[f64],
     close: &[f64],
     from: usize,
-    state: &[f64],
+    state: &[f64; 2],
     out: &mut Vec<f64>,
 ) -> Vec<f64> {
     let mut acc = state[0];
@@ -360,7 +360,7 @@ pub fn asi_resume(
     close: &[f64],
     t: f64,
     from: usize,
-    state: &[f64],
+    state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Vec<f64> {
     let (mut acc, mut pc, mut po) = (state[0], state[1], state[2]);
@@ -512,7 +512,7 @@ pub fn keltner_band_resume(
     let at = out.len();
     // the EMA's state, then the ATR's: a state that is not the pair is declined
     let [ema, atr_state] = state else { return None };
-    let e_state = super::ema_resume(close, ema_period, from, std::slice::from_ref(ema), out);
+    let e_state = super::ema_resume(close, ema_period, from, std::array::from_ref(ema), out);
     let mut atr = Vec::new();
     let Some(a_state) = super::atr_resume(high, low, close, atr_period, from, std::slice::from_ref(atr_state), &mut atr) else {
         out.truncate(at);
@@ -783,9 +783,9 @@ pub fn supertrend_resume(
     state: &[f64],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    let (mut trend, mut fu, mut fl, mut pc) = (state[0], state[1], state[2], state[3]);
+    let &[mut trend, mut fu, mut fl, mut pc, atr] = state else { return None };
     let at = out.len();
-    let atr_new = super::atr_resume(high, low, close, period, from, &state[4..5], out)?;
+    let atr_new = super::atr_resume(high, low, close, period, from, &[atr], out)?;
     let hl2 = |i: usize| (high[i] + low[i]) / 2.0;
     for (v, i) in out[at..].iter_mut().zip(from..close.len()) {
         let step = supertrend_step(hl2(i), *v, close[i], mult, trend, fu, fl, pc);
@@ -911,14 +911,14 @@ mod tests {
         for &from in &[1usize, 2, 40, 80, 159] {
             let st = wad_final_state(&high[..from], &low[..from], &close[..from]).unwrap();
             let mut tail = Vec::new();
-            wad_resume(&high, &low, &close, from, &st, &mut tail);
+            wad_resume(&high, &low, &close, from, st.as_slice().try_into().unwrap(), &mut tail);
             assert_bits(&tail, &wad_full[from..], "wad");
 
             let st =
                 asi_final_state(&open[..from], &high[..from], &low[..from], &close[..from], 3.0)
                     .unwrap();
             let mut tail = Vec::new();
-            asi_resume(&open, &high, &low, &close, 3.0, from, &st, &mut tail);
+            asi_resume(&open, &high, &low, &close, 3.0, from, st.as_slice().try_into().unwrap(), &mut tail);
             assert_bits(
                 &tail,
                 &asi_full[from..],

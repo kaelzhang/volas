@@ -113,9 +113,6 @@ impl Mavp {
         if held > 0 {
             if is_missing(x) { keep.copy_from_slice(kept); } else { keep[..held - 1].copy_from_slice(&kept[1..]); keep[held - 1] = x; }
         }
-        // one recursive stage's whole state at a time: its own words, then its inputs
-        let widest = MaStage::new(self.hi, self.matype)?.state_len();
-        let mut whole = vec![0.0; 2 * widest];
         let (mut at, mut value) = (0, f64::NAN);
         for stage in self.stages() {
             let Stage { period, start, stage, own: len } = stage?;
@@ -130,15 +127,14 @@ impl Mavp {
             let tail = stage.carried_inputs();
             let v = if tail == 0 {
                 // a row a state names that the frame does not hold reads as missing
-                stage.step(off, |j| (row + j).checked_sub(off).and_then(|i| real.get(i)).copied().unwrap_or(f64::NAN), s, n)?
+                stage.step(off, |j| row.checked_add(j).and_then(|r| r.checked_sub(off)).and_then(|i| real.get(i)).copied().unwrap_or(f64::NAN), s, n)?
+            } else if is_missing(x) {
+                // a missing row is no row of a recursive stage
+                n.copy_from_slice(s);
+                f64::NAN
             } else {
-                let (before, after) = whole.split_at_mut(widest);
-                let (before, after) = (&mut before[..len + tail], &mut after[..len + tail]);
-                before[..len].copy_from_slice(s);
-                before[len..].copy_from_slice(&kept[held - tail..]);
-                let v = stage.step(off, |_| x, before, after)?;
-                n.copy_from_slice(&after[..len]);
-                v
+                // its own words advance over the inputs the state holds once
+                stage.step_over(s, &keep[held - tail..], n)?
             };
             if Some(period) == want { value = v; }
         }
