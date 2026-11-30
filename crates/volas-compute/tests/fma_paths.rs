@@ -4,7 +4,7 @@
 //! inside `volas_core::isa::baseline`; where the baseline instruction set has FMA there
 //! is one build and the two runs coincide.
 
-use volas_compute::window;
+use volas_compute::{raw::indicators as ind, window};
 use volas_core::isa;
 
 /// Series whose exact sums, products and remainders exercise every `mul_add`: a level
@@ -87,4 +87,37 @@ fn pairwise_windows_compute_the_same_bits_on_the_baseline_and_the_fma_build() {
         }
     }
     assert_eq!(compared, 6 * 4 * 2);
+}
+
+#[test]
+fn triangular_average_state_and_stochastic_steps_use_the_same_rounding() {
+    let data = series().remove(0);
+    let row = data.len() - 1;
+    let high: Vec<_> = data.iter().map(|&x| x + 0.02).collect();
+    let low: Vec<_> = data.iter().map(|&x| x - 0.02).collect();
+    let evaluate = || {
+        let mut values = Vec::new();
+        for period in [3, 4, 10] {
+            let state = ind::ma_state(&data[..row], period, 5, 0).unwrap();
+            let mut next = vec![0.0; state.len()];
+            values.push(ind::ma_step(&data, period, 5, row, &state, &mut next).unwrap());
+            values.extend(next);
+            values.extend(&state);
+
+            let state = ind::trima_state(&data[..row], period, 0).unwrap();
+            let mut next = vec![0.0; state.len()];
+            values.push(ind::trima_step(&data, period, row, &state, &mut next).unwrap());
+            values.extend(next);
+            values.extend(&state);
+        }
+        let stages = [(3, 5), (4, 5)];
+        let state = ind::stoch_state(&high[..row], &low[..row], &data[..row], 5, &stages, 0).unwrap();
+        let mut next = vec![0.0; state.len()];
+        values.push(ind::stoch_step(&high, &low, &data, 5, &stages, row, &state, &mut next).unwrap());
+        values.extend(&next);
+        values.push(ind::stoch_step_complete(&high, &low, &data, 5, &stages, row, &state, &mut next).unwrap());
+        values.extend(next);
+        bits(&values)
+    };
+    assert_eq!(evaluate(), isa::baseline(evaluate));
 }

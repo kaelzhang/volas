@@ -569,6 +569,7 @@ pub(crate) fn trima_initial(_period: usize, origin: usize) -> Vec<f64> {
     Slide::<1>::initial(origin).repeat(3)
 }
 
+volas_core::fma_dispatch! {
 /// One row of [`trima`] over the series `term` at `row` — `sma(sma(term, a), b)`, which
 /// the fused pass is bit-identical to — from `state` into `next`.
 ///
@@ -615,6 +616,7 @@ pub(crate) fn trima_row(
     };
     slide.write_state(n_out);
     Some(value)
+}
 }
 
 /// The inner mean of the window ending at row `j` read from a slide over it: missing for a
