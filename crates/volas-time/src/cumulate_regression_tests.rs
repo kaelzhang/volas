@@ -7,7 +7,7 @@ const MINUTE: i64 = 60_000_000_000;
 fn frame(stamps: &[i64], columns: Vec<Column>) -> DataFrame {
     DataFrame::new(
         (0..columns.len()).map(|i| format!("v{i}")).collect(), columns,
-        Some(Index::new(None, volas_core::IndexKind::Datetime(stamps.to_vec(), Tz::Utc)).unwrap().with_name(Some("time".into()))),
+        Some(Index::new(None, volas_core::IndexKind::Datetime(stamps.to_vec().into(), Tz::Utc)).unwrap().with_name(Some("time".into()))),
     ).unwrap()
 }
 

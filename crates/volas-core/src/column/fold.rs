@@ -202,8 +202,8 @@ impl Column {
     /// forming-bar update of the live time-frame fold: a missing cell stays missing,
     /// a missing source makes it missing, and otherwise `Keep` (period `first`)
     /// leaves the cell, `Replace` (period `last`) takes the value, and `Max` / `Min`
-    /// / `Sum` combine. Writes through `Buffer::make_mut`, so it is O(1) on a
-    /// uniquely-owned buffer. One dtype dispatch per call; another source dtype or
+    /// / `Sum` combine. Writes through `Buffer::put`, so it is O(1) unless
+    /// another view can read the cell. One dtype dispatch per call; another source dtype or
     /// an unsupported `op` takes the cold path. A `Str` cell folds in place only as
     /// the last row.
     pub(crate) fn combine_at(
@@ -215,7 +215,7 @@ impl Column {
     ) -> Result<()> {
         let r = src_row;
         match (&mut *self, src) {
-            // `make_mut` forgets the column's NaN fact; a resume then checks its few
+            // `put` forgets the column's NaN fact; a resume then checks its few
             // rows directly (tracking it here would grow this per-bar hot path).
             (Column { data: ColumnData::F64(buf) }, Column { data: ColumnData::F64(s) }) => float_fold(buf, row, op, s[r]),
             (Column { data: ColumnData::F32(buf) }, Column { data: ColumnData::F32(s) }) => float_fold(buf, row, op, s[r]),
@@ -227,7 +227,7 @@ impl Column {
             }
             (Column { data: ColumnData::Datetime(buf) }, Column { data: ColumnData::Datetime(s) }) if op != CombineOp::Sum => {
                 if let Some(v) = instant_step(op, buf[row], s[r]) {
-                    buf.make_mut()[row] = v;
+                    buf.put(row, v);
                 }
             }
             (Column { data: ColumnData::Bool(..) }, Column { data: ColumnData::Bool(..) }) | (Column { data: ColumnData::Str(..) }, Column { data: ColumnData::Str(..) }) if op.is_endpoint() => {
@@ -407,7 +407,7 @@ impl Column {
                 write_int(buf, val, row, v)
             }
             (Column { data: ColumnData::Datetime(buf) }, Column { data: ColumnData::Datetime(s) }) => {
-                buf.make_mut()[row] = instant_reduce(op, s, first, rows);
+                buf.put(row, instant_reduce(op, s, first, rows));
             }
             _ => unreachable!("the support table admits no other pair"), // LCOV_EXCL_LINE
         }
@@ -420,11 +420,11 @@ impl Column {
         match (self, src) {
             (Column { data: ColumnData::F64(buf) }, Column { data: ColumnData::F64(s) }) => buf.set(row, s[r]),
             (Column { data: ColumnData::F32(buf) }, Column { data: ColumnData::F32(s) }) => buf.set(row, s[r]),
-            (Column { data: ColumnData::Datetime(buf) }, Column { data: ColumnData::Datetime(s) }) => buf.make_mut()[row] = s[r],
+            (Column { data: ColumnData::Datetime(buf) }, Column { data: ColumnData::Datetime(s) }) => buf.put(row, s[r]),
             (Column { data: ColumnData::I64(buf, val) }, Column { data: ColumnData::I64(s, _) }) => write_int(buf, val, row, Some(s[r])),
             (Column { data: ColumnData::I32(buf, val) }, Column { data: ColumnData::I32(s, _) }) => write_int(buf, val, row, Some(s[r])),
             (Column { data: ColumnData::Bool(buf, val) }, Column { data: ColumnData::Bool(s, _) }) => {
-                buf.make_mut()[row] = s[r];
+                buf.put(row, s[r]);
                 val.set_in_bounds(row, n, true);
             }
             (Column { data: ColumnData::Str(buf, val) }, Column { data: ColumnData::Str(s, _) }) => {
@@ -448,7 +448,7 @@ impl Column {
         match self {
             Column { data: ColumnData::F64(a) } => a.set(row, f64::NAN),
             Column { data: ColumnData::F32(a) } => a.set(row, f32::NAN),
-            Column { data: ColumnData::Datetime(a) } => a.make_mut()[row] = i64::MIN,
+            Column { data: ColumnData::Datetime(a) } => a.put(row, i64::MIN),
             Column { data: ColumnData::Str(_, _) } if row + 1 != n => return Err(str_not_last(row, n)),
             Column { data: ColumnData::Bool(_, v) } | Column { data: ColumnData::I64(_, v) } | Column { data: ColumnData::I32(_, v) } | Column { data: ColumnData::Str(_, v) } => {
                 v.set_in_bounds(row, n, false)
@@ -616,12 +616,12 @@ fn float_fold<T: FloatInput + std::ops::Add<Output = T>>(buf: &mut Buffer<T>, ro
     if x.is_missing_value() {
         write_missing_float(buf, row, x);
     } else if let Some(v) = float_step(op, *fold_cell(buf.get(row)), x) {
-        *fold_cell(buf.make_mut().get_mut(row)) = v;
+        buf.put(row, v);
     }
 }
 
-/// One bounds failure for either borrow of a fold destination. The mutable
-/// access follows a checked read; copy-on-write preserves the buffer length.
+/// The bounds failure of a fold destination's checked read. The write follows
+/// it; copy-on-write preserves the buffer length.
 #[inline]
 fn fold_cell<T>(cell: Option<T>) -> T {
     cell.unwrap()
@@ -749,8 +749,8 @@ fn int_step<T: crate::buffer::Element + Copy + Into<i64> + TryFrom<i64>>(
     }
     match op {
         CombineOp::Keep => {}
-        CombineOp::Replace => buf.make_mut()[row] = x,
-        _ => buf.make_mut()[row] = int_combine(op, buf[row], x, dtype)?,
+        CombineOp::Replace => buf.put(row, x),
+        _ => buf.put(row, int_combine(op, buf[row], x, dtype)?),
     }
     Ok(())
 }
@@ -786,7 +786,7 @@ fn write_int<T: crate::buffer::Element + Copy>(buf: &mut Buffer<T>, val: &mut Va
     let n = buf.len();
     match v {
         Some(v) => {
-            buf.make_mut()[row] = v;
+            buf.put(row, v);
             val.set_in_bounds(row, n, true);
         }
         None => val.set_in_bounds(row, n, false),

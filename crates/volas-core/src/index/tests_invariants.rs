@@ -22,23 +22,23 @@ fn datetime_column_rejects_nat() {
 
 #[test]
 fn frame_rejects_direct_datetime_disorder() {
-    assert!(frame(IndexKind::Datetime(vec![2, 1], Tz::Utc)).is_err());
+    assert!(frame(IndexKind::Datetime(vec![2, 1].into(), Tz::Utc)).is_err());
 }
 
 #[test]
 fn frame_rejects_direct_datetime_nat() {
-    assert!(frame(IndexKind::Datetime(vec![NAT], Tz::Utc)).is_err());
+    assert!(frame(IndexKind::Datetime(vec![NAT].into(), Tz::Utc)).is_err());
 }
 
 #[test]
 fn frame_rejects_direct_datetime_duplicates() {
-    let err = frame(IndexKind::Datetime(vec![1, 1], Tz::Utc)).unwrap_err();
+    let err = frame(IndexKind::Datetime(vec![1, 1].into(), Tz::Utc)).unwrap_err();
     assert!(err.to_string().contains("duplicate labels"));
 }
 
 #[test]
 fn frame_rejects_direct_integer_duplicates() {
-    assert!(frame(IndexKind::Int64(vec![1, 1])).is_err());
+    assert!(frame(IndexKind::Int64(vec![1, 1].into())).is_err());
 }
 
 #[test]
@@ -48,13 +48,13 @@ fn frame_rejects_direct_string_duplicates() {
 
 #[test]
 fn unique_unordered_integer_and_string_labels_are_valid() {
-    assert!(frame(IndexKind::Int64(vec![2, 0, 1])).is_ok());
+    assert!(frame(IndexKind::Int64(vec![2, 0, 1].into())).is_ok());
     assert!(frame(IndexKind::Str(vec!["z".into(), "a".into(), "m".into()])).is_ok());
 }
 
 #[test]
 fn take_rechecks_labels_before_constructing_a_frame() {
-    let datetime = frame(IndexKind::Datetime(vec![1, 2, 3], Tz::Utc)).unwrap();
+    let datetime = frame(IndexKind::Datetime(vec![1, 2, 3].into(), Tz::Utc)).unwrap();
     let invalid = [&[1usize, 0][..], &[0, 0], &[9]];
     for positions in invalid {
         assert!(datetime.index().take(positions).is_err());
@@ -71,11 +71,11 @@ fn take_rechecks_labels_before_constructing_a_frame() {
 #[test]
 fn rejected_extension_leaves_each_kind_unchanged() {
     let kinds = [
-        (IndexKind::Datetime(vec![2, 3], Tz::Utc), IndexKind::Datetime(vec![1, 4], Tz::Utc)),
-        (IndexKind::Int64(vec![2, 1]), IndexKind::Int64(vec![1, 4])),
+        (IndexKind::Datetime(vec![2, 3].into(), Tz::Utc), IndexKind::Datetime(vec![1, 4].into(), Tz::Utc)),
+        (IndexKind::Int64(vec![2, 1].into()), IndexKind::Int64(vec![1, 4].into())),
         (IndexKind::Str(vec!["b".into(), "a".into()]), IndexKind::Str(vec!["a".into(), "c".into()])),
-        (IndexKind::Range { start: 0, len: 2 }, IndexKind::Int64(vec![1])),
-        (IndexKind::Int64(vec![2, 1]), IndexKind::Range { start: 0, len: 1 }),
+        (IndexKind::Range { start: 0, len: 2 }, IndexKind::Int64(vec![1].into())),
+        (IndexKind::Int64(vec![2, 1].into()), IndexKind::Range { start: 0, len: 1 }),
     ];
     for (mine, added) in kinds {
         let mut index = Index::new(None, mine).unwrap();
@@ -91,7 +91,7 @@ fn frame_admission_checks_the_stored_order_fact() {
     // refuses a corrupt construction fact without scanning all labels again.
     let index = Index {
         name: None,
-        kind: IndexKind::Datetime(vec![2, 1], Tz::Utc),
+        kind: IndexKind::Datetime(vec![2, 1].into(), Tz::Utc),
         order: LabelOrder::NONE,
     };
     assert!(DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1, 2])], Some(index)).is_err());
@@ -117,14 +117,14 @@ fn range_extension_checks_overflow_without_mutating() {
 
 #[test]
 fn contiguous_slices_inherit_valid_labels_and_clamp_bounds() {
-    let datetime = Index::new(None, IndexKind::Datetime(vec![1, 2, 3], Tz::Utc)).unwrap();
+    let datetime = Index::new(None, IndexKind::Datetime(vec![1, 2, 3].into(), Tz::Utc)).unwrap();
     assert_eq!(datetime.slice(usize::MAX, 0).len(), 0);
     assert_eq!(datetime.slice(0, usize::MAX), datetime);
     assert!(datetime.slice(1, 0).is_strict_datetime());
     let last = Index::new(None, IndexKind::Range { start: i64::MAX, len: 1 }).unwrap();
     assert!(last.slice(1, 1).is_empty());
     assert!(last.slice(usize::MAX, 0).is_empty());
-    let frame = frame(IndexKind::Datetime(vec![1], Tz::Utc)).unwrap();
+    let frame = frame(IndexKind::Datetime(vec![1].into(), Tz::Utc)).unwrap();
     assert!(frame.select_rows(&[usize::MAX, 0], &NoReplay).is_err());
 }
 
@@ -140,7 +140,7 @@ fn range_label_slicing_handles_the_inclusive_last_int64_label() {
 
 #[test]
 fn checked_extension_rejects_incompatible_index_kinds() {
-    let integer = Index::new(None, IndexKind::Int64(vec![1, 2])).unwrap();
+    let integer = Index::new(None, IndexKind::Int64(vec![1, 2].into())).unwrap();
     let string = Index::new(None, IndexKind::Str(vec!["a".into()])).unwrap();
     assert!(integer.plan_append(&string, AppendMode::Extend).is_err());
     assert!(string.plan_append(&integer, AppendMode::Extend).is_err());
@@ -155,7 +155,7 @@ fn integer_extension_rejects_unmaterializable_range_without_mutation() {
     // extension silently reported success without appending any labels.
     let added = i64::MAX as usize + 1;
     let range = Index::new(None, IndexKind::Range { start: 0, len: added }).unwrap();
-    let mut integer = Index::new(None, IndexKind::Int64(vec![])).unwrap();
+    let mut integer = Index::new(None, IndexKind::Int64(vec![].into())).unwrap();
     let before = integer.clone();
     let result = integer.extend(&range);
     assert!(matches!(result, Err(VolasError::Overflow(_))), "{result:?}");
@@ -165,7 +165,7 @@ fn integer_extension_rejects_unmaterializable_range_without_mutation() {
 #[test]
 fn wide_integer_continuation_checks_its_inclusive_end_without_truncation() {
     let added = i64::MAX as usize + 1;
-    let integer = Index::new(None, IndexKind::Int64(vec![1, -1])).unwrap();
+    let integer = Index::new(None, IndexKind::Int64(vec![1, -1].into())).unwrap();
     assert_eq!(integer.continuation_clash(added, 0..2), Some(1));
     let range = Index::new(None, IndexKind::Range { start: 0, len: added }).unwrap();
     assert!(matches!(integer.plan_append(&range, AppendMode::Rows { from: 2, shown: 2 }), Err(VolasError::Overflow(_))));
@@ -176,7 +176,7 @@ fn zero_column_frame_rejects_unmaterializable_append_without_mutation() {
     let added = i64::MAX as usize + 1;
     let index = Index::new(None, IndexKind::Range { start: 0, len: added }).unwrap();
     let rows = DataFrame::new(vec![], vec![], Some(index)).unwrap();
-    let mut target = DataFrame::new(vec![], vec![], Some(Index::new(None, IndexKind::Int64(vec![])).unwrap())).unwrap();
+    let mut target = DataFrame::new(vec![], vec![], Some(Index::new(None, IndexKind::Int64(vec![].into())).unwrap())).unwrap();
     let before = target.clone();
     assert!(matches!(target.append(&rows), Err(VolasError::Overflow(_))));
     assert!(target.equals(&before));
@@ -187,7 +187,7 @@ fn zero_column_frame_rejects_unmaterializable_append_without_mutation() {
 fn wide_range_to_integer_extension_rejects_capacity_without_mutation() {
     let mut index = Index::new(None, IndexKind::Range { start: 0, len: i64::MAX as usize + 1 }).unwrap();
     let before = index.clone();
-    let added = Index::new(None, IndexKind::Int64(vec![-1])).unwrap();
+    let added = Index::new(None, IndexKind::Int64(vec![-1].into())).unwrap();
     assert!(matches!(index.extend(&added), Err(VolasError::Overflow(_))));
     assert_eq!(index, before);
 }
@@ -195,7 +195,7 @@ fn wide_range_to_integer_extension_rejects_capacity_without_mutation() {
 #[test]
 fn nonzero_wide_range_normalization_rejects_capacity_without_mutation() {
     let added = Index::new(None, IndexKind::Range { start: -1, len: i64::MAX as usize + 1 }).unwrap();
-    let mut integer = Index::new(None, IndexKind::Int64(vec![])).unwrap();
+    let mut integer = Index::new(None, IndexKind::Int64(vec![].into())).unwrap();
     let before = integer.clone();
     assert!(matches!(integer.extend(&added), Err(VolasError::Overflow(_))));
     assert_eq!(integer, before);
@@ -203,7 +203,7 @@ fn nonzero_wide_range_normalization_rejects_capacity_without_mutation() {
 
 #[test]
 fn decreasing_integer_prefix_does_not_hide_late_duplicate_labels() {
-    let error = Index::new(None, IndexKind::Int64(vec![4, 3, 2, 1, 2])).unwrap_err();
+    let error = Index::new(None, IndexKind::Int64(vec![4, 3, 2, 1, 2].into())).unwrap_err();
     assert!(error.to_string().contains("duplicate labels"));
 }
 
@@ -234,11 +234,11 @@ fn range_append_column_capacity_error_preserves_frame_and_caches() {
 #[test]
 fn typed_same_last_route_borrows_datetime_and_string_labels() {
     for (held, incoming, expected) in [
-        (IndexKind::Datetime(vec![1, 2], Tz::Utc), IndexKind::Datetime(vec![2], Tz::Utc), true),
-        (IndexKind::Datetime(vec![1, 2], Tz::Utc), IndexKind::Datetime(vec![3], Tz::Utc), false),
+        (IndexKind::Datetime(vec![1, 2].into(), Tz::Utc), IndexKind::Datetime(vec![2].into(), Tz::Utc), true),
+        (IndexKind::Datetime(vec![1, 2].into(), Tz::Utc), IndexKind::Datetime(vec![3].into(), Tz::Utc), false),
         (IndexKind::Str(vec!["a".into()]), IndexKind::Str(vec!["a".into()]), true),
-        (IndexKind::Range { start: -2, len: 2 }, IndexKind::Int64(vec![-1]), true),
-        (IndexKind::Int64(vec![2]), IndexKind::Range { start: 2, len: 1 }, true),
+        (IndexKind::Range { start: -2, len: 2 }, IndexKind::Int64(vec![-1].into()), true),
+        (IndexKind::Int64(vec![2].into()), IndexKind::Range { start: 2, len: 1 }, true),
     ] {
         let held = Index::new(None, held).unwrap();
         let incoming = Index::new(None, incoming).unwrap();

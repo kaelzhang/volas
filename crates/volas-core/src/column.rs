@@ -1,12 +1,12 @@
 //! Column: a single typed, contiguous buffer.
 //!
-//! Each variant holds its buffer behind an `Arc`, so a `Column` — and the
-//! `DataFrame` / `Series` that contain it — is cheap to clone: cloning shares the
-//! buffer (an O(1) refcount bump, not an O(n) copy). Mutation (`append`) is
-//! copy-on-write via `Arc::make_mut`: it grows the `Vec` in place when the buffer
-//! is uniquely owned, and copies only when a view (another `Series`, a zero-copy
-//! export) is still alive. `F64` columns use `NaN` for missing values (matching
-//! stock-pandas / pandas semantics).
+//! Each variant holds its buffer as a view of a shared allocation, so a `Column` —
+//! and the `DataFrame` / `Series` that contain it — is cheap to clone: cloning
+//! shares the buffer (an O(1) refcount bump, not an O(n) copy) and keeps the rows of
+//! its moment. `append` grows the buffer in place past every other view, and a write
+//! copies first only when another view (a `Series`, a zero-copy export) can read the
+//! written rows (see [`crate::buffer`]). `F64` columns use `NaN` for missing values
+//! (matching stock-pandas / pandas semantics).
 
 use std::cmp::Ordering;
 use std::collections::HashMap;

@@ -5,7 +5,7 @@ use volas_core::{Column, DataFrame, Index, IndexKind, Series, Tz, VolasError};
 #[test]
 fn frame_series_carries_shape_through_extraction_and_rows() {
     let frame = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![4, 5, 6])],
-        Some(Index::new(Some("row".into()), IndexKind::Int64(vec![9, 2, 8])).unwrap())).unwrap();
+        Some(Index::new(Some("row".into()), IndexKind::Int64(vec![9, 2, 8].into())).unwrap())).unwrap();
     let series: Series = frame.series_at(0);
     assert!(Arc::ptr_eq(series.index(), frame.index()));
     assert_eq!(series.data().as_i64().unwrap().as_ptr(), frame.columns()[0].as_i64().unwrap().as_ptr());
@@ -31,7 +31,7 @@ fn frame_series_carries_shape_through_extraction_and_rows() {
 fn frame_series_rows_keep_missing_cells_and_datetime_labels() {
     let frame = DataFrame::new(vec!["x".into()],
         vec![Column::i64_from_options([Some(7), None, Some(9)])],
-        Some(Index::new(Some("time".into()), IndexKind::Datetime(vec![1, 2, 3], Tz::Naive)).unwrap())).unwrap();
+        Some(Index::new(Some("time".into()), IndexKind::Datetime(vec![1, 2, 3].into(), Tz::Naive)).unwrap())).unwrap();
     let sub = frame.series_rows("x", 1, 3).unwrap();
     assert_eq!(sub.len(), 2);
     assert!(!sub.data().is_valid(0));

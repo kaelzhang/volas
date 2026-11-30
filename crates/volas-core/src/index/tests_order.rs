@@ -4,7 +4,7 @@
 use super::*;
 
 fn int(v: &[i64]) -> Index {
-    Index::new(None, crate::IndexKind::Int64(v.to_vec())).unwrap()
+    Index::new(None, crate::IndexKind::Int64(v.to_vec().into())).unwrap()
 }
 
 fn strs(v: &[&str]) -> Index {
@@ -39,10 +39,10 @@ fn order_is_computed_for_every_kind() {
     assert_eq!(order(&int(&[7])), (true, true));
     assert_eq!(order(&strs(&["a", "b"])), (true, false));
     assert_eq!(order(&strs(&["c", "a", "b"])), (false, false));
-    assert_eq!(order(&Index::new(None, crate::IndexKind::Datetime(vec![1, 2], Tz::Utc)).unwrap()), (true, false));
+    assert_eq!(order(&Index::new(None, crate::IndexKind::Datetime(vec![1, 2].into(), Tz::Utc)).unwrap()), (true, false));
     // a NaT makes a datetime index unordered, though it is the smallest i64
-    assert!(Index::new(None, crate::IndexKind::Datetime(vec![NAT, 1, 2], Tz::Utc)).is_err());
-    assert!(Index::new(None, crate::IndexKind::Datetime(vec![NAT], Tz::Utc)).is_err());
+    assert!(Index::new(None, crate::IndexKind::Datetime(vec![NAT, 1, 2].into(), Tz::Utc)).is_err());
+    assert!(Index::new(None, crate::IndexKind::Datetime(vec![NAT].into(), Tz::Utc)).is_err());
 }
 
 #[test]
@@ -92,21 +92,21 @@ fn extend_carries_the_order_forward() {
     s.extend(&strs(&["c", "b"])).unwrap();
     assert_eq!(order(&s), (false, false));
 
-    let mut t = Index::new(None, crate::IndexKind::Datetime(vec![1], Tz::Utc)).unwrap();
-    t.extend(&Index::new(None, crate::IndexKind::Datetime(vec![2], Tz::Utc)).unwrap()).unwrap();
+    let mut t = Index::new(None, crate::IndexKind::Datetime(vec![1].into(), Tz::Utc)).unwrap();
+    t.extend(&Index::new(None, crate::IndexKind::Datetime(vec![2].into(), Tz::Utc)).unwrap()).unwrap();
     assert_eq!(order(&t), (true, false));
     // a NaT label is never appended (it has no place in the order); built in, it
     // leaves the index unordered
-    assert!(Index::new(None, crate::IndexKind::Datetime(vec![NAT], Tz::Utc)).is_err());
+    assert!(Index::new(None, crate::IndexKind::Datetime(vec![NAT].into(), Tz::Utc)).is_err());
     assert_eq!(order(&t), (true, false));
-    assert!(Index::new(None, crate::IndexKind::Datetime(vec![1, 2, NAT], Tz::Utc)).is_err());
+    assert!(Index::new(None, crate::IndexKind::Datetime(vec![1, 2, NAT].into(), Tz::Utc)).is_err());
 
     // explicit integer labels after implicit positions recompute over the collapsed
     // Int64 labels (a datetime index is another kind: never mixed in)
     let mut m = Index::new(None, crate::IndexKind::Range { start: 0, len: 2 }).unwrap();
     m.extend(&int(&[-1])).unwrap();
     assert_eq!(order(&m), (false, false));
-    assert!(Index::new(None, crate::IndexKind::Range { start: 0, len: 2 }).unwrap().extend(&Index::new(None, crate::IndexKind::Datetime(vec![-1], Tz::Utc)).unwrap()).is_err());
+    assert!(Index::new(None, crate::IndexKind::Range { start: 0, len: 2 }).unwrap().extend(&Index::new(None, crate::IndexKind::Datetime(vec![-1].into(), Tz::Utc)).unwrap()).is_err());
 }
 
 #[test]
@@ -154,14 +154,14 @@ fn unordered_index_locates_exact_bounds() {
     ));
     // Datetime disorder and duplicate bounds fail at checked construction.
     for labels in [vec![30, 10, 20, 10], vec![30, 10, 20], vec![NAT, 1, 2]] {
-        assert!(Index::new(None, IndexKind::Datetime(labels, Tz::Utc)).is_err());
+        assert!(Index::new(None, IndexKind::Datetime(labels.into(), Tz::Utc)).is_err());
     }
 }
 
 #[test]
 fn a_bound_of_the_other_label_kind_is_a_dtype_error() {
     let s = text("a");
-    for ix in [Index::new(None, crate::IndexKind::Range { start: 0, len: 2 }).unwrap(), int(&[1]), Index::new(None, crate::IndexKind::Datetime(vec![1], Tz::Utc)).unwrap()] {
+    for ix in [Index::new(None, crate::IndexKind::Range { start: 0, len: 2 }).unwrap(), int(&[1]), Index::new(None, crate::IndexKind::Datetime(vec![1].into(), Tz::Utc)).unwrap()] {
         assert!(matches!(
             ix.label_slice(Some(&s), None),
             Err(VolasError::DType(m)) if m.contains("indexers [a] of type str")
@@ -180,10 +180,10 @@ fn a_bound_of_the_other_label_kind_is_a_dtype_error() {
 fn a_text_bound_on_a_non_increasing_datetime_index_fails_closed() {
     let day = |d: i64| SliceBound::text(Label::I64(d));
     for labels in [vec![3, 2, 1], vec![2, 1, 3], vec![NAT, 1, 2]] {
-        assert!(Index::new(None, IndexKind::Datetime(labels, Tz::Utc)).is_err());
+        assert!(Index::new(None, IndexKind::Datetime(labels.into(), Tz::Utc)).is_err());
     }
     // an increasing datetime index searches text bounds by order, as before
-    let inc = Index::new(None, crate::IndexKind::Datetime(vec![1, 2, 4], Tz::Utc)).unwrap();
+    let inc = Index::new(None, crate::IndexKind::Datetime(vec![1, 2, 4].into(), Tz::Utc)).unwrap();
     assert_eq!(inc.label_slice(Some(&day(2)), Some(&day(3))).unwrap(), (1, 2));
 }
 
@@ -204,8 +204,8 @@ fn a_label_is_found_by_the_stored_order() {
     assert_eq!(un.position_of(&Label::I64(5)), Some(0));
     assert_eq!(un.position_of(&Label::I64(2)), Some(3));
     // NaT is rejected before label lookup.
-    assert!(Index::new(None, IndexKind::Datetime(vec![10, NAT, 30], Tz::Utc)).is_err());
-    let dt = Index::new(None, crate::IndexKind::Datetime(vec![10, 20, 30], Tz::Utc)).unwrap();
+    assert!(Index::new(None, IndexKind::Datetime(vec![10, NAT, 30].into(), Tz::Utc)).is_err());
+    let dt = Index::new(None, crate::IndexKind::Datetime(vec![10, 20, 30].into(), Tz::Utc)).unwrap();
     assert_eq!(dt.position_of(&Label::I64(20)), Some(1));
     // a label of another kind is never found
     assert_eq!(dt.position_of(&Label::Str("20".into())), None);

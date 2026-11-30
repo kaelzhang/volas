@@ -118,13 +118,13 @@ impl PySeries {
         let positions: Vec<usize> = order.iter().map(|k| sample[k]).collect();
         let labels = self.inner.data().take(&positions);
         let index = match labels.view() {
-            ColumnView::I64(v, _) => Index::new(None, volas_core::IndexKind::Int64(v.to_vec())).map_err(pyerr)?,
+            ColumnView::I64(v, _) => Index::new(None, volas_core::IndexKind::Int64(v.to_vec().into())).map_err(pyerr)?,
             ColumnView::I32(v, _) => Index::new(None, volas_core::IndexKind::Int64(v.iter().map(|&x| x as i64).collect())).map_err(pyerr)?,
             ColumnView::Bool(v, _) => Index::new(None, volas_core::IndexKind::Int64(v.iter().map(|&b| b as i64).collect())).map_err(pyerr)?,
             ColumnView::Str(v, _) => Index::new(None, volas_core::IndexKind::Str(v.to_vec())).map_err(pyerr)?,
             // the labels are the column's values: instants in the zone of a datetime
             // column, never the zone of this series' own row index
-            ColumnView::Datetime(v) => Index::new(None, volas_core::IndexKind::Datetime(v.to_vec(), volas_core::Tz::DATETIME_COLUMN)).map_err(pyerr)?,
+            ColumnView::Datetime(v) => Index::new(None, volas_core::IndexKind::Datetime(v.to_vec().into(), volas_core::Tz::DATETIME_COLUMN)).map_err(pyerr)?,
             _ => {
                 return Err(PyTypeError::new_err(
                     "value_counts needs discrete labels; volas has no float index — \

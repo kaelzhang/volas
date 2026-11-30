@@ -592,7 +592,7 @@ impl DataFrame {
         // `Tz` owns the wall clock -> instant conversion (sub-second digits kept; a DST
         // gap / fold or an instant past the range raises); a NaT label stays NaT.
         let shifted = tz.localize_values(values, cur)?;
-        self.reindexed(Index::new(None, crate::IndexKind::Datetime(shifted, tz))?.with_name(self.index.name().map(String::from)))
+        self.reindexed(Index::new(None, crate::IndexKind::Datetime(shifted.into(), tz))?.with_name(self.index.name().map(String::from)))
     }
 
     /// The data columns over `index` (same length): a new series.

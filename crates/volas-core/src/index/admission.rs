@@ -56,8 +56,8 @@ impl ValidatedSlice<'_> {
     pub(super) fn to_index(&self, name: Option<String>) -> Index {
         let kind = match &self.labels {
             Labels::Range { start, len, .. } => IndexKind::Range { start: *start, len: *len },
-            Labels::Int64(v) => IndexKind::Int64(v.to_vec()),
-            Labels::Datetime(v, tz) => IndexKind::Datetime(v.to_vec(), (*tz).clone()),
+            Labels::Int64(v) => IndexKind::Int64(v.to_vec().into()),
+            Labels::Datetime(v, tz) => IndexKind::Datetime(v.to_vec().into(), (*tz).clone()),
             Labels::Str(v) => IndexKind::Str(v.to_vec()),
         };
         Index::from_validated(name, ValidatedLabels { kind, order: self.order })
@@ -305,7 +305,7 @@ impl Index {
     /// Changing Range storage here preserves exactly the same validated labels.
     pub(crate) fn prepare_replacement(&mut self, plan: &AppendPlan<'_>) -> Result<()> {
         if let IndexKind::Range { start, len } = self.kind {
-            self.kind = IndexKind::Int64(materialize_range(start, len, plan.appended())?);
+            self.kind = IndexKind::Int64(materialize_range(start, len, plan.appended())?.into());
         }
         if let IndexKind::Int64(values) = &mut self.kind {
             reserve_integer_labels(values, plan.appended())?;
@@ -352,7 +352,7 @@ impl Index {
                     _ => unreachable!("kind admitted"), // LCOV_EXCL_LINE
                 };
                 self.order = joined_order(order, last.as_ref(), plan.labels.order, first.as_ref(), *len == 0, added == 0);
-                self.kind = IndexKind::Int64(values);
+                self.kind = IndexKind::Int64(values.into());
             }
             _ => unreachable!("kind admitted"), // LCOV_EXCL_LINE
         }
@@ -390,7 +390,7 @@ mod label_tests {
 
 #[test]
 fn unlike_label_domains_never_compare_equal_in_the_owner() {
-    let integer = Index::new(None, IndexKind::Int64(vec![1])).unwrap();
+    let integer = Index::new(None, IndexKind::Int64(vec![1].into())).unwrap();
     let string = Index::new(None, IndexKind::Str(vec!["1".into()])).unwrap();
     assert!(!integer.same_label(0, &string, 0));
     assert!(integer.admit_input(&string).is_err());

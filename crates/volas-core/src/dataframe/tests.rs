@@ -93,7 +93,7 @@
         assert_eq!(indexed.index().name(), Some("t"));
         assert_eq!(
             indexed.index().as_ref(),
-            &Index::new(None, crate::IndexKind::Int64(vec![100, 200])).unwrap().with_name(Some("t".into()))
+            &Index::new(None, crate::IndexKind::Int64(vec![100, 200].into())).unwrap().with_name(Some("t".into()))
         );
         assert!(indexed.column("t").is_err());
         // an f64 column cannot be an index
@@ -571,7 +571,7 @@
         let df = DataFrame::new(
             vec!["c".into()],
             vec![Column::f64(vec![1.0])],
-            Some(Index::new(None, crate::IndexKind::Datetime(vec![ns], Tz::Utc)).unwrap()),
+            Some(Index::new(None, crate::IndexKind::Datetime(vec![ns].into(), Tz::Utc)).unwrap()),
         )
         .unwrap();
 
@@ -593,7 +593,7 @@
         let naive = DataFrame::new(
             vec!["c".into()],
             vec![Column::f64(vec![1.0])],
-            Some(Index::new(None, crate::IndexKind::Datetime(vec![ns], Tz::Naive)).unwrap()),
+            Some(Index::new(None, crate::IndexKind::Datetime(vec![ns].into(), Tz::Naive)).unwrap()),
         )
         .unwrap();
         assert!(naive.tz_convert(Tz::Utc).is_err());
@@ -679,7 +679,7 @@
         let df = DataFrame::new(
             vec!["c".into()],
             vec![Column::f64(vec![1.0])],
-            Some(Index::new(None, crate::IndexKind::Datetime(vec![ns], Tz::Utc)).unwrap()),
+            Some(Index::new(None, crate::IndexKind::Datetime(vec![ns].into(), Tz::Utc)).unwrap()),
         )
         .unwrap();
         assert!(df
@@ -697,15 +697,15 @@
         let df = DataFrame::new(
             vec!["c".into()],
             vec![Column::f64(vec![1.0, 2.0])],
-            Some(Index::new(None, crate::IndexKind::Datetime(vec![a, a + 1], Tz::Naive)).unwrap()),
+            Some(Index::new(None, crate::IndexKind::Datetime(vec![a, a + 1].into(), Tz::Naive)).unwrap()),
         )
         .unwrap();
         let sh = df.tz_localize(Tz::parse("+08:00").unwrap()).unwrap();
-        assert!(Index::new(None, crate::IndexKind::Datetime(vec![a, a + 1, crate::datetime::NAT], Tz::Naive)).is_err());
+        assert!(Index::new(None, crate::IndexKind::Datetime(vec![a, a + 1, crate::datetime::NAT].into(), Tz::Naive)).is_err());
         let eight_h = 8 * 3_600_000_000_000;
         match sh.index().kind() {
             IndexKind::Datetime(v, _) => {
-                assert_eq!(v, &vec![a - eight_h, a + 1 - eight_h])
+                assert_eq!(v.as_slice(), &[a - eight_h, a + 1 - eight_h])
             }
             other => panic!("{other:?}"),
         }
@@ -738,7 +738,7 @@
     #[test]
     fn adding_to_a_zero_column_projection_preserves_the_shared_datetime_index() {
         let index = Index::new(Some("time".into()),
-            IndexKind::Datetime(vec![10, 20], crate::Tz::fixed(3600).unwrap())).unwrap();
+            IndexKind::Datetime(vec![10, 20].into(), crate::Tz::fixed(3600).unwrap())).unwrap();
         let source = DataFrame::new(vec!["close".into()], vec![Column::i64(vec![1, 2])], Some(index)).unwrap();
         let shared = Arc::clone(source.index());
         let mut projected = source.project(&[], 0, source.height()).unwrap();
@@ -753,7 +753,7 @@
 
     #[test]
     fn a_column_less_frame_with_rows_keeps_them_against_a_column_of_another_length() {
-        let index = Index::new(None, IndexKind::Datetime(vec![10, 20, 30], crate::Tz::Naive)).unwrap();
+        let index = Index::new(None, IndexKind::Datetime(vec![10, 20, 30].into(), crate::Tz::Naive)).unwrap();
         let source = DataFrame::new(vec!["close".into()], vec![Column::i64(vec![1, 2, 3])], Some(index)).unwrap();
         let mut projected = source.project(&[], 0, source.height()).unwrap();
         let refused = projected.set_column("short", Column::i64(vec![99])).unwrap_err();
@@ -777,7 +777,7 @@
         let before_stale = target.stale_by;
         let before_index = Arc::clone(target.index());
         let rows = DataFrame::new(vec![], vec![],
-            Some(Index::new(None, IndexKind::Int64(vec![i64::MAX, -1])).unwrap())).unwrap();
+            Some(Index::new(None, IndexKind::Int64(vec![i64::MAX, -1].into())).unwrap())).unwrap();
         assert!(matches!(target.append(&rows), Err(VolasError::Overflow(_))));
         assert_eq!(target.stale_by, before_stale);
         assert!(Arc::ptr_eq(target.index(), &before_index));

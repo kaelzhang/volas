@@ -143,6 +143,21 @@ constructor to share its column.
 
 **Zero-copy export contract.** Native numeric and ns-datetime columns export shared,
 read-only data buffers; strings also export zero-copy.
+
+**A held Series or export is a snapshot.** `df['close']`, `np.from_dlpack(df['close'])`
+and `to_arrow()` share the column's storage and hold the rows the frame had at that
+moment. A later `append` lands past those rows in the same storage — holding a Series
+or an export does not make an append copy the column or the index labels — and is not
+visible through the snapshot. Rewriting a row that a live snapshot of the column may
+hold (a bar re-sent under the last label, a cell write) copies that column first, once:
+the frame's column then has storage of its own and later rewrites are in place again,
+until a new snapshot is kept. Rows appended after the last snapshot was taken are
+rewritten in place. In a loop that revises the forming bar on every tick, read scalars
+(`df['rsi:14'].iloc[-1]`) or release the previous Series before the next `append`
+rather than keeping one that covers the forming row: such a Series costs one copy of
+that column, O(rows), per tick. Null masks (`n/8` bytes, only for a column that has
+missing `int` / `bool` / `str` values) and string index labels are still copied by an
+append while a snapshot holds them.
 The remaining repacks are:
 
 - on **import**, every string column (`string` / `large_string`, sliced or not) — it is

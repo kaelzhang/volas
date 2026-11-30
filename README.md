@@ -74,7 +74,9 @@ features = df.to_numpy()
 ```
 
 - **254** built-in indicators and TA-Lib-compatible directives
-- Incremental refresh after `append`: **O(lookback)**, not O(n)
+- Incremental refresh after `append`: **O(lookback)**, not O(n) — also while earlier
+  Series or Arrow / DLPack exports of the frame are still held
+  ([snapshot contract](https://github.com/kaelzhang/volas/blob/main/docs/interop.md#arrow--dlpack-interop-zero-copy))
 - Rust kernels, no pandas runtime dependency
 - pandas-shaped indexing: `.loc` / `.iloc` / `.at` / `read_csv` / `to_numpy`
 - NumPy / Torch-ready output

@@ -48,7 +48,7 @@ impl RawFineInput {
                 kept.iter().map(|&i| timestamps[i]).collect(),
             )
         };
-        let index = Index::new(index_name, IndexKind::Datetime(timestamps, tz))?;
+        let index = Index::new(index_name, IndexKind::Datetime(timestamps.into(), tz))?;
         Ok(Self { frame: DataFrame::new(raw.names().to_vec(), columns, Some(index))? })
     }
 }

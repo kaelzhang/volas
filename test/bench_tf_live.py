@@ -12,11 +12,14 @@ applies ONE bar and refreshes the cached column — by phase:
 * ``resend``   — the newest ``1m`` bar is re-sent with new values (it replaces the
   one already in the open period, and the period is re-cumulated);
 * ``plain_append`` — a new bar on a plain frame;
+* ``plain_append_held`` — the same, while Series taken from the frame before the
+  bar (the cached indicator and ``close``) are still alive: the append lands past
+  them in place, so its cost must not depend on the history length either;
 * ``plain_replace`` — a bar re-sent under the plain frame's last label (it replaces
   the last row).
 
-The ``_20k`` phases run on a frame ten times longer: a replacement's cost must not
-depend on the history length.
+The ``_20k`` phases run on a frame ten times longer: a replacement's cost, and an
+append's while a Series is held, must not depend on the history length.
 """
 
 import numpy as np
@@ -26,7 +29,7 @@ from volas import DataFrame
 TF_LIVE_INDICATORS = ['atr:14', 'ema:20', 'rsi:14', 'macd', 'ma:5', 'boll.upper', 'linearreg:14']
 TF_LIVE_PHASES = [
     'forming', 'rollover', 'resend', 'resend_20k', 'plain_append', 'plain_replace',
-    'plain_replace_20k',
+    'plain_replace_20k', 'plain_append_held', 'plain_append_held_20k',
 ]
 
 _T0 = np.datetime64('2020-01-01T00:00', 'ns')
@@ -67,7 +70,7 @@ def build(arr, columns, indicator, phase):
         warm, measured = bar(n, last + _PERIOD), bar(n + 1, last + 2 * _PERIOD)
     elif kind == 'resend':
         warm, measured = bar(n, last + _MINUTE), bar(n, last + _MINUTE, 1.0005)
-    elif kind == 'plain_append':
+    elif kind in ('plain_append', 'plain_append_held'):
         warm, measured = bar(n, last + _MINUTE), bar(n + 1, last + 2 * _MINUTE)
     else:  # plain_replace: the newest bar re-sent under its label
         warm, measured = bar(n, last + _MINUTE), bar(n, last + _MINUTE, 1.0005)
@@ -77,9 +80,11 @@ def build(arr, columns, indicator, phase):
         df[indicator]
         df.append(warm)
         df.fulfill()
+        if kind == 'plain_append_held':
+            return (df,), {'held': (df[indicator], df['close'])}
         return (df,), {}
 
-    def run(df):
+    def run(df, held=None):
         df.append(measured)
         df.fulfill()
 
