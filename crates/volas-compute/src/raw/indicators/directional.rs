@@ -8,7 +8,8 @@
 // Faithful port of TA-Lib 0.6.4 (`ta_PLUS_DM.c`, `ta_DX.c`, `ta_ADX.c`) in its own
 // evaluation order — sums, ratios and the ADX average alike — so finite values agree to
 // the last bit and an infinite movement poisons the sums into NaN exactly as TA-Lib's.
-// TA-Lib's zero guards (`TA_IS_ZERO`, |x| < 1e-14) hold too: ±DI is 0 on a ~0 TR sum;
+// TA-Lib's zero guards (`TA_IS_ZERO`, |x| < 1e-14) hold too — on the TR sum relative to
+// the bar's price level below 1 ([`crate::range::negligible`]): ±DI is 0 on a ~0 TR sum;
 // DX keeps its previous value on a ~0 TR sum or a ~0 DI sum, and ADX leaves its average
 // untouched there. Every sum steps with Wilder's running sum ([`smoothing::wilder_sum`]);
 // ADX averages DX with Wilder's average ([`smoothing::Wilder`]) — TA-Lib's arithmetic,
@@ -95,13 +96,15 @@ pub fn minus_dm(high: &[f64], low: &[f64], period: usize) -> Vec<f64> {
     wilder_sum(high.len(), period, |i| dm1(high, low, i).1)
 }
 
-/// `100·(dm_sm/tr_sm)` (TA-Lib's order) with its ~0-TR guard — one row's ±DI, the one owner of that
+/// `100·(dm_sm/tr_sm)` (TA-Lib's order) with its ~0-TR guard, TA-Lib's own at the bar's
+/// `level` (its high) of magnitude 1 or more and scaled with it below
+/// ([`crate::range::negligible`]) — one row's ±DI, the one owner of that
 /// rule for the full computation and the resumes. At period 1, TA-Lib publishes zero
 /// without reading TR when there is no directional movement. Keep that branch before
 /// division too: an arithmetic NaN TR must not turn an absent movement into NaN.
 #[inline]
-pub(super) fn di_val(dm_sm: f64, tr_sm: f64, period: usize) -> f64 {
-    if (period == 1 && dm_sm == 0.0) || tr_sm.abs() < 1e-14 {
+pub(super) fn di_val(dm_sm: f64, tr_sm: f64, period: usize, level: f64) -> f64 {
+    if (period == 1 && dm_sm == 0.0) || crate::range::negligible(tr_sm, level) {
         0.0
     } else {
         100.0 * (dm_sm / tr_sm)
@@ -110,11 +113,12 @@ pub(super) fn di_val(dm_sm: f64, tr_sm: f64, period: usize) -> f64 {
 
 /// One bar's DX from the +DM / −DM / TR sums in TA-Lib's order
 /// `100·(|−DI − +DI| / (−DI + +DI))`; `None` where TA-Lib's guards stop it — a ~0 TR
-/// sum or a ~0 DI sum. The one owner of that rule for the full computation and the
+/// sum at the bar's `level` (see [`di_val`]) or a ~0 DI sum (DI is scale-free, so that
+/// constant is TA-Lib's at every scale). The one owner of that rule for the full computation and the
 /// resumes.
 #[inline]
-pub(super) fn dx_val(sp: f64, sm: f64, st: f64) -> Option<f64> {
-    if st.abs() < 1e-14 {
+pub(super) fn dx_val(sp: f64, sm: f64, st: f64, level: f64) -> Option<f64> {
+    if crate::range::negligible(st, level) {
         return None;
     }
     let minus_di = 100.0 * (sm / st);
@@ -127,8 +131,8 @@ pub(super) fn dx_val(sp: f64, sm: f64, st: f64) -> Option<f64> {
 /// The DX a bar publishes: its own, or on a guarded bar the previous one (`prev`; 0 on
 /// the first row, TA-Lib `TA_DX`).
 #[inline]
-pub(super) fn dx_out(prev: f64, sp: f64, sm: f64, st: f64) -> f64 {
-    dx_val(sp, sm, st).unwrap_or(prev)
+pub(super) fn dx_out(prev: f64, sp: f64, sm: f64, st: f64, level: f64) -> f64 {
+    dx_val(sp, sm, st, level).unwrap_or(prev)
 }
 
 /// ADX's average after a bar with DX `dx`: one step of Wilder's average `avg`
@@ -136,8 +140,9 @@ pub(super) fn dx_out(prev: f64, sp: f64, sm: f64, st: f64) -> f64 {
 /// it only when both guards pass).
 #[inline]
 pub(super) fn adx_next(adx: f64, avg: smoothing::Wilder, dx: Option<f64>) -> f64 {
+    // DX is in [0, 100]: its average cannot leave the range (no rescue)
     match dx {
-        Some(d) => avg.step(adx, d),
+        Some(d) => avg.plain(adx, d),
         None => adx,
     }
 }
@@ -183,14 +188,14 @@ fn dm_tr_fold(
 /// +DI (TA-Lib PLUS_DI). Lookback `period`.
 pub fn plus_di(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
     let mut out = vec![f64::NAN; high.len()];
-    dm_tr_fold(high, low, close, period, |i, sp, _, st| out[i] = di_val(sp, st, period));
+    dm_tr_fold(high, low, close, period, |i, sp, _, st| out[i] = di_val(sp, st, period, high[i]));
     out
 }
 
 /// -DI (TA-Lib MINUS_DI). Lookback `period`.
 pub fn minus_di(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
     let mut out = vec![f64::NAN; high.len()];
-    dm_tr_fold(high, low, close, period, |i, _, sm, st| out[i] = di_val(sm, st, period));
+    dm_tr_fold(high, low, close, period, |i, _, sm, st| out[i] = di_val(sm, st, period, high[i]));
     out
 }
 
@@ -200,7 +205,7 @@ pub fn dx(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
     let mut out = vec![f64::NAN; high.len()];
     let mut prev = 0.0;
     dm_tr_fold(high, low, close, period, |i, sp, sm, st| {
-        prev = dx_out(prev, sp, sm, st);
+        prev = dx_out(prev, sp, sm, st, high[i]);
         out[i] = prev;
     });
     out
@@ -223,7 +228,7 @@ fn adx_fold(
     let average = smoothing::Wilder::new(period);
     let (mut sum, mut avg) = (0.0, 0.0);
     dm_tr_fold(high, low, close, period, |i, sp, sm, st| {
-        let dx = dx_val(sp, sm, st);
+        let dx = dx_val(sp, sm, st, high[i]);
         if i > first {
             avg = adx_next(avg, average, dx);
         } else {

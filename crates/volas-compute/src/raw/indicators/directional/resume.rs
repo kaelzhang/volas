@@ -163,7 +163,7 @@ pub fn plus_di_resume(
     out.reserve(n.saturating_sub(from));
     for i in from..n {
         dm_tr_step(high, low, close, i, pf, &mut s);
-        out.push(di_val(s[0], s[2], period));
+        out.push(di_val(s[0], s[2], period, high[i]));
     }
     Some(vec![s[0], s[2]])
 }
@@ -202,7 +202,7 @@ pub fn minus_di_resume(
     out.reserve(n.saturating_sub(from));
     for i in from..n {
         dm_tr_step(high, low, close, i, pf, &mut s);
-        out.push(di_val(s[1], s[2], period));
+        out.push(di_val(s[1], s[2], period, high[i]));
     }
     Some(vec![s[1], s[2]])
 }
@@ -212,8 +212,8 @@ pub fn minus_di_resume(
 pub fn dx_final_state(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Option<Vec<f64>> {
     let mut last = None;
     let mut prev = 0.0;
-    dm_tr_fold(high, low, close, period, |_, sp, sm, st| {
-        prev = dx_out(prev, sp, sm, st);
+    dm_tr_fold(high, low, close, period, |i, sp, sm, st| {
+        prev = dx_out(prev, sp, sm, st, high[i]);
         last = Some([sp, sm, st, prev]);
     });
     last.map(|s| s.to_vec())
@@ -241,7 +241,7 @@ pub fn dx_resume(
     out.reserve(n.saturating_sub(from));
     for i in from..n {
         dm_tr_step(high, low, close, i, pf, &mut s);
-        prev = dx_out(prev, s[0], s[1], s[2]);
+        prev = dx_out(prev, s[0], s[1], s[2], high[i]);
         out.push(prev);
     }
     Some(vec![s[0], s[1], s[2], prev])
@@ -285,7 +285,7 @@ pub fn adx_resume(
     out.reserve(n.saturating_sub(from));
     for i in from..n {
         dm_tr_step(high, low, close, i, pf, &mut s);
-        adx = adx_next(adx, average, dx_val(s[0], s[1], s[2]));
+        adx = adx_next(adx, average, dx_val(s[0], s[1], s[2], high[i]));
         out.push(adx);
     }
     Some(vec![s[0], s[1], s[2], adx])
@@ -347,7 +347,7 @@ pub fn adxr_resume(
     out.reserve(n.saturating_sub(from));
     for i in from..n {
         dm_tr_step(high, low, close, i, pf, &mut s);
-        adx = adx_next(adx, average, dx_val(s[0], s[1], s[2]));
+        adx = adx_next(adx, average, dx_val(s[0], s[1], s[2], high[i]));
         // Slide the window forward to include adx[i], then `win[0]` is adx[i-(period-1)].
         win.remove(0);
         win.push(adx);
@@ -382,7 +382,7 @@ pub fn plus_di_resume_one(
     let mut s = [state[0], 0.0, state[1]];
     dm_tr_step(high, low, close, row, pf, &mut s);
     next.copy_from_slice(&[s[0], s[2]]);
-    Some(di_val(s[0], s[2], period))
+    Some(di_val(s[0], s[2], period, high[row]))
 }
 
 /// Scalar single-row twin of [`minus_di_resume`]: the −DI value at `row` from
@@ -405,7 +405,7 @@ pub fn minus_di_resume_one(
     let mut s = [0.0, state[0], state[1]];
     dm_tr_step(high, low, close, row, pf, &mut s);
     next.copy_from_slice(&[s[1], s[2]]);
-    Some(di_val(s[1], s[2], period))
+    Some(di_val(s[1], s[2], period, high[row]))
 }
 
 /// Scalar single-row twin of [`dx_resume`]: the DX value at `row` from
@@ -427,7 +427,7 @@ pub fn dx_resume_one(
     let pf = period as f64;
     let mut s = [state[0], state[1], state[2]];
     dm_tr_step(high, low, close, row, pf, &mut s);
-    let dx = dx_out(state[3], s[0], s[1], s[2]);
+    let dx = dx_out(state[3], s[0], s[1], s[2], high[row]);
     next.copy_from_slice(&[s[0], s[1], s[2], dx]);
     Some(dx)
 }
@@ -452,7 +452,7 @@ pub fn adx_resume_one(
     let average = smoothing::Wilder::new(period);
     let mut s = [state[0], state[1], state[2]];
     dm_tr_step(high, low, close, row, pf, &mut s);
-    let adx = adx_next(state[3], average, dx_val(s[0], s[1], s[2]));
+    let adx = adx_next(state[3], average, dx_val(s[0], s[1], s[2], high[row]));
     next.copy_from_slice(&[s[0], s[1], s[2], adx]);
     Some(adx)
 }
@@ -483,7 +483,7 @@ pub fn adxr_resume_one(
     let mut s = [state[0], state[1], state[2]];
     dm_tr_step(high, low, close, row, pf, &mut s);
     // newest carried adx = adx[row-1] = state[3 + period - 1]; fold to get adx[row].
-    let adx = adx_next(state[3 + period - 1], average, dx_val(s[0], s[1], s[2]));
+    let adx = adx_next(state[3 + period - 1], average, dx_val(s[0], s[1], s[2], high[row]));
     // Slide the window: next = [s, adx[row-(period-1)] .. adx[row]].
     next[..3].copy_from_slice(&s);
     next[3..3 + period - 1].copy_from_slice(&state[4..3 + period]);
