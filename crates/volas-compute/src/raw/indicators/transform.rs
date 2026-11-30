@@ -44,8 +44,12 @@ pub fn medprice(high: &[f64], low: &[f64]) -> Vec<f64> {
 
 /// Batch price with its inputs known bounded when `bounded` is true.
 pub fn medprice_with(high: &[f64], low: &[f64], bounded: bool) -> Vec<f64> {
+    if bounded {
+        let high = &high[..low.len()];
+        return high.iter().zip(low).map(|(&h, &l)| medprice_of([h, l])).collect();
+    }
     let reads = |i: usize| [high[i], low[i]];
-    crate::range::compose(low.len(), 0, bounded, |i| medprice_of(reads(i)), |i| missing::term(&reads(i), crate::range::widened(reads(i), 1, medprice_of)))
+    crate::range::compose(low.len(), 0, false, |i| medprice_of(reads(i)), |i| missing::term(&reads(i), crate::range::widened(reads(i), 1, medprice_of)))
 }
 
 /// Median price of one bar, missing when an input is missing.

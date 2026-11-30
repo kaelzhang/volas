@@ -167,7 +167,7 @@ impl<'a> Operands<'a> {
             borrowed: None,
             stop_on_missing: false,
             probing: Cell::new(false),
-            input: Cell::new(Some(InputFact::Bounded)),
+            input: Cell::new(Some(InputFact::WithinBand)),
             missing: Cell::new(false),
             failed: Cell::new(false),
         }
@@ -291,14 +291,14 @@ impl<'a> Operands<'a> {
             return Ok(Cow::Borrowed(&[]));
         }
         match read.known_input_fact() {
-            Some(InputFact::Bounded) => {}
+            Some(InputFact::WithinBand) => {}
             Some(InputFact::NonFinite) if self.stop_on_missing => {
                 self.missing.set(true);
                 return Err(VolasError::Value("an input holds a missing row".into()));
             }
             Some(InputFact::NonFinite) => self.input.set(Some(InputFact::NonFinite)),
-            Some(InputFact::Finite) => {
-                if self.input.get() == Some(InputFact::Bounded) { self.input.set(Some(InputFact::Finite)); }
+            Some(fact @ (InputFact::Bounded | InputFact::Finite)) => {
+                if self.input.get().is_some_and(|known| fact > known) { self.input.set(Some(fact)); }
             }
             None => {
                 if self.input.get() != Some(InputFact::NonFinite) { self.input.set(None); }
@@ -350,15 +350,27 @@ impl<'a> Operands<'a> {
     /// The common guarantee of the recorded operands, learned through core.
     pub(crate) fn input_fact(&self) -> Option<InputFact> {
         if self.borrowed.is_some() { return None; }
-        if self.probing.get() { return Some(InputFact::Bounded); }
+        if self.probing.get() { return Some(InputFact::WithinBand); }
         if let Some(fact) = self.input.get() { return Some(fact); }
-        let fact = self.reads().map(|(_, read)| read.input_fact()).max().unwrap_or(InputFact::Bounded);
+        let fact = self.reads().map(|(_, read)| read.input_fact()).max().unwrap_or(InputFact::WithinBand);
         self.input.set(Some(fact));
         Some(fact)
     }
 
     pub(crate) fn all_bounded(&self) -> bool {
-        self.input_fact() == Some(InputFact::Bounded)
+        self.input_fact().is_some_and(InputFact::is_bounded)
+    }
+
+    /// Establish the common upper and nonzero lower bounds for a range flow.
+    pub(crate) fn input_fact_with_floor(&self) -> Option<InputFact> {
+        let fact = self.input_fact()?;
+        if fact != InputFact::Bounded { return Some(fact); }
+        let refined = self.reads().map(|(_, read)| match read.column {
+            Some(column) => column.input_fact_with_floor(),
+            None => read.input_fact().with_floor(read.view()),
+        }).max().unwrap_or(InputFact::WithinBand);
+        self.input.set(Some(refined));
+        Some(refined)
     }
 
     /// Whether every input read is a frame column known to hold no missing input.

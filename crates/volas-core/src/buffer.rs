@@ -39,6 +39,9 @@ mod shared;
 use shared::Allocation;
 use crate::missing::{self, InputFact};
 
+#[path = "buffer/input_fact.rs"]
+mod input_fact;
+
 /// What keeps a view's bytes alive.
 enum Owner<T> {
     /// A volas-owned growable allocation, shared by every view cloned from it.
@@ -52,7 +55,9 @@ const UNKNOWN: u8 = 0;
 const NO_NAN: u8 = 1;
 const SOME_NAN: u8 = 2;
 // Unknown facts over checked immutable Rust-owned ranges may be remembered.
-const IMMUTABLE_UNKNOWN: u8 = 4;
+const IMMUTABLE_UNKNOWN: u8 = 5;
+// A bounded immutable range was checked for the lower bound and did not meet it.
+const TESTED_FLOOR: u8 = 0x80;
 
 /// Where a buffer keeps its NaN fact: an atomic fact for a float element (with an unknown
 /// immutable-range marker; a query
@@ -202,7 +207,7 @@ impl<T: Element> Buffer<T> {
 
     #[inline]
     fn subrange_input_state(&self) -> u8 {
-        let state = self.input.get();
+        let state = self.input.get() & !TESTED_FLOOR;
         InputFact::from_state(state).and_then(InputFact::subrange).map_or(UNKNOWN, |fact| fact as u8)
     }
 }
@@ -363,7 +368,7 @@ mod capacity;
 impl<T: Float> Buffer<T> {
     /// The computation input fact. Remember only Rust-owned bytes.
     pub fn input_fact(&self) -> InputFact {
-        InputFact::from_state(self.input.get()).unwrap_or_else(|| self.learn_input_fact())
+        self.known_input_fact().unwrap_or_else(|| self.learn_input_fact())
     }
 
     #[cold]
@@ -386,7 +391,7 @@ impl<T: Float> Buffer<T> {
     /// The computation input fact without a scan.
     #[inline]
     pub fn known_input_fact(&self) -> Option<InputFact> {
-        InputFact::from_state(self.input.get())
+        InputFact::from_state(self.input.get() & !TESTED_FLOOR)
     }
 
     /// Whether any computation input is non-finite.
@@ -488,7 +493,7 @@ impl<T: Float> Buffer<T> {
 
     #[inline]
     fn input_after_append(&self, added: InputFact) -> u8 {
-        let before = self.input.get();
+        let before = self.input.get() & !TESTED_FLOOR;
         if before == UNKNOWN && added != InputFact::NonFinite { UNKNOWN }
         else { before.max(added as u8) }
     }
@@ -513,7 +518,7 @@ impl<T: Float> Buffer<T> {
     pub fn scatter(&mut self, positions: &[usize], value: impl Fn(usize) -> T) {
         self.own();
         let before = self.nan_state();
-        let input_before = self.input.get();
+        let input_before = self.input.get() & !TESTED_FLOOR;
         // The rows from the lowest written position on are the ones a write touches.
         let from = positions.iter().copied().min().unwrap_or(self.len);
         let w = self.writable(from);
@@ -717,7 +722,7 @@ mod tests {
 
     /// A `Borrowed` buffer that points into `v`'s data, with `v` (as an `Arc`) as
     /// the guard keeping it alive — the shape an Arrow import produces.
-    fn borrowed(v: Vec<f64>) -> Buffer<f64> {
+    pub(super) fn borrowed(v: Vec<f64>) -> Buffer<f64> {
         let arc = Arc::new(v);
         let ptr = NonNull::new(arc.as_slice().as_ptr() as *mut f64).unwrap();
         let len = arc.len();

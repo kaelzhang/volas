@@ -76,18 +76,22 @@ pub(super) fn dkx_mid_wide(prices: [f64; 4]) -> f64 {
 }
 
 /// WVAD's per-bar term `(C − O) / (H − L) · V`, with a no-flow bar at
-/// nonpositive ranges. Keep the vectorizable batch arithmetic separate from
-/// recovery when fitting erases a range or the quotient overflows.
+/// nonpositive ranges. An overflowed range must also enter recovery because its
+/// quotient could otherwise hide the overflow by rounding to zero.
 #[inline(always)]
-pub(super) fn wvad_plain([o, h, l, c, v]: [f64; 5]) -> f64 {
-    let [fo, fh, fl, fc] = crate::range::fitted::<2, _>([o, h, l, c]);
-    super::super::volume::range_flow_plain(fc - fo, fh - fl, v, h > l)
+pub(super) fn wvad_plain<const WITHIN_BAND: bool>([o, h, l, c, v]: [f64; 5]) -> f64 {
+    let range = h - l;
+    if WITHIN_BAND {
+        super::super::volume::range_flow_plain(c - o, range, v)
+    } else {
+        super::super::volume::range_flow_recoverable(c - o, range, v)
+    }
 }
 
 #[inline]
 pub(super) fn wvad_term(open: &[f64], high: &[f64], low: &[f64], close: &[f64], volume: &[f64], i: usize) -> f64 {
     let reads = [open[i], high[i], low[i], close[i], volume[i]];
-    let value = wvad_plain(reads);
+    let value = wvad_plain::<false>(reads);
     if value.is_finite() { missing::term(&reads, value) } else { wvad_wide(reads) }
 }
 

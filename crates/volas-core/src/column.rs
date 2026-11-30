@@ -398,6 +398,20 @@ impl Column {
         }
     }
 
+    /// Also establish a lower bound on nonzero values. Float64 buffers learn and
+    /// remember it on demand. Float32 and integral values have the bound by
+    /// their representation as soon as the ordinary input check passes.
+    pub fn input_fact_with_floor(&self) -> crate::missing::InputFact {
+        use crate::missing::InputFact;
+        match &self.data {
+            ColumnData::F64(v) => v.input_fact_with_floor(),
+            _ => match self.input_fact() {
+                InputFact::Bounded => InputFact::WithinBand,
+                fact => fact,
+            },
+        }
+    }
+
     /// The numeric input fact already known for a column, without a scan.
     pub fn known_input_fact(&self) -> Option<crate::missing::InputFact> {
         use crate::missing::InputFact;

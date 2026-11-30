@@ -278,10 +278,10 @@ pub fn wvad_pass<S: crate::pass::StateSink>(open: &[f64],
     volume: &[f64],
     n: usize,
     origin: usize, states: &mut S) -> Vec<f64> {
-    wvad_pass_with(open, high, low, close, volume, n, origin, false, states)
+    wvad_pass_with(open, high, low, close, volume, n, origin, None, states)
 }
 
-/// Batch pass using the caller's remembered all-finite input fact.
+/// Batch pass using the caller's remembered numeric input fact.
 #[allow(clippy::too_many_arguments)]
 pub fn wvad_pass_with<S: crate::pass::StateSink>(open: &[f64],
     high: &[f64],
@@ -289,11 +289,17 @@ pub fn wvad_pass_with<S: crate::pass::StateSink>(open: &[f64],
     close: &[f64],
     volume: &[f64],
     n: usize,
-    origin: usize, complete: bool, states: &mut S) -> Vec<f64> {
+    origin: usize, fact: Option<volas_core::missing::InputFact>, states: &mut S) -> Vec<f64> {
+    use volas_core::missing::InputFact;
     let reads = |i: usize| [open[i], high[i], low[i], close[i], volume[i]];
-    let w = missing::map_terms_recover(close.len(), complete, reads, |_, rows @ [o, h, l, c, v]| {
-        (resume::wvad_plain(rows), o + h + l + c + v)
-    }, |i| resume::wvad_wide(reads(i)));
+    let w = if fact == Some(InputFact::WithinBand) {
+        missing::map_terms(close.len(), 0, true, reads, |_, rows| resume::wvad_plain::<true>(rows))
+    } else {
+        let complete = matches!(fact, Some(InputFact::Bounded | InputFact::Finite));
+        missing::map_terms_recover(close.len(), complete, reads, |_, rows @ [o, h, l, c, v]| {
+            (resume::wvad_plain::<false>(rows), o + h + l + c + v)
+        }, |i| resume::wvad_wide(reads(i)))
+    };
     let mut out = kernels::sma_internal_pass(&w, n, origin, states);
     for x in &mut out { *x *= n as f64; }
     out

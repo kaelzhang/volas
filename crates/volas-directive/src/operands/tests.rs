@@ -40,6 +40,23 @@ fn a_read_records_a_nonfinite_fact_only_for_its_pass() {
     assert_eq!(next.reads().next().unwrap().1.known_has_nonfinite(), None);
 }
 
+#[test]
+fn narrowed_arithmetic_inputs_learn_their_own_nonzero_lower_bound() {
+    use volas_core::missing::InputFact;
+
+    let df = frame();
+    let values = [f64::from_bits(1), 1.0, 2.0];
+    let ops = Operands::over(&df, &[], 0, vec![Some(Read::prepared(
+        Cow::Borrowed(&values), Some(InputFact::Bounded),
+    ))]);
+    ops.f64(0, "close").unwrap();
+    assert_eq!(ops.input_fact_with_floor(), Some(InputFact::Bounded));
+    let rows = Operands::window(&df, &[], 1);
+    rows.f64(0, "close").unwrap();
+    assert_eq!(rows.input_fact_with_floor(), Some(InputFact::WithinBand));
+    assert_eq!(df.column("close").unwrap().known_input_fact(), None);
+}
+
 /// Every input a rerun hands out is as long as the others; a shorter one is a shape
 /// error, never a slice a kernel reads past.
 #[test]

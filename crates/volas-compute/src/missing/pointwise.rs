@@ -69,8 +69,9 @@ pub(crate) fn map_terms_packed<const K: usize>(
     map_terms_impl::<false, true, K>(len, warmup, complete, reads, value_and_witness)
 }
 
-/// Witness the output range alongside input admission, then recover only
-/// non-finite outputs. `wide` reads the original row and applies its missing rule.
+/// Recover non-finite outputs after the pointwise pass. The output scan uses the
+/// shared SIMD finiteness check, leaving the complete-input value loop unencumbered.
+/// `wide` reads the original row and applies its missing rule.
 #[inline(always)]
 pub(crate) fn map_terms_recover<const K: usize>(
     len: usize,
@@ -79,15 +80,8 @@ pub(crate) fn map_terms_recover<const K: usize>(
     value_and_witness: impl Fn(usize, [f64; K]) -> (f64, f64),
     wide: impl Fn(usize) -> f64,
 ) -> Vec<f64> {
-    let output = std::cell::Cell::new(Finiteness::default());
-    let mut out = map_terms_packed(len, 0, complete, reads, |i, row| {
-        let (value, witness) = value_and_witness(i, row);
-        let mut fact = output.get();
-        fact.record(value);
-        output.set(fact);
-        (value, witness)
-    });
-    if !output.get().all_finite() {
+    let mut out = map_terms_packed(len, 0, complete, reads, value_and_witness);
+    if super::any_missing(&out) {
         crate::range::settle(&mut out, 0, wide);
     }
     out

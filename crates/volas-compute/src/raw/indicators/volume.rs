@@ -183,8 +183,15 @@ pub fn adosc_resume(
 
 /// A bar's range-normalised flow. A nonpositive range carries zero flow.
 #[inline(always)]
-pub(super) fn range_flow_plain(location: f64, range: f64, volume: f64, positive_range: bool) -> f64 {
-    std::hint::select_unpredictable(positive_range, location / range * volume, 0.0)
+pub(super) fn range_flow_plain(location: f64, range: f64, volume: f64) -> f64 {
+    std::hint::select_unpredictable(range > 0.0, location / range * volume, 0.0)
+}
+
+/// An overflowing range can hide a recoverable flow by rounding it to zero.
+#[inline(always)]
+pub(super) fn range_flow_recoverable(location: f64, range: f64, volume: f64) -> f64 {
+    let value = range_flow_plain(location, range, volume);
+    std::hint::select_unpredictable(range == f64::INFINITY, f64::NAN, value)
 }
 
 #[inline(always)]
@@ -193,23 +200,31 @@ fn money_flow_location(high: f64, low: f64, close: f64) -> f64 {
 }
 
 /// Money flow before recovery, and the close location used as a witness for
-/// missing prices. Select on the original range so a positive range rounded
-/// to zero by fitting produces a non-finite output for the repair pass.
+/// missing prices. Form the differences unscaled, preserving subnormal inputs.
 #[inline(always)]
 pub(super) fn money_flow_volume_parts(high: f64, low: f64, close: f64, volume: f64) -> (f64, f64) {
-    let [h, l, c] = crate::range::fitted::<4, _>([high, low, close]);
-    let location = money_flow_location(h, l, c);
-    (range_flow_plain(location, h - l, volume, high > low), location)
+    let location = money_flow_location(high, low, close);
+    (range_flow_recoverable(location, high - low, volume), location)
 }
 
 /// Money flow for a running total's first pass. A non-finite flow leaves the
 /// total non-finite, so the ordinary loop needs no check on its quotient.
 #[inline(always)]
 fn money_flow_plain(high: f64, low: f64, close: f64, volume: f64) -> f64 {
-    let [h, l, c] = crate::range::fitted::<4, _>([high, low, close]);
-    let range = h - l;
-    if range > 0.0 { money_flow_location(h, l, c) / range * volume }
-    else { money_flow_no_range(high, low, close, volume) }
+    let range = high - low;
+    // A positive finite result has a bit pattern in 1..INFINITY. A single
+    // unsigned comparison excludes both signed zeros and non-finite ranges.
+    if range.to_bits().wrapping_sub(1) < f64::INFINITY.to_bits() - 1 {
+        money_flow_location(high, low, close) / range * volume
+    } else {
+        money_flow_exception(high, low, close, volume, range)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn money_flow_exception(high: f64, low: f64, close: f64, volume: f64, range: f64) -> f64 {
+    if range == f64::INFINITY { f64::NAN } else { missing::term(&[high, low, close, volume], 0.0) }
 }
 
 /// Money flow for a continuation or for the repair of a non-finite batch term.
@@ -217,13 +232,6 @@ fn money_flow_plain(high: f64, low: f64, close: f64, volume: f64) -> f64 {
 pub(super) fn money_flow_volume(high: f64, low: f64, close: f64, volume: f64) -> f64 {
     let value = money_flow_plain(high, low, close, volume);
     if value.is_finite() { value } else { money_flow_wide(high, low, close, volume) }
-}
-
-#[cold]
-#[inline(never)]
-fn money_flow_no_range(high: f64, low: f64, close: f64, volume: f64) -> f64 {
-    if high > low { money_flow_wide(high, low, close, volume) }
-    else { missing::term(&[high, low, close, volume], 0.0) }
 }
 
 /// Form a non-finite term again using the original denominator when fitting
@@ -280,6 +288,7 @@ pub fn adosc(
     if n == 0 || fast == 0 || slow == 0 {
         return out; // an EMA over no bar is no average
     }
+    let (high, low, volume) = (&high[..n], &low[..n], &volume[..n]);
     // Fuse the Chaikin A/D line into the oscillator's single pass: accumulate the A/D
     // value on the fly and feed both EMAs, so the intermediate A/D array is never
     // materialised (TA-Lib computes ADOSC in one pass).
@@ -373,8 +382,10 @@ pub fn iii(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64>
 /// Intraday intensity with the common numeric fact of its input columns.
 pub fn iii_with(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], fact: Option<volas_core::missing::InputFact>) -> Vec<f64> {
     use volas_core::missing::InputFact;
-    if fact == Some(InputFact::Bounded) {
-        return iii_bounded(high, low, close, volume);
+    match fact {
+        Some(InputFact::WithinBand) => return iii_bounded::<true>(high, low, close, volume),
+        Some(InputFact::Bounded) => return iii_bounded::<false>(high, low, close, volume),
+        _ => {}
     }
     let reads = |i: usize| [high[i], low[i], close[i], volume[i]];
     missing::map_terms_recover(close.len(), fact == Some(InputFact::Finite), reads, |_, [h, l, c, v]| {
@@ -383,13 +394,22 @@ pub fn iii_with(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], fact: 
     }, |i| money_flow_volume(high[i], low[i], close[i], volume[i]))
 }
 
+/// The band guarantees that a nonzero difference is at least 2⁻⁴⁵². A
+/// close-location numerator is at most 2⁴⁰², so the quotient stays finite.
 #[inline(never)]
-fn iii_bounded(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> {
+fn iii_bounded<const WITHIN_BAND: bool>(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> {
     let n = close.len();
+    if WITHIN_BAND {
+        return (0..n).map(|i| {
+            let (h, l, c, v) = (high[i], low[i], close[i], volume[i]);
+            range_flow_plain(money_flow_location(h, l, c), h - l, v)
+        }).collect();
+    }
     high[..n].iter().zip(&low[..n]).zip(close).zip(&volume[..n]).map(|(((&h, &l), &c), &v)| {
+        let location = money_flow_location(h, l, c);
         let range = h - l;
-        let value = crate::range::ratio_product_bounded(money_flow_location(h, l, c), range, v);
-        std::hint::select_unpredictable(range > 0.0, value, 0.0)
+        let flow = crate::range::ratio_product_bounded(location, range, v);
+        std::hint::select_unpredictable(range > 0.0, flow, 0.0)
     }).collect()
 }
 

@@ -82,6 +82,17 @@ fn prior_levels(
     let (low, close) = (&low[..n], &close[..n]);
     let level = |[h, l, c]: [f64; 3]| value(base(h, l, c), h, l);
     let reads = |i: usize| [high[i - 1], low[i - 1], close[i - 1]];
+    if n <= 5 {
+        // One-row refreshes read at most five rows with the prior-bar lookback.
+        // Form the short result once, using the full recovery on exceptional inputs.
+        let mut out = [f64::NAN; 5];
+        for (i, slot) in out[..n].iter_mut().enumerate().skip(1) {
+            let value = level(reads(i));
+            if !bounded && !value.is_finite() { return prior_levels_checked(n, reads, level); }
+            *slot = value;
+        }
+        return out[..n].to_vec();
+    }
     if bounded {
         crate::range::compose_rows(n, 1, |i| level(reads(i)))
     } else {

@@ -213,12 +213,16 @@ every magnitude a float holds, on every path:
   - a *price midpoint* uses `(a + b) / 2` while the sum fits, and `a / 2 + b / 2` if
     it overflows. This applies to the Ichimoku lines, Donchian, MIDPOINT and MIDPRICE,
     and to the price midpoints within EMV, SMI, Supertrend and TTM Squeeze;
-  - a *ratio* — of a bar's differences (BOP, the close location of AD / ADOSC / CMF /
-    III, WVAD, the ACCBANDS factor) or of window sums (CHOP, Vortex, BRAR, VR) — is
+  - a *ratio* — of a bar's differences (BOP, the ACCBANDS factor) or of
+    window sums (CHOP, Vortex, BRAR, VR) — is
     formed from its operands scaled by the power of two `2⁻ᵏ` that fits their sums into
     the range (`2ᵏ` at least the number of terms); the ratio does not see the exact
     scaling for normal operands. Recovery rereads a subnormal range at its
     original scale if fitting erased it or the quotient overflowed;
+  - WVAD and the AD close-location flows (AD, ADOSC, CMF and III) form their
+    differences at the original scale while they fit. This keeps subnormal price
+    differences. An overflowing difference or quotient goes through the range
+    recovery;
   - a *ratio times a factor* (the flows of AD, ADOSC, CMF, III and WVAD, and
     the PVT, NVI and PVI updates, Williams %R and beta's return rescaling)
     changes the order of operations or scales the operands when a quotient

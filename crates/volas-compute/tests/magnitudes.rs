@@ -40,6 +40,27 @@ fn intraday_intensity_recovers_flow_when_the_close_location_quotient_overflows()
     // needs its original subnormal bits, so restore only the location's scale.
     assert_eq!(ind::iii(&[f64::from_bits(2)], &low, &[2f64.powi(1023)], &[f64::from_bits(1)]), [2f64.powi(1023)]);
     assert_eq!(ind::iii(&[4.0 * f64::MIN_POSITIVE], &low, &close, &[2f64.powi(-20)]), [2f64.powi(1021)]);
+
+    // In the same batch, unscaled quotients would produce either infinity or,
+    // at zero volume, NaN. Both need the bounded magnitude recovery.
+    let mut volumes = [2f64.powi(-20); 11];
+    volumes[1] = 0.0;
+    let mut expected = [2f64.powi(1023); 11];
+    expected[1] = 0.0;
+    assert_eq!(ind::iii_with(&[high[0]; 11], &[0.0; 11], &[close[0]; 11], &volumes, Some(InputFact::Bounded)), expected);
+}
+
+#[test]
+fn close_location_flows_keep_their_subnormal_price_differences() {
+    use volas_core::missing::InputFact;
+
+    let tiny = f64::from_bits(1);
+    let [high, low, close, volume] = [[4.0 * tiny], [0.0], [tiny], [1.0]];
+    for fact in [None, Some(InputFact::Finite), Some(InputFact::Bounded)] {
+        assert_eq!(ind::iii_with(&high, &low, &close, &volume, fact), [-0.5], "{fact:?}");
+    }
+    assert_eq!(ind::ad(&high, &low, &close, &volume), [-0.5]);
+    assert_eq!(ind::cmf(&high, &low, &close, &volume, 1, 0), [-0.5]);
 }
 
 #[test]
@@ -58,6 +79,22 @@ fn wvad_recovers_a_finite_flow_from_a_tiny_range() {
     assert_eq!(ind::wvad(&[0.0], &[4.0 * f64::MIN_POSITIVE], &[0.0], &[2f64.powi(20)], &[2f64.powi(-20)], 1, 0), [2f64.powi(1020)]);
     let extreme = 2f64.powi(1023);
     assert_eq!(ind::wvad(&[-extreme], &[f64::from_bits(3)], &[0.0], &[extreme], &[f64::from_bits(1)], 1, 0), [(extreme / 3.0) * 2.0]);
+}
+
+#[test]
+fn wvad_keeps_the_smallest_close_open_difference() {
+    use volas_core::missing::InputFact;
+
+    let tiny = f64::from_bits(1);
+    let [open, high, low, close, volume] = [[0.0], [4.0 * tiny], [0.0], [tiny], [1.0]];
+    let want = 0.25;
+    let batch = ind::wvad(&open, &high, &low, &close, &volume, 1, 0);
+    assert_eq!(batch, [want]);
+    let admitted = ind::wvad_pass_with(&open, &high, &low, &close, &volume, 1, 0, Some(InputFact::Bounded), &mut ());
+    assert_eq!(admitted, [want]);
+    let state = ind::wvad_state(&[], &[], &[], &[], &[], 1, 0).unwrap();
+    let mut next = state.clone();
+    assert_eq!(ind::wvad_step(&open, &high, &low, &close, &volume, 1, 0, &state, &mut next), Some(want));
 }
 
 #[test]
@@ -115,14 +152,35 @@ fn williams_percent_r_does_not_overflow_the_range_reciprocal() {
 
 #[test]
 fn ease_of_movement_keeps_the_subnormal_flow_of_a_tiny_nonflat_bar() {
+    use volas_core::missing::InputFact;
+
     let high = [1.0, f64::MIN_POSITIVE];
     let low = [1.0, 0.0];
     let volume = [1.0, 1e10];
     let out = ind::emv(&high, &low, &volume, 1, 0);
     assert_eq!(out[1], -f64::MIN_POSITIVE / 100.0);
+    for fact in [InputFact::Bounded, InputFact::Finite] {
+        let batch = ind::emv_pass_with(&high, &low, &volume, 1, 0, Some(fact), &mut ());
+        assert_eq!(batch[1].to_bits(), out[1].to_bits());
+    }
     let prev = ind::emv_state(&high[..1], &low[..1], &volume[..1], 1, 0).unwrap();
     let mut next = vec![0.0; prev.len()];
     assert_eq!(ind::emv_step(&high, &low, &volume, 1, 1, &prev, &mut next), Some(out[1]));
+}
+
+#[test]
+fn swing_recovery_keeps_its_state_when_stepped_through_the_limit_ratio_overflow() {
+    let open = [0.0, 0.0];
+    let high = [0.0, 1e100];
+    let low = [0.0, -1e100];
+    let close = [0.0, 0.0];
+    let limit = 1e-300;
+    let state = ind::asi_final_state(&open[..1], &high[..1], &low[..1], &close[..1], limit).unwrap();
+    let mut next = state.clone();
+    assert!(ind::asi_resume_one(&open, &high, &low, &close, limit, 2, &state, &mut next).is_none());
+    assert_eq!(ind::asi_resume_one(&open, &high, &low, &close, limit, 1, &state, &mut next), Some(0.0));
+    let fresh = ind::asi_final_state(&open, &high, &low, &close, limit).unwrap();
+    assert_eq!(next, fresh);
 }
 
 /// A deterministic random walk around 100.

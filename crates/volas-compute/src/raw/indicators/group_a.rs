@@ -206,15 +206,13 @@ pub fn chop(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize) -
     // index.
     let fit = crate::range::fit(n.max(2));
     let scale = n as f64 * fit;
-    let mut sum_tr = kernels::sma_internal(&tr, n, origin);
-    for x in &mut sum_tr { *x *= scale; }
-    let hh = super::hhv(high, n);
-    let ll = super::llv(low, n);
+    let sum_tr = kernels::sma_internal(&tr, n, origin);
+    let (hh, ll) = kernels::rolling_max_min(&high[..close.len()], &low[..close.len()], n);
     let denom = (n as f64).log10();
     (0..close.len())
         .map(|i| {
             let range = hh[i] * fit - ll[i] * fit;
-            100.0 * (sum_tr[i] / range).log10() / denom
+            100.0 * (sum_tr[i] * scale / range).log10() / denom
         })
         .collect()
 }
@@ -266,9 +264,10 @@ pub fn emv_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], volume: &[
 pub fn emv_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[f64], volume: &[f64], n: usize, origin: usize, fact: Option<volas_core::missing::InputFact>, states: &mut S) -> Vec<f64> {
     use volas_core::missing::InputFact;
     let emv1 = match fact {
-        Some(InputFact::Bounded) => emv_terms::<true, true>(high, low, volume),
-        Some(InputFact::Finite) => emv_terms::<true, false>(high, low, volume),
-        _ => emv_terms::<false, false>(high, low, volume),
+        Some(InputFact::WithinBand) => emv_terms::<true, true, true>(high, low, volume),
+        Some(InputFact::Bounded) => emv_terms::<true, true, false>(high, low, volume),
+        Some(InputFact::Finite) => emv_terms::<true, false, false>(high, low, volume),
+        _ => emv_terms::<false, false, false>(high, low, volume),
     };
     kernels::sma_internal_pass(&emv1, n, origin, states)
 }
@@ -276,7 +275,7 @@ pub fn emv_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[f64], volum
 // Keep the numerical pass separate from the SMA and state-publication frame so
 // their live arguments do not prevent vectorisation. This is one call per column.
 #[inline(never)]
-fn emv_terms<const COMPLETE: bool, const BOUNDED: bool>(high: &[f64], low: &[f64], volume: &[f64]) -> Vec<f64> {
+fn emv_terms<const COMPLETE: bool, const BOUNDED: bool, const WITHIN_BAND: bool>(high: &[f64], low: &[f64], volume: &[f64]) -> Vec<f64> {
     let len = high.len();
     if len < 2 { return vec![f64::NAN; len]; }
     // Admit the slice lengths once. The original pass reads both through len;
@@ -288,12 +287,23 @@ fn emv_terms<const COMPLETE: bool, const BOUNDED: bool>(high: &[f64], low: &[f64
     let mut previous_midpoint = crate::range::midpoint_with::<BOUNDED>(high[0], low[0]);
     for i in 1..len {
         let midpoint = crate::range::midpoint_with::<BOUNDED>(high[i], low[i]);
-        let (value, witness) = emv_value_parts(midpoint - previous_midpoint, high[i], low[i], volume[i]);
-        if !COMPLETE { finiteness.record(witness); }
+        let distance = midpoint - previous_midpoint;
+        let (value, witness) = if COMPLETE {
+            let (_, _, ratio) = emv_box(high[i], low[i], volume[i]);
+            (distance / ratio, ratio)
+        } else {
+            emv_value_parts(distance, high[i], low[i], volume[i])
+        };
+        if !WITHIN_BAND { finiteness.record(witness); }
         out.set(i, value);
         previous_midpoint = midpoint;
     }
     if !finiteness.all_finite() {
+        if COMPLETE {
+            let mut values = out.finish();
+            emv_recover_zeros(&mut values, high, low, volume);
+            return values;
+        }
         missing::repair_slots(len, 1, |i| [high[i], low[i], high[i - 1], low[i - 1], volume[i]], |i, value| out.set(i, value));
     }
     out.finish()
@@ -796,14 +806,31 @@ fn emv_parts([high, low, prior_high, prior_low, volume]: [f64; 5]) -> (f64, f64)
 
 #[inline(always)]
 fn emv_value_parts(distance: f64, high: f64, low: f64, volume: f64) -> (f64, f64) {
-    const SCALE: f64 = 100_000_000.0;
-    let scaled_volume = volume / SCALE;
-    let range = high - low;
-    let ratio = scaled_volume / range;
+    let (range, scaled_volume, ratio) = emv_box(high, low, volume);
     let value = if ratio.is_infinite() { emv_wide(distance, range, scaled_volume, ratio) } else { distance / ratio };
     // A missing price makes distance non-finite; a missing volume then also
     // makes this witness non-finite. Overflow from finite prices stays IEEE.
     (value, distance + volume)
+}
+
+#[inline(always)]
+fn emv_box(high: f64, low: f64, volume: f64) -> (f64, f64, f64) {
+    const SCALE: f64 = 100_000_000.0;
+    let scaled_volume = volume / SCALE;
+    let range = high - low;
+    (range, scaled_volume, scaled_volume / range)
+}
+
+/// With finite inputs an overflowed box can only hide a recoverable term if
+/// the midpoint distance was finite. Its provisional output is then signed zero.
+#[cold]
+#[inline(never)]
+fn emv_recover_zeros(values: &mut [f64], high: &[f64], low: &[f64], volume: &[f64]) {
+    for (i, value) in values.iter_mut().enumerate().skip(1) {
+        if *value == 0.0 {
+            *value = emv_value(high, low, volume, i);
+        }
+    }
 }
 
 /// The box ratio overflowed although a non-flat bar can still move by a

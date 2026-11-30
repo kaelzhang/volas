@@ -230,7 +230,7 @@ pub(super) fn dispatch(
             let low = ops.f64(2, "low")?;
             let close = ops.f64(3, "close")?;
             let volume = ops.f64(4, "volume")?;
-            f64col(ind::wvad_pass_with(&open, &high, &low, &close, &volume, arg_usize(args, 0), ops.origin(), ops.clean(), &mut ()))
+            f64col(ind::wvad_pass_with(&open, &high, &low, &close, &volume, arg_usize(args, 0), ops.origin(), ops.input_fact_with_floor(), &mut ()))
         }
         ("cdp", sub) => {
             let high = ops.f64(0, "high")?;

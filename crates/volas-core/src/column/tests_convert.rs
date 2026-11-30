@@ -19,6 +19,17 @@ fn overflow_err<T: std::fmt::Debug>(r: Result<T>) -> bool {
 }
 
 #[test]
+fn narrow_float_and_integer_columns_keep_their_input_band_after_widening() {
+    use crate::missing::InputFact;
+
+    let smallest = Column::f32(vec![f32::from_bits(1), -0.0, f32::MAX]);
+    assert_eq!(smallest.input_fact_with_floor(), InputFact::WithinBand);
+    assert_eq!(Column::i64(vec![0, 1, -1]).input_fact_with_floor(), InputFact::WithinBand);
+    let missing = Column::f32(vec![0.0, f32::NEG_INFINITY]);
+    assert_eq!(missing.input_fact_with_floor(), InputFact::NonFinite);
+}
+
+#[test]
 fn exactness_predicates() {
     assert_eq!(i64_to_f64_exact(1 << 60), Some((1u64 << 60) as f64));
     assert_eq!(i64_to_f64_exact(B), None);

@@ -161,7 +161,7 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
             let h = ops.f64(0, "high").ok()?;
             let l = ops.f64(1, "low").ok()?;
             let v = ops.f64(2, "volume").ok()?;
-            KernelPass::run_marked(marks, |s| ind::emv_pass_with(&h, &l, &v, p(0), origin, ops.input_fact(), s))
+            KernelPass::run_marked(marks, |s| ind::emv_pass_with(&h, &l, &v, p(0), origin, ops.input_fact_with_floor(), s))
         }
         ("cmf" | "ultosc", _) => {
             let h = ops.f64(0, "high").ok()?;
@@ -181,7 +181,7 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
             let c = ops.f64(3, "close").ok()?;
             if cmd.name == "wvad" {
                 let v = ops.f64(4, "volume").ok()?;
-                KernelPass::run_marked(marks, |s| ind::wvad_pass_with(&o, &h, &l, &c, &v, p(0), origin, ops.clean(), s))
+                KernelPass::run_marked(marks, |s| ind::wvad_pass_with(&o, &h, &l, &c, &v, p(0), origin, ops.input_fact_with_floor(), s))
             } else {
                 KernelPass::run_marked(marks, |s| match (cmd.name, sub) {
                     ("relative_vigor", None) => ind::relative_vigor_pass_with(&o, &h, &l, &c, p(0), origin, ops.all_bounded(), s),

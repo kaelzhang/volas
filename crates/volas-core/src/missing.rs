@@ -9,12 +9,18 @@ pub fn is_missing(x: f64) -> bool {
 /// Inclusive magnitude limit of an admitted column.
 pub const INPUT_MAGNITUDE_LIMIT: f64 = f64::from_bits((1023 + 400) << 52);
 
+/// Inclusive lower magnitude of nonzero cells in an admitted band.
+pub const INPUT_MAGNITUDE_FLOOR: f64 = f64::from_bits((1023 - 400) << 52);
+
 /// What is known about the f64 values read from a numeric column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum InputFact {
+    /// Like `Bounded`, and every nonzero magnitude is at least
+    /// [`INPUT_MAGNITUDE_FLOOR`].
+    WithinBand = 1,
     /// All values are finite and within [`INPUT_MAGNITUDE_LIMIT`].
-    Bounded = 1,
+    Bounded,
     /// All values are finite, without an upper magnitude guarantee.
     Finite,
     /// At least one value is non-finite.
@@ -25,10 +31,29 @@ impl InputFact {
     #[inline]
     pub(crate) fn from_state(state: u8) -> Option<Self> {
         match state {
-            1 => Some(Self::Bounded),
-            2 => Some(Self::Finite),
-            3 => Some(Self::NonFinite),
+            1 => Some(Self::WithinBand),
+            2 => Some(Self::Bounded),
+            3 => Some(Self::Finite),
+            4 => Some(Self::NonFinite),
             _ => None,
+        }
+    }
+
+    /// Whether every cell is finite and inside the inclusive upper bound.
+    #[inline]
+    pub fn is_bounded(self) -> bool {
+        self <= Self::Bounded
+    }
+
+    /// Test the lower bound when an upper bound is already known for `values`.
+    /// The returned fact applies to these same values.
+    pub fn with_floor(self, values: &[f64]) -> Self {
+        if self != Self::Bounded { return self; }
+        let in_band = |x: f64| (x == 0.0) | (x.abs() >= INPUT_MAGNITUDE_FLOOR);
+        if values.chunks(16).all(|block| block.iter().fold(true, |all, &x| all & in_band(x))) {
+            Self::WithinBand
+        } else {
+            self
         }
     }
 

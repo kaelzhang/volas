@@ -118,7 +118,7 @@ pub(super) fn dispatch(
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let volume = ops.f64(2, "volume")?;
-            f64col(ind::emv_pass_with(&high, &low, &volume, arg_usize(args, 0), ops.origin(), ops.input_fact(), &mut ()))
+            f64col(ind::emv_pass_with(&high, &low, &volume, arg_usize(args, 0), ops.origin(), ops.input_fact_with_floor(), &mut ()))
         }
         ("mass_index", _) => {
             let high = ops.f64(0, "high")?;
@@ -268,7 +268,7 @@ pub(super) fn dispatch(
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
             let volume = ops.f64(3, "volume")?;
-            f64col(ind::iii_with(&high, &low, &close, &volume, ops.input_fact()))
+            f64col(ind::iii_with(&high, &low, &close, &volume, ops.input_fact_with_floor()))
         }
         ("kcw", _) => {
             let high = ops.f64(0, "high")?;

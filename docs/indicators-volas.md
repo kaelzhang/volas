@@ -683,7 +683,8 @@ wvad:<period>@<open>,<high>,<low>,<close>,<volume>
 A volume-weighted gauge of intraday buying vs selling power:
 `Σₙ( (C − O) / (H − L) × V )`. Positive means buyers dominated the open-to-close range,
 negative means sellers. A bar without range (`high == low`) adds 0, the AD / CMF
-convention.
+convention. The flow uses the original price differences while they are
+representable, including subnormal differences.
 
 - **period?** `int=24`
 - **open? / high? / low? / close? / volume?** `str` the input columns.
