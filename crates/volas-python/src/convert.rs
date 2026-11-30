@@ -354,7 +354,7 @@ pub(crate) fn is_bool_scalar(v: &Bound<'_, PyAny>) -> bool {
 pub(crate) fn position_key(key: &Bound<'_, PyAny>) -> PyResult<Option<isize>> {
     // a plain `int` — every position a loop reads — is settled by its exact type
     if key.is_exact_instance_of::<pyo3::types::PyInt>() {
-        return Ok(key.extract::<isize>().ok());
+        return applies(key.extract::<isize>());
     }
     if is_bool_scalar(key) {
         return Err(PyTypeError::new_err(
@@ -362,7 +362,7 @@ pub(crate) fn position_key(key: &Bound<'_, PyAny>) -> PyResult<Option<isize>> {
              (a list, array or Series of bools)",
         ));
     }
-    Ok(key.extract::<isize>().ok())
+    applies(key.extract::<isize>())
 }
 
 /// One position of a scalar accessor (`df.iat[i, j]`): an integer, never a bool.
@@ -588,7 +588,7 @@ pub(crate) fn timestamp_zone(key: &Bound<'_, PyAny>) -> PyResult<Zone> {
         }
         return Ok(Zone::Naive);
     }
-    if key.extract::<i64>().is_ok() || crate::coerce::numpy_time_value(key, "M").is_some() {
+    if applies(key.extract::<i64>())?.is_some() || crate::coerce::numpy_time_value(key, "M").is_some() {
         return Ok(Zone::Unzoned);
     }
     Ok(Zone::Naive)
@@ -674,7 +674,7 @@ pub(crate) fn parse_ts_in_tz(key: &Bound<'_, PyAny>, tz: &Tz) -> PyResult<i64> {
     if key.is_instance_of::<pyo3::types::PyDate>() {
         return crate::scalar::datetime_instant(key, tz);
     }
-    if let Ok(i) = key.extract::<i64>() {
+    if let Some(i) = applies(key.extract::<i64>())? {
         // a bool is not an epoch count (`True` is not "1 ns after the epoch"); a plain
         // `int`, the live bar's epoch, is told apart by its exact type alone
         if !key.is_exact_instance_of::<pyo3::types::PyInt>() && is_bool_scalar(key) {

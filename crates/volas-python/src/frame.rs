@@ -447,7 +447,12 @@ impl PyDataFrame {
         // a missing `other` (default) or an explicit NA / NaN fill is a dtype-
         // preserving all-NA fill — the typed scalar (str / Timestamp / number /
         // bool) path runs per column otherwise (C2/C4), mirroring the Series surface.
-        let na_like = other.map(is_na_like_py).unwrap_or(true);
+        // The fill is read once, whatever the data: a value that is no fill raises even
+        // where every cell is kept.
+        let fill = match other {
+            Some(o) if !is_na_like_py(o)? => Some(FillScalar::of(o)?),
+            _ => None,
+        };
         let cols = base
             .columns()
             .iter()
@@ -464,10 +469,8 @@ impl PyDataFrame {
                     return Ok(keep_col.clone());
                 }
                 let kd = keep_col.dtype();
-                let (other_col, target) = if na_like {
-                    (Column::na_of(kd, keep_col.len()), kd)
-                } else {
-                    let (oc, odt) = scalar_fill_col(other.unwrap(), kd, keep_col.len())?;
+                let (other_col, target) = if let Some(fill) = &fill {
+                    let (oc, odt) = fill.column(kd, keep_col.len())?;
                     // a float column absorbs any fill; a same-dtype fill keeps that
                     // dtype; a mixed numeric fill promotes by the supertype.
                     let target = if kd.is_float() || kd == odt {
@@ -476,6 +479,8 @@ impl PyDataFrame {
                         binary_supertype(kd, odt)
                     };
                     (oc, target)
+                } else {
+                    (Column::na_of(kd, keep_col.len()), kd)
                 };
                 keep_col.select(&c, &other_col, target).map_err(pyerr)
             })

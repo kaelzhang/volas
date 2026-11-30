@@ -284,6 +284,28 @@ impl Column {
         Ok(out)
     }
 
+    /// The cells of `parts`, one after another, as one column (a DataFrame reduction
+    /// over every cell, pandas `axis=None`): of their one dtype when they share it,
+    /// else of their supertype, every value converted losslessly (contract #20 / #26
+    /// — an integer past the float's exact range raises rather than rounding). No
+    /// parts make an empty float64 column.
+    pub fn concat(parts: &[&Column]) -> Result<Column> {
+        let target = match parts.split_first() {
+            None => DType::F64,
+            Some((first, rest)) if rest.iter().all(|p| p.dtype() == first.dtype()) => first.dtype(),
+            Some(_) => parts.iter().map(|p| p.dtype()).reduce(binary_supertype).unwrap_or(DType::F64),
+        };
+        let mut out = Column::na_of(target, 0);
+        for part in parts {
+            if part.dtype() == target {
+                out.append(part)?;
+            } else {
+                out.append(&part.convert_lossless(target)?)?;
+            }
+        }
+        Ok(out)
+    }
+
     /// Whether the values are floats (`F64` / `F32`) rather than integer-like.
     fn is_float_like(&self) -> bool {
         self.dtype().is_float()

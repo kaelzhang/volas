@@ -31,4 +31,8 @@ _wrong_fact: str = _directive_facts("ema:2", ["close"])["shadows"]  # type: igno
 
 df["close"].sum(axis=1)  # type: ignore[arg-type]
 df["close"].std(out=np.empty(1))  # type: ignore[arg-type]
+df["close"].sum(keepdims=True)  # type: ignore[arg-type]
+df.sum(axis=1)  # type: ignore[call-overload]
+df.mean(axis=None, dtype="float32")  # type: ignore[call-overload]
+df.count(axis=None)  # type: ignore[arg-type]
 df.tz_localize(8)  # type: ignore[arg-type]

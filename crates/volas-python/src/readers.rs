@@ -90,7 +90,7 @@ pub fn read_csv(
         Some(obj) => {
             if let Ok(s) = obj.extract::<String>() {
                 vec![s]
-            } else if let Ok(v) = obj.extract::<Vec<String>>() {
+            } else if let Some(v) = crate::coerce::applies(obj.extract::<Vec<String>>())? {
                 v
             } else {
                 return Err(PyTypeError::new_err(
@@ -128,7 +128,7 @@ pub fn read_csv(
         None => None,
         Some(ic) => Some(if let Ok(s) = ic.extract::<String>() {
             s
-        } else if let Ok(i) = ic.extract::<isize>() {
+        } else if let Some(i) = crate::coerce::applies(ic.extract::<isize>())? {
             table.names()[norm_idx(i, table.names().len())?].clone()
         } else {
             return Err(PyTypeError::new_err(

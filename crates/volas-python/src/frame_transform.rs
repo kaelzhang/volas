@@ -144,7 +144,9 @@ impl PyDataFrame {
         if limit.is_some_and(|l| l < 0) {
             return Err(PyValueError::new_err("limit must be >= 0"));
         }
-        let na_like = is_na_like_py(value);
+        // the fill is read once, whatever the data: a value that is no fill raises even
+        // on a frame without holes
+        let fill = if is_na_like_py(value)? { None } else { Some(FillScalar::of(value)?) };
         let cols = view
             .columns()
             .iter()
@@ -169,10 +171,8 @@ impl PyDataFrame {
                         }
                     })
                     .collect();
-                let (other_col, target) = if na_like {
-                    (Column::na_of(kd, n), kd)
-                } else {
-                    let (oc, odt) = scalar_fill_col(value, kd, n)?;
+                let (other_col, target) = if let Some(fill) = &fill {
+                    let (oc, odt) = fill.column(kd, n)?;
                     // a float column absorbs any fill; a same-dtype fill keeps that
                     // dtype; a mixed numeric fill promotes by the supertype.
                     let target = if kd.is_float() || kd == odt {
@@ -181,6 +181,8 @@ impl PyDataFrame {
                         binary_supertype(kd, odt)
                     };
                     (oc, target)
+                } else {
+                    (Column::na_of(kd, n), kd)
                 };
                 c.select(&keep, &other_col, target).map_err(pyerr)
             })

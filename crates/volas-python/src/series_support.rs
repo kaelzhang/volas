@@ -47,11 +47,11 @@ pub(crate) fn series_rhs_col(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<C
         // unknown), dtype-preserved — consistent with column-NA propagation and
         // with accepting np.nan. Broadcast an all-NA column of the series' dtype.
         Ok(Column::na_of(s.data().dtype(), s.len()))
-    } else if let Ok(b) = other.extract::<bool>() {
+    } else if let Some(b) = applies(other.extract::<bool>())? {
         Ok(Column::i64(vec![b as i64; s.len()]))
-    } else if let Ok(i) = other.extract::<i64>() {
+    } else if let Some(i) = applies(other.extract::<i64>())? {
         Ok(Column::i64(vec![i; s.len()]))
-    } else if let Ok(x) = other.extract::<f64>() {
+    } else if let Some(x) = applies(other.extract::<f64>())? {
         Ok(Column::f64(vec![x; s.len()]))
     } else {
         Err(PyTypeError::new_err(
@@ -204,12 +204,19 @@ pub(crate) fn cmp_scalar_col(v: &Bound<'_, PyAny>, dtype: DType, n: usize) -> Py
             Ok(Column::str(vec![s; n]))
         }
         DType::Datetime => Ok(Column::datetime(vec![parse_ts(v)?; n])),
-        _ if v.extract::<bool>().is_ok() => Ok(Column::bool(vec![v.extract::<bool>()?; n])),
-        _ if v.extract::<i64>().is_ok() => Ok(Column::i64(vec![v.extract::<i64>()?; n])),
-        // a float, or an integer past int64 that float64 holds exactly (else a
-        // TypeError: comparing against a rounded value would be silently wrong)
-        _ if v.extract::<f64>().is_ok() => Ok(broadcast(&scalar_to_column(v, DType::F64)?, n)),
-        _ => Err(PyTypeError::new_err("unsupported operand for a comparison")),
+        _ => {
+            if let Some(b) = applies(v.extract::<bool>())? {
+                Ok(Column::bool(vec![b; n]))
+            } else if let Some(i) = applies(v.extract::<i64>())? {
+                Ok(Column::i64(vec![i; n]))
+            } else if applies(v.extract::<f64>())?.is_some() {
+                // a float, or an integer past int64 that float64 holds exactly (else a
+                // TypeError: comparing against a rounded value would be silently wrong)
+                Ok(broadcast(&scalar_to_column(v, DType::F64)?, n))
+            } else {
+                Err(PyTypeError::new_err("unsupported operand for a comparison"))
+            }
+        }
     }
 }
 
@@ -285,121 +292,141 @@ pub(crate) fn bool_mask_key<'a>(
         }
         return Ok(Some(BoolMask(bits)));
     }
-    match key.extract::<Vec<bool>>() {
-        Ok(m) if !m.is_empty() => Ok(Some(BoolMask(m))),
+    match applies(key.extract::<Vec<bool>>())? {
+        Some(m) if !m.is_empty() => Ok(Some(BoolMask(m))),
         _ => Ok(None),
     }
 }
 
-/// Resolve the `other` argument of `where` / `mask` to a length-`n` fill column
-/// plus the dtype it contributes to the result. A scalar broadcasts (its dtype is
-/// value-based: an integral value contributes int); a Series contributes its own
-/// dtype (index-aligned); the default (`None`) fills a dtype-preserving NA.
-pub(crate) fn where_other_resolve(
-    other: Option<&Bound<'_, PyAny>>,
-    s: &Series,
-) -> PyResult<(Column, DType)> {
-    let n = s.len();
-    match other {
-        // the default `other` is a dtype-preserving all-NA column (str -> NA str,
-        // datetime -> NaT, int/bool -> their NA), so a str/datetime `where` keeps
-        // its kept values instead of funneling them to NaN.
-        None => {
-            let dt = s.data().dtype();
-            Ok((Column::na_of(dt, n), dt))
-        }
-        // an explicit `None` / `NaN` / `volas.NA` fill is the same dtype-preserving
-        // NA as the default, so `where(mask, volas.NA)` keeps the column's dtype.
-        Some(o) if is_na_like_py(o) => {
-            let dt = s.data().dtype();
-            Ok((Column::na_of(dt, n), dt))
-        }
-        Some(o) => {
-            if let Ok(ser) = o.extract::<PyRef<PySeries>>() {
-                require_aligned(s.index(), ser.inner.index())?;
-                let dt = ser.inner.data().dtype();
-                return Ok((ser.inner.data().clone(), dt));
+/// The `other` argument of `where` / `mask` / `fillna`, read once before any cell
+/// needs it: a missing value (the default `None`, `NaN`, `volas.NA`) is a dtype-
+/// preserving NA fill, a Series contributes its own column (index-aligned), and any
+/// other value must be a [`FillScalar`]. Reading it does not depend on the data, so a
+/// value that is no fill — or a misaligned Series — raises even where every cell is
+/// kept, and an error the value's own conversion raises propagates.
+pub(crate) enum Fill<'a, 'py> {
+    Na,
+    Series(Column),
+    Scalar(FillScalar<'a, 'py>),
+}
+
+impl<'a, 'py> Fill<'a, 'py> {
+    pub(crate) fn of(other: Option<&'a Bound<'py, PyAny>>, s: &Series) -> PyResult<Self> {
+        match other {
+            None => Ok(Fill::Na),
+            Some(o) if is_na_like_py(o)? => Ok(Fill::Na),
+            Some(o) => {
+                if let Ok(ser) = o.extract::<PyRef<PySeries>>() {
+                    require_aligned(s.index(), ser.inner.index())?;
+                    return Ok(Fill::Series(ser.inner.data().clone()));
+                }
+                Ok(Fill::Scalar(FillScalar::of(o)?))
             }
-            scalar_fill_col(o, s.data().dtype(), n)
+        }
+    }
+
+    /// The length-`n` fill column for a `dtype` column, plus the dtype it contributes.
+    pub(crate) fn column(&self, dtype: DType, n: usize) -> PyResult<(Column, DType)> {
+        match self {
+            // the default fill is a dtype-preserving all-NA column (str -> NA str,
+            // datetime -> NaT, int/bool -> their NA), so a str/datetime `where` keeps
+            // its kept values instead of funneling them to NaN.
+            Fill::Na => Ok((Column::na_of(dtype, n), dtype)),
+            Fill::Series(col) => Ok((col.clone(), col.dtype())),
+            Fill::Scalar(scalar) => scalar.column(dtype, n),
         }
     }
 }
 
-/// Resolve a scalar `other` fill to a length-`n` column typed to the target
-/// `dtype`, plus the dtype it contributes. The shared typed-scalar rule for both
-/// the Series and the (per-column) DataFrame `where` / `mask` / `fillna` surfaces:
-/// a str scalar into a str column, a Timestamp / datetime string into a datetime
-/// column, a bool/number into a numeric-family column. An incompatible scalar (a
-/// number into a str or datetime column) is a `TypeError` — never a silent
-/// numeric -> non-numeric coercion (C4).
-pub(crate) fn scalar_fill_col(
-    o: &Bound<'_, PyAny>,
-    dtype: DType,
-    n: usize,
-) -> PyResult<(Column, DType)> {
-    match dtype {
-        DType::Utf8 => {
-            let v = o.extract::<String>().map_err(|_| {
-                PyTypeError::new_err("fill for a str column must be a string")
-            })?;
-            Ok((Column::str(vec![v; n]), DType::Utf8))
-        }
-        DType::Datetime => {
-            // a bare number is not a datetime — require an instant (a volas.Timestamp,
-            // a datetime / date, an np.datetime64) or a datetime string (parse_ts
-            // reads them all); reject the rest so a number cannot silently become an
-            // epoch-ns instant.
-            if !crate::coerce::is_datetime_like(o) && o.extract::<String>().is_err() {
-                return Err(PyTypeError::new_err(
-                    "fill for a datetime column must be a Timestamp, a datetime or a datetime string, not a number",
-                ));
+/// What a scalar fill is, decided by the value alone ([`FillScalar::of`]).
+enum FillKind {
+    Text(String),
+    /// A `Timestamp`, `datetime` / `date` or `np.datetime64`, parsed for the datetime
+    /// column it fills.
+    Instant,
+    Bool(bool),
+    Int(i64),
+    /// A float, or an integer past int64 that float64 holds exactly.
+    Float(f64),
+}
+
+/// A scalar fill: the shared typed-scalar rule of the Series and the (per-column)
+/// DataFrame `where` / `mask` / `fillna` surfaces. The value is read once: a value of
+/// none of the fill kinds is a `TypeError` whatever the data, and only `TypeError` /
+/// `OverflowError` mean "not this kind" ([`applies`]) — an error the value's own
+/// conversion raises (`__float__`, `__index__`) propagates. Per column ([`column`])
+/// a str scalar fills a str column, an instant or a datetime string a datetime column,
+/// a bool / number a numeric-family column; an incompatible scalar (a number into a
+/// str or datetime column) is a `TypeError` — never a silent numeric -> non-numeric
+/// coercion (C4).
+///
+/// [`column`]: FillScalar::column
+pub(crate) struct FillScalar<'a, 'py> {
+    value: &'a Bound<'py, PyAny>,
+    kind: FillKind,
+}
+
+impl<'a, 'py> FillScalar<'a, 'py> {
+    pub(crate) fn of(value: &'a Bound<'py, PyAny>) -> PyResult<Self> {
+        let kind = if let Ok(text) = value.extract::<String>() {
+            FillKind::Text(text)
+        } else if crate::coerce::is_datetime_like(value) {
+            FillKind::Instant
+        } else if let Some(b) = applies(value.extract::<bool>())? {
+            FillKind::Bool(b)
+        } else if let Some(i) = applies(value.extract::<i64>())? {
+            FillKind::Int(i)
+        } else if applies(value.extract::<f64>())?.is_some() {
+            FillKind::Float(scalar_to_column(value, DType::F64)?.to_f64_vec()[0])
+        } else {
+            return Err(PyTypeError::new_err(format!(
+                "fill must be a number, a bool, a string, an instant, volas.NA or a Series, not {}",
+                value.get_type().name()?
+            )));
+        };
+        Ok(FillScalar { value, kind })
+    }
+
+    /// The scalar broadcast to `n` rows for a `dtype` column, plus the dtype it
+    /// contributes.
+    pub(crate) fn column(&self, dtype: DType, n: usize) -> PyResult<(Column, DType)> {
+        let not_numeric = || PyTypeError::new_err("fill must be a number, a matching-dtype scalar, or a Series");
+        match (dtype, &self.kind) {
+            (DType::Utf8, FillKind::Text(text)) => Ok((Column::str(vec![text.clone(); n]), DType::Utf8)),
+            (DType::Utf8, _) => Err(PyTypeError::new_err("fill for a str column must be a string")),
+            // a bare number is not a datetime: an instant or a datetime string only, so
+            // a number cannot silently become an epoch-ns instant.
+            (DType::Datetime, FillKind::Instant | FillKind::Text(_)) => {
+                Ok((Column::datetime(vec![parse_ts(self.value)?; n]), DType::Datetime))
             }
-            let ts = parse_ts(o)?;
-            Ok((Column::datetime(vec![ts; n]), DType::Datetime))
-        }
-        // a bool column keeps bool for a bool fill or a 0/1 numeric fill; any other
-        // number promotes the (numeric-family) bool column to float — matching
-        // Column::fillna, so the Series and DataFrame surfaces agree on bool fills.
-        DType::Bool => {
-            if let Ok(b) = o.extract::<bool>() {
-                return Ok((Column::bool(vec![b; n]), DType::Bool));
+            (DType::Datetime, _) => Err(PyTypeError::new_err(
+                "fill for a datetime column must be a Timestamp, a datetime or a datetime string, not a number",
+            )),
+            (_, FillKind::Text(_) | FillKind::Instant) => Err(not_numeric()),
+            // F40 (decision 4): a bool column stays bool — a bool or 0/1 fills it; any
+            // other number is an error, never a silent promotion to float (C3/C4).
+            (DType::Bool, FillKind::Bool(b)) => Ok((Column::bool(vec![*b; n]), DType::Bool)),
+            (DType::Bool, FillKind::Int(i)) if *i == 0 || *i == 1 => Ok((Column::bool(vec![*i == 1; n]), DType::Bool)),
+            (DType::Bool, FillKind::Float(x)) if *x == 0.0 || *x == 1.0 => Ok((Column::bool(vec![*x != 0.0; n]), DType::Bool)),
+            (DType::Bool, _) => Err(PyTypeError::new_err("fill for a bool column must be a bool (or 0/1)")),
+            // a numeric column with a bool fill contributes bool (value-based promotion).
+            (_, FillKind::Bool(b)) => Ok((Column::bool(vec![*b; n]), DType::Bool)),
+            // an integer fill is carried as int64, exactly (contract #26: never via
+            // float64, so 2**53 + 1 stays itself); the select converts it losslessly.
+            // F1: it contributes the narrowest int width that fits, so an i32 column
+            // filled with an integer stays int32 (# C2), not widened to int64.
+            (_, FillKind::Int(i)) => {
+                let dt = if dtype == DType::I32 && i32::try_from(*i).is_ok() { DType::I32 } else { DType::I64 };
+                Ok((Column::i64(vec![*i; n]), dt))
             }
-            let x = o.extract::<f64>().map_err(|_| {
-                PyTypeError::new_err("fill must be a number, a matching-dtype scalar, or a Series")
-            })?;
-            // F40 (decision 4): a bool column stays bool — 0/1 fills it; any other
-            // number is an error, never a silent promotion to float (C3/C4 honesty).
-            if x == 0.0 || x == 1.0 {
-                Ok((Column::bool(vec![x != 0.0; n]), DType::Bool))
-            } else {
-                Err(PyTypeError::new_err("fill for a bool column must be a bool (or 0/1)"))
+            (_, FillKind::Float(x)) => {
+                let dt = match dtype {
+                    DType::I32 if fits(DType::I32, *x) => DType::I32,
+                    _ if fits(DType::I64, *x) => DType::I64,
+                    _ => DType::F64,
+                };
+                Ok((Column::f64(vec![*x; n]), dt))
             }
-        }
-        // a numeric column with a bool fill contributes bool (value-based promotion).
-        _ if o.extract::<bool>().is_ok() => {
-            Ok((Column::bool(vec![o.extract::<bool>()?; n]), DType::Bool))
-        }
-        // an integer fill is carried as int64, exactly (contract #26: never via
-        // float64, so 2**53 + 1 stays itself); the select converts it losslessly.
-        // F1: it contributes the narrowest int width that fits, so an i32 column
-        // filled with an integer stays int32 (# C2), not widened to int64.
-        _ if o.extract::<i64>().is_ok() => {
-            let i = o.extract::<i64>()?;
-            let dt = if dtype == DType::I32 && i32::try_from(i).is_ok() { DType::I32 } else { DType::I64 };
-            Ok((Column::i64(vec![i; n]), dt))
-        }
-        _ => {
-            o.extract::<f64>().map_err(|_| {
-                PyTypeError::new_err("fill must be a number, a matching-dtype scalar, or a Series")
-            })?;
-            // a float (or an integer past int64 that float64 holds exactly)
-            let x = scalar_to_column(o, DType::F64)?.to_f64_vec()[0];
-            let dt = match dtype {
-                DType::I32 if fits(DType::I32, x) => DType::I32,
-                _ if fits(DType::I64, x) => DType::I64,
-                _ => DType::F64,
-            };
-            Ok((Column::f64(vec![x; n]), dt))
         }
     }
 }
@@ -412,13 +439,13 @@ pub(crate) fn series_logical(s: &Series, other: &Bound<'_, PyAny>, op: BoolOp) -
         o.inner.data().clone()
     } else if let Some(values) = array_operand(s, other)? {
         values
-    } else if is_na_like_py(other) {
+    } else if is_na_like_py(other)? {
         // a missing scalar (None / NaN / volas.NA / pd.NA) is an unknown truth
         // value: Kleene NA, never a present `NaN != 0 == True` (contract #27)
         Column::na_of(DType::Bool, n)
-    } else if let Ok(b) = other.extract::<bool>() {
+    } else if let Some(b) = applies(other.extract::<bool>())? {
         Column::bool(vec![b; n])
-    } else if let Ok(x) = other.extract::<f64>() {
+    } else if let Some(x) = applies(other.extract::<f64>())? {
         Column::bool(vec![x != 0.0; n])
     } else {
         return Err(PyTypeError::new_err(

@@ -114,6 +114,24 @@ CONVERSIONS = {
     'iloc cell': lambda df: df.iloc.__setitem__((0, 0), Floats()),
     'masked rows': lambda df: df.__setitem__(df['a'] > 1, Floats()),
     'replacement': lambda df: df['a'].replace(1.0, Floats()),
+    'arithmetic operand': lambda df: df['a'] + Floats(),
+    'reflected arithmetic operand': lambda df: Floats() * df['i'],
+    'comparison operand': lambda df: df['a'] > Floats(),
+    'equality operand': lambda df: df['a'] == Floats(),
+    'logical operand': lambda df: (df['a'] > 1) & Floats(),
+    'series fill': lambda df: df['a'].fillna(Floats()),
+    'frame fill': lambda df: df.fillna(Floats()),
+    'where fill': lambda df: df['a'].where(df['a'] > 1, Floats()),
+    'mask fill': lambda df: df['a'].mask(df['a'] > 5, Floats()),
+    'frame where fill': lambda df: df.where(df.isna(), Floats()),
+    'frame mask fill': lambda df: df.mask(df.isna(), Floats()),
+    'frame key': lambda df: df[Iterates()],
+    'series key': lambda df: df['a'][Iterates()],
+    'loc row key': lambda df: df.loc[Iterates()],
+    'loc label list': lambda df: df.loc[[Indexes()]],
+    'iloc row': lambda df: df.iloc[Indexes()],
+    'iloc rows': lambda df: df.iloc[[Indexes()]],
+    'series iloc': lambda df: df['a'].iloc[Indexes()],
 }
 
 
@@ -123,6 +141,78 @@ def test_an_error_raised_by_a_value_being_converted_propagates(name):
     with pytest.raises(Boom):
         CONVERSIONS[name](df)
     assert df.columns == ['a', 'i', 's'] and df['a'].to_list() == [1.0, 2.0] and len(df) == 2
+
+
+SWEPT = {
+    'missing-value check': lambda df, csv: df['a'].where(df['a'] > 1, Floats()),
+    'label slice step': lambda df, csv: df.loc[0:1:Indexes()],
+    'text-index slice bound': lambda df, csv: DataFrame({'a': [1.0]}, index=['x']).loc[Indexes():],
+    'label zone': lambda df, csv: DataFrame({'a': [1.0]}, index=[Indexes()]),
+    'timestamp offset': lambda df, csv: volas.Timestamp(0) + Indexes(),
+    'csv missing markers': lambda df, csv: volas.read_csv(csv, na_values=Iterates()),
+    'csv index column': lambda df, csv: volas.read_csv(csv, index_col=Indexes()),
+    'masked column tuple': lambda df, csv: DataFrame({'a': ([1, 2], Iterates(), 'int64')}),
+}
+
+
+@pytest.mark.parametrize('name', SWEPT)
+def test_every_other_converter_lets_the_value_s_own_error_through(name, tmp_path):
+    csv = tmp_path / 'a.csv'
+    csv.write_text('a\n1\n')
+    with pytest.raises(Boom):
+        SWEPT[name](_frame(), str(csv))
+
+
+def _holes():
+    return DataFrame({'a': [1.0, None], 'i': [1, None], 's': ['x', None]})
+
+
+FILLS = {
+    'series fill': lambda df: df['a'].fillna(Floats()),
+    'int series fill': lambda df: df['i'].fillna(Indexes()),
+    'frame fill': lambda df: df.fillna(Floats()),
+    'where fill': lambda df: df['a'].where(df['a'].notna(), Floats()),
+    'frame where fill': lambda df: df.where(df.notna(), Floats()),
+}
+
+
+@pytest.mark.parametrize('name', FILLS)
+def test_a_fill_raising_while_it_converts_propagates_where_it_fills_a_hole(name):
+    df = _holes()
+    with pytest.raises(Boom):
+        FILLS[name](df)
+    assert df['a'].isna().to_list() == [False, True]
+
+
+IGNORED_FILLS = {
+    'series fill': lambda df, v: df['a'].fillna(v),
+    'frame fill': lambda df, v: df.fillna(v),
+    'where fill': lambda df, v: df['a'].where(df['a'] > 0, v),
+    'mask fill': lambda df, v: df['a'].mask(df['a'] > 5, v),
+    'frame where fill': lambda df, v: df.where(df.notna(), v),
+    'frame mask fill': lambda df, v: df.mask(df.isna(), v),
+}
+
+
+@pytest.mark.parametrize('name', IGNORED_FILLS)
+def test_a_value_that_is_no_fill_raises_even_when_no_cell_is_filled(name):
+    # a frame without holes / a condition that keeps every cell fills nothing, yet
+    # the value is still read: whether it is a fill at all does not depend on the data
+    df = _frame()
+    with pytest.raises(TypeError, match='fill must be'):
+        IGNORED_FILLS[name](df, object())
+    with pytest.raises(Boom):
+        IGNORED_FILLS[name](df, Floats())
+    assert IGNORED_FILLS[name](df, 0.0)['a' if name.startswith('frame') else slice(None)].to_list() == [1.0, 2.0]
+
+
+def test_a_misaligned_series_fill_raises_even_when_no_cell_is_filled():
+    s = _frame()['a']
+    other = DataFrame({'a': [5.0, 6.0]}, index=[7, 8])['a']
+    with pytest.raises(ValueError, match='different indexes'):
+        s.where(s > 0, other)
+    with pytest.raises(ValueError, match='different indexes'):
+        s.fillna(other)
 
 
 def test_a_reentrant_write_inside_a_conversion_surfaces_as_its_runtime_error():

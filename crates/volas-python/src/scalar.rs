@@ -64,7 +64,7 @@ fn delta_ns(delta: &Bound<'_, PyAny>) -> PyResult<i64> {
     if crate::convert::is_bool_scalar(delta) {
         return Err(unsupported());
     }
-    if let Ok(n) = delta.extract::<i64>() {
+    if let Some(n) = crate::coerce::applies(delta.extract::<i64>())? {
         return Ok(n);
     }
     if delta.is_instance_of::<pyo3::types::PyDelta>() {

@@ -9,13 +9,22 @@ use volas_core::{
 
 #[allow(unused_imports)]
 use crate::*;
+use crate::reduction::{self, Axis, NumpyArgs, Of, Over};
 
 #[pymethods]
 impl PyDataFrame {
 
+    // Each reduction takes the pandas `axis` and the arguments NumPy passes
+    // ([`crate::reduction`]): `axis=0` (the default) reduces each column to a Series
+    // indexed by column name, `axis=None` reduces every cell of the columns a
+    // per-column reduction reads ([`whole`](Self::whole)) to one scalar — the Series
+    // reduction of their cells, so `np.sum(df)` is the sum of every cell.
+
     /// Per-column count of non-missing values (pandas `count`) -> a Series indexed
     /// by column name (`int64`), reading each column's validity.
-    pub(crate) fn count(&self) -> PyResult<PySeries> {
+    #[pyo3(signature = (axis = Axis::Index))]
+    pub(crate) fn count(&self, axis: Axis) -> PyResult<PySeries> {
+        per_column("count", &axis)?;
         let view = self.read()?;
         let df = view.as_ref();
         let names: Vec<String> = df.names().to_vec();
@@ -25,48 +34,85 @@ impl PyDataFrame {
         })
     }
 
-    /// Per-column sum (pandas `df.sum()`; str / datetime skipped, bool counts), in the columns'
+    /// Sum (pandas `df.sum()`; str / datetime skipped, bool counts), in the columns'
     /// own dtype: an all-int frame sums in int64, exactly, and an int64 overflow
     /// raises.
-    pub(crate) fn sum(&self) -> PyResult<PySeries> {
-        self.reduce_typed(|c| c.sum().map(|s| (s.dtype(), s)))
+    #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, keepdims = false))]
+    pub(crate) fn sum(&self, py: Python<'_>, axis: Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, keepdims: bool) -> PyResult<Py<PyAny>> {
+        match every_cell("sum", &axis, NumpyArgs { dtype, out, keepdims })? {
+            Over::EveryCell => self.whole()?.sum(py, Axis::Cells, None, None, false),
+            Over::EachColumn => boxed(py, self.reduce_typed(|c| c.sum().map(|s| (s.dtype(), s)))?),
+        }
     }
-    /// Per-column product (pandas `df.prod()`), typed like `sum`.
-    pub(crate) fn prod(&self) -> PyResult<PySeries> {
-        self.reduce_typed(|c| c.prod().map(|s| (s.dtype(), s)))
+    /// Product (pandas `df.prod()`), typed like `sum`.
+    #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, keepdims = false))]
+    pub(crate) fn prod(&self, py: Python<'_>, axis: Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, keepdims: bool) -> PyResult<Py<PyAny>> {
+        match every_cell("prod", &axis, NumpyArgs { dtype, out, keepdims })? {
+            Over::EveryCell => self.whole()?.prod(py, Axis::Cells, None, None, false),
+            Over::EachColumn => boxed(py, self.reduce_typed(|c| c.prod().map(|s| (s.dtype(), s)))?),
+        }
     }
-    /// Per-column NaN-skipping mean (pandas `df.mean()`).
-    pub(crate) fn mean(&self) -> PyResult<PySeries> {
-        self.try_reduce_with(|s| s.mean_f64())
+    /// NaN-skipping mean (pandas `df.mean()`).
+    #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, keepdims = false))]
+    pub(crate) fn mean(&self, py: Python<'_>, axis: Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, keepdims: bool) -> PyResult<Py<PyAny>> {
+        match every_cell("mean", &axis, NumpyArgs { dtype, out, keepdims })? {
+            Over::EveryCell => self.whole()?.mean(py, Axis::Cells, None, None, false),
+            Over::EachColumn => boxed(py, self.try_reduce_with(|s| s.mean_f64())?),
+        }
     }
-    /// Per-column sample variance (ddof=1, pandas `df.var()`).
-    pub(crate) fn var(&self) -> PyResult<PySeries> {
-        self.try_reduce_with(|s| s.var_f64())
+    /// Variance over `n - ddof` (pandas `df.var()`): the sample variance by default
+    /// (`ddof=1`), the population one for `ddof=0` (what `np.var(df)` asks for).
+    #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, ddof = 1, keepdims = false))]
+    pub(crate) fn var(&self, py: Python<'_>, axis: Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, ddof: usize, keepdims: bool) -> PyResult<Py<PyAny>> {
+        match every_cell("var", &axis, NumpyArgs { dtype, out, keepdims })? {
+            Over::EveryCell => self.whole()?.var(py, Axis::Cells, None, None, ddof, false),
+            Over::EachColumn => boxed(py, self.try_reduce_with(|s| s.var_ddof_f64(ddof))?),
+        }
     }
-    /// Per-column sample standard deviation (pandas `df.std()`).
-    pub(crate) fn std(&self) -> PyResult<PySeries> {
-        self.try_reduce_with(|s| s.std_f64())
+    /// Standard deviation, the square root of [`var`](Self::var) with the same `ddof`
+    /// (pandas `df.std()`; `np.std(df)` asks for `ddof=0`).
+    #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, ddof = 1, keepdims = false))]
+    pub(crate) fn std(&self, py: Python<'_>, axis: Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, ddof: usize, keepdims: bool) -> PyResult<Py<PyAny>> {
+        match every_cell("std", &axis, NumpyArgs { dtype, out, keepdims })? {
+            Over::EveryCell => self.whole()?.std(py, Axis::Cells, None, None, ddof, false),
+            Over::EachColumn => boxed(py, self.try_reduce_with(|s| s.std_ddof_f64(ddof))?),
+        }
     }
-    /// Per-column NaN-skipping median (pandas `df.median()`).
-    pub(crate) fn median(&self) -> PyResult<PySeries> {
-        self.try_reduce_with(|s| s.quantile_f64(0.5))
+    /// NaN-skipping median (pandas `df.median()`).
+    #[pyo3(signature = (axis = Axis::Index))]
+    pub(crate) fn median(&self, py: Python<'_>, axis: Axis) -> PyResult<Py<PyAny>> {
+        match every_cell("median", &axis, NumpyArgs::default())? {
+            Over::EveryCell => self.whole()?.median(py),
+            Over::EachColumn => boxed(py, self.try_reduce_with(|s| s.quantile_f64(0.5))?),
+        }
     }
     /// Per-column `q`-quantile (pandas `df.quantile(q)`).
-    #[pyo3(signature = (q = 0.5))]
-    pub(crate) fn quantile(&self, q: f64) -> PyResult<PySeries> {
+    #[pyo3(signature = (q = 0.5, axis = Axis::Index))]
+    pub(crate) fn quantile(&self, q: f64, axis: Axis) -> PyResult<PySeries> {
+        per_column("quantile", &axis)?;
         self.try_reduce_with(|s| s.quantile_f64(q))
     }
-    /// Per-column minimum (pandas `df.min()`; numeric columns), in the columns'
-    /// own dtype: an all-int frame stays int, exactly.
-    pub(crate) fn min(&self) -> PyResult<PySeries> {
-        self.reduce_typed(|c| Ok((c.dtype(), c.extreme(false))))
+    /// Minimum (pandas `df.min()`; numeric columns), in the columns' own dtype: an
+    /// all-int frame stays int, exactly.
+    #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, keepdims = false))]
+    pub(crate) fn min(&self, py: Python<'_>, axis: Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, keepdims: bool) -> PyResult<Py<PyAny>> {
+        match every_cell("min", &axis, NumpyArgs { dtype, out, keepdims })? {
+            Over::EveryCell => self.whole()?.min(py, Axis::Cells, None, None, false),
+            Over::EachColumn => boxed(py, self.reduce_typed(|c| Ok((c.dtype(), c.extreme(false))))?),
+        }
     }
-    /// Per-column maximum (pandas `df.max()`), typed like `min`.
-    pub(crate) fn max(&self) -> PyResult<PySeries> {
-        self.reduce_typed(|c| Ok((c.dtype(), c.extreme(true))))
+    /// Maximum (pandas `df.max()`), typed like `min`.
+    #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, keepdims = false))]
+    pub(crate) fn max(&self, py: Python<'_>, axis: Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, keepdims: bool) -> PyResult<Py<PyAny>> {
+        match every_cell("max", &axis, NumpyArgs { dtype, out, keepdims })? {
+            Over::EveryCell => self.whole()?.max(py, Axis::Cells, None, None, false),
+            Over::EachColumn => boxed(py, self.reduce_typed(|c| Ok((c.dtype(), c.extreme(true))))?),
+        }
     }
     /// Per-column count of distinct present values (pandas `df.nunique()`).
-    pub(crate) fn nunique(&self) -> PyResult<PySeries> {
+    #[pyo3(signature = (axis = Axis::Index))]
+    pub(crate) fn nunique(&self, axis: Axis) -> PyResult<PySeries> {
+        per_column("nunique", &axis)?;
         let view = self.read()?;
         let df = view.as_ref();
         let names: Vec<String> = df.names().to_vec();
@@ -85,38 +131,61 @@ impl PyDataFrame {
             inner: Series::new(None, Column::i64(counts), Arc::new(Index::new(None, volas_core::IndexKind::Str(names)).map_err(pyerr)?)).map_err(pyerr)?,
         })
     }
-    /// Per-column truthiness `any` (pandas `df.any()`): a present, non-zero /
-    /// True / non-empty cell counts.
-    pub(crate) fn any(&self) -> PyResult<PySeries> {
-        Self::bool_reduce(&self.read()?, true)
+    /// Truthiness `any` (pandas `df.any()`): a present, non-zero / True / non-empty
+    /// cell counts.
+    #[pyo3(signature = (axis = Axis::Index, out = None, keepdims = false))]
+    pub(crate) fn any(&self, py: Python<'_>, axis: Axis, out: Option<&Bound<'_, PyAny>>, keepdims: bool) -> PyResult<Py<PyAny>> {
+        match every_cell("any", &axis, NumpyArgs { dtype: None, out, keepdims })? {
+            Over::EveryCell => self.whole()?.any(py, Axis::Cells, None, false),
+            Over::EachColumn => boxed(py, Self::bool_reduce(&self.read()?, true)?),
+        }
     }
-    /// Per-column truthiness `all` (pandas `df.all()`), NA-skipping.
-    pub(crate) fn all(&self) -> PyResult<PySeries> {
-        Self::bool_reduce(&self.read()?, false)
+    /// Truthiness `all` (pandas `df.all()`), NA-skipping.
+    #[pyo3(signature = (axis = Axis::Index, out = None, keepdims = false))]
+    pub(crate) fn all(&self, py: Python<'_>, axis: Axis, out: Option<&Bound<'_, PyAny>>, keepdims: bool) -> PyResult<Py<PyAny>> {
+        match every_cell("all", &axis, NumpyArgs { dtype: None, out, keepdims })? {
+            Over::EveryCell => self.whole()?.all(py, Axis::Cells, None, false),
+            Over::EachColumn => boxed(py, Self::bool_reduce(&self.read()?, false)?),
+        }
     }
     /// Per-column index label of the maximum (pandas `df.idxmax()`).
-    pub(crate) fn idxmax(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    #[pyo3(signature = (axis = Axis::Index))]
+    pub(crate) fn idxmax(&self, py: Python<'_>, axis: Axis) -> PyResult<Py<PyAny>> {
+        per_column("idxmax", &axis)?;
         Self::idx_extreme(py, &self.read()?, true)
     }
     /// Per-column index label of the minimum (pandas `df.idxmin()`).
-    pub(crate) fn idxmin(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    #[pyo3(signature = (axis = Axis::Index))]
+    pub(crate) fn idxmin(&self, py: Python<'_>, axis: Axis) -> PyResult<Py<PyAny>> {
+        per_column("idxmin", &axis)?;
         Self::idx_extreme(py, &self.read()?, false)
     }
 
-    // --- column-wise reductions (-> a Series indexed by column name; numeric and
-    // bool columns, pandas df.sem() etc.). -------------------------------------
+    // --- the moment statistics (numeric and bool columns, pandas df.sem() etc.). ---
 
-    /// Per-column standard error of the mean (pandas `sem`).
-    pub(crate) fn sem(&self) -> PyResult<PySeries> {
-        self.reduce_cols("sem", stats::sem)
+    /// Standard error of the mean (pandas `sem`).
+    #[pyo3(signature = (axis = Axis::Index))]
+    pub(crate) fn sem(&self, py: Python<'_>, axis: Axis) -> PyResult<Py<PyAny>> {
+        match every_cell("sem", &axis, NumpyArgs::default())? {
+            Over::EveryCell => self.whole()?.sem(py),
+            Over::EachColumn => boxed(py, self.reduce_cols("sem", stats::sem)?),
+        }
     }
-    /// Per-column unbiased skewness (pandas `skew`).
-    pub(crate) fn skew(&self) -> PyResult<PySeries> {
-        self.reduce_cols("skew", stats::skew)
+    /// Unbiased skewness (pandas `skew`).
+    #[pyo3(signature = (axis = Axis::Index))]
+    pub(crate) fn skew(&self, py: Python<'_>, axis: Axis) -> PyResult<Py<PyAny>> {
+        match every_cell("skew", &axis, NumpyArgs::default())? {
+            Over::EveryCell => self.whole()?.skew(py),
+            Over::EachColumn => boxed(py, self.reduce_cols("skew", stats::skew)?),
+        }
     }
-    /// Per-column unbiased excess kurtosis (pandas `kurt`).
-    pub(crate) fn kurt(&self) -> PyResult<PySeries> {
-        self.reduce_cols("kurt", stats::kurt)
+    /// Unbiased excess kurtosis (pandas `kurt`).
+    #[pyo3(signature = (axis = Axis::Index))]
+    pub(crate) fn kurt(&self, py: Python<'_>, axis: Axis) -> PyResult<Py<PyAny>> {
+        match every_cell("kurt", &axis, NumpyArgs::default())? {
+            Over::EveryCell => self.whole()?.kurt(py),
+            Over::EachColumn => boxed(py, self.reduce_cols("kurt", stats::kurt)?),
+        }
     }
 
     /// Per-column summary statistics over the numeric columns (pandas `describe`):
@@ -161,7 +230,35 @@ impl PyDataFrame {
     }
 }
 
+/// What a frame reduction defined over every cell reduces over ([`reduction::over`]).
+fn every_cell(name: &str, axis: &Axis, numpy: NumpyArgs<'_, '_>) -> PyResult<Over> {
+    reduction::over(Of::DataFrame { every_cell: true }, name, axis, numpy)
+}
+
+/// Check the axis of a frame reduction pandas defines per column only (`axis=None`
+/// raises, as in pandas).
+fn per_column(name: &str, axis: &Axis) -> PyResult<()> {
+    reduction::over(Of::DataFrame { every_cell: false }, name, axis, NumpyArgs::default()).map(|_| ())
+}
+
+/// A per-column result as the Python object a reduction returns.
+fn boxed(py: Python<'_>, series: PySeries) -> PyResult<Py<PyAny>> {
+    Ok(Py::new(py, series)?.into_any())
+}
+
 impl PyDataFrame {
+    /// Every cell of the columns a per-column reduction reads ([`frame::reduces`]:
+    /// numeric and bool; text and datetime are skipped), column after column, as one
+    /// Series in their supertype ([`Column::concat`]) — what `axis=None` reduces.
+    fn whole(&self) -> PyResult<PySeries> {
+        let view = self.read()?;
+        let df = view.as_ref();
+        let parts: Vec<&Column> = df.columns().iter().filter(|c| crate::frame::reduces(c)).collect();
+        let data = Column::concat(&parts).map_err(pyerr)?;
+        let index = Index::new(None, IndexKind::Range { start: 0, len: data.len() }).map_err(pyerr)?;
+        Ok(PySeries { inner: Series::new(None, data, Arc::new(index)).map_err(pyerr)? })
+    }
+
     /// Per-reducible-column (`frame::reduces`, like `reduce_cols`) typed reduce:
     /// `op` gives each column's `(contributed dtype, value)` and the result Series
     /// is assembled by the core [`Column::from_scalars`] — the supertype of the
