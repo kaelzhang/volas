@@ -50,6 +50,7 @@ fn every_read_term_treats_either_infinity_as_nan() {
             }
         }
     }
-    // An overflow of the kernel's own arithmetic from finite inputs keeps IEEE.
-    assert!(ind::avgprice(&[f64::MAX], &[f64::MAX], &[f64::MAX], &[f64::MAX])[0].is_infinite());
+    // An overflow of the kernel's own arithmetic from finite inputs is no missing
+    // value: the average price of a bar at the largest float is that float.
+    assert_eq!(ind::avgprice(&[f64::MAX], &[f64::MAX], &[f64::MAX], &[f64::MAX])[0], f64::MAX);
 }

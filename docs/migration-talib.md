@@ -111,9 +111,15 @@ it, the departure is deliberate and listed here.
 - **Zero tests are exact.** TA-Lib's `TA_IS_ZERO` treats any `|x| < 1e-14` as zero, a
   threshold in price units (MFI's is `total < 1.0`, in volume units). volas tests exact
   zero in RSI and CMO (`avgGain + avgLoss`), PPO (the slow average), NATR (the close),
-  CORREL / BETA (the variances) and MFI (the money-flow total). Both give the same result
-  on a flat series; on a tiny-priced series (FX-scale returns, prices scaled by `1e-15`)
+  CORREL / BETA (the variances and the prior price of a return), MFI (the money-flow
+  total), BOP (the bar's range), ACCBANDS (`high + low`), ULTOSC (the window's sum of
+  true ranges) and KAMA (the sum of one-bar changes). Both give the same result on a
+  flat series; on a tiny-priced series (FX-scale returns, prices scaled by `1e-15`)
   TA-Lib returns 0 where volas returns the value the same series has at any other scale.
+  ±DI / DX / ADX / ADXR keep TA-Lib's `1e-14` on Wilder's smoothed true range (which
+  decays after a flat run and never reaches an exact zero) at a price level of
+  magnitude 1 or more, and scale it with the level below (see
+  [arithmetic that leaves the float range](indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)).
 - **ULTOSC weights by position.** `ultosc:<short>,<medium>,<long>` gives 4/2/1 to the
   arguments in the order written; TA-Lib sorts the periods ascending first. The two
   agree whenever the arguments are in order.

@@ -86,15 +86,13 @@ fn noncanonical_nan_inputs_are_missing_before_output_publication() {
 }
 
 #[test]
-fn price_admission_preserves_finite_overflow_and_signed_zero() {
+fn price_admission_forms_finite_overflow_in_range_and_keeps_signed_zero() {
+    // the price of a bar of finite prices is a number though their sum overflows
     let x = [f64::MAX, -f64::MAX, -0.0, 1.0];
     for out in [
-        ind::avgprice(&x, &x, &x, &x), ind::avgprice_complete(&x, &x, &x, &x),
-        ind::medprice(&x, &x), ind::medprice_complete(&x, &x),
-        ind::typprice(&x, &x, &x), ind::typprice_complete(&x, &x, &x),
-        ind::wclprice(&x, &x, &x), ind::wclprice_complete(&x, &x, &x),
+        ind::avgprice(&x, &x, &x, &x), ind::medprice(&x, &x), ind::typprice(&x, &x, &x), ind::wclprice(&x, &x, &x),
     ] {
-        for (actual, expected) in out.into_iter().zip([f64::INFINITY, f64::NEG_INFINITY, -0.0, 1.0]) {
+        for (actual, expected) in out.into_iter().zip([f64::MAX, -f64::MAX, -0.0, 1.0]) {
             assert_eq!(actual.to_bits(), expected.to_bits());
         }
     }
@@ -143,12 +141,13 @@ fn mfi_unknown_admission_cannot_hide_a_nonfinite_flat_flow() {
 }
 
 #[test]
-fn generated_product_infinity_is_preserved_in_vwma_batch_and_step() {
+fn a_product_past_the_range_is_averaged_in_range_in_vwma_batch_and_step() {
+    // `c·v` overflows, the volume-weighted mean of the window `[1, MAX]` does not
     let c = [1.0, 1.0, f64::MAX, 1.0, 1.0];
     let v = [2.0; 5];
     let out = ind::vwma(&c, &v, 2, 0);
-    assert_eq!(out[2], f64::INFINITY);
-    assert_eq!(out[3], f64::INFINITY);
+    assert_eq!(out[2], f64::MAX / 2.0);
+    assert_eq!(out[3], f64::MAX / 2.0);
     assert_eq!(out[4], 1.0);
     let state = ind::vwma_state(&c[..2], &v[..2], 2, 0).unwrap();
     let mut next = state.clone();
@@ -280,15 +279,17 @@ fn an_overflowed_admission_witness_preserves_finite_momentum_values() {
 }
 
 #[test]
-fn trix_keeps_zero_base_and_generated_infinity_before_internal_nan() {
+fn trix_keeps_zero_base_and_forms_its_cascade_in_range() {
     for sign in [-1.0, 1.0] {
         let close = [sign, 0.0, 0.0, sign * f64::MAX, -sign * f64::MAX, sign, sign];
         let full = ind::trix(&close, 1);
         assert!(full[0].is_nan());
         assert_eq!(full[1], -100.0);
         assert!(full[2..4].iter().all(|x| x.to_bits() == 0.0f64.to_bits()));
-        assert_eq!(full[4], f64::NEG_INFINITY);
-        assert!(full[5..].iter().all(|x| x.is_nan()));
+        // the EMA step `(x − prev)·k + prev` from MAX to −MAX overflows on the way only
+        assert_eq!(full[4], -200.0);
+        assert_eq!(full[5], -100.0);
+        assert_eq!(full[6], 0.0);
         let state = ind::trix_final_state(&close[..4], 1).unwrap();
         let mut resumed = full[..4].to_vec();
         ind::trix_resume(&close, 1, 4, state.as_slice().try_into().unwrap(), &mut resumed);
@@ -347,9 +348,10 @@ fn mike_specialized_lines_keep_read_sets_and_ieee_order() {
             let got = ind::mike_with(&high, &low, &close, 2, line, complete);
             assert!(got[0].is_nan());
             assert_eq!(&got[1..], &expected[k]);
+            // every line of finite prices is a number though its sums overflow
             let huge = [f64::MAX; 4];
             let got = ind::mike_with(&huge, &huge, &huge, 2, line, complete);
-            assert!(got[1..].iter().all(|x| *x == f64::INFINITY));
+            assert!(got[1..].iter().all(|x| *x == f64::MAX), "line={k} {got:?}");
             let zero = [-0.0; 40];
             let got = ind::mike_with(&zero, &zero, &zero, 2, line, complete);
             let sign: f64 = if k == 0 || k == 3 || k == 4 { -0.0 } else { 0.0 };
