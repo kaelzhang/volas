@@ -156,7 +156,7 @@ fn index_state<'py>(py: Python<'py>, index: &Index) -> PyResult<Bound<'py, PyDic
         }
         IndexKind::Str(labels) => {
             state.set_item("kind", "str")?;
-            state.set_item("labels", PyList::new(py, labels)?)?;
+            state.set_item("labels", PyList::new(py, labels.iter())?)?;
         }
         IndexKind::Datetime(labels, tz) => {
             state.set_item("kind", "datetime")?;
@@ -175,7 +175,7 @@ fn index_from_state(state: &Bound<'_, PyAny>) -> PyResult<Index> {
     let kind = match entry(state, "kind")?.extract::<String>()?.as_str() {
         "range" => IndexKind::Range { start: entry(state, "start")?.extract()?, len: entry(state, "len")?.extract()? },
         "int64" => IndexKind::Int64(labels()?.into()),
-        "str" => IndexKind::Str(entry(state, "labels")?.extract()?),
+        "str" => IndexKind::Str(entry(state, "labels")?.extract::<Vec<String>>()?.into()),
         "datetime" => IndexKind::Datetime(labels()?.into(), tz_from_state(state.py(), &entry(state, "tz")?)?),
         other => return Err(malformed(&format!("index kind {other:?}"))),
     };

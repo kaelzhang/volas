@@ -103,7 +103,7 @@ macro_rules! element {
     ($nan:ty: $($t:ty),*) => { $(impl Element for $t { type Nan = $nan; })* };
 }
 element!(AtomicU8: f64, f32);
-element!((): i64, i32, u8, bool);
+element!((): i64, i32, u8, u64, bool);
 
 /// A typed contiguous buffer: a view of a shared volas-owned allocation, or a
 /// zero-copy borrow of foreign memory.

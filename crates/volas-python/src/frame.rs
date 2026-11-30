@@ -354,7 +354,7 @@ impl PyDataFrame {
             vals.push(op(&col.to_f64_domain(op_name).map_err(pyerr)?));
         }
         Ok(PySeries {
-            inner: Series::new(None, Column::f64(vals), Arc::new(Index::new(None, volas_core::IndexKind::Str(names)).map_err(pyerr)?)).map_err(pyerr)?,
+            inner: Series::new(None, Column::f64(vals), Arc::new(Index::new(None, volas_core::IndexKind::Str(names.into())).map_err(pyerr)?)).map_err(pyerr)?,
         })
     }
 
@@ -385,7 +385,7 @@ impl PyDataFrame {
             .iter()
             .map(|(_, cj)| Column::f64(numeric.iter().map(|(_, ci)| op(ci, cj)).collect()))
             .collect();
-        DataFrame::new(names.clone(), cols, Some(Index::new(None, volas_core::IndexKind::Str(names)).map_err(pyerr)?))
+        DataFrame::new(names.clone(), cols, Some(Index::new(None, volas_core::IndexKind::Str(names.into())).map_err(pyerr)?))
             .map(PyDataFrame::plain)
             .map_err(pyerr)
     }

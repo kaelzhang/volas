@@ -26,6 +26,12 @@
 //! appends ([`Appender`]) wins the whole unwritten end at once by moving `tail` to
 //! the capacity — no view is that long while there is room — and gives the unused
 //! part back by moving `tail` to its own length, which no other view exceeds.
+//!
+//! Every other growable storage a snapshot can hold is built on these views, so
+//! this is the one rule for all of them: index labels (integer, datetime, and the
+//! offsets and bytes of string labels, as of string columns) and the full words of
+//! a null mask (`validity.rs`, whose last, partly filled word each view keeps by
+//! value — the one word a snapshot and the next append share).
 
 use super::*;
 use std::mem::ManuallyDrop;

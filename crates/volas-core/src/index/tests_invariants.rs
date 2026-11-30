@@ -43,13 +43,13 @@ fn frame_rejects_direct_integer_duplicates() {
 
 #[test]
 fn frame_rejects_direct_string_duplicates() {
-    assert!(frame(IndexKind::Str(vec!["x".into(), "x".into()])).is_err());
+    assert!(frame(IndexKind::Str(["x", "x"].into_iter().collect())).is_err());
 }
 
 #[test]
 fn unique_unordered_integer_and_string_labels_are_valid() {
     assert!(frame(IndexKind::Int64(vec![2, 0, 1].into())).is_ok());
-    assert!(frame(IndexKind::Str(vec!["z".into(), "a".into(), "m".into()])).is_ok());
+    assert!(frame(IndexKind::Str(["z", "a", "m"].into_iter().collect())).is_ok());
 }
 
 #[test]
@@ -64,7 +64,7 @@ fn take_rechecks_labels_before_constructing_a_frame() {
     }
     assert!(datetime.take(&[0, 2]).unwrap().index().is_strict_datetime());
     assert!(Index::new(None, crate::IndexKind::Range { start: 0, len: 2 }).unwrap().take(&[0, 0]).is_err());
-    let string = Index::new(None, IndexKind::Str(vec!["a".into(), "b".into()])).unwrap();
+    let string = Index::new(None, IndexKind::Str(["a", "b"].into_iter().collect())).unwrap();
     assert!(string.take(&[0, 0]).is_err());
 }
 
@@ -73,7 +73,7 @@ fn rejected_extension_leaves_each_kind_unchanged() {
     let kinds = [
         (IndexKind::Datetime(vec![2, 3].into(), Tz::Utc), IndexKind::Datetime(vec![1, 4].into(), Tz::Utc)),
         (IndexKind::Int64(vec![2, 1].into()), IndexKind::Int64(vec![1, 4].into())),
-        (IndexKind::Str(vec!["b".into(), "a".into()]), IndexKind::Str(vec!["a".into(), "c".into()])),
+        (IndexKind::Str(["b", "a"].into_iter().collect()), IndexKind::Str(["a", "c"].into_iter().collect())),
         (IndexKind::Range { start: 0, len: 2 }, IndexKind::Int64(vec![1].into())),
         (IndexKind::Int64(vec![2, 1].into()), IndexKind::Range { start: 0, len: 1 }),
     ];
@@ -141,7 +141,7 @@ fn range_label_slicing_handles_the_inclusive_last_int64_label() {
 #[test]
 fn checked_extension_rejects_incompatible_index_kinds() {
     let integer = Index::new(None, IndexKind::Int64(vec![1, 2].into())).unwrap();
-    let string = Index::new(None, IndexKind::Str(vec!["a".into()])).unwrap();
+    let string = Index::new(None, IndexKind::Str(["a"].into_iter().collect())).unwrap();
     assert!(integer.plan_append(&string, AppendMode::Extend).is_err());
     assert!(string.plan_append(&integer, AppendMode::Extend).is_err());
     let explicit_range = Index::new(None, IndexKind::Range { start: 1, len: 1 }).unwrap();
@@ -236,7 +236,7 @@ fn typed_same_last_route_borrows_datetime_and_string_labels() {
     for (held, incoming, expected) in [
         (IndexKind::Datetime(vec![1, 2].into(), Tz::Utc), IndexKind::Datetime(vec![2].into(), Tz::Utc), true),
         (IndexKind::Datetime(vec![1, 2].into(), Tz::Utc), IndexKind::Datetime(vec![3].into(), Tz::Utc), false),
-        (IndexKind::Str(vec!["a".into()]), IndexKind::Str(vec!["a".into()]), true),
+        (IndexKind::Str(["a"].into_iter().collect()), IndexKind::Str(["a"].into_iter().collect()), true),
         (IndexKind::Range { start: -2, len: 2 }, IndexKind::Int64(vec![-1].into()), true),
         (IndexKind::Int64(vec![2].into()), IndexKind::Range { start: 2, len: 1 }, true),
     ] {

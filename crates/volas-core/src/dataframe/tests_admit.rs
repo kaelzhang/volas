@@ -146,20 +146,20 @@ fn labelled(labels: Index, v: f64) -> DataFrame {
 
 #[test]
 fn string_labels_follow_the_same_rule() {
-    let mut df = labelled(Index::new(None, crate::IndexKind::Str(vec!["b".into(), "d".into()])).unwrap(), 1.0);
-    df.append(&labelled(Index::new(None, crate::IndexKind::Str(vec!["d".into()])).unwrap(), 2.0))
+    let mut df = labelled(Index::new(None, crate::IndexKind::Str(["b", "d"].into_iter().collect())).unwrap(), 1.0);
+    df.append(&labelled(Index::new(None, crate::IndexKind::Str(["d"].into_iter().collect())).unwrap(), 2.0))
         .unwrap();
     assert_eq!((df.height(), df.column("x").unwrap().get_f64(1)), (2, 2.0));
     // a label before the last that no row has is appended; one an earlier row has raises
-    df.append(&labelled(Index::new(None, crate::IndexKind::Str(vec!["c".into()])).unwrap(), 3.0))
+    df.append(&labelled(Index::new(None, crate::IndexKind::Str(["c"].into_iter().collect())).unwrap(), 3.0))
         .unwrap();
     assert_eq!(df.height(), 3);
     let err = df
-        .append(&labelled(Index::new(None, crate::IndexKind::Str(vec!["b".into()])).unwrap(), 4.0))
+        .append(&labelled(Index::new(None, crate::IndexKind::Str(["b"].into_iter().collect())).unwrap(), 4.0))
         .unwrap_err();
     assert!(err.to_string().contains("\"b\""), "{err}");
     // a batch whose row precedes the one before it without repeating a label is appended
-    df.append(&labelled(Index::new(None, crate::IndexKind::Str(vec!["z".into(), "y".into()])).unwrap(), 5.0))
+    df.append(&labelled(Index::new(None, crate::IndexKind::Str(["z", "y"].into_iter().collect())).unwrap(), 5.0))
         .unwrap();
     assert_eq!(df.height(), 5);
 }
@@ -206,7 +206,7 @@ fn integer_batches_replace_and_raise_atomically() {
     let mut empty = labelled(Index::new(None, crate::IndexKind::Int64(vec![].into())).unwrap(), 0.0);
     empty.append(&labelled(Index::new(None, crate::IndexKind::Int64(vec![5].into())).unwrap(), 1.0)).unwrap();
     assert_eq!(empty.height(), 1);
-    let wrong = labelled(Index::new(None, crate::IndexKind::Str(vec!["a".into()])).unwrap(), 1.0);
+    let wrong = labelled(Index::new(None, crate::IndexKind::Str(["a"].into_iter().collect())).unwrap(), 1.0);
     assert!(empty.append(&wrong).is_err());
 }
 
@@ -265,7 +265,7 @@ fn a_rejected_index_leaves_the_columns_unchanged() {
     );
     let before = snapshot(&df);
     for bad in [
-        labelled(Index::new(None, crate::IndexKind::Str(vec!["x".into()])).unwrap(), 3.0),
+        labelled(Index::new(None, crate::IndexKind::Str(["x"].into_iter().collect())).unwrap(), 3.0),
         labelled(Index::new(None, crate::IndexKind::Range { start: 0, len: 1 }).unwrap(), 3.0),
         labelled(Index::new(None, crate::IndexKind::Int64(vec![3].into())).unwrap(), 3.0),
         labelled(Index::new(None, crate::IndexKind::Datetime(vec![3].into(), Tz::Naive)).unwrap(), 3.0),

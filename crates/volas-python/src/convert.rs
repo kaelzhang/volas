@@ -760,7 +760,7 @@ pub(crate) fn index_values<'py>(py: Python<'py>, index: &Index) -> PyResult<Boun
             .into_pyarray(py)
             .into_any()),
         IndexKind::Str(v) => {
-            let list = PyList::new(py, v.as_slice())?;
+            let list = PyList::new(py, v.iter())?;
             let kwargs = PyDict::new(py);
             kwargs.set_item("dtype", "object")?;
             Ok(py

@@ -213,13 +213,6 @@ pub fn var_ddof(v: &[f64], ddof: usize) -> f64 {
     xs.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / (n - ddof) as f64
 }
 
-/// Sample standard deviation (pandas `std`, ddof=1): the root of [`var`]; NaN with
-/// fewer than two finite values. A number wherever the variance it is the root of
-/// leaves the `f64` range ([`root_of_var`]).
-pub fn std(v: &[f64]) -> f64 {
-    std_ddof(v, 1)
-}
-
 /// Standard deviation with `ddof` delta degrees of freedom: the root of [`var_ddof`],
 /// a number wherever that variance leaves the `f64` range ([`root_of_var`]).
 pub fn std_ddof(v: &[f64], ddof: usize) -> f64 {

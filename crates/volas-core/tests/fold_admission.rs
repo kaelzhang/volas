@@ -263,7 +263,7 @@ fn checked_replacement_lands_converted_cells_once_and_keeps_missing_payloads() {
     let source = DataFrame::new(vec!["extra".into(), "z".into(), "y".into(), "x".into(), "cache".into()],
         vec![Column::str(vec!["a".into(), "b".into()]), Column::bool(vec![false, true]), Column::i64(vec![7, 8]),
              Column::f64(vec![3., 4.]), Column::str(vec!["ignored".into(), "ignored".into()])],
-        Some(Index::new(None, IndexKind::Str(vec!["a".into(), "b".into()])).unwrap())).unwrap();
+        Some(Index::new(None, IndexKind::Str(vec!["a".to_string(), "b".into()].into())).unwrap())).unwrap();
     let index = target.index().clone();
     target.replace_last_row(&source, 1).unwrap();
     assert_eq!(target.columns()[0].get_f64(0), 8.);
