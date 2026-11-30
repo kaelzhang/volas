@@ -110,6 +110,20 @@ fn single_output_kernels_allocate_one_column() {
     assert_eq!(count, 1, "lower band");
 }
 #[test]
+fn mike_strong_lines_need_only_one_window_of_extrema_scratch() {
+    const PERIOD: usize = 10;
+    let close = prices(20_000);
+    let high: Vec<_> = close.iter().map(|x| x + 1.0).collect();
+    let low: Vec<_> = close.iter().map(|x| x - 1.0).collect();
+    let budget = (3 * close.len() + 2 * PERIOD) * size_of::<f64>();
+    for line in [ind::MikeLine::StrongR, ind::MikeLine::StrongS] {
+        let (out, _, bytes) = counted(|| ind::mike(&high, &low, &close, PERIOD, line));
+        assert_eq!(out.len(), close.len());
+        assert!(bytes <= budget, "{bytes} bytes allocated, limit {budget}");
+    }
+}
+
+#[test]
 fn finite_moments_borrow_the_windows() {
     let c = prices(10_000);
     for kernel in [window::skew, window::kurt] {

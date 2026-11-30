@@ -464,10 +464,10 @@ fn van_herk(
 }
 
 /// Fused rolling max of `high` and rolling min of `low` over `period` in a single van
-/// Herk traversal: the two extrema share the block-boundary sweep and one combine pass,
-/// and `high` / `low` stream together (one cache pass over the pair instead of two
-/// separate ones) — `stoch` / `stochf` / `willr` over OHLCV, and StochRSI over its
-/// finite RSI tail. A window holding a missing value is NaN (the reduction itself steps
+/// Herk traversal. Hold only the preceding block's suffix extrema, and combine them
+/// with the current block's running prefix extrema. The scratch stays proportional to
+/// the period; the two output columns are written directly. A window holding a missing
+/// value is NaN (the reduction itself steps
 /// over it, then [`missing::blank_windows`] blanks the windows holding it). Bit-identical
 /// to [`rolling_max`] and [`rolling_min`] — min/max are exact and order-independent.
 pub fn rolling_max_min(high: &[f64], low: &[f64], period: usize) -> (Vec<f64>, Vec<f64>) {
@@ -477,32 +477,34 @@ pub fn rolling_max_min(high: &[f64], low: &[f64], period: usize) -> (Vec<f64>, V
     if period == 0 || period > n {
         return (hh, ll);
     }
-    let mut pmax = vec![0.0f64; n];
-    let mut smax = vec![0.0f64; n];
-    let mut pmin = vec![0.0f64; n];
-    let mut smin = vec![0.0f64; n];
-    let mut s = 0;
-    while s < n {
-        let e = (s + period).min(n);
-        let (mut mx, mut mn) = (f64::NEG_INFINITY, f64::INFINITY);
-        for i in s..e {
-            mx = mx.max(high[i]);
-            pmax[i] = mx;
-            mn = mn.min(low[i]);
-            pmin[i] = mn;
+    let identity = (f64::NEG_INFINITY, f64::INFINITY);
+    let merge = |(max, min): (f64, f64), (h, l)| (max.max(h), min.min(l));
+    // At a block's last row the window lies entirely in that block.
+    // The final suffix slot stays at the identity to cover that case.
+    let mut suffix = vec![identity; period];
+    let low = &low[..n];
+    let mut previous = (&high[..period], &low[..period]);
+    let (max, min) = previous.0.iter().copied().zip(previous.1.iter().copied()).fold(identity, merge);
+    hh[period - 1] = canonical_zero(max);
+    ll[period - 1] = canonical_zero(min);
+    for ((high, low), (hh, ll)) in high[period..].chunks(period).zip(low[period..].chunks(period))
+        .zip(hh[period..].chunks_mut(period).zip(ll[period..].chunks_mut(period)))
+    {
+        let preceding = previous.0[1..].iter().copied().zip(previous.1[1..].iter().copied());
+        let mut running = identity;
+        for (slot, prices) in suffix[..period - 1].iter_mut().zip(preceding).rev() {
+            running = merge(running, prices);
+            *slot = running;
         }
-        let (mut mx, mut mn) = (f64::NEG_INFINITY, f64::INFINITY);
-        for i in (s..e).rev() {
-            mx = mx.max(high[i]);
-            smax[i] = mx;
-            mn = mn.min(low[i]);
-            smin[i] = mn;
+        let mut prefix = identity;
+        let prices = high.iter().copied().zip(low.iter().copied());
+        for (((h, l), &suffix), prices) in hh.iter_mut().zip(ll).zip(&suffix).zip(prices) {
+            prefix = merge(prefix, prices);
+            let (max, min) = merge(prefix, suffix);
+            *h = canonical_zero(max);
+            *l = canonical_zero(min);
         }
-        s = e;
-    }
-    for i in (period - 1)..n {
-        hh[i] = canonical_zero(smax[i + 1 - period].max(pmax[i]));
-        ll[i] = canonical_zero(smin[i + 1 - period].min(pmin[i]));
+        previous = (high, low);
     }
     missing::blank_windows(&mut hh, high, period);
     missing::blank_windows(&mut ll, low, period);
