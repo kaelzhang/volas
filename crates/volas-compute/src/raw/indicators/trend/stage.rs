@@ -82,14 +82,16 @@ impl MaStage {
         state: &[f64],
         next: &mut [f64],
     ) -> Option<f64> {
-        if next.len() != self.state_len() || state.len() != next.len() {
-            return None;
-        }
         match self.kind {
             MaKind::Finite(FiniteKind::Sma) => kernels::sma_step(self.period, row, term, state, next),
-            MaKind::Finite(FiniteKind::Wma) => wma_row(self.period, row, &term, state, next),
             MaKind::Finite(FiniteKind::Trima) => super::trima_row(self.period, row, &term, state, next),
-            MaKind::Recursive(kind) => kind.step(self.period, term(row), state, next),
+            MaKind::Finite(FiniteKind::Wma) if state.len() == WMA_STATE && next.len() == WMA_STATE => {
+                wma_row(self.period, row, &term, state, next)
+            }
+            MaKind::Recursive(kind) if state.len() == next.len() && next.len() == kind.state_len(self.period) => {
+                kind.step(self.period, term(row), state, next)
+            }
+            _ => None,
         }
     }
 

@@ -40,6 +40,12 @@ struct Stage {
     own: usize,
 }
 
+impl Stage {
+    fn own_len(stage: MaStage) -> usize {
+        stage.state_len() - stage.carried_inputs()
+    }
+}
+
 impl Mavp {
     pub(super) fn new(args: &[ArgValue]) -> Self {
         let (lo, hi, matype) = (arg_usize(args, 0), arg_usize(args, 1), arg_usize(args, 2));
@@ -52,13 +58,24 @@ impl Mavp {
         (self.lo..=self.hi).map(|period| {
             let stage = MaStage::new(period, self.matype)?;
             let start = self.lookback.checked_sub(stage.lookback())?;
-            Some(Stage { period, start, stage, own: stage.state_len() - stage.carried_inputs() })
+            Some(Stage { period, start, stage, own: Stage::own_len(stage) })
         })
     }
 
-    /// The length of the state.
+    /// The length of the state. Every period of this type needs the same
+    /// number of kernel words once the shared inputs are removed. Period 1
+    /// can instead resolve to the identity stage.
     fn len(&self) -> Option<usize> {
-        self.stages().try_fold(1 + self.inputs, |len, stage| len.checked_add(stage?.own))
+        let header = 1 + self.inputs;
+        if self.lo > self.hi {
+            return Some(header);
+        }
+        let stage = MaStage::new(self.hi, self.matype)?;
+        let has_identity = self.lo == 1;
+        let uniform = self.hi - self.lo + 1 - usize::from(has_identity);
+        let words = uniform.checked_mul(Stage::own_len(stage))?;
+        let identity = if has_identity { Stage::own_len(MaStage::new(1, self.matype)?) } else { 0 };
+        header.checked_add(words)?.checked_add(identity)
     }
 
     /// The series' last inputs as the state holds them as of `end` rows of `real`: its
@@ -103,32 +120,37 @@ impl Mavp {
     pub(super) fn step(&self, real: &[f64], periods: &[f64], prev: &[f64], row: usize, next: &mut [f64]) -> Option<f64> {
         if prev.len() != self.len()? || next.len() != prev.len() { return None; }
         let x = *real.get(row)?;
-        let want = ind::mavp_period(*periods.get(row)?, self.lo, self.hi);
+        let want = ind::mavp_period(*periods.get(row)?, self.lo, self.hi).unwrap_or(usize::MAX);
         let seen = prev[0] as usize;
         next[0] = seen.saturating_add(1) as f64;
         let held = self.inputs;
-        let (kept, own) = prev[1..].split_at(held);
-        let (keep, next_own) = next[1..].split_at_mut(held);
+        let (kept, mut own) = prev[1..].split_at(held);
+        let (keep, mut next_own) = next[1..].split_at_mut(held);
+        let missing = held > 0 && is_missing(x);
         // a recursive stage reads the inputs before this row, then takes this one itself
         if held > 0 {
-            if is_missing(x) { keep.copy_from_slice(kept); } else { keep[..held - 1].copy_from_slice(&kept[1..]); keep[held - 1] = x; }
+            if missing { keep.copy_from_slice(kept); } else { keep[..held - 1].copy_from_slice(&kept[1..]); keep[held - 1] = x; }
         }
-        let (mut at, mut value) = (0, f64::NAN);
+        let mut value = f64::NAN;
         for stage in self.stages() {
             let Stage { period, start, stage, own: len } = stage?;
-            let (s, n) = (&own[at..at + len], &mut next_own[at..at + len]);
-            at += len;
+            let (s, rest) = own.split_at(len);
+            let (n, next_rest) = next_own.split_at_mut(len);
+            own = rest;
+            next_own = next_rest;
             if seen < start {
                 n.copy_from_slice(s);
                 continue;
             }
             // the stage's own row `seen - start` is this frame's `row`
             let off = seen - start;
-            let tail = stage.carried_inputs();
+            let tail = if held == 0 { 0 } else { stage.carried_inputs() };
             let v = if tail == 0 {
                 // a row a state names that the frame does not hold reads as missing
-                stage.step(off, |j| row.checked_add(j).and_then(|r| r.checked_sub(off)).and_then(|i| real.get(i)).copied().unwrap_or(f64::NAN), s, n)?
-            } else if is_missing(x) {
+                let visible = &real[row.saturating_sub(off)..];
+                let dropped = off.saturating_sub(row);
+                stage.step(off, |j| j.checked_sub(dropped).and_then(|i| visible.get(i)).copied().unwrap_or(f64::NAN), s, n)?
+            } else if missing {
                 // a missing row is no row of a recursive stage
                 n.copy_from_slice(s);
                 f64::NAN
@@ -136,7 +158,7 @@ impl Mavp {
                 // its own words advance over the inputs the state holds once
                 stage.step_over(s, &keep[held - tail..], n)?
             };
-            if Some(period) == want { value = v; }
+            if period == want { value = v; }
         }
         Some(if seen >= self.lookback { value } else { f64::NAN })
     }
@@ -177,5 +199,21 @@ impl Mavp {
             for &row in &selected[period - self.lo] { result.values[row] = values[row - start]; }
         }
         Some(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mavp_state_length_matches_the_actual_stage_layout() {
+        for matype in 0..=8 {
+            for (lo, hi) in [(1, 1), (1, 30), (2, 30), (7, 7), (3, 2)] {
+                let args = [lo, hi, matype].map(ArgValue::Usize);
+                let mavp = Mavp::new(&args);
+                assert_eq!(mavp.len(), mavp.initial(0).map(|state| state.len()), "{lo}..={hi}, MA type {matype}");
+            }
+        }
     }
 }
