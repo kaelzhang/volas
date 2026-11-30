@@ -3,6 +3,7 @@ name = "volas-directive"
 description = "The volas directive engine: parser, AST, and executor"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 homepage.workspace = true

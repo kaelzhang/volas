@@ -51,13 +51,18 @@ benchmark-only dependencies are installed.
 
 ### Dependency groups
 
-- **`dev`** (`pip install -e .[dev]`) — everything the test suite needs;
+The development dependencies are PEP 735 dependency groups in `pyproject.toml`
+(pip 25.1 or later installs them with `--group`); they are not published as extras.
+`maturin develop` installs the `dev` group with the interpreter's pip, so the
+coverage build of `make test` needs that pip version too.
+
+- **`dev`** (`pip install -e . --group dev`) — everything the test suite needs;
   this is all CI installs. It includes pandas because the parity tests
   use it as an oracle. pandas is test-time only; volas has no pandas
   runtime dependency.
-- **`benchmark`** (`pip install -e .[benchmark]`) — extra comparison
+- **`benchmark`** (`pip install --group benchmark`) — extra comparison
   libraries used only by the benchmark. `make benchmark` installs
-  `.[dev,benchmark]`; a library that is only needed to benchmark, never
+  both groups; a library that is only needed to benchmark, never
   to test, belongs here so CI test runs stay lean.
 
 ### Timezone data
@@ -103,13 +108,23 @@ Pushing the tag triggers `.github/workflows/release.yml`, which:
   `publish-crates` job runs `make cargo-publish`). `volas-python` is
   `publish = false`; the `volas` facade goes last.
 
-crates.io publishing needs a `CARGO_REGISTRY_TOKEN` repo secret (an API token
-with publish scope). To publish the crates by hand instead:
+The workflow is the only publish path. It runs on a pushed tag and on no other
+event; it builds with the repository's Rust toolchain and maturin pins, installs each
+wheel it built (never one from the index) for the smoke test, and checks every wheel
+and the sdist for build-machine paths (`scripts/release_artifacts.py`: rustc remaps
+the workspace and the Cargo home, the SBOM names the remapped workspace) before
+anything is uploaded. Locally, `make publish` and `make upload` refuse, and
+`make cargo-publish` uploads only inside the workflow; its dry run uploads nothing and
+runs anywhere:
 
 ```sh
-make cargo-publish          # real publish (run `cargo login` first)
 make cargo-publish DRY=1    # dry-run: build + package every crate, upload nothing
 ```
+
+The wheels and the sdist carry `THIRD-PARTY-LICENSES.txt`, the licence notices of the
+Rust crates the extension links. After a dependency change, regenerate it with
+`python scripts/third_party_licenses.py`; the test suite fails while it is out of
+date.
 
 ### Benchmark & web report
 
@@ -309,9 +324,21 @@ configuration preflight and on recorded compiler invocations. Host crates cannot
 receive feedback flags. Coverage instrumentation is rejected in every release mode.
 Rustc `@response-file` arguments are rejected by the same
 validator at configuration preflight, resolved flags and actual argv; response-file
-contents are not supported as build inputs. Cargo resolves ISA
-flags; the owner forwards those resolved flags to maturin so macOS link arguments
-cannot mask FMA or PGO instrumentation. Fat LTO and the release profile stay in Cargo.
+contents are not supported as build inputs. Cargo resolves the configured flags;
+the owner forwards those resolved flags to maturin so macOS link arguments
+cannot mask PGO instrumentation. Fat LTO and the release profile stay in Cargo.
+
+The repository configures no target features: every build, a published wheel or a
+build from the sdist, targets its platform's baseline CPU. The exact-arithmetic
+helpers call `f64::mul_add`, which is correctly rounded whether a CPU instruction or
+the platform's `fma` function computes it. aarch64 has FMA in its baseline; on x86 a
+kernel whose loop uses those helpers is declared through `volas_core::fma_dispatch!`,
+which compiles it for the baseline CPU and for FMA and picks the FMA build at run time
+where `volas_core::isa::fma` reports the CPU supports it (on other targets the macro
+expands to the function as written). A new kernel loop that reaches `mul_add` is
+declared the same way. `volas_core::isa::baseline` runs code on the baseline builds;
+the `fma_paths` tests of volas-core, volas-compute and volas-directive compare the two
+builds of every kernel bit for bit.
 
 Training covers the public indicator inventory and the existing live, first-cache,
 range and interop factories. Its versioned operation budget is independent of
@@ -419,10 +446,9 @@ maturin and sysroot LLVM tools before running tests or gates. Both normal assemb
 gates use the same Rust prerequisite checker.
 
 `make build-pkg` writes `delivery.json` inside its isolated `BUILD_ARTIFACTS`
-directory. `make publish` uploads only that manifest's hash-verified wheel and source
-distribution. To upload a previously built package, run
-`make upload BUILD_ARTIFACTS=<that-build-directory>`. Other files in `dist/` are
-untouched and never selected implicitly.
+directory: the hash of the wheel and the source distribution it built, which pass
+the same build-machine path check as the published ones. Other files in `dist/` are
+untouched and never selected implicitly. Nothing is uploaded from a local build.
 
 Normal assembly gates remove ambient target-triple redirection and reject it in Cargo
 config. Both gates pass the same explicit `--target-dir` to Cargo and read outputs

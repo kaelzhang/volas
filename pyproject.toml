@@ -11,7 +11,7 @@ authors = [
   { name = 'Kael Zhang', email = 'i+pypi@kael.me' }
 ]
 license = 'MIT'
-license-files = ['LICENSE']
+license-files = ['LICENSE', 'THIRD-PARTY-LICENSES.txt']
 keywords = [
   'technical-analysis',
   'technical-indicators',
@@ -44,7 +44,9 @@ classifiers = [
     'Natural Language :: English',
     'Intended Audience :: Developers',
     'Intended Audience :: Financial and Insurance Industry',
-    'Operating System :: OS Independent',
+    'Operating System :: MacOS',
+    'Operating System :: Microsoft :: Windows',
+    'Operating System :: POSIX :: Linux',
     'Development Status :: 4 - Beta',
     'Topic :: Office/Business :: Financial :: Investment',
     'Topic :: Scientific/Engineering :: Information Analysis',
@@ -58,7 +60,9 @@ Issues = "https://github.com/kaelzhang/volas/issues"
 Benchmark = "https://volas.ost.ai/"
 Changelog = "https://github.com/kaelzhang/volas/releases"
 
-[project.optional-dependencies]
+# Development dependency groups (PEP 735): they are not part of the published
+# package metadata, so installing volas never offers them as extras.
+[dependency-groups]
 # `dev` is everything the *test* suite needs -- this is all CI installs. It
 # includes pandas / stock-pandas because the parity tests use them as oracles;
 # they are test-time only, NOT runtime dependencies (volas is pandas-independent).
@@ -68,7 +72,8 @@ dev = [
   "pytest",
   "pytest-cov",
   "pytest-benchmark",
-  "twine",
+  # The release-workflow test parses .github/workflows/release.yml.
+  "pyyaml",
   # Test-time oracles: the parity tests compare volas against pandas / stock-pandas
   # and TA-Lib. The `TA-Lib` wheel bundles the TA-Lib C library, so no separate
   # system install is needed in CI.
@@ -92,16 +97,14 @@ dev = [
   # like the oracles: a newer Hypothesis changes the generated example stream (the
   # short derandomized profile `make test` runs), so an upgrade is an explicit commit.
   "hypothesis==6.169.0",
-  # PEP 639 / Metadata 2.4 license fields require packaging >= 24.2 to publish
-  "packaging>=24.2",
   "numpy>=2.0.0",
   "mypy",
   "pyright",
 ]
 # `benchmark` is the extra comparison libraries used ONLY by the benchmark, never
 # by the test suite. Principle: a library needed only at benchmark time belongs
-# here, so CI test runs stay lean (`.[dev]`) while benchmarking installs
-# `.[dev,benchmark]`. The harness skips any of these that is not importable, so
+# here, so CI test runs stay lean (`--group dev`) while benchmarking installs
+# `--group dev --group benchmark`. The harness skips any of these that is not importable, so
 # the group is effectively optional.
 benchmark = [
   "polars>=1.0",
@@ -115,10 +118,15 @@ module-name = "volas_rs"
 binding = "pyo3"
 # Pure-Python package to include alongside the compiled module
 python-packages = ["volas"]
-# Ship the hand-written stub for the compiled module + the PEP 561 marker so type
-# checkers see the full API. Static-analysis only — no runtime effect. `volas/py.typed`
-# rides along via `python-packages`; the top-level `volas_rs.pyi` needs an explicit include.
-include = ["volas_rs.pyi"]
+# maturin ships the hand-written stub `volas_rs.pyi` in the wheel as
+# `volas_rs/__init__.pyi` with its PEP 561 marker, so type checkers see the full API
+# (`volas/py.typed` rides along via `python-packages`). The sdist carries the stub
+# for the wheels built from it, and the Rust toolchain pin, so a build from source
+# uses the compiler the published wheels are built with.
+include = [
+  { path = "volas_rs.pyi", format = "sdist" },
+  { path = "rust-toolchain.toml", format = "sdist" },
+]
 
 [tool.mypy]
 warn_return_any = true

@@ -34,7 +34,7 @@ libraries implement, in two columns: *volas vs TA-Lib (after append)* and
 ## Reproduce
 
 ```bash
-pip install -e '.[dev,benchmark]'
+pip install -e . --group dev --group benchmark
 make benchmark
 ```
 

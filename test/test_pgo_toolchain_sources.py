@@ -20,7 +20,7 @@ def test_repository_pin_is_the_only_version_source():
     assert package["build-system"]["requires"] == ["maturin==1.13.3"]
     assert not any(
         d.startswith("maturin")
-        for d in package["project"]["optional-dependencies"]["dev"]
+        for d in package["dependency-groups"]["dev"]
     )
     values = dict(
         line.split("=", 1)

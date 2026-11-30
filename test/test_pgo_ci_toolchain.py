@@ -102,7 +102,7 @@ def test_report_workflows_check_pinned_tools_before_build_or_base_skip(
     assert check and check.start() < text.index("- name: " + consumer)
     assert "continue-on-error" not in text[:check.end()]
     if workflow == "perf":
-        assert "python -m pip install --no-build-isolation -e '.[dev,benchmark]'" in text
+        assert "python -m pip install --no-build-isolation -e . --group dev --group benchmark" in text
     # Execute the workflow's preflight with a wrong outer CLI. It must fail
     # before entering the BASE-skippable part of the workflow.
     module = tmp_path / "maturin"

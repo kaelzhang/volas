@@ -31,7 +31,7 @@ simply shows no bar for it.
 
 Run::
 
-    make benchmark                   # console table + benchmark-report.html (installs .[dev,benchmark])
+    make benchmark                   # console table + benchmark-report.html (installs the dev + benchmark groups)
     make benchmark SECTION=windowed  # one report section only, stdout only (fast iteration)
     make benchmark INDICATOR=roc:10  # one coverage row, stdout only (not archived)
 

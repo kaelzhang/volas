@@ -14,7 +14,7 @@ BUILD_ENV = $(PYTHON) "$(BUILD_DRIVER)" --
 PY_PREFIX = $(shell $(PYTHON) -c "import sys; print(sys.prefix)")
 MATURIN_DEVELOP_ENV = VIRTUAL_ENV="$(PY_PREFIX)" CONDA_PREFIX="$(PY_PREFIX)"
 
-.PHONY: release help install install-rust build build-pkg build-ext clean test test-quick count-indicators coverage coverage-html audit-harness audit-harness-release audit-harness-checked docs benchmark perf-ab asm-diff asm-diff-update hot-asm hot-asm-check hot-asm-update anime-fonts anime lint fix fmt check cargo-test upload publish bump dev ci
+.PHONY: release help install install-rust build build-pkg build-ext clean test test-quick count-indicators coverage coverage-html audit-harness audit-harness-release audit-harness-checked docs benchmark perf-ab asm-diff asm-diff-update hot-asm hot-asm-check hot-asm-update anime-fonts anime lint fix fmt check cargo-test cargo-publish upload publish bump dev ci
 
 # Both local provisioning and CI read the repository pins through one reader.
 RUST_TOOLCHAIN = $(shell $(PYTHON) scripts/check_toolchain.py --value rust)
@@ -22,9 +22,9 @@ LLVM_COMPONENTS = $(shell $(PYTHON) scripts/check_toolchain.py --value component
 MATURIN_VERSION = $(shell $(PYTHON) scripts/check_toolchain.py --value maturin)
 
 install: install-rust
-	@$(BUILD_ENV) $(PIP) install "maturin==$(MATURIN_VERSION)"
+	@$(BUILD_ENV) $(PIP) install "maturin==$(MATURIN_VERSION)" "pip>=25.1"
 	@$(BUILD_ENV) cargo install cargo-llvm-cov --locked
-	@$(BUILD_ENV) $(PIP) install --no-build-isolation -e '.[dev]'
+	@$(BUILD_ENV) $(PIP) install --no-build-isolation -e . --group dev
 	@$(PYTHON) scripts/check_toolchain.py
 
 # rustup selects rust-toolchain.toml automatically for every repo cargo/rustc.
@@ -117,9 +117,9 @@ docs:
 # Run the multi-library performance benchmark (pandas / stock-pandas / polars /
 # TA-Lib / DuckDB / volas), for both batch indicator computation and the
 # incremental "append one bar" path. Depends on `build` so the volas extension is
-# compiled in release mode, then installs the dev + benchmark comparison libraries
-# (read straight from pyproject so the list stays single-sourced; the volas
-# extension itself is NOT reinstalled, preserving the release build). A comparison
+# compiled in release mode, then installs the `dev` + `benchmark` dependency groups
+# (pyproject.toml, so the list stays single-sourced; the volas extension itself is
+# NOT reinstalled, preserving the release build). A comparison
 # library that is absent is skipped by the harness.
 #
 #   make benchmark                    # full run, archived under .benchmarks/<stamp>/
@@ -151,7 +151,8 @@ endif
 endif
 benchmark: build
 	@echo "\033[1m>> Installing dev + benchmark comparison libraries... <<\033[0m"
-	@$(PYTHON) -c "import tomllib; e=tomllib.load(open('pyproject.toml','rb'))['project']['optional-dependencies']; print('\n'.join(e['dev'] + e['benchmark']))" | $(BUILD_ENV) $(PIP) install -q -r /dev/stdin
+	@$(BUILD_ENV) $(PIP) install -q "pip>=25.1"
+	@$(BUILD_ENV) $(PIP) install -q --group dev --group benchmark
 ifdef SECTION
 	@echo "\033[1m>> Benchmarking the '$(SECTION)' section only (console, not archived) <<\033[0m"
 	$(PYTEST) test/test_benchmark.py $(BENCH_OPTS) -k "test_$(SECTION)"
@@ -295,25 +296,28 @@ check:
 cargo-test:
 	$(BUILD_ENV) cargo test
 
-# Publish the Rust crates to crates.io in dependency order. `volas-python` is the
+# Releases have one publish path: pushing a version tag (`make bump`) runs
+# .github/workflows/release.yml, which builds every wheel and the sdist and publishes
+# them to PyPI and the crates to crates.io. Nothing uploads from anywhere else.
+PUBLISH_REFUSAL = "volas publishes only from .github/workflows/release.yml, which a pushed version tag runs: use 'make bump TYPE={major|minor|patch}'."
+
+# Publish the Rust crates to crates.io in dependency order — the release workflow's
+# publish-crates job runs this, and only there does it upload. `volas-python` is the
 # PyO3 cdylib (publish = false) and is skipped; the `volas` facade goes last since
 # it depends on all the others. `cargo publish` builds + verifies each crate and
 # waits for it to appear in the index before the next dependent crate is uploaded.
-# Run after `make bump` so the workspace + dep versions agree. DRY=1 for a dry run.
+# DRY=1 is a dry run, which uploads nothing and runs anywhere.
 cargo-publish:
-	@flags="--locked"; [ -n "$(DRY)" ] && flags="$$flags --dry-run"; \
+	@if [ -z "$(DRY)" ]; then case "$$GITHUB_WORKFLOW_REF" in */.github/workflows/release.yml@refs/tags/*) ;; *) echo $(PUBLISH_REFUSAL) >&2; exit 1;; esac; fi; \
+	flags="--locked"; [ -n "$(DRY)" ] && flags="$$flags --dry-run"; \
 	for c in volas-core volas-arrow volas-compute volas-directive volas-time volas-io volas; do \
 		echo "\033[1m>> cargo publish $$c $$flags <<\033[0m"; \
 		$(BUILD_ENV) cargo publish -p $$c $$flags || exit 1; \
 	done
 
-# Upload to PyPI
-upload:
-	@$(PYTHON) scripts/publish_artifacts.py --manifest "$(BUILD_ARTIFACTS)/delivery.json"
-
-# Publish (build package + upload)
-publish: build-pkg
-	@$(PYTHON) scripts/publish_artifacts.py --manifest "$(BUILD_ARTIFACTS)/delivery.json"
+# PyPI uploads come only from the release workflow (its publish job).
+upload publish:
+	@echo $(PUBLISH_REFUSAL) >&2; exit 1
 
 # Bump the workspace version, commit, tag (no `v` prefix), then push the commit and
 # the tag to origin. The pushed tag triggers the GitHub release workflow, which
