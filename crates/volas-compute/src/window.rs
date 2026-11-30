@@ -27,6 +27,7 @@ fn win_start(i: usize, window: usize) -> usize {
 
 /// Generic per-window fold over the PRESENT values (reusable buffer): the
 /// simple, numerically transparent path used by the order / moment statistics.
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
 fn per_window(
     data: &[f64],
     window: usize,
@@ -93,19 +94,8 @@ pub fn count(
 /// row is added to the expansion and rounded from it, an `O(expansion words)` step with
 /// inline storage for common expansions instead of the compensated add, for the rest of that series.
 /// `read(sums, count)`.
-fn present_sums<const K: usize>(
-    data: &[f64],
-    window: usize,
-    min_periods: usize,
-    terms: impl Fn(f64) -> [f64; K],
-    read: impl Fn(&[Csum; K], usize) -> f64,
-) -> Vec<f64> {
-    present_sums_at(data, window, min_periods, terms, |_, sums, count| read(sums, count))
-}
-
-volas_core::fma_dispatch! {
-/// The same exact slide, with the window's endpoint available to its reader.
-fn present_sums_at[const K: usize]::[K](
+#[inline(always)]
+fn present_sums_at<const K: usize>(
     data: &[f64],
     window: usize,
     min_periods: usize,
@@ -163,15 +153,15 @@ fn present_sums_at[const K: usize]::[K](
     }
     out
 }
-}
 
 /// Rolling / expanding sum of the present values (pandas `sum`): the exact sum of the
 /// finite ones; missing inputs are skipped.
 pub fn sum(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok(present_sums(data, window, min_periods, |x| [x], |[s], _| s.value()))
+    Ok(present_sums_at(data, window, min_periods, |x| [x], |_, [s], _| s.value()))
 }
 
+volas_core::fma_dispatch! {
 /// Rolling / expanding mean of the present values (pandas `mean`): the exact sum over
 /// the count ([`Csum::mean`] — a flat window has its value as mean).
 pub fn mean(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
@@ -181,6 +171,7 @@ pub fn mean(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>,
         // present rows are finite: only a sum past the f64 range reads non-finite
         if mean.is_finite() { mean } else { range::mean_at(data, window, i) }
     }))
+}
 }
 
 // --- min / max (monotonic deque, O(n)) ---------------------------------------
@@ -244,6 +235,7 @@ fn is_constant(b: &[f64]) -> bool {
 /// the window ([`Csum::of`]) over its count. A constant window's mean is its value
 /// EXACTLY — a rounded `sum / n` would leave a residue (`101.37 × 20 / 20 ≠ 101.37`)
 /// that the deviations then mistake for dispersion.
+#[inline(always)]
 fn window_mean(b: &[f64]) -> f64 {
     let mean = Csum::of(b.iter().copied()).mean(b.len() as f64);
     // the rows are finite: only a sum past the f64 range reads non-finite
@@ -252,6 +244,7 @@ fn window_mean(b: &[f64]) -> f64 {
 
 /// The two-pass variance of a window with `ddof` degrees of freedom: the exact sum of
 /// the squared deviations from [`window_mean`] over `n − ddof`.
+#[inline(always)]
 fn buf_var(b: &[f64], ddof: usize) -> f64 {
     if b.len() <= ddof {
         return f64::NAN;
@@ -309,6 +302,7 @@ pub fn sem(data: &[f64], window: usize, min_periods: usize, ddof: usize) -> Resu
     Ok(present_var(data, window, min_periods, ddof, 1, |v, n| (v / n as f64).sqrt()))
 }
 
+volas_core::fma_dispatch! {
 /// Mean absolute deviation about the window mean (TradingView `ta.dev`):
 /// `mean(|x - mean(x)|)` over the present values — the dispersion measure CCI
 /// is built on, and the one statistic missing from var/std/sem.
@@ -318,6 +312,7 @@ pub fn dev(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, 
         let m = window_mean(b);
         b.iter().map(|x| (x - m).abs()).sum::<f64>() / b.len() as f64
     }))
+}
 }
 
 /// Rolling mode (TradingView `ta.mode`): the most frequent present value; ties
@@ -349,10 +344,12 @@ pub fn mode(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>,
     }))
 }
 
+volas_core::fma_dispatch! {
 /// Borrow finite windows and read their exact mean from the shared sliding sum.
 /// Central moments still reduce in the original row order. Missing/non-finite
 /// inputs retain the present-value gather and direct exact mean.
-fn per_moment(data: &[f64], window: usize, min_periods: usize, mut f: impl FnMut(&[f64], f64) -> f64) -> Vec<f64> {
+fn per_moment(data: &[f64], window: usize, min_periods: usize, f: impl FnMut(&[f64], f64) -> f64) -> Vec<f64> {
+    let mut f = f;
     if !crate::missing::any_missing(data) {
         present_sums_at(data, window, min_periods, |x| [x], |i, sums, count| {
             f(&data[win_start(i, window)..=i], sums[0].mean(count as f64))
@@ -360,6 +357,7 @@ fn per_moment(data: &[f64], window: usize, min_periods: usize, mut f: impl FnMut
     } else {
         per_window(data, window, min_periods, |b| f(b, window_mean(b)))
     }
+}
 }
 
 /// Bias-corrected sample skewness (pandas `skew`; needs >= 3 present values). A
@@ -640,6 +638,7 @@ pub fn edge_positions(
 
 // --- two-series ---------------------------------------------------------------
 
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
 fn pairwise(
     x: &[f64],
     y: &[f64],
@@ -669,6 +668,7 @@ fn pairwise(
     out
 }
 
+volas_core::fma_dispatch! {
 /// Rolling / expanding sample covariance of two series (pandas `cov`).
 pub fn cov(x: &[f64], y: &[f64], window: usize, min_periods: usize, ddof: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
@@ -689,7 +689,9 @@ pub fn cov(x: &[f64], y: &[f64], window: usize, min_periods: usize, ddof: usize)
             / (n - ddof as f64)
     }))
 }
+}
 
+volas_core::fma_dispatch! {
 /// Rolling / expanding Pearson correlation of two series (pandas `corr`).
 pub fn corr(x: &[f64], y: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
@@ -716,6 +718,7 @@ pub fn corr(x: &[f64], y: &[f64], window: usize, min_periods: usize) -> Result<V
         // Cauchy–Schwarz holds for the exact moments; rounding can overshoot it.
         (c / (vx.sqrt() * vy.sqrt())).clamp(-1.0, 1.0)
     }))
+}
 }
 
 // --- exponentially weighted ----------------------------------------------------

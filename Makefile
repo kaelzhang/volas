@@ -14,7 +14,7 @@ BUILD_ENV = $(PYTHON) "$(BUILD_DRIVER)" --
 PY_PREFIX = $(shell $(PYTHON) -c "import sys; print(sys.prefix)")
 MATURIN_DEVELOP_ENV = VIRTUAL_ENV="$(PY_PREFIX)" CONDA_PREFIX="$(PY_PREFIX)"
 
-.PHONY: release help install install-rust build build-pkg build-ext clean test test-quick count-indicators coverage coverage-html audit-harness audit-harness-release audit-harness-checked docs benchmark perf-ab asm-diff asm-diff-update hot-asm hot-asm-check hot-asm-update anime-fonts anime lint fix fmt check cargo-test cargo-publish upload publish bump dev ci
+.PHONY: release help install install-rust build build-pkg build-ext clean test test-quick count-indicators coverage coverage-html audit-harness audit-harness-release audit-harness-checked docs benchmark perf-ab asm-diff asm-diff-update hot-asm hot-asm-check hot-asm-update x86-fma-check anime-fonts anime lint fix fmt check cargo-test cargo-publish upload publish bump dev ci
 
 # Both local provisioning and CI read the repository pins through one reader.
 RUST_TOOLCHAIN = $(shell $(PYTHON) scripts/check_toolchain.py --value rust)
@@ -230,6 +230,9 @@ hot-asm-check:
 hot-asm-update:
 	@bash scripts/hot_path_asm.sh update
 
+x86-fma-check:
+	@$(PYTHON) scripts/x86_fma_check.py
+
 # Download/check the fonts used by the README / GitHub Pages animated GIFs.
 anime-fonts:
 	@$(BUILD_ENV) $(PIP) install -q pillow
@@ -348,6 +351,7 @@ ci: lint test
 # Show the main verification commands and the release performance protocol.
 help:
 	@echo "make test       Full correctness suite and 100% combined Rust coverage"
+	@echo "make x86-fma-check  Check runtime-dispatched x86-64 release assembly"
 	@echo "make lint       Source size, ruff, mypy and clippy checks"
 	@echo "make docs       Strict Sphinx documentation build"
 	@echo "make perf-ab BASE=<ref>   All volas sections + original release cost bounds"

@@ -92,11 +92,13 @@ fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S]
                 if ready < end {
                     let incoming = &src[ready..end];
                     let outgoing = &src[ready - period..end - period];
-                    out.extend(incoming.iter().zip(outgoing).enumerate().map(|(offset, (&add, &drop))| {
+                    // Keep the mean in this target-feature body. Vec's iterator
+                    // specialization can compile out of line for the baseline ISA.
+                    for (offset, (&add, &drop)) in incoming.iter().zip(outgoing).enumerate() {
                         let i = ready + offset;
                         slide_row!(i, add, { sum.sub(drop); });
-                        sum.mean(pf)
-                    }));
+                        out.push(sum.mean(pf));
+                    }
                 }
                 states.record(end - 1, n, |out| Slide::append_components(out, [sum], period.min(end).saturating_sub(end - start), origin + end));
                 from = end;

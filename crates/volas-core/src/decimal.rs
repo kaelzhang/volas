@@ -72,6 +72,7 @@ const MAX_PLACES: i32 = 350;
 /// `x` rounded half-to-even at the `k`-th decimal place (`k < 0`: to a multiple of
 /// `10^-k`), the float nearest to that decimal; NaN / ±inf / ±0 pass through. `None`
 /// when the result lies past the float range (`round(1.7e308, -308)` is `2e308`).
+#[inline(always)]
 pub fn round<F: RoundFloat>(x: F, k: i32) -> Option<F> {
     let v = x.to_f64();
     if !x.is_finite() || v == 0.0 {
@@ -105,9 +106,16 @@ pub fn round_slice<F: RoundFloat>(v: &[F], k: i32) -> Option<Vec<F>> {
     if !rest {
         return Some(out);
     }
-    // the values the loops above leave: NaN, ±inf, magnitudes past them, other k — past
-    // EXACT_POW10 places only values up to `whole_from` change (the rest are whole there)
+    let overflow = round_remaining(v, &mut out, k);
+    (!overflow).then_some(out)
+}
+
+crate::fma_dispatch! {
+/// Finish the cells left by the fast loops. In particular, a float32 request
+/// between 11 and 22 places can use an exact product for every remaining cell.
+fn round_remaining[F: RoundFloat](v: &[F], out: &mut [F], k: i32) -> bool {
     let fast = (-15..0).contains(&k);
+    // Past EXACT_POW10 only values up to whole_from can change.
     let whole = if k > F::EXACT_POW10 { whole_from::<F>(k.min(MAX_PLACES)) } else { f64::INFINITY };
     let mut overflow = false;
     for (o, &x) in out.iter_mut().zip(v) {
@@ -120,7 +128,8 @@ pub fn round_slice<F: RoundFloat>(v: &[F], k: i32) -> Option<Vec<F>> {
             None => overflow = true,
         }
     }
-    (!overflow).then_some(out)
+    overflow
+}
 }
 
 /// The magnitude below which [`round_tens_slice`] is exact: `2^52`.
@@ -185,6 +194,7 @@ fn round_tens_slice[F: RoundFloat](v: &[F], j: u32) -> (Vec<F>, bool) {
 }
 
 /// [`round`] at `k >= 0` places.
+#[inline(always)]
 fn round_places<F: RoundFloat>(x: F, k: i32) -> Option<F> {
     let v = x.to_f64();
     if k > MAX_PLACES || step_exceeds_place::<F>(v, k) {

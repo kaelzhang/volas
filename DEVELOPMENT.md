@@ -219,6 +219,15 @@ and CI runs them on an Apple-silicon runner):
   straight from `rustc --emit asm` and gates its instruction count as `max`
   (must-not-increase) against `scripts/hot_asm_baseline.txt`.
 
+Before handoff, also run **`make x86-fma-check`**. Install the x86-64
+standard library for the pinned Rust toolchain with
+`rustup target add x86_64-apple-darwin` on macOS or
+`rustup target add x86_64-unknown-linux-gnu` on Linux. The gate builds release
+assembly for core, compute, and directive using the project Cargo configuration
+and checks that hot functions in FMA call paths and standalone hot kernels use
+hardware FMA instead of libm. It can run on an ARM host. Cold recomputation
+paths and the dispatcher’s software fallback remain available for baseline CPUs.
+
 Refresh a baseline only after a *reviewed, justified* change:
 `make asm-diff-update` / `make hot-asm-update`, then commit the baseline.
 

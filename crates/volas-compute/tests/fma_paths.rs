@@ -69,3 +69,22 @@ fn a_baseline_selection_ends_when_its_closure_panics() {
     assert_eq!(bits(&window::var(&data, 20, 1, 1).unwrap()), bits(&before));
     assert_eq!(isa::baseline(|| isa::baseline(|| 7)), 7);
 }
+
+#[test]
+fn pairwise_windows_compute_the_same_bits_on_the_baseline_and_the_fma_build() {
+    let mut compared = 0;
+    for x in series() {
+        let y: Vec<_> = x.iter().rev().copied().collect();
+        for size in [1, 3, 20, usize::MAX] {
+            let evaluate = || {
+                [
+                    bits(&window::cov(&x, &y, size, 1, 1).unwrap()),
+                    bits(&window::corr(&x, &y, size, 1).unwrap()),
+                ]
+            };
+            assert_eq!(evaluate(), isa::baseline(evaluate), "pairwise window {size}");
+            compared += 2;
+        }
+    }
+    assert_eq!(compared, 6 * 4 * 2);
+}
