@@ -181,46 +181,10 @@ pub fn adosc_resume(
     a.state()
 }
 
-/// A bar's range-normalised volume flow `location / (high − low) · volume` — the
-/// per-bar term of AD / ADOSC / CMF / III (`location` = the close location
-/// `(close − low) − (high − close)`, [`money_flow_volume`]) and of WVAD (`location` =
-/// `close − open`). A bar without a positive range carries no flow: TA-Lib AD's guard
-/// (`high − low > 0`, else 0), so a limit bar (`high == low`) adds 0 instead of 0/0 and
-/// does not blank the windows that hold it. Missing when an input is (the per-row term
-/// rule, [`missing::term`]): with a positive range a missing input propagates through
-/// the arithmetic; without one, the "no flow" branch would launder it, so that branch
-/// checks the original high, low and volume operands. `location` and `range` are
-/// internal arithmetic and retain IEEE; callers admit their original close/open
-/// inputs. The flow is of degree 0 in the prices: callers form `location`, `high` and
-/// `low` from the bar's prices fitted into range ([`crate::range::fitted`]), so a
-/// finite bar's location or range never overflows. The one owner of that convention.
-#[inline]
-pub(super) fn range_flow(location: f64, high: f64, low: f64, volume: f64) -> f64 {
-    range_flow_with::<false>(location, high, low, volume)
-}
-
-/// Range flow after admission of the original inputs, including a generated
-/// infinite location or range: the no-flow branch is still exactly zero.
-#[inline]
-pub(super) fn range_flow_complete(location: f64, high: f64, low: f64, volume: f64) -> f64 {
-    range_flow_with::<true>(location, high, low, volume)
-}
-
+/// A bar's range-normalised flow. A nonpositive range carries zero flow.
 #[inline(always)]
-fn range_flow_with<const COMPLETE: bool>(location: f64, high: f64, low: f64, volume: f64) -> f64 {
-    let range = high - low;
-    if COMPLETE {
-        // Evaluate before selecting: the clean batch loop can use vector division.
-        // A non-positive range still selects exactly +0, including internal NaN.
-        std::hint::select_unpredictable(range > 0.0, range_flow_value(location, range, volume), 0.0)
-    }
-    else if range > 0.0 { range_flow_value(location, range, volume) }
-    else { missing::nonfinite_term3(high, low, volume, 0.0) }
-}
-
-#[inline(always)]
-fn range_flow_value(location: f64, range: f64, volume: f64) -> f64 {
-    location / range * volume
+pub(super) fn range_flow_plain(location: f64, range: f64, volume: f64, positive_range: bool) -> f64 {
+    std::hint::select_unpredictable(positive_range, location / range * volume, 0.0)
 }
 
 #[inline(always)]
@@ -228,36 +192,57 @@ fn money_flow_location(high: f64, low: f64, close: f64) -> f64 {
     (close - low) - (high - close)
 }
 
-#[inline]
-pub(super) fn money_flow_volume_complete(high: f64, low: f64, close: f64, volume: f64) -> f64 {
-    money_flow_volume_parts(high, low, close, volume).0
-}
-
-/// The same flow and its already-computed close location. A missing original
-/// price always makes the location non-finite, even when no range carries flow.
+/// Money flow before recovery, and the close location used as a witness for
+/// missing prices. Select on the original range so a positive range rounded
+/// to zero by fitting produces a non-finite output for the repair pass.
 #[inline(always)]
 pub(super) fn money_flow_volume_parts(high: f64, low: f64, close: f64, volume: f64) -> (f64, f64) {
-    let [high, low, close] = crate::range::fitted::<4, _>([high, low, close]);
-    let location = money_flow_location(high, low, close);
-    (range_flow_complete(location, high, low, volume), location)
+    let [h, l, c] = crate::range::fitted::<4, _>([high, low, close]);
+    let location = money_flow_location(h, l, c);
+    (range_flow_plain(location, h - l, volume, high > low), location)
 }
 
-/// Money flow volume for one bar (TA-Lib AD's term): the close location
-/// `((close − low) − (high − close))` as a [`range_flow`].
-#[inline]
-pub(super) fn money_flow_volume(high: f64, low: f64, close: f64, volume: f64) -> f64 {
+/// Money flow for a running total's first pass. A non-finite flow leaves the
+/// total non-finite, so the ordinary loop needs no check on its quotient.
+#[inline(always)]
+fn money_flow_plain(high: f64, low: f64, close: f64, volume: f64) -> f64 {
     let [h, l, c] = crate::range::fitted::<4, _>([high, low, close]);
     let range = h - l;
-    if range > 0.0 { range_flow_value(money_flow_location(h, l, c), range, volume) }
+    if range > 0.0 { money_flow_location(h, l, c) / range * volume }
     else { money_flow_no_range(high, low, close, volume) }
 }
 
-// A no-flow branch can conceal a missing original input. Keep admission here,
-// outside the positive-range arithmetic used by every normal AD / ADOSC row.
+/// Money flow for a continuation or for the repair of a non-finite batch term.
+#[inline]
+pub(super) fn money_flow_volume(high: f64, low: f64, close: f64, volume: f64) -> f64 {
+    let value = money_flow_plain(high, low, close, volume);
+    if value.is_finite() { value } else { money_flow_wide(high, low, close, volume) }
+}
+
 #[cold]
 #[inline(never)]
 fn money_flow_no_range(high: f64, low: f64, close: f64, volume: f64) -> f64 {
-    missing::term(&[high, low, close, volume], 0.0)
+    if high > low { money_flow_wide(high, low, close, volume) }
+    else { missing::term(&[high, low, close, volume], 0.0) }
+}
+
+/// Form a non-finite term again using the original denominator when fitting
+/// made it subnormal. If the original location overflows, move its scaling
+/// from the location into volume.
+#[cold]
+#[inline(never)]
+fn money_flow_wide(high: f64, low: f64, close: f64, volume: f64) -> f64 {
+    if missing::any_of(&[high, low, close, volume]) { return f64::NAN; }
+    let [h, l, c] = crate::range::fitted::<4, _>([high, low, close]);
+    let fitted_location = money_flow_location(h, l, c);
+    let fitted_range = h - l;
+    if fitted_range >= f64::MIN_POSITIVE {
+        return crate::range::ratio_product(fitted_location, fitted_range, volume);
+    }
+    let range = high - low;
+    let location = money_flow_location(high, low, close);
+    if location.is_finite() { crate::range::ratio_product(location, range, volume) }
+    else { crate::range::ratio_product(fitted_location, range, 4.0 * volume) }
 }
 
 /// Chaikin Accumulation/Distribution line (TA-Lib AD): the running total of each
@@ -274,7 +259,8 @@ pub fn ad(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> 
 fn ad_totals(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> (Vec<f64>, Total) {
     let flow = |i: usize| money_flow_volume(high[i], low[i], close[i], volume[i]);
     // the line starts from zero (`0 + flow` — a `-0.0` flow reads `+0.0`, as TA-Lib's)
-    crate::range::totals(close.len(), 0.0 + flow(0), false, flow, |ad, i| ad.add(flow(i)))
+    crate::range::totals(close.len(), 0.0 + flow(0), false,
+        |i| money_flow_plain(high[i], low[i], close[i], volume[i]), |ad, i| ad.add(flow(i)))
 }
 
 /// Chaikin A/D Oscillator (TA-Lib ADOSC): `fastEMA - slowEMA` of the A/D line.
@@ -307,7 +293,7 @@ pub fn adosc(
     let masked = |i: usize, v: f64| if i >= lookback { v } else { f64::NAN };
     out[0] = masked(0, f - s);
     for (i, o) in out.iter_mut().enumerate().skip(1) {
-        line += money_flow_volume(high[i], low[i], close[i], volume[i]);
+        line += money_flow_plain(high[i], low[i], close[i], volume[i]);
         f = fastk.plain(f, line);
         s = slowk.plain(s, line);
         *o = masked(i, f - s);
@@ -387,30 +373,24 @@ pub fn iii(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64>
 /// Intraday intensity with the common numeric fact of its input columns.
 pub fn iii_with(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], fact: Option<volas_core::missing::InputFact>) -> Vec<f64> {
     use volas_core::missing::InputFact;
-    match fact {
-        Some(InputFact::Bounded) => iii_bounded(high, low, close, volume),
-        Some(InputFact::Finite) => (0..close.len()).map(|i| money_flow_volume_complete(high[i], low[i], close[i], volume[i])).collect(),
-        _ => iii_unclassified(high, low, close, volume),
+    if fact == Some(InputFact::Bounded) {
+        return iii_bounded(high, low, close, volume);
     }
+    let reads = |i: usize| [high[i], low[i], close[i], volume[i]];
+    missing::map_terms_recover(close.len(), fact == Some(InputFact::Finite), reads, |_, [h, l, c, v]| {
+        let (flow, location) = money_flow_volume_parts(h, l, c, v);
+        (flow, location + v)
+    }, |i| money_flow_volume(high[i], low[i], close[i], volume[i]))
 }
 
 #[inline(never)]
 fn iii_bounded(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> {
-    (0..close.len()).map(|i| {
-        let (h, l, c) = (high[i], low[i], close[i]);
-        range_flow_complete(money_flow_location(h, l, c), h, l, volume[i])
+    let n = close.len();
+    high[..n].iter().zip(&low[..n]).zip(close).zip(&volume[..n]).map(|(((&h, &l), &c), &v)| {
+        let range = h - l;
+        let value = crate::range::ratio_product_bounded(money_flow_location(h, l, c), range, v);
+        std::hint::select_unpredictable(range > 0.0, value, 0.0)
     }).collect()
-}
-
-#[cold]
-#[inline(never)]
-fn iii_unclassified(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> {
-    // The close location and volume witness the original reads. Overflow
-    // from finite prices remains arithmetic when the cold check runs.
-    missing::map_terms_with(close.len(), 0, false, |i| [high[i], low[i], close[i], volume[i]], |_, [h, l, c, v]| {
-        let (flow, location) = money_flow_volume_parts(h, l, c, v);
-        (flow, location + v)
-    })
 }
 
 /// Single-row OBV resume: the value at `row` from `state = [running_obv,

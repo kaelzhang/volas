@@ -43,7 +43,8 @@ pub(super) fn swma4_mean([a, b, c, d]: [f64; 4]) -> f64 {
 #[cold]
 #[inline(never)]
 pub(super) fn swma4_wide(rows: [f64; 4]) -> f64 {
-    crate::range::widened(rows, 1, swma4_mean)
+    // The source of this window may already have produced infinity.
+    if rows.iter().all(|x| x.is_finite()) { crate::range::symmetric_four_mean_wide(rows) } else { swma4_mean(rows) }
 }
 
 /// DKX's midpoint `(3·C + L + O + H) / 6` at `i`.
@@ -74,12 +75,34 @@ pub(super) fn dkx_mid_wide(prices: [f64; 4]) -> f64 {
     crate::range::widened(prices, 1, dkx_mean)
 }
 
-/// WVAD's per-bar term `(C − O) / (H − L) · V` at `i`: a range flow like AD's
-/// ([`super::super::volume::range_flow`]), so a bar without range carries no flow.
+/// WVAD's per-bar term `(C − O) / (H − L) · V`, with a no-flow bar at
+/// nonpositive ranges. Keep the vectorizable batch arithmetic separate from
+/// recovery when fitting erases a range or the quotient overflows.
+#[inline(always)]
+pub(super) fn wvad_plain([o, h, l, c, v]: [f64; 5]) -> f64 {
+    let [fo, fh, fl, fc] = crate::range::fitted::<2, _>([o, h, l, c]);
+    super::super::volume::range_flow_plain(fc - fo, fh - fl, v, h > l)
+}
+
 #[inline]
 pub(super) fn wvad_term(open: &[f64], high: &[f64], low: &[f64], close: &[f64], volume: &[f64], i: usize) -> f64 {
-    let [o, h, l, c] = crate::range::fitted::<2, _>([open[i], high[i], low[i], close[i]]);
-    missing::term(&[open[i], high[i], low[i], close[i], volume[i]], super::super::volume::range_flow(c - o, h, l, volume[i]))
+    let reads = [open[i], high[i], low[i], close[i], volume[i]];
+    let value = wvad_plain(reads);
+    if value.is_finite() { missing::term(&reads, value) } else { wvad_wide(reads) }
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn wvad_wide([o, h, l, c, v]: [f64; 5]) -> f64 {
+    if missing::any_of(&[o, h, l, c, v]) { return f64::NAN; }
+    let [fo, fh, fl, fc] = crate::range::fitted::<2, _>([o, h, l, c]);
+    let range = fh - fl;
+    if range >= f64::MIN_POSITIVE {
+        return crate::range::ratio_product(fc - fo, range, v);
+    }
+    let location = c - o;
+    if location.is_finite() { crate::range::ratio_product(location, h - l, v) }
+    else { crate::range::ratio_product(fc - fo, h - l, 2.0 * v) }
 }
 
 /// VR's per-bar `(up, down, flat)` volumes at `i` (NaN at the first bar). They read the

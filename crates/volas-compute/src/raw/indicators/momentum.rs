@@ -266,7 +266,7 @@ pub fn willr(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64
 fn willr_value(highest: f64, lowest: f64, close: f64) -> f64 {
     let (highest, lowest) = (kernels::canonical_zero(highest), kernels::canonical_zero(lowest));
     let range = highest - lowest;
-    if range != 0.0 { (highest - close) * (-100.0 / range) } else { 0.0 }
+    if range != 0.0 { crate::range::ratio_product(-100.0, range, highest - close) } else { 0.0 }
 }
 
 /// Balance of Power: `(close − open)/(high − low)` (TA-Lib BOP). A bar with no

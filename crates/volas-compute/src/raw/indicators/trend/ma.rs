@@ -470,20 +470,12 @@ pub fn hma_pass<S: crate::pass::StateSink>(close: &[f64], period: usize, origin:
 /// Symmetrically-Weighted Moving Average (TradingView `ta.swma`): fixed 4-bar
 /// window, weights `[1/6, 2/6, 2/6, 1/6]` (oldest→newest). Lookback 3.
 pub fn swma(close: &[f64]) -> Vec<f64> {
-    let n = close.len();
-    let mut out = crate::buf::OutBuf::warmup(n, 0);
-    // This fixed four-bar kernel has at most three warm-up slots. Write them
-    // directly, without a dynamic memset or a prefill of the valid region.
-    if n > 0 { out.set(0, f64::NAN); }
-    if n > 1 { out.set(1, f64::NAN); }
-    if n > 2 { out.set(2, f64::NAN); }
-    for i in 3..n {
-        out.set(i, close[i - 3] / 6.0
-            + close[i - 2] * 2.0 / 6.0
-            + close[i - 1] * 2.0 / 6.0
-            + close[i] / 6.0);
-    }
-    missing::blank_window_output::<4>(out, close)
+    crate::range::compose(close.len(), 3, false,
+        |i| close[i - 3] / 6.0 + close[i - 2] * 2.0 / 6.0 + close[i - 1] * 2.0 / 6.0 + close[i] / 6.0,
+        |i| {
+            let rows = [close[i - 3], close[i - 2], close[i - 1], close[i]];
+            if rows.iter().all(|x| x.is_finite()) { crate::range::symmetric_four_mean_wide(rows) } else { f64::NAN }
+        })
 }
 
 /// HMA's blend `2·WMA(n/2) − WMA(n)`, the one owner of it for the full computation and

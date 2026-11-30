@@ -33,7 +33,7 @@ use std::borrow::Cow;
 pub use volas_core::missing::{any_missing, is_missing};
 
 mod pointwise;
-pub(crate) use pointwise::{map_terms, map_terms_packed, map_terms_with, repair_slots, repair_terms, Finiteness};
+pub(crate) use pointwise::{map_terms, map_terms_packed, map_terms_recover, map_terms_with, repair_slots, repair_terms, Finiteness};
 
 /// Whether any of `reads` — the inputs one per-row term reads — is missing.
 /// Branch-free, so a term's check compiles to a select.
@@ -111,16 +111,6 @@ fn blank_missing_slots(x: &[f64], span: usize, mut blank: impl FnMut(usize)) {
         if is_missing(value) { last = i; }
         if i - last < span { blank(i); }
     }
-}
-
-/// Repair fully written slots before the output's poison check and publication.
-/// The kernel gives the output and source the same length.
-#[inline(never)]
-pub(crate) fn blank_window_output<const SPAN: usize>(mut out: crate::buf::OutBuf, x: &[f64]) -> Vec<f64> {
-    if any_missing(x) {
-        blank_missing_slots(x, SPAN, |i| out.set(i, f64::NAN));
-    }
-    out.finish()
 }
 
 /// Return an owned window result after applying the input rule. Keeping ownership

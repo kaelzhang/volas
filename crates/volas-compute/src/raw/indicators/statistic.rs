@@ -716,7 +716,7 @@ fn beta_doubted(x: &[f64], y: &[f64], j: usize, period: usize, (kx, ky): (f64, f
     let s = Csum::of_rows(rx.iter().zip(&ry).map(|(&a, &b)| beta_terms((a, b), k)));
     // the `x` returns are not constant here, and scaled into range their variance is not zero
     let (cxx, cxy) = beta_moments(&s, k, period as f64);
-    cxy / cxx * (sy / sx)
+    crate::range::ratio_product(sy, sx, cxy / cxx)
 }
 
 volas_core::fma_dispatch! {

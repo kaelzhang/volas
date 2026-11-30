@@ -43,7 +43,7 @@ pub fn pvt(close: &[f64], volume: &[f64]) -> Vec<f64> {
 /// PVT's batch pass and its total as of the last row ([`crate::range::totals`]).
 fn pvt_totals(close: &[f64], volume: &[f64]) -> (Vec<f64>, Total) {
     crate::range::totals(close.len(), 0.0, false, |i| (close[i] - close[i - 1]) / close[i - 1] * volume[i],
-        |acc, i| acc.add_times(pvt_change(close[i], close[i - 1]), volume[i]))
+        |acc, i| pvt_add(acc, close[i], close[i - 1], volume[i]))
 }
 
 /// NVI Negative Volume Index (base 1000): on a down-volume bar `*= 1 + ROC`, otherwise held.
@@ -60,20 +60,39 @@ pub fn pvi(close: &[f64], volume: &[f64]) -> Vec<f64> {
 
 /// Shared NVI / PVI engine. `on_down` selects the negative (volume-falling) variant.
 fn volume_index(close: &[f64], volume: &[f64], on_down: bool) -> Vec<f64> {
-    const BASE: f64 = 1000.0;
-    let mut out = vec![BASE; close.len()];
-    for i in 1..close.len() {
-        let triggered = if on_down {
-            volume[i] < volume[i - 1]
-        } else {
-            volume[i] > volume[i - 1]
-        };
-        out[i] = if triggered {
-            out[i - 1] * index_growth(close[i], close[i - 1])
-        } else {
-            out[i - 1]
-        };
+    let out = volume_index_pass::<false>(close, volume, on_down);
+    if out.last().is_some_and(|x| !x.is_finite()) {
+        return volume_index_wide(close, volume, on_down);
     }
+    out
+}
+
+// Once a plain index becomes non-finite its multiplicative updates stay
+// non-finite. The last row therefore witnesses the need for recovery.
+#[cold]
+#[inline(never)]
+fn volume_index_wide(close: &[f64], volume: &[f64], on_down: bool) -> Vec<f64> {
+    volume_index_pass::<true>(close, volume, on_down)
+}
+
+fn volume_index_pass<const RECOVER: bool>(close: &[f64], volume: &[f64], on_down: bool) -> Vec<f64> {
+    const BASE: f64 = 1000.0;
+    if close.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(close.len());
+    let mut index = BASE;
+    out.push(index);
+    out.extend((1..close.len()).map(|i| {
+        let triggered = if on_down { volume[i] < volume[i - 1] } else { volume[i] > volume[i - 1] };
+        let (c, p) = (close[i], close[i - 1]);
+        if RECOVER {
+            if triggered { index = index_advance(index, c, p); }
+        } else {
+            index = std::hint::select_unpredictable(triggered, index * index_growth(c, p), index);
+        }
+        index
+    }));
     out
 }
 
@@ -126,6 +145,9 @@ pub fn cmf_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close
         missing::repair_terms(&mut mfv, 0, |i| [high[i], low[i], close[i], volume[i]]);
     }
     let (sum_mfv, flow_finite) = super::sum_internal_pass_with_finiteness(&mfv, n, origin, &mut a);
+    let (sum_mfv, flow_finite) = if flow_finite { (sum_mfv, flow_finite) } else {
+        cmf_recover_flows([high, low, close, volume], n, origin, &mut mfv, &mut a)
+    };
     states.compose(close.len(), &[&a, &b], |_, _| {});
     // Both sum passes know whether every window's sum stayed finite: only where one
     // did not can a window of finite rows have carried its sum past the range.
@@ -133,6 +155,16 @@ pub fn cmf_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close
         return (0..close.len()).map(|i| sum_mfv[i] / sum_vol[i]).collect();
     }
     cmf_unbounded([high, low, close, volume], n, &sum_mfv, &sum_vol)
+}
+
+/// A non-finite sum witnesses any exceptional term. Reuse it to keep the
+/// ordinary flow loop free of range checks, then republish the repaired state.
+#[cold]
+#[inline(never)]
+fn cmf_recover_flows([high, low, close, volume]: [&[f64]; 4], n: usize, origin: usize, mfv: &mut [f64], states: &mut impl crate::pass::StateSink) -> (Vec<f64>, bool) {
+    crate::range::settle(mfv, 0, |i| super::volume::money_flow_volume(high[i], low[i], close[i], volume[i]));
+    states.restart();
+    super::sum_internal_pass_with_finiteness(mfv, n, origin, states)
 }
 
 /// CMF's ratios where a window's sum was not finite ([`cmf_settled`]).
@@ -296,7 +328,7 @@ mod efi;
 mod trends;
 pub use crsi::*;
 pub use efi::*;
-use trends::{index_growth, pvt_change};
+use trends::{index_advance, index_growth, pvt_add};
 
 // --- state-carry (append O(new rows) + bit-exact slice continuation) ----------
 //
@@ -344,7 +376,7 @@ pub fn pvt_resume(
     let mut prev = state[2];
     out.reserve(close.len().saturating_sub(from));
     for i in from..close.len() {
-        acc.add_times(pvt_change(close[i], prev), volume[i]);
+        pvt_add(&mut acc, close[i], prev, volume[i]);
         out.push(acc.value());
         prev = close[i];
     }
@@ -366,7 +398,7 @@ fn volume_index_final_state(close: &[f64], volume: &[f64], on_down: bool) -> Opt
             volume[i] > volume[i - 1]
         };
         if triggered {
-            val *= index_growth(close[i], close[i - 1]);
+            val = index_advance(val, close[i], close[i - 1]);
         }
     }
     Some(vec![val, close[n - 1], volume[n - 1]])
@@ -393,7 +425,7 @@ fn volume_index_resume(
             volume[i] > prev_v
         };
         if triggered {
-            val *= index_growth(close[i], prev_c);
+            val = index_advance(val, close[i], prev_c);
         }
         out.push(val);
         prev_c = close[i];
@@ -579,7 +611,8 @@ pub fn pvt_resume_one(
         return None;
     }
     let prev = state[2];
-    let acc = Total::from_state(state).plus_times(pvt_change(close[row], prev), volume[row]);
+    let mut acc = Total::from_state(state);
+    pvt_add(&mut acc, close[row], prev, volume[row]);
     acc.write_state(&[close[row]], next);
     Some(acc.value())
 }
@@ -602,7 +635,7 @@ fn volume_index_resume_one(
     let prev_c = state[1];
     let prev_v = state[2];
     let triggered = if on_down { volume[row] < prev_v } else { volume[row] > prev_v };
-    let val = if triggered { val * index_growth(close[row], prev_c) } else { val };
+    let val = if triggered { index_advance(val, close[row], prev_c) } else { val };
     next.copy_from_slice(state);
     next[..3].copy_from_slice(&[val, close[row], volume[row]]);
     Some(val)
@@ -764,10 +797,25 @@ fn emv_parts([high, low, prior_high, prior_low, volume]: [f64; 5]) -> (f64, f64)
 #[inline(always)]
 fn emv_value_parts(distance: f64, high: f64, low: f64, volume: f64) -> (f64, f64) {
     const SCALE: f64 = 100_000_000.0;
-    let value = distance / ((volume / SCALE) / (high - low));
+    let scaled_volume = volume / SCALE;
+    let range = high - low;
+    let ratio = scaled_volume / range;
+    let value = if ratio.is_infinite() { emv_wide(distance, range, scaled_volume, ratio) } else { distance / ratio };
     // A missing price makes distance non-finite; a missing volume then also
     // makes this witness non-finite. Overflow from finite prices stays IEEE.
     (value, distance + volume)
+}
+
+/// The box ratio overflowed although a non-flat bar can still move by a
+/// representable amount. Flat or missing inputs retain their IEEE result.
+#[cold]
+#[inline(never)]
+fn emv_wide(distance: f64, range: f64, volume: f64, ratio: f64) -> f64 {
+    if range != 0.0 && volume.is_finite() && distance.is_finite() {
+        crate::range::scaled_ratio_product(distance, volume, range, 1.0, 1.0)
+    } else {
+        distance / ratio
+    }
 }
 
 /// [`emv`]'s state after the rows: its SMA's.

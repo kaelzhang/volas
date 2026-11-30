@@ -203,8 +203,8 @@ every magnitude a float holds, on every path:
 - **Sums and compositions near `1.8e308`** — a typical price `(h + l + c)/3`, a pivot or
   CDP level `2·PP − L`, an SMA seed `Σx / n`, DEMA's `2·e1 − e2`, an EMA step
   `(x − prev)·k + prev` between opposite extremes, `price · volume` in VWMA / MFI / EFI,
-  the window sums of CMF / VR / BRAR / Vortex / CHOP. Each is formed in one of three
-  ways, all owned by `volas-compute`'s `range` module:
+  the window sums of CMF / VR / BRAR / Vortex / CHOP. The `volas-compute` range module
+  owns the numerical rules for these cases:
   - a *linear form* of a bar's operands (the price transforms, pivot / CDP / MIKE levels,
     DKX's midpoint, RVI's weighted mean, CCI's typical price) keeps its expression and
     a pass with bounded inputs can use this expression directly. Other passes follow
@@ -217,7 +217,16 @@ every magnitude a float holds, on every path:
     III, WVAD, the ACCBANDS factor) or of window sums (CHOP, Vortex, BRAR, VR) — is
     formed from its operands scaled by the power of two `2⁻ᵏ` that fits their sums into
     the range (`2ᵏ` at least the number of terms); the ratio does not see the exact
-    scaling, so no check is needed;
+    scaling for normal operands. Recovery rereads a subnormal range at its
+    original scale if fitting erased it or the quotient overflowed;
+  - a *ratio times a factor* (the flows of AD, ADOSC, CMF, III and WVAD, and
+    the PVT, NVI and PVI updates, Williams %R and beta's return rescaling)
+    changes the order of operations or scales the operands when a quotient
+    overflows. This also applies to the product of two ratios in ASI and to
+    EMV's division by the box ratio;
+  - the four-term symmetric average (`swma` and the weighted averages in RVI)
+    recomputes the weighted sum at a scale that fits all six units of weight
+    when the plain arithmetic overflows;
   - a *recursion* (the EMA / Wilder family, DEMA / TEMA / T3, MACD, ADX) runs its plain
     steps, and a pass whose values tell an overflow is run again with steps that form
     a non-finite one from their scaled operands; CMF's ratio is read plainly wherever

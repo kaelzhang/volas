@@ -291,10 +291,9 @@ pub fn wvad_pass_with<S: crate::pass::StateSink>(open: &[f64],
     n: usize,
     origin: usize, complete: bool, states: &mut S) -> Vec<f64> {
     let reads = |i: usize| [open[i], high[i], low[i], close[i], volume[i]];
-    let w = missing::map_terms(close.len(), 0, complete, reads, |_, [o, h, l, c, v]| {
-        let [o, h, l, c] = crate::range::fitted::<2, _>([o, h, l, c]);
-        super::volume::range_flow_complete(c - o, h, l, v)
-    });
+    let w = missing::map_terms_recover(close.len(), complete, reads, |_, rows @ [o, h, l, c, v]| {
+        (resume::wvad_plain(rows), o + h + l + c + v)
+    }, |i| resume::wvad_wide(reads(i)));
     let mut out = kernels::sma_internal_pass(&w, n, origin, states);
     for x in &mut out { *x *= n as f64; }
     out
@@ -322,13 +321,9 @@ fn wad_totals(high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> (Vec<f
 
 /// One WAD increment vs the prior close.
 fn wad_step(h: f64, l: f64, c: f64, prev_c: f64) -> f64 {
-    if c > prev_c {
-        c - prev_c.min(l)
-    } else if c < prev_c {
-        c - prev_c.max(h)
-    } else {
-        0.0
-    }
+    let rising = c > prev_c;
+    let reference = std::hint::select_unpredictable(rising, prev_c.min(l), prev_c.max(h));
+    std::hint::select_unpredictable(rising | (c < prev_c), c - reference, 0.0)
 }
 
 /// `[wad, prev_close]` after a full [`wad`] — `None` for an empty series.
@@ -380,40 +375,65 @@ pub fn mike(high: &[f64], low: &[f64], close: &[f64], n: usize, line: MikeLine) 
 
 /// MIKE using the caller's all-finite fact (`true` requires finite inputs).
 pub fn mike_with(high: &[f64], low: &[f64], close: &[f64], n: usize, line: MikeLine, complete: bool) -> Vec<f64> {
-    let hh = super::hhv(high, n);
-    let ll = super::llv(low, n);
+    let (hh, ll) = match line {
+        MikeLine::WeakR => (Vec::new(), super::llv(low, n)),
+        MikeLine::WeakS => (super::hhv(high, n), Vec::new()),
+        _ => kernels::rolling_max_min(high, low, n),
+    };
+    let both = |i| (hh[i], ll[i]);
     match line {
-        MikeLine::WeakR => mike_level(high, low, close, &hh, &ll, complete, |t, h, l| mike_value(t, h, l, MikeLine::WeakR)),
-        MikeLine::MidR => mike_level(high, low, close, &hh, &ll, complete, |t, h, l| mike_value(t, h, l, MikeLine::MidR)),
-        MikeLine::StrongR => (0..high.len()).map(|i| mike_strong(hh[i], ll[i], MikeLine::StrongR)).collect(),
-        MikeLine::WeakS => mike_level(high, low, close, &hh, &ll, complete, |t, h, l| mike_value(t, h, l, MikeLine::WeakS)),
-        MikeLine::MidS => mike_level(high, low, close, &hh, &ll, complete, |t, h, l| mike_value(t, h, l, MikeLine::MidS)),
-        MikeLine::StrongS => (0..high.len()).map(|i| mike_strong(hh[i], ll[i], MikeLine::StrongS)).collect(),
+        MikeLine::WeakR => mike_level(high, low, close, complete, |i| (0.0, ll[i]), |t, h, l| mike_value(t, h, l, MikeLine::WeakR)),
+        MikeLine::MidR => mike_level(high, low, close, complete, both, |t, h, l| mike_value(t, h, l, MikeLine::MidR)),
+        MikeLine::StrongR => mike_strong(&hh, &ll, n),
+        MikeLine::WeakS => mike_level(high, low, close, complete, |i| (hh[i], 0.0), |t, h, l| mike_value(t, h, l, MikeLine::WeakS)),
+        MikeLine::MidS => mike_level(high, low, close, complete, both, |t, h, l| mike_value(t, h, l, MikeLine::MidS)),
+        MikeLine::StrongS => mike_strong(&ll[..hh.len()], &hh, n),
     }
 }
 
 // Distinct formula closure types keep the selected line static even when LLVM
 // outlines the iterator. Specialize admission once per column, outside its loop.
 #[inline(always)]
-fn mike_level(high: &[f64], low: &[f64], close: &[f64], hh: &[f64], ll: &[f64], complete: bool, value: impl Fn(f64, f64, f64) -> f64) -> Vec<f64> {
-    if complete { mike_rows::<true, _>(high, low, close, hh, ll, value) }
-    else { mike_rows::<false, _>(high, low, close, hh, ll, value) }
+fn mike_level(high: &[f64], low: &[f64], close: &[f64], complete: bool, extremes: impl Fn(usize) -> (f64, f64), value: impl Fn(f64, f64, f64) -> f64) -> Vec<f64> {
+    if complete { mike_rows::<true>(high, low, close, extremes, value) }
+    else { mike_rows::<false>(high, low, close, extremes, value) }
 }
 
 // Every weak and middle line's coefficients sum to at most 3 (its typical price's
 // three): formed fitted into range, finite prices give a finite line
 // ([`crate::range::fitted_value`]).
 #[inline(never)]
-fn mike_rows<const COMPLETE: bool, F: Fn(f64, f64, f64) -> f64>(high: &[f64], low: &[f64], close: &[f64], hh: &[f64], ll: &[f64], value: F) -> Vec<f64> {
-    missing::map_terms(high.len(), 0, COMPLETE, |i| [high[i], low[i], close[i]],
-        |i, [h, l, c]| crate::range::fitted_value::<4, 5>([h, l, c, hh[i], ll[i]], |[h, l, c, hi, lo]| value((h + l + c) / 3.0, hi, lo)))
+fn mike_rows<const COMPLETE: bool>(high: &[f64], low: &[f64], close: &[f64], extremes: impl Fn(usize) -> (f64, f64), value: impl Fn(f64, f64, f64) -> f64) -> Vec<f64> {
+    missing::map_terms(high.len(), 0, COMPLETE, |i| [high[i], low[i], close[i]], |i, [h, l, c]| {
+        let (hi, lo) = extremes(i);
+        crate::range::fitted_value::<4, 5>([h, l, c, hi, lo], |[h, l, c, hi, lo]| value((h + l + c) / 3.0, hi, lo))
+    })
 }
 
-/// A strong MIKE line, `2·HH − LL` or `2·LL − HH`, of the window's extremes fitted into
-/// range ([`crate::range::fitted_value`]): finite extremes give a finite line.
+/// A strong MIKE line: double one extreme and subtract the other. Keep the
+/// ordinary loop vectorizable and fit the operands only for non-finite outputs.
+fn mike_strong(first: &[f64], second: &[f64], period: usize) -> Vec<f64> {
+    let n = first.len();
+    let start = period.saturating_sub(1).min(n);
+    let mut finite = missing::Finiteness::default();
+    let mut out = Vec::with_capacity(n);
+    out.resize(start, f64::NAN);
+    let rows = first[start..].iter().zip(&second[start..n]);
+    out.extend(rows.map(|(&a, &b)| {
+        let value = mike_strong_value(a, b);
+        finite.record(value);
+        value
+    }));
+    if !finite.all_finite() {
+        crate::range::settle(&mut out, start, |i| crate::range::fitted_value::<3, 2>(
+            [first[i], second[i]], |[a, b]| mike_strong_value(a, b)));
+    }
+    out
+}
+
 #[inline(always)]
-fn mike_strong(hi: f64, lo: f64, line: MikeLine) -> f64 {
-    crate::range::fitted_value::<3, 2>([hi, lo], |[hi, lo]| mike_value(0.0, hi, lo, line))
+fn mike_strong_value(a: f64, b: f64) -> f64 {
+    2.0 * a - b
 }
 
 #[inline(always)]
@@ -421,10 +441,10 @@ fn mike_value(typ: f64, hi: f64, lo: f64, line: MikeLine) -> f64 {
     match line {
         MikeLine::WeakR => typ + (typ - lo),
         MikeLine::MidR => typ + (hi - lo),
-        MikeLine::StrongR => 2.0 * hi - lo,
+        MikeLine::StrongR => mike_strong_value(hi, lo),
         MikeLine::WeakS => typ - (hi - typ),
         MikeLine::MidS => typ - (hi - lo),
-        MikeLine::StrongS => 2.0 * lo - hi,
+        MikeLine::StrongS => mike_strong_value(lo, hi),
     }
 }
 
@@ -943,6 +963,21 @@ mod tests {
             let mut dir = Vec::new();
             let _ = supertrend_resume(&high, &low, &close, 10, 3.0, true, from, &st, &mut dir).unwrap();
             assert_bits(&dir, &dir_full[from..], "supertrend.direction");
+        }
+    }
+
+    #[test]
+    fn mike_lines_agree_with_their_scalar_support_and_resistance_formulas() {
+        let high = [8.0];
+        let low = [3.0];
+        let close = [4.0];
+        let cases = [
+            (MikeLine::WeakR, 7.0), (MikeLine::MidR, 10.0), (MikeLine::StrongR, 13.0),
+            (MikeLine::WeakS, 2.0), (MikeLine::MidS, 0.0), (MikeLine::StrongS, -2.0),
+        ];
+        for (line, expected) in cases {
+            assert_eq!(mike_value(5.0, high[0], low[0], line), expected);
+            assert_eq!(mike(&high, &low, &close, 1, line), [expected]);
         }
     }
 }

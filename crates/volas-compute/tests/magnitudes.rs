@@ -7,6 +7,124 @@
 
 use volas_compute::raw::indicators as ind;
 
+#[test]
+fn swma_averages_four_finite_prices_even_when_doubling_overflows() {
+    for x in [f64::MAX, -f64::MAX] {
+        let input = [x, x, x, x, -x, -x, -x, -x, f64::INFINITY, x, x, x, x];
+        let out = ind::swma(&input);
+        assert!(out[..3].iter().all(|x| x.is_nan()));
+        assert_eq!(out[3], x);
+        assert_eq!(out[5], 0.0);
+        assert_eq!(out[7], -x);
+        assert!(out[8..12].iter().all(|x| x.is_nan()));
+        assert_eq!(out[12], x);
+    }
+}
+
+#[test]
+fn intraday_intensity_recovers_flow_when_the_close_location_quotient_overflows() {
+    use volas_core::missing::InputFact;
+
+    let high = [f64::MIN_POSITIVE];
+    let low = [0.0];
+    let close = [2f64.powi(20)];
+    for fact in [None, Some(InputFact::Finite), Some(InputFact::Bounded)] {
+        for (volume, want) in [(2f64.powi(-20), 2f64.powi(1023)), (-2f64.powi(-20), -2f64.powi(1023)), (0.0, 0.0), (1.0, f64::INFINITY)] {
+            assert_eq!(ind::iii_with(&high, &low, &close, &[volume], fact), [want], "{fact:?}, {volume}");
+        }
+        // Both dividing the close location and dividing the volume overflow.
+        // Their product is still normal before division.
+        assert_eq!(ind::iii_with(&[f64::from_bits(1)], &low, &[2f64.powi(-40)], &[2f64.powi(-40)], fact), [2f64.powi(995)]);
+    }
+    // The unfitted close location overflows too. The positive range still
+    // needs its original subnormal bits, so restore only the location's scale.
+    assert_eq!(ind::iii(&[f64::from_bits(2)], &low, &[2f64.powi(1023)], &[f64::from_bits(1)]), [2f64.powi(1023)]);
+    assert_eq!(ind::iii(&[4.0 * f64::MIN_POSITIVE], &low, &close, &[2f64.powi(-20)]), [2f64.powi(1021)]);
+}
+
+#[test]
+fn accumulation_distribution_recovers_a_finite_flow_from_a_tiny_range() {
+    assert_eq!(ind::ad(&[f64::MIN_POSITIVE], &[0.0], &[2f64.powi(20)], &[2f64.powi(-20)]), [2f64.powi(1023)]);
+    let high = [f64::MIN_POSITIVE, 2.0];
+    let low = [0.0, 0.0];
+    let close = [2f64.powi(20), 1.0];
+    let volume = [2f64.powi(-20), 1.0];
+    assert_eq!(ind::cmf(&high, &low, &close, &volume, 2, 0)[1], 2f64.powi(1023) / (1.0 + volume[0]));
+}
+
+#[test]
+fn wvad_recovers_a_finite_flow_from_a_tiny_range() {
+    assert_eq!(ind::wvad(&[0.0], &[f64::MIN_POSITIVE], &[0.0], &[2f64.powi(20)], &[2f64.powi(-20)], 1, 0), [2f64.powi(1022)]);
+    assert_eq!(ind::wvad(&[0.0], &[4.0 * f64::MIN_POSITIVE], &[0.0], &[2f64.powi(20)], &[2f64.powi(-20)], 1, 0), [2f64.powi(1020)]);
+    let extreme = 2f64.powi(1023);
+    assert_eq!(ind::wvad(&[-extreme], &[f64::from_bits(3)], &[0.0], &[extreme], &[f64::from_bits(1)], 1, 0), [(extreme / 3.0) * 2.0]);
+}
+
+#[test]
+fn price_volume_trend_recovers_a_finite_flow_from_a_tiny_previous_close() {
+    let close = [f64::MIN_POSITIVE, 2f64.powi(20)];
+    let volume = [1.0, 2f64.powi(-20)];
+    let expected = 2f64.powi(1022);
+    assert_eq!(ind::pvt(&close, &volume), [0.0, expected]);
+    let prev = ind::pvt_final_state(&close[..1], &volume[..1]).unwrap();
+    let mut next = vec![0.0; prev.len()];
+    assert_eq!(ind::pvt_resume_one(&close, &volume, 1, &prev, &mut next), Some(expected));
+}
+
+#[test]
+fn volume_indices_recover_a_finite_value_even_when_the_growth_factor_overflows() {
+    let close = [1.0, 2f64.powi(-52), 2f64.powi(1000)];
+    let expected = [1000.0, 1000.0 * 2f64.powi(-52), 1000.0 * 2f64.powi(1000)];
+    assert_eq!(ind::nvi(&close, &[3.0, 2.0, 1.0]), expected);
+    assert_eq!(ind::pvi(&close, &[1.0, 2.0, 3.0]), expected);
+}
+
+#[test]
+fn volume_indices_keep_empty_series_and_recover_opposite_extreme_closes() {
+    let close = [f64::MAX, -f64::MAX];
+    assert!(ind::nvi(&[], &[]).is_empty());
+    assert!(ind::pvi(&[], &[]).is_empty());
+    assert_eq!(ind::nvi(&close, &[2.0, 1.0]), [1000.0, -1000.0]);
+    assert_eq!(ind::pvi(&close, &[1.0, 2.0]), [1000.0, -1000.0]);
+}
+
+#[test]
+fn swing_index_recovers_a_finite_update_when_the_limit_ratio_overflows() {
+    let price = [0.0, 2f64.powi(-100)];
+    let high = [0.0, 2f64.powi(100)];
+    let low = [0.0, 0.0];
+    let limit = f64::from_bits(1);
+    assert_eq!(ind::asi(&price, &high, &low, &price, limit), [0.0, 50.0 * 2f64.powi(974)]);
+}
+
+#[test]
+fn zero_beta_stays_zero_when_the_ratio_of_return_scales_overflows() {
+    let x = [16.0, 4.0, 4.0, 7.0];
+    let prior = 2f64.powi(-1000);
+    let y = [prior, prior, 2f64.powi(23), 2f64.powi(23)];
+    // The x returns are [-0.75, 0.0, 0.75]. The only nonzero y return is
+    // on the middle row, where the centered x return is exactly zero.
+    assert_eq!(ind::beta(&x, &y, 3, 0)[3], 0.0);
+}
+
+#[test]
+fn williams_percent_r_does_not_overflow_the_range_reciprocal() {
+    let high = f64::MIN_POSITIVE;
+    assert_eq!(ind::willr(&[high], &[0.0], &[high / 2.0], 1), [-50.0]);
+}
+
+#[test]
+fn ease_of_movement_keeps_the_subnormal_flow_of_a_tiny_nonflat_bar() {
+    let high = [1.0, f64::MIN_POSITIVE];
+    let low = [1.0, 0.0];
+    let volume = [1.0, 1e10];
+    let out = ind::emv(&high, &low, &volume, 1, 0);
+    assert_eq!(out[1], -f64::MIN_POSITIVE / 100.0);
+    let prev = ind::emv_state(&high[..1], &low[..1], &volume[..1], 1, 0).unwrap();
+    let mut next = vec![0.0; prev.len()];
+    assert_eq!(ind::emv_step(&high, &low, &volume, 1, 1, &prev, &mut next), Some(out[1]));
+}
+
 /// A deterministic random walk around 100.
 fn walk(n: usize, mut seed: u64) -> Vec<f64> {
     let mut x = 100.0;

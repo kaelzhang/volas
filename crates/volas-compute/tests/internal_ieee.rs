@@ -390,5 +390,5 @@ fn swma_normalizes_missing_nan_payloads_before_publishing_its_output() {
             }
         }
     }
-    assert_eq!(ind::swma(&[f64::MAX; 4])[3], f64::INFINITY);
+    assert_eq!(ind::swma(&[f64::MAX; 4])[3], f64::MAX);
 }

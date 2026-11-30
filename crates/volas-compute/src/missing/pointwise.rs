@@ -4,7 +4,7 @@ use super::any_of;
 /// Exact finite-input classification, packed into four SIMD lanes per register.
 /// The signless upper word of every NaN or infinity is at least infinity's word;
 /// every finite value's word is smaller, including subnormals and signed zero.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Finiteness {
     largest: u32,
 }
@@ -67,6 +67,30 @@ pub(crate) fn map_terms_packed<const K: usize>(
     value_and_witness: impl Fn(usize, [f64; K]) -> (f64, f64),
 ) -> Vec<f64> {
     map_terms_impl::<false, true, K>(len, warmup, complete, reads, value_and_witness)
+}
+
+/// Witness the output range alongside input admission, then recover only
+/// non-finite outputs. `wide` reads the original row and applies its missing rule.
+#[inline(always)]
+pub(crate) fn map_terms_recover<const K: usize>(
+    len: usize,
+    complete: bool,
+    reads: impl Fn(usize) -> [f64; K],
+    value_and_witness: impl Fn(usize, [f64; K]) -> (f64, f64),
+    wide: impl Fn(usize) -> f64,
+) -> Vec<f64> {
+    let output = std::cell::Cell::new(Finiteness::default());
+    let mut out = map_terms_packed(len, 0, complete, reads, |i, row| {
+        let (value, witness) = value_and_witness(i, row);
+        let mut fact = output.get();
+        fact.record(value);
+        output.set(fact);
+        (value, witness)
+    });
+    if !output.get().all_finite() {
+        crate::range::settle(&mut out, 0, wide);
+    }
+    out
 }
 
 // A maximum of absolute IEEE bit patterns retains NaN as well as infinity.

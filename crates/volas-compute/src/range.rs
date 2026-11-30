@@ -57,14 +57,24 @@ const INFINITE: u64 = 0x7ff << 52;
 #[cold]
 #[inline(never)]
 pub(crate) fn within(data: &[f64], low: i32, high: i32) -> bool {
-    let bound = |e: i32| f64::from_bits(((1023 + e) as u64) << 52);
-    let (low, high) = (bound(low), bound(high));
-    data.chunks(64).all(|rows| rows.iter().fold(true, |all, &x| all & ((x == 0.0) | (low..=high).contains(&x.abs()))))
+    let (low, high) = (power(low), power(high));
+    data.chunks(64).all(|rows| rows.iter().fold(true, |all, &x| all & within_value(x, low, high)))
+}
+
+const fn power(e: i32) -> f64 {
+    f64::from_bits(((1023 + e) as u64) << 52)
+}
+
+#[inline(always)]
+fn within_value(x: f64, low: f64, high: f64) -> bool {
+    (x == 0.0) | (low..=high).contains(&x.abs())
 }
 
 /// [`within`] `[2⁻³⁸⁰, 2⁴⁸⁰]`.
 pub(crate) fn ordinary(data: &[f64]) -> bool {
-    within(data, -380, 480)
+    const LOW: i32 = -380;
+    const HIGH: i32 = 480;
+    if let [x] = data { within_value(*x, power(LOW), power(HIGH)) } else { within(data, LOW, HIGH) }
 }
 
 /// Whether a centred second moment read from running sums is in the trusted range
@@ -293,6 +303,63 @@ pub(crate) fn fitted_value<const TERMS: usize, const K: usize>(reads: [f64; K], 
     f(fitted::<TERMS, K>(reads)) * const { 1.0 / fit(TERMS) }
 }
 
+/// The four-term mean with weights `[1, 2, 2, 1]`, after the plain sum or
+/// doubling overflowed. Fitting six terms leaves even the sum in range.
+#[cold]
+#[inline(never)]
+pub(crate) fn symmetric_four_mean_wide(rows: [f64; 4]) -> f64 {
+    fitted_value::<6, 4>(rows, |[a, b, c, d]| crate::accum::Csum::of([a, 2.0 * b, 2.0 * c, d]).mean(6.0))
+}
+
+/// The product `(a / b) * c`, retaining the ordinary rounding unless the
+/// quotient overflows. A zero divisor or a non-finite input keeps its IEEE value.
+#[inline(always)]
+pub(crate) fn ratio_product(a: f64, b: f64, c: f64) -> f64 {
+    let ratio = a / b;
+    if ratio.is_infinite() { ratio_product_wide(a, b, c, ratio) } else { ratio * c }
+}
+
+/// `(a / b) * c` with |a| ≤ 2⁴⁰², |b| ≤ 2⁴⁰¹ and |c| ≤ 2⁴⁰⁰.
+/// When 0 < b < 2⁻⁶⁰⁰, raising both b and c by 2⁵¹² is exact and keeps
+/// a nonzero quotient in [2⁻⁹⁸⁶, 2⁹⁶⁴]. Otherwise a positive b is
+/// already large enough to prevent quotient overflow. The select and
+/// multiplies let the bounded batch loop remain vectorizable.
+#[inline(always)]
+pub(crate) fn ratio_product_bounded(a: f64, b: f64, c: f64) -> f64 {
+    let scale = std::hint::select_unpredictable(b < power(-600), power(512), 1.0);
+    a / (b * scale) * (c * scale)
+}
+
+/// Recover a product whose quotient overflowed with finite inputs. Then |b| < 1,
+/// so dividing c first cannot underflow. If both quotients overflow, |a| and |c|
+/// are each at least 2⁻⁵¹ (|b| is at least 2⁻¹⁰⁷⁴). Their product cannot underflow,
+/// and if it overflows, dividing it by |b| could only make it larger.
+#[cold]
+#[inline(never)]
+fn ratio_product_wide(a: f64, b: f64, c: f64, ratio: f64) -> f64 {
+    if b == 0.0 || !a.is_finite() || !c.is_finite() {
+        return ratio * c;
+    }
+    let scaled = c / b;
+    if scaled.is_finite() { a * scaled } else { (a * c) / b }
+}
+
+/// Recover `factor · (a / b) · (c / d)` when quotient arithmetic left the
+/// range. All operands are finite, the divisors are nonzero, and the factor
+/// is ordinary. Each nonzero scaled operand is at least 2⁻⁵² and below 2.
+/// The new quotients and their product are normal before restoring the scale.
+pub(crate) fn scaled_ratio_product(a: f64, b: f64, c: f64, d: f64, factor: f64) -> f64 {
+    let parts = |x: f64| {
+        let scale = volas_core::stats::binade(x.abs());
+        (x / scale, (scale.to_bits() >> 52) as i32 - 1023)
+    };
+    let (a, ae) = parts(a);
+    let (b, be) = parts(b);
+    let (c, ce) = parts(c);
+    let (d, de) = parts(d);
+    shift(factor * (a / b) * (c / d), ae - be + ce - de)
+}
+
 /// `x` raised by `2⁶⁴`, the inverse of [`lower`].
 #[inline(always)]
 pub(crate) fn raise(x: f64) -> f64 {
@@ -461,20 +528,6 @@ impl Scaled<1> {
         self
     }
 
-    /// Add the term `factor · x`, formed at the total's scale — a product of finite
-    /// operands past the range is a term the total still holds.
-    #[inline(always)]
-    pub(crate) fn add_times(&mut self, factor: f64, x: f64) {
-        self.advance(|[total], scale| [total + factor * (x * scale)]);
-    }
-
-    /// The total plus the term `factor · x` ([`Total::add_times`]).
-    #[inline(always)]
-    pub(crate) fn plus_times(mut self, factor: f64, x: f64) -> Self {
-        self.add_times(factor, x);
-        self
-    }
-
     /// The total.
     #[inline(always)]
     pub(crate) fn value(&self) -> f64 {
@@ -567,6 +620,15 @@ mod tests {
             assert!(!ordinary(&rows), "{odd}");
         }
         assert!(within(&[1e-50, 0.0], -200, 200) && !within(&[1e-70], -200, 200));
+    }
+
+    #[test]
+    fn overflowing_ratio_products_keep_ieee_zero_divisors_and_nonfinite_inputs() {
+        assert_eq!(ratio_product(1.0, 0.0, 1.0), f64::INFINITY);
+        assert!(ratio_product(1.0, -0.0, 0.0).is_nan());
+        assert!(ratio_product(f64::INFINITY, 1.0, 0.0).is_nan());
+        assert!(ratio_product(1.0, f64::from_bits(1), f64::NAN).is_nan());
+        assert_eq!(ratio_product(4.0, -f64::MIN_POSITIVE, 0.25), -2f64.powi(1022));
     }
 
     #[test]

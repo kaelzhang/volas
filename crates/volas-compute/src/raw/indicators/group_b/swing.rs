@@ -7,7 +7,7 @@ use crate::range::Total;
 /// limit-move scaling. `SI = 50·(N/R)·(K/T)` with Wilder's R selected by the largest of
 /// `|H−Cp|`, `|L−Cp|`, `|H−L|`; `SI = 0` where `R = 0`.
 fn asi_si(o: f64, h: f64, l: f64, c: f64, op: f64, cp: f64, t: f64) -> f64 {
-    let si = asi_si_of([o, h, l, c, op, cp], t);
+    let si = asi_si_of::<false>([o, h, l, c, op, cp], t);
     // finite prices whose differences overflow: formed scaled into range
     if si.is_finite() { si } else { asi_si_wide([o, h, l, c, op, cp], t) }
 }
@@ -15,12 +15,13 @@ fn asi_si(o: f64, h: f64, l: f64, c: f64, op: f64, cp: f64, t: f64) -> f64 {
 #[cold]
 #[inline(never)]
 fn asi_si_wide(bars: [f64; 6], t: f64) -> f64 {
-    crate::range::widened(bars, 1, |bars| asi_si_of(bars, t))
+    let value = asi_si_of::<true>(bars, t);
+    if value.is_finite() { value } else { crate::range::widened(bars, 1, |bars| asi_si_of::<true>(bars, t)) }
 }
 
 /// [`asi_si`] in plain arithmetic.
 #[inline(always)]
-fn asi_si_of([o, h, l, c, op, cp]: [f64; 6], t: f64) -> f64 {
+fn asi_si_of<const RECOVER: bool>([o, h, l, c, op, cp]: [f64; 6], t: f64) -> f64 {
     let n = (c - cp) + 0.5 * (c - o) + 0.25 * (cp - op);
     let (tr1, tr2, tr3) = ((h - cp).abs(), (l - cp).abs(), (h - l).abs());
     let move_term = 0.25 * (cp - op).abs();
@@ -37,7 +38,12 @@ fn asi_si_of([o, h, l, c, op, cp]: [f64; 6], t: f64) -> f64 {
     if r == 0.0 {
         return 0.0;
     }
-    50.0 * (n / r) * (k / t)
+    let value = 50.0 * (n / r) * (k / t);
+    if RECOVER && !value.is_finite() && t != 0.0 && [n, r, k, t].iter().all(|x| x.is_finite()) {
+        crate::range::scaled_ratio_product(n, r, k, t, 50.0)
+    } else {
+        value
+    }
 }
 
 /// ASI Accumulative Swing Index (Wilder, 振动升降指标), cumulative: `ASI = Σ SI`, with the
@@ -53,7 +59,7 @@ fn asi_totals(open: &[f64], high: &[f64], low: &[f64], close: &[f64], t: f64) ->
     // every input as long as the closes: the loop's reads need no bound checks
     let (open, high, low) = (&open[..n], &high[..n], &low[..n]);
     let bars = |i: usize| [open[i], high[i], low[i], close[i], open[i - 1], close[i - 1]];
-    crate::range::totals(n, 0.0, false, |i| asi_si_of(bars(i), t), |acc, i| {
+    crate::range::totals(n, 0.0, false, |i| asi_si_of::<false>(bars(i), t), |acc, i| {
         let [o, h, l, c, op, cp] = bars(i);
         acc.add(asi_si(o, h, l, c, op, cp, t));
     })
