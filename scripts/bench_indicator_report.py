@@ -17,10 +17,6 @@ import json
 import pathlib
 import sys
 
-TF_PHASES = ("forming", "rollover", "resend", "resend_20k", "plain_append", "plain_replace", "plain_replace_20k",
-             "plain_append_held", "plain_append_held_20k")
-
-
 def _means(path: str) -> dict[str, float]:
     data = json.loads(pathlib.Path(path).read_text())
     return {b["name"]: b["stats"]["mean"] for b in data["benchmarks"]}
@@ -45,9 +41,11 @@ def report(means: dict[str, float], ind: str) -> dict[str, float | None]:
         out[f"{label}_ratio"] = (v / t) if v and t else None
     bv, av = out["batch_volas_us"], out["after_append_volas_us"]
     out["append_overhead"] = (av / bv) if av and bv else None
-    for phase in TF_PHASES:  # the live tf path (volas only)
-        v = means.get(f"test_tf_live[{ind}-{phase}]")
-        out[f"tf_{phase}_volas_us"] = v * 1e6 if v else None
+    prefix = f"test_tf_live[{ind}-"
+    for name, mean in means.items():
+        if name.startswith(prefix) and name.endswith("]"):
+            phase = name[len(prefix):-1]
+            out[f"tf_{phase}_volas_us"] = mean * 1e6
     return out
 
 
@@ -62,8 +60,10 @@ def _fmt(r: dict, ind: str, tag: str = "") -> str:
             f"volas/talib {f(r[f'{label}_ratio'], 'x')}"
         )
     lines.append(f"  append/batch overhead (volas): {f(r['append_overhead'], 'x')}")
-    for phase in TF_PHASES:
-        lines.append(f"  tf {phase:10} volas {f(r[f'tf_{phase}_volas_us'], 'us')}")
+    for key, value in r.items():
+        if key.startswith("tf_"):
+            phase = key.removeprefix("tf_").removesuffix("_volas_us")
+            lines.append(f"  tf {phase:10} volas {f(value, 'us')}")
     return "\n".join(lines)
 
 
@@ -76,8 +76,11 @@ def main(argv: list[str]) -> int:
         print()
         print(_fmt(base, ind, "  [BASE]"))
         print()
-        for label in ("batch", "after_append", *(f"tf_{p}" for p in TF_PHASES)):
-            n, b = new[f"{label}_volas_us"], base[f"{label}_volas_us"]
+        for key, n in new.items():
+            if not key.endswith("_volas_us"):
+                continue
+            label = key.removesuffix("_volas_us")
+            b = base.get(key)
             if n and b:
                 print(f"  {label:13} HEAD/base = x{n / b:.3f}  "
                       f"({'regression' if n / b > 1.05 else 'improvement' if n / b < 0.95 else 'noise band'})")

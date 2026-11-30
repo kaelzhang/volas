@@ -15,6 +15,10 @@ applies ONE bar and refreshes the cached column — by phase:
 * ``plain_append_held`` — the same, while Series taken from the frame before the
   bar (the cached indicator and ``close``) are still alive: the append lands past
   them in place, so its cost must not depend on the history length either;
+* ``plain_append_held_nullable`` — append a missing integer while a view of the
+  nullable column is live;
+* ``plain_append_held_string`` — append a string label while a view of the frame's
+  index is live;
 * ``plain_replace`` — a bar re-sent under the plain frame's last label (it replaces
   the last row).
 
@@ -30,6 +34,8 @@ TF_LIVE_INDICATORS = ['atr:14', 'ema:20', 'rsi:14', 'macd', 'ma:5', 'boll.upper'
 TF_LIVE_PHASES = [
     'forming', 'rollover', 'resend', 'resend_20k', 'plain_append', 'plain_replace',
     'plain_replace_20k', 'plain_append_held', 'plain_append_held_20k',
+    'plain_append_held_nullable', 'plain_append_held_nullable_20k',
+    'plain_append_held_string', 'plain_append_held_string_20k',
 ]
 
 _T0 = np.datetime64('2020-01-01T00:00', 'ns')
@@ -57,20 +63,32 @@ def build(arr, columns, indicator, phase):
     n = total - 2
     plain = kind.startswith('plain')
     period = _MINUTE if plain else _PERIOD
-    index = _T0 + np.arange(n) * period
+    string_index = kind == 'plain_append_held_string'
+    nullable = kind == 'plain_append_held_nullable'
+    index = [f'bar-{i}' for i in range(n)] if string_index else _T0 + np.arange(n) * period
     seed = {c: data[c][:n] for c in columns}
+    if nullable:
+        seed['qty'] = [None, *range(1, n)]
 
-    def bar(i, ts, scale=1.0):
-        return DataFrame({c: data[c][i:i + 1] * scale for c in columns}, index=np.array([ts]))
+    def bar(i, label, scale=1.0):
+        cells = {c: data[c][i:i + 1] * scale for c in columns}
+        if nullable:
+            cells['qty'] = np.array([i], dtype='int64')
+        frame = DataFrame(cells, index=np.array([label]))
+        if nullable and i != n:
+            frame.iat[0, len(columns)] = None
+        return frame
 
     last = index[-1]
-    if kind == 'forming':
+    if string_index:
+        warm, measured = bar(n, f'bar-{n}'), bar(n + 1, f'bar-{n + 1}')
+    elif kind == 'forming':
         warm, measured = bar(n, last + _MINUTE), bar(n + 1, last + 2 * _MINUTE)
     elif kind == 'rollover':
         warm, measured = bar(n, last + _PERIOD), bar(n + 1, last + 2 * _PERIOD)
     elif kind == 'resend':
         warm, measured = bar(n, last + _MINUTE), bar(n, last + _MINUTE, 1.0005)
-    elif kind in ('plain_append', 'plain_append_held'):
+    elif kind.startswith('plain_append'):
         warm, measured = bar(n, last + _MINUTE), bar(n + 1, last + 2 * _MINUTE)
     else:  # plain_replace: the newest bar re-sent under its label
         warm, measured = bar(n, last + _MINUTE), bar(n, last + _MINUTE, 1.0005)
@@ -80,8 +98,8 @@ def build(arr, columns, indicator, phase):
         df[indicator]
         df.append(warm)
         df.fulfill()
-        if kind == 'plain_append_held':
-            return (df,), {'held': (df[indicator], df['close'])}
+        if kind.startswith('plain_append_held'):
+            return (df,), {'held': (df[indicator], df['qty' if nullable else 'close'])}
         return (df,), {}
 
     def run(df, held=None):

@@ -152,9 +152,9 @@ def train(stage=None):
                 run, setup = T.build(data, W.COLUMNS, d, phase)
                 for _ in range(32):
                     args, kw = setup()
-                    before = args[0].to_numpy().copy()
+                    before = args[0].to_numpy(dtype="float64").copy()
                     run(*args, **kw)
-                    if np.array_equal(before, args[0].to_numpy(), equal_nan=True):
+                    if np.array_equal(before, args[0].to_numpy(dtype="float64"), equal_nan=True):
                         raise AssertionError("live stage did not change state")
                     verified.frame(args[0], live_expected(data, phase), [d])
         return len(T.TF_LIVE_PHASES) * len(T.TF_LIVE_INDICATORS) * 32

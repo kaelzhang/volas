@@ -59,7 +59,11 @@ def live_expected(data, phase):
     total = len(data["close"]) * (10 if phase.endswith("_20k") else 1)
     history = _history(data, COLUMNS, total)
     n = total - 2
-    if kind in ("plain_append", "plain_append_held", "rollover"):
+    if kind.startswith("plain_append") or kind == "rollover":
+        if kind == "plain_append_held_nullable":
+            qty = np.arange(total, dtype="float64")
+            qty[[0, -1]] = np.nan
+            history["qty"] = qty
         return history
     if kind == "plain_replace":
         return {c: np.r_[a[:n], a[n] * 1.0005] for c, a in history.items()}
