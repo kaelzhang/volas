@@ -43,6 +43,27 @@ pub(crate) fn numpy_input<'py, T: Element>(v: &Bound<'py, PyAny>) -> PyResult<Op
     Ok(Some(copy.downcast::<PyArray1<T>>()?.try_readonly()?))
 }
 
+/// A 1-D NumPy bool array's values (`None` for any other value), read **by value**: a
+/// byte is true when it is not zero, as NumPy reads it. NumPy does not keep a bool
+/// array's bytes to 0 / 1 (`np.array([2], np.uint8).view(bool)`), and a Rust `bool`
+/// holding any other byte is undefined behaviour — so the buffer is never seen as
+/// `&[bool]`: it is read as the bytes it is, through the layout rule of [`numpy_input`].
+pub(crate) fn numpy_bools(v: &Bound<'_, PyAny>) -> PyResult<Option<Vec<bool>>> {
+    let Ok(array) = v.downcast::<PyArray1<bool>>() else { return Ok(None) };
+    if array.is_contiguous() {
+        let _reading = array.try_readonly()?;
+        // SAFETY: a contiguous 1-D bool array is `len` initialized bytes at `data`
+        // (alignment 1), borrowed for reading while `_reading` lives. They are read as
+        // the bytes they are: a byte holds any bit pattern, a Rust `bool` does not.
+        let bytes = unsafe { std::slice::from_raw_parts(array.data().cast::<u8>(), array.len()) };
+        return Ok(Some(bytes.iter().map(|&b| b != 0).collect()));
+    }
+    // any other layout: NumPy's own view of the bytes, through the input-layout rule
+    let bytes = v.call_method1("view", ("uint8",))?;
+    let bytes = numpy_input::<u8>(&bytes)?.ok_or_else(|| PyTypeError::new_err("a bool array is a 1-D array of bytes"))?;
+    Ok(Some(numpy_values(&bytes).iter().map(|&b| b != 0).collect()))
+}
+
 /// A 2-D NumPy array of exactly `T` as a destination Rust writes in place (`None` for any
 /// other value). A read-only array, or one Rust cannot see as `T` values
 /// ([`element_layout`]), is refused: the caller asked for its own buffer to be filled.
@@ -180,6 +201,22 @@ fn masked_typed_column(t: &Bound<'_, pyo3::types::PyTuple>) -> PyResult<Option<C
     Ok(Some(dense.with_missing_mask(&mask).map_err(pyerr)?))
 }
 
+/// A converter's outcome for a value: `Some` what it converted to, `None` when the
+/// converter does not apply to the value — pyo3 reports a value of another type as
+/// `TypeError` and a number out of the target's range as `OverflowError` — and any
+/// other error unchanged: one raised by the value's own code while it was converted
+/// (`__float__`, `__index__`, `__iter__` …) is the caller's error, never a reason to
+/// try the next converter.
+pub(crate) fn applies<T>(converted: PyResult<T>) -> PyResult<Option<T>> {
+    match converted {
+        Ok(value) => Ok(Some(value)),
+        Err(error) => Python::with_gil(|py| {
+            let mismatch = error.is_instance_of::<PyTypeError>(py) || error.is_instance_of::<PyOverflowError>(py);
+            if mismatch { Ok(None) } else { Err(error) }
+        }),
+    }
+}
+
 pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     if let Ok(t) = v.downcast::<pyo3::types::PyTuple>() {
         if let Some(c) = masked_typed_column(t)? {
@@ -226,18 +263,18 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     if let Some(a) = numpy_input::<i32>(v)? {
         return Ok(Column::i32(numpy_values(&a).into_owned()));
     }
-    if let Some(a) = numpy_input::<bool>(v)? {
-        return Ok(Column::bool(numpy_values(&a).into_owned()));
+    if let Some(bits) = numpy_bools(v)? {
+        return Ok(Column::bool(bits));
     }
     // A Python list infers its dtype like pandas/NumPy: all-bool -> bool, all-int
     // -> int64, else float64 (empty -> float64). Bool / int are tried before float
     // because a strict bool/int extraction won't match a float list.
-    if let Ok(vv) = v.extract::<Vec<bool>>() {
+    if let Some(vv) = applies(v.extract::<Vec<bool>>())? {
         if !vv.is_empty() {
             return Ok(Column::bool(vv));
         }
     }
-    if let Ok(vv) = v.extract::<Vec<i64>>() {
+    if let Some(vv) = applies(v.extract::<Vec<i64>>())? {
         if !vv.is_empty() {
             return Ok(Column::i64(vv));
         }
@@ -254,30 +291,30 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
             return Ok(col);
         }
     }
-    if let Ok(vv) = v.extract::<Vec<f64>>() {
+    if let Some(vv) = applies(v.extract::<Vec<f64>>())? {
         return Ok(Column::f64(vv));
     }
-    if let Ok(vv) = v.extract::<Vec<String>>() {
+    if let Some(vv) = applies(v.extract::<Vec<String>>())? {
         return Ok(Column::str(vv));
     }
     // A list containing `None` carries missing values: infer the present values'
     // dtype (bool -> int -> float, like the dense case) and mark each `None` cell
     // `volas.NA`. int/bool keep their dtype (pandas upcasts to float/object).
-    if let Ok(vv) = v.extract::<Vec<Option<bool>>>() {
+    if let Some(vv) = applies(v.extract::<Vec<Option<bool>>>())? {
         if vv.iter().any(Option::is_some) {
             return Ok(Column::bool_from_options(vv));
         }
     }
-    if let Ok(vv) = v.extract::<Vec<Option<i64>>>() {
+    if let Some(vv) = applies(v.extract::<Vec<Option<i64>>>())? {
         if vv.iter().any(Option::is_some) {
             return Ok(Column::i64_from_options(vv));
         }
     }
-    if let Ok(vv) = v.extract::<Vec<Option<f64>>>() {
+    if let Some(vv) = applies(v.extract::<Vec<Option<f64>>>())? {
         // a float carries missing in-band as NaN (also the all-`None` fallback).
         return Ok(Column::f64(vv.iter().map(|x| x.unwrap_or(f64::NAN)).collect()));
     }
-    if let Ok(vv) = v.extract::<Vec<Option<String>>>() {
+    if let Some(vv) = applies(v.extract::<Vec<Option<String>>>())? {
         return Ok(Column::str_from_options(vv));
     }
     // A list may carry the `volas.NA` symbol itself (not `None`) — normalise it to

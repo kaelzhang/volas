@@ -4,7 +4,6 @@
 use volas_core::ColumnView;
 use std::sync::Arc;
 
-use numpy::PyReadonlyArray1;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PySlice;
@@ -229,47 +228,41 @@ pub(crate) fn bool_mask_vec(col: &Column) -> PyResult<Vec<bool>> {
         .collect()
 }
 
-/// A recognized key keeps a NumPy read borrow alive until selection completes.
-/// Dense arrays remain borrowed; strided arrays gather in logical order.
-pub(crate) enum BoolMask<'py> {
-    Array(PyReadonlyArray1<'py, bool>),
-    Owned(Vec<bool>),
-}
+/// A recognized boolean-mask key's values. A NumPy bool array is read by value
+/// ([`crate::coerce::numpy_bools`]): its bytes are never seen as Rust `bool`s.
+pub(crate) struct BoolMask(Vec<bool>);
 
-impl BoolMask<'_> {
+impl BoolMask {
     pub(crate) fn values(&self) -> std::borrow::Cow<'_, [bool]> {
-        match self {
-            Self::Array(a) => crate::coerce::numpy_values(a),
-            Self::Owned(v) => std::borrow::Cow::Borrowed(v),
-        }
+        std::borrow::Cow::Borrowed(&self.0)
     }
 }
 
 /// Recognise a boolean-mask key (`s[mask]` / `df[mask] = v`): a boolean Series, a
 /// boolean ndarray, or a non-empty `list[bool]`. Returns `None` for any other key
 /// so the caller can fall through to its label / position / column handling.
-pub(crate) fn bool_mask_key<'a, 'py>(
-    key: &Bound<'py, PyAny>,
+pub(crate) fn bool_mask_key<'a>(
+    key: &Bound<'_, PyAny>,
     labels: impl FnOnce() -> PyResult<std::borrow::Cow<'a, Index>>,
-) -> PyResult<Option<BoolMask<'py>>> {
+) -> PyResult<Option<BoolMask>> {
     if let Ok(s) = key.extract::<PyRef<PySeries>>() {
         return Ok(match s.inner.data().view() {
             ColumnView::Bool(..) => {
                 require_aligned(labels()?.as_ref(), s.inner.index())?;
-                Some(BoolMask::Owned(bool_mask_vec(s.inner.data())?))
+                Some(BoolMask(bool_mask_vec(s.inner.data())?))
             },
             _ => None,
         });
     }
-    if let Some(arr) = crate::coerce::numpy_input::<bool>(key)? {
-        // MaskedArray is an ndarray subclass: read validity before taking its buffer.
+    if let Some(bits) = crate::coerce::numpy_bools(key)? {
+        // MaskedArray is an ndarray subclass: its validity is read with its buffer.
         if let Some(col) = crate::coerce::masked_array_column(key)? {
-            return Ok(Some(BoolMask::Owned(bool_mask_vec(&col)?)));
+            return Ok(Some(BoolMask(bool_mask_vec(&col)?)));
         }
-        return Ok(Some(BoolMask::Array(arr)));
+        return Ok(Some(BoolMask(bits)));
     }
     match key.extract::<Vec<bool>>() {
-        Ok(m) if !m.is_empty() => Ok(Some(BoolMask::Owned(m))),
+        Ok(m) if !m.is_empty() => Ok(Some(BoolMask(m))),
         _ => Ok(None),
     }
 }

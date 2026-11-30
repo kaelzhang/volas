@@ -115,7 +115,10 @@ fn number_column(v: &Bound<'_, PyAny>, target: DType) -> PyResult<Column> {
     if let Ok(b) = v.extract::<bool>() {
         return Ok(Column::bool(vec![b])); // a Python or NumPy bool
     }
-    if let Ok(idx) = v.call_method0("__index__") {
+    // an integer-like value: its own `__index__` runs, and an error it raises — other
+    // than "not an integer" (a 0-d float array has the method and refuses) — is the caller's
+    let index = if v.hasattr("__index__")? { crate::coerce::applies(v.call_method0("__index__"))? } else { None };
+    if let Some(idx) = index {
         if let Ok(i) = idx.extract::<i64>() {
             return Ok(Column::i64(vec![i]));
         }
@@ -135,9 +138,11 @@ fn number_column(v: &Bound<'_, PyAny>, target: DType) -> PyResult<Column> {
         }
         return Ok(Column::f64(vec![f]));
     }
-    v.extract::<f64>()
-        .map(|x| Column::f64(vec![x]))
-        .map_err(|_| PyTypeError::new_err("expected a number"))
+    // a float-like value: an error its own `__float__` raises is the caller's, not "no number"
+    match crate::coerce::applies(v.extract::<f64>())? {
+        Some(x) => Ok(Column::f64(vec![x])),
+        None => Err(PyTypeError::new_err("expected a number")),
+    }
 }
 
 /// Convert an array-like assignment value (list / NumPy array / `Series`) to a
