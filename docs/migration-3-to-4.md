@@ -1,10 +1,8 @@
 # Upgrading from 3.0.4 to 4.0.0
 
-volas 4.0.0 changes public behaviour that 3.0.4 code may rely on, so it is a major
-version: a project pinned to `volas>=3,<4` keeps 3.0.4 until it upgrades on purpose.
-This page lists each breaking change with what changed and what to do. It is built
-from the breaking commits since the `3.0.4` tag (`git log 3.0.4..` — the commits
-marked `!`) and from the behaviour changes of the pre-release fixes.
+volas 4.0.0 changes public behaviour that 3.0.4 code may rely on. A project pinned to
+`volas>=3,<4` stays on the 3.x series until it upgrades. This page describes the
+changes and what to do when upgrading.
 
 ## Python package
 
@@ -42,16 +40,15 @@ Commit `df389c3` (`fix(python)!`).
   requested dtype is a float or object dtype; `to_pandas()` keeps `pd.NA`.
 - To do: pass `na_value=` (for example `na_value=False`) or `dtype=float` / `object`.
 
-### Foreign imports are snapshots by default
+### Choose when to copy imported data
 
-Commit `296b1c2` (`fix(interop)!`).
-
-- Before: importing foreign memory (Arrow, DLPack, NumPy) kept a view of the caller's
-  buffer by default.
-- Now: the data are copied into volas' own buffers before anything is cached;
-  `copy=False` keeps an explicit immutable borrow.
-- To do: pass `copy=False` where the zero-copy borrow is wanted and the source stays
-  unchanged ([Interop](interop.md)).
+- Before: `from_arrow` borrowed compatible buffers and had no `copy` argument.
+- Now: `Series.from_arrow` and `DataFrame.from_arrow` still borrow by default.
+  `copy=True` takes an owned snapshot. Direct NumPy imports and ordinary constructors
+  receiving Arrow arrays copy their data.
+- To do: use `from_arrow(copy=True)` to isolate the data from later producer writes.
+  Keep the source and every alias immutable for the lifetime of a borrowed view.
+  See [Interop](interop.md).
 
 ### Bounded frames keep every computed column equal to the unbounded history
 
@@ -92,5 +89,221 @@ Commit `0226506` (`fix(core)!`).
 
 ## Pre-release fixes
 
-The behaviour changes of the pre-release review fixes follow, one entry each in the
-form above.
+### Indicator and statistical results
+
+Recompute stored outputs and regenerate their fingerprints on the original inputs
+when a condition below applies. This includes values produced by appending live
+bars, resuming cached indicators or recomputing from retained history. An indicator
+fed by a changed line can also change wherever it reads that line.
+
+| Input and affected output | Before | 4.0 and what to do |
+| --- | --- | --- |
+| A flat, gapless bar in `asi` | A zero denominator could make the cumulative line NaN from that bar onward. | The bar contributes zero and the running line continues. Recompute from before the first such bar. |
+| A displaced price of `+inf` or `-inf` in `dpo:1` or `dpo:2` | The displaced term could leak an infinity into the output. | That output is NaN. Include those positions when rebuilding. |
+| A window holding a NaN or an infinity in `correl:N` or `beta:N`, with the other side constant | The zero-variance shortcut could return `0.0`. A missing `beta` price immediately after a zero price could also produce a finite result. | Missingness takes precedence, including in the return following a zero price. Recompute affected windows. A complete constant window still gives zero. |
+| An overflowing window sum in `ma` (including SMA, WMA and TRIMA types), `wma`, `trima`, the `boll` middle band, `cci`, the `linearreg` family (`linearreg`, `linearreg_slope`, `linearreg_intercept`, `linearreg_angle`, `tsf`), `dpo` or `bias` | A finite average, fitted value or derived result could become NaN. | These kernels recover the representable result. Recompute windows near the limit of float64, including windows that mix values of very different magnitudes. |
+| Squares or products of deviations outside the float range in `stddev`, `var`, `sem`, `boll.upper`, `boll.lower`, `bbw`, `hv`, `correl`, or `beta` | Values above about `1.3e154`, or deviations below about `1.5e-162`, could yield NaN, zero or collapsed bands. `beta` could give NaN when squared returns overflowed. | Scaled arithmetic recovers representable results, including correlation of differently scaled inputs and beta from large finite returns. Variance itself can still round to infinity or zero. Recompute all affected lines, including bands and widths derived from the deviations. |
+| Higher powers of deviations outside the float range in `skew` and `kurt` directives, `rolling()` and `expanding()`, or `Series` and `DataFrame` reductions | A nonconstant sample could produce NaN. | A representable statistic is recovered. Recompute both statistics on extreme or mixed magnitudes. |
+| An overflowing sum in `rolling().mean()`, `expanding().mean()`, `Series.mean()`, `DataFrame.mean()` or `ewm().mean()` | A mean could become NaN or infinity even though it was finite. | For example, the mean of two `1e308` values is `1e308`. Recompute affected averages and dependent window statistics, including deviations, covariance and correlation that use these means. |
+| Squares outside the float range in `rolling()` or `expanding()` `var`, `std` or `sem`, or in whole-column `Series` / `DataFrame` `std` or `sem` | A spread could collapse to zero, or become infinity or NaN. | Standard deviation and standard error stay finite where representable, including when the variance overflows. An unrepresentable variance can still round to infinity or zero. Recompute these statistics on affected columns and windows. |
+| Extreme finite inputs to `Series.corr()`, `rolling().corr()` or `ewm().corr()`, or to `ewm().std()` | Correlations could be zero, ±1, infinity or NaN because a moment overflowed or underflowed. Windowed correlations could also round outside `[-1, 1]`. EWM standard deviation could be infinity or zero because its variance left the float range. | Recompute affected correlations and EWM deviations. Rolling and EWM correlations stay in `[-1, 1]`. Whole-column correlation still treats infinity in the input as a value. |
+
+#### Very small prices and near-zero thresholds
+
+- Before: the fixed TA-Lib threshold `1e-14` could treat nonzero terms on small-price
+  instruments as zero. For example, BOP could read the whole bar as flat.
+- Now: `bop`, `accbands.upper` / `.lower`, `ultosc`, `kama` and `beta` use exact zero
+  tests for the affected terms (bar range, sum of high and low, true-range sum, sum
+  of one-bar changes and previous price, respectively). The smoothed true-range
+  threshold for `plus_di`, `minus_di`, `dx`, `adx` and `adxr` scales with price below
+  magnitude `1`. It retains the TA-Lib threshold at magnitude `1` or above.
+- To do: regenerate these outputs where a guarded term used to fall below `1e-14`.
+  Include `ma` and `mavp` with KAMA (`matype=6`), and every `apo`, `ppo` or `macdext`
+  line that uses a KAMA stage. The input price alone is an approximate guide. The
+  actual condition is the size of the term the indicator tests.
+
+#### Hilbert and MAMA at extreme price scales
+
+- Before: the period discriminator's products could underflow or overflow. At
+  exceptionally large prices the input smoother or phase sums could also overflow.
+- Now: the discriminator scales its products when needed, and prices above
+  `2^1000` take a scaled path through the transform. Period and phase recover their
+  representable values, and the price-valued lines follow the input's scale.
+- To do: regenerate `ht_dcperiod`, `ht_dcphase`, `ht_phasor` and `ht_phasor.quadrature`,
+  `ht_sine` and `ht_sine.leadsine`, `ht_trendline`, `ht_trendmode`, `mama` and `mama.fama`,
+  and MAMA-type `ma` or `mavp` (`matype=7`) on such histories. Examples include price series scaled by
+  `2^-900`, `2^-1000` or `2^1000` from ordinary OHLC prices, or histories whose
+  price scale changes by hundreds of powers of two.
+
+#### Price combinations, flows and running state at the float limit
+
+- Before: arithmetic on finite inputs could produce infinity, NaN or zero even
+  where the final value fit in float64. A running total could stay infinite after
+  returning to range. CCI could give zero when its sum of deviations overflowed.
+- Now: affected operations recover representable values. An out-of-range total
+  reads as infinity on the affected row and can return to a finite value later.
+  A price or volume that is already infinite at input is still missing data.
+- To do: rebuild the following lines where their intermediate arithmetic left the
+  float range. For a recursive line, include subsequent rows or recompute from the
+  original history.
+
+| Arithmetic at risk | Affected directives |
+| --- | --- |
+| Adding, subtracting or weighting prices near the float64 limit | `avgprice`, `medprice`, `typprice`, `wclprice`, all `pivot_points` and `cdp` lines, `dkx` and `dkx.ma`, `relative_vigor` and its signal, `cci`, `hma`, and the middle and weak `mike` lines. |
+| A ratio formed from individually overflowing price combinations, ranges or sums | `bop`, `accbands.upper` / `.lower`, `chop`, `vortex`, `brar`, `ultosc`, `vr`, `cog`, `bbi` and the strong `mike` lines. The fixed power-of-two scaling used by some of these can change the last bits when nonzero operands enter the subnormal range. For a 16-term scaling factor this can happen below `2^-1018`. |
+| Overflow in a seed sum, recursive step or a combination of smoothed values | `ema`, `smma`, `dema`, `tema`, `t3`, `trix`, `atr`, `natr`, `rsi`, `cmo`, the Wilder-smoothed directional indicators (`plus_di`, `minus_di`, `dx`, `adx`, `adxr`), `macd` lines, `keltner` lines and `kcw`, and forms using the affected moving-average stages. |
+| Extreme price–volume products, money-flow or return intermediates, and totals that cross the float limit | `vwma`, `mfi`, `cmf`, `emv`, `iii`, `wvad`, `nvi`, `pvi`, `pvt`, `obv`, `ad`, `adosc`, `wad`, `asi` and `efi`. The fitted ratios inside `ad`, `adosc`, `cmf`, `iii` and `wvad` can also differ in the last bits near the subnormal edge. |
+
+See [Missing values and exact window sums](indicator-inputs.md) for the arithmetic
+and missing-input rules.
+
+### pandas compatibility and array interop
+
+#### Datetime text, timezones and cumulation
+
+| Operation | Before | 4.0 and what to do |
+| --- | --- | --- |
+| Plain `%f` in `to_datetime(format=...)` | Digits were an integer nanosecond count, so `.5` meant 5 ns. | Digits are a fraction of a second, so `.5` means 0.5 s. Use nine digits (`.000000005`) for 5 ns. Ten or more digits fail to match. |
+| Offset directly after a date, such as `2024-01-01+08:00`, `2024-1-1+08:00` or `2024/01/01-05` | The parser could reject the text. A `.loc` bound like `'2024-01-02-03'` could mean the hour starting at 03:00. | Offsets are accepted. `'2024-01-02-03'` denotes the exact instant `2024-01-02T00:00-03:00`, including in label slices. Use `'2024-01-02 03'` for the whole 03:00 hour. |
+| `cumulate` or live folding in `1d`, `3d`, `1w`, `1M` or `1y` across a local midnight fall-back | The bucket could move backwards and raise. | Repeated late-evening wall times after the first midnight stay in the new day and its enclosing period. Recompute affected bars, for example for historical `America/St_Johns`, `America/Goose_Bay` or `America/Moncton` data. |
+| Non-native byte order `datetime64` columns or index arrays | The wrong instant could be read. | Values are read in the array's byte order, including strided inputs. Remove any compensating byte swap and rebuild data imported with misread instants. |
+| `tz_localize`, `tz_convert` on a frame or Series, and `read_csv(tz=...)` | These accepted zone strings only. | They also take `ZoneInfo` and other `tzinfo` objects. Zone strings are trimmed, so `' UTC '` works. A bad object raises `TypeError` explaining the accepted timezone types. |
+| `Timestamp` arithmetic | Subtracting a naive timestamp from an aware one could give a duration. Python `datetime.timedelta` operands could raise. | Mixed naive/aware subtraction raises `TypeError`. Localize or convert consistently before subtracting. `ts ± timedelta` and `timedelta + ts` work with `datetime.timedelta`, including `pandas.Timedelta` with its nanoseconds. |
+| `value_counts()` on a datetime Series | The result's index inherited the Series row index zone. | The result's datetime index is UTC, the column zone. Use `tz_convert` if a different display zone is needed. |
+| `repr(TimeFrame.D1)` | `TimeFrame.1d`. | `TimeFrame.D1`. Use `str(TimeFrame.D1)` for the stable interval label `'1d'`. |
+
+#### Selecting, assigning and converting data
+
+| Operation | Before | 4.0 and what to do |
+| --- | --- | --- |
+| Label slices in `.loc` (rows, columns, reads and writes), `Series.loc` or `df['a':'b':s]` | The step could be silently ignored. | A positive or negative step follows pandas-style label slicing. Zero raises `ValueError`, a non-integer raises `TypeError`, and reversing multiple datetime rows raises `ValueError` to preserve increasing order. Remove a workaround that applied the step a second time. |
+| Column slices on empty frames and slices with out-of-range endpoints | Some slices could panic, including `.loc[:, :]` on a frame without columns. | Empty selections work, and bounds produce a valid half-open span internally. Label slices still include an existing stop label. Remove panic-specific workarounds. |
+| `DataFrame.replace` and `Series.replace` with mixed kinds | Numbers could be treated as epochs in datetime columns, and text that failed datetime parsing or an instant tested against a numeric column could raise. | Matches respect the column's kind. Unparseable text and numeric scalars do not match datetime cells, and instants do not match numeric cells. Use an instant or a parseable datetime string to match datetime data. |
+| `df[df] = v` and `s[s] = v` on boolean data | Self-mask assignment raised `TypeError`. | It applies the boolean mask, including when the target is the mask. An intermediate mask copy is optional. |
+| `DataFrame({}, index=...)` and column assignment on a frame with rows and zero columns | Construction could raise, or assigning a wrong-length column could change the row count and discard labels. | Construction preserves the supplied rows and index. Wrong-length assignment raises `ValueError` and preserves the frame. Supply a column of matching length. |
+| `Series.mode()` and frame `nlargest` / `nsmallest` | Tied modes followed appearance order. Frame top-N selection discarded missing rows. | Tied modes sort by value. Frame top-N includes missing rows at the end, in original order, if there are too few present rows. Drop missing rows first if callers require complete values only. |
+| `clip` with a NaN bound or a bound beyond float32 | NaN bounds could turn bool values into `True` or promote ints. An oversized float32 bound could cast to infinity. | NaN acts as an absent bound, and a finite bound outside float32 range promotes the result to float64. Remove any compensating casts or sentinels. |
+| Text `astype('float32')` | An out-of-range number could become infinity, and an invalid number mentioned float64 in the error. | Out-of-range numeric text raises `ValueError` and parse errors name float32. Use float64 if the values require its range. |
+| Datetime fill and scalar column assignment | `fillna` on datetime columns could reject Python and NumPy instants. Assigning a datetime or missing scalar as a whole column could raise. | `fillna` accepts `datetime`, `date` and `np.datetime64` as well as `Timestamp` and datetime strings. `df[col] =` a `Timestamp`, `datetime` or `date` broadcasts a datetime column. `None` or `volas.NA` broadcasts a float64 NaN column. |
+| `Series` unary minus, explicit float array conversion and pandas export | `-s`, `s.__array__(dtype=float)` and `s.__array__(dtype=np.float32)` could fail, and `Series.to_pandas` was unavailable. | These operations are available. `Series.to_pandas(dtype_backend='numpy')` is the default backend. Use the direct methods where you previously constructed an array or a one-column frame first. |
+
+#### NumPy operators, reductions and missing values
+
+| Operation | Before | 4.0 and what to do |
+| --- | --- | --- |
+| Series binary operators with an ndarray, list or tuple | Operations such as `s + array`, `s == list` and `s & array` could raise. With a NumPy array or scalar on the left, the result could be an ndarray. | Operators pair array-like operands by position and return a Series. A different length raises `ValueError`. With `Series.__array_priority__ = 1000`, NumPy defers to Series even for `array > s` or `array == s`. Call `np.asarray` on the result if an ndarray is required. Direct ufunc calls such as `np.add(s, 1)` and `np.sqrt(s)` still return arrays. |
+| `np.sum`, `np.prod`, `np.mean`, `np.min`, `np.max`, `np.any`, `np.all`, `np.var` and `np.std` on a Series or frame | NumPy's reduction keywords could raise `TypeError`. | These call the matching method. On a frame the default NumPy reduction is over numeric and bool cells, skipping text and datetime columns. NumPy variance and standard deviation use `ddof=0`. Use the method for the sample form (`ddof=1` by default) or specify `ddof` explicitly. |
+| Series reduction methods | NumPy-style keyword arguments were unavailable. | The nine methods in the preceding row accept `axis=0` or `None` and `keepdims=False`. The two logical methods accept `out=None`. The other seven also accept `dtype=None` and `out=None`, and `var` / `std` accept `ddof`. Supply the default keyword values when adapting generic NumPy callers. |
+| DataFrame reduction methods | The methods reduced per column and generally rejected `axis=`. | `sum`, `prod`, `mean`, `median`, `var`, `std`, `sem`, `skew`, `kurt`, `min`, `max`, `any` and `all` take `axis=0` for a Series or `axis=None` for a scalar. The NumPy-dispatched methods also accept `keepdims=False` and `out=None`, and the seven numeric ones accept `dtype=None`. `var` and `std` take `ddof`. `count`, `nunique`, `idxmax`, `idxmin` and `quantile` take only `axis=0`. |
+| Bool ndarray storage where a true byte is greater than 1 | Columns or masks could be misread. | Every nonzero byte is `True`. Rebuild any data or mask read with the old interpretation. |
+| Explicit float or complex export from a Series or `exec` containing datetime NaT | The signed int64 epoch sentinel could appear as about `-9.22e18`. | NaT becomes NaN, as for a frame. Use `np.isnan` to detect it, or use `na_value` to supply a specific value. Integer targets can still use the integer sentinel where supported. |
+| Explicit temporal export from a float column (`to_numpy` or `exec`) | Non-finite values could be cast inconsistently, for example `+inf` could become a date near the upper bound. | NaN and both signs of infinity become NaT for datetime and timedelta targets. For `datetime64[ns]`, finite values truncate to an integer and saturate at the signed int64 bounds. Use `np.isnat` to check temporal missingness. Exporting a float64 Series with an explicit float64 target now returns an owned array with the same values. |
+
+#### CSV input
+
+- Before: `index_col=False` could select column 0 and `True` could select column 1.
+  Missing-value matching trimmed cell whitespace first.
+- Now: `False` works like `None`, while `True` raises `ValueError`. Missing tokens
+  are matched exactly. For example, `' '` and `' NA'` remain text unless listed in
+  `na_values`. A whitespace-bearing token in a declared date column can now fail
+  to parse. A whitespace cell in a numeric column can make it a text column.
+- To do: use an integer position or column name to select an index, and normalize
+  input whitespace or list the exact variants you want recognized as missing.
+
+### Errors and messages
+
+| Operation | Before | 4.0 and what to do |
+| --- | --- | --- |
+| Reading a missing, inaccessible or directory path with `read_csv`, or failing to write `to_csv(path)` | File failures were commonly surfaced as `ValueError`. | Catch `OSError` or the corresponding subclass, such as `FileNotFoundError`. It carries `errno` and `filename`. Malformed CSV data can still raise `ValueError`. |
+| Looking up an unknown bare name such as `df['Close']` | The error could say `unknown command "close"`. | `DirectiveValueError` keeps the original spelling and says that `"Close" is neither a column nor a built-in command`. Update literal message matches. |
+| Constructing a datetime index that is out of order or contains NaT | Messages could blame `time_frame` on an ordinary frame. | Messages say the `DatetimeIndex` must be strictly increasing or must be without NaT. Sort by time and remove NaT labels before construction. |
+| Zone keys such as a directory, `__init__.py` or `tzdata.zi` | Errors could come from opening a directory or interpreting a file as TZif. | An invalid name raises `ValueError` reporting the unknown timezone. Catch that error or pass an actual zone name. |
+| `datetime64` or `timedelta64` values outside the supported nanosecond range, or `Timestamp(10**20)` | Depending on the path the operation could wrap, panic or raise `TypeError`. | These raise `OverflowError`. Check the range and catch `OverflowError` when reading external timestamps or durations. |
+| Booleans as epochs, offsets or positions | `Timestamp(True)` and `ts + True` could treat `True` as 1 ns. Scalar bool positions could index row or column 1 or 0. | Use an explicit integer for positions (`s[...]`, `.iloc`, `.iat`) and for epoch or nanosecond arithmetic. Datetime cell writes and datetime label lookup also reject bools. Position errors name the received type, and the timestamp operand error lists NumPy/Python durations and integer nanoseconds. |
+| `drop(axis=...)` or frame reductions with unsupported axes | `drop` could take an unsupported axis as a row operation, and reductions could reject the keyword itself. | Use `0` or `1` for `drop`. A row-wise reduction (`axis=1`) raises `ValueError` explaining supported axes. `count`, `nunique`, `idxmax`, `idxmin` and `quantile` reject `axis=None` with `No axis named None for object type DataFrame`. |
+| Bytes, timedelta data, or non-1-D object arrays supplied as column data | Bytes could become integer byte values, timedeltas could become floats, and scalar or multidimensional object arrays could panic. | These inputs raise `TypeError`. Decode bytes or explicitly unpack the desired numbers, choose a numeric unit for duration columns, and pass a one-dimensional array for a column. |
+| Unaligned or irregularly byte-strided input, or invalid `fill_into(out)` arrays | Reading or writing the memory could be invalid, including writes into a read-only output. | Inputs are read safely element by element where supported, otherwise raise `TypeError`. `fill_into` rejects read-only arrays with `ValueError`, and rejects unaligned or non-element-strided layouts. Use a writable, aligned float32 or float64 matrix of the requested shape. |
+| Re-entering the same frame in a callback while it is mutably borrowed | A borrow panic could reach Python as `PanicException`. | The binding raises `RuntimeError`. Move frame reads or mutations outside the callback while the write is active. |
+| `head`, `tail`, `shift` and `diff` at the minimum signed machine integer | Negating the count could panic. | `head` and `tail` clamp the count as for other very large negative counts. Oversized shifts and differences produce missing values. Remove the special case for that integer. |
+| `to_csv(float_format=...)` with precision above 1074 | It could attempt a huge allocation. | It raises `ValueError`. Cap the requested precision at 1074. |
+| A directive with a lookback beyond `2^60 - 1` on a 64-bit build, or a period longer than the available data | Lookbacks could wrap, and a large period could panic, allocate by period size or produce a premature value. | An impossible lookback raises `DirectiveValueError`, including through `directive_lookback`. A valid but unmet period yields NaNs until warm-up. Shorten the lookback or provide enough data. The Rust zero-period cases for Supertrend, SMI (`stoch_momentum`) and ADOSC now give missing outputs. |
+| Replay after discarding needed leading rows, or replay with zero rows | Replay could return an inexact answer, and an empty result could be float even for a different directive dtype. | A replay without the required history raises `cannot recompute ... exactly`. Supply the original history or declare the directive before truncating. Empty results retain the directive's dtype. |
+
+#### Exceptions raised during conversion and fills
+
+- Before: an exception raised by an input's conversion code could be swallowed or
+  replaced with a generic `TypeError`, `IndexError` or `KeyError`. `fillna`, `where`
+  and `mask` could ignore an invalid or misaligned fill when there was nothing to fill.
+- Now: exceptions from conversion hooks such as `__float__`, `__index__` or
+  `__iter__` propagate when raised during construction, writes, append, `isin`,
+  `replace`, operators, selectors and label slicing, timestamp arithmetic, or
+  CSV parameter parsing. Conversion probes can still reject incompatible values.
+  `fillna`, `where` and `mask` validate the fill object and Series alignment even
+  on a no-op fill. Dtype compatibility is checked where cells actually need filling.
+- To do: handle the original exception and pass a supported fill value (a number,
+  bool, string, instant, `volas.NA` or aligned Series). An unsupported fill now
+  raises a `TypeError` that lists those categories and names the received type.
+  A number in a datetime fill raises `fill for a datetime column must be a Timestamp,
+  a datetime or a datetime string, not a number`. A one-dimensional array is no
+  longer interpreted as an NA scalar, and single-cell writes reject arrays.
+
+### Pickle, copy and held snapshots
+
+#### Copy and pickle support
+
+- Before: `pickle.dumps`, `copy.copy` and `copy.deepcopy` could raise `TypeError`
+  on volas objects, and class metadata reported `builtins`.
+- Now: these entry points work on `DataFrame`, `Series`, `Row`, `Timestamp`,
+  `TimeFrame` and `NA`. `NA` and `TimeFrame` keep their identity. A same-version
+  frame round trip preserves its index, dtypes, time frame, window, cached columns
+  and continuation state. Public classes report `volas_rs` as their module.
+- To do: update code that matches qualified class names. For cross-version
+  interchange, export the source data or drop the cached directive columns before
+  pickling. A cached frame from a different volas version raises `ValueError`
+  naming both versions, the cached columns and the `df.drop([...], axis=1)` remedy.
+  Keep the original history if you need to rebuild the same indicators.
+  See [Copying and pickling](dataframe-api.md#copying-and-pickling).
+
+#### Live append while keeping a view
+
+- Before: holding a Series, DLPack or Arrow export could force a copy of the
+  whole column and index labels on each append, including nullable column masks
+  and string index labels. Rewrites could repeatedly copy storage.
+- Now: new rows are written after the held snapshot. For a nullable int, bool
+  or string column the null mask needs at most one word copied on append. A rewrite
+  of a held row copies the affected storage once until another snapshot is taken.
+  Rewrites beyond a snapshot's rows are in place. A string column can also share
+  storage with the string index when used in `set_index`, with snapshot semantics.
+- To do: keep using held Series and exports as snapshots. Read again when you
+  need fresh values. Workarounds that dropped snapshots before every append are
+  optional. See [Interop](interop.md).
+
+### Packaging, platforms and documentation links
+
+| Area | Before | 4.0 and what to do |
+| --- | --- | --- |
+| x86-64 CPU support | Wheels built with a global FMA flag could fault with an illegal instruction on a CPU or VM without the feature. | Baseline x86-64 wheels run without FMA or AVX. On capable CPUs, runtime dispatch selects the FMA kernels, including captured-state SMA, supported rolling statistics and high-precision float32 rounding. The two paths use the same rounding and produce the same bits. Source builds use the same source and toolchain pin. |
+| Release builds | Local `make publish` or `make upload` used twine and the user's PyPI configuration. Local `make cargo-publish` could use local credentials. The tag workflow used floating tools. | Local uploads are refused. The release workflow is tag-push only and pins Rust `1.96.0` and maturin `1.13.3`. Its smoke test installs the wheel built in the job, and artifacts are checked for build-machine paths before upload. `DRY=1` remains the validation mode for `make cargo-publish`. Remove local upload steps from release tooling. |
+| Wheel and source distribution contents | Wheels exposed build paths in some panic messages and SBOM references. Stubs could be duplicated. | Paths become `/cargo/registry/src/...` and `/volas/...`, with SBOM references under `path+file:///volas/...`. Read wheel stubs at `volas_rs/__init__.pyi`. The sdist still carries `volas_rs.pyi` and now includes `rust-toolchain.toml` and `THIRD-PARTY-LICENSES.txt`. Wheels carry the notices under `dist-info/licenses/` and list the license file in metadata. |
+| Install metadata and build tools | Metadata marked the package OS-independent and exposed the `dev` and `benchmark` extras. Crates did not declare this Rust floor. | Classifiers name macOS, Windows and Linux. Use a source checkout with `pip install -e . --group dev` or `--group benchmark` (pip 25.1 or newer) for development or benchmarks. Use Rust 1.96 or newer for downstream crate builds. |
+| Static types | Some stubs omitted supported inputs and result types, and typed `DirectiveError` as `Exception`. | `DirectiveError` is typed as `ValueError`. Scalar types include NumPy scalars, reductions include applicable `float32` and `int32` results, datetime minima/maxima return `Timestamp`, Series assignment accepts scalars including datetime and `None`, `DataFrame.loc` accepts lists of labels, and `Timestamp.__str__` is declared. Re-run downstream type checks and remove workarounds for the old stubs. |
+| Documentation and tooling links | Python top-level functions lived in the DataFrame API page in the previous documentation layout. Indicator headings and some test names used earlier anchors or node names. Rust internals appeared on the PyPI home page. | Point links for `read_csv`, `to_datetime`, `directive_stringify` and `directive_lookback` to [Top-level functions](functions.md). Use [Volas-exclusive indicators](indicators-volas.md) and [Built-in commands for statistics](indicators-statistics.md) in place of old `INDICATORS.md#user-content-indicator-*` links to those sections. Look up renamed headings or pytest nodes by the behaviour they describe. Rust internals are in the crate guide. |
+| Developer and benchmark tools | The x86 FMA check lacked a standing local target. The benchmark suite had fewer held-view append cases, and a single-indicator report had a fixed list of phases. | `make x86-fma-check` is in the development guide. Benchmark selectors can pick up 28 more held-view append cases, and single-indicator reports list phases present in the measurements. Adjust tools that depend on the old node inventory or report shape. |
+
+### Rust API and carried state
+
+| Area | Before | 4.0 and what to do |
+| --- | --- | --- |
+| `volas_compute` resume functions | The affected kernels took a state slice, and the missing-row-aware forms returned `Vec<f64>` directly. | For `ema`, `dema`, `tema`, `t3`, `smma`, `trix`, `tsi`, `macd`, `macd_signal`, `ad`, `adosc`, `asi`, `efi`, `nvi`, `obv`, `pvi`, `pvt` and `wad`, `raw::indicators::*_resume` takes `&[f64; N]`. Use the state size of the current kernel. `indicators::*_resume` keeps a slice and returns `Option<Vec<f64>>`. Handle `None` and regenerate invalid state. |
+| State validation and layout | Invalid state, such as a noninteger count or one inconsistent with the outgoing row, could give garbage or panic. Older state used different layouts. | Affected `*_step` and `*_resume` calls, including `beta_step`, `mfi_step` and `keltner_band_resume`, reject malformed state with `None`. Discard persisted kernel state and recapture it from source data. OBV, AD, ADOSC, PVT, WAD, ASI and EFI each add a scale word. Hilbert core state has 57 words and MAMA grows with it. TRIMA carries three sliding sums and needs a tail of one period. |
+| Numeric helper APIs | Price functions exposed variants for complete inputs, and the new dispersion helpers were unavailable. | Call `avgprice`, `medprice`, `typprice`, `wclprice`, `pivot_points` and `cdp` directly in place of their removed `_with` / `_complete` variants where applicable. New helpers include `stddev_pass`, `MaStage::step_over`, `window::ewm_std` and `stats::{std_ddof, var_ddof}`. For sample deviation, call `stats::std_ddof(values, 1)`. |
+| `volas_directive` lookbacks | `spec::Lookback` returned `usize` and oversized arithmetic could wrap. | Return `spec::Rows` from lookback functions. The crate exposes `spec::MAX_LOOKBACK`, `lookback::warm_span` and `Ast::operand_rows()` for bounds and warm-up calculations. |
+| `volas_core::Buffer` and index storage | `Buffer::make_mut` exposed the whole mutable buffer and explicit `IndexKind` labels were `Vec`s. | Use `put`, `tail_mut`, `write_at`, `extend` or the other targeted `extend*` methods, or `truncate`. `Element` requires `Copy` and supports `u64`. `IndexKind::Int64` and `Datetime` store `Buffer<i64>`; `IndexKind::Str` stores `StrBuffer`. Construct them with `vec.into()` or `collect()`. Read strings with `get`, `iter` or `len`; `StrBuffer::iter` is exact-size. Use `keepalive()` as an opaque lifetime handle. |
+| Bitmap and column validity reads | An out-of-bounds index could yield a bit or panic depending on the input and build. | `Bitmap::get`, masked `Validity::is_valid`, and `Column::is_valid` panic on out-of-bounds reads in all builds, including for an all-valid column. An independent all-valid mask relies on its caller to provide the length. Check row bounds before reading. `Bitmap` retains its methods but has a different `Debug` representation. |
+| Core table and error APIs | Column-less frames could admit wrong-length data, and file failures lacked a dedicated error variant. | `DataFrame::set_column` checks existing row count. Add a `VolasError::Io(Box<IoFailure>)` arm to exhaustive matches. New APIs include `Continuation`, `ComputedContinuation`, `DataFrame::{continuation, with_continuation}`, `Column::{neg, concat, top_positions}` and `volas_time::{Agg::name, AggSpec::assignments, AggSpec::from_assignments}`. |
+| NumPy unit conversion and Arrow validation | Overflow could wrap or panic, or malformed Arrow data could be accepted. | `volas_core::datetime` checks the conversion and rejects `count <= 0` as a `Value` error. `volas-arrow` refuses null struct rows and empty Utf8 arrays missing required buffers. Supply a positive unit count and well-formed Arrow buffers. Declare `arrow-cast` directly if downstream tooling depended on that transitive dependency. |
+| CPU dispatch and wide period ranges | FMA was a build-wide x86 setting. Wide `mavp` ranges could consume memory in proportion to the requested period range or copy per-period history. | `volas_core::isa` exposes `fma()` on x86 and `baseline()` for selecting baseline arithmetic in tests, and exports `fma_dispatch!` for kernels. `mavp` bounds state by usable periods and stores the input tail once. Recursive stages advance using their kernel state, including the three sums per TRIMA stage. Existing directives need no argument changes. |
+
+<!-- Pending migration entries before tagging:
+     - Final numeric-range changes belong under Indicator and statistical results.
+     - User-visible changes from final release validation belong in their matching section. -->
