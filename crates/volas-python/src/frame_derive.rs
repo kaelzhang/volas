@@ -79,8 +79,12 @@ impl PyDataFrame {
             (Some((a, b)), _) => view.contiguous(a, b),
             (None, RowSel::Positions(p)) => {
                 let start = view.range().0;
-                let physical: Vec<usize> = p.iter().map(|&i| start + i).collect();
-                view.physical().take_data(&physical).map_err(pyerr)?
+                if start == 0 {
+                    view.physical().take_data(p)
+                } else {
+                    let physical: Vec<usize> = p.iter().map(|&i| start + i).collect();
+                    view.physical().take_data(&physical)
+                }.map_err(pyerr)?
             }
             (None, RowSel::Range(..)) => unreachable!("a range is contiguous"), // LCOV_EXCL_LINE
         };
