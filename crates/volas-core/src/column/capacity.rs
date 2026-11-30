@@ -21,6 +21,20 @@ fn reserve_nullable<T: crate::buffer::Element + Clone>(buffer: &mut Buffer<T>, v
 }
 
 impl Column {
+    /// Whether growing by `added` rows needs no preparation: value-only storage
+    /// that already owns its spare rows, the state every appended bar after the
+    /// first leaves behind. Masked and text storage always prepare, because their
+    /// masks and payloads depend on the incoming cells.
+    #[inline]
+    pub(crate) fn growth_is_prepared(&self, added: usize) -> bool {
+        match &self.data {
+            ColumnData::F64(b) => b.has_owned_capacity(added),
+            ColumnData::F32(b) => b.has_owned_capacity(added),
+            ColumnData::Datetime(b) => b.has_owned_capacity(added),
+            _ => false,
+        }
+    }
+
     /// Prepare COW and allocation before index/replacement/cache publication.
     /// Values and input facts stay unchanged, including on a reservation error.
     pub(crate) fn prepare_growth(&mut self, added: usize, source: Option<&Column>, cell: Option<usize>, replaces: bool) -> Result<()> {

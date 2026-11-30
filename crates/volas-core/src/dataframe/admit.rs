@@ -327,6 +327,9 @@ impl DataFrame {
     /// fallible reservation precedes index, replacement values, height and cache writes.
     pub(super) fn prepare_columns(&mut self, rows: &DataFrame, leads: bool, added: usize, replaces: bool, cell: Option<usize>) -> Result<()> {
         if added == 0 && !replaces { return Ok(()); }
+        // The live bar: every column already owns the rows it is about to take,
+        // so there is no reservation left that could fail.
+        if self.columns.iter().all(|col| col.growth_is_prepared(added)) { return Ok(()); }
         for pos in 0..self.columns.len() {
             if added == 0 && self.computed.contains_key(self.names[pos].as_str()) { continue; }
             let source = Self::source_of(&self.names[pos], pos, rows, leads).map(|j| &rows.columns[j]);

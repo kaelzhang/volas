@@ -445,10 +445,23 @@ impl<T: Float> Buffer<T> {
     /// ordered `UNKNOWN < NO_NAN < SOME_NAN`, so that is one `max`.)
     pub fn append(&mut self, other: &[T]) {
         self.own();
-        let missing = self.missing.get().max(if T::scan_missing(other) { SOME_NAN } else { UNKNOWN });
-        let added = if scan_nan(other) { SOME_NAN } else { UNKNOWN };
-        let state = self.nan_state().max(added);
-        self.make_mut().extend_from_slice(other);
+        // One cell — the live bar — is read and written in place; a batch takes the
+        // scanners and the block copy. A NaN is a non-finite cell: values scanned
+        // finite hold none, so only a non-finite batch is scanned again for it.
+        let (nonfinite, nan) = match other {
+            [cell] => (cell.is_missing_value(), cell.is_nan_value()),
+            _ => {
+                let nonfinite = T::scan_missing(other);
+                (nonfinite, nonfinite && scan_nan(other))
+            }
+        };
+        let missing = self.missing.get().max(if nonfinite { SOME_NAN } else { UNKNOWN });
+        let state = self.nan_state().max(if nan { SOME_NAN } else { UNKNOWN });
+        let values = self.make_mut();
+        match other {
+            [cell] => values.push(*cell),
+            _ => values.extend_from_slice(other),
+        }
         self.set_nan_state(state);
         self.missing.set(missing);
     }
@@ -463,7 +476,13 @@ impl<T: Float> Buffer<T> {
             UNKNOWN
         };
         let state = self.nan_state().max(added);
-        self.make_mut().extend(std::iter::repeat_n(value, len));
+        let values = self.make_mut();
+        // One padded cell is written in place; a run takes the block fill.
+        if len == 1 {
+            values.push(value);
+        } else {
+            values.extend(std::iter::repeat_n(value, len));
+        }
         self.set_nan_state(state);
         self.missing.set(missing);
     }
