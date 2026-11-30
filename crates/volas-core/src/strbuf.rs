@@ -151,7 +151,7 @@ impl StrBuffer {
     /// bounds checks — so a sequential scan is one tight loop, matching a `&[String]`
     /// walk with no per-element overhead.
     #[inline]
-    pub fn iter(&self) -> impl Iterator<Item = &str> + '_ {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &str> + '_ {
         let off = self.offsets.as_slice();
         let data = self.data.as_slice();
         // The resolved offsets already carry the admitted cell count.
@@ -165,6 +165,13 @@ impl StrBuffer {
                 std::str::from_utf8_unchecked(data.get_unchecked(s..e))
             }
         })
+    }
+
+    /// The cells as a borrowed run that reads by position and narrows to a sub-range
+    /// without copying (the string labels of an index are searched through it).
+    #[inline]
+    pub(crate) fn cells(&self) -> StrCells<'_> {
+        StrCells { offsets: self.offsets.as_slice(), data: self.data.as_slice() }
     }
 
     /// Materialize owned `String`s (only where a `Vec<String>` is genuinely needed).
@@ -218,6 +225,57 @@ impl StrBuffer {
     }
 }
 
+/// A borrowed run of `len` cells of a [`StrBuffer`]: `len + 1` monotonic offsets
+/// into the buffer's whole data bytes (a sub-range keeps the absolute offsets, so
+/// narrowing never copies), every span valid UTF-8.
+#[derive(Clone, Copy)]
+pub(crate) struct StrCells<'a> {
+    offsets: &'a [i64],
+    data: &'a [u8],
+}
+
+impl<'a> StrCells<'a> {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Cell `i`. Bounds-checked.
+    #[inline]
+    pub(crate) fn get(&self, i: usize) -> &'a str {
+        let (s, e) = (self.offsets[i] as usize, self.offsets[i + 1] as usize);
+        // SAFETY: every span of a `StrBuffer` is valid UTF-8 (its structural
+        // invariant), and these are spans of one.
+        unsafe { std::str::from_utf8_unchecked(&self.data[s..e]) }
+    }
+
+    /// The cells `range`, or `None` when it is not inside this run.
+    #[inline]
+    pub(crate) fn range(&self, range: std::ops::Range<usize>) -> Option<StrCells<'a>> {
+        if range.start > range.end { return None; }
+        Some(StrCells { offsets: self.offsets.get(range.start..range.end.checked_add(1)?)?, data: self.data })
+    }
+
+    #[inline]
+    pub(crate) fn first(&self) -> Option<&'a str> {
+        (!self.is_empty()).then(|| self.get(0))
+    }
+
+    #[inline]
+    pub(crate) fn last(&self) -> Option<&'a str> {
+        self.len().checked_sub(1).map(|i| self.get(i))
+    }
+
+    pub(crate) fn iter(self) -> impl Iterator<Item = &'a str> {
+        (0..self.len()).map(move |i| self.get(i))
+    }
+}
+
 /// Incremental builder (append / scatter paths). Every constructor seeds the
 /// leading `0` offset, so each `push` records exactly one cell.
 pub struct StrBufferBuilder {
@@ -263,6 +321,13 @@ impl PartialEq for StrBuffer {
 impl fmt::Debug for StrBuffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl From<Vec<String>> for StrBuffer {
+    #[inline]
+    fn from(v: Vec<String>) -> Self {
+        StrBuffer::from_vec(v)
     }
 }
 

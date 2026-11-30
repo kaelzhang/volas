@@ -71,7 +71,7 @@ pub(crate) fn index_label_csv(index: &Index, i: usize) -> String {
         IndexKind::Range { start, .. } => (start + i as i64).to_string(),
         IndexKind::Int64(v) => v[i].to_string(),
         IndexKind::Datetime(v, tz) => datetime::format_ns_offset(v[i], tz),
-        IndexKind::Str(v) => v[i].clone(),
+        IndexKind::Str(v) => v.get(i).to_owned(),
     }
 }
 
@@ -237,7 +237,7 @@ fn index_cells(index: &Index, rows: &[usize]) -> Vec<String> {
     match index.kind() {
         IndexKind::Range { start, .. } => rows.iter().map(|&i| (start + i as i64).to_string()).collect(),
         IndexKind::Int64(v) => rows.iter().map(|&i| v[i].to_string()).collect(),
-        IndexKind::Str(v) => rows.iter().map(|&i| v[i].clone()).collect(),
+        IndexKind::Str(v) => rows.iter().map(|&i| v.get(i).to_owned()).collect(),
         IndexKind::Datetime(v, tz) => {
             let all_midnight = rows.iter().all(|&i| is_midnight(v[i], tz));
             rows.iter()

@@ -169,7 +169,7 @@ impl PySeries {
             inner: Series::new(
                 self.inner.name().map(str::to_owned),
                 Column::f64(vals),
-                Arc::new(Index::new(None, volas_core::IndexKind::Str(labels)).map_err(pyerr)?),
+                Arc::new(Index::new(None, volas_core::IndexKind::Str(labels.into())).map_err(pyerr)?),
             ).map_err(pyerr)?,
         })
     }

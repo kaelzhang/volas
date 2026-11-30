@@ -226,3 +226,12 @@ fn a_label_is_found_among_a_range_of_rows() {
     assert_eq!(r.position_of(&Label::I64(5)), None);
     assert_eq!(Index::new(None, crate::IndexKind::Range { start: 0, len: 0 }).unwrap().position_of(&Label::I64(0)), None);
 }
+
+#[test]
+fn an_order_search_stops_once_neither_direction_holds() {
+    assert_eq!(LabelOrder::of(&[3i64, 1, 2, 0][..]), LabelOrder::NONE);
+    let strings: crate::StrBuffer = ["c", "a", "b", "d"].into_iter().collect();
+    assert_eq!(LabelOrder::of(&strings.cells()), LabelOrder::NONE);
+    assert_eq!(LabelOrder::of(&strings.cells().range(1..4).unwrap()), LabelOrder { increasing: true, decreasing: false });
+    assert!(strings.cells().range(std::ops::Range { start: 3, end: 2 }).is_none() && strings.cells().range(2..5).is_none());
+}

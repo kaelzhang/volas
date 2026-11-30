@@ -336,7 +336,7 @@ pub(crate) enum RowAxis {
 pub(crate) fn iloc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<AxisSel> {
     let width = df.width();
 
-    if let Some(positions) = as_bool_mask(sel, width, || Index::new(None, volas_core::IndexKind::Str(df.names().to_vec())).map(std::borrow::Cow::Owned).map_err(pyerr))? {
+    if let Some(positions) = as_bool_mask(sel, width, || Index::new(None, volas_core::IndexKind::Str(df.names().to_vec().into())).map(std::borrow::Cow::Owned).map_err(pyerr))? {
         return Ok(AxisSel::Many(positions));
     }
     if let Ok(j) = sel.extract::<isize>() {
@@ -412,7 +412,7 @@ pub(crate) fn period_rows(key: &Bound<'_, PyAny>, index: &Index) -> PyResult<Opt
 /// Resolve a `loc` column axis (name / name-list / inclusive name-slice) to
 /// column positions.
 pub(crate) fn loc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<AxisSel> {
-    if let Some(positions) = as_bool_mask(sel, df.width(), || Index::new(None, volas_core::IndexKind::Str(df.names().to_vec())).map(std::borrow::Cow::Owned).map_err(pyerr))? {
+    if let Some(positions) = as_bool_mask(sel, df.width(), || Index::new(None, volas_core::IndexKind::Str(df.names().to_vec().into())).map(std::borrow::Cow::Owned).map_err(pyerr))? {
         return Ok(AxisSel::Many(positions));
     }
     let pos_of = |name: &str| PyDataFrame::column_position(df, name);
@@ -561,7 +561,7 @@ impl DataFrameILoc {
         let mut pf = self.parent.try_borrow_mut(py)?;
         let (rows, col) = split_row_col(key, "iloc")?;
         // Positions of the visible rows; the write path maps them onto the frame.
-        let columns = match as_bool_mask(&col, pf.inner.width(), || Index::new(None, volas_core::IndexKind::Str(pf.inner.names().to_vec())).map(std::borrow::Cow::Owned).map_err(pyerr))? {
+        let columns = match as_bool_mask(&col, pf.inner.width(), || Index::new(None, volas_core::IndexKind::Str(pf.inner.names().to_vec().into())).map(std::borrow::Cow::Owned).map_err(pyerr))? {
             Some(selected) => AxisSel::Many(selected),
             None => AxisSel::One(norm_idx(col.extract::<isize>()?, pf.inner.width())?),
         };
@@ -772,7 +772,7 @@ impl DataFrameLoc {
     ) -> PyResult<()> {
         let mut pf = self.parent.try_borrow_mut(py)?;
         let (rows, col) = split_row_col(key, "loc")?;
-        let columns = match as_bool_mask(&col, pf.inner.width(), || Index::new(None, volas_core::IndexKind::Str(pf.inner.names().to_vec())).map(std::borrow::Cow::Owned).map_err(pyerr))? {
+        let columns = match as_bool_mask(&col, pf.inner.width(), || Index::new(None, volas_core::IndexKind::Str(pf.inner.names().to_vec().into())).map(std::borrow::Cow::Owned).map_err(pyerr))? {
             Some(selected) => AxisSel::Many(selected),
             None => {
                 let name = col.extract::<String>().map_err(|_| PyTypeError::new_err("loc assignment column must be a single column name or boolean mask"))?;

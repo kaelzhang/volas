@@ -215,7 +215,7 @@ fn alignment_is_equal_labels_with_matching_awareness() {
         .require_aligned(&named)
         .unwrap_err();
     assert!(err.to_string().contains("tz-naive"), "{err}");
-    let err = Index::new(None, crate::IndexKind::Str(vec!["a".into()])).unwrap().require_aligned(&Index::new(None, crate::IndexKind::Str(vec!["b".into()])).unwrap());
+    let err = Index::new(None, crate::IndexKind::Str(["a"].into_iter().collect())).unwrap().require_aligned(&Index::new(None, crate::IndexKind::Str(["b"].into_iter().collect())).unwrap());
     assert!(err.unwrap_err().to_string().contains("different indexes"));
 }
 
@@ -271,18 +271,18 @@ fn index_kind_branch_coverage() {
         IndexKind::Datetime(_, _)
     ));
     assert_eq!(
-        Index::new(None, crate::IndexKind::Str(vec!["a".into(), "b".into()])).unwrap().slice(1, 2),
-        Index::new(None, crate::IndexKind::Str(vec!["b".into()])).unwrap()
+        Index::new(None, crate::IndexKind::Str(["a", "b"].into_iter().collect())).unwrap().slice(1, 2),
+        Index::new(None, crate::IndexKind::Str(["b"].into_iter().collect())).unwrap()
     );
     // argsort lexicographically over a string index.
     assert_eq!(
-        Index::new(None, crate::IndexKind::Str(vec!["b".into(), "a".into()])).unwrap().argsort(true),
+        Index::new(None, crate::IndexKind::Str(["b", "a"].into_iter().collect())).unwrap().argsort(true),
         vec![1, 0]
     );
     // to_column over every kind.
     assert_eq!(Index::new(None, crate::IndexKind::Range { start: 0, len: 2 }).unwrap().to_column().len(), 2);
     assert_eq!(Index::new(None, crate::IndexKind::Datetime(vec![5].into(), Tz::Utc)).unwrap().to_column().len(), 1);
-    assert_eq!(Index::new(None, crate::IndexKind::Str(vec!["x".into()])).unwrap().to_column().len(), 1);
+    assert_eq!(Index::new(None, crate::IndexKind::Str(["x"].into_iter().collect())).unwrap().to_column().len(), 1);
 }
 
 #[test]
@@ -293,11 +293,11 @@ fn label_eq_value_semantics() {
     // datetime and string indexes compare by value
     assert!(Index::new(None, crate::IndexKind::Datetime(vec![1, 2].into(), Tz::Utc)).unwrap().label_eq(&Index::new(None, crate::IndexKind::Datetime(vec![1, 2].into(), Tz::Utc)).unwrap()));
     assert!(!Index::new(None, crate::IndexKind::Datetime(vec![1, 2].into(), Tz::Utc)).unwrap().label_eq(&Index::new(None, crate::IndexKind::Datetime(vec![1, 9].into(), Tz::Utc)).unwrap()));
-    assert!(Index::new(None, crate::IndexKind::Str(vec!["a".into()])).unwrap().label_eq(&Index::new(None, crate::IndexKind::Str(vec!["a".into()])).unwrap()));
-    assert!(!Index::new(None, crate::IndexKind::Str(vec!["a".into()])).unwrap().label_eq(&Index::new(None, crate::IndexKind::Str(vec!["b".into()])).unwrap()));
+    assert!(Index::new(None, crate::IndexKind::Str(["a"].into_iter().collect())).unwrap().label_eq(&Index::new(None, crate::IndexKind::Str(["a"].into_iter().collect())).unwrap()));
+    assert!(!Index::new(None, crate::IndexKind::Str(["a"].into_iter().collect())).unwrap().label_eq(&Index::new(None, crate::IndexKind::Str(["b"].into_iter().collect())).unwrap()));
     // different label kinds are never equal
     assert!(!Index::new(None, crate::IndexKind::Range { start: 0, len: 2 }).unwrap().label_eq(&Index::new(None, crate::IndexKind::Datetime(vec![0, 1].into(), Tz::Utc)).unwrap()));
-    assert!(!Index::new(None, crate::IndexKind::Str(vec!["a".into()])).unwrap().label_eq(&Index::new(None, crate::IndexKind::Int64(vec![0].into())).unwrap()));
+    assert!(!Index::new(None, crate::IndexKind::Str(["a"].into_iter().collect())).unwrap().label_eq(&Index::new(None, crate::IndexKind::Int64(vec![0].into())).unwrap()));
 }
 
 #[test]

@@ -41,7 +41,7 @@ enum Labels<'a> {
     Range { start: i64, len: usize, unlabelled: bool },
     Int64(&'a [i64]),
     Datetime(&'a [i64], &'a Tz),
-    Str(&'a [String]),
+    Str(StrCells<'a>),
 }
 
 impl ValidatedSlice<'_> {
@@ -58,7 +58,7 @@ impl ValidatedSlice<'_> {
             Labels::Range { start, len, .. } => IndexKind::Range { start: *start, len: *len },
             Labels::Int64(v) => IndexKind::Int64(v.to_vec().into()),
             Labels::Datetime(v, tz) => IndexKind::Datetime(v.to_vec().into(), (*tz).clone()),
-            Labels::Str(v) => IndexKind::Str(v.to_vec()),
+            Labels::Str(v) => IndexKind::Str(v.iter().collect()),
         };
         Index::from_validated(name, ValidatedLabels { kind, order: self.order })
     }
@@ -171,8 +171,8 @@ impl Index {
             }
             IndexKind::Datetime(v, tz) => (Labels::Datetime(&v[start..end], tz), LabelOrder::ascending(end - start)),
             IndexKind::Str(v) => {
-                let labels = &v[start..end];
-                let order = if self.order.increasing || self.order.decreasing || (start == 0 && end == self.len()) { self.order } else { LabelOrder::of(labels) };
+                let labels = v.cells().range(start..end).expect("the range is clamped to the labels");
+                let order = if self.order.increasing || self.order.decreasing || (start == 0 && end == self.len()) { self.order } else { LabelOrder::of(&labels) };
                 (Labels::Str(labels), subset_order(order))
             }
         };
@@ -259,7 +259,7 @@ impl Index {
             }
             Labels::Str(v) => {
                 let IndexKind::Str(held) = &self.kind else { unreachable!() }; // LCOV_EXCL_LINE
-                for label in *v { note_overlap(self.order.find(held, label), &mut compact, from, shown, mode, "str", || format!("{label:?}"))?; }
+                for label in v.iter() { note_overlap(self.order.find(&held.cells(), label), &mut compact, from, shown, mode, "str", || format!("{label:?}"))?; }
             }
         }
         plan.compact = if replaces { compact.min(self.len() - 1) } else { compact };
@@ -269,7 +269,7 @@ impl Index {
     fn find_integer(&self, label: i64) -> Option<usize> {
         match &self.kind {
             IndexKind::Range { start, len } => usize::try_from(label as i128 - *start as i128).ok().filter(|i| i < len),
-            IndexKind::Int64(v) => self.order.find(v, &label),
+            IndexKind::Int64(v) => self.order.find(v.as_slice(), &label),
             _ => unreachable!("integer kind admission precedes label routing"), // LCOV_EXCL_LINE
         }
     }
@@ -277,7 +277,7 @@ impl Index {
     #[inline]
     fn same_label(&self, at: usize, other: &Index, row: usize) -> bool {
         match (&self.kind, &other.kind) {
-            (IndexKind::Str(a), IndexKind::Str(b)) => a[at] == b[row],
+            (IndexKind::Str(a), IndexKind::Str(b)) => a.get(at) == b.get(row),
             (IndexKind::Datetime(a, _), IndexKind::Datetime(b, _)) | (IndexKind::Int64(a), IndexKind::Int64(b)) => a[at] == b[row],
             (IndexKind::Range { start: a, .. }, IndexKind::Range { start: b, .. }) => *a as i128 + at as i128 == *b as i128 + row as i128,
             (IndexKind::Range { start, .. }, IndexKind::Int64(b)) => *start as i128 + at as i128 == b[row] as i128,
@@ -333,8 +333,8 @@ impl Index {
                 a.extend_from_slice(b);
             }
             (IndexKind::Str(a), Labels::Str(b)) => {
-                self.order = joined_order(order, a.last(), plan.labels.order, b.first(), a.is_empty(), b.is_empty());
-                a.extend(b.iter().cloned());
+                self.order = joined_order(order, a.cells().last(), plan.labels.order, b.first(), a.is_empty(), b.is_empty());
+                a.extend(b.iter());
             }
             (IndexKind::Int64(a), Labels::Range { start, unlabelled, .. }) => {
                 let next = if unlabelled { plan.next.unwrap() } else { start };
@@ -371,7 +371,7 @@ fn note_overlap(position: Option<usize>, compact: &mut usize, from: usize, shown
     }))
 }
 
-fn joined_order<T: Ord>(a: LabelOrder, last: Option<&T>, b: LabelOrder, first: Option<&T>, a_empty: bool, b_empty: bool) -> LabelOrder {
+fn joined_order<T: Ord + ?Sized>(a: LabelOrder, last: Option<&T>, b: LabelOrder, first: Option<&T>, a_empty: bool, b_empty: bool) -> LabelOrder {
     if a_empty { return b; }
     if b_empty { return a; }
     LabelOrder {
@@ -391,7 +391,7 @@ mod label_tests {
 #[test]
 fn unlike_label_domains_never_compare_equal_in_the_owner() {
     let integer = Index::new(None, IndexKind::Int64(vec![1].into())).unwrap();
-    let string = Index::new(None, IndexKind::Str(vec!["1".into()])).unwrap();
+    let string = Index::new(None, IndexKind::Str(["1"].into_iter().collect())).unwrap();
     assert!(!integer.same_label(0, &string, 0));
     assert!(integer.admit_input(&string).is_err());
 }

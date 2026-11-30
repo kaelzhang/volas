@@ -3,6 +3,7 @@
 use crate::column::{Column, ColumnView};
 use crate::datetime::NAT;
 use crate::error::{Result, VolasError};
+use crate::strbuf::{StrBuffer, StrCells};
 use crate::tz::Tz;
 mod admission;
 pub(crate) use admission::{AppendMode, AppendPlan, AppendTail, IndexInput, RowPlan};
@@ -55,23 +56,31 @@ impl LabelOrder {
     /// This order after `added` labels follow a sequence whose last label is
     /// `last`: one comparison per appended label, and none once neither direction
     /// holds any more.
-    fn extended<T: Ord>(mut self, last: Option<&T>, added: &[T]) -> LabelOrder {
+    fn extended<R: LabelRun + ?Sized>(mut self, last: Option<&R::Label>, added: &R) -> LabelOrder {
         let mut prev = last;
-        for x in added {
+        for i in 0..added.count() {
             if self == LabelOrder::NONE {
                 break;
             }
-            if let Some(p) = prev {
-                self.increasing &= p <= x;
-                self.decreasing &= p >= x;
-            }
+            let x = added.at(i);
+            self = self.step(prev, x);
             prev = Some(x);
         }
         self
     }
 
+    /// This order after `x` follows `prev`.
+    #[inline]
+    fn step<T: Ord + ?Sized>(mut self, prev: Option<&T>, x: &T) -> LabelOrder {
+        if let Some(p) = prev {
+            self.increasing &= p <= x;
+            self.decreasing &= p >= x;
+        }
+        self
+    }
+
     /// The order of `labels` (one pass).
-    fn of<T: Ord>(labels: &[T]) -> LabelOrder {
+    fn of<R: LabelRun + ?Sized>(labels: &R) -> LabelOrder {
         LabelOrder::EMPTY.extended(None, labels)
     }
 
@@ -80,16 +89,68 @@ impl LabelOrder {
 
     /// The first position of `x` in `labels`, labels of this order: a binary search
     /// when they are monotonic — O(log n) — a scan otherwise.
-    fn find<T: Ord>(self, labels: &[T], x: &T) -> Option<usize> {
+    fn find<R: LabelRun + ?Sized>(self, labels: &R, x: &R::Label) -> Option<usize> {
         let at = if self.increasing {
             labels.partition_point(|l| l < x)
         } else if self.decreasing {
             labels.partition_point(|l| l > x)
         } else {
-            return labels.iter().position(|l| l == x);
+            return labels.position(x);
         };
-        (labels.get(at) == Some(x)).then_some(at)
+        (at < labels.count() && labels.at(at) == x).then_some(at)
     }
+}
+
+/// Labels read by position — numeric labels (`[i64]`) and string labels
+/// ([`StrCells`]) alike — so one order, search and uniqueness rule serves both.
+trait LabelRun {
+    type Label: Ord + std::hash::Hash + ?Sized;
+    fn count(&self) -> usize;
+    fn at(&self, i: usize) -> &Self::Label;
+
+    /// The first position whose label fails `pred`, the labels partitioned by it.
+    fn partition_point(&self, pred: impl Fn(&Self::Label) -> bool) -> usize {
+        let (mut lo, mut hi) = (0, self.count());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if pred(self.at(mid)) { lo = mid + 1; } else { hi = mid; }
+        }
+        lo
+    }
+
+    /// The first position of a label equal to `x`.
+    fn position(&self, x: &Self::Label) -> Option<usize> {
+        (0..self.count()).position(|i| self.at(i) == x)
+    }
+
+    /// Whether every label is below (`increasing`) or above the next one.
+    fn strictly(&self, increasing: bool) -> bool {
+        (1..self.count()).all(|i| if increasing { self.at(i - 1) < self.at(i) } else { self.at(i - 1) > self.at(i) })
+    }
+}
+
+impl LabelRun for [i64] {
+    type Label = i64;
+    #[inline]
+    fn count(&self) -> usize { self.len() }
+    #[inline]
+    fn at(&self, i: usize) -> &i64 { &self[i] }
+    #[inline]
+    fn partition_point(&self, pred: impl Fn(&i64) -> bool) -> usize { <[i64]>::partition_point(self, pred) }
+    #[inline]
+    fn position(&self, x: &i64) -> Option<usize> { self.iter().position(|l| l == x) }
+    #[inline]
+    fn strictly(&self, increasing: bool) -> bool {
+        if increasing { self.windows(2).all(|w| w[0] < w[1]) } else { self.windows(2).all(|w| w[0] > w[1]) }
+    }
+}
+
+impl LabelRun for StrCells<'_> {
+    type Label = str;
+    #[inline]
+    fn count(&self) -> usize { self.len() }
+    #[inline]
+    fn at(&self, i: usize) -> &str { self.get(i) }
 }
 
 /// The label storage backing an [`Index`].
@@ -112,8 +173,9 @@ pub enum IndexKind {
     /// Datetime labels as i64 nanoseconds since the Unix epoch, with a display /
     /// matching timezone (UTC by default).
     Datetime(crate::buffer::Buffer<i64>, Tz),
-    /// String labels (pandas object/string index).
-    Str(Vec<String>),
+    /// String labels (pandas object/string index), in the shared string storage:
+    /// a clone is a snapshot, and appends land past it in place.
+    Str(StrBuffer),
 }
 
 impl IndexKind {
@@ -271,7 +333,7 @@ impl Index {
             }
             ColumnView::Str(v, _) => {
                 require_no_missing_labels(col, "str")?;
-                IndexKind::Str(v.to_vec())
+                IndexKind::Str(v.clone())
             }
             _ => {
                 return Err(VolasError::DType(format!(
@@ -318,7 +380,7 @@ impl Index {
             IndexKind::Range { start, .. } => Label::I64(start + i as i64),
             IndexKind::Int64(v) => Label::I64(v[i]),
             IndexKind::Datetime(v, _) => Label::I64(v[i]),
-            IndexKind::Str(v) => Label::Str(v[i].clone()),
+            IndexKind::Str(v) => Label::Str(v.get(i).to_owned()),
         }
     }
 
@@ -352,7 +414,7 @@ impl Index {
             IndexKind::Datetime(v, tz) => {
                 IndexKind::Datetime(idx.iter().map(|&i| v[i]).collect(), tz.clone())
             }
-            IndexKind::Str(v) => IndexKind::Str(idx.iter().map(|&i| v[i].clone()).collect()),
+            IndexKind::Str(v) => IndexKind::Str(idx.iter().map(|&i| v.get(i)).collect()),
         };
         Index::new(self.name.clone(), kind)
     }
@@ -407,7 +469,7 @@ impl Index {
         let mut idx: Vec<usize> = (0..self.len()).collect();
         let cmp_dir = |o: std::cmp::Ordering| if ascending { o } else { o.reverse() };
         match &self.kind {
-            IndexKind::Str(v) => idx.sort_by(|&a, &b| cmp_dir(v[a].cmp(&v[b]))),
+            IndexKind::Str(v) => idx.sort_by(|&a, &b| cmp_dir(v.get(a).cmp(v.get(b)))),
             IndexKind::Int64(v) | IndexKind::Datetime(v, _) => idx.sort_by(|&a, &b| cmp_dir(v[a].cmp(&v[b]))),
             IndexKind::Range { .. } => {
                 if !ascending {
@@ -424,7 +486,7 @@ impl Index {
             IndexKind::Range { start, len } => Column::i64((0..*len).map(|i| *start + i as i64).collect()),
             IndexKind::Int64(v) => Column::i64(v.to_vec()),
             IndexKind::Datetime(v, _) => Column::datetime(v.to_vec()),
-            IndexKind::Str(v) => Column::str(v.clone()),
+            IndexKind::Str(v) => Column { data: crate::column::ColumnData::Str(v.clone(), crate::validity::Validity::dense()) },
         }
     }
 
@@ -525,7 +587,7 @@ impl Index {
                 return (at < *len).then_some(at).filter(|p| rows.contains(p));
             }
             (IndexKind::Int64(vs) | IndexKind::Datetime(vs, _), Label::I64(v)) => self.order.find(vs.get(rows)?, v),
-            (IndexKind::Str(vs), Label::Str(s)) => self.order.find(vs.get(rows)?, s),
+            (IndexKind::Str(vs), Label::Str(s)) => self.order.find(&vs.cells().range(rows)?, s.as_str()),
             _ => None,
         }
         .map(|p| p + first)
@@ -569,15 +631,15 @@ impl Index {
             }
             IndexKind::Int64(v) => {
                 let (lo, hi) = (i64_bound(lo, "an int64")?, i64_bound(hi, "an int64")?);
-                slice_bounds(v, self.order, lo.as_ref(), hi.as_ref(), |x| x.to_string())
+                slice_bounds(v.as_slice(), self.order, lo.as_ref(), hi.as_ref(), |x| x.to_string())
             }
             IndexKind::Datetime(v, _) => {
                 let (lo, hi) = (i64_bound(lo, "a datetime")?, i64_bound(hi, "a datetime")?);
-                Ok(increasing_bounds(v, lo.as_ref(), hi.as_ref()))
+                Ok(increasing_bounds(v.as_slice(), lo.as_ref(), hi.as_ref()))
             }
             IndexKind::Str(v) => {
                 let (lo, hi) = (str_bound(lo)?, str_bound(hi)?);
-                slice_bounds(v, self.order, lo, hi, |x| format!("'{x}'"))
+                slice_bounds(&v.cells(), self.order, lo, hi, |x| format!("'{x}'"))
             }
         }
     }
@@ -597,10 +659,10 @@ fn i64_bound(bound: Option<&SliceBound>, kind: &str) -> Result<Option<i64>> {
 
 /// A string slice bound, or `None` (open-ended). An integer / datetime label
 /// against a string index is a `DType` error.
-fn str_bound(bound: Option<&SliceBound>) -> Result<Option<&String>> {
+fn str_bound(bound: Option<&SliceBound>) -> Result<Option<&str>> {
     match bound.map(|b| &b.label) {
         None => Ok(None),
-        Some(Label::Str(s)) => Ok(Some(s)),
+        Some(Label::Str(s)) => Ok(Some(s.as_str())),
         Some(Label::I64(x)) => Err(VolasError::DType(format!(
             "cannot do slice indexing on a string index with these indexers [{x}] of type int"
         ))),
@@ -609,9 +671,9 @@ fn str_bound(bound: Option<&SliceBound>) -> Result<Option<&String>> {
 
 /// Search present increasing labels; datetime construction already proves this
 /// order, while the generic integer/string search selects it from its fact.
-fn increasing_bounds<T: Ord>(labels: &[T], lo: Option<&T>, hi: Option<&T>) -> (usize, usize) {
+fn increasing_bounds<R: LabelRun + ?Sized>(labels: &R, lo: Option<&R::Label>, hi: Option<&R::Label>) -> (usize, usize) {
     let start = lo.map_or(0, |lo| labels.partition_point(|x| x < lo));
-    let end = hi.map_or(labels.len(), |hi| labels.partition_point(|x| x <= hi));
+    let end = hi.map_or(labels.count(), |hi| labels.partition_point(|x| x <= hi));
     (start, end.max(start))
 }
 
@@ -619,14 +681,14 @@ fn increasing_bounds<T: Ord>(labels: &[T], lo: Option<&T>, hi: Option<&T>) -> (u
 /// whose monotonicity is `order` (the rule of [`Index::label_slice`]). An ordered
 /// index is binary-searched; an unordered one locates each bound exactly.
 /// `render` spells a label in a `Key` error.
-fn slice_bounds<T: Ord>(
-    labels: &[T],
+fn slice_bounds<R: LabelRun + ?Sized>(
+    labels: &R,
     order: LabelOrder,
-    lo: Option<&T>,
-    hi: Option<&T>,
-    render: impl Fn(&T) -> String,
+    lo: Option<&R::Label>,
+    hi: Option<&R::Label>,
+    render: impl Fn(&R::Label) -> String,
 ) -> Result<(usize, usize)> {
-    let n = labels.len();
+    let n = labels.count();
     let (start, end) = if order.increasing {
         return Ok(increasing_bounds(labels, lo, hi));
     } else if order.decreasing {
@@ -635,8 +697,8 @@ fn slice_bounds<T: Ord>(
             hi.map_or(n, |hi| labels.partition_point(|x| x >= hi)),
         )
     } else {
-        let exact = |bound: &T, side: &str| -> Result<usize> {
-            match labels.iter().position(|x| x == bound) {
+        let exact = |bound: &R::Label, side: &str| -> Result<usize> {
+            match labels.position(bound) {
                 Some(p) => Ok(p),
                 None => Err(VolasError::Key(format!(
                     "Cannot get {side} slice bound for non-monotonic index with a missing \
@@ -662,8 +724,8 @@ fn validate_labels(kind: &IndexKind) -> Result<LabelOrder> {
             }
             Ok(LabelOrder::ascending(labels.len()))
         }
-        IndexKind::Int64(labels) => require_unique_labels(labels, "int64"),
-        IndexKind::Str(labels) => require_unique_labels(labels, "str"),
+        IndexKind::Int64(labels) => require_unique_labels(labels.as_slice(), "int64"),
+        IndexKind::Str(labels) => require_unique_labels(&labels.cells(), "str"),
         IndexKind::Range { start, len } => {
             validate_range(*start, *len)?;
             Ok(LabelOrder::ascending(*len))
@@ -721,10 +783,10 @@ fn require_no_missing_labels(col: &Column, kind: &str) -> Result<()> {
 /// Label access assumes unique labels (F34, decision 1B): a duplicate-label
 /// index makes `.loc[label]` ill-defined (one row or many?), so it is rejected
 /// at creation — the same creation-time guard as the NA-label rule above.
-fn require_unique_labels<T: std::hash::Hash + Ord>(labels: &[T], kind: &str) -> Result<LabelOrder> {
-    if labels.windows(2).all(|w| w[0] < w[1]) {
+fn require_unique_labels<R: LabelRun + ?Sized>(labels: &R, kind: &str) -> Result<LabelOrder> {
+    if labels.strictly(true) {
         // The same pass proves uniqueness and order for an increasing index.
-        return Ok(LabelOrder { increasing: true, decreasing: labels.len() <= 1 });
+        return Ok(LabelOrder { increasing: true, decreasing: labels.count() <= 1 });
     }
     unique_unordered_labels(labels, kind)
 }
@@ -733,18 +795,19 @@ fn require_unique_labels<T: std::hash::Hash + Ord>(labels: &[T], kind: &str) -> 
 /// unordered labels need hashing; carry their order in that same pass.
 #[cold]
 #[inline(never)]
-fn unique_unordered_labels<T: std::hash::Hash + Ord>(labels: &[T], kind: &str) -> Result<LabelOrder> {
-    if labels.windows(2).all(|w| w[0] > w[1]) {
-        return Ok(LabelOrder { increasing: labels.len() <= 1, decreasing: true });
+fn unique_unordered_labels<R: LabelRun + ?Sized>(labels: &R, kind: &str) -> Result<LabelOrder> {
+    if labels.strictly(false) {
+        return Ok(LabelOrder { increasing: labels.count() <= 1, decreasing: true });
     }
-    let mut seen = std::collections::HashSet::with_capacity(labels.len());
+    let mut seen = std::collections::HashSet::with_capacity(labels.count());
     let mut order = LabelOrder::EMPTY;
     let mut previous = None;
-    for label in labels {
+    for i in 0..labels.count() {
+        let label = labels.at(i);
         if !seen.insert(label) {
             return Err(duplicate_label_error(kind));
         }
-        order = order.extended(previous, std::slice::from_ref(label));
+        order = order.step(previous, label);
         previous = Some(label);
     }
     Ok(order)

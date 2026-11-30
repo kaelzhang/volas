@@ -21,7 +21,7 @@ impl PyDataFrame {
         let names: Vec<String> = df.names().to_vec();
         let counts: Vec<i64> = df.columns().iter().map(|c| c.count() as i64).collect();
         Ok(PySeries {
-            inner: Series::new(None, Column::i64(counts), Arc::new(Index::new(None, volas_core::IndexKind::Str(names)).map_err(pyerr)?)).map_err(pyerr)?,
+            inner: Series::new(None, Column::i64(counts), Arc::new(Index::new(None, volas_core::IndexKind::Str(names.into())).map_err(pyerr)?)).map_err(pyerr)?,
         })
     }
 
@@ -82,7 +82,7 @@ impl PyDataFrame {
             })
             .collect();
         Ok(PySeries {
-            inner: Series::new(None, Column::i64(counts), Arc::new(Index::new(None, volas_core::IndexKind::Str(names)).map_err(pyerr)?)).map_err(pyerr)?,
+            inner: Series::new(None, Column::i64(counts), Arc::new(Index::new(None, volas_core::IndexKind::Str(names.into())).map_err(pyerr)?)).map_err(pyerr)?,
         })
     }
     /// Per-column truthiness `any` (pandas `df.any()`): a present, non-zero /
@@ -140,9 +140,9 @@ impl PyDataFrame {
         // columns, which the core rejects as a height mismatch. volas describe is
         // numeric-only (pandas would return object-column stats here instead).
         let index = if cols.is_empty() {
-            Index::new(None, volas_core::IndexKind::Str(Vec::new())).map_err(pyerr)?
+            Index::new(None, volas_core::IndexKind::Str(Vec::<String>::new().into())).map_err(pyerr)?
         } else {
-            Index::new(None, volas_core::IndexKind::Str(describe_labels())).map_err(pyerr)?
+            Index::new(None, volas_core::IndexKind::Str(describe_labels().into())).map_err(pyerr)?
         };
         DataFrame::new(names, cols, Some(index))
             .map(PyDataFrame::plain)
@@ -178,7 +178,7 @@ impl PyDataFrame {
             }
         }
         let data = Column::from_scalars(&parts).map_err(pyerr)?;
-        Ok(PySeries { inner: Series::new(None, data, Arc::new(Index::new(None, volas_core::IndexKind::Str(names)).map_err(pyerr)?)).map_err(pyerr)? })
+        Ok(PySeries { inner: Series::new(None, data, Arc::new(Index::new(None, volas_core::IndexKind::Str(names.into())).map_err(pyerr)?)).map_err(pyerr)? })
     }
 
 
@@ -199,7 +199,7 @@ impl PyDataFrame {
             }
         }
         Ok(PySeries {
-            inner: Series::new(None, Column::f64(vals), Arc::new(Index::new(None, volas_core::IndexKind::Str(names)).map_err(pyerr)?)).map_err(pyerr)?,
+            inner: Series::new(None, Column::f64(vals), Arc::new(Index::new(None, volas_core::IndexKind::Str(names.into())).map_err(pyerr)?)).map_err(pyerr)?,
         })
     }
 
@@ -216,7 +216,7 @@ impl PyDataFrame {
             }
         }
         Ok(PySeries {
-            inner: Series::new(None, Column::bool(vals), Arc::new(Index::new(None, volas_core::IndexKind::Str(names)).map_err(pyerr)?)).map_err(pyerr)?,
+            inner: Series::new(None, Column::bool(vals), Arc::new(Index::new(None, volas_core::IndexKind::Str(names.into())).map_err(pyerr)?)).map_err(pyerr)?,
         })
     }
 
@@ -235,10 +235,10 @@ impl PyDataFrame {
             IndexKind::Range { start, .. } => Column::i64(positions.iter().map(|&i| start + i as i64).collect()),
             IndexKind::Int64(v) => Column::i64(positions.iter().map(|&i| v[i]).collect()),
             IndexKind::Datetime(v, _) => Column::datetime(positions.iter().map(|&i| v[i]).collect()),
-            IndexKind::Str(v) => Column::str(positions.iter().map(|&i| v[i].clone()).collect()),
+            IndexKind::Str(v) => Column::str(positions.iter().map(|&i| v.get(i).to_owned()).collect()),
         };
         let s = PySeries {
-            inner: Series::new(None, labels, Arc::new(Index::new(None, volas_core::IndexKind::Str(names)).map_err(pyerr)?)).map_err(pyerr)?,
+            inner: Series::new(None, labels, Arc::new(Index::new(None, volas_core::IndexKind::Str(names.into())).map_err(pyerr)?)).map_err(pyerr)?,
         };
         Ok(Py::new(py, s)?.into_any())
     }
