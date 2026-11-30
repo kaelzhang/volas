@@ -382,7 +382,7 @@ impl<'py> FromPyObject<'py> for Position {
 
 /// The boolean NA mask of a column (`True` exactly at the missing cells).
 pub(crate) fn na_mask<'py>(py: Python<'py>, col: &Column) -> Bound<'py, PyAny> {
-    (0..col.len()).map(|i| !col.is_valid(i)).collect::<Vec<bool>>().into_pyarray(py).into_any()
+    col.validity_mask(false).into_pyarray(py).into_any()
 }
 
 /// The column values as a **native-dtype** NumPy array with no NA collapse (int stays

@@ -593,7 +593,7 @@ impl PyDataFrame {
     /// and a datetime NaT are detected, not just a float NaN.
     pub(crate) fn mask_na(&self, want_na: bool) -> PyResult<PyDataFrame> {
         self.map_columns(|c| {
-            Ok(Column::bool((0..c.len()).map(|i| c.is_valid(i) != want_na).collect()))
+            Ok(Column::bool(c.validity_mask(!want_na)))
         })
     }
 

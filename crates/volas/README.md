@@ -71,6 +71,8 @@ Column constructors: `Column::f64`, `Column::i64`, `Column::bool`,
 `Column::str`. Read values with `Column::to_f64_vec` (owned), `Column::as_f64`
 (borrowed, `None` for non-`f64`), `Column::is_valid` (per-cell NA check),
 `Column::len`, and `Column::dtype`.
+`Column::validity_mask(true)` marks present rows in a dense boolean vector.
+Use `Column::validity_mask(false)` to mark missing rows.
 
 `DataFrame::series(name)` and `series_at(position)` carry the frame's checked
 shape into a Series. `series_rows(name, start, end)` extracts only the final,

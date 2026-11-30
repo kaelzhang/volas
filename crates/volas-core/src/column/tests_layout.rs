@@ -68,6 +68,9 @@ fn a_missing_mask_is_checked_and_applied_in_each_dtype() {
     for col in cols {
         let out = col.with_missing_mask(&mask).unwrap();
         assert_eq!((out.dtype(), out.is_valid(0), out.is_valid(1)), (col.dtype(), true, false));
+        assert_eq!(out.validity_mask(false), mask);
+        assert_eq!(out.validity_mask(true), [true, false]);
+        assert_eq!(out.slice(1, 2).validity_mask(false), [true]);
         let err = col.with_missing_mask(&[false; 3]).unwrap_err();
         assert_eq!(err, VolasError::Shape("missing mask has 3 entries but the column has 2".into()));
     }

@@ -233,6 +233,20 @@ impl Column {
         }
     }
 
+    /// A dense mask that marks each present cell when `present` is true, or
+    /// each missing cell otherwise. Dispatch on the storage once for the column.
+    pub fn validity_mask(&self, present: bool) -> Vec<bool> {
+        match &self.data {
+            ColumnData::F64(v) => v.iter().map(|x| x.is_nan() != present).collect(),
+            ColumnData::F32(v) => v.iter().map(|x| x.is_nan() != present).collect(),
+            ColumnData::Datetime(v) => v.iter().map(|&x| (x != i64::MIN) == present).collect(),
+            ColumnData::Bool(_, val) | ColumnData::I64(_, val)
+            | ColumnData::I32(_, val) | ColumnData::Str(_, val) => {
+                (0..self.len()).map(|i| val.is_valid_in_bounds(i) == present).collect()
+            }
+        }
+    }
+
     /// Read cell `i` of an integer-like column (int / bool / datetime) as its exact
     /// `i64`, ignoring validity (callers check presence first). A float has no
     /// exact integer reading — it converts through

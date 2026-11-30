@@ -294,13 +294,13 @@ impl PySeries {
     /// `NaN`, an int/bool validity hole, a datetime `NaT`).
     pub(crate) fn isna(&self) -> PyResult<PySeries> {
         let c = self.inner.data();
-        bool_series(&self.inner, (0..c.len()).map(|i| !c.is_valid(i)).collect())
+        bool_series(&self.inner, c.validity_mask(false))
     }
 
     /// Boolean mask of present (non-missing) values.
     pub(crate) fn notna(&self) -> PyResult<PySeries> {
         let c = self.inner.data();
-        bool_series(&self.inner, (0..c.len()).map(|i| c.is_valid(i)).collect())
+        bool_series(&self.inner, c.validity_mask(true))
     }
 
     /// Drop missing (NaN) elements (carries their index labels with them).
