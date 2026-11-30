@@ -467,92 +467,6 @@ pub fn trix_resume(
     e.to_vec()
 }
 
-/// Aroon Up (TA-Lib AROON, up output): NaN while the `period + 1`-bar window holds a
-/// missing high. Lookback `period`.
-pub fn aroon_up(high: &[f64], low: &[f64], period: usize) -> Vec<f64> {
-    aroon_up_with(high, low, period, false)
-}
-
-/// Aroon over inputs whose missing-value fact is already known.
-pub fn aroon_up_with(high: &[f64], _low: &[f64], period: usize, complete: bool) -> Vec<f64> {
-    let n = high.len();
-    if period == 0 || period >= n {
-        return vec![f64::NAN; n];
-    }
-    let mut out = Vec::with_capacity(n);
-    out.resize(period, f64::NAN);
-    let factor = 100.0 / period as f64;
-    let pf = period as f64;
-    let mut today = period;
-    let mut trailing = 0usize;
-    let mut highest_idx = usize::MAX;
-    let mut highest = 0.0;
-    while today < n {
-        let value = high[today];
-        if highest_idx == usize::MAX || highest_idx < trailing {
-            highest_idx = trailing;
-            highest = high[trailing];
-            for (off, &candidate) in high[(trailing + 1)..=today].iter().enumerate() {
-                if candidate >= highest {
-                    highest_idx = trailing + 1 + off;
-                    highest = candidate;
-                }
-            }
-        } else if value >= highest {
-            highest_idx = today;
-            highest = value;
-        }
-        out.push(factor * (pf - (today - highest_idx) as f64));
-        trailing += 1;
-        today += 1;
-    }
-    if !complete { missing::blank_windows(&mut out, high, period + 1); }
-    out
-}
-
-/// Aroon Down (TA-Lib AROON, down output): NaN while the `period + 1`-bar window holds
-/// a missing low. Lookback `period`.
-pub fn aroon_down(high: &[f64], low: &[f64], period: usize) -> Vec<f64> {
-    aroon_down_with(high, low, period, false)
-}
-
-/// Aroon over inputs whose missing-value fact is already known.
-pub fn aroon_down_with(_high: &[f64], low: &[f64], period: usize, complete: bool) -> Vec<f64> {
-    let n = low.len();
-    if period == 0 || period >= n {
-        return vec![f64::NAN; n];
-    }
-    let mut out = Vec::with_capacity(n);
-    out.resize(period, f64::NAN);
-    let factor = 100.0 / period as f64;
-    let pf = period as f64;
-    let mut today = period;
-    let mut trailing = 0usize;
-    let mut lowest_idx = usize::MAX;
-    let mut lowest = 0.0;
-    while today < n {
-        let value = low[today];
-        if lowest_idx == usize::MAX || lowest_idx < trailing {
-            lowest_idx = trailing;
-            lowest = low[trailing];
-            for (off, &candidate) in low[(trailing + 1)..=today].iter().enumerate() {
-                if candidate <= lowest {
-                    lowest_idx = trailing + 1 + off;
-                    lowest = candidate;
-                }
-            }
-        } else if value <= lowest {
-            lowest_idx = today;
-            lowest = value;
-        }
-        out.push(factor * (pf - (today - lowest_idx) as f64));
-        trailing += 1;
-        today += 1;
-    }
-    if !complete { missing::blank_windows(&mut out, low, period + 1); }
-    out
-}
-
 /// Aroon Oscillator (TA-Lib AROONOSC): `factor·(hiIdx − loIdx)` — the algebraic identity
 /// of `aroonUp − aroonDown` that TA-Lib evaluates directly, so it materialises neither
 /// line nor a subtraction pass. NaN while the window holds a missing high or low.
@@ -972,6 +886,8 @@ pub fn cci_step(
 
 mod mfi;
 pub use mfi::*;
+mod aroon;
+pub use aroon::*;
 
 /// Momentum over inputs already admitted as finite.
 pub fn mom_complete(data: &[f64], period: usize) -> Vec<f64> { Momentum::Mom.series_with(data, period, true) }

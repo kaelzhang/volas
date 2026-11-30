@@ -103,6 +103,7 @@ mod convert;
 mod dlpack;
 mod dlpack_tensor;
 mod dt;
+mod export_target;
 mod frame;
 mod frame_access;
 mod frame_bounded;
@@ -133,6 +134,7 @@ mod window;
 
 pub(crate) use coerce::*;
 pub(crate) use convert::*;
+pub(crate) use export_target::ExportTarget;
 pub(crate) use frame::*;
 pub(crate) use frame_bounded::{LookbackBound, WindowState};
 pub(crate) use frame_derive::{uncarried_cached, RowSel};

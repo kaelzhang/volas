@@ -35,51 +35,13 @@ impl PyDataFrame {
         // pandas DataFrame is deliberately NOT accepted here — use `DataFrame.from_pandas`, which keeps
         // volas pandas-free at import. To build a DatetimeIndex from a column, parse it with
         // `to_datetime` then `set_index` (or use `read_csv`).
-        // Projection may cache directives, but later index / dtype / time-frame /
-        // window validation can still fail. Stage the entire construction, and
-        // publish the source's cache writes only once the final frame exists.
-        let mut source = data.extract::<PyRefMut<PyDataFrame>>().ok();
-        if let Some(other) = source.as_ref() {
-            if columns.is_none()
-                && index.is_none()
-                && dtype.is_none()
-                && window.is_none()
-                && time_frame.is_none()
-                && cumulators.is_none()
-            {
-                // `DataFrame(other)` takes exactly one snapshot, including
-                // window, staleness and time-frame continuation state.
-                return Ok(other.copy());
-            }
-        }
-        let mut staged = source.as_ref().map(|other| other.copy());
-        let (df, tf) = if let Some(other) = staged.as_mut() {
-            if index.is_some() || dtype.is_some() || window.is_some() || time_frame.is_some() {
-                // a derivation that re-labels, re-types, re-windows or re-frames the rows reads them
-                other.read()?;
-            }
-            match &columns {
-                // re-labelled / re-typed: a new series of the visible rows' data columns
-                None if index.is_some() || dtype.is_some() => {
-                    let view = other.read()?;
-                    (
-                        view.select(&view.data_names()).map_err(pyerr)?,
-                        other.tf.clone(),
-                    )
-                }
-                // a windowed source made an unbounded frame gives its visible rows (its hidden
-                // margin serving as their history); re-windowed, all the rows it holds
-                None if other.window.is_some() && window.is_none() => {
-                    let view = other.read()?;
-                    (view.contiguous(0, view.rows()), other.tf.clone())
-                }
-                None => (other.inner.clone(), other.tf.clone()),
-                Some(cols) => {
-                    let projected = other.project(cols)?;
-                    (projected.inner, projected.tf)
-                }
-            }
-        } else if let Ok(dict) = data.downcast::<PyDict>() {
+        let Ok(mut source) = data.extract::<PyRefMut<PyDataFrame>>() else {
+            let Ok(dict) = data.downcast::<PyDict>() else {
+                return Err(PyTypeError::new_err(
+                    "DataFrame(data): data must be a dict of columns or a volas DataFrame \
+                     (for a pandas DataFrame use DataFrame.from_pandas)",
+                ));
+            };
             let (names, vcols) = match &columns {
                 None => {
                     let mut names = Vec::new();
@@ -102,80 +64,53 @@ impl PyDataFrame {
                     (cols.clone(), vcols)
                 }
             };
-            (DataFrame::new(names, vcols, None).map_err(pyerr)?, None)
-        } else {
-            return Err(PyTypeError::new_err(
-                "DataFrame(data): data must be a dict of columns or a volas DataFrame \
-                 (for a pandas DataFrame use DataFrame.from_pandas)",
-            ));
+            // Fresh columns have no source to stage: the frame is built once, in
+            // the place it is returned in.
+            let df = DataFrame::new(names, vcols, None).map_err(pyerr)?;
+            return Self::assemble(df, None, index, dtype, time_frame, cumulators, bounds);
         };
-        // F45: an explicit `index=` attaches row labels at construction (pandas
-        // `DataFrame(data, index=...)`): a list / array of int64, str or datetime labels,
-        // keyed like set_index keys them (a re-sent row replaces the one before; any
-        // other repeated label raises). Aware labels (a frame's own `.index`) keep their
-        // zone.
-        let df = match index {
-            None => df,
-            Some(ix) => {
-                let col = pyany_to_column(ix)?;
-                let tz = crate::convert::labels_zone(ix)?.unwrap_or(Tz::Naive);
-                if df.width() == 0 && df.height() == 0 {
-                    // a frame of no columns is as tall as its index (pandas
-                    // `DataFrame({}, index=[...])`): the labels are its rows
-                    let index = volas_core::Index::from_column_tz(&col, tz).map_err(pyerr)?;
-                    DataFrame::new(Vec::new(), Vec::new(), Some(index)).map_err(pyerr)?
-                } else {
-                    df.with_labels(&col, tz, None).map_err(pyerr)?
-                }
-            }
-        };
-        // `dtype=` casts every column to a single dtype (pandas `DataFrame(data,
-        // dtype=...)`), e.g. dtype='float32'.
-        let df = match dtype {
-            None => df,
-            Some(dt_str) => {
-                let dt = parse_dtype(dt_str)?;
-                // a new series: its data columns cast (a cached one is not carried)
-                let mapping = df.data_names().into_iter().map(|n| (n, dt)).collect();
-                df.astype(&mapping).map_err(pyerr)?
-            }
-        };
-        // Re-labelled or re-typed rows of a time-frame frame are bars that the open
-        // period's fine bars no longer describe: the frame is the time-frame frame of its
-        // new rows, the last one the forming bar, checked as the `time_frame` argument
-        // checks its seed.
-        let tf = match tf {
-            Some(t) if index.is_some() || dtype.is_some() => Some(t.reseeded(&df)?),
-            tf => tf,
-        };
-        // A `time_frame` makes this a cumulating frame: the given rows are bars at that
-        // frame (not re-aggregated), each labelled with its period start; the last one is
-        // the forming bar — the first entry of the open period — so a later finer bar in
-        // its period folds into it. Requires a DatetimeIndex (build one with `set_index`).
-        let result = if let Some(tf_obj) = time_frame {
-            let frame = resolve_time_frame(tf_obj)?;
-            let spec = build_agg_spec_for(cumulators, Some(df.names()))?;
-            let tf = TfState::seeded(frame, spec, &df)?;
-            PyDataFrame {
-                inner: df,
-                tf: Some(tf),
-                window: None,
-            }
-            .bounded(bounds)
-        } else {
-            if cumulators.is_some() {
-                return Err(PyValueError::new_err("cumulators requires time_frame"));
-            }
-            PyDataFrame {
-                inner: df,
-                tf,
-                window: None,
-            }
-            .bounded(bounds)
-        }?;
-        if let (Some(source), Some(staged)) = (source.as_mut(), staged) {
-            source.inner = staged.inner;
+        if columns.is_none()
+            && index.is_none()
+            && dtype.is_none()
+            && window.is_none()
+            && time_frame.is_none()
+            && cumulators.is_none()
+        {
+            // `DataFrame(other)` takes exactly one snapshot, including
+            // window, staleness and time-frame continuation state.
+            return Ok(source.copy());
         }
+        // Projection may cache directives, but later index / dtype / time-frame /
+        // window validation can still fail. Stage the entire construction, and
+        // publish the source's cache writes only once the final frame exists.
+        let mut staged = source.copy();
+        if index.is_some() || dtype.is_some() || window.is_some() || time_frame.is_some() {
+            // a derivation that re-labels, re-types, re-windows or re-frames the rows reads them
+            staged.read()?;
+        }
+        let (df, tf) = match &columns {
+            // re-labelled / re-typed: a new series of the visible rows' data columns
+            None if index.is_some() || dtype.is_some() => {
+                let view = staged.read()?;
+                (
+                    view.select(&view.data_names()).map_err(pyerr)?,
+                    staged.tf.clone(),
+                )
+            }
+            // a windowed source made an unbounded frame gives its visible rows (its hidden
+            // margin serving as their history); re-windowed, all the rows it holds
+            None if staged.window.is_some() && window.is_none() => {
+                let view = staged.read()?;
+                (view.contiguous(0, view.rows()), staged.tf.clone())
+            }
+            None => (staged.inner.clone(), staged.tf.clone()),
+            Some(cols) => {
+                let projected = staged.project(cols)?;
+                (projected.inner, projected.tf)
+            }
+        };
+        let result = Self::assemble(df, tf, index, dtype, time_frame, cumulators, bounds)?;
+        source.inner = staged.inner;
         Ok(result)
     }
 
@@ -385,5 +320,73 @@ impl PyDataFrame {
             d.set_item(name, col.dtype().to_string())?;
         }
         Ok(d)
+    }
+}
+
+impl PyDataFrame {
+    /// The frame of `df` (with a source's time-frame state `tf`) after the
+    /// constructor's `index` / `dtype` / `time_frame` / window arguments.
+    fn assemble(
+        df: DataFrame,
+        tf: Option<TfState>,
+        index: Option<&Bound<'_, PyAny>>,
+        dtype: Option<&str>,
+        time_frame: Option<&Bound<'_, PyAny>>,
+        cumulators: Option<&Bound<'_, PyDict>>,
+        bounds: Option<crate::frame_bounded::Bounds>,
+    ) -> PyResult<Self> {
+        // F45: an explicit `index=` attaches row labels at construction (pandas
+        // `DataFrame(data, index=...)`): a list / array of int64, str or datetime labels,
+        // keyed like set_index keys them (a re-sent row replaces the one before; any
+        // other repeated label raises). Aware labels (a frame's own `.index`) keep their
+        // zone.
+        let df = match index {
+            None => df,
+            Some(ix) => {
+                let col = pyany_to_column(ix)?;
+                let tz = crate::convert::labels_zone(ix)?.unwrap_or(Tz::Naive);
+                if df.width() == 0 && df.height() == 0 {
+                    // a frame of no columns is as tall as its index (pandas
+                    // `DataFrame({}, index=[...])`): the labels are its rows
+                    let index = volas_core::Index::from_column_tz(&col, tz).map_err(pyerr)?;
+                    DataFrame::new(Vec::new(), Vec::new(), Some(index)).map_err(pyerr)?
+                } else {
+                    df.with_labels(&col, tz, None).map_err(pyerr)?
+                }
+            }
+        };
+        // `dtype=` casts every column to a single dtype (pandas `DataFrame(data,
+        // dtype=...)`), e.g. dtype='float32'.
+        let df = match dtype {
+            None => df,
+            Some(dt_str) => {
+                let dt = parse_dtype(dt_str)?;
+                // a new series: its data columns cast (a cached one is not carried)
+                let mapping = df.data_names().into_iter().map(|n| (n, dt)).collect();
+                df.astype(&mapping).map_err(pyerr)?
+            }
+        };
+        // Re-labelled or re-typed rows of a time-frame frame are bars that the open
+        // period's fine bars no longer describe: the frame is the time-frame frame of its
+        // new rows, the last one the forming bar, checked as the `time_frame` argument
+        // checks its seed.
+        let tf = match tf {
+            Some(t) if index.is_some() || dtype.is_some() => Some(t.reseeded(&df)?),
+            tf => tf,
+        };
+        // A `time_frame` makes this a cumulating frame: the given rows are bars at that
+        // frame (not re-aggregated), each labelled with its period start; the last one is
+        // the forming bar — the first entry of the open period — so a later finer bar in
+        // its period folds into it. Requires a DatetimeIndex (build one with `set_index`).
+        if let Some(tf_obj) = time_frame {
+            let frame = resolve_time_frame(tf_obj)?;
+            let spec = build_agg_spec_for(cumulators, Some(df.names()))?;
+            let tf = TfState::seeded(frame, spec, &df)?;
+            return PyDataFrame { inner: df, tf: Some(tf), window: None }.bounded(bounds);
+        }
+        if cumulators.is_some() {
+            return Err(PyValueError::new_err("cumulators requires time_frame"));
+        }
+        PyDataFrame { inner: df, tf, window: None }.bounded(bounds)
     }
 }

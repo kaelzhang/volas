@@ -5,7 +5,7 @@ impl<T: Element + Clone> Buffer<T> {
     // fact. Clone and keepalive retire it before an alias can escape. No mutable
     // access relies on it: make_mut still goes through safe Arc::make_mut.
     #[inline]
-    pub(super) fn has_owned_capacity(&self, additional: usize) -> bool {
+    pub(crate) fn has_owned_capacity(&self, additional: usize) -> bool {
         match &self.data {
             Data::Owned { values, unique } => {
                 unique.load(Ordering::Relaxed) && values.capacity() - values.len() >= additional

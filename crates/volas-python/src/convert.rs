@@ -138,10 +138,38 @@ struct ExportColumn<'py> {
     default_missing: Option<Bound<'py, PyAny>>,
 }
 
+impl<'py> ExportColumn<'py> {
+    /// The kept values in the resolved target.
+    fn cast(&mut self, resolved: &Bound<'py, PyAny>, kwargs: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyAny>> {
+        match self.converted.take() {
+            Some(converted) => Ok(converted),
+            None => self.values.call_method("astype", (resolved,), Some(kwargs)),
+        }
+    }
+}
+
+/// Refuse a missing cell the target cannot represent when no fill replaces it.
+fn admit_missing(col: &Column, target: ExportTarget, frame: bool, filled: bool, dtype: &str, missing: &dyn Fn() -> bool) -> PyResult<()> {
+    if filled {
+        return Ok(());
+    }
+    if target.has_no_na() && !(frame && matches!(col.view(), ColumnView::Datetime(_))) && missing() {
+        return Err(no_na_target_err(if frame { "a frame" } else { "a column" }, dtype));
+    }
+    if matches!(col.view(), ColumnView::Bool(..)) && !matches!(target, ExportTarget::Float | ExportTarget::Object) && missing() {
+        return Err(bool_na_err());
+    }
+    Ok(())
+}
+
 /// The explicit-dtype conversion owner for Frame, Series and exec. Resolve one
 /// common NumPy target (including units and flexible itemsize), cast each column
 /// from its own source, then fill and assemble directly into the final array.
 /// Never promote source columns to a bare numeric or object matrix first.
+/// A native `float64` / `datetime64[ns]` target is written by one typed pass per
+/// column ([`crate::export_target`]); every other target converts through NumPy
+/// under the same missing rule: `NaT` is `NaN` as a float, and a float that names
+/// no instant is `NaT`.
 pub(crate) fn columns_to_numpy_with<'py>(
     py: Python<'py>,
     cols: &[Column],
@@ -160,24 +188,30 @@ pub(crate) fn columns_to_numpy_with<'py>(
             "cannot convert a string column to {dtype}; use dtype='object' to keep strings"
         )));
     }
+    let native = crate::export_target::NativeTarget::of(requested.downcast()?)
+        .filter(|_| cols.iter().all(crate::export_target::reads));
+    if let Some(native) = native {
+        for col in cols {
+            admit_missing(col, target, frame, na_value.is_some(), dtype, &|| col.has_missing())?;
+        }
+        let output = crate::export_target::export(py, native, cols, height, frame)?;
+        if let Some(fill) = na_value {
+            for (j, col) in cols.iter().enumerate().filter(|(_, col)| col.has_missing()) {
+                let destination = if frame { output.get_item((PySlice::full(py), j))? } else { output.clone() };
+                destination.set_item(na_mask(py, col), fill)?;
+            }
+        }
+        return Ok(output);
+    }
     let mut prepared = Vec::with_capacity(cols.len());
     for col in cols {
         let missing = LazyCell::new(|| col.has_missing());
-        if na_value.is_none() && target.has_no_na()
-            && !(frame && matches!(col.view(), ColumnView::Datetime(_))) && *missing
-        {
-            return Err(no_na_target_err(if frame { "a frame" } else { "a column" }, dtype));
-        }
-        if na_value.is_none() && matches!(col.view(), ColumnView::Bool(..))
-            && !matches!(target, ExportTarget::Float | ExportTarget::Object) && *missing
-        {
-            return Err(bool_na_err());
-        }
+        admit_missing(col, target, frame, na_value.is_some(), dtype, &|| *missing)?;
         // Native floats and datetimes already carry their default NA in-band.
         // Mask only when a fill or a different missing representation needs it.
         let separate_missing = na_value.is_some()
             || (target != ExportTarget::Object && (matches!(col.view(), ColumnView::I64(..) | ColumnView::I32(..) | ColumnView::Bool(..) | ColumnView::Str(..))
-                || (frame && target == ExportTarget::Float && matches!(col.view(), ColumnView::Datetime(_)))));
+                || (target == ExportTarget::Float && matches!(col.view(), ColumnView::Datetime(_)))));
         let mask = (separate_missing && *missing).then(|| na_mask(py, col));
         // Object cells are Python objects: build only the slots that survive. A
         // masked slot receives the fill, so its cell is never created.
@@ -194,7 +228,19 @@ pub(crate) fn columns_to_numpy_with<'py>(
             kwargs.set_item("dtype", &requested)?;
             np.call_method("array", (cells,), Some(&kwargs))?
         } else {
-            column_values_native(py, col)?
+            let values = column_values_native(py, col)?;
+            // A float that names no instant reaches NumPy as NaN, which it casts
+            // to NaT: an infinity is never held at a range bound. The cells are
+            // read, not the missing fact: a conversion teaches the buffer nothing.
+            let unbounded = target == ExportTarget::Temporal && match col.view() {
+                ColumnView::F64(v) => v.known_has_nonfinite() != Some(false) && v.iter().any(|x| x.is_infinite()),
+                ColumnView::F32(v) => v.known_has_nonfinite() != Some(false) && v.iter().any(|x| x.is_infinite()),
+                _ => false,
+            };
+            if unbounded {
+                values.set_item(np.call_method1("isinf", (&values,))?, f64::NAN)?;
+            }
+            values
         };
         let default_missing = if na_value.is_none() && mask.is_some() {
             // Convert only the chosen missing representation, never valid values
@@ -261,25 +307,20 @@ pub(crate) fn columns_to_numpy_with<'py>(
     if !frame && prepared[0].missing.is_none() {
         // A complete 1-D result already is the output; avoid allocating and
         // copying it again merely to assemble a single column.
-        let column = prepared.remove(0);
-        let values = column.converted.unwrap_or(column.values);
-        return values.call_method("astype", (&resolved,), Some(&cast_kwargs));
+        return prepared.remove(0).cast(&resolved, &cast_kwargs);
     }
     let kwargs = PyDict::new(py);
     kwargs.set_item("dtype", &resolved)?;
     let shape = if frame { vec![height, cols.len()] } else { vec![height] };
     // NumPy expands subarray target dimensions itself; retain that descriptor.
     let output = np.call_method("empty", (PyTuple::new(py, shape)?,), Some(&kwargs))?;
-    for (j, column) in prepared.into_iter().enumerate() {
+    for (j, mut column) in prepared.into_iter().enumerate() {
         let destination = if frame {
             output.get_item((PySlice::new(py, 0, height as isize, 1), j))?
         } else {
             output.clone()
         };
-        let converted = match column.converted {
-            Some(converted) => converted,
-            None => column.values.call_method("astype", (&resolved,), Some(&cast_kwargs))?,
-        };
+        let converted = column.cast(&resolved, &cast_kwargs)?;
         if let Some(mask) = column.missing {
             destination.set_item(mask.call_method0("__invert__")?, converted)?;
             let fill = match na_value {
@@ -374,47 +415,6 @@ pub(crate) fn no_na_target_err(what: &str, dtype: &str) -> PyErr {
         "cannot convert {what} with missing values to NumPy dtype '{dtype}' (an NA has \
          no integer or boolean representation) — pass na_value=, or use a float dtype"
     ))
-}
-
-/// The family of a NumPy export `dtype`, decided by NumPy's own resolution of the
-/// spelling (`numpy.dtype(dtype).kind`) — so `'f8'`, `'d'`, `'<f8'` and `'float64'`
-/// all land in one family, never by matching the spelling.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExportTarget {
-    /// `kind` `f` / `c`: floating or complex.
-    Float,
-    /// `kind` `i` / `u`: signed / unsigned integer.
-    Integer,
-    /// `kind` `b`.
-    Bool,
-    /// `kind` `M` / `m`: datetime64 / timedelta64.
-    Temporal,
-    /// `kind` `O`.
-    Object,
-    /// `kind` `U` / `S` with zero itemsize: text sized from the exported cells.
-    UnsizedText,
-    /// Any other kind (fixed-width text, records, subarrays).
-    Other,
-}
-
-impl ExportTarget {
-    fn of(dt: &Bound<'_, PyAny>) -> PyResult<ExportTarget> {
-        let kind = dt.getattr("kind")?.extract::<String>()?;
-        Ok(match kind.as_str() {
-            "f" | "c" => ExportTarget::Float,
-            "i" | "u" => ExportTarget::Integer,
-            "b" => ExportTarget::Bool,
-            "M" | "m" => ExportTarget::Temporal,
-            "O" => ExportTarget::Object,
-            "U" | "S" if dt.getattr("itemsize")?.extract::<usize>()? == 0 => ExportTarget::UnsizedText,
-            _ => ExportTarget::Other,
-        })
-    }
-
-    /// Whether the target has no representation for a missing value.
-    pub(crate) fn has_no_na(self) -> bool {
-        matches!(self, ExportTarget::Integer | ExportTarget::Bool)
-    }
 }
 
 /// The i-th element of a column as a Python scalar.
