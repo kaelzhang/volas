@@ -288,10 +288,7 @@ impl PySeries {
 impl PySeries {
     /// Derive exactly the returned rows; rows after the cutoff have no index constraint.
     fn extreme_rows(&self, n: usize, ascending: bool) -> PyResult<PySeries> {
-        let col = self.inner.data();
-        col.require_numeric().map_err(pyerr)?;
-        let mut positions: Vec<usize> = col.argsort(ascending);
-        positions.truncate(n);
+        let positions = self.inner.data().top_positions(n, ascending).map_err(pyerr)?;
         self.reindexed(&positions)
     }
 }

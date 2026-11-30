@@ -342,12 +342,7 @@ impl PyDataFrame {
 
     /// The `n` extreme rows by `column` (ascending for nsmallest).
     fn extreme_rows(&self, df: &Fresh<'_>, n: usize, column: &str, ascending: bool) -> PyResult<PyDataFrame> {
-        let col = df.column(column).map_err(pyerr)?;
-        col.require_numeric().map_err(pyerr)?;
-        // the column's own typed, stable order (exact for int64, contract #26);
-        // missing cells sort last and are dropped
-        let mut order: Vec<usize> = col.argsort(ascending).into_iter().filter(|&i| col.is_valid(i)).collect();
-        order.truncate(n);
+        let order = df.column(column).map_err(pyerr)?.top_positions(n, ascending).map_err(pyerr)?;
         self.derive_rows(df, &RowSel::Positions(order))
     }
 

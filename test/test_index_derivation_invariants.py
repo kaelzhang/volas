@@ -74,6 +74,21 @@ def test_series_top_n_keeps_missing_last(method, values, n):
     pd.testing.assert_series_equal(pd.Series([None if value is volas.NA else value for value in result.to_list()], dtype="Float64"), expected.reset_index(drop=True))
 
 
+@pytest.mark.parametrize("method", ["nlargest", "nsmallest"])
+@pytest.mark.parametrize("values", [[3.0, float("nan"), 1.0], [None, 2, None, 1], [None, None], [float("nan"), float("nan")]])
+@pytest.mark.parametrize("n", [1, 3, 10])
+def test_frame_top_n_keeps_missing_rows_last_like_the_series(method, values, n):
+    import pandas as pd
+
+    df = volas.DataFrame({"value": values, "row": list(range(len(values)))})
+    result = getattr(df, method)(n, "value")
+    expected = getattr(pd.DataFrame({"value": pd.Series(values, dtype="Float64")}), method)(n, "value")
+    assert result.index.tolist() == expected.index.tolist()
+    assert result.index.tolist() == getattr(df["value"], method)(n).index.tolist()
+    assert result["row"].to_list() == expected.index.tolist()
+    assert result["value"].dtype == df["value"].dtype
+
+
 def test_readme_grouped_reductions_describe_rowgroups():
     from pathlib import Path
 
