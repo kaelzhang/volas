@@ -42,7 +42,7 @@ pub fn pvt(close: &[f64], volume: &[f64]) -> Vec<f64> {
 
 /// PVT's batch pass and its total as of the last row ([`crate::range::totals`]).
 fn pvt_totals(close: &[f64], volume: &[f64]) -> (Vec<f64>, Total) {
-    crate::range::totals(close.len(), 0.0, |i| (close[i] - close[i - 1]) / close[i - 1] * volume[i],
+    crate::range::totals(close.len(), 0.0, false, |i| (close[i] - close[i - 1]) / close[i - 1] * volume[i],
         |acc, i| acc.add_times(pvt_change(close[i], close[i - 1]), volume[i]))
 }
 
@@ -226,20 +226,25 @@ pub fn emv(high: &[f64], low: &[f64], volume: &[f64], n: usize, origin: usize) -
 
 /// Batch computation with terminal-state publication.
 pub fn emv_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], volume: &[f64], n: usize, origin: usize, states: &mut S) -> Vec<f64> {
-    emv_pass_with(high, low, volume, n, origin, false, states)
+    emv_pass_with(high, low, volume, n, origin, None, states)
 }
 
-/// Batch pass using the caller's remembered all-finite input fact.
+/// Batch pass using the caller’s numeric input fact.
 #[allow(clippy::too_many_arguments)]
-pub fn emv_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[f64], volume: &[f64], n: usize, origin: usize, complete: bool, states: &mut S) -> Vec<f64> {
-    let emv1 = if complete { emv_terms::<true>(high, low, volume) } else { emv_terms::<false>(high, low, volume) };
+pub fn emv_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[f64], volume: &[f64], n: usize, origin: usize, fact: Option<volas_core::missing::InputFact>, states: &mut S) -> Vec<f64> {
+    use volas_core::missing::InputFact;
+    let emv1 = match fact {
+        Some(InputFact::Bounded) => emv_terms::<true, true>(high, low, volume),
+        Some(InputFact::Finite) => emv_terms::<true, false>(high, low, volume),
+        _ => emv_terms::<false, false>(high, low, volume),
+    };
     kernels::sma_internal_pass(&emv1, n, origin, states)
 }
 
 // Keep the numerical pass separate from the SMA and state-publication frame so
 // their live arguments do not prevent vectorisation. This is one call per column.
 #[inline(never)]
-fn emv_terms<const COMPLETE: bool>(high: &[f64], low: &[f64], volume: &[f64]) -> Vec<f64> {
+fn emv_terms<const COMPLETE: bool, const BOUNDED: bool>(high: &[f64], low: &[f64], volume: &[f64]) -> Vec<f64> {
     let len = high.len();
     if len < 2 { return vec![f64::NAN; len]; }
     // Admit the slice lengths once. The original pass reads both through len;
@@ -248,9 +253,9 @@ fn emv_terms<const COMPLETE: bool>(high: &[f64], low: &[f64], volume: &[f64]) ->
     let volume = &volume[..len];
     let mut out = crate::buf::OutBuf::warmup(len, 1);
     let mut finiteness = missing::Finiteness::default();
-    let mut previous_midpoint = emv_midpoint(high[0], low[0]);
+    let mut previous_midpoint = crate::range::midpoint_with::<BOUNDED>(high[0], low[0]);
     for i in 1..len {
-        let midpoint = emv_midpoint(high[i], low[i]);
+        let midpoint = crate::range::midpoint_with::<BOUNDED>(high[i], low[i]);
         let (value, witness) = emv_value_parts(midpoint - previous_midpoint, high[i], low[i], volume[i]);
         if !COMPLETE { finiteness.record(witness); }
         out.set(i, value);
@@ -753,12 +758,7 @@ fn emv_bar([high, low, prior_high, prior_low, volume]: [f64; 5]) -> f64 {
 
 #[inline(always)]
 fn emv_parts([high, low, prior_high, prior_low, volume]: [f64; 5]) -> (f64, f64) {
-    emv_value_parts(emv_midpoint(high, low) - emv_midpoint(prior_high, prior_low), high, low, volume)
-}
-
-#[inline(always)]
-fn emv_midpoint(high: f64, low: f64) -> f64 {
-    (high + low) / 2.0
+    emv_value_parts(crate::range::midpoint(high, low) - crate::range::midpoint(prior_high, prior_low), high, low, volume)
 }
 
 #[inline(always)]

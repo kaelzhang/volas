@@ -832,6 +832,11 @@ The window API is pandas-aligned and differential-tested method by method
 An integer is an exact value, so volas never changes one silently: where pandas /
 NumPy would wrap, round or saturate, volas computes exactly or raises.
 
+### Indicator price midpoints
+
+Price midpoint directives keep representable midpoints when a direct floating-point
+sum overflows. See the [indicator input reference](docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way).
+
 ### Integer overflow raises
 
 pandas and NumPy wrap int64 arithmetic modulo 2⁶⁴ (`max + 1 == min`,

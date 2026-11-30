@@ -312,7 +312,7 @@ impl<T: Element> Buffer<T> {
     #[inline]
     pub fn put(&mut self, i: usize, value: T) {
         self.set_nan_state(UNKNOWN);
-        self.missing.set(UNKNOWN);
+        self.input.set(UNKNOWN);
         if i >= self.len {
             out_of_bounds(i, self.len);
         }
@@ -340,7 +340,7 @@ impl<T: Element> Buffer<T> {
     #[inline]
     pub fn tail_mut(&mut self, from: usize) -> &mut [T] {
         self.set_nan_state(UNKNOWN);
-        self.missing.set(UNKNOWN);
+        self.input.set(UNKNOWN);
         self.writable(from)
     }
 
@@ -360,7 +360,7 @@ impl<T: Element> Buffer<T> {
     #[inline]
     pub fn extend_from_slice(&mut self, other: &[T]) {
         self.set_nan_state(UNKNOWN);
-        self.missing.set(UNKNOWN);
+        self.input.set(UNKNOWN);
         self.push_slice(other);
     }
 
@@ -368,7 +368,7 @@ impl<T: Element> Buffer<T> {
     #[inline]
     pub fn extend_repeated(&mut self, value: T, len: usize) {
         self.set_nan_state(UNKNOWN);
-        self.missing.set(UNKNOWN);
+        self.input.set(UNKNOWN);
         self.push_repeated(value, len);
     }
 
@@ -384,7 +384,7 @@ impl<T: Element> Buffer<T> {
     /// so each of them is a plain write. The NaN fact is forgotten.
     pub(crate) fn appender(&mut self) -> Appender<'_, T> {
         self.set_nan_state(UNKNOWN);
-        self.missing.set(UNKNOWN);
+        self.input.set(UNKNOWN);
         let end = self.hold_tail();
         Appender { buffer: self, end }
     }
@@ -416,6 +416,6 @@ impl<T: Element> Buffer<T> {
         }
         self.len = len;
         if self.nan_state() == SOME_NAN { self.set_nan_state(UNKNOWN); }
-        if self.missing.get() == SOME_NAN { self.missing.set(UNKNOWN); }
+        if self.input.get() == InputFact::NonFinite as u8 { self.input.set(UNKNOWN); }
     }
 }

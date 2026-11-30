@@ -6,18 +6,83 @@ pub fn is_missing(x: f64) -> bool {
     !x.is_finite()
 }
 
-/// Whether any input is missing. Scan 32 rows, then eight rows, then the scalar tail.
-/// Shared by window guards and recursive input completeness checks.
+/// Inclusive magnitude limit of an admitted column.
+pub const INPUT_MAGNITUDE_LIMIT: f64 = f64::from_bits((1023 + 400) << 52);
+
+/// What is known about the f64 values read from a numeric column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum InputFact {
+    /// All values are finite and within [`INPUT_MAGNITUDE_LIMIT`].
+    Bounded = 1,
+    /// All values are finite, without an upper magnitude guarantee.
+    Finite,
+    /// At least one value is non-finite.
+    NonFinite,
+}
+
+impl InputFact {
+    #[inline]
+    pub(crate) fn from_state(state: u8) -> Option<Self> {
+        match state {
+            1 => Some(Self::Bounded),
+            2 => Some(Self::Finite),
+            3 => Some(Self::NonFinite),
+            _ => None,
+        }
+    }
+
+    /// The guarantees that hold for every subrange of these values.
+    #[inline]
+    pub fn subrange(self) -> Option<Self> {
+        (self != Self::NonFinite).then_some(self)
+    }
+
+    #[inline]
+    pub(crate) fn of(value: f64) -> Self {
+        if value.abs() <= INPUT_MAGNITUDE_LIMIT { Self::Bounded }
+        else if value.is_finite() { Self::Finite }
+        else { Self::NonFinite }
+    }
+}
+
+/// Whether any input is missing. Shared by window guards and completeness checks.
+#[inline]
+pub fn any_missing(x: &[f64]) -> bool {
+    first_outside_f64(x, f64::INFINITY).is_some()
+}
+
+/// Establish the bounded and finite facts together. When a block fails the stricter
+/// comparison, the earlier blocks are already proven finite. Only that block and
+/// the remaining rows need the non-finite comparison.
+#[inline]
+pub fn input_fact(x: &[f64]) -> InputFact {
+    match first_outside_f64(x, INPUT_MAGNITUDE_LIMIT.next_up()) {
+        Some(first) => outside_fact(x, first),
+        None => InputFact::Bounded,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn outside_fact(x: &[f64], first: &f64) -> InputFact {
+    // SAFETY: the scan returns a reference to a value in x.
+    let start = unsafe { std::ptr::from_ref(first).offset_from_unsigned(x.as_ptr()) };
+    if any_missing(&x[start..]) { InputFact::NonFinite } else { InputFact::Finite }
+}
+
+/// The first value of the earliest block containing a value that fails
+/// `abs(value) < limit`. Compare 32 rows, then eight, then the scalar tail.
 #[inline(never)]
 #[allow(clippy::needless_return)] // mutually exclusive architecture implementations
-pub fn any_missing(x: &[f64]) -> bool {
+fn first_outside_f64(x: &[f64], limit: f64) -> Option<&f64> {
     let mut chunks = x.chunks_exact(32);
     #[cfg(target_arch = "aarch64")]
     // SAFETY: NEON is mandatory on aarch64. Each unaligned two-lane load is
     // inside its initialized 32-row chunk or eight-row remainder chunk.
     unsafe {
         use std::arch::aarch64::*;
-        let inf = vdupq_n_f64(f64::INFINITY);
+        let inf = vdupq_n_f64(limit);
         for c in &mut chunks {
             let p = c.as_ptr();
             let m0 = vcaltq_f64(vld1q_f64(p), inf);
@@ -47,7 +112,7 @@ pub fn any_missing(x: &[f64]) -> bool {
                 ),
             );
             if vminvq_u32(vreinterpretq_u32_u64(finite)) == 0 {
-                return true;
+                return c.first();
             }
         }
         let mut remainder = chunks.remainder().chunks_exact(8);
@@ -59,17 +124,17 @@ pub fn any_missing(x: &[f64]) -> bool {
             let m3 = vcaltq_f64(vld1q_f64(p.add(6)), inf);
             let finite = vandq_u64(vandq_u64(m0, m1), vandq_u64(m2, m3));
             if vminvq_u32(vreinterpretq_u32_u64(finite)) == 0 {
-                return true;
+                return c.first();
             }
         }
-        return remainder.remainder().iter().any(|&v| is_missing(v));
+        return outside_tail(remainder.remainder(), limit);
     }
     #[cfg(target_arch = "x86_64")]
     // SAFETY: SSE2 is mandatory on x86_64. Each unaligned two-lane load is
     // inside its initialized 32-row chunk or eight-row remainder chunk.
     unsafe {
         use std::arch::x86_64::*;
-        let inf = _mm_set1_pd(f64::INFINITY);
+        let inf = _mm_set1_pd(limit);
         let sign = _mm_set1_pd(-0.0);
         for c in &mut chunks {
             let p = c.as_ptr();
@@ -100,7 +165,7 @@ pub fn any_missing(x: &[f64]) -> bool {
                 ),
             );
             if _mm_movemask_pd(finite) != 3 {
-                return true;
+                return c.first();
             }
         }
         let mut remainder = chunks.remainder().chunks_exact(8);
@@ -112,22 +177,27 @@ pub fn any_missing(x: &[f64]) -> bool {
             let m3 = _mm_cmplt_pd(_mm_andnot_pd(sign, _mm_loadu_pd(p.add(6))), inf);
             let finite = _mm_and_pd(_mm_and_pd(m0, m1), _mm_and_pd(m2, m3));
             if _mm_movemask_pd(finite) != 3 {
-                return true;
+                return c.first();
             }
         }
-        return remainder.remainder().iter().any(|&v| is_missing(v));
+        return outside_tail(remainder.remainder(), limit);
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         for c in &mut chunks {
-            if c.iter().fold(false, |acc, &v| acc | is_missing(v)) {
-                return true;
+            if c.iter().fold(false, |acc, &v| acc | (v.abs() >= limit || v.is_nan())) {
+                return c.first();
             }
         }
-        chunks.remainder().iter().any(|&v| is_missing(v))
+        outside_tail(chunks.remainder(), limit)
     }
 }
 
+
+#[inline]
+fn outside_tail(tail: &[f64], limit: f64) -> Option<&f64> {
+    tail.iter().find(|&&value| value.abs() >= limit || value.is_nan())
+}
 
 /// Native f32 version of the shared non-finite input scan.
 #[inline(never)]

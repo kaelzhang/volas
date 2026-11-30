@@ -410,21 +410,13 @@ pub fn cmo_resume_one(
 
 /// Donchian middle channel (`(hhv + llv) / 2`).
 pub fn donchian(high: &[f64], low: &[f64], period: usize) -> Vec<f64> {
-    let hhv = kernels::rolling_max(high, period);
-    let llv = kernels::rolling_min(low, period);
-    let mut out = hhv;
-    for (h, l) in out.iter_mut().zip(llv) { *h = (*h + l) / 2.0; }
-    out
+    midprice(high, low, period)
 }
 
 /// Midpoint over `period` of a single series: `(max + min) / 2` (TA-Lib MIDPOINT).
 /// Lookback `period-1`.
 pub fn midpoint(data: &[f64], period: usize) -> Vec<f64> {
-    let hh = kernels::rolling_max(data, period);
-    let ll = kernels::rolling_min(data, period);
-    let mut out = hh;
-    for (h, l) in out.iter_mut().zip(ll) { *h = (*h + l) / 2.0; }
-    out
+    midprice(data, data, period)
 }
 
 /// Midpoint price over `period`: `(max(high) + min(low)) / 2` (TA-Lib MIDPRICE).
@@ -433,7 +425,7 @@ pub fn midprice(high: &[f64], low: &[f64], period: usize) -> Vec<f64> {
     let hh = kernels::rolling_max(high, period);
     let ll = kernels::rolling_min(low, period);
     let mut out = hh;
-    for (h, l) in out.iter_mut().zip(ll) { *h = (*h + l) / 2.0; }
+    for (h, l) in out.iter_mut().zip(ll) { *h = crate::range::midpoint(*h, l); }
     out
 }
 

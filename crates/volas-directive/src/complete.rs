@@ -14,9 +14,10 @@
 use std::borrow::Cow;
 
 use volas_compute::missing::{CompleteRows, Input};
+use volas_core::missing::InputFact;
 use volas_core::{Column, DataFrame, Result};
 
-use crate::operands::Operands;
+use crate::operands::{Operands, Read};
 use crate::spec::CommandSpec;
 use crate::types::{ArgValue, BoundNode};
 
@@ -41,15 +42,14 @@ impl BoundCommand<'_> {
 struct Recorded<'v> {
     slot: usize,
     values: Cow<'v, [f64]>,
-    /// Whether the values hold a NaN, if known.
-    has_missing: Option<bool>,
+    fact: Option<InputFact>,
 }
 
 impl Recorded<'_> {
     /// The rows `[..end)`, with the NaN fact (which a complete whole implies for them).
     fn input(&self, end: usize) -> Input<'_> {
         let v = &self.values[..end.min(self.values.len())];
-        self.has_missing.map_or_else(|| Input::new(v), |k| Input::known(v, k))
+        self.fact.map_or_else(|| Input::new(v), |fact| Input::known(v, fact == InputFact::NonFinite))
     }
 }
 
@@ -60,7 +60,7 @@ fn recorded<'o>(ops: &'o Operands, remember: bool) -> Vec<Recorded<'o>> {
         .map(|(slot, read)| Recorded {
             slot,
             values: Cow::Borrowed(read.view()),
-            has_missing: if remember { Some(read.has_nonfinite()) } else { read.known_has_nonfinite() },
+            fact: if remember { Some(read.input_fact()) } else { read.known_input_fact() },
         })
         .collect()
 }
@@ -78,9 +78,9 @@ fn over<'v>(
     gather: impl Fn(&'v [f64]) -> Cow<'v, [f64]>,
 ) -> Operands<'v> {
     let slots = recorded.iter().map(|r| r.slot + 1).max().unwrap_or(0);
-    let mut views: Vec<Option<Cow<[f64]>>> = vec![None; slots];
+    let mut views = (0..slots).map(|_| None).collect::<Vec<_>>();
     for r in recorded {
-        views[r.slot] = Some(gather(&r.values));
+        views[r.slot] = Some(Read::prepared(gather(&r.values), Some(r.fact.and_then(InputFact::subrange).unwrap_or(InputFact::Finite))));
     }
     Operands::over(df, series, ops.start(), views)
 }

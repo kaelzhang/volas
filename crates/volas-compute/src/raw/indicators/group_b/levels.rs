@@ -15,14 +15,19 @@ pub enum CdpLine {
 /// `NH = 2·CDP − L`, `NL = 2·CDP − H`, `AL = CDP − (H − L)` — five intraday levels.
 /// Source: 百度百科 / 维基 — 逆势操作 (CDP).
 pub fn cdp(high: &[f64], low: &[f64], close: &[f64], line: CdpLine) -> Vec<f64> {
-    let base = |h, l, c| (h + l + 2.0 * c) / 4.0;
+    cdp_with(high, low, close, line, false)
+}
+
+/// Prior-bar levels with prices known bounded when `bounded` is true.
+pub fn cdp_with(high: &[f64], low: &[f64], close: &[f64], line: CdpLine, bounded: bool) -> Vec<f64> {
+    let base = |h, l, c| super::super::transform::wclprice_of([h, l, c]);
     // Choose the fixed line once, so each numerical loop has one formula.
     match line {
-        CdpLine::Cdp => prior_levels(high, low, close, base, |cdp, _, _| cdp),
-        CdpLine::Ah => prior_levels(high, low, close, base, |cdp, h, l| cdp + (h - l)),
-        CdpLine::Nh => prior_levels(high, low, close, base, |cdp, _, l| 2.0 * cdp - l),
-        CdpLine::Nl => prior_levels(high, low, close, base, |cdp, h, _| 2.0 * cdp - h),
-        CdpLine::Al => prior_levels(high, low, close, base, |cdp, h, l| cdp - (h - l)),
+        CdpLine::Cdp => prior_levels(high, low, close, bounded, base, |cdp, _, _| cdp),
+        CdpLine::Ah => prior_levels(high, low, close, bounded, base, |cdp, h, l| cdp + (h - l)),
+        CdpLine::Nh => prior_levels(high, low, close, bounded, base, |cdp, _, l| 2.0 * cdp - l),
+        CdpLine::Nl => prior_levels(high, low, close, bounded, base, |cdp, h, _| 2.0 * cdp - h),
+        CdpLine::Al => prior_levels(high, low, close, bounded, base, |cdp, h, l| cdp - (h - l)),
     }
 }
 
@@ -42,15 +47,20 @@ pub enum PivotLine {
 /// `S1 = 2·PP − H`, `R2 = PP + (H − L)`, `S2 = PP − (H − L)`, `R3 = H + 2·(PP − L)`,
 /// `S3 = L − 2·(H − PP)`. Source: Investopedia / floor-trader standard — Pivot Points.
 pub fn pivot_points(high: &[f64], low: &[f64], close: &[f64], line: PivotLine) -> Vec<f64> {
-    let base = |h, l, c| (h + l + c) / 3.0;
+    pivot_points_with(high, low, close, line, false)
+}
+
+/// Prior-bar levels with prices known bounded when `bounded` is true.
+pub fn pivot_points_with(high: &[f64], low: &[f64], close: &[f64], line: PivotLine, bounded: bool) -> Vec<f64> {
+    let base = |h, l, c| super::super::transform::typprice_of([h, l, c]);
     match line {
-        PivotLine::Pp => prior_levels(high, low, close, base, |pp, _, _| pp),
-        PivotLine::R1 => prior_levels(high, low, close, base, |pp, _, l| 2.0 * pp - l),
-        PivotLine::S1 => prior_levels(high, low, close, base, |pp, h, _| 2.0 * pp - h),
-        PivotLine::R2 => prior_levels(high, low, close, base, |pp, h, l| pp + (h - l)),
-        PivotLine::S2 => prior_levels(high, low, close, base, |pp, h, l| pp - (h - l)),
-        PivotLine::R3 => prior_levels(high, low, close, base, |pp, h, l| h + 2.0 * (pp - l)),
-        PivotLine::S3 => prior_levels(high, low, close, base, |pp, h, l| l - 2.0 * (h - pp)),
+        PivotLine::Pp => prior_levels(high, low, close, bounded, base, |pp, _, _| pp),
+        PivotLine::R1 => prior_levels(high, low, close, bounded, base, |pp, _, l| 2.0 * pp - l),
+        PivotLine::S1 => prior_levels(high, low, close, bounded, base, |pp, h, _| 2.0 * pp - h),
+        PivotLine::R2 => prior_levels(high, low, close, bounded, base, |pp, h, l| pp + (h - l)),
+        PivotLine::S2 => prior_levels(high, low, close, bounded, base, |pp, h, l| pp - (h - l)),
+        PivotLine::R3 => prior_levels(high, low, close, bounded, base, |pp, h, l| h + 2.0 * (pp - l)),
+        PivotLine::S3 => prior_levels(high, low, close, bounded, base, |pp, h, l| l - 2.0 * (h - pp)),
     }
 }
 
@@ -63,6 +73,7 @@ fn prior_levels(
     high: &[f64],
     low: &[f64],
     close: &[f64],
+    bounded: bool,
     base: impl Fn(f64, f64, f64) -> f64,
     value: impl Fn(f64, f64, f64) -> f64,
 ) -> Vec<f64> {
@@ -71,5 +82,23 @@ fn prior_levels(
     let (low, close) = (&low[..n], &close[..n]);
     let level = |[h, l, c]: [f64; 3]| value(base(h, l, c), h, l);
     let reads = |i: usize| [high[i - 1], low[i - 1], close[i - 1]];
-    crate::range::compose(n, 1, |i| level(reads(i)), |i| missing::term(&reads(i), crate::range::widened(reads(i), 1, level)))
+    if bounded {
+        crate::range::compose_rows(n, 1, |i| level(reads(i)))
+    } else {
+        prior_levels_checked(n, reads, level)
+    }
+}
+
+/// Preserve the prior-price witnesses and arithmetic recovery outside the bounded pass.
+#[cold]
+#[inline(never)]
+fn prior_levels_checked(
+    len: usize,
+    reads: impl Fn(usize) -> [f64; 3],
+    level: impl Fn([f64; 3]) -> f64,
+) -> Vec<f64> {
+    crate::range::compose(len, 1, false, |i| level(reads(i)), |i| {
+        let prices = reads(i);
+        missing::term(&prices, crate::range::widened(prices, 1, &level))
+    })
 }

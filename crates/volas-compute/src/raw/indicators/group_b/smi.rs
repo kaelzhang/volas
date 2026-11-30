@@ -24,7 +24,7 @@ fn step(high: &[f64], low: &[f64], close: &[f64], k: usize, d: usize, signal: Op
     let (rdiff, diff) = if row + 1 < k { (f64::NAN, f64::NAN) } else {
         let hh = high[row + 1 - k..=row].iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let ll = low[row + 1 - k..=row].iter().copied().fold(f64::INFINITY, f64::min);
-        (close[row] - (hh + ll) / 2.0, hh - ll)
+        (close[row] - crate::range::midpoint(hh, ll), hh - ll)
     };
     let mut values = [rdiff, diff];
     for (i, value) in values.iter_mut().enumerate() {
@@ -59,7 +59,7 @@ pub fn stoch_momentum_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64],
     }
     let hh = crate::raw::indicators::hhv(high, k);
     let ll = crate::raw::indicators::llv(low, k);
-    let rdiff: Vec<_> = (0..n).map(|i| close[i] - (hh[i] + ll[i]) / 2.0).collect();
+    let rdiff: Vec<_> = (0..n).map(|i| close[i] - crate::range::midpoint(hh[i], ll[i])).collect();
     let diff: Vec<_> = (0..n).map(|i| hh[i] - ll[i]).collect();
     let ema = MaStage::ema(d);
     let (mut a, mut b, mut c, mut e) = (states.child(), states.child(), states.child(), states.child());

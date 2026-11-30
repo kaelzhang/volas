@@ -168,7 +168,7 @@ impl DataFrame {
                     let range = i * rows..(i + 1) * rows;
                     let buffer = crate::buffer::Buffer::from_shared_known_range(
                         Arc::clone(&owner), range, col.known_has_nan() == Some(false),
-                        col.known_has_nonfinite() == Some(false),
+                        col.known_input_fact(),
                     ).expect("copied slab range");
                     Column { data: ColumnData::F64(buffer) }
                 }).collect()

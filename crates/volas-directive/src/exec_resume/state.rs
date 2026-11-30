@@ -10,7 +10,7 @@
 
 use std::borrow::Cow;
 use volas_core::DataFrame;
-use crate::{complete::BoundCommand, operands::Operands};
+use crate::{complete::BoundCommand, operands::{Operands, Read}};
 
 /// Framed continuation snapshots share immutable word chunks. The byte layout
 /// is exactly this module's ordinary node/chain wire format; core stores only slices.
@@ -269,11 +269,11 @@ impl<'a> FrameEncoder<'a> {
 fn gathered<'a>(df: &'a DataFrame, cmd: &'a BoundCommand, ops: &Operands, prev: &Node, from: usize) -> Option<(Operands<'a>, Vec<usize>)> {
     let recursive = cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
     let rows: Vec<usize> = (from..ops.len()).filter(|&i| !recursive || ops.reads().all(|(_, r)| !volas_compute::missing::is_missing(r.view()[i]))).collect();
-    let mut views = vec![None; 8];
+    let mut views = (0..8).map(|_| None).collect::<Vec<_>>();
     for (slot, r) in ops.reads() {
         let mut values = prev.tail(slot)?.to_vec();
         values.extend(rows.iter().map(|&i| r.view()[i]));
-        views[slot] = Some(Cow::Owned(values));
+        views[slot] = Some(Read::prepared(Cow::Owned(values), None));
     }
     Some((Operands::over(df, cmd.series, ops.start(), views).with_origin(if prev.kernel.is_empty() { prev.origin } else { df.origin() + ops.start() + from - prev.count }), rows))
 }

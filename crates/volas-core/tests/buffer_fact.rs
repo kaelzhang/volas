@@ -31,3 +31,57 @@ fn untouched_nan_fact_survives_copy_on_write_for_float32() {
     assert!(!copy.has_nan());
     assert!(original.has_nan());
 }
+
+#[test]
+fn bounded_input_fact_follows_tracked_appends_and_copy_on_write() {
+    use volas_core::missing::{InputFact::*, INPUT_MAGNITUDE_LIMIT as LIMIT};
+
+    let mut values = Buffer::from_vec(vec![0.0, -0.0, LIMIT, -LIMIT]);
+    assert_eq!(values.known_input_fact(), None);
+    assert!(!values.has_nonfinite());
+    assert_eq!(values.known_input_fact(), Some(Bounded));
+    let snapshot = values.clone();
+    values.append(&[3.0]);
+    assert_eq!(values.known_input_fact(), Some(Bounded));
+    values.append(&[LIMIT.next_up()]);
+    assert_eq!(values.known_input_fact(), Some(Finite));
+    values.append_repeated(f64::NEG_INFINITY, 0);
+    assert_eq!(values.known_input_fact(), Some(Finite));
+    values.append_repeated(f64::NEG_INFINITY, 1);
+    assert_eq!(values.known_input_fact(), Some(NonFinite));
+    assert_eq!(values.slice(0, 4).known_input_fact(), None);
+    values.set(6, 4.0);
+    assert_eq!(values.known_input_fact(), None);
+    assert_eq!(values.input_fact(), Finite);
+    assert_eq!(snapshot.known_input_fact(), Some(Bounded));
+    assert_eq!(snapshot.slice(1, 3).known_input_fact(), Some(Bounded));
+
+    let mut copy = snapshot.clone();
+    copy.scatter(&[0, 0, 1], |k| [f64::INFINITY, 1.0, 2.0][k]);
+    assert_eq!(copy.known_input_fact(), Some(Bounded));
+    copy.set(0, -LIMIT.next_up());
+    assert_eq!(copy.known_input_fact(), Some(Finite));
+    copy.tail_mut(0)[0] = 7.0;
+    assert_eq!(copy.known_input_fact(), None);
+    assert_eq!(copy.input_fact(), Bounded);
+    assert_eq!(snapshot[0].to_bits(), 0.0f64.to_bits());
+}
+
+#[test]
+fn magnitude_scan_keeps_looking_for_nonfinite_values_after_a_wide_value() {
+    use volas_core::missing::{input_fact, InputFact::*, INPUT_MAGNITUDE_LIMIT as LIMIT};
+
+    for len in 1..=70 {
+        let mut values = vec![LIMIT; len];
+        assert_eq!(input_fact(&values), Bounded);
+        for i in 0..len {
+            values[i] = -LIMIT.next_up();
+            assert_eq!(input_fact(&values), Finite, "len {len}, lane {i}");
+            values[len - 1] = f64::NAN;
+            assert_eq!(input_fact(&values), NonFinite, "len {len}, lane {i}");
+            values[i] = LIMIT;
+            values[len - 1] = LIMIT;
+        }
+    }
+    assert_eq!(Buffer::from_vec(vec![f32::MAX; 70]).input_fact(), Bounded);
+}

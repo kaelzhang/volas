@@ -16,8 +16,13 @@ macro_rules! price_ieee {
 
 /// Average price: `(open + high + low + close) / 4`.
 pub fn avgprice(open: &[f64], high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
+    avgprice_with(open, high, low, close, false)
+}
+
+/// Batch price with its inputs known bounded when `bounded` is true.
+pub fn avgprice_with(open: &[f64], high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> Vec<f64> {
     let reads = |i: usize| [open[i], high[i], low[i], close[i]];
-    crate::range::compose(close.len(), 0, |i| avgprice_of(reads(i)), |i| missing::term(&reads(i), crate::range::widened(reads(i), 1, avgprice_of)))
+    crate::range::compose(close.len(), 0, bounded, |i| avgprice_of(reads(i)), |i| missing::term(&reads(i), crate::range::widened(reads(i), 1, avgprice_of)))
 }
 
 /// Average price of one bar, missing when an input is missing.
@@ -34,8 +39,13 @@ fn avgprice_of([open, high, low, close]: [f64; 4]) -> f64 {
 
 /// Median price: `(high + low) / 2`.
 pub fn medprice(high: &[f64], low: &[f64]) -> Vec<f64> {
+    medprice_with(high, low, false)
+}
+
+/// Batch price with its inputs known bounded when `bounded` is true.
+pub fn medprice_with(high: &[f64], low: &[f64], bounded: bool) -> Vec<f64> {
     let reads = |i: usize| [high[i], low[i]];
-    crate::range::compose(low.len(), 0, |i| medprice_of(reads(i)), |i| missing::term(&reads(i), crate::range::widened(reads(i), 1, medprice_of)))
+    crate::range::compose(low.len(), 0, bounded, |i| medprice_of(reads(i)), |i| missing::term(&reads(i), crate::range::widened(reads(i), 1, medprice_of)))
 }
 
 /// Median price of one bar, missing when an input is missing.
@@ -52,8 +62,13 @@ fn medprice_of([high, low]: [f64; 2]) -> f64 {
 
 /// Typical price: `(high + low + close) / 3`.
 pub fn typprice(high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
+    typprice_with(high, low, close, false)
+}
+
+/// Batch price with its inputs known bounded when `bounded` is true.
+pub fn typprice_with(high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> Vec<f64> {
     let reads = |i: usize| [high[i], low[i], close[i]];
-    crate::range::compose(close.len(), 0, |i| typprice_of(reads(i)), |i| missing::term(&reads(i), crate::range::widened(reads(i), 1, typprice_of)))
+    crate::range::compose(close.len(), 0, bounded, |i| typprice_of(reads(i)), |i| missing::term(&reads(i), crate::range::widened(reads(i), 1, typprice_of)))
 }
 
 /// Typical price of one bar, missing when an input is missing.
@@ -64,14 +79,19 @@ pub fn typprice_value(high: f64, low: f64, close: f64) -> f64 {
 }
 
 #[inline(always)]
-fn typprice_of([high, low, close]: [f64; 3]) -> f64 {
+pub(super) fn typprice_of([high, low, close]: [f64; 3]) -> f64 {
     price_ieee!(typprice, high, low, close)
 }
 
 /// Weighted close price: `(high + low + 2*close) / 4`.
 pub fn wclprice(high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
+    wclprice_with(high, low, close, false)
+}
+
+/// Batch price with its inputs known bounded when `bounded` is true.
+pub fn wclprice_with(high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> Vec<f64> {
     let reads = |i: usize| [high[i], low[i], close[i]];
-    crate::range::compose(close.len(), 0, |i| wclprice_of(reads(i)), |i| missing::term(&reads(i), crate::range::widened(reads(i), 1, wclprice_of)))
+    crate::range::compose(close.len(), 0, bounded, |i| wclprice_of(reads(i)), |i| missing::term(&reads(i), crate::range::widened(reads(i), 1, wclprice_of)))
 }
 
 /// Weighted close of one bar, missing when an input is missing.
@@ -82,6 +102,6 @@ pub fn wclprice_value(high: f64, low: f64, close: f64) -> f64 {
 }
 
 #[inline(always)]
-fn wclprice_of([high, low, close]: [f64; 3]) -> f64 {
+pub(super) fn wclprice_of([high, low, close]: [f64; 3]) -> f64 {
     price_ieee!(wclprice, high, low, close)
 }

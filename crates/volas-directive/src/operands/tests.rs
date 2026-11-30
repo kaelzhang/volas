@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use volas_core::{Column, DataFrame, VolasError};
 
-use super::Operands;
+use super::{Operands, Read};
 use crate::parse;
 
 fn frame() -> DataFrame {
@@ -12,7 +12,7 @@ fn frame() -> DataFrame {
 #[test]
 fn a_read_records_a_finite_fact_only_for_its_pass() {
     let df = frame();
-    let ops = Operands::over(&df, &[], 0, vec![Some(Cow::Owned(vec![1.0, 2.0, 3.0]))]);
+    let ops = Operands::over(&df, &[], 0, vec![Some(Read::prepared(Cow::Owned(vec![1.0, 2.0, 3.0]), None))]);
     ops.f64(0, "close").unwrap();
     assert!(!ops.clean());
     let read = ops.reads().next().unwrap().1;
@@ -21,14 +21,14 @@ fn a_read_records_a_finite_fact_only_for_its_pass() {
     assert_eq!(read.known_has_nonfinite(), Some(false));
     assert!(ops.all_finite());
     assert!(ops.clean());
-    let next = Operands::over(&df, &[], 0, vec![Some(Cow::Owned(vec![1.0, 2.0, 3.0]))]);
+    let next = Operands::over(&df, &[], 0, vec![Some(Read::prepared(Cow::Owned(vec![1.0, 2.0, 3.0]), None))]);
     assert_eq!(next.reads().next().unwrap().1.known_has_nonfinite(), None);
 }
 
 #[test]
 fn a_read_records_a_nonfinite_fact_only_for_its_pass() {
     let df = frame();
-    let ops = Operands::over(&df, &[], 0, vec![Some(Cow::Owned(vec![1.0, f64::INFINITY, 3.0]))]);
+    let ops = Operands::over(&df, &[], 0, vec![Some(Read::prepared(Cow::Owned(vec![1.0, f64::INFINITY, 3.0]), None))]);
     ops.f64(0, "close").unwrap();
     let read = ops.reads().next().unwrap().1;
     assert_eq!(read.known_has_nonfinite(), None);
@@ -36,7 +36,7 @@ fn a_read_records_a_nonfinite_fact_only_for_its_pass() {
     assert_eq!(read.known_has_nonfinite(), Some(true));
     assert!(!ops.all_finite());
     assert!(!ops.clean());
-    let next = Operands::over(&df, &[], 0, vec![Some(Cow::Owned(vec![1.0, 2.0, 3.0]))]);
+    let next = Operands::over(&df, &[], 0, vec![Some(Read::prepared(Cow::Owned(vec![1.0, 2.0, 3.0]), None))]);
     assert_eq!(next.reads().next().unwrap().1.known_has_nonfinite(), None);
 }
 
@@ -46,7 +46,7 @@ fn a_read_records_a_nonfinite_fact_only_for_its_pass() {
 fn a_rerun_input_of_another_length_is_an_error() {
     let df = frame();
     let (a, b) = ([1.0, 2.0, 3.0], [1.0, 2.0]);
-    let views = vec![Some(Cow::Borrowed(&a[..])), Some(Cow::Borrowed(&b[..]))];
+    let views = vec![Some(Read::prepared(Cow::Borrowed(&a[..]), None)), Some(Read::prepared(Cow::Borrowed(&b[..]), None))];
     let ops = Operands::over(&df, &[], 0, views);
     assert_eq!(ops.f64(0, "close").unwrap().len(), 3);
     let err = ops.f64(1, "close").unwrap_err();
@@ -90,7 +90,7 @@ fn a_boolean_read_is_recorded() {
     let recorded: Vec<_> = ops.reads().map(|(slot, r)| (slot, r.view().to_vec())).collect();
     assert_eq!(recorded, vec![(0, vec![0.0, 1.0, 1.0])]);
     let truths = [1.0, f64::NAN];
-    let rerun = Operands::over(&df, &cmd.series, 0, vec![Some(Cow::Borrowed(&truths[..]))]);
+    let rerun = Operands::over(&df, &cmd.series, 0, vec![Some(Read::prepared(Cow::Borrowed(&truths[..]), None))]);
     assert_eq!(rerun.bool(0).unwrap(), vec![Some(true), None]);
     assert!(Operands::new(&df, &[]).bool(0).is_err()); // no operand given
 }

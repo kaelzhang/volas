@@ -387,22 +387,35 @@ impl Column {
         }
     }
 
-    /// Whether an input column contains a missing computation value (including ±inf).
-    pub fn has_nonfinite(&self) -> bool {
-        match self {
-            Column { data: ColumnData::F64(v) } => v.has_nonfinite(),
-            Column { data: ColumnData::F32(v) } => v.has_nonfinite(),
-            _ => self.has_nan(),
+    /// An input column's numeric fact, learning it on the first query.
+    pub fn input_fact(&self) -> crate::missing::InputFact {
+        use crate::missing::InputFact;
+        match &self.data {
+            ColumnData::F64(v) => v.input_fact(),
+            ColumnData::F32(v) => v.input_fact(),
+            _ if self.has_nan() => InputFact::NonFinite,
+            _ => InputFact::Bounded,
         }
     }
 
-    /// The all-finite computation fact, if already known without scanning.
-    pub fn known_has_nonfinite(&self) -> Option<bool> {
-        match self {
-            Column { data: ColumnData::F64(v) } => v.known_has_nonfinite(),
-            Column { data: ColumnData::F32(v) } => v.known_has_nonfinite(),
-            _ => self.known_has_nan(),
+    /// The numeric input fact already known for a column, without a scan.
+    pub fn known_input_fact(&self) -> Option<crate::missing::InputFact> {
+        use crate::missing::InputFact;
+        match &self.data {
+            ColumnData::F64(v) => v.known_input_fact(),
+            ColumnData::F32(v) => v.known_input_fact(),
+            _ => self.known_has_nan().map(|missing| if missing { InputFact::NonFinite } else { InputFact::Bounded }),
         }
+    }
+
+    /// Whether an input column contains a missing computation value (including ±inf).
+    pub fn has_nonfinite(&self) -> bool {
+        self.input_fact() == crate::missing::InputFact::NonFinite
+    }
+
+    /// Whether any input is non-finite, when already known without scanning.
+    pub fn known_has_nonfinite(&self) -> Option<bool> {
+        self.known_input_fact().map(|fact| fact == crate::missing::InputFact::NonFinite)
     }
 
     /// Materialize the values as `f64` (`bool` -> 0.0/1.0, `i64` / `datetime` ->
