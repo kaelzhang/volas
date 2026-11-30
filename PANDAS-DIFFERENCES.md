@@ -775,7 +775,9 @@ The window API is pandas-aligned and differential-tested method by method
   `0.0`). Only a statistic that is itself past the range is `inf` or `0` (the variance
   of those windows). `skew()` / `kurt()`, `ewm(...).std()` and the whole-column
   `Series.std()` / `sem()` / `skew()` / `kurt()` (and their `DataFrame` forms) follow
-  the same rule: pandas 3.0.3 returns `nan`, `inf` or `0.0` for values near `1e±160`
+  the same rule, and so do `Series.mean()` / `DataFrame.mean()` and `ewm(...).mean()`
+  (`[MAX, MAX, MAX/2]` has the mean `1.498e308`; pandas 3.0.3: `inf` for both):
+  pandas 3.0.3 returns `nan`, `inf` or `0.0` for values near `1e±160`
   (`kurt` already near `1e±80`). A whole-column reduction keeps `±inf` as a value, as
   pandas does (`sum` is `inf`; `var`, `cov` and `corr` of a column holding one are
   `nan`).
