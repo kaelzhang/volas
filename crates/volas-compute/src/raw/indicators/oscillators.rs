@@ -422,10 +422,22 @@ pub fn midpoint(data: &[f64], period: usize) -> Vec<f64> {
 /// Midpoint price over `period`: `(max(high) + min(low)) / 2` (TA-Lib MIDPRICE).
 /// Lookback `period-1`. (Same arithmetic as the Donchian middle channel.)
 pub fn midprice(high: &[f64], low: &[f64], period: usize) -> Vec<f64> {
-    let hh = kernels::rolling_max(high, period);
+    midprice_with(high, low, period, false)
+}
+
+/// Midpoint price with an optional trusted input bound that keeps any pair sum finite.
+pub fn midprice_with(high: &[f64], low: &[f64], period: usize, bounded: bool) -> Vec<f64> {
+    let mut out = kernels::rolling_max(high, period);
     let ll = kernels::rolling_min(low, period);
-    let mut out = hh;
-    for (h, l) in out.iter_mut().zip(ll) { *h = crate::range::midpoint(*h, l); }
+    if bounded {
+        for (h, l) in out.iter_mut().zip(ll) {
+            *h = crate::range::midpoint_with::<true>(*h, l);
+        }
+    } else {
+        for (h, l) in out.iter_mut().zip(ll) {
+            *h = crate::range::midpoint(*h, l);
+        }
+    }
     out
 }
 

@@ -22,6 +22,12 @@ likewise emit only the selected line. Exact sums retain their original arithmeti
 and rounding; their common expansions stay inline and larger expansions spill to
 heap storage without a precision limit.
 
+`raw::indicators::midprice_with` can use a known input bound to omit overflow
+recovery from its midpoint loop. Pass `true` only when the bound proves that
+each pair of rolling extrema can be added without overflow.
+`raw::indicators::willr_with` accepts a proof that all prices are finite and
+each nonzero price magnitude is in the inclusive interval `[2^-400, 2^400]`.
+
 The published `window` helpers return `Result<_, window::WindowError>`. They
 validate a positive rolling window (`usize::MAX` for expanding),
 `min_periods <= window`, finite `0 < alpha <= 1`, `q` in `[0, 1]`, the quantile

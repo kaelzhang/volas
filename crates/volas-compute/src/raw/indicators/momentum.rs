@@ -188,6 +188,20 @@ pub fn rocr100(data: &[f64], period: usize) -> Vec<f64> {
 /// window holding a missing value is NaN. Lookback `period-1`; the tracker preserves
 /// TA-Lib's window and tie semantics.
 pub fn willr(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
+    willr_with(high, low, close, period, false)
+}
+
+/// Williams %R with an optional proof that every price is finite and every
+/// nonzero magnitude is within `[2^-400, 2^400]`.
+pub fn willr_with(high: &[f64], low: &[f64], close: &[f64], period: usize, within_band: bool) -> Vec<f64> {
+    if within_band {
+        willr_kernel::<true>(high, low, close, period)
+    } else {
+        willr_kernel::<false>(high, low, close, period)
+    }
+}
+
+fn willr_kernel<const BANDED: bool>(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
     // The tracker reads its inputs unchecked: inputs of unequal length line up no row.
     if !super::same_len(&[high, low, close]) {
         return Vec::new();
@@ -244,16 +258,18 @@ pub fn willr(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64
             highest = high_today;
         }
 
-        out.set(today, willr_value(highest, lowest, unsafe { *close.get_unchecked(today) }));
+        out.set(today, willr_value::<BANDED>(highest, lowest, unsafe { *close.get_unchecked(today) }));
         trailing += 1;
         today += 1;
     }
     let mut out = out.finish();
     // The finite-window rule: the tracker steps over a missing high / low, and a flat
     // range reads no close — so blank every window holding one, and a missing close.
-    missing::blank_windows(&mut out, high, period);
-    missing::blank_windows(&mut out, low, period);
-    missing::blank_windows(&mut out, close, 1);
+    if !BANDED {
+        missing::blank_windows(&mut out, high, period);
+        missing::blank_windows(&mut out, low, period);
+        missing::blank_windows(&mut out, close, 1);
+    }
     out
 }
 
@@ -263,10 +279,18 @@ pub fn willr(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64
 /// ([`kernels::canonical_zero`]): which signed zero the tracker kept depends on where it
 /// last rebuilt, and a recomputed window (the live refresh) rebuilds elsewhere.
 #[inline(always)]
-fn willr_value(highest: f64, lowest: f64, close: f64) -> f64 {
+fn willr_value<const BANDED: bool>(highest: f64, lowest: f64, close: f64) -> f64 {
     let (highest, lowest) = (kernels::canonical_zero(highest), kernels::canonical_zero(lowest));
     let range = highest - lowest;
-    if range != 0.0 { crate::range::ratio_product(-100.0, range, highest - close) } else { 0.0 }
+    if range == 0.0 {
+        0.0
+    } else if BANDED {
+        // The smallest nonzero difference of two prices in the band is 2^-452.
+        // The quotient and its product with the close difference both fit.
+        (-100.0 / range) * (highest - close)
+    } else {
+        crate::range::ratio_product(-100.0, range, highest - close)
+    }
 }
 
 /// Balance of Power: `(close − open)/(high − low)` (TA-Lib BOP). A bar with no

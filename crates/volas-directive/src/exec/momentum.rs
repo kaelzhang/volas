@@ -156,10 +156,10 @@ pub(super) fn dispatch(
             arg_usize(args, 0),
         )),
 
-        ("donchian", None) => {
+        ("donchian", None) | ("midprice", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
-            f64col(ind::donchian(&high, &low, arg_usize(args, 0)))
+            f64col(ind::midprice_with(&high, &low, arg_usize(args, 0), ops.all_bounded()))
         }
         ("donchian", Some("upper")) => f64col(ind::hhv(
             &ops.f64(0, "high")?,
@@ -170,11 +170,9 @@ pub(super) fn dispatch(
             arg_usize(args, 0),
         )),
 
-        ("midpoint", _) => f64col(ind::midpoint(&close(0)?, arg_usize(args, 0))),
-        ("midprice", _) => {
-            let high = ops.f64(0, "high")?;
-            let low = ops.f64(1, "low")?;
-            f64col(ind::midprice(&high, &low, arg_usize(args, 0)))
+        ("midpoint", _) => {
+            let values = close(0)?;
+            f64col(ind::midprice_with(&values, &values, arg_usize(args, 0), ops.all_bounded()))
         }
 
         ("hv", _) => {
@@ -237,11 +235,12 @@ pub(super) fn dispatch(
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
-            f64col(ind::willr(
+            f64col(ind::willr_with(
                 &high,
                 &low,
                 &close,
                 arg_usize(args, 0),
+                ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand),
             ))
         }
         ("cmo", _) => f64col(ind::cmo(&close(0)?, arg_usize(args, 0))),
