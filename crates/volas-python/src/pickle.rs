@@ -358,10 +358,12 @@ impl PyDataFrame {
         let computed = entry(state, "computed")?.try_iter()?.map(|c| computed_from_state(&c?)).collect::<PyResult<Vec<_>>>()?;
         let written: String = entry(state, "volas")?.extract()?;
         if !computed.is_empty() && written != VERSION {
+            let names = computed.iter().map(|c| format!("'{}'", c.name)).collect::<Vec<_>>().join(", ");
             return Err(PyValueError::new_err(format!(
-                "this pickled DataFrame carries cached directive columns written by volas {written}; \
-                 their continuation is readable by that version only (this is volas {VERSION}). \
-                 Pickle the data columns instead — df[[...]] of them — and compute the directives again."
+                "this pickled DataFrame was written by volas {written} and this is volas {VERSION}: \
+                 its cached directive columns [{names}] carry state only the writing version reads. \
+                 Re-create them here: in volas {written}, pickle the frame without them \
+                 (df.drop([{names}], axis=1)), then load it and compute them again."
             )));
         }
         // each cached column bound again, against the data columns only (as it was cached)

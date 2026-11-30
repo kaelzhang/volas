@@ -365,6 +365,23 @@ def test_other_formats_types_and_versions_are_refused():
     assert volas_rs._unpickle(altered(plain_data, volas='0.0.1')).equals(plain_data)
 
 
+def test_cached_columns_of_another_version_name_both_versions_and_the_remedy():
+    df = bars(0, 50)
+    df['ma:5']
+    df['ema:3']
+    with pytest.raises(ValueError) as refused:
+        volas_rs._unpickle(altered(df, volas='0.0.1'))
+    message = str(refused.value)
+    assert 'written by volas 0.0.1' in message and f'this is volas {volas.__version__}' in message
+    assert "'ma:5', 'ema:3'" in message
+    assert "df.drop(['ma:5', 'ema:3'], axis=1)" in message and 'compute them again' in message
+    # the remedy: the frame without its cached columns reads in any version of the format
+    without = df.drop(['ma:5', 'ema:3'], axis=1)
+    loaded = volas_rs._unpickle(altered(without, volas='0.0.1'))
+    assert loaded.equals(without)
+    assert loaded['ma:5'].equals(df['ma:5'])
+
+
 def test_a_state_that_is_not_a_frames_own_is_refused():
     df = windowed_time_frame()
     df.fulfill()
