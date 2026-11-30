@@ -25,6 +25,14 @@
 //! check already). The loops only note, where they re-anchor, a shift below that level;
 //! a pass that met one checks its inputs once ([`ordinary`]) and, unless they all are,
 //! is run again by the careful pass, where everything above is out of line.
+//!
+//! The module also owns the rule for any other arithmetic that leaves the range on the
+//! way to an ordinary result (`docs/indicator-inputs.md`, "Arithmetic that leaves the
+//! float range on the way"): a composition formed from its operands scaled by an exact
+//! power of two ([`fit`], [`fitted`], [`fitted_value`], [`rescaled`], [`widened`]), a
+//! pass whose own values witness an overflow ([`compose`]), a running total kept lowered
+//! ([`Total`], [`totals`]), and TA-Lib's absolute zero read at the price's scale
+//! ([`negligible`]).
 
 use crate::accum::{Accumulator, Exact};
 
@@ -138,6 +146,377 @@ fn mean_of(rows: impl Iterator<Item = (f64, f64)>, n: f64) -> f64 {
     sum.to_csum().mean(n) * scale
 }
 
+/// TA-Lib's zero test `|x| < 1e-14` (`TA_IS_ZERO`) on a quantity `x` of the price scale
+/// at a bar whose prices are of magnitude `level` — a sum of true ranges decayed by
+/// Wilder's smoothing, which never reaches an exact zero. At levels of magnitude `>= 1`
+/// it is TA-Lib's own test, bit for bit; below, the bound scales with the level
+/// (`1e-14·|level|`), so prices scaled by a power of two below 1 are decided alike at
+/// every scale. A zero is negligible at every level, a NaN never is (TA-Lib's
+/// unordered comparison); a NaN level reads as TA-Lib's. Quantities computed exactly
+/// (a bar's range, an exact window sum) test their zero exactly instead.
+#[inline(always)]
+pub(crate) fn negligible(x: f64, level: f64) -> bool {
+    x.abs() < TA_ZERO && negligible_below(x.abs(), level)
+}
+
+/// TA-Lib's absolute zero bound, `TA_IS_ZERO`'s `0.00000000000001`.
+const TA_ZERO: f64 = 1e-14;
+
+/// [`negligible`] for `|x| < 1e-14`: whether it is below the bound at `level`.
+#[cold]
+fn negligible_below(x: f64, level: f64) -> bool {
+    x == 0.0 || x < TA_ZERO * level.abs().min(1.0)
+}
+
+/// A pass of a composition over rows `0..n` — a linear form of its operands (an
+/// average, a pivot level, a weighted mean), non-finite wherever an operand is —
+/// missing (NaN) in the warm-up rows before `start` and `plain(i)`, its expression,
+/// from there. The values are their own witness, followed as a maximum of their
+/// magnitudes beside the writes (no extra pass, no per-row branch); only a pass that
+/// wrote a value that is not finite forms those values again by `wide(i)` ([`settle`]).
+/// Wherever the plain value is finite it is the result, bit for bit. The batch form of a
+/// composition whose scalar form tests each value.
+#[inline(always)]
+pub(crate) fn compose(n: usize, start: usize, plain: impl Fn(usize) -> f64, wide: impl Fn(usize) -> f64) -> Vec<f64> {
+    compose_top(n, start, plain, wide).0
+}
+
+/// [`compose`], and the largest magnitude of its plain values from `start` (`+inf` where
+/// one was not finite) — a bound its caller's later arithmetic on them may rest on.
+#[inline(always)]
+pub(crate) fn compose_top(n: usize, start: usize, plain: impl Fn(usize) -> f64, wide: impl Fn(usize) -> f64) -> (Vec<f64>, f64) {
+    // This explicit bound also proves every row's index from `start` in range.
+    if start >= n {
+        return (vec![f64::NAN; n], 0.0);
+    }
+    let mut out = Vec::with_capacity(n);
+    out.extend(std::iter::repeat_n(f64::NAN, start));
+    let mut maximum = 0_u64;
+    out.extend((start..n).map(|i| {
+        let value = plain(i);
+        maximum = maximum.max(value.abs().to_bits());
+        value
+    }));
+    if maximum >= f64::INFINITY.to_bits() {
+        settle(&mut out, start, wide);
+        return (out, f64::INFINITY);
+    }
+    (out, f64::from_bits(maximum))
+}
+
+/// The values from `start` of a pass that wrote one that is not finite, formed again
+/// where they are not: `wide(i)` (a composition of the row's finite operands scaled into
+/// range, or its IEEE value where an operand is not finite — [`widened`] — which a pass
+/// over original inputs reads as missing, [`crate::missing::term`]). Out of line: a pass
+/// calls it only where it saw such a value.
+#[cold]
+#[inline(never)]
+pub(crate) fn settle(out: &mut [f64], start: usize, wide: impl Fn(usize) -> f64) {
+    for (i, v) in out.iter_mut().enumerate().skip(start) {
+        if !v.is_finite() {
+            *v = wide(i);
+        }
+    }
+}
+
+/// The mean `Σ rows / n` of finite `rows` added in their order, where that plain sum
+/// overflowed although the mean does not: the rows lowered by `2⁶⁴` added in the same
+/// order and the mean raised back — the plain sum's own roundings, in a range that
+/// holds it.
+#[cold]
+#[inline(never)]
+pub(crate) fn lowered_mean(rows: impl Iterator<Item = f64>, n: f64) -> f64 {
+    rows.fold(0.0, |sum, x| sum + x * LOWER) / n * RAISE
+}
+
+/// `x` lowered by `2⁶⁴` — exactly, unless it is below `2⁻⁹⁵⁸` — for a value formed
+/// from rows whose plain sums left the range; [`raise`] scales a result back.
+#[inline(always)]
+pub(crate) fn lower(x: f64) -> f64 {
+    x * LOWER
+}
+
+/// The exact scale `2⁻ᵏ` (`2ᵏ >= terms`) that fits a sum of `terms` finite values into
+/// the range: scaled by it, no such sum overflows. The scaling is exact wherever a
+/// scaled value is a normal number — every value of magnitude at least `2^(k−1022)`
+/// (`2⁻¹⁰¹⁸` for 16 terms) or zero — so a composition of degree 0 in its operands (a
+/// ratio of differences or of window sums, a range-normalised flow), formed from them
+/// [`fitted`], is its plain arithmetic's value bit for bit and needs no check.
+#[inline(always)]
+pub(crate) const fn fit(terms: usize) -> f64 {
+    let k = (usize::BITS - terms.saturating_sub(1).leading_zeros()) as u64;
+    f64::from_bits((1023 - k) << 52)
+}
+
+/// `reads` scaled by [`fit`]`(TERMS)`.
+#[inline(always)]
+pub(crate) fn fitted<const TERMS: usize, const K: usize>(reads: [f64; K]) -> [f64; K] {
+    let scale = const { fit(TERMS) };
+    reads.map(|x| x * scale)
+}
+
+/// A composition `f` linear in its `reads` whose intermediates' coefficients sum to at
+/// most `TERMS` (a weighted mean, a band level): formed from the reads [`fitted`] and
+/// scaled back, so no intermediate of finite reads overflows and only a value that
+/// itself exceeds the range is infinite — with no check. Bit for bit the plain
+/// arithmetic's value wherever the fitted reads, intermediates and value are normal
+/// numbers or zero (magnitudes of at least `2^(k−1022)`, [`fit`]).
+#[inline(always)]
+pub(crate) fn fitted_value<const TERMS: usize, const K: usize>(reads: [f64; K], f: impl Fn([f64; K]) -> f64) -> f64 {
+    f(fitted::<TERMS, K>(reads)) * const { 1.0 / fit(TERMS) }
+}
+
+/// `x` raised by `2⁶⁴`, the inverse of [`lower`].
+#[inline(always)]
+pub(crate) fn raise(x: f64) -> f64 {
+    x * RAISE
+}
+
+/// `x·2^e` — exact wherever the result is a normal number (in steps of at most `2^1000`,
+/// so any `e` the range spans is reached).
+pub(crate) fn shift(x: f64, e: i32) -> f64 {
+    let (mut x, mut e) = (x, e);
+    while e > 1000 {
+        x *= f64::from_bits((1023 + 1000) << 52);
+        e -= 1000;
+    }
+    while e < -1000 {
+        x *= f64::from_bits((1023 - 1000) << 52);
+        e += 1000;
+    }
+    x * f64::from_bits(((1023 + e) as u64) << 52)
+}
+
+/// The binary exponent `e` of a finite nonzero `x`, `2^e <= |x| < 2^(e+1)` (`-1023` for a
+/// subnormal).
+pub(crate) fn exponent(x: f64) -> i32 {
+    ((x.to_bits() >> 52) & 0x7ff) as i32 - 1023
+}
+
+/// Values of the price or volume scale carried through a recursion — a running total,
+/// a line and the averages of it — whose operands are finite but whose values may pass
+/// `1.8e308` and come back. They are carried plainly while every one is a number; from a
+/// step whose plain values left the range they are carried lowered by `2⁶⁴` together
+/// ([`lower`]), and raised again once every lowered value is below `2⁹⁵⁸` (its plain
+/// value below `2¹⁰²²`). Each step rounds as unbounded arithmetic would (a lowered
+/// operand below `2⁻⁹⁵⁸` aside, negligible beside values that passed the range), so a
+/// plain value is the plain recursion's, bit for bit, wherever that held — at every
+/// magnitude down to the subnormals — and a value is infinite only where it is itself
+/// past the range. The carried state is the `N` words and the scale ([`Scaled::state`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Scaled<const N: usize> {
+    words: [f64; N],
+    lowered: bool,
+}
+
+/// The lowered magnitude below which [`Scaled`] values are carried plainly again.
+const BACK: f64 = f64::from_bits((1023 + 958) << 52);
+
+impl<const N: usize> Scaled<N> {
+    /// The number of state words: the `N` values and the scale.
+    pub(crate) const WORDS: usize = N + 1;
+
+    /// Values carried plainly.
+    #[inline(always)]
+    pub(crate) fn plain(values: [f64; N]) -> Self {
+        Scaled { words: values, lowered: false }
+    }
+
+    /// Values carried lowered by `2⁶⁴`: `lowered` is already formed in that scale.
+    pub(crate) fn lowered(lowered: [f64; N]) -> Self {
+        Scaled { words: lowered, lowered: true }
+    }
+
+    /// One step: the next values `next(prev, scale)` from the values as carried and the
+    /// scale (`1` or `2⁻⁶⁴`) the step forms its new operands at. A plain step whose
+    /// values are not all numbers, from values that are, is taken again lowered.
+    #[inline(always)]
+    pub(crate) fn advance(&mut self, next: impl Fn([f64; N], f64) -> [f64; N]) {
+        if self.lowered {
+            return self.advance_lowered(&next);
+        }
+        let values = next(self.words, 1.0);
+        if values.iter().all(|v| v.is_finite()) {
+            self.words = values;
+        } else {
+            self.leave(values, &next);
+        }
+    }
+
+    /// A plain step whose values `values` are not all numbers.
+    #[cold]
+    #[inline(never)]
+    fn leave(&mut self, values: [f64; N], next: &impl Fn([f64; N], f64) -> [f64; N]) {
+        if self.words.iter().all(|w| w.is_finite()) {
+            self.words = next(self.words.map(lower), LOWER);
+            self.lowered = true;
+        } else {
+            self.words = values;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn advance_lowered(&mut self, next: &impl Fn([f64; N], f64) -> [f64; N]) {
+        self.words = next(self.words, LOWER);
+        if self.words.iter().all(|w| w.abs() < BACK) {
+            self.words = self.words.map(raise);
+            self.lowered = false;
+        }
+    }
+
+    /// The values (infinite where one is past the range).
+    #[inline(always)]
+    pub(crate) fn values(&self) -> [f64; N] {
+        if self.lowered { self.words.map(raise) } else { self.words }
+    }
+
+    /// A function `f` of degree 1 of the values (a difference of two), read at their
+    /// scale: the lowered values' `f` raised, so only a result itself past the range is
+    /// infinite.
+    #[inline(always)]
+    pub(crate) fn read(&self, f: impl Fn([f64; N]) -> f64) -> f64 {
+        if self.lowered { raise(f(self.words)) } else { f(self.words) }
+    }
+
+    /// Append the state words: the values as carried, then the scale (`0` plain, `1`
+    /// lowered).
+    pub(crate) fn state(&self, out: &mut Vec<f64>) {
+        out.extend_from_slice(&self.words);
+        out.push(if self.lowered { 1.0 } else { 0.0 });
+    }
+
+    /// The state words followed by `rest` — a kernel's carried state.
+    pub(crate) fn state_with(&self, rest: &[f64]) -> Vec<f64> {
+        let mut out = Vec::with_capacity(Self::WORDS + rest.len());
+        self.state(&mut out);
+        out.extend_from_slice(rest);
+        out
+    }
+
+    /// Write the state words followed by `rest` into `next` (exactly that long).
+    pub(crate) fn write_state(&self, rest: &[f64], next: &mut [f64]) {
+        next[..N].copy_from_slice(&self.words);
+        next[N] = if self.lowered { 1.0 } else { 0.0 };
+        next[N + 1..].copy_from_slice(rest);
+    }
+
+    /// The values a state written by [`Scaled::state`] carries, from its first
+    /// [`Scaled::WORDS`] words (`state` holds at least that many; a nonzero scale word
+    /// is the lowered scale).
+    pub(crate) fn from_state(state: &[f64]) -> Self {
+        let words: [f64; N] = std::array::from_fn(|i| state[i]);
+        if state[N] == 0.0 { Scaled::plain(words) } else { Scaled::lowered(words) }
+    }
+}
+
+/// A running total of the price or volume scale (OBV, AD, PVT, WAD, ASI): finite terms
+/// whose total may pass `1.8e308` and come back ([`Scaled`]).
+pub(crate) type Total = Scaled<1>;
+
+impl Scaled<1> {
+    /// The total of one term.
+    #[inline(always)]
+    pub(crate) fn of(term: f64) -> Self {
+        Scaled::plain([term])
+    }
+
+    /// Add a term.
+    #[inline(always)]
+    pub(crate) fn add(&mut self, term: f64) {
+        self.advance(|[total], scale| [total + term * scale]);
+    }
+
+    /// The total plus a term.
+    #[inline(always)]
+    pub(crate) fn plus(mut self, term: f64) -> Self {
+        self.add(term);
+        self
+    }
+
+    /// Add the term `factor · x`, formed at the total's scale — a product of finite
+    /// operands past the range is a term the total still holds.
+    #[inline(always)]
+    pub(crate) fn add_times(&mut self, factor: f64, x: f64) {
+        self.advance(|[total], scale| [total + factor * (x * scale)]);
+    }
+
+    /// The total plus the term `factor · x` ([`Total::add_times`]).
+    #[inline(always)]
+    pub(crate) fn plus_times(mut self, factor: f64, x: f64) -> Self {
+        self.add_times(factor, x);
+        self
+    }
+
+    /// The total.
+    #[inline(always)]
+    pub(crate) fn value(&self) -> f64 {
+        self.values()[0]
+    }
+}
+
+/// A running total's batch pass over rows `0..n`: `out[0]` is `first`, `out[i]`
+/// that plus the terms of rows `1..=i`, and the [`Total`] as of the last row. The pass
+/// sums the `plain` terms as they are; an overflow on the way leaves an infinity or a
+/// NaN in the sum for good, so only where the last total is not a number is it run again
+/// on a [`Total`], each row adding its term by `tested` — the same values and state
+/// wherever the plain sum held.
+#[inline(always)]
+pub(crate) fn totals(n: usize, first: f64, plain: impl Fn(usize) -> f64, tested: impl Fn(&mut Total, usize)) -> (Vec<f64>, Total) {
+    if n == 0 {
+        return (Vec::new(), Total::of(first));
+    }
+    let mut out = vec![0.0; n];
+    let mut acc = first;
+    out[0] = acc;
+    #[allow(clippy::needless_range_loop)] // `plain` reads the row by its index, as the base loops did
+    for i in 1..n {
+        acc += plain(i);
+        out[i] = acc;
+    }
+    if acc.is_finite() {
+        return (out, Total::of(acc));
+    }
+    totals_tested(out, first, tested)
+}
+
+#[cold]
+#[inline(never)]
+fn totals_tested(mut out: Vec<f64>, first: f64, tested: impl Fn(&mut Total, usize)) -> (Vec<f64>, Total) {
+    let mut acc = Total::of(first);
+    for (i, o) in out.iter_mut().enumerate().skip(1) {
+        tested(&mut acc, i);
+        *o = acc.value();
+    }
+    (out, acc)
+}
+
+/// `2⁻⁶⁴` and `2⁶⁴`, the exact scaling of [`rescaled`] and [`lowered_mean`].
+const LOWER: f64 = f64::from_bits((1023 - 64) << 52);
+const RAISE: f64 = f64::from_bits((1023 + 64) << 52);
+
+/// The value of a homogeneous composition `f` (of `degree` in its `reads`) whose plain
+/// arithmetic was not finite: where every read is finite the arithmetic left the range
+/// although the result need not — it is computed from the reads scaled into range
+/// ([`rescaled`]); a non-finite read keeps its IEEE value `f(reads)` (the missing rule
+/// of the caller decides what it means). Out of line: called only where the plain
+/// value is not finite.
+#[cold]
+#[inline(never)]
+pub(crate) fn widened<const K: usize>(reads: [f64; K], degree: i32, f: impl Fn([f64; K]) -> f64) -> f64 {
+    if reads.iter().all(|x| x.is_finite()) { rescaled(reads, degree, f) } else { f(reads) }
+}
+
+/// The value of a homogeneous composition `f` of finite `reads` whose arithmetic left
+/// the range although its result need not: `f` of the reads scaled by `2⁻⁶⁴` (an exact
+/// scaling, every finite read stays finite and far from overflow), scaled back by its
+/// `degree`. A read below `2⁻⁹⁵⁸` loses bits there, but it is negligible beside a read
+/// large enough to overflow. Only a result that itself exceeds the range is infinite.
+pub(crate) fn rescaled<const K: usize>(reads: [f64; K], degree: i32, f: impl Fn([f64; K]) -> f64) -> f64 {
+    let back = if degree < 0 { LOWER } else { RAISE };
+    (0..degree.unsigned_abs()).fold(f(reads.map(|x| x * LOWER)), |v, _| v * back)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,6 +552,68 @@ mod tests {
         assert!(Flat::default().equal(7, 3, 0.0, |j| rows[j]) && !Flat::default().equal(5, 3, 0.0, |j| rows[j]));
         assert!(run.equal(3, 1, 1e-200, |j| rows[j]) && !run.equal(4, 2, 1e-200, |j| rows[j]));
         assert!(constant(1.0, || false) && constant(0.0, || true) && !constant(0.0, || false));
+    }
+
+    #[test]
+    fn tas_zero_is_its_own_at_ordinary_levels_and_scales_below_one() {
+        // at a level of 1 or more: TA-Lib's `|x| < 1e-14`
+        for level in [1.0, -3.0, 1e300, f64::NAN] {
+            assert!(negligible(9e-15, level) && negligible(-9e-15, level) && negligible(0.0, level));
+            assert!(!negligible(1e-14, level) && !negligible(f64::NAN, level));
+        }
+        // below: relative to the level, a zero always negligible
+        assert!(!negligible(9e-15, 0.5) && negligible(4e-15, 0.5));
+        assert!(negligible(0.0, 0.0) && !negligible(1e-320, 0.0) && !negligible(1e-310, 1e-300));
+        assert!(negligible(1e-315, 1e-300));
+    }
+
+    #[test]
+    fn shifts_exponents_and_totals_scale_exactly() {
+        assert_eq!(shift(3.0, 2), 12.0);
+        assert_eq!(shift(1.0, 2000), f64::INFINITY);
+        assert_eq!(shift(2f64.powi(1000), -2000), 2f64.powi(-1000));
+        assert_eq!(shift(2f64.powi(-1000), 2000), 2f64.powi(1000));
+        assert_eq!((exponent(1.0), exponent(-3.0), exponent(f64::MAX), exponent(5e-324)), (0, 1, 1023, -1023));
+        let mut total = Total::of(f64::MAX);
+        total.add(f64::MAX);
+        assert_eq!(total.value(), f64::INFINITY);
+        let mut state = Vec::new();
+        total.state(&mut state);
+        assert_eq!(state[1], 1.0);
+        let total = Total::from_state(&state).plus(-f64::MAX);
+        assert_eq!(total.value(), f64::MAX);
+        // back below the range's top it is carried plainly again, its tiny terms exact
+        let total = total.plus(-f64::MAX).plus(5e-324);
+        assert_eq!((total.value(), total.values()), (5e-324, [5e-324]));
+        let mut state = Vec::new();
+        total.state(&mut state);
+        assert_eq!(state, [5e-324, 0.0]);
+        assert_eq!(Total::of(-0.0).value().to_bits(), (-0.0f64).to_bits());
+        // a missing term stays missing at either scale
+        assert!(Total::of(1.0).plus(f64::NAN).value().is_nan());
+    }
+
+    #[test]
+    fn a_fit_scales_a_sum_of_its_terms_into_the_range() {
+        assert_eq!((fit(0), fit(1), fit(2), fit(3), fit(4), fit(14), fit(16), fit(17)), (1.0, 1.0, 0.5, 0.25, 0.25, 0.0625, 0.0625, 0.03125));
+        assert_eq!(fit(usize::MAX), 2f64.powi(-64));
+        let [a, b] = fitted::<2, 2>([f64::MAX, -f64::MAX]);
+        assert_eq!((a - b) / a, 2.0);
+        assert_eq!(fitted_value::<3, 2>([f64::MAX, f64::MAX], |[a, b]| 2.0 * a - b), f64::MAX);
+        assert_eq!(fitted_value::<3, 2>([f64::MAX, -f64::MAX], |[a, b]| 2.0 * a - b), f64::INFINITY);
+    }
+
+    #[test]
+    fn a_composition_past_the_range_is_formed_scaled_into_it() {
+        let mean = |[a, b]: [f64; 2]| (a + b) / 2.0;
+        assert_eq!(widened([f64::MAX, f64::MAX], 1, mean), f64::MAX);
+        assert!(widened([f64::INFINITY, 1.0], 1, mean).is_infinite());
+        assert!(widened([f64::NAN, 1.0], 1, mean).is_nan());
+        assert_eq!(widened([f64::MAX, f64::MAX], 0, |[a, b]| (a + b) / (a + b)), 1.0);
+        // a degree below zero scales back down
+        assert_eq!(rescaled([2.0, 6.0], -1, |[a, b]| 1.0 / (a + b)), 0.125);
+        assert_eq!(lowered_mean([f64::MAX, f64::MAX].into_iter(), 2.0), f64::MAX);
+        assert_eq!(raise(lower(3.0)), 3.0);
     }
 
     #[test]

@@ -14,6 +14,17 @@
 //! DEMA / TEMA / TRIX / T3, KAMA, MACD, RSI / CMO / StochRSI, ATR / NATR, ADX, ADOSC,
 //! MAMA, and the EMA-built EFI / TSI / Mass Index / Keltner / …) steps through here, so
 //! the paths cannot drift apart.
+//!
+//! A step's value is a weighted average of finite operands (or, for Wilder's running
+//! sum, a sum), so where it is representable it is a number — but its intermediate
+//! `x − prev`, `prev·(period − 1)` or two products near `1.8e308` can leave the range.
+//! Each step keeps its expression and only tests its result: a value that is not
+//! finite is formed again out of line from the operands scaled into range
+//! ([`crate::range::widened`]); a non-finite operand keeps its IEEE value. A batch pass
+//! may step the plain expression instead ([`ema_plain`], [`Weighted::plain`],
+//! [`Wilder::plain`]): an overflow leaves an infinity or a NaN in the recurrence for
+//! good, so the pass's final value tells it, and the pass is run again with the tested
+//! steps — the same bits wherever the plain arithmetic held.
 
 /// TA-Lib's EMA factor `PER_TO_K(period) = 2 / (period + 1)`.
 #[inline(always)]
@@ -25,7 +36,23 @@ pub(crate) fn ema_k(period: usize) -> f64 {
 /// through `TA_INT_EMA`, KAMA with its adaptive constant as `k`).
 #[inline(always)]
 pub(crate) fn ema(prev: f64, x: f64, k: f64) -> f64 {
+    let value = (x - prev) * k + prev;
+    if value.is_finite() { value } else { ema_wide(prev, x, k) }
+}
+
+/// [`ema`] in plain arithmetic, for a batch pass that tells an overflow by its final
+/// value (an infinity or a NaN stays in the recurrence) and then runs [`ema`] instead,
+/// or for operands that cannot overflow.
+#[inline(always)]
+pub(crate) fn ema_plain(prev: f64, x: f64, k: f64) -> f64 {
     (x - prev) * k + prev
+}
+
+/// [`ema`] whose value is not finite (see the module docs).
+#[cold]
+#[inline(never)]
+fn ema_wide(prev: f64, x: f64, k: f64) -> f64 {
+    crate::range::widened([prev, x], 1, |[prev, x]| (x - prev) * k + prev)
 }
 
 /// TA-Lib's weighted EMA form `(k·x) + ((1 − k)·prev)` (`ta_T3.c`, `ta_ADOSC.c`,
@@ -47,7 +74,21 @@ impl Weighted {
     /// One step `(k·x) + ((1 − k)·prev)`.
     #[inline(always)]
     pub(crate) fn step(self, prev: f64, x: f64) -> f64 {
+        let value = self.k * x + self.rest * prev;
+        if value.is_finite() { value } else { self.wide(prev, x) }
+    }
+
+    /// [`Weighted::step`] in plain arithmetic (see [`ema_plain`]).
+    #[inline(always)]
+    pub(crate) fn plain(self, prev: f64, x: f64) -> f64 {
         self.k * x + self.rest * prev
+    }
+
+    /// [`Weighted::step`] whose value is not finite (see the module docs).
+    #[cold]
+    #[inline(never)]
+    fn wide(self, prev: f64, x: f64) -> f64 {
+        crate::range::widened([prev, x], 1, |[prev, x]| self.k * x + self.rest * prev)
     }
 }
 
@@ -72,7 +113,25 @@ impl Wilder {
     /// branch): `inf·0` must not turn later finite inputs into NaN.
     #[inline(always)]
     pub(crate) fn step(self, prev: f64, x: f64) -> f64 {
+        if self.period == 1.0 {
+            return x;
+        }
+        let value = (prev * self.prior + x) / self.period;
+        if value.is_finite() { value } else { self.wide(prev, x) }
+    }
+
+    /// [`Wilder::step`] in plain arithmetic (see [`ema_plain`]) — an average of values
+    /// bounded far inside the range (ADX's of DX) cannot overflow.
+    #[inline(always)]
+    pub(crate) fn plain(self, prev: f64, x: f64) -> f64 {
         if self.period == 1.0 { x } else { (prev * self.prior + x) / self.period }
+    }
+
+    /// [`Wilder::step`] whose value is not finite (see the module docs).
+    #[cold]
+    #[inline(never)]
+    fn wide(self, prev: f64, x: f64) -> f64 {
+        crate::range::widened([prev, x], 1, |[prev, x]| (prev * self.prior + x) / self.period)
     }
 
     /// One step of RSI / CMO's average gain and loss over the change `d` (`ta_RSI.c`,
@@ -101,7 +160,22 @@ pub(crate) fn gain_loss_seed(period: usize, change: impl Fn(usize) -> f64) -> (f
             gain += d;
         }
     }
-    (gain / period as f64, loss / period as f64)
+    let (gain, loss) = (gain / period as f64, loss / period as f64);
+    if gain.is_finite() && loss.is_finite() { (gain, loss) } else { gain_loss_seed_wide(period, change) }
+}
+
+/// [`gain_loss_seed`] where finite changes carried a side's sum past the range: both
+/// sides from the changes lowered into it ([`crate::range::lowered_mean`]); a non-finite
+/// change keeps its IEEE sums.
+#[cold]
+#[inline(never)]
+fn gain_loss_seed_wide(period: usize, change: impl Fn(usize) -> f64) -> (f64, f64) {
+    let side = |up: bool| (1..=period).map(&change).map(move |d| if (d < 0.0) != up { d.abs() } else { 0.0 });
+    if (1..=period).all(|i| change(i).is_finite()) {
+        (crate::range::lowered_mean(side(true), period as f64), crate::range::lowered_mean(side(false), period as f64))
+    } else {
+        (side(true).sum::<f64>() / period as f64, side(false).sum::<f64>() / period as f64)
+    }
 }
 
 /// One step of Wilder's running *sum* `s − s/period + term` (`ta_PLUS_DM.c`,
@@ -111,6 +185,9 @@ pub(crate) fn gain_loss_seed(period: usize, change: impl Fn(usize) -> f64) -> (f
 /// `inf − inf` is NaN.
 #[inline(always)]
 pub(crate) fn wilder_sum(s: f64, period: f64, term: f64) -> f64 {
+    // Its terms (directional movements, true ranges) are not negative, so neither is
+    // the sum, and `s − s/period` is no larger than `s`: only a sum that is itself past
+    // the range overflows — this step needs no rescue.
     if period == 1.0 { term } else { s - s / period + term }
 }
 
@@ -136,5 +213,20 @@ mod tests {
         assert_eq!(wilder_sum(6.0, 3.0, 1.0), 5.0);
         assert_eq!(wilder_sum(6.0, 1.0, 1.0), 1.0);
         assert!(wilder_sum(f64::INFINITY, 3.0, 1.0).is_nan()); // inf − inf, as TA-Lib
+    }
+
+    /// A seed whose side sums pass the range is formed from the changes lowered into it;
+    /// a non-finite change keeps the IEEE sums.
+    #[test]
+    fn a_seed_past_the_range_is_formed_in_it() {
+        let big = [0.0, f64::MAX, f64::MAX, -f64::MAX, -f64::MAX];
+        assert_eq!(gain_loss_seed(4, |i| big[i]), (f64::MAX / 2.0, f64::MAX / 2.0));
+        let missing = [0.0, f64::MAX, f64::MAX, f64::NAN];
+        let (gain, loss) = gain_loss_seed(3, |i| missing[i]);
+        assert!(gain.is_nan() && loss == 0.0);
+        let ema = ema(f64::MAX, -f64::MAX, 0.5);
+        assert_eq!(ema, 0.0);
+        assert_eq!(Weighted::new(0.5).step(f64::MAX, f64::MAX), f64::MAX);
+        assert_eq!(Wilder::new(2).step(f64::MAX, f64::MAX), f64::MAX);
     }
 }

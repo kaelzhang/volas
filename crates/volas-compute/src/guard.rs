@@ -241,6 +241,11 @@ impl<const K: usize> Slide<K> {
         self.sums.iter().all(Csum::is_exact)
     }
 
+    /// The sums of the window slid last, or `None` while it holds a non-finite row.
+    pub(crate) fn window(&self) -> Option<[Csum; K]> {
+        (self.bad == 0).then_some(self.sums)
+    }
+
     fn read(&self) -> Window<K> {
         if self.bad == 0 {
             Window::Sums(self.sums)

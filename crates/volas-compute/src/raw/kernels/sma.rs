@@ -118,6 +118,19 @@ fn sma_nonfinite<S: crate::pass::StateSink>(data: &[f64], period: usize, origin:
     sma_careful::<true, S>(data, period, origin, states)
 }
 
+/// [`sma_pass`] by its careful slide from the first row: every requested state is
+/// published, a leading-NaN prefix's included (the fast path starts past that prefix
+/// and publishes none inside it). The states are the step's ([`sma_step`]).
+pub(crate) fn sma_slid_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
+    sma_careful::<false, S>(data, period, origin, states)
+}
+
+/// [`sma_slid_pass`] of `sma_internal` (a window holding a missing term takes its IEEE
+/// mean).
+pub(crate) fn sma_internal_slid_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
+    sma_careful::<true, S>(data, period, origin, states)
+}
+
 // External-input SMA's original careful pass predates internal IEEE terms. Keep
 // its original value-only code generation; only the new internal fallback needs
 // the cold boundary above. Both use this one owner for state and admission.

@@ -515,7 +515,9 @@ fn cog_row(close: &[f64], period: usize, i: usize, st: &mut [f64; COG_STATE]) ->
             [num, den] = cog_sums(close, i, period);
             valid = true;
         }
-        cog_value(num, den)
+        let value = cog_value(num, den);
+        // finite prices whose weighted sum left the range: their window lowered into it
+        if value.is_finite() { value } else { cog_wide(close, i, period) }
     };
     num.write_state(&mut st[0..2]);
     den.write_state(&mut st[2..4]);
@@ -542,14 +544,26 @@ fn cog_value(num: Csum, den: Csum) -> f64 {
 #[cold]
 #[inline(never)]
 fn cog_sums(close: &[f64], i: usize, period: usize) -> [Csum; 2] {
-    Csum::settle(cog_seed(close, i, period), || cog_seed(close, i, period))
+    let price = |j: usize| close[j];
+    Csum::settle(cog_seed(price, i, period), || cog_seed(price, i, period))
 }
 
-/// [`cog_sums`] over an [`Accumulator`].
-fn cog_seed<A: Accumulator>(close: &[f64], i: usize, period: usize) -> [A; 2] {
+/// [`cog_value`] of the clean window ending at `i` whose sums left the range: from its
+/// prices lowered by `2⁶⁴` (an exact scaling the degree-0 ratio does not see), so only
+/// a window that is no number (prices summing to zero) is NaN.
+#[cold]
+#[inline(never)]
+fn cog_wide(close: &[f64], i: usize, period: usize) -> f64 {
+    let price = |j: usize| crate::range::lower(close[j]);
+    let [num, den] = Csum::settle(cog_seed(price, i, period), || cog_seed(price, i, period));
+    cog_value(num, den)
+}
+
+/// [`cog_sums`] over an [`Accumulator`], of the prices `price(j)`.
+fn cog_seed<A: Accumulator>(price: impl Fn(usize) -> f64, i: usize, period: usize) -> [A; 2] {
     let (mut num, mut den) = (A::default(), A::default());
     for age in 0..period {
-        let price = close[i - age]; // age 0 = newest
+        let price = price(i - age); // age 0 = newest
         num.add_prod((1 + age) as f64, price);
         den.add(price);
     }

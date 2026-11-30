@@ -370,9 +370,29 @@ fn vwma_nonfinite(close: &[f64], volume: &[f64], period: usize, origin: usize, m
     states.restart();
     // A non-finite bar entered: window-local careful path (see `crate::guard`).
     crate::guard::window_sums_pass(n, period, Order::AddDrop, origin, |i| crate::missing::terms(&[close[i], volume[i]], [close[i] * volume[i], volume[i]]), |i, s| {
-        out[i] = vwma_value(s);
+        out[i] = vwma_settled(close, volume, period, i, vwma_value(s));
     }, states);
     out
+}
+
+/// A window's VWMA `value` from its sums, or — where finite prices and volumes carried
+/// `Σc·v` or `Σv` past the range — from the window's rows lowered into it: each price
+/// and volume by `2⁶⁴` (exact scalings; the volume's cancels in the ratio).
+#[inline]
+fn vwma_settled(close: &[f64], volume: &[f64], period: usize, i: usize, value: f64) -> f64 {
+    if value.is_finite() || i + 1 < period { value } else { vwma_wide(close, volume, period, i, value) }
+}
+
+#[cold]
+#[inline(never)]
+fn vwma_wide(close: &[f64], volume: &[f64], period: usize, i: usize, value: f64) -> f64 {
+    let rows = i + 1 - period..=i;
+    if rows.clone().any(|j| crate::missing::any_of(&[close[j], volume[j]])) {
+        return value;
+    }
+    let lowered = |j: usize| [crate::range::lower(close[j]), crate::range::lower(volume[j])];
+    let [pv, vv] = own_sums(rows, |j| { let [c, v] = lowered(j); [c * v, v] });
+    crate::range::raise(vwma_value([pv, vv]))
 }
 
 /// VWMA from its window's `[Σc·v, Σv]`: NaN for a zero volume.
@@ -437,7 +457,7 @@ pub fn hma_pass<S: crate::pass::StateSink>(close: &[f64], period: usize, origin:
     let (mut a, mut b, mut c) = (states.child(), states.child(), states.child());
     let wma_half = wma_pass(close, half, origin, &mut a);
     let wma_full = wma_pass(close, period, origin, &mut b);
-    let raw: Vec<f64> = (0..n).map(|i| 2.0 * wma_half[i] - wma_full[i]).collect();
+    let raw = crate::range::compose(n, period - 1, |i| hma_blend_of(wma_half[i], wma_full[i]), |i| hma_blend(wma_half[i], wma_full[i]));
     let values = wma_pass(&raw, sq, origin, &mut c);
     states.compose(n, &[&a, &b, &c], |end, out| out.extend_from_slice(&raw[end.saturating_sub(sq)..end]));
     values
@@ -462,6 +482,35 @@ pub fn swma(close: &[f64]) -> Vec<f64> {
     missing::blank_window_output::<4>(out, close)
 }
 
+/// HMA's blend `2·WMA(n/2) − WMA(n)`, the one owner of it for the full computation and
+/// the step; finite averages whose blend overflows although it is a number are blended
+/// scaled into range ([`crate::range::widened`]).
+#[inline(always)]
+fn hma_blend(half: f64, full: f64) -> f64 {
+    let value = hma_blend_of(half, full);
+    if value.is_finite() { value } else { hma_blend_wide(half, full) }
+}
+
+/// [`hma_blend`] in plain arithmetic.
+#[inline(always)]
+fn hma_blend_of(half: f64, full: f64) -> f64 {
+    2.0 * half - full
+}
+
+#[cold]
+#[inline(never)]
+fn hma_blend_wide(half: f64, full: f64) -> f64 {
+    crate::range::widened([half, full], 1, |[half, full]| hma_blend_of(half, full))
+}
+
+/// BBI's mean `((a + b) + c + d) / 4` of its four averages (the one owner for the full
+/// computation and the step), fitted into range ([`crate::range::fitted_value`]): finite
+/// averages give a finite mean.
+#[inline(always)]
+fn bbi_of(m: [f64; 4]) -> f64 {
+    crate::range::fitted_value::<4, 4>(m, |[a, b, c, d]| ((a + b) + c + d) / 4.0)
+}
+
 /// Bull and Bear Index (`mean of ma:a, ma:b, ma:c, ma:d`); row 0 at absolute position
 /// `origin`.
 pub fn bbi(close: &[f64], a: usize, b: usize, c: usize, d: usize, origin: usize) -> Vec<f64> {
@@ -478,7 +527,7 @@ pub fn bbi_pass<S: crate::pass::StateSink>(close: &[f64], a: usize, b: usize, c:
     let ma_d = kernels::sma_pass(data, d, origin, &mut sd);
     states.compose(close.len(), &[&sa, &sb, &sc, &sd], |_, _| {});
     let mut out = ma_a;
-    for (((a, b), c), d) in out.iter_mut().zip(ma_b).zip(ma_c).zip(ma_d) { *a = ((*a + b) + c + d) / 4.0; }
+    for (((a, b), c), d) in out.iter_mut().zip(ma_b).zip(ma_c).zip(ma_d) { *a = bbi_of([*a, b, c, d]); }
     out
 }
 
@@ -620,8 +669,8 @@ pub fn vwma_step(
         all_finite([close[j] * volume[j], volume[j]])
     }) {
         Window::Partial => f64::NAN,
-        Window::Sums(s) => vwma_value(s.map(|c| c.value())),
-        Window::Bad => vwma_value(own_sums(row + 1 - period..=row, term)),
+        Window::Sums(s) => vwma_settled(close, volume, period, row, vwma_value(s.map(|c| c.value()))),
+        Window::Bad => vwma_settled(close, volume, period, row, vwma_value(own_sums(row + 1 - period..=row, term))),
     };
     slide.write_state(next);
     Some(value)
@@ -671,7 +720,7 @@ pub fn hma_step(
     let (n_out, n_ring) = nrest.split_at_mut(WMA_STATE);
     let wh = wma_row(half, row, &c, s_half, n_half)?;
     let wf = wma_row(period, row, &c, s_full, n_full)?;
-    let raw = 2.0 * wh - wf;
+    let raw = hma_blend(wh, wf);
     // the blend at row j: `ring` holds rows `row-sq .. row-1`, oldest first
     let blend = |j: usize| if j == row { raw } else { ring[sq - (row - j)] };
     let value = wma_row(sq, row, &blend, s_out, n_out)?;
@@ -707,7 +756,7 @@ pub fn bbi_step(
     for (k, p) in [a, b, c, d].into_iter().enumerate() {
         m[k] = kernels::sma_step(p, row, term, &state[k * S..(k + 1) * S], &mut next[k * S..(k + 1) * S])?;
     }
-    Some((m[0] + m[1] + m[2] + m[3]) / 4.0)
+    Some(bbi_of(m))
 }
 
 #[cfg(test)]

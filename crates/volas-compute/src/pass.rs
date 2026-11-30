@@ -278,8 +278,7 @@ mod snapshot_tests {
             for view in [data.clone(), data.iter().step_by(2).copied().collect(), data.iter().rev().step_by(2).copied().collect()] {
                 for period in [0, 1, 20, 1000, 3000].map(std::hint::black_box) {
                     for wilder in [false, true] {
-                        let step = |previous, input| if wilder { kernels::wilder_step(period)(previous, input) }
-                            else { kernels::ema_step(period)(previous, input) };
+                        let step = if wilder { kernels::wilder_step(period) } else { kernels::ema_step(period) };
                         let marks: Vec<_> = (16..view.len()).step_by(16).collect();
                         let mut states = States { points: KernelPoints::with_capacity(marks.len()), marks, ..Default::default() };
                         let actual = kernels::sma_seeded_pass(&view, period, step, &mut states);
