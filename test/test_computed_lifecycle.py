@@ -1,4 +1,4 @@
-"""Computed-column dtype-aware lifecycle (audit EX-16 / EX-11)."""
+"""Append preserves native dtypes and guards stale computed columns."""
 
 import numpy as np
 import pytest
@@ -6,7 +6,7 @@ import volas
 from volas import DataFrame
 
 
-def test_bool_directive_survives_append():        # EX-16 (was a crash)
+def test_bool_directive_survives_append():
     df = DataFrame({'open': [1., 2., 3.], 'close': [2., 1., 4.]})
     df['close > open']
     df = df.append(DataFrame({'open': [5.], 'close': [6.]}))
@@ -14,7 +14,7 @@ def test_bool_directive_survives_append():        # EX-16 (was a crash)
     assert df['close > open'].dtype == 'bool'     # stays a usable mask
 
 
-def test_append_missing_int_column_keeps_int_na():     # EX-11 (NA model)
+def test_append_missing_int_column_keeps_int_na():
     df = DataFrame({'f': [1., 2.], 'i': np.array([10, 20], dtype=np.int64)})
     df = df.append(DataFrame({'f': [3.]}))         # 'i' missing from the appended frame
     assert df['i'].dtype == 'int64'                # stays int64 — no upcast to float
@@ -24,7 +24,7 @@ def test_append_missing_int_column_keeps_int_na():     # EX-11 (NA model)
     assert col[0] == 10.0 and col[1] == 20.0 and np.isnan(col[2])
 
 
-def test_append_missing_plain_bool_or_str_pads_na():   # EX-11 (NA model)
+def test_append_missing_plain_bool_or_str_pads_na():
     df = DataFrame({'f': [1., 2.], 'flag': [True, False]})
     df = df.append(DataFrame({'f': [3.]}))         # plain bool missing -> bool+NA (was an error)
     assert df['flag'].dtype == 'bool'
@@ -35,7 +35,7 @@ def test_append_missing_plain_bool_or_str_pads_na():   # EX-11 (NA model)
     assert df2['s'].to_list() == ['a', 'b', volas.NA]
 
 
-def test_stale_bulk_read_raises_until_fulfill():   # EX-1
+def test_stale_bulk_read_raises_until_fulfill():
     df = DataFrame({'open': [float(i) for i in range(30)],
                     'close': [float(i) + 1 for i in range(30)]})
     df['ma:5']

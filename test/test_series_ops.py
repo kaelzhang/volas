@@ -1,4 +1,4 @@
-"""Series comparison + logical operators (audit PD-2 / PD-3).
+"""Series comparison and logical operators.
 
 Expected values are hand-computed (pandas/NaN semantics) and inlined, so the
 suite is pandas-free; the exhaustive parity vs pandas lives in

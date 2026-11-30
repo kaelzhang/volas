@@ -1,4 +1,4 @@
-"""volas trading-safety guards vs pandas footguns (the P1 changes).
+"""volas trading-safety guards vs pandas footguns.
 
 A live trading loop must never get a *silently wrong* number or a
 silently-taken branch. volas tightens three pandas-shaped behaviours:

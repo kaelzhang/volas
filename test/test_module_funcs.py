@@ -1,4 +1,4 @@
-"""P2 module-level / IO: to_datetime(format=) and to_csv float fidelity +
+"""Module-level and I/O behavior: to_datetime(format=) and to_csv float fidelity +
 float_format."""
 
 import numpy as np

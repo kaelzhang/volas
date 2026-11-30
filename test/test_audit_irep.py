@@ -1,4 +1,4 @@
-"""Systematic audit — numeric input-representation + value-boundary census (P8 §6.8).
+"""Systematic audit — numeric input-representation + value-boundary census.
 
 Generalises the per-parameter value-category census from datetime to the numeric
 surface: construction element-types, scalar operands, and the V-axis boundaries
@@ -19,7 +19,7 @@ from . import audit_irep as I
 
 _col = lambda xs: volas.DataFrame({"x": xs})["x"]
 
-# --- construction: element-type I-rep (dtype inference vs pandas) ------------
+# --- Dtype inference for different numeric input element types --------------
 # np.int32 -> int64 is a deliberate volas divergence (it infers its default int
 # from any int-like element; pandas preserves int32). Pinned, not a bug.
 _CONSTRUCT_DTYPE = {
@@ -35,7 +35,7 @@ def test_numeric_construct_irep(label, xs):
     assert _col(xs).dtype == _CONSTRUCT_DTYPE[label], f"construct {label}"
 
 
-# --- scalar-operand I-rep (Series + every numeric scalar form) --------------
+# --- Series arithmetic with each numeric scalar type -----------------------
 @pytest.mark.parametrize("label,val", I.numeric_scalars(),
                          ids=[l for l, _ in I.numeric_scalars()])
 def test_numeric_scalar_operand_irep(label, val):
@@ -57,7 +57,7 @@ def test_int_boundary_exact(label, val):
 def test_float_boundary(label, val):
     s = _col([val, 1.0])
     assert s.dtype == "float64"
-    # only nan is NA; ±inf / -0 / subnormal / big are ordinary values (§4.5).
+    # only nan is NA; ±inf / -0 / subnormal / big are ordinary values.
     assert s.isna().to_list()[0] is (isinstance(val, float) and math.isnan(val))
 
 
@@ -71,17 +71,17 @@ def test_boundary_reduction_semantics():
     assert s.isna().to_list() == [False, False, False, True]
 
 
-# --- F32: int with no exact volas dtype must RAISE (decision: C4, not lossy) --
+# --- int with no exact volas dtype must RAISE --
 # 2^63 / 2^63+1 currently both collapse to 9.223372036854776e+18 (silent
 # precision loss). pandas avoids loss via uint64/object; volas has neither, so
-# per C4 it must raise (suggest explicit dtype='float64'). FIXED: OverflowError.
+# it raises OverflowError. A caller can request float64 explicitly.
 @pytest.mark.parametrize("label,val", I.V_INT_OVERFLOW, ids=[l for l, _ in I.V_INT_OVERFLOW])
 def test_int_overflow_raises(label, val):
     with pytest.raises((OverflowError, ValueError)):
         _col([val])
 
 
-# F41 (decision: C4): Decimal has no volas dtype (no object); silent -> float64
+# Decimal has no volas dtype (no object); silent -> float64
 # loses the exact-decimal intent. Must raise. FIXED: TypeError.
 def test_decimal_construct_raises():
     from decimal import Decimal

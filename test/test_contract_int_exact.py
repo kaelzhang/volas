@@ -1,4 +1,4 @@
-"""Contract #26: integer-result paths are exact; float64 math past 2^53 raises.
+"""integer-result paths are exact; float64 math past 2^53 raises.
 
 Comparisons, ``between``, monotonicity, ``nlargest`` / ``nsmallest``, ``min`` /
 ``max`` / ``sum`` / ``prod`` (Series and DataFrame) and scalar fills compare and

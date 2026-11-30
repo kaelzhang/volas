@@ -307,7 +307,7 @@ impl PyDataFrame {
 
     /// The cells every value transform reads (`compare`, `fillna`, `where` / `mask`, the
     /// column-wise transforms): every column of the visible rows as data — a cached
-    /// directive column's values as plain data, never continued (R40), as a projection
+    /// directive column's values as plain data, never continued, as a projection
     /// gives them. Read through the gate; the hidden margin of a windowed frame never
     /// reaches it.
     pub(crate) fn data_view(&self) -> PyResult<DataFrame> {
@@ -343,7 +343,7 @@ impl PyDataFrame {
     /// Reduce each reducible column ([`reduces`]) to a float64 statistic -> a Series
     /// indexed by column name (pandas column-wise `df.sem()` etc.). `op` reads the
     /// column's float64 domain values (`op_name` names it): an int64 past 2^53
-    /// raises (contract #26).
+    /// raises.
     pub(crate) fn reduce_cols(&self, op_name: &str, op: impl Fn(&[f64]) -> f64) -> PyResult<PySeries> {
         let view = self.read()?;
         let df = view.as_ref();
@@ -372,7 +372,7 @@ impl PyDataFrame {
     pub(crate) fn corr_cov(&self, op_name: &str, op: fn(&[f64], &[f64]) -> f64) -> PyResult<PyDataFrame> {
         let view = self.read()?;
         let df = view.as_ref();
-        // float64 math: an int64 past 2^53 raises (contract #26)
+        // float64 math: an int64 past 2^53 raises
         let numeric: Vec<(String, Vec<f64>)> = df
             .names()
             .iter()
@@ -410,7 +410,7 @@ impl PyDataFrame {
                 "where/mask: `cond` must have the same shape as the frame",
             ));
         }
-        // F36: a DataFrame condition pairs with columns by NAME, never by
+        // a DataFrame condition pairs with columns by NAME, never by
         // position — a same-set/different-order cond is reordered to match, and
         // a different name set is an error (silently mis-applying a mask to the
         // wrong column is the worst failure mode for signal filtering).
@@ -446,7 +446,7 @@ impl PyDataFrame {
         }
         // a missing `other` (default) or an explicit NA / NaN fill is a dtype-
         // preserving all-NA fill — the typed scalar (str / Timestamp / number /
-        // bool) path runs per column otherwise (C2/C4), mirroring the Series surface.
+        // bool) path runs per column otherwise, mirroring the Series surface.
         // The fill is read once, whatever the data: a value that is no fill raises even
         // where every cell is kept.
         let fill = match other {

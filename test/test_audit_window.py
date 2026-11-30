@@ -1,4 +1,4 @@
-"""Systematic audit — T14 (window): rolling / expanding / ewm, pandas-differential.
+"""Systematic audit — window methods (window): rolling / expanding / ewm, pandas-differential.
 
 Owner rulings 2026-06-12: the window API is pandas-aligned COMPATIBILITY surface
 (directives are the recommended path; results do not join the directive cache).
@@ -17,7 +17,7 @@ deliberately better):
     NA gap (a pandas state bug); volas keeps emitting correct values.
   * count/nunique return int64 (native-NA), not pandas's float64.
 
-Cell IDs:  T14.<entry>.<method>/<params>
+Cell IDs:  window methods.<entry>.<method>/<params>
 """
 
 from __future__ import annotations
@@ -226,7 +226,7 @@ def test_skew_survives_na_gap_with_low_min_periods():
 
 # --- waived pandas members (recorded; restart needs explicit confirmation) ----
 def test_window_surface_set_equality():
-    """P8 (1) machine surface differential: pandas's window-class member set
+    """Window surface differential: pandas's window-class member set
     minus the waived members minus pandas's config-echo attributes must EQUAL
     the volas member set — so a pandas addition, a volas addition, or a waiver
     drift all trip this single set equation (no per-name hasattr hunting)."""
@@ -248,18 +248,18 @@ def test_window_surface_set_equality():
                                        "skew:20", "kurt:20", "sem:20"])
 def test_new_directive_append_refresh_and_entries(directive):
     """The six promoted statistics directives: append+fulfill (probe path)
-    equals the batch compute (# equivalence:E3), and the three entries agree
-    (df[d] == df.exec(d), lookback consistent — # equivalence:E2)."""
+    equals the batch compute (# equivalence:incremental fold), and the three entries agree
+    (df[d] == df.exec(d), lookback consistent — # equivalence:directive entry points)."""
     arr = {c: 100 + rng.normal(0, 1, 120).cumsum()
            for c in ("open", "high", "low", "close", "volume")}
     full = volas.DataFrame(arr)
     want = full[directive].to_numpy()
-    assert_exact(full.exec(directive), want)          # E2
+    assert_exact(full.exec(directive), want)          # directive entry points
     head = volas.DataFrame({c: v[:-1] for c, v in arr.items()})
     _ = head[directive]
     head.append(volas.DataFrame({c: v[-1:] for c, v in arr.items()}))
     head.fulfill()
-    assert same_exact(head[directive].to_numpy(), want)  # E3
+    assert same_exact(head[directive].to_numpy(), want)  # incremental fold
 
 
 def test_time_window_rolling_backlogged():
@@ -306,10 +306,10 @@ def test_flat_window_guard_branches():
     assert np.isnan(flat["y"].rolling(3, min_periods=2).cov(flat["x"], ddof=2).to_numpy()[1])
 
 
-# --- self-audit round 2 (2026-06-12): P8 (2) OWAT census on the entry params --
+# --- One-at-a-time parameter coverage --
 def test_ddof_negative_is_clean_valueerror():
-    """R-1: a negative ddof is a clean ValueError, never pyo3's
-    unsigned-conversion OverflowError leak (self-audit SA2-1)."""
+    """a negative ddof is a clean ValueError, never pyo3's
+    unsigned-conversion OverflowError from PyO3."""
     for f in (lambda: VS.rolling(3).var(ddof=-1),
               lambda: VS.rolling(3).std(ddof=-1),
               lambda: VS.rolling(3).sem(ddof=-1),
@@ -321,9 +321,9 @@ def test_ddof_negative_is_clean_valueerror():
 
 
 def test_ewm_decay_must_be_finite():
-    """SA2-2: a NaN / infinite decay spelling degenerates to alpha=0 / NaN —
+    """A NaN / infinite decay spelling degenerates to alpha=0 / NaN —
     a frozen or all-NA no-signal column. alpha=0 is rejected, so the
-    equivalent spellings must be too (same-guard symmetry, # equivalence:E8;
+    equivalent spellings must be too (same-guard symmetry, # equivalence:guard symmetry;
     pandas silently accepts span=nan — a pinned volas fail-loud divergence)."""
     for bad in ({"span": float("nan")}, {"span": float("inf")},
                 {"com": float("nan")}, {"com": float("inf")},
@@ -333,14 +333,14 @@ def test_ewm_decay_must_be_finite():
 
 
 def test_quantile_nan_q_rejected():
-    """q=NaN: pandas silently emits an all-NaN column; volas rejects (C4
+    """q=NaN: pandas silently emits an all-NaN column; volas rejects (
     fail-loud, pinned divergence)."""
     with pytest.raises(ValueError):
         VS.rolling(3).quantile(float("nan"))
 
 
 def test_window_param_irep_and_boundaries():
-    """I-rep + V census pins: np.int64 windows work; a window larger than the
+    """NumPy integers work as window sizes. A window larger than the
     data degrades gracefully to expanding-like (min_periods still gates);
     window == len is exact; bool window is accepted as int 1 (python bool IS
     an int subclass; volas keeps int-parameter behaviour uniform — a pinned
@@ -353,8 +353,8 @@ def test_window_param_irep_and_boundaries():
 
 
 def test_window_and_dt_on_empty_and_allna():
-    """N2 / N3 states: every kernel family handles the empty and the all-NA
-    column without panicking (P7) and with the right shapes."""
+    """Every kernel family handles the empty and the all-NA
+    column without panicking and with the right shapes."""
     e = volas.DataFrame({"x": np.array([], dtype=float)})["x"]
     assert len(e.rolling(3).median()) == 0
     assert len(e.ewm(span=2).mean()) == 0
@@ -371,11 +371,11 @@ def test_window_and_dt_on_empty_and_allna():
     assert nat.dt.day_name().isna().to_list() == [True, True]
 
 
-def test_frame_window_stale_guard_and_e6():
-    """Layer 2 (SA2-3): a frame-level window aggregation is a BULK read — on a
+def test_frame_window_guard_and_series_parity():
+    """A frame-level window aggregation is a BULK read. On a
     stale frame (post-append, pre-fulfill) it must carry the same fulfill
-    guard as to_numpy / iloc (# equivalence:E8), instead of silently
-    aggregating the stale cached-directive column as data. And E6: every
+    guard as to_numpy / iloc (# equivalence:guard symmetry), instead of silently
+    aggregating the stale cached-directive column as data. And Frame and Series parity: every
     frame window method equals its Series counterpart per column."""
     arr = {c: 100 + rng.normal(0, 1, 60).cumsum()
            for c in ("open", "high", "low", "close", "volume")}
@@ -387,7 +387,7 @@ def test_frame_window_stale_guard_and_e6():
     d.fulfill()
     out = d.rolling(3).mean()                    # fresh -> ok, incl. ma:5 as data
     assert "ma:5" in out.columns and not out.is_computed("ma:5")
-    # E6 across the FULL frame method set (machine loop, not spot checks)
+    # Frame and Series parity across the FULL frame method set (machine loop, not spot checks)
     df = volas.DataFrame({"a": arr["close"], "b": arr["open"]})
     for m in ("count", "nunique", "sum", "mean", "median", "min", "max",
               "var", "std", "sem", "skew", "kurt", "first", "last"):
@@ -511,7 +511,7 @@ def test_pairwise_window_ops_require_the_same_labels(op):
 
 
 def test_window_result_carries_name_and_index():
-    """C1: a window result keeps the source's name and row correspondence."""
+    """a window result keeps the source's name and row correspondence."""
     df = volas.DataFrame({"t": ["2021-01-01", "2021-01-02"], "v": [1.0, 2.0]})
     df["t"] = volas.to_datetime(df["t"])
     s = df.set_index("t")["v"]

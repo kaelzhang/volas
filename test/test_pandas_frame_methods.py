@@ -117,7 +117,7 @@ def test_set_index_moves_column_to_index():
 
 
 def test_set_index_rejects_na_int_and_str_labels():
-    # V16: an int/str index has no missing-label representation, so a column
+    # an int/str index has no missing-label representation, so a column
     # carrying volas.NA used to silently turn each NA into its physical
     # placeholder (0 / '') — an ordinary label that .loc could match. It raises;
     # a former missing label can never be looked up.

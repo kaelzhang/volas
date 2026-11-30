@@ -167,7 +167,7 @@ pub(super) fn dispatch(
             }
         }
 
-        // Group B convention-sensitive indicators (gap report §9).
+        // Group B convention-sensitive indicators.
         ("vortex", sub) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;

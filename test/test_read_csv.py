@@ -89,7 +89,7 @@ def test_mixed_int_and_float_upcasts(tmp_path):
 
 
 def test_blank_int_keeps_int_with_na(tmp_path):
-    # F35: an integral column with a blank cell keeps int64 + volas.NA (native-NA
+    # an integral column with a blank cell keeps int64 + volas.NA (native-NA
     # model, like the constructor) — NOT the legacy demote-to-float64 (pandas
     # numpy-backed does that; volas's own model is the oracle here).
     path = write_csv(tmp_path, "A,B\n1,1\n,2\n3,3\n")
@@ -107,7 +107,7 @@ def test_blank_int_keeps_int_with_na(tmp_path):
 
 @pytest.mark.parametrize('token', ['NA', 'null', 'N/A', 'NaN', 'None', 'nan'])
 def test_default_na_tokens_become_na(tmp_path, token):
-    # F35: the surrounding cells are integral, so the column stays int64 and the
+    # the surrounding cells are integral, so the column stays int64 and the
     # NA token becomes volas.NA (native-NA), not a float demotion.
     path = write_csv(tmp_path, f"A\n1\n{token}\n2\n")
     df = volas.read_csv(path)
@@ -215,7 +215,7 @@ def test_header_none_generates_positional_names(tmp_path):
 
 
 def test_custom_na_values(tmp_path):
-    # F35: the custom NA token in an integral column -> int64 + volas.NA.
+    # the custom NA token in an integral column -> int64 + volas.NA.
     path = write_csv(tmp_path, "A\n1\nMISSING\n3\n")
     df = volas.read_csv(path, na_values='MISSING')
     assert df['A'].dtype == 'int64'

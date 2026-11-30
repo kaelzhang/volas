@@ -1,4 +1,4 @@
-"""The f64-funnel contract matrix (P3-02).
+"""The f64-funnel contract matrix.
 
 The recurring contract gaps all had ONE root cause: the f64 funnel
 (`to_f64_vec` / `map_f64` / the row-major export) leaking into an API surface
@@ -8,7 +8,7 @@ module enumerates EVERY public funnel consumer and pins its classification, on
 BOTH a str and a datetime column:
 
   * ARITHMETIC      — a numeric-only op; must RAISE on str/datetime (no silent
-                      0.0 / NaN / epoch funnel). C4.
+                      0.0 / NaN / epoch funnel).
   * ORDER_BASED     — needs only a comparison, so it WORKS on any ordered dtype
                       (str lexically, datetime by instant), typed, no funnel.
   * EXPLICIT_BOUNDARY — an explicit export/cast; WORKS, producing a typed

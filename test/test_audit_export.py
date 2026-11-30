@@ -1,10 +1,10 @@
-"""Systematic audit — T8 (boundary): the export surface.
+"""Systematic audit — conversion and interchange (boundary): the export surface.
 
   Series.to_list / Series.to_numpy / __array__ / DataFrame.to_numpy
 
-These leave the volas type-system, so the internal "no object dtype" lock (C3)
+These leave the volas type-system, so the internal "no object dtype" lock
 does NOT bind here — an object array at the boundary is legitimate (owner ruling,
-P2-01: to_numpy/to_pandas exist to produce system-external objects). Oracle is
+to_numpy/to_pandas exist to produce system-external objects). Oracle is
 `# pandas` for the export shape/values.
 
   * to_list — fully contract-clear: a python list, missing -> the volas.NA
@@ -41,7 +41,7 @@ def _present_values(d: str, n: str):
 
 
 # --- to_list: dtype-specific NA representation, full D×N --------------------
-# Per the C2 contract the NA *surface* is dtype-specific by design: float holes
+# The NA *surface* is dtype-specific by design: float holes
 # stay np.nan (NaN-as-NA), every other dtype surfaces the volas.NA singleton
 # (validity bitmap / NaT). isna() unifies them; the scalar surface does not.
 @pytest.mark.parametrize("n", A.NA_STATES)
@@ -51,7 +51,7 @@ def test_to_list_matrix(d, n):
     lst = s.to_list()
     assert isinstance(lst, list)
     assert len(lst) == len(s)
-    # missing surfaces as nan for float (# C2 NaN-as-NA), else as volas.NA.
+    # missing surfaces as nan for float, else as volas.NA.
     if d in ("f64", "f32"):
         miss = [isinstance(x, float) and math.isnan(x) for x in lst]
     else:
@@ -72,7 +72,7 @@ def test_to_numpy_series_no_na(d, n):
     assert isinstance(arr, np.ndarray)
     assert arr.shape == (len(s),)
     if d == "datetime":
-        assert arr.dtype.kind == "M"          # datetime64, value detail in T12
+        assert arr.dtype.kind == "M"          # datetime64, value detail in datetime scalars
     elif d in ("f64", "f32", "i64", "i32", "bool"):
         assert [float(x) for x in arr.tolist()] == [float(v) for v in A._PRESENT[d][: len(s)]]
     else:  # str
@@ -124,6 +124,6 @@ def test_to_numpy_frame(f):
     elif f == "homogeneous":
         assert arr.tolist() == [[1.0, 4.0], [2.0, 5.0], [3.0, 6.0]]
     else:
-        # mixed-kind -> a boundary object array (C3 does not bind on export).
+        # mixed-kind -> a boundary object array.
         assert arr.dtype == object
         assert [row[0] for row in arr.tolist()] == [1.0, 2.0, 3.0]

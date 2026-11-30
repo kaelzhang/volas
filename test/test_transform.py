@@ -1,4 +1,4 @@
-"""shift / diff / fillna / dropna / sort_index / reset_index (PD-7/8/9/10).
+"""shift, diff, fillna, dropna, sort_index, and reset_index.
 
 Expected values are inlined (pandas semantics, hand-computed) so the suite is
 pandas-free; the exhaustive vs-pandas parity lives in ``test_pandas_series_methods``.

@@ -1,4 +1,4 @@
-"""Contract #25: integer overflow raises, identically in debug and release builds.
+"""integer overflow raises, identically in debug and release builds.
 
 pandas / NumPy wrap int64 arithmetic silently (``max + 1 == min``); volas raises an
 ``OverflowError`` instead, from every integer kernel: element-wise ``+ - *``, the

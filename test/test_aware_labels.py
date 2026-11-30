@@ -1,7 +1,7 @@
 """One rule for what a datetime row label is, read and written back. `df.index` is the
 row labels as a NumPy array: an aware index exports its UTC instants as `datetime64[ns]`
 (NumPy has no zone slot), while a row's `.name` / a cell is an aware `Timestamp`. A label
-written follows contract #17 — an aware value is an instant, a naive `Timestamp` /
+written follows index label rules — an aware value is an instant, a naive `Timestamp` /
 `datetime` / string a wall clock (a naive / aware mix raises) — and a raw epoch-ns count
 (an integer or a NumPy `datetime64`, the form instants are exported in) is read in the
 frame's own zone, so a label read back from `.index` is the same label."""

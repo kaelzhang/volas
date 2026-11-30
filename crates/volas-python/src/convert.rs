@@ -430,7 +430,7 @@ pub(crate) fn scalar_to_py(py: Python<'_>, col: &Column, i: usize) -> PyResult<P
         }
         ColumnView::Str(v, val) if val.is_valid(i) => v.get(i).into_pyobject(py).unwrap().into_any().unbind(),
         ColumnView::I64(..) | ColumnView::I32(..) | ColumnView::Bool(..) | ColumnView::Str(..) => na(py),
-        // O1 (-> B): a datetime cell is a volas.Timestamp (matching the index-label
+        // a datetime cell is a volas.Timestamp (matching the index-label
         // scalar type and pandas); a NaT cell is volas.NA (the unified missing
         // singleton). A column holds UTC instants, so the cell is UTC-aware.
         ColumnView::Datetime(v) if v[i] == i64::MIN => na(py),
@@ -648,8 +648,8 @@ pub(crate) fn labels_zone(labels: &Bound<'_, PyAny>) -> PyResult<Option<Tz>> {
 /// integer is epoch-ns.
 pub(crate) fn parse_ts_in_tz(key: &Bound<'_, PyAny>, tz: &Tz) -> PyResult<i64> {
     // None is not a constructable instant: volas has no NaT scalar — a missing
-    // instant is volas.NA (decision 2 / D2). A clean ValueError, never a label
-    // KeyError (F16).
+    // instant is volas.NA. A clean ValueError, never a label
+    // KeyError.
     if key.is_none() {
         return Err(PyValueError::new_err(
             "None is not a valid timestamp; a missing instant is volas.NA",
@@ -667,10 +667,10 @@ pub(crate) fn parse_ts_in_tz(key: &Bound<'_, PyAny>, tz: &Tz) -> PyResult<i64> {
         return datetime::parse_ns_in_tz(&s, tz).map_err(pyerr);
     }
     // A stdlib `datetime.datetime` / `datetime.date` — and their subclasses,
-    // notably `pd.Timestamp` and `pd.NaT` (F15/F23): read from its components
+    // notably `pd.Timestamp` and `pd.NaT`: read from its components
     // (exact to the nanosecond, any second-precision offset) — an aware value at
     // its own offset, a naive one as a wall clock in `tz`. `pd.NaT` has no
-    // components -> a clean ValueError (decision 2), not a label KeyError.
+    // components -> a clean ValueError, not a label KeyError.
     if key.is_instance_of::<pyo3::types::PyDate>() {
         return crate::scalar::datetime_instant(key, tz);
     }
@@ -680,7 +680,7 @@ pub(crate) fn parse_ts_in_tz(key: &Bound<'_, PyAny>, tz: &Tz) -> PyResult<i64> {
         if !key.is_exact_instance_of::<pyo3::types::PyInt>() && is_bool_scalar(key) {
             return Err(not_a_timestamp(key));
         }
-        // i64::MIN is the NaT sentinel (D2): a missing instant is volas.NA, not a
+        // i64::MIN is the NaT sentinel: a missing instant is volas.NA, not a
         // constructable timestamp. Reject it here — the single chokepoint for
         // Timestamp(...), datetime cell writes and datetime label lookups — so a
         // raw NaT can never become a civil timestamp (which would render "NaT"

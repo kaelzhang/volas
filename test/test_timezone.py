@@ -1,4 +1,4 @@
-"""Per-frame timezone ingestion + tz_localize/convert + matching (audit PD-20).
+"""Per-frame timezone ingestion, localization, conversion, and matching.
 
 Timezone handling is pandas-aligned: parse a column to UTC instants with
 :func:`volas.to_datetime`, promote it to the index with ``set_index``, then tag the display

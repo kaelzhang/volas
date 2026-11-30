@@ -62,7 +62,7 @@ def test_padded_na_participates_in_missing_methods():
     assert len(out.dropna()) == 2  # the padded row is dropped
 
 
-# --- R4-P2-01: an EXTRA column is rejected (a missing one is padded above) ---
+# --- an EXTRA column is rejected (a missing one is padded above) ---
 
 
 def test_append_extra_column_is_rejected():

@@ -1,9 +1,9 @@
-"""Systematic audit — §6.1 public-API manifest + completeness meta-test.
+"""Systematic audit — public-API manifest + completeness meta-test.
 
 Every public symbol (class member or top-level) MUST have a disposition:
-  - a SUBJECT id (T0..T13 / "Row") -> it is audited by that subject's matrix;
+  - an audit subject -> it is audited by that subject's matrix;
   - "ignore:<reason>"             -> deliberately not matrixed (protocol/trivial);
-  - "remove"                      -> §6.6, should be deleted from the public surface.
+  - "remove"                      -> intentionally absent from the public surface.
 
 The meta-test asserts runtime-surface == classified-surface (no unknown symbol,
 no orphan classification), so a new/renamed public API can never silently escape
@@ -34,97 +34,97 @@ def _ops(*sets, subject):
 # --- the manifest: {class: {member: disposition}} --------------------------
 CLASSIFICATION: dict[str, dict[str, str]] = {
     "DataFrame": {
-        **_ops(_COMPARE, subject="T3"),
-        "__new__": "T9", "__getitem__": "T7", "__setitem__": "T7",
-        "__hash__": "ignore:object identity", "__bool__": "T0", "__len__": "T0",
-        "__contains__": "T0", "__iter__": "T0", "__repr__": "T0", "__str__": "T0",
-        "_repr_html_": "T0", "to_string": "T0",
-        "abs": "T1", "round": "T1", "clip": "T1", "cumsum": "T1", "cummax": "T1",
-        "cummin": "T1", "cumprod": "T1", "shift": "T1", "diff": "T1", "ffill": "T1", "bfill": "T1",
-        "count": "T2", "sem": "T2", "skew": "T2", "kurt": "T2", "describe": "T2",
-        # F8 closed: the core per-column reductions, landed.
-        **{m: "T2" for m in ("sum", "mean", "min", "max", "prod", "var", "std",
+        **_ops(_COMPARE, subject="binary operations"),
+        "__new__": "construction", "__getitem__": "indexing", "__setitem__": "indexing",
+        "__hash__": "ignore:object identity", "__bool__": "metadata", "__len__": "metadata",
+        "__contains__": "metadata", "__iter__": "metadata", "__repr__": "metadata", "__str__": "metadata",
+        "_repr_html_": "metadata", "to_string": "metadata",
+        "abs": "elementwise", "round": "elementwise", "clip": "elementwise", "cumsum": "elementwise", "cummax": "elementwise",
+        "cummin": "elementwise", "cumprod": "elementwise", "shift": "elementwise", "diff": "elementwise", "ffill": "elementwise", "bfill": "elementwise",
+        "count": "reductions", "sem": "reductions", "skew": "reductions", "kurt": "reductions", "describe": "reductions",
+        # Core per-column reductions.
+        **{m: "reductions" for m in ("sum", "mean", "min", "max", "prod", "var", "std",
                              "median", "quantile", "idxmax", "idxmin", "all",
                              "any", "nunique")},
-        **{m: "T6" for m in ("value_counts", "mode", "nlargest", "nsmallest",
+        **{m: "ordering" for m in ("value_counts", "mode", "nlargest", "nsmallest",
                              "drop_duplicates", "duplicated")},
-        **{m: "T3" for m in ("isin", "replace")},
-        **{m: "T1" for m in ("interpolate", "rolling", "expanding", "ewm")},
-        "corr": "T3", "cov": "T3",
-        "fillna": "T4", "where": "T4", "mask": "T4", "dropna": "T4",
-        "isna": "T5", "notna": "T5",
-        "sort_index": "T6", "rank": "T6", "drop": "T6", "reset_index": "T6", "set_index": "T6",
-        "iloc": "T7", "loc": "T7", "at": "T7", "iat": "T7",
-        "to_numpy": "T8", "to_pandas": "T8", "to_csv": "T8", "astype": "T8",
-        "fill_into": "T8",
-        "to_arrow": "T8", "from_arrow": "T8", "from_pandas": "T8", "__arrow_c_stream__": "T8",
-        "exec": "T11",
-        "cumulate": "T10", "append": "T10", "fulfill": "T10",
-        "tz": "T13", "tz_localize": "T13", "tz_convert": "T13",
+        **{m: "binary operations" for m in ("isin", "replace")},
+        **{m: "elementwise" for m in ("interpolate", "rolling", "expanding", "ewm")},
+        "corr": "binary operations", "cov": "binary operations",
+        "fillna": "fills and masks", "where": "fills and masks", "mask": "fills and masks", "dropna": "fills and masks",
+        "isna": "missingness", "notna": "missingness",
+        "sort_index": "ordering", "rank": "ordering", "drop": "ordering", "reset_index": "ordering", "set_index": "ordering",
+        "iloc": "indexing", "loc": "indexing", "at": "indexing", "iat": "indexing",
+        "to_numpy": "conversion and interchange", "to_pandas": "conversion and interchange", "to_csv": "conversion and interchange", "astype": "conversion and interchange",
+        "fill_into": "conversion and interchange",
+        "to_arrow": "conversion and interchange", "from_arrow": "conversion and interchange", "from_pandas": "conversion and interchange", "__arrow_c_stream__": "conversion and interchange",
+        "exec": "directives",
+        "cumulate": "state and mutation", "append": "state and mutation", "fulfill": "state and mutation",
+        "tz": "timezones", "tz_localize": "timezones", "tz_convert": "timezones",
         "_set_index_tz": "ignore:interop-internal (from_pandas tz tagging)",
-        "copy": "T0", "equals": "T0", "rename": "T0",
-        "columns": "T0", "shape": "T0", "index": "T0", "dtypes": "T0",
-        "is_computed": "T0", "ready": "T0",
+        "copy": "metadata", "equals": "metadata", "rename": "metadata",
+        "columns": "metadata", "shape": "metadata", "index": "metadata", "dtypes": "metadata",
+        "is_computed": "metadata", "ready": "metadata",
         "_physical_height": "ignore:windowed-internal (memory-bound test hook)",
-        "head": "T6", "tail": "T6",
-        # decision 1 (2026-06-11) REVERSED the §6.6 removal: get_column is the
+        "head": "ordering", "tail": "ordering",
+        # get_column is the
         # compute-free safe accessor — df[name] EXECUTES a directive when the
         # name is not an existing column (an injection surface for external
         # names); get_column only fetches, KeyError otherwise. Kept + documented.
-        "get_column": "T7",
+        "get_column": "indexing",
     },
     "Series": {
-        **_ops(_COMPARE, _ARITH, _LOGIC, subject="T3"),
-        "__new__": "ignore:no public Series constructor", "__getitem__": "T7", "__setitem__": "T7",
-        "__hash__": "ignore:object identity", "__bool__": "T0", "__len__": "T0",
-        "__array__": "T8", "__repr__": "T0", "__str__": "T0", "to_string": "T0",
-        "abs": "T1", "round": "T1", "clip": "T1", "cumsum": "T1", "cummax": "T1",
-        "cummin": "T1", "cumprod": "T1", "shift": "T1", "diff": "T1", "ffill": "T1", "bfill": "T1",
-        "acos": "T1", "asin": "T1", "atan": "T1", "ceil": "T1", "cos": "T1", "cosh": "T1",
-        "exp": "T1", "floor": "T1", "ln": "T1", "log10": "T1", "sin": "T1", "sinh": "T1",
-        "sqrt": "T1", "tan": "T1", "tanh": "T1",
-        "sum": "T2", "mean": "T2", "prod": "T2", "min": "T2", "max": "T2", "var": "T2",
-        "std": "T2", "median": "T2", "sem": "T2", "skew": "T2", "kurt": "T2", "count": "T2",
-        "nunique": "T2", "any": "T2", "all": "T2", "idxmax": "T2", "idxmin": "T2",
-        "quantile": "T2", "describe": "T2",
-        "corr": "T3", "cov": "T3",
-        "fillna": "T4", "where": "T4", "mask": "T4", "dropna": "T4",
-        "isna": "T5", "notna": "T5",
-        "sort_values": "T6", "rank": "T6", "unique": "T6", "head": "T6", "tail": "T6",
-        "iloc": "T7", "loc": "T7",
-        "to_numpy": "T8", "to_list": "T8", "astype": "T8", "to_pandas": "T8",
-        "to_arrow": "T8", "from_arrow": "T8",
-        "__arrow_c_array__": "T8", "__arrow_c_schema__": "T8",
-        "__dlpack__": "T8", "__dlpack_device__": "T8",
-        "name": "T0", "dtype": "T0", "index": "T0", "shape": "T0", "equals": "T0",
-        "tz": "T13", "tz_localize": "T13", "tz_convert": "T13",
-        "dt": "T15",
+        **_ops(_COMPARE, _ARITH, _LOGIC, subject="binary operations"),
+        "__new__": "ignore:no public Series constructor", "__getitem__": "indexing", "__setitem__": "indexing",
+        "__hash__": "ignore:object identity", "__bool__": "metadata", "__len__": "metadata",
+        "__array__": "conversion and interchange", "__repr__": "metadata", "__str__": "metadata", "to_string": "metadata",
+        "abs": "elementwise", "round": "elementwise", "clip": "elementwise", "cumsum": "elementwise", "cummax": "elementwise",
+        "cummin": "elementwise", "cumprod": "elementwise", "shift": "elementwise", "diff": "elementwise", "ffill": "elementwise", "bfill": "elementwise",
+        "acos": "elementwise", "asin": "elementwise", "atan": "elementwise", "ceil": "elementwise", "cos": "elementwise", "cosh": "elementwise",
+        "exp": "elementwise", "floor": "elementwise", "ln": "elementwise", "log10": "elementwise", "sin": "elementwise", "sinh": "elementwise",
+        "sqrt": "elementwise", "tan": "elementwise", "tanh": "elementwise",
+        "sum": "reductions", "mean": "reductions", "prod": "reductions", "min": "reductions", "max": "reductions", "var": "reductions",
+        "std": "reductions", "median": "reductions", "sem": "reductions", "skew": "reductions", "kurt": "reductions", "count": "reductions",
+        "nunique": "reductions", "any": "reductions", "all": "reductions", "idxmax": "reductions", "idxmin": "reductions",
+        "quantile": "reductions", "describe": "reductions",
+        "corr": "binary operations", "cov": "binary operations",
+        "fillna": "fills and masks", "where": "fills and masks", "mask": "fills and masks", "dropna": "fills and masks",
+        "isna": "missingness", "notna": "missingness",
+        "sort_values": "ordering", "rank": "ordering", "unique": "ordering", "head": "ordering", "tail": "ordering",
+        "iloc": "indexing", "loc": "indexing",
+        "to_numpy": "conversion and interchange", "to_list": "conversion and interchange", "astype": "conversion and interchange", "to_pandas": "conversion and interchange",
+        "to_arrow": "conversion and interchange", "from_arrow": "conversion and interchange",
+        "__arrow_c_array__": "conversion and interchange", "__arrow_c_schema__": "conversion and interchange",
+        "__dlpack__": "conversion and interchange", "__dlpack_device__": "conversion and interchange",
+        "name": "metadata", "dtype": "metadata", "index": "metadata", "shape": "metadata", "equals": "metadata",
+        "tz": "timezones", "tz_localize": "timezones", "tz_convert": "timezones",
+        "dt": "datetime accessors",
         # the owner-confirmed align cluster, landed:
-        **{m: "T6" for m in ("value_counts", "mode", "nlargest", "nsmallest",
+        **{m: "ordering" for m in ("value_counts", "mode", "nlargest", "nsmallest",
                              "drop_duplicates", "duplicated", "sort_index",
                              "is_monotonic_increasing", "is_monotonic_decreasing",
                              "is_unique")},
-        **{m: "T3" for m in ("isin", "between", "replace")},
-        **{m: "T1" for m in ("interpolate",)},
-        **{m: "T0" for m in ("reset_index", "rename", "copy", "to_frame",
+        **{m: "binary operations" for m in ("isin", "between", "replace")},
+        **{m: "elementwise" for m in ("interpolate",)},
+        **{m: "metadata" for m in ("reset_index", "rename", "copy", "to_frame",
                              "to_dict", "items")},
-        "iat": "T7", "at": "T7",
-        **{m: "T1" for m in ("rolling", "expanding", "ewm")},
+        "iat": "indexing", "at": "indexing",
+        **{m: "elementwise" for m in ("rolling", "expanding", "ewm")},
     },
     "Row": {
         "__new__": "ignore:no public Row constructor",
         "__getitem__": "Row", "name": "Row", "to_numpy": "Row", "to_dict": "Row",
-        "__repr__": "T0", "__str__": "T0", "to_string": "T0",
+        "__repr__": "metadata", "__str__": "metadata", "to_string": "metadata",
     },
     "Timestamp": {
-        **_ops(_COMPARE, subject="T12"),
-        "__add__": "T12", "__sub__": "T12", "__radd__": "T12", "__rsub__": "T12",
-        "__new__": "T9", "__hash__": "T12", "__repr__": "T0", "__str__": "T0",
-        "year": "T12", "month": "T12", "day": "T12", "hour": "T12", "minute": "T12",
-        "second": "T12", "weekday": "T12", "strftime": "T12",
-        "to_numpy": "T12", "to_pydatetime": "T12", "value": "T12", "tz": "T12",
-        # F21 align backlog, landed (pandas-parity datetime surface):
-        **{m: "T12" for m in (
+        **_ops(_COMPARE, subject="datetime scalars"),
+        "__add__": "datetime scalars", "__sub__": "datetime scalars", "__radd__": "datetime scalars", "__rsub__": "datetime scalars",
+        "__new__": "construction", "__hash__": "datetime scalars", "__repr__": "metadata", "__str__": "metadata",
+        "year": "datetime scalars", "month": "datetime scalars", "day": "datetime scalars", "hour": "datetime scalars", "minute": "datetime scalars",
+        "second": "datetime scalars", "weekday": "datetime scalars", "strftime": "datetime scalars",
+        "to_numpy": "datetime scalars", "to_pydatetime": "datetime scalars", "value": "datetime scalars", "tz": "datetime scalars",
+        # Pandas-compatible datetime operations.
+        **{m: "datetime scalars" for m in (
             "microsecond", "nanosecond", "quarter", "dayofweek", "day_of_week",
             "isoweekday", "dayofyear", "day_of_year", "week", "weekofyear",
             "isocalendar", "days_in_month", "daysinmonth", "is_month_start",
@@ -138,29 +138,29 @@ CLASSIFICATION: dict[str, dict[str, str]] = {
     },
     "TimeFrame": {
         "__new__": "ignore:no public TimeFrame constructor",
-        "__repr__": "T0", "__str__": "T0",
-        **{p: "T10" for p in ("s1", "m1", "m3", "m5", "m15", "m30", "H1", "H2", "H4",
+        "__repr__": "metadata", "__str__": "metadata",
+        **{p: "state and mutation" for p in ("s1", "m1", "m3", "m5", "m15", "m30", "H1", "H2", "H4",
                               "H6", "H8", "H12", "D1", "D3", "W1", "M1", "Y1")},
     },
     "NAType": {
-        "__new__": "ignore:singleton", "__bool__": "T0", "__repr__": "T0",
+        "__new__": "ignore:singleton", "__bool__": "metadata", "__repr__": "metadata",
     },
-    "DataFrameILoc": {"__getitem__": "T7", "__setitem__": "T7", "__new__": "ignore:accessor"},
-    "DataFrameLoc": {"__getitem__": "T7", "__setitem__": "T7", "__new__": "ignore:accessor"},
-    "DataFrameIat": {"__getitem__": "T7", "__setitem__": "T7", "__new__": "ignore:accessor"},
-    "DataFrameAt": {"__getitem__": "T7", "__setitem__": "T7", "__new__": "ignore:accessor"},
-    "SeriesILoc": {"__getitem__": "T7", "__new__": "ignore:accessor"},
-    "SeriesLoc": {"__getitem__": "T7", "__new__": "ignore:accessor"},
+    "DataFrameILoc": {"__getitem__": "indexing", "__setitem__": "indexing", "__new__": "ignore:accessor"},
+    "DataFrameLoc": {"__getitem__": "indexing", "__setitem__": "indexing", "__new__": "ignore:accessor"},
+    "DataFrameIat": {"__getitem__": "indexing", "__setitem__": "indexing", "__new__": "ignore:accessor"},
+    "DataFrameAt": {"__getitem__": "indexing", "__setitem__": "indexing", "__new__": "ignore:accessor"},
+    "SeriesILoc": {"__getitem__": "indexing", "__new__": "ignore:accessor"},
+    "SeriesLoc": {"__getitem__": "indexing", "__new__": "ignore:accessor"},
     # window aggregator results (like the indexers: in the stub for typing, not
     # in the runtime __all__ — reached only through rolling()/expanding()/ewm()).
-    "Rolling": {**{m: "T14" for m in ("count", "nunique", "sum", "mean", "median", "min", "max", "var", "std", "sem", "skew", "kurt", "quantile", "rank", "first", "last")},
-                "corr": "T14", "cov": "T14", "__new__": "ignore:accessor"},
-    "Expanding": {**{m: "T14" for m in ("count", "nunique", "sum", "mean", "median", "min", "max", "var", "std", "sem", "skew", "kurt", "quantile", "rank", "first", "last")},
-                  "corr": "T14", "cov": "T14", "__new__": "ignore:accessor"},
-    "Ewm": {**{m: "T14" for m in ("mean", "sum", "var", "std", "corr", "cov")},
+    "Rolling": {**{m: "window methods" for m in ("count", "nunique", "sum", "mean", "median", "min", "max", "var", "std", "sem", "skew", "kurt", "quantile", "rank", "first", "last")},
+                "corr": "window methods", "cov": "window methods", "__new__": "ignore:accessor"},
+    "Expanding": {**{m: "window methods" for m in ("count", "nunique", "sum", "mean", "median", "min", "max", "var", "std", "sem", "skew", "kurt", "quantile", "rank", "first", "last")},
+                  "corr": "window methods", "cov": "window methods", "__new__": "ignore:accessor"},
+    "Ewm": {**{m: "window methods" for m in ("mean", "sum", "var", "std", "corr", "cov")},
             "__new__": "ignore:accessor"},
     "DatetimeAccessor": {
-        **{m: "T15" for m in (
+        **{m: "datetime accessors" for m in (
             "year", "month", "day", "hour", "minute", "second", "microsecond",
             "nanosecond", "dayofweek", "day_of_week", "weekday", "dayofyear",
             "day_of_year", "quarter", "days_in_month", "daysinmonth",
@@ -171,17 +171,17 @@ CLASSIFICATION: dict[str, dict[str, str]] = {
         )},
         "__new__": "ignore:accessor",
     },
-    "RollingFrame": {**{m: "T14" for m in ("count", "nunique", "sum", "mean", "median", "min", "max", "var", "std", "sem", "skew", "kurt", "quantile", "rank", "first", "last")}, "__new__": "ignore:accessor"},
-    "ExpandingFrame": {**{m: "T14" for m in ("count", "nunique", "sum", "mean", "median", "min", "max", "var", "std", "sem", "skew", "kurt", "quantile", "rank", "first", "last")}, "__new__": "ignore:accessor"},
-    "EwmFrame": {**{m: "T14" for m in ("mean", "sum", "var", "std")},
+    "RollingFrame": {**{m: "window methods" for m in ("count", "nunique", "sum", "mean", "median", "min", "max", "var", "std", "sem", "skew", "kurt", "quantile", "rank", "first", "last")}, "__new__": "ignore:accessor"},
+    "ExpandingFrame": {**{m: "window methods" for m in ("count", "nunique", "sum", "mean", "median", "min", "max", "var", "std", "sem", "skew", "kurt", "quantile", "rank", "first", "last")}, "__new__": "ignore:accessor"},
+    "EwmFrame": {**{m: "window methods" for m in ("mean", "sum", "var", "std")},
                  "__new__": "ignore:accessor"},
     "DirectiveError": {}, "DirectiveSyntaxError": {}, "DirectiveValueError": {},
 }
 
 TOPLEVEL = {
-    "read_csv": "T8", "to_datetime": "T8",
-    "tz_database": "T13",
-    "directive_stringify": "T11", "directive_lookback": "T11",
+    "read_csv": "conversion and interchange", "to_datetime": "conversion and interchange",
+    "tz_database": "timezones",
+    "directive_stringify": "directives", "directive_lookback": "directives",
     "__version__": "ignore:package metadata",
     "NA": "ignore:singleton instance — NAType audited as a class",
 }
@@ -210,7 +210,7 @@ def _resolve(name: str):
 
 
 def test_every_public_symbol_has_a_disposition():
-    """No unknown public symbol, no orphan classification (§6.1)."""
+    """No unknown public symbol, no orphan classification."""
     problems = []
     for cls_name, mapping in CLASSIFICATION.items():
         cls = _resolve(cls_name)
@@ -244,11 +244,11 @@ def test_no_unclassified_class_on_the_surface():
 
 
 def test_removals_landed_and_reversal_kept():
-    """§6.6 dispositions, final state: unify / tolist are REMOVED from the
-    runtime surface; get_column was REVERSED to keep (decision 1: the
+    """The removed unify and tolist methods are absent from the
+    runtime surface. get_column is kept as the
     compute-free safe accessor vs df[name]'s directive execution)."""
     import volas
     assert not hasattr(volas.TimeFrame, "unify")
     assert not hasattr(volas.DataFrame({"x": [1]})["x"], "tolist")
     assert hasattr(volas.DataFrame({"x": [1]}), "get_column")
-    assert CLASSIFICATION["DataFrame"]["get_column"] == "T7"
+    assert CLASSIFICATION["DataFrame"]["get_column"] == "indexing"

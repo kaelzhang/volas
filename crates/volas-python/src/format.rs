@@ -51,7 +51,7 @@ pub(crate) fn cell_to_csv(
     }
 }
 
-/// RFC-4180-escape a CSV field (F38): a field containing the separator, a
+/// RFC-4180-escape a CSV field: a field containing the separator, a
 /// double-quote, or a line break is wrapped in double quotes with inner quotes
 /// doubled — otherwise volas's own read_csv (or any CSV reader) cannot parse
 /// the file back (silent structural corruption).

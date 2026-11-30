@@ -47,7 +47,7 @@ def test_series_nunique_parity():
 # --- unique ------------------------------------------------------------------
 
 def test_series_unique_int_order():
-    # appearance order, no NA -> a Series keeping int64 (C1)
+    # appearance order, no NA -> a Series keeping int64
     u = _s([3, 1, 3, 1, 2]).unique()
     assert u.dtype == 'int64' and u.to_list() == [3, 1, 2]
 

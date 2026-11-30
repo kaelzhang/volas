@@ -1,4 +1,4 @@
-"""Contract C4 + Q2 — explicit `astype` from str to a numeric dtype PARSES each
+"""explicit `astype` from str to a numeric dtype PARSES each
 cell (astype is an explicit cast, not an implicit op): a valid numeric string
 converts, an empty / missing cell becomes NA, and any other non-empty string
 raises. It must never silently funnel a str column to all-NaN (the old

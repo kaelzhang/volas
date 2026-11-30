@@ -1,11 +1,11 @@
-"""Systematic audit — the I-axis (index) census (P8 §6.8; reviews CG-1).
+"""Systematic audit — the I-axis (index) census.
 
 Label matching via .loc across index kinds (str / int64 / datetime), and the
 high-risk index shapes (missing label, duplicate label, datetime partial-string).
 Result: full-label lookup is sound across all kinds; the gaps are partial-string
-datetime indexing (F28) and duplicate-label .loc (F34).
+datetime indexing and duplicate-label .loc.
 
-Cell IDs:  T7.loc/I=<kind> · T7.loc/I=dup · T7.loc/I=partial-str
+Cell IDs:  indexing.loc/I=<kind> · indexing.loc/I=dup · indexing.loc/I=partial-str
 """
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ def test_loc_datetime_index():
     assert df.loc["2021-02-15"]["v"] == 2.0                    # full-date string label
 
 
-# F28 (FIXED): partial-string datetime indexing — a year/month string selects
+# partial-string datetime indexing — a year/month string selects
 # the period's rows (pandas parity); a missing period is a clean KeyError.
 def test_loc_datetime_partial_string():
     assert _dt_indexed().loc["2021-02"].shape == (1, 1)        # the whole month
@@ -55,9 +55,9 @@ def test_loc_datetime_partial_string():
         _dt_indexed().loc["2022"]                              # empty period
 
 
-# F34 (decision 1B, FIXED with a refinement): set_index REJECTS a duplicate-label
+# set_index REJECTS a duplicate-label
 # int64/str column at creation (label access assumes unique labels — the same
-# creation-time guard as the NA-label rule V16), a datetime one too — consecutive or
+# creation-time guard as the missing-label rule), a datetime one too — consecutive or
 # not; only the fine bars a cumulation is fed keep their re-send semantics.
 def test_set_index_rejects_duplicate_labels():
     with pytest.raises((ValueError, KeyError)):

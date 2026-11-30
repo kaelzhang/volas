@@ -1,18 +1,18 @@
-"""Systematic audit — T15 (dt): the `Series.dt` datetime accessor.
+"""Systematic audit — datetime accessors (dt): the `Series.dt` datetime accessor.
 
 Owner ruling 2026-06-12: fully pandas-aligned, Series-only (no DataFrame.dt).
 Every member is differential-tested against pandas on the same instants; the
 NaT row pins volas's one deliberate divergence — a missing element yields NA in
-EVERY component (# C2), where numpy-backed pandas degrades (float64 + NaN for
+EVERY component, where numpy-backed pandas degrades (float64 + NaN for
 ints, False for predicates, NaT-as-False truthiness).
 
 Deliberately absent members (contract waivers, pinned below):
-  date / time / timetz / to_pydatetime — object-returning (# C3)
+  date / time / timetz / to_pydatetime — object-returning
   to_period / freq                     — period dtype out-of-scope
   tz_localize / tz_convert             — a column holds UTC instants; a display
                                          zone lives on the index/scalar
 
-Cell IDs:  T15.<member> · T15.guard · T15.waiver
+Cell IDs:  datetime accessors.<member> · datetime accessors.guard · datetime accessors.waiver
 """
 
 from __future__ import annotations
@@ -45,12 +45,12 @@ _BOOL_PROPS = ("is_month_start", "is_month_end", "is_quarter_start",
 def test_dt_int_component(prop):
     v, p = _pair()
     got, want = getattr(v.dt, prop), getattr(p.dt, prop).tolist()
-    assert got.dtype == "int64"                       # native-NA int (# C2)
+    assert got.dtype == "int64"                       # native-NA int
     for g, w, m in zip(got.to_list(), want, got.isna().to_list()):
         if m:
             assert g is NA                            # NaT -> NA (vs pandas NaN)
         else:
-            assert int(g) == int(w), f"T15.{prop}"
+            assert int(g) == int(w), f"datetime accessors.{prop}"
 
 
 @pytest.mark.parametrize("prop", _BOOL_PROPS)
@@ -62,7 +62,7 @@ def test_dt_bool_predicate(prop):
         if m:
             assert g is NA   # divergence pin: pandas numpy-bool says False at NaT
         else:
-            assert g is w, f"T15.{prop}[{i}]"
+            assert g is w, f"datetime accessors.{prop}[{i}]"
 
 
 @pytest.mark.parametrize("meth", ("day_name", "month_name"))
@@ -81,7 +81,7 @@ def test_dt_floor_ceil_round(meth, freq):
     got = getattr(v.dt, meth)(freq)
     want = getattr(p.dt, meth)(freq).tolist()
     assert got.dtype == "datetime64[ns]"
-    norm = lambda x: "<NA>" if str(x) == "NaT" else str(x)  # decision 2: NA prints <NA>
+    norm = lambda x: "<NA>" if str(x) == "NaT" else str(x)  # NA prints <NA>
     assert [norm(x) for x in got.to_list()] == [norm(x) for x in want]
 
 
@@ -126,7 +126,7 @@ def test_dt_isocalendar():
 def test_dt_tz_and_unit():
     v, _ = _pair()
     assert v.dt.tz == "UTC"         # a column holds UTC instants
-    assert v.dt.unit == "ns"        # the single storage unit (# D1)
+    assert v.dt.unit == "ns"        # the single storage unit
 
 
 def test_dt_preserves_name_and_index():
@@ -147,7 +147,7 @@ def test_dt_guard_non_datetime():
 
 def test_dt_waived_members_absent():
     """The contract-waived pandas members are deliberately NOT exposed:
-    object-returning (C3), period (out-of-scope), column tz (D3)."""
+    object-returning, period (out-of-scope), column tz."""
     v, _ = _pair()
     for m in ("date", "time", "timetz", "to_pydatetime", "to_period", "freq",
               "tz_localize", "tz_convert"):

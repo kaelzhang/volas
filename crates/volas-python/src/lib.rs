@@ -238,7 +238,7 @@ fn directive_stringify(directive: &str) -> PyResult<String> {
 fn directive_lookback(directive: &str) -> PyResult<usize> {
     // `parse` binds + validates, so a bad directive (e.g. `ma:0`) is rejected here
     // rather than yielding a "plausible" warm-up window that feeds a scheduler /
-    // cache before execution fails (P2-02 / V17).
+    // cache before execution fails.
     let node = parse(directive).map_err(directive_err)?;
     // Frame-blind: reject an unknown command / sub-command or a bare sub-requiring name.
     volas_directive::check_bare(&node).map_err(value_err)?;
@@ -356,7 +356,7 @@ fn volas_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.getattr("_unpickle")?.setattr("__module__", "volas_rs")?;
     m.add_class::<NaType>()?;
     // Machine-readable vocabularies for the systematic audit's external anchors
-    // (SPEC §6.3): the dtype set is generated FROM the Rust enum (a new dtype
+    //: the dtype set is generated FROM the Rust enum (a new dtype
     // auto-extends the audit matrix), and the directive command list comes from
     // the spec.rs registry (no hand-written command vocabulary).
     m.add(
@@ -370,7 +370,7 @@ fn volas_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "_directive_commands",
         volas_directive::spec::COMMANDS.to_vec(),
     )?;
-    // The commands usable as a bare name (the spec's fact the R17 ambiguity rule reads).
+    // The commands usable as a bare name when no column occupies that name.
     m.add(
         "_directive_bare_commands",
         volas_directive::spec::COMMANDS

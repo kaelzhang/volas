@@ -5,7 +5,7 @@
 //! Missing values use the f64 `NaN` sentinel — `i64` has none, so `is_missing`
 //! is always false there — matching pandas 3.0's default (non-nullable) dtypes.
 //! Integer arithmetic is checked (`checked_*`): an overflowing result is an
-//! [`overflow`] error in every build profile (contract #25), never a wrap (pandas /
+//! [`overflow`] error in every build profile, never a wrap (pandas /
 //! NumPy) and never a debug-only panic.
 
 #[cfg(test)]
@@ -36,8 +36,7 @@ pub trait Numeric: Copy + PartialOrd {
     /// decision in clip / where / mask / assignment.
     fn try_from_f64(x: f64) -> Option<Self>;
 
-    /// Checked add: `None` when an integer result overflows the type (contract #25:
-    /// integer overflow raises, identically in debug and release). A float never
+    /// Checked add: `None` when an integer result overflows the type. A float never
     /// overflows here — IEEE gives `±inf` — so the float impls are always `Some`.
     fn checked_add(self, other: Self) -> Option<Self>;
     /// Checked subtract (see [`checked_add`](Self::checked_add)).
@@ -49,7 +48,7 @@ pub trait Numeric: Copy + PartialOrd {
 }
 
 /// The error every checked integer kernel raises when a result leaves its dtype's
-/// range (contract #25) — pandas / NumPy wrap silently instead.
+/// range — pandas / NumPy wrap silently instead.
 pub fn overflow(dtype: DType, op: &str) -> VolasError {
     VolasError::Overflow(format!(
         "{dtype} overflow in {op}; integer results never wrap — cast to float64 first \
@@ -255,19 +254,19 @@ pub fn binary_supertype(a: DType, b: DType) -> DType {
 // --- int64 <-> float exactness (the one owner of the range / exactness rule) ---
 //
 // Two distinct questions, both answered only here:
-// - STORAGE (contract #20): may this integer be stored as a float without changing
+// - STORAGE: may this integer be stored as a float without changing
 //   its value? Yes exactly when it round-trips (`i64_to_f64_exact`), e.g. 2^60 does,
 //   2^53 + 1 does not.
-// - MATH (contract #26): may this integer enter float64 arithmetic? Only inside the
+// - MATH: may this integer enter float64 arithmetic? Only inside the
 //   contiguous exact range |x| <= 2^53 (`in_f64_domain`), where every neighbour is
 //   representable too; past it a float64 result is not a function of the exact
 //   input, so the operation raises.
 
 /// The float64 integer range: every integer with `|x| <= 2^53` is exactly
-/// representable, and so are all its neighbours (contract #26).
+/// representable, and so are all its neighbours.
 pub const F64_EXACT_INT: u64 = 1 << 53;
 
-/// Whether integer `x` may enter float64 math (`|x| <= 2^53`, contract #26).
+/// Whether integer `x` may enter float64 math (`|x| <= 2^53`).
 #[inline]
 pub fn in_f64_domain(x: i64) -> bool {
     x.unsigned_abs() <= F64_EXACT_INT
@@ -281,8 +280,8 @@ pub fn outside_f64_domain(x: i64, op: &str) -> VolasError {
     ))
 }
 
-/// `x` as an `f64` when the conversion is exact (it round-trips), else `None`
-/// (contract #20). `2^63` is the one float whose saturating cast back reads as
+/// `x` as an `f64` when the conversion is exact (it round-trips), else `None`.
+/// `2^63` is the one float whose saturating cast back reads as
 /// `i64::MAX`, so it is excluded explicitly.
 #[inline]
 pub fn i64_to_f64_exact(x: i64) -> Option<f64> {
@@ -290,7 +289,7 @@ pub fn i64_to_f64_exact(x: i64) -> Option<f64> {
     (f != 9_223_372_036_854_775_808.0 && f as i64 == x).then_some(f)
 }
 
-/// `x` as an `f32` when the conversion is exact, else `None` (contract #20).
+/// `x` as an `f32` when the conversion is exact, else `None`.
 #[inline]
 pub fn i64_to_f32_exact(x: i64) -> Option<f32> {
     let f = x as f32;
@@ -299,7 +298,7 @@ pub fn i64_to_f32_exact(x: i64) -> Option<f32> {
 
 /// A float64 narrowed to float32: precision rounds to the nearest float32 (the
 /// float dtype's own semantics), but a finite value past the float32 range is
-/// `None` — it would become `±inf` (contract #20). `NaN` / `±inf` carry over.
+/// `None` — it would become `±inf`. `NaN` / `±inf` carry over.
 #[inline]
 pub fn f64_to_f32_in_range(x: f64) -> Option<f32> {
     let f = x as f32;
@@ -307,7 +306,7 @@ pub fn f64_to_f32_in_range(x: f64) -> Option<f32> {
 }
 
 /// Exact order of an integer against a float, `None` when the float is `NaN`:
-/// no float64 round trip, so `2^53 + 1 > 2^53` (contract #26; NumPy compares in
+/// no float64 round trip, so `2^53 + 1 > 2^53` (NumPy compares in
 /// float64 and calls them equal).
 pub fn cmp_i64_f64(a: i64, b: f64) -> Option<std::cmp::Ordering> {
     use std::cmp::Ordering::{Greater, Less};

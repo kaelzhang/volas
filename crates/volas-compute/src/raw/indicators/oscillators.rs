@@ -33,7 +33,7 @@ pub fn hhv(data: &[f64], period: usize) -> Vec<f64> {
 fn hhv10_no_nan(data: &[f64]) -> Vec<f64> {
     let n = data.len();
     // NaN-prefilled buffer: the warm-up stays NaN and the loop overwrites the
-    // valid region (D2 2026-06-12 — replaces the with_capacity + set_len pattern;
+    // valid region (replaces the with_capacity + set_len pattern;
     // the prefill is a vectorized splat, measured at parity by make perf-ab).
     let mut out = vec![f64::NAN; n];
 

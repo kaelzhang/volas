@@ -1,4 +1,4 @@
-"""Contract O5 (resolved -> reject) — a boolean mask / condition carrying any
+"""a boolean mask / condition carrying any
 volas.NA is rejected at every masking surface, instead of silently reading the
 NA as False. A missing condition is an *unknown* signal; treating it as a
 deliberate False would drop a row (filtering) or fill it in the False direction

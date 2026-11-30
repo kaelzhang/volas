@@ -1,4 +1,4 @@
-"""Value-category taxonomy for the per-parameter census (SPEC §6.8 / P8).
+"""Value-category taxonomy for the per-parameter census.
 
 "All categories" of a parameter is *defined here* — the one hand-authored piece
 of the generated-completeness method, deliberately small, reused across APIs
@@ -64,7 +64,7 @@ def tz_values():
     return out
 
 
-# V-axis value boundaries (SPEC §4.5) — all five vocabularies (was only INT/FLOAT).
+# V-axis value boundaries — all five vocabularies (was only INT/FLOAT).
 V_TS = [
     ("epoch", "1970-01-01"), ("min+1", "1677-09-22"), ("max", "2262-04-11"),
     ("leap-day", "2020-02-29"), ("dst-gap", "2021-03-14 02:30:00"),
@@ -111,7 +111,7 @@ def numeric_list_inputs():
     ]
 
 
-# V-axis value boundaries (SPEC §4.5), per dtype.
+# V-axis value boundaries, per dtype.
 V_INT = [
     ("zero", 0), ("one", 1), ("neg-one", -1),
     ("2**53", 2 ** 53), ("2**53+1", 2 ** 53 + 1),
@@ -119,7 +119,7 @@ V_INT = [
     ("i64-min", -9223372036854775808),
     ("i32-max", 2147483647), ("i32-min", -2147483648),
 ]
-# Integers with NO exact volas dtype (no uint64 / object) — must error (C4), not
+# Integers with NO exact volas dtype (no uint64 / object) — must error, not
 # silently demote to lossy float64. F32. Kept separate from V_INT (which stays
 # in-range / exact).
 V_INT_OVERFLOW = [

@@ -428,7 +428,7 @@ fn rows_by_position_continue_only_when_contiguous_in_order() {
 
 #[test]
 fn a_projection_keeps_the_rows_and_the_listed_columns_as_data() {
-    // a listed cached column keeps its values as plain data, never continued (R40); an
+    // a listed cached column keeps its values as plain data, never continued; an
     // unlisted one is dropped; the frame keeps no history before its rows
     let tail = frame(10).rows(7, 10, &NoReplay);
     let p = tail.select(&["ema".to_string(), "close".to_string()]).unwrap();

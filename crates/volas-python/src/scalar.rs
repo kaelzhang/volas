@@ -137,7 +137,7 @@ impl PyTimestamp {
             Some(obj) => tz_from_py(obj)?,
             // A value that carries a zone keeps it: a Timestamp its own tz, an
             // aware datetime / pd.Timestamp its tzinfo, an offset-aware string its
-            // offset (F25) — '... 09:00:00+08:00' stays a +08:00 instant.
+            // offset — '... 09:00:00+08:00' stays a +08:00 instant.
             None => zone_of(value)?,
         };
         Ok(PyTimestamp {
@@ -153,7 +153,7 @@ impl PyTimestamp {
     }
 
     /// The timezone name (`"UTC"` / `"+08:00"` / IANA), or `None` if naive
-    /// (unanchored) — UTC-anchored and naive are distinct states (F13).
+    /// (unanchored) — UTC-anchored and naive are distinct states.
     #[getter]
     fn tz(&self) -> Option<String> {
         match &self.tz {
@@ -515,7 +515,7 @@ impl PyTimestamp {
     /// (a `pd.Timedelta` included) or an integer count of nanoseconds, yielding a
     /// Timestamp (pandas `Timestamp + Timedelta`); any other operand — a bool
     /// included — is unsupported (`TypeError`).
-    /// Overflow raises — arithmetic is a constructor boundary (D2), so a wrapped
+    /// Overflow raises — arithmetic is a constructor boundary, so a wrapped
     /// result can never resurrect the NaT sentinel or a bogus 1677/2262 instant.
     fn __add__(&self, delta: &Bound<'_, PyAny>) -> PyResult<PyTimestamp> {
         let ns = datetime::shift(self.ns, delta_ns(delta)?).map_err(pyerr)?;
@@ -723,7 +723,7 @@ pub(crate) fn parse_ts(key: &Bound<'_, PyAny>) -> PyResult<i64> {
 
 /// Resolve a Python `tz=` argument: a string spec (IANA / `"+08:00"` / `"UTC"`),
 /// a `zoneinfo.ZoneInfo` (its IANA key), or any `tzinfo` object (its fixed UTC
-/// offset) — F29. An empty string is an error (F47, via `Tz::parse`).
+/// offset). An empty string is rejected by `Tz::parse`.
 pub(crate) fn tz_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Tz> {
     if let Ok(s) = obj.extract::<String>() {
         return crate::timezone::parse(obj.py(), &s);

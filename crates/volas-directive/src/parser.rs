@@ -487,7 +487,7 @@ impl<'a> Parser<'a> {
             self.node(Node::Name(name), 1)
         } else {
             // A sub-command / args / series makes this unambiguously a command, so the
-            // command name is case-insensitive (P6): lower-case it into the AST, which
+            // command name is case-insensitive: lower-case it into the AST, which
             // also flows through to stringify.
             let command = Node::Command(Command {
                 name: name.to_ascii_lowercase(),

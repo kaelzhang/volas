@@ -163,8 +163,8 @@ impl PyDataFrame {
                     Ok(self.column_name(&n).unwrap_or(n))
                 })
                 .collect::<PyResult<_>>()?;
-            // F37: a missing label is an error (pandas KeyError), not a silent
-            // no-op — unless explicitly opted out with errors='ignore' (F44).
+            // a missing label is an error (pandas KeyError), not a silent
+            // no-op — unless explicitly opted out with errors='ignore'.
             let names = df.names();
             if !ignore_missing {
                 for n in &drop_names {
@@ -181,8 +181,8 @@ impl PyDataFrame {
             .iter()
             .map(|l| parse_label(l.bind(py), index))
             .collect::<PyResult<_>>()?;
-        // F37 (row axis): every label must exist in the index, else KeyError —
-        // unless errors='ignore' (F44).
+        // every label must exist in the index, else KeyError —
+        // unless errors='ignore'.
         if !ignore_missing {
             let present: Vec<Label> = (0..df.height()).map(|i| index.label_at(i)).collect();
             for t in &targets {
@@ -279,9 +279,9 @@ impl PyDataFrame {
         }
         // the one mapping the columns, the open period and the aggregators follow
         let mapping = df.renaming(&requested);
-        // F39: a rename must not collide two columns onto one name (duplicate
-        // column names violate the unique-name contract) — fail-loud (C4). A rename is a
-        // new series of the data columns (R15): the cached ones are not carried.
+        // a rename must not collide two columns onto one name (duplicate
+        // column names violate the unique-name contract) — fail-loud. A rename is a
+        // new series of the data columns: the cached ones are not carried.
         let result: Vec<String> = df
             .data_names()
             .into_iter()
@@ -309,7 +309,7 @@ impl PyDataFrame {
     }
 
     /// Cast columns to new dtypes (pandas `astype({col: dtype})`), returning a
-    /// new frame — a new series (R15): its data columns only, a cached directive being
+    /// new frame — a new series: its data columns only, a cached directive being
     /// recomputed from the cast columns when it is asked for again.
     pub(crate) fn astype(&self, dtypes: &Bound<'_, PyDict>) -> PyResult<PyDataFrame> {
         let view = self.read()?;

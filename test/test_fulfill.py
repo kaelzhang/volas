@@ -43,7 +43,7 @@ def test_getitem_auto_refreshes_after_append():
 
 def test_fulfill_refreshes_bulk_read():
     # to_numpy / iloc read the cached columns directly (no auto-refresh). After an
-    # append the cached columns are stale, so a bulk read RAISES (EX-1) instead of
+    # append the cached columns are stale, so a bulk read raises instead of
     # returning silent NaN; fulfill() makes it fresh.
     full = volas.read_csv(TENCENT)
     df = volas.read_csv(TENCENT).iloc[:40]

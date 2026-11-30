@@ -292,7 +292,7 @@ impl Column {
     /// Append another column (grows in place past every other view of the buffer
     /// while it has room). A column of the same dtype appends as-is (the live fast
     /// path); another dtype converts to this one through the lossless owner
-    /// ([`convert_lossless`](Self::convert_lossless), contract #20) — `2.0` into an
+    /// ([`convert_lossless`](Self::convert_lossless)) — `2.0` into an
     /// int column appends `2`, `2.5` raises — so a frame append agrees with a dict /
     /// row append. A failed conversion leaves `self` unchanged.
     pub fn append(&mut self, other: &Column) -> Result<()> {
@@ -516,7 +516,7 @@ impl Column {
 
     /// `values` as this column stores them: converted to its dtype — the source rule of
     /// [`scatter`](Self::scatter), every error it raises. A numeric column takes a
-    /// numeric / bool source through the lossless owner (contract #20): an int past
+    /// numeric / bool source through the lossless owner: an int past
     /// float64's exact range, a non-integral float into an int, or a finite value past
     /// float32's range raises — never a rounded or saturated write; a missing source
     /// cell stays missing (`NaN` / NA). A `Str` or `Datetime` source into a numeric

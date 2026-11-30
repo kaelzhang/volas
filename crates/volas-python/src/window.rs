@@ -36,7 +36,7 @@ pub(crate) fn resolve_alpha(
     }
     // A NaN or infinite decay degenerates to alpha=0 / NaN — an all-NA or
     // frozen no-signal column. alpha=0 is already rejected, so the other
-    // spellings must reject their equivalent too (same-guard symmetry, E8).
+    // spellings must reject their equivalent too.
     if let Some(c) = com {
         if !(c >= 0.0 && c.is_finite()) {
             return Err(PyValueError::new_err("ewm com must be finite and >= 0"));
@@ -60,7 +60,7 @@ pub(crate) fn resolve_alpha(
     Ok(a)
 }
 
-/// R-1: a negative ddof must be a clean ValueError, never pyo3's
+/// a negative ddof must be a clean ValueError, never pyo3's
 /// unsigned-conversion OverflowError leak.
 pub(crate) fn validate_ddof(ddof: i64) -> PyResult<usize> {
     if ddof < 0 {
@@ -127,7 +127,7 @@ impl WinSpec {
     }
 
     /// The window input for the float64 aggregation `op`: an int64 past 2^53
-    /// raises (contract #26) instead of aggregating rounded values.
+    /// raises instead of aggregating rounded values.
     fn data(&self, s: &Series, op: &str) -> PyResult<Vec<f64>> {
         s.data().to_f64_domain(op).map_err(crate::pyerr)
     }
@@ -442,7 +442,7 @@ impl PyExpanding {
 }
 
 impl PyEwm {
-    /// The ewm input: float64 math, so an int64 past 2^53 raises (contract #26).
+    /// The ewm input: float64 math, so an int64 past 2^53 raises.
     fn data(&self) -> PyResult<Vec<f64>> {
         self.series.data().to_f64_domain("ewm").map_err(crate::pyerr)
     }

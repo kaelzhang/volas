@@ -106,7 +106,7 @@ def test_arithmetic_dtype_parity():
 
 
 def test_int_arithmetic_overflow_raises_unlike_pandas():
-    # contract #25: pandas wraps int64 silently; volas raises
+    # checked integer arithmetic: pandas wraps int64 silently; volas raises
     big = np.iinfo(np.int64).max
     with pytest.raises(OverflowError):
         _vi([big]) + _vi([1])

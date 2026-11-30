@@ -303,7 +303,7 @@ impl<'a> Operands<'a> {
     }
 
     /// A boolean operand at `slot`, row by row: a bool reads its value, a number
-    /// `x != 0`, and a missing cell is a missing truth (contract #27). Recorded like any
+    /// `x != 0`, and a missing cell is a missing truth. Recorded like any
     /// other input.
     pub(crate) fn bool(&self, slot: usize) -> Result<Vec<Option<bool>>> {
         let values = {

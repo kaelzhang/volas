@@ -128,7 +128,7 @@ impl PyDataFrame {
     /// A dense (no-hole) column is untouched (so a numeric `fillna(0)` over a mixed
     /// frame skips its holeless str / datetime columns); a column whose hole the
     /// fill can't take raises a `TypeError` (volas has no `object` dtype to mix
-    /// types — C4). For directional fill use `ffill` / `bfill` (pandas 3.0 removed
+    /// types). For directional fill use `ffill` / `bfill` (pandas 3.0 removed
     /// `fillna(method=)`).
     #[pyo3(signature = (value, limit = None))]
     pub(crate) fn fillna(&self, value: &Bound<'_, PyAny>, limit: Option<i64>) -> PyResult<PyDataFrame> {
@@ -139,7 +139,7 @@ impl PyDataFrame {
         // dtype-preserving no-op. A dense (no-hole) column is untouched, so a numeric
         // `fillna(0)` over a mixed frame skips its holeless str / datetime columns
         // and only rejects a column that actually has a hole the fill can't take
-        // (C4 — no silent numeric -> non-numeric coercion). Atomic: every column is
+        // (no silent numeric -> non-numeric coercion). Atomic: every column is
         // resolved before any frame is built, so a rejected column mutates nothing.
         if limit.is_some_and(|l| l < 0) {
             return Err(PyValueError::new_err("limit must be >= 0"));
@@ -243,7 +243,7 @@ impl PyDataFrame {
     /// Column-wise clip into `[lower, upper]` (pandas `clip`), dtype-preserving.
     #[pyo3(signature = (lower = None, upper = None))]
     pub(crate) fn clip(&self, lower: Option<f64>, upper: Option<f64>) -> PyResult<PyDataFrame> {
-        // F19: inverted interval (lower > upper) -> fail-loud (C5), not silent.
+        // inverted interval (lower > upper) -> fail-loud, not silent.
         if let (Some(lo), Some(hi)) = (lower, upper) {
             if lo > hi {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(

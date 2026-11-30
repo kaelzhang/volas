@@ -95,7 +95,7 @@ fn filled<A>(series: &[Node<A>], i: usize) -> bool {
 /// spec attached. The one boundary where a bad configuration errors loudly (a zero
 /// window, an out-of-domain seed, a NaN multiplier, inverted `mavp` limits, a missing
 /// required argument or operand, more operands than the line reads, an unknown
-/// command / sub) instead of becoming a valid-shaped column with no signal (V17).
+/// command / sub) instead of becoming a valid-shaped column with no signal.
 pub(crate) fn bind_command_node(
     name: &str,
     sub: Option<&str>,

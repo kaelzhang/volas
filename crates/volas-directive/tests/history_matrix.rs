@@ -143,7 +143,7 @@ fn the_history_class_agrees_with_the_carried_states() {
     }
 }
 
-/// The history class of every command, as the spec owns it (REQUIREMENTS R13): a change
+/// The history class of every command, as the spec owns it: a change
 /// to a command's class changes this table, deliberately.
 #[test]
 fn every_command_has_its_history_class() {

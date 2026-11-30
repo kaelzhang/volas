@@ -355,7 +355,7 @@ impl PyDataFrame {
         // A datetime-only frame -> a 2-D `datetime64[ns]` built DIRECTLY from the
         // raw i64 ns buffer (ns-exact, NaT = i64::MIN native). The old path boxed
         // each cell into a Python `Timestamp` then let NumPy re-coerce it, which
-        // truncated ns and failed outright on a NaT cell (P1-01 / D1 / D2).
+        // truncated ns and failed outright on a NaT cell.
         if cols.iter().all(|c| matches!(c.view(), ColumnView::Datetime(_))) {
             let (data, h, w) = df.to_row_major_i64();
             let arr = ndarray::Array2::from_shape_vec((h, w), data)

@@ -46,7 +46,7 @@ impl PyRow {
         for c in self.inner.columns() {
             c.require_numeric().map_err(pyerr)?;
         }
-        // F14: a Row is a single 1-D record -> shape (n,), like pandas
+        // a Row is a single 1-D record -> shape (n,), like pandas
         // df.iloc[0].to_numpy() (was a 2-D (1, n) frame export).
         let (data, _h, _w) = self.inner.to_row_major_f64();
         Ok(data.into_pyarray(py))

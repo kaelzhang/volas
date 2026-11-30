@@ -1,4 +1,4 @@
-"""Systematic audit — P8 layer-1 signature sublayer (review NF-C).
+"""Systematic audit — public method signatures.
 
 The method-name surface differential is blind to *parameter*-level gaps: a method
 volas has, but missing a pandas kwarg. volas exposes reflectable signatures
@@ -29,11 +29,11 @@ def _params(fn):
 
 def test_signature_reflection_is_feasible():
     """The sublayer is possible: volas methods expose reflectable signatures,
-    so a pandas-vs-volas parameter differential is machine-generable (P8)."""
-    assert _params(_S.sort_values) == {"ascending", "na_position"}   # F44 landed
+    so a pandas-vs-volas parameter differential is machine-generable."""
+    assert _params(_S.sort_values) == {"ascending", "na_position"}
 
 
-# F44 (FIXED): the verified-important pandas kwargs are accepted and behave.
+# the verified-important pandas kwargs are accepted and behave.
 def test_sort_values_na_position():
     s = volas.DataFrame({"x": [3.0, None, 1.0]})["x"]
     assert s.sort_values(na_position="first").isna().to_list()[0] is True
@@ -60,4 +60,4 @@ def test_drop_errors_ignore():
     df = volas.DataFrame({"a": [1.0], "b": [2.0]})
     assert list(df.drop(["z"], axis=1, errors="ignore").columns) == ["a", "b"]
     with pytest.raises(KeyError):
-        df.drop(["z"], axis=1)                     # default stays fail-loud (F37)
+        df.drop(["z"], axis=1)                     # default stays fail-loud

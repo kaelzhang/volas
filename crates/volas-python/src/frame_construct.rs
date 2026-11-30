@@ -116,7 +116,7 @@ impl PyDataFrame {
 
     /// The DatetimeIndex timezone name (`"UTC"` / `"+08:00"` /
     /// `"America/New_York"`), or `None` for a tz-naive or non-datetime index —
-    /// mirroring pandas `df.index.tz`. UTC-aware reports `"UTC"` (F13): a naive
+    /// mirroring pandas `df.index.tz`. UTC-aware reports `"UTC"`: a naive
     /// axis and a UTC-anchored one are different states.
     #[getter]
     pub(crate) fn tz(&self) -> Option<String> {
@@ -335,7 +335,7 @@ impl PyDataFrame {
         cumulators: Option<&Bound<'_, PyDict>>,
         bounds: Option<crate::frame_bounded::Bounds>,
     ) -> PyResult<Self> {
-        // F45: an explicit `index=` attaches row labels at construction (pandas
+        // an explicit `index=` attaches row labels at construction (pandas
         // `DataFrame(data, index=...)`): a list / array of int64, str or datetime labels,
         // keyed like set_index keys them (a re-sent row replaces the one before; any
         // other repeated label raises). Aware labels (a frame's own `.index`) keep their

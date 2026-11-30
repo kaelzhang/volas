@@ -1,5 +1,5 @@
-"""P2-03: DataFrame.equals is value-semantics (a RangeIndex equals the same
-integer labels materialized). P2-04: to_datetime treats an empty/blank string as
+"""DataFrame.equals is value-semantics (a RangeIndex equals the same
+integer labels materialized). to_datetime treats an empty/blank string as
 missing (NaT), consistent with read_csv(parse_dates)."""
 
 import numpy as np
@@ -9,7 +9,7 @@ import volas
 from volas import DataFrame
 
 
-# --- P2-03: equals by index label value, not representation kind --------------
+# --- equals by index label value, not representation kind --------------
 
 def test_equals_rangeindex_vs_materialized_int():
     df = DataFrame({'a': [1, 2, 3]})
@@ -31,7 +31,7 @@ def test_equals_still_false_on_different_values():
     assert not a.equals(c)
 
 
-# --- P2-04: empty / blank string -> NaT in to_datetime ------------------------
+# --- empty / blank string -> NaT in to_datetime ------------------------
 
 def test_to_datetime_empty_string_is_nat():
     out = volas.to_datetime(['2021-01-01', ''])

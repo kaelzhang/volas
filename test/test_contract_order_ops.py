@@ -1,7 +1,8 @@
-"""Contract D4/D5 + the order-based-ops principle — idxmax/idxmin/min/max/rank
-work on any ORDERED dtype (numeric by value, str lexically, datetime by raw i64,
-bool), NOT through the f64 funnel. Datetime must keep sub-256ns ordering (f64
-collapses it past 2^53); str uses lexical order; numeric is unchanged."""
+"""Extrema and rank compare ordered values in their native dtype.
+
+Strings sort lexically. Datetimes retain nanosecond ordering beyond the exact
+float64 integer range. Numeric and boolean columns compare by value.
+"""
 
 import numpy as np
 import volas
@@ -43,7 +44,7 @@ def test_idxmax_skips_na():
 def test_minmax_datetime_keeps_instant():
     base = np.datetime64('2024-01-01T00:00:00.000000000')
     s = _s(base + np.array([0, 100, 200, 300], dtype='timedelta64[ns]'))
-    # the extreme VALUE is a Timestamp (O1->B), exact to the nanosecond (no f64
+    # the extreme VALUE is a Timestamp, exact to the nanosecond (no f64
     # collapse) — a UTC cell whose instant is the matching np.datetime64.
     assert s.max().to_numpy() == base + np.timedelta64(300, 'ns')
     assert s.min().to_numpy() == base and s.min().tz == 'UTC'

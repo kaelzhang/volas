@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn parse_forms() {
     assert_eq!(Tz::Naive.zone_name_at(0), "");
-    assert!(Tz::parse("").is_err()); // F47: empty spec is an error, never silent
+    assert!(Tz::parse("").is_err()); // empty spec is an error, never silent
     assert_eq!(Tz::parse("UTC").unwrap(), Tz::Utc);
     assert_eq!(Tz::parse("+00:00").unwrap(), Tz::Utc);
     assert_eq!(Tz::parse("+08:00").unwrap(), Tz::Offset(28800));
@@ -178,7 +178,7 @@ fn tz_edge_branches() {
     assert_eq!(Tz::Naive.fixed_offset_secs(), Some(0));
     assert_eq!(Tz::parse("-05:00").unwrap().fixed_offset_secs(), Some(-18_000));
     assert_eq!(Tz::Utc.name(), "UTC");
-    // DST fall-back (01:30 on 2020-11-01) is ambiguous -> rejected (F33,
+    // DST fall-back (01:30 on 2020-11-01) is ambiguous -> rejected (
     // symmetric with the gap); the spring-forward gap (02:30 on 2020-03-08)
     // does not exist -> None.
     assert!(ny.wall_to_utc_ns(2020, 11, 1, 1, 30, 0).is_none());

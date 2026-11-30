@@ -52,7 +52,7 @@ def test_stringify(directive, expected):
 
 
 def test_stringify_rejects_invalid_directive():
-    # P2-02: stringify validates like df[directive] / lookback, so an over-arity
+    # stringify validates like df[directive] / lookback, so an over-arity
     # directive (boll takes one arg; the trailing comma is a 2nd, empty position)
     # is rejected here too, not silently canonicalized to a form df[] would reject.
     with pytest.raises(Exception):

@@ -38,18 +38,18 @@ def _same(a, b):
     return same_exact(a, b)
 
 
-# --- atomicity (I8) -----------------------------------------------------------------
+# --- atomicity -----------------------------------------------------------------
 
 
 def test_a_rejected_append_leaves_the_frame_unchanged():
-    # (an int64 volume onto a float64 one is converted losslessly, contract #20; text is not)
+    # (an int64 volume onto a float64 one is converted losslessly, lossless conversion rule; text is not)
     df = volas.DataFrame({'open': [1.0, 2.0], 'close': [1.5, 2.5], 'volume': [10.0, 20.0]})
     with pytest.raises(TypeError):
         df.append(volas.DataFrame({'open': [3.0], 'close': [3.5], 'volume': ['x']}))
     assert [len(df.get_column(c)) for c in df.columns] == [2, 2, 2]
 
 
-# --- name binding (I9) ---------------------------------------------------------------
+# --- name binding ---------------------------------------------------------------
 
 
 def test_a_composite_never_reads_a_stale_cached_column():
@@ -71,7 +71,7 @@ def test_stringify_is_the_cached_column_name(directive):
     assert set(df.columns) - before == {volas.directive_stringify(directive)}
 
 
-# --- freshness of read surfaces (I10) ----------------------------------------------------
+# --- freshness of read surfaces ----------------------------------------------------
 
 
 def test_exec_is_fresh_on_a_stale_frame():
@@ -83,7 +83,7 @@ def test_exec_is_fresh_on_a_stale_frame():
 
 
 def test_get_column_of_a_stale_computed_column_refreshes_it():
-    # a column read (CONTRACT #12) — the placeholder is never returned
+    # an explicit column read — the placeholder is never returned
     cols = _walk(30)
     df = _frame(cols, 0, 29)
     df['ema:3']
@@ -131,7 +131,7 @@ def test_a_stale_windowed_frame_rejects_a_bulk_read():
         df.rolling(1).count()
 
 
-# --- append index contract (I12) -----------------------------------------------------------
+# --- append index contract -----------------------------------------------------------
 
 _T = np.datetime64('2026-01-01T00:00', 'ns') + np.arange(4) * np.timedelta64(60, 's')
 
@@ -162,7 +162,7 @@ def test_tz_localize_keeps_subseconds():
     assert np.asarray(df.index)[0] == t[0]
 
 
-# --- numeric resume / kernels (I1 / I6) ----------------------------------------------------
+# --- numeric resume / kernels ----------------------------------------------------
 
 
 @pytest.mark.parametrize('directive,rows', [('adosc', 1), ('ht_trendline', 62), ('ht_dcperiod', 31),
@@ -252,7 +252,7 @@ def test_stochrsi_d_resume_is_bit_exact():
     assert not drift
 
 
-# --- tf fold (I13) --------------------------------------------------------------------------
+# --- tf fold --------------------------------------------------------------------------
 
 
 def test_an_int_max_fold_with_a_missing_bar_is_missing():

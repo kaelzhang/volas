@@ -202,7 +202,7 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         // increase: run length (>= 1), direction (+1 rising / -1 falling); k steps, each
         // reading a value and its predecessor.
         ("increase", None) => line(const { &[p(1), one_of(1, &[-1, 1])] }, &["close"]).counted().lookback(|a| n(a, 0)),
-        // Group A non-TA-Lib indicators (gap report 2026-06-07).
+        // Group A non-TA-Lib indicators.
         // psy averages `n` rising flags, each reading a close and the one before it
         ("psy", None) => line(const { &[p(12)] }, &["close"]).lookback(|a| n(a, 0)),
         // pvt / nvi / pvi are cumulative (lookback 0), carrying a running line.
@@ -242,7 +242,7 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
             .accumulating()
             .step()
             .lookback(|a| m1(n(a, 0).max(n(a, 1))) + m1(n(a, 2))),
-        // Group B convention-sensitive indicators (gap report §9). +VM/−VM/TR each need
+        // Group B convention-sensitive indicators. +VM/−VM/TR each need
         // one prior bar, so the n-sum warms up at bar n.
         ("vortex", Some("plus" | "minus")) => line(const { &[p(14)] }, &["high", "low", "close"]).lookback(|a| n(a, 0)),
         // brar AR (H−O, O−L) has no prior-bar term (n−1); BR (vs prior close) has one (n).
@@ -450,7 +450,7 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         ("beta", None) => line(const { &[p2_req()] }, &["close", ""]).accumulating().step().lookback(|a| n(a, 0)),
         // var / stddev: window >= 2 — the (population) variance of one sample is
         // identically zero, a constant no-signal column. (TA-Lib allows var:1; volas
-        // rejects it on the V17 no-signal principle.) stddev's second arg is the
+        // rejects it because no output can be computed.) stddev's second arg is the
         // sign-free deviation multiplier.
         ("var", None) => line(const { &[p2_req()] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))),
         ("stddev", None) => line(const { &[p2_req(), mult(1.0)] }, &["close"])
@@ -463,7 +463,7 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         ("median" | "rank" | "sem", None) => line(const { &[p2_req()] }, &["close"]).lookback(|a| m1(n(a, 0))),
         // quantile: window, then the quantile level in [0, 1].
         ("quantile", None) => line(const { &[p2_req(), frange(0.5, 0.0, 1.0)] }, &["close"]).lookback(|a| m1(n(a, 0))),
-        // skew / kurt are undefined below 3 / 4 samples (V17: no all-NA columns).
+        // skew / kurt are undefined below 3 / 4 samples (no all-NA columns).
         ("skew", None) => line(
             const { &[Arg { default: ArgDefault::Required, bound: ArgBound::IntMin(3) }] },
             &["close"],

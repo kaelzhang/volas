@@ -1,10 +1,10 @@
-"""Contract FU-P1-01 — DataFrame ``fillna`` / ``where`` / ``mask`` share the
+"""DataFrame ``fillna`` / ``where`` / ``mask`` share the
 Series typed-scalar fill rules, applied per column: a str scalar fills a str
 column, a Timestamp / datetime string a datetime column, a number / bool the
 numeric family, and ``volas.NA`` is a dtype-preserving no-op. A dense (no-hole /
 all-kept) column is untouched, so a numeric fill over a mixed frame skips its
 holeless non-numeric columns; a column whose affected cell can't take the fill
-raises (C4 — no object dtype to mix types), and the whole frame fails atomically
+raises (no object dtype to mix types), and the whole frame fails atomically
 without a partial write. The DataFrame and Series surfaces must not disagree on
 the same column."""
 

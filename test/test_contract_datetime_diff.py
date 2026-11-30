@@ -1,5 +1,5 @@
-"""Contract D4/D5 + C4 — datetime.diff() must not return float64 nanoseconds
-(datetime is a logical type, not f64; timedelta64 is the open O3 decision). It
+"""datetime.diff() must not return float64 nanoseconds
+(datetime is a logical type, not f64; timedelta64 differences are unsupported). It
 raises like datetime subtraction, as do str.diff() and bool.diff() (bool
 subtraction is unsupported). Numeric diff is unchanged."""
 

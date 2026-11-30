@@ -42,7 +42,7 @@ impl Column {
     /// Error if this column is not numeric (`float` / `int` / `bool` — bool acts as
     /// 0/1). The guard for the numeric-only operations (arithmetic, reductions): a
     /// `Str` / `Datetime` column would funnel through `to_f64_vec` to `NaN` (str) or
-    /// a quantized epoch (datetime), which the API contract (C4) forbids as a silent
+    /// a quantized epoch (datetime), which the API contract forbids as a silent
     /// lossy conversion.
     pub fn require_numeric(&self) -> Result<()> {
         if self.dtype().is_numeric() || matches!(self, Column { data: ColumnData::Bool(..) }) {
@@ -59,7 +59,7 @@ impl Column {
     /// (`int ∘ int → i64`, else f64). `bool ∘ bool` is logical, matching pandas:
     /// `+` is OR, `*` is AND, `-` is an error (numpy disallows bool subtraction);
     /// `bool ∘ number` promotes (bool acts as 0/1). Integer ops are checked: an
-    /// overflow is a [`VolasError::Overflow`] (contract #25; pandas wraps). Unequal
+    /// overflow is a [`VolasError::Overflow`] (pandas wraps). Unequal
     /// lengths are a [`VolasError::Shape`] error.
     pub fn binary(&self, other: &Column, op: BinOp) -> Result<Column> {
         self.require_same_len(other)?;
@@ -156,7 +156,7 @@ impl Column {
             let present = |i: usize| self.is_valid(i) && other.is_valid(i);
             // exact i64 floor division (the divisor is non-zero where present);
             // NA positions hold a 0 placeholder, masked by the result validity.
-            // `MIN // -1` overflows its dtype (contract #25), at i64 or at i32.
+            // `MIN // -1` overflows its dtype, at i64 or at i32.
             let fail = || overflow(st, "`//`");
             let out: Vec<i64> = (0..n)
                 .map(|i| if present(i) { ifloordiv(a[i], b[i]).ok_or_else(fail) } else { Ok(0) })
@@ -178,9 +178,9 @@ impl Column {
     }
 
     /// Element-wise comparison (pandas `== != < <= > >=`) producing a **non-nullable
-    /// bool** mask (decision ②): `str` / `datetime` / `bool` compare by their native
+    /// bool** mask: `str` / `datetime` / `bool` compare by their native
     /// value (NOT through the `to_f64_vec` funnel, which maps `str` to `NaN` and
-    /// loses `datetime` precision), numeric kinds compare exactly (#26). A missing slot
+    /// loses `datetime` precision), numeric kinds compare exactly. A missing slot
     /// (either side NA) follows IEEE — `!=` is `true`, every other op `false`,
     /// matching the existing numeric comparison. Comparing two incompatible kinds
     /// (e.g. `str` vs a number) is a [`VolasError::DType`]; unequal lengths are a
@@ -202,11 +202,11 @@ impl Column {
     /// The exact order of `self[i]` against `other[i]` for every row, `None` where
     /// either side is missing — the one comparison owner: `str` lexically,
     /// `datetime` by instant, `bool` with `false < true`, and numeric (or bool vs
-    /// numeric) pairs EXACTLY (contract #26): two integer-like sides as `i64`, an
+    /// numeric) pairs EXACTLY: two integer-like sides as `i64`, an
     /// integer against a float by exact order (no float64 round trip, so
     /// `2^53 + 1 > 2^53`), float against float by value. [`compare`](Self::compare)
     /// maps it to IEEE booleans; a directive comparison keeps `None` as a missing
-    /// truth (contract #27). Two incompatible kinds are a [`VolasError::DType`];
+    /// truth. Two incompatible kinds are a [`VolasError::DType`];
     /// unequal lengths a [`VolasError::Shape`].
     pub fn order_rows(&self, other: &Column) -> Result<Vec<Option<Ordering>>> {
         self.map_order_rows(other, |o| o)
@@ -260,7 +260,7 @@ impl Column {
     /// A column of per-column reduction results (a DataFrame `sum` / `min` / …),
     /// each part `(dtype it contributes, value)`. The column's dtype is the
     /// supertype of the parts (all int64 → int64, int32 → int32, all bool → bool, any float →
-    /// float), and every value converts to it losslessly (contract #20 / #26): an
+    /// float), and every value converts to it losslessly: an
     /// integer past the float's exact range raises rather than rounding. A `NaN`
     /// value (an all-missing reduction) becomes the target's missing cell.
     pub fn from_scalars(parts: &[(DType, Scalar)]) -> Result<Column> {
@@ -286,9 +286,8 @@ impl Column {
 
     /// The cells of `parts`, one after another, as one column (a DataFrame reduction
     /// over every cell, pandas `axis=None`): of their one dtype when they share it,
-    /// else of their supertype, every value converted losslessly (contract #20 / #26
-    /// — an integer past the float's exact range raises rather than rounding). No
-    /// parts make an empty float64 column.
+    /// else of their supertype. Each conversion must be lossless, including
+    /// integers converted to float. No parts make an empty float64 column.
     pub fn concat(parts: &[&Column]) -> Result<Column> {
         let target = match parts.split_first() {
             None => DType::F64,
@@ -332,7 +331,7 @@ impl Column {
     /// semantics over [`truth_at`](Self::truth_at): a present `false` makes `and`
     /// false and a present `true` makes `or` true even when the other side is
     /// missing; otherwise a missing operand (a NaN, an int / bool NA) yields NA —
-    /// never a present value (contract #27). Unequal lengths are a
+    /// never a present value. Unequal lengths are a
     /// [`VolasError::Shape`] error.
     pub fn logical(&self, other: &Column, op: BoolOp) -> Result<Column> {
         let n = self.require_same_len(other)?;
@@ -355,7 +354,7 @@ impl Column {
     }
 
     /// The truth value of element `i`, or `None` when it is missing — the one
-    /// validity-aware boolean conversion (contract #27) behind the logical ops,
+    /// validity-aware boolean conversion behind the logical ops,
     /// `bool()` of a one-element Series, masks and `any` / `all`. A bool reads its
     /// value, a number `x != 0`, a str `!s.is_empty()`, a datetime `ns != 0`
     /// (Python truthiness); a missing cell (NaN / NA / NaT) is never read as a
@@ -373,7 +372,7 @@ impl Column {
 
     /// Sum, dtype-preserving (pandas): a float column -> float, int/bool -> i64
     /// (bool counts trues). Computed natively (i64 in i64, exact past 2^53) and
-    /// checked: an int64 overflow is an error (contract #25).
+    /// checked: an int64 overflow is an error.
     pub fn sum(&self) -> Result<Scalar> {
         Ok(match self {
             Column { data: ColumnData::F64(v) } => Scalar::F64(stats::sum(v.as_slice())?),

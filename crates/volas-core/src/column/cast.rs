@@ -106,13 +106,13 @@ impl Column {
         // `astype` is an EXPLICIT cast, so a str source to a numeric target parses
         // each cell rather than funnelling to a silent all-NaN (`to_f64_vec` reads
         // a str column as NaN): a valid numeric string converts, an empty/missing
-        // cell becomes NA, any other non-empty string raises (contract C4).
+        // cell becomes NA, any other non-empty string raises.
         if let Column { data: ColumnData::Str(v, val) } = self {
             if matches!(to, DType::F64 | DType::F32 | DType::I64 | DType::I32) {
                 return Self::cast_str_to_numeric(v, val, to);
             }
         }
-        // D5: a datetime -> float cast is a lossy reinterpret of the i64 epoch-ns
+        // a datetime -> float cast is a lossy reinterpret of the i64 epoch-ns
         // (values past 2^53 quantize to ~256ns), so reject it (pandas does too).
         // `astype('int64')` gives the exact ns; an explicit `to_numpy(dtype=...)`
         // export is the deliberate opt-in lossy channel.
@@ -142,7 +142,7 @@ impl Column {
                 Column { data: ColumnData::F64(_) } | Column { data: ColumnData::F32(_) } => truncate_to_i64(&self.to_f64_vec()),
                 // int/bool sources are handled by `cast_int_bool` above.
                 // The exact epoch nanoseconds; a NaT cell stays missing in the
-                // int64 validity (# C2) instead of surfacing the i64::MIN sentinel
+                // int64 validity instead of surfacing the i64::MIN sentinel
                 // as a value (pandas raises here; volas's native-NA int carries it).
                 Column { data: ColumnData::Datetime(v) } => {
                     let validity = Validity::from_valid_iter(
@@ -187,11 +187,10 @@ impl Column {
                 })
                 .collect::<Result<Vec<_>>>()
                 .map(Column::i32),
-            // F4: EVERY source's missing cells stay missing in the str target —
+            // EVERY source's missing cells stay missing in the str target —
             // including the in-band sentinels (float NaN, datetime NaT), which the
             // raw bitmap doesn't cover. Without this, stringify materialises the
-            // sentinel as a literal 'NaN'/'NaT' value (isna -> False), a C2/C4
-            // placeholder collapse. The unified is_valid covers all three NA forms.
+            // sentinel as a literal 'NaN'/'NaT' value as a present string. The unified is_valid covers all three NA forms.
             DType::Utf8 => {
                 let n = self.len();
                 let validity = crate::column::Validity::from_valid_iter(
@@ -205,7 +204,7 @@ impl Column {
     }
 
     /// Convert to `to` WITHOUT changing any present value — the one lossless
-    /// conversion owner (contract #20) behind target-typed writes and ingress. A
+    /// conversion owner behind target-typed writes and ingress. A
     /// missing cell stays missing (NaN / NA / NaT of the target); a present value
     /// converts when the target holds it exactly and raises otherwise:
     /// - int / bool -> float: exact or a `DType` error (`2^53 + 1` is not a float64);
@@ -355,11 +354,11 @@ impl Column {
         }
     }
 
-    /// Parse a str column into a numeric target for explicit `astype` (Q2): a
+    /// Parse a str column into a numeric target for explicit `astype`: a
     /// present, non-empty cell parses (int target -> int literal, so `"1.5"`
     /// raises; float target -> float literal), an empty / whitespace / missing
     /// cell becomes NA, and any other non-empty string raises with the offending
-    /// value. Never a silent NaN (contract C4). `to` is numeric (caller guard).
+    /// value. Never a silent NaN. `to` is numeric (caller guard).
     fn cast_str_to_numeric(v: &StrBuffer, val: &Validity, to: DType) -> Result<Column> {
         // The cells we parse: present AND not blank. Blank / missing cells are NA
         // in the result (an int target carries this in its validity; a float

@@ -389,7 +389,7 @@ pub type Form = Node<FormArgs>;
 
 /// A numeric literal, held exactly: an integral value inside the int64 range is an
 /// `Int` — so `volume > 9007199254740993` compares against that integer, never its
-/// float64 neighbour (contract #26) — and any other value is a float64. The form is
+/// float64 neighbour — and any other value is a float64. The form is
 /// canonical (`2.0` is `Int(2)`), so a literal re-parses from its token unchanged. An
 /// integer zero has no sign (`-0` is `Int(0)`); a float zero written with its decimal
 /// point keeps it (`-0.0` is `Float(-0.0)`, rendered `-0.0`).

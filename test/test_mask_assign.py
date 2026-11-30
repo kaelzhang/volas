@@ -5,8 +5,7 @@ primitive as the `.loc/.iloc/.at/.iat` indexers, so its dtype/validity rules are
 identical:
 - the condition frame must be boolean (a numeric / string mask is rejected, the
   same contract as `DataFrame.where`);
-- a string / datetime-string fill targets str / datetime columns (Decision 2:
-  typed scalar assignment is uniform across every surface);
+- a string / datetime-string fill targets str / datetime columns (  typed scalar assignment is uniform across every surface);
 - a value that cannot fit a *selected* column is a hard error and nothing is
   written (atomic), but a column with no selected cells is left untouched;
 - `None` / `NaN` marks the selected cells NA, keeping each column's dtype.
@@ -18,7 +17,7 @@ import volas as vs
 from volas import DataFrame
 
 
-# --- P1-02: the condition frame must be boolean -------------------------------
+# --- the condition frame must be boolean -------------------------------
 
 def test_cell_mask_rejects_numeric_condition_frame():
     df = DataFrame({'a': [1, 2, 3]})
@@ -40,7 +39,7 @@ def test_cell_mask_accepts_bool_condition_frame():
     assert df['a'].to_list() == [1, 0, 0]
 
 
-# --- P1-03 + Decision 2: typed string / datetime fill -------------------------
+# --- Typed string / datetime fill -------------------------
 
 def test_cell_mask_fills_string_holes():
     df = DataFrame({'a': ['x', None, 'z']})

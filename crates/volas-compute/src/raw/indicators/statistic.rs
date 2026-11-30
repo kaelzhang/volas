@@ -44,7 +44,7 @@ fn linreg_fit_with[G: RowGuard]::[G](data: &[f64], period: usize, origin: usize,
     }
     let p = period as f64;
     let (sum_x, divisor) = linreg_x_sums(period);
-    // Single-write (D2): NaN warm-up `[0, period-1)`, each valid row written once.
+    // Single-write: NaN warm-up `[0, period-1)`, each valid row written once.
     let mut out = crate::buf::OutBuf::warmup(n, period - 1);
     let mut guard = G::default();
     let mut anchors = Anchors::from(origin, period);

@@ -3,7 +3,7 @@
 Every check here reads either through a documented non-refreshing path
 (``columns`` / ``dtypes`` / ``shape`` / ``index`` / ``is_computed``, ``get_column``
 of a data column) or through a ``copy()`` taken for validation and refreshed there
-(``get_column`` of a cached column refreshes it, contract #12) — never by refreshing
+(``get_column`` of a cached column refreshes it) — never by refreshing
 the frame itself, so the op schedule under test stays exactly the generated one.
 """
 
@@ -38,7 +38,7 @@ def is_stale(df: volas.DataFrame) -> bool:
 
 
 def structure(df: volas.DataFrame) -> None:
-    """§5.4 structural assertions observable from Python: every column, the index and
+    """Structural assertions observable from Python: every column, the index and
     every validity mask have the frame's length; the name map, dtype map, iteration
     order and membership agree; the physical height bounds the visible one."""
     cols = df.columns
@@ -54,7 +54,7 @@ def structure(df: volas.DataFrame) -> None:
         assert c in df, f'{c!r} listed but not a member'
         s = stored(df, c)
         if s is None:
-            continue  # its refresh raises (contract #26): no cells to look at
+            continue  # its refresh raises: no cells to look at
         assert len(s) == n, f'column {c!r} has {len(s)} rows, frame {n}'
         assert len(s.isna().to_numpy()) == n, f'validity of {c!r} has the wrong length'
         assert s.dtype == df.dtypes[c], f'{c!r} dtype {s.dtype} != frame dtype {df.dtypes[c]}'
@@ -86,7 +86,7 @@ def representation(s: volas.Series, c: str) -> None:
 
 def refresh_raises(e: Exception) -> bool:
     """Whether ``e`` is an error a refresh raises by contract: the float64-exactness
-    error (contract #26), or a recursion whose history the frame no longer holds after a
+    error, or a recursion whose history the frame no longer holds after a
     write discarded its carried state (README: a slice continues a recursive column only
     from its carried state)."""
     return isinstance(e, OverflowError) or (isinstance(e, ValueError) and str(e).startswith('cannot recompute'))
@@ -132,7 +132,7 @@ def raw_state(df: volas.DataFrame) -> dict:
 
 def fresh_view(df: volas.DataFrame) -> dict:
     """Every column's values after refreshing a *copy* (the frame is untouched) — or
-    the error that refresh raises (contract #26: an int64 past 2^53 in float64 math),
+    the error that refresh raises (an int64 past 2^53 in float64 math),
     which is then what the view is."""
     view = df.copy()
     try:

@@ -149,7 +149,7 @@ pub fn read_csv_table(path: impl AsRef<Path>, opts: &ReadCsvOptions) -> Result<C
     } else {
         Vec::new()
     };
-    // F46: duplicate header names are disambiguated pandas-style (a, a.1, a.2) —
+    // duplicate header names are disambiguated pandas-style (a, a.1, a.2) —
     // erroring would leave the user no way to load the file; duplicate columns
     // would breach the unique-name contract.
     {
@@ -411,7 +411,7 @@ mod tests {
 
     #[test]
     fn blank_or_na_keeps_int_with_validity() {
-        // F35: an integral column with NA tokens stays int64 + validity (the
+        // an integral column with NA tokens stays int64 + validity (the
         // native-NA model, matching the constructor) — no legacy float demotion.
         for cells in [&["1", "", "3"][..], &["1", "NA", "null"][..]] {
             match infer(cells).view() {
@@ -520,7 +520,7 @@ mod tests {
         match infer_column(["1", "MISSING"].into_iter().collect(), &na).unwrap().view() {
             ColumnView::I64(v, val) => {
                 assert_eq!(v[0], 1);
-                assert!(!val.is_valid(1));          // F35: custom NA token -> int64 + NA
+                assert!(!val.is_valid(1));          // custom NA token -> int64 + NA
             }
             other => panic!("expected I64, got {other:?}"), // LCOV_EXCL_LINE
         }

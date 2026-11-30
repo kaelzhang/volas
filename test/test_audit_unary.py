@@ -1,4 +1,4 @@
-"""Systematic audit — T1 (unary): shape-preserving element-wise transforms.
+"""Systematic audit — elementwise (unary): shape-preserving element-wise transforms.
 
   abs round clip · cumsum cumprod cummax cummin · shift diff · ffill bfill ·
   15 math fns (acos…tanh)
@@ -7,7 +7,7 @@ Invariants: a unary op preserves the container (Series->Series) and length;
 NA either propagates (math, abs, cum*) or is filled (ffill/bfill); values match
 pandas exactly on the integer-valued basis.
 
-Cell IDs:  T1.<fn>/D=<d>/N=<n>
+Cell IDs:  elementwise.<fn>/D=<d>/N=<n>
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ _NUM = ("f64", "f32", "i64", "i32")
 _MATH = ("acos", "asin", "atan", "ceil", "cos", "cosh", "exp", "floor",
          "ln", "log10", "sin", "sinh", "sqrt", "tan", "tanh")
 
-# cumulative values over the basis: N0=[1,2,3], N1=[1,NA,3] (NA stays in place,
+# Cumulative values for dense [1, 2, 3] and masked [1, NA, 3] (NA stays in place,
 # the scan resumes past it — # pandas).
 _CUM = {
     "cumsum": {"N0": [1, 3, 6], "N1": [1, None, 4]},
@@ -76,7 +76,7 @@ def test_abs_round_clip():
     _vals_match(volas.DataFrame({"x": [-1.0, 2.0, -3.0]})["x"].abs(), [1, 2, 3])
     _vals_match(volas.DataFrame({"x": [1.27, 2.34]})["x"].round(1), [1.3, 2.3])
     _vals_match(A.series("f64", "N0").clip(1.5, 2.5), [1.5, 2.0, 2.5])
-    # NA is preserved through abs (# C4 propagate).
+    # NA is preserved through abs.
     assert A.series("f64", "N1").abs().isna().to_list() == [False, True, False]
 
 
@@ -88,7 +88,7 @@ def test_math_na_propagation_and_shape(fn):
     s = volas.DataFrame({"x": [0.5, None, 0.5]})["x"]
     out = getattr(s, fn)()
     assert isinstance(out, volas.Series) and len(out) == 3
-    assert out.isna().to_list() == [False, True, False], f"T1.{fn}: NA must propagate"
+    assert out.isna().to_list() == [False, True, False], f"elementwise.{fn}: NA must propagate"
 
 
 def test_math_value_anchors():

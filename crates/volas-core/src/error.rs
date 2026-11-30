@@ -26,8 +26,8 @@ pub enum VolasError {
     Value(String),
 
     /// A value outside the range its operation is defined on: an integer result
-    /// past its dtype (contract #25), or an integer past the float64-exact range
-    /// fed to float64 math (contract #26).
+    /// past its dtype, or an integer past the float64-exact range
+    /// fed to float64 math.
     Overflow(String),
 
     /// A directive string that could not be tokenized / parsed (a *syntax* error,

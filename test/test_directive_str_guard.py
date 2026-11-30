@@ -1,4 +1,4 @@
-"""V2 (API contract C4): a directive whose operand resolves to a non-numeric
+"""a directive whose operand resolves to a non-numeric
 (str / datetime) column must raise, not silently funnel to all-NaN. The
 directive engine is a core selling point — a silent all-NaN feature column is
 the most dangerous live-trading failure."""
@@ -31,7 +31,7 @@ def test_directive_over_numeric_column_still_works():
 
 def test_directive_arithmetic_over_str_raises():
     # a binary directive (close + sym) over a str column must also raise, not
-    # silently funnel to NaN (same C4 guard at the operator level)
+    # silently funnel to NaN (same numeric operand guard at the operator level)
     df = DataFrame({'close': [1.0, 2.0, 3.0], 'sym': ['a', 'b', 'c']})
     for d in ['close+sym', 'close*sym', '-sym', 'close>sym']:
         with pytest.raises(Exception):

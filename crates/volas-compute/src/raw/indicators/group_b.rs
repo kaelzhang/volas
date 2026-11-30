@@ -1,4 +1,4 @@
-//! Group B indicators (gap report 2026-06-07, §9): convention-sensitive market
+//! Group B indicators: convention-sensitive market
 //! indicators. Each kernel pins ONE authoritative convention, cited inline and matched
 //! bit-for-shape by the source-pinned oracle (`test/oracle_reference.py`). Sliding
 //! accumulators publish their continuation states from the batch pass; recursive

@@ -1,11 +1,7 @@
-"""Systematic audit — per-parameter value-category census for parametrized
-methods (P8 §6.8), generalised beyond datetime.
+"""Parameter coverage across the DataFrame and Series method surfaces.
 
-For each method, sweep its parameter's value categories (normal / boundary /
-degenerate / out-of-range) and diff vs pandas. fillna (T4, 210-cell) and astype
-(T8, 7x7) already have full matrices; this covers the rest: clip / round /
-quantile / shift / head / tail. Result: all match pandas except clip(lower>upper)
-(F19) — i.e. the parametrized surface is sound, pinned against regression.
+The generated matrix verifies supported parameters and checks guards such as
+rejecting an inverted clip interval.
 """
 
 from __future__ import annotations
@@ -62,8 +58,8 @@ def test_clip_bounds_census(lo, hi):
     assert _match(_s().clip(lo, hi).to_list(), _ps().clip(lo, hi).tolist()), f"clip({lo},{hi})"
 
 
-# F19 (decision 3, FIXED): clip with lower > upper raises (was a silent collapse
-# to `upper`). fail-loud (C5).
+# clip with lower > upper raises (was a silent collapse
+# to `upper`). fail-loud.
 def test_clip_inverted_bounds_raises():
     with pytest.raises(ValueError):
         _s().clip(5, 2)

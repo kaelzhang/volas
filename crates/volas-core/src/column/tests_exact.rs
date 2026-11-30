@@ -1,4 +1,4 @@
-//! Exact integer paths (contract #26): comparisons, order, reductions and fills
+//! Exact integer paths: comparisons, order, reductions and fills
 //! never round through float64; float64 math raises for an int64 past 2^53.
 
 use super::*;

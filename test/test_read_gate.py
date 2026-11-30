@@ -189,7 +189,7 @@ def test_a_list_projection_validates_every_entry_before_caching_any():
 
 @pytest.mark.parametrize('target', ['datetime64[s]', 'float64'])
 def test_astype_is_a_new_series_without_cached_columns(target):
-    # one rule for every astype (R15): the cached columns are not carried
+    # one rule for every astype: the cached columns are not carried
     df = volas.DataFrame({'close': [1.0, 2.0, 3.0, 4.0], 'ts': np.array([10, 20, 30, 40], 'int64')})
     df['ma:2@ts']
     df['ema:2']
@@ -200,7 +200,7 @@ def test_astype_is_a_new_series_without_cached_columns(target):
     assert same_exact(a['ema:2'].to_numpy(), df['ema:2'].to_numpy())
 
 
-# --- labels on a windowed frame (REQUIREMENTS R26) -----------------------------------------
+# --- labels on a windowed frame -----------------------------------------
 
 
 def _labelled(labels, values):

@@ -1,7 +1,7 @@
-"""Systematic audit — the F21 Timestamp surface, behaviour-checked vs pandas.
+"""Systematic audit — Timestamp methods, behaviour-checked vs pandas.
 
 The 43 align-backlog methods landed; each is value-diffed against pandas on a
-fixed instant (P8 layer 2: behaviour, not just existence).
+fixed instant (behavior as well as availability).
 """
 
 from __future__ import annotations

@@ -125,7 +125,7 @@ pub(crate) fn parse_dtype(s: &str) -> PyResult<DType> {
         "bool" | "boolean" => DType::Bool,
         "str" | "string" => DType::Utf8,
         "datetime" | "datetime64" | "datetime64[ns]" => DType::Datetime,
-        // C3: volas has no object dtype. Reject pandas's catch-all spelling at the
+        // volas has no object dtype. Reject pandas's catch-all spelling at the
         // boundary rather than silently aliasing it to str (which would stringify
         // numbers and reintroduce the object vocabulary into the API).
         "object" | "O" => {
@@ -171,7 +171,7 @@ pub(crate) fn masked_array_column(v: &Bound<'_, PyAny>) -> PyResult<Option<Colum
 /// The interop-private masked construction channel: a 3-tuple
 /// `(values, missing_mask, dtype)` builds a TYPED column with a validity bitmap
 /// in one step — `from_pandas`'s faithful inverse of `to_pandas`'s
-/// `IntegerArray(values, mask)` export (F9/F10: a valueless or Int32 nullable
+/// `IntegerArray(values, mask)` export (a valueless or Int32 nullable
 /// column keeps its declared dtype instead of decaying to float64/int64).
 fn masked_typed_column(t: &Bound<'_, pyo3::types::PyTuple>) -> PyResult<Option<Column>> {
     if t.len() != 3 {
@@ -229,7 +229,7 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     // A volas Series is an internal column, not a numpy boundary value: clone its
     // Column directly (preserving dtype + volas.NA). Without this it would fall
     // through to the array path below, invoking Series.__array__ and re-importing
-    // the lossy float64 export — contract C1/C2 (parity with `df['x'] = series`).
+    // the lossy float64 export (parity with `df['x'] = series`).
     if let Ok(s) = v.extract::<PyRef<PySeries>>() {
         return Ok(s.inner.data().clone());
     }
@@ -286,12 +286,12 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
             return Ok(Column::i64(vv));
         }
     }
-    // Values with NO exact volas representation must error (C4), never silently
+    // Values with NO exact volas representation must error, never silently
     // demote to lossy float64:
-    //  - F32: a python int beyond i64 (no uint64 dtype; 2^63 and 2^63+1 would
+    //  - a python int beyond i64 (no uint64 dtype; 2^63 and 2^63+1 would
     //    collapse to the same f64).
-    //  - F41: a Decimal (exact-decimal intent; no object dtype to keep it).
-    // And a list of datetime-like scalars builds a datetime column (F20) rather
+    //  - a Decimal (exact-decimal intent; no object dtype to keep it).
+    // And a list of datetime-like scalars builds a datetime column rather
     // than falling through to the generic error.
     if let Ok(list) = v.downcast::<PyList>() {
         if let Some(col) = list_special_cases(list)? {
@@ -344,7 +344,7 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     ))
 }
 
-/// The NumPy array kinds the typed fast paths cannot take exactly (contract #20):
+/// The NumPy array kinds the typed fast paths cannot take exactly:
 /// an unsigned array widens to int64 when every value fits (`uint64` past
 /// `i64::MAX` raises — volas has no uint64), an `object` array is read as the list
 /// of its Python values (so the list guards for Decimal / big ints / mixed
@@ -407,14 +407,14 @@ fn int64_overflow() -> PyErr {
 /// One Python scalar as a 1-row [`Column`] of EXACTLY `dtype` for the bar-append
 /// path (`df.append(dict)` / `Row` / the index label): the same lossless
 /// target-typed conversion as every other scalar write ([`scalar_to_column`],
-/// contract #20) — one rule, so a dict append and an `iat` write agree.
+/// lossless conversion rule) — one rule, so a dict append and an `iat` write agree.
 pub(crate) fn bar_scalar_to_column(v: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Column> {
     crate::frame_index::scalar_to_column(v, dtype)
 }
 
 /// The list shapes that must NOT fall through to the lossy-float path: a list of
-/// datetime-like scalars (F20 -> a Datetime column), an out-of-i64 integer (F32
-/// -> OverflowError), or a Decimal (F41 -> TypeError). Returns `Ok(None)` when
+/// datetime-like scalars (a Datetime column), an out-of-range integer
+/// (OverflowError), or a Decimal (TypeError). Returns `Ok(None)` when
 /// the list is none of these and ordinary inference should continue.
 fn list_special_cases(list: &Bound<'_, PyList>) -> PyResult<Option<Column>> {
     let mut all_datetime = !list.is_empty();
@@ -456,9 +456,9 @@ fn list_special_cases(list: &Bound<'_, PyList>) -> PyResult<Option<Column>> {
         }
     }
     if all_datetime && any_present {
-        // F20: a list of datetime scalars (python datetime/date, pd.Timestamp,
+        // a list of datetime scalars (python datetime/date, pd.Timestamp,
         // volas.Timestamp, np.datetime64) infers a datetime column, like pandas.
-        // None becomes the NaT slot (D2 sentinel).
+        // None becomes the NaT slot.
         let mut ns = Vec::with_capacity(list.len());
         for item in list.iter() {
             if item.is_none() {
@@ -470,7 +470,7 @@ fn list_special_cases(list: &Bound<'_, PyList>) -> PyResult<Option<Column>> {
         return Ok(Some(Column::datetime(ns)));
     }
     // Integers mixed with floats infer float64 (like pandas): through the lossless
-    // owner, so an integer float64 cannot hold raises instead of rounding (#20).
+    // owner, so an integer float64 cannot hold raises instead of rounding.
     if any_float {
         Column::i64(ints).convert_lossless(DType::F64).map_err(pyerr)?;
     }

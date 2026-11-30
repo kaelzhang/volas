@@ -1,17 +1,8 @@
-"""Systematic audit — datetime (P8 §6.8 generated-completeness, applied).
+"""Audit the Timestamp surface and datetime input categories against pandas.
 
-This is the first subject built the *new* way (SPEC P8): coverage is generated,
-not hand-listed.
-
-  Layer 1 — surface differential: reflect pd.Timestamp's member set; every
-            member volas lacks must be dispositioned align/out-of-scope
-            (`alignment-disposition-2026-06-11.md`). A new pandas method or a
-            volas removal trips the meta-test, forcing a disposition.
-  Layer 2 — per-parameter × value-category census: drive construction and the
-            tz parameter from the value-category taxonomy (audit_irep), diff
-            vs pandas. Intentional divergences are waived; the rest are findings.
-
-Findings pinned here: F23–F31 (datetime-audit-plan §4).
+Every pandas Timestamp member absent from volas has an explicit disposition.
+Construction and timezone arguments use the shared value-category fixtures
+to exercise local times, offset strings, missing inputs and scalar operands.
 """
 
 from __future__ import annotations
@@ -27,7 +18,7 @@ from . import audit_irep as I
 
 _pub = lambda o: {n for n in dir(o) if not n.startswith("_")}
 
-# --- Layer 1: Timestamp surface disposition (alignment-disposition §1) -------
+# --- Timestamp methods and properties -------
 # `align`: volas SHOULD have these (pandas-parity, real value) — currently
 # missing → backlog. `out-of-scope`: deliberately not implemented.
 _IMPLEMENTED = {
@@ -49,7 +40,7 @@ _IMPLEMENTED = {
     # convenience constructors
     "now", "today",
 }
-_ALIGN: set[str] = set()          # the F21 backlog: fully implemented
+_ALIGN: set[str] = set()          # All supported aligned members are implemented
 _OUT_OF_SCOPE = {
     "to_period", "to_julian_date", "toordinal", "fromordinal", "fromisocalendar",
     "fromisoformat", "fromtimestamp", "utcfromtimestamp", "utcnow", "combine",
@@ -59,18 +50,18 @@ _OUT_OF_SCOPE = {
 
 
 def test_timestamp_surface_dispositioned():
-    """P8 layer 1: every pd.Timestamp member volas lacks is dispositioned."""
+    """Every missing pandas Timestamp member has a disposition."""
     missing = _pub(pd.Timestamp("2021-01-01")) - _pub(volas.Timestamp("2021-01-01"))
     classified = _ALIGN | _OUT_OF_SCOPE
     unknown = missing - classified
     orphan = classified - missing
-    assert not unknown, f"undispositioned missing Timestamp members (P8 §6.8): {sorted(unknown)}"
+    assert not unknown, f"undispositioned missing Timestamp members: {sorted(unknown)}"
     assert not orphan, f"disposition names a non-missing member: {sorted(orphan)}"
 
 
 @pytest.mark.parametrize("m", sorted(_IMPLEMENTED))
 def test_timestamp_align_implemented(m):
-    """The F21 align backlog, fully landed: each member exists."""
+    """Each supported Timestamp member exists."""
     assert hasattr(volas.Timestamp("2021-06-15"), m)
 
 
@@ -81,13 +72,13 @@ def test_timestamp_out_of_scope_absent():
     assert not present, f"out-of-scope members unexpectedly present — reclassify: {present}"
 
 
-# --- Layer 2: construction census (every input value-category) --------------
+# --- Timestamp construction across input types -----------------------------
 # disposition: ok=accept & match pandas · F<n>=finding. Findings use strict-xfail
 # markers (NOT imperative pytest.xfail) and the body asserts the *target*
 # behaviour, so a volas fix XPASSes and flips the marker loudly (review feedback).
-# All construction categories now FIXED (F16/F23/F24/F25 landed): natural
+# All construction categories now FIXED: natural
 # datetime scalars are accepted, None/NaT raise a clean ValueError (no NaT
-# scalar, decision 2), an offset string keeps its zone, time-only means today.
+# scalar), an offset string keeps its zone, time-only means today.
 _CONSTRUCT = {
     "py-datetime": "ok", "py-date": "ok", "py-datetime-aware": "ok",
     "pd-Timestamp": "ok", "volas-Timestamp": "ok",
@@ -105,11 +96,11 @@ def test_timestamp_construct_census(label, val):
     if disp == "na-raises":                 # None / NaT -> clean ValueError (no NaT scalar)
         with pytest.raises(ValueError):
             volas.Timestamp(val)
-    elif disp == "tz-kept":                 # F25: offset string keeps its zone -> wall-clock 9, not UTC 1
+    elif disp == "tz-kept":                 # offset string keeps its zone -> wall-clock 9, not UTC 1
         t = volas.Timestamp(val)
         assert t.hour == 9 and t.tz == "+08:00"
         assert t.value == pd.Timestamp(val).value          # same absolute instant
-    elif disp == "today":                   # F24: time-only means today at that wall-clock
+    elif disp == "today":                   # time-only means today at that wall-clock
         t = volas.Timestamp("09:30")
         assert (t.hour, t.minute) == (9, 30)               # date is "today" (env-dependent)
     elif label == "volas-Timestamp":        # pandas can't parse a volas Timestamp;
@@ -118,8 +109,8 @@ def test_timestamp_construct_census(label, val):
         assert volas.Timestamp(val).value == pd.Timestamp(val).value
 
 
-# --- Layer 2: tz-parameter census (every tz value-category) -----------------
-# tz param now FIXED (F29/F47): tzinfo/zoneinfo objects are accepted, the empty
+# --- Timestamp construction across timezone input types -------------------
+# tz param now FIXED: tzinfo/zoneinfo objects are accepted, the empty
 # string errors; tz=8 (int) stays rejected (out-of-scope: ambiguous, use '+08:00').
 _TZ = {
     "str-iana": "ok", "str-utc": "ok", "str-offset": "ok", "None": "ok",
@@ -138,12 +129,12 @@ def test_timestamp_tz_param_census(label, tz):
         assert volas.Timestamp(base, tz=tz).value == pd.Timestamp(base, tz=tz).value
 
 
-# --- Layer 2: column-construction census (F20 — your [datetime.now()] bug) ---
+# --- Column construction from sequences of datetime scalars ----------------
 # DataFrame({'t': [<scalar>]}) per input category. pandas infers datetime64 from
 # a list of datetime-ish scalars; volas rejects every natural form (only a
 # prebuilt np.array works). list[str] -> str is pandas-consistent (waiver: both
 # keep it as a string column unless explicitly to_datetime'd).
-# F20 FIXED: a list of natural datetime scalars infers a datetime column.
+# a list of natural datetime scalars infers a datetime column.
 _COLUMN = {
     "py-datetime": "datetime", "np-datetime64": "datetime", "pd-Timestamp": "datetime",
     "volas-Timestamp": "datetime", "str-datetime": "waiver-str",
@@ -163,14 +154,14 @@ def test_datetime_column_construct_census(label):
         assert s.isna().to_list() == [False, True]
 
 
-# --- Layer 2: to_datetime parser census (the primary ingestion entry) -------
+# --- Parsing datetime columns with to_datetime -----------------------------
 _TO_DT = {
     "list[str-date]": (["2021-01-01", "2021-06-15"], "ok"),
     "list[str-datetime]": (["2021-01-01 09:30:00"], "ok"),
     "list[str-iso-T]": (["2021-01-01T09:30:00"], "ok"),
     "list[str-with-NA]": (["2021-01-01", None], "ok"),
     "list[int-ns]": ([1609459200000000000], "ok"),
-    "list[py-datetime]": ([datetime(2021, 1, 1)], "ok"),   # F20 fixed
+    "list[py-datetime]": ([datetime(2021, 1, 1)], "ok"),
     "list[str-mixed-fmt]": (["2021-01-01", "2021/06/15"], "lenient"),
 }
 
@@ -178,13 +169,13 @@ _TO_DT = {
 @pytest.mark.parametrize("label,xs", [(l, x) for l, (x, _) in _TO_DT.items()],
                          ids=list(_TO_DT))
 def test_to_datetime_census(label, xs):
-    # ns (D1; pandas us is fine). `lenient` (mixed formats pandas 2.0+ rejects)
+    # nanoseconds (pandas may use microseconds). `lenient` (mixed formats pandas 2.0+ rejects)
     # volas parses -> documented divergence, pinned.
     out = volas.to_datetime(volas.DataFrame({"t": xs})["t"])
     assert str(out.dtype).startswith("datetime64")
 
 
-# --- Layer 2: scalar-operand I-rep census (F15: `Timestamp <op> <scalar>`) ---
+# --- Comparing timestamps with scalars across operand types ----------------
 # Every way to express a datetime scalar, compared with every operator, gives
 # pandas' outcome: instants (Timestamp / datetime / datetime64) compare by
 # instant; a string or an integer is not an instant (`==` False, `!=` True,

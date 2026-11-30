@@ -1,10 +1,10 @@
-"""Contract D5 + Q3 — DataFrame.to_numpy() must be an honest boundary, not route
+"""DataFrame.to_numpy() must be an honest boundary, not route
 datetime through the f64 channel by default. Pandas-aligned:
   * numeric/bool-only frame -> fast float64 matrix
   * datetime-only frame     -> 2-D datetime64[ns]
   * any other mix (datetime+numeric / datetime+str / str+numeric / str-only)
     -> object array, so no column is funnelled to f64
-An EXPLICIT dtype='float64' over datetime is an allowed lossy export (Q3 'a'),
+An EXPLICIT dtype='float64' over datetime is an allowed lossy export,
 documented as such; over a str column it still raises."""
 
 import numpy as np
@@ -50,7 +50,7 @@ def test_datetime_plus_str_frame_object_unchanged():
     assert arr[0, 0] == volas.Timestamp("2021-01-01", tz="UTC") and arr[0, 1] == "x"
 
 
-# --- explicit dtype (Q3) -----------------------------------------------------
+# --- explicit dtype -----------------------------------------------------
 
 def test_explicit_float64_over_datetime_allowed_lossy():
     # explicit cast is the user opting into the lossy epoch-ns export
@@ -65,7 +65,7 @@ def test_explicit_float64_over_str_raises():
         DataFrame({"s": ["a", "b"]}).to_numpy(dtype="float64")
 
 
-# --- P1-01: datetime-only default keeps ns + NaT (built from the raw i64 buffer,
+# --- datetime-only default keeps ns + NaT (built from the raw i64 buffer,
 # not via per-cell Python objects NumPy re-coerces to seconds / fails on NaT) ----
 
 NS123 = 1609459200000000123  # 2021-01-01T00:00:00.000000123
@@ -88,7 +88,7 @@ def test_datetime_only_with_nat_default_is_datetime64_not_error():
     assert np.isnat(arr[1, 0]) and arr[0, 0].astype("int64") == NS123
 
 
-# --- P2-01: explicit dtype is honored per cell (export boundary), like pandas ---
+# --- explicit dtype is honored per cell (export boundary), like pandas ---
 
 def test_dtype_object_is_lossless_typed_cells():
     # datetime + numeric: each cell its own typed value, never funnelled to f64

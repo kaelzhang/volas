@@ -19,7 +19,7 @@ use volas_time::Span;
 /// Numbers keep their exactness: an integer literal is an int64 column, a
 /// comparison orders integers exactly ([`Column::order_rows`]), and float64 math
 /// (`+ - * /`, unary `-`, every indicator input) raises for an int64 past 2^53
-/// (contract #26). Booleans carry presence (contract #27): a comparison with a
+/// Booleans carry presence: a comparison with a
 /// missing operand is missing, and `~ & | ^` use Kleene logic.
 pub fn execute(df: &DataFrame, node: &Ast) -> Result<Column> {
     execute_node(df, node.node())
@@ -45,13 +45,13 @@ pub(crate) fn execute_node(df: &DataFrame, node: &BoundNode) -> Result<Column> {
         Node::Command(cmd) => dispatch(df, cmd),
         Node::Unary { op, operand } => {
             let c = execute_node(df, operand)?;
-            require_numeric(&c)?; // a str/datetime operand can't go through the f64 funnel (C4)
+            require_numeric(&c)?; // a str/datetime operand can't go through the f64 funnel
             crate::element::unary_column(*op, &c)
         }
         Node::Binary { left, op, right } => {
             let l = execute_node(df, left)?;
             let r = execute_node(df, right)?;
-            require_numeric(&l)?; // both operands must be numeric (or bool) — C4, no
+            require_numeric(&l)?; // both operands must be numeric (or bool); no
             require_numeric(&r)?; // silent str -> NaN arithmetic / comparison
             crate::element::binary_column(*op, &l, &r)
         }
@@ -88,8 +88,7 @@ pub(crate) fn operand(series: &[BoundNode], i: usize) -> Option<&BoundNode> {
 /// A directive numeric operand must be a numeric column (float / int / bool —
 /// bool acts as 0/1). A `Str` / `Datetime` column funneled through `to_f64_vec`
 /// would silently become all-`NaN` (or, for datetime, f64-quantized epoch), so
-/// reject it (API contract C4 — a lossy implicit conversion errors, never a silent
-/// all-NaN feature column).
+/// reject that operand before computing the feature.
 pub(crate) fn require_numeric(col: &Column) -> Result<()> {
     match col.view() {
         ColumnView::Str(..) | ColumnView::Datetime(..) => Err(VolasError::Value(format!(
@@ -101,7 +100,7 @@ pub(crate) fn require_numeric(col: &Column) -> Result<()> {
 }
 
 /// An indicator input: a numeric column whose values are what float64 math reads —
-/// an int64 past 2^53 raises (contract #26) instead of feeding a rounded value.
+/// an int64 past 2^53 raises instead of feeding a rounded value.
 pub(crate) fn require_f64_input(col: &Column) -> Result<()> {
     require_numeric(col)?;
     col.check_f64_domain("an indicator input")
@@ -260,7 +259,7 @@ mod tests {
     /// warm-up: a valid-length all-NaN column) and must trip every indicator's
     /// `period == 0 || period > n` warm-up guard line rather than panic. (A
     /// period of 0 is no longer reachable here — the exec boundary rejects it,
-    /// V17 — so the over-length form is what exercises the shared guard line;
+    /// so the over-length form is what exercises the shared guard line;
     /// the kernels' own `== 0` defense is covered by the direct calls below.)
     #[test]
     fn degenerate_periods_hit_compute_guards() {
@@ -344,7 +343,7 @@ mod tests {
     }
 
     /// Every command family rejects an out-of-domain argument at the exec
-    /// boundary (V17): a zero window, a sub-2 second-moment window, an
+    /// boundary: a zero window, a sub-2 second-moment window, an
     /// out-of-range matype / seed / limit, a negative SAR factor, a zero ASI
     /// divisor, a non-±1 direction, a NaN multiplier, inverted mavp limits.
     #[test]
@@ -576,7 +575,7 @@ mod tests {
         assert!(is_err("frobnicate:5"), "unknown command");
         assert!(
             is_err("MACD.bogus"),
-            "case-insensitive name, still bad sub (P6)"
+            "case-insensitive name, still bad sub"
         );
         assert!(is_err("kdj:9"), "missing required sub-command");
         assert!(is_err("macd.bogus"), "unknown sub-command");

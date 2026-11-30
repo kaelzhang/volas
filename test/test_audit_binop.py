@@ -1,19 +1,19 @@
-"""Systematic audit — T3 (binop): Series arithmetic / comparison / corr·cov.
+"""Audit of Series arithmetic / comparison / corr·cov.
 
-The operand space is large (LHS-D × RHS-D × N × op), so per SPEC §8 the skeleton
+The operand space is large (LHS-D × RHS-D × N × op), so the matrix
 is the *unambiguous core* + the high-risk NA cells, not the full cartesian:
 
   * value — computed directly from the integer-valued N-basis (1/2/3), so it is
-    exact without a float oracle (P6).
-  * container/length — Series OP Series -> Series, length preserved (`# C1`).
-  * NA — *arithmetic* propagates (any NA operand -> NA, `# C2`), but *comparison*
-    follows IEEE NaN semantics (`# O6`): NA==x is False, NA!=x is True, every
+    exact without a float oracle.
+  * container/length — Series OP Series -> Series, length preserved.
+  * NA — *arithmetic* propagates (any NA operand -> NA), but *comparison*
+    follows IEEE NaN semantics: NA==x is False, NA!=x is True, every
     ordering is False — a concrete bool, NOT a propagated NA. The two differ by
     design (volas chose IEEE over pandas-nullable propagation).
   * dtype *family* (int/float/bool) is asserted; exact integer-width promotion
     (i32⊕i32 -> i32 vs i64) and bool-arithmetic dtype are un-ruled design
     questions -> backlog meta-test, not hand-guessed.
-  * guards — str ⊕ numeric arithmetic raises (a guard, never a panic — P7).
+  * guards — str ⊕ numeric arithmetic raises (an exception rather than a panic).
 
 Cell IDs:  BINOP:<lhsD>op<rhsD>/N=<n> · CMP:<d>/<op> · CORR:<pair>
 """
@@ -51,14 +51,14 @@ def _arith_family(lhs: str, rhs: str, op: str) -> str:
     return "int"                             # int ⊕ int
 
 
-# --- arithmetic: value + container + dtype family, dense (N0) ---------------
+# --- Arithmetic on dense series across dtype families ----------------------
 @pytest.mark.parametrize("op", list(ARITH))
 @pytest.mark.parametrize("rhs", _ARITH_D)
 @pytest.mark.parametrize("lhs", _ARITH_D)
 def test_arith_value(lhs, rhs, op):
     a, b = A.series(lhs, "N0"), A.series(rhs, "N0")
     out = ARITH[op](a, b)
-    assert isinstance(out, volas.Series)                 # # C1
+    assert isinstance(out, volas.Series)
     assert len(out) == 3
     assert not any(out.isna().to_list())
     av = [float(x) for x in A._PRESENT[lhs]]
@@ -68,14 +68,14 @@ def test_arith_value(lhs, rhs, op):
     assert _family(out.dtype) == _arith_family(lhs, rhs, op), f"BINOP:{lhs}{op}{rhs} dtype family"
 
 
-# --- NA propagation: any NA operand -> NA result (C2) ----------------------
+# --- NA propagation: any NA operand -> NA result ----------------------
 @pytest.mark.parametrize("op", list(ARITH))
 @pytest.mark.parametrize("d", _ARITH_D)
 def test_arith_na_propagates(d, op):
     a = A.series(d, "N1")            # [v0, NA, v2]
     b = A.series(d, "N0")            # [v0, v1, v2]
     out = ARITH[op](a, b)
-    assert out.isna().to_list() == [False, True, False], "NA must propagate (# C2)"
+    assert out.isna().to_list() == [False, True, False], "NA must propagate"
 
 
 # --- comparison: bool result, correct truth, NA -> IEEE (not propagated) ----
@@ -90,7 +90,7 @@ def test_comparison_value(d, op):
     assert out.to_list() == want
 
 
-# Comparison against an NA operand follows IEEE NaN semantics (# O6, contract
+# Comparison against an NA operand follows IEEE NaN semantics (
 # closed by HEAD 06d41bc), NOT pandas-nullable propagation: NA==x is False,
 # NA!=x is True, every ordering is False — a concrete bool, never a propagated
 # NA. (volas deliberately chose IEEE over pandas here; *arithmetic* still
@@ -107,25 +107,25 @@ def test_comparison_na_is_ieee(op, na_pos):
     assert out.to_list()[1] == na_pos, f"CMP:{op} NA-position must be IEEE {na_pos}"
 
 
-# --- scalar RHS: the input-representation (I-rep) axis ----------------------
+# --- Scalar right-hand operands across input representations --------------
 @pytest.mark.parametrize("d", _ARITH_D)
 def test_scalar_rhs(d):
     s = A.series(d, "N0")
     out = s + 10
     assert [float(x) for x in out.to_list()] == [v + 10 for v in (1.0, 2.0, 3.0)]
     # a numpy scalar (np.int64) takes a different pyo3 extraction path but the
-    # same logical value -> identical result (I-rep equivalence).
+    # Equal scalar values give identical results across representations.
     assert (s + np.int64(10)).to_list() == out.to_list()
 
 
-# F7 (FIXED): an NA scalar operand poisons the whole result, dtype-preserved
+# an NA scalar operand poisons the whole result, dtype-preserved
 # (consistent with column-NA propagation and the np.nan operand).
 def test_scalar_na_operand():
     s = A.series("i64", "N0")
-    assert (s + volas.NA).isna().to_list() == [True, True, True]  # # C2 / # pandas
+    assert (s + volas.NA).isna().to_list() == [True, True, True]
 
 
-# --- guards: cross-family arithmetic raises (never panics, P7) --------------
+# --- guards: cross-family arithmetic raises (never panics) --------------
 def test_arith_guard_str_numeric():
     with pytest.raises((TypeError, ValueError)):
         A.series("str", "N0") + A.series("i64", "N0")

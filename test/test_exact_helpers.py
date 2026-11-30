@@ -31,7 +31,7 @@ HELPERS = [
     ('test_directional_talib_order', '_assert_bits', False, True),
     ('test_foreign_memory', '_bit_exact', False, False),
     ('test_formula_conventions', '_same', False, False),
-    ('test_audit_t14_window', '_exact', False, False),
+    ('test_audit_window', '_exact', False, False),
     ('test_append_admission', 'same', True, False),
     ('test_directive_cache_name', '_same', True, False),
     ('test_directive_zero_sign', '_same_bits', True, False),
@@ -49,7 +49,7 @@ def _accepts(module, name, predicate, context, a, b):
     if context:
         args.append(0 if module == 'test_talib_parity' else 'helper self-test')
     kwargs = {'exact': True} if module == 'test_formula_conventions' else {}
-    if module == 'test_audit_t14_window':
+    if module == 'test_audit_window':
         import volas
         args = [volas.DataFrame({'x': a})['x'], volas.DataFrame({'x': b})['x']]
     mod = importlib.import_module('test.' + module)

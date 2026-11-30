@@ -1,4 +1,4 @@
-"""V3 / V4 (API contract C4): numeric-ARITHMETIC operations on a str (or datetime)
+"""numeric-ARITHMETIC operations on a str (or datetime)
 column must raise, not silently return 0.0 / NaN. str storage exists for labels,
 not arithmetic — a silent numeric result is a lossy implicit conversion.
 
@@ -16,7 +16,7 @@ def _s(data, dtype=None):
     return DataFrame({'a': np.array(data, dtype=dtype) if dtype is not None else data})['a']
 
 
-# --- V3: numeric-arithmetic reductions on str raise --------------------------
+# --- numeric-arithmetic reductions on str raise --------------------------
 
 @pytest.mark.parametrize('op', ['sum', 'prod', 'mean', 'var', 'std',
                                 'median', 'sem', 'skew', 'kurt'])
@@ -45,7 +45,7 @@ def test_numeric_reductions_still_work():
     assert _s([1, 2, 3]).mean() == 2.0
 
 
-# --- V4: arithmetic on str ---------------------------------------------------
+# --- arithmetic on str ---------------------------------------------------
 
 def test_str_arithmetic_raises():
     s, t = _s(['a', 'b', 'c']), _s(['x', 'y', 'z'])

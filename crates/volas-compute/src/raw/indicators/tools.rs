@@ -2,7 +2,7 @@
 // Tools
 // ---------------------------------------------------------------------------
 
-// The boolean tools return truths that carry presence (contract #27): `None` is a
+// The boolean tools return truths that carry presence: `None` is a
 // missing truth — a comparison with a missing (NaN) operand, or a window reaching
 // before the series start — and windows combine them with Kleene logic.
 

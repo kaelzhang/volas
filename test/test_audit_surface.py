@@ -1,7 +1,7 @@
-"""Systematic audit — global surface alignment (P8 §6.8, Step-2 disposition as tests).
+"""Systematic audit — pandas API surface alignment.
 
 The surface differential `pub(pd.X) − pub(volas.X)` is dispositioned in
-`alignment-disposition-2026-06-11.md`. Here the `align` backlog (what volas
+the supported pandas surface. Here the `align` backlog (what volas
 SHOULD have — owner-confirmed B-cluster + datetime + DataFrame reductions) is
 pinned as strict-xfail so implementing any one flips loudly; a coarse drift
 tripwire forces re-disposition when pandas's surface or volas's changes.
@@ -24,12 +24,12 @@ _pub = lambda o: {n for n in dir(o) if not n.startswith("_")}
 _S = volas.DataFrame({"x": [1.0, 2.0, 3.0]})["x"]
 _DF = volas.DataFrame({"x": [1.0, 2.0, 3.0], "y": [4.0, 5.0, 6.0]})
 
-# owner-confirmed `align` (disposition §2 B-cluster + datetime symmetry).
+# supported pandas-compatible methods.
 # Note: `pct_change` is NOT here — owner ruled it out-of-scope (the `change`
 # directive already computes it; one indicator path). `dt` is implemented
 # pandas-aligned and Series-only (owner ruling 2026-06-12).
 _SERIES_IMPLEMENTED = {
-    "tz_localize", "tz_convert",                                # F27, landed
+    "tz_localize", "tz_convert",                                # Datetime timezone methods
     "value_counts", "mode", "isin", "between", "replace",
     "nlargest", "nsmallest", "drop_duplicates", "duplicated",
     "is_monotonic_increasing", "is_monotonic_decreasing", "is_unique",
@@ -59,7 +59,7 @@ def test_dataframe_align_implemented(m):
 def test_datetime_component_access_implemented():
     """`dt` is implemented pandas-aligned and Series-only (owner ruling
     2026-06-12, superseding the earlier symmetric-shape idea) — full
-    differential coverage lives in test_audit_t15_dt.py."""
+    differential coverage lives in test_audit_dt.py."""
     assert "dt" in _pub(_S)
 
 

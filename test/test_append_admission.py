@@ -142,7 +142,7 @@ def test_unlabelled_rows_never_repeat_or_overflow_an_integer_label():
 
 # --- cached directive columns are never appended -----------------------------------------
 
-R20 = (
+INVALID_APPEND_INPUT = (
     "cannot append columns ['ema:2']: they are cached directives that this DataFrame "
     "computes itself. Select the data columns first, e.g. "
     "df.append(other[['open', 'high', 'low', 'close', 'volume']])."
@@ -169,7 +169,7 @@ def test_every_append_form_rejects_cached_columns(tf):
     for form in forms:
         with pytest.raises(ValueError) as err:
             df.append(form)
-        assert str(err.value) == R20
+        assert str(err.value) == INVALID_APPEND_INPUT
         assert state(df) == before
     df.append(other[['open', 'high', 'low', 'close', 'volume']])
     assert same(df['ema:2'], df.exec('ema:2'))
@@ -324,7 +324,7 @@ def test_a_windowed_positional_frame_takes_dict_bars_after_compaction():
 
 
 def test_a_row_an_indicator_cannot_compute_never_fails_a_windowed_append():
-    # an int64 volume past 2^53 cannot enter float64 math exactly (contract #26): the
+    # an int64 volume past 2^53 cannot enter float64 math exactly: the
     # cached column's reader raises, never the append, and the window keeps compacting
     def bar(c, v):
         return volas.DataFrame({'close': [float(c)], 'volume': np.array([v], 'int64')})

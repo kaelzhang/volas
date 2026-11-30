@@ -1,8 +1,8 @@
-"""Systematic audit — T4 (fill / conditional select): Series.fillna.
+"""Systematic audit — fills and masks (fill / conditional select): Series.fillna.
 
 The full inherent×parameter matrix: receiver dtype (D=7) × NA-state (N=5) ×
 fill-value type (P=6) = 210 cells. The oracle is the *intended* behaviour
-(contract C2/C4 + the typed-scalar-fill design), independent of what volas
+(typed scalar fills and lossless conversion), independent of what volas
 currently does — a failing cell is a real deviation, not a moved goalpost.
 
 Cell IDs (cited per parametrization id):  FILL:<dtype>/<N>/<param>
@@ -37,10 +37,10 @@ def _fill_oracle(d: str, n: str, p: str):
     """
     want = A._DTYPE_STR[d]
     # No holes -> lazy no-op: the fill is never applied, so its type is irrelevant
-    # and the dtype is unchanged (N0 dense, N3 empty, N4 single non-NA).
+    # and the dtype is unchanged for dense, empty, and single present values.
     if n in ("N0", "N3", "N4"):
         return ("ok", want)
-    # N1 / N2 have holes the fill must fit.
+    # Partially and fully missing inputs need the fill value to fit the dtype.
     if p == "NA":
         return ("ok", want)  # filling a hole with NA is identity
     if d in ("f64", "f32"):
@@ -57,8 +57,8 @@ def _fill_oracle(d: str, n: str, p: str):
     if d == "bool":
         if p == "bool" or p == "int":    # bool, or 0/1 (FILL_PARAMS int=0), keeps bool
             return ("ok", "bool")
-        # F40 (decision 4): a non-0/1 number (float 2.5) into a bool column is an
-        # error, not a silent promotion to float — C3/C4 dtype honesty.
+        # a non-0/1 number (float 2.5) into a bool column is an
+        # error, not a silent promotion to float — a bool column keeps its dtype.
         return ("raise", TypeError)      # float / str / ts into a bool column
     if d == "str":
         return ("ok", "str") if p == "str" else ("raise", TypeError)

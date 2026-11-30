@@ -26,7 +26,7 @@ impl PySeries {
 
     // Each numeric reduction first asserts the column is numeric — a str/datetime
     // reduction used to funnel through to_f64_vec and silently return 0.0 / NaN,
-    // which the API contract (C4) forbids (V3).
+    // which the API contract forbids.
 
     /// NaN-skipping mean (pandas `mean`) -> `np.float64`.
     #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false))]
@@ -125,7 +125,7 @@ impl PySeries {
     /// `count / mean / std / min / 25% / 50% / 75% / max`.
     pub(crate) fn describe(&self) -> PyResult<PySeries> {
         // describe is a numeric summary (mean/std/quantiles); a str/datetime column
-        // would funnel through to_f64_vec to nonsense, so it raises (C4) until a
+        // would funnel through to_f64_vec to nonsense, so it raises until a
         // dtype-aware categorical/datetime describe is designed.
         self.inner.data().require_numeric().map_err(pyerr)?;
         let v = self.f64_domain("describe")?;
@@ -162,12 +162,12 @@ impl PySeries {
 
     /// True if any element is truthy (NaN skipped) — pandas `any` -> `np.bool_`.
     /// A bool/numeric truthiness reduction, so str/datetime raise rather than
-    /// funnel to a silent (and dtype-dependent) answer (C4).
+    /// funnel to a silent (and dtype-dependent) answer.
     #[pyo3(signature = (axis = Axis::Cells, out = None, keepdims = false))]
     pub(crate) fn any(&self, py: Python<'_>, axis: Axis, out: Option<&Bound<'_, PyAny>>, keepdims: bool) -> PyResult<Py<PyAny>> {
         series_args("any", &axis, None, out, keepdims)?;
         self.inner.data().require_numeric().map_err(pyerr)?;
-        // skipna: only a *present* true counts (the core truth owner, #27)
+        // skipna: only a *present* true counts (the core validity-aware truth rule)
         let c = self.inner.data();
         np_bool(py, (0..c.len()).any(|i| c.truth_at(i) == Some(true)))
     }

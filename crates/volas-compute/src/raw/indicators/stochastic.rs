@@ -56,7 +56,7 @@ fn stoch_fastk_small_window(
     }
     let lookback = period - 1;
     // NaN-prefilled buffer: the warm-up stays NaN and the loop overwrites the
-    // valid region (D2 2026-06-12 — replaces the with_capacity + set_len pattern;
+    // valid region (replaces the with_capacity + set_len pattern;
     // the prefill is a vectorized splat, measured at parity by make perf-ab).
     let mut out = vec![f64::NAN; n];
 
@@ -171,7 +171,7 @@ fn stoch_d_sma_fused[const STAGES: usize]::[STAGES](
         return None;
     }
     // NaN-prefilled buffer: the warm-up stays NaN and the loop overwrites the
-    // valid region (D2 2026-06-12 — replaces the with_capacity + set_len pattern;
+    // valid region (replaces the with_capacity + set_len pattern;
     // the prefill is a vectorized splat, measured at parity by make perf-ab).
     let mut out = vec![f64::NAN; n];
 
@@ -382,7 +382,7 @@ pub fn stochrsi_d_default_sma(close: &[f64], _origin: usize) -> Option<Vec<f64>>
     }
 
     // NaN-prefilled buffer: the warm-up stays NaN and the loop overwrites the
-    // valid region (D2 2026-06-12 — replaces the with_capacity + set_len pattern;
+    // valid region (replaces the with_capacity + set_len pattern;
     // the prefill is a vectorized splat, measured at parity by make perf-ab).
     let mut out = vec![f64::NAN; n];
     let out_ptr = out.as_mut_ptr();

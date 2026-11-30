@@ -1,10 +1,10 @@
-"""Systematic audit — T12 (scalar): Timestamp fields / arithmetic / comparison.
+"""Systematic audit — datetime scalars (scalar): Timestamp fields / arithmetic / comparison.
 
-Datetime scalars are value-critical for a quant library (P6). The input
-representation (I-rep, §4.6) matters: a numpy datetime64 operand takes a
+Datetime scalars are value-critical for a quant library. The input
+representation matters: a numpy datetime64 operand takes a
 different extraction path than a python/pandas scalar and must agree.
 
-Cell IDs:  T12.field/<f> · T12.cmp/<irep> · T12.arith/<op>
+Cell IDs:  datetime scalars.field/<f> · datetime scalars.cmp/<irep> · datetime scalars.arith/<op>
 """
 
 from __future__ import annotations
@@ -33,13 +33,13 @@ def test_comparison_and_arithmetic():
 
 
 def test_comparison_irep_numpy():
-    """A numpy datetime64 operand compares correctly (I-rep parity)."""
+    """A NumPy datetime64 operand compares by instant."""
     t2 = volas.Timestamp("2021-06-16")
     assert (t2 == np.datetime64("2021-06-16")) is True
     assert (t2 < np.datetime64("2021-06-17")) is True
 
 
-# F15 (FIXED): pandas / stdlib datetime scalars are recognised datetime
+# pandas / stdlib datetime scalars are recognised datetime
 # operands (isoformat round-trip in the parse layer) — the label-KeyError
 # leak is gone.
 def test_comparison_irep_pandas():

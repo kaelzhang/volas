@@ -1,11 +1,11 @@
-"""Contract V17 — every directive argument is validated at the boundary against
+"""every directive argument is validated at the boundary against
 its parameter's real domain: a value whose output is degenerate by construction
 (a zero window's all-NaN column, a single-sample variance's constant zero, an
 out-of-domain seed / limit, a divide-by-zero scaling factor) raises
 DirectiveValueError instead of silently producing a valid-shaped column with no
 signal. A period merely longer than the data stays legal (pure warm-up NaN).
 
-The SAME validation runs at every public boundary (P2-02): df[directive],
+The SAME validation runs at every public boundary: df[directive],
 volas.directive_lookback(directive), and volas.directive_stringify(directive)
 accept exactly the same set, so a bad directive can never be canonicalized,
 persisted, or have a warm-up window computed for it before execution fails."""
@@ -54,7 +54,7 @@ def test_invalid_directive_argument_raises(directive):
         _df()[directive]
 
 
-# the helper boundaries reject the identical set (P2-02), so an illegal directive
+# the helper boundaries reject the identical set, so an illegal directive
 # can't slip into a cache key / warm-up calc that only fails later at execution.
 _HELPER_INVALID = [
     "ma:0", "rsi:0", "kdj.k:0", "change:0", "var:1", "cci:1", "ma:5,9",

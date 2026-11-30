@@ -1,6 +1,4 @@
-"""Systematic audit — the owner-confirmed Series/DataFrame align cluster,
-behaviour-checked vs pandas (not just existence): reductions, utilities,
-windows, interpolation, and the F44/F45 parameters."""
+"""DataFrame reductions, interpolation, and explicit constructor indexes."""
 
 from __future__ import annotations
 
@@ -18,7 +16,7 @@ _s = lambda: volas.DataFrame({"x": list(_V)})["x"]
 _ps = lambda: pd.Series(list(_V))
 
 
-# --- DataFrame reductions (F8 closed) ---------------------------------------
+# --- DataFrame reductions ---------------------------------------
 def test_frame_reductions_match_pandas():
     df = volas.DataFrame({"a": [1.0, 2.0, 3.0], "b": [4.0, None, 6.0]})
     pf = pd.DataFrame({"a": [1.0, 2.0, 3.0], "b": [4.0, None, 6.0]})
@@ -148,7 +146,7 @@ def test_frame_utilities():
         df.value_counts()                            # multi-col -> no MultiIndex
 
 
-# --- F45 construction index --------------------------------------------------
+# --- Explicit constructor index --------------------------------------------------
 def test_dataframe_index_kwarg_kinds():
     df = volas.DataFrame({"a": [1.0, 2.0]}, index=[10, 20])
     assert df.loc[20]["a"] == 2.0

@@ -1,4 +1,4 @@
-"""Contract D1 at the text boundary — datetime formatting (repr / str / to_csv /
+"""Datetime formatting retains nanoseconds (repr / str / to_csv /
 astype('str')) preserves sub-second precision instead of truncating to whole
 seconds, and parsing accepts the same fractional spelling so text output
 round-trips at full nanosecond precision. Digits come in pandas-style groups of

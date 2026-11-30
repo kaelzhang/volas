@@ -6,9 +6,9 @@ The audit treats the bug space as a Cartesian product
 — so each ``test_audit_*`` module only declares its parameter axis (P) and its
 oracle table, and the parametrization enumerates the full product.
 
-Dimensions (see the audit method report `tasks/04/audits/`):
+Dimensions shared by the generated test matrices:
   D — the 7 storage dtypes: f64 f32 i64 i32 bool str datetime
-  N — NA-combination state: N0 dense · N1 partial-NA · N2 all-NA · N3 empty · N4 single
+  N — missing-value state: dense, partially missing, all missing, empty, or single value
 """
 
 from __future__ import annotations
@@ -31,8 +31,8 @@ _DTYPE_STR = {
 # --- N: the NA-combination states -------------------------------------------
 NA_STATES = ("N0", "N1", "N2", "N3", "N4")
 
-# Three present, distinct, ordered values per dtype (the N0/N2/N3/N4 basis); the
-# middle slot is the one a partial-NA (N1) state holes out.
+# Three present, distinct, ordered values per dtype. The partially missing
+# case masks the middle slot.
 _PRESENT = {
     "f64": [1.0, 2.0, 3.0],
     "f32": [1.0, 2.0, 3.0],
@@ -65,7 +65,7 @@ def _typed(dtype: str, py_values: list):
 def series(dtype: str, na: str):
     """A volas Series of `dtype` in NA-state `na` (one of NA_STATES).
 
-    N0 dense (3) · N1 middle held out (3) · N2 all-NA (3) · N3 empty · N4 single.
+    The three-row cases are dense, middle masked, and all missing. The other cases are empty and single-value.
     """
     present = _PRESENT[dtype]
     if na == "N0":
@@ -91,7 +91,7 @@ def frame(dtype: str, na: str):
     return DataFrame({"x": s})
 
 
-# --- F: frame composition (the DataFrame-level axis, SPEC §4.4) -------------
+# --- F: frame composition (the DataFrame-level axis) -------------
 FRAMES = ("single", "homogeneous", "numeric_str", "with_datetime")
 
 

@@ -3,7 +3,7 @@ columns, plus scalar right-hand sides.
 
 Comparison must NOT funnel through `to_f64_vec()` (which maps str -> NaN and loses
 datetime precision). It compares native values and produces a non-nullable bool
-mask (decision (2)): a missing slot follows IEEE — equality/ordering are False
+mask: a missing slot follows IEEE — equality/ordering are False
 there, `!=` is True (consistent with the existing numeric comparison). Scalars
 (a str, a number) broadcast.
 """

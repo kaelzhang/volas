@@ -17,7 +17,7 @@ use crate::error::Result;
 use crate::numeric::{overflow, Numeric};
 
 /// Cumulative sum (pandas `cumsum`, skipna=True), dtype-preserving; an integer
-/// overflow is an error (contract #25).
+/// overflow is an error.
 pub fn cumsum<T: Numeric>(v: &[T]) -> Result<Vec<T>> {
     running(v, T::ZERO, T::checked_add, "cumsum")
 }
@@ -74,7 +74,7 @@ fn cum_extreme<T: Numeric>(v: &[T], want_max: bool) -> Vec<T> {
 
 /// Element-wise absolute value (pandas `abs`), dtype-preserving; a missing value
 /// passes through. `abs(i64::MIN)` has no `i64` result, so it is an overflow error
-/// (contract #25; pandas / NumPy return `i64::MIN` itself).
+/// (pandas / NumPy return `i64::MIN` itself).
 pub fn abs<T: Numeric>(v: &[T]) -> Result<Vec<T>> {
     v.iter()
         .map(|&x| {
@@ -88,7 +88,7 @@ pub fn abs<T: Numeric>(v: &[T]) -> Result<Vec<T>> {
 }
 
 /// Cumulative product (pandas `cumprod`, skipna=True), dtype-preserving; an
-/// integer overflow is an error (contract #25).
+/// integer overflow is an error.
 pub fn cumprod<T: Numeric>(v: &[T]) -> Result<Vec<T>> {
     running(v, T::ONE, T::checked_mul, "cumprod")
 }
@@ -578,7 +578,7 @@ mod tests {
         // leading NaN: accumulator stays unset until the first finite value
         assert!(eq(&cummax(&[nan(), 5.0, 3.0]), &[nan(), 5.0, 5.0]));
         assert!(eq(&cumsum(&[]).unwrap(), &[]));
-        // integer overflow is an error, never a wrap (contract #25)
+        // integer overflow is an error, never a wrap
         assert!(cumsum(&[i64::MAX, 1]).is_err());
         assert!(cumprod(&[i64::MAX, 2]).is_err());
         assert!(abs(&[i64::MIN]).is_err());

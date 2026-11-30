@@ -90,13 +90,13 @@ class PlainMachine(FrameMachine):
 
     @rule(kind=st.sampled_from(BAD_APPENDS), regime=regimes(), multi=st.booleans())
     def append_rejected(self, kind, regime, multi):
-        """An append the contract rejects, then the model is unchanged (I8 / I12)."""
+        """An append the contract rejects, then the model is unchanged."""
         schema = self.store.schema
         rows, index = self._new_bars(2 if multi else 1, regime, '1m')
         if kind == 'dtype':
             # One column carries values of another dtype that its own cannot hold
             # exactly (an int past float64's exact range, a fraction for an int), so
-            # the lossless append conversion raises (contract #20): any column, the rows
+            # the lossless append conversion raises: any column, the rows
             # are checked whole before the first one grows.
             if not self.store.accepts(index, self.retained(), len(rows)):
                 return  # the labels are refused first (the index is checked before values)
@@ -270,7 +270,7 @@ class PlainMachine(FrameMachine):
     @precondition(lambda self: len(self.df) > 1)
     @rule(data=st.data())
     def slice_continue(self, data):
-        """``df = df.iloc[a:]`` and keep going on the slice (I11)."""
+        """``df = df.iloc[a:]`` and keep going on the slice."""
         if self.window is not None:
             return
         a = data.draw(st.integers(1, len(self.df) - 1))

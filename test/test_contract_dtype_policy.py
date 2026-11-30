@@ -1,4 +1,4 @@
-"""Contract C3/D5 — dtype policy at the API boundary.
+"""dtype policy at the API boundary.
 
 * volas has no `object` dtype, so `"object"`/`"O"` must be rejected (not silently
   aliased to str) — both as a constructor `dtype=` and in `astype`.

@@ -323,7 +323,7 @@ impl Index {
     /// An `I64` / `Str` column carrying `volas.NA` is rejected: an int/str index
     /// has no missing-label representation, so building one would silently turn
     /// each NA into its physical placeholder (`0` / `""`) — an ordinary label a
-    /// `.loc` lookup can match (C2/C4). Datetime labels cannot contain `NaT`.
+    /// `.loc` lookup can match. Datetime labels cannot contain `NaT`.
     pub fn from_column_tz(col: &Column, tz: Tz) -> Result<Index> {
         let kind = match col.view() {
             ColumnView::Datetime(v) => IndexKind::Datetime(v.to_vec().into(), tz),
@@ -490,7 +490,7 @@ impl Index {
         }
     }
 
-    /// The append rule for an incoming row set's labels (contract #17) — the one
+    /// The append rule for an incoming row set's labels — the one
     /// predicate every append path checks before it writes anything:
     /// - a datetime index takes datetime rows only, of the same awareness (a tz-naive
     ///   wall clock is not an instant); aware rows of another zone are the same
@@ -780,7 +780,7 @@ fn require_no_missing_labels(col: &Column, kind: &str) -> Result<()> {
     Ok(())
 }
 
-/// Label access assumes unique labels (F34, decision 1B): a duplicate-label
+/// Label access assumes unique labels (a duplicate-label
 /// index makes `.loc[label]` ill-defined (one row or many?), so it is rejected
 /// at creation — the same creation-time guard as the NA-label rule above.
 fn require_unique_labels<R: LabelRun + ?Sized>(labels: &R, kind: &str) -> Result<LabelOrder> {

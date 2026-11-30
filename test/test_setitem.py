@@ -1,4 +1,4 @@
-"""DataFrame column assignment + copy-on-write (audit PD-1)."""
+"""DataFrame column assignment and copy-on-write."""
 
 import pytest
 from volas import DataFrame

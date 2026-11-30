@@ -1,11 +1,11 @@
-"""Systematic audit — the SIGNATURE MANIFEST machine layer (SPEC §6.8②).
+"""Systematic audit — the public pandas parameter manifest.
 
 For every method volas shares with pandas, the parameter sets are diffed by
 reflection; EVERY pandas parameter volas lacks must be dispositioned here —
 a global category waiver, a per-method waiver, or an `align` entry (strict
 backlog). A newly implemented method, or a new pandas parameter, lands in the
 differential automatically and FAILS this test until dispositioned: this is
-the mechanism that ends the recurring kwargs debt (F44, then R-1..R-6).
+the inventory used to check newly added public parameters.
 
 Disposition vocabulary:
   GLOBAL_OUT     parameter names that are out-of-scope across the whole API by
@@ -35,25 +35,25 @@ GLOBAL_OUT = {
     "inplace",         # immutable-by-default: every op returns a new object
     "level", "sort_remaining", "col_level", "col_fill",   # no MultiIndex
     "copy", "deep",    # Arc copy-on-write makes the copy knob meaningless
-    "skipna",          # NA-skip is the single reduction semantic (C2)
+    "skipna",          # NA-skip is the single reduction semantic
     "numeric_only", "bool_only",   # typed columns; non-numeric are skipped/serror by design
     "ignore_index",    # the index always rides along; reset explicitly
     "kind",            # sort algorithm choice — implementation detail
     "key",             # arbitrary python sort keys break the typed kernel (like apply)
-    "errors",          # errors='ignore' silences failures — anti-C4 (drop's own
+    "errors",          # errors='ignore' silences failures (drop's own
                        # errors= is volas-implemented and not in the gap set)
     "regex",           # string-pattern ops are out-of-scope (.str family)
     "limit_area", "limit_direction",   # fill micro-policies, out-of-scope v1
     "freq", "suffix",  # period/frequency shifting via the index — use cumulate
-    "fill_value",      # shift fill: vacated cells are NA (C2); fill after, explicitly
+    "fill_value",      # shift fill: vacated cells are NA; fill after, explicitly
     "min_count",       # sum/prod NA quorum — volas reduces what is present
     "interpolation",   # quantile interpolation fixed to linear (pandas default)
     "ddof",            # ddof fixed to 1 (sample statistics, pandas default)
     "method",          # corr=pearson only / interpolate=linear only / window engine knob
     "dropna",          # mode/nunique always drop NA; value_counts(dropna=False) errors loudly
     "into",            # to_dict container class — plain dict only
-    "ambiguous", "nonexistent",   # DST gap/fold are REJECTED, never resolved (F33)
-    # R-6 RETIRED (owner ruling 2026-06-12): ewm's full decay quartet
+    "ambiguous", "nonexistent",   # DST gap/fold are REJECTED, never resolved
+    # ewm's full decay quartet
     # (com/span/halflife/alpha) + adjust + ignore_na + min_periods and
     # rolling's center are IMPLEMENTED — they must never reappear here (a
     # stale waiver would silence their regression). The remaining window

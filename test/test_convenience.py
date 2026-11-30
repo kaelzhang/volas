@@ -1,4 +1,4 @@
-"""DataFrame/Series convenience methods (audit PD-4 / PD-5 / PD-6)."""
+"""DataFrame and Series convenience methods."""
 
 import numpy as np
 from volas import DataFrame
@@ -32,4 +32,4 @@ def test_dtypes():
 def test_to_list():
     df = make()
     assert df['a'].to_list() == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
-    assert not hasattr(df['a'], 'tolist')   # §6.6: the numpy alias was removed
+    assert not hasattr(df['a'], 'tolist')   # the NumPy alias is absent

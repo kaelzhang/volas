@@ -4,7 +4,7 @@
 //! valid region. The fast way to fill it writes each slot exactly once. The old
 //! `Vec::with_capacity(n)` + `unsafe set_len(n)` did that, but left a window where
 //! a missed write would read uninitialized memory — silent garbage in a live
-//! signal (owner decision D2 retired it). The safe-but-slower replacement,
+//! signal. The safe-but-slower replacement,
 //! `vec![f64::NAN; n]` then overwrite, writes the valid region twice: a redundant
 //! NaN memset over `[lookback, n)` plus the real value.
 //!

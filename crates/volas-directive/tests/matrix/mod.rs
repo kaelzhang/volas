@@ -169,7 +169,7 @@ fn walk(n: usize, seed: u64) -> Ohlcv {
     (open, high, low, close, volume)
 }
 
-/// The data classes of §5.3 relevant to resume: clean, NaN in one input, leading
+/// The input classes relevant to resume: clean, NaN in one input, leading
 /// NaN, ±inf, constant / zero-range / zero-volume runs, extreme and tiny
 /// magnitudes, negative prices.
 pub fn classes(n: usize) -> Vec<Data> {

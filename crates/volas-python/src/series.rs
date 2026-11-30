@@ -74,7 +74,7 @@ impl PySeries {
 
     // Raw f64 reduction values (the public methods box these as numpy scalars;
     // `describe` reuses them, so they stay unboxed here). Each is float64 math, so
-    // an int64 past 2^53 raises (contract #26) through `to_f64_domain`.
+    // an int64 past 2^53 raises through `to_f64_domain`.
     pub(crate) fn mean_f64(&self) -> PyResult<f64> {
         let v = non_nan(self.inner.data(), "mean")?;
         Ok(if v.is_empty() {
@@ -187,7 +187,7 @@ impl PySeries {
     /// Apply an element-wise `f64 -> f64` map, preserving name and index. The single
     /// guard for the whole Math Transform family: a `str` / `datetime` column would
     /// funnel through `to_f64_vec` to silent `NaN` (str) or `sin(epoch-as-f64)`
-    /// (datetime), which the contract (C4) forbids, so it raises here.
+    /// (datetime), which the contract forbids, so it raises here.
     pub(crate) fn map_f64(&self, f: impl Fn(f64) -> f64) -> PyResult<PySeries> {
         self.inner.data().require_numeric().map_err(pyerr)?;
         let data = Column::f64(self.f64_domain("a math transform")?.iter().map(|&x| f(x)).collect());

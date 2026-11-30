@@ -14,7 +14,7 @@
 //!   recomputing its first rows reads, back to that checkpoint. Every recursion carries
 //!   continuation state; the directive layer owns that state's representation.
 //! - A **column projection** keeps the rows and the listed columns, each as data: a
-//!   listed cached column's values, never continued (R40). A **column removal** keeps
+//!   listed cached column's values, never continued. A **column removal** keeps
 //!   every other column as it is, cached ones continuing.
 //! - Every **other derivation** — rows not contiguous in order, a cast, a rename, a new
 //!   index, a time-zone change — starts a **new series**: its row 0 at position 0 and its
@@ -403,7 +403,7 @@ impl DataFrame {
 
     /// The columns `names`, in that order, over the same rows, each a data column: a
     /// listed cached column keeps its values as this frame shows them and is plain data
-    /// from then on — never continued, even with its inputs alongside (R40); an unlisted
+    /// from then on — never continued, even with its inputs alongside; an unlisted
     /// one is dropped. This internal same-series data view retains computation
     /// coordinates; use `project` for a public new-series projection.
     pub fn select(&self, names: &[String]) -> Result<DataFrame> {

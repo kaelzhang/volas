@@ -43,7 +43,7 @@ impl ArgDefault {
 
 /// A positional argument's legal domain — what values are a usable
 /// *configuration* for this parameter. Checked once per supplied argument at
-/// the exec boundary (defaults are valid by construction). The principle (V17):
+/// the exec boundary (defaults are valid by construction). The principle:
 /// a value whose output is degenerate **by construction** — a no-signal column
 /// (`ma:0` all-NaN, `cci:1` identically 0), a division-by-zero (`asi:0`), or an
 /// arithmetic panic (`change:0`) — is an invalid configuration and errors,
@@ -259,7 +259,7 @@ pub enum Keep {
     Window,
 }
 
-/// A line's R13 history class (how its value depends on the rows before it): class 1
+/// A line's history class (how its value depends on the rows before it): class 1
 /// depends on a trailing window, class 2 on a running accumulator over a trailing window,
 /// class 3 on every row before — a recursion, a cumulative line or an unbounded count,
 /// with how it is kept. A bounded window computes a class-1 directive on request and the
@@ -379,7 +379,7 @@ pub struct CommandSpec {
     reads_past: bool,
     resume_before: usize,
     resume_inputs: Option<Lookback>,
-    /// A count over its window (`increase`): class 3 by R13, kept by its window.
+    /// A count over its window (`increase`): class 3, kept by its window.
     counted: bool,
     resume: Resume,
     /// The recursive command a line runs as under the given arguments, with its
@@ -493,7 +493,7 @@ impl CommandSpec {
         }
     }
 
-    /// The R13 history class under the bound arguments `args` ([`HistoryClass`]): a
+    /// The history class under the bound arguments `args` ([`HistoryClass`]): a
     /// count over its window is class 3 kept by its window; a recursion is class 3, kept
     /// by its continuation state; a running accumulator class 2;
     /// a pure window class 1.
@@ -597,7 +597,7 @@ pub fn canon_sub<'a>(name: &str, sub: Option<&'a str>) -> Option<Cow<'a, str>> {
         ("accbands", None | Some("middle" | "m")) => None,
         ("accbands", Some("u" | "upper")) => Some("upper".into()),
         ("accbands", Some("l" | "lower")) => Some("lower".into()),
-        // Hilbert multi-output lines: primary line is the main command (P3).
+        // Hilbert multi-output lines: primary line is the main command.
         ("ht_phasor", None | Some("i" | "inphase")) => None,
         ("ht_phasor", Some("q" | "quad" | "quadrature")) => Some("quadrature".into()),
         ("ht_sine", None | Some("sine")) => None,
@@ -659,7 +659,7 @@ pub fn is_command(name: &str) -> bool {
     COMMANDS.contains(&name)
 }
 
-/// Canonicalize a command name: case-insensitive (P6), with `cdl` aliased to the
+/// Canonicalize a command name: case-insensitive, with `cdl` aliased to the
 /// `style` candlestick namespace. Borrows for the common already-lowercase case
 /// (every built-in name), so binding an ordinary command costs no allocation.
 pub fn normalize(name: &str) -> Cow<'_, str> {

@@ -108,7 +108,7 @@ pub fn parse_ns_in_tz(s: &str, tz: &Tz) -> Result<i64> {
         return tz.localize_with_carry(wall.civil, wall.carry);
     }
     // A bare time-of-day ("09:30" / "09:30:15") means *today* at that wall-clock
-    // (pandas `Timestamp('09:00')` parity, F24) — today as seen in `tz`.
+    // (pandas `Timestamp('09:00')` parity) — today as seen in `tz`.
     if let Some((h, mi, sec, nano)) = parse::time_parts(s, false) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -129,7 +129,7 @@ pub(crate) fn fixed_wall_instant(wall: &Civil, offset_secs: i32) -> Result<i64> 
 
 /// The fixed offset (seconds east of UTC) carried by an **offset-aware** string,
 /// or `None` for a naive one — so a constructor can keep the zone the user wrote
-/// (`'... 09:00:00+08:00'` stays a +08:00-zoned instant, F25).
+/// (`'... 09:00:00+08:00'` stays a +08:00-zoned instant).
 pub fn offset_suffix_secs(s: &str) -> Option<i32> {
     parse_offset_aware(s.trim()).map(|(_, offset)| offset)
 }
@@ -396,7 +396,7 @@ pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
 /// sub-second remainder, empty for a whole second. Digits come in groups of
 /// three (ms / µs / ns), pandas-style, so a 123 ms value prints `.123` and a
 /// 123 ns value prints `.000000123` — text output never silently drops
-/// sub-second precision the storage still has (D1).
+/// sub-second precision the storage still has.
 fn subsec_suffix(nsub: u32) -> String {
     if nsub == 0 {
         String::new()

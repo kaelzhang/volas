@@ -17,7 +17,7 @@ def _ohlcv_with_nat():
 
 
 def test_cumulate_rejects_nat_index():
-    # P1-03: a NaT index row used to be bucketed as its own period (silent wrong
+    # a NaT index row used to be bucketed as its own period (silent wrong
     # OHLCV, shape (3,5) instead of an aggregated daily bar). It must now raise.
     with pytest.raises(ValueError, match='without NaT'):
         _ohlcv_with_nat()  # set_index rejects before a cumulation can be started
@@ -35,7 +35,7 @@ def test_cumulate_clean_index_still_works():
 
 
 def test_nat_astype_str_stays_missing():
-    # P1-03 guarded the garbage-date leak (1677-09-21); F4 goes further: the
+    # The sentinel must never be formatted as 1677-09-21. The
     # missing slot stays MISSING in the str target (validity carries), never a
     # literal 'NaT' string value the column would report as present.
     s = DataFrame({'d': np.array(['2021-03-15', 'NaT'], dtype='datetime64[ns]')})['d']
@@ -46,7 +46,7 @@ def test_nat_astype_str_stays_missing():
 
 # --- tf-aware append guards: the live fold is symmetric with cumulate ---------
 # cumulate() already rejects NaT (above); the live append/fold path must enforce
-# the same monotonic, present-timestamp discipline (R4-P1-01 / R4-P1-02).
+# the same monotonic, present-timestamp discipline.
 
 def _forming_5m():
     # a 5m frame with an open (forming) 14:30 period
@@ -60,13 +60,13 @@ def _bar(ts, c):
 
 
 def test_tf_append_nat_bar_rejected():
-    # R4-P1-02: a NaT bar has no period — symmetric with cumulate()'s NaT rejection
+    # a NaT bar has no period — symmetric with cumulate()'s NaT rejection
     with pytest.raises(ValueError, match='without NaT'):
         DataFrame({'t': np.array(['NaT'], dtype='datetime64[ns]'), 'c': [7.0]}).set_index('t')
 
 
 def test_tf_append_out_of_order_bar_rejected():
-    # R4-P1-01: a bar earlier than the forming period's latest bar would produce a
+    # a bar earlier than the forming period's latest bar would produce a
     # non-monotonic index / fold later bars into the wrong period
     tf = _forming_5m()
     tf.append(_bar('2021-01-04T14:31:00', 2.0))  # same period -> folds (height stays 1)
@@ -75,7 +75,7 @@ def test_tf_append_out_of_order_bar_rejected():
         tf.append(_bar('2021-01-04T14:20:00', 9.0))  # earlier than 14:31 -> rejected
 
 
-# --- batch cumulate / tf constructor: same ordering discipline (V15) ----------
+# --- batch cumulate / tf constructor: same ordering discipline ----------
 # group_runs is consecutive-run grouping and OHLCV open/close is position-
 # ordered, so an out-of-order batch input silently produced duplicate period
 # rows and time-wrong open/close. The batch path now rejects it like the live

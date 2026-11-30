@@ -298,7 +298,7 @@ def test_a_projection_keeps_the_fine_bars_of_its_data_columns():
     p = DataFrame(df, columns=["close", "high"])
     p.append(frame([2], close=[3.0], high=[1.0]))  # a re-send of 09:02 refolds every bar
     assert rows(p) == [[3.0, 5.0]]
-    # a cached column projected is data from then on (R40): its values as shown, never
+    # a cached column projected is data from then on: its values as shown, never
     # continued — a bar without it leaves the period it folds into missing there
     two = DataFrame(frame([0, 5], close=[1.0, 3.0]), time_frame="5m")
     two["ma:2"]

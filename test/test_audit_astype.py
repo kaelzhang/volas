@@ -1,13 +1,13 @@
-"""Systematic audit — T8 (boundary): Series.astype, the dtype-conversion grid.
+"""Systematic audit — conversion and interchange (boundary): Series.astype, the dtype-conversion grid.
 
 Matrix: source dtype (D=7) × target dtype (7) × NA-state (N=5) = 245 cells.
 
-Oracle policy (SPEC §5 provenance, §10 triage):
+Expected conversions:
   * numeric×numeric — the N-basis values are integer-valued (1/2/3), so every
     numeric cast is *exact*; outcome is ok, dtype is the target, and NA is
-    preserved (`# C2` native-NA, value `# pandas`-trivial).
+    preserved (native missing values, value `# pandas`-trivial).
   * str(non-numeric "a"/"b"/"c") -> numeric/datetime — pandas raises on the
-    unparseable token (`# pandas`); volas must too (a guard, not a crash → P7).
+    unparseable token (`# pandas`); volas must too (a guard, not a crash).
   * <anything> -> str — stringify is defined in outcome (ok, dtype=str) but the
     exact string *format* is a volas design choice; value deferred.
   * numeric -> bool (owner ruling 2026-06-12) — pandas-nullable truthiness:
@@ -16,8 +16,7 @@ Oracle policy (SPEC §5 provenance, §10 triage):
   * str -> bool (owner ruling) — no parse policy: raises.
   * datetime <-> numeric (owner-approved disposition) — the exact-ns channels
     are kept (i64 -> datetime epoch-ns; f64/i64 with an explicit unit suffix is
-    the documented ingestion divergence; datetime -> i64 exact ns, NaT -> NA per
-    C2 where pandas raises); every lossy/ambiguous pair raises (i32/f32/bool <->
+    the documented ingestion divergence; datetime -> i64 exact ns, NaT -> NA where pandas raises); every lossy/ambiguous pair raises (i32/f32/bool <->
     datetime, datetime -> f64/f32/i32/bool).
 
 Cell IDs:  ASTYPE:<src>-><dst>/N=<n>
@@ -48,7 +47,7 @@ def _astype_oracle(src: str, dst: str):
     if src in _NUMERIC and dst in _NUMERIC:
         if dst == "bool":
             return ("boolify",)                          # nonzero -> True, NA -> NA
-        return ("ok", dst)                               # # pandas exact + # C2
+        return ("ok", dst)                               # # pandas exact
     if src == "str" and dst in ("f64", "f32", "i64", "i32"):
         return ("raise", ValueError)                     # "a" unparseable  # pandas
     if src == "str" and dst == "datetime":
@@ -63,17 +62,17 @@ def _astype_oracle(src: str, dst: str):
         # narrow/unordered sources (i32 / f32 / bool) raise.
         return ("epoch", "to") if src in ("i64", "f64") else ("raise", TypeError)
     if src == "datetime":
-        # datetime -> i64 is the exact ns; NaT -> NA per C2 (pandas raises).
+        # datetime -> i64 is the exact ns; NaT -> NA (pandas raises).
         # Every lossy target (f64/f32 quantize past 2^53, i32 overflows, bool
         # is meaningless) raises.
         return ("epoch", "from") if dst == "i64" else ("raise", TypeError)
     return ("raise", TypeError)  # pragma: no cover — no remaining pair
 
 
-# F4 FIXED: stringify carries EVERY source's missing cells into the str target's
+# stringify carries EVERY source's missing cells into the str target's
 # validity (incl the in-band float-NaN / datetime-NaT sentinels) — no more
 # literal 'NaN'/'NaT' placeholder collapse. (float->INT with NA correctly raises
-# ValueError, contract line 40 — handled below.)
+# ValueError, lossless conversion — handled below.)
 _FLOAT = ("f64", "f32")
 _INT = ("i64", "i32")
 
@@ -91,7 +90,7 @@ def test_astype_matrix(src, dst, n):
     s = A.series(src, n)
 
     # float NaN cannot be represented as an integer: NA-bearing float->int must
-    # raise (# C4 / contract line 40), while a dense float->int converts exactly.
+    # raise (lossless conversion), while a dense float->int converts exactly.
     if src in _FLOAT and dst in _INT and n in ("N1", "N2"):
         with pytest.raises(ValueError):
             s.astype(A._DTYPE_STR[dst])
@@ -110,7 +109,7 @@ def test_astype_matrix(src, dst, n):
 
     out = s.astype(A._DTYPE_STR[dst])
     assert len(out) == len(s)
-    assert out.isna().to_list() == s.isna().to_list(), "NA must be preserved (# C2)"
+    assert out.isna().to_list() == s.isna().to_list(), "NA must be preserved"
 
     if kind[0] == "stringify":
         assert out.dtype == "str"

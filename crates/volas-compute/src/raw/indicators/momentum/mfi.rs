@@ -42,7 +42,7 @@ fn mfi_pass_rows<const COMPLETE: bool, S: crate::pass::StateSink>(high: &[f64], 
     if period == 0 || period >= n {
         return vec![f64::NAN; n];
     }
-    // Single-write (D2): NaN warm-up `[0, period)`, valid region written once via
+    // Single-write: NaN warm-up `[0, period)`, valid region written once via
     // `out.set` (no prefill memset); `out.finish()` proves every slot was written.
     let mut out = crate::buf::OutBuf::warmup(n, period);
     // Single pass over O(period) memory (TA-Lib's shape): a ring buffer holds the last

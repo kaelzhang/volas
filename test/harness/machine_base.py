@@ -11,7 +11,7 @@ history starts, and which are stale). After every op it asserts:
   cached column equals its from-scratch reference.
 
 Every op goes through :meth:`FrameMachine.attempt`: an op that raises must leave the
-raw stored state and the refreshed view bit-identical (I8), and must raise exactly
+raw stored state and the refreshed view bit-identical, and must raise exactly
 when the contract says it should.
 """
 
@@ -192,7 +192,7 @@ class FrameMachine(RuleBasedStateMachine):
             return ('extreme', regime[1]), self.scale
         return (('walk', regime[1]) if regime[0] == 'extreme' else regime), None
 
-    # --- the op wrapper (I8) -------------------------------------------------------------
+    # --- the op wrapper -------------------------------------------------------------
 
     def attempt(self, op, *, expect_error=None, commit=None, label=''):
         """Run ``op()``. ``expect_error`` is the exception class the contract requires
@@ -297,7 +297,7 @@ class FrameMachine(RuleBasedStateMachine):
             got = observe.column_values_series(series)
             observe.same_indicator(got, np.asarray(want), f'df[{d.text!r}]', self.tolerance(entry),
                                    self.excused(entry))
-            # I9: re-parsing the canonical name under the original data binding must
+            # re-parsing the canonical name under the original data binding must
             # compute the same values. Physical columns own every equivalent spelling;
             # refresh itself retains its bound tree and never re-parses the name.
             renamed = replace(entry, name=col, directive=replace(d, text=col))
@@ -386,7 +386,7 @@ class FrameMachine(RuleBasedStateMachine):
             return
 
         # a stale cached column is refreshed by the read, which raises what its compute
-        # raises (contract #26: an int64 input past 2^53 in float64 math)
+        # raises (an int64 input past 2^53 in float64 math)
         expect = None
         if name in self.cached and name in self.stale:
             expect = self.oracle(self.cached[name])[1]

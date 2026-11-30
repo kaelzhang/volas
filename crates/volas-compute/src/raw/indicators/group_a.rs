@@ -1,4 +1,4 @@
-//! Group A non-TA-Lib indicators (gap report 2026-06-07).
+//! Group A non-TA-Lib indicators.
 //!
 //! Pure O(n) kernels, verified against the source-pinned reference oracle
 //! (`test/oracle_reference.py`). The recursive members (pvt / nvi / pvi / efi / tsi /

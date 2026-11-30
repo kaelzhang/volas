@@ -1,6 +1,6 @@
 """`volas.NA` — the canonical missing-value symbol returned by to_list() — must
 be assignable / usable wherever `None` is: Series setitem, DataFrame indexers,
-boolean-mask assignment, and where/mask `other`. (P2-01)"""
+boolean-mask assignment, and where/mask `other`."""
 
 import numpy as np
 import volas

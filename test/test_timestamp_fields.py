@@ -1,4 +1,4 @@
-"""P2: pandas-style calendar fields / strftime on volas.Timestamp.
+"""pandas-style calendar fields / strftime on volas.Timestamp.
 
 Fields read the **local wall-clock** in the timestamp's timezone (matching
 pandas); weekday is Monday=0 .. Sunday=6.

@@ -1,11 +1,11 @@
-"""Systematic audit — T7 (index): iloc / loc / at / iat / getitem / setitem.
+"""Systematic audit — indexing (index): iloc / loc / at / iat / getitem / setitem.
 
-The high-value invariants here are the *container* law (C1: the selection shape
+The high-value invariants here are the *container* law (the selection shape
 determines the return type) and the *bounds guard* (V_IDX: out-of-range raises a
-clean IndexError, never a panic — P7), plus setitem *post-state* (a mutation
+clean IndexError, never a panic), plus setitem *post-state* (a mutation
 touches exactly its target).
 
-Cell IDs:  T7.<recv>.<accessor>[/D=<d>/N=<n>] · T7.bounds/<recv> · T7.setitem/<mode>
+Cell IDs:  indexing.<recv>.<accessor>[/D=<d>/N=<n>] · indexing.bounds/<recv> · indexing.setitem/<mode>
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ def _df():
     return volas.DataFrame({"a": [10.0, 20.0, 30.0], "b": [40.0, 50.0, 60.0]})
 
 
-# --- C1: the selection shape determines the container ----------------------
+# --- the selection shape determines the container ----------------------
 def test_container_shape_law():
     s, df = _s(), _df()
     assert isinstance(s.iloc[1], (float, np.floating))        # scalar
@@ -56,19 +56,19 @@ def test_iloc_present_values(d, n):
             assert float(got) == float(s.to_list()[pos])
 
 
-# The NA *element* surface is dtype-specific by the C2 contract: a float hole
+# The NA *element* surface is dtype-specific by dtype: a float hole
 # reads back as np.nan (NaN-as-NA), every other dtype as the volas.NA singleton.
 @pytest.mark.parametrize("d", A.DTYPES)
 def test_iloc_na_element_surface(d):
     s = A.series(d, "N1")           # [v0, NA, v2]; position 1 is NA
     elem = s.iloc[1]
     if d in ("f64", "f32"):
-        assert isinstance(elem, (float, np.floating)) and math.isnan(elem)   # # C2 NaN-as-NA
+        assert isinstance(elem, (float, np.floating)) and math.isnan(elem)   # Float missing values are NaN
     else:
         assert elem is volas.NA                                # validity / NaT
 
 
-# --- bounds guard (V_IDX): clean IndexError, never a panic (P7) -------------
+# --- bounds guard (V_IDX): clean IndexError, never a panic -------------
 def test_bounds_guard_series():
     s = _s()
     for bad in (3, 99, -4, -99):

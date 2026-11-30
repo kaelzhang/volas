@@ -1,9 +1,9 @@
-"""Systematic audit — T13 (tz): tz_localize / tz_convert / .tz.
+"""Systematic audit — timezones (tz): tz_localize / tz_convert / .tz.
 
 A tz-aware frame must be distinguishable from a naive one, and the round-trip
 localize -> convert must carry the zone faithfully.
 
-Cell IDs:  T13.localize/<zone> · T13.convert · T13.naive
+Cell IDs:  timezones.localize/<zone> · timezones.convert · timezones.naive
 """
 
 from __future__ import annotations
@@ -33,14 +33,14 @@ def test_convert_changes_zone():
     assert loc.tz_convert("Asia/Shanghai").tz == "Asia/Shanghai"
 
 
-# F13 (FIXED, decision 5): UTC-anchored and naive are distinct states —
+# UTC-anchored and naive are distinct states —
 # tz_localize('UTC').tz reports 'UTC'.
 def test_localize_utc_reports_zone():
     loc = _dt_frame().tz_localize("UTC")
     assert loc.tz == "UTC"
 
 
-# --- the tz model behavioural census (decision 5 = pandas semantics) ---------
+# --- the tz model behavioural census (pandas semantics) ---------
 def _ns(df):
     return df.reset_index().iloc[:, 0].to_numpy()[0].astype("datetime64[ns]").astype("int64")
 
@@ -61,14 +61,14 @@ def test_convert_preserves_instant_shifts_wallclock():
     assert sh.tz == "Asia/Shanghai"
 
 
-# Decision 5 (FIXED): tz_convert on a *naive* frame raises (no source zone
+# tz_convert on a *naive* frame raises (no source zone
 # to convert from) — was a silent re-label.
 def test_naive_tz_convert_raises():
     with pytest.raises((TypeError, ValueError)):
         _dt_frame().tz_convert("Asia/Shanghai")
 
 
-# F25, column-level disposition: a display zone lives on the INDEX (or a scalar
+# A display zone lives on the INDEX (or a scalar
 # Timestamp); a datetime column holds UTC instants and exports UTC-aware — so
 # to_datetime over offset strings yields the correct ABSOLUTE instants
 # (01:00Z == 09:00+08:00) as UTC cells. pandas instead keeps a per-column tz
@@ -90,12 +90,12 @@ def _at(t):
 
 def test_dst_gap_nonexistent_rejected():
     """A wall-clock in the spring-forward gap doesn't exist → localize raises
-    (volas matches pandas; symmetric with C4 fail-loud)."""
+    (volas matches pandas; with an explicit error)."""
     with pytest.raises((ValueError, KeyError)):
         _at("2021-03-14 02:30:00").tz_localize("America/New_York")  # 02:00->03:00 EDT
 
 
-# F33 (FIXED): an ambiguous fall-back fold wall-clock is rejected like the
+# an ambiguous fall-back fold wall-clock is rejected like the
 # gap (symmetric fail-loud) — was silently resolved to one instant.
 def test_dst_fold_ambiguous_rejected():
     with pytest.raises((ValueError, KeyError)):

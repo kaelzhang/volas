@@ -62,7 +62,7 @@ def rows(cols, a, b):
                            index=(T0 + np.arange(a, b) * MIN).astype('datetime64[ns]'))
 
 
-# --- RC-28: a multi-row refresh leaves both states --------------------------------------
+# --- A multi-row refresh leaves both states --------------------------------------------
 
 
 @pytest.mark.parametrize('tf', [None, '1m'])
@@ -80,7 +80,7 @@ def test_a_multi_row_refresh_keeps_the_state_before_the_last_row(tf):
     assert same(a, b)
 
 
-# --- RC-29: the checkpoint of every declared recursion -----------------------------------
+# --- The checkpoint of every declared recursion ----------------------------------------
 
 
 def test_a_missing_run_across_a_drop_resumes_from_the_checkpoint():
@@ -228,7 +228,7 @@ def test_a_class_1_directive_within_the_margin_is_computed_late_exactly():
     ('increase:3', 'it counts a run of rows \\(a class-3 directive\\)'),
 ])
 def test_class_2_and_3_must_be_declared(d, why):
-    # owner rule R13: only class 1 is computed on request; classes 2 and 3 are declared
+    # owner rule only class 1 is computed on request; classes 2 and 3 are declared
     w = volas.DataFrame(rows(bars(40), 0, 40), window=5, max_lookback=['ma:20'])
     for read in (lambda: w[d], lambda: w.exec(d)):
         with pytest.raises(ValueError, match=f"cannot compute '{re.escape(d)}' on this windowed frame: {why}. "
@@ -336,7 +336,7 @@ def test_an_empty_declaration_raises():
         volas.DataFrame(F([1.0]), window=1, max_lookback=[])
 
 
-# --- RC-30: retention covers a replaced row's resume ------------------------------------
+# --- Retention covers a replaced row's resume ------------------------------------------
 
 
 @pytest.mark.parametrize('tf', [None, '1m'])
@@ -365,7 +365,7 @@ def test_an_extreme_left_with_the_head_is_not_kept(d, xs, last):
     assert same(*feed(w, u, [last], [5], d))
 
 
-# --- RC-31: the retention is counted exactly ------------------------------------------
+# --- Retention is counted exactly ------------------------------------------------------
 
 
 @pytest.mark.parametrize('window, margin', [(2, 2**64 - 2), (2**63, 0), (2**62, 2**62)])
@@ -377,7 +377,7 @@ def test_a_retention_too_large_to_count_raises_before_any_data(window, margin):
     assert src['close'].to_list() == [1., 2., 3.]
 
 
-# --- RC-32: a drop of the head never refreshes ----------------------------------------
+# --- A drop of the head never refreshes ------------------------------------------------
 
 
 def test_dropping_the_head_leaves_stale_columns_stale():
@@ -405,7 +405,7 @@ def test_a_column_that_cannot_refresh_never_blocks_an_append_or_the_drop():
         w['ema:2@v']
 
 
-# --- RC-33: a whole-column assignment writes the visible rows only ---------------------
+# --- A whole-column assignment writes the visible rows only ---------------------------
 
 
 def test_a_scalar_assignment_keeps_the_hidden_history():
@@ -467,7 +467,7 @@ def test_a_declared_count_folds_exactly_and_a_late_one_raises():
                     u['INCREASE@open'].to_numpy(dtype='float64')[-1:]), k
 
 
-# --- R18: `ready` --------------------------------------------------------------------
+# --- `ready` --------------------------------------------------------------------
 
 
 @pytest.mark.parametrize('d, window', [('ema:5', 3), ('ma:5', 3), ('rsi:5', 2)])

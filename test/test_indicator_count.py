@@ -1,4 +1,4 @@
-"""DC-2: the indicator total in README / INDICATORS.md is derived, not hand-kept.
+"""The README and INDICATORS.md counts match the registered indicators.
 
 scripts/count_indicators.py computes the count from the Rust source of truth (the
 COMMANDS / CANDLE_PATTERNS consts + the directive validator). This test runs its

@@ -1,5 +1,5 @@
 """Bounded rolling-window machines (plain and tf): the visible rows must equal the
-last ``window`` rows of an unbounded history fed the same events (I11), and the
+last ``window`` rows of an unbounded history fed the same events, and the
 margin bookkeeping and ``ready`` must follow the documented rule."""
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ class _Windowed:
         physical = self.df._physical_height
         assert min(total, self.window + self.max_lookback) <= physical <= total, \
             f'physical {physical} outside [{min(total, self.window + self.max_lookback)}, {total}]'
-        # README `ready` (R18): every declared directive past its warm-up on every visible
+        # README `ready`: every declared directive past its warm-up on every visible
         # row — these frames declare none (an int margin)
         assert self.df.ready, f'ready={self.df.ready} with nothing declared'
 

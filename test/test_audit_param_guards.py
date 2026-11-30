@@ -1,9 +1,7 @@
-"""Systematic audit — the R-1..R-6 census round (the kwargs-debt recurrence).
+"""Parameter handling across DataFrame, Series, and window operations.
 
-The cross-review's aggressive per-parameter census on the NEWLY implemented
-APIs found the same family of gaps F44 fixed on the old ones. Pinned here:
-negative ints are clean ValueErrors (never pyo3's OverflowError leak), the
-core kwargs exist and behave, and the intentional divergences are waived.
+Negative integers raise ValueError. Supported keyword arguments are checked
+against their documented behavior and intentional pandas differences.
 """
 
 from __future__ import annotations
@@ -16,7 +14,7 @@ _s = lambda: volas.DataFrame({"x": [3.0, 1.0, 2.0, 2.0]})["x"]
 _df = lambda: volas.DataFrame({"a": [1.0, 1.0, 2.0], "b": [9.0, 9.0, 1.0]})
 
 
-# R-1: negative ints -> clean ValueError (the head(-1) OverflowError lesson)
+# negative ints -> clean ValueError (the head(-1) OverflowError lesson)
 @pytest.mark.parametrize("call", [
     lambda: _s().rolling(-1),
     lambda: _s().rolling(2, min_periods=-1),
@@ -37,7 +35,7 @@ def test_negative_int_params_raise_valueerror(call):
         call()
 
 
-# R-3: between(inclusive=)
+# between(inclusive=)
 def test_between_inclusive():
     s = volas.DataFrame({"x": [1.0, 2.0, 3.0]})["x"]
     assert s.between(1, 3).to_list() == [True, True, True]            # both
@@ -48,7 +46,7 @@ def test_between_inclusive():
         s.between(1, 3, inclusive="middle")
 
 
-# R-4: drop_duplicates/duplicated keep=
+# drop_duplicates/duplicated keep=
 def test_keep_last():
     s = volas.DataFrame({"x": [1.0, 2.0, 1.0]})["x"]
     assert s.duplicated(keep="first").to_list() == [False, False, True]
@@ -61,7 +59,7 @@ def test_keep_last():
         s.duplicated(keep="middle")
 
 
-# R-2: value_counts kwargs
+# value_counts kwargs
 def test_value_counts_kwargs():
     s = volas.DataFrame({"x": ["a", "b", "a", "a"]})["x"]
     norm = s.value_counts(normalize=True)
@@ -74,24 +72,24 @@ def test_value_counts_kwargs():
         s.value_counts(dropna=False)
 
 
-# DataFrame/Series symmetry (review-2 F3): rank na_option + fillna limit
+# DataFrame and Series parameter parity: rank na_option + fillna limit
 def test_frame_kwarg_symmetry():
     df = volas.DataFrame({"a": [3.0, None, 1.0]})
     assert df.rank(na_option="top")["a"].to_list() == [3.0, 1.0, 2.0]
     assert df.fillna(0.0, limit=0)["a"].isna().to_list() == [False, True, False]
 
 
-# R-5 (waiver): rolling(0) is a fail-loud ValueError — pandas instead returns
+# rolling(0) raises ValueError — pandas instead returns
 # all-NaN, which silently produces a useless column. Documented divergence.
 def test_rolling_zero_waiver():
     with pytest.raises(ValueError):
         _s().rolling(0)
 
 
-# R-6 RESOLVED (owner ruling 2026-06-12): ewm now takes the full pandas decay
+# ewm now takes the full pandas decay
 # quartet (exactly one of com/span/halflife/alpha) plus adjust / ignore_na /
 # min_periods — the old span-only waiver is retired; full census in
-# test_audit_t14_window.py.
+# test_audit_window.py.
 def test_ewm_full_decay_quartet():
     import inspect
     assert set(inspect.signature(_s().ewm).parameters) == {

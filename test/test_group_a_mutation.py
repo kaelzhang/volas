@@ -1,6 +1,6 @@
 """Group A mutation parity — self-oracle (the Group A indicators have no TA-Lib counterpart).
 
-The Group A indicators (gap report 2026-06-07) are volas-exclusive, so they are deliberately
+The Group A indicators are volas-exclusive, so they are deliberately
 EXCLUDED from the TA-Lib parity / coverage suites (``COVERAGE_IDS`` is the volas∩TA-Lib set).
 They still need the same systematic mutation check those indicators get — so this file
 verifies their correctness UNDER MUTATION against volas's own fresh full-history recompute as

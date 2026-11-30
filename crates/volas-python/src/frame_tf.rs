@@ -382,8 +382,8 @@ impl PyDataFrame {
                 ))
             }
         };
-        // R4-P1-01 / R4-P1-02: a live fold must see present, non-decreasing
-        // timestamps: a NaT bar has no period (symmetric with the cumulate() entry's D2
+        // a live fold must see present, non-decreasing
+        // timestamps: a NaT bar has no period (symmetric with the cumulate() entry's
         // rejection), and a bar earlier than the latest one already folded would roll
         // over into a non-monotonic index / fold later bars into the wrong period. Late
         // or disordered feed data must be handled explicitly by the caller, never

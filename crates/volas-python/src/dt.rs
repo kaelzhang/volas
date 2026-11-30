@@ -3,14 +3,13 @@
 //!
 //! Every member maps the scalar [`PyTimestamp`] kernel over the column, so a
 //! component read on a column and on a scalar can never disagree. A ``NaT``
-//! cell stays missing in the result (int64/bool/str validity, datetime ``NaT``
-//! — `# C2`), matching pandas-nullable semantics.
+//! cell stays missing in the result (int64/bool/str validity, datetime ``NaT``), matching pandas-nullable semantics.
 //!
 //! pandas members deliberately NOT exposed (contract waivers):
-//! ``date`` / ``time`` / ``timetz`` / ``to_pydatetime`` (object-returning, C3),
+//! ``date`` / ``time`` / ``timetz`` / ``to_pydatetime`` (return Python objects),
 //! ``to_period`` / ``freq`` (period dtype out-of-scope), and
 //! ``tz_localize`` / ``tz_convert`` (a tz lives on the index or a scalar,
-//! never on a value column — D3).
+//! never on a value column).
 
 use volas_core::ColumnView;
 use std::sync::Arc;
@@ -52,7 +51,7 @@ impl PyDt {
 
     /// A column of one value per element, computed from the element's wall-clock
     /// [`Civil`] view — decomposed ONCE per element, however many fields the value
-    /// reads; a NaT cell stays missing (`# C2`).
+    /// reads; a NaT cell stays missing.
     fn map_civil<T>(&self, f: impl Fn(&Civil) -> T) -> Vec<Option<T>> {
         self.map_ns(|ns| f(&Tz::DATETIME_COLUMN.civil(ns))) // the UTC wall clock
     }
@@ -278,7 +277,7 @@ impl PyDt {
     fn tz(&self) -> String {
         Tz::DATETIME_COLUMN.name()
     }
-    /// The storage unit — always ``'ns'`` (D1, like pandas ``.dt.unit``).
+    /// The storage unit — always ``'ns'`` (like pandas ``.dt.unit``).
     #[getter]
     fn unit(&self) -> &'static str {
         "ns"

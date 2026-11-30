@@ -1,6 +1,6 @@
 """Group B mutation parity — self-oracle (the Group B indicators have no TA-Lib counterpart).
 
-The Group B indicators (gap report 2026-06-07 §9) are convention-sensitive market indicators,
+The Group B indicators are convention-sensitive market indicators,
 deliberately EXCLUDED from the TA-Lib parity / coverage suites. Each indicator's *value* is
 verified against its source-pinned reference in ``test_oracle.py``; here we verify that
 mutation (the cached-column incremental-refresh hot path) does not corrupt it: after a slice /

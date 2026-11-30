@@ -1,4 +1,4 @@
-"""Contract C4 — the math-transform family and Series.describe() must reject
+"""the math-transform family and Series.describe() must reject
 str/datetime (they funnel through to_f64_vec / map_f64, producing silent NaN for
 str and meaningless sin-of-epoch / numeric-stats-of-epoch for datetime)."""
 
@@ -47,7 +47,7 @@ def test_describe_numeric_still_works():
     assert d.to_list()[0] == 4.0  # count
 
 
-# --- DataFrame.describe over a no-numeric column subset (FU-P2-03) -----------
+# --- DataFrame.describe over a no-numeric column subset -----------
 # A frame with no numeric columns returns a 0x0 frame (consistent with corr / cov),
 # not an internal "index length 8 != frame height 0" shape error.
 

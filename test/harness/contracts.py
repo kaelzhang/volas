@@ -33,7 +33,7 @@ def avoids(defect: str) -> bool:
 # --- naming (README "directive_stringify") -------------------------------------------
 
 # A bare name that is both a data column and a built-in command reads the data at
-# bind time, under every canonical spelling and at every expression level (R40).
+# bind time, under every canonical spelling and at every expression level.
 # A new data column cannot shadow
 # a command read by an existing cached directive. A new directive binds data only.
 AMBIGUOUS_BARE_NAME_RAISES = False
@@ -51,17 +51,17 @@ EXEC_IS_FRESH = True
 # raises instead of returning stale values.
 BULK_READ_STALE_RAISES = True
 # `get_column` of a stale computed column refreshes it, like `df[name]`: it is a
-# column read (CONTRACT #12), never a computation of a missing column.
+# column read, never a computation of a missing column.
 GET_COLUMN_REFRESHES = True
 # A comparison whose right-hand frame is stale raises like a stale left-hand side.
 COMPARE_STALE_RHS_RAISES = True
 # Appending a stale source frame raises (the source is read in bulk).
 APPEND_STALE_SOURCE_RAISES = True
 # Appended rows carrying one of the target's cached directive columns raise, in every
-# append form (REQUIREMENTS R20): select the data columns first.
+# append form: select the data columns first.
 APPEND_CACHED_COLUMNS_RAISES = True
 
-# --- append (I12) ---------------------------------------------------------------------
+# --- append ---------------------------------------------------------------------
 
 # Rows are keyed by their labels (docs/dataframe-api.md "df.append"): a row labelled
 # like the last row replaces it; a DatetimeIndex only increases (a row labelled before
@@ -73,7 +73,7 @@ APPEND_KEYED_BY_LABEL = True
 # a naive bar onto an aware frame (or the reverse), and a NaT-labelled bar raise.
 APPEND_FOREIGN_INDEX_RAISES = True
 
-# --- history of derived frames (I11) ---------------------------------------------------
+# --- history of derived frames ---------------------------------------------------
 
 # `iloc[a:]` keeps every already-cached column on its full-history continuation (values,
 # carried state, and the rows before the slice its recompute reads), however short the
@@ -91,7 +91,7 @@ SLICE_CACHED_COLUMNS_CONTINUE = True
 # that falls in the LAST seeded period is undocumented, so it is not generated.
 TF_SEED_LAST_PERIOD_GENERATED = False
 
-# --- numeric exactness (I1) ---------------------------------------------------------------
+# --- numeric exactness ---------------------------------------------------------------
 
 # Incremental results are bit-exact with the oracle unless the directive's family
 # is listed here as {family: relative tolerance}. Starts empty.

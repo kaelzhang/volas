@@ -50,7 +50,7 @@ impl PySeries {
                 )))
             }
         };
-        // the comparison owner, so the bounds compare exactly (contract #26); a
+        // the comparison owner, so the bounds compare exactly; a
         // missing cell compares false on both sides
         let above = series_cmp(&self.inner, left, lo)?;
         let below = series_cmp(&self.inner, right, hi)?;
@@ -149,7 +149,7 @@ impl PySeries {
         center: bool,
     ) -> PyResult<crate::window::PyRolling> {
         // i64 params + explicit guards: a negative value must be a clean
-        // ValueError, not pyo3's unsigned-conversion OverflowError leak (R-1).
+        // ValueError, not pyo3's unsigned-conversion OverflowError leak.
         if window < 1 {
             return Err(PyValueError::new_err("rolling window must be >= 1"));
         }
@@ -401,8 +401,8 @@ impl PySeries {
     /// (pandas `clip`).
     #[pyo3(signature = (lower = None, upper = None))]
     pub(crate) fn clip(&self, lower: Option<f64>, upper: Option<f64>) -> PyResult<PySeries> {
-        // F19: an inverted interval (lower > upper) is a coding error -> fail-loud
-        // (C5), not a silent collapse-to-upper nor pandas's quiet interval swap.
+        // an inverted interval (lower > upper) is a coding error -> fail-loud
+        //, not a silent collapse-to-upper nor pandas's quiet interval swap.
         if let (Some(lo), Some(hi)) = (lower, upper) {
             if lo > hi {
                 return Err(PyValueError::new_err(format!(

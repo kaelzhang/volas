@@ -1,5 +1,4 @@
-"""Contract — Series.fillna accepts a same-dtype scalar fill, like where/mask
-(P3-01). A str column fills NA with a string, a datetime column with a parsed
+"""Contract — Series.fillna accepts a same-dtype scalar fill, like where/mask. A str column fills NA with a string, a datetime column with a parsed
 timestamp; an incompatible fill raises. Numeric fills keep their promotion rules
 (an integral fill into an int column stays int; a fractional fill promotes to
 float). This closes the fillna leg of the typed-scalar-fill family."""
@@ -16,7 +15,7 @@ def _s(data, dtype=None):
 def test_fillna_str_with_string():
     s = _s(['a', None, 'c'])
     out = s.fillna('z')
-    assert out.dtype == 'str'   # C3: volas has no object dtype
+    assert out.dtype == 'str'   # volas has no object dtype
     assert list(out.to_numpy()) == ['a', 'z', 'c']
 
 

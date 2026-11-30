@@ -1,4 +1,4 @@
-"""Contract #27 (Series half): boolean conversion carries validity.
+"""boolean conversion carries validity.
 
 A missing value (float NaN, int / bool NA) never becomes a present ``True`` /
 ``False``: logical ops follow Kleene logic, ``~NA`` is NA, ``bool()`` of a

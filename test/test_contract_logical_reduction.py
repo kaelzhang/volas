@@ -1,4 +1,4 @@
-"""Contract C4 — any()/all() are bool/numeric truthiness reductions, so a str or
+"""any()/all() are bool/numeric truthiness reductions, so a str or
 datetime column must raise rather than funnel through to_f64_vec (which silently
 makes str all-NaN -> any()==False, and datetime epoch-ns -> any()==True: a
 nonsense, dtype-dependent answer)."""

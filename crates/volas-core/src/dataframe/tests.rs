@@ -532,7 +532,7 @@
     fn write_cells_nan_into_int_keeps_int_na() {
         let mut df = sample();
         // a NaN write into the I64 column keeps int64 and marks the cell NA
-        // (Decision 1: no float widening, the native-NA model)
+        // (no float widening, the native-NA model)
         df.write_one(1, &[0], &Column::f64(vec![f64::NAN]))
             .unwrap();
         let b = df.column("b").unwrap();

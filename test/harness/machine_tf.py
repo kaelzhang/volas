@@ -125,7 +125,7 @@ class TfMachine(FrameMachine):
           regime=regimes())
     def fold_rejected(self, kind, regime):
         """A fold the contract rejects: the frame, its forming bar and its caches are
-        untouched, and the next valid fold behaves as if it never happened (I8)."""
+        untouched, and the next valid fold behaves as if it never happened."""
         schema = self.store.schema
         rows = make_rows(schema, regime, 2, None)
         last = self._last_ts()

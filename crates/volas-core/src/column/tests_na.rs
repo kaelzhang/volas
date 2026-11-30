@@ -583,7 +583,7 @@ fn na_str_carries_validity() {
 
 #[test]
 fn truth_values_carry_validity() {
-    // contract #27: a NaN / NA is never a present truth value, whatever its payload
+    // validity-aware truth rule: a NaN / NA is never a present truth value, whatever its payload
     let f = Column::f64(vec![f64::NAN, 0.0, 2.0]);
     assert_eq!((0..3).map(|i| f.truth_at(i)).collect::<Vec<_>>(), [None, Some(false), Some(true)]);
     let i = Column::i64_masked(vec![7, 0], Validity::from_valid_iter(2, [false, true]));

@@ -1,4 +1,4 @@
-"""Contract #20: one lossless conversion — exact converts, inexact raises.
+"""one lossless conversion — exact converts, inexact raises.
 
 Target-typed scalar writes (``iat`` / ``iloc`` / ``at`` / dict ``append``), column
 ingress (list / tuple / NumPy uint64 / object / complex / Decimal / mixed int+float),

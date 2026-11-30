@@ -109,7 +109,7 @@ fn roc_with<const INTERNAL: bool, const COMPLETE: bool>(data: &[f64], period: us
     }
     // ROC is a coverage hot spot by itself, so keep the canonical line specialized:
     // one explicit loop avoids the generic closure/iterator adapter used by ROCP/ROCR.
-    // Single-write (D2): NaN warm-up `[0, period)`, valid region written once via the
+    // Single-write: NaN warm-up `[0, period)`, valid region written once via the
     // walking output pointer (no prefill memset); `out.finish()` proves it was filled.
     let mut out = crate::buf::OutBuf::warmup(n, period);
     let data_ptr = data.as_ptr();
@@ -197,7 +197,7 @@ pub fn willr(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64
         return vec![f64::NAN; n];
     }
     let lookback = period - 1;
-    // Single-write (D2): NaN warm-up, valid region written once via `out.set`.
+    // Single-write: NaN warm-up, valid region written once via `out.set`.
     let mut out = crate::buf::OutBuf::warmup(n, lookback);
     let mut today = lookback;
     let mut trailing = 0usize;
@@ -485,7 +485,7 @@ pub fn aroonosc(high: &[f64], low: &[f64], period: usize) -> Vec<f64> {
     // The loop invariants mirror `willr`: `today < n`, `trailing <= today`, and
     // rescans stay inside `[trailing, today]`, so the hot tracker can use
     // unchecked slice access.
-    // Single-write (D2): NaN warm-up `[0, period)`, valid region written once via the
+    // Single-write: NaN warm-up `[0, period)`, valid region written once via the
     // output pointer below (no prefill memset); `out.finish()` proves it was filled.
     let mut out = crate::buf::OutBuf::warmup(n, period);
     let factor = 100.0 / period as f64;

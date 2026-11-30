@@ -1,4 +1,4 @@
-"""V1 (API contract C1/C2): Series.unique() returns a Series that preserves the
+"""Series.unique() returns a Series that preserves the
 dtype and volas.NA — NOT a numpy array that collapses nullable int/bool to
 float64+NaN. Distinct values, one NA slot, in order of first appearance."""
 

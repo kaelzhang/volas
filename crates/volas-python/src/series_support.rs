@@ -43,7 +43,7 @@ pub(crate) fn series_rhs_col(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<C
         || other.is(crate::scalar::na(other.py()).bind(other.py()))
         || other.get_type().name().map(|n| n == "NAType").unwrap_or(false)
     {
-        // F7: an NA scalar operand poisons the whole result (known op unknown =
+        // an NA scalar operand poisons the whole result (known op unknown =
         // unknown), dtype-preserved — consistent with column-NA propagation and
         // with accepting np.nan. Broadcast an all-NA column of the series' dtype.
         Ok(Column::na_of(s.data().dtype(), s.len()))
@@ -221,7 +221,7 @@ pub(crate) fn cmp_scalar_col(v: &Bound<'_, PyAny>, dtype: DType, n: usize) -> Py
 }
 
 /// The non-NaN `f64` values of a column for the NaN-skipping float64 reduction
-/// `op` (an int64 past 2^53 raises, contract #26).
+/// `op` (an int64 past 2^53 raises).
 pub(crate) fn non_nan(col: &Column, op: &str) -> PyResult<Vec<f64>> {
     Ok(col.to_f64_domain(op).map_err(pyerr)?.into_iter().filter(|x| !x.is_nan()).collect())
 }
@@ -241,7 +241,7 @@ pub(crate) fn argext(col: &Column, want_max: bool) -> PyResult<usize> {
 }
 
 /// A boolean mask / condition column as a `Vec<bool>`, rejecting any missing
-/// cell (O5) through the core truth owner ([`Column::truth_at`], contract #27). A
+/// cell through the core truth owner ([`Column::truth_at`]). A
 /// missing condition is an *unknown* signal — silently reading it as `False`
 /// would drop a row (filtering) or fill it in the `False` direction (`where` /
 /// `mask`) exactly like a deliberate negative, which in a live system turns a
@@ -358,7 +358,7 @@ enum FillKind {
 /// a str scalar fills a str column, an instant or a datetime string a datetime column,
 /// a bool / number a numeric-family column; an incompatible scalar (a number into a
 /// str or datetime column) is a `TypeError` — never a silent numeric -> non-numeric
-/// coercion (C4).
+/// coercion.
 ///
 /// [`column`]: FillScalar::column
 pub(crate) struct FillScalar<'a, 'py> {
@@ -403,18 +403,18 @@ impl<'a, 'py> FillScalar<'a, 'py> {
                 "fill for a datetime column must be a Timestamp, a datetime or a datetime string, not a number",
             )),
             (_, FillKind::Text(_) | FillKind::Instant) => Err(not_numeric()),
-            // F40 (decision 4): a bool column stays bool — a bool or 0/1 fills it; any
-            // other number is an error, never a silent promotion to float (C3/C4).
+            // a bool column stays bool — a bool or 0/1 fills it; any
+            // other number is an error, never a silent promotion to float.
             (DType::Bool, FillKind::Bool(b)) => Ok((Column::bool(vec![*b; n]), DType::Bool)),
             (DType::Bool, FillKind::Int(i)) if *i == 0 || *i == 1 => Ok((Column::bool(vec![*i == 1; n]), DType::Bool)),
             (DType::Bool, FillKind::Float(x)) if *x == 0.0 || *x == 1.0 => Ok((Column::bool(vec![*x != 0.0; n]), DType::Bool)),
             (DType::Bool, _) => Err(PyTypeError::new_err("fill for a bool column must be a bool (or 0/1)")),
             // a numeric column with a bool fill contributes bool (value-based promotion).
             (_, FillKind::Bool(b)) => Ok((Column::bool(vec![*b; n]), DType::Bool)),
-            // an integer fill is carried as int64, exactly (contract #26: never via
+            // an integer fill is carried as int64, exactly (never via
             // float64, so 2**53 + 1 stays itself); the select converts it losslessly.
-            // F1: it contributes the narrowest int width that fits, so an i32 column
-            // filled with an integer stays int32 (# C2), not widened to int64.
+            // it contributes the narrowest int width that fits, so an i32 column
+            // filled with an integer stays int32, not widened to int64.
             (_, FillKind::Int(i)) => {
                 let dt = if dtype == DType::I32 && i32::try_from(*i).is_ok() { DType::I32 } else { DType::I64 };
                 Ok((Column::i64(vec![*i; n]), dt))
@@ -441,7 +441,7 @@ pub(crate) fn series_logical(s: &Series, other: &Bound<'_, PyAny>, op: BoolOp) -
         values
     } else if is_na_like_py(other)? {
         // a missing scalar (None / NaN / volas.NA / pd.NA) is an unknown truth
-        // value: Kleene NA, never a present `NaN != 0 == True` (contract #27)
+        // value: Kleene NA, never a present `NaN != 0 == True`
         Column::na_of(DType::Bool, n)
     } else if let Some(b) = applies(other.extract::<bool>())? {
         Column::bool(vec![b; n])

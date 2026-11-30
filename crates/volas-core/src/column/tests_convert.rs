@@ -1,4 +1,4 @@
-//! The lossless conversion owner (contract #20) and the int64 <-> float exactness
+//! The lossless conversion owner and the int64 <-> float exactness
 //! predicates it is built on.
 
 use super::*;

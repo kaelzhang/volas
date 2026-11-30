@@ -65,7 +65,7 @@ fn cast_between_dtypes_and_errors() {
         Column::bool(vec![true, false]).cast(DType::F64).unwrap(),
         Column::f64(vec![1.0, 0.0])
     );
-    // Str -> F64 PARSES (explicit astype, Q2): a valid number converts, a
+    // Str -> F64 PARSES (explicit astype): a valid number converts, a
     // blank cell -> NaN, and a non-empty non-numeric string raises rather
     // than funnelling silently to NaN.
     let parsed = Column::str(vec!["1.5".into(), "".into()])
@@ -139,7 +139,7 @@ fn cast_between_dtypes_and_errors() {
 fn cast_str_to_numeric_parses_blanks_and_rejects() {
     let s = |xs: &[&str]| Column::str(xs.iter().map(|x| x.to_string()).collect());
 
-    // F32: a valid number parses, a blank cell -> NaN.
+    // a valid number parses, a blank cell -> NaN.
     let f32c = s(&["3.25", "  "]).cast(DType::F32).unwrap();
     assert_eq!(f32c.dtype(), DType::F32);
     let f32v = f32c.to_f64_vec();
@@ -384,7 +384,7 @@ fn abs_preserves_dtype_and_never_wraps() {
         .abs()
         .unwrap()
         .equals(&Column::f64(vec![1.0, f64::NAN, 2.0])));
-    // abs(i64::MIN) has no int64 result: an overflow error (contract #25), not
+    // abs(i64::MIN) has no int64 result: an overflow error, not
     // the pandas / NumPy wrap back to i64::MIN
     assert_eq!(Column::i64(vec![-3, 4]).abs().unwrap(), Column::i64(vec![3, 4]));
     assert!(matches!(Column::i64(vec![i64::MIN]).abs(), Err(VolasError::Overflow(_))));
@@ -523,7 +523,7 @@ fn binary_and_div_dtype() {
     let r = a.binary(&Column::f64(vec![2.0, 3.0]), BinOp::Add).unwrap();
     assert_eq!(r.dtype(), F64);
     assert_eq!(r, Column::f64(vec![7.0, 10.0]));
-    // integer overflow raises (contract #25), never the pandas wrap
+    // integer overflow raises, never the pandas wrap
     assert!(matches!(
         Column::i64(vec![i64::MAX]).binary(&Column::i64(vec![1]), BinOp::Add),
         Err(VolasError::Overflow(_))

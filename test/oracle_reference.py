@@ -7,7 +7,7 @@ reference for each: a small pure-numpy / pandas implementation whose formula is
 directive against this reference on the Tencent fixture.
 
 Scope (this stage): the **Group A** roadmap indicators from
-``tasks/04/research/2026-06-07-volas-indicator-gap-and-naming-report.md`` §9, plus the
+the convention cited by each implementation, plus the
 already-shipped non-TA-Lib ``bbi`` which validates the harness end-to-end *today* (its
 oracle test runs and passes now; the Group A cases skip until each indicator lands).
 
@@ -359,7 +359,7 @@ def crsi(o, h, lo, c, v, rsi_len=3, streak_len=2, rank_len=100):
     return (_rsi(c, rsi_len) + _rsi(pd.Series(streak), streak_len) + pd.Series(prank)) / 3.0
 
 
-# --- Group B references (gap report §9; each cites its pinned convention) ----
+# --- Group B references ----
 
 def vortex(o, h, lo, c, v, n=14, plus=True):
     """Vortex Indicator. +VM=|H-prevL|, -VM=|L-prevH|; +VI=Σn(+VM)/Σn(TR), -VI=Σn(-VM)/Σn(TR).
@@ -653,7 +653,7 @@ CASES: list[tuple] = [
     ("kst", kst, 1e-6),
     ("chop:14", lambda o, h, lo, c, v: chop(o, h, lo, c, v, 14), 1e-7),
     ("crsi:3,2,100", lambda o, h, lo, c, v: crsi(o, h, lo, c, v, 3, 2, 100), 1e-6),
-    # Group B (gap report §9).
+    # Group B.
     ("vortex.plus:14", lambda o, h, lo, c, v: vortex(o, h, lo, c, v, 14, True), 1e-7),
     ("vortex.minus:14", lambda o, h, lo, c, v: vortex(o, h, lo, c, v, 14, False), 1e-7),
     ("brar.ar:26", lambda o, h, lo, c, v: brar_ar(o, h, lo, c, v, 26), 1e-7),

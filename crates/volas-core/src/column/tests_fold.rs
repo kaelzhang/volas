@@ -5,7 +5,7 @@ use super::*;
 
 #[test]
 fn combine_at_numeric_ops_in_place() {
-    // F64: Max / Min / Sum / Replace / Keep, against src = 5.0
+    // Max / Min / Sum / Replace / Keep, against src = 5.0
     let src = Column::f64(vec![5.0]);
     for (op, want) in [
         (CombineOp::Max, 5.0),
@@ -30,7 +30,7 @@ fn combine_at_numeric_ops_in_place() {
         }
     }
 
-    // F32: every op (covers the f32 kernel arms).
+    // every op (covers the f32 kernel arms).
     for (op, want) in [
         (CombineOp::Max, 5.0),
         (CombineOp::Min, 3.0),

@@ -1,4 +1,4 @@
-"""Contract D2 — i64::MIN is the NaT sentinel, not a constructable instant. A
+"""i64::MIN is the NaT sentinel, not a constructable instant. A
 missing instant is volas.NA, so the public time paths must reject raw i64::MIN
 rather than turn it into a bucketable timestamp or a Timestamp whose repr says
 'NaT' while its .year/.month/.day expose a real 1677 civil date (internally
@@ -16,7 +16,7 @@ def test_timestamp_from_nat_sentinel_raises():
 
 
 def test_timeframe_nat_bar_rejected():
-    # unify was removed from the public surface (§6.6); the NaT guard is
+    # unify was removed from the public surface; the NaT guard is
     # observed through the real cumulation entry instead.
     df = volas.DataFrame({"close": [1.0]})
     df["t"] = volas.to_datetime(volas.DataFrame({"t": ["2021-01-01"]})["t"])

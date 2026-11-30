@@ -143,7 +143,7 @@ impl DataFrame {
     /// lacks (a column it lacks is padded on append); its index must be one this
     /// frame's index can take ([`crate::Index::check_append`]); and each column is
     /// converted to this frame's dtype without changing a value ([`Column::convert_lossless`],
-    /// contract #20 — a lossy value raises). Returns the rows with this frame's dtypes,
+    /// lossless conversion rule — a lossy value raises). Returns the rows with this frame's dtypes,
     /// borrowed when nothing needed converting (the live single-bar path), and whether
     /// they lead with this frame's columns.
     fn admit_rows<'a, 't>(&'t self, rows: &'a DataFrame) -> Result<Admitted<'a, 't>> {

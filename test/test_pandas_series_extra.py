@@ -1,4 +1,4 @@
-"""P2 Series methods added for pandas parity (OHLCV-relevant convenience):
+"""Series methods added for pandas parity (OHLCV-relevant convenience):
 shape, fillna, ffill, bfill, astype, cumsum, round, abs, clip, quantile, idxmax/idxmin.
 
 Numeric results are checked against pandas where a parity oracle is cheap.
@@ -199,7 +199,7 @@ def test_idxmax_skips_nan_and_takes_first_max():
 
 
 def test_idxmax_returns_datetime_label():
-    # On a DatetimeIndex the label is a volas.Timestamp (R6), like ``Row.name`` —
+    # On a DatetimeIndex the label is a volas.Timestamp, like ``Row.name`` —
     # never a bare string or np.datetime64; it equals the parsed instant.
     d = DataFrame({"v": [1.0, 9.0, 3.0], "t": ["2020-01-01", "2020-01-02", "2020-01-03"]})
     d["t"] = volas.to_datetime(d["t"])

@@ -453,7 +453,7 @@ fn each_bar(
 ) -> Vec<f64> {
     let n = c.len();
     let warm = lookback.min(n);
-    // Single-write (D2): NaN warm-up then one write per valid bar, no prefill memset
+    // Single-write: NaN warm-up then one write per valid bar, no prefill memset
     // of the valid region. `build_f64` keeps it safe (debug poison + write-all assert).
     let out = crate::buf::build_f64(n, |out| {
         for slot in &mut out[..warm] {

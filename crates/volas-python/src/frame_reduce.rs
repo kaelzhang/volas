@@ -302,7 +302,7 @@ impl PyDataFrame {
 
     /// Per-column truthiness any/all over the numeric / bool columns (a str /
     /// datetime column has no truth value, as `Series.any` raises for it), NA
-    /// skipped — the same core truth owner as the Series surface (#27).
+    /// skipped — the same core truth owner as the Series surface.
     fn bool_reduce(df: &Fresh<'_>, want_any: bool) -> PyResult<PySeries> {
         let (mut names, mut vals) = (Vec::new(), Vec::new());
         for (name, c) in df.names().iter().zip(df.columns()) {

@@ -83,7 +83,7 @@ def test_astype_unknown_dtype_raises():
 
 
 def test_round_includes_narrow_numeric_dtypes():
-    # P1-04: round must round float32 / int32 too (was: only f64/i64 touched)
+    # round must round float32 / int32 too (was: only f64/i64 touched)
     df = DataFrame({
         'f32': np.array([1.25, 2.75], dtype=np.float32),
         'i32': np.array([15, 25], dtype=np.int32),
@@ -100,7 +100,7 @@ def test_round_includes_narrow_numeric_dtypes():
 
 
 def test_describe_corr_cov_include_narrow_numeric_dtypes():
-    # P1-04: describe / corr / cov must treat float32 / int32 as numeric (str excluded)
+    # describe / corr / cov must treat float32 / int32 as numeric (str excluded)
     wide = DataFrame({
         'f32': np.array([1.0, 2.0, 3.0], dtype=np.float32),
         'i32': np.array([1, 2, 3], dtype=np.int32),
@@ -114,7 +114,7 @@ def test_describe_corr_cov_include_narrow_numeric_dtypes():
 
 
 def test_sem_skew_kurt_include_narrow_numeric_dtypes():
-    # P1-04: the column reductions (sem/skew/kurt) must include float32 / int32
+    # the column reductions (sem/skew/kurt) must include float32 / int32
     df = DataFrame({
         'f32': np.array([1.0, 2.0, 4.0, 7.0], dtype=np.float32),
         'i32': np.array([1, 2, 4, 7], dtype=np.int32),

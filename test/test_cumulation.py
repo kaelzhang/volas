@@ -51,7 +51,7 @@ def test_time_frame_str():
 
 
 def test_time_frame_second_buckets():
-    # unify is gone from the public surface (§6.6; the key contract lives in the
+    # unify is gone from the public surface (the key contract lives in the
     # Rust unit tests). Observable contract: distinct seconds = distinct buckets.
     df = DataFrame({'close': [1.0, 2.0], 't': ['2020-01-02 03:04:05', '2020-01-02 03:04:06']})
     df['t'] = to_datetime(df['t'])
@@ -258,7 +258,7 @@ def test_tf_iir_indicator_incremental_matches_one_shot():
     )
 
 
-# --- bar labels are the grid period start (owner decision 2026-06-12) --------
+# --- bar labels are the grid period start --------
 
 def _ns(s):
     """Epoch-ns of a naive UTC timestamp string (the raw DatetimeIndex unit)."""

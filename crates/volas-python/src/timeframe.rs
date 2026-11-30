@@ -194,7 +194,7 @@ pub(crate) fn resolve_time_frame(obj: &Bound<'_, PyAny>) -> PyResult<TimeFrame> 
 /// Build the aggregation spec, validating that every cumulator key
 /// names an existing column when the target frame's names are known — a
 /// misspelled key would otherwise be SILENTLY ignored, leaving the user
-/// convinced they overrode an aggregation they did not (fail-loud, C4).
+/// convinced they overrode an aggregation they did not.
 pub(crate) fn build_agg_spec_for(
     cumulators: Option<&Bound<'_, PyDict>>,
     names: Option<&[String]>,

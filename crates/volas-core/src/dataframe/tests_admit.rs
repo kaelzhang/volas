@@ -212,7 +212,7 @@ fn integer_batches_replace_and_raise_atomically() {
 
 #[test]
 fn a_rejected_column_leaves_every_column_and_the_index_as_they_were() {
-    // the last column cannot take the value: nothing before it may grow (M1)
+    // the last column cannot take the value: nothing before it may grow
     let mut df = every_dtype(2, 0);
     let before = snapshot(&df);
     let mut bad = every_dtype(1, 5);
@@ -257,7 +257,7 @@ fn a_rejected_column_leaves_every_column_and_the_index_as_they_were() {
 
 #[test]
 fn a_rejected_index_leaves_the_columns_unchanged() {
-    // the index check runs before any column grows (A-3)
+    // the index check runs before any column grows
     let mut df = frame(
         &["x"],
         vec![Column::f64(vec![1.0, 2.0])],
@@ -270,12 +270,12 @@ fn a_rejected_index_leaves_the_columns_unchanged() {
         labelled(Index::new(None, crate::IndexKind::Int64(vec![3].into())).unwrap(), 3.0),
         labelled(Index::new(None, crate::IndexKind::Datetime(vec![3].into(), Tz::Naive)).unwrap(), 3.0),
 
-        labelled(Index::new(None, crate::IndexKind::Range { start: 0, len: 0 }).unwrap(), 3.0), // zero rows, but still the wrong kind (A-8)
+        labelled(Index::new(None, crate::IndexKind::Range { start: 0, len: 0 }).unwrap(), 3.0), // zero rows, but still the wrong kind
     ] {
         assert!(df.append(&bad).is_err());
         assert_eq!(snapshot(&df), before);
     }
-    // the same-label replacement checks the index kind too (A-6)
+    // the same-label replacement checks the index kind too
     let mut ints = labelled(Index::new(None, crate::IndexKind::Int64(vec![1, 2, 3].into())).unwrap(), 1.0);
     let before = snapshot(&ints);
     assert!(ints
@@ -305,7 +305,7 @@ fn a_rejected_index_leaves_the_columns_unchanged() {
 #[test]
 fn a_rejected_batch_writes_no_row() {
     // [last label, new label] where the second row's value is lossy: the replacement of
-    // the first row must not have happened either (A-2)
+    // the first row must not have happened either
     let mut df = frame(
         &["s", "x"],
         vec![
@@ -410,7 +410,7 @@ fn ints(names: &[&str], rows: &[Vec<i64>]) -> DataFrame {
 
 #[test]
 fn a_fold_that_overflows_changes_nothing() {
-    // `high` (max) folds fine, `volume` (sum) overflows: neither is written (A-4)
+    // `high` (max) folds fine, `volume` (sum) overflows: neither is written
     let ops = [(0, 0, CombineOp::Max), (1, 1, CombineOp::Sum)];
     let mut df = ints(&["high", "volume"], &[vec![1, 1], vec![10, i64::MAX - 5]]);
     df.set_computed_states("x", None, None); // untracked: a no-op

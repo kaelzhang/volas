@@ -360,7 +360,7 @@ pub(super) fn dispatch(
         }
 
         // Hilbert-transform cycle suite. Each takes a single price series (default
-        // close); multi-output ones expose the secondary line via a sub-command (P3).
+        // close); multi-output ones expose the secondary line via a sub-command.
         ("ht_dcperiod", _) => f64col(ind::ht_dcperiod(&close(0)?)),
         ("ht_dcphase", _) => f64col(ind::ht_dcphase(&close(0)?)),
         ("ht_trendline", _) => f64col(ind::ht_trendline(&close(0)?)),

@@ -47,7 +47,7 @@ def _data(seed):
 
 
 def _frame(data, a, b, directive, mode, initial=False):
-    # Same-period snapshots exercise the forming path without changing R14 aggregation.
+    # Same-period snapshots exercise the forming path without changing the aggregation of finer bars.
     ts = np.datetime64('2026-01-01', 'ns') + np.arange(a, b) * np.timedelta64(1, 'm')
     kw = {}
     if initial and 'tf' in mode:

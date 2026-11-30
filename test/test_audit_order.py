@@ -1,11 +1,11 @@
-"""Systematic audit — T6 (order): sort_values / sort_index / rank / unique /
+"""Systematic audit — ordering (order): sort_values / sort_index / rank / unique /
 head / tail / drop / reset_index / set_index.
 
 The high-value invariants are value-faithful ordering and NA *position*: a sort
-sinks NA to the end in both directions (V9-class), rank leaves NA as NA, unique
+sinks NA to the end in both directions, rank leaves NA as NA, unique
 keeps a single NA.
 
-Cell IDs:  T6.<method>[/D=<d>] · T6.sort/na-last
+Cell IDs:  ordering.<method>[/D=<d>] · ordering.sort/na-last
 """
 
 from __future__ import annotations

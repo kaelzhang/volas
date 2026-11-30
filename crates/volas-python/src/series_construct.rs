@@ -111,7 +111,7 @@ impl PySeries {
     }
 
     /// Anchor a NAIVE DatetimeIndex's wall-clock in `tz` (pandas `tz_localize`)
-    /// — the Series-level mirror of `df.tz_localize` (F27).
+    /// — the Series-level mirror of `df.tz_localize`.
     pub(crate) fn tz_localize(&self, tz: &Bound<'_, PyAny>) -> PyResult<PySeries> {
         let tzv = tz_from_py(tz)?;
         let df = volas_core::DataFrame::new(
@@ -132,7 +132,7 @@ impl PySeries {
     }
 
     /// Restate an AWARE DatetimeIndex in another zone (pandas `tz_convert`) —
-    /// the Series-level mirror of `df.tz_convert` (F27).
+    /// the Series-level mirror of `df.tz_convert`.
     pub(crate) fn tz_convert(&self, tz: &Bound<'_, PyAny>) -> PyResult<PySeries> {
         let tzv = tz_from_py(tz)?;
         let df = volas_core::DataFrame::new(

@@ -1,6 +1,6 @@
-"""Contract O1 (resolved -> B) — a datetime CELL scalar is a `volas.Timestamp`
-(matching the index-label scalar type R6 and pandas, which returns a Timestamp
-for `s.iloc[0]`); a NaT cell is `volas.NA` (the unified missing singleton, C2).
+"""a datetime CELL scalar is a `volas.Timestamp`
+(matching the index-label scalar type and pandas, which returns a Timestamp
+for `s.iloc[0]`); a NaT cell is `volas.NA` (the missing singleton).
 Timestamp is a complete scalar: it converts to np.datetime64 / int-ns / datetime
 and supports timedelta arithmetic, so the rare scalar-datetime workflows stay
 ergonomic without exposing np.datetime64 at the cell boundary."""
@@ -63,7 +63,7 @@ def test_timestamp_timedelta_arithmetic():
     assert isinstance(delta, np.timedelta64)
 
 
-# --- checked arithmetic (D2): overflow / NaT-sentinel results raise -----------
+# --- checked arithmetic: overflow / NaT-sentinel results raise -----------
 # wrapping arithmetic used to fold i64::MAX + 1 onto i64::MIN — an object that
 # rendered as 'NaT' yet exposed a real 1677 civil date, reopening the exact
 # inconsistency the constructor's raw-NaT rejection closed.

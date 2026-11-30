@@ -1,4 +1,4 @@
-"""Indexer assignment — df.loc/.iloc/.at/.iat = value (audit PD-12)."""
+"""Assignment by label and position through loc, iloc, at, and iat."""
 
 import numpy as np
 import pytest
@@ -75,8 +75,7 @@ def test_assign_fractional_into_int_raises():
 
 
 def test_assign_nan_into_int_keeps_int_na():
-    # A NaN write into an int column keeps int64 and marks the cell NA (Decision 1:
-    # no float widening) — again matching the Series path.
+    # A NaN write into an int column keeps int64 and marks the cell NA (    # no float widening) — again matching the Series path.
     df = DataFrame({'i': np.array([1, 2, 3], dtype=np.int64)})
     df.iat[0, 0] = float('nan')
     assert str(df.dtypes['i']) == 'int64'
@@ -153,7 +152,7 @@ def test_series_setitem_string_scalar():
 
 
 def test_series_setitem_datetime_string_scalar():
-    # P2-01 / Decision 2: a parseable datetime string assigns into a datetime
+    # A parseable datetime string assigns into a datetime
     # Series, including a NaT cell — parity with df.iat (was a TypeError)
     s = DataFrame({'a': np.array(['2021-01-01', 'NaT'], dtype='datetime64[ns]')})['a']
     s[1] = '2021-01-02'
@@ -170,7 +169,7 @@ def test_series_setitem_none_marks_na():
     assert sf.dtype == 'float64' and sf.isna().to_list() == [True, False, False]
 
 
-# --- P0-01: writing into an existing NA cell (the validity-aware `scatter`) ----
+# --- writing into an existing NA cell (the validity-aware `scatter`) ----
 # A DataFrame indexer write used to mutate the value buffer but NOT the validity,
 # so assigning a real value INTO an NA cell silently left it NA (data loss). The
 # matrix is surface (iat / iloc / at) x storage dtype, each filling the middle NA
@@ -210,7 +209,7 @@ def test_indexer_fills_na_cell(surface, col, val, want):
 
 
 def test_dataframe_iloc_int_nan_keeps_int():
-    # P1-01: int + NaN via .iloc keeps int64 + NA (unified with Series / mask),
+    # int + NaN via .iloc keeps int64 + NA (unified with Series / mask),
     # not the old float64 widening. int32 likewise stays int32.
     df = DataFrame({'a': [1, 2, 3]})
     df.iloc[1:3, 0] = float('nan')

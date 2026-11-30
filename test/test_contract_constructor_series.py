@@ -1,4 +1,4 @@
-"""Contract C1/C2 — DataFrame({'x': volas_series}) must preserve the Series as a
+"""DataFrame({'x': volas_series}) must preserve the Series as a
 volas column (dtype + volas.NA), not funnel it through Series.__array__ to the
 numpy boundary and re-import it as float64. Parity with df['x'] = series."""
 

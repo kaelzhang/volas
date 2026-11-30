@@ -1,6 +1,6 @@
 """Indicator formula conventions against their oracles — the regression suite for the
 zero tests, warm-up boundaries, argument orders and evaluation orders of the
-TA-Lib-compatible commands (TA-Lib is the oracle, contract #30; each deliberate
+TA-Lib-compatible commands (TA-Lib is the oracle, TA-Lib parity; each deliberate
 divergence is documented in INDICATORS.md / docs/migration-talib.md and pinned here).
 
 Every case runs the full computation and, where a command resumes, the live paths

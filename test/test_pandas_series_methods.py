@@ -125,7 +125,7 @@ def test_series_method_matches_pandas(values, method, args, expected):
 
 def test_diff_on_bool_series_raises():
     # diff is subtraction, and bool - bool is unsupported (use ^), so a bool
-    # Series's diff raises rather than funnelling through float64 (contract C4,
+    # Series's diff raises rather than funnelling through float64 (lossless-conversion rule,
     # consistent with bool-bool subtraction).
     with pytest.raises(Exception):
         _series([False, True, True, False, False]).diff(1)

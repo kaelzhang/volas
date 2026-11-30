@@ -1,4 +1,4 @@
-"""R1 — the live tf-fold's anchor-preserving forming refresh must stay bit-exact
+"""the live tf-fold's anchor-preserving forming refresh must stay bit-exact
 versus a from-scratch full recompute of the same indicator over the same folded
 15m OHLCV, across warm-up, many rollovers, the volatile forming row, and window
 compaction. (atr:14 is Wilder-recursive; ema:20 is single-state; rsi:14 is

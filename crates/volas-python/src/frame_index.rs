@@ -11,7 +11,7 @@ use volas_core::{Column, DType, DataFrame, Index, IndexKind, Label, Series, Slic
 #[allow(unused_imports)]
 use crate::*;
 
-// --- indexer assignment helpers (PD-12) ------------------------------------
+// --- Helpers shared by label and position assignment ---------------------
 
 /// Whether `v` is a missing-value scalar: Python `None`, a `NaN` float, or the
 /// `volas.NA` singleton. The one predicate every scalar boundary shares, so the
@@ -29,7 +29,7 @@ pub(crate) fn is_na_like_py(v: &Bound<'_, PyAny>) -> PyResult<bool> {
         || v.is(na(py).bind(py))
         || (!is_array(v) && applies(v.extract::<f64>())?.is_some_and(|x| x.is_nan()))
         // pd.NA (pandas's NAType) is a legitimate missing-value synonym at the
-        // boundary (F42) — volas's own NAType is already covered by `is(na)`.
+        // boundary — volas's own NAType is already covered by `is(na)`.
         || v.get_type().name().map(|n| n == "NAType").unwrap_or(false))
 }
 
@@ -64,7 +64,7 @@ pub(crate) fn is_array(v: &Bound<'_, PyAny>) -> bool {
 /// — the one scalar-write conversion behind every target-typed write (`iat` /
 /// `iloc` / `at` / `loc` / Series setitem / mask assignment / dict `append`). A
 /// missing scalar becomes the target's NA; a number converts through the core
-/// lossless owner ([`Column::convert_lossless`], contract #20): exact converts,
+/// lossless owner ([`Column::convert_lossless`]): exact converts,
 /// inexact raises (`2**53 + 1` into float64, `2.5` into int64, `1e300` into
 /// float32), never a silent round or saturation. A string lands in a str / datetime
 /// column; a bool column takes a bool.
@@ -106,7 +106,7 @@ pub(crate) fn scalar_to_column(v: &Bound<'_, PyAny>, target: DType) -> PyResult<
 /// `I64`, a float -> `F64`. An integer past int64 has no column of its own: it
 /// may still land in a float `target` when float64 holds it exactly (and float32
 /// too, for a float32 target), checked by Python's exact int / float comparison;
-/// otherwise it raises — never a rounded or saturated value (contract #20).
+/// otherwise it raises — never a rounded or saturated value.
 fn number_column(v: &Bound<'_, PyAny>, target: DType) -> PyResult<Column> {
     // fast path for the live bar-append cells: a Python float is a float64 as-is
     if let Ok(f) = v.downcast_exact::<pyo3::types::PyFloat>() {

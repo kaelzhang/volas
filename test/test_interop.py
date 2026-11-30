@@ -1,4 +1,4 @@
-"""pandas interop + to_csv (audit SP-6 / PD-19)."""
+"""Pandas conversion and CSV export."""
 
 import numpy as np
 import pandas as pd

@@ -76,7 +76,7 @@ impl PySeries {
     /// The values as a Python list of typed scalars (pandas `to_list`).
     /// Counts of unique values, most frequent first, indexed by the value
     /// (pandas `value_counts`). Discrete dtypes only: volas has no float index,
-    /// so a float series must be rounded / astype'd first (C4 fail-loud).
+    /// so a float series must be rounded / astype'd first.
     #[pyo3(signature = (normalize = false, sort = true, ascending = false, dropna = true))]
     pub(crate) fn value_counts(
         &self,

@@ -7,7 +7,7 @@ use crate::decimal;
 impl Column {
     /// Cumulative sum (pandas `cumsum`, skipna), dtype-preserving (`bool` -> int64
     /// counting trues). Missing values are skipped and stay missing (NA in → NA out).
-    /// An integer overflow is an error (contract #25).
+    /// An integer overflow is an error.
     pub fn cumsum(&self) -> Result<Column> {
         match self {
             Column { data: ColumnData::Bool(v, val) } => cum(&widen_i64(v), val, stats::cumsum, i64::checked_add, "cumsum"),
@@ -70,7 +70,7 @@ impl Column {
 
     /// Element-wise absolute value (pandas `abs`), dtype-preserving. `abs` of a
     /// missing value stays missing; `abs(i64::MIN)` has no int64 result, so it is an
-    /// overflow error (contract #25; pandas returns `i64::MIN`); a `bool` column is
+    /// overflow error (pandas returns `i64::MIN`); a `bool` column is
     /// unchanged (`abs(bool) == bool`).
     pub fn abs(&self) -> Result<Column> {
         match self {
@@ -89,7 +89,7 @@ impl Column {
 
     /// Element-wise negation (unary `-`), dtype-preserving: a float flips its sign
     /// (`0.0` gives `-0.0`; a missing value stays missing), and `-i64::MIN` has no
-    /// int64 result, so it is an overflow error (contract #25). A bool, str or
+    /// int64 result, so it is an overflow error. A bool, str or
     /// datetime column has no negation (pandas raises for all three).
     pub fn neg(&self) -> Result<Column> {
         match self {
@@ -119,7 +119,7 @@ impl Column {
         match self {
             Column { data: ColumnData::F64(v) } => Ok(Column::f64(round_floats(v, decimals)?)),
             Column { data: ColumnData::F32(v) } => Ok(Column::f32(round_floats(v, decimals)?)),
-            // a power-of-ten multiple past the dtype's range is an overflow (#25)
+            // a power-of-ten multiple past the dtype's range overflows
             Column { data: ColumnData::I64(v, val) } => Ok(Column::i64_masked(
                 map_present(v, val, |x| decimal::round_i64(x, decimals), "round")?,
                 val.clone(),
@@ -220,7 +220,7 @@ impl Column {
     /// first `n` cells (the shift gap) are missing. `diff` **is** subtraction, so it
     /// inherits [`binary`](Self::binary)'s rules: int stays int (NA gap), bool-bool
     /// subtraction is unsupported, and `str` / `datetime` raise — a datetime
-    /// difference is a `timedelta64`, the open `O3` decision, not a float64-of-ns.
+    /// difference requires a timedelta dtype.
     pub fn diff(&self, n: isize) -> Result<Column> {
         match self {
             Column { data: ColumnData::F64(v) } => Ok(Column::f64(diff_kernel(v, n, f64::NAN))),
@@ -257,7 +257,7 @@ impl Column {
                         .collect(),
                 ),
                 // a fractional fill promotes to float64 losslessly: an int past
-                // 2^53 raises rather than rounding (contract #20)
+                // 2^53 raises rather than rounding
                 None => return self.convert_lossless(DType::F64)?.fillna(value),
             },
             Column { data: ColumnData::I32(v, val) } => match i32::try_from_f64(value) {
@@ -382,7 +382,7 @@ impl Column {
                 stats::select(cond, &self.as_i32_vec()?, &other.as_i32_vec()?),
                 self.select_nulls(cond, other),
             )),
-            // float targets: each PICKED cell converts losslessly (contract #20) —
+            // float targets: each PICKED cell converts losslessly —
             // an int past the float's exact range raises, never rounds; a cell
             // the condition does not pick is never converted.
             DType::F32 => {

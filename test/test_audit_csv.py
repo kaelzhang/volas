@@ -1,11 +1,11 @@
-"""Systematic audit — T8 CSV I/O census (read_csv / to_csv), reviews CG-7.
+"""Systematic audit — conversion and interchange CSV I/O census (read_csv / to_csv).
 
 read_csv is the primary ingestion boundary. Most of it is sound (float/str/NA,
 parse_dates, round-trip of value columns); the finding is that an integer column
 with a gap is demoted to float64 (legacy numpy behaviour) instead of volas's
 native int64+validity — inconsistent with volas's OWN constructor.
 
-Cell IDs:  T8.read_csv/<param> · T8.to_csv.roundtrip
+Cell IDs:  conversion and interchange.read_csv/<param> · conversion and interchange.to_csv.roundtrip
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ def test_read_csv_dtypes_and_na(tmp_path):
     assert list(df.columns) == ["a", "b", "c", "t"]
     assert df["b"].dtype == "float64"                 # float column with a gap
     assert df["b"].isna().to_list() == [False, True, False]
-    assert df["c"].dtype == "str"                     # string column (never object, C3)
+    assert df["c"].dtype == "str"                     # string column (never object)
     assert df["c"].to_list() == ["x", "y", "z"]
 
 
@@ -45,19 +45,19 @@ def test_to_csv_roundtrip_preserves_values(tmp_path):
     assert back["b"].isna().to_list() == [False, True, False]
 
 
-# F35 (findings-ledger): read_csv demotes an int column with a gap to float64
+# read_csv demotes an int column with a gap to float64
 # (legacy numpy), while volas's own constructor keeps int64 + native NA
 # (DataFrame({'a':[1,None,3]}).dtype == 'int64'). The ingestion boundary should
-# follow volas's native-NA model (C2), not legacy float demotion. FIXED.
+# follow volas's native-NA model, not legacy float demotion. FIXED.
 def test_read_csv_int_with_gap_keeps_int(tmp_path):
     df = volas.read_csv(_write(tmp_path))
     assert df["a"].dtype == "int64"                   # native-NA int, not legacy float
     assert df["a"].isna().to_list() == [False, False, True]
 
 
-# F38 (review NF-A, P1): to_csv has no RFC-4180 quoting — a string with a comma /
+# to_csv has no RFC-4180 quoting — a string with a comma /
 # quote / newline is written raw, corrupting the file (volas's own read_csv then
-# can't parse it back). Silent data corruption (C4). FIXED: RFC-4180 quoting.
+# can't parse it back). Silent data corruption. FIXED: RFC-4180 quoting.
 def test_to_csv_quotes_special_chars(tmp_path):
     df = volas.DataFrame({"s": ["a,b", 'q"x', "l1\nl2"], "v": [1.0, 2.0, 3.0]})
     p = tmp_path / "q.csv"
@@ -66,7 +66,7 @@ def test_to_csv_quotes_special_chars(tmp_path):
     assert back["s"].to_list() == ["a,b", 'q"x', "l1\nl2"]
 
 
-# F46 (review NF-B; decision: mangle like pandas): a CSV with a duplicate header
+# a CSV with a duplicate header
 # must be disambiguated (a, a.1, b), not read as duplicate columns. owner ruling:
 # error is unacceptable (the user can't fix the file). FIXED: mangles a.1.
 def test_read_csv_duplicate_header_mangles(tmp_path):

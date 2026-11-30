@@ -44,7 +44,7 @@ So volas's type system is built on one principle: **dtype is honest end to end, 
 anything that cannot be done losslessly fails loudly instead of degrading quietly.**
 That principle is enforced by four rules.
 
-### C1 — the container is decided by row correspondence
+### The container is decided by row correspondence
 
 pandas decides a method's return type by an old "value-level vs index-preserving"
 distinction, which is why `unique()` returns a bare `ndarray` while `sort_values()`
@@ -63,7 +63,7 @@ numpy is treated as an **export format, not a compute container**. Every pandas
 method that returns a numpy array by default is a forced, lossy export; volas keeps
 data in dtype-faithful containers until you explicitly ask to leave.
 
-### C2 — missing values are native (`volas.NA`), and never change a dtype
+### Missing values are native (`volas.NA`), and never change a dtype
 
 A missing value is a first-class symbol, [`volas.NA`](docs/pandas-compatibility.md#missing-values-volasna),
 stored per dtype: a `float` uses in-band `NaN`, an `int` / `bool` / `str` uses a
@@ -72,7 +72,7 @@ value to a column **never** upcasts it. The pandas-3.0 "missing → widen the dt
 behaviour exists in volas only at the export boundary (`to_numpy`, `to_pandas`),
 never as an internal semantic.
 
-### C3 — every `Series` is a single dtype; there is no `object`
+### Every `Series` is a single dtype; there is no `object`
 
 A `Series` is always exactly one of `float64 / float32 / int64 / int32 / bool /
 str / datetime64[ns]`. There is **no `object` dtype** — the pandas catch-all that
@@ -80,7 +80,7 @@ trades away both type safety and performance. The only place a heterogeneous num
 array can appear is `df.to_numpy()` on a genuinely mixed frame, because numpy itself
 has no other way to express it — and that is an export, not storage.
 
-### C4 — a lossy implicit conversion raises immediately
+### A lossy implicit conversion raises immediately
 
 When an operation would require a dtype conversion that cannot be done legally and
 losslessly, volas **raises** instead of producing `NaN` / `object` / a precision-lost
@@ -233,7 +233,7 @@ dtype('float64')                                      # SAME column, different d
 The dtype now depends on *which day you happened to load*, not on what the data
 means. Every downstream step inherits that instability: a `groupby` / `merge` key
 silently mismatches `int` vs `float`, an `==` check that held yesterday fails today,
-and large volumes lose precision on the float days (§2.1).
+and large volumes lose precision on the float days, as in [the first example](#21-a-single-missing-value-silently-destroys-an-integer-column).
 
 volas decides a column's dtype from the **values**, and a gap is `volas.NA` without
 changing it — the column is the same dtype on every load:
@@ -251,7 +251,7 @@ open('gappy.csv', 'w').write(gappy)
 ('int64', [100, <NA>, 300])                            # still int64; the hole is NA
 ```
 
-*Why the type system is built this way:* **C2** makes missingness orthogonal to
+*Why the type system is built this way:* missingness is independent of
 dtype, so identical data always types identically — reproducibility a backtest
 depends on.
 
@@ -290,7 +290,7 @@ and touches only the hole, so every present value stays bit-exact (shown here wi
 [9007199254740993, <NA>]                            # present value exact; only the hole is NA
 ```
 
-*Why the type system is built this way:* **C2** keeps NA out of the dtype, so an
+*Why the type system is built this way:* NA storage is independent of the dtype, so an
 NA-introducing operation can never silently rewrite a value that was already there.
 
 ### 2.7 A missing trade signal silently becomes a trade
@@ -328,7 +328,7 @@ ValueError: boolean mask/condition contains volas.NA; an unknown signal is not
 An unknown signal can never fire a trade by accident: you must resolve it
 explicitly (`df['sig'].fillna(False)`) before it is allowed to act.
 
-*Why the type system is built this way:* **C3** (no `object`) means a bool column
+*Why the type system is built this way:* the absence of `object` means a bool column
 cannot decay into a bag of Python truth-values, and the NA-aware mask check turns
 "did a gap just place an order?" from a silent loss into a loud, fixable error.
 
@@ -745,7 +745,7 @@ can place each bar on its own.
 A reduction with no surviving value returns `np.float64(nan)` (reductions return
 numpy scalars, and numpy int has no missing representation) — pandas's
 numpy-backed behaviour. pandas's *nullable* backend returns `pd.NA` instead;
-volas deliberately keeps the numpy-scalar boundary (C1).
+volas deliberately keeps the numpy-scalar boundary.
 
 ## Cumulation never skips a missing value
 
@@ -763,7 +763,7 @@ bar as a missing row. The supported aggregations per dtype are tabled in
 ## Window aggregations (`rolling` / `expanding`): deliberate divergences
 
 The window API is pandas-aligned and differential-tested method by method
-(`test_audit_t14_window.py`), with these deliberate departures:
+(`test_audit_window.py`), with these deliberate departures:
 
 - **`sum()` / `mean()` are exact.** Each window's sum is the correctly rounded exact
   sum of its present values (`math.fsum`), however the window was reached: an

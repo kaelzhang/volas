@@ -1,4 +1,4 @@
-"""A contiguous tail slice continues its cached columns as the parent would (R15):
+"""A contiguous tail slice continues its cached columns as the parent would:
 appending to it, or replacing its last row, gives what the full history gives — even
 when the slice keeps exactly a directive's lookback rows, where a finite-window
 indicator no longer holds the row its window drops."""

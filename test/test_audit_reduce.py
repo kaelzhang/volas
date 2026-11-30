@@ -1,13 +1,13 @@
-"""Systematic audit — T2 (reduce): Series reductions to a scalar.
+"""Systematic audit — reductions (reduce): Series reductions to a scalar.
 
   sum mean prod min max median count nunique · idxmax idxmin · any all · describe
 
-Value is first-class (P6): the reductions are checked exactly against the
+Value is first-class: the reductions are checked exactly against the
 integer-valued N-basis with pandas NA-skip semantics (skipna defaults True, so a
 hole is dropped, not propagated). The all-NA / empty edges have defined
 identities (sum=0, prod=1, count=0) and missing-valued mean/min/max.
 
-Cell IDs:  T2.<reduction>/D=<d>/N=<n>
+Cell IDs:  reductions.<reduction>/D=<d>/N=<n>
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ _VALUES = {
     "min": {"N0": 1, "N1": 1}, "max": {"N0": 3, "N1": 3},
     "count": {"N0": 3, "N1": 2}, "nunique": {"N0": 3, "N1": 2},
 }
-# All-NA (N2) and empty (N3): the algebraic identities are defined; mean/min/max
+# For all-missing and empty inputs, the algebraic identities are defined. Mean/min/max
 # /median are missing.
 _DEFINED_EDGE = {"sum": 0, "prod": 1, "count": 0, "nunique": 0}
 _MISSING_EDGE = ("mean", "min", "max", "median")
@@ -43,7 +43,7 @@ def _is_missing(x):
 @pytest.mark.parametrize("reduction", list(_VALUES))
 def test_reduce_values(reduction, d, n):
     got = getattr(A.series(d, n), reduction)()
-    assert float(got) == float(_VALUES[reduction][n]), f"T2.{reduction}/D={d}/N={n}"
+    assert float(got) == float(_VALUES[reduction][n]), f"reductions.{reduction}/D={d}/N={n}"
 
 
 @pytest.mark.parametrize("n", ("N2", "N3"))
@@ -51,17 +51,17 @@ def test_reduce_values(reduction, d, n):
 def test_reduce_allna_empty(reduction, n):
     got = getattr(A.series("i64", n), reduction)()
     if reduction in _DEFINED_EDGE:
-        assert float(got) == float(_DEFINED_EDGE[reduction]), f"T2.{reduction}/N={n}"
+        assert float(got) == float(_DEFINED_EDGE[reduction]), f"reductions.{reduction}/N={n}"
     else:
-        assert _is_missing(got), f"T2.{reduction}/N={n} should be missing, got {got!r}"
+        assert _is_missing(got), f"reductions.{reduction}/N={n} should be missing, got {got!r}"
 
 
 # A reduction with no surviving value returns a *missing numpy scalar*
-# (np.float64 nan). This is C2-consistent for the float-typed results
+# (np.float64 nan). This preserves the input dtype for the float-typed results
 # (mean/median are always float -> NaN-as-NA). Whether int min/max should
 # instead yield a typed NA (volas.NA) rather than float nan is an owner decision
 # (the contract has reductions return numpy scalars, and numpy int has no NA) —
-# F12 in findings-ledger, tracked as open, NOT asserted as a bug.
+# Float reductions use NumPy's NaN representation at the scalar boundary.
 @pytest.mark.parametrize("reduction", _MISSING_EDGE)
 def test_reduce_allna_is_missing_numpy_scalar(reduction):
     got = getattr(A.series("i64", "N2"), reduction)()
@@ -100,7 +100,7 @@ def test_describe_shape():
 
 # --- typed-order reductions: min/max/idxmax are ORDER-based, so they serve
 # str (lexicographic) and datetime (instant order) — not the f64 funnel. The
-# idxmax-datetime case is the historical P1-02 incident site; pinned here.
+# Datetime extrema return the original row labels.
 @pytest.mark.parametrize("d,lo,hi", [
     ("str", "a", "c"),
     ("datetime", volas.Timestamp("2021-01-01", tz="UTC"), volas.Timestamp("2021-01-03", tz="UTC")),

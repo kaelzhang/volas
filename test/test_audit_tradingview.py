@@ -3,14 +3,14 @@
 These directives fill the Pine-Script gap (2026-06-14 gap analysis): MA family
 (vwma / alma / hma / swma) first, oscillators/stats and pivots in later batches.
 
-Oracle policy (SPEC §5):
+Oracle policy:
   * `# pine-formula` — the canonical Pine `ta.*` formula recomputed independently
     in numpy (an *应然* reference, not volas's own output). For vwma / hma / dev
     this also matches pandas-ta (verified during development); for alma / cog /
     swma pandas-ta uses a DIFFERENT convention (floored ALMA offset, opposite
     cog weighting, length-parametric swma), so the Pine formula is the sole
     oracle. Tolerance rtol=1e-9 (the project parity bar).
-  * `# equivalence:E2/E3` — df[d] == exec(d); append+fulfill == batch recompute.
+  * `# equivalence:directive entry points/incremental fold` — df[d] == exec(d); append+fulfill == batch recompute.
 
 Cell IDs:  TV.<directive>.<aspect>
 """
@@ -182,12 +182,12 @@ def test_swma_matches_pine():
 ])
 def test_period_exceeding_length_is_all_na(directive):
     """A window larger than the data is a valid no-signal column (all NaN),
-    like `stddev:99999` — never a panic (P7)."""
+    like `stddev:99999` — never a panic."""
     out = DF[directive].to_numpy()
     assert np.isnan(np.asarray(out, dtype=float)).all()
 
 
-# --- oscillators / dispersion / pivots (batch 2) -----------------------------
+# --- oscillators / dispersion / pivots -----------------------------
 @pytest.mark.parametrize("n", [5, 10, 30])
 def test_cog_matches_pine(n):
     # cog weights newest->1, oldest->n (Pine ta.cog); pandas-ta.cg uses the
@@ -392,16 +392,16 @@ def test_lookback(directive, lb):
     assert volas.directive_lookback(directive) == lb
 
 
-# --- E2 / E3 equivalence ------------------------------------------------------
+# --- directive entry points / incremental fold equivalence ------------------------------------------------------
 @pytest.mark.parametrize("directive", [
     "vwma:20", "alma:20", "hma:20", "swma",
     "cog:10", "dev:20", "rci:9", "iii", "mode:5", "kcw:20,10,2.0",
     "pivothigh:5,5", "pivotlow:2,8",
 ])
 def test_directive_entries_and_append_refresh(directive):
-    # E2: df[d] == exec(d)
+    # directive entry points: df[d] == exec(d)
     assert_exact(DF.exec(directive), DF[directive].to_numpy())
-    # E3: append+fulfill (probe path) == batch recompute (rtol 1e-9: sliding-sum
+    # incremental fold: append+fulfill (probe path) == batch recompute (rtol 1e-9: sliding-sum
     # indicators drift ~1e-13, within the windowed-probe tolerance, like WMA)
     head = volas.DataFrame({k: v[:-1] for k, v in ARR.items()})
     _ = head[directive]

@@ -1,11 +1,11 @@
-"""Systematic audit — T0 (meta) + Row: identity / shape / copy / equals / repr.
+"""Systematic audit — metadata (meta) + Row: identity / shape / copy / equals / repr.
 
 These are the metadata and presentation surface: shape/columns/dtype, the
-copy & equals identity laws (E5/equals), rename, is_computed (directive vs plain
+copy & equals identity laws (copy isolation/equals), rename, is_computed (directive vs plain
 column classification), and the Row accessor. repr is checked as a non-crashing,
-content-bearing snapshot across D×N (P7: never a panic).
+content-bearing snapshot across D×N (never a panic).
 
-Cell IDs:  T0.<attr> · T0.repr/D=<d>/N=<n> · Row.<accessor>
+Cell IDs:  metadata.<attr> · metadata.repr/D=<d>/N=<n> · Row.<accessor>
 """
 
 from __future__ import annotations
@@ -74,7 +74,7 @@ def test_row_getitem_name_dict():
     assert r.to_dict() == {"a": 1.0, "b": 3.0}
 
 
-# F14 (FIXED): Row.to_numpy() returns the 1-D record (n,), like pandas
+# Row.to_numpy() returns the 1-D record (n,), like pandas
 # df.iloc[0].to_numpy() — was a 2-D (1, n) frame export.
 def test_row_to_numpy_is_1d():
     r = volas.DataFrame({"a": [1.0, 2.0], "b": [3.0, 4.0]}).iloc[0]
