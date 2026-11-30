@@ -762,7 +762,7 @@ mod tests {
         let ma = command_spec("ma", None).unwrap();
         assert_eq!(ma.history(&[u(5), u(1)]), History::Recursive);
         assert_eq!(ma.history(&[u(1), u(1)]), History::Accumulating); // period 1: the identity
-        assert_eq!(ma.resume(&[u(5), u(7)]), Resume::Rows); // MAMA continues over rows
+        assert_eq!(ma.resume(&[u(5), u(7)]), Resume::Step); // MAMA can step once seeded
         assert_eq!(ma.resume(&[u(5), u(1)]), Resume::Step); // EMA steps
         assert_eq!(ma.runs_as_command(&[u(5), u(0)]), None);
         let apo = command_spec("apo", None).unwrap();

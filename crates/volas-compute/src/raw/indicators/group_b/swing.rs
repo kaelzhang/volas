@@ -104,3 +104,25 @@ pub fn asi_resume(
     }
     acc.state_with(&[pc, po])
 }
+
+/// Continue ASI for one row, writing its running total and previous prices into `next`.
+#[allow(clippy::too_many_arguments)]
+pub fn asi_resume_one(
+    open: &[f64],
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    t: f64,
+    row: usize,
+    state: &[f64],
+    next: &mut [f64],
+) -> Option<f64> {
+    if state.len() != Total::WORDS + 2 || next.len() != state.len() || row >= close.len() {
+        return None;
+    }
+    let (o, c) = (open[row], close[row]);
+    let mut total = Total::from_state(state);
+    total.add(asi_si(o, high[row], low[row], c, state[3], state[2], t));
+    total.write_state(&[c, o], next);
+    Some(total.value())
+}

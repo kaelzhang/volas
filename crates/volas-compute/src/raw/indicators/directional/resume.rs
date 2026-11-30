@@ -120,13 +120,15 @@ fn dm_tr_sums_final(
 }
 
 /// Advance the +DM/−DM/TR Wilder sums `s = [sp, sm, st]` one bar at index `i` for the
-/// period `pf` (the exact `dm_tr_sums` steady-state step).
+/// period `pf` (the exact `dm_tr_sums` steady-state step). Return the bar's high for
+/// the price-relative zero guard.
 #[inline]
-fn dm_tr_step(high: &[f64], low: &[f64], close: &[f64], i: usize, pf: f64, s: &mut [f64; 3]) {
+fn dm_tr_step(high: &[f64], low: &[f64], close: &[f64], i: usize, pf: f64, s: &mut [f64; 3]) -> f64 {
     let (dp, dm) = dm1(high, low, i);
     s[0] = smoothing::wilder_sum(s[0], pf, dp);
     s[1] = smoothing::wilder_sum(s[1], pf, dm);
     s[2] = smoothing::wilder_sum(s[2], pf, tr_at(high, low, close, i));
+    high[i]
 }
 
 /// Final +DI state `[sp, st]` (+DM and TR running sums) — pairs with [`plus_di_resume`].
@@ -162,8 +164,8 @@ pub fn plus_di_resume(
     let mut s = [sp, 0.0, st];
     out.reserve(n.saturating_sub(from));
     for i in from..n {
-        dm_tr_step(high, low, close, i, pf, &mut s);
-        out.push(di_val(s[0], s[2], period, high[i]));
+        let level = dm_tr_step(high, low, close, i, pf, &mut s);
+        out.push(di_val(s[0], s[2], period, level));
     }
     Some(vec![s[0], s[2]])
 }
@@ -201,8 +203,8 @@ pub fn minus_di_resume(
     let mut s = [0.0, sm, st];
     out.reserve(n.saturating_sub(from));
     for i in from..n {
-        dm_tr_step(high, low, close, i, pf, &mut s);
-        out.push(di_val(s[1], s[2], period, high[i]));
+        let level = dm_tr_step(high, low, close, i, pf, &mut s);
+        out.push(di_val(s[1], s[2], period, level));
     }
     Some(vec![s[1], s[2]])
 }
@@ -240,8 +242,8 @@ pub fn dx_resume(
     let mut s = [sp, sm, st];
     out.reserve(n.saturating_sub(from));
     for i in from..n {
-        dm_tr_step(high, low, close, i, pf, &mut s);
-        prev = dx_out(prev, s[0], s[1], s[2], high[i]);
+        let level = dm_tr_step(high, low, close, i, pf, &mut s);
+        prev = dx_out(prev, s[0], s[1], s[2], level);
         out.push(prev);
     }
     Some(vec![s[0], s[1], s[2], prev])
@@ -284,8 +286,8 @@ pub fn adx_resume(
     let mut s = [sp, sm, st];
     out.reserve(n.saturating_sub(from));
     for i in from..n {
-        dm_tr_step(high, low, close, i, pf, &mut s);
-        adx = adx_next(adx, average, dx_val(s[0], s[1], s[2], high[i]));
+        let level = dm_tr_step(high, low, close, i, pf, &mut s);
+        adx = adx_next(adx, average, dx_val(s[0], s[1], s[2], level));
         out.push(adx);
     }
     Some(vec![s[0], s[1], s[2], adx])
@@ -346,8 +348,8 @@ pub fn adxr_resume(
     let mut adx = *win.last()?; // the newest carried ADX (= adx[from-1])
     out.reserve(n.saturating_sub(from));
     for i in from..n {
-        dm_tr_step(high, low, close, i, pf, &mut s);
-        adx = adx_next(adx, average, dx_val(s[0], s[1], s[2], high[i]));
+        let level = dm_tr_step(high, low, close, i, pf, &mut s);
+        adx = adx_next(adx, average, dx_val(s[0], s[1], s[2], level));
         // Slide the window forward to include adx[i], then `win[0]` is adx[i-(period-1)].
         win.remove(0);
         win.push(adx);
@@ -412,6 +414,8 @@ pub fn minus_di_resume_one(
 /// `state = [sp, sm, st, dx]` (as of row-1), the state as of `row` written into `next`, no
 /// allocation. Advances all three fused sums one bar then applies [`dx_out`],
 /// bit-identical to the Vec loop body.
+// Keep the recurrence and its temporary state in the same frame.
+#[inline(never)]
 pub fn dx_resume_one(
     high: &[f64],
     low: &[f64],
@@ -426,8 +430,8 @@ pub fn dx_resume_one(
     }
     let pf = period as f64;
     let mut s = [state[0], state[1], state[2]];
-    dm_tr_step(high, low, close, row, pf, &mut s);
-    let dx = dx_out(state[3], s[0], s[1], s[2], high[row]);
+    let level = dm_tr_step(high, low, close, row, pf, &mut s);
+    let dx = dx_out(state[3], s[0], s[1], s[2], level);
     next.copy_from_slice(&[s[0], s[1], s[2], dx]);
     Some(dx)
 }
@@ -451,8 +455,8 @@ pub fn adx_resume_one(
     let pf = period as f64;
     let average = smoothing::Wilder::new(period);
     let mut s = [state[0], state[1], state[2]];
-    dm_tr_step(high, low, close, row, pf, &mut s);
-    let adx = adx_next(state[3], average, dx_val(s[0], s[1], s[2], high[row]));
+    let level = dm_tr_step(high, low, close, row, pf, &mut s);
+    let adx = adx_next(state[3], average, dx_val(s[0], s[1], s[2], level));
     next.copy_from_slice(&[s[0], s[1], s[2], adx]);
     Some(adx)
 }
@@ -481,9 +485,9 @@ pub fn adxr_resume_one(
     let pf = period as f64;
     let average = smoothing::Wilder::new(period);
     let mut s = [state[0], state[1], state[2]];
-    dm_tr_step(high, low, close, row, pf, &mut s);
+    let level = dm_tr_step(high, low, close, row, pf, &mut s);
     // newest carried adx = adx[row-1] = state[3 + period - 1]; fold to get adx[row].
-    let adx = adx_next(state[3 + period - 1], average, dx_val(s[0], s[1], s[2], high[row]));
+    let adx = adx_next(state[3 + period - 1], average, dx_val(s[0], s[1], s[2], level));
     // Slide the window: next = [s, adx[row-(period-1)] .. adx[row]].
     next[..3].copy_from_slice(&s);
     next[3..3 + period - 1].copy_from_slice(&state[4..3 + period]);

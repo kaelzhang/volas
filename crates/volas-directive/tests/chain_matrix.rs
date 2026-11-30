@@ -29,6 +29,8 @@ const CHAINED: &[&str] = &[
     "-obv",
     "ema:3@(ema:2@(ema:2))",
     "ht_dcperiod > 20",
+    "asi > 0",
+    "mama.fama > close",
 ];
 
 fn same(a: f64, b: f64) -> bool {
@@ -166,7 +168,7 @@ fn chains_replay_from_a_window_checkpoint() {
 #[test]
 fn rows_only_chain_nodes_decline_scalar_execution() {
     let df = matrix::classes(300).remove(0).frame;
-    for text in ["asi > 0", "kdj.k > 50", "ht_trendline > 20"] {
+    for text in ["kdj.k > 50", "ht_trendline > 20", "ht_dcphase > 0"] {
         let node = parse(text).unwrap();
         let state = initial_state(&df, &node, 200).unwrap();
         let mut next = state.clone();

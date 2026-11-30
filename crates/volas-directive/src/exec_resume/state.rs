@@ -374,11 +374,11 @@ pub(super) fn planned_step(
             k += 1;
         }
     }
-    let ops = Operands::borrowed(df, cmd.series, 0, views).with_origin(origin);
     let kernel = &mut stored[6..6 + prev.kernel.len()];
     let value = if recursive {
-        super::scalar::step_of(&ops, cmd.name, cmd.sub, cmd.args, prev.kernel, count, kernel)
+        super::scalar::step_of(&views, cmd.name, cmd.sub, cmd.args, prev.kernel, count, kernel)
     } else {
+        let ops = Operands::borrowed(df, cmd.series, 0, views).with_origin(origin);
         super::window::step(&ops, cmd.name, cmd.sub, cmd.args, prev.kernel, count, kernel)
     }?;
     if prev.reach > 0 {

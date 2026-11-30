@@ -329,7 +329,7 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         // formula divides by it, so it must be strictly positive. Both cumulative
         // (lookback 0), carrying a running line.
         ("wad", None) => line(&[], &["high", "low", "close"]).recursive().step(),
-        ("asi", None) => line(const { &[fgt(3.0, 0.0)] }, &["open", "high", "low", "close"]).recursive().rows(),
+        ("asi", None) => line(const { &[fgt(3.0, 0.0)] }, &["open", "high", "low", "close"]).recursive().step(),
         // supertrend: ATR period + band multiplier (shared by the line and direction);
         // it seeds with its ATR.
         ("supertrend", None | Some("direction")) => line(const { &[p(10), mult(3.0)] }, &["high", "low", "close"])
@@ -515,7 +515,7 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         ("mama", None | Some("fama")) => line(const { &[frange(0.5, 0.01, 0.99), frange(0.05, 0.01, 0.99)] }, &["close"])
             .recursive()
             .resume_rows(32)
-            .rows()
+            .step()
             .fixed_lookback(32),
         _ => return None,
     })

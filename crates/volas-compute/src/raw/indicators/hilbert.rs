@@ -381,17 +381,23 @@ pub fn ht_dcperiod_resume_one(price: &[f64], row: usize, state: &[f64], next: &m
         return None;
     }
     let mut core = ht_core_resume_setup(state, row, PERIOD_START)?;
-    let by = resume_scale(&mut core, &price[row..=row])?;
-    let bar = if by == 0 {
-        core.step(price, row)
-    } else {
-        // The carried core reads only the current price and its WMA's
-        // trailing input three rows earlier. Its parity is part of the state.
-        let tail: [f64; 4] = std::array::from_fn(|i| crate::range::lower(price[row - 3 + i]));
-        core.step(&tail, 3)
-    };
+    let (bar, _) = resume_core_bar(&mut core, price, row)?;
     core.write_state(next);
     Some(masked(row, LB_PERIOD, bar.smooth_period))
+}
+
+/// Continue using the current price and the WMA's trailing price three rows back.
+/// A lowered core needs only that four-row window, even when the caller holds
+/// the whole price column.
+#[inline]
+fn resume_core_bar(core: &mut HtCoreState, price: &[f64], row: usize) -> Option<(HtBar, f64)> {
+    let by = resume_scale(core, &price[row..=row])?;
+    Some(if by == 0 {
+        (core.step(price, row), price[row])
+    } else {
+        let tail: [f64; 4] = std::array::from_fn(|i| crate::range::lower(price[row - 3 + i]));
+        (core.step(&tail, 3), tail[3])
+    })
 }
 
 /// Resume `HT_PHASOR` over `[from, n)`, emitting the in-phase (`quad == false`) or
@@ -829,14 +835,12 @@ pub fn mama_resume(
 pub fn mama_resume_one(price: &[f64], fast: f64, slow: f64, fama_line: bool, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
     if state.len() != MAMA_STATE_LEN || next.len() != MAMA_STATE_LEN || row >= price.len() { return None; }
     let mut core = ht_core_resume_setup(state, row, PERIOD_START)?;
-    let lowered_by = core.lowered();
-    let price = &*resume_core_prices(&mut core, price, row)?;
+    let (bar, today) = resume_core_bar(&mut core, price, row)?;
     let (mut mama, mut fama, mut phase) = (state[CORE_STATE_LEN], state[CORE_STATE_LEN + 1], state[CORE_STATE_LEN + 2]);
-    let bar = core.step(price, row);
-    mama_step(&bar, price[row], fast, slow, &mut mama, &mut fama, &mut phase);
+    mama_step(&bar, today, fast, slow, &mut mama, &mut fama, &mut phase);
     core.write_state(&mut next[..CORE_STATE_LEN]);
     next[CORE_STATE_LEN..].copy_from_slice(&[mama, fama, phase]);
-    Some(masked(row, LB_PERIOD, raise(if fama_line { fama } else { mama }, lowered_by)))
+    Some(masked(row, LB_PERIOD, raise(if fama_line { fama } else { mama }, core.lowered())))
 }
 
 

@@ -39,6 +39,37 @@ fn values(col: &Column) -> Vec<f64> {
     }
 }
 
+#[test]
+fn swing_continues_one_row_with_the_same_value_and_state() {
+    check_single_row_continuation(&["asi"]);
+}
+
+#[test]
+fn mama_and_fama_continue_one_row_with_the_same_values_and_state() {
+    check_single_row_continuation(&["mama", "mama.fama"]);
+}
+
+fn check_single_row_continuation(lines: &[&str]) {
+    const END: usize = 120;
+    for data in matrix::classes(END) {
+        let df = &data.frame;
+        for &text in lines {
+            let node = parse(text).unwrap();
+            let mut state = initial_state(df, &node, 75).unwrap();
+            for row in 75..END {
+                let (tail, want_state) = execute_resume(df, &node, &state, row, row + 1, 0).unwrap();
+                let mut next = vec![0.0; state.len()];
+                let got = execute_resume_step(df, &node, &state, (row, 0), &mut next)
+                    .unwrap_or_else(|| panic!("{text} on {} at {row} declined a seeded step", data.name));
+                assert_eq!(got.to_bits(), tail.get_f64(0).to_bits(), "{text} on {} at {row}", data.name);
+                assert!(next.iter().map(|x| x.to_bits()).eq(want_state.iter().map(|x| x.to_bits())),
+                    "{text} on {} at {row} changed its continuation state", data.name);
+                state = next;
+            }
+        }
+    }
+}
+
 fn same(a: f64, b: f64) -> bool {
     a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()) || a == b
 }
