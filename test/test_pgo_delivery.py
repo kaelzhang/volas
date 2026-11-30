@@ -45,7 +45,15 @@ def test_upload_only_consumes_manifest_and_preserves_other_artifacts(tmp_path):
         "--manifest",
         str(manifest),
     ]
-    env = dict(os.environ, PYTHONPATH=str(tmp_path), CAPTURE=str(capture))
+    # hermetic: an empty HOME (no ~/.pypirc), no upload credentials, and the recording
+    # fake twine proven to be the module the child imports before the script runs
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("TWINE_", "PYPI_"))}
+    env.update(PYTHONPATH=str(tmp_path), CAPTURE=str(capture), HOME=str(home))
+    probe = subprocess.run([sys.executable, "-c", "import twine; print(twine.__file__)"],
+                           env=env, capture_output=True, text=True, check=True)
+    assert Path(probe.stdout.strip()) == tmp_path / "twine.py"
     subprocess.run(command, env=env, check=True)
     assert json.loads(capture.read_text())[-1] == str(wheel)
     assert str(stale) not in capture.read_text()
