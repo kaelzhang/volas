@@ -13,44 +13,7 @@ English | [简体中文](https://github.com/kaelzhang/volas/blob/main/README.zh-
 
 It is **not** a general-purpose pandas replacement. It is a narrow, fast DataFrame for candlestick / OHLCV workflows: append a new bar, keep indicator columns cached, and refresh only the stale tail.
 
-**volas** is also a Rust [crate](https://github.com/kaelzhang/volas/blob/main/crates/volas/README.md).
-
-Indexes are checked at construction and after row selection: datetime labels must
-strictly increase and cannot contain NaT; integer and string labels must be unique.
-`DataFrame::series(name)` and `series_at(position)` carry the frame's checked
-shape into a Series. `series_rows(name, start, end)` extracts only the final,
-clamped row extent, without first cloning the full index. `series_at` panics for
-an invalid column position, like indexing `columns()`. Arbitrary independent
-parts still use checked `Series::new`.
-
-The Rust data model exposes checked constructors and read-only Column / Series
-accessors; see the [Rust data-model guide](https://github.com/kaelzhang/volas/blob/main/crates/volas/README.md#the-data-model).
-
-Rust writes validate the complete selection before publication: `Column::scatter`
-checks positions and value counts, and `DataFrame::append` checks schema, values
-and one index admission plan before committing. `OpenPeriod::push` uses that same
-checked append. Reduced rows use `check_folded_row(...).land()`; raw append and
-fold publication helpers are private. `Series::from_column` and
-`DataFrame::from_columns` build checked positional indexes from the admitted shape.
-NumPy and DLPack exports dispatch the storage type once inside the Column owner.
-Composed live folds use opaque `FoldLayout`, `AdmittedBars`, `TimedBar`
-and `OpenBar` proofs: schema, positions and floating-fold infallibility are admitted once, a grid key is computed once,
-and downstream folds consume the proof. Schema changes retire existing layouts;
-independent checked write entries remain available. Scalar replacements consume
-a zero-growth proof; Range continuation uses one checked constant-time step. DLPack tensors own shape and keepalive in the
-same allocation. `Series::from_column` inherits the representable length
-of physical column storage; arbitrary positional lengths remain checked. Source
-caches enter as plain values when those columns belong to the target data.
-`DataFrame::set_computed_column` installs values and computed identity together.
-`FoldLayout::admit_cached` selects and admits a cached schema once;
-`AdmittedBar::prepare_append_cached` and `prepare_checkpoint` return plans holding
-exclusive destination borrows through commit. Column storage and bitmap growth
-are prepared before labels, replacement values or cache cursors are published.
-Reduction admissions retain an immutable positions slice or an owned range.
-`RowGroups::new` and `RowGroups::from_offsets` validate group counts, nonempty
-groups and every position once; their immutable proof can reduce any column of
-the admitted height via `reduce` or `reduce_with_spare`. Arbitrary iterators
-cannot supply either admission proof.
+**volas** is also a Rust [crate](https://github.com/kaelzhang/volas/blob/main/crates/volas/README.md); its data model, checked writes and directive API are described in that guide.
 
 <!-- doc-example: setup
 bars = DataFrame({name: df[name].to_numpy() for name in df.columns})
@@ -286,24 +249,6 @@ The complete directive reference lives in [INDICATORS.md](https://github.com/kae
 covers Volas-exclusive indicators, built-in statistical commands, and
 TA-Lib-compatible directives.
 
-Rust callers obtain a validated, opaque `volas_directive::Ast` through `parse` or
-`bind_frame`. Inspect it through `node()` and `continuation()`; command arguments
-expose read-only `values()`, `spec()`, and `bare()` accessors. Execution, lookback,
-and continuation APIs accept `&Ast`. The binder prepares the continuation plan
-once, including any stateful subtrees and their hidden input columns. `stringify`
-accepts `&Ast` or a lenient `&Form` using the same canonical renderer.
-
-Rust `compute::window` helpers return typed `WindowError` results for invalid
-window, decay, quantile, rank, or input-shape parameters; see the
-[compute crate guide](https://github.com/kaelzhang/volas/blob/main/crates/volas-compute/README.md). `time::Agg::reduce` rejects
-empty or out-of-range selections. `time::aggregate_period` requires non-empty,
-strictly increasing, NaT-free datetime bars within one period; consecutive raw
-re-sends enter through `time::RawFineInput` before checked frame construction.
-Low-level grouped reductions first construct immutable `RowGroups`, bound to
-the source height, then reuse `reduce` / `reduce_with_spare` across its columns.
-Dense selections reuse finite-input facts; sparse selections inspect only their
-selected values.
-
 # Contributing & feedback
 
 Issues, indicator requests, benchmark challenges, and PRs are welcome — see
@@ -322,5 +267,3 @@ to follow new indicators, benchmark results, and releases.
 
 Developer notes, local build commands, dependency groups, and benchmark report
 guidance live in [DEVELOPMENT.md](https://github.com/kaelzhang/volas/blob/main/DEVELOPMENT.md).
-
-Raw missing-placeholder growth is internal to admitted frame writes; public column extension uses `Column::append` with a typed missing column.

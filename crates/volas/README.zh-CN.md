@@ -157,6 +157,8 @@ assert_eq!(stringify(&ast), "ma:20");
 
 directive 的形态是 `name:arg0,arg1,...@col0,col1,...`——`name` 是指标，`:` 后是它的参数，`@` 后是输入列（各有合理默认，例如 `close`）。多输出指标把每条线暴露为 `name.subcommand`（`macd.signal`、`boll.upper`、`kdj.k`）。所有 directive 的确切参数、默认值与 sub-command 见 [INDICATORS.md](https://github.com/kaelzhang/volas/blob/main/INDICATORS.md)。
 
+Rust 调用方通过 `parse` 或 `bind_frame` 获得经过校验、不可变更内部表示的 `volas_directive::Ast`。通过 `node()` 与 `continuation()` 查看它；命令参数提供只读的 `values()`、`spec()` 与 `bare()` 访问器。执行、lookback 与续算 API 都接受 `&Ast`。binder 在绑定时一次性准备续算计划，包括其中的有状态子树及其隐藏输入列。`stringify` 接受 `&Ast` 或宽松的 `&Form`，使用同一个规范渲染器。
+
 预热长度（出现第一个有效值之前的行数）无需计算即可获得：
 
 ```rust
@@ -169,6 +171,8 @@ assert_eq!(lookback(&ast), 19); // 20 周期 SMA 有 19 个预热行
 ### 原始 kernel（进阶）
 
 directive 引擎是推荐的 API。若想不经 `DataFrame` 直接调用，`compute` 模块以对 slice 的纯函数（`&[f64] -> Vec<f64>`）暴露这些数值内核；多数用户应优先用 directive——它稳定、完整，且与 Python 侧完全一致。这些内核遵循与 directive 引擎相同的缺失行规则：递归指标的任一输入在某行为 NaN 时，该行输出 NaN，递归从上一个完整行继续，如同该行不存在（见 [缺失与非有限输入](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#missing-and-non-finite-inputs)）。
+
+Rust `compute::window` 辅助函数在窗口、衰减、分位数、排名或输入形状参数无效时返回类型化的 `WindowError`，见 [compute crate 指南](https://github.com/kaelzhang/volas/blob/main/crates/volas-compute/README.md)。
 
 ## 读取 CSV
 
@@ -207,6 +211,8 @@ Rust 增量输入可用 `volas::time::Cumulator::append`，它保留开放周期
 
 原始细粒度数据若包含连续重发，使用 `volas::time::RawFineInput::new(names, columns, timestamps, tz, index_name)`：该入口检查时间非递减且不含 NaT，并在每组连续相等时间戳中保留最后一行，再构造合法 frame。通过 `Cumulator::from_raw(&input, tf, spec)` 或 `append_raw(&input)` 送入累积器；普通 `Index` 与 `DataFrame` 构造始终要求标签唯一。
 
+`time::Agg::reduce` 拒绝空选择或越界选择。`time::aggregate_period` 要求同一周期内非空、严格递增且不含 NaT 的 datetime bar；连续的原始重发经 `time::RawFineInput` 进入，再构造受检的 frame。
+
 ## 错误处理
 
 可失败的函数返回 `Result<_, VolasError>`（单一错误枚举）——对非法输入不 panic。未知或格式错误的 directive 在 `parse` 处报错：
@@ -236,7 +242,7 @@ assert!(bad.is_err());
 
 [MIT](https://github.com/kaelzhang/volas/blob/main/LICENSE)
 
-Rust 归约接纳保存不可变位置切片或拥有型 Range，不能依赖任意 Clone 迭代器。`RowGroups::new` / `from_offsets` 一次验证分组数量、非空及每个位置；不可变凭证经 `groups.reduce(&column, op)` / `groups.reduce_with_spare(&column, op, spare_rows, spare_bytes)` 可供同一已接纳源高度的各列复用。
+Rust 归约接纳保存不可变位置切片或拥有型 Range，不能依赖任意 Clone 迭代器。`RowGroups::new` / `from_offsets` 一次验证分组数量、非空及每个位置；不可变凭证经 `groups.reduce(&column, op)` / `groups.reduce_with_spare(&column, op, spare_rows, spare_bytes)` 可供同一已接纳源高度的各列复用。密集选择复用输入有限性事实，稀疏选择不会扫描整列。
 
 `DataFrame::set_computed_column` 一次安装列值和 computed 身份；`FoldLayout::admit_cached` 一次选择并接纳缓存 schema，`AdmittedBar::prepare_append_cached` / `prepare_checkpoint` 返回持有目标独占借用的提交计划。列值缓冲区和 validity 的增长容量先准备完毕，随后才发布索引、替换值和缓存游标。
 
