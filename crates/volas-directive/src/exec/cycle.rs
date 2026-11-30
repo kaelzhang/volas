@@ -339,24 +339,36 @@ pub(super) fn dispatch(
             let high = ops.f64(1, "high")?;
             let low = ops.f64(2, "low")?;
             let close = ops.f64(3, "close")?;
-            f64col(ind::avgprice_with(&open, &high, &low, &close, ops.all_finite()))
+            // the kernel follows its own values; the read still learns its inputs'
+            // admission facts for every later read of them
+            ops.all_finite();
+            f64col(ind::avgprice(&open, &high, &low, &close))
         }
         ("medprice", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
-            f64col(ind::medprice_with(&high, &low, ops.all_finite()))
+            // the kernel follows its own values; the read still learns its inputs'
+            // admission facts for every later read of them
+            ops.all_finite();
+            f64col(ind::medprice(&high, &low))
         }
         ("typprice", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
-            f64col(ind::typprice_with(&high, &low, &close, ops.all_finite()))
+            // the kernel follows its own values; the read still learns its inputs'
+            // admission facts for every later read of them
+            ops.all_finite();
+            f64col(ind::typprice(&high, &low, &close))
         }
         ("wclprice", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
-            f64col(ind::wclprice_with(&high, &low, &close, ops.all_finite()))
+            // the kernel follows its own values; the read still learns its inputs'
+            // admission facts for every later read of them
+            ops.all_finite();
+            f64col(ind::wclprice(&high, &low, &close))
         }
 
         // Hilbert-transform cycle suite. Each takes a single price series (default

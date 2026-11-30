@@ -18,21 +18,68 @@ pub(super) fn roc_at(close: &[f64], p: usize, i: usize) -> f64 {
 /// (NaN until 3 prior bars exist).
 #[inline]
 pub(super) fn swma4_at(x: impl Fn(usize) -> f64, i: usize) -> f64 {
-    if i >= 3 { (x(i) + 2.0 * x(i - 1) + 2.0 * x(i - 2) + x(i - 3)) / 6.0 } else { f64::NAN }
+    if i < 3 {
+        return f64::NAN;
+    }
+    let rows = swma4_rows(x, i);
+    let value = swma4_mean(rows);
+    // finite rows whose weighted sum overflows: weighted scaled into range
+    if value.is_finite() { value } else { swma4_wide(rows) }
+}
+
+/// The rows `[x(i), x(i−1), x(i−2), x(i−3)]` of [`swma4_at`].
+#[inline(always)]
+pub(super) fn swma4_rows(x: impl Fn(usize) -> f64, i: usize) -> [f64; 4] {
+    [x(i), x(i - 1), x(i - 2), x(i - 3)]
+}
+
+/// [`swma4_at`] of its rows in plain arithmetic.
+#[inline(always)]
+pub(super) fn swma4_mean([a, b, c, d]: [f64; 4]) -> f64 {
+    (a + 2.0 * b + 2.0 * c + d) / 6.0
+}
+
+/// [`swma4_at`] of rows whose plain value is not finite.
+#[cold]
+#[inline(never)]
+pub(super) fn swma4_wide(rows: [f64; 4]) -> f64 {
+    crate::range::widened(rows, 1, swma4_mean)
 }
 
 /// DKX's midpoint `(3·C + L + O + H) / 6` at `i`.
 #[inline]
 pub(super) fn dkx_mid(open: &[f64], high: &[f64], low: &[f64], close: &[f64], i: usize) -> f64 {
-    (3.0 * close[i] + low[i] + open[i] + high[i]) / 6.0
+    let prices = dkx_prices(open, high, low, close, i);
+    let value = dkx_mean(prices);
+    // finite prices whose weighted sum overflows: weighted scaled into range
+    if value.is_finite() { value } else { dkx_mid_wide(prices) }
+}
+
+/// The prices `[C, L, O, H]` of [`dkx_mid`] at `i`.
+#[inline(always)]
+pub(super) fn dkx_prices(open: &[f64], high: &[f64], low: &[f64], close: &[f64], i: usize) -> [f64; 4] {
+    [close[i], low[i], open[i], high[i]]
+}
+
+/// [`dkx_mid`] of its prices in plain arithmetic.
+#[inline(always)]
+pub(super) fn dkx_mean([c, l, o, h]: [f64; 4]) -> f64 {
+    (3.0 * c + l + o + h) / 6.0
+}
+
+/// [`dkx_mid`] of prices whose plain value is not finite.
+#[cold]
+#[inline(never)]
+pub(super) fn dkx_mid_wide(prices: [f64; 4]) -> f64 {
+    crate::range::widened(prices, 1, dkx_mean)
 }
 
 /// WVAD's per-bar term `(C − O) / (H − L) · V` at `i`: a range flow like AD's
 /// ([`super::super::volume::range_flow`]), so a bar without range carries no flow.
 #[inline]
 pub(super) fn wvad_term(open: &[f64], high: &[f64], low: &[f64], close: &[f64], volume: &[f64], i: usize) -> f64 {
-    missing::term(&[open[i], high[i], low[i], close[i], volume[i]],
-        super::super::volume::range_flow(close[i] - open[i], high[i], low[i], volume[i]))
+    let [o, h, l, c] = crate::range::fitted::<2, _>([open[i], high[i], low[i], close[i]]);
+    missing::term(&[open[i], high[i], low[i], close[i], volume[i]], super::super::volume::range_flow(c - o, h, l, volume[i]))
 }
 
 /// VR's per-bar `(up, down, flat)` volumes at `i` (NaN at the first bar). They read the
@@ -257,11 +304,10 @@ pub fn vr_step(close: &[f64], volume: &[f64], n: usize, row: usize, state: &[f64
     if row >= close.len() || state.len() != 3 * S || next.len() != 3 * S {
         return None;
     }
-    let mut sums = [0.0; 3];
-    for (k, sum) in sums.iter_mut().enumerate() {
+    let mut means = [0.0; 3];
+    for (k, mean) in means.iter_mut().enumerate() {
         let term = |j: usize| vr_volumes(close, volume, j)[k];
-        *sum = rolling_sum_row(n, row, term, &state[k * S..(k + 1) * S], &mut next[k * S..(k + 1) * S])?;
+        *mean = kernels::sma_internal_step(n, row, term, &state[k * S..(k + 1) * S], &mut next[k * S..(k + 1) * S])?;
     }
-    let [suv, sdv, spv] = sums;
-    Some((suv + 0.5 * spv) / (sdv + 0.5 * spv) * 100.0)
+    Some(super::vr_of(means, n))
 }

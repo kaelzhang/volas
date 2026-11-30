@@ -47,7 +47,8 @@ pub fn hv_pass<S: crate::pass::StateSink>(close: &[f64], period: usize, annualiz
 
 /// The raw (pre-SMA) Acceleration Band edge for each bar: `high·(1 + 4·(h-l)/(h+l))`
 /// for the upper edge, `low·(1 − 4·(h-l)/(h+l))` for the lower. A zero `high+low`
-/// falls back to the bare high/low (TA-Lib's guard).
+/// (tested exactly; TA-Lib's `|h+l| < 1e-14` would take every bar of prices below
+/// about `1e-14` for one) falls back to the bare high/low (TA-Lib's guard).
 #[inline(never)]
 fn accbands_raw(high: &[f64], low: &[f64], upper: bool) -> Vec<f64> {
     // A missing original price always yields NaN here: its sum cannot enter the
@@ -57,18 +58,22 @@ fn accbands_raw(high: &[f64], low: &[f64], upper: bool) -> Vec<f64> {
     (0..high.len()).map(|i| accband_edge(high[i], low[i], upper)).collect()
 }
 
-/// One bar's raw Acceleration Band edge (see [`accbands_raw`]).
+/// One bar's raw Acceleration Band edge (see [`accbands_raw`]). Its factor is of
+/// degree 0 in the prices: formed from them fitted into range
+/// ([`crate::range::fitted`]), so finite prices whose sum or spread would overflow
+/// still give their edge.
 #[inline]
 fn accband_edge(high: f64, low: f64, upper: bool) -> f64 {
-    let sum = high + low;
-    if sum.abs() < 1e-14 {
+    let [h, l] = crate::range::fitted::<2, _>([high, low]);
+    let sum = h + l;
+    if sum == 0.0 {
         if upper {
             high
         } else {
             low
         }
     } else {
-        let factor = 4.0 * (high - low) / sum;
+        let factor = 4.0 * (h - l) / sum;
         if upper {
             high * (1.0 + factor)
         } else {

@@ -270,17 +270,29 @@ fn willr_value(highest: f64, lowest: f64, close: f64) -> f64 {
 }
 
 /// Balance of Power: `(close − open)/(high − low)` (TA-Lib BOP). A bar with no
-/// range (`high − low < ε`) yields 0. Lookback 0.
+/// range (`high − low <= 0`, tested exactly — TA-Lib's `< 1e-14` would zero every bar
+/// of prices below about `1e-12`) yields 0. Lookback 0.
 pub fn bop(open: &[f64], high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
-    (0..close.len()).map(|i| bop_value(open[i], high[i], low[i], close[i])).collect()
+    missing::map_terms_with(close.len(), 0, false, |i| [open[i], high[i], low[i], close[i]], |_, prices| bop_parts(prices))
 }
 
 /// Balance of power of one bar, shared by batch and scalar evaluation.
 #[inline]
 pub fn bop_value(open: f64, high: f64, low: f64, close: f64) -> f64 {
+    let (value, witness) = bop_parts([open, high, low, close]);
+    if witness.is_finite() { value } else { f64::NAN }
+}
+
+/// A bar's balance and its missing witness, from its prices fitted into range
+/// ([`crate::range::fitted`]): no range or move of finite prices overflows there, and
+/// the fitted prices' sum is finite exactly where every price is (the bar's term is
+/// missing where it is not — the per-row term rule, [`missing::term`]).
+#[inline(always)]
+fn bop_parts(prices: [f64; 4]) -> (f64, f64) {
+    let [open, high, low, close] = crate::range::fitted::<4, _>(prices);
     let range = high - low;
-    let value = if range < 1e-14 { 0.0 } else { (close - open) / range };
-    missing::term(&[open, high, low, close], value)
+    let value = if range > 0.0 { (close - open) / range } else { 0.0 };
+    (value, open + high + low + close)
 }
 
 /// Intraday Momentum Index (TA-Lib IMI): `100·upSum/(upSum+downSum)` over `period`,
@@ -365,16 +377,34 @@ pub fn cci_pass(high: &[f64], low: &[f64], close: &[f64], period: usize, origin:
     if period == 0 || period > n {
         return vec![f64::NAN; n];
     }
-    let tp: Vec<f64> = (0..n)
-        .map(|i| typical(high, low, close, i))
-        .collect();
+    let prices = |i: usize| [high[i], low[i], close[i]];
+    let (tp, top) = crate::range::compose_top(n, 0, |i| typical_of(prices(i)), |i| typical_wide(prices(i)));
+    // Typical prices below `MAX / (4·period)` cannot carry a window's summed deviations
+    // (each at most twice the largest) past the range: their windows read plainly.
+    if top < f64::MAX / (4.0 * period as f64) {
+        cci_slide::<false>(&tp, period, origin, states)
+    } else {
+        cci_slide::<true>(&tp, period, origin, states)
+    }
+}
+
+/// CCI's sliding pass over the typical prices `tp`, each window read by [`cci_value`]
+/// (`CHECKED`) or, where the typical prices bound its deviations, plainly.
+#[inline(always)]
+fn cci_slide<const CHECKED: bool>(tp: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+    let n = tp.len();
     // The window mean is a sliding sum (add the entering bar, drop the leaving one) — O(1)
     // per bar instead of re-summing the window. The mean-absolute-deviation still scans the
     // window (each `|x - avg|` depends on the just-computed mean, so it cannot slide). The
     // sliding sum is exact ([`Csum`], re-summed where it could not hold its sum), so a window's
     // mean is its own however long the slide. The value at row `i` from its window mean.
     let p = period as f64;
-    let value = |i: usize, avg: f64| cci_value(|j| tp[j], period, i, avg);
+    let value = |i: usize, avg: f64| if CHECKED {
+        cci_value(|j| tp[j], period, i, avg)
+    } else {
+        let (num, sum_dev) = cci_parts(|j| tp[j], period, i, avg);
+        cci_of(num, sum_dev, period)
+    };
     let mut sum = Csum::default();
     for &x in &tp[..period - 1] {
         sum.add(x);
@@ -396,7 +426,7 @@ pub fn cci_pass(high: &[f64], low: &[f64], close: &[f64], period: usize, origin:
     if clean && sum.value().is_finite() {
         return out.finish();
     }
-    cci_nonfinite(&tp, period, origin, states)
+    cci_nonfinite(tp, period, origin, states)
 }
 
 #[cold]
@@ -790,18 +820,20 @@ fn imi_value(up: f64, down: f64) -> f64 {
 }
 
 /// ULTOSC from its three window sums `[a1, b1, a2, b2, a3, b3]`: `100·(4·a₁/b₁ +
-/// 2·a₂/b₂ + a₃/b₃)/7`, dropping a term whose TR-sum is ~0. A NaN sum is kept (it is
-/// not "~0"), so a window holding a bad bar is NaN rather than silently losing a term.
+/// 2·a₂/b₂ + a₃/b₃)/7`, dropping a term whose TR-sum is zero — the exact window sum of
+/// non-negative ranges, tested exactly (TA-Lib's `< 1e-14` would drop every term of
+/// prices below about `1e-14`). A NaN sum is kept (it is not zero), so a window holding a
+/// bad bar is NaN rather than silently losing a term.
 #[inline]
 fn ultosc_value([a1, b1, a2, b2, a3, b3]: [f64; 6]) -> f64 {
     let mut output = 0.0;
-    if b1.abs() >= 1e-14 || b1.is_nan() {
+    if b1 != 0.0 {
         output += 4.0 * (a1 / b1);
     }
-    if b2.abs() >= 1e-14 || b2.is_nan() {
+    if b2 != 0.0 {
         output += 2.0 * (a2 / b2);
     }
-    if b3.abs() >= 1e-14 || b3.is_nan() {
+    if b3 != 0.0 {
         output += a3 / b3;
     }
     100.0 * (output / 7.0)
@@ -841,20 +873,62 @@ pub fn trix_resume_one(
 /// The typical price `(high + low + close) / 3` at `i`.
 #[inline]
 fn typical(high: &[f64], low: &[f64], close: &[f64], i: usize) -> f64 {
-    (high[i] + low[i] + close[i]) / 3.0
+    let prices = [high[i], low[i], close[i]];
+    let value = typical_of(prices);
+    // finite prices whose sum overflows: summed scaled into range
+    if value.is_finite() { value } else { typical_wide(prices) }
+}
+
+/// [`typical`] in plain arithmetic.
+#[inline(always)]
+fn typical_of([h, l, c]: [f64; 3]) -> f64 {
+    (h + l + c) / 3.0
+}
+
+/// [`typical`] of prices whose plain value is not finite.
+#[cold]
+#[inline(never)]
+fn typical_wide(prices: [f64; 3]) -> f64 {
+    crate::range::widened(prices, 1, typical_of)
 }
 
 /// CCI's value at row `i` from its window's mean typical price.
 #[inline]
 fn cci_value(tp: impl Fn(usize) -> f64, period: usize, i: usize, avg: f64) -> f64 {
-    let p = period as f64;
+    let (num, sum_dev) = cci_parts(&tp, period, i, avg);
+    // a finite sum of deviations holds the numerator's (`|tp(i) − avg|`) among them
+    if sum_dev < f64::INFINITY { cci_of(num, sum_dev, period) } else { cci_wide(tp, period, i, avg, (num, sum_dev)) }
+}
+
+/// CCI's numerator `tp − avg` and summed absolute deviation of the window at `i`.
+#[inline(always)]
+fn cci_parts(tp: impl Fn(usize) -> f64, period: usize, i: usize, avg: f64) -> (f64, f64) {
     let sum_dev: f64 = (i + 1 - period..=i).map(|j| (tp(j) - avg).abs()).sum();
-    let num = tp(i) - avg;
+    (tp(i) - avg, sum_dev)
+}
+
+/// CCI from its parts: `num / (0.015 · sum_dev / period)`, 0 where either is zero.
+#[inline(always)]
+fn cci_of(num: f64, sum_dev: f64, period: usize) -> f64 {
     if num != 0.0 && sum_dev != 0.0 {
-        num / (0.015 * (sum_dev / p))
+        num / (0.015 * (sum_dev / period as f64))
     } else {
         0.0
     }
+}
+
+/// [`cci_value`] of a window of finite typical prices whose deviations or their sum
+/// left the range: the same arithmetic on the prices and mean lowered by `2⁶⁴` (an
+/// exact scaling the ratio does not see). A window holding a missing price keeps its
+/// IEEE value.
+#[cold]
+#[inline(never)]
+fn cci_wide(tp: impl Fn(usize) -> f64, period: usize, i: usize, avg: f64, (num, sum_dev): (f64, f64)) -> f64 {
+    if !avg.is_finite() || (i + 1 - period..=i).any(|j| !tp(j).is_finite()) {
+        return cci_of(num, sum_dev, period);
+    }
+    let (num, sum_dev) = cci_parts(|j| crate::range::lower(tp(j)), period, i, crate::range::lower(avg));
+    cci_of(num, sum_dev, period)
 }
 
 /// [`cci`]'s state after the rows: the [`Slide`] of the typical-price sum.

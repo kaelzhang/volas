@@ -7,6 +7,7 @@
 //! bit-exactly past a head-dropping slice (verified by `test/test_group_a_mutation.py`).
 
 use crate::missing;
+use crate::range::Total;
 use crate::guard::Slide;
 use crate::guard::state_after;
 use crate::raw::kernels;
@@ -36,13 +37,13 @@ fn psy_value(current: f64, prior: f64) -> f64 { f64::from(current > prior) }
 /// with `PVT_0 = 0`.
 /// Source: StockCharts / Investopedia — Price Volume Trend.
 pub fn pvt(close: &[f64], volume: &[f64]) -> Vec<f64> {
-    let mut out = vec![0.0; close.len()];
-    let mut acc = 0.0;
-    for i in 1..close.len() {
-        acc += (close[i] - close[i - 1]) / close[i - 1] * volume[i];
-        out[i] = acc;
-    }
-    out
+    pvt_totals(close, volume).0
+}
+
+/// PVT's batch pass and its total as of the last row ([`crate::range::totals`]).
+fn pvt_totals(close: &[f64], volume: &[f64]) -> (Vec<f64>, Total) {
+    crate::range::totals(close.len(), 0.0, |i| (close[i] - close[i - 1]) / close[i - 1] * volume[i],
+        |acc, i| acc.add_times(pvt_change(close[i], close[i - 1]), volume[i]))
 }
 
 /// NVI Negative Volume Index (base 1000): on a down-volume bar `*= 1 + ROC`, otherwise held.
@@ -68,7 +69,7 @@ fn volume_index(close: &[f64], volume: &[f64], on_down: bool) -> Vec<f64> {
             volume[i] > volume[i - 1]
         };
         out[i] = if triggered {
-            out[i - 1] * (1.0 + (close[i] - close[i - 1]) / close[i - 1])
+            out[i - 1] * index_growth(close[i], close[i - 1])
         } else {
             out[i - 1]
         };
@@ -124,9 +125,42 @@ pub fn cmf_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close
     if !complete && !volume_finite {
         missing::repair_terms(&mut mfv, 0, |i| [high[i], low[i], close[i], volume[i]]);
     }
-    let sum_mfv = super::sum_internal_pass(&mfv, n, origin, &mut a);
+    let (sum_mfv, flow_finite) = super::sum_internal_pass_with_finiteness(&mfv, n, origin, &mut a);
     states.compose(close.len(), &[&a, &b], |_, _| {});
-    (0..close.len()).map(|i| sum_mfv[i] / sum_vol[i]).collect()
+    // Both sum passes know whether every window's sum stayed finite: only where one
+    // did not can a window of finite rows have carried its sum past the range.
+    if volume_finite && flow_finite {
+        return (0..close.len()).map(|i| sum_mfv[i] / sum_vol[i]).collect();
+    }
+    cmf_unbounded([high, low, close, volume], n, &sum_mfv, &sum_vol)
+}
+
+/// CMF's ratios where a window's sum was not finite ([`cmf_settled`]).
+#[cold]
+#[inline(never)]
+fn cmf_unbounded(bars: [&[f64]; 4], n: usize, sum_mfv: &[f64], sum_vol: &[f64]) -> Vec<f64> {
+    (0..sum_mfv.len()).map(|i| cmf_settled(bars, n, i, sum_mfv[i], sum_vol[i])).collect()
+}
+
+/// CMF `Σmfv / Σvolume` of the window ending at `i` from its sums, or — where finite
+/// flows and volumes carried a sum past the range — from the window's rows lowered by
+/// `2⁶⁴` (an exact scaling the ratio does not see). A window holding a missing input
+/// keeps its IEEE ratio.
+#[inline]
+fn cmf_settled(bars: [&[f64]; 4], n: usize, i: usize, flow: f64, volume: f64) -> f64 {
+    if flow.is_finite() && volume.is_finite() || n == 0 || i + 1 < n { flow / volume } else { cmf_wide(bars, n, i, flow / volume) }
+}
+
+#[cold]
+#[inline(never)]
+fn cmf_wide([high, low, close, volume]: [&[f64]; 4], n: usize, i: usize, value: f64) -> f64 {
+    let rows = i + 1 - n..=i;
+    if rows.clone().any(|j| missing::any_of(&[high[j], low[j], close[j], volume[j]])) {
+        return value;
+    }
+    let lowered = |j: usize| [crate::range::lower(mfv(high, low, close, volume, j)), crate::range::lower(volume[j])];
+    let [flow, volume] = crate::guard::own_sums(rows, lowered);
+    flow / volume
 }
 
 /// CHOP Choppiness Index: `100 * log10( sum_n(TR) / (HHV_n(high) - LLV_n(low)) ) / log10(n)`.
@@ -134,13 +168,22 @@ pub fn cmf_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close
 pub fn chop(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize) -> Vec<f64> {
     let tr = super::tr(high, low, close);
     // TR[0] is NaN; `sma` skips the leading-NaN prefix, so `sma * n` is the n-window TR sum.
+    // The ratio of that sum to the window's range is of degree 0: both are formed
+    // fitted into range ([`crate::range::fit`] of the window's bars, the sum by its
+    // factor), so finite prices whose TR sum or range would overflow still give their
+    // index.
+    let fit = crate::range::fit(n.max(2));
+    let scale = n as f64 * fit;
     let mut sum_tr = kernels::sma_internal(&tr, n, origin);
-    for x in &mut sum_tr { *x *= n as f64; }
+    for x in &mut sum_tr { *x *= scale; }
     let hh = super::hhv(high, n);
     let ll = super::llv(low, n);
     let denom = (n as f64).log10();
     (0..close.len())
-        .map(|i| 100.0 * (sum_tr[i] / (hh[i] - ll[i])).log10() / denom)
+        .map(|i| {
+            let range = hh[i] * fit - ll[i] * fit;
+            100.0 * (sum_tr[i] / range).log10() / denom
+        })
         .collect()
 }
 
@@ -219,12 +262,6 @@ fn emv_terms<const COMPLETE: bool>(high: &[f64], low: &[f64], volume: &[f64]) ->
     out.finish()
 }
 
-/// EFI Elder Force Index: `EMA_n((C - prev C) * volume)`.
-/// Source: StockCharts / Investopedia — Force Index.
-pub fn efi(close: &[f64], volume: &[f64], n: usize) -> Vec<f64> {
-    super::ema(&efi_raw(close, volume), n)
-}
-
 /// TSI True Strength Index: `100 * EMA_short(EMA_long(m)) / EMA_short(EMA_long(|m|))`,
 /// `m = C - prev C`. Source: StockCharts — True Strength Index.
 pub fn tsi(close: &[f64], long: usize, short: usize) -> Vec<f64> {
@@ -250,7 +287,11 @@ pub fn mass_index(high: &[f64], low: &[f64], n: usize, origin: usize) -> Vec<f64
 }
 
 mod crsi;
+mod efi;
+mod trends;
 pub use crsi::*;
+pub use efi::*;
+use trends::{index_growth, pvt_change};
 
 // --- state-carry (append O(new rows) + bit-exact slice continuation) ----------
 //
@@ -261,14 +302,6 @@ pub use crsi::*;
 // `None` before the indicator seeds, so the caller keeps the correct full-recompute
 // fallback); `*_resume` continues over only the new rows `[from, n)`, reading nothing
 // before `from`, with arithmetic bit-identical to each kernel's steady-state loop.
-
-/// EFI's raw force series `(C - prev C) * volume` (`NaN` at the first bar); the input the
-/// `efi` EMA smooths. Shared by [`efi`] and [`efi_final_state`] so both seed identically.
-fn efi_raw(close: &[f64], volume: &[f64]) -> Vec<f64> {
-    (0..close.len())
-        .map(|i| if i > 0 { (close[i] - close[i - 1]) * volume[i] } else { f64::NAN })
-        .collect()
-}
 
 /// TSI's momentum series `m = C - prev C` (`NaN` at the first bar).
 fn tsi_momentum(close: &[f64]) -> Vec<f64> {
@@ -282,18 +315,14 @@ fn mass_index_range(high: &[f64], low: &[f64]) -> Vec<f64> {
     (0..high.len()).map(|i| high[i] - low[i]).collect()
 }
 
-/// `[pvt, prev_close]` after a full [`pvt`] — the seed a [`pvt_resume`] needs. `None` for
+/// `[pvt (Total words), prev_close]` after a full [`pvt`] — the seed a [`pvt_resume`] needs. `None` for
 /// an empty series.
 pub fn pvt_final_state(close: &[f64], volume: &[f64]) -> Option<Vec<f64>> {
     let n = close.len();
     if n == 0 {
         return None;
     }
-    let mut acc = 0.0;
-    for i in 1..n {
-        acc += (close[i] - close[i - 1]) / close[i - 1] * volume[i];
-    }
-    Some(vec![acc, close[n - 1]])
+    Some(pvt_totals(close, volume).1.state_with(&[close[n - 1]]))
 }
 
 /// Resume [`pvt`] from `[pvt_{from-1}, close_{from-1}]` over `[from, n)`, bit-identical to a
@@ -303,18 +332,18 @@ pub fn pvt_resume(
     close: &[f64],
     volume: &[f64],
     from: usize,
-    state: &[f64; 2],
+    state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Vec<f64> {
-    let mut acc = state[0];
-    let mut prev = state[1];
+    let mut acc = Total::from_state(state);
+    let mut prev = state[2];
     out.reserve(close.len().saturating_sub(from));
     for i in from..close.len() {
-        acc += (close[i] - prev) / prev * volume[i];
-        out.push(acc);
+        acc.add_times(pvt_change(close[i], prev), volume[i]);
+        out.push(acc.value());
         prev = close[i];
     }
-    vec![acc, prev]
+    acc.state_with(&[prev])
 }
 
 /// `[index, prev_close, prev_volume]` after a full [`volume_index`]. `None` for an empty
@@ -332,7 +361,7 @@ fn volume_index_final_state(close: &[f64], volume: &[f64], on_down: bool) -> Opt
             volume[i] > volume[i - 1]
         };
         if triggered {
-            val *= 1.0 + (close[i] - close[i - 1]) / close[i - 1];
+            val *= index_growth(close[i], close[i - 1]);
         }
     }
     Some(vec![val, close[n - 1], volume[n - 1]])
@@ -359,7 +388,7 @@ fn volume_index_resume(
             volume[i] > prev_v
         };
         if triggered {
-            val *= 1.0 + (close[i] - prev_c) / prev_c;
+            val *= index_growth(close[i], prev_c);
         }
         out.push(val);
         prev_c = close[i];
@@ -402,37 +431,6 @@ pub fn pvi_resume(
     volume_index_resume(close, volume, from, state, false, out)
 }
 
-/// `[efi_ema, prev_close]` after a full [`efi`], or `None` before the EMA seeds.
-pub fn efi_final_state(close: &[f64], volume: &[f64], n: usize) -> Option<Vec<f64>> {
-    let mut state = super::ema_final_state(&efi_raw(close, volume), n)?;
-    state.push(close[close.len() - 1]);
-    Some(state)
-}
-
-/// Resume [`efi`] from `[efi_ema_{from-1}, close_{from-1}]` over `[from, n)`. Rebuilds the
-/// raw force term from the carried prev close, then advances the EMA with the same
-/// step ([`smoothing::ema`]) as the kernel.
-/// Appends rows `[from, n)` to `out` and returns the carried state.
-pub fn efi_resume(
-    close: &[f64],
-    volume: &[f64],
-    n: usize,
-    from: usize,
-    state: &[f64; 2],
-    out: &mut Vec<f64>,
-) -> Vec<f64> {
-    let k = smoothing::ema_k(n);
-    let mut e = state[0];
-    let mut prev = state[1];
-    out.reserve(close.len().saturating_sub(from));
-    for i in from..close.len() {
-        let x = (close[i] - prev) * volume[i];
-        e = smoothing::ema(e, x, k);
-        out.push(e);
-        prev = close[i];
-    }
-    vec![e, prev]
-}
 
 /// `[inner_m, outer_m, inner_am, outer_am, prev_close]` after a full [`tsi`] — the two
 /// nested EMA stages of the numerator (`m`) and denominator (`|m|`) chains as of the last
@@ -570,16 +568,13 @@ pub fn pvt_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if row == 0 || state.len() < 2 || next.len() != state.len() || row >= close.len() {
+    if row == 0 || state.len() != Total::WORDS + 1 || next.len() != state.len() || row >= close.len() {
         return None;
     }
-    let acc = state[0];
-    let prev = state[1];
-    let acc = acc + (close[row] - prev) / prev * volume[row];
-    next.copy_from_slice(state);
-    next[0] = acc;
-    next[1] = close[row];
-    Some(acc)
+    let prev = state[2];
+    let acc = Total::from_state(state).plus_times(pvt_change(close[row], prev), volume[row]);
+    acc.write_state(&[close[row]], next);
+    Some(acc.value())
 }
 
 /// Scalar single-row twin of [`volume_index_resume`]; `on_down` selects NVI (true) vs
@@ -600,7 +595,7 @@ fn volume_index_resume_one(
     let prev_c = state[1];
     let prev_v = state[2];
     let triggered = if on_down { volume[row] < prev_v } else { volume[row] > prev_v };
-    let val = if triggered { val * (1.0 + (close[row] - prev_c) / prev_c) } else { val };
+    let val = if triggered { val * index_growth(close[row], prev_c) } else { val };
     next.copy_from_slice(state);
     next[..3].copy_from_slice(&[val, close[row], volume[row]]);
     Some(val)
@@ -628,30 +623,6 @@ pub fn pvi_resume_one(
     volume_index_resume_one(close, volume, row, state, next, false)
 }
 
-/// Scalar single-row twin of [`efi_resume`]: rebuild the raw force term from the carried
-/// prev close, then one EMA step; the state as of `row` is written into `next`
-/// (same length). Bit-identical to one loop iteration.
-pub fn efi_resume_one(
-    close: &[f64],
-    volume: &[f64],
-    n: usize,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    if row == 0 || state.len() < 2 || next.len() != state.len() || row >= close.len() {
-        return None;
-    }
-    let k = smoothing::ema_k(n);
-    let e = state[0];
-    let prev = state[1];
-    let x = (close[row] - prev) * volume[row];
-    let e = smoothing::ema(e, x, k);
-    next.copy_from_slice(state);
-    next[0] = e;
-    next[1] = close[row];
-    Some(e)
-}
 
 /// Scalar single-row twin of [`tsi_resume`]: advance both nested EMA chains one step and
 /// emit `100*outer_m/outer_am`; the state as of `row` is written into `next` (same
@@ -745,7 +716,7 @@ pub fn cmf_step(
     let (n_mfv, n_vol) = next.split_at_mut(S);
     let flow = super::sum_internal_row(n, row, |j| mfv(high, low, close, volume, j), &state[..S], n_mfv)?;
     let vol = super::sum_row(n, row, |j| volume[j], &state[S..], n_vol)?;
-    Some(flow / vol)
+    Some(cmf_settled([high, low, close, volume], n, row, flow, vol))
 }
 
 /// [`dpo`]'s state after the rows of `close`: its SMA's.

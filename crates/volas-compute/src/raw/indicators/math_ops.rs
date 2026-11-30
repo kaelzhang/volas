@@ -21,9 +21,10 @@ pub fn sum_pass(data: &[f64], period: usize, origin: usize, states: &mut impl cr
     sum_pass_with::<false>(data, period, origin, states)
 }
 
-/// SUM of internal arithmetic terms, preserving generated infinities.
-pub(crate) fn sum_internal_pass(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
-    sum_pass_with::<true>(data, period, origin, states)
+/// SUM of internal arithmetic terms, preserving generated infinities, and whether
+/// every window's sum is finite (as [`sum_source_pass_with_finiteness`]).
+pub(crate) fn sum_internal_pass_with_finiteness(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> (Vec<f64>, bool) {
+    sum_pass_with_finiteness::<true>(data, period, origin, states)
 }
 
 fn sum_pass_with<const INTERNAL: bool>(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {

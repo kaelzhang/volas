@@ -5,20 +5,36 @@
 //! members carry a `*_final_state` / `*_resume` pair like Group A.
 
 use crate::missing;
+use crate::range::Total;
 use crate::raw::kernels;
 
 mod resume;
 mod levels;
+mod swing;
 pub use levels::*;
+pub use swing::*;
 pub use resume::*;
-use resume::{br_terms, dkx_mid, swma4_at, vr_volumes};
+use resume::{br_terms, vr_volumes};
 
 /// Rolling `n`-window sum that skips a leading-NaN prefix — so a series with an undefined
 /// first bar (`tr`, prev-close diffs) sums from its first finite value — via `sma * n`.
-fn rolling_sum(x: &[f64], n: usize, origin: usize) -> Vec<f64> {
-    let mut out = kernels::sma_internal(x, n, origin);
-    for x in &mut out { *x *= n as f64; }
-    out
+fn rolling_mean(x: &[f64], n: usize, origin: usize) -> Vec<f64> {
+    kernels::sma_internal(x, n, origin)
+}
+
+/// The ratio `Σa / Σb` of two `n`-bar window sums read as their means `a`, `b` times
+/// `n` (a [`rolling_mean`]'s sum, the one owner of that ratio), the sums fitted into
+/// range (the means times `n·`[`crate::range::fit`]`(n)`): no window sum of finite
+/// terms overflows there, and the ratio does not see the exact scaling.
+#[inline(always)]
+fn sum_ratio(a: f64, b: f64, n: usize) -> f64 {
+    let n = n as f64 * crate::range::fit(n);
+    (a * n) / (b * n)
+}
+
+/// `Σa / Σb` over every row (see [`sum_ratio`]), times `scale`.
+fn sum_ratios(a: &[f64], b: &[f64], n: usize, scale: f64) -> Vec<f64> {
+    (0..a.len()).map(|i| sum_ratio(a[i], b[i], n) * scale).collect()
 }
 
 /// Vortex Indicator (+VI / −VI): `+VM = |high − prev low|`, `−VM = |low − prev high|`;
@@ -38,9 +54,9 @@ pub fn vortex(high: &[f64], low: &[f64], close: &[f64], n: usize, plus: bool, or
             }
         })
         .collect();
-    let sum_vm = rolling_sum(&vm, n, origin);
-    let sum_tr = rolling_sum(&tr, n, origin);
-    (0..len).map(|i| sum_vm[i] / sum_tr[i]).collect()
+    let mean_vm = rolling_mean(&vm, n, origin);
+    let mean_tr = rolling_mean(&tr, n, origin);
+    sum_ratios(&mean_vm, &mean_tr, n, 1.0)
 }
 
 /// BRAR — AR (人气指标) = `Σₙ(H − O) / Σₙ(O − L) × 100`. `H − O` and `O − L` are always ≥ 0.
@@ -49,8 +65,8 @@ pub fn brar_ar(open: &[f64], high: &[f64], low: &[f64], n: usize, origin: usize)
     let len = high.len();
     let ho: Vec<f64> = (0..len).map(|i| missing::term(&[high[i], open[i]], high[i] - open[i])).collect();
     let ol: Vec<f64> = (0..len).map(|i| missing::term(&[open[i], low[i]], open[i] - low[i])).collect();
-    let (s_ho, s_ol) = (rolling_sum(&ho, n, origin), rolling_sum(&ol, n, origin));
-    (0..len).map(|i| s_ho[i] / s_ol[i] * 100.0).collect()
+    let (m_ho, m_ol) = (rolling_mean(&ho, n, origin), rolling_mean(&ol, n, origin));
+    sum_ratios(&m_ho, &m_ol, n, 100.0)
 }
 
 /// BRAR — BR (意愿指标) = `Σₙ max(0, H − Cᵧ) / Σₙ max(0, Cᵧ − L) × 100`, `Cᵧ` = prior close.
@@ -59,8 +75,8 @@ pub fn brar_ar(open: &[f64], high: &[f64], low: &[f64], n: usize, origin: usize)
 pub fn brar_br(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize) -> Vec<f64> {
     let len = high.len();
     let (up, dn): (Vec<f64>, Vec<f64>) = (0..len).map(|i| br_terms(high, low, close, i).into()).unzip();
-    let (s_up, s_dn) = (rolling_sum(&up, n, origin), rolling_sum(&dn, n, origin));
-    (0..len).map(|i| s_up[i] / s_dn[i] * 100.0).collect()
+    let (m_up, m_dn) = (rolling_mean(&up, n, origin), rolling_mean(&dn, n, origin));
+    sum_ratios(&m_up, &m_dn, n, 100.0)
 }
 
 /// VR 成交量比率 = `(UVS + ½·PVS) / (DVS + ½·PVS) × 100` over `n` bars, where UVS / DVS / PVS
@@ -78,12 +94,28 @@ pub fn vr_pass<S: crate::pass::StateSink>(close: &[f64], volume: &[f64], n: usiz
         [uv[i], dv[i], pv[i]] = vr_volumes(close, volume, i);
     }
     let (mut a, mut b, mut c) = (states.child(), states.child(), states.child());
-    let (mut suv, mut sdv, mut spv) = (kernels::sma_internal_pass(&uv, n, origin, &mut a), kernels::sma_internal_pass(&dv, n, origin, &mut b), kernels::sma_internal_pass(&pv, n, origin, &mut c));
-    for values in [&mut suv, &mut sdv, &mut spv] { for x in values { *x *= n as f64; } }
+    let (muv, mdv, mpv) = (kernels::sma_internal_pass(&uv, n, origin, &mut a), kernels::sma_internal_pass(&dv, n, origin, &mut b), kernels::sma_internal_pass(&pv, n, origin, &mut c));
     states.compose(len, &[&a, &b, &c], |_, _| {});
-    (0..len)
-        .map(|i| (suv[i] + 0.5 * spv[i]) / (sdv[i] + 0.5 * spv[i]) * 100.0)
-        .collect()
+    (0..len).map(|i| vr_of([muv[i], mdv[i], mpv[i]], n)).collect()
+}
+
+/// VR's numerator and denominator from the window means, the sums fitted into range
+/// (the means times `n·`[`crate::range::fit`]`(2n)`: a sum and half another): no window
+/// sum of finite volumes overflows there, and the ratio does not see the exact scaling.
+#[inline(always)]
+fn vr_parts([u, d, p]: [f64; 3], n: usize) -> (f64, f64) {
+    let nf = n as f64 * crate::range::fit(n.saturating_mul(2));
+    let (u, d, p) = (u * nf, d * nf, p * nf);
+    (u + 0.5 * p, d + 0.5 * p)
+}
+
+/// VR `(UVS + ½·PVS) / (DVS + ½·PVS) × 100` from the window means of the up / down /
+/// flat volumes (each sum is its mean times `n`), the one owner for the full
+/// computation and the step.
+#[inline]
+pub(super) fn vr_of(means: [f64; 3], n: usize) -> f64 {
+    let (num, den) = vr_parts(means, n);
+    num / den * 100.0
 }
 
 /// Coppock Curve = `WMA_w(ROC_long + ROC_short)`, `ROC_p = (C / C₋ₚ − 1) × 100`.
@@ -110,7 +142,8 @@ pub fn coppock_pass_with<S: crate::pass::StateSink>(close: &[f64], w: usize, roc
 /// 4-bar symmetric weighted MA, weights `[1, 2, 2, 1] / 6` (newest first); NaN until 3 prior
 /// bars exist. The RVI numerator / denominator / signal smoother.
 fn swma4(x: &[f64]) -> Vec<f64> {
-    (0..x.len()).map(|i| swma4_at(|j| x[j], i)).collect()
+    let rows = |i: usize| resume::swma4_rows(|j| x[j], i);
+    crate::range::compose(x.len(), 3, |i| resume::swma4_mean(rows(i)), |i| resume::swma4_wide(rows(i)))
 }
 
 /// Relative Vigor Index = `SMAₙ(swma4(C − O)) / SMAₙ(swma4(H − L))`.
@@ -176,7 +209,8 @@ pub fn dkx(open: &[f64], high: &[f64], low: &[f64], close: &[f64], origin: usize
 
 /// Batch computation with terminal-state publication.
 pub fn dkx_pass<S: crate::pass::StateSink>(open: &[f64], high: &[f64], low: &[f64], close: &[f64], origin: usize, states: &mut S) -> Vec<f64> {
-    let mid: Vec<f64> = (0..close.len()).map(|i| dkx_mid(open, high, low, close, i)).collect();
+    let prices = |i: usize| resume::dkx_prices(open, high, low, close, i);
+    let mid = crate::range::compose(close.len(), 0, |i| resume::dkx_mean(prices(i)), |i| resume::dkx_mid_wide(prices(i)));
     super::wma_pass(&mid, 20, origin, states)
 }
 
@@ -229,8 +263,11 @@ pub fn wvad_pass_with<S: crate::pass::StateSink>(open: &[f64],
     volume: &[f64],
     n: usize,
     origin: usize, complete: bool, states: &mut S) -> Vec<f64> {
-    let w = missing::map_terms(close.len(), 0, complete, |i| [open[i], high[i], low[i], close[i], volume[i]],
-        |_, [o, h, l, c, v]| super::volume::range_flow_complete(c - o, h, l, v));
+    let reads = |i: usize| [open[i], high[i], low[i], close[i], volume[i]];
+    let w = missing::map_terms(close.len(), 0, complete, reads, |_, [o, h, l, c, v]| {
+        let [o, h, l, c] = crate::range::fitted::<2, _>([o, h, l, c]);
+        super::volume::range_flow_complete(c - o, h, l, v)
+    });
     let mut out = kernels::sma_internal_pass(&w, n, origin, states);
     for x in &mut out { *x *= n as f64; }
     out
@@ -240,13 +277,13 @@ pub fn wvad_pass_with<S: crate::pass::StateSink>(open: &[f64],
 /// `+= C − min(prev C, L)`, on a down close `+= C − max(prev C, H)`, otherwise unchanged.
 /// Distinct from TA-Lib's AD. Source: Larry Williams / Tulip Indicators — Williams A/D.
 pub fn wad(high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
-    let mut out = vec![0.0; close.len()];
-    let mut acc = 0.0;
-    for i in 1..close.len() {
-        acc += wad_step(high[i], low[i], close[i], close[i - 1]);
-        out[i] = acc;
-    }
-    out
+    wad_totals(high, low, close).0
+}
+
+/// WAD's batch pass and its total as of the last row ([`crate::range::totals`]).
+fn wad_totals(high: &[f64], low: &[f64], close: &[f64]) -> (Vec<f64>, Total) {
+    let step = |i: usize| wad_step(high[i], low[i], close[i], close[i - 1]);
+    crate::range::totals(close.len(), 0.0, step, |acc, i| acc.add(step(i)))
 }
 
 /// One WAD increment vs the prior close.
@@ -266,11 +303,7 @@ pub fn wad_final_state(high: &[f64], low: &[f64], close: &[f64]) -> Option<Vec<f
     if n == 0 {
         return None;
     }
-    let mut acc = 0.0;
-    for i in 1..n {
-        acc += wad_step(high[i], low[i], close[i], close[i - 1]);
-    }
-    Some(vec![acc, close[n - 1]])
+    Some(wad_totals(high, low, close).1.state_with(&[close[n - 1]]))
 }
 
 /// Resume [`wad`] from `[wad_{from-1}, close_{from-1}]` over `[from, n)`, bit-identical to a
@@ -281,97 +314,18 @@ pub fn wad_resume(
     low: &[f64],
     close: &[f64],
     from: usize,
-    state: &[f64; 2],
-    out: &mut Vec<f64>,
-) -> Vec<f64> {
-    let mut acc = state[0];
-    let mut prev = state[1];
-    out.reserve(close.len().saturating_sub(from));
-    for i in from..close.len() {
-        acc += wad_step(high[i], low[i], close[i], prev);
-        out.push(acc);
-        prev = close[i];
-    }
-    vec![acc, prev]
-}
-
-/// One Wilder Swing Index increment. `op` / `cp` are the prior bar's open / close; `t` is the
-/// limit-move scaling. `SI = 50·(N/R)·(K/T)` with Wilder's R selected by the largest of
-/// `|H−Cp|`, `|L−Cp|`, `|H−L|`; `SI = 0` where `R = 0`.
-fn asi_si(o: f64, h: f64, l: f64, c: f64, op: f64, cp: f64, t: f64) -> f64 {
-    let n = (c - cp) + 0.5 * (c - o) + 0.25 * (cp - op);
-    let (tr1, tr2, tr3) = ((h - cp).abs(), (l - cp).abs(), (h - l).abs());
-    let move_term = 0.25 * (cp - op).abs();
-    let r = if tr1 >= tr2 && tr1 >= tr3 {
-        tr1 - 0.5 * tr2 + move_term
-    } else if tr2 >= tr1 && tr2 >= tr3 {
-        tr2 - 0.5 * tr1 + move_term
-    } else {
-        tr3 + move_term
-    };
-    let k = tr1.max(tr2);
-    // A bar with no range and no gap from the bar before has `R = 0` (and `N = 0`):
-    // no swing — never `0 / 0`, which would stay in the cumulative sum for good.
-    if r == 0.0 {
-        return 0.0;
-    }
-    50.0 * (n / r) * (k / t)
-}
-
-/// ASI Accumulative Swing Index (Wilder, 振动升降指标), cumulative: `ASI = Σ SI`, with the
-/// Swing Index per [`asi_si`]. `t` is Wilder's limit-move parameter. Source: J. Welles Wilder,
-/// *New Concepts in Technical Trading Systems*.
-pub fn asi(open: &[f64], high: &[f64], low: &[f64], close: &[f64], t: f64) -> Vec<f64> {
-    let mut out = vec![0.0; close.len()];
-    let mut acc = 0.0;
-    for i in 1..close.len() {
-        acc += asi_si(open[i], high[i], low[i], close[i], open[i - 1], close[i - 1], t);
-        out[i] = acc;
-    }
-    out
-}
-
-/// `[asi, prev_close, prev_open]` after a full [`asi`] — `None` for an empty series.
-pub fn asi_final_state(
-    open: &[f64],
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    t: f64,
-) -> Option<Vec<f64>> {
-    let n = close.len();
-    if n == 0 {
-        return None;
-    }
-    let mut acc = 0.0;
-    for i in 1..n {
-        acc += asi_si(open[i], high[i], low[i], close[i], open[i - 1], close[i - 1], t);
-    }
-    Some(vec![acc, close[n - 1], open[n - 1]])
-}
-
-/// Resume [`asi`] from `[asi_{from-1}, close_{from-1}, open_{from-1}]` over `[from, n)`.
-/// Appends rows `[from, n)` to `out` and returns the carried state.
-#[allow(clippy::too_many_arguments)] // one parameter per input, state and output sink
-pub fn asi_resume(
-    open: &[f64],
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    t: f64,
-    from: usize,
     state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Vec<f64> {
-    let (mut acc, mut pc, mut po) = (state[0], state[1], state[2]);
+    let mut acc = Total::from_state(state);
+    let mut prev = state[2];
     out.reserve(close.len().saturating_sub(from));
     for i in from..close.len() {
-        acc += asi_si(open[i], high[i], low[i], close[i], po, pc, t);
-        out.push(acc);
-        pc = close[i];
-        po = open[i];
+        acc.add(wad_step(high[i], low[i], close[i], prev));
+        out.push(acc.value());
+        prev = close[i];
     }
-    vec![acc, pc, po]
+    acc.state_with(&[prev])
 }
 
 /// Which MIKE support / resistance line to emit.
@@ -397,10 +351,10 @@ pub fn mike_with(high: &[f64], low: &[f64], close: &[f64], n: usize, line: MikeL
     match line {
         MikeLine::WeakR => mike_level(high, low, close, &hh, &ll, complete, |t, h, l| mike_value(t, h, l, MikeLine::WeakR)),
         MikeLine::MidR => mike_level(high, low, close, &hh, &ll, complete, |t, h, l| mike_value(t, h, l, MikeLine::MidR)),
-        MikeLine::StrongR => (0..high.len()).map(|i| mike_value(0.0, hh[i], ll[i], MikeLine::StrongR)).collect(),
+        MikeLine::StrongR => (0..high.len()).map(|i| mike_strong(hh[i], ll[i], MikeLine::StrongR)).collect(),
         MikeLine::WeakS => mike_level(high, low, close, &hh, &ll, complete, |t, h, l| mike_value(t, h, l, MikeLine::WeakS)),
         MikeLine::MidS => mike_level(high, low, close, &hh, &ll, complete, |t, h, l| mike_value(t, h, l, MikeLine::MidS)),
-        MikeLine::StrongS => (0..high.len()).map(|i| mike_value(0.0, hh[i], ll[i], MikeLine::StrongS)).collect(),
+        MikeLine::StrongS => (0..high.len()).map(|i| mike_strong(hh[i], ll[i], MikeLine::StrongS)).collect(),
     }
 }
 
@@ -412,10 +366,20 @@ fn mike_level(high: &[f64], low: &[f64], close: &[f64], hh: &[f64], ll: &[f64], 
     else { mike_rows::<false, _>(high, low, close, hh, ll, value) }
 }
 
+// Every weak and middle line's coefficients sum to at most 3 (its typical price's
+// three): formed fitted into range, finite prices give a finite line
+// ([`crate::range::fitted_value`]).
 #[inline(never)]
 fn mike_rows<const COMPLETE: bool, F: Fn(f64, f64, f64) -> f64>(high: &[f64], low: &[f64], close: &[f64], hh: &[f64], ll: &[f64], value: F) -> Vec<f64> {
     missing::map_terms(high.len(), 0, COMPLETE, |i| [high[i], low[i], close[i]],
-        |i, [h, l, c]| value((h + l + c) / 3.0, hh[i], ll[i]))
+        |i, [h, l, c]| crate::range::fitted_value::<4, 5>([h, l, c, hh[i], ll[i]], |[h, l, c, hi, lo]| value((h + l + c) / 3.0, hi, lo)))
+}
+
+/// A strong MIKE line, `2·HH − LL` or `2·LL − HH`, of the window's extremes fitted into
+/// range ([`crate::range::fitted_value`]): finite extremes give a finite line.
+#[inline(always)]
+fn mike_strong(hi: f64, lo: f64, line: MikeLine) -> f64 {
+    crate::range::fitted_value::<3, 2>([hi, lo], |[hi, lo]| mike_value(0.0, hi, lo, line))
 }
 
 #[inline(always)]
@@ -810,12 +774,12 @@ pub fn wad_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if row == 0 || state.len() != 2 || next.len() != 2 || row >= close.len() {
+    if row == 0 || state.len() != Total::WORDS + 1 || next.len() != state.len() || row >= close.len() {
         return None;
     }
-    let acc = state[0] + wad_step(high[row], low[row], close[row], state[1]);
-    next.copy_from_slice(&[acc, close[row]]);
-    Some(acc)
+    let acc = Total::from_state(state).plus(wad_step(high[row], low[row], close[row], state[2]));
+    acc.write_state(&[close[row]], next);
+    Some(acc.value())
 }
 
 /// Scalar single-row twin of [`keltner_band_resume`]: the Keltner band at `row` =
