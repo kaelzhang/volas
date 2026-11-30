@@ -77,11 +77,7 @@ impl PySeries {
     // an int64 past 2^53 raises through `to_f64_domain`.
     pub(crate) fn mean_f64(&self) -> PyResult<f64> {
         let v = non_nan(self.inner.data(), "mean")?;
-        Ok(if v.is_empty() {
-            f64::NAN
-        } else {
-            v.iter().sum::<f64>() / v.len() as f64
-        })
+        Ok(stats::mean(&v))
     }
     /// The variance over `n - ddof` (`ddof = 1`: the sample variance).
     pub(crate) fn var_ddof_f64(&self, ddof: usize) -> PyResult<f64> {

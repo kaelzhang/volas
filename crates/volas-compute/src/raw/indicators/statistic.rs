@@ -642,13 +642,14 @@ fn beta_nonfinite(x: &[f64], y: &[f64], period: usize, origin: usize, states: &m
     out.finish()
 }
 
-/// The one-bar return of `arr` at bar `i` (`>= 1`); 0 after a (near-)zero price. A
+/// The one-bar return of `arr` at bar `i` (`>= 1`); 0 after a zero price (tested exactly:
+/// TA-Lib's `|price| < 1e-14` would zero every return of prices below it). A
 /// missing price on either side is a missing return: the zero-price branch reads the
 /// current price too (the division carries a missing value by itself).
 #[inline(always)]
 fn beta_return(arr: &[f64], i: usize) -> f64 {
     let prev = arr[i - 1];
-    if prev.abs() < 1e-14 { crate::missing::term(&[arr[i]], 0.0) } else { (arr[i] - prev) / prev }
+    if prev == 0.0 { crate::missing::term(&[arr[i]], 0.0) } else { (arr[i] - prev) / prev }
 }
 
 /// The returns `(rx, ry)` of return `j` (bar `j + 1`).
@@ -692,7 +693,7 @@ fn beta_moments(s: &[Csum; 4], (kx, ky): (f64, f64), p: f64) -> (f64, f64) {
 /// scaled back ([`crate::range`]).
 ///
 /// A return of finite prices is 0 or at least `2⁻⁵³` in magnitude (the price change is
-/// at least an ulp of the prior price, or the prior price is under `1e-14` and the
+/// at least an ulp of the prior price, or the prior price is zero and the
 /// return 0), so two distinct returns differ by more than `2⁻¹⁰⁶`: a finite `Cxx` below
 /// the trusted range is the zero of constant `x` returns.
 #[cold]
@@ -817,11 +818,11 @@ pub fn linreg_step(
             (f64::NAN, f64::NAN)
         };
         match line {
-            LinregLine::Value => b + m * period.saturating_sub(1) as f64,
+            LinregLine::Value => linreg_point(m, b, period.saturating_sub(1) as f64),
             LinregLine::Slope => m,
             LinregLine::Intercept => b,
             LinregLine::Angle => m.atan() * (180.0 / std::f64::consts::PI),
-            LinregLine::Forecast => b + m * period as f64,
+            LinregLine::Forecast => linreg_point(m, b, period as f64),
         }
     };
     sum_d.write_state(&mut next[..2]);
@@ -933,13 +934,28 @@ pub fn beta_step(
     Some(out)
 }
 
+/// The fitted line `b + m·x` at age `x` (LINEARREG at `period − 1`, TSF at `period`), the
+/// one owner for the batch pass and the step: a fit of finite `m`, `b` whose point
+/// overflows on the way although it is a number is formed scaled into range.
+#[inline(always)]
+fn linreg_point(m: f64, b: f64, x: f64) -> f64 {
+    let value = b + m * x;
+    if value.is_finite() { value } else { linreg_point_wide(m, b, x) }
+}
+
+#[cold]
+#[inline(never)]
+fn linreg_point_wide(m: f64, b: f64, x: f64) -> f64 {
+    crate::range::widened([m, b], 1, |[m, b]| b + m * x)
+}
+
 /// Linear-regression batch pass with the same fit and terminal-state publication.
 pub fn linreg_pass(data: &[f64], period: usize, line: LinregLine, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
     match line {
-        LinregLine::Value => linreg_fit_pass(data, period, origin, states, |m, b| b + m * period.saturating_sub(1) as f64),
+        LinregLine::Value => linreg_fit_pass(data, period, origin, states, |m, b| linreg_point(m, b, period.saturating_sub(1) as f64)),
         LinregLine::Slope => linreg_fit_pass(data, period, origin, states, |m, _| m),
         LinregLine::Intercept => linreg_fit_pass(data, period, origin, states, |_, b| b),
         LinregLine::Angle => linreg_fit_pass(data, period, origin, states, |m, _| m.atan() * (180.0 / std::f64::consts::PI)),
-        LinregLine::Forecast => linreg_fit_pass(data, period, origin, states, |m, b| b + m * period as f64),
+        LinregLine::Forecast => linreg_fit_pass(data, period, origin, states, |m, b| linreg_point(m, b, period as f64)),
     }
 }

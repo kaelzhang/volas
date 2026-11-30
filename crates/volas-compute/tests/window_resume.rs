@@ -392,7 +392,8 @@ fn a_malformed_state_or_argument_declines() {
     assert!(ind::trima_step(c, 6, N, &[0.0; 7], &mut big[..7]).is_none());
     assert!(ind::trima_state(c, 0, 0).is_none());
     let trima = MaStage::new(6, 5).unwrap();
-    assert_eq!(trima.reach(), 3);
+    // its step reads back to the row its lagging inner slide drops: a + b − 1 = 3 + 4 − 1
+    assert_eq!(trima.reach(), 6);
     assert!(trima.step_chained(1, 0.0, &short, &mut n1).is_none());
     assert!(ind::vwma_step(c, v, 0, 1, &[0.0; 3], &mut big[..3]).is_none());
     assert!(ind::hma_state(c, 1, 0).is_none());

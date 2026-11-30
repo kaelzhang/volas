@@ -270,8 +270,10 @@ fn scalar_resume_one_guards_and_inline_branches() {
     assert!(ind::trix_resume_one(&c, 15, 1, &[1.0, 1.0], &mut n[..2]).is_none());
     // --- inline twin branches not hit by trending real data ---
     // obv flat direction: real[row] == carried prev -> obv unchanged.
-    let (obv, _) = one(&[100.0, 10.0], |n| {
-        ind::obv_resume_one(&[10.0, 10.0], &[1.0, 5.0], 1, &[100.0, 10.0], n)
+    // (the carried state is OBV's own: its total of 100 after a first bar at 10)
+    let carried = ind::obv_final_state(&[10.0], &[100.0]).unwrap();
+    let (obv, _) = one(&carried, |n| {
+        ind::obv_resume_one(&[10.0, 10.0], &[1.0, 5.0], 1, &carried, n)
     });
     assert_eq!(obv, Some(100.0));
     // adxr period == 1: trailing window length 1 -> oldest adx is the current row's.

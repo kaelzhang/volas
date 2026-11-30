@@ -752,7 +752,11 @@ pub fn ewm_mean(
                                 // pandas 3 uses the complement of the decayed weight
                                 // for its com=1 recursive mean, including across gaps.
                                 let wt = if !adjust && alpha == 0.5 { 1.0 - old_wt } else { new_wt };
-                                avg = (old_wt * avg + wt * x) / (old_wt + wt);
+                                let weighted = |[avg, x]: [f64; 2]| (old_wt * avg + wt * x) / (old_wt + wt);
+                                let next = weighted([avg, x]);
+                                // finite values whose weighted sum overflows: weighted
+                                // scaled into range (a mean never exceeds its values)
+                                avg = if next.is_finite() { next } else { crate::range::widened([avg, x], 1, weighted) };
                             }
                             if adjust {
                                 old_wt += new_wt;

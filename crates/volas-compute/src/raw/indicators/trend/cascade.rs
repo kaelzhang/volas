@@ -2,7 +2,7 @@
 //! [`kernels::cascade_warmup`] and the cascade lattice resume.
 
 use crate::accum::Csum;
-use crate::guard::{ring_push, Slide};
+use crate::guard::Slide;
 use crate::raw::kernels;
 use crate::raw::smoothing::{self, ema_k, Weighted};
 
@@ -15,18 +15,30 @@ pub fn dema(data: &[f64], period: usize) -> Vec<f64> {
 
 /// Batch kernel publishing its terminal recurrence states.
 pub fn dema_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f64> {
+    let out = dema_pass_with::<false, S>(data, period, states);
+    // an overflow stays in the cascade for good: the last value tells it
+    if out.last().is_none_or(|v| v.is_finite()) {
+        return out;
+    }
+    states.restart();
+    dema_pass_with::<true, S>(data, period, states)
+}
+
+/// [`dema_pass`] with plain or tested EMA steps ([`smoothing::ema_plain`]).
+#[inline(always)]
+fn dema_pass_with<const TESTED: bool, S: crate::pass::StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f64> {
     let n = data.len();
     let mut out = if S::CAPTURE { Vec::with_capacity(n) } else { vec![f64::NAN; n] };
     let k = ema_k(period);
-    let step = |prev: f64, x: f64| smoothing::ema(prev, x, k);
+    let step = |prev: f64, x: f64| if TESTED { smoothing::ema(prev, x, k) } else { smoothing::ema_plain(prev, x, k) };
     let Some((lookback, e)) = kernels::cascade_warmup::<2>(data, period, step) else {
         return if S::CAPTURE { vec![f64::NAN; n] } else { out };
     };
-    if S::CAPTURE { out.resize(lookback, f64::NAN); out.push(2.0 * e[0] - e[1]); }
-    else { out[lookback] = 2.0 * e[0] - e[1]; }
+    if S::CAPTURE { out.resize(lookback, f64::NAN); out.push(dema_of(e[0], e[1])); }
+    else { out[lookback] = dema_of(e[0], e[1]); }
     let (mut e0, mut e1) = (e[0], e[1]);
     states.record(lookback, n, |out| out.extend_from_slice(&e));
-    macro_rules! cascade_value { ($input:expr) => {{ e0 = step(e0, $input); e1 = step(e1, e0); 2.0 * e0 - e1 }}; }
+    macro_rules! cascade_value { ($input:expr) => {{ e0 = step(e0, $input); e1 = step(e1, e0); dema_of(e0, e1) }}; }
     if !S::CAPTURE {
         for i in (lookback + 1)..n {
             out[i] = cascade_value!(data[i]);
@@ -45,6 +57,35 @@ pub fn dema_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, states:
     out
 }
 
+/// DEMA's combine `2·e1 − e2` of its two stages, the one owner of it for the full
+/// computation and the resumes; a combine of finite stages that overflows although the
+/// result is a number is formed from the stages scaled into range
+/// ([`crate::range::widened`]).
+#[inline(always)]
+fn dema_of(e1: f64, e2: f64) -> f64 {
+    let value = 2.0 * e1 - e2;
+    if value.is_finite() { value } else { dema_wide(e1, e2) }
+}
+
+#[cold]
+#[inline(never)]
+fn dema_wide(e1: f64, e2: f64) -> f64 {
+    crate::range::widened([e1, e2], 1, |[e1, e2]| 2.0 * e1 - e2)
+}
+
+/// TEMA's combine `3·e1 − 3·e2 + e3` of its three stages (see [`dema_of`]).
+#[inline(always)]
+fn tema_of(e1: f64, e2: f64, e3: f64) -> f64 {
+    let value = 3.0 * e1 - 3.0 * e2 + e3;
+    if value.is_finite() { value } else { tema_wide(e1, e2, e3) }
+}
+
+#[cold]
+#[inline(never)]
+fn tema_wide(e1: f64, e2: f64, e3: f64) -> f64 {
+    crate::range::widened([e1, e2, e3], 1, |[e1, e2, e3]| 3.0 * e1 - 3.0 * e2 + e3)
+}
+
 /// Triple EMA: `3*EMA - 3*EMA(EMA) + EMA(EMA(EMA))` (TA-Lib TEMA). Lookback
 /// `3*(period-1)`. Single-pass lattice over the three cascaded EMAs; bit-identical to
 /// TA-Lib's `e3 + ((3·e1) − (3·e2))` (the sum commutes).
@@ -54,18 +95,30 @@ pub fn tema(data: &[f64], period: usize) -> Vec<f64> {
 
 /// Batch kernel publishing its terminal recurrence states.
 pub fn tema_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f64> {
+    let out = tema_pass_with::<false, S>(data, period, states);
+    // an overflow stays in the cascade for good: the last value tells it
+    if out.last().is_none_or(|v| v.is_finite()) {
+        return out;
+    }
+    states.restart();
+    tema_pass_with::<true, S>(data, period, states)
+}
+
+/// [`tema_pass`] with plain or tested EMA steps ([`smoothing::ema_plain`]).
+#[inline(always)]
+fn tema_pass_with<const TESTED: bool, S: crate::pass::StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f64> {
     let n = data.len();
     let mut out = if S::CAPTURE { Vec::with_capacity(n) } else { vec![f64::NAN; n] };
     let k = ema_k(period);
-    let step = |prev: f64, x: f64| smoothing::ema(prev, x, k);
+    let step = |prev: f64, x: f64| if TESTED { smoothing::ema(prev, x, k) } else { smoothing::ema_plain(prev, x, k) };
     let Some((lookback, e)) = kernels::cascade_warmup::<3>(data, period, step) else {
         return if S::CAPTURE { vec![f64::NAN; n] } else { out };
     };
-    if S::CAPTURE { out.resize(lookback, f64::NAN); out.push(3.0 * e[0] - 3.0 * e[1] + e[2]); }
-    else { out[lookback] = 3.0 * e[0] - 3.0 * e[1] + e[2]; }
+    if S::CAPTURE { out.resize(lookback, f64::NAN); out.push(tema_of(e[0], e[1], e[2])); }
+    else { out[lookback] = tema_of(e[0], e[1], e[2]); }
     let (mut e0, mut e1, mut e2) = (e[0], e[1], e[2]);
     states.record(lookback, n, |out| out.extend_from_slice(&e));
-    macro_rules! cascade_value { ($input:expr) => {{ e0 = step(e0, $input); e1 = step(e1, e0); e2 = step(e2, e1); 3.0 * e0 - 3.0 * e1 + e2 }}; }
+    macro_rules! cascade_value { ($input:expr) => {{ e0 = step(e0, $input); e1 = step(e1, e0); e2 = step(e2, e1); tema_of(e0, e1, e2) }}; }
     if !S::CAPTURE {
         for i in (lookback + 1)..n {
             out[i] = cascade_value!(data[i]);
@@ -123,7 +176,31 @@ pub fn trima_pass[S: crate::pass::StateSink](data: &[f64], period: usize, origin
     let mut ring = vec![0.0; b];
     let mut slot = 0usize;
     let mut inner_cnt = 0usize;
+    // A pass publishing its states also follows the third slide of the step's state
+    // ([`trima_row`]): the inner slide over the series delayed by `b − 1` rows, with the
+    // careful slide's arithmetic (add, drop, re-sum a full inexact window; a row before
+    // the series counted as missing).
+    let mut ahead = Csum::default();
+    let mut ahead_bad = 0usize;
+    let delayed = |j: usize| if j + 1 >= b { data[j + 1 - b] } else { f64::NAN };
     for i in 0..n {
+        if S::CAPTURE {
+            for (j, enter) in [(i, true), (i.wrapping_sub(a), false)] {
+                if !enter && i < a {
+                    continue;
+                }
+                let x = delayed(j);
+                match (crate::missing::is_missing(x), enter) {
+                    (false, true) => ahead.add(x),
+                    (false, false) => ahead.sub(x),
+                    (true, true) => ahead_bad += 1,
+                    (true, false) => ahead_bad -= 1,
+                }
+            }
+            if i + 1 >= a && !ahead.is_exact() {
+                ahead = Csum::of((i + 1 - a..=i).map(delayed).filter(|x| !crate::missing::is_missing(*x)));
+            }
+        }
         sum1.add(data[i]);
         if i >= a {
             sum1.sub(data[i - a]);
@@ -161,20 +238,13 @@ pub fn trima_pass[S: crate::pass::StateSink](data: &[f64], period: usize, origin
         states.record(i, n, |out| {
             Slide::append_components(out, [sum1], 0, origin + i + 1);
             Slide::append_components(out, [sum2], b.min(i + 1).saturating_sub(inner_cnt), origin + i + 1);
-            // The inner means of the last `b` rows, oldest first, as the step keeps
-            // them: zero before the first row, missing for a row before the first inner
-            // mean (the rows the outer window counts as bad), else the mean — the
-            // `m`-th one sits at `ring[m % b]`.
-            out.extend((i + 1..=i + b).map(|at| match at.checked_sub(b) {
-                None => 0.0,
-                Some(row) if row + 1 < a => f64::NAN,
-                Some(row) => ring[(row + 1 - a) % b],
-            }));
+            Slide::append_components(out, [ahead], ahead_bad, origin + i + 1);
         });
     }
     if clean && sum1.value().is_finite() && sum2.value().is_finite() {
         return out;
     }
+    states.restart();
     // A non-finite row entered: fall back to the reference composition this fused pass
     // is bit-identical to. Both SMAs are window-local (see `crate::guard`), so a bad
     // row reaches only the windows holding it.
@@ -186,11 +256,28 @@ fn trima_composed<S: crate::pass::StateSink>(data: &[f64], period: usize, origin
     let (a, b) = trima_windows(period);
     let (mut inner_state, mut outer_state) = (states.child(), states.child());
     let inner = kernels::sma_pass(data, a, origin, &mut inner_state);
-    let out = kernels::sma_internal_pass(&inner, b, origin, &mut outer_state);
-    states.compose(data.len(), &[&inner_state, &outer_state], |end, state| {
-        state.extend_from_slice(&inner[end.saturating_sub(b)..end]);
-    });
+    if !S::CAPTURE {
+        return kernels::sma_internal_pass(&inner, b, origin, &mut outer_state);
+    }
+    // the outer SMA's inner means warm up with NaN: slid from the first row, so a state
+    // inside that warm-up is published too
+    let out = kernels::sma_internal_slid_pass(&inner, b, origin, &mut outer_state);
+    {
+        // the inner slide `b − 1` rows behind: the inner SMA of the series delayed so
+        let mut lag_state = states.child();
+        let delayed: Vec<f64> = (0..data.len()).map(|j| trima_delayed(j, b - 1, |k| data[k])).collect();
+        let _ = kernels::sma_slid_pass(&delayed, a, origin, &mut lag_state);
+        states.compose(data.len(), &[&inner_state, &outer_state, &lag_state], |_, _| {});
+    }
     out
+}
+
+/// Row `j` of the series `term` delayed by `b` rows — `term(j − b)`, missing before
+/// row `b` — the input of TRIMA's lagging inner slide (see [`trima_row`]), delayed by
+/// one row less than the outer window.
+#[inline(always)]
+fn trima_delayed(j: usize, b: usize, term: impl Fn(usize) -> f64) -> f64 {
+    if j >= b { term(j - b) } else { f64::NAN }
 }
 
 /// T3's arithmetic (TA-Lib `ta_T3.c`): the weighted EMA form `(k·x) + ((1 − k)·e)` of
@@ -218,7 +305,17 @@ impl T3 {
     #[inline(always)]
     fn combine(&self, e: &[f64; 6]) -> f64 {
         let [c1, c2, c3, c4] = self.c;
-        c1 * e[5] + c2 * e[4] + c3 * e[3] + c4 * e[2]
+        let value = c1 * e[5] + c2 * e[4] + c3 * e[3] + c4 * e[2];
+        // a combine of finite stages past the range is formed from them scaled into it
+        // (the stages by value: the hot loop keeps them in registers)
+        if value.is_finite() { value } else { self.wide([e[2], e[3], e[4], e[5]]) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wide(&self, stages: [f64; 4]) -> f64 {
+        let [c1, c2, c3, c4] = self.c;
+        crate::range::widened(stages, 1, |[e3, e4, e5, e6]| c1 * e6 + c2 * e5 + c3 * e4 + c4 * e3)
     }
 
     /// Advance the six stages by `x` and combine them.
@@ -227,6 +324,16 @@ impl T3 {
         let stage = self.stage;
         kernels::cascade_step(e, x, move |prev: f64, x: f64| stage.step(prev, x));
         self.combine(e)
+    }
+
+    /// [`Self::advance`] with the stages' plain steps ([`Weighted::plain`]) and the plain
+    /// combine: a pass of them follows its values to tell an overflow.
+    #[inline(always)]
+    fn advance_plain(&self, e: &mut [f64; 6], x: f64) -> f64 {
+        let stage = self.stage;
+        kernels::cascade_step(e, x, move |prev: f64, x: f64| stage.plain(prev, x));
+        let [c1, c2, c3, c4] = self.c;
+        c1 * e[5] + c2 * e[4] + c3 * e[3] + c4 * e[2]
     }
 }
 
@@ -243,7 +350,22 @@ pub fn t3(data: &[f64], period: usize, vfactor: f64) -> Vec<f64> {
 }
 
 /// Batch kernel publishing its terminal recurrence states.
-pub fn t3_pass(data: &[f64], period: usize, vfactor: f64, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+pub fn t3_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, vfactor: f64, states: &mut S) -> Vec<f64> {
+    let (out, finite) = t3_pass_with::<false, S>(data, period, vfactor, states);
+    // an overflow of a stage stays in the cascade for good, one of the combine shows in
+    // its value: a pass whose values were all finite holds neither
+    if finite {
+        return out;
+    }
+    states.restart();
+    t3_pass_with::<true, S>(data, period, vfactor, states).0
+}
+
+/// [`t3_pass`] with plain or tested stage steps and combines ([`Weighted::plain`]), and
+/// whether every value it wrote is finite (followed beside the recurrence, off its
+/// dependency chain).
+#[inline(always)]
+fn t3_pass_with<const TESTED: bool, S: crate::pass::StateSink>(data: &[f64], period: usize, vfactor: f64, states: &mut S) -> (Vec<f64>, bool) {
     let n = data.len();
     let mut out = vec![f64::NAN; n];
     let t3 = T3::new(period, vfactor);
@@ -254,15 +376,18 @@ pub fn t3_pass(data: &[f64], period: usize, vfactor: f64, states: &mut impl crat
     // advances the six-deep chain per bar (TA-Lib's lattice) and emits the combine in
     // place.
     let Some((lookback, mut e)) = kernels::cascade_warmup::<6>(data, period, |p, x| stage.step(p, x)) else {
-        return out;
+        return (out, true);
     };
     out[lookback] = t3.combine(&e);
     states.record(lookback, n, |out| out.extend_from_slice(&e));
+    let mut maximum = out[lookback].abs().to_bits();
     for i in (lookback + 1)..n {
-        out[i] = t3.advance(&mut e, data[i]);
+        let value = if TESTED { t3.advance(&mut e, data[i]) } else { t3.advance_plain(&mut e, data[i]) };
+        maximum = maximum.max(value.abs().to_bits());
+        out[i] = value;
         states.record(i, n, |out| out.extend_from_slice(&e));
     }
-    out
+    (out, maximum < f64::INFINITY.to_bits())
 }
 
 /// Final DEMA state `[e0, e1]` (the two cascaded EMAs as of the last row), or `None` if
@@ -287,7 +412,7 @@ pub fn dema_resume(
     out.reserve(n.saturating_sub(from));
     for &x in &data[from..n] {
         kernels::ema_cascade_step(&mut e, x, period);
-        out.push(2.0 * e[0] - e[1]);
+        out.push(dema_of(e[0], e[1]));
     }
     e.to_vec()
 }
@@ -313,7 +438,7 @@ pub fn tema_resume(
     out.reserve(n.saturating_sub(from));
     for &x in &data[from..n] {
         kernels::ema_cascade_step(&mut e, x, period);
-        out.push(3.0 * e[0] - 3.0 * e[1] + e[2]);
+        out.push(tema_of(e[0], e[1], e[2]));
     }
     e.to_vec()
 }
@@ -362,7 +487,7 @@ pub fn dema_resume_one(
     let x = *data.get(row)?;
     *e = st;
     kernels::ema_cascade_step(e, x, period);
-    Some(2.0 * e[0] - e[1])
+    Some(dema_of(e[0], e[1]))
 }
 
 /// Scalar single-row twin of [`tema_resume`]: the value at `row` from `state = [e0, e1, e2]`,
@@ -382,7 +507,7 @@ pub fn tema_resume_one(
     let x = *data.get(row)?;
     *e = st;
     kernels::ema_cascade_step(e, x, period);
-    Some(3.0 * e[0] - 3.0 * e[1] + e[2])
+    Some(tema_of(e[0], e[1], e[2]))
 }
 
 /// Scalar single-row twin of [`t3_resume`]: the value at `row` from `state = [e0..e5]`,
@@ -417,26 +542,37 @@ fn trima_windows(period: usize) -> (usize, usize) {
     }
 }
 
-/// How many input rows before the current one a [`trima`] step reads (the inner SMA's).
+/// How many input rows before the current one a [`trima`] step reads: the row leaving
+/// its lagging inner slide, `a + b − 1 = period` rows back — the row an SMA over the
+/// whole period drops (see [`trima_row`]).
 pub(crate) fn trima_reach(period: usize) -> usize {
-    trima_windows(period).0
+    let (a, b) = trima_windows(period);
+    a + b - 1
 }
 
-/// The length of [`trima`]'s resumable state: the inner and outer SMAs' slides, then the
-/// last `b` inner means the outer one reads.
-pub(crate) fn trima_state_len(period: usize) -> usize {
-    2 * kernels::SMA_STATE + trima_windows(period).1
+/// The length of [`trima`]'s resumable state: three slides — the inner SMA's, the outer
+/// SMA's over the inner means, and the inner SMA's `b` rows behind — whatever the period.
+pub(crate) fn trima_state_len(_period: usize) -> usize {
+    3 * kernels::SMA_STATE
 }
 
 /// [`trima`]'s state before its first row, at absolute position `origin`.
-pub(crate) fn trima_initial(period: usize, origin: usize) -> Vec<f64> {
-    let mut v = Slide::<1>::initial(origin).repeat(2);
-    v.resize(trima_state_len(period), 0.0);
-    v
+pub(crate) fn trima_initial(_period: usize, origin: usize) -> Vec<f64> {
+    Slide::<1>::initial(origin).repeat(3)
 }
 
 /// One row of [`trima`] over the series `term` at `row` — `sma(sma(term, a), b)`, which
 /// the fused pass is bit-identical to — from `state` into `next`.
+///
+/// The outer SMA adds the inner mean of `row` and drops that of `row − b`. Both come
+/// from slides of the series: the inner one, and the same slide over the series delayed
+/// by `b − 1` rows ([`trima_delayed`]), which as of the row before holds the window of
+/// `row − b`. An inner mean is a function of its window's rows alone (an exact sum,
+/// [`crate::accum`]), so that slide gives the very value the inner slide gave `b` rows
+/// before: three slides carry the state, whatever the period, a row costs `O(1)`, and
+/// no row older than the one an SMA over the whole period drops is read. Only
+/// re-summing an outer window (its exact sum went inexact) reads the window's other
+/// inner means, each from its rows.
 pub(crate) fn trima_row(
     period: usize,
     row: usize,
@@ -444,21 +580,55 @@ pub(crate) fn trima_row(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
+    use crate::guard::{Order, Window};
     const S: usize = kernels::SMA_STATE;
     let (a, b) = trima_windows(period);
-    if period == 0 || state.len() != 2 * S + b || next.len() != state.len() {
+    if period == 0 || state.len() != 3 * S || next.len() != state.len() {
         return None;
     }
     let (s_in, rest) = state.split_at(S);
-    let (s_out, ring) = rest.split_at(S);
+    let (s_out, s_lag) = rest.split_at(S);
     let (n_in, nrest) = next.split_at_mut(S);
-    let (n_out, n_ring) = nrest.split_at_mut(S);
+    let (n_out, n_lag) = nrest.split_at_mut(S);
     let inner = kernels::sma_step(a, row, term, s_in, n_in)?;
-    // the inner mean at row j: `ring` holds rows `row-b .. row-1`, oldest first
-    let means = |j: usize| if j == row { inner } else { ring[b - (row - j)] };
-    let value = kernels::sma_internal_step(b, row, means, s_out, n_out)?;
-    ring_push(ring, inner, n_ring);
+    // the window of `row − b` as of the row before; then one row on
+    let ahead = Slide::<1>::from_state(s_lag)?;
+    let leaving = if row >= b { trima_window_mean(ahead, a, row - b, term) } else { f64::NAN };
+    kernels::sma_step(a, row, |j| trima_delayed(j, b - 1, term), s_lag, n_lag)?;
+    let means = |j: usize| if j == row { inner } else if j + b == row { leaving } else { trima_inner_mean(a, j, term) };
+    let finite = |j: usize| !crate::missing::is_missing(means(j));
+    let mut slide = Slide::<1>::from_state(s_out)?.counting(Order::AddDrop, b, row, finite)?;
+    let value = match slide.row(Order::AddDrop, b, row, |j| { let x = means(j); ([x], !crate::missing::is_missing(x)) }) {
+        Window::Partial => f64::NAN,
+        Window::Sums([sum]) => crate::range::mean(&sum, b as f64, || (row + 1 - b..=row).map(|j| (1.0, means(j)))),
+        // A missing inner mean is NaN (the mean of finite rows is a number): the IEEE
+        // sum of the window `sma_internal` forms is NaN.
+        Window::Bad => f64::NAN,
+    };
+    slide.write_state(n_out);
     Some(value)
+}
+
+/// The inner mean of the window ending at row `j` read from a slide over it: missing for a
+/// window holding a missing row, else the mean of its exact sum (see [`trima_row`]).
+#[inline]
+fn trima_window_mean(slide: Slide<1>, a: usize, j: usize, term: &impl Fn(usize) -> f64) -> f64 {
+    match slide.window() {
+        Some([sum]) => crate::range::mean(&sum, a as f64, || (j + 1 - a..=j).map(|k| (1.0, term(k)))),
+        None => f64::NAN,
+    }
+}
+
+/// The inner mean the inner slide gives at row `j` (see [`trima_row`]): missing before a
+/// full window or for a window holding a missing row, else the mean of its exact sum.
+#[cold]
+#[inline(never)]
+fn trima_inner_mean(a: usize, j: usize, term: &impl Fn(usize) -> f64) -> f64 {
+    if j + 1 < a || (j + 1 - a..=j).any(|k| crate::missing::is_missing(term(k))) {
+        return f64::NAN;
+    }
+    let sum = Csum::of((j + 1 - a..=j).map(term));
+    crate::range::mean(&sum, a as f64, || (j + 1 - a..=j).map(|k| (1.0, term(k))))
 }
 
 /// [`trima`]'s state after the rows of `data` (row 0 at absolute position `origin`).

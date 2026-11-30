@@ -113,7 +113,7 @@ fn mfi_nonfinite<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[
     let flow = |j: usize| mfi_flow(high, low, close, volume, j);
     let mut out = crate::buf::OutBuf::warmup(n, period);
     let mut child = states.shifted(1);
-    crate::guard::window_sums_pass(n - 1, period, Order::DropAdd, origin, flow, |j, s| out.set(j + 1, mfi_value(s)), &mut child);
+    crate::guard::window_sums_pass(n - 1, period, Order::DropAdd, origin, flow, |j, s| out.set(j + 1, mfi_settled([high, low, close, volume], period, j, mfi_value(s))), &mut child);
     child.restore_offset(1);
     *states = child;
     out.finish()
@@ -205,9 +205,30 @@ fn signed_flow_with<const COMPLETE: bool>(tp: f64, prev_tp: f64, volume: f64, cl
     } else {
         // A moving non-finite flow is already caught by the running sum before
         // publication. Only this flat branch can hide a missing input behind zero.
-        if !COMPLETE { *clean &= flow.is_finite(); }
+        // So can two typical prices of finite inputs that both overflowed.
+        *clean &= flow.is_finite();
         [0.0, 0.0]
     }
+}
+
+/// A window's MFI `value` (flows `j + 1 - period ..= j`) from its sums, or — where
+/// finite prices and volumes carried a flow or a sum past the range — from the window's
+/// bars lowered into it: each typical price and volume by `2⁶⁴` (exact scalings the
+/// ratio does not see). A window reading a missing input keeps its value.
+#[inline]
+fn mfi_settled(bars: [&[f64]; 4], period: usize, j: usize, value: f64) -> f64 {
+    if value.is_finite() { value } else { mfi_wide(bars, period, j, value) }
+}
+
+#[cold]
+#[inline(never)]
+fn mfi_wide([high, low, close, volume]: [&[f64]; 4], period: usize, j: usize, value: f64) -> f64 {
+    let bars = j + 1 - period..=j + 1;
+    if bars.clone().any(|b| missing::any_of(&[high[b], low[b], close[b], volume[b]])) {
+        return value;
+    }
+    let tp = |b: usize| crate::range::lower(typical(high, low, close, b));
+    mfi_value(own_sums(j + 1 - period..=j, |k| signed_flow(tp(k + 1), tp(k), crate::range::lower(volume[k + 1]))))
 }
 
 /// MFI from its window's flow sums: `100·pos/(pos+neg)`, 0 when no money flowed (both
@@ -258,7 +279,7 @@ pub fn mfi_step(
     let out = match slide.row(Order::DropAdd, period, j, |k| all_finite(flow(k))) {
         Window::Partial => f64::NAN,
         Window::Sums(s) => mfi_value(s.map(|c| c.value())),
-        Window::Bad => mfi_value(own_sums(j + 1 - period..=j, flow)),
+        Window::Bad => mfi_settled([high, low, close, volume], period, j, mfi_value(own_sums(j + 1 - period..=j, flow))),
     };
     slide.write_state(next);
     Some(out)

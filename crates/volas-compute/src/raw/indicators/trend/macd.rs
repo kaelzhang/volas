@@ -53,7 +53,7 @@ pub fn macd_histogram(close: &[f64], fast: usize, slow: usize, signal: usize) ->
 /// step have the same source order as `ema_seeded`; the original line value is
 /// read before overwriting it, so the signal needs no second column.
 fn macd_signal_line(mut line: Vec<f64>, period: usize) -> Vec<f64> {
-    let seed = kernels::sma_seed(line.iter().copied(), period);
+    let seed = kernels::sma_seed(&line, period);
     let start = seed.map_or(line.len(), |(i, _)| i);
     line[..start].fill(f64::NAN);
     if let Some((i, mut prev)) = seed {

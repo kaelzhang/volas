@@ -213,6 +213,27 @@ pub fn var_ddof(v: &[f64], ddof: usize) -> f64 {
     xs.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / (n - ddof) as f64
 }
 
+/// The mean of the present values `v` in their order (pandas `mean`; NaN when there are
+/// none): `Σv / n`, and — where finite values carry the sum past the `f64` range
+/// although their mean is a number — the values scaled by `2⁻⁶⁴` (exact) summed in the
+/// same order and the mean scaled back: the plain sum's own roundings, in a range that
+/// holds it. An infinite value keeps the IEEE mean.
+pub fn mean(v: &[f64]) -> f64 {
+    let mean = v.iter().sum::<f64>() / v.len() as f64;
+    if mean.is_finite() || v.is_empty() { mean } else { mean_wide(v, mean) }
+}
+
+/// [`mean`] whose plain sum is not finite.
+#[cold]
+#[inline(never)]
+fn mean_wide(v: &[f64], mean: f64) -> f64 {
+    if v.iter().any(|x| !x.is_finite()) {
+        return mean;
+    }
+    let (down, up) = (f64::from_bits((1023 - 64) << 52), f64::from_bits((1023 + 64) << 52));
+    v.iter().map(|x| x * down).sum::<f64>() / v.len() as f64 * up
+}
+
 /// Standard deviation with `ddof` delta degrees of freedom: the root of [`var_ddof`],
 /// a number wherever that variance leaves the `f64` range ([`root_of_var`]).
 pub fn std_ddof(v: &[f64], ddof: usize) -> f64 {
@@ -501,6 +522,15 @@ pub fn rank_by(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mean_past_the_range_on_the_way_is_its_own_and_a_missing_value_stays() {
+        assert_eq!(mean(&[f64::MAX, f64::MAX, f64::MAX]), f64::MAX);
+        assert_eq!(mean(&[1.0, 2.0]), 1.5);
+        assert!(mean(&[]).is_nan());
+        assert_eq!(mean(&[f64::INFINITY, f64::MAX]), f64::INFINITY);
+        assert!(mean(&[f64::INFINITY, f64::NEG_INFINITY]).is_nan());
+    }
 
     fn nan() -> f64 {
         f64::NAN

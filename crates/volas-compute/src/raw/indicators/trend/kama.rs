@@ -95,14 +95,16 @@ fn kama_bar(data: &[f64], period: usize, today: usize, k: &mut KamaState) -> f64
 }
 
 /// KAMA's adaptive smoothing constant `SC = (ER·(fast−slow) + slow)²` from the period
-/// ROC and the sliding sum of 1-bar changes, with `ER` clamped to 1 on a tiny/degenerate
-/// denominator (TA-Lib's guard) (`fast = 2/3`, `slow = 2/31`), in `ta_KAMA.c`'s order
+/// ROC and the sliding sum of 1-bar changes, with `ER` clamped to 1 where the sum is no
+/// larger than the ROC (TA-Lib's guard; the exact sum is zero only with the ROC, so its
+/// zero needs no test of its own — TA-Lib's `< 1e-14` would clamp every window of prices
+/// below about `1e-14`) (`fast = 2/3`, `slow = 2/31`), in `ta_KAMA.c`'s order
 /// `sc = (er·diff) + max; sc *= sc`, unfused.
 #[inline]
 fn kama_sc(period_roc: f64, sum_roc1: f64) -> f64 {
     const CONST_MAX: f64 = 2.0 / (30.0 + 1.0); // slow smoothing constant
     let const_diff = 2.0 / (2.0 + 1.0) - CONST_MAX; // fast − slow
-    let er = if sum_roc1 <= period_roc || sum_roc1.abs() < 1e-14 {
+    let er = if sum_roc1 <= period_roc {
         1.0
     } else {
         (period_roc / sum_roc1).abs()

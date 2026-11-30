@@ -194,6 +194,62 @@ underflows; `correl` does not depend on either input's scale. The window API
 (`rolling` / `expanding` `var` / `std` / `sem` / `skew` / `kurt`, `ewm` `std` / `corr`)
 and the whole-column `std` / `sem` / `skew` / `kurt` follow the same rule.
 
+### Arithmetic that leaves the float range on the way
+
+Beyond squares, a kernel's own arithmetic can leave the range while its result is an
+ordinary number. Every directive returns the unscaled result scaled by its degree at
+every magnitude a float holds, on every path:
+
+- **Sums and compositions near `1.8e308`** — a typical price `(h + l + c)/3`, a pivot or
+  CDP level `2·PP − L`, an SMA seed `Σx / n`, DEMA's `2·e1 − e2`, an EMA step
+  `(x − prev)·k + prev` between opposite extremes, `price · volume` in VWMA / MFI / EFI,
+  the window sums of CMF / VR / BRAR / Vortex / CHOP. Each is formed in one of three
+  ways, all owned by `volas-compute`'s `range` module:
+  - a *linear form* of a bar's operands (the price transforms, pivot / CDP / MIKE levels,
+    DKX's midpoint, RVI's weighted mean, CCI's typical price) keeps its expression and
+    its pass follows its own values (a maximum of their magnitudes beside the writes);
+    only a pass that wrote a value that is not finite forms those values again, out of
+    line, from the operands scaled by `2⁻⁶⁴` (an exact scaling) and scaled back by its
+    degree;
+  - a *ratio* — of a bar's differences (BOP, the close location of AD / ADOSC / CMF /
+    III, WVAD, the ACCBANDS factor) or of window sums (CHOP, Vortex, BRAR, VR) — is
+    formed from its operands scaled by the power of two `2⁻ᵏ` that fits their sums into
+    the range (`2ᵏ` at least the number of terms); the ratio does not see the exact
+    scaling, so no check is needed;
+  - a *recursion* (the EMA / Wilder family, DEMA / TEMA / T3, MACD, ADX) runs its plain
+    steps, and a pass whose values tell an overflow is run again with steps that form
+    a non-finite one from their scaled operands; CMF's ratio is read plainly wherever
+    its two window-sum passes found every sum finite.
+
+  Only a result that is itself past the range is `±inf`.
+- **Running totals** — OBV, AD / ADOSC, PVT, WAD and ASI add finite terms whose total
+  may pass `1.8e308` and come back. The total is kept scaled by `2⁻⁶⁴` (each add rounds
+  as the plain sum); it reads `inf` only on the rows where the total itself is past the
+  range, and the rows after it are numbers again. EFI's EMA of forces runs scaled the
+  same way.
+- **The Hilbert transform** (`ht_*`, `mama`, the MAMA type of `ma` / `mavp`) squares its
+  in-phase and quadrature terms. Its discriminator steps them as they are while they
+  are of a magnitude in `[2⁻³⁸⁰, 2⁴⁸⁰]`, and otherwise carries `re` / `im` scaled by a
+  power of two that brings the terms into range — the same ratio, so the same period,
+  wherever the plain arithmetic held. A series holding a price above `2¹⁰⁰⁰` is read
+  scaled by `2⁻⁶⁴` (its smoother and DFT sums reach a few hundred times the price).
+- **TA-Lib's absolute zero `1e-14`** (`TA_IS_ZERO`). Where it guards a quantity computed
+  exactly — a bar's `high − low` (BOP), `high + low` (ACCBANDS), a window's exact sum of
+  true ranges (ULTOSC) or of one-bar changes (KAMA), a prior price (BETA) — the zero is
+  tested exactly; TA-Lib's constant would read every bar of prices below about `1e-14`
+  as flat. Wilder's smoothed true range (`plus_di` / `minus_di` / `dx` / `adx` / `adxr`)
+  decays after a flat run and never reaches zero, so there the test stays TA-Lib's at a
+  price level of magnitude `1` or more and scales with the level below it.
+
+Results on ordinary data are unchanged bit for bit: every rescue runs only where the
+plain value is not finite, a ratio's fitted operands round as the plain ones wherever
+they are zero or of magnitude at least `2^(k−1022)` (`2⁻¹⁰¹⁸` for a ratio of 16 terms),
+the Hilbert discriminator's scaling is exact (the period is the same wherever its plain
+arithmetic held) and a price series is lowered only above `2¹⁰⁰⁰`, a running total's
+scaled adds round as the plain ones for terms of magnitude at least `2⁻⁹⁵⁸`, and an
+exact zero test agrees with TA-Lib's wherever a guarded quantity is zero or at least
+`1e-14` (every series quoted to a tick of `1e-14` or coarser).
+
 ### Why two methods
 
 A directive kernel is resumed from carried

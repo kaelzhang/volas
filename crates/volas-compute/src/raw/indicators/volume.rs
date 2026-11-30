@@ -3,6 +3,7 @@
 // ---------------------------------------------------------------------------
 
 use crate::missing;
+use crate::range::{Scaled, Total};
 use crate::raw::smoothing;
 
 /// On Balance Volume (TA-Lib OBV): a running total that adds the bar's volume when
@@ -13,21 +14,16 @@ pub fn obv(real: &[f64], volume: &[f64]) -> Vec<f64> {
     if n == 0 {
         return Vec::new();
     }
-    // Every bar is written, so `vec![NaN; n]` would be fully overwritten — build into a
-    // reserved buffer with `push` instead (each slot written once).
-    let mut out = Vec::with_capacity(n);
-    let mut obv = volume[0];
-    let mut prev = real[0];
-    out.push(obv);
-    for i in 1..n {
-        obv = obv_step(obv, prev, real[i], volume[i]);
-        out.push(obv);
-        prev = real[i];
-    }
-    out
+    obv_totals(real, volume).0
 }
 
-/// One OBV step (TA-Lib `ta_OBV.c`): add the bar's volume when `real` rose vs `prev`,
+/// OBV's batch pass and its total as of the last row ([`crate::range::totals`]).
+fn obv_totals(real: &[f64], volume: &[f64]) -> (Vec<f64>, Total) {
+    crate::range::totals(real.len(), volume[0], |i| obv_move(real[i - 1], real[i], volume[i]),
+        |obv, i| *obv = obv_step(*obv, real[i - 1], real[i], volume[i]))
+}
+
+/// One OBV step (TA-Lib `ta_OBV.c`) of the running [`Total`]: add the bar's volume when `real` rose vs `prev`,
 /// subtract it when it fell, and leave the total unchanged when flat. The comparison
 /// selects the addend — `+volume`, `−volume`, or `−0.0` (`x + −0.0 == x` for every `x`,
 /// signed zeros included) — so a flat bar never multiplies its volume (`0·inf` would turn
@@ -36,13 +32,19 @@ pub fn obv(real: &[f64], volume: &[f64]) -> Vec<f64> {
 /// which is one add per bar. The one owner of the step, shared by the full compute and
 /// every resume.
 #[inline(always)]
-fn obv_step(obv: f64, prev: f64, real: f64, volume: f64) -> f64 {
+fn obv_step(obv: Total, prev: f64, real: f64, volume: f64) -> Total {
+    obv.plus(obv_move(prev, real, volume))
+}
+
+/// The addend of one [`obv_step`].
+#[inline(always)]
+fn obv_move(prev: f64, real: f64, volume: f64) -> f64 {
     use std::hint::select_unpredictable;
     let moved = select_unpredictable(real > prev, volume, -volume);
     // not `real != prev`: an unordered (NaN) comparison is no move, as in TA-Lib
     #[allow(clippy::double_comparisons)]
     let ordered_move = real > prev || real < prev;
-    obv + select_unpredictable(ordered_move, moved, -0.0)
+    select_unpredictable(ordered_move, moved, -0.0)
 }
 
 /// Final OBV state `[running_obv, prev_real]` after a full [`obv`] compute over
@@ -54,13 +56,7 @@ pub fn obv_final_state(real: &[f64], volume: &[f64]) -> Option<Vec<f64>> {
     if n == 0 {
         return None;
     }
-    let mut obv = volume[0];
-    let mut prev = real[0];
-    for i in 1..n {
-        obv = obv_step(obv, prev, real[i], volume[i]);
-        prev = real[i];
-    }
-    Some(vec![obv, prev])
+    Some(obv_totals(real, volume).1.state_with(&[real[n - 1]]))
 }
 
 /// Final AD state `[running_ad]` after a full [`ad`] compute. `None` for an empty
@@ -75,14 +71,10 @@ pub fn ad_final_state(
     if n == 0 {
         return None;
     }
-    let mut ad = 0.0;
-    for i in 0..n {
-        ad += money_flow_volume(high[i], low[i], close[i], volume[i]);
-    }
-    Some(vec![ad])
+    Some(ad_totals(high, low, close, volume).1.state_with(&[]))
 }
 
-/// Final ADOSC state `[ad_line, fast_ema, slow_ema]` after a full [`adosc`]
+/// Final ADOSC state `[ad_line, fast_ema, slow_ema, scale]` ([`Scaled`]) after a full [`adosc`]
 /// compute. Mirrors [`adosc`]'s exact fused EMA recurrence so an [`adosc_resume`]
 /// continues on identical bits. `None` for an empty series.
 pub fn adosc_final_state(
@@ -118,19 +110,19 @@ pub fn obv_resume(
     real: &[f64],
     volume: &[f64],
     from: usize,
-    state: &[f64; 2],
+    state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Vec<f64> {
     let n = real.len();
-    let mut obv = state[0];
-    let mut prev = state[1];
+    let mut obv = Total::from_state(state);
+    let mut prev = state[2];
     out.reserve(n.saturating_sub(from));
     for i in from..n {
         obv = obv_step(obv, prev, real[i], volume[i]);
-        out.push(obv);
+        out.push(obv.value());
         prev = real[i];
     }
-    vec![obv, prev]
+    obv.state_with(&[prev])
 }
 
 /// Resume AD (Chaikin A/D line) from a carried state over the new rows `[from, n)`,
@@ -145,22 +137,22 @@ pub fn ad_resume(
     close: &[f64],
     volume: &[f64],
     from: usize,
-    state: &[f64; 1],
+    state: &[f64; 2],
     out: &mut Vec<f64>,
 ) -> Vec<f64> {
     let n = close.len();
-    let mut ad = state[0];
+    let mut ad = Total::from_state(state);
     out.reserve(n.saturating_sub(from));
     for i in from..n {
-        ad += money_flow_volume(high[i], low[i], close[i], volume[i]);
-        out.push(ad);
+        ad.add(money_flow_volume(high[i], low[i], close[i], volume[i]));
+        out.push(ad.value());
     }
-    vec![ad]
+    ad.state_with(&[])
 }
 
 /// Resume ADOSC (Chaikin A/D Oscillator) from a carried state over the new rows
 /// `[from, n)`, bit-identical to a full [`adosc`] recompute.
-/// `state = [ad_line, fast_ema, slow_ema]` as of row `from - 1`. The two EMAs are
+/// `state = [ad_line, fast_ema, slow_ema, scale]` ([`Scaled`]) as of row `from - 1`. The two EMAs are
 /// advanced with TA-Lib's exact `(price − prev)·k + prev` (fused) recurrence — the
 /// same step ([`Adosc`]) as [`adosc`], so the carried-state continuation lands on
 /// identical bits, and the same warm-up mask (a state captured inside the warm-up
@@ -176,10 +168,10 @@ pub fn adosc_resume(
     fast: usize,
     slow: usize,
     from: usize,
-    state: &[f64; 3],
+    state: &[f64; 4],
     out: &mut Vec<f64>,
 ) -> Vec<f64> {
-    let mut a = Adosc { ad_line: state[0], fast_ema: state[1], slow_ema: state[2] };
+    let mut a = Adosc(Scaled::from_state(state));
     let weights = adosc_weights(fast, slow);
     out.reserve(close.len().saturating_sub(from));
     out.extend((from..close.len()).map(|i| {
@@ -199,7 +191,9 @@ pub fn adosc_resume(
 /// the arithmetic; without one, the "no flow" branch would launder it, so that branch
 /// checks the original high, low and volume operands. `location` and `range` are
 /// internal arithmetic and retain IEEE; callers admit their original close/open
-/// inputs. The one owner of that convention.
+/// inputs. The flow is of degree 0 in the prices: callers form `location`, `high` and
+/// `low` from the bar's prices fitted into range ([`crate::range::fitted`]), so a
+/// finite bar's location or range never overflows. The one owner of that convention.
 #[inline]
 pub(super) fn range_flow(location: f64, high: f64, low: f64, volume: f64) -> f64 {
     range_flow_with::<false>(location, high, low, volume)
@@ -243,6 +237,7 @@ pub(super) fn money_flow_volume_complete(high: f64, low: f64, close: f64, volume
 /// price always makes the location non-finite, even when no range carries flow.
 #[inline(always)]
 pub(super) fn money_flow_volume_parts(high: f64, low: f64, close: f64, volume: f64) -> (f64, f64) {
+    let [high, low, close] = crate::range::fitted::<4, _>([high, low, close]);
     let location = money_flow_location(high, low, close);
     (range_flow_complete(location, high, low, volume), location)
 }
@@ -251,8 +246,9 @@ pub(super) fn money_flow_volume_parts(high: f64, low: f64, close: f64, volume: f
 /// `((close − low) − (high − close))` as a [`range_flow`].
 #[inline]
 pub(super) fn money_flow_volume(high: f64, low: f64, close: f64, volume: f64) -> f64 {
-    let range = high - low;
-    if range > 0.0 { range_flow_value(money_flow_location(high, low, close), range, volume) }
+    let [h, l, c] = crate::range::fitted::<4, _>([high, low, close]);
+    let range = h - l;
+    if range > 0.0 { range_flow_value(money_flow_location(h, l, c), range, volume) }
     else { money_flow_no_range(high, low, close, volume) }
 }
 
@@ -268,15 +264,17 @@ fn money_flow_no_range(high: f64, low: f64, close: f64, volume: f64) -> f64 {
 /// bar's money flow volume. Lookback 0 (no warm-up).
 pub fn ad(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> {
     let n = close.len();
-    // Every bar is written — push into a reserved buffer (one write per slot) rather
-    // than allocate-and-fill `vec![NaN; n]` only to overwrite all of it.
-    let mut out = Vec::with_capacity(n);
-    let mut ad = 0.0;
-    for i in 0..n {
-        ad += money_flow_volume(high[i], low[i], close[i], volume[i]);
-        out.push(ad);
+    if n == 0 {
+        return Vec::new();
     }
-    out
+    ad_totals(high, low, close, volume).0
+}
+
+/// AD's batch pass and its line as of the last row ([`crate::range::totals`]); `n >= 1`.
+fn ad_totals(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> (Vec<f64>, Total) {
+    let flow = |i: usize| money_flow_volume(high[i], low[i], close[i], volume[i]);
+    // the line starts from zero (`0 + flow` — a `-0.0` flow reads `+0.0`, as TA-Lib's)
+    crate::range::totals(close.len(), 0.0 + flow(0), flow, |ad, i| ad.add(flow(i)))
 }
 
 /// Chaikin A/D Oscillator (TA-Lib ADOSC): `fastEMA - slowEMA` of the A/D line.
@@ -299,6 +297,32 @@ pub fn adosc(
     // Fuse the Chaikin A/D line into the oscillator's single pass: accumulate the A/D
     // value on the fly and feed both EMAs, so the intermediate A/D array is never
     // materialised (TA-Lib computes ADOSC in one pass).
+    // The plain line and averages; an overflow on the way stays in them for good, so
+    // only where the last ones are not numbers does the pass run on the lowered line.
+    let weights = adosc_weights(fast, slow);
+    let [fastk, slowk] = weights;
+    let mut line = money_flow_volume(high[0], low[0], close[0], volume[0]);
+    let (mut f, mut s) = (line, line);
+    let lookback = fast.max(slow).saturating_sub(1);
+    let masked = |i: usize, v: f64| if i >= lookback { v } else { f64::NAN };
+    out[0] = masked(0, f - s);
+    for (i, o) in out.iter_mut().enumerate().skip(1) {
+        line += money_flow_volume(high[i], low[i], close[i], volume[i]);
+        f = fastk.plain(f, line);
+        s = slowk.plain(s, line);
+        *o = masked(i, f - s);
+    }
+    if line.is_finite() && f.is_finite() && s.is_finite() {
+        return out;
+    }
+    adosc_scaled(high, low, close, volume, fast, slow, out)
+}
+
+/// [`adosc`] on its line and averages carried at their scale ([`Scaled`]) — where the
+/// plain line or its averages left the range.
+#[cold]
+#[inline(never)]
+fn adosc_scaled(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], fast: usize, slow: usize, mut out: Vec<f64>) -> Vec<f64> {
     let mut a = Adosc::seed(high, low, close, volume);
     let weights = adosc_weights(fast, slow);
     out[0] = a.value(0, fast, slow);
@@ -312,11 +336,7 @@ pub fn adosc(
 /// ADOSC's running state — the A/D line and its fast / slow EMAs — and the one owner of
 /// its seed, step and warm-up mask, shared by [`adosc`], [`adosc_final_state`] and
 /// [`adosc_resume`].
-struct Adosc {
-    ad_line: f64,
-    fast_ema: f64,
-    slow_ema: f64,
-}
+struct Adosc(Scaled<3>);
 
 /// Fixed coefficients for one full pass or continuation.
 #[inline]
@@ -327,8 +347,8 @@ fn adosc_weights(fast: usize, slow: usize) -> [smoothing::Weighted; 2] {
 impl Adosc {
     /// The state at bar 0: both EMAs seeded with the first A/D value.
     fn seed(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Self {
-        let ad_line = money_flow_volume(high[0], low[0], close[0], volume[0]);
-        Adosc { ad_line, fast_ema: ad_line, slow_ema: ad_line }
+        let line = money_flow_volume(high[0], low[0], close[0], volume[0]);
+        Adosc(Scaled::plain([line, line, line]))
     }
 
     /// Advance over bar `i`. The EMAs use `ta_ADOSC.c`'s weighted form
@@ -337,19 +357,22 @@ impl Adosc {
     #[inline(always)]
     fn step(&mut self, high: &[f64], low: &[f64], close: &[f64], volume: &[f64], i: usize, weights: [smoothing::Weighted; 2]) {
         let [fastk, slowk] = weights;
-        self.ad_line += money_flow_volume(high[i], low[i], close[i], volume[i]);
-        self.fast_ema = fastk.step(self.fast_ema, self.ad_line);
-        self.slow_ema = slowk.step(self.slow_ema, self.ad_line);
+        let flow = money_flow_volume(high[i], low[i], close[i], volume[i]);
+        // the EMAs follow the line at its scale (an exact scaling they commute with)
+        self.0.advance(|[line, fast, slow], scale| {
+            let line = line + flow * scale;
+            [line, fastk.plain(fast, line), slowk.plain(slow, line)]
+        });
     }
 
     /// The oscillator at bar `i`: NaN within the warm-up (`i < max(fast, slow) − 1`).
     #[inline]
     fn value(&self, i: usize, fast: usize, slow: usize) -> f64 {
-        if i >= fast.max(slow).saturating_sub(1) { self.fast_ema - self.slow_ema } else { f64::NAN }
+        if i >= fast.max(slow).saturating_sub(1) { self.0.read(|[_, fast, slow]| fast - slow) } else { f64::NAN }
     }
 
     fn state(&self) -> Vec<f64> {
-        vec![self.ad_line, self.fast_ema, self.slow_ema]
+        self.0.state_with(&[])
     }
 }
 
@@ -358,7 +381,13 @@ impl Adosc {
 /// of AD ([`money_flow_volume`]), so a bar without range yields `0.0` as there. No
 /// window — a pointwise transform.
 pub fn iii(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> {
-    missing::map_terms(close.len(), 0, false, |i| [high[i], low[i], close[i], volume[i]], |_, [h, l, c, v]| money_flow_volume_complete(h, l, c, v))
+    // The close location is non-finite exactly where a price is missing: with the
+    // volume it witnesses the term's inputs (a finite sum that overflows only enters
+    // the exact cold check).
+    missing::map_terms_with(close.len(), 0, false, |i| [high[i], low[i], close[i], volume[i]], |_, [h, l, c, v]| {
+        let (flow, location) = money_flow_volume_parts(h, l, c, v);
+        (flow, location + v)
+    })
 }
 
 /// Intraday intensity over inputs already admitted as finite.
@@ -381,13 +410,13 @@ pub fn obv_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if row == 0 || state.len() != 2 || next.len() != 2 || row >= real.len() {
+    if row == 0 || state.len() != Total::WORDS + 1 || next.len() != state.len() || row >= real.len() {
         return None;
     }
-    let prev = state[1];
-    let obv = obv_step(state[0], prev, real[row], volume[row]);
-    next.copy_from_slice(&[obv, real[row]]);
-    Some(obv)
+    let prev = state[2];
+    let obv = obv_step(Total::from_state(state), prev, real[row], volume[row]);
+    obv.write_state(&[real[row]], next);
+    Some(obv.value())
 }
 
 /// Single-row AD (Chaikin A/D line) resume: the value at `row` from
@@ -404,11 +433,12 @@ pub fn ad_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if state.len() != 1 || next.len() != 1 || row >= close.len() {
+    if state.len() != Total::WORDS || next.len() != state.len() || row >= close.len() {
         return None;
     }
-    next[0] = state[0] + money_flow_volume(high[row], low[row], close[row], volume[row]);
-    Some(next[0])
+    let ad = Total::from_state(state).plus(money_flow_volume(high[row], low[row], close[row], volume[row]));
+    ad.write_state(&[], next);
+    Some(ad.value())
 }
 
 

@@ -244,7 +244,7 @@ pub(super) fn dispatch(
                 Some("al") => ind::CdpLine::Al,
                 _ => ind::CdpLine::Cdp,
             };
-            f64col(ind::cdp_with(&high, &low, &close, line, ops.clean()))
+            f64col(ind::cdp(&high, &low, &close, line))
         }
         ("mike", sub) => {
             let high = ops.f64(0, "high")?;
@@ -331,7 +331,7 @@ pub(super) fn dispatch(
                 Some("s3") => ind::PivotLine::S3,
                 _ => ind::PivotLine::Pp,
             };
-            f64col(ind::pivot_points_with(&high, &low, &close, line, ops.clean()))
+            f64col(ind::pivot_points(&high, &low, &close, line))
         }
         ("ichimoku", sub) => {
             let high = ops.f64(0, "high")?;
