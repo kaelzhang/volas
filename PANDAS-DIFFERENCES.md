@@ -738,16 +738,24 @@ The window API is pandas-aligned and differential-tested method by method
   (within an ulp or two of exact, exactly 0 for a constant window, the same bits on a
   slice or a bounded frame — see [centred moments](docs/indicator-inputs.md#why-two-methods)),
   where pandas's running moments lose digits when a window's mean dwarfs its spread.
-  A window whose sums leave the float range — squares of values beyond `1.3e154`, or a
-  sum past `1.8e308` — is computed from its own rows scaled into range, so the result
-  is the statistic itself: `[1e308, 1e308]` has the mean `1e308`, and `[1e160, 2e160]`
-  the standard deviation `7.07e159` (pandas 3.0.3: `inf`). Only a statistic that is
-  itself past the range is `inf` (the variance of that window).
+  A window whose sums leave the float range — squares of values beyond `1.3e154` or of
+  deviations below `1.5e-162`, or a sum past `1.8e308` — is computed from its own rows
+  scaled into range, so the result is the statistic itself: `[1e308, 1e308]` has the
+  mean `1e308`, `[1e160, 2e160]` the standard deviation `7.07e159` (pandas 3.0.3:
+  `inf`), and `[1e-200, 2e-200]` the standard deviation `7.07e-201` (pandas 3.0.3:
+  `0.0`). Only a statistic that is itself past the range is `inf` or `0` (the variance
+  of those windows). `skew()` / `kurt()`, `ewm(...).std()` and the whole-column
+  `Series.std()` / `sem()` / `skew()` / `kurt()` (and their `DataFrame` forms) follow
+  the same rule: pandas 3.0.3 returns `nan`, `inf` or `0.0` for values near `1e±160`
+  (`kurt` already near `1e±80`). A whole-column reduction keeps `±inf` as a value, as
+  pandas does (`sum` is `inf`; `var`, `cov` and `corr` of a column holding one are
+  `nan`).
 - **A correlation does not depend on its inputs' scale and stays within `[-1, 1]`.**
   `Series.corr`, `rolling(...).corr` and `ewm(...).corr` read a window whose second
   moments leave the normal float range (values beyond `1e154`, or as small as
   `1e-154`) from deviations scaled into range, and clamp the rounding of the final
-  ratio. pandas 3.0.3's window correlations return `0.0` (`rolling`, values near
+  ratio. An `ewm` variance that underflows to exactly zero is told from a constant
+  series (whose correlation is `nan`) by the rows themselves. pandas 3.0.3's window correlations return `0.0` (`rolling`, values near
   `1e100`), `inf` (values near `1e-100`) or `nan` (values near `1e160`) there.
 
 - **`count()` / `nunique()` return `int64`** with native NA in the warm-up

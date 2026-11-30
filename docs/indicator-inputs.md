@@ -160,6 +160,36 @@ magnitude), so `u·|K| ≤ R`, and a window spanning `R` has `C* ≥ R²/2`; hen
 - a **flat window** has every `d = 0` and `Σd = 0` exactly: its variance, deviation and
   slope are exactly `0`.
 
+### Values whose squares leave the float range
+
+The bounds above assume no square or product under- or overflows. Finite inputs can
+break that although the statistic itself is an ordinary number: the squares of values
+beyond `1.3e154` overflow, those of deviations below `1.5e-162` underflow to zero, and
+the sum of two values near `1.8e308` overflows while their mean does not. One rule
+covers every such window, on every path (full computation, resume, live append):
+
+- a reading is **trusted** while the centred sum of squares it comes from lies in
+  `[2⁻⁹⁶⁰, +inf)` — every square was then formed with its full precision, or is too
+  small beside the sum to matter. The clean-data pass keeps its arithmetic and only
+  follows the least such sum it read; when one was below the range (a constant
+  window's zero, or squares that underflowed) its readings stand if every input is
+  zero or of a magnitude in `[2⁻³⁸⁰, 2⁴⁸⁰]` — checked once — and else the careful pass
+  runs, which settles each window;
+- a moment below that belongs to a **constant window** (exactly `0`, as before) or to a
+  window whose deviations are too small to square. A window whose anchor value is at
+  least `2⁻³⁸⁰` in magnitude cannot hold a smaller nonzero deviation, so it is constant;
+  any other is told by its own rows (followed row by row, amortized `O(1)`);
+- every other window — and a mean, weighted mean or regression fit whose sum is not a
+  number — is computed from **its own rows scaled by a power of two** (an exact
+  scaling) and scaled back by the statistic's degree, at `O(W)` for that row.
+
+So `ma`, `wma`, `trima`, `cci`, `boll` / `bbw`, `stddev`, `var`, `correl`, `beta` and the
+`linearreg` family return, for prices near `1e-200` or `1e200`, the ordinary result
+scaled by their degree; `stddev` is a number where `var` itself overflows (`inf`) or
+underflows; `correl` does not depend on either input's scale. The window API
+(`rolling` / `expanding` `var` / `std` / `sem` / `skew` / `kurt`, `ewm` `std` / `corr`)
+and the whole-column `std` / `sem` / `skew` / `kurt` follow the same rule.
+
 ### Why two methods
 
 A directive kernel is resumed from carried
