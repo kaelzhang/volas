@@ -90,14 +90,24 @@ def make(*args, env=None):
 def test_local_pypi_uploads_are_refused(target, tmp_path):
     # Hermetic even where the target is not refusing: no index credentials (HOME is
     # empty) and a `twine` that records instead of uploading.
+    record = tmp_path / "twine-ran"
+    fake = f"import pathlib, sys\npathlib.Path({str(record)!r}).touch()\nsys.exit(1)\n"
     (tmp_path / "twine").mkdir()
-    (tmp_path / "twine/__main__.py").write_text("import pathlib, sys\npathlib.Path(__file__).with_name('ran').touch()\nsys.exit(1)\n")
-    env = dict(os.environ, HOME=str(tmp_path), PYTHONPATH=str(tmp_path), BUILD_ARTIFACTS=str(tmp_path / "build"))
+    (tmp_path / "twine/__main__.py").write_text(fake)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    uploader = bin_dir / "twine"
+    uploader.write_text(f"#!{sys.executable}\n" + fake)
+    uploader.chmod(0o755)
+    home = tmp_path / "home"
+    home.mkdir()
+    env = dict(os.environ, HOME=str(home), PYTHONPATH=str(tmp_path), BUILD_ARTIFACTS=str(tmp_path / "build"),
+               PATH=str(bin_dir) + os.pathsep + os.environ["PATH"])
     result = make(target, env=env)
     assert result.returncode != 0
     assert "publishes only from .github/workflows/release.yml" in result.stderr
     assert "build_release.py" not in result.stdout + result.stderr
-    assert not (tmp_path / "twine/ran").exists()
+    assert not record.exists()
 
 
 @pytest.fixture
@@ -108,6 +118,9 @@ def fake_cargo(tmp_path):
     cargo.write_text(f"#!{sys.executable}\nimport sys\nopen({str(record)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n")
     cargo.chmod(0o755)
     env = {k: v for k, v in os.environ.items() if k != "GITHUB_WORKFLOW_REF"}
+    home = tmp_path / "home"
+    home.mkdir()
+    env["HOME"] = str(home)
     env["PATH"] = str(tmp_path) + os.pathsep + env["PATH"]
     return env, record
 
