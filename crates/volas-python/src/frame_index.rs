@@ -288,10 +288,7 @@ pub(crate) fn loc_positions(
         return Ok(pos);
     }
     if let Ok(slice) = sel.downcast::<PySlice>() {
-        let index = labels.index();
-        let (lo, hi) = label_bounds(slice, &index)?;
-        let (a, b) = index.label_slice(lo.as_ref(), hi.as_ref()).map_err(pyerr)?;
-        return Ok((a..b).collect());
+        return Ok(label_rows(&labels.index(), slice)?.positions());
     }
     if let Ok(list) = sel.downcast::<PyList>() {
         return list.iter().map(|item| labels.locate(&item)).collect();
@@ -428,8 +425,13 @@ pub(crate) fn loc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<A
         ));
     }
     if let Ok(slice) = sel.downcast::<PySlice>() {
-        let start = slice.getattr("start")?;
-        let stop = slice.getattr("stop")?;
+        // inclusive name bounds, then the step over the columns between them; a
+        // negative step reads the bounds from the far end (`'c':'a':-1`)
+        let step = slice_step(slice)?;
+        let (start, stop) = match step < 0 {
+            true => (slice.getattr("stop")?, slice.getattr("start")?),
+            false => (slice.getattr("start")?, slice.getattr("stop")?),
+        };
         let lo = if start.is_none() {
             0
         } else {
@@ -441,7 +443,7 @@ pub(crate) fn loc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<A
         } else {
             pos_of(&stop.extract::<String>()?)? + 1
         };
-        return Ok(AxisSel::Many((lo..end).collect()));
+        return Ok(AxisSel::Many(stepped(lo, end, step)));
     }
     Err(PyTypeError::new_err(
         "loc column selector must be a name, name list, or name slice",
@@ -520,7 +522,7 @@ pub(crate) fn split_row_col<'py>(
     Ok((tup.get_item(0)?, tup.get_item(1)?))
 }
 
-#[pyclass]
+#[pyclass(module = "volas_rs")]
 pub struct DataFrameILoc {
     pub(crate) parent: Py<PyDataFrame>,
 }
@@ -622,14 +624,48 @@ pub(crate) fn slice_rows(df: &DataFrame, slice: &Bound<'_, PySlice>) -> PyResult
     }
 }
 
-/// The rows a label slice (`df.loc[lo:hi]`, both bounds inclusive) selects.
-pub(crate) fn label_rows(index: &Index, slice: &Bound<'_, PySlice>) -> PyResult<RowSel> {
-    let (lo, hi) = label_bounds(slice, index)?;
-    let (a, b) = index.label_slice(lo.as_ref(), hi.as_ref()).map_err(pyerr)?;
-    Ok(RowSel::Range(a, b))
+/// The step of a label slice: 1 when absent. A zero step is a `ValueError` and a
+/// non-integer step a `TypeError`, as for a Python sequence.
+pub(crate) fn slice_step(slice: &Bound<'_, PySlice>) -> PyResult<isize> {
+    let step = slice.getattr("step")?;
+    if step.is_none() {
+        return Ok(1);
+    }
+    if step.is_instance_of::<pyo3::types::PyBool>() {
+        return Err(PyTypeError::new_err("slice step must be an integer"));
+    }
+    match step.extract::<isize>().map_err(|_| PyTypeError::new_err("slice step must be an integer"))? {
+        0 => Err(PyValueError::new_err("slice step cannot be zero")),
+        step => Ok(step),
+    }
 }
 
-/// The two bounds of a label slice (`None` for an open end), each tagged with
+/// Every `step`-th position of `[a, b)`: from `a` upwards for a positive step, from
+/// `b - 1` downwards for a negative one (pandas' label-slice rule: the bounds select
+/// the rows, the step then walks them).
+pub(crate) fn stepped(a: usize, b: usize, step: isize) -> Vec<usize> {
+    let b = b.max(a);
+    match step > 0 {
+        true => (a..b).step_by(step.unsigned_abs()).collect(),
+        false => (a..b).rev().step_by(step.unsigned_abs()).collect(),
+    }
+}
+
+/// The rows a label slice (`df.loc[lo:hi:step]`, both bounds inclusive) selects — the
+/// one owner of label-slice semantics, for every `.loc` form and `df['a':'b']`. A
+/// negative step reads the slice from its far end: `start` is then the upper bound.
+pub(crate) fn label_rows(index: &Index, slice: &Bound<'_, PySlice>) -> PyResult<RowSel> {
+    let step = slice_step(slice)?;
+    let (lo, hi) = label_bounds(slice, index, step < 0)?;
+    let (a, b) = index.label_slice(lo.as_ref(), hi.as_ref()).map_err(pyerr)?;
+    Ok(match step {
+        1 => RowSel::Range(a, b),
+        step => RowSel::Positions(stepped(a, b, step)),
+    })
+}
+
+/// The lower and upper bound of a label slice (`None` for an open end; `reversed`, a
+/// negative step, makes `stop` the lower one), each tagged with
 /// whether it was written as a string — the one place a Python slice bound
 /// becomes a [`SliceBound`]. A bound of the other label kind (a string against a
 /// numeric index, an integer against a string index) is kept as written, so
@@ -639,9 +675,10 @@ pub(crate) fn label_rows(index: &Index, slice: &Bound<'_, PySlice>) -> PyResult<
 /// `'2024-01-02 10'`, …) names a period, as pandas reads it: a start bound is the
 /// period's first instant and a stop bound its last, so `df.loc['2024-01':'2024-02']`
 /// holds both whole months ([`Tz::period_of_text`](volas_core::Tz::period_of_text)).
-pub(crate) fn label_bounds(
+fn label_bounds(
     slice: &Bound<'_, PySlice>,
     index: &Index,
+    reversed: bool,
 ) -> PyResult<(Option<SliceBound>, Option<SliceBound>)> {
     let bound = |obj: Bound<'_, PyAny>, stop: bool| -> PyResult<Option<SliceBound>> {
         if obj.is_none() {
@@ -688,14 +725,15 @@ pub(crate) fn label_bounds(
             SliceBound::exact(label)
         }))
     };
-    Ok((
-        bound(slice.getattr("start")?, false)?,
-        bound(slice.getattr("stop")?, true)?,
-    ))
+    let (lower, upper) = match reversed {
+        true => (slice.getattr("stop")?, slice.getattr("start")?),
+        false => (slice.getattr("start")?, slice.getattr("stop")?),
+    };
+    Ok((bound(lower, false)?, bound(upper, true)?))
 }
 
 /// `df.loc[...]` label indexer.
-#[pyclass]
+#[pyclass(module = "volas_rs")]
 pub struct DataFrameLoc {
     pub(crate) parent: Py<PyDataFrame>,
 }
@@ -748,18 +786,18 @@ impl DataFrameLoc {
 }
 
 /// `df.iat[i, j]` scalar access by position.
-#[pyclass]
+#[pyclass(module = "volas_rs")]
 pub struct DataFrameIat {
     pub(crate) parent: Py<PyDataFrame>,
 }
 
 #[pymethods]
 impl DataFrameIat {
-    fn __getitem__(&self, py: Python<'_>, key: (isize, isize)) -> PyResult<Py<PyAny>> {
+    fn __getitem__(&self, py: Python<'_>, key: (Position, Position)) -> PyResult<Py<PyAny>> {
         let pf = self.parent.try_borrow(py)?;
         let view = pf.read()?;
-        let i = norm_idx(key.0, view.rows())?;
-        let (col, at) = view.cells(norm_idx(key.1, view.width())?);
+        let i = norm_idx(key.0 .0, view.rows())?;
+        let (col, at) = view.cells(norm_idx(key.1 .0, view.width())?);
         np_scalar_to_py(py, col, at + i)
     }
 
@@ -767,12 +805,12 @@ impl DataFrameIat {
     fn __setitem__(
         &self,
         py: Python<'_>,
-        key: (isize, isize),
+        key: (Position, Position),
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let mut pf = self.parent.try_borrow_mut(py)?;
-        let i = norm_idx(key.0, pf.meta().range().1)?;
-        let j = norm_idx(key.1, pf.inner.width())?;
+        let i = norm_idx(key.0 .0, pf.meta().range().1)?;
+        let j = norm_idx(key.1 .0, pf.inner.width())?;
         let target = pf.inner.columns()[j].dtype();
         let val = scalar_to_column(value, target)?;
         pf.write_cells(vec![(j, vec![i], val)])
@@ -780,7 +818,7 @@ impl DataFrameIat {
 }
 
 /// `df.at[label, col]` scalar access by label + column name.
-#[pyclass]
+#[pyclass(module = "volas_rs")]
 pub struct DataFrameAt {
     pub(crate) parent: Py<PyDataFrame>,
 }
@@ -814,7 +852,7 @@ impl DataFrameAt {
 }
 
 /// `series.loc[...]` label indexer.
-#[pyclass]
+#[pyclass(module = "volas_rs")]
 pub struct SeriesLoc {
     pub(crate) inner: Series,
 }
@@ -823,13 +861,7 @@ pub struct SeriesLoc {
 impl SeriesLoc {
     fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         if let Ok(slice) = key.downcast::<PySlice>() {
-            let (lo, hi) = label_bounds(slice, self.inner.index())?;
-            let (a, b) = self
-                .inner
-                .index()
-                .label_slice(lo.as_ref(), hi.as_ref())
-                .map_err(pyerr)?;
-            let positions: Vec<usize> = (a..b).collect();
+            let positions = label_rows(self.inner.index(), slice)?.positions();
             let index = Arc::new(self.inner.index().take(&positions).map_err(pyerr)?);
             let data = self.inner.data().take(&positions);
             return Ok(Py::new(

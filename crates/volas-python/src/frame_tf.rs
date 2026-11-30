@@ -242,6 +242,20 @@ impl TfState {
         }))
     }
 
+    /// What a serializer carries of this state: the time frame, the aggregators, the
+    /// open period's fine bars, and whether the forming row still awaits its first
+    /// fold. The rest is derived from these and formed again by the next fold.
+    pub(crate) fn carried(&self) -> (TimeFrame, &AggSpec, Option<&DataFrame>, bool) {
+        (self.time_frame, &self.cumulators, self.open.as_ref().map(OpenPeriod::bars), self.refold_next)
+    }
+
+    /// The state [`carried`](Self::carried) describes, its derived parts left to the
+    /// next fold (as a renamed or re-zoned state leaves them).
+    pub(crate) fn restored(time_frame: TimeFrame, cumulators: AggSpec, open: Option<DataFrame>, refold_next: bool) -> PyResult<TfState> {
+        let open = open.map(OpenPeriod::new).transpose().map_err(pyerr)?;
+        Ok(TfState { time_frame, cumulators, open, open_key: None, aggregate: None, fold_plan: None, refold_next })
+    }
+
     /// The target time frame.
     pub(crate) fn time_frame(&self) -> TimeFrame {
         self.time_frame

@@ -157,6 +157,8 @@ entry below links into its guide.
 - [Quick start](https://github.com/kaelzhang/volas#quick-start)
 - [Usage](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#usage)
 - [Bounded rolling window](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#bounded-rolling-window)
+- [Copying and pickling](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#copying-and-pickling)
+- [Top-level functions (`read_csv`, `to_datetime`, …)](https://github.com/kaelzhang/volas/blob/main/docs/functions.md)
 - [Cumulation and DatetimeIndex](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#cumulation-and-datetimeindex)
 - [TimeFrame](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#timeframe)
 - [Syntax of directive](https://github.com/kaelzhang/volas/blob/main/docs/directives.md#syntax-of-directive)

@@ -104,8 +104,9 @@ fn date_column(cells: &StrBuffer, parse: &DateParse, na: &HashSet<String>) -> Re
     cells
         .iter()
         .map(|cell| {
+            // a missing-value token matches the cell as written; a blank cell is no date
             let t = cell.trim();
-            if t.is_empty() || na.contains(t) {
+            if t.is_empty() || na.contains(cell) {
                 return Ok(datetime::NAT);
             }
             match parse {
@@ -126,13 +127,13 @@ pub fn read_csv_table(path: impl AsRef<Path>, opts: &ReadCsvOptions) -> Result<C
         .delimiter(opts.delimiter)
         .has_headers(opts.has_header)
         .from_path(path)
-        .map_err(|e| VolasError::Value(format!("cannot open CSV {path:?}: {e}")))?;
+        .map_err(|e| csv_error(e, path, &format!("cannot open CSV {path:?}")))?;
 
     // Resolve the header / column count up front so a data-less file still
     // yields the right number of (empty) columns.
     let mut headers: Vec<String> = if opts.has_header {
         rdr.headers()
-            .map_err(|e| VolasError::Value(format!("bad CSV header: {e}")))?
+            .map_err(|e| csv_error(e, path, "bad CSV header"))?
             .iter()
             .enumerate()
             // An empty header field becomes `Unnamed: {i}` (pandas parity) — e.g.
@@ -176,7 +177,7 @@ pub fn read_csv_table(path: impl AsRef<Path>, opts: &ReadCsvOptions) -> Result<C
         .map(|_| StrBufferBuilder::with_capacity(0)).collect();
     let mut rec = csv::StringRecord::new();
     while rdr.read_record(&mut rec)
-        .map_err(|e| VolasError::Value(format!("bad CSV record: {e}")))?
+        .map_err(|e| csv_error(e, path, "bad CSV record"))?
     {
         if raw.is_empty() {
             ncol = rec.len();
@@ -191,6 +192,16 @@ pub fn read_csv_table(path: impl AsRef<Path>, opts: &ReadCsvOptions) -> Result<C
         headers = (0..ncol).map(|i| i.to_string()).collect();
     }
     Ok(CsvTable { headers, cells: raw.into_iter().map(StrBufferBuilder::finish).collect(), na: na_set })
+}
+
+/// A CSV reader failure on `path`: the operating system's refusal of the file
+/// (missing, unreadable, a directory) is an I/O error carrying its error number; any
+/// other failure (malformed content) is a bad value, described by `what`.
+fn csv_error(error: csv::Error, path: &Path, what: &str) -> VolasError {
+    match error.kind() {
+        csv::ErrorKind::Io(io) => VolasError::io(io, path),
+        _ => VolasError::Value(format!("{what}: {error}")),
+    }
 }
 
 /// The effective set of missing-value tokens for these options.
@@ -253,8 +264,10 @@ fn infer_column(cells: StrBuffer, na: &HashSet<String>) -> Result<Column> {
     let mut valid = Validity::dense();
     let mut exact = String::new();
     for (i, cell) in cells.iter().enumerate() {
+        // A missing-value token matches the cell as written (pandas): whitespace is
+        // data, so `" "` is a string, and only a number / bool is read trimmed.
         let t = cell.trim();
-        if na.contains(t) {
+        if na.contains(cell) {
             valid.set(i, n, false)?;
             inferred.missing();
             continue;

@@ -27,6 +27,12 @@ impl NaType {
     fn __repr__(&self) -> &'static str {
         "<NA>"
     }
+    /// `pickle` / `copy` support: `NA` is the one object `volas_rs.NA` names, so it
+    /// reduces to that name — and `pickle`, `copy.copy` and `copy.deepcopy` all give
+    /// back the singleton itself (a container holding it stays copyable).
+    fn __reduce__(&self) -> &'static str {
+        "NA"
+    }
     // pandas' NA raises on truthiness; mirror it so `if s[i]:` can't silently
     // treat a missing value as False.
     fn __bool__(&self) -> PyResult<bool> {
@@ -45,16 +51,45 @@ pub(crate) fn na(py: Python<'_>) -> Py<PyAny> {
 
 /// A timedelta operand as nanoseconds: an `np.timedelta64` in any unit (scaled
 /// exactly by the core unit owner — its `NaT`, a calendar unit, or a duration past
-/// the i64 range raise) or a raw integer nanosecond count. Backs `Timestamp`
-/// `+` / `-` arithmetic.
+/// the i64 range raise), a `datetime.timedelta` (a `pd.Timedelta` included, to its
+/// nanosecond) or a raw integer nanosecond count — never a bool (`True` is not
+/// "1 ns"). Any other operand is a `TypeError`. Backs `Timestamp` `+` / `-`
+/// arithmetic.
 fn delta_ns(delta: &Bound<'_, PyAny>) -> PyResult<i64> {
+    let unsupported = || {
+        PyTypeError::new_err(
+            "a Timestamp operand must be an np.timedelta64, a datetime.timedelta or an integer ns count",
+        )
+    };
+    if crate::convert::is_bool_scalar(delta) {
+        return Err(unsupported());
+    }
     if let Ok(n) = delta.extract::<i64>() {
         return Ok(n);
     }
-    let (unit, count, raw) = numpy_time_value(delta, "m").ok_or_else(|| {
-        PyTypeError::new_err("a Timestamp operand must be an np.timedelta64 or an integer ns count")
-    })??;
+    if delta.is_instance_of::<pyo3::types::PyDelta>() {
+        return timedelta_ns(delta);
+    }
+    let (unit, count, raw) = numpy_time_value(delta, "m").ok_or_else(unsupported)??;
     datetime::timedelta64_to_ns(raw, &unit, count).map_err(pyerr)
+}
+
+/// A `datetime.timedelta` as nanoseconds, exactly, from its normalized components
+/// (plus the `nanoseconds` a `pd.Timedelta` carries); a duration past the i64
+/// nanosecond range is an `OverflowError`.
+fn timedelta_ns(delta: &Bound<'_, PyAny>) -> PyResult<i64> {
+    let field = |name: &str| -> PyResult<i64> { delta.getattr(name)?.extract() };
+    let nanos = if delta.hasattr("nanoseconds")? { field("nanoseconds")? } else { 0 };
+    let (days, seconds, micros) = (field("days")?, field("seconds")?, field("microseconds")?);
+    days.checked_mul(86_400)
+        .and_then(|s| s.checked_add(seconds))
+        .and_then(|s| s.checked_mul(1_000_000))
+        .and_then(|us| us.checked_add(micros))
+        .and_then(|us| us.checked_mul(1_000))
+        .and_then(|ns| ns.checked_add(nanos))
+        .ok_or_else(|| pyo3::exceptions::PyOverflowError::new_err(
+            "the timedelta is outside the int64 nanosecond range",
+        ))
 }
 
 /// ``volas.Timestamp(value, tz=None)`` — a typed datetime label carrying its own
@@ -83,7 +118,7 @@ fn delta_ns(delta: &Bound<'_, PyAny>) -> PyResult<i64> {
 ///
 ///     ts = volas.Timestamp('2021-01-04 09:30', tz='America/New_York')
 ///     df.at[ts, 'close']    # matches the right row across timezones
-#[pyclass(name = "Timestamp")]
+#[pyclass(name = "Timestamp", module = "volas_rs")]
 pub struct PyTimestamp {
     /// UTC epoch-ns (the absolute instant).
     pub(crate) ns: i64,
@@ -476,8 +511,10 @@ impl PyTimestamp {
         }
     }
 
-    /// `ts + delta` where `delta` is an `np.timedelta64` or an integer count of
-    /// nanoseconds, yielding a Timestamp (pandas `Timestamp + Timedelta`).
+    /// `ts + delta` where `delta` is an `np.timedelta64`, a `datetime.timedelta`
+    /// (a `pd.Timedelta` included) or an integer count of nanoseconds, yielding a
+    /// Timestamp (pandas `Timestamp + Timedelta`); any other operand — a bool
+    /// included — is unsupported (`TypeError`).
     /// Overflow raises — arithmetic is a constructor boundary (D2), so a wrapped
     /// result can never resurrect the NaT sentinel or a bogus 1677/2262 instant.
     fn __add__(&self, delta: &Bound<'_, PyAny>) -> PyResult<PyTimestamp> {
@@ -485,12 +522,23 @@ impl PyTimestamp {
         Ok(PyTimestamp { ns, tz: self.tz.clone() })
     }
 
-    /// `ts - other`: another Timestamp gives the `np.timedelta64` difference; an
-    /// `np.timedelta64` / nanosecond count gives a shifted Timestamp. Both are
-    /// checked like `__add__` — a difference that exceeds the i64 ns range (or
-    /// lands on the NaT sentinel) raises instead of wrapping.
+    /// `delta + ts`: addition commutes, so `timedelta(hours=1) + ts` is `ts + ...`.
+    fn __radd__(&self, delta: &Bound<'_, PyAny>) -> PyResult<PyTimestamp> {
+        self.__add__(delta)
+    }
+
+    /// `ts - other`: another Timestamp gives the `np.timedelta64` difference (a
+    /// tz-naive and a tz-aware one have none: `TypeError`, as they cannot be
+    /// ordered either); a timedelta as `__add__` takes it gives a shifted
+    /// Timestamp. Both are checked like `__add__` — a difference that exceeds the
+    /// i64 ns range (or lands on the NaT sentinel) raises instead of wrapping.
     fn __sub__<'py>(&self, py: Python<'py>, other: &Bound<'py, PyAny>) -> PyResult<Py<PyAny>> {
         if let Ok(o) = other.extract::<PyRef<PyTimestamp>>() {
+            if o.tz.is_aware() != self.tz.is_aware() {
+                return Err(PyTypeError::new_err(
+                    "Cannot subtract tz-naive and tz-aware timestamps",
+                ));
+            }
             // a difference past the i64 range, or one on the NaT sentinel, raises
             let delta = datetime::instant(self.ns.checked_sub(o.ns)).map_err(pyerr)?;
             return Ok(py
@@ -707,6 +755,10 @@ pub(crate) fn parse_label(key: &Bound<'_, PyAny>, index: &Index) -> PyResult<Lab
             .map(Label::Str)
             .map_err(|_| PyKeyError::new_err("label must be a string for a string index")),
         IndexKind::Datetime(_, tz) => crate::convert::parse_label_in_tz(key, tz).map(Label::I64),
+        // an integer past int64 equals no label of an integer index: it is absent
+        _ if key.is_instance_of::<pyo3::types::PyInt>() && key.extract::<i64>().is_err() => {
+            Err(PyKeyError::new_err("label not found"))
+        }
         _ => crate::convert::parse_label_in_tz(key, &Tz::Naive).map(Label::I64),
     }
 }

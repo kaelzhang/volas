@@ -27,7 +27,7 @@ use crate::pyerr;
 
 /// The object returned by ``Series.dt``; the getter guarantees the column is
 /// ``datetime64[ns]``.
-#[pyclass(name = "DatetimeAccessor")]
+#[pyclass(name = "DatetimeAccessor", module = "volas_rs")]
 pub struct PyDt {
     pub(crate) series: Series,
 }

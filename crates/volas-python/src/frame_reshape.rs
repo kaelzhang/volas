@@ -149,6 +149,11 @@ impl PyDataFrame {
                 )))
             }
         };
+        if !matches!(axis, 0 | 1) {
+            return Err(PyValueError::new_err(format!(
+                "No axis named {axis} for object type DataFrame"
+            )));
+        }
         if axis == 1 {
             // a cached directive may be named by any spelling of it
             let drop_names: Vec<String> = labels

@@ -74,6 +74,20 @@ impl WindowState {
         })
     }
 
+    /// The retention of a `window`-row frame with a `lookback`-row margin that keeps the
+    /// `declared` columns — a serialized frame's ([`declared`](Self::declared)).
+    pub(crate) fn restored(window: usize, lookback: usize, declared: Vec<String>) -> PyResult<WindowState> {
+        if window == 0 {
+            return Err(PyValueError::new_err("window must be a positive integer"));
+        }
+        Ok(WindowState { declared, ..WindowState::new(window, lookback)? })
+    }
+
+    /// The columns the frame keeps by declaration (canonical names).
+    pub(crate) fn declared(&self) -> &[String] {
+        &self.declared
+    }
+
     /// The window and its margin, `window + max_lookback` rows: the rows its labels stay
     /// unique over.
     pub(crate) fn window_and_margin(&self) -> usize {

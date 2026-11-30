@@ -752,6 +752,24 @@
     }
 
     #[test]
+    fn a_column_less_frame_with_rows_keeps_them_against_a_column_of_another_length() {
+        let index = Index::new(None, IndexKind::Datetime(vec![10, 20, 30], crate::Tz::Naive)).unwrap();
+        let source = DataFrame::new(vec!["close".into()], vec![Column::i64(vec![1, 2, 3])], Some(index)).unwrap();
+        let mut projected = source.project(&[], 0, source.height()).unwrap();
+        let refused = projected.set_column("short", Column::i64(vec![99])).unwrap_err();
+        assert!(matches!(&refused, VolasError::Shape(why) if why.contains("length 1 but frame height is 3")), "{refused}");
+        assert_eq!((projected.width(), projected.height()), (0, 3));
+        assert_eq!(projected.index().to_i64_labels(), vec![10, 20, 30]);
+        // only a frame with neither rows nor columns takes its first column's length —
+        // an empty one included, under the index it has
+        let mut empty = DataFrame::new(vec![], vec![], None).unwrap();
+        let labels = Arc::clone(empty.index());
+        empty.set_column("x", Column::f64(vec![])).unwrap();
+        assert_eq!((empty.width(), empty.height()), (1, 0));
+        assert!(Arc::ptr_eq(empty.index(), &labels));
+    }
+
+    #[test]
     fn replacement_before_an_unmaterializable_tail_preserves_write_metadata() {
         let index = Index::new(None, IndexKind::Range { start: 0, len: i64::MAX as usize + 1 }).unwrap();
         let mut target = DataFrame::new(vec![], vec![], Some(index)).unwrap();

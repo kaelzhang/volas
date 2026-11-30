@@ -112,8 +112,8 @@ impl PySeries {
 
     /// Anchor a NAIVE DatetimeIndex's wall-clock in `tz` (pandas `tz_localize`)
     /// — the Series-level mirror of `df.tz_localize` (F27).
-    pub(crate) fn tz_localize(&self, py: Python<'_>, tz: &str) -> PyResult<PySeries> {
-        let tzv = crate::timezone::parse(py, tz)?;
+    pub(crate) fn tz_localize(&self, tz: &Bound<'_, PyAny>) -> PyResult<PySeries> {
+        let tzv = tz_from_py(tz)?;
         let df = volas_core::DataFrame::new(
             vec![self.inner.name().map(str::to_owned).unwrap_or_else(|| "x".to_string())],
             vec![self.inner.data().clone()],
@@ -133,8 +133,8 @@ impl PySeries {
 
     /// Restate an AWARE DatetimeIndex in another zone (pandas `tz_convert`) —
     /// the Series-level mirror of `df.tz_convert` (F27).
-    pub(crate) fn tz_convert(&self, py: Python<'_>, tz: &str) -> PyResult<PySeries> {
-        let tzv = crate::timezone::parse(py, tz)?;
+    pub(crate) fn tz_convert(&self, tz: &Bound<'_, PyAny>) -> PyResult<PySeries> {
+        let tzv = tz_from_py(tz)?;
         let df = volas_core::DataFrame::new(
             vec![self.inner.name().map(str::to_owned).unwrap_or_else(|| "x".to_string())],
             vec![self.inner.data().clone()],

@@ -59,8 +59,11 @@ impl PySeries {
     }
 
     /// Replace every cell equal to `to_replace` with `value`, dtype-preserving
-    /// (pandas scalar `replace`). Unmatched dtypes stay unchanged; a matched
-    /// replacement that cannot be stored raises.
+    /// (pandas scalar `replace`). A `to_replace` of another kind than the column
+    /// matches no cell, so the column is unchanged: a `str` column matches text only;
+    /// a datetime column an instant (`Timestamp`, `datetime`, `np.datetime64`) or
+    /// text that reads as a datetime, never a number; any other column neither text
+    /// nor an instant. A matched replacement that cannot be stored raises.
     pub(crate) fn replace(
         &self,
         to_replace: &Bound<'_, PyAny>,
@@ -72,7 +75,13 @@ impl PySeries {
             Column::na_of(dtype, 1)
         } else {
             let is_text = to_replace.extract::<String>().is_ok();
-            if dtype != volas_core::DType::Datetime && (dtype == volas_core::DType::Utf8) != is_text {
+            let is_instant = crate::coerce::is_datetime_like(to_replace);
+            let matches_kind = match dtype {
+                volas_core::DType::Utf8 => is_text,
+                volas_core::DType::Datetime => is_instant || (is_text && parse_ts(to_replace).is_ok()),
+                _ => !is_text && !is_instant,
+            };
+            if !matches_kind {
                 return col_to_series(&self.inner, self.inner.data().clone());
             }
             cmp_scalar_col(to_replace, dtype, 1)?

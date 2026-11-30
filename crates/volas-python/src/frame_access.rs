@@ -42,15 +42,21 @@ struct Computed {
 /// classified by its Python type, never by whether it converts to a number: a Python
 /// `int` / `float` / `bool` / `str` (an int an exact int64), a NumPy scalar
 /// (`np.generic`, keeping its width: `np.int32` an int32 column) or a 0-d array (its
-/// one element, likewise). An array (any dimension but 0), a list or a tuple is a
-/// sequence of values: `None`.
+/// one element, likewise), an instant (a `Timestamp` / `datetime` / `date`: a
+/// datetime column) or a missing value (`None` / `volas.NA`: a float64 column of
+/// `NaN`, the dtype a column of no present value has). An array (any dimension but
+/// 0), a list or a tuple is a sequence of values: `None`.
 fn scalar_cell(value: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
-    use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PyString};
+    use pyo3::types::{PyBool, PyDate, PyFloat, PyInt, PyList, PyString};
     let py = value.py();
     if value.is_instance_of::<PyBool>()
         || value.is_instance_of::<PyInt>()
         || value.is_instance_of::<PyFloat>()
         || value.is_instance_of::<PyString>()
+        || value.is_instance_of::<PyDate>()
+        || value.extract::<PyRef<PyTimestamp>>().is_ok()
+        || value.is_none()
+        || value.is(na(py).bind(py))
     {
         return pyany_to_column(&PyList::new(py, [value])?.into_any()).map(Some);
     }
@@ -80,16 +86,25 @@ impl PyDataFrame {
     /// On a bounded (`window=`) frame a column assignment writes the visible rows only:
     /// the hidden margin keeps its history. Copy-on-write: a prior `copy()` is unaffected.
     pub(crate) fn __setitem__(
-        &mut self,
+        slf: &Bound<'_, Self>,
         key: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
+        // `df[df] = v`: the condition is this frame, which the write below borrows
+        // exclusively — so it is read through a copy taken first (sharing its buffers).
+        let own = match slf.is(key) {
+            true => Some(Py::new(slf.py(), slf.borrow().copy())?),
+            false => None,
+        };
+        let key = own.as_ref().map_or(key, |cond| cond.bind(slf.py()).as_any());
+        let mut this = slf.borrow_mut();
+        let this = &mut *this;
         // Boolean-mask assignment with a scalar fill: df[mask] = v
-        if let Some(mask) = bool_mask_key(key, || Ok(self.meta().labels().index()))? {
-            return self.assign_row_mask(&mask.values(), value);
+        if let Some(mask) = bool_mask_key(key, || Ok(this.meta().labels().index()))? {
+            return this.assign_row_mask(&mask.values(), value);
         }
         if let Ok(cond) = key.extract::<PyRef<PyDataFrame>>() {
-            return self.assign_cell_mask(&cond, value);
+            return this.assign_cell_mask(&cond, value);
         }
         // Column assignment: df[name] = value
         let name: String = key.extract().map_err(|_| {
@@ -97,11 +112,11 @@ impl PyDataFrame {
         })?;
         // The values of the visible rows: a Series (aligned with them), one cell broadcast
         // over them, or an array-like of their length.
-        let rows = self.logical_range().1;
+        let rows = this.logical_range().1;
         let values = if let Ok(s) = value.extract::<PyRef<PySeries>>() {
-            match &self.window {
-                None => require_aligned(self.inner.index(), s.inner.index())?,
-                Some(_) => self
+            match &this.window {
+                None => require_aligned(this.inner.index(), s.inner.index())?,
+                Some(_) => this
                     .meta()
                     .labels()
                     .index()
@@ -114,24 +129,24 @@ impl PyDataFrame {
         } else {
             pyany_to_column(value)?
         };
-        let col = self.whole_column(&name, values)?;
+        let col = this.whole_column(&name, values)?;
         // A data column under a name a cached directive reads as a command is refused;
         // replacing a column stales the caches that may read it (inside `set_column`).
-        if !self.inner.has_column(&name) || self.inner.is_computed(&name) {
-            self.check_new_data_column(&name)?;
+        if !this.inner.has_column(&name) || this.inner.is_computed(&name) {
+            this.check_new_data_column(&name)?;
         }
         // A time-frame frame takes the column through its one write entry: the open
         // period follows the forming cell it leaves, or the write is refused unchanged.
-        match self.tf.as_mut() {
+        match this.tf.as_mut() {
             Some(tfs) => {
-                let mut next = self.inner.clone(); // shares every buffer the write keeps
+                let mut next = this.inner.clone(); // shares every buffer the write keeps
                 next.set_column(&name, col).map_err(pyerr)?;
                 tfs.write(TfWrite::Frame {
-                    inner: &mut self.inner,
+                    inner: &mut this.inner,
                     next,
                 })?
             }
-            None => self.inner.set_column(&name, col).map_err(pyerr)?,
+            None => this.inner.set_column(&name, col).map_err(pyerr)?,
         }
         Ok(())
     }

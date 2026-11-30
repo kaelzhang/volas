@@ -20,6 +20,26 @@ s.name                 # 'close'
 df['ma:5 > ma:20']     # a directive likewise returns a Series (here a bool one)
 ```
 
+NumPy's reduction functions are the Series methods: `np.sum(s)`, `np.mean(s)`,
+`np.min(s)`, `np.max(s)`, `np.prod(s)`, `np.any(s)` and `np.all(s)` skip missing
+values exactly like `s.sum()` …, and `np.std(s)` / `np.var(s)` are the population
+forms `s.std(ddof=0)` / `s.var(ddof=0)` (NumPy's default `ddof`; the methods default
+to the sample form, `ddof=1`). The methods accept what NumPy passes — `axis=None` or
+`0`, `dtype=None`, `out=None` — and raise for anything else. A binary operator takes
+an equal-length 1-D array, list or tuple on either side, paired by position
+(`s + arr`, `arr + s`, `s > arr`, `np.float64(2) * s`), and returns a `Series`; a
+ufunc called by name (`np.sqrt(s)`, `np.isnan(s)`) takes the values and returns an
+array.
+
+```py
+import numpy as np
+
+assert np.sum(s) == s.sum() and np.std(s) == s.std(ddof=0)
+arr = np.ones(len(s))
+assert (arr + s).equals(s + arr)        # a Series from either side
+assert (-s).equals(s * -1)              # unary minus keeps the dtype
+```
+
 Beyond pandas, a `Series` also exposes the 15 TA-Lib **Math Transform** functions
 as methods — `acos` `asin` `atan` `ceil` `cos` `cosh` `exp` `floor` `ln`
 `log10` `sin` `sinh` `sqrt` `tan` `tanh`:
@@ -135,6 +155,21 @@ Notes:
   positions (no fill, no float collapse), use the Arrow path (`series.to_arrow()` carries
   the null bitmap) or `series.to_pandas(dtype_backend='numpy_nullable')`; the NA mask
   alone is `series.isna().to_numpy()`.
+
+(series-to-pandas)=
+## series.to_pandas(dtype_backend='numpy') -> pandas.Series
+
+Export to a `pandas.Series` — the single-column form of
+[`df.to_pandas`](dataframe-api.md#dfto_pandasdtype_backendnumpy---pandasdataframe),
+with the same **dtype_backend** (`'numpy'`, or the lossless `'numpy_nullable'`): the
+values as that method exports the column, the index in its own zone, and the name.
+pandas is imported lazily, here only.
+
+<!-- doc-example: illustrative -->
+```py
+series.to_pandas()                                  # 'numpy' backend: a missing int -> float64 + NaN
+series.to_pandas(dtype_backend='numpy_nullable')    # masked Int64 / boolean / string, pd.NA kept
+```
 
 (series-to-arrow)=
 ## series.to_arrow() -> pyarrow.Array

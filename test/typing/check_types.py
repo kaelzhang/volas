@@ -8,6 +8,9 @@ file also executes cleanly as a smoke test. Not collected by pytest (no ``test_`
 
 from __future__ import annotations
 
+import copy
+import datetime
+import zoneinfo
 from collections.abc import Sequence
 from typing import Any, Literal, assert_type
 
@@ -97,3 +100,29 @@ assert_type(volas_rs._directive_facts("ema:2", shadow=None)["position"], bool)
 def check_optional_fact_columns(columns: Sequence[str] | None) -> None:
     # A caller's optional schema must also resolve across both overloads.
     volas_rs._directive_facts("ema:2", columns, shadow=None)
+
+
+# NumPy-delegated reduction arguments, negation and the single-column pandas export.
+assert_type(s.std(ddof=0), np.float64)
+assert_type(s.sum(axis=0), np.float64 | np.int64)
+assert_type(s.any(axis=None), np.bool_)
+assert_type(-s, Series)
+assert_type(s.to_pandas(), Any)
+
+# Timestamp arithmetic: a duration shifts it (from either side), another Timestamp
+# gives their difference.
+ts = Timestamp("2021-01-01")
+assert_type(ts + datetime.timedelta(hours=1), Timestamp)
+assert_type(ts - np.timedelta64(1, "s"), Timestamp)
+assert_type(ts - ts, np.timedelta64)
+
+# copy / deepcopy keep the class.
+assert_type(copy.copy(df), DataFrame)
+assert_type(copy.deepcopy(s), Series)
+
+
+def check_zone_arguments(frame: DataFrame, zone: zoneinfo.ZoneInfo) -> None:
+    # A zone is a name or a tzinfo, wherever one is taken.
+    assert_type(frame.tz_localize(zone), DataFrame)
+    assert_type(frame["close"].tz_convert("UTC"), Series)
+    assert_type(volas.read_csv("x.csv", index_col=False, tz=zone), DataFrame)

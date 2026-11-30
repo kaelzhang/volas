@@ -6,7 +6,7 @@ use volas_core::DataFrame;
 #[allow(unused_imports)]
 use crate::*;
 
-#[pyclass(name = "RollingFrame")]
+#[pyclass(name = "RollingFrame", module = "volas_rs")]
 pub struct PyRollingFrame {
     pub(crate) frame: DataFrame,
     pub(crate) window: usize,
@@ -15,14 +15,14 @@ pub struct PyRollingFrame {
 }
 
 /// `df.expanding()` — per-numeric-column expanding aggregation -> DataFrame.
-#[pyclass(name = "ExpandingFrame")]
+#[pyclass(name = "ExpandingFrame", module = "volas_rs")]
 pub struct PyExpandingFrame {
     pub(crate) frame: DataFrame,
     pub(crate) min_periods: usize,
 }
 
 /// `df.ewm(...)` — per-numeric-column EW aggregation -> DataFrame.
-#[pyclass(name = "EwmFrame")]
+#[pyclass(name = "EwmFrame", module = "volas_rs")]
 pub struct PyEwmFrame {
     pub(crate) frame: DataFrame,
     pub(crate) alpha: f64,

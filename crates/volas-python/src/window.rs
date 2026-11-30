@@ -252,14 +252,14 @@ impl WinSpec {
 /// `s.rolling(window)` — fixed-window aggregation, pandas semantics (NaN
 /// skipped, `min_periods` gates each cell, `center=True` labels the window at
 /// its center). Compatibility surface — prefer directives in live systems.
-#[pyclass(name = "Rolling")]
+#[pyclass(name = "Rolling", module = "volas_rs")]
 pub struct PyRolling {
     pub(crate) series: Series,
     pub(crate) spec: WinSpec,
 }
 
 /// `s.expanding()` — the cumulative (all-history) window aggregator.
-#[pyclass(name = "Expanding")]
+#[pyclass(name = "Expanding", module = "volas_rs")]
 pub struct PyExpanding {
     pub(crate) series: Series,
     pub(crate) spec: WinSpec,
@@ -268,7 +268,7 @@ pub struct PyExpanding {
 /// `s.ewm(...)` — the exponentially-weighted aggregator (pandas `ewm`):
 /// exactly one of `com` / `span` / `halflife` / `alpha`, both `adjust` modes,
 /// both `ignore_na` modes.
-#[pyclass(name = "Ewm")]
+#[pyclass(name = "Ewm", module = "volas_rs")]
 pub struct PyEwm {
     pub(crate) series: Series,
     pub(crate) alpha: f64,

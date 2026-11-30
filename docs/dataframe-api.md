@@ -7,9 +7,11 @@ from volas import DataFrame, Series, read_csv, to_datetime, TimeFrame, Timestamp
 ```
 
 The sub-sections below follow volas's public surface in order: the `DataFrame`
-class, then its instance methods, its static methods, the other classes, and the
-top-level package functions — closing with the rest of the **pandas-compatible**
-API that behaves exactly as it does in pandas. (A top-level name imported from
+class, then its instance methods, its static methods and the other classes. The
+top-level package functions (`read_csv`, `to_datetime`, `directive_stringify`,
+`directive_lookback`) have [their own page](functions.md), and the rest of the
+**pandas-compatible** API that behaves exactly as it does in pandas is listed in
+[pandas-compatible API](pandas-compatibility.md). (A top-level name imported from
 `volas`, such as `read_csv`, is written without a `volas.` prefix.)
 
 ### DataFrame(data, columns=None, index=None, time_frame=None, cumulators=None, dtype=None, window=None, max_lookback=None)
@@ -627,6 +629,48 @@ time-frame frame's model is kept where the result is still a frame of its bars (
 its head is not a derivation: its cached columns stay cached, a recursion with the
 checkpoint of its history (see [What a bounded window computes](#bounded-rolling-window)).
 
+### Copying and pickling
+
+`df.copy()`, `copy.copy(df)` and `copy.deepcopy(df)` give the same independent copy:
+the data, the cached directive columns (still cached, still refreshed incrementally)
+and the time-frame / window state. Buffers are copy-on-write, so a copy costs
+O(columns) until one side is written.
+
+`pickle` carries the same across a process boundary — `multiprocessing`, `joblib`, a
+cache on disk. The unpickled frame has the same data, dtypes, index (its kind, name
+and zone), time frame (the open period's fine bars included), window and cached
+directive columns, and it continues like the copy: appending the same bars to both
+gives the same values, bit for bit. A `Series`, a `Row` and a `Timestamp` pickle with
+their index, label and zone. `volas.NA` and a `TimeFrame` come back as the very same
+object from `pickle`, `copy.copy` and `copy.deepcopy` alike, so a list of cells that
+holds `NA` can be copied and pickled.
+
+```py
+import copy, pickle
+
+df['ma:5']                                   # cache a directive
+clone = pickle.loads(pickle.dumps(df))       # e.g. sent to a worker process
+clone.is_computed('ma:5')                    # True — still cached, still refreshed
+assert clone.equals(df) and copy.deepcopy(df).equals(df)
+assert pickle.loads(pickle.dumps(volas.NA)) is volas.NA
+```
+
+**Wire format.** A pickle is the call `volas_rs._unpickle(state)`, where `state` is a
+`dict` of builtins and NumPy arrays. Its `'format'` entry is the wire-format
+**version** — currently `1` — and its `'type'` entry is `'DataFrame'`, `'Series'`,
+`'Row'` or `'Timestamp'`; a reader refuses any other `format` with a `ValueError`
+instead of guessing. A frame's state holds `names`, `columns` (each a
+`(dtype, values, valid)` triple: the dtype name, the stored values, and `None` or a
+bool array that is `False` at a missing cell), `index` (`kind`, `name`, the labels
+and `tz`), and what makes it continue: `origin`, `lead`, `computed` (per cached
+column its canonical directive, cursor, carried states and history checkpoint),
+`time_frame`, `window`, and `volas` — the version that wrote it. The carried states
+are a version's own, so a frame pickled **with cached directive columns** is read
+only by the volas version that wrote it (any other raises `ValueError`); to move data
+between versions, pickle the data columns (`df[[...]]` of them) and compute the
+directives again. A named zone is stored by its key and resolved in the reader's
+timezone database. As with every pickle, load only data you trust.
+
 ### df.to_numpy(dtype=None, na_value=...) -> np.ndarray
 
 The frame as a 2-D NumPy array (rows × columns). It tracks pandas except for one
@@ -720,6 +764,9 @@ The reverse bridge is [`DataFrame.from_pandas`](#dataframefrom_pandaspdf---dataf
 pdf = df.to_pandas()                                # 'numpy' backend (NaN-based)
 pdf = df.to_pandas(dtype_backend='numpy_nullable')  # lossless masked Int64 / boolean / string
 ```
+
+A single column exports the same way: `series.to_pandas(dtype_backend=...)` is the
+`pandas.Series` this method gives for that column, under its name and index.
 
 See [pandas interop](interop.md#pandas-interop) for the round-trip details.
 
@@ -869,135 +916,3 @@ does **not** check them:
   holds exactly those finer bars.
 
 See [Cumulation and DatetimeIndex](cumulation.md#cumulation-and-datetimeindex) for details.
-
-### read_csv(path, sep=',', header=True, parse_dates=None, index_col=None, na_values=None, keep_default_na=True, tz=None, date_unit=None) -> DataFrame
-
-A top-level function that reads a CSV file into a `DataFrame`, inferring per-column
-dtypes — a fast, pandas-subset CSV reader.
-
-- **path** `str | os.PathLike` the CSV file path — a string or any `os.PathLike`
-  (e.g. `pathlib.Path`).
-- **sep?** `str = ','` the field delimiter (a single character); `delimiter` is an
-  accepted alias.
-- **header?** `bool = True` `True` (or omitted) treats the first row as the header;
-  `False` / `None` means no header (columns are named `'0'`…`'n-1'`).
-- **parse_dates?** `list[str] | None = None` column names to parse into datetime
-  columns, from their text tokens (an all-missing column is all `NaT`).
-- **index_col?** `str | int | None = None` a column name or integer position to move
-  into the row index; applied *after* `parse_dates`, so naming a parsed date column
-  yields a `DatetimeIndex`.
-- **na_values?** `str | list[str] | None = None` extra missing-value tokens.
-- **keep_default_na?** `bool = True` also treat the default NA tokens as missing.
-- **tz?** `str | None = None` the timezone for the `index_col` datetime: a *naive* date
-  string is read in `tz` (stored UTC, the index tagged with `tz` — `'UTC'` included,
-  so the index is tz-aware); the column may also be listed in `parse_dates`. See
-  [Timezones](cumulation.md#timezones). Accepts either:
-  - a fixed UTC offset, e.g. `'+08:00'` / `'-05:00'`
-  - an IANA timezone name, e.g. `'America/New_York'` / `'Asia/Shanghai'` / `'UTC'`
-- **date_unit?** `str | None = None` read `index_col` as an epoch number in this unit,
-  exactly from its text (absolute UTC, a fractional epoch kept to the nearest
-  nanosecond; `tz` then only sets the display zone). One of `'s'` (seconds), `'ms'`
-  (milliseconds), `'us'` (microseconds) and `'ns'` (nanoseconds).
-
-<!-- doc-example: illustrative -->
-```py
-from volas import read_csv
-
-df = read_csv('klines.csv')                        # RangeIndex
-df = read_csv('klines.csv',
-              parse_dates=['time_key'],            # parse to datetime
-              index_col='time_key')                # -> DatetimeIndex
-df = read_csv('data.tsv', sep='\t', header=False,  # no header -> '0'..'n-1'
-              na_values=['NA', 'null'])
-```
-
-### to_datetime(obj, unit='ns', format=None) -> Series
-
-A top-level function that converts epoch numbers or datetime strings to a
-datetime `Series`, mirroring `pandas.to_datetime`. `obj` may be a `Series`, a 1-D
-NumPy array, or a list. A **missing** input (a float `NaN`, or a `volas.NA` in an
-int column) becomes `NaT`, like `pd.to_datetime`.
-
-- **obj** the values to convert — numeric epochs, datetime strings, or an
-  already-datetime `Series` (returned unchanged).
-- **unit?** `str = 'ns'` the epoch unit for **numeric** input (sub-unit fractions are
-  preserved, like `pd.to_datetime`). One of `'s'` (seconds), `'ms'` (milliseconds),
-  `'us'` (microseconds) and `'ns'` (nanoseconds, the default).
-- **format?** `str | None = None` an explicit datetime format for **string** input
-  (pandas `format=`, e.g. `'%Y-%m-%d %H:%M:%S'`) — faster and unambiguous; ignored for
-  numeric input. Any `strftime`/`strptime` directive string; `None` auto-infers. Every
-  parsed field is honored: an offset (`%z` / `%:z`) makes the value an absolute instant,
-  exactly like an offset-aware string without `format`; time fields the format omits
-  are zero. `%f` reads a fraction of a second of one to nine digits (`.5` is half a
-  second, as in Python and pandas) — the text `strftime('%f')` writes parses back to
-  the same instant. `%Z` (a zone *name*) raises `ValueError` — use a numeric offset.
-
-Empty, blank and missing string cells become `NaT` before format validation.
-An empty or all-missing string input therefore does not raise for an invalid
-format. Otherwise errors follow input order and name the first failing text.
-
-Naive strings parse as UTC and offset-aware strings (`…+08:00`) are absolute; the
-offset may follow a time or a bare date (`2024-01-01+08:00`). To
-*display* the resulting index in a zone, make it the index and tag the zone with
-`tz_localize` / `tz_convert` (see [Timezones](cumulation.md#timezones)).
-
-<!-- doc-example: setup
-df = DataFrame({'time': [1704187800, 1704187860], 'close': [100.0, 100.5]})
--->
-```py
-from volas import to_datetime
-
-# parse an epoch-seconds column to datetime, then make it the index
-df['time'] = to_datetime(df['time'], unit='s')
-df = df.set_index('time')                       # -> DatetimeIndex
-df = df.tz_localize('America/New_York')         # tag the display zone (see Timezones)
-```
-
-For an in-place, **truncating** cast (the NumPy / pandas `astype` idiom), use
-`df.astype({'time': 'datetime64[s]'})` instead.
-
-### directive_stringify(directive: str) -> str
-
-Get the canonical full name of a `directive` — the actual column name volas caches
-it under. The command name is lowercased, each argument is written as its value, and
-default arguments / series are dropped to save space, so every spelling of a directive
-has one name (see [Cached column names](directives.md#cached-column-names)).
-
-```py
-from volas import directive_stringify
-
-directive_stringify('kdj.j')
-# 'kdj.j'
-
-directive_stringify('kdj.j:9,3,2,100@high,close,close')
-# 'kdj.j:,,2,100@,close'
-
-# command names are case-insensitive and canonicalize to lowercase; default
-# arguments are dropped
-directive_stringify('MACD:12,26')
-# 'macd'
-
-# arguments are written as their values
-directive_stringify('ma:05')
-# 'ma:5'
-```
-
-### directive_lookback(directive: str) -> int
-
-Get the lookback period of a `directive` — the minimum number of prior data points
-required before the indicator produces a valid result.
-
-```py
-from volas import directive_lookback
-
-directive_lookback('ma:20')
-# 19
-
-directive_lookback('boll')
-# 19 (default period 20)
-
-# Compound directive: lookback accumulates across nested expressions.
-# repeat:5 needs 4 extra points, boll.upper (period 20) needs 19 -> 23
-directive_lookback('repeat:5@(close > boll.upper)')
-# 23
-```

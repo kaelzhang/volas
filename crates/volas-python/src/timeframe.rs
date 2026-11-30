@@ -20,11 +20,14 @@ use crate::pyerr;
 ///
 ///     df.cumulate(volas.TimeFrame.D1)   # daily bars
 ///     df.cumulate('15m')                # same idea, by label
-#[pyclass(name = "TimeFrame")]
+#[pyclass(name = "TimeFrame", module = "volas_rs")]
 #[derive(Clone)]
 pub struct PyTimeFrame {
     inner: TimeFrame,
 }
+
+/// What a time frame reduces to: `(getattr, (TimeFrame, name))`.
+type Reduced<'py> = (Bound<'py, PyAny>, (Bound<'py, pyo3::types::PyType>, &'static str));
 
 #[pymethods]
 #[allow(non_snake_case)]
@@ -32,8 +35,17 @@ impl PyTimeFrame {
     fn __str__(&self) -> String {
         self.inner.label().to_string()
     }
+    /// `pickle` / `copy` support: a time frame is the class attribute of its name, so
+    /// it reduces to `getattr(TimeFrame, name)` — the same object back.
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Reduced<'py>> {
+        let getattr = slf.py().import("builtins")?.getattr("getattr")?;
+        Ok((getattr, (slf.get_type(), slf.borrow().attribute())))
+    }
+
+    /// The class attribute that is this frame (`TimeFrame.D1`): a Python expression
+    /// evaluating to it.
     fn __repr__(&self) -> String {
-        format!("TimeFrame.{}", self.inner.label())
+        format!("TimeFrame.{}", self.attribute())
     }
     #[classattr]
     fn s1() -> PyTimeFrame {
@@ -135,6 +147,31 @@ impl PyTimeFrame {
     fn Y1() -> PyTimeFrame {
         PyTimeFrame {
             inner: TimeFrame::Year1,
+        }
+    }
+}
+
+impl PyTimeFrame {
+    /// The name of the class attribute holding this frame (see the `#[classattr]`s).
+    pub(crate) fn attribute(&self) -> &'static str {
+        match self.inner {
+            TimeFrame::Sec1 => "s1",
+            TimeFrame::Min1 => "m1",
+            TimeFrame::Min3 => "m3",
+            TimeFrame::Min5 => "m5",
+            TimeFrame::Min15 => "m15",
+            TimeFrame::Min30 => "m30",
+            TimeFrame::Hour1 => "H1",
+            TimeFrame::Hour2 => "H2",
+            TimeFrame::Hour4 => "H4",
+            TimeFrame::Hour6 => "H6",
+            TimeFrame::Hour8 => "H8",
+            TimeFrame::Hour12 => "H12",
+            TimeFrame::Day1 => "D1",
+            TimeFrame::Day3 => "D3",
+            TimeFrame::Week1 => "W1",
+            TimeFrame::Month1 => "M1",
+            TimeFrame::Year1 => "Y1",
         }
     }
 }

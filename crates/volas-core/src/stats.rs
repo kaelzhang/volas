@@ -197,26 +197,39 @@ pub fn sorted_median(sorted: &[f64]) -> f64 {
 /// Sample variance (pandas `var`, ddof=1) of the finite values; NaN with fewer
 /// than two. A constant sample is exactly `0`.
 pub fn var(v: &[f64]) -> f64 {
+    var_ddof(v, 1)
+}
+
+/// Variance of the finite values with `ddof` delta degrees of freedom — the squared
+/// deviations over `n - ddof` (`1`: the sample variance, `0`: the population one);
+/// NaN when `n - ddof` is not positive. A constant sample is exactly `0`.
+pub fn var_ddof(v: &[f64], ddof: usize) -> f64 {
     let xs = non_nan(v);
     let n = xs.len();
-    if n < 2 {
+    if n <= ddof {
         return f64::NAN;
     }
     let mean = deviation_center(xs.iter().copied());
-    xs.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / (n - 1) as f64
+    xs.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / (n - ddof) as f64
 }
 
 /// Sample standard deviation (pandas `std`, ddof=1): the root of [`var`]; NaN with
 /// fewer than two finite values. A number wherever the variance it is the root of
 /// leaves the `f64` range ([`root_of_var`]).
 pub fn std(v: &[f64]) -> f64 {
-    root_of_var(v, 1.0)
+    std_ddof(v, 1)
+}
+
+/// Standard deviation with `ddof` delta degrees of freedom: the root of [`var_ddof`],
+/// a number wherever that variance leaves the `f64` range ([`root_of_var`]).
+pub fn std_ddof(v: &[f64], ddof: usize) -> f64 {
+    root_of_var(v, ddof, 1.0)
 }
 
 /// Standard error of the mean (pandas `sem`, ddof=1): `sample_std / sqrt(n)`.
 /// NaN with fewer than two finite values.
 pub fn sem(v: &[f64]) -> f64 {
-    root_of_var(v, v.iter().filter(|x| !x.is_nan()).count() as f64)
+    root_of_var(v, 1, v.iter().filter(|x| !x.is_nan()).count() as f64)
 }
 
 /// `2⁻⁹⁶⁰`: a sum of squared deviations from there up to the largest `f64` was formed
@@ -224,17 +237,17 @@ pub fn sem(v: &[f64]) -> f64 {
 /// range came from squares that underflowed or overflowed — or is a constant sample's.
 const LOWEST_MOMENT: f64 = f64::from_bits((1023 - 960) << 52);
 
-/// `sqrt(var(v) / over)`. Where the variance is out of the range its squares keep
+/// `sqrt(var_ddof(v, ddof) / over)`. Where the variance is out of the range its squares keep
 /// their precision in, it is taken of the values scaled by the [`binade`] of their
 /// largest magnitude (an exact scaling) and the root scaled back: the root is a number
 /// although the variance itself overflowed or underflowed.
-fn root_of_var(v: &[f64], over: f64) -> f64 {
-    let variance = var(v);
+fn root_of_var(v: &[f64], ddof: usize, over: f64) -> f64 {
+    let variance = var_ddof(v, ddof);
     if variance.is_nan() || (LOWEST_MOMENT..=f64::MAX).contains(&variance) {
         return (variance / over).sqrt();
     }
     let (xs, scale) = scaled(&non_nan(v));
-    (var(&xs) / over).sqrt() * scale
+    (var_ddof(&xs, ddof) / over).sqrt() * scale
 }
 
 /// `xs` divided by the [`binade`] of their largest magnitude, and that power of two.

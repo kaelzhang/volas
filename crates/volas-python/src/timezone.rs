@@ -81,7 +81,7 @@ pub(crate) fn to_python<'py>(py: Python<'py>, zone: &Tz) -> PyResult<Option<Boun
 #[pyfunction]
 #[pyo3(signature = (key = "UTC"))]
 pub(crate) fn tz_database<'py>(py: Python<'py>, key: &str) -> PyResult<Bound<'py, PyDict>> {
-    let zone = named(py, key)?;
+    let zone = named(py, key.trim())?;
     let Tz::Named(rules) = zone else { unreachable!("named() always returns named rules") };
     let result = PyDict::new(py);
     result.set_item("source", rules.source())?;

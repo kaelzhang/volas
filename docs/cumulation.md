@@ -366,6 +366,11 @@ HK and A-share equity frames coexist and align on the absolute instant. A
 those instants render, how bare-string labels match, and how `cumulate` aligns
 day-and-coarser buckets. A timezone is either a **fixed offset** (`'+08:00'`,
 cheap; A-share / HK equities) or a **named IANA zone** (`'America/New_York'`).
+Every `tz` argument — `Timestamp(..., tz=)`, `tz_localize` / `tz_convert` of a
+`Timestamp`, a `DataFrame` or a `Series`, and `read_csv(tz=)` — takes the name, a
+`zoneinfo.ZoneInfo` or any other `tzinfo`. A name that is no zone (a typo, a
+directory of zones such as `'America'`, any other file beside the zones) raises
+`ValueError: unknown timezone ...`.
 volas reads named-zone TZif bytes from the running interpreter's `zoneinfo.TZPATH`
 directories in order, then the `tzdata` package, and evaluates them in Rust across
 the full `datetime64[ns]` range, including future POSIX footer rules. `tzdata` is a
