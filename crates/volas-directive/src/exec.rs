@@ -122,7 +122,7 @@ fn ma_typed(data: &[f64], period: usize, matype: usize, complete: bool, origin: 
 // --- command dispatch -------------------------------------------------------
 
 
-mod cycle;
+pub(crate) mod cycle;
 mod momentum;
 mod overlap;
 pub(crate) use overlap::percent_oscillator;

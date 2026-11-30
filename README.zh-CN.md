@@ -954,6 +954,8 @@ df['Close']   # DirectiveValueError: "Close" is neither a column nor a built-in 
 Python 选择会检查布尔 Series 的索引对齐，并读取 NumPy MaskedArray 的有效性掩码；相等检查比较索引标签，拒绝混合无时区与有时区的 datetime 索引。构造器的 `columns=` 与 `df[[...]]` 共用指令投影事务；显式 NumPy dtype 的 `na_value` 在目标类型中填充。参见[选择规则](docs/pandas-compatibility.md#indexing--selection)与[互操作](docs/interop.md)。
 
 ## 内置指标
+
+价格接近浮点上限时，只要通道中点可表示，指标仍返回有限中点。详见[指标数值运算](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)。
 完整 directive 参考见 [INDICATORS.md](INDICATORS.md)，其中覆盖 Volas 独有指标、内置统计命令，以及与 TA-Lib 兼容的 directive。
 
 # 参与与反馈

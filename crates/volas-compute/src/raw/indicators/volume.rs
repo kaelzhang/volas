@@ -19,7 +19,7 @@ pub fn obv(real: &[f64], volume: &[f64]) -> Vec<f64> {
 
 /// OBV's batch pass and its total as of the last row ([`crate::range::totals`]).
 fn obv_totals(real: &[f64], volume: &[f64]) -> (Vec<f64>, Total) {
-    crate::range::totals(real.len(), volume[0], |i| obv_move(real[i - 1], real[i], volume[i]),
+    crate::range::totals(real.len(), volume[0], false, |i| obv_move(real[i - 1], real[i], volume[i]),
         |obv, i| *obv = obv_step(*obv, real[i - 1], real[i], volume[i]))
 }
 
@@ -274,7 +274,7 @@ pub fn ad(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> 
 fn ad_totals(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> (Vec<f64>, Total) {
     let flow = |i: usize| money_flow_volume(high[i], low[i], close[i], volume[i]);
     // the line starts from zero (`0 + flow` — a `-0.0` flow reads `+0.0`, as TA-Lib's)
-    crate::range::totals(close.len(), 0.0 + flow(0), flow, |ad, i| ad.add(flow(i)))
+    crate::range::totals(close.len(), 0.0 + flow(0), false, flow, |ad, i| ad.add(flow(i)))
 }
 
 /// Chaikin A/D Oscillator (TA-Lib ADOSC): `fastEMA - slowEMA` of the A/D line.
@@ -381,21 +381,37 @@ impl Adosc {
 /// of AD ([`money_flow_volume`]), so a bar without range yields `0.0` as there. No
 /// window — a pointwise transform.
 pub fn iii(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> {
-    // The close location is non-finite exactly where a price is missing: with the
-    // volume it witnesses the term's inputs (a finite sum that overflows only enters
-    // the exact cold check).
+    iii_with(high, low, close, volume, None)
+}
+
+/// Intraday intensity with the common numeric fact of its input columns.
+pub fn iii_with(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], fact: Option<volas_core::missing::InputFact>) -> Vec<f64> {
+    use volas_core::missing::InputFact;
+    match fact {
+        Some(InputFact::Bounded) => iii_bounded(high, low, close, volume),
+        Some(InputFact::Finite) => (0..close.len()).map(|i| money_flow_volume_complete(high[i], low[i], close[i], volume[i])).collect(),
+        _ => iii_unclassified(high, low, close, volume),
+    }
+}
+
+#[inline(never)]
+fn iii_bounded(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> {
+    (0..close.len()).map(|i| {
+        let (h, l, c) = (high[i], low[i], close[i]);
+        range_flow_complete(money_flow_location(h, l, c), h, l, volume[i])
+    }).collect()
+}
+
+#[cold]
+#[inline(never)]
+fn iii_unclassified(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> {
+    // The close location and volume witness the original reads. Overflow
+    // from finite prices remains arithmetic when the cold check runs.
     missing::map_terms_with(close.len(), 0, false, |i| [high[i], low[i], close[i], volume[i]], |_, [h, l, c, v]| {
         let (flow, location) = money_flow_volume_parts(h, l, c, v);
         (flow, location + v)
     })
 }
-
-/// Intraday intensity over inputs already admitted as finite.
-pub fn iii_complete(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> {
-    (0..close.len()).map(|i| money_flow_volume_complete(high[i], low[i], close[i], volume[i])).collect()
-}
-
-
 
 /// Single-row OBV resume: the value at `row` from `state = [running_obv,
 /// prev_real]` (as of `row - 1`), bit-identical to one [`obv_resume`] loop

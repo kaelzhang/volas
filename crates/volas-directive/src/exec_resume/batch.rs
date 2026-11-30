@@ -1,11 +1,11 @@
 //! Binding a batch kernel that publishes its own terminal continuation states.
-use crate::{complete::BoundCommand, exec::{arg_f64, arg_usize}, operands::Operands};
+use crate::{complete::BoundCommand, exec::{arg_f64, arg_usize}, operands::{Operands, Read}};
 use volas_compute::{pass::KernelPass, raw::{indicators as ind, kernels}};
 
 /// Run recursive batch kernels once, over exactly the recorded complete inputs.
 pub(super) fn recursive_pass(df: &volas_core::DataFrame, cmd: &BoundCommand, marks: &[usize]) -> Option<super::states::WithAnchors> {
-    use std::borrow::Cow;
     use volas_compute::missing::{CompleteRows, Input};
+    use volas_core::missing::InputFact;
     let ops = Operands::new(df, cmd.series);
     ops.probe();
     super::initial_state::state_of(&ops, cmd);
@@ -13,8 +13,8 @@ pub(super) fn recursive_pass(df: &volas_core::DataFrame, cmd: &BoundCommand, mar
     let reads: Vec<_> = ops.reads().collect();
     let inputs: Vec<_> = reads.iter().map(|(_, r)| Input::known(r.view(), r.has_nonfinite())).collect();
     let rows = CompleteRows::of(&inputs);
-    let mut views: Vec<Option<Cow<'_, [f64]>>> = vec![None; 8];
-    for (slot, r) in &reads { views[*slot] = Some(rows.gather(r.view())); }
+    let mut views = (0..8).map(|_| None).collect::<Vec<_>>();
+    for (slot, r) in &reads { views[*slot] = Some(Read::prepared(rows.gather(r.view()), Some(r.known_input_fact().and_then(InputFact::subrange).unwrap_or(InputFact::Finite)))); }
     let complete = Operands::over(df, cmd.series, 0, views);
     if complete.len() < 2 { return None; }
     let mut counts: Vec<_> = marks.iter().copied().map(|end| rows.before(end)).collect();
@@ -53,7 +53,7 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
                 "dema" => ind::dema_pass(&x, p(0), s),
                 "tema" => ind::tema_pass(&x, p(0), s),
                 "kama" => ind::kama_pass(&x, p(0), origin, s),
-                "t3" => ind::t3_pass(&x, p(0), arg_f64(cmd.args, 1), s),
+                "t3" => ind::t3_admitted_pass(&x, p(0), arg_f64(cmd.args, 1), ops.all_bounded(), s),
                 "mama" => ind::mama_pass(&x, arg_f64(cmd.args, 0), arg_f64(cmd.args, 1), cmd.sub.is_some(), s),
                 _ => ind::rsi_pass(&x, p(0), s),
             })
@@ -116,14 +116,8 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
         }
         ("linearreg" | "linearreg_slope" | "linearreg_intercept" | "linearreg_angle" | "tsf", _) => {
             let x = close()?;
-            let line = match cmd.name {
-                "linearreg" => ind::LinregLine::Value,
-                "linearreg_slope" => ind::LinregLine::Slope,
-                "linearreg_intercept" => ind::LinregLine::Intercept,
-                "linearreg_angle" => ind::LinregLine::Angle,
-                _ => ind::LinregLine::Forecast,
-            };
-            KernelPass::run_marked(marks, |s| ind::linreg_pass(&x, p(0), line, origin, s))
+            let line = crate::exec::cycle::linreg_line(cmd.name);
+            KernelPass::run_marked(marks, |s| ind::linreg_pass_with(&x, p(0), line, origin, ops.all_bounded(), s))
         }
         ("mfi", _) => {
             let h = ops.f64(0, "high").ok()?;
@@ -167,7 +161,7 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
             let h = ops.f64(0, "high").ok()?;
             let l = ops.f64(1, "low").ok()?;
             let v = ops.f64(2, "volume").ok()?;
-            KernelPass::run_marked(marks, |s| ind::emv_pass_with(&h, &l, &v, p(0), origin, ops.clean(), s))
+            KernelPass::run_marked(marks, |s| ind::emv_pass_with(&h, &l, &v, p(0), origin, ops.input_fact(), s))
         }
         ("cmf" | "ultosc", _) => {
             let h = ops.f64(0, "high").ok()?;
@@ -190,8 +184,8 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
                 KernelPass::run_marked(marks, |s| ind::wvad_pass_with(&o, &h, &l, &c, &v, p(0), origin, ops.clean(), s))
             } else {
                 KernelPass::run_marked(marks, |s| match (cmd.name, sub) {
-                    ("relative_vigor", None) => ind::relative_vigor_pass(&o, &h, &l, &c, p(0), origin, s),
-                    ("relative_vigor", _) => ind::relative_vigor_signal_pass(&o, &h, &l, &c, p(0), origin, s),
+                    ("relative_vigor", None) => ind::relative_vigor_pass_with(&o, &h, &l, &c, p(0), origin, ops.all_bounded(), s),
+                    ("relative_vigor", _) => ind::relative_vigor_signal_pass_with(&o, &h, &l, &c, p(0), origin, ops.all_bounded(), s),
                     ("dkx", None) => ind::dkx_pass(&o, &h, &l, &c, origin, s),
                     _ => ind::dkx_ma_pass(&o, &h, &l, &c, p(0), origin, s),
                 })

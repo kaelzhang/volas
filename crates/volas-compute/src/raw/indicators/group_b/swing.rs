@@ -53,7 +53,7 @@ fn asi_totals(open: &[f64], high: &[f64], low: &[f64], close: &[f64], t: f64) ->
     // every input as long as the closes: the loop's reads need no bound checks
     let (open, high, low) = (&open[..n], &high[..n], &low[..n]);
     let bars = |i: usize| [open[i], high[i], low[i], close[i], open[i - 1], close[i - 1]];
-    crate::range::totals(n, 0.0, |i| asi_si_of(bars(i), t), |acc, i| {
+    crate::range::totals(n, 0.0, false, |i| asi_si_of(bars(i), t), |acc, i| {
         let [o, h, l, c, op, cp] = bars(i);
         acc.add(asi_si(o, h, l, c, op, cp, t));
     })

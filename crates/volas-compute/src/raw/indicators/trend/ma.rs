@@ -461,7 +461,7 @@ pub fn hma_pass<S: crate::pass::StateSink>(close: &[f64], period: usize, origin:
     let (mut a, mut b, mut c) = (states.child(), states.child(), states.child());
     let wma_half = wma_pass(close, half, origin, &mut a);
     let wma_full = wma_pass(close, period, origin, &mut b);
-    let raw = crate::range::compose(n, period - 1, |i| hma_blend_of(wma_half[i], wma_full[i]), |i| hma_blend(wma_half[i], wma_full[i]));
+    let raw = crate::range::compose(n, period - 1, false, |i| hma_blend_of(wma_half[i], wma_full[i]), |i| hma_blend(wma_half[i], wma_full[i]));
     let values = wma_pass(&raw, sq, origin, &mut c);
     states.compose(n, &[&a, &b, &c], |end, out| out.extend_from_slice(&raw[end.saturating_sub(sq)..end]));
     values

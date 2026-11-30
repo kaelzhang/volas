@@ -37,6 +37,7 @@ use std::sync::Arc;
 #[path = "buffer/shared.rs"]
 mod shared;
 use shared::Allocation;
+use crate::missing::{self, InputFact};
 
 /// What keeps a view's bytes alive.
 enum Owner<T> {
@@ -51,7 +52,7 @@ const UNKNOWN: u8 = 0;
 const NO_NAN: u8 = 1;
 const SOME_NAN: u8 = 2;
 // Unknown facts over checked immutable Rust-owned ranges may be remembered.
-const IMMUTABLE_UNKNOWN: u8 = 3;
+const IMMUTABLE_UNKNOWN: u8 = 4;
 
 /// Where a buffer keeps its NaN fact: an atomic fact for a float element (with an unknown
 /// immutable-range marker; a query
@@ -114,7 +115,7 @@ pub struct Buffer<T: Element> {
     owner: Owner<T>,
     /// The memoized NaN fact (`UNKNOWN` / `NO_NAN` / `SOME_NAN`) of a float buffer.
     nan: T::Nan,
-    missing: T::Nan,
+    input: T::Nan,
 }
 
 // SAFETY: a foreign view is only constructed (via `from_foreign`) with a `Send + Sync`
@@ -131,7 +132,7 @@ impl<T: Element> Buffer<T> {
             len,
             owner,
             nan: T::Nan::new(nan),
-            missing: T::Nan::new(if nan == IMMUTABLE_UNKNOWN { IMMUTABLE_UNKNOWN } else { UNKNOWN }),
+            input: T::Nan::new(if nan == IMMUTABLE_UNKNOWN { IMMUTABLE_UNKNOWN } else { UNKNOWN }),
         }
     }
 
@@ -198,6 +199,12 @@ impl<T: Element> Buffer<T> {
     fn set_nan_state(&self, state: u8) {
         self.nan.set(state);
     }
+
+    #[inline]
+    fn subrange_input_state(&self) -> u8 {
+        let state = self.input.get();
+        InputFact::from_state(state).and_then(InputFact::subrange).map_or(UNKNOWN, |fact| fact as u8)
+    }
 }
 
 impl<T: Element + Send + Sync + 'static> Buffer<T> {
@@ -216,11 +223,12 @@ impl<T: Element + Send + Sync + 'static> Buffer<T> {
     /// Carry only absence facts into a copied subrange. A present bad value may be
     /// outside the selected rows, so presence facts remain unknown.
     pub(crate) fn from_shared_known_range(
-        owner: Arc<Vec<T>>, range: std::ops::Range<usize>, nan_free: bool, all_finite: bool,
+        owner: Arc<Vec<T>>, range: std::ops::Range<usize>, nan_free: bool, input: Option<InputFact>,
     ) -> Option<Self> {
         let buffer = Self::from_shared_range(owner, range)?;
-        if nan_free || all_finite { buffer.set_nan_state(NO_NAN); }
-        if all_finite { buffer.missing.set(NO_NAN); }
+        let absence = input.and_then(InputFact::subrange);
+        if nan_free || absence.is_some() { buffer.set_nan_state(NO_NAN); }
+        if let Some(fact) = absence { buffer.input.set(fact as u8); }
         Some(buffer)
     }
 
@@ -270,7 +278,7 @@ impl<T: Element + Clone> Buffer<T> {
         };
         let out = Buffer::from_vec(values);
         out.set_nan_state(nan);
-        if self.missing.get() == NO_NAN { out.missing.set(NO_NAN); }
+        out.input.set(self.subrange_input_state());
         out
     }
 
@@ -278,7 +286,7 @@ impl<T: Element + Clone> Buffer<T> {
     pub(crate) fn compact_range(&mut self, start: usize, end: usize, spare: usize)
     where T: Copy {
         let nan = self.nan_state();
-        let missing = self.missing.get();
+        let input = self.subrange_input_state();
         // A unique seed may still be enormous. Keep only bounded capacity,
         // just as for borrowed or shared sources, rather than pin that seed.
         if self.capacity() <= (end - start).saturating_add(spare) {
@@ -289,7 +297,7 @@ impl<T: Element + Clone> Buffer<T> {
             });
             if compacted.is_some() {
                 self.nan.set(if nan == NO_NAN { NO_NAN } else { UNKNOWN });
-                self.missing.set(if missing == NO_NAN { NO_NAN } else { UNKNOWN });
+                self.input.set(input);
                 return;
             }
         }
@@ -301,15 +309,20 @@ impl<T: Element + Clone> Buffer<T> {
 pub trait Float: Element + Copy {
     /// Whether this value is NaN.
     fn is_nan_value(self) -> bool;
-    /// Whether this is a missing computation input.
+    /// Whether the cell is missing for computation.
     fn is_missing_value(self) -> bool;
-    /// The shared non-finite scan.
-    fn scan_missing(values: &[Self]) -> bool;
+    /// The computation input fact of this cell.
+    fn input_fact(self) -> InputFact;
+    /// The shared column input scan.
+    fn scan_input(values: &[Self]) -> InputFact;
 }
 
 impl Float for f64 {
-    fn is_missing_value(self) -> bool { crate::missing::is_missing(self) }
-    fn scan_missing(values: &[Self]) -> bool { crate::missing::any_missing(values) }
+    #[inline]
+    fn is_missing_value(self) -> bool { missing::is_missing(self) }
+    #[inline]
+    fn input_fact(self) -> InputFact { InputFact::of(self) }
+    fn scan_input(values: &[Self]) -> InputFact { missing::input_fact(values) }
     #[inline]
     fn is_nan_value(self) -> bool {
         self.is_nan()
@@ -317,8 +330,15 @@ impl Float for f64 {
 }
 
 impl Float for f32 {
-    fn is_missing_value(self) -> bool { crate::missing::is_missing_f32(self) }
-    fn scan_missing(values: &[Self]) -> bool { crate::missing::any_missing_f32(values) }
+    #[inline]
+    fn is_missing_value(self) -> bool { missing::is_missing_f32(self) }
+    #[inline]
+    fn input_fact(self) -> InputFact {
+        if missing::is_missing_f32(self) { InputFact::NonFinite } else { InputFact::Bounded }
+    }
+    fn scan_input(values: &[Self]) -> InputFact {
+        if missing::any_missing_f32(values) { InputFact::NonFinite } else { InputFact::Bounded }
+    }
     #[inline]
     fn is_nan_value(self) -> bool {
         self.is_nan()
@@ -341,37 +361,44 @@ fn scan_nan<T: Float>(x: &[T]) -> bool {
 mod capacity;
 
 impl<T: Float> Buffer<T> {
-    /// Whether any computation input is non-finite. Remember only Rust-owned bytes.
-    pub fn has_nonfinite(&self) -> bool {
-        let state = self.missing.get();
-        match state {
-            NO_NAN => false,
-            SOME_NAN => true,
-            _ => {
-                let found = T::scan_missing(self.as_slice());
-                if state == IMMUTABLE_UNKNOWN || !self.is_borrowed() {
-                    self.missing.set(if found { SOME_NAN } else { NO_NAN });
-                    // All-finite proves structural NaN absence without another scan.
-                    // A bad input may be infinity alone: learn the separate NaN fact
-                    // only on that cold path, when it was not already known.
-                    if !found {
-                        self.set_nan_state(NO_NAN);
-                    } else if self.known_has_nan().is_none() {
-                        self.set_nan_state(if scan_nan(self.as_slice()) { SOME_NAN } else { NO_NAN });
-                    }
-                }
-                found
+    /// The computation input fact. Remember only Rust-owned bytes.
+    pub fn input_fact(&self) -> InputFact {
+        InputFact::from_state(self.input.get()).unwrap_or_else(|| self.learn_input_fact())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn learn_input_fact(&self) -> InputFact {
+        let fact = T::scan_input(self.as_slice());
+        if self.input.get() == IMMUTABLE_UNKNOWN || !self.is_borrowed() {
+            self.input.set(fact as u8);
+            // Finiteness proves structural NaN absence. Only a non-finite column
+            // may need a structural NaN scan, because it can hold infinities alone.
+            if fact != InputFact::NonFinite {
+                self.set_nan_state(NO_NAN);
+            } else if self.known_has_nan().is_none() {
+                self.set_nan_state(if scan_nan(self.as_slice()) { SOME_NAN } else { NO_NAN });
             }
         }
+        fact
     }
 
     /// The computation input fact without a scan.
+    #[inline]
+    pub fn known_input_fact(&self) -> Option<InputFact> {
+        InputFact::from_state(self.input.get())
+    }
+
+    /// Whether any computation input is non-finite.
+    #[inline]
+    pub fn has_nonfinite(&self) -> bool {
+        self.input_fact() == InputFact::NonFinite
+    }
+
+    /// Whether any computation input is non-finite, when known without scanning.
+    #[inline]
     pub fn known_has_nonfinite(&self) -> Option<bool> {
-        match self.missing.get() {
-            NO_NAN => Some(false),
-            SOME_NAN => Some(true),
-            _ => None,
-        }
+        self.known_input_fact().map(|fact| fact == InputFact::NonFinite)
     }
 
     /// Whether any value is NaN. Scans once, then remembers until the values change —
@@ -414,10 +441,11 @@ impl<T: Float> Buffer<T> {
     #[inline(never)]
     fn copy_in(&mut self) {
         let owned = self.as_slice().to_vec();
-        let state = if scan_nan(&owned) { SOME_NAN } else { NO_NAN };
+        let fact = T::scan_input(&owned);
+        let state = if fact == InputFact::NonFinite && scan_nan(&owned) { SOME_NAN } else { NO_NAN };
         self.replace_storage(owned);
         self.set_nan_state(state);
-        self.missing.set(if T::scan_missing(self.as_slice()) { SOME_NAN } else { NO_NAN });
+        self.input.set(fact as u8);
     }
 
     /// Append `other`'s values (in place when this view sits at the end of its
@@ -429,24 +457,24 @@ impl<T: Float> Buffer<T> {
         // One cell — the live bar — is read and written in place; a batch takes the
         // scanners and the block copy. A NaN is a non-finite cell: values scanned
         // finite hold none, so only a non-finite batch is scanned again for it.
-        let (nonfinite, nan) = match other {
-            [cell] => (cell.is_missing_value(), cell.is_nan_value()),
+        let (input, nan) = match other {
+            [cell] => (T::input_fact(*cell), cell.is_nan_value()),
             _ => {
-                let nonfinite = T::scan_missing(other);
-                (nonfinite, nonfinite && scan_nan(other))
+                let fact = T::scan_input(other);
+                (fact, fact == InputFact::NonFinite && scan_nan(other))
             }
         };
-        let missing = self.missing.get().max(if nonfinite { SOME_NAN } else { UNKNOWN });
+        let input = self.input_after_append(input);
         let state = self.nan_state().max(if nan { SOME_NAN } else { UNKNOWN });
         self.push_slice(other);
         self.set_nan_state(state);
-        self.missing.set(missing);
+        self.input.set(input);
     }
 
     /// Append `len` copies of `value`, keeping the NaN fact.
     pub fn append_repeated(&mut self, value: T, len: usize) {
         self.own();
-        let missing = self.missing.get().max(if len > 0 && value.is_missing_value() { SOME_NAN } else { UNKNOWN });
+        let input = if len > 0 { self.input_after_append(T::input_fact(value)) } else { self.input.get() };
         let added = if len > 0 && value.is_nan_value() {
             SOME_NAN
         } else {
@@ -455,7 +483,14 @@ impl<T: Float> Buffer<T> {
         let state = self.nan_state().max(added);
         self.push_repeated(value, len);
         self.set_nan_state(state);
-        self.missing.set(missing);
+        self.input.set(input);
+    }
+
+    #[inline]
+    fn input_after_append(&self, added: InputFact) -> u8 {
+        let before = self.input.get();
+        if before == UNKNOWN && added != InputFact::NonFinite { UNKNOWN }
+        else { before.max(added as u8) }
     }
 
     /// Overwrite the value at `i` (copying first only when another view can read
@@ -478,7 +513,7 @@ impl<T: Float> Buffer<T> {
     pub fn scatter(&mut self, positions: &[usize], value: impl Fn(usize) -> T) {
         self.own();
         let before = self.nan_state();
-        let missing_before = self.missing.get();
+        let input_before = self.input.get();
         // The rows from the lowest written position on are the ones a write touches.
         let from = positions.iter().copied().min().unwrap_or(self.len);
         let w = self.writable(from);
@@ -486,14 +521,16 @@ impl<T: Float> Buffer<T> {
         // temporary NaN which a later write removes, without touching an old NaN.
         let covered_nan = before == SOME_NAN
             && positions.iter().any(|&p| w[p - from].is_nan_value());
-        let covered_missing = missing_before == SOME_NAN
+        let covered_missing = input_before == InputFact::NonFinite as u8
             && positions.iter().any(|&p| w[p - from].is_missing_value());
         for (k, &p) in positions.iter().enumerate() {
             w[p - from] = value(k);
         }
-        let left_missing = positions.iter().any(|&p| w[p - from].is_missing_value());
+        let left_input = positions.iter().map(|&p| T::input_fact(w[p - from])).max().unwrap_or(InputFact::Bounded);
         let left_nan = positions.iter().any(|&p| w[p - from].is_nan_value());
-        self.missing.set(if left_missing { SOME_NAN } else if covered_missing { UNKNOWN } else { missing_before });
+        self.input.set(if left_input == InputFact::NonFinite { left_input as u8 }
+            else if covered_missing || input_before == UNKNOWN { UNKNOWN }
+            else { input_before.max(left_input as u8) });
         self.set_nan_state(if left_nan {
             SOME_NAN
         } else if covered_nan {
@@ -525,7 +562,7 @@ impl<T: Element + Clone> Clone for Buffer<T> {
             Owner::Foreign(guard) => Owner::Foreign(Arc::clone(guard)),
         };
         let out = Buffer::with(self.ptr, self.len, owner, self.nan_state());
-        out.missing.set(self.missing.get());
+        out.input.set(self.input.get());
         out
     }
 }
@@ -564,11 +601,11 @@ mod tests {
     #[test]
     fn copied_ranges_preserve_absence_facts_and_forget_presence() {
         let owner = Arc::new(vec![1.0, f64::INFINITY, 3.0]);
-        let structural = Buffer::from_shared_known_range(Arc::clone(&owner), 0..3, true, false).unwrap();
+        let structural = Buffer::from_shared_known_range(Arc::clone(&owner), 0..3, true, None).unwrap();
         assert_eq!(structural.known_has_nan(), Some(false));
         assert_eq!(structural.known_has_nonfinite(), None);
         assert!(structural.has_nonfinite());
-        let mut clean = Buffer::from_shared_known_range(Arc::clone(&owner), 2..3, true, true).unwrap();
+        let mut clean = Buffer::from_shared_known_range(Arc::clone(&owner), 2..3, true, Some(InputFact::Bounded)).unwrap();
         assert_eq!(clean.known_has_nonfinite(), Some(false));
         clean.set(0, f64::NEG_INFINITY);
         assert_eq!(clean.known_has_nonfinite(), Some(true));
@@ -576,7 +613,7 @@ mod tests {
         let selected = structural.slice(2, 3);
         assert_eq!(selected.known_has_nonfinite(), None);
         assert!(!selected.has_nonfinite());
-        assert!(Buffer::from_shared_known_range(owner, 0..4, false, false).is_none());
+        assert!(Buffer::from_shared_known_range(owner, 0..4, false, None).is_none());
     }
 
     #[test]
@@ -674,7 +711,7 @@ mod tests {
         assert!(!clean.has_nan());
         assert_eq!(missing.clone().known_has_nan(), Some(true));
         assert_eq!(clean.clone().known_has_nan(), Some(false));
-        let known = Buffer::from_shared_known_range(owner, 1..2, true, false).unwrap();
+        let known = Buffer::from_shared_known_range(owner, 1..2, true, None).unwrap();
         assert_eq!(known.known_has_nan(), Some(false));
     }
 

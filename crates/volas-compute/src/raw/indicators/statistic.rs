@@ -9,9 +9,9 @@ use crate::range::Flat;
 // ---------------------------------------------------------------------------
 
 /// Compute only the requested regression line, using the shared exact sliding fit.
-fn linreg_fit_pass(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, project: impl Fn(f64, f64) -> f64) -> Vec<f64> {
-    let (out, finite) = linreg_fit_with::<Unguarded>(data, period, origin, states, &project);
-    if finite { out } else {
+fn linreg_fit_pass<const BOUNDED: bool>(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, project: impl Fn(f64, f64) -> f64) -> Vec<f64> {
+    let (out, finite) = linreg_fit_with::<Unguarded, BOUNDED>(data, period, origin, states, &project);
+    if BOUNDED || finite { out } else {
         linreg_nonfinite(data, period, origin, states, &project)
     }
 }
@@ -20,7 +20,7 @@ fn linreg_fit_pass(data: &[f64], period: usize, origin: usize, states: &mut impl
 #[inline(never)]
 fn linreg_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, project: &impl Fn(f64, f64) -> f64) -> Vec<f64> {
     states.restart();
-    linreg_fit_with::<NonFiniteRows>(data, period, origin, states, project).0
+    linreg_fit_with::<NonFiniteRows, false>(data, period, origin, states, project).0
 }
 
 volas_core::fma_dispatch! {
@@ -37,7 +37,7 @@ volas_core::fma_dispatch! {
 /// window's anchor-row value `K` ([`linreg_fit_of`]), so the slope's numerator carries
 /// no cancellation between the level and the trend. Shared by linearreg / slope /
 /// intercept / angle / tsf.
-fn linreg_fit_with[G: RowGuard]::[G](data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, project: &impl Fn(f64, f64) -> f64) -> (Vec<f64>, bool) {
+fn linreg_fit_with[G: RowGuard, const BOUNDED: bool]::[G, BOUNDED](data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, project: &impl Fn(f64, f64) -> f64) -> (Vec<f64>, bool) {
     let n = data.len();
     if period == 0 || period > n {
         return (vec![project(f64::NAN, f64::NAN); n], true);
@@ -65,7 +65,7 @@ fn linreg_fit_with[G: RowGuard]::[G](data: &[f64], period: usize, origin: usize,
         if full && !(sum_d.is_exact() && sum_ad.is_exact()) {
             // The fast pass stops once a non-finite row has poisoned it (the careful
             // pass recomputes every row); the careful pass always re-sums.
-            finite &= sum_d.value().is_finite() && sum_ad.value().is_finite();
+            if !BOUNDED { finite &= sum_d.value().is_finite() && sum_ad.value().is_finite(); }
             if finite || !guard.counts(false) {
                 (sum_d, sum_ad) = linreg_sums(rows, |y| guard.counts(!crate::missing::is_missing(y)));
             }
@@ -77,15 +77,17 @@ fn linreg_fit_with[G: RowGuard]::[G](data: &[f64], period: usize, origin: usize,
         if !full {
             continue;
         }
-        let (m, b) = if guard.clean() {
+        let (m, b) = if BOUNDED {
+            linreg_fit_of::<true>(p, sum_x, divisor, k, &sum_d, &sum_ad)
+        } else if guard.clean() {
             // the fast pass leaves a poisoned window to the careful one
-            linreg_fit_in_range(linreg_fit_of(p, sum_x, divisor, k, &sum_d, &sum_ad), guard.counts(false), rows, k, sum_x, divisor)
+            linreg_fit_in_range(linreg_fit_of::<false>(p, sum_x, divisor, k, &sum_d, &sum_ad), guard.counts(false), rows, k, sum_x, divisor)
         } else {
             (f64::NAN, f64::NAN)
         };
         out.set(i, project(m, b));
     }
-    let finite = finite && sum_d.value().is_finite() && sum_ad.value().is_finite();
+    let finite = BOUNDED || (finite && sum_d.value().is_finite() && sum_ad.value().is_finite());
     (out.finish(), finite)
 }
 }
@@ -121,14 +123,14 @@ fn linreg_sums_in[A: Accumulator]::[A](rows: &[f64], admit: &impl Fn(f64) -> boo
 /// of the exact slope for a window of range `R`, exactly 0 for a flat window. A window
 /// holding a non-finite value reads its IEEE value.
 #[inline(always)]
-fn linreg_fit_of(p: f64, sum_x: f64, divisor: f64, k: f64, sum_y: &Csum, sum_xy: &Csum) -> (f64, f64) {
+fn linreg_fit_of<const BOUNDED: bool>(p: f64, sum_x: f64, divisor: f64, k: f64, sum_y: &Csum, sum_xy: &Csum) -> (f64, f64) {
     let total = sum_y.value();
     let total_xy = sum_xy.value();
     // Self-subtraction is zero exactly for finite sums; unlike is_finite this
     // needs no integer infinity threshold materialized on each full window.
     #[allow(clippy::eq_op)]
     let finite = total - total == 0.0;
-    if !finite {
+    if !BOUNDED && !finite {
         return linreg_ieee_fit(p, sum_x, divisor, total, total_xy);
     }
     let dy = deviation(sum_y, p, k);
@@ -153,7 +155,7 @@ fn linreg_fit_in_range(fit: (f64, f64), fast: bool, rows: &[f64], k: f64, sum_x:
 fn linreg_scaled_fit(rows: &[f64], k: f64, sum_x: f64, divisor: f64) -> (f64, f64) {
     let (rows, scale) = crate::range::scaled(rows.iter().copied());
     let (sum_y, sum_xy) = linreg_sums(&rows, |_| true);
-    let (m, b) = linreg_fit_of(rows.len() as f64, sum_x, divisor, k / scale, &sum_y, &sum_xy);
+    let (m, b) = linreg_fit_of::<false>(rows.len() as f64, sum_x, divisor, k / scale, &sum_y, &sum_xy);
     (m * scale, b * scale)
 }
 
@@ -813,7 +815,7 @@ pub fn linreg_step(
         f64::NAN
     } else {
         let (m, b) = if bad == 0 {
-            linreg_fit_in_range(linreg_fit_of(p, sum_x, divisor, k, &sum_d, &sum_ad), false, rows, k, sum_x, divisor)
+            linreg_fit_in_range(linreg_fit_of::<false>(p, sum_x, divisor, k, &sum_d, &sum_ad), false, rows, k, sum_x, divisor)
         } else {
             (f64::NAN, f64::NAN)
         };
@@ -951,11 +953,22 @@ fn linreg_point_wide(m: f64, b: f64, x: f64) -> f64 {
 
 /// Linear-regression batch pass with the same fit and terminal-state publication.
 pub fn linreg_pass(data: &[f64], period: usize, line: LinregLine, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+    linreg_pass_with(data, period, line, origin, false, states)
+}
+
+/// Linear regression with prices known bounded when `bounded` is true.
+pub fn linreg_pass_with(data: &[f64], period: usize, line: LinregLine, origin: usize, bounded: bool, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+    if bounded { linreg_project::<true>(data, period, line, origin, states) }
+    else { linreg_project::<false>(data, period, line, origin, states) }
+}
+
+fn linreg_project<const BOUNDED: bool>(data: &[f64], period: usize, line: LinregLine, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+    let point = |m, b, x| if BOUNDED { b + m * x } else { linreg_point(m, b, x) };
     match line {
-        LinregLine::Value => linreg_fit_pass(data, period, origin, states, |m, b| linreg_point(m, b, period.saturating_sub(1) as f64)),
-        LinregLine::Slope => linreg_fit_pass(data, period, origin, states, |m, _| m),
-        LinregLine::Intercept => linreg_fit_pass(data, period, origin, states, |_, b| b),
-        LinregLine::Angle => linreg_fit_pass(data, period, origin, states, |m, _| m.atan() * (180.0 / std::f64::consts::PI)),
-        LinregLine::Forecast => linreg_fit_pass(data, period, origin, states, |m, b| linreg_point(m, b, period as f64)),
+        LinregLine::Value => linreg_fit_pass::<BOUNDED>(data, period, origin, states, |m, b| point(m, b, period.saturating_sub(1) as f64)),
+        LinregLine::Slope => linreg_fit_pass::<BOUNDED>(data, period, origin, states, |m, _| m),
+        LinregLine::Intercept => linreg_fit_pass::<BOUNDED>(data, period, origin, states, |_, b| b),
+        LinregLine::Angle => linreg_fit_pass::<BOUNDED>(data, period, origin, states, |m, _| m.atan() * (180.0 / std::f64::consts::PI)),
+        LinregLine::Forecast => linreg_fit_pass::<BOUNDED>(data, period, origin, states, |m, b| point(m, b, period as f64)),
     }
 }

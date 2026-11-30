@@ -176,10 +176,10 @@ impl DataFrame {
         let mut history = Vec::with_capacity(self.width());
         for (i, col) in self.columns.iter().enumerate() {
             let clean = col.known_has_nan() == Some(false);
-            let finite = col.known_has_nonfinite() == Some(false);
+            let input = col.known_input_fact();
             let buffer = |range| {
                 let values = crate::buffer::Buffer::from_shared_known_range(
-                    Arc::clone(&owner), range, clean, finite,
+                    Arc::clone(&owner), range, clean, input,
                 ).expect("copied prefix slab range");
                 Column { data: ColumnData::F64(values) }
             };
@@ -217,7 +217,7 @@ impl DataFrame {
             offset += rows;
             let buffer = crate::buffer::Buffer::from_shared_known_range(
                         Arc::clone(&owner), range, col.known_has_nan() == Some(false),
-                        col.known_has_nonfinite() == Some(false),
+                        col.known_input_fact(),
                     ).expect("copied lead slab range");
             Column { data: ColumnData::F64(buffer) }
         })).collect();

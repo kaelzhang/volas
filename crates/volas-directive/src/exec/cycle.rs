@@ -118,7 +118,7 @@ pub(super) fn dispatch(
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let volume = ops.f64(2, "volume")?;
-            f64col(ind::emv_pass_with(&high, &low, &volume, arg_usize(args, 0), ops.origin(), ops.clean(), &mut ()))
+            f64col(ind::emv_pass_with(&high, &low, &volume, arg_usize(args, 0), ops.origin(), ops.input_fact(), &mut ()))
         }
         ("mass_index", _) => {
             let high = ops.f64(0, "high")?;
@@ -203,23 +203,11 @@ pub(super) fn dispatch(
             f64col(ind::bop(&open, &high, &low, &close))
         }
 
-        ("linearreg", _) => f64col(ind::linearreg(&close(0)?, arg_usize(args, 0), ops.origin())),
-        ("linearreg_slope", _) => f64col(ind::linearreg_slope(
-            &close(0)?,
-            arg_usize(args, 0),
-            ops.origin(),
-        )),
-        ("linearreg_intercept", _) => f64col(ind::linearreg_intercept(
-            &close(0)?,
-            arg_usize(args, 0),
-            ops.origin(),
-        )),
-        ("linearreg_angle", _) => f64col(ind::linearreg_angle(
-            &close(0)?,
-            arg_usize(args, 0),
-            ops.origin(),
-        )),
-        ("tsf", _) => f64col(ind::tsf(&close(0)?, arg_usize(args, 0), ops.origin())),
+        ("linearreg" | "linearreg_slope" | "linearreg_intercept" | "linearreg_angle" | "tsf", _) => {
+            let x = close(0)?;
+            let line = linreg_line(name);
+            f64col(ind::linreg_pass_with(&x, arg_usize(args, 0), line, ops.origin(), ops.all_bounded(), &mut ()))
+        }
         // beta/correl relate two series: the first defaults to close, the second is required.
         ("correl", _) => {
             let x = close(0)?;
@@ -280,7 +268,7 @@ pub(super) fn dispatch(
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
             let volume = ops.f64(3, "volume")?;
-            f64col(if ops.clean() { ind::iii_complete(&high, &low, &close, &volume) } else { ind::iii(&high, &low, &close, &volume) })
+            f64col(ind::iii_with(&high, &low, &close, &volume, ops.input_fact()))
         }
         ("kcw", _) => {
             let high = ops.f64(0, "high")?;
@@ -339,36 +327,24 @@ pub(super) fn dispatch(
             let high = ops.f64(1, "high")?;
             let low = ops.f64(2, "low")?;
             let close = ops.f64(3, "close")?;
-            // the kernel follows its own values; the read still learns its inputs'
-            // admission facts for every later read of them
-            ops.all_finite();
-            f64col(ind::avgprice(&open, &high, &low, &close))
+            f64col(ind::avgprice_with(&open, &high, &low, &close, ops.all_bounded()))
         }
         ("medprice", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
-            // the kernel follows its own values; the read still learns its inputs'
-            // admission facts for every later read of them
-            ops.all_finite();
-            f64col(ind::medprice(&high, &low))
+            f64col(ind::medprice_with(&high, &low, ops.all_bounded()))
         }
         ("typprice", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
-            // the kernel follows its own values; the read still learns its inputs'
-            // admission facts for every later read of them
-            ops.all_finite();
-            f64col(ind::typprice(&high, &low, &close))
+            f64col(ind::typprice_with(&high, &low, &close, ops.all_bounded()))
         }
         ("wclprice", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
-            // the kernel follows its own values; the read still learns its inputs'
-            // admission facts for every later read of them
-            ops.all_finite();
-            f64col(ind::wclprice(&high, &low, &close))
+            f64col(ind::wclprice_with(&high, &low, &close, ops.all_bounded()))
         }
 
         // Hilbert-transform cycle suite. Each takes a single price series (default
@@ -395,5 +371,15 @@ pub(super) fn dispatch(
         )),
 
         (other, _) => Err(VolasError::Value(format!("unknown command '{other}'"))), // LCOV_EXCL_LINE
+    }
+}
+
+pub(crate) fn linreg_line(name: &str) -> ind::LinregLine {
+    match name {
+        "linearreg" => ind::LinregLine::Value,
+        "linearreg_slope" => ind::LinregLine::Slope,
+        "linearreg_intercept" => ind::LinregLine::Intercept,
+        "linearreg_angle" => ind::LinregLine::Angle,
+        _ => ind::LinregLine::Forecast,
     }
 }

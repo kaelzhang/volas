@@ -413,21 +413,9 @@ fn sorted_quantile(sorted: &[f64], q: f64, interpolation: &str) -> f64 {
         "higher" => sorted[hi],
         // a .5 tie rounds to the EVEN index (pandas/numpy 'nearest')
         "nearest" => sorted[if frac > 0.5 || (frac == 0.5 && lo % 2 == 1) { hi } else { lo }],
-        "midpoint" => midpoint(sorted[lo], sorted[hi]),
+        "midpoint" => crate::range::midpoint(sorted[lo], sorted[hi]),
         // "linear" (validated by the caller)
         _ => lerp(sorted[lo], sorted[hi], frac),
-    }
-}
-
-/// `(a + b) / 2` (pandas's arithmetic) unless the sum alone overflows for finite
-/// `a`, `b`, then `a/2 + b/2` (`[1e308, 1e308]` has midpoint `1e308`).
-#[inline]
-fn midpoint(a: f64, b: f64) -> f64 {
-    let sum = a + b;
-    if sum.is_finite() || !(a.is_finite() && b.is_finite()) {
-        sum / 2.0
-    } else {
-        a / 2.0 + b / 2.0
     }
 }
 

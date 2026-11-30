@@ -37,6 +37,7 @@ features = df.to_numpy()
 ```
 
 - **254** built-in indicators and TA-Lib-compatible directives
+- Finite prices near the float limit keep representable channel midpoints ([indicator arithmetic](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way))
 - Incremental refresh after `append`: **O(lookback)**, not O(n) — also while earlier
   Series or Arrow / DLPack exports of the frame are still held
   ([snapshot contract](https://github.com/kaelzhang/volas/blob/main/docs/interop.md#arrow--dlpack-interop-zero-copy))

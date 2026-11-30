@@ -177,8 +177,8 @@ fn negligible_below(x: f64, level: f64) -> bool {
 /// Wherever the plain value is finite it is the result, bit for bit. The batch form of a
 /// composition whose scalar form tests each value.
 #[inline(always)]
-pub(crate) fn compose(n: usize, start: usize, plain: impl Fn(usize) -> f64, wide: impl Fn(usize) -> f64) -> Vec<f64> {
-    compose_top(n, start, plain, wide).0
+pub(crate) fn compose(n: usize, start: usize, bounded: bool, plain: impl Fn(usize) -> f64, wide: impl Fn(usize) -> f64) -> Vec<f64> {
+    if bounded { compose_rows(n, start, plain) } else { compose_top(n, start, plain, wide).0 }
 }
 
 /// [`compose`], and the largest magnitude of its plain values from `start` (`+inf` where
@@ -189,19 +189,25 @@ pub(crate) fn compose_top(n: usize, start: usize, plain: impl Fn(usize) -> f64, 
     if start >= n {
         return (vec![f64::NAN; n], 0.0);
     }
-    let mut out = Vec::with_capacity(n);
-    out.extend(std::iter::repeat_n(f64::NAN, start));
     let mut maximum = 0_u64;
-    out.extend((start..n).map(|i| {
+    let mut out = compose_rows(n, start, |i| {
         let value = plain(i);
         maximum = maximum.max(value.abs().to_bits());
         value
-    }));
+    });
     if maximum >= f64::INFINITY.to_bits() {
         settle(&mut out, start, wide);
         return (out, f64::INFINITY);
     }
     (out, f64::from_bits(maximum))
+}
+
+#[inline(always)]
+pub(crate) fn compose_rows(n: usize, start: usize, value: impl FnMut(usize) -> f64) -> Vec<f64> {
+    let mut out = Vec::with_capacity(n);
+    out.extend(std::iter::repeat_n(f64::NAN, start.min(n)));
+    out.extend((start..n).map(value));
+    out
 }
 
 /// The values from `start` of a pass that wrote one that is not finite, formed again
@@ -217,6 +223,27 @@ pub(crate) fn settle(out: &mut [f64], start: usize, wide: impl Fn(usize) -> f64)
             *v = wide(i);
         }
     }
+}
+
+/// The arithmetic midpoint of two values. Preserve the plain expression and its
+/// rounding unless a same-sign sum overflows. With an infinite operand the half-sum
+/// keeps its IEEE infinity; NaN sums keep their existing value.
+#[inline]
+pub(crate) fn midpoint(a: f64, b: f64) -> f64 {
+    midpoint_with::<false>(a, b)
+}
+
+/// The same midpoint with the sum already proven in range when `BOUNDED` is true.
+#[inline(always)]
+pub(crate) fn midpoint_with<const BOUNDED: bool>(a: f64, b: f64) -> f64 {
+    let sum = a + b;
+    if !BOUNDED && sum.is_infinite() { midpoint_halves(a, b) } else { sum * 0.5 }
+}
+
+#[cold]
+#[inline(never)]
+fn midpoint_halves(a: f64, b: f64) -> f64 {
+    a * 0.5 + b * 0.5
 }
 
 /// The mean `Σ rows / n` of finite `rows` added in their order, where that plain sum
@@ -462,7 +489,7 @@ impl Scaled<1> {
 /// on a [`Total`], each row adding its term by `tested` — the same values and state
 /// wherever the plain sum held.
 #[inline(always)]
-pub(crate) fn totals(n: usize, first: f64, plain: impl Fn(usize) -> f64, tested: impl Fn(&mut Total, usize)) -> (Vec<f64>, Total) {
+pub(crate) fn totals(n: usize, first: f64, bounded: bool, plain: impl Fn(usize) -> f64, tested: impl Fn(&mut Total, usize)) -> (Vec<f64>, Total) {
     if n == 0 {
         return (Vec::new(), Total::of(first));
     }
@@ -474,7 +501,7 @@ pub(crate) fn totals(n: usize, first: f64, plain: impl Fn(usize) -> f64, tested:
         acc += plain(i);
         out[i] = acc;
     }
-    if acc.is_finite() {
+    if bounded || acc.is_finite() {
         return (out, Total::of(acc));
     }
     totals_tested(out, first, tested)

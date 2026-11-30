@@ -31,7 +31,7 @@ fn dema_pass_with<const TESTED: bool, S: crate::pass::StateSink>(data: &[f64], p
     let mut out = if S::CAPTURE { Vec::with_capacity(n) } else { vec![f64::NAN; n] };
     let k = ema_k(period);
     let step = |prev: f64, x: f64| if TESTED { smoothing::ema(prev, x, k) } else { smoothing::ema_plain(prev, x, k) };
-    let Some((lookback, e)) = kernels::cascade_warmup::<2>(data, period, step) else {
+    let Some((lookback, e)) = kernels::cascade_warmup::<2>(data, period, false, step) else {
         return if S::CAPTURE { vec![f64::NAN; n] } else { out };
     };
     if S::CAPTURE { out.resize(lookback, f64::NAN); out.push(dema_of(e[0], e[1])); }
@@ -111,7 +111,7 @@ fn tema_pass_with<const TESTED: bool, S: crate::pass::StateSink>(data: &[f64], p
     let mut out = if S::CAPTURE { Vec::with_capacity(n) } else { vec![f64::NAN; n] };
     let k = ema_k(period);
     let step = |prev: f64, x: f64| if TESTED { smoothing::ema(prev, x, k) } else { smoothing::ema_plain(prev, x, k) };
-    let Some((lookback, e)) = kernels::cascade_warmup::<3>(data, period, step) else {
+    let Some((lookback, e)) = kernels::cascade_warmup::<3>(data, period, false, step) else {
         return if S::CAPTURE { vec![f64::NAN; n] } else { out };
     };
     if S::CAPTURE { out.resize(lookback, f64::NAN); out.push(tema_of(e[0], e[1], e[2])); }
@@ -351,21 +351,29 @@ pub fn t3(data: &[f64], period: usize, vfactor: f64) -> Vec<f64> {
 
 /// Batch kernel publishing its terminal recurrence states.
 pub fn t3_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, vfactor: f64, states: &mut S) -> Vec<f64> {
-    let (out, finite) = t3_pass_with::<false, S>(data, period, vfactor, states);
+    t3_admitted_pass(data, period, vfactor, false, states)
+}
+
+/// T3 with prices known bounded when `bounded` is true.
+pub fn t3_admitted_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, vfactor: f64, bounded: bool, states: &mut S) -> Vec<f64> {
+    if bounded && (0.0..=1.0).contains(&vfactor) {
+        return t3_pass_with::<false, true, S>(data, period, vfactor, states).0;
+    }
+    let (out, finite) = t3_pass_with::<false, false, S>(data, period, vfactor, states);
     // an overflow of a stage stays in the cascade for good, one of the combine shows in
     // its value: a pass whose values were all finite holds neither
     if finite {
         return out;
     }
     states.restart();
-    t3_pass_with::<true, S>(data, period, vfactor, states).0
+    t3_pass_with::<true, false, S>(data, period, vfactor, states).0
 }
 
 /// [`t3_pass`] with plain or tested stage steps and combines ([`Weighted::plain`]), and
 /// whether every value it wrote is finite (followed beside the recurrence, off its
 /// dependency chain).
 #[inline(always)]
-fn t3_pass_with<const TESTED: bool, S: crate::pass::StateSink>(data: &[f64], period: usize, vfactor: f64, states: &mut S) -> (Vec<f64>, bool) {
+fn t3_pass_with<const TESTED: bool, const BOUNDED: bool, S: crate::pass::StateSink>(data: &[f64], period: usize, vfactor: f64, states: &mut S) -> (Vec<f64>, bool) {
     let n = data.len();
     let mut out = vec![f64::NAN; n];
     let t3 = T3::new(period, vfactor);
@@ -375,15 +383,15 @@ fn t3_pass_with<const TESTED: bool, S: crate::pass::StateSink>(data: &[f64], per
     // staggered-warmup traversal ([`kernels::cascade_warmup`]); the steady state then
     // advances the six-deep chain per bar (TA-Lib's lattice) and emits the combine in
     // place.
-    let Some((lookback, mut e)) = kernels::cascade_warmup::<6>(data, period, |p, x| stage.step(p, x)) else {
+    let Some((lookback, mut e)) = kernels::cascade_warmup::<6>(data, period, BOUNDED, |p, x| if BOUNDED { stage.plain(p, x) } else { stage.step(p, x) }) else {
         return (out, true);
     };
     out[lookback] = t3.combine(&e);
     states.record(lookback, n, |out| out.extend_from_slice(&e));
-    let mut maximum = out[lookback].abs().to_bits();
+    let mut maximum = if BOUNDED { 0 } else { out[lookback].abs().to_bits() };
     for i in (lookback + 1)..n {
         let value = if TESTED { t3.advance(&mut e, data[i]) } else { t3.advance_plain(&mut e, data[i]) };
-        maximum = maximum.max(value.abs().to_bits());
+        if !BOUNDED { maximum = maximum.max(value.abs().to_bits()); }
         out[i] = value;
         states.record(i, n, |out| out.extend_from_slice(&e));
     }

@@ -31,6 +31,7 @@
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 
+use volas_core::missing::{self as input, InputFact};
 use volas_core::{Column, DataFrame, Result, VolasError};
 
 use crate::exec::{execute_node, operand, require_f64_input, require_numeric};
@@ -44,33 +45,46 @@ const SLOTS: usize = 8;
 pub(crate) struct Read<'a> {
     /// The values (borrowed from a float64 frame column).
     values: Cow<'a, [f64]>,
-    /// The frame column read whole, which remembers its all-finite fact.
+    /// The frame column read whole, which remembers its numeric input fact.
     column: Option<&'a Column>,
     /// This pass's fact. A mutable borrowed column cannot remember across calls;
     /// this read's values stay fixed for its pass, so admission can be reused here.
-    known_missing: Cell<Option<bool>>,
+    known_input: Cell<Option<InputFact>>,
 }
 
-impl Read<'_> {
+impl<'a> Read<'a> {
+    /// A prepared operand and any fact already established for its rows.
+    pub(crate) fn prepared(values: Cow<'a, [f64]>, fact: Option<InputFact>) -> Self {
+        Self { values, column: None, known_input: Cell::new(fact) }
+    }
+
     /// The values as `f64`.
     pub(crate) fn view(&self) -> &[f64] {
         &self.values
     }
 
-    /// Whether the values hold a missing input — remembered for a frame column read whole.
-    pub(crate) fn has_nonfinite(&self) -> bool {
-        if let Some(found) = self.known_missing.get() { return found; }
-        let found = match self.column {
-            Some(c) => c.has_nonfinite(),
-            None => volas_compute::missing::any_missing(&self.values),
+    /// The input fact — remembered in the column when this is its whole range.
+    pub(crate) fn input_fact(&self) -> InputFact {
+        if let Some(fact) = self.known_input.get() { return fact; }
+        let fact = match self.column {
+            Some(c) => c.input_fact(),
+            None => input::input_fact(&self.values),
         };
-        self.known_missing.set(Some(found));
-        found
+        self.known_input.set(Some(fact));
+        fact
     }
 
-    /// Whether the values hold a missing input, if known without a scan.
+    /// The input fact already known, without a scan.
+    pub(crate) fn known_input_fact(&self) -> Option<InputFact> {
+        self.known_input.get().or_else(|| self.column.and_then(Column::known_input_fact))
+    }
+
+    pub(crate) fn has_nonfinite(&self) -> bool {
+        self.input_fact() == InputFact::NonFinite
+    }
+
     pub(crate) fn known_has_nonfinite(&self) -> Option<bool> {
-        self.known_missing.get().or_else(|| self.column.and_then(Column::known_has_nonfinite))
+        self.known_input_fact().map(|fact| fact == InputFact::NonFinite)
     }
 }
 
@@ -112,8 +126,8 @@ pub(crate) struct Operands<'a> {
     stop_on_missing: bool,
     /// Hand every input over empty: complete the record without computing.
     probing: Cell<bool>,
-    /// Every input read so far is a frame column known to hold no missing input.
-    clean: Cell<bool>,
+    /// Common fact for every input handed out so far, once established.
+    input: Cell<Option<InputFact>>,
     /// An input read was a frame column known to hold a missing input.
     missing: Cell<bool>,
     /// A read failed: the record lacks that input.
@@ -153,7 +167,7 @@ impl<'a> Operands<'a> {
             borrowed: None,
             stop_on_missing: false,
             probing: Cell::new(false),
-            clean: Cell::new(true),
+            input: Cell::new(Some(InputFact::Bounded)),
             missing: Cell::new(false),
             failed: Cell::new(false),
         }
@@ -174,13 +188,13 @@ impl<'a> Operands<'a> {
         df: &'a DataFrame,
         series: &'a [BoundNode],
         start: usize,
-        views: Vec<Option<Cow<'a, [f64]>>>,
+        inputs: Vec<Option<Read<'a>>>,
     ) -> Self {
-        let mut ops = Operands { len: views.iter().flatten().next().map_or(0, |v| v.len()),
+        let mut ops = Operands { len: inputs.iter().flatten().next().map_or(0, |r| r.view().len()),
             over: true, ..Operands::window(df, series, start) };
-        for (slot, values) in views.into_iter().enumerate() {
-            if let Some(values) = values {
-                ops.reads[slot] = OnceCell::from(Read { values, column: None, known_missing: Cell::new(None) });
+        for (slot, read) in inputs.into_iter().enumerate() {
+            if let Some(read) = read {
+                ops.reads[slot] = OnceCell::from(read);
             }
         }
         ops
@@ -253,7 +267,7 @@ impl<'a> Operands<'a> {
             Some(node) => {
                 let col = execute_node(self.operand_frame(), node)?;
                 require_f64_input(&col)?;
-                Ok(Read { values: Cow::Owned(col.to_f64_vec()), column: None, known_missing: Cell::new(None) })
+                Ok(Read::prepared(Cow::Owned(col.to_f64_vec()), col.known_input_fact()))
             }
             None => self.column_read(slot, default),
         }
@@ -266,8 +280,8 @@ impl<'a> Operands<'a> {
         self.fit(slot, col.len(), self.df.height())?;
         let values = convert(col, self.start, self.end)?;
         Ok(match self.whole() {
-            true => Read { values, column: Some(col), known_missing: Cell::new(None) },
-            false => Read { values, column: None, known_missing: Cell::new(col.known_has_nonfinite().filter(|has| !has)) },
+            true => Read { values, column: Some(col), known_input: Cell::new(None) },
+            false => Read::prepared(values, col.known_input_fact().and_then(InputFact::subrange)),
         })
     }
 
@@ -276,13 +290,19 @@ impl<'a> Operands<'a> {
         if self.probing.get() {
             return Ok(Cow::Borrowed(&[]));
         }
-        match read.known_has_nonfinite() {
-            Some(false) => {}
-            Some(true) if self.stop_on_missing => {
+        match read.known_input_fact() {
+            Some(InputFact::Bounded) => {}
+            Some(InputFact::NonFinite) if self.stop_on_missing => {
                 self.missing.set(true);
                 return Err(VolasError::Value("an input holds a missing row".into()));
             }
-            _ => self.clean.set(false),
+            Some(InputFact::NonFinite) => self.input.set(Some(InputFact::NonFinite)),
+            Some(InputFact::Finite) => {
+                if self.input.get() == Some(InputFact::Bounded) { self.input.set(Some(InputFact::Finite)); }
+            }
+            None => {
+                if self.input.get() != Some(InputFact::NonFinite) { self.input.set(None); }
+            }
         }
         Ok(Cow::Borrowed(read.view()))
     }
@@ -314,7 +334,7 @@ impl<'a> Operands<'a> {
                     require_numeric(&col)?;
                     // Truth only distinguishes zero from nonzero, so even an int64
                     // outside the arithmetic f64 domain converts without losing truth.
-                    Ok(Read { values: Cow::Owned(col.to_f64_vec()), column: None, known_missing: Cell::new(None) })
+                    Ok(Read::prepared(Cow::Owned(col.to_f64_vec()), col.known_input_fact()))
                 })?;
                 self.hand_out(read)?
         };
@@ -324,15 +344,26 @@ impl<'a> Operands<'a> {
     /// Decide once from the input columns' remembered all-finite facts, scanning
     /// only unknown inputs through the missing owner.
     pub(crate) fn all_finite(&self) -> bool {
-        if self.clean.get() { return true; }
-        let clean = self.reads().all(|(_, read)| !read.has_nonfinite());
-        self.clean.set(clean);
-        clean
+        self.clean() || self.input_fact().is_some_and(|fact| fact != InputFact::NonFinite)
+    }
+
+    /// The common guarantee of the recorded operands, learned through core.
+    pub(crate) fn input_fact(&self) -> Option<InputFact> {
+        if self.borrowed.is_some() { return None; }
+        if self.probing.get() { return Some(InputFact::Bounded); }
+        if let Some(fact) = self.input.get() { return Some(fact); }
+        let fact = self.reads().map(|(_, read)| read.input_fact()).max().unwrap_or(InputFact::Bounded);
+        self.input.set(Some(fact));
+        Some(fact)
+    }
+
+    pub(crate) fn all_bounded(&self) -> bool {
+        self.input_fact() == Some(InputFact::Bounded)
     }
 
     /// Whether every input read is a frame column known to hold no missing input.
     pub(crate) fn clean(&self) -> bool {
-        self.clean.get()
+        self.input.get().is_some_and(|fact| fact != InputFact::NonFinite)
     }
 
     /// Whether the arm stopped at a frame column known to hold a missing input.

@@ -43,11 +43,10 @@ pub(super) fn dispatch(
         ("dema", _) => f64col(ind::dema(&close(0)?, arg_usize(args, 0))),
         ("tema", _) => f64col(ind::tema(&close(0)?, arg_usize(args, 0))),
         ("trima", _) => f64col(ind::trima(&close(0)?, arg_usize(args, 0), ops.origin())),
-        ("t3", _) => f64col(ind::t3(
-            &close(0)?,
-            arg_usize(args, 0),
-            arg_f64(args, 1),
-        )),
+        ("t3", _) => {
+            let x = close(0)?;
+            f64col(ind::t3_admitted_pass(&x, arg_usize(args, 0), arg_f64(args, 1), ops.all_bounded(), &mut ()))
+        }
         ("kama", _) => f64col(ind::kama(&close(0)?, arg_usize(args, 0), ops.origin())),
         // MA with a per-row variable period: the period for row i is the (truncated,
         // clamped) value of the required second `periods` series. Each distinct period's
@@ -209,9 +208,9 @@ pub(super) fn dispatch(
             let close = ops.f64(3, "close")?;
             let n = arg_usize(args, 0);
             if sub == Some("signal") {
-                f64col(ind::relative_vigor_signal(&open, &high, &low, &close, n, ops.origin()))
+                f64col(ind::relative_vigor_signal_pass_with(&open, &high, &low, &close, n, ops.origin(), ops.all_bounded(), &mut ()))
             } else {
-                f64col(ind::relative_vigor(&open, &high, &low, &close, n, ops.origin()))
+                f64col(ind::relative_vigor_pass_with(&open, &high, &low, &close, n, ops.origin(), ops.all_bounded(), &mut ()))
             }
         }
         ("dkx", sub) => {
@@ -244,7 +243,7 @@ pub(super) fn dispatch(
                 Some("al") => ind::CdpLine::Al,
                 _ => ind::CdpLine::Cdp,
             };
-            f64col(ind::cdp(&high, &low, &close, line))
+            f64col(ind::cdp_with(&high, &low, &close, line, ops.all_bounded()))
         }
         ("mike", sub) => {
             let high = ops.f64(0, "high")?;
@@ -331,7 +330,7 @@ pub(super) fn dispatch(
                 Some("s3") => ind::PivotLine::S3,
                 _ => ind::PivotLine::Pp,
             };
-            f64col(ind::pivot_points(&high, &low, &close, line))
+            f64col(ind::pivot_points_with(&high, &low, &close, line, ops.all_bounded()))
         }
         ("ichimoku", sub) => {
             let high = ops.f64(0, "high")?;
@@ -359,7 +358,7 @@ pub(super) fn dispatch(
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
-            f64col(ind::wad(&high, &low, &close))
+            f64col(ind::wad_with(&high, &low, &close, ops.all_bounded()))
         }
         ("asi", _) => {
             let open = ops.f64(0, "open")?;

@@ -207,10 +207,12 @@ every magnitude a float holds, on every path:
   ways, all owned by `volas-compute`'s `range` module:
   - a *linear form* of a bar's operands (the price transforms, pivot / CDP / MIKE levels,
     DKX's midpoint, RVI's weighted mean, CCI's typical price) keeps its expression and
-    its pass follows its own values (a maximum of their magnitudes beside the writes);
-    only a pass that wrote a value that is not finite forms those values again, out of
-    line, from the operands scaled by `2⁻⁶⁴` (an exact scaling) and scaled back by its
-    degree;
+    a pass with bounded inputs can use this expression directly. Other passes follow
+    their own values and form those that are not finite again from the operands scaled
+    by `2⁻⁶⁴` (an exact scaling) and scaled back by their degree;
+  - a *price midpoint* uses `(a + b) / 2` while the sum fits, and `a / 2 + b / 2` if
+    it overflows. This applies to the Ichimoku lines, Donchian, MIDPOINT and MIDPRICE,
+    and to the price midpoints within EMV, SMI, Supertrend and TTM Squeeze;
   - a *ratio* — of a bar's differences (BOP, the close location of AD / ADOSC / CMF /
     III, WVAD, the ACCBANDS factor) or of window sums (CHOP, Vortex, BRAR, VR) — is
     formed from its operands scaled by the power of two `2⁻ᵏ` that fits their sums into

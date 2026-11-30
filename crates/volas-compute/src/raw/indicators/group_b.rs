@@ -141,9 +141,9 @@ pub fn coppock_pass_with<S: crate::pass::StateSink>(close: &[f64], w: usize, roc
 
 /// 4-bar symmetric weighted MA, weights `[1, 2, 2, 1] / 6` (newest first); NaN until 3 prior
 /// bars exist. The RVI numerator / denominator / signal smoother.
-fn swma4(x: &[f64]) -> Vec<f64> {
+fn swma4(x: &[f64], bounded: bool) -> Vec<f64> {
     let rows = |i: usize| resume::swma4_rows(|j| x[j], i);
-    crate::range::compose(x.len(), 3, |i| resume::swma4_mean(rows(i)), |i| resume::swma4_wide(rows(i)))
+    crate::range::compose(x.len(), 3, bounded, |i| resume::swma4_mean(rows(i)), |i| resume::swma4_wide(rows(i)))
 }
 
 /// Relative Vigor Index = `SMAₙ(swma4(C − O)) / SMAₙ(swma4(H − L))`.
@@ -166,12 +166,28 @@ pub fn relative_vigor_pass<S: crate::pass::StateSink>(open: &[f64],
     close: &[f64],
     n: usize,
     origin: usize, states: &mut S) -> Vec<f64> {
+    relative_vigor_pass_with(open, high, low, close, n, origin, false, states)
+}
+
+/// Batch pass with its original prices known bounded when `bounded` is true.
+#[allow(clippy::too_many_arguments)]
+pub fn relative_vigor_pass_with<S: crate::pass::StateSink>(open: &[f64],
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    n: usize,
+    origin: usize, bounded: bool, states: &mut S) -> Vec<f64> {
     let len = close.len();
-    let co: Vec<f64> = (0..len).map(|i| missing::term(&[close[i], open[i]], close[i] - open[i])).collect();
-    let hl: Vec<f64> = (0..len).map(|i| missing::term(&[high[i], low[i]], high[i] - low[i])).collect();
+    let differences = |left: &[f64], right: &[f64]| {
+        let rows = left[..len].iter().zip(&right[..len]);
+        if bounded { rows.map(|(&l, &r)| l - r).collect::<Vec<_>>() }
+        else { rows.map(|(&l, &r)| missing::term(&[l, r], l - r)).collect() }
+    };
+    let co = differences(close, open);
+    let hl = differences(high, low);
     let (mut a, mut b) = (states.child(), states.child());
-    let num = kernels::sma_internal_pass(&swma4(&co), n, origin, &mut a);
-    let den = kernels::sma_internal_pass(&swma4(&hl), n, origin, &mut b);
+    let num = kernels::sma_internal_pass(&swma4(&co, bounded), n, origin, &mut a);
+    let den = kernels::sma_internal_pass(&swma4(&hl, bounded), n, origin, &mut b);
     states.compose(len, &[&a, &b], |_, _| {});
     (0..len).map(|i| num[i] / den[i]).collect()
 }
@@ -195,10 +211,21 @@ pub fn relative_vigor_signal_pass<S: crate::pass::StateSink>(open: &[f64],
     close: &[f64],
     n: usize,
     origin: usize, states: &mut S) -> Vec<f64> {
+    relative_vigor_signal_pass_with(open, high, low, close, n, origin, false, states)
+}
+
+/// Batch pass with its original prices known bounded when `bounded` is true.
+#[allow(clippy::too_many_arguments)]
+pub fn relative_vigor_signal_pass_with<S: crate::pass::StateSink>(open: &[f64],
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    n: usize,
+    origin: usize, bounded: bool, states: &mut S) -> Vec<f64> {
     let mut stage = states.child();
-    let rvi = relative_vigor_pass(open, high, low, close, n, origin, &mut stage);
+    let rvi = relative_vigor_pass_with(open, high, low, close, n, origin, bounded, &mut stage);
     states.compose(close.len(), &[&stage], |end, out| out.extend_from_slice(&rvi[end.saturating_sub(3)..end]));
-    swma4(&rvi)
+    swma4(&rvi, false)
 }
 
 /// DKX 多空线 = `WMA(MID, 20)`, `MID = (3·C + L + O + H) / 6`. The fixed 20-period linear
@@ -210,7 +237,7 @@ pub fn dkx(open: &[f64], high: &[f64], low: &[f64], close: &[f64], origin: usize
 /// Batch computation with terminal-state publication.
 pub fn dkx_pass<S: crate::pass::StateSink>(open: &[f64], high: &[f64], low: &[f64], close: &[f64], origin: usize, states: &mut S) -> Vec<f64> {
     let prices = |i: usize| resume::dkx_prices(open, high, low, close, i);
-    let mid = crate::range::compose(close.len(), 0, |i| resume::dkx_mean(prices(i)), |i| resume::dkx_mid_wide(prices(i)));
+    let mid = crate::range::compose(close.len(), 0, false, |i| resume::dkx_mean(prices(i)), |i| resume::dkx_mid_wide(prices(i)));
     super::wma_pass(&mid, 20, origin, states)
 }
 
@@ -277,13 +304,20 @@ pub fn wvad_pass_with<S: crate::pass::StateSink>(open: &[f64],
 /// `+= C − min(prev C, L)`, on a down close `+= C − max(prev C, H)`, otherwise unchanged.
 /// Distinct from TA-Lib's AD. Source: Larry Williams / Tulip Indicators — Williams A/D.
 pub fn wad(high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
-    wad_totals(high, low, close).0
+    wad_with(high, low, close, false)
+}
+
+/// WAD with all prices known bounded when `bounded` is true.
+pub fn wad_with(high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> Vec<f64> {
+    wad_totals(high, low, close, bounded).0
 }
 
 /// WAD's batch pass and its total as of the last row ([`crate::range::totals`]).
-fn wad_totals(high: &[f64], low: &[f64], close: &[f64]) -> (Vec<f64>, Total) {
+fn wad_totals(high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> (Vec<f64>, Total) {
+    let n = close.len();
+    let (high, low) = (&high[..n], &low[..n]);
     let step = |i: usize| wad_step(high[i], low[i], close[i], close[i - 1]);
-    crate::range::totals(close.len(), 0.0, step, |acc, i| acc.add(step(i)))
+    crate::range::totals(n, 0.0, bounded, step, |acc, i| acc.add(step(i)))
 }
 
 /// One WAD increment vs the prior close.
@@ -303,7 +337,7 @@ pub fn wad_final_state(high: &[f64], low: &[f64], close: &[f64]) -> Option<Vec<f
     if n == 0 {
         return None;
     }
-    Some(wad_totals(high, low, close).1.state_with(&[close[n - 1]]))
+    Some(wad_totals(high, low, close, false).1.state_with(&[close[n - 1]]))
 }
 
 /// Resume [`wad`] from `[wad_{from-1}, close_{from-1}]` over `[from, n)`, bit-identical to a
@@ -554,17 +588,13 @@ pub fn ichimoku_with(
     line: IchimokuLine,
     complete: bool,
 ) -> Vec<f64> {
-    let midpoint = |period: usize| -> Vec<f64> {
-        let hh = super::hhv(high, period);
-        let ll = super::llv(low, period);
-        (0..high.len()).map(|i| (hh[i] + ll[i]) / 2.0).collect()
-    };
+    let midpoint = |period| super::midprice(high, low, period);
     match line {
         IchimokuLine::Tenkan => midpoint(tenkan),
         IchimokuLine::Kijun => midpoint(kijun),
         IchimokuLine::SenkouA => {
             let (t, k) = (midpoint(tenkan), midpoint(kijun));
-            let raw: Vec<f64> = (0..high.len()).map(|i| (t[i] + k[i]) / 2.0).collect();
+            let raw: Vec<f64> = (0..high.len()).map(|i| crate::range::midpoint(t[i], k[i])).collect();
             shift_forward(&raw, kijun)
         }
         IchimokuLine::SenkouB => shift_forward(&midpoint(senkou_b), kijun),
@@ -580,7 +610,7 @@ pub fn ttm_squeeze_momentum(high: &[f64], low: &[f64], close: &[f64], n: usize, 
     let ll = super::llv(low, n);
     let sma = super::ma(close, n, origin);
     let delta: Vec<f64> = (0..len)
-        .map(|i| close[i] - ((hh[i] + ll[i]) / 2.0 + sma[i]) / 2.0)
+        .map(|i| close[i] - crate::range::midpoint(crate::range::midpoint(hh[i], ll[i]), sma[i]))
         .collect();
     // `delta` warms up with NaN; linearreg's running sum would propagate it, so run the
     // regression over the finite tail and place it back at the matching offset.
@@ -684,7 +714,7 @@ pub fn supertrend(
     if period == 0 || period >= len {
         return out; // ATR never seeds
     }
-    let hl2 = |i: usize| (high[i] + low[i]) / 2.0;
+    let hl2 = |i: usize| crate::range::midpoint(high[i], low[i]);
     // Seed at the first ATR-valid bar: trend starts down (the upper band), per TradingView.
     let (mut trend, mut fu, mut fl, mut pc) = (
         -1.0_f64,
@@ -716,7 +746,7 @@ pub fn supertrend_final_state(
     // guarantees `period < len` — the seed index is in range.
     let atr_end = super::atr_final_state(high, low, close, period)?;
     let atr = super::atr(high, low, close, period);
-    let hl2 = |i: usize| (high[i] + low[i]) / 2.0;
+    let hl2 = |i: usize| crate::range::midpoint(high[i], low[i]);
     let (mut trend, mut fu, mut fl, mut pc) = (
         -1.0_f64,
         hl2(period) + mult * atr[period],
@@ -750,7 +780,7 @@ pub fn supertrend_resume(
     let &[mut trend, mut fu, mut fl, mut pc, atr] = state else { return None };
     let at = out.len();
     let atr_new = super::atr_resume(high, low, close, period, from, &[atr], out)?;
-    let hl2 = |i: usize| (high[i] + low[i]) / 2.0;
+    let hl2 = |i: usize| crate::range::midpoint(high[i], low[i]);
     for (v, i) in out[at..].iter_mut().zip(from..close.len()) {
         let step = supertrend_step(hl2(i), *v, close[i], mult, trend, fu, fl, pc);
         (trend, fu, fl) = step;
@@ -836,7 +866,7 @@ pub fn supertrend_resume_one(
     }
     let (trend, fu, fl, pc) = (state[0], state[1], state[2], state[3]);
     let atr = super::atr_resume_one(high, low, close, period, row, &state[4..5], &mut next[4..5])?;
-    let hl2 = (high[row] + low[row]) / 2.0;
+    let hl2 = crate::range::midpoint(high[row], low[row]);
     let (trend, fu, fl) = supertrend_step(hl2, atr, close[row], mult, trend, fu, fl, pc);
     next[..4].copy_from_slice(&[trend, fu, fl, close[row]]);
     Some(supertrend_out(trend, fu, fl, want_direction))

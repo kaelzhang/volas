@@ -279,13 +279,14 @@ pub fn ema_seeded(data: &[f64], period: usize) -> Vec<f64> {
 pub(crate) fn cascade_warmup<const S: usize>(
     data: &[f64],
     period: usize,
+    bounded: bool,
     step: impl Fn(f64, f64) -> f64,
 ) -> Option<(usize, [f64; S])> {
     let n = data.len();
     if period == 0 || S == 0 {
         return None;
     }
-    let start = data.iter().position(|x| !x.is_nan()).unwrap_or(n);
+    let start = if bounded { 0 } else { data.iter().position(|x| !x.is_nan()).unwrap_or(n) };
     // a lookback past `usize` is past every row
     let lookback = (period - 1).checked_mul(S)?.checked_add(start)?;
     if lookback >= n {
@@ -305,11 +306,11 @@ pub(crate) fn cascade_warmup<const S: usize>(
                 x = e[s];
             } else if !x.is_nan() {
                 acc[s] += x;
-                low[s] += crate::range::lower(x);
+                if !bounded { low[s] += crate::range::lower(x); }
                 cnt[s] += 1;
                 if cnt[s] == period {
                     e[s] = acc[s] / period as f64;
-                    if !e[s].is_finite() {
+                    if !bounded && !e[s].is_finite() {
                         e[s] = crate::range::raise(low[s] / period as f64);
                     }
                     seeded[s] = true;
@@ -344,7 +345,7 @@ pub(crate) fn cascade_final<const S: usize>(
     period: usize,
     step: impl Fn(f64, f64) -> f64 + Copy,
 ) -> Option<[f64; S]> {
-    let (lookback, mut e) = cascade_warmup::<S>(data, period, step)?;
+    let (lookback, mut e) = cascade_warmup::<S>(data, period, false, step)?;
     for &x in &data[lookback + 1..] {
         cascade_step(&mut e, x, step);
     }
@@ -366,7 +367,7 @@ pub fn ema_cascade<const S: usize>(data: &[f64], period: usize) -> Vec<f64> {
     let mut out = vec![f64::NAN; n];
     let k = smoothing::ema_k(period);
     let step = |prev: f64, x: f64| smoothing::ema(prev, x, k);
-    let Some((lookback, mut e)) = cascade_warmup::<S>(data, period, step) else {
+    let Some((lookback, mut e)) = cascade_warmup::<S>(data, period, false, step) else {
         return out;
     };
     out[lookback] = e[S - 1];
