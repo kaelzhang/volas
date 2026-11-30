@@ -155,9 +155,12 @@ until a new snapshot is kept. Rows appended after the last snapshot was taken ar
 rewritten in place. In a loop that revises the forming bar on every tick, read scalars
 (`df['rsi:14'].iloc[-1]`) or release the previous Series before the next `append`
 rather than keeping one that covers the forming row: such a Series costs one copy of
-that column, O(rows), per tick. Null masks (`n/8` bytes, only for a column that has
-missing `int` / `bool` / `str` values) and string index labels are still copied by an
-append while a snapshot holds them.
+that column, O(rows), per tick. The same rule holds for a column's null mask (only an
+`int` / `bool` / `str` column with missing values has one) and for every index kind,
+string labels included: an append lands past a held snapshot in place. The mask packs
+64 rows to a word; the last, partly filled word is the one both a snapshot and the next
+append touch, so rewriting or extending past a held snapshot copies that single word,
+never the whole mask.
 The remaining repacks are:
 
 - on **import**, every string column (`string` / `large_string`, sliced or not) — it is
