@@ -691,14 +691,14 @@ fn range_overflow() -> VolasError { VolasError::Overflow("range index labels ove
 fn invalid_datetime_labels(labels: &[i64]) -> Result<LabelOrder> {
     if labels.contains(&NAT) {
         return Err(VolasError::Value(
-            "time_frame requires a DatetimeIndex without NaT; drop or fill the missing index timestamps first".into()));
+            "a DatetimeIndex must be without NaT; drop or fill the missing index timestamps first".into()));
     }
     require_unique_labels(labels, "datetime")?;
     Err(datetime_order_error())
 }
 
 fn datetime_order_error() -> VolasError {
-    VolasError::Value("time_frame requires a monotonic (time-sorted) DatetimeIndex; sort the bars by time first".into())
+    VolasError::Value("a DatetimeIndex must be strictly increasing (monotonic, time-sorted); sort the rows by time first".into())
 }
 
 fn duplicate_label_error(kind: &str) -> VolasError {
