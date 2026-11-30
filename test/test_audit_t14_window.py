@@ -428,11 +428,15 @@ def test_constant_window_moments_match_pandas_exactly(entry):
     _exact(vw.cov(v).iloc[:20], pw.cov(p).iloc[:20])
 
 
-def test_varying_window_whose_dispersion_underflows_has_no_moments():
-    # not constant, but every squared deviation underflows to 0: no scale (pandas NaN)
+def test_varying_window_whose_dispersion_underflows_keeps_its_moments():
+    # not constant, but every squared deviation underflows to 0: skew and kurt do not
+    # depend on the window's scale, so they are those of the window scaled into range
+    # (pandas 3.0.3 has no scale left there and returns NaN)
     x = [1e-200, 2e-200, 3e-200, 4e-200]
     for m in ("skew", "kurt"):
-        _exact(getattr(_v(x).rolling(4), m)(), getattr(pd.Series(x).rolling(4), m)())
+        got = getattr(_v(x).rolling(4), m)()
+        _exact(got, getattr(pd.Series([1.0, 2.0, 3.0, 4.0]).rolling(4), m)())
+        assert pd.Series(x).rolling(4).skew().isna().all() and not np.isnan(got.to_list()[-1])
 
 
 def test_centered_window_memory_is_bounded_by_the_data():
