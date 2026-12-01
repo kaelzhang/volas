@@ -31,7 +31,7 @@ pub fn tr_at(high: &[f64], low: &[f64], close: &[f64], i: usize) -> f64 {
 /// ATR's fixed seed and recurrence, shared by the full output and state capture.
 /// Input missing rows are removed by the public wrapper; a NaN *computed* by TR is
 /// part of the seed, not a missing price bar. Period 1 is TR itself (`ta_ATR.c`).
-fn atr_fold(
+pub(crate) fn atr_fold(
     high: &[f64],
     low: &[f64],
     close: &[f64],
@@ -96,7 +96,7 @@ fn atr_seed_wide(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Atr
 /// f64::MAX, scaled by 2⁻⁶⁴. Keeping the scale until projection lets NATR and
 /// Keltner read the range and lets a later Wilder step return to ordinary f64.
 #[derive(Clone, Copy)]
-struct Atr(f64);
+pub(crate) struct Atr(pub(crate) f64);
 
 impl Atr {
     #[inline(always)]
@@ -225,13 +225,13 @@ pub fn atr_resume(
 }
 
 /// Continue the underlying ATR and project each new row before rounding it.
-fn atr_resume_project(
+pub(crate) fn atr_resume_project(
     [high, low, close]: [&[f64]; 3],
     period: usize,
     from: usize,
     state: &[f64],
     out: &mut Vec<f64>,
-    read: impl Fn(usize, Atr) -> f64,
+    mut read: impl FnMut(usize, Atr) -> f64,
 ) -> Option<Vec<f64>> {
     if from == 0 {
         return None;
@@ -266,7 +266,7 @@ pub fn atr_resume_one(
 }
 
 /// Scalar continuation for projections that need the ATR's carried scale.
-fn atr_resume_at(
+pub(crate) fn atr_resume_at(
     [high, low, close]: [&[f64]; 3], period: usize, row: usize, state: &[f64], next: &mut [f64],
 ) -> Option<Atr> {
     if row == 0 || row >= high.len() {
@@ -326,6 +326,22 @@ pub(crate) fn tr_value([h, l, prev_close]: [f64; 3]) -> f64 {
     range
 }
 
+/// Form the true range in the caller's scale after admitting the original prices.
+#[inline(always)]
+pub(crate) fn tr_scaled(reads: [f64; 3], scale: f64) -> f64 {
+    missing::term(&reads, tr_value(reads.map(|x| x * scale)))
+}
+
+/// Recover a window sum of true ranges before it is rounded back to the price scale.
+#[cold]
+#[inline(never)]
+pub(crate) fn tr_window_sum(
+    [h, l, c]: [&[f64]; 3], rows: std::ops::RangeInclusive<usize>,
+) -> (crate::accum::Csum, f64) {
+    let ([tr], scale) = range::difference_sums(rows, |i, scale| [tr_scaled([h[i], l[i], c[i - 1]], scale)]);
+    (tr, scale)
+}
+
 /// Keltner Channel band (modern convention): `EMA(close, ema_period) ± mult · ATR(atr_period)`.
 /// `upper` selects the `+` band. The middle line is just `EMA(close)`, so callers emit that
 /// via `ema` directly. Source: StockCharts ChartSchool — Keltner Channels.
@@ -372,7 +388,7 @@ pub fn kcw_value(ema: f64, atr: f64, mult: f64) -> f64 {
 }
 
 #[inline]
-fn band_value(atr: Atr, ema: f64, multiplier: f64) -> f64 {
+pub(crate) fn band_value(atr: Atr, ema: f64, multiplier: f64) -> f64 {
     atr.read_band(ema, |a, e| {
         let band = e + multiplier * a;
         if band.is_finite() {

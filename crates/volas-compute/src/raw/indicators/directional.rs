@@ -7,7 +7,7 @@
 // sum of the first `period-1` one-period values, then `s = s - s/period + term`.
 // Faithful port of TA-Lib 0.6.4 (`ta_PLUS_DM.c`, `ta_DX.c`, `ta_ADX.c`) in its own
 // evaluation order — sums, ratios and the ADX average alike — so finite values agree to
-// the last bit and an infinite movement poisons the sums into NaN exactly as TA-Lib's.
+// the last bit at ordinary magnitudes. Finite-input overflow is carried in a wider scale.
 // TA-Lib's zero guards (`TA_IS_ZERO`, |x| < 1e-14) hold too — on the TR sum relative to
 // the bar's price level below 1 ([`crate::range::negligible`]): ±DI is 0 on a ~0 TR sum;
 // DX keeps its previous value on a ~0 TR sum or a ~0 DI sum, and ADX leaves its average
@@ -15,27 +15,33 @@
 // ADX averages DX with Wilder's average ([`smoothing::Wilder`]) — TA-Lib's arithmetic,
 // owned there.
 
-use super::tr_at; // the one true-range term (missing when an input it reads is)
+use crate::range::{self, Scaled};
 use crate::raw::smoothing;
 
-/// One-period +DM / -DM at bar `i` (needs the prior bar). Per Wilder: the larger of
-/// the up-move (`high-prevHigh`) and down-move (`prevLow-low`) wins, the other is 0;
-/// ties and non-positive moves yield 0 for both.
-#[inline]
-fn dm1(high: &[f64], low: &[f64], i: usize) -> (f64, f64) {
-    let diff_p = high[i] - high[i - 1];
-    let diff_m = low[i - 1] - low[i];
-    let plus = if diff_p > 0.0 && diff_p > diff_m {
-        diff_p
-    } else {
-        0.0
-    };
-    let minus = if diff_m > 0.0 && diff_p < diff_m {
-        diff_m
-    } else {
-        0.0
-    };
-    (plus, minus)
+/// The larger positive move wins. A tie admits neither move.
+#[inline(always)]
+fn dm_values<const BOUNDED: bool>([h, prev_h, l, prev_l]: [f64; 4]) -> [f64; 2] {
+    let up = h - prev_h;
+    let down = prev_l - l;
+    if up > 0.0 && up > down { [up, 0.0] }
+    else if down > 0.0 && down > up { [0.0, down] }
+    else if !BOUNDED && up == f64::INFINITY && down == f64::INFINITY && [h, prev_h, l, prev_l].iter().all(|x| x.is_finite()) {
+        // Both moves overflowed. The winner is only known in the lowered scale.
+        [up, down]
+    } else { [0.0, 0.0] }
+}
+
+#[inline(always)]
+fn dm_at<const BOUNDED: bool>([h, l]: [&[f64]; 2], i: usize, scale: f64) -> [f64; 2] {
+    dm_values::<BOUNDED>([h[i], h[i - 1], l[i], l[i - 1]].map(|x| x * scale))
+}
+
+#[inline(always)]
+fn dm_tr_at<const BOUNDED: bool>([h, l, c]: [&[f64]; 3], i: usize, scale: f64) -> [f64; 3] {
+    let [up, down] = dm_at::<BOUNDED>([h, l], i, scale);
+    let reads = [h[i], l[i], c[i - 1]];
+    let tr = if BOUNDED { super::tr_value(reads) } else { super::tr_scaled(reads, scale) };
+    [up, down, tr]
 }
 
 /// The bar a Wilder sum over `period` seeds at: `period - 1`, but never bar 0 — the
@@ -63,37 +69,82 @@ macro_rules! with_wilder_step {
     }};
 }
 
-/// Wilder "sum" smoothing of a one-period `term`: seed `= Σ term(i)` over bars
-/// `[1, seed]` placed at bar `seed` ([`wilder_seed_bar`]); then
-/// `s = s - s/period + term(i)`. NaN before the seed, like TA-Lib.
-fn wilder_sum(n: usize, period: usize, term: impl Fn(usize) -> f64) -> Vec<f64> {
-    let mut out = vec![f64::NAN; n];
-    let Some(seed) = wilder_seed_bar(period).filter(|&s| s < n) else {
-        return out;
-    };
-    let mut s = 0.0;
-    for i in 1..=seed {
-        s += term(i);
+/// Wilder's running sum from its row-ordered seed through the steady recurrence.
+fn dm_fold<const LINE: usize>(
+    bars: [&[f64]; 2], period: usize, bounded: bool, row: impl FnMut(usize, Scaled<1>),
+) -> Option<Scaled<1>> {
+    if bounded { dm_walk::<LINE, true>(bars, period, row) }
+    else { dm_walk::<LINE, false>(bars, period, row) }
+}
+
+fn dm_walk<const LINE: usize, const BOUNDED: bool>(
+    bars: [&[f64]; 2], period: usize, mut row: impl FnMut(usize, Scaled<1>),
+) -> Option<Scaled<1>> {
+    let n = bars[0].len();
+    let seed = wilder_seed_bar(period).filter(|&s| s < n)?;
+    if BOUNDED {
+        let mut sum = 0.0;
+        for i in 1..=seed {
+            sum += dm_at::<true>(bars, i, 1.0)[LINE];
+        }
+        row(seed, Scaled::plain([sum]));
+        with_wilder_step!(period, |step| {
+            for i in seed + 1..n {
+                sum = step(sum, dm_at::<true>(bars, i, 1.0)[LINE]);
+                row(i, Scaled::plain([sum]));
+            }
+        });
+        return Some(Scaled::plain([sum]));
     }
-    out[seed] = s;
+    let mut sum = Scaled::plain([0.0]);
+    for i in 1..=seed {
+        sum.advance(|[s], scale| [s + dm_at::<false>(bars, i, scale)[LINE]]);
+    }
+    row(seed, sum);
     with_wilder_step!(period, |step| {
-        #[allow(clippy::needless_range_loop)] // numeric kernel: index-loop kept for hot-path codegen stability
         for i in seed + 1..n {
-            s = step(s, term(i));
-            out[i] = s;
+            dm_step::<LINE>(&mut sum, bars, i, period, step);
+            row(i, sum);
         }
     });
+    Some(sum)
+}
+
+#[inline(always)]
+fn dm_step<const LINE: usize>(
+    sum: &mut Scaled<1>, bars: [&[f64]; 2], i: usize, period: usize, step: impl Fn(f64, f64) -> f64,
+) {
+    if period == 1 {
+        // The identity step reads only the current term, down to subnormal precision.
+        *sum = Scaled::plain([0.0]);
+    }
+    sum.advance(|[prev], scale| [step(prev, dm_at::<false>(bars, i, scale)[LINE])]);
+}
+
+fn dm<const LINE: usize>(high: &[f64], low: &[f64], period: usize, bounded: bool) -> Vec<f64> {
+    let mut out = vec![f64::NAN; high.len()];
+    dm_fold::<LINE>([high, low], period, bounded, |i, sum| out[i] = sum.value());
     out
 }
 
 /// Wilder-smoothed +DM (TA-Lib PLUS_DM). Lookback `period-1`, and 1 at period 1.
 pub fn plus_dm(high: &[f64], low: &[f64], period: usize) -> Vec<f64> {
-    wilder_sum(high.len(), period, |i| dm1(high, low, i).0)
+    plus_dm_with(high, low, period, false)
+}
+
+/// plus_dm using a known price bound.
+pub fn plus_dm_with(high: &[f64], low: &[f64], period: usize, bounded: bool) -> Vec<f64> {
+    dm::<0>(high, low, period, bounded)
 }
 
 /// Wilder-smoothed -DM (TA-Lib MINUS_DM). Lookback `period-1`, and 1 at period 1.
 pub fn minus_dm(high: &[f64], low: &[f64], period: usize) -> Vec<f64> {
-    wilder_sum(high.len(), period, |i| dm1(high, low, i).1)
+    minus_dm_with(high, low, period, false)
+}
+
+/// minus_dm using a known price bound.
+pub fn minus_dm_with(high: &[f64], low: &[f64], period: usize, bounded: bool) -> Vec<f64> {
+    dm::<1>(high, low, period, bounded)
 }
 
 /// `100·(dm_sm/tr_sm)` (TA-Lib's order) with its ~0-TR guard, TA-Lib's own at the bar's
@@ -128,11 +179,26 @@ pub(super) fn dx_val(sp: f64, sm: f64, st: f64, level: f64) -> Option<f64> {
     if sum.abs() < 1e-14 { None } else { Some(100.0 * ((minus_di - plus_di).abs() / sum)) }
 }
 
-/// The DX a bar publishes: its own, or on a guarded bar the previous one (`prev`; 0 on
-/// the first row, TA-Lib `TA_DX`).
+/// Keep the price guard in the same units as the carried TR, including its cap at 1.
+#[inline(always)]
+fn guard_level(level: f64, lowered: bool) -> f64 {
+    if lowered { range::lower(level.abs().min(1.0)) } else { level }
+}
+
+#[inline(always)]
+fn di_read<const LINE: usize>(sums: Scaled<3>, period: usize, level: f64) -> f64 {
+    sums.read_scale_free(|s, lowered| di_val(s[LINE], s[2], period, guard_level(level, lowered)))
+}
+
+#[inline(always)]
+fn dx_read(sums: Scaled<3>, level: f64) -> Option<f64> {
+    sums.read_scale_free(|[sp, sm, st], lowered| dx_val(sp, sm, st, guard_level(level, lowered)))
+}
+
+/// A guarded bar keeps the previous DX (zero on the first row).
 #[inline]
-pub(super) fn dx_out(prev: f64, sp: f64, sm: f64, st: f64, level: f64) -> f64 {
-    dx_val(sp, sm, st, level).unwrap_or(prev)
+fn dx_out(prev: f64, sums: Scaled<3>, level: f64) -> f64 {
+    dx_read(sums, level).unwrap_or(prev)
 }
 
 /// ADX's average after a bar with DX `dx`: one step of Wilder's average `avg`
@@ -147,65 +213,110 @@ pub(super) fn adx_next(adx: f64, avg: smoothing::Wilder, dx: Option<f64>) -> f64
     }
 }
 
-/// The +DM / −DM / TR Wilder sums in one traversal, handed to `row(i, sp, sm, st)` for
-/// every bar `i >= period` (the first after the seed) — `dm1` evaluated once per bar, and
-/// the three independent division chains (plus any chain `row` carries, ADX's average)
-/// overlapping instead of running one after another. Bit-identical to separate
-/// [`wilder_sum`]s. Nothing before the seed exists (`period == 0` or `period >= n`).
+/// Traverse the three Wilder sums together. Rows start at `period`, after
+/// the ordered sum of the first `period - 1` terms.
 fn dm_tr_fold(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    period: usize,
-    mut row: impl FnMut(usize, f64, f64, f64),
-) {
+    high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool,
+    row: impl FnMut(usize, Scaled<3>),
+) -> Option<Scaled<3>> {
+    let bars = [high, low, close];
+    if bounded { dm_tr_walk::<true>(bars, period, row) }
+    else { dm_tr_walk::<false>(bars, period, row) }
+}
+
+fn dm_tr_walk<const BOUNDED: bool>(
+    [high, low, close]: [&[f64]; 3], period: usize, mut row: impl FnMut(usize, Scaled<3>),
+) -> Option<Scaled<3>> {
     let n = high.len();
     if period == 0 || period >= n {
-        return;
+        return None;
     }
-    // Establish the common traversal bounds once. Each row reads low[i] and
-    // close[i - 1]; repeating their length checks in this hot loop buys nothing.
-    let low = &low[..n];
-    let close = &close[..n - 1];
-    let (mut p, mut m, mut t) = (0.0, 0.0, 0.0);
+    let bars = [high, &low[..n], &close[..n - 1]];
+    if BOUNDED {
+        let [mut p, mut m, mut t] = [0.0; 3];
+        for i in 1..period {
+            let [dp, dm, tr] = dm_tr_at::<true>(bars, i, 1.0);
+            p += dp;
+            m += dm;
+            t += tr;
+        }
+        with_wilder_step!(period, |step| {
+            for i in period..n {
+                let [dp, dm, tr] = dm_tr_at::<true>(bars, i, 1.0);
+                p = step(p, dp);
+                m = step(m, dm);
+                t = step(t, tr);
+                row(i, Scaled::plain([p, m, t]));
+            }
+        });
+        return Some(Scaled::plain([p, m, t]));
+    }
+    let mut sums = Scaled::plain([0.0; 3]);
     for i in 1..period {
-        let (dp, dm) = dm1(high, low, i);
-        p += dp;
-        m += dm;
-        t += tr_at(high, low, close, i);
+        sums.advance(|[p, m, t], scale| {
+            let [dp, dm, tr] = dm_tr_at::<false>(bars, i, scale);
+            [p + dp, m + dm, t + tr]
+        });
     }
     with_wilder_step!(period, |step| {
         for i in period..n {
-            let (dp, dm) = dm1(high, low, i);
-            p = step(p, dp);
-            m = step(m, dm);
-            t = step(t, tr_at(high, low, close, i));
-            row(i, p, m, t);
+            dm_tr_step(&mut sums, bars, i, period, step);
+            row(i, sums);
         }
+    });
+    Some(sums)
+}
+
+#[inline(always)]
+fn dm_tr_step(
+    sums: &mut Scaled<3>, bars: [&[f64]; 3], i: usize, period: usize,
+    step: impl Fn(f64, f64) -> f64,
+) {
+    if period == 1 {
+        *sums = Scaled::plain([0.0; 3]);
+    }
+    sums.advance(|[p, m, t], scale| {
+        let [dp, dm, tr] = dm_tr_at::<false>(bars, i, scale);
+        [step(p, dp), step(m, dm), step(t, tr)]
     });
 }
 
 /// +DI (TA-Lib PLUS_DI). Lookback `period`.
 pub fn plus_di(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
+    plus_di_with(high, low, close, period, false)
+}
+
+/// plus_di using a known price bound.
+pub fn plus_di_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool) -> Vec<f64> {
     let mut out = vec![f64::NAN; high.len()];
-    dm_tr_fold(high, low, close, period, |i, sp, _, st| out[i] = di_val(sp, st, period, high[i]));
+    dm_tr_fold(high, low, close, period, bounded, |i, sums| out[i] = di_read::<0>(sums, period, high[i]));
     out
 }
 
 /// -DI (TA-Lib MINUS_DI). Lookback `period`.
 pub fn minus_di(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
+    minus_di_with(high, low, close, period, false)
+}
+
+/// minus_di using a known price bound.
+pub fn minus_di_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool) -> Vec<f64> {
     let mut out = vec![f64::NAN; high.len()];
-    dm_tr_fold(high, low, close, period, |i, _, sm, st| out[i] = di_val(sm, st, period, high[i]));
+    dm_tr_fold(high, low, close, period, bounded, |i, sums| out[i] = di_read::<1>(sums, period, high[i]));
     out
 }
 
 /// Directional Movement Index `DX = 100·|+DI − −DI| / (+DI + −DI)` (TA-Lib DX); a bar
 /// TA-Lib's guards stop repeats the previous DX ([`dx_out`]). Lookback `period`.
 pub fn dx(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
+    dx_with(high, low, close, period, false)
+}
+
+/// dx using a known price bound.
+pub fn dx_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool) -> Vec<f64> {
     let mut out = vec![f64::NAN; high.len()];
     let mut prev = 0.0;
-    dm_tr_fold(high, low, close, period, |i, sp, sm, st| {
-        prev = dx_out(prev, sp, sm, st, high[i]);
+    dm_tr_fold(high, low, close, period, bounded, |i, sums| {
+        prev = dx_out(prev, sums, high[i]);
         out[i] = prev;
     });
     out
@@ -221,14 +332,15 @@ fn adx_fold(
     low: &[f64],
     close: &[f64],
     period: usize,
-    mut row: impl FnMut(usize, [f64; 3], f64),
+    bounded: bool,
+    mut row: impl FnMut(usize, Scaled<3>, f64),
 ) {
     // saturating: a first row past `usize` is one no series reaches
     let (pf, first) = (period as f64, period.saturating_mul(2).saturating_sub(1));
     let average = smoothing::Wilder::new(period);
     let (mut sum, mut avg) = (0.0, 0.0);
-    dm_tr_fold(high, low, close, period, |i, sp, sm, st| {
-        let dx = dx_val(sp, sm, st, high[i]);
+    dm_tr_fold(high, low, close, period, bounded, |i, sums| {
+        let dx = dx_read(sums, high[i]);
         if i > first {
             avg = adx_next(avg, average, dx);
         } else {
@@ -238,22 +350,32 @@ fn adx_fold(
             }
             avg = sum / pf;
         }
-        row(i, [sp, sm, st], avg);
+        row(i, sums, avg);
     });
 }
 
 /// Average Directional Movement Index (TA-Lib ADX, [`adx_fold`]). Lookback
 /// `2·period-1`.
 pub fn adx(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
+    adx_with(high, low, close, period, false)
+}
+
+/// adx using a known price bound.
+pub fn adx_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool) -> Vec<f64> {
     let mut out = vec![f64::NAN; high.len()];
-    adx_fold(high, low, close, period, |i, _, adx| out[i] = adx);
+    adx_fold(high, low, close, period, bounded, |i, _, adx| out[i] = adx);
     out
 }
 
 /// Average Directional Movement Index Rating: `(ADX[i] + ADX[i−(period−1)]) / 2`
 /// (TA-Lib ADXR). Lookback `3·period-2`.
 pub fn adxr(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
-    let a = adx(high, low, close, period);
+    adxr_with(high, low, close, period, false)
+}
+
+/// adxr using a known price bound.
+pub fn adxr_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool) -> Vec<f64> {
+    let a = adx_with(high, low, close, period, bounded);
     let n = a.len();
     let mut out = vec![f64::NAN; n];
     if period == 0 {

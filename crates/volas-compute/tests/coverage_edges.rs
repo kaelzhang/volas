@@ -246,13 +246,13 @@ fn scalar_resume_one_guards_and_inline_branches() {
     };
     assert!(sarext(1, &[1.0; 7], &mut n[..7]).is_none()); // row < 2
     assert!(sarext(2, &[1.0; 6], &mut n[..7]).is_none()); // short state
-    assert!(ind::plus_dm_resume_one(&h, &l, 14, 0, &[1.0], &mut n[..1]).is_none());
-    assert!(ind::minus_dm_resume_one(&h, &l, 14, 0, &[1.0], &mut n[..1]).is_none());
-    assert!(ind::plus_di_resume_one(&h, &l, &c, 14, 0, &s2, &mut n[..2]).is_none());
-    assert!(ind::minus_di_resume_one(&h, &l, &c, 14, 0, &s2, &mut n[..2]).is_none());
-    assert!(ind::dx_resume_one(&h, &l, &c, 14, 0, &[1.0; 4], &mut n[..4]).is_none());
-    assert!(ind::adx_resume_one(&h, &l, &c, 14, 0, &[1.0; 4], &mut n[..4]).is_none());
-    assert!(ind::adxr_resume_one(&h, &l, &c, 14, 0, &[1.0; 17], &mut n[..17]).is_none());
+    assert!(ind::plus_dm_resume_one(&h, &l, 14, 0, &[0.0; 2], &mut n[..2]).is_none());
+    assert!(ind::minus_dm_resume_one(&h, &l, 14, 0, &[0.0; 2], &mut n[..2]).is_none());
+    assert!(ind::plus_di_resume_one(&h, &l, &c, 14, 0, &[0.0; 4], &mut n[..4]).is_none());
+    assert!(ind::minus_di_resume_one(&h, &l, &c, 14, 0, &[0.0; 4], &mut n[..4]).is_none());
+    assert!(ind::dx_resume_one(&h, &l, &c, 14, 0, &[0.0; 5], &mut n[..5]).is_none());
+    assert!(ind::adx_resume_one(&h, &l, &c, 14, 0, &[0.0; 5], &mut n[..5]).is_none());
+    assert!(ind::adxr_resume_one(&h, &l, &c, 14, 0, &[0.0; 18], &mut n[..18]).is_none());
     assert!(ind::pvt_resume_one(&c, &v, 0, &s2, &mut n[..2]).is_none());
     assert!(ind::nvi_resume_one(&c, &v, 0, &[1.0; 3], &mut n[..3]).is_none());
     assert!(ind::pvi_resume_one(&c, &v, 0, &[1.0; 3], &mut n[..3]).is_none());
@@ -277,7 +277,8 @@ fn scalar_resume_one_guards_and_inline_branches() {
     });
     assert_eq!(obv, Some(100.0));
     // adxr period == 1: trailing window length 1 -> oldest adx is the current row's.
-    assert!(ind::adxr_resume_one(&h, &l, &c, 1, 30, &[1.0; 4], &mut n[..4]).is_some());
+    let adxr = ind::adxr_final_state(&h[..30], &l[..30], &c[..30], 1).unwrap();
+    assert!(ind::adxr_resume_one(&h, &l, &c, 1, 30, &adxr, &mut n[..adxr.len()]).is_some());
     // sarext offset-on-reverse nudge, both reversal arms (state[0]=is_long, [4]=sar):
     let hh = [200.0, 200.0, 200.0];
     let ll = [50.0, 50.0, 50.0];

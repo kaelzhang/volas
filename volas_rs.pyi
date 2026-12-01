@@ -611,6 +611,7 @@ class DataFrame:
     def __getitem__(self, key: _BoolMask | list[str], /) -> DataFrame: ...
     # VWMA, MFI, ATR-based widths and stochastic ratios retain representable
     # results when their intermediate products, sums or differences overflow.
+    # Directional and range-based indicators also recover representable results.
     # EFI, EMV, ASI, WAD, Acceleration Bands, SAR and SAREXT recover
     # representable results after an intermediate exceeds float64.
     # WVAD and the AD close-location indicators retain subnormal price differences.

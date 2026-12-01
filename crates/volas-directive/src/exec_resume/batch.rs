@@ -156,7 +156,7 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
         ("imi", _) => {
             let o = ops.f64(0, "open").ok()?;
             let c = ops.f64(1, "close").ok()?;
-            KernelPass::run_marked(marks, |s| ind::imi_pass(&o, &c, p(0), origin, s))
+            KernelPass::run_marked(marks, |s| ind::imi_pass_with(&o, &c, p(0), origin, ops.known_input_fact().is_some_and(|fact| fact.is_bounded()), s))
         }
         ("emv", _) => {
             let h = ops.f64(0, "high").ok()?;
@@ -169,7 +169,7 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
             let l = ops.f64(1, "low").ok()?;
             let c = ops.f64(2, "close").ok()?;
             if cmd.name == "ultosc" {
-                KernelPass::run_marked(marks, |s| ind::ultosc_pass(&h, &l, &c, p(0), p(1), p(2), origin, s))
+                KernelPass::run_marked(marks, |s| ind::ultosc_pass_with([&h, &l, &c], [p(0), p(1), p(2)], origin, ops.known_input_fact().is_some_and(|fact| fact.is_bounded()), s))
             } else {
                 let v = ops.f64(3, "volume").ok()?;
                 KernelPass::run_marked(marks, |s| ind::cmf_pass_with(&h, &l, &c, &v, p(0), origin, ops.clean(), s))

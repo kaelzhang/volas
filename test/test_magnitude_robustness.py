@@ -305,6 +305,57 @@ def test_registry_on_extreme_finite_bars(directive, kind, check):
         _assert_paths_match(directive, large, actual, len(actual) - 4)
 
 
+@pytest.mark.parametrize('directive,sign', [('plus_dm:3', 1), ('minus_dm:3', -1)])
+@pytest.mark.parametrize('gap', [1, 4])
+def test_directional_movement_returns_to_range_after_an_overflowing_gap(directive, sign, gap):
+    price = sign * np.array([-1.5] * gap + [1.5] * 8)
+    data = {name: price for name in PRICE}
+    _assert_magnitude_matches(directive, data, (1023, 0), (1, 0), prefix=3)
+
+
+@pytest.mark.parametrize('directive', ['plus_dm:1', 'minus_dm:1'])
+def test_one_direction_still_wins_when_both_candidate_differences_overflow(directive):
+    # Explicit high/low operands may cross. Both raw differences overflow, but
+    # the direction with the larger difference still wins.
+    high = np.array([-1.5, 1.5, 1.625, 1.625])
+    low = np.array([1.25, -1.5, -1.5, -1.5])
+    if directive.startswith('minus'):
+        high, low = -low, -high
+    _assert_magnitude_matches(directive, {'high': high, 'low': low}, (1023, 0), (1, 0), prefix=2)
+
+
+@pytest.mark.parametrize('directive', ['plus_di:5', 'minus_di:5', 'dx:5', 'adx:5', 'adxr:5',
+                                       'mass_index:3', 'imi:5', 'ultosc:3,5,7', 'chop:5',
+                                       'vortex.plus:5', 'vortex.minus:5'])
+def test_wide_prices_first_enter_after_an_ordinary_prefix(directive):
+    data, exponents = _extreme_bars('opposite')
+    prefix = 32
+    # The unscaled prefix of the live frame is ordinary and already has a state.
+    # Scale only the tail, retaining earlier tiny values in the reference.
+    actual = {name: vals[:prefix + 12].copy() for name, vals in data.items()}
+    reference = {name: vals.copy() for name, vals in actual.items()}
+    for name in PRICE:
+        actual[name][prefix:] = np.ldexp(actual[name][prefix:], exponents[0])
+        reference[name][:prefix] = np.ldexp(reference[name][:prefix], -exponents[0])
+    plain = _run(actual, directive)
+    expected = _run(reference, directive)
+    # The scaled-down prefix is subnormal. Compare the tail after a full
+    # window and require bitwise path agreement over the entire history.
+    np.testing.assert_allclose(plain[prefix + 7:], expected[prefix + 7:], rtol=1e-6, atol=0)
+    _assert_paths_match(directive, actual, plain, prefix)
+
+
+@pytest.mark.parametrize('directive,degree', [
+    ('supertrend:2,0.25', 1),
+    ('supertrend.direction:2,0.25', 0),
+    ('ttm_squeeze.on:2,0.5,0.1', 0),
+])
+def test_a_narrow_tr_channel_can_be_read_when_its_true_range_overflows(directive, degree):
+    close = np.resize([1.25, -1.25], 9)
+    data = {'high': np.full(len(close), 1.75), 'low': np.full(len(close), -1.75), 'close': close}
+    _assert_magnitude_matches(directive, data, (1023, 0), (degree, 0), prefix=4)
+
+
 def test_money_flow_reads_the_ratio_when_only_the_combined_sum_overflows():
     close = np.array([1.75, 1.5, 1.25, 1.375, 1.25])
     normal = {name: close for name in PRICE}

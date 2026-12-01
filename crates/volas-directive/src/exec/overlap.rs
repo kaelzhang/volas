@@ -172,13 +172,12 @@ pub(super) fn dispatch(
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
-            f64col(ind::vortex(
-                &high,
-                &low,
-                &close,
+            f64col(ind::vortex_with(
+                [&high, &low, &close],
                 arg_usize(args, 0),
                 sub == Some("plus"),
                 ops.origin(),
+                ops.known_input_fact().is_some_and(|fact| fact.is_bounded()),
             ))
         }
         ("brar", Some("br")) => {

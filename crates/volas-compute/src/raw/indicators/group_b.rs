@@ -41,22 +41,51 @@ fn sum_ratios(a: &[f64], b: &[f64], n: usize, scale: f64) -> Vec<f64> {
 /// `+VI = Σₙ(+VM) / Σₙ(TR)`, `−VI = Σₙ(−VM) / Σₙ(TR)`. `plus` selects the +VI line.
 /// Source: StockCharts ChartSchool / Wikipedia — Vortex Indicator.
 pub fn vortex(high: &[f64], low: &[f64], close: &[f64], n: usize, plus: bool, origin: usize) -> Vec<f64> {
+    vortex_with([high, low, close], n, plus, origin, false)
+}
+
+/// Vortex from prices with an optional bound on every term and window sum.
+pub fn vortex_with([high, low, close]: [&[f64]; 3], n: usize, plus: bool, origin: usize, bounded: bool) -> Vec<f64> {
     let len = high.len();
     let tr = super::tr(high, low, close); // NaN at bar 0
     let vm: Vec<f64> = (0..len)
         .map(|i| {
             if i == 0 {
                 f64::NAN
-            } else if plus {
-                missing::term(&[high[i], low[i - 1]], (high[i] - low[i - 1]).abs())
             } else {
-                missing::term(&[low[i], high[i - 1]], (low[i] - high[i - 1]).abs())
+                vortex_movement(high, low, i, plus, 1.0)
             }
         })
         .collect();
     let mean_vm = rolling_mean(&vm, n, origin);
     let mean_tr = rolling_mean(&tr, n, origin);
-    sum_ratios(&mean_vm, &mean_tr, n, 1.0)
+    if bounded {
+        return sum_ratios(&mean_vm, &mean_tr, n, 1.0);
+    }
+    (0..len).map(|i| {
+        let (vm, tr) = (mean_vm[i], mean_tr[i]);
+        if vm.is_infinite() | tr.is_infinite() {
+            vortex_wide([high, low, close], i + 1 - n..=i, n, plus)
+        } else {
+            sum_ratio(vm, tr, n)
+        }
+    }).collect()
+}
+
+#[inline(always)]
+fn vortex_movement(high: &[f64], low: &[f64], i: usize, plus: bool, scale: f64) -> f64 {
+    let [a, b] = if plus { [high[i], low[i - 1]] } else { [low[i], high[i - 1]] };
+    missing::term(&[a, b], (a * scale - b * scale).abs())
+}
+
+#[cold]
+#[inline(never)]
+fn vortex_wide([high, low, close]: [&[f64]; 3], rows: std::ops::RangeInclusive<usize>, n: usize, plus: bool) -> f64 {
+    let ([vm, tr], _) = crate::range::difference_sums(rows, |i, scale| {
+        [vortex_movement(high, low, i, plus, scale),
+         super::tr_scaled([high[i], low[i], close[i - 1]], scale)]
+    });
+    sum_ratio(vm.mean(n as f64), tr.mean(n as f64), n)
 }
 
 /// BRAR — AR (人气指标) = `Σₙ(H − O) / Σₙ(O − L) × 100`. `H − O` and `O − L` are always ≥ 0.
@@ -596,154 +625,133 @@ pub fn ttm_squeeze_on(
     let sd = super::stddev(close, n, 1.0, origin);
     let tr = super::tr(high, low, close);
     let atr = kernels::sma_internal(&tr, n, origin); // SMA of TR (skips the leading-NaN tr[0])
-    (0..len)
-        .map(|i| {
-            let bb_u = sma[i] + bb_mult * sd[i];
-            let bb_l = sma[i] - bb_mult * sd[i];
-            let kc_u = sma[i] + kc_mult * atr[i];
-            let kc_l = sma[i] - kc_mult * atr[i];
-            if bb_u.is_nan() || kc_u.is_nan() {
-                f64::NAN
-            } else if bb_l > kc_l && bb_u < kc_u {
-                1.0
-            } else {
-                0.0
-            }
-        })
-        .collect()
+    (0..len).map(|i| {
+        if atr[i].is_infinite() {
+            squeeze_on_wide([high, low, close], i + 1 - n..=i, n, [sma[i], sd[i]], [bb_mult, kc_mult])
+        } else {
+            squeeze_on_value([sma[i], sd[i], atr[i]], [bb_mult, kc_mult])
+        }
+    }).collect()
 }
 
-/// One Supertrend recurrence step: tighten the bands against the prior bar, then flip the
-/// trend (`+1` up / `−1` down) on a close crossing the relevant band. Returns the new
-/// `(trend, final_upper, final_lower)`. Source: TradingView — Supertrend.
-// One parameter per band/state input the step folds; a struct would only repackage them.
-#[allow(clippy::too_many_arguments)]
-fn supertrend_step(
-    hl2: f64,
-    atr: f64,
-    close: f64,
-    mult: f64,
-    prev_trend: f64,
-    prev_fu: f64,
-    prev_fl: f64,
-    prev_close: f64,
-) -> (f64, f64, f64) {
-    let (bu, bl) = (hl2 + mult * atr, hl2 - mult * atr);
-    let fu = if bu < prev_fu || prev_close > prev_fu { bu } else { prev_fu };
-    let fl = if bl > prev_fl || prev_close < prev_fl { bl } else { prev_fl };
-    let trend = if prev_trend < 0.0 {
-        if close > fu { 1.0 } else { -1.0 }
-    } else if close < fl {
-        -1.0
-    } else {
+#[inline]
+fn squeeze_on_value([basis, sd, mean_tr]: [f64; 3], [bb_mult, kc_mult]: [f64; 2]) -> f64 {
+    let bb_u = basis + bb_mult * sd;
+    let bb_l = basis - bb_mult * sd;
+    let kc_u = basis + kc_mult * mean_tr;
+    let kc_l = basis - kc_mult * mean_tr;
+    if bb_u.is_nan() || kc_u.is_nan() {
+        f64::NAN
+    } else if bb_l > kc_l && bb_u < kc_u {
         1.0
-    };
-    (trend, fu, fl)
-}
-
-/// The Supertrend output at a bar given its `(trend, final_upper, final_lower)`: the line
-/// (lower band in an up-trend, upper band in a down-trend) or the trend direction.
-fn supertrend_out(trend: f64, fu: f64, fl: f64, want_direction: bool) -> f64 {
-    if want_direction {
-        trend
-    } else if trend > 0.0 {
-        fl
     } else {
-        fu
+        0.0
     }
 }
 
-/// Supertrend (TradingView): `hl2 ± mult·ATR` bands, recursively tightened and flipped into a
-/// single trailing line. `want_direction` returns the `+1`/`−1` trend instead of the line.
-/// Source: TradingView — Supertrend.
+#[cold]
+#[inline(never)]
+fn squeeze_on_wide(
+    bars: [&[f64]; 3], rows: std::ops::RangeInclusive<usize>, n: usize,
+    [basis, sd]: [f64; 2], factors: [f64; 2],
+) -> f64 {
+    let (tr, scale) = super::tr_window_sum(bars, rows);
+    squeeze_on_value([basis * scale, sd * scale, tr.mean(n as f64)], factors)
+}
+
+/// Supertrend's trailing bands, trend and most recent close.
+#[derive(Clone, Copy)]
+struct Supertrend {
+    trend: f64,
+    upper: f64,
+    lower: f64,
+    close: f64,
+}
+
+impl Supertrend {
+    fn seed(mid: f64, atr: super::Atr, mult: f64, close: f64) -> Self {
+        Self { trend: -1.0, upper: super::band_value(atr, mid, mult),
+            lower: super::band_value(atr, mid, -mult), close }
+    }
+
+    /// Tighten the bands against the prior bar and flip on a close crossing.
+    #[inline]
+    fn step(self, mid: f64, atr: super::Atr, mult: f64, close: f64) -> Self {
+        let upper = super::band_value(atr, mid, mult);
+        let lower = super::band_value(atr, mid, -mult);
+        let upper = if upper < self.upper || self.close > self.upper { upper } else { self.upper };
+        let lower = if lower > self.lower || self.close < self.lower { lower } else { self.lower };
+        let trend = if self.trend < 0.0 {
+            if close > upper { 1.0 } else { -1.0 }
+        } else if close < lower {
+            -1.0
+        } else {
+            1.0
+        };
+        Self { trend, upper, lower, close }
+    }
+
+    fn value(self, want_direction: bool) -> f64 {
+        if want_direction { self.trend } else if self.trend > 0.0 { self.lower } else { self.upper }
+    }
+
+    fn state(self) -> [f64; 4] {
+        [self.trend, self.upper, self.lower, self.close]
+    }
+}
+
+/// Supertrend's batch/capture fold reads the ATR before it is rounded.
+fn supertrend_fold(
+    [h, l, c]: [&[f64]; 3], period: usize, mult: f64, mut emit: impl FnMut(usize, Supertrend),
+) -> Option<(Supertrend, super::Atr)> {
+    let mut prev: Option<Supertrend> = None;
+    let atr = super::atr_fold(h, l, c, period, |i, atr| {
+        let mid = crate::range::midpoint(h[i], l[i]);
+        let close = c[i];
+        let line = if let Some(state) = prev { state.step(mid, atr, mult, close) }
+                   else { Supertrend::seed(mid, atr, mult, close) };
+        emit(i, line);
+        prev = Some(line);
+    })?;
+    Some((prev?, atr))
+}
+
+/// Supertrend (TradingView): `hl2 ± mult·ATR` bands tightened into a trailing line.
+/// With `want_direction`, emit the `+1` or `−1` trend.
 pub fn supertrend(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    period: usize,
-    mult: f64,
-    want_direction: bool,
+    high: &[f64], low: &[f64], close: &[f64], period: usize, mult: f64, want_direction: bool,
 ) -> Vec<f64> {
-    let len = close.len();
-    let mut out = vec![f64::NAN; len];
-    let atr = super::atr(high, low, close, period);
-    if period == 0 || period >= len {
-        return out; // ATR never seeds
-    }
-    let hl2 = |i: usize| crate::range::midpoint(high[i], low[i]);
-    // Seed at the first ATR-valid bar: trend starts down (the upper band), per TradingView.
-    let (mut trend, mut fu, mut fl, mut pc) = (
-        -1.0_f64,
-        hl2(period) + mult * atr[period],
-        hl2(period) - mult * atr[period],
-        close[period],
-    );
-    out[period] = supertrend_out(trend, fu, fl, want_direction);
-    for i in (period + 1)..len {
-        let step = supertrend_step(hl2(i), atr[i], close[i], mult, trend, fu, fl, pc);
-        (trend, fu, fl) = step;
-        out[i] = supertrend_out(trend, fu, fl, want_direction);
-        pc = close[i];
-    }
+    let mut out = vec![f64::NAN; close.len()];
+    supertrend_fold([high, low, close], period, mult, |i, line| out[i] = line.value(want_direction));
     out
 }
 
-/// `[trend, final_upper, final_lower, prev_close, atr]` after a full [`supertrend`], or `None`
-/// before the ATR seeds. The shared state for both the line and direction sub-commands.
+/// Capture the trailing bands, trend, last close and ATR continuation word.
 pub fn supertrend_final_state(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    period: usize,
-    mult: f64,
+    high: &[f64], low: &[f64], close: &[f64], period: usize, mult: f64,
 ) -> Option<Vec<f64>> {
-    let len = close.len();
-    // `atr_final_state` already declines (returns None) when `period >= len`, so reaching here
-    // guarantees `period < len` — the seed index is in range.
-    let atr_end = super::atr_final_state(high, low, close, period)?;
-    let atr = super::atr(high, low, close, period);
-    let hl2 = |i: usize| crate::range::midpoint(high[i], low[i]);
-    let (mut trend, mut fu, mut fl, mut pc) = (
-        -1.0_f64,
-        hl2(period) + mult * atr[period],
-        hl2(period) - mult * atr[period],
-        close[period],
-    );
-    for i in (period + 1)..len {
-        let step = supertrend_step(hl2(i), atr[i], close[i], mult, trend, fu, fl, pc);
-        (trend, fu, fl) = step;
-        pc = close[i];
-    }
-    Some(vec![trend, fu, fl, close[len - 1], atr_end[0]])
+    let (line, atr) = supertrend_fold([high, low, close], period, mult, |_, _| {})?;
+    let mut state = line.state().to_vec();
+    state.push(atr.0);
+    Some(state)
 }
 
-/// Resume [`supertrend`] over `[from, n)` by advancing the carried trend / bands with the ATR
-/// resume — bit-identical to a full recompute. `None` at `from == 0` (the ATR resume declines).
-// One parameter per series/state the resume reads; a struct would only repackage them.
+/// Resume Supertrend from its trailing bands and ATR continuation word.
 #[allow(clippy::too_many_arguments)]
-/// Appends rows `[from, n)` to `out` and returns the carried state.
 pub fn supertrend_resume(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    period: usize,
-    mult: f64,
-    want_direction: bool,
-    from: usize,
-    state: &[f64],
-    out: &mut Vec<f64>,
+    high: &[f64], low: &[f64], close: &[f64], period: usize, mult: f64,
+    want_direction: bool, from: usize, state: &[f64], out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    let &[mut trend, mut fu, mut fl, mut pc, atr] = state else { return None };
-    let at = out.len();
-    let atr_new = super::atr_resume(high, low, close, period, from, &[atr], out)?;
-    let hl2 = |i: usize| crate::range::midpoint(high[i], low[i]);
-    for (v, i) in out[at..].iter_mut().zip(from..close.len()) {
-        let step = supertrend_step(hl2(i), *v, close[i], mult, trend, fu, fl, pc);
-        (trend, fu, fl) = step;
-        *v = supertrend_out(trend, fu, fl, want_direction);
-        pc = close[i];
-    }
-    Some(vec![trend, fu, fl, pc, atr_new[0]])
+    let &[trend, upper, lower, close_prev, atr] = state else { return None };
+    let mut line = Supertrend { trend, upper, lower, close: close_prev };
+    let atr = super::atr_resume_project([high, low, close], period, from, &[atr], out, |row, atr| {
+        let mid = crate::range::midpoint(high[row], low[row]);
+        line = line.step(mid, atr, mult, close[row]);
+        line.value(want_direction)
+    })?;
+    let mut state = line.state().to_vec();
+    state.push(atr[0]);
+    Some(state)
 }
 
 
@@ -768,34 +776,21 @@ pub fn wad_resume_one(
     Some(acc.value())
 }
 
-/// Scalar single-row twin of [`supertrend_resume`]: the Supertrend output at `row`
-/// (the trailing line, or the `+1`/`−1` trend when `want_direction`) continued from
-/// `state = [trend, final_upper, final_lower, prev_close, atr]_{row-1}`, the state as of
-/// `row` written into `next` — no allocation. Advances the ATR via `atr_resume_one`, runs
-/// ONE `supertrend_step`, then emits via `supertrend_out` — bit-identical to
-/// `supertrend_resume`'s single iteration. `None` at `row == 0` (the ATR twin declines), a
-/// `state` / `next` that is not five values, or out of range.
+/// Advance Supertrend and the underlying ATR by one row.
 #[allow(clippy::too_many_arguments)]
 pub fn supertrend_resume_one(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    period: usize,
-    mult: f64,
-    want_direction: bool,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
+    high: &[f64], low: &[f64], close: &[f64], period: usize, mult: f64,
+    want_direction: bool, row: usize, state: &[f64], next: &mut [f64],
 ) -> Option<f64> {
-    if state.len() != 5 || next.len() != 5 {
+    let &[trend, upper, lower, close_prev, _] = state else { return None };
+    if next.len() != 5 {
         return None;
     }
-    let (trend, fu, fl, pc) = (state[0], state[1], state[2], state[3]);
-    let atr = super::atr_resume_one(high, low, close, period, row, &state[4..5], &mut next[4..5])?;
-    let hl2 = crate::range::midpoint(high[row], low[row]);
-    let (trend, fu, fl) = supertrend_step(hl2, atr, close[row], mult, trend, fu, fl, pc);
-    next[..4].copy_from_slice(&[trend, fu, fl, close[row]]);
-    Some(supertrend_out(trend, fu, fl, want_direction))
+    let atr = super::atr_resume_at([high, low, close], period, row, &state[4..], &mut next[4..])?;
+    let mid = crate::range::midpoint(high[row], low[row]);
+    let line = Supertrend { trend, upper, lower, close: close_prev }.step(mid, atr, mult, close[row]);
+    next[..4].copy_from_slice(&line.state());
+    Some(line.value(want_direction))
 }
 
 

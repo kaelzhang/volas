@@ -841,7 +841,10 @@ Price midpoints, weighted prices and money-flow ratios recover representable
 results when intermediate arithmetic overflows. ATR keeps an out-of-range value
 through Wilder smoothing so NATR and Keltner channels can use it before rounding.
 KAMA, mean absolute deviation, band width and stochastic ratios also recover
-representable results. EFI, EMV, ASI, WAD, Acceleration Bands, SAR and SAREXT
+representable results. The directional movement family and Mass Index carry
+scaled differences through smoothing. CHOP, Vortex, IMI, ULTOSC, Supertrend
+and the TTM Squeeze flag also read true ranges and differences before rounding
+them to infinity. EFI, EMV, ASI, WAD, Acceleration Bands, SAR and SAREXT
 recover values after an intermediate term or stop exceeds float64.
 WVAD and the AD close-location indicators retain subnormal
 price differences.

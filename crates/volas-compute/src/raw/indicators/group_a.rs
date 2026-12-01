@@ -198,12 +198,20 @@ fn cmf_wide([high, low, close, volume]: [&[f64]; 4], n: usize, i: usize, value: 
 /// CHOP Choppiness Index: `100 * log10( sum_n(TR) / (HHV_n(high) - LLV_n(low)) ) / log10(n)`.
 /// Source: TradingView — Choppiness Index.
 pub fn chop(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize) -> Vec<f64> {
+    chop_with(high, low, close, n, origin, false)
+}
+
+/// CHOP with a remembered bound on the price inputs.
+pub fn chop_with(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize, bounded: bool) -> Vec<f64> {
+    if bounded { chop_read::<true>(high, low, close, n, origin) }
+    else { chop_read::<false>(high, low, close, n, origin) }
+}
+
+fn chop_read<const BOUNDED: bool>(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize) -> Vec<f64> {
     let tr = super::tr(high, low, close);
     // TR[0] is NaN; `sma` skips the leading-NaN prefix, so `sma * n` is the n-window TR sum.
-    // The ratio of that sum to the window's range is of degree 0: both are formed
-    // fitted into range ([`crate::range::fit`] of the window's bars, the sum by its
-    // factor), so finite prices whose TR sum or range would overflow still give their
-    // index.
+    // Fit the range and the sum reconstructed from the mean into f64. A TR that
+    // already overflowed needs its own window read from the original prices.
     let fit = crate::range::fit(n.max(2));
     let scale = n as f64 * fit;
     let sum_tr = kernels::sma_internal(&tr, n, origin);
@@ -211,10 +219,21 @@ pub fn chop(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize) -
     let denom = (n as f64).log10();
     (0..close.len())
         .map(|i| {
-            let range = hh[i] * fit - ll[i] * fit;
-            100.0 * (sum_tr[i] * scale / range).log10() / denom
+            let ratio = if !BOUNDED && sum_tr[i].is_infinite() {
+                chop_wide([high, low, close], i + 1 - n..=i, n, [hh[i], ll[i]])
+            } else {
+                sum_tr[i] * scale / (hh[i] * fit - ll[i] * fit)
+            };
+            100.0 * ratio.log10() / denom
         })
         .collect()
+}
+
+#[cold]
+#[inline(never)]
+fn chop_wide(bars: [&[f64]; 3], rows: std::ops::RangeInclusive<usize>, n: usize, [hh, ll]: [f64; 2]) -> f64 {
+    let (tr, scale) = super::tr_window_sum(bars, rows);
+    tr.mean(n as f64) * n as f64 / (hh * scale - ll * scale)
 }
 
 /// KST Know Sure Thing (Pring): `1*RCMA1 + 2*RCMA2 + 3*RCMA3 + 4*RCMA4`, where
@@ -260,25 +279,13 @@ pub fn tsi(close: &[f64], long: usize, short: usize) -> Vec<f64> {
     (0..close.len()).map(|i| 100.0 * num[i] / den[i]).collect()
 }
 
-/// Mass Index: `sum_n( EMA9(H-L) / EMA9(EMA9(H-L)) )`.
-/// Source: StockCharts — Mass Index. Row 0 is at absolute position `origin`.
-pub fn mass_index(high: &[f64], low: &[f64], n: usize, origin: usize) -> Vec<f64> {
-    let rng = mass_index_range(high, low);
-    let single = super::ema(&rng, 9);
-    let double = super::ema(&single, 9);
-    let ratio: Vec<f64> = (0..high.len()).map(|i| single[i] / double[i]).collect();
-    // `ratio` warms up with NaN, so use `sma * n` (which skips the leading NaN) rather than
-    // the running `sum` (which would propagate it).
-    let mut out = kernels::sma_internal(&ratio, n, origin);
-    for x in &mut out { *x *= n as f64; }
-    out
-}
-
 mod crsi;
 mod efi;
+mod mass_index;
 mod trends;
 pub use crsi::*;
 pub use efi::*;
+pub use mass_index::*;
 use trends::{index_advance, index_growth, pvt_add};
 
 // --- state-carry (append O(new rows) + bit-exact slice continuation) ----------
@@ -296,11 +303,6 @@ fn tsi_momentum(close: &[f64]) -> Vec<f64> {
     (0..close.len())
         .map(|i| if i > 0 { close[i] - close[i - 1] } else { f64::NAN })
         .collect()
-}
-
-/// Mass Index's high-low range series.
-fn mass_index_range(high: &[f64], low: &[f64]) -> Vec<f64> {
-    (0..high.len()).map(|i| high[i] - low[i]).collect()
 }
 
 /// `[pvt (Total words), prev_close]` after a full [`pvt`] — the seed a [`pvt_resume`] needs. `None` for
@@ -466,88 +468,6 @@ pub fn tsi_resume(
     vec![im, om, ia, oa, prev]
 }
 
-/// `[single_ema, double_ema, <the n-sum's slide>, ratio[len-n..len]…]` after a full
-/// [`mass_index`] (row 0 at absolute position `origin`): the two EMA9-cascade stages, the
-/// state of the guarded `n`-row sum of the ratios ([`kernels::sma_step`]'s [`Slide`]: the
-/// exact sum, its count of non-finite rows and the next row's absolute position), and the
-/// `n` ratios still in the window. `None` before the `n`-sum emits. The slide is
-/// `kernels::sma`'s own, so a resume continues on identical bits — an infinite ratio
-/// included.
-pub fn mass_index_final_state(high: &[f64], low: &[f64], n: usize, origin: usize) -> Option<Vec<f64>> {
-    let len = high.len();
-    let rng = mass_index_range(high, low);
-    let single = super::ema(&rng, 9);
-    let double = super::ema(&single, 9);
-    let ratio: Vec<f64> = (0..len).map(|i| single[i] / double[i]).collect();
-    let start = ratio.iter().position(|x| !x.is_nan()).unwrap_or(len);
-    if start.saturating_add(n) > len {
-        return None; // the n-window sum has not emitted a valid value yet
-    }
-    let slide = state_after(Slide::<1>::initial(origin), len, |row, prev, next| {
-        kernels::sma_internal_step(n, row, |j| ratio[j], prev, next)
-    })?;
-    let mut state = vec![single[len - 1], double[len - 1]];
-    state.extend(slide);
-    state.extend_from_slice(&ratio[len - n..len]);
-    Some(state)
-}
-
-/// Where the carried ratios start in a [`mass_index`] state.
-const MASS_RATIOS: usize = 2 + kernels::SMA_STATE;
-
-volas_core::fma_dispatch! {
-/// One row of [`mass_index`] from the carried `state` (see [`mass_index_final_state`]):
-/// advance the EMA9 cascade by the row's range, form its ratio, and slide the guarded
-/// `n`-sum over the window of carried ratios plus the new one; the state as of the row is
-/// written into `next`. Returns `sum` (`mean·n`). The one step of the Vec and scalar resumes.
-fn mass_index_step(range: f64, n: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    let k = smoothing::ema_k(9); // EMA9
-    let single = smoothing::ema(state[0], range, k);
-    let double = smoothing::ema(state[1], single, k);
-    let ratio = single / double;
-    let ring = &state[MASS_RATIOS..MASS_RATIOS + n]; // the ratios of rows `row-n .. row-1`
-    let term = |j: usize| if j == row { ratio } else { ring[j + n - row] };
-    let mean = kernels::sma_internal_step(n, row, term, &state[2..MASS_RATIOS], &mut next[2..MASS_RATIOS])?;
-    next[0] = single;
-    next[1] = double;
-    next[MASS_RATIOS..MASS_RATIOS + n - 1].copy_from_slice(&ring[1..]);
-    next[MASS_RATIOS + n - 1] = ratio;
-    Some(mean * n as f64)
-}
-}
-
-/// Resume [`mass_index`] over `[from, n)`: one [`mass_index_step`] per row — bit-identical
-/// to `kernels::sma(ratio, n) * n`. `None` for a state that is not this kernel's (the
-/// caller then recomputes in full).
-/// Appends rows `[from, n)` to `out` and returns the carried state.
-pub fn mass_index_resume(
-    high: &[f64],
-    low: &[f64],
-    n: usize,
-    from: usize,
-    state: &[f64],
-    out: &mut Vec<f64>,
-) -> Option<Vec<f64>> {
-    let len = high.len();
-    if n == 0 || from < n || state.len() != MASS_RATIOS + n {
-        return None; // not this kernel's state: the caller recomputes in full
-    }
-    let mut prev = state.to_vec();
-    let mut next = prev.clone();
-    let at = out.len();
-    out.reserve(len.saturating_sub(from));
-    for i in from..len {
-        let Some(value) = mass_index_step(high[i] - low[i], n, i, &prev, &mut next) else {
-            out.truncate(at);
-            return None;
-        };
-        out.push(value);
-        std::mem::swap(&mut prev, &mut next);
-    }
-    Some(prev)
-}
-
-
 /// Scalar single-row twin of [`pvt_resume`]: PVT at `row` from
 /// `[acc_{row-1}, close_{row-1}]`, the state as of `row` written into `next` (same
 /// length), zero-alloc, bit-identical to one loop iteration.
@@ -643,24 +563,6 @@ pub fn tsi_resume_one(
     next[..5].copy_from_slice(&[im, om, ia, oa, close[row]]);
     Some(100.0 * om / oa)
 }
-
-/// Scalar single-row twin of [`mass_index_resume`]: one [`mass_index_step`] from `state`,
-/// the state as of `row` written into `next`. Bit-identical to one loop iteration of the
-/// Vec resume.
-pub fn mass_index_resume_one(
-    high: &[f64],
-    low: &[f64],
-    n: usize,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    if row >= high.len() || n == 0 || row < n || state.len() != MASS_RATIOS + n || next.len() != state.len() {
-        return None;
-    }
-    mass_index_step(high[row] - low[row], n, row, state, next)
-}
-
 
 // ---------------------------------------------------------------------------
 // Resumable forms: the running sums of each full computation, in its exact operation
@@ -784,7 +686,7 @@ mod tests {
         assert!(mass_index_resume(&high, &low, 25, 10, &st, &mut Vec::new()).is_none());
         assert!(mass_index_resume(&high, &low, 0, 80, &st, &mut Vec::new()).is_none());
         let mut bad = st.clone();
-        bad[2 + 2] = 0.5; // the slide's count of non-finite rows is not a whole number
+        bad[crate::range::Scaled::<2>::WORDS + 2] = 0.5; // the slide's count of non-finite rows is not a whole number
         assert!(mass_index_resume(&high, &low, 25, 80, &bad, &mut Vec::new()).is_none());
     }
 

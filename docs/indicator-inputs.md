@@ -238,6 +238,15 @@ every magnitude a float holds, on every path:
   - ATR fits the true ranges before accumulating its seed. If the average itself
     exceeds float64, Wilder smoothing keeps the scaled value until it fits again.
     NATR, Keltner bands and Keltner width read that value before rounding;
+  - the directional family (`plus_dm`, `minus_dm`, `plus_di`, `minus_di`, DX,
+    ADX and ADXR) carries overflowing directional movements and true-range sums
+    through Wilder smoothing. Mass Index keeps both EMA stages in a common
+    scale when a high–low range overflows;
+  - Vortex, CHOP, IMI and ULTOSC recover overflowing price differences and
+    window sums from the prices in the affected window. Scaled sums feed the
+    ratio directly, including CHOP's ratio before taking the logarithm;
+  - Supertrend reads the ATR at its carried scale when forming the trailing bands.
+    `ttm_squeeze.on` compares the bands at a common scale when a true range overflows;
   - KAMA fits the prices in its efficiency window before summing absolute changes.
     Mean absolute deviation (`dev`) computes the mean and deviations at the window's
     scale when the sum of deviations overflows;
@@ -248,7 +257,7 @@ every magnitude a float holds, on every path:
   - the four-term symmetric average (`swma` and the weighted averages in RVI)
     recomputes the weighted sum at a scale that fits all six units of weight
     when the plain arithmetic overflows;
-  - a *recursion* (the EMA / Wilder family, DEMA / TEMA / T3, MACD, ADX) runs its plain
+  - a *recursion* (the EMA / Wilder family, DEMA / TEMA / T3, MACD) runs its plain
     steps, and a pass whose values tell an overflow is run again with steps that form
     a non-finite one from their scaled operands; CMF's ratio is read plainly wherever
     its two window-sum passes found every sum finite.
