@@ -188,3 +188,70 @@ if kind == 'stale':
         }
     });
 }
+
+#[test]
+fn fill_into_allocates_only_the_numpy_borrow() {
+    initialize();
+    Python::attach(|py| {
+        let module = PyModule::new(py, "volas_rs").unwrap();
+        crate::volas_rs(&module).unwrap();
+        let scope = PyDict::new(py);
+        scope.set_item("DataFrame", module.getattr("DataFrame").unwrap()).unwrap();
+        py.run(
+            c"
+import numpy as np
+
+def make_case(source, dest, windowed, rows, width):
+    names = [f'x{i}' for i in range(width)]
+    values = np.ones(rows, dtype=source)
+    window = rows // 2 if windowed else None
+    frame = DataFrame(dict.fromkeys(names, values), window=window, max_lookback=window)
+    return frame.fill_into, np.empty((len(frame), width), dtype=dest), names, tuple(names)
+",
+            Some(&scope),
+            None,
+        ).unwrap();
+        let make_case = scope.get_item("make_case").unwrap().unwrap();
+        let mut failures = Vec::new();
+        for source in ["float64", "float32", "int64", "int32", "bool", "datetime64[ns]"] {
+            for dest in ["float32", "float64"] {
+                for windowed in [false, true] {
+                    // Compare the two axes independently, for each column-selection mode.
+                    let mut baseline = [None; 3];
+                    for (rows, width) in [(256, 1), (1024, 1), (256, 8), (1024, 8)] {
+                        let (fill, out, list, tuple) = make_case
+                            .call1((source, dest, windowed, rows, width))
+                            .unwrap()
+                            .extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>, Bound<'_, PyAny>, Bound<'_, PyAny>)>()
+                            .unwrap();
+                        let selections = [("default", None), ("list", Some(&list)), ("tuple", Some(&tuple))];
+                        for ((selection, columns), baseline) in selections.into_iter().zip(&mut baseline) {
+                            let args = (&out, columns);
+                            fill.call1(args).unwrap();
+                            let (_, borrow_calls, borrow_bytes) = allocation::measure(|| {
+                                if dest == "float32" {
+                                    drop(crate::coerce::numpy_output::<f32>(&out, "out").unwrap().unwrap());
+                                } else {
+                                    drop(crate::coerce::numpy_output::<f64>(&out, "out").unwrap().unwrap());
+                                }
+                            });
+                            let (result, calls, bytes) = allocation::measure(|| fill.call1(args));
+                            result.unwrap();
+                            let actual = (calls, bytes);
+                            let borrow = (borrow_calls, borrow_bytes);
+                            let smallest = *baseline.get_or_insert(actual);
+                            let case = format!(
+                                "{source} -> {dest}, windowed={windowed}, input={rows}x{width}, {selection}: {actual:?} (borrow={borrow:?}, smallest={smallest:?})"
+                            );
+                            eprintln!("{case}");
+                            if actual != borrow || actual != smallest {
+                                failures.push(case);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    });
+}

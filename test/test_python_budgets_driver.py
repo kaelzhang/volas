@@ -12,10 +12,11 @@ SPEC = importlib.util.spec_from_file_location('python_budgets', SCRIPTS / 'test_
 DRIVER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(DRIVER)
 NAMES = ('entry_budget::explicit_export_queries_missing_only_when_needed',
+         'entry_budget::fill_into_allocates_only_the_numpy_borrow',
          'entry_budget::no_override_constructor_takes_one_snapshot')
 
 
-def test_driver_accepts_both_required_tests():
+def test_driver_accepts_all_required_tests():
     DRIVER.check_discovered('\n'.join(f'{name}: test' for name in NAMES))
     DRIVER.check_executed('\n'.join(f'test {name} ... ok' for name in NAMES))
 

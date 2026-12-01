@@ -5,7 +5,9 @@ use volas_core::ColumnView;
 use numpy::IntoPyArray;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyDict, PyList};
+use pyo3::types::{PyCapsule, PyDict, PyList, PyTuple};
+use pyo3::Borrowed;
+use volas_core::column::F64Export;
 use volas_core::{
     Column, DataFrame,
 };
@@ -42,6 +44,147 @@ fn check_fill_shape(shape: &[usize], h: usize, w: usize) -> PyResult<()> {
         )));
     }
     Ok(())
+}
+
+/// Built-in lists and tuples need no owned names. Other Python sequences may
+/// run user code while iterating, so read them once before validation and writing.
+pub(crate) enum FillNames<'py> {
+    List(Bound<'py, PyList>),
+    Tuple(Bound<'py, PyTuple>),
+    Sequence(Vec<String>),
+}
+
+impl<'py> FromPyObject<'_, 'py> for FillNames<'py> {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        let names = if let Ok(list) = obj.cast_exact::<PyList>() {
+            Self::List(list.to_owned())
+        } else if let Ok(tuple) = obj.cast_exact::<PyTuple>() {
+            Self::Tuple(tuple.to_owned())
+        } else {
+            return Ok(Self::Sequence(obj.extract()?));
+        };
+        names.visit(|_, _| Ok(()))?;
+        Ok(names)
+    }
+}
+
+impl FillNames<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::List(names) => names.len(),
+            Self::Tuple(names) => names.len(),
+            Self::Sequence(names) => names.len(),
+        }
+    }
+
+    fn visit(&self, mut visit: impl FnMut(usize, &str) -> PyResult<()>) -> PyResult<()> {
+        match self {
+            Self::List(names) => {
+                for (i, name) in names.iter().enumerate() {
+                    visit(i, name.extract::<&str>()?)?;
+                }
+            }
+            Self::Tuple(names) => {
+                for (i, name) in names.iter().enumerate() {
+                    visit(i, name.extract::<&str>()?)?;
+                }
+            }
+            Self::Sequence(names) => {
+                for (i, name) in names.iter().enumerate() {
+                    visit(i, name)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn visit_fill_columns(
+    frame: &DataFrame,
+    columns: Option<&FillNames<'_>>,
+    mut visit: impl FnMut(usize, usize),
+) -> PyResult<()> {
+    if let Some(names) = columns {
+        names.visit(|j, name| {
+            visit(j, PyDataFrame::column_position(frame, name)?);
+            Ok(())
+        })
+    } else {
+        for j in 0..frame.width() {
+            visit(j, j);
+        }
+        Ok(())
+    }
+}
+
+trait FillFloat {
+    fn from_f64(value: f64) -> Self;
+    fn from_f32(value: f32) -> Self;
+}
+
+impl FillFloat for f32 {
+    #[inline]
+    fn from_f64(value: f64) -> Self {
+        value as f32
+    }
+
+    #[inline]
+    fn from_f32(value: f32) -> Self {
+        // LLVM elides a float32 → float64 → float32 round trip. Reproduce the
+        // bit it sets on signaling NaNs, preserving the payload and sign.
+        let bits = value.to_bits();
+        let nan = (bits & 0x7fff_ffff) > f32::INFINITY.to_bits();
+        f32::from_bits(bits | ((nan as u32) << 22))
+    }
+}
+
+impl FillFloat for f64 {
+    #[inline]
+    fn from_f64(value: f64) -> Self {
+        value
+    }
+
+    #[inline]
+    fn from_f32(value: f32) -> Self {
+        f64::from(value)
+    }
+}
+
+struct FillColumn<'a, T>(ndarray::ArrayViewMut1<'a, T>);
+
+impl<T: FillFloat> F64Export for FillColumn<'_, T> {
+    type Output = ();
+
+    #[inline]
+    fn write(mut self, values: impl ExactSizeIterator<Item = f64>) {
+        for (cell, value) in self.0.iter_mut().zip(values) {
+            *cell = T::from_f64(value);
+        }
+    }
+
+    #[inline]
+    fn write_f32(mut self, values: &[f32]) {
+        for (cell, &value) in self.0.iter_mut().zip(values) {
+            *cell = T::from_f32(value);
+        }
+    }
+}
+
+fn fill_array<T: FillFloat>(
+    view: &crate::frame::Fresh<'_>,
+    columns: Option<&FillNames<'_>>,
+    mut array: ndarray::ArrayViewMut2<'_, T>,
+) -> PyResult<()> {
+    let frame = view.physical();
+    let rows = view.rows();
+    check_fill_shape(array.shape(), rows, columns.map_or_else(|| frame.width(), FillNames::len))?;
+    visit_fill_columns(frame, columns, |dest, source| {
+        let (column, start) = view.cells(source);
+        let out = array.column_mut(dest);
+        column.export_f64(start..start + rows, FillColumn(out));
+    })
 }
 
 /// Substitute `na_value` into the missing cells (`mask`) of an exported array, in place;
@@ -380,17 +523,19 @@ impl PyDataFrame {
         self.to_numpy(py, dtype.as_deref(), None)
     }
 
-    /// Write the frame's values into a caller-preallocated 2-D NumPy array, in place
-    /// — the zero-allocation feature-export hot path for a windowed (NN-input) frame.
+    /// Write the visible rows straight into a caller-preallocated 2-D NumPy array.
+    ///
+    /// The export needs no temporary storage that grows with the number of rows
+    /// or columns. Each successful call registers a writable NumPy borrow.
+    /// Parsing an equivalent directive spelling can also allocate. Passing a
+    /// supported iterable other than a built-in list or tuple as ``columns``
+    /// takes one snapshot of the supplied names.
     ///
     /// ``out`` must be a writeable ``float32`` or ``float64`` array of shape
     /// ``(len(df), k)`` — C or Fortran order, or any view with negative or skipping
     /// strides that holds each cell once — where ``k`` is the number of selected columns (all numeric /
     /// bool columns by default, or those named in ``columns=``). Each cell is the
-    /// column value cast to the array dtype; a missing cell becomes ``NaN``. Unlike
-    /// ``to_numpy`` (which allocates a fresh matrix every call), ``fill_into`` reuses
-    /// the same buffer across rounds — so a live ``append`` → ``fill_into`` inference
-    /// loop allocates nothing per bar.
+    /// column value cast to the array dtype; a missing cell becomes ``NaN``.
     ///
     /// Args:
     ///     out (numpy.ndarray): the destination, shape ``(len(df), k)``, dtype
@@ -401,70 +546,29 @@ impl PyDataFrame {
     ///     columns (list[str], optional): the columns to export, in order. Defaults
     ///         to every column (a string column raises — there is no float meaning).
     #[pyo3(signature = (out, columns = None))]
-    pub(crate) fn fill_into(&self, out: &Bound<'_, PyAny>, columns: Option<Vec<String>>) -> PyResult<()> {
+    pub(crate) fn fill_into(&self, out: &Bound<'_, PyAny>, columns: Option<FillNames<'_>>) -> PyResult<()> {
         let view = self.read()?;
-        let df = view.as_ref();
-        let positions: Vec<usize> = match &columns {
-            Some(cols) => cols
-                .iter()
-                .map(|n| Self::column_position(df, n))
-                .collect::<PyResult<_>>()?,
-            None => (0..df.width()).collect(),
-        };
-        if let Some(c) = positions.iter().find(|&&j| matches!(df.columns()[j].view(), ColumnView::Str(..))) {
+        let df = view.physical();
+        let columns = columns.as_ref();
+        // Validate the whole selection before borrowing or writing the output.
+        let mut first_string = None;
+        visit_fill_columns(df, columns, |_, j| {
+            if first_string.is_none() && matches!(view.cells(j).0.view(), ColumnView::Str(..)) {
+                first_string = Some(j);
+            }
+        })?;
+        if let Some(c) = first_string {
             return Err(PyValueError::new_err(format!(
                 "fill_into: column \"{}\" is a string column (no float value) — exclude it via columns=",
-                df.names()[*c]
+                df.names()[c]
             )));
         }
-        let (h, w) = (df.height(), positions.len());
         // f32 first (the common NN dtype), then f64; anything else is rejected.
         if let Some(mut arr) = crate::coerce::numpy_output::<f32>(out, "fill_into: `out`")? {
-            let mut a = arr.as_array_mut();
-            check_fill_shape(a.shape(), h, w)?;
-            for (jj, &j) in positions.iter().enumerate() {
-                // F64 (the common float feature matrix) reads its slice directly — no
-                // per-column `to_f64_vec` heap allocation. Other dtypes keep the
-                // validity-aware conversion (NA -> NaN), unchanged.
-                match df.columns()[j].view() {
-                    ColumnView::F64(buf) => {
-                        let s = buf.as_slice();
-                        for i in 0..h {
-                            a[[i, jj]] = s[i] as f32;
-                        }
-                    }
-                    _ => {
-                        let v = df.columns()[j].to_f64_vec();
-                        for i in 0..h {
-                            a[[i, jj]] = v[i] as f32;
-                        }
-                    }
-                }
-            }
-            return Ok(());
+            return fill_array(&view, columns, arr.as_array_mut());
         }
         if let Some(mut arr) = crate::coerce::numpy_output::<f64>(out, "fill_into: `out`")? {
-            let mut a = arr.as_array_mut();
-            check_fill_shape(a.shape(), h, w)?;
-            for (jj, &j) in positions.iter().enumerate() {
-                // F64 reads its slice directly (no `to_f64_vec` allocation); other
-                // dtypes keep the validity-aware NA -> NaN conversion, unchanged.
-                match df.columns()[j].view() {
-                    ColumnView::F64(buf) => {
-                        let s = buf.as_slice();
-                        for i in 0..h {
-                            a[[i, jj]] = s[i];
-                        }
-                    }
-                    _ => {
-                        let v = df.columns()[j].to_f64_vec();
-                        for i in 0..h {
-                            a[[i, jj]] = v[i];
-                        }
-                    }
-                }
-            }
-            return Ok(());
+            return fill_array(&view, columns, arr.as_array_mut());
         }
         Err(PyTypeError::new_err(
             "fill_into: `out` must be a float32 or float64 2-D NumPy array",

@@ -237,12 +237,14 @@ wf.ready          # True  — every visible row has an atr:14 value
 
 An **unbounded** frame (no `window=`) has no warm-up contract and is **always `True`**.
 
-#### `fill_into(out, columns=None)` — zero-allocation feature export
+#### `fill_into(out, columns=None)` — write into a preallocated array
 
-`fill_into` writes the window's values straight into a NumPy array **you** own, in
-place — nothing is allocated per call. It is the export half of a live inference loop:
-paired with one preallocated buffer, an `append → fulfill → fill_into → infer` loop
-allocates nothing per bar (unlike `to_numpy`, which mints a fresh matrix every call).
+`fill_into` writes the visible rows straight into your NumPy array. The export
+needs no temporary storage that grows with the number of rows or columns. Each
+successful call registers a writable NumPy borrow. Parsing an equivalent directive
+spelling can also allocate, and passing a supported iterable other than a built-in
+list or tuple as `columns` takes one snapshot of the supplied names. These costs
+are limited to the writable borrow and the arguments passed to the call.
 
 Contract:
 
@@ -257,7 +259,10 @@ Contract:
 - **`columns`** selects which columns to export, in order (default: every column). A
   **string column has no float meaning and is rejected** — list the numeric ones in
   `columns=` to exclude it.
-- A **missing / NA cell becomes `NaN`**.
+- A **missing / NA cell becomes `NaN`**. Values are read from native storage
+  without a temporary float64 column. Conversion follows the float64 export:
+  booleans become 0/1, datetimes become epoch nanoseconds, and a float32 target
+  rounds the float64 result.
 - An `append` leaves the cached indicators stale, so **call `fulfill()` before
   `fill_into()`** — exporting with an unrefreshed directive column raises.
 
@@ -279,7 +284,7 @@ for bar in feed:
     wf.fulfill()                      # refresh atr's stale tail before exporting
     if not wf.ready or len(wf) < 30:
         continue                      # warming up: indicators not valid / buf not (30, k) yet
-    wf.fill_into(buf, columns=COLS)   # zero-alloc write of the 30×5 window into `buf`
+    wf.fill_into(buf, columns=COLS)   # write the 30×5 window directly into buf
     prediction = model(buf)           # feed the model the same memory every bar
 ```
 

@@ -153,7 +153,8 @@ impl<'a> Meta<'a> {
 /// depend on a trailing window the margin holds — anything else raises. Every
 /// row-facing surface (indexing, ``to_numpy``, ``to_csv``, reductions, …) sees only the
 /// window; ``ready`` reports whether it has warmed up; ``fill_into`` writes the window
-/// straight into a preallocated array with no per-bar allocation::
+/// straight into a preallocated array with no temporary storage that grows with
+/// the frame's rows or columns::
 ///
 ///     wf = volas.DataFrame(seed, time_frame='15m', window=30, max_lookback=['atr:14'])
 ///     wf.append(bar); wf.fulfill()        # fold a bar, refresh the cached atr:14

@@ -450,17 +450,9 @@ impl Column {
     /// as f64, `str` -> NaN). Used to feed indicator kernels, which operate on
     /// `f64`.
     pub fn to_f64_vec(&self) -> Vec<f64> {
-        match self {
-            Column { data: ColumnData::F64(v) } => v.to_vec(),
-            Column { data: ColumnData::F32(v) } => v.iter().map(|&x| x as f64).collect(),
-            Column { data: ColumnData::Bool(v, val) } => mask_f64(v.iter().map(|&b| if b { 1.0 } else { 0.0 }), val),
-            Column { data: ColumnData::I64(v, val) } => mask_f64(v.iter().map(|&i| i as f64), val),
-            Column { data: ColumnData::I32(v, val) } => mask_f64(v.iter().map(|&i| i as f64), val),
-            Column { data: ColumnData::Str(v, _) } => vec![f64::NAN; v.len()],
-            Column { data: ColumnData::Datetime(v) } => v
-                .iter()
-                .map(|&i| if i == i64::MIN { f64::NAN } else { i as f64 })
-                .collect(),
+        match &self.data {
+            ColumnData::F64(v) => v.to_vec(),
+            _ => self.export_f64(0..self.len(), export::CollectF64),
         }
     }
 
@@ -610,20 +602,6 @@ impl Column {
                 .collect(),
             Column { data: ColumnData::Datetime(v) } => v.iter().map(|&ns| datetime::format_ns(ns)).collect(),
         }
-    }
-}
-
-/// Collect a value iterator to `f64`, mapping missing positions to `NaN` so the
-/// f64-funnel reductions (mean / std / median …) skip them. Dense ⇒ a plain
-/// collect with no per-element validity check, so the indicator feed path stays
-/// unchanged.
-fn mask_f64(vals: impl Iterator<Item = f64>, validity: &Validity) -> Vec<f64> {
-    if validity.has_nulls() {
-        vals.enumerate()
-            .map(|(i, x)| if validity.is_valid(i) { x } else { f64::NAN })
-            .collect()
-    } else {
-        vals.collect()
     }
 }
 
@@ -965,7 +943,7 @@ mod tests_arithmetic_bits;
 pub(crate) mod capacity;
 
 mod export;
-pub use export::{ColumnExport, ColumnBorrowExport};
+pub use export::{ColumnExport, ColumnBorrowExport, F64Export};
 
 mod write;
 pub use write::{FoldCell, Reduction, ReductionRows};
