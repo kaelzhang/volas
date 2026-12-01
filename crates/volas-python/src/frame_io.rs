@@ -368,6 +368,18 @@ impl PyDataFrame {
         fill_na_2d(object_array(py, df)?, mask, nv)
     }
 
+    /// NumPy array protocol. Exports the same 2-D values as `to_numpy`.
+    #[pyo3(signature = (dtype = None, copy = None))]
+    pub(crate) fn __array__<'py>(
+        &self,
+        py: Python<'py>,
+        dtype: Option<Py<PyAny>>,
+        copy: Option<bool>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let dtype = crate::numpy_export::array_dtype(py, dtype, copy)?;
+        self.to_numpy(py, dtype.as_deref(), None)
+    }
+
     /// Write the frame's values into a caller-preallocated 2-D NumPy array, in place
     /// — the zero-allocation feature-export hot path for a windowed (NN-input) frame.
     ///

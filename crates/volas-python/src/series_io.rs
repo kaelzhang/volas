@@ -1,7 +1,6 @@
 //! `Series` import / export (NumPy, Arrow, DLPack, list / dict / items).
 
 
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyDict, PyList, PyTuple};
 use volas_core::{
@@ -37,22 +36,8 @@ impl PySeries {
         dtype: Option<Py<PyAny>>,
         copy: Option<bool>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        // numpy 2.0: `copy=False` means "must not copy". `column_to_numpy` always
-        // materialises a fresh array, so an explicit `copy=False` cannot be honored —
-        // raise rather than silently return a copy (use __dlpack__ / to_arrow for a view).
-        if copy == Some(false) {
-            return Err(PyValueError::new_err(
-                "volas cannot return a zero-copy NumPy array (to_numpy copies); pass \
-                 copy=True/None, or use __dlpack__ / to_arrow for a borrowed view",
-            ));
-        }
-        // any dtype spelling NumPy takes — a name, an `np.dtype`, a scalar type
-        // (`np.float32`) or a Python type (`float`) — under its canonical name
-        let dt: Option<String> = match dtype {
-            Some(dt) => Some(py.import("numpy")?.call_method1("dtype", (dt,))?.str()?.extract()?),
-            None => None,
-        };
-        column_to_numpy_with(py, self.inner.data(), dt.as_deref(), None)
+        let dtype = crate::numpy_export::array_dtype(py, dtype, copy)?;
+        self.to_numpy(py, dtype.as_deref(), None)
     }
 
     /// Arrow PyCapsule schema protocol: a lone `arrow_schema` capsule (the column's

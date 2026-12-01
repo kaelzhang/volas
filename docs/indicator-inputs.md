@@ -191,7 +191,7 @@ So `ma`, `wma`, `trima`, `cci`, `boll` / `bbw`, `stddev`, `var`, `correl`, `beta
 `linearreg` family return, for prices near `1e-200` or `1e200`, the ordinary result
 scaled by their degree; `stddev` is a number where `var` itself overflows (`inf`) or
 underflows; `correl` does not depend on either input's scale. The window API
-(`rolling` / `expanding` `var` / `std` / `sem` / `skew` / `kurt`, `ewm` `std` / `corr`)
+(`rolling` / `expanding` `var` / `std` / `sem` / `skew` / `kurt`, `ewm` `var` / `std` / `cov` / `corr`)
 and the whole-column `std` / `sem` / `skew` / `kurt` follow the same rule.
 
 ### Arithmetic that leaves the float range on the way
@@ -246,8 +246,14 @@ every magnitude a float holds, on every path:
   in-phase and quadrature terms. Its discriminator steps them as they are while they
   are of a magnitude in `[2⁻³⁸⁰, 2⁴⁸⁰]`, and otherwise carries `re` / `im` scaled by a
   power of two that brings the terms into range — the same ratio, so the same period,
-  wherever the plain arithmetic held. A series holding a price above `2¹⁰⁰⁰` is read
-  scaled by `2⁻⁶⁴` (its smoother and DFT sums reach a few hundred times the price).
+  wherever the plain arithmetic held. At the first price above `2¹⁰⁰⁰` in magnitude,
+  the transform lowers its current state and subsequent inputs by `2⁻⁶⁴`. Its smoother
+  and DFT sums can reach a few hundred times the price. The transform restores the
+  units of each price-valued output on the row where it computes it.
+- **Exponentially weighted moments** carry the means and moments with separate
+  binary exponents once a pair of observations exceeds the normal working range.
+  A variance can return to the float range as old weights decay, and standard
+  deviation takes the square root before converting back to float64.
 - **TA-Lib's absolute zero `1e-14`** (`TA_IS_ZERO`). Where it guards a quantity computed
   exactly — a bar's `high − low` (BOP), `high + low` (ACCBANDS), a window's exact sum of
   true ranges (ULTOSC) or of one-bar changes (KAMA), a prior price (BETA) — the zero is

@@ -316,9 +316,13 @@ pub(super) fn resume(
         for (row, value) in rows.into_iter().zip(values) { out[at + row - local] = value; }
         kernel
     };
-    if kernel.len() != prev.kernel.len() { return None; }
-    prev.kernel_mut(&mut next).copy_from_slice(&kernel);
     prev.advance(&ops, local, ops.len(), recursive, &mut next)?;
+    if kernel.len() == prev.kernel.len() {
+        prev.kernel_mut(&mut next).copy_from_slice(&kernel);
+    } else {
+        next[0] = kernel.len() as f64;
+        next.splice(6..6 + prev.kernel.len(), kernel);
+    }
     Some(next)
 }
 

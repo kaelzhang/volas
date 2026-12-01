@@ -70,3 +70,17 @@ def test_registry_readme_links_are_absolute(readme):
 ])
 def test_relative_targets_are_found(markdown, expected):
     assert relative_targets(markdown) == expected
+
+
+def test_pypi_points_upgrading_users_to_the_migration_guide():
+    project = tomllib.loads((_REPO / "pyproject.toml").read_text())["project"]
+    migration = "https://github.com/kaelzhang/volas/blob/main/docs/migration-3-to-4.md"
+    assert project["urls"]["Changelog"] == migration
+    install = (_REPO / project["readme"]).read_text().split("## Installation\n")[1].split("\n## ")[0]
+    assert migration in install
+
+
+def test_pypi_introduction_keeps_rust_validity_details_in_the_crate_guide():
+    project = tomllib.loads((_REPO / "pyproject.toml").read_text())["project"]
+    introduction = (_REPO / project["readme"]).read_text().split("\n## ")[0]
+    assert "Rust validity reads check row bounds." not in introduction

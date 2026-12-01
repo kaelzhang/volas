@@ -13,7 +13,7 @@ English | [简体中文](https://github.com/kaelzhang/volas/blob/main/README.zh-
 
 It is **not** a general-purpose pandas replacement. It is a narrow, fast DataFrame for candlestick / OHLCV workflows: append a new bar, keep indicator columns cached, and refresh only the stale tail.
 
-**volas** is also a Rust [crate](https://github.com/kaelzhang/volas/blob/main/crates/volas/README.md); its data model, checked writes and directive API are described in that guide. Rust validity reads check row bounds.
+**volas** is also a Rust [crate](https://github.com/kaelzhang/volas/blob/main/crates/volas/README.md). Its guide covers the data model, checked writes and directive API.
 
 <!-- doc-example: setup
 bars = DataFrame({name: df[name].to_numpy() for name in df.columns})
@@ -147,6 +147,8 @@ entry below links into its guide.
 pip install volas
 ```
 
+Upgrading from volas 3? See the [volas 4 migration guide](https://github.com/kaelzhang/volas/blob/main/docs/migration-3-to-4.md).
+
 Requires CPython 3.11 through 3.15. Wheels are published for Linux (x86_64 / aarch64),
 macOS (x86_64 / arm64) and Windows (x86_64). For a local build from source, see
 [For Developers](https://github.com/kaelzhang/volas#for-developers).
@@ -212,6 +214,9 @@ df[['ma:2', 'ma:3', 'close > open']]
 df['close'].to_numpy()           # 1-D ndarray
 df.to_numpy()                    # 2-D ndarray (rows x columns)
 ```
+
+`np.asarray(df, dtype=...)` follows the same dtype and missing-value rules as
+`df.to_numpy()`. The NumPy export allocates, so `copy=False` raises `ValueError`.
 
 [Cumulation](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md) accepts empty datetime frames and applies the
 requested aggregation rules. At the same time frame, an identical effective spec

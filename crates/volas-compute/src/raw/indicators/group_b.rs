@@ -635,18 +635,19 @@ pub fn ttm_squeeze_momentum(high: &[f64], low: &[f64], close: &[f64], n: usize, 
     let hh = super::hhv(high, n);
     let ll = super::llv(low, n);
     let sma = super::ma(close, n, origin);
-    let delta: Vec<f64> = (0..len)
-        .map(|i| close[i] - crate::range::midpoint(crate::range::midpoint(hh[i], ll[i]), sma[i]))
-        .collect();
+    let (mut delta, maximum) = crate::range::compose_top(len, n.saturating_sub(1),
+        |i| close[i] - ((hh[i] + ll[i]) * 0.5 + sma[i]) * 0.5,
+        |i| close[i] - crate::range::midpoint(crate::range::midpoint(hh[i], ll[i]), sma[i]));
     // `delta` warms up with NaN; linearreg's running sum would propagate it, so run the
     // regression over the finite tail and place it back at the matching offset.
     let start = delta.iter().position(|x| !x.is_nan()).unwrap_or(len);
-    let mut out = vec![f64::NAN; len];
     if start < len {
-        let sub = super::linearreg(&delta[start..], n, origin + start);
-        out[start..].copy_from_slice(&sub);
+        let rows = &delta[start..];
+        let bounded = maximum <= volas_core::missing::INPUT_MAGNITUDE_LIMIT;
+        let sub = super::linreg_pass_with(rows, n, super::LinregLine::Value, origin + start, bounded, &mut ());
+        delta[start..].copy_from_slice(&sub);
     }
-    out
+    delta
 }
 
 /// TTM Squeeze on/off: `1.0` when the Bollinger Bands (n, `bb_mult`·σ) sit inside the Keltner

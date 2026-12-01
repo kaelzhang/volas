@@ -48,6 +48,15 @@ struct HilbertVar {
 }
 
 impl HilbertVar {
+    fn lower(&mut self) {
+        self.odd = self.odd.map(crate::range::lower);
+        self.even = self.even.map(crate::range::lower);
+        self.prev_odd = crate::range::lower(self.prev_odd);
+        self.prev_even = crate::range::lower(self.prev_even);
+        self.prev_in_odd = crate::range::lower(self.prev_in_odd);
+        self.prev_in_even = crate::range::lower(self.prev_in_even);
+    }
+
     /// Transform `input` for the current bar, updating this channel's state in
     /// place and returning its output (scaled by `adj_period`).
     #[inline]
@@ -130,20 +139,22 @@ struct PriceWma {
 }
 
 impl PriceWma {
-    /// Push bar `today` (`new_price == price[today]`), returning its 4/3/2/1-weighted
-    /// smoothed value. Loads the next trailing word `price[today - 3]`; the seed
-    /// guarantees the first main-loop push (`today == start`) reads `price[start - 3]`.
+    /// Push the current price and load the trailing word for the next bar.
     #[inline]
-    pub(super) fn push(&mut self, price: &[f64], today: usize, new_price: f64) -> f64 {
+    fn push(&mut self, new_price: f64, trailing: f64) -> f64 {
         self.sub += new_price;
         self.sub -= self.trailing;
         self.sum += new_price * 4.0;
-        // The WMA warm-up and Hilbert main loop only call this with `today >= 3`
-        // and `today < price.len()`, so the trailing word is always in-bounds.
-        self.trailing = unsafe { *price.get_unchecked(today - 3) };
+        self.trailing = trailing;
         let smoothed = self.sum * 0.1;
         self.sum -= self.sub;
         smoothed
+    }
+
+    fn lower(&mut self) {
+        self.sub = crate::range::lower(self.sub);
+        self.sum = crate::range::lower(self.sum);
+        self.trailing = crate::range::lower(self.trailing);
     }
 }
 
@@ -160,6 +171,9 @@ pub(super) struct HtBar {
     pub(super) i1: f64,
     /// Quadrature component `Q1`.
     pub(super) q1: f64,
+    /// Units of the price-valued fields, and whether this bar changed those units.
+    pub(super) lowered: i32,
+    pub(super) lowered_now: bool,
 }
 
 /// The full mutable state of the shared Hilbert core *after* processing some bar
@@ -173,7 +187,7 @@ pub(super) struct HtBar {
 /// Layout for [`HtCoreState::serialize`] / [`HtCoreState::deserialize`]
 /// (`CORE_STATE_LEN` words): `sub sum trailing | hilbert_idx even | detrender(10)
 /// q1v(10) ji(10) jq(10) | period smooth_period prev_i2 prev_q2 re im |
-/// i1_odd_prev3 i1_even_prev3 i1_odd_prev2 i1_even_prev2 | spread lowered`. The WMA's price index is
+/// i1_odd_prev3 i1_even_prev3 i1_odd_prev2 i1_even_prev2 | careful spread lowered`. The WMA's price index is
 /// reconstructed from `today` (`price[today-3]`), never stored, so it stays correct
 /// after a head-dropping slice rebases the price array. The even/odd alternation is
 /// carried (`even`), not read off `today`: it counts the series' own bars, so the
@@ -201,66 +215,30 @@ pub(super) struct HtCoreState {
     /// [`HtCoreState::discriminate`]): `0` while the transform's terms are ordinary.
     spread: i32,
     /// The power of two the prices this core reads are lowered by — `0`, or
-    /// [`HT_LOWERED`] for a series holding a price above `2^1000` ([`lowering`]).
+    /// [`HT_LOWERED`] after the first price above `2^1000`.
     lowered: i32,
     /// Whether the discriminator follows its terms' magnitudes
     /// ([`HtCoreState::discriminate`]): only for prices it reads that are not all
-    /// ordinary (zero or in `[2⁻³⁸⁰, 2⁴⁸⁰]`, [`crate::range::ordinary`]) or a carried
-    /// spread. Prices of ordinary magnitudes cannot carry a term past the range, so
-    /// their pass steps the plain expressions. Not carried: each pass decides it.
+    /// ordinary (zero or in `[2⁻³⁸⁰, 2⁴⁸⁰]`, [`crate::range::ordinary`]).
     careful: bool,
 }
 
-/// Number of `f64` words in a serialised [`HtCoreState`] (3 WMA + 1 idx + 1 parity +
-/// 4·10 channels + 6 discriminator + 4 I1-delay + the discriminator's spread + the
-/// prices' lowering).
-pub(super) const CORE_STATE_LEN: usize = 3 + 1 + 1 + 40 + 6 + 4 + 2;
+/// Number of words in a serialized core (see the layout on [`HtCoreState`]).
+pub(super) const CORE_STATE_LEN: usize = 3 + 1 + 1 + 40 + 6 + 4 + 3;
 
-/// The lowering of a series holding a price above `2^1000` in magnitude: its smoother,
-/// channels and DFT sums reach a few hundred times the price and would overflow, so the
-/// whole transform reads the prices scaled by `2⁻⁶⁴` (exact; the period and phase do not
-/// see it) and raises its price-scaled outputs back ([`raise`]).
-pub(super) const HT_LOWERED: i32 = 64;
+/// A price above `2^1000` can overflow the smoother, channels or DFT. Lower the
+/// live state and its subsequent inputs, then raise each price-valued output.
+const HT_LOWERED: i32 = 64;
+const PRICE_HIGH: f64 = f64::from_bits((1023 + 1000) << 52);
 
-/// The lowering a Hilbert pass over `price` reads it at: [`HT_LOWERED`] where a price
-/// is above `2^1000` in magnitude, else `0` — every ordinary series runs unscaled.
-pub(super) fn lowering(price: &[f64]) -> i32 {
-    if crate::range::within(price, -1074, 1000) { 0 } else { lowering_of(price) }
-}
-
-/// [`lowering`] of prices not all within `2^1000` (or holding a missing one).
-#[cold]
-#[inline(never)]
-fn lowering_of(price: &[f64]) -> i32 {
-    let top = price.iter().fold(0.0f64, |m, x| m.max(x.abs()));
-    if top > f64::from_bits((1023 + 1000) << 52) { HT_LOWERED } else { 0 }
-}
-
-/// `price` as a Hilbert pass at `lowered` reads it.
-pub(super) fn lowered(price: &[f64], lowered: i32) -> std::borrow::Cow<'_, [f64]> {
-    if lowered == 0 { price.into() } else { price.iter().map(|&x| crate::range::lower(x)).collect::<Vec<f64>>().into() }
-}
-
-/// A price-scaled output of a pass at `lowered`, raised back.
 #[inline(always)]
 pub(super) fn raise(v: f64, lowered: i32) -> f64 {
     if lowered == 0 { v } else { crate::range::raise(v) }
 }
 
-/// The price-scaled outputs of a full pass at `lowered`, raised back after it — the
-/// pass's own loop writes them as it reads them.
-pub(super) fn raise_all(out: &mut [f64], lowered: i32) {
-    if lowered != 0 {
-        raise_rows(out);
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn raise_rows(out: &mut [f64]) {
-    for v in out {
-        *v = crate::range::raise(*v);
-    }
+#[inline(always)]
+pub(super) fn lower(v: f64, lowered: i32) -> f64 {
+    if lowered == 0 { v } else { crate::range::lower(v) }
 }
 
 impl HtCoreState {
@@ -268,23 +246,22 @@ impl HtCoreState {
     /// bars, then `start - 3` discarded pushes), leaving the state positioned to
     /// [`step`](Self::step) bar `start` — [`PERIOD_START`] or [`PHASE_START`], as the
     /// TA-Lib function of the family primes it. Requires `price.len() > start`.
-    pub(super) fn seed(price: &[f64], start: usize, lowered: i32, careful: bool) -> Self {
+    pub(super) fn seed<const CAREFUL: bool>(price: &[f64], start: usize) -> Self {
+        let mut lowered = if CAREFUL && price[..3].iter().any(|x| x.abs() > PRICE_HIGH) { HT_LOWERED } else { 0 };
         // WMA price-smoother seed (mirrors TA_WMA's unrolled initialisation).
-        let mut sub = price[0];
-        let mut sum = price[0];
-        sub += price[1];
-        sum += price[1] * 2.0;
-        sub += price[2];
-        sum += price[2] * 3.0;
+        let [x, y, z] = [price[0], price[1], price[2]].map(|x| lower(x, lowered));
         let mut wma = PriceWma {
-            sub,
-            sum,
+            sub: (x + y) + z,
+            sum: (x + y * 2.0) + z * 3.0,
             trailing: 0.0,
         };
         // The discarded warm-up pushes (bars `3..start`); each loads `price[bar-3]`.
         for bar in 3..start {
-            let tv = price[bar];
-            let _ = wma.push(price, bar, tv);
+            if CAREFUL && lowered == 0 && price[bar].abs() > PRICE_HIGH {
+                wma.lower();
+                lowered = HT_LOWERED;
+            }
+            let _ = wma.push(lower(price[bar], lowered), lower(price[bar - 3], lowered));
         }
         HtCoreState {
             wma,
@@ -306,19 +283,25 @@ impl HtCoreState {
             i1_even_prev2: 0.0,
             spread: 0,
             lowered,
-            careful,
+            careful: CAREFUL && !crate::range::ordinary(&price[..start]),
         }
     }
 
-    /// Make the discriminator careful for a carried spread or lowering, or
-    /// when the incoming prices lie outside the ordinary magnitude range.
-    pub(super) fn follow(&mut self, ordinary: bool) {
-        self.careful = self.spread != 0 || self.lowered != 0 || !ordinary;
-    }
-
-    /// The lowering of the prices this core reads ([`lowering`]).
-    pub(super) fn lowered(&self) -> i32 {
-        self.lowered
+    /// Transfer the live, price-valued state to the lower scale. Re-tag the
+    /// discriminator's quadratic state so it retains its range and precision.
+    #[cold]
+    #[inline(never)]
+    fn lower_state(&mut self) {
+        self.wma.lower();
+        for channel in [&mut self.detrender, &mut self.q1v, &mut self.ji, &mut self.jq] {
+            channel.lower();
+        }
+        for word in [&mut self.prev_i2, &mut self.prev_q2, &mut self.i1_odd_prev3,
+            &mut self.i1_even_prev3, &mut self.i1_odd_prev2, &mut self.i1_even_prev2] {
+            *word = crate::range::lower(*word);
+        }
+        self.spread -= HT_LOWERED;
+        self.lowered = HT_LOWERED;
     }
 
     /// The homodyne discriminator's step `re = 0.2·(i2·i2' + q2·q2') + 0.8·re`, `im =
@@ -380,7 +363,11 @@ impl HtCoreState {
     #[inline(always)]
     pub(super) fn step(&mut self, price: &[f64], today: usize) -> HtBar {
         // two bodies, chosen once a row: the plain one is TA-Lib's expressions as they are
-        if self.careful { self.step_as::<true>(price, today) } else { self.step_as::<false>(price, today) }
+        if self.careful || !crate::range::ordinary(&price[today..=today]) {
+            self.step_as::<true>(price, today)
+        } else {
+            self.step_as::<false>(price, today)
+        }
     }
 
     /// [`Self::step_as`] over the bars `bars`, each bar's [`HtBar`] handed to `each`.
@@ -407,7 +394,14 @@ impl HtCoreState {
         // All callers keep `today` inside the input slice; this is the innermost
         // loop for every Hilbert-derived indicator.
         let today_value = unsafe { *price.get_unchecked(today) };
-        let smoothed = self.wma.push(price, today, today_value);
+        // The recurrence starts no earlier than bar 12.
+        let trailing = unsafe { *price.get_unchecked(today - 3) };
+        let lowered_now = CAREFUL && self.lowered == 0 && today_value.abs() > PRICE_HIGH;
+        if lowered_now {
+            self.lower_state();
+        }
+        let lowered = if CAREFUL { self.lowered } else { 0 };
+        let smoothed = self.wma.push(lower(today_value, lowered), lower(trailing, lowered));
         let even = self.even;
         self.even = !even;
 
@@ -449,7 +443,8 @@ impl HtCoreState {
         }
 
         // Homodyne discriminator -> dominant cycle period.
-        if CAREFUL {
+        if CAREFUL && (self.careful || !crate::range::ordinary(&price[today..=today])) {
+            self.careful = true;
             self.discriminate(i2, q2);
         } else {
             self.re = (0.2 * ((i2 * self.prev_i2) + (q2 * self.prev_q2))) + (0.8 * self.re);
@@ -485,6 +480,8 @@ impl HtCoreState {
             smoothed,
             i1,
             q1,
+            lowered,
+            lowered_now,
         }
     }
 
@@ -513,7 +510,7 @@ impl HtCoreState {
         v[45..CORE_STATE_LEN].copy_from_slice(&[self.period, self.smooth_period,
             self.prev_i2, self.prev_q2, self.re, self.im, self.i1_odd_prev3,
             self.i1_even_prev3, self.i1_odd_prev2, self.i1_even_prev2,
-            self.spread as f64, self.lowered as f64]);
+            u8::from(self.careful) as f64, self.spread as f64, self.lowered as f64]);
     }
 
     /// Reconstruct from the first `CORE_STATE_LEN` words of `s` (inverse of
@@ -547,10 +544,13 @@ impl HtCoreState {
         if s[off] > SMOOTH_PRICE_SIZE as f64 || s[off + 1] > SMOOTH_PRICE_SIZE as f64 {
             return None;
         }
-        // The spread brings a finite term into range (`|spread| <= 1100`); the lowering
-        // is `0` or `HT_LOWERED`: any other word is no state a computation wrote.
-        let spread = s[off + 10];
-        let lowered = s[off + 11];
+        let careful = match s[off + 10] {
+            0.0 => false,
+            1.0 => true,
+            _ => return None,
+        };
+        let spread = s[off + 11];
+        let lowered = s[off + 12];
         let (spread, lowered) = if spread == 0.0 && lowered == 0.0 {
             (0, 0)
         } else {
@@ -576,8 +576,7 @@ impl HtCoreState {
             i1_even_prev2: s[off + 9],
             spread,
             lowered,
-            // a resume decides it from the prices it reads ([`HtCoreState::follow`])
-            careful: true,
+            careful,
         })
     }
 
@@ -585,7 +584,7 @@ impl HtCoreState {
     #[cold]
     #[inline(never)]
     fn decode_scale(spread: f64, lowered: f64) -> Option<(i32, i32)> {
-        if spread.fract() != 0.0 || spread.abs() > 1100.0 || (lowered != 0.0 && lowered != HT_LOWERED as f64) {
+        if spread.fract() != 0.0 || !((-1100.0 - lowered)..=1100.0).contains(&spread) || (lowered != 0.0 && lowered != HT_LOWERED as f64) {
             return None;
         }
         Some((spread as i32, lowered as i32))
@@ -594,13 +593,13 @@ impl HtCoreState {
 
 /// Run TA-Lib's shared Hilbert core over the whole series from the family's first
 /// recurrence bar `start`. `out[i]` is meaningful for `i >= start` only.
-pub(super) fn ht_core<const CAREFUL: bool>(price: &[f64], start: usize, lowered: i32) -> Vec<HtBar> {
+pub(super) fn ht_core<const CAREFUL: bool>(price: &[f64], start: usize) -> Vec<HtBar> {
     let n = price.len();
     let mut bars = vec![HtBar::default(); n];
     if n <= start {
         return bars;
     }
-    let mut core = HtCoreState::seed(price, start, lowered, CAREFUL);
+    let mut core = HtCoreState::seed::<CAREFUL>(price, start);
     core.steps::<CAREFUL>(price, start..n, |_, today, bar| bars[today] = bar);
     bars
 }
@@ -669,6 +668,14 @@ impl DcPhase {
             idx: 0,
             phase: 0.0,
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn bar<const CAREFUL: bool>(&mut self, bar: HtBar) -> f64 {
+        if CAREFUL && bar.lowered_now {
+            self.smooth_price = self.smooth_price.map(crate::range::lower);
+        }
+        self.push(bar.smoothed, bar.smooth_period)
     }
 
     pub(super) fn push(&mut self, smoothed: f64, smooth_period: f64) -> f64 {
@@ -747,12 +754,12 @@ pub(super) const DCPHASE_STATE_LEN: usize = 2 + SMOOTH_PRICE_SIZE;
 
 /// DC phase per bar (degrees) over a [`PHASE_START`] core; index `< PHASE_START` holds
 /// the pre-loop state `0.0` so `phase[i-1]` is valid at `i == PHASE_START`.
-pub(super) fn dcphase_all(core: &[HtBar]) -> Vec<f64> {
+pub(super) fn dcphase_all<const CAREFUL: bool>(core: &[HtBar]) -> Vec<f64> {
     let n = core.len();
     let mut out = vec![0.0f64; n];
     let mut dc = DcPhase::new();
     for i in PHASE_START..n {
-        out[i] = dc.push(core[i].smoothed, core[i].smooth_period);
+        out[i] = dc.bar::<CAREFUL>(core[i]);
     }
     out
 }
@@ -765,14 +772,19 @@ pub(super) fn dcphase_all(core: &[HtBar]) -> Vec<f64> {
 /// from the rescan in the last bits). `DCPeriod <= SMOOTH_PRICE_SIZE`, so the rescan
 /// is bounded.
 #[inline]
-pub(super) fn trendline_avg(price: &[f64], today: usize, smooth_period: f64) -> f64 {
+fn trendline_avg(price: &[f64], today: usize, smooth_period: f64, lowered: i32) -> f64 {
     let dc_period_int = (smooth_period + 0.5) as usize;
     if dc_period_int == 0 {
         return 0.0;
     }
     // Newest to oldest, one add at a time: TA-Lib's order (rows before 0 add nothing).
     let lo = (today + 1).saturating_sub(dc_period_int);
-    let sum = price[lo..=today].iter().rev().fold(0.0f64, |s, &x| s + x);
+    let rows = price[lo..=today].iter().rev();
+    let sum = if lowered == 0 {
+        rows.fold(0.0f64, |s, &x| s + x)
+    } else {
+        rows.fold(0.0f64, |s, &x| s + crate::range::lower(x))
+    };
     sum / dc_period_int as f64
 }
 
@@ -793,8 +805,11 @@ impl ITrend {
     /// The trendline at bar `today`, advancing the recurrence: TA-Lib's
     /// `(4·avg + 3·it1 + 2·it2 + it3)/10`, left to right.
     #[inline]
-    pub(super) fn push(&mut self, price: &[f64], today: usize, smooth_period: f64) -> f64 {
-        let avg = trendline_avg(price, today, smooth_period);
+    pub(super) fn push<const CAREFUL: bool>(&mut self, price: &[f64], today: usize, bar: HtBar) -> f64 {
+        if CAREFUL && bar.lowered_now {
+            [self.it1, self.it2, self.it3] = self.words().map(crate::range::lower);
+        }
+        let avg = trendline_avg(price, today, bar.smooth_period, if CAREFUL { bar.lowered } else { 0 });
         let value = (4.0 * avg + 3.0 * self.it1 + 2.0 * self.it2 + self.it3) / 10.0;
         self.it3 = self.it2;
         self.it2 = self.it1;

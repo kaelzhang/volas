@@ -45,6 +45,8 @@ s.shift(n=1) / s.diff(n=1) / s.fillna(v) / s.ffill() / s.bfill()           # see
 s.isna() / s.notna() / s.dropna() / s.equals(t)
 ```
 
+For `np.asarray(df)` and `np.array(df)`, see the [NumPy export rules](interop.md#numpy-export-rules).
+
 ### Window operations (`rolling` / `expanding` / `ewm`) — compatibility only
 
 > **This surface exists so pandas research / labeling code moves over verbatim.

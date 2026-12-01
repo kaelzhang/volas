@@ -274,15 +274,16 @@ fn a_hilbert_resume_across_a_change_of_magnitude_is_the_full_pass() {
         let tail = ht_resumed(&price, cut, |p| ind::mama_state(p, 0.5, 0.05), |p, f, s, o| ind::mama_resume(p, 0.5, 0.05, false, f, s, o)).unwrap();
         same(&format!("mama resumed at {cut}"), &tail, &ind::mama(&price, 0.5, 0.05).0[cut..]);
     }
-    // a price above 2^1000 that the carried state was not lowered for declines the
-    // resume (the full pass over the longer series is lowered)
+    // A price above 2^1000 lowers the live state on the same row in both paths.
     let mut big = walk(200, 5);
     for x in &mut big[150..] {
         *x *= 2f64.powi(1010);
     }
-    assert!(ht_resumed(&big, 150, ind::ht_core_state, ind::ht_dcperiod_resume).is_none());
-    let lowered = ht_resumed(&big, 160, ind::ht_core_state, ind::ht_dcperiod_resume).unwrap();
-    same("ht_dcperiod resumed lowered", &lowered, &ind::ht_dcperiod(&big)[160..]);
+    let period = ind::ht_dcperiod(&big);
+    for cut in [150, 160] {
+        let tail = ht_resumed(&big, cut, ind::ht_core_state, ind::ht_dcperiod_resume).unwrap();
+        same("ht_dcperiod resumed across lowering", &tail, &period[cut..]);
+    }
 }
 
 #[test]

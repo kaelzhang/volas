@@ -57,6 +57,7 @@ CLASSIFICATION: dict[str, dict[str, str]] = {
         "isna": "missingness", "notna": "missingness",
         "sort_index": "ordering", "rank": "ordering", "drop": "ordering", "reset_index": "ordering", "set_index": "ordering",
         "iloc": "indexing", "loc": "indexing", "at": "indexing", "iat": "indexing",
+        "__array__": "conversion and interchange",
         "to_numpy": "conversion and interchange", "to_pandas": "conversion and interchange", "to_csv": "conversion and interchange", "astype": "conversion and interchange",
         "fill_into": "conversion and interchange",
         "to_arrow": "conversion and interchange", "from_arrow": "conversion and interchange", "from_pandas": "conversion and interchange", "__arrow_c_stream__": "conversion and interchange",

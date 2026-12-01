@@ -6,7 +6,7 @@ fn ht_core_short_input_returns_warmup_only() {
     // early return); every bar stays at the HtBar default.
     for (n, start) in [(0usize, PERIOD_START), (1, PERIOD_START), (PERIOD_START, PERIOD_START), (PHASE_START, PHASE_START)] {
         let price: Vec<f64> = (0..n).map(|i| 100.0 + i as f64).collect();
-        let bars = ht_core::<false>(&price, start, 0);
+        let bars = ht_core::<false>(&price, start);
         assert_eq!(bars.len(), n);
         assert!(bars.iter().all(|b| b.smooth_period == 0.0 && b.q1 == 0.0));
     }
@@ -270,7 +270,7 @@ fn a_forged_state_is_refused() {
         assert!(ht_dcperiod_resume(&price, 80, &st, &mut Vec::new()).is_none(), "cursor {at}={v}");
         assert!(ht_phasor_resume(&price, true, 80, &st, &mut Vec::new()).is_none());
     }
-    for (at, v) in [(CORE_STATE_LEN - 2, 1101.0), (CORE_STATE_LEN - 2, 0.5),
+    for (at, v) in [(CORE_STATE_LEN - 3, 2.0), (CORE_STATE_LEN - 2, 1101.0), (CORE_STATE_LEN - 2, 0.5),
         (CORE_STATE_LEN - 2, f64::NAN), (CORE_STATE_LEN - 1, 1.0)] {
         let st = forge(core.clone(), at, v);
         assert!(ht_dcperiod_resume(&price, 80, &st, &mut Vec::new()).is_none(), "scale word {at}={v}");
