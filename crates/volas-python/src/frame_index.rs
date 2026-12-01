@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use pyo3::exceptions::{PyKeyError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PySlice, PySliceIndices, PyString, PyTuple};
+use pyo3::types::slice::PySliceIndices;
+use pyo3::types::{PyList, PySlice, PyString, PyTuple};
 use volas_core::{Column, DType, DataFrame, Index, IndexKind, Label, Series, SliceBound};
 
 #[allow(unused_imports)]
@@ -21,7 +22,7 @@ use crate::*;
 /// array ([`is_array`]: it is many values, never converted to one); an error the
 /// value's own `__float__` raises is the caller's ([`applies`]).
 pub(crate) fn is_na_like_py(v: &Bound<'_, PyAny>) -> PyResult<bool> {
-    if let Ok(f) = v.downcast_exact::<pyo3::types::PyFloat>() {
+    if let Ok(f) = v.cast_exact::<pyo3::types::PyFloat>() {
         return Ok(f.value().is_nan()); // the live bar cells
     }
     let py = v.py();
@@ -109,7 +110,7 @@ pub(crate) fn scalar_to_column(v: &Bound<'_, PyAny>, target: DType) -> PyResult<
 /// otherwise it raises — never a rounded or saturated value.
 fn number_column(v: &Bound<'_, PyAny>, target: DType) -> PyResult<Column> {
     // fast path for the live bar-append cells: a Python float is a float64 as-is
-    if let Ok(f) = v.downcast_exact::<pyo3::types::PyFloat>() {
+    if let Ok(f) = v.cast_exact::<pyo3::types::PyFloat>() {
         return Ok(Column::f64(vec![f.value()]));
     }
     if v.is_exact_instance_of::<pyo3::types::PyInt>() {
@@ -191,7 +192,7 @@ pub(crate) fn as_bool_mask<'a>(
     }
     if sel.is_exact_instance_of::<pyo3::types::PyInt>()
         || sel.is_instance_of::<PyString>()
-        || sel.downcast::<PySlice>().is_ok()
+        || sel.cast::<PySlice>().is_ok()
     {
         return Ok(None);
     }
@@ -224,7 +225,7 @@ pub(crate) fn as_bool_mask<'a>(
 pub(crate) fn iloc_positions(sel: &Bound<'_, PyAny>, labels: &Labels<'_>) -> PyResult<Vec<usize>> {
     let height = labels.rows.len();
 
-    if let Ok(slice) = sel.downcast::<PySlice>() {
+    if let Ok(slice) = sel.cast::<PySlice>() {
         let info = slice.indices(height as isize)?;
         return Ok(strided(info.start, info.stop, info.step));
     }
@@ -292,10 +293,10 @@ pub(crate) fn loc_positions(
     if let Some(pos) = as_bool_mask(sel, height, || Ok(labels.index()))? {
         return Ok(pos);
     }
-    if let Ok(slice) = sel.downcast::<PySlice>() {
+    if let Ok(slice) = sel.cast::<PySlice>() {
         return Ok(label_rows(&labels.index(), slice)?.positions());
     }
-    if let Ok(list) = sel.downcast::<PyList>() {
+    if let Ok(list) = sel.cast::<PyList>() {
         return list.iter().map(|item| labels.locate(&item)).collect();
     }
     Ok(vec![labels.locate(sel)?])
@@ -315,7 +316,7 @@ pub(crate) fn iloc_row_axis(sel: &Bound<'_, PyAny>, index: &Index) -> PyResult<R
 
     // A slice has its own index protocol. Testing it as a scalar first creates
     // and checks a TypeError on every contiguous selection.
-    if let Ok(slice) = sel.downcast::<PySlice>() {
+    if let Ok(slice) = sel.cast::<PySlice>() {
         return Ok(RowAxis::Rows(positional_slice(
             &slice.indices(height as isize)?,
         )));
@@ -343,7 +344,7 @@ pub(crate) enum RowAxis {
 pub(crate) fn iloc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<AxisSel> {
     let width = df.width();
 
-    if let Ok(slice) = sel.downcast::<PySlice>() {
+    if let Ok(slice) = sel.cast::<PySlice>() {
         let info = slice.indices(width as isize)?;
         return Ok(AxisSel::Many(strided(info.start, info.stop, info.step)));
     }
@@ -373,14 +374,14 @@ pub(crate) fn loc_row_axis(
     index: &Index,
     height: usize,
 ) -> PyResult<RowAxis> {
-    if let Ok(slice) = sel.downcast::<PySlice>() {
+    if let Ok(slice) = sel.cast::<PySlice>() {
         return Ok(RowAxis::Rows(label_rows(index, slice)?));
     }
     let labels = Labels::whole(index);
     if let Some(positions) = as_bool_mask(sel, height, || Ok(std::borrow::Cow::Borrowed(index)))? {
         return Ok(RowAxis::Rows(RowSel::Positions(positions)));
     }
-    if sel.downcast::<PyList>().is_ok() {
+    if sel.cast::<PyList>().is_ok() {
         return Ok(RowAxis::Rows(RowSel::Positions(loc_positions(
             sel, &labels, height,
         )?)));
@@ -431,7 +432,7 @@ pub(crate) fn loc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<A
             names.iter().map(|n| pos_of(n)).collect::<PyResult<_>>()?,
         ));
     }
-    if let Ok(slice) = sel.downcast::<PySlice>() {
+    if let Ok(slice) = sel.cast::<PySlice>() {
         // inclusive name bounds, then the step over the columns between them; a
         // negative step reads the bounds from the far end (`'c':'a':-1`)
         let step = slice_step(slice)?;
@@ -516,7 +517,7 @@ pub(crate) fn split_row_col<'py>(
     key: &Bound<'py, PyAny>,
     accessor: &str,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
-    let tup = key.downcast::<PyTuple>().map_err(|_| {
+    let tup = key.cast::<PyTuple>().map_err(|_| {
         PyTypeError::new_err(format!(
             "{accessor} assignment needs a (rows, column) key, e.g. df.{accessor}[mask, 'col'] = value"
         ))
@@ -543,11 +544,11 @@ impl DataFrameILoc {
         let view = pf.read()?;
         let df = view.as_ref();
         // 2-D positional get: df.iloc[rows, cols], symmetric with __setitem__.
-        if let Ok(tup) = key.downcast::<PyTuple>() {
+        if let Ok(tup) = key.cast::<PyTuple>() {
             if tup.len() == 2 {
                 let rows = iloc_row_axis(&tup.get_item(0)?, df.index())?;
                 let cols = iloc_col_axis(&tup.get_item(1)?, df)?;
-                return select_2d(py, &pf, &view, rows, cols, tup.get_item(1)?.downcast::<PySlice>().is_err());
+                return select_2d(py, &pf, &view, rows, cols, tup.get_item(1)?.cast::<PySlice>().is_err());
             }
         }
         match iloc_row_axis(key, df.index())? {
@@ -755,11 +756,11 @@ impl DataFrameLoc {
         let df = view.as_ref();
         let index = df.index();
         // 2-D label get: df.loc[rows, col], symmetric with __setitem__.
-        if let Ok(tup) = key.downcast::<PyTuple>() {
+        if let Ok(tup) = key.cast::<PyTuple>() {
             if tup.len() == 2 {
                 let rows = loc_row_axis(&tup.get_item(0)?, index, df.height())?;
                 let cols = loc_col_axis(&tup.get_item(1)?, df)?;
-                return select_2d(py, &pf, &view, rows, cols, tup.get_item(1)?.downcast::<PySlice>().is_err());
+                return select_2d(py, &pf, &view, rows, cols, tup.get_item(1)?.cast::<PySlice>().is_err());
             }
         }
         match loc_row_axis(key, index, df.height())? {
@@ -867,7 +868,7 @@ pub struct SeriesLoc {
 #[pymethods]
 impl SeriesLoc {
     fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        if let Ok(slice) = key.downcast::<PySlice>() {
+        if let Ok(slice) = key.cast::<PySlice>() {
             let positions = label_rows(self.inner.index(), slice)?.positions();
             let index = Arc::new(self.inner.index().take(&positions).map_err(pyerr)?);
             let data = self.inner.data().take(&positions);

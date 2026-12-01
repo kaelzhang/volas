@@ -176,7 +176,7 @@ impl PyDataFrame {
             return Ok(Py::new(py, self.masked(&bits)?)?.into_any());
         }
         // label / positional slice: df[:'date'], df[1:5]
-        if let Ok(slice) = key.downcast::<PySlice>() {
+        if let Ok(slice) = key.cast::<PySlice>() {
             let view = self.read()?;
             let sel = slice_rows(&view, slice)?;
             return Ok(Py::new(py, self.derive_rows(&view, &sel)?)?.into_any());
@@ -269,7 +269,7 @@ impl PyDataFrame {
         }
         // A scalar bar dict — the timestamp under the index-name key. Built straight into a
         // one-row frame (no intermediate Python DataFrame), then folded / appended.
-        if let Ok(dict) = other.downcast::<pyo3::types::PyDict>() {
+        if let Ok(dict) = other.cast::<pyo3::types::PyDict>() {
             let mut me = slf.try_borrow_mut()?;
             let bar = me.bar_from_dict(dict)?;
             me.append_rows(&bar)?;

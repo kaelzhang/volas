@@ -12,7 +12,11 @@
 
 ## Development
 
-Requires Python >= 3.11 and rustup. The repository's `rust-toolchain.toml`
+Requires CPython 3.11 through 3.15 and rustup. The `requires-python` field in
+`pyproject.toml` defines the supported range. When upgrading PyO3, keep the upper
+bound at the first minor version beyond the locked PyO3 release's supported
+CPython ABI range, and update the classifiers and both build matrices together.
+The repository's `rust-toolchain.toml`
 selects Rust 1.96.0 and its `llvm-tools-preview` component for every Cargo and
 rustc invocation, including debug builds, coverage and CI. `pyproject.toml`'s
 `build-system.requires` is the single maturin pin (1.13.3); install targets and

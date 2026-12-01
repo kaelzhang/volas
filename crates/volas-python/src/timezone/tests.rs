@@ -8,8 +8,8 @@ use super::*;
 #[test]
 fn concurrent_first_use_returns_the_stored_arc() {
     const KEY: &str = "America/New_York";
-    pyo3::prepare_freethreaded_python();
-    let controller = Python::with_gil(|py| {
+    Python::initialize();
+    let controller = Python::attach(|py| {
         let source = CString::new(r#"
 import threading
 from volas import _timezone
@@ -42,11 +42,11 @@ _timezone._resolve = resolve
     // Joining outside the GIL lets every resolver reach the Python barrier.
     let results = std::thread::scope(|scope| {
         let threads: Vec<_> = (0..8).map(|_| {
-            scope.spawn(|| Python::with_gil(|py| named(py, KEY)))
+            scope.spawn(|| Python::attach(|py| named(py, KEY)))
         }).collect();
         threads.into_iter().map(|thread| thread.join().unwrap()).collect::<Vec<_>>()
     });
-    let (reads, warm) = Python::with_gil(|py| {
+    let (reads, warm) = Python::attach(|py| {
         let control = controller.bind(py);
         control.call_method0("forbid_reads").unwrap();
         let warm = named(py, KEY);

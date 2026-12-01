@@ -34,7 +34,7 @@ impl PySeries {
     pub(crate) fn __array__<'py>(
         &self,
         py: Python<'py>,
-        dtype: Option<PyObject>,
+        dtype: Option<Py<PyAny>>,
         copy: Option<bool>,
     ) -> PyResult<Bound<'py, PyAny>> {
         // numpy 2.0: `copy=False` means "must not copy". `column_to_numpy` always
@@ -68,7 +68,7 @@ impl PySeries {
     pub(crate) fn __arrow_c_array__<'py>(
         &self,
         py: Python<'py>,
-        requested_schema: Option<PyObject>,
+        requested_schema: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'py, PyTuple>> {
         let _ = requested_schema;
         crate::arrow::column_c_array(py, self.inner.data())
@@ -115,7 +115,7 @@ impl PySeries {
     pub(crate) fn __dlpack__<'py>(
         &self,
         py: Python<'py>,
-        stream: Option<PyObject>,
+        stream: Option<Py<PyAny>>,
         max_version: Option<(i32, i32)>,
         dl_device: Option<(i32, i32)>,
         copy: Option<bool>,

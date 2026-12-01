@@ -5,10 +5,10 @@
 use volas_core::ColumnView;
 use std::cell::LazyCell;
 
-use numpy::IntoPyArray;
+use numpy::{IntoPyArray, PyArray1, PyArrayMethods};
 use pyo3::exceptions::{PyIndexError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::sync::GILOnceCell;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList, PySlice, PyTuple};
 use volas_core::{
     datetime, Column, DType, Index,
@@ -80,18 +80,25 @@ fn bool_cells<'py>(py: Python<'py>, v: &[bool], val: &Validity, fill: &Bound<'py
     py.import("numpy")?.call_method("array", (list,), Some(&kwargs))
 }
 
-/// Let PyList consume fallible cells directly, without an intermediate Vec of
-/// Python objects. PyO3 propagates a cell error while releasing the partial list.
-struct ExportCell(PyResult<Py<PyAny>>);
-
-impl<'py> IntoPyObject<'py> for ExportCell {
-    type Target = PyAny;
-    type Output = Bound<'py, PyAny>;
-    type Error = PyErr;
-
-    fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
-        self.0.map(|cell| cell.into_bound(py))
+/// Box the chosen cells directly into a NumPy-owned object array.
+fn object_cells<'py>(
+    py: Python<'py>,
+    col: &Column,
+    mut rows: impl ExactSizeIterator<Item = usize>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let len = rows.len();
+    // SAFETY: NumPy initializes object slots to null, so it can drop a partial
+    // array on error. We don't expose the array before every slot is initialized.
+    let array = unsafe { PyArray1::<Py<PyAny>>::new(py, [len], false) };
+    let data = array.data();
+    for slot in 0..len {
+        let row = rows.next().expect("object export row count");
+        let cell = scalar_to_py(py, col, row)?;
+        // SAFETY: this is a distinct in-bounds, uninitialized slot. Writing
+        // transfers the owned reference to NumPy for eventual release.
+        unsafe { data.add(slot).write(cell) };
     }
+    Ok(array.into_any())
 }
 
 /// A column as a NumPy array, honoring an optional export `dtype` and `na_value`
@@ -188,7 +195,7 @@ pub(crate) fn columns_to_numpy_with<'py>(
             "cannot convert a string column to {dtype}; use dtype='object' to keep strings"
         )));
     }
-    let native = crate::export_target::NativeTarget::of(requested.downcast()?)
+    let native = crate::export_target::NativeTarget::of(requested.cast()?)
         .filter(|_| cols.iter().all(crate::export_target::reads));
     if let Some(native) = native {
         for col in cols {
@@ -217,16 +224,12 @@ pub(crate) fn columns_to_numpy_with<'py>(
         // masked slot receives the fill, so its cell is never created.
         let selected = target == ExportTarget::Object && mask.is_some();
         let values = if target == ExportTarget::Object {
-            let cell = |i| ExportCell(scalar_to_py(py, col, i));
-            let cells = if selected {
+            if selected {
                 let kept: Vec<usize> = (0..col.len()).filter(|&i| col.is_valid(i)).collect();
-                PyList::new(py, kept.into_iter().map(cell))?
+                object_cells(py, col, kept.into_iter())?
             } else {
-                PyList::new(py, (0..col.len()).map(cell))?
-            };
-            let kwargs = PyDict::new(py);
-            kwargs.set_item("dtype", &requested)?;
-            np.call_method("array", (cells,), Some(&kwargs))?
+                object_cells(py, col, 0..col.len())?
+            }
         } else {
             let values = column_values_native(py, col)?;
             // A float that names no instant reaches NumPy as NaN, which it casts
@@ -368,9 +371,11 @@ pub(crate) fn position_key(key: &Bound<'_, PyAny>) -> PyResult<Option<isize>> {
 /// One position of a scalar accessor (`df.iat[i, j]`): an integer, never a bool.
 pub(crate) struct Position(pub(crate) isize);
 
-impl<'py> FromPyObject<'py> for Position {
-    fn extract_bound(ob: &Bound<'py, PyAny>) -> PyResult<Self> {
-        match position_key(ob)? {
+impl<'py> FromPyObject<'_, 'py> for Position {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        match position_key(&ob)? {
             Some(i) => Ok(Position(i)),
             None => Err(PyTypeError::new_err(format!(
                 "a position must be an integer, got {}",
@@ -450,19 +455,22 @@ pub(crate) struct NumpyTypes {
     int32: Py<PyAny>,
     bool_: Py<PyAny>,
 }
-pub(crate) static NUMPY_TYPES: GILOnceCell<NumpyTypes> = GILOnceCell::new();
+pub(crate) static NUMPY_TYPES: PyOnceLock<NumpyTypes> = PyOnceLock::new();
 pub(crate) fn numpy_types(py: Python<'_>) -> PyResult<&'static NumpyTypes> {
-    NUMPY_TYPES.get_or_try_init(py, || {
-        let np = py.import("numpy")?;
-        let ty = |n: &str| np.getattr(n).map(Bound::unbind);
-        Ok(NumpyTypes {
-            float64: ty("float64")?,
-            float32: ty("float32")?,
-            int64: ty("int64")?,
-            int32: ty("int32")?,
-            bool_: ty("bool_")?,
-        })
-    })
+    if let Some(types) = NUMPY_TYPES.get(py) {
+        return Ok(types);
+    }
+    // Import hooks can execute Python. Resolve the types before locking the cache.
+    let np = py.import("numpy")?;
+    let ty = |n: &str| np.getattr(n).map(Bound::unbind);
+    let types = NumpyTypes {
+        float64: ty("float64")?,
+        float32: ty("float32")?,
+        int64: ty("int64")?,
+        int32: ty("int32")?,
+        bool_: ty("bool_")?,
+    };
+    Ok(NUMPY_TYPES.get_or_init(py, || types))
 }
 
 /// Box `value` as the numpy scalar `dtype` (the external-boundary representation,
@@ -803,8 +811,10 @@ pub(crate) fn norm_idx(i: isize, len: usize) -> PyResult<usize> {
 #[derive(Clone, Copy)]
 pub(crate) struct DecimalPlaces(pub(crate) i32);
 
-impl<'py> FromPyObject<'py> for DecimalPlaces {
-    fn extract_bound(ob: &Bound<'py, PyAny>) -> PyResult<Self> {
+impl<'py> FromPyObject<'_, 'py> for DecimalPlaces {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
         if !ob.is_instance_of::<pyo3::types::PyInt>() {
             return Err(pyo3::exceptions::PyTypeError::new_err(format!(
                 "decimals must be an integer, got {}",

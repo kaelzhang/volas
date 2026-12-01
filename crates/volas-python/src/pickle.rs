@@ -205,7 +205,7 @@ fn index_state<'py>(py: Python<'py>, index: &Index) -> PyResult<Bound<'py, PyDic
 }
 
 fn index_from_state(state: &Bound<'_, PyAny>) -> PyResult<Index> {
-    let state = state.downcast::<PyDict>()?;
+    let state = state.cast::<PyDict>()?;
     let labels = || words::<i64>(&entry(state, "labels")?, "the index labels", "int64");
     let kind = match entry(state, "kind")?.extract::<String>()?.as_str() {
         "range" => IndexKind::Range { start: entry(state, "start")?.extract()?, len: entry(state, "len")?.extract()? },
@@ -297,7 +297,7 @@ fn computed_state<'py>(py: Python<'py>, column: &ComputedContinuation) -> PyResu
 }
 
 fn computed_from_state(state: &Bound<'_, PyAny>) -> PyResult<ComputedContinuation> {
-    let state = state.downcast::<PyDict>()?;
+    let state = state.cast::<PyDict>()?;
     let state_words = |value: Bound<'_, PyAny>| -> PyResult<Option<Vec<f64>>> {
         (!value.is_none()).then(|| words::<f64>(&value, "the state words", "float64")).transpose()
     };
@@ -306,7 +306,7 @@ fn computed_from_state(state: &Bound<'_, PyAny>) -> PyResult<ComputedContinuatio
     let checkpoint = match entry(state, "checkpoint")? {
         point if point.is_none() => None,
         point => {
-            let point = point.downcast::<PyDict>()?;
+            let point = point.cast::<PyDict>()?;
             Some(Checkpoint {
                 at: entry(point, "at")?.extract()?,
                 state: state_words(entry(point, "state")?)?.map(StateWords::from),
@@ -421,14 +421,14 @@ impl PyDataFrame {
         let tf = match entry(state, "time_frame")? {
             held if held.is_none() => None,
             held => {
-                let held = held.downcast::<PyDict>()?;
+                let held = held.cast::<PyDict>()?;
                 let agg = |name: String| volas_time::Agg::from_name(&name).map_err(pyerr);
                 let by_name: Vec<(String, String)> = entry(held, "cumulators")?.extract()?;
                 let by_name = by_name.into_iter().map(|(column, name)| Ok((column, agg(name)?))).collect::<PyResult<Vec<_>>>()?;
                 let cumulators = volas_time::AggSpec::from_assignments(agg(entry(held, "default")?.extract()?)?, by_name);
                 let open = match entry(held, "open")? {
                     bars if bars.is_none() => None,
-                    bars => Some(frame_from_state(bars.downcast::<PyDict>()?)?),
+                    bars => Some(frame_from_state(bars.cast::<PyDict>()?)?),
                 };
                 let frame = volas_time::TimeFrame::from_label(&entry(held, "label")?.extract::<String>()?).map_err(pyerr)?;
                 Some(Box::new(TfState::restored(frame, cumulators, open, entry(held, "refold_next")?.extract()?)?))
@@ -437,7 +437,7 @@ impl PyDataFrame {
         let window = match entry(state, "window")? {
             held if held.is_none() => None,
             held => {
-                let held = held.downcast::<PyDict>()?;
+                let held = held.cast::<PyDict>()?;
                 Some(WindowState::restored(
                     entry(held, "window")?.extract()?,
                     entry(held, "max_lookback")?.extract()?,

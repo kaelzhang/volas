@@ -15,7 +15,7 @@ unsafe extern "C" {
 fn initialize() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| unsafe { budget_initialize_python() });
-    Python::with_gil(|py| {
+    Python::attach(|py| {
         let sys = py.import("sys").unwrap();
         for (attribute, variable) in [
             ("prefix", "VOLAS_BUDGET_PREFIX"),
@@ -54,7 +54,7 @@ fn initialize() {
 #[test]
 fn explicit_export_queries_missing_only_when_needed() {
     initialize();
-    Python::with_gil(|py| {
+    Python::attach(|py| {
         crate::volas_rs(&PyModule::new(py, "volas_rs").unwrap()).unwrap();
         for frame in [false, true] {
             for dtype in [
@@ -129,7 +129,7 @@ fn explicit_export_queries_missing_only_when_needed() {
 #[test]
 fn no_override_constructor_takes_one_snapshot() {
     initialize();
-    Python::with_gil(|py| {
+    Python::attach(|py| {
         let module = PyModule::new(py, "volas_rs").unwrap();
         crate::volas_rs(&module).unwrap();
         let scope = PyDict::new(py);
@@ -158,7 +158,7 @@ if kind == 'stale':
             )
             .unwrap();
             let source = scope.get_item("source").unwrap().unwrap();
-            let source: Bound<'_, PyDataFrame> = source.downcast_into().unwrap();
+            let source: Bound<'_, PyDataFrame> = source.cast_into().unwrap();
             let (reference, calls, bytes) = allocation::measure(|| {
                 source
                     .as_any()

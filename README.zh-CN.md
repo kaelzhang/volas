@@ -107,7 +107,7 @@ volas **不是**通用 pandas 替代品。一般的 DataFrame 分析请继续用
 pip install volas
 ```
 
-要求 Python >= 3.11。Linux（x86_64 / aarch64）、macOS（x86_64 / arm64）和 Windows（x86_64）均提供预编译 wheel。如需从源码本地构建，请参见[面向开发者](#面向开发者)。
+支持 CPython 3.11 至 3.15。Linux（x86_64 / aarch64）、macOS（x86_64 / arm64）和 Windows（x86_64）均提供预编译 wheel。如需从源码本地构建，请参见[面向开发者](#面向开发者)。
 
 30 秒内验证安装，然后查看 [`examples/`](examples/)——每个脚本都自包含、运行成功会打印一行 `OK:`：
 

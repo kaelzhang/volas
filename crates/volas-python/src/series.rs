@@ -212,7 +212,7 @@ impl SeriesILoc {
             let i = norm_idx(i, self.inner.len())?;
             return np_scalar_to_py(py, self.inner.data(), i);
         }
-        if let Ok(slice) = key.downcast::<PySlice>() {
+        if let Ok(slice) = key.cast::<PySlice>() {
             return Ok(Py::new(py, slice_series(&self.inner, slice)?)?.into_any());
         }
         Err(PyIndexError::new_err(

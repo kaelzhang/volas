@@ -7,7 +7,7 @@ import sys
 import pytest
 
 from scripts import build_release as B
-from test.pgo_toolchain import ROOT, HOST, clean_env
+from test.pgo_toolchain import ROOT, HOST, PYO3_VERSION, clean_env
 
 AMBIENT = {
     "LDFLAGS": "-L/usr/local/opt/ruby/lib",
@@ -46,7 +46,7 @@ def test_real_release_cli_sanitizes_before_resolution_and_compilation(tmp_path):
     (crate / "Cargo.toml").write_text(
         '[package]\nname="volas-python"\nversion="0.0.0"\nedition="2021"\n'
         '[lib]\nname="volas_rs"\ncrate-type=["cdylib"]\n'
-        '[dependencies]\npyo3={version="=0.25.1",features=["extension-module"]}\n'
+        f'[dependencies]\npyo3={{version="={PYO3_VERSION}",features=["extension-module"]}}\n'
     )
     (crate / "build.rs").write_text(
         'fn main() { if std::env::var("VOLAS_UNRECORDED_BUILD").is_ok() {'

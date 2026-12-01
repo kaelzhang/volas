@@ -3,7 +3,7 @@
 
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::sync::GILOnceCell;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::PyDict;
 use volas_core::datetime::{Civil, Rounding};
 use volas_core::{
@@ -42,7 +42,7 @@ impl NaType {
     }
 }
 
-pub(crate) static NA_SINGLETON: GILOnceCell<Py<PyAny>> = GILOnceCell::new();
+pub(crate) static NA_SINGLETON: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 /// The cached `volas.NA` singleton object.
 pub(crate) fn na(py: Python<'_>) -> Py<PyAny> {
