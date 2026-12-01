@@ -8,7 +8,7 @@ file of a wheel or an sdist is checked for a build-machine path before it ships.
 import base64
 import hashlib
 import io
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import subprocess
 import sys
 import tarfile
@@ -59,18 +59,59 @@ SBOM = f'{{"bom-ref": "path+file://{WORKSPACE}/crates/volas-core#1", "purl": "pk
 
 
 def test_the_sbom_names_the_remapped_workspace_and_the_record_follows(tmp_path):
+    workspace = PurePosixPath(WORKSPACE)
     whl = wheel(tmp_path / "volas-1-py3-none-any.whl", {
         "volas/__init__.py": b"",
         "volas-1.dist-info/sboms/volas-python.cyclonedx.json": SBOM,
     })
-    assert R.normalize(whl, WORKSPACE)
+    assert R.normalize(whl, workspace)
     with zipfile.ZipFile(whl) as z:
         sbom = z.read("volas-1.dist-info/sboms/volas-python.cyclonedx.json")
         record = z.read("volas-1.dist-info/RECORD").decode()
     assert sbom == SBOM.replace(f"file://{WORKSPACE}".encode(), b"file:///volas")
     assert record_line("volas-1.dist-info/sboms/volas-python.cyclonedx.json", sbom) in record.splitlines()
-    assert not R.normalize(whl, WORKSPACE)
-    R.check([whl], WORKSPACE, CARGO_HOME)
+    assert not R.normalize(whl, workspace)
+    R.check([whl], workspace, CARGO_HOME)
+
+
+WORKSPACE_URIS = [
+    (PurePosixPath("/home/build agent/volas"), "file:///home/build%20agent/volas"),
+    (PurePosixPath("/home/builder/雪 @100%"), "file:///home/builder/%E9%9B%AA%20@100%25"),
+    (PureWindowsPath(r"D:\a\volas\volas"), "file:///D:/a/volas/volas"),
+    (PureWindowsPath(r"d:\a\volas @雪"), "file:///D:/a/volas%20@%e9%9b%aa"),
+    (PureWindowsPath(r"D:\a\volas @雪"), "file:///d:/a/volas%20%40%E9%9B%AA"),
+]
+
+
+@pytest.mark.parametrize(("workspace", "uri"), WORKSPACE_URIS)
+def test_normalize_rewrites_absolute_workspace_uris(tmp_path, workspace, uri):
+    name = "volas-1.dist-info/sboms/volas-python.cyclonedx.json"
+    sbom = f'{{"bom-ref": "path+{uri}/crates/volas-python#1"}}'.encode()
+    whl = wheel(tmp_path / "volas-1-py3-none-any.whl", {name: sbom, "data.txt": b"unchanged"})
+    assert R.normalize(whl, workspace)
+    normalized = b'{"bom-ref": "path+file:///volas/crates/volas-python#1"}'
+    with zipfile.ZipFile(whl) as z:
+        assert z.read(name) == normalized
+        assert z.read("data.txt") == b"unchanged"
+        assert record_line(name, normalized) in z.read("volas-1.dist-info/RECORD").decode().splitlines()
+    assert not R.normalize(whl, workspace)
+    R.check([whl], workspace, CARGO_HOME)
+
+
+@pytest.mark.parametrize(("workspace", "uri"), WORKSPACE_URIS)
+def test_check_rejects_absolute_workspace_uris(tmp_path, workspace, uri):
+    whl = wheel(tmp_path / "volas-1-py3-none-any.whl", {
+        "volas-1.dist-info/sboms/s.json": f'{{"bom-ref": "path+{uri}/crates/volas-python#1"}}'.encode(),
+    })
+    with pytest.raises(ValueError, match="volas-1.dist-info/sboms/s.json"):
+        R.check([whl], workspace, CARGO_HOME)
+
+
+@pytest.mark.parametrize("leak", [r"d:\a\volas\volas\src\lib.rs", "d:/a/volas/volas/src/lib.rs"])
+def test_check_rejects_workspace_paths_with_another_drive_case(tmp_path, leak):
+    whl = wheel(tmp_path / "volas-1-py3-none-any.whl", {"volas_rs/volas_rs.pyd": leak.encode()})
+    with pytest.raises(ValueError, match="volas_rs/volas_rs.pyd"):
+        R.check([whl], PureWindowsPath(r"D:\a\volas\volas"), CARGO_HOME)
 
 
 @pytest.mark.parametrize("leak", [
@@ -104,10 +145,12 @@ def test_the_command_line_runs_each_step(tmp_path):
     script = [sys.executable, str(ROOT / "scripts/release_artifacts.py")]
     flags = subprocess.check_output([*script, "rustflags", "--workspace", WORKSPACE, "--cargo-home", CARGO_HOME], text=True)
     assert flags.split() == R.rustflags(WORKSPACE, CARGO_HOME)
-    whl = wheel(tmp_path / "volas-1-py3-none-any.whl", {"volas-1.dist-info/sboms/s.json": SBOM})
-    out = subprocess.check_output([*script, "normalize", "--workspace", WORKSPACE, str(whl)], text=True)
+    workspace = tmp_path / "workspace"
+    sbom = SBOM.replace(PurePosixPath(WORKSPACE).as_uri().encode(), workspace.as_uri().encode())
+    whl = wheel(tmp_path / "volas-1-py3-none-any.whl", {"volas-1.dist-info/sboms/s.json": sbom})
+    out = subprocess.check_output([*script, "normalize", "--workspace", str(workspace), str(whl)], text=True)
     assert "SBOM normalized" in out
-    ok = subprocess.run([*script, "check", "--workspace", WORKSPACE, "--cargo-home", CARGO_HOME, str(whl)], capture_output=True, text=True)
+    ok = subprocess.run([*script, "check", "--workspace", str(workspace), "--cargo-home", CARGO_HOME, str(whl)], capture_output=True, text=True)
     assert ok.returncode == 0, ok.stderr
     bad = wheel(tmp_path / "volas-2-py3-none-any.whl", {"x.so": f"{CARGO_HOME}/registry/x".encode()})
     failed = subprocess.run([*script, "check", "--workspace", WORKSPACE, "--cargo-home", CARGO_HOME, str(bad)], capture_output=True, text=True)

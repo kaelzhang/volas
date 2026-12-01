@@ -22,7 +22,8 @@ import base64
 import hashlib
 import io
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePath, PurePosixPath
+import re
 import sys
 import tarfile
 import zipfile
@@ -43,22 +44,49 @@ def rustflags(workspace: Path | str, home: Path | str) -> list[str]:
     return [f"--remap-path-prefix={workspace}={WORKSPACE}", f"--remap-path-prefix={home}={CARGO}"]
 
 
-def _spellings(path: Path | str) -> set[bytes]:
+def _spellings(path: PurePath | str) -> set[bytes]:
+    native = path if isinstance(path, PurePath) else Path(path)
     text = str(path).rstrip("/\\")
     forms = {text, text.replace("\\", "/"), text.replace("/", "\\")}
+    if re.fullmatch(r"[A-Za-z]:", native.drive):
+        forms |= {form[0].swapcase() + form[1:] for form in forms}
     return {f.encode() for f in forms if len(f) > 1}
 
 
-def normalize(wheel: Path, workspace: Path | str) -> bool:
+def _file_uri_pattern(path: PurePath | str) -> re.Pattern[bytes]:
+    """The absolute file URI spellings used by pathlib and Cargo package IDs."""
+    native = path if isinstance(path, PurePath) else Path(path)
+    if not native.is_absolute():
+        native = Path(native).resolve()
+    uri = native.as_uri().encode()
+
+    def percent_spelling(match: re.Match[bytes]) -> bytes:
+        escaped = b"(?i:" + match[0] + b")"
+        octet = bytes([int(match[0][1:], 16)])
+        # Cargo's URL path encoder leaves some printable characters, such as @,
+        # literal even when pathlib quotes them. Keep URI delimiters escaped.
+        if b"!" <= octet <= b"~" and octet not in b'"#%/<>?\\`{}':
+            return b"(?:" + re.escape(octet) + b"|" + escaped + b")"
+        return escaped
+
+    pattern = re.sub(rb"%[0-9A-F]{2}", percent_spelling, re.escape(uri))
+    pattern = re.sub(rb"^file:///([A-Za-z]):", rb"file:///(?i:\1):", pattern)
+    # A workspace prefix ends at a path boundary, never inside a sibling's name.
+    return re.compile(pattern.rstrip(b"/") + rb'(?=[/#?"\s]|$)')
+
+
+def normalize(wheel: Path, workspace: PurePath | str) -> bool:
     """Rename the workspace root inside the wheel's SBOMs; whether the wheel changed."""
-    old = f"file://{PurePosixPath(Path(workspace).as_posix())}".encode()
-    new = f"file://{WORKSPACE}".encode()
+    old = _file_uri_pattern(workspace)
+    new = PurePosixPath(WORKSPACE).as_uri().encode()
     with zipfile.ZipFile(wheel) as z:
         entries = [(info, z.read(info)) for info in z.infolist()]
     changed = {}
     for info, data in entries:
-        if "/sboms/" in info.filename and old in data:
-            changed[info.filename] = data.replace(old, new)
+        if "/sboms/" in info.filename:
+            normalized = old.sub(new, data)
+            if normalized != data:
+                changed[info.filename] = normalized
     if not changed:
         return False
     record = next(info.filename for info, _ in entries if info.filename.endswith(".dist-info/RECORD"))
@@ -94,19 +122,23 @@ def members(artifact: Path):
         raise ValueError(f"not a wheel or an sdist: {artifact}")
 
 
-def leaks(artifact: Path, workspace: Path | str, home: Path | str) -> list[str]:
+def leaks(artifact: Path, workspace: PurePath | str, home: PurePath | str) -> list[str]:
     """Each ``member: path`` of a build-machine path the artifact contains."""
-    needles = _spellings(workspace) | _spellings(home) | _spellings(Path.home())
-    needles |= {m.encode() for m in MARKERS}
+    roots = (workspace, home, Path.home())
+    needles = set().union(*map(_spellings, roots), (marker.encode() for marker in MARKERS))
+    uris = [_file_uri_pattern(root) for root in roots]
     found = []
     for name, data in members(artifact):
-        for needle in sorted(needles):
-            if needle in data:
-                found.append(f"{name}: {needle.decode()}")
+        hits = {needle for needle in needles if needle in data}
+        for uri in uris:
+            match = uri.search(data)
+            if match and not any(needle in match[0] for needle in hits):
+                hits.add(match[0])
+        found.extend(f"{name}: {hit.decode()}" for hit in sorted(hits))
     return found
 
 
-def check(artifacts, workspace: Path | str, home: Path | str) -> None:
+def check(artifacts, workspace: PurePath | str, home: PurePath | str) -> None:
     found = [f"{a.name}: {leak}" for a in artifacts for leak in leaks(a, workspace, home)]
     if found:
         raise ValueError("build-machine paths in release artifacts:\n  " + "\n  ".join(found))
