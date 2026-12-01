@@ -8,6 +8,7 @@ and the pandas-aligned raise on an integer cast of NA.
 
 from datetime import date
 from decimal import Decimal
+import re
 
 import numpy as np
 import pandas as pd
@@ -234,6 +235,32 @@ def test_from_arrow_rejects_unsupported_type():
     # supported now)
     with pytest.raises(ValueError):
         volas.Series.from_arrow(pa.array([1, 2], type=pa.duration("s")))
+
+
+@pytest.mark.parametrize("dtype, c_format", [
+    (pa.binary(64), "w:64"),
+    (pa.list_(pa.int64(), 64), "+w:64"),
+    (pa.decimal64(12, 2), "d:12,2,64"),
+])
+def test_series_from_arrow_names_unsupported_c_format(dtype, c_format):
+    with pytest.raises(ValueError, match=re.escape(f'unsupported Arrow column format "{c_format}"')):
+        volas.Series.from_arrow(pa.array([], type=dtype))
+
+
+def test_frame_from_arrow_rejects_unsupported_c_format_before_reading_batches():
+    schema = pa.schema([("price", pa.float64()), ("payload", pa.binary(64))])
+    requested = []
+
+    def batches():
+        requested.append(True)
+        yield pa.RecordBatch.from_arrays(
+            [pa.array([1.0]), pa.array([b"x" * 64], type=pa.binary(64))], schema=schema,
+        )
+
+    reader = pa.RecordBatchReader.from_batches(schema, batches())
+    with pytest.raises(ValueError, match='unsupported Arrow column format "w:64"'):
+        volas.DataFrame.from_arrow(reader)
+    assert not requested
 
 
 def test_from_arrow_extended_types():

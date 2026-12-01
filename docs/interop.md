@@ -176,7 +176,9 @@ The remaining repacks are:
   keep prices as strings for exactness), a narrow / unsigned integer (→ `i64`; a `UInt64` past
   `i64::MAX` has no lossless image and raises), a dictionary / categorical column (decoded
   to its values), a typeless `Null` column (→ an all-NA `f64` column), or a
-  `Date32` / `Date64` (→ ns datetime). Other Arrow types raise a clear error.
+  `Date32` / `Date64` (→ ns datetime). Any other Arrow type raises `ValueError` naming
+  its C format (for example `unsupported Arrow column format "w:64"`) before any of
+  its buffers is read; a stream whose schema is not a struct of columns is refused too.
 
 **NA at the boundary.** Every missing value — int, bool, **and float** — crosses as a
 real Arrow null (a missing float is the in-band `NaN`, scanned into the null bitmap on

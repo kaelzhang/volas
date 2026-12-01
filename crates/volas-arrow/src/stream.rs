@@ -12,7 +12,7 @@ use arrow_schema::{ArrowError, DataType, Field, Schema};
 use arrow_select::concat::concat_batches;
 use volas_core::Column;
 
-use crate::ffi::{check_array, check_schema, validate_imported};
+use crate::ffi::{check_array, check_schema, validate_imported, SchemaKind};
 use crate::{column_from_arrow_with_copy, column_to_arrow};
 
 /// Named columns as a one-batch Arrow C-Stream (the DataFrame export). Every column's
@@ -119,7 +119,7 @@ pub unsafe fn frame_from_c_stream_with_copy(
     if rc != 0 {
         return Err(stream_error(&mut stream, rc));
     }
-    check_schema(&ffi_schema as *const FFI_ArrowSchema as *const c_void)?;
+    check_schema(&ffi_schema, SchemaKind::Stream)?;
     let schema = Arc::new(Schema::try_from(&ffi_schema)?);
     let row_type = DataType::Struct(schema.fields().clone());
     let mut batches = Vec::new();
@@ -181,6 +181,21 @@ unsafe fn stream_error(stream: &mut FFI_ArrowArrayStream, rc: c_int) -> ArrowErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsupported_stream_fields_are_rejected_before_requesting_batches() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("price", DataType::Float64, false),
+            Field::new("payload", DataType::FixedSizeBinary(64), true),
+        ]));
+        let batches = vec![Err(ArrowError::CDataInterface("a batch was requested".into()))];
+        let mut stream = FFI_ArrowArrayStream::new(Box::new(RecordBatchIterator::new(batches, schema)));
+        // SAFETY: a fresh stream owned by this test.
+        let error = unsafe { frame_from_c_stream((&mut stream as *mut FFI_ArrowArrayStream).cast()) }
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(r#"unsupported Arrow column format "w:64""#), "{error}");
+    }
 
     #[test]
     fn zero_column_stream_keeps_rows_in_both_directions() {
