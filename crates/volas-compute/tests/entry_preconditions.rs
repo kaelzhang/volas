@@ -131,7 +131,7 @@ fn a_resume_declines_a_state_of_another_length() {
         ("t3", 6, Box::new(|s, o| pubd::t3_resume(c, 5, 0.7, from, s, o))),
         ("tema", 3, Box::new(|s, o| pubd::tema_resume(c, 5, from, s, o))),
         ("trix", 3, Box::new(|s, o| pubd::trix_resume(c, 5, from, s, o))),
-        ("tsi", 5, Box::new(|s, o| pubd::tsi_resume(c, 6, 3, from, s, o))),
+        ("tsi", 6, Box::new(|s, o| pubd::tsi_resume(c, 6, 3, from, s, o))),
         ("wad", 3, Box::new(|s, o| pubd::wad_resume(h, l, c, from, s, o))),
         ("plus_dm", 2, Box::new(|s, o| pubd::plus_dm_resume(h, l, 5, from, s, o))),
         ("minus_dm", 2, Box::new(|s, o| pubd::minus_dm_resume(h, l, 5, from, s, o))),

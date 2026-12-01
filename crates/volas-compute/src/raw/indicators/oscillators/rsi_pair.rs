@@ -12,10 +12,10 @@ pub(crate) fn rsi_pair_pass<S: StateSink>(close: &[f64], streak: &[f64], rp: usi
     let mut right = GainLoss::seed(streak, sp);
     let mut a = vec![f64::NAN; n];
     let mut b = vec![f64::NAN; n];
-    a[rp] = left.rsi();
-    b[sp] = right.rsi();
-    advance(close, &mut a, rp, seed, &mut left);
-    advance(streak, &mut b, sp, seed, &mut right);
+    a[rp] = left.rsi::<false>();
+    b[sp] = right.rsi::<true>();
+    advance::<false>(close, &mut a, rp, seed, &mut left);
+    advance::<true>(streak, &mut b, sp, seed, &mut right);
     let avg_left = smoothing::Wilder::new(rp);
     let avg_right = smoothing::Wilder::new(sp);
     let mut prior_left = close[seed];
@@ -25,12 +25,12 @@ pub(crate) fn rsi_pair_pass<S: StateSink>(close: &[f64], streak: &[f64], rp: usi
     while from < n {
         let end = states.next_end(from + 1, n);
         for (((&x, &y), ax), by) in close[from..end].iter().zip(&streak[from..end]).zip(&mut a[from..end]).zip(&mut b[from..end]) {
-            left.step(avg_left, x - prior_left);
-            right.step(avg_right, y - prior_right);
+            left.step::<false>(avg_left, x, prior_left);
+            right.step::<true>(avg_right, y, prior_right);
             prior_left = x;
             prior_right = y;
-            *ax = left.rsi();
-            *by = right.rsi();
+            *ax = left.rsi::<false>();
+            *by = right.rsi::<true>();
         }
         states.record(end - 1, n, |out| { left.append_state(out); right.append_state(out); tail(end, out); });
         from = end;
@@ -38,12 +38,12 @@ pub(crate) fn rsi_pair_pass<S: StateSink>(close: &[f64], streak: &[f64], rp: usi
     Some((a, b))
 }
 
-fn advance(data: &[f64], out: &mut [f64], period: usize, end: usize, pair: &mut GainLoss) {
+fn advance<const BOUNDED: bool>(data: &[f64], out: &mut [f64], period: usize, end: usize, pair: &mut GainLoss) {
     let avg = smoothing::Wilder::new(period);
     let mut prior = data[period];
     for (&current, target) in data[period + 1..end + 1].iter().zip(&mut out[period + 1..end + 1]) {
-        pair.step(avg, current - prior);
+        pair.step::<BOUNDED>(avg, current, prior);
         prior = current;
-        *target = pair.rsi();
+        *target = pair.rsi::<BOUNDED>();
     }
 }

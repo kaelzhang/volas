@@ -262,7 +262,16 @@ every magnitude a float holds, on every path:
   - the four-term symmetric average (`swma` and the weighted averages in RVI)
     recomputes the weighted sum at a scale that fits all six units of weight
     when the plain arithmetic overflows;
-  - a *recursion* (the EMA / Wilder family, DEMA / TEMA / T3, MACD) runs its plain
+  - RSI and CMO keep the Wilder gain and loss in a common scale when a close
+    difference overflows. Connors RSI and StochRSI use the same state. TSI and
+    SMI carry a common scale across both EMA cascades and read their ratios in
+    that scale. TSI also scales its percent calculation if the multiplication
+    would overflow before division;
+  - BRAR and Relative Vigor fit prices in the affected window before taking
+    differences, averaging them and reading the ratio. Beta fits the two prices
+    before taking a difference when that difference overflows but the return
+    can still fit;
+  - a *recursion* (the EMA / Wilder family, DEMA / TEMA / T3, MACD, ADX) runs its plain
     steps, and a pass whose values tell an overflow is run again with steps that form
     a non-finite one from their scaled operands; CMF's ratio is read plainly wherever
     its two window-sum passes found every sum finite.

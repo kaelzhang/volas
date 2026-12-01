@@ -100,10 +100,11 @@ pub(super) fn state_of(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
             let volume = ops.f64(1, "volume").ok()?;
             ind::efi_final_state(&close, &volume, arg_usize(args, 0))
         }
-        ("tsi", _) => ind::tsi_final_state(
+        ("tsi", _) => ind::tsi_final_state_with(
             &ops.f64(0, "close").ok()?,
             arg_usize(args, 0),
             arg_usize(args, 1),
+            ops.all_bounded(),
         ),
         ("mass_index", _) => {
             let high = ops.f64(0, "high").ok()?;

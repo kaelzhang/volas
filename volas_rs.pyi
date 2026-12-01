@@ -614,6 +614,7 @@ class DataFrame:
     # Directional and range-based indicators also recover representable results.
     # EFI, EMV, ASI, WAD, Acceleration Bands, SAR and SAREXT recover
     # representable results after an intermediate exceeds float64.
+    # Oscillator lines and beta recover representable values from finite price differences that overflow.
     # WVAD and the AD close-location indicators retain subnormal price differences.
     # Candlestick patterns preserve signals when finite OHLC geometry overflows.
     def exec(self, directive: str, dtype: str | None = ..., na_value: Any = ...) -> npt.NDArray[Any]: ...

@@ -385,6 +385,28 @@ def test_candle_range_recovery_keeps_subnormal_prices_in_a_wide_window():
     _assert_paths_match(directive, data, actual, 10)
 
 
+@pytest.mark.parametrize('directive', [
+    'rsi:1', 'rsi:3', 'cmo:3', 'crsi:3,2,3', 'stochrsi.k:3,3,2',
+    'stochrsi.d:3,3,2', 'stochrsi.d:3,3,2,1', 'tsi:3,2',
+    'stoch_momentum:3,2,2', 'stoch_momentum.signal:3,2,2',
+    'relative_vigor:3', 'relative_vigor.signal:3', 'brar.ar:3', 'brar.br:3',
+    'beta:3@close,periods',
+])
+def test_oscillator_continuations_cross_into_and_out_of_overflowing_ranges(directive):
+    close = np.array([.5, .125, .375, .25, .5, .125, .375, .25, .5,
+                      -1.625, 1.625, -1.375, .25, .375, .125, .5, .25, .125, .375, .25])
+    high = np.maximum(close, .5) + .125
+    low = np.minimum(close, .125) - .125
+    normal = dict(close=close, open=np.full_like(close, .375), high=high, low=low,
+                  periods=np.resize(np.array([1., 3., 2.]), close.size))
+    _assert_magnitude_matches(directive, normal, (1023, 0), (0, 0), prefix=9)
+
+
+def test_tsi_percent_factor_does_not_overflow_before_division():
+    normal = {'close': np.array([.125, 1.75, .125, 1.5, .125])}
+    _assert_magnitude_matches('tsi:1,1', normal, (1023, 0), (0, 0), prefix=2)
+
+
 def test_money_flow_reads_the_ratio_when_only_the_combined_sum_overflows():
     close = np.array([1.75, 1.5, 1.25, 1.375, 1.25])
     normal = {name: close for name in PRICE}

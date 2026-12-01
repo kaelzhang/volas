@@ -962,6 +962,8 @@ Python 选择会检查布尔 Series 的索引对齐，并读取 NumPy MaskedArra
 有限输入处于极端量级时，通道中点、加权价格、资金流比值、基于 ATR 的通道宽度及方向与波幅类指标仍返回可表示的结果。EFI、EMV、ASI、WAD、加速带、SAR 和 SAREXT 的中间项超出范围时，仍可恢复可表示的结果。WVAD 和使用 AD 收盘位置的指标保留次正规价差。详见[指标数值运算](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)。
 
 蜡烛形态在有限价格造成实体、影线或全幅的中间计算溢出时，仍能给出相应的形态信号。
+
+有限价格之间的差值溢出时，RSI、CMO、Connors RSI、StochRSI、TSI、SMI、Relative Vigor、BRAR 和 beta 仍返回可表示的结果。
 完整 directive 参考见 [INDICATORS.md](INDICATORS.md)，其中覆盖 Volas 独有指标、内置统计命令，以及与 TA-Lib 兼容的 directive。
 
 # 参与与反馈

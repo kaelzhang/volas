@@ -55,7 +55,7 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
                 "kama" => ind::kama_pass(&x, p(0), origin, s),
                 "t3" => ind::t3_admitted_pass(&x, p(0), arg_f64(cmd.args, 1), ops.all_bounded(), s),
                 "mama" => ind::mama_pass(&x, arg_f64(cmd.args, 0), arg_f64(cmd.args, 1), cmd.sub.is_some(), s),
-                _ => ind::rsi_pass(&x, p(0), s),
+                _ => ind::rsi_pass_with(&x, p(0), ops.all_bounded(), s),
             })
         }
         ("crsi", _) => {
@@ -67,7 +67,7 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
             let h = ops.f64(0, "high").ok()?;
             let l = ops.f64(1, "low").ok()?;
             let c = ops.f64(2, "close").ok()?;
-            KernelPass::run_marked(marks, |s| ind::stoch_momentum_pass(&h, &l, &c, p(0), p(1), cmd.sub.map(|_| p(2)), s))
+            KernelPass::run_marked(marks, |s| ind::stoch_momentum_pass_with(&h, &l, &c, p(0), p(1), cmd.sub.map(|_| p(2)), ops.all_bounded(), s))
         }
         ("ma", _) if ind::generic_ma_type(p(0), p(1)) == 0 => {
             let x = close()?;
@@ -273,7 +273,7 @@ fn stochastic(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Option<Ker
 fn stochrsi(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Option<KernelPass> {
     let x = ops.f64(0, "close").ok()?;
     let p = |i| arg_usize(cmd.args, i);
-    let mut rsi = KernelPass::run_marked(marks, |s| ind::rsi_pass(&x, p(0), s))?;
+    let mut rsi = KernelPass::run_marked(marks, |s| ind::rsi_pass_with(&x, p(0), ops.all_bounded(), s))?;
     let c = p(1) - 1;
     // The RSI kernel can seed before the stochastic input ring is complete.
     let (after, before) = tails(&rsi.values, c)?;

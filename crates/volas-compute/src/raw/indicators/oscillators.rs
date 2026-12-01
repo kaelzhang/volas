@@ -141,13 +141,13 @@ pub fn stochrsi_final_state(close: &[f64], rsi_period: usize, fastk_period: usiz
 pub fn stochrsi_resume(close: &[f64], rsi_period: usize, fastk_period: usize, is_d: bool, fastd_period: usize, matype: usize, from: usize, state: &[f64], out: &mut Vec<f64>) -> Option<Vec<f64>> {
     let c = fastk_period.checked_sub(1)?;
     let ma = super::MaStage::new(fastd_period, matype)?;
-    if state.len() != 2 + c + if is_d { ma.chained_len() } else { 0 } || from == 0 || from > close.len() { return None; }
-    let mut buf = state[2..2 + c].to_vec();
-    let mut next = rsi_resume(close, rsi_period, from, &state[..2], &mut buf)?;
+    if state.len() != RSI_STATE + c + if is_d { ma.chained_len() } else { 0 } || from == 0 || from > close.len() { return None; }
+    let mut buf = state[RSI_STATE..RSI_STATE + c].to_vec();
+    let mut next = rsi_resume(close, rsi_period, from, &state[..RSI_STATE], &mut buf)?;
     let fk = stoch_fastk(&buf, &buf, &buf, fastk_period);
     next.extend_from_slice(&buf[buf.len() - c..]);
     if is_d {
-        let mut prev = state[2 + c..].to_vec();
+        let mut prev = state[RSI_STATE + c..].to_vec();
         let mut new = prev.clone();
         for (i, &value) in fk[c..].iter().enumerate() {
             out.push(ma.step_chained(from + i, value, &prev, &mut new)?);
@@ -168,7 +168,16 @@ pub fn rsi(close: &[f64], period: usize) -> Vec<f64> {
 
 /// RSI batch values with the terminal Wilder pairs.
 pub fn rsi_pass(close: &[f64], period: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
-    gain_loss_series(close, period, GainLoss::rsi, states)
+    rsi_pass_with(close, period, false, states)
+}
+
+/// RSI with the caller's existing upper bound on the input magnitudes.
+pub fn rsi_pass_with<S: crate::pass::StateSink>(close: &[f64], period: usize, bounded: bool, states: &mut S) -> Vec<f64> {
+    if bounded {
+        gain_loss_series::<true, S>(close, period, GainLoss::rsi::<true>, states)
+    } else {
+        gain_loss_series::<false, S>(close, period, GainLoss::rsi::<false>, states)
+    }
 }
 
 /// Chande Momentum Oscillator (TA-Lib CMO): `100·((avgGain−avgLoss)/(avgGain+avgLoss))`
@@ -176,11 +185,20 @@ pub fn rsi_pass(close: &[f64], period: usize, states: &mut impl crate::pass::Sta
 /// (gain + loss = 0) yields 0. Lookback `period`. (Algebraically `2·RSI − 100`; computed
 /// directly in TA-Lib's order rather than derived from RSI.)
 pub fn cmo(close: &[f64], period: usize) -> Vec<f64> {
-    gain_loss_series(close, period, GainLoss::cmo, &mut ())
+    cmo_with(close, period, false)
+}
+
+/// CMO with the caller's existing upper bound on the input magnitudes.
+pub fn cmo_with(close: &[f64], period: usize, bounded: bool) -> Vec<f64> {
+    if bounded {
+        gain_loss_series::<true, ()>(close, period, GainLoss::cmo::<true>, &mut ())
+    } else {
+        gain_loss_series::<false, ()>(close, period, GainLoss::cmo::<false>, &mut ())
+    }
 }
 
 /// The full RSI / CMO series: NaN before index `period`, then `value` of the averages.
-fn gain_loss_series<S: crate::pass::StateSink>(close: &[f64], period: usize, value: impl Fn(GainLoss) -> f64, states: &mut S) -> Vec<f64> {
+fn gain_loss_series<const BOUNDED: bool, S: crate::pass::StateSink>(close: &[f64], period: usize, value: impl Fn(GainLoss) -> f64, states: &mut S) -> Vec<f64> {
     let n = close.len();
     let mut out = vec![f64::NAN; n];
     if period == 0 || n <= period {
@@ -191,12 +209,12 @@ fn gain_loss_series<S: crate::pass::StateSink>(close: &[f64], period: usize, val
     states.record(period, n, |out| w.append_state(out));
     let avg = smoothing::Wilder::new(period);
     macro_rules! average_value {
-        ($change:expr) => {{ w.step(avg, $change); value(w) }};
+        ($current:expr, $prior:expr) => {{ w.step::<BOUNDED>(avg, $current, $prior); value(w) }};
     }
     macro_rules! average_rows {
         ($from:expr, $end:expr) => {{
             for i in $from..$end {
-                out[i] = average_value!(close[i] - close[i - 1]);
+                out[i] = average_value!(close[i], close[i - 1]);
             }
         }};
     }
@@ -206,7 +224,7 @@ fn gain_loss_series<S: crate::pass::StateSink>(close: &[f64], period: usize, val
         while from < n {
             let end = states.next_end(from + 1, n);
             for (&current, target) in close[from..end].iter().zip(&mut out[from..end]) {
-                *target = average_value!(current - previous);
+                *target = average_value!(current, previous);
                 previous = current;
             }
             states.record(end - 1, n, |out| w.append_state(out));
@@ -216,77 +234,90 @@ fn gain_loss_series<S: crate::pass::StateSink>(close: &[f64], period: usize, val
     out
 }
 
-// --- RSI / CMO state-carry (additive; the full-recompute fallback stays correct) ---
-//
-// Both average bar-to-bar gains and losses with TA-Lib's one recurrence (`ta_RSI.c` and
-// `ta_CMO.c` share it), so the carried state is the pair `[avg_gain, avg_loss]` as of row
-// `from-1`. A change needs the prior close, so a resume reads only `close[from-1..]`;
-// `from == 0` returns `None` (falls back). The seed, step and output rules have one
-// owner, [`GainLoss`], which every path uses. `*_final_state` returns `None` before the
-// seed (`n <= period`), keeping the fallback.
-
-/// The Wilder-averaged gain and loss behind RSI and CMO — the one owner of their seed,
-/// step ([`smoothing::gain_loss_seed`], [`smoothing::Wilder::gain_loss`]) and output
-/// rules.
+/// The Wilder-averaged gain and loss shared by RSI, CMO and their composites.
 #[derive(Clone, Copy, Debug)]
-struct GainLoss {
-    gain: f64,
-    loss: f64,
-}
+struct GainLoss(crate::range::Scaled<2>);
+
+pub(crate) const RSI_STATE: usize = crate::range::Scaled::<2>::WORDS;
 
 impl GainLoss {
     fn from_state(state: &[f64]) -> Option<Self> {
-        let [gain, loss] = *state else { return None };
-        Some(GainLoss { gain, loss })
+        (state.len() == RSI_STATE).then(|| Self(crate::range::Scaled::from_state(state)))
     }
 
     fn state(self) -> Vec<f64> {
-        let mut state = Vec::with_capacity(2);
-        self.append_state(&mut state);
-        state
+        self.0.state_with(&[])
     }
-    fn append_state(self, state: &mut Vec<f64>) { state.extend_from_slice(&[self.gain, self.loss]); }
 
-    /// The seed from the first `period` changes (deltas `1..=period`).
+    fn append_state(self, state: &mut Vec<f64>) {
+        self.0.state(state);
+    }
+
+    /// Seed by side, in the same order as Wilder's original recurrence.
     fn seed(close: &[f64], period: usize) -> Self {
         let (gain, loss) = smoothing::gain_loss_seed(period, |i| close[i] - close[i - 1]);
-        GainLoss { gain, loss }
-    }
-
-    /// One step over the change `d`.
-    #[inline(always)]
-    fn step(&mut self, avg: smoothing::Wilder, d: f64) {
-        (self.gain, self.loss) = avg.gain_loss(self.gain, self.loss, d);
-    }
-
-    /// RSI `100·(g/(g+l))` (TA-Lib's form), a flat window (`g + l == 0`, exactly) giving 0.
-    /// TA-Lib tests `TA_IS_ZERO` (an absolute `1e-14`), which zeroes real movements of
-    /// tiny-priced series; the exact test agrees with it on every flat window and keeps
-    /// the scale-free value everywhere else (a deliberate, documented divergence).
-    #[inline(always)]
-    fn rsi(self) -> f64 {
-        let denom = self.gain + self.loss;
-        if denom == 0.0 {
-            0.0
+        if gain.is_finite() && loss.is_finite() {
+            Self(crate::range::Scaled::plain([gain, loss]))
         } else {
-            100.0 * (self.gain / denom)
+            Self::wide_seed(&close[..=period], period, [gain, loss])
         }
     }
 
-    /// CMO `100·((g−l)/(g+l))` (TA-Lib's form), a flat window (`g + l == 0`, exactly)
-    /// giving 0 — RSI's zero test on the same denominator (see [`GainLoss::rsi`]).
-    #[inline(always)]
-    fn cmo(self) -> f64 {
-        let denom = self.gain + self.loss;
-        if denom == 0.0 {
-            0.0
-        } else {
-            100.0 * ((self.gain - self.loss) / denom)
+    #[cold]
+    #[inline(never)]
+    fn wide_seed(close: &[f64], period: usize, plain: [f64; 2]) -> Self {
+        if crate::missing::any_missing(close) {
+            return Self(crate::range::Scaled::plain(plain));
         }
+        let (gain, loss) = smoothing::gain_loss_seed(period, |i| {
+            crate::range::lower(close[i]) - crate::range::lower(close[i - 1])
+        });
+        Self(crate::range::Scaled::lowered([gain, loss]))
+    }
+
+    #[inline(always)]
+    fn step<const BOUNDED: bool>(&mut self, avg: smoothing::Wilder, current: f64, prior: f64) {
+        if BOUNDED {
+            let [gain, loss] = self.0.values();
+            let (gain, loss) = avg.gain_loss(gain, loss, current - prior);
+            self.0 = crate::range::Scaled::plain([gain, loss]);
+            return;
+        }
+        self.0.advance(|[gain, loss], scale| {
+            let (gain, loss) = avg.gain_loss(gain, loss, current * scale - prior * scale);
+            [gain, loss]
+        });
+    }
+
+    /// RSI and CMO use the same exact zero test. A true zero gives 0 and tiny
+    /// nonzero movement keeps its ratio.
+    #[inline(always)]
+    fn read<const BOUNDED: bool>(self, numerator: impl Fn(f64, f64) -> f64) -> f64 {
+        self.0.read_unitless(|[gain, loss]| {
+            let ratio = |[g, l]: [f64; 2]| {
+                let total = g + l;
+                if total == 0.0 { 0.0 } else { 100.0 * (numerator(g, l) / total) }
+            };
+            if !BOUNDED && gain + loss == f64::INFINITY {
+                crate::range::widened([gain, loss], 0, ratio)
+            } else {
+                ratio([gain, loss])
+            }
+        })
+    }
+
+    #[inline(always)]
+    fn rsi<const BOUNDED: bool>(self) -> f64 {
+        self.read::<BOUNDED>(|gain, _| gain)
+    }
+
+    #[inline(always)]
+    fn cmo<const BOUNDED: bool>(self) -> f64 {
+        self.read::<BOUNDED>(|gain, loss| gain - loss)
     }
 }
 
-/// The averages `[avg_gain, avg_loss]` after a full RSI / CMO compute, or `None` if they
+/// The averages `[avg_gain, avg_loss, scale]` after a full RSI / CMO compute, or `None` if they
 /// never seed (`period == 0 || n <= period`).
 fn gain_loss_final_state(close: &[f64], period: usize) -> Option<Vec<f64>> {
     let n = close.len();
@@ -296,12 +327,12 @@ fn gain_loss_final_state(close: &[f64], period: usize) -> Option<Vec<f64>> {
     let mut w = GainLoss::seed(close, period);
     let avg = smoothing::Wilder::new(period);
     for i in (period + 1)..n {
-        w.step(avg, close[i] - close[i - 1]);
+        w.step::<false>(avg, close[i], close[i - 1]);
     }
     Some(w.state())
 }
 
-/// Resume RSI / CMO (`value`) from `state = [avg_gain, avg_loss]` over rows `[from, n)`.
+/// Resume RSI / CMO (`value`) from `state = [avg_gain, avg_loss, scale]` over rows `[from, n)`.
 /// `None` at `from == 0`. Reads only `close[from-1..]`.
 fn gain_loss_resume(
     close: &[f64],
@@ -318,7 +349,7 @@ fn gain_loss_resume(
     let avg = smoothing::Wilder::new(period);
     out.reserve(close.len().saturating_sub(from));
     out.extend((from..close.len()).map(|i| {
-        w.step(avg, close[i] - close[i - 1]);
+        w.step::<false>(avg, close[i], close[i - 1]);
         value(w)
     }));
     Some(w.state())
@@ -326,7 +357,7 @@ fn gain_loss_resume(
 
 /// The single-row twin of [`gain_loss_resume`]: `value` at `row` continued from `state`
 /// (as of `row - 1`), the state as of `row` written into `next` — no allocation. `None`
-/// at `row == 0`, a `state` / `next` that is not two values, or `row` out of range.
+/// at `row == 0`, a `state` / `next` that is not three words, or `row` out of range.
 fn gain_loss_resume_one(
     close: &[f64],
     period: usize,
@@ -335,22 +366,22 @@ fn gain_loss_resume_one(
     next: &mut [f64],
     value: impl Fn(GainLoss) -> f64,
 ) -> Option<f64> {
-    if row == 0 || next.len() != 2 || row >= close.len() {
+    if row == 0 || next.len() != RSI_STATE || row >= close.len() {
         return None;
     }
     let mut w = GainLoss::from_state(state)?;
-    w.step(smoothing::Wilder::new(period), close[row] - close[row - 1]);
-    next.copy_from_slice(&[w.gain, w.loss]);
+    w.step::<false>(smoothing::Wilder::new(period), close[row], close[row - 1]);
+    w.0.write_state(&[], next);
     Some(value(w))
 }
 
-/// Final RSI state `[avg_gain, avg_loss]` after a full [`rsi`] compute, or `None` if it
+/// Final RSI state `[avg_gain, avg_loss, scale]` after a full [`rsi`] compute, or `None` if it
 /// never seeds (`period == 0 || n <= period`).
 pub fn rsi_final_state(close: &[f64], period: usize) -> Option<Vec<f64>> {
     gain_loss_final_state(close, period)
 }
 
-/// Resume [`rsi`] from `state = [avg_gain, avg_loss]` over rows `[from, n)`. `None` at
+/// Resume [`rsi`] from `state = [avg_gain, avg_loss, scale]` over rows `[from, n)`. `None` at
 /// `from == 0`. Reads only `close[from-1..]`; bit-identical to [`rsi`].
 /// Appends rows `[from, n)` to `out` and returns the carried state.
 pub fn rsi_resume(
@@ -360,16 +391,16 @@ pub fn rsi_resume(
     state: &[f64],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    gain_loss_resume(close, period, from, state, GainLoss::rsi, out)
+    gain_loss_resume(close, period, from, state, GainLoss::rsi::<false>, out)
 }
 
-/// Final CMO state `[avg_gain, avg_loss]` after a full [`cmo`] compute, or `None` if it
+/// Final CMO state `[avg_gain, avg_loss, scale]` after a full [`cmo`] compute, or `None` if it
 /// never seeds.
 pub fn cmo_final_state(close: &[f64], period: usize) -> Option<Vec<f64>> {
     gain_loss_final_state(close, period)
 }
 
-/// Resume [`cmo`] from `state = [avg_gain, avg_loss]` over rows `[from, n)`. `None` at
+/// Resume [`cmo`] from `state = [avg_gain, avg_loss, scale]` over rows `[from, n)`. `None` at
 /// `from == 0`. Reads only `close[from-1..]`; bit-identical to [`cmo`].
 /// Appends rows `[from, n)` to `out` and returns the carried state.
 pub fn cmo_resume(
@@ -379,13 +410,13 @@ pub fn cmo_resume(
     state: &[f64],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    gain_loss_resume(close, period, from, state, GainLoss::cmo, out)
+    gain_loss_resume(close, period, from, state, GainLoss::cmo::<false>, out)
 }
 
 /// Scalar single-row twin of [`rsi_resume`]: the RSI at `row` continued from
-/// `state = [avg_gain, avg_loss]` (as of `row - 1`), with the advanced state as of `row`
+/// `state = [avg_gain, avg_loss, scale]` (as of `row - 1`), with the advanced state as of `row`
 /// written into `next` — no allocation. `None` at `row == 0`, a `state` / `next` that is
-/// not two values, or `row` out of range.
+/// not three words, or `row` out of range.
 pub fn rsi_resume_one(
     close: &[f64],
     period: usize,
@@ -393,13 +424,13 @@ pub fn rsi_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    gain_loss_resume_one(close, period, row, state, next, GainLoss::rsi)
+    gain_loss_resume_one(close, period, row, state, next, GainLoss::rsi::<false>)
 }
 
 /// Scalar single-row twin of [`cmo_resume`]: the CMO at `row` continued from
-/// `state = [avg_gain, avg_loss]` (as of `row - 1`), with the advanced state as of `row`
+/// `state = [avg_gain, avg_loss, scale]` (as of `row - 1`), with the advanced state as of `row`
 /// written into `next` — no allocation. `None` at `row == 0`, a `state` / `next` that is
-/// not two values, or `row` out of range.
+/// not three words, or `row` out of range.
 pub fn cmo_resume_one(
     close: &[f64],
     period: usize,
@@ -407,7 +438,7 @@ pub fn cmo_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    gain_loss_resume_one(close, period, row, state, next, GainLoss::cmo)
+    gain_loss_resume_one(close, period, row, state, next, GainLoss::cmo::<false>)
 }
 
 /// Donchian middle channel (`(hhv + llv) / 2`).

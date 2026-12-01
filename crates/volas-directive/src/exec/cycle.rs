@@ -115,10 +115,11 @@ pub(super) fn dispatch(
             let volume = ops.f64(1, "volume")?;
             f64col(ind::efi(&close, &volume, arg_usize(args, 0)))
         }
-        ("tsi", _) => f64col(ind::tsi(
+        ("tsi", _) => f64col(ind::tsi_with(
             &close(0)?,
             arg_usize(args, 0),
             arg_usize(args, 1),
+            ops.all_bounded(),
         )),
         ("crsi", _) => f64col(ind::crsi(
             &close(0)?,

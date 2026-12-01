@@ -1,9 +1,11 @@
 //! Stochastic momentum's two double-EMA cascades and optional signal EMA.
+use crate::range;
 use crate::raw::indicators::MaStage;
 
 fn initial(d: usize, signal: Option<usize>) -> Vec<f64> {
     let mut state = Vec::new();
     for p in std::iter::repeat_n(d, 4).chain(signal) { state.extend(MaStage::ema(p).initial(0)); }
+    state.push(0.0); // both price cascades share a scale; the signal is unitless
     state
 }
 
@@ -17,16 +19,74 @@ pub fn stoch_momentum_final_state(high: &[f64], low: &[f64], close: &[f64], k: u
 
 #[allow(clippy::too_many_arguments)]
 fn step(high: &[f64], low: &[f64], close: &[f64], k: usize, d: usize, signal: Option<usize>, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    let ema = MaStage::ema(d);
-    let len = ema.state_len();
-    let expected = 4 * len + signal.map_or(0, |p| MaStage::ema(p).state_len());
-    if state.len() != expected || next.len() != expected { return None; }
-    let (rdiff, diff) = if row + 1 < k { (f64::NAN, f64::NAN) } else {
+    if k == 0 || d == 0 || signal == Some(0) {
+        return None;
+    }
+    let prices = if row + 1 < k {
+        [f64::NAN; 3]
+    } else {
         let hh = high[row + 1 - k..=row].iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let ll = low[row + 1 - k..=row].iter().copied().fold(f64::INFINITY, f64::min);
-        (close[row] - crate::range::midpoint(hh, ll), hh - ll)
+        [close[row], hh, ll]
     };
-    let mut values = [rdiff, diff];
+    step_prices(prices, d, signal, row, state, next)
+}
+
+#[inline(always)]
+fn differences([close, high, low]: [f64; 3]) -> [f64; 2] {
+    [close - range::midpoint(high, low), high - low]
+}
+
+fn step_prices(prices: [f64; 3], d: usize, signal: Option<usize>, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
+    let ema = MaStage::ema(d);
+    let len = ema.state_len();
+    let end = 4 * len + signal.map_or(0, |p| MaStage::ema(p).state_len());
+    if state.len() != end + 1 || next.len() != end + 1 { return None; }
+    let values = differences(prices);
+    if state[end] != 0.0 || values.iter().any(|x| x.is_infinite()) && prices.iter().all(|x| x.is_finite()) {
+        return step_lowered(prices, ema, signal, row, state, next);
+    }
+    next[end] = 0.0;
+    step_cascades(values, ema, signal, row, &state[..end], &mut next[..end])
+}
+
+#[cold]
+#[inline(never)]
+fn step_lowered(prices: [f64; 3], ema: MaStage, signal: Option<usize>, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
+    let len = ema.state_len();
+    let end = state.len() - 1;
+    let mut lowered;
+    let state = if state[end] == 0.0 {
+        lowered = state[..end].to_vec();
+        change_units(&mut lowered[..4 * len], len, range::lower);
+        &lowered
+    } else {
+        &state[..end]
+    };
+    let output = step_cascades(differences(prices.map(range::lower)), ema, signal, row, state, &mut next[..end])?;
+    let price_words = &mut next[..4 * len];
+    let back = price_words.chunks_exact(len).all(|stage| {
+        stage[1..].iter().all(|x| range::raise(*x).abs() < f64::MAX / 4.0)
+    });
+    if back {
+        change_units(price_words, len, range::raise);
+    }
+    next[end] = if back { 0.0 } else { 1.0 };
+    Some(output)
+}
+
+/// Each of the four price EMA stages starts with its complete input count.
+/// The remaining words are its current value and its seed input tail.
+fn change_units(stages: &mut [f64], len: usize, map: fn(f64) -> f64) {
+    for stage in stages.chunks_exact_mut(len) {
+        for value in &mut stage[1..] {
+            *value = map(*value);
+        }
+    }
+}
+
+fn step_cascades(mut values: [f64; 2], ema: MaStage, signal: Option<usize>, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
+    let len = ema.state_len();
     for (i, value) in values.iter_mut().enumerate() {
         for j in 0..2 {
             let start = (2 * i + j) * len;
@@ -53,6 +113,12 @@ pub fn stoch_momentum_resume(high: &[f64], low: &[f64], close: &[f64], k: usize,
 /// Batch SMI composition; each smoothing kernel publishes its own terminal state.
 #[allow(clippy::too_many_arguments)]
 pub fn stoch_momentum_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f64], k: usize, d: usize, signal: Option<usize>, states: &mut S) -> Vec<f64> {
+    stoch_momentum_pass_with(high, low, close, k, d, signal, false, states)
+}
+
+/// Batch SMI with a bound on all prices when the caller has already proved one.
+#[allow(clippy::too_many_arguments)]
+pub fn stoch_momentum_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f64], k: usize, d: usize, signal: Option<usize>, bounded: bool, states: &mut S) -> Vec<f64> {
     let n = close.len();
     if k == 0 || d == 0 || signal == Some(0) {
         return vec![f64::NAN; n]; // a zero window or smoothing has no value
@@ -61,6 +127,12 @@ pub fn stoch_momentum_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64],
     let ll = crate::raw::indicators::llv(low, k);
     let rdiff: Vec<_> = (0..n).map(|i| close[i] - crate::range::midpoint(hh[i], ll[i])).collect();
     let diff: Vec<_> = (0..n).map(|i| hh[i] - ll[i]).collect();
+    if !bounded && (rdiff.iter().any(|x| x.is_infinite()) || diff.iter().any(|x| x.is_infinite())) {
+        if d > n || signal.is_some_and(|p| p > n) {
+            return vec![f64::NAN; n];
+        }
+        return wide_series(&hh, &ll, close, d, signal, states);
+    }
     let ema = MaStage::ema(d);
     let (mut a, mut b, mut c, mut e) = (states.child(), states.child(), states.child(), states.child());
     let a_values = ema.pass(&rdiff, 0, &mut a).expect("EMA stage");
@@ -71,7 +143,21 @@ pub fn stoch_momentum_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64],
     if let Some(p) = signal {
         let mut s = states.child();
         values = MaStage::ema(p).pass(&values, 0, &mut s).expect("EMA stage");
-        states.compose(n, &[&a, &b, &c, &e, &s], |_, _| {});
-    } else { states.compose(n, &[&a, &b, &c, &e], |_, _| {}); }
+        states.compose(n, &[&a, &b, &c, &e, &s], |_, out| out.push(0.0));
+    } else { states.compose(n, &[&a, &b, &c, &e], |_, out| out.push(0.0)); }
     values
+}
+
+#[cold]
+#[inline(never)]
+fn wide_series(hh: &[f64], ll: &[f64], close: &[f64], d: usize, signal: Option<usize>, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+    let mut state = initial(d, signal);
+    let mut next = state.clone();
+    (0..close.len()).map(|row| {
+        let prices = [close[row], hh[row], ll[row]];
+        let result = step_prices(prices, d, signal, row, &state, &mut next).expect("SMI stage");
+        states.record(row, close.len(), |out| out.extend_from_slice(&next));
+        std::mem::swap(&mut state, &mut next);
+        result
+    }).collect()
 }
