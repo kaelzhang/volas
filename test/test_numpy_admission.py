@@ -1,0 +1,365 @@
+"""Admission of NumPy arrays into Rust: one rule for every array a constructor, an
+assignment or a pickle restore reads, and for every destination ``fill_into`` writes.
+
+An array is read by its own layout — whatever its start, stride or byte order, and
+whatever Python methods a subclass overrides (none of them is called) — and a bool
+array by the value of each byte. A destination is refused unless Rust can write every
+cell through exactly one index. Nothing reaches Rust as a misaligned reference, an
+aliased mutable view or a ``bool`` byte other than 0 / 1.
+"""
+
+from __future__ import annotations
+
+import pickle
+import re
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+import volas_rs
+from volas import DataFrame
+
+CALLS: list[str] = []
+
+
+class Overriding(np.ndarray):
+    """An ndarray subclass whose Python-level methods hand back the array itself and
+    record that they were called: admission must not depend on any of them."""
+
+    def copy(self, *_args, **_kwargs):
+        CALLS.append('copy')
+        return self
+
+    def astype(self, *_args, **_kwargs):
+        CALLS.append('astype')
+        return self
+
+    def view(self, *_args, **_kwargs):
+        CALLS.append('view')
+        return self
+
+    def __array__(self, *_args, **_kwargs):
+        CALLS.append('__array__')
+        return self
+
+
+@pytest.fixture(autouse=True)
+def _no_calls():
+    CALLS.clear()
+    yield
+    CALLS.clear()
+
+
+def laid_out(values, dtype, offset=0, stride=None) -> np.ndarray:
+    """`values` as `dtype` in a buffer of its own, starting `offset` bytes in, one
+    element every `stride` bytes (default: the item size)."""
+    dtype = np.dtype(dtype)
+    stride = dtype.itemsize if stride is None else stride
+    buffer = bytearray(offset + stride * len(values) + dtype.itemsize + 8)
+    array = np.ndarray((len(values),), dtype=dtype, buffer=buffer, offset=offset, strides=(stride,))
+    array[:] = np.asarray(values).astype(dtype)
+    return array
+
+
+LAYOUTS = [(0, 9), (1, 9), (1, 8), (3, 16), (0, 16)]
+NUMERIC = ['float64', 'float32', 'int64', 'int32', 'uint64']
+
+
+def element(dtype, stride_over):
+    return np.dtype(dtype).itemsize + stride_over
+
+
+# --- the constructor ---------------------------------------------------------------
+
+@pytest.mark.parametrize('dtype', NUMERIC)
+@pytest.mark.parametrize('offset, over', [(0, 1), (1, 1), (1, 0), (3, 8), (0, 8)])
+def test_a_subclass_cannot_defeat_the_constructor_layout_rule(dtype, offset, over):
+    plain = laid_out([1, 2, 3], dtype, offset, element(dtype, over))
+    built = DataFrame({'x': plain.view(Overriding)})
+    assert built['x'].to_list() == [1, 2, 3]
+    assert CALLS == []   # the admission reads the array itself, never its overrides
+    expected = 'int64' if dtype == 'uint64' else dtype
+    assert built.dtypes['x'] == expected
+
+
+def test_a_subclass_cannot_defeat_the_constructor_layout_rule_for_datetimes():
+    stamps = np.array(['2026-01-01', '2026-01-02', '2026-01-03'], dtype='datetime64[ns]')
+    for offset, stride in LAYOUTS:
+        array = laid_out(stamps, 'datetime64[ns]', offset, stride).view(Overriding)
+        assert DataFrame({'x': array})['x'].to_list() == DataFrame({'x': stamps})['x'].to_list()
+
+
+@pytest.mark.parametrize('offset, stride', [(0, 1), (1, 1), (0, 2), (1, 3)])
+def test_a_bool_array_is_read_by_byte_value_without_its_overrides(offset, stride):
+    raw = laid_out([0, 2, 255, 1], 'uint8', offset, stride)
+    bits = raw.view(bool).view(Overriding) if stride == 1 else np.ndarray(
+        (4,), dtype=bool, buffer=raw.base, offset=offset, strides=(stride,)).view(Overriding)
+    s = DataFrame({'b': bits})['b']
+    assert CALLS == []
+    assert s.to_list() == [False, True, True, True]
+    assert s.sum() == 3 and (~s).to_list() == [True, False, False, False]
+
+
+@pytest.mark.parametrize('dtype', ['uint8', 'uint16', 'uint32'])
+def test_a_small_unsigned_subclass_widens_without_its_overrides(dtype):
+    # `astype` returning the array itself must not send the constructor round forever
+    code = (
+        'import numpy as np, volas\n'
+        'class O(np.ndarray):\n'
+        '    def astype(self, *a, **k): return self\n'
+        '    def copy(self, *a, **k): return self\n'
+        f'a = np.array([1, 2, 3], dtype="{dtype}").view(O)\n'
+        'print(volas.DataFrame({"x": a})["x"].to_list(), volas.DataFrame({"x": a}).dtypes["x"])\n'
+    )
+    done = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, (done.returncode, done.stderr[-400:])
+    assert done.stdout.strip() == '[1, 2, 3] int64'
+
+
+@pytest.mark.parametrize('dtype', ['uint8', 'uint16', 'uint32'])
+def test_a_two_dimensional_small_unsigned_array_is_not_column_values(dtype):
+    with pytest.raises(TypeError, match='1-D'):
+        DataFrame({'x': np.zeros((2, 2), dtype=dtype).view(Overriding)})
+    assert CALLS == []
+
+
+def test_array_likes_other_than_ndarrays_convert_through_their_own_methods():
+    pd = pytest.importorskip('pandas')
+    assert DataFrame({'u': pd.Series([1, 2], dtype='uint8')}).dtypes['u'] == 'int64'
+    assert DataFrame({'u': pd.Series([1, 2], dtype='uint8')})['u'].to_list() == [1, 2]
+    assert DataFrame({'o': pd.Series(['a', 'b'], dtype=object)})['o'].to_list() == ['a', 'b']
+
+
+# --- byte order ----------------------------------------------------------------------
+
+SWAPPED = {'>f8': 'float64', '>f4': 'float32', '>i8': 'int64', '>i4': 'int32',
+           '>u8': 'int64', '>u4': 'int64', '>u2': 'int64'}
+if sys.byteorder == 'big':   # pragma: no cover - the non-native order is little-endian there
+    SWAPPED = {'<' + k[1:]: v for k, v in SWAPPED.items()}
+
+
+@pytest.mark.parametrize('source, dtype', list(SWAPPED.items()))
+@pytest.mark.parametrize('offset, over', [(0, 0), (1, 1), (0, 8)])
+def test_a_non_native_byte_order_keeps_its_dtype(source, dtype, offset, over):
+    array = laid_out([1, 2, 3], source, offset, element(source, over))
+    for values in (array, array.view(Overriding)):
+        built = DataFrame({'x': values})
+        assert built.dtypes['x'] == dtype
+        assert built['x'].to_list() == [1, 2, 3]
+    assert CALLS == []
+
+
+def test_a_non_native_uint64_past_int64_raises_overflow():
+    with pytest.raises(OverflowError, match='int64'):
+        DataFrame({'x': np.array([2**63], dtype='>u8' if sys.byteorder == 'little' else '<u8')})
+
+
+# --- fill_into destinations ---------------------------------------------------------
+
+@pytest.mark.parametrize('dtype', ['float32', 'float64'])
+@pytest.mark.parametrize('strides', [(0, 1), (1, 1), (1, 0), (0, 0), (2, 3)])
+def test_fill_into_refuses_a_destination_with_aliased_cells(dtype, strides):
+    df = DataFrame({'a': [1.0, 2.0, 3.0], 'b': [4.0, 5.0, 6.0]})
+    size = np.dtype(dtype).itemsize
+    buffer = np.zeros(16, dtype=dtype)
+    out = np.lib.stride_tricks.as_strided(buffer, shape=(3, 2), strides=tuple(s * size for s in strides),
+                                          writeable=True)
+    with pytest.raises(ValueError, match='two indices'):
+        df.fill_into(out)
+    assert buffer.tolist() == [0.0] * 16
+
+
+def test_fill_into_writes_every_destination_without_aliased_cells():
+    df = DataFrame({'a': [1.0, 2.0, 3.0], 'b': [4.0, 5.0, 6.0]})
+    expected = [[1.0, 4.0], [2.0, 5.0], [3.0, 6.0]]
+    reversed_rows = np.zeros((3, 2))[::-1]
+    df.fill_into(reversed_rows)
+    assert reversed_rows.tolist() == expected
+    reversed_columns = np.zeros((3, 2), dtype='float32')[:, ::-1]
+    df.fill_into(reversed_columns)
+    assert reversed_columns.tolist() == expected
+    interleaved = np.zeros(8)
+    view = np.lib.stride_tricks.as_strided(interleaved, shape=(3, 2), strides=(16, 8), writeable=True)
+    df.fill_into(view[:, :1], columns=['a'])
+    assert interleaved.tolist() == [1.0, 0.0, 2.0, 0.0, 3.0, 0.0, 0.0, 0.0]
+    # an axis of one cell may have any stride: no two indices reach one element
+    one_row = np.lib.stride_tricks.as_strided(np.zeros(2), shape=(1, 2), strides=(0, 8), writeable=True)
+    DataFrame({'a': [1.0], 'b': [2.0]}).fill_into(one_row)
+    assert one_row.tolist() == [[1.0, 2.0]]
+    one_column = np.lib.stride_tricks.as_strided(np.zeros(3), shape=(3, 1), strides=(8, 0), writeable=True)
+    df.fill_into(one_column, columns=['b'])
+    assert one_column.tolist() == [[4.0], [5.0], [6.0]]
+    empty = np.lib.stride_tricks.as_strided(np.zeros(1), shape=(0, 2), strides=(0, 0), writeable=True)
+    DataFrame({'a': [], 'b': []}).fill_into(empty)
+
+
+# --- the pickle restore ---------------------------------------------------------------
+
+def state_of(value):
+    reader, (state,) = value.__reduce__()
+    assert reader is volas_rs._unpickle
+    return state
+
+
+def restored_column(dtype, values, valid=None):
+    state = state_of(DataFrame({'x': [1.0, 2.0, 3.0]})['x'])
+    state['column'] = (dtype, values, valid)
+    return volas_rs._unpickle(state)
+
+
+@pytest.mark.parametrize('dtype', ['float64', 'float32', 'int64', 'int32'])
+@pytest.mark.parametrize('offset, over', [(0, 1), (1, 1), (1, 0), (3, 8)])
+def test_the_restore_reads_column_values_by_their_layout(dtype, offset, over):
+    for values in (laid_out([1, 2, 3], dtype, offset, element(dtype, over)),):
+        for array in (values, values.view(Overriding)):
+            s = restored_column(dtype, array)
+            assert s.to_list() == [1, 2, 3] and s.dtype == dtype
+    assert CALLS == []
+
+
+def test_the_restore_reads_datetime_values_and_index_labels_by_their_layout():
+    ns = np.array([1_700_000_000_000_000_000, 1_700_000_060_000_000_000, 1_700_000_120_000_000_000])
+    source = DataFrame({'x': [1.0, 2.0, 3.0], 't': ns.astype('datetime64[ns]')}, index=ns.astype('datetime64[ns]'))
+    for offset, stride in LAYOUTS:
+        state = state_of(source)
+        labels = laid_out(ns, 'int64', offset, stride).view(Overriding)
+        state['index'] = {**state['index'], 'labels': labels}
+        state['columns'][1] = ('datetime64[ns]', laid_out(ns, 'int64', offset, stride), None)
+        assert volas_rs._unpickle(state).equals(source)
+        series_state = state_of(DataFrame({'x': [1.0, 2.0, 3.0]}, index=[5, 6, 7])['x'])
+        series_state['index'] = {**series_state['index'], 'labels': laid_out([5, 6, 7], 'int64', offset, stride)}
+        assert list(volas_rs._unpickle(series_state).index) == [5, 6, 7]
+    assert CALLS == []
+
+
+@pytest.mark.parametrize('offset, stride', [(0, 1), (1, 3)])
+def test_the_restore_reads_bool_values_and_validity_by_byte_value(offset, stride):
+    def bools(raw):
+        backing = laid_out(raw, 'uint8', offset, stride)
+        return np.ndarray((len(raw),), dtype=bool, buffer=backing.base, offset=offset, strides=(stride,))
+
+    s = restored_column('bool', bools([0, 2, 255]), bools([2, 255, 1]))
+    assert s.to_list() == [False, True, True]
+    assert s.astype('int64').to_list() == [0, 1, 1]
+    assert s.sum() == 2 and (~s).to_list() == [True, False, False]
+    masked = restored_column('int64', laid_out([10, 20, 30], 'int64', 1, 9), bools([3, 0, 128]))
+    assert masked.isna().to_list() == [False, True, False]
+    assert masked.to_list()[0] == 10 and masked.to_list()[2] == 30
+
+
+def test_the_restore_refuses_a_validity_of_another_length_or_dtype():
+    with pytest.raises(ValueError, match='validity of 1 cells for 3 values'):
+        restored_column('int64', np.array([10, 20, 30]), np.array([True]))
+    with pytest.raises(ValueError, match='validity of 4 cells for 3 values'):
+        restored_column('str', ['a', 'b', 'c'], np.ones(4, dtype=bool))
+    for dtype, values in (('float64', np.array([1.0, 2.0, 3.0])), ('float32', np.ones(3, 'float32')),
+                          ('datetime64[ns]', np.arange(3))):
+        with pytest.raises(ValueError, match=re.escape(f'a {dtype} column carries no validity')):
+            restored_column(dtype, values, np.ones(3, dtype=bool))
+    with pytest.raises(ValueError, match='validity is not a 1-D bool array'):
+        restored_column('int64', np.array([10, 20, 30]), np.ones(3, dtype='uint8'))
+    with pytest.raises(ValueError, match='int64 values are not a 1-D int64 array'):
+        restored_column('int64', np.array([1.0, 2.0, 3.0]))
+    with pytest.raises(ValueError, match='bool values are not a 1-D bool array'):
+        restored_column('bool', np.array([0, 1, 1], dtype='uint8'))
+    state = state_of(DataFrame({'x': [1.0]}, index=[4])['x'])
+    state['index'] = {**state['index'], 'labels': np.array([4.0])}
+    with pytest.raises(ValueError, match='the index labels are not a 1-D int64 array'):
+        volas_rs._unpickle(state)
+
+
+def bars(n, start=0):
+    close = 100 + np.sin(np.arange(start, start + n) / 3.0) * 5
+    return DataFrame({'open': close + 0.1, 'high': close + 1, 'low': close - 1, 'close': close,
+                      'volume': np.arange(start, start + n) + 5.0})
+
+
+def words_of(state):
+    """Every continuation word array of a frame state, by where it sits."""
+    found = {}
+    for column in state['computed']:
+        name = column['name']
+        if column['state'] is not None:
+            found[name, 'state'] = column['state'][1]
+        if column['state_before_last'] is not None:
+            found[name, 'state_before_last'] = column['state_before_last']
+        if column['checkpoint'] is not None and column['checkpoint']['state'] is not None:
+            found[name, 'checkpoint'] = column['checkpoint']['state']
+    return found
+
+
+def relaid(state, offset, stride):
+    """`state` with every continuation word array moved to the layout."""
+    for column in state['computed']:
+        if column['state'] is not None:
+            at, words = column['state']
+            column['state'] = (at, laid_out(words, 'float64', offset, stride).view(Overriding))
+        if column['state_before_last'] is not None:
+            column['state_before_last'] = laid_out(column['state_before_last'], 'float64', offset, stride)
+        point = column['checkpoint']
+        if point is not None and point['state'] is not None:
+            point['state'] = laid_out(point['state'], 'float64', offset, stride).view(Overriding)
+    return state
+
+
+def continued():
+    df = bars(400)
+    df['ema:12']
+    df['macd']
+    return df
+
+
+def windowed():
+    df = DataFrame(bars(400), window=10, max_lookback=['ema:12', 'macd'])
+    df.append(bars(300, 400))
+    return df
+
+
+@pytest.mark.parametrize('offset, stride', [(1, 9), (0, 9), (1, 8), (3, 16)])
+def test_the_restore_reads_continuation_state_and_checkpoints_by_their_layout(offset, stride):
+    kinds = set()
+    for make in (continued, windowed):
+        source = make()
+        expected = words_of(state_of(source))
+        kinds |= {kind for _, kind in expected}
+        loaded = volas_rs._unpickle(relaid(state_of(source), offset, stride))
+        read_back = words_of(state_of(loaded))
+        assert read_back.keys() == expected.keys()
+        for key, words in expected.items():
+            assert read_back[key].tobytes() == np.asarray(words).tobytes(), key
+    assert kinds == {'state', 'state_before_last', 'checkpoint'}
+    assert CALLS == []
+
+
+def test_protocol_five_buffers_delivered_at_an_odd_offset_are_read_by_their_layout():
+    source = DataFrame({'x': [1.5, 2.5, 3.5], 'n': [1, None, 3], 'b': [True, False, True],
+                        'f': np.array([1, 2, 3], dtype='float32')},
+                       index=np.array([10, 20, 30]))
+    buffers = []
+    payload = pickle.dumps(source, protocol=5, buffer_callback=buffers.append)
+    assert buffers
+    shifted = [memoryview(bytearray(b'\0' + bytes(b.raw())))[1:] for b in buffers]
+    assert all(np.frombuffer(m, dtype='uint8').ctypes.data % 2 == 1 for m in shifted)
+    loaded = pickle.loads(payload, buffers=shifted)
+    assert loaded.equals(source)
+    assert loaded['b'].sum() == 2
+
+
+def test_protocol_five_bool_buffers_holding_other_bytes_read_by_value():
+    source = DataFrame({'b': [True, False, True], 'n': [1, None, 3]})
+    buffers = []
+    payload = pickle.dumps(source, protocol=5, buffer_callback=buffers.append)
+    shifted = []
+    for buffer in buffers:
+        raw = bytearray(b'\0' + bytes(buffer.raw()))
+        if raw[1:] == b'\x01\x00\x01':   # the bool values and the validity
+            raw[1:] = bytes(2 * b for b in raw[1:])   # bytes 1 -> 2: still True
+        shifted.append(memoryview(raw)[1:])
+    loaded = pickle.loads(payload, buffers=shifted)
+    s = loaded['b']
+    assert s.to_list() == [True, False, True]
+    assert s.sum() == 2 and (~s).to_list() == [False, True, False]
+    assert (s == True).to_list() == [True, False, True]  # noqa: E712 - the comparison under test
+    assert loaded['n'].isna().to_list() == [False, True, False]

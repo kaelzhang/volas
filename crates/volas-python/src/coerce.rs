@@ -1,8 +1,7 @@
 //! Coerce Python objects into volas columns / dtypes for construction.
 
 
-use numpy::{Element, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadwriteArray2, PyUntypedArray, PyUntypedArrayMethods};
-use std::borrow::Cow;
+use numpy::{Element, PyArray1, PyArray2, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray1, PyReadwriteArray2, PyUntypedArray, PyUntypedArrayMethods};
 
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -14,74 +13,226 @@ use volas_core::{
 #[allow(unused_imports)]
 use crate::*;
 
-/// Borrow a contiguous input, or copy a strided input in logical element order.
-pub(crate) fn numpy_values<'a, T: Element + Copy>(a: &'a PyReadonlyArray1<'_, T>) -> Cow<'a, [T]> {
-    match a.as_slice() {
-        Ok(values) => Cow::Borrowed(values),
-        Err(_) => Cow::Owned(a.as_array().iter().copied().collect()),
+/// A NumPy element type every bit pattern of which is a value of the type — what Rust
+/// may read out of a foreign buffer as it is. `bool` is not one (a byte other than 0 /
+/// 1 is no Rust `bool`): bool arrays are read by byte value ([`numpy_bools`]).
+pub(crate) trait Plain: Element + Copy {
+    /// The NumPy kind character of the type (`f`, `i`, `u`).
+    const KIND: u8;
+    /// The value whose bytes are this one's in reverse order.
+    fn swapped(self) -> Self;
+}
+
+macro_rules! plain {
+    ($($t:ty => $kind:literal),* $(,)?) => {$(
+        impl Plain for $t {
+            const KIND: u8 = $kind;
+            #[inline]
+            fn swapped(self) -> Self {
+                <$t>::from_bits(self.to_bits().swap_bytes())
+            }
+        }
+    )*};
+}
+
+/// The integers read their bits as themselves.
+trait Bits: Sized {
+    fn to_bits(self) -> Self;
+    fn from_bits(bits: Self) -> Self;
+}
+
+macro_rules! bits {
+    ($($t:ty),*) => {$(
+        impl Bits for $t {
+            #[inline]
+            fn to_bits(self) -> Self { self }
+            #[inline]
+            fn from_bits(bits: Self) -> Self { bits }
+        }
+    )*};
+}
+
+bits!(i64, i32, u64, u32, u16, u8);
+plain!(f64 => b'f', f32 => b'f', i64 => b'i', i32 => b'i', u64 => b'u', u32 => b'u', u16 => b'u', u8 => b'u');
+
+/// A 1-D NumPy array admitted into Rust as `T` values: the only way NumPy data reaches
+/// a Rust slice in this crate ([`numpy_input`]). Its values are a contiguous, aligned
+/// `[T]` — the array's own buffer when it already is one, read in place; otherwise a
+/// copy Rust made itself, element by element at the array's byte strides and in its
+/// byte order. No Python method of the array (a subclass may override `copy`, `astype`,
+/// `view`, `__array__` …) takes part.
+pub(crate) struct NumpyInput<'py, T: Plain>(Admitted<'py, T>);
+
+enum Admitted<'py, T: Plain> {
+    /// A contiguous, aligned array of native `T`, borrowed for reading.
+    Borrowed(PyReadonlyArray1<'py, T>),
+    /// Any other layout or byte order, read into Rust's own buffer.
+    Owned(Vec<T>),
+}
+
+impl<T: Plain> NumpyInput<'_, T> {
+    /// The values, in the array's logical order.
+    pub(crate) fn values(&self) -> &[T] {
+        match &self.0 {
+            Admitted::Borrowed(array) if array.len() == 0 => &[], // no element: no pointer to vouch for
+            // SAFETY: admission saw a contiguous array of `len` aligned native `T` at
+            // `data` (`regular`), borrowed for reading for as long as `self` lives.
+            Admitted::Borrowed(array) => unsafe { std::slice::from_raw_parts(array.data(), array.len()) },
+            Admitted::Owned(values) => values,
+        }
+    }
+
+    /// The values as an owned vector (Rust's own copy moves out; a borrow is copied).
+    pub(crate) fn into_vec(self) -> Vec<T> {
+        match self.0 {
+            Admitted::Owned(values) => values,
+            Admitted::Borrowed(_) => self.values().to_vec(),
+        }
     }
 }
 
-/// Whether Rust may see the array at `data` as `T` values: its first element is aligned
-/// and every stride is a whole number of elements. NumPy guarantees neither (a field of a
-/// packed record, a buffer read at an odd offset), and a Rust reference to anything else
-/// is undefined behaviour. The one rule every NumPy buffer crossing into Rust passes.
-fn element_layout<T>(data: *const T, strides: &[isize]) -> bool {
-    let size = std::mem::size_of::<T>() as isize;
-    (data as usize).is_multiple_of(std::mem::align_of::<T>()) && strides.iter().all(|s| s % size == 0)
+/// Whether Rust may see `len` elements at `data`, `stride` bytes apart, as a `[T]`:
+/// an aligned start and one element per item size (any stride when there are fewer
+/// than two elements). NumPy guarantees neither (a field of a packed record, a buffer
+/// read at an odd offset), and a Rust reference to anything else is undefined behaviour.
+fn regular<T>(data: *const T, len: usize, stride: isize) -> bool {
+    (data as usize).is_multiple_of(std::mem::align_of::<T>()) && (len < 2 || stride == std::mem::size_of::<T>() as isize)
 }
 
-/// A 1-D NumPy array of exactly `T` as a readable input (`None` for any other value). An
-/// array Rust cannot see as `T` values ([`element_layout`]) is read through NumPy's own
-/// copy of it, which is aligned and contiguous.
-pub(crate) fn numpy_input<'py, T: Element>(v: &Bound<'py, PyAny>) -> PyResult<Option<PyReadonlyArray1<'py, T>>> {
-    let Ok(array) = v.downcast::<PyArray1<T>>() else { return Ok(None) };
-    if element_layout(array.data(), array.strides()) {
-        return Ok(Some(array.try_readonly()?));
+/// `len` elements of `T` at `data`, `stride` bytes apart, read unaligned into Rust's
+/// own buffer (byte-swapped when `swapped`). Out of line: the regular layout never
+/// comes here.
+///
+/// # Safety
+/// The `len` elements must lie inside one live allocation, readable for the call.
+#[cold]
+#[inline(never)]
+unsafe fn gathered<T: Plain>(data: *const u8, len: usize, stride: isize, swapped: bool) -> Vec<T> {
+    (0..len)
+        .map(|i| {
+            // SAFETY: element `i` lies inside the allocation (the caller's contract);
+            // every bit pattern is a `T` (`Plain`), read without assuming alignment.
+            let value = unsafe { data.offset(i as isize * stride).cast::<T>().read_unaligned() };
+            if swapped { value.swapped() } else { value }
+        })
+        .collect()
+}
+
+/// A 1-D NumPy array of `T` values — native, or in the other byte order — admitted
+/// into Rust ([`NumpyInput`]); `None` for any other value. The array's dtype, shape,
+/// start and strides are read from the array object itself, never through Python.
+pub(crate) fn numpy_input<'py, T: Plain>(v: &Bound<'py, PyAny>) -> PyResult<Option<NumpyInput<'py, T>>> {
+    if let Ok(array) = v.downcast::<PyArray1<T>>() {
+        let reading = array.try_readonly()?;
+        let (len, stride) = (array.len(), array.strides()[0]);
+        if regular(array.data().cast_const(), len, stride) {
+            return Ok(Some(NumpyInput(Admitted::Borrowed(reading))));
+        }
+        // SAFETY: NumPy's own description of a live array, borrowed for reading.
+        let values = unsafe { gathered(array.data().cast::<u8>(), len, stride, false) };
+        return Ok(Some(NumpyInput(Admitted::Owned(values))));
     }
-    let copy = array.call_method0("copy")?;
-    Ok(Some(copy.downcast::<PyArray1<T>>()?.try_readonly()?))
+    let Ok(array) = v.downcast::<PyUntypedArray>() else { return Ok(None) };
+    let dtype = array.dtype();
+    let other_order = if cfg!(target_endian = "little") { b'>' } else { b'<' };
+    let swapped = array.ndim() == 1
+        && dtype.kind() == T::KIND
+        && dtype.itemsize() == std::mem::size_of::<T>()
+        && dtype.byteorder() == other_order;
+    if !swapped {
+        return Ok(None);
+    }
+    // SAFETY: the data pointer of a live NumPy array object; its own description says
+    // `len` items of the size of `T` lie `stride` bytes apart from it, and nothing runs
+    // Python (or writes the array) while they are read.
+    let values = unsafe { gathered((*array.as_array_ptr()).data.cast::<u8>().cast_const(), array.len(), array.strides()[0], true) };
+    Ok(Some(NumpyInput(Admitted::Owned(values))))
 }
 
 /// A 1-D NumPy bool array's values (`None` for any other value), read **by value**: a
 /// byte is true when it is not zero, as NumPy reads it. NumPy does not keep a bool
 /// array's bytes to 0 / 1 (`np.array([2], np.uint8).view(bool)`), and a Rust `bool`
 /// holding any other byte is undefined behaviour — so the buffer is never seen as
-/// `&[bool]`: it is read as the bytes it is, through the layout rule of [`numpy_input`].
+/// `&[bool]`: it is read as the bytes it is, at the array's own byte stride.
 pub(crate) fn numpy_bools(v: &Bound<'_, PyAny>) -> PyResult<Option<Vec<bool>>> {
     let Ok(array) = v.downcast::<PyArray1<bool>>() else { return Ok(None) };
-    if array.is_contiguous() {
-        let _reading = array.try_readonly()?;
-        // SAFETY: a contiguous 1-D bool array is `len` initialized bytes at `data`
-        // (alignment 1), borrowed for reading while `_reading` lives. They are read as
-        // the bytes they are: a byte holds any bit pattern, a Rust `bool` does not.
-        let bytes = unsafe { std::slice::from_raw_parts(array.data().cast::<u8>(), array.len()) };
+    let _reading = array.try_readonly()?;
+    let (data, len, stride) = (array.data().cast::<u8>().cast_const(), array.len(), array.strides()[0]);
+    if len == 0 {
+        return Ok(Some(Vec::new())); // no element: no pointer to vouch for
+    }
+    if len == 1 || stride == 1 {
+        // SAFETY: `len` initialized bytes at `data` (alignment 1), borrowed for reading
+        // while `_reading` lives. A byte holds any bit pattern, a Rust `bool` does not.
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
         return Ok(Some(bytes.iter().map(|&b| b != 0).collect()));
     }
-    // any other layout: NumPy's own view of the bytes, through the input-layout rule
-    let bytes = v.call_method1("view", ("uint8",))?;
-    let bytes = numpy_input::<u8>(&bytes)?.ok_or_else(|| PyTypeError::new_err("a bool array is a 1-D array of bytes"))?;
-    Ok(Some(numpy_values(&bytes).iter().map(|&b| b != 0).collect()))
+    // SAFETY: NumPy's own description of the live array, borrowed for reading.
+    let bytes = unsafe { gathered::<u8>(data, len, stride, false) };
+    Ok(Some(bytes.iter().map(|&b| b != 0).collect()))
+}
+
+/// Whether two indices of a 2-D view reach one element: an axis of more than one cell
+/// does not step past everything the shorter-stepping axis reaches (`(0, 8)`, `(8, 8)`
+/// …). Rust may hold a mutable view only of a layout where they never do. A view of no
+/// cell reaches none. Allocation-free: `fill_into` is a per-bar export.
+fn aliased(shape: &[usize], strides: &[isize]) -> bool {
+    if shape.contains(&0) {
+        return false;
+    }
+    let mut axes = [(shape[0], strides[0].unsigned_abs()), (shape[1], strides[1].unsigned_abs())];
+    if axes[0].1 > axes[1].1 {
+        axes.swap(0, 1);
+    }
+    let mut reach = 0usize;
+    for (n, step) in axes {
+        if n < 2 {
+            continue; // one cell: its stride never moves
+        }
+        if step == 0 || step <= reach {
+            return true;
+        }
+        reach = reach.saturating_add(step.saturating_mul(n - 1));
+    }
+    false
 }
 
 /// A 2-D NumPy array of exactly `T` as a destination Rust writes in place (`None` for any
-/// other value). A read-only array, or one Rust cannot see as `T` values
-/// ([`element_layout`]), is refused: the caller asked for its own buffer to be filled.
+/// other value). A read-only array, one whose start or strides Rust cannot see as `T`
+/// values (unaligned, strides not whole elements), or one two of whose indices reach
+/// one element ([`aliased`]) is refused: the caller asked for its own buffer to be
+/// filled. Any other layout — C or Fortran order, negative or skipping strides — is
+/// written in place.
 pub(crate) fn numpy_output<'py, T: Element>(out: &Bound<'py, PyAny>, what: &str) -> PyResult<Option<PyReadwriteArray2<'py, T>>> {
     let Ok(array) = out.downcast::<PyArray2<T>>() else { return Ok(None) };
-    if !element_layout(array.data(), array.strides()) {
+    let size = std::mem::size_of::<T>() as isize;
+    let whole = array.strides().iter().all(|s| s % size == 0);
+    if !(array.data() as usize).is_multiple_of(std::mem::align_of::<T>()) || !whole {
         return Err(PyValueError::new_err(format!(
             "{what} must be an aligned array whose strides are whole elements; pass a regular array"
         )));
     }
-    array.try_readwrite().map(Some).map_err(|_| PyValueError::new_err(format!("{what} must be writeable")))
+    let writing = array.try_readwrite().map_err(|_| PyValueError::new_err(format!("{what} must be writeable")))?;
+    if aliased(array.shape(), array.strides()) {
+        return Err(PyValueError::new_err(format!(
+            "{what} reaches one element through two indices (a zero or overlapping stride); pass an array that holds every cell once"
+        )));
+    }
+    Ok(Some(writing))
 }
 
 /// The `(unit, count)` of a NumPy datetime64 (`kind == "M"`) / timedelta64
 /// (`kind == "m"`) array or scalar (`np.datetime_data`), or `None` for any other
 /// object — the one place NumPy's time-unit vocabulary is read.
 pub(crate) fn numpy_time_unit(obj: &Bound<'_, PyAny>, kind: &str) -> PyResult<Option<(String, i64)>> {
-    let Ok(dtype) = obj.getattr("dtype") else { return Ok(None) };
+    // an array's own dtype (no subclass property stands in for it); a scalar's attribute
+    let dtype = match obj.downcast::<PyUntypedArray>() {
+        Ok(array) => array.dtype().into_any(),
+        Err(_) => match obj.getattr("dtype") {
+            Ok(dtype) => dtype,
+            Err(_) => return Ok(None),
+        },
+    };
     if dtype.getattr("kind").and_then(|k| k.extract::<String>()).ok().as_deref() != Some(kind) {
         return Ok(None);
     }
@@ -89,15 +240,46 @@ pub(crate) fn numpy_time_unit(obj: &Bound<'_, PyAny>, kind: &str) -> PyResult<Op
     Ok(Some(numpy.call_method1("datetime_data", (dtype,))?.extract()?))
 }
 
-/// A NumPy datetime64 / timedelta64 ARRAY's raw counts as an int64 array in machine
-/// byte order: a same-unit cast to the native dtype (the array itself when it already
-/// is native, a byte-swapped copy otherwise), then its int64 view. A view alone would
-/// reinterpret the bytes of a non-native array (`>M8[ns]` on a little-endian host).
-pub(crate) fn numpy_time_counts<'py>(array: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-    let native = array.getattr("dtype")?.call_method1("newbyteorder", ("=",))?;
-    let kwargs = pyo3::types::PyDict::new(array.py());
-    kwargs.set_item("copy", false)?;
-    array.call_method("astype", (native,), Some(&kwargs))?.call_method1("view", ("int64",))
+/// A NumPy datetime64 / timedelta64 ARRAY's raw counts as a plain int64 array in
+/// machine byte order: a same-unit cast to the native dtype (the array itself when it
+/// already is native, a byte-swapped copy otherwise), then its int64 view. A view alone
+/// would reinterpret the bytes of a non-native array (`>M8[ns]` on a little-endian
+/// host). For a NumPy array, NumPy's own `ndarray` methods do both — never a
+/// subclass's overrides; any other array-like (a pandas `DatetimeIndex`) casts itself.
+fn numpy_time_counts<'py>(array: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let py = array.py();
+    let not_copied = || -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        let kwargs = pyo3::types::PyDict::new(py);
+        kwargs.set_item("copy", false)?;
+        Ok(kwargs)
+    };
+    let Ok(ndarray) = array.downcast::<PyUntypedArray>() else {
+        let native = array.getattr("dtype")?.call_method1("newbyteorder", ("=",))?;
+        return array.call_method("astype", (native,), Some(&not_copied()?))?.call_method1("view", ("int64",));
+    };
+    let int64 = ["int64".into_pyobject(py)?.into_any()];
+    let other_order = if cfg!(target_endian = "little") { b'>' } else { b'<' };
+    if ndarray.dtype().byteorder() != other_order {
+        return ndarray_method(array, "view", &int64, None); // already native: no cast
+    }
+    let native = ndarray.dtype().call_method1("newbyteorder", ("=",))?;
+    let kwargs = not_copied()?;
+    kwargs.set_item("subok", false)?;
+    let counts = ndarray_method(array, "astype", &[native], Some(&kwargs))?;
+    ndarray_method(&counts, "view", &int64, None)
+}
+
+/// A NumPy method called as NumPy's own (`numpy.ndarray.<name>(array, *args)`): what
+/// the array is, never what a subclass's override of `name` makes of it.
+fn ndarray_method<'py>(
+    array: &Bound<'py, PyAny>,
+    name: &str,
+    args: &[Bound<'py, PyAny>],
+    kwargs: Option<&Bound<'py, pyo3::types::PyDict>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let py = array.py();
+    let call: Vec<Bound<'py, PyAny>> = std::iter::once(array.clone()).chain(args.iter().cloned()).collect();
+    py.get_type::<PyUntypedArray>().getattr(name)?.call(pyo3::types::PyTuple::new(py, call)?, kwargs)
 }
 
 /// A NumPy datetime64 / timedelta64 SCALAR of `kind` as `(unit, count, raw)` —
@@ -162,7 +344,9 @@ pub(crate) fn masked_array_column(v: &Bound<'_, PyAny>) -> PyResult<Option<Colum
     if !v.is_instance(&ma.getattr("MaskedArray")?)? {
         return Ok(None);
     }
-    let col = pyany_to_column(&v.getattr("data")?)?;
+    // the data as a plain ndarray (what `.data` is, without a subclass's say in it)
+    let data = ndarray_method(v, "view", &[v.py().get_type::<PyUntypedArray>().into_any()], None)?;
+    let col = pyany_to_column(&data)?;
     let mask = ma.call_method1("getmaskarray", (v,))?.call_method0("tolist")?;
     let missing: Vec<bool> = mask.extract()?;
     Ok(Some(col.with_missing_mask(&missing).map_err(pyerr)?))
@@ -255,7 +439,7 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
         let counts = numpy_time_counts(v)?;
         let a = numpy_input::<i64>(&counts)?
             .ok_or_else(|| PyTypeError::new_err("column values must be a 1-D array"))?;
-        let ns = datetime::datetime64_values_to_ns(&numpy_values(&a), &unit, count).map_err(pyerr)?;
+        let ns = datetime::datetime64_values_to_ns(a.values(), &unit, count).map_err(pyerr)?;
         return Ok(Column::datetime(ns));
     }
     if let Some(col) = exact_array_kind(v)? {
@@ -347,16 +531,16 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
 /// Copy a supported native numeric dtype through the checked NumPy layout.
 fn native_numeric_column(v: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
     if let Some(a) = numpy_input::<f64>(v)? {
-        return Ok(Some(Column::f64(numpy_values(&a).into_owned())));
+        return Ok(Some(Column::f64(a.into_vec())));
     }
     if let Some(a) = numpy_input::<f32>(v)? {
-        return Ok(Some(Column::f32(numpy_values(&a).into_owned())));
+        return Ok(Some(Column::f32(a.into_vec())));
     }
     if let Some(a) = numpy_input::<i64>(v)? {
-        return Ok(Some(Column::i64(numpy_values(&a).into_owned())));
+        return Ok(Some(Column::i64(a.into_vec())));
     }
     if let Some(a) = numpy_input::<i32>(v)? {
-        return Ok(Some(Column::i32(numpy_values(&a).into_owned())));
+        return Ok(Some(Column::i32(a.into_vec())));
     }
     Ok(None)
 }
@@ -366,8 +550,13 @@ fn native_numeric_column(v: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
 /// `i64::MAX` raises — volas has no uint64), an `object` array is read as the list
 /// of its Python values (so the list guards for Decimal / big ints / mixed
 /// int+float apply), and a complex array raises (no complex dtype). `None` for
-/// every other value.
+/// every other value. A NumPy array is read by its own dtype, shape and methods — a
+/// subclass's overrides take no part; any other object with a `dtype` by its attributes.
 fn exact_array_kind(v: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
+    if let Ok(array) = v.downcast::<PyUntypedArray>() {
+        let dtype = array.dtype();
+        return array_kind_column(v, dtype.kind(), dtype.itemsize(), Some(array.ndim()));
+    }
     let Ok(dtype) = v.getattr("dtype") else {
         return Ok(None);
     };
@@ -377,26 +566,49 @@ fn exact_array_kind(v: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
     ) else {
         return Ok(None);
     };
-    match kind.as_str() {
-        "c" => Err(PyTypeError::new_err(
+    kind.bytes().next().map_or(Ok(None), |kind| array_kind_column(v, kind, size, None))
+}
+
+/// [`exact_array_kind`] for a value of dtype `kind` / `size`: `ndim` is a NumPy array's
+/// own (`None` for another object, read then through its attributes and methods).
+fn array_kind_column(v: &Bound<'_, PyAny>, kind: u8, size: usize, ndim: Option<usize>) -> PyResult<Option<Column>> {
+    let ndarray = ndim.is_some();
+    let widened = |values: Vec<i64>| Ok(Some(Column::i64(values)));
+    match kind {
+        b'c' => Err(PyTypeError::new_err(
             "complex values have no volas dtype; take .real / .imag / abs() explicitly",
         )),
-        "m" => Err(no_timedelta_dtype()),
+        b'm' => Err(no_timedelta_dtype()),
         // Only a 1-D array's `tolist()` is a list of its values: a 0-D one returns its
         // single element (itself, for an array holding itself) and a deeper one nests.
-        "O" if v.getattr("ndim")?.extract::<usize>()? != 1 => Err(PyTypeError::new_err(
+        b'O' if ndim.map_or_else(|| v.getattr("ndim")?.extract::<usize>(), Ok)? != 1 => Err(PyTypeError::new_err(
             "column values must be a 1-D numeric array, a list of numbers, or a list of strings",
         )),
-        "O" => pyany_to_column(&v.call_method0("tolist")?).map(Some),
-        "u" if size < 8 => pyany_to_column(&v.call_method1("astype", ("int64",))?).map(Some),
-        "u" => {
+        b'O' if ndarray => pyany_to_column(&ndarray_method(v, "tolist", &[], None)?).map(Some),
+        b'O' => pyany_to_column(&v.call_method0("tolist")?).map(Some),
+        // a NumPy unsigned array widens in Rust; another object through its own cast
+        b'u' if ndarray && size < 8 => {
+            if let Some(a) = numpy_input::<u32>(v)? {
+                return widened(a.values().iter().map(|&x| i64::from(x)).collect());
+            }
+            if let Some(a) = numpy_input::<u16>(v)? {
+                return widened(a.values().iter().map(|&x| i64::from(x)).collect());
+            }
+            if let Some(a) = numpy_input::<u8>(v)? {
+                return widened(a.values().iter().map(|&x| i64::from(x)).collect());
+            }
+            Err(PyTypeError::new_err("column values must be a 1-D array"))
+        }
+        b'u' if size < 8 => pyany_to_column(&v.call_method1("astype", ("int64",))?).map(Some),
+        b'u' => {
             let a = numpy_input::<u64>(v)?
                 .ok_or_else(|| PyTypeError::new_err("column values must be a 1-D array"))?;
-            let vals = numpy_values(&a)
+            let vals = a
+                .values()
                 .iter()
                 .map(|&x| i64::try_from(x).map_err(|_| int64_overflow()))
                 .collect::<PyResult<Vec<i64>>>()?;
-            Ok(Some(Column::i64(vals)))
+            widened(vals)
         }
         _ => Ok(None),
     }

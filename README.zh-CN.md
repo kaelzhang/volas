@@ -294,7 +294,7 @@ ValueError: cannot compute 'ema:10' on this windowed frame: each of its values d
 契约：
 
 - **只导出已缓存的列，且按其规范化（canonical）的 directive 名匹配**。directive 列必须**先 materialize**——访问它一次并把列名读回来（`name = wf['atr:14'].name`），因为缓存的 directive 是以规范化形式存储的（例如 `'MA: 5'` → `'ma:5'`），**不一定等于你传入的字符串**，而 `columns=` 按存储的确切列名匹配。（在 `max_lookback=['atr:14']` 中声明的 directive 会在构造时缓存；`fill_into` 导出已缓存的值、从不现场计算。）
-- **`out`** 必须是 `float32` **或** `float64` 二维数组，形状**严格等于** `(len(df), k)`，其中 `k` 是导出的列数（尊重 strides，非连续或 Fortran-order 视图也可）。形状或 dtype 不符会报错。`fill_into` 直接写这块数组，所以它必须可写：只读数组（`np.broadcast_to` 视图、`flags.writeable = False`），或内存不是按整元素对齐排布的数组（紧凑结构体的字段、从奇数偏移读出的缓冲区），会抛 `ValueError`，数组保持原样。
+- **`out`** 必须是 `float32` **或** `float64` 二维数组，形状**严格等于** `(len(df), k)`，其中 `k` 是导出的列数（尊重 strides，非连续、反向或 Fortran-order 视图也可）。形状或 dtype 不符会报错。`fill_into` 直接写这块数组，所以它必须可写：只读数组（`np.broadcast_to` 视图、`flags.writeable = False`）、内存不是按整元素对齐排布的数组（紧凑结构体的字段、从奇数偏移读出的缓冲区），或通过两个下标到达同一元素的数组（零步长或互相重叠的步长，`np.lib.stride_tricks.as_strided` 可造出），会抛 `ValueError`，数组保持原样。
 - **`columns`** 按顺序选择要导出的列（默认全部列）。**字符串列没有浮点含义、会被拒绝**——在 `columns=` 里只列出数值列以排除它。
 - **缺失 / NA 单元格写为 `NaN`**。
 - `append` 之后缓存指标是脏的，所以**先 `fulfill()` 再 `fill_into()`**——带着未刷新的 directive 列导出会报错。

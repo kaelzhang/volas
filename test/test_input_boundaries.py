@@ -64,7 +64,7 @@ def test_irregular_inputs_reach_setitem_and_series():
     assert mask[np.array([1, 0, 1, 0, 1], dtype=bool)[::2]].to_list() == [1.0, 2.0, 3.0]
 
 
-@pytest.mark.parametrize('dtype', ['datetime64[ns]', 'uint64'])
+@pytest.mark.parametrize('dtype', ['datetime64[ns]', 'uint64', 'uint8'])
 def test_a_two_dimensional_array_is_not_column_values(dtype):
     with pytest.raises(TypeError, match='1-D'):
         DataFrame({'x': np.zeros((2, 2), dtype=dtype)})
@@ -257,6 +257,39 @@ def test_a_stream_of_nullable_struct_rows_is_refused():
         DataFrame.from_arrow(rows)
     whole = pa.chunked_array([pa.array([{'a': 1}, {'a': 3}])])
     assert DataFrame.from_arrow(whole)['a'].to_list() == [1, 3]
+
+
+class _Exported:
+    """An Arrow array's capsule pair, its C struct edited as a faulty producer fills it."""
+
+    def __init__(self, array, **fields):
+        import ctypes
+        self.pair = array.__arrow_c_array__()
+        get = ctypes.pythonapi.PyCapsule_GetPointer
+        get.restype, get.argtypes = ctypes.c_void_p, [ctypes.py_object, ctypes.c_char_p]
+        head = ctypes.cast(get(self.pair[1], b'arrow_array'), ctypes.POINTER(ctypes.c_int64))
+        for name, value in fields.items():   # length, null_count, offset: the first three int64s
+            head[['length', 'null_count', 'offset'].index(name)] = value
+
+    def __arrow_c_array__(self, requested_schema=None):
+        return self.pair
+
+
+@pytest.mark.parametrize('kind', ['string', 'large_string'])
+def test_an_empty_string_array_is_checked_before_it_is_built(kind):
+    pa = pytest.importorskip('pyarrow')
+    dtype = getattr(pa, kind)()
+    raw = pa.py_buffer(bytearray(32))
+    misaligned = pa.Array.from_buffers(dtype, 0, [None, raw.slice(1, 16), pa.py_buffer(b'')])
+    with pytest.raises(ValueError, match='not aligned'):
+        volas.Series.from_arrow(misaligned)
+    empty = pa.array([], type=dtype)
+    for fields, message in (({'offset': 1 << 62}, 'out of range'), ({'offset': -1}, 'out of range'),
+                            ({'null_count': 5}, 'a null count of 5 for 0 cells')):
+        with pytest.raises(ValueError, match=message):
+            volas.Series.from_arrow(_Exported(empty, **fields))
+    assert volas.Series.from_arrow(_Exported(empty)).to_list() == []
+    assert volas.Series.from_arrow(pa.array(['a', 'b'], type=dtype).slice(2)).to_list() == []
 
 
 # --- dates at the end of the calendar -------------------------------------------

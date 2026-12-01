@@ -253,7 +253,7 @@ Contract:
   existing values and never computes a missing directive.
 - **`out`** must be a `float32` **or** `float64` 2-D array whose shape is **exactly**
   `(len(df), k)`, where `k` is the number of exported columns (strides are respected, so a
-  non-contiguous or Fortran-order view works too). A wrong shape or dtype raises; so does (`ValueError`, the array untouched) a read-only array or one whose memory is not whole aligned elements (a packed-record field, a buffer at an odd offset).
+  non-contiguous, reversed or Fortran-order view works too). A wrong shape or dtype raises; so does (`ValueError`, the array untouched) a read-only array, one whose memory is not whole aligned elements (a packed-record field, a buffer at an odd offset), or one that reaches an element through two indices (a zero or overlapping stride, as `np.lib.stride_tricks.as_strided` can make).
 - **`columns`** selects which columns to export, in order (default: every column). A
   **string column has no float meaning and is rejected** — list the numeric ones in
   `columns=` to exclude it.

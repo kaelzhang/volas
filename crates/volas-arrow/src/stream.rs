@@ -12,7 +12,7 @@ use arrow_schema::{ArrowError, DataType, Field, Schema};
 use arrow_select::concat::concat_batches;
 use volas_core::Column;
 
-use crate::ffi::{check_schema, validate_imported};
+use crate::ffi::{check_array, check_schema, validate_imported};
 use crate::{column_from_arrow_with_copy, column_to_arrow};
 
 /// Named columns as a one-batch Arrow C-Stream (the DataFrame export). Every column's
@@ -133,6 +133,7 @@ pub unsafe fn frame_from_c_stream_with_copy(
         if array.is_released() {
             break; // end of stream
         }
+        check_array(&array)?;
         let data = from_ffi_and_data_type(array, row_type.clone())?;
         if data.is_empty() {
             // A zero-row batch contributes nothing and is never read (a zero-length
