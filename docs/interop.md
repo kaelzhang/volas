@@ -195,6 +195,38 @@ df['qty'].to_numpy(dtype='int64', na_value=0)    # or fill the holes with na_val
 pa.array(df['qty'])                              # lossless: keeps int64 + the null bitmap
 ```
 
+(arrow-import-trust-boundary)=
+### Arrow import trust boundary
+
+The Arrow C-Data and C-Stream interfaces hand over raw pointers together with the
+lengths the producer declares for them. No consumer can find out how much memory
+really stands behind a pointer, so an import checks everything the structs and their
+contents state and relies on the producer for the rest.
+
+**What volas checks.** Before arrow-rs reads anything: the schema's shape — a stream
+is a struct of columns, and a column has no children and at most one dictionary, whose
+values are a plain column (so a schema whose pointers loop back is refused) — and the
+C structs: a supported format, a non-negative `length` and `offset` whose buffer extents fit in memory, a null
+count within the length and backed by a validity bitmap, the buffer and child counts of
+the format and its schema, and the presence of every pointer the layout needs — and the
+values arrow-rs's own import reads, with their alignment: a string array's last offset
+and a string view array's buffer sizes (non-negative). Before any value is used: the
+remaining layout and alignment, every string offset (in range and monotonic), every
+string view (inside the data buffer it names, by its declared size) and the UTF-8 of
+every present string. A malformed field raises `ValueError`.
+
+**What the producer guarantees.** Each buffer really holds the bytes that the array's
+`length` and `offset`, its string offsets and its string view sizes declare. An array
+that declares more than its producer allocated — a huge `offset` on an otherwise valid
+array, or a string view size larger than its buffer — makes the import read memory the
+array does not own, which can return foreign bytes or crash the process. pyarrow,
+polars and other Arrow libraries keep this guarantee for the arrays they export.
+
+**Untrusted data.** Do not pass Arrow structs from an untrusted producer to
+`from_arrow` directly. Receive the data as Arrow IPC bytes instead, read it with
+`pyarrow.ipc` (which bounds every buffer by the message it arrived in), check it with
+`validate(full=True)`, and import the resulting pyarrow objects.
+
 (numpy-export-rules)=
 ### NumPy export rules
 

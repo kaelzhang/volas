@@ -310,8 +310,10 @@ df = DataFrame.from_pandas(pandas_df)   # pandas.DataFrame -> volas DataFrame
 Builds a `DataFrame` from the Arrow **C-Stream** protocol (`__arrow_c_stream__`):
 `pyarrow.Table` / `RecordBatch` / `RecordBatchReader`, polars `DataFrame`, etc. Imports
 borrow matching buffers by default (`copy=False`), with a fresh
-`RangeIndex`. Producer buffers are validated before reading: a malformed array (buffer sizes, offsets out of
-range or not monotonic, a present string that is not valid UTF-8) raises `ValueError`.
+`RangeIndex`. Producer arrays are validated before their values are used: a malformed array (buffer
+counts or alignment, offsets out of range or not monotonic, a string view outside its buffer, a present
+string that is not valid UTF-8) raises `ValueError`. How much memory backs each buffer cannot be checked
+and is the producer's guarantee: see the [Arrow import trust boundary](interop.md#arrow-import-trust-boundary).
 A null string slot's bytes are unspecified in Arrow and are never read.
 
 - **data** the Arrow source — any object implementing `__arrow_c_stream__`.
