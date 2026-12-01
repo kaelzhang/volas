@@ -20,57 +20,42 @@ pub(super) fn dispatch(
         ("plus_dm", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
-            f64col(ind::plus_dm(&high, &low, arg_usize(args, 0)))
+            f64col(ind::plus_dm_with(&high, &low, arg_usize(args, 0), ops.known_input_fact().is_some_and(|fact| fact.is_bounded())))
         }
         ("minus_dm", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
-            f64col(ind::minus_dm(&high, &low, arg_usize(args, 0)))
+            f64col(ind::minus_dm_with(&high, &low, arg_usize(args, 0), ops.known_input_fact().is_some_and(|fact| fact.is_bounded())))
         }
         ("plus_di", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
-            f64col(ind::plus_di(
-                &high,
-                &low,
-                &close,
-                arg_usize(args, 0),
-            ))
+            f64col(ind::plus_di_with(&high, &low, &close, arg_usize(args, 0), ops.known_input_fact().is_some_and(|fact| fact.is_bounded())))
         }
         ("minus_di", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
-            f64col(ind::minus_di(
-                &high,
-                &low,
-                &close,
-                arg_usize(args, 0),
-            ))
+            f64col(ind::minus_di_with(&high, &low, &close, arg_usize(args, 0), ops.known_input_fact().is_some_and(|fact| fact.is_bounded())))
         }
         ("dx", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
-            f64col(ind::dx(&high, &low, &close, arg_usize(args, 0)))
+            f64col(ind::dx_with(&high, &low, &close, arg_usize(args, 0), ops.known_input_fact().is_some_and(|fact| fact.is_bounded())))
         }
         ("adx", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
-            f64col(ind::adx(&high, &low, &close, arg_usize(args, 0)))
+            f64col(ind::adx_with(&high, &low, &close, arg_usize(args, 0), ops.known_input_fact().is_some_and(|fact| fact.is_bounded())))
         }
         ("adxr", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
-            f64col(ind::adxr(
-                &high,
-                &low,
-                &close,
-                arg_usize(args, 0),
-            ))
+            f64col(ind::adxr_with(&high, &low, &close, arg_usize(args, 0), ops.known_input_fact().is_some_and(|fact| fact.is_bounded())))
         }
         ("cci", _) => {
             let high = ops.f64(0, "high")?;
@@ -81,7 +66,7 @@ pub(super) fn dispatch(
         ("imi", _) => {
             let open = ops.f64(0, "open")?;
             let close = ops.f64(1, "close")?;
-            f64col(ind::imi(&open, &close, arg_usize(args, 0), ops.origin()))
+            f64col(ind::imi_pass_with(&open, &close, arg_usize(args, 0), ops.origin(), ops.known_input_fact().is_some_and(|fact| fact.is_bounded()), &mut ()))
         }
         ("psy", _) => { let c = close(0)?; f64col(ind::psy_with(&c, arg_usize(args, 0), ops.origin(), ops.clean())) },
         ("pvt", _) => {
@@ -111,7 +96,7 @@ pub(super) fn dispatch(
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
-            f64col(ind::chop(&high, &low, &close, arg_usize(args, 0), ops.origin()))
+            f64col(ind::chop_with(&high, &low, &close, arg_usize(args, 0), ops.origin(), ops.known_input_fact().is_some_and(|fact| fact.is_bounded())))
         }
         ("kst", _) => { let c = close(0)?; f64col(ind::kst_pass_with(&c, ops.origin(), ops.clean(), &mut ())) },
         ("emv", _) => {
@@ -123,7 +108,7 @@ pub(super) fn dispatch(
         ("mass_index", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
-            f64col(ind::mass_index(&high, &low, arg_usize(args, 0), ops.origin()))
+            f64col(ind::mass_index_with(&high, &low, arg_usize(args, 0), ops.origin(), ops.known_input_fact().is_some_and(|fact| fact.is_bounded())))
         }
         ("efi", _) => {
             let close = ops.f64(0, "close")?;

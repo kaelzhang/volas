@@ -292,6 +292,21 @@ pub(crate) const fn fit(terms: usize) -> f64 {
     f64::from_bits((1023 - k) << 52)
 }
 
+/// Recover a window of differences from its original operands. Each component
+/// contains at most two price terms per row. Return the exact sums and the common
+/// power-of-two factor, so a caller can read a ratio without rounding either
+/// sum back to infinity.
+#[cold]
+#[inline(never)]
+pub(crate) fn difference_sums<const K: usize>(
+    rows: std::ops::RangeInclusive<usize>,
+    term: impl Fn(usize, f64) -> [f64; K],
+) -> ([crate::accum::Csum; K], f64) {
+    let scale = fit(rows.clone().count().saturating_mul(2));
+    let sums = crate::accum::Csum::of_rows(rows.map(|i| term(i, scale)));
+    (sums, scale)
+}
+
 /// `reads` scaled by [`fit`]`(TERMS)`.
 #[inline(always)]
 pub(crate) fn fitted<const TERMS: usize, const K: usize>(reads: [f64; K]) -> [f64; K] {
@@ -499,6 +514,13 @@ impl<const N: usize> Scaled<N> {
     #[inline(always)]
     pub(crate) fn read(&self, f: impl Fn([f64; N]) -> f64) -> f64 {
         if self.lowered { raise(f(self.words)) } else { f(self.words) }
+    }
+
+    /// Read a scale-free expression directly from the carried values. The second
+    /// argument tells a reader whether a threshold must use the lowered scale.
+    #[inline(always)]
+    pub(crate) fn read_scale_free<T>(&self, read: impl FnOnce([f64; N], bool) -> T) -> T {
+        read(self.words, self.lowered)
     }
 
     /// Append the state words: the values as carried, then the scale (`0` plain, `1`
