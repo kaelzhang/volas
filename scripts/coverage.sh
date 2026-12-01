@@ -33,6 +33,19 @@ PYTHON="${VOLAS_PYTHON:-${PYTHON:-python}}"
 PY_PREFIX="$("$PYTHON" -c 'import sys; print(sys.prefix)')"
 export VIRTUAL_ENV="$PY_PREFIX" CONDA_PREFIX="$PY_PREFIX"
 
+# The instrumented build's maturin develop installs the dev dependency group:
+# refuse a pip that cannot before any suite runs.
+"$PYTHON" scripts/check_toolchain.py --pip
+
+PROF_DIR="target/volas-cov"
+rm -rf "$PROF_DIR"
+mkdir -p "$PROF_DIR"
+
+# Refuse an installed release from different sources before running any suites.
+# Preserve the exact verified wheel across the instrumented build.
+RELEASE_SNAPSHOT="$PWD/$PROF_DIR/release-build.json"
+RELEASE_WHEEL="$("$PYTHON" scripts/build_install.py save "$RELEASE_SNAPSHOT")"
+
 # Hostile-allocator guard: fill fresh allocations with a non-zero pattern so a
 # kernel that leaves an output slot unwritten (the `set_len` contract behind
 # `buf::build_f64`) surfaces as a wild value the parity suite rejects — never a
@@ -44,10 +57,6 @@ export MallocPreScribble=1 MALLOC_PERTURB_=170
 # Link their executable to Python without changing the extension-module feature.
 echo ">> Python entry-point behaviour budgets..."
 "$PYTHON" scripts/test_python_budgets.py
-
-PROF_DIR="target/volas-cov"
-rm -rf "$PROF_DIR"
-mkdir -p "$PROF_DIR"
 
 # Locate the LLVM tools shipped with the active toolchain (llvm-tools-preview).
 HOST="$("$PYTHON" scripts/build_env.py -- rustc -vV | sed -n 's/^host: //p')"
@@ -61,9 +70,7 @@ if [ ! -x "$PROFDATA" ] || [ ! -x "$COV" ]; then
 fi
 
 # A release wheel is tested directly before the separate coverage build replaces it.
-# Preserve the exact wheel across coverage; coverage is never proof of PGO behavior.
-RELEASE_SNAPSHOT="$PWD/$PROF_DIR/release-build.json"
-RELEASE_WHEEL="$("$PYTHON" scripts/build_install.py save "$RELEASE_SNAPSHOT")"
+# Coverage is never proof of PGO behavior.
 if [ -n "$RELEASE_WHEEL" ]; then
     echo ">> testing the installed release wheel before coverage: $RELEASE_WHEEL"
     "$PYTHON" -m pytest test/ --benchmark-skip -q --basetemp="$PWD/$PROF_DIR/release-pytest"

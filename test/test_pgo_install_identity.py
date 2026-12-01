@@ -10,6 +10,7 @@ import sys
 
 import pytest
 
+from scripts.build_config import source_hash
 from test.pgo_toolchain import ROOT, PYO3_VERSION, clean_env
 
 
@@ -60,8 +61,10 @@ def test_release_debug_invalidates_identity_and_coverage_preserves_it(tmp_path, 
     for key in ("RUSTC_WRAPPER", "LLVM_PROFILE_FILE", "CARGO_TARGET_DIR", "SDKROOT"):
         env.pop(key, None)
     venv = tmp_path / "venv"
+    # No private pip: `make build-ext` requires the dependency-group pip, so the
+    # venv uses the checked pip of the interpreter running this suite.
     run(
-        [sys.executable, "-m", "venv", "--system-site-packages", venv],
+        [sys.executable, "-m", "venv", "--system-site-packages", "--without-pip", venv],
         tmp_path,
         env,
         log,
@@ -87,6 +90,7 @@ def test_release_debug_invalidates_identity_and_coverage_preserves_it(tmp_path, 
         ).hexdigest()
     data = {
         "mode": "normal",
+        "identity": {"source": source_hash(tmp_path)},
         "wheel": str(wheel),
         "wheel_sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
         "native_sha256": native_hash,

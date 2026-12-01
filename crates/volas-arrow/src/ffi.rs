@@ -47,14 +47,25 @@ pub unsafe fn column_from_c_data_with_copy(
     schema: &FFI_ArrowSchema,
     copy: bool,
 ) -> Result<Column, ArrowError> {
+    check_schema(schema, SchemaKind::Column)?;
+    import_c_array(array, schema, copy)
+}
+
+/// Import a live C-Data pair whose schema has passed `check_schema`.
+unsafe fn import_c_array(
+    array: FFI_ArrowArray,
+    schema: &FFI_ArrowSchema,
+    copy: bool,
+) -> Result<Column, ArrowError> {
     check_array(&array)?;
     let data = from_ffi(array, schema)?;
     validate_imported(&data)?;
     column_from_validated_data(data, copy)
 }
 
-/// The widest fixed item a C-Data value buffer holds (`Decimal256`), in bytes.
-const WIDEST_ITEM: usize = 32;
+/// The widest item admitted by `check_schema` (`Decimal256`). Arrow-rs
+/// multiplies the length by the bit width before rounding to bytes.
+const WIDEST_ITEM_BITS: usize = 256;
 
 /// The C ABI `ArrowArray` struct (the Arrow C Data Interface spec's stable layout), as
 /// `FFI_ArrowArray` wraps it field for field: what must be checked before arrow-rs
@@ -91,7 +102,7 @@ fn check_raw_array(a: &RawArray) -> Result<(), ArrowError> {
         .flatten();
     let bytes = match a.n_buffers {
         0 | 1 => items.map(|n| n.div_ceil(8)), // a validity bitmap at most
-        _ => items.and_then(|n| n.checked_mul(WIDEST_ITEM)),
+        _ => items.and_then(|n| n.checked_mul(WIDEST_ITEM_BITS)).map(|bits| bits / 8),
     };
     if bytes.is_none_or(|bytes| bytes > isize::MAX as usize) {
         return malformed(format!("the offset ({}) and length ({}) are out of range", a.offset, a.length));
@@ -212,9 +223,10 @@ pub unsafe fn column_from_c_capsules_with_copy(
     if array.is_null() || (*(array as *const FFI_ArrowArray)).is_released() {
         return Err(released("array"));
     }
-    check_schema(schema)?;
+    let schema = schema.cast::<FFI_ArrowSchema>();
+    check_schema(schema, SchemaKind::Column)?;
     let array = std::ptr::replace(array as *mut FFI_ArrowArray, FFI_ArrowArray::empty());
-    column_from_c_data_with_copy(array, &*(schema as *const FFI_ArrowSchema), copy)
+    import_c_array(array, &*schema, copy)
 }
 
 fn released(what: &str) -> ArrowError {
@@ -238,26 +250,47 @@ struct RawSchema {
     private_data: *mut c_void,
 }
 
-/// A foreign `ArrowSchema` is live (not released) and well-formed where arrow-rs
-/// would otherwise panic: a non-null UTF-8 `format`, UTF-8 `name`s, and the same
-/// for every child and dictionary schema (the depth is bounded by the producer's
-/// nesting; a cycle would be a malformed producer).
+#[derive(Clone, Copy)]
+pub(crate) enum SchemaKind {
+    Column,
+    Stream,
+}
+
+/// Check a live schema and admit only formats volas can import before Arrow
+/// interprets the value buffers. A stream has one struct envelope, with column
+/// schemas for its fields. A dictionary's values obey the same column rules.
 ///
 /// # Safety
 /// `schema` is null or points to an `ArrowSchema` struct.
-pub(crate) unsafe fn check_schema(schema: *const c_void) -> Result<(), ArrowError> {
-    let s = schema as *const RawSchema;
+pub(crate) unsafe fn check_schema(
+    schema: *const FFI_ArrowSchema,
+    kind: SchemaKind,
+) -> Result<(), ArrowError> {
+    let s = schema.cast::<RawSchema>();
     if s.is_null() || (*s).release.is_none() {
         return Err(released("schema"));
     }
-    check_schema_fields(s)
+    check_schema_fields(s, kind)
 }
 
-unsafe fn check_schema_fields(s: *const RawSchema) -> Result<(), ArrowError> {
+unsafe fn check_schema_fields(s: *const RawSchema, kind: SchemaKind) -> Result<(), ArrowError> {
     let malformed = |what: &str| ArrowError::CDataInterface(format!("malformed Arrow schema: {what}"));
     let s = &*s;
-    if s.format.is_null() || CStr::from_ptr(s.format).to_str().is_err() {
-        return Err(malformed("the format is missing or not UTF-8"));
+    let format = (!s.format.is_null())
+        .then(|| CStr::from_ptr(s.format).to_str().ok())
+        .flatten()
+        .ok_or_else(|| malformed("the format is missing or not UTF-8"))?;
+    let dictionary = !s.dictionary.is_null();
+    match kind {
+        SchemaKind::Column if !is_column_format(format, dictionary) => {
+            return Err(ArrowError::NotYetImplemented(format!("unsupported Arrow column format {format:?}")));
+        }
+        SchemaKind::Stream if format != "+s" || dictionary => {
+            return Err(ArrowError::CDataInterface(format!(
+                "unsupported Arrow stream format {format:?}: expected a struct of columns"
+            )));
+        }
+        _ => {}
     }
     if !s.name.is_null() && CStr::from_ptr(s.name).to_str().is_err() {
         return Err(malformed("a field name is not UTF-8"));
@@ -270,12 +303,28 @@ unsafe fn check_schema_fields(s: *const RawSchema) -> Result<(), ArrowError> {
         if child.is_null() {
             return Err(malformed("a child schema is null"));
         }
-        check_schema_fields(child)?;
+        check_schema_fields(child, SchemaKind::Column)?;
     }
-    if !s.dictionary.is_null() {
-        check_schema_fields(s.dictionary)?;
+    if dictionary {
+        check_schema_fields(s.dictionary, SchemaKind::Column)?;
     }
     Ok(())
+}
+
+fn is_column_format(format: &str, dictionary: bool) -> bool {
+    match format.as_bytes() {
+        b"c" | b"C" | b"s" | b"S" | b"i" | b"I" | b"l" | b"L" => true,
+        // Only integer formats can be dictionary keys.
+        _ if dictionary => false,
+        b"n" | b"b" | b"f" | b"g" | b"u" | b"U" | b"vu" | b"tdD" | b"tdm" => true,
+        [b't', b's', b's' | b'm' | b'u' | b'n', b':', ..] => true,
+        [b'd', b':', ..] => {
+            let mut parts = format[2..].splitn(3, ',').skip(1);
+            // Decimal128 may omit its width. Arrow parses precision and scale.
+            parts.next().is_some() && matches!(parts.next(), None | Some("128" | "256"))
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -301,7 +350,7 @@ mod tests {
 
     fn check(s: &RawSchema) -> String {
         // SAFETY: `s` is a live, fully initialised RawSchema.
-        match unsafe { check_schema(s as *const RawSchema as *const c_void) } {
+        match unsafe { check_schema((s as *const RawSchema).cast(), SchemaKind::Column) } {
             Ok(()) => "ok".into(),
             Err(e) => e.to_string(),
         }
@@ -314,7 +363,7 @@ mod tests {
         // SAFETY: `noop` ignores its argument (it only stands in for a live release).
         unsafe { noop(null_mut()) };
         // SAFETY: a null pointer is rejected before any read.
-        assert!(unsafe { check_schema(std::ptr::null()) }.unwrap_err().to_string().contains("released"));
+        assert!(unsafe { check_schema(std::ptr::null(), SchemaKind::Column) }.unwrap_err().to_string().contains("released"));
         let mut released = raw(fmt, std::ptr::null());
         released.release = None;
         assert!(check(&released).contains("released"));
@@ -340,11 +389,74 @@ mod tests {
         let mut with_dict = raw(fmt, std::ptr::null());
         with_dict.dictionary = &mut dict_value;
         assert!(check(&with_dict).contains("format"));
+        with_dict.format = c"g".as_ptr();
+        assert!(check(&with_dict).contains(r#"unsupported Arrow column format "g""#));
+
+        let column = FFI_ArrowSchema::try_from(&DataType::Int64).unwrap();
+        // SAFETY: a live column schema handed to the stream admission check.
+        let wrong_root = unsafe { check_schema(&column, SchemaKind::Stream) }.unwrap_err();
+        assert!(wrong_root.to_string().contains(r#"unsupported Arrow stream format "l""#));
     }
 
     unsafe extern "C" fn released(array: *mut RawArray) {
         // SAFETY: the consumer passes the live struct it is releasing.
         unsafe { (*array).release = None };
+    }
+
+    #[test]
+    fn unsupported_columns_are_rejected_by_c_format() {
+        let types = [
+            (DataType::FixedSizeBinary(64), "w:64"),
+            (DataType::FixedSizeList(
+                std::sync::Arc::new(arrow_schema::Field::new("item", DataType::Int64, true)), 64,
+            ), "+w:64"),
+            (DataType::Dictionary(
+                Box::new(DataType::Int32), Box::new(DataType::FixedSizeBinary(64)),
+            ), "w:64"),
+        ];
+        for (dtype, format) in types {
+            let (array, schema) = to_ffi(&ArrayData::new_empty(&dtype)).unwrap();
+            // SAFETY: arrow-rs just exported the live pair.
+            let result = unsafe { column_from_c_data_with_copy(array, &schema, false) };
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(&format!("unsupported Arrow column format {format:?}")), "{error}");
+        }
+    }
+
+    /// The C-format admission and the import dispatch name one set of types: a
+    /// type is admitted exactly when volas can import it.
+    #[test]
+    fn admitted_formats_are_exactly_the_importable_types() {
+        use arrow_schema::{Field, IntervalUnit, TimeUnit};
+        use std::sync::Arc;
+        let item = || Arc::new(Field::new("item", DataType::Int64, true));
+        let tz = Some("UTC".into());
+        let types = [
+            DataType::Null, DataType::Boolean, DataType::Int8, DataType::Int16, DataType::Int32,
+            DataType::Int64, DataType::UInt8, DataType::UInt16, DataType::UInt32, DataType::UInt64,
+            DataType::Float16, DataType::Float32, DataType::Float64,
+            DataType::Timestamp(TimeUnit::Second, None), DataType::Timestamp(TimeUnit::Millisecond, None),
+            DataType::Timestamp(TimeUnit::Microsecond, None), DataType::Timestamp(TimeUnit::Nanosecond, tz),
+            DataType::Date32, DataType::Date64, DataType::Time32(TimeUnit::Second),
+            DataType::Time64(TimeUnit::Nanosecond), DataType::Duration(TimeUnit::Second),
+            DataType::Interval(IntervalUnit::MonthDayNano), DataType::Decimal128(12, 2),
+            DataType::Decimal256(40, 2), DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View,
+            DataType::Binary, DataType::LargeBinary, DataType::BinaryView, DataType::FixedSizeBinary(64),
+            DataType::List(item()), DataType::LargeList(item()), DataType::FixedSizeList(item(), 64),
+            DataType::Struct(vec![Field::new("a", DataType::Int64, true)].into()),
+        ];
+        for dtype in types {
+            let format = FFI_ArrowSchema::try_from(&dtype).unwrap().format().to_owned();
+            let imported = crate::chunks::owned_chunks(&[arrow_array::new_empty_array(&dtype)]).is_ok();
+            assert_eq!(is_column_format(&format, false), imported, "{dtype:?} ({format:?})");
+            let keyed = DataType::Dictionary(Box::new(DataType::Int32), Box::new(dtype.clone()));
+            let dictionary = crate::chunks::owned_chunks(&[arrow_array::new_empty_array(&keyed)]).is_ok();
+            assert_eq!(imported, dictionary, "dictionary of {dtype:?}");
+        }
+        for key in ["c", "C", "s", "S", "i", "I", "l", "L"] {
+            assert!(is_column_format(key, true));
+        }
+        assert!(!is_column_format("g", true));
     }
 
     /// An empty string array still has its two buffers (offsets, values): a producer
@@ -430,6 +542,25 @@ mod tests {
         assert_eq!(check(&RawArray { n_children: 1, children: children.as_mut_ptr(), ..blank() }), "ok");
         let mut dictionary = RawArray { offset: -3, ..blank() };
         assert!(check(&RawArray { dictionary: &mut dictionary, ..blank() }).contains("out of range"));
+    }
+
+    #[test]
+    fn primitive_buffer_bound_accounts_for_arrow_rusts_bit_arithmetic() {
+        let mut slots = [std::ptr::null::<c_void>(); 2];
+        let array = RawArray {
+            length: (usize::MAX / 256) as i64,
+            null_count: 0,
+            offset: 0,
+            n_buffers: 2,
+            n_children: 0,
+            buffers: slots.as_mut_ptr(),
+            children: null_mut(),
+            dictionary: null_mut(),
+            release: Some(released),
+            private_data: null_mut(),
+        };
+        let error = check_raw_array(&array).unwrap_err().to_string();
+        assert!(error.contains("out of range"), "{error}");
     }
 
     /// An empty string array whose offsets buffer starts at `offsets`, imported as a

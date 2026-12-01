@@ -39,6 +39,7 @@ from scripts.build_config import (  # noqa: E402
     trace_environment,
     validate_argv,
     validate_flags,
+    source_hash,
 )
 from scripts.pgo_diagnostics import audit, coverage  # noqa: E402
 from scripts import build_install, pgo_dependencies, release_artifacts  # noqa: E402
@@ -83,24 +84,6 @@ def validate_profile(profile, identity, provenance, profdata):
 
 def output(cmd, **kwargs):
     return child_output(cmd, text=True, **kwargs).strip()
-
-
-def source_hash(root):
-    paths = [root / n for n in ("Cargo.toml", "Cargo.lock", "pyproject.toml")]
-    paths += [
-        root / n
-        for n in (".cargo/config.toml", "rust-toolchain.toml")
-        if (root / n).is_file()
-    ]
-    paths += sorted((root / "crates").rglob("*.rs")) + sorted(
-        (root / "crates").rglob("Cargo.toml")
-    )
-    paths += sorted((root / "volas").glob("*.py"))
-    h = hashlib.sha256()
-    for p in paths:
-        h.update(str(p.relative_to(root)).encode())
-        h.update(p.read_bytes())
-    return h.hexdigest()
 
 
 def identity(root, target):

@@ -2,17 +2,33 @@
 """Provisioning values and active-tool checks for existing CI entry points."""
 
 import argparse
+import re
 from pathlib import Path
 
 import sys
 import subprocess
 
-from toolchain import RUST, MATURIN, COMPONENTS
+from toolchain import RUST, MATURIN, COMPONENTS, PIP
 
 if __package__:
     from . import build_config as processes
 else:
     import build_config as processes
+
+
+def check_pip():
+    """`maturin develop` installs the `dev` dependency group with this pip."""
+    found = processes.child_output(
+        [sys.executable, "-m", "pip", "--version"], text=True,
+    ).split()[1]
+    version = re.match(r"(\d+)\.(\d+)", found)
+    if not version or tuple(map(int, version.groups())) < tuple(map(int, PIP.split("."))):
+        raise ValueError(
+            f"requires pip >= {PIP} (dependency groups, `pip install --group`, "
+            f"which maturin develop uses): {sys.executable} has pip {found}; "
+            f"run: {sys.executable} -m pip install 'pip>={PIP}'"
+        )
+    return found
 
 
 def check(rust_only=False, cargo_llvm_cov=False):
@@ -25,6 +41,7 @@ def check(rust_only=False, cargo_llvm_cov=False):
         raise ValueError(f"requires cargo {RUST}: {cargo}")
     maturin = ""
     if not rust_only:
+        print(f"pip {check_pip()}")
         maturin = processes.child_output(
             [sys.executable, "-m", "maturin", "--version"],
             text=True,
@@ -71,13 +88,22 @@ def main():
     ap.add_argument(
         "--rust-only", action="store_true", help="check Rust and its LLVM tools"
     )
-    ap.add_argument("--value", choices=["rust", "maturin", "components"])
+    ap.add_argument("--pip", action="store_true",
+                    help="check only the pip that maturin develop uses")
+    ap.add_argument("--value", choices=["rust", "maturin", "components", "pip"])
     ap.add_argument("--cargo-llvm-cov", action="store_true",
                     help="also check the Cargo plugin required by collected tests")
     args = ap.parse_args()
-    values = {"rust": RUST, "maturin": MATURIN, "components": ",".join(COMPONENTS)}
+    values = {"rust": RUST, "maturin": MATURIN, "components": ",".join(COMPONENTS),
+              "pip": PIP}
     if args.value:
         print(values[args.value])
+        return
+    if args.pip:
+        try:
+            check_pip()
+        except ValueError as error:
+            ap.exit(1, f"error: {error}\n")
         return
     if args.versions:
         print("\n".join(f"{key}={value}" for key, value in values.items()))

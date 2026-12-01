@@ -17,8 +17,12 @@ def test_audit_shell_initializes_owned_inputs(tmp_path, mode):
     # Observe downstream commands without doing a workspace build or installation.
     scripts = tmp_path / 'scripts'
     scripts.mkdir()
-    for name in ('audit_harness.sh', 'build_env.py', 'build_config.py'):
+    for name in ('audit_harness.sh', 'build_env.py', 'build_config.py',
+                 'check_toolchain.py', 'toolchain.py'):
         shutil.copy2(ROOT / 'scripts' / name, scripts / name)
+    # The toolchain pins the entry's pip check reads.
+    for name in ('rust-toolchain.toml', 'pyproject.toml'):
+        shutil.copy2(ROOT / name, tmp_path / name)
     observer = tmp_path / 'observe.py'
     observer.write_text(
         'import json,os,sys\n'
