@@ -388,12 +388,15 @@ Build stages retain intermediate records in `build.json`. Only final normal/use
 sites receive a consumable `volas-build.json`, after provenance, smoke and
 uninstrumented checks all succeed; generate sites have no consumable identity.
 Failed final checks leave a site that both performance entry points reject.
-The installation identity owner registers `volas-build.json` in the installed
-distribution RECORD, so replacing a release with `make build-ext` or direct
-`maturin develop` removes the old identity. Coverage validates and saves its own
-copy before installation changes, then restores the wheel and its registered
-identity together. A debug install has no release identity; its full test run
-measures coverage and restores a normal release through the build owner.
+The installation identity owner reads and writes `volas-build.json` in the
+interpreter's platform library directory (`platlib`), where pip installs the
+binary wheel on layouts with separate `lib` and `lib64` directories. It registers
+the file in the distribution RECORD, so replacing a release with
+`make build-ext` or direct `maturin develop` removes the old identity. Coverage
+validates and saves its own copy before installation changes, then restores the
+wheel and its registered identity together. When the installed build has no
+release identity, as with a debug install, the full test run measures coverage
+and restores a normal release through the build owner.
 Keep coverage and performance builds sequential.
 
 For code regressions, `make perf-ab BASE=<ref> BUILD_OPT=normal` compares normal

@@ -112,7 +112,8 @@ def test_release_debug_invalidates_identity_and_coverage_preserves_it(tmp_path, 
     )
     site = Path(
         run(
-            [python, "-c", 'import sysconfig; print(sysconfig.get_path("purelib"))'],
+            [python, "-c", 'from importlib.metadata import distribution; '
+             'print(distribution("volas").locate_file(""))'],
             tmp_path,
             env,
             log,

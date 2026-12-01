@@ -1,5 +1,7 @@
 """Only a release wheel built from the current sources can enter a test gate."""
 
+import base64
+import csv
 import json
 import os
 from pathlib import Path
@@ -15,7 +17,7 @@ from scripts.build_config import source_hash
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def installed_release(tmp_path, monkeypatch, *, prepare=None):
+def installed_release(tmp_path, monkeypatch, *, prepare=None, site=None):
     """A verified release install of the sources under `tmp_path`."""
     source = tmp_path / "source"
     source.mkdir()
@@ -43,13 +45,14 @@ def installed_release(tmp_path, monkeypatch, *, prepare=None):
     monkeypatch.setenv("CARGO_HOME", str(tmp_path / "cargo-home"))
     if prepare:
         prepare(source)
-    site = tmp_path / "site"
-    site.mkdir()
+    if site is None:
+        site = tmp_path / "site"
+        site.mkdir()
+        monkeypatch.setattr(build_install.sysconfig, "get_path", lambda _: str(site))
     wheel = tmp_path / "volas.whl"
     wheel.write_bytes(b"wheel")
     native = site / "volas_rs.so"
     native.write_bytes(b"native")
-    monkeypatch.setattr(build_install.sysconfig, "get_path", lambda _: str(site))
     monkeypatch.setattr(build_install, "native_path", lambda: native)
     manifest = {
         "identity": {"source": source_hash(source)},
@@ -59,6 +62,56 @@ def installed_release(tmp_path, monkeypatch, *, prepare=None):
     }
     (site / build_install.MANIFEST).write_text(json.dumps(manifest))
     return source, wheel
+
+
+@pytest.fixture
+def split_install_scheme(tmp_path, monkeypatch):
+    paths = {
+        "purelib": tmp_path / "lib" / "site-packages",
+        "platlib": tmp_path / "lib64" / "site-packages",
+    }
+    for site in paths.values():
+        site.mkdir(parents=True)
+    monkeypatch.setattr(build_install.sysconfig, "get_path", lambda name: str(paths[name]))
+    return paths
+
+
+def test_coverage_snapshot_reads_the_release_from_platlib(tmp_path, monkeypatch, split_install_scheme):
+    site = split_install_scheme["platlib"]
+    source, wheel = installed_release(tmp_path, monkeypatch, site=site)
+    snapshot = tmp_path / "snapshot.json"
+
+    assert build_install.save(snapshot, source) == str(wheel)
+    assert snapshot.read_bytes() == (site / build_install.MANIFEST).read_bytes()
+
+
+def test_install_registers_the_release_in_platlib(tmp_path, monkeypatch, split_install_scheme):
+    site = split_install_scheme["platlib"]
+    source, wheel = installed_release(tmp_path, monkeypatch, site=site)
+    manifest = site / build_install.MANIFEST
+    data = json.loads(manifest.read_bytes())
+    manifest.unlink()
+    record = site / "volas-0.0.0.dist-info" / "RECORD"
+    record.parent.mkdir()
+    record_entry = "volas-0.0.0.dist-info/RECORD"
+    record.write_text(f"{record_entry},,\n")
+    # The test supplies pip's installed files. Run the real local RECORD writer.
+    monkeypatch.setattr(build_config, "run_child", lambda *args, **kwargs: None)
+
+    build_install.install(data)
+
+    assert json.loads(manifest.read_bytes()) == data
+    assert not list(split_install_scheme["purelib"].iterdir())
+    with record.open(newline="") as handle:
+        previous, registered = csv.reader(handle)
+    assert previous == [record_entry, "", ""]
+    name, checksum, size = registered
+    assert name == build_install.MANIFEST
+    algorithm, encoded = checksum.split("=", 1)
+    assert algorithm == "sha256"
+    assert base64.urlsafe_b64decode(encoded + "=").hex() == build_install.digest(manifest)
+    assert int(size) == manifest.stat().st_size
+    assert build_install.installed_release(source) == (str(wheel), manifest.read_bytes())
 
 
 @pytest.mark.parametrize("edited", ["Cargo.toml", "crates/volas-core/src/lib.rs", "volas/__init__.py"])
@@ -150,7 +203,7 @@ def test_coverage_checks_provenance_before_any_suite():
 
 
 def stale_install(tmp_path):
-    """Environment whose purelib holds a release manifest of other sources.
+    """Environment whose platlib holds a release manifest of other sources.
 
     The wheel and native hashes are valid, so only provenance can refuse it.
     """
