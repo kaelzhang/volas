@@ -5,6 +5,7 @@ import json
 import hashlib
 import zipfile
 from pathlib import Path
+from shutil import copytree, ignore_patterns
 import subprocess
 import sys
 
@@ -70,8 +71,14 @@ def test_release_debug_invalidates_identity_and_coverage_preserves_it(tmp_path, 
         log,
     )
     python = venv / "bin/python"
+    import maturin
     from maturin.__main__ import get_maturin_path
 
+    # A nested venv sees the base interpreter's packages, not its parent's
+    # private maturin module. Seed the fixture from the same local installation
+    # as the executable so both real entry points work without an index.
+    purelib = Path(run([python, "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"], tmp_path, env, log))
+    copytree(Path(maturin.__file__).parent, purelib / "maturin", ignore=ignore_patterns("__pycache__"))
     (venv / "bin/maturin").symlink_to(get_maturin_path())
     env.update(VIRTUAL_ENV=str(venv), CONDA_PREFIX=str(venv))
     run(["cargo", "generate-lockfile", "--offline"], tmp_path, env, log)
