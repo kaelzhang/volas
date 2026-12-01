@@ -371,8 +371,9 @@ impl PyDataFrame {
     /// Write the frame's values into a caller-preallocated 2-D NumPy array, in place
     /// — the zero-allocation feature-export hot path for a windowed (NN-input) frame.
     ///
-    /// ``out`` must be a C-contiguous ``float32`` or ``float64`` array of shape
-    /// ``(len(df), k)`` where ``k`` is the number of selected columns (all numeric /
+    /// ``out`` must be a writeable ``float32`` or ``float64`` array of shape
+    /// ``(len(df), k)`` — C or Fortran order, or any view with negative or skipping
+    /// strides that holds each cell once — where ``k`` is the number of selected columns (all numeric /
     /// bool columns by default, or those named in ``columns=``). Each cell is the
     /// column value cast to the array dtype; a missing cell becomes ``NaN``. Unlike
     /// ``to_numpy`` (which allocates a fresh matrix every call), ``fill_into`` reuses
@@ -382,8 +383,9 @@ impl PyDataFrame {
     /// Args:
     ///     out (numpy.ndarray): the destination, shape ``(len(df), k)``, dtype
     ///         ``float32`` or ``float64``. It is written in place, so a read-only
-    ///         array, or one whose memory is not whole aligned elements, raises
-    ///         ``ValueError`` and is left untouched.
+    ///         array, one whose memory is not whole aligned elements, or one that
+    ///         reaches an element through two indices (a zero or overlapping stride)
+    ///         raises ``ValueError`` and is left untouched.
     ///     columns (list[str], optional): the columns to export, in order. Defaults
     ///         to every column (a string column raises — there is no float meaning).
     #[pyo3(signature = (out, columns = None))]
