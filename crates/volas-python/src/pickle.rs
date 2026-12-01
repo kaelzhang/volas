@@ -39,7 +39,7 @@
 //!   `refold_next`;
 //! - `"window"`: `None`, or `window`, `max_lookback` and `declared`.
 
-use numpy::{IntoPyArray, PyReadonlyArray1};
+use numpy::IntoPyArray;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
@@ -48,7 +48,7 @@ use volas_core::{
     Series, StateWords, Tz, Validity, VolasError,
 };
 
-use crate::coerce::{numpy_values, parse_dtype};
+use crate::coerce::{numpy_bools, numpy_input, parse_dtype, Plain};
 #[allow(unused_imports)]
 use crate::*;
 
@@ -105,27 +105,64 @@ fn column_state<'py>(py: Python<'py>, column: &Column) -> PyResult<Bound<'py, Py
     Ok((column.dtype().name(), values, valid).into_pyobject(py)?.into_any())
 }
 
-fn column_from_state(state: &Bound<'_, PyAny>) -> PyResult<Column> {
-    let (dtype, values, valid): (String, Bound<'_, PyAny>, Option<PyReadonlyArray1<bool>>) = state.extract()?;
-    let validity = |n: usize| match &valid {
-        Some(bits) => Validity::from_valid_iter(n, numpy_values(bits).iter().copied()),
-        None => Validity::dense(),
-    };
-    fn array<T: numpy::Element + Copy>(values: &Bound<'_, PyAny>) -> PyResult<Vec<T>> {
-        Ok(numpy_values(&values.extract::<PyReadonlyArray1<T>>()?).into_owned())
+/// The values of a pickled array of `what` (named only in the error): a 1-D NumPy
+/// array of `T`, admitted into Rust by the one NumPy input rule ([`numpy_input`]) —
+/// whatever its layout.
+fn words<T: Plain>(array: &Bound<'_, PyAny>, what: impl std::fmt::Display, storage: &str) -> PyResult<Vec<T>> {
+    let admitted = numpy_input::<T>(array)?.ok_or_else(|| malformed(&format!("{what} are not a 1-D {storage} array")))?;
+    Ok(admitted.into_vec())
+}
+
+/// `"{dtype} values"`, written only when an error names them.
+struct ValuesOf<'a>(&'a str);
+
+impl std::fmt::Display for ValuesOf<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} values", self.0)
     }
+}
+
+fn column_from_state(state: &Bound<'_, PyAny>) -> PyResult<Column> {
+    let (dtype, values, valid): (String, Bound<'_, PyAny>, Option<Bound<'_, PyAny>>) = state.extract()?;
     use volas_core::DType;
-    match parse_dtype(&dtype)? {
-        DType::F64 => Ok(Column::f64(array(&values)?)),
-        DType::F32 => Ok(Column::f32(array(&values)?)),
-        DType::Datetime => Ok(Column::datetime(array(&values)?)),
-        DType::I64 => array::<i64>(&values).and_then(|v| Column::i64_with(v.clone(), validity(v.len())).map_err(pyerr)),
-        DType::I32 => array::<i32>(&values).and_then(|v| Column::i32_with(v.clone(), validity(v.len())).map_err(pyerr)),
-        DType::Bool => array::<bool>(&values).and_then(|v| Column::bool_with(v.clone(), validity(v.len())).map_err(pyerr)),
+    let kind = parse_dtype(&dtype)?;
+    // only int / bool / str cells are ever missing apart from their values
+    if valid.is_some() && matches!(kind, DType::F64 | DType::F32 | DType::Datetime) {
+        return Err(malformed(&format!("a {dtype} column carries no validity")));
+    }
+    let validity = |n: usize| -> PyResult<Validity> {
+        let Some(bits) = &valid else { return Ok(Validity::dense()) };
+        let bits = numpy_bools(bits)?.ok_or_else(|| malformed("the validity is not a 1-D bool array"))?;
+        if bits.len() != n {
+            return Err(malformed(&format!("a validity of {} cells for {n} values", bits.len())));
+        }
+        Ok(Validity::from_valid_iter(n, bits))
+    };
+    let what = ValuesOf(&dtype);
+    match kind {
+        DType::F64 => Ok(Column::f64(words(&values, &what, "float64")?)),
+        DType::F32 => Ok(Column::f32(words(&values, &what, "float32")?)),
+        DType::Datetime => Ok(Column::datetime(words(&values, &what, "int64")?)),
+        DType::I64 => {
+            let v = words::<i64>(&values, &what, "int64")?;
+            let valid = validity(v.len())?;
+            Column::i64_with(v, valid).map_err(pyerr)
+        }
+        DType::I32 => {
+            let v = words::<i32>(&values, &what, "int32")?;
+            let valid = validity(v.len())?;
+            Column::i32_with(v, valid).map_err(pyerr)
+        }
+        DType::Bool => {
+            // read by byte value: a Rust `bool` is never formed from another byte
+            let v = numpy_bools(&values)?.ok_or_else(|| malformed(&format!("{what} are not a 1-D bool array")))?;
+            let valid = validity(v.len())?;
+            Column::bool_with(v, valid).map_err(pyerr)
+        }
         DType::Utf8 => {
             let cells: Vec<String> = values.extract()?;
-            let n = cells.len();
-            Column::str_with(cells, validity(n)).map_err(pyerr)
+            let valid = validity(cells.len())?;
+            Column::str_with(cells, valid).map_err(pyerr)
         }
     }
 }
@@ -169,9 +206,7 @@ fn index_state<'py>(py: Python<'py>, index: &Index) -> PyResult<Bound<'py, PyDic
 
 fn index_from_state(state: &Bound<'_, PyAny>) -> PyResult<Index> {
     let state = state.downcast::<PyDict>()?;
-    let labels = || -> PyResult<Vec<i64>> {
-        Ok(numpy_values(&entry(state, "labels")?.extract::<PyReadonlyArray1<i64>>()?).into_owned())
-    };
+    let labels = || words::<i64>(&entry(state, "labels")?, "the index labels", "int64");
     let kind = match entry(state, "kind")?.extract::<String>()?.as_str() {
         "range" => IndexKind::Range { start: entry(state, "start")?.extract()?, len: entry(state, "len")?.extract()? },
         "int64" => IndexKind::Int64(labels()?.into()),
@@ -263,18 +298,18 @@ fn computed_state<'py>(py: Python<'py>, column: &ComputedContinuation) -> PyResu
 
 fn computed_from_state(state: &Bound<'_, PyAny>) -> PyResult<ComputedContinuation> {
     let state = state.downcast::<PyDict>()?;
-    let words = |value: Bound<'_, PyAny>| -> PyResult<Option<Vec<f64>>> {
-        let array: Option<PyReadonlyArray1<f64>> = value.extract()?;
-        Ok(array.map(|a| numpy_values(&a).into_owned()))
+    let state_words = |value: Bound<'_, PyAny>| -> PyResult<Option<Vec<f64>>> {
+        (!value.is_none()).then(|| words::<f64>(&value, "the state words", "float64")).transpose()
     };
-    let carried: Option<(usize, PyReadonlyArray1<f64>)> = entry(state, "state")?.extract()?;
+    let carried: Option<(usize, Bound<'_, PyAny>)> = entry(state, "state")?.extract()?;
+    let carried = carried.map(|(at, value)| Ok::<_, PyErr>((at, words::<f64>(&value, "the state words", "float64")?))).transpose()?;
     let checkpoint = match entry(state, "checkpoint")? {
         point if point.is_none() => None,
         point => {
             let point = point.downcast::<PyDict>()?;
             Some(Checkpoint {
                 at: entry(point, "at")?.extract()?,
-                state: words(entry(point, "state")?)?.map(StateWords::from),
+                state: state_words(entry(point, "state")?)?.map(StateWords::from),
                 raw: named_columns_from_state(&entry(point, "raw")?)?,
             })
         }
@@ -284,8 +319,8 @@ fn computed_from_state(state: &Bound<'_, PyAny>) -> PyResult<ComputedContinuatio
         valid_rows: entry(state, "valid_rows")?.extract()?,
         since: entry(state, "since")?.extract()?,
         first_present: entry(state, "first_present")?.extract()?,
-        state: carried.map(|(at, words)| (at, numpy_values(&words).into_owned())),
-        state_before_last: words(entry(state, "state_before_last")?)?,
+        state: carried,
+        state_before_last: state_words(entry(state, "state_before_last")?)?,
         checkpoint,
         lost: entry(state, "lost")?.extract::<Option<(String, String)>>()?.map(error_from_state),
     })
