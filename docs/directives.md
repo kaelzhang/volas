@@ -138,10 +138,13 @@ MA type continues as that average does. `ttm_squeeze` still recomputes its colum
 
 When a frame discards the head of a cached recursive `mavp`, its checkpoint keeps
 the state for every legal period so a period can first be selected after the drop.
-Sealing or advancing that checkpoint does work proportional to the newly discarded
-complete rows times the size of the declared period range. Large banks advance
-their independent periods in parallel. MAMA shares a single recursion across
-all periods greater than one. See [bounded rolling windows](dataframe-api.md#bounded-rolling-window).
+Window frames, head-dropping slices and their pickle round-trips produce the same
+float64 values bit for bit as `exec` on the full history, including finite prices
+whose intermediate seed sums, differences or volatility exceed float64.
+On ordinary inputs, checkpoint work scales with the newly discarded complete rows
+times the size of the declared period range. Large banks advance their independent
+periods in parallel. MAMA shares a single recursion across all periods greater
+than one. See [bounded rolling windows](dataframe-api.md#bounded-rolling-window).
 
 Cached recursions record a checkpoint every 512 rows during computation, including
 the states of finite-window children in a recursive expression. A purely finite-window

@@ -95,22 +95,31 @@ fn price_change(prev: f64, next: f64) -> f64 {
 #[inline]
 fn kama_bar<const BOUNDED: bool>(data: &[f64], period: usize, today: usize, k: &mut KamaState) -> f64 {
     if today != period {
-        k.sum_roc1.sub(change(data, today - period)); // drop the oldest 1-bar change
-        k.sum_roc1.add(change(data, today)); // add the newest
+        k.sum_roc1.slide(change(data, today - period), change(data, today));
     }
     if today == period || !k.sum_roc1.is_exact() {
         k.sum_roc1 = volatility(data, today, period);
     }
-    let period_roc = data[today] - data[today - period];
-    let sum_roc1 = k.sum_roc1.value();
+    let start = today - period;
+    k.kama = kama_step::<BOUNDED>(k.kama, data[today], data[start], k.sum_roc1.value(),
+        || &data[start..=today]);
+    k.kama
+}
+
+/// Advance the adaptive average once its window's change sum has been updated.
+/// The full pass, scalar resumes and the period bank use the same efficiency and EMA.
+#[inline(always)]
+fn kama_step<'a, const BOUNDED: bool>(
+    prev: f64, x: f64, old: f64, sum_roc1: f64, window: impl FnOnce() -> &'a [f64],
+) -> f64 {
+    let period_roc = x - old;
     let sc = if BOUNDED || (sum_roc1.is_finite() && period_roc.is_finite()) {
         kama_sc(period_roc, sum_roc1)
     } else {
-        kama_sc_wide(&data[today - period..=today])
+        kama_sc_wide(window())
     };
     // TA-Lib's `((price − prev)·sc) + prev`: the EMA step with the adaptive constant.
-    k.kama = smoothing::ema(k.kama, data[today], sc);
-    k.kama
+    if BOUNDED { smoothing::ema_plain(prev, x, sc) } else { smoothing::ema(prev, x, sc) }
 }
 
 fn volatility(data: &[f64], row: usize, period: usize) -> Csum {
@@ -154,14 +163,14 @@ pub(super) fn advance_periods(
     states: &mut [f64],
 ) {
     if bounded {
-        advance_as::<false>(lo, lookback, data, cursor, states);
-    } else {
         advance_as::<true>(lo, lookback, data, cursor, states);
+    } else {
+        advance_as::<false>(lo, lookback, data, cursor, states);
     }
 }
 
 #[inline(never)]
-fn advance_as<const WIDE: bool>(
+fn advance_as<const BOUNDED: bool>(
     lo: usize, lookback: usize, data: &[f64], cursor: Option<usize>, states: &mut [f64],
 ) {
     let [mut averages, mut sums, mut comps]: [Vec<_>; KAMA_STATE] =
@@ -180,24 +189,25 @@ fn advance_as<const WIDE: bool>(
             }
         }
         averages.fill(data[lookback - 1]);
-        let old = &data[lookback - hi..=lookback - lo];
+        let start = lookback - hi;
+        let oldest = &data[start..=lookback - lo];
         if bad {
             repair_row(&mut averages, &mut sums, &mut comps, data, lookback, lo);
         } else {
-            advance_row::<WIDE>(&mut averages, &sums, &comps, data[lookback], old);
+            advance_row::<BOUNDED>(&mut averages, &sums, &comps, data[lookback], oldest,
+                || &data[start..=lookback]);
         }
         lookback + 1
     });
     for row in from..data.len() {
         let x = data[row];
         let newest = change(data, row);
-        let oldest = &data[row - hi..=row - lo];
-        let prior = &data[row - hi - 1..row - lo];
+        let start = row - hi;
+        let oldest = &data[start..=row - lo];
+        let prior = &data[start - 1..row - lo];
         let mut bad = false;
         for (((sum, comp), &old), &prev) in sums.iter_mut().zip(&mut comps).zip(oldest.iter().rev()).zip(prior.iter().rev()) {
-            let (s, c, dropped) = Csum::add_words(*sum, *comp, -price_change(prev, old));
-            let (s, c, added) = Csum::add_words(s, c, newest);
-            let exact = dropped & added;
+            let (s, c, exact) = Csum::slide_words(*sum, *comp, price_change(prev, old), newest);
             *sum = s;
             *comp = if exact { c } else { f64::NAN };
             bad |= !exact;
@@ -205,7 +215,7 @@ fn advance_as<const WIDE: bool>(
         if bad {
             repair_row(&mut averages, &mut sums, &mut comps, data, row, lo);
         } else {
-            advance_row::<WIDE>(&mut averages, &sums, &comps, x, oldest);
+            advance_row::<BOUNDED>(&mut averages, &sums, &comps, x, oldest, || &data[start..=row]);
         }
     }
     for (i, state) in states.chunks_exact_mut(KAMA_STATE).enumerate() {
@@ -214,12 +224,22 @@ fn advance_as<const WIDE: bool>(
 }
 
 #[inline(always)]
-fn advance_row<const WIDE: bool>(
+fn advance_row<'a, const BOUNDED: bool>(
     averages: &mut [f64], sums: &[f64], comps: &[f64], x: f64, oldest: &[f64],
+    window: impl FnOnce() -> &'a [f64],
 ) {
-    for (((prev, sum), comp), old) in averages.iter_mut().zip(sums).zip(comps).zip(oldest.iter().rev()) {
-        let sc = kama_sc(x - old, sum + comp);
-        *prev = if WIDE { smoothing::ema(*prev, x, sc) } else { smoothing::ema_plain(*prev, x, sc) };
+    let lanes = averages.iter_mut().zip(sums).zip(comps).zip(oldest.iter().rev());
+    if BOUNDED {
+        // Without a window index, the bounded updates can vectorize across periods.
+        for (((prev, sum), comp), &old) in lanes {
+            *prev = kama_step::<true>(*prev, x, old, sum + comp, || &[]);
+        }
+    } else {
+        let window = window();
+        let last = oldest.len() - 1;
+        for (i, (((prev, sum), comp), &old)) in lanes.enumerate() {
+            *prev = kama_step::<false>(*prev, x, old, sum + comp, || &window[last - i..]);
+        }
     }
 }
 
@@ -240,7 +260,8 @@ fn repair_row(
         } else {
             *sum + *comp
         };
-        *prev = smoothing::ema(*prev, x, kama_sc(x - data[row - period], total));
+        let start = row - period;
+        *prev = kama_step::<false>(*prev, x, data[start], total, || &data[start..=row]);
     }
 }
 

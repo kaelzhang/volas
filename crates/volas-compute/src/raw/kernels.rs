@@ -326,7 +326,7 @@ pub(crate) fn cascade_warmup<const S: usize>(
 
 /// Finish a cascade's ordered seed sum, using its scaled sum if it overflowed.
 #[inline(always)]
-pub(crate) fn cascade_seed_mean(sum: f64, low: f64, period: usize) -> f64 {
+fn cascade_seed_mean(sum: f64, low: f64, period: usize) -> f64 {
     let mean = sum / period as f64;
     if mean.is_finite() { mean } else { crate::range::raise(low / period as f64) }
 }

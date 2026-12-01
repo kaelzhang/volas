@@ -181,6 +181,23 @@ impl Csum {
         self.add(-x);
     }
 
+    /// Drop the outgoing term before adding the incoming term.
+    #[inline(always)]
+    pub(crate) fn slide(&mut self, outgoing: f64, incoming: f64) {
+        let (sum, comp, exact) = Self::slide_words(self.sum, self.comp, outgoing, incoming);
+        self.sum = sum;
+        self.comp = comp;
+        self.exact &= exact;
+    }
+
+    /// The same slide over independently stored sum and error words.
+    #[inline(always)]
+    pub(crate) fn slide_words(sum: f64, comp: f64, outgoing: f64, incoming: f64) -> (f64, f64, bool) {
+        let (sum, comp, dropped) = Self::add_words(sum, comp, -outgoing);
+        let (sum, comp, added) = Self::add_words(sum, comp, incoming);
+        (sum, comp, dropped & added)
+    }
+
     /// Add another compensated sum — both its words, so none of its low-order bits is
     /// lost to rounding its value first. Exact only if `other` is.
     #[inline(always)]

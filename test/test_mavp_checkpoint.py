@@ -10,6 +10,7 @@ import pytest
 from volas import DataFrame
 
 PATHS = ("window", "iloc", "pickle")
+RECURSIVE_TYPES = [1, 3, 4, 6, 7, 8]
 
 
 def assert_release_cpu_budget(path, elapsed_ms):
@@ -102,7 +103,7 @@ def test_wide_recursive_mavp_second_compaction_cpu_budget():
 
 
 @pytest.mark.parametrize("path", PATHS)
-@pytest.mark.parametrize("kind", [1, 3, 4, 6, 7, 8])
+@pytest.mark.parametrize("kind", RECURSIVE_TYPES)
 @pytest.mark.parametrize("missing", [False, True])
 @pytest.mark.parametrize("nested", [False, True])
 def test_recursive_mavp_checkpoint_matches_full_exec(path, kind, missing, nested):
@@ -128,7 +129,63 @@ def test_recursive_mavp_checkpoint_matches_full_exec(path, kind, missing, nested
         equal_bits(frame[directive].to_numpy(), expected[-len(frame):])
 
 
-@pytest.mark.parametrize("kind", [1, 3, 4, 6, 7, 8])
+def extreme_prices(steps, magnitude):
+    prices = 0.75 + (steps * 13 % 17) / 32
+    prices = np.ldexp(prices, 664 if magnitude == "large" else 1023)
+    if magnitude == "opposite-sign":
+        prices[1::2] *= -1
+    return prices
+
+
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize("kind", RECURSIVE_TYPES)
+@pytest.mark.parametrize("magnitude", ["large", "positive-wide", "opposite-sign"])
+def test_recursive_mavp_checkpoint_matches_full_exec_at_extreme_magnitudes(path, kind, magnitude):
+    rows, hi = 1_200, 16
+    steps = np.arange(rows + 4)
+    prices = extreme_prices(steps, magnitude)
+    volume = np.ldexp(1.0 + (steps % 7) / 8, 664)
+    periods = np.resize([3., 5., 8.], len(prices))
+    periods[rows:] = [hi, 11., 2., 1.]
+    data = {"close": prices, "volume": volume, "p": periods}
+    directive = f"mavp:1,{hi},{kind}@close,p"
+
+    frame = boundary(path, {k: v[:rows] for k, v in data.items()}, directive)()
+    state = frame.__reduce__()[1][0]
+    assert state["origin"] > 0
+    checkpoint = state["computed"][0]["checkpoint"]
+    assert checkpoint is not None and checkpoint["state"].size > 0
+
+    for stop in range(rows, len(prices) + 1):
+        if stop > rows:
+            frame.append({k: v[stop - 1] for k, v in data.items()})
+        expected = DataFrame({k: v[:stop] for k, v in data.items()}).exec(directive, dtype="float64")
+        equal_bits(frame[directive].to_numpy(), expected[-len(frame):])
+
+
+@pytest.mark.parametrize("magnitude", ["positive-wide", "opposite-sign"])
+def test_kama_checkpoint_recovers_extremes_that_arrive_between_compactions(magnitude):
+    window, hi = 100, 16
+    capacity = window + hi
+    stop = 3 * capacity
+    prices, periods = make_data(stop)
+    prices[capacity:] = extreme_prices(np.arange(len(prices) - capacity), magnitude)
+    periods[:stop] = 3.
+    periods[stop] = hi
+    directive = f"mavp:2,{hi},6@close,p"
+    frame = DataFrame(columns(prices, periods, capacity), window=window, max_lookback=[directive])
+    for row in range(capacity, stop - 1):
+        append_at(frame, prices, periods, row)
+    assert frame.__reduce__()[1][0]["origin"] == capacity
+
+    append_at(frame, prices, periods, stop - 1)
+    assert frame.__reduce__()[1][0]["origin"] == 2 * capacity
+    append_at(frame, prices, periods, stop)
+    expected = DataFrame(columns(prices, periods, stop + 1)).exec(directive, dtype="float64")
+    equal_bits(frame[directive].to_numpy(), expected[-len(frame):])
+
+
+@pytest.mark.parametrize("kind", RECURSIVE_TYPES)
 def test_recursive_mavp_advances_a_checkpoint_from_before_warmup(kind):
     initial, stop, hi = 1_000, 1_400, 40
     prices, periods = make_data(stop)

@@ -287,6 +287,8 @@ ValueError: cannot compute 'ema:10' on this windowed frame: each of its values d
 
 把一个 frame 复制进窗口（`DataFrame(df, window=..., max_lookback=...)`）时，它携带的缓存列只有在窗口能精确保持时才会保留（在 margin 之内，且不是没有携带状态能覆盖的递归）；否则构造报错。
 
+递归 `mavp` 的检查点会保留尚未使用的周期，有限价格的中间计算溢出时也可精确续算。参见[检查点与刷新成本](docs/directives.md#refresh-cost)。
+
 整列赋值（`wf['x'] = values`，标量、数组或与可见行对齐的 Series）只写入可见行：隐藏 margin 保留它持有的历史——即该列自己的值，精确转换为新值的 dtype（无法精确容纳的值，包括 `float32` 舍入，会抛出 `TypeError`），新列则为缺失值。
 
 由另一个 frame 的尾部构造的窗口（`DataFrame(df.iloc[-50:], window=..., ...)`）会从该尾部携带的状态继续其中的递归列：append 时精确。它的检查点与前导行保留了所需的历史，因此写入可见行之后仍能精确重算。
