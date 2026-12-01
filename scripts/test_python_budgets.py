@@ -17,6 +17,7 @@ from build_config import run_child
 
 REQUIRED = {
     'entry_budget::explicit_export_queries_missing_only_when_needed',
+    'entry_budget::fill_into_allocates_only_the_numpy_borrow',
     'entry_budget::no_override_constructor_takes_one_snapshot',
 }
 

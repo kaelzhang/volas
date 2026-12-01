@@ -234,7 +234,7 @@ def test_reductions_over_window_only():
 
 
 # --------------------------------------------------------------------------- #
-# fill_into — zero-allocation feature export                                   #
+# fill_into — export into a preallocated array                                 #
 # --------------------------------------------------------------------------- #
 
 def test_fill_into_matches_to_numpy():
@@ -281,10 +281,13 @@ def test_fill_into_shape_mismatch_raises():
         wf.fill_into(np.empty((4, 5), dtype=np.float32))
 
 
-def test_fill_into_string_column_rejected():
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+def test_fill_into_string_column_rejected(dtype):
     df = DataFrame({'a': [1.0, 2.0], 's': ['x', 'y']}, window=2, max_lookback=0)
+    out = np.full((2, 2), -1, dtype=dtype)
     with pytest.raises(ValueError, match="string column"):
-        df.fill_into(np.empty((2, 2), dtype=np.float32))
+        df.fill_into(out)
+    assert np.all(out == -1)
 
 
 def test_fill_into_bad_dtype_rejected():
@@ -308,6 +311,64 @@ def test_fill_into_unbounded_frame():
     out = np.empty((8, 1), dtype=np.float64)
     df.fill_into(out, columns=['close'])
     assert same_exact(out[:, 0], data['close'])
+
+
+@pytest.mark.parametrize('source', ['float64', 'float32', 'int64', 'int32', 'bool', 'datetime64[ns]'])
+@pytest.mark.parametrize('dest, bits', [(np.float32, np.uint32), (np.float64, np.uint64)])
+@pytest.mark.parametrize('missing', [False, True])
+@pytest.mark.parametrize('window', [None, 3])
+def test_fill_into_native_values_match_float64_export(source, dest, bits, missing, window):
+    values = {
+        'float64': [10., -0., 1.5, -2.5],
+        'float32': [10., -0., 1.5, -2.5],
+        # This rounds differently if cast directly from int64 to float32.
+        'int64': [10, -(2**63), 2**62 + 2**38 + 1, 2**63 - 1],
+        'int32': [10, -(2**31), 2**24 + 1, 2**31 - 1],
+        'bool': [False, True, False, True],
+        'datetime64[ns]': [10, -1, 2**62 + 2**38 + 1, 2**63 - 1],
+    }[source]
+    if source == 'datetime64[ns]':
+        values = np.array(values, dtype=source)
+        if missing:
+            values[2] = np.datetime64('NaT', 'ns')
+    elif missing:
+        values[2] = None
+    df = DataFrame({'x': values, 'y': values}, dtype=source, window=window,
+                   max_lookback=1 if window else None)
+    assert df['x'].dtype == source
+    # The allocating float64 export is the legacy conversion oracle.
+    expected = df.to_numpy(dtype='float64').astype(dest)
+    out = np.empty(df.shape, dtype=dest, order='F')[::-1, ::-1]
+    df.fill_into(out)
+    np.testing.assert_array_equal(out.view(bits), expected.view(bits))
+
+
+@pytest.mark.parametrize('selection', [list, tuple, np.array])
+def test_fill_into_keeps_named_order_duplicates_and_atomic_errors(selection):
+    df = DataFrame({'a': [1, 2, 3], 'b': [4, 5, 6], 's': ['x', 'y', 'z']})
+    wide = np.full((3, 6), -1., dtype=np.float32)
+    out = wide[:, ::2]
+    df.fill_into(out, columns=selection(['b', 'a', 'b']))
+    np.testing.assert_array_equal(wide, [[4, -1, 1, -1, 4, -1],
+                                         [5, -1, 2, -1, 5, -1],
+                                         [6, -1, 3, -1, 6, -1]])
+    before = wide.copy()
+    with pytest.raises(KeyError, match='missing'):
+        df.fill_into(out, columns=selection(['a', 's', 'missing']))
+    with pytest.raises(ValueError, match='string column'):
+        df.fill_into(out, columns=selection(['a', 'b', 's']))
+    np.testing.assert_array_equal(wide, before)
+
+
+@pytest.mark.parametrize('dest, bits', [(np.float32, np.uint32), (np.float64, np.uint64)])
+def test_fill_into_preserves_float32_conversion_bits(dest, bits):
+    values = np.array([0x7f800123, 0xffc00123, 0x80000000, 0x7f800000], dtype=np.uint32).view(np.float32)
+    df = DataFrame({'x': values})
+    out = np.empty(df.shape, dtype=dest)
+    with np.errstate(invalid='ignore'):
+        expected = df.to_numpy(dtype='float64').astype(dest)
+    df.fill_into(out)
+    np.testing.assert_array_equal(out.view(bits), expected.view(bits))
 
 
 # --------------------------------------------------------------------------- #

@@ -520,6 +520,12 @@ neither round-trips through `float64`), a **float** dtype is your sanctioned los
 opt-in (epoch-ns as float), and a `str` column rejects any **numeric** dtype (it has
 no numeric meaning — use `dtype="object"`). This mirrors `pandas.DataFrame.to_numpy`.
 
+`DataFrame.fill_into(out)` writes into a preallocated float32 or float64 matrix.
+It applies the float64 conversion rules before narrowing to float32 and maps
+missing cells to NaN. The export uses no temporary storage that grows with the
+frame's rows or columns. See the [DataFrame API](docs/dataframe-api.md#fill_intoout-columnsnone--write-into-a-preallocated-array)
+for writable-borrow and column-selection bookkeeping.
+
 `np.asarray(df)` and `np.array(df)` use these same DataFrame export rules.
 Like Series, DataFrame raises `ValueError` for an explicit `copy=False`.
 

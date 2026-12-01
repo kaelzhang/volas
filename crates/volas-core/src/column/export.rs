@@ -1,6 +1,7 @@
 //! Typed export dispatch belongs to Column. Consumers receive only the selected
 //! buffer, never a second Column descriptor to match or move.
 use super::*;
+use std::ops::Range;
 
 /// A consumer of a column's typed storage. Numeric buffers are transferred on
 /// consuming export; validity stays read-only.
@@ -41,6 +42,79 @@ pub trait ColumnBorrowExport {
     fn str(self, values: &StrBuffer, validity: &Validity) -> Self::Output;
     /// Epoch nanosecond storage.
     fn datetime(self, values: &Buffer<i64>) -> Self::Output;
+}
+
+/// Consume a column's float64 projection directly from its native storage.
+pub trait F64Export: Sized {
+    /// The consumer's result.
+    type Output;
+    /// Consume the projected cells in row order.
+    fn write(self, values: impl ExactSizeIterator<Item = f64>) -> Self::Output;
+    /// Consume float32 cells, with the same result as widening them first.
+    #[inline]
+    fn write_f32(self, values: &[f32]) -> Self::Output {
+        self.write(values.iter().map(|&x| f64::from(x)))
+    }
+}
+
+pub(super) struct CollectF64;
+
+impl F64Export for CollectF64 {
+    type Output = Vec<f64>;
+
+    fn write(self, values: impl ExactSizeIterator<Item = f64>) -> Self::Output {
+        values.collect()
+    }
+}
+
+#[inline]
+fn export_valid_f64<T: Copy, E: F64Export>(
+    values: &[T],
+    validity: &Validity,
+    range: Range<usize>,
+    widen: impl Fn(T) -> f64,
+    export: E,
+) -> E::Output {
+    let start = range.start;
+    let values = values[range].iter().copied();
+    if validity.has_nulls() {
+        export_masked_f64(values, validity, start, widen, export)
+    } else {
+        export.write(values.map(widen))
+    }
+}
+
+#[cold]
+fn export_masked_f64<T, E: F64Export>(
+    values: impl ExactSizeIterator<Item = T>,
+    validity: &Validity,
+    start: usize,
+    widen: impl Fn(T) -> f64,
+    export: E,
+) -> E::Output {
+    export.write(values.enumerate().map(|(i, value)| {
+        if validity.is_valid(start + i) { widen(value) } else { f64::NAN }
+    }))
+}
+
+impl Column {
+    /// Read an in-bounds row range as float64, without allocating a column.
+    /// Bool becomes 0/1, datetime becomes epoch nanoseconds, and null / NaT or
+    /// string values become NaN. The consumer may narrow the float64 values.
+    #[inline]
+    pub fn export_f64<E: F64Export>(&self, range: Range<usize>, export: E) -> E::Output {
+        match &self.data {
+            ColumnData::F64(v) => export.write(v.as_slice()[range].iter().copied()),
+            ColumnData::F32(v) => export.write_f32(&v.as_slice()[range]),
+            ColumnData::Bool(v, valid) => export_valid_f64(v, valid, range, |x| (x as u8) as f64, export),
+            ColumnData::I64(v, valid) => export_valid_f64(v, valid, range, |x| x as f64, export),
+            ColumnData::I32(v, valid) => export_valid_f64(v, valid, range, |x| x as f64, export),
+            ColumnData::Datetime(v) => export.write(
+                v.as_slice()[range].iter().map(|&x| if x == i64::MIN { f64::NAN } else { x as f64 }),
+            ),
+            ColumnData::Str(..) => export.write(std::iter::repeat_n(f64::NAN, range.len())),
+        }
+    }
 }
 
 impl Column {

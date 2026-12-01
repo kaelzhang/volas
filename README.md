@@ -220,6 +220,12 @@ df.to_numpy()                    # 2-D ndarray (rows x columns)
 
 `np.asarray(df, dtype=...)` follows the same dtype and missing-value rules as
 `df.to_numpy()`. The NumPy export allocates, so `copy=False` raises `ValueError`.
+Use `df.fill_into(out, columns=names)` to write native column values into a
+preallocated float32 or float64 array, with no temporary storage that grows
+with the frame's rows or columns. With exact labels in a built-in list or tuple,
+the only export allocation registers the writable NumPy borrow. Equivalent
+directive spellings can allocate during parsing, and other supported iterables
+are snapshotted once. See the [DataFrame API](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#fill_intoout-columnsnone--write-into-a-preallocated-array).
 
 [Cumulation](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md) accepts empty datetime frames and applies the
 requested aggregation rules. At the same time frame, an identical effective spec

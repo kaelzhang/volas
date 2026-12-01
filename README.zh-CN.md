@@ -291,13 +291,13 @@ ValueError: cannot compute 'ema:10' on this windowed frame: each of its values d
 
 由另一个 frame 的尾部构造的窗口（`DataFrame(df.iloc[-50:], window=..., ...)`）会从该尾部携带的状态继续其中的递归列：append 时精确。它的检查点与前导行保留了所需的历史，因此写入可见行之后仍能精确重算。
 
-#### `fill_into(out, columns=None)`——零分配特征导出
+#### `fill_into(out, columns=None)`——写入预分配数组
 
-`fill_into` 把窗口的值**就地**写进**你自己**持有的 NumPy 数组，每次调用零分配。它是实盘推理循环的「导出」一半：配上一块预分配 buffer，`append → fulfill → fill_into → 推理` 的循环每根 bar 零分配（不同于 `to_numpy` 每次都新建一整块矩阵）。
+`fill_into` 把可见行的值直接写进你预先分配的 NumPy 数组，导出无需随行数或列数增长的临时存储。每次成功调用都登记 NumPy 数组的可写借用。解析等价的 directive 拼写时可能分配内存，通过内建列表和元组之外的受支持可迭代对象传入 `columns` 时，会对提供的列名取一次快照。
 
 契约：
 
-- **只导出已缓存的列，且按其规范化（canonical）的 directive 名匹配**。directive 列必须**先 materialize**——访问它一次并把列名读回来（`name = wf['atr:14'].name`），因为缓存的 directive 是以规范化形式存储的（例如 `'MA: 5'` → `'ma:5'`），**不一定等于你传入的字符串**，而 `columns=` 按存储的确切列名匹配。（在 `max_lookback=['atr:14']` 中声明的 directive 会在构造时缓存；`fill_into` 导出已缓存的值、从不现场计算。）
+- **只导出已存在的列**。先通过 `name = wf['atr:14'].name` 生成指标列并取得存储的确切列名，在实盘循环中用该名称或 `df.columns` 中的名称选择列。等价的 directive 写法仍指向同一列。在 `max_lookback=['atr:14']` 中声明的 directive 会在构造时缓存，`fill_into` 直接读取列的原生存储。
 - **`out`** 必须是 `float32` **或** `float64` 二维数组，形状**严格等于** `(len(df), k)`，其中 `k` 是导出的列数（尊重 strides，非连续、反向或 Fortran-order 视图也可）。形状或 dtype 不符会报错。`fill_into` 直接写这块数组，所以它必须可写：只读数组（`np.broadcast_to` 视图、`flags.writeable = False`）、内存不是按整元素对齐排布的数组（紧凑结构体的字段、从奇数偏移读出的缓冲区），或通过两个下标到达同一元素的数组（零步长或互相重叠的步长，`np.lib.stride_tricks.as_strided` 可造出），会抛 `ValueError`，数组保持原样。
 - **`columns`** 按顺序选择要导出的列（默认全部列）。**字符串列没有浮点含义、会被拒绝**——在 `columns=` 里只列出数值列以排除它。
 - **缺失 / NA 单元格写为 `NaN`**。
@@ -320,7 +320,7 @@ for bar in feed:
     wf.fulfill()                      # 导出前刷新 atr 的脏尾部
     if not wf.ready or len(wf) < 30:
         continue                      # 预热中：指标未生效 / buf 还不是 (30, k)
-    wf.fill_into(buf, columns=COLS)   # 把 30×5 窗口零分配写进 buf
+    wf.fill_into(buf, columns=COLS)   # 把 30×5 窗口直接写进 buf
     prediction = model(buf)           # 每根 bar 都喂给模型同一块内存
 ```
 
