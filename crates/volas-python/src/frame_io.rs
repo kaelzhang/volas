@@ -288,7 +288,8 @@ impl PyDataFrame {
 
     /// Export as a `pyarrow.Table` (zero-copy where dtypes match; requires pyarrow).
     pub(crate) fn to_arrow<'py>(slf: &Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        py.import("pyarrow")?.call_method1("table", (slf,))
+        py.import(pyo3::intern!(py, "pyarrow"))?
+            .call_method1(pyo3::intern!(py, "table"), (slf,))
     }
 
     /// The frame as a 2-D NumPy array (pandas `to_numpy`). `to_numpy` is an export
