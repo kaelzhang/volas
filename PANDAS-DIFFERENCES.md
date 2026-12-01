@@ -860,6 +860,8 @@ WVAD and the AD close-location indicators retain subnormal
 price differences.
 Candlestick patterns also recover signals when finite OHLC data would overflow
 an intermediate body, shadow, range, or threshold.
+Cached recursive MAVP uses the same overflow recovery through its
+[history checkpoints](docs/directives.md#refresh-cost).
 See the [indicator input reference](docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way).
 
 ### Integer overflow raises

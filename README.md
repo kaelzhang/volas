@@ -131,6 +131,7 @@ entry below links into its guide.
 - [Cumulation and DatetimeIndex](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#cumulation-and-datetimeindex)
 - [TimeFrame](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#timeframe)
 - [Syntax of directive](https://github.com/kaelzhang/volas/blob/main/docs/directives.md#syntax-of-directive)
+- [Recursive MAVP checkpoints and refresh cost](https://github.com/kaelzhang/volas/blob/main/docs/directives.md#refresh-cost)
 - [Indexing & selection](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#indexing--selection)
 - [Writing & assignment](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#writing--assignment)
 - [Timezones](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#timezones)

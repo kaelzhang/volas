@@ -1,6 +1,7 @@
 //! State-only capture of a bank of recursive moving averages over one series.
 
 use super::{MaKind, MaStage, RecursiveKind};
+use crate::raw::kernels;
 use crate::raw::smoothing::{self, Weighted};
 
 impl MaStage {
@@ -176,40 +177,25 @@ fn warmup<const S: usize, const WEIGHTED: bool>(
     }
 }
 
-// The same row-first warm-up for rare inputs that may overflow a seed sum.
-// Like cascade_warmup, accumulate a scaled sum and skip internal NaNs while
-// seeding; keep the ordinary state arrays and vector loops free of those checks.
+// For inputs that can overflow a seed or step, use each kernel's own warm-up
+// on the aligned input ending at the common seed row.
 #[cold]
 #[inline(never)]
 fn warmup_wide<const S: usize, const WEIGHTED: bool>(
     lo: usize, lookback: usize, data: &[f64], factors: &[f64], stages: &mut [Vec<f64>; S],
 ) {
-    let n = factors.len();
-    let mut sums = vec![[0.0; S]; n];
-    let mut low = vec![[0.0; S]; n];
-    let mut counts = vec![[0; S]; n];
-    for (row, &raw) in data[..=lookback].iter().enumerate() {
-        let start = (lookback - row).div_ceil(S) + 1;
-        for i in start.saturating_sub(lo)..n {
-            let p = lo + i;
-            let mut term = raw;
-            for s in 0..S {
-                let slot = &mut stages[s][i];
-                let count = &mut counts[i][s];
-                if *count == p {
-                    *slot = ema::<WEIGHTED, true>(*slot, term, factors[i]);
-                    term = *slot;
-                } else if !term.is_nan() {
-                    sums[i][s] += term;
-                    low[i][s] += crate::range::lower(term);
-                    *count += 1;
-                    if *count == p {
-                        *slot = crate::raw::kernels::cascade_seed_mean(sums[i][s], low[i][s], p);
-                        term = *slot;
-                    } else {
-                        term = f64::NAN;
-                    }
-                }
+    for (i, &k) in factors.iter().enumerate() {
+        let period = lo + i;
+        let input = &data[lookback - S * (period - 1)..=lookback];
+        if S == 1 {
+            let (_, mean) = kernels::sma_seed(input, period).expect("complete EMA seed");
+            stages[0][i] = mean;
+        } else {
+            let step = |prev, x| ema::<WEIGHTED, true>(prev, x, k);
+            let (_, seeded) = kernels::cascade_warmup::<S>(input, period, false, step)
+                .expect("complete cascade seed");
+            for (stage, value) in stages.iter_mut().zip(seeded) {
+                stage[i] = value;
             }
         }
     }
