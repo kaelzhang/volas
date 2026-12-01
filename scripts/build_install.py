@@ -20,6 +20,11 @@ else:
 MANIFEST = "volas-build.json"
 
 
+def _installed_site():
+    """The interpreter's installation directory for the binary volas wheel."""
+    return Path(sysconfig.get_path("platlib"))
+
+
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
@@ -68,7 +73,7 @@ def installed_release(root):
     None when no release-owner install is present (for example after maturin
     develop). A release from other sources is never a test subject.
     """
-    path = Path(sysconfig.get_path("purelib")) / MANIFEST
+    path = _installed_site() / MANIFEST
     if not path.exists():
         return None
     snapshot = path.read_bytes()
@@ -115,7 +120,7 @@ def install(data):
         check=True,
     )
     verify(data)
-    publish(Path(sysconfig.get_path("purelib")), data)
+    publish(_installed_site(), data)
 
 
 if __name__ == "__main__":
