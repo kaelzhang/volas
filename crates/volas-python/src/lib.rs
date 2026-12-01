@@ -314,8 +314,49 @@ fn _directive_facts<'py>(
     Ok(facts)
 }
 
+// These types are created by volas factories and accessors. Own the constructor
+// error at the binding boundary so it is the same for every direct call.
+macro_rules! factory_only {
+    ($($class:ty),+ $(,)?) => {$(
+        #[pymethods]
+        impl $class {
+            #[new]
+            #[classmethod]
+            #[pyo3(signature = (*_args, **_kwargs), text_signature = None)]
+            fn reject_new(
+                class: &Bound<'_, pyo3::types::PyType>,
+                _args: &Bound<'_, pyo3::types::PyTuple>,
+                _kwargs: Option<&Bound<'_, pyo3::types::PyDict>>,
+            ) -> PyResult<Self> {
+                let name = class.name()?;
+                Err(PyTypeError::new_err(format!("No constructor defined for {name}")))
+            }
+        }
+    )+};
+}
+
+factory_only!(
+    PySeries,
+    PyRow,
+    PyTimeFrame,
+    NaType,
+    DataFrameILoc,
+    DataFrameLoc,
+    DataFrameIat,
+    DataFrameAt,
+    SeriesILoc,
+    SeriesLoc,
+    window::PyRolling,
+    window::PyExpanding,
+    window::PyEwm,
+    dt::PyDt,
+    PyRollingFrame,
+    PyExpandingFrame,
+    PyEwmFrame,
+);
+
 /// The compiled module backing the `volas` package.
-#[pymodule]
+#[pymodule(gil_used = true)]
 fn volas_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDataFrame>()?;
     m.add_class::<PySeries>()?;

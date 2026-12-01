@@ -28,12 +28,14 @@ pub(crate) enum Axis {
     Unknown(String),
 }
 
-impl<'py> FromPyObject<'py> for Axis {
-    fn extract_bound(ob: &Bound<'py, PyAny>) -> PyResult<Self> {
+impl<'py> FromPyObject<'_, 'py> for Axis {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
         if ob.is_none() {
             return Ok(Axis::Cells);
         }
-        if !is_bool_scalar(ob) {
+        if !is_bool_scalar(&ob) {
             match applies(ob.extract::<i64>())? {
                 Some(0) => return Ok(Axis::Index),
                 Some(1) => return Ok(Axis::Columns),

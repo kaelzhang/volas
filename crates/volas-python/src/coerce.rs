@@ -122,7 +122,7 @@ unsafe fn gathered<T: Plain>(data: *const u8, len: usize, stride: isize, swapped
 /// into Rust ([`NumpyInput`]); `None` for any other value. The array's dtype, shape,
 /// start and strides are read from the array object itself, never through Python.
 pub(crate) fn numpy_input<'py, T: Plain>(v: &Bound<'py, PyAny>) -> PyResult<Option<NumpyInput<'py, T>>> {
-    if let Ok(array) = v.downcast::<PyArray1<T>>() {
+    if let Ok(array) = v.cast::<PyArray1<T>>() {
         let reading = array.try_readonly()?;
         let (len, stride) = (array.len(), array.strides()[0]);
         if regular(array.data().cast_const(), len, stride) {
@@ -132,7 +132,7 @@ pub(crate) fn numpy_input<'py, T: Plain>(v: &Bound<'py, PyAny>) -> PyResult<Opti
         let values = unsafe { gathered(array.data().cast::<u8>(), len, stride, false) };
         return Ok(Some(NumpyInput(Admitted::Owned(values))));
     }
-    let Ok(array) = v.downcast::<PyUntypedArray>() else { return Ok(None) };
+    let Ok(array) = v.cast::<PyUntypedArray>() else { return Ok(None) };
     let dtype = array.dtype();
     let other_order = if cfg!(target_endian = "little") { b'>' } else { b'<' };
     let swapped = array.ndim() == 1
@@ -145,7 +145,9 @@ pub(crate) fn numpy_input<'py, T: Plain>(v: &Bound<'py, PyAny>) -> PyResult<Opti
     // SAFETY: the data pointer of a live NumPy array object; its own description says
     // `len` items of the size of `T` lie `stride` bytes apart from it, and nothing runs
     // Python (or writes the array) while they are read.
-    let values = unsafe { gathered((*array.as_array_ptr()).data.cast::<u8>().cast_const(), array.len(), array.strides()[0], true) };
+    let values = unsafe {
+        gathered((*array.as_array_ptr()).fields.data.cast::<u8>(), array.len(), array.strides()[0], true)
+    };
     Ok(Some(NumpyInput(Admitted::Owned(values))))
 }
 
@@ -155,7 +157,7 @@ pub(crate) fn numpy_input<'py, T: Plain>(v: &Bound<'py, PyAny>) -> PyResult<Opti
 /// holding any other byte is undefined behaviour — so the buffer is never seen as
 /// `&[bool]`: it is read as the bytes it is, at the array's own byte stride.
 pub(crate) fn numpy_bools(v: &Bound<'_, PyAny>) -> PyResult<Option<Vec<bool>>> {
-    let Ok(array) = v.downcast::<PyArray1<bool>>() else { return Ok(None) };
+    let Ok(array) = v.cast::<PyArray1<bool>>() else { return Ok(None) };
     let _reading = array.try_readonly()?;
     let (data, len, stride) = (array.data().cast::<u8>().cast_const(), array.len(), array.strides()[0]);
     if len == 0 {
@@ -204,7 +206,7 @@ fn aliased(shape: &[usize], strides: &[isize]) -> bool {
 /// filled. Any other layout — C or Fortran order, negative or skipping strides — is
 /// written in place.
 pub(crate) fn numpy_output<'py, T: Element>(out: &Bound<'py, PyAny>, what: &str) -> PyResult<Option<PyReadwriteArray2<'py, T>>> {
-    let Ok(array) = out.downcast::<PyArray2<T>>() else { return Ok(None) };
+    let Ok(array) = out.cast::<PyArray2<T>>() else { return Ok(None) };
     let size = std::mem::size_of::<T>() as isize;
     let whole = array.strides().iter().all(|s| s % size == 0);
     if !(array.data() as usize).is_multiple_of(std::mem::align_of::<T>()) || !whole {
@@ -226,7 +228,7 @@ pub(crate) fn numpy_output<'py, T: Element>(out: &Bound<'py, PyAny>, what: &str)
 /// object — the one place NumPy's time-unit vocabulary is read.
 pub(crate) fn numpy_time_unit(obj: &Bound<'_, PyAny>, kind: &str) -> PyResult<Option<(String, i64)>> {
     // an array's own dtype (no subclass property stands in for it); a scalar's attribute
-    let dtype = match obj.downcast::<PyUntypedArray>() {
+    let dtype = match obj.cast::<PyUntypedArray>() {
         Ok(array) => array.dtype().into_any(),
         Err(_) => match obj.getattr("dtype") {
             Ok(dtype) => dtype,
@@ -253,7 +255,7 @@ fn numpy_time_counts<'py>(array: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAn
         kwargs.set_item("copy", false)?;
         Ok(kwargs)
     };
-    let Ok(ndarray) = array.downcast::<PyUntypedArray>() else {
+    let Ok(ndarray) = array.cast::<PyUntypedArray>() else {
         let native = array.getattr("dtype")?.call_method1("newbyteorder", ("=",))?;
         return array.call_method("astype", (native,), Some(&not_copied()?))?.call_method1("view", ("int64",));
     };
@@ -394,7 +396,7 @@ fn masked_typed_column(t: &Bound<'_, pyo3::types::PyTuple>) -> PyResult<Option<C
 pub(crate) fn applies<T>(converted: PyResult<T>) -> PyResult<Option<T>> {
     match converted {
         Ok(value) => Ok(Some(value)),
-        Err(error) => Python::with_gil(|py| {
+        Err(error) => Python::attach(|py| {
             let mismatch = error.is_instance_of::<PyTypeError>(py) || error.is_instance_of::<PyOverflowError>(py);
             if mismatch { Ok(None) } else { Err(error) }
         }),
@@ -402,7 +404,7 @@ pub(crate) fn applies<T>(converted: PyResult<T>) -> PyResult<Option<T>> {
 }
 
 pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
-    if let Ok(t) = v.downcast::<pyo3::types::PyTuple>() {
+    if let Ok(t) = v.cast::<pyo3::types::PyTuple>() {
         if let Some(c) = masked_typed_column(t)? {
             return Ok(c);
         }
@@ -477,7 +479,7 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     //  - a Decimal (exact-decimal intent; no object dtype to keep it).
     // And a list of datetime-like scalars builds a datetime column rather
     // than falling through to the generic error.
-    if let Ok(list) = v.downcast::<PyList>() {
+    if let Ok(list) = v.cast::<PyList>() {
         if let Some(col) = list_special_cases(list)? {
             return Ok(col);
         }
@@ -510,7 +512,7 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     }
     // A list may carry the `volas.NA` symbol itself (not `None`) — normalise it to
     // `None` and retry, so `to_list()` output round-trips back into a frame.
-    if let Ok(list) = v.downcast::<PyList>() {
+    if let Ok(list) = v.cast::<PyList>() {
         let py = v.py();
         let na_obj = na(py);
         let na_bound = na_obj.bind(py);
@@ -553,7 +555,7 @@ fn native_numeric_column(v: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
 /// every other value. A NumPy array is read by its own dtype, shape and methods — a
 /// subclass's overrides take no part; any other object with a `dtype` by its attributes.
 fn exact_array_kind(v: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
-    if let Ok(array) = v.downcast::<PyUntypedArray>() {
+    if let Ok(array) = v.cast::<PyUntypedArray>() {
         let dtype = array.dtype();
         return array_kind_column(v, dtype.kind(), dtype.itemsize(), Some(array.ndim()));
     }

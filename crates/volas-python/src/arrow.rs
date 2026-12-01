@@ -5,7 +5,6 @@
 use std::ffi::{c_void, CStr};
 
 use pyo3::exceptions::PyValueError;
-use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods, PyTuple};
 use volas_arrow::{
@@ -22,20 +21,12 @@ fn arrow_err(e: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(format!("Arrow C-Data interface error: {e}"))
 }
 
-fn capsule<'py, T: Send + 'static>(
-    py: Python<'py>,
-    value: T,
-    name: &CStr,
-) -> PyResult<Bound<'py, PyCapsule>> {
-    PyCapsule::new(py, value, Some(name.to_owned()))
-}
-
 /// `__arrow_c_schema__`: a lone `arrow_schema` capsule describing the column's dtype.
 pub(crate) fn column_c_schema<'py>(
     py: Python<'py>,
     col: &Column,
 ) -> PyResult<Bound<'py, PyCapsule>> {
-    capsule(py, column_to_c_schema(col).map_err(arrow_err)?, SCHEMA_NAME)
+    PyCapsule::new_with_value(py, column_to_c_schema(col).map_err(arrow_err)?, SCHEMA_NAME)
 }
 
 /// `__arrow_c_array__`: the `(schema, array)` capsule pair. Data is shared zero-copy;
@@ -45,8 +36,8 @@ pub(crate) fn column_c_array<'py>(
     col: &Column,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let (array, schema) = column_to_c_data(col).map_err(arrow_err)?;
-    let schema_cap = capsule(py, schema, SCHEMA_NAME)?;
-    let array_cap = capsule(py, array, ARRAY_NAME)?;
+    let schema_cap = PyCapsule::new_with_value(py, schema, SCHEMA_NAME)?;
+    let array_cap = PyCapsule::new_with_value(py, array, ARRAY_NAME)?;
     PyTuple::new(py, [schema_cap.into_any(), array_cap.into_any()])
 }
 
@@ -72,7 +63,7 @@ pub(crate) fn frame_c_stream<'py>(
     cols: &[Column],
     height: usize,
 ) -> PyResult<Bound<'py, PyCapsule>> {
-    capsule(py, frame_to_c_stream(names, cols, height).map_err(arrow_err)?, STREAM_NAME)
+    PyCapsule::new_with_value(py, frame_to_c_stream(names, cols, height).map_err(arrow_err)?, STREAM_NAME)
 }
 
 /// `(names, columns, height)` from any object exposing `__arrow_c_stream__` (a pyarrow
@@ -93,13 +84,13 @@ pub(crate) fn frame_from_arrow_obj(obj: &Bound<'_, PyAny>, copy: bool) -> PyResu
 /// CPython checks the expected name as it retrieves the payload. Reading the
 /// capsule's name separately is needed only to retain the error detail.
 fn capsule_pointer(cap: &Bound<'_, PyCapsule>, expected: &CStr) -> PyResult<*mut c_void> {
-    // SAFETY: the bound capsule and the static C string stay live across the call.
-    let ptr = unsafe { ffi::PyCapsule_GetPointer(cap.as_ptr(), expected.as_ptr()) };
-    if !ptr.is_null() {
-        return Ok(ptr);
-    }
-    let error = PyErr::fetch(cap.py());
-    let actual = cap.name()?;
+    let error = match cap.pointer_checked(Some(expected)) {
+        Ok(ptr) => return Ok(ptr.as_ptr()),
+        Err(error) => error,
+    };
+    // SAFETY: the capsule lives throughout this check and string formatting. No
+    // Python code runs while the name is borrowed, and this module requires the GIL.
+    let actual = cap.name()?.map(|name| unsafe { name.as_cstr() });
     if actual == Some(expected) {
         return Err(error);
     }

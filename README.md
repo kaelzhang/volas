@@ -147,7 +147,7 @@ entry below links into its guide.
 pip install volas
 ```
 
-Requires Python >= 3.11. Wheels are published for Linux (x86_64 / aarch64),
+Requires CPython 3.11 through 3.15. Wheels are published for Linux (x86_64 / aarch64),
 macOS (x86_64 / arm64) and Windows (x86_64). For a local build from source, see
 [For Developers](https://github.com/kaelzhang/volas#for-developers).
 

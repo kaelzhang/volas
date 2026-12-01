@@ -6,6 +6,25 @@ changes and what to do when upgrading.
 
 ## Python package
 
+### CPython support is 3.11 through 3.15
+
+- Before: the installer could select the source distribution on CPython 3.15,
+  where the locked PyO3 could not build it.
+- Now: there are wheels for CPython 3.15 and metadata limits this release to
+  `>=3.11,<3.16`.
+- To do: use a supported CPython version when installing this release.
+
+### Argument type errors name the argument in a note
+
+- Before: a binding argument of the wrong type raised `TypeError` whose message
+  began with the argument name, for example `argument 'n': ...` from
+  `df.head("bad")`.
+- Now: the exception type and the reason are unchanged; the argument name is
+  attached as a note (`exc.__notes__`, `while processing 'n'`), not prefixed to
+  the message.
+- To do: match on the exception type, or read `__notes__` for the argument name,
+  rather than on the `argument '...':` prefix.
+
 ### Datetime columns export as UTC-aware instants
 
 Commit `3cebab6` (`feat(python)!`).

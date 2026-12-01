@@ -8,7 +8,7 @@ import sys
 import pytest
 
 from scripts import build_release as B
-from test.pgo_toolchain import ROOT, HOST, clean_env
+from test.pgo_toolchain import ROOT, HOST, PYO3_VERSION, clean_env
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -48,7 +48,7 @@ def linked_release(tmp_path_factory):
     (crate / "Cargo.toml").write_text(
         '[package]\nname="volas-python"\nversion="0.0.0"\nedition="2021"\n'
         '[lib]\nname="volas_rs"\ncrate-type=["cdylib"]\n'
-        '[dependencies]\npyo3={version="=0.25.1",features=["extension-module"]}\n'
+        f'[dependencies]\npyo3={{version="={PYO3_VERSION}",features=["extension-module"]}}\n'
     )
     (crate / "src/lib.rs").write_text(
         "use pyo3::prelude::*;\n#[pyfunction]\nfn value()->usize {42}\n"

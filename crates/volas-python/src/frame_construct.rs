@@ -36,7 +36,7 @@ impl PyDataFrame {
         // volas pandas-free at import. To build a DatetimeIndex from a column, parse it with
         // `to_datetime` then `set_index` (or use `read_csv`).
         let Ok(mut source) = data.extract::<PyRefMut<PyDataFrame>>() else {
-            let Ok(dict) = data.downcast::<PyDict>() else {
+            let Ok(dict) = data.cast::<PyDict>() else {
                 return Err(PyTypeError::new_err(
                     "DataFrame(data): data must be a dict of columns or a volas DataFrame \
                      (for a pandas DataFrame use DataFrame.from_pandas)",

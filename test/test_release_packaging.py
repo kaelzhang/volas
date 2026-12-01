@@ -10,9 +10,14 @@
 """
 
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tomllib
+
+import yaml
+
+from scripts.third_party_licenses import metadata
 
 ROOT = Path(__file__).resolve().parents[1]
 PYPROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text())
@@ -68,3 +73,29 @@ def test_the_third_party_notices_are_current_and_shipped():
     for crate in ("arrow-array", "pyo3", "numpy", "ndarray"):
         assert f"\n{crate} " in text, crate
     assert "\nvolas-core " not in text and "\npyo3-macros " not in text
+
+
+def test_python_metadata_matches_locked_pyo3_and_build_matrices():
+    ffi = next(package for package in metadata()["packages"] if package["name"] == "pyo3-ffi")
+    source = Path(ffi["manifest_path"]).with_name("build.rs").read_text()
+    supported = source.split("const SUPPORTED_VERSIONS_CPYTHON", 1)[1].split("};", 1)[0]
+    version = r"PythonVersion\s*\{\s*major:\s*3,\s*minor:\s*(\d+)"
+    constants = dict(re.findall(r"const (\w+): PythonVersion = " + version, source))
+    bounds = dict(re.findall(r"(min|max):\s*(\w+)\s*,", supported))
+    if bounds:
+        pyo3_min, pyo3_max = (int(constants[bounds[key]]) for key in ("min", "max"))
+    else:
+        pyo3_min, pyo3_max = map(int, re.findall(r"(?:min|max):\s*" + version, supported))
+
+    python_min = 11
+    project = PYPROJECT["project"]
+    assert pyo3_min <= python_min <= pyo3_max
+    assert project["requires-python"] == f">=3.{python_min},<3.{pyo3_max + 1}"
+
+    expected = [f"3.{minor}" for minor in range(python_min, pyo3_max + 1)]
+    prefix = "Programming Language :: Python :: "
+    classifiers = [c.removeprefix(prefix) for c in project["classifiers"] if re.fullmatch(prefix + r"3\.\d+", c)]
+    assert classifiers == expected
+    for name, job in [("ci", "test"), ("release", "build-wheels")]:
+        workflow = yaml.safe_load((ROOT / ".github/workflows" / f"{name}.yml").read_text())
+        assert workflow["jobs"][job]["strategy"]["matrix"]["python-version"] == expected, name

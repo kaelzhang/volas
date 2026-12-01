@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import inspect
 
+import pytest
+
 import volas
 import volas_rs
 
@@ -228,6 +230,18 @@ def test_every_public_symbol_has_a_disposition():
     for orphan in set(TOPLEVEL) - top_runtime:
         problems.append(f"ORPHAN top-level {orphan}")
     assert not problems, "manifest drift:\n  " + "\n  ".join(problems)
+
+
+@pytest.mark.parametrize("name", [
+    name for name, members in CLASSIFICATION.items()
+    if members.get("__new__", "").startswith("ignore:")
+])
+def test_factory_only_classes_reject_direct_construction(name):
+    cls = _resolve(name)
+    for args, kwargs in [((), {}), ((1,), {"value": 2})]:
+        with pytest.raises(TypeError) as caught:
+            cls(*args, **kwargs)
+        assert str(caught.value) == f"No constructor defined for {name}"
 
 
 def test_no_unclassified_class_on_the_surface():
