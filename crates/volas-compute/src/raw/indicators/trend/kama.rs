@@ -109,7 +109,13 @@ fn kama_bar<const BOUNDED: bool>(data: &[f64], period: usize, today: usize, k: &
         kama_sc_wide(&data[today - period..=today])
     };
     // TA-Lib's `((price − prev)·sc) + prev`: the EMA step with the adaptive constant.
-    k.kama = smoothing::ema(k.kama, data[today], sc);
+    // The volatility sum bounds the endpoint change up to float rounding,
+    // so SC stays below 1 and a bounded series keeps the EMA projection finite.
+    k.kama = if BOUNDED {
+        smoothing::ema_plain(k.kama, data[today], sc)
+    } else {
+        smoothing::ema(k.kama, data[today], sc)
+    };
     k.kama
 }
 

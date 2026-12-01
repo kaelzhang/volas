@@ -333,14 +333,32 @@ fn adx_fold(
     close: &[f64],
     period: usize,
     bounded: bool,
+    row: impl FnMut(usize, Scaled<3>, f64),
+) {
+    if bounded {
+        adx_walk::<true>([high, low, close], period, row);
+    } else {
+        adx_walk::<false>([high, low, close], period, row);
+    }
+}
+
+fn adx_walk<const BOUNDED: bool>(
+    bars: [&[f64]; 3],
+    period: usize,
     mut row: impl FnMut(usize, Scaled<3>, f64),
 ) {
     // saturating: a first row past `usize` is one no series reaches
     let (pf, first) = (period as f64, period.saturating_mul(2).saturating_sub(1));
     let average = smoothing::Wilder::new(period);
     let (mut sum, mut avg) = (0.0, 0.0);
-    dm_tr_fold(high, low, close, period, bounded, |i, sums| {
-        let dx = dx_read(sums, high[i]);
+    dm_tr_walk::<BOUNDED>(bars, period, |i, sums| {
+        let level = bars[0][i];
+        let dx = if BOUNDED {
+            let [plus, minus, tr] = sums.values();
+            dx_val(plus, minus, tr, level)
+        } else {
+            dx_read(sums, level)
+        };
         if i > first {
             avg = adx_next(avg, average, dx);
         } else {
@@ -362,9 +380,10 @@ pub fn adx(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> 
 
 /// adx using a known price bound.
 pub fn adx_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool) -> Vec<f64> {
-    let mut out = vec![f64::NAN; high.len()];
-    adx_fold(high, low, close, period, bounded, |i, _, adx| out[i] = adx);
-    out
+    let warm = if period == 0 { high.len() } else { period.saturating_mul(2).saturating_sub(1) };
+    let mut out = crate::buf::OutBuf::warmup(high.len(), warm);
+    adx_fold(high, low, close, period, bounded, |i, _, adx| out.set(i, adx));
+    out.finish()
 }
 
 /// Average Directional Movement Index Rating: `(ADX[i] + ADX[i−(period−1)]) / 2`

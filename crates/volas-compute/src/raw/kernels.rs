@@ -464,7 +464,7 @@ fn van_herk(
         s = e;
     }
     for i in (period - 1)..n {
-        out[i] = reduce(suffix[i + 1 - period], prefix[i]);
+        out[i] = canonical_zero(reduce(suffix[i + 1 - period], prefix[i]));
     }
 }
 
@@ -536,9 +536,6 @@ fn rolling_extremum(
     let src = data;
     let dst = &mut result;
     van_herk(src, period, dst, reduce, ident);
-    for v in dst.iter_mut() {
-        *v = canonical_zero(*v);
-    }
     missing::blank_windows(dst, src, period);
     result
 }

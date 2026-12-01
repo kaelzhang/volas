@@ -60,7 +60,7 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
         }
         ("crsi", _) => {
             let x = close()?;
-            KernelPass::run_marked(marks, |s| ind::crsi_pass(&x, p(0), p(1), p(2), s))
+            KernelPass::run_marked(marks, |s| ind::crsi_pass_with(&x, p(0), p(1), p(2), ops.all_bounded(), s))
         }
         ("stochrsi", _) => stochrsi(ops, cmd, marks),
         ("stoch_momentum", _) => {
@@ -129,7 +129,7 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
         ("accbands", Some(band)) => {
             let h = ops.f64(0, "high").ok()?;
             let l = ops.f64(1, "low").ok()?;
-            let within_band = ops.known_input_fact() == Some(volas_core::missing::InputFact::WithinBand);
+            let within_band = ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand);
             KernelPass::run_marked(marks, |s| ind::accbands_band_pass(&h, &l, p(0), origin, band == "upper", within_band, s))
         }
         ("hv" | "hma" | "bbi" | "dpo" | "kst" | "coppock" | "cog", _) => {

@@ -146,9 +146,13 @@ impl Wilder {
     /// there is the same bits, as `prev·(period − 1)` is never `−0` (the averages start
     /// at `+0` and only grow by non-negative amounts).
     #[inline(always)]
-    pub(crate) fn gain_loss(self, gain: f64, loss: f64, d: f64) -> (f64, f64) {
+    pub(crate) fn gain_loss<const BOUNDED: bool>(self, gain: f64, loss: f64, d: f64) -> (f64, f64) {
         let (up, down) = if d < 0.0 { (0.0, -d) } else { (d, 0.0) };
-        (self.step(gain, up), self.step(loss, down))
+        if BOUNDED {
+            (self.plain(gain, up), self.plain(loss, down))
+        } else {
+            (self.step(gain, up), self.step(loss, down))
+        }
     }
 }
 
@@ -213,8 +217,8 @@ mod tests {
         assert_eq!(w.step(prev, x), (k * x) + ((1.0 - k) * prev));
         let avg = Wilder::new(3);
         assert_eq!(avg.step(prev, x), ((prev * 2.0) + x) / 3.0);
-        assert_eq!(avg.gain_loss(1.0, 2.0, -0.5), (2.0 / 3.0, 4.5 / 3.0));
-        assert_eq!(avg.gain_loss(1.0, 2.0, 0.5), (2.5 / 3.0, 4.0 / 3.0));
+        assert_eq!(avg.gain_loss::<false>(1.0, 2.0, -0.5), (2.0 / 3.0, 4.5 / 3.0));
+        assert_eq!(avg.gain_loss::<false>(1.0, 2.0, 0.5), (2.5 / 3.0, 4.0 / 3.0));
         assert_eq!(gain_loss_seed(2, |i| [0.0, 1.5, -0.5][i]), (0.75, 0.25));
         assert_eq!(wilder_sum(6.0, 3.0, 1.0), 5.0);
         assert_eq!(wilder_sum(6.0, 1.0, 1.0), 1.0);

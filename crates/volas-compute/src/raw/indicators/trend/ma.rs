@@ -57,14 +57,29 @@ pub fn ema_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
 /// Appends rows `[from, n)` to `out` and returns the carried state.
 pub fn ema_resume(data: &[f64], period: usize, from: usize, state: &[f64; 1], out: &mut Vec<f64>) -> Vec<f64> {
     let k = smoothing::ema_k(period);
-    let n = data.len();
+    let tail = &data[from..];
+    let first = out.len();
     let mut e = state[0];
-    out.reserve(n.saturating_sub(from));
-    for &x in &data[from..n] {
-        e = smoothing::ema(e, x, k);
+    out.reserve(tail.len());
+    for &x in tail {
+        e = smoothing::ema_plain(e, x, k);
         out.push(e);
     }
+    // As in the batch EMA, a nonfinite intermediate cannot become finite again.
+    if !e.is_finite() {
+        e = repair_ema_tail(tail, k, state[0], &mut out[first..]);
+    }
     vec![e]
+}
+
+#[cold]
+#[inline(never)]
+fn repair_ema_tail(tail: &[f64], k: f64, mut e: f64, out: &mut [f64]) -> f64 {
+    for (&x, slot) in tail.iter().zip(out) {
+        e = smoothing::ema(e, x, k);
+        *slot = e;
+    }
+    e
 }
 
 /// Single new-row EMA resume: the value at `row`, with the carried state as of `row`

@@ -13,10 +13,10 @@ fn streak_next(prior: f64, current: f64, streak: f64) -> f64 {
 }
 
 #[inline(always)]
-fn rsi_pairs<S: crate::pass::StateSink>(close: &[f64], streak: &[f64], rsi_len: usize, streak_len: usize, rank_len: usize, states: &mut S) -> (Vec<f64>, Vec<f64>) {
+fn rsi_pairs<S: crate::pass::StateSink>(close: &[f64], streak: &[f64], rsi_len: usize, streak_len: usize, rank_len: usize, bounded: bool, states: &mut S) -> (Vec<f64>, Vec<f64>) {
     let (mut a, mut b) = (states.child(), states.child());
-    let rsi_close = crate::raw::indicators::rsi_pass(close, rsi_len, &mut a);
-    let rsi_streak = crate::raw::indicators::rsi_pass(streak, streak_len, &mut b);
+    let rsi_close = crate::raw::indicators::rsi_pass_with(close, rsi_len, bounded, &mut a);
+    let rsi_streak = crate::raw::indicators::rsi_pass_with(streak, streak_len, true, &mut b);
     if close.len() > rank_len.saturating_add(2) { states.compose(close.len(), &[&a, &b], |end, s| append_streak(streak, end, s)); }
     (rsi_close, rsi_streak)
 }
@@ -24,12 +24,20 @@ fn rsi_pairs<S: crate::pass::StateSink>(close: &[f64], streak: &[f64], rsi_len: 
 // Capturing child arenas are finished before the independent rank loop. Keeping
 // their stack frame separate lets that numerical loop use the value-only layout.
 #[inline(never)]
-fn captured_rsi_pairs<S: crate::pass::StateSink>(close: &[f64], streak: &[f64], rsi_len: usize, streak_len: usize, rank_len: usize, states: &mut S) -> (Vec<f64>, Vec<f64>) {
+fn captured_rsi_pairs<S: crate::pass::StateSink>(close: &[f64], streak: &[f64], rsi_len: usize, streak_len: usize, rank_len: usize, bounded: bool, states: &mut S) -> (Vec<f64>, Vec<f64>) {
+    use super::super::oscillators::rsi_pair_pass;
     if close.len() > rank_len.saturating_add(2) {
-        if let Some(pair) = super::super::oscillators::rsi_pair_pass(close, streak, rsi_len, streak_len, states,
-            |end, out| append_streak(streak, end, out)) { return pair; }
+        let tail = |end, out: &mut Vec<f64>| append_streak(streak, end, out);
+        let pair = if bounded {
+            rsi_pair_pass::<true, S>(close, streak, rsi_len, streak_len, states, tail)
+        } else {
+            rsi_pair_pass::<false, S>(close, streak, rsi_len, streak_len, states, tail)
+        };
+        if let Some(pair) = pair {
+            return pair;
+        }
     }
-    rsi_pairs(close, streak, rsi_len, streak_len, rank_len, states)
+    rsi_pairs(close, streak, rsi_len, streak_len, rank_len, bounded, states)
 }
 
 /// CRSI Connors RSI: `mean( RSI(close, rsi_len), RSI(streak, streak_len),
@@ -42,6 +50,12 @@ pub fn crsi(close: &[f64], rsi_len: usize, streak_len: usize, rank_len: usize) -
 
 /// CRSI batch composition publishes its two Wilder pairs and terminal streak.
 pub fn crsi_pass<S: crate::pass::StateSink>(close: &[f64], rsi_len: usize, streak_len: usize, rank_len: usize, states: &mut S) -> Vec<f64> {
+    crsi_pass_with(close, rsi_len, streak_len, rank_len, false, states)
+}
+
+/// CRSI batch composition with a recorded price bound for its close RSI.
+#[doc(hidden)]
+pub fn crsi_pass_with<S: crate::pass::StateSink>(close: &[f64], rsi_len: usize, streak_len: usize, rank_len: usize, bounded: bool, states: &mut S) -> Vec<f64> {
     let len = close.len();
     let mut streak = if S::CAPTURE { Vec::with_capacity(len) } else { vec![0.0; len] };
     if S::CAPTURE {
@@ -57,8 +71,8 @@ pub fn crsi_pass<S: crate::pass::StateSink>(close: &[f64], rsi_len: usize, strea
         for i in 1..len { streak[i] = streak_next(close[i - 1], close[i], streak[i - 1]); }
     }
     let (rsi_close, rsi_streak) = if S::CAPTURE {
-        captured_rsi_pairs(close, &streak, rsi_len, streak_len, rank_len, states)
-    } else { rsi_pairs(close, &streak, rsi_len, streak_len, rank_len, states) };
+        captured_rsi_pairs(close, &streak, rsi_len, streak_len, rank_len, bounded, states)
+    } else { rsi_pairs(close, &streak, rsi_len, streak_len, rank_len, bounded, states) };
     let roc1: Vec<f64> = (0..len)
         .map(|i| if i > 0 { (close[i] / close[i - 1] - 1.0) * 100.0 } else { f64::NAN })
         .collect();
@@ -155,9 +169,9 @@ mod publication_tests {
                         (usize::MAX, 2, 100), (2, usize::MAX, 100)].map(std::hint::black_box) {
                         let case = format!("n{n}, mode{mode}, rp{rp}, sp{sp}, rank{rank}, origin{origin}");
                         let mut former = sink(&marks);
-                        let expected = rsi_pairs(&data, &streak, rp, sp, rank, &mut former);
+                        let expected = rsi_pairs(&data, &streak, rp, sp, rank, false, &mut former);
                         let mut paired = sink(&marks);
-                        let actual = captured_rsi_pairs(&data, &streak, rp, sp, rank, &mut paired);
+                        let actual = captured_rsi_pairs(&data, &streak, rp, sp, rank, false, &mut paired);
                         assert_eq!(bits(&actual.0), bits(&expected.0), "left: {case}");
                         assert_eq!(bits(&actual.1), bits(&expected.1), "right: {case}");
                         assert_eq!(words(&paired), words(&former), "publications: {case}");

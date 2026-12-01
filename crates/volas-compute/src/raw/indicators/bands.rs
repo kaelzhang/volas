@@ -68,7 +68,7 @@ fn accbands_raw<const BOUNDED: bool>(high: &[f64], low: &[f64], upper: bool) -> 
 
 #[inline(always)]
 fn accband_base_factor<const BOUNDED: bool>(high: f64, low: f64, upper: bool) -> (f64, f64) {
-    let [h, l] = crate::range::fitted::<2, _>([high, low]);
+    let [h, l] = if BOUNDED { [high, low] } else { crate::range::fitted::<2, _>([high, low]) };
     let sum = h + l;
     let factor = if BOUNDED {
         if sum == 0.0 { 0.0 } else { 4.0 * (h - l) / sum }

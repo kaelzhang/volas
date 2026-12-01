@@ -88,17 +88,18 @@ pub(super) fn dispatch(
         ("sar", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
-            f64col(ind::sar(
+            f64col(ind::sar_with(
                 &high,
                 &low,
                 arg_f64(args, 0),
                 arg_f64(args, 1),
+                ops.all_bounded(),
             ))
         }
         ("sarext", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
-            f64col(ind::sarext(
+            f64col(ind::sarext_with(
                 &high,
                 &low,
                 arg_f64(args, 0),
@@ -109,6 +110,7 @@ pub(super) fn dispatch(
                 arg_f64(args, 5),
                 arg_f64(args, 6),
                 arg_f64(args, 7),
+                ops.all_bounded(),
             ))
         }
         // Price oscillators: fast MA - slow MA, of a chosen MA type (default SMA).
