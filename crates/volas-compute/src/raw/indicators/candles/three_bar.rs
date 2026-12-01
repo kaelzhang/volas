@@ -1,8 +1,8 @@
 //! Three-bar candlestick patterns.
 
 use super::{
-    Price,
-    candle_average_series, candle_gap_down, candle_gap_up, color, each_bar,
+    Averages, Price, Setting,
+    candle_average_at, candle_average_series, candle_gap_down, candle_gap_up, color, each_bar,
     each_bar_avg_n, lowershadow, realbody, realbody_gap_down, realbody_gap_up, uppershadow,
     BODY_DOJI, BODY_LONG, BODY_SHORT, EQUAL, FAR, NEAR, SHADOW_LONG, SHADOW_SHORT,
     SHADOW_VERY_SHORT,
@@ -10,39 +10,39 @@ use super::{
 
 /// Morning Star (TA-Lib CDLMORNINGSTAR): a long black body, a short star gapping down,
 /// then a white body closing well into the 1st — bullish reversal `100`. Lookback 12.
-pub(super) fn cdl_morningstar_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], penetration: f64, origin: usize) -> Vec<f64> {
-    let lb = BODY_SHORT.avg_period.max(BODY_LONG.avg_period) + 2;
-    each_bar_avg_n::<2, 3, P>([BODY_LONG, BODY_SHORT], lb, o, h, l, c, origin, |i, hist| {
-        if realbody(o, c, i - 2) > hist[2][0] // BODY_LONG at i-2
-            && color(o, c, i - 2) < 0.0
-            && realbody(o, c, i - 1) <= hist[1][1] // BODY_SHORT at i-1
-            && realbody_gap_down(o, c, i - 1, i - 2)
-            && realbody(o, c, i) > hist[0][1] // BODY_SHORT at i
-            && color(o, c, i) > 0.0
-            && c[i] > c[i - 2] + realbody(o, c, i - 2) * penetration
-        {
-            100.0
-        } else {
-            0.0
-        }
-    })
+pub(super) fn cdl_morningstar_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], penetration: f64, _origin: usize) -> Vec<f64> {
+    star::<true, P>(o, h, l, c, penetration, BODY_SHORT)
 }
 
 /// Evening Star (TA-Lib CDLEVENINGSTAR): the bearish mirror of the morning star — long
 /// white, short star gapping up, then black closing well into the 1st — `-100`. Lookback 12.
-pub(super) fn cdl_eveningstar_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], penetration: f64, origin: usize) -> Vec<f64> {
-    let lb = BODY_SHORT.avg_period.max(BODY_LONG.avg_period) + 2;
-    // The three averages are fixed lags (long at i-2, short at i-1 and i).
-    each_bar_avg_n::<2, 3, P>([BODY_LONG, BODY_SHORT], lb, o, h, l, c, origin, |i, hist| {
-        if realbody(o, c, i - 2) > hist[2][0] // BODY_LONG at i-2
-            && color(o, c, i - 2) > 0.0
-            && realbody(o, c, i - 1) <= hist[1][1] // BODY_SHORT at i-1
-            && realbody_gap_up(o, c, i - 1, i - 2)
-            && realbody(o, c, i) > hist[0][1] // BODY_SHORT at i
-            && color(o, c, i) < 0.0
-            && c[i] < c[i - 2] - realbody(o, c, i - 2) * penetration
+pub(super) fn cdl_eveningstar_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], penetration: f64, _origin: usize) -> Vec<f64> {
+    star::<false, P>(o, h, l, c, penetration, BODY_SHORT)
+}
+
+#[inline]
+fn star<const MORNING: bool, P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], penetration: f64, middle: Setting) -> Vec<f64> {
+    let lb = middle.avg_period.max(BODY_LONG.avg_period).max(BODY_SHORT.avg_period) + 2;
+    let direction = if MORNING { 1.0 } else { -1.0 };
+    each_bar(lb, o, h, l, c, |i| {
+        let older = i - 2;
+        let prior = i - 1;
+        if color(o, c, older) != -direction || color(o, c, i) != direction {
+            return 0.0;
+        }
+        let gap = if MORNING { realbody_gap_down(o, c, prior, older) } else { realbody_gap_up(o, c, prior, older) };
+        if !gap {
+            return 0.0;
+        }
+        let body = realbody(o, c, older);
+        let depth = body * penetration;
+        let crosses = if MORNING { c[i] > c[older] + depth } else { c[i] < c[older] - depth };
+        if crosses
+            && body > candle_average_at(BODY_LONG, o, h, l, c, older)
+            && realbody(o, c, prior) <= candle_average_at(middle, o, h, l, c, prior)
+            && realbody(o, c, i) > candle_average_at(BODY_SHORT, o, h, l, c, i)
         {
-            -100.0
+            direction * 100.0
         } else {
             0.0
         }
@@ -51,19 +51,23 @@ pub(super) fn cdl_eveningstar_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], 
 
 /// Three Inside Up/Down (TA-Lib CDL3INSIDE): a harami (long body, engulfed short body)
 /// confirmed by a 3rd candle closing out of the 1st. `-color(1st)·100`. Lookback 12.
-pub(super) fn cdl_3inside_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize) -> Vec<f64> {
+pub(super) fn cdl_3inside_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize) -> Vec<f64> {
     let lb = BODY_SHORT.avg_period.max(BODY_LONG.avg_period) + 2;
-    each_bar_avg_n::<2, 3, P>([BODY_LONG, BODY_SHORT], lb, o, h, l, c, origin, |i, hist| {
+    each_bar(lb, o, h, l, c, |i| {
         let engulfed = o[i - 1].max(c[i - 1]) < o[i - 2].max(c[i - 2])
             && o[i - 1].min(c[i - 1]) > o[i - 2].min(c[i - 2]);
-        let confirmed = (color(o, c, i - 2) > 0.0 && color(o, c, i) < 0.0 && c[i] < o[i - 2])
-            || (color(o, c, i - 2) < 0.0 && color(o, c, i) > 0.0 && c[i] > o[i - 2]);
-        if realbody(o, c, i - 2) > hist[2][0] // BODY_LONG at i-2
-            && realbody(o, c, i - 1) <= hist[1][1] // BODY_SHORT at i-1
-            && engulfed
+        let direction = color(o, c, i - 2);
+        let confirmed = if direction > 0.0 {
+            color(o, c, i) < 0.0 && c[i] < o[i - 2]
+        } else {
+            color(o, c, i) > 0.0 && c[i] > o[i - 2]
+        };
+        if engulfed
             && confirmed
+            && realbody(o, c, i - 2) > candle_average_at(BODY_LONG, o, h, l, c, i - 2)
+            && realbody(o, c, i - 1) <= candle_average_at(BODY_SHORT, o, h, l, c, i - 1)
         {
-            -color(o, c, i - 2) * 100.0
+            -direction * 100.0
         } else {
             0.0
         }
@@ -72,68 +76,63 @@ pub(super) fn cdl_3inside_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], orig
 
 /// Three Outside Up/Down (TA-Lib CDL3OUTSIDE): an engulfing confirmed by a 3rd candle
 /// continuing the move. `color(2nd)·100`. Lookback 3.
-pub(super) fn cdl_3outside_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize) -> Vec<f64> {
-    each_bar(3, o, h, l, c, |i| {
-        let bull = color(o, c, i - 1) > 0.0
-            && color(o, c, i - 2) < 0.0
-            && c[i - 1] > o[i - 2]
-            && o[i - 1] < c[i - 2]
-            && c[i] > c[i - 1];
-        let bear = color(o, c, i - 1) < 0.0
-            && color(o, c, i - 2) > 0.0
-            && o[i - 1] > c[i - 2]
-            && c[i - 1] < o[i - 2]
-            && c[i] < c[i - 1];
-        if bull || bear {
-            color(o, c, i - 1) * 100.0
-        } else {
-            0.0
+pub(super) fn cdl_3outside_raw<P: Price>(o: &[P], _h: &[P], _l: &[P], c: &[P], _origin: usize) -> Vec<f64> {
+    let n = c.len();
+    let mut out = crate::buf::OutBuf::warmup(n, 3);
+    if n > 3 {
+        let opens = o[1..n - 1].array_windows();
+        let closes = c[1..].array_windows();
+        for (row, (&[old_open, mid_open], &[old_close, mid_close, close])) in opens.zip(closes).enumerate() {
+            let signal = if mid_close > old_open && mid_open < old_close
+                && mid_close >= mid_open && old_close < old_open && close > mid_close
+            {
+                100.0
+            } else if mid_open > old_close && mid_close < old_open
+                && mid_close < mid_open && old_close >= old_open && close < mid_close
+            {
+                -100.0
+            } else {
+                0.0
+            };
+            out.set(row + 3, signal);
         }
-    })
+    }
+    out.finish()
 }
 
 /// Three White Soldiers (TA-Lib CDL3WHITESOLDIERS): three rising white candles, each
 /// opening within the prior body, with tiny upper shadows and bodies not collapsing —
 /// bullish `100`. Lookback 12.
-pub(super) fn cdl_3whitesoldiers_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize) -> Vec<f64> {
+pub(super) fn cdl_3whitesoldiers_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize) -> Vec<f64> {
     let lb = SHADOW_VERY_SHORT
         .avg_period
         .max(BODY_SHORT.avg_period)
         .max(NEAR.avg_period)
         .max(FAR.avg_period)
         + 2;
-    each_bar_avg_n::<4, 3, P>(
-        [SHADOW_VERY_SHORT, NEAR, FAR, BODY_SHORT],
-        lb,
-        o,
-        h,
-        l,
-        c, origin,
-        |i, hist| {
-            let short_upper = |bar: usize, lag: usize| uppershadow(o, h, c, bar) < hist[lag][0];
-            if color(o, c, i - 2) > 0.0
-            && short_upper(i - 2, 2)
-            && color(o, c, i - 1) > 0.0
-            && short_upper(i - 1, 1)
-            && color(o, c, i) > 0.0
-            && short_upper(i, 0)
-            && c[i] > c[i - 1]
-            && c[i - 1] > c[i - 2]
-            && o[i - 1] > o[i - 2]
-            && o[i - 1] <= c[i - 2] + hist[2][1] // NEAR at i-2
-            && o[i] > o[i - 1]
-            && o[i] <= c[i - 1] + hist[1][1] // NEAR at i-1
-            && realbody(o, c, i - 1) > realbody(o, c, i - 2) - hist[2][2] // FAR at i-2
-            && realbody(o, c, i) > realbody(o, c, i - 1) - hist[1][2] // FAR at i-1
-            && realbody(o, c, i) > hist[0][3]
-            // BODY_SHORT at i
-            {
-                100.0
-            } else {
-                0.0
-            }
-        },
-    )
+    each_bar(lb, o, h, l, c, |i| {
+        let older = i - 2;
+        let previous = i - 1;
+        let rising = c[i] > c[previous] && c[previous] > c[older]
+            && o[i] > o[previous] && o[previous] > o[older];
+        if !(rising && c[older] >= o[older] && c[previous] >= o[previous] && c[i] >= o[i]) {
+            return 0.0;
+        }
+        let average = |setting, bar| candle_average_at(setting, o, h, l, c, bar);
+        let short_upper = |bar| uppershadow(o, h, c, bar) < average(SHADOW_VERY_SHORT, bar);
+        let body = |bar| realbody(o, c, bar);
+        if short_upper(older) && short_upper(previous) && short_upper(i)
+            && o[previous] <= c[older] + average(NEAR, older)
+            && o[i] <= c[previous] + average(NEAR, previous)
+            && body(previous) > body(older) - average(FAR, older)
+            && body(i) > body(previous) - average(FAR, previous)
+            && body(i) > average(BODY_SHORT, i)
+        {
+            100.0
+        } else {
+            0.0
+        }
+    })
 }
 
 /// Three Black Crows (TA-Lib CDL3BLACKCROWS): after a white candle, three falling black
@@ -175,35 +174,9 @@ pub(super) fn cdl_morningdojistar_raw<P: Price>(
     l: &[P],
     c: &[P],
     penetration: f64,
-    origin: usize,
+    _origin: usize,
 ) -> Vec<f64> {
-    let lb = BODY_DOJI
-        .avg_period
-        .max(BODY_LONG.avg_period)
-        .max(BODY_SHORT.avg_period)
-        + 2;
-    each_bar_avg_n::<3, 3, P>(
-        [BODY_LONG, BODY_DOJI, BODY_SHORT],
-        lb,
-        o,
-        h,
-        l,
-        c, origin,
-        |i, hist| {
-            if realbody(o, c, i - 2) > hist[2][0] // BODY_LONG at i-2
-            && color(o, c, i - 2) < 0.0
-            && realbody(o, c, i - 1) <= hist[1][1] // BODY_DOJI at i-1
-            && realbody_gap_down(o, c, i - 1, i - 2)
-            && realbody(o, c, i) > hist[0][2] // BODY_SHORT at i
-            && color(o, c, i) > 0.0
-            && c[i] > c[i - 2] + realbody(o, c, i - 2) * penetration
-            {
-                100.0
-            } else {
-                0.0
-            }
-        },
-    )
+    star::<true, P>(o, h, l, c, penetration, BODY_DOJI)
 }
 
 /// Evening Doji Star (TA-Lib CDLEVENINGDOJISTAR): the bearish mirror — `-100`. Lookback 12.
@@ -213,35 +186,9 @@ pub(super) fn cdl_eveningdojistar_raw<P: Price>(
     l: &[P],
     c: &[P],
     penetration: f64,
-    origin: usize,
+    _origin: usize,
 ) -> Vec<f64> {
-    let lb = BODY_DOJI
-        .avg_period
-        .max(BODY_LONG.avg_period)
-        .max(BODY_SHORT.avg_period)
-        + 2;
-    each_bar_avg_n::<3, 3, P>(
-        [BODY_LONG, BODY_DOJI, BODY_SHORT],
-        lb,
-        o,
-        h,
-        l,
-        c, origin,
-        |i, hist| {
-            if realbody(o, c, i - 2) > hist[2][0] // BODY_LONG at i-2
-            && color(o, c, i - 2) > 0.0
-            && realbody(o, c, i - 1) <= hist[1][1] // BODY_DOJI at i-1
-            && realbody_gap_up(o, c, i - 1, i - 2)
-            && realbody(o, c, i) > hist[0][2] // BODY_SHORT at i
-            && color(o, c, i) < 0.0
-            && c[i] < c[i - 2] - realbody(o, c, i - 2) * penetration
-            {
-                -100.0
-            } else {
-                0.0
-            }
-        },
-    )
+    star::<false, P>(o, h, l, c, penetration, BODY_DOJI)
 }
 
 /// Abandoned Baby (TA-Lib CDLABANDONEDBABY): a long body, an isolated doji (gapped on
@@ -450,21 +397,21 @@ pub(super) fn cdl_identical3crows_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[
 
 /// Stick Sandwich (TA-Lib CDLSTICKSANDWICH): black, white (its low above the 1st close),
 /// black with the same close as the 1st — bullish `100`. Lookback 7.
-pub(super) fn cdl_sticksandwich_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize) -> Vec<f64> {
-    let lb = EQUAL.avg_period + 2;
-    each_bar_avg_n::<1, 3, P>([EQUAL], lb, o, h, l, c, origin, |i, hist| {
-        let eq = hist[2][0]; // EQUAL at i-2
-        if color(o, c, i - 2) < 0.0
-            && color(o, c, i - 1) > 0.0
+pub(super) fn cdl_sticksandwich_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize) -> Vec<f64> {
+    each_bar(EQUAL.avg_period + 2, o, h, l, c, |i| {
+        let older = i - 2;
+        let middle = i - 1;
+        if color(o, c, older) < 0.0
+            && color(o, c, middle) > 0.0
             && color(o, c, i) < 0.0
-            && l[i - 1] > c[i - 2]
-            && c[i] <= c[i - 2] + eq
-            && c[i] >= c[i - 2] - eq
+            && l[middle] > c[older]
         {
-            100.0
-        } else {
-            0.0
+            let equal = candle_average_at(EQUAL, o, h, l, c, older);
+            if c[i] <= c[older] + equal && c[i] >= c[older] - equal {
+                return 100.0;
+            }
         }
+        0.0
     })
 }
 
@@ -473,28 +420,32 @@ pub(super) fn cdl_sticksandwich_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P]
 /// three doji bodies are tested against the threshold computed at `i-2`.)
 pub(super) fn cdl_tristar_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize) -> Vec<f64> {
     let lb = BODY_DOJI.avg_period + 2;
-    // TA-Lib uses the BodyDoji average at bar i-2 for all three candles.
-    let body_doji = candle_average_series(BODY_DOJI, o, h, l, c, origin);
-    each_bar(lb, o, h, l, c, |i| {
-        let doji = body_doji[i - 2];
-        let prev_lo = o[i - 2].min(c[i - 2]);
-        let prev_hi = o[i - 2].max(c[i - 2]);
-        let mid_lo = o[i - 1].min(c[i - 1]);
-        let mid_hi = o[i - 1].max(c[i - 1]);
-        let cur_lo = o[i].min(c[i]);
-        let cur_hi = o[i].max(c[i]);
-        if prev_hi - prev_lo <= doji && mid_hi - mid_lo <= doji && cur_hi - cur_lo <= doji {
-            if mid_lo > prev_hi && cur_hi < mid_hi {
-                -100.0
-            } else if mid_hi < prev_lo && cur_lo > mid_lo {
-                100.0
+    let n = c.len();
+    let mut out = crate::buf::OutBuf::warmup(n, lb);
+    if n > lb {
+        // TA-Lib uses the BodyDoji average at bar i-2 for all three candles.
+        let averages = Averages::new([BODY_DOJI], o, h, l, c, origin);
+        let doji_at = averages.views([BODY_DOJI]);
+        let first = lb - 2;
+        let opens = o[first..n].array_windows();
+        let closes = c[first..].array_windows();
+        for (i, (&[o0, o1, o2], &[c0, c1, c2])) in opens.zip(closes).enumerate() {
+            let doji = doji_at.get(0, first + i);
+            let signal = if (c0 - o0).abs() <= doji && (c1 - o1).abs() <= doji && (c2 - o2).abs() <= doji {
+                if o1.min(c1) > o0.max(c0) && o2.max(c2) < o1.max(c1) {
+                    -100.0
+                } else if o1.max(c1) < o0.min(c0) && o2.min(c2) > o1.min(c1) {
+                    100.0
+                } else {
+                    0.0
+                }
             } else {
                 0.0
-            }
-        } else {
-            0.0
+            };
+            out.set(lb + i, signal);
         }
-    })
+    }
+    out.finish()
 }
 
 /// Unique Three River Bottom (TA-Lib CDLUNIQUE3RIVER): a long black, a black harami with
