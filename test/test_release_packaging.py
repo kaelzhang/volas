@@ -13,11 +13,15 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tarfile
 import tomllib
+import zipfile
 
 import yaml
 
+from scripts.build_config import source_inputs
 from scripts.third_party_licenses import metadata
+from test.pgo_toolchain import clean_env
 
 ROOT = Path(__file__).resolve().parents[1]
 PYPROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text())
@@ -55,6 +59,49 @@ def test_the_sdist_carries_the_toolchain_pin_and_the_stub_ships_once():
         {"path": "volas_rs.pyi", "format": "sdist"},
         {"path": "rust-toolchain.toml", "format": "sdist"},
     ]
+
+
+def test_every_shipped_source_file_is_fingerprinted(tmp_path):
+    maturin = [sys.executable, "-m", "maturin"]
+    for args in (["sdist"], ["build", "--locked", "--strip", "--interpreter", sys.executable]):
+        result = subprocess.run(
+            [*maturin, *args, "--out", str(tmp_path)], cwd=ROOT, env=clean_env(),
+            capture_output=True, text=True,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    covered = {path.relative_to(ROOT).as_posix() for path in source_inputs(ROOT)}
+    with tarfile.open(next(tmp_path.glob("*.tar.gz"))) as sdist:
+        sdist_inputs = {member.name.split("/", 1)[1] for member in sdist if member.isfile()}
+    assert sdist_inputs - covered == {"PKG-INFO"}
+
+    module = PYPROJECT["tool"]["maturin"]["module-name"]
+    with zipfile.ZipFile(next(tmp_path.glob("*.whl"))) as wheel:
+        wheel_inputs = set()
+        for entry in wheel.infolist():
+            if entry.is_dir():
+                continue
+            name = entry.filename
+            package, _, relative = name.partition("/")
+            if (ROOT / name).is_file():
+                wheel_inputs.add(name)
+            elif package.endswith(".dist-info"):
+                if relative == "METADATA":
+                    # The README is embedded in the description, not a separate file.
+                    assert (ROOT / PYPROJECT["project"]["readme"]).read_bytes().strip() in wheel.read(entry)
+                    wheel_inputs.add(PYPROJECT["project"]["readme"])
+                elif relative.startswith("licenses/"):
+                    wheel_inputs.add(relative.removeprefix("licenses/"))
+                elif relative not in {"WHEEL", "RECORD"} and not relative.startswith("sboms/"):
+                    wheel_inputs.add(name)
+            elif name == f"{module}/__init__.pyi":
+                wheel_inputs.add(f"{module}.pyi")
+            elif name not in {f"{module}/__init__.py", f"{module}/py.typed"} and not (
+                package == module and relative.startswith(f"{module}.")
+                and name.endswith((".so", ".pyd"))
+            ):
+                wheel_inputs.add(name)
+    assert not (wheel_inputs - covered), sorted(wheel_inputs - covered)
 
 
 def test_the_declared_rust_version_is_the_toolchain_pin():

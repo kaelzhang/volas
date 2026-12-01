@@ -10,29 +10,117 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import tomllib
 import uuid
+
+
+# This driver is also invoked against source archives. Bind the tooling that
+# actually runs, independently of the checkout or archive it builds.
+RELEASE_DRIVER_INPUTS = (
+    "scripts/build_release.py",
+    "scripts/build_config.py",
+    "scripts/build_env.py",
+    "scripts/build_install.py",
+    "scripts/toolchain.py",
+    "rust-toolchain.toml",
+    "scripts/release_smoke.py",
+    "scripts/release_artifacts.py",
+    "scripts/rustc_record.py",
+    "scripts/pgo_diagnostics.py",
+    "scripts/pgo_dependencies.py",
+    "scripts/pgo_validation.py",
+    "scripts/count_indicators.py",
+    "scripts/pgo_train.py",
+    "test/bench_workloads.py",
+    "test/pgo_inventory.json",
+    "scripts/pgo-requirements.txt",
+    "test/bench_tf_live.py",
+    "test/bench_first_cache.py",
+)
 
 
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def source_hash(root):
-    """Hash the build inputs, including modifications in the working tree."""
-    paths = [root / n for n in ("Cargo.toml", "Cargo.lock", "pyproject.toml")]
-    paths += [
-        root / n
-        for n in (".cargo/config.toml", "rust-toolchain.toml")
-        if (root / n).is_file()
-    ]
-    paths += sorted((root / "crates").rglob("*.rs")) + sorted(
-        (root / "crates").rglob("Cargo.toml")
+def source_inputs(root):
+    """Discover wheel and sdist inputs from the release packaging declarations."""
+    root = Path(root).resolve()
+    pyproject = root / "pyproject.toml"
+    config = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    project = config.get("project", {})
+    maturin = maturin_options(config)
+    manifest = (root / maturin.get("manifest-path", "Cargo.toml")).resolve()
+    cargo = json.loads(out(
+        ["cargo", "metadata", "--format-version", "1", "--locked", "--offline",
+         "--manifest-path", manifest], cwd=root,
+    ))
+    workspace = Path(cargo["workspace_root"])
+    paths = {pyproject, workspace / "Cargo.toml", workspace / "Cargo.lock"}
+    for directory in {root, workspace}:
+        paths.update(directory / name for name in (
+            ".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml",
+            ".gitignore", ".ignore",
+        ))
+
+    for package in cargo["packages"]:
+        if package["source"] is not None:
+            continue
+        crate_manifest = Path(package["manifest_path"])
+        crate = crate_manifest.parent
+        paths.add(crate_manifest)
+        # Maturin's Cargo sdist generator uses the same listing. Its generated
+        # entries have no source file; metadata resolves assets outside a crate.
+        listed = child_output(
+            ["cargo", "package", "--list", "--allow-dirty", "--offline",
+             "--manifest-path", crate_manifest, "--package", package["name"]],
+            cwd=root, text=True,
+        )
+        paths.update(crate / name for name in listed.splitlines())
+        paths.update(crate / package[key] for key in ("readme", "license_file") if package[key])
+
+    for field in ("readme", "license"):
+        value = project.get(field)
+        if isinstance(value, dict) and "file" in value:
+            paths.add(root / value["file"])
+        elif field == "readme" and isinstance(value, str):
+            paths.add(root / value)
+    for pattern in project.get("license-files", ()):
+        paths.update(root.glob(pattern))
+    for include in maturin.get("include", ()):
+        paths.update(root.glob(include if isinstance(include, str) else include["path"]))
+
+    crate_config = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    module = (
+        maturin.get("module-name") or crate_config.get("lib", {}).get("name")
+        or project.get("name") or crate_config["package"]["name"]
     )
-    paths += sorted((root / "volas").glob("*.py"))
+    packages = {*maturin.get("python-packages", ()), module.split(".")[0]}
+    # Maturin can also discover <module>.data and a standalone, relocated stub.
+    packages.add(f"{module}.data")
+    paths.add(root / f"{module}.pyi")
+    for package in packages:
+        paths.update(
+            path for path in (root / package).rglob("*")
+            if "__pycache__" not in path.relative_to(root).parts
+            and path.suffix not in {".pyc", ".pyo"}
+        )
+    return {Path(os.path.abspath(path)) for path in paths if path.is_file()}
+
+
+def source_hash(root):
+    """Hash the declared release inputs, including working-tree edits."""
+    root = Path(root).resolve()
+    driver = Path(__file__).resolve().parents[1]
     h = hashlib.sha256()
-    for p in paths:
-        h.update(str(p.relative_to(root)).encode())
-        h.update(p.read_bytes())
+    for base, paths in (
+        (root, source_inputs(root)),
+        (driver, {driver / name for name in RELEASE_DRIVER_INPUTS}),
+    ):
+        h.update(b"\0inputs\0")
+        for name in sorted(Path(os.path.relpath(path, base)).as_posix() for path in paths):
+            h.update(os.fsencode(name) + b"\0")
+            h.update(bytes.fromhex(sha(base / name)))
     return h.hexdigest()
 
 
@@ -412,24 +500,21 @@ def workspace_features(root, target):
     }
 
 
-def configuration(root, target, log):
-    import tomllib
+def maturin_options(pyproject):
+    package = pyproject["tool"]["maturin"]
+    if set(package) - {"manifest-path", "module-name", "binding", "python-packages", "include"}:
+        raise ValueError("unbound maturin configuration rejected")
+    return package
 
+
+def configuration(root, target, log):
     flags = resolved_flags(root, target, [], log)
     validate_flags(flags, "normal")
     manifests = tomllib.loads((root / "Cargo.toml").read_text())
     profile = manifests["profile"]["release"]
     if profile != {"lto": True, "codegen-units": 1, "opt-level": 3}:
         raise ValueError("requires release fat LTO / CGU=1 / opt=3")
-    package = tomllib.loads((root / "pyproject.toml").read_text())["tool"]["maturin"]
-    if set(package) - {
-        "manifest-path",
-        "module-name",
-        "binding",
-        "python-packages",
-        "include",
-    }:
-        raise ValueError("unbound maturin configuration rejected")
+    maturin_options(tomllib.loads((root / "pyproject.toml").read_text()))
     return {
         "flags": flags,
         "release": profile,

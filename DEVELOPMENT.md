@@ -378,6 +378,12 @@ That wheel must be built from the current sources: before any suite runs,
 `make test` and `make test-quick` compare its recorded source identity with the
 working tree and stop with `build provenance mismatch` when they differ. They never
 rebuild implicitly; run `make build` with the intended `BUILD_OPT` first.
+The source identity follows the Cargo package file lists and the Python packages,
+includes, README and license files declared in `pyproject.toml`. It also covers
+the standalone extension stub, toolchain and Cargo configuration, and the active
+release driver and its training inputs. The packaging tests compare the file set
+with a locally built wheel and sdist. Rebuild releases created before this source
+identity change before running either test gate.
 Build stages retain intermediate records in `build.json`. Only final normal/use
 sites receive a consumable `volas-build.json`, after provenance, smoke and
 uninstrumented checks all succeed; generate sites have no consumable identity.

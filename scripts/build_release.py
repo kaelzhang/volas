@@ -28,6 +28,7 @@ def digest(path):
 # The driver is also used against source archives that do not contain this tooling.
 sys.path.insert(0, str(DRIVER))
 from scripts.build_config import (  # noqa: E402
+    RELEASE_DRIVER_INPUTS,
     check_environment as check_environment,
     build_environment,
     run_child,
@@ -106,26 +107,6 @@ def identity(root, target):
     )
     if not llvm.is_file():
         raise ValueError("install llvm-tools-preview for the pinned Rust toolchain")
-    training = [
-        DRIVER / "scripts/build_release.py",
-        DRIVER / "scripts/build_config.py",
-        DRIVER / "scripts/build_env.py",
-        DRIVER / "scripts/toolchain.py",
-        DRIVER / "rust-toolchain.toml",
-        DRIVER / "scripts/release_smoke.py",
-        DRIVER / "scripts/release_artifacts.py",
-        DRIVER / "scripts/rustc_record.py",
-        DRIVER / "scripts/pgo_diagnostics.py",
-        DRIVER / "scripts/pgo_dependencies.py",
-        DRIVER / "scripts/pgo_validation.py",
-        DRIVER / "scripts/count_indicators.py",
-        DRIVER / "scripts/pgo_train.py",
-        DRIVER / "test/bench_workloads.py",
-        DRIVER / "test/pgo_inventory.json",
-        DRIVER / "scripts/pgo-requirements.txt",
-        DRIVER / "test/bench_tf_live.py",
-        DRIVER / "test/bench_first_cache.py",
-    ]
     return {
         "source": source_hash(root),
         "configuration": config,
@@ -134,7 +115,7 @@ def identity(root, target):
         "maturin": MATURIN,
         "llvm": output([str(llvm), "--version"]),
         "llvm_sha256": digest(llvm),
-        "training": {str(p.relative_to(DRIVER)): digest(p) for p in training},
+        "training": {name: digest(DRIVER / name) for name in RELEASE_DRIVER_INPUTS},
         "dependencies": pgo_dependencies.locked(),
     }, llvm
 
