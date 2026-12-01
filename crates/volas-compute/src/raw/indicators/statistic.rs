@@ -589,8 +589,6 @@ pub fn beta_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usize,
     let mut anchors = Anchors::from(origin, period);
     let mut k = beta_returns::<false>(x, y, 0);
     let mut clean = true;
-    // whether every shift so far was at an ordinary level (see `crate::range`)
-    let mut level = true;
     for j in 0..n - 1 {
         let r = beta_returns::<false>(x, y, j);
         ring[j % period] = r;
@@ -603,7 +601,6 @@ pub fn beta_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usize,
         }
         let full = j + 1 >= period;
         if anchor || (full && !s.iter().all(Csum::is_exact)) {
-            level &= crate::range::level(k.0) && crate::range::level(k.1);
             clean &= s.iter().all(|a| a.value().is_finite());
             if clean {
                 let rows = (j + 1).saturating_sub(period)..j + 1;
@@ -615,16 +612,17 @@ pub fn beta_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usize,
         }
         // the fast pass reads every window as it is (see `crate::range`)
         let (cxx, cxy) = beta_moments(&s, k, p);
+        clean &= cxx.is_finite() && cxy.is_finite();
         out.set(j + 1, if cxx <= 0.0 { 0.0 } else { cxy / cxx });
         for (a, v) in s.iter_mut().zip(beta_terms(ring[(j + 1 - period) % period], k)) {
             a.sub(v);
         }
         states.record(j + 1, n, |out| Slide::append_components(out, s, 0, origin + j + 1));
     }
-    // prices within `[2⁻²⁰⁰, 2²⁰⁰]` (or zero) have ordinary returns: none below `2⁻⁵³`
-    // in magnitude but zero, none above `2⁴⁰¹`
-    let prices = || crate::range::within(x, -200, 200) && crate::range::within(y, -200, 200);
-    if clean && s.iter().all(|a| a.value().is_finite()) && (level || prices()) {
+    // Finite nonzero returns are at least 2⁻⁵³ (see beta_doubted). Their
+    // differences and products have headroom even when a return anchors at zero.
+    // The accumulators and centred moments witness arithmetic exceeding the upper range.
+    if clean && s.iter().all(|a| a.value().is_finite()) {
         return out.finish();
     }
     beta_nonfinite(x, y, period, origin, states)
