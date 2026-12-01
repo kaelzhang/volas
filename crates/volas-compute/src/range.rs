@@ -501,6 +501,12 @@ impl<const N: usize> Scaled<N> {
         if self.lowered { raise(f(self.words)) } else { f(self.words) }
     }
 
+    /// Read a scale-invariant function directly from the carried values.
+    #[inline(always)]
+    pub(crate) fn read_unitless(&self, f: impl Fn([f64; N]) -> f64) -> f64 {
+        f(self.words)
+    }
+
     /// Append the state words: the values as carried, then the scale (`0` plain, `1`
     /// lowered).
     pub(crate) fn state(&self, out: &mut Vec<f64>) {

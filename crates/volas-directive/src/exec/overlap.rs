@@ -286,18 +286,8 @@ pub(super) fn dispatch(
             let close = ops.f64(2, "close")?;
             let k = arg_usize(args, 0);
             let d = arg_usize(args, 1);
-            if sub == Some("signal") {
-                f64col(ind::stoch_momentum_signal(
-                    &high,
-                    &low,
-                    &close,
-                    k,
-                    d,
-                    arg_usize(args, 2),
-                ))
-            } else {
-                f64col(ind::stoch_momentum(&high, &low, &close, k, d))
-            }
+            let signal = (sub == Some("signal")).then(|| arg_usize(args, 2));
+            f64col(ind::stoch_momentum_pass_with(&high, &low, &close, k, d, signal, ops.all_bounded(), &mut ()))
         }
         ("ttm_squeeze", sub) => {
             let high = ops.f64(0, "high")?;

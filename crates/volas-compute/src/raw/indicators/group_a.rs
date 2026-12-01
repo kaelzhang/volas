@@ -309,16 +309,6 @@ fn emv_terms<const COMPLETE: bool, const BOUNDED: bool, const WITHIN_BAND: bool>
     out.finish()
 }
 
-/// TSI True Strength Index: `100 * EMA_short(EMA_long(m)) / EMA_short(EMA_long(|m|))`,
-/// `m = C - prev C`. Source: StockCharts — True Strength Index.
-pub fn tsi(close: &[f64], long: usize, short: usize) -> Vec<f64> {
-    let m = tsi_momentum(close);
-    let am: Vec<f64> = m.iter().map(|x| x.abs()).collect();
-    let num = super::ema(&super::ema(&m, long), short);
-    let den = super::ema(&super::ema(&am, long), short);
-    (0..close.len()).map(|i| 100.0 * num[i] / den[i]).collect()
-}
-
 /// Mass Index: `sum_n( EMA9(H-L) / EMA9(EMA9(H-L)) )`.
 /// Source: StockCharts — Mass Index. Row 0 is at absolute position `origin`.
 pub fn mass_index(high: &[f64], low: &[f64], n: usize, origin: usize) -> Vec<f64> {
@@ -336,8 +326,10 @@ pub fn mass_index(high: &[f64], low: &[f64], n: usize, origin: usize) -> Vec<f64
 mod crsi;
 mod efi;
 mod trends;
+mod tsi;
 pub use crsi::*;
 pub use efi::*;
+pub use tsi::*;
 use trends::{index_advance, index_growth, pvt_add};
 
 // --- state-carry (append O(new rows) + bit-exact slice continuation) ----------
@@ -349,13 +341,6 @@ use trends::{index_advance, index_growth, pvt_add};
 // `None` before the indicator seeds, so the caller keeps the correct full-recompute
 // fallback); `*_resume` continues over only the new rows `[from, n)`, reading nothing
 // before `from`, with arithmetic bit-identical to each kernel's steady-state loop.
-
-/// TSI's momentum series `m = C - prev C` (`NaN` at the first bar).
-fn tsi_momentum(close: &[f64]) -> Vec<f64> {
-    (0..close.len())
-        .map(|i| if i > 0 { close[i] - close[i - 1] } else { f64::NAN })
-        .collect()
-}
 
 /// Mass Index's high-low range series.
 fn mass_index_range(high: &[f64], low: &[f64]) -> Vec<f64> {
@@ -478,52 +463,6 @@ pub fn pvi_resume(
     volume_index_resume(close, volume, from, state, false, out)
 }
 
-
-/// `[inner_m, outer_m, inner_am, outer_am, prev_close]` after a full [`tsi`] — the two
-/// nested EMA stages of the numerator (`m`) and denominator (`|m|`) chains as of the last
-/// row. `None` before the outer EMA seeds.
-pub fn tsi_final_state(close: &[f64], long: usize, short: usize) -> Option<Vec<f64>> {
-    let n = close.len();
-    let m = tsi_momentum(close);
-    let am: Vec<f64> = m.iter().map(|x| x.abs()).collect();
-    let inner_m = super::ema(&m, long);
-    let inner_am = super::ema(&am, long);
-    // The outer EMA seeding (`?`) gates the whole state: if it seeded, the inner EMA seeded
-    // earlier, so `inner_*[n-1]` are finite steady-state values.
-    let om = super::ema_final_state(&inner_m, short)?;
-    let oa = super::ema_final_state(&inner_am, short)?;
-    Some(vec![inner_m[n - 1], om[0], inner_am[n - 1], oa[0], close[n - 1]])
-}
-
-/// Resume [`tsi`] over `[from, n)`, advancing both nested EMA chains with the kernel's exact
-/// steps ([`smoothing::ema`]).
-/// Appends rows `[from, n)` to `out` and returns the carried state.
-pub fn tsi_resume(
-    close: &[f64],
-    long: usize,
-    short: usize,
-    from: usize,
-    state: &[f64; 5],
-    out: &mut Vec<f64>,
-) -> Vec<f64> {
-    let kl = smoothing::ema_k(long);
-    let ks = smoothing::ema_k(short);
-    let (mut im, mut om, mut ia, mut oa, mut prev) =
-        (state[0], state[1], state[2], state[3], state[4]);
-    out.reserve(close.len().saturating_sub(from));
-    #[allow(clippy::needless_range_loop)] // numeric kernel: index-loop kept for hot-path codegen stability
-    for i in from..close.len() {
-        let mi = close[i] - prev;
-        let ai = mi.abs();
-        im = smoothing::ema(im, mi, kl);
-        om = smoothing::ema(om, im, ks);
-        ia = smoothing::ema(ia, ai, kl);
-        oa = smoothing::ema(oa, ia, ks);
-        out.push(100.0 * om / oa);
-        prev = close[i];
-    }
-    vec![im, om, ia, oa, prev]
-}
 
 /// `[single_ema, double_ema, <the n-sum's slide>, ratio[len-n..len]…]` after a full
 /// [`mass_index`] (row 0 at absolute position `origin`): the two EMA9-cascade stages, the
@@ -673,35 +612,6 @@ pub fn pvi_resume_one(
     volume_index_resume_one(close, volume, row, state, next, false)
 }
 
-
-/// Scalar single-row twin of [`tsi_resume`]: advance both nested EMA chains one step and
-/// emit `100*outer_m/outer_am`; the state as of `row` is written into `next` (same
-/// length). Bit-identical to one loop iteration.
-pub fn tsi_resume_one(
-    close: &[f64],
-    long: usize,
-    short: usize,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    if row == 0 || state.len() < 5 || next.len() != state.len() || row >= close.len() {
-        return None;
-    }
-    let kl = smoothing::ema_k(long);
-    let ks = smoothing::ema_k(short);
-    let (mut im, mut om, mut ia, mut oa, prev) =
-        (state[0], state[1], state[2], state[3], state[4]);
-    let mi = close[row] - prev;
-    let ai = mi.abs();
-    im = smoothing::ema(im, mi, kl);
-    om = smoothing::ema(om, im, ks);
-    ia = smoothing::ema(ia, ai, kl);
-    oa = smoothing::ema(oa, ia, ks);
-    next.copy_from_slice(state);
-    next[..5].copy_from_slice(&[im, om, ia, oa, close[row]]);
-    Some(100.0 * om / oa)
-}
 
 /// Scalar single-row twin of [`mass_index_resume`]: one [`mass_index_step`] from `state`,
 /// the state as of `row` written into `next`. Bit-identical to one loop iteration of the

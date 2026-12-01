@@ -63,20 +63,45 @@ pub fn vortex(high: &[f64], low: &[f64], close: &[f64], n: usize, plus: bool, or
 /// Source: 通达信 / MBA智库 — 人气意愿指标 (BRAR).
 pub fn brar_ar(open: &[f64], high: &[f64], low: &[f64], n: usize, origin: usize) -> Vec<f64> {
     let len = high.len();
-    let ho: Vec<f64> = (0..len).map(|i| missing::term(&[high[i], open[i]], high[i] - open[i])).collect();
-    let ol: Vec<f64> = (0..len).map(|i| missing::term(&[open[i], low[i]], open[i] - low[i])).collect();
-    let (m_ho, m_ol) = (rolling_mean(&ho, n, origin), rolling_mean(&ol, n, origin));
-    sum_ratios(&m_ho, &m_ol, n, 100.0)
+    let reads = |i| [high[i], low[i], open[i]];
+    brar(len, n, origin, 0, |i, scale| {
+        let [h, l, o] = reads(i).map(|x: f64| x * scale);
+        [missing::term(&[h, o], h - o), missing::term(&[o, l], o - l)]
+    })
 }
 
 /// BRAR — BR (意愿指标) = `Σₙ max(0, H − Cᵧ) / Σₙ max(0, Cᵧ − L) × 100`, `Cᵧ` = prior close.
 /// The `max(0, …)` clamp is the 通达信 convention (a high below — or low above — the prior
 /// close contributes nothing). Source: 通达信 / MBA智库 — 人气意愿指标 (BRAR).
 pub fn brar_br(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize) -> Vec<f64> {
-    let len = high.len();
-    let (up, dn): (Vec<f64>, Vec<f64>) = (0..len).map(|i| br_terms(high, low, close, i).into()).unzip();
-    let (m_up, m_dn) = (rolling_mean(&up, n, origin), rolling_mean(&dn, n, origin));
-    sum_ratios(&m_up, &m_dn, n, 100.0)
+    brar(high.len(), n, origin, 1, |i, scale| br_terms(high, low, close, i, scale))
+}
+
+fn brar(len: usize, n: usize, origin: usize, start: usize, terms: impl Fn(usize, f64) -> [f64; 2]) -> Vec<f64> {
+    let (up, down): (Vec<_>, Vec<_>) = (0..len).map(|i| terms(i, 1.0).into()).unzip();
+    let (up, down) = (rolling_mean(&up, n, origin), rolling_mean(&down, n, origin));
+    up.iter().zip(&down).enumerate().map(|(i, (&a, &b))| {
+        let [a, b] = if a.is_finite() && b.is_finite() {
+            [a, b]
+        } else {
+            wide_window_means(n, i, start, &terms)
+        };
+        sum_ratio(a, b, n) * 100.0
+    }).collect()
+}
+
+/// Recover a pair of means in the same fitted price scale. Six weighted
+/// terms of two prices each fit, as does an unweighted price difference.
+#[cold]
+#[inline(never)]
+fn wide_window_means(n: usize, row: usize, start: usize, terms: impl Fn(usize, f64) -> [f64; 2]) -> [f64; 2] {
+    if n == 0 || row + 1 < n || row + 1 - n < start {
+        return [f64::NAN; 2];
+    }
+    let scale = crate::range::fit(n.saturating_mul(16));
+    let rows = (row + 1 - n..=row).map(|i| terms(i, scale));
+    let [up, down] = crate::accum::Csum::of_rows(rows);
+    [up.mean(n as f64), down.mean(n as f64)]
 }
 
 /// VR 成交量比率 = `(UVS + ½·PVS) / (DVS + ½·PVS) × 100` over `n` bars, where UVS / DVS / PVS
@@ -189,7 +214,24 @@ pub fn relative_vigor_pass_with<S: crate::pass::StateSink>(open: &[f64],
     let num = kernels::sma_internal_pass(&swma4(&co, bounded), n, origin, &mut a);
     let den = kernels::sma_internal_pass(&swma4(&hl, bounded), n, origin, &mut b);
     states.compose(len, &[&a, &b], |_, _| {});
-    (0..len).map(|i| num[i] / den[i]).collect()
+    if bounded {
+        (0..len).map(|i| num[i] / den[i]).collect()
+    } else {
+        (0..len).map(|i| rvi_ratio([num[i], den[i]], [open, high, low, close], n, i)).collect()
+    }
+}
+
+#[inline]
+fn rvi_ratio([num, den]: [f64; 2], [open, high, low, close]: [&[f64]; 4], n: usize, row: usize) -> f64 {
+    if num.is_finite() && den.is_finite() {
+        return num / den;
+    }
+    let [num, den] = wide_window_means(n, row, 3, |i, scale| {
+        let diff = |l: f64, r: f64| missing::term(&[l, r], l * scale - r * scale);
+        [resume::swma4_at(|j| diff(close[j], open[j]), i),
+         resume::swma4_at(|j| diff(high[j], low[j]), i)]
+    });
+    num / den
 }
 
 /// RVI signal line = `swma4(RVI)`. Source: Fidelity / MetaTrader — Relative Vigor Index.

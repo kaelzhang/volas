@@ -124,7 +124,7 @@ pub(super) fn dispatch(
             }
         }
 
-        ("rsi", _) => f64col(ind::rsi(&close(0)?, arg_usize(args, 0))),
+        ("rsi", _) => f64col(ind::rsi_pass_with(&close(0)?, arg_usize(args, 0), ops.all_bounded(), &mut ())),
         ("bbi", _) => f64col(ind::bbi(
             &close(0)?,
             arg_usize(args, 0),
@@ -243,7 +243,7 @@ pub(super) fn dispatch(
                 ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand),
             ))
         }
-        ("cmo", _) => f64col(ind::cmo(&close(0)?, arg_usize(args, 0))),
+        ("cmo", _) => f64col(ind::cmo_with(&close(0)?, arg_usize(args, 0), ops.all_bounded())),
         ("mfi", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
