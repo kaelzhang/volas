@@ -14,20 +14,25 @@ use crate::*;
 
 // --- Helpers shared by label and position assignment ---------------------
 
-/// Whether `v` is a missing-value scalar: Python `None`, a `NaN` float, or the
-/// `volas.NA` singleton. The one predicate every scalar boundary shares, so the
+/// Whether `v` is a missing-value scalar: Python `None`, a `NaN` float,
+/// `volas.NA` or a masked NumPy scalar. The predicate scalar writes and fills share, so the
 /// canonical `volas.NA` symbol (what `to_list()` returns) is usable wherever
 /// `None` is — constructor, Series setitem, DataFrame indexers, mask assignment,
 /// and `where` / `mask` `other`. A value that is no number is not `NaN`, nor is an
 /// array ([`is_array`]: it is many values, never converted to one); an error the
 /// value's own `__float__` raises is the caller's ([`applies`]).
 pub(crate) fn is_na_like_py(v: &Bound<'_, PyAny>) -> PyResult<bool> {
-    if let Ok(f) = v.cast_exact::<pyo3::types::PyFloat>() {
+    use pyo3::types::{PyBool, PyFloat, PyInt};
+    if let Ok(f) = v.cast_exact::<PyFloat>() {
         return Ok(f.value().is_nan()); // the live bar cells
+    }
+    if v.is_exact_instance_of::<PyInt>() || v.is_exact_instance_of::<PyBool>() {
+        return Ok(false);
     }
     let py = v.py();
     Ok(v.is_none()
         || v.is(na(py).bind(py))
+        || crate::coerce::is_masked_numpy_scalar(v)?
         || (!is_array(v) && applies(v.extract::<f64>())?.is_some_and(|x| x.is_nan()))
         // pd.NA (pandas's NAType) is a legitimate missing-value synonym at the
         // boundary — volas's own NAType is already covered by `is(na)`.

@@ -40,6 +40,18 @@ def test_a_pandas_timedelta_keeps_its_nanoseconds():
     assert NAIVE + datetime.timedelta(days=-1, microseconds=5) == Timestamp('2023-12-31 00:00:00.000005')
 
 
+def test_timestamp_arithmetic_accepts_the_minimum_pandas_timedelta():
+    pd = pytest.importorskip('pandas')
+    delta = pd.Timedelta.min
+    epoch = Timestamp(0, tz='UTC')
+    latest = Timestamp(2**63 - 1, tz='UTC')
+    assert latest + delta == epoch
+    assert delta + latest == epoch
+    assert epoch - delta == latest
+    assert (latest + delta).tz == 'UTC'
+    assert latest + np.timedelta64(delta.value, 'ns') == epoch
+
+
 def test_a_duration_past_the_range_overflows():
     with pytest.raises(OverflowError, match='outside the int64 nanosecond range'):
         NAIVE + datetime.timedelta(days=999_999_999)

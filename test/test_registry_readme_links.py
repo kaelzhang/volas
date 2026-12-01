@@ -84,3 +84,5 @@ def test_pypi_introduction_keeps_rust_validity_details_in_the_crate_guide():
     project = tomllib.loads((_REPO / "pyproject.toml").read_text())["project"]
     introduction = (_REPO / project["readme"]).read_text().split("\n## ")[0]
     assert "Rust validity reads check row bounds." not in introduction
+    chinese_intro = (_REPO / "README.zh-CN.md").read_text().split("\n## ")[0]
+    assert "Rust 的有效性读取会检查行下标。" not in chinese_intro

@@ -78,16 +78,14 @@ fn delta_ns(delta: &Bound<'_, PyAny>) -> PyResult<i64> {
 /// (plus the `nanoseconds` a `pd.Timedelta` carries); a duration past the i64
 /// nanosecond range is an `OverflowError`.
 fn timedelta_ns(delta: &Bound<'_, PyAny>) -> PyResult<i64> {
-    let field = |name: &str| -> PyResult<i64> { delta.getattr(name)?.extract() };
+    let field = |name: &str| -> PyResult<i128> { delta.getattr(name)?.extract::<i64>().map(i128::from) };
     let nanos = if delta.hasattr("nanoseconds")? { field("nanoseconds")? } else { 0 };
     let (days, seconds, micros) = (field("days")?, field("seconds")?, field("microseconds")?);
-    days.checked_mul(86_400)
-        .and_then(|s| s.checked_add(seconds))
-        .and_then(|s| s.checked_mul(1_000_000))
-        .and_then(|us| us.checked_add(micros))
-        .and_then(|us| us.checked_mul(1_000))
-        .and_then(|ns| ns.checked_add(nanos))
-        .ok_or_else(|| pyo3::exceptions::PyOverflowError::new_err(
+    // A negative duration's microseconds can scale below i64::MIN before the
+    // nonnegative nanosecond remainder brings the full value back in range.
+    let ns = ((days * 86_400 + seconds) * 1_000_000 + micros) * 1_000 + nanos;
+    i64::try_from(ns)
+        .map_err(|_| pyo3::exceptions::PyOverflowError::new_err(
             "the timedelta is outside the int64 nanosecond range",
         ))
 }

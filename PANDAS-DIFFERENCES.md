@@ -72,6 +72,10 @@ value to a column **never** upcasts it. The pandas-3.0 "missing → widen the dt
 behaviour exists in volas only at the export boundary (`to_numpy`, `to_pandas`),
 never as an internal semantic.
 
+Whole-column assignment preserves the mask and dtype of a zero-dimensional NumPy
+`MaskedArray`. A masked scalar in a list of cells is treated like `None`, so its
+hidden value cannot produce a match in `isin`.
+
 ### Every `Series` is a single dtype; there is no `object`
 
 A `Series` is always exactly one of `float64 / float32 / int64 / int32 / bool /

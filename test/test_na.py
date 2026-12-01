@@ -35,6 +35,64 @@ def test_numpy_masked_array_without_masked_cells_is_dense():
     assert s.to_list() == [1, 2]
 
 
+@pytest.mark.parametrize(
+    ("value", "dtype"),
+    [
+        (np.ma.masked, "float64"),
+        (np.ma.array(42.0, mask=True), "float64"),
+        (np.ma.array(np.int32(99), mask=True), "int32"),
+        (np.ma.array(True, mask=True), "bool"),
+        (np.ma.array("secret", mask=True), "str"),
+        (np.ma.array(np.datetime64("2024-01-01", "ns"), mask=True), "datetime64[ns]"),
+    ],
+    ids=["masked-constant", "float", "int32", "bool", "str", "datetime"],
+)
+def test_masked_numpy_scalar_broadcasts_missing_in_its_dtype(value, dtype):
+    for size in (3, 0):
+        df = volas.DataFrame({"a": np.arange(size)})
+        df["x"] = value
+        assert df["x"].isna().to_list() == [True] * size
+        assert df.dtypes["x"] == dtype
+
+
+def test_unmasked_numpy_scalar_broadcasts_its_value_and_dtype():
+    df = volas.DataFrame({"a": [1, 2, 3]})
+    df["a"] = np.ma.array(np.int32(42), mask=False)
+    assert df["a"].to_list() == [42, 42, 42]
+    assert df.dtypes["a"] == "int32"
+
+
+def test_masked_integer_scalar_in_a_list_is_missing_for_construction_and_membership():
+    masked = np.ma.array(99, mask=True)
+    df = volas.DataFrame({"a": [99, 1]})
+    assert volas.DataFrame({"a": [1, masked]})["a"].to_list() == [1, volas.NA]
+    assert df["a"].isin([masked, 1]).to_list() == [False, True]
+    assert df.isin([masked, 1])["a"].to_list() == [False, True]
+    df["a"] = [masked, 1]
+    assert df["a"].to_list() == [volas.NA, 1]
+
+
+@pytest.mark.filterwarnings("error:Warning.*converting a masked element to nan:UserWarning")
+def test_masked_scalar_writes_and_fills_use_missing_without_numeric_coercion():
+    masked = np.ma.array(99, mask=True)
+    df = volas.DataFrame({"a": [1, 2, None]})
+    s = df["a"].copy()
+    cond = df == 2
+    assert df.where(cond, masked)["a"].to_list() == [volas.NA, 2, volas.NA]
+    assert df.mask(cond, masked)["a"].to_list() == [1, volas.NA, volas.NA]
+    assert s.where(cond["a"], masked).to_list() == [volas.NA, 2, volas.NA]
+    assert s.mask(cond["a"], masked).to_list() == [1, volas.NA, volas.NA]
+    assert df.fillna(masked)["a"].to_list() == s.fillna(masked).to_list() == [1, 2, volas.NA]
+    assert df.replace(2, masked)["a"].to_list() == [1, volas.NA, volas.NA]
+    assert s.replace(masked, 3).to_list() == [1, 2, 3]
+    s[[False, True, False]] = masked
+    assert s.to_list() == [1, volas.NA, volas.NA]
+    df.iloc[0:2, 0] = masked
+    assert df["a"].to_list() == [volas.NA] * 3
+    df.append({"a": masked})
+    assert df["a"].to_list() == [volas.NA] * 4
+
+
 def test_na_singleton_repr_and_bool():
     assert repr(volas.NA) == "<NA>"
     assert volas.NA is volas.NA

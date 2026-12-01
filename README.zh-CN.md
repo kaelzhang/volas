@@ -13,7 +13,7 @@
 
 它**不是**通用 pandas 替代品，而是一个窄而快、专服务于 K 线 / OHLCV 工作流的 DataFrame：append 一根新 bar，指标列保持缓存，只刷新受影响的尾部。
 
-**volas** 同时也是一个 Rust [crate](crates/volas/README.zh-CN.md)，它的数据模型、受检写入与 directive API 见该指南。Rust 的有效性读取会检查行下标。
+**volas** 同时也是一个 Rust [crate](crates/volas/README.zh-CN.md)，它的数据模型、受检写入与 directive API 见该指南。
 
 <!-- doc-example: setup
 bars = DataFrame({name: df[name].to_numpy() for name in df.columns})
@@ -833,6 +833,8 @@ df.loc[df['close'] > df['open'], 'signal'] = 1.0   # 掩码列赋值
 ```
 
 赋给整列的标量按它自己的类型广播：数字、bool、字符串成为对应 dtype 的列，瞬时（`Timestamp`、`datetime`、`date`、`np.datetime64`）成为 datetime 列，`None` / `volas.NA` 成为全 `NaN` 的 float64 列。位置必须是整数而不是 bool：`s[True]`、`s.iloc[False]`、`df.iat[True, 0]` 抛出 `TypeError`，而不是读取第 1 行或第 0 行。时长（`np.timedelta64`、`datetime.timedelta`）和 `bytes` 对象不是列的取值：volas 没有 timedelta 或二进制 dtype，两者都会抛出 `TypeError`，而不是被当作裸数字读入。
+
+零维 NumPy `MaskedArray` 整列广播时保留 dtype 和掩码。掩蔽标量在单元格写入、替换和填充时按缺失值处理。
 
 把小数写入整数列会**报错**：int dtype 会被保留，有损写入会失败，而不是静默扩宽为 float（见[与 pandas 的差异](PANDAS-DIFFERENCES.md)；写入 `volas.NA` / `None` 会保持 int dtype，并把该单元格标为缺失）。如果写入已缓存的 directive 列，该列会失去缓存状态，因此后续 `fulfill()` 绝不会静默覆盖你的修改。
 
