@@ -19,16 +19,19 @@ def test_regression_pair_allows_dependency_changes_but_rejects_workspace_feature
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     from build_pair import validate
 
-    def crate(directory, name, version, manifest):
+    def crate(directory, name, version, manifest, *, standalone=False):
         (directory / "src").mkdir(parents=True)
         (directory / "src/lib.rs").touch()
+        workspace = "\n[workspace]\n" if standalone else ""
         (directory / "Cargo.toml").write_text(
-            f'[package]\nname="{name}"\nversion="{version}"\nedition="2021"\n' + manifest
+            f'[package]\nname="{name}"\nversion="{version}"\nedition="2021"\n'
+            f'{manifest}{workspace}'
         )
 
     crate(
         tmp_path / "external", "external", "0.0.1",
         '[features]\ndefault=["external-default"]\nexternal-default=[]\n',
+        standalone=True,
     )
 
     def build_site(label, version, third_party="", member_features=""):
