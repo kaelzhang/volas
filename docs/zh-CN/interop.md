@@ -17,7 +17,7 @@ df = DataFrame.from_pandas(pandas_df)   # pandas.DataFrame -> volas DataFrame
 
 ### DataFrame.from_arrow(data, copy=False) -> DataFrame
 
-**volas 独有的静态方法**——从任何实现 Arrow **C-Stream** 协议（`__arrow_c_stream__`）的对象构造 `DataFrame`：`pyarrow.Table` / `RecordBatch` / `RecordBatchReader`、polars `DataFrame` 等。默认 `copy=False` 借用匹配的数值与密集 ns-datetime 缓冲区，结果带一个全新的 `RangeIndex`；`copy=True` 创建 owned 快照，多 chunk 来源直接写入最终缓冲区。Arrow 数据不可变；在任何导入对象或视图存活期间，生产方及所有别名都不得再写借用内存。需转换的布局仍会复制。生产方的缓冲区在读取前先校验：格式错误的数组（缓冲区大小不符、offsets 越界或非单调、非空字符串不是合法 UTF-8）抛出 `ValueError`。Arrow 中 null 字符串槽位的字节未作规定，volas 从不读取它们。
+**volas 独有的静态方法**——从任何实现 Arrow **C-Stream** 协议（`__arrow_c_stream__`）的对象构造 `DataFrame`：`pyarrow.Table` / `RecordBatch` / `RecordBatchReader`、polars `DataFrame` 等。默认 `copy=False` 借用匹配的数值与密集 ns-datetime 缓冲区，结果带一个全新的 `RangeIndex`；`copy=True` 创建 owned 快照，多 chunk 来源直接写入最终缓冲区。Arrow 数据不可变；在任何导入对象或视图存活期间，生产方及所有别名都不得再写借用内存。需转换的布局仍会复制。生产方的数组在其值被使用之前先校验：格式错误的数组（缓冲区个数或对齐不符、offsets 越界或非单调、字符串视图越出其缓冲区、非空字符串不是合法 UTF-8）抛出 `ValueError`；缓冲区实际有多大无法校验，由生产方保证，见 [Arrow 导入的信任边界](#arrow-导入的信任边界)。Arrow 中 null 字符串槽位的字节未作规定，volas 从不读取它们。
 
 - **data** Arrow 来源——任何实现 `__arrow_c_stream__` 的对象。
 
@@ -344,6 +344,16 @@ pa.array(df['qty'])                              # 无损：保留 int64 + 空�
 ```
 
 **时区。** Arrow 表没有*索引*，因此帧的索引（及其时区）不会被携带，`from_arrow` 返回全新 `RangeIndex`。datetime 列导出为 `timestamp[ns, tz=UTC]`（见 [datetime 列是 UTC 瞬时](#datetime-列是-utc-瞬时)）；导入的任意时区（或无时区）timestamp 列都变成其精确瞬时，时区本身不保留。导入后用 `set_index` + `tz_localize('UTC')` + `tz_convert` 重新标注时区。
+
+### Arrow 导入的信任边界
+
+Arrow C-Data 与 C-Stream 接口交过来的是裸指针，以及生产方为它们声明的长度。任何消费方都无法得知一个指针背后实际有多少内存，因此导入时会校验结构体及其内容所声明的一切，其余部分依赖生产方保证。
+
+**volas 校验什么。**在 arrow-rs 读取任何内容之前：schema 的形状——stream 是由列组成的结构体，列没有子 schema，且至多有一层字典，字典的取值是普通列（因此指针成环的 schema 会被拒绝）——以及 C 结构体本身：受支持的格式、非负且缓冲区跨度不超出内存范围的 `length` 与 `offset`、不超过长度并有有效位图支撑的空值计数、与格式及其 schema 相符的缓冲区个数和子数组个数、布局所需的每个指针都存在；以及 arrow-rs 自身导入时会读取的值及其对齐：字符串数组的最后一个 offset，以及字符串视图（string view）数组的缓冲区大小（不得为负）。在使用任何值之前：其余的布局与对齐、每个字符串 offset（在范围内且单调）、每个字符串视图（按声明的大小落在它所指的数据缓冲区之内），以及每个非空字符串的 UTF-8。格式错误的字段抛出 `ValueError`。
+
+**生产方保证什么。**每个缓冲区实际持有数组的 `length` 与 `offset`、字符串 offsets 和字符串视图大小所声明的字节。若数组声明的多于生产方实际分配的——例如一个本身合法的数组带着超大的 `offset`，或字符串视图大小超过其缓冲区——导入就会读取不属于该数组的内存，可能读到别处的字节，也可能使进程崩溃。pyarrow、polars 等 Arrow 库导出的数组都满足这一保证。
+
+**不可信数据。**不要把不可信生产方的 Arrow 结构体直接交给 `from_arrow`。应以 Arrow IPC 字节接收数据，用 `pyarrow.ipc` 读取（它按数据到达时所在的消息限定每个缓冲区的范围），再用 `validate(full=True)` 校验，然后导入得到的 pyarrow 对象。
 
 ### NumPy 逐列目标转换
 
