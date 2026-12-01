@@ -169,16 +169,18 @@ fn generated_typical_price_infinity_is_a_flat_mfi_term() {
 }
 
 #[test]
-fn generated_acceleration_edge_infinity_survives_its_internal_mean() {
+fn an_acceleration_edge_overflows_only_when_its_window_mean_does() {
     let h = [f64::MAX / 3.0, f64::MAX / 3.0, f64::MAX / 3.0, 1.0, 1.0, 1.0];
     let l = [0.0; 6];
     let out = ind::accbands_upper(&h, &l, 2, 0);
     assert!(out[0].is_nan());
-    assert!(out[1..4].iter().all(|&x| x == f64::INFINITY));
+    assert_eq!(out[1..3], [f64::INFINITY; 2]);
+    assert_eq!(out[3], h[2] * 2.5);
     assert!(out[4..].iter().all(|&x| x.to_bits() == 5.0f64.to_bits()));
     let state = ind::accbands_band_state(&h[..2], &l[..2], 2, true, 0).unwrap();
     let mut next = state.clone();
     assert_eq!(ind::accbands_band_step(&h, &l, 2, true, 2, &state, &mut next), Some(f64::INFINITY));
+    assert_eq!(ind::accbands_band_step(&h, &l, 2, true, 3, &next, &mut state.clone()), Some(out[3]));
 }
 
 #[test]

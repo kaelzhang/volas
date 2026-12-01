@@ -71,25 +71,16 @@ pub(super) fn dispatch(
             arg_usize(args, 0),
             ops.origin(),
         )),
-        ("accbands", Some("upper")) => {
+        ("accbands", Some(band @ ("upper" | "lower"))) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
-            f64col(ind::accbands_upper_pass(
+            f64col(ind::accbands_band_pass(
                 &high,
                 &low,
                 arg_usize(args, 0),
                 ops.origin(),
-                &mut (),
-            ))
-        }
-        ("accbands", Some("lower")) => {
-            let high = ops.f64(0, "high")?;
-            let low = ops.f64(1, "low")?;
-            f64col(ind::accbands_lower_pass(
-                &high,
-                &low,
-                arg_usize(args, 0),
-                ops.origin(),
+                band == "upper",
+                ops.known_input_fact() == Some(volas_core::missing::InputFact::WithinBand),
                 &mut (),
             ))
         }

@@ -129,7 +129,8 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
         ("accbands", Some(band)) => {
             let h = ops.f64(0, "high").ok()?;
             let l = ops.f64(1, "low").ok()?;
-            KernelPass::run_marked(marks, |s| if band == "upper" { ind::accbands_upper_pass(&h, &l, p(0), origin, s) } else { ind::accbands_lower_pass(&h, &l, p(0), origin, s) })
+            let within_band = ops.known_input_fact() == Some(volas_core::missing::InputFact::WithinBand);
+            KernelPass::run_marked(marks, |s| ind::accbands_band_pass(&h, &l, p(0), origin, band == "upper", within_band, s))
         }
         ("hv" | "hma" | "bbi" | "dpo" | "kst" | "coppock" | "cog", _) => {
             let x = close()?;

@@ -327,3 +327,41 @@ def test_period_one_atr_keeps_subnormal_true_range_after_a_wide_bar():
     actual = _run(large, 'atr:1')
     assert_exact(actual, expected)
     _assert_paths_match('atr:1', large, actual, 2)
+
+
+def test_force_index_can_seed_from_forces_beyond_float_range():
+    normal = dict(close=np.array([0., 1., 0., 0., 0., 1., 0., 0.]),
+                  volume=np.array([1., 1., 1., 1., 1., 1., .5, 1.]))
+    _assert_magnitude_matches('efi:3', normal, (664, 664), (1, 1), prefix=3)
+
+
+def test_ease_of_movement_averages_opposite_out_of_range_terms():
+    high = np.array([1.625, .625, 1.625, .625, 1.625])
+    normal = dict(high=high, low=high - 1., volume=np.full(len(high), 1e8))
+    _assert_magnitude_matches('emv:2', normal, (1023, 996), (2, -1), prefix=2)
+
+
+def test_acceleration_band_can_average_an_out_of_range_edge():
+    normal = dict(high=np.array([.5, .5, 1.5, .5, .5]), low=np.array([0., 0., -.5, 0., 0.]))
+    _assert_magnitude_matches('accbands.lower:2', normal, (1023, 0), (1, 0), prefix=2)
+
+
+@pytest.mark.parametrize('directive', ['asi', 'wad'])
+def test_cumulative_price_change_can_cancel_an_out_of_range_increment(directive):
+    close = np.array([0., 1.25, -1.25, 0., .5])
+    normal = {name: close for name in PRICE}
+    if directive == 'wad':
+        normal.update(high=np.full(len(close), 1.5), low=np.full(len(close), -1.5))
+    _assert_magnitude_matches(directive, normal, (1023, 0), (1, 0), prefix=2)
+
+
+def test_extended_sar_recovers_after_an_out_of_range_reversal_offset():
+    normal = dict(high=np.array([1.5, 1.75, 1.25, 1.25, 1.25, 1.25, 1.25]),
+                  low=np.array([-.75, -.875, -.875, -.875, -.875, -.875, -.875]))
+    _assert_magnitude_matches('sarext:0,0.5,0.1,0.1,0.1,0.1,0.1,0.1', normal, (1023, 0), (1, 0), prefix=2)
+
+
+@pytest.mark.parametrize('directive', ['sar:0,0', 'sarext:0,0,0,0,0,0,0,0'])
+def test_zero_sar_acceleration_leaves_an_opposite_sign_stop_defined(directive):
+    normal = dict(high=np.full(5, 1.5), low=np.array([-.75, -1., -.875, -.75, -.5]))
+    _assert_magnitude_matches(directive, normal, (1023, 0), (1, 0), prefix=2)

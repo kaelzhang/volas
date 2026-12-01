@@ -37,7 +37,7 @@ features = df.to_numpy()
 ```
 
 - **254** built-in indicators and TA-Lib-compatible directives
-- Extreme finite inputs keep representable channel midpoints, weighted prices, money-flow ratios, and ATR-based widths. WVAD and the AD close-location indicators retain subnormal price differences ([indicator arithmetic](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)).
+- Extreme finite inputs keep representable channel midpoints, weighted prices, money-flow ratios, and ATR-based widths. EFI, EMV, ASI, WAD, Acceleration Bands, SAR and SAREXT recover representable results after oversized intermediate terms. WVAD and the AD close-location indicators retain subnormal price differences ([indicator arithmetic](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)).
 - Incremental refresh after `append`: **O(lookback)**, not O(n) — also while earlier
   Series or Arrow / DLPack exports of the frame are still held
   ([snapshot contract](https://github.com/kaelzhang/volas/blob/main/docs/interop.md#arrow--dlpack-interop-zero-copy))

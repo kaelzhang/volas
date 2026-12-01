@@ -1,0 +1,149 @@
+//! Ease of Movement, from each bar's movement through its sliding mean.
+use crate::guard::{Slide, state_after};
+use crate::range::Wide;
+use crate::raw::kernels;
+use volas_core::missing::InputFact;
+
+/// EMV Ease of Movement: `SMA_n(distance / box)`, `distance = mid - prev mid`,
+/// `box = (volume / 1e8) / (high - low)`, `mid = (high + low) / 2`. The 1e8 volume scale is
+/// StockCharts' presentation convention. Source: StockCharts — Ease of Movement.
+pub fn emv(high: &[f64], low: &[f64], volume: &[f64], n: usize, origin: usize) -> Vec<f64> {
+    emv_pass(high, low, volume, n, origin, &mut ())
+}
+
+/// Batch computation with terminal-state publication.
+pub fn emv_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], volume: &[f64], n: usize, origin: usize, states: &mut S) -> Vec<f64> {
+    emv_pass_with(high, low, volume, n, origin, None, states)
+}
+
+/// Batch pass using the caller’s numeric input fact.
+#[allow(clippy::too_many_arguments)]
+pub fn emv_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[f64], volume: &[f64], n: usize, origin: usize, fact: Option<volas_core::missing::InputFact>, states: &mut S) -> Vec<f64> {
+    let (terms, finite) = if fact == Some(InputFact::WithinBand) {
+        emv_bounded_terms(high, low, volume)
+    } else {
+        emv_terms_with_recovery(high, low, volume)
+    };
+    let mut out = kernels::sma_internal_pass(&terms, n, origin, states);
+    if !finite {
+        crate::range::repair_wide_means(&mut out, n, |i| emv_term_wide(high, low, volume, i));
+    }
+    out
+}
+
+const VOLUME_SCALE: f64 = 100_000_000.0;
+
+/// With a range proof the midpoint, distance, range and nonzero box fit.
+#[inline(never)]
+fn emv_bounded_terms(high: &[f64], low: &[f64], volume: &[f64]) -> (Vec<f64>, bool) {
+    use crate::range::midpoint_with;
+    let len = high.len();
+    if len < 2 { return (vec![f64::NAN; len], true); }
+    let low = &low[..len];
+    let volume = &volume[..len];
+    let mut previous = midpoint_with::<true>(high[0], low[0]);
+    let mut witness = crate::missing::Finiteness::default();
+    let out = crate::range::compose_rows(len, 1, |i| {
+        let midpoint = midpoint_with::<true>(high[i], low[i]);
+        let ratio = (volume[i] / VOLUME_SCALE) / (high[i] - low[i]);
+        let value = (midpoint - previous) / ratio;
+        witness.record(value);
+        previous = midpoint;
+        value
+    });
+    (out, witness.all_finite())
+}
+
+#[cold]
+#[inline(never)]
+fn emv_terms_with_recovery(high: &[f64], low: &[f64], volume: &[f64]) -> (Vec<f64>, bool) {
+    let mut witness = crate::missing::Finiteness::default();
+    let terms = crate::range::compose_rows(high.len(), 1, |i| {
+        let value = emv_term(high, low, volume, i);
+        witness.record(value);
+        value
+    });
+    (terms, witness.all_finite())
+}
+
+#[inline]
+fn emv_term(high: &[f64], low: &[f64], volume: &[f64], i: usize) -> f64 {
+    if i == 0 { return f64::NAN; }
+    let bar = [high[i], low[i], high[i - 1], low[i - 1], volume[i]];
+    let (distance, range, box_size) = emv_parts(bar);
+    let value = distance / box_size;
+    if value.is_finite() && range.is_finite() && (box_size.is_normal() || range == 0.0) {
+        crate::missing::term(&bar, value)
+    } else {
+        emv_wide(bar, distance, range, box_size, value).value()
+    }
+}
+
+#[inline(always)]
+fn emv_parts([high, low, prior_high, prior_low, volume]: [f64; 5]) -> (f64, f64, f64) {
+    use crate::range::midpoint;
+    let distance = midpoint(high, low) - midpoint(prior_high, prior_low);
+    let range = high - low;
+    (distance, range, (volume / VOLUME_SCALE) / range)
+}
+
+fn emv_term_wide(high: &[f64], low: &[f64], volume: &[f64], i: usize) -> Wide {
+    if i == 0 { return Wide::of(f64::NAN); }
+    let bar = [high[i], low[i], high[i - 1], low[i - 1], volume[i]];
+    let (distance, range, box_size) = emv_parts(bar);
+    emv_wide(bar, distance, range, box_size, distance / box_size)
+}
+
+#[cold]
+#[inline(never)]
+fn emv_wide(bar: [f64; 5], distance: f64, range: f64, box_size: f64, value: f64) -> Wide {
+    if crate::missing::any_of(&bar) { return Wide::of(f64::NAN); }
+    let [high, low, prior_high, prior_low, volume] = bar;
+    if range == 0.0 || volume == 0.0 || (value.is_finite() && range.is_finite() && box_size.is_normal()) {
+        return Wide::of(value);
+    }
+    // A rounded box in the ordinary range remains the divisor, even when
+    // the quotient itself is too large for a single window term.
+    let distance = if distance.is_finite() { Wide::of(distance) } else {
+        use crate::range::midpoint;
+        Wide::difference(midpoint(high, low), midpoint(prior_high, prior_low))
+    };
+    if range.is_finite() && box_size.is_normal() {
+        return distance.div(Wide::of(box_size));
+    }
+    let scaled_volume = volume / VOLUME_SCALE;
+    let volume = if scaled_volume.is_normal() {
+        Wide::of(scaled_volume)
+    } else {
+        Wide::of(volume).div(Wide::of(VOLUME_SCALE))
+    };
+    distance.div(volume.div(Wide::difference(high, low)))
+}
+
+/// [`emv`]'s state after the rows: its SMA's.
+pub fn emv_state(high: &[f64], low: &[f64], volume: &[f64], n: usize, origin: usize) -> Option<Vec<f64>> {
+    state_after(Slide::<1>::initial(origin), high.len(), |row, prev, next| {
+        emv_step(high, low, volume, n, row, prev, next)
+    })
+}
+
+volas_core::fma_dispatch! {
+/// One row of [`emv`] at `row`, from `state` into `next`.
+pub fn emv_step(
+    high: &[f64],
+    low: &[f64],
+    volume: &[f64],
+    n: usize,
+    row: usize,
+    state: &[f64],
+    next: &mut [f64],
+) -> Option<f64> {
+    if row >= high.len() {
+        return None;
+    }
+    let value = kernels::sma_internal_step(n, row, |j| emv_term(high, low, volume, j), state, next)?;
+    Some(if value.is_finite() || row + 1 < n { value } else {
+        crate::range::wide_mean((row + 1 - n..=row).map(|i| emv_term_wide(high, low, volume, i)), n)
+    })
+}
+}

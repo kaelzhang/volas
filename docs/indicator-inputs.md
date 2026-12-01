@@ -228,6 +228,10 @@ every magnitude a float holds, on every path:
     changes the order of operations or scales the operands when a quotient
     overflows. This also applies to the product of two ratios in ASI and to
     EMV's division by the box ratio;
+  - the Acceleration Bands fit the range ratio before reading each edge.
+    Their window means and EMV's window mean can average terms that individually exceed float64;
+  - SAR and SAREXT project the next stop at a scale that fits the price difference.
+    SAREXT retains an oversized reversal stop through later bars so the projection can return to range;
   - `vwma` and `mfi` fit price and volume with separate powers of two when a
     product or subtotal overflows. MFI also fits its combined total before taking
     the ratio;
@@ -250,11 +254,12 @@ every magnitude a float holds, on every path:
     its two window-sum passes found every sum finite.
 
   Only a result that is itself past the range is `±inf`.
-- **Running totals** — OBV, AD / ADOSC, PVT, WAD and ASI add finite terms whose total
-  may pass `1.8e308` and come back. The total is kept scaled by `2⁻⁶⁴` (each add rounds
-  as the plain sum); it reads `inf` only on the rows where the total itself is past the
-  range, and the rows after it are numbers again. EFI's EMA of forces runs scaled the
-  same way.
+- **Running totals** — OBV, AD / ADOSC, PVT, WAD and ASI retain a cumulative total
+  that leaves float64. WAD also forms oversized price increments at the total's scale.
+  ASI retains the swing increment and total with a binary exponent when necessary.
+  EFI scales the price change and volume independently when their product overflows,
+  then retains the binary exponent through the EMA seed and updates. A total or EMA
+  that returns to range is finite again.
 - **The Hilbert transform** (`ht_*`, `mama`, the MAMA type of `ma` / `mavp`) squares its
   in-phase and quadrature terms. Its discriminator steps them as they are while they
   are of a magnitude in `[2⁻³⁸⁰, 2⁴⁸⁰]`, and otherwise carries `re` / `im` scaled by a
