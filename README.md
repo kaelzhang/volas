@@ -43,6 +43,7 @@ features = df.to_numpy()
   ([snapshot contract](https://github.com/kaelzhang/volas/blob/main/docs/interop.md#arrow--dlpack-interop-zero-copy))
 - Rust kernels, no pandas runtime dependency
 - pandas-shaped indexing: `.loc` / `.iloc` / `.at` / `read_csv` / `to_numpy`
+  - `read_csv` reserves original headers when suffixing duplicates, so `a,a,a.1` reads as `a,a.2,a.1`.
 - NumPy / Torch-ready output
 
 ```sh

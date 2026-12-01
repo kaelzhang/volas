@@ -10,6 +10,8 @@ Cell IDs:  conversion and interchange.read_csv/<param> · conversion and interch
 
 from __future__ import annotations
 
+import pandas as pd
+import pytest
 
 import volas
 
@@ -80,3 +82,39 @@ def test_read_csv_dup_header_collision_with_existing_mangled(tmp_path):
     p = tmp_path / "tricky.csv"
     p.write_text("a,a.1,a\n1,2,3\n")
     assert list(volas.read_csv(str(p)).columns) == ["a", "a.1", "a.2"]
+
+
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        ("a,a,a.1", ["a", "a.2", "a.1"]),
+        (
+            "a,a,a.1,a.2,a,a.4,a.1,a.1.1",
+            ["a", "a.3", "a.1", "a.2", "a.5", "a.4", "a.1.2", "a.1.1"],
+        ),
+        (
+            "a.1,a,a,a.1,a.1.1,a.2,a",
+            ["a.1", "a", "a.3", "a.1.2", "a.1.1", "a.2", "a.4"],
+        ),
+        (
+            ",Unnamed: 0,Unnamed: 0,Unnamed: 0.1",
+            ["Unnamed: 0.3", "Unnamed: 0", "Unnamed: 0.2", "Unnamed: 0.1"],
+        ),
+    ],
+)
+def test_read_csv_generated_headers_preserve_original_names(tmp_path, header, expected):
+    row = list(range(len(expected)))
+    path = _write(tmp_path, header + "\n" + ",".join(map(str, row)) + "\n")
+    assert pd.read_csv(path).columns.tolist() == expected
+    df = volas.read_csv(path)
+    assert list(df.columns) == expected
+    assert [df[name].to_list() for name in expected] == [[value] for value in row]
+
+
+def test_read_csv_index_col_selects_original_suffixed_header(tmp_path):
+    path = _write(tmp_path, "a,a,a.1\n10,20,30\n11,21,31\n")
+    expected = pd.read_csv(path, index_col="a.1")
+    df = volas.read_csv(path, index_col="a.1")
+    assert df.index.tolist() == expected.index.tolist() == [30, 31]
+    assert list(df.columns) == expected.columns.tolist() == ["a", "a.2"]
+    assert df["a.2"].to_list() == [20, 21]
