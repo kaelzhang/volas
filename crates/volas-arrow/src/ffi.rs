@@ -57,7 +57,7 @@ unsafe fn import_c_array(
     schema: &FFI_ArrowSchema,
     copy: bool,
 ) -> Result<Column, ArrowError> {
-    check_array(&array)?;
+    check_array(&array, schema)?;
     let data = from_ffi(array, schema)?;
     validate_imported(&data)?;
     column_from_validated_data(data, copy)
@@ -84,19 +84,46 @@ struct RawArray {
     private_data: *mut c_void,
 }
 
-/// A foreign array's own fields — and its children's and dictionary's — are what
-/// arrow-rs's import may compute with, where it would otherwise panic or wrap: a
-/// non-negative `length` and `offset` naming buffer lengths the address space holds
-/// (it computes `(offset + length + 1) × item size` unchecked), a null count of at
-/// most `length` (or `-1`, unknown) with a validity bitmap when it is not 0 (arrow-rs
-/// drops the count), and buffer / child pointers that are there when they are counted.
-pub(crate) fn check_array(array: &FFI_ArrowArray) -> Result<(), ArrowError> {
-    // SAFETY: `FFI_ArrowArray` is `#[repr(C)]` over exactly this struct.
-    check_raw_array(unsafe { &*(array as *const FFI_ArrowArray).cast::<RawArray>() })
+/// A foreign array — its children and dictionary with it, each paired with its
+/// schema — admitted before arrow-rs's import reads any of it. That import computes
+/// with the struct's fields unchecked and reads two kinds of buffer contents before
+/// anything is validated: a string array's last offset (an aligned load) and a string
+/// view array's variadic buffer sizes (an aligned slice). So the fields must be in
+/// range: a non-negative `length` and `offset` whose buffer extents fit in an `isize`
+/// (arrow-rs computes `(offset + length + 1) × item size` unchecked), a null count of
+/// at most `length` (or `-1`, unknown) with a validity bitmap when it is not 0 (arrow-rs
+/// drops the count), as many buffers as the format has, and buffer / child pointers
+/// that are there when they are counted. And the contents it reads must be sound:
+/// aligned, present, and naming sizes an `isize` holds (see [`check_buffers`]).
+///
+/// What no consumer of the C-Data interface can check is that the producer's memory
+/// backs the extents those fields declare: a buffer shorter than its declared length
+/// is the producer's fault, and reading it is undefined behaviour.
+///
+/// `schema` must have passed [`check_schema`].
+pub(crate) fn check_array(array: &FFI_ArrowArray, schema: &FFI_ArrowSchema) -> Result<(), ArrowError> {
+    // SAFETY: `FFI_ArrowArray` / `FFI_ArrowSchema` are `#[repr(C)]` over exactly these
+    // structs (the C-Data ABI).
+    unsafe {
+        check_raw_array(
+            &*(array as *const FFI_ArrowArray).cast::<RawArray>(),
+            &*(schema as *const FFI_ArrowSchema).cast::<RawSchema>(),
+        )
+    }
 }
 
-fn check_raw_array(a: &RawArray) -> Result<(), ArrowError> {
-    let malformed = |what: String| Err(ArrowError::InvalidArgumentError(format!("malformed Arrow array: {what}")));
+fn malformed<T>(what: String) -> Result<T, ArrowError> {
+    Err(ArrowError::InvalidArgumentError(format!("malformed Arrow array: {what}")))
+}
+
+/// Buffer `i` of a counted (`i < n_buffers`), non-null buffer list; read unaligned,
+/// as arrow-rs reads it.
+fn buffer(a: &RawArray, i: usize) -> *const u8 {
+    // SAFETY: a non-null `buffers` holds `n_buffers` pointers (the producer's contract).
+    unsafe { a.buffers.add(i).read_unaligned() }.cast()
+}
+
+fn check_raw_array(a: &RawArray, s: &RawSchema) -> Result<(), ArrowError> {
     let items = (a.length >= 0 && a.offset >= 0)
         .then(|| (a.offset as usize).checked_add(a.length as usize)?.checked_add(1))
         .flatten();
@@ -110,39 +137,160 @@ fn check_raw_array(a: &RawArray) -> Result<(), ArrowError> {
     if a.n_buffers < 0 || (a.n_buffers > 0 && a.buffers.is_null()) {
         return malformed("the buffers are inconsistent".into());
     }
-    // SAFETY: a non-null `buffers` holds `n_buffers` pointers (the producer's contract).
-    let bitmap = a.n_buffers > 0 && !unsafe { *a.buffers }.is_null();
+    let bitmap = a.n_buffers > 0 && !buffer(a, 0).is_null();
     if a.null_count < -1 || a.null_count > a.length || (a.null_count > 0 && a.n_buffers > 0 && !bitmap) {
         return malformed(format!("a null count of {} for {} cells", a.null_count, a.length));
     }
+    // SAFETY: `check_schema` admitted this format: a live, NUL-terminated string.
+    check_buffers(a, unsafe { CStr::from_ptr(s.format) }.to_bytes())?;
     if a.n_children < 0 || (a.n_children > 0 && a.children.is_null()) {
         return malformed("the children are inconsistent".into());
     }
+    if a.n_children != s.n_children {
+        return malformed(format!("{} child arrays for {} child fields", a.n_children, s.n_children));
+    }
     for i in 0..a.n_children as usize {
-        // SAFETY: a non-null `children` holds `n_children` pointers.
-        let child = unsafe { *a.children.add(i) };
+        // SAFETY: a non-null `children` holds `n_children` pointers; `check_schema`
+        // checked the schema's `n_children` child pointers, equally many.
+        let (child, field) = unsafe { (a.children.add(i).read_unaligned(), *s.children.add(i)) };
         if child.is_null() {
             return malformed("a child array is null".into());
         }
-        // SAFETY: a non-null child pointer points at the child's struct.
-        check_raw_array(unsafe { &*child })?;
+        // SAFETY: non-null child pointers point at the children's structs.
+        check_raw_array(unsafe { &*child }, unsafe { &*field })?;
     }
-    // SAFETY: a non-null dictionary pointer points at the dictionary's struct.
-    unsafe { a.dictionary.as_ref() }.map_or(Ok(()), check_raw_array)
+    // SAFETY: non-null dictionary pointers point at the dictionaries' structs.
+    match unsafe { (a.dictionary.as_ref(), s.dictionary.as_ref()) } {
+        (Some(dictionary), Some(values)) => check_raw_array(dictionary, values),
+        (None, None) => Ok(()),
+        (None, Some(_)) => malformed("a dictionary-encoded array has no dictionary".into()),
+        (Some(_), None) => malformed("an array that is not dictionary-encoded has a dictionary".into()),
+    }
 }
 
-/// Check foreign C-Data before any of it is read: arrow-rs imports it unchecked, but a
-/// producer's buffers are untrusted. Layout, buffer sizes and the null count are
-/// checked for every array (children included), and values in full — except a string
-/// array's UTF-8, which the volas string buffer checks itself on import: Arrow leaves a
-/// null slot's bytes unspecified, while arrow-rs's full check would reject them. Its
-/// offsets are still checked here (in range, monotonic), so nothing — concatenation
-/// included — slices by a malformed offset.
+/// An array's buffers, by its (admitted) C format: as many as the format has, and —
+/// for the two layouts whose contents arrow-rs's import reads before anything is
+/// validated — those contents. A string array (`u` / `U`): an aligned offsets buffer,
+/// whose last offset sizes the value buffer. A string view array (`vu`): its variadic
+/// buffer sizes, aligned, each within an `isize`, and every view of the array's
+/// window inside the data buffer it names, as far as the declared sizes go.
+fn check_buffers(a: &RawArray, format: &[u8]) -> Result<(), ArrowError> {
+    let n = a.n_buffers;
+    match format {
+        b"vu" if n < 3 => return malformed(format!("a 'vu' array has at least 3 buffers, got {n}")),
+        b"vu" => {}
+        _ => {
+            let want = match format {
+                b"n" => 0,
+                b"+s" => 1,
+                b"u" | b"U" => 3,
+                _ => 2, // a validity bitmap and the values (a dictionary's keys)
+            };
+            if n != want {
+                let format = String::from_utf8_lossy(format);
+                return malformed(format!("a '{format}' array has {want} buffers, got {n}"));
+            }
+        }
+    }
+    match format {
+        b"u" => string_offsets::<i32>(a),
+        b"U" => string_offsets::<i64>(a),
+        b"vu" => string_views(a),
+        _ => Ok(()),
+    }
+}
+
+/// `p` is present and aligned to `align` bytes; `what` names the buffer.
+fn aligned(p: *const u8, align: usize, what: &str) -> Result<(), ArrowError> {
+    if p.is_null() {
+        return malformed(format!("the {what} buffer is missing"));
+    }
+    if !(p as usize).is_multiple_of(align) {
+        return malformed(format!("the {what} buffer is not aligned to {align} bytes"));
+    }
+    Ok(())
+}
+
+/// A string array's offsets buffer: present (it always spans `offset + 1` offsets),
+/// aligned, and ending at an offset an `isize` holds — the offset arrow-rs reads to
+/// size the value buffer of an array with cells — behind which, when it is not 0, the
+/// value buffer is present.
+fn string_offsets<O: OffsetSizeTrait>(a: &RawArray) -> Result<(), ArrowError> {
+    let offsets = buffer(a, 1);
+    aligned(offsets, std::mem::size_of::<O>(), "offsets")?;
+    // SAFETY: the buffer is aligned and spans `offset + length + 1` offsets (the
+    // producer's contract).
+    let last = unsafe { *offsets.cast::<O>().add((a.offset + a.length) as usize) };
+    match last.to_isize() {
+        Some(last) if last < 0 => malformed(format!("the last offset ({last}) is out of range")),
+        None => malformed(format!("the last offset ({last:?}) is out of range")),
+        Some(last) if last > 0 && buffer(a, 2).is_null() => malformed("the values buffer is missing".into()),
+        Some(_) => Ok(()),
+    }
+}
+
+/// A string view array (`vu`): validity, views, its data buffers, then an `i64` size
+/// for each data buffer. The sizes buffer must be aligned (arrow-rs slices it as
+/// `i64`s) and each size must fit in an `isize`; the views of the array's window must
+/// name a counted data buffer and lie inside its declared size.
+fn string_views(a: &RawArray) -> Result<(), ArrowError> {
+    let data = (a.n_buffers - 3) as usize;
+    let sizes = buffer(a, a.n_buffers as usize - 1);
+    if data > 0 {
+        aligned(sizes, std::mem::align_of::<i64>(), "variadic buffer sizes")?;
+    }
+    // SAFETY: a present sizes buffer holds one `i64` per data buffer.
+    let size = |i: usize| unsafe { sizes.cast::<i64>().add(i).read_unaligned() };
+    for i in 0..data {
+        let declared = size(i);
+        if declared < 0 || declared > isize::MAX as i64 {
+            return malformed(format!("data buffer {i} has a size of {declared}"));
+        }
+        if declared > 0 && buffer(a, 2 + i).is_null() {
+            return malformed(format!("data buffer {i} is missing"));
+        }
+    }
+    let (start, end) = (a.offset as usize, (a.offset + a.length) as usize);
+    let views = buffer(a, 1);
+    if end == 0 && views.is_null() {
+        return Ok(()); // no view is declared
+    }
+    aligned(views, std::mem::align_of::<u128>(), "views")?;
+    for i in start..end {
+        // SAFETY: the views buffer is aligned and spans `offset + length` views.
+        let view = unsafe { *views.cast::<u128>().add(i) };
+        let len = view as u32;
+        if len <= 12 {
+            continue; // inline: the view holds its bytes
+        }
+        let (index, from) = ((view >> 64) as u32 as usize, (view >> 96) as u32 as u64);
+        if index >= data {
+            return malformed(format!("view {} names data buffer {index} of {data}", i - start));
+        }
+        let to = from + u64::from(len);
+        if to > size(index) as u64 {
+            return malformed(format!(
+                "view {} ({from}..{to}) is outside data buffer {index} of {} bytes",
+                i - start,
+                size(index)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Check imported C-Data in full once [`check_array`] admitted it and arrow-rs built
+/// it: layout, buffer sizes and the null count for every array (children included),
+/// and values in full — except a string array's UTF-8, which the volas string buffer
+/// checks itself on import: Arrow leaves a null slot's bytes unspecified, while
+/// arrow-rs's full check would reject them. Its offsets are still checked here (in
+/// range, monotonic), so nothing — concatenation included — slices by a malformed
+/// offset. An empty string array is not checked further: a zero-length slice keeps
+/// its parent's offset, which arrow-rs's import pairs with an empty value buffer, and
+/// all building it reads — its buffers and their alignment — [`check_array`] admitted.
 pub(crate) fn validate_imported(data: &ArrayData) -> Result<(), ArrowError> {
-    match data.data_type() {
-        DataType::Utf8 if data.is_empty() => return empty_string_array::<i32>(data),
-        DataType::LargeUtf8 if data.is_empty() => return empty_string_array::<i64>(data),
-        _ => {}
+    if matches!(data.data_type(), DataType::Utf8 | DataType::LargeUtf8) && data.is_empty() {
+        return Ok(());
     }
     data.validate()?;
     data.validate_nulls()?;
@@ -152,24 +300,6 @@ pub(crate) fn validate_imported(data: &ArrayData) -> Result<(), ArrowError> {
         _ => data.validate_values()?,
     }
     data.child_data().iter().try_for_each(validate_imported)
-}
-
-/// An empty string array, checked as far as building it reads it. Arrow's full check
-/// does not apply: a zero-length slice keeps its parent's offset, which arrow-rs's
-/// C-Data import pairs with an empty value buffer. What the array is built from must
-/// still hold: its two buffers (offsets, values) and an aligned offsets buffer.
-fn empty_string_array<O: OffsetSizeTrait>(data: &ArrayData) -> Result<(), ArrowError> {
-    let invalid = |what: String| Err(ArrowError::InvalidArgumentError(what));
-    if data.buffers().len() != 2 {
-        return invalid(format!("a string array has 2 buffers (offsets and values), got {}", data.buffers().len()));
-    }
-    // the offsets buffer spans `offset + 1` offsets ([`check_array`] keeps that in
-    // range, and a null count within the length, 0 here); it is read as `O`s, so it
-    // must be aligned for them
-    if !(data.buffers()[0].as_ptr() as usize).is_multiple_of(std::mem::align_of::<O>()) {
-        return invalid(format!("a string array's offsets buffer is not aligned to {} bytes", std::mem::size_of::<O>()));
-    }
-    Ok(())
 }
 
 /// A string array's offsets (its `len + 1` window) are monotonic and inside the value
@@ -254,11 +384,15 @@ struct RawSchema {
 pub(crate) enum SchemaKind {
     Column,
     Stream,
+    /// A dictionary-encoded column's values.
+    Values,
 }
 
 /// Check a live schema and admit only formats volas can import before Arrow
-/// interprets the value buffers. A stream has one struct envelope, with column
-/// schemas for its fields. A dictionary's values obey the same column rules.
+/// interprets the value buffers. The walk is bounded by the shape volas imports, so a
+/// producer's pointer cycle cannot make it recurse: a stream is one struct envelope
+/// whose children are columns; a column has no children and at most one dictionary,
+/// whose values are a column with neither.
 ///
 /// # Safety
 /// `schema` is null or points to an `ArrowSchema` struct.
@@ -282,7 +416,10 @@ unsafe fn check_schema_fields(s: *const RawSchema, kind: SchemaKind) -> Result<(
         .ok_or_else(|| malformed("the format is missing or not UTF-8"))?;
     let dictionary = !s.dictionary.is_null();
     match kind {
-        SchemaKind::Column if !is_column_format(format, dictionary) => {
+        SchemaKind::Values if dictionary => {
+            return Err(malformed("a dictionary's values are dictionary-encoded"));
+        }
+        SchemaKind::Column | SchemaKind::Values if !is_column_format(format, dictionary) => {
             return Err(ArrowError::NotYetImplemented(format!("unsupported Arrow column format {format:?}")));
         }
         SchemaKind::Stream if format != "+s" || dictionary => {
@@ -298,6 +435,9 @@ unsafe fn check_schema_fields(s: *const RawSchema, kind: SchemaKind) -> Result<(
     if s.n_children < 0 || (s.n_children > 0 && s.children.is_null()) {
         return Err(malformed("the children are inconsistent"));
     }
+    if !matches!(kind, SchemaKind::Stream) && s.n_children != 0 {
+        return Err(malformed(&format!("a column schema has no children, got {}", s.n_children)));
+    }
     for i in 0..s.n_children as usize {
         let child = *s.children.add(i);
         if child.is_null() {
@@ -306,7 +446,7 @@ unsafe fn check_schema_fields(s: *const RawSchema, kind: SchemaKind) -> Result<(
         check_schema_fields(child, SchemaKind::Column)?;
     }
     if dictionary {
-        check_schema_fields(s.dictionary, SchemaKind::Column)?;
+        check_schema_fields(s.dictionary, SchemaKind::Values)?;
     }
     Ok(())
 }
@@ -376,15 +516,20 @@ mod tests {
         let mut missing = raw(fmt, std::ptr::null());
         missing.n_children = 1;
         assert!(check(&missing).contains("children"));
+        // a column has no children: only a stream's struct envelope does
+        let stream = |s: &RawSchema| {
+            // SAFETY: `s` is a live, fully initialised RawSchema.
+            unsafe { check_schema((s as *const RawSchema).cast(), SchemaKind::Stream) }.unwrap_err().to_string()
+        };
         let mut slots: [*mut RawSchema; 1] = [null_mut()];
-        let mut null_child = raw(fmt, std::ptr::null());
+        let mut null_child = raw(c"+s".as_ptr(), std::ptr::null());
         null_child.n_children = 1;
         null_child.children = slots.as_mut_ptr();
-        assert!(check(&null_child).contains("child schema is null"));
+        assert!(stream(&null_child).contains("child schema is null"));
         let mut child = raw(bad, std::ptr::null());
         // SAFETY: `children` points at the live one-slot array above.
         unsafe { *null_child.children = &mut child };
-        assert!(check(&null_child).contains("format"));
+        assert!(stream(&null_child).contains("format"));
         let mut dict_value = raw(bad, std::ptr::null());
         let mut with_dict = raw(fmt, std::ptr::null());
         with_dict.dictionary = &mut dict_value;
@@ -482,13 +627,29 @@ mod tests {
             let schema = FFI_ArrowSchema::try_from(&dtype).unwrap();
             // SAFETY: a live C-Data pair, as a faulty producer exports it.
             let err = unsafe { column_from_c_data_with_copy(array, &schema, true) }.unwrap_err();
-            assert!(err.to_string().contains("2 buffers"), "{err}");
+            assert!(err.to_string().contains("has 3 buffers, got 0"), "{err}");
             // the empty array a real producer exports is still read
             let whole = column_to_arrow(&Column::str(Vec::new()));
             let (array, schema) = to_ffi(&whole.to_data()).unwrap();
             // SAFETY: a live, just-exported C-Data pair.
             assert_eq!(unsafe { column_from_c_data_with_copy(array, &schema, true) }.unwrap().len(), 0);
         }
+    }
+
+    /// `a` checked against a schema of its own shape: format `n` (no buffers) or `l`
+    /// (two), and as many `n` children — and an `n` dictionary — as it has.
+    fn check_shaped(a: &RawArray) -> Result<(), ArrowError> {
+        let mut leaf = raw(c"n".as_ptr(), std::ptr::null());
+        let leaf: *mut RawSchema = &mut leaf;
+        let mut children = vec![leaf; a.n_children.max(0) as usize];
+        let format = if a.n_buffers == 2 { c"l" } else { c"n" };
+        let schema = RawSchema {
+            n_children: a.n_children,
+            children: children.as_mut_ptr(),
+            dictionary: if a.dictionary.is_null() { null_mut() } else { leaf },
+            ..raw(format.as_ptr(), std::ptr::null())
+        };
+        check_raw_array(a, &schema)
     }
 
     /// A foreign array struct is checked field by field before arrow-rs reads it.
@@ -506,7 +667,7 @@ mod tests {
             release: Some(released),
             private_data: null_mut(),
         };
-        let check = |a: &RawArray| match check_raw_array(a) {
+        let check = |a: &RawArray| match check_shaped(a) {
             Ok(()) => "ok".to_string(),
             Err(e) => e.to_string(),
         };
@@ -559,7 +720,7 @@ mod tests {
             release: Some(released),
             private_data: null_mut(),
         };
-        let error = check_raw_array(&array).unwrap_err().to_string();
+        let error = check_shaped(&array).unwrap_err().to_string();
         assert!(error.contains("out of range"), "{error}");
     }
 
@@ -613,3 +774,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "ffi/admission_tests.rs"]
+mod admission_tests;

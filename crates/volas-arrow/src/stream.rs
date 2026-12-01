@@ -107,8 +107,9 @@ pub unsafe fn frame_from_c_stream_with_copy(
     let mut stream =
         std::ptr::replace(stream as *mut FFI_ArrowArrayStream, FFI_ArrowArrayStream::empty());
     // Drive the stream by hand rather than through arrow-rs's reader, which builds each
-    // batch from the producer's buffers unchecked: every batch is validated
-    // (`validate_imported`) before any of its buffers is read.
+    // batch from the producer's buffers unchecked: every batch is admitted against the
+    // stream's schema (`check_array`) before arrow-rs reads it, and validated in full
+    // (`validate_imported`) before any of its values is used.
     let (Some(get_schema), Some(get_next), Some(_)) =
         (stream.get_schema, stream.get_next, stream.release)
     else {
@@ -133,7 +134,7 @@ pub unsafe fn frame_from_c_stream_with_copy(
         if array.is_released() {
             break; // end of stream
         }
-        check_array(&array)?;
+        check_array(&array, &ffi_schema)?;
         let data = from_ffi_and_data_type(array, row_type.clone())?;
         if data.is_empty() {
             // A zero-row batch contributes nothing and is never read (a zero-length

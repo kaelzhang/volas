@@ -599,3 +599,234 @@ def test_valid_arrow_null_slot_with_non_utf8_payload_imports_as_na():
     df = volas.DataFrame.from_arrow(pa.table({"a": arr}))
     assert df["a"].to_list() == [volas.NA, "a"]
     assert df.equals(df.copy())
+
+
+# --- a foreign C-Data array's buffers are admitted before arrow-rs reads them ---
+
+import struct  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+
+
+class _CSchema(ctypes.Structure):
+    pass
+
+
+class _CArray(ctypes.Structure):
+    pass
+
+
+_RELEASE_SCHEMA = ctypes.CFUNCTYPE(None, ctypes.POINTER(_CSchema))
+_RELEASE_ARRAY = ctypes.CFUNCTYPE(None, ctypes.POINTER(_CArray))
+_CSchema._fields_ = [
+    ("format", ctypes.c_char_p), ("name", ctypes.c_char_p), ("metadata", ctypes.c_char_p),
+    ("flags", ctypes.c_int64), ("n_children", ctypes.c_int64), ("children", ctypes.c_void_p),
+    ("dictionary", ctypes.c_void_p), ("release", _RELEASE_SCHEMA), ("private_data", ctypes.c_void_p),
+]
+_CArray._fields_ = [
+    ("length", ctypes.c_int64), ("null_count", ctypes.c_int64), ("offset", ctypes.c_int64),
+    ("n_buffers", ctypes.c_int64), ("n_children", ctypes.c_int64), ("buffers", ctypes.c_void_p),
+    ("children", ctypes.c_void_p), ("dictionary", ctypes.c_void_p), ("release", _RELEASE_ARRAY),
+    ("private_data", ctypes.c_void_p),
+]
+
+
+@_RELEASE_SCHEMA
+def _release_schema(schema):
+    schema.contents.release = _RELEASE_SCHEMA()
+
+
+@_RELEASE_ARRAY
+def _release_array(array):
+    array.contents.release = _RELEASE_ARRAY()
+
+
+_TEXT = b"abcdefghijklmnopqrstuvwxyz"
+
+
+class _RawArrow:
+    """A C-Data pair over raw buffers, laid out as a (possibly faulty) producer fills it.
+
+    Each buffer is `None` (a null pointer) or `(bytes, shift)`: the bytes placed `shift`
+    bytes past a 64-byte boundary.
+    """
+
+    def __init__(self, fmt, length, buffers, offset=0):
+        self._keep = []
+        pointers = [None if b is None else self._place(*b) for b in buffers]
+        self._pointers = (ctypes.c_void_p * max(len(pointers), 1))(*pointers)
+        self.schema = _CSchema(fmt, b"x", None, 2, 0, None, None, _release_schema, None)
+        self.array = _CArray(length, 0, offset, len(pointers), 0, ctypes.addressof(self._pointers),
+                             None, None, _release_array, None)
+
+    def _place(self, data, shift):
+        raw = ctypes.create_string_buffer(len(data) + 64 + shift)
+        address = (ctypes.addressof(raw) + 63) // 64 * 64 + shift
+        ctypes.memmove(address, data, len(data))
+        self._keep.append(raw)
+        return address
+
+    def __arrow_c_array__(self, requested_schema=None):
+        new = ctypes.pythonapi.PyCapsule_New
+        new.restype, new.argtypes = ctypes.py_object, [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+        return (new(ctypes.addressof(self.schema), b"arrow_schema", None),
+                new(ctypes.addressof(self.array), b"arrow_array", None))
+
+
+def _view(length, index=0, offset=0, prefix=None):
+    """A non-inline string view (length > 12) into data buffer `index` at `offset`."""
+    return struct.pack("<i4sii", length, _TEXT[offset:offset + 4] if prefix is None else prefix, index, offset)
+
+
+def _inline(text):
+    """An inline string view (length <= 12)."""
+    return struct.pack("<i12s", len(text), text)
+
+
+def _string_view(views, sizes=(len(_TEXT),), sizes_shift=0, views_shift=0, data=(_TEXT,)):
+    """A `vu` array: validity, views, the data buffers, then their declared sizes."""
+    sizes = (struct.pack(f"<{len(sizes)}q", *sizes), sizes_shift)
+    return _RawArrow(b"vu", len(views),
+                     [None, (b"".join(views), views_shift), *((d, 0) for d in data), sizes])
+
+
+def _strings(fmt, offsets, shift=0, data=b"abcde"):
+    """A `u` / `U` array whose offsets buffer starts `shift` bytes past its alignment."""
+    width = "<i4" if fmt == b"u" else "<i8"
+    return _RawArrow(fmt, len(offsets) - 1, [None, (np.array(offsets, dtype=width).tobytes(), shift),
+                                             (data, 0)])
+
+
+@pytest.mark.parametrize("array, message", [
+    (lambda: _string_view([_view(15)], sizes_shift=1), "sizes buffer is not aligned to 8 bytes"),
+    (lambda: _string_view([_view(15)], sizes_shift=4), "sizes buffer is not aligned to 8 bytes"),
+    (lambda: _string_view([_view(15)], sizes=(-1,)), "data buffer 0 has a size of -1"),
+    (lambda: _string_view([_view(15)], sizes=(-(1 << 62),)), "data buffer 0 has a size of"),
+    (lambda: _RawArrow(b"vu", 1, []), "a 'vu' array has at least 3 buffers, got 0"),
+    (lambda: _RawArrow(b"vu", 1, [None]), "a 'vu' array has at least 3 buffers, got 1"),
+    (lambda: _RawArrow(b"vu", 1, [None, (_inline(b"abc"), 0)]), "a 'vu' array has at least 3 buffers, got 2"),
+    # bytes the producer holds past the array's data, behind a negative declared size
+    (lambda: _string_view([_view(20, offset=26, prefix=b"SECR")], sizes=(-1,),
+                          data=(_TEXT + b"SECRET-bytes-not-in-array",)), "data buffer 0 has a size of -1"),
+    (lambda: _string_view([_view(15, index=1)]), "view 0 names data buffer 1 of 1"),
+    (lambda: _string_view([_view(15, offset=20)]), r"view 0 \(20\.\.35\) is outside data buffer 0 of 26 bytes"),
+    (lambda: _string_view([_view(15)], views_shift=8), "views buffer is not aligned to 16 bytes"),
+    (lambda: _strings(b"u", [0, 3, 5], shift=1), "offsets buffer is not aligned to 4 bytes"),
+    (lambda: _strings(b"U", [0, 3, 5], shift=4), "offsets buffer is not aligned to 8 bytes"),
+    (lambda: _strings(b"u", [0, 3, -1]), r"the last offset \(-1\) is out of range"),
+    (lambda: _strings(b"U", [-1]), r"the last offset \(-1\) is out of range"),
+    (lambda: _RawArrow(b"u", 1, [None, (np.array([0, 3], dtype="<i4").tobytes(), 0), None]),
+     "the values buffer is missing"),
+    (lambda: _RawArrow(b"u", 1, [None, (b"\0" * 8, 0)]), "a 'u' array has 3 buffers, got 2"),
+], ids=["vu-sizes-misaligned-1", "vu-sizes-misaligned-4", "vu-size-negative", "vu-size-huge-negative",
+        "vu-0-buffers", "vu-1-buffer", "vu-2-buffers", "vu-negative-size-hides-bytes-past-the-data",
+        "vu-view-buffer-index", "vu-view-past-declared-size",
+        "vu-views-misaligned", "u-offsets-misaligned", "U-offsets-misaligned", "u-last-offset-negative",
+        "U-empty-offset-negative", "u-values-missing", "u-2-buffers"])
+def test_a_malformed_string_array_is_refused_before_arrow_reads_its_buffers(array, message):
+    # arrow-rs's import reads a string array's last offset and a string view array's
+    # buffer sizes before any check: volas admits them first (count, alignment, values)
+    for copy in (False, True):
+        with pytest.raises(ValueError, match=message):
+            volas.Series.from_arrow(array(), copy=copy)
+
+
+def test_a_well_formed_raw_string_array_still_imports():
+    assert volas.Series.from_arrow(_string_view([_view(15), _inline(b"abc")])).to_list() == [
+        "abcdefghijklmno", "abc"]
+    assert volas.Series.from_arrow(_RawArrow(b"vu", 0, [None, None, None])).to_list() == []
+    assert volas.Series.from_arrow(_strings(b"u", [0, 3, 5])).to_list() == ["abc", "de"]
+    assert volas.Series.from_arrow(_strings(b"U", [0, 3, 5])).to_list() == ["abc", "de"]
+
+
+def _cyclic(where):
+    """An `int32` column whose schema points back at itself: as its own dictionary's
+    values, or as its own child."""
+    array = _RawArrow(b"i", 1, [None, (np.array([0], dtype="<i4").tobytes(), 0)])
+    me = ctypes.addressof(array.schema)
+    if where == "dictionary":
+        array.schema.dictionary = me
+    else:
+        array._children = (ctypes.c_void_p * 1)(me)
+        array.schema.n_children, array.schema.children = 1, ctypes.addressof(array._children)
+    return array
+
+
+_CRASHING = {
+    # the schema walk recursed through the cycle until the stack overflowed
+    "schema-own-dictionary": "_cyclic('dictionary')",
+    "schema-own-child": "_cyclic('child')",
+    # a view far past the data buffer, behind a negative declared size: a wild read
+    "vu-negative-size-view-far-away": "_string_view([_view(15, offset=1 << 30)], sizes=(-1,))",
+    # variadic data buffers counted, but no sizes buffer to declare them
+    "vu-sizes-missing": "_RawArrow(b'vu', 1, [None, (_view(15), 0), (_TEXT, 0), None])",
+}
+
+
+@pytest.mark.parametrize("case", sorted(_CRASHING))
+def test_a_malformed_array_is_refused_in_a_fresh_process(case):
+    # the unfixed import crashed (SIGSEGV) or read memory outside the array here, so
+    # each case runs in its own process
+    code = (
+        "import importlib.util, sys\n"
+        f"spec = importlib.util.spec_from_file_location('arrow_interop', {__file__!r})\n"
+        "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+        f"array = eval({_CRASHING[case]!r}, vars(m))\n"
+        "try:\n"
+        "    print('imported', m.volas.Series.from_arrow(array).to_list())\n"
+        "except ValueError as e:\n"
+        "    print('ValueError', e)\n"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, (done.returncode, done.stderr[-300:])
+    assert done.stdout.startswith("ValueError") and "malformed Arrow" in done.stdout, done.stdout
+
+
+def test_a_stream_batch_with_missing_columns_is_refused():
+    # the batch's struct has fewer child arrays than the stream schema has fields:
+    # arrow-rs asserts on it (a PanicException) unless it is refused first (the
+    # producer's release then frees only the child arrays it still counts)
+    class S(ctypes.Structure):
+        pass
+
+    get = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(S), ctypes.c_void_p)
+    last_error = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.POINTER(S))
+    release = ctypes.CFUNCTYPE(None, ctypes.POINTER(S))
+    S._fields_ = [("get_schema", get), ("get_next", get), ("get_last_error", last_error),
+                  ("release", release), ("private_data", ctypes.c_void_p)]
+    batch = pa.record_batch({"x": pa.array([1, 2]), "y": pa.array([3, 4])})
+    sent = []
+
+    @get
+    def get_schema(s, out):
+        batch.schema._export_to_c(out)
+        return 0
+
+    @get
+    def get_next(s, out):
+        if sent:
+            ctypes.memset(out, 0, ctypes.sizeof(_CArray))  # released: the end of the stream
+            return 0
+        sent.append(1)
+        batch._export_to_c(out)
+        _CArray.from_address(out).n_children = 1
+        return 0
+
+    @last_error
+    def get_last_error(s):
+        return None
+
+    @release
+    def release_stream(s):
+        s.contents.release = release()
+
+    stream = S(get_schema, get_next, get_last_error, release_stream, None)
+    new = ctypes.pythonapi.PyCapsule_New
+    new.restype, new.argtypes = ctypes.py_object, [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+
+    class Producer:
+        def __arrow_c_stream__(self, requested_schema=None):
+            return new(ctypes.addressof(stream), b"arrow_array_stream", None)
+
+    with pytest.raises(ValueError, match="1 child arrays for 2 child fields"):
+        volas.DataFrame.from_arrow(Producer())
