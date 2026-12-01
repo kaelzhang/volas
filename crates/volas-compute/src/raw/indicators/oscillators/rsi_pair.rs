@@ -4,7 +4,7 @@ use crate::pass::StateSink;
 
 /// Compute two seeded RSI series together; the caller owns any composite tail words.
 /// Short or invalid seeds retain the ordinary component-pass fallback.
-pub(crate) fn rsi_pair_pass<S: StateSink>(close: &[f64], streak: &[f64], rp: usize, sp: usize, states: &mut S, tail: impl Fn(usize, &mut Vec<f64>)) -> Option<(Vec<f64>, Vec<f64>)> {
+pub(crate) fn rsi_pair_pass<const BOUNDED: bool, S: StateSink>(close: &[f64], streak: &[f64], rp: usize, sp: usize, states: &mut S, tail: impl Fn(usize, &mut Vec<f64>)) -> Option<(Vec<f64>, Vec<f64>)> {
     let n = close.len();
     let seed = rp.max(sp);
     if !S::CAPTURE || rp == 0 || sp == 0 || n.saturating_sub(seed) <= 1 { return None; }
@@ -12,9 +12,9 @@ pub(crate) fn rsi_pair_pass<S: StateSink>(close: &[f64], streak: &[f64], rp: usi
     let mut right = GainLoss::seed(streak, sp);
     let mut a = vec![f64::NAN; n];
     let mut b = vec![f64::NAN; n];
-    a[rp] = left.rsi::<false>();
+    a[rp] = left.rsi::<BOUNDED>();
     b[sp] = right.rsi::<true>();
-    advance::<false>(close, &mut a, rp, seed, &mut left);
+    advance::<BOUNDED>(close, &mut a, rp, seed, &mut left);
     advance::<true>(streak, &mut b, sp, seed, &mut right);
     let avg_left = smoothing::Wilder::new(rp);
     let avg_right = smoothing::Wilder::new(sp);
@@ -25,11 +25,11 @@ pub(crate) fn rsi_pair_pass<S: StateSink>(close: &[f64], streak: &[f64], rp: usi
     while from < n {
         let end = states.next_end(from + 1, n);
         for (((&x, &y), ax), by) in close[from..end].iter().zip(&streak[from..end]).zip(&mut a[from..end]).zip(&mut b[from..end]) {
-            left.step::<false>(avg_left, x, prior_left);
+            left.step::<BOUNDED>(avg_left, x, prior_left);
             right.step::<true>(avg_right, y, prior_right);
             prior_left = x;
             prior_right = y;
-            *ax = left.rsi::<false>();
+            *ax = left.rsi::<BOUNDED>();
             *by = right.rsi::<true>();
         }
         states.record(end - 1, n, |out| { left.append_state(out); right.append_state(out); tail(end, out); });

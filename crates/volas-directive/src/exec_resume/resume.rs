@@ -110,11 +110,28 @@ pub(crate) fn resume_into(
 
 /// Appends a finite-window command's rows `[from, len)` of `ops` to `out`, one step at a time.
 fn step_rows(ops: &Operands, cmd: &BoundCommand, prev_state: &[f64], from: usize, out: &mut Vec<f64>) -> Option<Vec<f64>> {
+    let rows = from..ops.len();
+    if cmd.name == "ma" && !rows.is_empty() {
+        let values = ops.f64(0, "close").ok()?;
+        let (period, matype) = (arg_usize(cmd.args, 0), arg_usize(cmd.args, 1));
+        return step_window(rows, prev_state, out, |row, prev, next| {
+            ind::ma_step(&values, period, matype, row, prev, next)
+        });
+    }
+    step_window(rows, prev_state, out, |row, prev, next| {
+        super::window::step(ops, cmd.name, cmd.sub, cmd.args, prev, row, next)
+    })
+}
+
+fn step_window(
+    rows: std::ops::Range<usize>, prev_state: &[f64], out: &mut Vec<f64>,
+    mut step: impl FnMut(usize, &[f64], &mut [f64]) -> Option<f64>,
+) -> Option<Vec<f64>> {
     let (mut prev, mut next) = (prev_state.to_vec(), prev_state.to_vec());
     let at = out.len();
-    out.reserve(ops.len().saturating_sub(from));
-    for row in from..ops.len() {
-        let Some(value) = super::window::step(ops, cmd.name, cmd.sub, cmd.args, &prev, row, &mut next) else {
+    out.reserve(rows.len());
+    for row in rows {
+        let Some(value) = step(row, &prev, &mut next) else {
             out.truncate(at);
             return None;
         };
@@ -310,7 +327,7 @@ fn resume_rows(
         ("sar", _) => {
             let high = ops.f64(0, "high").ok()?;
             let low = ops.f64(1, "low").ok()?;
-            ind::sar_resume(
+            ind::sar_resume_with(
                 &high,
                 &low,
                 arg_f64(args, 0),
@@ -318,13 +335,14 @@ fn resume_rows(
                 from_row,
                 prev_state,
                 out,
+                ops.all_bounded(),
             )
         }
         ("sarext", _) => {
             let high = ops.f64(0, "high").ok()?;
             let low = ops.f64(1, "low").ok()?;
             // `start_value` (arg 0) only steers the bar-1 bootstrap, never re-run on resume.
-            ind::sarext_resume(
+            ind::sarext_resume_with(
                 &high,
                 &low,
                 arg_f64(args, 1),
@@ -337,6 +355,7 @@ fn resume_rows(
                 from_row,
                 prev_state,
                 out,
+                ops.all_bounded(),
             )
         }
 

@@ -80,7 +80,7 @@ pub(super) fn dispatch(
                 arg_usize(args, 0),
                 ops.origin(),
                 band == "upper",
-                ops.known_input_fact() == Some(volas_core::missing::InputFact::WithinBand),
+                ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand),
                 &mut (),
             ))
         }
@@ -142,20 +142,17 @@ pub(super) fn dispatch(
             &ops.f64(0, "low")?,
             arg_usize(args, 0),
         )),
-        ("hhv", _) => f64col(ind::hhv(
-            &ops.f64(0, "high")?,
-            arg_usize(args, 0),
-        )),
+        ("hhv", _) | ("donchian", Some("upper")) => {
+            let high = ops.f64(0, "high")?;
+            let finite = ops.known_input_fact().is_some_and(|fact| fact != volas_core::missing::InputFact::NonFinite);
+            f64col(ind::hhv_with(&high, arg_usize(args, 0), finite))
+        }
 
         ("donchian", None) | ("midprice", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             f64col(ind::midprice_with(&high, &low, arg_usize(args, 0), ops.all_bounded()))
         }
-        ("donchian", Some("upper")) => f64col(ind::hhv(
-            &ops.f64(0, "high")?,
-            arg_usize(args, 0),
-        )),
         ("donchian", Some("lower")) => f64col(ind::llv(
             &ops.f64(0, "low")?,
             arg_usize(args, 0),
@@ -313,6 +310,7 @@ pub(super) fn dispatch(
         }
         ("stochrsi", Some(line @ ("k" | "d"))) => {
             let close = close(0)?;
+            let bounded = ops.all_bounded();
             let rsi_period = arg_usize(args, 0);
             let fastk_period = arg_usize(args, 1);
             let fastd_period = arg_usize(args, 2);
@@ -324,16 +322,16 @@ pub(super) fn dispatch(
                 && fastd_period == 3
                 && fastd_matype == 0
             {
-                if let Some(out) = ind::stochrsi_d_default_sma(&close, ops.origin()) {
+                if let Some(out) = ind::stochrsi_d_default_sma_with(&close, bounded) {
                     return f64col(out);
                 }
             }
             if line == "d" && fastd_matype == 0 {
                 // the SMA `.d` resumes from StochRSI's own state, over its complete rows
-                let d = ind::stochrsi_d_sma(&close, rsi_period, fastk_period, fastd_period, ops.origin());
+                let d = ind::stochrsi_d_sma_with(&close, rsi_period, fastk_period, fastd_period, ops.origin(), bounded);
                 return f64col(d);
             }
-            let fastk = ind::stochrsi_fastk(&close, rsi_period, fastk_period);
+            let fastk = ind::stochrsi_fastk_with(&close, rsi_period, fastk_period, bounded);
             if line == "k" {
                 f64col(fastk)
             } else {

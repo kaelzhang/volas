@@ -402,6 +402,20 @@ def test_oscillator_continuations_cross_into_and_out_of_overflowing_ranges(direc
     _assert_magnitude_matches(directive, normal, (1023, 0), (0, 0), prefix=9)
 
 
+@pytest.mark.parametrize('cycle', [[2e-153, 1.0], [2e-153, 2e-153, 1.0]], ids=['nonzero-anchor', 'zero-anchor'])
+def test_beta_recovers_an_overflowing_centred_product_with_finite_sums(cycle):
+    # Individual squared deviations and their sum are finite, but the product
+    # used to centre the sum can overflow. Identical returns have unit slope.
+    prices = np.resize(cycle, 120)
+    data = {'close': prices, 'other': prices}
+    directive = 'beta:100@close,other'
+    expected = np.ones(len(prices))
+    expected[:100] = np.nan
+    actual = _run(data, directive)
+    assert_exact(actual, expected)
+    _assert_paths_match(directive, data, actual, 108)
+
+
 def test_tsi_percent_factor_does_not_overflow_before_division():
     normal = {'close': np.array([.125, 1.75, .125, 1.5, .125])}
     _assert_magnitude_matches('tsi:1,1', normal, (1023, 0), (0, 0), prefix=2)

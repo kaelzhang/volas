@@ -80,38 +80,32 @@ impl PyDataFrame {
             // window, staleness and time-frame continuation state.
             return Ok(source.copy());
         }
-        // Projection may cache directives, but later index / dtype / time-frame /
-        // window validation can still fail. Stage the entire construction, and
-        // publish the source's cache writes only once the final frame exists.
-        let mut staged = source.copy();
         if index.is_some() || dtype.is_some() || window.is_some() || time_frame.is_some() {
             // a derivation that re-labels, re-types, re-windows or re-frames the rows reads them
-            staged.read()?;
+            source.read()?;
         }
-        let (df, tf) = match &columns {
-            // re-labelled / re-typed: a new series of the visible rows' data columns
-            None if index.is_some() || dtype.is_some() => {
-                let view = staged.read()?;
-                (
-                    view.select(&view.data_names()).map_err(pyerr)?,
-                    staged.tf.clone(),
-                )
-            }
+        if let Some(cols) = columns {
+            // Only projection can write to the source cache. Stage those writes until
+            // index, dtype, time-frame and window validation have all succeeded.
+            let mut staged = source.copy();
+            let projected = staged.project(&cols)?;
+            let result = Self::assemble(projected.inner, projected.tf, index, dtype, time_frame, cumulators, bounds)?;
+            source.inner = staged.inner;
+            return Ok(result);
+        }
+        let df = if index.is_some() || dtype.is_some() {
+            // Re-labelled or re-typed: a new series of the visible rows' data columns.
+            let view = source.read()?;
+            view.select(&view.data_names()).map_err(pyerr)?
+        } else if source.window.is_some() && window.is_none() {
             // a windowed source made an unbounded frame gives its visible rows (its hidden
             // margin serving as their history); re-windowed, all the rows it holds
-            None if staged.window.is_some() && window.is_none() => {
-                let view = staged.read()?;
-                (view.contiguous(0, view.rows()), staged.tf.clone())
-            }
-            None => (staged.inner.clone(), staged.tf.clone()),
-            Some(cols) => {
-                let projected = staged.project(cols)?;
-                (projected.inner, projected.tf)
-            }
+            let view = source.read()?;
+            view.contiguous(0, view.rows())
+        } else {
+            source.inner.clone()
         };
-        let result = Self::assemble(df, tf, index, dtype, time_frame, cumulators, bounds)?;
-        source.inner = staged.inner;
-        Ok(result)
+        Self::assemble(df, source.tf.clone(), index, dtype, time_frame, cumulators, bounds)
     }
 
     /// The DatetimeIndex timezone name (`"UTC"` / `"+08:00"` /

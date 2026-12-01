@@ -164,17 +164,18 @@ pub(super) fn state_of(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
         ("sar", _) => {
             let high = ops.f64(0, "high").ok()?;
             let low = ops.f64(1, "low").ok()?;
-            ind::sar_final_state(
+            ind::sar_final_state_with(
                 &high,
                 &low,
                 arg_f64(args, 0),
                 arg_f64(args, 1),
+                ops.all_bounded(),
             )
         }
         ("sarext", _) => {
             let high = ops.f64(0, "high").ok()?;
             let low = ops.f64(1, "low").ok()?;
-            ind::sarext_final_state(
+            ind::sarext_final_state_with(
                 &high,
                 &low,
                 arg_f64(args, 0),
@@ -185,6 +186,7 @@ pub(super) fn state_of(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
                 arg_f64(args, 5),
                 arg_f64(args, 6),
                 arg_f64(args, 7),
+                ops.all_bounded(),
             )
         }
 
@@ -270,48 +272,48 @@ pub(super) fn state_of(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
             &ops.f64(0, "high").ok()?,
             &ops.f64(1, "low").ok()?,
             arg_usize(args, 0),
-            ops.known_input_fact().is_some_and(|fact| fact.is_bounded()),
+            ops.all_bounded(),
         ),
         ("minus_dm", _) => ind::minus_dm_final_state_with(
             &ops.f64(0, "high").ok()?,
             &ops.f64(1, "low").ok()?,
             arg_usize(args, 0),
-            ops.known_input_fact().is_some_and(|fact| fact.is_bounded()),
+            ops.all_bounded(),
         ),
         ("plus_di", _) => ind::plus_di_final_state_with(
             &ops.f64(0, "high").ok()?,
             &ops.f64(1, "low").ok()?,
             &ops.f64(2, "close").ok()?,
             arg_usize(args, 0),
-            ops.known_input_fact().is_some_and(|fact| fact.is_bounded()),
+            ops.all_bounded(),
         ),
         ("minus_di", _) => ind::minus_di_final_state_with(
             &ops.f64(0, "high").ok()?,
             &ops.f64(1, "low").ok()?,
             &ops.f64(2, "close").ok()?,
             arg_usize(args, 0),
-            ops.known_input_fact().is_some_and(|fact| fact.is_bounded()),
+            ops.all_bounded(),
         ),
         ("dx", _) => ind::dx_final_state_with(
             &ops.f64(0, "high").ok()?,
             &ops.f64(1, "low").ok()?,
             &ops.f64(2, "close").ok()?,
             arg_usize(args, 0),
-            ops.known_input_fact().is_some_and(|fact| fact.is_bounded()),
+            ops.all_bounded(),
         ),
         ("adx", _) => ind::adx_final_state_with(
             &ops.f64(0, "high").ok()?,
             &ops.f64(1, "low").ok()?,
             &ops.f64(2, "close").ok()?,
             arg_usize(args, 0),
-            ops.known_input_fact().is_some_and(|fact| fact.is_bounded()),
+            ops.all_bounded(),
         ),
         ("adxr", _) => ind::adxr_final_state_with(
             &ops.f64(0, "high").ok()?,
             &ops.f64(1, "low").ok()?,
             &ops.f64(2, "close").ok()?,
             arg_usize(args, 0),
-            ops.known_input_fact().is_some_and(|fact| fact.is_bounded()),
+            ops.all_bounded(),
         ),
 
         // Hilbert-transform family — carry the shared core state (WMA smoother + 4

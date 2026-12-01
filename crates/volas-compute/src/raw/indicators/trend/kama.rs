@@ -119,6 +119,8 @@ fn kama_step<'a, const BOUNDED: bool>(
         kama_sc_wide(window())
     };
     // TA-Lib's `((price − prev)·sc) + prev`: the EMA step with the adaptive constant.
+    // The volatility sum bounds the endpoint change up to float rounding,
+    // so SC stays below 1 and a bounded series keeps the EMA projection finite.
     if BOUNDED { smoothing::ema_plain(prev, x, sc) } else { smoothing::ema(prev, x, sc) }
 }
 

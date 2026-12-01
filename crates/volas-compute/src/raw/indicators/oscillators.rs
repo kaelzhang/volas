@@ -1,7 +1,7 @@
 mod rsi_pair;
 pub(crate) use rsi_pair::rsi_pair_pass;
 
-use super::stochastic::{stoch_fastk, stochrsi_fastk};
+use super::stochastic::{stoch_fastk, stochrsi_fastk, stochrsi_fastk_with};
 use crate::accum::{Accumulator, Csum};
 use crate::missing;
 use crate::raw::kernels::{self, canonical_zero};
@@ -20,25 +20,25 @@ pub fn llv(data: &[f64], period: usize) -> Vec<f64> {
 
 /// Highest of high values.
 pub fn hhv(data: &[f64], period: usize) -> Vec<f64> {
-    // TA-Lib `MAX` is tuned around a track-and-rescan loop for small default periods.
-    // For `hhv:10`, pre-scan once for NaN and then keep that C-shaped tracker across
-    // all lengths; NaN-bearing data falls back to `rolling_max`'s precise semantics.
-    if period == 10 && period <= data.len() && !missing::any_missing(data) {
+    hhv_with(data, period, false)
+}
+
+/// Rolling maximum with an existing proof that all input values are finite.
+#[doc(hidden)]
+pub fn hhv_with(data: &[f64], period: usize, finite: bool) -> Vec<f64> {
+    // TA-Lib's tracker wins for the default small period. With no proof, check
+    // the input before entering it and leave missing windows to rolling_max.
+    if period == 10 && period <= data.len() && (finite || !missing::any_missing(data)) {
         return hhv10_no_nan(data);
     }
     kernels::rolling_max(data, period)
-
 }
 
 fn hhv10_no_nan(data: &[f64]) -> Vec<f64> {
     let n = data.len();
-    // NaN-prefilled buffer: the warm-up stays NaN and the loop overwrites the
-    // valid region (replaces the with_capacity + set_len pattern;
-    // the prefill is a vectorized splat, measured at parity by make perf-ab).
-    let mut out = vec![f64::NAN; n];
+    let mut out = crate::buf::OutBuf::warmup(n, 9);
 
     let src = data.as_ptr();
-    let dst = out.as_mut_ptr();
     let mut highest_idx = 0usize;
     let mut highest = unsafe { *src };
     for i in 1..10 {
@@ -48,14 +48,16 @@ fn hhv10_no_nan(data: &[f64]) -> Vec<f64> {
             highest = value;
         }
     }
-    unsafe {
-        *dst.add(9) = canonical_zero(highest);
-    }
+    out.set(9, canonical_zero(highest));
 
     for today in 10..n {
         let trailing = today - 9;
         let x = unsafe { *src.add(today) };
-        if highest_idx < trailing {
+        // An entering maximum also wins when the previous maximum has expired.
+        if x >= highest {
+            highest_idx = today;
+            highest = x;
+        } else if highest_idx < trailing {
             highest_idx = trailing;
             highest = unsafe { *src.add(trailing) };
             let mut idx = trailing + 1;
@@ -67,15 +69,10 @@ fn hhv10_no_nan(data: &[f64]) -> Vec<f64> {
                 }
                 idx += 1;
             }
-        } else if x >= highest {
-            highest_idx = today;
-            highest = x;
         }
-        unsafe {
-            *dst.add(today) = canonical_zero(highest);
-        }
+        out.set(today, canonical_zero(highest));
     }
-    out
+    out.finish()
 }
 
 /// Raw Stochastic Value (未成熟随机值): [`rsv_value`] over each `period`-bar window —
@@ -112,7 +109,20 @@ pub fn stochrsi_d_sma(
     fastd_period: usize,
     origin: usize,
 ) -> Vec<f64> {
-    let k = stochrsi_fastk(close, rsi_period, fastk_period);
+    stochrsi_d_sma_with(close, rsi_period, fastk_period, fastd_period, origin, false)
+}
+
+/// StochRSI smoothing with a recorded price bound for the RSI pass.
+#[doc(hidden)]
+pub fn stochrsi_d_sma_with(
+    close: &[f64],
+    rsi_period: usize,
+    fastk_period: usize,
+    fastd_period: usize,
+    origin: usize,
+    bounded: bool,
+) -> Vec<f64> {
+    let k = stochrsi_fastk_with(close, rsi_period, fastk_period, bounded);
     kernels::sma(&k, fastd_period, origin)
 }
 
@@ -279,12 +289,14 @@ impl GainLoss {
     fn step<const BOUNDED: bool>(&mut self, avg: smoothing::Wilder, current: f64, prior: f64) {
         if BOUNDED {
             let [gain, loss] = self.0.values();
-            let (gain, loss) = avg.gain_loss(gain, loss, current - prior);
+            // Bounded prices and a usize-sized period keep the weighted sum
+            // finite even before division by the period.
+            let (gain, loss) = avg.gain_loss::<true>(gain, loss, current - prior);
             self.0 = crate::range::Scaled::plain([gain, loss]);
             return;
         }
         self.0.advance(|[gain, loss], scale| {
-            let (gain, loss) = avg.gain_loss(gain, loss, current * scale - prior * scale);
+            let (gain, loss) = avg.gain_loss::<false>(gain, loss, current * scale - prior * scale);
             [gain, loss]
         });
     }

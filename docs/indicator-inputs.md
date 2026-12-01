@@ -194,6 +194,10 @@ underflows; `correl` does not depend on either input's scale. The window API
 (`rolling` / `expanding` `var` / `std` / `sem` / `skew` / `kurt`, `ewm` `var` / `std` / `cov` / `corr`)
 and the whole-column `std` / `sem` / `skew` / `kurt` follow the same rule.
 
+`beta` scales its return windows when the product used to centre a moment overflows,
+even if the individual returns and their accumulated sums fit in float64. Two identical
+nonconstant return series still have slope `1` in this case.
+
 ### Arithmetic that leaves the float range on the way
 
 Beyond squares, a kernel's own arithmetic can leave the range while its result is an

@@ -177,20 +177,16 @@ pub(super) fn cdl_mathold_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], pene
 /// Rising/Falling Three Methods (TA-Lib CDLRISEFALL3METHODS): a long body, three small
 /// counter-trend bodies holding within its range, then a long body resuming the trend.
 /// `color(1st)·100`. Lookback 14. (The `*color` multiplier handles both directions.)
-pub(super) fn cdl_risefall3methods_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize) -> Vec<f64> {
+pub(super) fn cdl_risefall3methods_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize) -> Vec<f64> {
     let lb = BODY_SHORT.avg_period.max(BODY_LONG.avg_period) + 4;
-    each_bar_avg_n::<2, 5, P>([BODY_LONG, BODY_SHORT], lb, o, h, l, c, origin, |i, hist| {
+    each_bar(lb, o, h, l, c, |i| {
         let dir = color(o, c, i - 4);
         let within = |k: usize| o[k].min(c[k]) < h[i - 4] && o[k].max(c[k]) > l[i - 4];
-        if realbody(o, c, i - 4) > hist[4][0] // BODY_LONG at i-4
-            && realbody(o, c, i - 3) < hist[3][1] // BODY_SHORT at i-3
-            && realbody(o, c, i - 2) < hist[2][1] // BODY_SHORT at i-2
-            && realbody(o, c, i - 1) < hist[1][1] // BODY_SHORT at i-1
-            && realbody(o, c, i) > hist[0][0] // BODY_LONG at i
-            && dir == -color(o, c, i - 3)
-            && color(o, c, i - 3) == color(o, c, i - 2)
-            && color(o, c, i - 2) == color(o, c, i - 1)
-            && color(o, c, i - 1) == -color(o, c, i)
+        let average = |setting, bar| candle_average_at(setting, o, h, l, c, bar);
+        if color(o, c, i) == dir
+            && color(o, c, i - 3) == -dir
+            && color(o, c, i - 2) == -dir
+            && color(o, c, i - 1) == -dir
             && within(i - 3)
             && within(i - 2)
             && within(i - 1)
@@ -198,6 +194,9 @@ pub(super) fn cdl_risefall3methods_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &
             && c[i - 1] * dir < c[i - 2] * dir
             && o[i] * dir > c[i - 1] * dir
             && c[i] * dir > c[i - 4] * dir
+            && realbody(o, c, i - 4) > average(BODY_LONG, i - 4)
+            && (i - 3..i).all(|j| realbody(o, c, j) < average(BODY_SHORT, j))
+            && realbody(o, c, i) > average(BODY_LONG, i)
         {
             100.0 * dir
         } else {
@@ -231,49 +230,37 @@ pub(super) fn cdl_xsidegap3methods_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &
 /// Hikkake (TA-Lib CDLHIKKAKE): an inside bar then a breakout (`±100`), optionally
 /// confirmed within the next 3 bars by a close beyond the inside bar's extreme (`±200`).
 /// Stateful (carries the pending setup across bars). Lookback 5.
-pub(super) fn cdl_hikkake_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize) -> Vec<f64> {
-    // Match TA-Lib's minimal state machine: pending setup index + signed result.
-    // Confirmation rereads the inside bar's extreme only on the rare confirmation path.
-    let (mut pattern_idx, mut pattern_result) = (0usize, 0_i32);
-    for i in 2..5.min(c.len()) {
-        if h[i - 1] < h[i - 2] && l[i - 1] > l[i - 2] {
-            let lower_break = h[i] < h[i - 1] && l[i] < l[i - 1];
-            let higher_break = h[i] > h[i - 1] && l[i] > l[i - 1];
-            if lower_break || higher_break {
-                pattern_result = if lower_break { 100 } else { -100 };
-                pattern_idx = i;
-                continue;
-            }
-        }
-        if i <= pattern_idx + 3
-            && ((pattern_result > 0 && c[i] > h[pattern_idx - 1])
-                || (pattern_result < 0 && c[i] < l[pattern_idx - 1]))
-        {
-            pattern_idx = 0;
-        }
+pub(super) fn cdl_hikkake_raw<P: Price>(_o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize) -> Vec<f64> {
+    let n = c.len();
+    let mut out = crate::buf::OutBuf::warmup(n, 5);
+    if n <= 5 {
+        return out.finish();
     }
-    each_bar(5, o, h, l, c, |i| {
-        let confirms = |idx: usize, res: i32| {
-            i <= idx + 3 && ((res > 0 && c[i] > h[idx - 1]) || (res < 0 && c[i] < l[idx - 1]))
-        };
-        if h[i - 1] < h[i - 2] && l[i - 1] > l[i - 2] {
-            let lower_break = h[i] < h[i - 1] && l[i] < l[i - 1];
-            let higher_break = h[i] > h[i - 1] && l[i] > l[i - 1];
-            if lower_break || higher_break {
-                let r = if lower_break { 100 } else { -100 };
-                pattern_result = r;
-                pattern_idx = i;
-                return r as f64;
-            }
-        }
-        if confirms(pattern_idx, pattern_result) {
-            let confirmed = pattern_result + if pattern_result > 0 { 100 } else { -100 };
-            pattern_idx = 0;
-            confirmed as f64
+    let (mut prev_high, mut prev_low) = (h[1], l[1]);
+    let mut inside = prev_high < h[0] && prev_low > l[0];
+    // Carry the inside bar's confirming price until the setup expires.
+    let (mut expires, mut confirmation, mut threshold) = (0, 0.0, P::NAN);
+    let bars = h[2..n].iter().zip(&l[2..n]).zip(&c[2..]);
+    for (i, ((&high, &low), &close)) in (2..).zip(bars) {
+        let signal = if inside && high < prev_high && low < prev_low {
+            (expires, confirmation, threshold) = (i + 3, 200.0, prev_high);
+            100.0
+        } else if inside && high > prev_high && low > prev_low {
+            (expires, confirmation, threshold) = (i + 3, -200.0, prev_low);
+            -100.0
+        } else if i <= expires && if confirmation > 0.0 { close > threshold } else { close < threshold } {
+            expires = 0;
+            confirmation
         } else {
             0.0
+        };
+        inside = high < prev_high && low > prev_low;
+        (prev_high, prev_low) = (high, low);
+        if i >= 5 {
+            out.set(i, signal);
         }
-    })
+    }
+    out.finish()
 }
 
 /// Modified Hikkake (TA-Lib CDLHIKKAKEMOD): a stricter hikkake — two nested inside bars

@@ -55,7 +55,7 @@ pub fn frame_to_c_stream(
     let batch = RecordBatch::try_new_with_options(
         schema.clone(), arrays, &RecordBatchOptions::new().with_row_count(Some(height)),
     )?;
-    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    let reader = RecordBatchIterator::new(std::iter::once(Ok(batch)), schema);
     Ok(FFI_ArrowArrayStream::new(Box::new(reader)))
 }
 

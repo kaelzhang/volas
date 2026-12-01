@@ -20,42 +20,42 @@ pub(super) fn dispatch(
         ("plus_dm", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
-            f64col(ind::plus_dm_with(&high, &low, arg_usize(args, 0), ops.known_input_fact().is_some_and(|fact| fact.is_bounded())))
+            f64col(ind::plus_dm_with(&high, &low, arg_usize(args, 0), ops.all_bounded()))
         }
         ("minus_dm", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
-            f64col(ind::minus_dm_with(&high, &low, arg_usize(args, 0), ops.known_input_fact().is_some_and(|fact| fact.is_bounded())))
+            f64col(ind::minus_dm_with(&high, &low, arg_usize(args, 0), ops.all_bounded()))
         }
         ("plus_di", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
-            f64col(ind::plus_di_with(&high, &low, &close, arg_usize(args, 0), ops.known_input_fact().is_some_and(|fact| fact.is_bounded())))
+            f64col(ind::plus_di_with(&high, &low, &close, arg_usize(args, 0), ops.all_bounded()))
         }
         ("minus_di", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
-            f64col(ind::minus_di_with(&high, &low, &close, arg_usize(args, 0), ops.known_input_fact().is_some_and(|fact| fact.is_bounded())))
+            f64col(ind::minus_di_with(&high, &low, &close, arg_usize(args, 0), ops.all_bounded()))
         }
         ("dx", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
-            f64col(ind::dx_with(&high, &low, &close, arg_usize(args, 0), ops.known_input_fact().is_some_and(|fact| fact.is_bounded())))
+            f64col(ind::dx_with(&high, &low, &close, arg_usize(args, 0), ops.all_bounded()))
         }
         ("adx", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
-            f64col(ind::adx_with(&high, &low, &close, arg_usize(args, 0), ops.known_input_fact().is_some_and(|fact| fact.is_bounded())))
+            f64col(ind::adx_with(&high, &low, &close, arg_usize(args, 0), ops.all_bounded()))
         }
         ("adxr", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
-            f64col(ind::adxr_with(&high, &low, &close, arg_usize(args, 0), ops.known_input_fact().is_some_and(|fact| fact.is_bounded())))
+            f64col(ind::adxr_with(&high, &low, &close, arg_usize(args, 0), ops.all_bounded()))
         }
         ("cci", _) => {
             let high = ops.f64(0, "high")?;
@@ -121,11 +121,13 @@ pub(super) fn dispatch(
             arg_usize(args, 1),
             ops.all_bounded(),
         )),
-        ("crsi", _) => f64col(ind::crsi(
+        ("crsi", _) => f64col(ind::crsi_pass_with(
             &close(0)?,
             arg_usize(args, 0),
             arg_usize(args, 1),
             arg_usize(args, 2),
+            ops.all_bounded(),
+            &mut (),
         )),
         ("trix", _) => f64col(ind::trix(&close(0)?, arg_usize(args, 0))),
         ("aroon", Some(dir @ ("up" | "down"))) => {
@@ -157,7 +159,11 @@ pub(super) fn dispatch(
         // minmax / minmaxindex are the (min, max) value / index pair over the window;
         // their outputs are exactly llv/hhv (values) and minindex/maxindex (indices).
         ("minmax", Some("min")) => f64col(ind::llv(&close(0)?, arg_usize(args, 0))),
-        ("minmax", Some("max")) => f64col(ind::hhv(&close(0)?, arg_usize(args, 0))),
+        ("minmax", Some("max")) => {
+            let values = close(0)?;
+            let finite = ops.known_input_fact().is_some_and(|fact| fact != volas_core::missing::InputFact::NonFinite);
+            f64col(ind::hhv_with(&values, arg_usize(args, 0), finite))
+        }
         ("minmaxindex", Some("min")) => {
             {
             let close = close(0)?;
