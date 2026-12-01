@@ -301,6 +301,13 @@ and missing-input rules.
   and bool bytes count by value. An array of the wrong dtype, a validity array whose
   length differs from the values, or a validity array on a float64, float32 or
   datetime column raises `ValueError` ("not a volas pickle of format 1: …").
+- Before: a pickled continuation was trusted when read back, so an altered state
+  could abort the process (a stage period sized an allocation), panic later
+  (`PanicException`) or be kept. Now: each carried state, checkpoint, the rows before
+  the frame and the `time_frame` state are admitted against the frame and the cached
+  column's directive when read, and anything that is not the frame's own raises
+  `ValueError` naming the field (`the frame's continuation is not its own: "state"
+  of the cached column …`, `the time_frame state is not the frame's own: …`).
 
 #### Live append while keeping a view
 

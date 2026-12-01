@@ -683,7 +683,15 @@ both versions and the cached columns. To move such a frame between versions, re-
 its cached columns on the reading side — in the writing version, pickle the frame
 without them (`df.drop([...cached columns], axis=1)`), then load it and compute them
 again (`df['ma:5']`). A named zone is stored by its key and resolved in the reader's
-timezone database. As with every pickle, load only data you trust.
+timezone database. Reading admits what makes the frame continue against the frame and
+each cached column's directive before anything is sized or indexed by it: a carried
+state or checkpoint the directive does not frame (a stage period it does not declare,
+a count or length that does not add up), a checkpoint outside the column's history
+and rows, rows before the frame whose dtype its column cannot follow, or a
+`time_frame` state that is not the frame's (an open period on a frame without rows,
+bars of other columns, dtypes or periods, a frame without a `DatetimeIndex`) raises a
+`ValueError` naming the field, e.g. `"state" of the cached column "ema:5"`. As with
+every pickle, load only data you trust.
 
 ### df.to_numpy(dtype=None, na_value=...) -> np.ndarray
 

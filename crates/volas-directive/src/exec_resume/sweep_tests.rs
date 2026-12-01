@@ -147,3 +147,46 @@ fn an_unmeetable_period_is_missing_values_on_every_path() {
     assert!(cases > 1000, "{cases}");
     assert!(failures.is_empty(), "{} of {cases} cases:\n{}", failures.len(), failures.join("\n"));
 }
+
+/// What a pickle carries back is admitted only as a state of its own line: every line's
+/// own states — the carried pair and a history checkpoint's — are admitted, and no
+/// alteration of a word that admission lets through makes a continuation panic or
+/// allocate by it; it continues, or declines and the caller recomputes.
+#[test]
+fn a_line_admits_its_own_states_and_no_admitted_alteration_panics() {
+    let (df, longer) = (frame(40), frame(41));
+    static RAISED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    let quiet = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|info| *RAISED.lock().unwrap() = format!("{info}")));
+    let (mut failures, mut lines, mut admitted) = (Vec::new(), 0, 0);
+    for (name, sub, spec) in every_line() {
+        let node = directive(name, &sub, spec.clone(), defaults(&spec));
+        let Ok((_, Some(after), before)) = super::execute_with_states(&df, &node) else { continue; };
+        lines += 1;
+        let sealed = super::capture(&df, &node, df.height()).and_then(|point| point.state).map(|words| words.to_vec());
+        for (what, own) in [("state", Some(&after)), ("state before", before.as_ref()), ("checkpoint", sealed.as_ref())] {
+            if own.is_some_and(|words| !super::admits_state(&node, words)) {
+                failures.push(format!("{name}.{sub:?}: its own {what} is refused"));
+            }
+        }
+        // the frame header and kernel words lead every state; the input tails follow
+        for at in 0..after.len().min(96) {
+            for value in [f64::NAN, f64::INFINITY, -1.0, 0.5, 1e15, 1e300, 0.0, after[at] + 1.0] {
+                let mut words = after.clone();
+                words[at] = value;
+                if !super::admits_state(&node, &words) { continue; }
+                admitted += 1;
+                let run = || {
+                    let _ = super::execute_resume(&longer, &node, &words, 40, 41, 0);
+                    let _ = super::execute_resume_step(&longer, &node, &words, (40, 0), &mut words.clone());
+                };
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
+                    failures.push(format!("{name}.{sub:?}: word {at} = {value}: PANIC {}", RAISED.lock().unwrap()));
+                }
+            }
+        }
+    }
+    std::panic::set_hook(quiet);
+    assert!(lines > 100 && admitted > 1000, "{lines} lines, {admitted} admitted alterations");
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
