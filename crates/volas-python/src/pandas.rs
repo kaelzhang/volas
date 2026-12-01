@@ -49,7 +49,7 @@ pub(crate) fn column_to_pandas<'py>(
         ColumnView::Bool(v, val) => {
             arrays.call_method1("BooleanArray", (v.to_vec().into_pyarray(py), mask(val, v.len())))
         }
-        // F9b: a str column exports as the pandas string dtype under the
+        // A str column exports as the pandas string dtype under the
         // nullable backend, so its declared dtype survives a round-trip even
         // when all-NA / empty (an object array of None carries no dtype).
         ColumnView::Str(v, val) => {

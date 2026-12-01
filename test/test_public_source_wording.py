@@ -4,6 +4,8 @@ from pathlib import Path
 import re
 import subprocess
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 TEXT_SUFFIXES = {".md", ".rst", ".rs", ".py", ".pyi", ".sh", ".toml", ".yaml", ".yml", ".txt", ".c", ".json", ".ipynb"}
 
@@ -12,7 +14,7 @@ INTERNAL_REFERENCE = re.compile(
     (?<!\w)
     (?:
         (?:(?:[AIMR]|DC|EX|PD|RC|SA\d+|SP)-\d+|(?:R\d+-|FU-)?P\d+-\d+)  # numbered review findings
-        | [FI](?!32\b|64\b)\d+ | F(?:32|64)(?=:(?!:))
+        | F(?!32\b|64\b)\d+[a-z]? | I(?!32\b|64\b)\d+ | F(?:32|64)(?=:(?!:))
         | [CDGMOPQRV]\d+ | E[1-8] | T(?![03]\b)\d+ | T[03](?=\.[A-Za-z])                         # decisions, requirements and audit entries
         | (?<!["'])N[0-4](?!["']) | I-rep | V[ ]census | Layer[ ][12](?=[:( ])
         | (?:SPEC\s*§|§)\s*\d+(?:\.\d+)*[A-Z]?
@@ -82,3 +84,10 @@ def test_public_source_and_docs_have_no_private_tracking_references():
     print(f"Scanned {scanned} public text files")
     assert scanned > 0
     assert not findings, f"{len(findings)} private references across {scanned} files:\n" + "\n".join(findings)
+
+
+@pytest.mark.parametrize(("name", "heading"), [("README.md", "License"), ("README.zh-CN.md", "许可证")])
+def test_crate_readme_ends_with_its_license(name, heading):
+    path = ROOT / "crates" / "volas" / name
+    _, _, license_body = path.read_text(encoding="utf-8").partition(f"\n## {heading}\n")
+    assert re.fullmatch(r"\[MIT\]\([^\n]+\)", license_body.strip()), f"{path}: trailing license section expected"

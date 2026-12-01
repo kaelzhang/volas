@@ -155,6 +155,9 @@ from optional cells (`Column::i64_from_options` / `bool_from_options` /
 any frame column whose mask does not cover it). Check missingness per cell with
 `is_valid`, and count it with `null_count`.
 
+Extend a public column with `Column::append` and a typed missing column.
+Raw missing-placeholder growth is internal to admitted frame writes.
+
 ```rust
 use volas::Column;
 use volas::Validity;
@@ -371,5 +374,3 @@ one dependency. Low-level core storage types are not exported by the facade.
 ## License
 
 [MIT](https://github.com/kaelzhang/volas/blob/main/LICENSE)
-
-Raw missing-placeholder growth is internal to admitted frame writes; public column extension uses `Column::append` with a typed missing column.
