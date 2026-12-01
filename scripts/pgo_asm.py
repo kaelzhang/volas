@@ -6,8 +6,9 @@ import json
 import re
 from pathlib import Path
 
+from build_config import source_hash
 from build_pair import manifest
-from build_release import output, source_hash
+from build_release import output
 
 
 from asm_symbols import is_branch, is_call, parse, stack_access_indices, target_operand

@@ -9,7 +9,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import pgo_asm  # noqa: E402
-from build_release import source_hash  # noqa: E402
+from build_config import source_hash  # noqa: E402
 
 FOLD_CONTAINER = (
     "volas_rs::frame_tf::_$LT$impl$u20$volas_rs..frame..PyDataFrame$GT$::fold_bars"

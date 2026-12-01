@@ -17,6 +17,25 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def source_hash(root):
+    """Hash the build inputs, including modifications in the working tree."""
+    paths = [root / n for n in ("Cargo.toml", "Cargo.lock", "pyproject.toml")]
+    paths += [
+        root / n
+        for n in (".cargo/config.toml", "rust-toolchain.toml")
+        if (root / n).is_file()
+    ]
+    paths += sorted((root / "crates").rglob("*.rs")) + sorted(
+        (root / "crates").rglob("Cargo.toml")
+    )
+    paths += sorted((root / "volas").glob("*.py"))
+    h = hashlib.sha256()
+    for p in paths:
+        h.update(str(p.relative_to(root)).encode())
+        h.update(p.read_bytes())
+    return h.hexdigest()
+
+
 def out(cmd, **kw):
     return child_output(cmd, text=True, **kw).strip()
 

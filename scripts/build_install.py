@@ -62,15 +62,34 @@ def verify(data):
         raise ValueError("installed native library hash mismatch")
 
 
-def save(destination):
-    """Coverage validates before replacing, and protects an independent copy."""
+def installed_release(root):
+    """Return the verified release install built from the sources under `root`.
+
+    None when no release-owner install is present (for example after maturin
+    develop). A release from other sources is never a test subject.
+    """
     path = Path(sysconfig.get_path("purelib")) / MANIFEST
     if not path.exists():
-        return ""
-    data = json.loads(path.read_text())
+        return None
+    snapshot = path.read_bytes()
+    data = json.loads(snapshot)
+    if data.get("identity", {}).get("source") != processes.source_hash(root):
+        raise ValueError(
+            "build provenance mismatch: the installed release wheel is from different "
+            "sources. Run make build with the same PYTHON and your intended BUILD_OPT."
+        )
     verify(data)
-    Path(destination).write_bytes(path.read_bytes())
-    return data["wheel"]
+    return data["wheel"], snapshot
+
+
+def save(destination, root):
+    """Coverage validates before replacing, and protects an independent copy."""
+    release = installed_release(root)
+    if release is None:
+        return ""
+    wheel, snapshot = release
+    Path(destination).write_bytes(snapshot)
+    return wheel
 
 
 def install(data):
@@ -101,12 +120,19 @@ def install(data):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("action", choices=["save", "install", "restore"])
-    ap.add_argument("snapshot", type=Path)
+    commands = ap.add_subparsers(dest="action", required=True)
+    commands.add_parser("check")
+    for command in ("save", "install", "restore"):
+        commands.add_parser(command).add_argument("snapshot", type=Path)
     args = ap.parse_args()
-    if args.action == "save":
-        wheel = save(args.snapshot)
-        if wheel:
-            print(wheel)
-    else:
-        install(json.loads(args.snapshot.read_text()))
+    try:
+        if args.action == "check":
+            installed_release(Path.cwd())
+        elif args.action == "save":
+            wheel = save(args.snapshot, Path.cwd())
+            if wheel:
+                print(wheel)
+        else:
+            install(json.loads(args.snapshot.read_text()))
+    except ValueError as error:
+        ap.exit(1, f"error: {error}\n")
