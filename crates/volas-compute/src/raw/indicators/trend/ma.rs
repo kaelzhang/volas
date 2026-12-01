@@ -380,8 +380,8 @@ fn vwma_nonfinite(close: &[f64], volume: &[f64], period: usize, origin: usize, m
 }
 
 /// A window's VWMA `value` from its sums, or — where finite prices and volumes carried
-/// `Σc·v` or `Σv` past the range — from the window's rows lowered into it: each price
-/// and volume by `2⁶⁴` (exact scalings; the volume's cancels in the ratio).
+/// `Σc·v` or `Σv` past the range — from the window's rows fitted into it using
+/// independent powers of two for price and volume. The volume scale cancels.
 #[inline]
 fn vwma_settled(close: &[f64], volume: &[f64], period: usize, i: usize, value: f64) -> f64 {
     if value.is_finite() || i + 1 < period { value } else { vwma_wide(close, volume, period, i, value) }
@@ -394,9 +394,13 @@ fn vwma_wide(close: &[f64], volume: &[f64], period: usize, i: usize, value: f64)
     if rows.clone().any(|j| crate::missing::any_of(&[close[j], volume[j]])) {
         return value;
     }
-    let lowered = |j: usize| [crate::range::lower(close[j]), crate::range::lower(volume[j])];
-    let [pv, vv] = own_sums(rows, |j| { let [c, v] = lowered(j); [c * v, v] });
-    crate::range::raise(vwma_value([pv, vv]))
+    let prices = crate::range::scale_of(rows.clone().map(|j| close[j]));
+    let volumes = crate::range::scale_of(rows.clone().map(|j| volume[j]));
+    let [pv, vv] = Csum::of_rows(rows.map(|j| {
+        let v = volume[j] / volumes;
+        [close[j] / prices * v, v]
+    }));
+    vwma_value([pv.value(), vv.value()]) * prices
 }
 
 /// VWMA from its window's `[Σc·v, Σv]`: NaN for a zero volume.

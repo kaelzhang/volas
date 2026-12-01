@@ -96,9 +96,11 @@ pub fn rsv(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> 
 /// fall to the flat-range `0`.
 #[inline]
 pub(super) fn rsv_value(close: f64, hh: f64, ll: f64) -> f64 {
-    let denom = hh - ll;
-    let v = if denom != 0.0 { (close - ll) / denom * 100.0 } else { 0.0 };
-    missing::term(&[close, hh, ll], v)
+    let reads = [close, hh, ll];
+    let (delta, width) = (close - ll, hh - ll);
+    let ratio = |delta, width| if width != 0.0 { delta / width * 100.0 } else { 0.0 };
+    let value = crate::range::read_span(reads, delta, width, ratio);
+    missing::term(&reads, value)
 }
 
 /// StochRSI `.d` with an SMA `fastd_period` smoothing: `sma(stochrsi_fastk(..))`, row 0

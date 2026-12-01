@@ -228,6 +228,19 @@ every magnitude a float holds, on every path:
     changes the order of operations or scales the operands when a quotient
     overflows. This also applies to the product of two ratios in ASI and to
     EMV's division by the box ratio;
+  - `vwma` and `mfi` fit price and volume with separate powers of two when a
+    product or subtotal overflows. MFI also fits its combined total before taking
+    the ratio;
+  - ATR fits the true ranges before accumulating its seed. If the average itself
+    exceeds float64, Wilder smoothing keeps the scaled value until it fits again.
+    NATR, Keltner bands and Keltner width read that value before rounding;
+  - KAMA fits the prices in its efficiency window before summing absolute changes.
+    Mean absolute deviation (`dev`) computes the mean and deviations at the window's
+    scale when the sum of deviations overflows;
+  - RSV and stochastic %K fit both differences before taking their ratio if either
+    difference overflows. Williams %R uses the same range recovery with its own
+    rounding order. Bollinger Band Width (`bbw`) defers multiplying by four if
+    that product would overflow;
   - the four-term symmetric average (`swma` and the weighted averages in RVI)
     recomputes the weighted sum at a scale that fits all six units of weight
     when the plain arithmetic overflows;

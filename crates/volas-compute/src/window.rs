@@ -310,10 +310,16 @@ volas_core::fma_dispatch! {
 pub fn dev(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
     Ok(per_window(data, window, min_periods, |b| {
-        let m = window_mean(b);
-        b.iter().map(|x| (x - m).abs()).sum::<f64>() / b.len() as f64
+        let dev = abs_dev(b);
+        if dev.is_infinite() { range::abs_dev_of(b) } else { dev }
     }))
 }
+}
+
+#[inline(always)]
+fn abs_dev(rows: &[f64]) -> f64 {
+    let mean = window_mean(rows);
+    rows.iter().map(|x| (x - mean).abs()).sum::<f64>() / rows.len() as f64
 }
 
 /// Rolling mode (TradingView `ta.mode`): the most frequent present value; ties

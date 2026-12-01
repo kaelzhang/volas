@@ -23,7 +23,13 @@ pub fn boll_lower(close: &[f64], period: usize, times: f64, origin: usize) -> Ve
 
 /// Bollinger Band Width (`4 * std / ma`).
 pub fn bbw(close: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    kernels::rolling_dispersion_pass(close, period, 0, origin, &mut (), |m, s| 4.0 * s / m)
+    kernels::rolling_dispersion_pass(close, period, 0, origin, &mut (), bbw_value)
+}
+
+/// Bollinger Band Width from a window's mean and standard deviation.
+#[inline]
+pub fn bbw_value(mean: f64, std: f64) -> f64 {
+    crate::range::product_ratio(std, 4.0, mean)
 }
 
 /// Historical Volatility: the sample (ddof = 1) standard deviation of the one-bar log
@@ -154,7 +160,7 @@ pub fn boll_band_step(
     Some(match line {
         BollLine::Upper => ma + times * std,
         BollLine::Lower => ma - times * std,
-        BollLine::Width => 4.0 * std / ma,
+        BollLine::Width => bbw_value(ma, std),
     })
 }
 
