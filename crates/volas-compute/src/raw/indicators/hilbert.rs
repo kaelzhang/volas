@@ -764,6 +764,22 @@ pub fn mama_resume(
     state: &[f64],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
+    out.reserve(price.len().saturating_sub(from));
+    mama_continue(price, fast_limit, slow_limit, from, state, |today, mama, fama, lowered| {
+        out.push(masked(today, LB_PERIOD, raise(if want_fama { fama } else { mama }, lowered)));
+    })
+}
+
+pub(super) fn mama_continue_state(
+    price: &[f64], fast: f64, slow: f64, from: usize, state: &[f64],
+) -> Option<Vec<f64>> {
+    mama_continue(price, fast, slow, from, state, |_, _, _, _| {})
+}
+
+fn mama_continue(
+    price: &[f64], fast_limit: f64, slow_limit: f64, from: usize, state: &[f64],
+    mut emit: impl FnMut(usize, f64, f64, i32),
+) -> Option<Vec<f64>> {
     let mut core = ht_core_resume_setup(state, from, PERIOD_START)?;
     if state.len() < CORE_STATE_LEN + 3 {
         return None;
@@ -774,7 +790,6 @@ pub fn mama_resume(
         state[CORE_STATE_LEN + 2],
     );
     let n = price.len();
-    out.reserve(n.saturating_sub(from));
     for today in from..n {
         let b = core.step(price, today);
         mama_step::<true, true>(
@@ -786,7 +801,7 @@ pub fn mama_resume(
             &mut fama,
             &mut prev_phase,
         );
-        out.push(masked(today, LB_PERIOD, raise(if want_fama { fama } else { mama }, b.lowered)));
+        emit(today, mama, fama, b.lowered);
     }
     let mut v = core.serialize();
     v.push(mama);

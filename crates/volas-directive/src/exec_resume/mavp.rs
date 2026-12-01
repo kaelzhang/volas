@@ -152,27 +152,97 @@ impl Mavp {
         if !self.recursive() {
             return Some(self.finite_pass(real, periods, origin, &[])?.after);
         }
-        Some(self.recursive_pass(real, periods, origin, &[], false)?.after)
+        Some(self.recursive_pass(real, periods, origin, &[])?.after)
     }
 
-    pub(super) fn seal(&self, real: &[f64], periods: &[f64], origin: usize) -> Option<Vec<f64>> {
-        Some(self.recursive_pass(real, periods, origin, &[], true)?.after)
+    pub(super) fn seal(&self, real: &[f64], periods: &[f64]) -> Option<Vec<f64>> {
+        self.advance_boundary(real, periods, None)
     }
 
-    /// The batch kernel publishes compact snapshots. Live evaluation only visits
-    /// requested stages; a boundary capture also visits the dormant recursions.
-    fn recursive_pass(&self, real: &[f64], periods: &[f64], origin: usize, marks: &[usize], sealed: bool) -> Option<KernelPass> {
+    fn boundary_periods(&self) -> std::ops::RangeInclusive<usize> {
+        let lo = self.lo.max(2);
+        lo..=if self.matype == 7 { lo } else { self.hi }
+    }
+
+    /// Publish one shared input tail and the terminal words for every period.
+    /// All recursions first seed at the same complete row. Until then the
+    /// shared tail still holds every input the seed bank could need.
+    fn advance_boundary(&self, real: &[f64], periods: &[f64], prior: Option<&[f64]>) -> Option<Vec<f64>> {
+        let range = self.boundary_periods();
+        let lanes = range.end() - range.start() + 1;
+        let stage = self.stage(*range.end());
+        let tail = stage.carried_inputs();
+        let width = Self::own_len(stage) - 1;
+        let stride = width + 2;
+        let prior_seen = prior.map_or(Some(0), |words| count(words[0]))?;
+        let seen = prior_seen + real.len();
+        let history = prior.map_or(&[][..], |words| &words[HEADER..HEADER + tail]);
+        let old = prior.map_or(&[][..], |words| &words[HEADER + tail..]);
+        let mut selected = vec![false; lanes];
+        for p in self.requested(prior_seen, periods) { selected[p - range.start()] = true; }
+        let mut kernels = vec![0.0; width * lanes];
+        if seen > self.lookback {
+            let seeded = prior_seen > self.lookback;
+            if seeded {
+                for (slot, entry) in kernels.chunks_exact_mut(width).zip(old.chunks_exact(stride)) {
+                    slot.copy_from_slice(&entry[2..]);
+                }
+            }
+            let held = if !seeded { prior_seen }
+                else if matches!(self.matype, 6 | 7) { tail }
+                else { 0 };
+            let joined;
+            let input = if held == 0 { real } else {
+                joined = [&history[history.len() - held..], real].concat();
+                &joined
+            };
+            stage.advance_periods(*range.start(), input, seeded.then_some(held), &mut kernels)?;
+        }
+
+        let mut out = Vec::with_capacity(HEADER + tail + stride * lanes);
+        out.extend([seen as f64, tail as f64]);
+        let left = tail.saturating_sub(real.len());
+        if prior.is_some() { out.extend_from_slice(&history[tail - left..]); }
+        else { out.resize(HEADER + left, 0.0); }
+        out.extend_from_slice(&real[real.len().saturating_sub(tail)..]);
+        for (i, (p, kernel)) in range.zip(kernels.chunks_exact(width)).enumerate() {
+            let active = selected[i] || old.get(i * stride).is_some_and(|&tag| tag > 0.0);
+            let stage = self.stage(p);
+            let complete = seen.saturating_sub(self.start(stage)).min(stage.carried_inputs() - 1);
+            out.extend([if active { p as f64 } else { -(p as f64) }, complete as f64]);
+            out.extend_from_slice(kernel);
+        }
+        Some(out)
+    }
+
+    /// Boundary replay needs all terminal states, but only requested averages
+    /// produce values for the caller (including a parent node in a chain).
+    pub(super) fn resume_preserved(&self, real: &[f64], periods: &[f64], state: &[f64], from: usize, out: &mut Vec<f64>) -> Option<Vec<f64>> {
+        let (at, stride) = self.layout(state)?;
+        let entries = state[at..].chunks_exact(stride);
+        let range = self.boundary_periods();
+        if entries.len() != range.end() - range.start() + 1 || at != HEADER + self.stage(*range.end()).carried_inputs()
+            || !entries.zip(range).all(|(entry, p)| entry[0].abs() == p as f64)
+        {
+            return self.recursive_resume(real, periods, state, from, out);
+        }
+        let real = real.get(from..)?;
+        let periods = periods.get(from..from + real.len())?;
+        let seen = count(state[0])?;
+        let wanted: std::collections::BTreeSet<_> = self.requested(seen, periods).collect();
+        let selected = self.retain(state, |p| wanted.contains(&(p.abs() as usize)))?;
+        let next = self.advance_boundary(real, periods, Some(state))?;
+        self.recursive_resume(real, periods, &selected, 0, out)?;
+        Some(next)
+    }
+
+    /// The batch kernel publishes compact snapshots for the requested live stages.
+    fn recursive_pass(&self, real: &[f64], periods: &[f64], origin: usize, marks: &[usize]) -> Option<KernelPass> {
         let n = real.len();
         let mut selected = self.selection(periods);
         let mut values = vec![f64::NAN; n];
         if let Some(rows) = selected.remove(&1) {
             for row in rows { values[row] = real[row] + 0.0; }
-        }
-        if sealed {
-            for period in self.lo.max(2)..=self.hi {
-                selected.entry(self.period(period as f64)?).or_default();
-                if self.matype == 7 { break; }
-            }
         }
         let tail = selected.last_key_value().map_or(0, |(&period, _)| self.stage(period).carried_inputs());
         let head = |end, words: &mut Vec<f64>| Self::header(real, end, tail, words);
@@ -192,8 +262,8 @@ impl Mavp {
             let zero = vec![0.0; own];
             let first = rows.first().copied().unwrap_or(usize::MAX);
             let push = |end, words: Option<&[f64]>, out: &mut Vec<f64>| {
-                if sealed || end > first {
-                    out.push(if end > first { period as f64 } else { -(period as f64) });
+                if end > first {
+                    out.push(period as f64);
                     out.extend_from_slice(&words.unwrap_or(&zero)[..own]);
                 }
             };
@@ -210,15 +280,13 @@ impl Mavp {
             });
             for row in rows { result.values[row] = values[row - start]; }
         }
-        if !sealed {
-            result.after = self.live(&result.after)?;
-            result.before = self.live(&result.before)?;
-            result.points.transform(|_, state, out| {
-                let Some(live) = self.live(state) else { return false; };
-                out.extend(live);
-                true
-            });
-        }
+        result.after = self.live(&result.after)?;
+        result.before = self.live(&result.before)?;
+        result.points.transform(|_, state, out| {
+            let Some(live) = self.live(state) else { return false; };
+            out.extend(live);
+            true
+        });
         Some(result)
     }
 
@@ -263,7 +331,7 @@ impl Mavp {
 
     pub(super) fn pass(&self, real: &[f64], periods: &[f64], origin: usize, marks: &[usize]) -> Option<KernelPass> {
         if self.recursive() {
-            self.recursive_pass(real, periods, origin, marks, false)
+            self.recursive_pass(real, periods, origin, marks)
         } else {
             self.finite_pass(real, periods, origin, marks)
         }
@@ -429,12 +497,46 @@ mod tests {
             let (_, stride) = mavp.layout(&pass.after).unwrap();
             let early = pass.points.at(150).unwrap();
             assert_eq!(early.len(), HEADER + mavp.stage(2).carried_inputs() + stride);
-            let sealed = mavp.seal(&real[..150], &periods[..150], 0).unwrap();
+            let sealed = mavp.seal(&real[..150], &periods[..150]).unwrap();
             assert_eq!(mavp.live(&sealed).as_deref(), Some(early));
             let mut out = Vec::new();
             let advanced = mavp.resume(&real, &periods, 0, &sealed, 150, &mut out).unwrap();
             assert_eq!(out, pass.values[150..]);
             assert_eq!(mavp.live(&advanced).as_deref(), Some(pass.after.as_slice()));
+        }
+    }
+
+    #[test]
+    fn sealed_kernels_match_scalar_pass_through_warmup_and_multiple_boundaries() {
+        for matype in [1, 3, 4, 6, 7, 8] {
+            let mavp = Mavp::new(&[2, 19, matype].map(ArgValue::Usize));
+            for scale in [1.0, f64::MAX / 8.0] {
+                let real: Vec<_> = (0..240)
+                    .map(|i| scale * ((i as f64 * 0.271).cos() + 0.125))
+                    .collect();
+                let periods = vec![2.0; real.len()];
+                let mut checkpoint = mavp.seal(&real[..1], &periods[..1]).unwrap();
+                let mut from = 1;
+                for end in [mavp.lookback, mavp.lookback + 1, mavp.lookback + 11, real.len()] {
+                    checkpoint = mavp.resume_preserved(&real[..end], &periods[..end],
+                        &checkpoint, from, &mut Vec::new()).unwrap();
+                    let full = mavp.seal(&real[..end], &periods[..end]).unwrap();
+                    let same = |a: f64, b: f64| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan();
+                    assert!(checkpoint.iter().zip(&full).all(|(&a, &b)| same(a, b)),
+                        "MA type {matype}, scale {scale}, boundary {end}");
+                    let (at, stride) = mavp.layout(&full).unwrap();
+                    for (p, entry) in mavp.boundary_periods().zip(full[at..].chunks_exact(stride)) {
+                        let stage = mavp.stage(p);
+                        let mut states = States::default();
+                        stage.pass(real.get(mavp.start(stage)..end).unwrap_or_default(), 0, &mut states).unwrap();
+                        if let Some(words) = states.after {
+                            assert!(entry[1..].iter().zip(&words).all(|(&a, &b)| same(a, b)),
+                                "MA type {matype}, scale {scale}, period {p}, boundary {end}");
+                        }
+                    }
+                    from = end;
+                }
+            }
         }
     }
 

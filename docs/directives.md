@@ -136,6 +136,13 @@ and composite averages (`apo`, `ppo`, `macdext`, `mavp`, `stoch`, `stochf.d`,
 is bounded by their configured windows and the new rows. `ma` at a recursive
 MA type continues as that average does. `ttm_squeeze` still recomputes its column.
 
+When a frame discards the head of a cached recursive `mavp`, its checkpoint keeps
+the state for every legal period so a period can first be selected after the drop.
+Sealing or advancing that checkpoint does work proportional to the newly discarded
+complete rows times the size of the declared period range. Large banks advance
+their independent periods in parallel. MAMA shares a single recursion across
+all periods greater than one. See [bounded rolling windows](dataframe-api.md#bounded-rolling-window).
+
 Cached recursions record a checkpoint every 512 rows during computation, including
 the states of finite-window children in a recursive expression. A purely finite-window
 expression keeps its terminal continuation states without these history checkpoints.

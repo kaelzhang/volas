@@ -23,7 +23,7 @@ pub(super) enum MaKind {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum FiniteKind { Sma, Wma, Trima }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RecursiveKind { Ema, Dema, Tema, Kama, Mama, T3 }
 
 impl MaKind {
