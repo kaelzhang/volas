@@ -34,7 +34,7 @@ pub fn capture(df: &DataFrame, node: &Ast, end: usize) -> Option<Checkpoint> {
     if !supported(node) || end == 0 || end > df.height() { return None; }
     // Validate every input even while no node has seeded yet.
     crate::exec::execute(&df.slice_data(0, end), node).ok()?;
-    checkpoint(df, node, super::initial_state(df, node, end), end, true)
+    checkpoint(df, node, super::prefix::seal(df, node, end), end, true)
 }
 
 pub fn checkpoint(df: &DataFrame, node: &Ast, state: Option<Vec<f64>>, end: usize, whole: bool) -> Option<Checkpoint> {
@@ -57,6 +57,22 @@ pub fn checkpoints(df: &DataFrame, node: &Ast, states: Vec<(usize, volas_core::S
 }
 
 pub fn replay(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize) -> Option<(Column, Checkpoint)> {
+    replay_for(df, node, cp, end, super::prefix::Use::Preserve)
+}
+
+/// Recompute the suffix from a retained boundary and return its live terminal
+/// states. Each run chooses its stages from the rows it reads.
+pub fn replay_live(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize) -> Option<(Column, Vec<f64>, Vec<f64>)> {
+    let run = |end| {
+        let (values, point) = replay_for(df, node, cp, end, super::prefix::Use::Values)?;
+        Some((values, super::prefix::live(node, point.state?.to_vec())?))
+    };
+    let (_, before) = run(end.checked_sub(1)?)?;
+    let (values, after) = run(end)?;
+    Some((values, after, before))
+}
+
+fn replay_for(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize, prefix: super::prefix::Use) -> Option<(Column, Checkpoint)> {
     if !supported(node) { return None; }
     let first = (cp.at + 1).checked_sub(df.origin())?;
     if first > end || end > df.height() { return None; }
@@ -66,7 +82,7 @@ pub fn replay(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize) -> Option
         return Some((none, cp.clone()));
     }
     if let Some(state) = &cp.state {
-        let (values, state) = super::execute_resume(df, node, state, first, end, 0)?;
+        let (values, state) = super::resume::resume_for(df, node, state, first..end, 0, prefix)?;
         return Some((values, Checkpoint { at: df.origin() + end - 1, state: Some(state.into()), raw: Vec::new() }));
     }
     let held = cp.raw.first()?.1.len();
@@ -77,7 +93,10 @@ pub fn replay(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize) -> Option
         Some(c)
     }).collect::<Option<Vec<_>>>()?;
     let joined = DataFrame::new(names, cols, None).ok()?.with_origin(cp.at + 1 - held);
-    let (values, state, _) = super::execute_with_states(&joined, node).ok()?;
+    let (values, mut state, _) = super::execute_with_states(&joined, node).ok()?;
+    if prefix == super::prefix::Use::Preserve && super::prefix::requires_prefix_checkpoint(node) {
+        state = super::prefix::seal(&joined, node, joined.height());
+    }
     let next = checkpoint(&joined, node, state, joined.height(), true)?;
     Some((values.slice(held, joined.height()), next))
 }

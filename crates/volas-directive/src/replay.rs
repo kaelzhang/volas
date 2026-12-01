@@ -82,8 +82,10 @@ pub fn states_at(frame: &DataFrame, name: &str, end: usize) -> Option<(Vec<f64>,
     if end == 0 || end > frame.height() { return None; }
     let last = (frame.origin() + end).checked_sub(1)?;
     replayed(frame, name, |history| {
+        use crate::exec_resume::prefix;
+        let node = history.history.node;
         let from = history.nearest(last).map_or(history.history.since, |cp| cp.at + 1);
-        if last - from.min(last) > volas_core::dataframe::ANCHOR_SPACING {
+        if !prefix::requires_prefix_checkpoint(node) && last - from.min(last) > volas_core::dataframe::ANCHOR_SPACING {
             return None;
         }
         let before = (end > 1).then(|| history.at(last - 1)).flatten();
@@ -91,7 +93,9 @@ pub fn states_at(frame: &DataFrame, name: &str, end: usize) -> Option<(Vec<f64>,
             Some(b) => history.step(b, last)?,
             None => history.at(last)?,
         };
-        Some((at.state?.to_vec(), before.and_then(|b| b.state).map(|state| state.to_vec())))
+        let state = prefix::live(node, at.state?.to_vec())?;
+        let before = before.and_then(|b| b.state).and_then(|state| prefix::live(node, state.to_vec()));
+        Some((state, before))
     })
 }
 
@@ -160,6 +164,7 @@ impl Replayed<'_> {
     fn at(&self, at: usize) -> Option<volas_core::Checkpoint> {
         let h = &self.history;
         let spacing = volas_core::dataframe::ANCHOR_SPACING;
+        let deferred = crate::exec_resume::prefix::requires_prefix_checkpoint(h.node);
         // a frame without rows keeps no history; a row before the history's start has none
         let last_row = (h.frame.origin() + h.frame.height()).checked_sub(1)?;
         if at < h.since {
@@ -168,7 +173,7 @@ impl Replayed<'_> {
         let mut from = self.nearest(at);
         loop {
             let done = from.as_ref().map_or(h.since, |cp| cp.at + 1); // the next row to replay
-            let stop = ((done / spacing + 1) * spacing - 1).min(at); // the next anchor row, or `at`
+            let stop = if deferred { at } else { ((done / spacing + 1) * spacing - 1).min(at) };
             let next = match &from {
                 // from the history's start, which the frame's rows (or its lead's) hold
                 None => {
@@ -177,12 +182,13 @@ impl Replayed<'_> {
                         _ if h.df.origin() == h.since => std::borrow::Cow::Borrowed(h.df),
                         skip => std::borrow::Cow::Owned(self.rows.slice_data(skip, skip + k)),
                     };
-                    crate::exec::checkpoint(&df, h.node, crate::exec::initial_state(&df, h.node, k), k, true)?
+                    let state = crate::exec_resume::prefix::seal(&df, h.node, k);
+                    crate::exec::checkpoint(&df, h.node, state, k, true)?
                 }
                 Some(cp) => self.step(cp, stop)?,
             };
             let next = volas_core::CheckpointRef::from(next);
-            if (next.at + 1) % spacing == 0 && next.at < last_row {
+            if !deferred && (next.at + 1) % spacing == 0 && next.at < last_row {
                 h.anchors.keep(next.clone());
             }
             if next.at == at {

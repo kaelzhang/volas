@@ -62,6 +62,7 @@ pub(super) fn dispatch(
             let lb = ind::generic_ma_lookback(max_p, matype);
             let n = real.len();
             let mut out = vec![f64::NAN; n];
+            if n <= lb { return f64col(out); }
             // Each distinct period's MA is computed once, over the sub-slice that makes its
             // first valid value land exactly at `lb` — i.e. TA-Lib re-seeds every period's
             // MA at the output start (matters for recursive MAs like EMA; windowed MAs are

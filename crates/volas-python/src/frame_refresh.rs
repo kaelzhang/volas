@@ -170,7 +170,7 @@ impl PyDataFrame {
             // One row at a time through the allocation-free step: each row's value and
             // the state as of it; the last two states are kept. Passing the row the next
             // drop of a bounded frame's head keeps, it leaves the checkpoint there.
-            let pending = self.pending_row(name, reach.history, vr);
+            let pending = self.pending_row(name, node, reach.history, vr);
             let mut row = vr;
             while row < height {
                 let value = self.inner.resume_computed_value(name, |live, prev, _, next| {
@@ -244,7 +244,7 @@ impl PyDataFrame {
         if reach.history.recursive() && !held {
             // The rows the recursion started on are gone: replay its checkpoint.
             // Replay may pass rows before the stale tail.
-            let pending = self.pending_row(name, reach.history, 0);
+            let pending = self.pending_row(name, node, reach.history, 0);
             return self.replay_column(name, node, (vr, height), pending);
         }
         // Cold / warm-up / no resume: recompute the column and capture both states.
@@ -369,7 +369,7 @@ impl PyDataFrame {
     /// The absolute row whose checkpoint the next drop of a bounded frame's head keeps for
     /// cached recursion `name` (`history`), when it is not kept yet: the drop keeps the
     /// frame's last `capacity` rows of twice that, so its head is `capacity` rows on.
-    fn pending_row(&self, name: &str, history: volas_core::History, from: usize) -> Option<usize> {
+    fn pending_row(&self, name: &str, node: &Ast, history: volas_core::History, from: usize) -> Option<usize> {
         let (Some(w), volas_core::History::Carried { operands }) = (&self.window, history) else {
             return None;
         };
@@ -377,6 +377,9 @@ impl PyDataFrame {
         // this boundary and needs neither absolute-coordinate sums nor an owner read.
         let row = w.capacity - 1 + operands;
         if row < from || row >= self.inner.height() {
+            return None;
+        }
+        if volas_directive::exec::requires_prefix_checkpoint(node) {
             return None;
         }
         let at = self.inner.origin() + row;
@@ -540,6 +543,11 @@ impl PyDataFrame {
         };
         // the frame's first row the replay writes (the rows before it keep their values)
         let from = (checkpoint.at + 1).checked_sub(origin).ok_or_else(fail)?;
+        if volas_directive::exec::requires_prefix_checkpoint(node) {
+            let (tail, after, before) =
+                volas_directive::exec::replay_live(df, node, &checkpoint, df.height()).ok_or_else(fail)?;
+            return self.inner.continue_computed(name, from, &tail, Some(after), Some(before)).map_err(pyerr);
+        }
         // the replay's stops, in `df`'s rows: the pending row's, the row before the last, the last
         let stop = pending
             .and_then(|p| p.checked_sub(df.origin()))

@@ -1,19 +1,15 @@
-//! `mavp`'s moving-average stages, indexed by the period each row selects.
+//! Per-period moving-average stages for `mavp`.
 //!
-//! `mavp` reads, at each row past its warm-up, the average over that row's own period
-//! ([`ind::mavp_period`]). Every period's average starts where its first value lands at
-//! the output start (TA-Lib re-seeds each one there). A finite average can seed
-//! on demand from the current window. Recursive averages carry their state across
-//! compaction, which can remove the rows needed to seed a previously unseen period.
+//! Live states keep stages selected at or before the cursor. An unseen recursive
+//! period starts by replaying its input from the history's start. Before that
+//! history is discarded, a checkpoint instead saves enough to start every
+//! possible recursion: the kernel words per period and one shared input tail.
+//! Replay from the checkpoint can then admit a period never selected before it.
 //!
-//! The stages run over one series. A recursive average keeps the last inputs of its
-//! warm-up beside its kernel ([`MaStage::carried_inputs`]) — and every stage's are the
-//! same rows of that one series. The state therefore holds them **once**, as long as the
-//! widest stage reads, and each stage only its own words: the whole state is linear in
-//! the maximum period, where a tail per stage is quadratic.
-//!
-//! State words: finite `[rows seen, (period, stage cursor, stage words)…]`, recursive
-//! `[rows seen, the series' last inputs, each stage's words…]`.
+//! Recursive state: `[rows seen, tail length, tail..., (period, kernel...)...]`.
+//! A sealed entry's period is negative until selected; live states store only
+//! selected periods. Period one reads the input directly. Every other MAMA
+//! period has the same recursion and shares one entry.
 
 use std::collections::BTreeMap;
 use crate::exec::arg_usize;
@@ -34,185 +30,243 @@ pub(super) struct Mavp {
     matype: usize,
     /// The warm-up: the widest average's lookback.
     lookback: usize,
-    /// The inputs the state holds for its stages: the widest stage's.
-    inputs: usize,
 }
 
-/// One period's stage: where it starts, and how many words of its state are its own.
-struct Stage {
-    period: usize,
-    start: usize,
-    stage: MaStage,
-    own: usize,
-}
-
-impl Stage {
-    fn own_len(stage: MaStage) -> usize {
-        stage.state_len() - stage.carried_inputs()
-    }
-}
+const HEADER: usize = 2;
 
 impl Mavp {
     pub(super) fn new(args: &[ArgValue]) -> Self {
         let (lo, hi, matype) = (arg_usize(args, 0), arg_usize(args, 1), arg_usize(args, 2));
-        let inputs = MaStage::new(hi, matype).map_or(0, |s| s.carried_inputs());
-        Self { lo, hi, matype, lookback: ind::generic_ma_lookback(hi, matype), inputs }
+        Self { lo, hi, matype, lookback: ind::generic_ma_lookback(hi, matype) }
     }
 
-    /// The stages, periods ascending (`None` for a stage the limits do not form).
-    fn stages(&self) -> impl Iterator<Item = Option<Stage>> + '_ {
-        (self.lo..=self.hi).map(|period| {
-            let stage = MaStage::new(period, self.matype)?;
-            let start = self.lookback.checked_sub(stage.lookback())?;
-            Some(Stage { period, start, stage, own: Stage::own_len(stage) })
-        })
+    pub(super) fn recursive(&self) -> bool {
+        ind::is_recursive_generic_ma(self.hi, self.matype)
     }
 
-    /// The length of the state. Every period of this type needs the same
-    /// number of kernel words once the shared inputs are removed. Period 1
-    /// can instead resolve to the identity stage.
-    fn len(&self) -> Option<usize> {
-        let header = 1 + self.inputs;
-        if self.lo > self.hi {
-            return Some(header);
+    fn period(&self, request: f64) -> Option<usize> {
+        let period = ind::mavp_period(request, self.lo, self.hi)?;
+        Some(if self.matype == 7 && period > 1 { self.lo.max(2) } else { period })
+    }
+
+    fn stage(&self, period: usize) -> MaStage {
+        MaStage::new(period, self.matype).expect("a bound MA type")
+    }
+
+    fn own_len(stage: MaStage) -> usize {
+        stage.state_len() - stage.carried_inputs()
+    }
+
+    fn start(&self, stage: MaStage) -> usize {
+        self.lookback - stage.lookback()
+    }
+
+    fn selection(&self, periods: &[f64]) -> BTreeMap<usize, Vec<usize>> {
+        let mut selected = BTreeMap::<usize, Vec<usize>>::new();
+        for (row, &request) in periods.iter().enumerate().skip(self.lookback) {
+            if let Some(period) = self.period(request) {
+                selected.entry(period).or_default().push(row);
+            }
         }
-        let stage = MaStage::new(self.hi, self.matype)?;
-        let has_identity = self.lo == 1;
-        let uniform = self.hi - self.lo + 1 - usize::from(has_identity);
-        let words = uniform.checked_mul(Stage::own_len(stage))?;
-        let identity = if has_identity { Stage::own_len(MaStage::new(1, self.matype)?) } else { 0 };
-        header.checked_add(words)?.checked_add(identity)
+        selected
     }
 
-    /// The series' last inputs as the state holds them as of `end` rows of `real`: its
-    /// present values, oldest first, zero before the first.
-    fn inputs_at(&self, real: &[f64], end: usize, words: &mut Vec<f64>) {
+    fn header(real: &[f64], end: usize, tail: usize, words: &mut Vec<f64>) {
+        words.extend([end as f64, tail as f64]);
         let at = words.len();
-        words.resize(at + self.inputs, 0.0);
-        let present = real[..end].iter().rev().filter(|x| !is_missing(**x)).take(self.inputs);
+        words.resize(at + tail, 0.0);
+        let present = real[..end].iter().rev().filter(|x| !is_missing(**x)).take(tail);
         for (slot, &x) in words[at..].iter_mut().rev().zip(present) { *slot = x; }
     }
 
-    /// The state before the first row, at absolute position `origin`.
-    fn initial(&self, origin: usize) -> Option<Vec<f64>> {
-        let mut words = vec![0.0; 1 + self.inputs];
-        for stage in self.stages() {
-            let stage = stage?;
-            if stage.stage.carried_inputs() > 0 {
-                // a recursive stage's own words start at zero (its inputs are the state's)
-                words.resize(words.len() + stage.own, 0.0);
+    fn layout(&self, words: &[f64]) -> Option<(usize, usize)> {
+        let tail = count(*words.get(1)?)?;
+        let at = HEADER.checked_add(tail)?;
+        let stride = 1 + Self::own_len(self.stage(self.hi));
+        let entries = words.get(at..)?.chunks_exact(stride);
+        if !entries.remainder().is_empty() || tail > self.stage(self.hi).carried_inputs() { return None; }
+        Some((at, stride))
+    }
+
+    fn retain(&self, words: &[f64], keep: impl Fn(f64) -> bool) -> Option<Vec<f64>> {
+        let (at, stride) = self.layout(words)?;
+        let entries = words[at..].chunks_exact(stride).filter(|entry| keep(entry[0]));
+        let tail = entries.clone().last().map_or(0, |entry| self.stage(entry[0].abs() as usize).carried_inputs());
+        let mut live = vec![words[0], tail as f64];
+        live.extend_from_slice(words.get(at.checked_sub(tail)?..at)?);
+        live.extend(entries.flatten().copied());
+        Some(live)
+    }
+
+    /// A live cursor is independent of the checkpoint's dormant periods.
+    pub(super) fn live(&self, words: &[f64]) -> Option<Vec<f64>> {
+        self.retain(words, |period| period > 0.0)
+    }
+
+    /// A value replay only advances stages that it will use. The boundary
+    /// keeps its untouched dormant seeds for future replays or compactions.
+    pub(super) fn for_values(&self, words: &[f64], periods: &[f64]) -> Option<Vec<f64>> {
+        let seen = count(*words.first()?)?;
+        let requested: std::collections::BTreeSet<_> = self.requested(seen, periods).collect();
+        self.retain(words, |period| period > 0.0 || requested.contains(&(-period as usize)))
+    }
+
+    fn requested<'a>(&'a self, seen: usize, periods: &'a [f64]) -> impl Iterator<Item = usize> + 'a {
+        periods.iter().skip(self.lookback.saturating_sub(seen))
+            .filter_map(|&request| self.period(request)).filter(|&p| p > 1)
+    }
+
+    /// Add the newly requested stages from the complete input prefix. Stages
+    /// already present keep their cursor and do not reprocess the prefix.
+    pub(super) fn admit(&self, words: &[f64], prior: &[f64], periods: &[f64], origin: usize) -> Option<Vec<f64>> {
+        use std::collections::btree_map::Entry;
+        let (at, stride) = self.layout(words)?;
+        let seen = count(words[0])?;
+        if prior.len() != seen { return None; }
+        let mut existing: BTreeMap<_, _> = words[at..].chunks_exact(stride)
+            .map(|entry| (entry[0].abs() as usize, std::borrow::Cow::Borrowed(entry))).collect();
+        for period in self.requested(seen, periods) {
+            let Entry::Vacant(entry) = existing.entry(period) else { continue; };
+            let stage = self.stage(period);
+            let start = self.start(stage);
+            let mut states = States::default();
+            stage.pass(prior.get(start..).unwrap_or_default(), origin + start, &mut states)?;
+            let mut record = vec![-(period as f64)];
+            let len = Self::own_len(stage);
+            if let Some(state) = states.after {
+                record.extend_from_slice(&state[..len]);
             } else {
-                words.extend(stage.stage.initial(origin + stage.start));
+                record.resize(1 + len, 0.0);
             }
+            entry.insert(std::borrow::Cow::Owned(record));
         }
-        Some(words)
+        let tail = existing.last_key_value().map_or(0, |(&period, _)| self.stage(period).carried_inputs());
+        let mut out = Vec::with_capacity(HEADER + tail + existing.len() * stride);
+        Self::header(prior, seen, tail, &mut out);
+        for entry in existing.into_values() { out.extend_from_slice(&entry); }
+        Some(out)
     }
 
     /// The state after every row of `real` (row 0 at absolute position `origin`).
     pub(super) fn state(&self, real: &[f64], periods: &[f64], origin: usize) -> Option<Vec<f64>> {
-        if self.inputs == 0 {
+        if !self.recursive() {
             return Some(self.finite_pass(real, periods, origin, &[])?.after);
         }
-        let mut prev = self.initial(origin)?;
-        let mut next = prev.clone();
-        for row in 0..real.len() {
-            self.recursive_step(real, periods, &prev, row, &mut next)?;
-            std::mem::swap(&mut prev, &mut next);
-        }
-        Some(prev)
+        Some(self.recursive_pass(real, periods, origin, &[], false)?.after)
     }
 
-    /// Advance the recursive stages, including a period-one identity if declared,
-    /// and read the stage selected by this row. Only used when the recursive stages
-    /// hold inputs. `None` when `prev` is not a state of this line.
-    fn recursive_step(&self, real: &[f64], periods: &[f64], prev: &[f64], row: usize, next: &mut [f64]) -> Option<f64> {
-        if prev.len() != self.len()? || next.len() != prev.len() { return None; }
-        let x = *real.get(row)?;
-        let want = ind::mavp_period(*periods.get(row)?, self.lo, self.hi).unwrap_or(usize::MAX);
-        let seen = prev[0] as usize;
-        next[0] = seen.saturating_add(1) as f64;
-        let held = self.inputs;
-        let (kept, mut own) = prev[1..].split_at(held);
-        let (keep, mut next_own) = next[1..].split_at_mut(held);
-        let missing = is_missing(x);
-        // a recursive stage reads the inputs before this row, then takes this one itself
-        if missing {
-            keep.copy_from_slice(kept);
-        } else {
-            keep[..held - 1].copy_from_slice(&kept[1..]);
-            keep[held - 1] = x;
-        }
-        let mut value = f64::NAN;
-        for stage in self.stages() {
-            let Stage { period, start, stage, own: len } = stage?;
-            let (s, rest) = own.split_at(len);
-            let (n, next_rest) = next_own.split_at_mut(len);
-            own = rest;
-            next_own = next_rest;
-            if seen < start {
-                n.copy_from_slice(s);
-                continue;
-            }
-            // the stage's own row `seen - start` is this frame's `row`
-            let off = seen - start;
-            let tail = stage.carried_inputs();
-            let v = if tail == 0 {
-                // a row a state names that the frame does not hold reads as missing
-                let visible = &real[row.saturating_sub(off)..];
-                let dropped = off.saturating_sub(row);
-                stage.step(off, |j| j.checked_sub(dropped).and_then(|i| visible.get(i)).copied().unwrap_or(f64::NAN), s, n)?
-            } else if missing {
-                // a missing row is no row of a recursive stage
-                n.copy_from_slice(s);
-                f64::NAN
-            } else {
-                // its own words advance over the inputs the state holds once
-                stage.step_over(s, &keep[held - tail..], n)?
-            };
-            if period == want { value = v; }
-        }
-        Some(if seen >= self.lookback { value } else { f64::NAN })
+    pub(super) fn seal(&self, real: &[f64], periods: &[f64], origin: usize) -> Option<Vec<f64>> {
+        Some(self.recursive_pass(real, periods, origin, &[], true)?.after)
     }
 
-    /// The whole computation over `real` with the states it ends on and those at `marks`
-    /// (see [`super::batch`]): one pass per period, each state the stages' own words
-    /// after the series' inputs.
-    pub(super) fn pass(&self, real: &[f64], periods: &[f64], origin: usize, marks: &[usize]) -> Option<KernelPass> {
-        if self.inputs == 0 {
-            return self.finite_pass(real, periods, origin, marks);
-        }
+    /// The batch kernel publishes compact snapshots. Live evaluation only visits
+    /// requested stages; a boundary capture also visits the dormant recursions.
+    fn recursive_pass(&self, real: &[f64], periods: &[f64], origin: usize, marks: &[usize], sealed: bool) -> Option<KernelPass> {
         let n = real.len();
-        let head = |end: usize, words: &mut Vec<f64>| { words.push(end as f64); self.inputs_at(real, end, words); };
+        let mut selected = self.selection(periods);
+        let mut values = vec![f64::NAN; n];
+        if let Some(rows) = selected.remove(&1) {
+            for row in rows { values[row] = real[row] + 0.0; }
+        }
+        if sealed {
+            for period in self.lo.max(2)..=self.hi {
+                selected.entry(self.period(period as f64)?).or_default();
+                if self.matype == 7 { break; }
+            }
+        }
+        let tail = selected.last_key_value().map_or(0, |(&period, _)| self.stage(period).carried_inputs());
+        let head = |end, words: &mut Vec<f64>| Self::header(real, end, tail, words);
         let mut points = KernelPoints::with_capacity(marks.len());
         for &end in marks { points.capture(end, |words| head(end, words)); }
         let (mut after, mut before) = (Vec::new(), Vec::new());
         head(n, &mut after);
-        head(n.checked_sub(1)?, &mut before);
-        let mut result = KernelPass { values: vec![f64::NAN; n], after, before, points };
-        // Classify the output rows once. Each stage writes only its selected rows,
-        // rather than re-reading and clamping every period for every stage.
-        let mut selected = vec![Vec::new(); self.hi - self.lo + 1];
-        for (row, &period) in periods.iter().enumerate().skip(self.lookback) {
-            if let Some(q) = ind::mavp_period(period, self.lo, self.hi) { selected[q - self.lo].push(row); }
-        }
-        for stage in self.stages() {
-            let Stage { period, start, stage, own } = stage?;
-            let own_marks: Vec<usize> = marks.iter().filter_map(|&end| end.checked_sub(start).filter(|&end| end > 0)).collect();
-            let mut states = States { marks: own_marks, points: KernelPoints::with_capacity(marks.len()), ..Default::default() };
-            let values = stage.pass(real.get(start..)?, origin + start, &mut states)?;
-            result.after.extend_from_slice(&states.after?[..own]);
-            result.before.extend_from_slice(&states.before?[..own]);
+        head(n.saturating_sub(1), &mut before);
+        let mut result = KernelPass { values, after, before, points };
+        for (period, rows) in selected {
+            let stage = self.stage(period);
+            let start = self.start(stage);
+            let own = Self::own_len(stage);
+            let own_marks = marks.iter().filter_map(|&end| end.checked_sub(start).filter(|&end| end > 0)).collect();
+            let mut states = States { marks: own_marks, ..Default::default() };
+            let values = stage.pass(real.get(start..).unwrap_or_default(), origin + start, &mut states)?;
+            let zero = vec![0.0; own];
+            let first = rows.first().copied().unwrap_or(usize::MAX);
+            let push = |end, words: Option<&[f64]>, out: &mut Vec<f64>| {
+                if sealed || end > first {
+                    out.push(if end > first { period as f64 } else { -(period as f64) });
+                    out.extend_from_slice(&words.unwrap_or(&zero)[..own]);
+                }
+            };
+            push(n, states.after.as_deref(), &mut result.after);
+            push(n.saturating_sub(1), states.before.as_deref(), &mut result.before);
             let mut cursor = states.points.cursor();
-            // a mark its stage has no state for is no point of the whole line
             result.points.transform(|end, state, out| {
-                let Some(words) = end.checked_sub(start).and_then(|end| cursor.seek(end)) else { return false; };
                 out.extend_from_slice(state);
-                out.extend_from_slice(&words[..own]);
+                let words = if end == n { states.after.as_deref() }
+                    else if end + 1 == n { states.before.as_deref() }
+                    else { end.checked_sub(start).and_then(|k| cursor.seek(k)) };
+                push(end, words, out);
                 true
             });
-            for &row in &selected[period - self.lo] { result.values[row] = values[row - start]; }
+            for row in rows { result.values[row] = values[row - start]; }
+        }
+        if !sealed {
+            result.after = self.live(&result.after)?;
+            result.before = self.live(&result.before)?;
+            result.points.transform(|_, state, out| {
+                let Some(live) = self.live(state) else { return false; };
+                out.extend(live);
+                true
+            });
         }
         Some(result)
+    }
+
+    // Framing supplies only complete rows to a recursive resume.
+    fn recursive_resume(&self, real: &[f64], periods: &[f64], state: &[f64], from: usize, out: &mut Vec<f64>) -> Option<Vec<f64>> {
+        let (at, stride) = self.layout(state)?;
+        let mut seen = count(state[0])?;
+        let mut words = state.to_vec();
+        let mut scratch = vec![0.0; stride - 1];
+        for (row, &request) in (from..).zip(periods.get(from..real.len())?) {
+            let x = real[row];
+            let want = (seen >= self.lookback).then(|| self.period(request)).flatten();
+            let mut value = if want == Some(1) { x + 0.0 } else { f64::NAN };
+            let (head, entries) = words.split_at_mut(at);
+            let tail = &mut head[HEADER..];
+            if let Some(last) = tail.len().checked_sub(1) {
+                tail.copy_within(1.., 0);
+                tail[last] = x;
+            }
+            let mut found = false;
+            for entry in entries.chunks_exact_mut(stride) {
+                let period = count(entry[0].abs())?;
+                if period < 2 || period < self.lo || period > self.hi { return None; }
+                let stage = self.stage(period);
+                if seen < self.start(stage) { continue; }
+                let held = tail.len().checked_sub(stage.carried_inputs())?;
+                let v = stage.step_over(&entry[1..], &tail[held..], &mut scratch)?;
+                entry[1..].copy_from_slice(&scratch);
+                if want == Some(period) {
+                    value = v;
+                    entry[0] = period as f64;
+                    found = true;
+                }
+            }
+            if want.is_some_and(|p| p != 1) && !found { return None; }
+            out.push(value);
+            seen += 1;
+        }
+        words[0] = seen as f64;
+        Some(words)
+    }
+
+    pub(super) fn pass(&self, real: &[f64], periods: &[f64], origin: usize, marks: &[usize]) -> Option<KernelPass> {
+        if self.recursive() {
+            self.recursive_pass(real, periods, origin, marks, false)
+        } else {
+            self.finite_pass(real, periods, origin, marks)
+        }
     }
 
     fn finite_pass(&self, real: &[f64], periods: &[f64], origin: usize, marks: &[usize]) -> Option<KernelPass> {
@@ -226,13 +280,7 @@ impl Mavp {
             values: vec![f64::NAN; n], after: vec![n as f64],
             before: vec![n.checked_sub(1)? as f64], points,
         };
-        let mut selected = BTreeMap::<usize, Vec<usize>>::new();
-        for (row, &period) in periods.iter().enumerate().skip(self.lookback) {
-            if let Some(period) = ind::mavp_period(period, self.lo, self.hi) {
-                selected.entry(period).or_default().push(row);
-            }
-        }
-        for (period, rows) in selected {
+        for (period, rows) in self.selection(periods) {
             let stage = MaStage::new(period, self.matype)?;
             let start = self.lookback.checked_sub(stage.lookback())?;
             let selected_end = |end| {
@@ -273,13 +321,8 @@ impl Mavp {
     /// Continue from the published stages. A newly selected finite stage only needs
     /// its own window and guard rows, which are in the continuation's input tail.
     pub(super) fn resume(&self, real: &[f64], periods: &[f64], origin: usize, state: &[f64], from: usize, out: &mut Vec<f64>) -> Option<Vec<f64>> {
-        if self.inputs != 0 {
-            let (mut prev, mut next) = (state.to_vec(), state.to_vec());
-            for row in from..real.len() {
-                out.push(self.recursive_step(real, periods, &prev, row, &mut next)?);
-                std::mem::swap(&mut prev, &mut next);
-            }
-            return Some(prev);
+        if self.recursive() {
+            return self.recursive_resume(real, periods, state, from, out);
         }
         let mut seen = count(*state.first()?)?;
         let width = MaStage::new(self.hi, self.matype)?.state_len();
@@ -357,7 +400,9 @@ mod tests {
         periods[16] = 7.0;
         periods[23] = 5.0;
         let pass = mavp.pass(&real, &periods, 10, &[12, 17]).unwrap();
-        let width = 2 + MaStage::new(10, 0).unwrap().state_len();
+        let stage = mavp.stage(10);
+        assert_eq!(stage.carried_inputs(), 0);
+        let width = 2 + stage.state_len();
         let early = pass.points.at(12).unwrap();
         let late = pass.points.at(17).unwrap();
         assert_eq!(early.len(), 1 + width);
@@ -374,12 +419,43 @@ mod tests {
     }
 
     #[test]
+    fn recursive_states_keep_selected_stages_and_one_shared_tail() {
+        for matype in [1, 3, 4, 6, 7, 8] {
+            let mavp = Mavp::new(&[1, 20, matype].map(ArgValue::Usize));
+            let real: Vec<_> = (0..180).map(f64::from).collect();
+            let mut periods = vec![2.0; real.len()];
+            periods[160] = 7.0;
+            let pass = mavp.pass(&real, &periods, 0, &[150, 161]).unwrap();
+            let (_, stride) = mavp.layout(&pass.after).unwrap();
+            let early = pass.points.at(150).unwrap();
+            assert_eq!(early.len(), HEADER + mavp.stage(2).carried_inputs() + stride);
+            let sealed = mavp.seal(&real[..150], &periods[..150], 0).unwrap();
+            assert_eq!(mavp.live(&sealed).as_deref(), Some(early));
+            let mut out = Vec::new();
+            let advanced = mavp.resume(&real, &periods, 0, &sealed, 150, &mut out).unwrap();
+            assert_eq!(out, pass.values[150..]);
+            assert_eq!(mavp.live(&advanced).as_deref(), Some(pass.after.as_slice()));
+        }
+    }
+
+    #[test]
     fn mavp_state_length_matches_the_actual_stage_layout() {
+        let real: Vec<_> = (1..=240).map(f64::from).collect();
         for matype in 0..=8 {
             for (lo, hi) in [(1, 1), (1, 30), (2, 30), (7, 7), (3, 2)] {
-                let args = [lo, hi, matype].map(ArgValue::Usize);
-                let mavp = Mavp::new(&args);
-                assert_eq!(mavp.len(), mavp.initial(0).map(|state| state.len()), "{lo}..={hi}, MA type {matype}");
+                let mavp = Mavp::new(&[lo, hi, matype].map(ArgValue::Usize));
+                let periods: Vec<_> = real.iter().map(|&x| x % 30.0 + 1.0).collect();
+                let pass = mavp.pass(&real, &periods, 0, &[]).unwrap();
+                let requested = mavp.selection(&periods).len();
+                let width = if mavp.recursive() {
+                    let stage = mavp.stage(hi);
+                    let entries = requested - usize::from(mavp.selection(&periods).contains_key(&1));
+                    HEADER + if entries == 0 { 0 } else { stage.carried_inputs() + (1 + Mavp::own_len(stage)) * entries }
+                } else {
+                    1 + requested * (2 + mavp.stage(hi).state_len())
+                };
+                assert_eq!(pass.after.len(), width, "{lo}..={hi}, MA type {matype}");
+                assert_eq!(mavp.state(&real, &periods, 0), Some(pass.after));
             }
         }
     }

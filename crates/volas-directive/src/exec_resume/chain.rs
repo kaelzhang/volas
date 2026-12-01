@@ -135,10 +135,15 @@ pub(super) fn with_states(df: &DataFrame, node: &Ast) -> volas_core::Result<supe
 }
 
 pub(super) fn with_anchors(df: &DataFrame, node: &Ast) -> volas_core::Result<super::states::WithAnchors> {
-    with_marked(df, node, &super::states::marks(df))
+    let marks = if super::prefix::requires_prefix_checkpoint(node) { Vec::new() } else { super::states::marks(df) };
+    with_marked(df, node, &marks)
 }
 
 pub(super) fn with_marked(df: &DataFrame, node: &Ast, marks: &[usize]) -> volas_core::Result<super::states::WithAnchors> {
+    evaluate(df, node, marks, false)
+}
+
+fn evaluate(df: &DataFrame, node: &Ast, marks: &[usize], seal: bool) -> volas_core::Result<super::states::WithAnchors> {
     let plan = chain_plan(node);
     let h = df.height();
     let l = h.min(plan.span);
@@ -148,7 +153,10 @@ pub(super) fn with_marked(df: &DataFrame, node: &Ast, marks: &[usize]) -> volas_
     let mut points = super::state::FramedPoints::with_capacity(marks.len(), 1);
     for &end in marks { points.push(end, &[end.min(plan.span) as f64]); }
     for (k, own) in plan.nodes.iter().enumerate() {
-        let (col, a, b, snapshots) = super::states::execute_marked(&frame, own, marks)?;
+        let (col, mut a, b, snapshots) = super::states::execute_marked(&frame, own, marks)?;
+        if seal && super::prefix::requires_prefix_checkpoint(own) {
+            a = super::prefix::seal(&frame, own, h);
+        }
         let values = into_f64(col);
         after = after.zip(a.clone()).map(|(mut chain, a)| {
             keep(&mut chain, &a, &values, h, l);
@@ -182,6 +190,22 @@ pub(super) fn capture(df: &DataFrame, node: &Ast, end: usize) -> Option<Vec<f64>
     with_states(&df.slice_data(0, end.min(df.height())), node).ok()?.1
 }
 
+pub(super) fn seal(df: &DataFrame, node: &Ast, end: usize) -> Option<Vec<f64>> {
+    evaluate(&df.slice_data(0, end), node, &[], true).ok()?.1
+}
+
+pub(super) fn live(node: &Ast, words: &[f64]) -> Option<Vec<f64>> {
+    let span = *words.first()? as usize;
+    let mut live = vec![words[0]];
+    let mut at = 1;
+    for own in &chain_plan(node).nodes {
+        let (state, ring) = super::state::chain_node(words, &mut at, span)?;
+        let state = super::prefix::live(own, state.to_vec())?;
+        super::state::push_chain(&mut live, &state, ring.iter().copied());
+    }
+    (at == words.len()).then_some(live)
+}
+
 /// Continue the chained `node` from `chain` (as of row `from - 1`) over rows `[from,
 /// end)`: those rows' values and the chain as of row `end - 1`. `None` when the chain
 /// does not fit the directive or a node's resume declines (the caller recomputes).
@@ -189,10 +213,11 @@ pub(super) fn resume(
     df: &DataFrame,
     node: &Ast,
     chain: &[f64],
-    from: usize,
-    end: usize,
+    rows: std::ops::Range<usize>,
     since: usize,
+    prefix: super::prefix::Use,
 ) -> Option<(Column, Vec<f64>)> {
+    let (from, end) = (rows.start, rows.end);
     let plan = chain_plan(node);
     let l = *chain.first()? as usize;
     if l > plan.span { return None; }
@@ -208,7 +233,7 @@ pub(super) fn resume(
     let mut at = 1;
     for (k, own) in plan.nodes.iter().enumerate() {
         let (state, ring) = super::state::chain_node(chain, &mut at, l)?;
-        let (col, state) = super::execute_resume(&win, own, state, held, held + new, since)?;
+        let (col, state) = super::resume::resume_for(&win, own, state, held..held + new, since, prefix)?;
         // the node's values over the window: those remembered, then the new rows'
         let mut values = Vec::with_capacity(held + new);
         values.extend_from_slice(&ring[l - held..]);

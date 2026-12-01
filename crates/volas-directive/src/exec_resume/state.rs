@@ -332,6 +332,15 @@ pub(super) fn push_chain(chain: &mut Vec<f64>, state: &[f64], ring: impl Iterato
     chain.extend(ring);
 }
 
+pub(super) fn map_kernel(mut words: Vec<f64>, map: impl FnOnce(&[f64]) -> Option<Vec<f64>>) -> Option<Vec<f64>> {
+    let node = Node::read(&words)?;
+    let end = 6 + node.kernel.len();
+    let kernel = map(node.kernel)?;
+    words[0] = kernel.len() as f64;
+    words.splice(6..end, kernel);
+    Some(words)
+}
+
 pub(super) fn chain_node<'a>(chain: &'a [f64], at: &mut usize, span: usize) -> Option<(&'a [f64], &'a [f64])> {
     let len = *chain.get(*at)? as usize;
     // the lengths are the chain's own words: checked, never trusted
