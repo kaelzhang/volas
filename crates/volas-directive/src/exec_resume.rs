@@ -24,6 +24,7 @@ pub(crate) use chain::plan;
 mod history;
 mod initial_state;
 mod mavp;
+pub(crate) mod prefix;
 mod resume;
 mod scalar;
 mod states;
@@ -34,7 +35,7 @@ mod window;
 #[cfg(test)]
 mod sweep_tests;
 
-pub use history::{capture, checkpoint, checkpoints, replay};
+pub use history::{capture, checkpoint, checkpoints, replay, replay_live};
 pub use initial_state::initial_state;
 pub use resume::execute_resume;
 pub use scalar::execute_resume_step;

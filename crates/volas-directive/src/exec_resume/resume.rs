@@ -35,15 +35,46 @@ pub fn execute_resume(
     end: usize,
     since: usize,
 ) -> Option<(Column, Vec<f64>)> {
-    if !super::holds_operands(df, node, from_row, since) {
+    resume_for(df, node, prev_state, from_row..end, since, super::prefix::Use::Preserve)
+}
+
+pub(super) fn resume_for(
+    df: &DataFrame, node: &Ast, prev_state: &[f64], rows: std::ops::Range<usize>, since: usize,
+    prefix: super::prefix::Use,
+) -> Option<(Column, Vec<f64>)> {
+    let resumed = resume_carried(df, node, prev_state, rows.clone(), since, prefix);
+    if resumed.is_some() || df.origin() != since || !super::prefix::requires_prefix_checkpoint(node) {
+        return resumed;
+    }
+    restart_deferred(df, node, prev_state, rows)
+}
+
+pub(super) fn resume_carried(
+    df: &DataFrame, node: &Ast, prev_state: &[f64], rows: std::ops::Range<usize>, since: usize,
+    prefix: super::prefix::Use,
+) -> Option<(Column, Vec<f64>)> {
+    if !super::holds_operands(df, node, rows.start, since) {
         return None;
     }
     if super::chain::chained(node) {
-        return super::chain::resume(df, node, prev_state, from_row, end, since);
+        super::chain::resume(df, node, prev_state, rows, since, prefix)
+    } else {
+        let mut out = Vec::new();
+        resume_into(df, node, prev_state, rows, prefix, &mut out)
+            .map(|state| (Column::f64(out), state))
     }
-    let mut out = Vec::new();
-    let st = resume_into(df, node, prev_state, from_row, end, since, &mut out)?;
-    Some((Column::f64(out), st))
+}
+
+#[cold]
+#[inline(never)]
+fn restart_deferred(df: &DataFrame, node: &Ast, state: &[f64], rows: std::ops::Range<usize>) -> Option<(Column, Vec<f64>)> {
+    let end = rows.end.min(df.height());
+    if rows.start > end { return None; }
+    if let Some(result) = super::prefix::admit(df, node, state, rows.start..end) {
+        return Some(result);
+    }
+    let (values, state, _, _) = super::states::execute_marked(&df.slice_data(0, end), node, &[]).ok()?;
+    Some((values.slice(rows.start, end), state?))
 }
 
 /// Appends rows `[from_row, end)` to `out` and returns the carried state.
@@ -52,11 +83,11 @@ pub(crate) fn resume_into(
     df: &DataFrame,
     node: &Ast,
     prev_state: &[f64],
-    from_row: usize,
-    end: usize,
-    _since: usize,
+    rows: std::ops::Range<usize>,
+    prefix: super::prefix::Use,
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
+    let (from_row, end) = (rows.start, rows.end);
     if super::chain::chained(node) {
         return None;
     }
@@ -73,7 +104,7 @@ pub(crate) fn resume_into(
     let start = window_start(node, cmd, from_row);
     super::state::resume(df, &bc, start, prev_state, from_row, end, out, |ops, kernel, from, out| {
         if !recursive(cmd) && resume == Resume::Step { step_rows(ops, &bc, kernel, from, out) }
-        else { resume_rows(ops, &bc, kernel, from, out) }
+        else { resume_rows(ops, &bc, kernel, from, out, prefix) }
     })
 }
 
@@ -100,12 +131,21 @@ fn resume_rows(
     prev_state: &[f64],
     from_row: usize,
     out: &mut Vec<f64>,
+    prefix: super::prefix::Use,
 ) -> Option<Vec<f64>> {
     let (name, sub, args) = (cmd.name, cmd.sub, cmd.args);
     let close = || ops.f64(0, "close");
     match (name, sub) {
-        ("mavp", _) => super::mavp::Mavp::new(args).resume(
-            &close().ok()?, &ops.f64_required(1).ok()?, ops.origin(), prev_state, from_row, out),
+        ("mavp", _) => {
+            let mavp = super::mavp::Mavp::new(args);
+            let (real, periods) = (close().ok()?, ops.f64_required(1).ok()?);
+            let selected;
+            let state = if prefix == super::prefix::Use::Values && mavp.recursive() {
+                selected = mavp.for_values(prev_state, periods.get(from_row..)?)?;
+                &selected
+            } else { prev_state };
+            mavp.resume(&real, &periods, ops.origin(), state, from_row, out)
+        }
         ("crsi", _) => ind::crsi_resume(&close().ok()?, arg_usize(args, 0), arg_usize(args, 1), arg_usize(args, 2), from_row, prev_state, out),
         ("stoch_momentum", sub) => ind::stoch_momentum_resume(
             &ops.f64(0, "high").ok()?, &ops.f64(1, "low").ok()?, &ops.f64(2, "close").ok()?,
@@ -679,9 +719,10 @@ mod tests {
             let state = super::super::initial_state(&df, &node, 20).unwrap();
             let mut out = vec![-0.0, f64::from_bits(0x7ff8_0000_0000_1234)];
             let prefix: Vec<u64> = out.iter().map(|v| v.to_bits()).collect();
-            let next = resume_into(&df, &node, &state, 20, 49, 0, &mut out).unwrap();
-            let last = resume_into(&df, &node, &next, 49, 50, 0, &mut out).unwrap();
-            let end = resume_into(&df, &node, &last, 50, 50, 0, &mut out).unwrap();
+            use super::super::prefix::Use::Preserve;
+            let next = resume_into(&df, &node, &state, 20..49, Preserve, &mut out).unwrap();
+            let last = resume_into(&df, &node, &next, 49..50, Preserve, &mut out).unwrap();
+            let end = resume_into(&df, &node, &last, 50..50, Preserve, &mut out).unwrap();
             assert_eq!(out[..2].iter().map(|v| v.to_bits()).collect::<Vec<_>>(), prefix);
             let full = crate::exec::execute(&df, &node).unwrap().to_f64_vec();
             assert_eq!(out.len(), 32);
@@ -699,10 +740,11 @@ mod tests {
         open[20..30].fill(f64::NAN);
         let df = frame(open).slice_data(18, 40);
         let mut out = vec![-0.0];
-        assert!(resume_into(&df, &node, &state, 12, df.height(), 0, &mut out).is_none());
+        use super::super::prefix::Use::Preserve;
+        assert!(resume_into(&df, &node, &state, 12..df.height(), Preserve, &mut out).is_none());
         assert_eq!(out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), vec![(-0.0f64).to_bits()]);
         let chained = crate::parse("rsi:3@open > 50").unwrap();
-        assert!(resume_into(&df, &chained, &state, 12, df.height(), 0, &mut out).is_none());
+        assert!(resume_into(&df, &chained, &state, 12..df.height(), Preserve, &mut out).is_none());
         assert_eq!(out.len(), 1);
     }
 }

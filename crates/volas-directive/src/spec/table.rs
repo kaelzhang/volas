@@ -99,6 +99,13 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         ("mavp", None) => line(const { &[prange_req(), prange_req(), matype()] }, &["close", ""])
             .averages(&[(1, 2)])
             .rows()
+            .resume_inputs(|a| {
+                if ind::is_recursive_generic_ma(n(a, 1).0, n(a, 2).0) {
+                    Rows(0) // the recursive stages share a complete-input tail of their own
+                } else {
+                    gml(a, 1, 2) + 1
+                }
+            })
             .lookback(|a| gml(a, 1, 2)),
         // sar: acceleration factor, maximum factor — both non-negative (a negative
         // factor walks the stop away from price, producing garbage).

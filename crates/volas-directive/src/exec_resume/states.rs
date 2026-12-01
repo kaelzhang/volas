@@ -34,12 +34,21 @@ pub(super) fn marks(df: &DataFrame) -> Vec<usize> {
 /// The full computation of `node` over `df` and its carried states: the state as of the
 /// last row and the one before (`None` for a directive with no resume).
 pub fn execute_with_states(df: &DataFrame, node: &Ast) -> Result<WithStates> {
-    let (column, state, before, _) = execute_anchored(df, node)?;
+    let (column, state, before, _) = if super::prefix::requires_prefix_checkpoint(node) {
+        execute_marked(df, node, &[])?
+    } else {
+        execute_anchored(df, node)?
+    };
     Ok((column, state, before))
 }
 
-/// Compute values and capture anchor checkpoints in the producing pass.
+/// Compute values and capture anchor checkpoints that can replace earlier history.
 pub fn execute_with_states_and_anchors(df: &DataFrame, node: &Ast) -> Result<WithCheckpoints> {
+    if super::prefix::requires_prefix_checkpoint(node) {
+        let (column, state, before, _) = execute_marked(df, node, &[])?;
+        let anchors = super::prefix::anchors(df, node, &marks(df));
+        return Ok((column, state, before, anchors));
+    }
     let (column, state, before, points) = execute_anchored(df, node)?;
     Ok((column, state, before, super::history::checkpoints(df, node, points)))
 }
@@ -47,7 +56,8 @@ pub fn execute_with_states_and_anchors(df: &DataFrame, node: &Ast) -> Result<Wit
 /// Cache execution requests anchors only for carried recursions. Every node in a
 /// chain shares that root request and the same continuation encoder.
 pub fn execute_for_cache(df: &DataFrame, node: &Ast) -> Result<WithCheckpoints> {
-    let requested = if matches!(crate::lookback::reach(node).history, volas_core::History::Carried { .. }) { marks(df) } else { Vec::new() };
+    let requested = if matches!(crate::lookback::reach(node).history, volas_core::History::Carried { .. })
+        && !super::prefix::requires_prefix_checkpoint(node) { marks(df) } else { Vec::new() };
     let (column, state, before, points) = execute_marked(df, node, &requested)?;
     Ok((column, state, before, super::history::checkpoints(df, node, points)))
 }
@@ -78,7 +88,7 @@ pub fn capture(df: &DataFrame, node: &Ast) -> (Option<Vec<f64>>, Option<Vec<f64>
     let before = super::initial_state(df, node, h - 1);
     let after = before
         .as_deref()
-        .and_then(|b| super::execute_resume(df, node, b, h - 1, h, df.origin()).map(|(_, state)| state))
+        .and_then(|b| super::resume::resume_carried(df, node, b, h - 1..h, df.origin(), super::prefix::Use::Preserve).map(|(_, state)| state))
         .or_else(|| super::initial_state(df, node, h));
     match after {
         Some(after) => (Some(after), before),
@@ -95,7 +105,8 @@ fn one_pass(df: &DataFrame, node: &Ast, marks: &[usize]) -> Option<WithAnchors> 
     let crate::types::Continuation::Own(cmd) = node.continuation() else { return None; };
     let h = df.height();
     let head = crate::lookback::warm_span(lookback(node));
-    if h < head.saturating_add(2) { return None; }
+    let short = h < head.saturating_add(2);
+    if short && !super::prefix::requires_prefix_checkpoint(node) { return None; }
     let bc = super::bound(cmd);
     if bc.spec.history(bc.args) == crate::spec::History::Recursive {
         if let Some(pass) = super::batch::recursive_pass(df, &bc, marks) { return Some(pass); }
@@ -112,9 +123,10 @@ fn one_pass(df: &DataFrame, node: &Ast, marks: &[usize]) -> Option<WithAnchors> 
             return Some((Column::f64(pass.values), Some(after), Some(before), points));
         }
     }
+    if short { return None; }
     let head = marks.first().copied().filter(|&mark| mark < head).unwrap_or(head);
     let mut state = super::initial_state(df, node, head)?;
-    let since = df.origin();
+    use super::prefix::Use::Preserve;
     // the head's values in front of the resumed rows, the last row after them
     let head_values = crate::exec::execute(&df.slice_data(0, head), node).ok()?;
     let mut values = Vec::with_capacity(h);
@@ -123,12 +135,12 @@ fn one_pass(df: &DataFrame, node: &Ast, marks: &[usize]) -> Option<WithAnchors> 
     let mut points = super::state::FramedPoints::with_capacity(marks.len(), state.len());
     if marks.contains(&head) { points.push(head, &state); }
     for end in marks.iter().copied().filter(|&end| end > head && end < h - 1) {
-        state = super::resume::resume_into(df, node, &state, from, end, since, &mut values)?;
+        state = super::resume::resume_into(df, node, &state, from..end, Preserve, &mut values)?;
         points.push(end, &state);
         from = end;
     }
-    let before = super::resume::resume_into(df, node, &state, from, h - 1, since, &mut values)?;
+    let before = super::resume::resume_into(df, node, &state, from..h - 1, Preserve, &mut values)?;
     if marks.contains(&(h - 1)) { points.push(h - 1, &before); }
-    let after = super::resume::resume_into(df, node, &before, h - 1, h, since, &mut values)?;
+    let after = super::resume::resume_into(df, node, &before, h - 1..h, Preserve, &mut values)?;
     Some((Column::f64(values), Some(after), Some(before), points.finish()))
 }
