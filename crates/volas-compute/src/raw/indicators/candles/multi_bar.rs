@@ -1,7 +1,7 @@
 //! Four- and five-bar candlestick patterns.
 
 use super::{
-    candle_average_series, color, each_bar, each_bar_avg_n, lowershadow, realbody,
+    candle_average_at, candle_average_series, color, each_bar, each_bar_avg_n, lowershadow, realbody,
     realbody_gap_down, realbody_gap_up, uppershadow, BODY_LONG, BODY_SHORT, NEAR,
     SHADOW_VERY_SHORT,
 };
@@ -9,9 +9,8 @@ use super::{
 /// Three-Line Strike (TA-Lib CDL3LINESTRIKE): three same-colour candles in a row, each
 /// opening near the prior body, then a 4th opposite candle that engulfs the move.
 /// `color(3rd)·100`. Lookback 8 (4-bar window + Near).
-pub(super) fn cdl_3linestrike_raw(o: &[f64], h: &[f64], l: &[f64], c: &[f64], origin: usize) -> Vec<f64> {
+pub(super) fn cdl_3linestrike_raw(o: &[f64], h: &[f64], l: &[f64], c: &[f64], _origin: usize) -> Vec<f64> {
     let lb = NEAR.avg_period + 3;
-    let near = candle_average_series(NEAR, o, h, l, c, origin); // read at i-3 and i-2
     each_bar(lb, o, h, l, c, |i| {
         let c3_white = c[i - 3] >= o[i - 3];
         let c2_white = c[i - 2] >= o[i - 2];
@@ -30,27 +29,20 @@ pub(super) fn cdl_3linestrike_raw(o: &[f64], h: &[f64], l: &[f64], c: &[f64], or
                     && o[i] < c[i - 1]
                     && c[i] > o[i - 3]))
         {
-            let (a3, a2) = (near[i - 3], near[i - 2]);
+            let a3 = candle_average_at(NEAR, o, h, l, c, i - 3);
             let body3_lo = o[i - 3].min(c[i - 3]);
             let body3_hi = o[i - 3].max(c[i - 3]);
             let body2_lo = o[i - 2].min(c[i - 2]);
             let body2_hi = o[i - 2].max(c[i - 2]);
-            if o[i - 2] >= body3_lo - a3
-                && o[i - 2] <= body3_hi + a3
-                && o[i - 1] >= body2_lo - a2
-                && o[i - 1] <= body2_hi + a2
+            if o[i - 2] >= body3_lo - a3 && o[i - 2] <= body3_hi + a3
             {
-                if c1_white {
-                    100.0
-                } else {
-                    -100.0
+                let a2 = candle_average_at(NEAR, o, h, l, c, i - 2);
+                if o[i - 1] >= body2_lo - a2 && o[i - 1] <= body2_hi + a2 {
+                    return if c1_white { 100.0 } else { -100.0 };
                 }
-            } else {
-                0.0
             }
-        } else {
-            0.0
         }
+        0.0
     })
 }
 

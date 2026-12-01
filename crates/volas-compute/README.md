@@ -27,6 +27,8 @@ recovery from its midpoint loop. Pass `true` only when the bound proves that
 each pair of rolling extrema can be added without overflow.
 `raw::indicators::willr_with` accepts a proof that all prices are finite and
 each nonzero price magnitude is in the inclusive interval `[2^-400, 2^400]`.
+`raw::indicators::aroonosc_with` can omit the missing-window scan when the caller
+has already proved both inputs are finite. Pass `false` for unclassified inputs.
 
 The published `window` helpers return `Result<_, window::WindowError>`. They
 validate a positive rolling window (`usize::MAX` for expanding),

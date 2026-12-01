@@ -328,23 +328,22 @@ fn range_mean_for[const R: u8]::[R](p: usize, o: &[f64], h: &[f64], l: &[f64], c
     let pf = p as f64;
     let mut out = Vec::with_capacity(n);
     out.resize(p - 1, f64::NAN);
-    let mut sum = Csum::default();
-    let mut clean = true;
-    // Call the forced-inline range owner directly: the iterator closure can be
-    // outlined by LTO, which otherwise adds two calls per sliding-window row.
-    for i in 0..n {
-        sum.add(range_at_for::<R>(o, h, l, c, i));
-        if i >= p {
+    let mut sum = Csum::of((0..p).map(r));
+    let mut clean = sum.value().is_finite();
+    if clean {
+        out.push(sum.mean(pf));
+        // The first complete window has been written. Every subsequent row
+        // both admits and retires a term and emits one average.
+        for i in p..n {
+            sum.add(range_at_for::<R>(o, h, l, c, i));
             sum.sub(range_at_for::<R>(o, h, l, c, i - p));
-        }
-        if !sum.is_exact() && i + 1 >= p {
-            clean = sum.value().is_finite();
-            if !clean {
-                break;
+            if !sum.is_exact() {
+                clean = sum.value().is_finite();
+                if !clean {
+                    break;
+                }
+                sum = Csum::of((i + 1 - p..=i).map(r));
             }
-            sum = Csum::of((i + 1 - p..=i).map(r));
-        }
-        if i + 1 >= p {
             out.push(sum.mean(pf));
         }
     }
@@ -385,6 +384,22 @@ fn candle_average_series(s: Setting, o: &[f64], h: &[f64], l: &[f64], c: &[f64],
         mean[i] = setting_average(s, inv_div, &mean, i);
     }
     mean
+}
+
+volas_core::fma_dispatch! {
+/// Read a candle average only after a sparse pattern's other conditions match.
+/// The window's own exact sum has the same words as the sliding mean.
+fn candle_average_at(s: Setting, o: &[f64], h: &[f64], l: &[f64], c: &[f64], i: usize) -> f64 {
+    let terms = (i - s.avg_period..i).map(|row| range_at(s.range, o, h, l, c, row));
+    let count = s.avg_period as f64;
+    let mean = if terms.clone().all(f64::is_finite) {
+        let sum = Csum::of(terms.clone());
+        crate::range::mean(&sum, count, || terms.map(|x| (1.0, x)))
+    } else {
+        terms.sum::<f64>() / count
+    };
+    s.factor * mean * (1.0 / divisor(s))
+}
 }
 
 /// The averages of `settings` at every bar, as [`candle_average_series`] gives them, from
@@ -430,10 +445,16 @@ struct AverageView<'a, const K: usize> {
 }
 
 impl<const K: usize> AverageView<'_, K> {
+    /// Read one setting when a pattern reaches a price-dependent condition.
+    #[inline(always)]
+    fn get(&self, setting: usize, i: usize) -> f64 {
+        setting_average(self.settings[setting], self.inv_div[setting], self.means[setting], i)
+    }
+
     /// The averages at bar `i`, in the original multiplication order.
     #[inline(always)]
     fn at(&self, i: usize) -> [f64; K] {
-        std::array::from_fn(|k| setting_average(self.settings[k], self.inv_div[k], self.means[k], i))
+        std::array::from_fn(|k| self.get(k, i))
     }
 }
 
@@ -562,6 +583,21 @@ mod tests {
 
     fn bits(v: &[f64]) -> Vec<u64> {
         v.iter().map(|x| if x.is_nan() { u64::MAX } else { x.to_bits() }).collect()
+    }
+
+    #[test]
+    fn sparse_near_averages_match_the_sliding_series() {
+        let [o, h, l, c] = ohlc(60);
+        for mut high in [h, vec![f64::MAX; 60]] {
+            for i in [4, 21, 40] {
+                high[i] = [f64::NAN, f64::INFINITY, -f64::MAX][i % 3];
+            }
+            let series = candle_average_series(NEAR, &o, &high, &l, &c, 17);
+            let sparse = (NEAR.avg_period..c.len())
+                .map(|i| candle_average_at(NEAR, &o, &high, &l, &c, i))
+                .collect::<Vec<_>>();
+            assert_eq!(bits(&sparse), bits(&series[NEAR.avg_period..]));
+        }
     }
 
     /// Every setting's average is TA-Lib's: the mean range over the prior `avg_period`

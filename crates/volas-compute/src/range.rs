@@ -545,14 +545,13 @@ pub(crate) fn totals(n: usize, first: f64, bounded: bool, plain: impl Fn(usize) 
     if n == 0 {
         return (Vec::new(), Total::of(first));
     }
-    let mut out = vec![0.0; n];
+    let mut out = Vec::with_capacity(n);
     let mut acc = first;
-    out[0] = acc;
-    #[allow(clippy::needless_range_loop)] // `plain` reads the row by its index, as the base loops did
-    for i in 1..n {
+    out.push(acc);
+    out.extend((1..n).map(|i| {
         acc += plain(i);
-        out[i] = acc;
-    }
+        acc
+    }));
     if bounded || acc.is_finite() {
         return (out, Total::of(acc));
     }

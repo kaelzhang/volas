@@ -11,6 +11,7 @@ struct Counting;
 thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     static COUNTS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    static ZEROED_BYTES: Cell<usize> = const { Cell::new(0) };
 }
 fn record(bytes: usize) {
     if ACTIVE.try_with(Cell::get).unwrap_or(false) {
@@ -27,6 +28,9 @@ unsafe impl GlobalAlloc for Counting {
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         record(layout.size());
+        if ACTIVE.try_with(Cell::get).unwrap_or(false) {
+            let _ = ZEROED_BYTES.try_with(|n| n.set(n.get() + layout.size()));
+        }
         System.alloc_zeroed(layout)
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -41,6 +45,7 @@ unsafe impl GlobalAlloc for Counting {
 static ALLOCATOR: Counting = Counting;
 fn counted<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
     COUNTS.with(|c| c.set((0, 0)));
+    ZEROED_BYTES.with(|n| n.set(0));
     ACTIVE.with(|c| c.set(true));
     let out = f();
     ACTIVE.with(|c| c.set(false));
@@ -121,6 +126,48 @@ fn mike_strong_lines_need_only_one_window_of_extrema_scratch() {
         assert_eq!(out.len(), close.len());
         assert!(bytes <= budget, "{bytes} bytes allocated, limit {budget}");
     }
+}
+
+#[test]
+fn short_aroon_lines_need_only_the_output_allocation() {
+    let values = prices(100);
+    for kernel in [ind::aroon_up_with, ind::aroon_down_with] {
+        let (out, count, _) = counted(|| kernel(&values, &values, 14, true));
+        assert_eq!(out.len(), values.len());
+        assert_eq!(count, 1, "short Aroon lines need no block scratch");
+    }
+}
+
+#[test]
+fn midpoint_prices_need_only_one_window_of_extrema_scratch() {
+    let high = prices(20_000);
+    let low: Vec<_> = high.iter().map(|x| x - 1.0).collect();
+    let period = 14;
+    let budget = (2 * high.len() + 2 * period) * size_of::<f64>();
+    for low in [&high, &low] {
+        let (out, _, bytes) = counted(|| ind::midprice(&high, low, period));
+        assert_eq!(out.len(), high.len());
+        assert!(bytes <= budget, "{bytes} bytes allocated, limit {budget}");
+    }
+}
+
+#[test]
+fn three_line_strike_without_candidates_does_not_allocate_candle_averages() {
+    let close = prices(20_000);
+    let open: Vec<_> = close.iter().map(|x| x - 1.0).collect();
+    let (out, count, _) = counted(|| ind::cdl_3linestrike(&open, &close, &open, &close, 0));
+    assert!(out[8..].iter().all(|&signal| signal == 0.0));
+    assert_eq!(count, 1, "only the result allocates when no candle can strike");
+}
+
+#[test]
+fn obv_does_not_zero_the_output_before_writing_it() {
+    let close = prices(10_000);
+    let volume = vec![5.0; close.len()];
+    let (out, count, _) = counted(|| ind::obv(&close, &volume));
+    assert_eq!(out.len(), close.len());
+    assert_eq!(count, 1);
+    assert_eq!(ZEROED_BYTES.with(Cell::get), 0);
 }
 
 #[test]

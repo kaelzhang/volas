@@ -422,28 +422,28 @@ pub(super) fn cdl_stalledpattern_raw(o: &[f64], h: &[f64], l: &[f64], c: &[f64],
 /// tiny lower shadows, each opening ≈ the prior close — bearish `-100`. Lookback 12.
 pub(super) fn cdl_identical3crows_raw(o: &[f64], h: &[f64], l: &[f64], c: &[f64], origin: usize) -> Vec<f64> {
     let lb = SHADOW_VERY_SHORT.avg_period.max(EQUAL.avg_period) + 2;
-    each_bar_avg_n::<2, 3>([SHADOW_VERY_SHORT, EQUAL], lb, o, h, l, c, origin, |i, hist| {
-        // settings[0] = SHADOW_VERY_SHORT (per lag), settings[1] = EQUAL.
-        let short_lower = |bar: usize, lag: usize| lowershadow(o, l, c, bar) < hist[lag][0];
-        let eq2 = hist[2][1]; // EQUAL at i-2
-        let eq1 = hist[1][1]; // EQUAL at i-1
-        if color(o, c, i - 2) < 0.0
-            && short_lower(i - 2, 2)
-            && color(o, c, i - 1) < 0.0
-            && short_lower(i - 1, 1)
-            && color(o, c, i) < 0.0
-            && short_lower(i, 0)
-            && c[i - 2] > c[i - 1]
-            && c[i - 1] > c[i]
-            && o[i - 1] <= c[i - 2] + eq2
-            && o[i - 1] >= c[i - 2] - eq2
-            && o[i] <= c[i - 1] + eq1
-            && o[i] >= c[i - 1] - eq1
-        {
-            -100.0
-        } else {
-            0.0
+    let settings = [SHADOW_VERY_SHORT, EQUAL];
+    let averages = super::Averages::new(settings, o, h, l, c, origin);
+    let average = averages.views(settings);
+    each_bar(lb, o, h, l, c, |i| {
+        let older = i - 2;
+        let previous = i - 1;
+        let falling = c[older] > c[previous] && c[previous] > c[i];
+        let black = |bar| color(o, c, bar) < 0.0;
+        if !(falling && black(older) && black(previous) && black(i)) {
+            return 0.0;
         }
+        let near_previous_close = |bar: usize, next: usize| {
+            let equal = average.get(1, bar);
+            o[next] <= c[bar] + equal && o[next] >= c[bar] - equal
+        };
+        let short_lower = |bar: usize| lowershadow(o, l, c, bar) < average.get(0, bar);
+        if near_previous_close(older, previous) && near_previous_close(previous, i)
+            && short_lower(older) && short_lower(previous) && short_lower(i)
+        {
+            return -100.0;
+        }
+        0.0
     })
 }
 

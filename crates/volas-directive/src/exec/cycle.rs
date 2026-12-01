@@ -156,7 +156,7 @@ pub(super) fn dispatch(
         ("aroonosc", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
-            f64col(ind::aroonosc(&high, &low, arg_usize(args, 0)))
+            f64col(ind::aroonosc_with(&high, &low, arg_usize(args, 0), ops.all_finite()))
         }
 
         ("sum", _) => f64col(ind::sum(&close(0)?, arg_usize(args, 0), ops.origin())),

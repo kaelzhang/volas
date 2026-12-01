@@ -427,8 +427,11 @@ pub fn midprice(high: &[f64], low: &[f64], period: usize) -> Vec<f64> {
 
 /// Midpoint price with an optional trusted input bound that keeps any pair sum finite.
 pub fn midprice_with(high: &[f64], low: &[f64], period: usize, bounded: bool) -> Vec<f64> {
-    let mut out = kernels::rolling_max(high, period);
-    let ll = kernels::rolling_min(low, period);
+    let (mut out, ll) = if high.len() == low.len() {
+        kernels::rolling_max_min(high, low, period)
+    } else {
+        (kernels::rolling_max(high, period), kernels::rolling_min(low, period))
+    };
     if bounded {
         for (h, l) in out.iter_mut().zip(ll) {
             *h = crate::range::midpoint_with::<true>(*h, l);

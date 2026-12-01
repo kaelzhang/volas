@@ -125,43 +125,7 @@ pub fn maxindex(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
 
 /// `maxindex` with a trusted all-finite input fact.
 pub fn maxindex_with(data: &[f64], period: usize, origin: usize, complete: bool) -> Vec<f64> {
-    let n = data.len();
-    let mut out = vec![f64::NAN; n];
-    if period == 0 || period > n {
-        return out;
-    }
-    let mut hi_idx = 0usize;
-    let mut hi = f64::NEG_INFINITY;
-    let mut first = true;
-    let mut trailing = 0usize;
-    #[allow(clippy::explicit_counter_loop)] // numeric kernel: explicit counter kept for hot-path codegen stability
-    for today in (period - 1)..n {
-        let tmp = data[today];
-        if first || hi_idx < trailing {
-            // The tracked max left the window — rebuild over [trailing, today].
-            // Scanning the window as a slice keeps this O(period) hot path free of
-            // per-element bounds checks (TA-Lib's C rescan has none).
-            let win = &data[trailing..=today];
-            let mut h = win[0];
-            let mut hidx = trailing;
-            for (off, &val) in win.iter().enumerate().skip(1) {
-                if val >= h {
-                    h = val;
-                    hidx = trailing + off;
-                }
-            }
-            hi = h;
-            hi_idx = hidx;
-            first = false;
-        } else if tmp >= hi {
-            hi_idx = today;
-            hi = tmp;
-        }
-        out[today] = (hi_idx + origin) as f64;
-        trailing += 1;
-    }
-    if !complete { missing::blank_windows(&mut out, data, period); }
-    out
+    index_extrema::<true>(data, period, origin, complete)
 }
 
 /// Absolute index (as a float) of the lowest value in each trailing `period`-bar
@@ -174,40 +138,59 @@ pub fn minindex(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
 
 /// `minindex` with a trusted all-finite input fact.
 pub fn minindex_with(data: &[f64], period: usize, origin: usize, complete: bool) -> Vec<f64> {
+    index_extrema::<false>(data, period, origin, complete)
+}
+
+/// Write each arg-extremum once. An incoming value that beats the previous
+/// extreme also beats every retained value, even if that extreme has expired.
+fn index_extrema<const MAX: bool>(data: &[f64], period: usize, origin: usize, complete: bool) -> Vec<f64> {
     let n = data.len();
-    let mut out = vec![f64::NAN; n];
     if period == 0 || period > n {
-        return out;
+        return vec![f64::NAN; n];
     }
-    let mut lo_idx = 0usize;
-    let mut lo = f64::INFINITY;
-    let mut first = true;
-    let mut trailing = 0usize;
-    #[allow(clippy::explicit_counter_loop)] // numeric kernel: explicit counter kept for hot-path codegen stability
-    for today in (period - 1)..n {
-        let tmp = data[today];
-        if first || lo_idx < trailing {
-            // Rebuild over [trailing, today] as a slice — the O(period) hot path then
-            // carries no per-element bounds checks (mirror of `maxindex`).
-            let win = &data[trailing..=today];
-            let mut l = win[0];
-            let mut lidx = trailing;
-            for (off, &val) in win.iter().enumerate().skip(1) {
-                if val <= l {
-                    l = val;
-                    lidx = trailing + off;
-                }
+    let takes = |candidate, extreme| if MAX { candidate >= extreme } else { candidate <= extreme };
+    let scan = |window: &[f64]| {
+        // Track interleaved bars independently to shorten the comparison chain
+        // when a window expires. The later bar still wins a tie between the
+        // two groups, just as it does within each group.
+        let mut even = (0, window[0]);
+        let mut odd = even;
+        let (pairs, last) = window[1..].as_chunks::<2>();
+        for (i, &[a, b]) in pairs.iter().enumerate() {
+            if takes(a, odd.1) {
+                odd = (2 * i + 1, a);
             }
-            lo = l;
-            lo_idx = lidx;
-            first = false;
-        } else if tmp <= lo {
-            lo_idx = today;
-            lo = tmp;
+            if takes(b, even.1) {
+                even = (2 * i + 2, b);
+            }
         }
-        out[today] = (lo_idx + origin) as f64;
-        trailing += 1;
-    }
+        if let &[value] = last {
+            if takes(value, odd.1) {
+                odd = (window.len() - 1, value);
+            }
+        }
+        let (newer, older) = if even.0 > odd.0 { (even, odd) } else { (odd, even) };
+        if takes(newer.1, older.1) { newer } else { older }
+    };
+    let mut out = crate::buf::build_f64(n, |out| {
+        let (warmup, positions) = out.split_at_mut(period - 1);
+        for slot in warmup {
+            slot.write(f64::NAN);
+        }
+        let (mut at, mut extreme) = scan(&data[..period]);
+        positions[0].write((origin + at) as f64);
+        for (offset, (slot, &value)) in positions[1..].iter_mut().zip(&data[period..]).enumerate() {
+            let trailing = offset + 1;
+            let today = offset + period;
+            if takes(value, extreme) {
+                (at, extreme) = (today, value);
+            } else if at < trailing {
+                let (found, value) = scan(&data[trailing..=today]);
+                (at, extreme) = (trailing + found, value);
+            }
+            slot.write((origin + at) as f64);
+        }
+    });
     if !complete { missing::blank_windows(&mut out, data, period); }
     out
 }
