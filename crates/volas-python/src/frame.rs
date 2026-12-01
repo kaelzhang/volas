@@ -203,7 +203,8 @@ impl<'a> Meta<'a> {
 pub struct PyDataFrame {
     pub(crate) inner: DataFrame,
     /// Cumulation state when this is a tf-aware frame; `None` for a plain frame.
-    pub(crate) tf: Option<TfState>,
+    /// Only cumulating frames allocate storage for their open period and checkpoints.
+    pub(crate) tf: Option<Box<TfState>>,
     /// Bounded rolling-window state when this is a windowed frame; `None` otherwise.
     pub(crate) window: Option<WindowState>,
 }

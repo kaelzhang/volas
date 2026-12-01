@@ -413,7 +413,7 @@ impl PyDataFrame {
     fn fold_bars(&mut self, admitted: &volas_core::AdmittedBars<'_, '_>) -> PyResult<()> {
         let bars = admitted.rows();
         let PyDataFrame { inner, tf, window: _ } = self;
-        let tfs = tf.as_mut().expect("fold_append on a plain frame");
+        let tfs = tf.as_deref_mut().expect("fold_append on a plain frame");
         let frame = tfs.time_frame;
         // Borrow the bars' timestamps (they outlive this fn) — no per-bar Vec clone.
         let fine_ts: &[i64] = match bars.index().kind() {

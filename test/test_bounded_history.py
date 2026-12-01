@@ -7,6 +7,12 @@ from test.exact import assert_exact
 from test.test_infinity_missing import DIRECTIVES
 
 
+def test_dataframe_fits_in_pythons_small_object_allocator():
+    # A plain frame's object size must not grow with optional live-fold state.
+    # CPython's small-object allocator accepts requests up to 512 bytes.
+    assert DataFrame.__basicsize__ <= 512
+
+
 def data(n, missing):
     x = np.arange(n, dtype=float)
     close = 100 + np.sin(x * .07) + x * .001

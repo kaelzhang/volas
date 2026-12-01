@@ -328,7 +328,7 @@ impl PyDataFrame {
     /// constructor's `index` / `dtype` / `time_frame` / window arguments.
     fn assemble(
         df: DataFrame,
-        tf: Option<TfState>,
+        tf: Option<Box<TfState>>,
         index: Option<&Bound<'_, PyAny>>,
         dtype: Option<&str>,
         time_frame: Option<&Bound<'_, PyAny>>,
@@ -371,7 +371,10 @@ impl PyDataFrame {
         // new rows, the last one the forming bar, checked as the `time_frame` argument
         // checks its seed.
         let tf = match tf {
-            Some(t) if index.is_some() || dtype.is_some() => Some(t.reseeded(&df)?),
+            Some(mut t) if index.is_some() || dtype.is_some() => {
+                *t = t.reseeded(&df)?;
+                Some(t)
+            }
             tf => tf,
         };
         // A `time_frame` makes this a cumulating frame: the given rows are bars at that
@@ -382,7 +385,7 @@ impl PyDataFrame {
             let frame = resolve_time_frame(tf_obj)?;
             let spec = build_agg_spec_for(cumulators, Some(df.names()))?;
             let tf = TfState::seeded(frame, spec, &df)?;
-            return PyDataFrame { inner: df, tf: Some(tf), window: None }.bounded(bounds);
+            return PyDataFrame { inner: df, tf: Some(Box::new(tf)), window: None }.bounded(bounds);
         }
         if cumulators.is_some() {
             return Err(PyValueError::new_err("cumulators requires time_frame"));

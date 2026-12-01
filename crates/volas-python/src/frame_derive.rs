@@ -91,7 +91,7 @@ impl PyDataFrame {
         let ends_forming = range.is_some_and(|(a, b)| b > a && b == view.rows());
         let tf = match &self.tf {
             Some(t) if ends_forming => Some(t.clone()),
-            Some(t) => t.relabelled(&inner)?,
+            Some(t) => t.relabelled(&inner)?.map(Box::new),
             None => None,
         };
         Ok(PyDataFrame { inner, tf, window: None })
@@ -115,7 +115,7 @@ impl PyDataFrame {
     pub(crate) fn derive_projection(&self, inner: DataFrame) -> PyResult<PyDataFrame> {
         Self::validate_schema(&inner)?;
         let tf = match &self.tf {
-            Some(t) => Some(t.projected(&inner)?),
+            Some(t) => Some(Box::new(t.projected(&inner)?)),
             None => None,
         };
         Ok(PyDataFrame { inner, tf, window: None })
@@ -127,7 +127,7 @@ impl PyDataFrame {
     pub(crate) fn derive_relabelled(&self, inner: DataFrame) -> PyResult<PyDataFrame> {
         Self::validate_schema(&inner)?;
         let tf = match &self.tf {
-            Some(t) => t.relabelled(&inner)?,
+            Some(t) => t.relabelled(&inner)?.map(Box::new),
             None => None,
         };
         Ok(PyDataFrame { inner, tf, window: None })
@@ -137,7 +137,7 @@ impl PyDataFrame {
     /// the open period under the new names.
     pub(crate) fn derive_renamed(&self, inner: DataFrame, mapping: &HashMap<String, String>) -> PyResult<PyDataFrame> {
         let tf = match &self.tf {
-            Some(t) => Some(t.renamed(mapping)?),
+            Some(t) => Some(Box::new(t.renamed(mapping)?)),
             None => None,
         };
         Ok(PyDataFrame { inner, tf, window: None })
@@ -152,7 +152,7 @@ impl PyDataFrame {
         rezone: impl Fn(&DataFrame) -> volas_core::Result<DataFrame>,
     ) -> PyResult<PyDataFrame> {
         let tf = match &self.tf {
-            Some(t) => t.rezoned(&inner, rezone)?,
+            Some(t) => t.rezoned(&inner, rezone)?.map(Box::new),
             None => None,
         };
         Ok(PyDataFrame { inner, tf, window: None })

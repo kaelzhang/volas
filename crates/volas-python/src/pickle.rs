@@ -396,7 +396,7 @@ impl PyDataFrame {
                     bars => Some(frame_from_state(bars.downcast::<PyDict>()?)?),
                 };
                 let frame = volas_time::TimeFrame::from_label(&entry(held, "label")?.extract::<String>()?).map_err(pyerr)?;
-                Some(TfState::restored(frame, cumulators, open, entry(held, "refold_next")?.extract()?)?)
+                Some(Box::new(TfState::restored(frame, cumulators, open, entry(held, "refold_next")?.extract()?)?))
             }
         };
         let window = match entry(state, "window")? {

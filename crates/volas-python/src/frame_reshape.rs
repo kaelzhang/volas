@@ -262,7 +262,7 @@ impl PyDataFrame {
         // that carries the open period's fine bars so further appends fold in.
         Ok(PyDataFrame {
             inner: frame,
-            tf: Some(TfState::from_cumulated(target, spec, open, aggregate)),
+            tf: Some(Box::new(TfState::from_cumulated(target, spec, open, aggregate))),
             window: None,
         })
     }
