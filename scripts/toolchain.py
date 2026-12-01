@@ -16,3 +16,6 @@ if len(BUILD_REQUIRES) != 1 or not re.fullmatch(
 ):
     raise ValueError("build-system.requires must pin exactly one maturin version")
 MATURIN = BUILD_REQUIRES[0].split("==")[1]
+# The first pip with PEP 735 dependency groups (`pip install --group`), which
+# `maturin develop` uses to install the `dev` group.
+PIP = "25.1"

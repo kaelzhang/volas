@@ -58,7 +58,10 @@ benchmark-only dependencies are installed.
 The development dependencies are PEP 735 dependency groups in `pyproject.toml`
 (pip 25.1 or later installs them with `--group`); they are not published as extras.
 `maturin develop` installs the `dev` group with the interpreter's pip, so the
-coverage build of `make test` needs that pip version too.
+coverage build of `make test` needs that pip version too. `make install` provisions
+it; `make build-ext`, `make test` and `make audit-harness-checked` check it up front
+(`scripts/check_toolchain.py --pip`) and stop before building with the command that
+upgrades it. The minimum is pinned once in `scripts/toolchain.py`.
 
 - **`dev`** (`pip install -e . --group dev`) — everything the test suite needs;
   this is all CI installs. It includes pandas because the parity tests
@@ -371,6 +374,10 @@ not a performance adoption verdict.
 
 `make test` first runs the functional suite against an installed owner-built wheel,
 then measures coverage with separate instrumentation and restores that exact wheel.
+That wheel must be built from the current sources: before any suite runs,
+`make test` and `make test-quick` compare its recorded source identity with the
+working tree and stop with `build provenance mismatch` when they differ. They never
+rebuild implicitly; run `make build` with the intended `BUILD_OPT` first.
 Build stages retain intermediate records in `build.json`. Only final normal/use
 sites receive a consumable `volas-build.json`, after provenance, smoke and
 uninstrumented checks all succeed; generate sites have no consumable identity.

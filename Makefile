@@ -20,9 +20,10 @@ MATURIN_DEVELOP_ENV = VIRTUAL_ENV="$(PY_PREFIX)" CONDA_PREFIX="$(PY_PREFIX)"
 RUST_TOOLCHAIN = $(shell $(PYTHON) scripts/check_toolchain.py --value rust)
 LLVM_COMPONENTS = $(shell $(PYTHON) scripts/check_toolchain.py --value components)
 MATURIN_VERSION = $(shell $(PYTHON) scripts/check_toolchain.py --value maturin)
+PIP_MINIMUM = $(shell $(PYTHON) scripts/check_toolchain.py --value pip)
 
 install: install-rust
-	@$(BUILD_ENV) $(PIP) install "maturin==$(MATURIN_VERSION)" "pip>=25.1"
+	@$(BUILD_ENV) $(PIP) install "maturin==$(MATURIN_VERSION)" "pip>=$(PIP_MINIMUM)"
 	@$(BUILD_ENV) cargo install cargo-llvm-cov --locked
 	@$(BUILD_ENV) $(PIP) install --no-build-isolation -e . --group dev
 	@$(PYTHON) scripts/check_toolchain.py
@@ -49,6 +50,7 @@ build-pkg:
 
 # Build the Rust extension only (development mode)
 build-ext:
+	@$(PYTHON) "$(dir $(BUILD_DRIVER))check_toolchain.py" --pip
 	@$(MATURIN_DEVELOP_ENV) $(BUILD_ENV) $(MATURIN) develop
 
 # Clean build artifacts
@@ -72,6 +74,7 @@ test: coverage
 # Benchmarks are skipped here (see `make benchmark`); `--ignore` does not exclude an
 # explicitly-globbed file, so use `--benchmark-skip`.
 test-quick:
+	@$(PYTHON) scripts/build_install.py check
 	$(PYTEST) -s -v test/test_$(test_files).py --benchmark-skip
 
 # Print the built-in indicator count (main commands + sub-command lines + candle
@@ -151,7 +154,7 @@ endif
 endif
 benchmark: build
 	@echo "\033[1m>> Installing dev + benchmark comparison libraries... <<\033[0m"
-	@$(BUILD_ENV) $(PIP) install -q "pip>=25.1"
+	@$(BUILD_ENV) $(PIP) install -q "pip>=$(PIP_MINIMUM)"
 	@$(BUILD_ENV) $(PIP) install -q --group dev --group benchmark
 ifdef SECTION
 	@echo "\033[1m>> Benchmarking the '$(SECTION)' section only (console, not archived) <<\033[0m"

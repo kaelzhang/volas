@@ -30,6 +30,8 @@ case "$MODE" in
         "$PYTHON" -c 'from scripts.build_config import build_environment; build_environment()'
         ;;
     checked)
+        # maturin develop installs the dev dependency group: check its pip first.
+        "$PYTHON" scripts/check_toolchain.py --pip
         OWNED_ARGS=(--rust-checks checked)
         export CARGO_TARGET_DIR="${HARNESS_CHECKED_TARGET:-target/harness-checked}"
         restore() {
