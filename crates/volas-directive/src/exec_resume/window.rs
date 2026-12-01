@@ -260,7 +260,6 @@ pub(crate) fn step(
             let step = if ops.all_finite() { ind::stoch_step_complete } else { ind::stoch_step };
             step(&h, &l, &c, p(0), &stages[..k], row, prev, next)
         }
-        ("mavp", _) => Mavp::new(args).step(&close()?, &ops.f64_required(1).ok()?, prev, row, next),
         ("apo" | "ppo" | "bias" | "dma" | "macdext", _) => composite_step(ops, name, sub, args, prev, row, next),
         _ => None, // LCOV_EXCL_LINE every line whose spec declares a step has an arm
     }

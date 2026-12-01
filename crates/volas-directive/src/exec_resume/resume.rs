@@ -104,6 +104,8 @@ fn resume_rows(
     let (name, sub, args) = (cmd.name, cmd.sub, cmd.args);
     let close = || ops.f64(0, "close");
     match (name, sub) {
+        ("mavp", _) => super::mavp::Mavp::new(args).resume(
+            &close().ok()?, &ops.f64_required(1).ok()?, ops.origin(), prev_state, from_row, out),
         ("crsi", _) => ind::crsi_resume(&close().ok()?, arg_usize(args, 0), arg_usize(args, 1), arg_usize(args, 2), from_row, prev_state, out),
         ("stoch_momentum", sub) => ind::stoch_momentum_resume(
             &ops.f64(0, "high").ok()?, &ops.f64(1, "low").ok()?, &ops.f64(2, "close").ok()?,
