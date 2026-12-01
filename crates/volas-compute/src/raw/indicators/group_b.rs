@@ -322,14 +322,38 @@ fn wad_totals(high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> (Vec<f
     let n = close.len();
     let (high, low) = (&high[..n], &low[..n]);
     let step = |i: usize| wad_step(high[i], low[i], close[i], close[i - 1]);
-    crate::range::totals(n, 0.0, bounded, step, |acc, i| acc.add(step(i)))
+    crate::range::totals(n, 0.0, bounded, step, |acc, i| {
+        wad_add(acc, high[i], low[i], close[i], close[i - 1]);
+    })
 }
 
 /// One WAD increment vs the prior close.
+#[inline(always)]
 fn wad_step(h: f64, l: f64, c: f64, prev_c: f64) -> f64 {
     let rising = c > prev_c;
-    let reference = std::hint::select_unpredictable(rising, prev_c.min(l), prev_c.max(h));
+    let reference = wad_reference(h, l, prev_c, rising);
     std::hint::select_unpredictable(rising | (c < prev_c), c - reference, 0.0)
+}
+
+#[inline(always)]
+fn wad_reference(h: f64, l: f64, prev_c: f64, rising: bool) -> f64 {
+    std::hint::select_unpredictable(rising, prev_c.min(l), prev_c.max(h))
+}
+
+#[inline(always)]
+fn wad_add(acc: &mut Total, h: f64, l: f64, c: f64, prev_c: f64) {
+    let increment = wad_step(h, l, c, prev_c);
+    if increment.is_finite() {
+        acc.add(increment);
+    } else {
+        wad_add_wide(acc, c, wad_reference(h, l, prev_c, c > prev_c));
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn wad_add_wide(acc: &mut Total, price: f64, reference: f64) {
+    acc.advance(|[total], scale| [total + (price * scale - reference * scale)]);
 }
 
 /// `[wad, prev_close]` after a full [`wad`] — `None` for an empty series.
@@ -356,7 +380,7 @@ pub fn wad_resume(
     let mut prev = state[2];
     out.reserve(close.len().saturating_sub(from));
     for i in from..close.len() {
-        acc.add(wad_step(high[i], low[i], close[i], prev));
+        wad_add(&mut acc, high[i], low[i], close[i], prev);
         out.push(acc.value());
         prev = close[i];
     }
@@ -725,9 +749,8 @@ pub fn supertrend_resume(
 
 /// Scalar single-row twin of [`wad_resume`]: the cumulative Williams A/D at `row`
 /// continued from `state = [wad_{row-1}, close_{row-1}]`, the state as of `row` written
-/// into `next` — no allocation. Mirrors `wad_resume`'s single step `acc += wad_step(high[i],
-/// low[i], close[i], prev)` bit-for-bit (the same shared `wad_step`). `None` at `row == 0`,
-/// a `state` / `next` that is not two values, or `row` out of range.
+/// into `next` without allocation. Batch and scalar continuation use the same
+/// increment and total update. `None` at row zero, a mismatched state or an out-of-range row.
 pub fn wad_resume_one(
     high: &[f64],
     low: &[f64],
@@ -739,7 +762,8 @@ pub fn wad_resume_one(
     if row == 0 || state.len() != Total::WORDS + 1 || next.len() != state.len() || row >= close.len() {
         return None;
     }
-    let acc = Total::from_state(state).plus(wad_step(high[row], low[row], close[row], state[2]));
+    let mut acc = Total::from_state(state);
+    wad_add(&mut acc, high[row], low[row], close[row], state[2]);
     acc.write_state(&[close[row]], next);
     Some(acc.value())
 }

@@ -36,6 +36,9 @@
 
 use crate::accum::{Accumulator, Exact};
 
+mod wide;
+pub(crate) use wide::{Wide, repair_wide_means, wide_mean};
+
 /// `rows` divided by the binade of their largest magnitude (which lands in `[1, 2)`),
 /// and that power of two.
 pub(crate) fn scaled(rows: impl Iterator<Item = f64>) -> (Vec<f64>, f64) {
