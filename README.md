@@ -247,6 +247,8 @@ Direct NumPy imports copy. See the
 
 
 Python selection preserves boolean Series labels and NumPy masked-array validity.
+Whole-column assignment broadcasts a zero-dimensional NumPy masked array with
+its dtype and mask intact. Masked cells become missing values.
 Equality compares labels and rejects naive / aware datetime pairs. Constructor
 `columns=` shares directive projection with `df[[...]]`; explicit NumPy `na_value`
 fills use the requested dtype, with each source column retaining its time unit

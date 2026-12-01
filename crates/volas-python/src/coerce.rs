@@ -334,18 +334,31 @@ pub(crate) fn datetime_unit_of(s: &str) -> Option<&'static str> {
     }
 }
 
-/// A NumPy masked array (`numpy.ma.MaskedArray`): its mask marks missing cells,
-/// so they become volas NA in the column built from the underlying data — the mask
-/// is never dropped (the masked slots' data values are unspecified). `None` for
-/// anything that is not a masked array.
-pub(crate) fn masked_array_column(v: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
+/// The NumPy mask API for a genuine MaskedArray, including `np.ma.masked`.
+pub(crate) fn numpy_ma<'py>(v: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyModule>>> {
     if !v.hasattr("mask")? {
         return Ok(None);
     }
     let ma = v.py().import("numpy.ma")?;
-    if !v.is_instance(&ma.getattr("MaskedArray")?)? {
-        return Ok(None);
+    Ok(v.is_instance(&ma.getattr("MaskedArray")?)?.then_some(ma))
+}
+
+/// Read a scalar's mask before Python can coerce its hidden value to a number.
+pub(crate) fn is_masked_numpy_scalar(v: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let Ok(array) = v.cast::<PyUntypedArray>() else { return Ok(false) };
+    if array.ndim() != 0 || v.is_exact_instance_of::<PyUntypedArray>() {
+        return Ok(false);
     }
+    match numpy_ma(v)? {
+        Some(ma) => ma.call_method1("getmask", (v,))?.is_truthy(),
+        None => Ok(false),
+    }
+}
+
+/// A NumPy masked array (`numpy.ma.MaskedArray`): its mask marks missing cells,
+/// so they become volas NA in the column built from the underlying data.
+pub(crate) fn masked_array_column(v: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
+    let Some(ma) = numpy_ma(v)? else { return Ok(None) };
     // the data as a plain ndarray (what `.data` is, without a subclass's say in it)
     let data = ndarray_method(v, "view", &[v.py().get_type::<PyUntypedArray>().into_any()], None)?;
     let col = pyany_to_column(&data)?;
@@ -459,6 +472,11 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
             "bytes have no volas dtype; decode them to str, or pass a list of integers",
         ));
     }
+    if let Ok(list) = v.cast::<PyList>() {
+        if let Some(normalized) = normalize_masked_scalars(list)? {
+            return pyany_to_column(normalized.as_any());
+        }
+    }
     // A Python list infers its dtype like pandas/NumPy: all-bool -> bool, all-int
     // -> int64, else float64 (empty -> float64). Bool / int are tried before float
     // because a strict bool/int extraction won't match a float list.
@@ -528,6 +546,27 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     Err(PyTypeError::new_err(
         "column values must be a 1-D numeric array, a list of numbers, or a list of strings",
     ))
+}
+
+/// A list of scalar cells infers its dtype from the present values. Replace
+/// masked scalars with None before numeric inference can invoke `__index__`.
+fn normalize_masked_scalars<'py>(list: &Bound<'py, PyList>) -> PyResult<Option<Bound<'py, PyList>>> {
+    let mut items = list.iter();
+    for (i, item) in items.by_ref().enumerate() {
+        if is_masked_numpy_scalar(&item)? {
+            let normalized = list.get_slice(0, i);
+            normalized.append(list.py().None())?;
+            for item in items {
+                if is_masked_numpy_scalar(&item)? {
+                    normalized.append(list.py().None())?;
+                } else {
+                    normalized.append(item)?;
+                }
+            }
+            return Ok(Some(normalized));
+        }
+    }
+    Ok(None)
 }
 
 /// Copy a supported native numeric dtype through the checked NumPy layout.

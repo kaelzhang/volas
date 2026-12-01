@@ -65,12 +65,13 @@ fn scalar_cell(value: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
     }
     let np = py.import("numpy")?;
     if value.is_instance(&np.getattr("ndarray")?)? || value.is_instance(&np.getattr("generic")?)? {
-        // one element of the value's own dtype
-        return pyany_to_column(
-            &np.call_method1("asarray", (value,))?
-                .call_method1("reshape", (1,))?,
-        )
-        .map(Some);
+        // Reshape a MaskedArray before coercion so the column owner sees its mask.
+        let one = if let Some(ma) = crate::coerce::numpy_ma(value)? {
+            ma.getattr("MaskedArray")?.call_method1("reshape", (value, 1))?
+        } else {
+            np.call_method1("asarray", (value,))?.call_method1("reshape", (1,))?
+        };
+        return pyany_to_column(&one).map(Some);
     }
     Ok(None)
 }

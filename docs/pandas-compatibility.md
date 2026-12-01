@@ -329,8 +329,13 @@ df.loc[df['close'] > df['open'], 'signal'] = 1.0   # masked column assignment
 
 A scalar assigned to a whole column broadcasts in its own type: a number, bool or
 string as that dtype, an instant (`Timestamp`, `datetime`, `date`, `np.datetime64`)
-as a datetime column, and `None` / `volas.NA` as a float64 column of `NaN`. A
-position is an integer, never a bool — `s[True]`, `s.iloc[False]` and
+as a datetime column, and `None` / `volas.NA` as a float64 column of `NaN`.
+A zero-dimensional NumPy `MaskedArray` broadcasts with its dtype and mask
+intact, so `df['x'] = np.ma.array(42, mask=True)` creates an all-missing int64
+column. A masked scalar used as a cell value, replacement, or fill is missing in
+the target dtype. In a list of cells it is treated like `None`.
+
+A position is an integer, never a bool — `s[True]`, `s.iloc[False]` and
 `df.iat[True, 0]` raise `TypeError` instead of reading row 1 or 0 — and a duration
 (`np.timedelta64`, `datetime.timedelta`) or a `bytes` object is not a column value:
 volas has no timedelta or binary dtype, so both raise `TypeError` rather than being
