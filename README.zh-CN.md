@@ -107,6 +107,8 @@ volas **不是**通用 pandas 替代品。一般的 DataFrame 分析请继续用
 pip install volas
 ```
 
+从 volas 3 升级请参阅 [volas 4 迁移指南](docs/migration-3-to-4.md)。
+
 要求 Python >= 3.11。Linux（x86_64 / aarch64）、macOS（x86_64 / arm64）和 Windows（x86_64）均提供预编译 wheel。如需从源码本地构建，请参见[面向开发者](#面向开发者)。
 
 30 秒内验证安装，然后查看 [`examples/`](examples/)——每个脚本都自包含、运行成功会打印一行 `OK:`：
@@ -166,6 +168,8 @@ df[['ma:2', 'ma:3', 'close > open']]
 df['close'].to_numpy()           # 1 维 ndarray
 df.to_numpy()                    # 2 维 ndarray（行 x 列）
 ```
+
+`np.asarray(df, dtype=...)` 遵循 `df.to_numpy()` 的 dtype 和缺失值规则。NumPy 导出会创建新数组，传入 `copy=False` 会抛出 `ValueError`。
 
 ## 用法
 

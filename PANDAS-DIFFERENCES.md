@@ -512,6 +512,9 @@ neither round-trips through `float64`), a **float** dtype is your sanctioned los
 opt-in (epoch-ns as float), and a `str` column rejects any **numeric** dtype (it has
 no numeric meaning — use `dtype="object"`). This mirrors `pandas.DataFrame.to_numpy`.
 
+`np.asarray(df)` and `np.array(df)` use these same DataFrame export rules.
+Like Series, DataFrame raises `ValueError` for an explicit `copy=False`.
+
 ### A `Row` is a typed record, not an `object` Series
 
 Indexing a single row gives a `Row` — a read-only, per-column-typed record — not a

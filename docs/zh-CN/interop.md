@@ -31,6 +31,8 @@ df = DataFrame.from_arrow(polars_df)       # polars.DataFrame  -> DataFrame
 
 ### df.to_numpy(dtype=None, na_value=...) -> np.ndarray
 
+`np.asarray(df)` 和 `np.array(df)` 遵循 `df.to_numpy()` 的二维导出规则，接受 NumPy dtype 并创建新数组。与 Series 一样，传入 `copy=False` 会抛出 `ValueError`。DataFrame 可通过 Arrow 借用列缓冲区。
+
 把 DataFrame 导出为二维 NumPy 数组（行 × 列）。行为与 pandas 一致，但有一处刻意的保护：对含缺失值的 frame 指定**整型**或**布尔** `dtype` 会**抛错**，而不是悄悄写入垃圾值（NumPy 无法在整型或布尔数组里存 `NA`）——传 `na_value` 可改为填充。
 
 - **dtype** `str | None`——可选的导出转换。`None`（默认）给出按 dtype 的诚实表示；否则目标取 NumPy 对该写法的解析结果（`'f8'`、`'d'`、`'<f8'` 都是 `float64`，`'|O'` 是 `object`）：

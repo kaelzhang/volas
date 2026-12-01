@@ -58,7 +58,7 @@ Homepage = "https://github.com/kaelzhang/volas"
 Repository = "https://github.com/kaelzhang/volas"
 Issues = "https://github.com/kaelzhang/volas/issues"
 Benchmark = "https://volas.ost.ai/"
-Changelog = "https://github.com/kaelzhang/volas/releases"
+Changelog = "https://github.com/kaelzhang/volas/blob/main/docs/migration-3-to-4.md"
 
 # Development dependency groups (PEP 735): they are not part of the published
 # package metadata, so installing volas never offers them as extras.

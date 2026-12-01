@@ -1,8 +1,20 @@
 //! Consuming NumPy export receives typed storage from the Column owner once.
 use numpy::IntoPyArray;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use volas_core::{Buffer, ColumnExport, StrBuffer, Validity};
+
+/// Resolve a NumPy array protocol request for an export that allocates.
+pub(crate) fn array_dtype(py: Python<'_>, dtype: Option<PyObject>, copy: Option<bool>) -> PyResult<Option<String>> {
+    if copy == Some(false) {
+        return Err(PyValueError::new_err(
+            "volas cannot return a zero-copy NumPy array (to_numpy copies); pass \
+             copy=True/None, or use __dlpack__ / to_arrow for a borrowed view",
+        ));
+    }
+    dtype.map(|dt| py.import("numpy")?.call_method1("dtype", (dt,))?.str()?.extract()).transpose()
+}
 
 pub(crate) struct NumpyExport<'py>(pub(crate) Python<'py>);
 impl<'py> ColumnExport for NumpyExport<'py> {

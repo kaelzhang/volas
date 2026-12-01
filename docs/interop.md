@@ -196,6 +196,10 @@ pa.array(df['qty'])                              # lossless: keeps int64 + the n
 (numpy-export-rules)=
 ### NumPy export rules
 
+`np.asarray(df)` and `np.array(df)` use the same 2-D export as `df.to_numpy()`.
+They accept NumPy dtypes and allocate a new array. With `copy=False`, both
+raise `ValueError` as they do for Series. Use Arrow for borrowed frame columns.
+
 Default string Series / `exec` exports are object arrays whose missing cells are
 `None`. Explicit `dtype='object'` exports preserve typed cells: missing int,
 bool, string and datetime cells are `volas.NA`; floats retain in-band `NaN`.

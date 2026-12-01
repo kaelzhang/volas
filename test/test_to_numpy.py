@@ -36,6 +36,32 @@ def test_series_to_numpy_dtype_and_array_protocol():
     assert np.asarray(s, dtype=np.int64).dtype == np.int64   # __array__ honors dtype
 
 
+@pytest.mark.parametrize(('data', 'dtype'), [
+    ({'a': [1, None], 'b': [3., 4.]}, None),
+    ({'a': [1, None], 'b': [3., 4.]}, np.float32),
+    ({'a': [1, 2], 'b': ['x', 'y']}, np.dtype('object')),
+    ({}, None),
+])
+def test_dataframe_array_protocol_matches_to_numpy(data, dtype):
+    frame = DataFrame(data)
+    expected = frame.to_numpy(dtype=None if dtype is None else str(np.dtype(dtype)))
+    actual = np.asarray(frame, dtype=dtype)
+    assert actual.ndim == 2 and actual.dtype == expected.dtype
+    np.testing.assert_array_equal(actual, expected)
+    copied = np.array(frame, dtype=dtype, copy=True)
+    np.testing.assert_array_equal(copied, expected)
+    assert not np.shares_memory(actual, copied)
+
+
+def test_dataframe_array_protocol_refuses_zero_copy_like_series():
+    frame = DataFrame({'a': [1, 2]})
+    with pytest.raises(ValueError, match='use __dlpack__ / to_arrow') as series_error:
+        np.array(frame['a'], copy=False)
+    with pytest.raises(ValueError) as frame_error:
+        np.array(frame, copy=False)
+    assert str(frame_error.value) == str(series_error.value)
+
+
 def test_dataframe_to_numpy_int_bool_na_is_nan():
     # 2-D row-major export must honor the validity bitmap: a missing int/bool cell
     # becomes NaN, not 0.0. Regression — to_row_major_f64 used get_f64, which drops
