@@ -37,7 +37,7 @@ features = df.to_numpy()
 ```
 
 - **254** built-in indicators and TA-Lib-compatible directives
-- Extreme finite inputs keep representable channel midpoints, weighted prices, money-flow ratios, ATR-based widths, and directional and range-based indicators. EFI, EMV, ASI, WAD, Acceleration Bands, SAR and SAREXT recover representable results after oversized intermediate terms. WVAD and the AD close-location indicators retain subnormal price differences ([indicator arithmetic](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)).
+- Extreme finite inputs keep representable channel midpoints, weighted prices, money-flow ratios, ATR-based widths, and directional and range-based indicators. EFI, EMV, ASI, WAD, Acceleration Bands, SAR and SAREXT recover representable results after oversized intermediate terms. EMV also preserves subnormal volume scaling, and Keltner width can use a finite multiplier whose doubling would overflow. WVAD and the AD close-location indicators retain subnormal price differences ([indicator arithmetic](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)).
 - Candlestick patterns preserve their signals when finite prices overflow an intermediate body, shadow, or range.
 - RSI, CMO, Connors RSI, StochRSI, TSI, SMI, Relative Vigor, BRAR and beta recover representable results from overflowing differences between finite prices.
 - Incremental refresh after `append`: **O(lookback)**, not O(n) — also while earlier

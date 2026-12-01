@@ -481,3 +481,105 @@ def test_extended_sar_recovers_after_an_out_of_range_reversal_offset():
 def test_zero_sar_acceleration_leaves_an_opposite_sign_stop_defined(directive):
     normal = dict(high=np.full(5, 1.5), low=np.array([-.75, -1., -.875, -.75, -.5]))
     _assert_magnitude_matches(directive, normal, (1023, 0), (1, 0), prefix=2)
+
+
+def test_keltner_width_retains_subnormal_multiplier_precision():
+    big = np.ldexp(1.5, 1023)
+    data = dict(high=np.full(4, big), low=np.full(4, -big),
+                close=np.full(4, np.ldexp(1.75, -960)))
+    directive = 'kcw:1,1,5e-324'
+    # ATR is 1.5·2^1024, so multiplying by 2·2^-1074 and dividing by
+    # 1.75·2^-960 must carry the exponent without rounding the multiplier.
+    expected = np.array([np.nan, *([np.ldexp(1.5 / 1.75, 911)] * 3)])
+    actual = _run(data, directive)
+    assert_exact(actual, expected)
+    _assert_paths_match(directive, data, actual, 2)
+
+
+def test_zero_volume_can_clear_an_oversized_force_index():
+    directive = 'efi:2'
+    normal = dict(close=np.array([-1., 1., 1., -1., -1.]),
+                  volume=np.array([1., 2., 0., 0., 0.]))
+    data = _scale_bars(normal, (1023, 0))
+    with np.errstate(over='ignore'):
+        expected = np.ldexp(_run(normal, directive), 1023)
+    assert np.isposinf(expected[2]) and 0 < expected[3] < expected[2]
+    actual = _run(data, directive)
+    assert_exact(actual, expected)
+    _assert_paths_match(directive, data, actual, 3)
+
+
+def test_ease_of_movement_divides_an_oversized_midpoint_change():
+    directive = 'emv:1'
+    normal = dict(high=np.array([-1.5, 1.5, 1.5]),
+                  low=np.array([-1.5, np.nextafter(1.5, 0.), np.nextafter(1.5, 0.)]),
+                  volume=np.ones(3))
+    data = _scale_bars(normal, (1023, 1023))
+    expected = np.ldexp(_run(normal, directive), 1023)
+    assert np.isfinite(expected[1]) and expected[1] > 0
+    actual = _run(data, directive)
+    assert_exact(actual, expected)
+    _assert_paths_match(directive, data, actual, 1)
+
+
+def test_ease_of_movement_keeps_a_volume_that_enters_the_subnormal_range():
+    directive = 'emv:1'
+    # Distance = 2^-701, range = 2^-700, volume = 2^-1022.
+    data = dict(high=np.array([0., np.ldexp(1., -700), np.ldexp(1., -700)]),
+                low=np.zeros(3), volume=np.full(3, np.finfo(float).tiny))
+    actual = _run(data, directive)
+    assert_exact(actual, np.array([np.nan, np.ldexp(1e8, -379), 0.]))
+    _assert_paths_match(directive, data, actual, 1)
+
+
+@pytest.mark.parametrize('directive', ['rsi:2', 'cmo:2', 'tsi:2,2'])
+def test_oscillator_seed_scales_overflowing_price_differences(directive):
+    close = np.array([-1., 1., -1., 1., 0., 0., 1.])
+    data = dict(close=np.ldexp(close, 1023))
+    expected = _run(dict(close=close), directive)
+    assert np.isfinite(expected[3])
+    actual = _run(data, directive)
+    assert_exact(actual, expected)
+    _assert_paths_match(directive, data, actual, 2)
+
+
+def test_morning_star_accepts_large_penetration_with_bounded_prices():
+    tiny = np.ldexp(1., -450)
+    op = np.array([0.] * 10 + [tiny, -tiny, 0., 2.])
+    close = np.array([tiny / 4] * 10 + [0., -tiny, 2., 2.])
+    data = dict(open=op, high=np.maximum(op, close), low=np.minimum(op, close), close=close)
+    # The first body has length 2^-450. Penetration asks the final
+    # candle to close more than one unit above the first close of zero.
+    directive = f'style.morningstar:{np.ldexp(1., 450):.17g}'
+    actual = _run(data, directive)
+    assert_exact(actual, np.array([np.nan] * 12 + [100., 0.]))
+    _assert_paths_match(directive, data, actual, 12)
+
+
+@pytest.mark.parametrize('wide_atr', [False, True], ids=['finite-result', 'signed-overflow'])
+def test_keltner_width_defers_overflow_of_twice_a_finite_multiplier(wide_atr):
+    mult = np.ldexp(1., 1023)
+    if wide_atr:
+        big = np.ldexp(1.5, 1023)
+        data = dict(high=np.full(4, big), low=np.full(4, -big),
+                    close=np.full(4, -np.ldexp(1.75, -960)))
+        value = -np.inf
+    else:
+        data = dict(high=np.ones(4), low=np.full(4, .75), close=np.ones(4))
+        value = mult / 2
+    directive = f'kcw:1,1,{mult:.17g}'
+    actual = _run(data, directive)
+    assert_exact(actual, np.array([np.nan, value, value, value]))
+    _assert_paths_match(directive, data, actual, 2)
+
+
+@pytest.mark.parametrize('price,volume', [
+    (1., np.nextafter(0., 1.)),
+    (np.ldexp(1., 1023), 1e8),
+], ids=['underflowing-volume', 'overflowing-distance'])
+def test_ease_of_movement_keeps_zero_flow_for_a_flat_bar_with_positive_volume(price, volume):
+    data = dict(high=np.array([-price, price, price]), low=np.array([-price, price, price]),
+                volume=np.full(3, volume))
+    actual = _run(data, 'emv:1')
+    assert_exact(actual, np.array([np.nan, 0., 0.]))
+    _assert_paths_match('emv:1', data, actual, 1)

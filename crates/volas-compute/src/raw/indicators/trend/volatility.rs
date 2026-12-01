@@ -121,9 +121,9 @@ impl Atr {
     }
 
     /// Read a ratio before the ATR is rounded. If lowering would lose bits of the
-    /// divisor, carry its exponent separately through the product and quotient.
+    /// divisor, keep its exponent and the factor's power-of-two scale separate.
     #[inline]
-    fn read_ratio(self, divisor: f64, factor: f64, read: impl Fn(f64, f64) -> f64) -> f64 {
+    fn read_ratio(self, divisor: f64, factor: [f64; 2], read: impl Fn(f64, f64) -> f64) -> f64 {
         if self.0 < 0.0 {
             self.read_ratio_wide(divisor, factor, read)
         } else {
@@ -133,12 +133,12 @@ impl Atr {
 
     #[cold]
     #[inline(never)]
-    fn read_ratio_wide(self, divisor: f64, factor: f64, read: impl Fn(f64, f64) -> f64) -> f64 {
+    fn read_ratio_wide(self, divisor: f64, [factor, scale]: [f64; 2], read: impl Fn(f64, f64) -> f64) -> f64 {
         let lowered = range::lower(divisor);
         if divisor == 0.0 || !divisor.is_finite() || lowered.is_normal() {
             read(-self.0, lowered)
         } else {
-            range::scaled_ratio_product(-self.0, divisor, factor, 1.0, range::raise(1.0))
+            range::scaled_ratio_product(-self.0, divisor, factor, 1.0, range::raise(scale))
         }
     }
 
@@ -172,7 +172,7 @@ fn tr_lowered(reads: [f64; 3]) -> f64 {
 /// Normalized Average True Range — `ATR/close · 100` (TA-Lib NATR), expressing ATR
 /// as a percentage of price. Lookback = period (same as ATR).
 pub fn natr(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
-    atr_project(high, low, close, period, |i, atr| atr.read_ratio(close[i], 100.0, natr_value))
+    atr_project(high, low, close, period, |i, atr| atr.read_ratio(close[i], [100.0, 1.0], natr_value))
 }
 
 /// One row's NATR from its ATR and close: `ATR/close · 100`, and 0 where the close is
@@ -283,7 +283,7 @@ pub fn natr_resume_one(
     high: &[f64], low: &[f64], close: &[f64], period: usize, row: usize, state: &[f64], next: &mut [f64],
 ) -> Option<f64> {
     let atr = atr_resume_at([high, low, close], period, row, state, next)?;
-    Some(atr.read_ratio(close[row], 100.0, natr_value))
+    Some(atr.read_ratio(close[row], [100.0, 1.0], natr_value))
 }
 
 /// Resume [`natr`] from `state = [atr_{from-1}]` over rows `[from, n)`: the ATR resume,
@@ -299,7 +299,7 @@ pub fn natr_resume(
     state: &[f64],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    atr_resume_project([high, low, close], period, from, state, out, |i, atr| atr.read_ratio(close[i], 100.0, natr_value))
+    atr_resume_project([high, low, close], period, from, state, out, |i, atr| atr.read_ratio(close[i], [100.0, 1.0], natr_value))
 }
 
 /// TR over prices already admitted as finite, retaining the original comparison loop.
@@ -378,13 +378,27 @@ pub fn kcw(
 
 #[inline]
 fn width_value(atr: Atr, ema: f64, mult: f64) -> f64 {
-    atr.read_ratio(ema, 2.0 * mult, |a, e| kcw_value(e, a, mult))
+    atr.read_ratio(ema, [mult, 2.0], |a, e| kcw_value(e, a, mult))
 }
 
 /// Keltner Channel Width from the row's EMA and ATR.
 #[inline]
 pub fn kcw_value(ema: f64, atr: f64, mult: f64) -> f64 {
-    if ema == 0.0 { f64::NAN } else { range::product_ratio(atr, 2.0 * mult, ema) }
+    if ema == 0.0 { return f64::NAN; }
+    let factor = 2.0 * mult;
+    let product = atr * factor;
+    if product.is_finite() { product / ema } else { kcw_value_wide(ema, atr, mult, factor) }
+}
+
+#[cold]
+#[inline(never)]
+fn kcw_value_wide(ema: f64, atr: f64, mult: f64, factor: f64) -> f64 {
+    if factor.is_infinite() && mult.is_finite() {
+        use range::Wide;
+        Wide::of(atr).mul(Wide::new(mult, 1)).div(Wide::of(ema)).value()
+    } else {
+        range::product_ratio(atr, factor, ema)
+    }
 }
 
 #[inline]

@@ -28,28 +28,25 @@ impl MaStage {
         {
             return None;
         }
-        if kind == RecursiveKind::Mama {
-            if n != 1 { return None; }
-            let state = match cursor {
-                None => crate::raw::indicators::mama_state(data, 0.5, 0.05),
-                Some(from) => crate::raw::indicators::hilbert::mama_continue_state(data, 0.5, 0.05, from, states),
-            }?;
-            states.copy_from_slice(&state);
-            return Some(());
-        }
-
-        let bound = f64::MAX / (4.0 * hi as f64);
-        let bounded = data.iter().chain(states.iter()).all(|x| x.abs() <= bound);
-        let advance = |lo, states| {
-            match kind {
-                RecursiveKind::Ema => cascade::<1, false>(lo, lookback, data, cursor, bounded, states),
-                RecursiveKind::Dema => cascade::<2, false>(lo, lookback, data, cursor, bounded, states),
-                RecursiveKind::Tema => cascade::<3, false>(lo, lookback, data, cursor, bounded, states),
-                RecursiveKind::T3 => cascade::<6, true>(lo, lookback, data, cursor, bounded, states),
-                RecursiveKind::Kama => super::super::kama::advance_periods(lo, lookback, data, cursor, bounded, states),
-                RecursiveKind::Mama => unreachable!(),
+        let advance = match kind {
+            RecursiveKind::Ema => cascade::<1, false> as fn(_, _, &[_], _, _, &mut [_]),
+            RecursiveKind::Dema => cascade::<2, false>,
+            RecursiveKind::Tema => cascade::<3, false>,
+            RecursiveKind::T3 => cascade::<6, true>,
+            RecursiveKind::Kama => super::super::kama::advance_periods,
+            RecursiveKind::Mama => {
+                if n != 1 { return None; }
+                let state = match cursor {
+                    None => crate::raw::indicators::mama_state(data, 0.5, 0.05),
+                    Some(from) => crate::raw::indicators::hilbert::mama_continue_state(data, 0.5, 0.05, from, states),
+                }?;
+                states.copy_from_slice(&state);
+                return Some(());
             }
         };
+        let bound = f64::MAX / (4.0 * hi as f64);
+        let bounded = data.iter().chain(states.iter()).all(|x| x.abs() <= bound);
+        let advance = |lo, states| advance(lo, lookback, data, cursor, bounded, states);
         // Give each scoped worker a contiguous bank; below the work threshold
         // run on the calling thread. The caller works on one bank as well.
         const ROW_PERIODS_PER_WORKER: usize = 4_000_000;

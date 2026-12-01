@@ -70,36 +70,45 @@ fn emv_terms_with_recovery(high: &[f64], low: &[f64], volume: &[f64]) -> (Vec<f6
 fn emv_term(high: &[f64], low: &[f64], volume: &[f64], i: usize) -> f64 {
     if i == 0 { return f64::NAN; }
     let bar = [high[i], low[i], high[i - 1], low[i - 1], volume[i]];
-    let (distance, range, box_size) = emv_parts(bar);
+    let (distance, range, scaled_volume, box_size) = emv_parts(bar);
     let value = distance / box_size;
-    if value.is_finite() && range.is_finite() && (box_size.is_normal() || range == 0.0) {
+    if value.is_finite() && (range == 0.0 || rounded_box(scaled_volume, box_size)) {
         crate::missing::term(&bar, value)
     } else {
-        emv_wide(bar, distance, range, box_size, value).value()
+        emv_wide(bar, distance, scaled_volume, box_size, value).value()
     }
 }
 
 #[inline(always)]
-fn emv_parts([high, low, prior_high, prior_low, volume]: [f64; 5]) -> (f64, f64, f64) {
+fn emv_parts([high, low, prior_high, prior_low, volume]: [f64; 5]) -> (f64, f64, f64, f64) {
     use crate::range::midpoint;
     let distance = midpoint(high, low) - midpoint(prior_high, prior_low);
     let range = high - low;
-    (distance, range, (volume / VOLUME_SCALE) / range)
+    let scaled_volume = volume / VOLUME_SCALE;
+    (distance, range, scaled_volume, scaled_volume / range)
+}
+
+/// A normal box proves its operands finite and nonzero. The scaled volume must
+/// also have stayed out of the subnormal range to retain its relative precision.
+#[inline(always)]
+fn rounded_box(scaled_volume: f64, box_size: f64) -> bool {
+    scaled_volume.abs() >= f64::MIN_POSITIVE && box_size.is_normal()
 }
 
 fn emv_term_wide(high: &[f64], low: &[f64], volume: &[f64], i: usize) -> Wide {
     if i == 0 { return Wide::of(f64::NAN); }
     let bar = [high[i], low[i], high[i - 1], low[i - 1], volume[i]];
-    let (distance, range, box_size) = emv_parts(bar);
-    emv_wide(bar, distance, range, box_size, distance / box_size)
+    let (distance, _, scaled_volume, box_size) = emv_parts(bar);
+    emv_wide(bar, distance, scaled_volume, box_size, distance / box_size)
 }
 
 #[cold]
 #[inline(never)]
-fn emv_wide(bar: [f64; 5], distance: f64, range: f64, box_size: f64, value: f64) -> Wide {
+fn emv_wide(bar: [f64; 5], distance: f64, scaled_volume: f64, box_size: f64, value: f64) -> Wide {
     if crate::missing::any_of(&bar) { return Wide::of(f64::NAN); }
     let [high, low, prior_high, prior_low, volume] = bar;
-    if range == 0.0 || volume == 0.0 || (value.is_finite() && range.is_finite() && box_size.is_normal()) {
+    let use_rounded_box = rounded_box(scaled_volume, box_size);
+    if value.is_finite() && use_rounded_box {
         return Wide::of(value);
     }
     // A rounded box in the ordinary range remains the divisor, even when
@@ -108,15 +117,16 @@ fn emv_wide(bar: [f64; 5], distance: f64, range: f64, box_size: f64, value: f64)
         use crate::range::midpoint;
         Wide::difference(midpoint(high, low), midpoint(prior_high, prior_low))
     };
-    if range.is_finite() && box_size.is_normal() {
+    if use_rounded_box {
         return distance.div(Wide::of(box_size));
     }
-    let scaled_volume = volume / VOLUME_SCALE;
     let volume = if scaled_volume.is_normal() {
         Wide::of(scaled_volume)
     } else {
         Wide::of(volume).div(Wide::of(VOLUME_SCALE))
     };
+    // On a flat bar the box has infinite magnitude when volume is nonzero.
+    // Reconstruct it after scaling so neither 0/0 nor inf/inf masks zero movement.
     distance.div(volume.div(Wide::difference(high, low)))
 }
 

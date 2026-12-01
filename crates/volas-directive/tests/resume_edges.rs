@@ -243,6 +243,29 @@ fn execute_dispatch_covers_specialized_default_fallbacks() {
     assert_eq!(out.len(), df.height());
 }
 
+#[test]
+fn unclassified_raw_indicators_match_full_history_execution_bit_for_bit() {
+    use volas_compute::raw::indicators as ind;
+
+    let df = ohlcv(80);
+    let input = |name| df.column(name).unwrap().as_f64().unwrap();
+    let (high, low, close) = (input("high"), input("low"), input("close"));
+    for (text, raw) in [
+        ("chop:5", ind::chop(high, low, close, 5, 0)),
+        ("vortex.plus:5", ind::vortex(high, low, close, 5, true, 0)),
+        ("vortex.minus:5", ind::vortex(high, low, close, 5, false, 0)),
+        ("stochrsi.d:2,2,2", ind::stochrsi_d_sma(close, 2, 2, 2, 0)),
+    ] {
+        let full = execute(&df, &parse(text).unwrap()).unwrap().to_f64_vec();
+        assert_eq!(raw.len(), full.len(), "{text}");
+        assert!(full.iter().any(|value| value.is_finite()), "{text}");
+        for (row, (&raw, &full)) in raw.iter().zip(&full).enumerate() {
+            assert!(raw.to_bits() == full.to_bits() || (raw.is_nan() && full.is_nan()),
+                "{text} row {row}: {raw:?} != {full:?}");
+        }
+    }
+}
+
 /// `ma` at a recursive MA type runs as that average's own command, so it continues
 /// from that command's state — by the `Vec` resume and by the single-row step — exactly
 /// as a full recompute; and `kcw` continues the Keltner band's EMA + ATR pair. Both

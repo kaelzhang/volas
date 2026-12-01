@@ -231,7 +231,10 @@ every magnitude a float holds, on every path:
     the PVT, NVI and PVI updates, Williams %R and beta's return rescaling)
     changes the order of operations or scales the operands when a quotient
     overflows. This also applies to the product of two ratios in ASI and to
-    EMV's division by the box ratio;
+    EMV's division by the box ratio. EMV keeps the scale of `volume / 1e8`
+    separately if it would enter the subnormal range before forming the box.
+    A zero-range bar with positive volume contributes zero, including after
+    an oversized midpoint change;
   - the Acceleration Bands fit the range ratio before reading each edge.
     Their window means and EMV's window mean can average terms that individually exceed float64;
   - SAR and SAREXT project the next stop at a scale that fits the price difference.
@@ -241,7 +244,9 @@ every magnitude a float holds, on every path:
     the ratio;
   - ATR fits the true ranges before accumulating its seed. If the average itself
     exceeds float64, Wilder smoothing keeps the scaled value until it fits again.
-    NATR, Keltner bands and Keltner width read that value before rounding;
+    NATR, Keltner bands and Keltner width read that value before rounding.
+    Keltner width also defers overflow of twice its finite multiplier until
+    after the ratio is formed;
   - the directional family (`plus_dm`, `minus_dm`, `plus_di`, `minus_di`, DX,
     ADX and ADXR) carries overflowing directional movements and true-range sums
     through Wilder smoothing. Mass Index keeps both EMA stages in a common

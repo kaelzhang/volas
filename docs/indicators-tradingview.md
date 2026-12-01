@@ -157,11 +157,12 @@ df['iii']
 kcw:<ema_period=20>,<atr_period=10>,<mult=2>@<series_high=high>,<series_low=low>,<series_close=close>
 ```
 
-The width of volas's Keltner Channel, normalized by the basis:
-`(upper − lower) / middle = 2·mult·ATR(atr_period) / EMA(ema_period)`. It always
-equals `(df['keltner.upper'] - df['keltner.lower']) / df['keltner']` for the same
-parameters. (TradingView's `ta.kcw` uses an EMA-of-range basis instead of ATR —
-a documented divergence that keeps volas's Keltner family internally consistent.)
+The normalized width `2·mult·ATR(atr_period) / EMA(ema_period)` is the
+difference between the upper and lower Keltner bands divided by the middle
+band, before rounding the individual bands. The direct calculation can
+keep a representable width when the ATR or twice the finite multiplier
+exceeds float64. TradingView's `ta.kcw` uses an EMA of the range in place
+of ATR.
 
 - **ema_period?** `int=20` The EMA basis period.
 - **atr_period?** `int=10` The ATR period.

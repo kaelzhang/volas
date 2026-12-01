@@ -221,8 +221,7 @@ fn string_offsets<O: OffsetSizeTrait>(a: &RawArray) -> Result<(), ArrowError> {
     // SAFETY: the buffer is aligned and spans `offset + length + 1` offsets (the
     // producer's contract).
     let last = unsafe { *offsets.cast::<O>().add((a.offset + a.length) as usize) };
-    match last.to_isize() {
-        Some(last) if last < 0 => malformed(format!("the last offset ({last}) is out of range")),
+    match last.to_isize().filter(|&offset| offset >= 0) {
         None => malformed(format!("the last offset ({last:?}) is out of range")),
         Some(last) if last > 0 && buffer(a, 2).is_null() => malformed("the values buffer is missing".into()),
         Some(_) => Ok(()),

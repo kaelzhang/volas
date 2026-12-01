@@ -546,17 +546,22 @@ mod tests {
                         &checkpoint, from, &mut Vec::new()).unwrap();
                     let full = mavp.seal(&real[..end], &periods[..end]).unwrap();
                     let same = |a: f64, b: f64| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan();
+                    assert_eq!(checkpoint.len(), full.len());
                     assert!(checkpoint.iter().zip(&full).all(|(&a, &b)| same(a, b)),
                         "MA type {matype}, scale {scale}, boundary {end}");
                     let (at, stride) = mavp.layout(&full).unwrap();
-                    for (p, entry) in mavp.boundary_periods().zip(full[at..].chunks_exact(stride)) {
+                    let entries = full[at..].chunks_exact(stride);
+                    let periods = mavp.boundary_periods();
+                    assert_eq!(entries.len(), periods.clone().count());
+                    for (p, entry) in periods.zip(entries) {
                         let stage = mavp.stage(p);
                         let mut states = States::default();
-                        stage.pass(real.get(mavp.start(stage)..end).unwrap_or_default(), 0, &mut states).unwrap();
-                        if let Some(words) = states.after {
-                            assert!(entry[1..].iter().zip(&words).all(|(&a, &b)| same(a, b)),
-                                "MA type {matype}, scale {scale}, period {p}, boundary {end}");
-                        }
+                        // At these boundaries every aligned input has at least its
+                        // warm-up rows, so even an unseeded stage publishes state.
+                        stage.pass(&real[mavp.start(stage)..end], 0, &mut states).unwrap();
+                        let words = states.after.unwrap();
+                        assert!(entry[1..].iter().zip(&words[..stride - 1]).all(|(&a, &b)| same(a, b)),
+                            "MA type {matype}, scale {scale}, period {p}, boundary {end}");
                     }
                     from = end;
                 }

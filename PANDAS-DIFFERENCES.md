@@ -862,6 +862,8 @@ them to infinity. RSI, CMO, Connors RSI, StochRSI, TSI, SMI, Relative Vigor,
 BRAR and beta also recover when finite prices have an overflowing difference.
 EFI, EMV, ASI, WAD, Acceleration Bands, SAR and SAREXT
 recover values after an intermediate term or stop exceeds float64.
+EMV retains the scale of a subnormal volume quotient and Keltner width
+can project a finite multiplier whose doubling exceeds float64.
 WVAD and the AD close-location indicators retain subnormal
 price differences.
 Candlestick patterns also recover signals when finite OHLC data would overflow

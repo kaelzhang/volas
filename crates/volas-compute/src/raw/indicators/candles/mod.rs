@@ -60,11 +60,6 @@ pub fn candle_pattern(name: &str) -> Option<(CandlePattern, usize)> {
     candle_pattern_with_input_fact(name, None)
 }
 
-/// Resolve a pattern for OHLC inputs already admitted as finite.
-pub fn candle_pattern_complete(name: &str) -> Option<(CandlePattern, usize)> {
-    candle_pattern_with_input_fact(name, Some(InputFact::Finite))
-}
-
 use volas_core::missing::InputFact;
 
 /// Every candlestick-pattern name (the `style.<pattern>` / `cdl.<pattern>`
