@@ -71,25 +71,16 @@ pub(super) fn dispatch(
             arg_usize(args, 0),
             ops.origin(),
         )),
-        ("accbands", Some("upper")) => {
+        ("accbands", Some(band @ ("upper" | "lower"))) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
-            f64col(ind::accbands_upper_pass(
+            f64col(ind::accbands_band_pass(
                 &high,
                 &low,
                 arg_usize(args, 0),
                 ops.origin(),
-                &mut (),
-            ))
-        }
-        ("accbands", Some("lower")) => {
-            let high = ops.f64(0, "high")?;
-            let low = ops.f64(1, "low")?;
-            f64col(ind::accbands_lower_pass(
-                &high,
-                &low,
-                arg_usize(args, 0),
-                ops.origin(),
+                band == "upper",
+                ops.known_input_fact() == Some(volas_core::missing::InputFact::WithinBand),
                 &mut (),
             ))
         }
@@ -124,7 +115,7 @@ pub(super) fn dispatch(
             }
         }
 
-        ("rsi", _) => f64col(ind::rsi(&close(0)?, arg_usize(args, 0))),
+        ("rsi", _) => f64col(ind::rsi_pass_with(&close(0)?, arg_usize(args, 0), ops.all_bounded(), &mut ())),
         ("bbi", _) => f64col(ind::bbi(
             &close(0)?,
             arg_usize(args, 0),
@@ -205,7 +196,7 @@ pub(super) fn dispatch(
             let high = ops.f64(1, "high")?;
             let low = ops.f64(2, "low")?;
             let close = ops.f64(3, "close")?;
-            let entry = if ops.all_finite() { ind::candle_pattern_complete(pat) } else { ind::candle_pattern(pat) };
+            let entry = ind::candle_pattern_with_input_fact(pat, ops.input_fact());
             let (pattern, _) = match entry {
                 Some(p) => p,
                 None => unreachable!("candle pattern validated by command_spec"), // LCOV_EXCL_LINE
@@ -243,7 +234,7 @@ pub(super) fn dispatch(
                 ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand),
             ))
         }
-        ("cmo", _) => f64col(ind::cmo(&close(0)?, arg_usize(args, 0))),
+        ("cmo", _) => f64col(ind::cmo_with(&close(0)?, arg_usize(args, 0), ops.all_bounded())),
         ("mfi", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
@@ -256,7 +247,7 @@ pub(super) fn dispatch(
                 &volume,
                 arg_usize(args, 0),
                 ops.origin(),
-                ops.clean(),
+                ops.input_fact(),
                 &mut (),
             ))
         }
@@ -264,14 +255,12 @@ pub(super) fn dispatch(
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
-            f64col(ind::ultosc(
-                &high,
-                &low,
-                &close,
-                arg_usize(args, 0),
-                arg_usize(args, 1),
-                arg_usize(args, 2),
+            f64col(ind::ultosc_pass_with(
+                [&high, &low, &close],
+                [arg_usize(args, 0), arg_usize(args, 1), arg_usize(args, 2)],
                 ops.origin(),
+                ops.known_input_fact().is_some_and(|fact| fact.is_bounded()),
+                &mut (),
             ))
         }
         // Stochastic family: raw %K (NaN warm-up) then matype-MA smoothing stages.
@@ -291,11 +280,11 @@ pub(super) fn dispatch(
                 && slowd_period == 3
                 && slowd_matype == 0
             {
-                if let Some(out) = ind::stoch_d_default_sma(&high, &low, &close, ops.origin()) {
+                if let Some(out) = ind::stoch_d_default_sma(&high, &low, &close, ops.all_bounded()) {
                     return f64col(out);
                 }
             }
-            let fastk = ind::stoch_fastk(&high, &low, &close, fastk_period);
+            let fastk = ind::stoch_fastk_with(&high, &low, &close, fastk_period, ops.all_bounded());
             let slowk = ma_typed(&fastk, slowk_period, slowk_matype, false, ops.origin());
             if line == "k" {
                 f64col(slowk)
@@ -311,11 +300,11 @@ pub(super) fn dispatch(
             let fastd_period = arg_usize(args, 1);
             let fastd_matype = arg_usize(args, 2);
             if line == "d" && fastk_period == 5 && fastd_period == 3 && fastd_matype == 0 {
-                if let Some(out) = ind::stochf_d_default_sma(&high, &low, &close, ops.origin()) {
+                if let Some(out) = ind::stochf_d_default_sma(&high, &low, &close, ops.all_bounded()) {
                     return f64col(out);
                 }
             }
-            let fastk = ind::stoch_fastk(&high, &low, &close, fastk_period);
+            let fastk = ind::stoch_fastk_with(&high, &low, &close, fastk_period, ops.all_bounded());
             if line == "k" {
                 f64col(fastk)
             } else {

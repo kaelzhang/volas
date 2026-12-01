@@ -133,11 +133,11 @@ pub(super) fn vr_volumes(close: &[f64], volume: &[f64], i: usize) -> [f64; 3] {
 /// at the first bar). Each is missing when an input it reads is (the per-row term rule,
 /// [`missing::term`]): the `max(0, …)` clamp would turn a missing value into `0`.
 #[inline]
-pub(super) fn br_terms(high: &[f64], low: &[f64], close: &[f64], i: usize) -> [f64; 2] {
+pub(super) fn br_terms(high: &[f64], low: &[f64], close: &[f64], i: usize, scale: f64) -> [f64; 2] {
     if i == 0 {
         return [f64::NAN; 2];
     }
-    let (h, l, cy) = (high[i], low[i], close[i - 1]);
+    let (h, l, cy) = (high[i] * scale, low[i] * scale, close[i - 1] * scale);
     [missing::term(&[h, cy], (h - cy).max(0.0)), missing::term(&[cy, l], (cy - l).max(0.0))]
 }
 
@@ -225,7 +225,7 @@ pub fn relative_vigor_step(
     let (n_den, n_ring) = rest.split_at_mut(S);
     let num = kernels::sma_internal_step(n, row, |j| swma4_at(co, j), &state[..S], n_num)?;
     let den = kernels::sma_internal_step(n, row, |j| swma4_at(hl, j), &state[S..2 * S], n_den)?;
-    let rvi = num / den;
+    let rvi = super::rvi_ratio([num, den], [open, high, low, close], n, row);
     if !signal {
         return Some(rvi);
     }

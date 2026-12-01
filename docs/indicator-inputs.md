@@ -228,20 +228,61 @@ every magnitude a float holds, on every path:
     changes the order of operations or scales the operands when a quotient
     overflows. This also applies to the product of two ratios in ASI and to
     EMV's division by the box ratio;
+  - the Acceleration Bands fit the range ratio before reading each edge.
+    Their window means and EMV's window mean can average terms that individually exceed float64;
+  - SAR and SAREXT project the next stop at a scale that fits the price difference.
+    SAREXT retains an oversized reversal stop through later bars so the projection can return to range;
+  - `vwma` and `mfi` fit price and volume with separate powers of two when a
+    product or subtotal overflows. MFI also fits its combined total before taking
+    the ratio;
+  - ATR fits the true ranges before accumulating its seed. If the average itself
+    exceeds float64, Wilder smoothing keeps the scaled value until it fits again.
+    NATR, Keltner bands and Keltner width read that value before rounding;
+  - the directional family (`plus_dm`, `minus_dm`, `plus_di`, `minus_di`, DX,
+    ADX and ADXR) carries overflowing directional movements and true-range sums
+    through Wilder smoothing. Mass Index keeps both EMA stages in a common
+    scale when a high–low range overflows;
+  - Vortex, CHOP, IMI and ULTOSC recover overflowing price differences and
+    window sums from the prices in the affected window. Scaled sums feed the
+    ratio directly, including CHOP's ratio before taking the logarithm;
+  - Supertrend reads the ATR at its carried scale when forming the trailing bands.
+    `ttm_squeeze.on` compares the bands at a common scale when a true range overflows;
+  - KAMA fits the prices in its efficiency window before summing absolute changes.
+    Mean absolute deviation (`dev`) computes the mean and deviations at the window's
+    scale when the sum of deviations overflows;
+  - RSV and stochastic %K fit both differences before taking their ratio if either
+    difference overflows. Williams %R uses the same range recovery with its own
+    rounding order. Bollinger Band Width (`bbw`) defers multiplying by four if
+    that product would overflow;
+  - candlestick patterns (`style.<pattern>` and `cdl.<pattern>`) keep an extended
+    binary exponent through bodies, shadows, spans and thresholds in lookbacks
+    exposed to extreme finite prices. This retains comparisons involving
+    subnormal prices in the same lookback. Batch and live evaluation use the same
+    price window and pattern formulas;
   - the four-term symmetric average (`swma` and the weighted averages in RVI)
     recomputes the weighted sum at a scale that fits all six units of weight
     when the plain arithmetic overflows;
+  - RSI and CMO keep the Wilder gain and loss in a common scale when a close
+    difference overflows. Connors RSI and StochRSI use the same state. TSI and
+    SMI carry a common scale across both EMA cascades and read their ratios in
+    that scale. TSI also scales its percent calculation if the multiplication
+    would overflow before division;
+  - BRAR and Relative Vigor fit prices in the affected window before taking
+    differences, averaging them and reading the ratio. Beta fits the two prices
+    before taking a difference when that difference overflows but the return
+    can still fit;
   - a *recursion* (the EMA / Wilder family, DEMA / TEMA / T3, MACD, ADX) runs its plain
     steps, and a pass whose values tell an overflow is run again with steps that form
     a non-finite one from their scaled operands; CMF's ratio is read plainly wherever
     its two window-sum passes found every sum finite.
 
   Only a result that is itself past the range is `±inf`.
-- **Running totals** — OBV, AD / ADOSC, PVT, WAD and ASI add finite terms whose total
-  may pass `1.8e308` and come back. The total is kept scaled by `2⁻⁶⁴` (each add rounds
-  as the plain sum); it reads `inf` only on the rows where the total itself is past the
-  range, and the rows after it are numbers again. EFI's EMA of forces runs scaled the
-  same way.
+- **Running totals** — OBV, AD / ADOSC, PVT, WAD and ASI retain a cumulative total
+  that leaves float64. WAD also forms oversized price increments at the total's scale.
+  ASI retains the swing increment and total with a binary exponent when necessary.
+  EFI scales the price change and volume independently when their product overflows,
+  then retains the binary exponent through the EMA seed and updates. A total or EMA
+  that returns to range is finite again.
 - **The Hilbert transform** (`ht_*`, `mama`, the MAMA type of `ma` / `mavp`) squares its
   in-phase and quadrature terms. Its discriminator steps them as they are while they
   are of a magnitude in `[2⁻³⁸⁰, 2⁴⁸⁰]`, and otherwise carries `re` / `im` scaled by a

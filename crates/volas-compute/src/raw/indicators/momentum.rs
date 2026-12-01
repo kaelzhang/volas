@@ -289,7 +289,14 @@ fn willr_value<const BANDED: bool>(highest: f64, lowest: f64, close: f64) -> f64
         // The quotient and its product with the close difference both fit.
         (-100.0 / range) * (highest - close)
     } else {
-        crate::range::ratio_product(-100.0, range, highest - close)
+        let distance = highest - close;
+        if range.abs().max(distance.abs()) == f64::INFINITY {
+            crate::range::widened([highest, lowest, close], 0, |[h, l, c]| {
+                crate::range::ratio_product(-100.0, h - l, h - c)
+            })
+        } else {
+            crate::range::ratio_product(-100.0, range, distance)
+        }
     }
 }
 
@@ -329,6 +336,19 @@ pub fn imi(open: &[f64], close: &[f64], period: usize, origin: usize) -> Vec<f64
 
 /// Batch computation with terminal-state publication.
 pub fn imi_pass<S: crate::pass::StateSink>(open: &[f64], close: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
+    imi_pass_with(open, close, period, origin, false, states)
+}
+
+/// The IMI batch pass, using an available input magnitude bound.
+pub fn imi_pass_with<S: crate::pass::StateSink>(open: &[f64], close: &[f64], period: usize, origin: usize, bounded: bool, states: &mut S) -> Vec<f64> {
+    if bounded {
+        imi_slide::<true, S>(open, close, period, origin, states)
+    } else {
+        imi_slide::<false, S>(open, close, period, origin, states)
+    }
+}
+
+fn imi_slide<const BOUNDED: bool, S: crate::pass::StateSink>(open: &[f64], close: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
     let n = close.len();
     if period == 0 || period > n {
         return vec![f64::NAN; n];
@@ -362,7 +382,9 @@ pub fn imi_pass<S: crate::pass::StateSink>(open: &[f64], close: &[f64], period: 
                 }));
             }
         }
-        out.set(today, imi_value(up_sum.value(), down_sum.value()));
+        let (up, down) = (up_sum.value(), down_sum.value());
+        let value = if BOUNDED { imi_value(up, down) } else { imi_read(open, close, period, today, [up, down]) };
+        out.set(today, value);
         let (lu, ld) = updown(today - lookback);
         up_sum.sub(lu);
         down_sum.sub(ld);
@@ -382,7 +404,9 @@ fn imi_nonfinite(open: &[f64], close: &[f64], period: usize, origin: usize, stat
     states.restart();
     // A non-finite bar entered: window-local careful path (see `crate::guard`).
     let mut out = crate::buf::OutBuf::warmup(n, lookback);
-    crate::guard::window_sums_pass(n, period, Order::AddReadDrop, origin, |i| imi_term(open[i], close[i]), |i, [u, d]| out.set(i, imi_value(u, d)), states);
+    crate::guard::window_sums_pass(n, period, Order::AddReadDrop, origin, |i| imi_term(open[i], close[i]), |i, sums| {
+        out.set(i, imi_read(open, close, period, i, sums));
+    }, states);
     out.finish()
 }
 
@@ -552,8 +576,22 @@ pub fn ultosc_pass<S: crate::pass::StateSink>(high: &[f64],
     p2: usize,
     p3: usize,
     origin: usize, states: &mut S) -> Vec<f64> {
+    ultosc_pass_with([high, low, close], [p1, p2, p3], origin, false, states)
+}
+
+/// ULTOSC batch computation with a remembered magnitude bound.
+pub fn ultosc_pass_with<S: crate::pass::StateSink>(
+    bars: [&[f64]; 3], periods: [usize; 3], origin: usize, bounded: bool, states: &mut S,
+) -> Vec<f64> {
+    if bounded { ultosc_slide::<true, S>(bars, periods, origin, states) }
+    else { ultosc_slide::<false, S>(bars, periods, origin, states) }
+}
+
+fn ultosc_slide<const BOUNDED: bool, S: crate::pass::StateSink>(
+    [high, low, close]: [&[f64]; 3], periods: [usize; 3], origin: usize, states: &mut S,
+) -> Vec<f64> {
     let n = close.len();
-    let periods = [p1, p2, p3];
+    let [p1, p2, p3] = periods;
     let lookback = p1.max(p2).max(p3);
     if periods.contains(&0) || lookback >= n {
         return vec![f64::NAN; n];
@@ -562,7 +600,7 @@ pub fn ultosc_pass<S: crate::pass::StateSink>(high: &[f64],
     let terms = ultosc_terms(high, low, close);
     let mut slides = [Slide::<2>::at(origin); 3];
     (0..n).map(|row| {
-        let value = ultosc_row(|j| terms[j], periods, lookback, row, &mut slides);
+        let value = ultosc_row::<BOUNDED>(|j| terms[j], [high, low, close], periods, lookback, row, &mut slides);
         states.record(row, n, |out| {
             for slide in &slides { slide.append_state(out); }
         });
@@ -629,21 +667,35 @@ fn ultosc_nonfinite_terms(h: f64, l: f64, c: f64, prev: f64, bp: f64, tr: f64) -
 
 /// One row of [`ultosc`] (its terms are term `row - 1`; add, read, drop per period),
 /// advancing the three periods' slides.
-fn ultosc_row(term: impl Fn(usize) -> [f64; 2], periods: [usize; 3], lookback: usize, row: usize, slides: &mut [Slide<2>; 3]) -> f64 {
+fn ultosc_row<const BOUNDED: bool>(term: impl Fn(usize) -> [f64; 2], bars: [&[f64]; 3], periods: [usize; 3], lookback: usize, row: usize, slides: &mut [Slide<2>; 3]) -> f64 {
     if row == 0 {
         return f64::NAN;
     }
     let j = row - 1;
     let mut sums = [0.0; 6];
     for (k, (slide, p)) in slides.iter_mut().zip(periods).enumerate() {
-        let w = match slide.row(Order::AddReadDrop, p, j, |i| all_finite(term(i))) {
+        let mut w = match slide.row(Order::AddReadDrop, p, j, |i| all_finite(term(i))) {
             Window::Partial => [f64::NAN; 2],
             Window::Sums(s) => s.map(|c| c.value()),
             Window::Bad => own_sums(j + 1 - p..=j, &term),
         };
+        if !BOUNDED && row >= lookback && (w[0].is_infinite() | w[1].is_infinite()) {
+            w = ultosc_wide(bars, row + 1 - p..=row);
+        }
         sums[2 * k..2 * k + 2].copy_from_slice(&w);
     }
     if row >= lookback { ultosc_value(sums) } else { f64::NAN }
+}
+
+#[cold]
+#[inline(never)]
+fn ultosc_wide([h, l, c]: [&[f64]; 3], rows: std::ops::RangeInclusive<usize>) -> [f64; 2] {
+    let (sums, _) = crate::range::difference_sums(rows, |i, scale| {
+        let reads = [h[i], l[i], c[i], c[i - 1]];
+        let [bp, tr] = ultosc_values(reads.map(|x| x * scale));
+        ultosc_nonfinite_terms(reads[0], reads[1], reads[2], reads[3], bp, tr)
+    });
+    sums.map(|s| s.value())
 }
 
 /// [`ultosc`]'s state after the rows (row 0 at absolute position `origin`): its three
@@ -689,7 +741,7 @@ pub fn ultosc_step(
             *slide = slide.counting(Order::AddReadDrop, periods[k], j, |i| all_finite(term(i)).1)?;
         }
     }
-    let value = ultosc_row(term, periods, p1.max(p2).max(p3), row, &mut slides);
+    let value = ultosc_row::<false>(term, [high, low, close], periods, p1.max(p2).max(p3), row, &mut slides);
     for (k, slide) in slides.iter().enumerate() {
         slide.write_state(&mut next[k * S..(k + 1) * S]);
     }
@@ -711,20 +763,17 @@ pub fn imi_step(open: &[f64], close: &[f64], period: usize, row: usize, state: &
     }
     let term = |i: usize| imi_term(open[i], close[i]);
     let mut slide = Slide::<2>::from_state(state)?.counting(Order::AddReadDrop, period, row, |j| all_finite(imi_updown(open[j], close[j])).1)?;
-    let value = match slide.row(Order::AddReadDrop, period, row, |j| {
+    let sums = match slide.row(Order::AddReadDrop, period, row, |j| {
         // A missing price makes the selected difference non-finite. The slide
         // rejects it; only the cold re-sum needs original-price admission.
         all_finite(imi_updown(open[j], close[j]))
     }) {
-        Window::Partial => f64::NAN,
-        Window::Sums([u, d]) => imi_value(u.value(), d.value()),
-        Window::Bad => {
-            let [u, d] = own_sums(row + 1 - period..=row, term);
-            imi_value(u, d)
-        }
+        Window::Partial => [f64::NAN; 2],
+        Window::Sums(sums) => sums.map(|s| s.value()),
+        Window::Bad => own_sums(row + 1 - period..=row, term),
     };
     slide.write_state(next);
-    Some(value)
+    Some(imi_read(open, close, period, row, sums))
 }
 
 /// IMI's `[up, down]` move of a bar: `close − open` on an up bar, `open − close` else.
@@ -743,6 +792,21 @@ fn imi_term(o: f64, c: f64) -> [f64; 2] {
 #[inline]
 fn imi_value(up: f64, down: f64) -> f64 {
     100.0 * (up / (up + down))
+}
+
+#[inline(always)]
+fn imi_read(open: &[f64], close: &[f64], period: usize, row: usize, [up, down]: [f64; 2]) -> f64 {
+    if (up + down).is_infinite() { imi_wide(open, close, row + 1 - period..=row) }
+    else { imi_value(up, down) }
+}
+
+#[cold]
+#[inline(never)]
+fn imi_wide(open: &[f64], close: &[f64], rows: std::ops::RangeInclusive<usize>) -> f64 {
+    let ([up, down], _) = crate::range::difference_sums(rows, |i, scale| {
+        imi_term(open[i] * scale, close[i] * scale)
+    });
+    imi_value(up.value(), down.value())
 }
 
 /// ULTOSC from its three window sums `[a1, b1, a2, b2, a3, b3]`: `100·(4·a₁/b₁ +

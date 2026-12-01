@@ -65,11 +65,11 @@ fn stochastic_public_fast_paths_match_generic_components() {
     assert_nan_prefix(&generic, 19);
     assert!(generic[20].is_finite());
 
-    let slow_d = ind::stoch_d_default_sma(&high, &low, &close, 0).unwrap();
+    let slow_d = ind::stoch_d_default_sma(&high, &low, &close, false).unwrap();
     assert_nan_prefix(&slow_d, 8);
     assert!(slow_d[8].is_finite());
 
-    let fast_d = ind::stochf_d_default_sma(&high, &low, &close, 0).unwrap();
+    let fast_d = ind::stochf_d_default_sma(&high, &low, &close, false).unwrap();
     assert_nan_prefix(&fast_d, 6);
     assert!(fast_d[6].is_finite());
 }
@@ -185,31 +185,31 @@ fn atr_resume_one_guards_and_matches_vec_resume() {
 #[test]
 fn rsi_cmo_resume_one_guards_and_match_vec_resume() {
     let c = [10.0, 11.0, 10.5, 12.0];
-    let mut n = [0.0; 2];
+    let mut n = [0.0; 3];
     // None guards (row 0, short state, short `next`, row out of range).
-    assert!(ind::rsi_resume_one(&c, 14, 0, &[1.0, 1.0], &mut n).is_none());
+    assert!(ind::rsi_resume_one(&c, 14, 0, &[1.0, 1.0, 0.0], &mut n).is_none());
     assert!(ind::rsi_resume_one(&c, 14, 1, &[1.0], &mut n).is_none());
-    assert!(ind::rsi_resume_one(&c, 14, 1, &[1.0, 1.0], &mut [0.0]).is_none());
-    assert!(ind::rsi_resume_one(&c, 14, 4, &[1.0, 1.0], &mut n).is_none());
-    assert!(ind::cmo_resume_one(&c, 14, 0, &[1.0, 1.0], &mut n).is_none());
+    assert!(ind::rsi_resume_one(&c, 14, 1, &[1.0, 1.0, 0.0], &mut [0.0]).is_none());
+    assert!(ind::rsi_resume_one(&c, 14, 4, &[1.0, 1.0, 0.0], &mut n).is_none());
+    assert!(ind::cmo_resume_one(&c, 14, 0, &[1.0, 1.0, 0.0], &mut n).is_none());
     assert!(ind::cmo_resume_one(&c, 14, 1, &[1.0], &mut n).is_none());
-    assert!(ind::cmo_resume_one(&c, 14, 1, &[1.0, 1.0], &mut [0.0]).is_none());
-    assert!(ind::cmo_resume_one(&c, 14, 4, &[1.0, 1.0], &mut n).is_none());
+    assert!(ind::cmo_resume_one(&c, 14, 1, &[1.0, 1.0, 0.0], &mut [0.0]).is_none());
+    assert!(ind::cmo_resume_one(&c, 14, 4, &[1.0, 1.0, 0.0], &mut n).is_none());
     // The scalar step is bit-identical to the buffer-appending resume's single step — both the
     // value and the advanced state the next row continues from.
     let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
     let c3 = &c[..3];
     let mut rt = Vec::new();
-    let rs = ind::rsi_resume(c3, 14, 2, &[0.8, 0.5], &mut rt).unwrap();
-    let (rv, rstate) = one(&[0.8, 0.5], |n| ind::rsi_resume_one(&c, 14, 2, &[0.8, 0.5], n));
+    let rs = ind::rsi_resume(c3, 14, 2, &[0.8, 0.5, 0.0], &mut rt).unwrap();
+    let (rv, rstate) = one(&[0.8, 0.5, 0.0], |n| ind::rsi_resume_one(&c, 14, 2, &[0.8, 0.5, 0.0], n));
     assert_eq!((rv.unwrap().to_bits(), bits(&rstate)), (rt[0].to_bits(), bits(&rs)));
     let mut ct = Vec::new();
-    let cs = ind::cmo_resume(c3, 14, 2, &[0.8, 0.5], &mut ct).unwrap();
-    let (cv, cstate) = one(&[0.8, 0.5], |n| ind::cmo_resume_one(&c, 14, 2, &[0.8, 0.5], n));
+    let cs = ind::cmo_resume(c3, 14, 2, &[0.8, 0.5, 0.0], &mut ct).unwrap();
+    let (cv, cstate) = one(&[0.8, 0.5, 0.0], |n| ind::cmo_resume_one(&c, 14, 2, &[0.8, 0.5, 0.0], n));
     assert_eq!((cv.unwrap().to_bits(), bits(&cstate)), (ct[0].to_bits(), bits(&cs)));
     // Degenerate windows: RSI flat-loss → 100, CMO flat-window → 0.
-    assert_eq!(ind::rsi_resume_one(&[10.0, 11.0], 14, 1, &[1.0, 0.0], &mut n), Some(100.0));
-    assert_eq!(ind::cmo_resume_one(&[10.0, 10.0], 14, 1, &[0.0, 0.0], &mut n), Some(0.0));
+    assert_eq!(ind::rsi_resume_one(&[10.0, 11.0], 14, 1, &[1.0, 0.0, 0.0], &mut n), Some(100.0));
+    assert_eq!(ind::cmo_resume_one(&[10.0, 10.0], 14, 1, &[0.0, 0.0, 0.0], &mut n), Some(0.0));
 }
 
 #[test]
@@ -246,18 +246,18 @@ fn scalar_resume_one_guards_and_inline_branches() {
     };
     assert!(sarext(1, &[1.0; 7], &mut n[..7]).is_none()); // row < 2
     assert!(sarext(2, &[1.0; 6], &mut n[..7]).is_none()); // short state
-    assert!(ind::plus_dm_resume_one(&h, &l, 14, 0, &[1.0], &mut n[..1]).is_none());
-    assert!(ind::minus_dm_resume_one(&h, &l, 14, 0, &[1.0], &mut n[..1]).is_none());
-    assert!(ind::plus_di_resume_one(&h, &l, &c, 14, 0, &s2, &mut n[..2]).is_none());
-    assert!(ind::minus_di_resume_one(&h, &l, &c, 14, 0, &s2, &mut n[..2]).is_none());
-    assert!(ind::dx_resume_one(&h, &l, &c, 14, 0, &[1.0; 4], &mut n[..4]).is_none());
-    assert!(ind::adx_resume_one(&h, &l, &c, 14, 0, &[1.0; 4], &mut n[..4]).is_none());
-    assert!(ind::adxr_resume_one(&h, &l, &c, 14, 0, &[1.0; 17], &mut n[..17]).is_none());
+    assert!(ind::plus_dm_resume_one(&h, &l, 14, 0, &[0.0; 2], &mut n[..2]).is_none());
+    assert!(ind::minus_dm_resume_one(&h, &l, 14, 0, &[0.0; 2], &mut n[..2]).is_none());
+    assert!(ind::plus_di_resume_one(&h, &l, &c, 14, 0, &[0.0; 4], &mut n[..4]).is_none());
+    assert!(ind::minus_di_resume_one(&h, &l, &c, 14, 0, &[0.0; 4], &mut n[..4]).is_none());
+    assert!(ind::dx_resume_one(&h, &l, &c, 14, 0, &[0.0; 5], &mut n[..5]).is_none());
+    assert!(ind::adx_resume_one(&h, &l, &c, 14, 0, &[0.0; 5], &mut n[..5]).is_none());
+    assert!(ind::adxr_resume_one(&h, &l, &c, 14, 0, &[0.0; 18], &mut n[..18]).is_none());
     assert!(ind::pvt_resume_one(&c, &v, 0, &s2, &mut n[..2]).is_none());
     assert!(ind::nvi_resume_one(&c, &v, 0, &[1.0; 3], &mut n[..3]).is_none());
     assert!(ind::pvi_resume_one(&c, &v, 0, &[1.0; 3], &mut n[..3]).is_none());
     assert!(ind::efi_resume_one(&c, &v, 13, 0, &s2, &mut n[..2]).is_none());
-    assert!(ind::tsi_resume_one(&c, 25, 13, 0, &[1.0; 5], &mut n[..5]).is_none());
+    assert!(ind::tsi_resume_one(&c, 25, 13, 0, &[1.0; 6], &mut n[..6]).is_none());
     assert!(ind::mass_index_resume_one(&h, &l, 9, 0, &[1.0], &mut n[..1]).is_none()); // short
     assert!(ind::wad_resume_one(&h, &l, &c, 0, &s2, &mut n[..2]).is_none());
     assert!(
@@ -277,7 +277,8 @@ fn scalar_resume_one_guards_and_inline_branches() {
     });
     assert_eq!(obv, Some(100.0));
     // adxr period == 1: trailing window length 1 -> oldest adx is the current row's.
-    assert!(ind::adxr_resume_one(&h, &l, &c, 1, 30, &[1.0; 4], &mut n[..4]).is_some());
+    let adxr = ind::adxr_final_state(&h[..30], &l[..30], &c[..30], 1).unwrap();
+    assert!(ind::adxr_resume_one(&h, &l, &c, 1, 30, &adxr, &mut n[..adxr.len()]).is_some());
     // sarext offset-on-reverse nudge, both reversal arms (state[0]=is_long, [4]=sar):
     let hh = [200.0, 200.0, 200.0];
     let ll = [50.0, 50.0, 50.0];

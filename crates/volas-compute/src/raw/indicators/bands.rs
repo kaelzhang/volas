@@ -23,7 +23,13 @@ pub fn boll_lower(close: &[f64], period: usize, times: f64, origin: usize) -> Ve
 
 /// Bollinger Band Width (`4 * std / ma`).
 pub fn bbw(close: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    kernels::rolling_dispersion_pass(close, period, 0, origin, &mut (), |m, s| 4.0 * s / m)
+    kernels::rolling_dispersion_pass(close, period, 0, origin, &mut (), bbw_value)
+}
+
+/// Bollinger Band Width from a window's mean and standard deviation.
+#[inline]
+pub fn bbw_value(mean: f64, std: f64) -> f64 {
+    crate::range::product_ratio(std, 4.0, mean)
 }
 
 /// Historical Volatility: the sample (ddof = 1) standard deviation of the one-bar log
@@ -50,36 +56,64 @@ pub fn hv_pass<S: crate::pass::StateSink>(close: &[f64], period: usize, annualiz
 /// (tested exactly; TA-Lib's `|h+l| < 1e-14` would take every bar of prices below
 /// about `1e-14` for one) falls back to the bare high/low (TA-Lib's guard).
 #[inline(never)]
-fn accbands_raw(high: &[f64], low: &[f64], upper: bool) -> Vec<f64> {
-    // A missing original price always yields NaN here: its sum cannot enter the
-    // zero guard, and an infinite difference divided by an infinite sum is NaN.
-    // No extra admission mask is needed. Keep this one call per column outside
-    // the SMA's register frame so the original eight-row loop stays vectorised.
-    (0..high.len()).map(|i| accband_edge(high[i], low[i], upper)).collect()
+fn accbands_raw<const BOUNDED: bool>(high: &[f64], low: &[f64], upper: bool) -> (Vec<f64>, bool) {
+    let mut witness = crate::missing::Finiteness::default();
+    let raw = (0..high.len()).map(|i| {
+        let edge = accband_edge::<BOUNDED>(high[i], low[i], upper);
+        if !BOUNDED { witness.record(edge); }
+        edge
+    }).collect();
+    (raw, witness.all_finite())
 }
 
-/// One bar's raw Acceleration Band edge (see [`accbands_raw`]). Its factor is of
-/// degree 0 in the prices: formed from them fitted into range
-/// ([`crate::range::fitted`]), so finite prices whose sum or spread would overflow
-/// still give their edge.
-#[inline]
-fn accband_edge(high: f64, low: f64, upper: bool) -> f64 {
+#[inline(always)]
+fn accband_base_factor<const BOUNDED: bool>(high: f64, low: f64, upper: bool) -> (f64, f64) {
     let [h, l] = crate::range::fitted::<2, _>([high, low]);
     let sum = h + l;
-    if sum == 0.0 {
-        if upper {
-            high
-        } else {
-            low
-        }
+    let factor = if BOUNDED {
+        if sum == 0.0 { 0.0 } else { 4.0 * (h - l) / sum }
+    } else if sum == 0.0 || sum.is_subnormal() {
+        accband_small_sum(high, low)
     } else {
-        let factor = 4.0 * (h - l) / sum;
-        if upper {
-            high * (1.0 + factor)
-        } else {
-            low * (1.0 - factor)
-        }
+        crate::range::product_ratio(h - l, 4.0, sum)
+    };
+    if upper { (high, 1.0 + factor) } else { (low, 1.0 - factor) }
+}
+
+#[cold]
+#[inline(never)]
+fn accband_small_sum(high: f64, low: f64) -> f64 {
+    let sum = high + low;
+    if sum == 0.0 { 0.0 } else { crate::range::product_ratio(high - low, 4.0, sum) }
+}
+
+#[inline]
+fn accband_edge<const BOUNDED: bool>(high: f64, low: f64, upper: bool) -> f64 {
+    let (base, factor) = accband_base_factor::<BOUNDED>(high, low, upper);
+    base * factor
+}
+
+fn accband_wide(high: f64, low: f64, upper: bool) -> crate::range::Wide {
+    use crate::range::Wide;
+    let (base, factor) = accband_base_factor::<false>(high, low, upper);
+    let value = base * factor;
+    if value.is_finite() { Wide::of(value) } else { Wide::of(base).mul(Wide::of(factor)) }
+}
+
+/// Batch pass for either outer edge. Use a proven input magnitude band
+/// when the caller already has one, so every intermediate stays in range.
+#[allow(clippy::too_many_arguments)]
+pub fn accbands_band_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], period: usize, origin: usize, upper: bool, within_band: bool, states: &mut S) -> Vec<f64> {
+    let (raw, finite) = if within_band {
+        accbands_raw::<true>(high, low, upper)
+    } else {
+        accbands_raw::<false>(high, low, upper)
+    };
+    let mut out = kernels::sma_internal_pass(&raw, period, origin, states);
+    if !finite {
+        crate::range::repair_wide_means(&mut out, period, |i| accband_wide(high[i], low[i], upper));
     }
+    out
 }
 
 /// Acceleration Bands middle (TA-Lib ACCBANDS middle) — the SMA of close, identical
@@ -95,8 +129,7 @@ pub fn accbands_upper(high: &[f64], low: &[f64], period: usize, origin: usize) -
 
 /// Batch computation with terminal-state publication.
 pub fn accbands_upper_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
-    let raw = accbands_raw(high, low, true);
-    kernels::sma_internal_pass(&raw, period, origin, states)
+    accbands_band_pass(high, low, period, origin, true, false, states)
 }
 
 /// Acceleration Bands lower (TA-Lib ACCBANDS lower) — SMA of the raw lower edge.
@@ -106,8 +139,7 @@ pub fn accbands_lower(high: &[f64], low: &[f64], period: usize, origin: usize) -
 
 /// Batch computation with terminal-state publication.
 pub fn accbands_lower_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
-    let raw = accbands_raw(high, low, false);
-    kernels::sma_internal_pass(&raw, period, origin, states)
+    accbands_band_pass(high, low, period, origin, false, false, states)
 }
 
 // ---------------------------------------------------------------------------
@@ -154,7 +186,7 @@ pub fn boll_band_step(
     Some(match line {
         BollLine::Upper => ma + times * std,
         BollLine::Lower => ma - times * std,
-        BollLine::Width => 4.0 * std / ma,
+        BollLine::Width => bbw_value(ma, std),
     })
 }
 
@@ -222,6 +254,9 @@ pub fn accbands_band_step(
     if row >= high.len() {
         return None;
     }
-    kernels::sma_internal_step(period, row, |j| accband_edge(high[j], low[j], upper), state, next)
+    let value = kernels::sma_internal_step(period, row, |j| accband_edge::<false>(high[j], low[j], upper), state, next)?;
+    Some(if value.is_finite() || row + 1 < period { value } else {
+        crate::range::wide_mean((row + 1 - period..=row).map(|i| accband_wide(high[i], low[i], upper)), period)
+    })
 }
 }

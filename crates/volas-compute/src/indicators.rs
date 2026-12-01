@@ -235,6 +235,7 @@ on_complete_rows! { resume:
     kama_resume(data; period: usize; from, state) -> Option<Vec<f64>>;
     kdj_resume(high, low, close; period_rsv: usize, period_k: usize, period_d: usize, line:
         KdjLine; from, state) -> Option<Vec<f64>>;
+    kcw_resume(close, high, low; ema_period: usize, atr_period: usize, mult: f64; from, state) -> Option<Vec<f64>>;
     keltner_band_resume(close, high, low; ema_period: usize, atr_period: usize, mult: f64,
         upper: bool; from, state) -> Option<Vec<f64>>;
     macd_resume(close; fast: usize, slow: usize; from, state) -> Vec<f64> = total;
@@ -275,12 +276,14 @@ on_complete_rows! { step:
     adx_resume_one(high, low, close; period: usize)
     adxr_resume_one(high, low, close; period: usize)
     atr_resume_one(high, low, close; period: usize)
+    natr_resume_one(high, low, close; period: usize)
     cmo_resume_one(close; period: usize)
     dema_resume_one(data; period: usize)
     dx_resume_one(high, low, close; period: usize)
     efi_resume_one(close, volume; n: usize)
     ema_resume_one(data; period: usize)
     kama_resume_one(data; period: usize)
+    kcw_resume_one(close, high, low; ema_period: usize, atr_period: usize, mult: f64)
     keltner_band_resume_one(close, high, low; ema_period: usize, atr_period: usize, mult: f64,
         upper: bool)
     macd_resume_one(close; fast: usize, slow: usize)

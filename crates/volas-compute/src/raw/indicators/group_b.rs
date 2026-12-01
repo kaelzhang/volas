@@ -41,42 +41,96 @@ fn sum_ratios(a: &[f64], b: &[f64], n: usize, scale: f64) -> Vec<f64> {
 /// `+VI = Σₙ(+VM) / Σₙ(TR)`, `−VI = Σₙ(−VM) / Σₙ(TR)`. `plus` selects the +VI line.
 /// Source: StockCharts ChartSchool / Wikipedia — Vortex Indicator.
 pub fn vortex(high: &[f64], low: &[f64], close: &[f64], n: usize, plus: bool, origin: usize) -> Vec<f64> {
+    vortex_with([high, low, close], n, plus, origin, false)
+}
+
+/// Vortex from prices with an optional bound on every term and window sum.
+pub fn vortex_with([high, low, close]: [&[f64]; 3], n: usize, plus: bool, origin: usize, bounded: bool) -> Vec<f64> {
     let len = high.len();
     let tr = super::tr(high, low, close); // NaN at bar 0
     let vm: Vec<f64> = (0..len)
         .map(|i| {
             if i == 0 {
                 f64::NAN
-            } else if plus {
-                missing::term(&[high[i], low[i - 1]], (high[i] - low[i - 1]).abs())
             } else {
-                missing::term(&[low[i], high[i - 1]], (low[i] - high[i - 1]).abs())
+                vortex_movement(high, low, i, plus, 1.0)
             }
         })
         .collect();
     let mean_vm = rolling_mean(&vm, n, origin);
     let mean_tr = rolling_mean(&tr, n, origin);
-    sum_ratios(&mean_vm, &mean_tr, n, 1.0)
+    if bounded {
+        return sum_ratios(&mean_vm, &mean_tr, n, 1.0);
+    }
+    (0..len).map(|i| {
+        let (vm, tr) = (mean_vm[i], mean_tr[i]);
+        if vm.is_infinite() | tr.is_infinite() {
+            vortex_wide([high, low, close], i + 1 - n..=i, n, plus)
+        } else {
+            sum_ratio(vm, tr, n)
+        }
+    }).collect()
+}
+
+#[inline(always)]
+fn vortex_movement(high: &[f64], low: &[f64], i: usize, plus: bool, scale: f64) -> f64 {
+    let [a, b] = if plus { [high[i], low[i - 1]] } else { [low[i], high[i - 1]] };
+    missing::term(&[a, b], (a * scale - b * scale).abs())
+}
+
+#[cold]
+#[inline(never)]
+fn vortex_wide([high, low, close]: [&[f64]; 3], rows: std::ops::RangeInclusive<usize>, n: usize, plus: bool) -> f64 {
+    let ([vm, tr], _) = crate::range::difference_sums(rows, |i, scale| {
+        [vortex_movement(high, low, i, plus, scale),
+         super::tr_scaled([high[i], low[i], close[i - 1]], scale)]
+    });
+    sum_ratio(vm.mean(n as f64), tr.mean(n as f64), n)
 }
 
 /// BRAR — AR (人气指标) = `Σₙ(H − O) / Σₙ(O − L) × 100`. `H − O` and `O − L` are always ≥ 0.
 /// Source: 通达信 / MBA智库 — 人气意愿指标 (BRAR).
 pub fn brar_ar(open: &[f64], high: &[f64], low: &[f64], n: usize, origin: usize) -> Vec<f64> {
     let len = high.len();
-    let ho: Vec<f64> = (0..len).map(|i| missing::term(&[high[i], open[i]], high[i] - open[i])).collect();
-    let ol: Vec<f64> = (0..len).map(|i| missing::term(&[open[i], low[i]], open[i] - low[i])).collect();
-    let (m_ho, m_ol) = (rolling_mean(&ho, n, origin), rolling_mean(&ol, n, origin));
-    sum_ratios(&m_ho, &m_ol, n, 100.0)
+    let reads = |i| [high[i], low[i], open[i]];
+    brar(len, n, origin, 0, |i, scale| {
+        let [h, l, o] = reads(i).map(|x: f64| x * scale);
+        [missing::term(&[h, o], h - o), missing::term(&[o, l], o - l)]
+    })
 }
 
 /// BRAR — BR (意愿指标) = `Σₙ max(0, H − Cᵧ) / Σₙ max(0, Cᵧ − L) × 100`, `Cᵧ` = prior close.
 /// The `max(0, …)` clamp is the 通达信 convention (a high below — or low above — the prior
 /// close contributes nothing). Source: 通达信 / MBA智库 — 人气意愿指标 (BRAR).
 pub fn brar_br(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize) -> Vec<f64> {
-    let len = high.len();
-    let (up, dn): (Vec<f64>, Vec<f64>) = (0..len).map(|i| br_terms(high, low, close, i).into()).unzip();
-    let (m_up, m_dn) = (rolling_mean(&up, n, origin), rolling_mean(&dn, n, origin));
-    sum_ratios(&m_up, &m_dn, n, 100.0)
+    brar(high.len(), n, origin, 1, |i, scale| br_terms(high, low, close, i, scale))
+}
+
+fn brar(len: usize, n: usize, origin: usize, start: usize, terms: impl Fn(usize, f64) -> [f64; 2]) -> Vec<f64> {
+    let (up, down): (Vec<_>, Vec<_>) = (0..len).map(|i| terms(i, 1.0).into()).unzip();
+    let (up, down) = (rolling_mean(&up, n, origin), rolling_mean(&down, n, origin));
+    up.iter().zip(&down).enumerate().map(|(i, (&a, &b))| {
+        let [a, b] = if a.is_finite() && b.is_finite() {
+            [a, b]
+        } else {
+            wide_window_means(n, i, start, &terms)
+        };
+        sum_ratio(a, b, n) * 100.0
+    }).collect()
+}
+
+/// Recover a pair of means in the same fitted price scale. Six weighted
+/// terms of two prices each fit, as does an unweighted price difference.
+#[cold]
+#[inline(never)]
+fn wide_window_means(n: usize, row: usize, start: usize, terms: impl Fn(usize, f64) -> [f64; 2]) -> [f64; 2] {
+    if n == 0 || row + 1 < n || row + 1 - n < start {
+        return [f64::NAN; 2];
+    }
+    let scale = crate::range::fit(n.saturating_mul(16));
+    let rows = (row + 1 - n..=row).map(|i| terms(i, scale));
+    let [up, down] = crate::accum::Csum::of_rows(rows);
+    [up.mean(n as f64), down.mean(n as f64)]
 }
 
 /// VR 成交量比率 = `(UVS + ½·PVS) / (DVS + ½·PVS) × 100` over `n` bars, where UVS / DVS / PVS
@@ -189,7 +243,24 @@ pub fn relative_vigor_pass_with<S: crate::pass::StateSink>(open: &[f64],
     let num = kernels::sma_internal_pass(&swma4(&co, bounded), n, origin, &mut a);
     let den = kernels::sma_internal_pass(&swma4(&hl, bounded), n, origin, &mut b);
     states.compose(len, &[&a, &b], |_, _| {});
-    (0..len).map(|i| num[i] / den[i]).collect()
+    if bounded {
+        (0..len).map(|i| num[i] / den[i]).collect()
+    } else {
+        (0..len).map(|i| rvi_ratio([num[i], den[i]], [open, high, low, close], n, i)).collect()
+    }
+}
+
+#[inline]
+fn rvi_ratio([num, den]: [f64; 2], [open, high, low, close]: [&[f64]; 4], n: usize, row: usize) -> f64 {
+    if num.is_finite() && den.is_finite() {
+        return num / den;
+    }
+    let [num, den] = wide_window_means(n, row, 3, |i, scale| {
+        let diff = |l: f64, r: f64| missing::term(&[l, r], l * scale - r * scale);
+        [resume::swma4_at(|j| diff(close[j], open[j]), i),
+         resume::swma4_at(|j| diff(high[j], low[j]), i)]
+    });
+    num / den
 }
 
 /// RVI signal line = `swma4(RVI)`. Source: Fidelity / MetaTrader — Relative Vigor Index.
@@ -322,14 +393,38 @@ fn wad_totals(high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> (Vec<f
     let n = close.len();
     let (high, low) = (&high[..n], &low[..n]);
     let step = |i: usize| wad_step(high[i], low[i], close[i], close[i - 1]);
-    crate::range::totals(n, 0.0, bounded, step, |acc, i| acc.add(step(i)))
+    crate::range::totals(n, 0.0, bounded, step, |acc, i| {
+        wad_add(acc, high[i], low[i], close[i], close[i - 1]);
+    })
 }
 
 /// One WAD increment vs the prior close.
+#[inline(always)]
 fn wad_step(h: f64, l: f64, c: f64, prev_c: f64) -> f64 {
     let rising = c > prev_c;
-    let reference = std::hint::select_unpredictable(rising, prev_c.min(l), prev_c.max(h));
+    let reference = wad_reference(h, l, prev_c, rising);
     std::hint::select_unpredictable(rising | (c < prev_c), c - reference, 0.0)
+}
+
+#[inline(always)]
+fn wad_reference(h: f64, l: f64, prev_c: f64, rising: bool) -> f64 {
+    std::hint::select_unpredictable(rising, prev_c.min(l), prev_c.max(h))
+}
+
+#[inline(always)]
+fn wad_add(acc: &mut Total, h: f64, l: f64, c: f64, prev_c: f64) {
+    let increment = wad_step(h, l, c, prev_c);
+    if increment.is_finite() {
+        acc.add(increment);
+    } else {
+        wad_add_wide(acc, c, wad_reference(h, l, prev_c, c > prev_c));
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn wad_add_wide(acc: &mut Total, price: f64, reference: f64) {
+    acc.advance(|[total], scale| [total + (price * scale - reference * scale)]);
 }
 
 /// `[wad, prev_close]` after a full [`wad`] — `None` for an empty series.
@@ -356,7 +451,7 @@ pub fn wad_resume(
     let mut prev = state[2];
     out.reserve(close.len().saturating_sub(from));
     for i in from..close.len() {
-        acc.add(wad_step(high[i], low[i], close[i], prev));
+        wad_add(&mut acc, high[i], low[i], close[i], prev);
         out.push(acc.value());
         prev = close[i];
     }
@@ -452,101 +547,6 @@ fn mike_value(typ: f64, hi: f64, lo: f64, line: MikeLine) -> f64 {
         MikeLine::MidS => typ - (hi - lo),
         MikeLine::StrongS => mike_strong_value(lo, hi),
     }
-}
-
-/// Keltner Channel band (modern convention): `EMA(close, ema_period) ± mult · ATR(atr_period)`.
-/// `upper` selects the `+` band. The middle line is just `EMA(close)`, so callers emit that
-/// via `ema` directly. Source: StockCharts ChartSchool — Keltner Channels.
-pub fn keltner_band(
-    close: &[f64],
-    high: &[f64],
-    low: &[f64],
-    ema_period: usize,
-    atr_period: usize,
-    mult: f64,
-    upper: bool,
-) -> Vec<f64> {
-    let ema = super::ema(close, ema_period);
-    let atr = super::atr(high, low, close, atr_period);
-    let sign = if upper { 1.0 } else { -1.0 };
-    (0..close.len()).map(|i| ema[i] + sign * mult * atr[i]).collect()
-}
-
-/// Keltner Channel Width (TradingView `ta.kcw`): the channel span normalized by
-/// the basis, `(upper - lower) / middle = 2·mult·ATR(atr_period) / EMA(ema_period)`.
-/// This is the width of volas's OWN Keltner Channel (EMA basis + ATR range), so
-/// `kcw` always equals `(keltner.upper - keltner.lower) / keltner` for the same
-/// parameters. Pine's `ta.kcw` uses an EMA-of-range basis instead of ATR — a
-/// documented divergence that keeps volas's Keltner family internally consistent.
-pub fn kcw(
-    close: &[f64],
-    high: &[f64],
-    low: &[f64],
-    ema_period: usize,
-    atr_period: usize,
-    mult: f64,
-) -> Vec<f64> {
-    let ema = super::ema(close, ema_period);
-    let atr = super::atr(high, low, close, atr_period);
-    (0..close.len()).map(|i| kcw_value(ema[i], atr[i], mult)).collect()
-}
-
-/// One KCW value from the row's EMA and ATR: `2·mult·ATR/EMA`, NaN where the EMA is 0 —
-/// the one formula the full kernel and the resumed rows share.
-#[inline]
-pub fn kcw_value(ema: f64, atr: f64, mult: f64) -> f64 {
-    if ema != 0.0 {
-        2.0 * mult * atr / ema
-    } else {
-        f64::NAN
-    }
-}
-
-/// Keltner band state `[ema, atr]` after a full compute, or `None` before both seed. The
-/// middle line reuses `ema_final_state`. Source: StockCharts ChartSchool — Keltner Channels.
-pub fn keltner_band_final_state(
-    close: &[f64],
-    high: &[f64],
-    low: &[f64],
-    ema_period: usize,
-    atr_period: usize,
-) -> Option<Vec<f64>> {
-    let e = super::ema_final_state(close, ema_period)?;
-    let a = super::atr_final_state(high, low, close, atr_period)?;
-    Some(vec![e[0], a[0]])
-}
-
-/// Resume a Keltner band over `[from, n)` by composing the EMA and ATR resumes — bit-identical
-/// to a full recompute. `None` at `from == 0` (the ATR resume declines).
-// One parameter per series/state the resume reads; a struct would only repackage them.
-#[allow(clippy::too_many_arguments)]
-/// Appends rows `[from, n)` to `out` and returns the carried state.
-pub fn keltner_band_resume(
-    close: &[f64],
-    high: &[f64],
-    low: &[f64],
-    ema_period: usize,
-    atr_period: usize,
-    mult: f64,
-    upper: bool,
-    from: usize,
-    state: &[f64],
-    out: &mut Vec<f64>,
-) -> Option<Vec<f64>> {
-    let at = out.len();
-    // the EMA's state, then the ATR's: a state that is not the pair is declined
-    let [ema, atr_state] = state else { return None };
-    let e_state = super::ema_resume(close, ema_period, from, std::array::from_ref(ema), out);
-    let mut atr = Vec::new();
-    let Some(a_state) = super::atr_resume(high, low, close, atr_period, from, std::slice::from_ref(atr_state), &mut atr) else {
-        out.truncate(at);
-        return None;
-    };
-    let sign = if upper { 1.0 } else { -1.0 };
-    for (e, a) in out[at..].iter_mut().zip(atr) {
-        *e += sign * mult * a;
-    }
-    Some(vec![e_state[0], a_state[0]])
 }
 
 /// Stochastic Momentum Index (Blau / LazyBear): `HH`/`LL` = k-day high/low; `D = C − (HH+LL)/2`,
@@ -667,162 +667,140 @@ pub fn ttm_squeeze_on(
     let sd = super::stddev(close, n, 1.0, origin);
     let tr = super::tr(high, low, close);
     let atr = kernels::sma_internal(&tr, n, origin); // SMA of TR (skips the leading-NaN tr[0])
-    (0..len)
-        .map(|i| {
-            let bb_u = sma[i] + bb_mult * sd[i];
-            let bb_l = sma[i] - bb_mult * sd[i];
-            let kc_u = sma[i] + kc_mult * atr[i];
-            let kc_l = sma[i] - kc_mult * atr[i];
-            if bb_u.is_nan() || kc_u.is_nan() {
-                f64::NAN
-            } else if bb_l > kc_l && bb_u < kc_u {
-                1.0
-            } else {
-                0.0
-            }
-        })
-        .collect()
+    (0..len).map(|i| {
+        if atr[i].is_infinite() {
+            squeeze_on_wide([high, low, close], i + 1 - n..=i, n, [sma[i], sd[i]], [bb_mult, kc_mult])
+        } else {
+            squeeze_on_value([sma[i], sd[i], atr[i]], [bb_mult, kc_mult])
+        }
+    }).collect()
 }
 
-/// One Supertrend recurrence step: tighten the bands against the prior bar, then flip the
-/// trend (`+1` up / `−1` down) on a close crossing the relevant band. Returns the new
-/// `(trend, final_upper, final_lower)`. Source: TradingView — Supertrend.
-// One parameter per band/state input the step folds; a struct would only repackage them.
-#[allow(clippy::too_many_arguments)]
-fn supertrend_step(
-    hl2: f64,
-    atr: f64,
-    close: f64,
-    mult: f64,
-    prev_trend: f64,
-    prev_fu: f64,
-    prev_fl: f64,
-    prev_close: f64,
-) -> (f64, f64, f64) {
-    let (bu, bl) = (hl2 + mult * atr, hl2 - mult * atr);
-    let fu = if bu < prev_fu || prev_close > prev_fu { bu } else { prev_fu };
-    let fl = if bl > prev_fl || prev_close < prev_fl { bl } else { prev_fl };
-    let trend = if prev_trend < 0.0 {
-        if close > fu { 1.0 } else { -1.0 }
-    } else if close < fl {
-        -1.0
-    } else {
+#[inline]
+fn squeeze_on_value([basis, sd, mean_tr]: [f64; 3], [bb_mult, kc_mult]: [f64; 2]) -> f64 {
+    let bb_u = basis + bb_mult * sd;
+    let bb_l = basis - bb_mult * sd;
+    let kc_u = basis + kc_mult * mean_tr;
+    let kc_l = basis - kc_mult * mean_tr;
+    if bb_u.is_nan() || kc_u.is_nan() {
+        f64::NAN
+    } else if bb_l > kc_l && bb_u < kc_u {
         1.0
-    };
-    (trend, fu, fl)
-}
-
-/// The Supertrend output at a bar given its `(trend, final_upper, final_lower)`: the line
-/// (lower band in an up-trend, upper band in a down-trend) or the trend direction.
-fn supertrend_out(trend: f64, fu: f64, fl: f64, want_direction: bool) -> f64 {
-    if want_direction {
-        trend
-    } else if trend > 0.0 {
-        fl
     } else {
-        fu
+        0.0
     }
 }
 
-/// Supertrend (TradingView): `hl2 ± mult·ATR` bands, recursively tightened and flipped into a
-/// single trailing line. `want_direction` returns the `+1`/`−1` trend instead of the line.
-/// Source: TradingView — Supertrend.
+#[cold]
+#[inline(never)]
+fn squeeze_on_wide(
+    bars: [&[f64]; 3], rows: std::ops::RangeInclusive<usize>, n: usize,
+    [basis, sd]: [f64; 2], factors: [f64; 2],
+) -> f64 {
+    let (tr, scale) = super::tr_window_sum(bars, rows);
+    squeeze_on_value([basis * scale, sd * scale, tr.mean(n as f64)], factors)
+}
+
+/// Supertrend's trailing bands, trend and most recent close.
+#[derive(Clone, Copy)]
+struct Supertrend {
+    trend: f64,
+    upper: f64,
+    lower: f64,
+    close: f64,
+}
+
+impl Supertrend {
+    fn seed(mid: f64, atr: super::Atr, mult: f64, close: f64) -> Self {
+        Self { trend: -1.0, upper: super::band_value(atr, mid, mult),
+            lower: super::band_value(atr, mid, -mult), close }
+    }
+
+    /// Tighten the bands against the prior bar and flip on a close crossing.
+    #[inline]
+    fn step(self, mid: f64, atr: super::Atr, mult: f64, close: f64) -> Self {
+        let upper = super::band_value(atr, mid, mult);
+        let lower = super::band_value(atr, mid, -mult);
+        let upper = if upper < self.upper || self.close > self.upper { upper } else { self.upper };
+        let lower = if lower > self.lower || self.close < self.lower { lower } else { self.lower };
+        let trend = if self.trend < 0.0 {
+            if close > upper { 1.0 } else { -1.0 }
+        } else if close < lower {
+            -1.0
+        } else {
+            1.0
+        };
+        Self { trend, upper, lower, close }
+    }
+
+    fn value(self, want_direction: bool) -> f64 {
+        if want_direction { self.trend } else if self.trend > 0.0 { self.lower } else { self.upper }
+    }
+
+    fn state(self) -> [f64; 4] {
+        [self.trend, self.upper, self.lower, self.close]
+    }
+}
+
+/// Supertrend's batch/capture fold reads the ATR before it is rounded.
+fn supertrend_fold(
+    [h, l, c]: [&[f64]; 3], period: usize, mult: f64, mut emit: impl FnMut(usize, Supertrend),
+) -> Option<(Supertrend, super::Atr)> {
+    let mut prev: Option<Supertrend> = None;
+    let atr = super::atr_fold(h, l, c, period, |i, atr| {
+        let mid = crate::range::midpoint(h[i], l[i]);
+        let close = c[i];
+        let line = if let Some(state) = prev { state.step(mid, atr, mult, close) }
+                   else { Supertrend::seed(mid, atr, mult, close) };
+        emit(i, line);
+        prev = Some(line);
+    })?;
+    Some((prev?, atr))
+}
+
+/// Supertrend (TradingView): `hl2 ± mult·ATR` bands tightened into a trailing line.
+/// With `want_direction`, emit the `+1` or `−1` trend.
 pub fn supertrend(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    period: usize,
-    mult: f64,
-    want_direction: bool,
+    high: &[f64], low: &[f64], close: &[f64], period: usize, mult: f64, want_direction: bool,
 ) -> Vec<f64> {
-    let len = close.len();
-    let mut out = vec![f64::NAN; len];
-    let atr = super::atr(high, low, close, period);
-    if period == 0 || period >= len {
-        return out; // ATR never seeds
-    }
-    let hl2 = |i: usize| crate::range::midpoint(high[i], low[i]);
-    // Seed at the first ATR-valid bar: trend starts down (the upper band), per TradingView.
-    let (mut trend, mut fu, mut fl, mut pc) = (
-        -1.0_f64,
-        hl2(period) + mult * atr[period],
-        hl2(period) - mult * atr[period],
-        close[period],
-    );
-    out[period] = supertrend_out(trend, fu, fl, want_direction);
-    for i in (period + 1)..len {
-        let step = supertrend_step(hl2(i), atr[i], close[i], mult, trend, fu, fl, pc);
-        (trend, fu, fl) = step;
-        out[i] = supertrend_out(trend, fu, fl, want_direction);
-        pc = close[i];
-    }
+    let mut out = vec![f64::NAN; close.len()];
+    supertrend_fold([high, low, close], period, mult, |i, line| out[i] = line.value(want_direction));
     out
 }
 
-/// `[trend, final_upper, final_lower, prev_close, atr]` after a full [`supertrend`], or `None`
-/// before the ATR seeds. The shared state for both the line and direction sub-commands.
+/// Capture the trailing bands, trend, last close and ATR continuation word.
 pub fn supertrend_final_state(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    period: usize,
-    mult: f64,
+    high: &[f64], low: &[f64], close: &[f64], period: usize, mult: f64,
 ) -> Option<Vec<f64>> {
-    let len = close.len();
-    // `atr_final_state` already declines (returns None) when `period >= len`, so reaching here
-    // guarantees `period < len` — the seed index is in range.
-    let atr_end = super::atr_final_state(high, low, close, period)?;
-    let atr = super::atr(high, low, close, period);
-    let hl2 = |i: usize| crate::range::midpoint(high[i], low[i]);
-    let (mut trend, mut fu, mut fl, mut pc) = (
-        -1.0_f64,
-        hl2(period) + mult * atr[period],
-        hl2(period) - mult * atr[period],
-        close[period],
-    );
-    for i in (period + 1)..len {
-        let step = supertrend_step(hl2(i), atr[i], close[i], mult, trend, fu, fl, pc);
-        (trend, fu, fl) = step;
-        pc = close[i];
-    }
-    Some(vec![trend, fu, fl, close[len - 1], atr_end[0]])
+    let (line, atr) = supertrend_fold([high, low, close], period, mult, |_, _| {})?;
+    let mut state = line.state().to_vec();
+    state.push(atr.0);
+    Some(state)
 }
 
-/// Resume [`supertrend`] over `[from, n)` by advancing the carried trend / bands with the ATR
-/// resume — bit-identical to a full recompute. `None` at `from == 0` (the ATR resume declines).
-// One parameter per series/state the resume reads; a struct would only repackage them.
+/// Resume Supertrend from its trailing bands and ATR continuation word.
 #[allow(clippy::too_many_arguments)]
-/// Appends rows `[from, n)` to `out` and returns the carried state.
 pub fn supertrend_resume(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    period: usize,
-    mult: f64,
-    want_direction: bool,
-    from: usize,
-    state: &[f64],
-    out: &mut Vec<f64>,
+    high: &[f64], low: &[f64], close: &[f64], period: usize, mult: f64,
+    want_direction: bool, from: usize, state: &[f64], out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    let &[mut trend, mut fu, mut fl, mut pc, atr] = state else { return None };
-    let at = out.len();
-    let atr_new = super::atr_resume(high, low, close, period, from, &[atr], out)?;
-    let hl2 = |i: usize| crate::range::midpoint(high[i], low[i]);
-    for (v, i) in out[at..].iter_mut().zip(from..close.len()) {
-        let step = supertrend_step(hl2(i), *v, close[i], mult, trend, fu, fl, pc);
-        (trend, fu, fl) = step;
-        *v = supertrend_out(trend, fu, fl, want_direction);
-        pc = close[i];
-    }
-    Some(vec![trend, fu, fl, pc, atr_new[0]])
+    let &[trend, upper, lower, close_prev, atr] = state else { return None };
+    let mut line = Supertrend { trend, upper, lower, close: close_prev };
+    let atr = super::atr_resume_project([high, low, close], period, from, &[atr], out, |row, atr| {
+        let mid = crate::range::midpoint(high[row], low[row]);
+        line = line.step(mid, atr, mult, close[row]);
+        line.value(want_direction)
+    })?;
+    let mut state = line.state().to_vec();
+    state.push(atr[0]);
+    Some(state)
 }
 
 
 /// Scalar single-row twin of [`wad_resume`]: the cumulative Williams A/D at `row`
 /// continued from `state = [wad_{row-1}, close_{row-1}]`, the state as of `row` written
-/// into `next` — no allocation. Mirrors `wad_resume`'s single step `acc += wad_step(high[i],
-/// low[i], close[i], prev)` bit-for-bit (the same shared `wad_step`). `None` at `row == 0`,
-/// a `state` / `next` that is not two values, or `row` out of range.
+/// into `next` without allocation. Batch and scalar continuation use the same
+/// increment and total update. `None` at row zero, a mismatched state or an out-of-range row.
 pub fn wad_resume_one(
     high: &[f64],
     low: &[f64],
@@ -834,69 +812,27 @@ pub fn wad_resume_one(
     if row == 0 || state.len() != Total::WORDS + 1 || next.len() != state.len() || row >= close.len() {
         return None;
     }
-    let acc = Total::from_state(state).plus(wad_step(high[row], low[row], close[row], state[2]));
+    let mut acc = Total::from_state(state);
+    wad_add(&mut acc, high[row], low[row], close[row], state[2]);
     acc.write_state(&[close[row]], next);
     Some(acc.value())
 }
 
-/// Scalar single-row twin of [`keltner_band_resume`]: the Keltner band at `row` =
-/// `EMA(close)_{row} + sign·mult·ATR_{row}`, composed from the EMA and ATR scalar
-/// twins — no allocation. `upper` selects the `+` band, `!upper` the `−` band. State is
-/// `[ema_{row-1}, atr_{row-1}]`; the state as of `row` is written into `next`.
-/// Bit-identical to `keltner_band_resume` (the same `ema_resume_one` / `atr_resume_one`
-/// steps and the same `ema + sign·mult·atr` combine). `None` at `row == 0` (the ATR twin
-/// declines), a `state` / `next` that is not two values, or out of range.
-#[allow(clippy::too_many_arguments)]
-pub fn keltner_band_resume_one(
-    close: &[f64],
-    high: &[f64],
-    low: &[f64],
-    ema_period: usize,
-    atr_period: usize,
-    mult: f64,
-    upper: bool,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    if state.len() != 2 || next.len() != 2 {
-        return None;
-    }
-    let (ne, na) = next.split_at_mut(1);
-    let a = super::atr_resume_one(high, low, close, atr_period, row, &state[1..2], na)?;
-    let e = super::ema_resume_one(close, ema_period, row, &state[0..1], ne)?;
-    let sign = if upper { 1.0 } else { -1.0 };
-    Some(e + sign * mult * a)
-}
-
-/// Scalar single-row twin of [`supertrend_resume`]: the Supertrend output at `row`
-/// (the trailing line, or the `+1`/`−1` trend when `want_direction`) continued from
-/// `state = [trend, final_upper, final_lower, prev_close, atr]_{row-1}`, the state as of
-/// `row` written into `next` — no allocation. Advances the ATR via `atr_resume_one`, runs
-/// ONE `supertrend_step`, then emits via `supertrend_out` — bit-identical to
-/// `supertrend_resume`'s single iteration. `None` at `row == 0` (the ATR twin declines), a
-/// `state` / `next` that is not five values, or out of range.
+/// Advance Supertrend and the underlying ATR by one row.
 #[allow(clippy::too_many_arguments)]
 pub fn supertrend_resume_one(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    period: usize,
-    mult: f64,
-    want_direction: bool,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
+    high: &[f64], low: &[f64], close: &[f64], period: usize, mult: f64,
+    want_direction: bool, row: usize, state: &[f64], next: &mut [f64],
 ) -> Option<f64> {
-    if state.len() != 5 || next.len() != 5 {
+    let &[trend, upper, lower, close_prev, _] = state else { return None };
+    if next.len() != 5 {
         return None;
     }
-    let (trend, fu, fl, pc) = (state[0], state[1], state[2], state[3]);
-    let atr = super::atr_resume_one(high, low, close, period, row, &state[4..5], &mut next[4..5])?;
-    let hl2 = crate::range::midpoint(high[row], low[row]);
-    let (trend, fu, fl) = supertrend_step(hl2, atr, close[row], mult, trend, fu, fl, pc);
-    next[..4].copy_from_slice(&[trend, fu, fl, close[row]]);
-    Some(supertrend_out(trend, fu, fl, want_direction))
+    let atr = super::atr_resume_at([high, low, close], period, row, &state[4..], &mut next[4..])?;
+    let mid = crate::range::midpoint(high[row], low[row]);
+    let line = Supertrend { trend, upper, lower, close: close_prev }.step(mid, atr, mult, close[row]);
+    next[..4].copy_from_slice(&line.state());
+    Some(line.value(want_direction))
 }
 
 
@@ -911,7 +847,7 @@ mod tests {
         let close = [10.0, 11.0, 12.0];
         let mut out = vec![-0.0, f64::from_bits(0x7ff8_0000_0000_1234)];
         let before: Vec<u64> = out.iter().map(|v| v.to_bits()).collect();
-        assert!(keltner_band_resume(&close, &close, &close, 2, 2, 2.0, true, 0, &[9.0, 1.0], &mut out).is_none());
+        assert!(super::super::keltner_band_resume(&close, &close, &close, 2, 2, 2.0, true, 0, &[9.0, 1.0], &mut out).is_none());
         assert_eq!(out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), before);
     }
 

@@ -5,6 +5,9 @@
 // flip the NaN case to short. The negated form is deliberate, not a style slip.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
+use crate::range::Wide;
+use crate::raw::smoothing::ema as project_stop;
+
 /// Parabolic SAR (TA-Lib SAR). Faithful port of TA-Lib's recurrence: initial trend is
 /// chosen from the first bar's −DM1; each step trails the stop by `af·(ep − sar)`,
 /// `af` ramping by `acceleration` (capped at `maximum`) on every new extreme, resetting
@@ -127,14 +130,14 @@ fn sar_step(st: &mut [f64; 6], new_high: f64, new_low: f64, af_init: f64, maximu
             out = sar;
             af = af_init;
             ep = new_low;
-            sar = sar_limit(sar + af * (ep - sar), prev_high, new_high, false);
+            sar = sar_limit(project_stop(sar, ep, af), prev_high, new_high, false);
         } else {
             out = sar;
             if new_high > ep {
                 ep = new_high;
                 af = (af + af_init).min(maximum);
             }
-            sar = sar_limit(sar + af * (ep - sar), prev_low, new_low, true);
+            sar = sar_limit(project_stop(sar, ep, af), prev_low, new_low, true);
         }
     } else if new_high >= sar {
         is_long = true;
@@ -142,14 +145,14 @@ fn sar_step(st: &mut [f64; 6], new_high: f64, new_low: f64, af_init: f64, maximu
         out = sar;
         af = af_init;
         ep = new_high;
-        sar = sar_limit(sar + af * (ep - sar), prev_low, new_low, true);
+        sar = sar_limit(project_stop(sar, ep, af), prev_low, new_low, true);
     } else {
         out = sar;
         if new_low < ep {
             ep = new_low;
             af = (af + af_init).min(maximum);
         }
-        sar = sar_limit(sar + af * (ep - sar), prev_high, new_high, false);
+        sar = sar_limit(project_stop(sar, ep, af), prev_high, new_high, false);
     }
     *st = [is_long as u8 as f64, af, ep, sar, new_high, new_low];
     out
@@ -191,14 +194,14 @@ pub fn sarext(
 }
 
 // SAREXT state-carry: like SAR, but carry both per-direction acceleration factors —
-// `[is_long, af_long, af_short, ep, sar, prev_high, prev_low]`. The inactive direction's `af`
+// `[direction, af_long, af_short, ep, sar, prev_high, prev_low]`. The inactive direction's `af`
 // is preserved across the active run (only ramped while in that direction, reset to its init on
 // re-entry), so both must be carried for a bit-exact resume. `start_value` only steers the bar-1
 // bootstrap, so it is irrelevant to a resume (`from >= 2`) and not threaded through `*_resume`;
 // `offset_on_reverse` and the long/short accel step/cap still are. A resume at `from < 2` falls
 // back (`None`), as does `*_final_state` when `n < 2`.
 
-/// Final SAREXT state `[is_long, af_long, af_short, ep, sar, prev_high, prev_low]` after a full
+/// Final SAREXT state `[direction, af_long, af_short, ep, sar, prev_high, prev_low]` after a full
 /// [`sarext`] compute, or `None` when `n < 2`. Replays [`sarext`]'s exact recurrence and captures
 /// the loop variables as of the last bar (`n-1`) — the entering state for bar `n`.
 #[allow(clippy::too_many_arguments)]
@@ -229,7 +232,7 @@ pub fn sarext_final_state(
     Some(st.to_vec())
 }
 
-/// Resume [`sarext`] from `state = [is_long, af_long, af_short, ep, sar, prev_high, prev_low]`
+/// Resume [`sarext`] from `state = [direction, af_long, af_short, ep, sar, prev_high, prev_low]`
 /// (as of row `from - 1`) over rows `[from, n)`, bit-identical to a full recompute. `None` at
 /// `from < 2`. `start_value` is omitted (it only steers the bar-1 bootstrap, never re-run here).
 /// Reads only `high/low[from..]`; the prior bar's extremes come from the carried state.
@@ -315,53 +318,80 @@ fn sarext_seed(high: &[f64], low: &[f64], start_value: f64, p: &SarextParams) ->
 }
 
 /// One SAREXT bar — the full computation, [`sarext_final_state`], [`sarext_resume`] and
-/// [`sarext_resume_one`] all advance by it, so they cannot drift: advances `st = [is_long, af_long, af_short, ep, sar, prev_high, prev_low]` over
+/// [`sarext_resume_one`] all advance by it, so they cannot drift: advances `st = [direction, af_long, af_short, ep, sar, prev_high, prev_low]` over
 /// the bar `(new_high, new_low)` and returns the bar's signed stop.
 #[inline]
 fn sarext_step(st: &mut [f64; 7], new_high: f64, new_low: f64, p: &SarextParams) -> f64 {
-    let [l, mut af_long, mut af_short, mut ep, mut sar, prev_high, prev_low] = *st;
-    let mut is_long = l != 0.0;
-    let out;
-    if is_long {
-        if new_low <= sar {
-            is_long = false;
-            sar = sar_limit(ep, prev_high, new_high, false);
-            if p.offset_on_reverse != 0.0 {
-                sar += sar * p.offset_on_reverse;
-            }
-            out = -sar;
-            af_short = p.af_short_init;
-            ep = new_low;
-            sar = sar_limit(sar + af_short * (ep - sar), prev_high, new_high, false);
-        } else {
-            out = sar;
-            if new_high > ep {
-                ep = new_high;
-                af_long = (af_long + p.accel_long).min(p.accel_max_long);
-            }
-            sar = sar_limit(sar + af_long * (ep - sar), prev_low, new_low, true);
-        }
-    } else if new_high >= sar {
-        is_long = true;
-        sar = sar_limit(ep, prev_low, new_low, true);
-        if p.offset_on_reverse != 0.0 {
-            sar -= sar * p.offset_on_reverse;
-        }
-        out = sar;
-        af_long = p.af_long_init;
-        ep = new_high;
-        sar = sar_limit(sar + af_long * (ep - sar), prev_low, new_low, true);
-    } else {
-        out = -sar;
-        if new_low < ep {
-            ep = new_low;
-            af_short = (af_short + p.accel_short).min(p.accel_max_short);
-        }
-        sar = sar_limit(sar + af_short * (ep - sar), prev_high, new_high, false);
+    let [direction, mut af_long, mut af_short, mut ep, mut sar, prev_high, prev_low] = *st;
+    let mut is_long = direction > 0.0;
+    // Ordinary direction words are 0 and 1. An oversized stop uses the
+    // direction word's sign and carries its exponent in the magnitude.
+    let mut power = if (0.0..=1.0).contains(&direction) { 0.0 } else { direction.abs() - 2.0 };
+    let stop = if power == 0.0 { sar } else { Wide::from_words([sar, power]).value() };
+    let reversing = if is_long { new_low <= stop } else { new_high >= stop };
+    if reversing {
+        is_long = !is_long;
     }
-    *st = [is_long as u8 as f64, af_long, af_short, ep, sar, new_high, new_low];
-    out
+    let (previous, current) = if is_long { (prev_low, new_low) } else { (prev_high, new_high) };
+    let af = if is_long { &mut af_long } else { &mut af_short };
+    let extreme = if is_long { new_high } else { new_low };
+    if reversing {
+        sar = sar_limit(ep, previous, current, is_long);
+        power = 0.0;
+        if p.offset_on_reverse != 0.0 {
+            let adjustment = sar * p.offset_on_reverse;
+            let shifted = if is_long { sar - adjustment } else { sar + adjustment };
+            if shifted.is_finite() {
+                sar = shifted;
+            } else {
+                [sar, power] = sarext_offset_wide(sar, p.offset_on_reverse, is_long);
+            }
+        }
+        ep = extreme;
+        *af = if is_long { p.af_long_init } else { p.af_short_init };
+    } else if if is_long { extreme > ep } else { extreme < ep } {
+        ep = extreme;
+        *af = if is_long {
+            (*af + p.accel_long).min(p.accel_max_long)
+        } else {
+            (*af + p.accel_short).min(p.accel_max_short)
+        };
+    }
+    let out = if power == 0.0 { sar } else { Wide::from_words([sar, power]).value() };
+    let (direction, next) = if power == 0.0 {
+        (f64::from(is_long), sar_limit(project_stop(sar, ep, *af), previous, current, is_long))
+    } else {
+        sarext_project_wide([sar, power], ep, *af, previous, current, is_long)
+    };
+    *st = [direction, af_long, af_short, ep, next, new_high, new_low];
+    if is_long { out } else { -out }
 }
+
+#[cold]
+#[inline(never)]
+fn sarext_offset_wide(stop: f64, offset: f64, long: bool) -> [f64; 2] {
+    let stop = Wide::of(stop);
+    let adjustment = stop.mul(Wide::of(if long { -offset } else { offset }));
+    stop.add(adjustment).words()
+}
+
+#[cold]
+#[inline(never)]
+fn sarext_project_wide(words: [f64; 2], ep: f64, af: f64, previous: f64, current: f64, long: bool) -> (f64, f64) {
+    let stop = Wide::from_words(words);
+    let distance = Wide::of(ep).combine(stop, |a, b| a - b);
+    let projected = stop.add(distance.mul(Wide::of(af)));
+    let value = projected.value();
+    let limited = sar_limit(value, previous, current, long);
+    if limited.is_finite() {
+        (f64::from(long), limited)
+    } else {
+        let [word, power] = projected.words();
+        let direction = if power == 0.0 { f64::from(long) } else if long { power + 2.0 } else { -power - 2.0 };
+        (direction, word)
+    }
+}
+
 
 
 /// Scalar single-row twin of [`sar_resume`]: the SAR value at `row` from `state`
@@ -388,7 +418,7 @@ pub fn sar_resume_one(
 }
 
 /// Scalar single-row twin of [`sarext_resume`]: the signed SAREXT value at `row` from
-/// `state` `[is_long, af_long, af_short, ep, sar, prev_high, prev_low]` (as of `row - 1`),
+/// `state` `[direction, af_long, af_short, ep, sar, prev_high, prev_low]` (as of `row - 1`),
 /// the state as of `row` written into `next`, no allocation — the same [`sarext_step`] as
 /// the Vec kernel. Mirrors the `from < 2` bootstrap guard.
 #[allow(clippy::too_many_arguments)]

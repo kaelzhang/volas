@@ -11,40 +11,55 @@ use crate::raw::kernels::{self, canonical_zero};
 /// warm-up is NaN, so the smoothing MAs in `stoch`/`stochf` begin at the right row.
 /// Lookback `period-1`.
 pub fn stoch_fastk(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
+    stoch_fastk_with(high, low, close, period, false)
+}
+
+/// Raw stochastic %K with the caller's guarantee of bounded prices.
+pub fn stoch_fastk_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool) -> Vec<f64> {
+    if bounded { stoch_fastk_rows::<true>(high, low, close, period) }
+    else { stoch_fastk_rows::<false>(high, low, close, period) }
+}
+
+fn stoch_fastk_rows<const BOUNDED: bool>(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
     // The TA-Lib-style tracker wins on short and medium default stochastic windows
     // by avoiding van-Herk scratch buffers. On long arrays the O(n) van-Herk path has
     // better streaming behavior, so keep this as a fixed-cost fast path only.
     if close.len() <= 4096 && period > 0 && period <= 16 && period <= close.len() {
-        if let Some(out) = stoch_fastk_small_window(high, low, close, period) {
+        if let Some(out) = stoch_fastk_small_window::<BOUNDED>(high, low, close, period) {
             return out;
         }
     }
     // One fused pass for max(high) and min(low) instead of two separate van Herk sweeps
     // (NaN while a window holds a missing high / low).
     let (hh, ll) = kernels::rolling_max_min(high, low, period);
-    (0..close.len()).map(|i| fastk_value(close[i], hh[i], ll[i])).collect()
+    (0..close.len()).map(|i| fastk_value::<BOUNDED>(close[i], hh[i], ll[i])).collect()
 }
 
 /// Raw %K from a close and its window's extremes `hh` / `ll`: [`fastk`], missing when any
 /// of the three is (the per-row term rule, [`missing::term`]): a flat range would
 /// otherwise read no close at all.
 #[inline(always)]
-fn fastk_value(close: f64, hh: f64, ll: f64) -> f64 {
-    missing::term(&[close, hh, ll], fastk(close, hh, ll))
+fn fastk_value<const BOUNDED: bool>(close: f64, hh: f64, ll: f64) -> f64 {
+    missing::term(&[close, hh, ll], fastk::<BOUNDED>(close, hh, ll))
 }
 
 /// The raw %K formula `(close − ll) / ((hh − ll) / 100)` (TA-Lib's order), `0` for a flat
 /// range — the one owner of it for every stochastic path. The extremes' zeros are made `+0` first
 /// ([`canonical_zero`]), so a path that kept the other signed zero gives the same bits.
 #[inline(always)]
-fn fastk(close: f64, hh: f64, ll: f64) -> f64 {
+fn fastk<const BOUNDED: bool>(close: f64, hh: f64, ll: f64) -> f64 {
     let (hh, ll) = (canonical_zero(hh), canonical_zero(ll));
-    // `ta_STOCHF.c`'s order: the range in percent points first, then the quotient
-    let diff = (hh - ll) / 100.0;
-    if diff != 0.0 { (close - ll) / diff } else { 0.0 }
+    let read = |delta, width| {
+        // `ta_STOCHF.c`'s order: the range in percent points first, then the quotient.
+        let diff = width / 100.0;
+        if diff != 0.0 { delta / diff } else { 0.0 }
+    };
+    let (delta, width) = (close - ll, hh - ll);
+    if BOUNDED { read(delta, width) }
+    else { crate::range::read_span([close, hh, ll], delta, width, read) }
 }
 
-fn stoch_fastk_small_window(
+fn stoch_fastk_small_window<const BOUNDED: bool>(
     high: &[f64],
     low: &[f64],
     close: &[f64],
@@ -135,7 +150,7 @@ fn stoch_fastk_small_window(
             return None;
         }
         unsafe {
-            *out_ptr.add(today) = fastk(c, highest, lowest);
+            *out_ptr.add(today) = fastk::<BOUNDED>(c, highest, lowest);
         }
         trailing += 1;
         today += 1;
@@ -146,22 +161,31 @@ fn stoch_fastk_small_window(
 /// Default STOCHF `.d` (`fastk=5, fastd=3, SMA`) in one pass. This keeps the
 /// TA-Lib-style 5-bar extremum tracker and maintains the 3-bar D sum as raw `%K`
 /// values are produced, avoiding the full `fastk` buffer plus a second SMA pass.
-/// Returns `None` on NaN or shape mismatch so callers can preserve the generic path.
-pub fn stochf_d_default_sma(high: &[f64], low: &[f64], close: &[f64], _origin: usize) -> Option<Vec<f64>> {
-    stoch_d_sma_fused::<1>(high, low, close)
+/// Returns `None` on NaN or shape mismatch. Use `bounded` only with a known upper
+/// magnitude bound on all three input columns.
+pub fn stochf_d_default_sma(high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> Option<Vec<f64>> {
+    stoch_d_sma::<1>(high, low, close, bounded)
 }
 
 /// Default STOCH `.d` (`fastk=5, slowk=3 SMA, slowd=3 SMA`) in one pass. The raw
 /// `%K`, slowK sum, and slowD sum advance together; only the requested slowD line is
-/// materialized. Falls back through `None` for NaN-bearing inputs.
-pub fn stoch_d_default_sma(high: &[f64], low: &[f64], close: &[f64], _origin: usize) -> Option<Vec<f64>> {
-    stoch_d_sma_fused::<2>(high, low, close)
+/// materialized. `bounded` and the `None` result follow [`stochf_d_default_sma`].
+pub fn stoch_d_default_sma(high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> Option<Vec<f64>> {
+    stoch_d_sma::<2>(high, low, close, bounded)
+}
+
+fn stoch_d_sma<const STAGES: usize>(high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> Option<Vec<f64>> {
+    if bounded {
+        stoch_d_sma_fused::<STAGES, true>(high, low, close)
+    } else {
+        stoch_d_sma_fused::<STAGES, false>(high, low, close)
+    }
 }
 
 volas_core::fma_dispatch! {
 /// The fused default stochastic smoothing: each
 /// 3-bar SMA is `kernels::sma`'s fast path over the line it smooths ([`StreamMean`]).
-fn stoch_d_sma_fused[const STAGES: usize]::[STAGES](
+fn stoch_d_sma_fused[const STAGES: usize, const BOUNDED: bool]::[STAGES, BOUNDED](
     high: &[f64],
     low: &[f64],
     close: &[f64],
@@ -248,7 +272,7 @@ fn stoch_d_sma_fused[const STAGES: usize]::[STAGES](
         if missing::is_missing(c) {
             return None;
         }
-        let fastk = fastk(c, highest, lowest);
+        let fastk = fastk::<BOUNDED>(c, highest, lowest);
 
         if let Some(slowk) = k_mean.push(fastk) {
             if STAGES == 1 {
@@ -324,7 +348,7 @@ fn stoch_fastk_same_series_small_window(data: &[f64], period: usize) -> Option<V
             }
         }
 
-        out[today] = fastk(x, highest, lowest);
+        out[today] = fastk::<true>(x, highest, lowest);
         trailing += 1;
         today += 1;
     }
@@ -359,9 +383,9 @@ pub fn stochrsi_from_rsi(rsi: &[f64], fastk_period: usize) -> Vec<f64> {
         // `stoch_fastk` path with no extra same-buffer branch.
         let fk_tail = if fastk_period > 0 && fastk_period <= 8 {
             stoch_fastk_same_series_small_window(tail, fastk_period)
-                .unwrap_or_else(|| stoch_fastk(tail, tail, tail, fastk_period))
+                .unwrap_or_else(|| stoch_fastk_rows::<true>(tail, tail, tail, fastk_period))
         } else {
-            stoch_fastk(tail, tail, tail, fastk_period)
+            stoch_fastk_rows::<true>(tail, tail, tail, fastk_period)
         };
         fk[start..].copy_from_slice(&fk_tail);
     }
@@ -440,7 +464,7 @@ pub fn stochrsi_d_default_sma(close: &[f64], _origin: usize) -> Option<Vec<f64>>
             }
         }
 
-        let fastk = fastk(x, highest, lowest);
+        let fastk = fastk::<true>(x, highest, lowest);
         if let Some(d) = k_mean.push(fastk) {
             unsafe {
                 *out_ptr.add(start + today) = d;
@@ -473,7 +497,7 @@ fn stoch_fastk_at_with<const COMPLETE: bool>(high: &[f64], low: &[f64], close: &
     }
     let hh = hw.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let ll = lw.iter().copied().fold(f64::INFINITY, f64::min);
-    if COMPLETE { fastk(close[i], hh, ll) } else { fastk_value(close[i], hh, ll) }
+    if COMPLETE { fastk::<false>(close[i], hh, ll) } else { fastk_value::<false>(close[i], hh, ll) }
 }
 
 /// The smoothing stages of a stochastic line over raw %K: `[slowK]` / `[fastD]`, or
@@ -574,75 +598,75 @@ mod tests {
         assert!(out[4].is_finite());
 
         let flat = vec![3.0; 8];
-        let out = stoch_fastk_small_window(&flat, &flat, &flat, 5).unwrap();
+        let out = stoch_fastk_small_window::<false>(&flat, &flat, &flat, 5).unwrap();
         assert_eq!(out[4], 0.0);
 
-        assert!(stoch_fastk_small_window(&high[..7], &low, &close, 5).is_none());
+        assert!(stoch_fastk_small_window::<false>(&high[..7], &low, &close, 5).is_none());
 
         let mut x = low.clone();
         x[4] = f64::NAN;
-        assert!(stoch_fastk_small_window(&high, &x, &close, 5).is_none());
+        assert!(stoch_fastk_small_window::<false>(&high, &x, &close, 5).is_none());
         let mut x = low.clone();
         x[0] = f64::NAN;
-        assert!(stoch_fastk_small_window(&high, &x, &close, 5).is_none());
+        assert!(stoch_fastk_small_window::<false>(&high, &x, &close, 5).is_none());
         let mut x = low.clone();
         x[2] = f64::NAN;
-        assert!(stoch_fastk_small_window(&high, &x, &close, 5).is_none());
+        assert!(stoch_fastk_small_window::<false>(&high, &x, &close, 5).is_none());
 
         let mut x = high.clone();
         x[4] = f64::NAN;
-        assert!(stoch_fastk_small_window(&x, &low, &close, 5).is_none());
+        assert!(stoch_fastk_small_window::<false>(&x, &low, &close, 5).is_none());
         let mut x = high.clone();
         x[0] = f64::NAN;
-        assert!(stoch_fastk_small_window(&x, &low, &close, 5).is_none());
+        assert!(stoch_fastk_small_window::<false>(&x, &low, &close, 5).is_none());
         let mut x = high.clone();
         x[2] = f64::NAN;
-        assert!(stoch_fastk_small_window(&x, &low, &close, 5).is_none());
+        assert!(stoch_fastk_small_window::<false>(&x, &low, &close, 5).is_none());
 
         let mut x = close.clone();
         x[4] = f64::NAN;
-        assert!(stoch_fastk_small_window(&high, &low, &x, 5).is_none());
+        assert!(stoch_fastk_small_window::<false>(&high, &low, &x, 5).is_none());
     }
 
     #[test]
     fn stochastic_fused_default_paths_cover_nan_declines() {
         let (high, low, close) = ohlc(12);
-        assert!(stoch_d_sma_fused::<1>(&high[..4], &low[..4], &close[..4]).is_none());
+        assert!(stoch_d_sma::<1>(&high[..4], &low[..4], &close[..4], false).is_none());
 
-        let out = stochf_d_default_sma(&high, &low, &close, 0).unwrap();
+        let out = stochf_d_default_sma(&high, &low, &close, false).unwrap();
         assert!(out[5].is_nan());
         assert!(out[6].is_finite());
-        let out = stoch_d_default_sma(&high, &low, &close, 0).unwrap();
+        let out = stoch_d_default_sma(&high, &low, &close, false).unwrap();
         assert!(out[7].is_nan());
         assert!(out[8].is_finite());
 
         let flat = vec![3.0; 12];
-        let out = stoch_d_sma_fused::<2>(&flat, &flat, &flat).unwrap();
+        let out = stoch_d_sma::<2>(&flat, &flat, &flat, false).unwrap();
         assert_eq!(out[8], 0.0);
 
         let mut x = low.clone();
         x[4] = f64::NAN;
-        assert!(stoch_d_sma_fused::<2>(&high, &x, &close).is_none());
+        assert!(stoch_d_sma::<2>(&high, &x, &close, false).is_none());
         let mut x = low.clone();
         x[0] = f64::NAN;
-        assert!(stoch_d_sma_fused::<2>(&high, &x, &close).is_none());
+        assert!(stoch_d_sma::<2>(&high, &x, &close, false).is_none());
         let mut x = low.clone();
         x[2] = f64::NAN;
-        assert!(stoch_d_sma_fused::<2>(&high, &x, &close).is_none());
+        assert!(stoch_d_sma::<2>(&high, &x, &close, false).is_none());
 
         let mut x = high.clone();
         x[4] = f64::NAN;
-        assert!(stoch_d_sma_fused::<2>(&x, &low, &close).is_none());
+        assert!(stoch_d_sma::<2>(&x, &low, &close, false).is_none());
         let mut x = high.clone();
         x[0] = f64::NAN;
-        assert!(stoch_d_sma_fused::<2>(&x, &low, &close).is_none());
+        assert!(stoch_d_sma::<2>(&x, &low, &close, false).is_none());
         let mut x = high.clone();
         x[2] = f64::NAN;
-        assert!(stoch_d_sma_fused::<2>(&x, &low, &close).is_none());
+        assert!(stoch_d_sma::<2>(&x, &low, &close, false).is_none());
 
         let mut x = close.clone();
         x[4] = f64::NAN;
-        assert!(stoch_d_sma_fused::<2>(&high, &low, &x).is_none());
+        assert!(stoch_d_sma::<2>(&high, &low, &x, false).is_none());
     }
 
     #[test]

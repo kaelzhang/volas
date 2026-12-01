@@ -587,12 +587,12 @@ pub fn beta_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usize,
     let mut ring = vec![(0.0, 0.0); period];
     let mut s = [Csum::default(); 4];
     let mut anchors = Anchors::from(origin, period);
-    let mut k = beta_returns(x, y, 0);
+    let mut k = beta_returns::<false>(x, y, 0);
     let mut clean = true;
     // whether every shift so far was at an ordinary level (see `crate::range`)
     let mut level = true;
     for j in 0..n - 1 {
-        let r = beta_returns(x, y, j);
+        let r = beta_returns::<false>(x, y, j);
         ring[j % period] = r;
         let anchor = anchors.tick();
         if anchor {
@@ -654,15 +654,22 @@ fn beta_nonfinite(x: &[f64], y: &[f64], period: usize, origin: usize, states: &m
 /// missing price on either side is a missing return: the zero-price branch reads the
 /// current price too (the division carries a missing value by itself).
 #[inline(always)]
-fn beta_return(arr: &[f64], i: usize) -> f64 {
-    let prev = arr[i - 1];
-    if prev == 0.0 { crate::missing::term(&[arr[i]], 0.0) } else { (arr[i] - prev) / prev }
+fn beta_return<const RECOVER: bool>(arr: &[f64], i: usize) -> f64 {
+    let (current, prev) = (arr[i], arr[i - 1]);
+    if prev == 0.0 {
+        return crate::missing::term(&[current], 0.0);
+    }
+    let change = current - prev;
+    if RECOVER && change.is_infinite() {
+        return crate::range::widened([current, prev], 0, |[c, p]| (c - p) / p);
+    }
+    change / prev
 }
 
 /// The returns `(rx, ry)` of return `j` (bar `j + 1`).
 #[inline(always)]
-fn beta_returns(x: &[f64], y: &[f64], j: usize) -> (f64, f64) {
-    (beta_return(x, j + 1), beta_return(y, j + 1))
+fn beta_returns<const RECOVER: bool>(x: &[f64], y: &[f64], j: usize) -> (f64, f64) {
+    (beta_return::<RECOVER>(x, j + 1), beta_return::<RECOVER>(y, j + 1))
 }
 
 /// The terms of [`beta`]'s exact sums for the returns `(rx, ry)` under the shift `(kx,
@@ -710,11 +717,11 @@ fn beta_doubted(x: &[f64], y: &[f64], j: usize, period: usize, (kx, ky): (f64, f
         if !crate::range::trusted(cxx) {
             return 0.0;
         }
-        if run_y.equal(j, period, ky, |t| beta_returns(x, y, t).1) {
+        if run_y.equal(j, period, ky, |t| beta_returns::<true>(x, y, t).1) {
             return cxy / cxx;
         }
     }
-    let returns = || (j + 1 - period..=j).map(|t| beta_returns(x, y, t));
+    let returns = || (j + 1 - period..=j).map(|t| beta_returns::<true>(x, y, t));
     let (rx, sx) = crate::range::scaled(returns().map(|r| r.0));
     let (ry, sy) = crate::range::scaled(returns().map(|r| r.1));
     let k = (kx / sx, ky / sy);
@@ -727,10 +734,10 @@ fn beta_doubted(x: &[f64], y: &[f64], j: usize, period: usize, (kx, ky): (f64, f
 volas_core::fma_dispatch! {
 /// One row of [`beta`] over return `j`, resumed from `slide` (add, read, drop).
 fn beta_row(slide: &mut Slide<4>, x: &[f64], y: &[f64], period: usize, j: usize) -> f64 {
-    let k = beta_returns(x, y, shift_row(j, slide.pos(), period));
-    let term = |t: usize| beta_terms(beta_returns(x, y, t), k);
+    let k = beta_returns::<true>(x, y, shift_row(j, slide.pos(), period));
+    let term = |t: usize| beta_terms(beta_returns::<true>(x, y, t), k);
     let finite = |t: usize| {
-        let (rx, ry) = beta_returns(x, y, t);
+        let (rx, ry) = beta_returns::<true>(x, y, t);
         !crate::missing::is_missing(rx) && !crate::missing::is_missing(ry)
     };
     match slide.row_shifted(Order::AddReadDrop, period, j, |t| (term(t), finite(t))) {
@@ -930,7 +937,7 @@ pub fn beta_step(
         return Some(f64::NAN);
     }
     let finite = |t: usize| {
-        let (rx, ry) = beta_returns(x, y, t);
+        let (rx, ry) = beta_returns::<true>(x, y, t);
         !crate::missing::is_missing(rx) && !crate::missing::is_missing(ry)
     };
     let mut slide = Slide::<4>::from_state(state)?.counting(Order::AddReadDrop, period, row - 1, finite)?;

@@ -55,7 +55,7 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
                 "kama" => ind::kama_pass(&x, p(0), origin, s),
                 "t3" => ind::t3_admitted_pass(&x, p(0), arg_f64(cmd.args, 1), ops.all_bounded(), s),
                 "mama" => ind::mama_pass(&x, arg_f64(cmd.args, 0), arg_f64(cmd.args, 1), cmd.sub.is_some(), s),
-                _ => ind::rsi_pass(&x, p(0), s),
+                _ => ind::rsi_pass_with(&x, p(0), ops.all_bounded(), s),
             })
         }
         ("crsi", _) => {
@@ -67,7 +67,7 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
             let h = ops.f64(0, "high").ok()?;
             let l = ops.f64(1, "low").ok()?;
             let c = ops.f64(2, "close").ok()?;
-            KernelPass::run_marked(marks, |s| ind::stoch_momentum_pass(&h, &l, &c, p(0), p(1), cmd.sub.map(|_| p(2)), s))
+            KernelPass::run_marked(marks, |s| ind::stoch_momentum_pass_with(&h, &l, &c, p(0), p(1), cmd.sub.map(|_| p(2)), ops.all_bounded(), s))
         }
         ("ma", _) if ind::generic_ma_type(p(0), p(1)) == 0 => {
             let x = close()?;
@@ -98,7 +98,7 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
                 kernels::rolling_dispersion_pass(&x, p(0), 0, origin, s, |m, d| match cmd.sub {
                     Some("upper") => m + arg_f64(cmd.args, 1) * d,
                     Some(_) => m - arg_f64(cmd.args, 1) * d,
-                    None => 4.0 * d / m,
+                    None => ind::bbw_value(m, d),
                 })
             })
         }
@@ -124,12 +124,13 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
             let l = ops.f64(1, "low").ok()?;
             let c = ops.f64(2, "close").ok()?;
             let v = ops.f64(3, "volume").ok()?;
-            KernelPass::run_marked(marks, |s| ind::mfi_pass_with(&h, &l, &c, &v, p(0), origin, ops.clean(), s))
+            KernelPass::run_marked(marks, |s| ind::mfi_pass_with(&h, &l, &c, &v, p(0), origin, ops.known_input_fact(), s))
         }
         ("accbands", Some(band)) => {
             let h = ops.f64(0, "high").ok()?;
             let l = ops.f64(1, "low").ok()?;
-            KernelPass::run_marked(marks, |s| if band == "upper" { ind::accbands_upper_pass(&h, &l, p(0), origin, s) } else { ind::accbands_lower_pass(&h, &l, p(0), origin, s) })
+            let within_band = ops.known_input_fact() == Some(volas_core::missing::InputFact::WithinBand);
+            KernelPass::run_marked(marks, |s| ind::accbands_band_pass(&h, &l, p(0), origin, band == "upper", within_band, s))
         }
         ("hv" | "hma" | "bbi" | "dpo" | "kst" | "coppock" | "cog", _) => {
             let x = close()?;
@@ -155,7 +156,7 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
         ("imi", _) => {
             let o = ops.f64(0, "open").ok()?;
             let c = ops.f64(1, "close").ok()?;
-            KernelPass::run_marked(marks, |s| ind::imi_pass(&o, &c, p(0), origin, s))
+            KernelPass::run_marked(marks, |s| ind::imi_pass_with(&o, &c, p(0), origin, ops.known_input_fact().is_some_and(|fact| fact.is_bounded()), s))
         }
         ("emv", _) => {
             let h = ops.f64(0, "high").ok()?;
@@ -168,7 +169,7 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
             let l = ops.f64(1, "low").ok()?;
             let c = ops.f64(2, "close").ok()?;
             if cmd.name == "ultosc" {
-                KernelPass::run_marked(marks, |s| ind::ultosc_pass(&h, &l, &c, p(0), p(1), p(2), origin, s))
+                KernelPass::run_marked(marks, |s| ind::ultosc_pass_with([&h, &l, &c], [p(0), p(1), p(2)], origin, ops.known_input_fact().is_some_and(|fact| fact.is_bounded()), s))
             } else {
                 let v = ops.f64(3, "volume").ok()?;
                 KernelPass::run_marked(marks, |s| ind::cmf_pass_with(&h, &l, &c, &v, p(0), origin, ops.clean(), s))
@@ -254,7 +255,7 @@ fn stochastic(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Option<Ker
     let h = ops.f64(0, "high").ok()?;
     let l = ops.f64(1, "low").ok()?;
     let c = ops.f64(2, "close").ok()?;
-    let raw = ind::stoch_fastk(&h, &l, &c, arg_usize(cmd.args, 0));
+    let raw = ind::stoch_fastk_with(&h, &l, &c, arg_usize(cmd.args, 0), ops.all_bounded());
     let (stages, count) = super::window::stoch_stages(cmd.name, cmd.sub, cmd.args);
     let mut result = stage(ind::MaStage::new(stages[0].0, stages[0].1)?, &raw, ops.origin(), marks)?;
     if count == 2 {
@@ -272,7 +273,7 @@ fn stochastic(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Option<Ker
 fn stochrsi(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Option<KernelPass> {
     let x = ops.f64(0, "close").ok()?;
     let p = |i| arg_usize(cmd.args, i);
-    let mut rsi = KernelPass::run_marked(marks, |s| ind::rsi_pass(&x, p(0), s))?;
+    let mut rsi = KernelPass::run_marked(marks, |s| ind::rsi_pass_with(&x, p(0), ops.all_bounded(), s))?;
     let c = p(1) - 1;
     // The RSI kernel can seed before the stochastic input ring is complete.
     let (after, before) = tails(&rsi.values, c)?;

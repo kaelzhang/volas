@@ -1,5 +1,7 @@
 //! Connors RSI: two Wilder pairs, the signed streak and a finite ROC rank window.
-use crate::raw::indicators::{rsi_final_state, rsi_resume_one};
+use crate::raw::indicators::{oscillators::RSI_STATE, rsi_final_state, rsi_resume_one};
+
+const STREAK: usize = 2 * RSI_STATE;
 
 /// CRSI alone owns the signed-streak word after the two RSI continuations.
 fn append_streak(streak: &[f64], end: usize, state: &mut Vec<f64>) { state.push(streak[end - 1]); }
@@ -82,7 +84,7 @@ pub fn crsi_pass<S: crate::pass::StateSink>(close: &[f64], rsi_len: usize, strea
 }
 
 
-/// [close RSI gain/loss, streak RSI gain/loss, last streak]. Both RSI seeds
+/// [close RSI state, streak RSI state, last streak]. Both RSI seeds
 /// include row 0; the streak starts at zero, exactly as in the full computation.
 pub fn crsi_final_state(close: &[f64], rp: usize, sp: usize, rank: usize) -> Option<Vec<f64>> {
     if close.len() <= rp.max(sp).max(rank.saturating_add(1)) { return None; }
@@ -97,18 +99,18 @@ pub fn crsi_final_state(close: &[f64], rp: usize, sp: usize, rank: usize) -> Opt
 /// One allocation-free row of CRSI. The rank reads the preceding `rank` one-bar
 /// returns; their comparisons and arithmetic order are the full kernel's.
 pub fn crsi_resume_one(close: &[f64], rp: usize, sp: usize, rank: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    if state.len() != 5 || next.len() != 5 || row <= rank || row >= close.len() { return None; }
-    let streak = streak_next(close[row - 1], close[row], state[4]);
-    let price_rsi = rsi_resume_one(close, rp, row, &state[..2], &mut next[..2])?;
-    let streak_rsi = rsi_resume_one(&[state[4], streak], sp, 1, &state[2..4], &mut next[2..4])?;
-    next[4] = streak;
+    if state.len() != STREAK + 1 || next.len() != STREAK + 1 || row <= rank || row >= close.len() { return None; }
+    let streak = streak_next(close[row - 1], close[row], state[STREAK]);
+    let price_rsi = rsi_resume_one(close, rp, row, &state[..RSI_STATE], &mut next[..RSI_STATE])?;
+    let streak_rsi = rsi_resume_one(&[state[STREAK], streak], sp, 1, &state[RSI_STATE..STREAK], &mut next[RSI_STATE..STREAK])?;
+    next[STREAK] = streak;
     let roc = |i: usize| (close[i] / close[i - 1] - 1.0) * 100.0;
     let value = roc(row);
     let below = (row - rank..row).filter(|&i| roc(i) < value).count();
     Some((price_rsi + streak_rsi + below as f64 / rank as f64 * 100.0) / 3.0)
 }
 
-/// Append CRSI's new rows and return the same five-word state.
+/// Append CRSI's new rows and return the same state.
 pub fn crsi_resume(close: &[f64], rp: usize, sp: usize, rank: usize, from: usize, state: &[f64], out: &mut Vec<f64>) -> Option<Vec<f64>> {
     let mut prev = state.to_vec();
     let mut next = prev.clone();

@@ -347,6 +347,11 @@ impl<'a> Operands<'a> {
         self.clean() || self.input_fact().is_some_and(|fact| fact != InputFact::NonFinite)
     }
 
+    /// The common numeric fact already recorded by these reads, without scanning.
+    pub(crate) fn known_input_fact(&self) -> Option<InputFact> {
+        if self.borrowed.is_some() { None } else { self.input.get() }
+    }
+
     /// The common guarantee of the recorded operands, learned through core.
     pub(crate) fn input_fact(&self) -> Option<InputFact> {
         if self.borrowed.is_some() { return None; }

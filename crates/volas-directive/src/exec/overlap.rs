@@ -172,13 +172,12 @@ pub(super) fn dispatch(
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
-            f64col(ind::vortex(
-                &high,
-                &low,
-                &close,
+            f64col(ind::vortex_with(
+                [&high, &low, &close],
                 arg_usize(args, 0),
                 sub == Some("plus"),
                 ops.origin(),
+                ops.known_input_fact().is_some_and(|fact| fact.is_bounded()),
             ))
         }
         ("brar", Some("br")) => {
@@ -286,18 +285,8 @@ pub(super) fn dispatch(
             let close = ops.f64(2, "close")?;
             let k = arg_usize(args, 0);
             let d = arg_usize(args, 1);
-            if sub == Some("signal") {
-                f64col(ind::stoch_momentum_signal(
-                    &high,
-                    &low,
-                    &close,
-                    k,
-                    d,
-                    arg_usize(args, 2),
-                ))
-            } else {
-                f64col(ind::stoch_momentum(&high, &low, &close, k, d))
-            }
+            let signal = (sub == Some("signal")).then(|| arg_usize(args, 2));
+            f64col(ind::stoch_momentum_pass_with(&high, &low, &close, k, d, signal, ops.all_bounded(), &mut ()))
         }
         ("ttm_squeeze", sub) => {
             let high = ops.f64(0, "high")?;
