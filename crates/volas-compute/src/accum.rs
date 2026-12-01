@@ -159,13 +159,20 @@ impl Csum {
     /// Add `x`: TwoSum of `sum + x`, its exact error into `comp`, that add checked.
     #[inline(always)]
     pub(crate) fn add(&mut self, x: f64) {
-        let t = self.sum + x;
-        let bv = t - self.sum;
-        let e = (self.sum - (t - bv)) + (x - bv);
-        let c = self.comp + e;
-        self.exact &= (c - self.comp == e) & (c - e == self.comp);
-        self.sum = t;
-        self.comp = c;
+        let (sum, comp, exact) = Self::add_words(self.sum, self.comp, x);
+        self.exact &= exact;
+        self.sum = sum;
+        self.comp = comp;
+    }
+
+    /// The same compensated add over independently stored sum and error words.
+    #[inline(always)]
+    pub(crate) fn add_words(sum: f64, comp: f64, x: f64) -> (f64, f64, bool) {
+        let t = sum + x;
+        let bv = t - sum;
+        let e = (sum - (t - bv)) + (x - bv);
+        let c = comp + e;
+        (t, c, (c - comp == e) & (c - e == comp))
     }
 
     /// Subtract `x` (add `-x`).

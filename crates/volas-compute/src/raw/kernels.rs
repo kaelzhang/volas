@@ -309,10 +309,8 @@ pub(crate) fn cascade_warmup<const S: usize>(
                 if !bounded { low[s] += crate::range::lower(x); }
                 cnt[s] += 1;
                 if cnt[s] == period {
-                    e[s] = acc[s] / period as f64;
-                    if !bounded && !e[s].is_finite() {
-                        e[s] = crate::range::raise(low[s] / period as f64);
-                    }
+                    e[s] = if bounded { acc[s] / period as f64 }
+                        else { cascade_seed_mean(acc[s], low[s], period) };
                     seeded[s] = true;
                     x = e[s];
                 } else {
@@ -324,6 +322,13 @@ pub(crate) fn cascade_warmup<const S: usize>(
         }
     }
     Some((lookback, e))
+}
+
+/// Finish a cascade's ordered seed sum, using its scaled sum if it overflowed.
+#[inline(always)]
+pub(crate) fn cascade_seed_mean(sum: f64, low: f64, period: usize) -> f64 {
+    let mean = sum / period as f64;
+    if mean.is_finite() { mean } else { crate::range::raise(low / period as f64) }
 }
 
 /// Advance an `S`-deep cascade one bar from the carried stage vector `e`, each stage

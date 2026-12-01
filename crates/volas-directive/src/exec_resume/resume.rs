@@ -139,12 +139,14 @@ fn resume_rows(
         ("mavp", _) => {
             let mavp = super::mavp::Mavp::new(args);
             let (real, periods) = (close().ok()?, ops.f64_required(1).ok()?);
-            let selected;
-            let state = if prefix == super::prefix::Use::Values && mavp.recursive() {
-                selected = mavp.for_values(prev_state, periods.get(from_row..)?)?;
-                &selected
-            } else { prev_state };
-            mavp.resume(&real, &periods, ops.origin(), state, from_row, out)
+            if !mavp.recursive() {
+                return mavp.resume(&real, &periods, ops.origin(), prev_state, from_row, out);
+            }
+            if prefix == super::prefix::Use::Preserve {
+                return mavp.resume_preserved(&real, &periods, prev_state, from_row, out);
+            }
+            let selected = mavp.for_values(prev_state, periods.get(from_row..)?)?;
+            mavp.resume(&real, &periods, ops.origin(), &selected, from_row, out)
         }
         ("crsi", _) => ind::crsi_resume(&close().ok()?, arg_usize(args, 0), arg_usize(args, 1), arg_usize(args, 2), from_row, prev_state, out),
         ("stoch_momentum", sub) => ind::stoch_momentum_resume(

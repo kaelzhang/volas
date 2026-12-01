@@ -195,6 +195,11 @@ highest class among its parts.
   `'ema:2@(maxindex:2)'` and `'close-ma:5+obv'` stay exact across appends, compaction
   and visible writes, including on time-frame frames. CRSI, stochastic momentum,
   and composite averages at every MA type also carry their states and can be declared.
+  A cached recursive `mavp` keeps one shared input tail plus the state for every
+  possible recursion. At each head drop, the checkpoint advances over the newly
+  discarded complete rows, with work proportional to their count times the declared
+  period range. Large ranges advance in parallel. See
+  [directive refresh costs](directives.md#refresh-cost).
 - **A directive requested later** (`wf[d]`, `wf[[...]]`, `wf.exec(d)`) is computed only
   when it is of class 1 and reads at most `max_lookback` rows before each row. Classes 2
   and 3 must be declared; a later request raises, naming the two correct paths (for a

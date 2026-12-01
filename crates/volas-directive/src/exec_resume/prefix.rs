@@ -54,7 +54,11 @@ pub(crate) fn seal(df: &DataFrame, node: &Ast, end: usize) -> Option<Vec<f64>> {
         let Continuation::Own(cmd) = node.continuation() else { unreachable!() };
         let cmd = bound(cmd);
         let kernel = crate::complete::state(df, cmd.series, end, |ops| {
-            mavp.seal(&ops.f64(0, "close").ok()?, &ops.f64_required(1).ok()?, ops.origin())
+            let (real, periods) = (ops.f64(0, "close").ok()?, ops.f64_required(1).ok()?);
+            if !ops.clean() && [real.as_ref(), periods.as_ref()].into_iter().any(volas_compute::missing::holds_missing) {
+                return None; // the complete-row owner will call back after gathering
+            }
+            mavp.seal(&real, &periods)
         })?;
         return super::state::capture(df, &cmd, end, kernel, true);
     }
