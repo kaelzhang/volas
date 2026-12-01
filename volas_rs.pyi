@@ -799,7 +799,9 @@ def read_csv(
     keep_default_na: bool = ...,
     tz: _Zone | None = ...,
     date_unit: str | None = ...,
-) -> DataFrame: ...
+) -> DataFrame:
+    """Read a CSV, reserving original column names when suffixing duplicate headers."""
+    ...
 
 def to_datetime(
     obj: Any,

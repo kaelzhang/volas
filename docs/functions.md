@@ -15,6 +15,11 @@ dtypes — a fast, pandas-subset CSV reader.
   accepted alias.
 - **header?** `bool = True` `True` (or omitted) treats the first row as the header;
   `False` / `None` means no header (columns are named `'0'`…`'n-1'`).
+  The first occurrence of each explicit name keeps its name. Later occurrences
+  receive the next available numeric suffix, reserving every explicit name.
+  For example, `a,a,a.1` becomes `a,a.2,a.1`, so `index_col='a.1'` selects the
+  third column. Empty fields get `Unnamed: {position}` (zero-based) after the
+  explicit names are resolved, with a suffix if needed.
 - **parse_dates?** `list[str] | None = None` column names to parse into datetime
   columns, from their text tokens (an all-missing column is all `NaT`).
 - **index_col?** `str | int | None = None` a column name or integer position to move

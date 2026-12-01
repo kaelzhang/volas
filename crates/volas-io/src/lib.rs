@@ -3,7 +3,8 @@
 
 #[cfg(test)]
 use volas_core::ColumnView;
-use std::collections::HashSet;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::path::Path;
 
@@ -132,46 +133,10 @@ pub fn read_csv_table(path: impl AsRef<Path>, opts: &ReadCsvOptions) -> Result<C
     // Resolve the header / column count up front so a data-less file still
     // yields the right number of (empty) columns.
     let mut headers: Vec<String> = if opts.has_header {
-        rdr.headers()
-            .map_err(|e| csv_error(e, path, "bad CSV header"))?
-            .iter()
-            .enumerate()
-            // An empty header field becomes `Unnamed: {i}` (pandas parity) — e.g.
-            // the empty index column `DataFrame.to_csv` writes for an unnamed index.
-            .map(|(i, h)| {
-                if h.is_empty() {
-                    format!("Unnamed: {i}")
-                } else {
-                    h.to_string()
-                }
-            })
-            .collect()
+        csv_column_names(rdr.headers().map_err(|e| csv_error(e, path, "bad CSV header"))?)
     } else {
         Vec::new()
     };
-    // duplicate header names are disambiguated pandas-style (a, a.1, a.2) —
-    // erroring would leave the user no way to load the file; duplicate columns
-    // would breach the unique-name contract.
-    {
-        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        let mut used: HashSet<String> = HashSet::new();
-        for h in headers.iter_mut() {
-            if used.contains(h.as_str()) {
-                let base = h.clone();
-                let mut k = *counts.get(&base).unwrap_or(&0);
-                loop {
-                    k += 1;
-                    let cand = format!("{base}.{k}");
-                    if !used.contains(&cand) {
-                        *h = cand;
-                        break;
-                    }
-                }
-                counts.insert(base, k);
-            }
-            used.insert(h.clone());
-        }
-    }
     let mut ncol = headers.len();
     let mut raw: Vec<StrBufferBuilder> = (0..ncol)
         .map(|_| StrBufferBuilder::with_capacity(0)).collect();
@@ -192,6 +157,47 @@ pub fn read_csv_table(path: impl AsRef<Path>, opts: &ReadCsvOptions) -> Result<C
         headers = (0..ncol).map(|i| i.to_string()).collect();
     }
     Ok(CsvTable { headers, cells: raw.into_iter().map(StrBufferBuilder::finish).collect(), na: na_set })
+}
+
+/// Disambiguate repeated names while preserving each explicit name's first column.
+fn csv_column_names(record: &csv::StringRecord) -> Vec<String> {
+    let suffixes: HashMap<_, _> = record
+        .iter()
+        .filter(|name| !name.is_empty())
+        .map(|name| (name, Cell::new(0)))
+        .collect();
+    let suffix_duplicate = |name: &str| {
+        let next = suffixes.get(name)?;
+        let mut suffix = next.get();
+        if suffix == 0 {
+            next.set(1);
+            return None;
+        }
+        // The final dot separates the base and suffix. Advancing each
+        // base's counter also keeps generated names unique.
+        loop {
+            let candidate = format!("{name}.{suffix}");
+            suffix += 1;
+            if !suffixes.contains_key(candidate.as_str()) {
+                next.set(suffix);
+                return Some(candidate);
+            }
+        }
+    };
+
+    let mut names: Vec<_> = record
+        .iter()
+        .map(|name| suffix_duplicate(name).unwrap_or_else(|| name.to_owned()))
+        .collect();
+    // Assign placeholders after explicit names, as pandas does. Each
+    // placeholder base is distinct and has no dot.
+    for (i, name) in names.iter_mut().enumerate() {
+        if name.is_empty() {
+            let placeholder = format!("Unnamed: {i}");
+            *name = suffix_duplicate(&placeholder).unwrap_or(placeholder);
+        }
+    }
+    names
 }
 
 /// A CSV reader failure on `path`: the operating system's refusal of the file

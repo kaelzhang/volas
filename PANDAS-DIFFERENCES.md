@@ -255,6 +255,10 @@ open('gappy.csv', 'w').write(gappy)
 dtype, so identical data always types identically — reproducibility a backtest
 depends on.
 
+CSV header naming follows pandas when suffixing duplicate names. For example,
+both readers reserve the original `a.1` in `a,a,a.1` for the third column.
+See [Top-level functions](docs/functions.md) for the CSV reader's naming rules.
+
 ### 2.6 A join silently rewrites values that were never missing
 
 The upcast is not confined to the rows that go missing. **Any** pandas operation
