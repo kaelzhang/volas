@@ -98,7 +98,7 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
                 kernels::rolling_dispersion_pass(&x, p(0), 0, origin, s, |m, d| match cmd.sub {
                     Some("upper") => m + arg_f64(cmd.args, 1) * d,
                     Some(_) => m - arg_f64(cmd.args, 1) * d,
-                    None => 4.0 * d / m,
+                    None => ind::bbw_value(m, d),
                 })
             })
         }
@@ -124,7 +124,7 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
             let l = ops.f64(1, "low").ok()?;
             let c = ops.f64(2, "close").ok()?;
             let v = ops.f64(3, "volume").ok()?;
-            KernelPass::run_marked(marks, |s| ind::mfi_pass_with(&h, &l, &c, &v, p(0), origin, ops.clean(), s))
+            KernelPass::run_marked(marks, |s| ind::mfi_pass_with(&h, &l, &c, &v, p(0), origin, ops.known_input_fact(), s))
         }
         ("accbands", Some(band)) => {
             let h = ops.f64(0, "high").ok()?;
@@ -254,7 +254,7 @@ fn stochastic(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Option<Ker
     let h = ops.f64(0, "high").ok()?;
     let l = ops.f64(1, "low").ok()?;
     let c = ops.f64(2, "close").ok()?;
-    let raw = ind::stoch_fastk(&h, &l, &c, arg_usize(cmd.args, 0));
+    let raw = ind::stoch_fastk_with(&h, &l, &c, arg_usize(cmd.args, 0), ops.all_bounded());
     let (stages, count) = super::window::stoch_stages(cmd.name, cmd.sub, cmd.args);
     let mut result = stage(ind::MaStage::new(stages[0].0, stages[0].1)?, &raw, ops.origin(), marks)?;
     if count == 2 {

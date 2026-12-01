@@ -1,5 +1,6 @@
 //! Money flow: the batch loop, row terms, and continuation state.
 use super::*;
+use volas_core::missing::InputFact;
 
 /// Money Flow Index (TA-Lib MFI): `100·posMF/(posMF+negMF)` over `period`, where each
 /// bar's money flow `tp·volume` (tp = (h+l+c)/3) is signed by `tp`'s direction vs the
@@ -16,24 +17,26 @@ pub fn mfi(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], period: usi
 
 /// MFI batch pass with terminal-state publication.
 pub fn mfi_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
-    mfi_pass_with(high, low, close, volume, period, origin, false, states)
+    mfi_pass_with(high, low, close, volume, period, origin, None, states)
 }
 
-/// Batch pass using the caller's remembered all-finite input fact.
+/// Batch pass using the caller's input fact. Bounded prices and volumes
+/// keep every flow, subtotal and percentage numerator in range.
 #[allow(clippy::too_many_arguments)]
-pub fn mfi_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], period: usize, origin: usize, complete: bool, states: &mut S) -> Vec<f64> {
-    if complete {
-        return mfi_pass_rows::<true, S>(high, low, close, volume, period, origin, states);
+pub fn mfi_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], period: usize, origin: usize, fact: Option<InputFact>, states: &mut S) -> Vec<f64> {
+    match fact {
+        Some(InputFact::Bounded | InputFact::WithinBand) => mfi_pass_rows::<true, true, S>(high, low, close, volume, period, origin, states),
+        Some(InputFact::Finite) => mfi_pass_rows::<true, false, S>(high, low, close, volume, period, origin, states),
+        _ => mfi_pass_rows::<false, false, S>(high, low, close, volume, period, origin, states),
     }
-    mfi_pass_rows::<false, S>(high, low, close, volume, period, origin, states)
 }
 
 /// MFI on input columns already admitted as finite.
 pub fn mfi_complete(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    mfi_pass_rows::<true, ()>(high, low, close, volume, period, origin, &mut ())
+    mfi_pass_rows::<true, false, ()>(high, low, close, volume, period, origin, &mut ())
 }
 
-fn mfi_pass_rows<const COMPLETE: bool, S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
+fn mfi_pass_rows<const COMPLETE: bool, const BOUNDED: bool, S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
     // The flow loop reads its inputs unchecked: inputs of unequal length line up no row.
     if !super::super::same_len(&[high, low, close, volume]) {
         return Vec::new();
@@ -60,9 +63,10 @@ fn mfi_pass_rows<const COMPLETE: bool, S: crate::pass::StateSink>(high: &[f64], 
         / 3.0;
     let mut pos_sum = Csum::default();
     let mut neg_sum = Csum::default();
-    // Unknown inputs are admitted in the existing read pass. A non-finite
-    // typical-price/volume witness enters the window-local fallback, whose flow
-    // owner checks the original operands and preserves finite-input overflow.
+    // Observe the flow already computed by the loop. If every flow fits this
+    // limit, both subtotals, their sum and the percentage numerator fit too.
+    // This proves the plain outputs without a separate scan of four columns.
+    let flow_limit = crate::range::fit(period) * (f64::MAX / 128.0);
     let mut clean = COMPLETE || prev_tp.is_finite();
     // Warm up the first window — bars `1..=period` fill ring slots `0..period`.
     let mut i = 1usize;
@@ -74,7 +78,7 @@ fn mfi_pass_rows<const COMPLETE: bool, S: crate::pass::StateSink>(high: &[f64], 
         // Match TA-Lib's signed-flow branch shape; on real price series adjacent
         // typical-price direction is predictable enough to beat boolean-to-float masks.
         let volume = unsafe { *volume.get_unchecked(i) };
-        let [p, ng] = signed_flow_with::<COMPLETE>(tp, prev_tp, volume, &mut clean);
+        let [p, ng] = signed_flow_with::<BOUNDED>(tp, prev_tp, volume, flow_limit, &mut clean);
         ring_pos[i - 1] = p;
         ring_neg[i - 1] = ng;
         pos_sum.add(p);
@@ -87,13 +91,13 @@ fn mfi_pass_rows<const COMPLETE: bool, S: crate::pass::StateSink>(high: &[f64], 
     if !exact(&pos_sum, &neg_sum) {
         mfi_reanchor(period, &mut clean, &mut pos_sum, &mut neg_sum, &ring_pos, &ring_neg, 0);
     }
-    out.set(period, mfi_value([pos_sum.value(), neg_sum.value()]));
+    out.set(period, mfi_value::<true>([pos_sum.value(), neg_sum.value()]));
     states.record(period, n, |out| Slide::append_components(out, [pos_sum, neg_sum], 0, origin + period));
     let mut running = MfiLoop { out, ring_pos, ring_neg, pos_sum, neg_sum, prev_tp, slot: 0, clean };
     let mut from = period + 1;
     while from < n {
         let end = states.next_end(from + 1, n).clamp(from + 1, n);
-        running = mfi_span::<COMPLETE>(running, [high, low, close, volume], period, from..end);
+        running = mfi_span::<BOUNDED>(running, [high, low, close, volume], period, flow_limit, from..end);
         states.record(end - 1, n, |out| Slide::append_components(out, [running.pos_sum, running.neg_sum], 0, origin + end - 1));
         from = end;
     }
@@ -113,7 +117,7 @@ fn mfi_nonfinite<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[
     let flow = |j: usize| mfi_flow(high, low, close, volume, j);
     let mut out = crate::buf::OutBuf::warmup(n, period);
     let mut child = states.shifted(1);
-    crate::guard::window_sums_pass(n - 1, period, Order::DropAdd, origin, flow, |j, s| out.set(j + 1, mfi_settled([high, low, close, volume], period, j, mfi_value(s))), &mut child);
+    crate::guard::window_sums_pass(n - 1, period, Order::DropAdd, origin, flow, |j, s| out.set(j + 1, mfi_settled([high, low, close, volume], period, j, mfi_value::<false>(s))), &mut child);
     child.restore_offset(1);
     *states = child;
     out.finish()
@@ -144,7 +148,7 @@ struct MfiLoop {
 // The publication arena must not share the numerical loop's register frame.
 // Both value-only and capturing calls run this same arithmetic owner.
 #[inline(never)]
-fn mfi_span<const COMPLETE: bool>(running: MfiLoop, [high, low, close, volume]: [&[f64]; 4], period: usize, rows: std::ops::Range<usize>) -> MfiLoop {
+fn mfi_span<const BOUNDED: bool>(running: MfiLoop, [high, low, close, volume]: [&[f64]; 4], period: usize, flow_limit: f64, rows: std::ops::Range<usize>) -> MfiLoop {
     let MfiLoop { mut out, mut ring_pos, mut ring_neg, mut pos_sum, mut neg_sum, mut prev_tp, mut slot, mut clean } = running;
     let exact = |a: &Csum, b: &Csum| a.is_exact() && b.is_exact();
     for i in rows {
@@ -155,7 +159,7 @@ fn mfi_span<const COMPLETE: bool>(running: MfiLoop, [high, low, close, volume]: 
             + unsafe { *close.get_unchecked(i) })
             / 3.0;
         let volume = unsafe { *volume.get_unchecked(i) };
-        let [p, ng] = signed_flow_with::<COMPLETE>(tp, prev_tp, volume, &mut clean);
+        let [p, ng] = signed_flow_with::<BOUNDED>(tp, prev_tp, volume, flow_limit, &mut clean);
         ring_pos[slot] = p; // bar entering
         ring_neg[slot] = ng;
         pos_sum.add(p);
@@ -163,7 +167,7 @@ fn mfi_span<const COMPLETE: bool>(running: MfiLoop, [high, low, close, volume]: 
         if !exact(&pos_sum, &neg_sum) {
             mfi_reanchor(period, &mut clean, &mut pos_sum, &mut neg_sum, &ring_pos, &ring_neg, (slot + 1) % period);
         }
-        out.set(i, mfi_value([pos_sum.value(), neg_sum.value()]));
+        out.set(i, mfi_value::<true>([pos_sum.value(), neg_sum.value()]));
         prev_tp = tp;
         slot += 1;
         if slot == period {
@@ -188,33 +192,29 @@ fn mfi_flow(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], j: usize) 
 /// [`missing::terms`]): a comparison with a missing value would read as "flat".
 #[inline(always)]
 fn signed_flow(tp: f64, prev_tp: f64, volume: f64) -> [f64; 2] {
-    let signed = signed_flow_with::<true>(tp, prev_tp, volume, &mut true);
+    let signed = signed_flow_with::<true>(tp, prev_tp, volume, 0.0, &mut true);
     if tp.is_nan() | prev_tp.is_nan() | volume.is_nan() { [f64::NAN; 2] } else { signed }
 }
 
-// Finite original operands make the typical price finite or infinite, never NaN:
-// its additions can overflow, but add no opposite infinite input. Keep that IEEE
-// overflow in the same arithmetic; only unadmitted inputs need the NaN guard.
+// The sliding loop witnesses the range of all products, even flat bars whose
+// zero terms would hide a non-finite typical price or volume.
 #[inline(always)]
-fn signed_flow_with<const COMPLETE: bool>(tp: f64, prev_tp: f64, volume: f64, clean: &mut bool) -> [f64; 2] {
+fn signed_flow_with<const BOUNDED: bool>(tp: f64, prev_tp: f64, volume: f64, flow_limit: f64, clean: &mut bool) -> [f64; 2] {
     let flow = tp * volume;
+    if !BOUNDED { *clean &= flow.abs() <= flow_limit; }
     if tp > prev_tp {
         [flow, 0.0]
     } else if tp < prev_tp {
         [0.0, flow]
     } else {
-        // A moving non-finite flow is already caught by the running sum before
-        // publication. Only this flat branch can hide a missing input behind zero.
-        // So can two typical prices of finite inputs that both overflowed.
-        *clean &= flow.is_finite();
         [0.0, 0.0]
     }
 }
 
 /// A window's MFI `value` (flows `j + 1 - period ..= j`) from its sums, or — where
 /// finite prices and volumes carried a flow or a sum past the range — from the window's
-/// bars lowered into it: each typical price and volume by `2⁶⁴` (exact scalings the
-/// ratio does not see). A window reading a missing input keeps its value.
+/// bars fitted into it using independent powers of two for typical price and volume.
+/// Both scales cancel in the ratio. A window reading a missing input keeps its value.
 #[inline]
 fn mfi_settled(bars: [&[f64]; 4], period: usize, j: usize, value: f64) -> f64 {
     if value.is_finite() { value } else { mfi_wide(bars, period, j, value) }
@@ -224,19 +224,46 @@ fn mfi_settled(bars: [&[f64]; 4], period: usize, j: usize, value: f64) -> f64 {
 #[inline(never)]
 fn mfi_wide([high, low, close, volume]: [&[f64]; 4], period: usize, j: usize, value: f64) -> f64 {
     let bars = j + 1 - period..=j + 1;
-    if bars.clone().any(|b| missing::any_of(&[high[b], low[b], close[b], volume[b]])) {
+    let flows = bars.start() + 1..=*bars.end();
+    if bars.clone().any(|b| missing::any_of(&[high[b], low[b], close[b]]))
+        || flows.clone().any(|b| missing::is_missing(volume[b]))
+    {
         return value;
     }
-    let tp = |b: usize| crate::range::lower(typical(high, low, close, b));
-    mfi_value(own_sums(j + 1 - period..=j, |k| signed_flow(tp(k + 1), tp(k), crate::range::lower(volume[k + 1]))))
+    let tp = |b| typical(high, low, close, b);
+    let prices = crate::range::scale_of(bars.map(tp));
+    let volumes = crate::range::scale_of(flows.map(|b| volume[b]));
+    let [pos, neg] = Csum::of_rows((j + 1 - period..=j).map(|k| {
+        signed_flow(tp(k + 1) / prices, tp(k) / prices, volume[k + 1] / volumes)
+    }));
+    mfi_value::<true>([pos.value(), neg.value()])
 }
 
 /// MFI from its window's flow sums: `100·pos/(pos+neg)`, 0 when no money flowed (both
 /// sums are non-negative and exact, so their total is zero exactly when they are).
 #[inline]
-fn mfi_value([pos, neg]: [f64; 2]) -> f64 {
+fn mfi_value<const BOUNDED: bool>([pos, neg]: [f64; 2]) -> f64 {
     let total = pos + neg;
-    if total == 0.0 { 0.0 } else { 100.0 * pos / total }
+    if total == 0.0 {
+        return 0.0;
+    }
+    let numerator = 100.0 * pos;
+    if !BOUNDED && numerator.abs().max(total.abs()) == f64::INFINITY {
+        mfi_ratio_wide(pos, neg)
+    } else {
+        numerator / total
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn mfi_ratio_wide(pos: f64, neg: f64) -> f64 {
+    if !pos.is_finite() || !neg.is_finite() {
+        // The subtotals themselves overflowed. Recover from the original rows.
+        return f64::NAN;
+    }
+    let [pos, neg] = crate::range::fitted::<100, 2>([pos, neg]);
+    100.0 * pos / (pos + neg)
 }
 
 /// [`mfi`]'s state after the rows: the [`Slide`] of the flow sums `[Σpos, Σneg]`.
@@ -278,8 +305,8 @@ pub fn mfi_step(
     let mut slide = Slide::<2>::from_state(state)?.counting(Order::DropAdd, period, j, |k| all_finite(flow(k)).1)?;
     let out = match slide.row(Order::DropAdd, period, j, |k| all_finite(flow(k))) {
         Window::Partial => f64::NAN,
-        Window::Sums(s) => mfi_value(s.map(|c| c.value())),
-        Window::Bad => mfi_settled([high, low, close, volume], period, j, mfi_value(own_sums(j + 1 - period..=j, flow))),
+        Window::Sums(s) => mfi_value::<false>(s.map(|c| c.value())),
+        Window::Bad => mfi_settled([high, low, close, volume], period, j, mfi_value::<false>(own_sums(j + 1 - period..=j, flow))),
     };
     slide.write_state(next);
     Some(out)

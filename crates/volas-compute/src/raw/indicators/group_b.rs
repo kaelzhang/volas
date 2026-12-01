@@ -454,101 +454,6 @@ fn mike_value(typ: f64, hi: f64, lo: f64, line: MikeLine) -> f64 {
     }
 }
 
-/// Keltner Channel band (modern convention): `EMA(close, ema_period) ± mult · ATR(atr_period)`.
-/// `upper` selects the `+` band. The middle line is just `EMA(close)`, so callers emit that
-/// via `ema` directly. Source: StockCharts ChartSchool — Keltner Channels.
-pub fn keltner_band(
-    close: &[f64],
-    high: &[f64],
-    low: &[f64],
-    ema_period: usize,
-    atr_period: usize,
-    mult: f64,
-    upper: bool,
-) -> Vec<f64> {
-    let ema = super::ema(close, ema_period);
-    let atr = super::atr(high, low, close, atr_period);
-    let sign = if upper { 1.0 } else { -1.0 };
-    (0..close.len()).map(|i| ema[i] + sign * mult * atr[i]).collect()
-}
-
-/// Keltner Channel Width (TradingView `ta.kcw`): the channel span normalized by
-/// the basis, `(upper - lower) / middle = 2·mult·ATR(atr_period) / EMA(ema_period)`.
-/// This is the width of volas's OWN Keltner Channel (EMA basis + ATR range), so
-/// `kcw` always equals `(keltner.upper - keltner.lower) / keltner` for the same
-/// parameters. Pine's `ta.kcw` uses an EMA-of-range basis instead of ATR — a
-/// documented divergence that keeps volas's Keltner family internally consistent.
-pub fn kcw(
-    close: &[f64],
-    high: &[f64],
-    low: &[f64],
-    ema_period: usize,
-    atr_period: usize,
-    mult: f64,
-) -> Vec<f64> {
-    let ema = super::ema(close, ema_period);
-    let atr = super::atr(high, low, close, atr_period);
-    (0..close.len()).map(|i| kcw_value(ema[i], atr[i], mult)).collect()
-}
-
-/// One KCW value from the row's EMA and ATR: `2·mult·ATR/EMA`, NaN where the EMA is 0 —
-/// the one formula the full kernel and the resumed rows share.
-#[inline]
-pub fn kcw_value(ema: f64, atr: f64, mult: f64) -> f64 {
-    if ema != 0.0 {
-        2.0 * mult * atr / ema
-    } else {
-        f64::NAN
-    }
-}
-
-/// Keltner band state `[ema, atr]` after a full compute, or `None` before both seed. The
-/// middle line reuses `ema_final_state`. Source: StockCharts ChartSchool — Keltner Channels.
-pub fn keltner_band_final_state(
-    close: &[f64],
-    high: &[f64],
-    low: &[f64],
-    ema_period: usize,
-    atr_period: usize,
-) -> Option<Vec<f64>> {
-    let e = super::ema_final_state(close, ema_period)?;
-    let a = super::atr_final_state(high, low, close, atr_period)?;
-    Some(vec![e[0], a[0]])
-}
-
-/// Resume a Keltner band over `[from, n)` by composing the EMA and ATR resumes — bit-identical
-/// to a full recompute. `None` at `from == 0` (the ATR resume declines).
-// One parameter per series/state the resume reads; a struct would only repackage them.
-#[allow(clippy::too_many_arguments)]
-/// Appends rows `[from, n)` to `out` and returns the carried state.
-pub fn keltner_band_resume(
-    close: &[f64],
-    high: &[f64],
-    low: &[f64],
-    ema_period: usize,
-    atr_period: usize,
-    mult: f64,
-    upper: bool,
-    from: usize,
-    state: &[f64],
-    out: &mut Vec<f64>,
-) -> Option<Vec<f64>> {
-    let at = out.len();
-    // the EMA's state, then the ATR's: a state that is not the pair is declined
-    let [ema, atr_state] = state else { return None };
-    let e_state = super::ema_resume(close, ema_period, from, std::array::from_ref(ema), out);
-    let mut atr = Vec::new();
-    let Some(a_state) = super::atr_resume(high, low, close, atr_period, from, std::slice::from_ref(atr_state), &mut atr) else {
-        out.truncate(at);
-        return None;
-    };
-    let sign = if upper { 1.0 } else { -1.0 };
-    for (e, a) in out[at..].iter_mut().zip(atr) {
-        *e += sign * mult * a;
-    }
-    Some(vec![e_state[0], a_state[0]])
-}
-
 /// Stochastic Momentum Index (Blau / LazyBear): `HH`/`LL` = k-day high/low; `D = C − (HH+LL)/2`,
 /// `Ds = EMA_d(EMA_d(D))`, `Dhl = EMA_d(EMA_d(HH−LL))`; `SMI = Ds / (Dhl/2) × 100`. The short
 /// double-EMA smoothing keeps it effectively finite-memory. Source: William Blau / LazyBear — SMI.
@@ -839,36 +744,6 @@ pub fn wad_resume_one(
     Some(acc.value())
 }
 
-/// Scalar single-row twin of [`keltner_band_resume`]: the Keltner band at `row` =
-/// `EMA(close)_{row} + sign·mult·ATR_{row}`, composed from the EMA and ATR scalar
-/// twins — no allocation. `upper` selects the `+` band, `!upper` the `−` band. State is
-/// `[ema_{row-1}, atr_{row-1}]`; the state as of `row` is written into `next`.
-/// Bit-identical to `keltner_band_resume` (the same `ema_resume_one` / `atr_resume_one`
-/// steps and the same `ema + sign·mult·atr` combine). `None` at `row == 0` (the ATR twin
-/// declines), a `state` / `next` that is not two values, or out of range.
-#[allow(clippy::too_many_arguments)]
-pub fn keltner_band_resume_one(
-    close: &[f64],
-    high: &[f64],
-    low: &[f64],
-    ema_period: usize,
-    atr_period: usize,
-    mult: f64,
-    upper: bool,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    if state.len() != 2 || next.len() != 2 {
-        return None;
-    }
-    let (ne, na) = next.split_at_mut(1);
-    let a = super::atr_resume_one(high, low, close, atr_period, row, &state[1..2], na)?;
-    let e = super::ema_resume_one(close, ema_period, row, &state[0..1], ne)?;
-    let sign = if upper { 1.0 } else { -1.0 };
-    Some(e + sign * mult * a)
-}
-
 /// Scalar single-row twin of [`supertrend_resume`]: the Supertrend output at `row`
 /// (the trailing line, or the `+1`/`−1` trend when `want_direction`) continued from
 /// `state = [trend, final_upper, final_lower, prev_close, atr]_{row-1}`, the state as of
@@ -911,7 +786,7 @@ mod tests {
         let close = [10.0, 11.0, 12.0];
         let mut out = vec![-0.0, f64::from_bits(0x7ff8_0000_0000_1234)];
         let before: Vec<u64> = out.iter().map(|v| v.to_bits()).collect();
-        assert!(keltner_band_resume(&close, &close, &close, 2, 2, 2.0, true, 0, &[9.0, 1.0], &mut out).is_none());
+        assert!(super::super::keltner_band_resume(&close, &close, &close, 2, 2, 2.0, true, 0, &[9.0, 1.0], &mut out).is_none());
         assert_eq!(out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), before);
     }
 

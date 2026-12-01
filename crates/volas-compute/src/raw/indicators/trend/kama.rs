@@ -1,6 +1,7 @@
 //! Kaufman Adaptive Moving Average (KAMA) and its adaptive smoothing constant.
 
 use crate::accum::Csum;
+use crate::range;
 use crate::raw::smoothing;
 
 /// Kaufman Adaptive Moving Average (TA-Lib KAMA). The smoothing constant adapts each
@@ -19,6 +20,14 @@ pub fn kama(data: &[f64], period: usize, _origin: usize) -> Vec<f64> {
 
 /// Batch KAMA with terminal recurrence states.
 pub fn kama_pass(data: &[f64], period: usize, _origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+    if volas_core::missing::input_fact(data).is_bounded() {
+        kama_pass_rows::<true, _>(data, period, states)
+    } else {
+        kama_pass_rows::<false, _>(data, period, states)
+    }
+}
+
+fn kama_pass_rows<const BOUNDED: bool, S: crate::pass::StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f64> {
     let n = data.len();
     let mut out = vec![f64::NAN; n];
     if period == 0 || period >= n {
@@ -27,7 +36,7 @@ pub fn kama_pass(data: &[f64], period: usize, _origin: usize, states: &mut impl 
     // The caller runs KAMA on the complete rows of its input (see `crate::missing`).
     let mut k = KamaState::seed(data, period);
     for (today, o) in out.iter_mut().enumerate().skip(period) {
-        *o = kama_bar(data, period, today, &mut k);
+        *o = kama_bar::<BOUNDED>(data, period, today, &mut k);
         states.record(today, n, |out| { let at = out.len(); out.resize(at + KAMA_STATE, 0.0); k.write_state(&mut out[at..]); });
     }
     out
@@ -79,7 +88,7 @@ fn change(data: &[f64], j: usize) -> f64 {
 /// the sum could not hold itself exactly), then step the recurrence. Returns the KAMA at
 /// `today`.
 #[inline]
-fn kama_bar(data: &[f64], period: usize, today: usize, k: &mut KamaState) -> f64 {
+fn kama_bar<const BOUNDED: bool>(data: &[f64], period: usize, today: usize, k: &mut KamaState) -> f64 {
     if today != period {
         k.sum_roc1.sub(change(data, today - period)); // drop the oldest 1-bar change
         k.sum_roc1.add(change(data, today)); // add the newest
@@ -88,10 +97,26 @@ fn kama_bar(data: &[f64], period: usize, today: usize, k: &mut KamaState) -> f64
         k.sum_roc1 = Csum::of((today + 1 - period..=today).map(|j| change(data, j)));
     }
     let period_roc = data[today] - data[today - period];
-    let sc = kama_sc(period_roc, k.sum_roc1.value());
+    let sum_roc1 = k.sum_roc1.value();
+    let sc = if BOUNDED || (sum_roc1.is_finite() && period_roc.is_finite()) {
+        kama_sc(period_roc, sum_roc1)
+    } else {
+        kama_sc_wide(&data[today - period..=today])
+    };
     // TA-Lib's `((price − prev)·sc) + prev`: the EMA step with the adaptive constant.
     k.kama = smoothing::ema(k.kama, data[today], sc);
     k.kama
+}
+
+/// Fit each difference and their sum before reading the scale-free efficiency.
+#[cold]
+#[inline(never)]
+fn kama_sc_wide(window: &[f64]) -> f64 {
+    let scale = range::fit(2 * (window.len() - 1));
+    let price = |i: usize| window[i] * scale;
+    let period_roc = price(window.len() - 1) - price(0);
+    let sum = Csum::of((1..window.len()).map(|i| (price(i) - price(i - 1)).abs()));
+    kama_sc(period_roc, sum.value())
 }
 
 /// KAMA's adaptive smoothing constant `SC = (ER·(fast−slow) + slow)²` from the period
@@ -130,7 +155,7 @@ pub fn kama_final_state(data: &[f64], period: usize, _origin: usize) -> Option<V
     }
     let mut k = KamaState::seed(data, period);
     for today in period..n {
-        kama_bar(data, period, today, &mut k);
+        kama_bar::<false>(data, period, today, &mut k);
     }
     Some(k.to_vec())
 }
@@ -154,7 +179,7 @@ pub fn kama_resume(
     }
     let mut k = KamaState::from_state(state)?;
     out.reserve(n.saturating_sub(from));
-    out.extend((from..n).map(|today| kama_bar(data, period, today, &mut k)));
+    out.extend((from..n).map(|today| kama_bar::<false>(data, period, today, &mut k)));
     Some(k.to_vec())
 }
 
@@ -174,7 +199,7 @@ pub fn kama_resume_one(
         return None;
     }
     let mut k = KamaState::from_state(state)?;
-    let value = kama_bar(data, period, row, &mut k);
+    let value = kama_bar::<false>(data, period, row, &mut k);
     k.write_state(next);
     Some(value)
 }

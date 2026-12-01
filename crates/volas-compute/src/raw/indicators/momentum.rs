@@ -289,7 +289,14 @@ fn willr_value<const BANDED: bool>(highest: f64, lowest: f64, close: f64) -> f64
         // The quotient and its product with the close difference both fit.
         (-100.0 / range) * (highest - close)
     } else {
-        crate::range::ratio_product(-100.0, range, highest - close)
+        let distance = highest - close;
+        if range.abs().max(distance.abs()) == f64::INFINITY {
+            crate::range::widened([highest, lowest, close], 0, |[h, l, c]| {
+                crate::range::ratio_product(-100.0, h - l, h - c)
+            })
+        } else {
+            crate::range::ratio_product(-100.0, range, distance)
+        }
     }
 }
 

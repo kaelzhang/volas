@@ -40,8 +40,15 @@ use crate::accum::{Accumulator, Exact};
 /// and that power of two.
 pub(crate) fn scaled(rows: impl Iterator<Item = f64>) -> (Vec<f64>, f64) {
     let rows: Vec<f64> = rows.collect();
-    let scale = volas_core::stats::binade(rows.iter().fold(0.0f64, |m, x| m.max(x.abs())));
+    let scale = scale_of(rows.iter().copied());
     (rows.iter().map(|x| x / scale).collect(), scale)
+}
+
+/// The binade of the largest magnitude in a finite input window. For products,
+/// each factor column has its own scale, so the fitted terms and their sum stay
+/// in range even when both operands need much more than 64 bits of headroom.
+pub(crate) fn scale_of(rows: impl Iterator<Item = f64>) -> f64 {
+    volas_core::stats::binade(rows.fold(0.0f64, |m, x| m.max(x.abs())))
 }
 
 /// The bits of `2⁻⁹⁶⁰`, the lowest trusted moment, and of `+inf`.
@@ -292,6 +299,17 @@ pub(crate) fn fitted<const TERMS: usize, const K: usize>(reads: [f64; K]) -> [f6
     reads.map(|x| x * scale)
 }
 
+/// Read a scale-free statistic of two differences, preserving each formula's
+/// operation order. A finite quotient does not prove the differences fit.
+#[inline(always)]
+pub(crate) fn read_span(reads: [f64; 3], delta: f64, width: f64, read: impl Fn(f64, f64) -> f64) -> f64 {
+    if (width.abs() == f64::INFINITY) | (delta.abs() == f64::INFINITY) {
+        widened(reads, 0, |[value, hi, lo]| read(value - lo, hi - lo))
+    } else {
+        read(delta, width)
+    }
+}
+
 /// A composition `f` linear in its `reads` whose intermediates' coefficients sum to at
 /// most `TERMS` (a weighted mean, a band level): formed from the reads [`fitted`] and
 /// scaled back, so no intermediate of finite reads overflows and only a value that
@@ -309,6 +327,17 @@ pub(crate) fn fitted_value<const TERMS: usize, const K: usize>(reads: [f64; K], 
 #[inline(never)]
 pub(crate) fn symmetric_four_mean_wide(rows: [f64; 4]) -> f64 {
     fitted_value::<6, 4>(rows, |[a, b, c, d]| crate::accum::Csum::of([a, 2.0 * b, 2.0 * c, d]).mean(6.0))
+}
+
+/// `factor · value / divisor`, keeping that order unless the product overflows.
+#[inline(always)]
+pub(crate) fn product_ratio(value: f64, factor: f64, divisor: f64) -> f64 {
+    let product = factor * value;
+    if product.is_infinite() && value.is_finite() && factor.is_finite() {
+        ratio_product(value, divisor, factor)
+    } else {
+        product / divisor
+    }
 }
 
 /// The product `(a / b) * c`, retaining the ordinary rounding unless the

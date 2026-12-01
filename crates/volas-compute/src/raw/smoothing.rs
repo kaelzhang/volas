@@ -108,12 +108,18 @@ impl Wilder {
         Wilder { period: period as f64, prior: period as f64 - 1.0 }
     }
 
+    /// Period one propagates the new observation without averaging it.
+    #[inline(always)]
+    pub(crate) fn is_identity(self) -> bool {
+        self.period == 1.0
+    }
+
     /// One step `((prev·(period − 1)) + x) / period`. At period 1 the average is
     /// the input itself, before any arithmetic with `prev` (TA-Lib ATR's no-smoothing
     /// branch): `inf·0` must not turn later finite inputs into NaN.
     #[inline(always)]
     pub(crate) fn step(self, prev: f64, x: f64) -> f64 {
-        if self.period == 1.0 {
+        if self.is_identity() {
             return x;
         }
         let value = (prev * self.prior + x) / self.period;
@@ -124,7 +130,7 @@ impl Wilder {
     /// bounded far inside the range (ADX's of DX) cannot overflow.
     #[inline(always)]
     pub(crate) fn plain(self, prev: f64, x: f64) -> f64 {
-        if self.period == 1.0 { x } else { (prev * self.prior + x) / self.period }
+        if self.is_identity() { x } else { (prev * self.prior + x) / self.period }
     }
 
     /// [`Wilder::step`] whose value is not finite (see the module docs).

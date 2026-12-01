@@ -837,9 +837,12 @@ NumPy would wrap, round or saturate, volas computes exactly or raises.
 
 ### Indicator arithmetic at extreme magnitudes
 
-Price midpoints, symmetric weighted averages and money-flow indicators recover
-representable results when intermediate floating-point arithmetic overflows. WVAD
-and the AD close-location indicators retain subnormal price differences.
+Price midpoints, weighted prices and money-flow ratios recover representable
+results when intermediate arithmetic overflows. ATR keeps an out-of-range value
+through Wilder smoothing so NATR and Keltner channels can use it before rounding.
+KAMA, mean absolute deviation, band width and stochastic ratios also recover
+representable results. WVAD and the AD close-location indicators retain subnormal
+price differences.
 See the [indicator input reference](docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way).
 
 ### Integer overflow raises

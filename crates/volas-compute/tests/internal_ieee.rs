@@ -127,7 +127,7 @@ fn mfi_unknown_admission_cannot_hide_a_nonfinite_flat_flow() {
     for missing in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let mut volume = [1.0; 8];
         volume[4] = missing;
-        let out = ind::mfi_pass_with(&price, &price, &price, &volume, 2, 0, false, &mut ());
+        let out = ind::mfi_pass_with(&price, &price, &price, &volume, 2, 0, None, &mut ());
         for (row, value) in out.into_iter().enumerate() {
             if row < 2 || row == 4 || row == 5 {
                 assert!(value.is_nan(), "row {row}, volume {missing}");
@@ -220,8 +220,8 @@ fn generated_stochastic_infinity_declines_the_fused_sum_and_recovers_at_the_stag
     c[6] = f64::MAX;
     let k = ind::stoch_fastk(&h, &l, &c, 5);
     assert_eq!(k[6], f64::INFINITY);
-    assert!(ind::stochf_d_default_sma(&h, &l, &c, 0).is_none());
-    assert!(ind::stoch_d_default_sma(&h, &l, &c, 0).is_none());
+    assert!(ind::stochf_d_default_sma(&h, &l, &c, false).is_none());
+    assert!(ind::stoch_d_default_sma(&h, &l, &c, false).is_none());
     let stage = ind::MaStage::new(3, 0).unwrap();
     let d = stage.pass(&k, 0, &mut ()).unwrap();
     assert!(d[6..9].iter().all(|x| x.is_nan()));

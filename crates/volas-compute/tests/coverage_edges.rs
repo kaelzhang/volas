@@ -65,11 +65,11 @@ fn stochastic_public_fast_paths_match_generic_components() {
     assert_nan_prefix(&generic, 19);
     assert!(generic[20].is_finite());
 
-    let slow_d = ind::stoch_d_default_sma(&high, &low, &close, 0).unwrap();
+    let slow_d = ind::stoch_d_default_sma(&high, &low, &close, false).unwrap();
     assert_nan_prefix(&slow_d, 8);
     assert!(slow_d[8].is_finite());
 
-    let fast_d = ind::stochf_d_default_sma(&high, &low, &close, 0).unwrap();
+    let fast_d = ind::stochf_d_default_sma(&high, &low, &close, false).unwrap();
     assert_nan_prefix(&fast_d, 6);
     assert!(fast_d[6].is_finite());
 }

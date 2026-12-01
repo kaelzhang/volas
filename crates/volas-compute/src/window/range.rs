@@ -25,6 +25,14 @@ pub(super) fn mean_of(rows: &[f64]) -> f64 {
     window_mean(&rows) * scale
 }
 
+/// An absolute deviation can overflow before the mean of the deviations is read.
+#[cold]
+#[inline(never)]
+pub(super) fn abs_dev_of(rows: &[f64]) -> f64 {
+    let (rows, scale) = scaled(rows.iter().copied());
+    super::abs_dev(&rows) * scale
+}
+
 /// [`mean_of`] the present rows of the window ending at `i`.
 #[cold]
 #[inline(never)]

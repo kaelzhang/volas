@@ -256,7 +256,7 @@ pub(super) fn dispatch(
                 &volume,
                 arg_usize(args, 0),
                 ops.origin(),
-                ops.clean(),
+                ops.input_fact(),
                 &mut (),
             ))
         }
@@ -291,11 +291,11 @@ pub(super) fn dispatch(
                 && slowd_period == 3
                 && slowd_matype == 0
             {
-                if let Some(out) = ind::stoch_d_default_sma(&high, &low, &close, ops.origin()) {
+                if let Some(out) = ind::stoch_d_default_sma(&high, &low, &close, ops.all_bounded()) {
                     return f64col(out);
                 }
             }
-            let fastk = ind::stoch_fastk(&high, &low, &close, fastk_period);
+            let fastk = ind::stoch_fastk_with(&high, &low, &close, fastk_period, ops.all_bounded());
             let slowk = ma_typed(&fastk, slowk_period, slowk_matype, false, ops.origin());
             if line == "k" {
                 f64col(slowk)
@@ -311,11 +311,11 @@ pub(super) fn dispatch(
             let fastd_period = arg_usize(args, 1);
             let fastd_matype = arg_usize(args, 2);
             if line == "d" && fastk_period == 5 && fastd_period == 3 && fastd_matype == 0 {
-                if let Some(out) = ind::stochf_d_default_sma(&high, &low, &close, ops.origin()) {
+                if let Some(out) = ind::stochf_d_default_sma(&high, &low, &close, ops.all_bounded()) {
                     return f64col(out);
                 }
             }
-            let fastk = ind::stoch_fastk(&high, &low, &close, fastk_period);
+            let fastk = ind::stoch_fastk_with(&high, &low, &close, fastk_period, ops.all_bounded());
             if line == "k" {
                 f64col(fastk)
             } else {

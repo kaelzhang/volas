@@ -72,9 +72,11 @@ pub(super) fn step_of(
         ("cmo", _) => ind::cmo_resume_one(close()?, p(0), row, prev, next),
         ("atr" | "natr", _) => {
             let (h, l, c) = hlc()?;
-            let atr = ind::atr_resume_one(h, l, c, p(0), row, prev, next)?;
-            // NATR scales the ATR it carries by the row's close.
-            Some(if name == "natr" { ind::natr_value(atr, c[row]) } else { atr })
+            if name == "natr" {
+                ind::natr_resume_one(h, l, c, p(0), row, prev, next)
+            } else {
+                ind::atr_resume_one(h, l, c, p(0), row, prev, next)
+            }
         }
         ("obv", _) => {
             let (c, v) = pair()?;
@@ -168,11 +170,7 @@ pub(super) fn step_of(
         // kcw = 2·mult·ATR/EMA over the Keltner band's EMA + ATR pair
         ("kcw", _) => {
             let (h, l, c) = hlc()?;
-            // the pair of states: one that is not a pair is declined
-            let (n_ema, n_atr) = next.split_at_mut_checked(1)?;
-            let ema = ind::ema_resume_one(c, p(0), row, prev.get(..1)?, n_ema)?;
-            let atr = ind::atr_resume_one(h, l, c, p(1), row, prev.get(1..2)?, n_atr)?;
-            Some(ind::kcw_value(ema, atr, arg_f64(args, 2)))
+            ind::kcw_resume_one(c, h, l, p(0), p(1), arg_f64(args, 2), row, prev, next)
         }
         // the middle line is the EMA of close
         ("keltner", None) => ind::ema_resume_one(close()?, p(0), row, prev, next),

@@ -189,17 +189,8 @@ fn resume_rows(
             let high = ops.f64(0, "high").ok()?;
             let low = ops.f64(1, "low").ok()?;
             let close = ops.f64(2, "close").ok()?;
-            // the ATR first, into its own rows: a decline leaves `out` untouched
-            let mut atr = Vec::new();
-            let atr_state =
-                ind::atr_resume(&high, &low, &close, arg_usize(args, 1), from_row, prev_state.get(1..2)?, &mut atr)?;
-            let at = out.len();
-            let ema_state = ind::ema_resume(&close, arg_usize(args, 0), from_row, shape(prev_state.get(0..1)?)?, out);
-            let m = arg_f64(args, 2);
-            for (e, a) in out[at..].iter_mut().zip(atr) {
-                *e = ind::kcw_value(*e, a, m);
-            }
-            Some(vec![ema_state[0], atr_state[0]])
+            ind::kcw_resume(&close, &high, &low, arg_usize(args, 0), arg_usize(args, 1),
+                            arg_f64(args, 2), from_row, prev_state, out)
         }
         // Keltner Channels (Group B): middle resumes the EMA; bands resume the EMA + ATR pair.
         ("keltner", None) => {
