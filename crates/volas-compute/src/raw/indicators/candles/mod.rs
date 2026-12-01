@@ -23,6 +23,8 @@
 
 mod entry;
 pub use entry::*;
+mod precision;
+use precision::{Price, WidePrice};
 mod multi_bar;
 mod one_bar;
 mod three_bar;
@@ -53,93 +55,17 @@ pub enum CandlePattern {
     },
 }
 
-/// Resolve a pattern by its (post-`CDL`, lower-case) name to its recogniser and
-/// lookback. The single source of truth for which `style.<pattern>` / `cdl.<pattern>`
-/// names exist — the directive layer (spec/exec/lookback) queries this, so adding a
-/// pattern is one entry here plus its function.
+/// Resolve a pattern and its lookback without a numeric input guarantee.
 pub fn candle_pattern(name: &str) -> Option<(CandlePattern, usize)> {
-    candle_pattern_with::<false>(name)
+    candle_pattern_with_input_fact(name, None)
 }
 
-/// Resolve a recognizer for OHLC inputs already admitted as finite.
+/// Resolve a pattern for OHLC inputs already admitted as finite.
 pub fn candle_pattern_complete(name: &str) -> Option<(CandlePattern, usize)> {
-    candle_pattern_with::<true>(name)
+    candle_pattern_with_input_fact(name, Some(InputFact::Finite))
 }
 
-fn candle_pattern_with<const CLEAN: bool>(name: &str) -> Option<(CandlePattern, usize)> {
-    use CandlePattern::{Penetration, Plain};
-    // Penetration patterns: darkcloudcover defaults 0.5, the star family 0.3.
-    let pen = |f, default| Penetration { f, default };
-    let entry = match name {
-        // one-bar
-        "doji" => (Plain(if CLEAN { cdl_doji_raw as _ } else { cdl_doji as _ }), 10),
-        "marubozu" => (Plain(if CLEAN { cdl_marubozu_raw as _ } else { cdl_marubozu as _ }), 10),
-        "closingmarubozu" => (Plain(if CLEAN { cdl_closingmarubozu_raw as _ } else { cdl_closingmarubozu as _ }), 10),
-        "longline" => (Plain(if CLEAN { cdl_longline_raw as _ } else { cdl_longline as _ }), 10),
-        "shortline" => (Plain(if CLEAN { cdl_shortline_raw as _ } else { cdl_shortline as _ }), 10),
-        "highwave" => (Plain(if CLEAN { cdl_highwave_raw as _ } else { cdl_highwave as _ }), 10),
-        "spinningtop" => (Plain(if CLEAN { cdl_spinningtop_raw as _ } else { cdl_spinningtop as _ }), 10),
-        "dragonflydoji" => (Plain(if CLEAN { cdl_dragonflydoji_raw as _ } else { cdl_dragonflydoji as _ }), 10),
-        "gravestonedoji" => (Plain(if CLEAN { cdl_gravestonedoji_raw as _ } else { cdl_gravestonedoji as _ }), 10),
-        "longleggeddoji" => (Plain(if CLEAN { cdl_longleggeddoji_raw as _ } else { cdl_longleggeddoji as _ }), 10),
-        "rickshawman" => (Plain(if CLEAN { cdl_rickshawman_raw as _ } else { cdl_rickshawman as _ }), 10),
-        "belthold" => (Plain(if CLEAN { cdl_belthold_raw as _ } else { cdl_belthold as _ }), 10),
-        "hammer" => (Plain(if CLEAN { cdl_hammer_raw as _ } else { cdl_hammer as _ }), 11),
-        "hangingman" => (Plain(if CLEAN { cdl_hangingman_raw as _ } else { cdl_hangingman as _ }), 11),
-        "invertedhammer" => (Plain(if CLEAN { cdl_invertedhammer_raw as _ } else { cdl_invertedhammer as _ }), 11),
-        "shootingstar" => (Plain(if CLEAN { cdl_shootingstar_raw as _ } else { cdl_shootingstar as _ }), 11),
-        "takuri" => (Plain(if CLEAN { cdl_takuri_raw as _ } else { cdl_takuri as _ }), 10),
-        // two-bar
-        "engulfing" => (Plain(if CLEAN { cdl_engulfing_raw as _ } else { cdl_engulfing as _ }), 2),
-        "harami" => (Plain(if CLEAN { cdl_harami_raw as _ } else { cdl_harami as _ }), 11),
-        "haramicross" => (Plain(if CLEAN { cdl_haramicross_raw as _ } else { cdl_haramicross as _ }), 11),
-        "piercing" => (Plain(if CLEAN { cdl_piercing_raw as _ } else { cdl_piercing as _ }), 11),
-        "darkcloudcover" => (pen(if CLEAN { cdl_darkcloudcover_raw as _ } else { cdl_darkcloudcover as _ }, 0.5), 11),
-        "dojistar" => (Plain(if CLEAN { cdl_dojistar_raw as _ } else { cdl_dojistar as _ }), 11),
-        "homingpigeon" => (Plain(if CLEAN { cdl_homingpigeon_raw as _ } else { cdl_homingpigeon as _ }), 11),
-        "matchinglow" => (Plain(if CLEAN { cdl_matchinglow_raw as _ } else { cdl_matchinglow as _ }), 6),
-        "inneck" => (Plain(if CLEAN { cdl_inneck_raw as _ } else { cdl_inneck as _ }), 11),
-        "onneck" => (Plain(if CLEAN { cdl_onneck_raw as _ } else { cdl_onneck as _ }), 11),
-        "thrusting" => (Plain(if CLEAN { cdl_thrusting_raw as _ } else { cdl_thrusting as _ }), 11),
-        "kicking" => (Plain(if CLEAN { cdl_kicking_raw as _ } else { cdl_kicking as _ }), 11),
-        "kickingbylength" => (Plain(if CLEAN { cdl_kickingbylength_raw as _ } else { cdl_kickingbylength as _ }), 11),
-        "separatinglines" => (Plain(if CLEAN { cdl_separatinglines_raw as _ } else { cdl_separatinglines as _ }), 11),
-        "counterattack" => (Plain(if CLEAN { cdl_counterattack_raw as _ } else { cdl_counterattack as _ }), 11),
-        // three-bar
-        "morningstar" => (pen(if CLEAN { cdl_morningstar_raw as _ } else { cdl_morningstar as _ }, 0.3), 12),
-        "eveningstar" => (pen(if CLEAN { cdl_eveningstar_raw as _ } else { cdl_eveningstar as _ }, 0.3), 12),
-        "3inside" => (Plain(if CLEAN { cdl_3inside_raw as _ } else { cdl_3inside as _ }), 12),
-        "3outside" => (Plain(if CLEAN { cdl_3outside_raw as _ } else { cdl_3outside as _ }), 3),
-        "3whitesoldiers" => (Plain(if CLEAN { cdl_3whitesoldiers_raw as _ } else { cdl_3whitesoldiers as _ }), 12),
-        "3blackcrows" => (Plain(if CLEAN { cdl_3blackcrows_raw as _ } else { cdl_3blackcrows as _ }), 13),
-        "morningdojistar" => (pen(if CLEAN { cdl_morningdojistar_raw as _ } else { cdl_morningdojistar as _ }, 0.3), 12),
-        "eveningdojistar" => (pen(if CLEAN { cdl_eveningdojistar_raw as _ } else { cdl_eveningdojistar as _ }, 0.3), 12),
-        "abandonedbaby" => (pen(if CLEAN { cdl_abandonedbaby_raw as _ } else { cdl_abandonedbaby as _ }, 0.3), 12),
-        "2crows" => (Plain(if CLEAN { cdl_2crows_raw as _ } else { cdl_2crows as _ }), 12),
-        "upsidegap2crows" => (Plain(if CLEAN { cdl_upsidegap2crows_raw as _ } else { cdl_upsidegap2crows as _ }), 12),
-        "advanceblock" => (Plain(if CLEAN { cdl_advanceblock_raw as _ } else { cdl_advanceblock as _ }), 12),
-        "stalledpattern" => (Plain(if CLEAN { cdl_stalledpattern_raw as _ } else { cdl_stalledpattern as _ }), 12),
-        "identical3crows" => (Plain(if CLEAN { cdl_identical3crows_raw as _ } else { cdl_identical3crows as _ }), 12),
-        "sticksandwich" => (Plain(if CLEAN { cdl_sticksandwich_raw as _ } else { cdl_sticksandwich as _ }), 7),
-        "tristar" => (Plain(if CLEAN { cdl_tristar_raw as _ } else { cdl_tristar as _ }), 12),
-        "unique3river" => (Plain(if CLEAN { cdl_unique3river_raw as _ } else { cdl_unique3river as _ }), 12),
-        "gapsidesidewhite" => (Plain(if CLEAN { cdl_gapsidesidewhite_raw as _ } else { cdl_gapsidesidewhite as _ }), 7),
-        "tasukigap" => (Plain(if CLEAN { cdl_tasukigap_raw as _ } else { cdl_tasukigap as _ }), 7),
-        "3starsinsouth" => (Plain(if CLEAN { cdl_3starsinsouth_raw as _ } else { cdl_3starsinsouth as _ }), 12),
-        // four / five-bar
-        "3linestrike" => (Plain(if CLEAN { cdl_3linestrike_raw as _ } else { cdl_3linestrike as _ }), 8),
-        "breakaway" => (Plain(if CLEAN { cdl_breakaway_raw as _ } else { cdl_breakaway as _ }), 14),
-        "ladderbottom" => (Plain(if CLEAN { cdl_ladderbottom_raw as _ } else { cdl_ladderbottom as _ }), 14),
-        "concealbabyswall" => (Plain(if CLEAN { cdl_concealbabyswall_raw as _ } else { cdl_concealbabyswall as _ }), 13),
-        "mathold" => (pen(if CLEAN { cdl_mathold_raw as _ } else { cdl_mathold as _ }, 0.5), 14),
-        "risefall3methods" => (Plain(if CLEAN { cdl_risefall3methods_raw as _ } else { cdl_risefall3methods as _ }), 14),
-        "xsidegap3methods" => (Plain(if CLEAN { cdl_xsidegap3methods_raw as _ } else { cdl_xsidegap3methods as _ }), 2),
-        "hikkake" => (Plain(if CLEAN { cdl_hikkake_raw as _ } else { cdl_hikkake as _ }), 5),
-        "hikkakemod" => (Plain(if CLEAN { cdl_hikkakemod_raw as _ } else { cdl_hikkakemod as _ }), 10),
-        _ => return None,
-    };
-    Some(entry)
-}
+use volas_core::missing::InputFact;
 
 /// Every candlestick-pattern name (the `style.<pattern>` / `cdl.<pattern>`
 /// vocabulary), as an enumerable list — the single source the indicator-count
@@ -231,20 +157,20 @@ const EQUAL: Setting = Setting {
 };
 
 #[inline]
-fn realbody(o: &[f64], c: &[f64], i: usize) -> f64 {
+fn realbody<P: Price>(o: &[P], c: &[P], i: usize) -> P {
     (c[i] - o[i]).abs()
 }
 #[inline]
-fn uppershadow(o: &[f64], h: &[f64], c: &[f64], i: usize) -> f64 {
+fn uppershadow<P: Price>(o: &[P], h: &[P], c: &[P], i: usize) -> P {
     h[i] - o[i].max(c[i])
 }
 #[inline]
-fn lowershadow(o: &[f64], l: &[f64], c: &[f64], i: usize) -> f64 {
+fn lowershadow<P: Price>(o: &[P], l: &[P], c: &[P], i: usize) -> P {
     o[i].min(c[i]) - l[i]
 }
 /// `+1.0` white (close ≥ open), `-1.0` black.
 #[inline]
-fn color(o: &[f64], c: &[f64], i: usize) -> f64 {
+fn color<P: Price>(o: &[P], c: &[P], i: usize) -> f64 {
     if c[i] >= o[i] {
         1.0
     } else {
@@ -255,23 +181,23 @@ fn color(o: &[f64], c: &[f64], i: usize) -> f64 {
 /// Real-body gap up between bar `i` and an earlier bar `j` (TA-Lib `TA_REALBODYGAPUP`):
 /// the whole real body of `i` sits above that of `j`.
 #[inline]
-fn realbody_gap_up(o: &[f64], c: &[f64], i: usize, j: usize) -> bool {
+fn realbody_gap_up<P: Price>(o: &[P], c: &[P], i: usize, j: usize) -> bool {
     o[i].min(c[i]) > o[j].max(c[j])
 }
 /// Real-body gap down (TA-Lib `TA_REALBODYGAPDOWN`).
 #[inline]
-fn realbody_gap_down(o: &[f64], c: &[f64], i: usize, j: usize) -> bool {
+fn realbody_gap_down<P: Price>(o: &[P], c: &[P], i: usize, j: usize) -> bool {
     o[i].max(c[i]) < o[j].min(c[j])
 }
 /// Candle (high-low) gap up between bar `i` and an earlier bar `j` (TA-Lib
 /// `TA_CANDLEGAPUP`): bar `i`'s low is above bar `j`'s high.
 #[inline]
-fn candle_gap_up(h: &[f64], l: &[f64], i: usize, j: usize) -> bool {
+fn candle_gap_up<P: Price>(h: &[P], l: &[P], i: usize, j: usize) -> bool {
     l[i] > h[j]
 }
 /// Candle gap down (TA-Lib `TA_CANDLEGAPDOWN`).
 #[inline]
-fn candle_gap_down(h: &[f64], l: &[f64], i: usize, j: usize) -> bool {
+fn candle_gap_down<P: Price>(h: &[P], l: &[P], i: usize, j: usize) -> bool {
     h[i] < l[j]
 }
 
@@ -285,7 +211,7 @@ fn divisor(s: Setting) -> f64 {
 /// The range of type `range` at bar `i` (TA-Lib `TA_CANDLERANGE`): the real body, the
 /// high − low span, or both shadows.
 #[inline(always)]
-fn range_at(range: RangeType, o: &[f64], h: &[f64], l: &[f64], c: &[f64], i: usize) -> f64 {
+fn range_at<P: Price>(range: RangeType, o: &[P], h: &[P], l: &[P], c: &[P], i: usize) -> P {
     match range {
         RangeType::RealBody => (c[i] - o[i]).abs(),
         RangeType::HighLow => h[i] - l[i],
@@ -361,9 +287,9 @@ fn range_mean_for[const R: u8]::[R](p: usize, o: &[f64], h: &[f64], l: &[f64], c
 /// `inv_div` is `1 / divisor(s)` (`/ div`, 1 or 2, a power of two, is exactly that
 /// product).
 #[inline(always)]
-fn setting_average(s: Setting, inv_div: f64, mean: &[f64], i: usize) -> f64 {
+fn setting_average<P: Price>(s: Setting, inv_div: f64, mean: &[P], i: usize) -> P {
     let at = if s.avg_period == 0 { Some(i) } else { i.checked_sub(1) };
-    at.map_or(f64::NAN, |j| s.factor * mean[j] * inv_div)
+    at.map_or(P::NAN, |j| mean[j] * s.factor * inv_div)
 }
 
 /// TA-Lib's `TA_CANDLEAVERAGE` of setting `s` at every bar (NaN before the first full
@@ -376,8 +302,8 @@ fn setting_average(s: Setting, inv_div: f64, mean: &[f64], i: usize) -> f64 {
 /// holding it, and a recomputed window (the live refresh) gives the full computation's
 /// bits. On near-tie bars this follows the exact arithmetic where TA-Lib's plain running
 /// total has drifted.
-fn candle_average_series(s: Setting, o: &[f64], h: &[f64], l: &[f64], c: &[f64], origin: usize) -> Vec<f64> {
-    let mut mean = range_mean(s.range, s.avg_period, o, h, l, c, origin);
+fn candle_average_series<P: Price>(s: Setting, o: &[P], h: &[P], l: &[P], c: &[P], origin: usize) -> Vec<P> {
+    let mut mean = P::range_mean(s.range, s.avg_period, o, h, l, c, origin);
     let inv_div = 1.0 / divisor(s);
     // In place, last bar first: bar `i` reads the mean at `i − 1` (or `i` itself).
     for i in (0..mean.len()).rev() {
@@ -386,39 +312,29 @@ fn candle_average_series(s: Setting, o: &[f64], h: &[f64], l: &[f64], c: &[f64],
     mean
 }
 
-volas_core::fma_dispatch! {
 /// Read a candle average only after a sparse pattern's other conditions match.
 /// The window's own exact sum has the same words as the sliding mean.
-fn candle_average_at(s: Setting, o: &[f64], h: &[f64], l: &[f64], c: &[f64], i: usize) -> f64 {
-    let terms = (i - s.avg_period..i).map(|row| range_at(s.range, o, h, l, c, row));
-    let count = s.avg_period as f64;
-    let mean = if terms.clone().all(f64::is_finite) {
-        let sum = Csum::of(terms.clone());
-        crate::range::mean(&sum, count, || terms.map(|x| (1.0, x)))
-    } else {
-        terms.sum::<f64>() / count
-    };
-    s.factor * mean * (1.0 / divisor(s))
-}
+fn candle_average_at<P: Price>(s: Setting, o: &[P], h: &[P], l: &[P], c: &[P], i: usize) -> P {
+    P::candle_mean(s, [o, h, l, c], i) * s.factor * (1.0 / divisor(s))
 }
 
 /// The averages of `settings` at every bar, as [`candle_average_series`] gives them, from
 /// one mean series per distinct (range, period) — settings that differ only in their
 /// factor share it — read at each bar without materializing a series per setting.
-struct Averages<const K: usize> {
-    means: Vec<Vec<f64>>,
+struct Averages<const K: usize, P> {
+    means: Vec<Vec<P>>,
     which: [usize; K],
 }
 
-impl<const K: usize> Averages<K> {
-    fn new(settings: [Setting; K], o: &[f64], h: &[f64], l: &[f64], c: &[f64], origin: usize) -> Self {
+impl<const K: usize, P: Price> Averages<K, P> {
+    fn new(settings: [Setting; K], o: &[P], h: &[P], l: &[P], c: &[P], origin: usize) -> Self {
         let mut keys: Vec<(RangeType, usize)> = Vec::with_capacity(K);
         let mut means = Vec::with_capacity(K);
         let which = settings.map(|s| {
             let key = (s.range, s.avg_period);
             keys.iter().position(|k| *k == key).unwrap_or_else(|| {
                 keys.push(key);
-                means.push(range_mean(s.range, s.avg_period, o, h, l, c, origin));
+                means.push(P::range_mean(s.range, s.avg_period, o, h, l, c, origin));
                 keys.len() - 1
             })
         });
@@ -427,7 +343,7 @@ impl<const K: usize> Averages<K> {
 
     /// Prepare the fixed settings and mean slices once, outside the bar loop.
     #[inline(always)]
-    fn views(&self, settings: [Setting; K]) -> AverageView<'_, K> {
+    fn views(&self, settings: [Setting; K]) -> AverageView<'_, K, P> {
         AverageView {
             settings,
             inv_div: settings.map(|s| 1.0 / divisor(s)),
@@ -438,22 +354,22 @@ impl<const K: usize> Averages<K> {
 
 /// Borrowed means with their fixed scales and lags. Each bar borrows this record;
 /// the array builder never copies settings or slice arrays for each lag.
-struct AverageView<'a, const K: usize> {
+struct AverageView<'a, const K: usize, P> {
     settings: [Setting; K],
     inv_div: [f64; K],
-    means: [&'a [f64]; K],
+    means: [&'a [P]; K],
 }
 
-impl<const K: usize> AverageView<'_, K> {
+impl<const K: usize, P: Price> AverageView<'_, K, P> {
     /// Read one setting when a pattern reaches a price-dependent condition.
     #[inline(always)]
-    fn get(&self, setting: usize, i: usize) -> f64 {
+    fn get(&self, setting: usize, i: usize) -> P {
         setting_average(self.settings[setting], self.inv_div[setting], self.means[setting], i)
     }
 
     /// The averages at bar `i`, in the original multiplication order.
     #[inline(always)]
-    fn at(&self, i: usize) -> [f64; K] {
+    fn at(&self, i: usize) -> [P; K] {
         std::array::from_fn(|k| self.get(k, i))
     }
 }
@@ -464,12 +380,12 @@ impl<const K: usize> AverageView<'_, K> {
 /// over a bar it cannot see, and is exactly what clean data gives once that bar has
 /// left its reach. The one builder every pattern goes through.
 #[inline]
-fn each_bar(
+fn each_bar<P: Price>(
     lookback: usize,
-    _o: &[f64],
-    _h: &[f64],
-    _l: &[f64],
-    c: &[f64],
+    _o: &[P],
+    _h: &[P],
+    _l: &[P],
+    c: &[P],
     mut f: impl FnMut(usize) -> f64,
 ) -> Vec<f64> {
     let n = c.len();
@@ -501,15 +417,15 @@ fn admit_candles(mut out: Vec<f64>, o: &[f64], h: &[f64], l: &[f64], c: &[f64], 
 /// `f(i, avgs)`, `avgs[k]` = the average of `settings[k]` at `i` ([`candle_average_series`]).
 #[inline]
 #[allow(clippy::too_many_arguments)] // the four prices, their origin, the settings, the reach, the test
-fn each_bar_avg<const K: usize>(
+fn each_bar_avg<const K: usize, P: Price>(
     settings: [Setting; K],
     lookback: usize,
-    o: &[f64],
-    h: &[f64],
-    l: &[f64],
-    c: &[f64],
+    o: &[P],
+    h: &[P],
+    l: &[P],
+    c: &[P],
     origin: usize,
-    f: impl Fn(usize, &[f64; K]) -> f64,
+    f: impl Fn(usize, &[P; K]) -> f64,
 ) -> Vec<f64> {
     let avg = Averages::new(settings, o, h, l, c, origin);
     let view = avg.views(settings);
@@ -520,15 +436,15 @@ fn each_bar_avg<const K: usize>(
 /// and at `i − 1`.
 #[inline]
 #[allow(clippy::too_many_arguments)] // the four prices, their origin, the settings, the reach, the test
-fn each_bar_avg2<const K: usize>(
+fn each_bar_avg2<const K: usize, P: Price>(
     settings: [Setting; K],
     lookback: usize,
-    o: &[f64],
-    h: &[f64],
-    l: &[f64],
-    c: &[f64],
+    o: &[P],
+    h: &[P],
+    l: &[P],
+    c: &[P],
     origin: usize,
-    f: impl Fn(usize, &[f64; K], &[f64; K]) -> f64,
+    f: impl Fn(usize, &[P; K], &[P; K]) -> f64,
 ) -> Vec<f64> {
     let avg = Averages::new(settings, o, h, l, c, origin);
     let view = avg.views(settings);
@@ -539,15 +455,15 @@ fn each_bar_avg2<const K: usize>(
 /// `f(i, hist)`, `hist[lag][k]` = the average of `settings[k]` at `i − lag`.
 #[inline]
 #[allow(clippy::too_many_arguments)] // the four prices, their origin, the settings, the reach, the test
-fn each_bar_avg_n<const K: usize, const L: usize>(
+fn each_bar_avg_n<const K: usize, const L: usize, P: Price>(
     settings: [Setting; K],
     lookback: usize,
-    o: &[f64],
-    h: &[f64],
-    l: &[f64],
-    c: &[f64],
+    o: &[P],
+    h: &[P],
+    l: &[P],
+    c: &[P],
     origin: usize,
-    f: impl Fn(usize, &[[f64; K]; L]) -> f64,
+    f: impl Fn(usize, &[[P; K]; L]) -> f64,
 ) -> Vec<f64> {
     let avg = Averages::new(settings, o, h, l, c, origin);
     let view = avg.views(settings);
@@ -648,7 +564,7 @@ mod tests {
             [
                 admit_candles(each_bar_avg([BODY_DOJI], 10, o, h, l, c, 0, |i, a| realbody(o, c, i) - a[0]), o, h, l, c, 10),
                 admit_candles(each_bar_avg2([BODY_LONG, SHADOW_SHORT], 11, o, h, l, c, 0, |_, a, b| a[0] + b[1]), o, h, l, c, 11),
-                admit_candles(each_bar_avg_n::<2, 3>([NEAR, SHADOW_LONG], 12, o, h, l, c, 0, |_, x| x[2][0] + x[1][1]), o, h, l, c, 12),
+                admit_candles(each_bar_avg_n::<2, 3, _>([NEAR, SHADOW_LONG], 12, o, h, l, c, 0, |_, x| x[2][0] + x[1][1]), o, h, l, c, 12),
                 admit_candles(each_bar(5, o, h, l, c, |i| c[i] - o[i - 5]), o, h, l, c, 5),
             ]
         };

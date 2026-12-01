@@ -1,6 +1,7 @@
 //! Four- and five-bar candlestick patterns.
 
 use super::{
+    Price,
     candle_average_at, candle_average_series, color, each_bar, each_bar_avg_n, lowershadow, realbody,
     realbody_gap_down, realbody_gap_up, uppershadow, BODY_LONG, BODY_SHORT, NEAR,
     SHADOW_VERY_SHORT,
@@ -9,7 +10,7 @@ use super::{
 /// Three-Line Strike (TA-Lib CDL3LINESTRIKE): three same-colour candles in a row, each
 /// opening near the prior body, then a 4th opposite candle that engulfs the move.
 /// `color(3rd)·100`. Lookback 8 (4-bar window + Near).
-pub(super) fn cdl_3linestrike_raw(o: &[f64], h: &[f64], l: &[f64], c: &[f64], _origin: usize) -> Vec<f64> {
+pub(super) fn cdl_3linestrike_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize) -> Vec<f64> {
     let lb = NEAR.avg_period + 3;
     each_bar(lb, o, h, l, c, |i| {
         let c3_white = c[i - 3] >= o[i - 3];
@@ -48,7 +49,7 @@ pub(super) fn cdl_3linestrike_raw(o: &[f64], h: &[f64], l: &[f64], c: &[f64], _o
 
 /// Breakaway (TA-Lib CDLBREAKAWAY): a long body, a gap, two more in the same direction,
 /// then a 5th opposite candle closing back into the gap. `color(i)·100`. Lookback 14.
-pub(super) fn cdl_breakaway_raw(o: &[f64], h: &[f64], l: &[f64], c: &[f64], origin: usize) -> Vec<f64> {
+pub(super) fn cdl_breakaway_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize) -> Vec<f64> {
     let lb = BODY_LONG.avg_period + 4;
     let body_long = candle_average_series(BODY_LONG, o, h, l, c, origin); // read at i-4
     each_bar(lb, o, h, l, c, |i| {
@@ -89,7 +90,7 @@ pub(super) fn cdl_breakaway_raw(o: &[f64], h: &[f64], l: &[f64], c: &[f64], orig
 /// Ladder Bottom (TA-Lib CDLLADDERBOTTOM): three falling black candles, a 4th black with
 /// an upper shadow, then a white candle closing above the 4th's high — bullish `100`.
 /// Lookback 14.
-pub(super) fn cdl_ladderbottom_raw(o: &[f64], h: &[f64], l: &[f64], c: &[f64], origin: usize) -> Vec<f64> {
+pub(super) fn cdl_ladderbottom_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize) -> Vec<f64> {
     let lb = SHADOW_VERY_SHORT.avg_period + 4;
     let shadow_very_short = candle_average_series(SHADOW_VERY_SHORT, o, h, l, c, origin);
     each_bar(lb, o, h, l, c, |i| {
@@ -116,9 +117,9 @@ pub(super) fn cdl_ladderbottom_raw(o: &[f64], h: &[f64], l: &[f64], c: &[f64], o
 /// Concealing Baby Swallow (TA-Lib CDLCONCEALBABYSWALL): two black marubozu, a 3rd black
 /// gapping down with an upper shadow into the 2nd body, then a 4th black engulfing the
 /// 3rd including its shadows — bullish `100`. Lookback 13.
-pub(super) fn cdl_concealbabyswall_raw(o: &[f64], h: &[f64], l: &[f64], c: &[f64], origin: usize) -> Vec<f64> {
+pub(super) fn cdl_concealbabyswall_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize) -> Vec<f64> {
     let lb = SHADOW_VERY_SHORT.avg_period + 3;
-    each_bar_avg_n::<1, 4>([SHADOW_VERY_SHORT], lb, o, h, l, c, origin, |i, hist| {
+    each_bar_avg_n::<1, 4, P>([SHADOW_VERY_SHORT], lb, o, h, l, c, origin, |i, hist| {
         // SHADOW_VERY_SHORT average at bar `i-lag`.
         let marubozu = |bar: usize, lag: usize| {
             uppershadow(o, h, c, bar) < hist[lag][0] && lowershadow(o, l, c, bar) < hist[lag][0]
@@ -145,9 +146,9 @@ pub(super) fn cdl_concealbabyswall_raw(o: &[f64], h: &[f64], l: &[f64], c: &[f64
 /// Mat Hold (TA-Lib CDLMATHOLD): a long white, three small holding candles (penetrating
 /// the 1st body by less than `penetration`, default 0.5), then a white breakout closing
 /// above the reaction highs — bullish continuation `100`. Lookback 14.
-pub(super) fn cdl_mathold_raw(o: &[f64], h: &[f64], l: &[f64], c: &[f64], penetration: f64, origin: usize) -> Vec<f64> {
+pub(super) fn cdl_mathold_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], penetration: f64, origin: usize) -> Vec<f64> {
     let lb = BODY_SHORT.avg_period.max(BODY_LONG.avg_period) + 4;
-    each_bar_avg_n::<2, 5>([BODY_LONG, BODY_SHORT], lb, o, h, l, c, origin, |i, hist| {
+    each_bar_avg_n::<2, 5, P>([BODY_LONG, BODY_SHORT], lb, o, h, l, c, origin, |i, hist| {
         let floor = c[i - 4] - realbody(o, c, i - 4) * penetration;
         if realbody(o, c, i - 4) > hist[4][0] // BODY_LONG at i-4
             && realbody(o, c, i - 3) < hist[3][1] // BODY_SHORT at i-3
@@ -176,9 +177,9 @@ pub(super) fn cdl_mathold_raw(o: &[f64], h: &[f64], l: &[f64], c: &[f64], penetr
 /// Rising/Falling Three Methods (TA-Lib CDLRISEFALL3METHODS): a long body, three small
 /// counter-trend bodies holding within its range, then a long body resuming the trend.
 /// `color(1st)·100`. Lookback 14. (The `*color` multiplier handles both directions.)
-pub(super) fn cdl_risefall3methods_raw(o: &[f64], h: &[f64], l: &[f64], c: &[f64], origin: usize) -> Vec<f64> {
+pub(super) fn cdl_risefall3methods_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize) -> Vec<f64> {
     let lb = BODY_SHORT.avg_period.max(BODY_LONG.avg_period) + 4;
-    each_bar_avg_n::<2, 5>([BODY_LONG, BODY_SHORT], lb, o, h, l, c, origin, |i, hist| {
+    each_bar_avg_n::<2, 5, P>([BODY_LONG, BODY_SHORT], lb, o, h, l, c, origin, |i, hist| {
         let dir = color(o, c, i - 4);
         let within = |k: usize| o[k].min(c[k]) < h[i - 4] && o[k].max(c[k]) > l[i - 4];
         if realbody(o, c, i - 4) > hist[4][0] // BODY_LONG at i-4
@@ -208,7 +209,7 @@ pub(super) fn cdl_risefall3methods_raw(o: &[f64], h: &[f64], l: &[f64], c: &[f64
 /// Upside/Downside Gap Three Methods (TA-Lib CDLXSIDEGAP3METHODS): two same-colour bodies
 /// with a gap, then an opposite candle filling the gap (opening in the 2nd body, closing
 /// in the 1st). `color(1st)·100`. Lookback 2.
-pub(super) fn cdl_xsidegap3methods_raw(o: &[f64], h: &[f64], l: &[f64], c: &[f64], _origin: usize) -> Vec<f64> {
+pub(super) fn cdl_xsidegap3methods_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize) -> Vec<f64> {
     each_bar(2, o, h, l, c, |i| {
         let up = color(o, c, i - 2) > 0.0 && realbody_gap_up(o, c, i - 1, i - 2);
         let down = color(o, c, i - 2) < 0.0 && realbody_gap_down(o, c, i - 1, i - 2);
@@ -230,7 +231,7 @@ pub(super) fn cdl_xsidegap3methods_raw(o: &[f64], h: &[f64], l: &[f64], c: &[f64
 /// Hikkake (TA-Lib CDLHIKKAKE): an inside bar then a breakout (`±100`), optionally
 /// confirmed within the next 3 bars by a close beyond the inside bar's extreme (`±200`).
 /// Stateful (carries the pending setup across bars). Lookback 5.
-pub(super) fn cdl_hikkake_raw(o: &[f64], h: &[f64], l: &[f64], c: &[f64], _origin: usize) -> Vec<f64> {
+pub(super) fn cdl_hikkake_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize) -> Vec<f64> {
     // Match TA-Lib's minimal state machine: pending setup index + signed result.
     // Confirmation rereads the inside bar's extreme only on the rare confirmation path.
     let (mut pattern_idx, mut pattern_result) = (0usize, 0_i32);
@@ -278,7 +279,7 @@ pub(super) fn cdl_hikkake_raw(o: &[f64], h: &[f64], l: &[f64], c: &[f64], _origi
 /// Modified Hikkake (TA-Lib CDLHIKKAKEMOD): a stricter hikkake — two nested inside bars
 /// with the middle bar closing near its extreme — then the breakout (`±100`) and optional
 /// 3-bar confirmation (`±200`). Stateful. Lookback 10.
-pub(super) fn cdl_hikkakemod_raw(o: &[f64], h: &[f64], l: &[f64], c: &[f64], origin: usize) -> Vec<f64> {
+pub(super) fn cdl_hikkakemod_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize) -> Vec<f64> {
     let n = c.len();
     let start = NEAR.avg_period.max(1) + 5;
     if n <= start {

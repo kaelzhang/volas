@@ -843,6 +843,8 @@ through Wilder smoothing so NATR and Keltner channels can use it before rounding
 KAMA, mean absolute deviation, band width and stochastic ratios also recover
 representable results. WVAD and the AD close-location indicators retain subnormal
 price differences.
+Candlestick patterns also recover signals when finite OHLC data would overflow
+an intermediate body, shadow, range, or threshold.
 See the [indicator input reference](docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way).
 
 ### Integer overflow raises
