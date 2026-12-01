@@ -179,6 +179,42 @@ def test_touching_a_frame_while_it_is_written_raises_runtime_error(touch):
     assert df.columns == ['a'] and df['a'].to_list() == [1.0, 2.0]
 
 
+@pytest.mark.parametrize('self_mask', [False, True])
+def test_reentrant_frame_setitem_raises_runtime_error(self_mask):
+    df = DataFrame({'a': [1.0, 2.0]})
+    key = df if self_mask else 'a'
+
+    class Reenter:
+        def __float__(self):
+            df[key] = 9.0
+            return 1.0
+
+    message = 'Already mutably borrowed' if self_mask else 'Already borrowed'
+    with pytest.raises(RuntimeError, match=f'^{message}$'):
+        df['b'] = [Reenter(), 2.0]
+    assert df.columns == ['a'] and df['a'].to_list() == [1.0, 2.0]
+    df['b'] = [3.0, 4.0]
+    assert df['b'].to_list() == [3.0, 4.0]
+
+
+@pytest.mark.parametrize('self_mask', [False, True])
+def test_reentrant_series_setitem_raises_runtime_error(self_mask):
+    series = DataFrame({'a': [1.0, 2.0]})['a']
+    key = series if self_mask else 1
+
+    class Reenter:
+        def __float__(self):
+            series[key] = 9.0
+            return 1.0
+
+    message = 'Already mutably borrowed' if self_mask else 'Already borrowed'
+    with pytest.raises(RuntimeError, match=f'^{message}$'):
+        series[0] = Reenter()
+    assert series.to_list() == [1.0, 2.0]
+    series[0] = 3.0
+    assert series.to_list() == [3.0, 2.0]
+
+
 def test_an_indexer_is_not_a_frame_key():
     df = DataFrame({'a': [1.0, 2.0]})
     for indexer in (df.loc, df.iloc, df.at, df.iat):

@@ -93,11 +93,11 @@ impl PyDataFrame {
         // `df[df] = v`: the condition is this frame, which the write below borrows
         // exclusively — so it is read through a copy taken first (sharing its buffers).
         let own = match slf.is(key) {
-            true => Some(Py::new(slf.py(), slf.borrow().copy())?),
+            true => Some(Py::new(slf.py(), slf.try_borrow()?.copy())?),
             false => None,
         };
         let key = own.as_ref().map_or(key, |cond| cond.bind(slf.py()).as_any());
-        let mut this = slf.borrow_mut();
+        let mut this = slf.try_borrow_mut()?;
         let this = &mut *this;
         // Boolean-mask assignment with a scalar fill: df[mask] = v
         if let Some(mask) = bool_mask_key(key, || Ok(this.meta().labels().index()))? {

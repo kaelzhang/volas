@@ -137,11 +137,11 @@ impl PySeries {
         // `s[s] = v`: the mask is this series, which the write below borrows
         // exclusively — so its values are read first, through a copy sharing them.
         let own = match slf.is(key) {
-            true => Some(Py::new(slf.py(), slf.borrow().copy()?)?),
+            true => Some(Py::new(slf.py(), slf.try_borrow()?.copy()?)?),
             false => None,
         };
         let key = own.as_ref().map_or(key, |mask| mask.bind(slf.py()).as_any());
-        let mut this = slf.borrow_mut();
+        let mut this = slf.try_borrow_mut()?;
         let this = &mut *this;
         let n = this.inner.len();
         let positions: Vec<usize> = if let Some(mask) = bool_mask_key(key, || Ok(std::borrow::Cow::Borrowed(this.inner.index())))? {
