@@ -146,7 +146,7 @@ pub(crate) fn execute_inputs(ops: &Operands, cmd: &crate::complete::BoundCommand
 }
 
 pub use crate::exec_resume::{
-    capture, capture_states, checkpoint, checkpoints, execute_resume, execute_resume_step, execute_with_states, execute_with_states_and_anchors, execute_for_cache, initial_state, replay,
+    admits_state, capture, capture_states, checkpoint, checkpoints, execute_resume, execute_resume_step, execute_with_states, execute_with_states_and_anchors, execute_for_cache, initial_state, replay,
     replay_live, WithStates,
 };
 pub use crate::exec_resume::prefix::requires_prefix_checkpoint;

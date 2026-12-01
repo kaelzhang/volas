@@ -71,17 +71,29 @@ pub(super) struct Node<'a> {
 
 impl<'a> Node<'a> {
     pub fn read(words: &'a [f64]) -> Option<Self> {
-        let len = *words.first()? as usize;
-        let reach = *words.get(1)? as usize;
-        let mask = *words.get(2)? as usize;
-        let count = *words.get(3)? as usize;
-        let stride = *words.get(4)? as usize;
-        // The words are a caller's: every length they name is checked, never trusted.
+        // The words are a caller's: every count and length they name is checked, never
+        // trusted — whole numbers, the scratch one row past the tail, the total exact.
+        let header = |i: usize| super::count(*words.get(i)?);
+        let (len, reach, mask, count, stride, origin) = (header(0)?, header(1)?, header(2)?, header(3)?, header(4)?, header(5)?);
         let tails = reach.checked_add(stride)?.checked_mul(mask.count_ones() as usize)?;
-        if mask >= 256 || count > reach || Some(words.len()) != len.checked_add(6)?.checked_add(tails) {
+        if mask >= 256 || count > reach || Some(stride) != reach.checked_add(1)
+            || Some(words.len()) != len.checked_add(6)?.checked_add(tails) {
             return None;
         }
-        Some(Self { words, kernel: words.get(6..6 + len)?, reach, mask, count, stride, origin: *words.get(5)? as usize })
+        Some(Self { words, kernel: words.get(6..6 + len)?, reach, mask, count, stride, origin })
+    }
+
+    /// Whether this node is a state of `cmd`: it reads only the command's input slots,
+    /// and its tails are the reach the command's encoder frames — the seeded one, or a
+    /// recursion's warm-up span before its seed — and its kernel words admit themselves.
+    fn of(&self, cmd: &BoundCommand) -> bool {
+        let recursive = cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
+        let framed = if recursive && self.kernel.is_empty() {
+            self.reach <= crate::lookback::warm_span(cmd.spec.lookback_of(cmd.args)) && self.count < self.reach
+        } else {
+            self.reach == kept_from(cmd, recursive) && self.count == self.reach
+        };
+        framed && self.mask >> cmd.spec.series.len() == 0 && kernel_admits(cmd, self.kernel)
     }
     fn offset(&self, slot: usize) -> Option<usize> {
         (self.mask & (1 << slot) != 0).then(|| 6 + self.kernel.len() + self.reach * (self.mask & ((1 << slot) - 1)).count_ones() as usize)
@@ -129,6 +141,34 @@ impl<'a> Node<'a> {
         from >= self.count && (self.count == self.reach || from == self.count) && (!recursive || ops.reads().all(|(_, r)| {
             r.known_has_nonfinite() == Some(false) || !volas_compute::missing::any_missing(&r.view()[from.saturating_sub(self.reach)..end])
         }))
+    }
+}
+
+/// Whether `words` are a continuation state of `node` in this module's layouts — the
+/// state of its own command, or a chain of its nodes' states and output rings — every
+/// count, length and position they name within what the bound directive frames. A
+/// state that enters from outside the process (a pickle) is admitted here, before
+/// anything is sized or indexed by it.
+pub(super) fn admits(node: &crate::types::Ast, words: &[f64]) -> bool {
+    use crate::types::Continuation;
+    match node.continuation() {
+        Continuation::Own(cmd) => Node::read(words).is_some_and(|own| own.of(&super::bound(cmd))),
+        Continuation::Chain(plan) => {
+            let Some(span) = words.first().and_then(|&w| super::count(w)).filter(|&span| span <= plan.span) else { return false; };
+            let mut at = 1;
+            plan.nodes.iter().all(|own| chain_node(words, &mut at, span).is_some_and(|(state, _)| admits(own, state)))
+                && at == words.len()
+        }
+        Continuation::None => false,
+    }
+}
+
+/// Whether a command's kernel words are its own where the kernel reads some of them as
+/// counts or periods (the rest are values a kernel only computes with).
+fn kernel_admits(cmd: &BoundCommand, kernel: &[f64]) -> bool {
+    match cmd.name {
+        "mavp" => super::mavp::Mavp::new(cmd.args).admits(kernel),
+        _ => true,
     }
 }
 
@@ -342,7 +382,7 @@ pub(super) fn map_kernel(mut words: Vec<f64>, map: impl FnOnce(&[f64]) -> Option
 }
 
 pub(super) fn chain_node<'a>(chain: &'a [f64], at: &mut usize, span: usize) -> Option<(&'a [f64], &'a [f64])> {
-    let len = *chain.get(*at)? as usize;
+    let len = super::count(*chain.get(*at)?)?;
     // the lengths are the chain's own words: checked, never trusted
     let state_end = at.checked_add(1)?.checked_add(len)?;
     let ring_end = state_end.checked_add(span)?;
@@ -417,6 +457,41 @@ pub(super) fn chain_part_mut(words: &mut [f64], state_len: usize, span: usize) -
 #[cfg(test)]
 mod framing_tests {
     use super::*;
+
+    /// A header that keeps the total length but moves words from the scratch into the
+    /// kernel — a scratch shorter than a tail row and its new row — is not a node: a
+    /// step would slice the scratch by the tail it does not hold.
+    #[test]
+    fn a_header_whose_scratch_is_not_one_row_past_its_tail_is_refused() {
+        let df = DataFrame::new(vec!["close".into()], vec![volas_core::Column::f64((0..40).map(f64::from).collect())], None).unwrap();
+        let node = crate::parse("ema:5").unwrap();
+        let (_, Some(state), _) = crate::exec::execute_with_states(&df.slice_data(0, 39), &node).unwrap() else { panic!("a carried state") };
+        assert!(admits(&node, &state));
+        let read = Node::read(&state).unwrap();
+        let (reach, slots) = (read.reach, read.mask.count_ones() as usize);
+        let mut moved = state.clone();
+        moved[4] = 0.0; // no scratch: its words counted into the kernel instead
+        moved[0] += ((reach + 1) * slots) as f64;
+        assert!(Node::read(&moved).is_none() && !admits(&node, &moved));
+        assert_eq!(crate::exec::execute_resume_step(&df, &node, &moved, (39, 0), &mut moved.clone()), None);
+        // a chain: its span at most the plan's, each node a state of its own, nothing after
+        let chain = crate::parse("ema:3 - ema:5").unwrap();
+        assert!(matches!(chain.continuation(), crate::types::Continuation::Chain(_)));
+        let (_, Some(words), _) = crate::exec::execute_with_states(&df, &chain).unwrap() else { panic!("a carried chain") };
+        assert!(admits(&chain, &words));
+        for bad in [[&[1e300][..], &words[1..]].concat(), [&words[..], &[0.0][..]].concat(), state.clone()] {
+            assert!(!admits(&chain, &bad));
+        }
+        // a line without a continuation carries no state
+        let stateless = crate::parse("close + 1").unwrap();
+        assert!(matches!(stateless.continuation(), crate::types::Continuation::None) && !admits(&stateless, &state));
+        // every header word is a count: no fraction, sign, NaN or 2^53 and past
+        for (at, word) in [(5, f64::NAN), (5, -1.0), (5, 0.5), (5, 1e300), (2, f64::NAN)] {
+            let mut bad = state.clone();
+            bad[at] = word;
+            assert!(Node::read(&bad).is_none(), "{at}: {word}");
+        }
+    }
 
     #[test]
     fn prepared_layout_preserves_opaque_kernel_words_and_raw_finite_tails() {

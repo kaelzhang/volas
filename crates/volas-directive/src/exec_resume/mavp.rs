@@ -17,10 +17,7 @@ use crate::types::ArgValue;
 use volas_compute::missing::is_missing;
 use volas_compute::pass::{KernelPass, KernelPoints, States};
 use volas_compute::raw::indicators::{self as ind, MaStage};
-
-fn count(word: f64) -> Option<usize> {
-    ((0.0..=9_007_199_254_740_992.0).contains(&word) && word.fract() == 0.0).then_some(word as usize)
-}
+use super::count;
 
 /// `mavp`'s bound limits and average type, and the facts every path derives from them.
 #[derive(Clone, Copy)]
@@ -79,13 +76,39 @@ impl Mavp {
         for (slot, &x) in words[at..].iter_mut().rev().zip(present) { *slot = x; }
     }
 
+    /// The recursive layout of `words`: where its entries start and their stride. Every
+    /// word that sizes or selects something is checked here, before anything reads it:
+    /// the rows seen and the tail length are counts, and the entries are distinct stages
+    /// of this line in ascending order (a sealed one negated), so no caller ever sizes a
+    /// stage or a tail by a period the directive does not declare.
     fn layout(&self, words: &[f64]) -> Option<(usize, usize)> {
+        count(*words.first()?)?;
         let tail = count(*words.get(1)?)?;
         let at = HEADER.checked_add(tail)?;
         let stride = 1 + Self::own_len(self.stage(self.hi));
         let entries = words.get(at..)?.chunks_exact(stride);
         if !entries.remainder().is_empty() || tail > self.stage(self.hi).carried_inputs() { return None; }
+        let mut last = 1;
+        for entry in entries {
+            let period = count(entry[0].abs()).filter(|&p| p > last && self.period(p as f64) == Some(p))?;
+            last = period;
+        }
         Some((at, stride))
+    }
+
+    /// Whether `words` are a state of this line: its recursive layout ([`layout`](Self::layout))
+    /// or, for a finite average, `[rows seen, (period, cursor, words...)...]` with distinct
+    /// declared periods in ascending order and counted cursors.
+    pub(super) fn admits(&self, words: &[f64]) -> bool {
+        if self.recursive() { return self.layout(words).is_some(); }
+        let Some(width) = MaStage::new(self.hi, self.matype).map(|stage| stage.state_len()) else { return false; };
+        let Some(&seen) = words.first() else { return false; };
+        let entries = words[1..].chunks_exact(width + 2);
+        let mut last = 0;
+        count(seen).is_some() && entries.remainder().is_empty() && entries.into_iter().all(|entry| {
+            let period = count(entry[0]).filter(|&p| p > last && ind::mavp_period(p as f64, self.lo, self.hi) == Some(p));
+            period.inspect(|&p| last = p).is_some() && count(entry[1]).is_some()
+        })
     }
 
     fn retain(&self, words: &[f64], keep: impl Fn(f64) -> bool) -> Option<Vec<f64>> {
@@ -123,6 +146,7 @@ impl Mavp {
         let (at, stride) = self.layout(words)?;
         let seen = count(words[0])?;
         if prior.len() != seen { return None; }
+        // the layout checked every period: each a declared stage, at most `hi`
         let mut existing: BTreeMap<_, _> = words[at..].chunks_exact(stride)
             .map(|entry| (entry[0].abs() as usize, std::borrow::Cow::Borrowed(entry))).collect();
         for period in self.requested(seen, periods) {
