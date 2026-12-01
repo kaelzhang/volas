@@ -1,7 +1,7 @@
 //! Coerce Python objects into volas columns / dtypes for construction.
 
 
-use numpy::{Element, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadwriteArray2, PyUntypedArrayMethods};
+use numpy::{Element, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadwriteArray2, PyUntypedArray, PyUntypedArrayMethods};
 use std::borrow::Cow;
 
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
@@ -233,7 +233,14 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     if let Ok(s) = v.extract::<PyRef<PySeries>>() {
         return Ok(s.inner.data().clone());
     }
-    if let Some(col) = masked_array_column(v)? {
+    let plain_array = v.is_exact_instance_of::<PyUntypedArray>();
+    if plain_array {
+        // A plain ndarray cannot override dtype or supply a mask property.
+        // Its native numeric types need only the shared input-layout admission.
+        if let Some(col) = native_numeric_column(v)? {
+            return Ok(col);
+        }
+    } else if let Some(col) = masked_array_column(v)? {
         return Ok(col);
     }
     if let Some(bits) = numpy_bools(v)? {
@@ -254,17 +261,10 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     if let Some(col) = exact_array_kind(v)? {
         return Ok(col);
     }
-    if let Some(a) = numpy_input::<f64>(v)? {
-        return Ok(Column::f64(numpy_values(&a).into_owned()));
-    }
-    if let Some(a) = numpy_input::<f32>(v)? {
-        return Ok(Column::f32(numpy_values(&a).into_owned()));
-    }
-    if let Some(a) = numpy_input::<i64>(v)? {
-        return Ok(Column::i64(numpy_values(&a).into_owned()));
-    }
-    if let Some(a) = numpy_input::<i32>(v)? {
-        return Ok(Column::i32(numpy_values(&a).into_owned()));
+    if !plain_array {
+        if let Some(col) = native_numeric_column(v)? {
+            return Ok(col);
+        }
     }
     // A bytes object is one binary value, not a sequence of integer cells (iterating
     // it yields its byte values): volas has no binary dtype.
@@ -342,6 +342,23 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     Err(PyTypeError::new_err(
         "column values must be a 1-D numeric array, a list of numbers, or a list of strings",
     ))
+}
+
+/// Copy a supported native numeric dtype through the checked NumPy layout.
+fn native_numeric_column(v: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
+    if let Some(a) = numpy_input::<f64>(v)? {
+        return Ok(Some(Column::f64(numpy_values(&a).into_owned())));
+    }
+    if let Some(a) = numpy_input::<f32>(v)? {
+        return Ok(Some(Column::f32(numpy_values(&a).into_owned())));
+    }
+    if let Some(a) = numpy_input::<i64>(v)? {
+        return Ok(Some(Column::i64(numpy_values(&a).into_owned())));
+    }
+    if let Some(a) = numpy_input::<i32>(v)? {
+        return Ok(Some(Column::i32(numpy_values(&a).into_owned())));
+    }
+    Ok(None)
 }
 
 /// The NumPy array kinds the typed fast paths cannot take exactly:

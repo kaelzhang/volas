@@ -224,15 +224,15 @@ pub(crate) fn as_bool_mask<'a>(
 pub(crate) fn iloc_positions(sel: &Bound<'_, PyAny>, labels: &Labels<'_>) -> PyResult<Vec<usize>> {
     let height = labels.rows.len();
 
+    if let Ok(slice) = sel.downcast::<PySlice>() {
+        let info = slice.indices(height as isize)?;
+        return Ok(strided(info.start, info.stop, info.step));
+    }
     if let Some(pos) = as_bool_mask(sel, height, || Ok(labels.index()))? {
         return Ok(pos);
     }
     if let Some(i) = applies(sel.extract::<isize>())? {
         return Ok(vec![norm_idx(i, height)?]);
-    }
-    if let Ok(slice) = sel.downcast::<PySlice>() {
-        let info = slice.indices(height as isize)?;
-        return Ok(strided(info.start, info.stop, info.step));
     }
     if let Some(idxs) = applies(sel.extract::<Vec<isize>>())? {
         return idxs.into_iter().map(|i| norm_idx(i, height)).collect();
@@ -313,16 +313,18 @@ pub(crate) enum AxisSel {
 pub(crate) fn iloc_row_axis(sel: &Bound<'_, PyAny>, index: &Index) -> PyResult<RowAxis> {
     let height = index.len();
 
+    // A slice has its own index protocol. Testing it as a scalar first creates
+    // and checks a TypeError on every contiguous selection.
+    if let Ok(slice) = sel.downcast::<PySlice>() {
+        return Ok(RowAxis::Rows(positional_slice(
+            &slice.indices(height as isize)?,
+        )));
+    }
     if let Some(positions) = as_bool_mask(sel, height, || Ok(std::borrow::Cow::Borrowed(index)))? {
         return Ok(RowAxis::Rows(RowSel::Positions(positions)));
     }
     if let Some(i) = applies(sel.extract::<isize>())? {
         return Ok(RowAxis::One(norm_idx(i, height)?));
-    }
-    if let Ok(slice) = sel.downcast::<PySlice>() {
-        return Ok(RowAxis::Rows(positional_slice(
-            &slice.indices(height as isize)?,
-        )));
     }
     Ok(RowAxis::Rows(RowSel::Positions(iloc_positions(
         sel, &Labels::whole(index),
@@ -341,15 +343,15 @@ pub(crate) enum RowAxis {
 pub(crate) fn iloc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<AxisSel> {
     let width = df.width();
 
+    if let Ok(slice) = sel.downcast::<PySlice>() {
+        let info = slice.indices(width as isize)?;
+        return Ok(AxisSel::Many(strided(info.start, info.stop, info.step)));
+    }
     if let Some(positions) = as_bool_mask(sel, width, || Index::new(None, volas_core::IndexKind::Str(df.names().to_vec().into())).map(std::borrow::Cow::Owned).map_err(pyerr))? {
         return Ok(AxisSel::Many(positions));
     }
     if let Some(j) = applies(sel.extract::<isize>())? {
         return Ok(AxisSel::One(norm_idx(j, width)?));
-    }
-    if let Ok(slice) = sel.downcast::<PySlice>() {
-        let info = slice.indices(width as isize)?;
-        return Ok(AxisSel::Many(strided(info.start, info.stop, info.step)));
     }
     if let Some(idxs) = applies(sel.extract::<Vec<isize>>())? {
         return Ok(AxisSel::Many(
