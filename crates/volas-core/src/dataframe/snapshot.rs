@@ -86,14 +86,19 @@ impl DataFrame {
 
     /// This frame — its columns and index as a serializer rebuilt them, no column cached
     /// yet — continuing as `continuation` says: each column it names is cached again
-    /// under the directive and reach `bind` gives for its name. A continuation that does
+    /// under the directive and reach `bind` gives for its name. The continuation crossed
+    /// a process boundary, so it is admitted here — the one admission of a restored
+    /// continuation — before anything is sized or indexed by it: a continuation that does
     /// not describe this frame (a column it lacks, a cursor past its rows, a state outside
-    /// them, lead columns of unequal length) is a [`VolasError::Value`], and nothing of
-    /// it is kept.
+    /// them, lead columns of unequal length or of a dtype their column cannot follow, a
+    /// checkpoint outside the column's history and rows, raw checkpoint rows of unequal
+    /// or impossible length), or state words `admits` refuses for the bound directive, is
+    /// a [`VolasError::Value`] naming the field, and nothing of it is kept.
     pub fn with_continuation(
         mut self,
         continuation: Continuation,
         bind: impl Fn(&str) -> Result<(Directive, Reach)>,
+        admits: impl Fn(&Directive, &[f64]) -> bool,
     ) -> Result<DataFrame> {
         let refuse = |why: String| VolasError::Value(format!("the frame's continuation is not its own: {why}"));
         let Continuation { origin, stale_by_write, lead, computed } = continuation;
@@ -104,6 +109,10 @@ impl DataFrame {
         if rows > origin {
             return Err(refuse(format!("{rows} rows before row 0, at position {origin}")));
         }
+        // one past the frame's last row, in the series
+        let Some(held_end) = origin.checked_add(self.height) else {
+            return Err(refuse(format!("{} rows at position {origin}", self.height)));
+        };
         let mut held: Vec<Option<Column>> = vec![None; self.names.len()];
         for (name, column) in lead {
             let position = self.column_pos(&name).filter(|_| column.len() == rows);
@@ -126,6 +135,28 @@ impl DataFrame {
                 return Err(refuse(format!("the carried state of \"{name}\"")));
             }
             let (directive, reach) = bind(&name)?;
+            let field = |field: &str| refuse(format!("\"{field}\" of the cached column \"{name}\""));
+            if state.as_ref().is_some_and(|(_, words)| !admits(&directive, words)) {
+                return Err(field("state"));
+            }
+            if state_before_last.as_deref().is_some_and(|words| !admits(&directive, words)) {
+                return Err(field("state_before_last"));
+            }
+            if let Some(point) = &checkpoint {
+                // the last row of the history it covers: in the history, at most the
+                // frame's last row (a replay continues from the row after it)
+                if point.at < since || point.at >= held_end {
+                    return Err(field("checkpoint.at"));
+                }
+                if point.state.as_deref().is_some_and(|words| !admits(&directive, words)) {
+                    return Err(field("checkpoint.state"));
+                }
+                // raw rows of the history up to that row: alike, and no more than it has
+                let raw = point.raw.first().map_or(0, |(_, column)| column.len());
+                if raw > point.at - since + 1 || point.raw.iter().any(|(_, column)| column.len() != raw) {
+                    return Err(field("checkpoint.raw"));
+                }
+            }
             let (state_at, state) = match state {
                 Some((at, words)) => (at, Some(Arc::from(words))),
                 None => (0, None),
@@ -154,6 +185,10 @@ impl DataFrame {
         self.first_computed = self.computed.keys().filter_map(|k| self.name_to_idx.get(k.as_ref()).copied()).min();
         if rows > 0 {
             self.lead = Some(Lead::holding(Arc::clone(&self.name_to_idx), held, rows));
+            // each column reads after its rows before row 0, as every write keeps it
+            for (name, column) in self.names.iter().zip(&self.columns) {
+                self.check_lead_dtype(name, column).map_err(|e| refuse(format!("\"lead\" rows of \"{name}\": {e}")))?;
+            }
         }
         #[cfg(debug_assertions)]
         self.debug_check();
@@ -188,6 +223,11 @@ mod tests {
         df.rows(4, 8, &NoReplay)
     }
 
+    /// The directive layer's admission, for a directive of these tests: any words.
+    fn admit(_: &Directive, _: &[f64]) -> bool {
+        true
+    }
+
     fn rebuilt(df: &DataFrame) -> DataFrame {
         DataFrame::new(df.names().to_vec(), df.columns().to_vec(), Some((**df.index()).clone())).unwrap()
     }
@@ -198,7 +238,7 @@ mod tests {
         let carried = df.continuation();
         assert_eq!((carried.origin, carried.lead.len(), carried.computed.len()), (4, 1, 1));
         assert_eq!(carried.lead[0].1.len(), df.lead_rows());
-        let back = rebuilt(&df).with_continuation(carried.clone(), |_| Ok((directive(), reach(2)))).unwrap();
+        let back = rebuilt(&df).with_continuation(carried.clone(), |_| Ok((directive(), reach(2))), admit).unwrap();
         assert_eq!(back.continuation(), carried);
         assert_eq!((back.origin(), back.lead_rows()), (df.origin(), df.lead_rows()));
         assert!(back.is_computed("m") && !back.is_computed("x"));
@@ -212,13 +252,13 @@ mod tests {
         df.set_column("x", Column::f64(vec![9.0; 4])).unwrap();
         let carried = df.continuation();
         assert!(carried.stale_by_write);
-        let back = rebuilt(&df).with_continuation(carried, |_| Ok((directive(), reach(2)))).unwrap();
+        let back = rebuilt(&df).with_continuation(carried, |_| Ok((directive(), reach(2))), admit).unwrap();
         assert_eq!(back.stale_cause(), df.stale_cause());
         assert!(back.stale_cause().is_some());
         // a column that carries no state continues without one
         let mut stateless = df.continuation();
         (stateless.computed[0].state, stateless.computed[0].state_before_last) = (None, None);
-        let back = rebuilt(&df).with_continuation(stateless.clone(), |_| Ok((directive(), reach(2)))).unwrap();
+        let back = rebuilt(&df).with_continuation(stateless.clone(), |_| Ok((directive(), reach(2))), admit).unwrap();
         assert_eq!((back.continuation(), back.computed_resume_state("m")), (stateless, None));
     }
 
@@ -230,7 +270,7 @@ mod tests {
         let refused = |change: &dyn Fn(&mut Continuation)| {
             let mut bad = good.clone();
             change(&mut bad);
-            let error = rebuilt(&df).with_continuation(bad, bind).unwrap_err();
+            let error = rebuilt(&df).with_continuation(bad, bind, admit).unwrap_err();
             assert!(matches!(&error, VolasError::Value(why) if why.contains("not its own")), "{error}");
         };
         refused(&|c| c.computed[0].name = "absent".into());
@@ -243,10 +283,75 @@ mod tests {
         refused(&|c| c.lead[0].0 = "absent".into());
         refused(&|c| c.lead.push(("x".into(), Column::f64(vec![0.0]))));
         refused(&|c| c.origin = 1);
+        refused(&|c| c.origin = usize::MAX);
         // a frame that already continues a series takes no other continuation
-        assert!(df.clone().with_continuation(good.clone(), bind).is_err());
+        assert!(df.clone().with_continuation(good.clone(), bind, admit).is_err());
         // a directive that no longer binds refuses the whole frame
-        let unbound = rebuilt(&df).with_continuation(good.clone(), |name| Err(VolasError::Value(name.into())));
+        let unbound = rebuilt(&df).with_continuation(good.clone(), |name| Err(VolasError::Value(name.into())), admit);
         assert_eq!(unbound.unwrap_err(), VolasError::Value("m".into()));
+    }
+
+    /// `continued` with a checkpoint of its history up to `at` holding `raw` rows.
+    fn with_checkpoint(at: usize, raw: Vec<(String, Column)>) -> Continuation {
+        let mut carried = continued().continuation();
+        carried.computed[0].checkpoint = Some(Checkpoint { at, state: None, raw });
+        carried
+    }
+
+    #[test]
+    fn a_checkpoint_outside_the_history_and_the_rows_or_of_other_raw_rows_is_refused() {
+        let df = continued();
+        let bind = |_: &str| Ok((directive(), reach(2)));
+        let rows = |n: usize| Column::f64(vec![1.0; n]);
+        let read = |carried: Continuation| rebuilt(&df).with_continuation(carried, bind, admit);
+        // the history's first row to the frame's last ([0, 8)), raw rows up to it
+        for at in [0, 7] {
+            assert!(read(with_checkpoint(at, vec![("x".into(), rows(at + 1))])).is_ok(), "{at}");
+        }
+        for (at, raw, field) in [
+            (8, vec![], "checkpoint.at"),
+            (usize::MAX, vec![], "checkpoint.at"),
+            (3, vec![("x".into(), rows(5))], "checkpoint.raw"),
+            (3, vec![("x".into(), rows(2)), ("x".into(), rows(1))], "checkpoint.raw"),
+        ] {
+            let error = read(with_checkpoint(at, raw)).unwrap_err();
+            assert!(matches!(&error, VolasError::Value(why) if why.contains(&format!("\"{field}\" of the cached column \"m\""))), "{error}");
+        }
+    }
+
+    #[test]
+    fn state_words_the_directive_does_not_admit_name_their_field() {
+        let df = continued();
+        let bind = |_: &str| Ok((directive(), reach(2)));
+        let mut carried = df.continuation();
+        carried.computed[0].checkpoint = Some(Checkpoint { at: 5, state: Some(vec![3.0].into()), raw: Vec::new() });
+        // the directive layer refuses words holding a 3, here
+        let admits = |_: &Directive, words: &[f64]| !words.contains(&3.0);
+        assert!(rebuilt(&df).with_continuation(carried.clone(), bind, admit).is_ok());
+        for (field, words) in [("state", vec![1.0, 3.0]), ("state_before_last", vec![3.0]), ("checkpoint.state", vec![1.0])] {
+            let mut bad = carried.clone();
+            let column = &mut bad.computed[0];
+            match field {
+                "state" => column.state.as_mut().unwrap().1 = words,
+                "state_before_last" => column.state_before_last = Some(words),
+                _ => (column.state.as_mut().unwrap().1, column.state_before_last) = (words, Some(vec![1.0])),
+            }
+            let error = rebuilt(&df).with_continuation(bad, bind, admits).unwrap_err();
+            assert!(matches!(&error, VolasError::Value(why) if why.contains(&format!("\"{field}\" of"))), "{error}");
+        }
+    }
+
+    #[test]
+    fn lead_rows_their_column_cannot_follow_are_refused() {
+        let df = continued();
+        let bind = |_: &str| Ok((directive(), reach(2)));
+        let mut carried = df.continuation();
+        let rows = carried.lead[0].1.len();
+        carried.lead[0].1 = Column::str_with(vec!["a".to_string(); rows], crate::Validity::dense()).unwrap();
+        let error = rebuilt(&df).with_continuation(carried.clone(), bind, admit).unwrap_err();
+        assert!(matches!(&error, VolasError::Value(why) if why.contains("\"lead\" rows of \"x\"")), "{error}");
+        // integer rows before a float column read in their common dtype
+        carried.lead[0].1 = Column::i64_with(vec![1; rows], crate::Validity::dense()).unwrap();
+        assert!(rebuilt(&df).with_continuation(carried, bind, admit).is_ok());
     }
 }

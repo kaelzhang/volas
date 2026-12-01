@@ -1,0 +1,264 @@
+"""Admission of the state a pickled frame carries back into Rust.
+
+A pickle is data from outside the process: every structure its continuation carries —
+each cached column's state words, its checkpoint, the rows before the frame (the
+lead), the time-frame state — is checked against the directive and the frame it
+belongs to before anything is sized or indexed by it. A state that is not the frame's
+own is a ``ValueError`` naming the field, raised by ``_unpickle``; a frame's own state
+reads back bit for bit.
+"""
+
+import pickle
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import volas_rs
+from volas import DataFrame
+
+N = 240
+CLOSE = 100 + np.cumsum(np.random.default_rng(3).standard_normal(N))
+STAMPS = (np.arange(N) * 60_000_000_000 + 1_700_000_000_000_000_000).astype('datetime64[ns]')
+# a recursive (KAMA) variable-period average: its state words name its stages' periods
+MAVP = 'mavp:2,10,6@close,p'
+NOT_OWN = "continuation is not its own"
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def state_of(value):
+    return dict(value.__reduce__()[1][0])
+
+
+def with_column(frame_state, /, **changes):
+    """`frame_state` with its first cached column's entries replaced by `changes`."""
+    computed = [dict(c) for c in frame_state['computed']]
+    computed[0].update(changes)
+    return {**frame_state, 'computed': computed}
+
+
+def mavp_frame(periods=3.0):
+    df = DataFrame({'close': CLOSE, 'p': np.full(N, periods)})
+    df[MAVP]
+    return df
+
+
+def mavp_words(state):
+    """The state words of the MAVP column and where its first stage's period is: after
+    the frame header (6 words) the kernel's rows seen, tail length and tail."""
+    at, words = state['computed'][0]['state']
+    words = np.array(words)
+    return at, words, 6 + 2 + int(words[6 + 1])
+
+
+# --- the review's abort: a period word the directive does not declare ------------
+
+TAMPERED_PERIOD = r'''
+import numpy as np, volas_rs
+from volas import DataFrame
+from test.test_pickle_admission import MAVP, N, mavp_frame, mavp_words, state_of, with_column
+state = state_of(mavp_frame())
+at, words, first = mavp_words(state)
+words[first] = {period!r}
+try:
+    back = volas_rs._unpickle(with_column(state, state=(at, words), state_before_last=None))
+except ValueError as refused:
+    print('refused:', refused)
+else:
+    back.append(DataFrame({{'close': [101.0, 102.0], 'p': [7.0, 9.0]}}, index=[N, N + 1]))
+    print('read:', back[MAVP].to_numpy()[-2:])
+'''
+
+
+@pytest.mark.parametrize('period', [1e15, 1e300])
+def test_a_mavp_period_word_far_past_its_limits_is_refused_not_allocated(period):
+    # On an unchecked reader the stage sized by this period requests petabytes and
+    # aborts the process: isolate it.
+    done = subprocess.run([sys.executable, '-c', TAMPERED_PERIOD.format(period=period)],
+                          capture_output=True, text=True, timeout=300, cwd=ROOT)
+    assert done.returncode == 0, (done.returncode, done.stderr[-400:])
+    assert done.stdout.startswith('refused:') and NOT_OWN in done.stdout, done.stdout
+    assert '"state" of the cached column "mavp:2,10,6@,p"' in done.stdout   # its canonical name
+
+
+@pytest.mark.parametrize('period', [np.nan, -0.0, 1.0, 11.0, 2.5, 3.0 + 2.0**-40])
+def test_a_mavp_period_word_outside_its_declared_stages_is_refused(period):
+    state = state_of(mavp_frame())
+    at, words, first = mavp_words(state)
+    words[first] = period
+    with pytest.raises(ValueError, match=f'{NOT_OWN}: "state" of the cached column'):
+        volas_rs._unpickle(with_column(state, state=(at, words), state_before_last=None))
+
+
+def test_mavp_stages_out_of_order_or_twice_are_refused():
+    df = DataFrame({'close': CLOSE, 'p': np.where(np.arange(N) % 2 == 0, 3.0, 5.0)})
+    df[MAVP]
+    state = state_of(df)
+    at, words, first = mavp_words(state)
+    # the kernel is words[6:6 + words[0]]: its stage entries, one stride each, end it
+    stride = (6 + int(words[0]) - first) // 2
+    periods = [first, first + stride]
+    assert [abs(words[i]) for i in periods] == [3.0, 5.0]
+    for a, b in [(3.0, 3.0), (5.0, 3.0)]:
+        bad = words.copy()
+        bad[periods[0]], bad[periods[1]] = a, b
+        with pytest.raises(ValueError, match=f'{NOT_OWN}: "state" of the cached column'):
+            volas_rs._unpickle(with_column(state, state=(at, bad), state_before_last=None))
+
+
+# --- every field of a real pickle -----------------------------------------------
+
+SERIES = 100 + np.cumsum(np.random.default_rng(5).standard_normal(400))
+
+
+def windowed():
+    """A recursion whose history left the frame: its checkpoint and both states."""
+    df = DataFrame(DataFrame({'close': SERIES[:100]}), window=10, max_lookback=['ema:5'])
+    df.append(DataFrame({'close': SERIES[100:]}, index=list(range(100, 400))))
+    df.fulfill()
+    return df
+
+
+def test_each_state_word_field_names_itself():
+    state = state_of(windowed())
+    column = state['computed'][0]
+    assert column['checkpoint'] is not None and column['state_before_last'] is not None
+    at, words = column['state']
+    for field, change in [
+        ('state', {'state': (at, np.concatenate([[1e300], words[1:]]))}),
+        ('state', {'state': (at, words[:-1]), 'state_before_last': None}),
+        ('state_before_last', {'state_before_last': np.concatenate([words[:2], [np.nan], words[3:]])}),
+        ('checkpoint.state', {'checkpoint': {**column['checkpoint'],
+                                             'state': np.concatenate([[-1.0], column['checkpoint']['state'][1:]])}}),
+    ]:
+        with pytest.raises(ValueError, match=f'{NOT_OWN}: "{field}" of the cached column "ema:5"'):
+            volas_rs._unpickle(with_column(state, **change))
+
+
+def test_a_checkpoint_outside_the_history_and_the_rows_is_refused():
+    state = state_of(windowed())
+    column = state['computed'][0]
+    end = state['origin'] + len(state['columns'][0][1])   # one past the frame's last row
+    shifted = dict(column, since=state['origin'] - 20)
+    for changed, at in [(column, 2**64 - 1), (column, end), (shifted, state['origin'] - 21)]:
+        with pytest.raises(ValueError, match=f'{NOT_OWN}: "checkpoint.at" of the cached column "ema:5"'):
+            volas_rs._unpickle({**state, 'computed': [dict(changed, checkpoint={**column['checkpoint'], 'at': at})]})
+    # the frame's last row and the history's first are its bounds, both admitted
+    for at in (end - 1, state['origin'] - 20):
+        assert volas_rs._unpickle({**state, 'computed': [dict(shifted, checkpoint={**column['checkpoint'], 'at': at})]}).is_computed('ema:5')
+
+
+def test_raw_checkpoint_rows_are_admitted_only_as_the_history_up_to_the_checkpoint():
+    state = state_of(windowed())
+    column = state['computed'][0]
+    at, since = column['checkpoint']['at'], column['since']
+    rows = lambda n: ('float64', SERIES[at + 1 - n:at + 1].copy(), None)   # noqa: E731
+    raw = lambda *columns: {**column['checkpoint'], 'state': None, 'raw': list(columns)}   # noqa: E731
+    # the history's own rows up to the checkpoint: a checkpoint that replays from them
+    whole = volas_rs._unpickle(with_column(state, checkpoint=raw(('close', rows(at + 1 - since)))))
+    assert whole.is_computed('ema:5')
+    for bad in (raw(('close', ('float64', np.zeros(at + 2 - since), None))),
+                raw(('close', rows(5)), ('open', rows(4)))):
+        with pytest.raises(ValueError, match=f'{NOT_OWN}: "checkpoint.raw" of the cached column "ema:5"'):
+            volas_rs._unpickle(with_column(state, checkpoint=bad))
+
+
+def test_lead_rows_of_a_dtype_the_column_cannot_follow_are_refused():
+    part = DataFrame({'close': CLOSE})
+    part['ema:5']
+    state = state_of(part.iloc[100:])
+    assert state['lead']
+    lead = [(name, ('str', [str(i) for i in range(len(values))], None))
+            for name, (_, values, _) in state['lead']]
+    with pytest.raises(ValueError, match=f'{NOT_OWN}: "lead" rows of "close"'):
+        volas_rs._unpickle({**state, 'lead': lead})
+    # an integer lead before a float column reads in their common dtype: its own
+    lead = [(name, ('int64', np.round(values).astype(np.int64), None)) for name, (_, values, _) in state['lead']]
+    assert volas_rs._unpickle({**state, 'lead': lead}).is_computed('ema:5')
+
+
+def test_a_chain_state_names_its_field():
+    # two recursions under one expression continue as a chain of their states
+    df = DataFrame({'close': CLOSE})
+    df['ema:3 - ema:5']
+    state = state_of(df)
+    at, words = state['computed'][0]['state']
+    for bad in (np.concatenate([[1e300], words[1:]]), np.concatenate([[words[0] + 1], words[1:]]),
+                np.concatenate([words, [0.0]])):
+        with pytest.raises(ValueError, match=f'{NOT_OWN}: "state" of the cached column "ema:3-ema:5"'):
+            volas_rs._unpickle(with_column(state, state=(at, bad), state_before_last=None))
+    assert volas_rs._unpickle(state).equals(df)
+
+
+# --- the time-frame state against its frame --------------------------------------
+
+def tf_frame(rows=4):
+    return DataFrame({'close': np.arange(1, rows + 1, dtype=np.int64)}, index=STAMPS[:rows]).cumulate('5m')
+
+
+def test_an_open_period_on_a_frame_without_rows_is_refused():
+    state = state_of(tf_frame().iloc[0:0])
+    state['time_frame'] = state_of(tf_frame())['time_frame']
+    with pytest.raises(ValueError, match='time_frame state is not the frame\'s own: "open"'):
+        volas_rs._unpickle(state)
+
+
+def test_a_frame_with_rows_and_no_open_period_is_refused():
+    state = state_of(tf_frame())
+    state['time_frame'] = {**state['time_frame'], 'open': None}
+    with pytest.raises(ValueError, match='time_frame state is not the frame\'s own: "open"'):
+        volas_rs._unpickle(state)
+
+
+def test_open_bars_of_other_columns_dtypes_or_periods_are_refused():
+    state = state_of(tf_frame())
+    open_ = state['time_frame']['open']
+    (dtype, values, valid), = open_['columns']
+    later = {**open_['index'], 'labels': open_['index']['labels'] + 3_600_000_000_000}
+    unlabelled = {'kind': 'range', 'name': None, 'start': 0, 'len': len(values)}
+    for bars in ({**open_, 'names': ['volume']},
+                 {**open_, 'columns': [('float64', values.astype(np.float64), None)]},
+                 {**open_, 'index': later},
+                 {**open_, 'index': unlabelled}):
+        with pytest.raises(ValueError, match='time_frame state is not the frame\'s own: "open"'):
+            volas_rs._unpickle({**state, 'time_frame': {**state['time_frame'], 'open': bars}})
+
+
+def test_a_time_frame_on_a_frame_without_a_datetime_index_is_refused():
+    state = state_of(DataFrame({'close': np.arange(4, dtype=np.int64)}))
+    state['time_frame'] = state_of(tf_frame())['time_frame']
+    with pytest.raises(ValueError, match='time_frame state is not the frame\'s own: .*DatetimeIndex'):
+        volas_rs._unpickle(state)
+
+
+# --- a frame's own state reads back bit for bit ----------------------------------
+
+def mavp_windowed():
+    periods = np.where(np.arange(N) < 150, 3.0, 8.0)
+    df = DataFrame(DataFrame({'close': CLOSE[:100], 'p': periods[:100]}), window=20, max_lookback=[MAVP, 'macd'])
+    df.append(DataFrame({'close': CLOSE[100:], 'p': periods[100:]}, index=list(range(100, N))))
+    df.fulfill()
+    return df
+
+
+def words_of(state):
+    out = []
+    for column in state['computed']:
+        checkpoint = column['checkpoint'] or {}
+        for words in (column['state'] and column['state'][1], column['state_before_last'],
+                      checkpoint.get('state')):
+            out.append(None if words is None else np.asarray(words).tobytes())
+    return out
+
+
+@pytest.mark.parametrize('make', [mavp_frame, mavp_windowed, windowed, tf_frame])
+def test_a_frames_own_state_reads_back_bit_for_bit(make):
+    df = make()
+    state = state_of(df)
+    back = pickle.loads(pickle.dumps(df))
+    again = state_of(back)
+    assert words_of(again) == words_of(state)
+    assert again['origin'] == state['origin'] and len(again['lead']) == len(state['lead'])
+    assert back.equals(df)

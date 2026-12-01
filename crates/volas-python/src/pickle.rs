@@ -412,10 +412,17 @@ impl PyDataFrame {
             computed,
         };
         let inner = frame
-            .with_continuation(continuation, |name| {
-                let (_, (directive, reach)) = bound.iter().find(|(n, _)| n == name).expect("every cached column is bound");
-                Ok((directive.clone(), *reach))
-            })
+            .with_continuation(
+                continuation,
+                |name| {
+                    let (_, (directive, reach)) = bound.iter().find(|(n, _)| n == name).expect("every cached column is bound");
+                    Ok((directive.clone(), *reach))
+                },
+                |directive, words| {
+                    let node = directive.downcast_ref::<volas_directive::Ast>().expect("bound by rebind");
+                    volas_directive::exec::admits_state(node, words)
+                },
+            )
             .map_err(pyerr)?;
         PyDataFrame::validate_schema(&inner)?;
         let tf = match entry(state, "time_frame")? {
@@ -431,7 +438,7 @@ impl PyDataFrame {
                     bars => Some(frame_from_state(bars.cast::<PyDict>()?)?),
                 };
                 let frame = volas_time::TimeFrame::from_label(&entry(held, "label")?.extract::<String>()?).map_err(pyerr)?;
-                Some(Box::new(TfState::restored(frame, cumulators, open, entry(held, "refold_next")?.extract()?)?))
+                Some(Box::new(TfState::restored(&inner, frame, cumulators, open, entry(held, "refold_next")?.extract()?)?))
             }
         };
         let window = match entry(state, "window")? {

@@ -249,9 +249,35 @@ impl TfState {
         (self.time_frame, &self.cumulators, self.open.as_ref().map(OpenPeriod::bars), self.refold_next)
     }
 
-    /// The state [`carried`](Self::carried) describes, its derived parts left to the
-    /// next fold (as a renamed or re-zoned state leaves them).
-    pub(crate) fn restored(time_frame: TimeFrame, cumulators: AggSpec, open: Option<DataFrame>, refold_next: bool) -> PyResult<TfState> {
+    /// The state [`carried`](Self::carried) describes for `frame`, its derived parts left
+    /// to the next fold (as a renamed or re-zoned state leaves them). The parts crossed a
+    /// process boundary, so they are admitted against the frame first, as the invariant
+    /// states it: bars (a `DatetimeIndex` without `NaT`, in time order) whose data columns
+    /// the aggregators fold, and an open period exactly when the frame has rows — its bars
+    /// of the frame's data columns, in their order and dtypes, all in the period of the
+    /// forming row. Anything else is a `ValueError` naming the part.
+    pub(crate) fn restored(frame: &DataFrame, time_frame: TimeFrame, cumulators: AggSpec, open: Option<DataFrame>, refold_next: bool) -> PyResult<TfState> {
+        let refuse = |why: &str| PyValueError::new_err(format!("the time_frame state is not the frame's own: {why}"));
+        let (IndexKind::Datetime(labels, tz), true) = (frame.index().kind(), frame.index().is_strict_datetime()) else {
+            return Err(refuse("its frame has no DatetimeIndex (without NaT, in time order)"));
+        };
+        cumulators.check(&frame.select(&data_columns(frame)).map_err(pyerr)?).map_err(pyerr)?;
+        if open.is_some() != (frame.height() > 0) {
+            return Err(refuse("\"open\" must hold the forming period's bars exactly when the frame has rows"));
+        }
+        if let Some(bars) = &open {
+            let names = data_columns(frame);
+            let same = bars.names() == names.as_slice()
+                && names.iter().zip(bars.columns()).all(|(name, bar)| frame.column(name).is_ok_and(|c| c.dtype() == bar.dtype()));
+            let period = |ns: i64| time_frame.period_start(ns, tz).ok();
+            let forming = labels.last().and_then(|&ns| period(ns)); // the frame has rows
+            let IndexKind::Datetime(ts, _) = bars.index().kind() else {
+                return Err(refuse("\"open\" bars without a DatetimeIndex"));
+            };
+            if !same || forming.is_none() || !ts.iter().all(|&ns| period(ns) == forming) {
+                return Err(refuse("\"open\" holds other bars than the forming period's of its data columns"));
+            }
+        }
         let open = open.map(OpenPeriod::new).transpose().map_err(pyerr)?;
         Ok(TfState { time_frame, cumulators, open, open_key: None, aggregate: None, fold_plan: None, refold_next })
     }
