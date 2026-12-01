@@ -180,6 +180,7 @@ fed by a changed line can also change wherever it reads that line.
 | A true range that exceeds float64 before applying the channel multiplier | Supertrend uses the carried ATR to calculate both the trailing line and its direction. `ttm_squeeze.on` compares the channels using the scaled sum of true ranges. |
 | Simultaneous extreme prices and volumes | `vwma`, `mfi` and `efi` fit prices and volumes separately before multiplying. EFI carries an oversized force through the EMA so cancellation can return a finite value. MFI also preserves its ratio when only the sum of positive and negative flow subtotals exceeds float64. |
 | Oversized window terms, cumulative increments or trailing stops | EMV and both outer Acceleration Bands recover finite window means. ASI and WAD retain oversized increments through accumulation. SAR and SAREXT recover the stop projection across opposite-sign prices. SAREXT can continue from a reversal offset whose stop itself exceeds float64. |
+| An overflowing candle body, shadow, span, or threshold | Candlestick patterns (`style.<pattern>` and `cdl.<pattern>`) retain the geometry through the pattern comparisons. Recompute these signals on affected OHLC windows. |
 | Subnormal price differences in `wvad`, `iii`, `ad`, `adosc` and `cmf` | The per-bar flow uses the original differences while they fit. Finite flows at this scale can now retain a subnormal difference that previously rounded during scaling. |
 
 See [Missing values and exact window sums](indicator-inputs.md) for the arithmetic

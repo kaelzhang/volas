@@ -254,6 +254,11 @@ every magnitude a float holds, on every path:
     difference overflows. Williams %R uses the same range recovery with its own
     rounding order. Bollinger Band Width (`bbw`) defers multiplying by four if
     that product would overflow;
+  - candlestick patterns (`style.<pattern>` and `cdl.<pattern>`) keep an extended
+    binary exponent through bodies, shadows, spans and thresholds in lookbacks
+    exposed to extreme finite prices. This retains comparisons involving
+    subnormal prices in the same lookback. Batch and live evaluation use the same
+    price window and pattern formulas;
   - the four-term symmetric average (`swma` and the weighted averages in RVI)
     recomputes the weighted sum at a scale that fits all six units of weight
     when the plain arithmetic overflows;

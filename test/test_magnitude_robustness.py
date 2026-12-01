@@ -356,6 +356,35 @@ def test_a_narrow_tr_channel_can_be_read_when_its_true_range_overflows(directive
     _assert_magnitude_matches(directive, data, (1023, 0), (degree, 0), prefix=4)
 
 
+@pytest.mark.parametrize('directive, setup, trigger, signal', [
+    ('style.piercing', (1.25, 1.375, -1.375, -1.25), (-1.5, .5, -1.625, .25), 100.),
+    ('style.darkcloudcover:0.75', (-.5, 1.625, -.625, 1.5), (1.75, 1.875, -.375, -.25), -100.),
+])
+def test_candle_body_is_available_to_the_penetration_threshold(directive, setup, trigger, signal):
+    quiet = (.125, .375, -.125, .25)
+    normal = dict(zip(PRICE, np.array([quiet] * 10 + [setup, trigger] + [quiet] * 14).T))
+    assert _run(normal, directive)[11] == signal
+    _assert_magnitude_matches(directive, normal, (1023, 0), (0, 0), prefix=10)
+
+
+def test_candle_range_recovery_keeps_subnormal_prices_in_a_wide_window():
+    tiny = np.nextafter(0., 1.)
+    # The wide candle contributes to all the thresholds, but the upper shadow and
+    # the body gap on the detection row are both only a few subnormal units.
+    wide = (-1.25e308, 1.375e308, -1.375e308, 1.25e308)
+    flat = (0., 0., 0., 0.)
+    prev = (3 * tiny, 4 * tiny, 3 * tiny, 3 * tiny)
+    hammer = (tiny, 2 * tiny, tiny, tiny)
+    data = dict(zip(PRICE, np.array([flat, wide] + [flat] * 8 + [prev, hammer] + [flat] * 12).T))
+    directive = 'style.invertedhammer'
+    actual = _run(data, directive)
+    expected = np.zeros(len(actual))
+    expected[:11] = np.nan
+    expected[11] = 100.
+    assert_exact(actual, expected)
+    _assert_paths_match(directive, data, actual, 10)
+
+
 def test_money_flow_reads_the_ratio_when_only_the_combined_sum_overflows():
     close = np.array([1.75, 1.5, 1.25, 1.375, 1.25])
     normal = {name: close for name in PRICE}
