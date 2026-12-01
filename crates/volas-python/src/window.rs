@@ -9,7 +9,7 @@
 //! use the directive forms (`df['ma:20']`, `df['median:30']`, …), which are
 //! the same kernels with caching and O(lookback) per-bar refresh.
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 use crate::pyerr;
 
 use pyo3::exceptions::PyValueError;
@@ -219,12 +219,12 @@ impl WinSpec {
         })
     }
     pub(crate) fn corr(&self, s: &Series, other: &PySeries) -> PyResult<PySeries> {
-        let (x, y) = pair(s, other)?;
+        let [x, y] = pair(s, other)?;
         let out = self.run2(&x, &y, |a, b, win| w::corr(a, b, win, self.min_periods))?;
         self.f64_series(s, out)
     }
     pub(crate) fn cov(&self, s: &Series, other: &PySeries, ddof: usize) -> PyResult<PySeries> {
-        let (x, y) = pair(s, other)?;
+        let [x, y] = pair(s, other)?;
         let out = self.run2(&x, &y, |a, b, win| w::cov(a, b, win, self.min_periods, ddof))?;
         self.f64_series(s, out)
     }
@@ -443,8 +443,8 @@ impl PyExpanding {
 
 impl PyEwm {
     /// The ewm input: float64 math, so an int64 past 2^53 raises.
-    fn data(&self) -> PyResult<Vec<f64>> {
-        self.series.data().to_f64_domain("ewm").map_err(crate::pyerr)
+    fn data(&self) -> PyResult<Cow<'_, [f64]>> {
+        window_input(self.series.data(), "ewm")
     }
 
     fn wrap(&self, out: Vec<f64>) -> PyResult<PySeries> {
@@ -458,14 +458,21 @@ impl PyEwm {
     }
 }
 
+fn window_input<'a>(column: &'a Column, op: &str) -> PyResult<Cow<'a, [f64]>> {
+    if let Some(data) = column.as_f64() {
+        return Ok(Cow::Borrowed(data));
+    }
+    column.to_f64_domain(op).map(Cow::Owned).map_err(crate::pyerr)
+}
+
 /// The two operands of a pairwise window statistic (`corr` / `cov`), paired by
 /// position under the shared alignment rule ([`crate::require_aligned`]): equal
 /// labels or an error, never a silent positional pairing of different labels.
-fn pair(s: &Series, other: &PySeries) -> PyResult<(Vec<f64>, Vec<f64>)> {
+fn pair<'a>(s: &'a Series, other: &'a PySeries) -> PyResult<[Cow<'a, [f64]>; 2]> {
     crate::require_aligned(s.index(), other.inner.index())?;
     other.inner.data().require_numeric().map_err(crate::pyerr)?;
-    let f = |c: &volas_core::Column| c.to_f64_domain("a pairwise window statistic").map_err(crate::pyerr);
-    Ok((f(s.data())?, f(other.inner.data())?))
+    let op = "a pairwise window statistic";
+    Ok([window_input(s.data(), op)?, window_input(other.inner.data(), op)?])
 }
 
 #[pymethods]
@@ -522,7 +529,7 @@ impl PyEwm {
     /// Exponentially-weighted covariance against another series.
     #[pyo3(signature = (other, bias = false))]
     fn cov(&self, other: &PySeries, bias: bool) -> PyResult<PySeries> {
-        let (x, y) = pair(&self.series, other)?;
+        let [x, y] = pair(&self.series, other)?;
         self.wrap(w::ewm_cov(
             &x,
             &y,
@@ -535,7 +542,7 @@ impl PyEwm {
     }
     /// Exponentially-weighted correlation against another series.
     fn corr(&self, other: &PySeries) -> PyResult<PySeries> {
-        let (x, y) = pair(&self.series, other)?;
+        let [x, y] = pair(&self.series, other)?;
         self.wrap(w::ewm_corr(
             &x,
             &y,
