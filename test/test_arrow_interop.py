@@ -138,6 +138,18 @@ def test_series_zero_copy_through_import_export():
     assert src.buffers()[1].address == reexport.buffers()[1].address
 
 
+@pytest.mark.parametrize("dtype", [pa.float32(), pa.float64()])
+def test_dense_float_capsule_keeps_the_sliced_values_alive(dtype):
+    src = pa.array([1.5, 2.5, 3.5, 4.5], type=dtype).slice(1, 2)
+    address = src.buffers()[1].address + dtype.bit_width // 8
+    borrowed = volas.Series.from_arrow(src)
+    snapshot = volas.Series.from_arrow(src, copy=True)
+    del src
+    assert pa.array(borrowed).buffers()[1].address == address
+    assert pa.array(snapshot).buffers()[1].address != address
+    assert borrowed.to_list() == snapshot.to_list() == [2.5, 3.5]
+
+
 # --- DataFrame Arrow C-Stream protocol ----------------------------------------
 
 def test_frame_arrow_roundtrip():

@@ -2,9 +2,10 @@
 //! `from_arrow` / `to_arrow`. All conversion lives in `volas-arrow`; this module only
 //! moves the C-Data structs in and out of PyCapsules and hands them across.
 
-use std::ffi::{c_void, CString};
+use std::ffi::{c_void, CStr};
 
 use pyo3::exceptions::PyValueError;
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods, PyTuple};
 use volas_arrow::{
@@ -13,9 +14,9 @@ use volas_arrow::{
 };
 use volas_core::Column;
 
-const ARRAY_NAME: &str = "arrow_array";
-const SCHEMA_NAME: &str = "arrow_schema";
-const STREAM_NAME: &str = "arrow_array_stream";
+const ARRAY_NAME: &CStr = c"arrow_array";
+const SCHEMA_NAME: &CStr = c"arrow_schema";
+const STREAM_NAME: &CStr = c"arrow_array_stream";
 
 fn arrow_err(e: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(format!("Arrow C-Data interface error: {e}"))
@@ -24,9 +25,9 @@ fn arrow_err(e: impl std::fmt::Display) -> PyErr {
 fn capsule<'py, T: Send + 'static>(
     py: Python<'py>,
     value: T,
-    name: &str,
+    name: &CStr,
 ) -> PyResult<Bound<'py, PyCapsule>> {
-    PyCapsule::new(py, value, Some(CString::new(name).expect("capsule name has no NUL")))
+    PyCapsule::new(py, value, Some(name.to_owned()))
 }
 
 /// `__arrow_c_schema__`: a lone `arrow_schema` capsule describing the column's dtype.
@@ -54,10 +55,8 @@ pub(crate) fn column_c_array<'py>(
 pub(crate) fn column_from_arrow_obj(obj: &Bound<'_, PyAny>, copy: bool) -> PyResult<Column> {
     let pair = obj.call_method0("__arrow_c_array__")?;
     let (schema_cap, array_cap) = pair.extract::<(Bound<'_, PyCapsule>, Bound<'_, PyCapsule>)>()?;
-    check_name(&schema_cap, SCHEMA_NAME)?;
-    check_name(&array_cap, ARRAY_NAME)?;
-    let array_ptr = array_cap.pointer();
-    let schema_ptr = schema_cap.pointer() as *const c_void;
+    let schema_ptr = capsule_pointer(&schema_cap, SCHEMA_NAME)?;
+    let array_ptr = capsule_pointer(&array_cap, ARRAY_NAME)?;
     // SAFETY: the capsules are a valid, not-yet-consumed C-Data pair (their names were
     // checked); `schema_cap` / `array_cap` stay alive across the call below.
     let col = unsafe { column_from_c_capsules_with_copy(array_ptr, schema_ptr, copy) }.map_err(arrow_err)?;
@@ -83,8 +82,7 @@ pub(crate) fn frame_from_arrow_obj(obj: &Bound<'_, PyAny>, copy: bool) -> PyResu
     let cap = obj
         .call_method0("__arrow_c_stream__")?
         .extract::<Bound<'_, PyCapsule>>()?;
-    check_name(&cap, STREAM_NAME)?;
-    let ptr = cap.pointer();
+    let ptr = capsule_pointer(&cap, STREAM_NAME)?;
     // SAFETY: a valid, not-yet-consumed `arrow_array_stream` capsule (name checked);
     // `cap` stays alive across the call.
     let out = unsafe { frame_from_c_stream_with_copy(ptr, copy) }.map_err(arrow_err)?;
@@ -92,11 +90,19 @@ pub(crate) fn frame_from_arrow_obj(obj: &Bound<'_, PyAny>, copy: bool) -> PyResu
     Ok(out)
 }
 
-fn check_name(cap: &Bound<'_, PyCapsule>, expected: &str) -> PyResult<()> {
-    match cap.name()? {
-        Some(n) if n.to_bytes() == expected.as_bytes() => Ok(()),
-        other => Err(PyValueError::new_err(format!(
-            "expected an Arrow '{expected}' capsule, got {other:?}"
-        ))),
+/// CPython checks the expected name as it retrieves the payload. Reading the
+/// capsule's name separately is needed only to retain the error detail.
+fn capsule_pointer(cap: &Bound<'_, PyCapsule>, expected: &CStr) -> PyResult<*mut c_void> {
+    // SAFETY: the bound capsule and the static C string stay live across the call.
+    let ptr = unsafe { ffi::PyCapsule_GetPointer(cap.as_ptr(), expected.as_ptr()) };
+    if !ptr.is_null() {
+        return Ok(ptr);
     }
+    let error = PyErr::fetch(cap.py());
+    let actual = cap.name()?;
+    if actual == Some(expected) {
+        return Err(error);
+    }
+    let expected = expected.to_string_lossy();
+    Err(PyValueError::new_err(format!("expected an Arrow '{expected}' capsule, got {actual:?}")))
 }

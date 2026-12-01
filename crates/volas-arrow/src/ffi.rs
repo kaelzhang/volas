@@ -5,12 +5,12 @@
 use std::ffi::{c_char, c_void, CStr};
 
 use arrow_array::ffi::{from_ffi, to_ffi, FFI_ArrowArray, FFI_ArrowSchema};
-use arrow_array::{make_array, Array, OffsetSizeTrait};
+use arrow_array::{Array, OffsetSizeTrait};
 use arrow_data::ArrayData;
 use arrow_schema::{ArrowError, DataType};
 use volas_core::Column;
 
-use crate::{column_from_arrow_with_copy, column_to_arrow};
+use crate::{column_to_arrow, import::column_from_validated_data};
 
 /// A column as the two owned Arrow C-Data structs (array + schema). The data buffer is
 /// shared (no copy) — the structs carry a release callback that drops the keep-alive.
@@ -49,7 +49,7 @@ pub unsafe fn column_from_c_data_with_copy(
 ) -> Result<Column, ArrowError> {
     let data = from_ffi(array, schema)?;
     validate_imported(&data)?;
-    column_from_arrow_with_copy(&make_array(data), copy)
+    column_from_validated_data(data, copy)
 }
 
 /// Check foreign C-Data before any of it is read: arrow-rs imports it unchecked, but a

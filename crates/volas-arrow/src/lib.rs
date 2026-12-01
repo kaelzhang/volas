@@ -17,8 +17,7 @@ use std::panic::RefUnwindSafe;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use arrow_array::ArrayRef;
-use arrow_buffer::{Buffer as ArrowBuffer, NullBuffer};
+use arrow_buffer::{ArrowNativeType, Buffer as ArrowBuffer, NullBuffer, ScalarBuffer};
 use volas_core::{Buffer, Validity};
 
 /// Default ownership policy for all Arrow-family imports, including Python bindings.
@@ -52,10 +51,6 @@ pub use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 struct KeepAlive(#[allow(dead_code)] Arc<dyn Any + Send + Sync>);
 impl RefUnwindSafe for KeepAlive {}
 
-/// Wraps a source Arrow array as an opaque `Send + Sync` guard, the keep-alive a
-/// [`Buffer::Borrowed`] holds so the imported pointer stays valid.
-struct Hold(#[allow(dead_code)] ArrayRef);
-
 /// Publish a volas [`Buffer<T>`] to Arrow as a borrowed allocation — no copy; the
 /// buffer's `Arc` keep-alive backs the returned Arrow buffer.
 fn arrow_buffer_of<T: volas_core::Element + Send + Sync + 'static>(buf: &Buffer<T>) -> ArrowBuffer {
@@ -83,14 +78,13 @@ fn validity_of(nulls: Option<&NullBuffer>, len: usize) -> Validity {
     }
 }
 
-/// View an imported Arrow primitive slice as a zero-copy [`Buffer::Borrowed`], guarded
-/// by `src` (the source array, kept alive for the buffer's lifetime).
-fn borrow_primitive<T: volas_core::Element + Send + Sync + 'static>(values: &[T], src: &ArrayRef) -> Buffer<T> {
+/// View an imported Arrow primitive slice as a zero-copy buffer. Keep the typed
+/// slice's backing buffer alive without retaining the array wrapper.
+fn borrow_primitive<T: volas_core::Element + ArrowNativeType>(values: &ScalarBuffer<T>) -> Buffer<T> {
     let ptr = NonNull::new(values.as_ptr() as *mut T).unwrap_or(NonNull::dangling());
-    // SAFETY: `values` points into `src`'s buffer; `Hold(src)` keeps it alive for as
-    // long as the returned `Buffer`; the caller explicitly accepts the producer
-    // immutability precondition.
-    unsafe { Buffer::from_foreign(ptr, values.len(), Arc::new(Hold(src.clone()))) }
+    // SAFETY: the cloned Arrow buffer keeps the typed slice initialized and alive.
+    // The import contract requires producer aliases to keep these bytes immutable.
+    unsafe { Buffer::from_foreign(ptr, values.len(), Arc::new(values.inner().clone())) }
 }
 
 #[cfg(test)]
@@ -99,7 +93,7 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Float64Type, Int64Type};
     use arrow_array::{
-        Array, BooleanArray, Float64Array, Int64Array, LargeStringArray, StringArray,
+        Array, ArrayRef, BooleanArray, Float64Array, Int64Array, LargeStringArray, StringArray,
         TimestampNanosecondArray,
     };
     use volas_core::{Column, Validity};
