@@ -1,11 +1,16 @@
 //! Exponentially weighted moments on pairwise-present rows. The fast recurrence
-//! uses native floats. When an incoming observation exceeds its safe magnitude
-//! band, transfer the live state to a wider exponent range on that row.
+//! uses native floats and transfers the live state to a wider exponent range
+//! before tiny weights, out-of-band observations or decay can erase a moment.
 
 use std::ops::{Add, Div, Mul, Sub};
 
 use super::{validate_alpha, validate_pair, WindowError};
 use crate::missing::is_missing;
+
+// At the bottom of the ordinary input band, a distinct float can be 2^-433
+// away. Two such deviations weighted by at least 2^-156 have a normal
+// product, since -156 - 2*433 = -1022.
+pub(super) const MIN_MOMENT_WEIGHT: f64 = f64::from_bits((1023 - 156) << 52);
 
 #[derive(Clone, Copy)]
 struct Weights {
@@ -79,7 +84,7 @@ impl<T: Number> State<T> {
     }
 
     #[inline]
-    fn read(&self, moment: Moment, w: Weights) -> f64 {
+    fn read<const TINY_WEIGHT: bool>(&self, moment: Moment, w: Weights) -> f64 {
         if self.observations < w.minimum {
             return f64::NAN;
         }
@@ -99,11 +104,24 @@ impl<T: Number> State<T> {
                     self.cov
                 } else {
                     let numerator = self.sum * self.sum;
-                    let denominator = numerator - self.sum_sq;
+                    let denominator = if TINY_WEIGHT {
+                        // The leading weight rounds to 1. Even over usize::MAX rows,
+                        // products between the tiny weights are below the precision
+                        // of the cross-weight sum 2 * (observations - 1) * new.
+                        2.0 * (self.observations - 1) as f64 * w.new
+                    } else {
+                        numerator - self.sum_sq
+                    };
                     if denominator <= 0.0 {
                         return f64::NAN;
                     }
-                    T::from(numerator / denominator) * self.cov
+                    if TINY_WEIGHT {
+                        // Apply the correction at the moment's scale: the factor
+                        // alone can exceed float64 even when the result fits.
+                        self.cov / T::from(denominator)
+                    } else {
+                        T::from(numerator / denominator) * self.cov
+                    }
                 };
                 if matches!(moment, Moment::Deviation { .. }) { cov.sqrt().to_float() }
                 else { cov.to_float() }
@@ -132,17 +150,22 @@ fn ordinary(value: f64) -> bool {
 
 fn run<const CORRELATION: bool>(x: &[f64], y: &[f64], w: Weights, moment: Moment) -> Vec<f64> {
     let mut out = Vec::with_capacity(x.len());
+    if w.new < MIN_MOMENT_WEIGHT {
+        extend::<CORRELATION, true>(&mut out, x, y, State::new(), w, moment);
+        return out;
+    }
+
     let mut state = State::<f64>::new();
     for (row, (&xi, &yi)) in x.iter().zip(y).enumerate() {
         let present = ordinary(xi) & ordinary(yi);
         if (!present && !is_missing(xi) && !is_missing(yi))
             || (present && w.decay != 0.0 && state.near_underflow::<CORRELATION>())
         {
-            extend::<CORRELATION>(&mut out, &x[row..], &y[row..], state.into(), w, moment);
+            extend::<CORRELATION, false>(&mut out, &x[row..], &y[row..], state.into(), w, moment);
             return out;
         }
         state.step::<CORRELATION>(xi, yi, present, w);
-        out.push(state.read(moment, w));
+        out.push(state.read::<false>(moment, w));
     }
     out
 }
@@ -159,11 +182,30 @@ impl State<f64> {
 
 #[cold]
 #[inline(never)]
-fn extend<const CORRELATION: bool>(out: &mut Vec<f64>, x: &[f64], y: &[f64], mut state: State<Wide>, w: Weights, moment: Moment) {
+fn extend<const CORRELATION: bool, const TINY_WEIGHT: bool>(out: &mut Vec<f64>, x: &[f64], y: &[f64], mut state: State<Wide>, w: Weights, moment: Moment) {
     for (&x, &y) in x.iter().zip(y) {
         state.step::<CORRELATION>(x, y, !is_missing(x) && !is_missing(y), w);
-        out.push(state.read(moment, w));
+        out.push(state.read::<TINY_WEIGHT>(moment, w));
     }
+}
+
+/// A recursive mean whose new weight may be too small to accumulate in float64.
+#[cold]
+#[inline(never)]
+pub(super) fn tiny_weight_mean(data: &[f64], alpha: f64, min_periods: usize) -> Vec<f64> {
+    let weight = Wide::from(alpha);
+    let minimum = min_periods.max(1);
+    let mut mean = Wide::default();
+    let mut count = 0;
+    data.iter().map(|&x| {
+        if !is_missing(x) {
+            let x = Wide::from(x);
+            // The decay across any missing row rounds to 1 at this weight.
+            mean = if count == 0 { x } else { mean + weight * (x - mean) };
+            count += 1;
+        }
+        if count >= minimum { mean.to_float() } else { f64::NAN }
+    }).collect()
 }
 
 fn moments(x: &[f64], y: &[f64], alpha: f64, adjust: bool, ignore_na: bool, min_periods: usize, moment: Moment) -> Result<Vec<f64>, WindowError> {
@@ -273,5 +315,13 @@ impl Number for Wide {
         Self::new(mantissa.sqrt(), self.exponent.div_euclid(2))
     }
     fn positive(self) -> bool { self.mantissa > 0.0 }
-    fn to_float(self) -> f64 { crate::range::shift(self.mantissa, self.exponent.clamp(-1075, 1024)) }
+    fn to_float(self) -> f64 {
+        // A normalized mantissa below this binade is strictly less than
+        // half the smallest subnormal. At the boundary, shift rounds ties.
+        if self.exponent < -1075 {
+            0.0_f64.copysign(self.mantissa)
+        } else {
+            crate::range::shift(self.mantissa, self.exponent.min(1024))
+        }
+    }
 }

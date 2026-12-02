@@ -745,6 +745,9 @@ pub fn ewm_mean(
     min_periods: usize,
 ) -> Result<Vec<f64>, WindowError> {
     validate_alpha(alpha)?;
+    if !adjust && alpha < ewm::MIN_MOMENT_WEIGHT {
+        return Ok(ewm::tiny_weight_mean(data, alpha, min_periods));
+    }
     Ok({
         let old_wt_factor = 1.0 - alpha;
         let new_wt = if adjust { 1.0 } else { alpha };
