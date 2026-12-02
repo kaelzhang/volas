@@ -596,7 +596,7 @@ pub(crate) fn wma_row(period: usize, row: usize, term: &impl Fn(usize) -> f64, s
     debug_assert!(state.len() == WMA_STATE && next.len() == WMA_STATE);
     let mut sum = Csum::from_state(&state[..2])?;
     let mut wsum = Csum::from_state(&state[2..4])?;
-    let (mut bad, seen) = (crate::guard::count(state[4])?, crate::guard::count(state[5])?);
+    let (mut bad, seen) = (crate::guard::decode_state_count(state[4])?, crate::guard::decode_state_count(state[5])?);
     if !crate::guard::holds_window(row, seen, period) {
         return None;
     }

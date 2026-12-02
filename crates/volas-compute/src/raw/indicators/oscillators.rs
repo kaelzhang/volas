@@ -646,7 +646,7 @@ pub fn cog_step(close: &[f64], period: usize, row: usize, state: &[f64], next: &
         return None;
     }
     let mut st = <[f64; COG_STATE]>::try_from(state).ok()?;
-    let (bad, seen) = (crate::guard::count(st[4])?, crate::guard::count(st[5])?);
+    let (bad, seen) = (crate::guard::decode_state_count(st[4])?, crate::guard::decode_state_count(st[5])?);
     if !crate::guard::holds_window(row, seen, period) {
         return None;
     }

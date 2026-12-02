@@ -812,7 +812,11 @@ pub fn linreg_step(
     }
     let mut sum_d = Csum::from_state(&state[..2])?;
     let mut sum_ad = Csum::from_state(&state[2..4])?;
-    let (mut bad, seen, pos) = (crate::guard::count(state[4])?, crate::guard::count(state[5])?, crate::guard::count(state[6])?);
+    let (mut bad, seen, pos) = (
+        crate::guard::decode_state_count(state[4])?,
+        crate::guard::decode_state_count(state[5])?,
+        crate::guard::decode_state_count(state[6])?,
+    );
     if !crate::guard::holds_window(row, seen, period) {
         return None;
     }

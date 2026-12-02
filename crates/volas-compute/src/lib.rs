@@ -19,6 +19,7 @@
 mod accum;
 mod buf;
 mod guard;
+pub use guard::decode_state_count;
 pub mod indicators;
 pub mod kernels;
 pub mod missing;

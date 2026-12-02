@@ -200,7 +200,7 @@ impl RecursiveKind {
     fn advance(self, p: usize, own: &[f64], tail: &[f64], next: &mut [f64]) -> Option<f64> {
         next.copy_from_slice(own);
         let seed = self.seed_len(p);
-        let seen = crate::guard::count(own[0])?;
+        let seen = crate::guard::decode_state_count(own[0])?;
         let k = self.kernel_len();
         next[0] = (seen + 1).min(seed) as f64;
         if seen + 1 < seed { return Some(f64::NAN); }

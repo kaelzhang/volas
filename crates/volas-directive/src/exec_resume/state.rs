@@ -9,6 +9,7 @@
 //! Only this module reads or writes either layout.
 
 use std::borrow::Cow;
+use volas_compute::decode_state_count;
 use volas_core::DataFrame;
 use crate::{complete::BoundCommand, operands::{Operands, Read}};
 
@@ -73,7 +74,7 @@ impl<'a> Node<'a> {
     pub fn read(words: &'a [f64]) -> Option<Self> {
         // The words are a caller's: every count and length they name is checked, never
         // trusted — whole numbers, the scratch one row past the tail, the total exact.
-        let header = |i: usize| super::count(*words.get(i)?);
+        let header = |i: usize| decode_state_count(*words.get(i)?);
         let (len, reach, mask, count, stride, origin) = (header(0)?, header(1)?, header(2)?, header(3)?, header(4)?, header(5)?);
         let tails = reach.checked_add(stride)?.checked_mul(mask.count_ones() as usize)?;
         if mask >= 256 || count > reach || Some(stride) != reach.checked_add(1)
@@ -154,7 +155,8 @@ pub(super) fn admits(node: &crate::types::Ast, words: &[f64]) -> bool {
     match node.continuation() {
         Continuation::Own(cmd) => Node::read(words).is_some_and(|own| own.of(&super::bound(cmd))),
         Continuation::Chain(plan) => {
-            let Some(span) = words.first().and_then(|&w| super::count(w)).filter(|&span| span <= plan.span) else { return false; };
+            let Some(span) = words.first().copied().and_then(decode_state_count)
+                .filter(|&span| span <= plan.span) else { return false; };
             let mut at = 1;
             plan.nodes.iter().all(|own| chain_node(words, &mut at, span).is_some_and(|(state, _)| admits(own, state)))
                 && at == words.len()
@@ -385,7 +387,7 @@ pub(super) fn map_kernel(mut words: Vec<f64>, map: impl FnOnce(&[f64]) -> Option
 }
 
 pub(super) fn chain_node<'a>(chain: &'a [f64], at: &mut usize, span: usize) -> Option<(&'a [f64], &'a [f64])> {
-    let len = super::count(*chain.get(*at)?)?;
+    let len = decode_state_count(*chain.get(*at)?)?;
     // the lengths are the chain's own words: checked, never trusted
     let state_end = at.checked_add(1)?.checked_add(len)?;
     let ring_end = state_end.checked_add(span)?;

@@ -14,10 +14,10 @@
 use std::collections::BTreeMap;
 use crate::exec::arg_usize;
 use crate::types::ArgValue;
+use volas_compute::decode_state_count;
 use volas_compute::missing::is_missing;
 use volas_compute::pass::{KernelPass, KernelPoints, States};
 use volas_compute::raw::indicators::{self as ind, MaStage};
-use super::count;
 
 /// `mavp`'s bound limits and average type, and the facts every path derives from them.
 #[derive(Clone, Copy)]
@@ -83,8 +83,8 @@ impl Mavp {
     /// of this line in ascending order (a sealed one negated), so no caller ever sizes a
     /// stage or a tail by a period the directive does not declare.
     fn layout(&self, words: &[f64]) -> Option<(usize, usize)> {
-        count(*words.first()?)?;
-        let tail = count(*words.get(1)?)?;
+        decode_state_count(*words.first()?)?;
+        let tail = decode_state_count(*words.get(1)?)?;
         let at = HEADER.checked_add(tail)?;
         if !words.get(HEADER..at)?.iter().all(|x| x.is_finite()) { return None; }
         let stride = 1 + Self::own_len(self.stage(self.hi));
@@ -92,7 +92,8 @@ impl Mavp {
         if !entries.remainder().is_empty() || tail > self.stage(self.hi).carried_inputs() { return None; }
         let mut last = 1;
         for entry in entries {
-            let period = count(entry[0].abs()).filter(|&p| p > last && self.period(p as f64) == Some(p))?;
+            let period = decode_state_count(entry[0].abs())
+                .filter(|&p| p > last && self.period(p as f64) == Some(p))?;
             last = period;
         }
         Some((at, stride))
@@ -107,9 +108,10 @@ impl Mavp {
         let Some(&seen) = words.first() else { return false; };
         let entries = words[1..].chunks_exact(width + 2);
         let mut last = 0;
-        count(seen).is_some() && entries.remainder().is_empty() && entries.into_iter().all(|entry| {
-            let period = count(entry[0]).filter(|&p| p > last && ind::mavp_period(p as f64, self.lo, self.hi) == Some(p));
-            period.inspect(|&p| last = p).is_some() && count(entry[1]).is_some()
+        decode_state_count(seen).is_some() && entries.remainder().is_empty() && entries.into_iter().all(|entry| {
+            let period = decode_state_count(entry[0])
+                .filter(|&p| p > last && ind::mavp_period(p as f64, self.lo, self.hi) == Some(p));
+            period.inspect(|&p| last = p).is_some() && decode_state_count(entry[1]).is_some()
         })
     }
 
@@ -131,7 +133,7 @@ impl Mavp {
     /// A value replay only advances stages that it will use. The boundary
     /// keeps its untouched dormant seeds for future replays or compactions.
     pub(super) fn for_values(&self, words: &[f64], periods: &[f64]) -> Option<Vec<f64>> {
-        let seen = count(*words.first()?)?;
+        let seen = decode_state_count(*words.first()?)?;
         let requested: std::collections::BTreeSet<_> = self.requested(seen, periods).collect();
         self.retain(words, |period| period > 0.0 || requested.contains(&(-period as usize)))
     }
@@ -146,7 +148,7 @@ impl Mavp {
     pub(super) fn admit(&self, words: &[f64], prior: &[f64], periods: &[f64], origin: usize) -> Option<Vec<f64>> {
         use std::collections::btree_map::Entry;
         let (at, stride) = self.layout(words)?;
-        let seen = count(words[0])?;
+        let seen = decode_state_count(words[0])?;
         if prior.len() != seen { return None; }
         // the layout checked every period: each a declared stage, at most `hi`
         let mut existing: BTreeMap<_, _> = words[at..].chunks_exact(stride)
@@ -200,7 +202,7 @@ impl Mavp {
         let tail = stage.carried_inputs();
         let width = Self::own_len(stage) - 1;
         let stride = width + 2;
-        let prior_seen = prior.map_or(Some(0), |words| count(words[0]))?;
+        let prior_seen = prior.map_or(Some(0), |words| decode_state_count(words[0]))?;
         let seen = prior_seen + real.len();
         let history = prior.map_or(&[][..], |words| &words[HEADER..HEADER + tail]);
         let old = prior.map_or(&[][..], |words| &words[HEADER + tail..]);
@@ -254,7 +256,7 @@ impl Mavp {
         }
         let real = real.get(from..)?;
         let periods = periods.get(from..from + real.len())?;
-        let seen = count(state[0])?;
+        let seen = decode_state_count(state[0])?;
         let wanted: std::collections::BTreeSet<_> = self.requested(seen, periods).collect();
         let selected = self.retain(state, |p| wanted.contains(&(p.abs() as usize)))?;
         let next = self.advance_boundary(real, periods, Some(state))?;
@@ -319,7 +321,7 @@ impl Mavp {
     // Framing supplies only complete rows to a recursive resume.
     fn recursive_resume(&self, real: &[f64], periods: &[f64], state: &[f64], from: usize, out: &mut Vec<f64>) -> Option<Vec<f64>> {
         let (at, stride) = self.layout(state)?;
-        let mut seen = count(state[0])?;
+        let mut seen = decode_state_count(state[0])?;
         let mut words = state.to_vec();
         let mut scratch = vec![0.0; stride - 1];
         for (row, &request) in (from..).zip(periods.get(from..real.len())?) {
@@ -334,7 +336,7 @@ impl Mavp {
             }
             let mut found = false;
             for entry in entries.chunks_exact_mut(stride) {
-                let period = count(entry[0].abs())?;
+                let period = decode_state_count(entry[0].abs())?;
                 if period < 2 || period < self.lo || period > self.hi { return None; }
                 let stage = self.stage(period);
                 if seen < self.start(stage) { continue; }
@@ -418,7 +420,7 @@ impl Mavp {
         if self.recursive() {
             return self.recursive_resume(real, periods, state, from, out);
         }
-        let mut seen = count(*state.first()?)?;
+        let mut seen = decode_state_count(*state.first()?)?;
         let width = MaStage::new(self.hi, self.matype)?.state_len();
         let stride = width + 2;
         let entries = state[1..].chunks_exact(stride);
@@ -448,7 +450,7 @@ impl Mavp {
         let len = stage.state_len();
         let present = words.get(at) == Some(&(period as f64));
         if present {
-            let cursor = count(words[at + 1])?;
+            let cursor = decode_state_count(words[at + 1])?;
             let gap = seen.checked_sub(cursor)?;
             let seed = cursor.checked_sub(first)?;
             if gap + seed.min(stage.reach()) <= row {

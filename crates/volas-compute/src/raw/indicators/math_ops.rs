@@ -116,7 +116,7 @@ fn position(data: &[f64], trailing: usize, today: usize, at: usize) -> f64 {
 /// before a row is read by them.
 fn carried_extreme(state: &[f64], next: usize) -> Option<(usize, f64)> {
     let &[index, value] = state else { return None };
-    Some((crate::guard::count(index).filter(|&index| index < next)?, value))
+    Some((crate::guard::decode_state_count(index).filter(|&index| index < next)?, value))
 }
 
 /// Absolute index (as a float) of the highest value in each trailing `period`-bar

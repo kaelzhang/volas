@@ -769,7 +769,7 @@ impl DcPhase {
 /// A ring cursor read from a carried state word: a whole number in `0..len`, else
 /// `None` (a forged or corrupt state).
 fn ring_index(word: f64, len: usize) -> Option<usize> {
-    (word.fract() == 0.0 && word >= 0.0 && word < len as f64).then_some(word as usize)
+    crate::guard::decode_state_count(word).filter(|&index| index < len)
 }
 
 /// Words in a serialised [`DcPhase`] (`phase` + `idx` + the 50-slot ring).

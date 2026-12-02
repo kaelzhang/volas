@@ -631,7 +631,7 @@ impl TrendModeRun {
         let itrend = ITrend::from_state(state, &mut off)?;
         let &[days, prev_phase, sine, lead] = &state[off..] else { return None };
         // the days since the last crossing: a count the run's counter holds
-        let days = crate::guard::count(days).and_then(|days| i32::try_from(days).ok())?;
+        let days = crate::guard::decode_state_count(days).and_then(|days| i32::try_from(days).ok())?;
         let mode = TrendMode { days_in_trend: days, prev_phase, sine, lead };
         Some(TrendModeRun { core, dc, itrend, mode })
     }

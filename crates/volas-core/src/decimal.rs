@@ -343,7 +343,7 @@ const POW10: [f64; 23] = [
 /// `Decimal128`); `None` past the `f64` range.
 pub fn scaled_to_f64(mantissa: i128, scale: i32) -> Option<f64> {
     // one correctly rounded operation on exact operands, while both are exact
-    if mantissa.unsigned_abs() <= 1 << 53 && scale.unsigned_abs() <= 22 {
+    if mantissa.unsigned_abs() <= u128::from(crate::numeric::F64_EXACT_INT) && scale.unsigned_abs() <= 22 {
         let (m, p) = (mantissa as f64, POW10[scale.unsigned_abs() as usize]);
         return Some(if scale >= 0 { m / p } else { m * p });
     }

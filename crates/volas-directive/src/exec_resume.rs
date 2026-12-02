@@ -98,14 +98,6 @@ fn shape<const N: usize>(words: &[f64]) -> Option<&[f64; N]> {
     words.try_into().ok()
 }
 
-/// A count carried in a state word (rows seen, a length, a period, an absolute
-/// position): a whole number from 0 to 2⁵³, which a `usize` and an `f64` both hold
-/// exactly. `None` for any other word: a state handed back names its counts in words,
-/// and they are checked, never trusted.
-fn count(word: f64) -> Option<usize> {
-    ((0.0..=9_007_199_254_740_992.0).contains(&word) && word.fract() == 0.0).then_some(word as usize)
-}
-
 /// Whether `words` are a carried state (or a checkpoint's) of the bound directive
 /// `node`: the one admission of a state that crosses into this process from outside it
 /// (a pickle), checked against the directive before any continuation sizes or indexes

@@ -148,13 +148,13 @@ impl<const K: usize> Slide<K> {
     }
 
     /// A slide from its state (`[sum, comp, …, count, position]`); `None` for a
-    /// malformed one: another length, or a count or position that is not a [`count`].
+    /// malformed one: another length, or a count or position rejected by [`decode_state_count`].
     pub(crate) fn from_state(state: &[f64]) -> Option<Self> {
         if state.len() != Self::STATE {
             return None;
         }
-        let bad = count(state[K * Csum::STATE])?;
-        let pos = count(state[K * Csum::STATE + 1])?;
+        let bad = decode_state_count(state[K * Csum::STATE])?;
+        let pos = decode_state_count(state[K * Csum::STATE + 1])?;
         let mut sums = [Csum::default(); K];
         for (k, s) in sums.iter_mut().enumerate() {
             *s = Csum::from_state(&state[k * Csum::STATE..(k + 1) * Csum::STATE])?;
@@ -328,13 +328,15 @@ impl<const K: usize> Slide<K> {
     }
 }
 
-/// A count carried in a state word (rows seen, non-finite rows held, an absolute
-/// position): a whole number from 0 to 2⁵³, which a `usize` and an `f64` both hold
-/// exactly — so counting on from it leaves neither. `None` for any other word: a state
-/// a caller hands back names its counts in words, and they are checked, never trusted.
+/// Decode a carried-state count word, such as a row count, a length or a position.
+/// Returns `None` unless `word` is a whole number in `0..=2⁵³`.
+///
+/// This checks the stored `f64` value. If the original integer was rounded to `f64`
+/// before decoding, the original value cannot be recovered. On targets with a
+/// narrower `usize`, the decoded count saturates at `usize::MAX`.
 #[inline]
-pub(crate) fn count(word: f64) -> Option<usize> {
-    ((0.0..=9_007_199_254_740_992.0).contains(&word) && word.fract() == 0.0).then_some(word as usize)
+pub fn decode_state_count(word: f64) -> Option<usize> {
+    ((0.0..=volas_core::numeric::F64_EXACT_INT as f64).contains(&word) && word.fract() == 0.0).then_some(word as usize)
 }
 
 /// Whether a frame holds the rows a carried window state reads at `row` (the frame's
@@ -425,6 +427,22 @@ pub(crate) fn ring_push(ring: &[f64], newest: f64, next: &mut [f64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn carried_state_count_accepts_the_exact_boundary() {
+        let limit = 1u64 << 53;
+        let boundary = limit as f64;
+        let expected = Some(usize::try_from(limit).unwrap_or(usize::MAX));
+        assert_eq!(decode_state_count(boundary), expected);
+        assert_eq!(decode_state_count(0.0), Some(0));
+
+        // 2^53 + 1 rounds to the inclusive boundary. The next f64 is 2^53 + 2.
+        assert_eq!((limit + 1) as f64, boundary);
+        assert_eq!(decode_state_count((limit + 1) as f64), expected);
+        for invalid in [boundary.next_up(), -1.0, 0.5, f64::NAN, f64::INFINITY] {
+            assert_eq!(decode_state_count(invalid), None, "{invalid}");
+        }
+    }
 
     #[test]
     fn own_window_sums_preserve_internal_ieee_terms() {
