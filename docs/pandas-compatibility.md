@@ -100,6 +100,12 @@ not supported. Like the Series reductions, they accept the arguments NumPy passe
 their defaults (`dtype=None`, `out=None`, `keepdims=False`) and raise for anything
 else.
 
+Whole-column `Series.corr` and `DataFrame.corr` recover Pearson correlation
+when either side's second moment is near underflow, even if the product of the
+moments fits. `Series.quantile` and `DataFrame.quantile` keep infinities as values.
+An exact rank returns its infinite value. Interpolation with one infinity, or
+two matching infinities, returns that infinity. Opposite infinities yield `NaN`.
+
 `nlargest(n, column)` on a frame and `nlargest(n)` on a Series (and `nsmallest`)
 select the same rows: ties in position order, and missing values after every
 present one, in position order — never dropped (pandas 3.0.3).
@@ -112,7 +118,9 @@ columns: a `str` column matches text only; a datetime column matches an instant
 number; a numeric or bool column matches neither text nor an instant. Numeric membership and replacement
 match equal integer / float values across storage dtypes without rounding large
 integers. `Series.mode()` lists tied modes in ascending order. `clip` treats a `NaN`
-bound as no bound, and a float32 column clipped to a bound outside the float32 range
+bound as no bound. Bool values compare with bounds as `0` and `1`. A bound other
+than `0` or `1` promotes the bool column to float64 with `NaN` for missing cells.
+A float32 column clipped to a bound outside the float32 range
 gives float64 (a finite value never becomes `inf`); `astype('float32')` of text
 raises for a number past the float32 range, like every other narrowing. `rank(na_option='top'|'bottom')` treats missing cells as one tie group,
 including percentile ranks. `DataFrame.mode()` keeps one mode per column; a

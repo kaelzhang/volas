@@ -142,8 +142,8 @@ impl Column {
     }
 
     /// Clamp to `[lower, upper]` (either bound optional), pandas `clip`. Stays in
-    /// the column dtype when every present bound fits it losslessly; otherwise (an
-    /// int column with a non-integral bound) promotes to float, matching pandas.
+    /// the column dtype when every present bound fits it losslessly. Other bounds
+    /// promote the column to float64. A bool has numeric values 0 and 1.
     ///
     /// A `NaN` bound is no bound (pandas). A float32 column keeps its dtype only while
     /// every bound lies in the float32 range: a finite bound past it would clamp
@@ -151,10 +151,14 @@ impl Column {
     pub fn clip(&self, lower: Option<f64>, upper: Option<f64>) -> Result<Column> {
         let (lower, upper) = (lower.filter(|x| !x.is_nan()), upper.filter(|x| !x.is_nan()));
         match self {
-            // bool stays bool (pandas): a True lower bound forces all true, a
-            // False upper bound forces all false, otherwise unchanged.
             Column { data: ColumnData::Bool(v, val) } => {
-                return Ok(Column::bool_masked(clip_bool(v, lower, upper), val.clone()))
+                let fits_bool = |bound: Option<f64>| bound.is_none_or(|x| x == 0.0 || x == 1.0);
+                if fits_bool(lower) && fits_bool(upper) {
+                    let force_true = lower == Some(1.0);
+                    let force_false = upper == Some(0.0);
+                    let clipped = v.iter().map(|&b| !force_false && (force_true || b)).collect();
+                    return Ok(Column::bool_masked(clipped, val.clone()));
+                }
             }
             Column { data: ColumnData::F64(_) } | Column { data: ColumnData::F32(_) } | Column { data: ColumnData::I64(_, _) } | Column { data: ColumnData::I32(_, _) } => {}
             other => {
@@ -179,7 +183,7 @@ impl Column {
             numeric_dispatch!(self, v => Numeric::into_column(clip_vec(v, lower, upper)))
                 .map(|c| c.with_validity(validity))
         } else {
-            // int -> f64 promotion: to_f64_vec already maps a missing value to NaN
+            // Promotion maps missing values to NaN before clipping.
             Ok(Column::f64(clip_vec(&self.to_f64_domain("clip")?, lower, upper)))
         }
     }

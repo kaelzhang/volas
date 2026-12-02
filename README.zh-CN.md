@@ -664,7 +664,7 @@ s.ewm(com=|span=|halflife=|alpha=, min_periods=0, adjust=True, ignore_na=False)
 .mean() .sum() .var(bias=False) .std(bias=False) .corr(other) .cov(other, bias=False)
 ```
 
-指数加权运算保留极小新权重的贡献，因此即使方差舍入为零，标准差和相关系数仍可返回可表示的结果。详见[窗口中心矩](docs/indicator-inputs.md#centred-moments)。
+指数加权运算保留极小新权重的贡献，因此即使方差舍入为零，标准差和相关系数仍可返回可表示的结果。无偏方差、标准差和协方差在连续缺失行中保持上次结果，`ignore_na=False` 时旧权重继续衰减。详见[窗口中心矩](docs/indicator-inputs.md#centred-moments)。
 
 `center=True` 会把每个窗口标在中心位置，因此会读取相对于标签而言的**未来** bar。这正是标注流程（labeling pass）需要的，也正是实盘信号绝不能做的；volas 在这里只为前者提供支持。
 
@@ -686,7 +686,9 @@ NumPy 的归约函数就是 Series 的同名方法：`np.sum(s)`、`np.mean(s)`�
 
 frame 的 `nlargest(n, column)` 与 Series 的 `nlargest(n)`（以及 `nsmallest`）选出同样的行：并列的值按位置顺序，缺失值排在所有非缺失值之后、按位置顺序，从不被丢弃（与 pandas 3.0.3 一致）。
 
-标量 `replace` 只匹配同类的列，所以 `df.replace(0, 1)` 可以用在同时含有文本列和 datetime 列的 frame 上：`str` 列只匹配文本；datetime 列匹配瞬时（`Timestamp`、`datetime`、`np.datetime64`）或可以读作 datetime 的文本，从不匹配数字；数值列和 bool 列既不匹配文本也不匹配瞬时。`Series.mode()` 把并列的众数按升序列出。`clip` 把 `NaN` 边界视为没有边界；float32 列在边界超出 float32 范围时结果为 float64（有限值不会变成 `inf`）；文本 `astype('float32')` 遇到超出 float32 范围的数字会报错。
+整列 `corr` 在任一侧的离差平方和接近下溢时按比例缩放。整列 `quantile` 保留无穷端点；插值区间跨越正负无穷时返回 `NaN`。
+
+标量 `replace` 只匹配同类的列，所以 `df.replace(0, 1)` 可以用在同时含有文本列和 datetime 列的 frame 上：`str` 列只匹配文本；datetime 列匹配瞬时（`Timestamp`、`datetime`、`np.datetime64`）或可以读作 datetime 的文本，从不匹配数字；数值列和 bool 列既不匹配文本也不匹配瞬时。`Series.mode()` 把并列的众数按升序列出。`clip` 把 `NaN` 边界视为没有边界；float32 列在边界超出 float32 范围时结果为 float64（有限值不会变成 `inf`）；文本 `astype('float32')` 遇到超出 float32 范围的数字会报错。bool 列以 `0` 和 `1` 比较边界，只要有一个边界不是 `0` 或 `1`，结果就为 float64，缺失值以 `NaN` 表示。
 
 完整背景——volas 的类型系统为何如此设计、pandas 的问题在哪里、迁移时有哪些坑——参见 [volas vs pandas ——类型系统](PANDAS-DIFFERENCES.md)。
 

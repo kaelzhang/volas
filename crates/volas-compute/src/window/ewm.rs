@@ -11,6 +11,9 @@ use crate::missing::is_missing;
 // away. Two such deviations weighted by at least 2^-156 have a normal
 // product, since -156 - 2*433 = -1022.
 pub(super) const MIN_MOMENT_WEIGHT: f64 = f64::from_bits((1023 - 156) << 52);
+// The smallest nonzero 1 - alpha. The native moment guard allows for this
+// much decay of a carried moment in one update.
+const MIN_DECAY: f64 = f64::from_bits((1023 - 53) << 52);
 
 #[derive(Clone, Copy)]
 struct Weights {
@@ -29,62 +32,71 @@ enum Moment {
 }
 
 struct State<T> {
-    means: Option<[T; 2]>,
+    means: [T; 2],
     cov: T,
     vx: T,
     vy: T,
-    weight: f64,
-    sum: f64,
-    sum_sq: f64,
+    weight: T,
+    // Sum of products of distinct weights, counting each pair once. Computing
+    // it from the difference of two squares would lose small weights.
+    cross_weight: T,
     observations: usize,
 }
 
 impl<T: Number> State<T> {
     fn new() -> Self {
-        Self { means: None, cov: T::default(), vx: T::default(), vy: T::default(),
-            weight: 1.0, sum: 1.0, sum_sq: 1.0, observations: 0 }
+        Self { means: [T::default(); 2], cov: T::default(), vx: T::default(), vy: T::default(),
+            weight: T::from(1.0), cross_weight: T::default(), observations: 0 }
     }
 
     #[inline(always)]
-    fn step<const CORRELATION: bool>(&mut self, x: f64, y: f64, present: bool, w: Weights) {
-        self.observations += usize::from(present);
-        if let Some([mx, my]) = self.means {
-            if present || !w.ignore_na {
-                self.sum *= w.decay;
-                self.sum_sq *= w.decay * w.decay;
-                self.weight *= w.decay;
-                if present {
-                    let (x, y) = (T::from(x), T::from(y));
-                    let (old, new, total) = (T::from(self.weight), T::from(w.new), T::from(self.weight + w.new));
-                    let mean = |before, value| {
-                        if before == value { before } else { (old * before + new * value) / total }
-                    };
-                    let (next_x, next_y) = (mean(mx, x), mean(my, y));
-                    let (dx, dy, ex, ey) = (mx - next_x, my - next_y, x - next_x, y - next_y);
-                    let update = |moment, dx, dy, ex, ey| (old * (moment + dx * dy) + new * ex * ey) / total;
-                    self.cov = update(self.cov, dx, dy, ex, ey);
-                    if CORRELATION {
-                        self.vx = update(self.vx, dx, dx, ex, ex);
-                        self.vy = update(self.vy, dy, dy, ey, ey);
-                    }
-                    self.means = Some([next_x, next_y]);
-                    self.sum += w.new;
-                    self.sum_sq += w.new * w.new;
-                    self.weight += w.new;
-                    if !w.adjust {
-                        self.sum /= self.weight;
-                        self.sum_sq /= self.weight * self.weight;
-                        self.weight = 1.0;
-                    }
-                }
-            }
-        } else if present {
-            self.means = Some([T::from(x), T::from(y)]);
+    fn observe<const CORRELATION: bool>(&mut self, x: f64, y: f64, w: Weights) {
+        self.observations += 1;
+        let (x, y) = (T::from(x), T::from(y));
+        if self.observations == 1 {
+            self.means = [x, y];
+            return;
+        }
+        self.decay(w);
+        let [mx, my] = self.means;
+        let (old, new) = (self.weight, T::from(w.new));
+        let total = old + new;
+        let normalize = total.normalizer();
+        let mean = |before, value| {
+            if before == value { before } else { normalize(old * before + new * value) }
+        };
+        let (next_x, next_y) = (mean(mx, x), mean(my, y));
+        let (dx, dy, ex, ey) = (mx - next_x, my - next_y, x - next_x, y - next_y);
+        let update = |moment, dx, dy, ex, ey| normalize(old * (moment + dx * dy) + new * ex * ey);
+        self.cov = update(self.cov, dx, dy, ex, ey);
+        if CORRELATION {
+            self.vx = update(self.vx, dx, dx, ex, ex);
+            self.vy = update(self.vy, dy, dy, ey, ey);
+        }
+        self.means = [next_x, next_y];
+        self.cross_weight = self.cross_weight + old * new;
+        self.weight = total;
+        if !w.adjust {
+            self.cross_weight = self.cross_weight / (total * total);
+            self.weight = T::from(1.0);
+        }
+    }
+
+    #[inline(always)]
+    fn decay(&mut self, w: Weights) {
+        self.cross_weight = self.cross_weight * T::from(w.decay * w.decay);
+        self.weight = self.weight * T::from(w.decay);
+    }
+
+    #[inline(always)]
+    fn skip(&mut self, w: Weights) {
+        if !w.ignore_na && self.observations != 0 {
+            self.decay(w);
         }
     }
 
     #[inline]
-    fn read<const TINY_WEIGHT: bool>(&self, moment: Moment, w: Weights) -> f64 {
+    fn read(&self, moment: Moment, w: Weights) -> f64 {
         if self.observations < w.minimum {
             return f64::NAN;
         }
@@ -103,25 +115,12 @@ impl<T: Number> State<T> {
                 let cov = if bias {
                     self.cov
                 } else {
-                    let numerator = self.sum * self.sum;
-                    let denominator = if TINY_WEIGHT {
-                        // The leading weight rounds to 1. Even over usize::MAX rows,
-                        // products between the tiny weights are below the precision
-                        // of the cross-weight sum 2 * (observations - 1) * new.
-                        2.0 * (self.observations - 1) as f64 * w.new
-                    } else {
-                        numerator - self.sum_sq
-                    };
-                    if denominator <= 0.0 {
+                    if !self.cross_weight.positive() {
                         return f64::NAN;
                     }
-                    if TINY_WEIGHT {
-                        // Apply the correction at the moment's scale: the factor
-                        // alone can exceed float64 even when the result fits.
-                        self.cov / T::from(denominator)
-                    } else {
-                        T::from(numerator / denominator) * self.cov
-                    }
+                    let numerator = self.weight * self.weight;
+                    let denominator = self.cross_weight + self.cross_weight;
+                    (numerator / denominator) * self.cov
                 };
                 if matches!(moment, Moment::Deviation { .. }) { cov.sqrt().to_float() }
                 else { cov.to_float() }
@@ -132,9 +131,9 @@ impl<T: Number> State<T> {
 
 impl From<State<f64>> for State<Wide> {
     fn from(s: State<f64>) -> Self {
-        Self { means: s.means.map(|m| m.map(Wide::from)), cov: s.cov.into(),
-            vx: s.vx.into(), vy: s.vy.into(), weight: s.weight, sum: s.sum,
-            sum_sq: s.sum_sq, observations: s.observations }
+        Self { means: s.means.map(Wide::from), cov: s.cov.into(),
+            vx: s.vx.into(), vy: s.vy.into(), weight: s.weight.into(),
+            cross_weight: s.cross_weight.into(), observations: s.observations }
     }
 }
 
@@ -151,23 +150,37 @@ fn ordinary(value: f64) -> bool {
 fn run<const CORRELATION: bool>(x: &[f64], y: &[f64], w: Weights, moment: Moment) -> Vec<f64> {
     let mut out = Vec::with_capacity(x.len());
     if w.new < MIN_MOMENT_WEIGHT {
-        extend::<CORRELATION, true>(&mut out, x, y, State::new(), w, moment);
+        extend::<CORRELATION>(&mut out, x, y, State::new(), w, moment);
         return out;
     }
 
     let mut state = State::<f64>::new();
     for (row, (&xi, &yi)) in x.iter().zip(y).enumerate() {
         let present = ordinary(xi) & ordinary(yi);
-        if (!present && !is_missing(xi) && !is_missing(yi))
-            || (present && w.decay != 0.0 && state.near_underflow::<CORRELATION>())
-        {
-            extend::<CORRELATION, false>(&mut out, &x[row..], &y[row..], state.into(), w, moment);
-            return out;
+        if present && (w.decay == 0.0 || !state.near_underflow::<CORRELATION>()) {
+            state.observe::<CORRELATION>(xi, yi, w);
+            out.push(state.read(moment, w));
+            continue;
         }
-        state.step::<CORRELATION>(xi, yi, present, w);
-        out.push(state.read::<false>(moment, w));
+        if !present && (is_missing(xi) || is_missing(yi))
+            && gap_fits_native(state.weight, state.observations, w)
+        {
+            state.skip(w);
+            out.push(out.last().copied().unwrap_or(f64::NAN));
+            continue;
+        }
+        extend::<CORRELATION>(&mut out, &x[row..], &y[row..], state.into(), w, moment);
+        break;
     }
     out
+}
+
+#[cold]
+#[inline(never)]
+fn gap_fits_native(weight: f64, observations: usize, w: Weights) -> bool {
+    // Check the old weight at the next observation. Pass scalars so the native
+    // moment state can stay in registers across ordinary rows.
+    w.ignore_na || w.decay == 0.0 || observations == 0 || weight * (w.decay * w.decay) >= MIN_DECAY
 }
 
 impl State<f64> {
@@ -182,10 +195,16 @@ impl State<f64> {
 
 #[cold]
 #[inline(never)]
-fn extend<const CORRELATION: bool, const TINY_WEIGHT: bool>(out: &mut Vec<f64>, x: &[f64], y: &[f64], mut state: State<Wide>, w: Weights, moment: Moment) {
+fn extend<const CORRELATION: bool>(out: &mut Vec<f64>, x: &[f64], y: &[f64], mut state: State<Wide>, w: Weights, moment: Moment) {
     for (&x, &y) in x.iter().zip(y) {
-        state.step::<CORRELATION>(x, y, !is_missing(x) && !is_missing(y), w);
-        out.push(state.read::<TINY_WEIGHT>(moment, w));
+        if is_missing(x) || is_missing(y) {
+            state.skip(w);
+            // A gap preserves the previous result while the weights decay.
+            out.push(out.last().copied().unwrap_or(f64::NAN));
+        } else {
+            state.observe::<CORRELATION>(x, y, w);
+            out.push(state.read(moment, w));
+        }
     }
 }
 
@@ -239,12 +258,19 @@ pub fn ewm_corr(x: &[f64], y: &[f64], alpha: f64, adjust: bool, ignore_na: bool,
 }
 
 trait Number: Copy + Default + PartialEq + From<f64> + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> + Div<Output = Self> {
+    fn normalizer(self) -> impl Fn(Self) -> Self;
     fn sqrt(self) -> Self;
     fn positive(self) -> bool;
     fn to_float(self) -> f64;
 }
 
 impl Number for f64 {
+    fn normalizer(self) -> impl Fn(Self) -> Self {
+        // Reuse the reciprocal for both means and all moments in this update.
+        let reciprocal = 1.0 / self;
+        move |value| value * reciprocal
+    }
+
     fn sqrt(self) -> Self { self.sqrt() }
     fn positive(self) -> bool { self > 0.0 }
     fn to_float(self) -> f64 { self }
@@ -256,11 +282,11 @@ impl Number for f64 {
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Wide {
     mantissa: f64,
-    exponent: i32,
+    exponent: i64,
 }
 
 impl Wide {
-    fn new(mantissa: f64, exponent: i32) -> Self {
+    fn new(mantissa: f64, exponent: i64) -> Self {
         if mantissa == 0.0 {
             return Self { mantissa, exponent: 0 };
         }
@@ -268,7 +294,7 @@ impl Wide {
         if shift == -1023 {
             shift = crate::range::exponent(crate::range::shift(mantissa, 54)) - 54;
         }
-        Self { mantissa: crate::range::shift(mantissa, -shift), exponent: exponent.saturating_add(shift) }
+        Self { mantissa: crate::range::shift(mantissa, -shift), exponent: exponent.saturating_add(i64::from(shift)) }
     }
 }
 
@@ -282,7 +308,7 @@ impl Add for Wide {
         if self.mantissa == 0.0 { return other; }
         if other.mantissa == 0.0 { return self; }
         let exponent = self.exponent.max(other.exponent);
-        let align = |x: Self| crate::range::shift(x.mantissa, x.exponent.saturating_sub(exponent).max(-64));
+        let align = |x: Self| crate::range::shift(x.mantissa, x.exponent.saturating_sub(exponent).max(-64) as i32);
         // A significand more than 64 binades away cannot affect a rounded sum.
         Self::new(align(self) + align(other), exponent)
     }
@@ -310,6 +336,10 @@ impl Div for Wide {
 }
 
 impl Number for Wide {
+    fn normalizer(self) -> impl Fn(Self) -> Self {
+        move |value| value / self
+    }
+
     fn sqrt(self) -> Self {
         let mantissa = if self.exponent % 2 == 0 { self.mantissa } else { self.mantissa * 2.0 };
         Self::new(mantissa.sqrt(), self.exponent.div_euclid(2))
@@ -321,7 +351,7 @@ impl Number for Wide {
         if self.exponent < -1075 {
             0.0_f64.copysign(self.mantissa)
         } else {
-            crate::range::shift(self.mantissa, self.exponent.min(1024))
+            crate::range::shift(self.mantissa, self.exponent.min(1024) as i32)
         }
     }
 }

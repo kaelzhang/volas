@@ -157,17 +157,18 @@ pub fn deviation_center(xs: impl Iterator<Item = f64> + Clone) -> f64 {
 }
 
 /// The linear-interpolated `q`-quantile of an ascending, NaN-free, non-empty
-/// `sorted` sample (pandas / NumPy `linear`): `lo + frac·(hi − lo)`, except that
-/// when the span of two finite values overflows (`[-1e308, 1e308]`) the weighted
-/// form `(1 − frac)·lo + frac·hi` is used — the result is representable, so it
-/// must not come out infinite.
+/// `sorted` sample. Use the weighted endpoints when the span overflows or is
+/// infinite. An exact rank at infinity, or interpolation between equal infinities,
+/// returns that infinity. Interpolating between opposite infinities yields NaN.
 pub fn sorted_quantile(sorted: &[f64], q: f64) -> f64 {
     let pos = q * (sorted.len() - 1) as f64;
     let (lo, hi) = (sorted[pos.floor() as usize], sorted[pos.ceil() as usize]);
     let frac = pos - pos.floor();
     let span = hi - lo;
-    if span.is_finite() || !(lo.is_finite() && hi.is_finite()) {
+    if span.is_finite() {
         lo + span * frac
+    } else if lo == hi {
+        lo
     } else {
         (1.0 - frac) * lo + frac * hi
     }
@@ -438,7 +439,7 @@ pub fn corr(x: &[f64], y: &[f64]) -> f64 {
     // sqrt(sxx*syy) (not sqrt(sxx)*sqrt(syy)) so a column with itself is exactly
     // 1.0; clamp to [-1, 1] against rounding (matching NumPy / pandas).
     let product = sxx * syy;
-    if product.is_normal() && sxy.is_finite() {
+    if product.is_normal() && sxx.min(syy) >= LOWEST_MOMENT {
         return (sxy / product.sqrt()).clamp(-1.0, 1.0);
     }
     corr_scaled(&p)
