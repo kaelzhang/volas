@@ -10,6 +10,7 @@ place an upload happens: `make publish` / `make upload` refuse, and
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -27,6 +28,21 @@ def steps(job):
 
 def runs(job):
     return "\n".join(step.get("run", "") for step in steps(job))
+
+
+def test_every_workflow_action_is_pinned_to_a_commit():
+    unpinned = []
+    for path in sorted((ROOT / ".github/workflows").rglob("*")):
+        if path.suffix not in {".yml", ".yaml"}:
+            continue
+        workflow = yaml.safe_load(path.read_text())
+        for job_name, job in workflow["jobs"].items():
+            for mapping in (job, *job.get("steps", [])):
+                if "uses" in mapping:
+                    action = mapping["uses"]
+                    if not re.fullmatch(r"[^@\s]+@[0-9a-fA-F]{40}", action):
+                        unpinned.append(f"{path.relative_to(ROOT)} / {job_name}: {action}")
+    assert not unpinned, "Workflow uses must pin full commit SHAs:\n" + "\n".join(unpinned)
 
 
 def test_the_workflow_runs_only_on_a_pushed_tag():

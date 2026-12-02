@@ -20,8 +20,8 @@ jobs:
     name: verify-tag-matches-version
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
       - name: Verify the pushed tag matches the Cargo.toml version
@@ -80,10 +80,10 @@ jobs:
             target: aarch64-apple-darwin
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -95,7 +95,7 @@ jobs:
         run: python scripts/check_toolchain.py --versions >> "$GITHUB_OUTPUT"
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ steps.toolchain.outputs.rust }}
           targets: ${{ matrix.platform.target }}
@@ -116,7 +116,7 @@ jobs:
 
       - name: Build wheel (Linux)
         if: ${{ matrix.platform.os == 'ubuntu-latest' }}
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           maturin-version: v${{ steps.toolchain.outputs.maturin }}
           rust-toolchain: ${{ steps.toolchain.outputs.rust }}
@@ -126,7 +126,7 @@ jobs:
 
       - name: Build wheel (macOS/Windows)
         if: ${{ matrix.platform.os != 'ubuntu-latest' }}
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           maturin-version: v${{ steps.toolchain.outputs.maturin }}
           rust-toolchain: ${{ steps.toolchain.outputs.rust }}
@@ -161,7 +161,7 @@ jobs:
           "$PY" -c "import importlib.util, pathlib; stub = pathlib.Path(importlib.util.find_spec('volas_rs').origin).with_name('__init__.pyi'); assert stub.is_file(), 'stub missing from the wheel'; print('stub present')"
 
       - name: Upload wheel artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: wheels-${{ matrix.platform.label }}-py${{ matrix.python-version }}
           path: dist/*.whl
@@ -173,10 +173,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.13"
 
@@ -193,7 +193,7 @@ jobs:
         run: python scripts/release_artifacts.py check --workspace "$GITHUB_WORKSPACE" dist/*.tar.gz
 
       - name: Upload sdist artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: sdist
           path: dist/*.tar.gz
@@ -214,21 +214,21 @@ jobs:
       id-token: write # mint the OIDC token for crates.io Trusted Publishing
       contents: read # checkout
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       # `make cargo-publish` runs cargo through scripts/build_env.py.
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
       - name: Read build tool versions
         id: toolchain
         run: python scripts/check_toolchain.py --versions >> "$GITHUB_OUTPUT"
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ steps.toolchain.outputs.rust }}
       - name: Cache cargo build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Trusted Publishing: exchange the GitHub OIDC token for a short-lived crates.io
       # token (auto-revoked when the job ends), so no long-lived CARGO_REGISTRY_TOKEN
       # secret is stored. Each crate must list this repo + the `release.yml` workflow as a
@@ -236,7 +236,7 @@ jobs:
       # Environment field blank), after its one-time manual first publish.
       - name: Authenticate to crates.io (Trusted Publishing / OIDC)
         id: auth
-        uses: rust-lang/crates-io-auth-action@v1
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
       - name: Publish crates to crates.io (dependency order)
         run: make cargo-publish
         env:
@@ -255,14 +255,14 @@ jobs:
 
     steps:
       - name: Download wheel artifacts
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           pattern: wheels-*
           path: dist
           merge-multiple: true
 
       - name: Download sdist artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: sdist
           path: dist
@@ -282,4 +282,4 @@ jobs:
           python -m twine check dist/*
 
       - name: Publish to PyPI (Trusted Publishing / OIDC)
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
