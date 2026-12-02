@@ -419,15 +419,28 @@ pub fn cci(high: &[f64], low: &[f64], close: &[f64], period: usize, origin: usiz
     cci_pass(high, low, close, period, origin, &mut ())
 }
 
-volas_core::fma_dispatch! {
 /// CCI batch pass with terminal-state publication.
 pub fn cci_pass(high: &[f64], low: &[f64], close: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+    cci_pass_with(high, low, close, period, origin, false, states)
+}
+
+volas_core::fma_dispatch! {
+/// CCI batch pass. `bounded` requires all three inputs to be finite and within
+/// the input magnitude limit.
+pub fn cci_pass_with(high: &[f64], low: &[f64], close: &[f64], period: usize, origin: usize, bounded: bool, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
     let n = close.len();
     if period == 0 || period > n {
         return vec![f64::NAN; n];
     }
     let prices = |i: usize| [high[i], low[i], close[i]];
-    let (tp, top) = crate::range::compose_top(n, 0, |i| typical_of(prices(i)), |i| typical_wide(prices(i)));
+    let plain = |i| typical_of(prices(i));
+    let (tp, top) = if bounded {
+        // A typical price of three admitted inputs is itself within the input
+        // bound, which is smaller than MAX / (4·period) even for usize::MAX.
+        (crate::range::compose_rows(n, 0, plain), volas_core::missing::INPUT_MAGNITUDE_LIMIT)
+    } else {
+        crate::range::compose_top(n, 0, plain, |i| typical_wide(prices(i)))
+    };
     // Typical prices below `MAX / (4·period)` cannot carry a window's summed deviations
     // (each at most twice the largest) past the range: their windows read plainly.
     if top < f64::MAX / (4.0 * period as f64) {

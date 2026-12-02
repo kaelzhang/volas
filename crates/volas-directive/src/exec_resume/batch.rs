@@ -86,7 +86,7 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
             let h = ops.f64(0, "high").ok()?;
             let l = ops.f64(1, "low").ok()?;
             let c = ops.f64(2, "close").ok()?;
-            KernelPass::run_marked(marks, |s| ind::cci_pass(&h, &l, &c, p(0), origin, s))
+            KernelPass::run_marked(marks, |s| ind::cci_pass_with(&h, &l, &c, p(0), origin, ops.all_bounded(), s))
         }
         ("boll" | "accbands", None) => {
             let x = close()?;

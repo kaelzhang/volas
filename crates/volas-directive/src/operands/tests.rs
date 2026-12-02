@@ -182,6 +182,7 @@ fn price_and_aroon_calls_learn_owned_input_facts() {
         ("medprice", &["high", "low"][..]),
         ("typprice", &["high", "low", "close"][..]),
         ("wclprice", &["high", "low", "close"][..]),
+        ("cci:14", &["high", "low", "close"][..]),
         ("aroon.up:14", &["high", "low"][..]),
         ("aroon.down:14", &["high", "low"][..]),
     ] {

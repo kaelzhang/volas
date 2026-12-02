@@ -61,7 +61,7 @@ pub(super) fn dispatch(
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
-            f64col(ind::cci(&high, &low, &close, arg_usize(args, 0), ops.origin()))
+            f64col(ind::cci_pass_with(&high, &low, &close, arg_usize(args, 0), ops.origin(), ops.all_bounded(), &mut ()))
         }
         ("imi", _) => {
             let open = ops.f64(0, "open")?;
