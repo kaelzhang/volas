@@ -13,17 +13,42 @@ pub fn boll(close: &[f64], period: usize, origin: usize) -> Vec<f64> {
 
 /// Bollinger upper band (`ma + times * std`, population std).
 pub fn boll_upper(close: &[f64], period: usize, times: f64, origin: usize) -> Vec<f64> {
-    kernels::rolling_dispersion_pass(close, period, 0, origin, &mut (), |m, s| m + times * s)
+    boll_band_pass(close, period, times, BollLine::Upper, origin, &mut ())
 }
 
 /// Bollinger lower band (`ma - times * std`, population std).
 pub fn boll_lower(close: &[f64], period: usize, times: f64, origin: usize) -> Vec<f64> {
-    kernels::rolling_dispersion_pass(close, period, 0, origin, &mut (), |m, s| m - times * s)
+    boll_band_pass(close, period, times, BollLine::Lower, origin, &mut ())
+}
+
+#[inline(always)]
+fn boll_edge(mean: f64, std: f64, multiplier: f64) -> f64 {
+    let width = multiplier * std;
+    if width.is_infinite() { boll_edge_wide(mean, std, multiplier, width) } else { mean + width }
+}
+
+#[cold]
+#[inline(never)]
+fn boll_edge_wide(mean: f64, std: f64, multiplier: f64, width: f64) -> f64 {
+    if mean.is_finite() && std.is_finite() && multiplier.is_finite() {
+        multiplier.mul_add(std, mean)
+    } else {
+        mean + width
+    }
 }
 
 /// Bollinger Band Width (`4 * std / ma`).
 pub fn bbw(close: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    kernels::rolling_dispersion_pass(close, period, 0, origin, &mut (), bbw_value)
+    boll_band_pass(close, period, 0.0, BollLine::Width, origin, &mut ())
+}
+
+/// Bollinger band projection with optional continuation-state publication.
+pub fn boll_band_pass(close: &[f64], period: usize, times: f64, line: BollLine, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+    match line {
+        BollLine::Upper => kernels::rolling_dispersion_pass(close, period, 0, origin, states, |m, s| boll_edge(m, s, times)),
+        BollLine::Lower => kernels::rolling_dispersion_pass(close, period, 0, origin, states, |m, s| boll_edge(m, s, -times)),
+        BollLine::Width => kernels::rolling_dispersion_pass(close, period, 0, origin, states, bbw_value),
+    }
 }
 
 /// Bollinger Band Width from a window's mean and standard deviation.
@@ -178,8 +203,8 @@ pub fn boll_band_step(
     let (ma, std) = kernels::mean_std_row(&mut slide, period, 0, row, |j| close[j]);
     slide.write_state(next);
     Some(match line {
-        BollLine::Upper => ma + times * std,
-        BollLine::Lower => ma - times * std,
+        BollLine::Upper => boll_edge(ma, std, times),
+        BollLine::Lower => boll_edge(ma, std, -times),
         BollLine::Width => bbw_value(ma, std),
     })
 }

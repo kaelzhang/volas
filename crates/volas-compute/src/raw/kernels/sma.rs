@@ -66,6 +66,7 @@ fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S]
             }};
         }
         if S::CAPTURE {
+            if start > 0 { record_missing_prefix::<1>(states, n, start, period, origin); }
             let mut from = start;
             while from < n {
                 let end = states.next_end(from + 1, n);
@@ -104,7 +105,7 @@ fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S]
                 }
             }
         }
-        if clean && (!S::CAPTURE || (start < n.saturating_sub(1) && sum.value().is_finite())) {
+        if clean && (!S::CAPTURE || sum.value().is_finite()) {
             // A poisoned sum can carry an input NaN's payload, including the
             // debug buffer's unwritten-slot marker. Discard that pass first.
             let out = out.finish();
@@ -125,6 +126,22 @@ fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S]
 fn append_clean_state(out: &mut Vec<f64>, sum: Csum, period: usize, origin: usize, end: usize, start: usize) {
     let bad = period.min(end).saturating_sub(end - start);
     Slide::append_components(out, [sum], bad, origin + end);
+}
+
+/// Publish a skipped all-missing prefix only at the requested ends.
+#[cold]
+#[inline(never)]
+fn record_missing_prefix<const K: usize>(states: &mut impl crate::pass::StateSink, len: usize, first: usize, period: usize, origin: usize) {
+    let mut end = states.next_end(1, len);
+    while end <= first {
+        states.record(end - 1, len, |out| {
+            for _ in 0..K {
+                Slide::append_components(out, [Csum::default()], period.min(end), origin + end);
+            }
+        });
+        if end == len { break; }
+        end = states.next_end(end + 1, len);
+    }
 }
 
 /// Publish an SMA over a proven positive-zero suffix after its leading missing rows.
@@ -149,6 +166,7 @@ pub(crate) fn sma_internal_pair[S: crate::pass::StateSink, T: Copy, P: Fn([f64; 
     let mut out = Vec::with_capacity(len);
     out.resize(ready, project([f64::NAN; 2]));
     let mut sum = CsumPair::default();
+    if S::CAPTURE && first > 0 { record_missing_prefix::<2>(states, len, first, period, origin); }
     let mut from = first;
     while from < len {
         let end = states.next_end(from + 1, len);
@@ -203,9 +221,7 @@ fn sma_nonfinite<S: crate::pass::StateSink>(data: &[f64], period: usize, origin:
     sma_careful::<true, S>(data, period, origin, states)
 }
 
-/// [`sma_pass`] by its careful slide from the first row: every requested state is
-/// published, a leading-NaN prefix's included (the fast path starts past that prefix
-/// and publishes none inside it). The states are the step's ([`sma_step`]).
+/// [`sma_pass`] by its careful slide from the first row. The states are the step's ([`sma_step`]).
 pub(crate) fn sma_slid_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
     sma_careful::<false, S>(data, period, origin, states)
 }

@@ -384,7 +384,8 @@ fn var_doubted(data: &[f64], i: usize, period: usize, k: f64, c: f64, stddev: Op
     let variance = var_of_window(&rows, k / scale, p);
     match stddev {
         None => variance * scale * scale,
-        Some(_) => var_read(variance, stddev) * scale,
+        Some(nbdev) if variance > 0.0 => crate::range::Wide::of(variance.sqrt()).mul(crate::range::Wide::of(scale)).mul(crate::range::Wide::of(nbdev)).value(),
+        Some(_) => var_read(variance, stddev),
     }
 }
 

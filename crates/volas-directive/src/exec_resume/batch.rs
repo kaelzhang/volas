@@ -1,6 +1,6 @@
 //! Binding a batch kernel that publishes its own terminal continuation states.
 use crate::{complete::BoundCommand, exec::{arg_f64, arg_usize}, operands::{Operands, Read}};
-use volas_compute::{pass::KernelPass, raw::{indicators as ind, kernels}};
+use volas_compute::{pass::{KernelPass, StateSink}, raw::{indicators as ind, kernels}};
 use volas_core::missing::InputFact;
 
 /// Run recursive batch kernels once, over exactly the recorded complete inputs.
@@ -101,12 +101,26 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
         }
         ("boll", Some(_)) | ("bbw", _) => {
             let x = close()?;
+            let (line, times) = match cmd.sub {
+                Some("upper") => (ind::BollLine::Upper, arg_f64(cmd.args, 1)),
+                Some(_) => (ind::BollLine::Lower, arg_f64(cmd.args, 1)),
+                None => (ind::BollLine::Width, 0.0),
+            };
+            KernelPass::run_marked(marks, |s| ind::boll_band_pass(&x, p(0), times, line, origin, s))
+        }
+        ("bop", _) => {
+            let o = ops.f64(0, "open").ok()?;
+            let h = ops.f64(1, "high").ok()?;
+            let l = ops.f64(2, "low").ok()?;
+            let c = ops.f64(3, "close").ok()?;
             KernelPass::run_marked(marks, |s| {
-                kernels::rolling_dispersion_pass(&x, p(0), 0, origin, s, |m, d| match cmd.sub {
-                    Some("upper") => m + arg_f64(cmd.args, 1) * d,
-                    Some(_) => m - arg_f64(cmd.args, 1) * d,
-                    None => ind::bbw_value(m, d),
-                })
+                let mut from = 0;
+                while from < c.len() {
+                    let end = s.next_end(from + 1, c.len());
+                    s.record(end - 1, c.len(), |_| {});
+                    from = end;
+                }
+                ind::bop(&o, &h, &l, &c)
             })
         }
         ("vwma", _) => {

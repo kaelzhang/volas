@@ -33,27 +33,13 @@ pub(crate) fn map_terms<const K: usize>(
     reads: impl Fn(usize) -> [f64; K],
     value: impl Fn(usize, [f64; K]) -> f64,
 ) -> Vec<f64> {
-    map_terms_impl::<false, false, K>(len, warmup, complete, reads, |i, inputs| {
+    map_terms_impl::<false, K>(len, warmup, complete, reads, |i, inputs| {
         // Any NaN or infinity makes this witness non-finite. Finite inputs
         // may overflow it too: the cold check distinguishes that and preserves
         // the IEEE value. Its additions vectorise with the maths.
         let witness = inputs.into_iter().reduce(|a, b| a + b).unwrap_or(0.0);
         (value(i, inputs), witness)
     })
-}
-
-/// As `map_terms`, with a witness shared with the indicator's own arithmetic.
-/// It must be non-finite whenever any original input is missing; a false positive
-/// merely enters the exact cold check and never changes a finite-input result.
-#[inline(always)]
-pub(crate) fn map_terms_with<const K: usize>(
-    len: usize,
-    warmup: usize,
-    complete: bool,
-    reads: impl Fn(usize) -> [f64; K],
-    value_and_witness: impl Fn(usize, [f64; K]) -> (f64, f64),
-) -> Vec<f64> {
-    map_terms_impl::<true, false, K>(len, warmup, complete, reads, value_and_witness)
 }
 
 /// Shared-arithmetic witnesses reduced in packed upper words. This retains the
@@ -66,7 +52,7 @@ pub(crate) fn map_terms_packed<const K: usize>(
     reads: impl Fn(usize) -> [f64; K],
     value_and_witness: impl Fn(usize, [f64; K]) -> (f64, f64),
 ) -> Vec<f64> {
-    map_terms_impl::<false, true, K>(len, warmup, complete, reads, value_and_witness)
+    map_terms_impl::<true, K>(len, warmup, complete, reads, value_and_witness)
 }
 
 /// Recover non-finite outputs after the pointwise pass. The output scan uses the
@@ -87,11 +73,8 @@ pub(crate) fn map_terms_recover<const K: usize>(
     out
 }
 
-// A maximum of absolute IEEE bit patterns retains NaN as well as infinity.
-// The shared-arithmetic witness uses this vector reduction to avoid narrowing
-// per-lane predicates to bools; ordinary input sums retain their existing loop.
 #[inline(always)]
-fn map_terms_impl<const MAXIMUM: bool, const PACKED: bool, const K: usize>(
+fn map_terms_impl<const PACKED: bool, const K: usize>(
     len: usize,
     warmup: usize,
     complete: bool,
@@ -106,7 +89,6 @@ fn map_terms_impl<const MAXIMUM: bool, const PACKED: bool, const K: usize>(
     let mut out = Vec::with_capacity(len);
     out.extend(std::iter::repeat_n(f64::NAN, start));
     let mut missing = false;
-    let mut maximum = 0_u64;
     let mut packed = Finiteness::default();
     if complete {
         out.extend((start..len).map(|i| value_and_witness(i, reads(i)).0));
@@ -115,8 +97,6 @@ fn map_terms_impl<const MAXIMUM: bool, const PACKED: bool, const K: usize>(
             let (value, witness) = value_and_witness(i, reads(i));
             if PACKED {
                 packed.record(witness);
-            } else if MAXIMUM {
-                maximum = maximum.max(witness.abs().to_bits());
             } else {
                 missing |= !witness.is_finite();
             }
@@ -125,8 +105,6 @@ fn map_terms_impl<const MAXIMUM: bool, const PACKED: bool, const K: usize>(
     }
     if if PACKED {
         !packed.all_finite()
-    } else if MAXIMUM {
-        maximum >= f64::INFINITY.to_bits()
     } else {
         missing
     } {

@@ -497,24 +497,44 @@ pub fn alma(close: &[f64], period: usize, offset: f64, sigma: f64) -> Vec<f64> {
     let m = offset * (period - 1) as f64;
     let s = period as f64 / sigma;
     let mut w = vec![0.0; period];
-    let mut norm = 0.0;
+    let mut norm = Csum::default();
     for (i, wi) in w.iter_mut().enumerate() {
         let d = i as f64 - m;
         *wi = (-(d * d) / (2.0 * s * s)).exp();
-        norm += *wi;
+        norm.add(*wi);
     }
+    let norm = norm.value();
     for wi in w.iter_mut() {
         *wi /= norm;
     }
-    for i in (period - 1)..n {
+    let start = period - 1;
+    for (value, prices) in out[start..].iter_mut().zip(close.windows(period)) {
         let mut acc = 0.0;
-        for (k, &wk) in w.iter().enumerate() {
-            acc += close[i + 1 - period + k] * wk;
+        for (&price, &weight) in prices.iter().zip(&w) {
+            acc += price * weight;
         }
-        out[i] = acc;
+        *value = acc;
     }
-    drop(w);
-    missing::blank_owned_windows(out, close, period)
+    if missing::any_missing(&out[start..]) {
+        crate::range::settle(&mut out, start, |i| alma_wide(&close[i - start..=i], &w));
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+fn alma_wide(prices: &[f64], weights: &[f64]) -> f64 {
+    use crate::range::{lower, raise};
+    if missing::any_missing(prices) { return f64::NAN; }
+    let (mut acc, mut low, mut high) = (0.0, f64::INFINITY, f64::NEG_INFINITY);
+    for (&price, &weight) in prices.iter().zip(weights) {
+        acc += lower(price) * weight;
+        low = low.min(price);
+        high = high.max(price);
+    }
+    // Rounding the normalised weights can move their convex combination past
+    // the range of the window by an ulp, including past f64::MAX.
+    raise(acc).clamp(low, high)
 }
 
 /// Hull Moving Average (TradingView `ta.hma`): `WMA(2·WMA(close, n/2) −
@@ -591,12 +611,18 @@ fn hma_blend_wide(half: f64, full: f64) -> f64 {
     crate::range::widened([half, full], 1, |[half, full]| hma_blend_of(half, full))
 }
 
-/// BBI's mean `((a + b) + c + d) / 4` of its four averages (the one owner for the full
-/// computation and the step), fitted into range ([`crate::range::fitted_value`]): finite
-/// averages give a finite mean.
+/// BBI's mean of its four averages, shared by batch and step.
 #[inline(always)]
-fn bbi_of(m: [f64; 4]) -> f64 {
-    crate::range::fitted_value::<4, 4>(m, |[a, b, c, d]| ((a + b) + c + d) / 4.0)
+fn bbi_of<const BOUNDED: bool>(m: [f64; 4]) -> f64 {
+    let plain = |[a, b, c, d]: [f64; 4]| ((a + b) + c + d) / 4.0;
+    let value = plain(m);
+    if !BOUNDED && value.is_infinite() { bbi_wide(m, plain) } else { value }
+}
+
+#[cold]
+#[inline(never)]
+fn bbi_wide(means: [f64; 4], plain: impl Fn([f64; 4]) -> f64) -> f64 {
+    crate::range::fitted_value::<4, 4>(means, plain)
 }
 
 /// Bull and Bear Index (`mean of ma:a, ma:b, ma:c, ma:d`); row 0 at absolute position
@@ -614,8 +640,15 @@ pub fn bbi_pass<S: crate::pass::StateSink>(close: &[f64], a: usize, b: usize, c:
     let ma_c = kernels::sma_pass(data, c, origin, &mut sc);
     let ma_d = kernels::sma_pass(data, d, origin, &mut sd);
     states.compose(close.len(), &[&sa, &sb, &sc, &sd], |_, _| {});
-    let mut out = ma_a;
-    for (((a, b), c), d) in out.iter_mut().zip(ma_b).zip(ma_c).zip(ma_d) { *a = bbi_of([*a, b, c, d]); }
+    if volas_core::missing::input_fact(data).is_bounded() {
+        bbi_rows::<true>(ma_a, ma_b, ma_c, ma_d)
+    } else {
+        bbi_rows::<false>(ma_a, ma_b, ma_c, ma_d)
+    }
+}
+
+fn bbi_rows<const BOUNDED: bool>(mut out: Vec<f64>, b: Vec<f64>, c: Vec<f64>, d: Vec<f64>) -> Vec<f64> {
+    for (((a, b), c), d) in out.iter_mut().zip(b).zip(c).zip(d) { *a = bbi_of::<BOUNDED>([*a, b, c, d]); }
     out
 }
 
@@ -842,7 +875,7 @@ pub fn bbi_step(
     for (k, p) in [a, b, c, d].into_iter().enumerate() {
         m[k] = kernels::sma_step(p, row, term, &state[k * S..(k + 1) * S], &mut next[k * S..(k + 1) * S])?;
     }
-    Some(bbi_of(m))
+    Some(bbi_of::<false>(m))
 }
 }
 

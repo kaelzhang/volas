@@ -154,7 +154,8 @@ periods in parallel. MAMA shares a single recursion across all periods greater
 than one. See [bounded rolling windows](dataframe-api.md#bounded-rolling-window).
 
 Cached recursions generally record a checkpoint every 512 rows during computation,
-including the states of finite-window children in a recursive expression. Cached
+including the states of finite-window children in a recursive expression. An SMA
+child publishes its empty-window state at anchors in a leading missing run. Cached
 recursive `mavp` and expressions containing it omit these periodic checkpoints and
 materialize the full period bank when a history boundary needs it. A purely
 finite-window expression keeps only its terminal continuation states.

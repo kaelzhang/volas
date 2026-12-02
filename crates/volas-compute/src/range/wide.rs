@@ -63,6 +63,10 @@ impl Wide {
         self.significand == 0.0
     }
 
+    pub(crate) fn is_nan(self) -> bool {
+        self.significand.is_nan()
+    }
+
     pub(crate) fn less_than(self, other: Self) -> bool {
         let power = self.common_power(other);
         self.at(power) < other.at(power)
