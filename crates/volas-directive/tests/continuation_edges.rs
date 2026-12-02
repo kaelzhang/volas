@@ -122,3 +122,22 @@ fn finite_warmup_checkpoints_retain_expression_inputs_for_replay() {
         }
     }
 }
+
+#[test]
+fn cog_resume_declines_a_foreign_node_header() {
+    let df = frame();
+    let node = parse("cog:3").unwrap();
+    // Two carried rows instead of the command's three, with a correctly framed buffer.
+    let words = [7., 2., 1., 2., 3., 0., 0., 0., 0., 0., 0., 2., 1., 10., 20., 0., 0., 0.];
+    let mut next = [42.0; 18];
+    assert!(execute_resume_step(&df, &node, &words, (2, 0), &mut next).is_none());
+    assert_eq!(next, [42.0; 18]);
+}
+
+#[test]
+fn batch_resume_checks_command_header_even_for_a_shorter_valid_kernel_tail() {
+    let df = frame();
+    let node = parse("cog:3").unwrap();
+    let words = [7., 2., 1., 2., 3., 0., 0., 0., 0., 0., 0., 2., 0., 10., 20., 0., 0., 0.];
+    assert!(execute_resume(&df, &node, &words, 2, 3, 0).is_none());
+}

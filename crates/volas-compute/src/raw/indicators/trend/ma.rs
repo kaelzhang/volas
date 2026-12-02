@@ -93,6 +93,7 @@ pub fn ema_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
+    if period == 0 { return None; }
     let &[e] = state else { return None };
     let x = *data.get(row)?;
     let [slot] = next else { return None };
@@ -138,6 +139,7 @@ pub fn smma_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
+    if period == 0 { return None; }
     let &[w] = state else { return None };
     let x = *data.get(row)?;
     let [slot] = next else { return None };
@@ -158,7 +160,8 @@ pub fn wma(data: &[f64], period: usize, _origin: usize) -> Vec<f64> {
 /// WMA batch pass with terminal-state publication.
 pub fn wma_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, _origin: usize, states: &mut S) -> Vec<f64> {
     let n = data.len();
-    if period == 0 || period > n {
+    if period == 0 { return vec![f64::NAN; n]; }
+    if period > n {
         if S::CAPTURE {
             let mut prev = wma_initial();
             let mut next = prev.clone();
@@ -186,7 +189,7 @@ pub fn wma_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, _origin:
         }
         return vec![f64::NAN; n];
     }
-    let (values, finite) = wma_with::<Unguarded>(&data[start..], period, states, start, n);
+    let (values, finite) = wma_with::<Unguarded, S>(&data[start..], period, states, start, n);
     let values = if finite {
         values
     } else {
@@ -204,7 +207,7 @@ pub fn wma_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, _origin:
 fn wma_nonfinite<S: crate::pass::StateSink>(data: &[f64], period: usize, states: &mut S, start: usize) -> Vec<f64> {
     states.restart();
     wma_publish_prefix(states, start, data.len());
-    wma_with::<NonFiniteRows>(&data[start..], period, states, start, data.len()).0
+    wma_with::<NonFiniteRows, S>(&data[start..], period, states, start, data.len()).0
 }
 
 /// Skipped leading NaNs carry the initial WMA state, including requested anchors.
@@ -224,7 +227,7 @@ volas_core::fma_dispatch! {
 /// The sliding WMA under a row guard (`period <= data.len()`); also returns whether
 /// the running sums stayed finite. A window holding a non-finite row is weighted
 /// directly on its own rows.
-fn wma_with[G: RowGuard]::[G](data: &[f64], period: usize, states: &mut impl crate::pass::StateSink, start: usize, len: usize) -> (Vec<f64>, bool) {
+fn wma_with[G: RowGuard, S: crate::pass::StateSink]::[G, S](data: &[f64], period: usize, states: &mut S, start: usize, len: usize) -> (Vec<f64>, bool) {
     let n = data.len();
     let mut out = crate::buf::OutBuf::warmup(n, period - 1);
     let denom = wma_weight_sum(period);
@@ -244,8 +247,24 @@ fn wma_with[G: RowGuard]::[G](data: &[f64], period: usize, states: &mut impl cra
     // Seed the first full window directly.
     let mut sum = Csum::default(); // plain window sum
     let mut wsum = Csum::default(); // weighted sum: newest bar * period ... oldest * 1
+    let mut seeded = 0;
+    if S::CAPTURE {
+        // Publish partial windows during the seed, stopping only at requested
+        // ends. The full-window seed and the sliding loop keep their own schedule.
+        let mut end = states.next_end(start + 1, len);
+        while end < start + period {
+            for (j, &price) in data.iter().enumerate().take(end - start).skip(seeded) {
+                if guard.enter(!crate::missing::is_missing(price)) {
+                    wma_seed(&mut sum, &mut wsum, j, price);
+                }
+            }
+            seeded = end - start;
+            states.record(end - 1, len, |out| Slide::append_components(out, [sum, wsum], guard.bad(), seeded));
+            end = states.next_end(end + 1, len);
+        }
+    }
     #[allow(clippy::needless_range_loop)] // numeric kernel: index-loop kept for hot-path codegen stability
-    for j in 0..period {
+    for j in seeded..period {
         if guard.enter(!crate::missing::is_missing(data[j])) {
             wma_seed(&mut sum, &mut wsum, j, data[j]);
         }
@@ -562,7 +581,7 @@ pub fn hma_pass<S: crate::pass::StateSink>(close: &[f64], period: usize, origin:
     let wma_full = wma_pass(close, period, origin, &mut b);
     let raw = crate::range::compose(n, period - 1, false, |i| hma_blend_of(wma_half[i], wma_full[i]), |i| hma_blend(wma_half[i], wma_full[i]));
     let values = wma_pass(&raw, sq, origin, &mut c);
-    states.compose(n, &[&a, &b, &c], |end, out| out.extend_from_slice(&raw[end.saturating_sub(sq)..end]));
+    states.compose(n, &[&a, &b, &c], |end, out| crate::guard::append_ring(out, &raw, end, sq));
     values
 }
 
@@ -676,6 +695,7 @@ volas_core::fma_dispatch! {
 pub(crate) fn wma_row(period: usize, row: usize, term: &impl Fn(usize) -> f64, state: &[f64], next: &mut [f64]) -> Option<f64> {
     // Every caller (`MaStage::step`, the HMA / DKX / Coppock steps) checks both lengths.
     debug_assert!(state.len() == WMA_STATE && next.len() == WMA_STATE);
+    if period == 0 { return None; }
     let mut sum = Csum::from_state(&state[..2])?;
     let mut wsum = Csum::from_state(&state[2..4])?;
     let (mut bad, seen) = (crate::guard::decode_state_count(state[4])?, crate::guard::decode_state_count(state[5])?);
@@ -683,7 +703,7 @@ pub(crate) fn wma_row(period: usize, row: usize, term: &impl Fn(usize) -> f64, s
         return None;
     }
     let x = term(row);
-    if period == 0 || (seen == 0 && x.is_nan()) {
+    if seen == 0 && x.is_nan() {
         // the leading-NaN warm-up: skipped (not a row of the average yet)
         next.copy_from_slice(state);
         return Some(f64::NAN);

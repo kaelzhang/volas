@@ -171,6 +171,7 @@ pub fn macd_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
+    if fast == 0 || slow == 0 { return None; }
     let (fast, slow) = oscillator_periods(fast, slow);
     if state.len() != 2 || next.len() != 2 || row >= close.len() {
         return None;
@@ -199,6 +200,7 @@ pub fn macd_signal_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
+    if fast == 0 || slow == 0 || signal == 0 { return None; }
     let (fast, slow) = oscillator_periods(fast, slow);
     if state.len() != 3 || next.len() != 3 || row >= close.len() {
         return None;

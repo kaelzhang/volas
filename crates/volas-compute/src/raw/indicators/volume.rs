@@ -112,7 +112,8 @@ pub fn obv_resume(
     from: usize,
     state: &[f64; 3],
     out: &mut Vec<f64>,
-) -> Vec<f64> {
+) -> Option<Vec<f64>> {
+    if from > real.len() || volume.len() != real.len() { return None; }
     if state[1] == 0.0 {
         let start = out.len();
         let [mut total, _, mut prev] = *state;
@@ -124,7 +125,7 @@ pub fn obv_resume(
         // A non-finite sum stays non-finite in plain arithmetic. Only this span
         // needs to run again with the recoverable running total.
         if total.is_finite() {
-            return Total::of(total).state_with(&[prev]);
+            return Some(Total::of(total).state_with(&[prev]));
         }
         out.truncate(start);
     }
@@ -139,9 +140,9 @@ fn obv_resume_scaled(
     from: usize,
     state: &[f64; 3],
     out: &mut Vec<f64>,
-) -> Vec<f64> {
+) -> Option<Vec<f64>> {
     let n = real.len();
-    let mut obv = Total::from_state(state);
+    let mut obv = Total::from_state(state)?;
     let mut prev = state[2];
     out.reserve(n.saturating_sub(from));
     for i in from..n {
@@ -149,7 +150,7 @@ fn obv_resume_scaled(
         out.push(obv.value());
         prev = real[i];
     }
-    obv.state_with(&[prev])
+    Some(obv.state_with(&[prev]))
 }
 
 /// Resume AD (Chaikin A/D line) from a carried state over the new rows `[from, n)`,
@@ -166,15 +167,16 @@ pub fn ad_resume(
     from: usize,
     state: &[f64; 2],
     out: &mut Vec<f64>,
-) -> Vec<f64> {
+) -> Option<Vec<f64>> {
+    if from > close.len() || [high, low, volume].iter().any(|s| s.len() != close.len()) { return None; }
     let n = close.len();
-    let mut ad = Total::from_state(state);
+    let mut ad = Total::from_state(state)?;
     out.reserve(n.saturating_sub(from));
     for i in from..n {
         ad.add(money_flow_volume(high[i], low[i], close[i], volume[i]));
         out.push(ad.value());
     }
-    ad.state_with(&[])
+    Some(ad.state_with(&[]))
 }
 
 /// Resume ADOSC (Chaikin A/D Oscillator) from a carried state over the new rows
@@ -201,7 +203,7 @@ pub fn adosc_resume(
 ) -> Option<Vec<f64>> {
     if fast == 0 || slow == 0 { return None; }
     let state: &[f64; 4] = state.try_into().ok()?;
-    let mut a = Adosc(Scaled::from_state(state));
+    let mut a = Adosc(Scaled::from_state(state)?);
     let weights = adosc_weights(fast, slow);
     out.reserve(close.len().saturating_sub(from));
     out.extend((from..close.len()).map(|i| {
@@ -468,7 +470,7 @@ pub fn obv_resume_one(
         return None;
     }
     let prev = state[2];
-    let obv = obv_step(Total::from_state(state), prev, real[row], volume[row]);
+    let obv = obv_step(Total::from_state(state)?, prev, real[row], volume[row]);
     obv.write_state(&[real[row]], next);
     Some(obv.value())
 }
@@ -490,7 +492,7 @@ pub fn ad_resume_one(
     if state.len() != Total::WORDS || next.len() != state.len() || row >= close.len() {
         return None;
     }
-    let ad = Total::from_state(state).plus(money_flow_volume(high[row], low[row], close[row], volume[row]));
+    let ad = Total::from_state(state)?.plus(money_flow_volume(high[row], low[row], close[row], volume[row]));
     ad.write_state(&[], next);
     Some(ad.value())
 }
@@ -522,7 +524,7 @@ mod tests {
         for from in 1..=close.len() {
             let state = obv_final_state(&close[..from], &volume[..from]).unwrap();
             let mut out = vec![-1.0];
-            let next = obv_resume(&close, &volume, from, state.as_slice().try_into().unwrap(), &mut out);
+            let next = obv_resume(&close, &volume, from, state.as_slice().try_into().unwrap(), &mut out).unwrap();
             assert_eq!(out[0], -1.0);
             assert_bits(&out[1..], &full[from..], "OBV resumed values");
             assert_bits(&next, &wanted_state, "OBV resumed state");

@@ -233,3 +233,72 @@ fn a_step_declines_a_count_that_is_not_one() {
     assert!(ind::cci_step(&h, &l, &late, 5, row, &state, &mut next).is_none());
     let _ = v;
 }
+
+#[test]
+fn keltner_resumes_decline_invalid_extents() {
+    let data = [1.0, 2.0, 3.0];
+    let state = [1.0, 1.0];
+    for (h, l, c, from) in [(&data[..], &data[..], &data[..], 4), (&data[..], &data[..1], &data[..2], 2)] {
+        let mut out = vec![42.0];
+        assert!(ind::keltner_band_resume(c, h, l, 2, 2, 2.0, true, from, &state, &mut out).is_none());
+        assert!(ind::kcw_resume(c, h, l, 2, 2, 2.0, from, &state, &mut out).is_none());
+        assert_eq!(out, [42.0]);
+        let mut next = [42.0; 2];
+        assert!(ind::kcw_resume_one(c, h, l, 2, 2, 2.0, from, &state, &mut next).is_none());
+        assert_eq!(next, [42.0; 2]);
+    }
+}
+
+#[test]
+fn sar_empty_tail_uses_complete_row_history() {
+    let data = [1.0, f64::NAN, f64::NAN, f64::NAN, f64::NAN];
+    let mut out = vec![42.0];
+    for end in [4, 5] {
+        assert!(volas_compute::indicators::sar_resume(&data[..end], &data[..end], 0.02, 0.2, 4, &[1.; 6], &mut out).is_none());
+        assert_eq!(out, [42.0]);
+    }
+}
+
+#[test]
+fn adxr_declines_past_the_end() {
+    let data = [1., 2., 3., 4., 5., 6.];
+    let mut out = vec![42.0];
+    assert!(ind::adxr_resume(&data, &data, &data, 2, 7, &[1.; 6], &mut out).is_none());
+    assert_eq!(out, [42.0]);
+}
+
+#[test]
+fn index_resume_declines_an_overflowing_last_position() {
+    let data = [1., 2., 3.];
+    let mut out = vec![42.0];
+    assert!(ind::maxindex_resume(&data, 1, 1, usize::MAX - 1, &[0., 1.], &mut out).is_none());
+    assert!(ind::minindex_resume(&data, 1, 1, usize::MAX - 1, &[0., 1.], &mut out).is_none());
+    assert_eq!(out, [42.0]);
+}
+
+#[test]
+fn extrema_capture_declines_an_overflowing_last_position() {
+    let data = [1.0; 3];
+    let mut accepted = Vec::new();
+    for (name, capture) in [("maxindex", ind::maxindex_final_state as fn(&[f64], usize, usize) -> Option<Vec<f64>>),
+        ("minindex", ind::minindex_final_state)] {
+        let result = std::panic::catch_unwind(|| capture(&data, 1, usize::MAX - 1));
+        if !matches!(result, Ok(None)) {
+            accepted.push(name);
+        }
+    }
+    assert!(accepted.is_empty(), "overflowing capture panicked or returned state: {accepted:?}");
+}
+
+#[test]
+fn atr_and_smi_capture_decline_unequal_slices() {
+    let data = [1., 2., 3., 4.];
+    let short = [1.];
+    let cases = [
+        ("atr", std::panic::catch_unwind(|| ind::atr_final_state(&data, &short, &data, 2))),
+        ("keltner", std::panic::catch_unwind(|| ind::keltner_band_final_state(&data, &data, &short, 2, 2))),
+        ("smi", std::panic::catch_unwind(|| ind::stoch_momentum_final_state(&data, &short, &data, 2, 2, None))),
+    ];
+    let accepted: Vec<_> = cases.iter().filter(|(_, result)| !matches!(result, Ok(None))).map(|(name, _)| *name).collect();
+    assert!(accepted.is_empty(), "unequal capture panicked or returned state: {accepted:?}");
+}

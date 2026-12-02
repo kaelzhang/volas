@@ -147,7 +147,7 @@ impl StateSink for States {
             tail(end, out);
             true
         };
-        for &end in self.marks.iter().filter(|&&end| end + 1 < len) {
+        for &end in self.marks.iter().filter(|&&end| end > 0 && end < len.saturating_sub(1)) {
             self.points.capture_if(end, |words| write(end, words));
         }
         for end in len.saturating_sub(1).max(1)..=len {

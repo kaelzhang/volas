@@ -827,6 +827,7 @@ pub fn trix_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
+    if period == 0 { return None; }
     if state.len() != 3 || next.len() != 3 || row >= close.len() {
         return None;
     }

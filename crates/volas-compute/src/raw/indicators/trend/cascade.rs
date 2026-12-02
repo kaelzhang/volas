@@ -502,6 +502,7 @@ pub fn dema_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
+    if period == 0 { return None; }
     let (Ok(st), Ok(e)) = (<[f64; 2]>::try_from(state), <&mut [f64; 2]>::try_from(next)) else {
         return None;
     };
@@ -522,6 +523,7 @@ pub fn tema_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
+    if period == 0 { return None; }
     let (Ok(st), Ok(e)) = (<[f64; 3]>::try_from(state), <&mut [f64; 3]>::try_from(next)) else {
         return None;
     };
@@ -543,6 +545,7 @@ pub fn t3_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
+    if period == 0 { return None; }
     let (Ok(st), Ok(e)) = (<[f64; 6]>::try_from(state), <&mut [f64; 6]>::try_from(next)) else {
         return None;
     };
@@ -567,8 +570,7 @@ fn trima_windows(period: usize) -> (usize, usize) {
 /// its lagging inner slide, `a + b − 1 = period` rows back — the row an SMA over the
 /// whole period drops (see [`trima_row`]).
 pub(crate) fn trima_reach(period: usize) -> usize {
-    let (a, b) = trima_windows(period);
-    a + b - 1
+    period
 }
 
 /// The length of [`trima`]'s resumable state: three slides — the inner SMA's, the outer

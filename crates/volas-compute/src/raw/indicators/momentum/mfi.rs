@@ -303,13 +303,14 @@ pub fn mfi_step(
     if period == 0 || row >= close.len() || next.len() != Slide::<2>::STATE || state.len() != next.len() {
         return None;
     }
+    let slide = Slide::<2>::from_state(state)?;
     if row == 0 {
         next.copy_from_slice(state);
         return Some(f64::NAN);
     }
     let flow = |j: usize| mfi_flow(high, low, close, volume, j);
     let j = row - 1;
-    let mut slide = Slide::<2>::from_state(state)?.counting(Order::DropAdd, period, j, |k| all_finite(flow(k)).1)?;
+    let mut slide = slide.counting(Order::DropAdd, period, j, |k| all_finite(flow(k)).1)?;
     let out = match slide.row(Order::DropAdd, period, j, |k| all_finite(flow(k))) {
         Window::Partial => f64::NAN,
         Window::Sums(s) => mfi_settled([high, low, close, volume], period, j, mfi_value::<false>(s.map(|c| c.value()))),

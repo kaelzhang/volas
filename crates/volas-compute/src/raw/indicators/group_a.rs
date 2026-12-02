@@ -335,8 +335,9 @@ pub fn pvt_resume(
     from: usize,
     state: &[f64; 3],
     out: &mut Vec<f64>,
-) -> Vec<f64> {
-    let mut acc = Total::from_state(state);
+) -> Option<Vec<f64>> {
+    if from > close.len() || volume.len() != close.len() { return None; }
+    let mut acc = Total::from_state(state)?;
     let mut prev = state[2];
     out.reserve(close.len().saturating_sub(from));
     for i in from..close.len() {
@@ -344,7 +345,7 @@ pub fn pvt_resume(
         out.push(acc.value());
         prev = close[i];
     }
-    acc.state_with(&[prev])
+    Some(acc.state_with(&[prev]))
 }
 
 /// `[index, prev_close, prev_volume]` after a full [`volume_index`]. `None` for an empty
@@ -447,7 +448,7 @@ pub fn pvt_resume_one(
         return None;
     }
     let prev = state[2];
-    let mut acc = Total::from_state(state);
+    let mut acc = Total::from_state(state)?;
     pvt_add(&mut acc, close[row], prev, volume[row]);
     acc.write_state(&[close[row]], next);
     Some(acc.value())

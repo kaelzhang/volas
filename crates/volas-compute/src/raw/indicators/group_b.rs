@@ -333,7 +333,7 @@ pub fn dkx_ma_pass<S: crate::pass::StateSink>(open: &[f64], high: &[f64], low: &
     let (mut a, mut b) = (states.child(), states.child());
     let line = dkx_pass(open, high, low, close, origin, &mut a);
     let values = kernels::sma_pass(&line, m, origin, &mut b);
-    states.compose(close.len(), &[&a, &b], |end, out| out.extend_from_slice(&line[end.saturating_sub(m)..end]));
+    states.compose(close.len(), &[&a, &b], |end, out| crate::guard::append_ring(out, &line, end, m));
     values
 }
 
@@ -472,8 +472,9 @@ pub fn wad_resume(
     from: usize,
     state: &[f64; 3],
     out: &mut Vec<f64>,
-) -> Vec<f64> {
-    let mut acc = Total::from_state(state);
+) -> Option<Vec<f64>> {
+    if from > close.len() || high.len() != close.len() || low.len() != close.len() { return None; }
+    let mut acc = Total::from_state(state)?;
     let mut prev = state[2];
     out.reserve(close.len().saturating_sub(from));
     for i in from..close.len() {
@@ -481,7 +482,7 @@ pub fn wad_resume(
         out.push(acc.value());
         prev = close[i];
     }
-    acc.state_with(&[prev])
+    Some(acc.state_with(&[prev]))
 }
 
 /// Which MIKE support / resistance line to emit.
@@ -774,7 +775,7 @@ pub fn wad_resume_one(
     if row == 0 || state.len() != Total::WORDS + 1 || next.len() != state.len() || row >= close.len() {
         return None;
     }
-    let mut acc = Total::from_state(state);
+    let mut acc = Total::from_state(state)?;
     wad_add(&mut acc, high[row], low[row], close[row], state[2]);
     acc.write_state(&[close[row]], next);
     Some(acc.value())

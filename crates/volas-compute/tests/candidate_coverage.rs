@@ -136,7 +136,7 @@ fn period_one_tsi_resumes_by_the_sign_of_each_change() {
 
         let initial = ind::tsi_final_state(&close[..2], 1, 1).unwrap();
         let mut bulk = expected[..2].to_vec();
-        let state = ind::tsi_resume(&close, 1, 1, 2, initial.as_slice().try_into().unwrap(), &mut bulk);
+        let state = ind::tsi_resume(&close, 1, 1, 2, initial.as_slice().try_into().unwrap(), &mut bulk).unwrap();
         same(&bulk, &expected);
         same(&state, &expected_state);
 

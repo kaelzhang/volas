@@ -948,6 +948,7 @@ pub fn beta_step(
     if period == 0 || row >= x.len() || next.len() != Slide::<4>::STATE || state.len() != next.len() {
         return None;
     }
+    let slide = Slide::<4>::from_state(state)?;
     if row == 0 {
         next.copy_from_slice(state);
         return Some(f64::NAN);
@@ -956,12 +957,11 @@ pub fn beta_step(
         let (rx, ry) = beta_returns::<true>(x, y, t);
         !crate::missing::is_missing(rx) && !crate::missing::is_missing(ry)
     };
-    let mut slide = Slide::<4>::from_state(state)?.counting(Order::AddReadDrop, period, row - 1, finite)?;
+    let mut slide = slide.counting(Order::AddReadDrop, period, row - 1, finite)?;
     let out = beta_row(&mut slide, x, y, period, row - 1);
     slide.write_state(next);
     Some(out)
 }
-
 /// The fitted line `b + m·x` at age `x` (LINEARREG at `period − 1`, TSF at `period`), the
 /// one owner for the batch pass and the step: a fit of finite `m`, `b` whose point
 /// overflows on the way although it is a number is formed scaled into range.

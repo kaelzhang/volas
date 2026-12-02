@@ -14,7 +14,11 @@ fn initial(d: usize, signal: Option<usize>) -> Vec<f64> {
 /// Returns `None` until the supplied rows can hold the recursive seeds.
 pub fn stoch_momentum_final_state(high: &[f64], low: &[f64], close: &[f64], k: usize, d: usize, signal: Option<usize>) -> Option<Vec<f64>> {
     let n = close.len();
-    if !MaStage::ema(d).can_capture(n) || signal.is_some_and(|p| !MaStage::ema(p).can_capture(n)) { return None; }
+    if high.len() != n || low.len() != n || !MaStage::ema(d).can_capture(n)
+        || signal.is_some_and(|p| !MaStage::ema(p).can_capture(n))
+    {
+        return None;
+    }
     crate::guard::state_after(initial(d, signal), n, |row, prev, next| {
         step(high, low, close, k, d, signal, row, prev, next)
     })
@@ -61,7 +65,7 @@ fn step_prices(prices: [f64; 3], d: usize, signal: Option<usize>, row: usize, st
     let ema = MaStage::ema(d);
     let len = ema.state_len();
     let end = price_and_signal_words(len, signal);
-    if state.len().checked_sub(1) != Some(end) || next.len() != state.len() { return None; }
+    if state.len().checked_sub(1) != Some(end) || next.len() != state.len() || !matches!(state[end], -1.0 | 0.0 | 1.0) { return None; }
     let values = differences(prices);
     if state[end] < 0.0 {
         return continue_raised(prices, ema, d, signal, row, state, next);
@@ -191,15 +195,33 @@ fn ratio(numerator: f64, width: f64) -> f64 {
 /// Append only the new rows, carrying all EMA stages (including partially seeded ones).
 #[allow(clippy::too_many_arguments)]
 pub fn stoch_momentum_resume(high: &[f64], low: &[f64], close: &[f64], k: usize, d: usize, signal: Option<usize>, from: usize, state: &[f64], out: &mut Vec<f64>) -> Option<Vec<f64>> {
+    let stage = MaStage::ema(d);
+    let len = stage.state_len();
+    let end = price_and_signal_words(len, signal);
     if k == 0 || d == 0 || signal == Some(0) || from > close.len()
-        || state.len().checked_sub(1) != Some(price_and_signal_words(MaStage::ema(d).state_len(), signal))
+        || high.len() != close.len() || low.len() != close.len()
+        || state.len().checked_sub(1) != Some(end) || !matches!(state[end], -1.0 | 0.0 | 1.0)
     {
         return None;
     }
+    if from == close.len() {
+        for chunk in state[..4 * len].chunks_exact(len) {
+            stage.admit_ema_count(chunk[0])?;
+        }
+        if let Some(p) = signal {
+            MaStage::ema(p).admit_ema_count(state[4 * len])?;
+        }
+        return Some(state.to_vec());
+    }
     let mut prev = state.to_vec();
     let mut next = prev.clone();
+    let at = out.len();
     for row in from..close.len() {
-        out.push(step(high, low, close, k, d, signal, row, &prev, &mut next)?);
+        let Some(value) = step(high, low, close, k, d, signal, row, &prev, &mut next) else {
+            out.truncate(at);
+            return None;
+        };
+        out.push(value);
         std::mem::swap(&mut prev, &mut next);
     }
     Some(prev)
