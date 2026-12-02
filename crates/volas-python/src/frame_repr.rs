@@ -20,7 +20,7 @@ impl PyDataFrame {
     pub(crate) fn __repr__(&self) -> PyResult<String> {
         let view = self.read()?;
         let df = view.as_ref();
-        let truncate = if df.height() > 60 { Some((5, 5)) } else { None };
+        let truncate = crate::format::repr_row_truncation(df.height());
         let opts = DisplayOpts {
             header: true,
             index: true,

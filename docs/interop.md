@@ -24,8 +24,9 @@ how a missing value crosses into pandas — see
 breakdown. A single column exports the same way with
 {ref}`series.to_pandas <series-to-pandas>`.
 
-`from_pandas` keeps index labels and their name, including non-default
-`RangeIndex` labels and frames containing only an index. Import checks labels:
+`from_pandas` keeps index labels and their name, including in frames containing
+only an index. Import and export preserve an implicit pandas `RangeIndex`,
+including its signed step. Import checks labels:
 datetime labels must strictly increase without NaT, and integer/string labels
 must be unique; invalid inputs raise `ValueError`. Column labels become
 strings; labels that collide after stringification (such as `1` and `'1'`) raise

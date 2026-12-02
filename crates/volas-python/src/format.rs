@@ -8,7 +8,6 @@
 //! kept out of `lib.rs` so the binding layer stays a thin set of `#[pymethods]`
 //! that delegate here.
 
-use pyo3::exceptions::PyMemoryError;
 use pyo3::PyResult;
 use volas_core::ColumnView;
 use volas_core::{datetime, Column, DataFrame, Index, IndexKind, Series, Tz};
@@ -69,21 +68,29 @@ fn csv_escape<'a>(field: &'a str, sep: &str) -> std::borrow::Cow<'a, str> {
 /// `sep`, then a line break. A record of a single empty field is written `""`: an
 /// empty line is no record to a CSV reader (volas's and pandas's skip it), so the row
 /// would vanish on reading back. A record needs at least one field.
-pub(crate) fn push_csv_record<S: AsRef<str>>(out: &mut String, fields: &[S], sep: &str) {
+pub(crate) fn push_csv_record<S: AsRef<str>>(out: &mut String, fields: &[S], sep: &str) -> PyResult<()> {
     debug_assert!(!fields.is_empty(), "a CSV record has a field");
     if let [only] = fields {
         if only.as_ref().is_empty() {
+            reserve_text(out, 3, "CSV bytes")?;
             out.push_str("\"\"\n");
-            return;
+            return Ok(());
         }
     }
     for (k, field) in fields.iter().enumerate() {
+        let field = csv_escape(field.as_ref(), sep);
+        reserve_text(out, field.len() + sep.len() + 1, "CSV bytes")?;
         if k > 0 {
             out.push_str(sep);
         }
-        out.push_str(&csv_escape(field.as_ref(), sep));
+        out.push_str(&field);
     }
     out.push('\n');
+    Ok(())
+}
+
+pub(crate) fn reserve_text(out: &mut String, bytes: usize, role: &'static str) -> PyResult<()> {
+    volas_core::reserve_row_storage(bytes, role, |n| out.try_reserve(n)).map_err(crate::pyerr)
 }
 
 /// Format the `i`-th index label as a CSV field. An aware datetime label carries
@@ -91,7 +98,7 @@ pub(crate) fn push_csv_record<S: AsRef<str>>(out: &mut String, fields: &[S], sep
 /// two distinct labels) and the file parses back to the same instants.
 pub(crate) fn index_label_csv(index: &Index, i: usize) -> String {
     match index.kind() {
-        IndexKind::Range { start, .. } => (start + i as i64).to_string(),
+        IndexKind::Range { .. } | IndexKind::IntRange(_) => index.label_at(i).as_i64().unwrap().to_string(),
         IndexKind::Int64(v) => v[i].to_string(),
         IndexKind::Datetime(v, tz) => datetime::format_ns_offset(v[i], tz),
         IndexKind::Str(v) => v.get(i).to_owned(),
@@ -226,19 +233,28 @@ fn py_center(s: &str, w: usize) -> String {
 
 /// The displayed row positions and whether truncation occurred. Head and tail
 /// positions are disjoint; a head-only selection puts the ellipsis at the end.
-fn displayed_rows(n: usize, truncate: Option<(usize, usize)>) -> (Vec<usize>, bool) {
+fn row_sections(n: usize, truncate: Option<(usize, usize)>) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
     match truncate {
         Some((head, tail)) => {
             // Keep the selection valid even if an internal caller supplies an
             // oversized budget: head and tail never overlap.
             let head = head.min(n);
             let tail = tail.min(n - head);
-            let mut rows: Vec<usize> = (0..head).collect();
-            rows.extend((n - tail)..n);
-            (rows, true)
+            (0..head, n - tail..n)
         }
-        None => ((0..n).collect(), false),
+        None => (0..n, n..n),
     }
+}
+
+fn displayed_rows(n: usize, truncate: Option<(usize, usize)>) -> (Vec<usize>, bool) {
+    let (head, tail) = row_sections(n, truncate);
+    let mut positions: Vec<_> = head.collect();
+    positions.extend(tail);
+    (positions, truncate.is_some())
+}
+
+pub(crate) fn repr_row_truncation(n: usize) -> Option<(usize, usize)> {
+    row_truncation(n, Some(60), Some(10))
 }
 
 /// Whether a UTC-ns instant falls exactly on midnight in `tz` (so a datetime
@@ -258,7 +274,8 @@ fn fmt_date(ns: i64, tz: &Tz) -> String {
 /// every displayed instant is midnight, else the full timestamp).
 fn index_cells(index: &Index, rows: &[usize]) -> Vec<String> {
     match index.kind() {
-        IndexKind::Range { start, .. } => rows.iter().map(|&i| (start + i as i64).to_string()).collect(),
+        IndexKind::Range { .. } | IndexKind::IntRange(_) =>
+            rows.iter().map(|&i| index.label_at(i).as_i64().unwrap().to_string()).collect(),
         IndexKind::Int64(v) => rows.iter().map(|&i| v[i].to_string()).collect(),
         IndexKind::Str(v) => rows.iter().map(|&i| v.get(i).to_owned()).collect(),
         IndexKind::Datetime(v, tz) => {
@@ -396,24 +413,26 @@ fn data_cells(
 
 /// The empty-frame placeholder (pandas's `Empty DataFrame\nColumns: [...]\n
 /// Index: [...]`), used when the frame has no rows or no selected columns.
-fn empty_frame(df: &DataFrame, col_pos: &[usize]) -> PyResult<String> {
+fn empty_frame(df: &DataFrame, col_pos: &[usize], opts: &DisplayOpts) -> PyResult<String> {
     let names: Vec<&str> = col_pos.iter().map(|&j| df.names()[j].as_str()).collect();
-    let index = if df.height() == 0 {
-        "[]".to_string()
-    } else {
-        // A frame of no columns lists every label, and no memory backs its rows:
-        // reserve them fallibly.
-        let mut labels: Vec<String> = Vec::new();
-        labels.try_reserve_exact(df.height()).map_err(|e| {
-            PyMemoryError::new_err(format!("cannot hold the {} index labels of the frame's text: {e}", df.height()))
-        })?;
-        labels.extend((0..df.height()).map(|i| index_label_csv(df.index(), i)));
-        format!("[{}]", labels.join(", "))
+    let mut out = format!("Empty DataFrame\nColumns: [{}]\nIndex: [", names.join(", "));
+    let (head, tail) = row_sections(df.height(), opts.truncate);
+    // Even single-character labels take space with separators. Refuse the
+    // untruncated output before iterating an index that may have no buffer.
+    reserve_text(&mut out, (head.len() + tail.len()) * 2, "index text bytes")?;
+    let separator = out.len();
+    let mut push = |label: &str| -> PyResult<()> {
+        reserve_text(&mut out, label.len() + 3, "index text bytes")?;
+        if out.len() != separator { out.push_str(", "); }
+        out.push_str(label);
+        Ok(())
     };
-    Ok(format!(
-        "Empty DataFrame\nColumns: [{}]\nIndex: {index}",
-        names.join(", ")
-    ))
+    for i in head { push(&index_label_csv(df.index(), i))?; }
+    if opts.truncate.is_some() { push("...")?; }
+    for i in tail { push(&index_label_csv(df.index(), i))?; }
+    out.push(']');
+    frame_dimensions(&mut out, opts.dimensions, opts.truncate.is_some(), df.height(), df.width());
+    Ok(out)
 }
 
 /// Render a frame as a pandas-style aligned text table. `col_pos` selects which
@@ -421,7 +440,7 @@ fn empty_frame(df: &DataFrame, col_pos: &[usize]) -> PyResult<String> {
 pub(crate) fn render_frame(df: &DataFrame, col_pos: &[usize], opts: &DisplayOpts) -> PyResult<String> {
     let n = df.height();
     if n == 0 || col_pos.is_empty() {
-        return empty_frame(df, col_pos);
+        return empty_frame(df, col_pos, opts);
     }
     let (rows, truncated) = displayed_rows(n, opts.truncate);
 
@@ -519,15 +538,19 @@ pub(crate) fn render_frame(df: &DataFrame, col_pos: &[usize], opts: &DisplayOpts
     }
 
     let mut out = lines.join("\n");
-    let show_footer = match opts.dimensions {
+    frame_dimensions(&mut out, opts.dimensions, truncated, n, df.width());
+    Ok(out)
+}
+
+fn frame_dimensions(out: &mut String, dimensions: Dimensions, truncated: bool, rows: usize, cols: usize) {
+    let show_footer = match dimensions {
         Dimensions::Always => true,
         Dimensions::OnTruncate => truncated,
         Dimensions::Never => false,
     };
     if show_footer {
-        out.push_str(&format!("\n\n[{} rows x {} columns]", n, df.width()));
+        out.push_str(&format!("\n\n[{rows} rows x {cols} columns]"));
     }
-    Ok(out)
 }
 
 // --- vertical (Series / Row) rendering -------------------------------------
@@ -658,7 +681,7 @@ pub(crate) fn render_frame_html(df: &DataFrame) -> String {
     let n = df.height();
     let cols: Vec<usize> = (0..df.width()).collect();
     // Truncation in HTML mirrors the text repr (max_rows = 60, min_rows = 10).
-    let truncate = if n > 60 { Some((5, 5)) } else { None };
+    let truncate = repr_row_truncation(n);
     let (rows, truncated) = displayed_rows(n, truncate);
 
     let mut idx = index_cells(df.index(), &rows);

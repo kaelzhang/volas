@@ -5,6 +5,30 @@
 use super::*;
 
 impl Column {
+    /// Broadcast the first cell, retaining its exact dtype and missingness.
+    pub fn repeat_first(&self, count: usize) -> Result<Column> {
+        crate::admit_rows(count)?;
+        if self.is_empty() {
+            return Err(VolasError::Index("cannot repeat a cell from an empty column".into()));
+        }
+        let validity = || if self.is_valid(0) { Ok(Validity::dense()) } else { Validity::all_missing(count) };
+        macro_rules! values {
+            ($buf:ident) => { crate::repeat_rows($buf[0], count, "broadcast values")? };
+        }
+        Ok(match &self.data {
+            ColumnData::F64(v) => Column::f64(values!(v)),
+            ColumnData::F32(v) => Column::f32(values!(v)),
+            ColumnData::Datetime(v) => Column::datetime(values!(v)),
+            ColumnData::I64(v, _) => Column::i64_masked(values!(v), validity()?),
+            ColumnData::I32(v, _) => Column::i32_masked(values!(v), validity()?),
+            ColumnData::Bool(v, _) => Column::bool_masked(values!(v), validity()?),
+            ColumnData::Str(v, _) => {
+                let values = StrBuffer::repeat(v.get(0), count)?;
+                Column { data: ColumnData::Str(values, validity()?) }
+            }
+        })
+    }
+
     /// Build an `F64` column.
     pub fn f64(v: Vec<f64>) -> Column {
         Column { data: ColumnData::F64(Buffer::from_vec(v)) }

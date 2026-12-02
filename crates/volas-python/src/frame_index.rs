@@ -8,6 +8,7 @@ use pyo3::prelude::*;
 use pyo3::types::slice::PySliceIndices;
 use pyo3::types::{PyList, PySlice, PyString, PyTuple};
 use volas_core::{Column, DType, DataFrame, Index, IndexKind, Label, Series, SliceBound};
+use volas_core::index::RowStride;
 
 #[allow(unused_imports)]
 use crate::*;
@@ -240,7 +241,7 @@ pub(crate) fn iloc_positions(sel: &Bound<'_, PyAny>, labels: &Labels<'_>) -> PyR
 
     if let Ok(slice) = sel.cast::<PySlice>() {
         let info = slice_indices(slice, height)?;
-        return Ok(strided(info.start, info.stop, info.step));
+        return positional_slice(&info).positions();
     }
     if let Some(pos) = as_bool_mask(sel, height, || Ok(labels.index()))? {
         return Ok(pos);
@@ -307,7 +308,7 @@ pub(crate) fn loc_positions(
         return Ok(pos);
     }
     if let Ok(slice) = sel.cast::<PySlice>() {
-        return Ok(label_rows(&labels.index(), slice)?.positions());
+        return label_rows(&labels.index(), slice)?.positions();
     }
     if let Ok(list) = sel.cast::<PyList>() {
         return list.iter().map(|item| labels.locate(&item)).collect();
@@ -359,7 +360,7 @@ pub(crate) fn iloc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<
 
     if let Ok(slice) = sel.cast::<PySlice>() {
         let info = slice_indices(slice, width)?;
-        return Ok(AxisSel::Many(strided(info.start, info.stop, info.step)));
+        return Ok(AxisSel::Many(positional_slice(&info).positions()?));
     }
     if let Some(positions) = as_bool_mask(sel, width, || Index::new(None, volas_core::IndexKind::Str(df.names().to_vec().into())).map(std::borrow::Cow::Owned).map_err(pyerr))? {
         return Ok(AxisSel::Many(positions));
@@ -464,7 +465,7 @@ pub(crate) fn loc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<A
         } else {
             pos_of(&stop.extract::<String>()?)? + 1
         };
-        return Ok(AxisSel::Many(stepped(lo, end, step)));
+        return Ok(AxisSel::Many(stepped(lo, end, step).positions().map_err(pyerr)?));
     }
     Err(PyTypeError::new_err(
         "loc column selector must be a name, name list, or name slice",
@@ -498,7 +499,7 @@ pub(crate) fn select_2d(
     match (rows, cols) {
         (RowAxis::One(i), AxisSel::One(j)) => np_scalar_to_py(py, &df.columns()[j], i),
         (RowAxis::Rows(r), AxisSel::One(j)) => {
-            let sub = project_cols(df, &[j])?.take(&r.positions()).map_err(pyerr)?;
+            let sub = project_cols(df, &[j])?.take(&r.positions()?).map_err(pyerr)?;
             let series = PySeries { inner: sub.series_at(0) };
             Ok(Py::new(py, series)?.into_any())
         }
@@ -633,7 +634,7 @@ pub(crate) fn positional_slice(info: &PySliceIndices) -> RowSel {
     if info.step == 1 {
         RowSel::Range(info.start.max(0) as usize, info.stop.max(0) as usize)
     } else {
-        RowSel::Positions(strided(info.start, info.stop, info.step))
+        RowSel::Stride(RowStride::new(info.start.max(0) as usize, info.slicelength, info.step))
     }
 }
 
@@ -667,12 +668,9 @@ pub(crate) fn slice_step(slice: &Bound<'_, PySlice>) -> PyResult<isize> {
 /// Every `step`-th position of `[a, b)`: from `a` upwards for a positive step, from
 /// `b - 1` downwards for a negative one (pandas' label-slice rule: the bounds select
 /// the rows, the step then walks them).
-pub(crate) fn stepped(a: usize, b: usize, step: isize) -> Vec<usize> {
-    let b = b.max(a);
-    match step > 0 {
-        true => (a..b).step_by(step.unsigned_abs()).collect(),
-        false => (a..b).rev().step_by(step.unsigned_abs()).collect(),
-    }
+pub(crate) fn stepped(a: usize, b: usize, step: isize) -> RowStride {
+    let first = if step > 0 { a } else { b.saturating_sub(1) };
+    RowStride::new(first, b.saturating_sub(a).div_ceil(step.unsigned_abs()), step)
 }
 
 /// The rows a label slice (`df.loc[lo:hi:step]`, both bounds inclusive) selects — the
@@ -684,7 +682,7 @@ pub(crate) fn label_rows(index: &Index, slice: &Bound<'_, PySlice>) -> PyResult<
     let (a, b) = index.label_slice(lo.as_ref(), hi.as_ref()).map_err(pyerr)?;
     Ok(match step {
         1 => RowSel::Range(a, b),
-        step => RowSel::Positions(stepped(a, b, step)),
+        step => RowSel::Stride(stepped(a, b, step)),
     })
 }
 
@@ -710,7 +708,7 @@ fn label_bounds(
         }
         let text = obj.is_instance_of::<PyString>();
         let label = match index.kind() {
-            IndexKind::Range { .. } | IndexKind::Int64(_) if text => Label::Str(obj.extract()?),
+            IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) if text => Label::Str(obj.extract()?),
             IndexKind::Str(_) if !text => match applies(obj.extract::<i64>())? {
                 Some(x) => Label::I64(x),
                 None => parse_label(&obj, index)?,
@@ -885,7 +883,7 @@ pub struct SeriesLoc {
 impl SeriesLoc {
     fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         if let Ok(slice) = key.cast::<PySlice>() {
-            let positions = label_rows(self.inner.index(), slice)?.positions();
+            let positions = label_rows(self.inner.index(), slice)?.positions()?;
             let index = Arc::new(self.inner.index().take(&positions).map_err(pyerr)?);
             let data = self.inner.data().take(&positions);
             return Ok(Py::new(

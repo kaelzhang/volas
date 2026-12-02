@@ -91,10 +91,9 @@ def test_a_zero_column_table_at_the_row_capacity_is_admitted_and_never_crashes(c
     shape = f'ok ({MAX_ROWS}, 0)'
     assert lines[:5] == [shape] * 5, lines
     assert lines[5] == f'ok np.int64({MAX_ROWS - 1})', lines
-    # the labels and the printed rows are materialized: past what memory holds is a
-    # MemoryError, an ordinary exception
-    assert lines[6].startswith(f'MemoryError: cannot hold the {MAX_ROWS} labels of the index'), lines
-    assert lines[7].startswith(f'MemoryError: cannot hold the {MAX_ROWS} index labels'), lines
+    # Exporting all labels needs storage. The repr selects just the head and tail.
+    assert lines[6] == f'MemoryError: cannot reserve {MAX_ROWS} integer index labels', lines
+    assert lines[7].startswith("ok 'Empty DataFrame\\nColumns: []\\nIndex: [0, 1, 2, 3, 4, ...,"), lines
     # a 16-byte cell per row is more than NumPy shapes: NumPy's own refusal
     assert lines[8].startswith('ValueError: array is too big'), lines
 

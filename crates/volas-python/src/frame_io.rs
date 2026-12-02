@@ -14,7 +14,7 @@ use volas_core::{
 use volas_directive::parse;
 
 use crate::format::{
-    cell_to_csv, index_label_csv, push_csv_record,
+    cell_to_csv, index_label_csv, push_csv_record, reserve_text,
 };
 #[allow(unused_imports)]
 use crate::*;
@@ -367,6 +367,9 @@ impl PyDataFrame {
             ));
         }
         let mut out = String::new();
+        // Every record carries at least one field and a newline. Reject an
+        // impossible output before walking a possibly bufferless row axis.
+        reserve_text(&mut out, df.height() * 2, "CSV bytes")?;
         let mut fields: Vec<String> = Vec::with_capacity(positions.len() + usize::from(index));
         if header {
             if index {
@@ -374,7 +377,7 @@ impl PyDataFrame {
                 fields.push(df.index().name().unwrap_or("").to_string());
             }
             fields.extend(positions.iter().map(|&j| names[j].clone()));
-            push_csv_record(&mut out, &fields, sep);
+            push_csv_record(&mut out, &fields, sep)?;
         }
         for i in 0..df.height() {
             fields.clear();
@@ -382,7 +385,7 @@ impl PyDataFrame {
                 fields.push(index_label_csv(df.index(), i));
             }
             fields.extend(positions.iter().map(|&j| cell_to_csv(&df.columns()[j], i, na_rep, ff)));
-            push_csv_record(&mut out, &fields, sep);
+            push_csv_record(&mut out, &fields, sep)?;
         }
         match path {
             Some(p) => {

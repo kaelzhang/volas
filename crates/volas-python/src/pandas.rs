@@ -94,7 +94,12 @@ pub(crate) fn index_to_pandas<'py>(
     pd: &Bound<'py, PyModule>,
     index: &Index,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let mut labels = pd.call_method1("Index", (index_values(py, index)?,))?;
+    let mut labels = if let Some((first, step, len)) = index.range_parameters() {
+        let stop = first as i128 + step as i128 * len as i128;
+        pd.call_method1("RangeIndex", (first, stop, step))?
+    } else {
+        pd.call_method1("Index", (index_values(py, index)?,))?
+    };
     if let Some(tz) = crate::timezone::to_python(py, &index.tz())? {
         labels = labels.call_method1("tz_localize", ("UTC",))?.call_method1("tz_convert", (&tz,))?;
     }
@@ -144,11 +149,15 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>) -> PyRes
     let datetime_index = types
         .call_method1("is_datetime64_any_dtype", (idx.getattr("dtype")?,))?
         .extract::<bool>()?;
-    let index = if idx.is_instance(&pd.getattr("RangeIndex")?)?
-        && idx.getattr("start")?.extract::<i64>()? == 0
-        && idx.getattr("step")?.extract::<i64>()? == 1
-    {
-        Index::new(None, volas_core::IndexKind::Range { start: 0, len: idx.len()? }).map_err(pyerr)?.with_name(idx_name)
+    let index = if idx.is_instance(&pd.getattr("RangeIndex")?)? {
+        let len = idx.len()?;
+        let first = idx.getattr("start")?.extract::<i64>()?;
+        let step = idx.getattr("step")?.extract::<i128>()?;
+        if (first, step) == (0, 1) {
+            Index::positional(len).map_err(pyerr)?.with_name(idx_name)
+        } else {
+            Index::integer_range(idx_name, first, step, len).map_err(pyerr)?
+        }
     } else {
         let instants = if datetime_index {
             // Read UTC instants in their native unit; coercion scales to ns, checked.

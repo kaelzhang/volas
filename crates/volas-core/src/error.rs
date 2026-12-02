@@ -30,6 +30,9 @@ pub enum VolasError {
     /// fed to float64 math.
     Overflow(String),
 
+    /// An allocation required to represent the output could not be reserved.
+    Memory(String),
+
     /// A directive string that could not be tokenized / parsed (a *syntax* error,
     /// annotated with line / column), as opposed to a [`Value`](Self::Value) error
     /// for a well-formed directive with an invalid command / argument.
@@ -77,6 +80,7 @@ impl fmt::Display for VolasError {
             Self::Key(message) => write!(f, "key error: {message}"),
             Self::Value(message) => write!(f, "value error: {message}"),
             Self::Overflow(message) => write!(f, "overflow: {message}"),
+            Self::Memory(message) => write!(f, "memory error: {message}"),
             Self::Parse(message) => write!(f, "parse error: {message}"),
             Self::Io(failure) => write!(f, "io error: {}: {:?}", failure.message, failure.path),
         }
@@ -102,6 +106,7 @@ mod tests {
             (VolasError::Key("detail".into()), "key error: detail"),
             (VolasError::Value("detail".into()), "value error: detail"),
             (VolasError::Overflow("detail".into()), "overflow: detail"),
+            (VolasError::Memory("detail".into()), "memory error: detail"),
             (VolasError::Parse("detail".into()), "parse error: detail"),
             // an I/O failure keeps the OS text, its error number apart
             (

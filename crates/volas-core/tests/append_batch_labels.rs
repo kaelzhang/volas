@@ -117,7 +117,7 @@ fn dropped_integer_continuation_keeps_the_original_next_label() {
     let mut target = frame(&[1, 0], false);
     let unlabelled = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![9.])], None).unwrap();
     target.append_retaining(&unlabelled, Retained { from: 2, shown: 2 }, &NoReplay).unwrap();
-    assert_eq!(target.index().to_i64_labels(), vec![1]);
+    assert_eq!(target.index().to_i64_labels().unwrap(), vec![1]);
     assert_eq!((target.origin(), target.height()), (2, 1));
 }
 

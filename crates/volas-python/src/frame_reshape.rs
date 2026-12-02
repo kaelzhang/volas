@@ -8,9 +8,8 @@ use std::sync::Arc;
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use volas_core::{
-    Column, DataFrame, Label, Series,
-};
+use volas_core::index::RowStride;
+use volas_core::{reserve_rows, Column, DataFrame, Series};
 use volas_time::Cumulator;
 
 use crate::timeframe::{build_agg_spec_for, resolve_time_frame};
@@ -58,7 +57,12 @@ impl PyDataFrame {
     #[pyo3(signature = (keep = "first"))]
     pub(crate) fn drop_duplicates(&self, keep: &str) -> PyResult<PyDataFrame> {
         let df = self.read()?;
-        let dup = Self::row_duplicated(&df, keep)?;
+        let last = keep_last(keep)?;
+        if df.width() == 0 {
+            let i = if last { df.height().saturating_sub(1) } else { 0 };
+            return self.derive_rows(&df, &RowSel::Range(i, (i + 1).min(df.height())));
+        }
+        let dup = Self::row_duplicated(&df, last)?;
         let positions: Vec<usize> = (0..df.height()).filter(|&i| !dup[i]).collect();
         self.derive_rows(&df, &RowSel::Positions(positions))
     }
@@ -66,7 +70,7 @@ impl PyDataFrame {
     #[pyo3(signature = (keep = "first"))]
     pub(crate) fn duplicated(&self, keep: &str) -> PyResult<PySeries> {
         let df = self.read()?;
-        let dup = Self::row_duplicated(&df, keep)?;
+        let dup = Self::row_duplicated(&df, keep_last(keep)?)?;
         Ok(PySeries {
             inner: Series::new(None, Column::bool(dup), Arc::clone(df.index())).map_err(pyerr)?,
         })
@@ -118,7 +122,15 @@ impl PyDataFrame {
     pub(crate) fn sort_index(&self, ascending: bool) -> PyResult<PyDataFrame> {
         let view = self.read()?;
         let df = view.as_ref();
-        let perm = df.index().argsort(ascending);
+        if let Some((_, step, len)) = df.index().range_parameters() {
+            let rows = if len <= 1 || (step > 0) == ascending {
+                RowSel::Range(0, len)
+            } else {
+                RowSel::Stride(RowStride::new(len - 1, len, -1))
+            };
+            return self.derive_rows(&view, &rows);
+        }
+        let perm = df.index().argsort(ascending).map_err(pyerr)?;
         self.derive_rows(&view, &RowSel::Positions(perm))
     }
 
@@ -177,23 +189,43 @@ impl PyDataFrame {
             return self.derive_projection(view.contiguous(0, view.rows()).drop_columns(&drop_names).map_err(pyerr)?);
         }
         let index = df.index();
-        let targets: Vec<Label> = labels
-            .iter()
-            .map(|l| parse_label(l.bind(py), index))
-            .collect::<PyResult<_>>()?;
-        // every label must exist in the index, else KeyError —
-        // unless errors='ignore'.
-        if !ignore_missing {
-            let present: Vec<Label> = (0..df.height()).map(|i| index.label_at(i)).collect();
-            for t in &targets {
-                if !present.contains(t) {
-                    return Err(PyKeyError::new_err("label not found in axis"));
-                }
+        let mut dropped = Vec::with_capacity(labels.len());
+        let labels = labels.iter().map(|label| parse_label(label.bind(py), index)).collect::<PyResult<Vec<_>>>()?;
+        for label in labels {
+            match index.position_of(&label) {
+                Some(i) => dropped.push(i),
+                None if !ignore_missing => return Err(PyKeyError::new_err("label not found in axis")),
+                None => {}
             }
         }
-        let positions: Vec<usize> = (0..df.height())
-            .filter(|&i| !targets.contains(&index.label_at(i)))
-            .collect();
+        dropped.sort_unstable();
+        dropped.dedup();
+        let remaining = df.height() - dropped.len();
+        if remaining == 0 {
+            return self.derive_rows(&view, &RowSel::Positions(Vec::new()));
+        }
+        let mut first = 0;
+        let mut end = df.height();
+        let mut middle = dropped.as_slice();
+        while let [i, rest @ ..] = middle {
+            if *i != first { break; }
+            first += 1;
+            middle = rest;
+        }
+        while let [rest @ .., i] = middle {
+            if *i + 1 != end { break; }
+            end -= 1;
+            middle = rest;
+        }
+        if middle.is_empty() {
+            return self.derive_rows(&view, &RowSel::Range(first, end));
+        }
+        let mut positions = reserve_rows(remaining, "remaining row positions").map_err(pyerr)?;
+        for &i in middle {
+            positions.extend(first..i);
+            first = i + 1;
+        }
+        positions.extend(first..end);
         self.derive_rows(&view, &RowSel::Positions(positions))
     }
 
@@ -346,9 +378,16 @@ impl PyDataFrame {
         self.derive_rows(df, &RowSel::Positions(order))
     }
 
-    /// Row-level duplicate mask over all columns, honoring `keep` ('first'|'last').
-    fn row_duplicated(df: &Fresh<'_>, keep: &str) -> PyResult<Vec<bool>> {
+    /// Row-level duplicate mask over all columns.
+    fn row_duplicated(df: &Fresh<'_>, last: bool) -> PyResult<Vec<bool>> {
         let h = df.height();
+        let mut out = reserve_rows(h, "duplicate flags").map_err(pyerr)?;
+        if df.width() == 0 {
+            out.resize(h, true);
+            let i = if last { h.saturating_sub(1) } else { 0 };
+            if let Some(kept) = out.get_mut(i) { *kept = false; }
+            return Ok(out);
+        }
         let key_of = |i: usize| -> Vec<Option<String>> {
             df.columns()
                 .iter()
@@ -356,18 +395,22 @@ impl PyDataFrame {
                 .collect()
         };
         let mut seen = std::collections::HashSet::with_capacity(h);
-        match keep {
-            "first" => Ok((0..h).map(|i| !seen.insert(key_of(i))).collect()),
-            "last" => {
-                let mut out = vec![false; h];
-                for i in (0..h).rev() {
-                    out[i] = !seen.insert(key_of(i));
-                }
-                Ok(out)
+        if last {
+            out.resize(h, false);
+            for i in (0..h).rev() {
+                out[i] = !seen.insert(key_of(i));
             }
-            other => Err(PyValueError::new_err(format!(
-                "keep must be 'first' or 'last', got {other:?}"
-            ))),
+        } else {
+            out.extend((0..h).map(|i| !seen.insert(key_of(i))));
         }
+        Ok(out)
+    }
+}
+
+fn keep_last(keep: &str) -> PyResult<bool> {
+    match keep {
+        "first" => Ok(false),
+        "last" => Ok(true),
+        other => Err(PyValueError::new_err(format!("keep must be 'first' or 'last', got {other:?}"))),
     }
 }

@@ -142,7 +142,7 @@ fn replacing_then_appending_materializes_a_range_only_once() {
     let rows = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![9, 8, 7])],
         Some(Index::new(None, IndexKind::Int64(vec![2, 3, 4].into())).unwrap())).unwrap();
     target.append(&rows).unwrap();
-    assert_eq!(target.index().to_i64_labels(), [0, 1, 2, 3, 4]);
+    assert_eq!(target.index().to_i64_labels().unwrap(), [0, 1, 2, 3, 4]);
     assert_eq!(target.columns()[0].as_i64(), Some(&[1, 2, 9, 8, 7][..]));
 }
 
@@ -165,7 +165,7 @@ fn aggregate_admissions_preserve_schema_grid_and_latest_bar() {
     assert_eq!(aggregate.current().columns()[0].as_i64(), Some(&[4][..]));
     let bar = make(60_000_000_001, vec![5]);
     let restart = aggregate.check_restart(&bar, &spec).unwrap();
-    assert_eq!(restart.current().index().to_i64_labels(), [60_000_000_000]);
+    assert_eq!(restart.current().index().to_i64_labels().unwrap(), [60_000_000_000]);
     restart.land();
     aggregate.check_push(&bar, true).unwrap().land().unwrap();
     assert_eq!(aggregate.current().columns()[0].as_i64(), Some(&[5][..]));

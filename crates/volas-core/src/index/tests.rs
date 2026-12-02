@@ -26,10 +26,10 @@ fn is_empty_labels_and_position_of() {
     assert!(Index::new(None, crate::IndexKind::Range { start: 0, len: 0 }).unwrap().is_empty());
     assert!(!Index::new(None, crate::IndexKind::Range { start: 0, len: 3 }).unwrap().is_empty());
 
-    assert_eq!(Index::new(None, crate::IndexKind::Range { start: 0, len: 3 }).unwrap().to_i64_labels(), vec![0, 1, 2]);
-    assert_eq!(Index::new(None, crate::IndexKind::Int64(vec![5, 6].into())).unwrap().to_i64_labels(), vec![5, 6]);
+    assert_eq!(Index::new(None, crate::IndexKind::Range { start: 0, len: 3 }).unwrap().to_i64_labels().unwrap(), vec![0, 1, 2]);
+    assert_eq!(Index::new(None, crate::IndexKind::Int64(vec![5, 6].into())).unwrap().to_i64_labels().unwrap(), vec![5, 6]);
     assert_eq!(
-        Index::new(None, crate::IndexKind::Datetime(vec![10, 20].into(), Tz::Utc)).unwrap().to_i64_labels(),
+        Index::new(None, crate::IndexKind::Datetime(vec![10, 20].into(), Tz::Utc)).unwrap().to_i64_labels().unwrap(),
         vec![10, 20]
     );
 
@@ -148,7 +148,7 @@ fn unlabelled_rows_continue_unique_checked_integer_labels() {
     assert_eq!(ix.continuation_clash(1, 0..ix.len()), Some(9)); // 9 again
     ix.extend(&Index::new(None, crate::IndexKind::Int64(vec![20].into())).unwrap()).unwrap();
     ix.extend(&Index::new(None, crate::IndexKind::Range { start: 0, len: 1 }).unwrap()).unwrap(); // 21: past the largest, no scan needed
-    assert_eq!(ix.to_i64_labels().last(), Some(&21));
+    assert_eq!(ix.to_i64_labels().unwrap().last(), Some(&21));
     // derived indexes keep their own largest label
     assert_eq!(ix.slice(0, 4).continuation_clash(4, 0..4), Some(9));
     assert_eq!(ix.take(&[0, 1]).unwrap().continuation_clash(1, 0..2), None);
@@ -276,13 +276,13 @@ fn index_kind_branch_coverage() {
     );
     // argsort lexicographically over a string index.
     assert_eq!(
-        Index::new(None, crate::IndexKind::Str(["b", "a"].into_iter().collect())).unwrap().argsort(true),
+        Index::new(None, crate::IndexKind::Str(["b", "a"].into_iter().collect())).unwrap().argsort(true).unwrap(),
         vec![1, 0]
     );
     // to_column over every kind.
-    assert_eq!(Index::new(None, crate::IndexKind::Range { start: 0, len: 2 }).unwrap().to_column().len(), 2);
-    assert_eq!(Index::new(None, crate::IndexKind::Datetime(vec![5].into(), Tz::Utc)).unwrap().to_column().len(), 1);
-    assert_eq!(Index::new(None, crate::IndexKind::Str(["x"].into_iter().collect())).unwrap().to_column().len(), 1);
+    assert_eq!(Index::new(None, crate::IndexKind::Range { start: 0, len: 2 }).unwrap().to_column().unwrap().len(), 2);
+    assert_eq!(Index::new(None, crate::IndexKind::Datetime(vec![5].into(), Tz::Utc)).unwrap().to_column().unwrap().len(), 1);
+    assert_eq!(Index::new(None, crate::IndexKind::Str(["x"].into_iter().collect())).unwrap().to_column().unwrap().len(), 1);
 }
 
 #[test]
@@ -308,7 +308,7 @@ fn a_sliced_range_keeps_its_start_and_its_labels() {
     assert_eq!(tail.label_at(0), Label::I64(7));
     assert_eq!(tail.position_of(&Label::I64(9)), Some(2));
     assert_eq!(tail.position_of(&Label::I64(6)), None);
-    assert_eq!(tail.to_i64_labels(), vec![7, 8, 9]);
+    assert_eq!(tail.to_i64_labels().unwrap(), vec![7, 8, 9]);
     // as a frame it continues with fresh (unlabelled) rows
     let mut grown = tail.clone();
     grown.extend(&Index::new(None, crate::IndexKind::Range { start: 0, len: 2 }).unwrap()).unwrap();

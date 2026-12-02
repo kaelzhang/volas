@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use pyo3::exceptions::PyKeyError;
 use pyo3::prelude::*;
 use volas_core::DataFrame;
+use volas_core::index::RowStride;
 use volas_directive::Replayer;
 
 #[allow(unused_imports)]
@@ -29,6 +30,8 @@ use crate::*;
 pub(crate) enum RowSel {
     /// The rows `[start, end)`.
     Range(usize, usize),
+    /// A regularly spaced selection in traversal order.
+    Stride(RowStride),
     /// The rows at these positions, in this order.
     Positions(Vec<usize>),
 }
@@ -40,10 +43,11 @@ impl RowSel {
     }
 
     /// The positions these rows are, in order.
-    pub(crate) fn positions(&self) -> Vec<usize> {
+    pub(crate) fn positions(&self) -> PyResult<Vec<usize>> {
         match self {
-            RowSel::Range(a, b) => (*a..(*b).max(*a)).collect(),
-            RowSel::Positions(p) => p.clone(),
+            RowSel::Range(a, b) => RowStride::new(*a, b.saturating_sub(*a), 1).positions().map_err(pyerr),
+            RowSel::Stride(stride) => stride.positions().map_err(pyerr),
+            RowSel::Positions(p) => Ok(p.clone()),
         }
     }
 
@@ -51,6 +55,10 @@ impl RowSel {
     fn range(&self) -> Option<(usize, usize)> {
         match self {
             RowSel::Range(a, b) => Some((*a, (*b).max(*a))),
+            RowSel::Stride(stride) => {
+                let (first, len, _) = stride.parts();
+                (len == 1).then_some((first, first + 1))
+            }
             RowSel::Positions(p) => match p.as_slice() {
                 [first, ..] if p.windows(2).all(|w| w[1] == w[0] + 1) => Some((*first, first + p.len())),
                 _ => None,
@@ -77,6 +85,11 @@ impl PyDataFrame {
         let range = sel.range();
         let inner = match (range, sel) {
             (Some((a, b)), _) => view.contiguous(a, b),
+            (None, RowSel::Stride(stride)) => {
+                let (first, len, step) = stride.parts();
+                let physical = RowStride::new(view.range().0 + first, len, step);
+                view.physical().take_data_stride(physical).map_err(pyerr)?
+            }
             (None, RowSel::Positions(p)) => {
                 let start = view.range().0;
                 if start == 0 {

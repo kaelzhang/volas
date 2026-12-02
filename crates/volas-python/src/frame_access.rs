@@ -126,7 +126,7 @@ impl PyDataFrame {
             }
             s.inner.data().clone()
         } else if let Some(one) = scalar_cell(value)? {
-            one.take(&vec![0; rows])
+            one.repeat_first(rows).map_err(pyerr)?
         } else {
             pyany_to_column(value)?
         };

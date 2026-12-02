@@ -49,7 +49,7 @@ fn column_admission_keeps_values_and_builds_the_matching_positional_index() {
     let series = Series::from_column(Some("x".into()), col).unwrap();
     assert_eq!(series.name(), Some("x"));
     assert_eq!(series.data().as_f64().unwrap().as_ptr(), pointer);
-    assert_eq!(series.index().to_i64_labels(), [0, 1]);
+    assert_eq!(series.index().to_i64_labels().unwrap(), [0, 1]);
     assert!(Series::from_column(None, Column::i64(vec![])).unwrap().is_empty());
     assert!(Index::positional(usize::MAX).is_err());
     assert!(DataFrame::from_columns(vec!["x".into()], vec![Column::i64(vec![1])], 2).is_err());

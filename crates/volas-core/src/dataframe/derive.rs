@@ -392,6 +392,22 @@ impl DataFrame {
         DataFrame::new_series(names, columns, index)
     }
 
+    /// Gather a positional stride as a new series. A range index carries its
+    /// labels without a gather buffer, even when there are no columns or rows.
+    pub fn take_data_stride(&self, stride: crate::index::RowStride) -> Result<DataFrame> {
+        stride.check(self.height)?;
+        if let Some(index) = self.index.strided_range(stride)? {
+            let (names, mut columns) = self.data_parts();
+            if !columns.is_empty() {
+                let positions = stride.positions()?;
+                columns.iter_mut().for_each(|col| *col = col.take(&positions));
+            }
+            DataFrame::new_series(names, columns, index)
+        } else {
+            self.take_data(&stride.positions()?)
+        }
+    }
+
     /// Every column's values at `positions` (cached ones as values), row 0 at position 0
     /// — a read of the rows (a row, a column's values), never a frame that continues: it
     /// carries no cached column.
@@ -545,7 +561,7 @@ impl DataFrame {
                 )));
             }
             names.insert(0, label.to_string());
-            columns.insert(0, self.index.to_column());
+            columns.insert(0, self.index.to_column()?);
         }
         DataFrame::new_series(names, columns, Index::new(None, crate::IndexKind::Range { start: 0, len: self.height })?)
     }

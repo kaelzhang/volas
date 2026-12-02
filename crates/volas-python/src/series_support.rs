@@ -17,8 +17,7 @@ use crate::*;
 pub(crate) fn slice_series(s: &Series, slice: &Bound<'_, PySlice>) -> PyResult<PySeries> {
     let len = s.len();
     let info = slice_indices(slice, len)?;
-    let (start, stop, step) = (info.start, info.stop, info.step);
-    let positions = strided(start, stop, step);
+    let positions = crate::frame_index::positional_slice(&info).positions()?;
     let index = Arc::new(s.index().take(&positions).map_err(pyerr)?);
     let data = s.data().take(&positions);
     Ok(PySeries {
@@ -465,22 +464,4 @@ pub(crate) fn series_logical(s: &Series, other: &Bound<'_, PyAny>, op: BoolOp) -
     };
     // Kleene three-valued logic, propagating volas.NA.
     col_to_series(s, s.data().logical(&rhs, op).map_err(pyerr)?)
-}
-
-pub(crate) fn strided(start: isize, stop: isize, step: isize) -> Vec<usize> {
-    let mut out = Vec::new();
-    if step > 0 {
-        let mut i = start;
-        while i < stop {
-            out.push(i as usize);
-            i += step;
-        }
-    } else if step < 0 {
-        let mut i = start;
-        while i > stop {
-            out.push(i as usize);
-            i += step;
-        }
-    }
-    out
 }
