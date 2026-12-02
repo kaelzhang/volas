@@ -137,12 +137,23 @@ pub(crate) fn owned_chunks(src: &[ArrayRef]) -> Result<Column, ArrowError> {
             }, f64::NAN))),
         DataType::Utf8 => strings::<i32>(src, len)?,
         DataType::LargeUtf8 => strings::<i64>(src, len)?,
-        DataType::Null => Column::f64(vec![f64::NAN; len]),
+        DataType::Null => Column::f64(missing_floats(len)?),
         DataType::Utf8View => string_views(src, len)?,
         other => return Err(ArrowError::NotYetImplemented(format!(
             "volas cannot import an Arrow {other:?} column"
         ))),
     })
+}
+
+/// A `null` array's cells as `NaN`s. Such an array has no buffers, so no memory backs
+/// its declared length: the allocation is fallible, an error rather than a panic or an
+/// abort when the length is more than volas can hold.
+fn missing_floats(len: usize) -> Result<Vec<f64>, ArrowError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|e| ArrowError::MemoryError(format!("cannot hold {len} missing values: {e}")))?;
+    out.resize(len, f64::NAN);
+    Ok(out)
 }
 
 fn strings<O: arrow_array::OffsetSizeTrait>(src: &[ArrayRef], len: usize) -> Result<Column, ArrowError> {

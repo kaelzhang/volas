@@ -294,6 +294,70 @@ fn a_schema_cycle_is_refused_not_walked() {
     assert!(check(&mut root, SchemaKind::Stream).contains(r#"unsupported Arrow column format "+s""#));
 }
 
+/// A struct array's window `[offset, offset + length)` lies inside every child: arrow-rs
+/// slices each child by it and asserts, and its own check ignores the offset.
+#[test]
+fn a_struct_window_lies_inside_its_children() {
+    use arrow_array::{ArrayRef, Float64Array, StructArray};
+    use std::sync::Arc;
+    let column: ArrayRef = Arc::new(Float64Array::from(vec![1.0]));
+    let batch = StructArray::try_from(vec![("x", column)]).unwrap();
+    for (offset, length, admitted) in [(0, 1, true), (1, 0, true), (1, 1, false), (0, 2, false), (1 << 62, 1, false)] {
+        let (array, schema) = to_ffi(&batch.to_data()).unwrap();
+        // SAFETY: `RawArray` is the C-Data array struct `FFI_ArrowArray` wraps, field
+        // for field; only the window moves, the producer's release is kept.
+        let array = unsafe {
+            let mut raw = std::mem::transmute::<FFI_ArrowArray, RawArray>(array);
+            (raw.offset, raw.length) = (offset, length);
+            std::mem::transmute::<RawArray, FFI_ArrowArray>(raw)
+        };
+        // SAFETY: a live stream-batch schema arrow-rs just exported.
+        unsafe { check_schema(&schema, SchemaKind::Stream) }.unwrap();
+        match check_array(&array, &schema) {
+            Ok(()) => assert!(admitted, "{offset} + {length} admitted"),
+            Err(e) => {
+                assert!(!admitted, "{e}");
+                let expected = format!("the window {offset}..{} is outside child 0 of 1 cells", offset + length);
+                assert!(e.to_string().contains(&expected), "{e}");
+            }
+        }
+    }
+}
+
+/// A `null` array has no buffers, so any length is representable: one longer than
+/// volas can hold (it imports as floats) is refused, never a capacity-overflow panic.
+#[test]
+fn a_null_array_too_long_to_hold_is_refused() {
+    let mut none: [*const c_void; 0] = [];
+    for length in [1i64 << 60, i64::MAX - 1] {
+        let raw = RawArray { null_count: length, ..raw_array(length, 0, &mut none) };
+        let error = import_raw(&DataType::Null, raw).unwrap_err();
+        assert!(error.contains(&format!("cannot hold {length} missing values")), "{error}");
+    }
+    assert_eq!(import_raw(&DataType::Null, RawArray { null_count: 3, ..raw_array(3, 0, &mut none) }), Ok(vec![None; 3]));
+}
+
+/// A zero-length slice of a string array keeps its parent's first offset over no
+/// value bytes; as a dictionary's values it is read like a column of its own.
+#[test]
+fn a_dictionary_over_a_zero_length_string_slice_imports() {
+    use arrow_array::{ArrayRef, DictionaryArray, Int32Array, LargeStringArray, StringArray};
+    use std::sync::Arc;
+    let slices: [ArrayRef; 2] = [
+        Arc::new(StringArray::from(vec!["hello", "world"]).slice(1, 0)),
+        Arc::new(LargeStringArray::from(vec!["hello", "world"]).slice(1, 0)),
+    ];
+    for values in slices {
+        let dictionary = DictionaryArray::try_new(Int32Array::from(vec![None, None]), values).unwrap();
+        for copy in [false, true] {
+            let (array, schema) = to_ffi(&dictionary.to_data()).unwrap();
+            // SAFETY: a live C-Data pair arrow-rs just exported.
+            let column = unsafe { column_from_c_data_with_copy(array, &schema, copy) }.unwrap();
+            assert_eq!((column.len(), column.is_valid(0), column.is_valid(1)), (2, false, false));
+        }
+    }
+}
+
 mod stream {
     use super::*;
     use arrow_array::ffi_stream::FFI_ArrowArrayStream;

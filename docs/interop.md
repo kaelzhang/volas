@@ -136,8 +136,9 @@ volas cannot detect external writes or invalidate their caches.
 `copy=True` takes an owned snapshot, isolating columns, cached directives,
 resume states and checkpoints from later producer writes. Do not write inputs
 concurrently with import: copying does not provide an atomic snapshot across columns.
-`copy=False` permits borrowing rather than requiring it: incompatible layouts and
-multi-chunk columns may still copy. Direct NumPy imports and ordinary constructors
+`copy=False` permits borrowing rather than requiring it: incompatible layouts copy,
+and so does every multi-chunk column (its chunks share no buffer to borrow), each
+chunk read through its own buffers and dictionary. Direct NumPy imports and ordinary constructors
 receiving Arrow arrays copy; pass a `Series.from_arrow(array)` result to the frame
 constructor to share its column.
 
@@ -208,12 +209,15 @@ is a struct of columns, and a column has no children and at most one dictionary,
 values are a plain column (so a schema whose pointers loop back is refused) — and the
 C structs: a supported format, a non-negative `length` and `offset` whose buffer extents fit in memory, a null
 count within the length and backed by a validity bitmap, the buffer and child counts of
-the format and its schema, and the presence of every pointer the layout needs — and the
+the format and its schema, a stream batch's row window (`offset + length`) inside each
+of its columns, and the presence of every pointer the layout needs — and the
 values arrow-rs's own import reads, with their alignment: a string array's last offset
 and a string view array's buffer sizes (non-negative). Before any value is used: the
 remaining layout and alignment, every string offset (in range and monotonic), every
 string view (inside the data buffer it names, by its declared size) and the UTF-8 of
-every present string. A malformed field raises `ValueError`.
+every present string. A malformed field raises `ValueError`. A `null` column has no
+buffers, so its declared length is backed by no memory: one longer than volas can
+allocate also raises `ValueError`.
 
 **What the producer guarantees.** Each buffer really holds the bytes that the array's
 `length` and `offset`, its string offsets and its string view sizes declare. An array

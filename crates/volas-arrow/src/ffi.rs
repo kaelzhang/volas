@@ -58,9 +58,7 @@ unsafe fn import_c_array(
     copy: bool,
 ) -> Result<Column, ArrowError> {
     check_array(&array, schema)?;
-    let data = from_ffi(array, schema)?;
-    validate_imported(&data)?;
-    column_from_validated_data(data, copy)
+    column_from_validated_data(validate_imported(from_ffi(array, schema)?)?, copy)
 }
 
 /// The widest item admitted by `check_schema` (`Decimal256`). Arrow-rs
@@ -142,7 +140,8 @@ fn check_raw_array(a: &RawArray, s: &RawSchema) -> Result<(), ArrowError> {
         return malformed(format!("a null count of {} for {} cells", a.null_count, a.length));
     }
     // SAFETY: `check_schema` admitted this format: a live, NUL-terminated string.
-    check_buffers(a, unsafe { CStr::from_ptr(s.format) }.to_bytes())?;
+    let format = unsafe { CStr::from_ptr(s.format) }.to_bytes();
+    check_buffers(a, format)?;
     if a.n_children < 0 || (a.n_children > 0 && a.children.is_null()) {
         return malformed("the children are inconsistent".into());
     }
@@ -157,7 +156,11 @@ fn check_raw_array(a: &RawArray, s: &RawSchema) -> Result<(), ArrowError> {
             return malformed("a child array is null".into());
         }
         // SAFETY: non-null child pointers point at the children's structs.
-        check_raw_array(unsafe { &*child }, unsafe { &*field })?;
+        let child = unsafe { &*child };
+        check_raw_array(child, unsafe { &*field })?;
+        if format == b"+s" {
+            struct_window(a, child, i)?;
+        }
     }
     // SAFETY: non-null dictionary pointers point at the dictionaries' structs.
     match unsafe { (a.dictionary.as_ref(), s.dictionary.as_ref()) } {
@@ -166,6 +169,18 @@ fn check_raw_array(a: &RawArray, s: &RawSchema) -> Result<(), ArrowError> {
         (None, Some(_)) => malformed("a dictionary-encoded array has no dictionary".into()),
         (Some(_), None) => malformed("an array that is not dictionary-encoded has a dictionary".into()),
     }
+}
+
+/// A struct array's window `[offset, offset + length)` lies inside child `i`: a struct
+/// is sliced into its children by that window (arrow-rs asserts on a short child, and
+/// its own check compares the child with the length alone). Both arrays were admitted:
+/// their lengths and the parent's window end are in range.
+fn struct_window(a: &RawArray, child: &RawArray, i: usize) -> Result<(), ArrowError> {
+    let end = a.offset as u64 + a.length as u64;
+    if end > child.length as u64 {
+        return malformed(format!("the window {}..{end} is outside child {i} of {} cells", a.offset, child.length));
+    }
+    Ok(())
 }
 
 /// An array's buffers, by its (admitted) C format: as many as the format has, and —
@@ -279,26 +294,36 @@ fn string_views(a: &RawArray) -> Result<(), ArrowError> {
 }
 
 /// Check imported C-Data in full once [`check_array`] admitted it and arrow-rs built
-/// it: layout, buffer sizes and the null count for every array (children included),
-/// and values in full — except a string array's UTF-8, which the volas string buffer
-/// checks itself on import: Arrow leaves a null slot's bytes unspecified, while
-/// arrow-rs's full check would reject them. Its offsets are still checked here (in
-/// range, monotonic), so nothing — concatenation included — slices by a malformed
-/// offset. An empty string array is not checked further: a zero-length slice keeps
-/// its parent's offset, which arrow-rs's import pairs with an empty value buffer, and
-/// all building it reads — its buffers and their alignment — [`check_array`] admitted.
-pub(crate) fn validate_imported(data: &ArrayData) -> Result<(), ArrowError> {
-    if matches!(data.data_type(), DataType::Utf8 | DataType::LargeUtf8) && data.is_empty() {
-        return Ok(());
+/// it, returning the data to import: layout, buffer sizes and the null count for every
+/// array (children included), and values in full — except a string array's UTF-8,
+/// which the volas string buffer checks itself on import: Arrow leaves a null slot's
+/// bytes unspecified, while arrow-rs's full check would reject them. Its offsets are
+/// still checked here (in range, monotonic), so nothing slices by a malformed offset.
+///
+/// An empty string array — a column, or a dictionary's values — holds nothing to read:
+/// it is imported as the canonical empty array. A zero-length slice keeps its parent's
+/// offset, which arrow-rs's import pairs with an empty value buffer and arrow-rs's
+/// layout check of the array (or of the dictionary or struct holding it) refuses; all
+/// building it reads — its buffers and their alignment — [`check_array`] admitted.
+/// An array with children is rebuilt over its checked children, checked in full
+/// (`build`: layout, nulls, values — a dictionary's keys against its values).
+pub(crate) fn validate_imported(data: ArrayData) -> Result<ArrayData, ArrowError> {
+    let dtype = data.data_type();
+    if matches!(dtype, DataType::Utf8 | DataType::LargeUtf8) && data.is_empty() {
+        return Ok(ArrayData::new_empty(dtype));
+    }
+    if !data.child_data().is_empty() {
+        let children = data.child_data().iter().cloned().map(validate_imported).collect::<Result<Vec<_>, _>>()?;
+        return data.into_builder().child_data(children).build();
     }
     data.validate()?;
     data.validate_nulls()?;
-    match data.data_type() {
-        DataType::Utf8 => string_offsets_in_range::<i32>(data)?,
-        DataType::LargeUtf8 => string_offsets_in_range::<i64>(data)?,
+    match dtype {
+        DataType::Utf8 => string_offsets_in_range::<i32>(&data)?,
+        DataType::LargeUtf8 => string_offsets_in_range::<i64>(&data)?,
         _ => data.validate_values()?,
     }
-    data.child_data().iter().try_for_each(validate_imported)
+    Ok(data)
 }
 
 /// A string array's offsets (its `len + 1` window) are monotonic and inside the value

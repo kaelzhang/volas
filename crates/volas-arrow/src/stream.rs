@@ -7,9 +7,8 @@ use std::sync::Arc;
 
 use arrow_array::ffi::{from_ffi_and_data_type, FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
-use arrow_array::{ArrayRef, RecordBatch, RecordBatchIterator, RecordBatchOptions, StructArray};
+use arrow_array::{new_empty_array, ArrayRef, RecordBatch, RecordBatchIterator, RecordBatchOptions, StructArray};
 use arrow_schema::{ArrowError, DataType, Field, Schema};
-use arrow_select::concat::concat_batches;
 use volas_core::Column;
 
 use crate::ffi::{check_array, check_schema, validate_imported, SchemaKind};
@@ -60,8 +59,8 @@ pub fn frame_to_c_stream(
 }
 
 /// Consume an Arrow C-Stream capsule payload into `(names, columns)` (the DataFrame
-/// import). All batches are concatenated, so a multi-chunk producer (a pyarrow `Table`)
-/// lands as one column each.
+/// import). A multi-chunk producer (a pyarrow `Table`) lands as one column each, every
+/// batch written into it in turn.
 ///
 /// # Safety
 /// `stream` must be the live `"arrow_array_stream"` capsule payload, not yet consumed.
@@ -95,7 +94,7 @@ pub unsafe fn frame_from_c_stream(
 }
 
 /// Consume a stream with an explicit ownership policy. Conversion layouts and
-/// multi-batch `copy=false` imports may still copy.
+/// multi-batch imports copy (many batches share no buffer to borrow).
 ///
 /// # Safety
 /// `stream` must be live and valid. For `copy=false`, the producer and every alias
@@ -142,7 +141,7 @@ pub unsafe fn frame_from_c_stream_with_copy(
             // pairs with an empty value buffer).
             continue;
         }
-        validate_imported(&data)?;
+        let data = validate_imported(data)?;
         height = height.checked_add(data.len()).ok_or_else(|| {
             ArrowError::InvalidArgumentError("stream row count overflow".into())
         })?;
@@ -156,15 +155,20 @@ pub unsafe fn frame_from_c_stream_with_copy(
         batches.push(RecordBatch::from(StructArray::from(data)));
     }
     let names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
-    let cols = if copy && !batches.is_empty() {
-        (0..names.len()).map(|i| {
+    let cols = match batches.as_slice() {
+        [] => schema.fields().iter().map(|f| column_from_arrow_with_copy(&new_empty_array(f.data_type()), copy))
+            .collect::<Result<Vec<_>, _>>()?,
+        // One batch is borrowed where layouts match (or copied, on request).
+        [batch] => batch.columns().iter().map(|a| column_from_arrow_with_copy(a, copy))
+            .collect::<Result<Vec<_>, _>>()?,
+        // Many batches share no buffer: each column is written once into its owned
+        // snapshot, every batch read through its own buffers and dictionary — never
+        // concatenated first (which would re-key merged dictionaries and decode their
+        // unchecked string values).
+        _ => (0..names.len()).map(|i| {
             let chunks = batches.iter().map(|b| b.column(i).clone()).collect::<Vec<_>>();
             crate::chunks::owned_chunks(&chunks)
-        }).collect::<Result<Vec<_>, _>>()?
-    } else {
-        let batch = concat_batches(&schema, &batches)?;
-        batch.columns().iter().map(|a| column_from_arrow_with_copy(a, copy))
-            .collect::<Result<Vec<_>, _>>()?
+        }).collect::<Result<Vec<_>, _>>()?,
     };
     Ok((names, cols, height))
 }
@@ -182,6 +186,30 @@ unsafe fn stream_error(stream: &mut FFI_ArrowArrayStream, rc: c_int) -> ArrowErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every batch of a stream is read through its own dictionary: two batches whose
+    /// 64-entry dictionaries merge past an `int8` key import, whether borrowing or copying.
+    #[test]
+    fn multi_batch_dictionaries_import_through_their_own_keys() {
+        use arrow_array::{DictionaryArray, Int8Array, StringViewArray};
+        let batch = |prefix: &str| {
+            let values = StringViewArray::from_iter_values((0..64).map(|i| format!("{prefix}{i}")));
+            let column = DictionaryArray::try_new(Int8Array::from(vec![Some(0), None, Some(63)]), Arc::new(values)).unwrap();
+            RecordBatch::try_from_iter([("x", Arc::new(column) as ArrayRef)]).unwrap()
+        };
+        let (a, b) = (batch("a"), batch("b"));
+        for copy in [false, true] {
+            let reader = RecordBatchIterator::new(vec![Ok(a.clone()), Ok(b.clone())], a.schema());
+            let mut stream = FFI_ArrowArrayStream::new(Box::new(reader));
+            let stream: *mut FFI_ArrowArrayStream = &mut stream;
+            // SAFETY: a fresh stream owned by this test.
+            let imported = std::panic::catch_unwind(|| unsafe { frame_from_c_stream_with_copy(stream.cast(), copy) })
+                .expect("an error, not a panic");
+            let (_, cols, height) = imported.unwrap();
+            let cells = (0..height).map(|i| cols[0].is_valid(i).then(|| cols[0].str_at(i)).flatten()).collect::<Vec<_>>();
+            assert_eq!(cells, [Some("a0"), None, Some("a63"), Some("b0"), None, Some("b63")]);
+        }
+    }
 
     #[test]
     fn unsupported_stream_fields_are_rejected_before_requesting_batches() {
