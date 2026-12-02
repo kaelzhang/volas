@@ -219,9 +219,14 @@ pub(super) fn range_flow_plain(location: f64, range: f64, volume: f64) -> f64 {
 
 #[inline(always)]
 fn money_flow_location(high: f64, low: f64, close: f64) -> f64 {
-    let location = (close - low) - (high - close);
+    let location = money_flow_location_plain(high, low, close);
     if location == 0.0 && close != 0.0 { money_flow_location_wide(high, low, close).value() }
     else { location }
+}
+
+#[inline(always)]
+fn money_flow_location_plain(high: f64, low: f64, close: f64) -> f64 {
+    (close - low) - (high - close)
 }
 
 /// Combine the original prices so a cancellation of the high and low can
@@ -420,10 +425,8 @@ pub fn iii(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64>
 /// Intraday intensity with the common numeric fact of its input columns.
 pub fn iii_with(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], fact: Option<volas_core::missing::InputFact>) -> Vec<f64> {
     use volas_core::missing::InputFact;
-    match fact {
-        Some(InputFact::WithinBand) => return iii_bounded::<true>(high, low, close, volume),
-        Some(InputFact::Bounded) => return iii_bounded::<false>(high, low, close, volume),
-        _ => {}
+    if fact.is_some_and(InputFact::is_bounded) {
+        return iii_bounded(high, low, close, volume);
     }
     let reads = |i: usize| [high[i], low[i], close[i], volume[i]];
     missing::map_terms_recover(close.len(), fact == Some(InputFact::Finite), reads, |_, [h, l, c, v]| {
@@ -432,23 +435,18 @@ pub fn iii_with(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], fact: 
     }, |i| money_flow_volume(high[i], low[i], close[i], volume[i]))
 }
 
-/// The band guarantees that a nonzero difference is at least 2⁻⁴⁵². A
-/// close-location numerator is at most 2⁴⁰², so the quotient stays finite.
+/// Keep the bounded calculation vectorizable. The volume bound identifies
+/// outputs that could have come from a rounded tiny quotient. Zero may also
+/// conceal a cancelled close location, so repair from the original OHLCV.
 #[inline(never)]
-fn iii_bounded<const WITHIN_BAND: bool>(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> {
+fn iii_bounded(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> {
     let n = close.len();
-    if WITHIN_BAND {
-        return (0..n).map(|i| {
-            let (h, l, c, v) = (high[i], low[i], close[i], volume[i]);
-            range_flow_plain(money_flow_location(h, l, c), h - l, v)
-        }).collect();
-    }
-    high[..n].iter().zip(&low[..n]).zip(close).zip(&volume[..n]).map(|(((&h, &l), &c), &v)| {
-        let location = money_flow_location(h, l, c);
-        let range = h - l;
-        let flow = crate::range::ratio_product_bounded(location, range, v);
-        std::hint::select_unpredictable(range > 0.0, flow, 0.0)
-    }).collect()
+    let mut out: Vec<_> = high[..n].iter().zip(&low[..n]).zip(close).zip(&volume[..n])
+        .map(|(((&h, &l), &c), &v)| range_flow_plain(money_flow_location_plain(h, l, c), h - l, v))
+        .collect();
+    crate::range::repair_ratio_products::<false>(&mut out, 0, volas_core::missing::INPUT_MAGNITUDE_LIMIT,
+        |i, _| money_flow_volume(high[i], low[i], close[i], volume[i]));
+    out
 }
 
 /// Single-row OBV resume: the value at `row` from `state = [running_obv,
@@ -500,6 +498,17 @@ pub fn ad_resume_one(
 mod tests {
     use super::*;
     use crate::raw::indicators::test_support::*;
+
+    #[test]
+    fn iii_bounded_and_generic_recover_a_tiny_quotient() {
+        let high = 2.0_f64.powi(400);
+        let close = [2.0_f64.powi(-700), 3.0 * 2.0_f64.powi(-675)];
+        let generic = iii(&[high; 2], &[-high; 2], &close, &[high; 2]);
+        let bounded = iii_with(&[high; 2], &[-high; 2], &close, &[high; 2],
+            Some(volas_core::missing::InputFact::Bounded));
+        assert_bits(&generic, &close, "III generic");
+        assert_bits(&bounded, &close, "III bounded");
+    }
 
     /// Empty-series guards: every `*_final_state` declines to carry state for `n == 0`
     /// (the `return None` arms — no first bar to seed from).

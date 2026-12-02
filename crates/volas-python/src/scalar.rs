@@ -588,7 +588,15 @@ impl PyTimestamp {
             return Ok(py.NotImplemented());
         };
         let answer = if aware == self.tz.is_aware() {
-            op.matches(self.ns.cmp(&ns))
+            match op {
+                Eq | Ne if aware && self.ns == ns && ns.rem_euclid(1_000) == 0
+                    && other.is_instance_of::<pyo3::types::PyDateTime>() => {
+                    // Use the same UTC datetime for equality and hashing. Python
+                    // rejects inter-zone equality when the operand's offset depends on fold.
+                    self.utc_datetime(py)?.rich_compare(other, op)?.is_truthy()?
+                }
+                _ => op.matches(self.ns.cmp(&ns)),
+            }
         } else {
             match op {
                 Eq => false,
@@ -608,9 +616,8 @@ impl PyTimestamp {
     /// its nanosecond value — pandas' rule (an equal sub-microsecond
     /// `np.datetime64` hashes by NumPy's own rule, as it does against pandas).
     ///
-    /// An aware instant hashes as the equal UTC `datetime`: one hash per instant,
-    /// whatever its zone. Its local `datetime` would not do — on a DST-repeated wall
-    /// clock (`fold=1`) Python hashes a `datetime` by its first (`fold=0`) offset.
+    /// Aware instants use their UTC `datetime` for hashing and for equality with
+    /// whole-microsecond aware datetimes, including Python's fold rule.
     fn __hash__(&self, py: Python<'_>) -> PyResult<isize> {
         if self.ns.rem_euclid(1_000) != 0 {
             return self.ns.into_pyobject(py)?.hash();

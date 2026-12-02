@@ -95,19 +95,19 @@ pub fn relative_vigor_batch(prices: [&[f64]; 4], n: usize, origin: usize, band: 
 
 fn rvi_line(prices: [&[f64]; 4], n: usize,
     origin: usize, band: Option<bool>, states: &mut impl crate::pass::StateSink) -> (Vec<f64>, bool) {
-    let (mut terms, bounded, positive_ranges) = rvi_differences(prices, band);
+    let (mut terms, bounded) = rvi_differences(prices, band);
     if bounded {
         smooth_differences::<true>(&mut terms);
     } else {
         smooth_differences::<false>(&mut terms);
     }
     let line = if bounded {
-        let mut line = kernels::sma_internal_pair(&terms, n, origin, 3, states, |[a, b]| a / b);
-        // After warm-up a strictly positive range stays normal through both
-        // means. The quotient can only be NaN if both means cancel to zero.
-        if !positive_ranges {
-            rvi_recover_cancellation(&mut line, prices, n);
-        }
+        // The means stay finite after warm-up. Mark windows that need the
+        // same tiny-operand recovery as the generic batch and row paths.
+        let mut line = kernels::sma_internal_pair(&terms, n, origin, 3, states, |pair| {
+            rvi_finite_ratio(pair, true, || f64::NAN)
+        });
+        rvi_recover_cancellation(&mut line, prices, n);
         line
     } else {
         let means = kernels::sma_internal_pair(&terms, n, origin, 3, states, |pair| pair);
@@ -132,7 +132,7 @@ fn rvi_recover_cancellation(line: &mut [f64], prices: [&[f64]; 4], n: usize) {
             if (start.max(flat_through)..=row).all(|i| close[i] == open[i] && high[i] == low[i]) {
                 flat_through = row + 1;
             } else {
-                *ratio = rvi_ratio([0.0; 2], prices, n, row);
+                *ratio = rvi_small(prices, n, row);
             }
         }
     }
@@ -152,21 +152,19 @@ fn smooth_differences<const FINITE: bool>(terms: &mut [[f64; 2]]) {
 
 /// The difference pass already reads every price. Learn the range proof there
 /// and only revisit an IEEE difference that might read a non-finite price.
-fn rvi_differences([open, high, low, close]: [&[f64]; 4], band: Option<bool>) -> (Vec<[f64; 2]>, bool, bool) {
+fn rvi_differences([open, high, low, close]: [&[f64]; 4], band: Option<bool>) -> (Vec<[f64; 2]>, bool) {
     let len = close.len();
     let rows = close.iter().zip(&open[..len]).zip(&high[..len]).zip(&low[..len]);
-    let mut positive_ranges = true;
     if let Some(bounded) = band {
         let diffs = rows.map(|(((&c, &o), &h), &l)| {
             let [co, hl] = [c - o, h - l];
             if bounded {
-                positive_ranges &= hl > 0.0;
                 [co, hl]
             } else {
                 [missing::term(&[c, o], co), missing::term(&[h, l], hl)]
             }
         }).collect();
-        return (diffs, bounded, positive_ranges);
+        return (diffs, bounded);
     }
 
     use volas_core::missing::{INPUT_MAGNITUDE_FLOOR as FLOOR, INPUT_MAGNITUDE_LIMIT as LIMIT};
@@ -177,15 +175,13 @@ fn rvi_differences([open, high, low, close]: [&[f64]; 4], band: Option<bool>) ->
     let mut outside_band = 0;
     let mut diffs = Vec::with_capacity(len);
     diffs.extend(rows.map(|(((&c, &o), &h), &l)| {
-        let range = h - l;
         outside_band |= outside(c) | outside(o) | outside(h) | outside(l);
-        positive_ranges &= range > 0.0;
-        [c - o, range]
+        [c - o, h - l]
     }));
     if outside_band != 0 && volas_core::missing::any_missing(diffs.as_flattened()) {
         settle_differences(&mut diffs, [open, high, low, close]);
     }
-    (diffs, outside_band == 0, positive_ranges)
+    (diffs, outside_band == 0)
 }
 
 #[cold]
@@ -206,9 +202,10 @@ fn rvi_settle(means: Vec<[f64; 2]>, prices: [&[f64]; 4], n: usize) -> Vec<f64> {
 #[inline]
 pub(super) fn rvi_ratio([num, den]: [f64; 2], [open, high, low, close]: [&[f64]; 4], n: usize, row: usize) -> f64 {
     if num.is_finite() && den.is_finite() {
-        return if tiny_ratio(num, den) && n > 0 && row + 1 >= n.saturating_add(3) {
+        let has_window = n > 0 && row >= n.saturating_add(2);
+        return rvi_finite_ratio([num, den], has_window, || {
             rvi_small([open, high, low, close], n, row)
-        } else { num / den };
+        });
     }
     let [num, den] = wide_window_means(n, row, 3, |i, scale| {
         let diff = |l: f64, r: f64| missing::term(&[l, r], l * scale - r * scale);
@@ -218,7 +215,13 @@ pub(super) fn rvi_ratio([num, den]: [f64; 2], [open, high, low, close]: [&[f64];
     num / den
 }
 
+#[inline(always)]
+fn rvi_finite_ratio([num, den]: [f64; 2], has_window: bool, recover: impl FnOnce() -> f64) -> f64 {
+    if tiny_ratio(num, den) && has_window { recover() } else { num / den }
+}
+
 #[cold]
+#[inline(never)]
 fn rvi_small([open, high, low, close]: [&[f64]; 4], n: usize, row: usize) -> f64 {
     let sum = |left: &[f64], right: &[f64]| {
         let weights = [1.0, 2.0, 2.0, 1.0];

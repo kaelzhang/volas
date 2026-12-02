@@ -166,8 +166,8 @@ class Timestamp:
     def __repr__(self) -> str: ...
     def __str__(self) -> str: ...
     def __hash__(self) -> int: ...
-    # An ndarray operand compares element-wise (a bool array); a Series operand defers to
-    # the Series (a bool Series); any other operand gives one bool.
+    # Arrays and Series compare element-wise. A scalar gives one bool.
+    # Aware datetime equality at whole-microsecond precision uses UTC and Python's fold rule.
     @overload
     def __eq__(self, other: npt.NDArray[Any], /) -> npt.NDArray[np.bool_]: ...  # type: ignore[overload-overlap]
     @overload

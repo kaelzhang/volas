@@ -240,7 +240,8 @@ every magnitude a float holds, on every path:
     range and rereads true ranges when their mean is subnormal or rounded to zero,
     including when the input prices have a known upper magnitude bound.
     VR, Vortex, BRAR and Relative Vigor recover the quotient if either side
-    rounded to zero or into the subnormal range. The ACCBANDS factor scales its
+    rounded to zero or into the subnormal range, including in-band Relative Vigor
+    batch and signal calculation. The ACCBANDS factor scales its
     operands by a common power of two and recovers a range erased by fitting;
   - MIKE levels and BBI average at the original scale while their arithmetic fits.
     ALMA uses compensated weight normalisation and scales an overflowing weighted
@@ -258,7 +259,7 @@ every magnitude a float holds, on every path:
   - a *ratio times a factor* (the flows of AD, ADOSC, CMF, III and WVAD, and
     the PVT, NVI and PVI updates, Williams %R and beta's return rescaling)
     changes the order of operations or scales the operands when a quotient
-    overflows. WVAD, RSV and KDJ, SMI, ROCR100, NATR, BRAR, VR, RSI, IMI, ±DI
+    overflows. III, WVAD, RSV and KDJ, SMI, ROCR100, NATR, BRAR, VR, RSI, IMI, ±DI
     and ULTOSC retain the
     quotient's exponent through multiplication when division alone would
     round to a subnormal or to zero. ULTOSC keeps the exponent through its

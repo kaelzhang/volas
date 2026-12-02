@@ -267,6 +267,7 @@ Whole-column assignment broadcasts a zero-dimensional NumPy masked array with
 its dtype and mask intact. Masked cells and arithmetic operands are missing
 values. A masked scalar raises when used in a comparison, as a position or
 as a timestamp.
+For equality and hashing, a whole-microsecond aware `Timestamp` uses its UTC `datetime` equivalent. Both folds of an ambiguous local datetime compare unequal. [Timestamp comparison](https://github.com/kaelzhang/volas/blob/main/PANDAS-DIFFERENCES.md#datetime-is-i64-utc-epoch-nanoseconds)
 Equality compares labels and rejects naive / aware datetime pairs. Constructor
 `columns=` shares directive projection with `df[[...]]`; explicit NumPy `na_value`
 fills use the requested dtype, with each source column retaining its time unit
@@ -286,8 +287,7 @@ The complete directive reference lives in [INDICATORS.md](https://github.com/kae
 covers Volas-exclusive indicators, built-in statistical commands, and
 TA-Lib-compatible directives.
 
-`relative_vigor` recovers ratios lost to cancellation in both weighted means during batch
-calculation and append. [Relative Vigor Index](https://github.com/kaelzhang/volas/blob/main/docs/indicators-volas.md#user-content-indicator-relative_vigor)
+`relative_vigor` recovers ratios when either weighted mean cancels to zero during batch calculation or append. `iii` retains representable money flow when its intermediate quotient underflows. [Indicator arithmetic](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)
 
 # Contributing & feedback
 

@@ -260,7 +260,7 @@ pub(super) fn dispatch(
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
             let volume = ops.f64(3, "volume")?;
-            f64col(ind::iii_with(&high, &low, &close, &volume, ops.input_fact_with_floor()))
+            f64col(ind::iii_with(&high, &low, &close, &volume, ops.input_fact()))
         }
         ("kcw", _) => {
             let high = ops.f64(0, "high")?;
