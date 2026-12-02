@@ -86,6 +86,15 @@ fn noncanonical_nan_inputs_are_missing_before_output_publication() {
 }
 
 #[test]
+fn wma_treats_the_buffer_poison_payload_as_missing_input() {
+    let close = [1.0, f64::from_bits(0x7ff8_0000_dead_beef), 2.0, 3.0];
+    let averages = ind::wma(&close, 1, 0);
+    assert_eq!(averages[0], 1.0);
+    assert_eq!(averages[1].to_bits(), f64::NAN.to_bits());
+    assert_eq!(averages[2..], [2.0, 3.0]);
+}
+
+#[test]
 fn price_admission_forms_finite_overflow_in_range_and_keeps_signed_zero() {
     // the price of a bar of finite prices is a number though their sum overflows
     let x = [f64::MAX, -f64::MAX, -0.0, 1.0];

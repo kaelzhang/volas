@@ -241,13 +241,12 @@ pub fn trima_pass[S: crate::pass::StateSink](data: &[f64], period: usize, origin
             Slide::append_components(out, [ahead], ahead_bad, origin + i + 1);
         });
     }
-    if clean && sum1.value().is_finite() && sum2.value().is_finite() {
+    if clean && sum1.value().is_finite() && crate::range::finite_means(&out, period - 1) {
         return out;
     }
     states.restart();
-    // A non-finite row entered: fall back to the reference composition this fused pass
-    // is bit-identical to. Both SMAs are window-local (see `crate::guard`), so a bad
-    // row reaches only the windows holding it.
+    // Re-run the reference composition with guarded mean read-outs. Both SMAs
+    // are window-local, so a missing row only reaches windows that hold it.
     trima_composed(data, period, origin, states)
 }
 }
