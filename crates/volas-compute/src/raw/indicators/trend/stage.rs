@@ -162,6 +162,10 @@ impl MaStage {
 
 
 impl RecursiveKind {
+    fn is_ema_identity(self, period: usize) -> bool {
+        self == Self::Ema && period == 1
+    }
+
     fn kernel_len(self) -> usize {
         match self {
             Self::Ema => 1,
@@ -205,6 +209,11 @@ impl RecursiveKind {
         next[0] = (seen + 1).min(seed) as f64;
         if seen + 1 < seed { return Some(f64::NAN); }
         let kernel = &mut next[1..];
+        if self.is_ema_identity(p) {
+            let value = tail[seed];
+            kernel[0] = value;
+            return Some(value);
+        }
         if seen < seed {
             let data = &tail[1..];
             let captured = match self {
@@ -235,7 +244,9 @@ impl RecursiveKind {
         use crate::pass::States;
         use crate::missing::{CompleteRows, Input};
         let rows = CompleteRows::of(&[Input::new(data)]);
+        let identity = self.is_ema_identity(p);
         if !S::CAPTURE {
+            if identity { return Some(rows.scatter(data.len(), rows.gather(data).into_owned())); }
             // A value-only pass needs no terminal-state publications. Preserve the
             // raw kernel's NaN warm-up prefix without a second output allocation — for
             // a kernel that skips such a prefix itself; a prefix containing infinity,
@@ -253,6 +264,7 @@ impl RecursiveKind {
         marks.sort_unstable(); marks.dedup();
         let mut raw = States { marks, ..States::default() };
         let result = match self {
+            Self::Ema if identity => input.to_vec(),
             Self::Ema => kernels::sma_seeded_pass(input, p, kernels::ema_step(p), &mut raw),
             Self::Dema => super::dema_pass(input, p, &mut raw),
             Self::Tema => super::tema_pass(input, p, &mut raw),
@@ -264,9 +276,11 @@ impl RecursiveKind {
         let mut kernels = raw.points.cursor();
         for end in states.marks().to_vec().into_iter().filter(|&end| end + 1 < data.len()).chain(data.len().saturating_sub(1).max(1)..=data.len()) {
             let count = rows.before(end);
-            let kernel = if count == input.len() { raw.after.as_deref() } else if count + 1 == input.len() { raw.before.as_deref() } else { kernels.seek(count) };
             let state = if count >= seed {
-                let kernel = kernel?;
+                let kernel = if identity { &input[count - 1..count] }
+                    else if count == input.len() { raw.after.as_deref()? }
+                    else if count + 1 == input.len() { raw.before.as_deref()? }
+                    else { kernels.seek(count)? };
                 let mut state = vec![seed as f64];
                 state.extend_from_slice(kernel);
                 state.extend(std::iter::repeat_n(0.0, (seed + 1).saturating_sub(count)));

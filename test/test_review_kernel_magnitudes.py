@@ -119,6 +119,16 @@ def test_stochastic_momentum_keeps_its_subnormal_half_width():
     _assert_last(data, 'stoch_momentum:1,1', 100., prefix=2, exact=True)
 
 
+@pytest.mark.parametrize('directive', ['stoch_momentum:1,1', 'stoch_momentum.signal:1,1,1'])
+def test_unsmoothed_stochastic_momentum_preserves_a_narrow_range_after_a_wide_one(directive):
+    large = 2. ** 1000
+    data = dict(high=np.array([large, 8 * Q, 3 * Q, 8 * Q]),
+                low=np.zeros(4), close=np.array([large / 2, 6 * Q, 3 * Q, 2 * Q]))
+    batch = _run(data, directive)
+    assert_exact(batch, np.array([0., 50., 100., -50.]))
+    _assert_paths_match(directive, data, batch, 1)
+
+
 @pytest.mark.parametrize('directive', ['rsi:1', 'cmo:1', 'tsi:1,1'])
 def test_period_one_oscillator_leaves_its_historical_large_scale(directive):
     _assert_last(_bars([1e308, -1e308, 0., 1e-310]), directive, 100., prefix=2, exact=True)

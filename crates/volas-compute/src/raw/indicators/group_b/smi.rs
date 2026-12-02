@@ -57,10 +57,7 @@ fn step_prices(prices: [f64; 3], d: usize, signal: Option<usize>, row: usize, st
         return step_lowered(prices, ema, signal, row, state, next);
     }
     if small_difference(values[1]) && can_raise(prices) {
-        let mut raised = state.to_vec();
-        change_units(&mut raised[..4 * len], len, range::raise);
-        raised[end] = -1.0;
-        if raised[..4 * len].iter().all(|x| !x.is_infinite()) {
+        if let Some(raised) = raise_price_state(state, len, d) {
             return continue_raised(prices, ema, d, signal, row, &raised, next);
         }
     }
@@ -75,6 +72,25 @@ fn small_difference(width: f64) -> bool {
 
 fn can_raise(prices: [f64; 3]) -> bool {
     prices.iter().all(|x| x.abs() <= range::lower(f64::MAX / 4.0) || x.is_nan())
+}
+
+#[cold]
+#[inline(never)]
+fn raise_price_state(state: &[f64], len: usize, d: usize) -> Option<Vec<f64>> {
+    let mut raised = state.to_vec();
+    let stages = &mut raised[..4 * len];
+    if d == 1 {
+        // These stages are identities. The prior price words cannot contribute
+        // to the next value, so they cannot stop us raising its small prices.
+        stages.fill(0.0);
+    } else {
+        change_units(stages, len, range::raise);
+        if stages.iter().any(|x| x.is_infinite()) {
+            return None;
+        }
+    }
+    raised[state.len() - 1] = -1.0;
+    Some(raised)
 }
 
 #[cold]
