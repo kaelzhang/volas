@@ -17,7 +17,7 @@ df = DataFrame.from_pandas(pandas_df)   # pandas.DataFrame -> volas DataFrame
 
 ### DataFrame.from_arrow(data, copy=False) -> DataFrame
 
-**volas 独有的静态方法**——从任何实现 Arrow **C-Stream** 协议（`__arrow_c_stream__`）的对象构造 `DataFrame`：`pyarrow.Table` / `RecordBatch` / `RecordBatchReader`、polars `DataFrame` 等。默认 `copy=False` 借用匹配的数值与密集 ns-datetime 缓冲区，结果带一个全新的 `RangeIndex`；`copy=True` 创建 owned 快照，多 chunk 来源直接写入最终缓冲区。Arrow 数据不可变；在任何导入对象或视图存活期间，生产方及所有别名都不得再写借用内存。需转换的布局与多 chunk 来源仍会复制。生产方的数组在其值被使用之前先校验：格式错误的数组（缓冲区个数或对齐不符、offsets 越界或非单调、字符串视图越出其缓冲区、非空字符串不是合法 UTF-8）抛出 `ValueError`；缓冲区实际有多大无法校验，由生产方保证，见 [Arrow 导入的信任边界](#arrow-导入的信任边界)。Arrow 中 null 字符串槽位的字节未作规定，volas 从不读取它们。
+**volas 独有的静态方法**——从任何实现 Arrow **C-Stream** 协议（`__arrow_c_stream__`）的对象构造 `DataFrame`：`pyarrow.Table` / `RecordBatch` / `RecordBatchReader`、polars `DataFrame` 等。默认 `copy=False` 借用匹配的数值与密集 ns-datetime 缓冲区，结果带一个全新的 `RangeIndex`；`copy=True` 创建 owned 快照，多 chunk 来源直接写入最终缓冲区。Arrow 数据不可变；在任何导入对象或视图存活期间，生产方及所有别名都不得再写借用内存。需转换的布局与多 chunk 来源仍会复制。生产方的数组在其值被使用之前先校验：格式错误的数组（缓冲区个数或对齐不符、offsets 越界或非单调、字符串视图越出其缓冲区、非空字符串不是合法 UTF-8）抛出 `ValueError`；缓冲区实际有多大无法校验，由生产方保证，见 [Arrow 导入的信任边界](#arrow-导入的信任边界)。Arrow 中 null 字符串槽位的字节未作规定，volas 从不读取它们。一个帧最多容纳 2⁶⁰ − 1 行（这样每行一个 8 字节单元仍能放进一次分配）：没有列的来源只声明行数而不带任何缓冲区，超过这个上限时抛出 `ValueError`。
 
 - **data** Arrow 来源——任何实现 `__arrow_c_stream__` 的对象。
 

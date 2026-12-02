@@ -771,15 +771,18 @@
 
     #[test]
     fn replacement_before_an_unmaterializable_tail_preserves_write_metadata() {
-        let index = Index::new(None, IndexKind::Range { start: 0, len: i64::MAX as usize + 1 }).unwrap();
+        // the range ends on the label the rows replace; the rows after the replacement
+        // are one more than a frame holds, refused before anything is written
+        let len = crate::MAX_ROWS;
+        let index = Index::new(None, IndexKind::Range { start: i64::MAX - (len as i64 - 1), len }).unwrap();
         let mut target = DataFrame::new(vec![], vec![], Some(index)).unwrap();
         target.invalidate_computed_on_write("close");
         let before_stale = target.stale_by;
         let before_index = Arc::clone(target.index());
         let rows = DataFrame::new(vec![], vec![],
             Some(Index::new(None, IndexKind::Int64(vec![i64::MAX, -1].into())).unwrap())).unwrap();
-        assert!(matches!(target.append(&rows), Err(VolasError::Overflow(_))));
+        assert!(matches!(target.append(&rows), Err(VolasError::Value(m)) if m.contains("a frame holds at most")));
         assert_eq!(target.stale_by, before_stale);
         assert!(Arc::ptr_eq(target.index(), &before_index));
-        assert_eq!(target.height(), i64::MAX as usize + 1);
+        assert_eq!(target.height(), len);
     }

@@ -129,6 +129,7 @@ fn assemble<'py, T: Element>(
     cols: &[Column],
     write: impl Fn(&Column, Slots<'_, T>),
 ) -> PyResult<Bound<'py, PyAny>> {
+    crate::numpy_export::admit_shape(&shape, std::mem::size_of::<T>())?;
     let output = PyArrayDyn::<T>::zeros(py, shape, false);
     {
         let mut owned = output.readwrite();

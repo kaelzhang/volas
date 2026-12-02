@@ -16,6 +16,18 @@ pub(crate) fn array_dtype(py: Python<'_>, dtype: Option<Py<PyAny>>, copy: Option
     dtype.map(|dt| py.import("numpy")?.call_method1("dtype", (dt,))?.str()?.extract()).transpose()
 }
 
+/// NumPy makes an array only when the bytes of its non-empty dimensions fit an
+/// `npy_intp`, and rust-numpy does not check the array NumPy hands back: a shape past
+/// that bound is refused here, before any array is made. Only a dimension no memory
+/// backs reaches it — the rows of a zero-column frame, at most [`volas_core::MAX_ROWS`].
+pub(crate) fn admit_shape(shape: &[usize], itemsize: usize) -> PyResult<()> {
+    let bytes = shape.iter().filter(|&&d| d != 0).try_fold(itemsize, |bytes, &d| bytes.checked_mul(d));
+    if bytes.is_some_and(|bytes| bytes <= isize::MAX as usize) {
+        return Ok(());
+    }
+    Err(PyValueError::new_err(format!("a {shape:?} array of {itemsize}-byte cells is more than NumPy can hold")))
+}
+
 pub(crate) struct NumpyExport<'py>(pub(crate) Python<'py>);
 impl<'py> ColumnExport for NumpyExport<'py> {
     type Output = PyResult<Bound<'py, PyAny>>;
@@ -50,4 +62,20 @@ pub(crate) fn string_array<'py>(py: Python<'py>, v: &StrBuffer, valid: &Validity
     let kwargs = PyDict::new(py);
     kwargs.set_item("dtype", "object")?;
     py.import("numpy")?.call_method("array", (list,), Some(&kwargs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::admit_shape;
+    use volas_core::MAX_ROWS;
+
+    #[test]
+    fn a_shape_is_admitted_while_its_bytes_fit_numpy() {
+        for (shape, itemsize) in [(&[MAX_ROWS, 0][..], 8), (&[0, MAX_ROWS][..], 8), (&[0, 0][..], 16), (&[MAX_ROWS][..], 8)] {
+            assert!(admit_shape(shape, itemsize).is_ok(), "{shape:?}");
+        }
+        for (shape, itemsize) in [(&[MAX_ROWS + 1, 0][..], 8), (&[MAX_ROWS, 0][..], 16), (&[1 << 62, 4][..], 8), (&[0, usize::MAX][..], 1)] {
+            assert!(admit_shape(shape, itemsize).is_err(), "{shape:?}");
+        }
+    }
 }

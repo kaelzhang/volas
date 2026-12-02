@@ -494,6 +494,7 @@ impl PyDataFrame {
             )
         });
         if all_numeric {
+            crate::numpy_export::admit_shape(&[df.height(), cols.len()], std::mem::size_of::<f64>())?;
             let (data, h, w) = df.to_row_major_f64();
             let arr = ndarray::Array2::from_shape_vec((h, w), data)
                 .map_err(|e| PyValueError::new_err(e.to_string()))?
@@ -506,6 +507,7 @@ impl PyDataFrame {
         // each cell into a Python `Timestamp` then let NumPy re-coerce it, which
         // truncated ns and failed outright on a NaT cell.
         if cols.iter().all(|c| matches!(c.view(), ColumnView::Datetime(_))) {
+            crate::numpy_export::admit_shape(&[df.height(), cols.len()], std::mem::size_of::<i64>())?;
             let (data, h, w) = df.to_row_major_i64();
             let arr = ndarray::Array2::from_shape_vec((h, w), data)
                 .map_err(|e| PyValueError::new_err(e.to_string()))?

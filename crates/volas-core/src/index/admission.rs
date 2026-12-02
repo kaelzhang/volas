@@ -106,7 +106,8 @@ impl RowPlan<'_> {
 impl<'rows> IndexInput<'_, 'rows> {
     pub(crate) fn range_step(&self) -> Result<Option<RangeStep>> {
         let (IndexKind::Range { start, len }, IndexKind::Range { start: 0, len: added }) = (&self.target.kind, &self.rows.kind) else { return Ok(None); };
-        let total = len.checked_add(*added).ok_or_else(|| VolasError::Overflow("range index length overflow".into()))?;
+        // admitted lengths: their sum cannot wrap
+        let total = len + added;
         validate_range(*start, total)?;
         Ok(Some(RangeStep { len: total, added: *added }))
     }
@@ -208,20 +209,16 @@ impl Index {
         let mut plan = AppendPlan { labels, replaces, compact: 0, next: None };
         let added = plan.appended();
         let mut compact = 0;
-        if matches!(self.kind, IndexKind::Range { .. } | IndexKind::Int64(_)) {
-            let count = self.len().saturating_add(added);
-            if !matches!(&plan.labels.labels, Labels::Range { unlabelled: true, .. })
-                && count > isize::MAX as usize / std::mem::size_of::<i64>() {
-                return Err(integer_capacity_error(count));
-            }
-        }
+        // The rows after the append are a height a frame can have (both counts are
+        // admitted ones, so the sum cannot wrap): a range's are unbacked, an integer
+        // index's are materialized as labels.
+        admit_rows(self.len() + added)?;
         match &plan.labels.labels {
             Labels::Range { len, unlabelled: true, .. } => {
                 match &self.kind {
                     IndexKind::Range { start, len: held } => {
-                        let total = held.checked_add(*len).ok_or_else(|| VolasError::Overflow("range index length overflow".into()))?;
                         // The same range invariant as explicit construction.
-                        validate_range(*start, total)?;
+                        validate_range(*start, held + len)?;
                         if *len > 0 { plan.next = Some((*start as i128 + *held as i128) as i64); }
                     }
                     IndexKind::Int64(v) => {
@@ -231,8 +228,6 @@ impl Index {
                                 else { VolasError::Value(format!("cannot append unlabelled rows: the next label {dup} is already in the index (label the rows explicitly)")) });
                         }
                         if from > 0 && self.continuation_clash(*len, 0..from).is_some() { compact = from; }
-                        let count = self.len().saturating_add(added);
-                        if count > isize::MAX as usize / std::mem::size_of::<i64>() { return Err(integer_capacity_error(count)); }
                     }
                     _ => unreachable!("kind admitted"), // LCOV_EXCL_LINE
                 }

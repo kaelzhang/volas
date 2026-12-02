@@ -326,6 +326,8 @@ counts or alignment, offsets out of range or not monotonic, a string view outsid
 string that is not valid UTF-8) raises `ValueError`. How much memory backs each buffer cannot be checked
 and is the producer's guarantee: see the [Arrow import trust boundary](interop.md#arrow-import-trust-boundary).
 A null string slot's bytes are unspecified in Arrow and are never read.
+A frame holds at most 2⁶⁰ − 1 rows (every row of an 8-byte cell then fits one allocation): a source
+with no columns names its row count without any buffer, and one past that bound raises `ValueError`.
 
 - **data** the Arrow source — any object implementing `__arrow_c_stream__`.
 - **copy** keyword-only `bool = False`. `True` takes an owned snapshot, including multi-chunk sources. `False` borrows matching numeric and dense ns-datetime buffers. Arrow data is immutable. The producer and every alias must never write borrowed memory again while any imported object or view survives. Other layouts, and multi-chunk sources, copy.

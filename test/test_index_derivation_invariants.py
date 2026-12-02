@@ -104,11 +104,13 @@ def test_readme_grouped_reductions_describe_rowgroups():
 def test_range_append_capacity_error_keeps_index_columns_and_cache():
     import pandas as pd
 
-    source = volas.DataFrame.from_pandas(pd.DataFrame(index=pd.RangeIndex(1 << 60)))
+    # with the target's row, as many rows as a frame holds (2**60 - 1): the column
+    # cannot grow to them
+    source = volas.DataFrame.from_pandas(pd.DataFrame(index=pd.RangeIndex((1 << 60) - 2)))
     target = volas.DataFrame({"x": [1.0]})
     target["ma:1@x"]
     before = target.copy()
-    with pytest.raises(OverflowError, match="capacity"):
+    with pytest.raises(OverflowError, match="cannot reserve column growth"):
         target.append(source)
     assert target.shape == before.shape == (1, 2)
     assert target.equals(before)
