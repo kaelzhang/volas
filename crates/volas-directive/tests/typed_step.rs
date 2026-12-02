@@ -86,3 +86,25 @@ fn zero_literals_keep_their_integer_or_float_sign_in_continuations() {
         }
     }
 }
+
+#[test]
+fn a_scalar_resume_rejects_nonnumeric_columns_even_at_missing_rows() {
+    use volas_core::DType;
+
+    let node = parse("ema:2@x").unwrap();
+    let data = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![2.0; 12])], None).unwrap();
+    let state = initial_state(&data, &node, 11).unwrap();
+    for dtype in [DType::Utf8, DType::Datetime] {
+        let frame = DataFrame::new(vec!["x".into()], vec![Column::na_of(dtype, 12)], None).unwrap();
+        let got = execute_resume_step(&frame, &node, &state, (11, 0), &mut state.clone());
+        assert_eq!(got, None, "{dtype}");
+    }
+}
+
+#[test]
+fn negating_a_float_chain_keeps_single_row_resume() {
+    let data = Column::f64(vec![1.0; 12]);
+    for directive in ["-(ema:2)", "-(ema:2 + ema:3)"] {
+        check(directive, &data, &data);
+    }
+}

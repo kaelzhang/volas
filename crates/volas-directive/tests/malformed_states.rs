@@ -54,7 +54,7 @@ fn a_state_out_of_its_frame_is_declined_never_read_past_its_end() {
                     let mut next = words.clone();
                     let _ = execute_resume_step(&frame, &node, &words, (CUT, 0), &mut next);
                     let cp = volas_core::Checkpoint { at: CUT - 1, state: Some(words.clone().into()), raw: Vec::new() };
-                    let _ = replay(&frame, &node, &cp, ROWS);
+                    let _ = replay(&frame, &node, &cp, ROWS, frame.origin());
                 };
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
                     failures.push(format!("{text}: a state of {} words ({:?}…) at {}", words.len(), &words[..words.len().min(8)], RAISED.lock().unwrap()));
@@ -128,7 +128,7 @@ fn a_kernel_part_of_another_shape_is_never_read_out_of_bounds() {
                             let mut next = words.clone();
                             let _ = execute_resume_step(&data.frame, &node, &words, (CUT, 0), &mut next);
                             let cp = volas_core::Checkpoint { at: CUT - 1, state: Some(words.clone().into()), raw: Vec::new() };
-                            let _ = replay(&data.frame, &node, &cp, ROWS);
+                            let _ = replay(&data.frame, &node, &cp, ROWS, data.frame.origin());
                         };
                         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
                             failures.push(format!("{text} on {}: a kernel part of {len} × {fill} (its own is {own} words) at {}", data.name, RAISED.lock().unwrap()));

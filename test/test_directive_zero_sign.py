@@ -64,3 +64,11 @@ def test_a_cached_column_keeps_its_sign_across_a_refresh(directive):
     df.append({k: v[10] for k, v in data.items()})
     full = volas.DataFrame({k: v[:11] for k, v in data.items()}).exec(directive, dtype='float64')
     assert _same_bits(df[directive], full)
+
+
+@pytest.mark.parametrize('literal, canonical, infinity', [('.0', '0', np.inf),
+                                                         ('-.0', '-0.0', -np.inf)])
+def test_leading_dot_zero_accepts_both_signs(literal, canonical, infinity):
+    spelling = f'close/{literal}'
+    assert FRAME[spelling].iloc[0] == infinity
+    assert volas.directive_stringify(spelling) == f'close/{canonical}'

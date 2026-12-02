@@ -203,3 +203,18 @@ fn price_and_aroon_calls_learn_owned_input_facts() {
     }
     assert!(unknown.is_empty(), "facts still unknown: {}", unknown.join(", "));
 }
+
+#[test]
+fn borrowed_nonfinite_rows_have_no_finiteness_guarantee() {
+    let df = frame();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let values = [1.0, bad, 3.0];
+        let mut slots = [None; super::SLOTS];
+        slots[0] = Some(values.as_slice());
+        let ops = Operands::borrowed(&df, &[], 0, slots);
+        assert_eq!(ops.f64(0, "close").unwrap()[1].to_bits(), bad.to_bits());
+        assert_eq!(ops.known_input_fact(), None);
+        assert!(!ops.clean(), "{bad:?}");
+        assert!(!ops.all_finite(), "{bad:?}");
+    }
+}

@@ -53,19 +53,19 @@ fn a_replay_over_a_frame_missing_the_rows_it_reads_declines() {
         // every lead shorter than the rows it reads: declined, never a wrong column
         for lead in 0..need {
             let short = df.slice_data(CUT - lead, ROWS);
-            if let Some((got, _)) = replay(&short, &node, &cp, short.height()) {
+            if let Some((got, _)) = replay(&short, &node, &cp, short.height(), df.origin()) {
                 assert_eq!(bits(&got), whole[CUT..], "{text}: a replay with {lead} of {need} lead rows");
                 panic!("{text}: a replay with {lead} of {need} lead rows must decline");
             }
         }
         // the rows it reads: exact, and so is the replay continued from its checkpoint
         let held = df.slice_data(CUT - need, ROWS);
-        let (got, next) = replay(&held, &node, &cp, held.height()).unwrap_or_else(|| panic!("{text}: declined with its lead"));
+        let (got, next) = replay(&held, &node, &cp, held.height(), df.origin()).unwrap_or_else(|| panic!("{text}: declined with its lead"));
         assert_eq!(bits(&got), whole[CUT..], "{text}");
         assert_eq!(next.at, ROWS - 1);
         let mid = CUT + 17;
-        let (head, cp2) = replay(&held, &node, &cp, mid - (CUT - need)).unwrap();
-        let (tail, _) = replay(&df.slice_data(mid - need, ROWS), &node, &cp2, ROWS - (mid - need)).unwrap();
+        let (head, cp2) = replay(&held, &node, &cp, mid - (CUT - need), df.origin()).unwrap();
+        let (tail, _) = replay(&df.slice_data(mid - need, ROWS), &node, &cp2, ROWS - (mid - need), df.origin()).unwrap();
         let joined: Vec<_> = bits(&head).into_iter().chain(bits(&tail)).collect();
         assert_eq!(joined, whole[CUT..], "{text}: chained");
     }
@@ -134,7 +134,7 @@ fn a_replay_over_no_rows_keeps_the_directives_dtype() {
         assert_eq!(execute(&df, &node).unwrap().dtype(), dtype, "{text}");
         let cp = capture(&df, &node, CUT).unwrap();
         let rest = df.slice_data(CUT - operands(text), ROWS);
-        let (none, same) = replay(&rest, &node, &cp, operands(text)).unwrap();
+        let (none, same) = replay(&rest, &node, &cp, operands(text), df.origin()).unwrap();
         assert_eq!((none.len(), none.dtype(), same.at), (0, dtype, cp.at), "{text}");
     }
 }

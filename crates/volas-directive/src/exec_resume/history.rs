@@ -56,23 +56,30 @@ pub fn checkpoints(df: &DataFrame, node: &Ast, states: Vec<(usize, volas_core::S
     }).collect()
 }
 
-pub fn replay(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize) -> Option<(Column, Checkpoint)> {
-    replay_for(df, node, cp, end, super::prefix::Use::Preserve)
+/// Replay through the frame's row `end - 1` and preserve its boundary state.
+/// `since` is the absolute first row of the directive's history.
+pub fn replay(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize, since: usize) -> Option<(Column, Checkpoint)> {
+    replay_for(df, node, cp, end, since, super::prefix::Use::Preserve)
 }
 
 /// Recompute the suffix from a retained boundary and return its live terminal
-/// states. Each run chooses its stages from the rows it reads.
-pub fn replay_live(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize) -> Option<(Column, Vec<f64>, Vec<f64>)> {
+/// states, which may be absent in warm-up. Each run chooses its stages from the
+/// rows it reads. `since` is the absolute first row of the directive's history.
+pub fn replay_live(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize, since: usize) -> Option<super::WithStates> {
     let run = |end| {
-        let (values, point) = replay_for(df, node, cp, end, super::prefix::Use::Values)?;
-        Some((values, super::prefix::live(node, point.state?.to_vec())?))
+        let (values, point) = replay_for(df, node, cp, end, since, super::prefix::Use::Values)?;
+        let state = match point.state {
+            Some(words) => Some(super::prefix::live(node, words.to_vec())?),
+            None => None,
+        };
+        Some((values, state))
     };
     let (_, before) = run(end.checked_sub(1)?)?;
     let (values, after) = run(end)?;
     Some((values, after, before))
 }
 
-fn replay_for(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize, prefix: super::prefix::Use) -> Option<(Column, Checkpoint)> {
+fn replay_for(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize, since: usize, prefix: super::prefix::Use) -> Option<(Column, Checkpoint)> {
     if !supported(node) { return None; }
     let first = (cp.at + 1).checked_sub(df.origin())?;
     if first > end || end > df.height() { return None; }
@@ -82,7 +89,14 @@ fn replay_for(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize, prefix: s
         return Some((none, cp.clone()));
     }
     if let Some(state) = &cp.state {
-        let (values, state) = super::resume::resume_for(df, node, state, first..end, 0, prefix)?;
+        // A lead kept by another directive may predate this history. Those rows
+        // cannot warm up the replay's stateless operands.
+        let skip = since.saturating_sub(df.origin());
+        let rows = first.checked_sub(skip)?..end - skip;
+        let retained = (skip > 0).then(|| df.slice_data(skip, end));
+        let (values, state) = super::resume::resume_for(
+            retained.as_ref().unwrap_or(df), node, state, rows, since, prefix,
+        )?;
         return Some((values, Checkpoint { at: df.origin() + end - 1, state: Some(state.into()), raw: Vec::new() }));
     }
     let held = cp.raw.first()?.1.len();

@@ -189,7 +189,7 @@ fn persisted_anchor_states_share_one_framed_word_pool() {
         }
         let cp=anchors[0].clone();
         drop(anchors);
-        let (_,replayed)=volas_directive::exec::replay(&df,&node,&cp,1200).unwrap();
+        let (_,replayed)=volas_directive::exec::replay(&df,&node,&cp,1200,df.origin()).unwrap();
         let expected=volas_directive::exec::initial_state(&df,&node,1200).unwrap();
         assert_eq!(format!("{:?}",replayed.state.unwrap()),format!("{expected:?}"),"{text}");
     }
@@ -234,4 +234,33 @@ fn anchor_boundaries_before_a_long_seed_remain_resumable() {
             }
         }
     }
+}
+
+#[test]
+fn a_short_first_anchor_replays_when_the_frame_holds_its_nonzero_history_start() {
+    use volas_directive::exec::{execute_for_cache, initial_state};
+
+    let mut frame = closes(620).with_origin(511);
+    let close = frame.column("close").unwrap().to_f64_vec();
+    frame.set_column("high", Column::f64(close.iter().map(|x| x + 1.0).collect())).unwrap();
+    frame.set_column("low", Column::f64(close.iter().map(|x| x - 1.0).collect())).unwrap();
+    let text = "ema:5@(willr:5)";
+    let node = parse(text).unwrap();
+    assert_eq!(node.operand_rows(), 4);
+    let (column, state, before, anchors) = execute_for_cache(&frame, &node).unwrap();
+    assert_eq!(anchors[0].at, frame.origin());
+    assert!(anchors[0].state.is_some());
+    frame.set_column(text, column).unwrap();
+    frame.set_computed(text, std::sync::Arc::new((*node).clone()), volas_directive::lookback::reach(&node));
+    frame.set_computed_states(text, state, before);
+    frame.keep_computed_anchors(text, anchors);
+
+    let end = 17;
+    let absolute = frame.origin() + end - 1;
+    let want = initial_state(&frame, &node, end).unwrap();
+    let want_before = initial_state(&frame, &node, end - 1).unwrap();
+    let boundary = Replayer.boundary(&frame, text, end).expect("the frame holds the start of the history");
+    assert_eq!(boundary.at, absolute);
+    assert_eq!(boundary.state.unwrap().to_vec(), want);
+    assert_eq!(volas_directive::states_at(&frame, text, end), Some((want, Some(want_before))));
 }
