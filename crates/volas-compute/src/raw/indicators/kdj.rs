@@ -108,7 +108,7 @@ pub fn kdj_final_state(
     want_d: bool,
 ) -> Option<Vec<f64>> {
     let n = close.len();
-    if n == 0 {
+    if n == 0 || period_rsv == 0 || period_k == 0 || period_d == 0 || high.len() != n || low.len() != n {
         return None;
     }
     let rsv = kdj_rsv(high, low, close, period_rsv);
@@ -145,7 +145,7 @@ pub fn kdj_resume(
     let n = close.len();
     let state_len = if matches!(line, KdjLine::K) { 1 } else { 2 };
     if period_rsv == 0 || period_k == 0 || period_d == 0 || from == 0 || from > n
-        || from < period_rsv - 1 || state.len() != state_len {
+        || from < period_rsv - 1 || state.len() != state_len || high.len() != n || low.len() != n {
         return None;
     }
     let lo = from + 1 - period_rsv;

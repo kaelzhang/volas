@@ -106,7 +106,7 @@ volas_core::fma_dispatch! {
 /// `n`-sum over the window of carried ratios plus the new one; the state as of the row is
 /// written into `next`. Returns `sum` (`mean·n`). The one step of the Vec and scalar resumes.
 fn mass_index_step(prices: [f64; 2], n: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    let mut stages = Scaled::from_state(state);
+    let mut stages = Scaled::from_state(state)?;
     let ratio = advance_emas(&mut stages, prices);
     let ring = &state[MASS_RATIOS..MASS_RATIOS + n]; // the ratios of rows `row-n .. row-1`
     let term = |j: usize| if j == row { ratio } else { ring[j + n - row] };
@@ -131,15 +131,16 @@ pub fn mass_index_resume(
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     let len = high.len();
-    if n == 0 || from < n || from > len || state.len().checked_sub(MASS_RATIOS) != Some(n) {
+    if n == 0 || from < n || from > len || low.len() != len || state.len().checked_sub(MASS_RATIOS) != Some(n) {
         return None; // not this kernel's state: the caller recomputes in full
     }
-    if from == len {
-        return Some(state.to_vec());
-    }
-    let mut stages = Scaled::<2>::from_state(state);
+    let mut stages = Scaled::<2>::from_state(state)?;
     let mut slide = [0.0; kernels::SMA_STATE];
     slide.copy_from_slice(&state[STAGE_WORDS..MASS_RATIOS]);
+    if from == len {
+        crate::guard::Slide::<1>::from_state(&slide)?;
+        return Some(state.to_vec());
+    }
     let mut next = slide;
     // Batch continuation keeps a contiguous history rather than shifting the
     // carried n-row window after every value, as the scalar ABI requires.
@@ -175,7 +176,7 @@ pub fn mass_index_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if row >= high.len() || n == 0 || row < n || state.len() != MASS_RATIOS + n || next.len() != state.len() {
+    if row >= high.len() || low.len() != high.len() || n == 0 || row < n || state.len().checked_sub(MASS_RATIOS) != Some(n) || next.len() != state.len() {
         return None;
     }
     mass_index_step([high[row], low[row]], n, row, state, next)

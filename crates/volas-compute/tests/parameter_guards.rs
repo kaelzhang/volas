@@ -82,3 +82,89 @@ fn a_large_valid_window_does_not_overflow_its_deque_position() {
     assert_eq!(w::min(&[4.,3.,2.,1.], usize::MAX - 1, 1).unwrap(), [4.,3.,2.,1.]);
     assert_eq!(w::max(&[1.,2.,3.,4.], usize::MAX - 1, 1).unwrap(), [1.,2.,3.,4.]);
 }
+
+#[test]
+fn zero_period_resumes_decline_before_writing() {
+    use volas_compute::raw::indicators as ind;
+    let data = [1., 2., 3., 4.];
+    let mut rejected = Vec::new();
+    let mut out = vec![42.0];
+    for (name, result) in [
+        ("rsi", ind::rsi_resume(&data, 0, 3, &[1., 1., 0.], &mut out)),
+        ("cmo", ind::cmo_resume(&data, 0, 3, &[1., 1., 0.], &mut out)),
+        ("stochrsi", ind::stochrsi_resume(&data, 0, 1, false, 1, 0, 3, &[1., 1., 0.], &mut out)),
+        ("kcw EMA", ind::kcw_resume(&data, &data, &data, 0, 2, 2., 3, &[1.; 2], &mut out)),
+        ("keltner ATR", ind::keltner_band_resume(&data, &data, &data, 2, 0, 2., false, 3, &[1.; 2], &mut out)),
+    ] {
+        if result.is_some() { rejected.push(name); }
+    }
+    if out != [42.0] { rejected.push("batch output mutated"); }
+    macro_rules! decline {
+        ($fun:ident($($args:expr),*); $width:expr) => {{
+            let mut next = [42.0; $width];
+            if ind::$fun($($args,)* &[0.; $width], &mut next).is_some() || next != [42.0; $width] {
+                rejected.push(stringify!($fun($($args),*)));
+            }
+        }};
+    }
+    decline!(rsi_resume_one(&data, 0, 3); 3);
+    decline!(cmo_resume_one(&data, 0, 3); 3);
+    decline!(kcw_resume_one(&data, &data, &data, 0, 2, 2., 3); 2);
+    decline!(keltner_band_resume_one(&data, &data, &data, 2, 0, 2., true, 3); 2);
+    decline!(ema_resume_one(&data, 0, 3); 1);
+    decline!(smma_resume_one(&data, 0, 3); 1);
+    decline!(dema_resume_one(&data, 0, 3); 2);
+    decline!(tema_resume_one(&data, 0, 3); 3);
+    decline!(t3_resume_one(&data, 0, 0.7, 3); 6);
+    decline!(trix_resume_one(&data, 0, 3); 4);
+    decline!(macd_resume_one(&data, 0, 2, 3); 2);
+    decline!(macd_resume_one(&data, 2, 0, 3); 2);
+    decline!(macd_signal_resume_one(&data, 0, 2, 1, true, 3); 3);
+    decline!(macd_signal_resume_one(&data, 2, 0, 1, true, 3); 3);
+    decline!(macd_signal_resume_one(&data, 2, 2, 0, true, 3); 3);
+    decline!(efi_resume_one(&data, &data, 0, 3); 3);
+    decline!(tsi_resume_one(&data, 0, 2, 3); 6);
+    decline!(tsi_resume_one(&data, 2, 0, 3); 6);
+    decline!(coppock_step(&data, 0, 2, 1, 0); 6);
+    for (name, result) in [
+        ("kdj RSV", ind::kdj_final_state(&data, &data, &data, 0, 2, 2, 50., true)),
+        ("kdj K", ind::kdj_final_state(&data, &data, &data, 2, 0, 2, 50., true)),
+        ("kdj D", ind::kdj_final_state(&data, &data, &data, 2, 2, 0, 50., true)),
+        ("crsi rank", ind::crsi_final_state(&data, 1, 1, 0)),
+    ] {
+        if result.is_some() { rejected.push(name); }
+    }
+    assert!(rejected.is_empty(), "invalid zero-period cases: {rejected:?}");
+}
+
+#[test]
+fn zero_period_stages_decline_before_reading() {
+    use volas_compute::raw::indicators::MaStage;
+    for stage in (0..=8).filter_map(|ty| MaStage::new(0, ty)).chain([MaStage::ema(0)]) {
+        let state = stage.initial(0);
+        let mut next = vec![42.; state.len()];
+        assert!(stage.step(0, |_| 1., &state, &mut next).is_none(), "{stage:?}");
+        assert!(next.iter().all(|&x| x == 42.));
+        let (own, tail) = state.split_at(state.len() - stage.carried_inputs());
+        assert!(stage.step_over(own, tail, &mut next[..own.len()]).is_none(), "{stage:?}");
+        assert!(next.iter().all(|&x| x == 42.));
+    }
+}
+
+#[test]
+fn period_bank_declines_a_range_starting_at_zero() {
+    use volas_compute::raw::indicators::MaStage;
+    assert!(MaStage::ema(usize::MAX).advance_periods(0, &[], None, &mut []).is_none());
+}
+
+#[test]
+fn trima_reach_does_not_overflow() {
+    use volas_compute::raw::indicators::MaStage;
+    assert_eq!(MaStage::new(usize::MAX, 5).unwrap().reach(), usize::MAX);
+}
+
+#[test]
+fn chained_stage_declines_an_unrepresentable_state_length() {
+    use volas_compute::raw::indicators::MaStage;
+    assert!(MaStage::new(usize::MAX, 0).unwrap().step_chained(0, 1., &[], &mut []).is_none());
+}

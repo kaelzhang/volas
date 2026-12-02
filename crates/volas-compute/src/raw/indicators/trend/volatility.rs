@@ -120,6 +120,16 @@ fn atr_seed_wide(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Atr
 pub(crate) struct Atr(pub(crate) f64);
 
 impl Atr {
+    fn from_state(word: f64) -> Option<Self> {
+        if word < 0.0 {
+            let scaled = -word;
+            if scaled > 2.0 * range::lower(f64::MAX) || range::raise(scaled).is_finite() {
+                return None;
+            }
+        }
+        Some(Self(word))
+    }
+
     #[inline(always)]
     fn from_lowered(lowered: f64) -> Self {
         let value = range::raise(lowered);
@@ -227,6 +237,7 @@ pub fn atr_final_state(
     close: &[f64],
     period: usize,
 ) -> Option<Vec<f64>> {
+    if high.len() != low.len() || high.len() != close.len() { return None; }
     Some(vec![atr_fold(high, low, close, period, |_, _| {})?.0])
 }
 
@@ -254,13 +265,13 @@ pub(crate) fn atr_resume_project(
     out: &mut Vec<f64>,
     mut read: impl FnMut(usize, Atr) -> f64,
 ) -> Option<Vec<f64>> {
-    if period == 0 || from == 0 || from > high.len() {
+    if period == 0 || from == 0 || from > high.len() || high.len() != low.len() || high.len() != close.len() {
         return None;
     }
     let [word] = *state else { return None };
     let n = high.len();
     let average = smoothing::Wilder::new(period);
-    let mut atr = Atr(word);
+    let mut atr = Atr::from_state(word)?;
     out.reserve(n.saturating_sub(from));
     for i in from..n {
         atr = atr.step(average, [high[i], low[i], close[i - 1]]);
@@ -290,11 +301,11 @@ pub fn atr_resume_one(
 pub(crate) fn atr_resume_at(
     [high, low, close]: [&[f64]; 3], period: usize, row: usize, state: &[f64], next: &mut [f64],
 ) -> Option<Atr> {
-    if period == 0 || row == 0 || row >= high.len() {
+    if period == 0 || row == 0 || row >= high.len() || high.len() != low.len() || high.len() != close.len() {
         return None;
     }
     let ([word], [slot]) = (state, next) else { return None };
-    let atr = Atr(*word).step(smoothing::Wilder::new(period), [high[row], low[row], close[row - 1]]);
+    let atr = Atr::from_state(*word)?.step(smoothing::Wilder::new(period), [high[row], low[row], close[row - 1]]);
     *slot = atr.0;
     Some(atr)
 }
@@ -484,7 +495,9 @@ fn keltner_resume(
     state: &[f64], out: &mut Vec<f64>, read: impl Fn(Atr, f64) -> f64,
 ) -> Option<Vec<f64>> {
     let [ema, atr] = state else { return None };
-    if from == 0 {
+    if ema_period == 0 || atr_period == 0 || from == 0 || from > close.len()
+        || high.len() != close.len() || low.len() != close.len()
+    {
         return None;
     }
     let mut ema_rows = Vec::new();
@@ -533,7 +546,7 @@ fn keltner_resume_at(
     bars: [&[f64]; 3], [ema_period, atr_period]: [usize; 2], row: usize,
     state: &[f64], next: &mut [f64], read: impl Fn(Atr, f64) -> f64,
 ) -> Option<f64> {
-    if state.len() != 2 || next.len() != 2 {
+    if ema_period == 0 || state.len() != 2 || next.len() != 2 {
         return None;
     }
     let (ne, na) = next.split_at_mut(1);

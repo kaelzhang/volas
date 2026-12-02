@@ -100,7 +100,7 @@ pub fn crsi_pass_with<S: crate::pass::StateSink>(close: &[f64], rsi_len: usize, 
 /// [close RSI state, streak RSI state, last streak]. Both RSI seeds
 /// include row 0; the streak starts at zero, exactly as in the full computation.
 pub fn crsi_final_state(close: &[f64], rp: usize, sp: usize, rank: usize) -> Option<Vec<f64>> {
-    if close.len() <= rp.max(sp).max(rank.saturating_add(1)) { return None; }
+    if rank == 0 || close.len() <= rp.max(sp).max(rank.saturating_add(1)) { return None; }
     let mut streak = vec![0.0; close.len()];
     for i in 1..close.len() { streak[i] = streak_next(close[i - 1], close[i], streak[i - 1]); }
     let mut state = rsi_final_state(close, rp)?;
@@ -114,9 +114,11 @@ pub fn crsi_final_state(close: &[f64], rp: usize, sp: usize, rank: usize) -> Opt
 pub fn crsi_resume_one(close: &[f64], rp: usize, sp: usize, rank: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
     if rp == 0 || sp == 0 || rank == 0 || state.len() != STREAK + 1 || next.len() != STREAK + 1 || row <= rank || row >= close.len() { return None; }
     let streak = streak_next(close[row - 1], close[row], state[STREAK]);
-    let price_rsi = rsi_resume_one(close, rp, row, &state[..RSI_STATE], &mut next[..RSI_STATE])?;
-    let streak_rsi = rsi_resume_one(&[state[STREAK], streak], sp, 1, &state[RSI_STATE..STREAK], &mut next[RSI_STATE..STREAK])?;
-    next[STREAK] = streak;
+    let mut words = [0.0; STREAK + 1];
+    let price_rsi = rsi_resume_one(close, rp, row, &state[..RSI_STATE], &mut words[..RSI_STATE])?;
+    let streak_rsi = rsi_resume_one(&[state[STREAK], streak], sp, 1, &state[RSI_STATE..STREAK], &mut words[RSI_STATE..STREAK])?;
+    words[STREAK] = streak;
+    next.copy_from_slice(&words);
     let ratio = |i: usize| close[i] / close[i - 1];
     let rank = percent_rank(close, row, rank, ratio(row), (row - rank..row).map(ratio));
     Some((price_rsi + streak_rsi + rank) / 3.0)
@@ -149,8 +151,15 @@ pub fn crsi_resume(close: &[f64], rp: usize, sp: usize, rank: usize, from: usize
     if rp == 0 || sp == 0 || rank == 0 || from <= rank || from > close.len() || state.len() != STREAK + 1 {
         return None;
     }
+    if from == close.len() {
+        crate::range::Scaled::<2>::from_state(&state[..RSI_STATE])?;
+        crate::range::Scaled::<2>::from_state(&state[RSI_STATE..STREAK])?;
+        return Some(state.to_vec());
+    }
     let mut prev = state.to_vec();
     let mut next = prev.clone();
+    // A malformed state can fail only on the first step. After that both RSI
+    // states are written by the kernel itself.
     for row in from..close.len() {
         out.push(crsi_resume_one(close, rp, sp, rank, row, &prev, &mut next)?);
         std::mem::swap(&mut prev, &mut next);

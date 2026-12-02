@@ -88,16 +88,19 @@ impl<'a> Node<'a> {
     /// slots, its tails are the reach the command's encoder frames — the seeded one, or a
     /// recursion's warm-up span before its seed — a recursion's counted tail rows are
     /// complete (finite, after any warm-up padding), and its kernel words admit themselves.
-    fn of(&self, cmd: &BoundCommand) -> bool {
-        let recursive = cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
+    fn header_of(&self, cmd: &BoundCommand, recursive: bool) -> bool {
         let framed = if recursive && self.kernel.is_empty() {
             self.reach <= crate::lookback::warm_span(cmd.spec.lookback_of(cmd.args)) && self.count < self.reach
         } else {
             self.reach == kept_from(cmd, recursive) && self.count == self.reach
         };
-        let complete = !recursive || (0..8).filter_map(|slot| self.tail(slot)).flatten().all(|x| x.is_finite());
-        framed && complete && self.mask == (1 << cmd.spec.series.len()) - 1
-            && kernel_admits(cmd, self.kernel)
+        framed && self.mask == (1 << cmd.spec.series.len()) - 1
+    }
+
+    fn of(&self, cmd: &BoundCommand) -> bool {
+        let recursive = cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
+        self.header_of(cmd, recursive) && kernel_admits(cmd, self.kernel)
+            && (!recursive || (0..8).filter_map(|slot| self.tail(slot)).flatten().all(|x| x.is_finite()))
     }
     fn offset(&self, slot: usize) -> Option<usize> {
         (self.mask & (1 << slot) != 0).then(|| 6 + self.kernel.len() + self.reach * (self.mask & ((1 << slot) - 1)).count_ones() as usize)
@@ -332,6 +335,7 @@ pub(super) fn resume(
 ) -> Option<Vec<f64>> {
     let prev = Node::read(words)?;
     let recursive = cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
+    if !prev.header_of(cmd, recursive) { return None; }
     let ops = Operands::rows(df, cmd.series, start, end);
     let local = from - start;
     let at = out.len();
@@ -411,11 +415,11 @@ pub(super) fn planned_step(
     mut read: impl FnMut(usize, &str, usize) -> Option<f64>,
 ) -> Option<f64> {
     let prev = Node::read(words)?;
-    if next.len() != words.len() { return None; }
-    next.copy_from_slice(words);
     let recursive = cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
+    if next.len() != words.len() || !prev.header_of(cmd, recursive) { return None; }
     let count = prev.count;
-    let origin = (df.origin() + row).checked_sub(count)?;
+    let origin = df.origin().checked_add(row)?.checked_sub(count)?;
+    next.copy_from_slice(words);
     let scratch_at = 6 + prev.kernel.len() + prev.reach * prev.mask.count_ones() as usize;
     let (stored, scratch) = next.split_at_mut(scratch_at);
     let mut missing = false;

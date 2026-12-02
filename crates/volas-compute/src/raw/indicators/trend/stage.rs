@@ -29,6 +29,10 @@ impl MaStage {
     /// An EMA stage with the shared complete-input rule.
     pub fn ema(period: usize) -> Self { Self { period, kind: MaKind::Recursive(RecursiveKind::Ema) } }
 
+    pub(in crate::raw::indicators) fn admit_ema_count(&self, count: f64) -> Option<usize> {
+        RecursiveKind::Ema.seen(self.period, count)
+    }
+
     /// The batch kernel publishes the exact states used by `step`, including
     /// partially seeded recursive stages.
     pub fn pass<S: crate::pass::StateSink>(&self, data: &[f64], origin: usize, states: &mut S) -> Option<Vec<f64>> {
@@ -92,6 +96,7 @@ impl MaStage {
         state: &[f64],
         next: &mut [f64],
     ) -> Option<f64> {
+        if self.period == 0 { return None; }
         match self.kind {
             MaKind::Finite(FiniteKind::Sma) => kernels::sma_step(self.period, row, term, state, next),
             MaKind::Finite(FiniteKind::Trima) => super::trima_row(self.period, row, &term, state, next),
@@ -114,10 +119,11 @@ impl MaStage {
     pub fn step_over(&self, own: &[f64], tail: &[f64], next: &mut [f64]) -> Option<f64> {
         let MaKind::Recursive(kind) = self.kind else { return None };
         let len = kind.kernel_len() + 1;
-        if own.len() != len || next.len() != len || tail.len() != self.carried_inputs() {
+        if self.period == 0 || own.len() != len || next.len() != len || tail.len() != self.carried_inputs() {
             return None;
         }
-        kind.advance(self.period, own, tail, next)
+        let seen = kind.seen(self.period, own[0])?;
+        kind.advance(self.period, seen, own, tail, next)
     }
 
     /// Its state before its first row, at absolute position `origin`.
@@ -150,7 +156,7 @@ impl MaStage {
     /// long: the stage's state, then the series' previous values, oldest first).
     pub fn step_chained(&self, row: usize, newest: f64, state: &[f64], next: &mut [f64]) -> Option<f64> {
         let (len, reach) = (self.state_len(), self.reach());
-        if state.len() != len + reach || next.len() != state.len() {
+        if state.len() != len.checked_add(reach)? || next.len() != state.len() {
             return None;
         }
         let (own, ring) = state.split_at(len);
@@ -204,23 +210,27 @@ impl RecursiveKind {
     // The seed uses exactly the same rows and kernels as generic_ma. NaN stage
     // inputs are skipped, matching ma_typed's complete-row evaluation.
     fn step(self, p: usize, x: f64, state: &[f64], next: &mut [f64]) -> Option<f64> {
+        let seen = self.seen(p, state[0])?;
         next.copy_from_slice(state);
         if crate::missing::is_missing(x) { return Some(f64::NAN); }
         let (seed, k) = (self.seed_len(p), self.kernel_len());
         let (head, tail) = next.split_at_mut(1 + k);
         tail.copy_within(1.., 0);
         tail[seed] = x;
-        self.advance(p, &state[..1 + k], tail, head)
+        self.advance(p, seen, &state[..1 + k], tail, head)
     }
 
     /// One complete row from the stage's own words `own` (`[complete count, kernel…]`)
     /// into `next`, reading the series' last `seed + 1` complete values `tail`, this
     /// row's last. The tail is only read: an owner of several stages over one series
     /// holds it once and advances each stage in the time of its kernel, not of its seed.
-    fn advance(self, p: usize, own: &[f64], tail: &[f64], next: &mut [f64]) -> Option<f64> {
+    fn seen(self, period: usize, count: f64) -> Option<usize> {
+        crate::guard::decode_state_count(count).filter(|&seen| seen <= self.seed_len(period))
+    }
+
+    fn advance(self, p: usize, seen: usize, own: &[f64], tail: &[f64], next: &mut [f64]) -> Option<f64> {
         next.copy_from_slice(own);
         let seed = self.seed_len(p);
-        let seen = crate::guard::decode_state_count(own[0])?;
         let k = self.kernel_len();
         next[0] = (seen + 1).min(seed) as f64;
         if seen + 1 < seed { return Some(f64::NAN); }
@@ -279,7 +289,10 @@ impl RecursiveKind {
         }
         let input = rows.gather(data);
         let input = &*input;
-        let mut marks: Vec<_> = states.marks().iter().copied().map(|end| rows.before(end)).collect();
+        let terminal = data.len().saturating_sub(1);
+        let mut marks: Vec<_> = states.marks().iter().copied()
+            .filter(|&end| end > 0 && end < terminal)
+            .map(|end| rows.before(end)).collect();
         marks.sort_unstable(); marks.dedup();
         let mut raw = States { marks, ..States::default() };
         let result = match self {
@@ -293,7 +306,7 @@ impl RecursiveKind {
         };
         let seed = self.seed_len(p);
         let mut kernels = raw.points.cursor();
-        for end in states.marks().to_vec().into_iter().filter(|&end| end + 1 < data.len()).chain(data.len().saturating_sub(1).max(1)..=data.len()) {
+        for end in states.marks().to_vec().into_iter().filter(|&end| end > 0 && end < terminal).chain(data.len().saturating_sub(1).max(1)..=data.len()) {
             let count = rows.before(end);
             let state = if count >= seed {
                 let kernel = if identity { &input[count - 1..count] }

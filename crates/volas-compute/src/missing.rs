@@ -321,7 +321,7 @@ pub fn resume_on_complete_rows(
     if from > n { return None; }
     let rows = CompleteRows::of(&unknown(inputs));
     let at = out.len();
-    if rows == CompleteRows::All || from == n {
+    if rows == CompleteRows::All {
         let next = resume(inputs, from, out);
         if next.is_none() {
             out.truncate(at);

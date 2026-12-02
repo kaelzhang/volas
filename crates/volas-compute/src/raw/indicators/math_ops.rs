@@ -239,6 +239,7 @@ fn scan_extreme<const MAX: bool>(window: &[f64]) -> (usize, f64) {
 /// incremental tracker exactly (the latest of equal highs); `hi_idx_abs` is the absolute position (`origin` + the position in `data`).
 pub fn maxindex_final_state(data: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
     let n = data.len();
+    origin.checked_add(n.saturating_sub(1))?;
     if period == 0 || period > n {
         return None;
     }
@@ -294,6 +295,7 @@ pub fn maxindex_resume(
     }
     // The carried extreme index is original-absolute; map it to this frame's coordinates.
     // One before the frame's row 0 has left every window here: it is rebuilt at once.
+    origin.checked_add(n.saturating_sub(1))?;
     let (index, mut hi) = carried_extreme(state, origin.checked_add(from)?)?;
     if from == n { return Some(state.to_vec()); }
     let carried = index.checked_sub(origin);
@@ -330,6 +332,7 @@ pub fn maxindex_resume(
 /// of equal lows).
 pub fn minindex_final_state(data: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
     let n = data.len();
+    origin.checked_add(n.saturating_sub(1))?;
     if period == 0 || period > n {
         return None;
     }
@@ -391,6 +394,7 @@ pub fn minindex_resume(
     if period == 0 || from < period - 1 || from > n {
         return None;
     }
+    origin.checked_add(n.saturating_sub(1))?;
     let (index, mut lo) = carried_extreme(state, origin.checked_add(from)?)?;
     if from == n { return Some(state.to_vec()); }
     let carried = index.checked_sub(origin);

@@ -13,7 +13,7 @@ assert_eq!(&mean[1..], &[1.5, 2.5, 3.5]);
 
 Array adapters belong in the interop layer: gather a non-contiguous array there
 before calling a kernel. Compute has no ndarray dependency or array-view adapters.
-The Python interface is unchanged.
+For caller-supplied indicator states, see the [Rust continuation rules](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#rust-indicator-continuations).
 
 `rolling_mean_std` returns both columns when both are requested.
 `rolling_dispersion_pass` projects the same mean/std arithmetic into one column,

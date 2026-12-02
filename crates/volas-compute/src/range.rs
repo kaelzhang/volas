@@ -708,11 +708,14 @@ impl<const N: usize> Scaled<N> {
     }
 
     /// The values a state written by [`Scaled::state`] carries, from its first
-    /// [`Scaled::WORDS`] words (`state` holds at least that many; a nonzero scale word
-    /// is the lowered scale).
-    pub(crate) fn from_state(state: &[f64]) -> Self {
-        let words: [f64; N] = std::array::from_fn(|i| state[i]);
-        if state[N] == 0.0 { Scaled::plain(words) } else { Scaled::lowered(words) }
+    /// [`Scaled::WORDS`] words, with scale 0 for plain words or 1 for lowered words.
+    pub(crate) fn from_state(state: &[f64]) -> Option<Self> {
+        let words = *state.first_chunk::<N>()?;
+        match *state.get(N)? {
+            0.0 => Some(Scaled::plain(words)),
+            1.0 => Some(Scaled::lowered(words)),
+            _ => None,
+        }
     }
 }
 
@@ -895,7 +898,7 @@ mod tests {
         let mut state = Vec::new();
         total.state(&mut state);
         assert_eq!(state[1], 1.0);
-        let total = Total::from_state(&state).plus(-f64::MAX);
+        let total = Total::from_state(&state).unwrap().plus(-f64::MAX);
         assert_eq!(total.value(), f64::MAX);
         // back below the range's top it is carried plainly again, its tiny terms exact
         let total = total.plus(-f64::MAX).plus(5e-324);

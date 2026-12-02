@@ -18,6 +18,7 @@ fn bars(n: usize) -> [Vec<f64>; 4] {
 
 type Resume<'a> = Box<dyn Fn(&[f64], &mut Vec<f64>) + 'a>;
 type Step<'a> = Box<dyn Fn(&[f64], &mut [f64]) + 'a>;
+type CheckedStep<'a> = Box<dyn Fn(&[f64], &mut [f64]) -> Option<f64> + 'a>;
 
 /// The words handed in: every length up to past the widest state, each filled with one
 /// value from inside and outside every state's domain.
@@ -192,4 +193,201 @@ fn a_trend_mode_state_declines_a_day_count_that_is_not_one() {
     longest[days] = i32::MAX as f64;
     let run = catch_unwind(AssertUnwindSafe(|| ind::ht_trendmode_resume(&price, from, &longest, &mut Vec::new())));
     assert!(matches!(run, Ok(Some(_))), "days = i32::MAX: {run:?}");
+}
+
+#[test]
+fn cog_declines_impossible_window_state() {
+    let mut next = [42.0; 7];
+    assert_eq!(ind::cog_step(&[10.0, 20.0, 30.0], 3, 2,
+        &[0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 1.0], &mut next), None);
+    assert_eq!(next, [42.0; 7]);
+}
+
+#[test]
+fn recursive_stage_ignores_marks_outside_the_pass() {
+    use volas_compute::{pass::States, raw::indicators::MaStage};
+    let mut sink = States { marks: vec![0, 2, usize::MAX], ..Default::default() };
+    let stage = MaStage::new(3, 1).unwrap();
+    assert_eq!(stage.pass(&[1., 2., 3., 4.], 0, &mut sink).unwrap()[2..], [2., 3.]);
+    assert_eq!(sink.points.iter().map(|(end, _)| end).collect::<Vec<_>>(), [2]);
+}
+
+#[test]
+fn early_marks_carry_complete_rings() {
+    use volas_compute::{pass::KernelPass, raw::indicators as raw};
+    let [h, l, c, o] = bars(60);
+    let mark = 2;
+    let hma = KernelPass::run_marked(&[mark], |s| raw::hma_pass(&c, 9, 0, s)).unwrap();
+    let dkx = KernelPass::run_marked(&[mark], |s| raw::dkx_ma_pass(&o, &h, &l, &c, 5, 0, s)).unwrap();
+    let rvi = KernelPass::run_marked(&[mark], |s| raw::relative_vigor_signal_pass(&o, &h, &l, &c, 5, 0, s)).unwrap();
+    let mut rejected = Vec::new();
+    for (name, pass, step) in [
+        ("hma", hma, Box::new(|s: &[f64], n: &mut [f64]| raw::hma_step(&c, 9, mark, s, n)) as CheckedStep<'_>),
+        ("dkx", dkx, Box::new(|s, n| raw::dkx_step(&o, &h, &l, &c, Some(5), mark, s, n))),
+        ("rvi", rvi, Box::new(|s, n| raw::relative_vigor_step(&o, &h, &l, &c, 5, true, mark, s, n))),
+    ] {
+        let Some(state) = pass.points.at(mark) else {
+            rejected.push(name);
+            continue;
+        };
+        let mut next = state.to_vec();
+        if !step(state, &mut next).is_some_and(f64::is_nan) {
+            rejected.push(name);
+        }
+    }
+    assert!(rejected.is_empty(), "early checkpoints rejected: {rejected:?}");
+}
+
+#[test]
+fn malformed_state_is_declined_before_a_missing_or_initial_row() {
+    use volas_compute::raw::indicators as raw;
+    let [h, l, c, v] = bars(40);
+    let mfi = raw::mfi_state(&h[..1], &l[..1], &c[..1], &v[..1], 5, 0).unwrap();
+    let beta = raw::beta_state(&c[..1], &h[..1], 5, 0).unwrap();
+    let stage = raw::MaStage::ema(3);
+    let mut rejected = Vec::new();
+    for (name, mut state, step) in [
+        ("mfi", mfi, Box::new(|s: &[f64], n: &mut [f64]| raw::mfi_step(&h, &l, &c, &v, 5, 0, s, n)) as CheckedStep<'_>),
+        ("beta", beta, Box::new(|s, n| raw::beta_step(&c, &h, 5, 0, s, n))),
+        ("ema stage", stage.initial(0), Box::new(|s, n| stage.step(0, |_| f64::NAN, s, n))),
+    ] {
+        let word = if name == "ema stage" { 0 } else { state.len() - 1 };
+        state[word] = -1.0;
+        let mut next = vec![42.0; state.len()];
+        if step(&state, &mut next).is_some() || next.iter().any(|&x| x != 42.0) {
+            rejected.push(name);
+        }
+    }
+    assert!(rejected.is_empty(), "invalid initial/missing-row state accepted: {rejected:?}");
+}
+
+#[test]
+fn empty_tails_admit_state_and_missing_rows_preserve_minimum_history() {
+    use volas_compute::raw::indicators as raw;
+    let [h, l, c, v] = bars(60);
+    let mut out = vec![42.0];
+    let mut rejected = Vec::new();
+    let mut mass = raw::mass_index_final_state(&h, &l, 5, 0).unwrap();
+    let mut crsi = raw::crsi_final_state(&c, 3, 2, 5).unwrap();
+    let mut smi = raw::stoch_momentum_final_state(&h, &l, &c, 5, 3, Some(3)).unwrap();
+    mass[2] = f64::NAN;
+    crsi[2] = 42.0;
+    *smi.last_mut().unwrap() = f64::NAN;
+    for (name, result) in [
+        ("mass", raw::mass_index_resume(&h, &l, 5, 60, &mass, &mut out)),
+        ("crsi", raw::crsi_resume(&c, 3, 2, 5, 60, &crsi, &mut out)),
+        ("smi", raw::stoch_momentum_resume(&h, &l, &c, 5, 3, Some(3), 60, &smi, &mut out)),
+    ] {
+        if result.is_some() { rejected.push(name); }
+    }
+    assert_eq!(out, [42.0]);
+    let missing = [f64::NAN];
+    let mut next = [42.0; 3];
+    for (name, result) in [
+        ("obv", ind::obv_resume_one(&missing, &v[..1], 0, &[1.; 3], &mut next)),
+        ("pvt", ind::pvt_resume_one(&missing, &v[..1], 0, &[1.; 3], &mut next)),
+        ("nvi", ind::nvi_resume_one(&missing, &v[..1], 0, &[1.; 3], &mut next)),
+        ("pvi", ind::pvi_resume_one(&missing, &v[..1], 0, &[1.; 3], &mut next)),
+        ("efi", ind::efi_resume_one(&missing, &v[..1], 5, 0, &[1.; 3], &mut next)),
+        ("wad", ind::wad_resume_one(&h[..1], &l[..1], &missing, 0, &[1.; 3], &mut next)),
+    ] {
+        if result.is_some() { rejected.push(name); }
+    }
+    if ind::tsi_resume_one(&missing, 6, 3, 0, &[1.; 6], &mut [42.; 6]).is_some() {
+        rejected.push("tsi");
+    }
+    assert!(rejected.is_empty(), "invalid empty-tail or missing-row inputs accepted: {rejected:?}");
+    assert_eq!(next, [42.0; 3]);
+}
+
+#[test]
+fn smi_failure_preserves_an_existing_output_prefix() {
+    use volas_compute::raw::indicators as raw;
+    let [h, l, mut c, _] = bars(60);
+    let stage_len = raw::MaStage::ema(3).state_len();
+    let mut state = raw::stoch_momentum_final_state(&h[..40], &l[..40], &c[..40], 5, 3, Some(3)).unwrap();
+    // The price smoothers are warming up and the signal count is malformed.
+    state[..4 * stage_len].fill(0.0);
+    state[4 * stage_len] = -1.0;
+    c[40] = f64::NAN;
+    let mut out = vec![42.0];
+    assert!(raw::stoch_momentum_resume(&h, &l, &c, 5, 3, Some(3), 40, &state, &mut out).is_none());
+    assert_eq!(out, [42.0]);
+}
+
+#[test]
+fn resume_scale_markers_are_validated_before_reading() {
+    use volas_compute::raw::indicators as raw;
+    let [h, l, c, v] = bars(60);
+    let mut out = vec![42.0];
+    let mut accepted = Vec::new();
+    for bad in [-1.0, 42.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut rsi_next = [42.0; 3];
+        if raw::rsi_resume_one(&c, 5, 40, &[1.0, 1.0, bad], &mut rsi_next).is_some()
+            || rsi_next != [42.0; 3]
+        {
+            accepted.push(("rsi", bad));
+        }
+        if raw::adx_resume(&h, &l, &c, 5, 40, &[1.0, 1.0, 1.0, bad, 1.0], &mut out).is_some() {
+            accepted.push(("adx", bad));
+        }
+        if raw::adosc_resume(&h, &l, &c, &v, 3, 5, 40, &[1.0, 1.0, 1.0, bad], &mut out).is_some() {
+            accepted.push(("adosc", bad));
+        }
+    }
+    for bad in [-1.0, -f64::MAX, f64::NEG_INFINITY] {
+        let mut atr_next = [42.0];
+        if raw::atr_resume_one(&h, &l, &c, 5, 40, &[bad], &mut atr_next).is_some()
+            || atr_next != [42.0]
+        {
+            accepted.push(("atr", bad));
+        }
+        if raw::atr_resume(&h, &l, &c, 5, 60, &[bad], &mut out).is_some() {
+            accepted.push(("atr empty tail", bad));
+        }
+    }
+    assert!(accepted.is_empty(), "invalid scale markers accepted: {accepted:?}");
+    assert_eq!(out, [42.0]);
+}
+
+#[test]
+fn smi_empty_tail_checks_signal_stage_even_if_the_value_would_be_missing() {
+    use volas_compute::raw::indicators as raw;
+    let [h, l, c, _] = bars(60);
+    let mut state = raw::stoch_momentum_final_state(&h, &l, &c, 5, 3, Some(3)).unwrap();
+    let signal_count = 4 * raw::MaStage::ema(3).state_len();
+    state[signal_count] = -1.0;
+    let mut out = vec![42.0];
+    assert!(raw::stoch_momentum_resume(&h, &l, &c, 5, 3, Some(3), 60, &state, &mut out).is_none());
+    assert_eq!(out, [42.0]);
+}
+
+#[test]
+fn honest_empty_tails_preserve_their_state_and_output() {
+    use volas_compute::raw::indicators as raw;
+    let [h, l, c, _] = bars(60);
+    let mut out = vec![42.0];
+    let state = raw::crsi_final_state(&c, 3, 2, 5).unwrap();
+    assert_eq!(raw::crsi_resume(&c, 3, 2, 5, c.len(), &state, &mut out), Some(state));
+    for signal in [None, Some(3)] {
+        let state = raw::stoch_momentum_final_state(&h, &l, &c, 5, 3, signal).unwrap();
+        let next = raw::stoch_momentum_resume(&h, &l, &c, 5, 3, signal, c.len(), &state, &mut out).unwrap();
+        assert_eq!(next.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            state.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    }
+    assert_eq!(out, [42.0]);
+}
+
+#[test]
+fn a_lowered_atr_state_from_the_kernel_is_admitted() {
+    use volas_compute::raw::indicators as raw;
+    let high = [f64::MAX; 4];
+    let low = [-f64::MAX; 4];
+    let close = [0.0; 4];
+    let state = raw::atr_final_state(&high[..3], &low[..3], &close[..3], 2).unwrap();
+    assert!(state[0].is_finite() && state[0] < 0.0);
+    let mut out = vec![42.0];
+    let after = raw::atr_resume(&high, &low, &close, 2, 3, &state, &mut out).unwrap();
+    assert_eq!(out, [42.0, f64::INFINITY]);
+    assert_eq!(after, raw::atr_final_state(&high, &low, &close, 2).unwrap());
 }

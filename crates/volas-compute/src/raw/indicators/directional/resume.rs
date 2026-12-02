@@ -27,7 +27,7 @@ macro_rules! dm_resume {
             if period == 0 || from == 0 || from > high.len() || state.len() != DM_WORDS {
                 return None;
             }
-            let mut sum = Scaled::from_state(state);
+            let mut sum = Scaled::from_state(state)?;
             out.reserve(high.len().saturating_sub(from));
             with_wilder_step!(period, |step| {
                 for i in from..high.len() {
@@ -45,7 +45,7 @@ macro_rules! dm_resume {
             if period == 0 || row == 0 || row >= high.len() || state.len() != DM_WORDS || next.len() != DM_WORDS {
                 return None;
             }
-            let mut sum = Scaled::from_state(state);
+            let mut sum = Scaled::from_state(state)?;
             dm_step::<$line>(&mut sum, [high, low], row, period, |s, term| {
                 smoothing::wilder_sum(s, period as f64, term)
             });
@@ -78,7 +78,7 @@ macro_rules! di_resume {
             if period == 0 || from == 0 || from > high.len() || state.len() != DM_TR_WORDS {
                 return None;
             }
-            let mut sums = Scaled::from_state(state);
+            let mut sums = Scaled::from_state(state)?;
             out.reserve(high.len().saturating_sub(from));
             with_wilder_step!(period, |step| {
                 for i in from..high.len() {
@@ -97,7 +97,7 @@ macro_rules! di_resume {
             if period == 0 || row == 0 || row >= high.len() || state.len() != DM_TR_WORDS || next.len() != DM_TR_WORDS {
                 return None;
             }
-            let sums = resume_sums([high, low, close], period, row, state);
+            let sums = resume_sums([high, low, close], period, row, state)?;
             sums.write_state(&[], next);
             Some(di_read::<$line>(sums, period, high[row]))
         }
@@ -108,10 +108,10 @@ di_resume!(plus_di_final_state, plus_di_final_state_with, plus_di_resume, plus_d
 di_resume!(minus_di_final_state, minus_di_final_state_with, minus_di_resume, minus_di_resume_one, 1);
 
 #[inline(always)]
-fn resume_sums(bars: [&[f64]; 3], period: usize, row: usize, state: &[f64]) -> Scaled<3> {
-    let mut sums = Scaled::from_state(state);
+fn resume_sums(bars: [&[f64]; 3], period: usize, row: usize, state: &[f64]) -> Option<Scaled<3>> {
+    let mut sums = Scaled::from_state(state)?;
     dm_tr_step(&mut sums, bars, row, period, |s, term| smoothing::wilder_sum(s, period as f64, term));
-    sums
+    Some(sums)
 }
 
 /// Capture the Wilder sums and the latest DX. A guarded bar repeats that DX.
@@ -150,7 +150,7 @@ macro_rules! dx_resume {
             if $period == 0 || from == 0 || from > high.len() || state.len() != DM_TR_WORDS + 1 {
                 return None;
             }
-            let mut sums = Scaled::from_state(state);
+            let mut sums = Scaled::from_state(state)?;
             let mut prev = state[DM_TR_WORDS];
             let read = $read;
             out.reserve(high.len().saturating_sub(from));
@@ -173,7 +173,7 @@ macro_rules! dx_resume {
             if $period == 0 || row == 0 || row >= high.len() || state.len() != DM_TR_WORDS + 1 || next.len() != state.len() {
                 return None;
             }
-            let sums = resume_sums([high, low, close], $period, row, state);
+            let sums = resume_sums([high, low, close], $period, row, state)?;
             let value = ($read)(state[DM_TR_WORDS], sums, high[row]);
             sums.write_state(&[value], next);
             Some(value)
@@ -215,10 +215,10 @@ pub fn adxr_resume(
     high: &[f64], low: &[f64], close: &[f64], period: usize,
     from: usize, state: &[f64], out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if from == 0 || period == 0 || state.len().checked_sub(DM_TR_WORDS) != Some(period) {
+    if from == 0 || period == 0 || from > high.len() || state.len().checked_sub(DM_TR_WORDS) != Some(period) {
         return None;
     }
-    let (mut sums, mut win) = (Scaled::from_state(state), state[DM_TR_WORDS..].to_vec());
+    let (mut sums, mut win) = (Scaled::from_state(state)?, state[DM_TR_WORDS..].to_vec());
     let average = smoothing::Wilder::new(period);
     let mut adx = win[period - 1];
     out.reserve(high.len().saturating_sub(from));
@@ -244,7 +244,7 @@ pub fn adxr_resume_one(
     {
         return None;
     }
-    let sums = resume_sums([high, low, close], period, row, state);
+    let sums = resume_sums([high, low, close], period, row, state)?;
     let adx = adx_next(state[DM_TR_WORDS + period - 1], smoothing::Wilder::new(period), dx_read(sums, high[row]));
     sums.write_state(&[], &mut next[..DM_TR_WORDS]);
     next[DM_TR_WORDS..DM_TR_WORDS + period - 1].copy_from_slice(&state[DM_TR_WORDS + 1..]);

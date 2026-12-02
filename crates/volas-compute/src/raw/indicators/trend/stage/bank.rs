@@ -18,12 +18,13 @@ impl MaStage {
         self, lo: usize, data: &[f64], cursor: Option<usize>, states: &mut [f64],
     ) -> Option<()> {
         let MaKind::Recursive(kind) = self.kind else { return None };
+        if lo < 2 { return None; }
         let hi = self.period;
-        let n = hi.checked_sub(lo)? + 1;
+        let n = hi.checked_sub(lo)?.checked_add(1)?;
         let width = kind.kernel_len();
         let lookback = self.lookback();
         let from = cursor.unwrap_or(0);
-        if lo < 2 || n.checked_mul(width) != Some(states.len()) || from > data.len()
+        if n.checked_mul(width) != Some(states.len()) || from > data.len()
             || (cursor.is_none() && data.len() <= lookback)
             || (kind == RecursiveKind::Kama && cursor.is_some_and(|from| from <= hi))
         {

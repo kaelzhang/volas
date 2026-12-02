@@ -7,6 +7,24 @@ These rules hold on every path that computes an indicator: a full computation, a
 from carried state, a live append, a `time_frame` frame's forming bar and a bounded
 (`window=`) frame.
 
+## Rust indicator continuations
+
+Use a state produced by the same indicator with the same parameters. Pass
+equal-length input slices and a row or resume position within their bounds.
+A resume at the length has an empty tail. The state and its history must
+still meet the indicator's requirements, including when the current row is
+missing.
+
+The raw `ad_resume`, `obv_resume`, `pvt_resume`, `wad_resume`, `tsi_resume`
+and `tsi_resume_with` functions return `Option<Vec<f64>>`. The option reports
+an invalid position, input shape, period where applicable, or scale marker.
+On `None` these functions leave the output vector untouched. Pass the returned
+state to the next valid continuation.
+
+A marked batch pass can publish states before the first complete window.
+Its carried rings have their full width, zero-padded for rows that precede
+the start of the input. A mark of zero requests no publication.
+
 ## Missing and non-finite inputs
 
 NaN and both infinity signs are missing computation inputs. A missing row affects

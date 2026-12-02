@@ -168,6 +168,7 @@ pub fn stochrsi_final_state(close: &[f64], rsi_period: usize, fastk_period: usiz
 /// Append StochRSI rows, continuing RSI and every generic MA type from their own states.
 #[allow(clippy::too_many_arguments)]
 pub fn stochrsi_resume(close: &[f64], rsi_period: usize, fastk_period: usize, is_d: bool, fastd_period: usize, matype: usize, from: usize, state: &[f64], out: &mut Vec<f64>) -> Option<Vec<f64>> {
+    if is_d && fastd_period == 0 { return None; }
     let c = fastk_period.checked_sub(1)?;
     let ma = if is_d { Some(super::MaStage::new(fastd_period, matype)?) } else { None };
     let input_end = RSI_STATE.checked_add(c)?;
@@ -301,7 +302,7 @@ pub(crate) const RSI_STATE: usize = crate::range::Scaled::<2>::WORDS;
 
 impl GainLoss {
     fn from_state(state: &[f64]) -> Option<Self> {
-        (state.len() == RSI_STATE).then(|| Self(crate::range::Scaled::from_state(state)))
+        Some(Self(crate::range::Scaled::from_state(<&[f64; RSI_STATE]>::try_from(state).ok()?)?))
     }
 
     fn state(self) -> Vec<f64> {
@@ -406,7 +407,7 @@ fn gain_loss_resume(
     value: impl Fn(GainLoss) -> f64,
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if from == 0 {
+    if period == 0 || from == 0 || from > close.len() {
         return None;
     }
     let mut w = GainLoss::from_state(state)?;
@@ -430,7 +431,7 @@ fn gain_loss_resume_one(
     next: &mut [f64],
     value: impl Fn(GainLoss) -> f64,
 ) -> Option<f64> {
-    if row == 0 || next.len() != RSI_STATE || row >= close.len() {
+    if period == 0 || row == 0 || next.len() != RSI_STATE || row >= close.len() {
         return None;
     }
     let mut w = GainLoss::from_state(state)?;
@@ -617,7 +618,7 @@ fn cog_row(close: &[f64], period: usize, i: usize, seen: usize, st: &mut [f64; C
     } else {
         // Re-anchoring at an absolute position, or when a slid sum went inexact, is
         // re-seeding the window (see `crate::accum`).
-        let slid = valid;
+        let slid = valid && seen >= period;
         if slid {
             let leaving = close[i - period];
             num.add_sum(&den);
@@ -720,7 +721,9 @@ pub fn cog_step(close: &[f64], period: usize, row: usize, state: &[f64], next: &
     }
     let mut st = <[f64; COG_STATE]>::try_from(state).ok()?;
     let (bad, seen) = (crate::guard::decode_state_count(st[4])?, crate::guard::decode_state_count(st[5])?);
-    if !crate::guard::holds_window(row, seen, period) {
+    if !matches!(st[6], 0.0 | 1.0) || (st[6] == 1.0 && (seen < period || bad != 0))
+        || bad > seen.min(period) || !crate::guard::holds_window(row, seen, period)
+    {
         return None;
     }
     // a state counting no non-finite row against one leaving is not this window's

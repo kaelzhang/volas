@@ -177,16 +177,14 @@ fn resume_rows(
         ("obv", _) => {
             let real = ops.f64(0, "close").ok()?;
             let volume = ops.f64(1, "volume").ok()?;
-            let st = ind::obv_resume(&real, &volume, from_row, shape(prev_state)?, out);
-            Some(st)
+            ind::obv_resume(&real, &volume, from_row, shape(prev_state)?, out)
         }
         ("ad", _) => {
             let high = ops.f64(0, "high").ok()?;
             let low = ops.f64(1, "low").ok()?;
             let close = ops.f64(2, "close").ok()?;
             let volume = ops.f64(3, "volume").ok()?;
-            let st = ind::ad_resume(&high, &low, &close, &volume, from_row, shape(prev_state)?, out);
-            Some(st)
+            ind::ad_resume(&high, &low, &close, &volume, from_row, shape(prev_state)?, out)
         }
         ("adosc", _) => {
             let high = ops.f64(0, "high").ok()?;
@@ -204,8 +202,7 @@ fn resume_rows(
         ("pvt", _) => {
             let close = ops.f64(0, "close").ok()?;
             let volume = ops.f64(1, "volume").ok()?;
-            let st = ind::pvt_resume(&close, &volume, from_row, shape(prev_state)?, out);
-            Some(st)
+            ind::pvt_resume(&close, &volume, from_row, shape(prev_state)?, out)
         }
         ("nvi", _) => {
             let close = ops.f64(0, "close").ok()?;
@@ -227,7 +224,7 @@ fn resume_rows(
             Some(st)
         }
         ("tsi", _) => {
-            let st = ind::tsi_resume_with(
+            ind::tsi_resume_with(
                 &close().ok()?,
                 arg_usize(args, 0),
                 arg_usize(args, 1),
@@ -235,8 +232,7 @@ fn resume_rows(
                 shape(prev_state)?,
                 ops.all_bounded(),
                 out,
-            );
-            Some(st)
+            )
         }
         ("mass_index", _) => {
             let high = ops.f64(0, "high").ok()?;
@@ -288,8 +284,7 @@ fn resume_rows(
             let high = ops.f64(0, "high").ok()?;
             let low = ops.f64(1, "low").ok()?;
             let close = ops.f64(2, "close").ok()?;
-            let st = ind::wad_resume(&high, &low, &close, from_row, shape(prev_state)?, out);
-            Some(st)
+            ind::wad_resume(&high, &low, &close, from_row, shape(prev_state)?, out)
         }
         ("asi", _) => {
             let open = ops.f64(0, "open").ok()?;

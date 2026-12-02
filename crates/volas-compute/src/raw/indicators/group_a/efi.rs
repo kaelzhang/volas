@@ -164,6 +164,7 @@ pub fn efi_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
+    if n == 0 || close.len() != volume.len() { return None; }
     if row == 0 || state.len() != 3 || next.len() != state.len() || row >= close.len() {
         return None;
     }

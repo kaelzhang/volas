@@ -127,7 +127,7 @@ fn cascade_step(
 }
 
 /// Append TSI over the new closes and return the continued state.
-pub fn tsi_resume(close: &[f64], long: usize, short: usize, from: usize, state: &[f64; STATE], out: &mut Vec<f64>) -> Vec<f64> {
+pub fn tsi_resume(close: &[f64], long: usize, short: usize, from: usize, state: &[f64; STATE], out: &mut Vec<f64>) -> Option<Vec<f64>> {
     tsi_resume_with(close, long, short, from, state, false, out)
 }
 
@@ -136,10 +136,11 @@ pub fn tsi_resume(close: &[f64], long: usize, short: usize, from: usize, state: 
 pub fn tsi_resume_with(
     close: &[f64], long: usize, short: usize, from: usize, state: &[f64; STATE],
     bounded: bool, out: &mut Vec<f64>,
-) -> Vec<f64> {
+) -> Option<Vec<f64>> {
     use volas_core::missing::INPUT_MAGNITUDE_LIMIT;
 
-    let tail = &close[from.min(close.len())..];
+    if long == 0 || short == 0 { return None; }
+    let tail = close.get(from..)?;
     let [inner, outer, abs_inner, abs_outer, scale, prior] = *state;
     let factors = [smoothing::ema_k(long), smoothing::ema_k(short)];
     if tail.len() > 1 {
@@ -148,9 +149,10 @@ pub fn tsi_resume_with(
             // row cannot witness it. Prove the differences and percent products
             // in range before using the independent-row loop.
             if prior.abs() <= INPUT_MAGNITUDE_LIMIT
+                && matches!(scale, 0.0 | 1.0)
                 && (bounded || volas_core::missing::input_fact(tail).is_bounded())
             {
-                return resume_identity(tail, prior, out);
+                return Some(resume_identity(tail, prior, out));
             }
         } else if scale == 0.0 {
             let words = [inner, outer, abs_inner, abs_outer];
@@ -173,7 +175,7 @@ pub fn tsi_resume_with(
                 }
             };
             if let Some(state) = plain {
-                return state;
+                return Some(state);
             }
         }
     }
@@ -217,24 +219,25 @@ fn resume_plain<const BOUNDED: bool>(
 
 #[cold]
 #[inline(never)]
-fn resume_scaled(tail: &[f64], factors: [f64; 2], state: &[f64; STATE], out: &mut Vec<f64>) -> Vec<f64> {
-    let mut averages = Averages::from_state(state);
+fn resume_scaled(tail: &[f64], factors: [f64; 2], state: &[f64; STATE], out: &mut Vec<f64>) -> Option<Vec<f64>> {
+    let mut averages = Averages::from_state(state)?;
     let mut prior = state[Averages::WORDS];
     out.reserve(tail.len());
     for &current in tail {
         out.push(advance(&mut averages, factors, current, prior));
         prior = current;
     }
-    averages.state_with(&[prior])
+    Some(averages.state_with(&[prior]))
 }
 
 /// Scalar TSI continuation from the same EMA state as the batch resume.
 pub fn tsi_resume_one(close: &[f64], long: usize, short: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
+    if long == 0 || short == 0 { return None; }
     if row == 0 || row >= close.len() || state.len() != STATE || next.len() != STATE {
         return None;
     }
     let factors = [smoothing::ema_k(long), smoothing::ema_k(short)];
-    let mut averages = Averages::from_state(state);
+    let mut averages = Averages::from_state(state)?;
     let current = close[row];
     let value = advance(&mut averages, factors, current, state[Averages::WORDS]);
     averages.write_state(&[current], next);
