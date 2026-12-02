@@ -73,10 +73,10 @@ impl PySeries {
         self.sliced(a, b)
     }
 
-    /// The values as a Python list of typed scalars (pandas `to_list`).
     /// Counts of unique values, most frequent first, indexed by the value
     /// (pandas `value_counts`). Discrete dtypes only: volas has no float index,
-    /// so a float series must be rounded / astype'd first.
+    /// so a float series must be rounded / astype'd first. Datetime labels must
+    /// be increasing in the requested order.
     #[pyo3(signature = (normalize = false, sort = true, ascending = false, dropna = true))]
     pub(crate) fn value_counts(
         &self,
@@ -124,7 +124,17 @@ impl PySeries {
             ColumnView::Str(v, _) => Index::new(None, volas_core::IndexKind::Str(v.clone())).map_err(pyerr)?,
             // the labels are the column's values: instants in the zone of a datetime
             // column, never the zone of this series' own row index
-            ColumnView::Datetime(v) => Index::new(None, volas_core::IndexKind::Datetime(v.to_vec().into(), volas_core::Tz::DATETIME_COLUMN)).map_err(pyerr)?,
+            ColumnView::Datetime(v) => {
+                // Counting already removed duplicates and NaT. Only the
+                // requested output order can violate the DatetimeIndex contract.
+                Index::new(None, volas_core::IndexKind::Datetime(v.to_vec().into(), volas_core::Tz::DATETIME_COLUMN))
+                    .map_err(|_| PyTypeError::new_err(
+                        concat!(
+                            "datetime value_counts requires increasing timestamp labels. ",
+                            "Use Series.value_counts(sort=False) when distinct timestamps first appear in time order.",
+                        ),
+                    ))?
+            }
             _ => {
                 return Err(PyTypeError::new_err(
                     "value_counts needs discrete labels; volas has no float index — \

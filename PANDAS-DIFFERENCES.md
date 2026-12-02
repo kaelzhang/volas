@@ -562,12 +562,11 @@ instants and stores no zone (pandas attaches one to every datetime column). Ever
 export that can state a zone states UTC: `to_pandas()` gives `datetime64[ns, UTC]`,
 Arrow `timestamp[ns, tz=UTC]`, cells are `Timestamp(..., tz='UTC')` and `.dt.tz` is
 `'UTC'` (NumPy `datetime64[ns]` has no zone slot and carries the same UTC instants).
-So a pandas `datetime64[ns, Asia/Shanghai]` column round-trips as
-`datetime64[ns, UTC]`, and a naive pandas column comes back UTC-aware; the instants
-are exact, the zone is not kept. `reset_index()` on a tz-aware frame likewise moves the
-labels into a UTC column. Restore a zone by converting the instants:
-`df.set_index('t').tz_localize('UTC').tz_convert(zone)` (or `.dt.tz_convert(zone)` on
-the pandas side).
+A pandas datetime column imports as exact UTC instants and exports back as
+`datetime64[ns, UTC]`. `reset_index()` on a tz-aware frame moves labels into a UTC
+column. Using a volas Series as `index=` gives a naive index, as `set_index` does.
+To display a column's instants in a zone, use
+`df.set_index('t').tz_localize('UTC').tz_convert(zone)`.
 
 A tz-aware **index** exports by the same rule: `df.index` is its UTC instants as
 `datetime64[ns]` (NumPy has no zone slot), while a row's `.name` and a cell are aware

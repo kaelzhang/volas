@@ -189,9 +189,8 @@ impl PyDataFrame {
         for label in &labels {
             match parse_label(label.bind(py), index) {
                 Ok(target) => targets.push(target),
-                // a label no row of this index can carry is absent, which 'ignore' skips
-                Err(error) if ignore_missing && error.is_instance_of::<PyKeyError>(py) => {}
-                Err(error) => return Err(error),
+                Err(LabelError::Missing(_)) if ignore_missing => {}
+                Err(error) => return Err(error.into()),
             }
         }
         // every label must exist in the index, else KeyError — unless errors='ignore'.

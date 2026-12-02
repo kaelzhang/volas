@@ -39,6 +39,13 @@ def test_read_csv_parse_dates(tmp_path):
     assert str(df["t"].dtype).startswith("datetime64")
 
 
+@pytest.mark.parametrize("records", ["", "1,2\n"])
+def test_read_csv_does_not_create_a_missing_index_column(tmp_path, records):
+    path = _write(tmp_path, "a,b\n" + records)
+    with pytest.raises(KeyError, match='column "missing" not found'):
+        volas.read_csv(path, index_col="missing")
+
+
 def test_to_csv_roundtrip_preserves_values(tmp_path):
     df = volas.read_csv(_write(tmp_path))
     out = tmp_path / "rt.csv"

@@ -65,8 +65,8 @@ fn delta_ns(delta: &Bound<'_, PyAny>) -> PyResult<i64> {
     if crate::convert::is_bool_scalar(delta) || crate::coerce::is_masked_numpy_scalar(delta)? {
         return Err(unsupported());
     }
-    if let Some(n) = crate::coerce::applies(delta.extract::<i64>())? {
-        return Ok(n);
+    if let Some(integer) = crate::convert::index_integer(delta)? {
+        return integer.extract();
     }
     if delta.is_instance_of::<pyo3::types::PyDelta>() {
         return timedelta_ns(delta);
@@ -749,6 +749,26 @@ pub(crate) fn tz_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Tz> {
     ))
 }
 
+/// A label the index cannot carry, or an error raised while converting the key.
+pub(crate) enum LabelError {
+    Missing(PyErr),
+    Conversion(PyErr),
+}
+
+impl From<PyErr> for LabelError {
+    fn from(error: PyErr) -> Self {
+        Self::Conversion(error)
+    }
+}
+
+impl From<LabelError> for PyErr {
+    fn from(error: LabelError) -> Self {
+        match error {
+            LabelError::Missing(error) | LabelError::Conversion(error) => error,
+        }
+    }
+}
+
 /// Parse a Python label to the [`Label`] kind expected by `index`: a string for
 /// a string index, a parsed datetime (in the index's tz) for a datetime index, an
 /// integer (a Python or NumPy one, never a bool) for an integer index. A value no
@@ -759,30 +779,22 @@ pub(crate) fn tz_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Tz> {
 /// key whose type implements `__index__` (an `int`, a NumPy integer, a 0-d integer
 /// array, any integer-like object) is the integer it converts to, and an error the
 /// conversion raises is the caller's, unchanged. A bool is no integer label.
-pub(crate) fn parse_label(key: &Bound<'_, PyAny>, index: &Index) -> PyResult<Label> {
+pub(crate) fn parse_label(key: &Bound<'_, PyAny>, index: &Index) -> Result<Label, LabelError> {
     match index.kind() {
         IndexKind::Str(_) => key
             .extract::<String>()
             .map(Label::Str)
-            .map_err(|_| PyKeyError::new_err("label must be a string for a string index")),
+            .map_err(|_| LabelError::Missing(PyKeyError::new_err("label must be a string for a string index"))),
         IndexKind::Datetime(_, tz) => crate::convert::parse_label_in_tz(key, tz).map(Label::I64),
         _ => {
             if crate::coerce::is_masked_numpy_scalar(key)? {
                 // the one error for a masked label, whatever the index
                 return crate::convert::parse_label_in_tz(key, &Tz::Naive).map(Label::I64);
             }
-            let integer = if crate::convert::is_bool_scalar(key) {
-                None
-            } else if key.is_instance_of::<pyo3::types::PyInt>() {
-                Some(key.clone())
-            } else if key.get_type().hasattr("__index__")? {
-                Some(key.py().import("operator")?.call_method1("index", (key,))?)
-            } else {
-                None
-            };
+            let integer = crate::convert::index_integer(key)?;
             match integer.and_then(|value| value.extract::<i64>().ok()) {
                 Some(label) => Ok(Label::I64(label)),
-                None => Err(PyKeyError::new_err(format!("label {} not found", key.repr()?))),
+                None => Err(LabelError::Missing(PyKeyError::new_err(format!("label {} not found", key.repr()?)))),
             }
         }
     }

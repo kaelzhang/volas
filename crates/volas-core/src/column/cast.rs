@@ -373,24 +373,28 @@ impl Column {
             ))
         };
         match to {
-            DType::F64 | DType::F32 => {
-                let target = if to == DType::F32 { "float32" } else { "float64" };
+            DType::F64 => {
                 let mut out = vec![f64::NAN; v.len()];
                 for (i, slot) in out.iter_mut().enumerate() {
                     if parse_me[i] {
-                        *slot = v.get(i).trim().parse::<f64>().map_err(|_| bad(i, target))?;
+                        *slot = v.get(i).trim().parse::<f64>().map_err(|_| bad(i, "float64"))?;
                     }
                 }
-                if to == DType::F32 {
-                    // a finite number past the float32 range raises, like every
-                    // float64 -> float32 conversion (never a silent `inf`)
-                    let narrow = |(i, &x): (usize, &f64)| {
-                        crate::numeric::f64_to_f32_in_range(x).ok_or_else(|| bad(i, target))
-                    };
-                    Ok(Column::f32(out.iter().enumerate().map(narrow).collect::<Result<_>>()?))
-                } else {
-                    Ok(Column::f64(out))
+                Ok(Column::f64(out))
+            }
+            DType::F32 => {
+                let mut out = vec![f32::NAN; v.len()];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    if parse_me[i] {
+                        let text = v.get(i).trim();
+                        let value = text.parse::<f32>().map_err(|_| bad(i, "float32"))?;
+                        if value.is_infinite() && !explicit_infinity(text) {
+                            return Err(bad(i, "float32"));
+                        }
+                        *slot = value;
+                    }
                 }
+                Ok(Column::f32(out))
             }
             // int targets: parse an integer literal (no funnel, so "1.5" raises
             // rather than truncating), carrying the blank/missing cells as NA.
@@ -421,6 +425,13 @@ impl Column {
             }
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn explicit_infinity(text: &str) -> bool {
+    let literal = text.strip_prefix(['+', '-']).unwrap_or(text);
+    literal.eq_ignore_ascii_case("inf") || literal.eq_ignore_ascii_case("infinity")
 }
 
 /// `astype` float -> int64: truncate toward zero (pandas `astype`), but a

@@ -25,18 +25,21 @@ def _version(directory: str) -> str | None:
 
 def _resolve(key: str) -> tuple[bytes, str, str | None]:
     """Read exactly the first existing file, then the tzdata resource."""
-    # Like zoneinfo, normalization may change slash spelling on Windows but
-    # must neither change length nor escape the relative search root.
+    # IANA keys use forward slashes on every platform.
     normalized = os.path.normpath(key)
     base = os.path.normpath(os.path.join("_", "_"))[:-1]
-    if (os.path.isabs(key) or len(normalized) != len(key)
+    if ("\\" in key or "\x00" in key or os.path.isabs(key) or len(normalized) != len(key)
             or not os.path.normpath(os.path.join(base, normalized)).startswith(base)):
         raise ValueError(f"unknown timezone {key!r}")
     for directory in zoneinfo.TZPATH:
         path = os.path.join(directory, key)
         if os.path.isfile(path):
-            with open(path, "rb") as stream:
-                return _zone_data(key, stream.read()), directory, _version(directory)
+            try:
+                with open(path, "rb") as stream:
+                    data = stream.read()
+            except OSError:
+                raise ValueError(f"unknown timezone {key!r}") from None
+            return _zone_data(key, data), directory, _version(directory)
     try:
         package = "tzdata.zoneinfo"
         components = key.split("/")

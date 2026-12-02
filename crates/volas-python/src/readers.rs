@@ -173,7 +173,7 @@ pub fn read_csv(
         // reads it as float64, which cannot index): it is an empty integer index, as
         // the written frame's labels are whatever their kind. A declared date column
         // stays a datetime index.
-        if df.height() == 0 && !dates.iter().any(|(n, _)| *n == name) {
+        if df.height() == 0 && df.has_column(&name) && !dates.iter().any(|(n, _)| *n == name) {
             df.set_column(&name, volas_core::Column::i64(Vec::new())).map_err(pyerr)?;
         }
         df = df.set_index(&name).map_err(pyerr)?;
