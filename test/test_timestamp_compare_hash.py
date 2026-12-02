@@ -1,13 +1,13 @@
 """`Timestamp` equality is hash-consistent: ``a == b`` implies ``hash(a) == hash(b)``.
 
-A Timestamp equals only another instant (a Timestamp, a ``datetime`` /
-``pd.Timestamp``, an ``np.datetime64``) of the same awareness; a string or an
-integer is never equal (pandas' rule), so a Timestamp and a value it is equal to
-always land in the same dict / set bucket. Selection by string (``df.loc['...']``,
-index-vs-string comparison) is a separate, parsing surface and is unaffected.
+A Timestamp compares with instants of the same awareness. Aware datetime equality
+at microsecond precision follows Python's UTC datetime comparison, including the
+fold rule. Selection by string (``df.loc['...']``, index-vs-string comparison) is a
+separate parsing surface.
 """
 
 import datetime as dt
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -72,8 +72,6 @@ def test_string_selection_still_parses():
 def test_a_repeated_wall_clock_hashes_as_its_instant(fold):
     # 2024-11-03 01:30 happens twice in New York; fold picks the instant, and every
     # Timestamp of that instant — in any zone — is one dict / set key
-    from zoneinfo import ZoneInfo
-
     local = volas.Timestamp(dt.datetime(2024, 11, 3, 1, 30, fold=fold, tzinfo=ZoneInfo('America/New_York')))
     same = [local, local.tz_convert('UTC'), local.tz_convert('Asia/Shanghai'),
             volas.Timestamp(local.to_pydatetime().astimezone(dt.timezone.utc))]
@@ -81,3 +79,28 @@ def test_a_repeated_wall_clock_hashes_as_its_instant(fold):
         assert local == other and hash(local) == hash(other), (local, other)
     assert len(set(same)) == 1
     assert hash(local) == hash(local.to_pydatetime().astimezone(dt.timezone.utc))
+
+
+@pytest.mark.parametrize('fold', [0, 1])
+@pytest.mark.parametrize('month,day', [(7, 1), (11, 3)])
+def test_aware_datetime_equality_and_hash_follow_utc_datetime(fold, month, day):
+    local = dt.datetime(2024, month, day, 1, 30, fold=fold, tzinfo=ZoneInfo('America/New_York'))
+    utc = local.astimezone(dt.timezone.utc)
+    for ts in [volas.Timestamp(local), volas.Timestamp(utc)]:
+        for other in [local, utc, utc.astimezone(dt.timezone(dt.timedelta(hours=8))),
+                      pd.Timestamp(local), pd.Timestamp(utc)]:
+            equal = utc == other
+            assert (ts == other) == (other == ts) == equal
+            assert (ts != other) == (other != ts) == (not equal)
+            assert not ts < other and not other < ts
+            if equal:
+                assert hash(ts) == hash(other)
+            assert (other in {ts}) == (ts in {other}) == equal
+            assert {ts: 'value'}.get(other) == ({other: 'value'}.get(ts)) == ('value' if equal else None)
+
+
+def test_aware_datetime_equality_keeps_submicrosecond_instants_distinct():
+    utc = dt.datetime(2024, 7, 1, tzinfo=dt.timezone.utc)
+    ts = volas.Timestamp(utc) + np.timedelta64(1, 'ns')
+    assert ts != utc and utc != ts
+    assert ts > utc
