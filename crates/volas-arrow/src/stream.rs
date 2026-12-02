@@ -142,9 +142,11 @@ pub unsafe fn frame_from_c_stream_with_copy(
             continue;
         }
         let data = validate_imported(data)?;
-        height = height.checked_add(data.len()).ok_or_else(|| {
-            ArrowError::InvalidArgumentError("stream row count overflow".into())
-        })?;
+        // A zero-column batch has no buffers, so nothing backs its length: the rows
+        // are admitted against the frame's capacity as they arrive (a held count is at
+        // most `MAX_ROWS` and a batch's at most `i64::MAX`, so the sum cannot wrap).
+        height += data.len();
+        volas_core::admit_rows(height).map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
         if data.null_count() > 0 {
             // A stream's batch is a struct of its columns: a null row names no value in
             // any of them, so it is no record batch.
@@ -244,22 +246,21 @@ mod tests {
     }
 
     #[test]
-    fn zero_column_stream_checks_total_row_count_overflow() {
-        let schema = Arc::new(Schema::empty());
-        let batch = RecordBatch::try_new_with_options(
-            schema.clone(), vec![],
-            &RecordBatchOptions::new().with_row_count(Some(i64::MAX as usize)),
-        )
-        .unwrap();
-        let reader = RecordBatchIterator::new(
-            vec![Ok(batch.clone()), Ok(batch.clone()), Ok(batch)], schema,
-        );
-        let mut stream = FFI_ArrowArrayStream::new(Box::new(reader));
-        // SAFETY: a fresh stream owned by this test, each batch length fits int64.
-        let error = unsafe {
-            frame_from_c_stream(&mut stream as *mut _ as *mut c_void)
+    fn zero_column_stream_admits_its_total_rows_against_the_frame_capacity() {
+        let import = |lengths: &[usize]| {
+            let schema = Arc::new(Schema::empty());
+            let batches = lengths.iter().map(|&n| RecordBatch::try_new_with_options(
+                schema.clone(), vec![], &RecordBatchOptions::new().with_row_count(Some(n)),
+            )).collect::<Vec<_>>();
+            let mut stream = FFI_ArrowArrayStream::new(Box::new(RecordBatchIterator::new(batches, schema)));
+            // SAFETY: a fresh stream owned by this test, each batch length fits int64.
+            unsafe { frame_from_c_stream(&mut stream as *mut _ as *mut c_void) }.map(|(_, _, height)| height)
+        };
+        let max = volas_core::MAX_ROWS;
+        assert_eq!(import(&[max - 1, 1]).unwrap(), max);
+        for lengths in [&[max + 1][..], &[i64::MAX as usize, i64::MAX as usize, i64::MAX as usize], &[max, 1], &[1 << 59, 1 << 59]] {
+            let error = import(lengths).unwrap_err().to_string();
+            assert!(error.contains(&format!("a frame holds at most {max} rows, not ")), "{error}");
         }
-        .unwrap_err();
-        assert!(error.to_string().contains("row count overflow"));
     }
 }

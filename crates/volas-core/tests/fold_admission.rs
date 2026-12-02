@@ -1,5 +1,5 @@
 //! A bar carries its checked schema through displayed and checkpoint updates.
-use volas_core::{Column, CombineOp, DataFrame, FoldLayout, Index, IndexKind, Tz, History, Reach};
+use volas_core::{Column, CombineOp, DataFrame, FoldLayout, Index, IndexKind, Tz, History, Reach, MAX_ROWS};
 use std::sync::Arc;
 fn frame(values: Vec<f64>) -> DataFrame {
     let n = values.len();
@@ -162,7 +162,7 @@ fn warm_admitted_float_fold_has_no_per_bar_allocation() {
 #[test]
 fn range_step_rejects_capacity_before_publishing_the_index() {
     for (start, held, added, message) in [
-        (0, isize::MAX as usize + 1, isize::MAX as usize + 1, "range index length overflow"),
+        (0, MAX_ROWS, 1, "a frame holds at most"),
         (i64::MAX, 1, 1, "range index labels overflow int64"),
     ] {
         let mut target = DataFrame::new(vec![], vec![], Some(Index::new(None, IndexKind::Range { start, len: held }).unwrap())).unwrap();
@@ -204,7 +204,7 @@ fn incoming_computed_values_become_complete_admitted_data() {
 
 #[test]
 fn virtual_range_replacement_needs_no_label_materialization() {
-    let held = isize::MAX as usize + 1;
+    let held = MAX_ROWS;
     let mut target = DataFrame::new(vec![], vec![], Some(Index::new(None, IndexKind::Range { start: 0, len: held }).unwrap())).unwrap();
     let last = i64::try_from(held - 1).unwrap();
     let row = DataFrame::new(vec![], vec![], Some(Index::new(None, IndexKind::Int64(vec![last].into())).unwrap())).unwrap();

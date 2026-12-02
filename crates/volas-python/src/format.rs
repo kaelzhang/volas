@@ -8,6 +8,8 @@
 //! kept out of `lib.rs` so the binding layer stays a thin set of `#[pymethods]`
 //! that delegate here.
 
+use pyo3::exceptions::PyMemoryError;
+use pyo3::PyResult;
 use volas_core::ColumnView;
 use volas_core::{datetime, Column, DataFrame, Index, IndexKind, Series, Tz};
 
@@ -394,25 +396,29 @@ fn data_cells(
 
 /// The empty-frame placeholder (pandas's `Empty DataFrame\nColumns: [...]\n
 /// Index: [...]`), used when the frame has no rows or no selected columns.
-fn empty_frame(df: &DataFrame, col_pos: &[usize]) -> String {
+fn empty_frame(df: &DataFrame, col_pos: &[usize]) -> PyResult<String> {
     let names: Vec<&str> = col_pos.iter().map(|&j| df.names()[j].as_str()).collect();
     let index = if df.height() == 0 {
         "[]".to_string()
     } else {
-        let labels: Vec<String> = (0..df.height())
-            .map(|i| index_label_csv(df.index(), i))
-            .collect();
+        // A frame of no columns lists every label, and no memory backs its rows:
+        // reserve them fallibly.
+        let mut labels: Vec<String> = Vec::new();
+        labels.try_reserve_exact(df.height()).map_err(|e| {
+            PyMemoryError::new_err(format!("cannot hold the {} index labels of the frame's text: {e}", df.height()))
+        })?;
+        labels.extend((0..df.height()).map(|i| index_label_csv(df.index(), i)));
         format!("[{}]", labels.join(", "))
     };
-    format!(
+    Ok(format!(
         "Empty DataFrame\nColumns: [{}]\nIndex: {index}",
         names.join(", ")
-    )
+    ))
 }
 
 /// Render a frame as a pandas-style aligned text table. `col_pos` selects which
 /// columns to show (in order).
-pub(crate) fn render_frame(df: &DataFrame, col_pos: &[usize], opts: &DisplayOpts) -> String {
+pub(crate) fn render_frame(df: &DataFrame, col_pos: &[usize], opts: &DisplayOpts) -> PyResult<String> {
     let n = df.height();
     if n == 0 || col_pos.is_empty() {
         return empty_frame(df, col_pos);
@@ -521,7 +527,7 @@ pub(crate) fn render_frame(df: &DataFrame, col_pos: &[usize], opts: &DisplayOpts
     if show_footer {
         out.push_str(&format!("\n\n[{} rows x {} columns]", n, df.width()));
     }
-    out
+    Ok(out)
 }
 
 // --- vertical (Series / Row) rendering -------------------------------------

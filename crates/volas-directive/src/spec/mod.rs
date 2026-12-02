@@ -338,12 +338,11 @@ impl std::ops::Div<usize> for Rows {
     fn div(self, other: usize) -> Rows { Rows(self.0 / other) }
 }
 
-/// The longest lookback a directive may have: the most rows a float64 column can hold
-/// (an allocation is at most `isize::MAX` bytes). A longer one can be met by no frame, so
-/// binding refuses it ([`crate::bind`]) — and every reach derived from a bound
-/// directive's lookback (a resume's, a recompute window's `2·(lookback + 1)`) is far
-/// inside `usize`.
-pub const MAX_LOOKBACK: usize = isize::MAX as usize / std::mem::size_of::<f64>();
+/// The longest lookback a directive may have: the most rows a frame holds
+/// ([`volas_core::MAX_ROWS`]). A longer one can be met by no frame, so binding refuses
+/// it ([`crate::bind`]) — and every reach derived from a bound directive's lookback (a
+/// resume's, a recompute window's `2·(lookback + 1)`) is far inside `usize`.
+pub const MAX_LOOKBACK: usize = volas_core::MAX_ROWS;
 
 /// A command line's lookback (warm-up rows) from its bound arguments.
 pub type Lookback = fn(&[ArgValue]) -> Rows;

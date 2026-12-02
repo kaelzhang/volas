@@ -30,7 +30,7 @@ impl PyDataFrame {
             truncate,
         };
         let cols: Vec<usize> = (0..df.width()).collect();
-        Ok(render_frame(df, &cols, &opts))
+        render_frame(df, &cols, &opts)
     }
 
     pub(crate) fn __str__(&self) -> PyResult<String> {
@@ -78,7 +78,7 @@ impl PyDataFrame {
             },
             truncate,
         };
-        Ok(render_frame(df, &col_pos, &opts))
+        render_frame(df, &col_pos, &opts)
     }
 
     /// Rich HTML table for Jupyter (`_repr_html_`). pandas defines this only on
