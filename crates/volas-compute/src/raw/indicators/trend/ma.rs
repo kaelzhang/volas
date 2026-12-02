@@ -349,6 +349,16 @@ pub fn vwma(close: &[f64], volume: &[f64], period: usize, origin: usize) -> Vec<
 
 /// VWMA batch pass with terminal-state publication.
 pub fn vwma_pass(close: &[f64], volume: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+    vwma_pass_with(close, volume, period, origin, false, states)
+}
+
+/// Batch VWMA with an optional proof that each input is inside the magnitude band.
+pub fn vwma_pass_with(close: &[f64], volume: &[f64], period: usize, origin: usize, within_band: bool, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+    if within_band { vwma_rows::<true>(close, volume, period, origin, states) }
+    else { vwma_rows::<false>(close, volume, period, origin, states) }
+}
+
+fn vwma_rows<const BANDED: bool>(close: &[f64], volume: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
     let n = close.len();
     let mut out = vec![f64::NAN; n];
     if period == 0 || period > n {
@@ -357,17 +367,18 @@ pub fn vwma_pass(close: &[f64], volume: &[f64], period: usize, origin: usize, st
     let mut pv = Csum::default(); // Σ close·volume
     let mut vv = Csum::default(); // Σ volume
     let mut clean = true;
+    let product = |i: usize| if BANDED { close[i] * volume[i] } else { crate::range::checked_product(close[i], volume[i]) };
     for i in 0..n {
-        pv.add(close[i] * volume[i]);
+        pv.add(product(i));
         vv.add(volume[i]);
         if i >= period {
-            pv.sub(close[i - period] * volume[i - period]);
+            pv.sub(product(i - period));
             vv.sub(volume[i - period]);
         }
         if !(pv.is_exact() && vv.is_exact()) && i + 1 >= period {
             clean &= pv.value().is_finite() && vv.value().is_finite();
             if clean {
-                [pv, vv] = Csum::of_rows((i + 1 - period..=i).map(|j| [close[j] * volume[j], volume[j]]));
+                [pv, vv] = Csum::of_rows((i + 1 - period..=i).map(|j| [product(j), volume[j]]));
             }
         }
         if i >= period - 1 {
@@ -381,6 +392,11 @@ pub fn vwma_pass(close: &[f64], volume: &[f64], period: usize, origin: usize, st
     vwma_nonfinite(close, volume, period, origin, out, states)
 }
 
+#[inline(always)]
+fn vwma_terms(close: f64, volume: f64) -> [f64; 2] {
+    [crate::range::checked_product(close, volume), volume]
+}
+
 // Keep admission and window-local IEEE recovery out of the numerical loop's body.
 #[cold]
 #[inline(never)]
@@ -388,34 +404,37 @@ fn vwma_nonfinite(close: &[f64], volume: &[f64], period: usize, origin: usize, m
     let n = close.len();
     states.restart();
     // A non-finite bar entered: window-local careful path (see `crate::guard`).
-    crate::guard::window_sums_pass(n, period, Order::AddDrop, origin, |i| crate::missing::terms(&[close[i], volume[i]], [close[i] * volume[i], volume[i]]), |i, s| {
-        out[i] = vwma_settled(close, volume, period, i, vwma_value(s));
+    crate::guard::window_sums_pass(n, period, Order::AddDrop, origin, |i| vwma_terms(close[i], volume[i]), |i, s| {
+        out[i] = vwma_settled(close, volume, period, i, s);
     }, states);
     out
 }
 
-/// A window's VWMA `value` from its sums, or — where finite prices and volumes carried
-/// `Σc·v` or `Σv` past the range — from the window's rows fitted into it using
-/// independent powers of two for price and volume. The volume scale cancels.
+/// A window's VWMA from its sums, or from the original rows if a product or
+/// sum could not be represented before forming the quotient.
 #[inline]
-fn vwma_settled(close: &[f64], volume: &[f64], period: usize, i: usize, value: f64) -> f64 {
-    if value.is_finite() || i + 1 < period { value } else { vwma_wide(close, volume, period, i, value) }
+fn vwma_settled(close: &[f64], volume: &[f64], period: usize, i: usize, sums: [f64; 2]) -> f64 {
+    let value = vwma_value(sums);
+    if (sums[0].is_finite() && sums[1].is_finite() && value.is_finite()) || i + 1 < period {
+        value
+    } else {
+        vwma_wide(close, volume, period, i)
+    }
 }
 
 #[cold]
 #[inline(never)]
-fn vwma_wide(close: &[f64], volume: &[f64], period: usize, i: usize, value: f64) -> f64 {
+fn vwma_wide(close: &[f64], volume: &[f64], period: usize, i: usize) -> f64 {
+    use crate::range::{wide_average, Wide};
+
     let rows = i + 1 - period..=i;
     if rows.clone().any(|j| crate::missing::any_of(&[close[j], volume[j]])) {
-        return value;
+        return f64::NAN;
     }
-    let prices = crate::range::scale_of(rows.clone().map(|j| close[j]));
-    let volumes = crate::range::scale_of(rows.clone().map(|j| volume[j]));
-    let [pv, vv] = Csum::of_rows(rows.map(|j| {
-        let v = volume[j] / volumes;
-        [close[j] / prices * v, v]
-    }));
-    vwma_value([pv.value(), vv.value()]) * prices
+    let volume_at = |j: usize| Wide::of(volume[j]);
+    let pv = wide_average(rows.clone().map(|j| Wide::of(close[j]).mul(volume_at(j))), 1);
+    let vv = wide_average(rows.map(volume_at), 1);
+    if vv.is_zero() { f64::NAN } else { pv.div(vv).value() }
 }
 
 /// VWMA from its window's `[Σc·v, Σv]`: NaN for a zero volume.
@@ -682,17 +701,12 @@ pub fn vwma_step(
     if period == 0 || row >= close.len() || next.len() != Slide::<2>::STATE {
         return None;
     }
-    let term = |i: usize| crate::missing::terms(&[close[i], volume[i]], [close[i] * volume[i], volume[i]]);
-    let mut slide = Slide::<2>::from_state(state)?.counting(Order::AddDrop, period, row, |j| all_finite([close[j] * volume[j], volume[j]]).1)?;
-    let value = match slide.row(Order::AddDrop, period, row, |j| {
-        // Any missing operand makes at least one numerical term non-finite.
-        // The slide rejects it already; original-input admission is only needed
-        // by the cold IEEE re-sum, which distinguishes generated overflow.
-        all_finite([close[j] * volume[j], volume[j]])
-    }) {
+    let term = |i: usize| vwma_terms(close[i], volume[i]);
+    let mut slide = Slide::<2>::from_state(state)?.counting(Order::AddDrop, period, row, |j| all_finite(term(j)).1)?;
+    let value = match slide.row(Order::AddDrop, period, row, |j| all_finite(term(j))) {
         Window::Partial => f64::NAN,
-        Window::Sums(s) => vwma_settled(close, volume, period, row, vwma_value(s.map(|c| c.value()))),
-        Window::Bad => vwma_settled(close, volume, period, row, vwma_value(own_sums(row + 1 - period..=row, term))),
+        Window::Sums(s) => vwma_settled(close, volume, period, row, s.map(|c| c.value())),
+        Window::Bad => vwma_settled(close, volume, period, row, own_sums(row + 1 - period..=row, term)),
     };
     slide.write_state(next);
     Some(value)

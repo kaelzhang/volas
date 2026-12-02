@@ -191,11 +191,9 @@ fn resume_rows(
             let volume = ops.f64(3, "volume").ok()?;
             let fast = arg_usize(args, 0);
             let slow = arg_usize(args, 1);
-            let st = ind::adosc_resume(
-                &high, &low, &close, &volume, fast, slow, from_row, shape(prev_state)?,
-                out,
-            );
-            Some(st)
+            ind::adosc_resume(
+                &high, &low, &close, &volume, fast, slow, from_row, prev_state, out,
+            )
         }
 
         // Group A cumulative / EMA-recursion family (volas-exclusive).

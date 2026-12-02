@@ -466,7 +466,7 @@ fn cci_slide<const CHECKED: bool>(tp: &[f64], period: usize, origin: usize, stat
         cci_value(|j| tp[j], period, i, avg)
     } else {
         let (num, sum_dev) = cci_parts(|j| tp[j], period, i, avg);
-        cci_of(num, sum_dev, period)
+        cci_with_small_deviations(|j| tp[j], period, i, num, sum_dev)
     };
     let mut sum = Csum::default();
     for &x in &tp[..period - 1] {
@@ -900,7 +900,30 @@ fn typical_wide(prices: [f64; 3]) -> f64 {
 fn cci_value(tp: impl Fn(usize) -> f64, period: usize, i: usize, avg: f64) -> f64 {
     let (num, sum_dev) = cci_parts(&tp, period, i, avg);
     // a finite sum of deviations holds the numerator's (`|tp(i) − avg|`) among them
-    if sum_dev < f64::INFINITY { cci_of(num, sum_dev, period) } else { cci_wide(tp, period, i, avg, (num, sum_dev)) }
+    if sum_dev < f64::INFINITY {
+        cci_with_small_deviations(tp, period, i, num, sum_dev)
+    } else {
+        cci_wide(tp, period, i, avg, (num, sum_dev))
+    }
+}
+
+#[inline(always)]
+fn cci_with_small_deviations(tp: impl Fn(usize) -> f64, period: usize, i: usize, num: f64, sum_dev: f64) -> f64 {
+    if sum_dev != 0.0 && sum_dev < (f64::MIN_POSITIVE / 0.015) * period as f64 {
+        return cci_raised(tp, period, i);
+    }
+    cci_of(num, sum_dev, period)
+}
+
+#[cold]
+#[inline(never)]
+fn cci_raised(tp: impl Fn(usize) -> f64, period: usize, i: usize) -> f64 {
+    let rows = i + 1 - period..=i;
+    let scale = crate::range::scale_of(rows.clone().map(&tp));
+    let price = |j| tp(j) / scale;
+    let mean = Csum::of(rows.map(price)).mean(period as f64);
+    let (num, sum_dev) = cci_parts(price, period, i, mean);
+    cci_of(num, sum_dev, period)
 }
 
 /// CCI's numerator `tp − avg` and summed absolute deviation of the window at `i`.

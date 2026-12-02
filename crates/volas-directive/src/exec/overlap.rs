@@ -26,12 +26,12 @@ pub(super) fn dispatch(
         ("ema", _) => f64col(ind::ema(&close(0)?, arg_usize(args, 0))),
         ("smma", _) => f64col(ind::smma(&close(0)?, arg_usize(args, 0))),
         ("wma", _) => f64col(ind::wma(&close(0)?, arg_usize(args, 0), ops.origin())),
-        ("vwma", _) => f64col(ind::vwma(
-            &close(0)?,
-            &ops.f64(1, "volume")?,
-            arg_usize(args, 0),
-            ops.origin(),
-        )),
+        ("vwma", _) => {
+            let close = close(0)?;
+            let volume = ops.f64(1, "volume")?;
+            let within_band = ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand);
+            f64col(ind::vwma_pass_with(&close, &volume, arg_usize(args, 0), ops.origin(), within_band, &mut ()))
+        }
         ("alma", _) => f64col(ind::alma(
             &close(0)?,
             arg_usize(args, 0),
@@ -182,7 +182,7 @@ pub(super) fn dispatch(
                 arg_usize(args, 0),
                 sub == Some("plus"),
                 ops.origin(),
-                ops.known_input_fact().is_some_and(|fact| fact.is_bounded()),
+                ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand),
             ))
         }
         ("brar", Some("br")) => {
@@ -213,9 +213,9 @@ pub(super) fn dispatch(
             let close = ops.f64(3, "close")?;
             let n = arg_usize(args, 0);
             if sub == Some("signal") {
-                f64col(ind::relative_vigor_signal_pass_with(&open, &high, &low, &close, n, ops.origin(), ops.all_bounded(), &mut ()))
+                f64col(ind::relative_vigor_signal_pass_with(&open, &high, &low, &close, n, ops.origin(), ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand), &mut ()))
             } else {
-                f64col(ind::relative_vigor_pass_with(&open, &high, &low, &close, n, ops.origin(), ops.all_bounded(), &mut ()))
+                f64col(ind::relative_vigor_pass_with(&open, &high, &low, &close, n, ops.origin(), ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand), &mut ()))
             }
         }
         ("dkx", sub) => {

@@ -295,6 +295,9 @@ impl GainLoss {
             self.0 = crate::range::Scaled::plain([gain, loss]);
             return;
         }
+        if avg.is_identity() {
+            self.0 = crate::range::Scaled::plain([0.0; 2]);
+        }
         self.0.advance(|[gain, loss], scale| {
             let (gain, loss) = avg.gain_loss::<false>(gain, loss, current * scale - prior * scale);
             [gain, loss]
@@ -602,15 +605,19 @@ fn cog_sums(close: &[f64], i: usize, period: usize) -> [Csum; 2] {
     Csum::settle(cog_seed(price, i, period), || cog_seed(price, i, period))
 }
 
-/// [`cog_value`] of the clean window ending at `i` whose sums left the range: from its
-/// prices lowered by `2⁶⁴` (an exact scaling the degree-0 ratio does not see), so only
-/// a window that is no number (prices summing to zero) is NaN.
+/// Read the clean window's ratio before rounding either sum to float64.
 #[cold]
 #[inline(never)]
 fn cog_wide(close: &[f64], i: usize, period: usize) -> f64 {
-    let price = |j: usize| crate::range::lower(close[j]);
-    let [num, den] = Csum::settle(cog_seed(price, i, period), || cog_seed(price, i, period));
-    cog_value(num, den)
+    use crate::range::{wide_average, Wide};
+
+    let prices = (0..period).map(|age| Wide::of(close[i - age]));
+    let den = wide_average(prices.clone(), 1);
+    if den.is_zero() { return f64::NAN; }
+    let num = wide_average(prices.enumerate().map(|(age, price)| {
+        Wide::of(-((age + 1) as f64)).mul(price)
+    }), 1);
+    num.div(den).value()
 }
 
 volas_core::fma_dispatch! {

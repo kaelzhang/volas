@@ -194,9 +194,11 @@ underflows; `correl` does not depend on either input's scale. The window API
 (`rolling` / `expanding` `var` / `std` / `sem` / `skew` / `kurt`, `ewm` `var` / `std` / `cov` / `corr`)
 and the whole-column `std` / `sem` / `skew` / `kurt` follow the same rule.
 
-`beta` scales its return windows when the product used to centre a moment overflows,
-even if the individual returns and their accumulated sums fit in float64. Two identical
-nonconstant return series still have slope `1` in this case.
+Directive windows recover when the product used to centre a moment overflows, even
+if the accumulated sums fit in float64. Two identical nonconstant return series
+still have beta `1`. Rolling and expanding covariance can also recover an oversized
+sum of deviation products. Exponentially weighted moments retain the scale of a
+decaying second moment before it loses precision.
 
 ### Arithmetic that leaves the float range on the way
 
@@ -209,6 +211,9 @@ every magnitude a float holds, on every path:
   `(x − prev)·k + prev` between opposite extremes, `price · volume` in VWMA / MFI / EFI,
   the window sums of CMF / VR / BRAR / Vortex / CHOP. The `volas-compute` range module
   owns the numerical rules for these cases:
+  - VWMA and MFI recover from a subnormal or overflowing price-volume product
+    or subtotal by carrying exponents through the ratio. A zero product from a
+    zero operand keeps its ordinary interpretation.
   - a *linear form* of a bar's operands (the price transforms, pivot / CDP / MIKE levels,
     DKX's midpoint, RVI's weighted mean, CCI's typical price) keeps its expression and
     a pass with bounded inputs can use this expression directly. Other passes follow

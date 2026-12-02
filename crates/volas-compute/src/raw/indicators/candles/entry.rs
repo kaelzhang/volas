@@ -1,6 +1,6 @@
 //! Dispatch and missing-candle admission for the shared candle geometry kernels.
 use super::*;
-use volas_core::missing::INPUT_MAGNITUDE_LIMIT;
+use volas_core::missing::{INPUT_MAGNITUDE_FLOOR, INPUT_MAGNITUDE_LIMIT};
 
 type Bars<'a, P> = [&'a [P]; 4];
 
@@ -8,6 +8,8 @@ type Bars<'a, P> = [&'a [P]; 4];
 /// a window sum, or at most four prices in a threshold expression. Reserve
 /// headroom for the window sum and any user-supplied penetration.
 const SUM_LIMIT: f64 = f64::MAX * crate::range::fit(40);
+// Reserve room below an input for cancellation, window means and factors.
+const PRICE_FLOOR: f64 = f64::from_bits((1023 - 950) << 52);
 
 #[inline]
 fn detect<const CLEAN: bool>(
@@ -19,7 +21,8 @@ fn detect<const CLEAN: bool>(
     wide: impl Fn(Bars<'_, WidePrice>, usize) -> Vec<f64>,
 ) -> Vec<f64> {
     let factor = if penetration.is_finite() { penetration.abs().max(1.0) } else { 1.0 };
-    let mut out = check_range(bars, reach, origin, SUM_LIMIT / factor, &plain, &wide);
+    let low_factor = if penetration == 0.0 || !penetration.is_finite() { 1.0 } else { penetration.abs().min(1.0) };
+    let mut out = check_range(bars, reach, origin, PRICE_FLOOR / low_factor..=SUM_LIMIT / factor, &plain, &wide);
     if !CLEAN {
         let [o, h, l, c] = bars;
         out = admit_candles(out, o, h, l, c, reach);
@@ -36,12 +39,15 @@ fn check_range(
     bars: Bars<'_, f64>,
     reach: usize,
     origin: usize,
-    limit: f64,
+    band: std::ops::RangeInclusive<f64>,
     plain: &dyn Fn(Bars<'_, f64>, usize) -> Vec<f64>,
     wide: &dyn Fn(Bars<'_, WidePrice>, usize) -> Vec<f64>,
 ) -> Vec<f64> {
     let n = bars[3].len();
-    let mut risks = (0..n).filter(|&i| bars.iter().any(|x| x[i].abs() > limit && x[i].is_finite())).peekable();
+    let mut risks = (0..n).filter(|&i| bars.iter().any(|x| {
+        let price = x[i].abs();
+        price != 0.0 && price.is_finite() && !band.contains(&price)
+    })).peekable();
     if n <= reach || risks.peek().is_none() {
         return plain(bars, origin);
     }
@@ -113,8 +119,8 @@ macro_rules! candle_resolve {
             candle_entry!(@plain true, $kernel, $reach, o, h, l, c, origin)
         }
         CandlePattern::Plain(match $fact {
-            Some(fact) if fact.is_bounded() => $kernel,
-            Some(InputFact::Finite) => finite,
+            Some(InputFact::WithinBand) => $kernel,
+            Some(InputFact::Bounded | InputFact::Finite) => finite,
             _ => $entry,
         })
     }};
@@ -123,7 +129,7 @@ macro_rules! candle_resolve {
             candle_entry!(@pen true, $kernel, $reach, o, h, l, c, pen, origin)
         }
         fn bounded(o: &[f64], h: &[f64], l: &[f64], c: &[f64], pen: f64, origin: usize) -> Vec<f64> {
-            if pen.abs() <= INPUT_MAGNITUDE_LIMIT {
+            if pen == 0.0 || (INPUT_MAGNITUDE_FLOOR..=INPUT_MAGNITUDE_LIMIT).contains(&pen.abs()) {
                 $kernel(o, h, l, c, pen, origin)
             } else {
                 finite(o, h, l, c, pen, origin)
@@ -131,8 +137,8 @@ macro_rules! candle_resolve {
         }
         CandlePattern::Penetration {
             f: match $fact {
-                Some(fact) if fact.is_bounded() => bounded,
-                Some(InputFact::Finite) => finite,
+                Some(InputFact::WithinBand) => bounded,
+                Some(InputFact::Bounded | InputFact::Finite) => finite,
                 _ => $entry,
             },
             default: $default,

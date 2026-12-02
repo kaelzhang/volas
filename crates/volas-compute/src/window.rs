@@ -677,13 +677,29 @@ pub fn cov(x: &[f64], y: &[f64], window: usize, min_periods: usize, ddof: usize)
             window_mean(bx),
             window_mean(by),
         );
-        bx.iter()
+        let dof = bx.len() - ddof;
+        let cov = bx.iter()
             .zip(by)
             .map(|(a, b)| (a - mx) * (b - my))
             .sum::<f64>()
-            / (n - ddof as f64)
+            / (n - ddof as f64);
+        if cov.is_finite() { cov } else { cov_wide(bx, by, mx, my, dof) }
     }))
 }
+}
+
+#[cold]
+#[inline(never)]
+fn cov_wide(x: &[f64], y: &[f64], mx: f64, my: f64, dof: usize) -> f64 {
+    use crate::range::{wide_mean, Wide};
+
+    if is_constant(x) || is_constant(y) {
+        return 0.0;
+    }
+    let terms = x.iter().zip(y).map(|(&a, &b)| {
+        Wide::difference(a, mx).mul(Wide::difference(b, my))
+    });
+    wide_mean(terms, dof)
 }
 
 volas_core::fma_dispatch! {

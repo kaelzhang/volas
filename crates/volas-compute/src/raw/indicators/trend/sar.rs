@@ -156,8 +156,11 @@ fn sar_rows(
 /// SAR's bootstrap direction from the one-period −DM at bar 1: a positive −DM ⇒ short.
 #[inline]
 fn sar_starts_long(high: &[f64], low: &[f64]) -> bool {
-    let diff_p = high[1] - high[0];
-    let diff_m = low[0] - low[1];
+    let (mut diff_p, mut diff_m) = (high[1] - high[0], low[0] - low[1]);
+    if diff_p == f64::INFINITY && diff_m == f64::INFINITY {
+        diff_p = high[1] * 0.5 - high[0] * 0.5;
+        diff_m = low[0] * 0.5 - low[1] * 0.5;
+    }
     let minus_dm1 = if diff_m > 0.0 && diff_p < diff_m { diff_m } else { 0.0 };
     !(minus_dm1 > 0.0)
 }

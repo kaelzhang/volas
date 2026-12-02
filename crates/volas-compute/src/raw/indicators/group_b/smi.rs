@@ -25,11 +25,18 @@ fn step(high: &[f64], low: &[f64], close: &[f64], k: usize, d: usize, signal: Op
     let prices = if row + 1 < k {
         [f64::NAN; 3]
     } else {
-        let hh = high[row + 1 - k..=row].iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let ll = low[row + 1 - k..=row].iter().copied().fold(f64::INFINITY, f64::min);
+        let window = row + 1 - k..=row;
+        let (h, l) = (&high[window.clone()], &low[window]);
+        let hh = extremum(h, f64::NEG_INFINITY, f64::max);
+        let ll = extremum(l, f64::INFINITY, f64::min);
         [close[row], hh, ll]
     };
     step_prices(prices, d, signal, row, state, next)
+}
+
+fn extremum(rows: &[f64], start: f64, reduce: fn(f64, f64) -> f64) -> f64 {
+    if crate::missing::holds_missing(rows) { f64::NAN }
+    else { rows.iter().copied().fold(start, reduce) }
 }
 
 #[inline(always)]
@@ -43,11 +50,46 @@ fn step_prices(prices: [f64; 3], d: usize, signal: Option<usize>, row: usize, st
     let end = 4 * len + signal.map_or(0, |p| MaStage::ema(p).state_len());
     if state.len() != end + 1 || next.len() != end + 1 { return None; }
     let values = differences(prices);
-    if state[end] != 0.0 || values.iter().any(|x| x.is_infinite()) && prices.iter().all(|x| x.is_finite()) {
+    if state[end] < 0.0 {
+        return continue_raised(prices, ema, d, signal, row, state, next);
+    }
+    if state[end] > 0.0 || values.iter().any(|x| x.is_infinite()) && prices.iter().all(|x| x.is_finite()) {
         return step_lowered(prices, ema, signal, row, state, next);
+    }
+    if small_difference(values[1]) && can_raise(prices) {
+        let mut raised = state.to_vec();
+        change_units(&mut raised[..4 * len], len, range::raise);
+        raised[end] = -1.0;
+        if raised[..4 * len].iter().all(|x| !x.is_infinite()) {
+            return continue_raised(prices, ema, d, signal, row, &raised, next);
+        }
     }
     next[end] = 0.0;
     step_cascades(values, ema, signal, row, &state[..end], &mut next[..end])
+}
+
+#[inline(always)]
+fn small_difference(width: f64) -> bool {
+    width != 0.0 && width.abs() < 2.0 * f64::MIN_POSITIVE
+}
+
+fn can_raise(prices: [f64; 3]) -> bool {
+    prices.iter().all(|x| x.abs() <= range::lower(f64::MAX / 4.0) || x.is_nan())
+}
+
+#[cold]
+#[inline(never)]
+fn continue_raised(prices: [f64; 3], ema: MaStage, d: usize, signal: Option<usize>, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
+    let len = ema.state_len();
+    let end = state.len() - 1;
+    if !can_raise(prices) {
+        let mut original = state.to_vec();
+        change_units(&mut original[..4 * len], len, range::lower);
+        original[end] = 0.0;
+        return step_prices(prices, d, signal, row, &original, next);
+    }
+    next[end] = -1.0;
+    step_cascades(differences(prices.map(range::raise)), ema, signal, row, &state[..end], &mut next[..end])
 }
 
 #[cold]
@@ -93,9 +135,15 @@ fn step_cascades(mut values: [f64; 2], ema: MaStage, signal: Option<usize>, row:
             *value = ema.step(row, |_| *value, &state[start..start + len], &mut next[start..start + len])?;
         }
     }
-    let smi = values[0] / (values[1] * 0.5) * 100.0;
+    let smi = ratio(values[0], values[1]);
     if let Some(p) = signal { MaStage::ema(p).step(row, |_| smi, &state[4 * len..], &mut next[4 * len..]) }
     else { Some(smi) }
+}
+
+#[inline]
+fn ratio(numerator: f64, width: f64) -> f64 {
+    if small_difference(width) { range::ratio_product(numerator, width, 200.0) }
+    else { numerator / (width * 0.5) * 100.0 }
 }
 
 /// Append only the new rows, carrying all EMA stages (including partially seeded ones).
@@ -127,7 +175,9 @@ pub fn stoch_momentum_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[
     let ll = crate::raw::indicators::llv(low, k);
     let rdiff: Vec<_> = (0..n).map(|i| close[i] - crate::range::midpoint(hh[i], ll[i])).collect();
     let diff: Vec<_> = (0..n).map(|i| hh[i] - ll[i]).collect();
-    if !bounded && (rdiff.iter().any(|x| x.is_infinite()) || diff.iter().any(|x| x.is_infinite())) {
+    if (!bounded && (rdiff.iter().any(|x| x.is_infinite()) || diff.iter().any(|x| x.is_infinite())))
+        || diff.iter().any(|&width| small_difference(width))
+    {
         if d > n || signal.is_some_and(|p| p > n) {
             return vec![f64::NAN; n];
         }
@@ -139,7 +189,7 @@ pub fn stoch_momentum_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[
     let numerator = ema.pass(&a_values, 0, &mut b).expect("EMA stage");
     let c_values = ema.pass(&diff, 0, &mut c).expect("EMA stage");
     let denominator = ema.pass(&c_values, 0, &mut e).expect("EMA stage");
-    let mut values: Vec<_> = numerator.iter().zip(denominator).map(|(a, b)| a / (b * 0.5) * 100.0).collect();
+    let mut values: Vec<_> = numerator.iter().zip(denominator).map(|(&a, b)| ratio(a, b)).collect();
     if let Some(p) = signal {
         let mut s = states.child();
         values = MaStage::ema(p).pass(&values, 0, &mut s).expect("EMA stage");

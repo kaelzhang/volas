@@ -806,7 +806,9 @@ The window API is pandas-aligned and differential-tested method by method
   the same rule, and so do `Series.mean()` / `DataFrame.mean()` and `ewm(...).mean()`
   (`[MAX, MAX, MAX/2]` has the mean `1.498e308`; pandas 3.0.3: `inf` for both):
   pandas 3.0.3 returns `nan`, `inf` or `0.0` for values near `1e±160`
-  (`kurt` already near `1e±80`).
+  (`kurt` already near `1e±80`). The covariance window also recovers when
+  the sum of deviation products overflows before division by its degrees of
+  freedom. See [centred moments](docs/indicator-inputs.md#centred-moments).
 - **The missing-input rule stops at whole-column reductions.** NaN and both infinity
   signs are missing inputs for the directives and these window methods only. A
   whole-column reduction — `Series.sum()` / `mean()` / `var()` / `std()` / `cov()` /

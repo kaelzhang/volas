@@ -96,6 +96,13 @@ Commit `8195ca3` (`fix(compute)!`).
 - Now: they validate them and return an error instead.
 - To do: handle the returned error.
 
+### ADOSC and KDJ decline continuation with a zero period
+
+The raw `adosc_resume` returns `Option<Vec<f64>>` and accepts its continuation
+words as a slice. Match on the returned option. A zero period in ADOSC state
+capture or resume, or in KDJ resume, returns `None` and leaves the output
+buffer untouched.
+
 ### Every public write needs checked ownership
 
 Commit `0226506` (`fix(core)!`).

@@ -320,7 +320,9 @@ fn rolling_var_with[G: RowGuard]::[G](data: &[f64], period: usize, origin: usize
             var_read(var_of_window(rows, k, p), stddev)
         } else if guard.counts(false) {
             // the fast pass reads every window's variance as it is (see `crate::range`)
-            spread(p, &sums[0], k, &sums[1]).1 / p
+            let (_, c) = spread(p, &sums[0], k, &sums[1]);
+            finite &= c.is_finite();
+            c / p
         } else {
             var_of_sums(&sums, k, p, stddev, |c| var_doubted(data, i, period, k, c, stddev, &mut run))
         };
@@ -461,7 +463,15 @@ pub fn correl_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usiz
         if full {
             // the fast pass reads every window as it is (see `crate::range`)
             let (cxx, cyy) = correl_moments(&s, k, p);
-            out.set(i, if cxx <= 0.0 || cyy <= 0.0 { 0.0 } else { correl_ratio(&s, k, p, (cxx, cyy)) });
+            clean &= cxx.is_finite() && cyy.is_finite();
+            let value = if cxx <= 0.0 || cyy <= 0.0 {
+                0.0
+            } else {
+                let cxy = correl_cross(&s, k, p);
+                clean &= cxy.is_finite();
+                correl_ratio(cxy, (cxx, cyy))
+            };
+            out.set(i, value);
         }
         states.record(i, n, |out| Slide::append_components(out, s, 0, origin + i + 1));
     }
@@ -502,10 +512,11 @@ fn correl_terms(x: f64, y: f64, (kx, ky): (f64, f64)) -> [f64; 5] {
 #[inline]
 fn correl_of_sums(s: &[Csum; 5], k: (f64, f64), p: f64, doubt: impl FnOnce((f64, f64)) -> f64) -> f64 {
     let (cxx, cyy) = correl_moments(s, k, p);
-    if !(crate::range::trusted(cxx) && crate::range::trusted(cyy)) {
+    let cxy = correl_cross(s, k, p);
+    if !(crate::range::trusted(cxx) && crate::range::trusted(cyy) && cxy.is_finite()) {
         return doubt((cxx, cyy));
     }
-    correl_ratio(s, k, p, (cxx, cyy))
+    correl_ratio(cxy, (cxx, cyy))
 }
 
 /// The two variances' centred sums `(Cxx, Cyy)` of a window from its exact sums.
@@ -514,10 +525,14 @@ fn correl_moments(s: &[Csum; 5], (kx, ky): (f64, f64), p: f64) -> (f64, f64) {
     (centred(p, (&s[0], kx), (&s[0], kx), &s[2]), centred(p, (&s[1], ky), (&s[1], ky), &s[3]))
 }
 
+#[inline(always)]
+fn correl_cross(s: &[Csum; 5], (kx, ky): (f64, f64), p: f64) -> f64 {
+    centred(p, (&s[0], kx), (&s[1], ky), &s[4])
+}
+
 /// `Cxy / sqrt(Cxx·Cyy)` for positive variances' sums, clamped to `[-1, 1]`.
 #[inline(always)]
-fn correl_ratio(s: &[Csum; 5], (kx, ky): (f64, f64), p: f64, (cxx, cyy): (f64, f64)) -> f64 {
-    let cxy = centred(p, (&s[0], kx), (&s[1], ky), &s[4]);
+fn correl_ratio(cxy: f64, (cxx, cyy): (f64, f64)) -> f64 {
     (cxy / (cxx.sqrt() * cyy.sqrt())).clamp(-1.0, 1.0)
 }
 
@@ -530,7 +545,8 @@ fn correl_ratio(s: &[Csum; 5], (kx, ky): (f64, f64), p: f64, (cxx, cyy): (f64, f
 fn correl_doubted(x: &[f64], y: &[f64], i: usize, period: usize, (kx, ky): (f64, f64), (cxx, cyy): (f64, f64), runs: &mut [Flat; 2]) -> f64 {
     let [run_x, run_y] = runs;
     let flat = |c: f64, k: f64, data: &[f64], run: &mut Flat| {
-        !crate::range::trusted(c) && c.is_finite() && crate::range::constant(k, || run.equal(i, period, k, |j| data[j]))
+        !crate::range::trusted(c)
+            && ((c.is_finite() && crate::range::level(k)) || run.equal(i, period, k, |j| data[j]))
     };
     if flat(cxx, kx, x, run_x) || flat(cyy, ky, y, run_y) {
         return 0.0;
@@ -541,7 +557,7 @@ fn correl_doubted(x: &[f64], y: &[f64], i: usize, period: usize, (kx, ky): (f64,
     let k = (kx / sx, ky / sy);
     let s = Csum::of_rows(xs.iter().zip(&ys).map(|(&a, &b)| correl_terms(a, b, k)));
     // neither side is constant here, and scaled into range neither variance is zero
-    correl_ratio(&s, k, period as f64, correl_moments(&s, k, period as f64))
+    correl_ratio(correl_cross(&s, k, period as f64), correl_moments(&s, k, period as f64))
 }
 
 volas_core::fma_dispatch! {
@@ -711,22 +727,19 @@ fn beta_moments(s: &[Csum; 4], (kx, ky): (f64, f64), p: f64) -> (f64, f64) {
 #[cold]
 #[inline(never)]
 fn beta_doubted(x: &[f64], y: &[f64], j: usize, period: usize, (kx, ky): (f64, f64), (cxx, cxy): (f64, f64), run_y: &mut Flat) -> f64 {
-    if cxx.is_finite() && cxy.is_finite() {
-        if !crate::range::trusted(cxx) {
-            return 0.0;
-        }
-        if run_y.equal(j, period, ky, |t| beta_returns::<true>(x, y, t).1) {
-            return cxy / cxx;
-        }
+    if cxx.is_finite() && !crate::range::trusted(cxx) {
+        return 0.0;
+    }
+    if run_y.equal(j, period, ky, |t| beta_returns::<true>(x, y, t).1) {
+        return if cxx.is_finite() && cxy.is_finite() { cxy / cxx } else { 0.0 };
     }
     let returns = || (j + 1 - period..=j).map(|t| beta_returns::<true>(x, y, t));
     let (rx, sx) = crate::range::scaled(returns().map(|r| r.0));
     let (ry, sy) = crate::range::scaled(returns().map(|r| r.1));
     let k = (kx / sx, ky / sy);
     let s = Csum::of_rows(rx.iter().zip(&ry).map(|(&a, &b)| beta_terms((a, b), k)));
-    // the `x` returns are not constant here, and scaled into range their variance is not zero
     let (cxx, cxy) = beta_moments(&s, k, period as f64);
-    crate::range::ratio_product(sy, sx, cxy / cxx)
+    if rx.iter().all(|&x| x == rx[0]) { 0.0 } else { crate::range::ratio_product(sy, sx, cxy / cxx) }
 }
 
 volas_core::fma_dispatch! {

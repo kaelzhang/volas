@@ -76,7 +76,7 @@ pub fn ad_final_state(
 
 /// Final ADOSC state `[ad_line, fast_ema, slow_ema, scale]` ([`Scaled`]) after a full [`adosc`]
 /// compute. Mirrors [`adosc`]'s exact fused EMA recurrence so an [`adosc_resume`]
-/// continues on identical bits. `None` for an empty series.
+/// continues on identical bits. `None` for an empty series or zero period.
 pub fn adosc_final_state(
     high: &[f64],
     low: &[f64],
@@ -85,7 +85,7 @@ pub fn adosc_final_state(
     fast: usize,
     slow: usize,
 ) -> Option<Vec<f64>> {
-    if close.is_empty() {
+    if close.is_empty() || fast == 0 || slow == 0 {
         return None;
     }
     let mut a = Adosc::seed(high, low, close, volume);
@@ -187,6 +187,7 @@ pub fn ad_resume(
 // One parameter per series/state the resume reads; a struct would only repackage them.
 #[allow(clippy::too_many_arguments)]
 /// Appends rows `[from, n)` to `out` and returns the carried state.
+/// Returns `None` without appending if either period is zero or the state has the wrong length.
 pub fn adosc_resume(
     high: &[f64],
     low: &[f64],
@@ -195,9 +196,11 @@ pub fn adosc_resume(
     fast: usize,
     slow: usize,
     from: usize,
-    state: &[f64; 4],
+    state: &[f64],
     out: &mut Vec<f64>,
-) -> Vec<f64> {
+) -> Option<Vec<f64>> {
+    if fast == 0 || slow == 0 { return None; }
+    let state: &[f64; 4] = state.try_into().ok()?;
     let mut a = Adosc(Scaled::from_state(state));
     let weights = adosc_weights(fast, slow);
     out.reserve(close.len().saturating_sub(from));
@@ -205,7 +208,7 @@ pub fn adosc_resume(
         a.step(high, low, close, volume, i, weights);
         a.value(i, fast, slow)
     }));
-    a.state()
+    Some(a.state())
 }
 
 /// A bar's range-normalised flow. A nonpositive range carries zero flow.
@@ -562,7 +565,7 @@ mod tests {
             )
             .unwrap();
             let mut tail = Vec::new();
-            let _ = adosc_resume(&high, &low, &close, &vol, fast, slow, from, st.as_slice().try_into().unwrap(), &mut tail);
+            adosc_resume(&high, &low, &close, &vol, fast, slow, from, &st, &mut tail).unwrap();
             assert_bits(&tail, &adosc_full[from..], "adosc");
         }
     }

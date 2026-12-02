@@ -104,6 +104,9 @@ fn wide_series(close: &[f64], long: usize, short: usize, plain: Vec<f64>) -> (Ve
 
 #[inline(always)]
 fn advance(averages: &mut Averages, [kl, ks]: [f64; 2], current: f64, prior: f64) -> f64 {
+    if kl == 1.0 && ks == 1.0 {
+        *averages = Averages::plain([0.0; 4]);
+    }
     averages.advance(|[inner, outer, abs_inner, abs_outer], scale| {
         let change = current * scale - prior * scale;
         let inner = smoothing::ema(inner, change, kl);

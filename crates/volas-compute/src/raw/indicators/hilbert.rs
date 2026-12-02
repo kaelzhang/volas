@@ -30,7 +30,7 @@ macro_rules! ht_pass {
 }
 
 /// Serialized MAMA kernel words, owned by the Hilbert family.
-pub const MAMA_STATE_LEN: usize = CORE_STATE_LEN + 3;
+pub const MAMA_STATE_LEN: usize = CORE_STATE_LEN + MamaState::WORDS;
 use crate::raw::smoothing::Weighted;
 
 /// `HT_DCPERIOD`: the smoothed dominant-cycle period.
@@ -201,9 +201,7 @@ fn mama_as<const CAREFUL: bool>(price: &[f64], fast_limit: f64, slow_limit: f64)
     if n <= PERIOD_START {
         return (mama_out, fama_out);
     }
-    let mut mama = 0.0f64;
-    let mut fama = 0.0f64;
-    let mut prev_phase = 0.0f64;
+    let mut average = MamaState::default();
     let mut core = HtCoreState::seed::<CAREFUL>(price, PERIOD_START);
     // TA-Lib advances the Hilbert core and MAMA recurrence in one pass; keeping that
     // order avoids the temporary `HtBar` vector without changing the per-bar state
@@ -214,13 +212,11 @@ fn mama_as<const CAREFUL: bool>(price: &[f64], fast_limit: f64, slow_limit: f64)
             price[i],
             fast_limit,
             slow_limit,
-            &mut mama,
-            &mut fama,
-            &mut prev_phase,
+            &mut average,
         );
         if i >= LB_PERIOD {
-            mama_out[i] = raise(mama, b.lowered);
-            fama_out[i] = raise(fama, b.lowered);
+            mama_out[i] = average.value(false);
+            fama_out[i] = average.value(true);
         }
     });
     (mama_out, fama_out)
@@ -248,24 +244,22 @@ fn mama_pass_as<const CAREFUL: bool, const FAMA: bool, S: crate::pass::StateSink
     if n <= PERIOD_START {
         return out.finish();
     }
-    let mut mama = 0.0f64;
-    let mut fama = 0.0f64;
-    let mut prev_phase = 0.0f64;
+    let mut average = MamaState::default();
     let mut core = HtCoreState::seed::<CAREFUL>(price, PERIOD_START);
     let mut from = PERIOD_START;
     while from < n {
         let end = states.next_end(from + 1, n);
         core.steps::<CAREFUL>(price, from..end, |_, i, b| {
-            if FAMA || S::CAPTURE {
-                mama_step::<CAREFUL, true>(&b, price[i], fast_limit, slow_limit, &mut mama, &mut fama, &mut prev_phase);
+            if CAREFUL || FAMA || S::CAPTURE {
+                mama_step::<CAREFUL, true>(&b, price[i], fast_limit, slow_limit, &mut average);
             } else {
-                mama_step::<CAREFUL, false>(&b, price[i], fast_limit, slow_limit, &mut mama, &mut fama, &mut prev_phase);
+                mama_step::<CAREFUL, false>(&b, price[i], fast_limit, slow_limit, &mut average);
             }
             if i >= LB_PERIOD {
-                out.set(i, raise(if FAMA { fama } else { mama }, b.lowered));
+                out.set(i, average.value(FAMA));
             }
         });
-        states.record(end - 1, n, |out| { out.extend(core.serialize()); out.extend([mama, fama, prev_phase]); });
+        states.record(end - 1, n, |out| { out.extend(core.serialize()); out.extend(average.words()); });
         from = end;
     }
     out.finish()
@@ -675,7 +669,7 @@ pub fn ht_trendmode_resume(
     Some(run.serialize())
 }
 
-/// Final state for `MAMA`/`FAMA`: core ‖ `[mama, fama, prev_phase]`. The adaptive
+/// Final state for `MAMA`/`FAMA`: core ‖ `[mama, fama, prev_phase, scale]`. The adaptive
 /// `alpha` is a pure function of the (carried) core's `i1`/`q1`, so only the two
 /// running averages and the previous phase are carried. `None` under the warm-up.
 fn mama_final_state(price: &[f64], fast_limit: f64, slow_limit: f64) -> Option<Vec<f64>> {
@@ -688,7 +682,7 @@ fn mama_final_state_as<const CAREFUL: bool>(price: &[f64], fast_limit: f64, slow
         return None;
     }
     let mut core = HtCoreState::seed::<CAREFUL>(price, PERIOD_START);
-    let (mut mama, mut fama, mut prev_phase) = (0.0f64, 0.0f64, 0.0f64);
+    let mut average = MamaState::default();
     for today in PERIOD_START..n {
         let b = core.step_as::<CAREFUL>(price, today);
         mama_step::<CAREFUL, true>(
@@ -696,16 +690,10 @@ fn mama_final_state_as<const CAREFUL: bool>(price: &[f64], fast_limit: f64, slow
             price[today],
             fast_limit,
             slow_limit,
-            &mut mama,
-            &mut fama,
-            &mut prev_phase,
+            &mut average,
         );
     }
-    let mut v = core.serialize();
-    v.push(mama);
-    v.push(fama);
-    v.push(prev_phase);
-    Some(v)
+    Some(core.serialize_with_tail(&average.words()))
 }
 
 /// Final state for `MAMA`/`FAMA` (alias used by the dispatch table).
@@ -722,17 +710,15 @@ fn mama_step<const CAREFUL: bool, const FOLLOW: bool>(
     price_today: f64,
     fast_limit: f64,
     slow_limit: f64,
-    mama: &mut f64,
-    fama: &mut f64,
-    prev_phase: &mut f64,
+    average: &mut MamaState,
 ) {
     let phase = if b.i1 != 0.0 {
         (b.q1 / b.i1).atan() * RAD2DEG
     } else {
         0.0
     };
-    let mut delta = *prev_phase - phase;
-    *prev_phase = phase;
+    let mut delta = average.phase - phase;
+    average.phase = phase;
     if delta < 1.0 {
         delta = 1.0;
     }
@@ -741,14 +727,55 @@ fn mama_step<const CAREFUL: bool, const FOLLOW: bool>(
     } else {
         fast_limit
     };
-    if CAREFUL && b.lowered_now {
-        *mama = crate::range::lower(*mama);
-        if FOLLOW { *fama = crate::range::lower(*fama); }
+    if CAREFUL {
+        average.rescale(price_today, b.lowered);
     }
-    let price_today = if CAREFUL { lower(price_today, b.lowered) } else { price_today };
-    *mama = Weighted::new(alpha).plain(*mama, price_today);
+    let price = if CAREFUL { crate::range::shift(price_today, -average.scale) } else { price_today };
+    average.mama = Weighted::new(alpha).plain(average.mama, price);
     if FOLLOW {
-        *fama = Weighted::new(0.5 * alpha).plain(*fama, *mama);
+        average.fama = Weighted::new(0.5 * alpha).plain(average.fama, average.mama);
+    }
+}
+
+#[derive(Default)]
+struct MamaState {
+    mama: f64,
+    fama: f64,
+    phase: f64,
+    scale: i32,
+}
+
+impl MamaState {
+    const WORDS: usize = 4;
+
+    #[cold]
+    fn rescale(&mut self, price: f64, core_scale: i32) {
+        let magnitude = self.mama.abs().max(self.fama.abs());
+        let top = crate::range::shift(magnitude, self.scale).max(price.abs());
+        let scale = if top != 0.0 && top < PRICE_LOW { -64 }
+            else if core_scale > 0 || top > PRICE_HIGH { 64 } else { 0 };
+        if scale != self.scale {
+            let change = self.scale - scale;
+            self.mama = crate::range::shift(self.mama, change);
+            self.fama = crate::range::shift(self.fama, change);
+            self.scale = scale;
+        }
+    }
+
+    #[inline]
+    fn value(&self, following: bool) -> f64 {
+        let value = if following { self.fama } else { self.mama };
+        if self.scale == 0 { value } else { crate::range::shift(value, self.scale) }
+    }
+
+    fn words(&self) -> [f64; Self::WORDS] {
+        [self.mama, self.fama, self.phase, f64::from(self.scale)]
+    }
+
+    fn read(tail: &[f64]) -> Option<Self> {
+        let &[mama, fama, phase, scale] = tail else { return None; };
+        if !matches!(scale, -64.0 | 0.0 | 64.0) { return None; }
+        Some(Self { mama, fama, phase, scale: scale as i32 })
     }
 }
 
@@ -765,30 +792,23 @@ pub fn mama_resume(
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     out.reserve(price.len().saturating_sub(from));
-    mama_continue(price, fast_limit, slow_limit, from, state, |today, mama, fama, lowered| {
-        out.push(masked(today, LB_PERIOD, raise(if want_fama { fama } else { mama }, lowered)));
+    mama_continue(price, fast_limit, slow_limit, from, state, |today, average| {
+        out.push(masked(today, LB_PERIOD, average.value(want_fama)));
     })
 }
 
 pub(super) fn mama_continue_state(
     price: &[f64], fast: f64, slow: f64, from: usize, state: &[f64],
 ) -> Option<Vec<f64>> {
-    mama_continue(price, fast, slow, from, state, |_, _, _, _| {})
+    mama_continue(price, fast, slow, from, state, |_, _| {})
 }
 
 fn mama_continue(
     price: &[f64], fast_limit: f64, slow_limit: f64, from: usize, state: &[f64],
-    mut emit: impl FnMut(usize, f64, f64, i32),
+    mut emit: impl FnMut(usize, &MamaState),
 ) -> Option<Vec<f64>> {
     let mut core = ht_core_resume_setup(state, from, PERIOD_START)?;
-    if state.len() < CORE_STATE_LEN + 3 {
-        return None;
-    }
-    let (mut mama, mut fama, mut prev_phase) = (
-        state[CORE_STATE_LEN],
-        state[CORE_STATE_LEN + 1],
-        state[CORE_STATE_LEN + 2],
-    );
+    let mut average = MamaState::read(state.get(CORE_STATE_LEN..)?)?;
     let n = price.len();
     for today in from..n {
         let b = core.step(price, today);
@@ -797,17 +817,11 @@ fn mama_continue(
             price[today],
             fast_limit,
             slow_limit,
-            &mut mama,
-            &mut fama,
-            &mut prev_phase,
+            &mut average,
         );
-        emit(today, mama, fama, b.lowered);
+        emit(today, &average);
     }
-    let mut v = core.serialize();
-    v.push(mama);
-    v.push(fama);
-    v.push(prev_phase);
-    Some(v)
+    Some(core.serialize_with_tail(&average.words()))
 }
 
 /// One MAMA/FAMA row written into caller-owned state, with no allocation.
@@ -816,11 +830,11 @@ pub fn mama_resume_one(price: &[f64], fast: f64, slow: f64, fama_line: bool, row
     if state.len() != MAMA_STATE_LEN || next.len() != MAMA_STATE_LEN || row >= price.len() { return None; }
     let mut core = ht_core_resume_setup(state, row, PERIOD_START)?;
     let bar = core.step(price, row);
-    let (mut mama, mut fama, mut phase) = (state[CORE_STATE_LEN], state[CORE_STATE_LEN + 1], state[CORE_STATE_LEN + 2]);
-    mama_step::<true, true>(&bar, price[row], fast, slow, &mut mama, &mut fama, &mut phase);
+    let mut average = MamaState::read(&state[CORE_STATE_LEN..])?;
+    mama_step::<true, true>(&bar, price[row], fast, slow, &mut average);
     core.write_state(&mut next[..CORE_STATE_LEN]);
-    next[CORE_STATE_LEN..].copy_from_slice(&[mama, fama, phase]);
-    Some(masked(row, LB_PERIOD, raise(if fama_line { fama } else { mama }, bar.lowered)))
+    next[CORE_STATE_LEN..].copy_from_slice(&average.words());
+    Some(masked(row, LB_PERIOD, average.value(fama_line)))
 }
 
 

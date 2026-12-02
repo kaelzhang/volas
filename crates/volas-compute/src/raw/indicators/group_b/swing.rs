@@ -7,7 +7,15 @@ use crate::range::Wide;
 #[inline(always)]
 fn asi_si(bars: [f64; 6], t: f64) -> f64 {
     let (n, r, k) = asi_parts(bars);
-    if r == 0.0 { 0.0 } else if r.is_finite() { 50.0 * (n / r) * (k / t) } else { f64::NAN }
+    if r == 0.0 { return 0.0; }
+    let (nr, kt) = (n / r, k / t);
+    if !r.is_finite() || (nr.abs() < f64::MIN_POSITIVE && n != 0.0)
+        || (kt.abs() < f64::MIN_POSITIVE && k != 0.0)
+    {
+        f64::NAN
+    } else {
+        50.0 * nr * kt
+    }
 }
 
 #[cold]
