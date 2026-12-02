@@ -134,7 +134,7 @@ pub fn extreme<T: Numeric>(v: &[T], want_max: bool) -> Option<T> {
     })
 }
 
-/// The finite (non-NaN) values, in order.
+/// The present (non-NaN) values, in order.
 fn non_nan(v: &[f64]) -> Vec<f64> {
     v.iter().copied().filter(|x| !x.is_nan()).collect()
 }
@@ -194,23 +194,48 @@ pub fn sorted_median(sorted: &[f64]) -> f64 {
     }
 }
 
-/// Sample variance (pandas `var`, ddof=1) of the finite values; NaN with fewer
-/// than two. A constant sample is exactly `0`.
+/// Sample variance (pandas `var`, ddof=1) of the present values; NaN with fewer
+/// than two or with an infinite value. A finite constant sample is exactly `0`.
 pub fn var(v: &[f64]) -> f64 {
     var_ddof(v, 1)
 }
 
-/// Variance of the finite values with `ddof` delta degrees of freedom — the squared
-/// deviations over `n - ddof` (`1`: the sample variance, `0`: the population one);
-/// NaN when `n - ddof` is not positive. A constant sample is exactly `0`.
+/// Variance of the present values with `ddof` delta degrees of freedom: the
+/// squared deviations over `n - ddof`. Read out of range moments at their
+/// sample's binary scale and restore that scale after the division.
 pub fn var_ddof(v: &[f64], ddof: usize) -> f64 {
+    let (value, scale) = variance_at_scale(v, ddof);
+    if scale == 1.0 { value } else { restore_product_scale(value, scale, scale) }
+}
+
+fn squared_deviations(xs: impl Iterator<Item = f64> + Clone) -> f64 {
+    let mean = deviation_center(xs.clone());
+    xs.map(|x| (x - mean) * (x - mean)).sum()
+}
+
+/// The variance of the sample divided by a power of two, and that power.
+/// The ordinary sum is read at scale 1. Otherwise normalize the same sample
+/// before computing its center or squaring any deviations.
+fn variance_at_scale(v: &[f64], ddof: usize) -> (f64, f64) {
     let xs = non_nan(v);
     let n = xs.len();
     if n <= ddof {
-        return f64::NAN;
+        return (f64::NAN, 1.0);
     }
-    let mean = deviation_center(xs.iter().copied());
-    xs.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / (n - ddof) as f64
+    let dof = (n - ddof) as f64;
+    let sum = squared_deviations(xs.iter().copied());
+    if (LOWEST_MOMENT..=f64::MAX).contains(&sum) {
+        (sum / dof, 1.0)
+    } else {
+        scaled_variance(&xs, dof)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn scaled_variance(xs: &[f64], dof: f64) -> (f64, f64) {
+    let scale = sample_scale(xs.iter().copied());
+    (squared_deviations(xs.iter().map(|x| x / scale)) / dof, scale)
 }
 
 /// The mean of the present values `v` in their order (pandas `mean`; NaN when there are
@@ -251,30 +276,36 @@ pub fn sem(v: &[f64]) -> f64 {
 /// range came from squares that underflowed or overflowed — or is a constant sample's.
 const LOWEST_MOMENT: f64 = f64::from_bits((1023 - 960) << 52);
 
-/// `sqrt(var_ddof(v, ddof) / over)`. Where the variance is out of the range its squares keep
-/// their precision in, it is taken of the values scaled by the [`binade`] of their
-/// largest magnitude (an exact scaling) and the root scaled back: the root is a number
-/// although the variance itself overflowed or underflowed.
+/// Take the root before restoring the sample's scale. The root can fit even
+/// when the variance itself overflows or underflows.
 fn root_of_var(v: &[f64], ddof: usize, over: f64) -> f64 {
-    let variance = var_ddof(v, ddof);
-    if variance.is_nan() || (LOWEST_MOMENT..=f64::MAX).contains(&variance) {
-        return (variance / over).sqrt();
-    }
-    let (xs, scale) = scaled(&non_nan(v));
-    (var_ddof(&xs, ddof) / over).sqrt() * scale
+    let (value, scale) = variance_at_scale(v, ddof);
+    (value / over).sqrt() * scale
 }
 
-/// `xs` divided by the [`binade`] of their largest magnitude, and that power of two.
-fn scaled(xs: &[f64]) -> (Vec<f64>, f64) {
-    let scale = binade(xs.iter().fold(0.0f64, |m, x| m.max(x.abs())));
-    (xs.iter().map(|x| x / scale).collect(), scale)
+/// The power of two used to normalize a sample before taking its moments.
+/// An infinite input yields an infinite scale, so its normalized value is NaN.
+fn sample_scale(xs: impl Iterator<Item = f64>) -> f64 {
+    binade(xs.fold(0.0f64, |m, x| m.max(x.abs())))
+}
+
+/// Restore the two binary scales of a product moment after division.
+fn restore_product_scale(value: f64, x: f64, y: f64) -> f64 {
+    let scale = x * y;
+    if scale.is_finite() && scale != 0.0 {
+        value * scale
+    } else {
+        // The exponents have the same sign here. Apply them without forming
+        // an out of range factor (which could turn a finite result into inf or 0).
+        value * x * y
+    }
 }
 
 /// A statistic that does not depend on its sample's scale: `moments(xs)` gives the sum
 /// of squared deviations and the higher central sum it reads, `read(m2, mk)` the
 /// statistic. Where `m2` lies in `[2⁻²⁴⁰, 2²⁴⁰]` every power up to the fourth was formed
 /// in range and the statistic is read from it — the one branch, in place of the test
-/// for a zero variance; else it is read from the scaled sample ([`scaled`]), and a
+/// for a zero variance; else it is read from the normalized sample, and a
 /// sample with no variance there is `flat`.
 #[inline(always)]
 fn scale_free(xs: &[f64], flat: f64, moments: impl Fn(&[f64]) -> (f64, f64), read: impl Fn(f64, f64) -> f64) -> f64 {
@@ -284,7 +315,9 @@ fn scale_free(xs: &[f64], flat: f64, moments: impl Fn(&[f64]) -> (f64, f64), rea
     if m2.to_bits().wrapping_sub(LOW) <= (480 << 52) {
         return read(m2, mk);
     }
-    let (m2, mk) = moments(&scaled(xs).0);
+    let scale = sample_scale(xs.iter().copied());
+    let normalized: Vec<_> = xs.iter().map(|x| x / scale).collect();
+    let (m2, mk) = moments(&normalized);
     if m2 == 0.0 { flat } else { read(m2, mk) }
 }
 
@@ -346,17 +379,39 @@ fn pairs(x: &[f64], y: &[f64]) -> Vec<(f64, f64)> {
 }
 
 /// Pairwise sample covariance, ddof=1 (pandas `cov`); NaN with fewer than two
-/// finite pairs. `x` / `y` are aligned positionally.
+/// present pairs or when a retained pair contains infinity. If the product
+/// sum leaves its useful range, normalize each side over the retained pairs.
 pub fn cov(x: &[f64], y: &[f64]) -> f64 {
     let p = pairs(x, y);
     let n = p.len();
     if n < 2 {
         return f64::NAN;
     }
-    let nf = n as f64;
-    let mx = deviation_center(p.iter().map(|t| t.0));
-    let my = deviation_center(p.iter().map(|t| t.1));
-    p.iter().map(|(a, b)| (a - mx) * (b - my)).sum::<f64>() / (nf - 1.0)
+    let dof = (n - 1) as f64;
+    let sum = deviation_products(p.iter().copied());
+    if (LOWEST_MOMENT..=f64::MAX).contains(&sum.abs()) {
+        sum / dof
+    } else {
+        scaled_cov(&p, dof)
+    }
+}
+
+fn deviation_products(pairs: impl Iterator<Item = (f64, f64)> + Clone) -> f64 {
+    let mx = deviation_center(pairs.clone().map(|t| t.0));
+    let my = deviation_center(pairs.clone().map(|t| t.1));
+    pairs.map(|(a, b)| (a - mx) * (b - my)).sum()
+}
+
+fn pair_scales(pairs: &[(f64, f64)]) -> (f64, f64) {
+    (sample_scale(pairs.iter().map(|t| t.0)), sample_scale(pairs.iter().map(|t| t.1)))
+}
+
+#[cold]
+#[inline(never)]
+fn scaled_cov(pairs: &[(f64, f64)], dof: f64) -> f64 {
+    let (kx, ky) = pair_scales(pairs);
+    let sum = deviation_products(pairs.iter().map(|(x, y)| (x / kx, y / ky)));
+    restore_product_scale(sum / dof, kx, ky)
 }
 
 /// Pairwise Pearson correlation (pandas `corr`); NaN with fewer than two finite
@@ -409,7 +464,7 @@ pub fn binade(magnitude: f64) -> f64 {
 #[inline(never)]
 fn corr_scaled(p: &[(f64, f64)]) -> f64 {
     let largest = |values: &mut dyn Iterator<Item = f64>| values.fold(0.0f64, |m, v| m.max(v.abs()));
-    let (kx, ky) = (binade(largest(&mut p.iter().map(|t| t.0))), binade(largest(&mut p.iter().map(|t| t.1))));
+    let (kx, ky) = pair_scales(p);
     let mx = deviation_center(p.iter().map(|t| t.0 / kx));
     let my = deviation_center(p.iter().map(|t| t.1 / ky));
     let deviations: Vec<(f64, f64)> = p.iter().map(|(a, b)| (a / kx - mx, b / ky - my)).collect();
