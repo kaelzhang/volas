@@ -17,7 +17,7 @@ pub fn sma(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
 /// SMA batch pass with optional terminal-state publication.
 #[inline]
 pub fn sma_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
-    sma_pass_with::<false, S>(data, period, origin, states)
+    sma_pass_with::<false, S>(data, period, origin, false, states)
 }
 
 /// Window mean of terms produced inside one indicator: preserve arithmetic infinities.
@@ -28,12 +28,20 @@ pub(crate) fn sma_internal(data: &[f64], period: usize, origin: usize) -> Vec<f6
 
 /// Capturing twin for internal arithmetic terms.
 pub(crate) fn sma_internal_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
-    sma_pass_with::<true, S>(data, period, origin, states)
+    sma_internal_admitted_pass(data, period, origin, false, states)
+}
+
+/// A producing pass can already have proved its finite terms are bounded by
+/// INPUT_MAGNITUDE_LIMIT. Even a usize-sized sum of those terms stays finite.
+pub(crate) fn sma_internal_admitted_pass<S: crate::pass::StateSink>(
+    data: &[f64], period: usize, origin: usize, bounded: bool, states: &mut S,
+) -> Vec<f64> {
+    sma_pass_with::<true, S>(data, period, origin, bounded, states)
 }
 
 volas_core::fma_dispatch! {
 #[inline]
-fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S](data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
+fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S](data: &[f64], period: usize, origin: usize, bounded: bool, states: &mut S) -> Vec<f64> {
     let n = data.len();
     if period == 0 || period > n {
         return vec![f64::NAN; n];
@@ -108,7 +116,7 @@ fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S]
             // A poisoned sum can carry an input NaN's payload, including the
             // debug buffer's unwritten-slot marker. Discard that pass first.
             let out = out.finish();
-            if first >= n || crate::range::finite_means(&out, first) {
+            if bounded || first >= n || crate::range::finite_means(&out, first) {
                 return out;
             }
         }

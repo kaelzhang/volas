@@ -373,18 +373,33 @@ pub fn wvad_pass_with<S: crate::pass::StateSink>(open: &[f64],
     n: usize,
     origin: usize, fact: Option<volas_core::missing::InputFact>, states: &mut S) -> Vec<f64> {
     use volas_core::missing::InputFact;
-    let reads = |i: usize| [open[i], high[i], low[i], close[i], volume[i]];
-    let w = if fact == Some(InputFact::WithinBand) {
-        missing::map_terms(close.len(), 0, true, reads, |_, rows| resume::wvad_plain::<true>(rows))
+    let len = close.len();
+    let (w, bounded) = if fact == Some(InputFact::WithinBand) {
+        (missing::map_terms(len, 0, true, |i| [open[i], high[i], low[i], close[i], volume[i]],
+            |_, rows| resume::wvad_plain::<true>(rows)), false)
     } else {
-        let complete = matches!(fact, Some(InputFact::Bounded | InputFact::Finite));
-        missing::map_terms_recover(close.len(), complete, reads, |_, rows @ [o, h, l, c, v]| {
-            (resume::wvad_plain::<false>(rows), o + h + l + c + v)
-        }, |i| resume::wvad_wide(reads(i)))
+        wvad_flows(open, high, low, close, volume)
     };
-    let mut out = kernels::sma_internal_pass(&w, n, origin, states);
+    let mut out = kernels::sma_internal_admitted_pass(&w, n, origin, bounded, states);
     for x in &mut out { *x *= n as f64; }
     out
+}
+
+/// Write the ordinary flows, then check suspicious outputs against their volume.
+#[inline(never)]
+fn wvad_flows(open: &[f64], high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> (Vec<f64>, bool) {
+    let len = close.len();
+    let mut flows = close.iter().zip(&open[..len]).zip(&high[..len]).zip(&low[..len]).zip(&volume[..len])
+        .map(|((((&c, &o), &h), &l), &v)| resume::wvad_plain::<true>([o, h, l, c, v]))
+        .collect::<Vec<_>>();
+    let bounded = crate::range::repair_ratio_products::<true>(&mut flows, 0, f64::MAX, |i, value| {
+        if crate::range::ratio_product_needs_repair(value, volume[i]) {
+            resume::wvad_term(open, high, low, close, volume, i)
+        } else {
+            value
+        }
+    });
+    (flows, bounded)
 }
 
 /// WAD Williams Accumulation/Distribution (威廉多空力度线), cumulative: on an up close

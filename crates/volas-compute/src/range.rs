@@ -425,11 +425,84 @@ pub(crate) fn checked_ratio_product(a: f64, b: f64, c: f64) -> f64 {
 }
 
 /// A percentage with the zero-denominator convention used by RSV and ROCR100.
-/// Overflowed differences and missing operands also enter batch repair.
 #[inline(always)]
-pub(crate) fn checked_percentage(a: f64, b: f64, finite: bool) -> f64 {
-    let value = std::hint::select_unpredictable(b != 0.0, checked_ratio_product(a, b, 100.0), 0.0);
-    std::hint::select_unpredictable(finite | (a.is_finite() & b.is_finite()), value, f64::NAN)
+fn plain_percentage(a: f64, b: f64) -> f64 {
+    std::hint::select_unpredictable(b != 0.0, a / b * 100.0, 0.0)
+}
+
+/// Write percentages in IEEE order and recover the exceptional rows.
+pub(crate) fn percentages(
+    start: usize,
+    pairs: impl ExactSizeIterator<Item = (f64, f64)>,
+    recover: impl Fn(usize) -> f64,
+) -> Vec<f64> {
+    let mut out = Vec::with_capacity(start + pairs.len());
+    out.resize(start, f64::NAN);
+    out.extend(pairs.map(|(a, b)| plain_percentage(a, b)));
+    repair_ratio_products::<false>(&mut out, start, 100.0, |i, _| recover(i));
+    out
+}
+
+/// A product strictly larger in magnitude than MIN_POSITIVE times the
+/// factor bound cannot have come from a subnormal quotient. Round the bound
+/// in the same arithmetic as the product, keeping ties eligible for recovery.
+/// Also revisit nonfinite products and zeros that could hide a nonfinite input
+/// or an overflowed divisor. Inspect the original operands only in flagged blocks.
+/// When requested, prove the repaired outputs satisfy the standard input bound
+/// in this same scan.
+pub(crate) fn repair_ratio_products<const TRACK_BOUND: bool>(
+    out: &mut [f64], start: usize, factor_bound: f64, recover: impl Fn(usize, f64) -> f64,
+) -> bool {
+    const BLOCK: usize = 32;
+    let lower = ratio_product_bound(factor_bound);
+    let upper = if TRACK_BOUND { volas_core::missing::INPUT_MAGNITUDE_LIMIT.to_bits() + 1 } else { INFINITE };
+    let (blocks, tail) = out[start..].as_chunks_mut::<BLOCK>();
+    let mut bounded = TRACK_BOUND;
+    for (block, rows) in blocks.iter_mut().enumerate() {
+        if ratio_product_block_needs_repair(rows, lower, upper) {
+            bounded &= repair_ratio_product_block::<TRACK_BOUND>(rows, start + block * BLOCK, lower, upper, &recover);
+        }
+    }
+    if ratio_product_block_needs_repair(tail, lower, upper) {
+        bounded &= repair_ratio_product_block::<TRACK_BOUND>(tail, start + blocks.len() * BLOCK, lower, upper, &recover);
+    }
+    bounded
+}
+
+#[inline(always)]
+fn ratio_product_bound(factor_bound: f64) -> u64 {
+    (f64::MIN_POSITIVE * factor_bound.abs()).min(4.0).to_bits() + 1
+}
+
+#[inline(always)]
+fn ratio_product_outside(value: f64, lower: u64, upper: u64) -> bool {
+    value.abs().to_bits().wrapping_sub(lower) >= upper - lower
+}
+
+/// Refine a conservative batch verdict with the row's own factor.
+#[inline(always)]
+pub(crate) fn ratio_product_needs_repair(value: f64, factor: f64) -> bool {
+    ratio_product_outside(value, ratio_product_bound(factor), INFINITE)
+}
+
+#[inline(always)]
+fn ratio_product_block_needs_repair(rows: &[f64], lower: u64, upper: u64) -> bool {
+    rows.iter().fold(false, |found, &value| found | ratio_product_outside(value, lower, upper))
+}
+
+#[cold]
+#[inline(never)]
+fn repair_ratio_product_block<const TRACK_BOUND: bool>(
+    out: &mut [f64], start: usize, lower: u64, upper: u64, recover: &impl Fn(usize, f64) -> f64,
+) -> bool {
+    let mut bounded = TRACK_BOUND;
+    for (i, value) in out.iter_mut().enumerate() {
+        if ratio_product_outside(*value, lower, INFINITE) {
+            *value = recover(start + i, *value);
+        }
+        if TRACK_BOUND { bounded &= value.abs().to_bits() < upper; }
+    }
+    bounded
 }
 
 /// `(a / b) * c` with |a| ≤ 2⁴⁰², |b| ≤ 2⁴⁰¹ and |c| ≤ 2⁴⁰⁰.

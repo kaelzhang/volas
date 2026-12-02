@@ -2,7 +2,6 @@ use crate::accum::Csum;
 use crate::guard::{all_finite, own_sums, state_after, Order, Slide, Window};
 use crate::missing;
 use crate::raw::kernels;
-
 // ---------------------------------------------------------------------------
 // Momentum — change relative to the price `period` bars earlier
 // ---------------------------------------------------------------------------
@@ -85,8 +84,7 @@ impl Momentum {
             Self::Roc => if complete { roc_with::<false, true>(data, period) } else { roc_with::<false, false>(data, period) },
             Self::Rocp => missing::map_terms(n, period, complete, reads, |_, [c, p]| Self::Rocp.ieee_value(c, p)),
             Self::Rocr => missing::map_terms(n, period, complete, reads, |_, [c, p]| Self::Rocr.ieee_value(c, p)),
-            Self::Rocr100 => crate::range::compose(n, period, false,
-                |i| crate::range::checked_percentage(data[i], data[i - period], complete),
+            Self::Rocr100 => crate::range::percentages(period, data[period..].iter().copied().zip(data.iter().copied().take(n - period)),
                 |i| self.value(data[i], data[i - period])),
         }
     }
