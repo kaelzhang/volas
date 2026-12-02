@@ -53,6 +53,21 @@ building or considering a skippable BASE comparison.
 compares pandas, stock-pandas, polars, TA-Lib, and volas where those
 benchmark-only dependencies are installed.
 
+### Handwritten file size
+
+`make lint` runs [the line-count gate](scripts/check_line_count.py) on every
+first-party handwritten file tracked by Git or present as an unignored new file.
+The limit is 1000 physical lines, including comments and blank lines. Split
+oversized files by responsibility.
+
+The gate exempts files with a generated marker on the first non-empty line,
+generated outputs (`THIRD-PARTY-LICENSES.txt`, `scripts/asm_baseline.txt` and
+`scripts/hot_asm_baseline.txt`), vendored dependencies
+(`vendor/`, `third_party/`, `node_modules/`, `.venv/`), lockfiles, compiled
+and binary artifacts, and data fixtures (CSV under `test/data/` and assembly,
+JSON and text fixtures under `test/fixtures/`). The script defines the exact
+matches.
+
 ### Dependency groups
 
 The development dependencies are PEP 735 dependency groups in `pyproject.toml`

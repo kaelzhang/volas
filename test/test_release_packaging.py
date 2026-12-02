@@ -74,9 +74,19 @@ def test_every_shipped_source_file_is_fingerprinted(tmp_path):
     with tarfile.open(next(tmp_path.glob("*.tar.gz"))) as sdist:
         sdist_inputs = {member.name.split("/", 1)[1] for member in sdist if member.isfile()}
     assert sdist_inputs - covered == {"PKG-INFO"}
+    stub_sources = {
+        "volas_rs/__init__.pyi": "volas_rs.pyi",
+        "volas/_timestamp.pyi": "volas/_timestamp.pyi",
+    }
+    assert set(stub_sources.values()) | {"rust-toolchain.toml", "volas/py.typed"} <= sdist_inputs
 
     module = PYPROJECT["tool"]["maturin"]["module-name"]
     with zipfile.ZipFile(next(tmp_path.glob("*.whl"))) as wheel:
+        assert sorted(name for name in wheel.namelist() if name.endswith(".pyi")) == sorted(stub_sources)
+        for marker in ("volas_rs/py.typed", "volas/py.typed"):
+            assert wheel.namelist().count(marker) == 1
+        for name, source in stub_sources.items():
+            assert wheel.read(name) == (ROOT / source).read_bytes()
         wheel_inputs = set()
         for entry in wheel.infolist():
             if entry.is_dir():

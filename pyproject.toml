@@ -121,10 +121,9 @@ binding = "pyo3"
 # Pure-Python package to include alongside the compiled module
 python-packages = ["volas"]
 # maturin ships the hand-written stub `volas_rs.pyi` in the wheel as
-# `volas_rs/__init__.pyi` with its PEP 561 marker, so type checkers see the full API
-# (`volas/py.typed` rides along via `python-packages`). The sdist carries the stub
-# for the wheels built from it, and the Rust toolchain pin, so a build from source
-# uses the compiler the published wheels are built with.
+# `volas_rs/__init__.pyi` with its PEP 561 marker, so type checkers see the full API.
+# The private Timestamp declarations and `volas/py.typed` travel with
+# `python-packages`. The sdist includes the extension stub and Rust toolchain pin.
 include = [
   { path = "volas_rs.pyi", format = "sdist" },
   { path = "rust-toolchain.toml", format = "sdist" },
