@@ -42,3 +42,28 @@ fn dlpack_metadata_budget_excludes_input_preparation_and_explicit_copies() {
     // Defensive null deleters must also be no-ops.
     unsafe { deleter(std::ptr::null_mut()); deleter_versioned(std::ptr::null_mut()); }
 }
+
+/// The tensor's `shape` points into the allocation handed to the consumer, derived
+/// after that allocation left its `Box`: a consumer reads and writes it through the
+/// tensor until the deleter frees it (run under Miri, a pointer derived before the
+/// `Box` moved is invalid by the time the consumer uses it).
+#[test]
+fn the_shape_points_into_the_handed_over_allocation() {
+    let dtype = DLDataType { code: 2, bits: 64, lanes: 1 };
+    for versioned in [false, true] {
+        let keepalive: Arc<dyn Any + Send + Sync> = Arc::new(());
+        let weak = Arc::downgrade(&keepalive);
+        let pointer = managed_tensor(std::ptr::null_mut(), dtype, 7, keepalive, versioned, false);
+        unsafe {
+            let shape = if versioned {
+                (*pointer.cast::<DLManagedTensorVersioned>()).dl_tensor.shape
+            } else {
+                (*pointer.cast::<DLManagedTensor>()).dl_tensor.shape
+            };
+            assert_eq!(*shape, 7);
+            *shape = 7;
+            if versioned { deleter_versioned(pointer.cast()); } else { deleter(pointer.cast()); }
+        }
+        assert!(weak.upgrade().is_none());
+    }
+}
