@@ -110,6 +110,15 @@ fn position(data: &[f64], trailing: usize, today: usize, at: usize) -> f64 {
     if missing::holds_missing(&data[trailing..=today]) { f64::NAN } else { at as f64 }
 }
 
+/// The extreme an index tracker carries into the row at absolute position `next`:
+/// `state = [index, value]`, the index a count before `next` (the tracker has only seen
+/// rows before it). `None` for words of any other shape: they are a caller's, checked
+/// before a row is read by them.
+fn carried_extreme(state: &[f64], next: usize) -> Option<(usize, f64)> {
+    let &[index, value] = state else { return None };
+    Some((crate::guard::count(index).filter(|&index| index < next)?, value))
+}
+
 /// Absolute index (as a float) of the highest value in each trailing `period`-bar
 /// window (TA-Lib MAXINDEX). A tie reports the latest of the equal highs — when the
 /// running max is rebuilt after the old one leaves as when a fresh bar matches it — so a
@@ -251,7 +260,8 @@ pub fn maxindex_final_state(data: &[f64], period: usize, origin: usize) -> Optio
 
 /// Resume [`maxindex`] from `state = [hi_idx_abs, hi_value]` over rows `[from, n)`,
 /// emitting ABSOLUTE positions (`sub_pos + origin`) and returning the updated state.
-/// `None` at `from < period - 1` (the tracker is not yet warm). Continues the SAME
+/// `None` at `from < period - 1` (the tracker is not yet warm), or for a state of
+/// another shape or an index that is no position before row `from`. Continues the SAME
 /// incremental tracker — bit-identical to a fresh full [`maxindex`].
 /// Appends rows `[from, n)` to `out` and returns the carried state.
 pub fn maxindex_resume(
@@ -268,10 +278,10 @@ pub fn maxindex_resume(
     }
     // The carried extreme index is original-absolute; map it to this frame's coordinates.
     // One before the frame's row 0 has left every window here: it is rebuilt at once.
-    let carried = (state[0] as usize).checked_sub(origin);
+    let (index, mut hi) = carried_extreme(state, origin.checked_add(from)?)?;
+    let carried = index.checked_sub(origin);
     let mut expired = carried.is_none();
     let mut hi_idx = carried.unwrap_or(0);
-    let mut hi = state[1];
     out.reserve(n - from);
     for today in from..n {
         let trailing = today - (period - 1);
@@ -350,10 +360,10 @@ pub fn minindex_resume(
     if period == 0 || from < period - 1 || from > n {
         return None;
     }
-    let carried = (state[0] as usize).checked_sub(origin);
+    let (index, mut lo) = carried_extreme(state, origin.checked_add(from)?)?;
+    let carried = index.checked_sub(origin);
     let mut expired = carried.is_none();
     let mut lo_idx = carried.unwrap_or(0);
-    let mut lo = state[1];
     out.reserve(n - from);
     for today in from..n {
         let trailing = today - (period - 1);
@@ -440,10 +450,9 @@ pub fn sum_step(data: &[f64], period: usize, row: usize, state: &[f64], next: &m
 /// One extremum-position tracker step, preserving the full tracker's tie and missing
 /// window rules. The state is the absolute index and value of the retained extreme.
 pub fn index_resume_one(data: &[f64], period: usize, row: usize, origin: usize, max: bool, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    if period == 0 || row + 1 < period || row >= data.len() || state.len() != 2 || next.len() != 2 { return None; }
+    if period == 0 || row + 1 < period || row >= data.len() || next.len() != 2 { return None; }
     let trailing = row + 1 - period;
-    let mut index = state[0] as usize;
-    let mut value = state[1];
+    let (mut index, mut value) = carried_extreme(state, origin.checked_add(row)?)?;
     let better = |a: f64, b: f64| if max { a >= b } else { a <= b };
     if index < origin + trailing {
         value = data[trailing];
