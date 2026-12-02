@@ -45,7 +45,8 @@ fn mass_index_plain(ranges: &[f64]) -> (Vec<f64>, Scaled<2>) {
 #[cold]
 #[inline(never)]
 fn mass_index_wide(high: &[f64], low: &[f64], mut ranges: Vec<f64>, first: usize) -> (Vec<f64>, Scaled<2>) {
-    let seed_end = (2 * (EMA_PERIOD - 1) + 1).min(ranges.len());
+    let lead = ranges.iter().take_while(|x| x.is_nan()).count();
+    let seed_end = lead.saturating_add(2 * (EMA_PERIOD - 1) + 1).min(ranges.len());
     let (mut ratio, mut stages, from) = if first < seed_end {
         for (i, slot) in ranges[..seed_end].iter_mut().enumerate() {
             *slot = range::lower(high[i]) - range::lower(low[i]);

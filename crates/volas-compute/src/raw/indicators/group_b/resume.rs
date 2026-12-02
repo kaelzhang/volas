@@ -129,18 +129,6 @@ pub(super) fn vr_volumes<const COMPLETE: bool>(close: &[f64], volume: &[f64], i:
     if COMPLETE { split } else { missing::terms(&[c, prev, v], split) }
 }
 
-/// BRAR BR's per-bar `[max(0, H − Cᵧ), max(0, Cᵧ − L)]` at `i` (`Cᵧ` the prior close; NaN
-/// at the first bar). Each is missing when an input it reads is (the per-row term rule,
-/// [`missing::term`]): the `max(0, …)` clamp would turn a missing value into `0`.
-#[inline]
-pub(super) fn br_terms(high: &[f64], low: &[f64], close: &[f64], i: usize, scale: f64) -> [f64; 2] {
-    if i == 0 {
-        return [f64::NAN; 2];
-    }
-    let (h, l, cy) = (high[i] * scale, low[i] * scale, close[i - 1] * scale);
-    [missing::term(&[h, cy], (h - cy).max(0.0)), missing::term(&[cy, l], (cy - l).max(0.0))]
-}
-
 /// One row of the `n`-bar rolling sum (`SMA · n`) of `term`, from `state` into `next`.
 #[inline]
 fn rolling_sum_row(n: usize, row: usize, term: impl Fn(usize) -> f64, state: &[f64], next: &mut [f64]) -> Option<f64> {

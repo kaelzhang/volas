@@ -1,7 +1,10 @@
+import pickle
+
 import numpy as np
 import pytest
 from volas import DataFrame
 
+from .exact import same_exact
 from .test_pickle_copy import state_of
 
 UNIT = np.nextafter(0.0, 1.0)
@@ -52,6 +55,23 @@ def test_relative_vigor_preserves_a_one_sided_underflowed_weighted_term(invert):
     expected = 1e-300 / UNIT * 6 if invert else UNIT / 1e-300 / 6
     assert_last('relative_vigor:1', {'open': [0.] * 4, 'high': high, 'low': [0.] * 4,
                                     'close': close}, expected, append=True)
+
+
+def test_brar_ar_preserves_a_tiny_remainder_after_opposite_overflows():
+    tiny = np.finfo(float).tiny
+    columns = {"open": [-1e308, 1e308, 0.0, 0.0],
+               "high": [1e308, -1e308, tiny, tiny],
+               "low": [-1e308, 1e308, -tiny, -tiny]}
+    command = "brar.ar:3"
+    full = DataFrame(columns).exec(command)
+    assert full[2] == 100.0
+    for cut in range(1, len(full)):
+        prefix = DataFrame({name: values[:cut] for name, values in columns.items()})
+        assert same_exact(prefix[command], full[:cut])
+        resumed = pickle.loads(pickle.dumps(prefix))
+        resumed.append(DataFrame({name: values[cut:] for name, values in columns.items()},
+                                 index=list(range(cut, len(full)))))
+        assert same_exact(resumed[command], full)
 
 
 def test_bop_resolves_a_subnormal_bar_range():

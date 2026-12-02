@@ -191,7 +191,7 @@ impl Atr {
             return Self(tr);
         }
         let prev = if self.0 < 0.0 { -self.0 } else { range::lower(self.0) };
-        Self::from_lowered(average.plain(prev, tr_lowered(reads)))
+        Self::from_lowered(average.step(prev, tr_lowered(reads)))
     }
 }
 

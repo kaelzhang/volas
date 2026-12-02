@@ -115,6 +115,33 @@ def test_ewm_sum_decays_the_value_across_missing_rows(x, ignore_na):
     np.testing.assert_allclose(actual[rows], expected, rtol=1e-13, atol=0)
 
 
+@pytest.mark.parametrize('ignore_na', [False, True])
+@pytest.mark.parametrize('minimum', [1, 3])
+@pytest.mark.parametrize('sign', [1, -1])
+def test_ewm_sum_recovers_from_overflow_across_gaps_and_new_observations(ignore_na, minimum, sign):
+    maximum = sign * np.finfo(float).max
+    values = [math.nan, maximum, maximum, math.inf, 0.0, maximum, -maximum, 0.0, math.nan]
+    expected = [math.nan, maximum, sign * math.inf,
+                sign * (math.inf if ignore_na else abs(maximum) * 0.75)]
+    after_gap = 0.75 if ignore_na else 0.375
+    # Evaluate the second overflowing subtotal at half scale so its
+    # significand rounding is visible before the next row's cancellation.
+    recovered = (maximum * after_gap * 0.25 + maximum * 0.5) - maximum
+    expected += [maximum * after_gap, sign * math.inf, recovered, recovered * 0.5,
+                 recovered * (0.5 if ignore_na else 0.25)]
+    if minimum == 3:
+        expected[:4] = [math.nan] * 4
+
+    def sums(rows):
+        series = DataFrame({'x': rows})['x']
+        return series.ewm(alpha=0.5, ignore_na=ignore_na, min_periods=minimum).sum().to_numpy()
+
+    actual = sums(values)
+    np.testing.assert_array_equal(actual, expected)
+    for cut in range(1, len(values)):
+        np.testing.assert_array_equal(sums(values[:cut]), actual[:cut])
+
+
 @pytest.mark.parametrize('kind', ['mean', 'var', 'std', 'cov', 'self_corr', 'corr'])
 @pytest.mark.parametrize('adjust', [False, True], ids=['recursive', 'adjusted'])
 @pytest.mark.parametrize('bias', [False, True], ids=['unbiased', 'biased'])
