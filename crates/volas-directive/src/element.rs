@@ -90,13 +90,13 @@ fn binary_with<const COMPLETE: bool>(op: Op, a: Value, b: Value, previous: Optio
 
 pub(crate) fn at(col: &Column, row: usize) -> Option<Value> {
     if row >= col.len() { return None; }
-    if !col.is_valid(row) { return Some(Value::Bool(None)); }
     Some(match col.view() {
+        ColumnView::Str(..) | ColumnView::Datetime(..) => return None,
+        _ if !col.is_valid(row) => Value::Bool(None),
         ColumnView::I64(v, _) => Value::Int(v[row]),
         ColumnView::I32(v, _) => Value::Int(v[row] as i64),
         ColumnView::Bool(v, _) => Value::Bool(Some(v[row])),
         ColumnView::F64(_) | ColumnView::F32(_) => Value::Float(col.get_f64(row)),
-        _ => return None,
     })
 }
 
@@ -114,7 +114,7 @@ pub(crate) fn unary_column(op: UnaryOp, c: &Column) -> Result<Column> {
 }
 
 pub(crate) fn binary_column(op: Op, l: &Column, r: &Column) -> Result<Column> {
-    let arithmetic = matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div);
+    let arithmetic = op.is_arithmetic();
     // Validate the entire input domain, including a value paired with NA.
     if arithmetic {
         for c in [l, r] {
@@ -142,7 +142,7 @@ fn binary_missing_column(op: Op, l: &Column, r: &Column) -> Result<Column> {
 }
 
 fn binary_elements<const COMPLETE: bool>(op: Op, l: &Column, r: &Column) -> Result<Column> {
-    let arithmetic = matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div);
+    let arithmetic = op.is_arithmetic();
     let crossing = matches!(op, Op::Cross | Op::CrossUp | Op::CrossDown);
     let values = (0..l.len()).map(|i| {
         let a = at(l, i).expect("numeric operand");

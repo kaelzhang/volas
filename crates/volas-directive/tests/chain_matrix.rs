@@ -158,7 +158,7 @@ fn chains_replay_from_a_window_checkpoint() {
                 let cp = if cp.state.is_some() {
                     checkpoint(&frame, &node, cp.state.map(|state| state.to_vec()), cut - start, false).unwrap()
                 } else { cp };
-                let (got, _) = replay(&frame, &node, &cp, frame.height()).unwrap_or_else(|| panic!("{text} [{}] {cut} replay declined", data.name));
+                let (got, _) = replay(&frame, &node, &cp, frame.height(), data.frame.origin()).unwrap_or_else(|| panic!("{text} [{}] {cut} replay declined", data.name));
                 assert!(values(&got).iter().zip(&whole[cut..]).all(|(a,b)| same(*a,*b)), "{text} [{}] {cut}", data.name);
             }
         }

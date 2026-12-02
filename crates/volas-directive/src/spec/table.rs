@@ -412,7 +412,10 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
             .lookback(|a| n(a, 0) + m1(n(a, 1))),
         ("stochrsi", Some("d")) => line(STOCHRSI, &["close"])
             .recursive()
-            .resume_inputs(|a| m1(n(a, 1)) + n(a, 2))
+            .resume_inputs(|a| {
+                let d = ind::MaStage::new(n(a, 2).0, n(a, 3).0).expect("bound %D average");
+                (m1(n(a, 1)) + Rows(d.reach())).max(Rows(1))
+            })
             .rows()
             .lookback(|a| n(a, 0) + m1(n(a, 1)) + gml(a, 2, 3)),
         // ±DM seed at bar `period - 1`, but never bar 0 (period 1 seeds at bar 1).

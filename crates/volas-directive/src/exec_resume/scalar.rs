@@ -20,7 +20,8 @@ use super::{bound, resume_of};
 /// into `next` (which must be `prev_state`'s length). It reads a trailing window of the
 /// frame, so it costs that window, not the frame's height. A row missing an input of a
 /// recursive command is NaN and does not advance the state (`next` is `prev_state`).
-/// `None` when the line has no single-row step ([`Resume::Step`]), or the step declines
+/// `None` when the line has no single-row step ([`Resume::Step`]), the chain produces
+/// a nullable integer column, or the step declines
 /// (`row` out of range, a state of the wrong shape, or a frame that dropped complete rows
 /// of the history the step reads — `since` as in [`super::execute_resume`]) — the caller
 /// then takes the `Vec` resume. `prev_state` is admitted as [`super::execute_resume`]'s.

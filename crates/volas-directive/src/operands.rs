@@ -202,7 +202,12 @@ impl<'a> Operands<'a> {
 
     /// Prepared input slots for a scalar plan step, borrowed from reusable scratch.
     pub(crate) fn borrowed(df: &'a DataFrame, series: &'a [BoundNode], start: usize, views: [Option<&'a [f64]>; SLOTS]) -> Self {
-        Self { len: views.iter().flatten().next().map_or(0, |v| v.len()), borrowed: Some(views), ..Self::window(df, series, start) }
+        Self {
+            len: views.iter().flatten().next().map_or(0, |v| v.len()),
+            borrowed: Some(views),
+            input: Cell::new(None),
+            ..Self::window(df, series, start)
+        }
     }
 
     /// Whether this reads every row of the frame.
@@ -393,7 +398,7 @@ impl<'a> Operands<'a> {
 
     /// Whether every input read is a frame column known to hold no missing input.
     pub(crate) fn clean(&self) -> bool {
-        self.input.get().is_some_and(|fact| fact != InputFact::NonFinite)
+        self.known_input_fact().is_some_and(|fact| fact != InputFact::NonFinite)
     }
 
     /// Whether the arm stopped at a frame column known to hold a missing input.

@@ -1,10 +1,7 @@
 # volas vs pandas — the type system
 
-volas is **pandas-shaped on the surface** (the same `DataFrame` / `Series` verbs,
-the same indexing) but its **type system is deliberately different**. The surface
-familiarity is a convenience; the type system is the actual product.
-
-This document explains:
+volas uses pandas-style `DataFrame` and `Series` methods and indexing with its
+own type system.
 
 1. [Why volas's type system is built this way](#1-why-volass-type-system-is-built-this-way)
 2. [Where pandas's type system breaks today](#2-where-pandass-type-system-breaks-today)
@@ -25,10 +22,9 @@ This document explains:
 | Missing → dtype change | implicit and silent | never internal; only at an explicit export boundary |
 | Datetime storage | `datetime64[ns]` (`i64`) | `i64` UTC epoch-ns (never funneled through `f64`) |
 | `df[name]` for a name that is no column | `KeyError` | a directive is tried: neither a column nor a built-in command raises `DirectiveValueError` (a `ValueError`) |
+| Cached negated comparison directive, e.g. `-(ema:3 > ema:5)` | no directive cache | nullable `int64` in both the first result and refresh after append |
 | Relative Vigor Index | no built-in indicator | batch calculation and append both recover the ratio when cancellation rounds both means to zero. [Relative Vigor Index](docs/indicators-volas.md#user-content-indicator-relative_vigor) |
 | A `timedelta64` array as a column | a `timedelta64[ns]` column | raises `TypeError` — there is no timedelta dtype |
-
-The rest of this document is the *why* behind that table.
 
 ---
 

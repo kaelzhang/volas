@@ -245,7 +245,7 @@ impl PyDataFrame {
             // The rows the recursion started on are gone: replay its checkpoint.
             // Replay may pass rows before the stale tail.
             let pending = self.pending_row(name, node, reach.history, 0);
-            return self.replay_column(name, node, (vr, height), pending);
+            return self.replay_column(name, node, (vr, height, since), pending);
         }
         // Cold / warm-up / no resume: recompute the column and capture both states.
         // Inside warm-up (`vr < lb`) the whole column is rewritten, re-applying the
@@ -351,7 +351,7 @@ impl PyDataFrame {
             }
         }
         if reach.history.recursive() && since < led.origin() {
-            return self.replay_column(name, node, (row, height), None);
+            return self.replay_column(name, node, (row, height, since), None);
         }
         let (recomputed, state, before, anchors) =
             volas_directive::exec::execute_for_cache(led, node).map_err(value_err)?;
@@ -500,7 +500,7 @@ impl PyDataFrame {
         &mut self,
         name: &str,
         node: &Ast,
-        (vr, height): (usize, usize),
+        (vr, height, since): (usize, usize, usize),
         pending: Option<usize>,
     ) -> PyResult<()> {
         let lost = || {
@@ -545,8 +545,8 @@ impl PyDataFrame {
         let from = (checkpoint.at + 1).checked_sub(origin).ok_or_else(fail)?;
         if volas_directive::exec::requires_prefix_checkpoint(node) {
             let (tail, after, before) =
-                volas_directive::exec::replay_live(df, node, &checkpoint, df.height()).ok_or_else(fail)?;
-            return self.inner.continue_computed(name, from, &tail, Some(after), Some(before)).map_err(pyerr);
+                volas_directive::exec::replay_live(df, node, &checkpoint, df.height(), since).ok_or_else(fail)?;
+            return self.inner.continue_computed(name, from, &tail, after, before).map_err(pyerr);
         }
         // the replay's stops, in `df`'s rows: the pending row's, the row before the last, the last
         let stop = pending
@@ -559,7 +559,7 @@ impl PyDataFrame {
         let mut at = checkpoint.clone();
         for end in ends {
             let (part, next) =
-                volas_directive::exec::replay(df, node, &at, end).ok_or_else(fail)?;
+                volas_directive::exec::replay(df, node, &at, end, since).ok_or_else(fail)?;
             if !part.is_empty() {
                 match &mut tail {
                     Some(tail) => tail.append(&part).map_err(pyerr)?,

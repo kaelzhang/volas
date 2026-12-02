@@ -112,7 +112,7 @@ mod tests {
         let node = crate::parse("mavp:2,30,1@close,p").unwrap();
         let (column, _, _, points) = super::super::states::execute_with_states_and_anchors(&df, &node).unwrap();
         assert_eq!(points.len(), 3);
-        let (values, _, _) = super::super::history::replay_live(&df, &node, &points[1], df.height()).unwrap();
+        let (values, _, _) = super::super::history::replay_live(&df, &node, &points[1], df.height(), df.origin()).unwrap();
         assert_eq!(values.to_f64_vec(), column.to_f64_vec()[1024..]);
 
         let raw = volas_core::Checkpoint {
@@ -120,8 +120,8 @@ mod tests {
             raw: ["close", "p"].into_iter()
                 .map(|name| (name.into(), df.column(name).unwrap().slice(0, 1024))).collect(),
         };
-        let (_, next) = super::super::history::replay(&df, &node, &raw, 1100).unwrap();
-        let (values, _) = super::super::history::replay(&df, &node, &next, df.height()).unwrap();
+        let (_, next) = super::super::history::replay(&df, &node, &raw, 1100, df.origin()).unwrap();
+        let (values, _) = super::super::history::replay(&df, &node, &next, df.height(), df.origin()).unwrap();
         assert_eq!(values.to_f64_vec(), column.to_f64_vec()[1100..]);
     }
 }

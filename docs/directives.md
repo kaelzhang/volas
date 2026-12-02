@@ -105,7 +105,8 @@ arithmetic operators and every indicator compute in float64, so an int64 operand
 past `±2**53` (whose float64 image is not its value) raises `OverflowError` instead
 of computing from a rounded input. Unary `-` negates an integer exactly (as an int64:
 an integer zero has no sign, so `-(0)` is `0` like the literal `-0`), and a float in
-float64 (`-0.0` keeps its sign).
+float64 (`-0.0` keeps its sign). Leading-dot zeros follow the same rule.
+`.0` canonicalizes to `0`, and `-.0` canonicalizes to `-0.0`.
 
 `df[directive]` **caches** the result as a real column (so repeated reads are
 free), then auto-refreshes its stale tail on access after an `append`. Use
@@ -127,13 +128,19 @@ directive continues over that window too, and a slice keeps it cached. Each node
 carries the complete input rows its resume reads: an EMA needs none, RSI needs its
 previous complete row. Missing rows, even a long missing run, never make a continuation
 read or convert the whole column. Single-row chains step their kernels directly using
-reused input scratch and scalar expression evaluation; `ema:5@(ema:3)`,
+reused input scratch and scalar expression evaluation. Chains such as
+`-(ema:3 > ema:5)` refresh the tail as nullable `int64`, including missing results.
+`ema:5@(ema:3)`,
 `close-ma:5+obv` and `close>ema:5` allocate nothing on complete inputs. Declared chains
 on bounded frames use the same state for checkpoints and replay after writes or head
-compaction; warm-up checkpoints keep raw input rows. CRSI, stochastic momentum,
+compaction. A warm-up checkpoint can replay a write from its raw input rows
+before the chain can publish a terminal state. Replay uses the directive's
+original history start, including when first cached on a slice. CRSI, stochastic momentum,
 and composite averages (`apo`, `ppo`, `macdext`, `mavp`, `stoch`, `stochf.d`,
 `stochrsi`) carry their constituent states at every MA type. Their append cost
-is bounded by their configured windows and the new rows. `ma` at a recursive
+is bounded by the rows their stages read and the new rows. For `stochrsi.d` with
+MAMA, the ignored smoothing period does not enlarge the retained input tail.
+`ma` at a recursive
 MA type continues as that average does. `ttm_squeeze` still recomputes its column.
 
 When a frame discards the head of a cached recursive `mavp`, its checkpoint keeps

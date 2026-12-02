@@ -51,6 +51,10 @@ pub enum Op {
 }
 
 impl Op {
+    pub(crate) fn is_arithmetic(self) -> bool {
+        matches!(self, Self::Add | Self::Sub | Self::Mul | Self::Div)
+    }
+
     /// Binding priority (higher binds tighter), mirroring the parser's
     /// precedence levels — used by `stringify` to decide parenthesization.
     pub fn priority(&self) -> u8 {
@@ -381,6 +385,7 @@ pub struct ChainPlan {
     pub(crate) names: Vec<String>,
     pub(crate) span: usize,
     pub(crate) frame_span: usize,
+    pub(crate) integer_result: bool,
 }
 
 /// A directive form bound leniently (`directive_stringify`): every supplied argument
@@ -411,6 +416,7 @@ impl Number {
         let (whole, frac) = text.split_once('.').unwrap_or((text, ""));
         let integral = frac.bytes().all(|b| b == b'0');
         if integral {
+            let whole = if !frac.is_empty() && matches!(whole, "" | "-") { "0" } else { whole };
             if let Ok(i) = whole.parse::<i64>() {
                 // An integer has no signed zero (`-0` is `0`); a float literal written
                 // with a decimal point keeps the sign of its zero (`-0.0`).

@@ -11,7 +11,22 @@ use super::{as_command, resume_of};
 use crate::complete::into_f64;
 use crate::lookback::lookback_node;
 use crate::spec::Resume;
-use crate::types::{Ast, BoundNode, ChainPlan, Command, Continuation, Node};
+use crate::types::{Ast, BoundNode, ChainPlan, Command, Continuation, Node, UnaryOp};
+
+/// The only integer result of a stepped chain is a negated truth. An unknown
+/// truth still belongs to that integer column, even when its scalar value is NA.
+fn integer_result(node: &BoundNode) -> bool {
+    let Node::Unary { op: UnaryOp::Neg, operand } = node else { return false; };
+    let mut operand = operand.as_ref();
+    while let Node::Unary { op: UnaryOp::Neg, operand: inner } = operand {
+        operand = inner;
+    }
+    match operand {
+        Node::Unary { op: UnaryOp::Not, .. } => true,
+        Node::Binary { op, .. } => !op.is_arithmetic(),
+        _ => false,
+    }
+}
 
 /// A command with a published continuation kernel.
 fn keeps_state(node: &BoundNode) -> bool {
@@ -53,6 +68,7 @@ pub(crate) fn plan(node: &BoundNode) -> Continuation {
             top: Box::new(substitute(node, &nodes)),
             names: (0..nodes.len()).map(hidden).collect(),
             span: crate::lookback::warm_span(lookback_node(node)),
+            integer_result: integer_result(node),
             frame_span: lookback_node(&substitute(node, &nodes)).max(nodes.iter().enumerate().map(|(k, _)| {
                 let own = own_node(&nodes, k);
                 as_command(&own).expect("own_node constructs a command").series.iter().map(lookback_node).max().unwrap_or(0)
@@ -252,7 +268,7 @@ pub(super) fn resume(
 /// API represents a truth as 0/1/NaN; callers retain the cached column's dtype.
 pub(super) fn step(df: &DataFrame, node: &Ast, chain: &[f64], row: usize, next: &mut [f64]) -> Option<f64> {
     let plan = chain_plan(node);
-    if chain.len() != next.len() || row >= df.height() { return None; }
+    if plan.integer_result || chain.len() != next.len() || row >= df.height() { return None; }
     let l = super::state::chain_span(chain)?;
     if l != plan.span { return None; }
     next.copy_from_slice(chain);

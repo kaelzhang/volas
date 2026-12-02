@@ -214,7 +214,7 @@ impl Replayed<'_> {
 
     /// The checkpoint as of absolute row `at`, replayed from `from` (a checkpoint before it).
     fn step(&self, from: &volas_core::Checkpoint, at: usize) -> Option<volas_core::Checkpoint> {
-        crate::exec::replay(&self.rows, self.history.node, from, at + 1 - self.rows.origin()).map(|(_, cp)| cp)
+        crate::exec::replay(&self.rows, self.history.node, from, at + 1 - self.rows.origin(), self.history.since).map(|(_, cp)| cp)
     }
 }
 
