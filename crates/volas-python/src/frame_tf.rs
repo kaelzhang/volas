@@ -271,10 +271,11 @@ impl TfState {
                 && names.iter().zip(bars.columns()).all(|(name, bar)| frame.column(name).is_ok_and(|c| c.dtype() == bar.dtype()));
             let period = |ns: i64| time_frame.period_start(ns, tz).ok();
             let forming = labels.last().and_then(|&ns| period(ns)); // the frame has rows
-            let IndexKind::Datetime(ts, _) = bars.index().kind() else {
-                return Err(refuse("\"open\" bars without a DatetimeIndex"));
+            // bars of the frame's own zone: their periods are the frame's
+            let (IndexKind::Datetime(ts, zone), true) = (bars.index().kind(), bars.index().is_strict_datetime()) else {
+                return Err(refuse("\"open\" bars without a DatetimeIndex (without NaT, in time order)"));
             };
-            if !same || forming.is_none() || !ts.iter().all(|&ns| period(ns) == forming) {
+            if !same || zone != tz || forming.is_none() || !ts.iter().all(|&ns| period(ns) == forming) {
                 return Err(refuse("\"open\" holds other bars than the forming period's of its data columns"));
             }
         }

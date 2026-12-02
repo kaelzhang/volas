@@ -549,7 +549,8 @@ impl TrendMode {
             self.days_in_trend = 0;
             trend = 0;
         }
-        self.days_in_trend += 1;
+        // past `i32::MAX` days without a crossing, the count stays the largest it holds
+        self.days_in_trend = self.days_in_trend.saturating_add(1);
         if (self.days_in_trend as f64) < 0.5 * sp {
             trend = 0;
         }
@@ -618,7 +619,8 @@ impl TrendModeRun {
     }
 
     /// Inverse of [`serialize`](Self::serialize) for a resume at `from`; `None` at or
-    /// before the warm-up, or for a state of the wrong length or a forged cursor.
+    /// before the warm-up, or for a state of the wrong length, a forged cursor or a day
+    /// count that is not one.
     fn deserialize(state: &[f64], from: usize) -> Option<Self> {
         if state.len() != Self::STATE_LEN {
             return None;
@@ -628,7 +630,9 @@ impl TrendModeRun {
         let dc = DcPhase::from_state(state, &mut off)?;
         let itrend = ITrend::from_state(state, &mut off)?;
         let &[days, prev_phase, sine, lead] = &state[off..] else { return None };
-        let mode = TrendMode { days_in_trend: days as i32, prev_phase, sine, lead };
+        // the days since the last crossing: a count the run's counter holds
+        let days = crate::guard::count(days).and_then(|days| i32::try_from(days).ok())?;
+        let mode = TrendMode { days_in_trend: days, prev_phase, sine, lead };
         Some(TrendModeRun { core, dc, itrend, mode })
     }
 }

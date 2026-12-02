@@ -11,7 +11,8 @@ impl MaStage {
     /// start at zero and each period starts at
     /// `self.lookback() - stage.lookback()`, from the start of the complete history.
     /// For a continuation, KAMA and MAMA also read their prior inputs from `data`.
-    /// MAMA has one period-independent state.
+    /// MAMA has one period-independent state. `None` for arguments outside this, `data`
+    /// holding a missing (non-finite) value among them.
     #[doc(hidden)]
     pub fn advance_periods(
         self, lo: usize, data: &[f64], cursor: Option<usize>, states: &mut [f64],
@@ -46,6 +47,11 @@ impl MaStage {
         };
         let bound = f64::MAX / (4.0 * hi as f64);
         let bounded = data.iter().chain(states.iter()).all(|x| x.abs() <= bound);
+        // `data` is complete rows: a missing one is input outside the bank's domain (a
+        // seed could not complete over it), declined here
+        if !bounded && crate::missing::holds_missing(data) {
+            return None;
+        }
         let advance = |lo, states| advance(lo, lookback, data, cursor, bounded, states);
         // Give each scoped worker a contiguous bank; below the work threshold
         // run on the calling thread. The caller works on one bank as well.

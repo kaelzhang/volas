@@ -89,11 +89,14 @@ impl DataFrame {
     /// under the directive and reach `bind` gives for its name. The continuation crossed
     /// a process boundary, so it is admitted here — the one admission of a restored
     /// continuation — before anything is sized or indexed by it: a continuation that does
-    /// not describe this frame (a column it lacks, a cursor past its rows, a state outside
-    /// them, lead columns of unequal length or of a dtype their column cannot follow, a
-    /// checkpoint outside the column's history and rows, raw checkpoint rows of unequal
-    /// or impossible length), or state words `admits` refuses for the bound directive, is
-    /// a [`VolasError::Value`] naming the field, and nothing of it is kept.
+    /// not describe this frame (a column it lacks, a cursor past its rows, a state or a
+    /// first present value outside them, positions past 2^53 — what a state word carries
+    /// exactly —, lead rows of a column given twice, of unequal length or of a dtype their
+    /// column cannot follow, a checkpoint outside the column's history and rows, raw
+    /// checkpoint rows of unequal or impossible length, or of columns other than the data
+    /// columns, each once, in a dtype the column continues), or state words `admits`
+    /// refuses for the bound directive, is a [`VolasError::Value`] naming the field, and
+    /// nothing of it is kept.
     pub fn with_continuation(
         mut self,
         continuation: Continuation,
@@ -109,14 +112,17 @@ impl DataFrame {
         if rows > origin {
             return Err(refuse(format!("{rows} rows before row 0, at position {origin}")));
         }
-        // one past the frame's last row, in the series
-        let Some(held_end) = origin.checked_add(self.height) else {
+        // one past the frame's last row, in the series: every position of the series is
+        // one a state word carries exactly (a count, at most 2^53)
+        let Some(held_end) = origin.checked_add(self.height).filter(|&end| end as u64 <= crate::numeric::F64_EXACT_INT) else {
             return Err(refuse(format!("{} rows at position {origin}", self.height)));
         };
+        // the frame's data columns: those no cached column names
+        let data: Vec<String> = self.names.iter().filter(|n| !computed.iter().any(|c| &c.name == *n)).cloned().collect();
         let mut held: Vec<Option<Column>> = vec![None; self.names.len()];
         for (name, column) in lead {
-            let position = self.column_pos(&name).filter(|_| column.len() == rows);
-            let Some(position) = position.filter(|_| !computed.iter().any(|c| c.name == name)) else {
+            let position = self.column_pos(&name).filter(|&at| column.len() == rows && data.contains(&name) && held[at].is_none());
+            let Some(position) = position else {
                 return Err(refuse(format!("rows of \"{name}\" before row 0")));
             };
             held[position] = Some(column);
@@ -136,6 +142,10 @@ impl DataFrame {
             }
             let (directive, reach) = bind(&name)?;
             let field = |field: &str| refuse(format!("\"{field}\" of the cached column \"{name}\""));
+            // the first present value: a row of the column's history the frame holds
+            if first_present.is_some_and(|at| at < since || at >= held_end) {
+                return Err(field("first_present"));
+            }
             if state.as_ref().is_some_and(|(_, words)| !admits(&directive, words)) {
                 return Err(field("state"));
             }
@@ -151,9 +161,19 @@ impl DataFrame {
                 if point.state.as_deref().is_some_and(|words| !admits(&directive, words)) {
                     return Err(field("checkpoint.state"));
                 }
-                // raw rows of the history up to that row: alike, and no more than it has
+                // raw rows of the history up to that row: alike, and no more than it has, of
+                // data columns each once, in a dtype the column's rows continue
                 let raw = point.raw.first().map_or(0, |(_, column)| column.len());
-                if raw > point.at - since + 1 || point.raw.iter().any(|(_, column)| column.len() != raw) {
+                let continued = |(i, (name, column)): (usize, &(String, Column))| {
+                    let rows = self.column(name).map(|c| c.slice(0, 0));
+                    data.contains(name)
+                        && !point.raw[..i].iter().any(|(earlier, _)| earlier == name)
+                        && rows.is_ok_and(|rows| column.slice(0, 0).append(&rows).is_ok())
+                };
+                if raw > point.at - since + 1
+                    || point.raw.iter().any(|(_, column)| column.len() != raw)
+                    || !point.raw.iter().enumerate().all(continued)
+                {
                     return Err(field("checkpoint.raw"));
                 }
             }
@@ -284,6 +304,18 @@ mod tests {
         refused(&|c| c.lead.push(("x".into(), Column::f64(vec![0.0]))));
         refused(&|c| c.origin = 1);
         refused(&|c| c.origin = usize::MAX);
+        // a column's rows before row 0 given twice: the lead holds one run per column
+        refused(&|c| c.lead.push(c.lead[0].clone()));
+        // positions a state word cannot carry exactly: past 2^53 (`F64_EXACT_INT`)
+        refused(&|c| {
+            c.origin = crate::numeric::F64_EXACT_INT as usize - 2;
+            c.computed[0].since = c.origin;
+            c.computed[0].state = None;
+            c.computed[0].state_before_last = None;
+        });
+        // the first present value outside the column's history and the frame's rows
+        refused(&|c| c.computed[0].first_present = Some(8));
+        refused(&|c| { c.computed[0].since = 3; c.computed[0].first_present = Some(2) });
         // a frame that already continues a series takes no other continuation
         assert!(df.clone().with_continuation(good.clone(), bind, admit).is_err());
         // a directive that no longer binds refuses the whole frame
@@ -313,10 +345,27 @@ mod tests {
             (usize::MAX, vec![], "checkpoint.at"),
             (3, vec![("x".into(), rows(5))], "checkpoint.raw"),
             (3, vec![("x".into(), rows(2)), ("x".into(), rows(1))], "checkpoint.raw"),
+            // the raw rows of data columns: each once, of a dtype its column continues
+            (3, vec![("x".into(), rows(2)), ("x".into(), rows(2))], "checkpoint.raw"),
+            (3, vec![("m".into(), rows(2))], "checkpoint.raw"),
+            (3, vec![("absent".into(), rows(2))], "checkpoint.raw"),
+            (3, vec![("x".into(), Column::str_with(vec!["a".to_string(); 2], crate::Validity::dense()).unwrap())], "checkpoint.raw"),
         ] {
             let error = read(with_checkpoint(at, raw)).unwrap_err();
             assert!(matches!(&error, VolasError::Value(why) if why.contains(&format!("\"{field}\" of the cached column \"m\""))), "{error}");
         }
+    }
+
+    /// A lookback past every position (a period no series meets) is never warm, from a
+    /// history that starts anywhere: the sum saturates, never wraps.
+    #[test]
+    fn a_lookback_past_every_row_is_never_warm() {
+        let df = continued();
+        let mut carried = df.continuation();
+        carried.computed[0].since = 3;
+        let back = rebuilt(&df).with_continuation(carried, |_| Ok((directive(), reach(usize::MAX))), admit).unwrap();
+        let (_, meta) = &back.computed_columns()[0];
+        assert!(!meta.warm(back.origin()));
     }
 
     #[test]
