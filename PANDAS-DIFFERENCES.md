@@ -23,7 +23,7 @@ own type system.
 | Datetime storage | `datetime64[ns]` (`i64`) | `i64` UTC epoch-ns (never funneled through `f64`) |
 | `df[name]` for a name that is no column | `KeyError` | a directive is tried: neither a column nor a built-in command raises `DirectiveValueError` (a `ValueError`) |
 | Cached negated comparison directive, e.g. `-(ema:3 > ema:5)` | no directive cache | nullable `int64` in both the first result and refresh after append |
-| Relative Vigor Index | no built-in indicator | batch calculation and append both recover the ratio when cancellation rounds both means to zero. [Relative Vigor Index](docs/indicators-volas.md#user-content-indicator-relative_vigor) |
+| Relative Vigor Index | no built-in indicator | batch calculation and append recover the ratio when cancellation rounds either mean to zero. [Relative Vigor Index](docs/indicators-volas.md#user-content-indicator-relative_vigor) |
 | A `timedelta64` array as a column | a `timedelta64[ns]` column | raises `TypeError` — there is no timedelta dtype |
 
 ---
@@ -580,13 +580,17 @@ restore the zone as for a column: `mask.tz_localize('UTC').tz_convert(zone)`. La
 given as `index=` keep the one zone their aware timestamps carry; aware and naive
 timestamps, or two zones, in one index raise.
 
-A scalar `Timestamp` compares like pandas': with another instant (a `Timestamp`, a
-`datetime` / `pd.Timestamp`, an `np.datetime64`) by instant, naive and aware never
-equal; a string or an integer (an epoch included) is not an instant — `==` is `False`,
-`!=` `True`, ordering raises `TypeError` (parse it with `Timestamp(...)`; `.loc` and
-index selection still parse strings). So `a == b` implies `hash(a) == hash(b)`, with
-pandas' one exception: an equal sub-microsecond `np.datetime64` hashes by NumPy's rule.
-One divergence: ordering against `NaT` raises `TypeError` (pandas answers `False`).
+Two `Timestamp` objects of the same awareness compare by instant. For equality
+with an aware `datetime` (including `pd.Timestamp` at whole-microsecond precision),
+volas uses the UTC `datetime` corresponding to the instant. An ambiguous local
+datetime compares unequal for both `fold` values under Python's inter-zone rule.
+Convert it to UTC before comparing or using it as the same dictionary key.
+Ordering of aware instants uses UTC nanoseconds. Strings and integers compare
+unequal and raise `TypeError` for ordering, as does ordering against `NaT`.
+Parse strings with `Timestamp(...)` for scalar comparison. Index selection and
+`.loc` also accept strings.
+Naive and aware instants compare unequal and cannot be ordered. Equality implies
+equal hashes, with the existing NumPy exception for sub-microsecond `np.datetime64`.
 
 Text and numbers cross the instant boundary by one rule each. A float epoch is the
 float's exact binary value times the unit, rounded to the nearest nanosecond (ties to
@@ -866,7 +870,7 @@ EFI, EMV, ASI, WAD, Acceleration Bands, SAR and SAREXT recover values after an o
 EMV retains subnormal volume scaling and Keltner width can use a multiplier whose doubling exceeds float64.
 WVAD, the AD close-location indicators, BOP, CHOP, MIKE and BBI retain subnormal inputs to their formulas.
 WVAD, RSV and KDJ, SMI, ROCR100, NATR, BRAR, VR, RSI, IMI, ±DI and ULTOSC recover representable results when a quotient underflows before multiplication.
-AD, ADOSC, CMF and III retain small close-location terms after cancellation. EMA seeds, including cascade seeds, keep a separate exponent when an ordered subtotal overflows.
+AD, ADOSC, CMF and III retain small close-location terms after cancellation. III preserves representable flow through a subnormal or rounded-to-zero quotient. EMA seeds, including cascade seeds, keep a separate exponent when an ordered subtotal overflows.
 VR, Vortex, BRAR and Relative Vigor recover ratios when one side rounds to zero. Bollinger edges, ULTOSC, ALMA and multiplied standard deviation recover representable extreme-scale values.
 Candlestick signals recover after an overflowing body, shadow, range, or threshold.
 Period-one EMA and EFI use the current observation. Connors RSI preserves extreme return ordering, and KST recovers representable weighted sums.

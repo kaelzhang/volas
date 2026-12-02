@@ -901,7 +901,7 @@ naive.tz_convert('+08:00')                   # TypeError ——先用 tz_localiz
 aware.tz_localize('UTC')                     # TypeError ——已锚定；请用 tz_convert
 ```
 
-`cumulate` 到日线（或更粗）时，会把桶对齐到 frame 的本地交易日；如果使用具名时区，这个对齐具备 DST 意识。裸 `.index` 的 NumPy 导出仍保持 UTC（与 pandas `.values` 一致，NumPy 没有时区槽位）；行的 `.name` 与单元格是 aware `Timestamp`。读回的标签（如 `df.index[-1]`）可以原样用于 `append`：`np.datetime64` / 整数 ns 按帧自身的时区读作 epoch 瞬时。用 `index=df.index` 构造的帧是 naive 的（UTC 瞬时），不会与 aware 帧对齐，需要先恢复时区：`mask.tz_localize('UTC').tz_convert(zone)`。
+`cumulate` 到日线（或更粗）时，会把桶对齐到 frame 的本地交易日；如果使用具名时区，这个对齐具备 DST 意识。裸 `.index` 的 NumPy 导出仍保持 UTC（与 pandas `.values` 一致，NumPy 没有时区槽位）；行的 `.name` 与单元格是 aware `Timestamp`。读回的标签（如 `df.index[-1]`）可以原样用于 `append`：`np.datetime64` / 整数 ns 按帧自身的时区读作 epoch 瞬时。用 `index=df.index` 构造的帧是 naive 的（UTC 瞬时），不会与 aware 帧对齐，需要先恢复时区：`mask.tz_localize('UTC').tz_convert(zone)`。带时区且精确到整微秒的 `Timestamp` 按对应的 UTC `datetime` 与 Python `datetime` 判等并计算哈希。夏令时回拨期间的歧义本地 `datetime` 在 `fold=0` 和 `fold=1` 时都判为不等。
 
 ## 缺失值（`volas.NA`）
 
@@ -971,7 +971,7 @@ Python 选择会检查布尔 Series 的索引对齐，并读取 NumPy MaskedArra
 
 ## 内置指标
 
-`relative_vigor` 在批量计算和追加续算中都会恢复因抵消而同时舍入为零的两个加权均值之比。[相对活力指数](docs/indicators-volas.md#user-content-indicator-relative_vigor)
+`relative_vigor` 在批量计算和追加续算中都会恢复一侧或两侧加权均值因抵消而舍入为零的比值。`iii` 在中间商下溢时仍保留可表示的资金流。[指标数值运算](docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)
 
 有限输入处于极端量级时，通道中点、加权价格、资金流比值、基于 ATR 的通道宽度及方向与波幅类指标仍返回可表示的结果。EFI、EMV、ASI、WAD、加速带、SAR 和 SAREXT 的中间项超出范围时，仍可恢复可表示的结果。EMV 保留缩放进入次正规范围的成交量精度，Keltner 通道宽度支持翻倍时会溢出的有限倍数。WVAD 和使用 AD 收盘位置的指标保留次正规价差。WVAD 的商下溢时会保留指数，直到乘上成交量后再读出结果。详见[指标数值运算](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)。
 BOP、CHOP、MIKE 和 BBI 保留次正规价格贡献。VR、Vortex、BRAR 和 Relative Vigor 在比值一侧舍入为零时也会恢复可表示的结果。RSI、IMI、±DI 和 ULTOSC 保留可表示的微小百分比。AD 收盘位置资金流和 EMA 种子保留抵消后显露的小项。布林带、ALMA 和带倍率的标准差同样支持极端量级。
