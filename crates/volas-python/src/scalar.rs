@@ -747,6 +747,11 @@ pub(crate) fn tz_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Tz> {
 /// integer (a Python or NumPy one, never a bool) for an integer index. A value no
 /// label of the index can be — text, an instant or a float against integers, an
 /// integer past int64 — is absent: a `KeyError` naming it.
+///
+/// An integer index reads a key by Python's integer protocol (`operator.index`): a
+/// key whose type implements `__index__` (an `int`, a NumPy integer, a 0-d integer
+/// array, any integer-like object) is the integer it converts to, and an error the
+/// conversion raises is the caller's, unchanged. A bool is no integer label.
 pub(crate) fn parse_label(key: &Bound<'_, PyAny>, index: &Index) -> PyResult<Label> {
     match index.kind() {
         IndexKind::Str(_) => key
@@ -759,19 +764,21 @@ pub(crate) fn parse_label(key: &Bound<'_, PyAny>, index: &Index) -> PyResult<Lab
                 // the one error for a masked label, whatever the index
                 return crate::convert::parse_label_in_tz(key, &Tz::Naive).map(Label::I64);
             }
-            let integer = !crate::convert::is_bool_scalar(key)
-                && (key.is_instance_of::<pyo3::types::PyInt>() || key.is_instance(&numpy_integer(key.py())?)?);
-            match integer.then(|| key.extract::<i64>().ok()).flatten() {
+            let integer = if crate::convert::is_bool_scalar(key) {
+                None
+            } else if key.is_instance_of::<pyo3::types::PyInt>() {
+                Some(key.clone())
+            } else if key.get_type().hasattr("__index__")? {
+                Some(key.py().import("operator")?.call_method1("index", (key,))?)
+            } else {
+                None
+            };
+            match integer.and_then(|value| value.extract::<i64>().ok()) {
                 Some(label) => Ok(Label::I64(label)),
                 None => Err(PyKeyError::new_err(format!("label {} not found", key.repr()?))),
             }
         }
     }
-}
-
-/// `numpy.integer`, the type of every NumPy integer scalar.
-fn numpy_integer(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
-    py.import("numpy")?.getattr("integer")
 }
 
 /// The English day name of a civil day, e.g. `"Monday"` (pandas `day_name()`).

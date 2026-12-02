@@ -223,3 +223,103 @@ def test_an_integer_index_holds_integer_labels_only(label):
         df.drop([label])
     assert df.drop([label], errors='ignore')['a'].to_list() == [1.0, 2.0, 3.0]
     assert df.loc[np.int64(1)]['a'] == 2.0 and df.loc[1]['a'] == 2.0
+
+
+class _Twenty:
+    """An integer-like key (Python's ``__index__`` protocol) naming label 20."""
+
+    def __index__(self):
+        return 20
+
+
+class _Refuses(Exception):
+    pass
+
+
+class _Raising:
+    def __index__(self):
+        raise _Refuses('index')
+
+
+class _FloatLike:
+    """A number that is not integer-like: no ``__index__``."""
+
+    def __float__(self):
+        return 20.0
+
+
+def _labelled():
+    return DataFrame({'a': [1.0, 2.0, 3.0]}, index=[10, 20, 30])
+
+
+LABEL_SITES = {
+    'loc row': lambda df, key: df.loc[key]['a'],
+    'loc list': lambda df, key: df.loc[[key]]['a'].to_list(),
+    'loc cell': lambda df, key: df.loc[key, 'a'],
+    'loc slice bound': lambda df, key: df.loc[key:]['a'].to_list(),
+    'at': lambda df, key: df.at[key, 'a'],
+    'series loc': lambda df, key: df['a'].loc[key],
+    'drop': lambda df, key: df.drop([key])['a'].to_list(),
+    'drop ignore': lambda df, key: df.drop([key], errors='ignore')['a'].to_list(),
+}
+
+
+@pytest.mark.parametrize('site', LABEL_SITES)
+def test_an_integer_like_key_is_the_integer_label_it_converts_to(site):
+    df = _labelled()
+    expected = {'loc row': 2.0, 'loc list': [2.0], 'loc cell': 2.0, 'loc slice bound': [2.0, 3.0],
+                'at': 2.0, 'series loc': 2.0, 'drop': [1.0, 3.0], 'drop ignore': [1.0, 3.0]}
+    assert LABEL_SITES[site](df, _Twenty()) == expected[site]
+    assert LABEL_SITES[site](df, np.array(20)) == expected[site]
+
+
+def test_an_integer_like_key_writes_the_cell_it_names():
+    df = _labelled()
+    df.at[_Twenty(), 'a'] = 5.0
+    df.loc[_Twenty(), 'a'] += 1.0
+    assert df['a'].to_list() == [1.0, 6.0, 3.0]
+
+
+@pytest.mark.parametrize('site', LABEL_SITES)
+def test_an_error_an_integer_like_key_raises_propagates(site):
+    df = _labelled()
+    with pytest.raises(_Refuses):
+        LABEL_SITES[site](df, _Raising())
+    with pytest.raises(_Refuses):
+        df.at[_Raising(), 'a'] = 5.0
+    assert df['a'].to_list() == [1.0, 2.0, 3.0]
+
+
+@pytest.mark.parametrize('key', [_FloatLike(), object(), True, np.True_])
+def test_a_key_that_is_not_integer_like_is_absent_from_an_integer_index(key):
+    # a bool is no label of an integer index; `loc` reads a bool key as a mask instead
+    df = _labelled()
+    sites = ('at', 'drop') if isinstance(key, (bool, np.bool_)) else ('loc row', 'loc list', 'at', 'series loc', 'drop')
+    for site in sites:
+        with pytest.raises(KeyError, match='not found'):
+            LABEL_SITES[site](df, key)
+    assert LABEL_SITES['drop ignore'](df, key) == [1.0, 2.0, 3.0]
+
+
+class _Huge:
+    def __index__(self):
+        return HUGE
+
+
+class _NotAnInt:
+    def __index__(self):
+        return 20.0
+
+
+def test_an_integer_like_key_follows_python_s_integer_protocol():
+    # past int64 no label can carry it (absent); an `__index__` returning a non-int
+    # is the TypeError `operator.index` raises
+    df = _labelled()
+    for key in (_Huge(), np.uint64(2**64 - 1)):
+        with pytest.raises(KeyError, match='not found'):
+            df.loc[key]
+        assert df.drop([key], errors='ignore')['a'].to_list() == [1.0, 2.0, 3.0]
+    with pytest.raises(TypeError, match='returned non-int'):
+        df.loc[_NotAnInt()]
+    with pytest.raises(TypeError, match='returned non-int'):
+        df.drop([_NotAnInt()], errors='ignore')
