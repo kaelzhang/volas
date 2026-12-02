@@ -81,7 +81,9 @@ fn hhv10_no_nan(data: &[f64]) -> Vec<f64> {
 pub fn rsv(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
     let llv = kernels::rolling_min(low, period);
     let hhv = kernels::rolling_max(high, period);
-    (0..close.len()).map(|i| rsv_value(close[i], hhv[i], llv[i])).collect()
+    crate::range::compose(close.len(), period.saturating_sub(1), false,
+        |i| crate::range::checked_percentage(close[i] - llv[i], hhv[i] - llv[i], false),
+        |i| rsv_value(close[i], hhv[i], llv[i]))
 }
 
 /// The raw stochastic value of `close` in a window whose highest high is `hh` and
@@ -101,7 +103,7 @@ pub(super) fn rsv_value(close: f64, hh: f64, ll: f64) -> f64 {
 
 #[inline(always)]
 fn rsv_ratio(delta: f64, width: f64) -> f64 {
-    if width != 0.0 { delta / width * 100.0 } else { 0.0 }
+    if width != 0.0 { crate::range::ratio_product(delta, width, 100.0) } else { 0.0 }
 }
 
 #[cold]

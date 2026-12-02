@@ -623,6 +623,7 @@ class DataFrame:
     # representable results after an intermediate exceeds float64.
     # Oscillator lines and beta recover representable values from finite price differences that overflow.
     # WVAD and the AD close-location indicators retain subnormal price differences.
+    # WVAD, RSV/KDJ, SMI, ROCR100, NATR, BRAR, VR and scaled seeds recover tiny quotients.
     # Candlestick patterns preserve signals when finite OHLC geometry overflows.
     def exec(self, directive: str, dtype: str | None = ..., na_value: Any = ...) -> npt.NDArray[Any]: ...
     def get_column(self, key: str) -> Series: ...

@@ -54,7 +54,7 @@ impl Momentum {
             Momentum::Roc => (current / prior - 1.0) * 100.0,
             Momentum::Rocp => current / prior - 1.0,
             Momentum::Rocr => current / prior,
-            Momentum::Rocr100 => current / prior * 100.0,
+            Momentum::Rocr100 => crate::range::ratio_product(current, prior, 100.0),
         };
         std::hint::select_unpredictable(prior == 0.0, 0.0, value)
     }
@@ -85,7 +85,9 @@ impl Momentum {
             Self::Roc => if complete { roc_with::<false, true>(data, period) } else { roc_with::<false, false>(data, period) },
             Self::Rocp => missing::map_terms(n, period, complete, reads, |_, [c, p]| Self::Rocp.ieee_value(c, p)),
             Self::Rocr => missing::map_terms(n, period, complete, reads, |_, [c, p]| Self::Rocr.ieee_value(c, p)),
-            Self::Rocr100 => missing::map_terms(n, period, complete, reads, |_, [c, p]| Self::Rocr100.ieee_value(c, p)),
+            Self::Rocr100 => crate::range::compose(n, period, false,
+                |i| crate::range::checked_percentage(data[i], data[i - period], complete),
+                |i| self.value(data[i], data[i - period])),
         }
     }
 }

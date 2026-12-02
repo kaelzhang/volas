@@ -874,7 +874,9 @@ recover values after an intermediate term or stop exceeds float64.
 EMV retains the scale of a subnormal volume quotient and Keltner width
 can project a finite multiplier whose doubling exceeds float64.
 WVAD and the AD close-location indicators retain subnormal
-price differences.
+price differences. WVAD, RSV and KDJ, SMI, ROCR100, NATR, BRAR, VR and
+scaled smoother seeds recover representable results when an intermediate
+quotient underflows before multiplication.
 Candlestick patterns also recover signals when finite OHLC data would overflow
 an intermediate body, shadow, range, or threshold.
 Cached recursive MAVP uses the same overflow recovery through its

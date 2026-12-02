@@ -273,7 +273,8 @@ fn midpoint_halves(a: f64, b: f64) -> f64 {
 #[cold]
 #[inline(never)]
 pub(crate) fn lowered_mean(rows: impl Iterator<Item = f64>, n: f64) -> f64 {
-    rows.fold(0.0, |sum, x| sum + x * LOWER) / n * RAISE
+    let subtotal = rows.fold(0.0, |sum, x| sum + x * LOWER);
+    ratio_product(subtotal, n, RAISE)
 }
 
 /// `x` lowered by `2⁶⁴` — exactly, unless it is below `2⁻⁹⁵⁸` — for a value formed
@@ -393,11 +394,33 @@ pub(crate) fn product_ratio(value: f64, factor: f64, divisor: f64) -> f64 {
 }
 
 /// The product `(a / b) * c`, retaining the ordinary rounding unless the
-/// quotient overflows. A zero divisor or a non-finite input keeps its IEEE value.
+/// quotient is outside the normal range. A zero divisor or a non-finite input
+/// keeps its IEEE value.
 #[inline(always)]
 pub(crate) fn ratio_product(a: f64, b: f64, c: f64) -> f64 {
     let ratio = a / b;
-    if ratio.is_infinite() { ratio_product_wide(a, b, c, ratio) } else { ratio * c }
+    if ratio.abs() < f64::MIN_POSITIVE || (ratio.is_infinite() && c.abs() < 1.0) {
+        ratio_product_wide(a, b, c, ratio)
+    } else {
+        ratio * c
+    }
+}
+
+/// Mark a quotient that may have lost precision before multiplication. The
+/// batch caller repairs marked and nonfinite products from the original row.
+#[inline(always)]
+pub(crate) fn checked_ratio_product(a: f64, b: f64, c: f64) -> f64 {
+    let ratio = a / b;
+    let lost_precision = (ratio.abs() < f64::MIN_POSITIVE) & (a != 0.0);
+    std::hint::select_unpredictable(lost_precision, f64::NAN, ratio * c)
+}
+
+/// A percentage with the zero-denominator convention used by RSV and ROCR100.
+/// Overflowed differences and missing operands also enter batch repair.
+#[inline(always)]
+pub(crate) fn checked_percentage(a: f64, b: f64, finite: bool) -> f64 {
+    let value = std::hint::select_unpredictable(b != 0.0, checked_ratio_product(a, b, 100.0), 0.0);
+    std::hint::select_unpredictable(finite | (a.is_finite() & b.is_finite()), value, f64::NAN)
 }
 
 /// `(a / b) * c` with |a| ≤ 2⁴⁰², |b| ≤ 2⁴⁰¹ and |c| ≤ 2⁴⁰⁰.
@@ -410,15 +433,17 @@ pub(crate) fn ratio_product_bounded(a: f64, b: f64, c: f64) -> f64 {
     a / (b * scale) * (c * scale)
 }
 
-/// Recover a product whose quotient overflowed with finite inputs. Then |b| < 1,
-/// so dividing c first cannot underflow. If both quotients overflow, |a| and |c|
-/// are each at least 2⁻⁵¹ (|b| is at least 2⁻¹⁰⁷⁴). Their product cannot underflow,
-/// and if it overflows, dividing it by |b| could only make it larger.
+/// Carry a tiny quotient's exponent until after multiplication. For an
+/// overflowing quotient |b| < 1, so dividing c first cannot underflow. If
+/// both quotients overflow, multiplying first cannot underflow either.
 #[cold]
 #[inline(never)]
 fn ratio_product_wide(a: f64, b: f64, c: f64, ratio: f64) -> f64 {
-    if b == 0.0 || !a.is_finite() || !c.is_finite() {
+    if a == 0.0 || b == 0.0 || !a.is_finite() || !b.is_finite() || !c.is_finite() {
         return ratio * c;
+    }
+    if !ratio.is_infinite() {
+        return Wide::of(a).div(Wide::of(b)).mul(Wide::of(c)).value();
     }
     let scaled = c / b;
     if scaled.is_finite() { a * scaled } else { (a * c) / b }
@@ -721,6 +746,21 @@ mod tests {
         assert!(ratio_product(f64::INFINITY, 1.0, 0.0).is_nan());
         assert!(ratio_product(1.0, f64::from_bits(1), f64::NAN).is_nan());
         assert_eq!(ratio_product(4.0, -f64::MIN_POSITIVE, 0.25), -2f64.powi(1022));
+    }
+
+    #[test]
+    fn ratio_products_restore_precision_after_quotient_underflow() {
+        let large = 2f64.powi(700);
+        for a in [2f64.powi(-700), -2f64.powi(-376), f64::from_bits(1)] {
+            assert_eq!(ratio_product(a, large, large), a);
+        }
+        let a = 3.0 * 2f64.powi(-375);
+        assert_eq!(ratio_product(a, large, large), a);
+        assert_eq!(ratio_product(0.0, -large, large).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(ratio_product(-2f64.powi(-700), large, 0.0).to_bits(), (-0.0f64).to_bits());
+        assert!(ratio_product(1.0, f64::INFINITY, f64::INFINITY).is_nan());
+        assert_eq!(ratio_product(1.0, f64::INFINITY, large), 0.0);
+        assert!(ratio_product(2f64.powi(-700), large, f64::INFINITY).is_nan());
     }
 
     #[test]

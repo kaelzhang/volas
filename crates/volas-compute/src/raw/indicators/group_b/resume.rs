@@ -88,7 +88,9 @@ pub(super) fn wvad_plain<const WITHIN_BAND: bool>([o, h, l, c, v]: [f64; 5]) -> 
     if WITHIN_BAND {
         super::super::volume::range_flow_plain(c - o, range, v)
     } else {
-        super::super::volume::range_flow_recoverable(c - o, range, v)
+        let flow = crate::range::checked_ratio_product(c - o, range, v);
+        let flow = std::hint::select_unpredictable(range > 0.0, flow, 0.0);
+        std::hint::select_unpredictable(range == f64::INFINITY, f64::NAN, flow)
     }
 }
 
@@ -102,15 +104,9 @@ pub(super) fn wvad_term(open: &[f64], high: &[f64], low: &[f64], close: &[f64], 
 #[cold]
 #[inline(never)]
 pub(super) fn wvad_wide([o, h, l, c, v]: [f64; 5]) -> f64 {
+    use crate::range::Wide;
     if missing::any_of(&[o, h, l, c, v]) { return f64::NAN; }
-    let [fo, fh, fl, fc] = crate::range::fitted::<2, _>([o, h, l, c]);
-    let range = fh - fl;
-    if range >= f64::MIN_POSITIVE {
-        return crate::range::ratio_product(fc - fo, range, v);
-    }
-    let location = c - o;
-    if location.is_finite() { crate::range::ratio_product(location, h - l, v) }
-    else { crate::range::ratio_product(fc - fo, h - l, 2.0 * v) }
+    Wide::difference(c, o).div(Wide::difference(h, l)).mul(Wide::of(v)).value()
 }
 
 /// VR's per-bar `(up, down, flat)` volumes at `i` (NaN at the first bar). They read the

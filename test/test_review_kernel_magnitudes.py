@@ -13,6 +13,82 @@ from volas import DataFrame
 Q = float.fromhex('0x0.0000000000001p-1022')
 
 
+@pytest.mark.parametrize('small, large', [
+    (2. ** -700, 2. ** 700),
+    (3 * 2. ** -375, 2. ** 700),
+    (2. ** -800, 2. ** 300),
+])
+@pytest.mark.parametrize('path', ['exec', 'cache', 'append'])
+def test_wvad_retains_a_flow_with_an_underflowing_quotient(small, large, path):
+    data = {
+        'open': np.array([0., 0., small, small, 0., 0., 0.]),
+        'high': np.array([4., large, large, large, large, 0., -1.]),
+        'low': np.zeros(7),
+        'close': np.array([2., small, 0., small, small, small, small]),
+        'volume': np.array([2., large, large, large, 0., large, large]),
+    }
+    directive = 'wvad:1'
+    expected = np.array([1., small, -small, 0., 0., 0., 0.])
+    if path == 'exec':
+        assert_exact(_run(data, directive), expected)
+    elif path == 'cache':
+        assert_exact(DataFrame(data)[directive].to_numpy(dtype='float64'), expected)
+    else:
+        live = DataFrame({name: values[:1] for name, values in data.items()})
+        assert_exact(live[directive].to_numpy(dtype='float64'), expected[:1])
+        for row in range(1, len(expected)):
+            live.append({name: float(values[row]) for name, values in data.items()})
+            assert_exact(live[directive].to_numpy(dtype='float64'), expected[:row + 1])
+
+
+def test_wvad_retains_a_subnormal_move_when_the_range_overflows():
+    largest = np.finfo(float).max
+    data = dict(open=np.zeros(2), high=np.full(2, largest), low=np.full(2, -largest / 2),
+                close=np.array([0., Q]), volume=np.full(2, largest))
+    _assert_last(data, 'wvad:1', Q, exact=True)
+
+
+@pytest.mark.parametrize('directive, low, want', [
+    ('rsv:1', 0., 25 * Q),
+    ('kdj.k:1,1', 0., 25 * Q),
+    ('stoch_momentum:1,1', -2. ** 699, 50 * Q),
+    ('stoch_momentum.signal:1,1,1', -2. ** 699, 50 * Q),
+])
+def test_range_oscillator_retains_a_scaled_subnormal_result(directive, low, want):
+    high = 2. ** 700 if low == 0. else -low
+    data = dict(high=np.array([high, high]), low=np.array([low, low]),
+                close=np.array([0., 2. ** -376]))
+    _assert_last(data, directive, want, exact=True)
+
+
+def test_rocr100_retains_a_scaled_subnormal_result():
+    _assert_last(_bars([2. ** 700, 2. ** -376]), 'rocr100:1', 25 * Q, exact=True)
+
+
+def test_natr_retains_a_scaled_subnormal_result_after_decay():
+    # Seed ATR at 1, then halve it until ATR is 2⁻¹⁰⁷⁴ and the close is still 4.
+    data = dict(high=np.array([4., 6.] + [4.] * 1075), low=np.full(1077, 4.),
+                close=np.full(1077, 4.))
+    _assert_last(data, 'natr:2', 25 * Q, exact=True)
+
+
+def test_vr_retains_a_scaled_subnormal_result():
+    _assert_last(_bars([1., 2., 1.], [0., 2. ** -376, 2. ** 700]), 'vr:2', 25 * Q, exact=True)
+
+
+@pytest.mark.parametrize('directive', ['brar.ar:1', 'brar.br:1'])
+def test_brar_retains_a_scaled_subnormal_result(directive):
+    data = dict(open=np.zeros(2), high=np.full(2, 2. ** -376),
+                low=np.full(2, -2. ** 700), close=np.zeros(2))
+    _assert_last(data, directive, 25 * Q, exact=True)
+
+
+def test_ema_seed_retains_a_mean_when_the_lowered_quotient_underflows():
+    largest = np.finfo(float).max
+    data = _bars([largest, largest, -largest, -largest, 0., 0., 0., 2. ** -1010])
+    _assert_last(data, 'ema:8', 2. ** -1013, exact=True)
+
+
 def _bars(prices, volume=None):
     close = np.asarray(prices, dtype=float)
     data = dict(high=close, low=close, close=close)

@@ -25,9 +25,10 @@ use resume::{br_terms, vr_volumes};
 /// range (the means times `n·`[`crate::range::fit`]`(n)`): no window sum of finite
 /// terms overflows there, and the ratio does not see the exact scaling.
 #[inline(always)]
-fn sum_ratio(a: f64, b: f64, n: usize) -> f64 {
+fn sum_ratio<const PERCENT: bool>(a: f64, b: f64, n: usize) -> f64 {
     let n = n as f64 * crate::range::fit(n);
-    (a * n) / (b * n)
+    let (a, b) = (a * n, b * n);
+    if PERCENT { crate::range::ratio_product(a, b, 100.0) } else { a / b }
 }
 
 #[inline(always)]
@@ -36,14 +37,19 @@ fn tiny_ratio(a: f64, b: f64) -> bool {
 }
 
 /// A quotient of two normal window means needs neither overflowed terms nor a
-/// rounded-away subnormal window reconstructed. Skip the predictable warm-up.
-fn normal_ratio_operands(values: &[[f64; 2]], first: usize) -> bool {
-    const NORMAL: u64 = f64::MIN_POSITIVE.to_bits();
-    const INFINITE: u64 = f64::INFINITY.to_bits();
+/// rounded-away subnormal window reconstructed. A later percentage factor also
+/// requires the quotient itself to be normal. Skip the predictable warm-up.
+fn normal_ratio_operands<const PERCENT: bool>(values: &[[f64; 2]], first: usize) -> bool {
+    let (lower, upper) = if PERCENT {
+        // A span of 1000 binary exponents leaves headroom on both sides.
+        ((1023_u64 - 500) << 52, (1023_u64 + 500) << 52)
+    } else {
+        (f64::MIN_POSITIVE.to_bits(), f64::INFINITY.to_bits())
+    };
     values[first.min(values.len())..].as_flattened().chunks(16).all(|block| {
         block.iter().fold(true, |ok, x| {
             let magnitude = x.to_bits() & (i64::MAX as u64);
-            ok & (magnitude.wrapping_sub(NORMAL) < INFINITE - NORMAL)
+            ok & (magnitude.wrapping_sub(lower) < upper - lower)
         })
     })
 }
@@ -82,10 +88,10 @@ pub fn vortex_with([high, low, close]: [&[f64]; 3], n: usize, plus: bool, origin
         ]));
     }
     let means = kernels::sma_internal_pair(&terms, n, origin, 1, &mut (), |pair| pair);
-    if !normal_ratio_operands(&means, n) && !vortex_terms_in_range(&terms) {
+    if !normal_ratio_operands::<false>(&means, n) && !vortex_terms_in_range(&terms) {
         return vortex_settle(means, [high, low, close], n, plus);
     }
-    means.into_iter().map(|[vm, tr]| sum_ratio(vm, tr, n)).collect()
+    means.into_iter().map(|[vm, tr]| sum_ratio::<false>(vm, tr, n)).collect()
 }
 
 #[cold]
@@ -108,7 +114,7 @@ fn vortex_settle(means: Vec<[f64; 2]>, [high, low, close]: [&[f64]; 3], n: usize
                 [vortex_movement(high, low, j, plus, 1.0), super::tr_scaled([high[j], low[j], close[j - 1]], 1.0)]
             })
         } else {
-            sum_ratio(vm, tr, n)
+            sum_ratio::<false>(vm, tr, n)
         }
     }).collect()
 }
@@ -126,7 +132,7 @@ fn vortex_wide([high, low, close]: [&[f64]; 3], rows: std::ops::RangeInclusive<u
         [vortex_movement(high, low, i, plus, scale),
          super::tr_scaled([high[i], low[i], close[i - 1]], scale)]
     });
-    sum_ratio(vm.mean(n as f64), tr.mean(n as f64), n)
+    sum_ratio::<false>(vm.mean(n as f64), tr.mean(n as f64), n)
 }
 
 /// BRAR — AR (人气指标) = `Σₙ(H − O) / Σₙ(O − L) × 100`. `H − O` and `O − L` are always ≥ 0.
@@ -150,8 +156,8 @@ pub fn brar_br(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize
 fn brar(len: usize, n: usize, origin: usize, start: usize, terms: impl Fn(usize, f64) -> [f64; 2]) -> Vec<f64> {
     let inputs: Vec<_> = (0..len).map(|i| terms(i, 1.0)).collect();
     let means = kernels::sma_internal_pair(&inputs, n, origin, start, &mut (), |pair| pair);
-    if normal_ratio_operands(&means, start.saturating_add(n.saturating_sub(1))) {
-        return means.into_iter().map(|[a, b]| sum_ratio(a, b, n) * 100.0).collect();
+    if normal_ratio_operands::<true>(&means, start.saturating_add(n.saturating_sub(1))) {
+        return means.into_iter().map(|[a, b]| sum_ratio::<false>(a, b, n) * 100.0).collect();
     }
     brar_settle(means, n, start, terms)
 }
@@ -168,7 +174,7 @@ fn brar_settle(means: Vec<[f64; 2]>, n: usize, start: usize, terms: impl Fn(usiz
         } else {
             wide_window_means(n, i, start, &terms)
         };
-        sum_ratio(a, b, n) * 100.0
+        sum_ratio::<true>(a, b, n)
     }).collect()
 }
 
@@ -262,7 +268,7 @@ fn vr_read(means: [f64; 3], scale: f64, n: usize, row: usize, close: &[f64], vol
     if tiny_ratio(num, den) && n > 0 && row >= n {
         vr_wide(close, volume, n, row)
     } else {
-        num / den * 100.0
+        crate::range::ratio_product(num, den, 100.0)
     }
 }
 

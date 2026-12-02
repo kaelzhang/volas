@@ -190,7 +190,7 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
             let c = ops.f64(3, "close").ok()?;
             if cmd.name == "wvad" {
                 let v = ops.f64(4, "volume").ok()?;
-                KernelPass::run_marked(marks, |s| ind::wvad_pass_with(&o, &h, &l, &c, &v, p(0), origin, ops.input_fact_with_floor(), s))
+                KernelPass::run_marked(marks, |s| ind::wvad_pass_with(&o, &h, &l, &c, &v, p(0), origin, ops.known_input_fact(), s))
             } else {
                 KernelPass::run_marked(marks, |s| match (cmd.name, sub) {
                     ("relative_vigor", sub) => ind::relative_vigor_batch([&o, &h, &l, &c], p(0), origin, ops.input_band_hint(), sub == Some("signal"), s),
