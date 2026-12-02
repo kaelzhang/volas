@@ -101,6 +101,31 @@ fn rollover_consumes_the_existing_bar_and_grid_admissions() {
 }
 
 #[test]
+fn rollover_rejects_schema_changes_before_touching_either_frame() {
+    let seed = bar(0, 1.);
+    let open = OpenPeriod::new(seed.clone()).unwrap();
+    let rows = bar(5 * MIN, 2.);
+    for (names, columns) in [
+        (vec!["volume".into(), "extra".into()], vec![Column::f64(vec![2.]), Column::f64(vec![3.])]),
+        (vec!["renamed".into()], vec![Column::f64(vec![2.])]),
+        (vec!["volume".into()], vec![Column::i64(vec![2])]),
+    ] {
+        let mut aggregate = PeriodAggregate::new(&open, &AggSpec::ohlcv(), TimeFrame::Min5, &Tz::Utc).unwrap();
+        let mut target = DataFrame::new(names.clone(), columns.clone(), Some((**seed.index()).clone())).unwrap();
+        let source = DataFrame::new(names, columns, Some((**rows.index()).clone())).unwrap();
+        let layout = FoldLayout::new(&target, |_| CombineOp::Sum).unwrap();
+        let admitted = layout.admit(&target, &source).unwrap();
+        let proof = admitted.bar(0).unwrap();
+        let timed = TimedBar::new(&proof, TimeFrame::Min5, &Tz::Utc).unwrap();
+        let target_before = target.clone();
+        let aggregate_before = aggregate.current().clone();
+        assert!(aggregate.restart_bar(&mut target, &timed).is_err());
+        assert!(target.equals(&target_before));
+        assert!(aggregate.current().equals(&aggregate_before));
+    }
+}
+
+#[test]
 fn admitted_cumulator_rejects_late_bars_before_rollover_or_fold() {
     for timestamp in [-MIN, MIN] {
         let mut cumulator = volas_time::Cumulator::new(TimeFrame::Min5, AggSpec::ohlcv());

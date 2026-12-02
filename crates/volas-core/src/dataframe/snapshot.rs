@@ -127,6 +127,8 @@ impl DataFrame {
             };
             held[position] = Some(column);
         }
+        // A restored cache changes which columns a fold layout may write.
+        if !computed.is_empty() { Arc::make_mut(&mut self.names); }
         for column in computed {
             let ComputedContinuation { name, valid_rows, since, first_present, state, state_before_last, checkpoint, lost } = column;
             let end = origin.checked_add(valid_rows).filter(|_| valid_rows <= self.height && since <= origin);

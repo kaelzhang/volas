@@ -21,7 +21,7 @@ pub const DEFAULT_NA_VALUES: &[&str] = &[
 
 /// Options controlling [`read_csv`].
 pub struct ReadCsvOptions {
-    /// Field delimiter (default `b','`).
+    /// Field delimiter (default `b','`). A quote or line break is invalid.
     pub delimiter: u8,
     /// Whether the first row is a header. When `false`, columns are named
     /// `"0".."n-1"` by position.
@@ -30,6 +30,11 @@ pub struct ReadCsvOptions {
     pub na_values: Vec<String>,
     /// Whether [`DEFAULT_NA_VALUES`] are recognized at all.
     pub keep_default_na: bool,
+}
+
+/// Whether this byte can separate fields in a CSV file.
+pub fn is_csv_delimiter(delimiter: u8) -> bool {
+    !matches!(delimiter, b'"' | b'\r' | b'\n')
 }
 
 impl Default for ReadCsvOptions {
@@ -122,6 +127,9 @@ fn date_column(cells: &StrBuffer, parse: &DateParse, na: &HashSet<String>) -> Re
 /// Read a CSV file into a [`CsvTable`] (header + raw tokens), to be typed by
 /// [`CsvTable::into_frame`].
 pub fn read_csv_table(path: impl AsRef<Path>, opts: &ReadCsvOptions) -> Result<CsvTable> {
+    if !is_csv_delimiter(opts.delimiter) {
+        return Err(VolasError::Value("CSV delimiter must be a byte other than a quote or a line break".into()));
+    }
     let path = path.as_ref();
     let na_set = build_na_set(opts);
     let mut rdr = csv::ReaderBuilder::new()
@@ -367,6 +375,18 @@ fn float_token(t: &str, exact: &mut String) -> Option<f64> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn both_csv_readers_reject_quote_and_line_break_delimiters() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        for delimiter in [b'"', b'\r', b'\n'] {
+            let opts = ReadCsvOptions { delimiter, ..Default::default() };
+            assert!(matches!(read_csv_table(&path, &opts), Err(VolasError::Value(message))
+                if message.contains("delimiter")));
+            assert!(matches!(read_csv(&path, &opts), Err(VolasError::Value(message))
+                if message.contains("delimiter")));
+        }
+    }
 
     fn default_na() -> HashSet<String> {
         build_na_set(&ReadCsvOptions::default())

@@ -13,7 +13,7 @@ use crate::{norm_idx, pyerr, PyDataFrame};
 /// back with.
 pub(crate) fn csv_delimiter(sep: &str) -> PyResult<u8> {
     match sep.as_bytes() {
-        &[b] if !matches!(b, b'"' | b'\n' | b'\r') => Ok(b),
+        &[b] if volas_io::is_csv_delimiter(b) => Ok(b),
         _ => Err(PyValueError::new_err(format!(
             "sep / delimiter must be a single-byte character other than a quote or a line break, got {sep:?}"
         ))),

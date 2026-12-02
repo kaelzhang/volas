@@ -332,3 +332,8 @@ fn a_sliced_range_keeps_its_start_and_its_labels() {
         (1, 3)
     );
 }
+#[test]
+#[should_panic(expected = "index position out of bounds")]
+fn range_label_rejects_the_first_out_of_bounds_position() {
+    Index::positional(2).unwrap().label_at(2);
+}

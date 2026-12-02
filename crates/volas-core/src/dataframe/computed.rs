@@ -127,8 +127,9 @@ impl DataFrame {
 
     /// Record that column `name` is a materialized result of `directive` (valid for all
     /// current rows), its history starting at this frame's row 0, reading `reach` rows
-    /// around its own.
+    /// around its own. An absent column name leaves the frame unchanged.
     pub fn set_computed(&mut self, name: &str, directive: Directive, reach: Reach) {
+        if !self.has_column(name) { return; }
         if !self.computed.contains_key(name) { Arc::make_mut(&mut self.names); }
         self.record_computed(name, directive, reach);
     }

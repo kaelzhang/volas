@@ -226,6 +226,8 @@ impl<T: Element> Buffer<T> {
         self.ptr = alloc.ptr();
         self.len = len;
         self.owner = Owner::Shared(Arc::new(alloc));
+        if self.nan_state() == IMMUTABLE_UNKNOWN { self.set_nan_state(UNKNOWN); }
+        if self.input.get() == IMMUTABLE_UNKNOWN { self.input.set(UNKNOWN); }
     }
 
     /// Give this view room for `additional` more rows at the end of an allocation
