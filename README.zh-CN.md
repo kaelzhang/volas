@@ -939,7 +939,7 @@ volas.DataFrame({'a': [10, 20, 30]})['a'].shift(1).to_list()   # [<NA>, 10, 20]
 
 [pandas、Arrow 与 DLPack 互操作](docs/zh-CN/interop.md#与-pandas-互操作)。
 
-Arrow 导入默认借用可直接使用的单块缓冲区，多批次表按批读取各自的字典并复制为自有快照。需要独立于上游数据的快照时，使用 `copy=True`。
+Arrow 导入默认借用可直接使用的单块缓冲区，多批次表按批读取各自的字典并复制为自有快照。需要独立于上游数据的快照时，使用 `copy=True`。导入将物化的字节数超过 `max_bytes`（默认且最多为宿主机的物理内存）时，在分配之前抛出 `ValueError`。
 
 ## 错误处理
 

@@ -6,7 +6,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, DictionaryArray, Int32Array, LargeStringArray, StringArray, StringViewArray};
+use arrow_array::{ArrayRef, DictionaryArray, Int32Array, LargeStringArray, NullArray, StringArray, StringViewArray};
+use volas_arrow::ImportOptions;
 
 const CAP: usize = 1 << 30;
 
@@ -37,7 +38,7 @@ fn an_expansion_past_what_the_host_holds_is_an_import_error() {
     ];
     for column in columns {
         for copy in [false, true] {
-            let error = volas_arrow::column_from_arrow_with_copy(&column, copy).unwrap_err().to_string();
+            let error = volas_arrow::column_from_arrow_with(&column, ImportOptions { copy, max_bytes: None }).unwrap_err().to_string();
             assert!(error.contains("cannot reserve 2048 strings of 2147483648 bytes"), "{error}");
         }
     }
@@ -45,4 +46,15 @@ fn an_expansion_past_what_the_host_holds_is_an_import_error() {
     let small = DictionaryArray::try_new(Int32Array::from(vec![0, 0]), Arc::new(StringViewArray::from(vec![long.as_str()])));
     let col = volas_arrow::column_from_arrow(&(Arc::new(small.unwrap()) as ArrayRef)).unwrap();
     assert_eq!((col.len(), col.str_at(1).map(str::len)), (2, Some(1 << 20)));
+}
+
+/// Under the import's budget a host may still refuse the allocation: a buffer-less
+/// `null` column of 2 GiB of missing floats is then an import error, never an abort.
+#[test]
+fn a_null_column_the_host_refuses_is_an_import_error() {
+    let column: ArrayRef = Arc::new(NullArray::new(1 << 28));
+    for copy in [false, true] {
+        let error = volas_arrow::column_from_arrow_with(&column, ImportOptions { copy, max_bytes: None }).unwrap_err().to_string();
+        assert!(error.contains("cannot hold 268435456 missing values"), "{error}");
+    }
 }

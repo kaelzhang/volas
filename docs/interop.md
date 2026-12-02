@@ -101,6 +101,7 @@ df['close'].to_arrow()             # convenience for pa.array(...)
 Series.from_arrow(pa_array, name='close')   # borrows matching buffers by default
 Series.from_arrow(pa_array, name='close', copy=True)   # owned snapshot
 DataFrame.from_arrow(pa_table)              # Arrow table  -> DataFrame (row count kept even with no columns)
+DataFrame.from_arrow(pa_table, max_bytes=1 << 30)      # refuse to materialize more than 1 GiB
 
 # DLPack — NumPy / PyTorch / JAX borrow a dense numeric (or bool) column.
 np.from_dlpack(df['close'])        # zero-copy ndarray view
@@ -235,11 +236,23 @@ values arrow-rs's own import reads, with their alignment: a string array's last 
 and a string view array's buffer sizes (non-negative). Before any value is used: the
 remaining layout and alignment, every string offset (in range and monotonic), every
 string view (inside the data buffer it names, by its declared size) and the UTF-8 of
-every present string. A malformed field raises `ValueError`. A `null` column has no
-buffers, so its declared length is backed by no memory: one longer than volas can
-allocate also raises `ValueError`, as does a dictionary-encoded string column whose
-cells, each a copy of its value, add up to more than the host can allocate. Schema
-metadata is never read: volas imports names, types and nullability only.
+every present string. A malformed field raises `ValueError`. Schema metadata is never
+read: volas imports names, types and nullability only.
+
+**Memory budget.** Some layouts declare cells that no memory backs: a `null` column has
+no buffers at all, and a dictionary-encoded column copies its value into every cell its
+keys name. A few kilobytes of valid Arrow can declare terabytes this way, and an
+operating system that overcommits memory grants such an allocation, then kills the
+process as it is filled. So before it allocates anything, an import counts the bytes
+it would materialize, over every column of every batch: 8 bytes a cell (4 for `int32`
+and `float32`, 1 for `bool`), a `str` column's text plus 8 bytes of offset a cell and
+one more, and a missing-value mask of one bit a cell, in 8-byte words, for integer,
+bool and `str` columns (floats and datetimes keep missing values in band). A column
+imported by borrowing counts only the mask it builds. Over the budget, the import
+raises `ValueError` naming the size (`the Arrow import would materialize N bytes, over
+…`). The budget is the host's physical memory, and `from_arrow(..., max_bytes=n)`
+lowers it to `n` bytes; a larger `n` does not raise it. An allocation within the
+budget that the host still refuses raises `ValueError` too.
 
 **What the producer guarantees.** Each buffer really holds the bytes that the array's
 `length` and `offset`, its string offsets and its string view sizes declare. An array
@@ -251,7 +264,9 @@ polars and other Arrow libraries keep this guarantee for the arrays they export.
 **Untrusted data.** Do not pass Arrow structs from an untrusted producer to
 `from_arrow` directly. Receive the data as Arrow IPC bytes instead, read it with
 `pyarrow.ipc` (which bounds every buffer by the message it arrived in), check it with
-`validate(full=True)`, and import the resulting pyarrow objects.
+`validate(full=True)`, and import the resulting pyarrow objects with a `max_bytes`
+that fits what the process may spend: valid IPC can still declare more cells than its
+messages carry (see the memory budget above).
 
 ### NumPy export rules
 

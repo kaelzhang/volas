@@ -168,9 +168,10 @@ def test_csv_signature_documents_the_runtime_delimiter_position(page):
     ("docs/zh-CN/interop.md", volas.DataFrame),
     ("docs/zh-CN/interop.md", volas.Series),
 ])
-def test_arrow_import_signatures_show_copy_as_keyword_only(page, cls):
-    assert signature(cls.from_arrow).parameters["copy"].kind == Parameter.KEYWORD_ONLY
-    assert re.search(rf"{cls.__name__}\.from_arrow\([^()\n]+, \*, copy=False\)", (_REPO / page).read_text())
+def test_arrow_import_signatures_show_copy_and_max_bytes_as_keyword_only(page, cls):
+    parameters = signature(cls.from_arrow).parameters
+    assert parameters["copy"].kind == parameters["max_bytes"].kind == Parameter.KEYWORD_ONLY
+    assert re.search(rf"{cls.__name__}\.from_arrow\([^()\n]+, \*, copy=False, max_bytes=None\)", (_REPO / page).read_text())
 
 
 def test_migration_names_the_rust_statistics_owner():

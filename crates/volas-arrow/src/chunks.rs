@@ -3,14 +3,111 @@
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::*;
-use arrow_array::{Array, ArrayRef};
+use arrow_array::{Array, ArrayRef, OffsetSizeTrait};
 use arrow_schema::{ArrowError, DataType, TimeUnit};
+use crate::budget::mask_bytes;
 use crate::rows::{cell, dtype, valid};
 use volas_core::{datetime, decimal, Buffer, Column, StrBufferBuilder, Validity};
 
-pub(crate) fn owned_chunks(src: &[ArrayRef]) -> Result<Column, ArrowError> {
-    // The stream schema guarantees a common dtype. Length was checked by its owner.
-    let len = src.iter().map(|a| a.len()).sum();
+/// A column to be written into owned storage from its chunks (one per batch), planned
+/// before anything is allocated: its cells and, for a string column, the bytes of text
+/// its present cells hold — a dictionary's keys each copy their value, so that total
+/// is bounded by no memory the input holds.
+pub(crate) struct Owned<'a> {
+    src: &'a [ArrayRef],
+    len: usize,
+    text: usize,
+}
+
+impl<'a> Owned<'a> {
+    /// Plan `src` (at least one chunk, all of one dtype: the stream schema guarantees
+    /// it; the row count was admitted by its owner). A string column's offsets are
+    /// checked here, before its text is counted from them.
+    pub(crate) fn plan(src: &'a [ArrayRef]) -> Result<Self, ArrowError> {
+        let len = src.iter().map(|a| a.len()).sum();
+        let text = match dtype(src[0].data_type()) {
+            DataType::Utf8 => string_bytes::<i32>(src)?,
+            DataType::LargeUtf8 => string_bytes::<i64>(src)?,
+            DataType::Utf8View => view_bytes(src),
+            _ => 0,
+        };
+        Ok(Self { src, len, text })
+    }
+
+    /// The bytes [`Self::build`] allocates: the values in volas's storage width, a
+    /// missing-value mask for the dtypes that keep one (floats and instants keep their
+    /// missing values in band), and a string column's 8-byte offsets and its text.
+    pub(crate) fn bytes(&self) -> u128 {
+        let (len, mask) = (self.len as u128, mask_bytes(self.len));
+        match dtype(self.src[0].data_type()) {
+            DataType::Float64 | DataType::Decimal128(..) | DataType::Decimal256(..) | DataType::Null => 8 * len,
+            DataType::Timestamp(..) | DataType::Date32 | DataType::Date64 => 8 * len,
+            DataType::Float32 => 4 * len,
+            DataType::Int32 => 4 * len + mask,
+            DataType::Boolean => len + mask,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => 8 * (len + 1) + self.text as u128 + mask,
+            _ => 8 * len + mask, // every other integer widens to `i64`
+        }
+    }
+
+    pub(crate) fn build(self) -> Result<Column, ArrowError> {
+        owned_chunks(self.src, self.len, self.text)
+    }
+}
+
+/// The text a string column's present cells hold, read from its offsets once they are
+/// checked (in range, monotonic) — nothing is decoded. Saturates: a total past what an
+/// address space holds is past every budget.
+fn string_bytes<O: OffsetSizeTrait>(src: &[ArrayRef]) -> Result<usize, ArrowError> {
+    for s in src {
+        let mut leaf = s;
+        while matches!(leaf.data_type(), DataType::Dictionary(..)) {
+            leaf = leaf.as_any_dictionary().values();
+        }
+        if leaf.is_empty() { continue; }
+        let a = leaf.as_string::<O>();
+        let offsets = a.value_offsets();
+        let first = offsets[0].to_usize();
+        let last = offsets[offsets.len() - 1].to_usize();
+        let (Some(first), Some(last)) = (first, last) else {
+            return Err(ArrowError::InvalidArgumentError("string offsets outside data buffer".into()));
+        };
+        if first > last || last > a.value_data().len() {
+            return Err(ArrowError::InvalidArgumentError("string offsets outside data buffer".into()));
+        }
+        if offsets.windows(2).any(|w| w[0] > w[1]) {
+            return Err(ArrowError::InvalidArgumentError("string offsets are not monotonic".into()));
+        }
+    }
+    let mut bytes = 0usize;
+    for s in src {
+        for i in 0..s.len() {
+            if let Some((a, i)) = cell(s, i).filter(|(a, i)| a.is_valid(*i)) {
+                let offsets = a.as_string::<O>().value_offsets();
+                bytes = bytes.saturating_add(offsets[i + 1].as_usize() - offsets[i].as_usize());
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+/// The text a string view column's present cells hold (saturating, as
+/// [`string_bytes`]).
+fn view_bytes(src: &[ArrayRef]) -> usize {
+    let mut bytes = 0usize;
+    for s in src {
+        for i in 0..s.len() {
+            if let Some((a, i)) = cell(s, i).filter(|(a, i)| a.is_valid(*i)) {
+                bytes = bytes.saturating_add(a.as_string_view().value(i).len());
+            }
+        }
+    }
+    bytes
+}
+
+/// Write `src` (planned by [`Owned::plan`]: `len` cells, `text` bytes of string text)
+/// into its owned column.
+fn owned_chunks(src: &[ArrayRef], len: usize, text: usize) -> Result<Column, ArrowError> {
     let validity = || Validity::from_valid_iter(len, src.iter().flat_map(|a| {
         (0..a.len()).map(|i| valid(a, i))
     }));
@@ -135,10 +232,10 @@ pub(crate) fn owned_chunks(src: &[ArrayRef]) -> Result<Column, ArrowError> {
                     None => decimal::scaled_text_to_f64(&a.value(i).to_string(), *scale as i32),
                 }.expect("Arrow decimal fits f64")
             }, f64::NAN))),
-        DataType::Utf8 => strings::<i32>(src, len)?,
-        DataType::LargeUtf8 => strings::<i64>(src, len)?,
+        DataType::Utf8 => strings::<i32>(src, len, text)?,
+        DataType::LargeUtf8 => strings::<i64>(src, len, text)?,
         DataType::Null => Column::f64(missing_floats(len)?),
-        DataType::Utf8View => string_views(src, len)?,
+        DataType::Utf8View => string_views(src, len, text)?,
         other => return Err(ArrowError::NotYetImplemented(format!(
             "volas cannot import an Arrow {other:?} column"
         ))),
@@ -146,8 +243,8 @@ pub(crate) fn owned_chunks(src: &[ArrayRef]) -> Result<Column, ArrowError> {
 }
 
 /// A `null` array's cells as `NaN`s. Such an array has no buffers, so no memory backs
-/// its declared length: the allocation is fallible, an error rather than a panic or an
-/// abort when the length is more than volas can hold.
+/// its declared length: the import's budget admitted it, and the allocation stays
+/// fallible — an error, never an abort, on a host that refuses it.
 fn missing_floats(len: usize) -> Result<Vec<f64>, ArrowError> {
     let mut out = Vec::new();
     out.try_reserve_exact(len)
@@ -157,33 +254,18 @@ fn missing_floats(len: usize) -> Result<Vec<f64>, ArrowError> {
 }
 
 /// The builder of `len` imported strings of `bytes` in all. Dictionary keys repeat
-/// their values, so the total is bounded by no memory the input holds: a total past
-/// what the host can hold (a saturated sum included) is an error, never an abort.
+/// their values, so the total is bounded by no memory the input holds: the import's
+/// budget admitted it, and a reservation the host refuses is an error, never an abort.
 fn expanded(len: usize, bytes: usize) -> Result<StrBufferBuilder, ArrowError> {
     StrBufferBuilder::try_with_capacities(len, bytes).map_err(|e| ArrowError::MemoryError(e.to_string()))
 }
 
-fn strings<O: arrow_array::OffsetSizeTrait>(src: &[ArrayRef], len: usize) -> Result<Column, ArrowError> {
-    for s in src {
-        let mut leaf = s;
-        while matches!(leaf.data_type(), DataType::Dictionary(..)) {
-            leaf = leaf.as_any_dictionary().values();
-        }
-        if leaf.is_empty() { continue; }
-        let a = leaf.as_string::<O>();
-        let offsets = a.value_offsets();
-        let first = offsets[0].to_usize();
-        let last = offsets[offsets.len() - 1].to_usize();
-        let (Some(first), Some(last)) = (first, last) else {
-            return Err(ArrowError::InvalidArgumentError("string offsets outside data buffer".into()));
-        };
-        if first > last || last > a.value_data().len() {
-            return Err(ArrowError::InvalidArgumentError("string offsets outside data buffer".into()));
-        }
-        if offsets.windows(2).any(|w| w[0] > w[1]) {
-            return Err(ArrowError::InvalidArgumentError("string offsets are not monotonic".into()));
-        }
-    }
+/// A string column: `text` bytes (counted by [`string_bytes`], whose offset checks
+/// make every slice below in range), each present value's UTF-8 checked as it is copied.
+// Out of line, as `string_views`: the per-cell numeric loops of `owned_chunks` keep
+// registers the string builders would otherwise take.
+#[inline(never)]
+fn strings<O: OffsetSizeTrait>(src: &[ArrayRef], len: usize, text: usize) -> Result<Column, ArrowError> {
     let value = |s, i| -> Result<&str, ArrowError> {
         let Some((a, i)) = cell(s, i) else { return Ok(""); };
         if a.is_null(i) { return Ok(""); }
@@ -194,9 +276,7 @@ fn strings<O: arrow_array::OffsetSizeTrait>(src: &[ArrayRef], len: usize) -> Res
             ArrowError::InvalidArgumentError(format!("invalid string buffer: invalid UTF-8: {e}"))
         })
     };
-    let mut bytes = 0usize;
-    for s in src { for i in 0..s.len() { bytes = bytes.saturating_add(value(s, i)?.len()); } }
-    let mut builder = expanded(len, bytes)?;
+    let mut builder = expanded(len, text)?;
     for s in src { for i in 0..s.len() { builder.push(value(s, i)?); } }
     let validity = Validity::from_valid_iter(len, src.iter().flat_map(|a| {
         (0..a.len()).map(|i| valid(a, i))
@@ -204,16 +284,9 @@ fn strings<O: arrow_array::OffsetSizeTrait>(src: &[ArrayRef], len: usize) -> Res
     Column::from_str_buffer(builder.finish(), validity).map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))
 }
 
-fn string_views(src: &[ArrayRef], len: usize) -> Result<Column, ArrowError> {
-    let mut bytes = 0usize;
-    for s in src {
-        for i in 0..s.len() {
-            if let Some((a, i)) = cell(s, i).filter(|(a, i)| a.is_valid(*i)) {
-                bytes = bytes.saturating_add(a.as_string_view().value(i).len());
-            }
-        }
-    }
-    let mut builder = expanded(len, bytes)?;
+#[inline(never)]
+fn string_views(src: &[ArrayRef], len: usize, text: usize) -> Result<Column, ArrowError> {
+    let mut builder = expanded(len, text)?;
     for s in src {
         for i in 0..s.len() {
             builder.push(match cell(s, i).filter(|(a, i)| a.is_valid(*i)) {

@@ -431,10 +431,12 @@ impl PyDataFrame {
     /// (`__arrow_c_stream__`) — a pyarrow `Table`, a polars `DataFrame`, … — matching buffers borrowed by default. Arrow data is immutable.
     /// `copy=False` borrows matching buffers; `copy=True` takes an owned snapshot; the producer and every alias must never write
     /// borrowed memory again while imported objects or views survive. The result carries a fresh `RangeIndex`.
+    /// An import that would materialize more than `max_bytes` (at most the host's physical memory, the default) raises `ValueError`.
     #[staticmethod]
-    #[pyo3(signature = (data, *, copy = volas_arrow::DEFAULT_IMPORT_COPY), text_signature = "(data, *, copy=False)")]
-    pub(crate) fn from_arrow(data: &Bound<'_, PyAny>, copy: bool) -> PyResult<PyDataFrame> {
-        let (names, cols, height) = crate::arrow::frame_from_arrow_obj(data, copy)?;
+    #[pyo3(signature = (data, *, copy = volas_arrow::DEFAULT_IMPORT_COPY, max_bytes = None), text_signature = "(data, *, copy=False, max_bytes=None)")]
+    pub(crate) fn from_arrow(data: &Bound<'_, PyAny>, copy: bool, max_bytes: Option<u64>) -> PyResult<PyDataFrame> {
+        let options = volas_arrow::ImportOptions { copy, max_bytes };
+        let (names, cols, height) = crate::arrow::frame_from_arrow_obj(data, options)?;
         let frame = DataFrame::from_columns(names, cols, height).map_err(pyerr)?;
         Self::validate_schema(&frame)?;
         Ok(PyDataFrame::plain(frame))
