@@ -6,6 +6,8 @@ use crate::error::{Result, VolasError};
 use crate::strbuf::{StrBuffer, StrCells};
 use crate::tz::Tz;
 mod admission;
+mod range;
+pub use range::{RangeLabels, RowStride};
 pub(crate) use admission::{AppendMode, AppendPlan, AppendTail, IndexInput, RowPlan};
 use admission::ValidatedLabels;
 
@@ -189,6 +191,8 @@ pub enum IndexKind {
         /// The number of labels.
         len: usize,
     },
+    /// Explicit integer labels forming an arithmetic progression.
+    IntRange(RangeLabels),
     /// Explicit integer labels.
     Int64(crate::buffer::Buffer<i64>),
     /// Datetime labels as i64 nanoseconds since the Unix epoch, with a display /
@@ -200,14 +204,11 @@ pub enum IndexKind {
 }
 
 impl IndexKind {
-    /// Materialize the numeric labels as `i64`. Numeric kinds only — a string
-    /// kind has no i64 labels (its callers guard against it).
-    fn to_i64_labels(&self) -> Vec<i64> {
-        match self {
-            IndexKind::Range { start, len } => (0..*len).map(|i| *start + i as i64).collect(),
-            IndexKind::Int64(v) => v.to_vec(),
-            IndexKind::Datetime(v, _) => v.to_vec(),
-            IndexKind::Str(_) => unreachable!("string indexes have no i64 labels"), // LCOV_EXCL_LINE
+    fn range_labels(&self) -> Option<RangeLabels> {
+        match *self {
+            Self::Range { start, len } => Some(RangeLabels::unit(start, len)),
+            Self::IntRange(labels) => Some(labels),
+            _ => None,
         }
     }
 }
@@ -281,6 +282,41 @@ impl Index {
     #[inline]
     pub fn positional(len: usize) -> Result<Self> {
         ValidatedLabels::range(0, len).map(|labels| Self::from_validated(None, labels))
+    }
+
+    /// An explicitly labelled arithmetic range. Even if its first label is
+    /// zero, append treats these labels as explicit integers.
+    pub fn integer_range(name: Option<String>, first: i64, step: i128, len: usize) -> Result<Self> {
+        match i64::try_from(step) {
+            Ok(step) => Self::new(name, IndexKind::IntRange(RangeLabels::checked(first, step, len)?)),
+            // A stride wider than int64 cannot fit more than two i64 labels.
+            Err(_) => {
+                if len <= 1 {
+                    return Self::integer_range(name, first, step.signum(), len);
+                }
+                if len > 2 { return Err(range_overflow()); }
+                let last = (first as i128).checked_add(step).and_then(|n| i64::try_from(n).ok())
+                    .ok_or_else(range_overflow)?;
+                Self::new(name, IndexKind::Int64(vec![first, last].into()))
+            }
+        }
+    }
+
+    /// The first label, signed stride, and length, for a range-backed axis.
+    pub fn range_parameters(&self) -> Option<(i64, i64, usize)> {
+        self.range_labels().map(RangeLabels::parts)
+    }
+
+    fn range_labels(&self) -> Option<RangeLabels> { self.kind.range_labels() }
+
+    /// Select a strided set of positions from an arithmetic range. The caller
+    /// can use a gather when the axis is explicitly stored.
+    pub(crate) fn strided_range(&self, selection: RowStride) -> Result<Option<Self>> {
+        self.range_labels().map(|labels| {
+            let (first, step, _) = labels.parts();
+            let first = if selection.len == 0 { first } else { labels.at(selection.first) };
+            Self::integer_range(self.name.clone(), first, step as i128 * selection.step as i128, selection.len)
+        }).transpose()
     }
 
     /// Inherit the representable length of admitted physical column storage.
@@ -387,6 +423,7 @@ impl Index {
     pub fn len(&self) -> usize {
         match &self.kind {
             IndexKind::Range { len, .. } => *len,
+            IndexKind::IntRange(labels) => labels.len(),
             IndexKind::Int64(v) => v.len(),
             IndexKind::Datetime(v, _) => v.len(),
             IndexKind::Str(v) => v.len(),
@@ -404,6 +441,10 @@ impl Index {
                 assert!(i < *len, "index position out of bounds");
                 Label::I64(start + i as i64)
             }
+            IndexKind::IntRange(labels) => {
+                assert!(i < labels.len(), "index position out of bounds");
+                Label::I64(labels.at(i))
+            }
             IndexKind::Int64(v) => Label::I64(v[i]),
             IndexKind::Datetime(v, _) => Label::I64(v[i]),
             IndexKind::Str(v) => Label::Str(v.get(i).to_owned()),
@@ -417,8 +458,13 @@ impl Index {
 
     /// Materialize the numeric labels as `i64`. Numeric indexes only — string
     /// indexes are handled by their own paths (`label_slice` / `append` guard).
-    pub fn to_i64_labels(&self) -> Vec<i64> {
-        self.kind.to_i64_labels()
+    pub fn to_i64_labels(&self) -> Result<Vec<i64>> {
+        match &self.kind {
+            IndexKind::Range { start, len } => RangeLabels::unit(*start, *len).materialize(*len),
+            IndexKind::IntRange(labels) => labels.materialize(labels.len()),
+            IndexKind::Int64(v) | IndexKind::Datetime(v, _) => Ok(v.to_vec()),
+            IndexKind::Str(_) => Err(VolasError::DType("string indexes have no int64 labels".into())),
+        }
     }
 
     /// A `[start, end)` slice, clamped to the available rows like frame slices.
@@ -433,8 +479,11 @@ impl Index {
             return Err(VolasError::Shape("index selection position out of bounds".into()));
         }
         let kind = match &self.kind {
-            IndexKind::Range { start, .. } => {
-                IndexKind::Int64(idx.iter().map(|&i| start + i as i64).collect())
+            IndexKind::Range { .. } | IndexKind::IntRange(_) => {
+                let range = self.range_labels().unwrap();
+                let mut labels = crate::reserve_rows(idx.len(), "integer index labels")?;
+                range.extend_at(&mut labels, idx.iter().copied());
+                IndexKind::Int64(labels.into())
             }
             IndexKind::Int64(v) => IndexKind::Int64(idx.iter().map(|&i| v[i]).collect()),
             IndexKind::Datetime(v, tz) => {
@@ -452,9 +501,13 @@ impl Index {
     pub fn label_eq(&self, other: &Index) -> bool {
         use IndexKind::*;
         match (&self.kind, &other.kind) {
-            (Range { .. } | Int64(_), Range { .. } | Int64(_)) => {
-                self.to_i64_labels() == other.to_i64_labels()
+            (Int64(a), Int64(b)) => a == b,
+            (Int64(v), Range { .. } | IntRange(_)) | (Range { .. } | IntRange(_), Int64(v)) => {
+                let range = self.range_labels().or_else(|| other.range_labels()).unwrap();
+                v.len() == range.len() && v.iter().copied().eq(range.iter())
             }
+            (Range { .. } | IntRange(_), Range { .. } | IntRange(_)) =>
+                self.range_labels().unwrap().same_labels(other.range_labels().unwrap()),
             (Datetime(a, _), Datetime(b, _)) => a == b,
             (Str(a), Str(b)) => a == b,
             _ => false, // different label kinds are never equal
@@ -491,29 +544,30 @@ impl Index {
 
     /// The positions that sort the index by label (`sort_index`). Numeric kinds
     /// sort numerically, a string index lexicographically.
-    pub fn argsort(&self, ascending: bool) -> Vec<usize> {
-        let mut idx: Vec<usize> = (0..self.len()).collect();
+    pub fn argsort(&self, ascending: bool) -> Result<Vec<usize>> {
+        let mut idx = crate::reserve_rows(self.len(), "row positions for index sorting")?;
+        idx.extend(0..self.len());
         let cmp_dir = |o: std::cmp::Ordering| if ascending { o } else { o.reverse() };
         match &self.kind {
-            IndexKind::Str(v) => idx.sort_by(|&a, &b| cmp_dir(v.get(a).cmp(v.get(b)))),
-            IndexKind::Int64(v) | IndexKind::Datetime(v, _) => idx.sort_by(|&a, &b| cmp_dir(v[a].cmp(&v[b]))),
-            IndexKind::Range { .. } => {
-                if !ascending {
+            IndexKind::Str(v) => idx.sort_unstable_by(|&a, &b| cmp_dir(v.get(a).cmp(v.get(b)))),
+            IndexKind::Int64(v) | IndexKind::Datetime(v, _) => idx.sort_unstable_by(|&a, &b| cmp_dir(v[a].cmp(&v[b]))),
+            IndexKind::Range { .. } | IndexKind::IntRange(_) => {
+                if ascending != self.order.increasing {
                     idx.reverse();
                 }
             }
         }
-        idx
+        Ok(idx)
     }
 
     /// Materialize the labels as a [`Column`] (for `reset_index`).
-    pub fn to_column(&self) -> Column {
-        match &self.kind {
-            IndexKind::Range { start, len } => Column::i64((0..*len).map(|i| *start + i as i64).collect()),
+    pub fn to_column(&self) -> Result<Column> {
+        Ok(match &self.kind {
+            IndexKind::Range { .. } | IndexKind::IntRange(_) => Column::i64(self.to_i64_labels()?),
             IndexKind::Int64(v) => Column::i64(v.to_vec()),
             IndexKind::Datetime(v, _) => Column::datetime(v.to_vec()),
             IndexKind::Str(v) => Column { data: crate::column::ColumnData::Str(v.clone(), crate::validity::Validity::dense()) },
-        }
+        })
     }
 
     /// The append rule for an incoming row set's labels — the one
@@ -532,12 +586,13 @@ impl Index {
     pub fn check_append(&self, other: &Index) -> Result<()> {
         use IndexKind::*;
         match (&self.kind, &other.kind) {
-            (Range { .. }, Range { .. } | Int64(_))
-            | (Int64(_), Int64(_))
+            (Range { .. }, Range { .. } | Int64(_) | IntRange(_))
+            | (Int64(_) | IntRange(_), Int64(_) | IntRange(_))
             | (Str(_), Str(_)) => Ok(()),
             (Datetime(_, a), Datetime(_, b)) if a.is_aware() == b.is_aware() => Ok(()),
             (Int64(a), Range { start: 0, len: k }) => continuation(a, *k).map(drop),
-            (Int64(_), Range { .. }) => Ok(()),
+            (IntRange(a), Range { start: 0, len: k }) => continuation_from(a.last(), *k).map(drop),
+            (Int64(_) | IntRange(_), Range { .. }) => Ok(()),
             (mine, theirs) => Err(VolasError::Value(format!(
                 "cannot append rows with a {} to a frame with a {}{}",
                 if matches!(&other.kind, Range { start, .. } if *start != 0) { "integer index" } else { other.kind_text() },
@@ -565,7 +620,7 @@ impl Index {
     fn kind_text(&self) -> &'static str {
         match &self.kind {
             IndexKind::Range { .. } => "RangeIndex",
-            IndexKind::Int64(_) => "integer index",
+            IndexKind::Int64(_) | IndexKind::IntRange(_) => "integer index",
             IndexKind::Datetime(_, tz) if tz.is_aware() => "tz-aware DatetimeIndex",
             IndexKind::Datetime(..) => "tz-naive DatetimeIndex",
             IndexKind::Str(_) => "string index",
@@ -589,13 +644,22 @@ impl Index {
     /// own positions) or when the continuation overflows ([`Index::check_append`]
     /// reports that).
     pub fn continuation_clash(&self, k: usize, rows: std::ops::Range<usize>) -> Option<i64> {
-        let IndexKind::Int64(labels) = &self.kind else { return None };
         if self.order.increasing || k == 0 {
             return None;
         }
-        let next = continuation(labels, k).ok()?;
-        let end = next + (k - 1) as i64;
-        labels.get(rows)?.iter().find(|&&l| l >= next && l <= end).copied()
+        match &self.kind {
+            IndexKind::Int64(labels) => {
+                let next = continuation(labels, k).ok()?;
+                let end = next + (k - 1) as i64;
+                labels.get(rows)?.iter().find(|&&l| l >= next && l <= end).copied()
+            }
+            IndexKind::IntRange(labels) => {
+                let next = continuation_from(labels.last(), k).ok()?;
+                if rows.start > rows.end || rows.end > labels.len() { return None; }
+                labels.slice(rows.start, rows.end).first_overlap(RangeLabels::unit(next, k))
+            }
+            _ => None,
+        }
     }
 
     /// Position of the first label equal to `label` among the positions `rows` (a
@@ -608,6 +672,9 @@ impl Index {
             (IndexKind::Range { start, len }, Label::I64(v)) => {
                 let at = usize::try_from(v.checked_sub(*start)?).ok()?;
                 return (at < *len).then_some(at).filter(|p| rows.contains(p));
+            }
+            (IndexKind::IntRange(labels), Label::I64(v)) => {
+                return labels.position(*v).filter(|p| rows.contains(p));
             }
             (IndexKind::Int64(vs) | IndexKind::Datetime(vs, _), Label::I64(v)) => self.order.find(vs.get(rows)?, v),
             (IndexKind::Str(vs), Label::Str(s)) => self.order.find(&vs.cells().range(rows)?, s.as_str()),
@@ -651,6 +718,10 @@ impl Index {
                 let start = lo.map_or(0, |l| clamp(l as i128));
                 let end = hi.map_or(*len, |h| clamp(h as i128 + 1));
                 Ok((start, end.max(start)))
+            }
+            IndexKind::IntRange(labels) => {
+                let (lo, hi) = (i64_bound(lo, "an int64")?, i64_bound(hi, "an int64")?);
+                Ok(labels.bounds(lo, hi))
             }
             IndexKind::Int64(v) => {
                 let (lo, hi) = (i64_bound(lo, "an int64")?, i64_bound(hi, "an int64")?);
@@ -748,6 +819,7 @@ fn validate_labels(kind: &IndexKind) -> Result<LabelOrder> {
             Ok(LabelOrder::ascending(labels.len()))
         }
         IndexKind::Int64(labels) => require_unique_labels(labels.as_slice(), "int64"),
+        IndexKind::IntRange(labels) => Ok(labels.order()),
         IndexKind::Str(labels) => require_unique_labels(&labels.cells(), "str"),
         IndexKind::Range { start, len } => {
             validate_range(*start, *len)?;
@@ -840,26 +912,15 @@ fn unique_unordered_labels<R: LabelRun + ?Sized>(labels: &R, kind: &str) -> Resu
 
 /// Convert a checked implicit Range to explicit labels, reserving both its
 /// labels and any incoming tail before writing the local candidate.
-fn materialize_range(start: i64, len: usize, tail: usize) -> Result<Vec<i64>> {
-    let mut labels = Vec::new();
-    let needed = len.saturating_add(tail);
-    labels.try_reserve(crate::capacity::growth_capacity(len, needed))
-        .map_err(|_| integer_capacity_error(needed))?;
-    labels.extend((0..len).map(|i| start + i as i64));
-    Ok(labels)
+fn materialize_range(labels: RangeLabels, tail: usize) -> Result<Vec<i64>> {
+    let len = labels.len();
+    labels.materialize(crate::capacity::growth_capacity(len, len + tail))
 }
 
 /// Reserve before writing labels or order. A valid nominal Range can be wider
 /// than an explicit Vec can represent; capacity overflow is a normal error.
 fn reserve_integer_labels(labels: &mut crate::buffer::Buffer<i64>, count: usize) -> Result<()> {
-    labels.try_reserve(count).map_err(|_| integer_capacity_error(count))
-}
-
-#[cold]
-fn integer_capacity_error(count: usize) -> VolasError {
-    VolasError::Overflow(format!(
-        "cannot extend the integer index by {count} labels: allocation capacity exceeded"
-    ))
+    labels.try_reserve(count).map_err(|_| crate::capacity::reservation_error(count, "integer index labels"))
 }
 
 /// The first label `k` unlabelled rows take after the integer labels `labels`
@@ -868,15 +929,19 @@ fn integer_capacity_error(count: usize) -> VolasError {
 /// over the rows it retains ([`Index::continuation_clash`]). No rows (`k == 0`) take
 /// no label.
 fn continuation(labels: &[i64], k: usize) -> Result<i64> {
+    continuation_from(labels.last().copied(), k)
+}
+
+fn continuation_from(last: Option<i64>, k: usize) -> Result<i64> {
     let overflow = || {
         VolasError::Overflow(format!(
             "cannot continue the integer index past {} with {k} unlabelled rows",
-            labels.last().copied().unwrap_or(0)
+            last.unwrap_or(0)
         ))
     };
-    let next = match labels.last() {
-        Some(&last) if k > 0 => last.checked_add(1).ok_or_else(overflow)?,
-        Some(&last) => return Ok(last), // no rows: nothing continues
+    let next = match last {
+        Some(last) if k > 0 => last.checked_add(1).ok_or_else(overflow)?,
+        Some(last) => return Ok(last), // no rows: nothing continues
         None => 0,
     };
     let Some(span) = k.checked_sub(1) else { return Ok(next) };

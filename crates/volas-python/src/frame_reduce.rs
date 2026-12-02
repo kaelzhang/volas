@@ -336,6 +336,7 @@ impl PyDataFrame {
         // choose the same label, and their extrema need not follow time order.
         let labels = match index.kind() {
             IndexKind::Range { start, .. } => Column::i64(positions.iter().map(|&i| start + i as i64).collect()),
+            IndexKind::IntRange(_) => Column::i64(positions.iter().map(|&i| index.label_at(i).as_i64().unwrap()).collect()),
             IndexKind::Int64(v) => Column::i64(positions.iter().map(|&i| v[i]).collect()),
             IndexKind::Datetime(v, _) => Column::datetime(positions.iter().map(|&i| v[i]).collect()),
             IndexKind::Str(v) => Column::str(positions.iter().map(|&i| v.get(i).to_owned()).collect()),

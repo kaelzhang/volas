@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::slice::PySliceIndices;
 use pyo3::types::{PySlice, PyString};
 use volas_core::{
     fits, BinOp, BoolOp, CmpOp, Column, DType, Index, Series,
@@ -17,7 +16,8 @@ use crate::*;
 
 pub(crate) fn slice_series(s: &Series, slice: &Bound<'_, PySlice>) -> PyResult<PySeries> {
     let len = s.len();
-    let positions = strided(&slice_indices(slice, len)?);
+    let info = slice_indices(slice, len)?;
+    let positions = crate::frame_index::positional_slice(&info).positions()?;
     let index = Arc::new(s.index().take(&positions).map_err(pyerr)?);
     let data = s.data().take(&positions);
     Ok(PySeries {
@@ -464,12 +464,4 @@ pub(crate) fn series_logical(s: &Series, other: &Bound<'_, PyAny>, op: BoolOp) -
     };
     // Kleene three-valued logic, propagating volas.NA.
     col_to_series(s, s.data().logical(&rhs, op).map_err(pyerr)?)
-}
-
-/// The positions a resolved slice selects: exactly its `slicelength` positions, `step`
-/// apart from `start`. Counted, never walked to `stop`: a step past the length (Python
-/// clamps `10**30` to `isize::MAX`) reaches no second position, so no position is
-/// computed past the last one.
-pub(crate) fn strided(info: &PySliceIndices) -> Vec<usize> {
-    (0..info.slicelength).map(|k| (info.start + k as isize * info.step) as usize).collect()
 }

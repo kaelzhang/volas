@@ -205,6 +205,10 @@ impl PartialEq for Bitmap {
 pub struct Validity(Option<Arc<Bitmap>>);
 
 impl Validity {
+    pub(crate) fn all_missing(len: usize) -> Result<Self> {
+        let words = crate::repeat_rows(0, words_for(len), "validity words")?;
+        Ok(Self::from_bitmap(Bitmap::from_words(words, len, len)))
+    }
     /// A fully-present (dense) validity — no allocation.
     pub fn dense() -> Validity {
         Validity(None)

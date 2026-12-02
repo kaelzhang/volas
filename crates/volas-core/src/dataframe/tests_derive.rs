@@ -993,7 +993,7 @@ fn reusing_a_dropped_label_keeps_the_compacted_recursive_checkpoint() {
         Some(Index::new(None, crate::IndexKind::Int64(vec![1, 11].into())).unwrap())).unwrap();
     target.append_retaining(&rows, Retained { from: 4, shown: 6 }, &Replayed).unwrap();
     assert_eq!((target.origin(), target.height()), (4, 8));
-    assert_eq!(target.index().to_i64_labels(), vec![4, 5, 6, 7, 8, 9, 1, 11]);
+    assert_eq!(target.index().to_i64_labels().unwrap(), vec![4, 5, 6, 7, 8, 9, 1, 11]);
     assert_eq!(target.computed_checkpoint("ema").map(|cp| cp.at), Some(3));
     assert!(target.is_computed("ema"));
     assert_eq!(meta(&target, "ema").valid_rows, 6);

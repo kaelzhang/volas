@@ -331,6 +331,14 @@ A null string slot's bytes are unspecified in Arrow and are never read.
 A frame holds at most 2⁶⁰ − 1 rows (every row of an 8-byte cell then fits one allocation): a source
 with no columns names its row count without any buffer, and one past that bound raises `ValueError`.
 
+On a zero-column frame with a range index, slicing with a step and sorting by
+index preserve an implicit range, including descending ranges. Equality compares
+ranges without materializing labels. Operations that need per-row storage, such
+as `df.index`, `reset_index(drop=False)`, scalar column assignment, and
+`duplicated()`, raise `MemoryError` if the reservation fails. The text repr
+shows five head and five tail labels past 60 rows, with the shape in its footer.
+`to_string(max_rows=...)` uses the same truncation rules as for populated frames.
+
 - **data** the Arrow source — any object implementing `__arrow_c_stream__`.
 - **copy** keyword-only `bool = False`. `True` takes an owned snapshot, including multi-chunk sources. `False` borrows matching numeric and dense ns-datetime buffers. Arrow data is immutable. The producer and every alias must never write borrowed memory again while any imported object or view survives. Other layouts, and multi-chunk sources, copy.
 

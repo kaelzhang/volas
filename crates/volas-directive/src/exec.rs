@@ -27,8 +27,8 @@ pub fn execute(df: &DataFrame, node: &Ast) -> Result<Column> {
 
 pub(crate) fn execute_node(df: &DataFrame, node: &BoundNode) -> Result<Column> {
     match node {
-        Node::Scalar(Number::Int(v)) => Ok(Column::i64(vec![*v; df.height()])),
-        Node::Scalar(Number::Float(v)) => Ok(Column::f64(vec![*v; df.height()])),
+        Node::Scalar(Number::Int(v)) => Ok(Column::i64(volas_core::repeat_rows(*v, df.height(), "literal values")?)),
+        Node::Scalar(Number::Float(v)) => Ok(Column::f64(volas_core::repeat_rows(*v, df.height(), "literal values")?)),
         Node::Data(name) => Ok(df.column(name)?.clone()),
         Node::Name(name) => {
             if name.is_empty() {

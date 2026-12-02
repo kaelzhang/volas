@@ -236,7 +236,7 @@ impl PySeries {
         let vname = self.inner.name().map(str::to_owned).unwrap_or_else(|| "0".to_string());
         let df = volas_core::DataFrame::new(
             vec![label, vname],
-            vec![self.inner.index().to_column(), self.inner.data().clone()],
+            vec![self.inner.index().to_column().map_err(pyerr)?, self.inner.data().clone()],
             Some(Index::new(None, volas_core::IndexKind::Range { start: 0, len: h }).map_err(pyerr)?),
         )
         .map_err(pyerr)?;
@@ -249,7 +249,7 @@ impl PySeries {
     /// Sort by index labels (pandas `sort_index`).
     #[pyo3(signature = (ascending = true))]
     pub(crate) fn sort_index(&self, ascending: bool) -> PyResult<PySeries> {
-        let perm = self.inner.index().argsort(ascending);
+        let perm = self.inner.index().argsort(ascending).map_err(pyerr)?;
         let index = Arc::new(self.inner.index().take(&perm).map_err(pyerr)?);
         let data = self.inner.data().take(&perm);
         Ok(PySeries { inner: Series::new(self.inner.name().map(str::to_owned), data, index).map_err(pyerr)? })

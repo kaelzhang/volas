@@ -107,8 +107,8 @@ fn explicit_ranges_check_label_overflow() {
 #[test]
 fn range_extension_checks_overflow_without_mutating() {
     let mut index = Index::new(None, IndexKind::Range { start: i64::MAX, len: 1 }).unwrap();
-    assert_eq!(index.to_i64_labels(), vec![i64::MAX]);
-    assert_eq!(index.to_column().as_i64().unwrap(), &[i64::MAX]);
+    assert_eq!(index.to_i64_labels().unwrap(), vec![i64::MAX]);
+    assert_eq!(index.to_column().unwrap().as_i64().unwrap(), &[i64::MAX]);
     let before = index.clone();
     assert!(index.extend(&Index::new(None, IndexKind::Range { start: 0, len: 1 }).unwrap()).is_err());
     assert_eq!(index, before);
@@ -171,7 +171,7 @@ fn integer_extension_rejects_unmaterializable_range_without_mutation() {
     let mut integer = Index::new(None, IndexKind::Int64(vec![].into())).unwrap();
     let before = integer.clone();
     let result = integer.extend(&range);
-    assert!(matches!(result, Err(VolasError::Overflow(_))), "{result:?}");
+    assert!(matches!(&result, Err(VolasError::Memory(message)) if message.contains("integer index labels")), "{result:?}");
     assert_eq!(integer, before);
 }
 
@@ -191,7 +191,7 @@ fn zero_column_frame_rejects_unmaterializable_append_without_mutation() {
     let rows = DataFrame::new(vec![], vec![], Some(index)).unwrap();
     let mut target = DataFrame::new(vec![], vec![], Some(Index::new(None, IndexKind::Int64(vec![].into())).unwrap())).unwrap();
     let before = target.clone();
-    assert!(matches!(target.append(&rows), Err(VolasError::Overflow(_))));
+    assert!(matches!(target.append(&rows), Err(VolasError::Memory(message)) if message.contains("integer index labels")));
     assert!(target.equals(&before));
     assert_eq!((target.height(), target.index().len()), (0, 0));
 }
@@ -202,7 +202,7 @@ fn wide_range_to_integer_extension_rejects_capacity_without_mutation() {
     // one row under the capacity: its labels are reserved, which no allocation holds
     let mut index = Index::new(None, IndexKind::Range { start: 0, len: MAX_ROWS - 1 }).unwrap();
     let before = index.clone();
-    assert!(matches!(index.extend(&added), Err(VolasError::Overflow(_))));
+    assert!(matches!(index.extend(&added), Err(VolasError::Memory(message)) if message.contains("integer index labels")));
     assert_eq!(index, before);
     // at the capacity: one more row is more than a frame holds
     let mut index = Index::new(None, IndexKind::Range { start: 0, len: MAX_ROWS }).unwrap();
@@ -294,7 +294,7 @@ fn physical_column_extent_carries_positional_capacity() {
     let extent = column.extent();
     assert_eq!(extent.len(), 2);
     let index = Index::for_extent(extent);
-    assert_eq!(index.to_i64_labels(), [0, 1]);
+    assert_eq!(index.to_i64_labels().unwrap(), [0, 1]);
     let empty = Column::str(vec![]);
     assert!(Index::for_extent(empty.extent()).is_empty());
     assert!(Index::positional(usize::MAX).is_err());

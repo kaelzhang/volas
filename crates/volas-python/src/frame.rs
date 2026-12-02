@@ -659,7 +659,7 @@ impl PyDataFrame {
                         let ns = crate::convert::parse_ts_in_tz(&ts, &tz)?;
                         Index::new(None, volas_core::IndexKind::Datetime(vec![ns].into(), tz)).map_err(pyerr)?
                     }
-                    IndexKind::Int64(_) => {
+                    IndexKind::Int64(_) | IndexKind::IntRange(_) => {
                         Index::from_column(&crate::coerce::bar_scalar_to_column(&ts, DType::I64)?)
                             .map_err(pyerr)?
                     }

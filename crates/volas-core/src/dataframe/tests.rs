@@ -745,7 +745,7 @@
         assert_eq!((projected.width(), projected.height()), (0, 2));
         projected.set_column("replacement", Column::i64(vec![3, 4])).unwrap();
         assert!(Arc::ptr_eq(projected.index(), &shared));
-        assert_eq!(projected.index().to_i64_labels(), vec![10, 20]);
+        assert_eq!(projected.index().to_i64_labels().unwrap(), vec![10, 20]);
         assert_eq!(projected.index().name(), Some("time"));
         assert_eq!(projected.index().tz(), crate::Tz::fixed(3600).unwrap());
         assert_eq!(projected.column("replacement").unwrap().as_i64().unwrap(), &[3, 4]);
@@ -759,7 +759,7 @@
         let refused = projected.set_column("short", Column::i64(vec![99])).unwrap_err();
         assert!(matches!(&refused, VolasError::Shape(why) if why.contains("length 1 but frame height is 3")), "{refused}");
         assert_eq!((projected.width(), projected.height()), (0, 3));
-        assert_eq!(projected.index().to_i64_labels(), vec![10, 20, 30]);
+        assert_eq!(projected.index().to_i64_labels().unwrap(), vec![10, 20, 30]);
         // only a frame with neither rows nor columns takes its first column's length —
         // an empty one included, under the index it has
         let mut empty = DataFrame::new(vec![], vec![], None).unwrap();

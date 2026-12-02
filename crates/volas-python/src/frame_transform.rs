@@ -105,16 +105,21 @@ impl PyDataFrame {
         let df = view.as_ref();
         let cols = df.columns();
         let total = cols.len();
-        let keep: Vec<usize> = (0..df.height())
-            .filter(|&i| {
-                let nan = cols.iter().filter(|c| !c.is_valid(i)).count();
-                match how {
-                    "all" => nan < total.max(1),
-                    _ => nan == 0,
-                }
-            })
-            .collect();
-        self.derive_rows(&view, &RowSel::Positions(keep))
+        // A frame without columns keeps every row, as one range.
+        let rows = if total == 0 {
+            RowSel::Range(0, df.height())
+        } else {
+            RowSel::Positions((0..df.height())
+                .filter(|&i| {
+                    let nan = cols.iter().filter(|c| !c.is_valid(i)).count();
+                    match how {
+                        "all" => nan < total,
+                        _ => nan == 0,
+                    }
+                })
+                .collect())
+        };
+        self.derive_rows(&view, &rows)
     }
 
     /// Replace missing values with `value` in every column (pandas `fillna`),

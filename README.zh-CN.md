@@ -662,6 +662,8 @@ s.ewm(com=|span=|halflife=|alpha=, min_periods=0, adjust=True, ignore_na=False) 
 
 指数加权运算保留极小新权重的贡献，因此即使方差舍入为零，标准差和相关系数仍可返回可表示的结果。均值、无偏方差、标准差和协方差在连续缺失行中保持上次结果。`ignore_na=False` 时，下一笔有效观测使用衰减后的旧权重，即使权重本身已小于 float64 的表示范围。详见[窗口中心矩](docs/indicator-inputs.md#centred-moments)。
 
+零列帧保留行数。等差索引的步长切片保持隐式标签，按行创建结果所需的内存无法预留时抛出 `MemoryError`。
+
 `center=True` 会把每个窗口标在中心位置，因此会读取相对于标签而言的**未来** bar。这正是标注流程（labeling pass）需要的，也正是实盘信号绝不能做的；volas 在这里只为前者提供支持。
 
 基于时间的窗口（`rolling('5min')` / `timedelta`）是刻意不支持的。多时间框计算请维护**两个带 tf 的 DataFrame**（见[累积](docs/zh-CN/cumulation.md#累积与-datetimeindex)），并把每根 bar 都 `append` 到两者上；这才是受支持的逐 bar `O(lookback)` 设计。用窗口算术模拟更粗时间框，会在每根 bar 上重算全部内容。

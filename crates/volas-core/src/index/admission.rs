@@ -38,7 +38,7 @@ pub(super) struct ValidatedSlice<'a> {
 }
 
 enum Labels<'a> {
-    Range { start: i64, len: usize, unlabelled: bool },
+    Range { labels: RangeLabels, positional: bool, unlabelled: bool },
     Int64(&'a [i64]),
     Datetime(&'a [i64], &'a Tz),
     Str(StrCells<'a>),
@@ -47,7 +47,7 @@ enum Labels<'a> {
 impl ValidatedSlice<'_> {
     fn len(&self) -> usize {
         match &self.labels {
-            Labels::Range { len, .. } => *len,
+            Labels::Range { labels, .. } => labels.len(),
             Labels::Int64(v) | Labels::Datetime(v, _) => v.len(),
             Labels::Str(v) => v.len(),
         }
@@ -55,7 +55,11 @@ impl ValidatedSlice<'_> {
 
     pub(super) fn to_index(&self, name: Option<String>) -> Index {
         let kind = match &self.labels {
-            Labels::Range { start, len, .. } => IndexKind::Range { start: *start, len: *len },
+            Labels::Range { labels, positional: true, .. } => {
+                let (start, _, len) = labels.parts();
+                IndexKind::Range { start, len }
+            }
+            Labels::Range { labels, positional: false, .. } => IndexKind::IntRange(*labels),
             Labels::Int64(v) => IndexKind::Int64(v.to_vec().into()),
             Labels::Datetime(v, tz) => IndexKind::Datetime(v.to_vec().into(), (*tz).clone()),
             Labels::Str(v) => IndexKind::Str(v.iter().collect()),
@@ -161,10 +165,12 @@ impl Index {
         let end = end.max(start).min(self.len());
         let subset_order = |order: LabelOrder| if end - start <= 1 { LabelOrder::EMPTY } else { order };
         let (labels, order) = match &self.kind {
-            IndexKind::Range { start: first, .. } => (Labels::Range {
-                start: (*first as i128 + start as i128).min(i64::MAX as i128) as i64,
-                len: end - start, unlabelled: *first == 0 && start == 0,
-            }, LabelOrder::ascending(end - start)),
+            IndexKind::Range { .. } | IndexKind::IntRange(_) => {
+                let labels = self.range_labels().unwrap().slice(start, end);
+                let positional = matches!(&self.kind, IndexKind::Range { .. });
+                let unlabelled = start == 0 && self.is_unlabelled();
+                (Labels::Range { labels, positional, unlabelled }, labels.order())
+            }
             IndexKind::Int64(v) => {
                 let labels = &v[start..end];
                 let order = if self.order.increasing || self.order.decreasing || (start == 0 && end == self.len()) { self.order } else { LabelOrder::of(labels) };
@@ -214,20 +220,26 @@ impl Index {
         // index's are materialized as labels.
         admit_rows(self.len() + added)?;
         match &plan.labels.labels {
-            Labels::Range { len, unlabelled: true, .. } => {
+            Labels::Range { labels, unlabelled: true, .. } => {
+                let len = labels.len();
                 match &self.kind {
                     IndexKind::Range { start, len: held } => {
                         // The same range invariant as explicit construction.
                         validate_range(*start, held + len)?;
-                        if *len > 0 { plan.next = Some((*start as i128 + *held as i128) as i64); }
+                        if len > 0 { plan.next = Some((*start as i128 + *held as i128) as i64); }
                     }
-                    IndexKind::Int64(v) => {
-                        plan.next = Some(continuation(v, *len)?);
-                        if let Some(dup) = self.continuation_clash(*len, from..self.len()) {
+                    IndexKind::Int64(_) | IndexKind::IntRange(_) => {
+                        let last = match &self.kind {
+                            IndexKind::Int64(v) => v.last().copied(),
+                            IndexKind::IntRange(labels) => labels.last(),
+                            _ => unreachable!("integer kind admitted"), // LCOV_EXCL_LINE
+                        };
+                        plan.next = Some(continuation_from(last, len)?);
+                        if let Some(dup) = self.continuation_clash(len, from..self.len()) {
                             return Err(if matches!(mode, AppendMode::Extend) { duplicate_label_error("int64") }
                                 else { VolasError::Value(format!("cannot append unlabelled rows: the next label {dup} is already in the index (label the rows explicitly)")) });
                         }
-                        if from > 0 && self.continuation_clash(*len, 0..from).is_some() { compact = from; }
+                        if from > 0 && self.continuation_clash(len, 0..from).is_some() { compact = from; }
                     }
                     _ => unreachable!("kind admitted"), // LCOV_EXCL_LINE
                 }
@@ -246,10 +258,11 @@ impl Index {
             Labels::Int64(v) => {
                 for &label in *v { note_overlap(self.find_integer(label), &mut compact, from, shown, mode, "int64", || label.to_string())?; }
             }
-            Labels::Range { start, len, .. } => {
-                for k in 0..*len {
-                    let label = *start + k as i64;
-                    note_overlap(self.find_integer(label), &mut compact, from, shown, mode, "int64", || label.to_string())?;
+            Labels::Range { labels, .. } => {
+                let (dropped, retained) = self.range_overlaps(*labels, from);
+                if dropped { compact = from; }
+                if let Some((position, label)) = retained {
+                    note_overlap(Some(position), &mut compact, from, shown, mode, "int64", || label.to_string())?;
                 }
             }
             Labels::Str(v) => {
@@ -264,9 +277,43 @@ impl Index {
     fn find_integer(&self, label: i64) -> Option<usize> {
         match &self.kind {
             IndexKind::Range { start, len } => usize::try_from(label as i128 - *start as i128).ok().filter(|i| i < len),
+            IndexKind::IntRange(labels) => labels.position(label),
             IndexKind::Int64(v) => self.order.find(v.as_slice(), &label),
             _ => unreachable!("integer kind admission precedes label routing"), // LCOV_EXCL_LINE
         }
+    }
+
+    /// The discarded prefix may need compaction. Among retained matches, the
+    /// incoming range's first match determines the same error as row routing.
+    fn range_overlaps(&self, incoming: RangeLabels, from: usize) -> (bool, Option<(usize, i64)>) {
+        if let Some(held) = self.range_labels() {
+            let dropped = incoming.first_overlap(held.slice(0, from)).is_some();
+            let retained = incoming.first_overlap(held.slice(from, held.len()))
+                .map(|label| (held.position(label).unwrap(), label));
+            return (dropped, retained);
+        }
+        let IndexKind::Int64(held) = &self.kind else { unreachable!("integer kind admitted") }; // LCOV_EXCL_LINE
+        // A one-row append can use the stored index order directly.
+        if incoming.len() == 1 {
+            let label = incoming.at(0);
+            let position = self.order.find(held.as_slice(), &label);
+            return (position.is_some_and(|i| i < from), position.filter(|&i| i >= from).map(|i| (i, label)));
+        }
+        let Some(last) = incoming.last() else { return (false, None) };
+        let (lo, hi) = (incoming.at(0).min(last), incoming.at(0).max(last));
+        let (begin, end) = if self.order.increasing {
+            (held.partition_point(|&label| label < lo), held.partition_point(|&label| label <= hi))
+        } else if self.order.decreasing {
+            (held.partition_point(|&label| label > hi), held.partition_point(|&label| label >= lo))
+        } else {
+            (0, held.len())
+        };
+        let from = from.clamp(begin, end);
+        let dropped = held[begin..from].iter().any(|&label| incoming.position(label).is_some());
+        let retained = held[from..end].iter().enumerate().filter_map(|(i, &label)| {
+            incoming.position(label).map(|rank| (rank, (from + i, label)))
+        }).min_by_key(|&(rank, _)| rank).map(|(_, hit)| hit);
+        (dropped, retained)
     }
 
     #[inline]
@@ -277,13 +324,17 @@ impl Index {
             (IndexKind::Range { start: a, .. }, IndexKind::Range { start: b, .. }) => *a as i128 + at as i128 == *b as i128 + row as i128,
             (IndexKind::Range { start, .. }, IndexKind::Int64(b)) => *start as i128 + at as i128 == b[row] as i128,
             (IndexKind::Int64(a), IndexKind::Range { start, .. }) => a[at] as i128 == *start as i128 + row as i128,
+            (IndexKind::IntRange(_), _) | (_, IndexKind::IntRange(_)) => self.label_at(at) == other.label_at(row),
             _ => false,
         }
     }
 
     fn check_new_rows(&self, other: &Index) -> Result<()> {
         let mut previous = self.len().checked_sub(1).map(|i| self.label_at(i));
-        for k in 0..other.len() {
+        // Two labels prove the direction of any arithmetic range. Check the
+        // cross-boundary and first internal pair using the usual error owner.
+        let check = if other.range_labels().is_some() { other.len().min(2) } else { other.len() };
+        for k in 0..check {
             let label = other.label_at(k);
             if let Some(p) = &previous {
                 if !matches!((p, &label), (Label::I64(a), Label::I64(b)) if a < b) {
@@ -299,10 +350,9 @@ impl Index {
     /// first row repeats the last, so its checked tail has explicit labels.
     /// Changing Range storage here preserves exactly the same validated labels.
     pub(crate) fn prepare_replacement(&mut self, plan: &AppendPlan<'_>) -> Result<()> {
-        if let IndexKind::Range { start, len } = self.kind {
-            self.kind = IndexKind::Int64(materialize_range(start, len, plan.appended())?.into());
-        }
-        if let IndexKind::Int64(values) = &mut self.kind {
+        if let Some(labels) = self.range_labels() {
+            self.kind = IndexKind::Int64(materialize_range(labels, plan.appended())?.into());
+        } else if let IndexKind::Int64(values) = &mut self.kind {
             reserve_integer_labels(values, plan.appended())?;
         }
         Ok(())
@@ -331,23 +381,26 @@ impl Index {
                 self.order = joined_order(order, a.cells().last(), plan.labels.order, b.first(), a.is_empty(), b.is_empty());
                 a.extend(b.iter());
             }
-            (IndexKind::Int64(a), Labels::Range { start, unlabelled, .. }) => {
-                let next = if unlabelled { plan.next.unwrap() } else { start };
+            (IndexKind::Int64(a), Labels::Range { labels, .. }) => {
+                let labels = plan.next.map_or(labels, |next| RangeLabels::unit(next, added));
                 reserve_integer_labels(a, added)?;
-                let added_order = LabelOrder { increasing: true, decreasing: added <= 1 };
-                self.order = joined_order(order, a.last(), added_order, (added > 0).then_some(&next), a.is_empty(), added == 0);
-                a.extend((0..added).map(|k| next + k as i64));
+                self.order = joined_order(order, a.last(), labels.order(), (added > 0).then(|| labels.at(0)).as_ref(), a.is_empty(), added == 0);
+                a.extend(labels.iter());
             }
-            (IndexKind::Range { start, len }, labels) => {
-                let last = (*len > 0).then(|| *start + (*len - 1) as i64);
-                let mut values = materialize_range(*start, *len, added)?;
+            (kind @ (IndexKind::Range { .. } | IndexKind::IntRange(_)), labels) => {
+                let held = kind.range_labels().unwrap();
+                let mut values = materialize_range(held, added)?;
                 let first = match labels {
                     Labels::Int64(v) => { values.extend_from_slice(v); v.first().copied() }
-                    Labels::Range { start, .. } => { values.extend((0..added).map(|k| start + k as i64)); (added > 0).then_some(start) }
+                    Labels::Range { labels, .. } => {
+                        let labels = plan.next.map_or(labels, |next| RangeLabels::unit(next, added));
+                        labels.extend_at(&mut values, 0..labels.len());
+                        (added > 0).then(|| labels.at(0))
+                    }
                     _ => unreachable!("kind admitted"), // LCOV_EXCL_LINE
                 };
-                self.order = joined_order(order, last.as_ref(), plan.labels.order, first.as_ref(), *len == 0, added == 0);
-                self.kind = IndexKind::Int64(values.into());
+                self.order = joined_order(order, held.last().as_ref(), plan.labels.order, first.as_ref(), held.len() == 0, added == 0);
+                *kind = IndexKind::Int64(values.into());
             }
             _ => unreachable!("kind admitted"), // LCOV_EXCL_LINE
         }

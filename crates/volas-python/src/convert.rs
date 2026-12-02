@@ -641,6 +641,7 @@ pub(crate) fn label_to_py(py: Python<'_>, index: &Index, i: usize) -> PyResult<P
             .map(|v| v.into_any()),
         IndexKind::Int64(v) => v[i].into_pyobject(py).unwrap().into_any().unbind(),
         IndexKind::Range { start, .. } => (start + i as i64).into_pyobject(py).unwrap().into_any().unbind(),
+        IndexKind::IntRange(_) => index.label_at(i).as_i64().unwrap().into_pyobject(py).unwrap().into_any().unbind(),
         IndexKind::Str(v) => v.get(i).into_pyobject(py).unwrap().into_any().unbind(),
     })
 }
@@ -846,17 +847,8 @@ pub(crate) fn index_values<'py>(py: Python<'py>, index: &Index) -> PyResult<Boun
             let arr = v.to_vec().into_pyarray(py);
             Ok(arr.call_method1("astype", ("datetime64[ns]",))?)
         }
-        IndexKind::Int64(v) => Ok(v.to_vec().into_pyarray(py).into_any()),
-        IndexKind::Range { start, len } => {
-            // No memory backs a range's labels: reserve them fallibly (a zero-column
-            // frame may be far taller than memory holds).
-            let mut labels = Vec::new();
-            labels.try_reserve_exact(*len).map_err(|e| {
-                pyo3::exceptions::PyMemoryError::new_err(format!("cannot hold the {len} labels of the index: {e}"))
-            })?;
-            labels.extend((0..*len).map(|i| *start + i as i64));
-            Ok(labels.into_pyarray(py).into_any())
-        }
+        IndexKind::Int64(_) | IndexKind::Range { .. } | IndexKind::IntRange(_) =>
+            Ok(index.to_i64_labels().map_err(pyerr)?.into_pyarray(py).into_any()),
         IndexKind::Str(v) => {
             let list = PyList::new(py, v.iter())?;
             let kwargs = PyDict::new(py);

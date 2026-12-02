@@ -17,7 +17,8 @@
 //! - a **column** is `(dtype, values, valid)`: the dtype name; a NumPy array of the
 //!   stored values (`datetime64[ns]` as its int64 nanoseconds, `str` as a list); and
 //!   `None` or a bool array, `False` where the cell is missing (int / bool / str);
-//! - an **index** is `{"kind", "name", ...}`: `"range"` (`start`, `len`), `"int64"`
+//! - an **index** is `{"kind", "name", ...}`: `"range"` (`start`, `len`),
+//!   `"integer_range"` (`start`, `step`, `len`), `"int64"`
 //!   (`labels`), `"str"` (`labels`) or `"datetime"` (`labels` int64 nanoseconds, `tz`);
 //! - a **zone** is `None` (naive), or its name (`"UTC"`, `"+08:00"`, an IANA key — the
 //!   reader resolves the key in its own timezone database).
@@ -187,6 +188,13 @@ fn index_state<'py>(py: Python<'py>, index: &Index) -> PyResult<Bound<'py, PyDic
             state.set_item("start", start)?;
             state.set_item("len", len)?;
         }
+        IndexKind::IntRange(labels) => {
+            let (start, step, len) = labels.parts();
+            state.set_item("kind", "integer_range")?;
+            state.set_item("start", start)?;
+            state.set_item("step", step)?;
+            state.set_item("len", len)?;
+        }
         IndexKind::Int64(labels) => {
             state.set_item("kind", "int64")?;
             state.set_item("labels", labels.to_vec().into_pyarray(py))?;
@@ -207,14 +215,17 @@ fn index_state<'py>(py: Python<'py>, index: &Index) -> PyResult<Bound<'py, PyDic
 fn index_from_state(state: &Bound<'_, PyAny>) -> PyResult<Index> {
     let state = state.cast::<PyDict>()?;
     let labels = || words::<i64>(&entry(state, "labels")?, "the index labels", "int64");
+    let name = entry(state, "name")?.extract()?;
     let kind = match entry(state, "kind")?.extract::<String>()?.as_str() {
         "range" => IndexKind::Range { start: entry(state, "start")?.extract()?, len: entry(state, "len")?.extract()? },
+        "integer_range" => return Index::integer_range(name, entry(state, "start")?.extract()?,
+            entry(state, "step")?.extract()?, entry(state, "len")?.extract()?).map_err(pyerr),
         "int64" => IndexKind::Int64(labels()?.into()),
         "str" => IndexKind::Str(entry(state, "labels")?.extract::<Vec<String>>()?.into()),
         "datetime" => IndexKind::Datetime(labels()?.into(), tz_from_state(state.py(), &entry(state, "tz")?)?),
         other => return Err(malformed(&format!("index kind {other:?}"))),
     };
-    Index::new(entry(state, "name")?.extract()?, kind).map_err(pyerr)
+    Index::new(name, kind).map_err(pyerr)
 }
 
 /// The columns and index of `frame` into `state`: `names`, `columns`, `index`.
@@ -251,6 +262,7 @@ fn error_state(error: &VolasError) -> (&'static str, String) {
         VolasError::Index(m) => ("index", m.clone()),
         VolasError::Key(m) => ("key", m.clone()),
         VolasError::Overflow(m) => ("overflow", m.clone()),
+        VolasError::Memory(m) => ("memory", m.clone()),
         VolasError::Parse(m) => ("parse", m.clone()),
         // no computation raises an I/O error; one would read back as its text
         VolasError::Value(_) | VolasError::Io(_) => ("value", match error {
@@ -268,6 +280,7 @@ fn error_from_state((kind, message): (String, String)) -> VolasError {
         "index" => VolasError::Index(message),
         "key" => VolasError::Key(message),
         "overflow" => VolasError::Overflow(message),
+        "memory" => VolasError::Memory(message),
         "parse" => VolasError::Parse(message),
         _ => VolasError::Value(message),
     }
@@ -600,6 +613,7 @@ mod tests {
             VolasError::Key("k".into()),
             VolasError::Value("v".into()),
             VolasError::Overflow("o".into()),
+            VolasError::Memory("allocation".into()),
             VolasError::Parse("p".into()),
         ] {
             let (kind, message) = error_state(&error);

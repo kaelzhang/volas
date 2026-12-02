@@ -680,8 +680,7 @@ difference of two timestamps is an `np.timedelta64` scalar.
 
 ### Index limitations
 
-The index is deliberately a **single level** of one homogeneous label type. Relative
-to pandas, volas does **not** support:
+The index has one level and one label type. It keeps pandas `RangeIndex` implicit through stepped slicing and `to_pandas`. Reading `df.index` materializes a NumPy array and raises `MemoryError` if its storage cannot be reserved. Relative to pandas, volas does **not** support:
 
 - **`MultiIndex`** (hierarchical / multi-level indexes), on rows *or* columns —
   columns are a flat list of unique string names.
@@ -694,12 +693,10 @@ to pandas, volas does **not** support:
   pairing of two labelled operands — arithmetic, comparisons, `where` / `mask`
   conditions, `df[mask] = v` cell masks (whose columns pair by name), a Series
   assigned to a column (`df[col] = s`), `corr` / `cov` and the pairwise window
-  statistics: the labels must be
-  equal (the same instants; the index name and display zone are ignored), and a
-  tz-naive index never pairs with a tz-aware one.
+  statistics: the labels must be equal (the same instants, regardless of index
+  name and display zone), and a tz-naive index never pairs with a tz-aware one.
 - **Duplicate labels** — a label names one row (see the append rule above).
-  Construction and row derivation reject repeated labels, including a gather that
-  selects the same row twice.
+  Construction and row derivation reject repeated labels, including a gather that selects the same row twice.
 - **Unordered datetime labels or NaT index labels** — datetime indexes strictly
   increase and contain no NaT. Reverse slices (`df.iloc[::-1]`, `df.loc[::-1]`),
   descending index sorting and value sorting that reverses datetime labels raise

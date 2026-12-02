@@ -18,7 +18,7 @@ NAMES = ('entry_budget::explicit_export_queries_missing_only_when_needed',
 
 def test_driver_accepts_all_required_tests():
     DRIVER.check_discovered('\n'.join(f'{name}: test' for name in NAMES))
-    DRIVER.check_executed('\n'.join(f'test {name} ... ok' for name in NAMES))
+    DRIVER.check_executed('\n'.join(f'test {name} ... ok' for name in NAMES), set(NAMES))
 
 
 @pytest.mark.parametrize('listing', ['', f'{NAMES[0]}: test',
@@ -32,7 +32,7 @@ def test_driver_rejects_missing_tests(listing):
 def test_driver_rejects_ignored_failed_and_zero_execution(status):
     output = '\n'.join(f'test {name} ... {status}' for name in NAMES)
     with pytest.raises(RuntimeError, match='required'):
-        DRIVER.check_executed(output)
+        DRIVER.check_executed(output, set(NAMES))
 
 
 @pytest.mark.parametrize('execution', [
@@ -71,3 +71,19 @@ def test_embed_link_arguments_apply_only_to_final_test(monkeypatch, tmp_path):
     assert any(arg.endswith('.o') for arg in final)
     assert 'link-arg=-lpython-test' in final
     assert options['owned'] is env
+
+
+def test_driver_runs_every_discovered_binding_unit_test(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(DRIVER, 'interpreter_environment', lambda: {})
+    monkeypatch.setattr(DRIVER, 'build', lambda *_: 'cargo-test-executable')
+    names = (*NAMES, 'numpy_export::tests::a_shape_is_admitted_while_its_bytes_fit_numpy')
+
+    def run(command, **_):
+        assert 'entry_budget::' not in command
+        if '--list' in command:
+            return '\n'.join(f'{name}: test' for name in names)
+        return '\n'.join(f'test {name} ... ok' for name in names)
+
+    monkeypatch.setattr(DRIVER, 'run', run)
+    DRIVER.main()

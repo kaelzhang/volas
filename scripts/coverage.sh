@@ -53,9 +53,9 @@ RELEASE_WHEEL="$("$PYTHON" scripts/build_install.py save "$RELEASE_SNAPSHOT")"
 # ignores the other).
 export MallocPreScribble=1 MALLOC_PERTURB_=170
 
-# Budget tests inspect existing buffer facts and allocations in the real bindings.
+# Run the binding's library unit tests, including the entry-point budgets.
 # Link their executable to Python without changing the extension-module feature.
-echo ">> Python entry-point behaviour budgets..."
+echo ">> volas-python library unit tests..."
 "$PYTHON" scripts/test_python_budgets.py
 
 # Locate the LLVM tools shipped with the active toolchain (llvm-tools-preview).

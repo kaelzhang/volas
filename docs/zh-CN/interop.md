@@ -85,7 +85,7 @@ polars 经同一协议读取这个 frame：`polars.from_dataframe(df)`。
 
 ### df.to_pandas(dtype_backend='numpy') -> pandas.DataFrame
 
-导出为 `pandas.DataFrame`（pandas 仅在此处惰性 import——它不是运行时依赖）。`DatetimeIndex` 可往返；反向桥接是 [`DataFrame.from_pandas`](#dataframefrom_pandaspdf---dataframe)。
+导出为 `pandas.DataFrame`（pandas 仅在此处惰性 import——它不是运行时依赖）。`DatetimeIndex` 可往返，`RangeIndex` 连同步长隐式导入和导出。反向桥接是 [`DataFrame.from_pandas`](#dataframefrom_pandaspdf---dataframe)。
 
 - **dtype_backend?** `str = 'numpy'` 缺失值如何带入 pandas：
   - `'numpy'`——生态兼容性最好的形式：带缺失值的 int 列变成 `float64` + `NaN`（与 `pandas.Int64.to_numpy()` 一致）；带缺失值的 bool 列变成 masked `boolean`（`pd.NA`），绝不会是会被当作真值的 `NaN`。

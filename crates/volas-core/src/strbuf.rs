@@ -30,6 +30,17 @@ pub struct StrBuffer {
 }
 
 impl StrBuffer {
+    pub(crate) fn repeat(cell: &str, count: usize) -> Result<Self> {
+        let offsets = crate::reserve_rows(count + 1, "string offsets")?;
+        let data = crate::reserve_rows(cell.len().saturating_mul(count), "string bytes")?;
+        let mut builder = StrBufferBuilder { offsets, data };
+        builder.offsets.push(0);
+        for _ in 0..count {
+            builder.push(cell);
+        }
+        Ok(builder.finish())
+    }
+
     /// Build from owned `String`s.
     #[inline]
     pub fn from_vec(v: Vec<String>) -> Self {
