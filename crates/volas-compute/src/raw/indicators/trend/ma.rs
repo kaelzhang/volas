@@ -384,7 +384,7 @@ fn vwma_rows<const BANDED: bool>(close: &[f64], volume: &[f64], period: usize, o
                 }
                 [pv, vv] = reanchor(i);
             }
-            out.set(i, vwma_value([pv.value(), vv.value()]));
+            out.set(i, vwma_settled(close, volume, period, i, [pv.value(), vv.value()], vv.is_exact()));
         }
         states.record(i, n, |out| Slide::append_components(out, [pv, vv], 0, origin + i + 1));
     }
@@ -411,15 +411,12 @@ fn vwma_rows<const BANDED: bool>(close: &[f64], volume: &[f64], period: usize, o
                 }
                 [pv, vv] = reanchor(i);
             }
-            out.set(i, vwma_value([pv.value(), vv.value()]));
+            out.set(i, vwma_settled(close, volume, period, i, [pv.value(), vv.value()], vv.is_exact()));
         }
         states.record(end - 1, n, |out| Slide::append_components(out, [pv, vv], 0, origin + end));
         start = end;
     }
-    if pv.value().is_finite() && vv.value().is_finite() {
-        return out.finish();
-    }
-    vwma_nonfinite(close, volume, period, origin, out, states)
+    out.finish()
 }
 
 #[inline(always)]
@@ -435,18 +432,31 @@ fn vwma_nonfinite(close: &[f64], volume: &[f64], period: usize, origin: usize, m
     states.restart();
     // A non-finite bar entered: window-local careful path (see `crate::guard`).
     crate::guard::window_sums_pass(n, period, Order::AddDrop, origin, |i| vwma_terms(close[i], volume[i]), |i, s| {
-        out.set(i, vwma_settled(close, volume, period, i, s));
+        out.set(i, vwma_settled(close, volume, period, i, s, false));
     }, states);
     out.finish()
 }
 
-/// A window's VWMA from its sums, or from the original rows if a product or
-/// sum could not be represented before forming the quotient.
-#[inline]
-fn vwma_settled(close: &[f64], volume: &[f64], period: usize, i: usize, sums: [f64; 2]) -> f64 {
-    let value = vwma_value(sums);
-    if (sums[0].is_finite() && sums[1].is_finite() && value.is_finite()) || i + 1 < period {
+/// Read a full window. A finite, nonzero quotient proves both sums are finite.
+/// Even an exact pair of accumulator words can round to infinity when read.
+#[inline(always)]
+fn vwma_settled(close: &[f64], volume: &[f64], period: usize, i: usize, [pv, vv]: [f64; 2], exact_volume: bool) -> f64 {
+    let value = pv / vv;
+    if value != 0.0 && value.is_finite() {
         value
+    } else {
+        vwma_recover_value(close, volume, period, i, vv, value, exact_volume)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn vwma_recover_value(close: &[f64], volume: &[f64], period: usize, i: usize, vv: f64, value: f64, exact_volume: bool) -> f64 {
+    if value == 0.0 && vv.is_finite() {
+        value
+    } else if vv == 0.0 && exact_volume {
+        // A zero subtotal from exact words needs no window scan.
+        f64::NAN
     } else {
         vwma_wide(close, volume, period, i)
     }
@@ -465,12 +475,6 @@ fn vwma_wide(close: &[f64], volume: &[f64], period: usize, i: usize) -> f64 {
     let pv = wide_average(rows.clone().map(|j| Wide::of(close[j]).mul(volume_at(j))), 1);
     let vv = wide_average(rows.map(volume_at), 1);
     if vv.is_zero() { f64::NAN } else { pv.div(vv).value() }
-}
-
-/// VWMA from its window's `[Σc·v, Σv]`: NaN for a zero volume.
-#[inline]
-fn vwma_value([pv, vv]: [f64; 2]) -> f64 {
-    if vv != 0.0 { pv / vv } else { f64::NAN }
 }
 
 /// Arnaud Legoux Moving Average (TradingView `ta.alma`): a Gaussian-weighted
@@ -743,8 +747,8 @@ pub fn vwma_step(
     let mut slide = Slide::<2>::from_state(state)?.counting(Order::AddDrop, period, row, |j| all_finite(term(j)).1)?;
     let value = match slide.row(Order::AddDrop, period, row, |j| all_finite(term(j))) {
         Window::Partial => f64::NAN,
-        Window::Sums(s) => vwma_settled(close, volume, period, row, s.map(|c| c.value())),
-        Window::Bad => vwma_settled(close, volume, period, row, own_sums(row + 1 - period..=row, term)),
+        Window::Sums(s) => vwma_settled(close, volume, period, row, s.map(|c| c.value()), s[1].is_exact()),
+        Window::Bad => vwma_settled(close, volume, period, row, own_sums(row + 1 - period..=row, term), false),
     };
     slide.write_state(next);
     Some(value)
