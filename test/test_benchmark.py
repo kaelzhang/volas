@@ -733,7 +733,7 @@ def test_window_covariance(benchmark, mode):
     benchmark(window.cov, right)
 
 
-@pytest.mark.parametrize('mode', ['std', 'var', 'cov', 'corr'], ids=lambda mode: f'{mode}-volas')
+@pytest.mark.parametrize('mode', ['std', 'var', 'cov', 'corr', 'mean'], ids=lambda mode: f'{mode}-volas')
 def test_ewm_moment(benchmark, mode):
     left, right = _moment_columns(100_000)
     method = getattr(left.ewm(span=20), mode)

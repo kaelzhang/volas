@@ -207,10 +207,12 @@ deviation product. Recursive EWM means also carry contributions at the wider sca
 for these weights. EWM variance and covariance round at the output, including to
 signed zero below half the smallest subnormal. Standard deviation takes the square
 root before that rounding, and correlation uses the retained moments directly.
-During a run of missing rows, unbiased EWM moments hold the previous result.
+During a run of missing rows, EWM means and unbiased moments hold the previous result.
 With `ignore_na=False`, all weights still decay by the same factor and the
-debiasing factor stays constant. The next observation uses the decayed weights
-and their pairwise products, even when the old total weight is below float64 range.
+debiasing factor stays constant. The next observation uses the decayed weights,
+even when the old total weight is below float64 range. The mean applies the old
+weight to the prior mean before rounding to float64. Unbiased moments also retain
+the pairwise weight products at the wider scale.
 
 ### Arithmetic that leaves the float range on the way
 

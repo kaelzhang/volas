@@ -1,4 +1,4 @@
-//! Exponentially weighted moments on pairwise-present rows. The fast recurrence
+//! Exponentially weighted means and moments on present rows. The fast recurrence
 //! uses native floats and transfers the live state to a wider exponent range
 //! before tiny weights, out-of-band observations or decay can erase a moment.
 
@@ -10,7 +10,7 @@ use crate::missing::is_missing;
 // At the bottom of the ordinary input band, a distinct float can be 2^-433
 // away. Two such deviations weighted by at least 2^-156 have a normal
 // product, since -156 - 2*433 = -1022.
-pub(super) const MIN_MOMENT_WEIGHT: f64 = f64::from_bits((1023 - 156) << 52);
+const MIN_MOMENT_WEIGHT: f64 = f64::from_bits((1023 - 156) << 52);
 // The smallest nonzero 1 - alpha. The native moment guard allows for this
 // much decay of a carried moment in one update.
 const MIN_DECAY: f64 = f64::from_bits((1023 - 53) << 52);
@@ -22,6 +22,29 @@ struct Weights {
     adjust: bool,
     ignore_na: bool,
     minimum: usize,
+}
+
+impl Weights {
+    fn new(alpha: f64, adjust: bool, ignore_na: bool, min_periods: usize) -> Self {
+        Self { decay: 1.0 - alpha, new: if adjust { 1.0 } else { alpha },
+            adjust, ignore_na, minimum: min_periods.max(1) }
+    }
+
+    #[inline(always)]
+    fn decayed<T: Number>(self, weight: T) -> T {
+        weight * T::from(self.decay)
+    }
+
+    #[inline(always)]
+    fn decays_gap(self, observations: usize) -> bool {
+        !self.ignore_na && observations != 0
+    }
+
+    #[inline(always)]
+    fn mean_new_weight<T: Number>(self, old: T) -> T {
+        // pandas uses the complement for its com=1 recursive mean.
+        if self.new == 0.5 { T::from(1.0) - old } else { T::from(self.new) }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -85,12 +108,12 @@ impl<T: Number> State<T> {
     #[inline(always)]
     fn decay(&mut self, w: Weights) {
         self.cross_weight = self.cross_weight * T::from(w.decay * w.decay);
-        self.weight = self.weight * T::from(w.decay);
+        self.weight = w.decayed(self.weight);
     }
 
     #[inline(always)]
     fn skip(&mut self, w: Weights) {
-        if !w.ignore_na && self.observations != 0 {
+        if w.decays_gap(self.observations) {
             self.decay(w);
         }
     }
@@ -180,7 +203,7 @@ fn run<const CORRELATION: bool>(x: &[f64], y: &[f64], w: Weights, moment: Moment
 fn gap_fits_native(weight: f64, observations: usize, w: Weights) -> bool {
     // Check the old weight at the next observation. Pass scalars so the native
     // moment state can stay in registers across ordinary rows.
-    w.ignore_na || w.decay == 0.0 || observations == 0 || weight * (w.decay * w.decay) >= MIN_DECAY
+    !w.decays_gap(observations) || w.decay == 0.0 || weight * (w.decay * w.decay) >= MIN_DECAY
 }
 
 impl State<f64> {
@@ -208,12 +231,75 @@ fn extend<const CORRELATION: bool>(out: &mut Vec<f64>, x: &[f64], y: &[f64], mut
     }
 }
 
+/// pandas `ewm(...).mean()` in both adjustment and missing-row modes.
+/// When gaps count, retain the decayed weight until it can be applied to the
+/// prior mean, even if the weight alone is outside the float64 range.
+pub fn ewm_mean(data: &[f64], alpha: f64, adjust: bool, ignore_na: bool, min_periods: usize) -> Result<Vec<f64>, WindowError> {
+    validate_alpha(alpha)?;
+    let w = Weights::new(alpha, adjust, ignore_na, min_periods);
+    if w.new < MIN_MOMENT_WEIGHT {
+        return Ok(tiny_weight_mean(data, w));
+    }
+
+    let mut out = Vec::with_capacity(data.len());
+    let (mut mean, mut weight, mut observations) = (f64::NAN, 1.0, 0);
+    for (row, &x) in data.iter().enumerate() {
+        if !is_missing(x) {
+            observations += 1;
+            if observations == 1 {
+                mean = x;
+            } else {
+                let old = w.decayed(weight);
+                if mean != x {
+                    let new = w.mean_new_weight(old);
+                    let weighted = |[mean, x]: [f64; 2]| (old * mean + new * x) / (old + new);
+                    let next = weighted([mean, x]);
+                    // The weighted sum can overflow even when the mean fits.
+                    mean = if next.is_finite() { next } else { crate::range::widened([mean, x], 1, weighted) };
+                }
+                weight = if w.adjust { old + w.new } else { 1.0 };
+            }
+        } else if w.decays_gap(observations) {
+            if !gap_fits_native(weight, observations, w) {
+                extend_mean(&mut out, &data[row..], mean.into(), weight.into(), observations, w);
+                break;
+            }
+            weight = w.decayed(weight);
+        }
+        out.push(if observations >= w.minimum { mean } else { f64::NAN });
+    }
+    Ok(out)
+}
+
+#[cold]
+#[inline(never)]
+fn extend_mean(out: &mut Vec<f64>, data: &[f64], mut mean: Wide, mut weight: Wide, mut observations: usize, w: Weights) {
+    // Promotion occurs on a counted gap after at least one observation.
+    let mut value = out[out.len() - 1];
+    for &x in data {
+        if is_missing(x) {
+            weight = w.decayed(weight);
+        } else {
+            observations += 1;
+            let x = Wide::from(x);
+            let old = w.decayed(weight);
+            let new = w.mean_new_weight(old);
+            let total = old + new;
+            if mean != x {
+                mean = (old * mean + new * x) / total;
+            }
+            weight = if w.adjust { total } else { Wide::from(1.0) };
+            value = if observations >= w.minimum { mean.to_float() } else { f64::NAN };
+        }
+        out.push(value);
+    }
+}
+
 /// A recursive mean whose new weight may be too small to accumulate in float64.
 #[cold]
 #[inline(never)]
-pub(super) fn tiny_weight_mean(data: &[f64], alpha: f64, min_periods: usize) -> Vec<f64> {
-    let weight = Wide::from(alpha);
-    let minimum = min_periods.max(1);
+fn tiny_weight_mean(data: &[f64], w: Weights) -> Vec<f64> {
+    let weight = Wide::from(w.new);
     let mut mean = Wide::default();
     let mut count = 0;
     data.iter().map(|&x| {
@@ -223,15 +309,14 @@ pub(super) fn tiny_weight_mean(data: &[f64], alpha: f64, min_periods: usize) -> 
             mean = if count == 0 { x } else { mean + weight * (x - mean) };
             count += 1;
         }
-        if count >= minimum { mean.to_float() } else { f64::NAN }
+        if count >= w.minimum { mean.to_float() } else { f64::NAN }
     }).collect()
 }
 
 fn moments(x: &[f64], y: &[f64], alpha: f64, adjust: bool, ignore_na: bool, min_periods: usize, moment: Moment) -> Result<Vec<f64>, WindowError> {
     validate_alpha(alpha)?;
     validate_pair(x, y)?;
-    let w = Weights { decay: 1.0 - alpha, new: if adjust { 1.0 } else { alpha },
-        adjust, ignore_na, minimum: min_periods.max(1) };
+    let w = Weights::new(alpha, adjust, ignore_na, min_periods);
     Ok(if matches!(moment, Moment::Correlation) { run::<true>(x, y, w, moment) }
         else { run::<false>(x, y, w, moment) })
 }

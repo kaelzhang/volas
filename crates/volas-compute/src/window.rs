@@ -13,7 +13,7 @@
 mod params;
 mod range;
 mod ewm;
-pub use ewm::{ewm_corr, ewm_cov, ewm_std, ewm_var};
+pub use ewm::{ewm_corr, ewm_cov, ewm_mean, ewm_std, ewm_var};
 pub use params::{validate_alpha, validate_window, WindowError};
 use params::{validate_pair, validate_quantile, validate_rank};
 
@@ -733,64 +733,6 @@ pub fn corr(x: &[f64], y: &[f64], window: usize, min_periods: usize) -> Result<V
 }
 
 // --- exponentially weighted ----------------------------------------------------
-
-/// pandas `ewm(...).mean()` — both `adjust` modes, both `ignore_na` modes
-/// (ports the pandas `ewm` kernel: with `ignore_na=False` the old weight keeps
-/// decaying across a missing row; with `True` a gap is invisible).
-pub fn ewm_mean(
-    data: &[f64],
-    alpha: f64,
-    adjust: bool,
-    ignore_na: bool,
-    min_periods: usize,
-) -> Result<Vec<f64>, WindowError> {
-    validate_alpha(alpha)?;
-    if !adjust && alpha < ewm::MIN_MOMENT_WEIGHT {
-        return Ok(ewm::tiny_weight_mean(data, alpha, min_periods));
-    }
-    Ok({
-        let old_wt_factor = 1.0 - alpha;
-        let new_wt = if adjust { 1.0 } else { alpha };
-        let mut avg = f64::NAN;
-        let mut old_wt = 1.0;
-        let mut nobs = 0usize;
-        data.iter()
-            .map(|&x| {
-                let is_obs = !crate::missing::is_missing(x);
-                nobs += is_obs as usize;
-                if !avg.is_nan() {
-                    if is_obs || !ignore_na {
-                        old_wt *= old_wt_factor;
-                        if is_obs {
-                            if avg != x {
-                                // pandas 3 uses the complement of the decayed weight
-                                // for its com=1 recursive mean, including across gaps.
-                                let wt = if !adjust && alpha == 0.5 { 1.0 - old_wt } else { new_wt };
-                                let weighted = |[avg, x]: [f64; 2]| (old_wt * avg + wt * x) / (old_wt + wt);
-                                let next = weighted([avg, x]);
-                                // finite values whose weighted sum overflows: weighted
-                                // scaled into range (a mean never exceeds its values)
-                                avg = if next.is_finite() { next } else { crate::range::widened([avg, x], 1, weighted) };
-                            }
-                            if adjust {
-                                old_wt += new_wt;
-                            } else {
-                                old_wt = 1.0;
-                            }
-                        }
-                    }
-                } else if is_obs {
-                    avg = x;
-                }
-                if nobs >= min_periods.max(1) {
-                    avg
-                } else {
-                    f64::NAN
-                }
-            })
-            .collect()
-    })
-}
 
 /// pandas `ewm(...).sum()` — the un-normalized weighted sum
 /// (`adjust=True` only; pandas raises for `adjust=False`, and so does the caller).

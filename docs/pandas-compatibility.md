@@ -84,6 +84,10 @@ The window preparation matches pandas 3.0.3; volas also excludes infinities in
 `count()`, whereas pandas builds that method's non-NA mask before window preparation.
 pandas `sem()` uses the same raw count as its denominator; volas excludes infinities there too.
 
+With `ignore_na=False`, EWM mean uses the decayed old weight at the next
+observation, including when the weight alone is too small for float64.
+See [window arithmetic](indicator-inputs.md#centred-moments).
+
 A `DataFrame` reduction (`sum` `prod` `mean` `median` `var` `std` `sem` `skew` `kurt`
 `min` `max` `any` `all`) reduces each column by default (`axis=0`: a Series indexed
 by column name) and every cell to one scalar with `axis=None`, as pandas 3 does, so
