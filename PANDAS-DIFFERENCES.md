@@ -630,6 +630,8 @@ the labels into an `object` index. A column the target caches (an indicator dire
 it computes) is rejected in the rows of every append form — it is not data, and
 pandas has no such column: select the data columns first.
 
+Contiguous row prefixes preserve volas's cached directives through [copying and pickling](docs/dataframe-api.md#copying-and-pickling), including columns still warming up.
+
 A scalar assigned to a whole column keeps its own dtype — a Python `int` is `int64`,
 `np.int32` is `int32`, `np.float32` is `float32` — and a one-element array is one value
 per row, not a scalar: on a frame of another height it is a length error (pandas

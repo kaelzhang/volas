@@ -154,6 +154,18 @@ fn a_prefix_copy_writes_only_its_visible_range_and_releases_the_source() {
 }
 
 #[test]
+fn a_row_selection_keeps_only_the_first_present_value_before_its_end() {
+    let mut df = frame(10);
+    df.computed.get_mut("ma").unwrap().first_present = Some(4);
+    for (start, end, expected) in [(0, 0, None), (0, 4, None), (2, 5, Some(4)), (7, 10, Some(4))] {
+        let view = df.view_rows(start, end);
+        let copy = df.rows(start, end, &NoReplay);
+        assert_eq!(view.computed_first_present("ma"), expected);
+        assert_eq!(copy.computed_first_present("ma"), expected);
+    }
+}
+
+#[test]
 fn a_tail_keeps_every_cached_column_with_its_states_and_lead() {
     let df = frame(10);
     let tail = df.rows(7, 10, &NoReplay);

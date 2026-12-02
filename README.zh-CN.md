@@ -453,6 +453,8 @@ raw = [c for c in df.columns if not df.is_computed(c)]  # ['open', 'high', 'low'
 
 `pickle` 把同样的内容带过进程边界（`multiprocessing`、`joblib`、磁盘缓存）。反序列化得到的 frame 拥有相同的数据、dtype、索引（类型、名字与时区）、time frame（包含未闭合周期的细粒度 bar）、窗口和缓存的 directive 列，并且像副本一样继续运行：向两者追加相同的 bar，得到逐位相同的值。`Series`、`Row` 和 `Timestamp` 会连同索引、标签和时区一起被 pickle。`volas.NA` 和 `TimeFrame` 经过 `pickle`、`copy.copy`、`copy.deepcopy` 之后仍是同一个对象，所以含有 `NA` 的单元格列表可以被复制和 pickle。
 
+即使 `df.head(k)` 或 `df.iloc[:k]` 截取的前几行里某些缓存 directive 仍处于预热期，也可以 pickle 往返，并在追加后继续计算这些列。
+
 ```py
 import copy, pickle
 
