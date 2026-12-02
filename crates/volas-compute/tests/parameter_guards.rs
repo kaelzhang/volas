@@ -152,6 +152,21 @@ fn zero_period_stages_decline_before_reading() {
 }
 
 #[test]
+fn ema_stage_declines_when_the_carried_seed_is_missing_a_value() {
+    use volas_compute::raw::indicators::MaStage;
+
+    let stage = MaStage::ema(2);
+    let initial = stage.initial(0);
+    let mut state = initial.clone();
+    assert!(stage.step(0, |_| 2., &initial, &mut state).unwrap().is_nan());
+    let mut next = initial;
+    assert_eq!(stage.step(1, |_| 4., &state, &mut next), Some(3.));
+
+    *state.last_mut().unwrap() = f64::NAN;
+    assert_eq!(stage.step(1, |_| 4., &state, &mut next), None);
+}
+
+#[test]
 fn period_bank_declines_a_range_starting_at_zero() {
     use volas_compute::raw::indicators::MaStage;
     assert!(MaStage::ema(usize::MAX).advance_periods(0, &[], None, &mut []).is_none());
