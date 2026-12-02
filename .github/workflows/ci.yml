@@ -265,8 +265,8 @@ jobs:
           toolchain: ${{ steps.toolchain.outputs.rust }}
           components: ${{ steps.toolchain.outputs.components }}
 
-      - name: Install build tool
-        run: python -m pip install "maturin==${{ steps.toolchain.outputs.maturin }}"
+      - name: Install build tools
+        run: python -m pip install --upgrade pip "maturin==${{ steps.toolchain.outputs.maturin }}"
 
       - name: Check build prerequisites
         run: python scripts/check_toolchain.py

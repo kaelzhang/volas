@@ -19,3 +19,9 @@ MATURIN = BUILD_REQUIRES[0].split("==")[1]
 # The first pip with PEP 735 dependency groups (`pip install --group`), which
 # `maturin develop` uses to install the `dev` group.
 PIP = "25.1"
+
+
+def llvm_tool(sysroot: Path, host: str, name: str) -> Path:
+    """Locate an LLVM executable shipped for the active Rust host."""
+    suffix = ".exe" if "-windows-" in host else ""
+    return sysroot / "lib/rustlib" / host / "bin" / (name + suffix)

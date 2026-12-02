@@ -7,6 +7,7 @@ import subprocess
 import sys
 
 import pytest
+import yaml
 
 from test.pgo_toolchain import ROOT, clean_env
 from test.pgo_linked_imports import linked_dump
@@ -14,6 +15,7 @@ from test.pgo_toolchain import HOST, SYSROOT
 
 sys.path.insert(0, str(ROOT / "scripts"))
 from build_release import RUST, MATURIN  # noqa: E402
+import check_toolchain  # noqa: E402
 
 
 def job_text(name, workflow="ci"):
@@ -82,6 +84,39 @@ def test_ci_lint_reads_the_shared_rust_pin():
     assert "components: ${{ steps.toolchain.outputs.components }},clippy" in text
     assert "check_toolchain.py --rust-only" in text
     assert "1.96.0" not in text
+
+
+def test_asm_diff_updates_pip_before_checking_build_prerequisites():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    steps = workflow["jobs"]["asm-diff"]["steps"]
+    preflight = next(i for i, step in enumerate(steps)
+                     if step.get("run") == "python scripts/check_toolchain.py")
+    commands = [step.get("run", "") for step in steps[:preflight]]
+    assert any(command.startswith("python -m pip install --upgrade pip ")
+               for command in commands), "preflight rejects the bundled pip 25.0.1"
+
+
+@pytest.mark.parametrize("host,suffix", [
+    ("x86_64-pc-windows-msvc", ".exe"),
+    ("aarch64-apple-darwin", ""),
+])
+def test_rust_preflight_checks_the_host_llvm_executables(tmp_path, monkeypatch, capsys, host, suffix):
+    llvm = tmp_path / "lib/rustlib" / host / "bin"
+    llvm.mkdir(parents=True)
+    tools = [llvm / (name + suffix) for name in ("llvm-profdata", "llvm-cov", "llvm-objdump")]
+    for path in tools:
+        path.touch()
+    outputs = {
+        ("rustc", "-Vv"): f"release: {RUST}\nhost: {host}\nLLVM version: 22.1.2\n",
+        ("cargo", "--version"): f"cargo {RUST}\n",
+        ("rustc", "--print", "sysroot"): f"{tmp_path}\n",
+        **{(str(path), "--version"): "LLVM version 22.1.2\n" for path in tools},
+    }
+    monkeypatch.setattr(check_toolchain.processes, "child_output", lambda argv, **_: outputs[tuple(argv)])
+    check_toolchain.check(rust_only=True)
+    assert capsys.readouterr().out.splitlines()[:3] == [
+        f"{path}: LLVM version 22.1.2" for path in tools
+    ]
 
 
 @pytest.mark.parametrize("workflow,job,consumer", [

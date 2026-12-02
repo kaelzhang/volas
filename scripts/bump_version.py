@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Bump the workspace version in Cargo.toml (SemVer, no leading 'v').
 
-    bump_version.py {major|minor|patch}          rewrite [workspace.package].version, print the new version
+    bump_version.py {major|minor|patch}          rewrite workspace versions, print the new version
     bump_version.py --next {major|minor|patch}   print the next version only; do NOT edit
 
-Only the ``version`` line inside the ``[workspace.package]`` table is touched. The
-printed version is the single line written to stdout, so ``make bump`` can capture
-it for the git tag.
+The workspace package and versioned internal path dependencies in
+``[workspace.dependencies]`` are bumped together. The new version is the only
+line written to stdout, so ``make bump`` can capture it for the git tag.
 """
 from __future__ import annotations
 
@@ -45,6 +45,12 @@ def rewrite(text: str, new: str) -> str:
     """Set the version in [workspace.package], AND in every internal volas-* entry
     in [workspace.dependencies] (those path deps carry the same version so
     `cargo publish` resolves them on crates.io — single source of truth)."""
+    workspace = tomllib.loads(text).get("workspace", {})
+    members = set(workspace.get("members", ()))
+    internal = {
+        name for name, dep in workspace.get("dependencies", {}).items()
+        if name.startswith("volas-") and isinstance(dep, dict) and dep.get("path") in members
+    }
     lines = text.splitlines(keepends=True)
     section = ""
     found_pkg = False
@@ -56,8 +62,8 @@ def rewrite(text: str, new: str) -> str:
         if section == "[workspace.package]" and re.match(r"\s*version\s*=", line):
             lines[i] = re.sub(r'(version\s*=\s*")[^"]*(")', rf"\g<1>{new}\g<2>", line, count=1)
             found_pkg = True
-        elif section == "[workspace.dependencies]" and "version" in line:
-            lines[i] = re.sub(r'(version\s*=\s*")[^"]*(")', rf"\g<1>{new}\g<2>", line, count=1)
+        elif section == "[workspace.dependencies]" and line.partition("=")[0].strip() in internal:
+            lines[i] = re.sub(r'([,{]\s*version\s*=\s*")[^"]*(")', rf"\g<1>{new}\g<2>", line, count=1)
     if not found_pkg:
         sys.exit("could not find the [workspace.package] version line in Cargo.toml")
     return "".join(lines)
