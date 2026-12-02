@@ -44,6 +44,12 @@ fn differences([close, high, low]: [f64; 3]) -> [f64; 2] {
     [close - range::midpoint(high, low), high - low]
 }
 
+fn midpoint_deltas<const BOUNDED: bool>(close: &[f64], high: &[f64], low: &[f64]) -> Vec<f64> {
+    close.iter().zip(high).zip(low)
+        .map(|((&c, &h), &l)| c - range::midpoint_with::<BOUNDED>(h, l))
+        .collect()
+}
+
 fn step_prices(prices: [f64; 3], d: usize, signal: Option<usize>, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
     let ema = MaStage::ema(d);
     let len = ema.state_len();
@@ -187,10 +193,12 @@ pub fn stoch_momentum_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[
     if k == 0 || d == 0 || signal == Some(0) {
         return vec![f64::NAN; n]; // a zero window or smoothing has no value
     }
-    let hh = crate::raw::indicators::hhv(high, k);
+    let hh = crate::raw::indicators::hhv_with(high, k, bounded);
     let ll = crate::raw::indicators::llv(low, k);
-    let rdiff: Vec<_> = (0..n).map(|i| close[i] - crate::range::midpoint(hh[i], ll[i])).collect();
-    let diff: Vec<_> = (0..n).map(|i| hh[i] - ll[i]).collect();
+    let (highs, lows) = (&hh[..n], &ll[..n]);
+    let rdiff = if bounded { midpoint_deltas::<true>(close, highs, lows) }
+        else { midpoint_deltas::<false>(close, highs, lows) };
+    let diff: Vec<_> = highs.iter().zip(lows).map(|(h, l)| h - l).collect();
     if (!bounded && (rdiff.iter().any(|x| x.is_infinite()) || diff.iter().any(|x| x.is_infinite())))
         || diff.iter().any(|&width| small_difference(width))
     {
@@ -202,10 +210,12 @@ pub fn stoch_momentum_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[
     let ema = MaStage::ema(d);
     let (mut a, mut b, mut c, mut e) = (states.child(), states.child(), states.child(), states.child());
     let a_values = ema.pass(&rdiff, 0, &mut a).expect("EMA stage");
-    let numerator = ema.pass(&a_values, 0, &mut b).expect("EMA stage");
+    let mut values = ema.pass(&a_values, 0, &mut b).expect("EMA stage");
     let c_values = ema.pass(&diff, 0, &mut c).expect("EMA stage");
     let denominator = ema.pass(&c_values, 0, &mut e).expect("EMA stage");
-    let mut values: Vec<_> = numerator.iter().zip(denominator).map(|(&a, b)| ratio(a, b)).collect();
+    for (numerator, width) in values.iter_mut().zip(denominator) {
+        *numerator = ratio(*numerator, width);
+    }
     if let Some(p) = signal {
         let mut s = states.child();
         values = MaStage::ema(p).pass(&values, 0, &mut s).expect("EMA stage");
