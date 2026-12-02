@@ -299,6 +299,18 @@ impl StrBufferBuilder {
         offsets.push(0);
         StrBufferBuilder { offsets, data: Vec::with_capacity(bytes) }
     }
+    /// Reserve exactly `n` cells of `bytes` UTF-8 bytes, or fail — never abort — when
+    /// the allocator cannot provide them: for sizes no input in memory bounds, such as
+    /// dictionary-encoded strings expanded cell by cell.
+    pub fn try_with_capacities(n: usize, bytes: usize) -> Result<Self> {
+        let refused = |e| VolasError::Overflow(format!("cannot reserve {n} strings of {bytes} bytes: {e}"));
+        let mut offsets = Vec::new();
+        offsets.try_reserve_exact(n.saturating_add(1)).map_err(refused)?;
+        offsets.push(0);
+        let mut data = Vec::new();
+        data.try_reserve_exact(bytes).map_err(refused)?;
+        Ok(StrBufferBuilder { offsets, data })
+    }
     #[inline]
     pub fn push(&mut self, s: &str) {
         self.data.extend_from_slice(s.as_bytes());
