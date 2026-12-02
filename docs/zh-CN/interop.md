@@ -325,6 +325,8 @@ np.from_dlpack(df['close'])        # 零拷贝 ndarray 视图
 - **`Series.__arrow_c_array__`**——Arrow C-Data 数组协议；返回 `(schema, array)`PyCapsule 二元组，让 `pa.array(s)` / `pl.Series(s)` 读取一列。
 - **`Series.__arrow_c_schema__`**——只含 schema 的那一半（列的 Arrow dtype）。
 - **`DataFrame.__arrow_c_stream__`**——Arrow C-Stream 协议；frame 作为单个`RecordBatch`，让 `pa.table(df)` / `pl.from_dataframe(df)` 读取一个 frame。
+
+两个导出方法都接受协议的可选参数 `requested_schema`（一个 `arrow_schema` capsule，`pa.array(s, type=...)` / `pa.table(df, schema=...)` 会传入）。按 Arrow PyCapsule Interface 的 [schema requests](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html#schema-requests) 规定，volas 始终导出原生类型，由消费方转换：请求是同一数据的另一种表示时尽力满足，否则抛出 `ValueError`（“incompatible Arrow requested_schema: …”）。frame 的请求必须是 struct，字段数与列数相同，字段名按顺序与列名一致；每个字段（或 Series 请求）的类型必须是 volas 能读取、且能表示该列取值的扁平 Arrow 类型：数值列为任意数值类型，bool 列为 `bool`，`str` 列为 `string` / `large_string` / `string_view`，datetime 列为任意 `timestamp`，或以整数为键、值为上述类型的字典。不比较字段 metadata 与可空性。传入的不是 `arrow_schema` capsule 时抛出异常（`TypeError`；名称不同的 capsule 抛出 `ValueError`）。
 - **`Series.__dlpack__` / `Series.__dlpack_device__`**——DLPack 协议，让`np.from_dlpack(s)` / `torch.from_dlpack(s)` 借用一个稠密的数值 / bool 列。借来的视图是**只读**的（带版本号 DLPack 的标志位），写穿它无法绕过写时复制而改坏帧；无法接收该标志位的 1.0 之前的旧消费方，则改为得到一份独立副本。`np.from_dlpack(s, copy=True)` 返回一份独立的**可写**副本。非 CPU 设备或 stream 会被拒绝（`BufferError`）；含缺失值的 int/bool 列（DLPack 无空值掩码）或 str/datetime 列会抛错。
 
 **Arrow 导入契约。**Arrow 数据不可变。`Series.from_arrow(array)`／`DataFrame.from_arrow(table)` 默认 `copy=False`，借用匹配数值与密集 ns-datetime 的缓冲区；生产方及所有别名在任何导入对象或视图存活期间都不得写借用内存。`copy=True` 创建 owned 快照，隔离后续生产方写入对原列、缓存、续算状态或检查点的影响；导入期间不得并发写输入。需转换的布局仍会复制，多 chunk 列也总会复制（各 chunk 不共享可借用的缓冲区），每个 chunk 按其自身的缓冲区和字典读取。直接 NumPy 导入保持复制。

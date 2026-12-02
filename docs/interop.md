@@ -117,6 +117,22 @@ call automatically (so you rarely call them yourself):
 - **`Series.__arrow_c_schema__`** — the schema-only half (the column's Arrow dtype).
 - **`DataFrame.__arrow_c_stream__`** — the Arrow C-Stream protocol; the frame as one
   `RecordBatch`, so `pa.table(df)` / `pl.from_dataframe(df)` read a frame.
+
+Both export methods take the protocol's optional `requested_schema` (an
+`arrow_schema` capsule, which `pa.array(s, type=...)` / `pa.table(df, schema=...)`
+pass). As the Arrow PyCapsule Interface's
+[schema requests](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html#schema-requests)
+allow, volas always exports its native types and the consumer casts: a request is
+honoured best-effort when it is another representation of the same data, and raises
+`ValueError` ("incompatible Arrow requested_schema: …") when it is not. A frame request
+must be a struct with one field per column, named as the columns in their order; each
+field's (or a Series request's) type must be a flat Arrow type volas reads that
+represents the column's values — any numeric type for a number column, `bool` for a
+bool column, `string` / `large_string` / `string_view` for a `str` column, any
+`timestamp` for a datetime column, or a dictionary with integer keys over such a type.
+Field metadata and nullability are not compared. Anything other than an
+`arrow_schema` capsule raises (`TypeError`, or `ValueError` for a capsule of another
+name).
 - **`Series.__dlpack__` / `Series.__dlpack_device__`** — the DLPack protocol, so
   `np.from_dlpack(s)` / `torch.from_dlpack(s)` borrow a dense numeric / bool column. The
   borrowed view is **read-only** (a versioned-DLPack flag) so writing through it can't
