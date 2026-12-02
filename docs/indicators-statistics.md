@@ -58,7 +58,7 @@ style.<style>@<open>,<close>
 
 Gets a `bool` series indicating whether the candlestick of a period is of the
 given style. This native form is for candle color only; TA-Lib candlestick
-patterns are exposed as `cdl.<pattern>` in the table below.
+patterns use `cdl.<pattern>`. See the [TA-Lib pattern table](https://github.com/kaelzhang/volas/blob/main/docs/indicators-talib.md#user-content-indicator-cdl-2crows).
 
 - **style** `'bullish'` or `'bearish'` (required)
 - **open?** `str='open'` The column name for open prices.

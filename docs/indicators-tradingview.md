@@ -180,8 +180,9 @@ mode:<period>@<series=close>
 ```
 
 The most frequent value in the trailing `period` window; on a tie, the smallest
-value. Missing cells are ignored. Most useful on a discretized series (raw
-floating-point prices rarely repeat exactly).
+value. A window containing a missing value yields `NaN`, following the full-window
+rule in [Missing values and exact window sums](indicator-inputs.md). Most useful
+on a discretized series (raw floating-point prices rarely repeat exactly).
 
 - **period** `int` (required) `>= 2`.
 - **series?** `str='close'` Which column or directive the calculation is based on.
