@@ -15,6 +15,7 @@ methodology, and supported pandas behavior.
 | Cumulate bars, stream a live time frame, handle timezones | [Cumulation, time frames and timezones](cumulation.md) |
 | Write indicator directives and handle directive errors | [Directives](directives.md) |
 | Index, write and handle missing values the pandas way | [pandas-compatible API](pandas-compatibility.md) |
+| Check exact arithmetic, rounding and dtype conversion | [Numeric precision and conversions](pandas-numeric-precision.md) |
 | Exchange data with pandas, Arrow and DLPack | [Interop](interop.md) |
 | Check benchmark claims and methodology | [Benchmark FAQ](benchmark-faq.md) |
 | Move TA-Lib calls into volas directives | [TA-Lib migration](migration-talib.md) |
@@ -42,6 +43,7 @@ functions
 cumulation
 directives
 pandas-compatibility
+pandas-numeric-precision
 interop
 benchmark-faq
 migration-talib
