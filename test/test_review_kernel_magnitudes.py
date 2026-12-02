@@ -71,6 +71,55 @@ def test_vwma_recovers_an_overflowing_volume_sum():
     np.testing.assert_allclose(batch[2:], np.arange(2., 5.) * 1e-290, rtol=1e-12, atol=0)
 
 
+def test_vwma_rounds_an_inexact_first_window_sum():
+    # The 1 pushes the half-ulp term above the tie but cannot fit in its compensation.
+    data = _bars([2. ** 120, 2. ** 67, 1., 0., 3.], 1.)
+    expected = np.array([np.nan] * 3 + [(2. ** 120 + 2. ** 68) / 4, 2. ** 65])
+    assert_exact(_run(data, 'vwma:4'), expected)
+    _assert_paths_match('vwma:4', data, expected, 4)
+
+
+@pytest.mark.parametrize('exponent', [-520, -600])
+def test_vwma_recovers_a_tiny_product_after_the_first_window(exponent):
+    tiny = 2. ** exponent
+    data = _bars([1., 3., tiny, tiny, 2., 4.], [1., 1., tiny, tiny, 1., 1.])
+    expected = np.array([np.nan, 2., 3., tiny, 2., 3.])
+    assert_exact(_run(data, 'vwma:2'), expected)
+    _assert_paths_match('vwma:2', data, expected, 2)
+
+
+def test_vwma_distinguishes_zero_volume_from_zero_weighted_price():
+    data = _bars([5., 3., 0., 0.], [0., 0., 2., 3.])
+    expected = np.array([np.nan, np.nan, 0., 0.])
+    assert_exact(_run(data, 'vwma:2'), expected)
+    _assert_paths_match('vwma:2', data, expected, 1)
+
+
+@pytest.mark.parametrize('subtotal', ['weighted-price', 'volume'])
+@pytest.mark.parametrize('offset', [0, 1], ids=['first-window', 'later-window'])
+def test_vwma_recovers_a_subtotal_that_overflows_when_read(subtotal, offset):
+    largest = float.fromhex('0x1.fffffffffffffp+1023')
+    small = 2. ** 969
+    # Both small terms fit exactly in compensation. Together they are half an
+    # ulp at MAX, so reading the subtotal rounds to infinity even with exact words.
+    terms = [0.] * offset + [largest, small, 0., small, 0.]
+    if subtotal == 'volume':
+        data = _bars([0.5] * len(terms), terms)
+        expected = [0.5] * (2 + offset)
+    else:
+        data = _bars(terms, 1.)
+        # Dividing by 4 puts the overflowing total at the mid-point below 2**1022.
+        expected = [largest / 4] * offset + [2. ** 1022, 2. ** 968]
+    expected = np.array([np.nan] * 3 + expected)
+    # The overflowing window can be the last output or precede an ordinary one.
+    for end in (len(terms) - 1, len(terms)):
+        prefix = {name: values[:end] for name, values in data.items()}
+        assert_exact(_run(prefix, 'vwma:4'), expected[:end])
+        _assert_paths_match('vwma:4', prefix, expected[:end], 3)
+    # Also append from a cache whose batch pass ended on the overflowing window.
+    _assert_paths_match('vwma:4', data, expected, len(terms) - 1)
+
+
 @pytest.mark.parametrize('exponent', [-538, -700])
 @pytest.mark.parametrize('directive', ['vwma:2', 'mfi:2'])
 def test_weighted_indicators_recover_a_subnormal_or_underflowing_product(directive, exponent):
