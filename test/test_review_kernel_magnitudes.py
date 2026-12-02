@@ -122,6 +122,17 @@ def test_close_location_retains_a_small_move_inside_a_symmetric_range(directive,
     _assert_last(data, directive, expected, exact=True)
 
 
+@pytest.mark.parametrize('close', [2. ** -700, 3 * 2. ** -675])
+def test_iii_retains_flow_from_a_tiny_quotient_with_bounded_prices(close):
+    # Before multiplying by volume, the quotient rounds to zero or to 2 * Q.
+    high = 2. ** 400
+    data = dict(high=np.full(3, high), low=np.full(3, -high),
+                close=np.array([0., 0., close]), volume=np.full(3, high))
+    expected = np.array([0., 0., close])
+    assert_exact(_run(data, 'iii'), expected)
+    _assert_paths_match('iii', data, expected, prefix=1)
+
+
 def test_ema_seed_retains_a_term_before_dividing_the_wide_sum():
     largest = np.finfo(float).max
     data = _bars([largest, largest, -largest, -largest, 0., 0., 0., 2. ** -1011])
@@ -588,6 +599,45 @@ def test_relative_vigor_recovers_cancellation_with_in_band_prices(directive, war
         # A restored signal state must carry the recovered row into the next windows.
         assert_exact(live[directive].to_numpy(dtype='float64')[8:], expected[8:])
     assert_exact(live[directive].to_numpy(dtype='float64'), expected)
+
+
+@pytest.mark.parametrize('signal', [False, True])
+def test_relative_vigor_recovers_only_a_cancelled_numerator_with_positive_ranges(signal):
+    close = np.array([2., 2., 2., 2., 0., -2. ** 54, 2. ** 54, 1., 2., 3., 4.])
+    # Wide but in-band ranges make the recovered ratio visible in the signal at row 10.
+    high = np.array([2. ** 55] * 8 + [2. ** 200] * 3)
+    data = dict(open=np.zeros(len(close)), high=high, low=-high, close=close)
+    directive = 'relative_vigor.signal:1' if signal else 'relative_vigor:1'
+
+    def weighted(values, i):
+        a, b, c, d = values[i - 3:i + 1][::-1]
+        return (a + 2 * b + 2 * c + d) / 6
+
+    rvi = [np.nan] * 3 + [weighted(close, i) / weighted(2 * high, i) for i in range(3, len(close))]
+    rvi[7] = 1. / (12 * high[7])  # The exact weighted numerator is 1, before dividing by 6.
+    expected = np.array([np.nan] * 6 + [weighted(rvi, i) for i in range(6, len(close))] if signal else rvi)
+
+    assert_exact(_run({name: values[:8] for name, values in data.items()}, directive), expected[:8])
+    assert_exact(_run(data, directive), expected)
+    _assert_paths_match(directive, data, expected, prefix=6)
+    frame = DataFrame(data)
+    frame[directive]
+    restored = pickle.loads(pickle.dumps(frame))
+    outside = dict(open=0., high=2. ** 401, low=-2. ** 55, close=2.)
+    extended = {name: np.append(column, outside[name]) for name, column in data.items()}
+    batch = _run(extended, directive)
+    assert_exact(batch[:-1], expected)
+    restored.append(outside)
+    assert_exact(restored[directive].to_numpy(dtype='float64'), batch)
+
+
+@pytest.mark.parametrize('close, ratio', [(0., np.nan), (1., np.inf), (-1., -np.inf)])
+def test_relative_vigor_keeps_its_true_zero_denominator_result(close, ratio):
+    zero = np.zeros(5)
+    data = dict(open=zero, high=zero, low=zero, close=np.full(5, close))
+    expected = np.array([np.nan] * 3 + [ratio] * 2)
+    assert_exact(_run(data, 'relative_vigor:1'), expected)
+    _assert_paths_match('relative_vigor:1', data, expected, prefix=4)
 
 
 @pytest.mark.parametrize('method, expected', [('std', 7.442974654445252e-164), ('corr', 1.)])

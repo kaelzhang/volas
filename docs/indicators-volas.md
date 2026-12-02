@@ -647,8 +647,8 @@ An oscillator built on the idea that price closes higher than it opens in up-tre
 `[1, 2, 2, 1] / 6`. `relative_vigor.signal` is the `swma` of the index. (Named in full
 because `RVI` also denotes the Relative Volatility Index.)
 
-If cancellation rounds both weighted means to zero, the index recomputes their ratio
-from the original prices. A genuinely zero numerator and denominator give NaN.
+If either weighted mean rounds to zero or into the subnormal range, the index
+recomputes the ratio from the original prices. Two genuinely zero means give NaN.
 Direct execution, cached calculation and continuation use the same recovery.
 
 - **period?** `int=10`

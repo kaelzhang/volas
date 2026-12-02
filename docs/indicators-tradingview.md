@@ -142,8 +142,9 @@ iii@<series_high=high>,<series_low=low>,<series_close=close>,<series_volume=volu
 David Bostian's Intraday Intensity Index, a per-bar volume-pressure measure:
 `((2·close − high − low) / (high − low)) · volume` — AD's money-flow volume of the bar.
 A bar without range (`high == low`) yields `0`, as in AD. No window parameter.
-For a positive range, the flow can stay finite even when dividing the close
-location by the range alone would overflow.
+For a positive range, the flow can stay representable when dividing the close
+location by the range alone would overflow or enter the subnormal range, even
+when the quotient would round to zero.
 
 - **series_high? / series_low? / series_close? / series_volume?** the OHLCV columns.
 

@@ -527,16 +527,6 @@ fn repair_ratio_product_block<const TRACK_BOUND: bool>(
     bounded
 }
 
-/// `(a / b) * c` with |a| ≤ 2⁴⁰², |b| ≤ 2⁴⁰¹ and |c| ≤ 2⁴⁰⁰.
-/// When 0 < b < 2⁻⁶⁰⁰, raising both b and c by 2⁵¹² is exact and keeps
-/// a nonzero quotient in [2⁻⁹⁸⁶, 2⁹⁶⁴]. Otherwise a positive b is
-/// already large enough to prevent quotient overflow.
-#[inline(always)]
-pub(crate) fn ratio_product_bounded(a: f64, b: f64, c: f64) -> f64 {
-    let scale = std::hint::select_unpredictable(b < power(-600), power(512), 1.0);
-    a / (b * scale) * (c * scale)
-}
-
 /// Carry a tiny quotient's exponent until after multiplication. For an
 /// overflowing quotient |b| < 1, so dividing c first cannot underflow. If
 /// both quotients overflow, multiplying first cannot underflow either.
