@@ -922,7 +922,7 @@ mod pending_read_cost_tests {
         let mut frame = DataFrame::new(vec!["ema".into()], vec![Column::f64(vec![1.0; 4])], None).unwrap();
         frame.set_computed("ema", Arc::new(()), super::super::Reach {
             lookback: 2, resume: 0, continuation: 2, history: History::Carried { operands: 0 },
-        });
+        }).unwrap();
         frame.set_computed_pending("ema", Some(Checkpoint { at: 2, state: Some(vec![42.0].into()), raw: vec![] }));
         BANK_READS.with(|reads| reads.set(0));
         assert!(frame.has_computed_pending("ema", 2));

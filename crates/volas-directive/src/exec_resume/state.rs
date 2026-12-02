@@ -158,7 +158,7 @@ pub(super) fn admits(node: &crate::types::Ast, words: &[f64]) -> bool {
     match node.continuation() {
         Continuation::Own(cmd) => Node::read(words).is_some_and(|own| own.of(&super::bound(cmd))),
         Continuation::Chain(plan) => {
-            let Some(span) = chain_span(words).filter(|&span| span <= plan.span) else { return false; };
+            let Some(span) = chain_span(words).filter(|span| (1..=plan.span).contains(span)) else { return false; };
             let mut at = 1;
             plan.nodes.iter().all(|own| chain_node(words, &mut at, span).is_some_and(|(state, _)| admits(own, state)))
                 && at == words.len()

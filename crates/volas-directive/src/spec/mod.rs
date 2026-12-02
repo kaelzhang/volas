@@ -576,7 +576,8 @@ impl CommandSpec {
 /// Canonicalize a sub-command alias (e.g. `macd.dif` -> main, `boll.u` ->
 /// `upper`). Returns the canonical sub, or `None` for the main command.
 pub fn canon_sub<'a>(name: &str, sub: Option<&'a str>) -> Option<Cow<'a, str>> {
-    match (name, sub) {
+    let sub = sub.map(ascii_lowercase);
+    match (name, sub.as_deref()) {
         ("macd" | "macdext" | "macdfix", None | Some("dif")) => None,
         ("macd" | "macdext" | "macdfix", Some("s" | "signal" | "dea")) => Some("signal".into()),
         ("macd" | "macdext" | "macdfix", Some("h" | "histogram" | "macd")) => {
@@ -624,8 +625,7 @@ pub fn canon_sub<'a>(name: &str, sub: Option<&'a str>) -> Option<Cow<'a, str>> {
         // Supertrend: the trailing line is the main output; `.direction` gives the +1/−1 trend.
         ("supertrend", None | Some("line")) => None,
         ("supertrend", Some("direction" | "trend" | "d")) => Some("direction".into()),
-        (_, Some(s)) => Some(Cow::Borrowed(s)),
-        (_, None) => None,
+        _ => sub,
     }
 }
 
@@ -664,10 +664,16 @@ pub fn is_command(name: &str) -> bool {
 pub fn normalize(name: &str) -> Cow<'_, str> {
     if name.eq_ignore_ascii_case("cdl") {
         Cow::Borrowed("style")
-    } else if name.bytes().any(|b| b.is_ascii_uppercase()) {
-        Cow::Owned(name.to_ascii_lowercase())
     } else {
-        Cow::Borrowed(name)
+        ascii_lowercase(name)
+    }
+}
+
+fn ascii_lowercase(token: &str) -> Cow<'_, str> {
+    if token.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(token.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(token)
     }
 }
 

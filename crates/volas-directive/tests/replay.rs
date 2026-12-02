@@ -47,7 +47,7 @@ fn a_replay_gives_the_states_a_full_computation_ends_with() {
     let mut df = closes(30);
     let node = parse("ema:5").unwrap();
     df.set_column("ema:5", execute(&df, &node).unwrap()).unwrap();
-    df.set_computed("ema:5", std::sync::Arc::new((*node).clone()), volas_directive::lookback::reach(&node));
+    df.set_computed("ema:5", std::sync::Arc::new((*node).clone()), volas_directive::lookback::reach(&node)).unwrap();
     let ends = volas_directive::states_at(&df, "ema:5", 20);
     let carried = volas_directive::resume_states(&df.slice_data(0, 20), &node);
     assert_eq!(ends, Some((carried.state.unwrap(), carried.before)));
@@ -62,7 +62,7 @@ fn a_replay_gives_the_states_a_full_computation_ends_with() {
     // history with no anchors) are not replayed
     let mut long = closes(2 * volas_core::dataframe::ANCHOR_SPACING);
     long.set_column("ema:5", execute(&long, &node).unwrap()).unwrap();
-    long.set_computed("ema:5", std::sync::Arc::new((*node).clone()), volas_directive::lookback::reach(&node));
+    long.set_computed("ema:5", std::sync::Arc::new((*node).clone()), volas_directive::lookback::reach(&node)).unwrap();
     assert_eq!(volas_directive::states_at(&long, "ema:5", long.height()), None);
     // a name that is not a cached column, or one that does not parse, has no history
     assert_eq!(Replayer.boundary(&df, "close", 7), None);
@@ -151,7 +151,7 @@ fn replay_starts_from_the_newest_available_checkpoint() {
     let mut df = closes(1200);
     let node = parse("ema:5").unwrap();
     df.set_column("ema:5", execute(&df, &node).unwrap()).unwrap();
-    df.set_computed("ema:5", std::sync::Arc::new((*node).clone()), volas_directive::lookback::reach(&node));
+    df.set_computed("ema:5", std::sync::Arc::new((*node).clone()), volas_directive::lookback::reach(&node)).unwrap();
     df.keep_computed_anchors("ema:5", vec![capture(&df, &node, 512).unwrap()]);
     df.set_computed_checkpoint("ema:5", Ok(capture(&df, &node, 901).unwrap()));
     let (state, before) = Replayer.continuation(&df, "ema:5", 1101).unwrap();
@@ -172,7 +172,7 @@ fn checkpoint_replay_keeps_stateless_operand_prefix_rows() {
         let node=parse(text).unwrap();
         let (column,state,before,anchors)=execute_with_states_and_anchors(&df,&node).unwrap();
         df.set_column(text,column).unwrap();
-        df.set_computed(text,std::sync::Arc::new((*node).clone()),volas_directive::lookback::reach(&node));
+        df.set_computed(text,std::sync::Arc::new((*node).clone()),volas_directive::lookback::reach(&node)).unwrap();
         df.set_computed_states(text,state,before);
         df.keep_computed_anchors(text,anchors);
         let part=df.rows(900,1100,&Replayer);
@@ -242,7 +242,7 @@ fn anchor_boundaries_before_a_long_seed_remain_resumable() {
                 let expected = execute(&source, &node).unwrap().to_f64_vec();
                 let mut cached = source.clone();
                 cached.set_column(text, column).unwrap();
-                cached.set_computed(text, std::sync::Arc::new((*node).clone()), volas_directive::lookback::reach(&node));
+                cached.set_computed(text, std::sync::Arc::new((*node).clone()), volas_directive::lookback::reach(&node)).unwrap();
                 cached.set_computed_states(text, state, before);
                 cached.keep_computed_anchors(text, anchors);
                 let mut part = cached.rows(600, 900, &Replayer);
@@ -273,7 +273,7 @@ fn a_short_first_anchor_replays_when_the_frame_holds_its_nonzero_history_start()
     assert_eq!(anchors[0].at, frame.origin());
     assert!(anchors[0].state.is_some());
     frame.set_column(text, column).unwrap();
-    frame.set_computed(text, std::sync::Arc::new((*node).clone()), volas_directive::lookback::reach(&node));
+    frame.set_computed(text, std::sync::Arc::new((*node).clone()), volas_directive::lookback::reach(&node)).unwrap();
     frame.set_computed_states(text, state, before);
     frame.keep_computed_anchors(text, anchors);
 
@@ -285,4 +285,74 @@ fn a_short_first_anchor_replays_when_the_frame_holds_its_nonzero_history_start()
     assert_eq!(boundary.at, absolute);
     assert_eq!(boundary.state.unwrap().to_vec(), want);
     assert_eq!(volas_directive::states_at(&frame, text, end), Some((want, Some(want_before))));
+}
+
+fn warming_integer_checkpoint() -> (DataFrame, std::rc::Rc<volas_directive::Ast>) {
+    let text = "ema:3+wma:600";
+    let node = parse(text).unwrap();
+    let mut frame = DataFrame::new(vec!["close".into()],
+        vec![Column::i64((1..=580).collect())], None).unwrap();
+    let (values, _, _, anchors) = volas_directive::exec::execute_for_cache(&frame, &node).unwrap();
+    frame.set_computed_column(text, values, std::sync::Arc::new((*node).clone()),
+        volas_directive::lookback::reach(&node)).unwrap();
+    frame.keep_computed_anchors(text, anchors);
+    (frame.rows(550, 580, &Replayer), node)
+}
+
+#[test]
+fn raw_checkpoint_replay_accepts_lossless_numeric_widening() {
+    let (mut frame, node) = warming_integer_checkpoint();
+    let text = "ema:3+wma:600";
+    let checkpoint = frame.computed_checkpoint(text).unwrap().clone();
+    assert!(!checkpoint.raw.is_empty());
+    frame.set_column("close", Column::f64(vec![100.5; 30])).unwrap();
+    let (values, _) = volas_directive::exec::replay(&frame, &node, &checkpoint, frame.height(), 0).unwrap();
+    assert_eq!(values.len(), 30);
+    assert!(values.to_f64_vec().into_iter().all(f64::is_nan));
+}
+
+#[test]
+fn replacing_a_raw_checkpoint_input_with_text_is_refused_before_writing() {
+    let (mut frame, _) = warming_integer_checkpoint();
+    assert_eq!(frame.lead_rows(), 0);
+    assert!(frame.set_column("close", Column::str(vec!["bad".into(); 30])).is_err());
+    assert_eq!(frame.column("close").unwrap().dtype(), volas_core::DType::I64);
+}
+
+#[test]
+fn a_directive_cannot_emit_rounded_absolute_extremum_positions() {
+    let frame = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1., 2.])], None)
+        .unwrap().with_origin(1usize << 53).unwrap();
+    for text in ["maxindex:2", "minindex:2", "minmaxindex.min:2", "minmaxindex.max:2"] {
+        let node = parse(text).unwrap();
+        assert!(matches!(execute(&frame, &node), Err(volas_core::VolasError::Overflow(_))), "{text}");
+    }
+}
+
+#[test]
+fn data_writes_cannot_make_a_widened_raw_checkpoint_inexact() {
+    let text = "ema:3+wma:600";
+    let node = parse(text).unwrap();
+    let mut source = closes(580);
+    let (values, _, _, anchors) = volas_directive::exec::execute_for_cache(&source, &node).unwrap();
+    source.set_computed_column(text, values, std::sync::Arc::new((*node).clone()),
+        volas_directive::lookback::reach(&node)).unwrap();
+    source.keep_computed_anchors(text, anchors);
+    let mut frame = source.rows(550, 580, &Replayer);
+    frame.set_column("close", Column::i64(vec![1; 30])).unwrap();
+    let before = frame.clone();
+    let incoming = DataFrame::new(vec!["close".into()], vec![Column::i64(vec![(1i64 << 53) + 1])], None).unwrap();
+    assert!(matches!(frame.append(&incoming), Err(volas_core::VolasError::DType(_))));
+    assert!(frame.equals(&before));
+}
+
+#[test]
+fn recomputing_from_row_zero_retires_the_previous_historys_checkpoint() {
+    let (mut frame, _) = warming_integer_checkpoint();
+    let text = "ema:3+wma:600";
+    assert!(frame.computed_checkpoint(text).is_some());
+    frame.update_computed_tail(text, 0, &Column::f64(vec![f64::NAN; frame.height()])).unwrap();
+    let continuation = frame.continuation();
+    assert_eq!(continuation.computed[0].since, frame.origin());
+    assert!(continuation.computed[0].checkpoint.is_none());
 }

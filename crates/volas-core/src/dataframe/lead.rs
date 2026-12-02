@@ -36,27 +36,6 @@ pub(super) struct Lead {
     to: usize,
 }
 
-/// `head` followed by `tail` in their lossless common dtype: the same dtype, or a wider
-/// numeric one both convert to exactly (a float32 or an integer into float64, an int32
-/// into int64). Anything else is a [`VolasError::DType`] — never a rounded or missing
-/// value.
-fn join(head: Column, tail: &Column) -> Result<Column> {
-    let (a, b) = (head.dtype(), tail.dtype());
-    let mut out = match a == b {
-        true => head,
-        false => {
-            let numeric = |c: &Column| c.dtype().is_numeric() || matches!(c, Column { data: ColumnData::Bool(..) });
-            if !numeric(&head) || !numeric(tail) {
-                return Err(VolasError::DType(format!("{a} and {b} values have no common dtype")));
-            }
-            head.convert_lossless(crate::numeric::binary_supertype(a, b))?
-        }
-    };
-    let tail = tail.convert_lossless(out.dtype())?;
-    out.append(&tail)?;
-    Ok(out)
-}
-
 /// How many rows before absolute row `first` the cached columns `computed` read (see the
 /// module docs).
 fn wanted(computed: &FxHashMap<Arc<str>, ComputedMeta>, first: usize) -> usize {
@@ -284,7 +263,7 @@ impl DataFrame {
                 data(i).then(|| {
                     let own_rows = col.slice(start - own, start);
                     match &self.lead {
-                        Some(lead) if older > 0 => join(lead.tail(&self.names[i], older, col.dtype()), &own_rows)
+                        Some(lead) if older > 0 => lead.tail(&self.names[i], older, col.dtype()).join_lossless(&own_rows)
                             .expect("checked when the column was written"),
                         _ => own_rows,
                     }
@@ -307,20 +286,35 @@ impl DataFrame {
         }
     }
 
-    /// Validate incoming cells against the dtype they will share with the historical
-    /// lead. Every numeric widening is exact by dtype except int64 into float64;
-    /// only that pair scans present cells, with no conversion or allocation.
+    /// Whether a write may need to check historical inputs older than row zero.
+    #[inline]
+    pub(super) fn has_retained_inputs(&self) -> bool {
+        self.lead.is_some() || (self.origin != 0 && self.first_computed.is_some())
+    }
+
+    /// Validate incoming cells against the dtype they will share with the retained
+    /// history. Only int64 into float64 can lose precision.
     pub(super) fn check_lead_values(&self, name: &str, col: &Column, from: usize, end: usize) -> Result<()> {
-        let Column { data: ColumnData::I64(values, valid) } = col else { return Ok(()) };
-        let Some(held) = self.lead.as_ref().filter(|lead| lead.len() > 0).and_then(|lead| lead.column(name)) else {
-            return Ok(());
-        };
-        if !held.dtype().is_float() {
-            return Ok(());
+        if self.has_retained_inputs() {
+            if let Some(value) = col.inexact_i64_for_float(from, end) {
+                return self.check_history_integer(name, value);
+            }
         }
-        for row in from..end {
-            if valid.is_valid(row) && crate::numeric::i64_to_f64_exact(values[row]).is_none() {
-                return Err(lead_inexact(name, values[row]));
+        Ok(())
+    }
+
+    #[cold]
+    fn check_history_integer(&self, name: &str, value: i64) -> Result<()> {
+        if self.lead.as_ref().filter(|lead| lead.len() > 0).and_then(|lead| lead.column(name))
+            .is_some_and(|held| held.dtype().is_float())
+        {
+            return Err(lead_inexact(name, value));
+        }
+        for (cached, held) in self.raw_checkpoint_inputs(name) {
+            if held.dtype().is_float() {
+                return Err(checkpoint_dtype_error(name, cached, crate::DType::I64, format_args!(
+                    "{value} is not exactly representable as F64"
+                )));
             }
         }
         Ok(())
@@ -333,12 +327,9 @@ impl DataFrame {
         cells: impl IntoIterator<Item = (&'a Column, usize)>,
     ) -> Result<()> {
         let value = dst.checked_fold_value(row, op, restart, cells)?;
-        if let (Column { data: ColumnData::I64(..) }, Some(value), Some(lead)) = (dst, value, &self.lead) {
-            if lead.len() > 0 && crate::numeric::i64_to_f64_exact(value).is_none() {
-                let name = &self.names[col];
-                if lead.column(name).is_some_and(|held| held.dtype().is_float()) {
-                    return Err(lead_inexact(name, value));
-                }
+        if let (Column { data: ColumnData::I64(..) }, Some(value)) = (dst, value) {
+            if self.has_retained_inputs() && crate::numeric::i64_to_f64_exact(value).is_none() {
+                self.check_history_integer(&self.names[col], value)?;
             }
         }
         Ok(())
@@ -353,13 +344,29 @@ impl DataFrame {
             return Ok(());
         }
         self.check_lead_values(name, col, 0, col.len())?;
-        join(lead.tail(name, lead.len(), col.dtype()), &col.slice(0, 0)).map(|_| ()).map_err(|e| {
+        lead.tail(name, lead.len(), col.dtype()).check_join_lossless(col).map_err(|e| {
             VolasError::DType(format!(
                 "cannot replace column \"{name}\" with {} values: this frame's cached columns read \
                  its rows before the frame's first row, which hold {} values ({e})",
                 col.dtype(),
                 lead.column(name).map(|c| c.dtype().to_string()).unwrap_or_default()
             ))
+        })
+    }
+
+    /// A whole-column replacement must still join every retained raw checkpoint.
+    pub(super) fn check_checkpoint_dtype(&self, name: &str, col: &Column) -> Result<()> {
+        for (cached, held) in self.raw_checkpoint_inputs(name) {
+            held.check_join_lossless(col).map_err(|error| checkpoint_dtype_error(name, cached, col.dtype(), error))?;
+        }
+        Ok(())
+    }
+
+    fn raw_checkpoint_inputs<'a>(&'a self, name: &'a str) -> impl Iterator<Item = (&'a str, &'a Column)> {
+        self.computed.iter().filter_map(move |(cached, meta)| {
+            let point = meta.checkpoint.as_ref()?;
+            let (_, held) = point.raw.iter().find(|(input, _)| input == name)?;
+            Some((cached.as_ref(), held))
         })
     }
 
@@ -383,13 +390,20 @@ impl DataFrame {
             .names
             .iter()
             .zip(&frame.columns)
-            .map(|(name, col)| join(lead.tail(name, take, col.dtype()), col).expect("checked when the column was written"))
+            .map(|(name, col)| lead.tail(name, take, col.dtype()).join_lossless(col).expect("checked when the column was written"))
             .collect();
         DataFrame::new(frame.names.to_vec(), columns, None)
             .expect("equal-length columns")
             .with_origin(frame.origin - take)
             .expect("the lead extends only the start of the frame")
     }
+}
+
+#[cold]
+fn checkpoint_dtype_error(name: &str, cached: &str, dtype: crate::DType, error: impl std::fmt::Display) -> VolasError {
+    VolasError::DType(format!(
+        "cannot write {dtype} values to column \"{name}\": cached column \"{cached}\" reads its checkpoint ({error})"
+    ))
 }
 
 fn lead_inexact(name: &str, value: i64) -> VolasError {

@@ -82,7 +82,7 @@ impl CheckpointFold<'_, '_, '_, '_> {
             bar.check_into(self.current, self.current, current_layout, 0, true)?;
             return self.current.refold_admitted(0, &bar.rows, &current_layout.ops, false);
         }
-        if !self.replace && self.before.lead.is_some() {
+        if !self.replace && self.before.has_retained_inputs() {
             for &(dst, _, _) in &before_layout.ops {
                 self.before.check_lead_values(&self.before.names[dst], &self.current.columns[dst], 0, 1)?;
             }

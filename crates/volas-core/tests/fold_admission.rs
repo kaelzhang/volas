@@ -16,7 +16,7 @@ fn schema_changes_retire_proofs_but_value_writes_keep_them() {
     assert!(!plan.matches(&target));
     assert!(plan.admit(&target, &frame(vec![1.])).is_err());
     let plan = FoldLayout::new(&target, |_| CombineOp::Sum).unwrap();
-    target.set_computed("x", Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window });
+    target.set_computed("x", Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
     assert!(!plan.matches(&target));
     let plan = FoldLayout::new(&target, |_| CombineOp::Sum).unwrap();
     assert!(!plan.matches(&target.take(&[0]).unwrap()));
@@ -34,7 +34,7 @@ fn restoring_different_computed_roles_retires_fold_proofs() {
     let reach = Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window };
     let restore = |name| {
         let mut cached = plain.clone();
-        cached.set_computed(name, Arc::new(()), reach);
+        cached.set_computed(name, Arc::new(()), reach).unwrap();
         plain.clone().with_continuation(cached.continuation(), |_| Ok((Arc::new(()), reach)), |_, _| true).unwrap()
     };
     let left = restore("y");
@@ -50,7 +50,7 @@ fn restoring_different_computed_roles_retires_fold_proofs() {
 fn forming_fold_with_state() -> (DataFrame, DataFrame) {
     let mut target = frame(vec![1., 2., 3.]);
     target.set_column("ema", Column::f64(vec![1., 1.5, 2.25])).unwrap();
-    target.set_computed("ema", Arc::new(()), Reach { lookback: 2, resume: 0, continuation: 2, history: History::Carried { operands: 0 } });
+    target.set_computed("ema", Arc::new(()), Reach { lookback: 2, resume: 0, continuation: 2, history: History::Carried { operands: 0 } }).unwrap();
     target.set_computed_states("ema", Some(vec![2.25]), Some(vec![1.5]));
     (target, frame(vec![9.]))
 }
@@ -78,7 +78,7 @@ fn marking_an_unknown_column_computed_preserves_schema_and_metadata() {
     let mut target = frame(vec![1.]);
     let layout = FoldLayout::new(&target, |_| CombineOp::Sum).unwrap();
     let before = target.continuation();
-    target.set_computed("absent", Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window });
+    target.set_computed("absent", Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
     assert!(!target.is_computed("absent"));
     assert_eq!(target.continuation(), before);
     assert!(layout.matches(&target));
@@ -168,7 +168,7 @@ impl volas_core::Replay for NoReplay {
 #[test]
 fn projected_writes_admit_their_own_retained_history() {
     let mut parent = DataFrame::new(vec!["x".into(), "cache".into()], vec![Column::f64(vec![1., 2., 3.]), Column::f64(vec![1., 2., 3.])], None).unwrap();
-    parent.set_computed("cache", Arc::new(()), Reach { lookback: 1, resume: 1, continuation: 1, history: History::Window });
+    parent.set_computed("cache", Arc::new(()), Reach { lookback: 1, resume: 1, continuation: 1, history: History::Window }).unwrap();
     let slice = parent.rows(2, 3, &NoReplay);
     let mut before = slice.forming_fold_probe();
     assert!(before.lead_rows() > 0);
@@ -240,7 +240,7 @@ fn range_step_rejects_capacity_before_publishing_the_index() {
 #[test]
 fn dropping_a_computed_cell_retires_its_previous_fold_layout() {
     let mut target = DataFrame::new(vec!["x".into(), "cache".into()], vec![Column::f64(vec![1.]), Column::f64(vec![2.])], None).unwrap();
-    target.set_computed("cache", Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window });
+    target.set_computed("cache", Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
     let layout = FoldLayout::new(&target, |_| CombineOp::Sum).unwrap();
     target.check_writes(vec![volas_core::CellWrite { col: 1, rows: vec![0], values: Column::f64(vec![3.]) }]).unwrap().land();
     assert!(!target.is_computed("cache"));
@@ -251,7 +251,7 @@ fn dropping_a_computed_cell_retires_its_previous_fold_layout() {
 #[test]
 fn incoming_computed_values_become_complete_admitted_data() {
     let mut source = DataFrame::new(vec!["x".into(), "y".into()], vec![Column::f64(vec![2., 3.]), Column::f64(vec![5., 7.])], None).unwrap();
-    source.set_computed("y", Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window });
+    source.set_computed("y", Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
     let mut target = DataFrame::new(vec!["x".into(), "y".into()], vec![Column::f64(vec![0.]), Column::f64(vec![0.])], None).unwrap();
     let layout = FoldLayout::new(&target, |_| CombineOp::Sum).unwrap();
     let admitted = layout.admit(&target, &source).unwrap();
@@ -319,7 +319,7 @@ fn checked_replacement_lands_converted_cells_once_and_keeps_missing_payloads() {
     let mut target = DataFrame::new(vec!["y".into(), "x".into(), "z".into(), "cache".into()],
         vec![Column::f64(vec![1.]), Column::i64(vec![2]), Column::bool(vec![false]), Column::f64(vec![99.])],
         Some(Index::new(None, IndexKind::Datetime(vec![17].into(), Tz::Utc)).unwrap())).unwrap();
-    target.set_computed("cache", Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window });
+    target.set_computed("cache", Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
     let source = DataFrame::new(vec!["extra".into(), "z".into(), "y".into(), "x".into(), "cache".into()],
         vec![Column::str(vec!["a".into(), "b".into()]), Column::bool(vec![false, true]), Column::i64(vec![7, 8]),
              Column::f64(vec![3., 4.]), Column::str(vec!["ignored".into(), "ignored".into()])],
@@ -443,7 +443,7 @@ fn bound_checkpoint_rejects_shape_schema_and_overflow_before_publication() {
 #[test]
 fn bound_checkpoint_keeps_retained_lead_and_cancelled_append_keeps_dense_mask() {
     let mut parent = DataFrame::new(vec!["x".into(), "cache".into()], vec![Column::f64(vec![1., 2., 3.]), Column::f64(vec![1., 2., 3.])], None).unwrap();
-    parent.set_computed("cache", Arc::new(()), Reach { lookback: 1, resume: 1, continuation: 1, history: History::Window });
+    parent.set_computed("cache", Arc::new(()), Reach { lookback: 1, resume: 1, continuation: 1, history: History::Window }).unwrap();
     let slice = parent.rows(2, 3, &NoReplay);
     let mut before = slice.forming_fold_probe();
     let mut current = before.clone();

@@ -11,6 +11,11 @@ command . sub : args @ series  op  command ...
    └── indicator name                                       (e.g. ma, macd, boll)
 ```
 
+Built-in command and sub-command names are ASCII case-insensitive.
+`MACD.SIGNAL`, `macd.signal` and `Macd.DeA` resolve to the same output line
+and share the canonical column name `macd.signal`. Ordinary column names are
+case-sensitive.
+
 ### `directive` Example
 
 Here lists several use cases of column names
@@ -161,9 +166,16 @@ child publishes its empty-window state at anchors in a leading missing run. Cach
 recursive `mavp` and expressions containing it omit these periodic checkpoints and
 materialize the full period bank when a history boundary needs it. A purely
 finite-window expression keeps only its terminal continuation states.
+Recovering terminal states for a slice advances only the periods used by the
+history and the replayed rows. A warm-up checkpoint stores raw inputs and can
+replay after a column replacement when both parts share a lossless dtype.
 Rust callers can use `volas_directive::exec::execute_for_cache` for this cache policy;
 `execute_with_states_and_anchors` explicitly requests checkpoints for either kind of
 expression. Both use the same continuation-state representation.
+
+The exclusive end of a frame that caches directives must be at most `2**53`.
+Caching, growing a cached frame, and computing directives that return absolute
+extremum positions raise `OverflowError` beyond this limit.
 
 
 ### Names: a data column or a built-in command

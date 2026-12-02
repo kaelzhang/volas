@@ -7,7 +7,7 @@ use volas_core::{datetime, Column, DataFrame, History, Reach};
 
 fn cached(values: Vec<f64>) -> DataFrame {
     let mut df = DataFrame::new(vec!["value".into()], vec![Column::f64(values)], None).unwrap();
-    df.set_computed("value", Arc::new(()), Reach { lookback: 1, resume: 0, continuation: 1, history: History::Window });
+    df.set_computed("value", Arc::new(()), Reach { lookback: 1, resume: 0, continuation: 1, history: History::Window }).unwrap();
     df
 }
 
@@ -43,7 +43,7 @@ fn a_failed_write_of_a_stepped_row_leaves_the_states_untouched() {
     assert_eq!(df.column("value").unwrap().as_f64().unwrap(), &[1.0, 2.0, 3.0]);
     // the same step over a stale row writes it and advances both states
     let mut df = DataFrame::new(vec!["close".into(), "value".into()], vec![Column::f64(vec![5.0, 6.0, 7.0]), Column::f64(vec![1.0, 2.0, 3.0])], None).unwrap();
-    df.set_computed("value", Arc::new(()), Reach { lookback: 1, resume: 0, continuation: 1, history: History::Window });
+    df.set_computed("value", Arc::new(()), Reach { lookback: 1, resume: 0, continuation: 1, history: History::Window }).unwrap();
     df.set_computed_states("value", Some(vec![10.0]), Some(vec![9.0]));
     df.append(&DataFrame::new(vec!["close".into()], vec![Column::f64(vec![8.0])], None).unwrap()).unwrap();
     let stepped = df.resume_computed_value("value", |_, prev, _, next| {

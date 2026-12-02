@@ -616,7 +616,8 @@ pandas (`concat`, outer) would instead grow the frame with the new column. volas
 rejects it so an exchange adding a field can never quietly lose data.
 
 Appending also raises `OverflowError` if the exclusive end of the frame's absolute
-row positions would exceed the platform's row-position limit.
+row positions would exceed the platform's row-position limit, or `2**53` when the
+frame has cached directives. The directive cache stores row positions in float64.
 
 Rows appended with a default `RangeIndex` carry no labels of their own, so they take
 the next row labels: appended to a frame with integer labels `0, 1, 2`, one such row

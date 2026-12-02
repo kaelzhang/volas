@@ -31,8 +31,8 @@ fn frame(rows: usize) -> DataFrame {
         None,
     )
     .unwrap();
-    df.set_computed("ma", std::sync::Arc::new(()), Reach { lookback: 2, resume: 3, continuation: 2, history: History::Window });
-    df.set_computed("ema", std::sync::Arc::new(()), Reach { lookback: 4, resume: 0, continuation: 4, history: History::Carried { operands: 0 } });
+    df.set_computed("ma", std::sync::Arc::new(()), Reach { lookback: 2, resume: 3, continuation: 2, history: History::Window }).unwrap();
+    df.set_computed("ema", std::sync::Arc::new(()), Reach { lookback: 4, resume: 0, continuation: 4, history: History::Carried { operands: 0 } }).unwrap();
     let last = rows as f64 - 1.0;
     df.set_computed_states("ema", Some(vec![last]), Some(vec![last - 1.0]));
     df
@@ -119,7 +119,7 @@ fn a_joint_visible_and_lead_slab_preserves_float_bits_and_separate_nan_facts() {
     let mut df = DataFrame::new(vec!["x".into(), "y".into(), "ma".into()],
         vec![Column::f64(x), Column::f64(y), Column::f64(vec![0.0; 100])], None).unwrap();
     assert!(df.column("x").unwrap().has_nan());
-    df.set_computed("ma", Arc::new(()), Reach { lookback: 2, resume: 3, continuation: 2, history: History::Window });
+    df.set_computed("ma", Arc::new(()), Reach { lookback: 2, resume: 3, continuation: 2, history: History::Window }).unwrap();
     let copied = df.rows(90, 95, &NoReplay);
     assert_eq!(copied.lead_rows(), 3);
     assert_eq!(lead_of(&copied, "x")[1].to_bits(), payload.to_bits());
@@ -140,7 +140,7 @@ fn a_prefix_copy_writes_only_its_visible_range_and_releases_the_source() {
     let weak = Arc::downgrade(&guard);
     drop(guard);
     assert!(!source.has_nan());
-    df.set_computed("ma", Arc::new(()), Reach { lookback: 2, resume: 3, continuation: 2, history: History::Window });
+    df.set_computed("ma", Arc::new(()), Reach { lookback: 2, resume: 3, continuation: 2, history: History::Window }).unwrap();
     let mut copied = df.rows(90, 95, &NoReplay);
     assert_eq!(copied.column("x").unwrap().known_has_nan(), Some(false));
     assert_eq!(lead_of(&copied, "x"), vec![87.0, 88.0, 89.0]);
@@ -192,7 +192,7 @@ fn a_tail_keeps_every_cached_column_with_its_states_and_lead() {
 fn a_recursion_without_a_state_keeps_its_whole_history() {
     let mut df = frame(10);
     df.set_column("kcw", Column::f64(vec![0.0; 10])).unwrap();
-    df.set_computed("kcw", std::sync::Arc::new(()), Reach { lookback: 1, resume: 0, continuation: 1, history: History::Carried { operands: 0 } });
+    df.set_computed("kcw", std::sync::Arc::new(()), Reach { lookback: 1, resume: 0, continuation: 1, history: History::Carried { operands: 0 } }).unwrap();
     let tail = df.rows(6, 10, &NoReplay);
     assert_eq!(lead(&tail), vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
     // a short lead of a long frame is a copy; one of most of its rows shares its buffers
@@ -212,7 +212,7 @@ fn a_recursion_without_a_state_keeps_its_whole_history() {
 fn a_lead_keeps_its_history_whatever_dtype_a_column_takes() {
     let mut df = frame(10);
     df.set_column("close", Column::f64((0..10).map(|i| i as f64 + 0.123456789).collect())).unwrap();
-    df.set_computed("ma", std::sync::Arc::new(()), Reach { lookback: 2, resume: 3, continuation: 2, history: History::Window });
+    df.set_computed("ma", std::sync::Arc::new(()), Reach { lookback: 2, resume: 3, continuation: 2, history: History::Window }).unwrap();
     let tail = df.rows(7, 10, &NoReplay);
     // a whole column of another dtype: the history and the new values read in their
     // lossless common dtype — never rounded, never missing
@@ -236,7 +236,7 @@ fn a_lead_keeps_its_history_whatever_dtype_a_column_takes() {
 fn a_lead_shrinks_with_the_columns_that_read_it() {
     let mut df = frame(100);
     df.set_column("kcw", Column::f64(vec![0.0; 100])).unwrap();
-    df.set_computed("kcw", std::sync::Arc::new(()), Reach { lookback: 1, resume: 0, continuation: 1, history: History::Carried { operands: 0 } });
+    df.set_computed("kcw", std::sync::Arc::new(()), Reach { lookback: 1, resume: 0, continuation: 1, history: History::Carried { operands: 0 } }).unwrap();
     // ema replays from its checkpoint at row 89, which the tail holds the row after
     df.set_computed_checkpoint("ema", Ok(Checkpoint { at: 89, state: Some(vec![89.0].into()), raw: vec![] }));
     let tail = df.rows(90, 100, &NoReplay);
@@ -484,7 +484,7 @@ fn a_time_zone_change_is_a_new_series() {
         Some(Index::new(None, crate::IndexKind::Datetime(vec![0, 60_000_000_000].into(), Tz::Naive)).unwrap()),
     )
     .unwrap();
-    df.set_computed("ma", std::sync::Arc::new(()), Reach { lookback: 1, resume: 0, continuation: 1, history: History::Window });
+    df.set_computed("ma", std::sync::Arc::new(()), Reach { lookback: 1, resume: 0, continuation: 1, history: History::Window }).unwrap();
     let utc = df.tz_localize(Tz::Utc).unwrap();
     assert_eq!((utc.names(), utc.index().tz()), (&["close".to_string()][..], Tz::Utc));
     assert!(df.tz_convert(Tz::Utc).is_err()); // naive
@@ -734,7 +734,7 @@ fn interleaved_raw_float_history_preserves_known_clean_facts_and_independent_ran
     drop(guard);
     assert!(!source.has_nan());
     assert!(!df.column("raw_b").unwrap().has_nan());
-    df.set_computed("ma", Arc::new(()), Reach { lookback: 19, resume: 20, continuation: 20, history: History::Window });
+    df.set_computed("ma", Arc::new(()), Reach { lookback: 19, resume: 20, continuation: 20, history: History::Window }).unwrap();
     let mut copied = df.rows(900, 950, &NoReplay);
     assert_eq!(copied.lead_rows(), 20);
     assert_eq!(copied.column("raw_a").unwrap().known_has_nan(), Some(false));
@@ -771,7 +771,7 @@ fn a_checkpoint_lead_keeps_raw_operands_but_does_not_duplicate_carried_tails() {
     let mut source = frame(100);
     source.set_computed("ema", std::sync::Arc::new(()), Reach {
         lookback: 40, resume: 40, continuation: 40, history: History::Carried { operands: 7 },
-    });
+    }).unwrap();
     source.set_computed_checkpoint("ema", Ok(Checkpoint { at: 79, state: Some(vec![79.0].into()), raw: vec![] }));
     let tail = source.rows(90, 100, &NoReplay);
     // Raw rows 73..80 feed its stateless operands; 80..90 advance from the checkpoint.
@@ -893,7 +893,7 @@ fn irregular_anchor_batches_append_and_overlapping_grid_batches_keep_existing_va
 fn an_integer_history_keeps_native_integer_folds_outside_float_precision() {
     let mut source = DataFrame::new(vec!["volume".into(), "ma".into()],
         vec![Column::i64(vec![1, 2, 3, 4]), Column::f64(vec![0.0; 4])], None).unwrap();
-    source.set_computed("ma", Arc::new(()), Reach { lookback: 2, resume: 3, continuation: 2, history: History::Window });
+    source.set_computed("ma", Arc::new(()), Reach { lookback: 2, resume: 3, continuation: 2, history: History::Window }).unwrap();
     let mut tail = source.rows(2, 4, &NoReplay);
     let bar = DataFrame::new(vec!["volume".into()], vec![Column::i64(vec![1 << 53])], None).unwrap();
     tail.fold_forming_row(0, &bar, 0, &[(0, 0, crate::CombineOp::Sum)], true).unwrap();

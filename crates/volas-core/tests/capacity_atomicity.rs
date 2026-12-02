@@ -52,7 +52,7 @@ static ALLOCATOR: FailReservation = FailReservation;
 #[test]
 fn later_column_reservation_error_publishes_no_index_values_or_cache() {
     let mut target = DataFrame::new(vec!["a".into(), "b".into()], vec![Column::i64(vec![1]), Column::f64(vec![2.])], None).unwrap();
-    target.set_computed("b", Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window });
+    target.set_computed("b", Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
     target.set_computed_states("b", Some(vec![7.]), None);
     let before = target.clone();
     let rows = DataFrame::from_columns(vec![], vec![], 8192).unwrap();
@@ -94,7 +94,7 @@ fn replacement_reserves_later_string_payload_before_the_first_value_write() {
 #[test]
 fn warmed_shared_computed_append_does_not_allocate_again() {
     let mut target = DataFrame::new(vec!["x".into(), "cached".into()], vec![Column::f64(vec![1.; 128]), Column::f64(vec![7.; 128])], None).unwrap();
-    target.set_computed("cached", Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window });
+    target.set_computed("cached", Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
     let snapshot = target.series("cached").unwrap();
     let row = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![2.])], None).unwrap();
     target.append(&row).unwrap();

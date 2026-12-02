@@ -147,7 +147,7 @@ fn a_checkpoint_of_an_empty_or_later_history_is_none() {
     let cached = |df: &DataFrame| {
         let mut df = df.clone();
         df.set_column("ema:5", execute(&df, &node).unwrap()).unwrap();
-        df.set_computed("ema:5", std::sync::Arc::new((*node).clone()), volas_directive::lookback::reach(&node));
+        df.set_computed("ema:5", std::sync::Arc::new((*node).clone()), volas_directive::lookback::reach(&node)).unwrap();
         df
     };
     let empty = cached(&frame().slice_data(0, 0));

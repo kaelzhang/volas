@@ -104,9 +104,7 @@ fn replay_for(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize, since: us
     let held = cp.raw.first()?.1.len();
     let names: Vec<String> = cp.raw.iter().map(|(n, _)| n.clone()).collect();
     let cols = cp.raw.iter().map(|(n, c)| {
-        let mut c = c.clone();
-        c.append(&df.column(n).ok()?.slice(first, end)).ok()?;
-        Some(c)
+        c.clone().join_lossless(&df.column(n).ok()?.slice(first, end)).ok()
     }).collect::<Option<Vec<_>>>()?;
     let joined = DataFrame::new(names, cols, None).ok()?.with_origin(next.checked_sub(held)?).ok()?;
     let (values, mut state, _) = super::execute_with_states(&joined, node).ok()?;

@@ -271,7 +271,7 @@
             None,
         )
         .unwrap();
-        h.set_computed("sig", std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window });
+        h.set_computed("sig", std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
         let only_a3 = DataFrame::new(vec!["a".into()], vec![Column::f64(vec![2.0])], None).unwrap();
         h.append(&only_a3).unwrap();
         assert_eq!(h.column("sig").unwrap().as_bool().unwrap(), &[true, false]);
@@ -280,7 +280,7 @@
     #[test]
     fn computed_tail_update_and_dtype_guard() {
         let mut df = sample();
-        df.set_computed("a", std::sync::Arc::new(()), Reach { lookback: 1, resume: 0, continuation: 1, history: History::Window });
+        df.set_computed("a", std::sync::Arc::new(()), Reach { lookback: 1, resume: 0, continuation: 1, history: History::Window }).unwrap();
         assert_eq!(df.computed_columns().len(), 1);
         // overwrite the tail of the F64 column "a" with an F64 tail
         df.update_computed_tail("a", 1, &Column::f64(vec![8.0, 9.0]))
@@ -305,7 +305,7 @@
             None,
         )
         .unwrap();
-        df.set_computed("close", std::sync::Arc::new(()), Reach { lookback: 11, resume: 0, continuation: 11, history: History::Window });
+        df.set_computed("close", std::sync::Arc::new(()), Reach { lookback: 11, resume: 0, continuation: 11, history: History::Window }).unwrap();
         // A carried EMA state as of row 59.
         df.set_computed_states("close", Some(vec![42.0]), None);
         // A slice keeping >= lookback rows AND ending at `valid_rows` carries the column
@@ -325,7 +325,7 @@
         assert_eq!(too_short.computed_columns().len(), 1);
         assert_eq!(too_short.lead_rows(), 12);
         // A column needing one row past its lookback retains that row in its lead
-        df.set_computed("close", std::sync::Arc::new(()), Reach { lookback: 11, resume: 0, continuation: 12, history: History::Window });
+        df.set_computed("close", std::sync::Arc::new(()), Reach { lookback: 11, resume: 0, continuation: 12, history: History::Window }).unwrap();
         assert_eq!(df.rows(49, 60, &NoReplay).computed_columns().len(), 1);
         assert_eq!(df.rows(49, 60, &NoReplay).lead_rows(), 12);
         assert_eq!(df.rows(48, 60, &NoReplay).computed_columns()[0].1.reach.continuation, 12);
@@ -342,7 +342,7 @@
             None,
         )
         .unwrap();
-        df.set_computed("close", std::sync::Arc::new(()), Reach { lookback: 2, resume: 0, continuation: 2, history: History::Window });
+        df.set_computed("close", std::sync::Arc::new(()), Reach { lookback: 2, resume: 0, continuation: 2, history: History::Window }).unwrap();
         df
     }
 
@@ -355,7 +355,7 @@
             None,
         )
         .unwrap();
-        df.set_computed("close", std::sync::Arc::new(()), Reach { lookback: 2, resume: 0, continuation: 2, history: History::Window });
+        df.set_computed("close", std::sync::Arc::new(()), Reach { lookback: 2, resume: 0, continuation: 2, history: History::Window }).unwrap();
         df.set_computed_states("close", Some(vec![8.0]), Some(vec![7.0]));
         df.append(&DataFrame::new(vec!["x".into()], vec![Column::f64(vec![9.0])], None).unwrap())
             .unwrap();
@@ -437,7 +437,7 @@
         df.invalidate_computed_forming_row(9);
         assert_eq!(meta(&df).state.as_ref().map(|words| words.to_vec()), None);
         df.set_column("x", Column::f64(vec![0.0; 10])).unwrap();
-        df.set_computed("x", std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window });
+        df.set_computed("x", std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
         df.invalidate_computed_on_write("x");
         assert_eq!((meta(&df).state.as_ref().map(|words| words.to_vec()), meta(&df).state_before_last.as_ref().map(|words| words.to_vec())), (None, None));
     }
@@ -480,7 +480,7 @@
             None,
         )
         .unwrap();
-        df.set_computed("close", std::sync::Arc::new(()), Reach { lookback, resume: 0, continuation: lookback, history: History::Window });
+        df.set_computed("close", std::sync::Arc::new(()), Reach { lookback, resume: 0, continuation: lookback, history: History::Window }).unwrap();
         df
     }
 
@@ -520,7 +520,7 @@
             None,
         )
         .unwrap();
-        df.set_computed("close", std::sync::Arc::new(()), Reach { lookback: 11, resume: 0, continuation: 11, history: History::Window });
+        df.set_computed("close", std::sync::Arc::new(()), Reach { lookback: 11, resume: 0, continuation: 11, history: History::Window }).unwrap();
         df.set_computed_states("close", Some(vec![42.0]), None);
         // slice() carries it (continuable, with the recursive state) ...
         assert_eq!(df.rows(40, 60, &NoReplay).computed_columns().len(), 1);
@@ -573,7 +573,7 @@
     #[test]
     fn write_cells_drops_computed_status() {
         let mut df = sample();
-        df.set_computed("a", std::sync::Arc::new(()), Reach { lookback: 1, resume: 0, continuation: 1, history: History::Window });
+        df.set_computed("a", std::sync::Arc::new(()), Reach { lookback: 1, resume: 0, continuation: 1, history: History::Window }).unwrap();
         assert_eq!(df.computed_columns().len(), 1);
         // a manual write into the cached column drops its computed status
         df.write_one(0, &[0], &Column::f64(vec![7.0]))

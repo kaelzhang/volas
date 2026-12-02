@@ -32,16 +32,26 @@ fn row_capacity_error(rows: usize) -> VolasError {
     VolasError::Value(format!("a frame holds at most {MAX_ROWS} rows, not {rows}"))
 }
 
-/// The exclusive end of a frame's absolute row positions must fit in a row number.
+/// The exclusive end must fit in a row number and, for carried state, a float64 word.
 #[inline]
-pub(crate) fn admit_origin(origin: usize, height: usize) -> Result<usize> {
-    origin.checked_add(height).ok_or_else(|| origin_overflow(origin, height))
+pub(crate) fn admit_origin(origin: usize, height: usize, carried: bool) -> Result<usize> {
+    let end = origin.checked_add(height).ok_or_else(|| origin_overflow(origin, height))?;
+    if end as u64 > crate::numeric::F64_EXACT_INT && carried {
+        return Err(carried_origin_overflow(origin, height));
+    }
+    Ok(end)
 }
 
 #[cold]
 #[inline(never)]
 fn origin_overflow(origin: usize, height: usize) -> VolasError {
     VolasError::Overflow(format!("{height} rows at position {origin} exceed the absolute row limit"))
+}
+
+#[cold]
+#[inline(never)]
+fn carried_origin_overflow(origin: usize, height: usize) -> VolasError {
+    VolasError::Overflow(format!("{height} rows at position {origin} exceed the float64-exact absolute row limit (2^53)"))
 }
 
 /// Row labels plus an optional name.

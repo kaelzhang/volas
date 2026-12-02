@@ -98,3 +98,31 @@ def test_replay_of_a_newer_directive_excludes_another_directives_older_lead():
     prefix.append(DataFrame({k: v[528:529] for k, v in values.items()}, index=[528]))
     want = DataFrame({k: v[511:529] for k, v in values.items()})[directive]
     assert_exact(prefix[directive].to_numpy(), want.to_numpy())
+
+
+def test_raw_warmup_checkpoint_accepts_lossless_widening_and_pickle():
+    import pickle
+
+    directive = 'ema:3+wma:600'
+    source = DataFrame({'close': list(range(1, 581))})
+    source[directive]
+    sliced = source.iloc[550:]
+    assert _state(sliced)['computed'][0]['checkpoint']['raw']
+    sliced['close'] = [100.5] * 30
+    sliced.fulfill()
+    restored = pickle.loads(pickle.dumps(sliced))
+    for _ in range(24):
+        restored.append({'close': 101.5})
+    expected = DataFrame({'close': [*map(float, range(1, 551)), *([100.5] * 30), *([101.5] * 24)]})
+    assert_exact(restored[directive].to_numpy(), expected[directive].to_numpy()[550:])
+
+
+def test_raw_warmup_checkpoint_refuses_a_nonnumeric_replacement():
+    directive = 'ema:3+wma:600'
+    source = DataFrame({'close': list(range(1, 581))})
+    source[directive]
+    sliced = source.iloc[550:]
+    assert not _state(sliced)['lead']
+    with pytest.raises(TypeError, match='checkpoint'):
+        sliced['close'] = ['bad'] * 30
+    assert sliced['close'].to_list() == list(range(551, 581))

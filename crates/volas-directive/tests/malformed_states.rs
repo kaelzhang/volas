@@ -145,3 +145,24 @@ fn a_kernel_part_of_another_shape_is_never_read_out_of_bounds() {
     failures.dedup_by_key(|f| (f.split(" on ").next().map(str::to_owned), f.rsplit(" at ").next().map(str::to_owned)));
     assert!(failures.is_empty(), "{total} panic(s), {} distinct line × site:\n{}", failures.len(), failures.join("\n"));
 }
+
+#[test]
+fn an_early_chain_cursor_cannot_resume_without_the_required_history() {
+    let frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
+    let node = parse("llv:20@(ema:3)").unwrap();
+    let early = initial_state(&frame, &node, 5).unwrap();
+    assert!(volas_directive::exec::admits_state(&node, &early));
+    assert!(execute_resume(&frame, &node, &early, 5, 6, 0).is_some());
+    assert!(execute_resume(&frame, &node, &early, CUT, ROWS, 0).is_none());
+}
+
+#[test]
+fn a_chain_cursor_must_hold_at_least_one_row() {
+    let frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
+    let node = parse("llv:20@(ema:3)").unwrap();
+    let mut state = initial_state(&frame, &node, CUT).unwrap();
+    let span = state[0] as usize;
+    state[0] = 0.0;
+    state.truncate(state.len() - span);
+    assert!(!volas_directive::exec::admits_state(&node, &state));
+}

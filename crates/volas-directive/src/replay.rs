@@ -91,10 +91,12 @@ pub fn states_at(frame: &DataFrame, name: &str, end: usize) -> Option<(Vec<f64>,
     if end == 0 || end > frame.height() { return None; }
     let last = (frame.origin() + end).checked_sub(1)?;
     replayed(frame, name, |history| {
-        use crate::exec_resume::prefix;
         let node = history.history.node;
+        if crate::exec::requires_prefix_checkpoint(node) {
+            return history.live_at(last, end > 1);
+        }
         let from = history.nearest(last).map_or(history.history.since, |cp| cp.at + 1);
-        if !prefix::requires_prefix_checkpoint(node) && last - from.min(last) > volas_core::dataframe::ANCHOR_SPACING {
+        if last - from.min(last) > volas_core::dataframe::ANCHOR_SPACING {
             return None;
         }
         let before = (end > 1).then(|| history.at(last - 1)).flatten();
@@ -102,8 +104,8 @@ pub fn states_at(frame: &DataFrame, name: &str, end: usize) -> Option<(Vec<f64>,
             Some(b) => history.step(b, last)?,
             None => history.at(last)?,
         };
-        let state = prefix::live(node, at.state?.to_vec())?;
-        let before = before.and_then(|b| b.state).and_then(|state| prefix::live(node, state.to_vec()));
+        let state = at.state?.to_vec();
+        let before = before.and_then(|b| b.state).map(|state| state.to_vec());
         Some((state, before))
     })
 }
@@ -167,6 +169,22 @@ impl<'a> History<'a> {
 }
 
 impl Replayed<'_> {
+    /// Recover live states without forming or advancing a boundary's dormant stages.
+    fn live_at(&self, last: usize, keep_before: bool) -> Option<(Vec<f64>, Option<Vec<f64>>)> {
+        let h = &self.history;
+        let end = last + 1 - self.rows.origin();
+        let checkpoint = last.checked_sub(1).and_then(|prior| self.nearest(prior));
+        let (_, after, before) = match checkpoint {
+            Some(cp) => crate::exec::replay_live(&self.rows, h.node, &cp, end, h.since)?,
+            None => {
+                let start = h.since.checked_sub(self.rows.origin())?;
+                let prefix = self.rows.slice_data(start, end);
+                crate::exec::execute_with_states(&prefix, h.node).ok()?
+            }
+        };
+        Some((after?, before.filter(|_| keep_before)))
+    }
+
     /// The checkpoint as of absolute row `at`, replayed from the nearest anchor before it
     /// (or the history's start, or the frame's checkpoint), forming the anchors it passes —
     /// never at the frame's last row, which a re-sent row replaces.
@@ -261,7 +279,7 @@ mod cache_policy_tests {
                 let (column, state, before, anchors) = crate::exec::execute_for_cache(&cached, &node).unwrap();
                 assert!(anchors.is_empty());
                 cached.set_column(text, column).unwrap();
-                cached.set_computed(text, std::sync::Arc::new((*node).clone()), crate::lookback::reach(&node));
+                cached.set_computed(text, std::sync::Arc::new((*node).clone()), crate::lookback::reach(&node)).unwrap();
                 cached.set_computed_states(text, state, before);
                 let mut part = cached.rows(600, 1600, &Replayer);
                 let carried = part.computed_resume_state(text).unwrap().0.to_vec();
@@ -313,7 +331,7 @@ mod checkpoint_sharing_tests {
         let mut frame = DataFrame::new(vec!["close".into(), "ema:5".into()],
             vec![volas_core::Column::f64(vec![1.0; 1200]); 2], None).unwrap();
         let node = crate::parse("ema:5").unwrap();
-        frame.set_computed("ema:5", std::sync::Arc::new((*node).clone()), crate::lookback::reach(&node));
+        frame.set_computed("ema:5", std::sync::Arc::new((*node).clone()), crate::lookback::reach(&node)).unwrap();
         frame.set_computed_checkpoint("ema:5", Ok(volas_core::Checkpoint {
             at: 511, state: Some(vec![123.0].into()), raw: vec![],
         }));
@@ -335,7 +353,7 @@ mod checkpoint_sharing_tests {
             let node = crate::parse(text).unwrap();
             let mut frame = source.clone();
             frame.set_column(text, crate::execute(&source, &node).unwrap()).unwrap();
-            frame.set_computed(text, std::sync::Arc::new((*node).clone()), crate::lookback::reach(&node));
+            frame.set_computed(text, std::sync::Arc::new((*node).clone()), crate::lookback::reach(&node)).unwrap();
             assert!(checkpoint_at(&frame, text, 30).is_some(), "{text}");
             for at in [40, 41, usize::MAX - 1, usize::MAX] {
                 assert!(checkpoint_at(&frame, text, at).is_none(), "{text} at {at}");

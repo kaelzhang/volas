@@ -51,6 +51,19 @@ impl ComputedMeta {
     pub(super) fn resume_ready(&self, origin: usize) -> bool {
         self.state.is_some() && self.last_valid(origin) == Some(self.state_at)
     }
+
+    #[cold]
+    #[inline(never)]
+    fn restart_history(&mut self, origin: usize) {
+        self.since = origin;
+        self.first_present = None;
+        self.state = None;
+        self.state_before_last = None;
+        self.checkpoint = None;
+        self.pending = None;
+        self.anchors = Anchors::default();
+        self.lost = None;
+    }
 }
 
 fn stale_snapshot<Name>(name: Name, meta: &ComputedMeta, origin: usize) -> StaleComputed<Name> {
@@ -91,11 +104,14 @@ fn write_cached_at(
     }
     write(column)?;
     if let Some(meta) = meta {
-        meta.note_written(column, origin, from, end);
-        meta.valid_rows = meta.valid_rows.max(end);
-        if from == 0 {
-            meta.since = origin;
+        let valid = meta.valid_rows.max(end);
+        if from == 0 && meta.since != origin {
+            meta.restart_history(origin);
+            meta.note_written(column, origin, 0, valid);
+        } else {
+            meta.note_written(column, origin, from, end);
         }
+        meta.valid_rows = valid;
     }
     Ok(())
 }
@@ -127,11 +143,14 @@ impl DataFrame {
 
     /// Record that column `name` is a materialized result of `directive` (valid for all
     /// current rows), its history starting at this frame's row 0, reading `reach` rows
-    /// around its own. An absent column name leaves the frame unchanged.
-    pub fn set_computed(&mut self, name: &str, directive: Directive, reach: Reach) {
-        if !self.has_column(name) { return; }
+    /// around its own. An absent column name leaves the frame unchanged. Positions
+    /// outside the float64-exact range are rejected before marking a column.
+    pub fn set_computed(&mut self, name: &str, directive: Directive, reach: Reach) -> Result<()> {
+        if !self.has_column(name) { return Ok(()); }
+        self.check_computed_positions()?;
         if !self.computed.contains_key(name) { Arc::make_mut(&mut self.names); }
         self.record_computed(name, directive, reach);
+        Ok(())
     }
 
     /// The schema installer already decided and published the final column role.

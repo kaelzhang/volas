@@ -31,7 +31,7 @@ fn retained(rows: usize, middle: bool, chunked: bool) -> isize {
         vec![Column::f64(vec![1.0; rows]); 2], None).unwrap();
     parent.set_computed("ema", Arc::new(()), Reach {
         lookback: 199, resume: 200, continuation: 200, history: History::Carried { operands: 0 },
-    });
+    }).unwrap();
     let count = rows / 512 - 1;
     let width = 1200;
     if chunked {

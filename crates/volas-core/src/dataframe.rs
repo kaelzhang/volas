@@ -321,6 +321,7 @@ impl DataFrame {
         for (name, meta) in &self.computed {
             assert!(self.name_to_idx.contains_key(name.as_ref()), "computed {name:?} is not a column");
             assert!(meta.since <= self.origin, "computed {name:?} history starts after row 0");
+            assert!(meta.first_present.is_none_or(|at| at >= meta.since), "computed {name:?} first value before history");
             assert!(meta.valid_rows <= self.height, "computed {name:?} cursor past the height");
             // a carried state describes a valid row of THIS frame (never one before it)
             if meta.state.is_some() {
@@ -345,11 +346,16 @@ impl DataFrame {
     /// This frame, its row 0 at absolute position `origin` — for a derivation that
     /// keeps the rows of a frame through [`DataFrame::new`].
     /// Returns an overflow error if the exclusive end `origin + height` cannot fit
-    /// in a `usize`.
+    /// in a `usize`, or exceeds 2^53 for a frame with cached directives.
     pub fn with_origin(mut self, origin: usize) -> Result<Self> {
-        crate::index::admit_origin(origin, self.height)?;
+        crate::index::admit_origin(origin, self.height, self.first_computed.is_some())?;
         self.origin = origin;
         Ok(self)
+    }
+
+    /// Require the frame's absolute row positions to fit in float64 state words.
+    pub fn check_computed_positions(&self) -> Result<()> {
+        crate::index::admit_origin(self.origin, self.height, true).map(|_| ())
     }
 
     /// Number of rows.
@@ -450,8 +456,12 @@ impl DataFrame {
 
     fn install_column(&mut self, name: &str, col: Column, computed: bool) -> Result<()> {
         admit_layout(name, &col)?;
-        if self.columns.is_empty() && self.height == 0 {
-            crate::index::admit_origin(self.origin, col.len())?;
+        let first_rows = self.columns.is_empty() && self.height == 0;
+        if computed || first_rows {
+            let height = if first_rows { col.len() } else { self.height };
+            crate::index::admit_origin(self.origin, height, computed)?;
+        }
+        if first_rows {
             self.height = col.len();
             if self.index.len() != self.height {
                 self.index = Arc::new(Index::new(None, crate::IndexKind::Range { start: 0, len: self.height })?);
@@ -469,6 +479,7 @@ impl DataFrame {
                 // The rows before row 0 keep their values: a dtype that cannot hold them
                 // exactly is refused here, before anything is written.
                 self.check_lead_dtype(name, &col)?;
+                self.check_checkpoint_dtype(name, &col)?;
                 // A replaced column may feed any cached directive: `name` loses its own
                 // computed status and every other cache goes stale (one rule for every
                 // writer — `df[name] = …`, `astype`, …).

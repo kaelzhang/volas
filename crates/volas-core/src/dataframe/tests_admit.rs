@@ -314,7 +314,7 @@ fn a_rejected_batch_writes_no_row() {
         ],
         Index::new(None, crate::IndexKind::Int64(vec![1, 2].into())).unwrap(),
     );
-    df.set_computed("x", std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window });
+    df.set_computed("x", std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
     let before = snapshot(&df);
     let batch = frame(
         &["s", "x"],
@@ -332,7 +332,7 @@ fn cached_directive_columns_are_never_appended() {
         vec![Column::f64(vec![1.0]); 3],
         Index::new(None, crate::IndexKind::Range { start: 0, len: 1 }).unwrap(),
     );
-    df.set_computed("ema:12", std::sync::Arc::new(()), Reach { lookback: 12, resume: 0, continuation: 12, history: History::Window });
+    df.set_computed("ema:12", std::sync::Arc::new(()), Reach { lookback: 12, resume: 0, continuation: 12, history: History::Window }).unwrap();
     let before = snapshot(&df);
     let rows = frame(
         &["close", "ema:12"],
@@ -361,8 +361,8 @@ fn cached_directive_columns_are_never_appended() {
         vec![Column::f64(vec![1.0]); 4],
         Index::new(None, crate::IndexKind::Range { start: 0, len: 1 }).unwrap(),
     );
-    wide.set_computed("c1", std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window });
-    wide.set_computed("c2", std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window });
+    wide.set_computed("c1", std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
+    wide.set_computed("c2", std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
     wide.append(&frame(
         &["b"],
         vec![Column::f64(vec![2.0])],
@@ -459,7 +459,7 @@ fn refolding_the_forming_row_is_the_period_reduce() {
         None,
     )
     .unwrap();
-    df.set_computed("sum", std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window });
+    df.set_computed("sum", std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
     df.set_computed_states("sum", Some(vec![1.0]), Some(vec![0.5]));
     let period = DataFrame::new(
         vec!["first".into(), "max".into(), "sum".into()],

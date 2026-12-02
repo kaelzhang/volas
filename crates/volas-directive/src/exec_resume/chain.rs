@@ -211,10 +211,11 @@ pub(super) fn seal(df: &DataFrame, node: &Ast, end: usize) -> Option<Vec<f64>> {
 }
 
 pub(super) fn live(node: &Ast, words: &[f64]) -> Option<Vec<f64>> {
-    let span = super::state::chain_span(words)?;
+    let plan = chain_plan(node);
+    let span = super::state::chain_span(words).filter(|span| (1..=plan.span).contains(span))?;
     let mut live = vec![words[0]];
     let mut at = 1;
-    for own in &chain_plan(node).nodes {
+    for own in &plan.nodes {
         let (state, ring) = super::state::chain_node(words, &mut at, span)?;
         let state = super::prefix::live(own, state.to_vec())?;
         super::state::push_chain(&mut live, &state, ring.iter().copied());
@@ -236,14 +237,15 @@ pub(super) fn resume(
     let (from, end) = (rows.start, rows.end);
     let plan = chain_plan(node);
     let l = super::state::chain_span(chain)?;
-    if l > plan.span { return None; }
+    if l == 0 || l > plan.span { return None; }
     let end = end.min(df.height());
     if from > end {
         return None;
     }
-    let start = from.saturating_sub(l);
-    let mut win = df.slice_data(start, end);
-    let (new, held) = (end - from, from - start);
+    let (new, held) = (end - from, from.min(l));
+    let needed = plan.frame_span.min((df.origin() + from).saturating_sub(since));
+    if held < needed { return None; }
+    let mut win = df.slice_data(from - held, end);
     let next_l = (l + new).min(plan.span);
     let mut next = vec![next_l as f64];
     let mut at = 1;
