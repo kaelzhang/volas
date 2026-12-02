@@ -68,3 +68,29 @@ fn unknown_and_foreign_nan_facts_are_conservative() {
     assert_eq!(c.fillna(7.).unwrap().get_f64(1), 7.);
     assert_eq!(c.known_has_nan(), None);
 }
+
+/// `__arrow_c_schema__` describes a column by its dtype: no scan of the values for
+/// missing cells and no repack, whatever the column holds — the same type the data
+/// export carries.
+#[test]
+fn the_c_schema_is_read_from_the_dtype_alone() {
+    use volas_core::{Buffer, StrBuffer, Validity};
+    let n = 100_000;
+    let missing_every_other = || Validity::from_valid_iter(n, (0..n).map(|i| i % 2 == 0));
+    let columns = [
+        Column::f64((0..n).map(|i| if i % 2 == 0 { f64::NAN } else { 1. }).collect()),
+        Column::f64(vec![f64::NAN; n]).cast(DType::F32).unwrap(),
+        Column::from_bool_buffer(Buffer::from_vec(vec![true; n]), missing_every_other()).unwrap(),
+        Column::i64_with(vec![1; n], missing_every_other()).unwrap(),
+        Column::i64_with(vec![1; n], missing_every_other()).unwrap().cast(DType::I32).unwrap(),
+        Column::from_datetime_buffer(Buffer::from_vec(vec![i64::MIN; n])),
+        Column::from_str_buffer(StrBuffer::from_vec(vec!["a".to_string(); n]), missing_every_other()).unwrap(),
+    ];
+    assert_eq!(columns.iter().map(Column::dtype).collect::<Vec<_>>(), DType::ALL);
+    for col in &columns {
+        let (schema, _, bytes) = allocation::measure(|| volas_arrow::column_to_c_schema(col));
+        assert!(bytes < 1024, "{}: {bytes} bytes", col.dtype());
+        let described = arrow_schema::DataType::try_from(&schema.unwrap()).unwrap();
+        assert_eq!(&described, volas_arrow::column_to_arrow(col).data_type());
+    }
+}

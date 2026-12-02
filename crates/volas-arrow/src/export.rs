@@ -10,7 +10,8 @@ use arrow_array::types::{
 use arrow_array::{Array, ArrayRef, BooleanArray, LargeStringArray, PrimitiveArray};
 use arrow_data::ArrayData;
 use arrow_buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
-use volas_core::{Buffer, Column, Tz};
+use arrow_schema::{DataType, TimeUnit};
+use volas_core::{Buffer, Column, DType, Tz};
 
 use crate::{arrow_buffer_of, null_buffer_of};
 
@@ -56,6 +57,20 @@ pub fn column_to_arrow(col: &Column) -> ArrayRef {
                     .with_timezone(Tz::DATETIME_COLUMN.name()),
             )
         }
+    }
+}
+
+/// The Arrow type a column of `dtype` exports as — what [`column_to_arrow`] builds,
+/// read from the dtype alone (the `__arrow_c_schema__` half touches no value).
+pub(crate) fn arrow_type(dtype: DType) -> DataType {
+    match dtype {
+        DType::F64 => DataType::Float64,
+        DType::F32 => DataType::Float32,
+        DType::Bool => DataType::Boolean,
+        DType::I64 => DataType::Int64,
+        DType::I32 => DataType::Int32,
+        DType::Datetime => DataType::Timestamp(TimeUnit::Nanosecond, Some(Tz::DATETIME_COLUMN.name().into())),
+        DType::Utf8 => DataType::LargeUtf8,
     }
 }
 
