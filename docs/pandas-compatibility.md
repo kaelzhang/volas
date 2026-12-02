@@ -162,7 +162,8 @@ silent float upcast):
   `volas.NA` — so `to_list()` returns exact ints and `volas.NA`. The numpy *export*
   (`to_numpy()`) still follows pandas 3.0 exactly: a missing cell becomes `NaN` / `NaT`
   by default, an integer `dtype=` over missing values raises, and `na_value=` fills —
-  see the dedicated `df.to_numpy` / `series.to_numpy` sections above.
+  see [`df.to_numpy`](dataframe-api.md#dfto_numpydtypenone-na_value---npndarray)
+  and [`series.to_numpy`](series-api.md#seriesto_numpydtypenone-na_value---npndarray).
 
 For the full picture — why volas's type system is built this way, where pandas's
 breaks, and the migration gotchas — see

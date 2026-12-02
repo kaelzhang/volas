@@ -4,16 +4,18 @@ This page covers the CSV reader, datetime parser, directive helpers, and timezon
 database lookup. The classes are documented in the
 [DataFrame API](dataframe-api.md) and the [Series API](series-api.md).
 
-## read_csv(path, sep=',', header=True, parse_dates=None, index_col=None, na_values=None, keep_default_na=True, tz=None, date_unit=None) -> DataFrame
+## read_csv(path, sep=None, delimiter=None, header=True, parse_dates=None, index_col=None, na_values=None, keep_default_na=True, tz=None, date_unit=None) -> DataFrame
 
 A top-level function that reads a CSV file into a `DataFrame`, inferring per-column
 dtypes — a fast, pandas-subset CSV reader.
 
 - **path** `str | os.PathLike` the CSV file path — a string or any `os.PathLike`
   (e.g. `pathlib.Path`).
-- **sep?** `str = ','` the field delimiter: one single-byte character other than a
-  quote or a line break (else `ValueError`, the rule `to_csv` shares); `delimiter`
-  is an accepted alias.
+- **sep?** `str | None = None` the field separator. It defaults to a comma when
+  both `sep` and `delimiter` are omitted. It must be a single-byte character other
+  than a quote or a line break (else `ValueError`, the rule `to_csv` shares).
+- **delimiter?** `str | None = None` an alternative field separator that takes
+  precedence over `sep` when supplied.
 - **header?** `bool = True` `True` (or omitted) treats the first row as the header;
   `False` / `None` means no header (columns are named `'0'`…`'n-1'`).
   The first occurrence of each explicit name keeps its name. Later occurrences
