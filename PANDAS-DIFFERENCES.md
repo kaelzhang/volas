@@ -827,7 +827,10 @@ The window API is pandas-aligned and differential-tested method by method
   moments leave the normal float range (values beyond `1e154`, or as small as
   `1e-154`) from deviations scaled into range, and clamp the rounding of the final
   ratio. An `ewm` variance that underflows to exactly zero is told from a constant
-  series (whose correlation is `nan`) by the rows themselves. pandas 3.0.3's window correlations return `0.0` (`rolling`, values near
+  series (whose correlation is `nan`) by the rows themselves. A very small recursive
+  `alpha` can also produce a nonzero EWM standard deviation and a defined correlation
+  when the weighted variance rounds to zero. `bias=False` applies the correction at the
+  wider scale for these weights. pandas 3.0.3's window correlations return `0.0` (`rolling`, values near
   `1e100`), `inf` (values near `1e-100`) or `nan` (values near `1e160`) there.
 
 - **`count()` / `nunique()` return `int64`** with native NA in the warm-up

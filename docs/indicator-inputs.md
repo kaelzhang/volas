@@ -202,7 +202,11 @@ Directive windows recover when the product used to centre a moment overflows, ev
 if the accumulated sums fit in float64. Two identical nonconstant return series
 still have beta `1`. Rolling and expanding covariance can also recover an oversized
 sum of deviation products. Exponentially weighted moments retain the scale of a
-decaying second moment before it loses precision.
+decaying second moment and of new terms whose tiny weight would underflow their
+deviation product. Recursive EWM means also carry contributions at the wider scale
+for these weights. EWM variance and covariance round at the output, including to
+signed zero below half the smallest subnormal. Standard deviation takes the square
+root before that rounding, and correlation uses the retained moments directly.
 
 ### Arithmetic that leaves the float range on the way
 
