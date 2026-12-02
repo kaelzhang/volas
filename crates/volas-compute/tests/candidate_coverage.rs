@@ -124,3 +124,40 @@ fn keltner_width_defers_overflow_of_twice_the_multiplier_until_projection() {
         same(&got, &[NAN, f64::INFINITY.copysign(close)]);
     }
 }
+
+#[test]
+fn period_one_tsi_resumes_by_the_sign_of_each_change() {
+    // The second prior close exceeds the bound and forces a scaled resume.
+    for prior in [2.0, 2f64.powi(600)] {
+        let close = [1.0, prior, 1.0, 1.0, 3.0, 2.0];
+        let expected = [NAN, 100.0, -100.0, NAN, 100.0, -100.0];
+        let expected_state = [-1.0, -1.0, 1.0, 1.0, 0.0, 2.0];
+        same(&ind::tsi(&close, 1, 1), &expected);
+
+        let initial = ind::tsi_final_state(&close[..2], 1, 1).unwrap();
+        let mut bulk = expected[..2].to_vec();
+        let state = ind::tsi_resume(&close, 1, 1, 2, initial.as_slice().try_into().unwrap(), &mut bulk);
+        same(&bulk, &expected);
+        same(&state, &expected_state);
+
+        let mut state = initial;
+        let mut next = [0.0; 6];
+        for (row, want) in expected.into_iter().enumerate().skip(2) {
+            same(&[ind::tsi_resume_one(&close, 1, 1, row, &state, &mut next).unwrap()], &[want]);
+            state.copy_from_slice(&next);
+        }
+        same(&state, &expected_state);
+    }
+}
+
+#[test]
+fn raw_squeeze_on_compares_half_widths_only_after_true_range_warmup() {
+    let [high, low, close] = [[4.0; 4], [0.0; 4], [2.0; 4]];
+    // Constant closes give Bollinger width zero. The Keltner width is four
+    // times its multiplier, and an equal width does not strictly contain it.
+    for (mult, expected) in [(1.0, 1.0), (0.0, 0.0)] {
+        let expected = [NAN, NAN, expected, expected];
+        same(&ind::ttm_squeeze_on(&high, &low, &close, 2, 2.0, mult, 0), &expected);
+        same(&ind::ttm_squeeze_on_with([&high, &low, &close], 2, [2.0, mult], 0, true), &expected);
+    }
+}
