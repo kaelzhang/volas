@@ -28,7 +28,8 @@ dtypes — a fast, pandas-subset CSV reader.
 - **index_col?** `str | int | None = None` a column name or integer position to move
   into the row index; applied *after* `parse_dates`, so naming a parsed date column
   yields a `DatetimeIndex`. `False`, like `None`, keeps every column as data (the
-  pandas spelling); `True` raises `ValueError`. A file with no data row has no label
+  pandas spelling); `True` raises `ValueError`. An absent column name raises `KeyError`,
+  including when the file contains only a header. A file with no data row has no label
   to type the index by: its index is an empty integer index (an empty datetime
   index when the column is parsed as dates).
 - **na_values?** `str | list[str] | None = None` extra missing-value tokens. A token
@@ -69,8 +70,8 @@ df = read_csv('data.tsv', sep='\t', header=False,  # no header -> '0'..'n-1'
 
 A top-level function that converts epoch numbers or datetime strings to a
 datetime `Series`, mirroring `pandas.to_datetime`. `obj` may be a `Series`, a 1-D
-NumPy array, or a list. A **missing** input (a float `NaN`, or a `volas.NA` in an
-int column) becomes `NaT`, like `pd.to_datetime`.
+NumPy array, a list, or a datetime-valued pandas Series or DatetimeIndex. A **missing**
+input (a float `NaN` or a `volas.NA` in an int column) becomes `NaT`, like `pd.to_datetime`.
 
 - **obj** the values to convert — numeric epochs, datetime strings, or an
   already-datetime `Series` (returned unchanged).

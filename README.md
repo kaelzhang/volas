@@ -50,6 +50,7 @@ features = df.to_numpy()
 - Rust kernels, no pandas runtime dependency
 - pandas-shaped indexing: `.loc` / `.iloc` / `.at` / `read_csv` / `to_numpy`
   - `read_csv` reserves original headers when suffixing duplicates, so `a,a,a.1` reads as `a,a.2,a.1`.
+  - A missing `index_col` raises `KeyError`, including in files with only a header.
 - NumPy / Torch-ready output
 
 ```sh
@@ -261,7 +262,8 @@ Series.from_arrow(pa_array, name='close', copy=True)   # owned snapshot
 Series.from_arrow(pa_array, max_bytes=1 << 30)          # materialize at most 1 GiB
 ```
 
-Direct NumPy imports copy. See the
+Direct NumPy imports copy. Each NumPy array that supplies a single column must
+be one-dimensional. See the
 [interop contract](https://github.com/kaelzhang/volas/blob/main/docs/interop.md#arrow--dlpack-interop-zero-copy).
 
 

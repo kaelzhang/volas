@@ -3,7 +3,9 @@ bytes object, a tzinfo, an instant or a missing value means where a position, a
 count, a column value, a zone or a cell is expected — and the frame / series edges
 that share those boundaries."""
 
+import builtins
 import datetime
+import operator
 import zoneinfo
 
 import numpy as np
@@ -57,6 +59,17 @@ def test_a_duration_past_the_range_overflows():
         NAIVE + datetime.timedelta(days=999_999_999)
     with pytest.raises(OverflowError):
         NAIVE + datetime.timedelta(days=106_751)
+
+
+@pytest.mark.parametrize('operation, delta', [
+    (operator.add, 2**63),
+    (operator.sub, -2**63 - 1),
+    (operator.add, np.uint64(2**63)),
+    (operator.add, np.ulonglong(2**63)),
+])
+def test_timestamp_integer_nanoseconds_outside_int64_overflow(operation, delta):
+    with pytest.raises(OverflowError):
+        operation(UTC, delta)
 
 
 @pytest.mark.parametrize('operand', [True, False, np.bool_(True), 1.5, 'x', None])
@@ -275,6 +288,31 @@ def test_a_non_zone_file_on_the_search_path_is_no_zone(tmp_path, monkeypatch):
         _timezone._resolve('notes.txt')
 
 
+@pytest.mark.parametrize('key', ['America\\New_York', 'America/New_York\x00'])
+def test_a_timezone_key_has_no_backslash_or_nul(key):
+    with pytest.raises(ValueError, match='unknown timezone'):
+        volas.tz_database(key)
+
+
+def test_an_unreadable_timezone_file_reports_the_key(tmp_path, monkeypatch):
+    from volas import _timezone
+
+    key = 'Unreadable_Test_Zone'
+    zone_path = str(tmp_path / key)
+    (tmp_path / key).touch()
+    monkeypatch.setattr(_timezone.zoneinfo, 'TZPATH', (str(tmp_path),))
+
+    def open_file(path, *args, **kwargs):
+        if path == zone_path:
+            raise PermissionError(13, 'Permission denied', path)
+        return builtins.open(path, *args, **kwargs)
+
+    monkeypatch.setattr(_timezone, 'open', open_file, raising=False)
+    with pytest.raises(ValueError, match=f"unknown timezone '{key}'") as info:
+        volas.tz_database(key)
+    assert zone_path not in str(info.value)
+
+
 def test_a_time_frame_repr_is_its_class_attribute():
     assert repr(TimeFrame.D1) == 'TimeFrame.D1' and str(TimeFrame.D1) == '1d'
     assert repr(TimeFrame.m15) == 'TimeFrame.m15' and repr(TimeFrame.M1) == 'TimeFrame.M1'
@@ -382,6 +420,100 @@ def test_value_counts_of_instants_is_labelled_in_the_column_zone():
     assert zoned['t'].value_counts().tz == 'UTC'
 
 
+@pytest.mark.parametrize('sort, ascending', [(True, False), (True, True), (False, False)])
+def test_datetime_value_counts_names_incompatible_label_order(sort, ascending):
+    s = series(np.array(['2024-01-02', '2024-01-01'], dtype='datetime64[ns]'))
+    with pytest.raises(TypeError) as raised:
+        s.value_counts(sort=sort, ascending=ascending)
+    assert str(raised.value) == (
+        'datetime value_counts requires increasing timestamp labels. '
+        'Use Series.value_counts(sort=False) when distinct timestamps first appear in time order.'
+    )
+
+
+def test_datetime_counts_preserve_chronological_results_and_frame_shares_the_error():
+    days = np.array(['2024-01-01', '2024-01-02', '2024-01-02'], dtype='datetime64[ns]')
+    s = series(days)
+    for counts in (s.value_counts(sort=False), s.value_counts(ascending=True)):
+        assert counts.tz == 'UTC'
+        assert counts.to_list() == [1, 2]
+        np.testing.assert_array_equal(counts.index, days[:2])
+    with pytest.raises(TypeError, match='datetime value_counts requires increasing timestamp labels'):
+        s.to_frame().value_counts()
+
+
+def test_a_datetime_series_used_as_index_does_not_lend_its_row_zone():
+    stamps = np.array(['2024-01-01', '2024-01-02'], dtype='datetime64[ns]')
+    source = DataFrame({'t': stamps, 'x': [1, 2]}, index=stamps).tz_localize('Asia/Tokyo')
+    result = DataFrame({'x': [1, 2]}, index=source['t'])
+    assert source['t'].tz == 'Asia/Tokyo'
+    assert result.tz is source.set_index('t').tz is None
+    np.testing.assert_array_equal(result.index, stamps)
+
+
+@pytest.mark.parametrize('key', [np.array(1.5), np.array([0]), np.array([[0]]), np.array(True)])
+def test_an_array_without_an_integer_scalar_label_is_absent(key):
+    df = DataFrame({'a': [3, 4]})
+    if key.dtype.kind != 'b':
+        with pytest.raises(KeyError, match='label .* not found'):
+            df.loc[key]
+    with pytest.raises(KeyError, match='label .* not found'):
+        df.loc[[key]]
+    with pytest.raises(KeyError, match='label .* not found'):
+        df.at[key, 'a']
+    assert df.drop([key], errors='ignore').equals(df)
+
+
+def test_drop_propagates_a_keyerror_raised_during_integer_conversion():
+    error = KeyError('caller conversion')
+
+    class BrokenIndex:
+        def __index__(self):
+            raise error
+
+    df = DataFrame({'a': [3, 4]})
+    with pytest.raises(KeyError) as raised:
+        df.drop([BrokenIndex()], errors='ignore')
+    assert raised.value is error
+
+
+def test_drop_only_ignores_missing_labels_on_a_datetime_index():
+    df = dated()
+    assert df.drop(['not a date'], errors='ignore').equals(df)
+    with pytest.raises(ValueError, match='None is not a valid timestamp'):
+        df.drop([None], errors='ignore')
+
+
+def test_zero_dimensional_integer_arrays_are_scalar_labels():
+    df = DataFrame({'a': [3, 4]}, index=[10, 20])
+    assert df.loc[np.array(20)]['a'] == 4
+    assert df.at[np.array(20), 'a'] == 4
+    assert df.drop([np.array(20)])['a'].to_list() == [3]
+
+
+class _TwoPlaces:
+    def __index__(self):
+        return 2
+
+
+@pytest.mark.parametrize('decimals', [np.int64(2), np.array(2), _TwoPlaces()])
+def test_round_takes_integer_protocol_counts(decimals):
+    s = series([1.23456])
+    assert s.round(decimals).to_list() == [1.23]
+    assert s.to_frame().round(decimals)['a'].to_list() == [1.23]
+
+
+@pytest.mark.parametrize('decimals', [
+    True, np.bool_(True), np.array(True), np.array([2]), np.array(2.0), np.ma.array(2, mask=True),
+])
+def test_round_rejects_non_integer_counts(decimals):
+    s = series([1.23456])
+    with pytest.raises(TypeError, match='decimals must be an integer'):
+        s.round(decimals)
+    with pytest.raises(TypeError, match='decimals must be an integer'):
+        s.to_frame().round(decimals)
+
+
 def test_clip_keeps_float32_only_within_its_range():
     narrow = series(np.array([1.0, np.nan, 5.0], dtype='float32'))
     wide = narrow.clip(lower=1e40)
@@ -413,6 +545,19 @@ def test_text_to_float32_guards_the_range_and_names_its_target():
     with pytest.raises(ValueError, match='cannot convert string "x" to float64'):
         series(['x']).astype('float64')
     assert series(['1e40']).astype('float64').to_list() == [1e40]
+
+
+@pytest.mark.parametrize('cell', ['1e400', '-1e400'])
+def test_text_that_overflows_float64_is_also_out_of_range_for_float32(cell):
+    with pytest.raises(ValueError, match=f'cannot convert string "{cell}" to float32'):
+        series([cell]).astype('float32')
+
+
+def test_text_is_rounded_directly_to_float32_and_keeps_explicit_infinity():
+    values = series(['1.000000059604644785', '+Inf', '-INFINITY', 'NaN', '', None])
+    bits = values.astype('float32').to_numpy().view('uint32')
+    assert list(bits[:3]) == [0x3F800001, 0x7F800000, 0xFF800000]
+    assert np.isnan(bits[3:].view('float32')).all()
 
 
 # --- an unknown name -----------------------------------------------------------------

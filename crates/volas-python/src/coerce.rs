@@ -305,7 +305,7 @@ pub(crate) fn numpy_output<'py, T: Element>(out: &Bound<'py, PyAny>, what: &str)
 /// The `(unit, count)` of a NumPy datetime64 (`kind == "M"`) / timedelta64
 /// (`kind == "m"`) array or scalar (`np.datetime_data`), or `None` for any other
 /// object — the one place NumPy's time-unit vocabulary is read.
-pub(crate) fn numpy_time_unit(obj: &Bound<'_, PyAny>, kind: &str) -> PyResult<Option<(String, i64)>> {
+fn numpy_time_unit(obj: &Bound<'_, PyAny>, kind: &str) -> PyResult<Option<(String, i64)>> {
     // an array's own dtype (no subclass property stands in for it); a scalar's attribute
     let dtype = match obj.cast::<PyUntypedArray>() {
         Ok(array) => array.dtype().into_any(),
@@ -317,36 +317,61 @@ pub(crate) fn numpy_time_unit(obj: &Bound<'_, PyAny>, kind: &str) -> PyResult<Op
     if dtype.getattr("kind").and_then(|k| k.extract::<String>()).ok().as_deref() != Some(kind) {
         return Ok(None);
     }
-    let numpy = obj.py().import("numpy")?;
-    Ok(Some(numpy.call_method1("datetime_data", (dtype,))?.extract()?))
+    numpy_time_dtype(&dtype).map(Some)
 }
 
-/// A NumPy datetime64 / timedelta64 ARRAY's raw counts as a plain int64 array in
-/// machine byte order: a same-unit cast to the native dtype (the array itself when it
-/// already is native, a byte-swapped copy otherwise), then its int64 view. A view alone
-/// would reinterpret the bytes of a non-native array (`>M8[ns]` on a little-endian
-/// host). For a NumPy array, NumPy's own `ndarray` methods do both — never a
-/// subclass's overrides; any other array-like (a pandas `DatetimeIndex`) casts itself.
-fn numpy_time_counts<'py>(array: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+fn numpy_time_dtype(dtype: &Bound<'_, PyAny>) -> PyResult<(String, i64)> {
+    dtype.py().import("numpy")?.call_method1("datetime_data", (dtype,))?.extract()
+}
+
+/// Read a datetime array in its native unit. Pandas Series and DatetimeIndex
+/// expose their UTC values as a datetime64 ndarray, including for a zoned dtype.
+fn datetime_column(
+    obj: &Bound<'_, PyAny>,
+    array: Option<&Bound<'_, PyUntypedArray>>,
+) -> PyResult<Option<Column>> {
+    let values = match array {
+        Some(array) if array.dtype().kind() == b'M' => array.clone(),
+        Some(_) => return Ok(None),
+        None => {
+            let Ok(dtype) = obj.getattr("dtype") else { return Ok(None) };
+            if dtype_kind(&dtype) != Some(b'M') {
+                return Ok(None);
+            }
+            if let Some(values) = obj.getattr_opt("values")?
+                .and_then(|values| values.cast_into::<PyUntypedArray>().ok())
+            {
+                values
+            } else {
+                // A pandas DatetimeArray also implements NumPy's array protocol.
+                // Its base dtype carries the native unit without the display zone.
+                obj.py().import("numpy")?.call_method1("asarray", (obj, dtype.getattr("base")?))?
+                    .cast_into::<PyUntypedArray>()?
+            }
+        }
+    };
+    let (unit, count) = numpy_time_dtype(&values.dtype().into_any())?;
+    let counts = numpy_time_counts(&values)?;
+    let values = numpy_input::<i64>(&counts)?
+        .ok_or_else(column_rank_error)?;
+    let ns = datetime::datetime64_values_to_ns(values.values(), &unit, count).map_err(pyerr)?;
+    Ok(Some(Column::datetime(ns)))
+}
+
+/// Read native-endian raw counts using NumPy's own methods. A direct int64
+/// view of a non-native datetime array would reinterpret its byte order.
+fn numpy_time_counts<'py>(array: &Bound<'py, PyUntypedArray>) -> PyResult<Bound<'py, PyAny>> {
     let py = array.py();
-    let not_copied = || -> PyResult<Bound<'py, pyo3::types::PyDict>> {
-        let kwargs = pyo3::types::PyDict::new(py);
-        kwargs.set_item("copy", false)?;
-        Ok(kwargs)
-    };
-    let Ok(ndarray) = array.cast::<PyUntypedArray>() else {
-        let native = array.getattr("dtype")?.call_method1("newbyteorder", ("=",))?;
-        return array.call_method("astype", (native,), Some(&not_copied()?))?.call_method1("view", ("int64",));
-    };
     let int64 = ["int64".into_pyobject(py)?.into_any()];
     let other_order = if cfg!(target_endian = "little") { b'>' } else { b'<' };
-    if ndarray.dtype().byteorder() != other_order {
-        return ndarray_method(array, "view", &int64, None); // already native: no cast
+    if array.dtype().byteorder() != other_order {
+        return ndarray_method(array.as_any(), "view", &int64, None);
     }
-    let native = ndarray.dtype().call_method1("newbyteorder", ("=",))?;
-    let kwargs = not_copied()?;
+    let native = array.dtype().call_method1("newbyteorder", ("=",))?;
+    let kwargs = pyo3::types::PyDict::new(py);
+    kwargs.set_item("copy", false)?;
     kwargs.set_item("subok", false)?;
-    let counts = ndarray_method(array, "astype", &[native], Some(&kwargs))?;
+    let counts = ndarray_method(array.as_any(), "astype", &[native], Some(&kwargs))?;
     ndarray_method(&counts, "view", &int64, None)
 }
 
@@ -477,12 +502,13 @@ fn masked_typed_column(t: &Bound<'_, pyo3::types::PyTuple>) -> PyResult<Option<C
     };
     let dt = parse_dtype(&dtype)?;
     let vals = t.get_item(0)?;
+    let array = column_array(&vals)?;
     let dense = match dt {
         DType::I64 => Column::i64(vals.extract()?),
         DType::I32 => Column::i32(vals.extract()?),
         DType::Bool => Column::bool(vals.extract()?),
         DType::Utf8 => Column::str(vals.extract()?),
-        DType::F64 => Column::f64(vals.extract()?),
+        DType::F64 => return masked_f64_column(&vals, &mask, array.is_some()).map(Some),
         _ => {
             return Err(PyTypeError::new_err(
                 "masked construction supports int64/int32/bool/str/float64",
@@ -491,6 +517,29 @@ fn masked_typed_column(t: &Bound<'_, pyo3::types::PyTuple>) -> PyResult<Option<C
     };
     // mask = True means missing (pandas .isna()); a mask of another length raises
     Ok(Some(dense.with_missing_mask(&mask).map_err(pyerr)?))
+}
+
+/// Check exactness of the present cells before a declared float64 conversion.
+fn masked_f64_column(vals: &Bound<'_, PyAny>, mask: &[bool], ndarray: bool) -> PyResult<Column> {
+    let normalized;
+    let values = if mask.contains(&true) {
+        let py = vals.py();
+        let cells = if ndarray {
+            ndarray_method(vals, "tolist", &[], None)?
+        } else {
+            py.get_type::<PyList>().call1((vals,))?
+        };
+        let cells = cells.cast::<PyList>()?.iter().enumerate().map(|(i, cell)| {
+            if mask.get(i) == Some(&true) { py.None().into_bound(py) } else { cell }
+        });
+        normalized = PyList::new(py, cells)?;
+        normalized.as_any()
+    } else {
+        vals
+    };
+    pyany_to_column(values)?
+        .with_missing_mask(mask).map_err(pyerr)?
+        .convert_lossless(DType::F64).map_err(pyerr)
 }
 
 /// A converter's outcome for a value: `Some` what it converted to, `None` when the
@@ -525,6 +574,7 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     if let Some(s) = borrowed::<PySeries>(v)? {
         return Ok(s.inner.data().clone());
     }
+    let array = column_array(v)?;
     let plain_array = v.is_exact_instance_of::<PyUntypedArray>();
     if plain_array {
         // A plain ndarray cannot override dtype or supply a mask property.
@@ -538,17 +588,8 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     if let Some(bits) = numpy_bools(v)? {
         return Ok(Column::bool(bits));
     }
-    // A numpy datetime64 array -> a Datetime column (carried as epoch-ns). This is the
-    // pandas-aligned ingestion (`pd.DataFrame` accepts datetime64 arrays) and the path
-    // `from_pandas` relies on. The raw values are read in their NATIVE unit (the int64
-    // view) and scaled by the core unit owner — checked, exact for sub-ns units — never
-    // by NumPy's `astype('datetime64[ns]')`, which wraps out-of-range values silently.
-    if let Some((unit, count)) = numpy_time_unit(v, "M")? {
-        let counts = numpy_time_counts(v)?;
-        let a = numpy_input::<i64>(&counts)?
-            .ok_or_else(|| PyTypeError::new_err("column values must be a 1-D array"))?;
-        let ns = datetime::datetime64_values_to_ns(a.values(), &unit, count).map_err(pyerr)?;
-        return Ok(Column::datetime(ns));
+    if let Some(col) = datetime_column(v, array)? {
+        return Ok(col);
     }
     if let Some(col) = exact_array_kind(v)? {
         return Ok(col);
@@ -601,12 +642,21 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     //  - a Decimal (exact-decimal intent; no object dtype to keep it).
     // And a list of datetime-like scalars builds a datetime column rather
     // than falling through to the generic error.
-    if let Ok(list) = v.cast::<PyList>() {
-        if let Some(col) = list_special_cases(list)? {
-            return Ok(col);
-        }
+    let (datetime, integers) = match v.cast::<PyList>() {
+        Ok(list) => list_special_cases(list)?,
+        Err(_) => (None, Vec::new()),
+    };
+    if let Some(col) = datetime {
+        return Ok(col);
     }
+    let check_float_inference = || -> PyResult<()> {
+        if !integers.is_empty() {
+            Column::i64(integers).convert_lossless(DType::F64).map_err(pyerr)?;
+        }
+        Ok(())
+    };
     if let Some(vv) = applies(v.extract::<Vec<f64>>())? {
+        check_float_inference()?;
         return Ok(Column::f64(vv));
     }
     if let Some(vv) = applies(v.extract::<Vec<String>>())? {
@@ -626,6 +676,7 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
         }
     }
     if let Some(vv) = applies(v.extract::<Vec<Option<f64>>>())? {
+        check_float_inference()?;
         // a float carries missing in-band as NaN (also the all-`None` fallback).
         return Ok(Column::f64(vv.iter().map(|x| x.unwrap_or(f64::NAN)).collect()));
     }
@@ -652,16 +703,16 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     ))
 }
 
-/// A list of scalar cells infers its dtype from the present values. Replace
-/// masked scalars with None before numeric inference can invoke `__index__`.
+/// Require scalar cells and replace masked scalars with None before inference
+/// can invoke a numeric conversion.
 fn normalize_masked_scalars<'py>(list: &Bound<'py, PyList>) -> PyResult<Option<Bound<'py, PyList>>> {
     let mut items = list.iter();
     for (i, item) in items.by_ref().enumerate() {
-        if is_masked_numpy_scalar(&item)? {
+        if list_cell_masked(&item)? {
             let normalized = list.get_slice(0, i);
             normalized.append(list.py().None())?;
             for item in items {
-                if is_masked_numpy_scalar(&item)? {
+                if list_cell_masked(&item)? {
                     normalized.append(list.py().None())?;
                 } else {
                     normalized.append(item)?;
@@ -671,6 +722,14 @@ fn normalize_masked_scalars<'py>(list: &Bound<'py, PyList>) -> PyResult<Option<B
         }
     }
     Ok(None)
+}
+
+fn list_cell_masked(item: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let Ok(array) = item.cast::<PyUntypedArray>() else { return Ok(false) };
+    if array.ndim() != 0 {
+        return Err(PyTypeError::new_err("column list elements must be scalars"));
+    }
+    is_masked_numpy_scalar(item)
 }
 
 /// Whether `v` supports the sequence protocol (`PySequence_Check`: any object with
@@ -733,12 +792,8 @@ fn array_kind_column(v: &Bound<'_, PyAny>, kind: u8, size: usize, ndim: Option<u
             "complex values have no volas dtype; take .real / .imag / abs() explicitly",
         )),
         b'm' => Err(no_timedelta_dtype()),
-        // Only a 1-D array's `tolist()` is a list of its values: a 0-D one returns its
-        // single element (itself, for an array holding itself) and a deeper one nests.
-        b'O' if ndim.map_or_else(|| v.getattr("ndim")?.extract::<usize>(), Ok)? != 1 => Err(PyTypeError::new_err(
-            "column values must be a 1-D numeric array, a list of numbers, or a list of strings",
-        )),
         b'O' if ndarray => pyany_to_column(&ndarray_method(v, "tolist", &[], None)?).map(Some),
+        b'O' if v.getattr("ndim")?.extract::<usize>()? != 1 => Err(column_rank_error()),
         b'O' => pyany_to_column(&v.call_method0("tolist")?).map(Some),
         // a NumPy unsigned array widens in Rust; another object through its own cast
         b'u' if ndarray && size < 8 => {
@@ -790,6 +845,18 @@ fn int64_overflow() -> PyErr {
     )
 }
 
+fn column_rank_error() -> PyErr {
+    PyTypeError::new_err("column values must be a 1-D array")
+}
+
+fn column_array<'a, 'py>(v: &'a Bound<'py, PyAny>) -> PyResult<Option<&'a Bound<'py, PyUntypedArray>>> {
+    let array = v.cast::<PyUntypedArray>().ok();
+    if array.is_some_and(|array| array.ndim() != 1) {
+        return Err(column_rank_error());
+    }
+    Ok(array)
+}
+
 /// One Python scalar as a 1-row [`Column`] of EXACTLY `dtype` for the bar-append
 /// path (`df.append(dict)` / `Row` / the index label): the same lossless
 /// target-typed conversion as every other scalar write ([`scalar_to_column`],
@@ -798,47 +865,49 @@ pub(crate) fn bar_scalar_to_column(v: &Bound<'_, PyAny>, dtype: DType) -> PyResu
     crate::frame_index::scalar_to_column(v, dtype)
 }
 
-/// The list shapes that must NOT fall through to the lossy-float path: a list of
-/// datetime-like scalars (a Datetime column), an out-of-range integer
-/// (OverflowError), or a Decimal (TypeError). Returns `Ok(None)` when
-/// the list is none of these and ordinary inference should continue.
-fn list_special_cases(list: &Bound<'_, PyList>) -> PyResult<Option<Column>> {
+/// Resolve datetime lists and reject scalars with no supported dtype. Keep the
+/// integers so a list that actually infers float64 can check their exactness.
+fn list_special_cases(list: &Bound<'_, PyList>) -> PyResult<(Option<Column>, Vec<i64>)> {
     let mut all_datetime = !list.is_empty();
     let mut any_present = false;
-    let (mut ints, mut any_float) = (Vec::new(), false);
+    let mut ints = Vec::new();
     for item in list.iter() {
-        let kind = item.get_type().name()?;
-        if kind == "Decimal" {
-            return Err(PyTypeError::new_err(
-                "Decimal has no exact volas dtype (no object dtype); convert explicitly \
-                 (e.g. float(x) for a float64 column) if lossy float is acceptable",
-            ));
+        if item.is_none() {
+            continue;
         }
-        if item.is_instance_of::<pyo3::types::PyComplex>() {
-            return Err(PyTypeError::new_err(
-                "complex values have no volas dtype; take .real / .imag / abs() explicitly",
-            ));
+        any_present = true;
+        if item.is_exact_instance_of::<pyo3::types::PyFloat>()
+            || item.is_exact_instance_of::<pyo3::types::PyString>()
+        {
+            all_datetime = false;
+            continue;
         }
-        // a duration: `np.timedelta64`, `datetime.timedelta` or a subclass of it
-        // (`pd.Timedelta`) — read off the type name already in hand, then the type
-        if kind.to_str().is_ok_and(|kind| kind.starts_with("timedelta")) || item.is_instance_of::<pyo3::types::PyDelta>() {
-            return Err(no_timedelta_dtype());
+        if !item.is_exact_instance_of::<pyo3::types::PyInt>() {
+            let kind = numpy_kind(&item);
+            if kind == Some(b'c') || item.is_instance_of::<pyo3::types::PyComplex>() {
+                return Err(PyTypeError::new_err(
+                    "complex values have no volas dtype; take .real / .imag / abs() explicitly",
+                ));
+            }
+            if kind == Some(b'm') || item.is_instance_of::<pyo3::types::PyDelta>() {
+                return Err(no_timedelta_dtype());
+            }
+            if item.get_type().name()? == "Decimal" {
+                return Err(PyTypeError::new_err(
+                    "Decimal has no exact volas dtype (no object dtype); convert explicitly \
+                     (e.g. float(x) for a float64 column) if lossy float is acceptable",
+                ));
+            }
+            if kind == Some(b'M') || is_python_datetime(&item) {
+                continue;
+            }
         }
+        all_datetime = false;
         // An integer element (a Python int or a NumPy integer) that does not fit
         // i64 has no exact volas representation (no uint64) -> error per item, so
         // a valid [int, None, ...] list with in-range ints is untouched.
-        if let Some(i) = int_item(&item) {
-            ints.push(i.ok_or_else(int64_overflow)?);
-        } else if item.is_instance_of::<pyo3::types::PyFloat>() || type_name_starts(&item, &["float"]) {
-            any_float = true; // a Python float or a NumPy floating scalar
-        }
-        if item.is_none() {
-            // None is a missing slot in either interpretation.
-        } else {
-            any_present = true;
-            if !is_datetime_like(&item) {
-                all_datetime = false;
-            }
+        if let Some(integer) = crate::convert::index_integer(&item)? {
+            ints.push(integer.extract::<i64>().map_err(|_| int64_overflow())?);
         }
     }
     if all_datetime && any_present {
@@ -853,46 +922,36 @@ fn list_special_cases(list: &Bound<'_, PyList>) -> PyResult<Option<Column>> {
                 ns.push(crate::scalar::parse_ts(&item)?);
             }
         }
-        return Ok(Some(Column::datetime(ns)));
+        return Ok((Some(Column::datetime(ns)), ints));
     }
-    // Integers mixed with floats infer float64 (like pandas): through the lossless
-    // owner, so an integer float64 cannot hold raises instead of rounding.
-    if any_float {
-        Column::i64(ints).convert_lossless(DType::F64).map_err(pyerr)?;
-    }
-    Ok(None)
-}
-
-/// `Some(Some(i))` for an integer item that fits i64, `Some(None)` for one past
-/// it, `None` for a non-integer (bools are not counted as integers here).
-fn int_item(item: &Bound<'_, PyAny>) -> Option<Option<i64>> {
-    let integral = item.is_instance_of::<pyo3::types::PyInt>()
-        || type_name_starts(item, &["int", "uint"]); // a NumPy integer scalar
-    (integral && item.extract::<bool>().is_err()).then(|| item.extract::<i64>().ok())
-}
-
-/// Whether the item's type name starts with one of `prefixes` (NumPy scalar types
-/// such as `int64` / `uint64` / `float32`, which are not Python int / float).
-fn type_name_starts(item: &Bound<'_, PyAny>, prefixes: &[&str]) -> bool {
-    item.get_type()
-        .name()
-        .is_ok_and(|n| n.to_str().is_ok_and(|n| prefixes.iter().any(|p| n.starts_with(p))))
+    Ok((None, ints))
 }
 
 /// Whether a scalar is datetime-like: python datetime/date (and subclasses, e.g.
 /// pd.Timestamp), volas.Timestamp, or a numpy datetime64 scalar.
 pub(crate) fn is_datetime_like(item: &Bound<'_, PyAny>) -> bool {
-    if item.is_instance_of::<pyo3::types::PyDate>()
+    is_python_datetime(item) || numpy_kind(item) == Some(b'M')
+}
+
+fn is_python_datetime(item: &Bound<'_, PyAny>) -> bool {
+    item.is_instance_of::<pyo3::types::PyDate>()
         || item.is_instance_of::<pyo3::types::PyDateTime>()
         || item.extract::<PyRef<crate::scalar::PyTimestamp>>().is_ok()
-    {
-        return true;
+}
+
+fn numpy_kind(item: &Bound<'_, PyAny>) -> Option<u8> {
+    if let Ok(array) = item.cast::<PyUntypedArray>() {
+        return Some(array.dtype().kind());
     }
-    item.getattr("dtype")
-        .and_then(|d| d.getattr("kind"))
-        .and_then(|k| k.extract::<String>())
-        .map(|k| k == "M")
-        .unwrap_or(false)
+    dtype_kind(&item.getattr("dtype").ok()?)
+}
+
+fn dtype_kind(dtype: &Bound<'_, PyAny>) -> Option<u8> {
+    let kind = dtype.getattr("kind").ok()?.cast_into::<pyo3::types::PyString>().ok()?;
+    match kind.to_str().ok()?.as_bytes() {
+        [kind] => Some(*kind),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

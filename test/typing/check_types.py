@@ -48,6 +48,8 @@ assert_type(s.shift(1), Series)
 assert_type(s.sqrt(), Series)
 assert_type(s.iloc[0], float | int | bool | str | Timestamp | NAType | np.float64 | np.float32 | np.int64 | np.int32 | np.bool_)
 assert_type(s.to_numpy(), npt.NDArray[Any])
+assert_type(s.round(np.int64(2)), Series)
+assert_type(df.round(np.array(2)), DataFrame)
 
 # indexers
 assert_type(df.iloc[0], Row)

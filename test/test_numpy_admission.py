@@ -10,6 +10,7 @@ aliased mutable view or a ``bool`` byte other than 0 / 1.
 
 from __future__ import annotations
 
+from fractions import Fraction
 import pickle
 import re
 import subprocess
@@ -19,7 +20,7 @@ import numpy as np
 import pytest
 
 import volas_rs
-from volas import DataFrame
+from volas import DataFrame, to_datetime
 
 CALLS: list[str] = []
 
@@ -123,6 +124,112 @@ def test_a_two_dimensional_small_unsigned_array_is_not_column_values(dtype):
     with pytest.raises(TypeError, match='1-D'):
         DataFrame({'x': np.zeros((2, 2), dtype=dtype).view(Overriding)})
     assert CALLS == []
+
+
+@pytest.mark.parametrize('values', [
+    np.zeros((0, 3), dtype='int64'),
+    np.array([[2**53 + 1], [2**53 + 2]]),
+    np.array([[True], [False]]),
+    np.array(2),
+    np.array([[1]], dtype=object),
+    np.ma.array([[1]], mask=[[True]]),
+])
+def test_a_mapping_column_requires_a_one_dimensional_array(values):
+    with pytest.raises(TypeError, match='column values must be a 1-D array'):
+        DataFrame({'x': values})
+
+
+@pytest.mark.parametrize('values', [
+    [np.ulonglong(2**63)],
+    [np.ulonglong(2**63), None],
+    [np.array(2**63, dtype='uint64')],
+])
+def test_list_inference_rejects_unsigned_integer_overflow(values):
+    with pytest.raises(OverflowError, match='does not fit int64'):
+        DataFrame({'x': values})
+
+
+@pytest.mark.parametrize('values', [
+    [np.longlong(2**53 + 1), 1.5],
+    [2**53 + 1, np.longdouble(1.5)],
+    [2**53 + 1, Fraction(3, 2)],
+    [2**53 + 1, np.array(1.5)],
+    [np.array(2**53 + 1), 1.5],
+])
+def test_mixed_scalar_inference_never_rounds_a_large_integer(values):
+    with pytest.raises(TypeError, match='float64'):
+        DataFrame({'x': values})
+
+
+def test_a_typed_masked_column_still_requires_one_dimensional_values():
+    values = np.array([[1.0], [2.0]])
+    with pytest.raises(TypeError, match='column values must be a 1-D array'):
+        DataFrame({'x': (values, [False, False], 'float64')})
+
+
+@pytest.mark.parametrize('values', [[2**53 + 1, 1.5], np.array([2**53 + 1, 1])])
+def test_a_typed_masked_float_column_checks_only_present_integers(values):
+    with pytest.raises(TypeError, match='not exactly representable as float64'):
+        DataFrame({'x': (values, [False, False], 'float64')})
+    masked = DataFrame({'x': (values, [True, False], 'float64')})['x']
+    assert masked.dtype == 'float64' and masked.isna().to_list() == [True, False]
+    assert masked.to_list()[1] == float(values[1])
+
+
+@pytest.mark.parametrize('values', [[np.array([1.0]), np.array([2.0])], [None, np.array([1])]])
+def test_a_list_cell_cannot_be_a_non_scalar_array(values):
+    with pytest.raises(TypeError, match='column list elements must be scalars'):
+        DataFrame({'x': values})
+
+
+def test_a_zero_dimensional_duration_is_not_a_numeric_column_cell():
+    with pytest.raises(TypeError, match='timedelta values have no volas dtype'):
+        DataFrame({'x': [np.array(np.timedelta64(1, 'ns'))]})
+
+
+def test_list_inference_preserves_each_masked_scalar_as_a_missing_cell():
+    from volas import NA
+
+    hidden = np.ma.array(np.ulonglong(2**63), mask=True)
+    values = [1, hidden, 2, hidden, 3]
+    assert DataFrame({'x': values})['x'].to_list() == [1, NA, 2, NA, 3]
+
+
+@pytest.mark.parametrize('value', [np.complex64(1 + 2j), np.clongdouble(1 + 2j)])
+def test_numpy_complex_scalars_cannot_drop_their_imaginary_part_in_a_column(value):
+    with pytest.raises(TypeError, match='complex values have no volas dtype'):
+        DataFrame({'x': [value]})
+
+
+def test_integer_scalar_variants_and_exact_mixed_values_still_infer():
+    assert DataFrame({'x': [np.longlong(2**53 + 1), np.array(2)]})['x'].to_list() == [2**53 + 1, 2]
+    assert DataFrame({'x': [np.ulonglong(4), Fraction(3, 2)]})['x'].to_list() == [4.0, 1.5]
+
+
+@pytest.mark.parametrize('tz', [None, 'America/New_York'])
+def test_pandas_datetime_series_uses_its_native_utc_values(tz):
+    pd = pytest.importorskip('pandas')
+    stamps = pd.date_range('2024-07-01 12:00:00.000001', periods=2, tz=tz).as_unit('us')
+    values = pd.Series([stamps[0], pd.NaT, stamps[1]], dtype=stamps.dtype)
+    expected = values.values.astype('datetime64[ns]').view('int64')
+    for result in (lambda: DataFrame({'t': values})['t'], lambda: to_datetime(values),
+                   lambda: to_datetime(values.array)):
+        column = result()
+        assert column.dtype == 'datetime64[ns]'
+        np.testing.assert_array_equal(column.to_numpy().view('int64'), expected)
+
+
+def test_pandas_datetime_index_preserves_its_zone_and_native_utc_values():
+    pd = pytest.importorskip('pandas')
+    stamps = pd.date_range('2024-07-01 12:00:00.000001', periods=2, tz='America/New_York').as_unit('us')
+    df = DataFrame({'x': [1, 2]}, index=stamps)
+    assert df.tz == 'America/New_York'
+    np.testing.assert_array_equal(df.index, stamps.values.astype('datetime64[ns]'))
+
+
+def test_a_numpy_datetime_scalar_is_not_an_entire_column():
+    with pytest.raises(TypeError, match='column values must be a 1-D array'):
+        DataFrame({'t': np.datetime64('2024-01-01')})
 
 
 def test_array_likes_other_than_ndarrays_convert_through_their_own_methods():
@@ -467,6 +574,14 @@ class Cells:
 
     def __getitem__(self, i):
         return self.values[i]
+
+
+def test_an_array_like_dtype_kind_must_be_one_character():
+    class ArrayLike(Cells):
+        class dtype:
+            kind = 'Masked'
+
+    assert DataFrame({'a': ArrayLike([1.5, 2.0])})['a'].to_list() == [1.5, 2.0]
 
 
 def test_a_protocol_sequence_follows_every_list_rule():

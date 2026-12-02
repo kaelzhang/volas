@@ -34,8 +34,9 @@ strings; labels that collide after stringification (such as `1` and `'1'`) raise
 int32 width. The `numpy_nullable` backend exports text as pandas `string` with
 `pd.NA` for missing values.
 
-NumPy input may have any stride: contiguous arrays are read directly, while
-strided arrays are copied in logical order into volas's contiguous storage.
+A NumPy array that supplies one column must be one-dimensional. Contiguous arrays
+are read directly and other strides are copied in logical order. A NumPy array
+inside a list of column values must be zero-dimensional.
 
 CSV escapes every field, including index labels, index names and column headers.
 The supported printf float formats `%f`, `%e`, `%g` (and their `.precision` forms)
@@ -47,8 +48,11 @@ notation when its rounded exponent is below −4 or at least the precision.
 ### Datetime columns are UTC instants
 
 A datetime **column** stores absolute instants (UTC epoch-nanoseconds) and no zone of
-its own — only the `DatetimeIndex` carries a zone. A pandas column in any zone (or
-naive) is read as its instants, and every export that can state a zone states **UTC**:
+its own — only the `DatetimeIndex` carries a zone. Direct construction and `to_datetime`
+read a pandas datetime Series as its UTC instants in its native unit, including
+naive values. Passing a pandas DatetimeIndex as `index=` preserves its display zone.
+Passing a volas datetime Series as `index=` produces a naive index, as `set_index` does.
+Every column export that can state a zone states **UTC**:
 
 | export | a datetime column becomes |
 |---|---|

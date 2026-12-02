@@ -40,8 +40,8 @@ features = df.to_numpy()
 - 比较指令取负后，追加数据时仍保留可空的 `int64` 类型。参见[指令语法与刷新](docs/directives.md)。
 - `append` 后增量刷新：**O(lookback)**，不是 O(n)——之前取出的 Series 或 Arrow / DLPack 导出仍被持有时也一样（[快照契约](docs/zh-CN/interop.md#与-arrowdlpack-互操作零拷贝)）
 - Rust 内核，运行时无 pandas 依赖
-- pandas 风格索引：`.loc` / `.iloc` / `.at` / `read_csv` / `to_numpy`
-- 输出可直接交给 NumPy / Torch
+- pandas 风格索引支持 `.loc`、`.iloc`、`.at`、`read_csv` 和 `to_numpy`。即使 CSV 只有表头，缺失的 `index_col` 也会抛出 `KeyError`。
+- 提供单列值的 NumPy 数组必须是一维。输出可直接交给 NumPy / Torch。
 
 ```sh
 pip install volas

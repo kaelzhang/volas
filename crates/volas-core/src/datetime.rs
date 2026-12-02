@@ -213,6 +213,7 @@ pub fn datetime64_to_ns(value: i64, unit: &str, count: i64) -> Result<i64> {
 /// A NumPy `datetime64[count unit]` array's raw values as a `Datetime` column's
 /// instants: `NaT` stays the missing value, every other value passes
 /// [`datetime64_to_ns`]. A nanosecond array is a plain copy.
+#[inline(never)] // Keep the per-value scaling loop independent of binding register pressure.
 pub fn datetime64_values_to_ns(values: &[i64], unit: &str, count: i64) -> Result<Vec<i64>> {
     if unit == "ns" && count == 1 {
         return Ok(values.to_vec());

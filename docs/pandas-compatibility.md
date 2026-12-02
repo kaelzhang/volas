@@ -124,12 +124,21 @@ match equal integer / float values across storage dtypes without rounding large
 integers. `Series.mode()` lists tied modes in ascending order. `clip` treats a `NaN`
 bound as no bound. Bool values compare with bounds as `0` and `1`. A bound other
 than `0` or `1` promotes the bool column to float64 with `NaN` for missing cells.
-A float32 column clipped to a bound outside the float32 range
-gives float64 (a finite value never becomes `inf`); `astype('float32')` of text
-raises for a number past the float32 range, like every other narrowing. `rank(na_option='top'|'bottom')` treats missing cells as one tie group,
+A float32 column clipped to a bound outside the float32 range gives float64.
+Text `astype('float32')` rounds directly to float32. Numeric text that overflows
+raises `ValueError`, while signed or unsigned `inf` and `infinity` literals are
+accepted case-insensitively. `rank(na_option='top'|'bottom')` treats missing cells as one tie group,
 including percentile ranks. `DataFrame.mode()` keeps one mode per column; a
 missing-only column is padded with NA when another column has a mode, and a frame
 with only missing values returns zero rows.
+
+Datetime `value_counts()` returns UTC datetime labels only if the selected output
+order is strictly increasing. Use `Series.value_counts(sort=False)` when distinct
+timestamps first appear in time order. Incompatible orders raise `TypeError`,
+including through the single-column `DataFrame.value_counts()` method.
+Frame and Series `round(decimals=...)` accept Python's `__index__` protocol,
+including NumPy integer scalars and unmasked zero-dimensional integer arrays.
+Bools and masked counts raise `TypeError`.
 
 `center=True` labels each window at its center — it reads **future** bars
 relative to the label. That is exactly what a labeling pass wants, and exactly
@@ -199,6 +208,11 @@ order (row masks use only the visible window; column masks use column names).
 Index names and display zones are ignored; mixing naive and aware datetime
 indexes raises. NumPy masked arrays preserve their mask: any unknown boolean
 signal raises until explicitly filled or dropped. This applies to reads and writes.
+On integer indexes, scalar labels follow `__index__` with bools excluded. A NumPy
+array is an integer label only if it is zero-dimensional with signed or unsigned
+integer dtype. Other arrays passed as individual labels are absent, so
+`drop(..., errors='ignore')` can ignore them. Conversion errors raised by an
+integer-like object's own `__index__` propagate.
 
 `DataFrame.equals` and `Series.equals` compare index labels, ignoring index names
 and display zones; a naive / aware datetime pair raises. Different labels return

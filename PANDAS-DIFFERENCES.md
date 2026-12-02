@@ -562,12 +562,11 @@ instants and stores no zone (pandas attaches one to every datetime column). Ever
 export that can state a zone states UTC: `to_pandas()` gives `datetime64[ns, UTC]`,
 Arrow `timestamp[ns, tz=UTC]`, cells are `Timestamp(..., tz='UTC')` and `.dt.tz` is
 `'UTC'` (NumPy `datetime64[ns]` has no zone slot and carries the same UTC instants).
-So a pandas `datetime64[ns, Asia/Shanghai]` column round-trips as
-`datetime64[ns, UTC]`, and a naive pandas column comes back UTC-aware; the instants
-are exact, the zone is not kept. `reset_index()` on a tz-aware frame likewise moves the
-labels into a UTC column. Restore a zone by converting the instants:
-`df.set_index('t').tz_localize('UTC').tz_convert(zone)` (or `.dt.tz_convert(zone)` on
-the pandas side).
+A pandas datetime column imports as exact UTC instants and exports back as
+`datetime64[ns, UTC]`. `reset_index()` on a tz-aware frame moves labels into a UTC
+column. Using a volas Series as `index=` gives a naive index, as `set_index` does.
+To display a column's instants in a zone, use
+`df.set_index('t').tz_localize('UTC').tz_convert(zone)`.
 
 A tz-aware **index** exports by the same rule: `df.index` is its UTC instants as
 `datetime64[ns]` (NumPy has no zone slot), while a row's `.name` and a cell are aware
@@ -931,24 +930,23 @@ numeric dtypes:
 | int64 → int32 | in range | `OverflowError` |
 | float64 → float32 | rounds to the nearest float32 (float precision) | `OverflowError` for a finite value past float32 (`1e300`, never `inf`) |
 
-pandas / NumPy round, saturate or wrap in each of these cases. Specific ingress
-rules:
+pandas / NumPy round, saturate or wrap in these cases. For volas ingress:
 
-- an integer past int64 (a Python int, a NumPy `uint64` value, an `object` array
-  element) raises `OverflowError` — volas has no `uint64`; a `uint64` array whose
-  values all fit int64 (and every narrower unsigned array) widens exactly;
+- A NumPy array supplying a column must be 1-D. An array inside a list of column
+  values must be 0-D.
+- An integer past int64 raises `OverflowError`. Unsigned arrays widen to int64
+  if every value fits.
 - integers mixed with floats infer float64 (like pandas) only when every integer
   is exact in float64, else `TypeError`;
 - tuples and `object` arrays follow the list rules (so `Decimal` raises everywhere);
-- complex values raise `TypeError` (pandas keeps `complex128`; NumPy-to-float
-  drops the imaginary part with only a warning).
+- complex values raise `TypeError` (pandas keeps `complex128`).
 
 `astype('int64')` from a float still truncates toward zero (`2.7 → 2`, as pandas),
 but a value past int64 raises instead of saturating to `±2⁶³`; a float epoch past
-int64 is unconvertible for `astype('datetime64[...]')` likewise. The float32 range
-is guarded the same way wherever a float64 value could enter a float32 column: text
-cast with `astype('float32')` raises for a number past it (`'1e40'`), and `clip` on
-a float32 column with a bound past it returns float64 — pandas gives `inf` in both.
+int64 is unconvertible for `astype('datetime64[...]')` likewise.
+Text `astype('float32')` rounds directly to float32 and raises for numeric
+overflow (`'1e400'`). A float32 column clipped with a bound outside the float32
+range returns float64. See [numeric conversions](docs/pandas-compatibility.md).
 `clip` treats bool values as `0` and `1` and uses float64 for any bound outside those two values, with `NaN` for missing cells.
 
 `read_csv` never rounds an integer token either: a column whose integer tokens
@@ -966,8 +964,8 @@ for: `2.675` (stored as `2.67499999…`) rounds to `2.68`, `1e300` at 10 places 
 returns Python's `round`: the float nearest to the exact value rounded half-to-even at
 the `k`-th decimal place (for float32, the float32 nearest to that decimal). A value
 whose scaled form would overflow is already whole at that precision and comes back
-unchanged, and a result past the dtype's range raises `OverflowError` like Python's
-(`round(1.7e308, -308)` is `2e308`).
+unchanged, and a result past the dtype's range raises `OverflowError`.
+`decimals` follows `__index__` with bools excluded.
 
 ```py
 >>> s = volas.DataFrame({'x': [2.675, 1e300, 1.25]})['x']

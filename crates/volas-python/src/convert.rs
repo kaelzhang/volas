@@ -5,11 +5,11 @@
 use volas_core::ColumnView;
 use std::cell::LazyCell;
 
-use numpy::{IntoPyArray, PyArray1, PyArrayMethods};
+use numpy::{IntoPyArray, PyArray1, PyArrayDescrMethods, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyIndexError, PyKeyError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyList, PySlice, PyTuple};
+use pyo3::types::{PyDict, PyInt, PyList, PySlice, PyTuple};
 use volas_core::{
     datetime, Column, DType, Index,
     IndexKind, Scalar, Tz, Validity,
@@ -351,6 +351,24 @@ pub(crate) fn is_bool_scalar(v: &Bound<'_, PyAny>) -> bool {
     v.is_instance_of::<pyo3::types::PyBool>() || type_is_numpy_bool(v)
 }
 
+/// The Python integer protocol for a scalar. NumPy exposes it on all arrays,
+/// but only a zero-dimensional signed or unsigned integer array implements it
+/// for its value. A bool has no integer interpretation here.
+pub(crate) fn index_integer<'py>(key: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyInt>>> {
+    if let Ok(integer) = key.cast_exact::<PyInt>() {
+        return Ok(Some(integer.clone()));
+    }
+    if is_bool_scalar(key)
+        || key.cast::<PyUntypedArray>().is_ok_and(|array| {
+            array.ndim() != 0 || !matches!(array.dtype().kind(), b'i' | b'u')
+        })
+        || !key.get_type().hasattr("__index__")?
+    {
+        return Ok(None);
+    }
+    Ok(Some(key.py().import("operator")?.call_method1("index", (key,))?.cast_into()?))
+}
+
 /// A key as an integer row position: `None` when it is not an integer (a slice, a
 /// label, a mask — the caller's other forms), a `TypeError` for a bool
 /// ([`is_bool_scalar`]): `s[True]` is not "row 1" — and for a masked NumPy scalar,
@@ -686,6 +704,11 @@ pub(crate) fn timestamp_zone(key: &Bound<'_, PyAny>) -> PyResult<Zone> {
 /// carries (a frame's own aware `.index`); `None` for wall clocks and raw values.
 /// Aware and naive timestamps, or two zones, in one index raise.
 pub(crate) fn labels_zone(labels: &Bound<'_, PyAny>) -> PyResult<Option<Tz>> {
+    // Series.tz belongs to its own row index. Here the column supplies the labels,
+    // the same operation as DataFrame.set_index.
+    if labels.is_instance_of::<PySeries>() {
+        return Ok(None);
+    }
     if let Ok(tz) = labels.getattr("tz") {
         if !tz.is_none() {
             return Ok(Some(crate::scalar::tz_from_py(&tz)?));
@@ -824,15 +847,15 @@ fn not_a_timestamp(key: &Bound<'_, PyAny>) -> PyErr {
 /// timestamp type — is a missing label: a KeyError carrying the reason, as pandas'
 /// `.loc` raises KeyError for it. `None`, NaT and an out-of-range instant keep their
 /// ValueError / OverflowError.
-pub(crate) fn parse_label_in_tz(key: &Bound<'_, PyAny>, tz: &Tz) -> PyResult<i64> {
+pub(crate) fn parse_label_in_tz(key: &Bound<'_, PyAny>, tz: &Tz) -> Result<i64, LabelError> {
     parse_ts_in_tz(key, tz).map_err(|e| {
         let py = key.py();
         let text = key.is_instance_of::<pyo3::types::PyString>();
         if (text && e.is_instance_of::<PyValueError>(py)) || e.is_instance_of::<PyTypeError>(py) {
             let label = key.repr().map_or_else(|_| "?".to_string(), |r| r.to_string());
-            PyKeyError::new_err(format!("invalid datetime label {label}: {}", e.value(py)))
+            LabelError::Missing(PyKeyError::new_err(format!("invalid datetime label {label}: {}", e.value(py))))
         } else {
-            e
+            LabelError::Conversion(e)
         }
     })
 }
@@ -899,9 +922,9 @@ pub(crate) fn norm_idx(i: isize, len: usize) -> PyResult<usize> {
     }
 }
 
-/// A `round` place count: any Python `int`, as Python's `round` takes one. Past ±400
-/// places every float result has saturated (the value itself, or a signed 0), so a count
-/// beyond `i32` is clamped to it; a non-integer is a `TypeError`.
+/// A `round` place count follows Python's integer protocol and excludes bools.
+/// Past ±400 places every float result has saturated (the value itself, or a
+/// signed 0), so a count beyond `i32` is clamped to it.
 #[derive(Clone, Copy)]
 pub(crate) struct DecimalPlaces(pub(crate) i32);
 
@@ -909,15 +932,20 @@ impl<'py> FromPyObject<'_, 'py> for DecimalPlaces {
     type Error = PyErr;
 
     fn extract(ob: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
-        if !ob.is_instance_of::<pyo3::types::PyInt>() {
+        let integer = if crate::coerce::is_masked_numpy_scalar(&ob)? {
+            None
+        } else {
+            index_integer(&ob)?
+        };
+        let Some(integer) = integer else {
             return Err(pyo3::exceptions::PyTypeError::new_err(format!(
                 "decimals must be an integer, got {}",
                 ob.get_type().name()?
             )));
-        }
-        Ok(DecimalPlaces(match ob.extract::<i64>() {
+        };
+        Ok(DecimalPlaces(match integer.extract::<i64>() {
             Ok(k) => k.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-            Err(_) if ob.gt(0)? => i32::MAX,
+            Err(_) if integer.gt(0)? => i32::MAX,
             Err(_) => i32::MIN,
         }))
     }
