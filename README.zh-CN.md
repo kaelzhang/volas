@@ -13,7 +13,7 @@
 
 它**不是**通用 pandas 替代品，而是一个窄而快、专服务于 K 线 / OHLCV 工作流的 DataFrame：append 一根新 bar，指标列保持缓存，只刷新受影响的尾部。
 
-**volas** 同时也是一个 Rust [crate](crates/volas/README.zh-CN.md)，它的数据模型、受检写入与 directive API 见该指南。Rust 指标接受调用方传入状态时遵循[续算规则](docs/indicator-inputs.md#rust-indicator-continuations)。
+**volas** 同时也是一个 Rust [crate](crates/volas/README.zh-CN.md)，它的数据模型、受检写入与 directive API 见该指南。[Rust 续算规则](docs/indicator-inputs.md#rust-indicator-continuations)介绍非法状态的处理方式和指令标量步进的可复用工作区。
 
 <!-- doc-example: setup
 bars = DataFrame({name: df[name].to_numpy() for name in df.columns})

@@ -56,11 +56,13 @@ fn allocations(d: &str, height: usize) -> usize {
     let node = parse(d).unwrap();
     let prev = initial_state(&df, &node, height - 1).unwrap();
     let mut next = prev.clone();
-    assert!(execute_resume_step(&df, &node, &prev, (height - 1, 0), &mut next).is_some());
+    // the first step sizes the reused workspace; the measured steps then allocate nothing
+    let mut scratch = volas_directive::exec::ResumeScratch::default();
+    assert!(execute_resume_step(&df, &node, &prev, (height - 1, 0), &mut next, &mut scratch).is_some());
     ALLOCS.store(0, Ordering::Relaxed);
     ENABLED.store(true, Ordering::Relaxed);
     for _ in 0..1000 {
-        std::hint::black_box(execute_resume_step(&df, &node, &prev, (height - 1, 0), &mut next));
+        std::hint::black_box(execute_resume_step(&df, &node, &prev, (height - 1, 0), &mut next, &mut scratch));
     }
     ENABLED.store(false, Ordering::Relaxed);
     ALLOCS.load(Ordering::Relaxed)

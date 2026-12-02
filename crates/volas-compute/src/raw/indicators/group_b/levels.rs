@@ -77,6 +77,7 @@ fn prior_levels(
     base: impl Fn(f64, f64, f64) -> f64,
     value: impl Fn(f64, f64, f64) -> f64,
 ) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     let n = high.len();
     // every input as long as the highs: the loop's reads need no bound checks
     let (low, close) = (&low[..n], &close[..n]);

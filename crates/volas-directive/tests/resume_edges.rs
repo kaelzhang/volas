@@ -61,7 +61,7 @@ fn step(df: &DataFrame, directive: &str, row: usize) -> Option<f64> {
     let head = df.slice_data(0, row);
     let state = initial_state(&head, &node, usize::MAX)?;
     let mut next = state.clone();
-    execute_resume_step(df, &node, &state, (row, 0), &mut next)
+    execute_resume_step(df, &node, &state, (row, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default())
 }
 
 /// A formula of its own row (the price transforms, TR, the momentum family) steps one
@@ -84,7 +84,7 @@ fn a_row_formula_steps_like_its_kernel() {
     }
     // a row past the end declines; TR has no prior bar at row 0
     let node = parse("avgprice").unwrap();
-    assert!(execute_resume_step(&df, &node, &[], (20, 0), &mut []).is_none());
+    assert!(execute_resume_step(&df, &node, &[], (20, 0), &mut [], &mut volas_directive::exec::ResumeScratch::default()).is_none());
     assert!(step(&df, "tr", 0).is_none());
     let zero_prior = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![0.0, 1.0, 2.0])], None).unwrap();
     assert_eq!(step(&zero_prior, "roc:2", 2).unwrap(), 0.0);
@@ -290,7 +290,7 @@ fn recursive_moving_averages_and_kcw_continue_from_a_state() {
                 let tail = tail.to_f64_vec();
                 assert!(tail.iter().zip(&full[from..]).all(|(&a, &b)| exact(a, b)), "{directive} from {from}");
                 let mut next = state.clone();
-                if let Some(v) = execute_resume_step(&df.slice_data(0, from + 1), &node, &state, (from, 0), &mut next) {
+                if let Some(v) = execute_resume_step(&df.slice_data(0, from + 1), &node, &state, (from, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()) {
                     assert!(exact(v, full[from]), "{directive} step at {from}: {v} vs {}", full[from]);
                 } else {
                     assert_eq!(directive, "ma:5,7", "only MAMA has no single-row step");

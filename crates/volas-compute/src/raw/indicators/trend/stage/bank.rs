@@ -93,7 +93,7 @@ fn cascade_as<const S: usize, const WEIGHTED: bool, const WIDE: bool>(
     lo: usize, lookback: usize, data: &[f64], cursor: Option<usize>, states: &mut [f64],
 ) {
     let n = states.len() / S;
-    let factors: Vec<_> = (lo..lo + n).map(smoothing::ema_k).collect();
+    let factors: Vec<_> = (0..n).map(|offset| smoothing::ema_k(lo + offset)).collect();
     let mut stages: [Vec<f64>; S] = std::array::from_fn(|s| {
         states.chunks_exact(S).map(|entry| entry[s]).collect()
     });

@@ -70,6 +70,7 @@ pub fn vortex(high: &[f64], low: &[f64], close: &[f64], n: usize, plus: bool, or
 
 /// Vortex from prices with an optional proof that inputs are finite.
 pub fn vortex_with([high, low, close]: [&[f64]; 3], n: usize, plus: bool, origin: usize, complete: bool) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     let len = high.len();
     let (current, prior) = if plus { (high, low) } else { (low, high) };
     let mut terms = Vec::with_capacity(len);
@@ -146,6 +147,7 @@ fn vortex_wide([high, low, close]: [&[f64]; 3], rows: std::ops::RangeInclusive<u
 /// BRAR — AR (人气指标) = `Σₙ(H − O) / Σₙ(O − L) × 100`. `H − O` and `O − L` are always ≥ 0.
 /// Source: 通达信 / MBA智库 — 人气意愿指标 (BRAR).
 pub fn brar_ar(open: &[f64], high: &[f64], low: &[f64], n: usize, origin: usize) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[open, high, low]) { return Vec::new(); }
     let len = high.len();
     let reads = |i| [high[i], low[i], open[i]];
     brar(len, n, origin, 0, |i, scale| {
@@ -158,6 +160,7 @@ pub fn brar_ar(open: &[f64], high: &[f64], low: &[f64], n: usize, origin: usize)
 /// The `max(0, …)` clamp is the 通达信 convention (a high below — or low above — the prior
 /// close contributes nothing). Source: 通达信 / MBA智库 — 人气意愿指标 (BRAR).
 pub fn brar_br(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     brar(high.len(), n, origin, 1, |i, scale| br_terms(high, low, close, i, scale))
 }
 
@@ -214,6 +217,7 @@ pub fn vr_pass<S: crate::pass::StateSink>(close: &[f64], volume: &[f64], n: usiz
 
 /// Batch VR with the finiteness guarantee of its original inputs when available.
 pub fn vr_pass_with<S: crate::pass::StateSink>(close: &[f64], volume: &[f64], n: usize, origin: usize, complete: bool, states: &mut S) -> Vec<f64> {
+    if close.len() != volume.len() { return Vec::new(); }
     let len = close.len();
     let (mut uv, mut dv, mut pv) = (vec![f64::NAN; len], vec![f64::NAN; len], vec![f64::NAN; len]);
     if complete {
@@ -318,6 +322,7 @@ pub fn dkx(open: &[f64], high: &[f64], low: &[f64], close: &[f64], origin: usize
 
 /// Batch computation with terminal-state publication.
 pub fn dkx_pass<S: crate::pass::StateSink>(open: &[f64], high: &[f64], low: &[f64], close: &[f64], origin: usize, states: &mut S) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[open, high, low, close]) { return Vec::new(); }
     let prices = |i: usize| resume::dkx_prices(open, high, low, close, i);
     let mid = crate::range::compose(close.len(), 0, false, |i| resume::dkx_mean(prices(i)), |i| resume::dkx_mid_wide(prices(i)));
     super::wma_pass(&mid, 20, origin, states)
@@ -330,6 +335,7 @@ pub fn dkx_ma(open: &[f64], high: &[f64], low: &[f64], close: &[f64], m: usize, 
 
 /// Batch computation with terminal-state publication.
 pub fn dkx_ma_pass<S: crate::pass::StateSink>(open: &[f64], high: &[f64], low: &[f64], close: &[f64], m: usize, origin: usize, states: &mut S) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[open, high, low, close]) { return Vec::new(); }
     let (mut a, mut b) = (states.child(), states.child());
     let line = dkx_pass(open, high, low, close, origin, &mut a);
     let values = kernels::sma_pass(&line, m, origin, &mut b);
@@ -372,6 +378,7 @@ pub fn wvad_pass_with<S: crate::pass::StateSink>(open: &[f64],
     volume: &[f64],
     n: usize,
     origin: usize, fact: Option<volas_core::missing::InputFact>, states: &mut S) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[open, high, low, close, volume]) { return Vec::new(); }
     use volas_core::missing::InputFact;
     let len = close.len();
     let (w, bounded) = if fact == Some(InputFact::WithinBand) {
@@ -411,6 +418,7 @@ pub fn wad(high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
 
 /// WAD with all prices known bounded when `bounded` is true.
 pub fn wad_with(high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     wad_totals(high, low, close, bounded).0
 }
 
@@ -455,6 +463,7 @@ fn wad_add_wide(acc: &mut Total, price: f64, reference: f64) {
 
 /// `[wad, prev_close]` after a full [`wad`] — `None` for an empty series.
 pub fn wad_final_state(high: &[f64], low: &[f64], close: &[f64]) -> Option<Vec<f64>> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
     let n = close.len();
     if n == 0 {
         return None;
@@ -503,6 +512,7 @@ pub fn mike(high: &[f64], low: &[f64], close: &[f64], n: usize, line: MikeLine) 
 
 /// MIKE using the caller's all-finite fact (`true` requires finite inputs).
 pub fn mike_with(high: &[f64], low: &[f64], close: &[f64], n: usize, line: MikeLine, complete: bool) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     let start = n.saturating_sub(1).min(high.len());
     let (hh, ll) = match line {
         MikeLine::WeakR => (Vec::new(), super::llv(low, n)),
@@ -726,6 +736,7 @@ fn supertrend_fold(
 pub fn supertrend(
     high: &[f64], low: &[f64], close: &[f64], period: usize, mult: f64, want_direction: bool,
 ) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     let mut out = vec![f64::NAN; close.len()];
     supertrend_fold([high, low, close], period, mult, |i, line| out[i] = line.value(want_direction));
     out
@@ -735,6 +746,7 @@ pub fn supertrend(
 pub fn supertrend_final_state(
     high: &[f64], low: &[f64], close: &[f64], period: usize, mult: f64,
 ) -> Option<Vec<f64>> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
     let (line, atr) = supertrend_fold([high, low, close], period, mult, |_, _| {})?;
     let mut state = line.state().to_vec();
     state.push(atr.0);
@@ -772,6 +784,7 @@ pub fn wad_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
     if row == 0 || state.len() != Total::WORDS + 1 || next.len() != state.len() || row >= close.len() {
         return None;
     }
@@ -838,7 +851,7 @@ mod tests {
                 asi_final_state(&open[..from], &high[..from], &low[..from], &close[..from], 3.0)
                     .unwrap();
             let mut tail = Vec::new();
-            asi_resume(&open, &high, &low, &close, 3.0, from, st.as_slice().try_into().unwrap(), &mut tail);
+            asi_resume(&open, &high, &low, &close, 3.0, from, st.as_slice().try_into().unwrap(), &mut tail).unwrap();
             assert_bits(
                 &tail,
                 &asi_full[from..],

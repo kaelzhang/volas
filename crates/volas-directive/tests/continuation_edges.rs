@@ -36,7 +36,7 @@ fn scalar_chains_preserve_integer_comparisons_and_typed_operands() {
         let mut state = initial_state(&df, &node, 30).unwrap();
         for row in 30..60 {
             let mut next = state.clone();
-            let got = execute_resume_step(&df, &node, &state, (row, 0), &mut next).unwrap();
+            let got = execute_resume_step(&df, &node, &state, (row, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()).unwrap();
             assert_eq!(got.to_bits(), value(&full, row).to_bits(), "{text} at {row}");
             state = next;
         }
@@ -45,7 +45,7 @@ fn scalar_chains_preserve_integer_comparisons_and_typed_operands() {
     let node = parse("ema:3 + text").unwrap();
     let state = initial_state(&df, &parse("ema:3 + close").unwrap(), 30).unwrap();
     assert!(execute(&df, &node).is_err());
-    assert!(execute_resume_step(&df, &node, &state, (30, 0), &mut state.clone()).is_none());
+    assert!(execute_resume_step(&df, &node, &state, (30, 0), &mut state.clone(), &mut volas_directive::exec::ResumeScratch::default()).is_none());
 }
 
 #[test]
@@ -75,7 +75,7 @@ fn a_continuation_declines_foreign_kernel_shapes_and_reversed_ranges() {
     }
     let state = initial_state(&df, &parse("ma:5 + 1").unwrap(), 30).unwrap();
     assert!(execute_resume_step(&df, &parse("wma:5 + 1").unwrap(), &state,
-        (30, 0), &mut state.clone()).is_none());
+        (30, 0), &mut state.clone(), &mut volas_directive::exec::ResumeScratch::default()).is_none());
 }
 
 #[test]
@@ -100,7 +100,7 @@ fn a_window_remainder_declines_scalar_and_resumes_as_a_vector() {
     let df = frame();
     let node = parse("midpoint:2@(ema:3)").unwrap();
     let state = initial_state(&df, &node, 30).unwrap();
-    assert!(execute_resume_step(&df, &node, &state, (30, 0), &mut state.clone()).is_none());
+    assert!(execute_resume_step(&df, &node, &state, (30, 0), &mut state.clone(), &mut volas_directive::exec::ResumeScratch::default()).is_none());
     let (got, _) = execute_resume(&df, &node, &state, 30, 60, 0).unwrap();
     let full = execute(&df, &node).unwrap();
     for i in 0..got.len() { assert_eq!(got.get_f64(i).to_bits(), full.get_f64(30 + i).to_bits()); }
@@ -130,7 +130,7 @@ fn cog_resume_declines_a_foreign_node_header() {
     // Two carried rows instead of the command's three, with a correctly framed buffer.
     let words = [7., 2., 1., 2., 3., 0., 0., 0., 0., 0., 0., 2., 1., 10., 20., 0., 0., 0.];
     let mut next = [42.0; 18];
-    assert!(execute_resume_step(&df, &node, &words, (2, 0), &mut next).is_none());
+    assert!(execute_resume_step(&df, &node, &words, (2, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()).is_none());
     assert_eq!(next, [42.0; 18]);
 }
 

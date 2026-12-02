@@ -315,6 +315,7 @@ pub fn imi_pass<S: crate::pass::StateSink>(open: &[f64], close: &[f64], period: 
 
 /// The IMI batch pass, using an available input magnitude bound.
 pub fn imi_pass_with<S: crate::pass::StateSink>(open: &[f64], close: &[f64], period: usize, origin: usize, bounded: bool, states: &mut S) -> Vec<f64> {
+    if open.len() != close.len() { return Vec::new(); }
     if bounded {
         imi_slide::<true, S>(open, close, period, origin, states)
     } else {
@@ -402,6 +403,7 @@ volas_core::fma_dispatch! {
 /// CCI batch pass. `bounded` requires all three inputs to be finite and within
 /// the input magnitude limit.
 pub fn cci_pass_with(high: &[f64], low: &[f64], close: &[f64], period: usize, origin: usize, bounded: bool, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     let n = close.len();
     if period == 0 || period > n {
         return vec![f64::NAN; n];
@@ -518,13 +520,16 @@ pub fn trix_final_state(close: &[f64], period: usize) -> Option<Vec<f64>> {
 /// the carried 3rd-stage value (= the cascade output at `from−1`). Reads only
 /// `close[from..]`.
 /// Appends rows `[from, n)` to `out` and returns the carried state.
+/// Returns `None` without changing `out` if the input extents or periods are invalid.
 pub fn trix_resume(
     close: &[f64],
     period: usize,
     from: usize,
     state: &[f64; 3],
     out: &mut Vec<f64>,
-) -> Vec<f64> {
+) -> Option<Vec<f64>> {
+    if from > close.len() { return None; }
+    let period = std::num::NonZeroUsize::new(period)?;
     let n = close.len();
     let mut e = [state[0], state[1], state[2]];
     out.reserve(n.saturating_sub(from));
@@ -533,7 +538,7 @@ pub fn trix_resume(
         kernels::ema_cascade_step(&mut e, x, period);
         out.push(roc_internal_value(e[2], prev));
     }
-    e.to_vec()
+    Some(e.to_vec())
 }
 
 /// Ultimate Oscillator (TA-Lib ULTOSC): a weighted blend of buying-pressure / true-
@@ -572,6 +577,7 @@ pub fn ultosc_pass<S: crate::pass::StateSink>(high: &[f64],
 pub fn ultosc_pass_with<S: crate::pass::StateSink>(
     bars @ [high, low, close]: [&[f64]; 3], periods: [usize; 3], origin: usize, bounded: bool, states: &mut S,
 ) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&bars) { return Vec::new(); }
     let n = close.len();
     let [p1, p2, p3] = periods;
     let lookback = p1.max(p2).max(p3);
@@ -703,6 +709,7 @@ pub fn ultosc_state(
     p3: usize,
     origin: usize,
 ) -> Option<Vec<f64>> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
     state_after(Slide::<2>::initial(origin).repeat(3), close.len(), |row, prev, next| {
         ultosc_step(high, low, close, p1, p2, p3, row, prev, next)
     })
@@ -721,6 +728,7 @@ pub fn ultosc_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
     const S: usize = Slide::<2>::STATE;
     let periods = [p1, p2, p3];
     if periods.contains(&0) || row >= close.len() || state.len() != 3 * S || next.len() != 3 * S {
@@ -827,7 +835,7 @@ pub fn trix_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if period == 0 { return None; }
+    let period = std::num::NonZeroUsize::new(period)?;
     if state.len() != 3 || next.len() != 3 || row >= close.len() {
         return None;
     }
@@ -930,6 +938,7 @@ fn cci_wide(tp: impl Fn(usize) -> f64, period: usize, i: usize, avg: f64, (num, 
 
 /// [`cci`]'s state after the rows: the [`Slide`] of the typical-price sum.
 pub fn cci_state(high: &[f64], low: &[f64], close: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
     state_after(Slide::<1>::initial(origin), close.len(), |row, prev, next| {
         cci_step(high, low, close, period, row, prev, next)
     })
@@ -946,6 +955,7 @@ pub fn cci_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
     if period == 0 || row >= close.len() || next.len() != Slide::<1>::STATE {
         return None;
     }

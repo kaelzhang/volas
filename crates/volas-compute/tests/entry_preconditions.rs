@@ -161,8 +161,8 @@ fn a_resume_declines_a_state_of_another_length() {
     }
     // the raw kernels of the always-resuming lines take their state as the array it is
     let mut out = Vec::new();
-    assert_eq!(ind::ema_resume(c, 5, from, &[c[from - 1]], &mut out).len(), 1);
-    assert_eq!(ind::t3_resume(c, 5, 0.7, from, &[1.0; 6], &mut out).len(), 6);
+    assert_eq!(ind::ema_resume(c, 5, from, &[c[from - 1]], &mut out).unwrap().len(), 1);
+    assert_eq!(ind::t3_resume(c, 5, 0.7, from, &[1.0; 6], &mut out).unwrap().len(), 6);
 }
 
 /// A carried count is a whole number of rows; a state naming any other is declined at

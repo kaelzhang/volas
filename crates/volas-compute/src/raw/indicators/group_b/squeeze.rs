@@ -10,6 +10,7 @@ pub fn ttm_squeeze_momentum(high: &[f64], low: &[f64], close: &[f64], n: usize, 
 
 /// TTM momentum with a proof that the inputs are finite and within the input magnitude limit.
 pub fn ttm_squeeze_momentum_with(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize, bounded: bool) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     let len = high.len();
     let hh = ind::hhv(high, n);
     let ll = ind::llv(low, n);
@@ -99,6 +100,7 @@ pub fn ttm_squeeze_on_with(
     origin: usize,
     within_band: bool,
 ) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     let len = high.len();
     let tr = ind::tr_with(high, low, close, within_band);
     let atr = kernels::sma_internal(&tr, n, origin); // SMA of TR (skips the leading-NaN tr[0])

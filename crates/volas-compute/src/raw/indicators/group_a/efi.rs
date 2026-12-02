@@ -5,6 +5,7 @@ use crate::raw::{kernels, smoothing};
 /// EFI Elder Force Index: `EMA_n((C - prev C) * volume)`.
 /// Source: StockCharts / Investopedia — Force Index.
 pub fn efi(close: &[f64], volume: &[f64], n: usize) -> Vec<f64> {
+    if close.len() != volume.len() { return Vec::new(); }
     let forces = efi_forces(close, volume);
     let out = super::super::ema(&forces, n);
     // At unit weight an overflowing force does not poison later values.
@@ -102,11 +103,13 @@ fn efi_step_wide(state: &mut [f64; 2], close: f64, prev: f64, volume: f64, k: f6
 
 /// `[efi_ema, exponent, prev_close]` after a full [`efi`], or `None` before the EMA seeds.
 pub fn efi_final_state(close: &[f64], volume: &[f64], n: usize) -> Option<Vec<f64>> {
+    if close.len() != volume.len() { return None; }
     let [ema, exponent] = efi_run(close, volume, &efi_forces(close, volume), n, |_, _| {})?;
     Some(vec![ema, exponent, close[close.len() - 1]])
 }
 
 /// Resume [`efi`] from `[efi_ema_{from-1}, exponent, close_{from-1}]` over `[from, n)`.
+/// Returns `None` without changing `out` if the input extents or periods are invalid.
 pub fn efi_resume(
     close: &[f64],
     volume: &[f64],
@@ -114,13 +117,13 @@ pub fn efi_resume(
     from: usize,
     state: &[f64; 3],
     out: &mut Vec<f64>,
-) -> Vec<f64> {
+) -> Option<Vec<f64>> {
+    if n == 0 || from > close.len() || close.len() != volume.len() { return None; }
     let k = smoothing::ema_k(n);
     let [previous, exponent, prior] = *state;
-    let from = from.min(close.len());
     let tail = &close[from..];
     if tail.is_empty() {
-        return state.to_vec();
+        return Some(state.to_vec());
     }
     if exponent == 0.0 && n > 1 {
         let first = out.len();
@@ -133,11 +136,11 @@ pub fn efi_resume(
         }));
         // A non-finite intermediate poisons a non-unit EMA. Replay only then.
         if ema.is_finite() {
-            return vec![ema, 0.0, prev];
+            return Some(vec![ema, 0.0, prev]);
         }
         out.truncate(first);
     }
-    efi_resume_checked(close, volume, from, state, out, k)
+    Some(efi_resume_checked(close, volume, from, state, out, k))
 }
 
 #[cold]

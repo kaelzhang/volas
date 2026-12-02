@@ -88,6 +88,7 @@ pub fn macd_final_state(close: &[f64], fast: usize, slow: usize) -> Option<Vec<f
 /// Resume the MACD line from `state = [pf, ps]` over rows `[from, n)`, bit-identical to a
 /// full recompute (`fast EMA − slow EMA`, same step). Reads only `close[from..]`.
 /// Appends rows `[from, n)` to `out` and returns the carried state.
+/// Returns `None` without changing `out` if the input extents or periods are invalid.
 pub fn macd_resume(
     close: &[f64],
     fast: usize,
@@ -95,7 +96,8 @@ pub fn macd_resume(
     from: usize,
     state: &[f64; 2],
     out: &mut Vec<f64>,
-) -> Vec<f64> {
+) -> Option<Vec<f64>> {
+    if fast == 0 || slow == 0 || from > close.len() { return None; }
     let (fast, slow) = oscillator_periods(fast, slow);
     let (kf, ks) = (ema_k(fast), ema_k(slow));
     let n = close.len();
@@ -106,7 +108,7 @@ pub fn macd_resume(
         ps = smoothing::ema(ps, x, ks);
         out.push(pf - ps);
     }
-    vec![pf, ps]
+    Some(vec![pf, ps])
 }
 
 /// Final MACD signal/histogram state `[pf, ps, sig]`: the line's fast/slow EMAs plus the
@@ -133,6 +135,7 @@ pub fn macd_signal_final_state(
 /// same fast/slow/signal recursion, bit-identical to the full recompute. Reads only
 /// `close[from..]`.
 /// Appends rows `[from, n)` to `out` and returns the carried state.
+/// Returns `None` without changing `out` if the input extents or periods are invalid.
 #[allow(clippy::too_many_arguments)] // one parameter per input, state and output sink
 pub fn macd_signal_resume(
     close: &[f64],
@@ -143,7 +146,8 @@ pub fn macd_signal_resume(
     from: usize,
     state: &[f64; 3],
     out: &mut Vec<f64>,
-) -> Vec<f64> {
+) -> Option<Vec<f64>> {
+    if fast == 0 || slow == 0 || signal == 0 || from > close.len() { return None; }
     let (fast, slow) = oscillator_periods(fast, slow);
     let (kf, ks, ksig) = (ema_k(fast), ema_k(slow), ema_k(signal));
     let n = close.len();
@@ -156,7 +160,7 @@ pub fn macd_signal_resume(
         sig = smoothing::ema(sig, line, ksig);
         out.push(if histogram { line - sig } else { sig });
     }
-    vec![pf, ps, sig]
+    Some(vec![pf, ps, sig])
 }
 
 

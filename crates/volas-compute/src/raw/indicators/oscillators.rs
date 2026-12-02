@@ -79,7 +79,7 @@ fn hhv10_no_nan(data: &[f64]) -> Vec<f64> {
 /// NaN during the warm-up (no full window yet) and while the window holds a missing
 /// value. Lookback `period-1`.
 pub fn rsv(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
-    let n = close.len();
+    let Some(n) = super::same_len(&[high, low, close]).then_some(close.len()) else { return Vec::new() };
     let start = period.saturating_sub(1);
     if start >= n {
         return vec![f64::NAN; n];

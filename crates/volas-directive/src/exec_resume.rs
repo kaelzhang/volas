@@ -38,7 +38,7 @@ mod sweep_tests;
 pub use history::{capture, checkpoint, checkpoints, replay, replay_live};
 pub use initial_state::initial_state;
 pub use resume::execute_resume;
-pub use scalar::execute_resume_step;
+pub use scalar::{execute_resume_step, ResumeScratch};
 pub use states::{capture as capture_states, execute_with_states, execute_with_states_and_anchors, execute_for_cache, WithStates};
 
 /// The command a continuation of `node` runs: a plain `Node::Command` (borrowed), or a

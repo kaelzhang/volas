@@ -60,6 +60,7 @@ pub enum Style {
 /// Whether each candle matches `style` (`Bullish` => close > open); missing when
 /// either price is.
 pub fn style(style: Style, open: &[f64], close: &[f64]) -> Vec<Option<bool>> {
+    if open.len() != close.len() { return Vec::new(); }
     let want = match style {
         Style::Bullish => std::cmp::Ordering::Greater,
         Style::Bearish => std::cmp::Ordering::Less,

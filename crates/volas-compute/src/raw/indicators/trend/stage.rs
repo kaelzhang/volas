@@ -104,9 +104,29 @@ impl MaStage {
                 wma_row(self.period, row, &term, state, next)
             }
             MaKind::Recursive(kind) if state.len() == next.len() && next.len() == kind.state_len(self.period) => {
-                kind.step(self.period, term(row), state, next)
+                kind.step_then(self.period, term(row), state, next, Some)
             }
             _ => None,
+        }
+    }
+
+    /// Run a dependent calculation before publishing this stage's next state. Its caller
+    /// has admitted `state` and `next` as this stage's words.
+    pub(in crate::raw::indicators) fn step_then<T>(
+        &self, row: usize, term: impl Fn(usize) -> f64, state: &[f64], next: &mut [f64],
+        then: impl FnOnce(f64) -> Option<T>,
+    ) -> Option<T> {
+        debug_assert!(self.period > 0 && state.len() == self.state_len() && next.len() == state.len());
+        match self.kind {
+            MaKind::Recursive(kind) => kind.step_then(self.period, term(row), state, next, then),
+            MaKind::Finite(_) => {
+                // TRIMA holds three SMA states. SMA and WMA are smaller.
+                let mut words = [0.0; 3 * kernels::SMA_STATE];
+                let staged = &mut words[..next.len()];
+                let result = then(self.step(row, term, state, staged)?)?;
+                next.copy_from_slice(staged);
+                Some(result)
+            }
         }
     }
 
@@ -123,7 +143,7 @@ impl MaStage {
             return None;
         }
         let seen = kind.seen(self.period, own[0])?;
-        kind.advance(self.period, seen, own, tail, next)
+        kind.advance(self.period, seen, own, StepRows::Contiguous(tail), next)
     }
 
     /// Its state before its first row, at absolute position `origin`.
@@ -176,6 +196,29 @@ impl MaStage {
     }
 }
 
+/// A shared contiguous tail, or a stage's retained rows followed by its new input.
+enum StepRows<'a> {
+    Contiguous(&'a [f64]),
+    Append(&'a [f64], f64),
+}
+
+impl StepRows<'_> {
+    fn newest(&self) -> f64 {
+        match self {
+            Self::Contiguous(data) => data[data.len() - 1],
+            Self::Append(_, newest) => *newest,
+        }
+    }
+
+    fn seed(&self) -> std::borrow::Cow<'_, [f64]> {
+        match self {
+            Self::Contiguous(data) => std::borrow::Cow::Borrowed(&data[1..]),
+            Self::Append(prior, newest) => {
+                std::borrow::Cow::Owned(prior[1..].iter().copied().chain(std::iter::once(*newest)).collect())
+            }
+        }
+    }
+}
 
 impl RecursiveKind {
     fn is_ema_identity(self, period: usize) -> bool {
@@ -209,15 +252,25 @@ impl RecursiveKind {
     // [complete count (saturated), kernel..., complete tail + newest scratch].
     // The seed uses exactly the same rows and kernels as generic_ma. NaN stage
     // inputs are skipped, matching ma_typed's complete-row evaluation.
-    fn step(self, p: usize, x: f64, state: &[f64], next: &mut [f64]) -> Option<f64> {
+    fn step_then<T>(self, p: usize, x: f64, state: &[f64], next: &mut [f64],
+                    then: impl FnOnce(f64) -> Option<T>) -> Option<T> {
         let seen = self.seen(p, state[0])?;
-        next.copy_from_slice(state);
-        if crate::missing::is_missing(x) { return Some(f64::NAN); }
-        let (seed, k) = (self.seed_len(p), self.kernel_len());
-        let (head, tail) = next.split_at_mut(1 + k);
-        tail.copy_within(1.., 0);
-        tail[seed] = x;
-        self.advance(p, seen, &state[..1 + k], tail, head)
+        if crate::missing::is_missing(x) {
+            let result = then(f64::NAN)?;
+            next.copy_from_slice(state);
+            return Some(result);
+        }
+        let head_len = 1 + self.kernel_len();
+        let (own, prior) = state.split_at(head_len);
+        let mut words = [0.0; 1 + crate::raw::indicators::MAMA_STATE_LEN];
+        let staged = &mut words[..head_len];
+        let value = self.advance(p, seen, own, StepRows::Append(&prior[1..], x), staged)?;
+        let result = then(value)?;
+        let (head, tail) = next.split_at_mut(head_len);
+        head.copy_from_slice(staged);
+        tail[..prior.len() - 1].copy_from_slice(&prior[1..]);
+        tail[prior.len() - 1] = x;
+        Some(result)
     }
 
     /// One complete row from the stage's own words `own` (`[complete count, kernel…]`)
@@ -228,40 +281,62 @@ impl RecursiveKind {
         crate::guard::decode_state_count(count).filter(|&seen| seen <= self.seed_len(period))
     }
 
-    fn advance(self, p: usize, seen: usize, own: &[f64], tail: &[f64], next: &mut [f64]) -> Option<f64> {
-        next.copy_from_slice(own);
+    fn advance(self, p: usize, seen: usize, own: &[f64], rows: StepRows<'_>, next: &mut [f64]) -> Option<f64> {
         let seed = self.seed_len(p);
-        let k = self.kernel_len();
-        next[0] = (seen + 1).min(seed) as f64;
-        if seen + 1 < seed { return Some(f64::NAN); }
         let kernel = &mut next[1..];
-        if self.is_ema_identity(p) {
-            let value = tail[seed];
-            kernel[0] = value;
-            return Some(value);
-        }
-        if seen < seed {
-            let data = &tail[1..];
-            let captured = match self {
-                Self::Ema => super::ema_final_state(data, p),
-                Self::Dema => super::dema_final_state(data, p),
-                Self::Tema => super::tema_final_state(data, p),
-                Self::Kama => super::kama_final_state(data, p, 0),
-                Self::Mama => crate::raw::indicators::mama_state(data, 0.5, 0.05),
-                Self::T3 => super::t3_final_state(data, p),
-            }?;
-            kernel.copy_from_slice(&captured);
-            return self.compute(data, p, 0).last().copied();
-        }
-        let prev = &own[1..1 + k];
-        match self {
-            Self::Ema => super::ema_resume_one(tail, p, seed, prev, kernel),
-            Self::Dema => super::dema_resume_one(tail, p, seed, prev, kernel),
-            Self::Tema => super::tema_resume_one(tail, p, seed, prev, kernel),
-            Self::Kama => super::kama_resume_one(tail, p, seed, prev, kernel),
-            Self::Mama => crate::raw::indicators::mama_resume_one(tail, 0.5, 0.05, false, seed, prev, kernel),
-            Self::T3 => super::t3_resume_one(tail, p, 0.7, seed, prev, kernel),
-        }
+        let newest = rows.newest();
+        let value = if seen + 1 < seed {
+            kernel.copy_from_slice(&own[1..]);
+            f64::NAN
+        } else if self.is_ema_identity(p) {
+            kernel[0] = newest;
+            newest
+        } else if seen < seed {
+            self.seed(p, &rows.seed(), kernel)?
+        } else {
+            let prev = &own[1..];
+            match self {
+                Self::Ema => super::ema_resume_one(&[newest], p, 0, prev, kernel),
+                Self::Dema => super::dema_resume_one(&[newest], p, 0, prev, kernel),
+                Self::Tema => super::tema_resume_one(&[newest], p, 0, prev, kernel),
+                Self::T3 => super::t3_resume_one(&[newest], p, 0.7, 0, prev, kernel),
+                Self::Kama => match rows {
+                    StepRows::Contiguous(tail) => super::kama_resume_one(tail, p, seed, prev, kernel),
+                    StepRows::Append(prior, newest) => super::kama::kama_append(prior, newest, prev, kernel),
+                },
+                Self::Mama => {
+                    use crate::raw::indicators::hilbert::{mama_resume_one, MAMA_LOOKBACK};
+                    let mut prices = [0.0; MAMA_LOOKBACK + 2];
+                    let tail = match rows {
+                        StepRows::Contiguous(tail) => tail,
+                        StepRows::Append(prior, newest) => {
+                            prices[..seed].copy_from_slice(prior);
+                            prices[seed] = newest;
+                            &prices
+                        }
+                    };
+                    mama_resume_one(tail, 0.5, 0.05, false, seed, prev, kernel)
+                }
+            }?
+        };
+        next[0] = (seen + 1).min(seed) as f64;
+        Some(value)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn seed(self, period: usize, data: &[f64], kernel: &mut [f64]) -> Option<f64> {
+        let captured = match self {
+            Self::Ema => super::ema_final_state(data, period),
+            Self::Dema => super::dema_final_state(data, period),
+            Self::Tema => super::tema_final_state(data, period),
+            Self::Kama => super::kama_final_state(data, period, 0),
+            Self::Mama => crate::raw::indicators::mama_state(data, 0.5, 0.05),
+            Self::T3 => super::t3_final_state(data, period),
+        }?;
+        let value = self.compute(data, period, 0).last().copied()?;
+        kernel.copy_from_slice(&captured);
+        Some(value)
     }
 }
 

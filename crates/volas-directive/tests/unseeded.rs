@@ -15,7 +15,7 @@ fn missing_history_carries_a_bounded_seed_through_completion() {
             // The caller has discarded all but its latest raw rows.
             let window = df.slice_data(row - 2, row + 1);
             let mut next = state.clone();
-            let scalar = execute_resume_step(&window, &node, &state, (2, 0), &mut next);
+            let scalar = execute_resume_step(&window, &node, &state, (2, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default());
             let (out, after) = execute_resume(&window, &node, &state, 2, 3, 0).unwrap_or_else(|| panic!("{d}: row {row}: {state:?}"));
             let got = out.to_f64_vec()[0];
             assert!(got.to_bits() == want.to_bits() || got.is_nan() && want.is_nan(), "{d}, {row}: {got} != {want}");

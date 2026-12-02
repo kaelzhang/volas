@@ -1,8 +1,9 @@
 //! A carried state is words a caller hands back, framed by the continuation layer: its
 //! leading word names the length of the kernel's part, and the rest follows from the
 //! line. Words that do not keep that frame — the length word changed, the state cut or
-//! grown — are declined (the caller recomputes), never read past their end. Every
-//! resumable output line, by both resumes and by a replay.
+//! grown — are declined (the caller recomputes), never read past their end, and a
+//! declined scalar step leaves its `next` untouched. Every resumable output line, by
+//! both resumes and by a replay.
 
 #[allow(dead_code)]
 mod matrix;
@@ -32,6 +33,16 @@ fn broken(state: &[f64]) -> Vec<Vec<f64>> {
     out
 }
 
+const SENTINEL: f64 = f64::from_bits(0x7ff8_0000_0000_0042);
+
+/// One scalar step from `words` into a `next` of sentinels: whether a declined step left
+/// every word of `next` as handed in (a step that continues may write it).
+fn step_keeps_next(frame: &volas_core::DataFrame, node: &volas_directive::types::Ast, words: &[f64]) -> bool {
+    let mut next = vec![SENTINEL; words.len()];
+    let stepped = execute_resume_step(frame, node, words, (CUT, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default());
+    stepped.is_some() || next.iter().all(|x| x.to_bits() == SENTINEL.to_bits())
+}
+
 #[test]
 fn a_state_out_of_its_frame_is_declined_never_read_past_its_end() {
     let frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
@@ -51,13 +62,15 @@ fn a_state_out_of_its_frame_is_declined_never_read_past_its_end() {
                 tried += 1;
                 let run = || {
                     let _ = execute_resume(&frame, &node, &words, CUT, ROWS, 0);
-                    let mut next = words.clone();
-                    let _ = execute_resume_step(&frame, &node, &words, (CUT, 0), &mut next);
+                    let kept = step_keeps_next(&frame, &node, &words);
                     let cp = volas_core::Checkpoint { at: CUT - 1, state: Some(words.clone().into()), raw: Vec::new() };
                     let _ = replay(&frame, &node, &cp, ROWS, frame.origin());
+                    kept
                 };
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
-                    failures.push(format!("{text}: a state of {} words ({:?}…) at {}", words.len(), &words[..words.len().min(8)], RAISED.lock().unwrap()));
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+                    Err(_) => failures.push(format!("{text}: a state of {} words ({:?}…) at {}", words.len(), &words[..words.len().min(8)], RAISED.lock().unwrap())),
+                    Ok(false) => failures.push(format!("{text}: a declined step wrote `next` from a state of {} words", words.len())),
+                    Ok(true) => {}
                 }
             }
         }
@@ -79,7 +92,7 @@ fn a_pair_of_states_is_not_read_out_of_one() {
         assert_ne!(initial_state(&frame, &node, CUT).unwrap().len(), one.len(), "{text}");
         assert!(execute_resume(&frame, &node, &one, CUT, ROWS, 0).is_none(), "{text}: resumed from one state");
         let mut next = one.clone();
-        assert!(execute_resume_step(&frame, &node, &one, (CUT, 0), &mut next).is_none(), "{text}: stepped from one state");
+        assert!(execute_resume_step(&frame, &node, &one, (CUT, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()).is_none(), "{text}: stepped from one state");
     }
 }
 
@@ -125,13 +138,15 @@ fn a_kernel_part_of_another_shape_is_never_read_out_of_bounds() {
                         tried += 1;
                         let run = || {
                             let _ = execute_resume(&data.frame, &node, &words, CUT, ROWS, 0);
-                            let mut next = words.clone();
-                            let _ = execute_resume_step(&data.frame, &node, &words, (CUT, 0), &mut next);
+                            let kept = step_keeps_next(&data.frame, &node, &words);
                             let cp = volas_core::Checkpoint { at: CUT - 1, state: Some(words.clone().into()), raw: Vec::new() };
                             let _ = replay(&data.frame, &node, &cp, ROWS, data.frame.origin());
+                            kept
                         };
-                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
-                            failures.push(format!("{text} on {}: a kernel part of {len} × {fill} (its own is {own} words) at {}", data.name, RAISED.lock().unwrap()));
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+                            Err(_) => failures.push(format!("{text} on {}: a kernel part of {len} × {fill} (its own is {own} words) at {}", data.name, RAISED.lock().unwrap())),
+                            Ok(false) => failures.push(format!("{text} on {}: a kernel part of {len} × {fill}: a declined step wrote `next` at the step", data.name)),
+                            Ok(true) => {}
                         }
                     }
                 }
@@ -143,5 +158,43 @@ fn a_kernel_part_of_another_shape_is_never_read_out_of_bounds() {
     let total = failures.len();
     failures.sort();
     failures.dedup_by_key(|f| (f.split(" on ").next().map(str::to_owned), f.rsplit(" at ").next().map(str::to_owned)));
-    assert!(failures.is_empty(), "{total} panic(s), {} distinct line × site:\n{}", failures.len(), failures.join("\n"));
+    assert!(failures.is_empty(), "{total} failure(s), {} distinct line × site:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// A step stages its new state and publishes it only when every node of a chain and its
+/// expression succeed: a state the first node, a later node or the expression declines
+/// leaves `next` as the caller handed it in. Every word of each chain's own state, each
+/// set to every hostile value; and a single node's kernel part of another shape.
+#[test]
+fn a_rejected_step_preserves_the_output_words() {
+    let frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
+    let mut failures = Vec::new();
+    let ema = initial_state(&frame, &parse("ema:3").unwrap(), CUT).unwrap();
+    if !step_keeps_next(&frame, &parse("ema:3").unwrap(), &reshaped(&ema, 2, 0.0).unwrap()) {
+        failures.push("ema:3: a kernel part of two words".to_owned());
+    }
+    let (mut declined, mut stepped) = (0, 0);
+    for text in ["ema:5@(ema:3)", "ma:5@(ema:3)", "ema:3-ema:5", "ema:4@(rsi:3)+sar", "rsi:5@(ema:4@(close+open))",
+                 "ema:5@(kama:4)", "atr:4@(ema:2@high),low,close", "ema:3@(ema:2@(ema:2))"] {
+        let node = parse(text).unwrap();
+        let state = initial_state(&frame, &node, CUT).unwrap();
+        let mut next = vec![SENTINEL; state.len()];
+        if execute_resume_step(&frame, &node, &state, (CUT, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()).is_none() {
+            failures.push(format!("{text}: its own state does not step"));
+        }
+        for at in 0..state.len() {
+            for value in [f64::NAN, f64::INFINITY, -1.0, 0.5, 1e300, state[at] + 1.0] {
+                let mut words = state.clone();
+                words[at] = value;
+                let mut next = vec![SENTINEL; words.len()];
+                match execute_resume_step(&frame, &node, &words, (CUT, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()) {
+                    Some(_) => stepped += 1,
+                    None if next.iter().all(|x| x.to_bits() == SENTINEL.to_bits()) => declined += 1,
+                    None => failures.push(format!("{text}: word {at} = {value}")),
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} declined step(s) changed output words: {failures:?}", failures.len());
+    assert!(declined > 100 && stepped > 100, "{declined} declined, {stepped} stepped");
 }

@@ -15,6 +15,7 @@ pub fn stoch_fastk(high: &[f64], low: &[f64], close: &[f64], period: usize) -> V
 
 /// Raw stochastic %K with the caller's guarantee of bounded prices.
 pub fn stoch_fastk_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     if bounded { stoch_fastk_rows::<true, true>(high, low, close, period) }
     else { stoch_fastk_rows::<false, false>(high, low, close, period) }
 }
@@ -484,6 +485,7 @@ pub fn stochrsi_d_default_sma_with(close: &[f64], bounded: bool) -> Option<Vec<f
 /// what the rolling kernels reduce, NaN while it holds a missing high / low — so it
 /// equals `stoch_fastk(..)[i]`.
 pub fn stoch_fastk_at(high: &[f64], low: &[f64], close: &[f64], period: usize, i: usize) -> f64 {
+    if i >= close.len() || !crate::raw::indicators::same_len(&[high, low, close]) { return f64::NAN; }
     stoch_fastk_at_with::<false>(high, low, close, period, i)
 }
 
@@ -514,7 +516,7 @@ fn stoch_stages(stages: &[(usize, usize)]) -> Option<(MaStage, Option<MaStage>)>
 /// The length of a smoothed stochastic line's state: each stage's, plus for a second
 /// stage the last values of the first it reads.
 fn stoch_state_len((first, second): (MaStage, Option<MaStage>)) -> usize {
-    first.state_len() + second.map_or(0, |s| s.chained_len())
+    first.state_len().saturating_add(second.map_or(0, |s| s.chained_len()))
 }
 
 /// A smoothed stochastic line's state after the rows (`stages` as in [`stoch_step`]),
@@ -527,6 +529,7 @@ pub fn stoch_state(
     stages: &[(usize, usize)],
     origin: usize,
 ) -> Option<Vec<f64>> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
     let (first, second) = stoch_stages(stages)?;
     let n = close.len();
     if !first.can_capture(n) || second.is_some_and(|ma| !ma.can_capture(n)) { return None; }
@@ -565,6 +568,7 @@ pub fn stoch_step_complete(high: &[f64], low: &[f64], close: &[f64], fastk_perio
 
 #[allow(clippy::too_many_arguments)]
 fn stoch_step_with<const COMPLETE: bool>(high: &[f64], low: &[f64], close: &[f64], fastk_period: usize, stages: &[(usize, usize)], row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
     let ma = stoch_stages(stages)?;
     if row >= close.len() {
         return None;
@@ -576,10 +580,12 @@ fn stoch_step_with<const COMPLETE: bool>(high: &[f64], low: &[f64], close: &[f64
     let fastk = |j: usize| stoch_fastk_at_with::<COMPLETE>(high, low, close, fastk_period, j);
     let l1 = ma.0.state_len();
     let (n1, n_rest) = next.split_at_mut(l1);
-    let first = ma.0.step(row, fastk, &state[..l1], n1)?;
-    let Some(second) = ma.1 else { return Some(first) };
-    let value = second.step_chained(row, first, &state[l1..], n_rest)?;
-    Some(value)
+    match ma.1 {
+        Some(second) => ma.0.step_then(row, fastk, &state[..l1], n1, |value| {
+            second.step_chained(row, value, &state[l1..], n_rest)
+        }),
+        None => ma.0.step(row, fastk, &state[..l1], n1),
+    }
 }
 
 #[cfg(test)]

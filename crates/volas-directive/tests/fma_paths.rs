@@ -41,7 +41,7 @@ fn outputs(df: &DataFrame, node: &Ast) -> Vec<Vec<f64>> {
             out.push(next);
         }
         let mut next = vec![0.0; state.len()];
-        if let Some(v) = execute_resume_step(&df.slice_data(0, from + 1), node, &state, (from, 0), &mut next) {
+        if let Some(v) = execute_resume_step(&df.slice_data(0, from + 1), node, &state, (from, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()) {
             out.push(vec![v]);
             out.push(next);
         }

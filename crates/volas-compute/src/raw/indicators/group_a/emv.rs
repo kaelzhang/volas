@@ -19,6 +19,7 @@ pub fn emv_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], volume: &[
 /// Batch pass using the caller’s numeric input fact.
 #[allow(clippy::too_many_arguments)]
 pub fn emv_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[f64], volume: &[f64], n: usize, origin: usize, fact: Option<volas_core::missing::InputFact>, states: &mut S) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, volume]) { return Vec::new(); }
     let (terms, finite) = if fact == Some(InputFact::WithinBand) {
         emv_bounded_terms(high, low, volume)
     } else {
@@ -132,6 +133,7 @@ fn emv_wide(bar: [f64; 5], distance: f64, scaled_volume: f64, box_size: f64, val
 
 /// [`emv`]'s state after the rows: its SMA's.
 pub fn emv_state(high: &[f64], low: &[f64], volume: &[f64], n: usize, origin: usize) -> Option<Vec<f64>> {
+    if !crate::raw::indicators::same_len(&[high, low, volume]) { return None; }
     state_after(Slide::<1>::initial(origin), high.len(), |row, prev, next| {
         emv_step(high, low, volume, n, row, prev, next)
     })
@@ -148,6 +150,7 @@ pub fn emv_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, volume]) { return None; }
     if row >= high.len() {
         return None;
     }

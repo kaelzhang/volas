@@ -15,6 +15,23 @@ use volas_core::DataFrame;
 
 use super::{bound, resume_of};
 
+/// The caller-owned workspace of [`execute_resume_step`]: the step stages the new state
+/// here and publishes it to `next` only once every node and the expression succeed. Keep
+/// one per thread of steps (`ResumeScratch::default()`) and reuse it; it grows to the
+/// largest state it has staged.
+#[derive(Default)]
+pub struct ResumeScratch(Vec<f64>);
+
+impl ResumeScratch {
+    /// The first `words` words, growing the workspace only when it is too short.
+    fn staged(&mut self, words: usize) -> &mut [f64] {
+        if self.0.len() < words {
+            self.0.resize(words, 0.0);
+        }
+        &mut self.0[..words]
+    }
+}
+
 /// One row of `node` at `row`, continued from `prev_state` (the state as of the last
 /// complete row before `row`): returns the row's value and writes the state as of `row`
 /// into `next` (which must be `prev_state`'s length). It reads a trailing window of the
@@ -25,29 +42,33 @@ use super::{bound, resume_of};
 /// (`row` out of range, a state of the wrong shape, or a frame that dropped complete rows
 /// of the history the step reads — `since` as in [`super::execute_resume`]) — the caller
 /// then takes the `Vec` resume. `prev_state` is admitted as [`super::execute_resume`]'s.
+/// `next` is written only on `Some`: on every `None` it is left as it was. The new state
+/// is staged in `scratch`, which allocates only when it must grow past every state it
+/// staged before, so a reused workspace makes the step allocation-free.
 pub fn execute_resume_step(
     df: &DataFrame,
     node: &Ast,
     prev_state: &[f64],
     (row, since): (usize, usize),
     next: &mut [f64],
+    scratch: &mut ResumeScratch,
 ) -> Option<f64> {
-    if !super::holds_operands(df, node, row, since) {
+    if next.len() != prev_state.len() || row >= df.height()
+        || !super::holds_operands(df, node, row, since) {
         return None;
     }
-    if super::chain::chained(node) {
-        return super::chain::step(df, node, prev_state, row, next);
-    }
-    if !matches!(node.continuation(), crate::types::Continuation::Own(_)) {
-        return None;
-    }
-    let crate::types::Continuation::Own(cmd) = node.continuation() else { return None; };
-    if resume_of(cmd) != Resume::Step || next.len() != prev_state.len() || row >= df.height() {
-        return None;
-    }
-    super::state::planned_step(df, &bound(cmd), prev_state, row, next, |slot, default, wanted| {
-        super::row::operand(df, cmd, slot, default, wanted, &|_, _| None)
-    })
+    let staged = scratch.staged(prev_state.len());
+    let value = match node.continuation() {
+        crate::types::Continuation::Chain(_) => super::chain::step(df, node, prev_state, row, staged),
+        crate::types::Continuation::Own(cmd) if resume_of(cmd) == Resume::Step => {
+            super::state::planned_step(df, &bound(cmd), prev_state, row, staged, |slot, default, wanted| {
+                super::row::operand(df, cmd, slot, default, wanted, &|_, _| None)
+            })
+        }
+        _ => None,
+    }?;
+    next.copy_from_slice(staged);
+    Some(value)
 }
 
 /// The step of the bound command `name` / `sub` at `row` over the prepared operands (see

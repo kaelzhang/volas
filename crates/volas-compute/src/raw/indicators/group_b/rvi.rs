@@ -79,6 +79,7 @@ pub fn relative_vigor_pass_with<S: crate::pass::StateSink>(open: &[f64],
 #[doc(hidden)]
 pub fn relative_vigor_batch(prices: [&[f64]; 4], n: usize, origin: usize, band: Option<bool>,
     signal: bool, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&prices) { return Vec::new(); }
     if !signal {
         return rvi_line(prices, n, origin, band, states).0;
     }

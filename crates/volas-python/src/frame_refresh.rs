@@ -19,14 +19,26 @@
 //! a recompute raises rather than restart the recursion on the rows the frame holds.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use volas_core::DataFrame;
+use volas_directive::exec::{execute_resume_step, ResumeScratch};
 use volas_directive::types::Ast;
 
 #[allow(unused_imports)]
 use crate::*;
+
+std::thread_local! {
+    // One staging workspace per thread: a steady live refresh reuses it and allocates nothing.
+    static RESUME_SCRATCH: RefCell<ResumeScratch> = RefCell::default();
+}
+
+fn step_row(df: &DataFrame, node: &Ast, prev: &[f64], position: (usize, usize), next: &mut [f64]) -> Option<f64> {
+    // Refresh evaluates Rust operands only, with no callbacks into Python or another refresh.
+    RESUME_SCRATCH.with_borrow_mut(|scratch| execute_resume_step(df, node, prev, position, next, scratch))
+}
 
 /// A stale cached column's cursor as the refresh decides on it: its reach, valid rows,
 /// where its history starts and whether its processed history is past the warm-up.
@@ -174,7 +186,7 @@ impl PyDataFrame {
             let mut row = vr;
             while row < height {
                 let value = self.inner.resume_computed_value(name, |live, prev, _, next| {
-                    volas_directive::exec::execute_resume_step(live, node, prev, (row, since), next)
+                    step_row(live, node, prev, (row, since), next)
                 }).map_err(pyerr)?;
                 let Some(_) = value else { break };
                 if pending == Some(self.inner.origin() + row) {
@@ -293,7 +305,7 @@ impl PyDataFrame {
         if warm && vr + off >= reach.resume && self.inner.computed_resume_state(name).is_some() {
             while row < height {
                 let value = self.inner.resume_computed_value(name, |_, prev, _, next| {
-                    volas_directive::exec::execute_resume_step(
+                    step_row(
                         led,
                         node,
                         prev,

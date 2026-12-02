@@ -80,11 +80,11 @@ fn a_chain_continues_bit_for_bit() {
                 if from < span {
                     // A partial chain can resume a range and grows its retained window.
                     let mut next = chain.clone();
-                    assert!(execute_resume_step(df, &node, &chain, (from, 0), &mut next).is_none());
+                    assert!(execute_resume_step(df, &node, &chain, (from, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()).is_none());
                 } else {
                     for (row, &want) in whole.iter().enumerate().skip(from) {
                         let mut next = chain.clone();
-                        match execute_resume_step(df, &node, &chain, (row, 0), &mut next) {
+                        match execute_resume_step(df, &node, &chain, (row, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()) {
                             Some(v) if same(v, want) => chain = next,
                             other => {
                                 fails.push(format!("{text} [{}] step at {row}: {other:?} != {want}", data.name));
@@ -172,7 +172,7 @@ fn rows_only_chain_nodes_decline_scalar_execution() {
         let node = parse(text).unwrap();
         let state = initial_state(&df, &node, 200).unwrap();
         let mut next = state.clone();
-        assert!(execute_resume_step(&df, &node, &state, (200, 0), &mut next).is_none());
+        assert!(execute_resume_step(&df, &node, &state, (200, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()).is_none());
         let (got, _) = execute_resume(&df, &node, &state, 200, 300, 0).unwrap();
         let full = values(&execute(&df, &node).unwrap());
         assert!(values(&got).iter().zip(&full[200..]).all(|(a,b)| same(*a,*b)), "{text}");

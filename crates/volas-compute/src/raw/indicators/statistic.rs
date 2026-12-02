@@ -592,7 +592,7 @@ pub fn beta(x: &[f64], y: &[f64], period: usize, origin: usize) -> Vec<f64> {
 volas_core::fma_dispatch! {
 /// Batch computation with terminal-state publication.
 pub fn beta_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
-    let n = x.len();
+    let Some(n) = (x.len() == y.len()).then_some(x.len()) else { return Vec::new() };
     if period == 0 || period >= n {
         return vec![f64::NAN; n];
     }
@@ -918,7 +918,7 @@ pub fn correl_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if period == 0 || row >= x.len() || next.len() != Slide::<5>::STATE {
+    if x.len() != y.len() || period == 0 || row >= x.len() || next.len() != Slide::<5>::STATE {
         return None;
     }
     let finite = |j: usize| !crate::missing::is_missing(x[j]) && !crate::missing::is_missing(y[j]);
@@ -945,7 +945,7 @@ pub fn beta_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if period == 0 || row >= x.len() || next.len() != Slide::<4>::STATE || state.len() != next.len() {
+    if x.len() != y.len() || period == 0 || row >= x.len() || next.len() != Slide::<4>::STATE || state.len() != next.len() {
         return None;
     }
     let slide = Slide::<4>::from_state(state)?;

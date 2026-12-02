@@ -59,6 +59,7 @@ pub fn asi(open: &[f64], high: &[f64], low: &[f64], close: &[f64], t: f64) -> Ve
 
 /// Calculate ASI and publish the requested continuation states from the same fold.
 pub fn asi_pass(open: &[f64], high: &[f64], low: &[f64], close: &[f64], t: f64, states: &mut impl StateSink) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[open, high, low, close]) { return Vec::new(); }
     asi_totals(open, high, low, close, t, states).0
 }
 
@@ -150,6 +151,7 @@ pub fn asi_final_state(
     close: &[f64],
     t: f64,
 ) -> Option<Vec<f64>> {
+    if !crate::raw::indicators::same_len(&[open, high, low, close]) { return None; }
     let n = close.len();
     if n == 0 {
         return None;
@@ -160,6 +162,7 @@ pub fn asi_final_state(
 
 /// Resume [`asi`] from `[asi_{from-1}, exponent, close_{from-1}, open_{from-1}]` over `[from, n)`.
 /// Appends rows `[from, n)` to `out` and returns the carried state.
+/// Returns `None` without changing `out` if the input extents or periods are invalid.
 #[allow(clippy::too_many_arguments)] // one parameter per input, state and output sink
 pub fn asi_resume(
     open: &[f64],
@@ -170,7 +173,8 @@ pub fn asi_resume(
     from: usize,
     state: &[f64; 4],
     out: &mut Vec<f64>,
-) -> Vec<f64> {
+) -> Option<Vec<f64>> {
+    if from > close.len() || !crate::raw::indicators::same_len(&[open, high, low, close]) { return None; }
     let mut total = [state[0], state[1]];
     let (mut pc, mut po) = (state[2], state[3]);
     out.reserve(close.len().saturating_sub(from));
@@ -179,7 +183,7 @@ pub fn asi_resume(
         pc = close[i];
         po = open[i];
     }
-    vec![total[0], total[1], pc, po]
+    Some(vec![total[0], total[1], pc, po])
 }
 
 /// Continue ASI for one row, writing its running total and previous prices into `next`.
@@ -194,7 +198,8 @@ pub fn asi_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if state.len() != 4 || next.len() != state.len() || row >= close.len() {
+    if state.len() != 4 || next.len() != state.len() || row >= close.len()
+        || !crate::raw::indicators::same_len(&[open, high, low, close]) {
         return None;
     }
     let (o, c) = (open[row], close[row]);

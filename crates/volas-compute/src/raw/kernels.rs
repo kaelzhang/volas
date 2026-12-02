@@ -11,6 +11,7 @@
 //! the available ILP, so a measured `f64x2` SIMD variant came out 1.00x — explicit
 //! SIMD buys nothing here.
 
+use std::num::NonZeroUsize;
 use crate::accum::shift_row;
 use crate::guard::{Order, Slide, Window};
 use crate::missing;
@@ -417,10 +418,15 @@ pub fn ema_cascade_final<const S: usize>(data: &[f64], period: usize) -> Option<
 /// Advance an `S`-deep EMA cascade one bar from the carried stage vector `e` (each stage
 /// consumes the previous stage's *current* output), each an EMA over `period`. The exact
 /// lattice step of [`ema_cascade`] / [`ema_cascade_final`], shared by the TRIX / DEMA /
-/// TEMA resumes.
+/// TEMA resumes. The period is nonzero by its type: a zero period has no EMA weight.
+///
+/// ```compile_fail,E0308
+/// // a plain count, zero included, is not a period
+/// volas_compute::raw::kernels::ema_cascade_step(&mut [1.0], 3.0, 0);
+/// ```
 #[inline]
-pub fn ema_cascade_step<const S: usize>(e: &mut [f64; S], x: f64, period: usize) {
-    let k = smoothing::ema_k(period);
+pub fn ema_cascade_step<const S: usize>(e: &mut [f64; S], x: f64, period: NonZeroUsize) {
+    let k = smoothing::ema_k(period.get());
     cascade_step(e, x, |prev: f64, x: f64| smoothing::ema(prev, x, k));
 }
 
@@ -498,6 +504,7 @@ fn van_herk(
 /// to [`rolling_max`] and [`rolling_min`] — min/max are exact and order-independent.
 pub fn rolling_max_min(high: &[f64], low: &[f64], period: usize) -> (Vec<f64>, Vec<f64>) {
     let n = high.len();
+    if n != low.len() { return (Vec::new(), Vec::new()); }
     let mut hh = vec![f64::NAN; n];
     let mut ll = vec![f64::NAN; n];
     if period == 0 || period > n {

@@ -83,7 +83,7 @@ fn a_resume_over_a_frame_missing_the_rows_it_reads_declines() {
             let part = df.slice_data(CUT - lead, ROWS);
             let rows = execute_resume(&part, &node, &state, lead, part.height(), 0);
             let mut next = state.clone();
-            let one = execute_resume_step(&part, &node, &state, (lead, 0), &mut next);
+            let one = execute_resume_step(&part, &node, &state, (lead, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default());
             if lead < need {
                 assert!(rows.is_none(), "{text}: a resume with {lead} of {need} lead rows must decline");
                 assert!(one.is_none(), "{text}: a step with {lead} of {need} lead rows must decline");

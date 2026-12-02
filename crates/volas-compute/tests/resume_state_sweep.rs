@@ -391,3 +391,58 @@ fn a_lowered_atr_state_from_the_kernel_is_admitted() {
     assert_eq!(out, [42.0, f64::INFINITY]);
     assert_eq!(after, raw::atr_final_state(&high, &low, &close, 2).unwrap());
 }
+
+#[test]
+fn raw_batch_resumes_with_invalid_extents_do_not_panic_or_append() {
+    use volas_compute::raw::indicators as raw;
+
+    let data = [3.0, 4.0];
+    let short = [2.0];
+    let mut faults = Vec::new();
+    macro_rules! declines {
+        ($name:expr, |$out:ident| $call:expr) => {{
+            let mut $out = vec![-0.0, 42.0];
+            let result = catch_unwind(AssertUnwindSafe(|| $call));
+            if !matches!(result, Ok(None)) || $out.iter().map(|x| x.to_bits()).ne([(-0.0_f64).to_bits(), 42.0_f64.to_bits()]) {
+                faults.push($name);
+            }
+        }};
+    }
+    declines!("ema/from", |out| raw::ema_resume(&data, 2, 3, &[3.0], &mut out));
+    declines!("ema/period", |out| raw::ema_resume(&data, 0, 1, &[3.0], &mut out));
+    declines!("smma", |out| raw::smma_resume(&data, 2, 3, &[3.0], &mut out));
+    declines!("dema", |out| raw::dema_resume(&data, 0, 1, &[3.0; 2], &mut out));
+    declines!("tema", |out| raw::tema_resume(&data, 0, 1, &[3.0; 3], &mut out));
+    declines!("t3", |out| raw::t3_resume(&data, 0, 0.7, 1, &[3.0; 6], &mut out));
+    declines!("macd", |out| raw::macd_resume(&data, 2, 0, 1, &[3.0; 2], &mut out));
+    declines!("macd_signal", |out| raw::macd_signal_resume(&data, 2, 3, 0, true, 1, &[3.0; 3], &mut out));
+    declines!("trix", |out| raw::trix_resume(&data, 0, 1, &[3.0; 3], &mut out));
+    declines!("nvi", |out| raw::nvi_resume(&data, &short, 1, &[3.0; 3], &mut out));
+    declines!("pvi", |out| raw::pvi_resume(&data, &short, 1, &[3.0; 3], &mut out));
+    declines!("efi", |out| raw::efi_resume(&data, &short, 2, 1, &[3.0; 3], &mut out));
+    declines!("asi", |out| raw::asi_resume(&short, &data, &data, &data, 2.0, 1, &[3.0; 4], &mut out));
+    assert!(faults.is_empty(), "invalid extents panicked or changed output: {faults:?}");
+}
+
+#[test]
+fn raw_scalar_resumes_decline_unaligned_inputs_before_writing() {
+    use volas_compute::raw::indicators as raw;
+
+    let data = [3.0, 4.0];
+    let short = [2.0];
+    let mut faults = Vec::new();
+    for (name, step) in [
+        ("pvt", Box::new(|s: &[f64], n: &mut [f64]| raw::pvt_resume_one(&data, &short, 1, s, n)) as CheckedStep),
+        ("nvi", Box::new(|s, n| raw::nvi_resume_one(&data, &short, 1, s, n))),
+        ("pvi", Box::new(|s, n| raw::pvi_resume_one(&data, &short, 1, s, n))),
+        ("asi", Box::new(|s, n| raw::asi_resume_one(&short, &data, &data, &data, 2.0, 1, s, n))),
+    ] {
+        let width = if name == "asi" { 4 } else { 3 };
+        let mut next = vec![42.0; width];
+        let result = catch_unwind(AssertUnwindSafe(|| step(&vec![0.0; width], &mut next)));
+        if !matches!(result, Ok(None)) || next != vec![42.0; width] {
+            faults.push(name);
+        }
+    }
+    assert!(faults.is_empty(), "unaligned inputs panicked or changed output: {faults:?}");
+}

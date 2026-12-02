@@ -206,21 +206,17 @@ fn resume_rows(
         ("nvi", _) => {
             let close = ops.f64(0, "close").ok()?;
             let volume = ops.f64(1, "volume").ok()?;
-            let st = ind::nvi_resume(&close, &volume, from_row, shape(prev_state)?, out);
-            Some(st)
+            ind::nvi_resume(&close, &volume, from_row, shape(prev_state)?, out)
         }
         ("pvi", _) => {
             let close = ops.f64(0, "close").ok()?;
             let volume = ops.f64(1, "volume").ok()?;
-            let st = ind::pvi_resume(&close, &volume, from_row, shape(prev_state)?, out);
-            Some(st)
+            ind::pvi_resume(&close, &volume, from_row, shape(prev_state)?, out)
         }
         ("efi", _) => {
             let close = ops.f64(0, "close").ok()?;
             let volume = ops.f64(1, "volume").ok()?;
-            let st =
-                ind::efi_resume(&close, &volume, arg_usize(args, 0), from_row, shape(prev_state)?, out);
-            Some(st)
+            ind::efi_resume(&close, &volume, arg_usize(args, 0), from_row, shape(prev_state)?, out)
         }
         ("tsi", _) => {
             ind::tsi_resume_with(
@@ -251,14 +247,13 @@ fn resume_rows(
         }
         // Keltner Channels (Group B): middle resumes the EMA; bands resume the EMA + ATR pair.
         ("keltner", None) => {
-            let st = ind::ema_resume(
+            ind::ema_resume(
                 &ops.f64(0, "close").ok()?,
                 arg_usize(args, 0),
                 from_row,
                 shape(prev_state)?,
                 out,
-            );
-            Some(st)
+            )
         }
         ("keltner", Some(sub)) => {
             let high = ops.f64(0, "high").ok()?;
@@ -290,7 +285,7 @@ fn resume_rows(
             let high = ops.f64(1, "high").ok()?;
             let low = ops.f64(2, "low").ok()?;
             let close = ops.f64(3, "close").ok()?;
-            let st = ind::asi_resume(
+            ind::asi_resume(
                 &open,
                 &high,
                 &low,
@@ -299,8 +294,7 @@ fn resume_rows(
                 from_row,
                 shape(prev_state)?,
                 out,
-            );
-            Some(st)
+            )
         }
         ("supertrend", sub) => {
             let high = ops.f64(0, "high").ok()?;
@@ -359,65 +353,59 @@ fn resume_rows(
         // EMA-recursion family — resume each carried sub-EMA from its last value (skipping
         // the SMA seed), bit-identical to the full kernel's steady-state recurrence.
         ("ema", _) => {
-            let st = ind::ema_resume(
+            ind::ema_resume(
                 &close().ok()?,
                 arg_usize(args, 0),
                 from_row,
                 shape(prev_state)?,
                 out,
-            );
-            Some(st)
+            )
         }
         ("smma", _) => {
-            let st = ind::smma_resume(
+            ind::smma_resume(
                 &close().ok()?,
                 arg_usize(args, 0),
                 from_row,
                 shape(prev_state)?,
                 out,
-            );
-            Some(st)
+            )
         }
         ("dema", _) => {
-            let st = ind::dema_resume(
+            ind::dema_resume(
                 &close().ok()?,
                 arg_usize(args, 0),
                 from_row,
                 shape(prev_state)?,
                 out,
-            );
-            Some(st)
+            )
         }
         ("tema", _) => {
-            let st = ind::tema_resume(
+            ind::tema_resume(
                 &close().ok()?,
                 arg_usize(args, 0),
                 from_row,
                 shape(prev_state)?,
                 out,
-            );
-            Some(st)
+            )
         }
         ("t3", _) => {
-            let st = ind::t3_resume(
+            ind::t3_resume(
                 &close().ok()?,
                 arg_usize(args, 0),
                 arg_f64(args, 1),
                 from_row,
                 shape(prev_state)?,
                 out,
-            );
-            Some(st)
+            )
         }
         ("trix", _) => {
-            let st = ind::trix_resume(
+            ind::trix_resume(
                 &close().ok()?,
                 arg_usize(args, 0),
                 from_row,
                 shape(prev_state)?,
                 out,
-            );
-            Some(st)
+            )
         }
         // KAMA's sliding-sum resume can decline (short retained head) → None falls back.
         ("kama", _) => {
@@ -431,18 +419,17 @@ fn resume_rows(
         }
 
         ("macd", None) => {
-            let st = ind::macd_resume(
+            ind::macd_resume(
                 &close().ok()?,
                 arg_usize(args, 0),
                 arg_usize(args, 1),
                 from_row,
                 shape(prev_state)?,
                 out,
-            );
-            Some(st)
+            )
         }
         ("macd", Some(line @ ("signal" | "histogram"))) => {
-            let st = ind::macd_signal_resume(
+            ind::macd_signal_resume(
                 &close().ok()?,
                 arg_usize(args, 0),
                 arg_usize(args, 1),
@@ -451,15 +438,13 @@ fn resume_rows(
                 from_row,
                 shape(prev_state)?,
                 out,
-            );
-            Some(st)
+            )
         }
         ("macdfix", None) => {
-            let st = ind::macd_resume(&close().ok()?, 12, 26, from_row, shape(prev_state)?, out);
-            Some(st)
+            ind::macd_resume(&close().ok()?, 12, 26, from_row, shape(prev_state)?, out)
         }
         ("macdfix", Some(line @ ("signal" | "histogram"))) => {
-            let st = ind::macd_signal_resume(
+            ind::macd_signal_resume(
                 &close().ok()?,
                 12,
                 26,
@@ -468,8 +453,7 @@ fn resume_rows(
                 from_row,
                 shape(prev_state)?,
                 out,
-            );
-            Some(st)
+            )
         }
 
         // Wilder-smoothing family — resume the running average(s) over the new rows.
