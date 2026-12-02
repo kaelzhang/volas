@@ -1,7 +1,7 @@
 # volas benchmarks
 
 The always-current published report lives at **https://volas.ost.ai/** (rebuilt
-weekly from `master`). This page explains what it measures and how to reproduce
+weekly from `main`). This page explains what it measures and how to reproduce
 or extend it.
 
 ## What is measured

@@ -15,7 +15,9 @@ pandas_df = df.to_pandas()
 df = DataFrame.from_pandas(pandas_df)   # pandas.DataFrame -> volas DataFrame
 ```
 
-### DataFrame.from_arrow(data, copy=False) -> DataFrame
+### DataFrame.from_arrow
+
+`DataFrame.from_arrow(data, *, copy=False) -> DataFrame`
 
 **volas 独有的静态方法**——从任何实现 Arrow **C-Stream** 协议（`__arrow_c_stream__`）的对象构造 `DataFrame`：`pyarrow.Table` / `RecordBatch` / `RecordBatchReader`、polars `DataFrame` 等。默认 `copy=False` 借用匹配的数值与密集 ns-datetime 缓冲区，结果带一个全新的 `RangeIndex`；`copy=True` 创建 owned 快照，多 chunk 来源直接写入最终缓冲区。Arrow 数据不可变；在任何导入对象或视图存活期间，生产方及所有别名都不得再写借用内存。需转换的布局与多 chunk 来源仍会复制。生产方的数组在其值被使用之前先校验：格式错误的数组（缓冲区个数或对齐不符、offsets 越界或非单调、字符串视图越出其缓冲区、非空字符串不是合法 UTF-8）抛出 `ValueError`；缓冲区实际有多大无法校验，由生产方保证，见 [Arrow 导入的信任边界](#arrow-导入的信任边界)。Arrow 中 null 字符串槽位的字节未作规定，volas 从不读取它们。一个帧最多容纳 2⁶⁰ − 1 行（这样每行一个 8 字节单元仍能放进一次分配）：没有列的来源只声明行数而不带任何缓冲区，超过这个上限时抛出 `ValueError`。
 
@@ -166,9 +168,11 @@ t.dt.dayofweek             # 周一=0 .. 周日=6
 t.dt.floor('15min')        # 对齐到 15 分钟 bar
 ```
 
-### Series.from_arrow(data, name=None, copy=False) -> Series
+### Series.from_arrow
 
-**volas 独有的静态方法**——从任何实现 Arrow **C-Data** 数组协议（`__arrow_c_array__`）的对象构造 `Series`：`pyarrow.Array`、polars `Series` 等。默认 `copy=False` 借用匹配的数值与密集 ns-datetime 缓冲区，结果带一个全新的 `RangeIndex`；`copy=True` 创建 owned 快照。Arrow 数据不可变；在任何导入对象或视图存活期间，生产方及所有别名都不得再写借用内存。需转换的布局仍会复制。格式错误的数组抛出 `ValueError`，与 [`DataFrame.from_arrow`](#dataframefrom_arrowdata-copyfalse---dataframe) 相同。
+`Series.from_arrow(data, name=None, *, copy=False) -> Series`
+
+**volas 独有的静态方法**——从任何实现 Arrow **C-Data** 数组协议（`__arrow_c_array__`）的对象构造 `Series`：`pyarrow.Array`、polars `Series` 等。默认 `copy=False` 借用匹配的数值与密集 ns-datetime 缓冲区，结果带一个全新的 `RangeIndex`；`copy=True` 创建 owned 快照。Arrow 数据不可变；在任何导入对象或视图存活期间，生产方及所有别名都不得再写借用内存。需转换的布局仍会复制。格式错误的数组抛出 `ValueError`，与 [`DataFrame.from_arrow`](#dataframefrom_arrow) 相同。
 
 - **data** Arrow 来源——任何实现 `__arrow_c_array__` 的对象。
 - **name?** `str | None = None` 结果 `Series` 的名字。
@@ -316,7 +320,7 @@ DataFrame.from_arrow(pa_table)              # Arrow table -> DataFrame
 np.from_dlpack(df['close'])        # 零拷贝 ndarray 视图
 ```
 
-高层入口——[`df.to_arrow`](#dfto_arrow---pyarrowtable) /[`DataFrame.from_arrow`](#dataframefrom_arrowdata-copyfalse---dataframe)、[`series.to_arrow`](#seriesto_arrow---pyarrowarray) /[`Series.from_arrow`](#seriesfrom_arrowdata-namenone-copyfalse---series)——在 Usage 下有说明。它们建立在以下**标准协议方法**之上，Arrow / 数组消费方会自动调用它们（所以你很少需要自己调用）：
+高层入口——[`df.to_arrow`](#dfto_arrow---pyarrowtable) /[`DataFrame.from_arrow`](#dataframefrom_arrow)、[`series.to_arrow`](#seriesto_arrow---pyarrowarray) /[`Series.from_arrow`](#seriesfrom_arrow)——在 Usage 下有说明。它们建立在以下**标准协议方法**之上，Arrow / 数组消费方会自动调用它们（所以你很少需要自己调用）：
 
 - **`Series.__arrow_c_array__`**——Arrow C-Data 数组协议；返回 `(schema, array)`PyCapsule 二元组，让 `pa.array(s)` / `pl.Series(s)` 读取一列。
 - **`Series.__arrow_c_schema__`**——只含 schema 的那一半（列的 Arrow dtype）。

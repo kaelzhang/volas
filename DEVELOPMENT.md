@@ -299,7 +299,7 @@ to `--mode pgo`: its native hash, actual compiler arguments and compilation iden
 are verified against the complete current identity, including training inputs.
 Training always uses a new empty raw directory. A changed training identity requires
 a fresh generate build.
-Schema 2 manifests have one effective configuration identity: ordered Cargo-resolved
+Schema 3 manifests have one effective configuration identity: ordered Cargo-resolved
 flags (including duplicates), the release profile, resolved features, actual compiler
 and Cargo executables, linker/SDK identities and the deployment target. Profile and
 pair checks compare that identity independently of the source hash. The build owner

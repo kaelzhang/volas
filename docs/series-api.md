@@ -70,14 +70,15 @@ t.dt.dayofweek             # Monday=0 .. Sunday=6
 t.dt.floor('15min')        # datetime Series aligned to the 15-minute bar
 ```
 
-(series-from-arrow)=
-## Series.from_arrow(data, name=None, copy=False) -> Series
+## Series.from_arrow
+
+`Series.from_arrow(data, name=None, *, copy=False) -> Series`
 
 A **volas-specific static method** that builds a `Series` from any object exposing the
 Arrow **C-Data** array protocol (`__arrow_c_array__`) — a `pyarrow.Array`, a polars
 `Series`, etc. Imports borrow matching buffers by default (`copy=False`), with a fresh
 `RangeIndex`. A malformed array raises `ValueError`, exactly as in
-[`DataFrame.from_arrow`](dataframe-api.md#dataframefrom_arrowdata-copyfalse---dataframe).
+[`DataFrame.from_arrow`](dataframe-api.md#dataframefrom_arrow).
 
 - **data** the Arrow source — any object implementing `__arrow_c_array__`.
 - **name?** `str | None = None` the name for the resulting `Series`.
@@ -91,7 +92,6 @@ pa_array = pa.array([1.0, 2.0])
 s = Series.from_arrow(pa_array, name='close')   # pyarrow.Array -> Series
 ```
 
-(series-to-numpy)=
 ## series.to_numpy(dtype=None, na_value=...) -> np.ndarray
 
 The column values as a 1-D NumPy array — `pandas.Series.to_numpy` semantics:
@@ -159,7 +159,6 @@ Notes:
   the null bitmap) or `series.to_pandas(dtype_backend='numpy_nullable')`; the NA mask
   alone is `series.isna().to_numpy()`.
 
-(series-to-pandas)=
 ## series.to_pandas(dtype_backend='numpy') -> pandas.Series
 
 Export to a `pandas.Series` — the single-column form of
@@ -174,7 +173,6 @@ series.to_pandas()                                  # 'numpy' backend: a missing
 series.to_pandas(dtype_backend='numpy_nullable')    # masked Int64 / boolean / string, pd.NA kept
 ```
 
-(series-to-arrow)=
 ## series.to_arrow() -> pyarrow.Array
 
 A **volas-specific** export of the column to a `pyarrow.Array`, **zero-copy** where

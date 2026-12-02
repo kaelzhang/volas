@@ -69,7 +69,7 @@ Which gets the 2-period simple moving average on column `"close"`.
 
   The constructor does **not** accept a `pandas.DataFrame` or an Arrow object — bridge
   those with the dedicated [`DataFrame.from_pandas`](#dataframefrom_pandaspdf---dataframe) /
-  [`DataFrame.from_arrow`](#dataframefrom_arrowdata-copyfalse---dataframe) instead. To attach a
+  [`DataFrame.from_arrow`](#dataframefrom_arrow) instead. To attach a
   [`DatetimeIndex`](https://pandas.pydata.org/docs/reference/api/pandas.DatetimeIndex.html),
   parse a column with `to_datetime`, promote it with `set_index`, then tag a zone with
   `tz_localize` / `tz_convert`. See [Timezones](cumulation.md#timezones).
@@ -316,7 +316,9 @@ shares the index's name is kept as a column. Invalid labels raise at import: dat
 df = DataFrame.from_pandas(pandas_df)   # pandas.DataFrame -> volas DataFrame
 ```
 
-### DataFrame.from_arrow(data, copy=False) -> DataFrame
+### DataFrame.from_arrow
+
+`DataFrame.from_arrow(data, *, copy=False) -> DataFrame`
 
 Builds a `DataFrame` from the Arrow **C-Stream** protocol (`__arrow_c_stream__`):
 `pyarrow.Table` / `RecordBatch` / `RecordBatchReader`, polars `DataFrame`, etc. Imports
@@ -868,15 +870,17 @@ three digits, up to nanoseconds. Missing values stay `NA`. Format errors are
 reported when formatting the first present value; an empty or all-NaT Series
 returns its empty or missing result.
 
-See {ref}`Series Arrow import <series-from-arrow>`.
+### Series.from_arrow
+
+See [Series Arrow import](series-api.md#seriesfrom_arrow).
 
 ### series.to_numpy(dtype=None, na_value=...) -> np.ndarray
 
-See {ref}`Series NumPy export <series-to-numpy>`.
+See [Series NumPy export](series-api.md#seriesto_numpydtypenone-na_value---npndarray).
 
 ### series.to_arrow() -> pyarrow.Array
 
-See {ref}`Series Arrow export <series-to-arrow>`.
+See [Series Arrow export](series-api.md#seriesto_arrow---pyarrowarray).
 
 ### Row
 

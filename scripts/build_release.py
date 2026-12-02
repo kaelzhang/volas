@@ -44,7 +44,7 @@ from scripts.build_config import (  # noqa: E402
 )
 from scripts.pgo_diagnostics import audit, coverage  # noqa: E402
 from scripts import build_install, pgo_dependencies, release_artifacts  # noqa: E402
-from scripts.toolchain import RUST, MATURIN  # noqa: E402
+from scripts.toolchain import RUST, MATURIN, llvm_tool  # noqa: E402
 
 
 def flag_environment(flags):
@@ -99,12 +99,8 @@ def identity(root, target):
     host = next(
         line.split(": ", 1)[1] for line in rust.splitlines() if line.startswith("host:")
     )
-    llvm = (
-        Path(output([config["tools"]["rustc"]["path"], "--print", "sysroot"]))
-        / "lib/rustlib"
-        / host
-        / "bin/llvm-profdata"
-    )
+    sysroot = Path(output([config["tools"]["rustc"]["path"], "--print", "sysroot"]))
+    llvm = llvm_tool(sysroot, host, "llvm-profdata")
     if not llvm.is_file():
         raise ValueError("install llvm-tools-preview for the pinned Rust toolchain")
     return {

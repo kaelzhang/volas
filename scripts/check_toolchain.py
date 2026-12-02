@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 import subprocess
 
-from toolchain import RUST, MATURIN, COMPONENTS, PIP
+from toolchain import RUST, MATURIN, COMPONENTS, PIP, llvm_tool
 
 if __package__:
     from . import build_config as processes
@@ -51,9 +51,8 @@ def check(rust_only=False, cargo_llvm_cov=False):
     sysroot = Path(
         processes.child_output(["rustc", "--print", "sysroot"], text=True).strip()
     )
-    llvm = sysroot / "lib/rustlib" / fields["host"] / "bin"
     for name in ("llvm-profdata", "llvm-cov", "llvm-objdump"):
-        path = llvm / name
+        path = llvm_tool(sysroot, fields["host"], name)
         if not path.is_file():
             raise ValueError(
                 f"install llvm-tools-preview for Rust {RUST}: missing {path}"

@@ -22,7 +22,7 @@ df.to_csv('out.csv', index=True)   # subset of pandas to_csv; returns a str if p
 how a missing value crosses into pandas — see
 [`df.to_pandas`](dataframe-api.md#dfto_pandasdtype_backendnumpy---pandasdataframe) for the per-value
 breakdown. A single column exports the same way with
-{ref}`series.to_pandas <series-to-pandas>`.
+[`series.to_pandas`](series-api.md#seriesto_pandasdtype_backendnumpy---pandasseries).
 
 `from_pandas` keeps index labels and their name, including non-default
 `RangeIndex` labels and frames containing only an index. Import checks labels:
@@ -106,9 +106,9 @@ np.from_dlpack(df['close'])        # zero-copy ndarray view
 ```
 
 The high-level entry points — [`df.to_arrow`](dataframe-api.md#dfto_arrow---pyarrowtable) /
-[`DataFrame.from_arrow`](dataframe-api.md#dataframefrom_arrowdata-copyfalse---dataframe),
-{ref}`series.to_arrow <series-to-arrow>` /
-{ref}`Series.from_arrow <series-from-arrow>` — are documented under
+[`DataFrame.from_arrow`](dataframe-api.md#dataframefrom_arrow),
+[`series.to_arrow`](series-api.md#seriesto_arrow---pyarrowarray) /
+[`Series.from_arrow`](series-api.md#seriesfrom_arrow) — are documented under
 Usage. They sit on these **standard protocol methods**, which Arrow / array consumers
 call automatically (so you rarely call them yourself):
 
@@ -196,7 +196,6 @@ df['qty'].to_numpy(dtype='int64', na_value=0)    # or fill the holes with na_val
 pa.array(df['qty'])                              # lossless: keeps int64 + the null bitmap
 ```
 
-(arrow-import-trust-boundary)=
 ### Arrow import trust boundary
 
 The Arrow C-Data and C-Stream interfaces hand over raw pointers together with the
@@ -231,7 +230,6 @@ polars and other Arrow libraries keep this guarantee for the arrays they export.
 `pyarrow.ipc` (which bounds every buffer by the message it arrived in), check it with
 `validate(full=True)`, and import the resulting pyarrow objects.
 
-(numpy-export-rules)=
 ### NumPy export rules
 
 `np.asarray(df)` and `np.array(df)` use the same 2-D export as `df.to_numpy()`.

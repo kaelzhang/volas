@@ -31,6 +31,27 @@ def test_flags_cannot_mask_target_configuration(key):
         owner().check_environment({key: "bad"})
 
 
+def test_release_identity_fingerprints_windows_profdata(tmp_path, monkeypatch):
+    import sys
+
+    build = owner()
+    host = "x86_64-pc-windows-msvc"
+    rust = {"version": f"release: {build.RUST}\nhost: {host}", "path": "rustc"}
+    monkeypatch.setattr(build, "configuration", lambda *_: {"tools": {"rustc": rust}})
+    llvm = tmp_path / "lib/rustlib" / host / "bin" / "llvm-profdata.exe"
+    llvm.parent.mkdir(parents=True)
+    llvm.write_bytes(b"profdata executable")
+    outputs = {
+        (sys.executable, "-m", "maturin", "--version"): f"maturin {build.MATURIN}",
+        ("rustc", "--print", "sysroot"): str(tmp_path),
+        (str(llvm), "--version"): "LLVM version 22.1.2",
+    }
+    monkeypatch.setattr(build, "output", lambda argv: outputs[tuple(argv)])
+    identity, path = build.identity(ROOT, host)
+    assert path == llvm
+    assert identity["llvm_sha256"] == build.digest(llvm)
+
+
 def test_profile_provenance_mismatch(tmp_path):
     with pytest.raises(ValueError, match="provenance"):
         owner().validate_profile(
