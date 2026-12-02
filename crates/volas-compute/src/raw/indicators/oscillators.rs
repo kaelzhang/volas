@@ -93,11 +93,21 @@ pub fn rsv(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> 
 /// fall to the flat-range `0`.
 #[inline]
 pub(super) fn rsv_value(close: f64, hh: f64, ll: f64) -> f64 {
-    let reads = [close, hh, ll];
     let (delta, width) = (close - ll, hh - ll);
-    let ratio = |delta, width| if width != 0.0 { delta / width * 100.0 } else { 0.0 };
-    let value = crate::range::read_span(reads, delta, width, ratio);
-    missing::term(&reads, value)
+    // Two finite differences prove all three prices were present.
+    if delta.is_finite() & width.is_finite() { rsv_ratio(delta, width) }
+    else { rsv_wide([close, hh, ll], delta, width) }
+}
+
+#[inline(always)]
+fn rsv_ratio(delta: f64, width: f64) -> f64 {
+    if width != 0.0 { delta / width * 100.0 } else { 0.0 }
+}
+
+#[cold]
+#[inline(never)]
+fn rsv_wide(reads: [f64; 3], delta: f64, width: f64) -> f64 {
+    missing::term(&reads, crate::range::read_span(reads, delta, width, rsv_ratio))
 }
 
 /// StochRSI `.d` with an SMA `fastd_period` smoothing: `sma(stochrsi_fastk(..))`, row 0
@@ -200,11 +210,25 @@ pub fn cmo(close: &[f64], period: usize) -> Vec<f64> {
 
 /// CMO with the caller's existing upper bound on the input magnitudes.
 pub fn cmo_with(close: &[f64], period: usize, bounded: bool) -> Vec<f64> {
+    if period == 1 && !close.is_empty() {
+        let mut out = Vec::with_capacity(close.len());
+        out.push(f64::NAN);
+        out.extend(close.array_windows().map(cmo_change));
+        return out;
+    }
     if bounded {
         gain_loss_series::<true, ()>(close, period, GainLoss::cmo::<true>, &mut ())
     } else {
         gain_loss_series::<false, ()>(close, period, GainLoss::cmo::<false>, &mut ())
     }
+}
+
+#[inline(always)]
+fn cmo_change(&[prior, current]: &[f64; 2]) -> f64 {
+    // Period one has at most one nonzero Wilder side. The prices' ordering
+    // determines the result even when a finite difference would overflow.
+    let value = if current > prior { 100.0 } else if current < prior { -100.0 } else { 0.0 };
+    missing::term(&[prior, current], value)
 }
 
 /// The full RSI / CMO series: NaN before index `period`, then `value` of the averages.
@@ -425,6 +449,13 @@ pub fn cmo_resume(
     state: &[f64],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
+    if period == 1 && from > 0 && from < close.len() {
+        let mut pair = GainLoss::from_state(state)?;
+        out.extend(close[from - 1..].array_windows().map(cmo_change));
+        let n = close.len();
+        pair.step::<false>(smoothing::Wilder::new(1), close[n - 1], close[n - 2]);
+        return Some(pair.state());
+    }
     gain_loss_resume(close, period, from, state, GainLoss::cmo::<false>, out)
 }
 
