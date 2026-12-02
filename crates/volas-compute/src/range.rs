@@ -323,11 +323,17 @@ pub(crate) fn fitted<const TERMS: usize, const K: usize>(reads: [f64; K]) -> [f6
 #[inline(always)]
 pub(crate) fn checked_product(a: f64, b: f64) -> f64 {
     let product = a * b;
-    if product.abs() < f64::MIN_POSITIVE && a != 0.0 && b != 0.0 {
+    if product_needs_recovery(product, a, b) {
         f64::NAN
     } else {
         product
     }
+}
+
+/// Whether a subnormal or rounded-to-zero product needs its original factors.
+#[inline(always)]
+pub(crate) fn product_needs_recovery(product: f64, a: f64, b: f64) -> bool {
+    product.abs() < f64::MIN_POSITIVE && a != 0.0 && b != 0.0
 }
 
 /// Read a scale-free statistic of two differences, preserving each formula's

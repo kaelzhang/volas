@@ -105,7 +105,7 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
         ("vwma", _) => {
             let x = close()?;
             let v = ops.f64(1, "volume").ok()?;
-            let within_band = ops.input_fact_with_floor() == Some(InputFact::WithinBand);
+            let within_band = ops.known_input_fact() == Some(InputFact::WithinBand);
             KernelPass::run_marked(marks, |s| ind::vwma_pass_with(&x, &v, p(0), origin, within_band, s))
         }
         ("var" | "stddev", _) => {
@@ -125,7 +125,7 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
             let l = ops.f64(1, "low").ok()?;
             let c = ops.f64(2, "close").ok()?;
             let v = ops.f64(3, "volume").ok()?;
-            KernelPass::run_marked(marks, |s| ind::mfi_pass_with(&h, &l, &c, &v, p(0), origin, ops.input_fact_with_floor(), s))
+            KernelPass::run_marked(marks, |s| ind::mfi_pass_with(&h, &l, &c, &v, p(0), origin, ops.known_input_fact(), s))
         }
         ("accbands", Some(band)) => {
             let h = ops.f64(0, "high").ok()?;
