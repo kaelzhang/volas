@@ -309,14 +309,14 @@ PUBLISH_REFUSAL = "volas publishes only from .github/workflows/release.yml, whic
 
 # Publish the Rust crates to crates.io in dependency order — the release workflow's
 # publish-crates job runs this, and only there does it upload. `volas-python` is the
-# PyO3 cdylib (publish = false) and is skipped; the `volas` facade goes last since
-# it depends on all the others. `cargo publish` builds + verifies each crate and
-# waits for it to appear in the index before the next dependent crate is uploaded.
+# PyO3 cdylib (publish = false) and is skipped. The release workflow tests check
+# this order against Cargo's workspace dependency graph. `cargo publish` builds
+# and verifies each crate and waits for it to appear in the index.
 # DRY=1 is a dry run, which uploads nothing and runs anywhere.
 cargo-publish:
 	@if [ -z "$(DRY)" ]; then case "$$GITHUB_WORKFLOW_REF" in */.github/workflows/release.yml@refs/tags/*) ;; *) echo $(PUBLISH_REFUSAL) >&2; exit 1;; esac; fi; \
 	flags="--locked"; [ -n "$(DRY)" ] && flags="$$flags --dry-run"; \
-	for c in volas-core volas-arrow volas-compute volas-directive volas-time volas-io volas; do \
+	for c in volas-core volas-arrow volas-compute volas-time volas-directive volas-io volas; do \
 		echo "\033[1m>> cargo publish $$c $$flags <<\033[0m"; \
 		$(BUILD_ENV) cargo publish -p $$c $$flags || exit 1; \
 	done

@@ -7,6 +7,7 @@ place an upload happens: `make publish` / `make upload` refuse, and
 `make cargo-publish` uploads only inside that workflow.
 """
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -56,6 +57,7 @@ def test_the_crates_job_has_the_python_its_make_target_runs():
     python = next(i for i, name in enumerate(names) if name.startswith("actions/setup-python"))
     publish = next(i for i, step in enumerate(steps("publish-crates")) if "make cargo-publish" in step.get("run", ""))
     assert python < publish
+    assert steps("publish-crates")[publish]["run"] == "make cargo-publish"
 
 
 def test_the_smoke_test_installs_this_jobs_wheel_and_never_the_index():
@@ -117,11 +119,13 @@ def fake_cargo(tmp_path):
     cargo = tmp_path / "cargo"
     cargo.write_text(f"#!{sys.executable}\nimport sys\nopen({str(record)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n")
     cargo.chmod(0o755)
-    env = {k: v for k, v in os.environ.items() if k != "GITHUB_WORKFLOW_REF"}
     home = tmp_path / "home"
     home.mkdir()
-    env["HOME"] = str(home)
-    env["PATH"] = str(tmp_path) + os.pathsep + env["PATH"]
+    env = {
+        "HOME": str(home),
+        "PATH": str(tmp_path) + os.pathsep + os.defpath,
+        "CARGO_NET_OFFLINE": "true",
+    }
     return env, record
 
 
@@ -144,3 +148,41 @@ def test_a_dry_run_uploads_nothing_and_runs_anywhere(fake_cargo):
     assert make("cargo-publish", "DRY=1", env=env).returncode == 0
     calls = record.read_text().splitlines()
     assert len(calls) == 7 and all(c.endswith("--locked --dry-run") for c in calls)
+
+
+def test_crates_are_published_after_their_workspace_dependencies(fake_cargo):
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--format-version", "1", "--locked", "--offline", "--no-deps"],
+        cwd=ROOT,
+    ))
+    members = {
+        Path(pkg["manifest_path"]).parent: pkg for pkg in metadata["packages"]
+        if pkg["id"] in metadata["workspace_members"]
+    }
+    publishable = {
+        pkg["name"] for pkg in members.values()
+        if pkg["publish"] is None or "crates-io" in pkg["publish"]
+    }
+
+    env, record = fake_cargo
+    result = make("cargo-publish", "DRY=1", env=env)
+    assert result.returncode == 0, result.stderr
+    calls = [call.split() for call in record.read_text().splitlines()]
+    order = [call[2] for call in calls]
+    positions = {crate: index for index, crate in enumerate(order)}
+    assert positions.keys() == publishable and len(positions) == len(order), order
+    for pkg in members.values():
+        name = pkg["name"]
+        if name not in publishable:
+            continue
+        for dep in pkg["dependencies"]:
+            # Cargo strips unversioned dev dependencies when packaging a crate.
+            path = dep.get("path")
+            if path is None or (dep["kind"] == "dev" and dep["req"] == "*"):
+                continue
+            workspace_dep = members.get(Path(path))
+            if workspace_dep is not None:
+                dependency = workspace_dep["name"]
+                assert dependency in positions and positions[dependency] < positions[name], (
+                    f"{dependency} must be published before {name}: {order}"
+                )
