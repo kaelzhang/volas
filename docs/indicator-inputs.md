@@ -237,7 +237,8 @@ every magnitude a float holds, on every path:
     it overflows. This applies to the Ichimoku lines, Donchian, MIDPOINT and MIDPRICE,
     and to the price midpoints within EMV, SMI, Supertrend and TTM Squeeze;
   - BOP forms price differences at their original scale. CHOP uses the original
-    range and rereads true ranges when their mean is subnormal or rounded to zero.
+    range and rereads true ranges when their mean is subnormal or rounded to zero,
+    including when the input prices have a known upper magnitude bound.
     VR, Vortex, BRAR and Relative Vigor recover the quotient if either side
     rounded to zero or into the subnormal range. The ACCBANDS factor scales its
     operands by a common power of two and recovers a range erased by fitting;
@@ -251,15 +252,21 @@ every magnitude a float holds, on every path:
     differences at the original scale while they fit. This keeps subnormal price
     differences. An overflowing difference goes through range recovery. WVAD
     preserves a subnormal close–open difference even when the bar range overflows.
-    A zero move, zero volume or nonpositive range contributes zero flow;
+    The AD close-location flows also recover a close that disappears when
+    both distances to the ends of the bar round to the same value. A zero
+    move, zero volume or nonpositive range contributes zero flow;
   - a *ratio times a factor* (the flows of AD, ADOSC, CMF, III and WVAD, and
     the PVT, NVI and PVI updates, Williams %R and beta's return rescaling)
     changes the order of operations or scales the operands when a quotient
-    overflows. WVAD, RSV and KDJ, SMI, ROCR100, NATR, BRAR and VR also retain the
+    overflows. WVAD, RSV and KDJ, SMI, ROCR100, NATR, BRAR, VR, RSI, IMI, ±DI
+    and ULTOSC retain the
     quotient's exponent through multiplication when division alone would
-    round to a subnormal or to zero. So do EMA and Wilder-family seeds when
-    reading a mean in a lowered scale.
-    The product of two ratios in ASI and EMV's division by the box ratio also
+    round to a subnormal or to zero. ULTOSC keeps the exponent through its
+    weighted average of three quotients.
+  - EMA and Wilder-family seeds, including cascaded EMA seeds, keep a separate
+    exponent for an overflowing ordered sum. When cancellation exposes a
+    small subsequent input, it keeps its original precision through division.
+  - The product of two ratios in ASI and EMV's division by the box ratio also
     recover their intermediates. EMV keeps the scale of `volume / 1e8`
     separately if it would enter the subnormal range before forming the box.
     A zero-range bar with positive volume contributes zero, including after

@@ -158,7 +158,7 @@ pub(super) fn di_val(dm_sm: f64, tr_sm: f64, period: usize, level: f64) -> f64 {
     if (period == 1 && dm_sm == 0.0) || crate::range::negligible(tr_sm, level) {
         0.0
     } else {
-        100.0 * (dm_sm / tr_sm)
+        range::ratio_product(dm_sm, tr_sm, 100.0)
     }
 }
 

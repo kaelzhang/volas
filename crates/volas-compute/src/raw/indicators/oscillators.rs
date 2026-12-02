@@ -354,11 +354,11 @@ impl GainLoss {
     /// RSI and CMO use the same exact zero test. A true zero gives 0 and tiny
     /// nonzero movement keeps its ratio.
     #[inline(always)]
-    fn read<const BOUNDED: bool>(self, numerator: impl Fn(f64, f64) -> f64) -> f64 {
+    fn read<const BOUNDED: bool>(self, percent: impl Fn(f64, f64, f64) -> f64) -> f64 {
         self.0.read_unitless(|[gain, loss]| {
             let ratio = |[g, l]: [f64; 2]| {
                 let total = g + l;
-                if total == 0.0 { 0.0 } else { 100.0 * (numerator(g, l) / total) }
+                if total == 0.0 { 0.0 } else { percent(g, l, total) }
             };
             if !BOUNDED && gain + loss == f64::INFINITY {
                 crate::range::widened([gain, loss], 0, ratio)
@@ -370,12 +370,12 @@ impl GainLoss {
 
     #[inline(always)]
     fn rsi<const BOUNDED: bool>(self) -> f64 {
-        self.read::<BOUNDED>(|gain, _| gain)
+        self.read::<BOUNDED>(|gain, _, total| crate::range::ratio_product(gain, total, 100.0))
     }
 
     #[inline(always)]
     fn cmo<const BOUNDED: bool>(self) -> f64 {
-        self.read::<BOUNDED>(|gain, loss| gain - loss)
+        self.read::<BOUNDED>(|gain, loss, total| 100.0 * ((gain - loss) / total))
     }
 }
 

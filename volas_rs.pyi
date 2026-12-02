@@ -1,11 +1,6 @@
-"""Type stubs for the ``volas_rs`` compiled (PyO3) extension module.
+"""Static type stubs for the PyO3 extension, checked by ``mypy.stubtest``.
 
-Hand-written and kept faithful to the Rust API by ``mypy.stubtest`` in CI. This file
-is **static-analysis only** — Python never imports or reads it at runtime, so it has
-zero effect on execution speed.
-
-Conventions matching the PyO3 runtime: every class is ``@final`` (pyo3 classes are not
-subclassable); constructors are ``__new__``; dunders are positional-only (``/``).
+Classes are final, constructors use ``__new__``, and dunders are positional-only.
 """
 
 from __future__ import annotations
@@ -19,39 +14,11 @@ import numpy as np
 import numpy.typing as npt
 
 __all__ = [
-    "DataFrame",
-    "DatetimeAccessor",
-    "_directive_bare_commands",
-    "_directive_commands",
-    "_directive_facts",
-    "_dtypes",
-    "_unpickle",
-    "Rolling",
-    "Expanding",
-    "Ewm",
-    "RollingFrame",
-    "ExpandingFrame",
-    "EwmFrame",
-    "DataFrameAt",
-    "DataFrameILoc",
-    "DataFrameIat",
-    "DataFrameLoc",
-    "DirectiveError",
-    "DirectiveSyntaxError",
-    "DirectiveValueError",
-    "NA",
-    "NAType",
-    "Row",
-    "Series",
-    "SeriesILoc",
-    "SeriesLoc",
-    "TimeFrame",
-    "Timestamp",
-    "directive_lookback",
-    "directive_stringify",
-    "read_csv",
-    "to_datetime",
-    "tz_database",
+    "DataFrame", "DatetimeAccessor", "_directive_bare_commands", "_directive_commands", "_directive_facts",
+    "_dtypes", "_unpickle", "Rolling", "Expanding", "Ewm", "RollingFrame", "ExpandingFrame", "EwmFrame",
+    "DataFrameAt", "DataFrameILoc", "DataFrameIat", "DataFrameLoc", "DirectiveError", "DirectiveSyntaxError",
+    "DirectiveValueError", "NA", "NAType", "Row", "Series", "SeriesILoc", "SeriesLoc", "TimeFrame", "Timestamp",
+    "directive_lookback", "directive_stringify", "read_csv", "to_datetime", "tz_database",
 ]
 
 # A single cell read out of a Series / Row / cell-accessor, or a scalar written or
@@ -662,18 +629,9 @@ class DataFrame:
     def __getitem__(self, key: slice, /) -> DataFrame: ...
     @overload
     def __getitem__(self, key: _BoolMask | list[str], /) -> DataFrame: ...
-    # VWMA, MFI, ATR-based widths and stochastic ratios retain representable
-    # results when their intermediate products, sums or differences overflow.
-    # Directional and range-based indicators also recover representable results.
-    # EFI, EMV, ASI, WAD, Acceleration Bands, SAR and SAREXT recover
-    # representable results after an intermediate exceeds float64.
-    # Oscillator lines and beta recover representable values from finite price differences that overflow.
-    # VR, Vortex, BRAR and Relative Vigor recover ratios when either side rounds to zero.
-    # WVAD, the AD close-location indicators, BOP, CHOP, MIKE and BBI retain subnormal contributions.
-    # Bollinger edges, ULTOSC, ALMA and multiplied standard deviation recover representable extreme-scale values.
-    # Relative Vigor Index recovers a lost ratio when cancellation rounds both weighted means to zero.
-    # WVAD, RSV/KDJ, SMI, ROCR100, NATR, BRAR, VR and scaled seeds recover tiny quotients.
-    # Candlestick patterns preserve signals when finite OHLC geometry overflows.
+    # See docs/indicator-inputs.md for intermediate overflow and underflow recovery.
+    # RSI, IMI, ±DI and ULTOSC keep representable percentages from tiny quotients.
+    # AD close-location flows and EMA seeds retain small terms exposed by cancellation.
     def exec(self, directive: str, dtype: str | None = ..., na_value: Any = ...) -> npt.NDArray[Any]: ...
     def get_column(self, key: str) -> Series: ...
     def copy(self) -> DataFrame: ...

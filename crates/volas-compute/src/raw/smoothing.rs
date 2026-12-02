@@ -192,14 +192,14 @@ pub(crate) fn gain_loss_seed(period: usize, change: impl Fn(usize) -> f64) -> (f
 }
 
 /// [`gain_loss_seed`] where finite changes carried a side's sum past the range: both
-/// sides from the changes lowered into it ([`crate::range::lowered_mean`]); a non-finite
+/// sides keep the sum's exponent ([`crate::range::wide_ordered_mean`]); a non-finite
 /// change keeps its IEEE sums.
 #[cold]
 #[inline(never)]
 fn gain_loss_seed_wide(period: usize, change: impl Fn(usize) -> f64) -> (f64, f64) {
     let side = |up: bool| (1..=period).map(&change).map(move |d| if (d < 0.0) != up { d.abs() } else { 0.0 });
     if (1..=period).all(|i| change(i).is_finite()) {
-        (crate::range::lowered_mean(side(true), period as f64), crate::range::lowered_mean(side(false), period as f64))
+        (crate::range::wide_ordered_mean(side(true), period as f64), crate::range::wide_ordered_mean(side(false), period as f64))
     } else {
         (side(true).sum::<f64>() / period as f64, side(false).sum::<f64>() / period as f64)
     }

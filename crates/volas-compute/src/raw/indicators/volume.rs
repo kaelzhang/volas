@@ -217,16 +217,21 @@ pub(super) fn range_flow_plain(location: f64, range: f64, volume: f64) -> f64 {
     std::hint::select_unpredictable(range > 0.0, location / range * volume, 0.0)
 }
 
-/// An overflowing range can hide a recoverable flow by rounding it to zero.
-#[inline(always)]
-pub(super) fn range_flow_recoverable(location: f64, range: f64, volume: f64) -> f64 {
-    let value = range_flow_plain(location, range, volume);
-    std::hint::select_unpredictable(range == f64::INFINITY, f64::NAN, value)
-}
-
 #[inline(always)]
 fn money_flow_location(high: f64, low: f64, close: f64) -> f64 {
-    (close - low) - (high - close)
+    let location = (close - low) - (high - close);
+    if location == 0.0 && close != 0.0 { money_flow_location_wide(high, low, close).value() }
+    else { location }
+}
+
+/// Combine the original prices so a cancellation of the high and low can
+/// expose a close that rounded away in both distances.
+#[cold]
+#[inline(never)]
+fn money_flow_location_wide(high: f64, low: f64, close: f64) -> crate::range::Wide {
+    use crate::range::{Wide, wide_average};
+    let twice_close = Wide::new(close, 1);
+    wide_average([twice_close, Wide::of(-high), Wide::of(-low)].into_iter(), 1)
 }
 
 /// Money flow before recovery, and the close location used as a witness for
@@ -234,7 +239,11 @@ fn money_flow_location(high: f64, low: f64, close: f64) -> f64 {
 #[inline(always)]
 pub(super) fn money_flow_volume_parts(high: f64, low: f64, close: f64, volume: f64) -> (f64, f64) {
     let location = money_flow_location(high, low, close);
-    (range_flow_recoverable(location, high - low, volume), location)
+    let range = high - low;
+    let flow = crate::range::checked_ratio_product(location, range, volume);
+    let flow = std::hint::select_unpredictable(range > 0.0, flow, 0.0);
+    // An overflowing range can also hide a recoverable flow by rounding it to zero.
+    (std::hint::select_unpredictable(range == f64::INFINITY, f64::NAN, flow), location)
 }
 
 /// Money flow for a running total's first pass. A non-finite flow leaves the
@@ -245,7 +254,7 @@ fn money_flow_plain(high: f64, low: f64, close: f64, volume: f64) -> f64 {
     // A positive finite result has a bit pattern in 1..INFINITY. A single
     // unsigned comparison excludes both signed zeros and non-finite ranges.
     if range.to_bits().wrapping_sub(1) < f64::INFINITY.to_bits() - 1 {
-        money_flow_location(high, low, close) / range * volume
+        crate::range::ratio_product(money_flow_location(high, low, close), range, volume)
     } else {
         money_flow_exception(high, low, close, volume, range)
     }
@@ -264,23 +273,14 @@ pub(super) fn money_flow_volume(high: f64, low: f64, close: f64, volume: f64) ->
     if value.is_finite() { value } else { money_flow_wide(high, low, close, volume) }
 }
 
-/// Form a non-finite term again using the original denominator when fitting
-/// made it subnormal. If the original location overflows, move its scaling
-/// from the location into volume.
+/// Recompute the close location and range independently, keeping their
+/// exponents through division and volume scaling.
 #[cold]
 #[inline(never)]
 fn money_flow_wide(high: f64, low: f64, close: f64, volume: f64) -> f64 {
     if missing::any_of(&[high, low, close, volume]) { return f64::NAN; }
-    let [h, l, c] = crate::range::fitted::<4, _>([high, low, close]);
-    let fitted_location = money_flow_location(h, l, c);
-    let fitted_range = h - l;
-    if fitted_range >= f64::MIN_POSITIVE {
-        return crate::range::ratio_product(fitted_location, fitted_range, volume);
-    }
-    let range = high - low;
-    let location = money_flow_location(high, low, close);
-    if location.is_finite() { crate::range::ratio_product(location, range, volume) }
-    else { crate::range::ratio_product(fitted_location, range, 4.0 * volume) }
+    let range = crate::range::Wide::difference(high, low);
+    money_flow_location_wide(high, low, close).div(range).mul(crate::range::Wide::of(volume)).value()
 }
 
 /// Chaikin Accumulation/Distribution line (TA-Lib AD): the running total of each
