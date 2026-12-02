@@ -718,6 +718,28 @@ def test_first_cache(benchmark, indicator):
     benchmark.pedantic(run, setup=setup, rounds=FIRST_CACHE_ROUNDS, iterations=1, warmup_rounds=1)
 
 
+# --- window moments (volas-only performance gate rows) ----------------------
+
+def _moment_columns(length):
+    rng = np.random.default_rng(20261013)
+    frame = VolasDataFrame({'a': rng.normal(size=length), 'b': rng.normal(size=length)})
+    return frame['a'], frame['b']
+
+
+@pytest.mark.parametrize('mode', ['rolling', 'expanding'], ids=lambda mode: f'{mode}-volas')
+def test_window_covariance(benchmark, mode):
+    left, right = _moment_columns(100_000 if mode == 'rolling' else 2_500)
+    window = left.rolling(20) if mode == 'rolling' else left.expanding()
+    benchmark(window.cov, right)
+
+
+@pytest.mark.parametrize('mode', ['std', 'var', 'cov', 'corr'], ids=lambda mode: f'{mode}-volas')
+def test_ewm_moment(benchmark, mode):
+    left, right = _moment_columns(100_000)
+    method = getattr(left.ewm(span=20), mode)
+    benchmark(method, *([right] if mode in {'cov', 'corr'} else []))
+
+
 # --- section 2: batch indicator computation --------------------------------
 
 @pytest.mark.parametrize('candidate', CANDIDATES)
