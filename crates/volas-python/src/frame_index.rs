@@ -29,11 +29,19 @@ pub(crate) fn is_na_like_py(v: &Bound<'_, PyAny>) -> PyResult<bool> {
     if v.is_exact_instance_of::<PyInt>() || v.is_exact_instance_of::<PyBool>() {
         return Ok(false);
     }
+    Ok(is_missing_symbol(v)? || (!is_array(v) && applies(v.extract::<f64>())?.is_some_and(|x| x.is_nan())))
+}
+
+/// Whether `v` stands for "no value" whatever its type: Python `None`, `volas.NA`,
+/// pandas's `NA`, or a masked NumPy scalar — which still holds a value NumPy hands
+/// to `__index__` / `__float__`, so it is recognised before any number is read from
+/// it. Every scalar operand and key is read through this first; [`is_na_like_py`]
+/// adds a `NaN` float, a missing value only where a cell is written.
+pub(crate) fn is_missing_symbol(v: &Bound<'_, PyAny>) -> PyResult<bool> {
     let py = v.py();
     Ok(v.is_none()
         || v.is(na(py).bind(py))
         || crate::coerce::is_masked_numpy_scalar(v)?
-        || (!is_array(v) && applies(v.extract::<f64>())?.is_some_and(|x| x.is_nan()))
         // pd.NA (pandas's NAType) is a legitimate missing-value synonym at the
         // boundary — volas's own NAType is already covered by `is(na)`.
         || v.get_type().name().map(|n| n == "NAType").unwrap_or(false))
@@ -231,16 +239,16 @@ pub(crate) fn iloc_positions(sel: &Bound<'_, PyAny>, labels: &Labels<'_>) -> PyR
     let height = labels.rows.len();
 
     if let Ok(slice) = sel.cast::<PySlice>() {
-        let info = slice.indices(height as isize)?;
+        let info = slice_indices(slice, height)?;
         return Ok(strided(info.start, info.stop, info.step));
     }
     if let Some(pos) = as_bool_mask(sel, height, || Ok(labels.index()))? {
         return Ok(pos);
     }
-    if let Some(i) = applies(sel.extract::<isize>())? {
+    if let Some(i) = position_key(sel)? {
         return Ok(vec![norm_idx(i, height)?]);
     }
-    if let Some(idxs) = applies(sel.extract::<Vec<isize>>())? {
+    if let Some(idxs) = position_list(sel)? {
         return idxs.into_iter().map(|i| norm_idx(i, height)).collect();
     }
     Err(PyTypeError::new_err(
@@ -323,13 +331,13 @@ pub(crate) fn iloc_row_axis(sel: &Bound<'_, PyAny>, index: &Index) -> PyResult<R
     // and checks a TypeError on every contiguous selection.
     if let Ok(slice) = sel.cast::<PySlice>() {
         return Ok(RowAxis::Rows(positional_slice(
-            &slice.indices(height as isize)?,
+            &slice_indices(slice, height)?,
         )));
     }
     if let Some(positions) = as_bool_mask(sel, height, || Ok(std::borrow::Cow::Borrowed(index)))? {
         return Ok(RowAxis::Rows(RowSel::Positions(positions)));
     }
-    if let Some(i) = applies(sel.extract::<isize>())? {
+    if let Some(i) = position_key(sel)? {
         return Ok(RowAxis::One(norm_idx(i, height)?));
     }
     Ok(RowAxis::Rows(RowSel::Positions(iloc_positions(
@@ -350,16 +358,16 @@ pub(crate) fn iloc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<
     let width = df.width();
 
     if let Ok(slice) = sel.cast::<PySlice>() {
-        let info = slice.indices(width as isize)?;
+        let info = slice_indices(slice, width)?;
         return Ok(AxisSel::Many(strided(info.start, info.stop, info.step)));
     }
     if let Some(positions) = as_bool_mask(sel, width, || Index::new(None, volas_core::IndexKind::Str(df.names().to_vec().into())).map(std::borrow::Cow::Owned).map_err(pyerr))? {
         return Ok(AxisSel::Many(positions));
     }
-    if let Some(j) = applies(sel.extract::<isize>())? {
+    if let Some(j) = position_key(sel)? {
         return Ok(AxisSel::One(norm_idx(j, width)?));
     }
-    if let Some(idxs) = applies(sel.extract::<Vec<isize>>())? {
+    if let Some(idxs) = position_list(sel)? {
         return Ok(AxisSel::Many(
             idxs.into_iter()
                 .map(|j| norm_idx(j, width))
@@ -576,7 +584,10 @@ impl DataFrameILoc {
         // Positions of the visible rows; the write path maps them onto the frame.
         let columns = match as_bool_mask(&col, pf.inner.width(), || Index::new(None, volas_core::IndexKind::Str(pf.inner.names().to_vec().into())).map(std::borrow::Cow::Owned).map_err(pyerr))? {
             Some(selected) => AxisSel::Many(selected),
-            None => AxisSel::One(norm_idx(col.extract::<isize>()?, pf.inner.width())?),
+            None => AxisSel::One(norm_idx(match position_key(&col)? {
+                Some(j) => j,
+                None => col.extract::<isize>()?, // no position: its own TypeError
+            }, pf.inner.width())?),
         };
         let positions = iloc_positions(&rows, &pf.meta().labels())?;
         pf.assign_columns(columns, positions, value)
@@ -633,7 +644,7 @@ pub(crate) fn slice_rows(df: &DataFrame, slice: &Bound<'_, PySlice>) -> PyResult
     if is_text(&slice.getattr("start")?) || is_text(&slice.getattr("stop")?) {
         label_rows(df.index(), slice)
     } else {
-        Ok(positional_slice(&slice.indices(df.height() as isize)?))
+        Ok(positional_slice(&slice_indices(slice, df.height())?))
     }
 }
 

@@ -14,7 +14,7 @@ use volas_core::{
 use volas_directive::parse;
 
 use crate::format::{
-    cell_to_csv, csv_escape, index_label_csv,
+    cell_to_csv, index_label_csv, push_csv_record,
 };
 #[allow(unused_imports)]
 use crate::*;
@@ -172,14 +172,17 @@ impl<T: FillFloat> F64Export for FillColumn<'_, T> {
     }
 }
 
-fn fill_array<T: FillFloat>(
+fn fill_array<T: FillFloat + numpy::Element>(
     view: &crate::frame::Fresh<'_>,
     columns: Option<&FillNames<'_>>,
-    mut array: ndarray::ArrayViewMut2<'_, T>,
+    out: &mut crate::coerce::NumpyOutput<'_, T>,
 ) -> PyResult<()> {
     let frame = view.physical();
     let rows = view.rows();
-    check_fill_shape(array.shape(), rows, columns.map_or_else(|| frame.width(), FillNames::len))?;
+    // The shape first, from NumPy's own description: a destination is never seen as
+    // cells before it is known to be the right one.
+    check_fill_shape(out.shape(), rows, columns.map_or_else(|| frame.width(), FillNames::len))?;
+    let Some(mut array) = out.cells() else { return Ok(()) }; // no cell to write
     visit_fill_columns(frame, columns, |dest, source| {
         let (column, start) = view.cells(source);
         let out = array.column_mut(dest);
@@ -325,8 +328,12 @@ impl PyDataFrame {
     }
 
     /// Write the frame as CSV (pandas-subset). With no `path`, returns the CSV
-    /// string. Datetime columns are written as formatted strings (round-trips
-    /// with `read_csv`).
+    /// string. Datetime columns are written as formatted strings. Every shape reads
+    /// back with `read_csv` (`index_col=0` when the index is written): a record of one
+    /// empty field is written `""`, never as an empty line. `sep` follows the
+    /// `read_csv` rule (one single-byte character other than a quote or a line
+    /// break); `index=False` with no column selected raises `ValueError` — a record
+    /// with no field cannot be read back.
     // One parameter per pandas `to_csv` keyword — a struct would break the API.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (path = None, sep = ",", index = true, header = true, na_rep = "", columns = None, float_format = None))]
@@ -345,6 +352,7 @@ impl PyDataFrame {
         let view = self.read()?;
         let df = view.as_ref();
         let ff = parse_ff(float_format)?;
+        crate::readers::csv_delimiter(sep)?;
         let names = df.names();
         let positions: Vec<usize> = match &columns {
             Some(cols) => cols
@@ -353,31 +361,28 @@ impl PyDataFrame {
                 .collect::<PyResult<_>>()?,
             None => (0..df.width()).collect(),
         };
+        if !index && positions.is_empty() {
+            return Err(PyValueError::new_err(
+                "to_csv: a record with no field cannot be read back; select a column or write the index",
+            ));
+        }
         let mut out = String::new();
+        let mut fields: Vec<String> = Vec::with_capacity(positions.len() + usize::from(index));
         if header {
             if index {
                 // pandas writes the index name, or an empty field for an unnamed index.
-                out.push_str(&csv_escape(df.index().name().unwrap_or("").to_string(), sep));
-                out.push_str(sep);
+                fields.push(df.index().name().unwrap_or("").to_string());
             }
-            let hdr: Vec<String> = positions
-                .iter()
-                .map(|&j| csv_escape(names[j].clone(), sep))
-                .collect();
-            out.push_str(&hdr.join(sep));
-            out.push('\n');
+            fields.extend(positions.iter().map(|&j| names[j].clone()));
+            push_csv_record(&mut out, &fields, sep);
         }
         for i in 0..df.height() {
+            fields.clear();
             if index {
-                out.push_str(&csv_escape(index_label_csv(df.index(), i), sep));
-                out.push_str(sep);
+                fields.push(index_label_csv(df.index(), i));
             }
-            let cells: Vec<String> = positions
-                .iter()
-                .map(|&j| csv_escape(cell_to_csv(&df.columns()[j], i, na_rep, ff), sep))
-                .collect();
-            out.push_str(&cells.join(sep));
-            out.push('\n');
+            fields.extend(positions.iter().map(|&j| cell_to_csv(&df.columns()[j], i, na_rep, ff)));
+            push_csv_record(&mut out, &fields, sep);
         }
         match path {
             Some(p) => {
@@ -566,10 +571,10 @@ impl PyDataFrame {
         }
         // f32 first (the common NN dtype), then f64; anything else is rejected.
         if let Some(mut arr) = crate::coerce::numpy_output::<f32>(out, "fill_into: `out`")? {
-            return fill_array(&view, columns, arr.as_array_mut());
+            return fill_array(&view, columns, &mut arr);
         }
         if let Some(mut arr) = crate::coerce::numpy_output::<f64>(out, "fill_into: `out`")? {
-            return fill_array(&view, columns, arr.as_array_mut());
+            return fill_array(&view, columns, &mut arr);
         }
         Err(PyTypeError::new_err(
             "fill_into: `out` must be a float32 or float64 2-D NumPy array",

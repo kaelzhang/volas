@@ -74,7 +74,13 @@ never as an internal semantic.
 
 Whole-column assignment preserves the mask and dtype of a zero-dimensional NumPy
 `MaskedArray`. A masked scalar in a list of cells is treated like `None`, so its
-hidden value cannot produce a match in `isin`.
+hidden value cannot produce a match in `isin`; every other sequence of cells (a
+`tuple`, a `collections.deque`, a `range`, …) is read as that list, under the same
+rules. Its hidden value is never read anywhere else either: as an arithmetic
+operand it is `volas.NA` (an all-missing result of the column's dtype), a comparison
+with it — as with `None` or `volas.NA` — raises `TypeError`, and it is no position,
+slice bound or timestamp (`TypeError` / `ValueError`). NumPy instead hands the hidden
+value to `__index__` / `__float__`.
 
 ### Every `Series` is a single dtype; there is no `object`
 
@@ -898,7 +904,7 @@ value. volas decides per operation by the kind of result it produces:
 | operation | integer input |
 |---|---|
 | `== != < <= > >=` (int vs int, int vs float, Series or scalar, and in a directive — whose integer literals are exact int64), `between`, `is_monotonic_*`, `nlargest` / `nsmallest`, `sort_values`, `rank`, `idxmin` / `idxmax`, `cummin` / `cummax` | **exact** — compared in the integers' own order (an int against a float by exact value, so `2**53 + 1 > 2**53`) |
-| `sum` / `prod` / `min` / `max` (Series and DataFrame), `cumsum` / `cumprod`, `+ - *`, `//` (int // int), `abs`, `round`, `diff`, `fillna` / `where` / `mask` with an integer fill | **exact** — computed in int64 (int32 where pandas keeps it), checked for overflow |
+| `sum` / `prod` / `min` / `max` (Series and DataFrame), `cumsum` / `cumprod`, `+ - *`, `//` (int // int; an integer operand past int64 converts to float64 exactly or raises `TypeError`, as in a comparison), `abs`, `round`, `diff`, `fillna` / `where` / `mask` with an integer fill | **exact** — computed in int64 (int32 where pandas keeps it), checked for overflow |
 | a DataFrame `sum` / `min` / … over int **and** float columns | float64 result; each integer converts exactly or raises `TypeError` |
 | `mean`, `var`, `std`, `median`, `quantile`, `sem`, `skew`, `kurt`, `describe`, `corr` / `cov`, the math transforms (`sqrt`, `floor`, `exp`, …), `/`, `//` by zero, `+ - *` with a float operand, `clip` with a fractional bound, `interpolate`, every `rolling` / `expanding` / `ewm` aggregation except `count` / `first` / `last`, directive arithmetic (`+ - * /`, unary `-`) and every indicator input | **float64 math** — a present int64 with `|x| > 2⁵³` raises `OverflowError` (its float64 image is not the value); within `±2⁵³` every integer and its neighbours are exact, so the result is the float64 result of the true input |
 

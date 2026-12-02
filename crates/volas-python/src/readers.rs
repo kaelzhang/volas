@@ -8,6 +8,18 @@ use volas_io::DateParse;
 
 use crate::{norm_idx, pyerr, PyDataFrame};
 
+/// The one CSV field separator rule `read_csv` and `to_csv` share: a single-byte
+/// character that is not the quote or a line break — what a written file can be read
+/// back with.
+pub(crate) fn csv_delimiter(sep: &str) -> PyResult<u8> {
+    match sep.as_bytes() {
+        &[b] if !matches!(b, b'"' | b'\n' | b'\r') => Ok(b),
+        _ => Err(PyValueError::new_err(format!(
+            "sep / delimiter must be a single-byte character other than a quote or a line break, got {sep:?}"
+        ))),
+    }
+}
+
 /// Read a CSV file into a ``DataFrame``, inferring per-column dtypes.
 ///
 /// A pandas-subset of ``pandas.read_csv``.
@@ -15,7 +27,8 @@ use crate::{norm_idx, pyerr, PyDataFrame};
 /// Args:
 ///     path (str | os.PathLike): path to the CSV file (a ``str`` or any
 ///         ``os.PathLike``, e.g. ``pathlib.Path``).
-///     sep (str, optional): field delimiter (single character; default ``','``).
+///     sep (str, optional): field delimiter (default ``','``): one single-byte
+///         character other than a quote or a line break, else ``ValueError``.
 ///     delimiter (str, optional): alias for ``sep``.
 ///     header (bool, optional): ``True`` / omitted = the first row is the header;
 ///         ``None`` / ``False`` = no header (columns named ``"0".."n-1"``).
@@ -24,7 +37,8 @@ use crate::{norm_idx, pyerr, PyDataFrame};
 ///     index_col (str | int, optional): a column name or integer position to
 ///         move into the row index; applied after ``parse_dates``, so naming a
 ///         parsed date column yields a DatetimeIndex. ``False`` (like ``None``)
-///         keeps every column as data; ``True`` raises ``ValueError``.
+///         keeps every column as data; ``True`` raises ``ValueError``. A file with
+///         no data row gives an empty integer index (datetime when parsed as dates).
 ///     na_values (str | list[str], optional): extra missing-value tokens. A token
 ///         matches a cell exactly as written: surrounding whitespace is data, so a
 ///         ``" "`` cell is the string ``" "`` unless ``" "`` is listed here.
@@ -75,14 +89,7 @@ pub fn read_csv(
     tz: Option<Bound<'_, PyAny>>,
     date_unit: Option<String>,
 ) -> PyResult<PyDataFrame> {
-    // Resolve the delimiter (a single byte).
-    let delim_str = delimiter.or(sep).unwrap_or_else(|| ",".to_string());
-    let delim_bytes = delim_str.as_bytes();
-    if delim_bytes.len() != 1 {
-        return Err(PyValueError::new_err(
-            "sep / delimiter must be a single-byte character",
-        ));
-    }
+    let delim = csv_delimiter(delimiter.or(sep).as_deref().unwrap_or(","))?;
 
     // na_values: a string or a list of strings.
     let na_list: Vec<String> = match na_values {
@@ -105,7 +112,7 @@ pub fn read_csv(
     // `None` / bool forms (the integer `header=N` position form is not supported;
     // `header=0`, pandas's default, is the omitted / `True` case).
     let opts = volas_io::ReadCsvOptions {
-        delimiter: delim_bytes[0],
+        delimiter: delim,
         has_header: matches!(header, Some(true)),
         na_values: na_list,
         keep_default_na,
@@ -128,7 +135,7 @@ pub fn read_csv(
         None => None,
         Some(ic) => Some(if let Ok(s) = ic.extract::<String>() {
             s
-        } else if let Some(i) = crate::coerce::applies(ic.extract::<isize>())? {
+        } else if let Some(i) = crate::convert::position_key(&ic)? {
             table.names()[norm_idx(i, table.names().len())?].clone()
         } else {
             return Err(PyTypeError::new_err(
@@ -162,6 +169,13 @@ pub fn read_csv(
     let mut df = table.into_frame(&dates).map_err(pyerr)?;
 
     if let Some(name) = index_name {
+        // A file of no record holds no label to type its index column by (inference
+        // reads it as float64, which cannot index): it is an empty integer index, as
+        // the written frame's labels are whatever their kind. A declared date column
+        // stays a datetime index.
+        if df.height() == 0 && !dates.iter().any(|(n, _)| *n == name) {
+            df.set_column(&name, volas_core::Column::i64(Vec::new())).map_err(pyerr)?;
+        }
         df = df.set_index(&name).map_err(pyerr)?;
         // the instants are already UTC; any tz (UTC included) tags the index aware
         if let Some(tz) = tzv {

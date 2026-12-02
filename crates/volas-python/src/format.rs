@@ -55,12 +55,33 @@ pub(crate) fn cell_to_csv(
 /// double-quote, or a line break is wrapped in double quotes with inner quotes
 /// doubled — otherwise volas's own read_csv (or any CSV reader) cannot parse
 /// the file back (silent structural corruption).
-pub(crate) fn csv_escape(field: String, sep: &str) -> String {
+fn csv_escape<'a>(field: &'a str, sep: &str) -> std::borrow::Cow<'a, str> {
     if field.contains(sep) || field.contains('"') || field.contains('\n') || field.contains('\r') {
-        format!("\"{}\"", field.replace('"', "\"\""))
+        format!("\"{}\"", field.replace('"', "\"\"")).into()
     } else {
-        field
+        field.into()
     }
+}
+
+/// Append one CSV record to `out`: its fields escaped ([`csv_escape`]) and joined by
+/// `sep`, then a line break. A record of a single empty field is written `""`: an
+/// empty line is no record to a CSV reader (volas's and pandas's skip it), so the row
+/// would vanish on reading back. A record needs at least one field.
+pub(crate) fn push_csv_record<S: AsRef<str>>(out: &mut String, fields: &[S], sep: &str) {
+    debug_assert!(!fields.is_empty(), "a CSV record has a field");
+    if let [only] = fields {
+        if only.as_ref().is_empty() {
+            out.push_str("\"\"\n");
+            return;
+        }
+    }
+    for (k, field) in fields.iter().enumerate() {
+        if k > 0 {
+            out.push_str(sep);
+        }
+        out.push_str(&csv_escape(field.as_ref(), sep));
+    }
+    out.push('\n');
 }
 
 /// Format the `i`-th index label as a CSV field. An aware datetime label carries

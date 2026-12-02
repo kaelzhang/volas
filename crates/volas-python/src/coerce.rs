@@ -199,13 +199,36 @@ fn aliased(shape: &[usize], strides: &[isize]) -> bool {
     false
 }
 
+/// A 2-D NumPy array admitted as a destination Rust writes in place ([`numpy_output`]),
+/// borrowed for writing while it lives. Its cells are seen as a Rust view only when it
+/// has at least one ([`NumpyOutput::cells`]).
+pub(crate) struct NumpyOutput<'py, T: Element>(PyReadwriteArray2<'py, T>);
+
+impl<'py, T: Element> NumpyOutput<'py, T> {
+    /// The destination's shape, as NumPy describes it.
+    pub(crate) fn shape(&self) -> &[usize] {
+        self.0.shape()
+    }
+
+    /// The destination's cells as a Rust view; `None` when it has no cell. NumPy
+    /// describes an array of no cell with a start and strides that vouch for nothing
+    /// (`np.empty((3, 0))` steps `(0, 8)`, a reversed one points past its allocation),
+    /// so no Rust view of one is ever formed — there is nothing to write.
+    pub(crate) fn cells(&mut self) -> Option<ndarray::ArrayViewMut2<'_, T>> {
+        if self.0.shape().contains(&0) {
+            return None;
+        }
+        Some(self.0.as_array_mut())
+    }
+}
+
 /// A 2-D NumPy array of exactly `T` as a destination Rust writes in place (`None` for any
 /// other value). A read-only array, one whose start or strides Rust cannot see as `T`
 /// values (unaligned, strides not whole elements), or one two of whose indices reach
 /// one element ([`aliased`]) is refused: the caller asked for its own buffer to be
 /// filled. Any other layout — C or Fortran order, negative or skipping strides — is
 /// written in place.
-pub(crate) fn numpy_output<'py, T: Element>(out: &Bound<'py, PyAny>, what: &str) -> PyResult<Option<PyReadwriteArray2<'py, T>>> {
+pub(crate) fn numpy_output<'py, T: Element>(out: &Bound<'py, PyAny>, what: &str) -> PyResult<Option<NumpyOutput<'py, T>>> {
     let Ok(array) = out.cast::<PyArray2<T>>() else { return Ok(None) };
     let size = std::mem::size_of::<T>() as isize;
     let whole = array.strides().iter().all(|s| s % size == 0);
@@ -220,7 +243,7 @@ pub(crate) fn numpy_output<'py, T: Element>(out: &Bound<'py, PyAny>, what: &str)
             "{what} reaches one element through two indices (a zero or overlapping stride); pass an array that holds every cell once"
         )));
     }
-    Ok(Some(writing))
+    Ok(Some(NumpyOutput(writing)))
 }
 
 /// The `(unit, count)` of a NumPy datetime64 (`kind == "M"`) / timedelta64
@@ -471,6 +494,17 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
         return Err(PyTypeError::new_err(
             "bytes have no volas dtype; decode them to str, or pass a list of integers",
         ));
+    }
+    // Any other sequence of cells (a `deque`, a `range`, a pandas object …) is read
+    // once into a list: every cell rule below — masked scalars, `Decimal`, integers
+    // past int64, mixed int / float, `volas.NA` — is the list's, whichever sequence
+    // carried the cells. A string is one value, not a sequence of characters.
+    if !v.is_instance_of::<PyList>() && !v.is_instance_of::<pyo3::types::PyString>() {
+        if let Ok(sequence) = v.cast::<pyo3::types::PySequence>() {
+            if let Some(list) = applies(sequence.to_list())? {
+                return pyany_to_column(list.as_any());
+            }
+        }
     }
     if let Ok(list) = v.cast::<PyList>() {
         if let Some(normalized) = normalize_masked_scalars(list)? {

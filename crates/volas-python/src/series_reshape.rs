@@ -244,6 +244,9 @@ impl PySeries {
             Some(Index::new(None, volas_core::IndexKind::Range { start: 0, len: h }).map_err(pyerr)?),
         )
         .map_err(pyerr)?;
+        // the index label and the value name are two data columns: one directive
+        // identity each, as for every frame-producing path
+        PyDataFrame::validate_schema(&df)?;
         Ok(Py::new(py, PyDataFrame::plain(df))?.into_any())
     }
 

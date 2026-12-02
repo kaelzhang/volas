@@ -73,6 +73,16 @@ def test_equivalent_physical_owners_rejected_atomically(operation):
     assert f.columns == ['ema:2', 'x']
 
 
+@pytest.mark.parametrize('index, name', [('MACD', 'macd'), ('ema:2', 'EMA:02')])
+def test_series_reset_index_rejects_equivalent_physical_owners(index, name):
+    # The index label and the value name become two data columns: one directive
+    # identity each, as for every other frame-producing path.
+    series = DataFrame({index: [1, 2], 'close': [10., 20.]}).set_index(index)['close'].rename(name)
+    with pytest.raises(ValueError, match='both own directive identity'):
+        series.reset_index()
+    assert series.reset_index(drop=True).to_list() == [10., 20.]
+
+
 @pytest.mark.parametrize('expr', ['ema:2@(EMA:2)', 'EMA:2 + 0'])
 def test_cold_projection_carries_bound_storage_name(expr):
     f = DataFrame({'close': [1., 2., 3.], 'EMA:2': [10., 20., 30.]})

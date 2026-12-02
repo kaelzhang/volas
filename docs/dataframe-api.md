@@ -798,7 +798,8 @@ Write the frame as CSV — a subset of pandas `to_csv`. With a `path` it writes 
 file and returns `None`; with `path=None` it returns the CSV as a `str`.
 
 - **path?** `str | os.PathLike | None = None` the output file; `None` returns a string.
-- **sep?** `str = ','` the field delimiter.
+- **sep?** `str = ','` the field delimiter: one single-byte character other than a
+  quote or a line break (the `read_csv` rule), else `ValueError`.
 - **index?** `bool = True` write the row index as the first column.
 - **header?** `bool = True` write the column-name header row.
 - **na_rep?** `str = ''` the token written for a missing value.
@@ -813,6 +814,14 @@ OHLCV columns; its warm-up rows render as the empty `na_rep`. Pass `columns=` to
 choose exactly what to write — e.g. the raw columns only. Like every bulk read,
 `to_csv` first requires the frame to be fresh: call `fulfill()` after an `append`,
 or it raises while a cached column is stale.
+
+Every shape reads back with `read_csv` (`index_col=0` when the index is written):
+every row, column and missing value, with 0, 1 or more data columns. A record of a
+single empty field — a missing value in a one-column `index=False` export, or the
+header of an unnamed index with no column — is written `""`, as pandas writes it,
+never as an empty line a reader would skip. With `index=False` and no column
+selected there is no field to write, so `to_csv` raises `ValueError` (pandas
+writes empty lines no reader reads back).
 
 ```py
 from volas import DataFrame

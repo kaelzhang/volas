@@ -195,6 +195,32 @@ def test_fill_into_writes_every_destination_without_aliased_cells():
     DataFrame({'a': [], 'b': []}).fill_into(empty)
 
 
+@pytest.mark.parametrize('dtype', ['float32', 'float64'])
+def test_fill_into_checks_the_shape_before_seeing_a_destination_of_no_cell(dtype):
+    # NumPy lays out `(3, 0)` with strides `(0, itemsize)`: no cell, nothing to write,
+    # and the shape — not the layout — decides whether it is the right destination.
+    df = DataFrame({'a': [1.0, 2.0, 3.0]})
+    columns = np.empty((3, 0), dtype=dtype)
+    assert columns.strides[0] == 0
+    df.fill_into(columns, columns=[])
+    with pytest.raises(ValueError, match=r'shape \[3, 0\] does not match'):
+        df.fill_into(columns)
+    rows = np.empty((0, 1), dtype=dtype)
+    DataFrame({'a': []}).fill_into(rows)
+    with pytest.raises(ValueError, match=r'shape \[0, 1\] does not match'):
+        df.fill_into(rows)
+
+
+def test_fill_into_writes_nothing_through_an_empty_destination_of_any_layout():
+    # a reversed empty axis points past its allocation: there is no cell to reach
+    reversed_rows = np.lib.stride_tricks.as_strided(np.zeros(2), shape=(0, 2), strides=(-16, 8), writeable=True)
+    DataFrame({'a': [], 'b': []}).fill_into(reversed_rows)
+    buffer = np.zeros(3)
+    reversed_columns = np.lib.stride_tricks.as_strided(buffer, shape=(3, 0), strides=(8, -8), writeable=True)
+    DataFrame({'a': [1.0, 2.0, 3.0]}).fill_into(reversed_columns, columns=[])
+    assert buffer.tolist() == [0.0] * 3
+
+
 # --- the pickle restore ---------------------------------------------------------------
 
 def state_of(value):

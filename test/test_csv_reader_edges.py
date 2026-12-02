@@ -26,6 +26,25 @@ def test_index_col_false_keeps_every_column_as_data(tmp_path):
         volas.read_csv(path, index_col=True)
     with pytest.raises(TypeError, match='index_col must be a column name or an integer position'):
         volas.read_csv(path, index_col=1.5)
+    with pytest.raises(TypeError, match='masked value is not a position'):
+        volas.read_csv(path, index_col=__import__('numpy').ma.array(0, mask=True))
+
+
+def test_a_file_of_no_record_reads_an_empty_index(tmp_path):
+    # no label to type the index column by: an empty integer index, or an empty
+    # datetime index when the column is parsed as dates
+    path = csv(tmp_path, 'date,close\n')
+    df = volas.read_csv(path, index_col=0)
+    assert df.columns == ['close'] and len(df) == 0 and df.index.dtype == 'int64'
+    dated = volas.read_csv(path, index_col='date', parse_dates=['date'])
+    assert len(dated) == 0 and str(dated.index.dtype).startswith('datetime64')
+
+
+@pytest.mark.parametrize('sep', ['', ';;', '"', '\n', '\r'])
+def test_a_separator_no_file_can_be_read_with_is_rejected(tmp_path, sep):
+    path = csv(tmp_path, 'a\n1\n')
+    with pytest.raises(ValueError, match='single-byte character other than a quote or a line break'):
+        volas.read_csv(path, sep=sep)
 
 
 def test_whitespace_cells_are_text_not_missing(tmp_path):
