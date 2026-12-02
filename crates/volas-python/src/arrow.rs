@@ -8,7 +8,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods, PyTuple};
 use volas_arrow::{
-    column_from_c_capsules_with_copy, column_to_c_data, column_to_c_schema, frame_from_c_stream_with_copy,
+    check_column_request, check_frame_request, column_from_c_capsules_with_copy, column_to_c_data, column_to_c_schema, frame_from_c_stream_with_copy,
     frame_to_c_stream,
 };
 use volas_core::Column;
@@ -30,11 +30,19 @@ pub(crate) fn column_c_schema<'py>(
 }
 
 /// `__arrow_c_array__`: the `(schema, array)` capsule pair. Data is shared zero-copy;
-/// each capsule's destructor releases its struct if the consumer never takes it.
+/// each capsule's destructor releases its struct if the consumer never takes it. A
+/// `requested` schema the column's values are compatible with is served by the native
+/// type (best-effort); an incompatible one raises (`volas_arrow::check_column_request`).
 pub(crate) fn column_c_array<'py>(
     py: Python<'py>,
     col: &Column,
+    requested: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
+    if let Some(requested) = requested {
+        // SAFETY: a named `arrow_schema` capsule's payload, alive across the call;
+        // the check only reads it.
+        unsafe { check_column_request(requested_schema(requested)?, col.dtype()) }.map_err(arrow_err)?;
+    }
     let (array, schema) = column_to_c_data(col).map_err(arrow_err)?;
     let schema_cap = PyCapsule::new_with_value(py, schema, SCHEMA_NAME)?;
     let array_cap = PyCapsule::new_with_value(py, array, ARRAY_NAME)?;
@@ -56,13 +64,21 @@ pub(crate) fn column_from_arrow_obj(obj: &Bound<'_, PyAny>, copy: bool) -> PyRes
 }
 
 /// `__arrow_c_stream__`: one `arrow_array_stream` capsule yielding the frame as a
-/// single `RecordBatch` (every column shared zero-copy).
+/// single `RecordBatch` (every column shared zero-copy). A `requested` schema the
+/// columns are compatible with is served by the native types (best-effort); an
+/// incompatible one raises (`volas_arrow::check_frame_request`).
 pub(crate) fn frame_c_stream<'py>(
     py: Python<'py>,
     names: &[String],
     cols: &[Column],
     height: usize,
+    requested: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyCapsule>> {
+    if let Some(requested) = requested {
+        // SAFETY: a named `arrow_schema` capsule's payload, alive across the call;
+        // the check only reads it.
+        unsafe { check_frame_request(requested_schema(requested)?, names, cols) }.map_err(arrow_err)?;
+    }
     PyCapsule::new_with_value(py, frame_to_c_stream(names, cols, height).map_err(arrow_err)?, STREAM_NAME)
 }
 
@@ -79,6 +95,12 @@ pub(crate) fn frame_from_arrow_obj(obj: &Bound<'_, PyAny>, copy: bool) -> PyResu
     let out = unsafe { frame_from_c_stream_with_copy(ptr, copy) }.map_err(arrow_err)?;
     drop(cap);
     Ok(out)
+}
+
+/// The `ArrowSchema` a consumer passes as `requested_schema`: an `arrow_schema`
+/// capsule, borrowed for the call.
+fn requested_schema(requested: &Bound<'_, PyAny>) -> PyResult<*const volas_arrow::FFI_ArrowSchema> {
+    Ok(capsule_pointer(requested.cast::<PyCapsule>()?, SCHEMA_NAME)?.cast_const().cast())
 }
 
 /// CPython checks the expected name as it retrieves the payload. Reading the

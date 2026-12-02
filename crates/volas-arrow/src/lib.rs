@@ -27,6 +27,7 @@ mod chunks;
 mod export;
 mod ffi;
 mod import;
+mod request;
 mod rows;
 mod stream;
 
@@ -36,6 +37,7 @@ pub use ffi::{
     column_from_c_data_with_copy, column_to_c_data, column_to_c_schema,
 };
 pub use import::{column_from_arrow, column_from_arrow_with_copy};
+pub use request::{check_column_request, check_frame_request};
 pub use stream::{
     columns_from_c_stream, columns_from_c_stream_with_copy, columns_to_c_stream,
     frame_from_c_stream, frame_from_c_stream_with_copy, frame_to_c_stream,

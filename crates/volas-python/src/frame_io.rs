@@ -399,17 +399,19 @@ impl PyDataFrame {
 
     /// Arrow PyCapsule stream protocol — exposes the whole frame to Arrow consumers
     /// (`pa.table(df)`, `pl.from_dataframe(df)`) as a single zero-copy `RecordBatch`.
-    /// `requested_schema` is accepted and ignored (the native dtypes are exported).
+    /// A `requested_schema` capsule is honoured best-effort: a struct with one field per
+    /// column, named as the columns in order, each of a type its column's values can be
+    /// represented in, gets the native dtypes, which the consumer casts; an incompatible
+    /// request (another field count, name or type family) raises `ValueError`.
     #[pyo3(signature = (requested_schema = None))]
     pub(crate) fn __arrow_c_stream__<'py>(
         &self,
         py: Python<'py>,
-        requested_schema: Option<Py<PyAny>>,
+        requested_schema: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyCapsule>> {
-        let _ = requested_schema;
         let view = self.read()?;
         let df = view.as_ref();
-        crate::arrow::frame_c_stream(py, df.names(), df.columns(), df.height())
+        crate::arrow::frame_c_stream(py, df.names(), df.columns(), df.height(), requested_schema.as_ref())
     }
 
     /// Build a volas `DataFrame` from a `pandas.DataFrame` (the inverse of
