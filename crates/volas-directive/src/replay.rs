@@ -102,8 +102,8 @@ pub fn states_at(frame: &DataFrame, name: &str, end: usize) -> Option<(Vec<f64>,
 /// The checkpoint of recursive cached column `name`'s history as of absolute row `at` of
 /// `frame` (a row it holds, or one of its lead's), replayed from the nearest point of it
 /// before `at` the frame keeps — an anchor, its checkpoint, or the history's start in its
-/// rows or its lead's. `None` when the frame keeps none of them before `at`, or the
-/// replay cannot run.
+/// rows or its lead's. `None` when `at` is past the frame's last row, the frame keeps none
+/// of them before `at`, or the replay cannot run.
 pub fn checkpoint_at(frame: &DataFrame, name: &str, at: usize) -> Option<volas_core::Checkpoint> {
     replayed(frame, name, |history| history.at(at))
 }
@@ -165,9 +165,10 @@ impl Replayed<'_> {
         let h = &self.history;
         let spacing = volas_core::dataframe::ANCHOR_SPACING;
         let deferred = crate::exec_resume::prefix::requires_prefix_checkpoint(h.node);
-        // a frame without rows keeps no history; a row before the history's start has none
+        // a frame without rows keeps no history; a row before the history's start, or
+        // past the frame's last row, has none
         let last_row = (h.frame.origin() + h.frame.height()).checked_sub(1)?;
-        if at < h.since {
+        if at < h.since || at > last_row {
             return None;
         }
         let mut from = self.nearest(at);
@@ -312,5 +313,24 @@ mod checkpoint_sharing_tests {
             assert!(std::ptr::eq(&*nearest, frame.computed_checkpoint("ema:5").unwrap()));
             Some(())
         }).unwrap();
+    }
+
+    /// A checkpoint is of a row the frame holds, or one of its lead's: one asked for past
+    /// its last row (up to the last `usize`) is none, never a row count wrapped past it.
+    #[test]
+    fn a_checkpoint_past_the_frames_last_row_is_none() {
+        let close: Vec<f64> = (0..40).map(|i| 100.0 + (i as f64 * 0.7).sin()).collect();
+        for text in ["ema:5", "mavp:2,10,1@close,p"] {
+            let source = DataFrame::new(vec!["close".into(), "p".into()],
+                vec![volas_core::Column::f64(close.clone()), volas_core::Column::f64(vec![4.0; 40])], None).unwrap();
+            let node = crate::parse(text).unwrap();
+            let mut frame = source.clone();
+            frame.set_column(text, crate::execute(&source, &node).unwrap()).unwrap();
+            frame.set_computed(text, std::sync::Arc::new((*node).clone()), crate::lookback::reach(&node));
+            assert!(checkpoint_at(&frame, text, 30).is_some(), "{text}");
+            for at in [40, 41, usize::MAX - 1, usize::MAX] {
+                assert!(checkpoint_at(&frame, text, at).is_none(), "{text} at {at}");
+            }
+        }
     }
 }
