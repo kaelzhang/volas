@@ -59,15 +59,6 @@ def _degree(base, probe, e):
     return int(r) if np.allclose(g, r, atol=1e-6) else None
 
 
-def _appended(data, directive, k=3):
-    n = len(data['close'])
-    frame = DataFrame({c: v[:n - k] for c, v in data.items()})
-    frame.exec(directive, dtype='float64')
-    for i in range(n - k, n):
-        frame.append({c: float(v[i]) for c, v in data.items()})
-    return np.asarray(frame.exec(directive, dtype='float64'), dtype='float64')
-
-
 def _same_bits(a, b):
     return all(x.tobytes() == y.tobytes() or (np.isnan(x) and np.isnan(y)) for x, y in zip(a, b))
 
@@ -88,7 +79,7 @@ def test_a_directive_follows_the_scale_of_its_inputs_at_every_magnitude(directiv
         with np.errstate(all='ignore'):
             wrong = asked & ~(np.isclose(got, want, rtol=1e-6, atol=0) | ((want == 0) & (got == 0)))
         assert not wrong.any(), f'{directive} {which} 2^{e}: row {np.flatnonzero(wrong)[0]} got {got[wrong][0]!r}, want {want[wrong][0]!r}'
-        assert _same_bits(_appended(data, directive), got), f'{directive} {which} 2^{e}: live rows differ from the batch'
+        _assert_paths_match(directive, data, got, len(got) - 3)
 
 
 def test_a_running_total_that_passes_the_range_comes_back():
@@ -99,7 +90,7 @@ def test_a_running_total_that_passes_the_range_comes_back():
     assert list(got[:3]) == [big, 2 * big, 3 * big]
     assert got[3] == np.inf
     assert list(got[4:]) == [3 * big, 2 * big, big, big + 1.0]
-    assert _same_bits(_appended(data, 'obv', 5), got)
+    _assert_paths_match('obv', data, got, len(got) - 5)
 
 
 def test_a_bar_range_below_tas_absolute_zero_is_a_range():

@@ -135,7 +135,9 @@ fn run<const CORRELATION: bool>(x: &[f64], y: &[f64], w: Weights, moment: Moment
     let mut state = State::<f64>::new();
     for (row, (&xi, &yi)) in x.iter().zip(y).enumerate() {
         let present = ordinary(xi) & ordinary(yi);
-        if !present && !is_missing(xi) && !is_missing(yi) {
+        if (!present && !is_missing(xi) && !is_missing(yi))
+            || (present && w.decay != 0.0 && state.near_underflow::<CORRELATION>())
+        {
             extend::<CORRELATION>(&mut out, &x[row..], &y[row..], state.into(), w, moment);
             return out;
         }
@@ -143,6 +145,16 @@ fn run<const CORRELATION: bool>(x: &[f64], y: &[f64], w: Weights, moment: Moment
         out.push(state.read(moment, w));
     }
     out
+}
+
+impl State<f64> {
+    #[inline(always)]
+    fn near_underflow<const CORRELATION: bool>(&self) -> bool {
+        // A nonzero decay is at least 2^-53. Change units while the
+        // carried moments still have a full significand before the next step.
+        let small = |x: f64| x != 0.0 && x.abs() < f64::from_bits((1023 - 958) << 52);
+        small(self.cov) || (CORRELATION && (small(self.vx) || small(self.vy)))
+    }
 }
 
 #[cold]

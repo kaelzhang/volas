@@ -41,14 +41,8 @@ pub fn hv(close: &[f64], period: usize, annualization: f64, origin: usize) -> Ve
 
 /// Batch computation with terminal-state publication.
 pub fn hv_pass<S: crate::pass::StateSink>(close: &[f64], period: usize, annualization: f64, origin: usize, states: &mut S) -> Vec<f64> {
-    let n = close.len();
-    let mut log_return = vec![f64::NAN; n];
-    for i in 1..n {
-        if close[i - 1] > 0.0 && close[i] > 0.0 {
-            log_return[i] = (close[i] / close[i - 1]).ln();
-        }
-    }
-    kernels::rolling_dispersion_pass(&log_return, period, 1, origin, states, |_, s| s * annualization)
+    let returns: Vec<_> = (0..close.len()).map(|i| log_return(close, i)).collect();
+    kernels::rolling_dispersion_pass(&returns, period, 1, origin, states, |_, s| s * annualization)
 }
 
 /// The raw (pre-SMA) Acceleration Band edge for each bar: `high·(1 + 4·(h-l)/(h+l))`
@@ -193,10 +187,17 @@ pub fn boll_band_step(
 /// The one-bar log return of `close` at `i` that [`hv`] takes the deviation of.
 fn log_return(close: &[f64], i: usize) -> f64 {
     if i > 0 && close[i - 1] > 0.0 && close[i] > 0.0 {
-        (close[i] / close[i - 1]).ln()
+        let (now, prior) = (close[i], close[i - 1]);
+        let ratio = now / prior;
+        if ratio.is_normal() { ratio.ln() } else { log_return_wide(now, prior) }
     } else {
         f64::NAN
     }
+}
+
+#[cold]
+fn log_return_wide(now: f64, prior: f64) -> f64 {
+    if now.is_finite() && prior.is_finite() { now.ln() - prior.ln() } else { f64::NAN }
 }
 
 /// [`hv`]'s state after the rows of `close`: the deviation's [`Slide`] of `[Σr, Σr²]`

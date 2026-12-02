@@ -166,6 +166,7 @@ fn rolling_mean_std_each(data: &[f64], period: usize, ddof: usize, origin: usize
                 }
                 if i + 1 >= period {
                     let (mean, c) = spread(p, &sums[0], k, &sums[1]);
+                    clean &= c.is_finite();
                     let (m, d) = mean_std_as_read(&sums[0], mean, c, p, denom);
                     emit(i, m, d);
                 }

@@ -5,14 +5,16 @@
 //! members carry a `*_final_state` / `*_resume` pair like Group A.
 
 use crate::missing;
-use crate::range::Total;
+use crate::range::{Total, Wide, wide_average};
 use crate::raw::kernels;
 
 mod resume;
 mod levels;
 mod swing;
+mod squeeze;
 pub use levels::*;
 pub use swing::*;
+pub use squeeze::*;
 pub use resume::*;
 use resume::{br_terms, vr_volumes};
 
@@ -37,6 +39,18 @@ fn sum_ratios(a: &[f64], b: &[f64], n: usize, scale: f64) -> Vec<f64> {
     (0..a.len()).map(|i| sum_ratio(a[i], b[i], n) * scale).collect()
 }
 
+#[inline(always)]
+fn tiny_ratio(a: f64, b: f64) -> bool {
+    a.is_subnormal() || b.is_subnormal() || (a == 0.0 && b == 0.0)
+}
+
+#[cold]
+fn ratio_of_terms(rows: std::ops::RangeInclusive<usize>, scale: f64, terms: impl Fn(usize) -> [f64; 2]) -> f64 {
+    let a = wide_average(rows.clone().map(|i| Wide::of(terms(i)[0])), 1);
+    let b = wide_average(rows.map(|i| Wide::of(terms(i)[1])), 1);
+    a.div(b).mul(Wide::of(scale)).value()
+}
+
 /// Vortex Indicator (+VI / −VI): `+VM = |high − prev low|`, `−VM = |low − prev high|`;
 /// `+VI = Σₙ(+VM) / Σₙ(TR)`, `−VI = Σₙ(−VM) / Σₙ(TR)`. `plus` selects the +VI line.
 /// Source: StockCharts ChartSchool / Wikipedia — Vortex Indicator.
@@ -44,7 +58,7 @@ pub fn vortex(high: &[f64], low: &[f64], close: &[f64], n: usize, plus: bool, or
     vortex_with([high, low, close], n, plus, origin, false)
 }
 
-/// Vortex from prices with an optional bound on every term and window sum.
+/// Vortex from prices with an optional proof that nonzero inputs lie in the magnitude band.
 pub fn vortex_with([high, low, close]: [&[f64]; 3], n: usize, plus: bool, origin: usize, bounded: bool) -> Vec<f64> {
     let len = high.len();
     let tr = super::tr(high, low, close); // NaN at bar 0
@@ -66,6 +80,10 @@ pub fn vortex_with([high, low, close]: [&[f64]; 3], n: usize, plus: bool, origin
         let (vm, tr) = (mean_vm[i], mean_tr[i]);
         if vm.is_infinite() | tr.is_infinite() {
             vortex_wide([high, low, close], i + 1 - n..=i, n, plus)
+        } else if tiny_ratio(vm, tr) {
+            ratio_of_terms(i + 1 - n..=i, 1.0, |j| {
+                [vortex_movement(high, low, j, plus, 1.0), super::tr_scaled([high[j], low[j], close[j - 1]], 1.0)]
+            })
         } else {
             sum_ratio(vm, tr, n)
         }
@@ -110,6 +128,9 @@ fn brar(len: usize, n: usize, origin: usize, start: usize, terms: impl Fn(usize,
     let (up, down): (Vec<_>, Vec<_>) = (0..len).map(|i| terms(i, 1.0).into()).unzip();
     let (up, down) = (rolling_mean(&up, n, origin), rolling_mean(&down, n, origin));
     up.iter().zip(&down).enumerate().map(|(i, (&a, &b))| {
+        if tiny_ratio(a, b) && n > 0 && i + 1 >= n && i + 1 - n >= start {
+            return ratio_of_terms(i + 1 - n..=i, 100.0, |j| terms(j, 1.0));
+        }
         let [a, b] = if a.is_finite() && b.is_finite() {
             [a, b]
         } else {
@@ -150,7 +171,7 @@ pub fn vr_pass<S: crate::pass::StateSink>(close: &[f64], volume: &[f64], n: usiz
     let (mut a, mut b, mut c) = (states.child(), states.child(), states.child());
     let (muv, mdv, mpv) = (kernels::sma_internal_pass(&uv, n, origin, &mut a), kernels::sma_internal_pass(&dv, n, origin, &mut b), kernels::sma_internal_pass(&pv, n, origin, &mut c));
     states.compose(len, &[&a, &b, &c], |_, _| {});
-    (0..len).map(|i| vr_of([muv[i], mdv[i], mpv[i]], n)).collect()
+    (0..len).map(|i| vr_of([muv[i], mdv[i], mpv[i]], n, i, close, volume)).collect()
 }
 
 /// VR's numerator and denominator from the window means, the sums fitted into range
@@ -167,9 +188,22 @@ fn vr_parts([u, d, p]: [f64; 3], n: usize) -> (f64, f64) {
 /// flat volumes (each sum is its mean times `n`), the one owner for the full
 /// computation and the step.
 #[inline]
-pub(super) fn vr_of(means: [f64; 3], n: usize) -> f64 {
+pub(super) fn vr_of(means: [f64; 3], n: usize, row: usize, close: &[f64], volume: &[f64]) -> f64 {
     let (num, den) = vr_parts(means, n);
-    num / den * 100.0
+    if tiny_ratio(num, den) && n > 0 && row >= n {
+        vr_wide(close, volume, n, row)
+    } else {
+        num / den * 100.0
+    }
+}
+
+#[cold]
+fn vr_wide(close: &[f64], volume: &[f64], n: usize, row: usize) -> f64 {
+    let total = |side| wide_average((row + 1 - n..=row).map(|i| {
+        let v = vr_volumes(close, volume, i);
+        Wide::of(v[side]).add(Wide::new(v[2], -1))
+    }), 1);
+    total(0).div(total(1)).mul(Wide::of(100.0)).value()
 }
 
 /// Coppock Curve = `WMA_w(ROC_long + ROC_short)`, `ROC_p = (C / C₋ₚ − 1) × 100`.
@@ -230,7 +264,7 @@ pub fn relative_vigor_pass<S: crate::pass::StateSink>(open: &[f64],
     relative_vigor_pass_with(open, high, low, close, n, origin, false, states)
 }
 
-/// Batch pass with its original prices known bounded when `bounded` is true.
+/// Batch pass whose original prices are inside the magnitude band when `bounded` is true.
 #[allow(clippy::too_many_arguments)]
 pub fn relative_vigor_pass_with<S: crate::pass::StateSink>(open: &[f64],
     high: &[f64],
@@ -260,7 +294,9 @@ pub fn relative_vigor_pass_with<S: crate::pass::StateSink>(open: &[f64],
 #[inline]
 fn rvi_ratio([num, den]: [f64; 2], [open, high, low, close]: [&[f64]; 4], n: usize, row: usize) -> f64 {
     if num.is_finite() && den.is_finite() {
-        return num / den;
+        return if tiny_ratio(num, den) && n > 0 && row + 1 >= n.saturating_add(3) {
+            rvi_small([open, high, low, close], n, row)
+        } else { num / den };
     }
     let [num, den] = wide_window_means(n, row, 3, |i, scale| {
         let diff = |l: f64, r: f64| missing::term(&[l, r], l * scale - r * scale);
@@ -268,6 +304,18 @@ fn rvi_ratio([num, den]: [f64; 2], [open, high, low, close]: [&[f64]; 4], n: usi
          resume::swma4_at(|j| diff(high[j], low[j]), i)]
     });
     num / den
+}
+
+#[cold]
+fn rvi_small([open, high, low, close]: [&[f64]; 4], n: usize, row: usize) -> f64 {
+    let sum = |left: &[f64], right: &[f64]| {
+        let weights = [1.0, 2.0, 2.0, 1.0];
+        let window = row + 1 - n..=row;
+        wide_average(window.flat_map(|i| weights.into_iter().enumerate().map(move |(lag, weight)| {
+            Wide::difference(left[i - lag], right[i - lag]).mul(Wide::of(weight))
+        })), 1)
+    };
+    sum(close, open).div(sum(high, low)).value()
 }
 
 /// RVI signal line = `swma4(RVI)`. Source: Fidelity / MetaTrader — Relative Vigor Index.
@@ -635,104 +683,6 @@ pub fn ichimoku_with(
         IchimokuLine::SenkouB => shift_forward(&midpoint(senkou_b), kijun),
         IchimokuLine::Chikou => missing::map_terms(close.len(), 0, complete, |i| [close[i]], |_, [c]| c),
     }
-}
-
-/// TTM Squeeze momentum = `linregₙ( C − ((HHₙ + LLₙ)/2 + SMAₙ(C)) / 2 )` (John Carter /
-/// thinkorswim). Source: John Carter / StockCharts — TTM Squeeze.
-pub fn ttm_squeeze_momentum(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize) -> Vec<f64> {
-    ttm_squeeze_momentum_with(high, low, close, n, origin, false)
-}
-
-/// TTM momentum with a proof that the inputs are finite and within the input magnitude limit.
-pub fn ttm_squeeze_momentum_with(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize, bounded: bool) -> Vec<f64> {
-    let len = high.len();
-    let hh = super::hhv(high, n);
-    let ll = super::llv(low, n);
-    let sma = super::ma(close, n, origin);
-    let warmup = n.saturating_sub(1).min(len);
-    let (mut delta, start, bounded) = if bounded && n >= 2 && warmup < len {
-        let (close, ll, sma) = (&close[..len], &ll[..len], &sma[..len]);
-        let delta = crate::range::compose_rows(len, warmup, |i| squeeze_delta(close[i], hh[i], ll[i], sma[i]));
-        // Extrema and means stay within the prices' 2^400 bound. The difference
-        // can reach 2^401, still inside the regression's arithmetic range:
-        // even its cubic-in-period numerator stays below 2^600 on 64-bit hosts.
-        (delta, warmup, true)
-    } else {
-        squeeze_delta_checked(close, &hh, &ll, &sma, warmup)
-    };
-    if start < len {
-        let sub = super::linreg_pass_with(&delta[start..], n, super::LinregLine::Value, origin + start, bounded, &mut ());
-        delta[start..].copy_from_slice(&sub);
-    }
-    delta
-}
-
-#[inline(always)]
-fn squeeze_delta(close: f64, high: f64, low: f64, sma: f64) -> f64 {
-    close - ((high + low) * 0.5 + sma) * 0.5
-}
-
-#[cold]
-#[inline(never)]
-fn squeeze_delta_checked(close: &[f64], hh: &[f64], ll: &[f64], sma: &[f64], warmup: usize) -> (Vec<f64>, usize, bool) {
-    let (delta, maximum) = crate::range::compose_top(hh.len(), warmup,
-        |i| squeeze_delta(close[i], hh[i], ll[i], sma[i]),
-        |i| close[i] - crate::range::midpoint(crate::range::midpoint(hh[i], ll[i]), sma[i]));
-    // Missing inputs can extend the leading NaN run. Linear regression starts
-    // at the first available difference, at its original absolute position.
-    let start = delta.iter().position(|x| !x.is_nan()).unwrap_or(delta.len());
-    (delta, start, maximum <= volas_core::missing::INPUT_MAGNITUDE_LIMIT)
-}
-
-/// TTM Squeeze on/off: `1.0` when the Bollinger Bands (n, `bb_mult`·σ) sit inside the Keltner
-/// Channels (n, `kc_mult`·SMAₙ(TR)), else `0.0`; NaN until both warm up. Source: John Carter /
-/// StockCharts — TTM Squeeze (Carter's original SMA-of-range Keltner).
-pub fn ttm_squeeze_on(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    n: usize,
-    bb_mult: f64,
-    kc_mult: f64,
-    origin: usize,
-) -> Vec<f64> {
-    let len = high.len();
-    let sma = super::ma(close, n, origin);
-    let sd = super::stddev(close, n, 1.0, origin);
-    let tr = super::tr(high, low, close);
-    let atr = kernels::sma_internal(&tr, n, origin); // SMA of TR (skips the leading-NaN tr[0])
-    (0..len).map(|i| {
-        if atr[i].is_infinite() {
-            squeeze_on_wide([high, low, close], i + 1 - n..=i, n, [sma[i], sd[i]], [bb_mult, kc_mult])
-        } else {
-            squeeze_on_value([sma[i], sd[i], atr[i]], [bb_mult, kc_mult])
-        }
-    }).collect()
-}
-
-#[inline]
-fn squeeze_on_value([basis, sd, mean_tr]: [f64; 3], [bb_mult, kc_mult]: [f64; 2]) -> f64 {
-    let bb_u = basis + bb_mult * sd;
-    let bb_l = basis - bb_mult * sd;
-    let kc_u = basis + kc_mult * mean_tr;
-    let kc_l = basis - kc_mult * mean_tr;
-    if bb_u.is_nan() || kc_u.is_nan() {
-        f64::NAN
-    } else if bb_l > kc_l && bb_u < kc_u {
-        1.0
-    } else {
-        0.0
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn squeeze_on_wide(
-    bars: [&[f64]; 3], rows: std::ops::RangeInclusive<usize>, n: usize,
-    [basis, sd]: [f64; 2], factors: [f64; 2],
-) -> f64 {
-    let (tr, scale) = super::tr_window_sum(bars, rows);
-    squeeze_on_value([basis * scale, sd * scale, tr.mean(n as f64)], factors)
 }
 
 /// Supertrend's trailing bands, trend and most recent close.

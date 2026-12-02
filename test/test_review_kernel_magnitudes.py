@@ -1,0 +1,223 @@
+"""Range recovery and cached continuation on the affected kernel families."""
+
+import pickle
+
+import numpy as np
+import pytest
+
+from test.exact import assert_exact
+from test.test_magnitude_robustness import _assert_paths_match, _run
+from volas import DataFrame
+
+
+Q = float.fromhex('0x0.0000000000001p-1022')
+
+
+def _bars(prices, volume=None):
+    close = np.asarray(prices, dtype=float)
+    data = dict(high=close, low=close, close=close)
+    if volume is not None:
+        data['volume'] = np.broadcast_to(volume, close.shape).astype(float)
+    return data
+
+
+def _assert_last(data, directive, expected, *, prefix=None, exact=False):
+    batch = _run(data, directive)
+    if prefix is None:
+        prefix = len(batch) - 1
+    _assert_paths_match(directive, data, batch, prefix)
+    if exact:
+        assert_exact(batch[-1:], np.array([expected], dtype=float), directive)
+    else:
+        np.testing.assert_allclose(batch[-1], expected, rtol=1e-12, atol=0, err_msg=directive)
+    return batch
+
+
+@pytest.mark.parametrize('directive, expected', [
+    ('var:3', 1.8e307), ('stddev:3', np.sqrt(1.8e307)),
+    ('boll.upper:3', 6e153 + 2 * np.sqrt(1.8e307)),
+    ('bbw:3', 4 * np.sqrt(1.8e307) / 6e153), ('correl:3@close,high', 1.),
+])
+def test_dispersion_recovers_an_overflowing_centering_product(directive, expected):
+    data = _bars([1., 9e153, 9e153, 1.])
+    batch = _assert_last(data, directive, expected, prefix=2)
+    np.testing.assert_allclose(batch[2:], expected, rtol=1e-12, atol=0)
+
+
+def test_money_flow_recovers_an_overflowing_subtotal_after_append():
+    d = 'mfi:2'
+    data = _bars([1., 2., 3., 4., 5.], 2. ** 1021)
+    live = DataFrame({name: values[:-1] for name, values in data.items()})
+    live[d]
+    restored = pickle.loads(pickle.dumps(live))
+    restored.append({name: float(values[-1]) for name, values in data.items()})
+    batch = _run(data, d)
+    assert_exact(restored[d].to_numpy(dtype='float64'), batch, 'restored cache')
+    assert_exact(batch, np.array([np.nan, np.nan, 100., 100., 100.]))
+    _assert_paths_match(d, data, batch, 3)
+
+
+def test_money_flow_does_not_infer_direction_from_an_overflowing_first_typical_price():
+    data = dict(high=np.array([1e308, .5e308]), low=np.array([1e308, .5e308]),
+                close=np.array([-1.5e308, .5e308]), volume=np.array([1., 1e-100]))
+    batch = _assert_last(data, 'mfi:1', 100., exact=True)
+    longer = {name: np.append(values, np.nan) for name, values in data.items()}
+    assert_exact(_run(longer, 'mfi:1')[:2], batch)
+
+
+def test_vwma_recovers_an_overflowing_volume_sum():
+    data = _bars(np.arange(1., 6.) * 1e-290, 1e308)
+    batch = _assert_last(data, 'vwma:3', 4e-290, prefix=2)
+    np.testing.assert_allclose(batch[2:], np.arange(2., 5.) * 1e-290, rtol=1e-12, atol=0)
+
+
+@pytest.mark.parametrize('exponent', [-538, -700])
+@pytest.mark.parametrize('directive', ['vwma:2', 'mfi:2'])
+def test_weighted_indicators_recover_a_subnormal_or_underflowing_product(directive, exponent):
+    scale = 2. ** exponent
+    data = _bars(np.array([1., 4., 2., 3.]) * scale, scale * np.array([1., 2., 1., 1.]))
+    expected = 2.5 * scale if directive.startswith('vwma') else 60.
+    _assert_last(data, directive, expected, prefix=2)
+
+
+@pytest.mark.parametrize('directive, x, y', [
+    ('correl:2@close,open', [1e308, 1e308], [1., 2.]),
+    ('correl:2@close,open', [1., 2.], [1e308, 1e308]),
+    ('beta:2@close,open', [1., 2., 4.], [1e-308, 1., 1.5e308]),
+    ('beta:2@close,open', [1e-308, 1., 1e308], [1., 2., 5.]),
+])
+def test_constant_pair_has_zero_directive_dispersion_even_when_sums_overflow(directive, x, y):
+    _assert_last(dict(close=np.asarray(x), open=np.asarray(y)), directive, 0., exact=True)
+
+
+@pytest.mark.parametrize('mult, high, low, prices, scale', [
+    ('2,1.5', 1.875, 1.125, [1.25, 1.75, 1.875, 1.25, 1.75], 2. ** 1023),
+    ('1e308,1.5e308', 7., 1., [1.25, 6.25, 6.75, 1.25, 6.25], 1.),
+])
+def test_squeeze_compares_bands_before_unrepresentable_boundaries(mult, high, low, prices, scale):
+    data = dict(high=np.full(5, high * scale), low=np.full(5, low * scale),
+                close=np.asarray(prices) * scale)
+    batch = _assert_last(data, f'ttm_squeeze.on:3,{mult}', 1., prefix=3, exact=True)
+    assert_exact(batch, np.array([np.nan, np.nan, np.nan, 1., 1.]))
+
+
+@pytest.mark.parametrize('width', [Q, 20 * Q, 81 * Q])
+@pytest.mark.parametrize('directive', ['stochf.k:1,1', 'stochf.k:2,1'])
+def test_stochastic_keeps_subnormal_width(width, directive):
+    data = _bars([np.finfo(float).tiny + width] * 4)
+    data['low'] = np.full(4, np.finfo(float).tiny)
+    _assert_last(data, directive, 100., prefix=2, exact=True)
+
+
+def test_cci_keeps_subnormal_mean_deviation():
+    _assert_last(_bars([0., 20 * Q, 0., 20 * Q]), 'cci:2', 1. / 0.015, prefix=2)
+
+
+def test_stochastic_momentum_keeps_its_subnormal_half_width():
+    data = _bars([Q] * 4)
+    data['low'] = np.zeros(4)
+    _assert_last(data, 'stoch_momentum:1,1', 100., prefix=2, exact=True)
+
+
+@pytest.mark.parametrize('directive', ['rsi:1', 'cmo:1', 'tsi:1,1'])
+def test_period_one_oscillator_leaves_its_historical_large_scale(directive):
+    _assert_last(_bars([1e308, -1e308, 0., 1e-310]), directive, 100., prefix=2, exact=True)
+
+
+@pytest.mark.parametrize('directive', [
+    'ht_trendline', 'mama', 'mama.fama', 'ma:30,7', 'mavp:2,2,7@close,periods',
+])
+def test_hilbert_can_emit_subnormals_after_a_large_prefix(directive):
+    close = np.array([1e308] + [1e-310] * 20_000)
+    data = {'close': close, 'periods': np.full(len(close), 2.)}
+    batch = _assert_last(data, directive, 1e-310, exact=True)
+    if directive == 'ht_trendline':
+        assert_exact(batch[100:101], np.array([1e-310]))
+
+
+def test_historical_volatility_keeps_finite_logs_of_wide_price_ratios():
+    expected = 400 * np.log(10.) * np.sqrt(2.)
+    _assert_last(_bars([1e-200, 1e200, 1e-200]), 'hv:2,1d,1', expected)
+
+
+@pytest.mark.parametrize('directive', ['sar', 'sarext'])
+def test_sar_compares_both_bootstrap_differences_in_range(directive):
+    normal = dict(high=np.array([-1.25, 1.375, 1., 1.]),
+                  low=np.array([1.5, -1.5, -1.25, -1.]))
+    data = {name: np.ldexp(values, 1023) for name, values in normal.items()}
+    expected = np.ldexp(_run(normal, directive), 1023)
+    got = _assert_last(data, directive, expected[-1], prefix=2, exact=True)
+    assert_exact(got, expected)
+
+
+def test_keltner_width_recovers_a_product_that_underflows_before_division():
+    data = dict(high=np.full(4, 2e-200), low=np.full(4, 1e-200), close=np.full(4, 1.5e-200))
+    _assert_last(data, 'kcw:1,1,1e-200', 4. / 3. * 1e-200, prefix=2)
+
+
+@pytest.mark.parametrize('line', ['upper', 'lower'])
+def test_keltner_zero_multiplier_preserves_the_unscaled_basis(line):
+    basis = 2. ** -1050
+    data = dict(high=np.full(4, 1.5e308), low=np.full(4, -1.5e308), close=np.full(4, basis))
+    _assert_last(data, f'keltner.{line}:1,1,0', basis, prefix=2, exact=True)
+
+
+def test_swing_index_keeps_a_ratio_that_underflows_before_multiplication():
+    data = dict(open=np.zeros(4), low=np.zeros(4), close=np.array([0., 0., 0., 1e-125]),
+                high=np.full(4, 1e200))
+    _assert_last(data, 'asi:1e-108', 7.5e-16, prefix=2)
+
+
+def test_squeeze_regression_keeps_a_delta_wider_than_float64():
+    close = np.array([1.5e308] * 6 + [-1.5e308])
+    _assert_last(_bars(close), 'ttm_squeeze:4', -1.3125e308, prefix=5)
+
+
+def test_center_of_gravity_keeps_a_subnormal_sum_after_large_cancellation():
+    _assert_last(_bars([Q, 1e308, -1e308]), 'cog:3', -np.inf, exact=True)
+
+
+def test_marubozu_keeps_the_subnormal_shadow_threshold():
+    prices = np.array([2 * Q] * 10 + [20 * Q] * 2)
+    data = dict(open=np.zeros(12), low=np.zeros(12), high=prices, close=prices)
+    _assert_last(data, 'cdl.marubozu', 100., prefix=10, exact=True)
+
+
+@pytest.mark.parametrize('line', ['plus', 'minus'])
+def test_vortex_does_not_round_the_two_window_means_before_the_ratio(line):
+    _assert_last(_bars([Q, 2 * Q, 2 * Q, 2 * Q]), f'vortex.{line}:3', 1., prefix=2, exact=True)
+
+
+def test_brar_does_not_round_the_two_window_means_before_the_ratio():
+    data = dict(open=np.full(3, Q), high=np.array([2 * Q, Q, Q]), low=np.array([0., Q, Q]))
+    _assert_last(data, 'brar.ar:3', 100., exact=True)
+
+
+def test_volume_ratio_keeps_half_weight_on_the_smallest_positive_volume():
+    _assert_last(_bars([1., 1., 1.], Q), 'vr:1', 100., exact=True)
+
+
+def test_relative_vigor_does_not_round_weighted_price_differences_before_the_ratio():
+    data = dict(high=np.array([0., 0., 0., Q]), close=np.array([0., 0., 0., Q]),
+                low=np.zeros(4), open=np.zeros(4))
+    _assert_last(data, 'relative_vigor:1', 1., exact=True)
+
+
+@pytest.mark.parametrize('method, expected', [('std', 7.442974654445252e-164), ('corr', 1.)])
+def test_exponentially_weighted_moments_retain_decayed_magnitudes(method, expected):
+    prices = np.array([0.] + [1e-100] * 420)
+    close = DataFrame({'close': prices})['close']
+    window = close.ewm(alpha=.5, adjust=False)
+    actual = window.std() if method == 'std' else window.corr(close)
+    np.testing.assert_allclose(actual.to_numpy()[-1], expected, rtol=1e-12, atol=0)
+
+
+@pytest.mark.parametrize('window', ['rolling', 'expanding'])
+@pytest.mark.parametrize('x, y, expected', [
+    ([1e154, 3e154, 1e154, 3e154], [1e154, 3e154, 1e154, 3e154], 1e308 * (4. / 3.)),
+    ([1.5e308, -1.5e308, 1.5e308], [1., 1., 1.], 0.),
+])
+def test_window_covariance_recovers_an_unrepresentable_intermediate(window, x, y, expected):
+    frame = DataFrame(dict(x=x, y=y))
+    rolling = frame['x'].rolling(len(x)) if window == 'rolling' else frame['x'].expanding()
+    np.testing.assert_allclose(rolling.cov(frame['y']).to_numpy()[-1], expected, rtol=1e-12, atol=0)

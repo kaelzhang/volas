@@ -47,13 +47,7 @@ impl Wide {
     /// Apply a homogeneous operation at a common scale. A non-finite
     /// significand already represents an IEEE special value.
     pub(crate) fn combine(self, other: Self, read: impl FnOnce(f64, f64) -> f64) -> Self {
-        let power = if self.significand == 0.0 {
-            other.power
-        } else if other.significand == 0.0 {
-            self.power
-        } else {
-            self.power.max(other.power)
-        };
+        let power = self.common_power(other);
         Self::new(read(self.at(power), other.at(power)), power)
     }
 
@@ -63,6 +57,21 @@ impl Wide {
 
     pub(crate) fn value(self) -> f64 {
         self.at(0)
+    }
+
+    pub(crate) fn is_zero(self) -> bool {
+        self.significand == 0.0
+    }
+
+    pub(crate) fn less_than(self, other: Self) -> bool {
+        let power = self.common_power(other);
+        self.at(power) < other.at(power)
+    }
+
+    fn common_power(self, other: Self) -> i32 {
+        if self.is_zero() { other.power }
+        else if other.is_zero() { self.power }
+        else { self.power.max(other.power) }
     }
 
     /// Decode a continuation word pair. Public resume entry points can receive
@@ -96,6 +105,13 @@ impl Wide {
 #[cold]
 #[inline(never)]
 pub(crate) fn wide_mean(terms: impl Iterator<Item = Wide>, n: usize) -> f64 {
+    wide_average(terms, n).value()
+}
+
+/// Keep the exponent of the expansion's result for a later product or quotient.
+#[cold]
+#[inline(never)]
+pub(crate) fn wide_average(terms: impl Iterator<Item = Wide>, n: usize) -> Wide {
     let mut partials: Vec<Wide> = Vec::new();
     let mut special = 0.0;
     for mut term in terms {
@@ -137,11 +153,11 @@ pub(crate) fn wide_mean(terms: impl Iterator<Item = Wide>, n: usize) -> f64 {
         }
     }
     if !special.is_finite() {
-        return special;
+        return Wide::of(special);
     }
-    let Some(top) = partials.last() else { return 0.0 };
+    let Some(top) = partials.last() else { return Wide::of(0.0) };
     let sum = Csum::of(partials.iter().map(|value| value.at(top.power)));
-    shift(sum.mean(n as f64), top.power)
+    Wide::new(sum.mean(n as f64), top.power)
 }
 
 /// Repair only windows that could not be read by the ordinary internal SMA.

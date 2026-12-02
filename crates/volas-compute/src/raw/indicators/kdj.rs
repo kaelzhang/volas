@@ -119,7 +119,8 @@ pub fn kdj_final_state(
 /// `base·prev + alpha·x` step as [`kernels::ewma_with_init`], while RSV is recomputed over the
 /// windowed `high/low/close` tail `[from - period_rsv + 1, n)` (a windowed min/max gives the
 /// identical value to the full series). `None` when there is not a full RSV window before
-/// `from` (`from + 1 < period_rsv`), `from` is out of range, or the state is too short.
+/// `from` (`from + 1 < period_rsv`), any period is zero, `from` is out of range, or
+/// the state is too short.
 #[allow(clippy::too_many_arguments)]
 /// Appends rows `[from, n)` to `out` and returns the carried state.
 pub fn kdj_resume(
@@ -135,7 +136,7 @@ pub fn kdj_resume(
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     let n = close.len();
-    if period_rsv == 0 || from == 0 || from > n || from + 1 < period_rsv || state.is_empty() {
+    if period_rsv == 0 || period_k == 0 || period_d == 0 || from == 0 || from > n || from + 1 < period_rsv || state.is_empty() {
         return None;
     }
     let lo = from + 1 - period_rsv;

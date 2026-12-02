@@ -1,11 +1,11 @@
 //! Binding a batch kernel that publishes its own terminal continuation states.
 use crate::{complete::BoundCommand, exec::{arg_f64, arg_usize}, operands::{Operands, Read}};
 use volas_compute::{pass::KernelPass, raw::{indicators as ind, kernels}};
+use volas_core::missing::InputFact;
 
 /// Run recursive batch kernels once, over exactly the recorded complete inputs.
 pub(super) fn recursive_pass(df: &volas_core::DataFrame, cmd: &BoundCommand, marks: &[usize]) -> Option<super::states::WithAnchors> {
     use volas_compute::missing::{CompleteRows, Input};
-    use volas_core::missing::InputFact;
     let ops = Operands::new(df, cmd.series);
     ops.probe();
     super::initial_state::state_of(&ops, cmd);
@@ -105,7 +105,8 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
         ("vwma", _) => {
             let x = close()?;
             let v = ops.f64(1, "volume").ok()?;
-            KernelPass::run_marked(marks, |s| ind::vwma_pass(&x, &v, p(0), origin, s))
+            let within_band = ops.input_fact_with_floor() == Some(InputFact::WithinBand);
+            KernelPass::run_marked(marks, |s| ind::vwma_pass_with(&x, &v, p(0), origin, within_band, s))
         }
         ("var" | "stddev", _) => {
             let x = close()?;
@@ -124,7 +125,7 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
             let l = ops.f64(1, "low").ok()?;
             let c = ops.f64(2, "close").ok()?;
             let v = ops.f64(3, "volume").ok()?;
-            KernelPass::run_marked(marks, |s| ind::mfi_pass_with(&h, &l, &c, &v, p(0), origin, ops.known_input_fact(), s))
+            KernelPass::run_marked(marks, |s| ind::mfi_pass_with(&h, &l, &c, &v, p(0), origin, ops.input_fact_with_floor(), s))
         }
         ("accbands", Some(band)) => {
             let h = ops.f64(0, "high").ok()?;
@@ -185,8 +186,8 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
                 KernelPass::run_marked(marks, |s| ind::wvad_pass_with(&o, &h, &l, &c, &v, p(0), origin, ops.input_fact_with_floor(), s))
             } else {
                 KernelPass::run_marked(marks, |s| match (cmd.name, sub) {
-                    ("relative_vigor", None) => ind::relative_vigor_pass_with(&o, &h, &l, &c, p(0), origin, ops.all_bounded(), s),
-                    ("relative_vigor", _) => ind::relative_vigor_signal_pass_with(&o, &h, &l, &c, p(0), origin, ops.all_bounded(), s),
+                    ("relative_vigor", None) => ind::relative_vigor_pass_with(&o, &h, &l, &c, p(0), origin, ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand), s),
+                    ("relative_vigor", _) => ind::relative_vigor_signal_pass_with(&o, &h, &l, &c, p(0), origin, ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand), s),
                     ("dkx", None) => ind::dkx_pass(&o, &h, &l, &c, origin, s),
                     _ => ind::dkx_ma_pass(&o, &h, &l, &c, p(0), origin, s),
                 })

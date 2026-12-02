@@ -50,12 +50,17 @@ fn fastk<const BOUNDED: bool>(close: f64, hh: f64, ll: f64) -> f64 {
     let (hh, ll) = (canonical_zero(hh), canonical_zero(ll));
     let read = |delta, width| {
         // `ta_STOCHF.c`'s order: the range in percent points first, then the quotient.
-        let diff = width / 100.0;
-        if diff != 0.0 { delta / diff } else { 0.0 }
+        let diff: f64 = width / 100.0;
+        if diff.abs() < f64::MIN_POSITIVE { fastk_small_width(delta, width) } else { delta / diff }
     };
     let (delta, width) = (close - ll, hh - ll);
     if BOUNDED { read(delta, width) }
     else { crate::range::read_span([close, hh, ll], delta, width, read) }
+}
+
+#[cold]
+fn fastk_small_width(delta: f64, width: f64) -> f64 {
+    if width == 0.0 { 0.0 } else { crate::range::ratio_product(delta, width, 100.0) }
 }
 
 fn stoch_fastk_small_window<const BOUNDED: bool, const COMPLETE: bool>(

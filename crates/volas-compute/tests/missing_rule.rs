@@ -439,7 +439,7 @@ fn a_resume_continues_over_the_complete_rows() {
         x[2], x[3], from, st.try_into().unwrap(), out).into_option());
     resume("adosc_resume", &[&d.high[..], &d.low[..], &d.close[..], &d.volume[..]], &|x|
         raw::adosc_final_state(x[0], x[1], x[2], x[3], 3, 6), &|x, from, st, out|
-        ind::adosc_resume(x[0], x[1], x[2], x[3], 3, 6, from, st, out).into_option(), &|x, from, st, out| raw::adosc_resume(x[0], x[1], x[2], x[3], 3, 6, from, st.try_into().unwrap(), out).into_option());
+        ind::adosc_resume(x[0], x[1], x[2], x[3], 3, 6, from, st, out).into_option(), &|x, from, st, out| raw::adosc_resume(x[0], x[1], x[2], x[3], 3, 6, from, st, out).into_option());
     resume("adx_resume", &[&d.high[..], &d.low[..], &d.close[..]], &|x|
         raw::adx_final_state(x[0], x[1], x[2], 5), &|x, from, st, out| ind::adx_resume(x[0],
         x[1], x[2], 5, from, st, out).into_option(), &|x, from, st, out| raw::adx_resume(x[0], x[1],

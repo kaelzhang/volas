@@ -386,23 +386,22 @@ fn width_value(atr: Atr, ema: f64, mult: f64) -> f64 {
 pub fn kcw_value(ema: f64, atr: f64, mult: f64) -> f64 {
     if ema == 0.0 { return f64::NAN; }
     let factor = 2.0 * mult;
-    let product = atr * factor;
-    if product.is_finite() { product / ema } else { kcw_value_wide(ema, atr, mult, factor) }
+    let product = range::checked_product(atr, factor);
+    if product.is_finite() { product / ema } else { kcw_value_wide(ema, atr, mult) }
 }
 
 #[cold]
 #[inline(never)]
-fn kcw_value_wide(ema: f64, atr: f64, mult: f64, factor: f64) -> f64 {
-    if factor.is_infinite() && mult.is_finite() {
-        use range::Wide;
-        Wide::of(atr).mul(Wide::new(mult, 1)).div(Wide::of(ema)).value()
-    } else {
-        range::product_ratio(atr, factor, ema)
-    }
+fn kcw_value_wide(ema: f64, atr: f64, mult: f64) -> f64 {
+    use range::Wide;
+    Wide::of(atr).mul(Wide::new(mult, 1)).div(Wide::of(ema)).value()
 }
 
 #[inline]
 pub(crate) fn band_value(atr: Atr, ema: f64, multiplier: f64) -> f64 {
+    if multiplier == 0.0 && atr.0 < 0.0 {
+        return ema;
+    }
     atr.read_band(ema, |a, e| {
         let band = e + multiplier * a;
         if band.is_finite() {

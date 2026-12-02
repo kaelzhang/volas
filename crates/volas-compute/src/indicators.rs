@@ -216,7 +216,7 @@ on_complete_rows! { resume:
     crsi_resume(close; rp: usize, sp: usize, rank: usize; from, state) -> Option<Vec<f64>>;
     stoch_momentum_resume(high, low, close; k: usize, d: usize, signal: Option<usize>; from, state) -> Option<Vec<f64>>;
     ad_resume(high, low, close, volume; ; from, state) -> Vec<f64> = total;
-    adosc_resume(high, low, close, volume; fast: usize, slow: usize; from, state) -> Vec<f64> = total;
+    adosc_resume(high, low, close, volume; fast: usize, slow: usize; from, state) -> Option<Vec<f64>>;
     adx_resume(high, low, close; period: usize; from, state) -> Option<Vec<f64>>;
     adxr_resume(high, low, close; period: usize; from, state) -> Option<Vec<f64>>;
     asi_resume(open, high, low, close; t: f64; from, state) -> Vec<f64> = total;

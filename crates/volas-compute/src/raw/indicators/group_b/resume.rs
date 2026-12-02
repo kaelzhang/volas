@@ -341,6 +341,6 @@ pub fn vr_step(close: &[f64], volume: &[f64], n: usize, row: usize, state: &[f64
         let term = |j: usize| vr_volumes(close, volume, j)[k];
         *mean = kernels::sma_internal_step(n, row, term, &state[k * S..(k + 1) * S], &mut next[k * S..(k + 1) * S])?;
     }
-    Some(super::vr_of(means, n))
+    Some(super::vr_of(means, n, row, close, volume))
 }
 }

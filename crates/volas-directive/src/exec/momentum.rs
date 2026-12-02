@@ -193,7 +193,7 @@ pub(super) fn dispatch(
             let high = ops.f64(1, "high")?;
             let low = ops.f64(2, "low")?;
             let close = ops.f64(3, "close")?;
-            let entry = ind::candle_pattern_with_input_fact(pat, ops.input_fact());
+            let entry = ind::candle_pattern_with_input_fact(pat, ops.input_fact_with_floor());
             let (pattern, _) = match entry {
                 Some(p) => p,
                 None => unreachable!("candle pattern validated by command_spec"), // LCOV_EXCL_LINE
@@ -247,7 +247,7 @@ pub(super) fn dispatch(
                 &volume,
                 arg_usize(args, 0),
                 ops.origin(),
-                ops.input_fact(),
+                ops.input_fact_with_floor(),
                 &mut (),
             ))
         }

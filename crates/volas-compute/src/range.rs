@@ -37,7 +37,7 @@
 use crate::accum::{Accumulator, Exact};
 
 mod wide;
-pub(crate) use wide::{Wide, repair_wide_means, wide_mean};
+pub(crate) use wide::{Wide, repair_wide_means, wide_average, wide_mean};
 
 /// `rows` divided by the binade of their largest magnitude (which lands in `[1, 2)`),
 /// and that power of two.
@@ -315,6 +315,19 @@ pub(crate) fn difference_sums<const K: usize>(
 pub(crate) fn fitted<const TERMS: usize, const K: usize>(reads: [f64; K]) -> [f64; K] {
     let scale = const { fit(TERMS) };
     reads.map(|x| x * scale)
+}
+
+/// A product admitted to a plain running sum. A subnormal product of two
+/// nonzero operands may have lost precision or rounded to zero. Mark it for
+/// recovery from the original operands, just as an overflowing product is.
+#[inline(always)]
+pub(crate) fn checked_product(a: f64, b: f64) -> f64 {
+    let product = a * b;
+    if product.abs() < f64::MIN_POSITIVE && a != 0.0 && b != 0.0 {
+        f64::NAN
+    } else {
+        product
+    }
 }
 
 /// Read a scale-free statistic of two differences, preserving each formula's
