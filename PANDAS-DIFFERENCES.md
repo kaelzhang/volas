@@ -25,6 +25,7 @@ This document explains:
 | Missing → dtype change | implicit and silent | never internal; only at an explicit export boundary |
 | Datetime storage | `datetime64[ns]` (`i64`) | `i64` UTC epoch-ns (never funneled through `f64`) |
 | `df[name]` for a name that is no column | `KeyError` | a directive is tried: neither a column nor a built-in command raises `DirectiveValueError` (a `ValueError`) |
+| Relative Vigor Index | no built-in indicator | batch calculation and append both recover the ratio when cancellation rounds both means to zero. [Relative Vigor Index](docs/indicators-volas.md#user-content-indicator-relative_vigor) |
 | A `timedelta64` array as a column | a `timedelta64[ns]` column | raises `TypeError` — there is no timedelta dtype |
 
 The rest of this document is the *why* behind that table.
