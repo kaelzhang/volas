@@ -1,7 +1,7 @@
-"""Run existing Cargo budgets with CPython's embed flags.
+"""Run all volas-python library unit tests with CPython's embed flags.
 
-No extension feature changes: only this test executable links the C initializer.
-The tests observe deterministic buffer facts and snapshot allocations.
+Only this test executable links the C initializer. The extension build shares
+its feature set and keeps the extension-module link mode.
 """
 import hashlib
 import json
@@ -26,12 +26,13 @@ def check_discovered(output):
     found = set(re.findall(r'^(\S+): test$', output, re.MULTILINE))
     if not REQUIRED <= found:
         raise RuntimeError(f'required budget tests not discovered: {sorted(REQUIRED - found)}')
+    return found
 
 
-def check_executed(output):
+def check_executed(output, expected):
     passed = set(re.findall(r'^test (\S+) \.\.\. ok$', output, re.MULTILINE))
-    if not REQUIRED <= passed:
-        raise RuntimeError(f'required budget tests not executed and passed: {sorted(REQUIRED - passed)}')
+    if not expected <= passed:
+        raise RuntimeError(f'required binding tests not executed and passed: {sorted(expected - passed)}')
 
 
 def run(args, owned=None):
@@ -90,10 +91,10 @@ def main():
     target.mkdir(parents=True, exist_ok=True)
     env = interpreter_environment()
     executable = build(env, target)
-    check_discovered(run([executable, 'entry_budget::', '--list'], owned=env))
-    output = run([executable, 'entry_budget::', '--test-threads=1', '--nocapture'], owned=env)
+    expected = check_discovered(run([executable, '--list'], owned=env))
+    output = run([executable, '--test-threads=1', '--nocapture'], owned=env)
     print(output, flush=True)
-    check_executed(output)
+    check_executed(output, expected)
 
 
 if __name__ == '__main__':
