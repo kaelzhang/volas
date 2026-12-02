@@ -28,7 +28,7 @@ else:
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "THIRD-PARTY-LICENSES.txt"
 ROOT_CRATE = "volas-python"
-LICENSE_FILE = re.compile(r"(LICEN[CS]E|COPYING|NOTICE|UNLICENSE)([-_.][A-Za-z0-9.-]*)?", re.IGNORECASE)
+LICENSE_FILE = re.compile(r"(LICEN[CS]E|COPYING|NOTICE|UNLICENSE)([-_.][A-Za-z0-9._-]*)?", re.IGNORECASE)
 
 
 def metadata() -> dict:

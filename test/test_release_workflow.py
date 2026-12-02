@@ -8,7 +8,6 @@ place an upload happens: `make publish` / `make upload` refuse, and
 """
 
 import json
-import os
 from pathlib import Path
 import re
 import shlex
@@ -193,10 +192,17 @@ volas-path = { path = "../volas-path", version = "2.1" }
     assert rewrite(original, "4.0.0") == original.replace('"3.0.4"', '"4.0.0"')
 
 
-def make(*args, env=None):
+def run_release_recipe(declaration, *args, env):
+    # Feed the real recipe to a differently named test target. The caller
+    # supplies an empty home and only recording substitutes for the uploaders.
+    source = (ROOT / "Makefile").read_text()
+    original = f"\n{declaration}:\n"
+    assert source.count(original) == 1
     return subprocess.run(
-        ["make", *args, "PYTHON=" + sys.executable], cwd=ROOT, env=env,
-        capture_output=True, text=True,
+        [shutil.which("make"), "-f", "-", "test-release-recipe", *args,
+         "PYTHON=" + sys.executable, f"BUILD_DRIVER={ROOT / 'scripts/build_env.py'}",
+         "BUILD_ARTIFACTS=unused", "BENCH_STAMP=unused"], cwd=ROOT, env=env,
+        input=source.replace(original, "\ntest-release-recipe:\n"), capture_output=True, text=True,
     )
 
 
@@ -215,9 +221,12 @@ def test_local_pypi_uploads_are_refused(target, tmp_path):
     uploader.chmod(0o755)
     home = tmp_path / "home"
     home.mkdir()
-    env = dict(os.environ, HOME=str(home), PYTHONPATH=str(tmp_path), BUILD_ARTIFACTS=str(tmp_path / "build"),
-               PATH=str(bin_dir) + os.pathsep + os.environ["PATH"])
-    result = make(target, env=env)
+    env = {"HOME": str(home), "PYTHONPATH": str(tmp_path), "BUILD_ARTIFACTS": str(tmp_path / "build"),
+           "PATH": str(bin_dir), "CARGO_NET_OFFLINE": "true"}
+    source = (ROOT / "Makefile").read_text()
+    declaration = next(line[:-1] for line in source.splitlines()
+                       if line.endswith(":") and target in line[:-1].split())
+    result = run_release_recipe(declaration, env=env)
     assert result.returncode != 0
     assert "publishes only from .github/workflows/release.yml" in result.stderr
     assert "build_release.py" not in result.stdout + result.stderr
@@ -235,31 +244,34 @@ def fake_cargo(tmp_path):
     home.mkdir()
     env = {
         "HOME": str(home),
-        "PATH": str(tmp_path) + os.pathsep + os.defpath,
+        "PATH": str(tmp_path),
         "CARGO_NET_OFFLINE": "true",
     }
     return env, record
 
 
+RELEASE_REF = "kaelzhang/volas/.github/workflows/release.yml@refs/tags/4.0.0"
+
+
 def test_crates_upload_only_inside_the_release_workflow(fake_cargo):
     env, record = fake_cargo
-    refused = make("cargo-publish", env=env)
+    refused = run_release_recipe("cargo-publish", env=env)
     assert refused.returncode != 0 and "publishes only from" in refused.stderr
     assert not record.exists()
     other = dict(env, GITHUB_WORKFLOW_REF="kaelzhang/volas/.github/workflows/ci.yml@refs/tags/4.0.0")
-    assert make("cargo-publish", env=other).returncode != 0 and not record.exists()
-    release = dict(env, GITHUB_WORKFLOW_REF="kaelzhang/volas/.github/workflows/release.yml@refs/tags/4.0.0")
-    assert make("cargo-publish", env=release).returncode == 0
+    assert run_release_recipe("cargo-publish", env=other).returncode != 0 and not record.exists()
+    release = dict(env, GITHUB_WORKFLOW_REF=RELEASE_REF)
+    assert run_release_recipe("cargo-publish", env=release).returncode == 0
     calls = record.read_text().splitlines()
     assert len(calls) == 7 and all(c.startswith("publish -p ") and c.endswith("--locked") for c in calls)
     assert calls[-1] == "publish -p volas --locked"
 
 
-def test_a_dry_run_uploads_nothing_and_runs_anywhere(fake_cargo):
+def test_dry_run_verifies_unpublished_workspace_dependencies_together(fake_cargo):
     env, record = fake_cargo
-    assert make("cargo-publish", "DRY=1", env=env).returncode == 0
-    calls = record.read_text().splitlines()
-    assert len(calls) == 7 and all(c.endswith("--locked --dry-run") for c in calls)
+    result = run_release_recipe("cargo-publish", "DRY=1", env=env)
+    assert result.returncode == 0, result.stderr
+    assert record.read_text().splitlines() == ["publish --workspace --locked --dry-run"]
 
 
 def test_crates_are_published_after_their_workspace_dependencies(fake_cargo):
@@ -277,7 +289,7 @@ def test_crates_are_published_after_their_workspace_dependencies(fake_cargo):
     }
 
     env, record = fake_cargo
-    result = make("cargo-publish", "DRY=1", env=env)
+    result = run_release_recipe("cargo-publish", env=dict(env, GITHUB_WORKFLOW_REF=RELEASE_REF))
     assert result.returncode == 0, result.stderr
     calls = [call.split() for call in record.read_text().splitlines()]
     order = [call[2] for call in calls]

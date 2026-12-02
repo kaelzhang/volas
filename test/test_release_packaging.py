@@ -20,7 +20,7 @@ import zipfile
 import yaml
 
 from scripts.build_config import source_inputs
-from scripts.third_party_licenses import metadata
+from scripts.third_party_licenses import metadata, notice_files
 from test.pgo_toolchain import clean_env
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -120,6 +120,20 @@ def test_the_third_party_notices_are_current_and_shipped():
     for crate in ("arrow-array", "pyo3", "numpy", "ndarray"):
         assert f"\n{crate} " in text, crate
     assert "\nvolas-core " not in text and "\npyo3-macros " not in text
+
+
+def test_notices_include_spdx_license_filenames_with_underscores(tmp_path):
+    license_name = "LICENSE-Apache-2.0_WITH_LLVM-exception"
+    notice = tmp_path / license_name
+    notice.write_text("Apache License with LLVM exception")
+    package = {"manifest_path": str(tmp_path / "Cargo.toml"), "license_file": None}
+    assert notice_files(package) == [notice]
+
+    text = (ROOT / "THIRD-PARTY-LICENSES.txt").read_text()
+    sections = text.split("=" * 79 + "\n")
+    for crate in ("wasip2", "wit-bindgen"):
+        section = next(section for section in sections if section.startswith(crate + " "))
+        assert f"--- {license_name} ---" in section, crate
 
 
 def test_python_metadata_matches_locked_pyo3_and_build_matrices():

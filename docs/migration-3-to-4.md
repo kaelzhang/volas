@@ -14,6 +14,16 @@ changes and what to do when upgrading.
   `>=3.11,<3.16`.
 - To do: use a supported CPython version when installing this release.
 
+### Named time zones use Python's zoneinfo database
+
+- Before: named time zones used the rules bundled with the Rust `chrono-tz` crate.
+- Now: volas reads the interpreter's `zoneinfo.TZPATH`, then falls back to the
+  `tzdata` package, a runtime dependency. `volas.tz_database(key)` reports the
+  source and version for a named zone.
+- To do: include `tzdata` when assembling an offline or vendored installation.
+  For reproducible named-zone results, keep the zoneinfo source and version
+  consistent across deployments. See [Reproducible timezone deployment](cumulation.md#reproducible-timezone-deployment).
+
 ### Argument type errors name the argument in a note
 
 - Before: a binding argument of the wrong type raised `TypeError` whose message
@@ -88,6 +98,53 @@ Commits `d671412` and `7d944b3` (`fix(window)!`).
   later ([DataFrame API](dataframe-api.md)).
 
 ## Rust crates
+
+### Compute kernels take Rust slices and vectors
+
+- Before: `volas-compute` depended on `ndarray`. Kernels used types such as
+  `ArrayView1<f64>` and `Array1<f64>`. `ema_cascade_step` took `k: f64`, the
+  smoothing factor. Recursive kernels could propagate a missing row into later
+  results.
+- Now: kernels take `&[f64]` and return `Vec<f64>` or tuples of vectors. `sma`,
+  `rolling_std` and `rolling_mean_std` take a final `origin` argument for the
+  absolute position of the first input row. `ema_cascade_step` takes `period: usize`.
+  Recursive `volas_compute::kernels` emit `NaN` on missing rows and continue from
+  the last complete row. The cascade step keeps its state on a missing row.
+- To do: pass a slice or collect a strided array view into a contiguous buffer.
+  Pass the original row position as `origin` (`0` for a series starting at row zero).
+  Pass the EMA period where you previously calculated `2.0 / (period + 1)`.
+  For the raw TA-Lib-style missing-value behaviour, use the relevant
+  `volas_compute::raw` kernel or indicator with its current signature.
+
+### Import core types directly
+
+- Before: `volas::core` re-exported the `volas-core` crate.
+- Now: the facade exposes its common core types at the crate root.
+- To do: replace `volas::core::Column` with `volas::Column`. For other core
+  modules and types, depend on `volas-core` and import from `volas_core`.
+
+### Column storage is opaque and Series construction is checked
+
+- Before: `Column` was a public enum and `Series` exposed its `name`, `data`
+  and `index` fields. `Series::new` returned the series directly.
+- Now: `Column` is an opaque struct with a borrowed `ColumnView`. `Series`
+  keeps its fields private and `Series::new` returns `Result<Self>`, reporting
+  a shape error when the column and index have different lengths.
+- To do: construct columns with typed constructors such as `Column::i64` and
+  match on `.view()` and its `ColumnView` variants to read the values. Build
+  series with `Series::new` and propagate or handle the error. Replace field
+  reads with `name()`, `data()` and `index()`.
+
+### Named time zones use loaded TZif rules
+
+- Before: `volas-core` depended on `chrono`, `chrono-tz` and `thiserror`.
+  `Tz` implemented `Copy` and `Tz::Named` held a `chrono_tz::Tz`.
+- Now: `volas-core` has its own calendar, TZif reader and error implementation.
+  `Tz::Named` holds `Arc<ZoneRules>`, and `Tz` implements `Clone`.
+- To do: borrow or clone a `Tz` that you used to copy. Use `Tz::parse` with
+  system zoneinfo (or the directory selected by `TZDIR`), or call
+  `Tz::from_tzif` with your own TZif bytes. Declare any of the removed
+  dependencies directly if your own code still uses them.
 
 ### Published window helpers validate their parameters
 
