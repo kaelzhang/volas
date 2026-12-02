@@ -121,11 +121,12 @@ wheel it built (never one from the index) for the smoke test, and checks every w
 and the sdist for build-machine paths (`scripts/release_artifacts.py`: rustc remaps
 the workspace and the Cargo home, the SBOM names the remapped workspace) before
 anything is uploaded. Locally, `make publish` and `make upload` refuse, and
-`make cargo-publish` uploads only inside the workflow; its dry run uploads nothing and
-runs anywhere:
+`make cargo-publish` uploads only inside the workflow. The local dry run verifies
+the publishable workspace crates together, so dependencies between them can use the
+packages from the same run before the new version reaches crates.io.
 
 ```sh
-make cargo-publish DRY=1    # dry-run: build + package every crate, upload nothing
+make cargo-publish DRY=1    # package and verify the workspace without uploading
 ```
 
 The wheels and the sdist carry `THIRD-PARTY-LICENSES.txt`, the licence notices of the

@@ -160,12 +160,13 @@ ifdef SECTION
 	@echo "\033[1m>> Benchmarking the '$(SECTION)' section only (console, not archived) <<\033[0m"
 	$(PYTEST) test/test_benchmark.py $(BENCH_OPTS) -k "test_$(SECTION)"
 else ifdef INDICATOR
-	@$(eval _IND_JSON := $(shell mktemp -t volas-ind-bench).json)
+	@set -e; \
+	ind_json=$$(mktemp "$${TMPDIR:-/tmp}/volas-ind-bench.XXXXXX"); \
+	trap 'rm -f "$$ind_json"' EXIT; \
 	$(PYTEST) test/test_benchmark.py $(BENCH_OPTS) --volas-benchmark-indicator="$(INDICATOR)" \
-	    --benchmark-json=$(_IND_JSON)
-	@echo
-	@$(PYTHON) scripts/bench_indicator_report.py $(_IND_JSON) "$(INDICATOR)"
-	@rm -f $(_IND_JSON)
+	    --benchmark-json="$$ind_json"; \
+	echo; \
+	$(PYTHON) scripts/bench_indicator_report.py "$$ind_json" "$(INDICATOR)"
 else
 	@mkdir -p $(BENCH_DIR)
 	$(PYTEST) test/test_benchmark.py $(BENCH_OPTS) --benchmark-json=$(BENCH_DIR)/benchmark.json
@@ -262,9 +263,9 @@ lint:
 	@echo "\033[1m>> Checking source-file line counts... <<\033[0m"
 	@$(PYTHON) scripts/check_line_count.py
 	@echo "\033[1m>> Running ruff... <<\033[0m"
-	@ruff check $(files)
+	@$(PYTHON) -m ruff check $(files)
 	@echo "\033[1m>> Running mypy (package)... <<\033[0m"
-	@mypy volas
+	@$(PYTHON) -m mypy volas
 	@echo "\033[1m>> Running cargo clippy (warnings are errors)... <<\033[0m"
 	@$(BUILD_ENV) cargo clippy --workspace --all-targets -- -D warnings
 
@@ -278,15 +279,15 @@ types: build
 	@echo "\033[1m>> stubtest (stub == runtime)... <<\033[0m"
 	@$(PYTHON) -m mypy.stubtest volas_rs --allowlist stubtest_allowlist.txt
 	@echo "\033[1m>> mypy --strict (assert_type + negative)... <<\033[0m"
-	@mypy --strict test/typing/check_types.py test/typing/negative_types.py
+	@$(PYTHON) -m mypy --strict test/typing/check_types.py test/typing/negative_types.py
 	@echo "\033[1m>> pyright (assert_type + negative)... <<\033[0m"
-	@pyright test/typing/check_types.py test/typing/negative_types.py
+	@$(PYTHON) -m pyright --pythonpath "$(PYTHON)" test/typing/check_types.py test/typing/negative_types.py
 	@echo "\033[1m>> pyright --verifytypes (public-API completeness)... <<\033[0m"
-	@pyright --verifytypes volas --ignoreexternal
+	@$(PYTHON) -m pyright --pythonpath "$(PYTHON)" --verifytypes volas --ignoreexternal
 
 # Auto-fix lint issues
 fix:
-	ruff check --fix $(files)
+	$(PYTHON) -m ruff check --fix $(files)
 	cargo fmt
 
 # Format Rust code
@@ -312,13 +313,15 @@ PUBLISH_REFUSAL = "volas publishes only from .github/workflows/release.yml, whic
 # PyO3 cdylib (publish = false) and is skipped. The release workflow tests check
 # this order against Cargo's workspace dependency graph. `cargo publish` builds
 # and verifies each crate and waits for it to appear in the index.
-# DRY=1 is a dry run, which uploads nothing and runs anywhere.
+# The dry run verifies unpublished dependencies together in one workspace build.
 cargo-publish:
-	@if [ -z "$(DRY)" ]; then case "$$GITHUB_WORKFLOW_REF" in */.github/workflows/release.yml@refs/tags/*) ;; *) echo $(PUBLISH_REFUSAL) >&2; exit 1;; esac; fi; \
-	flags="--locked"; [ -n "$(DRY)" ] && flags="$$flags --dry-run"; \
+	@if [ -n "$(DRY)" ]; then \
+		exec $(BUILD_ENV) cargo publish --workspace --locked --dry-run; \
+	fi; \
+	case "$$GITHUB_WORKFLOW_REF" in */.github/workflows/release.yml@refs/tags/*) ;; *) echo $(PUBLISH_REFUSAL) >&2; exit 1;; esac; \
 	for c in volas-core volas-arrow volas-compute volas-time volas-directive volas-io volas; do \
-		echo "\033[1m>> cargo publish $$c $$flags <<\033[0m"; \
-		$(BUILD_ENV) cargo publish -p $$c $$flags || exit 1; \
+		echo "\033[1m>> cargo publish $$c --locked <<\033[0m"; \
+		$(BUILD_ENV) cargo publish -p $$c --locked || exit 1; \
 	done
 
 # PyPI uploads come only from the release workflow (its publish job).
