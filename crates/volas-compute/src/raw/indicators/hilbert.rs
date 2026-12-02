@@ -311,10 +311,11 @@ fn masked(today: usize, mask: usize, v: f64) -> f64 {
 /// stepping no bars. `None` when `from <= start` (the family's first recurrence bar:
 /// the carried state would predate the warm-up) or the state shape is different.
 fn ht_core_resume_setup(state: &[f64], from: usize, start: usize, tail: usize) -> Option<HtCoreState> {
-    if from <= start || state.len() != CORE_STATE_LEN + tail {
+    let (core, rest) = state.split_first_chunk::<CORE_STATE_LEN>()?;
+    if from <= start || rest.len() != tail {
         return None;
     }
-    HtCoreState::deserialize(state)
+    HtCoreState::deserialize(core)
 }
 
 /// Final state for `HT_DCPERIOD` / `HT_PHASOR` (both read only the core's per-bar

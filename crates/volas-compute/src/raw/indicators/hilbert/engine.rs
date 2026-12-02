@@ -534,14 +534,10 @@ impl HtCoreState {
             self.quiet as f64, u8::from(self.careful) as f64, self.spread as f64, self.lowered as f64]);
     }
 
-    /// Reconstruct from the first `CORE_STATE_LEN` words of `s` (inverse of
-    /// [`serialize`](Self::serialize)); `None` if `s` is too short or is no state a
-    /// computation wrote — the ring cursor not one of `0..3` or the parity not `0` / `1`
-    /// (the cursor indexes the channels' rings unchecked, so it is validated here).
-    pub(super) fn deserialize(s: &[f64]) -> Option<Self> {
-        if s.len() < CORE_STATE_LEN {
-            return None;
-        }
+    /// Reconstruct the fixed-size core written by [`serialize`](Self::serialize).
+    /// The ring cursor indexes the channels' rings unchecked, so validate it
+    /// along with the other encoded state fields before returning the core.
+    pub(super) fn deserialize(s: &[f64; CORE_STATE_LEN]) -> Option<Self> {
         let wma = PriceWma {
             sub: s[0],
             sum: s[1],

@@ -217,13 +217,11 @@ fn ht_resume_declines_below_warmup() {
 fn ht_resume_declines_on_short_state() {
     let price = series(120);
 
-    // Too short for even `HtCore::deserialize` (< CORE_STATE_LEN) -> setup `?`
-    // propagates None. `from > PERIOD_START` so the from-guard passes first.
+    // The setup cannot extract a fixed-size core from this state.
     let stub = vec![0.0; CORE_STATE_LEN - 1];
     assert!(ht_dcperiod_resume(&price, 20, &stub, &mut Vec::new()).is_none());
 
-    // A bare core (exactly CORE_STATE_LEN) deserializes, but the per-output tail is
-    // missing, so each family's length check declines.
+    // A bare core (exactly CORE_STATE_LEN) is missing the per-output tail.
     let core_only = vec![0.0; CORE_STATE_LEN];
     // DCPHASE / SINE need CORE_STATE_LEN + DCPHASE_STATE_LEN.
     assert!(ht_dcphase_resume(&price, 40, &core_only, &mut Vec::new()).is_none());
