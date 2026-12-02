@@ -23,7 +23,7 @@ use super::{bound, resume_of};
 /// `None` when the line has no single-row step ([`Resume::Step`]), or the step declines
 /// (`row` out of range, a state of the wrong shape, or a frame that dropped complete rows
 /// of the history the step reads — `since` as in [`super::execute_resume`]) — the caller
-/// then takes the `Vec` resume.
+/// then takes the `Vec` resume. `prev_state` is admitted as [`super::execute_resume`]'s.
 pub fn execute_resume_step(
     df: &DataFrame,
     node: &Ast,

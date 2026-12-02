@@ -84,9 +84,10 @@ impl<'a> Node<'a> {
         Some(Self { words, kernel: words.get(6..6 + len)?, reach, mask, count, stride, origin })
     }
 
-    /// Whether this node is a state of `cmd`: it reads only the command's input slots,
-    /// and its tails are the reach the command's encoder frames — the seeded one, or a
-    /// recursion's warm-up span before its seed — and its kernel words admit themselves.
+    /// Whether this node is a state of `cmd`: it reads every one of the command's input
+    /// slots, its tails are the reach the command's encoder frames — the seeded one, or a
+    /// recursion's warm-up span before its seed — a recursion's counted tail rows are
+    /// complete (finite, after any warm-up padding), and its kernel words admit themselves.
     fn of(&self, cmd: &BoundCommand) -> bool {
         let recursive = cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
         let framed = if recursive && self.kernel.is_empty() {
@@ -94,7 +95,9 @@ impl<'a> Node<'a> {
         } else {
             self.reach == kept_from(cmd, recursive) && self.count == self.reach
         };
-        framed && self.mask >> cmd.spec.series.len() == 0 && kernel_admits(cmd, self.kernel)
+        let complete = !recursive || (0..8).filter_map(|slot| self.tail(slot)).flatten().all(|x| x.is_finite());
+        framed && complete && self.mask == (1 << cmd.spec.series.len()) - 1
+            && kernel_admits(cmd, self.kernel)
     }
     fn offset(&self, slot: usize) -> Option<usize> {
         (self.mask & (1 << slot) != 0).then(|| 6 + self.kernel.len() + self.reach * (self.mask & ((1 << slot) - 1)).count_ones() as usize)
@@ -155,8 +158,7 @@ pub(super) fn admits(node: &crate::types::Ast, words: &[f64]) -> bool {
     match node.continuation() {
         Continuation::Own(cmd) => Node::read(words).is_some_and(|own| own.of(&super::bound(cmd))),
         Continuation::Chain(plan) => {
-            let Some(span) = words.first().copied().and_then(decode_state_count)
-                .filter(|&span| span <= plan.span) else { return false; };
+            let Some(span) = chain_span(words).filter(|&span| span <= plan.span) else { return false; };
             let mut at = 1;
             plan.nodes.iter().all(|own| chain_node(words, &mut at, span).is_some_and(|(state, _)| admits(own, state)))
                 && at == words.len()
@@ -386,6 +388,11 @@ pub(super) fn map_kernel(mut words: Vec<f64>, map: impl FnOnce(&[f64]) -> Option
     Some(words)
 }
 
+/// The span of output rows a chain's rings retain: its first word, a count.
+pub(super) fn chain_span(chain: &[f64]) -> Option<usize> {
+    decode_state_count(*chain.first()?)
+}
+
 pub(super) fn chain_node<'a>(chain: &'a [f64], at: &mut usize, span: usize) -> Option<(&'a [f64], &'a [f64])> {
     let len = decode_state_count(*chain.get(*at)?)?;
     // the lengths are the chain's own words: checked, never trusted
@@ -543,6 +550,54 @@ mod framing_tests {
         // resumed from the series' first row: no row before it carries anything
         let short = rows(3);
         assert!(crate::exec::execute_resume(&short, &node, &state, 0, 3, 0).is_none());
+    }
+
+    /// A chain's first word is the span of output rows it retains, a count: a word that is
+    /// not one (a fraction, a sign, a NaN) is no chain of the directive, declined by both
+    /// continuations — never read as the count it truncates to.
+    #[test]
+    fn a_chain_span_word_that_is_no_count_is_declined() {
+        let df = DataFrame::new(vec!["close".into()], vec![volas_core::Column::f64((0..40).map(|i| 100.0 + (i as f64 * 0.3).sin()).collect())], None).unwrap();
+        let chain = crate::parse("ema:3 - ema:5").unwrap();
+        let (_, Some(words), _) = crate::exec::execute_with_states(&df.slice_data(0, 39), &chain).unwrap() else { panic!("a carried chain") };
+        let span = decode_state_count(words[0]).unwrap();
+        assert!(span > 0 && admits(&chain, &words));
+        assert!(crate::exec::execute_resume_step(&df, &chain, &words, (39, 0), &mut words.clone()).is_some());
+        assert!(crate::exec::execute_resume(&df, &chain, &words, 39, 40, 0).is_some());
+        for word in [span as f64 + 0.5, span as f64 - 0.5, -(span as f64), f64::NAN] {
+            let mut bad = words.clone();
+            bad[0] = word;
+            assert!(!admits(&chain, &bad), "{word}");
+            assert_eq!(crate::exec::execute_resume_step(&df, &chain, &bad, (39, 0), &mut bad.clone()), None, "{word}");
+            assert!(crate::exec::execute_resume(&df, &chain, &bad, 39, 40, 0).is_none(), "{word}");
+        }
+    }
+
+    /// A node reads every input slot of its command, and a recursion's tail carries its
+    /// complete rows — finite — after any warm-up padding: a state reading fewer slots, or
+    /// carrying a row that is not complete, is no state of its line.
+    #[test]
+    fn a_node_reading_other_slots_or_carrying_an_incomplete_row_is_refused() {
+        let line = |k: f64| volas_core::Column::f64((0..40).map(|i| 100.0 + k + (i % 7) as f64).collect());
+        let df = DataFrame::new(vec!["high".into(), "low".into(), "close".into()], vec![line(9.0), line(-9.0), line(0.0)], None).unwrap();
+        let node = crate::parse("atr:5").unwrap();
+        let (_, Some(state), _) = crate::exec::execute_with_states(&df, &node).unwrap() else { panic!("a carried state") };
+        let own = Node::read(&state).unwrap();
+        assert!(own.mask == 0b111 && own.count == own.reach && admits(&node, &state));
+        let tails = 6 + own.kernel.len();
+        // the header and kernel alone, reading no slot
+        let mut none = state[..tails].to_vec();
+        none[2] = 0.0;
+        assert!(Node::read(&none).is_some() && !admits(&node, &none));
+        for word in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut bad = state.clone();
+            bad[tails] = word;
+            assert!(!admits(&node, &bad), "{word}");
+        }
+        // a warm recursion's padding is its own
+        let (_, Some(warm), _) = crate::exec::execute_with_states(&df.slice_data(0, 2), &node).unwrap() else { panic!("a warm tail") };
+        let read = Node::read(&warm).unwrap();
+        assert!(read.kernel.is_empty() && read.count < read.reach && admits(&node, &warm));
     }
 
     #[test]

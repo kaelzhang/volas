@@ -195,7 +195,7 @@ pub(super) fn seal(df: &DataFrame, node: &Ast, end: usize) -> Option<Vec<f64>> {
 }
 
 pub(super) fn live(node: &Ast, words: &[f64]) -> Option<Vec<f64>> {
-    let span = *words.first()? as usize;
+    let span = super::state::chain_span(words)?;
     let mut live = vec![words[0]];
     let mut at = 1;
     for own in &chain_plan(node).nodes {
@@ -219,7 +219,7 @@ pub(super) fn resume(
 ) -> Option<(Column, Vec<f64>)> {
     let (from, end) = (rows.start, rows.end);
     let plan = chain_plan(node);
-    let l = *chain.first()? as usize;
+    let l = super::state::chain_span(chain)?;
     if l > plan.span { return None; }
     let end = end.min(df.height());
     if from > end {
@@ -253,7 +253,7 @@ pub(super) fn resume(
 pub(super) fn step(df: &DataFrame, node: &Ast, chain: &[f64], row: usize, next: &mut [f64]) -> Option<f64> {
     let plan = chain_plan(node);
     if chain.len() != next.len() || row >= df.height() { return None; }
-    let l = *chain.first()? as usize;
+    let l = super::state::chain_span(chain)?;
     if l != plan.span { return None; }
     next.copy_from_slice(chain);
     let mut at = 1;
@@ -275,9 +275,10 @@ pub(super) fn step(df: &DataFrame, node: &Ast, chain: &[f64], row: usize, next: 
     super::row::evaluate(df, &plan.top, row, &|name, wanted| ring_value(plan, next, name, wanted, row))?.float()
 }
 
+/// A value of the chain `words` — of [`step`]'s, which retains `plan.span` output rows.
 fn ring_value(plan: &ChainPlan, words: &[f64], name: &str, wanted: usize, row: usize) -> Option<f64> {
     let k = plan.names.iter().position(|n| n == name)?;
-    let l = *words.first()? as usize;
+    let l = plan.span;
     let mut at = 1;
     for _ in 0..k {
         super::state::chain_node(words, &mut at, l)?;
