@@ -315,7 +315,10 @@ fn gathered<'a>(df: &'a DataFrame, cmd: &'a BoundCommand, ops: &Operands, prev: 
         values.extend(rows.iter().map(|&i| r.view()[i]));
         views[slot] = Some(Read::prepared(Cow::Owned(values), None));
     }
-    Some((Operands::over(df, cmd.series, ops.start(), views).with_origin(if prev.kernel.is_empty() { prev.origin } else { df.origin() + ops.start() + from - prev.count }), rows))
+    // the carried tail's first row: a state counting more rows than its series has
+    // before `from` names none, and is declined
+    let origin = if prev.kernel.is_empty() { prev.origin } else { (df.origin() + ops.start() + from).checked_sub(prev.count)? };
+    Some((Operands::over(df, cmd.series, ops.start(), views).with_origin(origin), rows))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -491,6 +494,25 @@ mod framing_tests {
             bad[at] = word;
             assert!(Node::read(&bad).is_none(), "{at}: {word}");
         }
+    }
+
+    /// A state counting more complete rows than its history has before the resumed row
+    /// (a pickle's, over a frame whose series starts at position 0) names a seed before
+    /// the series: declined, never a position wrapped below zero.
+    #[test]
+    fn a_tail_counting_rows_before_the_series_is_declined() {
+        let rows = |n: usize| {
+            let line = |k: f64| volas_core::Column::f64((0..n).map(|i| 100.0 + k + (i % 7) as f64).collect());
+            DataFrame::new(vec!["high".into(), "low".into(), "close".into()], vec![line(9.0), line(-9.0), line(0.0)], None).unwrap()
+        };
+        // a recursion reading the row before each of its own: its tail carries complete rows
+        let node = crate::parse("atr:5").unwrap();
+        let (_, Some(state), _) = crate::exec::execute_with_states(&rows(40), &node).unwrap() else { panic!("a carried state") };
+        let count = Node::read(&state).unwrap().count;
+        assert!(count > 0 && admits(&node, &state));
+        // resumed from the series' first row: no row before it carries anything
+        let short = rows(3);
+        assert!(crate::exec::execute_resume(&short, &node, &state, 0, 3, 0).is_none());
     }
 
     #[test]

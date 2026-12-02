@@ -78,13 +78,15 @@ impl Mavp {
 
     /// The recursive layout of `words`: where its entries start and their stride. Every
     /// word that sizes or selects something is checked here, before anything reads it:
-    /// the rows seen and the tail length are counts, and the entries are distinct stages
+    /// the rows seen and the tail length are counts, the shared tail holds complete
+    /// inputs (finite: every stage seeds from it), and the entries are distinct stages
     /// of this line in ascending order (a sealed one negated), so no caller ever sizes a
     /// stage or a tail by a period the directive does not declare.
     fn layout(&self, words: &[f64]) -> Option<(usize, usize)> {
         count(*words.first()?)?;
         let tail = count(*words.get(1)?)?;
         let at = HEADER.checked_add(tail)?;
+        if !words.get(HEADER..at)?.iter().all(|x| x.is_finite()) { return None; }
         let stride = 1 + Self::own_len(self.stage(self.hi));
         let entries = words.get(at..)?.chunks_exact(stride);
         if !entries.remainder().is_empty() || tail > self.stage(self.hi).carried_inputs() { return None; }
@@ -564,6 +566,29 @@ mod tests {
                             "MA type {matype}, scale {scale}, period {p}, boundary {end}");
                     }
                     from = end;
+                }
+            }
+        }
+    }
+
+    /// A boundary checkpoint before the warm-up carries the shared tail the seeds of every
+    /// stage read: complete inputs, all finite. A tail word that is not (a pickle's) is
+    /// no state of the line — refused before a stage seeds from it, never a panic.
+    #[test]
+    fn a_shared_tail_holding_a_non_finite_word_is_refused() {
+        for matype in [1, 3, 4, 6, 7, 8] {
+            let mavp = Mavp::new(&[2, 10, matype].map(ArgValue::Usize));
+            let real: Vec<_> = (0..40).map(|i| 100.0 + (i as f64 * 0.37).sin()).collect();
+            let periods = vec![5.0; real.len()];
+            let early = mavp.seal(&real[..4], &periods[..4]).unwrap();
+            assert!(mavp.admits(&early) && early[0] as usize <= mavp.lookback, "MA type {matype}");
+            let filled = HEADER + early[1] as usize;
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                for at in [filled - 1, filled - 4] {
+                    let mut tampered = early.clone();
+                    tampered[at] = bad;
+                    assert!(!mavp.admits(&tampered), "MA type {matype}: word {at} = {bad}");
+                    assert!(mavp.resume_preserved(&real, &periods, &tampered, 4, &mut Vec::new()).is_none());
                 }
             }
         }

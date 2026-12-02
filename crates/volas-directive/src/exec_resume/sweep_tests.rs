@@ -154,7 +154,9 @@ fn an_unmeetable_period_is_missing_values_on_every_path() {
 /// allocate by it; it continues, or declines and the caller recomputes.
 #[test]
 fn a_line_admits_its_own_states_and_no_admitted_alteration_panics() {
-    let (df, longer) = (frame(40), frame(41));
+    // past every line's warm-up (the Hilbert transform's is the longest), so each
+    // carries its seeded kernel words
+    let (df, longer) = (frame(128), frame(129));
     static RAISED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
     let quiet = std::panic::take_hook();
     std::panic::set_hook(Box::new(|info| *RAISED.lock().unwrap() = format!("{info}")));
@@ -169,16 +171,16 @@ fn a_line_admits_its_own_states_and_no_admitted_alteration_panics() {
                 failures.push(format!("{name}.{sub:?}: its own {what} is refused"));
             }
         }
-        // the frame header and kernel words lead every state; the input tails follow
-        for at in 0..after.len().min(96) {
+        // every word: the frame header and kernel words lead every state, the input tails follow
+        for at in 0..after.len() {
             for value in [f64::NAN, f64::INFINITY, -1.0, 0.5, 1e15, 1e300, 0.0, after[at] + 1.0] {
                 let mut words = after.clone();
                 words[at] = value;
                 if !super::admits_state(&node, &words) { continue; }
                 admitted += 1;
                 let run = || {
-                    let _ = super::execute_resume(&longer, &node, &words, 40, 41, 0);
-                    let _ = super::execute_resume_step(&longer, &node, &words, (40, 0), &mut words.clone());
+                    let _ = super::execute_resume(&longer, &node, &words, 128, 129, 0);
+                    let _ = super::execute_resume_step(&longer, &node, &words, (128, 0), &mut words.clone());
                 };
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
                     failures.push(format!("{name}.{sub:?}: word {at} = {value}: PANIC {}", RAISED.lock().unwrap()));
