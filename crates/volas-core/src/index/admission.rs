@@ -383,9 +383,9 @@ impl Index {
             }
             (IndexKind::Int64(a), Labels::Range { labels, .. }) => {
                 let labels = plan.next.map_or(labels, |next| RangeLabels::unit(next, added));
-                reserve_integer_labels(a, added)?;
-                self.order = joined_order(order, a.last(), labels.order(), (added > 0).then(|| labels.at(0)).as_ref(), a.is_empty(), added == 0);
-                a.extend(labels.iter());
+                let order = joined_order(order, a.last(), labels.order(), (added > 0).then(|| labels.at(0)).as_ref(), a.is_empty(), added == 0);
+                labels.append_to(a)?;
+                self.order = order;
             }
             (kind @ (IndexKind::Range { .. } | IndexKind::IntRange(_)), labels) => {
                 let held = kind.range_labels().unwrap();

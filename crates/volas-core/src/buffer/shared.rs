@@ -265,10 +265,17 @@ impl<T: Element> Buffer<T> {
         if k == 0 {
             return;
         }
-        if let Err(error) = self.reserve_slow(k) {
+        if let Err(error) = self.try_claim_slow(k) {
             panic!("{error}");
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_claim_slow(&mut self, k: usize) -> crate::Result<()> {
+        self.reserve_slow(k)?;
         assert!(self.claim(k), "a reserved view owns the end of its allocation");
+        Ok(())
     }
 
     /// Append without touching the facts (the tracked float writes keep them).
@@ -372,6 +379,26 @@ impl<T: Element> Buffer<T> {
         self.set_nan_state(UNKNOWN);
         self.input.set(UNKNOWN);
         self.push_repeated(value, len);
+    }
+
+    /// Claim the entire output before generating it, so the loop only writes values.
+    /// The generator is an internal arithmetic progression and cannot panic.
+    #[inline]
+    pub(crate) fn try_extend_generated(&mut self, count: usize, value: impl Fn(usize) -> T) -> crate::Result<()> {
+        if count == 0 { return Ok(()); }
+        if !self.claim(count) {
+            self.try_claim_slow(count)?;
+        }
+        self.set_nan_state(UNKNOWN);
+        self.input.set(UNKNOWN);
+        // SAFETY: the claim wins exactly these unwritten slots for this view.
+        let at = unsafe { self.ptr.as_ptr().add(self.len) };
+        for i in 0..count {
+            // SAFETY: each position in the claimed tail is initialized once.
+            unsafe { at.add(i).write(value(i)) };
+        }
+        self.len += count;
+        Ok(())
     }
 
     /// Append each of `values` in turn, as [`extend_from_slice`](Self::extend_from_slice).

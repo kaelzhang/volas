@@ -924,6 +924,37 @@ def test_api(benchmark, indicator, candidate):
         benchmark(fn)
 
 
+@pytest.mark.parametrize('candidate', ['volas'])
+@pytest.mark.parametrize('indicator', ['equals', 'loc_step_desc', 'dropna', 'reset_index',
+                                      'append_unlabelled:1', 'append_unlabelled:256',
+                                      'append_range:1', 'append_range:256'])
+def test_api_rows(benchmark, indicator, candidate):
+    if indicator.startswith('append_'):
+        kind, size = indicator.split(':')
+        length = int(size)
+        def blank(n):
+            return VolasDataFrame({'unused': np.arange(n)}).drop(['unused'], axis=1)
+
+        rows = blank(length) if kind == 'append_unlabelled' else blank(length + 1).tail(-1)
+        target = VolasDataFrame({'unused': np.zeros(100_001)},
+                               index=np.arange(-100_002, -1)).drop(['unused'], axis=1)
+        benchmark.pedantic(
+            lambda frame: frame.append(rows), setup=lambda: ((target.copy(),), {}),
+            rounds=APPEND_ROUNDS,
+        )
+        return
+    rng = np.random.default_rng(7)
+    frame = VolasDataFrame({name: rng.normal(size=50_000) for name in COLUMNS})
+    other = frame.copy()
+    calls = {
+        'equals': lambda: frame.equals(other),
+        'loc_step_desc': lambda: frame.loc[::-2],
+        'dropna': frame.dropna,
+        'reset_index': frame.reset_index,
+    }
+    benchmark(calls[indicator])
+
+
 @pytest.fixture(scope='module', params=[N, 1_000_000], ids=['api-length', 'million'])
 def interop_registry(request):
     from .bench_interop import build

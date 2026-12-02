@@ -98,7 +98,7 @@ fn same_pass_anchors_match_prefix_continuations() {
                 ["close", "open", "high", "low", "volume"].map(String::from).to_vec(),
                 vec![Column::f64(close.clone()), Column::f64(close.iter().map(|x| x - 0.5).collect()),
                     Column::f64(close.iter().map(|x| x + 1.0).collect()), Column::f64(close.iter().map(|x| x - 1.0).collect()),
-                    Column::f64(close.iter().map(|x| x * 10.0).collect())], None).unwrap().with_origin(origin);
+                    Column::f64(close.iter().map(|x| x * 10.0).collect())], None).unwrap().with_origin(origin).unwrap();
             for text in ["ema:20", "ma:20", "crsi", "close>ma:20", "ema:5@(ma:3)", "stochrsi.d:5,5,3,1",
                 "dema:20", "tema:20", "t3:20", "kama:20", "rsi:20", "wma:20", "trima:20", "sum:20",
                 "vwma:20", "cci:20", "boll.upper:20", "var:20", "stddev:20", "linearreg:20", "mfi:20",
@@ -207,7 +207,7 @@ fn anchor_boundaries_before_a_long_seed_remain_resumable() {
                 if mode == "leading" && i < 1300 || mode == "interior" && (i % 7 == 0 || (490..1050).contains(&i)) { f64::NAN }
                 else { 100.0 + (i as f64 * 0.7).sin() }
             }).collect();
-            let source = DataFrame::new(vec!["close".into()], vec![Column::f64(close)], None).unwrap().with_origin(origin);
+            let source = DataFrame::new(vec!["close".into()], vec![Column::f64(close)], None).unwrap().with_origin(origin).unwrap();
             for text in ["ema:1000", "rsi:1000", "crsi:3,2,1000", "crsi:1000,2,100"] {
                 let node = parse(text).unwrap();
                 let (column, state, before, anchors) = execute_with_states_and_anchors(&source, &node).unwrap();
@@ -240,7 +240,7 @@ fn anchor_boundaries_before_a_long_seed_remain_resumable() {
 fn a_short_first_anchor_replays_when_the_frame_holds_its_nonzero_history_start() {
     use volas_directive::exec::{execute_for_cache, initial_state};
 
-    let mut frame = closes(620).with_origin(511);
+    let mut frame = closes(620).with_origin(511).unwrap();
     let close = frame.column("close").unwrap().to_f64_vec();
     frame.set_column("high", Column::f64(close.iter().map(|x| x + 1.0).collect())).unwrap();
     frame.set_column("low", Column::f64(close.iter().map(|x| x - 1.0).collect())).unwrap();

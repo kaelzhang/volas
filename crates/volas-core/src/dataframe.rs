@@ -307,6 +307,7 @@ impl DataFrame {
     /// exists and its valid-row cursor stays within the height.
     #[cfg(debug_assertions)]
     pub(crate) fn debug_check(&self) {
+        assert!(self.origin.checked_add(self.height).is_some());
         assert_eq!(self.names.len(), self.columns.len(), "names and columns differ in count");
         assert_eq!(self.name_to_idx.len(), self.names.len(), "the name map has stale entries");
         for (i, (name, col)) in self.names.iter().zip(&self.columns).enumerate() {
@@ -343,9 +344,12 @@ impl DataFrame {
 
     /// This frame, its row 0 at absolute position `origin` — for a derivation that
     /// keeps the rows of a frame through [`DataFrame::new`].
-    pub fn with_origin(mut self, origin: usize) -> Self {
+    /// Returns an overflow error if the exclusive end `origin + height` cannot fit
+    /// in a `usize`.
+    pub fn with_origin(mut self, origin: usize) -> Result<Self> {
+        crate::index::admit_origin(origin, self.height)?;
         self.origin = origin;
-        self
+        Ok(self)
     }
 
     /// Number of rows.
@@ -447,6 +451,7 @@ impl DataFrame {
     fn install_column(&mut self, name: &str, col: Column, computed: bool) -> Result<()> {
         admit_layout(name, &col)?;
         if self.columns.is_empty() && self.height == 0 {
+            crate::index::admit_origin(self.origin, col.len())?;
             self.height = col.len();
             if self.index.len() != self.height {
                 self.index = Arc::new(Index::new(None, crate::IndexKind::Range { start: 0, len: self.height })?);

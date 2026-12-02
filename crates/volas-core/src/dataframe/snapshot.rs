@@ -112,11 +112,13 @@ impl DataFrame {
         if rows > origin {
             return Err(refuse(format!("{rows} rows before row 0, at position {origin}")));
         }
-        // one past the frame's last row, in the series: every position of the series is
-        // one a state word carries exactly (a count, at most 2^53)
-        let Some(held_end) = origin.checked_add(self.height).filter(|&end| end as u64 <= crate::numeric::F64_EXACT_INT) else {
+        // Cached state words must also carry every position exactly (at most 2^53).
+        // Data-only frames use integer positions throughout.
+        let held_end = crate::index::admit_origin(origin, self.height)
+            .map_err(|_| refuse(format!("{} rows at position {origin}", self.height)))?;
+        if !computed.is_empty() && held_end as u64 > crate::numeric::F64_EXACT_INT {
             return Err(refuse(format!("{} rows at position {origin}", self.height)));
-        };
+        }
         // the frame's data columns: those no cached column names
         let data: Vec<String> = self.names.iter().filter(|n| !computed.iter().any(|c| &c.name == *n)).cloned().collect();
         let mut held: Vec<Option<Column>> = vec![None; self.names.len()];
@@ -131,10 +133,10 @@ impl DataFrame {
         if !computed.is_empty() { Arc::make_mut(&mut self.names); }
         for column in computed {
             let ComputedContinuation { name, valid_rows, since, first_present, state, state_before_last, checkpoint, lost } = column;
-            let end = origin.checked_add(valid_rows).filter(|_| valid_rows <= self.height && since <= origin);
-            let (Some(end), true) = (end, self.has_column(&name) && !self.computed.contains_key(name.as_str())) else {
+            if valid_rows > self.height || since > origin || !self.has_column(&name) || self.computed.contains_key(name.as_str()) {
                 return Err(refuse(format!("the cached column \"{name}\"")));
-            };
+            }
+            let end = origin + valid_rows;
             // a carried state describes a valid row of this frame, and the one before
             // it a row the frame holds too
             let described = state.as_ref().is_none_or(|(at, _)| (origin..end).contains(at));

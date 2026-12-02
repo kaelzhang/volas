@@ -104,19 +104,20 @@ impl PyDataFrame {
         }
         let df = view.as_ref();
         let cols = df.columns();
-        let total = cols.len();
-        // A frame without columns keeps every row, as one range.
-        let rows = if total == 0 {
+        let all = how == "all";
+        // The common case preserves a contiguous slice without a row scan or
+        // a temporary vector of positions.
+        let keep_every_row = cols.is_empty() || (df.height() != 0 && if all {
+            cols.iter().any(|c| !c.has_missing())
+        } else {
+            !cols.iter().any(Column::has_missing)
+        });
+        let rows = if keep_every_row {
             RowSel::Range(0, df.height())
         } else {
             RowSel::Positions((0..df.height())
-                .filter(|&i| {
-                    let nan = cols.iter().filter(|c| !c.is_valid(i)).count();
-                    match how {
-                        "all" => nan < total,
-                        _ => nan == 0,
-                    }
-                })
+                .filter(|&i| if all { cols.iter().any(|c| c.is_valid(i)) }
+                             else { cols.iter().all(|c| c.is_valid(i)) })
                 .collect())
         };
         self.derive_rows(&view, &rows)

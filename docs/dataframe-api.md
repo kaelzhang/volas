@@ -705,7 +705,9 @@ state or checkpoint the directive does not frame (a stage period it does not dec
 a count or length that does not add up, a non-finite input in a variable-period
 average's shared input tail), a cached column of another dtype than its directive
 computes, a checkpoint or a first present value outside the column's history and
-rows, positions past 2^53 (what a state word carries exactly), rows before the frame
+rows, an exclusive row end beyond the platform's row-position limit, a frame with
+cached directive columns whose exclusive end exceeds 2^53 (what a state word carries
+exactly), rows before the frame
 given twice for a column or of a dtype its column cannot follow, raw checkpoint rows
 of anything but the data columns (each once, of a dtype the column continues), a
 `time_frame` state that is not the frame's (an open period on a frame without rows,

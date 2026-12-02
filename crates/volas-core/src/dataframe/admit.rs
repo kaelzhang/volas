@@ -330,6 +330,8 @@ impl DataFrame {
     /// fallible reservation precedes index, replacement values, height and cache writes.
     pub(super) fn prepare_columns(&mut self, rows: &DataFrame, leads: bool, added: usize, replaces: bool, cell: Option<usize>) -> Result<()> {
         if added == 0 && !replaces { return Ok(()); }
+        // The index plan already proved the new height fits MAX_ROWS.
+        crate::index::admit_origin(self.origin, self.height + added)?;
         // The live bar: every column already owns the rows it is about to take,
         // so there is no reservation left that could fail.
         if self.columns.iter().all(|col| col.growth_is_prepared(added, replaces)) { return Ok(()); }

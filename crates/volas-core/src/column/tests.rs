@@ -2,6 +2,13 @@
 use super::*;
 
 #[test]
+fn gather_strings_reserves_room_for_future_rows() {
+    let column = Column::str(vec!["first".into(), "second".into()]);
+    let gathered = column.take_with_spare(&[1, 0], 1, 8);
+    assert!(gathered.equals(&Column::str(vec!["second".into(), "first".into()])));
+}
+
+#[test]
 fn datetime_column_basics() {
     let c = Column::datetime(vec![10, 20, 30]);
     assert_eq!(c.len(), 3);

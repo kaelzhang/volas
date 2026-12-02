@@ -2,6 +2,17 @@
 //! every other view; a write into rows another view can read copies first.
 use super::*;
 
+#[test]
+fn generated_appends_claim_capacity_before_writing() {
+    let mut labels = Buffer::from(vec![1_i64, 2]);
+    let before = labels.clone();
+    labels.try_extend_generated(8, |i| 3 + i as i64).unwrap();
+    labels.try_extend_generated(1, |_| 11).unwrap();
+    assert!(labels.try_extend_generated(usize::MAX, |_| 0).is_err());
+    assert_eq!(before.as_slice(), &[1, 2]);
+    assert_eq!(labels.as_slice(), &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+}
+
 fn roomy(values: &[f64], capacity: usize) -> Buffer<f64> {
     let mut v = Vec::with_capacity(capacity);
     v.extend_from_slice(values);

@@ -3,6 +3,20 @@
 use super::*;
 
 #[test]
+fn resetting_a_stored_numeric_index_shares_its_label_storage() {
+    let values: crate::buffer::Buffer<i64> = vec![5, 8, 13].into();
+    for (kind, datetime) in [(IndexKind::Int64(values.clone()), false),
+                            (IndexKind::Datetime(values.clone(), Tz::Utc), true)] {
+        let index = Index::new(None, kind).unwrap();
+        let labels = index.to_column().unwrap();
+        let cells = if datetime { labels.as_datetime() } else { labels.as_i64() }.unwrap();
+        assert_eq!(cells, values.as_slice());
+        assert!(std::ptr::eq(cells, values.as_slice()),
+                "reset_index copied the already stored labels");
+    }
+}
+
+#[test]
 fn from_datetime_and_int_columns() {
     assert_eq!(
         Index::from_column(&Column::datetime(vec![5, 6])).unwrap(),

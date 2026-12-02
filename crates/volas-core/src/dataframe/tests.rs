@@ -27,6 +27,35 @@
     }
 
     #[test]
+    fn frame_origin_keeps_the_exclusive_end_representable() {
+        let origin = usize::MAX - 2;
+        assert_eq!(sample().with_origin(origin).unwrap_err(),
+                   VolasError::Overflow(format!("3 rows at position {origin} exceed the absolute row limit")));
+        let frame = sample().with_origin(usize::MAX - 3).unwrap();
+        assert_eq!(frame.origin() + frame.height(), usize::MAX);
+        let empty = frame.rows(3, 3, &NoReplay);
+        assert_eq!((empty.origin(), empty.height()), (usize::MAX, 0));
+    }
+
+    #[test]
+    fn append_refuses_to_grow_past_the_last_absolute_position() {
+        let mut frame = sample().with_origin(usize::MAX - 3).unwrap();
+        let before = frame.clone();
+        assert!(frame.append(&sample()).is_err());
+        assert!(frame.equals(&before));
+        assert_eq!(frame.origin(), before.origin());
+    }
+
+    #[test]
+    fn first_column_cannot_grow_an_empty_frame_past_the_absolute_limit() {
+        let mut frame = DataFrame::new(Vec::new(), Vec::new(), None).unwrap()
+            .with_origin(usize::MAX).unwrap();
+        let result = frame.set_column("x", Column::i64(vec![1]));
+        assert!(matches!(result, Err(VolasError::Overflow(_))));
+        assert_eq!((frame.height(), frame.width(), frame.origin()), (0, 0, usize::MAX));
+    }
+
+    #[test]
     fn duplicate_names_report_the_first_repeated_encounter() {
         for (names, repeated) in [(["b", "a", "a", "b"], "a"), (["a", "b", "b", "a"], "b")] {
             let error = DataFrame::new(names.map(str::to_owned).to_vec(), vec![Column::f64(vec![1.0]); 4], None).unwrap_err();

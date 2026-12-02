@@ -396,9 +396,13 @@ impl Validity {
 
     /// Gather present-flags at `idx` (fancy indexing / dropna). Dense stays dense.
     pub fn take(&self, idx: &[usize]) -> Validity {
+        self.take_indices(idx.iter().copied())
+    }
+
+    pub(crate) fn take_indices(&self, rows: impl ExactSizeIterator<Item = usize>) -> Validity {
         match &self.0 {
             None => Validity::dense(),
-            Some(bm) => Validity::from_valid_iter(idx.len(), idx.iter().map(|&i| bm.get(i))),
+            Some(bm) => Validity::from_valid_iter(rows.len(), rows.map(|i| bm.get(i))),
         }
     }
 
@@ -428,6 +432,14 @@ impl PartialEq for Validity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn take_gathers_mask_bits_in_the_requested_order() {
+        let mask = Validity::from_valid_iter(3, [true, false, true]);
+        let taken = mask.take(&[2, 1, 0, 1]);
+        assert_eq!(taken.null_count(), 2);
+        assert!(taken.is_valid(0) && !taken.is_valid(1) && taken.is_valid(2) && !taken.is_valid(3));
+    }
 
     #[test]
     fn present_bit_count_holds_past_u32_max() {
