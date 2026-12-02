@@ -238,6 +238,7 @@ impl DataFrame {
     /// it is the same row), and the nearest point of its history before the rows it holds.
     fn continued(&self, name: &str, meta: &ComputedMeta, start: usize, end: usize, replay: &dyn Replay) -> ComputedMeta {
         let first = self.origin + start;
+        let held_end = self.origin + end;
         let valid = meta.valid_rows.saturating_sub(start).min(end - start);
         let last = first + valid; // one past the selection's last valid row
         let own = meta.resume_ready(self.origin)
@@ -245,7 +246,7 @@ impl DataFrame {
             && valid > 0;
         // a checkpoint is replayed from over the rows after it: kept when the selection
         // holds them (its rows, whatever its output cursor says)
-        let covers = |at: usize| (first..=first + (end - start)).contains(&(at + 1));
+        let covers = |at: usize| (first..=held_end).contains(&(at + 1));
         let kept = meta.checkpoint.as_ref().filter(|cp| covers(cp.position())).cloned();
         // a recursion carried by its state whose history starts before the selection: what
         // every recompute of its rows replays from — the nearest point of its history
@@ -292,7 +293,7 @@ impl DataFrame {
             anchors,
             pending: meta.pending.as_ref().filter(|cp| covers(cp.position())).cloned(),
             lost: meta.lost.clone(),
-            first_present: meta.first_present,
+            first_present: meta.first_present_before(held_end),
         }
     }
 
@@ -324,13 +325,14 @@ impl DataFrame {
     pub fn view_rows(&self, start: usize, end: usize) -> DataFrame {
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
+        let held_end = self.origin + end;
         let columns: Vec<Column> = self.columns.iter().map(|c| c.slice(start, end)).collect();
         let mut df = self.same_schema(columns, self.index.slice(start, end), self.origin + start);
         df.stale_by = self.stale_by;
         df.computed.reserve(self.computed.len());
         for (name, meta) in &self.computed {
             let valid = meta.valid_rows.saturating_sub(start).min(end - start);
-            let mut view = ComputedMeta { valid_rows: valid, ..meta.view() };
+            let mut view = ComputedMeta { valid_rows: valid, ..meta.view(held_end) };
             view.state_at = (self.origin + start + valid).saturating_sub(1);
             df.computed.insert(name.clone(), view);
         }

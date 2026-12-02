@@ -657,6 +657,10 @@ their index, label and zone. `volas.NA` and a `TimeFrame` come back as the very 
 object from `pickle`, `copy.copy` and `copy.deepcopy` alike, so a list of cells that
 holds `NA` can be copied and pickled.
 
+A prefix selected with `df.head(k)` or `df.iloc[:k]` can round-trip through `pickle`
+while its cached directives are still warming up. As you append the remaining bars,
+those columns continue with the same values as on the whole frame, bit for bit.
+
 ```py
 import copy, pickle
 

@@ -167,6 +167,37 @@ def test_every_directive_continues_after_a_pickle_as_after_a_copy(d):
         assert cells(whole[name].iloc[-len(twin):]) == cells(twin[name]), part.shape
 
 
+@pytest.mark.parametrize('directive', [
+    'ma:5', 'rsi:14', 'boll.upper:20', 't3:5', 'mama', 'kst', 'crsi:3,2,100',
+    'dkx.ma', 'ht_trendline',
+])
+@pytest.mark.parametrize('offset', [-1, 0, 1], ids=['before-warmup', 'at-warmup', 'past-warmup'])
+@pytest.mark.parametrize('selection', ['head', 'iloc', 'copy'])
+def test_a_pickled_prefix_continues_bit_for_bit_through_warmup(directive, offset, selection):
+    end = 160
+    whole = bars(0, end)
+    values = whole[directive]
+    name = values.name
+    first = int(np.flatnonzero(np.isfinite(values.to_numpy()))[0])
+    k = first + offset
+    assert 0 < k < end - 1
+
+    if selection == 'iloc':
+        prefix = whole.iloc[:k]
+    else:
+        prefix = whole.head(k)
+        if selection == 'copy':
+            prefix = prefix.copy()
+    loaded = pickle.loads(pickle.dumps(prefix))
+    assert loaded.is_computed(name)
+    assert cells(loaded[name]) == cells(values.iloc[:k])
+
+    loaded.append(bars(k, k + 1))
+    assert cells(loaded[name]) == cells(values.iloc[:k + 1])
+    loaded.append(bars(k + 1, end))
+    assert_same(loaded, whole)
+
+
 def typed():
     return DataFrame({
         'f64': [1.5, float('nan'), -0.0],

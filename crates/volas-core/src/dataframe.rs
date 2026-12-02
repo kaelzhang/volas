@@ -96,9 +96,15 @@ pub struct ComputedMeta {
 }
 
 impl ComputedMeta {
+    /// Keep the history's first present position only when it precedes the selection's
+    /// exclusive end. It can precede the selection's start when the head was dropped.
+    fn first_present_before(&self, end: usize) -> Option<usize> {
+        self.first_present.filter(|&at| at < end)
+    }
+
     /// This column as a reader's view keeps it (`DataFrame::view_rows`): its reach, where
     /// its history starts and its first present value — nothing that continues it.
-    fn view(&self) -> ComputedMeta {
+    fn view(&self, end: usize) -> ComputedMeta {
         ComputedMeta {
             directive: Arc::clone(&self.directive),
             reach: self.reach,
@@ -112,7 +118,7 @@ impl ComputedMeta {
             pending: None,
             anchors: Anchors::default(),
             lost: None,
-            first_present: self.first_present,
+            first_present: self.first_present_before(end),
         }
     }
 
