@@ -398,10 +398,7 @@ impl DataFrame {
         stride.check(self.height)?;
         if let Some(index) = self.index.strided_range(stride)? {
             let (names, mut columns) = self.data_parts();
-            if !columns.is_empty() {
-                let positions = stride.positions()?;
-                columns.iter_mut().for_each(|col| *col = col.take(&positions));
-            }
+            columns.iter_mut().for_each(|col| *col = col.gather(stride.iter(), 0, 0));
             DataFrame::new_series(names, columns, index)
         } else {
             self.take_data(&stride.positions()?)

@@ -388,6 +388,7 @@ impl DataFrame {
         DataFrame::new(frame.names.to_vec(), columns, None)
             .expect("equal-length columns")
             .with_origin(frame.origin - take)
+            .expect("the lead extends only the start of the frame")
     }
 }
 

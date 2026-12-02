@@ -38,7 +38,7 @@ pub fn capture(df: &DataFrame, node: &Ast, end: usize) -> Option<Checkpoint> {
 }
 
 pub fn checkpoint(df: &DataFrame, node: &Ast, state: Option<Vec<f64>>, end: usize, whole: bool) -> Option<Checkpoint> {
-    if !supported(node) || df.origin() + end == 0 || end > df.height() { return None; }
+    if !supported(node) || end > df.height() || (df.origin() == 0 && end == 0) { return None; }
     let raw = if state.is_none() {
         if !whole { return None; }
         let mut names = Vec::new();
@@ -108,7 +108,7 @@ fn replay_for(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize, since: us
         c.append(&df.column(n).ok()?.slice(first, end)).ok()?;
         Some(c)
     }).collect::<Option<Vec<_>>>()?;
-    let joined = DataFrame::new(names, cols, None).ok()?.with_origin(next.checked_sub(held)?);
+    let joined = DataFrame::new(names, cols, None).ok()?.with_origin(next.checked_sub(held)?).ok()?;
     let (values, mut state, _) = super::execute_with_states(&joined, node).ok()?;
     if prefix == super::prefix::Use::Preserve && super::prefix::requires_prefix_checkpoint(node) {
         state = super::prefix::seal(&joined, node, joined.height());
@@ -120,6 +120,14 @@ fn replay_for(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize, since: us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_rejects_an_end_outside_the_frame_before_offsetting_it() {
+        let df = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0])], None)
+            .unwrap().with_origin(1).unwrap();
+        let node = crate::parse("ema:5").unwrap();
+        assert!(checkpoint(&df, &node, Some(vec![]), usize::MAX, true).is_none());
+    }
 
     /// A checkpoint is a caller's: the row it names and the rows it holds are checked
     /// against each other and the frame, never trusted — a row past every `usize`, or more

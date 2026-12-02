@@ -230,6 +230,12 @@ def test_data_dtypes_missing_values_and_index_round_trip(kind):
     assert loaded['text'].to_list() == ['a', NA, ''] and loaded['flag'].to_list() == [True, NA, False]
 
 
+def test_reverse_stride_gathers_values_and_validity_together():
+    df = typed()
+    df.append(typed())
+    assert_same(df.loc[::-2], df.iloc[[5, 3, 1]])
+
+
 @pytest.mark.parametrize('zone', ['UTC', '+08:00', 'America/New_York'])
 def test_the_index_zone_and_name_round_trip(zone):
     source = typed()
@@ -379,6 +385,32 @@ def altered(value, **changes):
     state = dict(state_of(value))
     state.update(changes)
     return state
+
+
+@pytest.mark.parametrize('derive', [
+    pytest.param(lambda df: df.iloc[-2:], id='iloc'),
+    pytest.param(lambda df: df.loc[(1 << 53) + 1:], id='loc'),
+    pytest.param(lambda df: DataFrame(df, window=2, max_lookback=0), id='window'),
+])
+def test_data_only_origin_round_trips_past_the_float_state_limit(derive):
+    import pandas as pd
+
+    start = (1 << 53) + 1
+    df = DataFrame.from_pandas(pd.DataFrame(index=pd.RangeIndex(start + 2)))
+    result = derive(df)
+    assert state_of(result)['origin'] == start
+    restored = pickle.loads(pickle.dumps(result))
+    assert_same(restored, result)
+    assert state_of(restored)['origin'] == start
+
+
+def test_pickle_refuses_an_origin_with_an_unrepresentable_end():
+    import struct
+
+    df = bars(0, 2)
+    origin = (1 << (8 * struct.calcsize('P'))) - 1
+    with pytest.raises(ValueError, match=f'2 rows at position {origin}'):
+        volas_rs._unpickle(altered(df, origin=origin))
 
 
 def test_other_formats_types_and_versions_are_refused():

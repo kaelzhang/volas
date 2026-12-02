@@ -452,9 +452,7 @@ raw = [c for c in df.columns if not df.is_computed(c)]  # ['open', 'high', 'low'
 
 `df.copy()`、`copy.copy(df)` 和 `copy.deepcopy(df)` 得到同一种独立副本：数据、缓存的 directive 列（仍然是缓存列，仍然增量刷新）以及 time-frame / 窗口状态都被保留。缓冲区采用写时复制，因此在任意一方被写入之前，复制的代价只有 O(列数)。
 
-`pickle` 把同样的内容带过进程边界（`multiprocessing`、`joblib`、磁盘缓存）。反序列化得到的 frame 拥有相同的数据、dtype、索引（类型、名字与时区）、time frame（包含未闭合周期的细粒度 bar）、窗口和缓存的 directive 列，并且像副本一样继续运行：向两者追加相同的 bar，得到逐位相同的值。`Series`、`Row` 和 `Timestamp` 会连同索引、标签和时区一起被 pickle。`volas.NA` 和 `TimeFrame` 经过 `pickle`、`copy.copy`、`copy.deepcopy` 之后仍是同一个对象，所以含有 `NA` 的单元格列表可以被复制和 pickle。
-
-即使 `df.head(k)` 或 `df.iloc[:k]` 截取的前几行里某些缓存 directive 仍处于预热期，也可以 pickle 往返，并在追加后继续计算这些列。
+`pickle` 把同样的内容带过进程边界（`multiprocessing`、`joblib`、磁盘缓存）。反序列化得到的 frame 拥有相同的数据、dtype、索引（类型、名字与时区）、time frame（包含未闭合周期的细粒度 bar）、窗口和缓存的 directive 列，并且像副本一样继续运行：向两者追加相同的 bar，得到逐位相同的值。`Series`、`Row` 和 `Timestamp` 会连同索引、标签和时区一起被 pickle。`volas.NA` 和 `TimeFrame` 经过 `pickle`、`copy.copy`、`copy.deepcopy` 之后仍是同一个对象，所以含有 `NA` 的单元格列表可以被复制和 pickle。即使 `df.head(k)` 或 `df.iloc[:k]` 截取的前几行里某些缓存 directive 仍处于预热期，也可以 pickle 往返，并在追加后继续计算这些列。
 
 ```py
 import copy, pickle
@@ -466,7 +464,7 @@ assert clone.equals(df) and copy.deepcopy(df).equals(df)
 assert pickle.loads(pickle.dumps(volas.NA)) is volas.NA
 ```
 
-**线格式（wire format）。** 一份 pickle 就是一次 `volas_rs._unpickle(state)` 调用，`state` 是由内置类型和 NumPy 数组组成的 `dict`。其中 `'format'` 是线格式的**版本号**（当前为 `1`），`'type'` 是 `'DataFrame'`、`'Series'`、`'Row'` 或 `'Timestamp'`；读取方遇到其它 `format` 会抛出 `ValueError`，而不是猜测。frame 的 state 包含 `names`、`columns`（每列是 `(dtype, values, valid)` 三元组：dtype 名、存储的值，以及 `None` 或一个在缺失单元格处为 `False` 的 bool 数组）、`index`（`kind`、`name`、标签和 `tz`），以及让它得以继续运行的部分：`origin`、`lead`、`computed`（每个缓存列的规范 directive、游标、携带的状态和历史检查点）、`time_frame`、`window`，还有写入它的版本 `volas`。携带的状态属于写入它的那个版本，因此**带有缓存 directive 列**的 frame 只能由写入它的同一 volas 版本读取：其它版本抛出 `ValueError`，消息写明写入方与读取方的版本以及这些缓存列。要在不同版本之间搬运这样的 frame，请在读取方重新创建缓存列——在写入它的版本中 pickle 去掉这些列的 frame（`df.drop([...缓存列], axis=1)`），载入后再重新计算它们（`df['ma:5']`）。具名时区按其 key 存储，由读取方自己的时区数据库解析。读取时，让 frame 继续运行的部分会先按 frame 本身和每个缓存列的 directive 进行准入校验，然后才会按其中任何内容分配或索引：directive 不认可的携带状态或检查点（未声明的阶段周期、对不上的计数或长度、可变周期均线共享输入尾中的非有限输入）、dtype 与其 directive 计算结果不同的缓存列、超出该列历史与行范围的检查点或首个有值位置、超过 2^53（状态字能精确携带的上限）的位置、同一列给出两次或其所在列无法衔接的 dtype 的首行之前数据（lead）、不只由数据列（每列一次、dtype 可由该列衔接）组成的检查点原始行、不属于该 frame 的 `time_frame` 状态（没有行的 frame 上的未闭合周期、列、dtype、周期或时区不符的 bar、没有 `DatetimeIndex` 的 frame），或不属于该 frame 的 `window` 状态（余量小于某个缓存列的读取范围、声明的列不是缓存列、行数达到或超过丢弃阈值）都会抛出写明字段的 `ValueError`，例如 `"state" of the cached column "ema:5"`。与所有 pickle 一样，只加载你信任的数据。
+**线格式（wire format）。** 一份 pickle 就是一次 `volas_rs._unpickle(state)` 调用，`state` 是由内置类型和 NumPy 数组组成的 `dict`。其中 `'format'` 是线格式的**版本号**（当前为 `1`），`'type'` 是 `'DataFrame'`、`'Series'`、`'Row'` 或 `'Timestamp'`；读取方遇到其它 `format` 会抛出 `ValueError`，而不是猜测。frame 的 state 包含 `names`、`columns`（每列是 `(dtype, values, valid)` 三元组：dtype 名、存储的值，以及 `None` 或一个在缺失单元格处为 `False` 的 bool 数组）、`index`（`kind`、`name`、标签和 `tz`），以及让它得以继续运行的部分：`origin`、`lead`、`computed`（每个缓存列的规范 directive、游标、携带的状态和历史检查点）、`time_frame`、`window`，还有写入它的版本 `volas`。携带的状态属于写入它的那个版本，因此**带有缓存 directive 列**的 frame 只能由写入它的同一 volas 版本读取：其它版本抛出 `ValueError`，消息写明写入方与读取方的版本以及这些缓存列。要在不同版本之间搬运这样的 frame，请在读取方重新创建缓存列——在写入它的版本中 pickle 去掉这些列的 frame（`df.drop([...缓存列], axis=1)`），载入后再重新计算它们（`df['ma:5']`）。具名时区按其 key 存储，由读取方自己的时区数据库解析。读取时，让 frame 继续运行的部分会先按 frame 本身和每个缓存列的 directive 进行准入校验，然后才会按其中任何内容分配或索引：directive 不认可的携带状态或检查点（未声明的阶段周期、对不上的计数或长度、可变周期均线共享输入尾中的非有限输入）、dtype 与其 directive 计算结果不同的缓存列、超出该列历史与行范围的检查点或首个有值位置、无法用平台行号表示的末端位置、带缓存 directive 列的 frame 里超过 2^53（状态字能精确携带的上限）的末端位置、同一列给出两次或其所在列无法衔接的 dtype 的首行之前数据（lead）、不只由数据列（每列一次、dtype 可由该列衔接）组成的检查点原始行、不属于该 frame 的 `time_frame` 状态（没有行的 frame 上的未闭合周期、列、dtype、周期或时区不符的 bar、没有 `DatetimeIndex` 的 frame），或不属于该 frame 的 `window` 状态（余量小于某个缓存列的读取范围、声明的列不是缓存列、行数达到或超过丢弃阈值）都会抛出写明字段的 `ValueError`，例如 `"state" of the cached column "ema:5"`。与所有 pickle 一样，只加载你信任的数据。
 
 ### 实时累积——一个 tf-aware DataFrame
 

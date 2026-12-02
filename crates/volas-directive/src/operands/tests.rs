@@ -132,7 +132,7 @@ fn a_window_reads_only_its_rows() {
     let n = Column::i64(vec![1, 2, 3, 4]);
     let df = DataFrame::new(vec!["close".into(), "n".into()], vec![Column::f64(vec![1.0, 2.0, 3.0, 4.0]), n], None)
         .unwrap()
-        .with_origin(10);
+        .with_origin(10).unwrap();
     let node = parse("sum:2@(close + n)").unwrap();
     let crate::types::Node::Command(cmd) = node.node() else { unreachable!() };
     let ops = Operands::window(&df, &cmd.series, 2);

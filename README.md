@@ -13,7 +13,7 @@ English | [简体中文](https://github.com/kaelzhang/volas/blob/main/README.zh-
 
 It is **not** a general-purpose pandas replacement. It is a narrow, fast DataFrame for candlestick / OHLCV workflows: append a new bar, keep indicator columns cached, and refresh only the stale tail.
 
-**volas** is also a Rust [crate](https://github.com/kaelzhang/volas/blob/main/crates/volas/README.md). Its guide covers the data model, checked writes and directive API.
+**volas** is also a Rust [crate](https://github.com/kaelzhang/volas/blob/main/crates/volas/README.md). Its guide covers the data model, absolute row positions, checked writes and directive API.
 
 <!-- doc-example: setup
 bars = DataFrame({name: df[name].to_numpy() for name in df.columns})

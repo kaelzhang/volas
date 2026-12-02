@@ -68,8 +68,17 @@ impl Replay for Replayer {
     }
 
     fn boundary(&self, frame: &DataFrame, name: &str, start: usize) -> Option<volas_core::Checkpoint> {
+        if start > frame.height() { return None; }
         checkpoint_at(frame, name, (frame.origin() + start).checked_sub(1)?)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn replay_boundary_declines_a_start_past_the_frame() {
+    let frame = DataFrame::new(vec!["close".into()], vec![volas_core::Column::f64(vec![1.0])], None)
+        .unwrap().with_origin(1).unwrap();
+    assert!(Replayer.boundary(&frame, "ema:5", usize::MAX).is_none());
 }
 
 /// The carried states of recursive cached column `name` as of `frame`'s rows `end - 1` and
@@ -224,7 +233,7 @@ mod cache_policy_tests {
     use volas_core::Column;
 
     fn closes(n: usize, origin: usize) -> DataFrame {
-        DataFrame::new(vec!["close".into()], vec![Column::f64((0..n).map(|i| 100.0 + (i as f64 * 0.7).sin()).collect::<Vec<_>>())], None).unwrap().with_origin(origin)
+        DataFrame::new(vec!["close".into()], vec![Column::f64((0..n).map(|i| 100.0 + (i as f64 * 0.7).sin()).collect::<Vec<_>>())], None).unwrap().with_origin(origin).unwrap()
     }
     fn bits(values: &[f64]) -> Vec<u64> { values.iter().map(|v| v.to_bits()).collect() }
 
@@ -273,7 +282,7 @@ mod cache_policy_tests {
                 let close: Vec<_> = (0..1600).map(|i| if missing && (i % 19 == 0 || (490..530).contains(&i)) {
                     f64::NAN
                 } else { 100.0 + (i as f64 * 0.7).sin() }).collect();
-                let source = DataFrame::new(vec!["close".into()], vec![Column::f64(close)], None).unwrap().with_origin(origin);
+                let source = DataFrame::new(vec!["close".into()], vec![Column::f64(close)], None).unwrap().with_origin(origin).unwrap();
                 for text in ["ema:5@(ma:20)", "ema:5@(close>ma:20)"] {
                     let node = crate::parse(text).unwrap();
                     let (column, state, before, anchors) = crate::exec::execute_for_cache(&source, &node).unwrap();

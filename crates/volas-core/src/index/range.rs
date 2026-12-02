@@ -38,15 +38,18 @@ impl RowStride {
         Ok(())
     }
 
+    /// Iterate a stride whose endpoints have been checked.
+    pub(crate) fn iter(self) -> impl ExactSizeIterator<Item = usize> + Clone {
+        (0..self.len).map(move |i| self.first.wrapping_add_signed(self.step.wrapping_mul(i as isize)))
+    }
+
     /// Materialize the positions only when the caller actually needs a gather.
     pub fn positions(self) -> Result<Vec<usize>> {
         if usize::try_from(self.last()?).is_err() {
             return Err(VolasError::Index("row stride is out of bounds".into()));
         }
         let mut positions = reserve_rows(self.len, "strided row positions")?;
-        positions.extend(
-            (0..self.len).map(|i| (self.first as i128 + self.step as i128 * i as i128) as usize),
-        );
+        positions.extend(self.iter());
         Ok(positions)
     }
 }
@@ -154,8 +157,23 @@ impl RangeLabels {
 
     pub(super) fn materialize(self, capacity: usize) -> Result<Vec<i64>> {
         let mut labels = reserve_rows(capacity, "integer index labels")?;
+        // A plain integer range avoids adding its first label in each SIMD chunk.
+        // The last i64 label can exist even when its exclusive end cannot.
+        if let Some(end) = self.first.checked_add(self.len as i64).filter(|_| self.step == 1) {
+            labels.extend(self.first..end);
+            return Ok(labels);
+        }
         self.extend_at(&mut labels, 0..self.len);
         Ok(labels)
+    }
+
+    pub(super) fn append_to(self, out: &mut crate::buffer::Buffer<i64>) -> Result<()> {
+        let result = if self.step == 1 {
+            out.try_extend_generated(self.len, |i| self.first.wrapping_add(i as i64))
+        } else {
+            out.try_extend_generated(self.len, |i| self.at(i))
+        };
+        result.map_err(|_| crate::capacity::reservation_error(self.len, "integer index labels"))
     }
 
     /// Append the labels at `positions` to `out`. A unit step (every positional

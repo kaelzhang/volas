@@ -32,6 +32,18 @@ fn row_capacity_error(rows: usize) -> VolasError {
     VolasError::Value(format!("a frame holds at most {MAX_ROWS} rows, not {rows}"))
 }
 
+/// The exclusive end of a frame's absolute row positions must fit in a row number.
+#[inline]
+pub(crate) fn admit_origin(origin: usize, height: usize) -> Result<usize> {
+    origin.checked_add(height).ok_or_else(|| origin_overflow(origin, height))
+}
+
+#[cold]
+#[inline(never)]
+fn origin_overflow(origin: usize, height: usize) -> VolasError {
+    VolasError::Overflow(format!("{height} rows at position {origin} exceed the absolute row limit"))
+}
+
 /// Row labels plus an optional name.
 ///
 /// `name` is index-wide metadata (pandas `Index.name`): it is recorded by
@@ -562,11 +574,13 @@ impl Index {
 
     /// Materialize the labels as a [`Column`] (for `reset_index`).
     pub fn to_column(&self) -> Result<Column> {
+        use crate::column::ColumnData;
+        use crate::validity::Validity;
         Ok(match &self.kind {
             IndexKind::Range { .. } | IndexKind::IntRange(_) => Column::i64(self.to_i64_labels()?),
-            IndexKind::Int64(v) => Column::i64(v.to_vec()),
-            IndexKind::Datetime(v, _) => Column::datetime(v.to_vec()),
-            IndexKind::Str(v) => Column { data: crate::column::ColumnData::Str(v.clone(), crate::validity::Validity::dense()) },
+            IndexKind::Int64(v) => Column { data: ColumnData::I64(v.clone(), Validity::dense()) },
+            IndexKind::Datetime(v, _) => Column { data: ColumnData::Datetime(v.clone()) },
+            IndexKind::Str(v) => Column { data: ColumnData::Str(v.clone(), Validity::dense()) },
         })
     }
 

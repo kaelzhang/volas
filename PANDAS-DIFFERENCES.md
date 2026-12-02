@@ -611,6 +611,9 @@ ValueError: append: column "z" is not in the target frame — appended rows must
 pandas (`concat`, outer) would instead grow the frame with the new column. volas
 rejects it so an exchange adding a field can never quietly lose data.
 
+Appending also raises `OverflowError` if the exclusive end of the frame's absolute
+row positions would exceed the platform's row-position limit.
+
 Rows appended with a default `RangeIndex` carry no labels of their own, so they take
 the next row labels: appended to a frame with integer labels `0, 1, 2`, one such row
 is labelled `3` (pandas `concat` keeps the row's own `0`, giving `0, 1, 2, 0`). This

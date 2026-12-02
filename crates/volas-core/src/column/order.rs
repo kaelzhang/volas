@@ -47,34 +47,42 @@ impl Column {
 
     /// Gather into the final buffers with room for rows the builder will append.
     pub(super) fn take_with_spare(&self, idx: &[usize], spare: usize, bytes: usize) -> Column {
-        let gather = |v: &[f64]| collect_with_spare(idx.iter().map(|&i| v[i]), spare);
+        self.gather(idx.iter().copied(), spare, bytes)
+    }
+
+    pub(crate) fn gather(&self, rows: impl ExactSizeIterator<Item = usize> + Clone, spare: usize, bytes: usize) -> Column {
+        let validity = |val: &Validity| val.take_indices(rows.clone());
         match self {
-            Column { data: ColumnData::F64(v) } => Column::f64(gather(v)),
-            Column { data: ColumnData::F32(v) } => Column::f32(collect_with_spare(idx.iter().map(|&i| v[i]), spare)),
+            Column { data: ColumnData::F64(v) } => Column::f64(collect_with_spare(rows.map(|i| v[i]), spare)),
+            Column { data: ColumnData::F32(v) } => Column::f32(collect_with_spare(rows.map(|i| v[i]), spare)),
             Column { data: ColumnData::Bool(v, val) } => {
-                Column::bool_masked(collect_with_spare(idx.iter().map(|&i| v[i]), spare), val.take(idx))
+                let valid = validity(val);
+                Column::bool_masked(collect_with_spare(rows.map(|i| v[i]), spare), valid)
             }
             Column { data: ColumnData::I64(v, val) } => {
-                Column::i64_masked(collect_with_spare(idx.iter().map(|&i| v[i]), spare), val.take(idx))
+                let valid = validity(val);
+                Column::i64_masked(collect_with_spare(rows.map(|i| v[i]), spare), valid)
             }
             Column { data: ColumnData::I32(v, val) } => {
-                Column::i32_masked(collect_with_spare(idx.iter().map(|&i| v[i]), spare), val.take(idx))
+                let valid = validity(val);
+                Column::i32_masked(collect_with_spare(rows.map(|i| v[i]), spare), valid)
             }
             // Gather straight into one contiguous `StrBuffer` (no intermediate
             // `Vec<String>`, so no per-cell allocation).
             Column { data: ColumnData::Str(v, val) } => {
+                let valid = validity(val);
                 if spare == 0 && bytes == 0 {
-                    return Column { data: ColumnData::Str(idx.iter().map(|&i| v.get(i)).collect(), val.take(idx)) };
+                    return Column { data: ColumnData::Str(rows.map(|i| v.get(i)).collect(), valid) };
                 }
-                let size = idx.iter().map(|&i| v.get(i).len()).sum::<usize>();
+                let size = rows.clone().map(|i| v.get(i).len()).sum::<usize>();
                 let capacity = if spare == 0 { size + bytes } else { (size * 2).max(size + bytes) };
                 let capacity = if capacity == 0 || spare == 0 { capacity } else { capacity.max(8) };
-                let rows = idx.len() + spare + usize::from(spare != 0);
-                let mut builder = crate::strbuf::StrBufferBuilder::with_capacities(rows, capacity);
-                for &i in idx { builder.push(v.get(i)); }
-                Column { data: ColumnData::Str(builder.finish(), val.take(idx)) }
+                let row_capacity = rows.len() + spare + usize::from(spare != 0);
+                let mut builder = crate::strbuf::StrBufferBuilder::with_capacities(row_capacity, capacity);
+                for i in rows { builder.push(v.get(i)); }
+                Column { data: ColumnData::Str(builder.finish(), valid) }
             }
-            Column { data: ColumnData::Datetime(v) } => Column::datetime(collect_with_spare(idx.iter().map(|&i| v[i]), spare)),
+            Column { data: ColumnData::Datetime(v) } => Column::datetime(collect_with_spare(rows.map(|i| v[i]), spare)),
         }
     }
 
@@ -651,19 +659,25 @@ impl Column {
             return false;
         }
         let cells = |same: &dyn Fn(usize) -> bool| {
-            (0..n).all(|i| match (self.is_valid(i), other.is_valid(i)) {
+            (0..n).all(|i| match (self.is_valid_in_bounds(i), other.is_valid_in_bounds(i)) {
                 (true, true) => same(i),
                 (a, b) => a == b,
             })
         };
         match (self, other) {
-            (Column { data: ColumnData::F64(a) }, Column { data: ColumnData::F64(b) }) => cells(&|i| a[i] == b[i]),
-            (Column { data: ColumnData::F32(a) }, Column { data: ColumnData::F32(b) }) => cells(&|i| a[i] == b[i]),
+            (Column { data: ColumnData::F64(a) }, Column { data: ColumnData::F64(b) }) => {
+                std::ptr::eq(a.as_slice(), b.as_slice())
+                    || a.iter().zip(b.iter()).all(|(a, b)| a == b || (a.is_nan() && b.is_nan()))
+            }
+            (Column { data: ColumnData::F32(a) }, Column { data: ColumnData::F32(b) }) => {
+                std::ptr::eq(a.as_slice(), b.as_slice())
+                    || a.iter().zip(b.iter()).all(|(a, b)| a == b || (a.is_nan() && b.is_nan()))
+            }
             (Column { data: ColumnData::I64(a, _) }, Column { data: ColumnData::I64(b, _) }) => cells(&|i| a[i] == b[i]),
             (Column { data: ColumnData::I32(a, _) }, Column { data: ColumnData::I32(b, _) }) => cells(&|i| a[i] == b[i]),
             (Column { data: ColumnData::Bool(a, _) }, Column { data: ColumnData::Bool(b, _) }) => cells(&|i| a[i] == b[i]),
             (Column { data: ColumnData::Str(a, _) }, Column { data: ColumnData::Str(b, _) }) => cells(&|i| a.get(i) == b.get(i)),
-            (Column { data: ColumnData::Datetime(a) }, Column { data: ColumnData::Datetime(b) }) => cells(&|i| a[i] == b[i]),
+            (Column { data: ColumnData::Datetime(a) }, Column { data: ColumnData::Datetime(b) }) => a == b,
             _ => false,
         }
     }

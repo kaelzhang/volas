@@ -240,7 +240,7 @@ fn frame(close: Vec<f64>) -> DataFrame {
     let open: Vec<f64> = close.iter().map(|c| c - 0.5).collect();
     DataFrame::new(vec!["open".into(), "close".into()], vec![Column::f64(open), Column::f64(close)], None)
         .unwrap()
-        .with_origin(0)
+        .with_origin(0).unwrap()
         .slice_data(0, n)
 }
 

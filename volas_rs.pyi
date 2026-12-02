@@ -848,8 +848,8 @@ def to_datetime(
 def directive_stringify(directive: str) -> str: ...
 def directive_lookback(directive: str) -> int: ...
 
-# The one reader of volas pickles (every `__reduce__` names it): rebuilds the object a
-# state of wire format 1 describes. Not for direct use.
+# The format 1 pickle reader checks the restored frame's absolute row end.
+# Frames with cached directives must also fit the exact float64 state positions.
 def _unpickle(state: dict[str, Any]) -> DataFrame | Series | Row | Timestamp: ...
 
 
