@@ -11,8 +11,11 @@ fn initial(d: usize, signal: Option<usize>) -> Vec<f64> {
 
 /// Capture by feeding the identical HH/LL-derived inputs from row `k-1`. Each EMA
 /// seeds at its first non-NaN input, including the second cascade and signal stages.
+/// Returns `None` until the supplied rows can hold the recursive seeds.
 pub fn stoch_momentum_final_state(high: &[f64], low: &[f64], close: &[f64], k: usize, d: usize, signal: Option<usize>) -> Option<Vec<f64>> {
-    crate::guard::state_after(initial(d, signal), close.len(), |row, prev, next| {
+    let n = close.len();
+    if !MaStage::ema(d).can_capture(n) || signal.is_some_and(|p| !MaStage::ema(p).can_capture(n)) { return None; }
+    crate::guard::state_after(initial(d, signal), n, |row, prev, next| {
         step(high, low, close, k, d, signal, row, prev, next)
     })
 }

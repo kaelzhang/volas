@@ -55,6 +55,9 @@ pub(crate) fn seal(df: &DataFrame, node: &Ast, end: usize) -> Option<Vec<f64>> {
         let cmd = bound(cmd);
         let kernel = crate::complete::state(df, cmd.series, end, |ops| {
             let (real, periods) = (ops.f64(0, "close").ok()?, ops.f64_required(1).ok()?);
+            if real.len() < cmd.spec.lookback_of(cmd.args) {
+                return None; // the checkpoint keeps the rows read during warm-up
+            }
             if !ops.clean() && [real.as_ref(), periods.as_ref()].into_iter().any(volas_compute::missing::holds_missing) {
                 return None; // the complete-row owner will call back after gathering
             }

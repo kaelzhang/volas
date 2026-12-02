@@ -66,6 +66,14 @@ impl MaStage {
         self.kind.lookback(self.period)
     }
 
+    /// Whether a capture can allocate the seed from the rows it has read.
+    pub(in crate::raw::indicators) fn can_capture(&self, rows: usize) -> bool {
+        match self.kind {
+            MaKind::Finite(_) => true,
+            MaKind::Recursive(kind) => kind.can_capture(self.period, rows),
+        }
+    }
+
     /// How many rows before the current one its step reads (a stage over another
     /// stage's output keeps that many of them).
     pub fn reach(&self) -> usize {
@@ -155,7 +163,9 @@ impl MaStage {
     }
 
     /// The state after the rows `0..n` of `term`, row 0 at absolute position `origin`.
+    /// A period-sized seed is allocated only when those rows can hold it.
     pub fn state(&self, n: usize, origin: usize, term: impl Fn(usize) -> f64) -> Option<Vec<f64>> {
+        if !self.can_capture(n) { return None; }
         state_after(self.initial(origin), n, |row, prev, next| self.step(row, &term, prev, next))
     }
 }
@@ -183,6 +193,12 @@ impl RecursiveKind {
     }
     fn seed_len(self, period: usize) -> usize { self.lookback(period).saturating_add(1) }
     fn state_len(self, period: usize) -> usize { self.seed_len(period).saturating_add(self.kernel_len() + 2) }
+
+    fn can_capture(self, period: usize, rows: usize) -> bool {
+        // MAMA's state is fixed. Other seeds include the next input in addition to
+        // the rows before it, so a capture at the lookback can prepare that next row.
+        self == Self::Mama || self.lookback(period) <= rows
+    }
 
     // [complete count (saturated), kernel..., complete tail + newest scratch].
     // The seed uses exactly the same rows and kernels as generic_ma. NaN stage
@@ -243,6 +259,9 @@ impl RecursiveKind {
     fn pass<S: crate::pass::StateSink>(self, data: &[f64], p: usize, states: &mut S) -> Option<Vec<f64>> {
         use crate::pass::States;
         use crate::missing::{CompleteRows, Input};
+        if S::CAPTURE && !self.can_capture(p, data.len()) {
+            return Some(vec![f64::NAN; data.len()]);
+        }
         let rows = CompleteRows::of(&[Input::new(data)]);
         let identity = self.is_ema_identity(p);
         if !S::CAPTURE {

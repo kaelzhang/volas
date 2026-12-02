@@ -518,7 +518,7 @@ fn stoch_state_len((first, second): (MaStage, Option<MaStage>)) -> usize {
 }
 
 /// A smoothed stochastic line's state after the rows (`stages` as in [`stoch_step`]),
-/// row 0 at absolute position `origin`.
+/// row 0 at absolute position `origin`. A recursive seed must fit in the supplied rows.
 pub fn stoch_state(
     high: &[f64],
     low: &[f64],
@@ -528,11 +528,13 @@ pub fn stoch_state(
     origin: usize,
 ) -> Option<Vec<f64>> {
     let (first, second) = stoch_stages(stages)?;
+    let n = close.len();
+    if !first.can_capture(n) || second.is_some_and(|ma| !ma.can_capture(n)) { return None; }
     let mut init = first.initial(origin);
     if let Some(second) = second {
         init.extend(second.chained_initial(origin));
     }
-    crate::guard::state_after(init, close.len(), |row, prev, next| {
+    crate::guard::state_after(init, n, |row, prev, next| {
         stoch_step(high, low, close, fastk_period, stages, row, prev, next)
     })
 }
