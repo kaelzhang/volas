@@ -219,7 +219,7 @@ df['ma:2']
 #### 参数
 
 - **data** `dict[str, list | np.ndarray] | DataFrame` 列数据，为以下之一：
-  - 一个 **dict**，把每个列名映射到等长的 list 或 NumPy 数组（`float`、`int`、`bool`、`datetime64` 或 `string`）；NumPy **masked array** 中被屏蔽的单元格成为 `volas.NA`；
+  - 一个 **dict**，把每个列名映射到等长的序列或 NumPy 数组（`float`、`int`、`bool`、`datetime64` 或 `string`）；序列按列表的规则校验，掩码数组中被屏蔽的单元格成为缺失值。
   - 另一个 volas **`DataFrame`**，此时会被拷贝（如同 `pandas.DataFrame(df)`）。
 
   构造函数**不接受** `pandas.DataFrame` 或 Arrow 对象——请改用专门的 [`DataFrame.from_pandas`](docs/zh-CN/interop.md#dataframefrom_pandaspdf---dataframe) / [`DataFrame.from_arrow`](docs/zh-CN/interop.md#dataframefrom_arrowdata-copyfalse---dataframe) 桥接。如果要附加 [`DatetimeIndex`](https://pandas.pydata.org/docs/reference/api/pandas.DatetimeIndex.html)，用 `to_datetime` 解析某一列，用 `set_index` 把它提升为索引，再用 `tz_localize` / `tz_convert` 打上时区标记。参见[时区](#时区)。
@@ -498,10 +498,10 @@ volas 无法得知你的各行数据是怎样产生的，因此依赖下面两�
 顶层函数，把 CSV 文件读成 `DataFrame`，并逐列推断 dtype；它是一个快速的 pandas 子集 CSV 读取器。
 
 - **path** `str | os.PathLike` CSV 文件路径——字符串或任意 `os.PathLike`（例如 `pathlib.Path`）。
-- **sep?** `str = ','` 字段分隔符（单个字符）；`delimiter` 是一个被接受的别名。
+- **sep?** `str = ','` 字段分隔符必须是单字节字符，双引号、回车和换行均会抛出 `ValueError`。`delimiter` 也可传入字段分隔符。
 - **header?** `bool = True` `True`（或省略）把第一行当作表头；`False` / `None` 表示无表头（列被命名为 `'0'`…`'n-1'`）。每个显式列名首次出现时保留原名，后续重复列依次使用可用的数字后缀，避开所有显式列名。例如，`a,a,a.1` 读作 `a,a.2,a.1`，`index_col='a.1'` 选中第三列。空表头在显式列名确定后使用 `Unnamed: {position}`（从零计数），如有冲突再加后缀。
 - **parse_dates?** `list[str] | None = None` 要解析成 datetime 列的列名，按其文本逐个解析（全部缺失的列就是全 `NaT`）。
-- **index_col?** `str | int | None = None` 要移入行索引的列名或整数位置；在 `parse_dates` *之后*应用，所以指定一个已解析的日期列会产生一个 `DatetimeIndex`。`False` 与 `None` 一样（pandas 的写法），所有列都保留为数据列；`True` 抛出 `ValueError`。
+- **index_col?** `str | int | None = None` 要移入行索引的列名或整数位置，在解析日期后应用。`False` 与 `None` 一样，保留所有数据列。`True` 抛出 `ValueError`。文件只有表头时返回空的 int64 索引，声明为日期的索引列则返回空的 `DatetimeIndex`。
 - **na_values?** `str | list[str] | None = None` 额外的缺失值标记。标记按单元格的原样匹配（与 pandas 一致）：首尾空白属于数据，所以 `" "` 单元格就是字符串 `" "`（并使该列成为文本列），除非把 `' '` 列在这里。数字和 bool 仍然在去掉首尾空白后读取。
 - **keep_default_na?** `bool = True` 同时把默认的 NA 标记也当作缺失。
 - **tz?** `str | tzinfo | None = None` `index_col` datetime 的时区（时区名、`zoneinfo.ZoneInfo` 或任意 `tzinfo`）：一个*naive*日期字符串按 `tz` 读入（存为 UTC，索引被标记为 `tz`，`'UTC'` 也不例外，因此索引是 tz-aware 的）。该列也可以同时列在 `parse_dates` 里。参见[时区](#时区)。接受以下之一：
@@ -932,6 +932,8 @@ volas.DataFrame({'a': [10, 20, 30]})['a'].shift(1).to_list()   # [<NA>, 10, 20]
 [PDEP-16]: https://github.com/pandas-dev/pandas/pull/58988
 
 [pandas、Arrow 与 DLPack 互操作](docs/zh-CN/interop.md#与-pandas-互操作)。
+
+Arrow 导入默认借用可直接使用的单块缓冲区，多批次表按批读取各自的字典并复制为自有快照。需要独立于上游数据的快照时，使用 `copy=True`。
 
 ## 错误处理
 

@@ -240,10 +240,10 @@ labels and values and start a new computation series. See
 [derived frames](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#derived-frames). NumPy bool masks on either
 indexing axis respect positive and negative strides.
 
-Arrow imports borrow matching buffers by default (`copy=False`). Arrow data is
-immutable: the producer and every alias must never write borrowed memory while
-imported objects or views survive. `copy=True` takes an owned snapshot; conversion
-layouts still copy. For example:
+Arrow imports borrow matching buffers by default (`copy=False`) when they can
+borrow the input as one chunk. Multi-batch tables and layouts that require
+conversion are copied. Keep borrowed Arrow data and all its aliases immutable
+while imported objects or views survive. Use `copy=True` for an owned snapshot.
 
 <!-- doc-example: setup
 import pyarrow as pa
@@ -260,8 +260,9 @@ Direct NumPy imports copy. See the
 
 Python selection preserves boolean Series labels and NumPy masked-array validity.
 Whole-column assignment broadcasts a zero-dimensional NumPy masked array with
-its dtype and mask intact. Masked cells become missing values; a masked scalar is
-never read by its hidden value as an operand, a position or a timestamp.
+its dtype and mask intact. Masked cells and arithmetic operands are missing
+values. A masked scalar raises when used in a comparison, as a position or
+as a timestamp.
 Equality compares labels and rejects naive / aware datetime pairs. Constructor
 `columns=` shares directive projection with `df[[...]]`; explicit NumPy `na_value`
 fills use the requested dtype, with each source column retaining its time unit

@@ -76,11 +76,11 @@ Whole-column assignment preserves the mask and dtype of a zero-dimensional NumPy
 `MaskedArray`. A masked scalar in a list of cells is treated like `None`, so its
 hidden value cannot produce a match in `isin`; every other sequence of cells (a
 `tuple`, a `collections.deque`, a `range`, …) is read as that list, under the same
-rules. Its hidden value is never read anywhere else either: as an arithmetic
-operand it is `volas.NA` (an all-missing result of the column's dtype), a comparison
-with it — as with `None` or `volas.NA` — raises `TypeError`, and it is no position,
-slice bound or timestamp (`TypeError` / `ValueError`). NumPy instead hands the hidden
-value to `__index__` / `__float__`.
+rules. Arithmetic with a masked scalar gives the same all-missing result as
+arithmetic with `volas.NA`. Comparing with `None`, `volas.NA`, `pd.NA` or a
+masked scalar raises `TypeError`. A masked position or positional slice bound
+raises `TypeError` and an integer or datetime label or instant raises `ValueError`.
+NumPy can hand the hidden value to `__index__` / `__float__`.
 
 ### Every `Series` is a single dtype; there is no `object`
 
@@ -820,8 +820,8 @@ The window API is pandas-aligned and differential-tested method by method
   signs are missing inputs for the directives and these window methods only. A
   whole-column reduction — `Series.sum()` / `mean()` / `var()` / `std()` / `cov()` /
   `corr()`, the `DataFrame` reductions and `DataFrame.cov()` / `corr()` — skips NaN
-  and keeps `±inf` as a value, as pandas does: `sum` is `inf`, and `var`, `cov` and
-  `corr` of a column holding one are `nan`.
+  and keeps `±inf` as a value, as pandas does. Variance is NaN with an infinite
+  input and covariance is NaN if an infinity remains after dropping NaN pairs.
 - **A correlation does not depend on its inputs' scale and stays within `[-1, 1]`.**
   `Series.corr`, `rolling(...).corr` and `ewm(...).corr` read a window whose second
   moments leave the normal float range (values beyond `1e154`, or as small as
