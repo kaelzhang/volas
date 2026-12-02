@@ -135,7 +135,7 @@ fn same_pass_anchors_match_prefix_continuations() {
                 vec![Column::f64(close.clone()), Column::f64(close.iter().map(|x| x - 0.5).collect()),
                     Column::f64(close.iter().map(|x| x + 1.0).collect()), Column::f64(close.iter().map(|x| x - 1.0).collect()),
                     Column::f64(close.iter().map(|x| x * 10.0).collect())], None).unwrap().with_origin(origin).unwrap();
-            for text in ["ema:20", "ma:20", "crsi", "close>ma:20", "ema:5@(ma:3)", "stochrsi.d:5,5,3,1",
+            for text in ["ema:20", "ma:20", "rocr100:20", "crsi", "close>ma:20", "ema:5@(ma:3)", "stochrsi.d:5,5,3,1",
                 "dema:20", "tema:20", "t3:20", "kama:20", "rsi:20", "wma:20", "trima:20", "sum:20",
                 "vwma:20", "cci:20", "boll.upper:20", "var:20", "stddev:20", "linearreg:20", "mfi:20",
                 "hma:20", "bbi", "dpo:20", "kst", "coppock", "cog:20", "correl:20@close,open", "beta:20@close,open",
@@ -155,6 +155,28 @@ fn same_pass_anchors_match_prefix_continuations() {
                 assert_eq!(format!("{before:?}"), format!("{:?}", initial_state(&df, &node, n - 1)), "{text}");
             }
         }
+    }
+}
+
+#[test]
+fn relative_vigor_uses_columns_with_a_known_input_band() {
+    use volas_core::missing::InputFact;
+
+    let names = ["open", "high", "low", "close"].map(String::from).to_vec();
+    let columns = [10., 12., 8., 11.].map(|price| Column::f64(vec![price; 12]));
+    let df = DataFrame::new(names, columns.into(), None).unwrap();
+    for name in df.names() {
+        assert_eq!(df.column(name).unwrap().input_fact_with_floor(), InputFact::WithinBand);
+    }
+
+    let node = parse("relative_vigor:3").unwrap();
+    let direct = execute(&df, &node).unwrap();
+    let (carried, state, _, _) = volas_directive::exec::execute_with_states_and_anchors(&df, &node).unwrap();
+    assert!(state.is_some());
+    for column in [direct, carried] {
+        let values = column.as_f64().unwrap();
+        assert!(values[..5].iter().all(|value| value.is_nan()));
+        assert_eq!(values[5..], [0.25; 7]);
     }
 }
 
