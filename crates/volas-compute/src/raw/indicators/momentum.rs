@@ -784,7 +784,7 @@ fn imi_term(o: f64, c: f64) -> [f64; 2] {
 /// IMI from a window's up / down sums: `100·up/(up+down)`.
 #[inline]
 fn imi_value(up: f64, down: f64) -> f64 {
-    100.0 * (up / (up + down))
+    crate::range::ratio_product(up, up + down, 100.0)
 }
 
 #[inline(always)]
@@ -809,17 +809,7 @@ fn imi_wide(open: &[f64], close: &[f64], rows: std::ops::RangeInclusive<usize>) 
 /// bad bar is NaN rather than silently losing a term.
 #[inline]
 fn ultosc_value([a1, b1, a2, b2, a3, b3]: [f64; 6]) -> f64 {
-    let mut output = 0.0;
-    if b1 != 0.0 {
-        output += 4.0 * (a1 / b1);
-    }
-    if b2 != 0.0 {
-        output += 2.0 * (a2 / b2);
-    }
-    if b3 != 0.0 {
-        output += a3 / b3;
-    }
-    100.0 * (output / 7.0)
+    crate::range::weighted_ratio_product([(a1, b1, 4.0), (a2, b2, 2.0), (a3, b3, 1.0)], 7.0, 100.0)
 }
 
 

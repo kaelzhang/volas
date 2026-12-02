@@ -275,15 +275,12 @@ fn midpoint_halves(a: f64, b: f64) -> f64 {
     a * 0.5 + b * 0.5
 }
 
-/// The mean `Σ rows / n` of finite `rows` added in their order, where that plain sum
-/// overflowed although the mean does not: the rows lowered by `2⁶⁴` added in the same
-/// order and the mean raised back — the plain sum's own roundings, in a range that
-/// holds it.
+/// Mean of an ordered sum that exceeded float64. Carry the exponent of
+/// each subtotal so a cancellation can expose a small subsequent input.
 #[cold]
 #[inline(never)]
-pub(crate) fn lowered_mean(rows: impl Iterator<Item = f64>, n: f64) -> f64 {
-    let subtotal = rows.fold(0.0, |sum, x| sum + x * LOWER);
-    ratio_product(subtotal, n, RAISE)
+pub(crate) fn wide_ordered_mean(rows: impl Iterator<Item = f64>, n: f64) -> f64 {
+    rows.map(Wide::of).fold(Wide::of(0.0), Wide::add).div(Wide::of(n)).value()
 }
 
 /// `x` lowered by `2⁶⁴` — exactly, unless it is below `2⁻⁹⁵⁸` — for a value formed
@@ -413,6 +410,31 @@ pub(crate) fn ratio_product(a: f64, b: f64, c: f64) -> f64 {
     } else {
         ratio * c
     }
+}
+
+/// Apply a factor to a weighted average of ratios, omitting zero divisors.
+/// Keep the ordinary weighting order until a nonzero quotient loses precision.
+#[inline]
+pub(crate) fn weighted_ratio_product(terms: [(f64, f64, f64); 3], divisor: f64, factor: f64) -> f64 {
+    let mut sum = 0.0;
+    let mut tiny = false;
+    for (a, b, weight) in terms {
+        if b != 0.0 {
+            let ratio = a / b;
+            tiny |= (ratio.abs() < f64::MIN_POSITIVE) & (a != 0.0);
+            sum += weight * ratio;
+        }
+    }
+    if tiny { wide_weighted_ratio_product(terms, divisor, factor) }
+    else { ratio_product(sum, divisor, factor) }
+}
+
+#[cold]
+#[inline(never)]
+fn wide_weighted_ratio_product(terms: [(f64, f64, f64); 3], divisor: f64, factor: f64) -> f64 {
+    let weighted = terms.into_iter().filter(|&(_, b, _)| b != 0.0)
+        .map(|(a, b, weight)| Wide::of(a).div(Wide::of(b)).mul(Wide::of(weight)));
+    wide_average(weighted, 1).div(Wide::of(divisor)).mul(Wide::of(factor)).value()
 }
 
 /// Mark a quotient that may have lost precision before multiplication. The
@@ -770,7 +792,7 @@ fn totals_tested(mut out: Vec<f64>, first: f64, tested: impl Fn(&mut Total, usiz
     (out, acc)
 }
 
-/// `2⁻⁶⁴` and `2⁶⁴`, the exact scaling of [`rescaled`] and [`lowered_mean`].
+/// `2⁻⁶⁴` and `2⁶⁴`, the powers used by [`rescaled`].
 const LOWER: f64 = f64::from_bits((1023 - 64) << 52);
 const RAISE: f64 = f64::from_bits((1023 + 64) << 52);
 
@@ -915,7 +937,7 @@ mod tests {
         assert_eq!(widened([f64::MAX, f64::MAX], 0, |[a, b]| (a + b) / (a + b)), 1.0);
         // a degree below zero scales back down
         assert_eq!(rescaled([2.0, 6.0], -1, |[a, b]| 1.0 / (a + b)), 0.125);
-        assert_eq!(lowered_mean([f64::MAX, f64::MAX].into_iter(), 2.0), f64::MAX);
+        assert_eq!(wide_ordered_mean([f64::MAX, f64::MAX].into_iter(), 2.0), f64::MAX);
         assert_eq!(raise(lower(3.0)), 3.0);
     }
 

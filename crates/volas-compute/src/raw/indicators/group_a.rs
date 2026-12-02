@@ -217,8 +217,11 @@ fn chop_read<const BOUNDED: bool>(high: &[f64], low: &[f64], close: &[f64], n: u
         .map(|i| {
             let width = hh[i] - ll[i];
             let total = mean_tr[i] * n as f64;
-            let ratio = if !BOUNDED && n > 0 && i >= n
-                && (width.is_infinite() | total.is_infinite() | (mean_tr[i].abs() < f64::MIN_POSITIVE))
+            // An upper bound rules out overflow, but its averages can still
+            // round in the subnormal range.
+            let recover = (!BOUNDED && (width.is_infinite() | total.is_infinite()))
+                | (mean_tr[i].abs() < f64::MIN_POSITIVE);
+            let ratio = if recover && n > 0 && i >= n
             {
                 chop_wide([high, low, close], &tr, i + 1 - n..=i, mean_tr[i], [hh[i], ll[i]])
             } else {

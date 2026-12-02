@@ -95,7 +95,7 @@ pub fn relative_vigor_batch(prices: [&[f64]; 4], n: usize, origin: usize, band: 
 
 fn rvi_line(prices: [&[f64]; 4], n: usize,
     origin: usize, band: Option<bool>, states: &mut impl crate::pass::StateSink) -> (Vec<f64>, bool) {
-    let (mut terms, bounded) = rvi_differences(prices, band);
+    let (mut terms, bounded, positive_ranges) = rvi_differences(prices, band);
     if bounded {
         smooth_differences::<true>(&mut terms);
     } else {
@@ -103,11 +103,10 @@ fn rvi_line(prices: [&[f64]; 4], n: usize,
     }
     let line = if bounded {
         let mut line = kernels::sma_internal_pair(&terms, n, origin, 3, states, |[a, b]| a / b);
-        // In-band means are finite and either normal or zero after warm-up.
-        // The fused quotient is final except for NaNs caused by two zero means.
-        let first = if n == 0 { line.len() } else { n.saturating_add(2).min(line.len()) };
-        if volas_core::missing::any_missing(&line[first..]) {
-            rvi_recover_cancellation(&mut line[first..], prices, n, first);
+        // After warm-up a strictly positive range stays normal through both
+        // means. The quotient can only be NaN if both means cancel to zero.
+        if !positive_ranges {
+            rvi_recover_cancellation(&mut line, prices, n);
         }
         line
     } else {
@@ -119,7 +118,10 @@ fn rvi_line(prices: [&[f64]; 4], n: usize,
 
 #[cold]
 #[inline(never)]
-fn rvi_recover_cancellation(line: &mut [f64], prices: [&[f64]; 4], n: usize, first: usize) {
+fn rvi_recover_cancellation(line: &mut [f64], prices: [&[f64]; 4], n: usize) {
+    let first = if n == 0 { line.len() } else { n.saturating_add(2).min(line.len()) };
+    let line = &mut line[first..];
+    if !volas_core::missing::any_missing(line) { return; }
     let [open, high, low, close] = prices;
     let mut flat_through = 0;
     for (offset, ratio) in line.iter_mut().enumerate() {
@@ -150,15 +152,21 @@ fn smooth_differences<const FINITE: bool>(terms: &mut [[f64; 2]]) {
 
 /// The difference pass already reads every price. Learn the range proof there
 /// and only revisit an IEEE difference that might read a non-finite price.
-fn rvi_differences([open, high, low, close]: [&[f64]; 4], band: Option<bool>) -> (Vec<[f64; 2]>, bool) {
+fn rvi_differences([open, high, low, close]: [&[f64]; 4], band: Option<bool>) -> (Vec<[f64; 2]>, bool, bool) {
     let len = close.len();
     let rows = close.iter().zip(&open[..len]).zip(&high[..len]).zip(&low[..len]);
+    let mut positive_ranges = true;
     if let Some(bounded) = band {
         let diffs = rows.map(|(((&c, &o), &h), &l)| {
             let [co, hl] = [c - o, h - l];
-            if bounded { [co, hl] } else { [missing::term(&[c, o], co), missing::term(&[h, l], hl)] }
+            if bounded {
+                positive_ranges &= hl > 0.0;
+                [co, hl]
+            } else {
+                [missing::term(&[c, o], co), missing::term(&[h, l], hl)]
+            }
         }).collect();
-        return (diffs, bounded);
+        return (diffs, bounded, positive_ranges);
     }
 
     use volas_core::missing::{INPUT_MAGNITUDE_FLOOR as FLOOR, INPUT_MAGNITUDE_LIMIT as LIMIT};
@@ -169,13 +177,15 @@ fn rvi_differences([open, high, low, close]: [&[f64]; 4], band: Option<bool>) ->
     let mut outside_band = 0;
     let mut diffs = Vec::with_capacity(len);
     diffs.extend(rows.map(|(((&c, &o), &h), &l)| {
+        let range = h - l;
         outside_band |= outside(c) | outside(o) | outside(h) | outside(l);
-        [c - o, h - l]
+        positive_ranges &= range > 0.0;
+        [c - o, range]
     }));
     if outside_band != 0 && volas_core::missing::any_missing(diffs.as_flattened()) {
         settle_differences(&mut diffs, [open, high, low, close]);
     }
-    (diffs, outside_band == 0)
+    (diffs, outside_band == 0, positive_ranges)
 }
 
 #[cold]

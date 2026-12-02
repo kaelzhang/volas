@@ -90,6 +90,70 @@ def test_ema_seed_retains_a_mean_when_the_lowered_quotient_underflows():
     _assert_last(data, 'ema:8', 2. ** -1013, exact=True)
 
 
+@pytest.mark.parametrize('large, small', [(2. ** 700, 2. ** -376), (2. ** 300, 2. ** -776)])
+@pytest.mark.parametrize('directive, units', [
+    ('rsi:2', 25), ('imi:2', 25), ('plus_di:2', 17), ('minus_di:2', 17), ('ultosc:1,1,1', 25),
+])
+def test_percentage_keeps_a_representable_result_when_the_quotient_is_too_small(directive, units, large, small):
+    inputs = {
+        'rsi:2': dict(close=[large, 0., small]),
+        'imi:2': dict(open=[large, 0.], close=[0., small]),
+        'plus_di:2': dict(high=[0., 0., small], low=[-large] * 3, close=[0., 0., small]),
+        'minus_di:2': dict(high=[large] * 3, low=[0., 0., -small], close=[0., 0., -small]),
+        'ultosc:1,1,1': dict(high=[large] * 2, low=[0.] * 2, close=[0., small]),
+    }
+    data = {name: np.array(values) for name, values in inputs[directive].items()}
+    _assert_last(data, directive, units * Q, exact=True)
+
+
+@pytest.mark.parametrize('directive', ['ad', 'iii', 'adosc:1,2', 'cmf:1'])
+@pytest.mark.parametrize('exponent', [699, 1023])
+def test_close_location_retains_a_small_move_inside_a_symmetric_range(directive, exponent):
+    high = 2. ** exponent
+    if directive == 'cmf:1':
+        volume, close, flow = 1., 2. ** (exponent - 1000), 2. ** -1000
+    elif exponent == 699:
+        volume, close, flow = 2. ** 700, 2. ** -700, 2. ** -699
+    else:
+        volume, close, flow = high, 2. ** -50, 2. ** -50
+    expected = flow - (2. / 3.) * flow if directive == 'adosc:1,2' else flow
+    data = dict(high=np.full(4, high), low=np.full(4, -high),
+                close=np.array([0., 0., 0., close]), volume=np.full(4, volume))
+    _assert_last(data, directive, expected, exact=True)
+
+
+def test_ema_seed_retains_a_term_before_dividing_the_wide_sum():
+    largest = np.finfo(float).max
+    data = _bars([largest, largest, -largest, -largest, 0., 0., 0., 2. ** -1011])
+    _assert_last(data, 'ema:8', 2. ** -1014, exact=True)
+
+
+@pytest.mark.parametrize('directive', ['dema:8', 'tema:8', 'trix:8', 'ma:8,8'])
+def test_cascaded_ema_preserves_the_first_seed_after_overflow_and_cancellation(directive):
+    small = 2. ** -1011
+    reference = np.array([0.] * 7 + [small] + [0.] * 39)
+    prices = reference.copy()
+    largest = np.finfo(float).max
+    prices[:4] = [largest, largest, -largest, -largest]
+    expected = _run(_bars(reference), directive)[-1]
+    assert np.isfinite(expected) and expected != 0.
+    _assert_last(_bars(prices), directive, expected, prefix=45, exact=True)
+
+
+def test_bop_divides_two_smallest_positive_differences():
+    data = dict(open=np.zeros(2), high=np.full(2, Q), low=np.zeros(2), close=np.full(2, Q))
+    _assert_last(data, 'bop', 1., exact=True)
+
+
+def test_chop_divides_the_unrounded_sum_of_subnormal_true_ranges():
+    data = dict(high=np.array([2., 2., 3.]) * Q, low=np.zeros(3), close=np.array([1., 1., 2.]) * Q)
+    expected = 100. * np.log10(5. / 3.) / np.log10(2.)
+    _assert_last(data, 'chop:2', expected)
+    frame = DataFrame(data)
+    frame.exec('atr:2')
+    np.testing.assert_allclose(frame.exec('chop:2', dtype='float64')[-1], expected, rtol=1e-12, atol=0.)
+
+
 def _bars(prices, volume=None):
     close = np.asarray(prices, dtype=float)
     data = dict(high=close, low=close, close=close)

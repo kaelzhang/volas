@@ -14,6 +14,7 @@
 use crate::accum::shift_row;
 use crate::guard::{Order, Slide, Window};
 use crate::missing;
+use crate::range::Wide;
 use crate::raw::smoothing;
 
 mod sma;
@@ -46,7 +47,7 @@ pub(crate) fn sma_seed(data: &[f64], period: usize) -> Option<(usize, f64)> {
 
 /// The seed `sum / period` of the first `period` present values of `data`, which end at
 /// row `last`: where finite values carried the sum past the range, their mean from the
-/// values lowered into it ([`crate::range::lowered_mean`]).
+/// values summed with a separate exponent ([`crate::range::wide_ordered_mean`]).
 #[inline]
 fn seed_mean(sum: f64, data: &[f64], last: usize, period: usize) -> f64 {
     let mean = sum / period as f64;
@@ -57,7 +58,7 @@ fn seed_mean(sum: f64, data: &[f64], last: usize, period: usize) -> f64 {
 #[cold]
 #[inline(never)]
 fn seed_mean_wide(data: &[f64], last: usize, period: usize) -> f64 {
-    crate::range::lowered_mean(data[..=last].iter().copied().filter(|x| !x.is_nan()), period as f64)
+    crate::range::wide_ordered_mean(data[..=last].iter().copied().filter(|x| !x.is_nan()), period as f64)
 }
 
 /// SMA-seeded recursive smoother — the shape TA-Lib uses for EMA / Wilder. The
@@ -315,8 +316,7 @@ pub(crate) fn cascade_warmup<const S: usize>(
     }
     let mut e = [0.0f64; S];
     let mut acc = [0.0f64; S];
-    // the same sums of the inputs lowered into range, for a seed whose sum overflows
-    let mut low = [0.0f64; S];
+    let mut wide: [Option<Wide>; S] = [None; S];
     let mut cnt = [0usize; S];
     let mut seeded = [false; S];
     for &raw in &data[..=lookback] {
@@ -326,12 +326,19 @@ pub(crate) fn cascade_warmup<const S: usize>(
                 e[s] = step(e[s], x);
                 x = e[s];
             } else if !x.is_nan() {
-                acc[s] += x;
-                if !bounded { low[s] += crate::range::lower(x); }
+                if let Some(sum) = wide[s] {
+                    wide[s] = Some(sum.add(Wide::of(x)));
+                } else {
+                    let next = acc[s] + x;
+                    if !bounded && !next.is_finite() {
+                        wide[s] = Some(Wide::of(acc[s]).add(Wide::of(x)));
+                    }
+                    acc[s] = next;
+                }
                 cnt[s] += 1;
                 if cnt[s] == period {
-                    e[s] = if bounded { acc[s] / period as f64 }
-                        else { cascade_seed_mean(acc[s], low[s], period) };
+                    let divisor = period as f64;
+                    e[s] = wide[s].map_or(acc[s] / divisor, |sum| sum.div(Wide::of(divisor)).value());
                     seeded[s] = true;
                     x = e[s];
                 } else {
@@ -343,13 +350,6 @@ pub(crate) fn cascade_warmup<const S: usize>(
         }
     }
     Some((lookback, e))
-}
-
-/// Finish a cascade's ordered seed sum, using its scaled sum if it overflowed.
-#[inline(always)]
-fn cascade_seed_mean(sum: f64, low: f64, period: usize) -> f64 {
-    let mean = sum / period as f64;
-    if mean.is_finite() { mean } else { crate::range::raise(low / period as f64) }
 }
 
 /// Advance an `S`-deep cascade one bar from the carried stage vector `e`, each stage
