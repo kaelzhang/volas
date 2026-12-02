@@ -39,7 +39,10 @@ pub(super) fn dispatch(
             arg_f64(args, 2),
         )),
         ("hma", _) => f64col(ind::hma(&close(0)?, arg_usize(args, 0), ops.origin())),
-        ("swma", _) => f64col(ind::swma(&close(0)?)),
+        ("swma", _) => {
+            let x = close(0)?;
+            f64col(ind::swma_with(&x, ops.all_bounded()))
+        }
         ("dema", _) => f64col(ind::dema(&close(0)?, arg_usize(args, 0))),
         ("tema", _) => f64col(ind::tema(&close(0)?, arg_usize(args, 0))),
         ("trima", _) => f64col(ind::trima(&close(0)?, arg_usize(args, 0), ops.origin())),
@@ -306,7 +309,7 @@ pub(super) fn dispatch(
                     ops.origin(),
                 ))
             } else {
-                f64col(ind::ttm_squeeze_momentum(&high, &low, &close, n, ops.origin()))
+                f64col(ind::ttm_squeeze_momentum_with(&high, &low, &close, n, ops.origin(), ops.all_bounded()))
             }
         }
         ("pivot_points", sub) => {

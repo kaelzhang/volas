@@ -402,6 +402,32 @@ def test_oscillator_continuations_cross_into_and_out_of_overflowing_ranges(direc
     _assert_magnitude_matches(directive, normal, (1023, 0), (0, 0), prefix=9)
 
 
+def test_relative_vigor_signal_recovers_a_large_ratio_of_bounded_prices():
+    # Each input fits the cached upper bound, but doubling the RVI ratio
+    # inside the signal's weighted sum already overflows.
+    data = dict(open=np.zeros(12), high=np.full(12, 2. ** -623),
+                low=np.zeros(12), close=np.full(12, 2. ** 400))
+    directive = 'relative_vigor.signal:1'
+    expected = np.full(12, 2. ** 1023)
+    expected[:6] = np.nan
+    assert_exact(_run(data, directive), expected)
+    _assert_paths_match(directive, data, expected, 5)
+
+
+def test_ttm_momentum_regresses_differences_wider_than_its_bounded_inputs():
+    # With n=2 the fit reads its last difference. At row 2 the close is -1,
+    # the extrema midpoint is 1 and the close mean is 0, so the delta is -1.5.
+    close = np.array([1., 1., -1., 1., -1., 1., 1., -1.])
+    data = dict(high=np.ones_like(close), low=np.ones_like(close), close=close)
+    directive = 'ttm_squeeze:2'
+    ordinary = _run(data, directive)
+    assert ordinary[2] == -1.5
+    scaled = {name: np.ldexp(row, 400) for name, row in data.items()}
+    expected = np.ldexp(ordinary, 400)
+    assert_exact(_run(scaled, directive), expected)
+    _assert_paths_match(directive, scaled, expected, 3)
+
+
 @pytest.mark.parametrize('cycle', [[2e-153, 1.0], [2e-153, 2e-153, 1.0]], ids=['nonzero-anchor', 'zero-anchor'])
 def test_beta_recovers_an_overflowing_centred_product_with_finite_sums(cycle):
     # Individual squared deviations and their sum are finite, but the product

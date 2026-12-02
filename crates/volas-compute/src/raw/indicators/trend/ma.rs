@@ -489,7 +489,12 @@ pub fn hma_pass<S: crate::pass::StateSink>(close: &[f64], period: usize, origin:
 /// Symmetrically-Weighted Moving Average (TradingView `ta.swma`): fixed 4-bar
 /// window, weights `[1/6, 2/6, 2/6, 1/6]` (oldest→newest). Lookback 3.
 pub fn swma(close: &[f64]) -> Vec<f64> {
-    crate::range::compose(close.len(), 3, false,
+    swma_with(close, false)
+}
+
+/// SWMA with prices known finite and within the input magnitude limit.
+pub fn swma_with(close: &[f64], bounded: bool) -> Vec<f64> {
+    crate::range::compose(close.len(), 3, bounded,
         |i| close[i - 3] / 6.0 + close[i - 2] * 2.0 / 6.0 + close[i - 1] * 2.0 / 6.0 + close[i] / 6.0,
         |i| {
             let rows = [close[i - 3], close[i - 2], close[i - 1], close[i]];

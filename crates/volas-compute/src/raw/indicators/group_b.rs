@@ -195,9 +195,16 @@ pub fn coppock_pass_with<S: crate::pass::StateSink>(close: &[f64], w: usize, roc
 
 /// 4-bar symmetric weighted MA, weights `[1, 2, 2, 1] / 6` (newest first); NaN until 3 prior
 /// bars exist. The RVI numerator / denominator / signal smoother.
-fn swma4(x: &[f64], bounded: bool) -> Vec<f64> {
+fn swma4(x: &[f64], bounded: bool, first_ready: usize) -> Vec<f64> {
     let rows = |i: usize| resume::swma4_rows(|j| x[j], i);
-    crate::range::compose(x.len(), 3, bounded, |i| resume::swma4_mean(rows(i)), |i| resume::swma4_wide(rows(i)))
+    let mut out = crate::range::compose_rows(x.len(), 3, |i| resume::swma4_mean(rows(i)));
+    // During warm-up a NaN operand already determines the IEEE result. Only
+    // later rows can need recovery from overflow on four finite operands.
+    let first = first_ready.min(out.len());
+    if !bounded && volas_core::missing::any_missing(&out[first..]) {
+        crate::range::settle(&mut out, first, |i| resume::swma4_wide(rows(i)));
+    }
+    out
 }
 
 /// Relative Vigor Index = `SMAₙ(swma4(C − O)) / SMAₙ(swma4(H − L))`.
@@ -240,8 +247,8 @@ pub fn relative_vigor_pass_with<S: crate::pass::StateSink>(open: &[f64],
     let co = differences(close, open);
     let hl = differences(high, low);
     let (mut a, mut b) = (states.child(), states.child());
-    let num = kernels::sma_internal_pass(&swma4(&co, bounded), n, origin, &mut a);
-    let den = kernels::sma_internal_pass(&swma4(&hl, bounded), n, origin, &mut b);
+    let num = kernels::sma_internal_pass(&swma4(&co, bounded, 3), n, origin, &mut a);
+    let den = kernels::sma_internal_pass(&swma4(&hl, bounded, 3), n, origin, &mut b);
     states.compose(len, &[&a, &b], |_, _| {});
     if bounded {
         (0..len).map(|i| num[i] / den[i]).collect()
@@ -296,7 +303,9 @@ pub fn relative_vigor_signal_pass_with<S: crate::pass::StateSink>(open: &[f64],
     let mut stage = states.child();
     let rvi = relative_vigor_pass_with(open, high, low, close, n, origin, bounded, &mut stage);
     states.compose(close.len(), &[&stage], |end, out| out.extend_from_slice(&rvi[end.saturating_sub(3)..end]));
-    swma4(&rvi, false)
+    // The inner SMA starts no earlier than n+2, then the signal needs three
+    // more rows. The quotient itself can exceed any bound on the source prices.
+    swma4(&rvi, false, n.saturating_add(5))
 }
 
 /// DKX 多空线 = `WMA(MID, 20)`, `MID = (3·C + L + O + H) / 6`. The fixed 20-period linear
@@ -631,23 +640,48 @@ pub fn ichimoku_with(
 /// TTM Squeeze momentum = `linregₙ( C − ((HHₙ + LLₙ)/2 + SMAₙ(C)) / 2 )` (John Carter /
 /// thinkorswim). Source: John Carter / StockCharts — TTM Squeeze.
 pub fn ttm_squeeze_momentum(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize) -> Vec<f64> {
+    ttm_squeeze_momentum_with(high, low, close, n, origin, false)
+}
+
+/// TTM momentum with a proof that the inputs are finite and within the input magnitude limit.
+pub fn ttm_squeeze_momentum_with(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize, bounded: bool) -> Vec<f64> {
     let len = high.len();
     let hh = super::hhv(high, n);
     let ll = super::llv(low, n);
     let sma = super::ma(close, n, origin);
-    let (mut delta, maximum) = crate::range::compose_top(len, n.saturating_sub(1),
-        |i| close[i] - ((hh[i] + ll[i]) * 0.5 + sma[i]) * 0.5,
-        |i| close[i] - crate::range::midpoint(crate::range::midpoint(hh[i], ll[i]), sma[i]));
-    // `delta` warms up with NaN; linearreg's running sum would propagate it, so run the
-    // regression over the finite tail and place it back at the matching offset.
-    let start = delta.iter().position(|x| !x.is_nan()).unwrap_or(len);
+    let warmup = n.saturating_sub(1).min(len);
+    let (mut delta, start, bounded) = if bounded && n >= 2 && warmup < len {
+        let (close, ll, sma) = (&close[..len], &ll[..len], &sma[..len]);
+        let delta = crate::range::compose_rows(len, warmup, |i| squeeze_delta(close[i], hh[i], ll[i], sma[i]));
+        // Extrema and means stay within the prices' 2^400 bound. The difference
+        // can reach 2^401, still inside the regression's arithmetic range:
+        // even its cubic-in-period numerator stays below 2^600 on 64-bit hosts.
+        (delta, warmup, true)
+    } else {
+        squeeze_delta_checked(close, &hh, &ll, &sma, warmup)
+    };
     if start < len {
-        let rows = &delta[start..];
-        let bounded = maximum <= volas_core::missing::INPUT_MAGNITUDE_LIMIT;
-        let sub = super::linreg_pass_with(rows, n, super::LinregLine::Value, origin + start, bounded, &mut ());
+        let sub = super::linreg_pass_with(&delta[start..], n, super::LinregLine::Value, origin + start, bounded, &mut ());
         delta[start..].copy_from_slice(&sub);
     }
     delta
+}
+
+#[inline(always)]
+fn squeeze_delta(close: f64, high: f64, low: f64, sma: f64) -> f64 {
+    close - ((high + low) * 0.5 + sma) * 0.5
+}
+
+#[cold]
+#[inline(never)]
+fn squeeze_delta_checked(close: &[f64], hh: &[f64], ll: &[f64], sma: &[f64], warmup: usize) -> (Vec<f64>, usize, bool) {
+    let (delta, maximum) = crate::range::compose_top(hh.len(), warmup,
+        |i| squeeze_delta(close[i], hh[i], ll[i], sma[i]),
+        |i| close[i] - crate::range::midpoint(crate::range::midpoint(hh[i], ll[i]), sma[i]));
+    // Missing inputs can extend the leading NaN run. Linear regression starts
+    // at the first available difference, at its original absolute position.
+    let start = delta.iter().position(|x| !x.is_nan()).unwrap_or(delta.len());
+    (delta, start, maximum <= volas_core::missing::INPUT_MAGNITUDE_LIMIT)
 }
 
 /// TTM Squeeze on/off: `1.0` when the Bollinger Bands (n, `bb_mult`·σ) sit inside the Keltner
