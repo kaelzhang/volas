@@ -137,7 +137,7 @@ entry below links into its guide.
 - [Syntax of directive](https://github.com/kaelzhang/volas/blob/main/docs/directives.md#syntax-of-directive)
 - [Recursive MAVP checkpoints and refresh cost](https://github.com/kaelzhang/volas/blob/main/docs/directives.md#refresh-cost)
 - [Indexing & selection](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#indexing--selection)
-- [Writing & assignment](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#writing--assignment)
+- [Writing & assignment, including cached directive overrides](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#writing--assignment)
 - [Timezones](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#timezones)
 - [Reproducible timezone deployment](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#reproducible-timezone-deployment)
 - [Missing values (`volas.NA`)](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#missing-values-volasna)

@@ -906,6 +906,12 @@ value. volas decides per operation by the kind of result it produces:
 
 pandas returns a float computed from the rounded input in the last row.
 
+### Assignment to cached directives
+
+Writing to a cached directive turns it into a data column and removes any window declaration for it.
+The write raises `ValueError` if a surviving cached directive uses the newly shadowed command.
+See [writing and assignment](docs/pandas-compatibility.md#writing--assignment).
+
 ### Conversions are lossless or raise
 
 One conversion rule serves every target-typed write (`iat` / `iloc` / `at` / `loc`

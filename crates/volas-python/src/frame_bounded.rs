@@ -312,6 +312,13 @@ impl PyDataFrame {
         )))
     }
 
+    /// Keep only declarations whose cached column survived a successful data write.
+    pub(crate) fn prune_window_declarations(&mut self) {
+        if let Some(window) = &mut self.window {
+            window.declared.retain(|name| self.inner.is_computed(name));
+        }
+    }
+
     /// Whether every declared directive is past its warm-up on every visible row: its
     /// first present value (where its warm-up ended, counted in the rows it reads
     /// complete) is at or before the first visible row. O(declared columns).

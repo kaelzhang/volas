@@ -530,14 +530,10 @@ class DataFrame:
     """A columnar frame with unique labels; datetime indexes are strictly increasing without NaT."""
     def __new__(
         cls,
-        data: dict[str, Any] | DataFrame,
-        columns: list[str] | None = ...,
-        index: Any | None = ...,
-        time_frame: str | TimeFrame | None = ...,
-        cumulators: dict[str, Any] | None = ...,
-        dtype: str | None = ...,
-        window: int | None = ...,
-        max_lookback: int | list[str] | None = ...,
+        data: dict[str, Any] | DataFrame, columns: list[str] | None = ...,
+        index: Any | None = ..., time_frame: str | TimeFrame | None = ...,
+        cumulators: dict[str, Any] | None = ..., dtype: str | None = ...,
+        window: int | None = ..., max_lookback: int | list[str] | None = ...,
     ) -> DataFrame: ...
     @staticmethod
     def from_pandas(pdf: Any) -> DataFrame: ...
@@ -571,7 +567,7 @@ class DataFrame:
     @property
     def dtypes(self) -> dict[str, str]: ...
     @property
-    def ready(self) -> bool: ...
+    def ready(self) -> bool: ...  # Checks the declarations whose columns are still cached.
     @property
     def _physical_height(self) -> int: ...
     def __len__(self) -> int: ...
@@ -623,7 +619,7 @@ class DataFrame:
     def sort_index(self, ascending: bool = ...) -> DataFrame: ...
     # With drop=False, raises MemoryError if the index column cannot be reserved.
     def reset_index(self, drop: bool = ...) -> DataFrame: ...
-    def __setitem__(self, key: str | _BoolMask | DataFrame, value: Any, /) -> None: ...
+    def __setitem__(self, key: str | _BoolMask | DataFrame, value: Any, /) -> None: ...  # Rejects shadowing a command in surviving caches.
     # column name / directive -> Series; mask / slice / name-list -> sub-frame.
     # Negated comparison directives retain nullable int64 when refreshed after an append.
     # Cached recursive MAVP recovers intermediate overflow when continuing from checkpoints.

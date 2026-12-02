@@ -130,11 +130,15 @@ impl PyDataFrame {
         } else {
             pyany_to_column(value)?
         };
+        let converts_cached_column = this.inner.is_computed(&name);
+        if converts_cached_column && this.window.is_some() {
+            this.require_fresh()?;
+        }
         let col = this.whole_column(&name, values)?;
         // A data column under a name a cached directive reads as a command is refused;
         // replacing a column stales the caches that may read it (inside `set_column`).
-        if !this.inner.has_column(&name) || this.inner.is_computed(&name) {
-            this.check_new_data_column(&name)?;
+        if converts_cached_column || !this.inner.has_column(&name) {
+            this.check_new_data_columns(&[&name])?;
         }
         // A time-frame frame takes the column through its one write entry: the open
         // period follows the forming cell it leaves, or the write is refused unchanged.
@@ -148,6 +152,9 @@ impl PyDataFrame {
                 })?
             }
             None => this.inner.set_column(&name, col).map_err(pyerr)?,
+        }
+        if converts_cached_column {
+            this.prune_window_declarations();
         }
         Ok(())
     }
@@ -579,42 +586,5 @@ impl PyDataFrame {
     ) -> PyResult<volas_directive::Ast> {
         volas_directive::bind_frame_resolved(node, &|n| Self::data_column_name(frame, n, true), directive)
             .map_err(value_err)
-    }
-
-    /// Refuse data whose equivalent directive spelling shadows a computation within a
-    /// cached bound tree. Checking happens on schema changes, outside the refresh path.
-    fn check_new_data_column(&self, name: &str) -> PyResult<()> {
-        self.check_data_owner(name)?;
-        let canonical = crate::frame_identity::data_identity(name);
-        let mut users = Vec::new();
-        for cached in self.inner.names().iter().filter(|n| n.as_str() != name) {
-            let reads = self.inner.computed_directive(cached).map(bound_directive);
-            if reads.is_some_and(|node| volas_directive::uses_command_shadow(node, &canonical)) {
-                users.push(format!("'{cached}'"));
-            }
-        }
-        if users.is_empty() {
-            return Ok(());
-        }
-        let (which, verb, them) = if users.len() == 1 {
-            (
-                format!("the cached directive {}", users[0]),
-                "uses",
-                "the cached directive",
-            )
-        } else {
-            (
-                format!("the cached directives {}", users.join(", ")),
-                "use",
-                "the cached directives",
-            )
-        };
-        Err(PyValueError::new_err(format!(
-            "cannot add column '{name}': {which} {verb} the built-in command '{command}' under \
-             that name. Rename the new column, or drop {them} first — \
-             df.drop([{list}], axis=1).",
-            command = canonical,
-            list = users.join(", ")
-        )))
     }
 }

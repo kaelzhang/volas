@@ -218,7 +218,8 @@ Assigning a whole column (`wf['x'] = values`, a scalar, an array or a Series of 
 visible rows) writes the visible rows only: the hidden margin keeps the history it
 holds — the column's own values, converted exactly to the new values' dtype (a value it
 cannot hold exactly, `float32` rounding included, raises `TypeError`), or missing values
-for a new column.
+for a new column. To overwrite a cached column, call `fulfill()` first if any cached
+columns are stale.
 
 A frame built from a tail of another (`DataFrame(df.iloc[-50:], window=..., ...)`) keeps a
 recursion that tail carries in a state, from that state: it is exact on append. Its
@@ -229,9 +230,8 @@ checkpoint and lead retain the history needed to replay a visible write exactly.
 `ready` (a property) is `True` only when every declared directive is past its warm-up
 on every visible row, counting the rows it reads complete (non-missing): the first value
 of each declared column is at or before the first visible row. It is updated in O(1)
-per append; reading fresh values stays the reader's job (`fulfill()` first). A frame
-declaring nothing (an int `max_lookback`) is always `True`. Gate your inference /
-training on it.
+per append. An assignment that turns a declared column into data removes its declaration.
+With no declarations left, `ready` is always `True`. Call `fulfill()` to refresh values.
 
 ```py
 wf = DataFrame(seed, time_frame='15m', window=30, max_lookback=['atr:14'])
