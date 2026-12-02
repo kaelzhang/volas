@@ -686,10 +686,16 @@ again (`df['ma:5']`). A named zone is stored by its key and resolved in the read
 timezone database. Reading admits what makes the frame continue against the frame and
 each cached column's directive before anything is sized or indexed by it: a carried
 state or checkpoint the directive does not frame (a stage period it does not declare,
-a count or length that does not add up), a checkpoint outside the column's history
-and rows, rows before the frame whose dtype its column cannot follow, or a
+a count or length that does not add up, a non-finite input in a variable-period
+average's shared input tail), a cached column of another dtype than its directive
+computes, a checkpoint or a first present value outside the column's history and
+rows, positions past 2^53 (what a state word carries exactly), rows before the frame
+given twice for a column or of a dtype its column cannot follow, raw checkpoint rows
+of anything but the data columns (each once, of a dtype the column continues), a
 `time_frame` state that is not the frame's (an open period on a frame without rows,
-bars of other columns, dtypes or periods, a frame without a `DatetimeIndex`) raises a
+bars of other columns, dtypes, periods or zone, a frame without a `DatetimeIndex`), or
+a `window` state that is not the frame's (a margin smaller than a cached column
+reads, a declared column that is not cached, rows at or past the drop bound) raises a
 `ValueError` naming the field, e.g. `"state" of the cached column "ema:5"`. As with
 every pickle, load only data you trust.
 

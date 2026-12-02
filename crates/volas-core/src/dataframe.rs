@@ -138,7 +138,7 @@ impl ComputedMeta {
     /// Whether the column is past its warm-up: more than `lookback` rows of its
     /// history are processed.
     pub fn warm(&self, origin: usize) -> bool {
-        origin + self.valid_rows >= self.since + self.reach.lookback
+        origin + self.valid_rows >= self.since.saturating_add(self.reach.lookback)
     }
 }
 

@@ -328,14 +328,20 @@ fn computed_from_state(state: &Bound<'_, PyAny>) -> PyResult<ComputedContinuatio
 
 // --- DataFrame ---------------------------------------------------------------
 
-/// The directive cached column `name` computes, bound against the data columns of
-/// `data` — what a refresh of it continues. The name is the canonical spelling of
-/// that directive, so it binds to itself; anything else is not a frame's own.
-fn rebind(data: &DataFrame, name: &str) -> PyResult<(volas_core::Directive, volas_core::Reach)> {
+/// The directive cached column `name` (holding `held` values, when the frame has it)
+/// computes, bound against the data columns of `data` — what a refresh of it continues.
+/// The name is the canonical spelling of that directive, so it binds to itself, and the
+/// column holds the dtype the directive's rows have over those columns (its rows over
+/// none of them say which); anything else is not a frame's own.
+fn rebind(data: &DataFrame, name: &str, held: Option<volas_core::DType>) -> PyResult<(volas_core::Directive, volas_core::Reach)> {
     let parsed = volas_directive::parse(name).map_err(directive_err)?;
     let bound = PyDataFrame::bind(data, &parsed, name)?;
     if volas_directive::stringify(&bound) != name {
         return Err(malformed(&format!("the cached column {name:?} is not the directive of that name")));
+    }
+    let computes = volas_directive::exec::execute(&data.slice_data(0, 0), &bound).map_err(value_err)?.dtype();
+    if let Some(held) = held.filter(|&held| held != computes) {
+        return Err(malformed(&format!("the cached column {name:?} holds {held} values, not the {computes} values its directive computes")));
     }
     let reach = volas_directive::lookback::reach(&bound);
     Ok((std::sync::Arc::new(bound), reach))
@@ -404,7 +410,8 @@ impl PyDataFrame {
         // each cached column bound again, against the data columns only (as it was cached)
         let data: Vec<String> = frame.names().iter().filter(|n| !computed.iter().any(|c| &c.name == *n)).cloned().collect();
         let data = frame.select(&data).map_err(pyerr)?;
-        let bound = computed.iter().map(|c| Ok((c.name.clone(), rebind(&data, &c.name)?))).collect::<PyResult<Vec<_>>>()?;
+        let held = |name: &str| frame.column(name).ok().map(|column| column.dtype());
+        let bound = computed.iter().map(|c| Ok((c.name.clone(), rebind(&data, &c.name, held(&c.name))?))).collect::<PyResult<Vec<_>>>()?;
         let continuation = Continuation {
             origin: entry(state, "origin")?.extract()?,
             stale_by_write: entry(state, "stale_by_write")?.extract()?,
@@ -452,7 +459,9 @@ impl PyDataFrame {
                 )?)
             }
         };
-        Ok(PyDataFrame { inner, tf, window })
+        let frame = PyDataFrame { inner, tf, window };
+        frame.admit_restored_window()?;
+        Ok(frame)
     }
 }
 
@@ -478,7 +487,7 @@ impl PyDataFrame {
         // a cached column that would not bind again must fail here, not on reading
         let data = self.inner.select(&self.inner.data_names()).map_err(pyerr)?;
         for name in self.inner.names().iter().filter(|n| self.inner.is_computed(n)) {
-            rebind(&data, name)?;
+            rebind(&data, name, self.inner.column(name).ok().map(|column| column.dtype()))?;
         }
         reduced(self.pickle_state(py)?)
     }

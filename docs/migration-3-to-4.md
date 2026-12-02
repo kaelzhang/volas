@@ -308,7 +308,15 @@ and missing-input rules.
   the frame and the `time_frame` state are admitted against the frame and the cached
   column's directive when read, and anything that is not the frame's own raises
   `ValueError` naming the field (`the frame's continuation is not its own: "state"
-  of the cached column …`, `the time_frame state is not the frame's own: …`).
+  of the cached column …`, `the time_frame state is not the frame's own: …`). This
+  covers a variable-period average's shared input tail holding a non-finite value, a
+  cached column whose dtype is not the one its directive computes, a first present
+  value outside the column's history, positions past 2^53, the rows before the frame
+  given twice for a column, raw checkpoint rows of other than the data columns (each
+  once, of a dtype the column continues), open bars in another zone than the frame's,
+  and a `window` state whose margin is smaller than a cached column reads, that
+  declares an uncached column or holds rows at or past its drop bound (`the window
+  state is not the frame's own: …`). Re-pickle such a frame from its source.
 
 #### Live append while keeping a view
 
@@ -341,7 +349,7 @@ and missing-input rules.
 | Area | Before | 4.0 and what to do |
 | --- | --- | --- |
 | `volas_compute` resume functions | The affected kernels took a state slice, and the missing-row-aware forms returned `Vec<f64>` directly. | For `ema`, `dema`, `tema`, `t3`, `smma`, `trix`, `tsi`, `macd`, `macd_signal`, `ad`, `adosc`, `asi`, `efi`, `nvi`, `obv`, `pvi`, `pvt` and `wad`, `raw::indicators::*_resume` takes `&[f64; N]`. Use the state size of the current kernel. `indicators::*_resume` keeps a slice and returns `Option<Vec<f64>>`. Handle `None` and regenerate invalid state. |
-| State validation and layout | Invalid state, such as a noninteger count or one inconsistent with the outgoing row, could give garbage or panic. Older state used different layouts. | Affected `*_step` and `*_resume` calls, including `beta_step`, `mfi_step` and `keltner_band_resume`, reject malformed state with `None`. Discard persisted kernel state and recapture it from source data. OBV, AD, ADOSC, PVT, WAD, ASI and EFI each add a scale word. Hilbert core state has 57 words and MAMA grows with it. TRIMA carries three sliding sums and needs a tail of one period. |
+| State validation and layout | Invalid state, such as a noninteger count or one inconsistent with the outgoing row, could give garbage or panic. Older state used different layouts. | Affected `*_step` and `*_resume` calls, including `beta_step`, `mfi_step`, `keltner_band_resume`, `maxindex_resume`, `minindex_resume`, `index_resume_one` (a state of other than two words, or an index that is no position before the resumed row) and `ht_trendmode_resume` (a day count that is not a whole number up to `i32::MAX`), reject malformed state with `None`. Discard persisted kernel state and recapture it from source data. OBV, AD, ADOSC, PVT, WAD, ASI and EFI each add a scale word. Hilbert core state has 57 words and MAMA grows with it. TRIMA carries three sliding sums and needs a tail of one period. |
 | Numeric helper APIs | Price functions exposed variants for complete inputs, and the new dispersion helpers were unavailable. | Call `avgprice`, `medprice`, `typprice`, `wclprice`, `pivot_points` and `cdp` directly in place of their removed `_with` / `_complete` variants where applicable. Use `iii_with(..., Some(InputFact::Finite))` for the former `iii_complete` call. Raw III, EMV and WVAD batch helpers accept the numeric fact established for their input columns. For `wvad_pass_with`, replace `true` with `Some(InputFact::Finite)` and `false` with `None`. Use `InputFact::is_bounded()` to test the upper bound and account for `InputFact::WithinBand` in exhaustive matches. New helpers include `stddev_pass`, `MaStage::step_over`, `window::ewm_std` and `stats::{std_ddof, var_ddof}`. For sample deviation, call `stats::std_ddof(values, 1)`. |
 | Candlestick pattern lookup | `candle_pattern_complete(name)` resolved patterns for already finite OHLC data. | Use `candle_pattern_with_input_fact(name, Some(InputFact::Finite))`. Use `candle_pattern(name)` for unclassified inputs. |
 | `volas_directive` lookbacks | `spec::Lookback` returned `usize` and oversized arithmetic could wrap. | Return `spec::Rows` from lookback functions. The crate exposes `spec::MAX_LOOKBACK`, `lookback::warm_span` and `Ast::operand_rows()` for bounds and warm-up calculations. |
