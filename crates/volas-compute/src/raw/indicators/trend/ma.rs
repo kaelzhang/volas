@@ -513,12 +513,20 @@ pub fn swma(close: &[f64]) -> Vec<f64> {
 
 /// SWMA with prices known finite and within the input magnitude limit.
 pub fn swma_with(close: &[f64], bounded: bool) -> Vec<f64> {
-    crate::range::compose(close.len(), 3, bounded,
-        |i| close[i - 3] / 6.0 + close[i - 2] * 2.0 / 6.0 + close[i - 1] * 2.0 / 6.0 + close[i] / 6.0,
-        |i| {
-            let rows = [close[i - 3], close[i - 2], close[i - 1], close[i]];
-            if rows.iter().all(|x| x.is_finite()) { crate::range::symmetric_four_mean_wide(rows) } else { f64::NAN }
-        })
+    let rows = |i: usize| [close[i - 3], close[i - 2], close[i - 1], close[i]];
+    crate::range::compose(close.len(), 3, bounded, |i| swma_mean(rows(i)), |i| {
+        let window = rows(i);
+        if window.iter().all(|x| x.is_finite()) {
+            crate::range::symmetric_four_mean_wide(window, swma_mean)
+        } else {
+            f64::NAN
+        }
+    })
+}
+
+#[inline(always)]
+fn swma_mean(rows: [f64; 4]) -> f64 {
+    crate::range::symmetric_four_mean(rows, |[a, b, c, d]| a / 6.0 + b * 2.0 / 6.0 + c * 2.0 / 6.0 + d / 6.0)
 }
 
 /// HMA's blend `2·WMA(n/2) − WMA(n)`, the one owner of it for the full computation and

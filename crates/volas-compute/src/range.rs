@@ -352,12 +352,26 @@ pub(crate) fn fitted_value<const TERMS: usize, const K: usize>(reads: [f64; K], 
     f(fitted::<TERMS, K>(reads)) * const { 1.0 / fit(TERMS) }
 }
 
-/// The four-term mean with weights `[1, 2, 2, 1]`, after the plain sum or
-/// doubling overflowed. Fitting six terms leaves even the sum in range.
+/// Preserve exact cancellation of opposite equal-weight terms in a finite
+/// symmetric mean. Compare their bits to leave constant signed zeros alone.
+#[inline(always)]
+pub(crate) fn symmetric_four_mean(rows: [f64; 4], plain: impl Fn([f64; 4]) -> f64) -> f64 {
+    let [a, b, c, d] = rows;
+    let value = plain(rows);
+    let sign = (-0.0f64).to_bits();
+    if ((a.to_bits() ^ d.to_bits()) == sign) & ((b.to_bits() ^ c.to_bits()) == sign) & value.is_finite() {
+        0.0
+    } else {
+        value
+    }
+}
+
+/// Recover a four-term symmetric mean after an intermediate overflows.
+/// Fitting six units of weight keeps the caller's plain expression in range.
 #[cold]
 #[inline(never)]
-pub(crate) fn symmetric_four_mean_wide(rows: [f64; 4]) -> f64 {
-    fitted_value::<6, 4>(rows, |[a, b, c, d]| crate::accum::Csum::of([a, 2.0 * b, 2.0 * c, d]).mean(6.0))
+pub(crate) fn symmetric_four_mean_wide(rows: [f64; 4], plain: impl Fn([f64; 4]) -> f64) -> f64 {
+    fitted_value::<6, 4>(rows, plain)
 }
 
 /// `factor · value / divisor`, keeping that order unless the product overflows.

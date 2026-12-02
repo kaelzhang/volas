@@ -35,8 +35,8 @@ pub(super) fn swma4_rows(x: impl Fn(usize) -> f64, i: usize) -> [f64; 4] {
 
 /// [`swma4_at`] of its rows in plain arithmetic.
 #[inline(always)]
-pub(super) fn swma4_mean([a, b, c, d]: [f64; 4]) -> f64 {
-    (a + 2.0 * b + 2.0 * c + d) / 6.0
+pub(super) fn swma4_mean(rows: [f64; 4]) -> f64 {
+    crate::range::symmetric_four_mean(rows, |[a, b, c, d]| (a + 2.0 * b + 2.0 * c + d) / 6.0)
 }
 
 /// [`swma4_at`] of rows whose plain value is not finite.
@@ -44,7 +44,11 @@ pub(super) fn swma4_mean([a, b, c, d]: [f64; 4]) -> f64 {
 #[inline(never)]
 pub(super) fn swma4_wide(rows: [f64; 4]) -> f64 {
     // The source of this window may already have produced infinity.
-    if rows.iter().all(|x| x.is_finite()) { crate::range::symmetric_four_mean_wide(rows) } else { swma4_mean(rows) }
+    if rows.iter().all(|x| x.is_finite()) {
+        crate::range::symmetric_four_mean_wide(rows, swma4_mean)
+    } else {
+        swma4_mean(rows)
+    }
 }
 
 /// DKX's midpoint `(3·C + L + O + H) / 6` at `i`.
