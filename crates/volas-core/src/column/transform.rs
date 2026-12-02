@@ -233,7 +233,9 @@ impl Column {
 
     /// Replace missing cells with the constant `value` (pandas `fillna`),
     /// dtype-preserving when `value` fits the dtype, else promoting an int column
-    /// to float (a non-integral fill).
+    /// to float (a non-integral fill). A float32 column takes the fill through the
+    /// lossless conversion ([`convert_lossless`](Self::convert_lossless)): rounded to
+    /// float32, a finite value past its range an `Overflow` error.
     pub fn fillna(&self, value: f64) -> Result<Column> {
         if !self.has_missing() {
             return Ok(self.clone());
@@ -245,11 +247,12 @@ impl Column {
                     .map(|&x| if x.is_nan() { value } else { x })
                     .collect(),
             ),
-            Column { data: ColumnData::F32(v) } => Column::f32(
-                v.iter()
-                    .map(|&x| if x.is_nan() { value as f32 } else { x })
-                    .collect(),
-            ),
+            Column { data: ColumnData::F32(v) } => {
+                let fill = Column::f64(vec![value]).convert_lossless(DType::F32)?;
+                let ColumnData::F32(fill) = &fill.data else { unreachable!("a float32 conversion") };
+                let fill = fill[0];
+                Column::f32(v.iter().map(|&x| if x.is_nan() { fill } else { x }).collect())
+            }
             Column { data: ColumnData::I64(v, val) } => match i64::try_from_f64(value) {
                 Some(iv) => Column::i64(
                     (0..len)

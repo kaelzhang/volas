@@ -11,8 +11,9 @@ dtypes — a fast, pandas-subset CSV reader.
 
 - **path** `str | os.PathLike` the CSV file path — a string or any `os.PathLike`
   (e.g. `pathlib.Path`).
-- **sep?** `str = ','` the field delimiter (a single character); `delimiter` is an
-  accepted alias.
+- **sep?** `str = ','` the field delimiter: one single-byte character other than a
+  quote or a line break (else `ValueError`, the rule `to_csv` shares); `delimiter`
+  is an accepted alias.
 - **header?** `bool = True` `True` (or omitted) treats the first row as the header;
   `False` / `None` means no header (columns are named `'0'`…`'n-1'`).
   The first occurrence of each explicit name keeps its name. Later occurrences
@@ -25,7 +26,9 @@ dtypes — a fast, pandas-subset CSV reader.
 - **index_col?** `str | int | None = None` a column name or integer position to move
   into the row index; applied *after* `parse_dates`, so naming a parsed date column
   yields a `DatetimeIndex`. `False`, like `None`, keeps every column as data (the
-  pandas spelling); `True` raises `ValueError`.
+  pandas spelling); `True` raises `ValueError`. A file with no data row has no label
+  to type the index by: its index is an empty integer index (an empty datetime
+  index when the column is parsed as dates).
 - **na_values?** `str | list[str] | None = None` extra missing-value tokens. A token
   matches a cell exactly as it is written, as in pandas: surrounding whitespace is
   data, so a `" "` cell is the string `" "` (and makes its column text) unless `' '`

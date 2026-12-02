@@ -112,9 +112,22 @@ impl Column {
             ColumnData::Datetime(v) => export.write(
                 v.as_slice()[range].iter().map(|&x| if x == i64::MIN { f64::NAN } else { x as f64 }),
             ),
-            ColumnData::Str(..) => export.write(std::iter::repeat_n(f64::NAN, range.len())),
+            ColumnData::Str(v, _) => export.write(std::iter::repeat_n(f64::NAN, in_bounds(range, v.len()))),
         }
     }
+}
+
+/// The length of an in-bounds row `range` of a `len`-row column; a range past its end
+/// panics as a slice of the column's values would — a string column has no value to
+/// slice, but the caller's contract is the same.
+#[cold]
+#[track_caller]
+fn in_bounds(range: Range<usize>, len: usize) -> usize {
+    assert!(
+        range.start <= range.end && range.end <= len,
+        "row range {range:?} out of bounds for a column of {len} rows"
+    );
+    range.len()
 }
 
 impl Column {

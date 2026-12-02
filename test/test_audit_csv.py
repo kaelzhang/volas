@@ -10,6 +10,7 @@ Cell IDs:  conversion and interchange.read_csv/<param> · conversion and interch
 
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -118,3 +119,61 @@ def test_read_csv_index_col_selects_original_suffixed_header(tmp_path):
     assert df.index.tolist() == expected.index.tolist() == [30, 31]
     assert list(df.columns) == expected.columns.tolist() == ["a", "a.2"]
     assert df["a.2"].to_list() == [20, 21]
+
+
+# One round-trip contract for every shape: read_csv(to_csv(df)) gives back every
+# row, column and missing value — 0, 1 and 2 data columns, with and without the
+# index. A record of one empty field is written `""` (a blank line is no record to
+# any CSV reader), and an index-only record carries no trailing separator.
+_POOL = {"x": [1.5, float("nan"), 3.25], "s": ["p", None, "r"]}
+
+
+@pytest.mark.parametrize("sep", [",", ";", "\t"])
+@pytest.mark.parametrize("index", [True, False])
+@pytest.mark.parametrize("rows", [0, 1, 3])
+@pytest.mark.parametrize("names", [[], ["x"], ["s"], ["x", "s"]])
+def test_to_csv_round_trips_every_shape(tmp_path, names, rows, index, sep):
+    labels = np.array([10, 20, 30][:rows], dtype="int64")
+    df = volas.DataFrame({n: _POOL[n][:rows] for n in names}, index=labels)
+    path = tmp_path / "shape.csv"
+    if not names and not index:
+        with pytest.raises(ValueError, match="no field"):
+            df.to_csv(str(path), sep=sep, index=False)
+        return
+    df.to_csv(str(path), sep=sep, index=index)
+    index_col = 0 if index else None
+    back = volas.read_csv(str(path), sep=sep, index_col=index_col)
+    assert list(back.columns) == names
+    assert len(back) == rows
+    assert pd.read_csv(path, sep=sep, index_col=index_col).shape == (rows, len(names))
+    if index:
+        assert list(back.index) == [10, 20, 30][:rows]
+    for n in names:
+        assert back[n].isna().to_list() == df[n].isna().to_list()
+        assert back[n].dropna().to_list() == df[n].dropna().to_list()
+
+
+@pytest.mark.parametrize(
+    ("frame", "kwargs"),
+    [
+        (volas.DataFrame({"close": [1.0, float("nan"), 3.0]}), {"index": False}),
+        (volas.DataFrame({"s": ["a", "", None]}), {"index": False}),
+        (volas.DataFrame({"": [1, 2]}), {"index": False}),
+        (volas.DataFrame({}, index=[0, 1]), {}),
+        (volas.DataFrame({"a": [1, 2], "b": [3, 4]}), {"columns": []}),
+    ],
+    ids=["missing-float", "empty-and-missing-str", "unnamed-column", "index-only", "no-columns-selected"],
+)
+def test_to_csv_writes_a_lone_empty_field_as_pandas_does(frame, kwargs):
+    cells = {n: [None if v is volas.NA else v for v in frame[n].to_list()] for n in kwargs.get("columns", frame.columns)}
+    expected = pd.DataFrame(cells,
+                            index=list(frame.index)).to_csv(**{k: v for k, v in kwargs.items() if k != "columns"})
+    assert frame.to_csv(**kwargs) == expected
+    assert '\n\n' not in frame.to_csv(**kwargs)
+
+
+@pytest.mark.parametrize("sep", ["", ",,", '"', "\n", "\r", "é"])
+def test_to_csv_rejects_a_separator_read_csv_cannot_read(sep):
+    df = volas.DataFrame({"a": [1, 2], "b": [3, 4]})
+    with pytest.raises(ValueError, match="sep"):
+        df.to_csv(sep=sep)

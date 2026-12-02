@@ -16,7 +16,7 @@ use crate::*;
 
 pub(crate) fn slice_series(s: &Series, slice: &Bound<'_, PySlice>) -> PyResult<PySeries> {
     let len = s.len();
-    let info = slice.indices(len as isize)?;
+    let info = slice_indices(slice, len)?;
     let (start, stop, step) = (info.start, info.stop, info.step);
     let positions = strided(start, stop, step);
     let index = Arc::new(s.index().take(&positions).map_err(pyerr)?);
@@ -39,20 +39,23 @@ pub(crate) fn series_rhs_col(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<C
         Ok(o.inner.data().clone())
     } else if let Some(values) = array_operand(s, other)? {
         Ok(values)
-    } else if other.is_none()
-        || other.is(crate::scalar::na(other.py()).bind(other.py()))
-        || other.get_type().name().map(|n| n == "NAType").unwrap_or(false)
-    {
-        // an NA scalar operand poisons the whole result (known op unknown =
-        // unknown), dtype-preserved — consistent with column-NA propagation and
-        // with accepting np.nan. Broadcast an all-NA column of the series' dtype.
+    } else if is_missing_symbol(other)? {
+        // an NA scalar operand (a masked NumPy scalar included: never its hidden
+        // value) poisons the whole result (known op unknown = unknown),
+        // dtype-preserved — consistent with column-NA propagation and with
+        // accepting np.nan. Broadcast an all-NA column of the series' dtype.
         Ok(Column::na_of(s.data().dtype(), s.len()))
     } else if let Some(b) = applies(other.extract::<bool>())? {
         Ok(Column::i64(vec![b as i64; s.len()]))
     } else if let Some(i) = applies(other.extract::<i64>())? {
         Ok(Column::i64(vec![i; s.len()]))
     } else if let Some(x) = applies(other.extract::<f64>())? {
-        Ok(Column::f64(vec![x; s.len()]))
+        if other.is_exact_instance_of::<pyo3::types::PyFloat>() {
+            return Ok(Column::f64(vec![x; s.len()]));
+        }
+        // an integer past int64 that float64 holds exactly (else a TypeError:
+        // arithmetic on a rounded operand would be silently wrong), as a comparison
+        Ok(broadcast(&scalar_to_column(other, DType::F64)?, s.len()))
     } else {
         Err(PyTypeError::new_err(
             "unsupported operand for a Series operation",
@@ -196,6 +199,12 @@ pub(crate) fn compare_rhs_col(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<
 /// otherwise a bool / int / float column. A scalar that cannot match the dtype is
 /// a `TypeError` (rather than a silent all-`False` mask).
 pub(crate) fn cmp_scalar_col(v: &Bound<'_, PyAny>, dtype: DType, n: usize) -> PyResult<Column> {
+    if is_missing_symbol(v)? {
+        // no value to compare with (a masked NumPy scalar's hidden one included)
+        return Err(PyTypeError::new_err(
+            "cannot compare with a missing value (None, volas.NA or a masked scalar); test cells with isna()",
+        ));
+    }
     match dtype {
         DType::Utf8 => {
             let s = v.extract::<String>().map_err(|_| {

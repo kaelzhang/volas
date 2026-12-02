@@ -61,7 +61,8 @@ fn delta_ns(delta: &Bound<'_, PyAny>) -> PyResult<i64> {
             "a Timestamp operand must be an np.timedelta64, a datetime.timedelta or an integer ns count",
         )
     };
-    if crate::convert::is_bool_scalar(delta) {
+    // a masked NumPy scalar is no duration: its hidden value is never read as one
+    if crate::convert::is_bool_scalar(delta) || crate::coerce::is_masked_numpy_scalar(delta)? {
         return Err(unsupported());
     }
     if let Some(n) = crate::coerce::applies(delta.extract::<i64>())? {

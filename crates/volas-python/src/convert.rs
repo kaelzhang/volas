@@ -353,7 +353,9 @@ pub(crate) fn is_bool_scalar(v: &Bound<'_, PyAny>) -> bool {
 
 /// A key as an integer row position: `None` when it is not an integer (a slice, a
 /// label, a mask — the caller's other forms), a `TypeError` for a bool
-/// ([`is_bool_scalar`]): `s[True]` is not "row 1".
+/// ([`is_bool_scalar`]): `s[True]` is not "row 1" — and for a masked NumPy scalar,
+/// which names no position (NumPy hands its hidden value to `__index__`). The one
+/// reading of a position: every positional key, alone, in a list or as a slice bound.
 pub(crate) fn position_key(key: &Bound<'_, PyAny>) -> PyResult<Option<isize>> {
     // a plain `int` — every position a loop reads — is settled by its exact type
     if key.is_exact_instance_of::<pyo3::types::PyInt>() {
@@ -365,7 +367,49 @@ pub(crate) fn position_key(key: &Bound<'_, PyAny>) -> PyResult<Option<isize>> {
              (a list, array or Series of bools)",
         ));
     }
+    if crate::coerce::is_masked_numpy_scalar(key)? {
+        return Err(masked_position());
+    }
     applies(key.extract::<isize>())
+}
+
+/// The error for a masked NumPy scalar used as a position.
+fn masked_position() -> PyErr {
+    PyTypeError::new_err("a masked value is not a position; a missing value names no row")
+}
+
+/// A list of integer positions ([`position_key`], element by element), `None` when
+/// `key` is no sequence of integers. A plain int64 NumPy array is read by its own
+/// layout, without a Python object per element.
+pub(crate) fn position_list(key: &Bound<'_, PyAny>) -> PyResult<Option<Vec<isize>>> {
+    if key.is_exact_instance_of::<numpy::PyUntypedArray>() {
+        if let Some(a) = crate::coerce::numpy_input::<i64>(key)? {
+            // a position past `isize` saturates: it is out of range, as `norm_idx` says
+            let saturate = |i: i64| isize::try_from(i).unwrap_or(if i < 0 { isize::MIN } else { isize::MAX });
+            return Ok(Some(a.values().iter().map(|&i| saturate(i)).collect()));
+        }
+    }
+    let Some(items) = applies(key.extract::<Vec<Bound<'_, PyAny>>>())? else { return Ok(None) };
+    let mut positions = Vec::with_capacity(items.len());
+    for item in &items {
+        match position_key(item)? {
+            Some(i) => positions.push(i),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(positions))
+}
+
+/// A positional slice resolved over `len` items, its bounds read as positions: a
+/// masked NumPy scalar bound raises ([`position_key`]) before Python's own slice
+/// resolution could read its hidden value.
+pub(crate) fn slice_indices(slice: &Bound<'_, PySlice>, len: usize) -> PyResult<pyo3::types::slice::PySliceIndices> {
+    for bound in ["start", "stop", "step"] {
+        if crate::coerce::is_masked_numpy_scalar(&slice.getattr(bound)?)? {
+            return Err(masked_position());
+        }
+    }
+    slice.indices(len as isize)
 }
 
 /// One position of a scalar accessor (`df.iat[i, j]`): an integer, never a bool.
@@ -681,6 +725,12 @@ pub(crate) fn parse_ts_in_tz(key: &Bound<'_, PyAny>, tz: &Tz) -> PyResult<i64> {
     // components -> a clean ValueError, not a label KeyError.
     if key.is_instance_of::<pyo3::types::PyDate>() {
         return crate::scalar::datetime_instant(key, tz);
+    }
+    // a masked NumPy scalar names no instant: its hidden value is never read as one
+    if !key.is_exact_instance_of::<pyo3::types::PyInt>() && crate::coerce::is_masked_numpy_scalar(key)? {
+        return Err(PyValueError::new_err(
+            "a masked value is not a valid timestamp; a missing instant is volas.NA",
+        ));
     }
     if let Some(i) = applies(key.extract::<i64>())? {
         // a bool is not an epoch count (`True` is not "1 ns after the epoch"); a plain

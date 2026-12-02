@@ -304,3 +304,122 @@ def test_na_display_symbol():
     assert "<NA>" in sd and "NaT" not in sd  # NaT no longer renders as a garbage date
     # a user-supplied na_rep overrides the default for every dtype, uniformly
     assert "NULL" in volas.DataFrame({"a": [1.5, None, 3.0]}).to_string(na_rep="NULL")
+
+
+# --- one admission for every scalar operand and key ------------------------------------
+# A masked NumPy scalar still holds a value, which NumPy hands to `__index__` /
+# `__float__`: it is a missing value wherever volas reads an operand or a key, never
+# that hidden value; an integer past int64 is never silently rounded.
+
+_HIDDEN = np.ma.array(99, mask=True)
+
+
+@pytest.mark.filterwarnings("error:Warning.*converting a masked element to nan:UserWarning")
+@pytest.mark.parametrize("masked", [_HIDDEN, np.ma.masked], ids=["masked-int", "masked-constant"])
+def test_masked_scalar_operand_is_missing_in_arithmetic(masked):
+    s = volas.DataFrame({"a": [1, 99]})["a"]
+    for result in (s + masked, masked + s, s - masked, s * masked, s // masked, masked // s):
+        assert result.dtype == "int64"
+        assert result.to_list() == [volas.NA, volas.NA]
+    assert (s / masked).isna().to_list() == [True, True]
+
+
+@pytest.mark.filterwarnings("error:Warning.*converting a masked element to nan:UserWarning")
+def test_masked_scalar_is_never_compared_by_its_hidden_value():
+    df = volas.DataFrame({"a": [1, 99]})
+    s = df["a"]
+    dates = volas.DataFrame({"t": np.array(["1970-01-01"], dtype="datetime64[ns]")})["t"]
+    hidden_epoch = np.ma.array(0, mask=True)
+    for compare in (lambda: s == _HIDDEN, lambda: s != _HIDDEN, lambda: df == _HIDDEN,
+                    lambda: s.between(np.ma.array(1, mask=True), np.ma.array(100, mask=True)),
+                    lambda: dates == hidden_epoch, lambda: s == volas.NA, lambda: s == None):  # noqa: E711
+        with pytest.raises(TypeError, match="missing value"):
+            compare()
+    with pytest.raises(ValueError, match="masked value is not a valid timestamp"):
+        volas.Timestamp(hidden_epoch)
+    with pytest.raises(TypeError, match="Timestamp operand"):
+        volas.Timestamp("2024-01-01") + np.ma.array(5, mask=True)
+    labelled = volas.DataFrame({"a": [1, 2]}, index=[0, 99])
+    with pytest.raises(ValueError, match="masked value is not a valid timestamp"):
+        labelled.loc[_HIDDEN]
+
+
+def test_integer_operand_past_int64_is_exact_or_raises():
+    s = volas.DataFrame({"a": [1, 99]})["a"]
+    for big in (2**63 + 1, -(2**63) - 3):
+        with pytest.raises(TypeError, match="not exactly representable"):
+            s + big
+        with pytest.raises(TypeError, match="not exactly representable"):
+            big - s
+    assert (s + 2**63).to_list() == [2.0**63 + 1, 2.0**63 + 99]  # float64 holds 2**63 itself
+    assert (s + np.uint64(2**63)).dtype == "float64"
+    assert (s + 0.5).to_list() == [1.5, 99.5]
+
+
+def test_masked_scalar_is_no_position():
+    df = volas.DataFrame({"a": [1, 99, 7]})
+    s = df["a"]
+    zero = np.ma.array(0, mask=True)
+    for read in (lambda: s[zero], lambda: s.iloc[zero], lambda: df.iloc[zero], lambda: df.iloc[[zero]],
+                 lambda: df.iloc[[1, zero]], lambda: s[zero:2], lambda: s[0:zero], lambda: s[::zero],
+                 lambda: df.iloc[zero:2], lambda: df.iloc[:, zero], lambda: df.iloc[:, zero:1],
+                 lambda: df.iloc[0, [zero]], lambda: df.iat[zero, 0]):
+        with pytest.raises(TypeError, match="masked value is not a position"):
+            read()
+    for write in ("s", "iloc-columns"):
+        with pytest.raises(TypeError, match="masked value is not a position"):
+            if write == "s":
+                s[zero] = 5
+            else:
+                df.iloc[0, zero] = 5
+    assert s.to_list() == df["a"].to_list() == [1, 99, 7]
+    # an unmasked 0-d array and a plain int64 array are positions
+    assert s[np.ma.array(2, mask=False)] == 7
+    assert df.iloc[np.array([2, 0])]["a"].to_list() == [7, 1]
+    with pytest.raises(IndexError):
+        df.iloc[np.array([2**62, -(2**62)])]
+    with pytest.raises(TypeError):
+        df.iloc[[0, "a"]]
+    with pytest.raises(TypeError, match="cannot be interpreted as an integer"):
+        df.iloc[0, "a"] = 5
+
+
+@pytest.mark.parametrize(
+    "cells, expected",
+    [
+        ([1, _HIDDEN], [1, volas.NA]),
+        ([1, volas.NA], [1, volas.NA]),
+        ([1.5, None], [1.5, np.nan]),
+        (range(3), [0, 1, 2]),
+    ],
+    ids=["masked", "volas-NA", "none", "range"],
+)
+def test_every_sequence_of_cells_is_admitted_as_a_list(cells, expected):
+    from collections import deque
+
+    for sequence in (list(cells), tuple(cells), deque(cells)):
+        column = volas.DataFrame({"a": sequence})["a"]
+        assert column.isna().to_list() == [v is volas.NA or v != v for v in expected]
+        assert column.dropna().to_list() == [v for v in expected if v is not volas.NA and v == v]
+
+
+@pytest.mark.parametrize(
+    "cells, error",
+    [
+        ([2**63, 2**63 + 1], OverflowError),
+        ([__import__("decimal").Decimal("1.23")], TypeError),
+        ([1.0, (1 << 53) + 1], TypeError),
+        ([1, 1j], TypeError),
+    ],
+    ids=["past-int64", "decimal", "inexact-mixed", "complex"],
+)
+def test_every_sequence_of_cells_passes_the_list_guards(cells, error):
+    from collections import deque
+
+    for sequence in (list(cells), tuple(cells), deque(cells)):
+        with pytest.raises(error):
+            volas.DataFrame({"a": sequence})
+    # not a sequence: one value, or no cells at all
+    for value in ("abc", (x for x in cells), {1: 1}.values(), np.array(5)):
+        with pytest.raises(TypeError, match="column values must be"):
+            volas.DataFrame({"a": value})

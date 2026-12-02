@@ -103,7 +103,7 @@ pdf = df.to_pandas(dtype_backend='numpy_nullable')  # 无损 masked Int64 / bool
 把 frame 写成 CSV——pandas `to_csv` 的一个子集。给了 `path` 就写文件并返回 `None`；`path=None` 则把 CSV 作为 `str` 返回。
 
 - **path?** `str | os.PathLike | None = None` 输出文件；`None` 时返回字符串。
-- **sep?** `str = ','` 字段分隔符。
+- **sep?** `str = ','` 字段分隔符：引号和换行符以外的单字节字符（与 `read_csv` 规则相同），否则抛 `ValueError`。
 - **index?** `bool = True` 是否把行索引写成第一列。
 - **header?** `bool = True` 是否写列名表头行。
 - **na_rep?** `str = ''` 缺失值写成的占位符。
@@ -111,6 +111,8 @@ pdf = df.to_pandas(dtype_backend='numpy_nullable')  # 无损 masked Int64 / bool
 - **float_format?** `str | None = None` printf 风格的浮点格式，例如 `'%.2f'`：`%[.N]f`、`%[.N]e` 或 `%[.N]g`。`N` 最大为 1074——最小的 float64 所需的小数位数，任何值在此之后都没有有效数字；更大的 `N` 会抛 `ValueError`。
 
 默认情况下，`to_csv` 会写出 **frame 持有的每一列——包括 directive（计算）列**。像 `ma:3` 这样的 directive 列一旦物化就是一个真实的列（计入 `df.columns`），因此会和原始 OHLCV 列一起被导出；它的预热期（warm-up）行渲染成空的 `na_rep`。想精确控制写哪些列，传 `columns=`——比如只导出原始列。和所有批量读取一样，`to_csv` 也要求 frame 处于刷新态：`append` 之后请先调用 `fulfill()`，否则在缓存列过期时会直接报错。
+
+每种形状都能用 `read_csv` 读回（写出索引时用 `index_col=0`）：0 列、1 列或多列数据时，每一行、每一列和每个缺失值都原样还原。只含一个空字段的记录——单列 `index=False` 导出中的缺失值，或无名索引且无数据列时的表头——写成 `""`（与 pandas 相同），绝不写成会被读取器跳过的空行。`index=False` 且未选任何列时没有可写的字段，`to_csv` 抛 `ValueError`（pandas 会写出无法读回的空行）。
 
 ```py
 from volas import DataFrame

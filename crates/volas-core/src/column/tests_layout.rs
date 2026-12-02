@@ -257,3 +257,37 @@ fn whole_column_append_consumes_the_owners_complete_extent() {
     target.append_whole(whole).unwrap();
     assert_eq!(target, Column::i64_from_options([Some(1), Some(2), None]));
 }
+
+#[test]
+fn a_float64_export_reads_only_an_in_bounds_range_for_every_dtype() {
+    // Every dtype refuses a row range past its end alike: a string column has no
+    // float value to read, but its range is still the caller's contract.
+    let columns = [
+        Column::f64(vec![1.0, 2.0]),
+        Column::f32(vec![1.0, 2.0]),
+        Column::i64(vec![1, 2]),
+        Column::i32(vec![1, 2]),
+        Column::bool(vec![true, false]),
+        Column::str(vec!["a".into(), "b".into()]),
+        Column::datetime(vec![1, 2]),
+    ];
+    for col in &columns {
+        assert_eq!(col.export_f64(0..2, export::CollectF64).len(), 2, "{}", col.dtype());
+        #[allow(clippy::reversed_empty_ranges)]
+        for range in [0..3, 2..3, 3..3, 2..1] {
+            let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| col.export_f64(range.clone(), export::CollectF64)));
+            assert!(read.is_err(), "{} read {range:?} of 2 rows", col.dtype());
+        }
+    }
+}
+
+#[test]
+fn a_float32_fill_is_stored_by_the_lossless_conversion() {
+    // A float32 column takes a fill the way every other write narrows to float32:
+    // rounded to float32 precision, but never a finite value turned to infinity.
+    let col = Column::f32(vec![1.0, f32::NAN]);
+    assert!(matches!(col.fillna(1e100), Err(VolasError::Overflow(_))));
+    assert!(matches!(col.fillna(-1e100), Err(VolasError::Overflow(_))));
+    assert_eq!(col.fillna(0.1).unwrap(), Column::f32(vec![1.0, 0.1]));
+    assert_eq!(col.fillna(f64::INFINITY).unwrap(), Column::f32(vec![1.0, f32::INFINITY]));
+}
