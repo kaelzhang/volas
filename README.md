@@ -270,7 +270,9 @@ fills use the requested dtype, with each source column retaining its time unit
 and native representation until the common target is resolved. See [selection](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#indexing--selection)
 and [interop](https://github.com/kaelzhang/volas/blob/main/docs/interop.md).
 
-Unbiased EWM moments hold their last result across missing rows. Whole-column
+EWM means and unbiased moments hold their last result across missing rows.
+When `ignore_na=False`, the next observation uses the decayed weights even
+if the weights alone fall below float64 range. Whole-column
 correlation checks the scale of each side before forming its ratio, and quantiles
 retain infinite endpoints. `clip` compares bool values as `0` and `1` and returns
 float64 for bounds outside that pair. See [pandas compatibility](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#window-operations-rolling--expanding--ewm--compatibility-only).

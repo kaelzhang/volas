@@ -650,21 +650,17 @@ s.isna() / s.notna() / s.dropna() / s.equals(t)
 ```py
 s.rolling(window, min_periods=None, center=False)   # int 窗口；min_periods 默认等于 window
 s.expanding(min_periods=1)
-s.ewm(com=|span=|halflife=|alpha=, min_periods=0, adjust=True, ignore_na=False)
-                                                    # 只能选择一种衰减写法
+s.ewm(com=|span=|halflife=|alpha=, min_periods=0, adjust=True, ignore_na=False)  # 只能选择一种衰减写法
 # Rolling / Expanding（pandas 语义：跳过 NA，由 min_periods 控制有效窗口）：
 .count() .nunique()                                 # -> int64 Series（原生 NA）
 .sum() .mean() .median() .min() .max()
 .var(ddof=1) .std(ddof=1) .sem(ddof=1) .skew() .kurt()
 .quantile(q, interpolation='linear') .rank(method='average', ascending=True, pct=False)
-.first() .last()                                    # 保留 dtype
-.corr(other) .cov(other, ddof=1)
-
-# Ewm:
-.mean() .sum() .var(bias=False) .std(bias=False) .corr(other) .cov(other, bias=False)
+.first() .last() .corr(other) .cov(other, ddof=1)     # first / last 保留 dtype
+.mean() .sum() .var(bias=False) .std(bias=False) .corr(other) .cov(other, bias=False)  # Ewm
 ```
 
-指数加权运算保留极小新权重的贡献，因此即使方差舍入为零，标准差和相关系数仍可返回可表示的结果。无偏方差、标准差和协方差在连续缺失行中保持上次结果，`ignore_na=False` 时旧权重继续衰减。详见[窗口中心矩](docs/indicator-inputs.md#centred-moments)。
+指数加权运算保留极小新权重的贡献，因此即使方差舍入为零，标准差和相关系数仍可返回可表示的结果。均值、无偏方差、标准差和协方差在连续缺失行中保持上次结果。`ignore_na=False` 时，下一笔有效观测使用衰减后的旧权重，即使权重本身已小于 float64 的表示范围。详见[窗口中心矩](docs/indicator-inputs.md#centred-moments)。
 
 `center=True` 会把每个窗口标在中心位置，因此会读取相对于标签而言的**未来** bar。这正是标注流程（labeling pass）需要的，也正是实盘信号绝不能做的；volas 在这里只为前者提供支持。
 

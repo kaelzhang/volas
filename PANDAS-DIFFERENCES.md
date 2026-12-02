@@ -821,7 +821,7 @@ The window API is pandas-aligned and differential-tested method by method
   `Series.corr`, `rolling(...).corr` and `ewm(...).corr` recover when a second moment nears the limits of the normal float range and clamp the rounded ratio. Whole-column correlation checks both sides, even if the product fits.
   EWM distinguishes a nonconstant series whose variance rounds to zero from a constant series with undefined correlation. Very small recursive `alpha` can yield a nonzero standard deviation and a defined correlation even when the variance rounds to zero. `bias=False` applies the correction at the wider scale.
   pandas 3.0.3's window correlations can return `0.0` (`rolling`, values near `1e100`), `inf` (near `1e-100`) or `nan` (near `1e160`) there.
-- **Unbiased EWM moments hold the previous result across missing rows.** With `ignore_na=False` the weights still decay, and the next observation uses the decayed weights.
+- **EWM means and unbiased moments hold the previous result across missing rows.** With `ignore_na=False` the next observation uses the decayed old weights even when they fall below float64 range. A large prior mean can therefore still contribute after a long gap.
 
 - **`count()` / `nunique()` return `int64`** with native NA in the warm-up
   region. pandas returns `float64` (NaN-padded) because numpy ints cannot hold

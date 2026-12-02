@@ -79,6 +79,42 @@ def test_ewm_tiny_new_weight_accumulates_subnormal_mean(ignore_na):
     np.testing.assert_array_equal(actual, [math.nan, math.nan, expected[1], expected[1], *expected[2:]])
 
 
+@pytest.mark.parametrize('alpha, gap', [(.9, 350), (.5, 1074)])
+@pytest.mark.parametrize('x', [1., 1e308], ids=['ordinary', 'extreme'])
+@pytest.mark.parametrize('adjust', [False, True], ids=['recursive', 'adjusted'])
+@pytest.mark.parametrize('ignore_na', [False, True])
+@pytest.mark.parametrize('min_periods', [1, 2])
+def test_ewm_mean_preserves_old_weight_across_missing_rows(alpha, gap, x, adjust, ignore_na, min_periods):
+    values = [math.nan, x, *([math.nan] * gap), 0., math.nan, 3.]
+    fraction_alpha = Fraction(alpha)
+    decay = 1 - fraction_alpha
+    old = decay ** (1 if ignore_na else gap + 1)
+    # Recursive alpha=.5 uses the complement of the decayed old weight.
+    new = 1 if adjust else (1 - old if alpha == .5 else fraction_alpha)
+    resumed = old * Fraction(x) / (old + new)
+    old = (old + new if adjust else 1) * decay ** (1 if ignore_na else 2)
+    new = 1 if adjust else (1 - old if alpha == .5 else fraction_alpha)
+    continued = (old * resumed + new * 3) / (old + new)
+    before = x if min_periods == 1 else math.nan
+    expected = [math.nan, *([before] * (gap + 1)), float(resumed), float(resumed), float(continued)]
+    series = DataFrame({'x': values})['x']
+    actual = series.ewm(alpha=alpha, adjust=adjust, ignore_na=ignore_na, min_periods=min_periods).mean()
+    np.testing.assert_allclose(actual.to_numpy(), expected, rtol=1e-13, atol=0)
+
+
+@pytest.mark.parametrize('x', [1., 1e308], ids=['ordinary', 'extreme'])
+@pytest.mark.parametrize('ignore_na', [False, True])
+def test_ewm_sum_decays_the_value_across_missing_rows(x, ignore_na):
+    gap = 350
+    series = DataFrame({'x': [x, *([math.nan] * gap), 0.]})['x']
+    actual = series.ewm(alpha=.9, adjust=True, ignore_na=ignore_na).sum().to_numpy()
+    decay = 1 - Fraction(.9)
+    rows = [0, 1, 100, gap, gap + 1]
+    weights = [decay ** (int(i > gap) if ignore_na else i) for i in rows]
+    expected = [float(Fraction(x) * w) for w in weights]
+    np.testing.assert_allclose(actual[rows], expected, rtol=1e-13, atol=0)
+
+
 @pytest.mark.parametrize('kind', ['mean', 'var', 'std', 'cov', 'self_corr', 'corr'])
 @pytest.mark.parametrize('adjust', [False, True], ids=['recursive', 'adjusted'])
 @pytest.mark.parametrize('bias', [False, True], ids=['unbiased', 'biased'])
