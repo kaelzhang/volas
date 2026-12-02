@@ -106,12 +106,21 @@ impl PeriodAggregate {
 
     /// Start a later period on the same grid and aggregation spec. The source
     /// and the newly reduced destination row both retain the schema proof.
+    /// A changed bar schema is rejected before the destination is appended to.
     pub fn restart_bar(&mut self, target: &mut DataFrame, timed: &crate::TimedBar<'_, '_, '_, '_>) -> Result<()> {
         if timed.time_frame() != self.tf || timed.zone() != self.grid().1 || timed.key() <= self.grid().0 {
             return Err(VolasError::Value("period aggregate restart requires a later period on the same grid".into()));
         }
         if !self.layouts.as_ref().is_some_and(|(layout, _)| timed.bar().accepts(layout)) {
-            Self::check_operations(&self.ops, timed.bar())?;
+            let bar = timed.bar();
+            let rows = bar.rows();
+            if rows.names() != self.current.names() {
+                return Err(VolasError::Shape("period aggregate restart must keep its column names and order".into()));
+            }
+            if rows.columns().iter().zip(self.current.columns()).any(|(a, b)| a.dtype() != b.dtype()) {
+                return Err(VolasError::DType("period aggregate restart must keep its column dtypes".into()));
+            }
+            Self::check_operations(&self.ops, bar)?;
         }
         let current = timed.start(target)?;
         self.restart(current, timed.bar().rows());
