@@ -64,7 +64,7 @@ macro_rules! on_complete_rows {
             })
         }
     )*};
-    (step: $($name:ident($($s:ident),+; $($p:ident: $t:ty),*))*) => {$(
+    (step: $($name:ident => $resume:ident($($s:ident),+; $($p:ident: $t:ty),*))*) => {$(
         #[doc = concat!("[`raw::", stringify!($name), "`] over the complete rows of its inputs: ")]
         #[doc = "`state` is the state as of the last complete row before `row`, and `next`"]
         #[doc = "receives the state as of `row`; a missing `row` is NaN and does not advance"]
@@ -82,6 +82,7 @@ macro_rules! on_complete_rows {
                 if next.len() != state.len() {
                     return None;
                 }
+                $resume($(&$s[..=row],)+ $($p,)* row, state, &mut Vec::new())?;
                 next.copy_from_slice(state);
             }
             out
@@ -271,41 +272,44 @@ on_complete_rows! { resume:
 }
 
 on_complete_rows! { step:
-    crsi_resume_one(close; rp: usize, sp: usize, rank: usize)
-    ad_resume_one(high, low, close, volume;)
-    adx_resume_one(high, low, close; period: usize)
-    adxr_resume_one(high, low, close; period: usize)
-    atr_resume_one(high, low, close; period: usize)
-    natr_resume_one(high, low, close; period: usize)
-    cmo_resume_one(close; period: usize)
-    dema_resume_one(data; period: usize)
-    dx_resume_one(high, low, close; period: usize)
-    efi_resume_one(close, volume; n: usize)
-    ema_resume_one(data; period: usize)
-    kama_resume_one(data; period: usize)
-    kcw_resume_one(close, high, low; ema_period: usize, atr_period: usize, mult: f64)
-    keltner_band_resume_one(close, high, low; ema_period: usize, atr_period: usize, mult: f64,
+    crsi_resume_one => crsi_resume(close; rp: usize, sp: usize, rank: usize)
+    ad_resume_one => ad_resume(high, low, close, volume;)
+    adx_resume_one => adx_resume(high, low, close; period: usize)
+    adxr_resume_one => adxr_resume(high, low, close; period: usize)
+    asi_resume_one => asi_resume(open, high, low, close; t: f64)
+    atr_resume_one => atr_resume(high, low, close; period: usize)
+    natr_resume_one => natr_resume(high, low, close; period: usize)
+    cmo_resume_one => cmo_resume(close; period: usize)
+    dema_resume_one => dema_resume(data; period: usize)
+    dx_resume_one => dx_resume(high, low, close; period: usize)
+    efi_resume_one => efi_resume(close, volume; n: usize)
+    ema_resume_one => ema_resume(data; period: usize)
+    ht_dcperiod_resume_one => ht_dcperiod_resume(price;)
+    kama_resume_one => kama_resume(data; period: usize)
+    kcw_resume_one => kcw_resume(close, high, low; ema_period: usize, atr_period: usize, mult: f64)
+    keltner_band_resume_one => keltner_band_resume(close, high, low; ema_period: usize, atr_period: usize, mult: f64,
         upper: bool)
-    macd_resume_one(close; fast: usize, slow: usize)
-    macd_signal_resume_one(close; fast: usize, slow: usize, signal: usize, histogram: bool)
-    mass_index_resume_one(high, low; n: usize)
-    minus_di_resume_one(high, low, close; period: usize)
-    minus_dm_resume_one(high, low; period: usize)
-    nvi_resume_one(close, volume;)
-    obv_resume_one(real, volume;)
-    plus_di_resume_one(high, low, close; period: usize)
-    plus_dm_resume_one(high, low; period: usize)
-    pvi_resume_one(close, volume;)
-    pvt_resume_one(close, volume;)
-    rsi_resume_one(close; period: usize)
-    sar_resume_one(high, low; acceleration: f64, maximum: f64)
-    sarext_resume_one(high, low; offset_on_reverse: f64, accel_init_long: f64, accel_long: f64,
+    macd_resume_one => macd_resume(close; fast: usize, slow: usize)
+    macd_signal_resume_one => macd_signal_resume(close; fast: usize, slow: usize, signal: usize, histogram: bool)
+    mama_resume_one => mama_resume(price; fast: f64, slow: f64, fama_line: bool)
+    mass_index_resume_one => mass_index_resume(high, low; n: usize)
+    minus_di_resume_one => minus_di_resume(high, low, close; period: usize)
+    minus_dm_resume_one => minus_dm_resume(high, low; period: usize)
+    nvi_resume_one => nvi_resume(close, volume;)
+    obv_resume_one => obv_resume(real, volume;)
+    plus_di_resume_one => plus_di_resume(high, low, close; period: usize)
+    plus_dm_resume_one => plus_dm_resume(high, low; period: usize)
+    pvi_resume_one => pvi_resume(close, volume;)
+    pvt_resume_one => pvt_resume(close, volume;)
+    rsi_resume_one => rsi_resume(close; period: usize)
+    sar_resume_one => sar_resume(high, low; acceleration: f64, maximum: f64)
+    sarext_resume_one => sarext_resume(high, low; offset_on_reverse: f64, accel_init_long: f64, accel_long: f64,
         accel_max_long: f64, accel_init_short: f64, accel_short: f64, accel_max_short: f64)
-    smma_resume_one(data; period: usize)
-    supertrend_resume_one(high, low, close; period: usize, mult: f64, want_direction: bool)
-    t3_resume_one(data; period: usize, vfactor: f64)
-    tema_resume_one(data; period: usize)
-    trix_resume_one(close; period: usize)
-    tsi_resume_one(close; long: usize, short: usize)
-    wad_resume_one(high, low, close;)
+    smma_resume_one => smma_resume(data; period: usize)
+    supertrend_resume_one => supertrend_resume(high, low, close; period: usize, mult: f64, want_direction: bool)
+    t3_resume_one => t3_resume(data; period: usize, vfactor: f64)
+    tema_resume_one => tema_resume(data; period: usize)
+    trix_resume_one => trix_resume(close; period: usize)
+    tsi_resume_one => tsi_resume(close; long: usize, short: usize)
+    wad_resume_one => wad_resume(high, low, close;)
 }

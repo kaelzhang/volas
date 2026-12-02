@@ -41,7 +41,7 @@ features = df.to_numpy()
 - Candlestick patterns preserve their signals when finite prices overflow an intermediate body, shadow, or range.
 - Whole-column variance and covariance recover representable results when finite inputs overflow an intermediate sum of deviations or products. [Centred moments](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#centred-moments)
 - Weighted prices and money-flow ratios recover when products underflow. Centred moments and window covariance retain representable results at extreme scales. Exponentially weighted moments also retain the contribution of very small new weights. [Indicator input and arithmetic rules](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md)
-- RSI, CMO, Connors RSI, StochRSI, TSI, SMI, Relative Vigor, BRAR and beta recover representable results from overflowing differences between finite prices.
+- RSI, CMO, Connors RSI, StochRSI, TSI, SMI, Relative Vigor, BRAR and beta recover representable results from overflowing differences between finite prices. Connors RSI also preserves the ordering of extreme returns, and period-one EMA and EFI follow the current observation.
 - Incremental refresh after `append`: **O(lookback)**, not O(n) — also while earlier
   Series or Arrow / DLPack exports of the frame are still held
   ([snapshot contract](https://github.com/kaelzhang/volas/blob/main/docs/interop.md#arrow--dlpack-interop-zero-copy))

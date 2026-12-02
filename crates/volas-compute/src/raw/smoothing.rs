@@ -22,8 +22,8 @@
 //! finite is formed again out of line from the operands scaled into range
 //! ([`crate::range::widened`]); a non-finite operand keeps its IEEE value. A batch pass
 //! may step the plain expression instead ([`ema_plain`], [`Weighted::plain`],
-//! [`Wilder::plain`]): an overflow leaves an infinity or a NaN in the recurrence for
-//! good, so the pass's final value tells it, and the pass is run again with the tested
+//! [`Wilder::plain`]): an overflow in a non-identity recurrence leaves an infinity or
+//! a NaN for good, so the pass's final value tells it, and the pass is run again with the tested
 //! steps — the same bits wherever the plain arithmetic held.
 
 /// TA-Lib's EMA factor `PER_TO_K(period) = 2 / (period + 1)`.
@@ -33,11 +33,11 @@ pub(crate) fn ema_k(period: usize) -> f64 {
 }
 
 /// One EMA step `((x − prev)·k) + prev` (`ta_EMA.c`; DEMA, TEMA, TRIX, MACD run it
-/// through `TA_INT_EMA`, KAMA with its adaptive constant as `k`).
+/// through `TA_INT_EMA`, KAMA with its adaptive constant as `k`). At unit weight
+/// the current value is independent of the previous one.
 #[inline(always)]
 pub(crate) fn ema(prev: f64, x: f64, k: f64) -> f64 {
-    let value = (x - prev) * k + prev;
-    if value.is_finite() { value } else { ema_wide(prev, x, k) }
+    if k == 1.0 { ema_identity(x) } else { ema_blend(prev, x, k) }
 }
 
 /// [`ema`] in plain arithmetic, for a batch pass that tells an overflow by its final
@@ -45,10 +45,27 @@ pub(crate) fn ema(prev: f64, x: f64, k: f64) -> f64 {
 /// or for operands that cannot overflow.
 #[inline(always)]
 pub(crate) fn ema_plain(prev: f64, x: f64, k: f64) -> f64 {
+    if k == 1.0 { ema_identity(x) } else { ema_blend_plain(prev, x, k) }
+}
+
+/// The EMA at unit weight, with canonical zero like the SMA seed.
+#[inline(always)]
+pub(crate) fn ema_identity(x: f64) -> f64 { x + 0.0 }
+
+/// An EMA recurrence whose factor has already been shown to differ from one.
+#[inline(always)]
+pub(crate) fn ema_blend(prev: f64, x: f64, k: f64) -> f64 {
+    let value = ema_blend_plain(prev, x, k);
+    if value.is_finite() { value } else { ema_wide(prev, x, k) }
+}
+
+/// [`ema_blend`] without the overflow check.
+#[inline(always)]
+pub(crate) fn ema_blend_plain(prev: f64, x: f64, k: f64) -> f64 {
     (x - prev) * k + prev
 }
 
-/// [`ema`] whose value is not finite (see the module docs).
+/// [`ema_blend`] whose value is not finite (see the module docs).
 #[cold]
 #[inline(never)]
 fn ema_wide(prev: f64, x: f64, k: f64) -> f64 {

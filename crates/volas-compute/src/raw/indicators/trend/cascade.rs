@@ -15,22 +15,29 @@ pub fn dema(data: &[f64], period: usize) -> Vec<f64> {
 
 /// Batch kernel publishing its terminal recurrence states.
 pub fn dema_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f64> {
-    let out = dema_pass_with::<false, S>(data, period, states);
+    if period == 1 {
+        return dema_pass_with::<false, true, S>(data, period, states);
+    }
+    let out = dema_pass_with::<false, false, S>(data, period, states);
     // an overflow stays in the cascade for good: the last value tells it
     if out.last().is_none_or(|v| v.is_finite()) {
         return out;
     }
     states.restart();
-    dema_pass_with::<true, S>(data, period, states)
+    dema_pass_with::<true, false, S>(data, period, states)
 }
 
-/// [`dema_pass`] with plain or tested EMA steps ([`smoothing::ema_plain`]).
+/// [`dema_pass`] with its EMA weight and overflow strategy selected before the loop.
 #[inline(always)]
-fn dema_pass_with<const TESTED: bool, S: crate::pass::StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f64> {
+fn dema_pass_with<const TESTED: bool, const IDENTITY: bool, S: crate::pass::StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f64> {
     let n = data.len();
     let mut out = if S::CAPTURE { Vec::with_capacity(n) } else { vec![f64::NAN; n] };
     let k = ema_k(period);
-    let step = |prev: f64, x: f64| if TESTED { smoothing::ema(prev, x, k) } else { smoothing::ema_plain(prev, x, k) };
+    let step = |prev: f64, x: f64| {
+        if IDENTITY { smoothing::ema_identity(x) }
+        else if TESTED { smoothing::ema_blend(prev, x, k) }
+        else { smoothing::ema_blend_plain(prev, x, k) }
+    };
     let Some((lookback, e)) = kernels::cascade_warmup::<2>(data, period, false, step) else {
         return if S::CAPTURE { vec![f64::NAN; n] } else { out };
     };
@@ -95,22 +102,29 @@ pub fn tema(data: &[f64], period: usize) -> Vec<f64> {
 
 /// Batch kernel publishing its terminal recurrence states.
 pub fn tema_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f64> {
-    let out = tema_pass_with::<false, S>(data, period, states);
+    if period == 1 {
+        return tema_pass_with::<false, true, S>(data, period, states);
+    }
+    let out = tema_pass_with::<false, false, S>(data, period, states);
     // an overflow stays in the cascade for good: the last value tells it
     if out.last().is_none_or(|v| v.is_finite()) {
         return out;
     }
     states.restart();
-    tema_pass_with::<true, S>(data, period, states)
+    tema_pass_with::<true, false, S>(data, period, states)
 }
 
-/// [`tema_pass`] with plain or tested EMA steps ([`smoothing::ema_plain`]).
+/// [`tema_pass`] with its EMA weight and overflow strategy selected before the loop.
 #[inline(always)]
-fn tema_pass_with<const TESTED: bool, S: crate::pass::StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f64> {
+fn tema_pass_with<const TESTED: bool, const IDENTITY: bool, S: crate::pass::StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f64> {
     let n = data.len();
     let mut out = if S::CAPTURE { Vec::with_capacity(n) } else { vec![f64::NAN; n] };
     let k = ema_k(period);
-    let step = |prev: f64, x: f64| if TESTED { smoothing::ema(prev, x, k) } else { smoothing::ema_plain(prev, x, k) };
+    let step = |prev: f64, x: f64| {
+        if IDENTITY { smoothing::ema_identity(x) }
+        else if TESTED { smoothing::ema_blend(prev, x, k) }
+        else { smoothing::ema_blend_plain(prev, x, k) }
+    };
     let Some((lookback, e)) = kernels::cascade_warmup::<3>(data, period, false, step) else {
         return if S::CAPTURE { vec![f64::NAN; n] } else { out };
     };

@@ -134,7 +134,7 @@ pub fn maxindex(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
 
 /// `maxindex` with a trusted all-finite input fact.
 pub fn maxindex_with(data: &[f64], period: usize, origin: usize, complete: bool) -> Vec<f64> {
-    index_extrema::<true>(data, period, origin, complete)
+    index_extrema_pass::<true, ()>(data, period, origin, complete, &mut ())
 }
 
 /// Absolute index (as a float) of the lowest value in each trailing `period`-bar
@@ -147,61 +147,74 @@ pub fn minindex(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
 
 /// `minindex` with a trusted all-finite input fact.
 pub fn minindex_with(data: &[f64], period: usize, origin: usize, complete: bool) -> Vec<f64> {
-    index_extrema::<false>(data, period, origin, complete)
+    index_extrema_pass::<false, ()>(data, period, origin, complete, &mut ())
 }
 
 /// Write each arg-extremum once. An incoming value that beats the previous
 /// extreme also beats every retained value, even if that extreme has expired.
-fn index_extrema<const MAX: bool>(data: &[f64], period: usize, origin: usize, complete: bool) -> Vec<f64> {
+/// The caller requests state publication only for a proven complete input.
+#[doc(hidden)]
+pub fn index_extrema_pass<const MAX: bool, S: crate::pass::StateSink>(
+    data: &[f64], period: usize, origin: usize, complete: bool, states: &mut S,
+) -> Vec<f64> {
     let n = data.len();
     if period == 0 || period > n {
         return vec![f64::NAN; n];
     }
     let takes = |candidate, extreme| if MAX { candidate >= extreme } else { candidate <= extreme };
-    let scan = |window: &[f64]| {
-        // Track interleaved bars independently to shorten the comparison chain
-        // when a window expires. The later bar still wins a tie between the
-        // two groups, just as it does within each group.
-        let mut even = (0, window[0]);
-        let mut odd = even;
-        let (pairs, last) = window[1..].as_chunks::<2>();
-        for (i, &[a, b]) in pairs.iter().enumerate() {
-            if takes(a, odd.1) {
-                odd = (2 * i + 1, a);
-            }
-            if takes(b, even.1) {
-                even = (2 * i + 2, b);
-            }
-        }
-        if let &[value] = last {
-            if takes(value, odd.1) {
-                odd = (window.len() - 1, value);
-            }
-        }
-        let (newer, older) = if even.0 > odd.0 { (even, odd) } else { (odd, even) };
-        if takes(newer.1, older.1) { newer } else { older }
-    };
     let mut out = crate::buf::build_f64(n, |out| {
         let (warmup, positions) = out.split_at_mut(period - 1);
         for slot in warmup {
             slot.write(f64::NAN);
         }
-        let (mut at, mut extreme) = scan(&data[..period]);
+        let (mut at, mut extreme) = scan_extreme::<MAX>(&data[..period]);
         positions[0].write((origin + at) as f64);
+        if complete {
+            states.record(period - 1, n, |out| out.extend_from_slice(&[(origin + at) as f64, extreme]));
+        }
         for (offset, (slot, &value)) in positions[1..].iter_mut().zip(&data[period..]).enumerate() {
             let trailing = offset + 1;
             let today = offset + period;
             if takes(value, extreme) {
                 (at, extreme) = (today, value);
             } else if at < trailing {
-                let (found, value) = scan(&data[trailing..=today]);
+                let (found, value) = scan_extreme::<MAX>(&data[trailing..=today]);
                 (at, extreme) = (trailing + found, value);
             }
-            slot.write((origin + at) as f64);
+            let position = (origin + at) as f64;
+            slot.write(position);
+            if complete {
+                states.record(today, n, |out| out.extend_from_slice(&[position, extreme]));
+            }
         }
     });
     if !complete { missing::blank_windows(&mut out, data, period); }
     out
+}
+
+#[inline(always)]
+fn scan_extreme<const MAX: bool>(window: &[f64]) -> (usize, f64) {
+    let takes = |candidate, extreme| if MAX { candidate >= extreme } else { candidate <= extreme };
+    // Track interleaved bars independently to shorten the comparison chain.
+    // Within and between the groups the later bar wins a tie.
+    let mut even = (0, window[0]);
+    let mut odd = even;
+    let (pairs, last) = window[1..].as_chunks::<2>();
+    for (i, &[a, b]) in pairs.iter().enumerate() {
+        if takes(a, odd.1) {
+            odd = (2 * i + 1, a);
+        }
+        if takes(b, even.1) {
+            even = (2 * i + 2, b);
+        }
+    }
+    if let &[value] = last {
+        if takes(value, odd.1) {
+            odd = (window.len() - 1, value);
+        }
+    }
+    let (newer, older) = if even.0 > odd.0 { (even, odd) } else { (odd, even) };
+    if takes(newer.1, older.1) { newer } else { older }
 }
 
 // --- index-family state-carry (additive; the full-recompute fallback stays correct) ---
@@ -228,6 +241,9 @@ pub fn maxindex_final_state(data: &[f64], period: usize, origin: usize) -> Optio
     let n = data.len();
     if period == 0 || period > n {
         return None;
+    }
+    if let Some(state) = finite_extreme_state::<true>(data, period, origin) {
+        return Some(state);
     }
     let mut hi_idx = 0usize;
     let mut hi = f64::NEG_INFINITY;
@@ -279,6 +295,7 @@ pub fn maxindex_resume(
     // The carried extreme index is original-absolute; map it to this frame's coordinates.
     // One before the frame's row 0 has left every window here: it is rebuilt at once.
     let (index, mut hi) = carried_extreme(state, origin.checked_add(from)?)?;
+    if from == n { return Some(state.to_vec()); }
     let carried = index.checked_sub(origin);
     let mut expired = carried.is_none();
     let mut hi_idx = carried.unwrap_or(0);
@@ -316,6 +333,9 @@ pub fn minindex_final_state(data: &[f64], period: usize, origin: usize) -> Optio
     if period == 0 || period > n {
         return None;
     }
+    if let Some(state) = finite_extreme_state::<false>(data, period, origin) {
+        return Some(state);
+    }
     let mut lo_idx = 0usize;
     let mut lo = f64::INFINITY;
     let mut first = true;
@@ -345,6 +365,17 @@ pub fn minindex_final_state(data: &[f64], period: usize, origin: usize) -> Optio
     Some(vec![(lo_idx + origin) as f64, lo])
 }
 
+/// In a complete final window the latest extremum is independent of expired rows.
+fn finite_extreme_state<const MAX: bool>(data: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
+    let start = data.len() - period;
+    let window = &data[start..];
+    if missing::holds_missing(window) {
+        return None;
+    }
+    let (index, value) = scan_extreme::<MAX>(window);
+    Some(vec![(origin + start + index) as f64, value])
+}
+
 /// Resume [`minindex`] from `state = [lo_idx_abs, lo_value]` over rows `[from, n)`,
 /// emitting ABSOLUTE positions. Mirror of [`maxindex_resume`].
 /// Appends rows `[from, n)` to `out` and returns the carried state.
@@ -361,6 +392,7 @@ pub fn minindex_resume(
         return None;
     }
     let (index, mut lo) = carried_extreme(state, origin.checked_add(from)?)?;
+    if from == n { return Some(state.to_vec()); }
     let carried = index.checked_sub(origin);
     let mut expired = carried.is_none();
     let mut lo_idx = carried.unwrap_or(0);

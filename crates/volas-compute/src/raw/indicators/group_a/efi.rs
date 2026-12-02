@@ -7,7 +7,10 @@ use crate::raw::{kernels, smoothing};
 pub fn efi(close: &[f64], volume: &[f64], n: usize) -> Vec<f64> {
     let forces = efi_forces(close, volume);
     let out = super::super::ema(&forces, n);
-    if out.last().is_none_or(|v| v.is_finite()) { out } else { efi_scaled(close, volume, &forces, n) }
+    // At unit weight an overflowing force does not poison later values.
+    if out.last().is_none_or(|v| v.is_finite()) && (n != 1 || !forces.iter().any(|f| f.is_infinite())) {
+        out
+    } else { efi_scaled(close, volume, &forces, n) }
 }
 
 #[cold]
@@ -85,8 +88,14 @@ fn efi_step(state: &mut [f64; 2], close: f64, prev: f64, volume: f64, k: f64) ->
 #[inline(never)]
 fn efi_step_wide(state: &mut [f64; 2], close: f64, prev: f64, volume: f64, k: f64, force: f64) -> f64 {
     let force = efi_wide_force(close, prev, volume, force);
+    if k == 1.0 {
+        let [value, power] = force.words();
+        let value = smoothing::ema_identity(value);
+        *state = [value, power];
+        return crate::range::shift(value, power as i32);
+    }
     let value = Wide::from_words(*state)
-        .combine(force, |previous, current| smoothing::ema_plain(previous, current, k));
+        .combine(force, |previous, current| smoothing::ema_blend_plain(previous, current, k));
     *state = value.words();
     value.value()
 }
@@ -107,9 +116,38 @@ pub fn efi_resume(
     out: &mut Vec<f64>,
 ) -> Vec<f64> {
     let k = smoothing::ema_k(n);
+    let [previous, exponent, prior] = *state;
+    let from = from.min(close.len());
+    let tail = &close[from..];
+    if tail.is_empty() {
+        return state.to_vec();
+    }
+    if exponent == 0.0 && n > 1 {
+        let first = out.len();
+        let mut ema = previous;
+        let mut prev = prior;
+        out.extend(tail.iter().zip(&volume[from..close.len()]).map(|(&current, &volume)| {
+            ema = smoothing::ema_blend_plain(ema, (current - prev) * volume, k);
+            prev = current;
+            ema
+        }));
+        // A non-finite intermediate poisons a non-unit EMA. Replay only then.
+        if ema.is_finite() {
+            return vec![ema, 0.0, prev];
+        }
+        out.truncate(first);
+    }
+    efi_resume_checked(close, volume, from, state, out, k)
+}
+
+#[cold]
+#[inline(never)]
+fn efi_resume_checked(
+    close: &[f64], volume: &[f64], from: usize, state: &[f64; 3], out: &mut Vec<f64>, k: f64,
+) -> Vec<f64> {
     let mut ema = [state[0], state[1]];
     let mut prev = state[2];
-    out.reserve(close.len().saturating_sub(from));
+    out.reserve(close.len() - from);
     for i in from..close.len() {
         out.push(efi_step(&mut ema, close[i], prev, volume[i], k));
         prev = close[i];

@@ -318,9 +318,10 @@ pub fn resume_on_complete_rows(
     resume: impl FnOnce(&[&[f64]], usize, &mut Vec<f64>) -> Option<Vec<f64>>,
 ) -> Option<Vec<f64>> {
     let n = height(inputs);
+    if from > n { return None; }
     let rows = CompleteRows::of(&unknown(inputs));
     let at = out.len();
-    if rows == CompleteRows::All || from >= n {
+    if rows == CompleteRows::All || from == n {
         let next = resume(inputs, from, out);
         if next.is_none() {
             out.truncate(at);
@@ -330,13 +331,12 @@ pub fn resume_on_complete_rows(
     let gathered = gather(&rows, inputs);
     let views = views(&gathered);
     let start = rows.before(from);
-    if start == height(&views) {
-        out.resize(at + n - from, f64::NAN);
-        return Some(state.to_vec());
-    }
     let mut values = Vec::new();
     let next = resume(&views, start, &mut values)?;
     out.resize(at + n - from, f64::NAN);
+    if start == height(&views) {
+        return Some(state.to_vec());
+    }
     for (i, v) in values.into_iter().enumerate() {
         out[at + rows.position(start + i) - from] = v;
     }

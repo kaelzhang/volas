@@ -251,7 +251,8 @@ every magnitude a float holds, on every path:
   - the Acceleration Bands fit the range ratio before reading each edge.
     Their window means and EMV's window mean can average terms that individually exceed float64;
   - SAR and SAREXT project the next stop at a scale that fits the price difference.
-    SAREXT retains an oversized reversal stop through later bars so the projection can return to range;
+    SAREXT retains an oversized reversal stop through later bars so the projection can return to range.
+    At unit acceleration, the projection starts at the extreme point before applying the stop limit.
   - `vwma` and `mfi` fit price and volume with separate powers of two when a
     product or subtotal overflows. MFI also fits its combined total before taking
     the ratio;
@@ -269,7 +270,8 @@ every magnitude a float holds, on every path:
     ratio directly, including CHOP's ratio before taking the logarithm;
   - Supertrend reads the ATR at its carried scale when forming the trailing bands.
     `ttm_squeeze.on` compares the bands at a common scale when a true range overflows;
-  - KAMA fits the prices in its efficiency window before summing absolute changes.
+  - KAMA bounds the efficiency ratio at one for rising and falling prices and fits
+    the prices in its efficiency window before summing absolute changes.
     Mean absolute deviation (`dev`) computes the mean and deviations at the window's
     scale when the sum of deviations overflows;
   - RSV and stochastic %K fit both differences before taking their ratio if either
@@ -284,11 +286,16 @@ every magnitude a float holds, on every path:
   - the four-term symmetric average (`swma` and the weighted averages in RVI)
     recomputes the weighted sum at a scale that fits all six units of weight
     when the plain arithmetic overflows;
+  - KST's four-leg sum and the Rust KDJ J-line projection recover from overflowing
+    intermediate products when the result fits in float64.
+  - Connors RSI orders the one-bar price ratios before converting to percent and
+    uses a wide quotient to distinguish ties caused by overflow or underflow.
   - RSI and CMO keep the Wilder gain and loss in a common scale when a close
     difference overflows. Connors RSI and StochRSI use the same state. TSI and
     SMI carry a common scale across both EMA cascades and read their ratios in
     that scale. TSI also scales its percent calculation if the multiplication
-    would overflow before division;
+    would overflow before division. At period one, each EMA uses the current
+    observation and SMI's price stages choose the scale from the current window.
   - BRAR and Relative Vigor fit prices in the affected window before taking
     differences, averaging them and reading the ratio. Beta fits the two prices
     before taking a difference when that difference overflows but the return
@@ -304,7 +311,7 @@ every magnitude a float holds, on every path:
   ASI retains the swing increment and total with a binary exponent when necessary.
   EFI scales the price change and volume independently when their product overflows,
   then retains the binary exponent through the EMA seed and updates. A total or EMA
-  that returns to range is finite again.
+  that returns to range is finite again. At period one, EFI uses the current force.
 - **The Hilbert transform** (`ht_*`, `mama`, the MAMA type of `ma` / `mavp`) squares its
   in-phase and quadrature terms. Its discriminator steps them as they are while they
   are of a magnitude in `[2⁻³⁸⁰, 2⁴⁸⁰]`, and otherwise carries `re` / `im` scaled by a

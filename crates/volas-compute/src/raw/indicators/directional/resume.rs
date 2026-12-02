@@ -24,7 +24,7 @@ macro_rules! dm_resume {
             high: &[f64], low: &[f64], period: usize,
             from: usize, state: &[f64], out: &mut Vec<f64>,
         ) -> Option<Vec<f64>> {
-            if from == 0 || state.len() != DM_WORDS {
+            if period == 0 || from == 0 || from > high.len() || state.len() != DM_WORDS {
                 return None;
             }
             let mut sum = Scaled::from_state(state);
@@ -42,7 +42,7 @@ macro_rules! dm_resume {
         pub fn $one(
             high: &[f64], low: &[f64], period: usize, row: usize, state: &[f64], next: &mut [f64],
         ) -> Option<f64> {
-            if row == 0 || row >= high.len() || state.len() != DM_WORDS || next.len() != DM_WORDS {
+            if period == 0 || row == 0 || row >= high.len() || state.len() != DM_WORDS || next.len() != DM_WORDS {
                 return None;
             }
             let mut sum = Scaled::from_state(state);
@@ -75,7 +75,7 @@ macro_rules! di_resume {
             high: &[f64], low: &[f64], close: &[f64], period: usize,
             from: usize, state: &[f64], out: &mut Vec<f64>,
         ) -> Option<Vec<f64>> {
-            if from == 0 || state.len() != DM_TR_WORDS {
+            if period == 0 || from == 0 || from > high.len() || state.len() != DM_TR_WORDS {
                 return None;
             }
             let mut sums = Scaled::from_state(state);
@@ -94,7 +94,7 @@ macro_rules! di_resume {
             high: &[f64], low: &[f64], close: &[f64], period: usize,
             row: usize, state: &[f64], next: &mut [f64],
         ) -> Option<f64> {
-            if row == 0 || row >= high.len() || state.len() != DM_TR_WORDS || next.len() != DM_TR_WORDS {
+            if period == 0 || row == 0 || row >= high.len() || state.len() != DM_TR_WORDS || next.len() != DM_TR_WORDS {
                 return None;
             }
             let sums = resume_sums([high, low, close], period, row, state);
@@ -147,7 +147,7 @@ macro_rules! dx_resume {
             high: &[f64], low: &[f64], close: &[f64], $period: usize,
             from: usize, state: &[f64], out: &mut Vec<f64>,
         ) -> Option<Vec<f64>> {
-            if from == 0 || state.len() != DM_TR_WORDS + 1 {
+            if $period == 0 || from == 0 || from > high.len() || state.len() != DM_TR_WORDS + 1 {
                 return None;
             }
             let mut sums = Scaled::from_state(state);
@@ -170,7 +170,7 @@ macro_rules! dx_resume {
             high: &[f64], low: &[f64], close: &[f64], $period: usize,
             row: usize, state: &[f64], next: &mut [f64],
         ) -> Option<f64> {
-            if row == 0 || row >= high.len() || state.len() != DM_TR_WORDS + 1 || next.len() != state.len() {
+            if $period == 0 || row == 0 || row >= high.len() || state.len() != DM_TR_WORDS + 1 || next.len() != state.len() {
                 return None;
             }
             let sums = resume_sums([high, low, close], $period, row, state);

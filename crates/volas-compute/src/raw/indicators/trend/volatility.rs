@@ -36,34 +36,42 @@ pub(crate) fn atr_fold(
     low: &[f64],
     close: &[f64],
     period: usize,
-    mut row: impl FnMut(usize, Atr),
+    row: impl FnMut(usize, Atr),
+) -> Option<Atr> {
+    atr_fold_with::<false>(high, low, close, period, row)
+}
+
+fn atr_fold_with<const BOUNDED: bool>(
+    high: &[f64], low: &[f64], close: &[f64], period: usize, mut row: impl FnMut(usize, Atr),
 ) -> Option<Atr> {
     let n = high.len();
     if period == 0 || period >= n {
         return None;
     }
-    if period == 1 {
+    let average = smoothing::Wilder::new(period);
+    let step = |value: Atr, reads| {
+        if BOUNDED { Atr(average.plain(value.0, tr_value(reads))) } else { value.step(average, reads) }
+    };
+    if average.is_identity() {
         let mut value = Atr(f64::NAN);
-        let average = smoothing::Wilder::new(period);
         for i in 1..n {
-            value = value.step(average, [high[i], low[i], close[i - 1]]);
+            value = step(value, [high[i], low[i], close[i - 1]]);
             row(i, value);
         }
         return Some(value);
     }
     let mut value = 0.0;
     for i in 1..=period {
-        value += tr_at(high, low, close, i);
+        value += if BOUNDED { tr_at_complete(high, low, close, i) } else { tr_at(high, low, close, i) };
     }
-    let mut value = if value.is_infinite() {
+    let mut value = if !BOUNDED && value.is_infinite() {
         atr_seed_wide(high, low, close, period)
     } else {
         Atr(value / period as f64)
     };
     row(period, value);
-    let average = smoothing::Wilder::new(period);
     for i in period + 1..n {
-        value = value.step(average, [high[i], low[i], close[i - 1]]);
+        value = step(value, [high[i], low[i], close[i - 1]]);
         row(i, value);
     }
     Some(value)
@@ -76,6 +84,19 @@ pub(crate) fn atr_fold(
 #[inline(never)]
 pub fn atr(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
     atr_project(high, low, close, period, |_, value| value.value())
+}
+
+/// ATR with a caller's proof that every price is inside the input magnitude limit.
+#[doc(hidden)]
+#[inline(never)]
+pub fn atr_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool) -> Vec<f64> {
+    if !bounded {
+        return atr(high, low, close, period);
+    }
+    // Even a usize-sized sum of differences of bounded prices fits in f64.
+    let mut out = vec![f64::NAN; high.len()];
+    atr_fold_with::<true>(high, low, close, period, |i, value| out[i] = value.0);
+    out
 }
 
 /// Publish an ATR-derived line before the ATR itself is rounded to infinity.
@@ -233,7 +254,7 @@ pub(crate) fn atr_resume_project(
     out: &mut Vec<f64>,
     mut read: impl FnMut(usize, Atr) -> f64,
 ) -> Option<Vec<f64>> {
-    if from == 0 {
+    if period == 0 || from == 0 || from > high.len() {
         return None;
     }
     let [word] = *state else { return None };
@@ -269,7 +290,7 @@ pub fn atr_resume_one(
 pub(crate) fn atr_resume_at(
     [high, low, close]: [&[f64]; 3], period: usize, row: usize, state: &[f64], next: &mut [f64],
 ) -> Option<Atr> {
-    if row == 0 || row >= high.len() {
+    if period == 0 || row == 0 || row >= high.len() {
         return None;
     }
     let ([word], [slot]) = (state, next) else { return None };

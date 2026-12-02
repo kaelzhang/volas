@@ -1,4 +1,5 @@
 //! Connors RSI: two Wilder pairs, the signed streak and a finite ROC rank window.
+use crate::range::Wide;
 use crate::raw::indicators::{oscillators::RSI_STATE, rsi_final_state, rsi_resume_one};
 
 const STREAK: usize = 2 * RSI_STATE;
@@ -73,24 +74,22 @@ pub fn crsi_pass_with<S: crate::pass::StateSink>(close: &[f64], rsi_len: usize, 
     let (rsi_close, rsi_streak) = if S::CAPTURE {
         captured_rsi_pairs(close, &streak, rsi_len, streak_len, rank_len, bounded, states)
     } else { rsi_pairs(close, &streak, rsi_len, streak_len, rank_len, bounded, states) };
-    let roc1: Vec<f64> = (0..len)
-        .map(|i| if i > 0 { (close[i] / close[i - 1] - 1.0) * 100.0 } else { f64::NAN })
-        .collect();
-    let rank_window = |current: f64, window: &[f64]| {
-        let below = window.iter().filter(|&&x| x < current).count();
-        below as f64 / rank_len as f64 * 100.0
-    };
+    let mut ratios = Vec::with_capacity(len);
+    ratios.extend(close.first().map(|_| f64::NAN));
+    ratios.extend(close.array_windows().map(|&[previous, current]| current / previous));
+    let rank_window = |row, current, history: &[f64]|
+        percent_rank(close, row, rank_len, current, history.iter().copied());
     let mut prank = if S::CAPTURE { Vec::with_capacity(len) } else { vec![f64::NAN; len] };
     if S::CAPTURE {
         prank.resize((rank_len.saturating_add(1)).min(len), f64::NAN);
-        prank.extend(roc1.windows(rank_len.saturating_add(1)).skip(1).map(|window| {
+        prank.extend(ratios.windows(rank_len.saturating_add(1)).skip(1).enumerate().map(|(i, window)| {
             let (&current, history) = window.split_last().expect("rank window includes current");
-            rank_window(current, history)
+            rank_window(rank_len + 1 + i, current, history)
         }));
     } else {
         // Preserve the value-only numerical loop's original indexed stores.
         #[allow(clippy::needless_range_loop)]
-        for i in (rank_len.saturating_add(1))..len { prank[i] = rank_window(roc1[i], &roc1[i - rank_len..i]); }
+        for i in (rank_len.saturating_add(1))..len { prank[i] = rank_window(i, ratios[i], &ratios[i - rank_len..i]); }
     }
     (0..len)
         .map(|i| (rsi_close[i] + rsi_streak[i] + prank[i]) / 3.0)
@@ -113,19 +112,43 @@ pub fn crsi_final_state(close: &[f64], rp: usize, sp: usize, rank: usize) -> Opt
 /// One allocation-free row of CRSI. The rank reads the preceding `rank` one-bar
 /// returns; their comparisons and arithmetic order are the full kernel's.
 pub fn crsi_resume_one(close: &[f64], rp: usize, sp: usize, rank: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    if state.len() != STREAK + 1 || next.len() != STREAK + 1 || row <= rank || row >= close.len() { return None; }
+    if rp == 0 || sp == 0 || rank == 0 || state.len() != STREAK + 1 || next.len() != STREAK + 1 || row <= rank || row >= close.len() { return None; }
     let streak = streak_next(close[row - 1], close[row], state[STREAK]);
     let price_rsi = rsi_resume_one(close, rp, row, &state[..RSI_STATE], &mut next[..RSI_STATE])?;
     let streak_rsi = rsi_resume_one(&[state[STREAK], streak], sp, 1, &state[RSI_STATE..STREAK], &mut next[RSI_STATE..STREAK])?;
     next[STREAK] = streak;
-    let roc = |i: usize| (close[i] / close[i - 1] - 1.0) * 100.0;
-    let value = roc(row);
-    let below = (row - rank..row).filter(|&i| roc(i) < value).count();
-    Some((price_rsi + streak_rsi + below as f64 / rank as f64 * 100.0) / 3.0)
+    let ratio = |i: usize| close[i] / close[i - 1];
+    let rank = percent_rank(close, row, rank, ratio(row), (row - rank..row).map(ratio));
+    Some((price_rsi + streak_rsi + rank) / 3.0)
+}
+
+/// PercentRank depends on the order of the ratios, independently of the ROC
+/// display transformation. Only a tie at an extreme exponent needs a wide quotient.
+#[inline(always)]
+fn percent_rank(close: &[f64], row: usize, rank: usize, current: f64, history: impl Iterator<Item = f64>) -> f64 {
+    let below = if current.abs() < f64::MIN_POSITIVE || current.is_infinite() {
+        count_wide_ratios(close, row, rank, current, history)
+    } else {
+        history.filter(|&prior| prior < current).count()
+    };
+    below as f64 / rank as f64 * 100.0
+}
+
+#[cold]
+#[inline(never)]
+fn count_wide_ratios(close: &[f64], row: usize, rank: usize, current: f64, history: impl Iterator<Item = f64>) -> usize {
+    let quotient = |previous, value| Wide::of(value).div(Wide::of(previous));
+    let wide = quotient(close[row - 1], close[row]);
+    history.zip(close[row - rank - 1..row].array_windows())
+        .filter(|&(prior, &[p, x])| prior < current || prior == current && quotient(p, x).less_than(wide))
+        .count()
 }
 
 /// Append CRSI's new rows and return the same state.
 pub fn crsi_resume(close: &[f64], rp: usize, sp: usize, rank: usize, from: usize, state: &[f64], out: &mut Vec<f64>) -> Option<Vec<f64>> {
+    if rp == 0 || sp == 0 || rank == 0 || from <= rank || from > close.len() || state.len() != STREAK + 1 {
+        return None;
+    }
     let mut prev = state.to_vec();
     let mut next = prev.clone();
     for row in from..close.len() {

@@ -72,8 +72,15 @@ pub fn kdj_j(
     let k = kernels::ewma_with_init(&rsv, period_k, init);
     let d = kernels::ewma_with_init(&k, period_d, init);
     let mut out = k;
-    for (k, d) in out.iter_mut().zip(d) { *k = 3.0 * *k - 2.0 * d; }
+    for (k, d) in out.iter_mut().zip(d) { *k = j_value(*k, d); }
     out
+}
+
+#[inline(always)]
+fn j_value(k: f64, d: f64) -> f64 {
+    let project = |[k, d]: [f64; 2]| 3.0 * k - 2.0 * d;
+    let value = project([k, d]);
+    if value.is_finite() { value } else { crate::range::widened([k, d], 1, project) }
 }
 
 /// The KDJ line a resume emits: %K, %D, or %J (`3K - 2D`).
@@ -120,7 +127,7 @@ pub fn kdj_final_state(
 /// windowed `high/low/close` tail `[from - period_rsv + 1, n)` (a windowed min/max gives the
 /// identical value to the full series). `None` when there is not a full RSV window before
 /// `from` (`from + 1 < period_rsv`), any period is zero, `from` is out of range, or
-/// the state is too short.
+/// the state has a different shape.
 #[allow(clippy::too_many_arguments)]
 /// Appends rows `[from, n)` to `out` and returns the carried state.
 pub fn kdj_resume(
@@ -136,7 +143,9 @@ pub fn kdj_resume(
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     let n = close.len();
-    if period_rsv == 0 || period_k == 0 || period_d == 0 || from == 0 || from > n || from + 1 < period_rsv || state.is_empty() {
+    let state_len = if matches!(line, KdjLine::K) { 1 } else { 2 };
+    if period_rsv == 0 || period_k == 0 || period_d == 0 || from == 0 || from > n
+        || from < period_rsv - 1 || state.len() != state_len {
         return None;
     }
     let lo = from + 1 - period_rsv;
@@ -155,9 +164,6 @@ pub fn kdj_resume(
             Some(vec![k_prev])
         }
         KdjLine::D | KdjLine::J => {
-            if state.len() < 2 {
-                return None;
-            }
             let (ad, bd) = (1.0 / period_d as f64, 1.0 - 1.0 / period_d as f64);
             let mut d_prev = state[1];
             let is_j = matches!(line, KdjLine::J);
@@ -166,7 +172,7 @@ pub fn kdj_resume(
                 k_prev = bk * k_prev + ak * r;
                 d_prev = bd * d_prev + ad * k_prev;
                 out.push(if is_j {
-                    3.0 * k_prev - 2.0 * d_prev
+                    j_value(k_prev, d_prev)
                 } else {
                     d_prev
                 });
