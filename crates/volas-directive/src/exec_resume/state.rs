@@ -463,6 +463,34 @@ pub(super) fn chain_part_mut(words: &mut [f64], state_len: usize, span: usize) -
 mod framing_tests {
     use super::*;
 
+    #[test]
+    fn an_unseeded_atr_tail_is_admitted_and_resumes_across_its_first_seed() {
+        let series = |value| volas_core::Column::f64(vec![value, f64::NAN, value, value, value, value]);
+        let df = DataFrame::new(
+            vec!["high".into(), "low".into(), "close".into()],
+            vec![series(3.0), series(1.0), series(2.0)],
+            None,
+        ).unwrap();
+        let ast = crate::parse("atr:3").unwrap();
+        let from = 2;
+        let (_, state, _) = crate::exec::execute_with_states(&df.slice_data(0, from), &ast).unwrap();
+        let state = state.expect("the warm prefix carries a tail");
+        let node = Node::read(&state).unwrap();
+        assert!(node.kernel.is_empty());
+        assert_eq!(node.count, 1);
+        assert!(admits(&ast, &state));
+
+        let (resumed, seeded) = crate::exec::execute_resume(&df, &ast, &state, from, df.height(), 0).unwrap();
+        let full = crate::exec::execute(&df, &ast).unwrap();
+        let resumed = resumed.as_f64().unwrap();
+        let bits = |values: &[f64]| values.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(resumed), bits(&full.as_f64().unwrap()[from..]));
+        assert!(resumed[..2].iter().all(|x| x.is_nan()));
+        assert_eq!(bits(&resumed[2..]), [2.0_f64.to_bits(); 2]);
+        assert!(!Node::read(&seeded).unwrap().kernel.is_empty());
+        assert!(admits(&ast, &seeded));
+    }
+
     /// A header that keeps the total length but moves words from the scratch into the
     /// kernel — a scratch shorter than a tail row and its new row — is not a node: a
     /// step would slice the scratch by the tail it does not hold.

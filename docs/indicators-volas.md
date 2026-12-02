@@ -775,6 +775,8 @@ A refined stochastic measuring the close relative to the **midpoint** of the `k`
 double-EMA smoothed: `SMI = Ds / (Dhl/2) × 100`, where `Ds = EMA_d(EMA_d(C − (HH+LL)/2))` and
 `Dhl = EMA_d(EMA_d(HH − LL))`. `stoch_momentum.signal` is the `signal`-period EMA of SMI.
 (Named in full because `SMI` collides with SMI Ergodic on some platforms.)
+At `d=1` the ratio uses the current window directly, including when its range is
+subnormal after a much wider window. At `signal=1` the signal mirrors SMI on finite rows.
 
 - **k?** `int=10` (the high/low range)
 - **d?** `int=3` (double-EMA smoothing)
