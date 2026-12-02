@@ -452,7 +452,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_command(&mut self) -> Result<Sub> {
-        let name = self.read_ident();
+        let mut name = self.read_ident();
         let mut sub = None;
         self.skip_ws();
         if self.peek() == Some(b'.') {
@@ -487,10 +487,13 @@ impl<'a> Parser<'a> {
             self.node(Node::Name(name), 1)
         } else {
             // A sub-command / args / series makes this unambiguously a command, so the
-            // command name is case-insensitive: lower-case it into the AST, which
-            // also flows through to stringify.
+            // command head and output line are case-insensitive.
+            name.make_ascii_lowercase();
+            if let Some(part) = &mut sub {
+                part.make_ascii_lowercase();
+            }
             let command = Node::Command(Command {
-                name: name.to_ascii_lowercase(),
+                name,
                 sub,
                 args,
                 series,

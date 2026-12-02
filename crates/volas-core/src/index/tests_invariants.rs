@@ -239,7 +239,7 @@ fn decreasing_string_prefix_does_not_hide_late_duplicate_labels() {
 fn range_append_column_capacity_error_preserves_frame_and_caches() {
     let rows = DataFrame::from_columns(vec![], vec![], MAX_ROWS - 1).unwrap();
     let mut target = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.])], None).unwrap();
-    target.set_computed("x", std::sync::Arc::new("x".to_string()), crate::Reach { lookback: 0, resume: 0, continuation: 0, history: crate::History::Window });
+    target.set_computed("x", std::sync::Arc::new("x".to_string()), crate::Reach { lookback: 0, resume: 0, continuation: 0, history: crate::History::Window }).unwrap();
     let before = target.clone();
     let result = target.append(&rows);
     assert!(matches!(result, Err(VolasError::Overflow(_))), "{result:?}");

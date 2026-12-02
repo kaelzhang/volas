@@ -122,7 +122,7 @@ impl AdmittedBar<'_, '_> {
     /// new label boundary remains; it cannot replace a closed row.
     pub fn append_new(&self, frame: &mut DataFrame) -> Result<()> {
         self.bind(frame, self.layout)?;
-        if frame.lead.is_some() {
+        if frame.has_retained_inputs() {
             for &(dst, from, _) in &self.layout.ops { frame.check_lead_values(&frame.names[dst], &self.rows.columns[from], 0, 1)?; }
         }
         let plan = frame.index.plan_append(&self.rows.index, crate::index::AppendMode::NewRows)?;
@@ -175,7 +175,7 @@ impl AdmittedBar<'_, '_> {
         self.bind(current, current_layout)?;
         self.bind(before, before_layout)?;
         if !current_layout.complete || !before_layout.complete || current.height != 1 || before.height != 1 || missing.len() < self.rows.width() { return Err(schema_error()); }
-        if !replace && before.lead.is_some() {
+        if !replace && before.has_retained_inputs() {
             for &(dst, _, _) in &before_layout.ops { before.check_lead_values(&before.names[dst], &current.columns[dst], 0, 1)?; }
         }
         let destination = if replace { &*before } else { &*current };
@@ -218,7 +218,7 @@ impl AdmittedBar<'_, '_> {
 
     fn prepare_append_bound<'f, 'r>(&'r self, frame: &'f mut DataFrame, layout: &FoldLayout) -> Result<AdmittedAppend<'f, 'r>> {
         if !layout.complete { return Err(schema_error()); }
-        if frame.lead.is_some() {
+        if frame.has_retained_inputs() {
             for (name, col) in frame.names.iter().zip(self.rows.columns()) { frame.check_lead_values(name, col, 0, 1)?; }
         }
         let plan = frame.index.admit_input(&self.rows.index)?.row_plan(0, 0)?;

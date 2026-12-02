@@ -12,7 +12,7 @@ fn frame(rows: usize) -> DataFrame {
     )
     .unwrap();
     let reach = Reach { lookback: 2, resume: 0, continuation: 2, history: History::Carried { operands: 0 } };
-    df.set_computed("ema", std::sync::Arc::new(()), reach);
+    df.set_computed("ema", std::sync::Arc::new(()), reach).unwrap();
     df
 }
 
@@ -105,7 +105,7 @@ fn computed_boolean_scalars_preserve_nulls_and_copy_on_write() {
     let mut df = DataFrame::new(vec!["signal".into()], vec![Column::bool(vec![false; 3])], None).unwrap();
     df.set_computed("signal", std::sync::Arc::new(()), Reach {
         lookback: 0, resume: 0, continuation: 0, history: History::Window,
-    });
+    }).unwrap();
     df.invalidate_computed_on_write("close");
     let old = df.clone();
     for (row, value) in [0.0, 1.0, f64::NAN].into_iter().enumerate() {
@@ -126,7 +126,7 @@ fn computed_scalar_rejects_an_integer_column_without_writing_or_advancing() {
     let mut df = DataFrame::new(vec!["integer".into()], vec![Column::i64(vec![42])], None).unwrap();
     df.set_computed("integer", std::sync::Arc::new(()), Reach {
         lookback: 0, resume: 0, continuation: 0, history: History::Window,
-    });
+    }).unwrap();
     df.invalidate_computed_on_write("close");
     let err = df.update_computed_value("integer", 0, 1.5).unwrap_err();
     assert!(matches!(err, VolasError::DType(_)));
@@ -341,4 +341,16 @@ fn a_short_live_window_does_not_keep_a_unique_owned_seed_allocation() {
     let Column { data: ColumnData::F32(narrow) } = &mut df.columns[1] else { unreachable!() };
     assert!(!narrow.is_borrowed());
     assert!(narrow.capacity() <= 2 * keep, "release the unique narrow seed capacity");
+}
+
+#[test]
+fn rewriting_a_cached_column_from_row_zero_restarts_its_first_present_position() {
+    let mut source = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1., 2., 3., 4.])], None).unwrap();
+    source.set_computed_column("signal", Column::f64(vec![2.; 4]), std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
+    let mut frame = source.rows(2, 4, &NoReplay);
+    assert_eq!(frame.continuation().computed[0].first_present, Some(0));
+    frame.update_computed_tail("signal", 0, &Column::f64(vec![f64::NAN, 7.])).unwrap();
+    let continuation = frame.continuation();
+    assert_eq!(continuation.computed[0].since, 2);
+    assert_eq!(continuation.computed[0].first_present, Some(3));
 }

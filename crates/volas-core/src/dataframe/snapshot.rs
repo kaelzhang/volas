@@ -114,11 +114,8 @@ impl DataFrame {
         }
         // Cached state words must also carry every position exactly (at most 2^53).
         // Data-only frames use integer positions throughout.
-        let held_end = crate::index::admit_origin(origin, self.height)
+        let held_end = crate::index::admit_origin(origin, self.height, !computed.is_empty())
             .map_err(|_| refuse(format!("{} rows at position {origin}", self.height)))?;
-        if !computed.is_empty() && held_end as u64 > crate::numeric::F64_EXACT_INT {
-            return Err(refuse(format!("{} rows at position {origin}", self.height)));
-        }
         // the frame's data columns: those no cached column names
         let data: Vec<String> = self.names.iter().filter(|n| !computed.iter().any(|c| &c.name == *n)).cloned().collect();
         let mut held: Vec<Option<Column>> = vec![None; self.names.len()];
@@ -169,10 +166,9 @@ impl DataFrame {
                 // data columns each once, in a dtype the column's rows continue
                 let raw = point.raw.first().map_or(0, |(_, column)| column.len());
                 let continued = |(i, (name, column)): (usize, &(String, Column))| {
-                    let rows = self.column(name).map(|c| c.slice(0, 0));
                     data.contains(name)
                         && !point.raw[..i].iter().any(|(earlier, _)| earlier == name)
-                        && rows.is_ok_and(|rows| column.slice(0, 0).append(&rows).is_ok())
+                        && self.column(name).is_ok_and(|rows| column.check_join_lossless(rows).is_ok())
                 };
                 if raw > point.at - since + 1
                     || point.raw.iter().any(|(_, column)| column.len() != raw)
@@ -242,7 +238,7 @@ mod tests {
             None,
         )
         .unwrap();
-        df.set_computed("m", directive(), reach(2));
+        df.set_computed("m", directive(), reach(2)).unwrap();
         df.set_computed_states("m", Some(vec![1.0, 2.0]), Some(vec![0.5]));
         df.rows(4, 8, &NoReplay)
     }
@@ -357,6 +353,29 @@ mod tests {
         ] {
             let error = read(with_checkpoint(at, raw)).unwrap_err();
             assert!(matches!(&error, VolasError::Value(why) if why.contains(&format!("\"{field}\" of the cached column \"m\""))), "{error}");
+        }
+    }
+
+    #[test]
+    fn raw_checkpoint_rows_and_visible_rows_share_a_lossless_dtype() {
+        let inexact = (1_i64 << 53) + 1;
+        let df = continued();
+        let bind = |_: &str| Ok((directive(), reach(2)));
+        for (raw, visible, accepted) in [
+            (Column::i64(vec![inexact; 2]), Column::f64(vec![1.; 4]), false),
+            (Column::f64(vec![1.; 2]), Column::i64(vec![inexact; 4]), false),
+            (Column::i64(vec![inexact; 2]), Column::i64(vec![inexact; 4]), true),
+        ] {
+            let mut frame = rebuilt(&df);
+            frame.set_column("x", visible).unwrap();
+            let mut carried = with_checkpoint(3, vec![("x".into(), raw)]);
+            carried.lead.clear();
+            let result = frame.with_continuation(carried, bind, admit);
+            if accepted {
+                assert!(result.is_ok(), "{result:?}");
+            } else {
+                assert!(matches!(result, Err(VolasError::Value(why)) if why.contains("checkpoint.raw")));
+            }
         }
     }
 

@@ -318,6 +318,10 @@ impl PeriodRuns {
 /// fixed grid origin and a bar's label is origin + n·delta, e.g. a 15-minute bar labels :00/:15/:30/:45 — never the first
 /// raw timestamp, which can sit anywhere inside the period), in `tz`.
 pub fn aggregate_period(period: &DataFrame, spec: &AggSpec, tf: TimeFrame, tz: &Tz) -> Result<DataFrame> {
+    aggregate_period_named(period, spec, tf, tz, period.index().name())
+}
+
+pub(crate) fn aggregate_period_named(period: &DataFrame, spec: &AggSpec, tf: TimeFrame, tz: &Tz, name: Option<&str>) -> Result<DataFrame> {
     let ts: &[i64] = match period.index().kind() {
         IndexKind::Datetime(v, _) if !v.is_empty() => v,
         IndexKind::Datetime(..) => {
@@ -343,8 +347,7 @@ pub fn aggregate_period(period: &DataFrame, spec: &AggSpec, tf: TimeFrame, tz: &
     for (name, col) in names.iter().zip(period.columns()) {
         columns.push(spec.agg_for(name).reduce(col, &kept)?);
     }
-    // The aggregated index keeps the source index's name (pandas resample parity).
-    let index = Index::new(None, IndexKind::Datetime(vec![start_ns].into(), tz.clone()))?.with_name(period.index().name().map(String::from));
+    let index = Index::new(name.map(str::to_owned), IndexKind::Datetime(vec![start_ns].into(), tz.clone()))?;
     DataFrame::new(names, columns, Some(index))
 }
 

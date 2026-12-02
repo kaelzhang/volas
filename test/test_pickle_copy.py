@@ -496,3 +496,14 @@ def test_python_values_inside_a_frame_state_stay_plain():
     assert state_of(Timestamp('2024-01-01', tz=zoneinfo.ZoneInfo('Asia/Tokyo'))) == {
         'format': 1, 'type': 'Timestamp', 'ns': 1704034800000000000, 'tz': 'Asia/Tokyo'}
     assert state_of(Timestamp(datetime.datetime(2024, 1, 1)))['tz'] is None
+
+
+def test_fulfill_after_rewriting_the_first_row_of_a_slice_roundtrips():
+    source = DataFrame({'close': [10., 20., 30., 40.]})
+    source['1+1']
+    sliced = pickle.loads(pickle.dumps(source.iloc[2:].drop(['close'], axis=1)))
+    sliced['x'] = [1., 2.]
+    sliced['x'] = [3., 4.]
+    sliced.fulfill()
+    restored = pickle.loads(pickle.dumps(sliced))
+    assert restored['1+1'].to_list() == [2, 2]

@@ -129,3 +129,20 @@ fn every_spelling_of_a_bound_command_has_one_name() {
         }
     }
 }
+
+#[test]
+fn command_and_subcommand_aliases_share_ascii_case_folding() {
+    for (mixed, canonical) in [
+        ("MACD.SIGNAL", "macd.signal"),
+        ("MaCd.DeA", "macd.signal"),
+        ("BOLL.UPPER", "boll.upper"),
+        ("KDJ.J", "kdj.j"),
+        ("MACD.DIF", "macd:"),
+    ] {
+        assert_eq!(volas_directive::parse(mixed).unwrap(), volas_directive::parse(canonical).unwrap());
+    }
+    assert_eq!(
+        volas_directive::bind_command("MaCd", Some("DeA"), &[], &[]).unwrap(),
+        *volas_directive::parse("macd.signal").unwrap(),
+    );
+}

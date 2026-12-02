@@ -134,6 +134,9 @@ pub(crate) use overlap::percent_oscillator;
 /// recursive line runs on the complete rows of its inputs (see `crate::complete`).
 fn dispatch(df: &DataFrame, cmd: &Command<Bound>) -> Result<Column> {
     let (name, sub, args) = (cmd.name.as_str(), cmd.sub.as_deref(), &cmd.args.values[..]);
+    if cmd.args.spec.emits_position() {
+        df.check_computed_positions()?;
+    }
     if cmd.args.spec.history(args) == History::Recursive {
         return crate::complete::compute(df, &cmd.series, |ops| overlap::dispatch(ops, name, sub, args));
     }

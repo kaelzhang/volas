@@ -238,3 +238,15 @@ def test_a_bare_command_collision_uses_its_canonical_identity(spelling, template
     dropped = df.drop([directive], axis=1)
     dropped['accbands'] = np.zeros(N)
     assert np.array_equal(dropped['accbands'].to_numpy(), np.zeros(N))
+
+
+def test_subcommands_use_the_same_ascii_case_folding_as_commands():
+    assert volas.directive_stringify('MaCd.DeA') == 'macd.signal'
+    assert volas.directive_stringify('BOLL.UPPER') == 'boll.upper'
+    assert volas.directive_stringify('KDJ.J') == 'kdj.j'
+    assert volas.directive_lookback('MACD.SIGNAL') == volas.directive_lookback('macd.signal')
+    with pytest.raises(ValueError, match='macd.signal'):
+        volas.DataFrame({'macd.signal': [1.], 'MACD.SIGNAL': [2.]})
+    df = volas.DataFrame({'Close': [1.], 'close': [2.]})
+    assert df['Close'].to_list() == [1.]
+    assert df['close'].to_list() == [2.]

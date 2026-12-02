@@ -77,6 +77,9 @@ Use `Column::validity_mask(false)` to mark missing rows.
 `DataFrame::with_origin(origin)` returns a `Result`. The exclusive end
 `origin + height` must fit in a `usize`. Appending rows rejects a result
 past that limit with `VolasError::Overflow` before publishing any row changes.
+For cached directives the exclusive end must also be at most `2^53`.
+`DataFrame::set_computed` and `DataFrame::set_computed_column` return
+`VolasError::Overflow` if the cache would exceed that limit.
 
 `DataFrame::series(name)` and `series_at(position)` carry the frame's checked
 shape into a Series. `series_rows(name, start, end)` extracts only the final,

@@ -574,6 +574,7 @@ class DataFrame:
         ignore_na: bool = ...,
     ) -> EwmFrame: ...
     def drop(self, labels: list[Any], axis: int = ..., errors: str = ...) -> DataFrame: ...
+    # A frame with cached directives raises OverflowError if its new absolute end exceeds 2**53.
     def append(self, other: DataFrame | Row | dict[str, Any]) -> DataFrame: ...
     def to_numpy(self, dtype: str | None = ..., na_value: Any = ...) -> npt.NDArray[Any]: ...
     def __array__(self, dtype: Any = ..., copy: bool | None = ...) -> npt.NDArray[Any]: ...
@@ -700,15 +701,11 @@ def to_datetime(
     unit: str = ...,
     format: str | None = ...,
 ) -> Series: ...
-
-# Leading-dot zeros canonicalize as .0 -> 0 and -.0 -> -0.0.
+# Commands and sub-commands use ASCII case folding. Leading-dot zeros canonicalize as .0 -> 0 and -.0 -> -0.0.
 def directive_stringify(directive: str) -> str: ...
 def directive_lookback(directive: str) -> int: ...
-
-# The format 1 pickle reader checks the restored frame's absolute row end.
-# Frames with cached directives must also fit the exact float64 state positions.
+# Restored frames with cached directives must fit the exact float64 state positions.
 def _unpickle(state: dict[str, Any]) -> DataFrame | Series | Row | Timestamp: ...
-
 
 # Machine-readable vocabularies the test suite generates its matrices from: the dtype
 # names generated from the Rust DType enum, the directive command registry, the
@@ -716,7 +713,6 @@ def _unpickle(state: dict[str, Any]) -> DataFrame | Series | Row | Timestamp: ..
 _dtypes: list[str]
 _directive_commands: list[str]
 _directive_bare_commands: list[str]
-
 @type_check_only
 class _CommandFacts(TypedDict):
     history: Literal["window", "accumulating", "recursive"]

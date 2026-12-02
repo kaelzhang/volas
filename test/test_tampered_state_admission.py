@@ -144,3 +144,16 @@ def test_a_state_reading_fewer_slots_than_its_line_is_refused():
     for bad in [none, two]:
         with pytest.raises(ValueError, match=f'{NOT_OWN}: "state" of the cached column'):
             volas_rs._unpickle(tampered(df, bad))
+
+
+def test_an_early_chain_cursor_remains_valid_at_its_own_boundary():
+    import pickle
+
+    directive = 'llv:20@(ema:3)'
+    closes = np.arange(1., 32.)
+    df = DataFrame({'close': closes[:5]})
+    df[directive]
+    df = pickle.loads(pickle.dumps(df))
+    for value in closes[5:]:
+        df.append({'close': value})
+    np.testing.assert_array_equal(df[directive].to_numpy(), DataFrame({'close': closes})[directive].to_numpy())

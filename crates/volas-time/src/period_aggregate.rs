@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use volas_core::{AdmittedBar, FoldLayout,CombineOp, DataFrame, IndexKind, Result, Tz, VolasError};
 
 use crate::{aggregate_period, AggSpec, OpenPeriod, TimeFrame};
+use crate::cumulate::aggregate_period_named;
 
 /// The aggregate of an open period, plus the aggregate excluding its latest bar.
 /// Kept separately from the raw [`OpenPeriod`] value: writes or schema changes
@@ -97,7 +98,7 @@ impl PeriodAggregate {
             return Err(VolasError::Value("period aggregate restart must keep its aggregation spec".into()));
         }
         let (_, tz) = self.grid();
-        let current = aggregate_period(&bars, spec, self.tf, tz)?;
+        let current = aggregate_period_named(&bars, spec, self.tf, tz, self.current.index().name())?;
         if timestamp_at(&current) <= timestamp_at(&self.current) {
             return Err(VolasError::Value("period aggregate restart requires a later period".into()));
         }
@@ -122,7 +123,7 @@ impl PeriodAggregate {
             }
             Self::check_operations(&self.ops, bar)?;
         }
-        let current = timed.start(target)?;
+        let current = timed.start_named(target, self.current.index().name().map(str::to_owned))?;
         self.restart(current, timed.bar().rows());
         Ok(())
     }

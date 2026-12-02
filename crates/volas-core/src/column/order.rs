@@ -297,6 +297,46 @@ impl Column {
         )
     }
 
+    /// Join historical rows with their continuation in a lossless common dtype.
+    pub fn join_lossless(self, tail: &Column) -> Result<Column> {
+        let dtype = self.join_dtype(tail)?;
+        let mut head = if self.dtype() == dtype { self } else { self.convert_lossless(dtype)? };
+        head.append(tail)?;
+        Ok(head)
+    }
+
+    /// Validate a history join without copying or converting either side.
+    pub(crate) fn check_join_lossless(&self, tail: &Column) -> Result<()> {
+        if self.join_dtype(tail)? == DType::F64 {
+            if let Some(value) = self.inexact_i64_for_float(0, self.len())
+                .or_else(|| tail.inexact_i64_for_float(0, tail.len()))
+            {
+                return Err(VolasError::DType(format!("{value} is not exactly representable as F64")));
+            }
+        }
+        Ok(())
+    }
+
+    fn join_dtype(&self, tail: &Column) -> Result<DType> {
+        let (a, b) = (self.dtype(), tail.dtype());
+        if a == b {
+            return Ok(a);
+        }
+        let numeric = |dtype: DType| dtype.is_numeric() || dtype == DType::Bool;
+        if !numeric(a) || !numeric(b) {
+            return Err(VolasError::DType(format!("{a} and {b} values have no common dtype")));
+        }
+        Ok(binary_supertype(a, b))
+    }
+
+    pub(crate) fn inexact_i64_for_float(&self, from: usize, end: usize) -> Option<i64> {
+        let ColumnData::I64(values, valid) = &self.data else { return None; };
+        (from..end).find_map(|row| {
+            let value = values[row];
+            (valid.is_valid(row) && i64_to_f64_exact(value).is_none()).then_some(value)
+        })
+    }
+
     /// Append another column (grows in place past every other view of the buffer
     /// while it has room). A column of the same dtype appends as-is (the live fast
     /// path); another dtype converts to this one through the lossless owner

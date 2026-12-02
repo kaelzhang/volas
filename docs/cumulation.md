@@ -38,6 +38,8 @@ checks non-decreasing, NaT-free input and keeps the last consecutive equal-times
 row. Ingest it with `Cumulator::from_raw` / `append_raw`; the ordinary frame entry
 uses the validated index's stored order fact. In Python, send updates through
 `append`, whose existing replacement / fold rules preserve a legal frame.
+The first aggregate row uses the destination index name. An open aggregate keeps
+its index name when it starts a later period.
 
 After normalizing the raw records to their final row per timestamp, read that csv
 and parse `date` into a `DatetimeIndex`:
