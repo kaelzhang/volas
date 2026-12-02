@@ -91,8 +91,10 @@ NumPy's reduction functions take a frame: `np.sum(df)` is the sum of every cell 
 `np.std(df)` the population standard deviation of every cell
 (`df.std(axis=None, ddof=0)`). Both forms read the same columns — numeric and bool;
 text and datetime columns are skipped — and `axis=None` reduces their cells in their
-common dtype, exactly: an integer sum stays `int64` (an overflow raises) and an
-integer a float64 cannot hold exactly raises. `count`, `nunique`, `idxmax`, `idxmin`
+common dtype. On a float32 frame the numeric reductions return `np.float32`.
+Integer sums return `np.int64` and raise on overflow. Min and max preserve
+`np.int32` for present int32 extrema. An integer a float64 cannot hold exactly
+raises when converted for a reduction. `count`, `nunique`, `idxmax`, `idxmin`
 and `quantile` take `axis=0` only, as in pandas; a row-wise reduction (`axis=1`) is
 not supported. Like the Series reductions, they accept the arguments NumPy passes at
 their defaults (`dtype=None`, `out=None`, `keepdims=False`) and raise for anything
@@ -141,6 +143,10 @@ silent float upcast):
 
 - **`shift` / `diff` / `fillna` and friends** keep the column's dtype — a missing
   value is `volas.NA`, not an int/bool/str column upcast to float/object.
+- **Typed fills** leave missing values in place with `fillna(None)`. Datetime
+  columns accept `Timestamp`, Python `datetime` or `date`, NumPy `datetime64`, or a
+  datetime string in `fillna`, `where` and `mask`. A Series also accepts an
+  index-aligned Series as the fill.
 - **Comparisons** (`==` `!=` `<` `<=` `>` `>=`) return a *non-nullable* bool mask:
   a missing value compares `False` (and `!=` compares `True`), following IEEE /
   NumPy — not pandas-nullable's three-valued `NA`. This keeps masks free of `NA`

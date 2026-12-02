@@ -11,6 +11,7 @@ on every page and in both languages.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -36,6 +37,14 @@ def test_key_methods_documented():
     text = _doc_text()
     for m in ("fillna", "astype", "to_numpy", "to_pandas", "cumulate", "isna", "exec"):
         assert m in text, f"method {m} is undocumented"
+
+
+def test_top_level_functions_have_reference_entries():
+    page = (_REPO / "docs/functions.md").read_text(encoding="utf-8")
+    headings = set(re.findall(r"^## (\w+)\(", page, re.MULTILINE))
+    exported_functions = {name for name in volas.__all__ if callable(getattr(volas, name))
+                          and not isinstance(getattr(volas, name), type)}
+    assert headings >= exported_functions
 
 
 # --- 2. description-O consistency: the docs' headline behavioural promises ---

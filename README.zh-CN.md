@@ -295,7 +295,7 @@ ValueError: cannot compute 'ema:10' on this windowed frame: each of its values d
 
 #### `fill_into(out, columns=None)`——写入预分配数组
 
-`fill_into` 把可见行的值直接写进你预先分配的 NumPy 数组，导出无需随行数或列数增长的临时存储。每次成功调用都登记 NumPy 数组的可写借用。解析等价的 directive 拼写时可能分配内存，通过内建列表和元组之外的受支持可迭代对象传入 `columns` 时，会对提供的列名取一次快照。
+`fill_into` 把可见行的值直接写进你预先分配的 NumPy 数组，导出无需随行数或列数增长的临时存储。每次成功调用都登记 NumPy 数组的可写借用。解析等价的 directive 拼写时可能分配内存，通过内建列表和元组之外的序列传入 `columns` 时，会对提供的列名取一次快照。
 
 契约：
 
@@ -378,7 +378,7 @@ df.append({'time_key': ts, 'open': o, 'high': h, 'low': l, 'close': c, 'volume':
 
 dict 中没有给出的数据列，就是这根 bar 在该列上的缺失值，与 `DataFrame` / `Row` 形态的 bar 完全一致；出现未知 key 则报错。缓存的指标列无需提供——它们会自动补齐并刷新。
 
-如果调用者是一个**带 tf**的 DataFrame（用 `time_frame` 构建的，或者 `cumulate` 的结果），`append` 会把每一根 bar **折叠**进当前未收口的周期：该周期的 bar 保存在一个小 DataFrame 中，与其中某根 bar 时间戳相同的 bar 会替换它，周期的累积结果会**替换最后一行**；落在之后周期的 bar 则开启新的一行。参见[实时累积](#实时累积一个-tf-aware-dataframe)。
+如果调用者是一个**带 tf**的 DataFrame（用 `time_frame` 构建的，或者 `cumulate` 的结果），`append` 会把细 bar **折叠**进当前未收口的周期，用累积结果**替换最后一行**。重发最新一根细 bar 会替换该 bar，较早的时间戳会抛出 `ValueError`。落在之后周期的 bar 会开启新的一行。参见[实时累积](#实时累积一个-tf-aware-dataframe)。
 
 `append` 是惰性的：它不会重算新行上的指标列。这些列会保持过期（stale），直到对指标**列**的读取刷新它们，或调用 `df.fulfill()`（见下文）。
 
@@ -471,8 +471,8 @@ assert pickle.loads(pickle.dumps(volas.NA)) is volas.NA
 
 frame 会把**未收口周期**的各根 bar 单独保存在一个小 DataFrame 中，它的最后一行就是这些 bar 的累积结果。在一个带 tf 的 frame 上：
 
-- **df.append(bar)** 把 bar 加入未收口周期，并用该周期的累积结果**替换正在形成的最后一行**（`df.iloc[-1]`）。与周期内已有 bar **时间戳相同**的 bar 会替换它，因此重发的 bar 绝不会重复计入。落在之后周期的 bar 会开启新的一行。
-- 因此，一根与 frame **自身**时间框相同、以周期起点为时间戳的 bar（例如交易所在 `15m` K 线形成期间反复推送的快照）会**整行替换最后一行**。
+- **df.append(bar)** 把 bar 加入未收口周期，并用该周期的累积结果**替换正在形成的最后一行**（`df.iloc[-1]`）。与最新一根细 bar 时间戳相同的 bar 会替换该 bar，较早的时间戳会抛出 `ValueError`，frame 保持原状。落在之后周期的 bar 会开启新的一行。
+- 因此，一根与 frame **自身**时间框相同、以周期起点为时间戳的 bar（例如交易所在 `15m` K 线形成期间反复推送的快照），在未收口周期仅保留这一根 bar 时会**整行替换最后一行**。
 - **构造时的最后一行就是正在形成的 bar。** `DataFrame(data, time_frame=...)` 把它作为未收口周期的第一根 bar，所以落在它所在周期内的更细 bar 会折叠进这一行，而不会再开一行同标签的新行。
 - **df.iloc[-1]** 是当前（仍未收口的）周期——live bar。
 - **df[directive]** / **df.exec(directive)** 在包含形成中那一行的累积 frame 上计算指标——惰性、读时计算：一次 `append` 只把它们标记为过期，下一次读取只重算尾部。
@@ -499,8 +499,7 @@ volas 无法得知你的各行数据是怎样产生的，因此依赖下面两�
 
 - **path** `str | os.PathLike` CSV 文件路径——字符串或任意 `os.PathLike`（例如 `pathlib.Path`）。
 - **sep?** `str = ','` 字段分隔符（单个字符）；`delimiter` 是一个被接受的别名。
-- **header?** `bool = True` `True`（或省略）把第一行当作表头；`False` / `None` 表示无表头（列被命名为 `'0'`…`'n-1'`）。
-  每个显式列名首次出现时保留原名，后续重复列依次使用可用的数字后缀，避开所有显式列名。例如，`a,a,a.1` 读作 `a,a.2,a.1`，`index_col='a.1'` 选中第三列。空表头在显式列名确定后使用 `Unnamed: {position}`（从零计数），如有冲突再加后缀。
+- **header?** `bool = True` `True`（或省略）把第一行当作表头；`False` / `None` 表示无表头（列被命名为 `'0'`…`'n-1'`）。每个显式列名首次出现时保留原名，后续重复列依次使用可用的数字后缀，避开所有显式列名。例如，`a,a,a.1` 读作 `a,a.2,a.1`，`index_col='a.1'` 选中第三列。空表头在显式列名确定后使用 `Unnamed: {position}`（从零计数），如有冲突再加后缀。
 - **parse_dates?** `list[str] | None = None` 要解析成 datetime 列的列名，按其文本逐个解析（全部缺失的列就是全 `NaT`）。
 - **index_col?** `str | int | None = None` 要移入行索引的列名或整数位置；在 `parse_dates` *之后*应用，所以指定一个已解析的日期列会产生一个 `DatetimeIndex`。`False` 与 `None` 一样（pandas 的写法），所有列都保留为数据列；`True` 抛出 `ValueError`。
 - **na_values?** `str | list[str] | None = None` 额外的缺失值标记。标记按单元格的原样匹配（与 pandas 一致）：首尾空白属于数据，所以 `" "` 单元格就是字符串 `" "`（并使该列成为文本列），除非把 `' '` 列在这里。数字和 bool 仍然在去掉首尾空白后读取。
@@ -509,12 +508,12 @@ volas 无法得知你的各行数据是怎样产生的，因此依赖下面两�
   - 一个固定 UTC 偏移，例如 `'+08:00'` / `'-05:00'`
   - 一个 IANA 时区名称，例如 `'America/New_York'` / `'Asia/Shanghai'` / `'UTC'`
 - **date_unit?** `str | None = None` 把 `index_col` 当作此单位下的 epoch 数值、按其文本精确读取（绝对 UTC，带小数的 epoch 保留到最近的纳秒；此时 `tz` 只设置显示时区）。为以下之一：
-
-操作系统拒绝访问的文件会抛出对应的 `OSError` 子类（与 `open` 一致）：文件不存在是 `FileNotFoundError`，还有 `PermissionError`、`IsADirectoryError`，并带有 `errno` 和 `filename`（`df.to_csv(path)` 同样如此）；内容格式错误则抛出 `ValueError`。
   - `'s'`——秒
   - `'ms'`——毫秒
   - `'us'`——微秒
   - `'ns'`——纳秒
+
+操作系统拒绝访问的文件会抛出对应的 `OSError` 子类（与 `open` 一致）：文件不存在是 `FileNotFoundError`，还有 `PermissionError`、`IsADirectoryError`，并带有 `errno` 和 `filename`（`df.to_csv(path)` 同样如此）；内容格式错误则抛出 `ValueError`。
 
 <!-- doc-example: illustrative -->
 ```py
@@ -969,6 +968,7 @@ Python 选择会检查布尔 Series 的索引对齐，并读取 NumPy MaskedArra
 蜡烛形态在有限价格造成实体、影线或全幅的中间计算溢出时，仍能给出相应的形态信号。
 
 有限价格之间的差值溢出时，RSI、CMO、Connors RSI、StochRSI、TSI、SMI、Relative Vigor、BRAR 和 beta 仍返回可表示的结果。
+
 完整 directive 参考见 [INDICATORS.md](INDICATORS.md)，其中覆盖 Volas 独有指标、内置统计命令，以及与 TA-Lib 兼容的 directive。
 
 # 参与与反馈

@@ -368,8 +368,8 @@ impl TfState {
                     return Err(PyValueError::new_err(format!(
                         "cannot overwrite column {name:?} of the forming row: it is the cumulation \
                          of the {n} fine bars folded into the open period, so no single value \
-                         replaces it exactly. Write to closed rows only, or append a corrected fine \
-                         bar (a bar with the same timestamp replaces the one it repeats)."
+                         replaces it exactly. Write to closed rows, or re-send the latest fine bar \
+                         with corrected values."
                     )))
                 }
             });
@@ -382,10 +382,10 @@ impl TfState {
 
 impl PyDataFrame {
     /// Fold incoming bars into a tf-aware frame. The open period's bars are kept in a
-    /// small frame (`tfs.open`, one bar per timestamp); a bar of that period joins it —
-    /// REPLACING the bar with the same timestamp, so a re-sent bar is never
-    /// double-counted — and its cumulation replaces `inner`'s last (forming) row,
-    /// marking only that row of each cached column stale. A bar of a later period
+    /// small frame (`tfs.open`, one bar per timestamp). A bar stamped like the latest
+    /// fine bar replaces it, and an earlier timestamp is rejected. The cumulation
+    /// replaces `inner`'s last (forming) row and marks that row stale in cached
+    /// columns. A bar of a later period
     /// starts a new small frame and appends a new forming row. Assumes `self.tf` is
     /// `Some`.
     ///

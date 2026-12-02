@@ -247,7 +247,7 @@ An **unbounded** frame (no `window=`) has no warm-up contract and is **always `T
 `fill_into` writes the visible rows straight into your NumPy array. The export
 needs no temporary storage that grows with the number of rows or columns. Each
 successful call registers a writable NumPy borrow. Parsing an equivalent directive
-spelling can also allocate, and passing a supported iterable other than a built-in
+spelling can also allocate, and passing a sequence other than a built-in
 list or tuple as `columns` takes one snapshot of the supplied names. These costs
 are limited to the writable borrow and the arguments passed to the call.
 
@@ -261,9 +261,10 @@ Contract:
 - **`out`** must be a `float32` **or** `float64` 2-D array whose shape is **exactly**
   `(len(df), k)`, where `k` is the number of exported columns (strides are respected, so a
   non-contiguous, reversed or Fortran-order view works too). A wrong shape or dtype raises; so does (`ValueError`, the array untouched) a read-only array, one whose memory is not whole aligned elements (a packed-record field, a buffer at an odd offset), or one that reaches an element through two indices (a zero or overlapping stride, as `np.lib.stride_tricks.as_strided` can make).
-- **`columns`** selects which columns to export, in order (default: every column). A
-  **string column has no float meaning and is rejected** — list the numeric ones in
-  `columns=` to exclude it.
+- **`columns`** takes a sequence of column names in export order, such as a list,
+  tuple or one-dimensional NumPy array of strings. `None` selects every column.
+  A string column has no float representation. Select the numeric columns to
+  exclude it.
 - A **missing / NA cell becomes `NaN`**. Values are read from native storage
   without a temporary float64 column. Conversion follows the float64 export:
   booleans become 0/1, datetimes become epoch nanoseconds, and a float32 target
@@ -414,10 +415,10 @@ A data column the dict leaves out is a missing value of the bar, exactly as in a
 timestamp is read in its own zone: an aware `Timestamp` / `datetime` / offset string is
 an instant, a naive one a wall clock — judged against the frame's index like any other
 row (a naive bar onto a tz-aware frame raises), a raw epoch-ns count — an integer or a
-NumPy `datetime64`, the form instants are exported in — read in the frame's zone. A label
-read back from the frame (`df.index[-1]` — a UTC `datetime64` on a tz-aware frame — or a
-row's `.name`, an aware `Timestamp`) is
-the same label, so it replaces that row. Each value is one cell: an array (even of one
+NumPy `datetime64`, the form instants are exported in — read in the frame's zone. On a
+plain frame, reusing the last row's label (`df.index[-1]` or the row's `.name`) replaces
+that row. On a tz-aware frame those forms are a UTC `datetime64` and an aware
+`Timestamp`, respectively. Each value is one cell: an array (even of one
 element) raises. A positional (`RangeIndex`) frame continues its labels, a bounded window's too.
 Cached directive columns are not supplied — they are padded and refreshed automatically. Column and validity capacity is admitted before publication; a capacity error leaves the index, values, height and caches unchanged.
 
@@ -477,9 +478,9 @@ finite-window one.
 
 If the caller is a **tf-aware** DataFrame (one built with a `time_frame`, or
 the result of `cumulate`), `append` instead **folds** each bar into the open
-period: the period's bars are kept in a small frame, a bar with the same timestamp
-as one already there replaces it, and the period's cumulation **replaces the last
-row**; a bar of a later period starts a new row — see
+period. A bar stamped like the latest fine bar replaces that bar. A timestamp
+before it raises `ValueError`. The period's cumulation **replaces the last row**,
+and a bar of a later period starts a new row. See
 [Live cumulation](#live-cumulation--a-tf-aware-dataframe).
 
 `append` is lazy: it does not recompute the indicator columns of the new rows.
@@ -597,12 +598,11 @@ A frame derived from another either **continues its series** or **starts a new o
   node output rings. Slices retain their required checkpoint and input tail rather
   than the entire raw prefix.
 
-  A recursion's checkpoints — its **anchors** — are kept every 512 rows of its history,
-  formed by the computation that passes them (caching or recomputing the column over its
-  whole history). A selection keeps the nearest one before its first row together with
-  the rows after it, so taking it replays nothing; the first `append` or `fulfill` of a
-  selection ending before its source's last row replays its last states from the
-  nearest anchor, at most 512 rows per recursive column.
+  Cached recursions generally keep **anchors** every 512 rows. A selection can keep
+  a nearby anchor and the rows after it. When no checkpoint is close enough, the
+  selection computes a checkpoint at its boundary. Cached recursive `mavp` and
+  expressions containing it omit periodic anchors, so replay can cover more than
+  512 rows. See [directive refresh costs](directives.md#refresh-cost).
 - A **column projection** — `df[[...]]`, `DataFrame(df, columns=[...])`, `df.loc[:, [...]]`
   — keeps the rows and only the columns it lists, each a **data column**: a
   listed cached directive column keeps its values exactly as the source shows them (under
@@ -882,16 +882,16 @@ The frame keeps the bars of the **open period** in a small DataFrame of their ow
 its last row is their cumulation. On a tf-aware frame:
 
 - **df.append(bar)** adds the bar to the open period and **replaces the forming
-  last row** (`df.iloc[-1]`) with the period's cumulation. A bar with the **same
-  timestamp** as one already in the period replaces it, so a re-sent bar never
-  double-counts. A bar of a later period starts a new row.
+  last row** (`df.iloc[-1]`) with the period's cumulation. A bar with the same
+  timestamp as the latest fine bar replaces that bar. An earlier timestamp raises
+  `ValueError` and leaves the frame unchanged. A bar of a later period starts a new row.
 - A bar of the frame's **own** time frame stamped at the period start — e.g. an
-  exchange `15m` kline pushed again and again while it forms — therefore
-  **replaces the last row whole**.
+  exchange `15m` kline pushed again and again while it forms — **replaces the
+  last row whole** while it is the only bar held in the open period.
 - **Every bar is a complete bar of the frame's data columns.** A data column a bar
   leaves out — in any append form — is a missing value of that bar, so the period's
   aggregate of that column is missing, exactly as a batch `cumulate` of the same bars
-  gives; a later bar re-sent with the value replaces it.
+  gives. Re-sending the latest fine bar with the value replaces that bar.
 - **A write is taken only where the open period follows it exactly**: a new column
   enters the fine bars as missing (the next fold makes its forming cell missing), and
   a new forming value over several folded fine bars raises `ValueError` — see

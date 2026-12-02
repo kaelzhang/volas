@@ -127,7 +127,7 @@ entry below links into its guide.
 - [Usage](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#usage)
 - [Bounded rolling window](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#bounded-rolling-window)
 - [Copying and pickling](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#copying-and-pickling)
-- [Top-level functions (`read_csv`, `to_datetime`, …)](https://github.com/kaelzhang/volas/blob/main/docs/functions.md)
+- [Top-level functions (`read_csv`, `to_datetime`, `tz_database`, …)](https://github.com/kaelzhang/volas/blob/main/docs/functions.md)
 - [Cumulation and DatetimeIndex](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#cumulation-and-datetimeindex)
 - [TimeFrame](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#timeframe)
 - [Syntax of directive](https://github.com/kaelzhang/volas/blob/main/docs/directives.md#syntax-of-directive)
@@ -225,7 +225,7 @@ Use `df.fill_into(out, columns=names)` to write native column values into a
 preallocated float32 or float64 array, with no temporary storage that grows
 with the frame's rows or columns. With exact labels in a built-in list or tuple,
 the only export allocation registers the writable NumPy borrow. Equivalent
-directive spellings can allocate during parsing, and other supported iterables
+directive spellings can allocate during parsing, and other supported sequences
 are snapshotted once. See the [DataFrame API](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#fill_intoout-columnsnone--write-into-a-preallocated-array).
 
 [Cumulation](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md) accepts empty datetime frames and applies the

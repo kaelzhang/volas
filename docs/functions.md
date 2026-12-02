@@ -1,7 +1,7 @@
 # Top-level functions
 
-The functions `volas` exports beside its classes: the CSV reader, the datetime
-parser and the two directive helpers. The classes are documented in the
+This page covers the CSV reader, datetime parser, directive helpers, and timezone
+database lookup. The classes are documented in the
 [DataFrame API](dataframe-api.md) and the [Series API](series-api.md).
 
 ## read_csv(path, sep=',', header=True, parse_dates=None, index_col=None, na_values=None, keep_default_na=True, tz=None, date_unit=None) -> DataFrame
@@ -149,4 +149,22 @@ directive_lookback('boll')
 # repeat:5 needs 4 extra points, boll.upper (period 20) needs 19 -> 23
 directive_lookback('repeat:5@(close > boll.upper)')
 # 23
+```
+
+## tz_database(key: str = 'UTC') -> dict[str, str | None]
+
+Report the timezone database source and IANA release selected on first use for an
+IANA zone key. The call initializes the key if it has not been used yet.
+
+- **`source`** is the selected `TZPATH` directory or `'tzdata'` for the Python package.
+- **`version`** is the IANA release string when available and `None` otherwise.
+
+See [reproducible timezone deployment](cumulation.md#reproducible-timezone-deployment)
+for source selection and how to pin the database across processes.
+
+```py
+from volas import tz_database
+
+database = tz_database('America/New_York')
+assert isinstance(database['source'], str)
 ```

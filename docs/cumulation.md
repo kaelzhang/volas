@@ -89,8 +89,8 @@ An empty DatetimeIndex input returns an empty time-frame-aware result with the
 same data columns, dtypes, index name and timezone; it can receive finer bars later.
 Cumulating to the source's own time frame compares the effective aggregator for
 each data column. An identical spec returns a copy of those data columns and
-preserves the open period's fine bars, so a later re-send still replaces its fine
-bar exactly. A different spec raises before changing the frame. Omitted overrides
+preserves the open period's fine bars, so re-sending the latest fine bar still
+replaces it. A different spec raises before changing the frame. Omitted overrides
 use the OHLCV defaults, as on any other target. Cached directives are dropped.
 Unknown columns or aggregator names raise on every target.
 
@@ -279,8 +279,8 @@ time-frame frame — `df[col] = values`, a cell write such as `df.iloc[-1, j] = 
 follow it exactly; it never leaves a value that a later bar would count twice or
 silently drop:
 
-- A write that reaches only **closed** rows leaves the open period as it is: a bar
-  re-sent afterwards still replaces its earlier version.
+- A write that reaches only **closed** rows leaves the open period as it is.
+  Re-sending the latest fine bar still replaces it.
 - A column that **becomes data** — a new column (`df['signal'] = values`, say on a
   `cumulate` result), or a cached indicator column overwritten — was never carried by
   the period's fine bars, so they hold it as missing. The forming cell keeps the
@@ -293,8 +293,8 @@ silently drop:
   bar of a new period has arrived: that bar is rewritten, the next bar folds into it,
   and a re-send of it replaces it whole. A forming bar folded from several fine bars
   has no single bar to rewrite, so the write raises `ValueError` and the frame is
-  unchanged — write to closed rows only, or append a corrected fine bar (a bar with
-  the same timestamp replaces the one it repeats). A write is judged by the value it
+  unchanged. You can write to closed rows or append a corrected bar whose timestamp
+  matches the latest fine bar. A write is judged by the value it
   leaves in the forming cell — `df.iloc[[-1, -1], j] = [a, b]` leaves `b` — and writing
   a forming cell its current value is always allowed. A column replaced by the same
   values in another dtype (an integer `volume` by floats) keeps its bars, converted

@@ -2,6 +2,10 @@
 // source. Its `rust` code blocks are compiled + run as doctests by `cargo test`.
 #![doc = include_str!("../README.md")]
 
+#[cfg(doctest)]
+#[doc = include_str!("../README.zh-CN.md")]
+mod chinese_readme {}
+
 pub use volas_core::{
     Column, ColumnView, RowGroups, DType, DataFrame, Index, IndexKind, Label, Result, Scalar, Series, SliceBound, Tz, Validity,
     VolasError,

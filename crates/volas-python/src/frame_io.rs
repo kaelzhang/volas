@@ -529,7 +529,7 @@ impl PyDataFrame {
     /// The export needs no temporary storage that grows with the number of rows
     /// or columns. Each successful call registers a writable NumPy borrow.
     /// Parsing an equivalent directive spelling can also allocate. Passing a
-    /// supported iterable other than a built-in list or tuple as ``columns``
+    /// sequence other than a built-in list or tuple as ``columns``
     /// takes one snapshot of the supplied names.
     ///
     /// ``out`` must be a writeable ``float32`` or ``float64`` array of shape
@@ -544,7 +544,7 @@ impl PyDataFrame {
     ///         array, one whose memory is not whole aligned elements, or one that
     ///         reaches an element through two indices (a zero or overlapping stride)
     ///         raises ``ValueError`` and is left untouched.
-    ///     columns (list[str], optional): the columns to export, in order. Defaults
+    ///     columns (sequence of str, optional): the columns to export, in order. Defaults
     ///         to every column (a string column raises — there is no float meaning).
     #[pyo3(signature = (out, columns = None))]
     pub(crate) fn fill_into(&self, out: &Bound<'_, PyAny>, columns: Option<FillNames<'_>>) -> PyResult<()> {

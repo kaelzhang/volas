@@ -160,7 +160,7 @@ assert_eq!(bullish.len(), 40);
 
 // `@` 后缀指定输入列；规范形式会省略默认输入。
 let ast = parse("ma:20@close").unwrap();
-assert_eq!(stringify(&ast), "ma:20");
+assert_eq!(stringify(&*ast), "ma:20");
 ```
 
 directive 的形态是 `name:arg0,arg1,...@col0,col1,...`——`name` 是指标，`:` 后是它的参数，`@` 后是输入列（各有合理默认，例如 `close`）。多输出指标把每条线暴露为 `name.subcommand`（`macd.signal`、`boll.upper`、`kdj.k`）。所有 directive 的确切参数、默认值与 sub-command 见 [INDICATORS.md](https://github.com/kaelzhang/volas/blob/main/INDICATORS.md)。

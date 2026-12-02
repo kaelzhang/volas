@@ -205,12 +205,11 @@ impl PyDataFrame {
     /// single-bar hot path, no full-column copy).
     ///
     /// On a **time_frame** frame (see the constructor / ``cumulate``) each row is
-    /// a bar folded into the current period, whose bars are kept in a small frame: a
-    /// bar of the open period joins it — replacing a bar with the same timestamp, so a
-    /// re-sent bar never double-counts — and the cumulated period replaces the forming
-    /// last row (``df.iloc[-1]``); a bar of a later period starts a new row. A bar of
-    /// the frame's own time frame stamped at the period start (an exchange kline
-    /// re-sent while it forms) therefore replaces the last row whole. The last
+    /// a bar folded into the current period. A bar stamped like the latest fine bar
+    /// replaces that bar. An earlier timestamp raises ``ValueError``. The cumulated
+    /// period replaces the forming last row (``df.iloc[-1]``). A bar of a later
+    /// period starts a new row. A bar of the frame's own time frame stamped at the
+    /// period start replaces the last row whole while it is the only bar held. The last
     /// constructed row is the open period's first bar, so it must not already hold
     /// the finer bars appended after it. Every bar is first made a complete bar of the
     /// frame's data columns (a column it leaves out is a missing value); a column

@@ -146,9 +146,11 @@ times the size of the declared period range. Large banks advance their independe
 periods in parallel. MAMA shares a single recursion across all periods greater
 than one. See [bounded rolling windows](dataframe-api.md#bounded-rolling-window).
 
-Cached recursions record a checkpoint every 512 rows during computation, including
-the states of finite-window children in a recursive expression. A purely finite-window
-expression keeps its terminal continuation states without these history checkpoints.
+Cached recursions generally record a checkpoint every 512 rows during computation,
+including the states of finite-window children in a recursive expression. Cached
+recursive `mavp` and expressions containing it omit these periodic checkpoints and
+materialize the full period bank when a history boundary needs it. A purely
+finite-window expression keeps only its terminal continuation states.
 Rust callers can use `volas_directive::exec::execute_for_cache` for this cache policy;
 `execute_with_states_and_anchors` explicitly requests checkpoints for either kind of
 expression. Both use the same continuation-state representation.

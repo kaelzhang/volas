@@ -223,11 +223,15 @@ def test_a_value_written_over_several_fine_bars_is_refused_unchanged(via):
         "loc": lambda: df.loc.__setitem__((T0 + 5 * MINUTE, "volume"), 50.0),
         "mask": lambda: df.__setitem__(df["close"] > 0, 7.0),
     }[via]
-    with pytest.raises(ValueError, match="cumulation of the 3 fine bars"):
+    with pytest.raises(ValueError, match="cumulation of the 3 fine bars.*latest fine bar"):
         write()
     assert rows(df) == before
     df.append(frame([7], close=[4.5], volume=[2.5]))  # a re-send still replaces exactly
     assert rows(df) == [[1.0, 10.0], [4.5, 5.5]]
+
+
+def test_append_docstring_names_the_latest_fine_bar():
+    assert "latest fine bar" in DataFrame.append.__doc__
 
 
 def test_writes_that_change_no_forming_value_are_allowed_over_several_bars():
