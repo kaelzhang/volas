@@ -163,6 +163,134 @@ def test_frame_arrow_roundtrip():
     assert df.to_arrow().num_rows == 3
 
 
+# --- requested_schema (Arrow PyCapsule Interface, "Schema Requests") -----------
+# A request the data can be represented in is served best-effort by the native
+# types; one that is incompatible with the data raises.
+
+INCOMPATIBLE = "incompatible Arrow requested_schema"
+
+
+@pytest.mark.parametrize("direct", [False, True], ids=["pyarrow", "capsule"])
+@pytest.mark.parametrize(
+    "values, dtype, reason",
+    [
+        ([1.5, 2.5], pa.binary(8), "float64.*cannot cast to FixedSizeBinary"),
+        ([1.5, 2.5], pa.string(), "float64.*cannot cast to Utf8"),
+        ([1.5, 2.5], pa.decimal32(9, 2), "float64.*cannot cast to the format"),
+        ([1.5, 2.5], pa.struct([("a", pa.float64()), ("b", pa.float64())]), "float64.*cannot cast to the nested format"),
+        ([1.5, 2.5], pa.list_(pa.float64()), "float64.*cannot cast to the nested format"),
+        ([1.5, 2.5], pa.dictionary(pa.int8(), pa.list_(pa.float64())), "float64.*cannot cast to the nested format"),
+        ([True, False], pa.int8(), "bool.*cannot cast to Int8"),
+        (["a", "b"], pa.float64(), "str.*cannot cast to Float64"),
+        ([1, 2], pa.dictionary(pa.int8(), pa.string()), "int64.*cannot cast to Dictionary"),
+    ],
+    ids=["binary", "string", "unreadable", "struct", "list", "dictionary-of-list", "bool-int", "str-float", "int-dict-str"],
+)
+def test_series_arrow_rejects_incompatible_requested_schema(direct, values, dtype, reason):
+    series = s(values)
+    with pytest.raises(ValueError, match=f"{INCOMPATIBLE}: the series \\({reason}"):
+        if direct:
+            series.__arrow_c_array__(dtype.__arrow_c_schema__())
+        else:
+            pa.array(series, type=dtype)
+
+
+def test_datetime_series_arrow_rejects_a_non_timestamp_request():
+    series = volas.DataFrame({"t": pd.to_datetime(["2024-01-01", "2024-01-02"])})["t"]
+    with pytest.raises(ValueError, match=INCOMPATIBLE + r".*datetime64\[ns\].*cannot cast to Int64"):
+        pa.array(series, type=pa.int64())
+    native = pa.Array._import_from_c_capsule(*series.__arrow_c_array__(pa.timestamp("us").__arrow_c_schema__()))
+    assert native.type == pa.timestamp("ns", tz="UTC")
+
+
+@pytest.mark.parametrize("direct", [False, True], ids=["pyarrow", "capsule"])
+@pytest.mark.parametrize(
+    "fields, reason",
+    [
+        ([("a", pa.int64())], "field count 1 differs from the frame's 2 columns"),
+        ([("a", pa.int64()), ("b", pa.float64()), ("c", pa.int64())], "field count 3 differs"),
+        ([("a", pa.int64()), ("c", pa.float64())], "field name \"c\" at position 1 differs from the column \"b\""),
+        ([("b", pa.float64()), ("a", pa.int64())], "field name \"b\" at position 0"),
+        ([("a", pa.int64()), ("b", pa.binary(8))], "column \"b\" \\(float64\\) cannot cast to FixedSizeBinary"),
+        ([("a", pa.int64()), ("b", pa.list_(pa.float64()))], "column \"b\" \\(float64\\) cannot cast to the nested"),
+    ],
+    ids=["missing", "extra", "renamed", "reordered", "uncastable-type", "nested-type"],
+)
+def test_frame_arrow_rejects_incompatible_requested_schema(direct, fields, reason):
+    df = volas.DataFrame({"a": [1, 2], "b": [1.5, 2.5]})
+    schema = pa.schema(fields)
+    with pytest.raises(ValueError, match=f"{INCOMPATIBLE}: {reason}"):
+        if direct:
+            df.__arrow_c_stream__(schema.__arrow_c_schema__())
+        else:
+            pa.table(df, schema=schema)
+
+
+def test_frame_arrow_rejects_a_non_struct_requested_schema():
+    df = volas.DataFrame({"a": [1, 2]})
+    with pytest.raises(ValueError, match=INCOMPATIBLE + ': a frame exports a struct of its columns, not the format "l"'):
+        df.__arrow_c_stream__(pa.int64().__arrow_c_schema__())
+
+
+def test_arrow_requested_schema_must_be_a_schema_capsule():
+    series, df = s([1, 2]), volas.DataFrame({"a": [1, 2]})
+    with pytest.raises(TypeError):
+        series.__arrow_c_array__(pa.int64())
+    with pytest.raises(TypeError):
+        df.__arrow_c_stream__(pa.schema([("a", pa.int64())]))
+    array_capsule = pa.array([1, 2]).__arrow_c_array__()[1]
+    with pytest.raises(ValueError, match="expected an Arrow 'arrow_schema' capsule"):
+        series.__arrow_c_array__(array_capsule)
+
+
+@pytest.mark.parametrize(
+    "values, dtype, native",
+    [
+        ([1, 2], pa.int32(), pa.int64()),
+        ([1, 2], pa.float64(), pa.int64()),
+        ([1.5, 2.5], pa.float32(), pa.float64()),
+        ([1.5, 2.5], pa.decimal128(9, 2), pa.float64()),
+        ([True, False], pa.bool_(), pa.bool_()),
+        (["a", None, "b"], pa.string(), pa.large_string()),
+        (["a", None, "b"], pa.string_view(), pa.large_string()),
+        (["a", None, "b"], pa.dictionary(pa.int8(), pa.string()), pa.large_string()),
+    ],
+    ids=["int32", "int-float", "float32", "decimal", "bool", "string", "string-view", "dict-string"],
+)
+def test_compatible_series_arrow_schema_keeps_native_capsule(values, dtype, native):
+    series = s(values)
+    cap = dtype.__arrow_c_schema__()
+    exported = pa.Array._import_from_c_capsule(*series.__arrow_c_array__(cap))
+    assert exported.equals(pa.array(values, type=native))
+    # The consumer casts the native export (pyarrow 24's own `pa.array(obj, type=)`
+    # cast step calls `array.cast`, a function, instead of the imported array's).
+    assert exported.cast(dtype).equals(pa.array(values, type=native).cast(dtype))
+
+
+def test_dictionary_of_numbers_is_a_compatible_series_request():
+    # A representation of the same values (pyarrow itself cannot cast to it).
+    request = pa.dictionary(pa.int16(), pa.float64()).__arrow_c_schema__()
+    exported = pa.Array._import_from_c_capsule(*s([1.5, 2.5]).__arrow_c_array__(request))
+    assert exported.equals(pa.array([1.5, 2.5]))
+
+
+def test_compatible_frame_arrow_schema_keeps_native_capsule():
+    df = volas.DataFrame({"a": [1, 2], "b": [1.5, 2.5]})
+    schema = pa.schema([("a", pa.int32()), ("b", pa.float32())], metadata={"source": "caller"})
+    cap = schema.__arrow_c_schema__()
+    for _ in range(2):  # the producer only borrows the request capsule
+        native = pa.RecordBatchReader._import_from_c_capsule(df.__arrow_c_stream__(cap)).read_all()
+        assert native.equals(pa.table(df), check_metadata=True)
+    converted = pa.table(df, schema=schema)
+    assert converted.schema.equals(schema, check_metadata=True)
+    assert converted.to_pydict() == {"a": [1, 2], "b": [1.5, 2.5]}
+
+
+def test_empty_frame_accepts_empty_arrow_requested_schema():
+    df = volas.DataFrame({}, index=[0, 1])
+    assert pa.table(df, schema=pa.schema([])).num_rows == 2
+
+
 def test_frame_from_multi_chunk_table():
     chunked = pa.table({"v": pa.chunked_array([[1, 2], [3, 4]])})
     assert volas.DataFrame.from_arrow(chunked)["v"].to_list() == [1, 2, 3, 4]

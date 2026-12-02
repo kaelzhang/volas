@@ -49,15 +49,17 @@ impl PySeries {
 
     /// Arrow PyCapsule array protocol — lets pyarrow / polars consume the series
     /// zero-copy (`pa.array(s)`, `pl.Series(s)`). Returns the `(schema, array)` capsule
-    /// pair; `requested_schema` is accepted and ignored (we export the native dtype).
+    /// pair. A `requested_schema` capsule is honoured best-effort: one the values can be
+    /// represented in (any numeric type for a number column, any string encoding for
+    /// `str`, any timestamp for datetime, a dictionary of those) gets the native dtype,
+    /// which the consumer casts; an incompatible one raises `ValueError`.
     #[pyo3(signature = (requested_schema = None))]
     pub(crate) fn __arrow_c_array__<'py>(
         &self,
         py: Python<'py>,
-        requested_schema: Option<Py<PyAny>>,
+        requested_schema: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyTuple>> {
-        let _ = requested_schema;
-        crate::arrow::column_c_array(py, self.inner.data())
+        crate::arrow::column_c_array(py, self.inner.data(), requested_schema.as_ref())
     }
 
     /// Build a Series from any object implementing the Arrow array protocol

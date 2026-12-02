@@ -444,7 +444,7 @@ fn released(what: &str) -> ArrowError {
 /// The head of the C ABI `ArrowSchema` struct (the Arrow C Data Interface spec's
 /// stable layout): what must be checked before arrow-rs reads a foreign schema.
 #[repr(C)]
-struct RawSchema {
+pub(crate) struct RawSchema {
     format: *const c_char,
     name: *const c_char,
     metadata: *const c_char,
@@ -476,25 +476,92 @@ pub(crate) unsafe fn check_schema(
     schema: *const FFI_ArrowSchema,
     kind: SchemaKind,
 ) -> Result<(), ArrowError> {
+    check_schema_fields(live_schema(schema)?, kind)
+}
+
+/// A foreign schema's root: present, aligned and not yet released.
+///
+/// # Safety
+/// `schema` is null or points to an `ArrowSchema` struct that outlives `'a`.
+pub(crate) unsafe fn live_schema<'a>(schema: *const FFI_ArrowSchema) -> Result<&'a RawSchema, ArrowError> {
     let s = schema.cast::<RawSchema>();
     aligned_struct(s, "schema")?;
     if s.is_null() || (*s).release.is_none() {
         return Err(released("schema"));
     }
-    check_schema_fields(s, kind)
+    Ok(&*s)
 }
 
-unsafe fn check_schema_fields(s: *const RawSchema, kind: SchemaKind) -> Result<(), ArrowError> {
-    let malformed = |what: &str| ArrowError::CDataInterface(format!("malformed Arrow schema: {what}"));
-    let s = &*s;
-    let format = (!s.format.is_null())
-        .then(|| CStr::from_ptr(s.format).to_str().ok())
-        .flatten()
-        .ok_or_else(|| malformed("the format is missing or not UTF-8"))?;
-    let dictionary = !s.dictionary.is_null();
+fn malformed_schema(what: &str) -> ArrowError {
+    ArrowError::CDataInterface(format!("malformed Arrow schema: {what}"))
+}
+
+/// One foreign schema node, read as far as the C Data Interface lets any reader go
+/// before it interprets the format: a present UTF-8 format, a UTF-8 name when there is
+/// one, a child count with its aligned slot list, and an aligned dictionary. The child
+/// slots themselves are read one at a time by [`SchemaNode::child`].
+pub(crate) struct SchemaNode<'a> {
+    pub(crate) format: &'a str,
+    pub(crate) name: Option<&'a str>,
+    pub(crate) dictionary: Option<&'a RawSchema>,
+    children: *mut *mut RawSchema,
+    n_children: usize,
+}
+
+impl<'a> SchemaNode<'a> {
+    /// # Safety
+    /// `s` is a live `ArrowSchema` struct; its strings, slot list and dictionary
+    /// outlive `'a`.
+    pub(crate) unsafe fn read(s: &'a RawSchema) -> Result<Self, ArrowError> {
+        let format = (!s.format.is_null())
+            .then(|| CStr::from_ptr(s.format).to_str().ok())
+            .flatten()
+            .ok_or_else(|| malformed_schema("the format is missing or not UTF-8"))?;
+        let name = match s.name.is_null() {
+            true => None,
+            false => Some(CStr::from_ptr(s.name).to_str().map_err(|_| malformed_schema("a field name is not UTF-8"))?),
+        };
+        if s.n_children < 0 || (s.n_children > 0 && s.children.is_null()) {
+            return Err(malformed_schema("the children are inconsistent"));
+        }
+        if s.n_children > 0 {
+            // arrow-rs reads the child slots as aligned pointers.
+            aligned_struct(s.children, "child schema list")?;
+        }
+        let dictionary = match s.dictionary.is_null() {
+            true => None,
+            false => {
+                aligned_struct(s.dictionary, "dictionary schema")?;
+                Some(&*s.dictionary)
+            }
+        };
+        Ok(Self { format, name, dictionary, children: s.children, n_children: s.n_children as usize })
+    }
+
+    pub(crate) fn n_children(&self) -> usize {
+        self.n_children
+    }
+
+    /// Child `i` (below [`Self::n_children`]): present and aligned.
+    ///
+    /// # Safety
+    /// The node's `n_children` slots are live and the child outlives `'a`.
+    pub(crate) unsafe fn child(&self, i: usize) -> Result<&'a RawSchema, ArrowError> {
+        let child = *self.children.add(i);
+        if child.is_null() {
+            return Err(malformed_schema("a child schema is null"));
+        }
+        aligned_struct(child, "child schema")?;
+        Ok(&*child)
+    }
+}
+
+unsafe fn check_schema_fields(s: &RawSchema, kind: SchemaKind) -> Result<(), ArrowError> {
+    let node = SchemaNode::read(s)?;
+    let (format, dictionary) = (node.format, node.dictionary.is_some());
     match kind {
         SchemaKind::Values if dictionary => {
-            return Err(malformed("a dictionary's values are dictionary-encoded"));
+            return Err(malformed_schema("a dictionary's values are dictionary-encoded"));
         }
         SchemaKind::Column | SchemaKind::Values if !is_column_format(format, dictionary) => {
             return Err(ArrowError::NotYetImplemented(format!("unsupported Arrow column format {format:?}")));
@@ -506,30 +573,14 @@ unsafe fn check_schema_fields(s: *const RawSchema, kind: SchemaKind) -> Result<(
         }
         _ => {}
     }
-    if !s.name.is_null() && CStr::from_ptr(s.name).to_str().is_err() {
-        return Err(malformed("a field name is not UTF-8"));
+    if !matches!(kind, SchemaKind::Stream) && node.n_children() != 0 {
+        return Err(malformed_schema(&format!("a column schema has no children, got {}", node.n_children())));
     }
-    if s.n_children < 0 || (s.n_children > 0 && s.children.is_null()) {
-        return Err(malformed("the children are inconsistent"));
+    for i in 0..node.n_children() {
+        check_schema_fields(node.child(i)?, SchemaKind::Column)?;
     }
-    if !matches!(kind, SchemaKind::Stream) && s.n_children != 0 {
-        return Err(malformed(&format!("a column schema has no children, got {}", s.n_children)));
-    }
-    if s.n_children > 0 {
-        // arrow-rs reads the child slots as aligned pointers.
-        aligned_struct(s.children, "child schema list")?;
-    }
-    for i in 0..s.n_children as usize {
-        let child = *s.children.add(i);
-        if child.is_null() {
-            return Err(malformed("a child schema is null"));
-        }
-        aligned_struct(child, "child schema")?;
-        check_schema_fields(child, SchemaKind::Column)?;
-    }
-    if dictionary {
-        aligned_struct(s.dictionary, "dictionary schema")?;
-        check_schema_fields(s.dictionary, SchemaKind::Values)?;
+    if let Some(values) = node.dictionary {
+        check_schema_fields(values, SchemaKind::Values)?;
     }
     Ok(())
 }
