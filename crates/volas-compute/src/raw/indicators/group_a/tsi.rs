@@ -107,23 +107,87 @@ fn advance(averages: &mut Averages, [kl, ks]: [f64; 2], current: f64, prior: f64
     if kl == 1.0 && ks == 1.0 {
         *averages = Averages::plain([0.0; 4]);
     }
-    averages.advance(|[inner, outer, abs_inner, abs_outer], scale| {
-        let change = current * scale - prior * scale;
-        let inner = smoothing::ema(inner, change, kl);
-        let abs_inner = smoothing::ema(abs_inner, change.abs(), kl);
-        [inner, smoothing::ema(outer, inner, ks),
-         abs_inner, smoothing::ema(abs_outer, abs_inner, ks)]
+    averages.advance(|words, scale| {
+        cascade_step(words, [kl, ks], current * scale - prior * scale, smoothing::ema)
     });
     averages.read_unitless(|[_, n, _, d]| percent(n, d))
 }
 
+#[inline(always)]
+fn cascade_step(
+    [inner, outer, abs_inner, abs_outer]: [f64; 4],
+    [kl, ks]: [f64; 2],
+    change: f64,
+    ema: impl Fn(f64, f64, f64) -> f64,
+) -> [f64; 4] {
+    let inner = ema(inner, change, kl);
+    let abs_inner = ema(abs_inner, change.abs(), kl);
+    [inner, ema(outer, inner, ks), abs_inner, ema(abs_outer, abs_inner, ks)]
+}
+
 /// Append TSI over the new closes and return the continued state.
 pub fn tsi_resume(close: &[f64], long: usize, short: usize, from: usize, state: &[f64; STATE], out: &mut Vec<f64>) -> Vec<f64> {
+    let tail = &close[from.min(close.len())..];
+    let [inner, outer, abs_inner, abs_outer, scale, prior] = *state;
     let factors = [smoothing::ema_k(long), smoothing::ema_k(short)];
+    if tail.len() > 1 {
+        if long == 1 && short == 1 {
+            // Identities can recover after a single overflowing change: the last
+            // row cannot witness it. Prove the differences and percent products
+            // in range before using the independent-row loop.
+            if prior.abs() <= volas_core::missing::INPUT_MAGNITUDE_LIMIT
+                && volas_core::missing::input_fact(tail).is_bounded()
+            {
+                return resume_identity(tail, prior, out);
+            }
+        } else if scale == 0.0 {
+            let words = [inner, outer, abs_inner, abs_outer];
+            if let Some(state) = resume_plain(tail, factors, words, prior, out) {
+                return state;
+            }
+        }
+    }
+    resume_scaled(tail, factors, state, out)
+}
+
+fn resume_identity(tail: &[f64], mut prior: f64, out: &mut Vec<f64>) -> Vec<f64> {
+    let mut change = 0.0;
+    out.extend(tail.iter().map(|&current| {
+        // Match the canonical zero from advancing the reset state.
+        change = (current - prior) + 0.0;
+        prior = current;
+        100.0 * change / change.abs()
+    }));
+    Averages::plain([change, change, change.abs(), change.abs()]).state_with(&[prior])
+}
+
+fn resume_plain(tail: &[f64], factors: [f64; 2], mut words: [f64; 4], mut prior: f64, out: &mut Vec<f64>) -> Option<Vec<f64>> {
+    let start = out.len();
+    let mut peak = 0.0_f64;
+    out.extend(tail.iter().map(|&current| {
+        words = cascade_step(words, factors, current - prior, smoothing::ema_plain);
+        prior = current;
+        let product = 100.0 * words[1];
+        peak = peak.max(product.abs());
+        product / words[3]
+    }));
+    // A non-finite value in a plain EMA cannot disappear. A percent product
+    // can overflow and recover independently, so witness its peak separately.
+    if peak.is_finite() && words.into_iter().all(f64::is_finite) {
+        Some(Averages::plain(words).state_with(&[prior]))
+    } else {
+        out.truncate(start);
+        None
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn resume_scaled(tail: &[f64], factors: [f64; 2], state: &[f64; STATE], out: &mut Vec<f64>) -> Vec<f64> {
     let mut averages = Averages::from_state(state);
     let mut prior = state[Averages::WORDS];
-    out.reserve(close.len().saturating_sub(from));
-    for &current in &close[from.min(close.len())..] {
+    out.reserve(tail.len());
+    for &current in tail {
         out.push(advance(&mut averages, factors, current, prior));
         prior = current;
     }
