@@ -287,7 +287,7 @@ covers Volas-exclusive indicators, built-in statistical commands, and
 TA-Lib-compatible directives.
 
 `relative_vigor` recovers ratios lost to cancellation in both weighted means during batch
-calculation and append. [Relative Vigor Index](docs/indicators-volas.md#user-content-indicator-relative_vigor)
+calculation and append. [Relative Vigor Index](https://github.com/kaelzhang/volas/blob/main/docs/indicators-volas.md#user-content-indicator-relative_vigor)
 
 # Contributing & feedback
 
