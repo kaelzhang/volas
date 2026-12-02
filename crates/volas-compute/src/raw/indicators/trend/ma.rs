@@ -226,7 +226,7 @@ volas_core::fma_dispatch! {
 /// directly on its own rows.
 fn wma_with[G: RowGuard]::[G](data: &[f64], period: usize, states: &mut impl crate::pass::StateSink, start: usize, len: usize) -> (Vec<f64>, bool) {
     let n = data.len();
-    let mut out = vec![f64::NAN; n];
+    let mut out = crate::buf::OutBuf::warmup(n, period - 1);
     let denom = wma_weight_sum(period);
     let pf = period as f64;
     let mut guard = G::default();
@@ -254,7 +254,7 @@ fn wma_with[G: RowGuard]::[G](data: &[f64], period: usize, states: &mut impl cra
         }
     }
     states.record(start + period - 1, len, |out| Slide::append_components(out, [sum, wsum], guard.bad(), period));
-    out[period - 1] = if guard.clean() { wma_mean(&wsum, denom, guard.counts(false), data[..period].iter().copied()) } else { f64::NAN };
+    out.set(period - 1, if guard.clean() { wma_mean(&wsum, denom, guard.counts(false), data[..period].iter().copied()) } else { f64::NAN });
     // Slide: dropping the oldest (weight 1) raises every retained weight by one.
     for i in period..n {
         let entering = data[i];
@@ -265,10 +265,17 @@ fn wma_with[G: RowGuard]::[G](data: &[f64], period: usize, states: &mut impl cra
         if !exact(&sum, &wsum) {
             reanchor(&guard, &mut sum, &mut wsum, i);
         }
-        out[i] = if guard.clean() { wma_mean(&wsum, denom, guard.counts(false), data[i + 1 - period..=i].iter().copied()) } else { f64::NAN };
+        out.set(i, if guard.clean() { wma_mean(&wsum, denom, guard.counts(false), data[i + 1 - period..=i].iter().copied()) } else { f64::NAN });
         states.record(start + i, len, |out| Slide::append_components(out, [sum, wsum], guard.bad(), period));
     }
-    (out, finite && sum.value().is_finite() && wsum.value().is_finite())
+    let unguarded = guard.counts(false);
+    if unguarded && !(finite && sum.value().is_finite()) {
+        // An input NaN may carry the debug buffer's unwritten-slot marker.
+        return (Vec::new(), false);
+    }
+    let out = out.finish();
+    let finite = !unguarded || crate::range::finite_means(&out, period - 1);
+    (out, finite)
 }
 }
 

@@ -462,9 +462,11 @@ fn cci_slide<const CHECKED: bool>(tp: &[f64], period: usize, origin: usize, stat
     // sliding sum is exact ([`Csum`], re-summed where it could not hold its sum), so a window's
     // mean is its own however long the slide. The value at row `i` from its window mean.
     let p = period as f64;
-    let value = |i: usize, avg: f64| if CHECKED {
+    let value = |i: usize, sum: &Csum| if CHECKED {
+        let avg = crate::range::mean(sum, p, || tp[i + 1 - period..=i].iter().map(|&x| (1.0, x)));
         cci_value(|j| tp[j], period, i, avg)
     } else {
+        let avg = sum.mean(p);
         let (num, sum_dev) = cci_parts(|j| tp[j], period, i, avg);
         cci_with_small_deviations(|j| tp[j], period, i, num, sum_dev)
     };
@@ -482,7 +484,7 @@ fn cci_slide<const CHECKED: bool>(tp: &[f64], period: usize, origin: usize, stat
                 sum = Csum::of(tp[i + 1 - period..=i].iter().copied());
             }
         }
-        out.set(i, value(i, sum.mean(p)));
+        out.set(i, value(i, &sum));
         sum.sub(tp[i + 1 - period]);
         states.record(i, n, |out| Slide::append_components(out, [sum], 0, origin + i + 1));
     }

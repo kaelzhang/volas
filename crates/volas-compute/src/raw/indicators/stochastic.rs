@@ -287,8 +287,8 @@ fn stoch_d_sma_fused[const STAGES: usize, const BOUNDED: bool]::[STAGES, BOUNDED
         trailing += 1;
         today += 1;
     }
-    // An infinity poisons the running sums; the generic path is window-local.
-    if !(k_mean.finite() && d_mean.finite()) {
+    // The generic path also recovers a subtotal that overflows only on read.
+    if !(k_mean.finite() && d_mean.finite() && crate::range::finite_means(&out, 4 + 2 * STAGES)) {
         return None;
     }
     Some(out)

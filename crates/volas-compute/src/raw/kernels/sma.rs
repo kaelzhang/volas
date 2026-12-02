@@ -38,22 +38,15 @@ fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S]
     if period == 0 || period > n {
         return vec![f64::NAN; n];
     }
-    // Fast path — a clean sliding sum with no per-element NaN bookkeeping, the common
-    // OHLCV case. A **leading** NaN prefix is skipped (cascaded indicators — trima,
-    // stochastic smoothing — feed an SMA over a series that warms up with NaN),
-    // sliding from the first finite value. A later non-finite value poisons the sum
-    // (and marks it inexact); that is checked at every re-anchoring and at the end, and
-    // then the careful path takes over. A sum that went inexact on finite values is
-    // re-summed at that row (see [`crate::accum`]). On the rows it keeps, the fast path does exactly the
-    // careful slide's arithmetic ([`sma_row`]), so the two agree bit for bit.
-    //
-    // Fill the warm-up with NaN, then append each computed mean exactly once.
+    // Skip leading NaNs, including the warm-up of a cascaded indicator.
+    // A later non-finite input poisons the sum. Inexact finite sums are re-summed
+    // at that row, and the complete means are checked together after the slide.
+    // Accepted rows agree bit for bit with the careful slide ([`sma_row`]).
     {
         let src = data;
         let start = src.iter().position(|x| !x.is_nan()).unwrap_or(n);
-        let valid_start = (start + period - 1).min(n);
-        let mut out = Vec::with_capacity(n); // reserve the full length so push never reallocs
-        out.resize(valid_start, f64::NAN);
+        let first = start + period - 1;
+        let mut out = crate::buf::OutBuf::warmup(n, first);
         let pf = period as f64;
         let mut sum = Csum::default();
         let mut clean = true;
@@ -64,7 +57,7 @@ fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S]
                 sum.add($incoming);
                 $drop
                 if !sum.is_exact() && $i + 1 >= period {
-                    clean &= sum.value().is_finite();
+                    clean = clean && sum.value().is_finite();
                     if clean {
                         sum = Csum::of(src[($i + 1 - period).max(start)..=$i].iter().copied());
                     }
@@ -78,17 +71,17 @@ fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S]
                 let end = states.next_end(from + 1, n);
                 // The bounded span proves each incoming load safe once, outside
                 // the numerical loop. Outgoing reads keep their original order.
-                let warm_end = end.min(valid_start).max(from);
+                let warm_end = end.min(first).max(from);
                 for (offset, &incoming) in src[from..warm_end].iter().enumerate() {
                     let i = from + offset;
                     slide_row!(i, incoming, {});
                 }
-                if from <= valid_start && valid_start < end {
-                    let i = valid_start;
+                if from <= first && first < end {
+                    let i = first;
                     slide_row!(i, src[i], {});
-                    out.push(sum.mean(pf));
+                    out.set(i, sum.mean(pf));
                 }
-                let ready = from.max(start + period);
+                let ready = from.max(first + 1);
                 if ready < end {
                     let incoming = &src[ready..end];
                     let outgoing = &src[ready - period..end - period];
@@ -97,15 +90,27 @@ fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S]
                     for (offset, (&add, &drop)) in incoming.iter().zip(outgoing).enumerate() {
                         let i = ready + offset;
                         slide_row!(i, add, { sum.sub(drop); });
-                        out.push(sum.mean(pf));
+                        out.set(i, sum.mean(pf));
                     }
                 }
                 states.record(end - 1, n, |out| append_clean_state(out, sum, period, origin, end, start));
                 from = end;
             }
-        } else { for i in start..n { slide_row!(i, src[i], { if i >= start + period { sum.sub(src[i - period]); } }); if i + 1 >= start + period { out.push(sum.mean(pf)); } } }
-        if clean && sum.value().is_finite() && (!S::CAPTURE || start < n.saturating_sub(1)) {
-            return out;
+        } else {
+            for i in start..n {
+                slide_row!(i, src[i], { if i > first { sum.sub(src[i - period]); } });
+                if i >= first {
+                    out.set(i, sum.mean(pf));
+                }
+            }
+        }
+        if clean && (!S::CAPTURE || (start < n.saturating_sub(1) && sum.value().is_finite())) {
+            // A poisoned sum can carry an input NaN's payload, including the
+            // debug buffer's unwritten-slot marker. Discard that pass first.
+            let out = out.finish();
+            if first >= n || crate::range::finite_means(&out, first) {
+                return out;
+            }
         }
     }
     if INTERNAL {

@@ -1,6 +1,7 @@
 """Range recovery and cached continuation on the affected kernel families."""
 
 import pickle
+from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -118,6 +119,104 @@ def test_vwma_recovers_a_subtotal_that_overflows_when_read(subtotal, offset):
         _assert_paths_match('vwma:4', prefix, expected[:end], 3)
     # Also append from a cache whose batch pass ended on the overflowing window.
     _assert_paths_match('vwma:4', data, expected, len(terms) - 1)
+
+
+@pytest.mark.parametrize('directive, weights', [
+    ('ma:4', (1, 1, 1, 1)),
+    ('wma:4', (1, 2, 3, 4)),
+    ('ma:4,2', (1, 2, 3, 4)),
+])
+@pytest.mark.parametrize('sign', [1, -1])
+@pytest.mark.parametrize('length', [4, 5])
+@pytest.mark.parametrize('path', ['exec', 'cache', 'append', 'batch'])
+def test_moving_average_recovers_a_subtotal_that_overflows_when_read(
+    directive, weights, sign, length, path,
+):
+    largest = float.fromhex('0x1.fffffffffffffp+1023')
+    small = 2. ** 969
+    # The two small weighted terms sum to the half-ulp above MAX. Each
+    # accumulator word is finite, and MAX drops out of the next window.
+    close = sign * np.array([largest, small / weights[1], 0., small / weights[3], 0.])[:length]
+    expected = np.array([np.nan] * 3 + [
+        float(sum(Fraction(x) * w for x, w in zip(close[end - 4:end], weights, strict=True)) / sum(weights))
+        for end in range(4, length + 1)
+    ])
+    if path == 'exec':
+        actual = _run({'close': close}, directive)
+    else:
+        prefix = length if path == 'cache' else 2
+        frame = DataFrame({'close': close[:prefix]})
+        actual = frame[directive].to_numpy(dtype='float64')
+        if path == 'append':
+            for end in range(prefix + 1, length + 1):
+                frame.append({'close': float(close[end - 1])})
+                actual = frame[directive].to_numpy(dtype='float64')
+                assert_exact(actual, expected[:end], f'{directive}: append to {end} rows')
+        elif path == 'batch':
+            frame.append(DataFrame({'close': close[prefix:]}))
+            actual = frame[directive].to_numpy(dtype='float64')
+    assert_exact(actual, expected, f'{directive}: {path} with {length} rows')
+
+
+@pytest.mark.parametrize('directive', ['trima:3', 'ma:3,5'])
+def test_triangular_average_recovers_an_outer_subtotal_that_overflows_when_read(directive):
+    largest = float.fromhex('0x1.fffffffffffffp+1023')
+    small = 2. ** 969
+    close = np.array([0., -largest / 3., 2. * small, largest, small, -largest, largest / 3.])
+    # TRIMA(3) is two consecutive two-row averages.
+    def average_pairs(values):
+        return [float((Fraction(a) + Fraction(b)) / 2) for a, b in zip(values[:-1], values[1:], strict=True)]
+
+    expected = np.array([np.nan, np.nan, *average_pairs(average_pairs(close))])
+    data = {'close': close}
+    assert_exact(_run(data, directive), expected)
+    _assert_paths_match(directive, data, expected, 2)
+
+
+def test_cci_recovers_a_typical_price_subtotal_that_overflows_when_read():
+    largest = float.fromhex('0x1.fffffffffffffp+1023')
+    small = 2. ** 969
+    prices = np.array([largest, small, 0., small, 0.])
+    # A common exact scaling keeps the reference's absolute deviations in range.
+    scaled = prices / 2. ** 64
+    expected = [np.nan] * 3
+    for end in (4, 5):
+        window = scaled[end - 4:end]
+        mean = float(sum(map(Fraction, window)) / 4)
+        deviation = 0.0
+        for price in window:
+            deviation += abs(float(price) - mean)
+        expected.append((window[-1] - mean) / (0.015 * (deviation / 4)))
+    data = _bars(prices)
+    assert_exact(_run(data, 'cci:4'), np.array(expected))
+    _assert_paths_match('cci:4', data, np.array(expected), 3)
+
+
+def test_vortex_recovers_identical_movement_and_range_subtotals_that_overflow_when_read():
+    largest = float.fromhex('0x1.fffffffffffffp+1023')
+    small = 2. ** 969
+    high = np.array([0., largest, small, 0., small, 0.])
+    data = dict(high=high, low=np.zeros_like(high), close=np.zeros_like(high))
+    # Movement and true range are each equal to high on every complete window.
+    expected = np.array([np.nan] * 4 + [1., 1.])
+    assert_exact(_run(data, 'vortex.plus:4'), expected)
+    _assert_paths_match('vortex.plus:4', data, expected, 3)
+
+
+def test_fast_stochastic_recovers_a_smoothing_subtotal_that_overflows_when_read():
+    largest = float.fromhex('0x1.fffffffffffffp+1023')
+    small = 2. ** 969
+    fast_k = [largest, small, small, 0.]
+    # The constant high and low give a power-of-two divisor for raw %K.
+    divisor = 2. ** -1022
+    close = np.array([0.] * 4 + [x * divisor for x in fast_k])
+    data = dict(high=np.full(close.size, 100 * divisor), low=np.zeros_like(close), close=close)
+    expected = np.array([np.nan] * 6 + [
+        float(sum(map(Fraction, fast_k[end - 3:end])) / 3)
+        for end in (3, 4)
+    ])
+    assert_exact(_run(data, 'stochf.d'), expected)
+    _assert_paths_match('stochf.d', data, expected, 5)
 
 
 @pytest.mark.parametrize('exponent', [-538, -700])
