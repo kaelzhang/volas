@@ -104,7 +104,7 @@ impl PyDataFrame {
         if let Some(mask) = bool_mask_key(key, || Ok(this.meta().labels().index()))? {
             return this.assign_row_mask(&mask.values(), value);
         }
-        if let Ok(cond) = key.extract::<PyRef<PyDataFrame>>() {
+        if let Some(cond) = borrowed::<PyDataFrame>(key)? {
             return this.assign_cell_mask(&cond, value);
         }
         // Column assignment: df[name] = value
@@ -114,7 +114,7 @@ impl PyDataFrame {
         // The values of the visible rows: a Series (aligned with them), one cell broadcast
         // over them, or an array-like of their length.
         let rows = this.logical_range().1;
-        let values = if let Ok(s) = value.extract::<PyRef<PySeries>>() {
+        let values = if let Some(s) = borrowed::<PySeries>(value)? {
             match &this.window {
                 None => require_aligned(this.inner.index(), s.inner.index())?,
                 Some(_) => this
@@ -248,7 +248,7 @@ impl PyDataFrame {
         slf: Bound<'py, Self>,
         other: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, Self>> {
-        if let Ok(df) = other.extract::<PyRef<PyDataFrame>>() {
+        if let Some(df) = borrowed::<PyDataFrame>(other)? {
             // A source frame is read like any bulk read: its visible rows only, and never
             // while a cached column of it is stale (its placeholders are not data).
             if slf.as_ptr() == other.as_ptr() {

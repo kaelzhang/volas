@@ -175,6 +175,27 @@ def check_cell_writes(series: Series, when: datetime.datetime) -> None:
     series[0] = None
     series[0] = volas.NA
     series[0] = np.float32(1.5)
+    series[0] = datetime.date(2021, 1, 1)
+    series[0] = np.datetime64("2021-01-01")
+
+
+def check_comparison_shapes(when: Timestamp, stamps: npt.NDArray[np.datetime64], series: Series) -> None:
+    # A Timestamp compares element-wise with an array, defers to a Series, and gives
+    # one bool against any other operand.
+    assert_type(when < stamps, npt.NDArray[np.bool_])
+    assert_type(when == stamps, npt.NDArray[np.bool_])
+    assert_type(when >= series, Series)
+    assert_type(when < Timestamp("2021-01-01"), bool)
+    assert_type(when != Timestamp("2021-01-01"), bool)
+    # between takes scalar, Series or array bounds
+    assert_type(series.between(series, np.array([2.0])), Series)
+    assert_type(series.between([0.0], 2), Series)
+
+
+def check_period_keys(frame: DataFrame) -> None:
+    # A year / month string on a DatetimeIndex selects its period's rows.
+    assert_type(frame.loc["2024-01"], DataFrame | Row)
+    assert_type(frame["close"].loc["2024-01"], Series | float | int | bool | str | Timestamp | NAType | np.float64 | np.float32 | np.int64 | np.int32 | np.bool_)
 
 
 def check_directive_errors_are_value_errors(error: volas.DirectiveError) -> ValueError:

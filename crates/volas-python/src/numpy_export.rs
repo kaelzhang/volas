@@ -5,15 +5,19 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use volas_core::{Buffer, ColumnExport, StrBuffer, Validity};
 
-/// Resolve a NumPy array protocol request for an export that allocates.
-pub(crate) fn array_dtype(py: Python<'_>, dtype: Option<Py<PyAny>>, copy: Option<bool>) -> PyResult<Option<String>> {
+/// Resolve a NumPy array protocol request for an export that allocates: the element
+/// dtype of the requested descriptor. For a subarray dtype (`'(2,)f8'`) NumPy itself
+/// appends the subarray axes to what `__array__` returns, so the export is of its base
+/// (`f8`) — what `to_numpy(dtype='(2,)f8')` returns once NumPy has expanded it. A
+/// spelling of the descriptor would not do: `'(2,)f8'` spells `'|V16'`.
+pub(crate) fn array_dtype<'py>(py: Python<'py>, dtype: Option<Py<PyAny>>, copy: Option<bool>) -> PyResult<Option<Bound<'py, PyAny>>> {
     if copy == Some(false) {
         return Err(PyValueError::new_err(
             "volas cannot return a zero-copy NumPy array (to_numpy copies); pass \
              copy=True/None, or use __dlpack__ / to_arrow for a borrowed view",
         ));
     }
-    dtype.map(|dt| py.import("numpy")?.call_method1("dtype", (dt,))?.str()?.extract()).transpose()
+    dtype.map(|dt| py.import("numpy")?.call_method1("dtype", (dt,))?.getattr("base")).transpose()
 }
 
 pub(crate) struct NumpyExport<'py>(pub(crate) Python<'py>);

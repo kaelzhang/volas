@@ -29,8 +29,9 @@ impl PySeries {
         &self,
         na_rep: &str,
         float_format: Option<&str>,
-        max_rows: Option<usize>,
+        max_rows: Option<i64>,
     ) -> PyResult<String> {
+        let max_rows = max_rows.map(|n| non_negative("max_rows", n)).transpose()?;
         let ff = parse_ff(float_format)?;
         let truncate = crate::format::row_truncation(self.inner.len(), max_rows, None);
         Ok(render_series(&self.inner, na_rep, ff, truncate, false))

@@ -167,18 +167,14 @@ impl PySeries {
 
     /// The `n` largest values, descending (pandas `nlargest`).
     pub(crate) fn nlargest(&self, n: i64) -> PyResult<PySeries> {
-        if n < 0 {
-            return Err(PyValueError::new_err("n must be >= 0"));
-        }
-        self.extreme_rows(n as usize, false)
+        let n = non_negative("n", n)?;
+        self.extreme_rows(n, false)
     }
 
     /// The `n` smallest values, ascending (pandas `nsmallest`).
     pub(crate) fn nsmallest(&self, n: i64) -> PyResult<PySeries> {
-        if n < 0 {
-            return Err(PyValueError::new_err("n must be >= 0"));
-        }
-        self.extreme_rows(n as usize, true)
+        let n = non_negative("n", n)?;
+        self.extreme_rows(n, true)
     }
 
     /// Drop duplicate values, keeping the `keep` occurrence (`'first'` |

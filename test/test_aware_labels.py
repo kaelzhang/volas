@@ -80,3 +80,13 @@ def test_index_labels_in_one_zone_only():
         volas.DataFrame({'close': [1.0, 2.0]}, index=[first, volas.Timestamp('2024-01-03')])
     # integers and strings carry no zone of their own
     assert volas.DataFrame({'close': [1.0]}, index=[7]).index.tolist() == [7]
+
+
+@pytest.mark.parametrize('aware', [volas.Timestamp('2024-01-02', tz='UTC'),
+                                   dt.datetime(2024, 1, 2, tzinfo=dt.timezone.utc)])
+def test_a_plain_date_label_is_a_naive_wall_clock(aware):
+    for labels in ([dt.date(2024, 1, 1), aware], [aware, dt.date(2024, 1, 3)]):
+        with pytest.raises(ValueError, match='tz-aware and tz-naive'):
+            volas.DataFrame({'a': [1, 2]}, index=labels)
+    naive = volas.DataFrame({'a': [1, 2]}, index=[dt.date(2024, 1, 1), dt.datetime(2024, 1, 2)])
+    assert naive.tz is None

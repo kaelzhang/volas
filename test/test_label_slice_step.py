@@ -108,3 +108,41 @@ def test_integer_and_datetime_indexes_step(df):
                     lambda: dated['a'].loc['2024-02-01':'2024-01-02':-1]):
         with pytest.raises(ValueError, match='monotonic'):
             reverse()
+
+
+def test_a_step_past_isize_walks_like_python(df):
+    # Python clamps such a step to the largest `isize`: one row, from the near end
+    assert list(df.loc[::10**30].index) == ['v']
+    assert list(df.loc[::-10**30].index) == ['z']
+    assert list(df.loc['w':'y':10**30].index) == ['w']
+    assert df.loc[:, ::10**30].columns == ['a']
+    assert df.loc[:, ::-10**30].columns == ['c']
+    assert df['a'].loc[::10**30].to_list() == [1]
+
+
+@pytest.mark.parametrize('step', [np.bool_(True), np.ma.masked_array(2, mask=True)],
+                         ids=['numpy-bool', 'masked'])
+def test_a_bool_or_masked_step_names_no_step(df, step):
+    # a NumPy bool is a bool as Python's is, and a masked step has no value to read
+    for select in (lambda: df.loc[::step], lambda: df.loc[:, ::step], lambda: df['a'].loc[::step],
+                   lambda: df['v':'z':step], lambda: df.iloc[::step]):
+        with pytest.raises(TypeError, match='slice step must be an integer|masked value'):
+            select()
+
+
+def test_a_period_key_writes_the_rows_it_reads():
+    days = np.array(['2024-01-01', '2024-01-02', '2024-02-01'], dtype='datetime64[ns]')
+    df = DataFrame({'x': [1.0, 2.0, 3.0], 'y': [0, 0, 0]}, index=days)
+    assert df.loc['2024-01', 'x'].to_list() == [1.0, 2.0]
+    assert df['x'].loc['2024-01'].to_list() == [1.0, 2.0]
+    df.loc['2024-01', 'x'] = 9.0
+    df.loc['2024', 'y'] = [7, 8, 9]
+    assert df['x'].to_list() == [9.0, 9.0, 3.0] and df['y'].to_list() == [7, 8, 9]
+    with pytest.raises(KeyError):
+        df.loc['2023-01', 'x'] = 0.0
+    assert df['x'].to_list() == [9.0, 9.0, 3.0]
+    # a windowed frame writes its visible rows of the period, never its hidden margin
+    bounded = DataFrame({'x': [1.0, 2.0, 3.0, 4.0]}, index=np.array(
+        ['2024-01-01', '2024-01-02', '2024-01-03', '2024-02-01'], 'datetime64[ns]'), window=2, max_lookback=2)
+    bounded.loc['2024-01', 'x'] = 0.0
+    assert bounded['x'].to_list() == [0.0, 4.0]

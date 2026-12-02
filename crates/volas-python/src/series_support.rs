@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::slice::PySliceIndices;
 use pyo3::types::{PySlice, PyString};
 use volas_core::{
     fits, BinOp, BoolOp, CmpOp, Column, DType, Index, Series,
@@ -16,9 +17,7 @@ use crate::*;
 
 pub(crate) fn slice_series(s: &Series, slice: &Bound<'_, PySlice>) -> PyResult<PySeries> {
     let len = s.len();
-    let info = slice_indices(slice, len)?;
-    let (start, stop, step) = (info.start, info.stop, info.step);
-    let positions = strided(start, stop, step);
+    let positions = strided(&slice_indices(slice, len)?);
     let index = Arc::new(s.index().take(&positions).map_err(pyerr)?);
     let data = s.data().take(&positions);
     Ok(PySeries {
@@ -34,7 +33,7 @@ pub(crate) fn slice_series(s: &Series, slice: &Bound<'_, PySlice>) -> PyResult<P
 /// (Python `int`/`bool` -> i64, `float` -> f64) so `int_series + 2 -> int64` but
 /// `+ 2.0 -> float64`, matching pandas. Anything else is unsupported.
 pub(crate) fn series_rhs_col(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<Column> {
-    if let Ok(o) = other.extract::<PyRef<PySeries>>() {
+    if let Some(o) = borrowed::<PySeries>(other)? {
         require_aligned(s.index(), o.inner.index())?;
         Ok(o.inner.data().clone())
     } else if let Some(values) = array_operand(s, other)? {
@@ -184,7 +183,7 @@ pub(crate) fn series_cmp(s: &Series, other: &Bound<'_, PyAny>, op: CmpOp) -> PyR
 /// dtype: a `Series` contributes its own column (index-aligned); a scalar is
 /// broadcast and typed by the left dtype.
 pub(crate) fn compare_rhs_col(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<Column> {
-    if let Ok(o) = other.extract::<PyRef<PySeries>>() {
+    if let Some(o) = borrowed::<PySeries>(other)? {
         require_aligned(s.index(), o.inner.index())?;
         return Ok(o.inner.data().clone());
     }
@@ -287,7 +286,7 @@ pub(crate) fn bool_mask_key<'a>(
     if key.is_instance_of::<PyString>() || key.is_instance_of::<PySlice>() {
         return Ok(None);
     }
-    if let Ok(s) = key.extract::<PyRef<PySeries>>() {
+    if let Some(s) = borrowed::<PySeries>(key)? {
         return Ok(match s.inner.data().view() {
             ColumnView::Bool(..) => {
                 require_aligned(labels()?.as_ref(), s.inner.index())?;
@@ -327,7 +326,7 @@ impl<'a, 'py> Fill<'a, 'py> {
             None => Ok(Fill::Na),
             Some(o) if is_na_like_py(o)? => Ok(Fill::Na),
             Some(o) => {
-                if let Ok(ser) = o.extract::<PyRef<PySeries>>() {
+                if let Some(ser) = borrowed::<PySeries>(o)? {
                     require_aligned(s.index(), ser.inner.index())?;
                     return Ok(Fill::Series(ser.inner.data().clone()));
                 }
@@ -445,7 +444,7 @@ impl<'a, 'py> FillScalar<'a, 'py> {
 /// Element-wise boolean logic -> bool Series (both operands coerced to bool).
 pub(crate) fn series_logical(s: &Series, other: &Bound<'_, PyAny>, op: BoolOp) -> PyResult<PySeries> {
     let n = s.data().len();
-    let rhs: Column = if let Ok(o) = other.extract::<PyRef<PySeries>>() {
+    let rhs: Column = if let Some(o) = borrowed::<PySeries>(other)? {
         require_aligned(s.index(), o.inner.index())?;
         o.inner.data().clone()
     } else if let Some(values) = array_operand(s, other)? {
@@ -467,20 +466,10 @@ pub(crate) fn series_logical(s: &Series, other: &Bound<'_, PyAny>, op: BoolOp) -
     col_to_series(s, s.data().logical(&rhs, op).map_err(pyerr)?)
 }
 
-pub(crate) fn strided(start: isize, stop: isize, step: isize) -> Vec<usize> {
-    let mut out = Vec::new();
-    if step > 0 {
-        let mut i = start;
-        while i < stop {
-            out.push(i as usize);
-            i += step;
-        }
-    } else if step < 0 {
-        let mut i = start;
-        while i > stop {
-            out.push(i as usize);
-            i += step;
-        }
-    }
-    out
+/// The positions a resolved slice selects: exactly its `slicelength` positions, `step`
+/// apart from `start`. Counted, never walked to `stop`: a step past the length (Python
+/// clamps `10**30` to `isize::MAX`) reaches no second position, so no position is
+/// computed past the last one.
+pub(crate) fn strided(info: &PySliceIndices) -> Vec<usize> {
+    (0..info.slicelength).map(|k| (info.start + k as isize * info.step) as usize).collect()
 }

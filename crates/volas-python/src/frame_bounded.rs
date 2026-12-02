@@ -31,7 +31,7 @@ use crate::*;
 /// derived from (so the caller never hand-computes a compound indicator's warm-up).
 #[derive(FromPyObject)]
 pub(crate) enum LookbackBound {
-    Count(usize),
+    Count(i128),
     Directives(Vec<String>),
 }
 
@@ -106,7 +106,7 @@ pub(crate) struct Bounds {
 /// applies with `window`; with `window` it is required, an int or a non-empty list of
 /// directives (whose largest lookback is the margin).
 pub(crate) fn bounds(
-    window: Option<usize>,
+    window: Option<i128>,
     max_lookback: Option<LookbackBound>,
 ) -> PyResult<Option<Bounds>> {
     let Some(w) = window else {
@@ -117,9 +117,10 @@ pub(crate) fn bounds(
         }
         return Ok(None);
     };
-    if w == 0 {
+    if w < 1 {
         return Err(PyValueError::new_err("window must be a positive integer"));
     }
+    let w = non_negative("window", w)?;
     let (lookback, declared) = match max_lookback {
         None => {
             return Err(PyValueError::new_err(
@@ -127,7 +128,7 @@ pub(crate) fn bounds(
                  (an int, or a list of directives to derive it from)",
             ))
         }
-        Some(LookbackBound::Count(l)) => (l, Vec::new()),
+        Some(LookbackBound::Count(l)) => (non_negative("max_lookback", l)?, Vec::new()),
         Some(LookbackBound::Directives(inds)) => {
             if inds.is_empty() {
                 return Err(PyValueError::new_err(

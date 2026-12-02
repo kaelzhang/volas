@@ -2,7 +2,7 @@
 
 
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyDict, PyList, PyTuple};
+use pyo3::types::{PyCapsule, PyDict, PyList, PyString, PyTuple};
 use volas_core::{
     Series,
 };
@@ -24,7 +24,8 @@ impl PySeries {
         dtype: Option<&str>,
         na_value: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        column_to_numpy_with(py, self.inner.data(), dtype, na_value.as_ref())
+        let dtype = dtype.map(|dt| PyString::new(py, dt).into_any());
+        column_to_numpy_with(py, self.inner.data(), dtype.as_ref(), na_value.as_ref())
     }
 
     /// NumPy array protocol, so `np.isnan(series)` etc. work directly. Honors a
@@ -37,7 +38,7 @@ impl PySeries {
         copy: Option<bool>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let dtype = crate::numpy_export::array_dtype(py, dtype, copy)?;
-        self.to_numpy(py, dtype.as_deref(), None)
+        column_to_numpy_with(py, self.inner.data(), dtype.as_ref(), None)
     }
 
     /// Arrow PyCapsule schema protocol: a lone `arrow_schema` capsule (the column's

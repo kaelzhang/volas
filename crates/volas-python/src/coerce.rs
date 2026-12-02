@@ -380,13 +380,27 @@ pub(crate) fn is_masked_numpy_scalar(v: &Bound<'_, PyAny>) -> PyResult<bool> {
 
 /// A NumPy masked array (`numpy.ma.MaskedArray`): its mask marks missing cells,
 /// so they become volas NA in the column built from the underlying data.
+///
+/// The mask is read first: a masked cell holds no value, so whatever its slot hides (an
+/// integer past int64, an instant out of range, any object) is never converted — the
+/// slot is converted holding the dtype's zero (`None` in an `object` array) instead.
 pub(crate) fn masked_array_column(v: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
     let Some(ma) = numpy_ma(v)? else { return Ok(None) };
+    let py = v.py();
+    let mask = ma.call_method1("getmaskarray", (v,))?;
+    let missing: Vec<bool> = mask.call_method0("tolist")?.extract()?;
     // the data as a plain ndarray (what `.data` is, without a subclass's say in it)
-    let data = ndarray_method(v, "view", &[v.py().get_type::<PyUntypedArray>().into_any()], None)?;
+    let mut data = ndarray_method(v, "view", &[py.get_type::<PyUntypedArray>().into_any()], None)?;
+    if missing.contains(&true) {
+        data = ndarray_method(&data, "copy", &[], None)?;
+        let dtype = data.cast::<PyUntypedArray>()?.dtype();
+        let hole = match dtype.kind() {
+            b'O' => py.None().into_bound(py),
+            _ => py.import("numpy")?.call_method1("zeros", ((), dtype))?,
+        };
+        data.set_item(&mask, hole)?;
+    }
     let col = pyany_to_column(&data)?;
-    let mask = ma.call_method1("getmaskarray", (v,))?.call_method0("tolist")?;
-    let missing: Vec<bool> = mask.extract()?;
     Ok(Some(col.with_missing_mask(&missing).map_err(pyerr)?))
 }
 
@@ -452,7 +466,7 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     // Column directly (preserving dtype + volas.NA). Without this it would fall
     // through to the array path below, invoking Series.__array__ and re-importing
     // the lossy float64 export (parity with `df['x'] = series`).
-    if let Ok(s) = v.extract::<PyRef<PySeries>>() {
+    if let Some(s) = borrowed::<PySeries>(v)? {
         return Ok(s.inner.data().clone());
     }
     let plain_array = v.is_exact_instance_of::<PyUntypedArray>();
@@ -495,15 +509,15 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
             "bytes have no volas dtype; decode them to str, or pass a list of integers",
         ));
     }
-    // Any other sequence of cells (a `deque`, a `range`, a pandas object …) is read
+    // Any other sequence of cells (a `deque`, a `range`, a pandas object, a class with
+    // `__getitem__` / `__len__` registered as no `collections.abc.Sequence` …) is read
     // once into a list: every cell rule below — masked scalars, `Decimal`, integers
     // past int64, mixed int / float, `volas.NA` — is the list's, whichever sequence
-    // carried the cells. A string is one value, not a sequence of characters.
-    if !v.is_instance_of::<PyList>() && !v.is_instance_of::<pyo3::types::PyString>() {
-        if let Ok(sequence) = v.cast::<pyo3::types::PySequence>() {
-            if let Some(list) = applies(sequence.to_list())? {
-                return pyany_to_column(list.as_any());
-            }
+    // carried the cells, and only a list reaches them. A string is one value, not a
+    // sequence of characters.
+    if !v.is_instance_of::<PyList>() && !v.is_instance_of::<pyo3::types::PyString>() && is_sequence(v) {
+        if let Some(list) = applies(v.py().get_type::<PyList>().call1((v,)))? {
+            return pyany_to_column(&list);
         }
     }
     if let Ok(list) = v.cast::<PyList>() {
@@ -603,6 +617,15 @@ fn normalize_masked_scalars<'py>(list: &Bound<'py, PyList>) -> PyResult<Option<B
     Ok(None)
 }
 
+/// Whether `v` supports the sequence protocol (`PySequence_Check`: any object with
+/// `__getitem__` but a `dict`) — what a Rust `Vec` extraction reads as a sequence,
+/// whether or not it is registered as a `collections.abc.Sequence`.
+fn is_sequence(v: &Bound<'_, PyAny>) -> bool {
+    // SAFETY: `v` is a live Python object, borrowed for the call; the check runs no
+    // Python code and cannot fail.
+    unsafe { pyo3::ffi::PySequence_Check(v.as_ptr()) == 1 }
+}
+
 /// Copy a supported native numeric dtype through the checked NumPy layout.
 fn native_numeric_column(v: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
     if let Some(a) = numpy_input::<f64>(v)? {
@@ -675,6 +698,9 @@ fn array_kind_column(v: &Bound<'_, PyAny>, kind: u8, size: usize, ndim: Option<u
             Err(PyTypeError::new_err("column values must be a 1-D array"))
         }
         b'u' if size < 8 => pyany_to_column(&v.call_method1("astype", ("int64",))?).map(Some),
+        // another uint64 array-like (a pandas Series) as the NumPy array of its values,
+        // admitted by the range check below — its own cast to int64 would wrap
+        b'u' if !ndarray => pyany_to_column(&v.py().import("numpy")?.call_method1("asarray", (v,))?).map(Some),
         b'u' => {
             let a = numpy_input::<u64>(v)?
                 .ok_or_else(|| PyTypeError::new_err("column values must be a 1-D array"))?;

@@ -389,3 +389,60 @@ def test_protocol_five_bool_buffers_holding_other_bytes_read_by_value():
     assert s.sum() == 2 and (~s).to_list() == [False, True, False]
     assert (s == True).to_list() == [True, False, True]  # noqa: E712 - the comparison under test
     assert loaded['n'].isna().to_list() == [False, True, False]
+
+
+class Cells:
+    """A sequence by protocol alone (`__len__` / `__getitem__`, iterated through
+    `__getitem__`) that is not registered as a `collections.abc.Sequence`."""
+
+    def __init__(self, values):
+        self.values = list(values)
+
+    def __len__(self):
+        return len(self.values)
+
+    def __getitem__(self, i):
+        return self.values[i]
+
+
+def test_a_protocol_sequence_follows_every_list_rule():
+    from decimal import Decimal
+
+    import volas
+
+    hidden = np.ma.masked_array(99, mask=True)
+    assert DataFrame({'a': Cells([1, hidden])})['a'].to_list() == DataFrame({'a': [1, hidden]})['a'].to_list() == [1, volas.NA]
+    assert DataFrame({'a': Cells([1, volas.NA])})['a'].to_list() == [1, volas.NA]
+    assert DataFrame({'a': Cells([1.5, 2])})['a'].to_list() == [1.5, 2.0]
+    with pytest.raises(OverflowError, match='int64'):
+        DataFrame({'a': Cells([2**63, 2**63 + 1])})
+    with pytest.raises(TypeError):
+        DataFrame({'a': Cells([10**18 + 1, 1.5])})  # float64 holds no 10**18 + 1
+    with pytest.raises(TypeError, match='Decimal'):
+        DataFrame({'a': Cells([Decimal('1.5'), Decimal('2.5')])})
+
+
+@pytest.mark.parametrize('data, hidden', [
+    (np.array([1, 2**63], dtype=np.uint64), 'an integer past int64'),
+    (np.array([2020 - 1970, 99999 - 1970], dtype='datetime64[Y]'), 'an instant past datetime64[ns]'),
+    (np.array([1, 'garbage'], dtype=object), 'an object of no column dtype'),
+])
+def test_a_masked_cell_is_never_converted(data, hidden):
+    import volas
+
+    masked = np.ma.array(data, mask=[False, True])
+    got = DataFrame({'a': masked})['a'].to_list()
+    assert got[1] is volas.NA, hidden
+    assert got[0] == DataFrame({'a': data[:1]})['a'].to_list()[0]
+    df = DataFrame({'a': [1, 2]})
+    df['a'] = np.ma.array(data[1], mask=True)  # one masked cell, broadcast
+    assert df['a'].to_list() == [volas.NA, volas.NA]
+
+
+def test_a_pandas_uint64_series_is_read_as_its_array():
+    pd = pytest.importorskip('pandas')
+    assert DataFrame({'a': pd.Series([1, 2], dtype='uint64')})['a'].to_list() == [1, 2]
+    assert DataFrame({'a': pd.Series([1, 2], dtype='uint64')})['a'].dtype == 'int64'
+    with pytest.raises(OverflowError, match='int64'):
+        DataFrame({'a': pd.Series([2**63], dtype='uint64')})
+

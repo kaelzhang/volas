@@ -153,8 +153,8 @@ impl PySeries {
         if window < 1 {
             return Err(PyValueError::new_err("rolling window must be >= 1"));
         }
-        if min_periods.is_some_and(|m| m < 0) {
-            return Err(PyValueError::new_err("min_periods must be >= 0"));
+        if let Some(m) = min_periods {
+            non_negative("min_periods", m)?;
         }
         if min_periods.is_some_and(|m| m > window) {
             return Err(PyValueError::new_err(
@@ -176,9 +176,7 @@ impl PySeries {
     /// Compatibility surface — see `rolling`.
     #[pyo3(signature = (min_periods = 1))]
     pub(crate) fn expanding(&self, min_periods: i64) -> PyResult<crate::window::PyExpanding> {
-        if min_periods < 0 {
-            return Err(PyValueError::new_err("min_periods must be >= 0"));
-        }
+        non_negative("min_periods", min_periods)?;
         self.inner.data().require_numeric().map_err(pyerr)?;
         Ok(crate::window::PyExpanding {
             series: self.inner.clone(),
@@ -205,9 +203,7 @@ impl PySeries {
         adjust: bool,
         ignore_na: bool,
     ) -> PyResult<crate::window::PyEwm> {
-        if min_periods < 0 {
-            return Err(PyValueError::new_err("min_periods must be >= 0"));
-        }
+        non_negative("min_periods", min_periods)?;
         self.inner.data().require_numeric().map_err(pyerr)?;
         Ok(crate::window::PyEwm {
             series: self.inner.clone(),
@@ -257,10 +253,7 @@ impl PySeries {
     /// `ffill` / `bfill` (pandas 3.0 removed `fillna(method=)`).
     #[pyo3(signature = (value, limit = None))]
     pub(crate) fn fillna(&self, value: &Bound<'_, PyAny>, limit: Option<i64>) -> PyResult<PySeries> {
-        if limit.is_some_and(|l| l < 0) {
-            return Err(PyValueError::new_err("limit must be >= 0"));
-        }
-        let limit = limit.map(|l| l as usize);
+        let limit = limit.map(|l| non_negative("limit", l)).transpose()?;
         // fillna keeps present cells and fills missing ones, so it is `where` over
         // the validity mask — reusing the same typed-fill resolution. `limit`
         // caps how many leading missing cells are filled (pandas).

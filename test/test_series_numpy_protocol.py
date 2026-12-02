@@ -182,3 +182,16 @@ def test_to_pandas_defaults_and_rejects_an_unknown_backend():
     for export in (series([1]).to_pandas, DataFrame({'a': [1]}).to_pandas):
         with pytest.raises(ValueError, match="dtype_backend must be 'numpy' or 'numpy_nullable'"):
             export(dtype_backend='pyarrow')
+
+
+@pytest.mark.parametrize('dtype', ['(2,)f8', '(2,3)i8', 'f4'])
+def test_the_array_protocol_keeps_the_requested_descriptor(dtype):
+    # NumPy passes a dtype object: a subarray one must reach the export whole, as the
+    # same request does through to_numpy
+    frame = DataFrame({'a': [1.0, 2.0], 'b': [3.0, 4.0]})
+    series = frame['a']
+    want = np.dtype(dtype)
+    assert np.array_equal(np.asarray(frame, dtype=want), frame.to_numpy(dtype=dtype))
+    assert np.asarray(frame, dtype=want).shape == frame.to_numpy(dtype=dtype).shape
+    assert np.array_equal(np.asarray(series, dtype=want), series.to_numpy(dtype=dtype))
+    assert np.asarray(series, dtype=want).shape == series.to_numpy(dtype=dtype).shape

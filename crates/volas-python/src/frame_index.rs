@@ -64,7 +64,7 @@ pub(crate) fn is_array(v: &Bound<'_, PyAny>) -> bool {
     }
     if v.is_instance_of::<PyList>()
         || v.is_instance_of::<PyTuple>()
-        || v.extract::<PyRef<PySeries>>().is_ok()
+        || v.is_instance_of::<PySeries>()
     {
         return true;
     }
@@ -167,7 +167,7 @@ fn number_column(v: &Bound<'_, PyAny>, target: DType) -> PyResult<Column> {
 /// Convert an array-like assignment value (list / NumPy array / `Series`) to a
 /// [`Column`]; core coerces it toward the target dtype.
 pub(crate) fn value_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
-    if let Ok(s) = v.extract::<PyRef<PySeries>>() {
+    if let Some(s) = borrowed::<PySeries>(v)? {
         return Ok(s.inner.data().clone());
     }
     pyany_to_column(v)
@@ -239,8 +239,7 @@ pub(crate) fn iloc_positions(sel: &Bound<'_, PyAny>, labels: &Labels<'_>) -> PyR
     let height = labels.rows.len();
 
     if let Ok(slice) = sel.cast::<PySlice>() {
-        let info = slice_indices(slice, height)?;
-        return Ok(strided(info.start, info.stop, info.step));
+        return Ok(strided(&slice_indices(slice, height)?));
     }
     if let Some(pos) = as_bool_mask(sel, height, || Ok(labels.index()))? {
         return Ok(pos);
@@ -312,6 +311,9 @@ pub(crate) fn loc_positions(
     if let Ok(list) = sel.cast::<PyList>() {
         return list.iter().map(|item| labels.locate(&item)).collect();
     }
+    if let Some(period) = period_rows(sel, labels)? {
+        return Ok(period.positions());
+    }
     Ok(vec![labels.locate(sel)?])
 }
 
@@ -358,8 +360,7 @@ pub(crate) fn iloc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<
     let width = df.width();
 
     if let Ok(slice) = sel.cast::<PySlice>() {
-        let info = slice_indices(slice, width)?;
-        return Ok(AxisSel::Many(strided(info.start, info.stop, info.step)));
+        return Ok(AxisSel::Many(strided(&slice_indices(slice, width)?)));
     }
     if let Some(positions) = as_bool_mask(sel, width, || Index::new(None, volas_core::IndexKind::Str(df.names().to_vec().into())).map(std::borrow::Cow::Owned).map_err(pyerr))? {
         return Ok(AxisSel::Many(positions));
@@ -399,29 +400,34 @@ pub(crate) fn loc_row_axis(
             sel, &labels, height,
         )?)));
     }
-    if let Some(period) = period_rows(sel, index)? {
+    if let Some(period) = period_rows(sel, &labels)? {
         return Ok(RowAxis::Rows(period));
     }
     Ok(RowAxis::One(labels.locate(sel)?))
 }
 
-/// The rows a year or a month string selects on a datetime index — its whole period
-/// (pandas partial-string indexing); `None` for any other key. A period no row falls in
-/// is a `KeyError`.
-pub(crate) fn period_rows(key: &Bound<'_, PyAny>, index: &Index) -> PyResult<Option<RowSel>> {
-    let (IndexKind::Datetime(_, tz), Ok(text)) = (index.kind(), key.extract::<String>()) else {
+/// The rows a year or a month string selects among `labels` on a datetime index — its
+/// whole period (pandas partial-string indexing), as positions among them; `None` for
+/// any other key. A period no row falls in is a `KeyError`. The one reading of a period
+/// key, for every `.loc` read and write.
+pub(crate) fn period_rows(key: &Bound<'_, PyAny>, labels: &Labels<'_>) -> PyResult<Option<RowSel>> {
+    let (IndexKind::Datetime(_, tz), Ok(text)) = (labels.index.kind(), key.extract::<String>()) else {
         return Ok(None);
     };
     let Some((lo, hi, _)) = tz.period_of_text(&text).filter(|p| p.2 <= 2) else {
         return Ok(None);
     };
-    let positions: Vec<usize> = (0..index.len())
+    let positions: Vec<usize> = labels
+        .rows
+        .clone()
         .filter(|&i| {
-            index
+            labels
+                .index
                 .label_at(i)
                 .as_i64()
                 .is_some_and(|ns| ns >= lo && ns < hi)
         })
+        .map(|i| i - labels.rows.start)
         .collect();
     if positions.is_empty() {
         return Err(PyKeyError::new_err(format!("label {text:?} not found")));
@@ -633,7 +639,7 @@ pub(crate) fn positional_slice(info: &PySliceIndices) -> RowSel {
     if info.step == 1 {
         RowSel::Range(info.start.max(0) as usize, info.stop.max(0) as usize)
     } else {
-        RowSel::Positions(strided(info.start, info.stop, info.step))
+        RowSel::Positions(strided(info))
     }
 }
 
@@ -648,17 +654,16 @@ pub(crate) fn slice_rows(df: &DataFrame, slice: &Bound<'_, PySlice>) -> PyResult
     }
 }
 
-/// The step of a label slice: 1 when absent. A zero step is a `ValueError` and a
-/// non-integer step a `TypeError`, as for a Python sequence.
+/// The step of a label slice: 1 when absent. A zero step is a `ValueError`, a
+/// non-integer step a `TypeError`, as for a Python sequence; a step past `isize`
+/// saturates, as Python's own slice resolution does.
 pub(crate) fn slice_step(slice: &Bound<'_, PySlice>) -> PyResult<isize> {
     let step = slice.getattr("step")?;
     if step.is_none() {
         return Ok(1);
     }
-    if step.is_instance_of::<pyo3::types::PyBool>() {
-        return Err(PyTypeError::new_err("slice step must be an integer"));
-    }
-    match applies(step.extract::<isize>())?.ok_or_else(|| PyTypeError::new_err("slice step must be an integer"))? {
+    crate::convert::slice_part(&step, "step")?;
+    match crate::convert::saturated_integer(&step)?.ok_or_else(|| PyTypeError::new_err("slice step must be an integer"))? {
         0 => Err(PyValueError::new_err("slice step cannot be zero")),
         step => Ok(step),
     }
@@ -884,8 +889,13 @@ pub struct SeriesLoc {
 #[pymethods]
 impl SeriesLoc {
     fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        if let Ok(slice) = key.cast::<PySlice>() {
-            let positions = label_rows(self.inner.index(), slice)?.positions();
+        // a label slice or a period key selects rows: a Series of them
+        let rows = match key.cast::<PySlice>() {
+            Ok(slice) => Some(label_rows(self.inner.index(), slice)?),
+            Err(_) => period_rows(key, &Labels::whole(self.inner.index()))?,
+        };
+        if let Some(rows) = rows {
+            let positions = rows.positions();
             let index = Arc::new(self.inner.index().take(&positions).map_err(pyerr)?);
             let data = self.inner.data().take(&positions);
             return Ok(Py::new(

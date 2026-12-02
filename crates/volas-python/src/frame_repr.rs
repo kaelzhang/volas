@@ -51,10 +51,12 @@ impl PyDataFrame {
         index: bool,
         na_rep: &str,
         float_format: Option<&str>,
-        max_rows: Option<usize>,
-        min_rows: Option<usize>,
+        max_rows: Option<i64>,
+        min_rows: Option<i64>,
         show_dimensions: bool,
     ) -> PyResult<String> {
+        let max_rows = max_rows.map(|n| non_negative("max_rows", n)).transpose()?;
+        let min_rows = min_rows.map(|n| non_negative("min_rows", n)).transpose()?;
         let view = self.read()?;
         let df = view.as_ref();
         let ff = parse_ff(float_format)?;
