@@ -819,22 +819,13 @@ The window API is pandas-aligned and differential-tested method by method
   (`kurt` already near `1e±80`). The covariance window also recovers when
   the sum of deviation products overflows before division by its degrees of
   freedom. See [centred moments](docs/indicator-inputs.md#centred-moments).
-- **The missing-input rule stops at whole-column reductions.** NaN and both infinity
-  signs are missing inputs for the directives and these window methods only. A
-  whole-column reduction — `Series.sum()` / `mean()` / `var()` / `std()` / `cov()` /
-  `corr()`, the `DataFrame` reductions and `DataFrame.cov()` / `corr()` — skips NaN
-  and keeps `±inf` as a value, as pandas does. Variance is NaN with an infinite
-  input and covariance is NaN if an infinity remains after dropping NaN pairs.
+- **Whole-column reductions keep infinities as values and skip NaN.** Variance is NaN with an infinite input, and covariance is NaN if an infinity remains after dropping NaN pairs.
+  `quantile` returns an infinite endpoint at an exact rank, and returns its sign when interpolating with one infinity or two matching infinities. Opposite infinities yield NaN.
 - **A correlation does not depend on its inputs' scale and stays within `[-1, 1]`.**
-  `Series.corr`, `rolling(...).corr` and `ewm(...).corr` read a window whose second
-  moments leave the normal float range (values beyond `1e154`, or as small as
-  `1e-154`) from deviations scaled into range, and clamp the rounding of the final
-  ratio. An `ewm` variance that underflows to exactly zero is told from a constant
-  series (whose correlation is `nan`) by the rows themselves. A very small recursive
-  `alpha` can also produce a nonzero EWM standard deviation and a defined correlation
-  when the weighted variance rounds to zero. `bias=False` applies the correction at the
-  wider scale for these weights. pandas 3.0.3's window correlations return `0.0` (`rolling`, values near
-  `1e100`), `inf` (values near `1e-100`) or `nan` (values near `1e160`) there.
+  `Series.corr`, `rolling(...).corr` and `ewm(...).corr` recover when a second moment nears the limits of the normal float range and clamp the rounded ratio. Whole-column correlation checks both sides, even if the product fits.
+  EWM distinguishes a nonconstant series whose variance rounds to zero from a constant series with undefined correlation. Very small recursive `alpha` can yield a nonzero standard deviation and a defined correlation even when the variance rounds to zero. `bias=False` applies the correction at the wider scale.
+  pandas 3.0.3's window correlations can return `0.0` (`rolling`, values near `1e100`), `inf` (near `1e-100`) or `nan` (near `1e160`) there.
+- **Unbiased EWM moments hold the previous result across missing rows.** With `ignore_na=False` the weights still decay, and the next observation uses the decayed weights.
 
 - **`count()` / `nunique()` return `int64`** with native NA in the warm-up
   region. pandas returns `float64` (NaN-padded) because numpy ints cannot hold
@@ -952,6 +943,7 @@ int64 is unconvertible for `astype('datetime64[...]')` likewise. The float32 ran
 is guarded the same way wherever a float64 value could enter a float32 column: text
 cast with `astype('float32')` raises for a number past it (`'1e40'`), and `clip` on
 a float32 column with a bound past it returns float64 — pandas gives `inf` in both.
+`clip` treats bool values as `0` and `1` and uses float64 for any bound outside those two values, with `NaN` for missing cells.
 
 `read_csv` never rounds an integer token either: a column whose integer tokens
 float64 cannot hold exactly (past int64, or past 2⁵³ next to a float token) is read

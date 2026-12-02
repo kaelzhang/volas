@@ -396,9 +396,9 @@ impl PySeries {
         col_to_series(&self.inner, self.inner.data().abs().map_err(pyerr)?)
     }
 
-    /// Clip values into `[lower, upper]` (either bound optional), dtype-preserving;
-    /// NaN stays NaN. An int column with a non-integral bound promotes to float
-    /// (pandas `clip`).
+    /// Clip values into `[lower, upper]` (either bound optional). A NaN bound
+    /// acts as absent. Bounds outside the column's dtype promote it to float64;
+    /// for bool the representable bounds are 0 and 1. Missing cells stay missing.
     #[pyo3(signature = (lower = None, upper = None))]
     pub(crate) fn clip(&self, lower: Option<f64>, upper: Option<f64>) -> PyResult<PySeries> {
         // an inverted interval (lower > upper) is a coding error -> fail-loud

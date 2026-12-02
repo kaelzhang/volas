@@ -855,25 +855,6 @@ fn bool_running(v: &[bool], or: bool) -> Vec<bool> {
         .collect()
 }
 
-/// Clamp a bool column (pandas `clip`): a `True` lower bound forces all true, a
-/// `False` upper bound forces all false, otherwise unchanged (bool has only the
-/// two values, so the bounds decide the whole column).
-fn clip_bool(v: &[bool], lo: Option<f64>, hi: Option<f64>) -> Vec<bool> {
-    let force_true = lo.is_some_and(|x| x != 0.0);
-    let force_false = hi == Some(0.0);
-    v.iter()
-        .map(|&b| {
-            if force_false {
-                false
-            } else if force_true {
-                true
-            } else {
-                b
-            }
-        })
-        .collect()
-}
-
 /// Mixed-dtype arithmetic retains the original checked-kernel path.
 fn float_kernel<T: Numeric>(a: &[T], b: &[T], op: BinOp) -> Vec<T> {
     binary_kernel(a, b, op, &Validity::dense()).expect("float arithmetic never overflows")

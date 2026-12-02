@@ -240,7 +240,8 @@ impl PyDataFrame {
     pub(crate) fn abs(&self) -> PyResult<PyDataFrame> {
         self.map_cols(|s| s.abs())
     }
-    /// Column-wise clip into `[lower, upper]` (pandas `clip`), dtype-preserving.
+    /// Column-wise clip into `[lower, upper]`, promoting columns whose dtype
+    /// cannot hold a bound to float64 (including bool bounds outside 0 and 1).
     #[pyo3(signature = (lower = None, upper = None))]
     pub(crate) fn clip(&self, lower: Option<f64>, upper: Option<f64>) -> PyResult<PyDataFrame> {
         // inverted interval (lower > upper) -> fail-loud, not silent.
