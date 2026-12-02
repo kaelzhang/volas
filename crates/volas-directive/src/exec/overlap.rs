@@ -182,7 +182,7 @@ pub(super) fn dispatch(
                 arg_usize(args, 0),
                 sub == Some("plus"),
                 ops.origin(),
-                ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand),
+                ops.all_finite(),
             ))
         }
         ("brar", Some("br")) => {
@@ -200,7 +200,7 @@ pub(super) fn dispatch(
         ("vr", _) => {
             let close = ops.f64(0, "close")?;
             let volume = ops.f64(1, "volume")?;
-            f64col(ind::vr(&close, &volume, arg_usize(args, 0), ops.origin()))
+            f64col(ind::vr_pass_with(&close, &volume, arg_usize(args, 0), ops.origin(), ops.all_finite(), &mut ()))
         }
         ("coppock", _) => {
             let c = close(0)?;
@@ -299,14 +299,12 @@ pub(super) fn dispatch(
             let close = ops.f64(2, "close")?;
             let n = arg_usize(args, 0);
             if sub == Some("on") {
-                f64col(ind::ttm_squeeze_on(
-                    &high,
-                    &low,
-                    &close,
+                f64col(ind::ttm_squeeze_on_with(
+                    [&high, &low, &close],
                     n,
-                    arg_f64(args, 1),
-                    arg_f64(args, 2),
+                    [arg_f64(args, 1), arg_f64(args, 2)],
                     ops.origin(),
+                    ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand),
                 ))
             } else {
                 f64col(ind::ttm_squeeze_momentum_with(&high, &low, &close, n, ops.origin(), ops.all_bounded()))

@@ -100,7 +100,7 @@ fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S]
                         out.push(sum.mean(pf));
                     }
                 }
-                states.record(end - 1, n, |out| Slide::append_components(out, [sum], period.min(end).saturating_sub(end - start), origin + end));
+                states.record(end - 1, n, |out| append_clean_state(out, sum, period, origin, end, start));
                 from = end;
             }
         } else { for i in start..n { slide_row!(i, src[i], { if i >= start + period { sum.sub(src[i - period]); } }); if i + 1 >= start + period { out.push(sum.mean(pf)); } } }
@@ -114,6 +114,65 @@ fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S]
         sma_careful::<false, S>(data, period, origin, states)
     }
 }
+}
+
+#[inline(always)]
+fn append_clean_state(out: &mut Vec<f64>, sum: Csum, period: usize, origin: usize, end: usize, start: usize) {
+    let bad = period.min(end).saturating_sub(end - start);
+    Slide::append_components(out, [sum], bad, origin + end);
+}
+
+/// Publish an SMA over a proven positive-zero suffix after its leading missing rows.
+/// The caller publishes only at ends past that prefix.
+pub(crate) fn sma_append_zero_state(out: &mut Vec<f64>, period: usize, origin: usize, end: usize, start: usize) {
+    append_clean_state(out, Csum::default(), period, origin, end, start);
+}
+
+volas_core::fma_dispatch! {
+/// Two internal SMAs with the same known leading NaN prefix.
+pub(crate) fn sma_internal_pair(
+    terms: [&[f64]; 2], period: usize, origin: usize, first: usize,
+) -> Vec<[f64; 2]> {
+    let [left, right] = terms;
+    let len = left.len();
+    if period == 0 || period > len.saturating_sub(first) {
+        return vec![[f64::NAN; 2]; len];
+    }
+    let divisor = period as f64;
+    let ready = first + period;
+    let mut out = Vec::with_capacity(len);
+    out.resize(ready - 1, [f64::NAN; 2]);
+    let (mut a, mut b) = (Csum::default(), Csum::default());
+    for (&x, &y) in left[first..ready].iter().zip(&right[first..ready]) {
+        a.add(x);
+        b.add(y);
+    }
+    out.push([a.mean(divisor), b.mean(divisor)]);
+    let entering = left[ready..].iter().zip(&right[ready..]);
+    let leaving = left[first..].iter().zip(&right[first..]);
+    for ((&x, &y), (&old_x, &old_y)) in entering.zip(leaving) {
+        a.add(x);
+        b.add(y);
+        a.sub(old_x);
+        b.sub(old_y);
+        out.push([a.mean(divisor), b.mean(divisor)]);
+    }
+    // Exactness is sticky. A missing, overflowing or inexact sum requires
+    // the independent passes' established recovery on each component.
+    if a.is_exact() && b.is_exact() {
+        out
+    } else {
+        sma_pair_checked([left, right], period, origin)
+    }
+}
+}
+
+#[cold]
+#[inline(never)]
+fn sma_pair_checked([left, right]: [&[f64]; 2], period: usize, origin: usize) -> Vec<[f64; 2]> {
+    let left = sma_internal(left, period, origin);
+    let right = sma_internal(right, period, origin);
+    left.into_iter().zip(right).map(|(a, b)| [a, b]).collect()
 }
 
 #[cold]

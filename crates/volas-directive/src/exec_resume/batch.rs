@@ -62,6 +62,13 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
             let x = close()?;
             KernelPass::run_marked(marks, |s| ind::crsi_pass_with(&x, p(0), p(1), p(2), ops.all_bounded(), s))
         }
+        ("asi", _) => {
+            let o = ops.f64(0, "open").ok()?;
+            let h = ops.f64(1, "high").ok()?;
+            let l = ops.f64(2, "low").ok()?;
+            let c = ops.f64(3, "close").ok()?;
+            KernelPass::run_marked(marks, |s| ind::asi_pass(&o, &h, &l, &c, arg_f64(cmd.args, 0), s))
+        }
         ("stochrsi", _) => stochrsi(ops, cmd, marks),
         ("stoch_momentum", _) => {
             let h = ops.f64(0, "high").ok()?;
@@ -151,7 +158,7 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
             KernelPass::run_marked(marks, |s| match cmd.name {
                 "correl" => ind::correl_pass(&x, &y, p(0), origin, s),
                 "beta" => ind::beta_pass(&x, &y, p(0), origin, s),
-                _ => ind::vr_pass(&x, &y, p(0), origin, s),
+                _ => ind::vr_pass_with(&x, &y, p(0), origin, ops.all_finite(), s),
             })
         }
         ("imi", _) => {

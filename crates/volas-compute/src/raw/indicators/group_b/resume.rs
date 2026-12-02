@@ -118,19 +118,19 @@ pub(super) fn wvad_wide([o, h, l, c, v]: [f64; 5]) -> f64 {
 /// per-row term rule, [`missing::terms`]): a comparison with a missing close would read
 /// as a flat day.
 #[inline]
-pub(super) fn vr_volumes(close: &[f64], volume: &[f64], i: usize) -> [f64; 3] {
+pub(super) fn vr_volumes<const COMPLETE: bool>(close: &[f64], volume: &[f64], i: usize) -> [f64; 3] {
     if i == 0 {
         return [f64::NAN; 3];
     }
     let (c, prev, v) = (close[i], close[i - 1], volume[i]);
-    let split = if c > prev {
-        [v, 0.0, 0.0]
-    } else if c < prev {
-        [0.0, v, 0.0]
-    } else {
-        [0.0, 0.0, v]
-    };
-    missing::terms(&[c, prev, v], split)
+    use std::hint::select_unpredictable;
+    let (up, down) = (c > prev, c < prev);
+    let split = [
+        select_unpredictable(up, v, 0.0),
+        select_unpredictable(down, v, 0.0),
+        select_unpredictable(!(up | down), v, 0.0),
+    ];
+    if COMPLETE { split } else { missing::terms(&[c, prev, v], split) }
 }
 
 /// BRAR BR's per-bar `[max(0, H − Cᵧ), max(0, Cᵧ − L)]` at `i` (`Cᵧ` the prior close; NaN
@@ -342,7 +342,7 @@ pub fn vr_step(close: &[f64], volume: &[f64], n: usize, row: usize, state: &[f64
     }
     let mut means = [0.0; 3];
     for (k, mean) in means.iter_mut().enumerate() {
-        let term = |j: usize| vr_volumes(close, volume, j)[k];
+        let term = |j: usize| vr_volumes::<false>(close, volume, j)[k];
         *mean = kernels::sma_internal_step(n, row, term, &state[k * S..(k + 1) * S], &mut next[k * S..(k + 1) * S])?;
     }
     Some(super::vr_of(means, n, row, close, volume))
