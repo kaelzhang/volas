@@ -262,6 +262,45 @@ def test_relative_vigor_does_not_round_weighted_price_differences_before_the_rat
     _assert_last(data, 'relative_vigor:1', 1., exact=True)
 
 
+@pytest.mark.parametrize('directive,warmup', [('relative_vigor:1', 3), ('relative_vigor.signal:1', 6)])
+@pytest.mark.parametrize('path', ['exec', 'cache', 'single-append', 'batch-append', 'restore'])
+def test_relative_vigor_recovers_cancellation_with_in_band_prices(directive, warmup, path):
+    # At row 7 the ordinary weighted sum rounds (1 + 2*big - 2*big + 0) to zero.
+    # Both exact sums are 1, so the RVI and its fully warmed signal are 1.
+    big = 2. ** 54
+    values = np.array([2., 2., 2., 2., 0., -big, big, 1., 2., 2., 2.])
+    zeros = np.zeros_like(values)
+    data = dict(open=zeros, high=values, low=zeros, close=values)
+
+    def frame(start, end=None):
+        return DataFrame({name: column[start:end] for name, column in data.items()})
+
+    expected = np.array([np.nan] * warmup + [1.] * (len(values) - warmup))
+    if path == 'exec':
+        assert_exact(_run(data, directive), expected)
+        return
+    if path == 'cache':
+        live = frame(0)
+    elif path == 'single-append':
+        live = frame(0, 7)
+        live[directive]
+        for i in range(7, len(values)):
+            live.append({name: float(column[i]) for name, column in data.items()})
+            assert_exact(live[directive].to_numpy(dtype='float64'), expected[:i + 1])
+    elif path == 'batch-append':
+        live = frame(0, 6)
+        live[directive]
+        live.append(frame(6))
+    else:
+        live = frame(0, 8)
+        live[directive]
+        live = pickle.loads(pickle.dumps(live))
+        live.append(frame(8))
+        # A restored signal state must carry the recovered row into the next windows.
+        assert_exact(live[directive].to_numpy(dtype='float64')[8:], expected[8:])
+    assert_exact(live[directive].to_numpy(dtype='float64'), expected)
+
+
 @pytest.mark.parametrize('method, expected', [('std', 7.442974654445252e-164), ('corr', 1.)])
 def test_exponentially_weighted_moments_retain_decayed_magnitudes(method, expected):
     prices = np.array([0.] + [1e-100] * 420)

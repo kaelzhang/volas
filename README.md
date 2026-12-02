@@ -275,6 +275,9 @@ The complete directive reference lives in [INDICATORS.md](https://github.com/kae
 covers Volas-exclusive indicators, built-in statistical commands, and
 TA-Lib-compatible directives.
 
+`relative_vigor` recovers ratios lost to cancellation in both weighted means during batch
+calculation and append. [Relative Vigor Index](docs/indicators-volas.md#user-content-indicator-relative_vigor)
+
 # Contributing & feedback
 
 Issues, indicator requests, benchmark challenges, and PRs are welcome — see

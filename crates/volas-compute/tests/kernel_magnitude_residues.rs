@@ -1,5 +1,6 @@
 use volas_compute::raw::indicators::{
     adosc_final_state, adosc_resume, candle_pattern_with_input_fact, cdl_morningstar, kdj_resume,
+    relative_vigor, relative_vigor_pass_with, relative_vigor_signal, relative_vigor_signal_pass_with,
     stoch_momentum, stoch_momentum_final_state, stoch_momentum_pass, stoch_momentum_resume,
     CandlePattern, KdjLine,
 };
@@ -8,6 +9,43 @@ use volas_core::missing::{InputFact, INPUT_MAGNITUDE_FLOOR, INPUT_MAGNITUDE_LIMI
 
 fn bits(values: &[f64]) -> Vec<u64> {
     values.iter().map(|x| x.to_bits()).collect()
+}
+
+#[test]
+fn raw_and_in_band_relative_vigor_recover_the_same_weighted_cancellation() {
+    let big = 2.0_f64.powi(54);
+    let prices = [2.0, 2.0, 2.0, 2.0, 0.0, -big, big, 1.0];
+    let zeros = [0.0; 8];
+    let raw = relative_vigor(&zeros, &prices, &zeros, &prices, 1, 0);
+    let bounded = relative_vigor_pass_with(&zeros, &prices, &zeros, &prices, 1, 0, true, &mut ());
+    assert_eq!(bits(&raw[3..]), [1.0_f64.to_bits(); 5], "raw");
+    assert_eq!(bits(&bounded[3..]), bits(&raw[3..]), "in band");
+}
+
+#[test]
+fn in_band_relative_vigor_signal_publishes_the_recovered_value() {
+    let big = 2.0_f64.powi(54);
+    let prices = [2.0, 2.0, 2.0, 2.0, 0.0, -big, big, 1.0];
+    let zeros = [0.0; 8];
+    let raw = relative_vigor_signal(&zeros, &prices, &zeros, &prices, 1, 0);
+    let mut states = States::default();
+    let bounded = relative_vigor_signal_pass_with(&zeros, &prices, &zeros, &prices, 1, 0, true, &mut states);
+    assert_eq!(bits(&raw[6..]), [1.0_f64.to_bits(); 2], "raw");
+    assert_eq!(bits(&bounded[6..]), bits(&raw[6..]), "in band");
+    let state = states.after.unwrap();
+    assert_eq!(bits(&state[state.len() - 3..]), [1.0_f64.to_bits(); 3]);
+}
+
+#[test]
+fn in_band_relative_vigor_preserves_flat_windows_and_infinite_quotients() {
+    let zeros = [0.0; 9];
+    let close = [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let bounded = relative_vigor_pass_with(&zeros, &zeros, &zeros, &close, 1, 0, true, &mut ());
+    assert!(bounded[..3].iter().all(|x| x.is_nan()));
+    assert_eq!(bits(&bounded[3..7]), [f64::INFINITY.to_bits(); 4]);
+    assert!(bounded[7..].iter().all(|x| x.is_nan()));
+    let no_period = relative_vigor_pass_with(&zeros, &zeros, &zeros, &close, 0, 0, true, &mut ());
+    assert!(no_period.iter().all(|x| x.is_nan()));
 }
 
 #[test]

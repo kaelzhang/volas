@@ -102,12 +102,38 @@ fn rvi_line(prices: [&[f64]; 4], n: usize,
         smooth_differences::<false>(&mut terms);
     }
     let line = if bounded {
-        kernels::sma_internal_pair(&terms, n, origin, 3, states, |[a, b]| a / b)
+        let mut line = kernels::sma_internal_pair(&terms, n, origin, 3, states, |[a, b]| a / b);
+        // In-band means are finite and either normal or zero after warm-up.
+        // The fused quotient is final except for NaNs caused by two zero means.
+        let first = if n == 0 { line.len() } else { n.saturating_add(2).min(line.len()) };
+        if volas_core::missing::any_missing(&line[first..]) {
+            rvi_recover_cancellation(&mut line[first..], prices, n, first);
+        }
+        line
     } else {
         let means = kernels::sma_internal_pair(&terms, n, origin, 3, states, |pair| pair);
         rvi_settle(means, prices, n)
     };
     (line, bounded)
+}
+
+#[cold]
+#[inline(never)]
+fn rvi_recover_cancellation(line: &mut [f64], prices: [&[f64]; 4], n: usize, first: usize) {
+    let [open, high, low, close] = prices;
+    let mut flat_through = 0;
+    for (offset, ratio) in line.iter_mut().enumerate() {
+        if ratio.is_nan() {
+            let row = first + offset;
+            let start = row - (n + 2);
+            // A run of genuinely flat windows only needs to inspect each bar once.
+            if (start.max(flat_through)..=row).all(|i| close[i] == open[i] && high[i] == low[i]) {
+                flat_through = row + 1;
+            } else {
+                *ratio = rvi_ratio([0.0; 2], prices, n, row);
+            }
+        }
+    }
 }
 
 fn smooth_differences<const FINITE: bool>(terms: &mut [[f64; 2]]) {
