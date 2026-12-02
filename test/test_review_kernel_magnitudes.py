@@ -236,6 +236,56 @@ def test_center_of_gravity_keeps_a_subnormal_sum_after_large_cancellation():
     _assert_last(_bars([Q, 1e308, -1e308]), 'cog:3', -np.inf, exact=True)
 
 
+def test_center_of_gravity_keeps_a_zero_sum_after_large_cancellation():
+    _assert_last(_bars([Q, -Q, 1e308, -1e308]), 'cog:4', np.nan, exact=True)
+
+
+@pytest.mark.parametrize('period', [3, 10, 30])
+@pytest.mark.parametrize('exponent', range(1012, 1018))
+@pytest.mark.parametrize('path', ['exec', 'cache', 'append'])
+def test_center_of_gravity_preserves_scale(period, exponent, path):
+    close = np.random.default_rng(42).uniform(80., 100., 64)
+    directive = f'cog:{period}'
+    expected = _run({'close': close}, directive)
+    large = np.ldexp(close, exponent)
+    if path == 'exec':
+        actual = _run({'close': large}, directive)
+    elif path == 'cache':
+        actual = DataFrame({'close': large})[directive].to_numpy(dtype='float64')
+    else:
+        prefix = period - 1
+        live = DataFrame({'close': large[:prefix]})
+        live[directive]
+        for price in large[prefix:]:
+            live.append({'close': float(price)})
+            live[directive]
+        actual = live[directive].to_numpy(dtype='float64')
+    assert_exact(actual, expected, directive)
+
+
+def test_center_of_gravity_recovers_a_denominator_overflow_with_finite_numerator():
+    close = np.array([-5 / 8, 15 / 16, 7 / 4, 1 / 16])
+    directive = 'cog:3'
+    expected = _run({'close': close}, directive)
+    large = {'close': np.ldexp(close, 1023)}
+    assert_exact(_run(large, directive), expected, directive)
+    _assert_paths_match(directive, large, expected, prefix=3)
+
+
+@pytest.mark.parametrize('period, seed', [(10, 5), (30, 2)])
+def test_center_of_gravity_keeps_weight_rounding_in_a_mixed_scale_window(period, seed):
+    close = np.random.default_rng(seed).uniform(80., 100., period)
+    close[0] = 0.
+    directive = f'cog:{period}'
+    expected = _run({'close': close}, directive)
+    large = np.ldexp(close, 1017)
+    # This price cannot survive lowering and is too small to change either rounded sum.
+    large[0] = Q
+    data = {'close': large}
+    assert_exact(_run(data, directive), expected, directive)
+    _assert_paths_match(directive, data, expected, prefix=period - 1)
+
+
 def test_marubozu_keeps_the_subnormal_shadow_threshold():
     prices = np.array([2 * Q] * 10 + [20 * Q] * 2)
     data = dict(open=np.zeros(12), low=np.zeros(12), high=prices, close=prices)

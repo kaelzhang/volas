@@ -545,8 +545,12 @@ pub fn cog_pass<S: crate::pass::StateSink>(close: &[f64], period: usize, _origin
     }
     let mut state = [0.0; COG_STATE];
     for (i, o) in out.iter_mut().enumerate() {
-        *o = cog_row(close, period, i, &mut state);
-        states.record(i, n, |out| out.extend_from_slice(&state));
+        // The pass has seen exactly i rows. Encode that count only for snapshots.
+        *o = cog_row(close, period, i, i, &mut state);
+        states.record(i, n, |out| {
+            state[5] = (i + 1).min(period + 1) as f64;
+            out.extend_from_slice(&state);
+        });
     }
     out
 }
@@ -566,26 +570,25 @@ volas_core::fma_dispatch! {
 /// The sums are exact and the weighted terms enter and leave exactly (see
 /// [`crate::accum`]), so a window whose prices sum to zero reads exactly zero (`NaN`).
 #[inline]
-fn cog_row(close: &[f64], period: usize, i: usize, st: &mut [f64; COG_STATE]) -> f64 {
+fn cog_row(close: &[f64], period: usize, i: usize, seen: usize, st: &mut [f64; COG_STATE]) -> f64 {
+    let price = |j| close[j];
     let sum_at = |k: usize| Csum::from_state(&st[2 * k..2 * k + 2]).unwrap_or_default();
     let (mut num, mut den) = (sum_at(0), sum_at(1));
-    let (bad, seen, valid) = (st[4], st[5], st[6]);
-    let (mut bad, seen) = (bad as usize, seen as usize);
+    let mut bad = st[4] as usize;
     let pf = period as f64;
     if crate::missing::is_missing(close[i]) {
         bad += 1;
     }
-    let full = seen + 1 >= period;
-    if full && seen + 1 > period && crate::missing::is_missing(close[i - period]) {
+    if seen >= period && crate::missing::is_missing(close[i - period]) {
         bad -= 1;
     }
-    let mut valid = valid != 0.0;
-    let value = if !full {
+    let mut valid = st[6] != 0.0;
+    let value = if seen < period - 1 {
         f64::NAN
     } else if bad > 0 {
         valid = false;
-        let [num, den] = cog_sums(close, i, period);
-        cog_value(num, den)
+        let [num, den] = cog_sums(price, i, period);
+        cog_value(num.value(), den.value())
     } else {
         // Re-anchoring at an absolute position, or when a slid sum went inexact, is
         // re-seeding the window (see `crate::accum`).
@@ -599,17 +602,21 @@ fn cog_row(close: &[f64], period: usize, i: usize, st: &mut [f64; COG_STATE]) ->
             den.add(close[i]);
         }
         if !(slid && num.is_exact() && den.is_exact()) {
-            [num, den] = cog_sums(close, i, period);
+            [num, den] = cog_sums(price, i, period);
             valid = true;
         }
-        let value = cog_value(num, den);
-        // finite prices whose weighted sum left the range: their window lowered into it
-        if value.is_finite() { value } else { cog_wide(close, i, period) }
+        let (n, d) = (num.value(), den.value());
+        // An overflowing denominator can yield a finite zero. Check the sums
+        // before dividing, including a zero denominator from an inexact sum.
+        if (n.is_finite() & d.is_finite()) && (d != 0.0 || den.is_exact()) {
+            cog_value(n, d)
+        } else {
+            cog_recover(close, i, period)
+        }
     };
     num.write_state(&mut st[0..2]);
     den.write_state(&mut st[2..4]);
     st[4] = bad as f64;
-    st[5] = (seen + 1).min(period.saturating_add(1)) as f64;
     st[6] = f64::from(u8::from(valid));
     value
 }
@@ -617,10 +624,9 @@ fn cog_row(close: &[f64], period: usize, i: usize, st: &mut [f64; COG_STATE]) ->
 
 /// `-num / den`, `NaN` for a window whose prices sum to zero.
 #[inline]
-fn cog_value(num: Csum, den: Csum) -> f64 {
-    let d = den.value();
-    if d != 0.0 {
-        -num.value() / d
+fn cog_value(num: f64, den: f64) -> f64 {
+    if den != 0.0 {
+        -num / den
     } else {
         f64::NAN
     }
@@ -631,24 +637,35 @@ fn cog_value(num: Csum, den: Csum) -> f64 {
 /// slide's loop.
 #[cold]
 #[inline(never)]
-fn cog_sums(close: &[f64], i: usize, period: usize) -> [Csum; 2] {
-    let price = |j: usize| close[j];
-    Csum::settle(cog_seed(price, i, period), || cog_seed(price, i, period))
+fn cog_sums(price: impl Fn(usize) -> f64, i: usize, period: usize) -> [Csum; 2] {
+    Csum::settle(cog_seed(&price, i, period), || cog_seed(&price, i, period))
 }
 
-/// Read the clean window's ratio before rounding either sum to float64.
+/// Fit at most `period` prices of at most `period` units of weight each, then
+/// round the two sums and divide in the same order as the ordinary path.
 #[cold]
 #[inline(never)]
-fn cog_wide(close: &[f64], i: usize, period: usize) -> f64 {
-    use crate::range::{wide_average, Wide};
+fn cog_recover(close: &[f64], i: usize, period: usize) -> f64 {
+    use crate::range::{Wide, exponent, fit, shift, wide_average};
 
-    let prices = (0..period).map(|age| Wide::of(close[i - age]));
-    let den = wide_average(prices.clone(), 1);
+    let scale = fit(period) * fit(period);
+    let inverse = 1.0 / scale;
+    let prices = (0..period).map(|age| close[i - age]);
+    if prices.clone().all(|p| (p * scale) * inverse == p) {
+        let [num, den] = cog_sums(|j| close[j] * scale, i, period);
+        return cog_value(num.value(), den.value());
+    }
+
+    // An input lost on lowering can survive cancellation. Lower each product
+    // at its own scale and keep both words until the wide sums are rounded.
+    let den = wide_average(prices.clone().map(Wide::of), 1);
     if den.is_zero() { return f64::NAN; }
-    let num = wide_average(prices.enumerate().map(|(age, price)| {
-        Wide::of(-((age + 1) as f64)).mul(price)
+    let num = wide_average(prices.enumerate().flat_map(|(age, price)| {
+        let power = exponent(price);
+        let (hi, lo) = crate::accum::two_prod((age + 1) as f64, shift(price, -power));
+        [Wide::new(hi, power), Wide::new(lo, power)]
     }), 1);
-    num.div(den).value()
+    -num.div(den).value()
 }
 
 volas_core::fma_dispatch! {
@@ -685,7 +702,8 @@ pub fn cog_step(close: &[f64], period: usize, row: usize, state: &[f64], next: &
     if bad == 0 && seen >= period && crate::missing::is_missing(close[row - period]) {
         return None;
     }
-    let value = cog_row(close, period, row, &mut st);
+    let value = cog_row(close, period, row, seen, &mut st);
+    st[5] = (seen + 1).min(period.saturating_add(1)) as f64;
     next.copy_from_slice(&st);
     Some(value)
 }
