@@ -246,8 +246,8 @@ impl PyDataFrame {
         Ok(Fresh { frame: &self.inner, start, len, view: std::cell::OnceCell::new() })
     }
 
-    /// The freshness rule shared by the read gate and the write path (`write_cells`).
-    fn require_fresh(&self) -> PyResult<()> {
+    /// The freshness rule shared by the read gate and the write paths.
+    pub(crate) fn require_fresh(&self) -> PyResult<()> {
         match self.inner.stale_cause() {
             None => Ok(()),
             Some(cause) => Err(PyValueError::new_err(format!(
@@ -497,7 +497,8 @@ impl PyDataFrame {
     /// here once. All or nothing: the whole batch is checked before the first write
     /// ([`DataFrame::check_writes`]), then lands in O(cells written)
     /// ([`DataFrame::write_cells`]: a written cached column becomes plain data, every
-    /// other one goes stale). A write selecting no row changes nothing.
+    /// other one goes stale). Indexers supply valid, distinct column positions.
+    /// A write selecting no row changes nothing.
     ///
     /// On a time-frame frame the writes go through its one write entry
     /// ([`TfState::write`]): the open period follows the forming cells they leave — or
@@ -505,18 +506,30 @@ impl PyDataFrame {
     pub(crate) fn write_cells(&mut self, writes: Vec<(usize, Vec<usize>, Column)>) -> PyResult<()> {
         self.require_fresh()?;
         let start = self.logical_range().0;
+        let mut introduced = Vec::new();
         let writes = writes
             .into_iter()
-            .map(|(col, rows, values)| CellWrite { col, rows: rows.into_iter().map(|r| r + start).collect(), values })
+            .map(|(col, rows, values)| {
+                if !rows.is_empty() {
+                    let name = self.inner.names()[col].as_str();
+                    if self.inner.is_computed(name) {
+                        introduced.push(name);
+                    }
+                }
+                CellWrite { col, rows: rows.into_iter().map(|r| r + start).collect(), values }
+            })
             .collect();
+        self.check_new_data_columns(&introduced)?;
+        let converts_cached_columns = !introduced.is_empty();
         let writes = self.inner.check_writes(writes).map_err(pyerr)?;
         match self.tf.as_mut() {
-            Some(tfs) => tfs.write(TfWrite::Cells(writes)),
-            None => {
-                writes.land();
-                Ok(())
-            }
+            Some(tfs) => tfs.write(TfWrite::Cells(writes))?,
+            None => writes.land(),
         }
+        if converts_cached_columns {
+            self.prune_window_declarations();
+        }
+        Ok(())
     }
 
     /// `df[row_mask] = v`: set every column's True rows to the scalar, keeping each

@@ -6,7 +6,7 @@ use volas_core::DataFrame;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use crate::PyDataFrame;
+use crate::{bound_directive, PyDataFrame};
 
 #[inline]
 pub(crate) fn data_identity(name: &str) -> Cow<'_, str> {
@@ -91,9 +91,54 @@ impl PyDataFrame {
         frame.names().iter().find(|actual| !frame.is_computed(actual) && data_identity(actual) == canonical).cloned()
     }
 
-    pub(crate) fn check_data_owner(&self, name: &str) -> PyResult<()> {
+    /// Admit the distinct labels this write introduces as data, including cached
+    /// columns it converts to data. Only caches that survive the write can conflict.
+    pub(crate) fn check_new_data_columns(&self, introduced: &[&str]) -> PyResult<()> {
+        if introduced.is_empty() {
+            return Ok(());
+        }
         Self::validate_data_names(self.inner.names().iter()
-            .filter(|n| n.as_str() != name && !self.inner.is_computed(n))
-            .map(String::as_str).chain(std::iter::once(name)))
+            .filter(|n| !self.inner.is_computed(n))
+            .map(String::as_str).chain(introduced.iter().copied()))?;
+        let surviving: Vec<_> = self.inner.names().iter().filter_map(|cached| {
+            let directive = self.inner.computed_directive(cached)?;
+            (!introduced.contains(&cached.as_str())).then_some((cached, bound_directive(directive)))
+        }).collect();
+        if surviving.is_empty() {
+            return Ok(());
+        }
+        for &name in introduced {
+            let canonical = data_identity(name);
+            let mut users = Vec::new();
+            for &(cached, directive) in &surviving {
+                if volas_directive::uses_command_shadow(directive, &canonical) {
+                    users.push(format!("'{cached}'"));
+                }
+            }
+            if users.is_empty() {
+                continue;
+            }
+            let (which, verb, them) = if users.len() == 1 {
+                (
+                    format!("the cached directive {}", users[0]),
+                    "uses",
+                    "the cached directive",
+                )
+            } else {
+                (
+                    format!("the cached directives {}", users.join(", ")),
+                    "use",
+                    "the cached directives",
+                )
+            };
+            return Err(PyValueError::new_err(format!(
+                "cannot add column '{name}': {which} {verb} the built-in command '{command}' under \
+                 that name. Rename the new column, or drop {them} first — \
+                 df.drop([{list}], axis=1).",
+                command = canonical,
+                list = users.join(", ")
+            )));
+        }
+        Ok(())
     }
 }

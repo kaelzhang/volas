@@ -331,9 +331,9 @@ shares it), and a label is found by a binary search over an ordered index — on
 time-frame or windowed frame alike. Three writes do cost time in the length: a write
 into a `str` column rebuilds the column's contiguous text bytes; a boolean-mask write
 reads its whole mask, one flag per row; and on a windowed frame a label-slice write
-(`df.loc['a':'b', col] = v`) first lays out the visible rows' labels. Like a bulk read, a write raises while a cached directive column is stale; a mask that
-selects no row changes nothing. On a bounded (`window=`) frame a whole-column assignment
-writes the visible rows only and keeps the hidden margin's history (see
+(`df.loc['a':'b', col] = v`) first lays out the visible rows' labels. Like a bulk read, a cell write requires fresh cached columns.
+A selection with no rows leaves the frame unchanged. On a bounded (`window=`) frame, whole-column assignment
+writes the visible rows only and keeps the hidden margin's history. Overwriting a cached column in a window requires fresh cached columns. Call `fulfill()` first (see
 [Bounded rolling window](dataframe-api.md#bounded-rolling-window)).
 
 <!-- doc-example: setup
@@ -370,9 +370,10 @@ read as bare numbers.
 Writing a fractional value into an integer column **raises** — the int dtype is
 kept, and a lossy write errors rather than silently widening to float (see
 [Differences from pandas](https://github.com/kaelzhang/volas/blob/main/PANDAS-DIFFERENCES.md); writing `volas.NA` / `None`
-keeps the int dtype and marks the cell missing). Writing into a cached directive
-column drops its cached status, so a later `fulfill()` can never silently
-overwrite your edit.
+keeps the int dtype and marks the cell missing). Any assignment to a cached directive
+column turns it into ordinary data. If the new data name shadows a built-in command
+used by a cached directive that would survive the assignment, the entire write raises
+`ValueError`. A single write may turn both the command column and its cached users into data.
 
 ## Missing values (`volas.NA`)
 

@@ -264,7 +264,7 @@ for bar in feed:            # 可以永远运行；内存不增长
 
 #### `ready`——窗口是否已预热？
 
-`ready`（一个 property）只有在每个声明的 directive 在每个可见行上都已度过预热期时才为 `True`，预热按它读取的完整（非缺失）行计数：每个声明列的第一个值位于第一个可见行或之前。它在每次 append 时以 O(1) 维护；读取新鲜值仍是读取方的职责（先 `fulfill()`）。不声明任何 directive 的 frame（int 形式的 `max_lookback`）恒为 `True`。请用它来 gate 你的推理 / 训练。
+`ready` 只有在仍声明的每个 directive 在每个可见行上都已度过预热期时才为 `True`，预热按它读取的完整（非缺失）行计数。声明列被成功覆盖为数据列后会退出这项检查。如果没有剩余声明，`ready` 恒为 `True`。它在每次 append 时以 O(1) 维护；读取新鲜值前仍需 `fulfill()`。
 
 ```py
 wf = DataFrame(seed, time_frame='15m', window=30, max_lookback=['atr:14'])
@@ -290,7 +290,7 @@ ValueError: cannot compute 'ema:10' on this windowed frame: each of its values d
 
 递归 `mavp` 的检查点会保留尚未使用的周期，有限价格的中间计算溢出时也可精确续算。参见[检查点与刷新成本](docs/directives.md#refresh-cost)。
 
-整列赋值（`wf['x'] = values`，标量、数组或与可见行对齐的 Series）只写入可见行：隐藏 margin 保留它持有的历史——即该列自己的值，精确转换为新值的 dtype（无法精确容纳的值，包括 `float32` 舍入，会抛出 `TypeError`），新列则为缺失值。
+整列赋值（`wf['x'] = values`，标量、数组或与可见行对齐的 Series）只写入可见行。隐藏余量中的历史精确转换为新值的 dtype，无法精确容纳时抛出 `TypeError`，新列的隐藏行填为缺失。若有缓存 directive 已过期，覆盖窗口中的缓存列前须先调用 `fulfill()`。
 
 由另一个 frame 的尾部构造的窗口（`DataFrame(df.iloc[-50:], window=..., ...)`）会从该尾部携带的状态继续其中的递归列：append 时精确。它的检查点与前导行保留了所需的历史，因此写入可见行之后仍能精确重算。
 
@@ -843,7 +843,7 @@ df.loc[df['close'] > df['open'], 'signal'] = 1.0   # 掩码列赋值
 
 零维 NumPy `MaskedArray` 整列广播时保留 dtype 和掩码。掩蔽标量在单元格写入、替换和填充时按缺失值处理；作为运算操作数、位置或时间戳时也绝不读取其被屏蔽的值。
 
-把小数写入整数列会**报错**：int dtype 会被保留，有损写入会失败，而不是静默扩宽为 float（见[与 pandas 的差异](PANDAS-DIFFERENCES.md)；写入 `volas.NA` / `None` 会保持 int dtype，并把该单元格标为缺失）。如果写入已缓存的 directive 列，该列会失去缓存状态，因此后续 `fulfill()` 绝不会静默覆盖你的修改。
+把小数写入整数列时会报错，写入 `volas.NA` / `None` 时保留 int dtype 并将单元格标为缺失。写入已缓存的 directive 列会将其转为数据列。如果新数据列的名称会遮蔽本次写入后仍由其他缓存 directive 使用的内建命令，则整次写入抛出 `ValueError`。同一批写入可以同时把命令列和使用它的缓存列转为数据列。
 
 ## 时区
 
