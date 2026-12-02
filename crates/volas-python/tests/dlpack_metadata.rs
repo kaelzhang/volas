@@ -67,3 +67,29 @@ fn the_shape_points_into_the_handed_over_allocation() {
         assert!(weak.upgrade().is_none());
     }
 }
+
+/// A consumer holding the tensor through a reference to its ABI struct — as a Rust
+/// consumer does — hands the deleter a pointer whose provenance spans that struct
+/// alone. The deleter recovers the owning allocation through `manager_ctx`, the
+/// producer's own handle, never by widening the consumer's pointer (run under Miri,
+/// widening it to free the whole allocation is undefined behaviour).
+#[test]
+fn the_deleter_frees_through_the_producer_handle() {
+    let dtype = DLDataType { code: 2, bits: 64, lanes: 1 };
+    for versioned in [false, true] {
+        let keepalive: Arc<dyn Any + Send + Sync> = Arc::new(());
+        let weak = Arc::downgrade(&keepalive);
+        let pointer = managed_tensor(std::ptr::null_mut(), dtype, 7, keepalive, versioned, false);
+        unsafe {
+            if versioned {
+                let tensor = &mut *pointer.cast::<DLManagedTensorVersioned>();
+                assert_eq!((tensor.version.major, tensor.version.minor), (1, 0));
+                (tensor.deleter.unwrap())(tensor);
+            } else {
+                let tensor = &mut *pointer.cast::<DLManagedTensor>();
+                (tensor.deleter.unwrap())(tensor);
+            }
+        }
+        assert!(weak.upgrade().is_none());
+    }
+}

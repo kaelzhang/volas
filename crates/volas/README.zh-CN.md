@@ -71,13 +71,15 @@ assert_eq!(close.as_f64(), Some(&[10.5, 10.5, 13.0][..])); // 借用切片（仅
 
 Rust 写入会在发布前检查完整选择：`Column::scatter` 检查位置和值数量，`DataFrame::append` 在提交前检查 schema、值和一份索引接纳计划；`OpenPeriod::push` 复用相同的受检追加。已聚合行通过 `check_folded_row(...).land()` 发布，原始追加及聚合提交 helper 为私有。`Series::from_column` 和 `DataFrame::from_columns` 根据接纳的形状构建受检位置索引；NumPy 与 DLPack 导出由 Column owner 完成一次类型分派。
 
-组合式实时 fold 使用不可伪造的 `FoldLayout`、`AdmittedBars`、`TimedBar` 与 `OpenBar` 凭证：schema、位置与浮点 fold 不失败的结论接纳一次，周期 key 计算一次，下游消费凭证；schema 变更使旧计划失效，独立受检写入口保留。单条替换消费不增长索引的凭证，Range 延长仅执行一次常数时间受检步骤。DLPack tensor、shape 和 keepalive 共用一份分配；Series factory 继承物理列存储的长度可表示性，任意独立位置长度仍需受检；源缓存列若属于目标的数据列，会按普通值接纳，源计算身份与历史不会进入 open period。
+组合式实时 fold 使用不可伪造的 `volas_core::FoldLayout`、`volas_core::AdmittedBars`、`volas_time::TimedBar` 与 `volas_time::OpenBar` 凭证：schema、位置与浮点 fold 不失败的结论接纳一次，周期 key 计算一次，下游消费凭证；schema 变更使旧计划失效，独立受检写入口保留。单条替换消费不增长索引的凭证，Range 延长仅执行一次常数时间受检步骤。DLPack tensor、shape 和 keepalive 共用一份分配；Series factory 继承物理列存储的长度可表示性，任意独立位置长度仍需受检；源缓存列若属于目标的数据列，会按普通值接纳，源计算身份与历史不会进入 open period。
 
-单元格 fold 经 `Column::check_fold_cell` / `check_reduced_cell` 接纳，已有目标的完整归约经 `check_reduction` 接纳；返回的凭证绑定原目标，通过 `land()` 完成检查和提交，原始 fold 提交方法为私有。运行中聚合对象经 `check_push(bar, resent).land()` 接纳单条 fine bar，并检查 schema、周期与重发时间；`check_restart(bar, &spec)` 只归约一次新周期首条 bar，可先追加其 `current()`，再以 `land()` 发布 restart。
+单元格 fold 经 `Column::check_fold_cell` / `check_reduced_cell` 接纳，操作参数为 `volas_core::CombineOp`（可由 `volas::time::Agg::as_combine_op` 获得）。已有目标的完整归约经 `check_reduction` 接纳；返回的凭证绑定原目标，通过 `land()` 完成检查和提交，原始 fold 提交方法为私有。运行中聚合对象经 `check_push(bar, resent).land()` 接纳单条 fine bar，并检查 schema、周期与重发时间；`check_restart(bar, &spec)` 只归约一次新周期首条 bar，可先追加其 `current()`，再以 `land()` 发布 restart。
 
 Rust 归约接纳保存不可变位置切片或拥有型 Range，不能依赖任意 Clone 迭代器。`RowGroups::new` / `from_offsets` 一次验证分组数量、非空及每个位置；不可变凭证经 `groups.reduce(&column, op)` / `groups.reduce_with_spare(&column, op, spare_rows, spare_bytes)` 可供同一已接纳源高度的各列复用。密集选择复用输入有限性事实，稀疏选择不会扫描整列。
 
-`DataFrame::set_computed_column` 一次安装列值和 computed 身份；`FoldLayout::admit_cached` 一次选择并接纳缓存 schema，`AdmittedBar::prepare_append_cached` / `prepare_checkpoint` 返回持有目标独占借用的提交计划。列值缓冲区和 validity 的增长容量先准备完毕，随后才发布索引、替换值和缓存游标。
+`DataFrame::set_computed_column` 一次安装列值和 computed 身份；`volas_core::FoldLayout::admit_cached` 一次选择并接纳缓存 schema，`volas_core::AdmittedBar::prepare_append_cached` / `prepare_checkpoint` 返回持有目标独占借用的提交计划。列值缓冲区和 validity 的增长容量先准备完毕，随后才发布索引、替换值和缓存游标。
+
+`DataFrame::set_computed` 只标记已有列，传入未知列名时保持 frame 原样。通过 `with_continuation` 恢复计算列身份会使旧的 fold 布局失效。`check_forming_fold`、`check_refold` 和 `refold_forming_row` 要求目标为最后一行。`PeriodAggregate::restart_bar` 要求沿用当前聚合器的列名、列顺序、dtype 和聚合操作。
 
 ### 缺失值(NA)
 
@@ -107,7 +109,7 @@ assert_eq!(checked.unwrap(), volume);
 assert!(Column::i64_with(vec![1], Validity::from_valid_iter(3, [true, false, true])).is_err());
 ```
 
-在所有构建模式下，`Column::is_valid` 和 `Bitmap::get` 收到越界下标都会触发 panic。`Validity::is_valid` 会检查实际位图的长度。独立的全有效掩码没有长度，读取对应列时才会检查行下标。
+在所有构建模式下，`Column::is_valid` 和 `volas_core::Bitmap::get` 收到越界下标都会触发 panic。`Validity::is_valid` 会检查实际位图的长度。独立的全有效掩码没有长度，读取对应列时才会检查行下标。
 
 指标的预热行也是 NA——例如 2 周期 SMA 在头部有一个 NA 行：
 
@@ -165,7 +167,7 @@ assert_eq!(stringify(&*ast), "ma:20");
 
 directive 的形态是 `name:arg0,arg1,...@col0,col1,...`——`name` 是指标，`:` 后是它的参数，`@` 后是输入列（各有合理默认，例如 `close`）。多输出指标把每条线暴露为 `name.subcommand`（`macd.signal`、`boll.upper`、`kdj.k`）。所有 directive 的确切参数、默认值与 sub-command 见 [INDICATORS.md](https://github.com/kaelzhang/volas/blob/main/INDICATORS.md)。
 
-Rust 调用方通过 `parse` 或 `bind_frame` 获得经过校验、不可变更内部表示的 `volas_directive::Ast`。通过 `node()` 与 `continuation()` 查看它；命令参数提供只读的 `values()`、`spec()` 与 `bare()` 访问器。执行、lookback 与续算 API 都接受 `&Ast`。binder 在绑定时一次性准备续算计划，包括其中的有状态子树及其隐藏输入列。`stringify` 接受 `&Ast` 或宽松的 `&Form`，使用同一个规范渲染器。
+Rust 调用方通过 `volas::directive::parse` 或 `volas_directive::bind_frame` 获得经过校验、不可变更内部表示的 `volas::directive::Ast`。通过 `node()` 与 `continuation()` 查看它；命令参数提供只读的 `values()`、`spec()` 与 `bare()` 访问器。执行、lookback 与续算 API 都接受 `&Ast`。binder 在绑定时一次性准备续算计划，包括其中的有状态子树及其隐藏输入列。`stringify` 接受 `&Ast` 或宽松的 `&volas_directive::types::Form`，使用同一个规范渲染器。
 
 预热长度（出现第一个有效值之前的行数）无需计算即可获得：
 
@@ -212,7 +214,7 @@ let _ = five_min;
 
 `TimeFrame` 是一个枚举（`Min1`、`Min5`、`Hour1`、`Day1` …），也可用 `TimeFrame::from_label("5m")` 从标签解析。
 
-Rust 增量输入可用 `volas::time::Cumulator::append`，它保留开放周期的细粒度 bar。`frame(&self)` 返回独立快照，cumulator 仍可继续使用；完成输入后，`into_frame(self)` 消费 cumulator 并转移输出 buffer；`into_parts(self)` 还返回开放周期及其运行中的聚合状态，供实时续算使用。
+Rust 增量输入可用 `volas::time::Cumulator::append`，它保留开放周期的细粒度 bar。`frame(&self)` 返回独立快照，cumulator 仍可继续使用；完成输入后，`into_frame(self)` 消费 cumulator 并转移输出 buffer；`into_parts(self)` 还返回开放周期及其运行中的 `volas_time::PeriodAggregate`，供实时续算使用。需要显式写出底层类型名时，请将其所属 crate 声明为直接依赖。
 
 `Cumulator::from_frame(&fine, tf, spec)` 构建并摄入初始批次，为消费式输出和首次实时追加预留容量；验证行为与 `new` 后调用 `append` 一致，仍延迟检查未闭合周期的错误。普通 `new` / `append` 构建器保留既有快照容量预算。
 

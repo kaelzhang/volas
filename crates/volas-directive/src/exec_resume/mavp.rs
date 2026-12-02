@@ -79,9 +79,10 @@ impl Mavp {
     /// The recursive layout of `words`: where its entries start and their stride. Every
     /// word that sizes or selects something is checked here, before anything reads it:
     /// the rows seen and the tail length are counts, the shared tail holds complete
-    /// inputs (finite: every stage seeds from it), and the entries are distinct stages
-    /// of this line in ascending order (a sealed one negated), so no caller ever sizes a
-    /// stage or a tail by a period the directive does not declare.
+    /// inputs (finite: every stage seeds from it) and at least those its widest stage
+    /// reads, and the entries are distinct stages of this line in ascending order (a
+    /// sealed one negated), each with its complete count, so no caller ever sizes a stage
+    /// or a tail by a period the directive does not declare, nor reads the header as inputs.
     fn layout(&self, words: &[f64]) -> Option<(usize, usize)> {
         decode_state_count(*words.first()?)?;
         let tail = decode_state_count(*words.get(1)?)?;
@@ -94,9 +95,11 @@ impl Mavp {
         for entry in entries {
             let period = decode_state_count(entry[0].abs())
                 .filter(|&p| p > last && self.period(p as f64) == Some(p))?;
+            decode_state_count(entry[1])?;
             last = period;
         }
-        Some((at, stride))
+        // stages read ever more inputs as their periods grow: the last reads the most
+        (last == 1 || tail >= self.stage(last).carried_inputs()).then_some((at, stride))
     }
 
     /// Whether `words` are a state of this line: its recursive layout ([`layout`](Self::layout))
@@ -414,17 +417,16 @@ impl Mavp {
         out.resize(out.len() + width - words.len(), 0.0);
     }
 
-    /// Continue from the published stages. A newly selected finite stage only needs
-    /// its own window and guard rows, which are in the continuation's input tail.
+    /// Continue from the published stages — of a state of this line ([`admits`](Self::admits)),
+    /// declined otherwise. A newly selected finite stage only needs its own window and
+    /// guard rows, which are in the continuation's input tail.
     pub(super) fn resume(&self, real: &[f64], periods: &[f64], origin: usize, state: &[f64], from: usize, out: &mut Vec<f64>) -> Option<Vec<f64>> {
         if self.recursive() {
             return self.recursive_resume(real, periods, state, from, out);
         }
-        let mut seen = decode_state_count(*state.first()?)?;
+        if !self.admits(state) { return None; }
+        let mut seen = state[0] as usize; // admitted: a count
         let width = MaStage::new(self.hi, self.matype)?.state_len();
-        let stride = width + 2;
-        let entries = state[1..].chunks_exact(stride);
-        if !entries.remainder().is_empty() || !entries.map(|s| s[0]).is_sorted_by(|a, b| a < b) { return None; }
         let mut next = state.to_vec();
         for (row, &requested) in (from..).zip(periods.get(from..real.len())?) {
             let want = if seen >= self.lookback { ind::mavp_period(requested, self.lo, self.hi) } else { None };
@@ -592,6 +594,51 @@ mod tests {
                     assert!(!mavp.admits(&tampered), "MA type {matype}: word {at} = {bad}");
                     assert!(mavp.resume_preserved(&real, &periods, &tampered, 4, &mut Vec::new()).is_none());
                 }
+            }
+        }
+    }
+
+    /// A finite average continues only a state of its own line ([`Mavp::admits`]): a
+    /// stage whose period the line does not declare, or whose cursor is no count, is
+    /// declined before a row is stepped — never carried on as a new stage beside it.
+    #[test]
+    fn a_finite_resume_declines_a_state_that_is_not_its_lines() {
+        let mavp = Mavp::new(&[2, 10, 0].map(ArgValue::Usize));
+        let real: Vec<_> = (1..=24).map(f64::from).collect();
+        let periods = vec![2.0; real.len()];
+        let pass = mavp.pass(&real, &periods, 0, &[12]).unwrap();
+        let own = pass.points.at(12).unwrap();
+        assert!(mavp.admits(own) && mavp.resume(&real, &periods, 0, own, 12, &mut Vec::new()).is_some());
+        for (at, word) in [(1, f64::NAN), (1, -5.0), (1, 1.5), (1, 11.0), (2, f64::NAN), (2, -1.0)] {
+            let mut bad = own.to_vec();
+            bad[at] = word;
+            assert!(!mavp.admits(&bad), "word {at} = {word}");
+            assert!(mavp.resume(&real, &periods, 0, &bad, 12, &mut Vec::new()).is_none(), "word {at} = {word}");
+        }
+    }
+
+    /// The shared input tail holds at least what the widest stage it carries reads: a
+    /// shorter one is no state of the line, and keeping only some stages never reads the
+    /// rows seen and the tail length as inputs.
+    #[test]
+    fn a_shared_tail_shorter_than_its_widest_stage_reads_is_refused() {
+        for matype in [1, 6, 8] {
+            let mavp = Mavp::new(&[2, 10, matype].map(ArgValue::Usize));
+            let real: Vec<_> = (0..60).map(|i| 100.0 + (i as f64 * 0.37).sin()).collect();
+            let periods = vec![10.0; real.len()];
+            let own = mavp.state(&real, &periods, 0).unwrap();
+            let tail = own[1] as usize;
+            assert!(tail == mavp.stage(10).carried_inputs() && mavp.admits(&own), "MA type {matype}");
+            let mut short = own.clone();
+            short.drain(HEADER..HEADER + 2);
+            short[1] = (tail - 2) as f64;
+            assert!(!mavp.admits(&short), "MA type {matype}");
+            assert_eq!(mavp.live(&short), None, "MA type {matype}");
+            // and a stage's complete count is a count
+            for word in [f64::NAN, -1.0, 2.5] {
+                let mut bad = own.clone();
+                bad[HEADER + tail + 1] = word;
+                assert!(!mavp.admits(&bad), "MA type {matype}: {word}");
             }
         }
     }

@@ -85,3 +85,43 @@ fn magnitude_scan_keeps_looking_for_nonfinite_values_after_a_wide_value() {
     }
     assert_eq!(Buffer::from_vec(vec![f32::MAX; 70]).input_fact(), Bounded);
 }
+#[test]
+fn interrupted_scatter_never_keeps_stale_input_facts() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use volas_core::Buffer;
+
+    for out_of_bounds in [false, true] {
+        let mut values = Buffer::from_vec(vec![1., 2., 3.]);
+        assert!(!values.has_nonfinite());
+        assert_eq!(values.known_has_nan(), Some(false));
+        let positions = [0, 1, if out_of_bounds { 3 } else { 2 }];
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            values.scatter(&positions, |i| match i {
+                0 => f64::NAN,
+                1 => f64::INFINITY,
+                2 if out_of_bounds => 0.,
+                _ => panic!("value supplier failed"),
+            });
+        })).is_err());
+        assert!(values[0].is_nan());
+        assert_eq!(values[1], f64::INFINITY);
+        assert!(values.has_nonfinite());
+        assert!(values.has_nan());
+    }
+}
+
+#[test]
+fn frame_growth_from_immutable_range_tracks_appended_nan() {
+    use std::sync::Arc;
+    use volas_core::{Buffer, Column, DataFrame};
+
+    let owner = Arc::new(vec![0., 1., 2.]);
+    let values = Buffer::from_shared_range(owner.clone(), 1..3).unwrap();
+    let mut frame = DataFrame::new(vec!["x".into()], vec![Column::from_f64_buffer(values)], None).unwrap();
+    let src = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![f64::NAN])], None).unwrap();
+    assert_eq!(frame.columns()[0].known_has_nan(), None);
+    frame.append(&src).unwrap();
+    assert_eq!(frame.columns()[0].known_has_nan(), Some(true));
+    assert_eq!(frame.columns()[0].known_has_nonfinite(), Some(true));
+    assert_eq!(owner.as_slice(), &[0., 1., 2.]);
+}

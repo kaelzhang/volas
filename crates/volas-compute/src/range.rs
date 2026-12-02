@@ -166,6 +166,15 @@ fn mean_of(rows: impl Iterator<Item = (f64, f64)>, n: f64) -> f64 {
     sum.to_csum().mean(n) * scale
 }
 
+/// A batch of plain mean read-outs is valid only if every complete window
+/// produced a finite mean. Exact accumulator words can overflow when joined,
+/// then become finite again when a large term leaves. Check the written means
+/// together to keep the per-row arithmetic free of that guard.
+#[inline(never)]
+pub(crate) fn finite_means(out: &[f64], first: usize) -> bool {
+    !volas_core::missing::any_missing(&out[first.min(out.len())..])
+}
+
 /// TA-Lib's zero test `|x| < 1e-14` (`TA_IS_ZERO`) on a quantity `x` of the price scale
 /// at a bar whose prices are of magnitude `level` — a sum of true ranges decayed by
 /// Wilder's smoothing, which never reaches an exact zero. At levels of magnitude `>= 1`

@@ -25,6 +25,7 @@ This document explains:
 | Missing → dtype change | implicit and silent | never internal; only at an explicit export boundary |
 | Datetime storage | `datetime64[ns]` (`i64`) | `i64` UTC epoch-ns (never funneled through `f64`) |
 | `df[name]` for a name that is no column | `KeyError` | a directive is tried: neither a column nor a built-in command raises `DirectiveValueError` (a `ValueError`) |
+| Relative Vigor Index | no built-in indicator | batch calculation and append both recover the ratio when cancellation rounds both means to zero. [Relative Vigor Index](docs/indicators-volas.md#user-content-indicator-relative_vigor) |
 | A `timedelta64` array as a column | a `timedelta64[ns]` column | raises `TypeError` — there is no timedelta dtype |
 
 The rest of this document is the *why* behind that table.
@@ -630,6 +631,8 @@ the labels into an `object` index. A column the target caches (an indicator dire
 it computes) is rejected in the rows of every append form — it is not data, and
 pandas has no such column: select the data columns first.
 
+Contiguous row prefixes preserve volas's cached directives through [copying and pickling](docs/dataframe-api.md#copying-and-pickling), including columns still warming up.
+
 A scalar assigned to a whole column keeps its own dtype — a Python `int` is `int64`,
 `np.int32` is `int32`, `np.float32` is `float32` — and a one-element array is one value
 per row, not a scalar: on a frame of another height it is a length error (pandas
@@ -827,7 +830,10 @@ The window API is pandas-aligned and differential-tested method by method
   moments leave the normal float range (values beyond `1e154`, or as small as
   `1e-154`) from deviations scaled into range, and clamp the rounding of the final
   ratio. An `ewm` variance that underflows to exactly zero is told from a constant
-  series (whose correlation is `nan`) by the rows themselves. pandas 3.0.3's window correlations return `0.0` (`rolling`, values near
+  series (whose correlation is `nan`) by the rows themselves. A very small recursive
+  `alpha` can also produce a nonzero EWM standard deviation and a defined correlation
+  when the weighted variance rounds to zero. `bias=False` applies the correction at the
+  wider scale for these weights. pandas 3.0.3's window correlations return `0.0` (`rolling`, values near
   `1e100`), `inf` (values near `1e-100`) or `nan` (values near `1e160`) there.
 
 - **`count()` / `nunique()` return `int64`** with native NA in the warm-up

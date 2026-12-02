@@ -1,0 +1,48 @@
+//! A dictionary-encoded string column expands on import: every key copies its value.
+//! A few kilobytes of keys over one long value can ask for more memory than a host
+//! holds; that request is an import error, never an abort. The allocator here refuses
+//! any single request past 1 GiB, as a host without overcommit refuses one past its
+//! memory — so the test needs only the compact input itself.
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Arc;
+
+use arrow_array::{ArrayRef, DictionaryArray, Int32Array, LargeStringArray, StringArray, StringViewArray};
+
+const CAP: usize = 1 << 30;
+
+struct Capped;
+// SAFETY: forwards to the system allocator, refusing (null) only past `CAP`.
+unsafe impl GlobalAlloc for Capped {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if layout.size() > CAP { std::ptr::null_mut() } else { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        System.dealloc(ptr, layout)
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        if size > CAP { std::ptr::null_mut() } else { System.realloc(ptr, layout, size) }
+    }
+}
+#[global_allocator]
+static ALLOCATOR: Capped = Capped;
+
+#[test]
+fn an_expansion_past_what_the_host_holds_is_an_import_error() {
+    let long = "x".repeat(1 << 20);
+    let keys = || Int32Array::from(vec![0; 2048]); // 2048 × 1 MiB = 2 GiB expanded
+    let columns: [ArrayRef; 3] = [
+        Arc::new(DictionaryArray::try_new(keys(), Arc::new(StringArray::from(vec![long.as_str()]))).unwrap()),
+        Arc::new(DictionaryArray::try_new(keys(), Arc::new(LargeStringArray::from(vec![long.as_str()]))).unwrap()),
+        Arc::new(DictionaryArray::try_new(keys(), Arc::new(StringViewArray::from(vec![long.as_str()]))).unwrap()),
+    ];
+    for column in columns {
+        for copy in [false, true] {
+            let error = volas_arrow::column_from_arrow_with_copy(&column, copy).unwrap_err().to_string();
+            assert!(error.contains("cannot reserve 2048 strings of 2147483648 bytes"), "{error}");
+        }
+    }
+    // Within what the host holds, the same expansion imports.
+    let small = DictionaryArray::try_new(Int32Array::from(vec![0, 0]), Arc::new(StringViewArray::from(vec![long.as_str()])));
+    let col = volas_arrow::column_from_arrow(&(Arc::new(small.unwrap()) as ArrayRef)).unwrap();
+    assert_eq!((col.len(), col.str_at(1).map(str::len)), (2, Some(1 << 20)));
+}

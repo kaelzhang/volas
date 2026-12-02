@@ -1,5 +1,5 @@
 //! A bar carries its checked schema through displayed and checkpoint updates.
-use volas_core::{Column, CombineOp, DataFrame, FoldLayout, Index, IndexKind, Tz, History, Reach};
+use volas_core::{Column, CombineOp, DataFrame, FoldLayout, Index, IndexKind, Tz, History, Reach, MAX_ROWS};
 use std::sync::Arc;
 fn frame(values: Vec<f64>) -> DataFrame {
     let n = values.len();
@@ -22,6 +22,66 @@ fn schema_changes_retire_proofs_but_value_writes_keep_them() {
     assert!(!plan.matches(&target.take(&[0]).unwrap()));
     target.invalidate_computed_on_write("x");
     assert!(!plan.matches(&target));
+}
+
+#[test]
+fn restoring_different_computed_roles_retires_fold_proofs() {
+    let plain = DataFrame::new(
+        vec!["x".into(), "y".into()],
+        vec![Column::f64(vec![2.]), Column::f64(vec![5.])],
+        None,
+    ).unwrap();
+    let reach = Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window };
+    let restore = |name| {
+        let mut cached = plain.clone();
+        cached.set_computed(name, Arc::new(()), reach);
+        plain.clone().with_continuation(cached.continuation(), |_| Ok((Arc::new(()), reach)), |_, _| true).unwrap()
+    };
+    let left = restore("y");
+    let mut right = restore("x");
+    let layout = FoldLayout::new(&left, |_| CombineOp::Sum).unwrap();
+    let rows = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![3.])], None).unwrap();
+    let batch = layout.admit(&left, &rows).unwrap();
+    assert!(batch.bar(0).unwrap().fold(&mut right).is_err());
+    assert_eq!(right.column("x").unwrap().get_f64(0), 2.);
+    assert!(right.is_computed("x"));
+}
+
+fn forming_fold_with_state() -> (DataFrame, DataFrame) {
+    let mut target = frame(vec![1., 2., 3.]);
+    target.set_column("ema", Column::f64(vec![1., 1.5, 2.25])).unwrap();
+    target.set_computed("ema", Arc::new(()), Reach { lookback: 2, resume: 0, continuation: 2, history: History::Carried { operands: 0 } });
+    target.set_computed_states("ema", Some(vec![2.25]), Some(vec![1.5]));
+    (target, frame(vec![9.]))
+}
+
+#[test]
+fn refold_rejects_an_interior_row_without_disturbing_computed_state() {
+    let (mut target, src) = forming_fold_with_state();
+    let before = target.continuation();
+    assert!(target.refold_forming_row(0, &src, &[(0, 0, CombineOp::Replace)]).is_err());
+    assert_eq!(target.column("x").unwrap().as_f64().unwrap(), &[1., 2., 3.]);
+    assert_eq!(target.continuation(), before);
+}
+
+#[test]
+fn checked_forming_fold_rejects_an_interior_row_before_landing() {
+    let (mut target, src) = forming_fold_with_state();
+    let before = target.continuation();
+    assert!(target.check_forming_fold(0, &src, 0, &[(0, 0, CombineOp::Replace)]).is_err());
+    assert_eq!(target.column("x").unwrap().as_f64().unwrap(), &[1., 2., 3.]);
+    assert_eq!(target.continuation(), before);
+}
+
+#[test]
+fn marking_an_unknown_column_computed_preserves_schema_and_metadata() {
+    let mut target = frame(vec![1.]);
+    let layout = FoldLayout::new(&target, |_| CombineOp::Sum).unwrap();
+    let before = target.continuation();
+    target.set_computed("absent", Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window });
+    assert!(!target.is_computed("absent"));
+    assert_eq!(target.continuation(), before);
+    assert!(layout.matches(&target));
 }
 
 #[test]
@@ -162,7 +222,7 @@ fn warm_admitted_float_fold_has_no_per_bar_allocation() {
 #[test]
 fn range_step_rejects_capacity_before_publishing_the_index() {
     for (start, held, added, message) in [
-        (0, isize::MAX as usize + 1, isize::MAX as usize + 1, "range index length overflow"),
+        (0, MAX_ROWS, 1, "a frame holds at most"),
         (i64::MAX, 1, 1, "range index labels overflow int64"),
     ] {
         let mut target = DataFrame::new(vec![], vec![], Some(Index::new(None, IndexKind::Range { start, len: held }).unwrap())).unwrap();
@@ -204,7 +264,7 @@ fn incoming_computed_values_become_complete_admitted_data() {
 
 #[test]
 fn virtual_range_replacement_needs_no_label_materialization() {
-    let held = isize::MAX as usize + 1;
+    let held = MAX_ROWS;
     let mut target = DataFrame::new(vec![], vec![], Some(Index::new(None, IndexKind::Range { start: 0, len: held }).unwrap())).unwrap();
     let last = i64::try_from(held - 1).unwrap();
     let row = DataFrame::new(vec![], vec![], Some(Index::new(None, IndexKind::Int64(vec![last].into())).unwrap())).unwrap();

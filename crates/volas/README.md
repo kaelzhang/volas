@@ -111,8 +111,8 @@ checked append. Reduced rows use `check_folded_row(...).land()`; raw append and
 fold publication helpers are private. `Series::from_column` and
 `DataFrame::from_columns` build checked positional indexes from the admitted shape.
 NumPy and DLPack exports dispatch the storage type once inside the Column owner.
-Composed live folds use opaque `FoldLayout`, `AdmittedBars`, `TimedBar`
-and `OpenBar` proofs: schema, positions and floating-fold infallibility are admitted once, a grid key is computed once,
+Composed live folds use opaque `volas_core::FoldLayout`, `volas_core::AdmittedBars`,
+`volas_time::TimedBar` and `volas_time::OpenBar` proofs: schema, positions and floating-fold infallibility are admitted once, a grid key is computed once,
 and downstream folds consume the proof. Schema changes retire existing layouts;
 independent checked write entries remain available. Scalar replacements consume
 a zero-growth proof; Range continuation uses one checked constant-time step. DLPack tensors own shape and keepalive in the
@@ -120,10 +120,16 @@ same allocation. `Series::from_column` inherits the representable length
 of physical column storage; arbitrary positional lengths remain checked. Source
 caches enter as plain values when those columns belong to the target data.
 `DataFrame::set_computed_column` installs values and computed identity together.
-`FoldLayout::admit_cached` selects and admits a cached schema once;
-`AdmittedBar::prepare_append_cached` and `prepare_checkpoint` return plans holding
+`DataFrame::set_computed` marks an existing column and leaves the frame unchanged
+when given an unknown name. Restoring computed roles with `with_continuation`
+retires the previous fold layout.
+`volas_core::FoldLayout::admit_cached` selects and admits a cached schema once.
+`volas_core::AdmittedBar::prepare_append_cached` and `prepare_checkpoint` return plans holding
 exclusive destination borrows through commit. Column storage and bitmap growth
 are prepared before labels, replacement values or cache cursors are published.
+`check_forming_fold`, `check_refold` and `refold_forming_row` require the target's
+last row. `PeriodAggregate::restart_bar` requires the same column names, order,
+dtypes and aggregation operations as the running aggregate.
 Reduction admissions retain an immutable positions slice or an owned range.
 `RowGroups::new` and `RowGroups::from_offsets` validate group counts, nonempty
 groups and every position once; their immutable proof can reduce any column of
@@ -132,7 +138,8 @@ the admitted source height via `groups.reduce(&column, op)` or
 cannot supply either admission proof. Dense selections reuse finite-input facts;
 sparse selections inspect only their selected values.
 
-Cell folds use `Column::check_fold_cell` or `check_reduced_cell`; a reduction
+Cell folds use `Column::check_fold_cell` or `check_reduced_cell` with a
+`volas_core::CombineOp` such as the one returned by `volas::time::Agg::as_combine_op`. A reduction
 into an existing cell uses `check_reduction`. Each returns a target-bound plan
 whose `land()` checks and publishes the operation. Raw fold commits are private.
 
@@ -180,7 +187,7 @@ assert_eq!(checked.unwrap(), volume);
 assert!(Column::i64_with(vec![1], Validity::from_valid_iter(3, [true, false, true])).is_err());
 ```
 
-In every build, out-of-range reads panic in `Column::is_valid` and `Bitmap::get`. A
+In every build, out-of-range reads panic in `Column::is_valid` and `volas_core::Bitmap::get`. A
 `Validity::is_valid` read checks the backing bitmap's length when it has one. A
 standalone dense mask has no length, so read it through its column to check bounds.
 
@@ -249,12 +256,12 @@ default, e.g. `close`). Multi-output indicators expose each line as `name.subcom
 for all directives are in
 [INDICATORS.md](https://github.com/kaelzhang/volas/blob/main/INDICATORS.md).
 
-Rust callers obtain a validated, opaque `volas_directive::Ast` through `parse` or
-`bind_frame`. Inspect it through `node()` and `continuation()`; command arguments
+Rust callers obtain a validated, opaque `volas::directive::Ast` through
+`volas::directive::parse` or `volas_directive::bind_frame`. Inspect it through `node()` and `continuation()`; command arguments
 expose read-only `values()`, `spec()`, and `bare()` accessors. Execution, lookback,
 and continuation APIs accept `&Ast`. The binder prepares the continuation plan
 once, including any stateful subtrees and their hidden input columns. `stringify`
-accepts `&Ast` or a lenient `&Form` using the same canonical renderer.
+accepts `&Ast` or a lenient `&volas_directive::types::Form` using the same canonical renderer.
 
 Warm-up length (rows before the first valid value) is available without computing:
 
@@ -317,7 +324,8 @@ For incremental Rust input, `volas::time::Cumulator::append` retains the open
 period's fine bars. `frame(&self)` returns an independent snapshot while the
 cumulator remains usable. When finished, `into_frame(self)` consumes the
 cumulator and transfers its output buffers. `into_parts(self)` additionally
-returns the open period and its running aggregate for live continuation.
+returns the open period and its running `volas_time::PeriodAggregate` for live continuation.
+To name a lower-level type explicitly, declare its owning crate as a direct dependency.
 The running aggregate admits one bar through `check_push(bar, resent).land()`.
 `check_restart(bar, &spec)` reduces a later period's first bar once; its `current()`
 can be appended to the output before `land()` publishes that restart.

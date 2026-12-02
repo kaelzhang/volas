@@ -1,0 +1,146 @@
+"""Carried states a pickle hands back that are not the frame's own.
+
+A cached column's continuation is `[kernel_len, reach, slots_mask, complete_count,
+scratch_stride, seed_origin, kernel..., tails..., scratch...]`. What reads only the words
+themselves — the slots a line reads, the complete rows its recursion carries, the
+shape of a variable-period average's stages — is checked by ``_unpickle``: a state that
+is not the line's own is a ``ValueError`` naming the field. What only the rows can
+contradict is checked by the step that meets them: it declines, and the column is
+recomputed from the rows the frame holds — never a panic, never a wrong value.
+"""
+
+import numpy as np
+import pytest
+
+import volas_rs
+from volas import DataFrame
+
+N = 60
+CLOSE = 100 + np.cumsum(np.random.default_rng(11).standard_normal(N))
+NOT_OWN = 'continuation is not its own'
+HEADER = 6
+
+
+def frame(directive, **columns):
+    df = DataFrame({'close': CLOSE, 'high': CLOSE + 1, 'low': CLOSE - 1, **columns})
+    df[directive]
+    return df
+
+
+def tampered(df, words):
+    """`df`'s pickled state with its first cached column's state words replaced."""
+    state = dict(df.__reduce__()[1][0])
+    computed = [dict(c) for c in state['computed']]
+    at, _ = computed[0]['state']
+    computed[0].update(state=(at, np.asarray(words, dtype=float)), state_before_last=None)
+    return {**state, 'computed': computed}
+
+
+def words_of(df):
+    return np.array(dict(df.__reduce__()[1][0])['computed'][0]['state'][1])
+
+
+def one_more(df, **columns):
+    row = {'close': [CLOSE[-1] + 0.5], 'high': [CLOSE[-1] + 1.5], 'low': [CLOSE[-1] - 0.5]}
+    row.update({k: [v] for k, v in columns.items()})
+    return DataFrame(row, index=[len(df)])
+
+
+def recomputed(df, directive, extra=()):
+    fresh = DataFrame({k: df[k].to_numpy() for k in ['close', 'high', 'low', *extra]})
+    return fresh[directive].to_numpy()
+
+
+# --- a TRIMA stage's delayed slide: only the rows contradict it --------------------
+
+TRIMA = 'mavp:2,6,5@close,p'
+
+
+def test_a_trima_stage_whose_delayed_slide_claims_a_window_its_rows_cannot_fill_is_recomputed():
+    df = frame(TRIMA, p=np.full(N, 5.0))
+    words = words_of(df)
+    kernel = HEADER
+    # the finite average's kernel: rows seen, then (period, cursor, inner, outer, delayed)
+    assert words[kernel + 1] == 5.0
+    forged = words.copy()
+    forged[kernel] = 5.0           # five rows seen,
+    forged[kernel + 2] = 4.0       # the period-5 stage stepped through four
+    # its delayed slide: a sum no mean of its words gives, no missing row counted, at row 4
+    forged[kernel + 3 + 8:kernel + 3 + 12] = [np.inf, 0.0, 0.0, 4.0]
+    back = volas_rs._unpickle(tampered(df, forged))   # its words are counts: admitted
+    back.append(one_more(df, p=5.0))
+    got = back[TRIMA].to_numpy()
+    want = recomputed(back, TRIMA, ['p'])
+    np.testing.assert_array_equal(got, want)
+
+
+# --- a recursive variable-period average's shared input tail ------------------------
+
+EMA_MAVP = 'mavp:2,10,1@close,p'
+
+
+def test_a_mavp_input_tail_shorter_than_its_widest_stage_reads_is_refused():
+    df = frame(EMA_MAVP, p=np.full(N, 10.0))
+    words = words_of(df)
+    kernel = HEADER
+    tail = int(words[kernel + 1])
+    assert tail == 11 and words[kernel + 2 + tail] == 10.0   # the period-10 stage reads 11 inputs
+    # two inputs fewer: the stage would read the rows seen and the tail length as inputs
+    short = np.concatenate([words[:kernel + 2], words[kernel + 4:]])
+    short[0] -= 2
+    short[kernel + 1] = tail - 2
+    with pytest.raises(ValueError, match=f'{NOT_OWN}: "state" of the cached column'):
+        volas_rs._unpickle(tampered(df, short))
+
+
+def test_a_mavp_stage_whose_complete_count_is_no_count_is_refused():
+    df = frame(EMA_MAVP, p=np.full(N, 10.0))
+    words = words_of(df)
+    count = HEADER + 2 + int(words[HEADER + 1]) + 1
+    for word in [np.nan, -1.0, 2.5]:
+        bad = words.copy()
+        bad[count] = word
+        with pytest.raises(ValueError, match=f'{NOT_OWN}: "state" of the cached column'):
+            volas_rs._unpickle(tampered(df, bad))
+
+
+# --- the slots a line reads, and the complete rows a recursion carries --------------
+
+@pytest.mark.parametrize('word', [np.nan, np.inf, -np.inf])
+def test_a_recursive_tail_holding_a_row_that_is_not_complete_is_refused(word):
+    df = frame('rsi:5')
+    words = words_of(df)
+    kernel, reach = int(words[0]), int(words[1])
+    assert reach == 1 and words[3] == reach        # the close before the last row
+    bad = words.copy()
+    bad[HEADER + kernel] = word
+    with pytest.raises(ValueError, match=f'{NOT_OWN}: "state" of the cached column'):
+        volas_rs._unpickle(tampered(df, bad))
+
+
+def test_a_recursive_tails_warm_up_padding_is_its_own():
+    # before its seed a recursion carries its complete rows padded on the left
+    df = DataFrame({'close': CLOSE[:3]})
+    df['rsi:5']
+    words = words_of(df)
+    assert int(words[0]) == 0 and words[3] < words[1] and np.isnan(words[HEADER])
+    back = volas_rs._unpickle(tampered(df, words))
+    back.append(DataFrame({'close': CLOSE[3:]}, index=list(range(3, N))))
+    np.testing.assert_array_equal(back['rsi:5'].to_numpy(), DataFrame({'close': CLOSE})['rsi:5'].to_numpy())
+
+
+def test_a_state_reading_fewer_slots_than_its_line_is_refused():
+    df = frame('atr:5')
+    words = words_of(df)
+    kernel, reach, mask, stride = (int(words[i]) for i in (0, 1, 2, 4))
+    assert mask == 0b111 and reach == 1
+    tails = HEADER + kernel
+    # no slot at all: the header and the kernel alone
+    none = words[:tails].copy()
+    none[2] = 0
+    # high and low without close: its tail and scratch dropped
+    two = np.concatenate([words[:tails + 2 * reach], words[tails + 3 * reach:-stride]])
+    two[2] = 0b011
+    for bad in [none, two]:
+        with pytest.raises(ValueError, match=f'{NOT_OWN}: "state" of the cached column'):
+            volas_rs._unpickle(tampered(df, bad))

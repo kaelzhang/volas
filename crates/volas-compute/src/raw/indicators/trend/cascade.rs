@@ -241,13 +241,12 @@ pub fn trima_pass[S: crate::pass::StateSink](data: &[f64], period: usize, origin
             Slide::append_components(out, [ahead], ahead_bad, origin + i + 1);
         });
     }
-    if clean && sum1.value().is_finite() && sum2.value().is_finite() {
+    if clean && sum1.value().is_finite() && crate::range::finite_means(&out, period - 1) {
         return out;
     }
     states.restart();
-    // A non-finite row entered: fall back to the reference composition this fused pass
-    // is bit-identical to. Both SMAs are window-local (see `crate::guard`), so a bad
-    // row reaches only the windows holding it.
+    // Re-run the reference composition with guarded mean read-outs. Both SMAs
+    // are window-local, so a missing row only reaches windows that hold it.
     trima_composed(data, period, origin, states)
 }
 }
@@ -600,10 +599,13 @@ pub(crate) fn trima_row(
     let (n_in, nrest) = next.split_at_mut(S);
     let (n_out, n_lag) = nrest.split_at_mut(S);
     let inner = kernels::sma_step(a, row, term, s_in, n_in)?;
-    // the window of `row − b` as of the row before; then one row on
+    // the window of `row − b` as of the row before; then one row on. The step admits the
+    // slide first: a count of missing rows its window holds — the delayed series' first
+    // `b − 1` rows until the window of `row − b` is full — is checked against those rows
+    // ([`Slide::counting`]) before a clean window is read by its start.
     let ahead = Slide::<1>::from_state(s_lag)?;
-    let leaving = if row >= b { trima_window_mean(ahead, a, row - b, term) } else { f64::NAN };
     kernels::sma_step(a, row, |j| trima_delayed(j, b - 1, term), s_lag, n_lag)?;
+    let leaving = if row >= b { trima_window_mean(ahead, a, row - b, term) } else { f64::NAN };
     let means = |j: usize| if j == row { inner } else if j + b == row { leaving } else { trima_inner_mean(a, j, term) };
     let finite = |j: usize| !crate::missing::is_missing(means(j));
     let mut slide = Slide::<1>::from_state(s_out)?.counting(Order::AddDrop, b, row, finite)?;
@@ -706,6 +708,29 @@ mod publication_tests {
                 std::mem::swap(&mut state, &mut next);
             }
             assert_eq!(bits(&state), bits(&trima_state(&data, period, 3).unwrap()), "period {period}: the resumed state");
+        }
+    }
+
+    /// The delayed slide of a carried state names the window of inner means leaving the
+    /// outer window. One claiming that window clean before the rows can fill it (the delayed
+    /// series is missing for its first `b − 1` rows, so a slide over it counts them) contradicts
+    /// the rows it slid over: the step declines it, never a window start wrapped below row 0.
+    #[test]
+    fn a_trima_state_whose_delayed_slide_claims_a_clean_window_before_its_rows_is_declined() {
+        let data: Vec<_> = (0..20).map(|i| 100.0 + i as f64).collect();
+        for period in [5, 6, 9] {
+            let (a, b) = trima_windows(period);
+            for row in b..a + b - 1 {
+                let own = trima_state(&data[..row], period, 0).unwrap();
+                let lag = 2 * kernels::SMA_STATE;
+                assert!(own[lag + 2] > 0.0, "period {period} row {row}: its own slide counts the missing rows");
+                let mut forged = own.clone();
+                // a sum no mean of its words gives, so the mean is re-read from the window's rows
+                forged[lag..lag + 3].copy_from_slice(&[f64::INFINITY, 0.0, 0.0]);
+                let mut next = own.clone();
+                assert_eq!(trima_step(&data, period, row, &forged, &mut next), None, "period {period} row {row}");
+                assert!(trima_step(&data, period, row, &own, &mut next).is_some(), "period {period} row {row}");
+            }
         }
     }
 }

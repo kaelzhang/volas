@@ -222,7 +222,7 @@ df['ma:2']
   - 一个 **dict**，把每个列名映射到等长的序列或 NumPy 数组（`float`、`int`、`bool`、`datetime64` 或 `string`）；序列按列表的规则校验，掩码数组中被屏蔽的单元格成为缺失值。
   - 另一个 volas **`DataFrame`**，此时会被拷贝（如同 `pandas.DataFrame(df)`）。
 
-  构造函数**不接受** `pandas.DataFrame` 或 Arrow 对象——请改用专门的 [`DataFrame.from_pandas`](docs/zh-CN/interop.md#dataframefrom_pandaspdf---dataframe) / [`DataFrame.from_arrow`](docs/zh-CN/interop.md#dataframefrom_arrowdata-copyfalse---dataframe) 桥接。如果要附加 [`DatetimeIndex`](https://pandas.pydata.org/docs/reference/api/pandas.DatetimeIndex.html)，用 `to_datetime` 解析某一列，用 `set_index` 把它提升为索引，再用 `tz_localize` / `tz_convert` 打上时区标记。参见[时区](#时区)。
+  构造函数**不接受** `pandas.DataFrame` 或 Arrow 对象——请改用专门的 [`DataFrame.from_pandas`](docs/zh-CN/interop.md#dataframefrom_pandaspdf---dataframe) / [`DataFrame.from_arrow`](docs/zh-CN/interop.md#dataframefrom_arrow) 桥接。如果要附加 [`DatetimeIndex`](https://pandas.pydata.org/docs/reference/api/pandas.DatetimeIndex.html)，用 `to_datetime` 解析某一列，用 `set_index` 把它提升为索引，再用 `tz_localize` / `tz_convert` 打上时区标记。参见[时区](#时区)。
 - **index** `Optional[list | np.ndarray] = None` 每行一个标签；datetime 标签必须严格递增且不含 NaT，整数和字符串标签必须唯一但不限制顺序。无效标签在构造、`set_index`、`read_csv(index_col=...)` 或 `from_pandas` 的最早入口抛出 `ValueError`。
 - **columns** `Optional[list[str]] = None` 选择并排列要保留的列。DataFrame 源与 `df[[...]]` 共用投影事务：有效指令在首次请求时计算，结果保留为普通数据列；任一条目无效时源不变，异常也与投影相同。dict 源只接受已存在的键，缺失键抛 `KeyError`。空 list 保留零列；重复身份会被拒绝，缺失列绝不会被静默填充。
 - **time_frame** `Optional[str | TimeFrame] = None` 若设置，则把它变成一个在该 bar 间隔上**支持 tf 累积**的 DataFrame：给定的各行是该 frame 下的 bar，每行以所在周期的**起点**为标签，最后一行是**正在形成**的 bar——之后 `append` 进来、落在它所在周期内的更细 bar 会折叠进这一行（这一行不能已经包含那根 bar）。需要一个 `DatetimeIndex`。参见[实时累积](#实时累积一个-tf-aware-dataframe)。
@@ -453,6 +453,8 @@ raw = [c for c in df.columns if not df.is_computed(c)]  # ['open', 'high', 'low'
 
 `pickle` 把同样的内容带过进程边界（`multiprocessing`、`joblib`、磁盘缓存）。反序列化得到的 frame 拥有相同的数据、dtype、索引（类型、名字与时区）、time frame（包含未闭合周期的细粒度 bar）、窗口和缓存的 directive 列，并且像副本一样继续运行：向两者追加相同的 bar，得到逐位相同的值。`Series`、`Row` 和 `Timestamp` 会连同索引、标签和时区一起被 pickle。`volas.NA` 和 `TimeFrame` 经过 `pickle`、`copy.copy`、`copy.deepcopy` 之后仍是同一个对象，所以含有 `NA` 的单元格列表可以被复制和 pickle。
 
+即使 `df.head(k)` 或 `df.iloc[:k]` 截取的前几行里某些缓存 directive 仍处于预热期，也可以 pickle 往返，并在追加后继续计算这些列。
+
 ```py
 import copy, pickle
 
@@ -493,12 +495,13 @@ volas 无法得知你的各行数据是怎样产生的，因此依赖下面两�
 
 详见[累积与 DatetimeIndex](docs/zh-CN/cumulation.md#累积与-datetimeindex)。
 
-### read_csv(path, sep=',', header=True, parse_dates=None, index_col=None, na_values=None, keep_default_na=True, tz=None, date_unit=None) -> DataFrame
+### read_csv(path, sep=None, delimiter=None, header=True, parse_dates=None, index_col=None, na_values=None, keep_default_na=True, tz=None, date_unit=None) -> DataFrame
 
 顶层函数，把 CSV 文件读成 `DataFrame`，并逐列推断 dtype；它是一个快速的 pandas 子集 CSV 读取器。
 
 - **path** `str | os.PathLike` CSV 文件路径——字符串或任意 `os.PathLike`（例如 `pathlib.Path`）。
-- **sep?** `str = ','` 字段分隔符必须是单字节字符，双引号、回车和换行均会抛出 `ValueError`。`delimiter` 也可传入字段分隔符。
+- **sep?** `str | None = None` 字段分隔符必须是单字节字符，双引号、回车和换行均会抛出 `ValueError`。省略 `sep` 和 `delimiter` 时使用逗号。
+- **delimiter?** `str | None = None` 字段分隔符，指定时优先于 `sep`。
 - **header?** `bool = True` `True`（或省略）把第一行当作表头；`False` / `None` 表示无表头（列被命名为 `'0'`…`'n-1'`）。每个显式列名首次出现时保留原名，后续重复列依次使用可用的数字后缀，避开所有显式列名。例如，`a,a,a.1` 读作 `a,a.2,a.1`，`index_col='a.1'` 选中第三列。空表头在显式列名确定后使用 `Unnamed: {position}`（从零计数），如有冲突再加后缀。
 - **parse_dates?** `list[str] | None = None` 要解析成 datetime 列的列名，按其文本逐个解析（全部缺失的列就是全 `NaT`）。
 - **index_col?** `str | int | None = None` 要移入行索引的列名或整数位置，在解析日期后应用。`False` 与 `None` 一样，保留所有数据列。`True` 抛出 `ValueError`。文件只有表头时返回空的 int64 索引，声明为日期的索引列则返回空的 `DatetimeIndex`。
@@ -620,7 +623,7 @@ df.drop([label, ...], axis=0)     # 按标签删行（axis=1 -> 删列）
 df.dropna(how='any') / df.sort_index(ascending=True) / df.reset_index(drop=False)
 df.rename({old: new}) / df.astype({col: dtype}) / df.set_index(col)
 df.astype({col: 'datetime64[s]'})  # 数值 epoch -> datetime（单位 s|ms|us|ns；截断式）
-df.copy() / df.equals(other) / df.to_csv(path=None, ...)   # to_numpy：见其专属小节（dtype、na_value）
+df.copy() / df.equals(other) / df.to_csv(path=None, ...)
 
 # --- DataFrame：写入 ------------------------------------------------------
 df[col] = scalar | array | Series          # 增加 / 替换一列（按位置）
@@ -628,7 +631,7 @@ df.loc[mask, col] = value ; df.iloc[i, j] = value ; df.at[label, col] = value
 
 # --- Series ---------------------------------------------------------------
 s.name / s.dtype / len(s) / s.tz / s.index
-s.to_list()                       # to_numpy 有 NA 注意点 -> 见其专属小节（dtype、na_value）
+s.to_list()
 s.iloc[...] / s.loc[...]
 s + s, s - 1, -s, ...             # 逐元素算术（等长的数组 / list 按位置配对）
 s > 0, s == t, s != t, ...        # 比较 -> bool Series
@@ -660,6 +663,8 @@ s.ewm(com=|span=|halflife=|alpha=, min_periods=0, adjust=True, ignore_na=False)
 .mean() .sum() .var(bias=False) .std(bias=False) .corr(other) .cov(other, bias=False)
 ```
 
+指数加权运算保留极小新权重的贡献，因此即使方差舍入为零，标准差和相关系数仍可返回可表示的结果。详见[窗口中心矩](docs/indicator-inputs.md#centred-moments)。
+
 `center=True` 会把每个窗口标在中心位置，因此会读取相对于标签而言的**未来** bar。这正是标注流程（labeling pass）需要的，也正是实盘信号绝不能做的；volas 在这里只为前者提供支持。
 
 基于时间的窗口（`rolling('5min')` / `timedelta`）是刻意不支持的。多时间框计算请维护**两个带 tf 的 DataFrame**（见[累积](docs/zh-CN/cumulation.md#累积与-datetimeindex)），并把每根 bar 都 `append` 到两者上；这才是受支持的逐 bar `O(lookback)` 设计。用窗口算术模拟更粗时间框，会在每根 bar 上重算全部内容。
@@ -671,8 +676,8 @@ s.ewm(com=|span=|halflife=|alpha=, min_periods=0, adjust=True, ignore_na=False)
 少数 API **有意**偏离 pandas，因为 volas 原生存储缺失值为 [`volas.NA`](#缺失值volasna)（没有 `object` dtype，也不会静默提升到 float）：
 
 - **`shift` / `diff` / `fillna` 及同类方法**保持列的 dtype——缺失值是 `volas.NA`，而不是把一个 int/bool/str 列提升到 float/object。
-- **比较**（`==` `!=` `<` `<=` `>` `>=`）返回*非 nullable* 的 bool 掩码：缺失值比较为 `False`（而 `!=` 比较为 `True`），遵循 IEEE / NumPy——而非 pandas-nullable 的三值 `NA`。这样掩码不含 `NA`，`df[mask]` 和赋值都保持全定义。
-- **存储保留 dtype。** pandas 会把带缺失值的 int/bool 列上转为 `float64` / `object`，而 volas 把它保持为 `int64` / `boolean`、空洞为 `volas.NA`——因此 `to_list()` 返回精确的 int 与 `volas.NA`。numpy *导出*（`to_numpy()`）则完全遵循 pandas 3.0：缺失单元格默认变为 `NaN` / `NaT`，整型 `dtype=` 遇缺失值会抛错，`na_value=` 可填充——见上文 `df.to_numpy` / `series.to_numpy` 专属小节。
+- **直接比较 Series 或 DataFrame**（`==` `!=` `<` `<=` `>` `>=`）遵循 IEEE / NumPy 规则，缺失值比较为 `False`，其中 `!=` 为 `True`。指令字符串中的比较可以产生 `volas.NA`，详见[指令运算符](#运算符)。
+- **存储保留 dtype。** pandas 会把带缺失值的 int/bool 列上转为 `float64` / `object`，volas 把它保持为 `int64` / `boolean`，用 `volas.NA` 表示缺失，因此 `to_list()` 返回精确的 int 与 `volas.NA`。NumPy 导出中，缺失单元格通常变为 `NaN` / `NaT`，整型 `dtype=` 遇缺失值会抛错，`na_value=` 可填充。布尔列及其他细节见 [`df.to_numpy`](docs/zh-CN/interop.md#dfto_numpydtypenone-na_value---npndarray) 和 [`series.to_numpy`](docs/zh-CN/interop.md#seriesto_numpydtypenone-na_value---npndarray)。
 
 NumPy 的归约函数就是 Series 的同名方法：`np.sum(s)`、`np.mean(s)`、`np.min(s)`、`np.max(s)`、`np.prod(s)`、`np.any(s)`、`np.all(s)` 与 `s.sum()` 等一样跳过缺失值，`np.std(s)` / `np.var(s)` 是总体形式 `s.std(ddof=0)` / `s.var(ddof=0)`（NumPy 的默认 `ddof`；方法本身默认样本形式 `ddof=1`）。这些方法接受 NumPy 传入的 `axis=None` 或 `0`、`dtype=None`、`out=None`、`keepdims=False`，其它取值会报错。二元运算符的任意一侧都可以是等长的一维数组、list 或 tuple（按位置配对），结果是 `Series`：`s + arr`、`arr + s`、`s > arr`、`np.float64(2) * s`；按名字调用的 ufunc（`np.sqrt(s)`、`np.isnan(s)`）取出数值并返回数组。`series.to_pandas(dtype_backend='numpy')` 导出为 `pandas.Series`，与 `df.to_pandas` 对该列的导出一致。
 
@@ -753,8 +758,10 @@ left operator right
 - `//` —— `left` 是否**上穿** `right`（从下方穿到上方），也就是「金叉」：`df['macd // macd.signal']`。
 - `\\` —— `left` 是否**下穿** `right`，即「死叉」。在 Python 字符串里反斜杠必须转义，所以我们写 `'macd \\ macd.signal'`。
 - `><` —— `left` 是否穿越 `right`，向上或向下都算。
-- `<` `<=` `==` `!=` `>=` `>` ——对同一条记录比较 `left` 和 `right` 的值，返回一个 `bool` series。
+- `<` `<=` `==` `!=` `>=` `>` ——对同一条记录比较 `left` 和 `right` 的值，返回可含 `volas.NA` 的布尔 Series。
 - 算术 `+ - * /`、逻辑 `& | ^`，以及一元 `~`（非）/ `-`（取负）。
+
+指令将 `NaN` 和 `±inf` 视为缺失输入。比较有缺失操作数时返回 `volas.NA`，例如 `close > ma:20` 的预热行。穿越需要相邻两行，当前行已经排除穿越时可以直接返回 `False`。逻辑运算遵循 Kleene 三值逻辑，`False & NA = False`、`True | NA = True`，其余涉及未知真值的情况仍为 `volas.NA`。追加及刷新都会保留未知真值。`df[df['close > ma:20'].fillna(False)]` 将未知行视为不匹配。含缺失值的布尔结果在默认 NumPy 导出时会抛错，可指定 `na_value=False`、`dtype='float64'`（缺失为 `NaN`）或 `dtype='object'`（缺失为 `volas.NA`）。详见[指令运算符参考](docs/directives.md#operators)。
 
 `df[directive]` 会把结果**缓存**成真正的列，因此重复读取不再重复计算；`append` 之后再次访问时，它会自动刷新过期尾部。若只想把 directive 计算成 NumPy 数组而**不**缓存，请用 `df.exec(directive)`（见[用法](#用法)）。
 
@@ -843,7 +850,7 @@ df.loc[df['close'] > df['open'], 'signal'] = 1.0   # 掩码列赋值
 
 `volas.tz_database()` 返回指定 key 首次使用时的数据来源和 IANA 版本；未使用的 key 会在查询时初始化。同一进程内，每个具名时区在首次初始化时确定规则，后续对象共享同一份规则。多主机部署应在 lockfile 中固定 `tzdata`，在首次使用前设置 `PYTHONTZPATH=""`，更新数据后重启进程；详见[时区数据与部署](docs/cumulation.md#reproducible-timezone-deployment)。
 
-底层存储始终是 **UTC 纪元纳秒**——这是美股、港股和 A 股等股票市场共存时，用来按绝对瞬时对齐的统一轴。`DatetimeIndex` 还会携带一个**frame 级时区**，决定这些瞬时如何显示、裸字符串标签如何匹配，以及 `cumulate` 如何对齐日线及更粗周期。时区可以是**固定偏移**（如 `'+08:00'`，成本低，适合 A 股 / 港股），也可以是**具名 IANA 时区**（如 `'America/New_York'`，由 volas 读取当前 Python 的 TZif 数据并支持 DST，适合美股 / 欧洲）。默认是 UTC。所有 `tz` 参数（`Timestamp(..., tz=)`，`Timestamp`、`DataFrame`、`Series` 的 `tz_localize` / `tz_convert`，以及 `read_csv(tz=)`）都接受时区名、`zoneinfo.ZoneInfo` 或任意 `tzinfo`；不是时区的名字（拼写错误、像 `'America'` 这样的时区目录、时区文件旁边的其它文件）抛出 `ValueError: unknown timezone ...`。
+底层统一使用 **UTC 纪元纳秒**存储。用不带时区的时间标签构造 `DatetimeIndex` 时，默认无时区（naive，`tz=None`）。使用带时区的标签或显式本地化时，索引可携带一个**frame 级时区**，决定瞬时如何显示、裸字符串标签如何匹配，以及 `cumulate` 如何对齐日线及更粗周期。时区可以是**固定偏移**（如 `'+08:00'`，成本低，适合 A 股 / 港股），也可以是**具名 IANA 时区**（如 `'America/New_York'`，由 volas 读取当前 Python 的 TZif 数据并支持 DST，适合美股 / 欧洲）。所有 `tz` 参数（`Timestamp(..., tz=)`，`Timestamp`、`DataFrame`、`Series` 的 `tz_localize` / `tz_convert`，以及 `read_csv(tz=)`）都接受时区名、`zoneinfo.ZoneInfo` 或任意 `tzinfo`；不是时区的名字（拼写错误、像 `'America'` 这样的时区目录、时区文件旁边的其它文件）抛出 `ValueError: unknown timezone ...`。
 
 完整流程如下：先用 `to_datetime` 解析一列，构建 `DatetimeIndex`；再用 `set_index` 提升为索引；最后用 `tz_localize`（把 naive 挂钟*重新解释为*某个时区，瞬时会移动）或 `tz_convert`（保持瞬时不变，只改显示时区）打上时区标记。下面的例子表示美国交易所在 2021-01-04 当地 09:30 开盘，原始数据是一个 naive 本地字符串：
 
@@ -927,7 +934,7 @@ volas.DataFrame({'a': [10, 20, 30]})['a'].shift(1).to_list()   # [<NA>, 10, 20]
 
 - **产生 NA** ——构造函数 list 中的 `None`（或 `volas.NA`）、`shift` / `diff` 的空缺，以及 `where` / `mask` 的默认填充。
 - **消费 NA** ——归约（`sum` / `mean` / `min` / …）和 `count` 跳过它；算术传播它（`x ∘ NA = NA`）；`~` / `&` / `|` / `^` 用 Kleene 三值逻辑（`NA & False = False`、`NA | True = True`）；`cumsum` / `abs` / `round` / `clip` / 索引把它带过去；`isna` / `notna` / `dropna` / `fillna` / `ffill` / `bfill` 在每一种 dtype 上都有效。
-- **比较**以 IEEE / NumPy 的方式处理缺失值：涉及 NA 的 `==`、`<`、`<=`、`>`、`>=` 都是 `False`，而 `!=` 是 `True`。因此布尔掩码永远是纯 `bool`，可直接用于 `df[mask]`。注意 `!=` 这个例外：`s != value` 会*包含*缺失行。
+- **比较与逻辑**：直接比较 Series 或 DataFrame 的缺失值时，结果为 `False`，其中 `!=` 为 `True`。指令比较中的未知结果为 `volas.NA`，指令逻辑运算遵循 [Kleene 三值逻辑](#运算符)。
 
 [PDEP-16]: https://github.com/pandas-dev/pandas/pull/58988
 
@@ -964,6 +971,8 @@ df['Close']   # DirectiveValueError: "Close" is neither a column nor a built-in 
 Python 选择会检查布尔 Series 的索引对齐，并读取 NumPy MaskedArray 的有效性掩码；相等检查比较索引标签，拒绝混合无时区与有时区的 datetime 索引。构造器的 `columns=` 与 `df[[...]]` 共用指令投影事务；显式 NumPy dtype 的 `na_value` 在目标类型中填充。参见[选择规则](docs/pandas-compatibility.md#indexing--selection)与[互操作](docs/interop.md)。
 
 ## 内置指标
+
+`relative_vigor` 在批量计算和追加续算中都会恢复因抵消而同时舍入为零的两个加权均值之比。[相对活力指数](docs/indicators-volas.md#user-content-indicator-relative_vigor)
 
 有限输入处于极端量级时，通道中点、加权价格、资金流比值、基于 ATR 的通道宽度及方向与波幅类指标仍返回可表示的结果。EFI、EMV、ASI、WAD、加速带、SAR 和 SAREXT 的中间项超出范围时，仍可恢复可表示的结果。EMV 保留缩放进入次正规范围的成交量精度，Keltner 通道宽度支持翻倍时会溢出的有限倍数。WVAD 和使用 AD 收盘位置的指标保留次正规价差。WVAD 的商下溢时会保留指数，直到乘上成交量后再读出结果。详见[指标数值运算](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)。
 

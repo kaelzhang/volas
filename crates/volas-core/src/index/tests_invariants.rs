@@ -133,9 +133,22 @@ fn range_label_slicing_handles_the_inclusive_last_int64_label() {
     let index = Index::new(None, IndexKind::Range { start: i64::MAX, len: 1 }).unwrap();
     let last = SliceBound::exact(Label::I64(i64::MAX));
     assert_eq!(index.label_slice(Some(&last), Some(&last)).unwrap(), (0, 1));
-    let len = i64::MAX as usize + 1;
-    let wide = Index::new(None, IndexKind::Range { start: 0, len }).unwrap();
-    assert_eq!(wide.label_slice(None, Some(&last)).unwrap(), (0, len));
+    // the widest range a frame holds, ending on the last int64 label
+    let wide = Index::new(None, IndexKind::Range { start: i64::MAX - (MAX_ROWS as i64 - 1), len: MAX_ROWS }).unwrap();
+    assert_eq!(wide.label_slice(None, Some(&last)).unwrap(), (0, MAX_ROWS));
+}
+
+#[test]
+fn a_range_is_at_most_as_long_as_a_frame_holds() {
+    assert_eq!(MAX_ROWS, isize::MAX as usize / 8);
+    assert!(admit_rows(MAX_ROWS).is_ok());
+    assert_eq!(Index::positional(MAX_ROWS).unwrap().len(), MAX_ROWS);
+    for len in [MAX_ROWS + 1, i64::MAX as usize + 1, usize::MAX] {
+        let refused = VolasError::Value(format!("a frame holds at most {MAX_ROWS} rows, not {len}"));
+        assert_eq!(admit_rows(len), Err(refused.clone()));
+        assert_eq!(Index::positional(len), Err(refused.clone()));
+        assert_eq!(Index::new(None, IndexKind::Range { start: -1, len }), Err(refused));
+    }
 }
 
 #[test]
@@ -150,11 +163,11 @@ fn checked_extension_rejects_incompatible_index_kinds() {
 
 #[test]
 fn integer_extension_rejects_unmaterializable_range_without_mutation() {
-    // This nominal Range is valid (its last label is MAX) and needs no buffer.
-    // Casting its length to i64 used to make the append iterator empty, so the
-    // extension silently reported success without appending any labels.
-    let added = i64::MAX as usize + 1;
-    let range = Index::new(None, IndexKind::Range { start: 0, len: added }).unwrap();
+    // This nominal Range is valid (as long as a frame holds) and needs no buffer.
+    // Casting a length past int64 to i64 used to make the append iterator empty, so
+    // the extension silently reported success without appending any labels; its
+    // labels are now reserved first, which no allocation can hold.
+    let range = Index::new(None, IndexKind::Range { start: 0, len: MAX_ROWS }).unwrap();
     let mut integer = Index::new(None, IndexKind::Int64(vec![].into())).unwrap();
     let before = integer.clone();
     let result = integer.extend(&range);
@@ -167,14 +180,14 @@ fn wide_integer_continuation_checks_its_inclusive_end_without_truncation() {
     let added = i64::MAX as usize + 1;
     let integer = Index::new(None, IndexKind::Int64(vec![1, -1].into())).unwrap();
     assert_eq!(integer.continuation_clash(added, 0..2), Some(1));
-    let range = Index::new(None, IndexKind::Range { start: 0, len: added }).unwrap();
-    assert!(matches!(integer.plan_append(&range, AppendMode::Rows { from: 2, shown: 2 }), Err(VolasError::Overflow(_))));
+    // two held labels and a range as long as a frame holds are more rows than it holds
+    let range = Index::new(None, IndexKind::Range { start: 0, len: MAX_ROWS }).unwrap();
+    assert!(matches!(integer.plan_append(&range, AppendMode::Rows { from: 2, shown: 2 }), Err(VolasError::Value(m)) if m.contains("a frame holds at most")));
 }
 
 #[test]
 fn zero_column_frame_rejects_unmaterializable_append_without_mutation() {
-    let added = i64::MAX as usize + 1;
-    let index = Index::new(None, IndexKind::Range { start: 0, len: added }).unwrap();
+    let index = Index::new(None, IndexKind::Range { start: 0, len: MAX_ROWS }).unwrap();
     let rows = DataFrame::new(vec![], vec![], Some(index)).unwrap();
     let mut target = DataFrame::new(vec![], vec![], Some(Index::new(None, IndexKind::Int64(vec![].into())).unwrap())).unwrap();
     let before = target.clone();
@@ -185,19 +198,27 @@ fn zero_column_frame_rejects_unmaterializable_append_without_mutation() {
 
 #[test]
 fn wide_range_to_integer_extension_rejects_capacity_without_mutation() {
-    let mut index = Index::new(None, IndexKind::Range { start: 0, len: i64::MAX as usize + 1 }).unwrap();
-    let before = index.clone();
     let added = Index::new(None, IndexKind::Int64(vec![-1].into())).unwrap();
+    // one row under the capacity: its labels are reserved, which no allocation holds
+    let mut index = Index::new(None, IndexKind::Range { start: 0, len: MAX_ROWS - 1 }).unwrap();
+    let before = index.clone();
     assert!(matches!(index.extend(&added), Err(VolasError::Overflow(_))));
+    assert_eq!(index, before);
+    // at the capacity: one more row is more than a frame holds
+    let mut index = Index::new(None, IndexKind::Range { start: 0, len: MAX_ROWS }).unwrap();
+    let before = index.clone();
+    assert!(matches!(index.extend(&added), Err(VolasError::Value(m)) if m.contains("a frame holds at most")));
     assert_eq!(index, before);
 }
 
 #[test]
 fn nonzero_wide_range_normalization_rejects_capacity_without_mutation() {
-    let added = Index::new(None, IndexKind::Range { start: -1, len: i64::MAX as usize + 1 }).unwrap();
-    let mut integer = Index::new(None, IndexKind::Int64(vec![].into())).unwrap();
+    // a nonzero range's labels are explicit: with the one held label they are more
+    // rows than a frame holds, refused before any label is routed or written
+    let added = Index::new(None, IndexKind::Range { start: -1, len: MAX_ROWS }).unwrap();
+    let mut integer = Index::new(None, IndexKind::Int64(vec![5].into())).unwrap();
     let before = integer.clone();
-    assert!(matches!(integer.extend(&added), Err(VolasError::Overflow(_))));
+    assert!(matches!(integer.extend(&added), Err(VolasError::Value(m)) if m.contains("a frame holds at most")));
     assert_eq!(integer, before);
 }
 
@@ -216,7 +237,7 @@ fn decreasing_string_prefix_does_not_hide_late_duplicate_labels() {
 
 #[test]
 fn range_append_column_capacity_error_preserves_frame_and_caches() {
-    let rows = DataFrame::from_columns(vec![], vec![], 1usize << 60).unwrap();
+    let rows = DataFrame::from_columns(vec![], vec![], MAX_ROWS - 1).unwrap();
     let mut target = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.])], None).unwrap();
     target.set_computed("x", std::sync::Arc::new("x".to_string()), crate::Reach { lookback: 0, resume: 0, continuation: 0, history: crate::History::Window });
     let before = target.clone();
@@ -248,7 +269,9 @@ fn typed_same_last_route_borrows_datetime_and_string_labels() {
 
 #[test]
 fn every_storage_capacity_returns_error_without_publication() {
-    let rows = DataFrame::from_columns(vec![], vec![], isize::MAX as usize).unwrap();
+    // the target's row and these make as many rows as a frame holds: each column's
+    // storage cannot grow to them
+    let rows = DataFrame::from_columns(vec![], vec![], MAX_ROWS - 1).unwrap();
     let columns = [
         Column::f64(vec![1.]), Column::f32(vec![1.]), Column::i64(vec![1]),
         Column::i32(vec![1]), Column::bool(vec![true]), Column::str(vec!["x".into()]),
@@ -279,7 +302,7 @@ fn physical_column_extent_carries_positional_capacity() {
 
 #[test]
 fn completing_partial_rows_admits_missing_column_capacity() {
-    let rows = DataFrame::from_columns(vec![], vec![], 1usize << 60).unwrap();
+    let rows = DataFrame::from_columns(vec![], vec![], MAX_ROWS - 1).unwrap();
     let target = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.])], None).unwrap();
     let before = target.clone();
     assert!(matches!(target.admit_data_rows(&rows), Err(VolasError::Overflow(_))));

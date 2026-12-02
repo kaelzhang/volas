@@ -224,7 +224,7 @@ except DirectiveSyntaxError as e:
 
 A period is any integer its argument admits, but a directive must be one a frame can
 meet: its lookback — the rows before its first value, summed down its `@` operands —
-may not exceed the rows a float64 column can hold (2⁶⁰ − 1 on a 64-bit build). A longer
+may not exceed the rows a frame holds (2⁶⁰ − 1 on a 64-bit build). A longer
 one raises `DirectiveValueError` when the directive is bound (`df[...]`, `exec`,
 `directive_lookback`, a `max_lookback` declaration); it never wraps into a short
 warm-up. Below that bound a period longer than the frame is the ordinary case: every

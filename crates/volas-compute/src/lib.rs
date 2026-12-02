@@ -11,7 +11,7 @@
 //! functions through; [`raw`] holds the recursive functions without it (TA-Lib's
 //! semantics: a NaN propagates).
 //!
-//! This crate has no dependencies. Inputs are borrowed slices; outputs are owned
+//! The crate depends on `volas-core`. Inputs are borrowed slices; outputs are owned
 //! `Vec`s. Array interoperability belongs to the caller.
 
 #![doc = include_str!("../README.md")]

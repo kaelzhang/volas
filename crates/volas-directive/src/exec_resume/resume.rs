@@ -21,6 +21,10 @@ use super::{bound, recursive, resume_of, shape, window_start};
 ///
 /// It reads a trailing window of the frame (see `window_start`).
 ///
+/// `prev_state` is a state this process formed, or one [`admits_state`](super::admits_state)
+/// admitted from outside it (a pickle's): words of another line are declined or computed
+/// with, never trusted to size or index anything.
+///
 /// `since` is the absolute position of the row the column's history starts at: when it
 /// lies before the frame's row 0 (the frame dropped its head), a resume missing complete
 /// rows of the history it reads declines rather than restart the recursion. The frame's

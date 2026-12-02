@@ -12,7 +12,10 @@ on every page and in both languages.
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
+from inspect import Parameter, signature
 from pathlib import Path
+import tomllib
 
 import pytest
 
@@ -95,3 +98,112 @@ def test_talib_parity_table_rows_have_a_talib_original():
         if line.startswith("| `") and line.split("|")[2].strip() in ("—", "-", "")
     ]
     assert not offenders, f"native commands in the TA-Lib parity table: {offenders}"
+
+
+def test_migration_table_keeps_the_arithmetic_recovery_column():
+    text = (_REPO / "docs/migration-3-to-4.md").read_text()
+    table = text[text.index("| Arithmetic at risk |"):].split("\n\n", 1)[0]
+    widths = [line.count("|") - 1 for line in table.splitlines()]
+    assert set(widths) == {3}, f"table renderer uses {widths[0]} columns for rows {widths[2:]}"
+
+
+@pytest.mark.parametrize("language", ["README.md", "README.zh-CN.md"])
+def test_rust_guide_names_the_owning_crate_for_lower_level_symbols(language):
+    path = _REPO / "crates/volas" / language
+    symbols = (
+        "volas_core::FoldLayout", "volas_core::AdmittedBars", "volas_core::AdmittedBar",
+        "volas_core::Bitmap", "volas_core::CombineOp", "volas_time::TimedBar",
+        "volas_time::OpenBar", "volas_time::PeriodAggregate",
+        "volas_directive::bind_frame", "volas_directive::types::Form",
+    )
+    text = path.read_text()
+    missing = [symbol for symbol in symbols if symbol not in text]
+    assert not missing, f"{path.name} leaves import paths ambiguous: {missing}"
+
+
+@pytest.mark.parametrize("page", ["dataframe-api", "series-api", "interop"])
+def test_public_markdown_uses_links_that_github_can_render(page):
+    text = (_REPO / f"docs/{page}.md").read_text()
+    assert not re.search(r"\{ref\}`|^\([\w-]+\)=$", text, re.MULTILINE)
+
+
+def test_dataframe_reference_has_a_series_arrow_import_section():
+    text = (_REPO / "docs/dataframe-api.md").read_text()
+    assert re.search(r"^### Series\.from_arrow\b", text, re.MULTILINE)
+    assert "(series-api.md#seriesfrom_arrow)" in text
+
+
+def test_chinese_readme_describes_naive_and_aware_datetime_labels():
+    naive = volas.DataFrame({"close": [1.0]}, index=[datetime(2026, 1, 1)])
+    aware = volas.DataFrame({"close": [1.0]}, index=[datetime(2026, 1, 1, tzinfo=timezone.utc)])
+    assert naive.tz is None and aware.tz is not None
+    section = (_REPO / "README.zh-CN.md").read_text().split("\n## 时区\n", 1)[1].split("\n## ", 1)[0]
+    assert "默认是 UTC" not in section
+    assert "naive" in section and "`tz=None`" in section
+
+
+def test_chinese_readme_explains_missing_directive_booleans():
+    df = volas.DataFrame({"close": [float("nan"), 1.0]})
+    assert df["close > 0"].to_list() == [volas.NA, True]
+    assert df["(close > 0) & 0"].to_list() == [False, False]
+    assert df["(close > 0) | 1"].to_list() == [True, True]
+    readme = (_REPO / "README.zh-CN.md").read_text()
+    operators = readme.split("\n#### 运算符\n", 1)[1].split("\n## ", 1)[0]
+    assert "`volas.NA`" in operators and "Kleene" in operators
+    assert ".fillna(False)" in operators and "na_value=" in operators
+    assert "比较与逻辑" in readme.split("\n## 缺失值（`volas.NA`）\n", 1)[1]
+
+
+@pytest.mark.parametrize("page", ["docs/functions.md", "README.zh-CN.md"])
+def test_csv_signature_documents_the_runtime_delimiter_position(page):
+    heading = re.search(r"^#+ read_csv\(([^\n]+)\)", (_REPO / page).read_text(), re.M)[1]
+    params = list(signature(volas.read_csv).parameters)
+    assert heading.split(", delimiter=None,")[0].endswith("sep=None")
+    assert params.index("delimiter") == params.index("sep") + 1
+
+
+@pytest.mark.parametrize("page,cls", [
+    ("docs/dataframe-api.md", volas.DataFrame),
+    ("docs/series-api.md", volas.Series),
+    ("docs/zh-CN/interop.md", volas.DataFrame),
+    ("docs/zh-CN/interop.md", volas.Series),
+])
+def test_arrow_import_signatures_show_copy_as_keyword_only(page, cls):
+    assert signature(cls.from_arrow).parameters["copy"].kind == Parameter.KEYWORD_ONLY
+    assert re.search(rf"{cls.__name__}\.from_arrow\([^()\n]+, \*, copy=False\)", (_REPO / page).read_text())
+
+
+def test_migration_names_the_rust_statistics_owner():
+    text = (_REPO / "docs/migration-3-to-4.md").read_text()
+    assert "`volas_core::stats::{std_ddof, var_ddof}`" in text
+
+
+def test_compute_crate_documentation_names_the_core_dependency():
+    root = _REPO / "crates/volas-compute"
+    assert "volas-core" in tomllib.loads((root / "Cargo.toml").read_text())["dependencies"]
+    docs = (root / "src/lib.rs").read_text()
+    assert "This crate has no dependencies" not in docs and "`volas-core`" in docs
+
+
+@pytest.mark.parametrize("page", ["docs/pandas-compatibility.md", "README.zh-CN.md"])
+def test_missing_value_guides_link_directly_to_numpy_export_rules(page):
+    text = (_REPO / page).read_text()
+    assert "sections above." not in text and "见上文 `df.to_numpy`" not in text
+    assert "见其专属小节" not in text
+    assert re.search(r"\]\([^\n)]+#dfto_numpy[^\n)]*\)", text)
+    assert re.search(r"\]\([^\n)]+#seriesto_numpy[^\n)]*\)", text)
+
+
+def test_development_guide_names_the_current_build_manifest_schema():
+    from scripts.build_release import MANIFEST_SCHEMA
+
+    text = (_REPO / "DEVELOPMENT.md").read_text()
+    assert f"Schema {MANIFEST_SCHEMA} manifests" in text
+
+
+def test_benchmark_guide_names_the_branch_built_by_pages():
+    import yaml
+
+    pages = yaml.safe_load((_REPO / ".github/workflows/pages.yml").read_text())
+    branch, = pages[True]["push"]["branches"]
+    assert f"weekly from `{branch}`" in (_REPO / "benchmarks/README.md").read_text()

@@ -89,7 +89,7 @@ pub fn vortex_with([high, low, close]: [&[f64]; 3], n: usize, plus: bool, origin
     }
     let means = kernels::sma_internal_pair(&terms, n, origin, 1, &mut (), |pair| pair);
     if !normal_ratio_operands::<false>(&means, n) && !vortex_terms_in_range(&terms) {
-        return vortex_settle(means, [high, low, close], n, plus);
+        return vortex_settle(means, terms, [high, low, close], n, plus);
     }
     means.into_iter().map(|[vm, tr]| sum_ratio::<false>(vm, tr, n)).collect()
 }
@@ -105,9 +105,17 @@ fn vortex_terms_in_range(terms: &[[f64; 2]]) -> bool {
 
 #[cold]
 #[inline(never)]
-fn vortex_settle(means: Vec<[f64; 2]>, [high, low, close]: [&[f64]; 3], n: usize, plus: bool) -> Vec<f64> {
-    means.into_iter().enumerate().map(|(i, [vm, tr])| {
-        if vm.is_infinite() | tr.is_infinite() {
+fn vortex_settle(means: Vec<[f64; 2]>, terms: Vec<[f64; 2]>, [high, low, close]: [&[f64]; 3], n: usize, plus: bool) -> Vec<f64> {
+    // A missing term makes its whole window missing. In a complete window
+    // the same NaN can come from normalizing finite sum words past MAX.
+    let mut last_missing = 0;
+    means.into_iter().zip(terms).enumerate().map(|(i, ([vm, tr], [movement, range]))| {
+        if movement.is_nan() || range.is_nan() {
+            last_missing = i;
+        }
+        if n == 0 || i < n || i - n < last_missing {
+            f64::NAN
+        } else if !(vm.is_finite() && tr.is_finite()) {
             vortex_wide([high, low, close], i + 1 - n..=i, n, plus)
         } else if tiny_ratio(vm, tr) {
             ratio_of_terms(i + 1 - n..=i, 1.0, |j| {

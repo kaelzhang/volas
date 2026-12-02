@@ -9,6 +9,27 @@ mod admission;
 pub(crate) use admission::{AppendMode, AppendPlan, AppendTail, IndexInput, RowPlan};
 use admission::ValidatedLabels;
 
+/// The most rows a frame (and the index it shares with its series) holds: every row of
+/// its widest representation — an 8-byte value or label per row — fits one allocation
+/// of at most `isize::MAX` bytes, the bound Rust and NumPy put on an array. Stored
+/// columns and labels never exceed it; a row count that arrives without storage (a
+/// range index, a zero-column batch, an append of unlabelled rows) is admitted against
+/// it ([`admit_rows`]) before anything is sized by it.
+pub const MAX_ROWS: usize = isize::MAX as usize / std::mem::size_of::<i64>();
+
+/// The row-capacity rule: `rows` is a height a frame can have, or a `Value` error.
+#[inline]
+pub fn admit_rows(rows: usize) -> Result<()> {
+    if rows > MAX_ROWS { return Err(row_capacity_error(rows)); }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn row_capacity_error(rows: usize) -> VolasError {
+    VolasError::Value(format!("a frame holds at most {MAX_ROWS} rows, not {rows}"))
+}
+
 /// Row labels plus an optional name.
 ///
 /// `name` is index-wide metadata (pandas `Index.name`): it is recorded by
@@ -373,11 +394,16 @@ impl Index {
     }
 
     /// The label at position `i` (for membership tests like `drop`).
+    ///
+    /// Panics if `i` is outside the index.
     pub fn label_at(&self, i: usize) -> Label {
         #[cfg(test)]
         tests_cost::record_label_read();
         match &self.kind {
-            IndexKind::Range { start, .. } => Label::I64(start + i as i64),
+            IndexKind::Range { start, len } => {
+                assert!(i < *len, "index position out of bounds");
+                Label::I64(start + i as i64)
+            }
             IndexKind::Int64(v) => Label::I64(v[i]),
             IndexKind::Datetime(v, _) => Label::I64(v[i]),
             IndexKind::Str(v) => Label::Str(v.get(i).to_owned()),
@@ -505,9 +531,6 @@ impl Index {
     /// string one stays unique) is checked by this owner's append admission plan.
     pub fn check_append(&self, other: &Index) -> Result<()> {
         use IndexKind::*;
-        if let Range { start, len } = &other.kind {
-            if *start != 0 && *len > isize::MAX as usize / std::mem::size_of::<i64>() { return Err(integer_capacity_error(*len)); }
-        }
         match (&self.kind, &other.kind) {
             (Range { .. }, Range { .. } | Int64(_))
             | (Int64(_), Int64(_))
@@ -736,7 +759,9 @@ fn validate_labels(kind: &IndexKind) -> Result<LabelOrder> {
 /// The range invariant shared by explicit construction and append plans.
 #[inline]
 fn validate_range(start: i64, len: usize) -> Result<()> {
-    if len > 0 && i64::try_from(len - 1).ok().and_then(|span| start.checked_add(span)).is_none() {
+    admit_rows(len)?;
+    // an admitted length's last offset is an int64 (`MAX_ROWS < i64::MAX`)
+    if len > 0 && start.checked_add((len - 1) as i64).is_none() {
         return Err(range_overflow());
     }
     Ok(())

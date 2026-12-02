@@ -333,16 +333,16 @@ upload publish:
 bump:
 	@test -n "$(TYPE)" || { echo "TYPE is required: make bump TYPE={major|minor|patch}"; exit 1; }
 	@test -z "$$(git status --porcelain)" || { echo "working tree is not clean -- commit or stash first"; exit 1; }
-	@next=$$(python3 scripts/bump_version.py --next "$(TYPE)") || exit 1; \
+	@next=$$($(PYTHON) scripts/bump_version.py --next "$(TYPE)") || exit 1; \
 	if git rev-parse -q --verify "refs/tags/$$next" >/dev/null 2>&1; then \
 		echo "tag $$next already exists -- aborting"; exit 1; \
 	fi; \
 	echo "\033[1m>> Bumping version to $$next <<\033[0m"; \
-	python3 scripts/bump_version.py "$(TYPE)" >/dev/null || exit 1; \
-	git add Cargo.toml Cargo.lock; \
-	git commit -m "chore(release): $$next" -- Cargo.toml Cargo.lock; \
-	git tag "$$next"; \
-	git push origin HEAD "refs/tags/$$next"; \
+	$(PYTHON) scripts/bump_version.py "$(TYPE)" >/dev/null || exit 1; \
+	git add Cargo.toml Cargo.lock && \
+	git commit -m "chore(release): $$next" -- Cargo.toml Cargo.lock && \
+	git tag "$$next" && \
+	git push origin HEAD "refs/tags/$$next" && \
 	echo "\033[1m>> Released $$next -- pushed commit + tag <<\033[0m"
 
 # Development workflow: build and fast test (no coverage) for a tight inner loop.

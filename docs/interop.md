@@ -22,7 +22,7 @@ df.to_csv('out.csv', index=True)   # subset of pandas to_csv; returns a str if p
 how a missing value crosses into pandas — see
 [`df.to_pandas`](dataframe-api.md#dfto_pandasdtype_backendnumpy---pandasdataframe) for the per-value
 breakdown. A single column exports the same way with
-{ref}`series.to_pandas <series-to-pandas>`.
+[`series.to_pandas`](series-api.md#seriesto_pandasdtype_backendnumpy---pandasseries).
 
 `from_pandas` keeps index labels and their name, including non-default
 `RangeIndex` labels and frames containing only an index. Import checks labels:
@@ -106,9 +106,9 @@ np.from_dlpack(df['close'])        # zero-copy ndarray view
 ```
 
 The high-level entry points — [`df.to_arrow`](dataframe-api.md#dfto_arrow---pyarrowtable) /
-[`DataFrame.from_arrow`](dataframe-api.md#dataframefrom_arrowdata-copyfalse---dataframe),
-{ref}`series.to_arrow <series-to-arrow>` /
-{ref}`Series.from_arrow <series-from-arrow>` — are documented under
+[`DataFrame.from_arrow`](dataframe-api.md#dataframefrom_arrow),
+[`series.to_arrow`](series-api.md#seriesto_arrow---pyarrowarray) /
+[`Series.from_arrow`](series-api.md#seriesfrom_arrow) — are documented under
 Usage. They sit on these **standard protocol methods**, which Arrow / array consumers
 call automatically (so you rarely call them yourself):
 
@@ -196,7 +196,6 @@ df['qty'].to_numpy(dtype='int64', na_value=0)    # or fill the holes with na_val
 pa.array(df['qty'])                              # lossless: keeps int64 + the null bitmap
 ```
 
-(arrow-import-trust-boundary)=
 ### Arrow import trust boundary
 
 The Arrow C-Data and C-Stream interfaces hand over raw pointers together with the
@@ -204,11 +203,15 @@ lengths the producer declares for them. No consumer can find out how much memory
 really stands behind a pointer, so an import checks everything the structs and their
 contents state and relies on the producer for the rest.
 
-**What volas checks.** Before arrow-rs reads anything: the schema's shape — a stream
+**What volas checks.** Before anything dereferences them: every struct pointer — the
+capsule payloads, the stream, and each child and dictionary — is present and aligned
+for its struct, and an array capsule and its schema capsule do not overlap. Before
+arrow-rs reads anything: the schema's shape — a stream
 is a struct of columns, and a column has no children and at most one dictionary, whose
 values are a plain column (so a schema whose pointers loop back is refused) — and the
 C structs: a supported format, a non-negative `length` and `offset` whose buffer extents fit in memory, a null
-count within the length and backed by a validity bitmap, the buffer and child counts of
+count within the length and backed by a validity bitmap (a declared count of 0 with a
+bitmap is checked against the bitmap, which arrow-rs would otherwise drop), the buffer and child counts of
 the format and its schema, a stream batch's row window (`offset + length`) inside each
 of its columns, and the presence of every pointer the layout needs — and the
 values arrow-rs's own import reads, with their alignment: a string array's last offset
@@ -217,7 +220,9 @@ remaining layout and alignment, every string offset (in range and monotonic), ev
 string view (inside the data buffer it names, by its declared size) and the UTF-8 of
 every present string. A malformed field raises `ValueError`. A `null` column has no
 buffers, so its declared length is backed by no memory: one longer than volas can
-allocate also raises `ValueError`.
+allocate also raises `ValueError`, as does a dictionary-encoded string column whose
+cells, each a copy of its value, add up to more than the host can allocate. Schema
+metadata is never read: volas imports names, types and nullability only.
 
 **What the producer guarantees.** Each buffer really holds the bytes that the array's
 `length` and `offset`, its string offsets and its string view sizes declare. An array
@@ -231,7 +236,6 @@ polars and other Arrow libraries keep this guarantee for the arrays they export.
 `pyarrow.ipc` (which bounds every buffer by the message it arrived in), check it with
 `validate(full=True)`, and import the resulting pyarrow objects.
 
-(numpy-export-rules)=
 ### NumPy export rules
 
 `np.asarray(df)` and `np.array(df)` use the same 2-D export as `df.to_numpy()`.

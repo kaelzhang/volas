@@ -272,7 +272,7 @@ jobs:
 
       - name: twine check (metadata sanity before publish)
         run: |
-          # maturin >= 1.14 emits PEP 639 metadata (License-File /
+          # maturin 1.13.3 emits PEP 639 metadata (License-File /
           # License-Expression, Metadata-Version 2.4). twine validates through
           # `packaging`, and the runner's SYSTEM packaging (24.0) predates
           # PEP 639 — pip leaves it untouched ("requirement satisfied") and

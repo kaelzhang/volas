@@ -74,7 +74,9 @@ pub fn replay_live(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize) -> O
 
 fn replay_for(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize, prefix: super::prefix::Use) -> Option<(Column, Checkpoint)> {
     if !supported(node) { return None; }
-    let first = (cp.at + 1).checked_sub(df.origin())?;
+    // the checkpoint is a caller's: its row and its rows are checked, never trusted
+    let next = cp.at.checked_add(1)?;
+    let first = next.checked_sub(df.origin())?;
     if first > end || end > df.height() { return None; }
     if first == end {
         // no rows: no values, of the dtype the directive's own rows have
@@ -92,11 +94,36 @@ fn replay_for(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize, prefix: s
         c.append(&df.column(n).ok()?.slice(first, end)).ok()?;
         Some(c)
     }).collect::<Option<Vec<_>>>()?;
-    let joined = DataFrame::new(names, cols, None).ok()?.with_origin(cp.at + 1 - held);
+    let joined = DataFrame::new(names, cols, None).ok()?.with_origin(next.checked_sub(held)?);
     let (values, mut state, _) = super::execute_with_states(&joined, node).ok()?;
     if prefix == super::prefix::Use::Preserve && super::prefix::requires_prefix_checkpoint(node) {
         state = super::prefix::seal(&joined, node, joined.height());
     }
     let next = checkpoint(&joined, node, state, joined.height(), true)?;
     Some((values.slice(held, joined.height()), next))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A checkpoint is a caller's: the row it names and the rows it holds are checked
+    /// against each other and the frame, never trusted — a row past every `usize`, or more
+    /// raw rows than the history has up to its row, is no checkpoint to replay.
+    #[test]
+    fn a_checkpoint_whose_row_and_rows_disagree_is_not_replayed() {
+        let df = DataFrame::new(vec!["close".into()], vec![Column::f64((0..30).map(|i| 100.0 + i as f64).collect())], None).unwrap();
+        let node = crate::parse("ema:5").unwrap();
+        let raw = |n| vec![("close".to_string(), df.column("close").unwrap().slice(0, n))];
+        let own = Checkpoint { at: 9, state: None, raw: raw(10) };
+        assert!(replay(&df, &node, &own, 20).is_some());
+        let sealed = capture(&df, &node, 10).unwrap();
+        assert!(sealed.state.is_some() && replay(&df, &node, &sealed, 20).is_some());
+        for cp in [Checkpoint { at: usize::MAX, state: None, raw: raw(10) },
+                   Checkpoint { at: usize::MAX, ..sealed },
+                   Checkpoint { at: 2, state: None, raw: raw(10) }] {
+            assert!(replay(&df, &node, &cp, 20).is_none(), "at {}", cp.at);
+            assert!(replay_live(&df, &node, &cp, 20).is_none(), "at {}", cp.at);
+        }
+    }
 }
