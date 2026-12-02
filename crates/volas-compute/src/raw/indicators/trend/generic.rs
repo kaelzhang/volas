@@ -66,7 +66,7 @@ impl RecursiveKind {
             Self::Dema => period.saturating_sub(1).saturating_mul(2),
             Self::Tema => period.saturating_sub(1).saturating_mul(3),
             Self::Kama => period,
-            Self::Mama => 32,
+            Self::Mama => crate::raw::indicators::hilbert::MAMA_LOOKBACK,
             Self::T3 => period.saturating_sub(1).saturating_mul(6),
         }
     }

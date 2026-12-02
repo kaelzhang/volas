@@ -42,6 +42,7 @@ pub fn sar(high: &[f64], low: &[f64], acceleration: f64, maximum: f64) -> Vec<f6
 /// SAR with a cached proof that both input columns are within `INPUT_MAGNITUDE_LIMIT`.
 #[doc(hidden)]
 pub fn sar_with(high: &[f64], low: &[f64], acceleration: f64, maximum: f64, bounded: bool) -> Vec<f64> {
+    if high.len() != low.len() { return Vec::new(); }
     let n = high.len();
     let mut out = crate::buf::OutBuf::warmup(n, 1);
     if n >= 2 {
@@ -81,6 +82,7 @@ pub fn sar_final_state_with(
     maximum: f64,
     bounded: bool,
 ) -> Option<Vec<f64>> {
+    if high.len() != low.len() { return None; }
     if high.len() < 2 {
         return None;
     }
@@ -120,6 +122,7 @@ pub fn sar_resume_with(
     out: &mut Vec<f64>,
     bounded: bool,
 ) -> Option<Vec<f64>> {
+    if high.len() != low.len() { return None; }
     if from < 2 {
         return None;
     }
@@ -382,6 +385,7 @@ pub fn sarext_pass_with<S: crate::pass::StateSink>(
     bounded: bool,
     states: &mut S,
 ) -> Vec<f64> {
+    if high.len() != low.len() { return Vec::new(); }
     let n = high.len();
     let mut out = crate::buf::OutBuf::warmup(n, 1);
     if n >= 2 {
@@ -447,6 +451,7 @@ pub fn sarext_final_state_with(
     accel_max_short: f64,
     bounded: bool,
 ) -> Option<Vec<f64>> {
+    if high.len() != low.len() { return None; }
     if high.len() < 2 {
         return None;
     }
@@ -503,6 +508,7 @@ pub fn sarext_resume_with(
     out: &mut Vec<f64>,
     bounded: bool,
 ) -> Option<Vec<f64>> {
+    if high.len() != low.len() { return None; }
     if from < 2 {
         return None;
     }

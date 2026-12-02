@@ -36,6 +36,7 @@ fn psy_value(current: f64, prior: f64) -> f64 { f64::from(current > prior) }
 /// with `PVT_0 = 0`.
 /// Source: StockCharts / Investopedia — Price Volume Trend.
 pub fn pvt(close: &[f64], volume: &[f64]) -> Vec<f64> {
+    if close.len() != volume.len() { return Vec::new(); }
     pvt_totals(close, volume).0
 }
 
@@ -75,6 +76,7 @@ fn volume_index_wide(close: &[f64], volume: &[f64], on_down: bool) -> Vec<f64> {
 }
 
 fn volume_index_pass<const RECOVER: bool>(close: &[f64], volume: &[f64], on_down: bool) -> Vec<f64> {
+    if close.len() != volume.len() { return Vec::new(); }
     const BASE: f64 = 1000.0;
     if close.is_empty() {
         return Vec::new();
@@ -133,6 +135,7 @@ pub fn cmf_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f
 /// Batch pass using the caller's remembered all-finite input fact.
 #[allow(clippy::too_many_arguments)]
 pub fn cmf_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], n: usize, origin: usize, complete: bool, states: &mut S) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return Vec::new(); }
     let mut mfv = missing::map_terms_packed(close.len(), 0, complete, |i| [high[i], low[i], close[i]],
         |i, [h, l, c]| super::volume::money_flow_volume_parts(h, l, c, volume[i]));
     let (mut a, mut b) = (states.child(), states.child());
@@ -202,6 +205,7 @@ pub fn chop(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize) -
 
 /// CHOP with a remembered bound on the price inputs.
 pub fn chop_with(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize, bounded: bool) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     if bounded { chop_read::<true>(high, low, close, n, origin) }
     else { chop_read::<false>(high, low, close, n, origin) }
 }
@@ -319,6 +323,7 @@ use trends::{index_advance, index_growth, pvt_add};
 /// `[pvt (Total words), prev_close]` after a full [`pvt`] — the seed a [`pvt_resume`] needs. `None` for
 /// an empty series.
 pub fn pvt_final_state(close: &[f64], volume: &[f64]) -> Option<Vec<f64>> {
+    if close.len() != volume.len() { return None; }
     let n = close.len();
     if n == 0 {
         return None;
@@ -351,6 +356,7 @@ pub fn pvt_resume(
 /// `[index, prev_close, prev_volume]` after a full [`volume_index`]. `None` for an empty
 /// series. `on_down` selects the NVI (volume-falling) variant, matching the kernel.
 fn volume_index_final_state(close: &[f64], volume: &[f64], on_down: bool) -> Option<Vec<f64>> {
+    if close.len() != volume.len() { return None; }
     let n = close.len();
     if n == 0 {
         return None;
@@ -378,7 +384,8 @@ fn volume_index_resume(
     state: &[f64; 3],
     on_down: bool,
     out: &mut Vec<f64>,
-) -> Vec<f64> {
+) -> Option<Vec<f64>> {
+    if from > close.len() || close.len() != volume.len() { return None; }
     let mut val = state[0];
     let mut prev_c = state[1];
     let mut prev_v = state[2];
@@ -396,7 +403,7 @@ fn volume_index_resume(
         prev_c = close[i];
         prev_v = volume[i];
     }
-    vec![val, prev_c, prev_v]
+    Some(vec![val, prev_c, prev_v])
 }
 
 /// `[nvi, prev_close, prev_volume]` after a full [`nvi`].
@@ -406,13 +413,14 @@ pub fn nvi_final_state(close: &[f64], volume: &[f64]) -> Option<Vec<f64>> {
 
 /// Resume [`nvi`]; see [`volume_index_resume`].
 /// Appends rows `[from, n)` to `out` and returns the carried state.
+/// Returns `None` without changing `out` if the input extents or periods are invalid.
 pub fn nvi_resume(
     close: &[f64],
     volume: &[f64],
     from: usize,
     state: &[f64; 3],
     out: &mut Vec<f64>,
-) -> Vec<f64> {
+) -> Option<Vec<f64>> {
     volume_index_resume(close, volume, from, state, true, out)
 }
 
@@ -423,13 +431,14 @@ pub fn pvi_final_state(close: &[f64], volume: &[f64]) -> Option<Vec<f64>> {
 
 /// Resume [`pvi`]; see [`volume_index_resume`].
 /// Appends rows `[from, n)` to `out` and returns the carried state.
+/// Returns `None` without changing `out` if the input extents or periods are invalid.
 pub fn pvi_resume(
     close: &[f64],
     volume: &[f64],
     from: usize,
     state: &[f64; 3],
     out: &mut Vec<f64>,
-) -> Vec<f64> {
+) -> Option<Vec<f64>> {
     volume_index_resume(close, volume, from, state, false, out)
 }
 
@@ -444,7 +453,7 @@ pub fn pvt_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if row == 0 || state.len() != Total::WORDS + 1 || next.len() != state.len() || row >= close.len() {
+    if row == 0 || state.len() != Total::WORDS + 1 || next.len() != state.len() || row >= close.len() || close.len() != volume.len() {
         return None;
     }
     let prev = state[2];
@@ -465,7 +474,7 @@ fn volume_index_resume_one(
     next: &mut [f64],
     on_down: bool,
 ) -> Option<f64> {
-    if row == 0 || state.len() != 3 || next.len() != 3 || row >= close.len() {
+    if row == 0 || state.len() != 3 || next.len() != 3 || row >= close.len() || close.len() != volume.len() {
         return None;
     }
     let val = state[0];
@@ -521,6 +530,7 @@ pub fn cmf_state(
     n: usize,
     origin: usize,
 ) -> Option<Vec<f64>> {
+    if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return None; }
     state_after(Slide::<1>::initial(origin).repeat(2), close.len(), |row, prev, next| {
         cmf_step(high, low, close, volume, n, row, prev, next)
     })
@@ -538,13 +548,16 @@ pub fn cmf_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return None; }
     const S: usize = super::SUM_STATE;
     if row >= close.len() || state.len() != 2 * S || next.len() != 2 * S {
         return None;
     }
-    let (n_mfv, n_vol) = next.split_at_mut(S);
+    let mut staged = [0.0; 2 * S];
+    let (n_mfv, n_vol) = staged.split_at_mut(S);
     let flow = super::sum_internal_row(n, row, |j| mfv(high, low, close, volume, j), &state[..S], n_mfv)?;
     let vol = super::sum_row(n, row, |j| volume[j], &state[S..], n_vol)?;
+    next.copy_from_slice(&staged);
     Some(cmf_settled([high, low, close, volume], n, row, flow, vol))
 }
 
@@ -583,11 +596,13 @@ pub fn kst_step(close: &[f64], row: usize, state: &[f64], next: &mut [f64]) -> O
     if row >= close.len() || state.len() != 4 * S || next.len() != 4 * S {
         return None;
     }
+    let mut staged = [0.0; 4 * S];
     let mut r = [0.0; 4];
     for (k, (roc, sma)) in KST_LEGS.into_iter().enumerate() {
-        let (s, n) = (&state[k * S..(k + 1) * S], &mut next[k * S..(k + 1) * S]);
+        let (s, n) = (&state[k * S..(k + 1) * S], &mut staged[k * S..(k + 1) * S]);
         r[k] = kernels::sma_internal_step(sma, row, |j| kst_roc(close, roc, j), s, n)?;
     }
+    next.copy_from_slice(&staged);
     let value = kst_weighted_sum(r);
     Some(if value.is_finite() { value } else { kst_value_wide(r) })
 }
@@ -657,17 +672,17 @@ mod tests {
 
             let st = nvi_final_state(c, v).unwrap();
             let mut tail = Vec::new();
-            nvi_resume(&close, &vol, from, st.as_slice().try_into().unwrap(), &mut tail);
+            nvi_resume(&close, &vol, from, st.as_slice().try_into().unwrap(), &mut tail).unwrap();
             assert_bits(&tail, &nvi_full[from..], "nvi");
 
             let st = pvi_final_state(c, v).unwrap();
             let mut tail = Vec::new();
-            pvi_resume(&close, &vol, from, st.as_slice().try_into().unwrap(), &mut tail);
+            pvi_resume(&close, &vol, from, st.as_slice().try_into().unwrap(), &mut tail).unwrap();
             assert_bits(&tail, &pvi_full[from..], "pvi");
 
             let st = efi_final_state(c, v, 13).unwrap();
             let mut tail = Vec::new();
-            efi_resume(&close, &vol, 13, from, st.as_slice().try_into().unwrap(), &mut tail);
+            efi_resume(&close, &vol, 13, from, st.as_slice().try_into().unwrap(), &mut tail).unwrap();
             assert_bits(&tail, &efi_full[from..], "efi");
 
             let st = tsi_final_state(c, 25, 13).unwrap();

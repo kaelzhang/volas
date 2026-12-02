@@ -282,6 +282,7 @@ pub fn mfi_state(
     period: usize,
     origin: usize,
 ) -> Option<Vec<f64>> {
+    if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return None; }
     state_after(Slide::<2>::initial(origin), close.len(), |row, prev, next| {
         mfi_step(high, low, close, volume, period, row, prev, next)
     })
@@ -300,6 +301,7 @@ pub fn mfi_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return None; }
     if period == 0 || row >= close.len() || next.len() != Slide::<2>::STATE || state.len() != next.len() {
         return None;
     }

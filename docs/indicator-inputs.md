@@ -15,11 +15,23 @@ A resume at the length has an empty tail. The state and its history must
 still meet the indicator's requirements, including when the current row is
 missing.
 
-The raw `ad_resume`, `obv_resume`, `pvt_resume`, `wad_resume`, `tsi_resume`
-and `tsi_resume_with` functions return `Option<Vec<f64>>`. The option reports
-an invalid position, input shape, period where applicable, or scale marker.
-On `None` these functions leave the output vector untouched. Pass the returned
-state to the next valid continuation.
+Raw batch continuations return `Option<Vec<f64>>`. This includes the EMA
+family (EMA, SMMA, DEMA, TEMA, T3, TRIX and MACD), ASI, EFI, NVI and PVI.
+An invalid position, input shape, period or encoded state can return `None`.
+On `None`, a batch continuation leaves `out` untouched and a step leaves
+`next` untouched. Pass the returned state to the next valid continuation.
+Raw total batch kernels that index aligned columns return an empty output
+for incompatible lengths. The single-row TR and Fast %K lookups return NaN
+when their input slices cannot supply the requested row. The EMA cascade
+step (`ema_cascade_step`) takes its period as a `NonZeroUsize`.
+
+`volas_directive::exec::execute_resume_step` takes a reusable
+`ResumeScratch` after its `next` argument. Create one with
+`ResumeScratch::default()` and reuse it across rows. The step stages the
+new state there and writes `next` only when it succeeds, so `next` is
+unchanged on `None`, including when a later node or the final expression
+in a chain declines. The workspace grows only when a state is longer than
+any it staged before, so a reused workspace makes the step allocation-free.
 
 A marked batch pass can publish states before the first complete window.
 Its carried rings have their full width, zero-padded for rows that precede

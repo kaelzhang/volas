@@ -150,7 +150,7 @@ pub(crate) fn execute_inputs(ops: &Operands, cmd: &crate::complete::BoundCommand
 
 pub use crate::exec_resume::{
     admits_state, capture, capture_states, checkpoint, checkpoints, execute_resume, execute_resume_step, execute_with_states, execute_with_states_and_anchors, execute_for_cache, initial_state, replay,
-    replay_live, WithStates,
+    replay_live, ResumeScratch, WithStates,
 };
 pub use crate::exec_resume::prefix::requires_prefix_checkpoint;
 
@@ -689,14 +689,14 @@ mod tests {
         // (`stochrsi`), a finite-memory one (`llv`), a `macd` sub-line that is no step's,
         // and a `next` of the wrong length all decline, so the refresh takes the Vec path.
         let mut next = [0.0; 2];
-        assert!(execute_resume_step(&df, &p("stochrsi.k:14,14,3"), &[1.0], (5, 0), &mut next[..1])
+        assert!(execute_resume_step(&df, &p("stochrsi.k:14,14,3"), &[1.0], (5, 0), &mut next[..1], &mut crate::exec::ResumeScratch::default())
             .is_none());
-        assert!(execute_resume_step(&df, &p("llv:5"), &[1.0], (5, 0), &mut next[..1]).is_none());
-        assert!(execute_resume_step(&df, &p("rsi:14"), &[1.0, 1.0], (5, 0), &mut next[..1]).is_none());
+        assert!(execute_resume_step(&df, &p("llv:5"), &[1.0], (5, 0), &mut next[..1], &mut crate::exec::ResumeScratch::default()).is_none());
+        assert!(execute_resume_step(&df, &p("rsi:14"), &[1.0, 1.0], (5, 0), &mut next[..1], &mut crate::exec::ResumeScratch::default()).is_none());
         // a composite average declines a state of the wrong length, and a row past the end
-        assert!(execute_resume_step(&df, &p("apo"), &[1.0, 1.0], (5, 0), &mut next[..2]).is_none());
+        assert!(execute_resume_step(&df, &p("apo"), &[1.0, 1.0], (5, 0), &mut next[..2], &mut crate::exec::ResumeScratch::default()).is_none());
         let apo = initial_state(&df, &p("apo"), usize::MAX).unwrap();
         let mut n = apo.clone();
-        assert!(execute_resume_step(&df, &p("apo"), &apo, (df.height(), 0), &mut n).is_none());
+        assert!(execute_resume_step(&df, &p("apo"), &apo, (df.height(), 0), &mut n, &mut crate::exec::ResumeScratch::default()).is_none());
     }
 }

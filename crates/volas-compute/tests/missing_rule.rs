@@ -724,11 +724,12 @@ fn the_recursive_kernels_run_on_the_complete_rows() {
     let gathered: Vec<_> = both.iter().step_by(2).copied().collect();
     assert_eq!(bits(&kern::wilder(&gathered, 5).to_vec()), bits(&kern::wilder(x[0], 5).to_vec()));
     // a missing value stepped over leaves the cascade where it was
+    let three = std::num::NonZeroUsize::new(3).unwrap();
     let mut e = [1.0, 2.0];
-    kern::ema_cascade_step(&mut e, f64::NAN, 3);
+    kern::ema_cascade_step(&mut e, f64::NAN, three);
     assert_eq!(e, [1.0, 2.0]);
-    kern::ema_cascade_step(&mut e, 3.0, 3);
+    kern::ema_cascade_step(&mut e, 3.0, three);
     let mut r = [1.0, 2.0];
-    raw_kern::ema_cascade_step(&mut r, 3.0, 3);
+    raw_kern::ema_cascade_step(&mut r, 3.0, three);
     assert_eq!(e, r);
 }

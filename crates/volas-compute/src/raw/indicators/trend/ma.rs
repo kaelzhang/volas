@@ -55,9 +55,11 @@ pub fn ema_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
 /// Resume [`ema`] from `state = [ema_{from-1}]` over rows `[from, n)`, bit-identical to a
 /// full recompute. Reads only `data[from..]`.
 /// Appends rows `[from, n)` to `out` and returns the carried state.
-pub fn ema_resume(data: &[f64], period: usize, from: usize, state: &[f64; 1], out: &mut Vec<f64>) -> Vec<f64> {
+/// Returns `None` without changing `out` if the input extents or periods are invalid.
+pub fn ema_resume(data: &[f64], period: usize, from: usize, state: &[f64; 1], out: &mut Vec<f64>) -> Option<Vec<f64>> {
+    if period == 0 { return None; }
     let k = smoothing::ema_k(period);
-    let tail = &data[from..];
+    let tail = data.get(from..)?;
     let first = out.len();
     let mut e = state[0];
     out.reserve(tail.len());
@@ -69,7 +71,7 @@ pub fn ema_resume(data: &[f64], period: usize, from: usize, state: &[f64; 1], ou
     if !e.is_finite() {
         e = repair_ema_tail(tail, k, state[0], &mut out[first..]);
     }
-    vec![e]
+    Some(vec![e])
 }
 
 #[cold]
@@ -110,13 +112,15 @@ pub fn smma_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
 /// Resume [`smma`] from `state = [rma_{from-1}]` over rows `[from, n)`. Reads only
 /// `data[from..]`.
 /// Appends rows `[from, n)` to `out` and returns the carried state.
+/// Returns `None` without changing `out` if the input extents or periods are invalid.
 pub fn smma_resume(
     data: &[f64],
     period: usize,
     from: usize,
     state: &[f64; 1],
     out: &mut Vec<f64>,
-) -> Vec<f64> {
+) -> Option<Vec<f64>> {
+    if period == 0 || from > data.len() { return None; }
     let wilder = smoothing::Wilder::new(period);
     let n = data.len();
     let mut w = state[0];
@@ -125,7 +129,7 @@ pub fn smma_resume(
         w = wilder.step(w, x);
         out.push(w);
     }
-    vec![w]
+    Some(vec![w])
 }
 
 /// Single new-row SMMA resume: the value at `row`, with the state as of `row` (`[w]`,
@@ -380,6 +384,7 @@ pub fn vwma_pass(close: &[f64], volume: &[f64], period: usize, origin: usize, st
 
 /// Batch VWMA with an optional proof that each input is inside the magnitude band.
 pub fn vwma_pass_with(close: &[f64], volume: &[f64], period: usize, origin: usize, within_band: bool, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+    if close.len() != volume.len() { return Vec::new(); }
     if within_band { vwma_rows::<true>(close, volume, period, origin, states) }
     else { vwma_rows::<false>(close, volume, period, origin, states) }
 }
@@ -786,6 +791,7 @@ pub fn ma_step(
 
 /// [`vwma`]'s state (row 0 at absolute position `origin`): the [`Slide`] of `[Σc·v, Σv]`.
 pub fn vwma_state(close: &[f64], volume: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
+    if close.len() != volume.len() { return None; }
     state_after(Slide::<2>::initial(origin), close.len(), |row, prev, next| {
         vwma_step(close, volume, period, row, prev, next)
     })
@@ -800,6 +806,7 @@ pub fn vwma_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
+    if close.len() != volume.len() { return None; }
     if period == 0 || row >= close.len() || next.len() != Slide::<2>::STATE {
         return None;
     }
@@ -853,16 +860,18 @@ pub fn hma_step(
     let (s_half, rest) = state.split_at(WMA_STATE);
     let (s_full, rest) = rest.split_at(WMA_STATE);
     let (s_out, ring) = rest.split_at(WMA_STATE);
-    let (n_half, nrest) = next.split_at_mut(WMA_STATE);
+    let mut staged = [0.0; 3 * WMA_STATE];
+    let (n_half, nrest) = staged.split_at_mut(WMA_STATE);
     let (n_full, nrest) = nrest.split_at_mut(WMA_STATE);
-    let (n_out, n_ring) = nrest.split_at_mut(WMA_STATE);
+    let n_out = nrest;
     let wh = wma_row(half, row, &c, s_half, n_half)?;
     let wf = wma_row(period, row, &c, s_full, n_full)?;
     let raw = hma_blend(wh, wf);
     // the blend at row j: `ring` holds rows `row-sq .. row-1`, oldest first
     let blend = |j: usize| if j == row { raw } else { ring[sq - (row - j)] };
     let value = wma_row(sq, row, &blend, s_out, n_out)?;
-    ring_push(ring, raw, n_ring);
+    next[..3 * WMA_STATE].copy_from_slice(&staged);
+    ring_push(ring, raw, &mut next[3 * WMA_STATE..]);
     Some(value)
 }
 
@@ -891,10 +900,12 @@ pub fn bbi_step(
         return None;
     }
     let term = |j: usize| close[j];
+    let mut staged = [0.0; 4 * S];
     let mut m = [0.0; 4];
     for (k, p) in [a, b, c, d].into_iter().enumerate() {
-        m[k] = kernels::sma_step(p, row, term, &state[k * S..(k + 1) * S], &mut next[k * S..(k + 1) * S])?;
+        m[k] = kernels::sma_step(p, row, term, &state[k * S..(k + 1) * S], &mut staged[k * S..(k + 1) * S])?;
     }
+    next.copy_from_slice(&staged);
     Some(bbi_of::<false>(m))
 }
 }

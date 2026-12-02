@@ -119,7 +119,7 @@ fn faults(df: &DataFrame, node: &Ast) -> Vec<String> {
     let longer = frame(rows + 1);
     let resumed = state.as_ref().and_then(|state| super::execute_resume(&longer, node, state, rows, rows + 1, 0));
     faults.extend(resumed.iter().flat_map(|(col, next)| [missing("execute_resume", col), sized("resumed state", Some(next))]).flatten());
-    let stepped = state.as_ref().and_then(|state| super::execute_resume_step(&longer, node, state, (rows, 0), &mut state.clone()));
+    let stepped = state.as_ref().and_then(|state| super::execute_resume_step(&longer, node, state, (rows, 0), &mut state.clone(), &mut crate::exec::ResumeScratch::default()));
     faults.extend(stepped.filter(|value| unmet && rows < crate::lookback::lookback(node) && !value.is_nan()).map(|value| format!("execute_resume_step: {value} before the lookback")));
     faults
 }
@@ -151,7 +151,8 @@ fn an_unmeetable_period_is_missing_values_on_every_path() {
 /// What a pickle carries back is admitted only as a state of its own line: every line's
 /// own states — the carried pair and a history checkpoint's — are admitted, and no
 /// alteration of a word that admission lets through makes a continuation panic or
-/// allocate by it; it continues, or declines and the caller recomputes.
+/// allocate by it; it continues, or declines — leaving the step's `next` untouched — and
+/// the caller recomputes.
 #[test]
 fn a_line_admits_its_own_states_and_no_admitted_alteration_panics() {
     // past every line's warm-up (the Hilbert transform's is the longest), so each
@@ -178,12 +179,18 @@ fn a_line_admits_its_own_states_and_no_admitted_alteration_panics() {
                 words[at] = value;
                 if !super::admits_state(&node, &words) { continue; }
                 admitted += 1;
+                // a declined step leaves `next` as the caller handed it in
+                let sentinel = f64::from_bits(0x7ff8_0000_0000_0042);
                 let run = || {
                     let _ = super::execute_resume(&longer, &node, &words, 128, 129, 0);
-                    let _ = super::execute_resume_step(&longer, &node, &words, (128, 0), &mut words.clone());
+                    let mut next = vec![sentinel; words.len()];
+                    let stepped = super::execute_resume_step(&longer, &node, &words, (128, 0), &mut next, &mut crate::exec::ResumeScratch::default());
+                    stepped.is_some() || next.iter().all(|x| x.to_bits() == sentinel.to_bits())
                 };
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
-                    failures.push(format!("{name}.{sub:?}: word {at} = {value}: PANIC {}", RAISED.lock().unwrap()));
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+                    Err(_) => failures.push(format!("{name}.{sub:?}: word {at} = {value}: PANIC {}", RAISED.lock().unwrap())),
+                    Ok(false) => failures.push(format!("{name}.{sub:?}: word {at} = {value}: a declined step wrote `next`")),
+                    Ok(true) => {}
                 }
             }
         }

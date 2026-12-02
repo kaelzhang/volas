@@ -102,21 +102,21 @@ fn kama_bar<const BOUNDED: bool>(data: &[f64], period: usize, today: usize, k: &
     }
     let start = today - period;
     k.kama = kama_step::<BOUNDED>(k.kama, data[today], data[start], k.sum_roc1.value(),
-        || &data[start..=today]);
+        || kama_sc_wide(&data[start..=today]));
     k.kama
 }
 
 /// Advance the adaptive average once its window's change sum has been updated.
 /// The full pass, scalar resumes and the period bank use the same efficiency and EMA.
 #[inline(always)]
-fn kama_step<'a, const BOUNDED: bool>(
-    prev: f64, x: f64, old: f64, sum_roc1: f64, window: impl FnOnce() -> &'a [f64],
+fn kama_step<const BOUNDED: bool>(
+    prev: f64, x: f64, old: f64, sum_roc1: f64, wide: impl FnOnce() -> f64,
 ) -> f64 {
     let period_roc = x - old;
     let sc = if BOUNDED || (sum_roc1.is_finite() && period_roc.is_finite()) {
         kama_sc(period_roc, sum_roc1)
     } else {
-        kama_sc_wide(window())
+        wide()
     };
     // TA-Lib's `((price − prev)·sc) + prev`: the EMA step with the adaptive constant.
     // The volatility sum bounds the endpoint change up to float rounding,
@@ -132,10 +132,16 @@ fn volatility(data: &[f64], row: usize, period: usize) -> Csum {
 #[cold]
 #[inline(never)]
 fn kama_sc_wide(window: &[f64]) -> f64 {
-    let scale = range::fit(2 * (window.len() - 1));
-    let price = |i: usize| window[i] * scale;
-    let period_roc = price(window.len() - 1) - price(0);
-    let sum = Csum::of((1..window.len()).map(|i| (price(i) - price(i - 1)).abs()));
+    kama_sc_wide_by(window.len(), |i| window[i])
+}
+
+#[cold]
+#[inline(never)]
+fn kama_sc_wide_by(len: usize, at: impl Fn(usize) -> f64) -> f64 {
+    let scale = range::fit(2 * (len - 1));
+    let price = |i: usize| at(i) * scale;
+    let period_roc = price(len - 1) - price(0);
+    let sum = Csum::of((1..len).map(|i| (price(i) - price(i - 1)).abs()));
     kama_sc(period_roc, sum.value())
 }
 
@@ -231,13 +237,13 @@ fn advance_row<'a, const BOUNDED: bool>(
     if BOUNDED {
         // Without a window index, the bounded updates can vectorize across periods.
         for (((prev, sum), comp), &old) in lanes {
-            *prev = kama_step::<true>(*prev, x, old, sum + comp, || &[]);
+            *prev = kama_step::<true>(*prev, x, old, sum + comp, || unreachable!());
         }
     } else {
         let window = window();
         let last = oldest.len() - 1;
         for (i, (((prev, sum), comp), &old)) in lanes.enumerate() {
-            *prev = kama_step::<false>(*prev, x, old, sum + comp, || &window[last - i..]);
+            *prev = kama_step::<false>(*prev, x, old, sum + comp, || kama_sc_wide(&window[last - i..]));
         }
     }
 }
@@ -260,7 +266,7 @@ fn repair_row(
             *sum + *comp
         };
         let start = row - period;
-        *prev = kama_step::<false>(*prev, x, data[start], total, || &data[start..=row]);
+        *prev = kama_step::<false>(*prev, x, data[start], total, || kama_sc_wide(&data[start..=row]));
     }
 }
 
@@ -328,4 +334,21 @@ pub fn kama_resume_one(
     let value = kama_bar::<false>(data, period, row, &mut k);
     k.write_state(next);
     Some(value)
+}
+
+/// Continue the same window with a newest row still held separately by its stage.
+pub(super) fn kama_append(prior: &[f64], newest: f64, state: &[f64], next: &mut [f64]) -> Option<f64> {
+    let (&oldest, window) = prior.split_first()?;
+    let (&start, &last) = (window.first()?, window.last()?);
+    let mut k = KamaState::from_state(state)?;
+    let newest_change = price_change(last, newest);
+    k.sum_roc1.slide(price_change(oldest, start), newest_change);
+    if !k.sum_roc1.is_exact() {
+        k.sum_roc1 = Csum::of(window.windows(2).map(|pair| price_change(pair[0], pair[1])).chain(std::iter::once(newest_change)));
+    }
+    k.kama = kama_step::<false>(k.kama, newest, start, k.sum_roc1.value(), || {
+        kama_sc_wide_by(window.len() + 1, |i| window.get(i).copied().unwrap_or(newest))
+    });
+    k.write_state(next);
+    Some(k.kama)
 }

@@ -12,6 +12,7 @@ pub fn tr(high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
 
 /// Batch TR with a remembered fact, or admission folded into its existing reads.
 pub fn tr_with(high: &[f64], low: &[f64], close: &[f64], complete: bool) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     missing::map_terms(high.len(), 1, complete, |i| [high[i], low[i], close[i - 1]], |_, inputs| tr_value(inputs))
 }
 
@@ -24,6 +25,12 @@ pub fn tr_with(high: &[f64], low: &[f64], close: &[f64], complete: bool) -> Vec<
 /// NaN from `inf − inf`, and the initial range's signed zero on a tie.
 #[inline]
 pub fn tr_at(high: &[f64], low: &[f64], close: &[f64], i: usize) -> f64 {
+    if i == 0 || i >= high.len() || !crate::raw::indicators::same_len(&[high, low, close]) { return f64::NAN; }
+    tr_at_aligned(high, low, close, i)
+}
+
+#[inline]
+pub(crate) fn tr_at_aligned(high: &[f64], low: &[f64], close: &[f64], i: usize) -> f64 {
     let value = tr_at_complete(high, low, close, i);
     missing::term(&[high[i], low[i], close[i - 1]], value)
 }
@@ -38,6 +45,7 @@ pub(crate) fn atr_fold(
     period: usize,
     row: impl FnMut(usize, Atr),
 ) -> Option<Atr> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
     atr_fold_with::<false>(high, low, close, period, row)
 }
 
@@ -62,7 +70,7 @@ fn atr_fold_with<const BOUNDED: bool>(
     }
     let mut value = 0.0;
     for i in 1..=period {
-        value += if BOUNDED { tr_at_complete(high, low, close, i) } else { tr_at(high, low, close, i) };
+        value += if BOUNDED { tr_at_complete(high, low, close, i) } else { tr_at_aligned(high, low, close, i) };
     }
     let mut value = if !BOUNDED && value.is_infinite() {
         atr_seed_wide(high, low, close, period)
@@ -93,6 +101,7 @@ pub fn atr_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded
     if !bounded {
         return atr(high, low, close, period);
     }
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     // Even a usize-sized sum of differences of bounded prices fits in f64.
     let mut out = vec![f64::NAN; high.len()];
     atr_fold_with::<true>(high, low, close, period, |i, value| out[i] = value.0);
@@ -101,6 +110,7 @@ pub fn atr_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded
 
 /// Publish an ATR-derived line before the ATR itself is rounded to infinity.
 fn atr_project(high: &[f64], low: &[f64], close: &[f64], period: usize, read: impl Fn(usize, Atr) -> f64) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     let mut out = vec![f64::NAN; high.len()];
     atr_fold(high, low, close, period, |i, value| out[i] = read(i, value));
     out
@@ -501,7 +511,7 @@ fn keltner_resume(
         return None;
     }
     let mut ema_rows = Vec::new();
-    let e_state = super::ema_resume(close, ema_period, from, std::array::from_ref(ema), &mut ema_rows);
+    let e_state = super::ema_resume(close, ema_period, from, std::array::from_ref(ema), &mut ema_rows)?;
     let a_state = atr_resume_project([high, low, close], atr_period, from, std::array::from_ref(atr), out,
                                      |row, atr| read(atr, ema_rows[row - from]))?;
     Some(vec![e_state[0], a_state[0]])

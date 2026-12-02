@@ -60,7 +60,7 @@ macro_rules! on_complete_rows {
         pub fn $name($($s: &[f64],)+ $($p: $t,)* $from: usize, $state: &[f64], out: &mut Vec<f64>) -> Option<Vec<f64>> {
             let typed = on_complete_rows!(@state $($total)? $state);
             resume_on_complete_rows(&[$($s),+], $from, $state, out, |rows, $from, out| {
-                on_complete_rows!(@wrap $($total)? call_raw!(rows, $name($($s),+; $($p,)* $from, typed, out)))
+                call_raw!(rows, $name($($s),+; $($p,)* $from, typed, out))
             })
         }
     )*};
@@ -89,15 +89,11 @@ macro_rules! on_complete_rows {
             out
         }
     )*};
-    // A total kernel always resumes: it takes its state as the array it is (`&[f64; N]`),
+    // A fixed-width kernel takes its state as an array (`&[f64; N]`),
     // so the words handed in are checked against that shape here, once — a state of
     // another length is declined before the kernel reads a word of it.
     (@state checked $state:ident) => { $state.try_into().ok()? };
-    (@state total $state:ident) => { $state.try_into().ok()? };
     (@state $state:ident) => { $state };
-    (@wrap checked $e:expr) => { $e };
-    (@wrap total $e:expr) => { Some($e) };
-    (@wrap $e:expr) => { $e };
 }
 
 on_complete_rows! { series:
@@ -223,13 +219,13 @@ on_complete_rows! { resume:
     adosc_resume(high, low, close, volume; fast: usize, slow: usize; from, state) -> Option<Vec<f64>>;
     adx_resume(high, low, close; period: usize; from, state) -> Option<Vec<f64>>;
     adxr_resume(high, low, close; period: usize; from, state) -> Option<Vec<f64>>;
-    asi_resume(open, high, low, close; t: f64; from, state) -> Vec<f64> = total;
+    asi_resume(open, high, low, close; t: f64; from, state) -> Option<Vec<f64>> = checked;
     atr_resume(high, low, close; period: usize; from, state) -> Option<Vec<f64>>;
     cmo_resume(close; period: usize; from, state) -> Option<Vec<f64>>;
-    dema_resume(data; period: usize; from, state) -> Vec<f64> = total;
+    dema_resume(data; period: usize; from, state) -> Option<Vec<f64>> = checked;
     dx_resume(high, low, close; period: usize; from, state) -> Option<Vec<f64>>;
-    efi_resume(close, volume; n: usize; from, state) -> Vec<f64> = total;
-    ema_resume(data; period: usize; from, state) -> Vec<f64> = total;
+    efi_resume(close, volume; n: usize; from, state) -> Option<Vec<f64>> = checked;
+    ema_resume(data; period: usize; from, state) -> Option<Vec<f64>> = checked;
     ht_dcperiod_resume(price; ; from, state) -> Option<Vec<f64>>;
     ht_dcphase_resume(price; ; from, state) -> Option<Vec<f64>>;
     ht_phasor_resume(price; quad: bool; from, state) -> Option<Vec<f64>>;
@@ -242,34 +238,34 @@ on_complete_rows! { resume:
     kcw_resume(close, high, low; ema_period: usize, atr_period: usize, mult: f64; from, state) -> Option<Vec<f64>>;
     keltner_band_resume(close, high, low; ema_period: usize, atr_period: usize, mult: f64,
         upper: bool; from, state) -> Option<Vec<f64>>;
-    macd_resume(close; fast: usize, slow: usize; from, state) -> Vec<f64> = total;
+    macd_resume(close; fast: usize, slow: usize; from, state) -> Option<Vec<f64>> = checked;
     macd_signal_resume(close; fast: usize, slow: usize, signal: usize, histogram: bool; from,
-        state) -> Vec<f64> = total;
+        state) -> Option<Vec<f64>> = checked;
     mama_resume(price; fast_limit: f64, slow_limit: f64, want_fama: bool; from, state) ->
         Option<Vec<f64>>;
     mass_index_resume(high, low; n: usize; from, state) -> Option<Vec<f64>>;
     minus_di_resume(high, low, close; period: usize; from, state) -> Option<Vec<f64>>;
     minus_dm_resume(high, low; period: usize; from, state) -> Option<Vec<f64>>;
     natr_resume(high, low, close; period: usize; from, state) -> Option<Vec<f64>>;
-    nvi_resume(close, volume; ; from, state) -> Vec<f64> = total;
+    nvi_resume(close, volume; ; from, state) -> Option<Vec<f64>> = checked;
     obv_resume(real, volume; ; from, state) -> Option<Vec<f64>> = checked;
     plus_di_resume(high, low, close; period: usize; from, state) -> Option<Vec<f64>>;
     plus_dm_resume(high, low; period: usize; from, state) -> Option<Vec<f64>>;
-    pvi_resume(close, volume; ; from, state) -> Vec<f64> = total;
+    pvi_resume(close, volume; ; from, state) -> Option<Vec<f64>> = checked;
     pvt_resume(close, volume; ; from, state) -> Option<Vec<f64>> = checked;
     rsi_resume(close; period: usize; from, state) -> Option<Vec<f64>>;
     sar_resume(high, low; acceleration: f64, maximum: f64; from, state) -> Option<Vec<f64>>;
     sarext_resume(high, low; offset_on_reverse: f64, accel_init_long: f64, accel_long: f64,
         accel_max_long: f64, accel_init_short: f64, accel_short: f64, accel_max_short: f64;
         from, state) -> Option<Vec<f64>>;
-    smma_resume(data; period: usize; from, state) -> Vec<f64> = total;
+    smma_resume(data; period: usize; from, state) -> Option<Vec<f64>> = checked;
     stochrsi_resume(close; rsi_period: usize, fastk_period: usize, is_d: bool, fastd_period:
         usize, matype: usize; from, state) -> Option<Vec<f64>>;
     supertrend_resume(high, low, close; period: usize, mult: f64, want_direction: bool; from,
         state) -> Option<Vec<f64>>;
-    t3_resume(data; period: usize, vfactor: f64; from, state) -> Vec<f64> = total;
-    tema_resume(data; period: usize; from, state) -> Vec<f64> = total;
-    trix_resume(close; period: usize; from, state) -> Vec<f64> = total;
+    t3_resume(data; period: usize, vfactor: f64; from, state) -> Option<Vec<f64>> = checked;
+    tema_resume(data; period: usize; from, state) -> Option<Vec<f64>> = checked;
+    trix_resume(close; period: usize; from, state) -> Option<Vec<f64>> = checked;
     tsi_resume(close; long: usize, short: usize; from, state) -> Option<Vec<f64>> = checked;
     wad_resume(high, low, close; ; from, state) -> Option<Vec<f64>> = checked;
 }

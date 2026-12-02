@@ -10,6 +10,7 @@ use crate::raw::smoothing;
 /// `real` rises vs the prior bar, subtracts it when `real` falls, and is unchanged
 /// when flat. Seeded with `volume[0]`; lookback 0 (no warm-up).
 pub fn obv(real: &[f64], volume: &[f64]) -> Vec<f64> {
+    if real.len() != volume.len() { return Vec::new(); }
     let n = real.len();
     if n == 0 {
         return Vec::new();
@@ -52,6 +53,7 @@ fn obv_move(prev: f64, real: f64, volume: f64) -> f64 {
 /// Mirrors [`obv`]'s recurrence exactly (seed `obv = volume[0]`, `prev = real[0]`).
 /// `None` for an empty series (no state to carry).
 pub fn obv_final_state(real: &[f64], volume: &[f64]) -> Option<Vec<f64>> {
+    if real.len() != volume.len() { return None; }
     let n = real.len();
     if n == 0 {
         return None;
@@ -67,6 +69,7 @@ pub fn ad_final_state(
     close: &[f64],
     volume: &[f64],
 ) -> Option<Vec<f64>> {
+    if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return None; }
     let n = close.len();
     if n == 0 {
         return None;
@@ -85,6 +88,7 @@ pub fn adosc_final_state(
     fast: usize,
     slow: usize,
 ) -> Option<Vec<f64>> {
+    if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return None; }
     if close.is_empty() || fast == 0 || slow == 0 {
         return None;
     }
@@ -201,6 +205,7 @@ pub fn adosc_resume(
     state: &[f64],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
+    if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return None; }
     if fast == 0 || slow == 0 { return None; }
     let state: &[f64; 4] = state.try_into().ok()?;
     let mut a = Adosc(Scaled::from_state(state)?);
@@ -293,6 +298,7 @@ fn money_flow_wide(high: f64, low: f64, close: f64, volume: f64) -> f64 {
 /// Chaikin Accumulation/Distribution line (TA-Lib AD): the running total of each
 /// bar's money flow volume. Lookback 0 (no warm-up).
 pub fn ad(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return Vec::new(); }
     let n = close.len();
     if n == 0 {
         return Vec::new();
@@ -320,6 +326,7 @@ pub fn adosc(
     fast: usize,
     slow: usize,
 ) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return Vec::new(); }
     let n = close.len();
     let lookback = fast.max(slow).saturating_sub(1);
     if fast == 0 || slow == 0 || lookback >= n {
@@ -426,6 +433,7 @@ pub fn iii(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64>
 
 /// Intraday intensity with the common numeric fact of its input columns.
 pub fn iii_with(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], fact: Option<volas_core::missing::InputFact>) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return Vec::new(); }
     use volas_core::missing::InputFact;
     if fact.is_some_and(InputFact::is_bounded) {
         return iii_bounded(high, low, close, volume);
@@ -464,6 +472,7 @@ pub fn obv_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
+    if real.len() != volume.len() { return None; }
     if row == 0 || state.len() != Total::WORDS + 1 || next.len() != state.len() || row >= real.len() {
         return None;
     }
@@ -487,6 +496,7 @@ pub fn ad_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return None; }
     if state.len() != Total::WORDS || next.len() != state.len() || row >= close.len() {
         return None;
     }

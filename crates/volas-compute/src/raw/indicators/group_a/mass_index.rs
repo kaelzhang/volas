@@ -16,6 +16,7 @@ pub fn mass_index(high: &[f64], low: &[f64], n: usize, origin: usize) -> Vec<f64
 
 /// Mass Index with a known price bound, which also proves each range fits.
 pub fn mass_index_with(high: &[f64], low: &[f64], n: usize, origin: usize, bounded: bool) -> Vec<f64> {
+    if high.len() != low.len() { return Vec::new(); }
     let (ratio, _) = mass_index_ratios(high, low, bounded);
     // `ratio` warms up with NaN, so use `sma * n` (which skips the leading NaN) rather than
     // the running `sum` (which would propagate it).
@@ -87,6 +88,7 @@ pub fn mass_index_final_state(high: &[f64], low: &[f64], n: usize, origin: usize
 
 /// Capture the Mass Index state with a known price bound.
 pub fn mass_index_final_state_with(high: &[f64], low: &[f64], n: usize, origin: usize, bounded: bool) -> Option<Vec<f64>> {
+    if high.len() != low.len() { return None; }
     let len = high.len();
     let (ratio, stages) = mass_index_ratios(high, low, bounded);
     let start = ratio.iter().position(|x| !x.is_nan()).unwrap_or(len);

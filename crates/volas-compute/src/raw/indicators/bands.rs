@@ -123,6 +123,7 @@ fn accband_wide(high: f64, low: f64, upper: bool) -> crate::range::Wide {
 /// when the caller already has one, so every intermediate stays in range.
 #[allow(clippy::too_many_arguments)]
 pub fn accbands_band_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], period: usize, origin: usize, upper: bool, within_band: bool, states: &mut S) -> Vec<f64> {
+    if high.len() != low.len() { return Vec::new(); }
     let (raw, finite) = if within_band {
         accbands_raw::<true>(high, low, upper)
     } else {
@@ -260,6 +261,7 @@ pub fn accbands_band_state(
     upper: bool,
     origin: usize,
 ) -> Option<Vec<f64>> {
+    if high.len() != low.len() { return None; }
     state_after(Slide::<1>::initial(origin), high.len(), |row, prev, next| {
         accbands_band_step(high, low, period, upper, row, prev, next)
     })
@@ -277,6 +279,7 @@ pub fn accbands_band_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
+    if high.len() != low.len() { return None; }
     if row >= high.len() {
         return None;
     }

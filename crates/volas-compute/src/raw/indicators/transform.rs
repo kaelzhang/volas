@@ -21,6 +21,7 @@ pub fn avgprice(open: &[f64], high: &[f64], low: &[f64], close: &[f64]) -> Vec<f
 
 /// Batch price with its inputs known bounded when `bounded` is true.
 pub fn avgprice_with(open: &[f64], high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[open, high, low, close]) { return Vec::new(); }
     let reads = |i: usize| [open[i], high[i], low[i], close[i]];
     crate::range::compose(close.len(), 0, bounded, |i| avgprice_of(reads(i)), |i| missing::term(&reads(i), crate::range::widened(reads(i), 1, avgprice_of)))
 }
@@ -44,6 +45,7 @@ pub fn medprice(high: &[f64], low: &[f64]) -> Vec<f64> {
 
 /// Batch price with its inputs known bounded when `bounded` is true.
 pub fn medprice_with(high: &[f64], low: &[f64], bounded: bool) -> Vec<f64> {
+    if high.len() != low.len() { return Vec::new(); }
     if bounded {
         let high = &high[..low.len()];
         return high.iter().zip(low).map(|(&h, &l)| medprice_of([h, l])).collect();
@@ -71,6 +73,7 @@ pub fn typprice(high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
 
 /// Batch price with its inputs known bounded when `bounded` is true.
 pub fn typprice_with(high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     let reads = |i: usize| [high[i], low[i], close[i]];
     crate::range::compose(close.len(), 0, bounded, |i| typprice_of(reads(i)), |i| missing::term(&reads(i), crate::range::widened(reads(i), 1, typprice_of)))
 }
@@ -94,6 +97,7 @@ pub fn wclprice(high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
 
 /// Batch price with its inputs known bounded when `bounded` is true.
 pub fn wclprice_with(high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     let reads = |i: usize| [high[i], low[i], close[i]];
     crate::range::compose(close.len(), 0, bounded, |i| wclprice_of(reads(i)), |i| missing::term(&reads(i), crate::range::widened(reads(i), 1, wclprice_of)))
 }

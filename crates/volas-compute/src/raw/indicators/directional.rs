@@ -73,6 +73,7 @@ macro_rules! with_wilder_step {
 fn dm_fold<const LINE: usize>(
     bars: [&[f64]; 2], period: usize, bounded: bool, row: impl FnMut(usize, Scaled<1>),
 ) -> Option<Scaled<1>> {
+    if !crate::raw::indicators::same_len(&bars) { return None; }
     if bounded { dm_walk::<LINE, true>(bars, period, row) }
     else { dm_walk::<LINE, false>(bars, period, row) }
 }
@@ -134,6 +135,7 @@ pub fn plus_dm(high: &[f64], low: &[f64], period: usize) -> Vec<f64> {
 
 /// plus_dm using a known price bound.
 pub fn plus_dm_with(high: &[f64], low: &[f64], period: usize, bounded: bool) -> Vec<f64> {
+    if high.len() != low.len() { return Vec::new(); }
     dm::<0>(high, low, period, bounded)
 }
 
@@ -144,6 +146,7 @@ pub fn minus_dm(high: &[f64], low: &[f64], period: usize) -> Vec<f64> {
 
 /// minus_dm using a known price bound.
 pub fn minus_dm_with(high: &[f64], low: &[f64], period: usize, bounded: bool) -> Vec<f64> {
+    if high.len() != low.len() { return Vec::new(); }
     dm::<1>(high, low, period, bounded)
 }
 
@@ -219,6 +222,7 @@ fn dm_tr_fold(
     high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool,
     row: impl FnMut(usize, Scaled<3>),
 ) -> Option<Scaled<3>> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
     let bars = [high, low, close];
     if bounded { dm_tr_walk::<true>(bars, period, row) }
     else { dm_tr_walk::<false>(bars, period, row) }
@@ -288,6 +292,7 @@ pub fn plus_di(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f
 
 /// plus_di using a known price bound.
 pub fn plus_di_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     let mut out = vec![f64::NAN; high.len()];
     dm_tr_fold(high, low, close, period, bounded, |i, sums| out[i] = di_read::<0>(sums, period, high[i]));
     out
@@ -300,6 +305,7 @@ pub fn minus_di(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<
 
 /// minus_di using a known price bound.
 pub fn minus_di_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     let mut out = vec![f64::NAN; high.len()];
     dm_tr_fold(high, low, close, period, bounded, |i, sums| out[i] = di_read::<1>(sums, period, high[i]));
     out
@@ -313,6 +319,7 @@ pub fn dx(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
 
 /// dx using a known price bound.
 pub fn dx_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     let mut out = vec![f64::NAN; high.len()];
     let mut prev = 0.0;
     dm_tr_fold(high, low, close, period, bounded, |i, sums| {
@@ -380,6 +387,7 @@ pub fn adx(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> 
 
 /// adx using a known price bound.
 pub fn adx_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     let warm = if period == 0 { high.len() } else { period.saturating_mul(2).saturating_sub(1) };
     let mut out = crate::buf::OutBuf::warmup(high.len(), warm);
     adx_fold(high, low, close, period, bounded, |i, _, adx| out.set(i, adx));

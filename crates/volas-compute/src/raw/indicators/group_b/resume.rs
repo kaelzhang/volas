@@ -181,6 +181,7 @@ pub fn relative_vigor_state(
     signal: bool,
     origin: usize,
 ) -> Option<Vec<f64>> {
+    if !crate::raw::indicators::same_len(&[open, high, low, close]) { return None; }
     let mut init = Slide::<1>::initial(origin).repeat(2);
     init.resize(rvi_state_len(signal), 0.0);
     state_after(init, close.len(), |row, prev, next| {
@@ -203,16 +204,19 @@ pub fn relative_vigor_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
+    if !crate::raw::indicators::same_len(&[open, high, low, close]) { return None; }
     const S: usize = SMA_STATE;
     if row >= close.len() || state.len() != rvi_state_len(signal) || next.len() != state.len() {
         return None;
     }
     let co = |j: usize| missing::term(&[close[j], open[j]], close[j] - open[j]);
     let hl = |j: usize| missing::term(&[high[j], low[j]], high[j] - low[j]);
-    let (n_num, rest) = next.split_at_mut(S);
-    let (n_den, n_ring) = rest.split_at_mut(S);
+    let mut staged = [0.0; 2 * S];
+    let (n_num, rest) = staged.split_at_mut(S);
+    let n_den = rest;
     let num = kernels::sma_internal_step(n, row, |j| swma4_at(co, j), &state[..S], n_num)?;
     let den = kernels::sma_internal_step(n, row, |j| swma4_at(hl, j), &state[S..2 * S], n_den)?;
+    next[..2 * S].copy_from_slice(&staged);
     let rvi = super::rvi::rvi_ratio([num, den], [open, high, low, close], n, row);
     if !signal {
         return Some(rvi);
@@ -221,7 +225,7 @@ pub fn relative_vigor_step(
     let ring = &state[2 * S..];
     let at = |j: usize| if j == row { rvi } else { ring[3 - (row - j)] };
     let value = swma4_at(at, row);
-    ring_push(ring, rvi, n_ring);
+    ring_push(ring, rvi, &mut next[2 * S..]);
     Some(value)
 }
 }
@@ -229,7 +233,7 @@ pub fn relative_vigor_step(
 /// The length of [`super::dkx`]'s state (its WMA), plus with `ma` (the period of
 /// [`super::dkx_ma`]) its SMA and the last `ma` DKX values that SMA reads.
 fn dkx_state_len(ma: Option<usize>) -> usize {
-    WMA_STATE + ma.map_or(0, |m| SMA_STATE + m)
+    ma.map_or(WMA_STATE, |m| (WMA_STATE + SMA_STATE).saturating_add(m))
 }
 
 /// [`super::dkx`] (or with `ma`, [`super::dkx_ma`])'s state after the rows.
@@ -241,6 +245,7 @@ pub fn dkx_state(
     ma: Option<usize>,
     origin: usize,
 ) -> Option<Vec<f64>> {
+    if !crate::raw::indicators::same_len(&[open, high, low, close]) { return None; }
     let mut init = wma_initial();
     if let Some(m) = ma {
         init.extend(MaStage::new(m, 0)?.chained_initial(origin));
@@ -263,14 +268,19 @@ pub fn dkx_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
+    if !crate::raw::indicators::same_len(&[open, high, low, close]) { return None; }
     if row >= close.len() || state.len() != dkx_state_len(ma) || next.len() != state.len() {
         return None;
     }
     let mid = |j: usize| dkx_mid(open, high, low, close, j);
     let (n_wma, n_rest) = next.split_at_mut(WMA_STATE);
-    let dkx = wma_row(20, row, &mid, &state[..WMA_STATE], n_wma)?;
-    let Some(m) = ma else { return Some(dkx) };
-    let value = MaStage::new(m, 0)?.step_chained(row, dkx, &state[WMA_STATE..], n_rest)?;
+    let mut staged = [0.0; WMA_STATE];
+    let dkx = wma_row(20, row, &mid, &state[..WMA_STATE], &mut staged)?;
+    let value = match ma {
+        Some(m) => MaStage::new(m, 0)?.step_chained(row, dkx, &state[WMA_STATE..], n_rest)?,
+        None => dkx,
+    };
+    n_wma.copy_from_slice(&staged);
     Some(value)
 }
 
@@ -284,6 +294,7 @@ pub fn wvad_state(
     n: usize,
     origin: usize,
 ) -> Option<Vec<f64>> {
+    if !crate::raw::indicators::same_len(&[open, high, low, close, volume]) { return None; }
     state_after(Slide::<1>::initial(origin), close.len(), |row, prev, next| {
         wvad_step(open, high, low, close, volume, n, row, prev, next)
     })
@@ -303,6 +314,7 @@ pub fn wvad_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
+    if !crate::raw::indicators::same_len(&[open, high, low, close, volume]) { return None; }
     if row >= close.len() {
         return None;
     }
@@ -312,6 +324,7 @@ pub fn wvad_step(
 
 /// [`super::vr`]'s state after the rows: its three rolling sums'.
 pub fn vr_state(close: &[f64], volume: &[f64], n: usize, origin: usize) -> Option<Vec<f64>> {
+    if close.len() != volume.len() { return None; }
     state_after(Slide::<1>::initial(origin).repeat(3), close.len(), |row, prev, next| {
         vr_step(close, volume, n, row, prev, next)
     })
@@ -320,15 +333,18 @@ pub fn vr_state(close: &[f64], volume: &[f64], n: usize, origin: usize) -> Optio
 volas_core::fma_dispatch! {
 /// One row of [`super::vr`] at `row`, from `state` into `next`.
 pub fn vr_step(close: &[f64], volume: &[f64], n: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
+    if close.len() != volume.len() { return None; }
     const S: usize = SMA_STATE;
     if row >= close.len() || state.len() != 3 * S || next.len() != 3 * S {
         return None;
     }
+    let mut staged = [0.0; 3 * S];
     let mut means = [0.0; 3];
     for (k, mean) in means.iter_mut().enumerate() {
         let term = |j: usize| vr_volumes::<false>(close, volume, j)[k];
-        *mean = kernels::sma_internal_step(n, row, term, &state[k * S..(k + 1) * S], &mut next[k * S..(k + 1) * S])?;
+        *mean = kernels::sma_internal_step(n, row, term, &state[k * S..(k + 1) * S], &mut staged[k * S..(k + 1) * S])?;
     }
+    next.copy_from_slice(&staged);
     Some(super::vr_of(means, n, row, close, volume))
 }
 }

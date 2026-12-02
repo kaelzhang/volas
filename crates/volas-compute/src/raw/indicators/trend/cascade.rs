@@ -421,13 +421,16 @@ pub fn dema_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
 /// Resume [`dema`] from `state = [e0, e1]` over rows `[from, n)`, bit-identical to a full
 /// recompute (the same `2·e0 − e1` lattice). Reads only `data[from..]`.
 /// Appends rows `[from, n)` to `out` and returns the carried state.
+/// Returns `None` without changing `out` if the input extents or periods are invalid.
 pub fn dema_resume(
     data: &[f64],
     period: usize,
     from: usize,
     state: &[f64; 2],
     out: &mut Vec<f64>,
-) -> Vec<f64> {
+) -> Option<Vec<f64>> {
+    if from > data.len() { return None; }
+    let period = std::num::NonZeroUsize::new(period)?;
     let n = data.len();
     let mut e = [state[0], state[1]];
     out.reserve(n.saturating_sub(from));
@@ -435,7 +438,7 @@ pub fn dema_resume(
         kernels::ema_cascade_step(&mut e, x, period);
         out.push(dema_of(e[0], e[1]));
     }
-    e.to_vec()
+    Some(e.to_vec())
 }
 
 /// Final TEMA state `[e0, e1, e2]`, or `None` if unseeded. Pairs with [`tema_resume`].
@@ -447,13 +450,16 @@ pub fn tema_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
 /// Resume [`tema`] from `state = [e0, e1, e2]` over rows `[from, n)`, bit-identical to a
 /// full recompute (the `3·e0 − 3·e1 + e2` lattice). Reads only `data[from..]`.
 /// Appends rows `[from, n)` to `out` and returns the carried state.
+/// Returns `None` without changing `out` if the input extents or periods are invalid.
 pub fn tema_resume(
     data: &[f64],
     period: usize,
     from: usize,
     state: &[f64; 3],
     out: &mut Vec<f64>,
-) -> Vec<f64> {
+) -> Option<Vec<f64>> {
+    if from > data.len() { return None; }
+    let period = std::num::NonZeroUsize::new(period)?;
     let n = data.len();
     let mut e = [state[0], state[1], state[2]];
     out.reserve(n.saturating_sub(from));
@@ -461,7 +467,7 @@ pub fn tema_resume(
         kernels::ema_cascade_step(&mut e, x, period);
         out.push(tema_of(e[0], e[1], e[2]));
     }
-    e.to_vec()
+    Some(e.to_vec())
 }
 
 /// Final T3 state `[e0..e5]`, or `None` if unseeded. Pairs with [`t3_resume`].
@@ -474,6 +480,7 @@ pub fn t3_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
 /// Resume [`t3`] from `state = [e0..e5]` over rows `[from, n)`, bit-identical to a full
 /// recompute (the same six-deep lattice and combine, [`T3`]). Reads only `data[from..]`.
 /// Appends rows `[from, n)` to `out` and returns the carried state.
+/// Returns `None` without changing `out` if the input extents or periods are invalid.
 pub fn t3_resume(
     data: &[f64],
     period: usize,
@@ -481,13 +488,14 @@ pub fn t3_resume(
     from: usize,
     state: &[f64; 6],
     out: &mut Vec<f64>,
-) -> Vec<f64> {
+) -> Option<Vec<f64>> {
+    if period == 0 || from > data.len() { return None; }
     let t3 = T3::new(period, vfactor);
     let n = data.len();
     let mut e = [state[0], state[1], state[2], state[3], state[4], state[5]];
     out.reserve(n.saturating_sub(from));
     out.extend(data[from..n].iter().map(|&x| t3.advance(&mut e, x)));
-    e.to_vec()
+    Some(e.to_vec())
 }
 
 
@@ -502,7 +510,7 @@ pub fn dema_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if period == 0 { return None; }
+    let period = std::num::NonZeroUsize::new(period)?;
     let (Ok(st), Ok(e)) = (<[f64; 2]>::try_from(state), <&mut [f64; 2]>::try_from(next)) else {
         return None;
     };
@@ -523,7 +531,7 @@ pub fn tema_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if period == 0 { return None; }
+    let period = std::num::NonZeroUsize::new(period)?;
     let (Ok(st), Ok(e)) = (<[f64; 3]>::try_from(state), <&mut [f64; 3]>::try_from(next)) else {
         return None;
     };
@@ -612,7 +620,8 @@ pub(crate) fn trima_row(
     }
     let (s_in, rest) = state.split_at(S);
     let (s_out, s_lag) = rest.split_at(S);
-    let (n_in, nrest) = next.split_at_mut(S);
+    let mut staged = [0.0; 3 * S];
+    let (n_in, nrest) = staged.split_at_mut(S);
     let (n_out, n_lag) = nrest.split_at_mut(S);
     let inner = kernels::sma_step(a, row, term, s_in, n_in)?;
     // the window of `row − b` as of the row before; then one row on. The step admits the
@@ -633,6 +642,7 @@ pub(crate) fn trima_row(
         Window::Bad => f64::NAN,
     };
     slide.write_state(n_out);
+    next.copy_from_slice(&staged);
     Some(value)
 }
 }

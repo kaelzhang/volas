@@ -59,7 +59,7 @@ fn check_single_row_continuation(lines: &[&str]) {
             for row in 75..END {
                 let (tail, want_state) = execute_resume(df, &node, &state, row, row + 1, 0).unwrap();
                 let mut next = vec![0.0; state.len()];
-                let got = execute_resume_step(df, &node, &state, (row, 0), &mut next)
+                let got = execute_resume_step(df, &node, &state, (row, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default())
                     .unwrap_or_else(|| panic!("{text} on {} at {row} declined a seeded step", data.name));
                 assert_eq!(got.to_bits(), tail.get_f64(0).to_bits(), "{text} on {} at {row}", data.name);
                 assert!(next.iter().map(|x| x.to_bits()).eq(want_state.iter().map(|x| x.to_bits())),
@@ -151,7 +151,7 @@ fn forming(df: &DataFrame, node: &Ast, from: usize) -> Vec<String> {
             }
         }
         let mut next = vec![0.0; anchor.len()];
-        if let Some(v) = execute_resume_step(&frame, node, &anchor, (from, 0), &mut next) {
+        if let Some(v) = execute_resume_step(&frame, node, &anchor, (from, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()) {
             if !same(v, want[from]) {
                 fails.push(format!("forming x{bump} at {from}: scalar {v:?} != {:?}", want[from]));
             }
@@ -305,7 +305,7 @@ fn a_continuation_far_into_the_series_reads_a_window_exactly() {
                         None => fails.push(format!("{text} [{}] from {from}: the vec resume declined", data.name)),
                     }
                     let mut next = vec![0.0; state.len()];
-                    match execute_resume_step(df, &node, &state, (from, 0), &mut next) {
+                    match execute_resume_step(df, &node, &state, (from, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()) {
                         Some(v) => {
                             stepped += 1;
                             if !same(v, whole[from]) {
@@ -340,7 +340,7 @@ fn a_continuation_far_into_the_series_reads_a_window_exactly() {
                     fails.push(format!("{text} [{}] from {from}: vec {d}", data.name));
                 }
                 let mut next = vec![0.0; state.len()];
-                let v = execute_resume_step(df, &node, &state, (from, 0), &mut next).unwrap();
+                let v = execute_resume_step(df, &node, &state, (from, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()).unwrap();
                 if !same(v, whole[from]) {
                     fails.push(format!("{text} [{}] from {from}: step {v:?} != {:?}", data.name, whole[from]));
                 }

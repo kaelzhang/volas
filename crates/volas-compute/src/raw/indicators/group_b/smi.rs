@@ -236,6 +236,7 @@ pub fn stoch_momentum_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64],
 /// Batch SMI with a bound on all prices when the caller has already proved one.
 #[allow(clippy::too_many_arguments)]
 pub fn stoch_momentum_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f64], k: usize, d: usize, signal: Option<usize>, bounded: bool, states: &mut S) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     let n = close.len();
     if k == 0 || d == 0 || signal == Some(0) {
         return vec![f64::NAN; n]; // a zero window or smoothing has no value

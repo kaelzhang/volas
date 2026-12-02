@@ -31,6 +31,7 @@ macro_rules! ht_pass {
 
 /// Serialized MAMA kernel words, owned by the Hilbert family.
 pub const MAMA_STATE_LEN: usize = CORE_STATE_LEN + MamaState::WORDS;
+pub(crate) const MAMA_LOOKBACK: usize = LB_PERIOD;
 use crate::raw::smoothing::Weighted;
 
 /// `HT_DCPERIOD`: the smoothed dominant-cycle period.

@@ -273,21 +273,23 @@ pub(super) fn step(df: &DataFrame, node: &Ast, chain: &[f64], row: usize, next: 
     if plan.integer_result || chain.len() != next.len() || row >= df.height() { return None; }
     let l = super::state::chain_span(chain)?;
     if l != plan.span { return None; }
-    next.copy_from_slice(chain);
+    next[0] = chain[0];
     let mut at = 1;
     for own in &plan.nodes {
         let begin = at;
-        let (state, _) = super::state::chain_node(chain, &mut at, plan.span)?;
+        let (state, prior_ring) = super::state::chain_node(chain, &mut at, plan.span)?;
         let (done, pending) = next.split_at_mut(begin);
         let hidden = |name: &str, wanted: usize| ring_value(plan, done, name, wanted, row);
         let crate::types::Continuation::Own(cmd) = own.continuation() else { return None; };
         if resume_of(cmd) != Resume::Step { return None; }
+        pending[0] = chain[begin];
         let (next_state, ring) = super::state::chain_part_mut(pending, state.len(), plan.span)?;
         let value = super::state::planned_step(df, &super::bound(cmd), state, row, next_state, |slot, default, wanted| {
             super::row::operand(df, cmd, slot, default, wanted, &hidden)
         })?;
-        ring.copy_within(1.., 0);
-        ring[plan.span - 1] = value;
+        let (newest, prior) = ring.split_last_mut()?;
+        prior.copy_from_slice(&prior_ring[1..]);
+        *newest = value;
     }
     if at != chain.len() { return None; }
     super::row::evaluate(df, &plan.top, row, &|name, wanted| ring_value(plan, next, name, wanted, row))?.float()

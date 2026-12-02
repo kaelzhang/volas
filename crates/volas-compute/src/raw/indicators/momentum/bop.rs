@@ -5,6 +5,7 @@ use crate::raw::indicators::volume::range_flow_plain;
 /// Balance of Power: `(close − open)/(high − low)` (TA-Lib BOP). A bar with
 /// a nonpositive range yields zero. Lookback 0.
 pub fn bop(open: &[f64], high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[open, high, low, close]) { return Vec::new(); }
     let prices = |i| [open[i], high[i], low[i], close[i]];
     let mut witness = Finiteness::default();
     let mut out = range::compose_rows(close.len(), 0, |i| {
