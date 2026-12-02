@@ -212,11 +212,7 @@ pub(super) fn dispatch(
             let low = ops.f64(2, "low")?;
             let close = ops.f64(3, "close")?;
             let n = arg_usize(args, 0);
-            if sub == Some("signal") {
-                f64col(ind::relative_vigor_signal_pass_with(&open, &high, &low, &close, n, ops.origin(), ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand), &mut ()))
-            } else {
-                f64col(ind::relative_vigor_pass_with(&open, &high, &low, &close, n, ops.origin(), ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand), &mut ()))
-            }
+            f64col(ind::relative_vigor_batch([&open, &high, &low, &close], n, ops.origin(), ops.input_band_hint(), sub == Some("signal"), &mut ()))
         }
         ("dkx", sub) => {
             let open = ops.f64(0, "open")?;

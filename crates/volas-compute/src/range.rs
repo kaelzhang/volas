@@ -361,11 +361,12 @@ pub(crate) fn fitted_value<const TERMS: usize, const K: usize>(reads: [f64; K], 
 /// Preserve exact cancellation of opposite equal-weight terms in a finite
 /// symmetric mean. Compare their bits to leave constant signed zeros alone.
 #[inline(always)]
-pub(crate) fn symmetric_four_mean(rows: [f64; 4], plain: impl Fn([f64; 4]) -> f64) -> f64 {
+pub(crate) fn symmetric_four_mean(rows: [f64; 4], plain: impl Fn([f64; 4]) -> f64,
+    can_cancel: impl Fn(f64) -> bool) -> f64 {
     let [a, b, c, d] = rows;
     let value = plain(rows);
     let sign = (-0.0f64).to_bits();
-    if ((a.to_bits() ^ d.to_bits()) == sign) & ((b.to_bits() ^ c.to_bits()) == sign) & value.is_finite() {
+    if ((a.to_bits() ^ d.to_bits()) == sign) & ((b.to_bits() ^ c.to_bits()) == sign) & can_cancel(value) {
         0.0
     } else {
         value

@@ -193,8 +193,7 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
                 KernelPass::run_marked(marks, |s| ind::wvad_pass_with(&o, &h, &l, &c, &v, p(0), origin, ops.input_fact_with_floor(), s))
             } else {
                 KernelPass::run_marked(marks, |s| match (cmd.name, sub) {
-                    ("relative_vigor", None) => ind::relative_vigor_pass_with(&o, &h, &l, &c, p(0), origin, ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand), s),
-                    ("relative_vigor", _) => ind::relative_vigor_signal_pass_with(&o, &h, &l, &c, p(0), origin, ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand), s),
+                    ("relative_vigor", sub) => ind::relative_vigor_batch([&o, &h, &l, &c], p(0), origin, ops.input_band_hint(), sub == Some("signal"), s),
                     ("dkx", None) => ind::dkx_pass(&o, &h, &l, &c, origin, s),
                     _ => ind::dkx_ma_pass(&o, &h, &l, &c, p(0), origin, s),
                 })
