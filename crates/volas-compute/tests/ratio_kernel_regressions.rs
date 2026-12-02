@@ -1,0 +1,64 @@
+use volas_compute::pass::{KernelPass, States};
+use volas_compute::raw::indicators::{boll_lower, boll_upper, bop, bop_value, relative_vigor_pass, stddev, ttm_squeeze_on};
+use volas_compute::raw::kernels::sma_pass;
+
+#[test]
+fn bop_repairs_overflowing_differences_without_changing_other_rows() {
+    let m = f64::MAX;
+    let open = [-m, 0.0, 0.0, f64::INFINITY];
+    let high = [m, -m, 3.0, 3.0];
+    let low = [-m, m, 1.0, 1.0];
+    let close = [m, 0.0, 2.0, 2.0];
+    let got = bop(&open, &high, &low, &close);
+    assert_eq!(got[..3], [1.0, 0.0, 1.0]);
+    assert!(got[3].is_nan());
+    assert_eq!(bop_value(open[0], high[0], low[0], close[0]), 1.0);
+}
+
+#[test]
+fn bollinger_edges_with_infinite_multipliers_keep_their_ieee_result() {
+    let prices = [1.0, 3.0];
+    assert_eq!(boll_upper(&prices, 2, f64::INFINITY, 0)[1], f64::INFINITY);
+    assert_eq!(boll_lower(&prices, 2, f64::INFINITY, 0)[1], f64::NEG_INFINITY);
+}
+
+#[test]
+fn multiplied_standard_deviation_keeps_a_flat_window_at_zero_after_rescaling() {
+    assert_eq!(stddev(&[f64::MAX; 2], 2, f64::INFINITY, 0)[1], 0.0);
+}
+
+#[test]
+fn squeeze_containment_propagates_nan_widths_with_an_overflowed_atr() {
+    let high = [1e308; 3];
+    let low = [-1e308; 3];
+    let close = [0.0; 3];
+    for (bb, kc) in [(f64::NAN, 1.5), (2.0, f64::NAN), (f64::INFINITY, 1.5)] {
+        let values = ttm_squeeze_on(&high, &low, &close, 2, bb, kc, 0);
+        assert!(values[2].is_nan(), "bb={bb}, kc={kc}: {}", values[2]);
+    }
+    assert_eq!(ttm_squeeze_on(&high, &low, &close, 2, 2.0, 1.5, 0)[2], 1.0);
+}
+
+#[test]
+fn relative_vigor_pass_captures_the_row_before_its_first_ready_row() {
+    let pass = KernelPass::run(|states| {
+        relative_vigor_pass(&[1.0; 4], &[3.0; 4], &[1.0; 4], &[2.0; 4], 1, 0, states)
+    })
+    .expect("both terminal states must be present on the first ready row");
+    assert_eq!(pass.values[3], 0.5);
+}
+
+#[test]
+fn sma_pass_captures_marks_in_the_leading_missing_prefix() {
+    let mut data = vec![f64::NAN; 520];
+    data.extend([4.0; 40]);
+    let pass = KernelPass::run_marked(&[256, 512, 520, 524], |states| {
+        sma_pass(&data, 5, 17, states)
+    })
+    .unwrap();
+    for end in [256, 512, 520, 524] {
+        let mut prefix = States::default();
+        sma_pass(&data[..end], 5, 17, &mut prefix);
+        assert_eq!(pass.points.at(end), prefix.after.as_deref(), "at {end}");
+    }
+}

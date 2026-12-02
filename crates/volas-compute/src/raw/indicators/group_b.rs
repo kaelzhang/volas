@@ -32,7 +32,7 @@ fn sum_ratio(a: f64, b: f64, n: usize) -> f64 {
 
 #[inline(always)]
 fn tiny_ratio(a: f64, b: f64) -> bool {
-    a.is_subnormal() || b.is_subnormal() || (a == 0.0 && b == 0.0)
+    (a.abs() < f64::MIN_POSITIVE) | (b.abs() < f64::MIN_POSITIVE)
 }
 
 /// A quotient of two normal window means needs neither overflowed terms nor a
@@ -473,6 +473,7 @@ pub fn mike(high: &[f64], low: &[f64], close: &[f64], n: usize, line: MikeLine) 
 
 /// MIKE using the caller's all-finite fact (`true` requires finite inputs).
 pub fn mike_with(high: &[f64], low: &[f64], close: &[f64], n: usize, line: MikeLine, complete: bool) -> Vec<f64> {
+    let start = n.saturating_sub(1).min(high.len());
     let (hh, ll) = match line {
         MikeLine::WeakR => (Vec::new(), super::llv(low, n)),
         MikeLine::WeakS => (super::hhv(high, n), Vec::new()),
@@ -480,11 +481,11 @@ pub fn mike_with(high: &[f64], low: &[f64], close: &[f64], n: usize, line: MikeL
     };
     let both = |i| (hh[i], ll[i]);
     match line {
-        MikeLine::WeakR => mike_level(high, low, close, complete, |i| (0.0, ll[i]), |t, h, l| mike_value(t, h, l, MikeLine::WeakR)),
-        MikeLine::MidR => mike_level(high, low, close, complete, both, |t, h, l| mike_value(t, h, l, MikeLine::MidR)),
+        MikeLine::WeakR => mike_level([high, low, close], start, complete, |i| (0.0, ll[i]), |t, h, l| mike_value(t, h, l, MikeLine::WeakR)),
+        MikeLine::MidR => mike_level([high, low, close], start, complete, both, |t, h, l| mike_value(t, h, l, MikeLine::MidR)),
         MikeLine::StrongR => mike_strong(&hh, &ll, n),
-        MikeLine::WeakS => mike_level(high, low, close, complete, |i| (hh[i], 0.0), |t, h, l| mike_value(t, h, l, MikeLine::WeakS)),
-        MikeLine::MidS => mike_level(high, low, close, complete, both, |t, h, l| mike_value(t, h, l, MikeLine::MidS)),
+        MikeLine::WeakS => mike_level([high, low, close], start, complete, |i| (hh[i], 0.0), |t, h, l| mike_value(t, h, l, MikeLine::WeakS)),
+        MikeLine::MidS => mike_level([high, low, close], start, complete, both, |t, h, l| mike_value(t, h, l, MikeLine::MidS)),
         MikeLine::StrongS => mike_strong(&ll[..hh.len()], &hh, n),
     }
 }
@@ -492,20 +493,28 @@ pub fn mike_with(high: &[f64], low: &[f64], close: &[f64], n: usize, line: MikeL
 // Distinct formula closure types keep the selected line static even when LLVM
 // outlines the iterator. Specialize admission once per column, outside its loop.
 #[inline(always)]
-fn mike_level(high: &[f64], low: &[f64], close: &[f64], complete: bool, extremes: impl Fn(usize) -> (f64, f64), value: impl Fn(f64, f64, f64) -> f64) -> Vec<f64> {
-    if complete { mike_rows::<true>(high, low, close, extremes, value) }
-    else { mike_rows::<false>(high, low, close, extremes, value) }
+fn mike_level(prices: [&[f64]; 3], start: usize, complete: bool, extremes: impl Fn(usize) -> (f64, f64), value: impl Fn(f64, f64, f64) -> f64) -> Vec<f64> {
+    if complete { mike_rows::<true>(prices, start, extremes, value) }
+    else { mike_rows::<false>(prices, start, extremes, value) }
 }
 
-// Every weak and middle line's coefficients sum to at most 3 (its typical price's
-// three): formed fitted into range, finite prices give a finite line
-// ([`crate::range::fitted_value`]).
+// The typical price and the level both fit after scaling by a quarter.
 #[inline(never)]
-fn mike_rows<const COMPLETE: bool>(high: &[f64], low: &[f64], close: &[f64], extremes: impl Fn(usize) -> (f64, f64), value: impl Fn(f64, f64, f64) -> f64) -> Vec<f64> {
-    missing::map_terms(high.len(), 0, COMPLETE, |i| [high[i], low[i], close[i]], |i, [h, l, c]| {
+fn mike_rows<const COMPLETE: bool>([high, low, close]: [&[f64]; 3], start: usize, extremes: impl Fn(usize) -> (f64, f64), value: impl Fn(f64, f64, f64) -> f64) -> Vec<f64> {
+    let prices = |i| [high[i], low[i], close[i]];
+    let mut out = missing::map_terms(high.len(), start, COMPLETE, prices, |i, [h, l, c]| {
         let (hi, lo) = extremes(i);
-        crate::range::fitted_value::<4, 5>([h, l, c, hi, lo], |[h, l, c, hi, lo]| value((h + l + c) / 3.0, hi, lo))
-    })
+        value((h + l + c) / 3.0, hi, lo)
+    });
+    if missing::any_missing(&out[start..]) {
+        crate::range::settle(&mut out, start, |i| {
+            let [h, l, c] = prices(i);
+            let (hi, lo) = extremes(i);
+            missing::term(&[h, l, c], crate::range::fitted_value::<4, 5>(
+                [h, l, c, hi, lo], |[h, l, c, hi, lo]| value((h + l + c) / 3.0, hi, lo)))
+        });
+    }
+    out
 }
 
 /// A strong MIKE line: double one extreme and subtract the other. Keep the

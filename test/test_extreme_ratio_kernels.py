@@ -1,0 +1,144 @@
+import numpy as np
+import pytest
+from volas import DataFrame
+
+from .test_pickle_copy import state_of
+
+UNIT = np.nextafter(0.0, 1.0)
+MAX = np.finfo(float).max
+
+
+def assert_last(directive, columns, expected, *, append=False):
+    full = DataFrame(columns)
+    actual = full[directive].to_numpy()[-1]
+    np.testing.assert_allclose(actual, expected, rtol=2e-14, atol=0)
+    if append:
+        head = DataFrame({name: values[:-1] for name, values in columns.items()})
+        head[directive]
+        head.append({name: values[-1] for name, values in columns.items()})
+        assert head[directive].to_numpy()[-1] == actual
+
+
+@pytest.mark.parametrize('numerator,denominator', [(UNIT, 1e-300), (1e-300, UNIT)])
+def test_vr_preserves_a_one_sided_underflowed_mean(numerator, denominator):
+    assert_last('vr:2', {'close': [1., 2., 1.], 'volume': [1., numerator, denominator]},
+                (numerator / denominator) * 100, append=True)
+
+
+@pytest.mark.parametrize('line,sign', [('plus', 1.), ('minus', -1.)])
+def test_vortex_preserves_a_one_sided_underflowed_mean(line, sign):
+    h, l = [0., sign * UNIT, 0.], [0., 0., -sign * 1e-300]
+    if sign < 0:
+        h, l = l, h
+    assert_last(f'vortex.{line}:2', {'high': h, 'low': l, 'close': [0.] * 3},
+                UNIT / (1e-300 + UNIT), append=True)
+
+
+@pytest.mark.parametrize('numerator,denominator', [(UNIT, 1e-300), (1e-300, UNIT)])
+@pytest.mark.parametrize('line', ['ar', 'br'])
+def test_brar_preserves_a_one_sided_underflowed_mean(line, numerator, denominator):
+    h, l = [numerator, 0.], [0., -denominator]
+    if line == 'br':
+        h, l = [0., *h], [0., *l]
+    zeros = [0.] * len(h)
+    assert_last(f'brar.{line}:2', {'high': h, 'low': l, 'open': zeros, 'close': zeros},
+                (numerator / denominator) * 100, append=True)
+
+
+@pytest.mark.parametrize('invert', [False, True])
+def test_relative_vigor_preserves_a_one_sided_underflowed_weighted_term(invert):
+    tiny, normal = [0., 0., 0., UNIT], [1e-300] * 4
+    close, high = (normal, tiny) if invert else (tiny, normal)
+    expected = 1e-300 / UNIT * 6 if invert else UNIT / 1e-300 / 6
+    assert_last('relative_vigor:1', {'open': [0.] * 4, 'high': high, 'low': [0.] * 4,
+                                    'close': close}, expected, append=True)
+
+
+def test_bop_resolves_a_subnormal_bar_range():
+    assert_last('bop', {'open': [UNIT], 'high': [2 * UNIT], 'low': [UNIT], 'close': [2 * UNIT]}, 1.)
+
+
+def test_cached_bop_matches_exec_and_append_across_price_scales():
+    data = {'open': [1., -MAX, UNIT, np.nan, 1.],
+            'high': [3., MAX, 2 * UNIT, 3., 3.],
+            'low': [1., -MAX, UNIT, 1., 1.],
+            'close': [2., MAX, 2 * UNIT, 2., 2.]}
+    frame = DataFrame(data)
+    np.testing.assert_array_equal(frame['bop'].to_numpy(), [0.5, 1., 1., np.nan, 0.5])
+    np.testing.assert_array_equal(frame['bop'].to_numpy(), frame.exec('bop'))
+    frame.append({'open': UNIT, 'high': 2 * UNIT, 'low': UNIT, 'close': 2 * UNIT})
+    assert frame['bop'].to_numpy()[-1] == 1.
+
+
+@pytest.mark.parametrize('period,high,close', [
+    (4, [UNIT, 2 * UNIT, 2 * UNIT, 2 * UNIT, 2 * UNIT], UNIT),
+    (2, [UNIT, 3 * UNIT, 3 * UNIT], 2 * UNIT),
+])
+def test_chop_preserves_subnormal_true_ranges(period, high, close):
+    assert_last(f'chop:{period}', {'high': high, 'low': [UNIT] * len(high),
+                                  'close': [close] * len(high)}, 100.)
+
+
+@pytest.mark.parametrize('line', ['weakr', 'midr', 'strongr', 'weaks', 'mids', 'strongs'])
+def test_mike_keeps_subnormal_prices(line):
+    assert_last(f'mike.{line}:1', {name: [2 * UNIT] for name in ('high', 'low', 'close')},
+                2 * UNIT)
+
+
+def test_bbi_keeps_subnormal_means():
+    assert_last('bbi:1,2,3,4', {'close': [2 * UNIT] * 5}, 2 * UNIT, append=True)
+
+
+@pytest.mark.parametrize('line,sign', [('lower', 1.), ('upper', -1.)])
+def test_bollinger_band_recovers_cancellation_after_width_overflow(line, sign):
+    price = sign * 1.7e308
+    assert_last(f'boll.{line}:5,2', {'close': [price] * 4 + [-price]}, -price, append=True)
+
+
+@pytest.mark.parametrize('line,sign', [('lower', 1.), ('upper', -1.)])
+def test_first_cached_bollinger_band_uses_the_same_overflow_recovery(line, sign):
+    price = sign * 1.7e308
+    frame = DataFrame({'close': [price] * 14 + [-price]})
+    directive = f'boll.{line}:5,2'
+    expected = frame.exec(directive)[-1]
+    np.testing.assert_allclose(expected, -price, rtol=2e-14, atol=0)
+    assert frame[directive].to_numpy()[-1] == expected
+
+
+def test_ultimate_oscillator_recovers_opposite_pressure_overflows():
+    assert_last('ultosc:2,2,2', {'high': [0., -MAX, MAX], 'low': [0., -MAX, MAX - 1e307],
+                                'close': [-MAX, MAX, -MAX]}, 100., append=True)
+
+
+@pytest.mark.parametrize('period,offset,sigma', [(3, 0.5, 25.75), (2, 0.0, 8.0)])
+def test_alma_of_constant_maximum_price_stays_finite(period, offset, sigma):
+    frame = DataFrame({'close': [MAX] * period})
+    assert frame[f'alma:{period},{offset},{sigma}'].to_numpy()[-1] == MAX
+
+
+@pytest.mark.parametrize('close,multiplier,expected', [
+    ([1e-200, -1e-200], 1.7e308, 1.7e108),
+    ([1e200, 1.5e200], UNIT, 2.5e199 * UNIT),
+    ([MAX, -MAX], 0.5, MAX * 0.5),
+])
+def test_stddev_scales_before_rounding_the_multiplied_result(close, multiplier, expected):
+    assert_last(f'stddev:2,{multiplier}', {'close': close}, expected, append=True)
+
+
+def test_relative_vigor_short_cache_still_uses_warmup_continuation():
+    frame = DataFrame({'open': [1.] * 4, 'high': [3.] * 4,
+                       'low': [1.] * 4, 'close': [2.] * 4})
+    assert frame['relative_vigor:1'].to_numpy()[-1] == 0.5
+    [column] = state_of(frame)['computed']
+    assert column['state_before_last'] is None
+    frame.append({'open': 1., 'high': 3., 'low': 1., 'close': 2.})
+    assert frame['relative_vigor:1'].to_numpy()[-1] == 0.5
+
+
+def test_sma_warmup_keeps_the_recursive_chain_checkpoint():
+    frame = DataFrame({'close': [np.nan] * 520 + [4.] * 40})
+    directive = 'ema:5@(ma:5)'
+    frame[directive]
+    [column] = state_of(frame.iloc[530:])['computed']
+    assert column['checkpoint'] is not None
+    assert column['checkpoint']['at'] == 511

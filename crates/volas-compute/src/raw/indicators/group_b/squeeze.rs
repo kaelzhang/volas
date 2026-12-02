@@ -154,6 +154,6 @@ fn squeeze_on_wide(sd: f64, atr: Wide, [bb_mult, kc_mult]: [f64; 2]) -> f64 {
     // boundary cannot be represented.
     let bb = Wide::of(bb_mult).mul(Wide::of(sd));
     let kc = Wide::of(kc_mult).mul(atr);
-    f64::from(u8::from(bb.less_than(kc)))
+    if bb.is_nan() || kc.is_nan() { f64::NAN } else { f64::from(u8::from(bb.less_than(kc))) }
 }
 

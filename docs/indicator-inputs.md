@@ -230,12 +230,17 @@ every magnitude a float holds, on every path:
   - a *price midpoint* uses `(a + b) / 2` while the sum fits, and `a / 2 + b / 2` if
     it overflows. This applies to the Ichimoku lines, Donchian, MIDPOINT and MIDPRICE,
     and to the price midpoints within EMV, SMI, Supertrend and TTM Squeeze;
-  - a *ratio* — of a bar's differences (BOP, the ACCBANDS factor) or of
-    window sums (CHOP, Vortex, BRAR, VR) — is
-    formed from its operands scaled by the power of two `2⁻ᵏ` that fits their sums into
-    the range (`2ᵏ` at least the number of terms); the ratio does not see the exact
-    scaling for normal operands. Recovery rereads a subnormal range at its
-    original scale if fitting erased it or the quotient overflowed;
+  - BOP forms price differences at their original scale. CHOP uses the original
+    range and rereads true ranges when their mean is subnormal or rounded to zero.
+    VR, Vortex, BRAR and Relative Vigor recover the quotient if either side
+    rounded to zero or into the subnormal range. The ACCBANDS factor scales its
+    operands by a common power of two and recovers a range erased by fitting;
+  - MIKE levels and BBI average at the original scale while their arithmetic fits.
+    ALMA uses compensated weight normalisation and scales an overflowing weighted
+    sum before rounding it back into the price range of its window;
+  - Bollinger edges recover cancellation between an overflowing width and the
+    basis. Standard deviation carries the scale through its multiplier before
+    rounding. ULTOSC recovers the sum of opposite overflowing buying pressures;
   - WVAD and the AD close-location flows (AD, ADOSC, CMF and III) form their
     differences at the original scale while they fit. This keeps subnormal price
     differences. An overflowing difference or quotient goes through the range

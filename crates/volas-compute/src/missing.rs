@@ -33,7 +33,7 @@ use std::borrow::Cow;
 pub use volas_core::missing::{any_missing, is_missing};
 
 mod pointwise;
-pub(crate) use pointwise::{map_terms, map_terms_packed, map_terms_recover, map_terms_with, repair_slots, repair_terms, Finiteness};
+pub(crate) use pointwise::{map_terms, map_terms_packed, map_terms_recover, repair_slots, repair_terms, Finiteness};
 
 /// Whether any of `reads` — the inputs one per-row term reads — is missing.
 /// Branch-free, so a term's check compiles to a select.

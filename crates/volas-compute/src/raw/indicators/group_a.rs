@@ -208,20 +208,21 @@ pub fn chop_with(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usi
 
 fn chop_read<const BOUNDED: bool>(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize) -> Vec<f64> {
     let tr = super::tr(high, low, close);
-    // TR[0] is NaN; `sma` skips the leading-NaN prefix, so `sma * n` is the n-window TR sum.
-    // Fit the range and the sum reconstructed from the mean into f64. A TR that
-    // already overflowed needs its own window read from the original prices.
-    let fit = crate::range::fit(n.max(2));
-    let scale = n as f64 * fit;
-    let sum_tr = kernels::sma_internal(&tr, n, origin);
+    // TR[0] is NaN; `sma` skips the leading-NaN prefix. A rounded mean or an
+    // overflowing difference needs its original scale recovered before division.
+    let mean_tr = kernels::sma_internal(&tr, n, origin);
     let (hh, ll) = kernels::rolling_max_min(&high[..close.len()], &low[..close.len()], n);
     let denom = (n as f64).log10();
     (0..close.len())
         .map(|i| {
-            let ratio = if !BOUNDED && sum_tr[i].is_infinite() {
-                chop_wide([high, low, close], i + 1 - n..=i, n, [hh[i], ll[i]])
+            let width = hh[i] - ll[i];
+            let total = mean_tr[i] * n as f64;
+            let ratio = if !BOUNDED && n > 0 && i >= n
+                && (width.is_infinite() | total.is_infinite() | (mean_tr[i].abs() < f64::MIN_POSITIVE))
+            {
+                chop_wide([high, low, close], &tr, i + 1 - n..=i, mean_tr[i], [hh[i], ll[i]])
             } else {
-                sum_tr[i] * scale / (hh[i] * fit - ll[i] * fit)
+                total / width
             };
             100.0 * ratio.log10() / denom
         })
@@ -230,9 +231,15 @@ fn chop_read<const BOUNDED: bool>(high: &[f64], low: &[f64], close: &[f64], n: u
 
 #[cold]
 #[inline(never)]
-fn chop_wide(bars: [&[f64]; 3], rows: std::ops::RangeInclusive<usize>, n: usize, [hh, ll]: [f64; 2]) -> f64 {
-    let (tr, scale) = super::tr_window_sum(bars, rows);
-    tr.mean(n as f64) * n as f64 / (hh * scale - ll * scale)
+fn chop_wide(bars: [&[f64]; 3], tr: &[f64], rows: std::ops::RangeInclusive<usize>, mean: f64, [hh, ll]: [f64; 2]) -> f64 {
+    use crate::range::{wide_average, Wide};
+    let total = if mean.is_infinite() {
+        let (sum, scale) = super::tr_window_sum(bars, rows);
+        Wide::of(sum.value()).div(Wide::of(scale))
+    } else {
+        wide_average(tr[rows].iter().copied().map(Wide::of), 1)
+    };
+    total.div(Wide::difference(hh, ll)).value()
 }
 
 /// KST Know Sure Thing (Pring): `1*RCMA1 + 2*RCMA2 + 3*RCMA3 + 4*RCMA4`, where

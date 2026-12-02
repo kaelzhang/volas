@@ -622,8 +622,9 @@ class DataFrame:
     # EFI, EMV, ASI, WAD, Acceleration Bands, SAR and SAREXT recover
     # representable results after an intermediate exceeds float64.
     # Oscillator lines and beta recover representable values from finite price differences that overflow.
-    # Relative Vigor Index recovers a lost ratio when cancellation rounds both weighted means to zero.
-    # WVAD and the AD close-location indicators retain subnormal price differences.
+    # VR, Vortex, BRAR and Relative Vigor recover ratios when either side rounds to zero.
+    # WVAD, the AD close-location indicators, BOP, CHOP, MIKE and BBI retain subnormal contributions.
+    # Bollinger edges, ULTOSC, ALMA and multiplied standard deviation recover representable extreme-scale values.
     # Candlestick patterns preserve signals when finite OHLC geometry overflows.
     def exec(self, directive: str, dtype: str | None = ..., na_value: Any = ...) -> npt.NDArray[Any]: ...
     def get_column(self, key: str) -> Series: ...

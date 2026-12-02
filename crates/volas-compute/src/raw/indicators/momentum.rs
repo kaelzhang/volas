@@ -300,32 +300,6 @@ fn willr_value<const BANDED: bool>(highest: f64, lowest: f64, close: f64) -> f64
     }
 }
 
-/// Balance of Power: `(close − open)/(high − low)` (TA-Lib BOP). A bar with no
-/// range (`high − low <= 0`, tested exactly — TA-Lib's `< 1e-14` would zero every bar
-/// of prices below about `1e-12`) yields 0. Lookback 0.
-pub fn bop(open: &[f64], high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
-    missing::map_terms_with(close.len(), 0, false, |i| [open[i], high[i], low[i], close[i]], |_, prices| bop_parts(prices))
-}
-
-/// Balance of power of one bar, shared by batch and scalar evaluation.
-#[inline]
-pub fn bop_value(open: f64, high: f64, low: f64, close: f64) -> f64 {
-    let (value, witness) = bop_parts([open, high, low, close]);
-    if witness.is_finite() { value } else { f64::NAN }
-}
-
-/// A bar's balance and its missing witness, from its prices fitted into range
-/// ([`crate::range::fitted`]): no range or move of finite prices overflows there, and
-/// the fitted prices' sum is finite exactly where every price is (the bar's term is
-/// missing where it is not — the per-row term rule, [`missing::term`]).
-#[inline(always)]
-fn bop_parts(prices: [f64; 4]) -> (f64, f64) {
-    let [open, high, low, close] = crate::range::fitted::<4, _>(prices);
-    let range = high - low;
-    let value = if range > 0.0 { (close - open) / range } else { 0.0 };
-    (value, open + high + low + close)
-}
-
 /// Intraday Momentum Index (TA-Lib IMI): `100·upSum/(upSum+downSum)` over `period`,
 /// where each up bar (`close>open`) adds `close-open` to upSum and each down bar adds
 /// `open-close` to downSum. Lookback `period-1`. (An all-doji window yields NaN, as in
@@ -594,14 +568,7 @@ pub fn ultosc_pass<S: crate::pass::StateSink>(high: &[f64],
 
 /// ULTOSC batch computation with a remembered magnitude bound.
 pub fn ultosc_pass_with<S: crate::pass::StateSink>(
-    bars: [&[f64]; 3], periods: [usize; 3], origin: usize, bounded: bool, states: &mut S,
-) -> Vec<f64> {
-    if bounded { ultosc_slide::<true, S>(bars, periods, origin, states) }
-    else { ultosc_slide::<false, S>(bars, periods, origin, states) }
-}
-
-fn ultosc_slide<const BOUNDED: bool, S: crate::pass::StateSink>(
-    [high, low, close]: [&[f64]; 3], periods: [usize; 3], origin: usize, states: &mut S,
+    bars @ [high, low, close]: [&[f64]; 3], periods: [usize; 3], origin: usize, bounded: bool, states: &mut S,
 ) -> Vec<f64> {
     let n = close.len();
     let [p1, p2, p3] = periods;
@@ -611,9 +578,20 @@ fn ultosc_slide<const BOUNDED: bool, S: crate::pass::StateSink>(
     }
     // The terms once (term `j` is bar `j + 1`'s): every window reads each twice.
     let terms = ultosc_terms(high, low, close);
+    if bounded || volas_core::missing::input_fact(terms.as_flattened()).is_bounded() {
+        ultosc_slide::<true, S>(&terms, bars, periods, lookback, origin, states)
+    } else {
+        ultosc_slide::<false, S>(&terms, bars, periods, lookback, origin, states)
+    }
+}
+
+fn ultosc_slide<const BOUNDED: bool, S: crate::pass::StateSink>(
+    terms: &[[f64; 2]], bars: [&[f64]; 3], periods: [usize; 3], lookback: usize, origin: usize, states: &mut S,
+) -> Vec<f64> {
+    let n = terms.len() + 1;
     let mut slides = [Slide::<2>::at(origin); 3];
     (0..n).map(|row| {
-        let value = ultosc_row::<BOUNDED>(|j| terms[j], [high, low, close], periods, lookback, row, &mut slides);
+        let value = ultosc_row::<BOUNDED>(|j| terms[j], bars, periods, lookback, row, &mut slides);
         states.record(row, n, |out| {
             for slide in &slides { slide.append_state(out); }
         });
@@ -692,7 +670,7 @@ fn ultosc_row<const BOUNDED: bool>(term: impl Fn(usize) -> [f64; 2], bars: [&[f6
             Window::Sums(s) => s.map(|c| c.value()),
             Window::Bad => own_sums(j + 1 - p..=j, &term),
         };
-        if !BOUNDED && row >= lookback && (w[0].is_infinite() | w[1].is_infinite()) {
+        if !BOUNDED && row >= lookback && (!w[0].is_finite() | !w[1].is_finite()) {
             w = ultosc_wide(bars, row + 1 - p..=row);
         }
         sums[2 * k..2 * k + 2].copy_from_slice(&w);
@@ -988,6 +966,8 @@ pub fn cci_step(
 
 mod mfi;
 pub use mfi::*;
+mod bop;
+pub use bop::{bop, bop_value};
 mod aroon;
 pub use aroon::*;
 
