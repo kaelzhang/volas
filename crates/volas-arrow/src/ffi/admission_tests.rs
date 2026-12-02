@@ -5,6 +5,7 @@
 //! panic or a read outside the memory the array declares.
 
 use super::*;
+use arrow_array::Array;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ffi::CStr;
 use std::ptr::null_mut;

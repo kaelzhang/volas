@@ -5,12 +5,13 @@
 use std::ffi::{c_char, c_void, CStr};
 
 use arrow_array::ffi::{from_ffi, to_ffi, FFI_ArrowArray, FFI_ArrowSchema};
-use arrow_array::{Array, OffsetSizeTrait};
+use arrow_array::OffsetSizeTrait;
+use arrow_buffer::bit_chunk_iterator::UnalignedBitChunk;
 use arrow_data::ArrayData;
-use arrow_schema::{ArrowError, DataType};
+use arrow_schema::{ArrowError, DataType, Field, Fields};
 use volas_core::Column;
 
-use crate::{column_to_arrow, import::column_from_validated_data};
+use crate::import::column_from_validated_data;
 
 /// A column as the two owned Arrow C-Data structs (array + schema). The data buffer is
 /// shared (no copy) — the structs carry a release callback that drops the keep-alive.
@@ -20,7 +21,7 @@ pub fn column_to_c_data(col: &Column) -> Result<(FFI_ArrowArray, FFI_ArrowSchema
 
 /// Just the C-Data schema for a column (the `__arrow_c_schema__` half).
 pub fn column_to_c_schema(col: &Column) -> Result<FFI_ArrowSchema, ArrowError> {
-    FFI_ArrowSchema::try_from(column_to_arrow(col).data_type())
+    FFI_ArrowSchema::try_from(&crate::export::arrow_type(col.dtype()))
 }
 
 /// A column from an Arrow C-Data pair: consumes `array`, reads `schema`. The data
@@ -90,7 +91,8 @@ struct RawArray {
 /// range: a non-negative `length` and `offset` whose buffer extents fit in an `isize`
 /// (arrow-rs computes `(offset + length + 1) × item size` unchecked), a null count of
 /// at most `length` (or `-1`, unknown) with a validity bitmap when it is not 0 (arrow-rs
-/// drops the count), as many buffers as the format has, and buffer / child pointers
+/// drops the count) and, when it is 0, a bitmap holding no null in the array's window
+/// (arrow-rs drops such a bitmap), as many buffers as the format has, and buffer / child pointers
 /// that are there when they are counted. And the contents it reads must be sound:
 /// aligned, present, and naming sizes an `isize` holds (see [`check_buffers`]).
 ///
@@ -139,6 +141,12 @@ fn check_raw_array(a: &RawArray, s: &RawSchema) -> Result<(), ArrowError> {
     if a.null_count < -1 || a.null_count > a.length || (a.null_count > 0 && a.n_buffers > 0 && !bitmap) {
         return malformed(format!("a null count of {} for {} cells", a.null_count, a.length));
     }
+    if a.null_count == 0 && bitmap {
+        let nulls = window_nulls(a);
+        if nulls > 0 {
+            return malformed(format!("a null count of 0 for a validity bitmap with {nulls} null cells"));
+        }
+    }
     // SAFETY: `check_schema` admitted this format: a live, NUL-terminated string.
     let format = unsafe { CStr::from_ptr(s.format) }.to_bytes();
     check_buffers(a, format)?;
@@ -155,20 +163,45 @@ fn check_raw_array(a: &RawArray, s: &RawSchema) -> Result<(), ArrowError> {
         if child.is_null() {
             return malformed("a child array is null".into());
         }
-        // SAFETY: non-null child pointers point at the children's structs.
+        aligned_struct(child, "child array")?;
+        // SAFETY: non-null, aligned child pointers point at the children's structs.
         let child = unsafe { &*child };
         check_raw_array(child, unsafe { &*field })?;
         if format == b"+s" {
             struct_window(a, child, i)?;
         }
     }
-    // SAFETY: non-null dictionary pointers point at the dictionaries' structs.
+    aligned_struct(a.dictionary, "dictionary array")?;
+    // SAFETY: non-null, aligned dictionary pointers point at the dictionaries' structs
+    // (`check_schema` aligned the schema's).
     match unsafe { (a.dictionary.as_ref(), s.dictionary.as_ref()) } {
         (Some(dictionary), Some(values)) => check_raw_array(dictionary, values),
         (None, None) => Ok(()),
         (None, Some(_)) => malformed("a dictionary-encoded array has no dictionary".into()),
         (Some(_), None) => malformed("an array that is not dictionary-encoded has a dictionary".into()),
     }
+}
+
+/// The null cells of the array's window in its present validity bitmap.
+fn window_nulls(a: &RawArray) -> usize {
+    let (offset, length) = (a.offset as usize, a.length as usize);
+    // SAFETY: a present bitmap spans `offset + length` bits (the producer's contract),
+    // an extent `check_raw_array` bounded.
+    let bits = unsafe { std::slice::from_raw_parts(buffer(a, 0), (offset + length).div_ceil(8)) };
+    length - UnalignedBitChunk::new(bits, offset, length).count_ones()
+}
+
+/// `p` — a foreign struct's address — is aligned for `T`, the one condition besides
+/// presence for Rust to dereference it. A null pointer passes: each caller reports it
+/// in its own terms.
+pub(crate) fn aligned_struct<T>(p: *const T, what: &str) -> Result<(), ArrowError> {
+    if p.is_aligned() {
+        return Ok(());
+    }
+    Err(ArrowError::CDataInterface(format!(
+        "the Arrow {what} struct at {p:p} is not aligned to {} bytes",
+        std::mem::align_of::<T>()
+    )))
 }
 
 /// A struct array's window `[offset, offset + length)` lies inside child `i`: a struct
@@ -372,15 +405,34 @@ pub unsafe fn column_from_c_capsules_with_copy(
     schema: *const c_void,
     copy: bool,
 ) -> Result<Column, ArrowError> {
+    let (array, schema) = (array.cast::<FFI_ArrowArray>(), schema.cast::<FFI_ArrowSchema>());
+    aligned_struct(array, "array")?;
     // A capsule pair may already have been consumed (by volas or another library):
     // a released struct's pointers dangle, so check `release` before reading either.
-    if array.is_null() || (*(array as *const FFI_ArrowArray)).is_released() {
+    if array.is_null() || (*array).is_released() {
         return Err(released("array"));
     }
-    let schema = schema.cast::<FFI_ArrowSchema>();
     check_schema(schema, SchemaKind::Column)?;
-    let array = std::ptr::replace(array as *mut FFI_ArrowArray, FFI_ArrowArray::empty());
-    import_c_array(array, &*schema, copy)
+    let (at, to) = (array as usize, schema as usize);
+    if at < to.saturating_add(size_of::<FFI_ArrowSchema>()) && to < at.saturating_add(size_of::<FFI_ArrowArray>()) {
+        return Err(ArrowError::CDataInterface("the Arrow array and schema structs overlap".into()));
+    }
+    // The array capsule is marked consumed only once the import has read everything:
+    // no write of volas's lands under a schema node while it is still being read.
+    let _consumed = Consumed(array);
+    import_c_array(std::ptr::read(array), &*schema, copy)
+}
+
+/// Marks an array capsule consumed — an empty, released struct, so the capsule's own
+/// destructor is a no-op — when dropped: once the import is done, or as it unwinds.
+struct Consumed(*mut FFI_ArrowArray);
+
+impl Drop for Consumed {
+    fn drop(&mut self) {
+        // SAFETY: the capsule's live, aligned array struct, whose contents were moved
+        // into the import.
+        unsafe { self.0.write(FFI_ArrowArray::empty()) }
+    }
 }
 
 fn released(what: &str) -> ArrowError {
@@ -425,6 +477,7 @@ pub(crate) unsafe fn check_schema(
     kind: SchemaKind,
 ) -> Result<(), ArrowError> {
     let s = schema.cast::<RawSchema>();
+    aligned_struct(s, "schema")?;
     if s.is_null() || (*s).release.is_none() {
         return Err(released("schema"));
     }
@@ -462,17 +515,35 @@ unsafe fn check_schema_fields(s: *const RawSchema, kind: SchemaKind) -> Result<(
     if !matches!(kind, SchemaKind::Stream) && s.n_children != 0 {
         return Err(malformed(&format!("a column schema has no children, got {}", s.n_children)));
     }
+    if s.n_children > 0 {
+        // arrow-rs reads the child slots as aligned pointers.
+        aligned_struct(s.children, "child schema list")?;
+    }
     for i in 0..s.n_children as usize {
         let child = *s.children.add(i);
         if child.is_null() {
             return Err(malformed("a child schema is null"));
         }
+        aligned_struct(child, "child schema")?;
         check_schema_fields(child, SchemaKind::Column)?;
     }
     if dictionary {
+        aligned_struct(s.dictionary, "dictionary schema")?;
         check_schema_fields(s.dictionary, SchemaKind::Values)?;
     }
     Ok(())
+}
+
+/// A stream schema's columns as fields: each child's name, type and nullability, all
+/// volas reads. No metadata (the envelope's or a column's) is parsed: arrow-rs's
+/// parser reserves an entry count the producer declares before reading any entry.
+/// `schema` must have passed [`check_schema`] as a stream.
+pub(crate) fn stream_fields(schema: &FFI_ArrowSchema) -> Result<Fields, ArrowError> {
+    let fields = schema
+        .children()
+        .map(|c| Ok(Field::new(c.name().unwrap_or(""), DataType::try_from(c)?, c.nullable())))
+        .collect::<Result<Vec<_>, ArrowError>>()?;
+    Ok(fields.into())
 }
 
 fn is_column_format(format: &str, dictionary: bool) -> bool {
@@ -494,6 +565,8 @@ fn is_column_format(format: &str, dictionary: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::column_to_arrow;
+    use arrow_array::Array;
     use std::ptr::null_mut;
 
     unsafe extern "C" fn noop(_: *mut RawSchema) {}
