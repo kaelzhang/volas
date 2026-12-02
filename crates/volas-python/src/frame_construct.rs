@@ -24,7 +24,7 @@ impl PyDataFrame {
         time_frame: Option<&Bound<'_, PyAny>>,
         cumulators: Option<&Bound<'_, PyDict>>,
         dtype: Option<&str>,
-        window: Option<usize>,
+        window: Option<i128>,
         max_lookback: Option<LookbackBound>,
     ) -> PyResult<Self> {
         // The windowing arguments are checked before any data is read.
@@ -35,7 +35,7 @@ impl PyDataFrame {
         // pandas DataFrame is deliberately NOT accepted here — use `DataFrame.from_pandas`, which keeps
         // volas pandas-free at import. To build a DatetimeIndex from a column, parse it with
         // `to_datetime` then `set_index` (or use `read_csv`).
-        let Ok(mut source) = data.extract::<PyRefMut<PyDataFrame>>() else {
+        let Ok(cell) = data.cast::<PyDataFrame>() else {
             let Ok(dict) = data.cast::<PyDict>() else {
                 return Err(PyTypeError::new_err(
                     "DataFrame(data): data must be a dict of columns or a volas DataFrame \
@@ -69,8 +69,23 @@ impl PyDataFrame {
             let df = DataFrame::new(names, vcols, None).map_err(pyerr)?;
             return Self::assemble(df, None, index, dtype, time_frame, cumulators, bounds);
         };
-        if columns.is_none()
-            && index.is_none()
+        if let Some(cols) = columns {
+            // Only projection can write to the source cache. Stage those writes until
+            // index, dtype, time-frame and window validation have all succeeded; the
+            // source is borrowed for writing only here.
+            let mut source = cell.try_borrow_mut()?;
+            if index.is_some() || dtype.is_some() || window.is_some() || time_frame.is_some() {
+                source.read()?;
+            }
+            let mut staged = source.copy();
+            let projected = staged.project(&cols)?;
+            let result = Self::assemble(projected.inner, projected.tf, index, dtype, time_frame, cumulators, bounds)?;
+            source.inner = staged.inner;
+            return Ok(result);
+        }
+        // Every other derivation only reads the source.
+        let source = cell.try_borrow()?;
+        if index.is_none()
             && dtype.is_none()
             && window.is_none()
             && time_frame.is_none()
@@ -83,15 +98,6 @@ impl PyDataFrame {
         if index.is_some() || dtype.is_some() || window.is_some() || time_frame.is_some() {
             // a derivation that re-labels, re-types, re-windows or re-frames the rows reads them
             source.read()?;
-        }
-        if let Some(cols) = columns {
-            // Only projection can write to the source cache. Stage those writes until
-            // index, dtype, time-frame and window validation have all succeeded.
-            let mut staged = source.copy();
-            let projected = staged.project(&cols)?;
-            let result = Self::assemble(projected.inner, projected.tf, index, dtype, time_frame, cumulators, bounds)?;
-            source.inner = staged.inner;
-            return Ok(result);
         }
         let df = if index.is_some() || dtype.is_some() {
             // Re-labelled or re-typed: a new series of the visible rows' data columns.

@@ -93,10 +93,13 @@ def test_an_epoch_past_int64_overflows(value):
 
 def test_an_integer_label_past_int64_is_simply_absent():
     df = DataFrame({'a': [1, 2]}, index=[10, 20])
-    for lookup in (lambda: df.loc[10**20], lambda: df['a'][10**20], lambda: df.at[10**20, 'a'],
-                   lambda: df.drop([10**20])):
+    for lookup in (lambda: df.loc[10**20], lambda: df.at[10**20, 'a'], lambda: df.drop([10**20])):
         with pytest.raises(KeyError):
             lookup()
+    # `s[i]` reads an integer as a position, so one past int64 is out of range, as every
+    # position past the length is
+    with pytest.raises(IndexError):
+        df['a'][10**20]
 
 
 # --- a bool is not a position --------------------------------------------------

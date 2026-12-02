@@ -101,3 +101,11 @@ def test_append_of_no_row_missing_nullable_columns_leaves_the_frame_whole(time_f
     assert len(df) == 1
     assert [df[c].to_list() for c in ("close", "qty", "ok", "s")] == [[10.0], [1], [True], ["a"]]
     assert [df[c].dtype for c in ("qty", "ok", "s")] == ["int64", "bool", "str"]
+
+
+def test_an_empty_dict_appends_one_row_of_missing_values():
+    df = DataFrame({"i": [1, 2], "x": [1.5, 2.5]})
+    df.append({})
+    assert len(df) == 3 and df.index.tolist() == [0, 1, 2]
+    assert df["i"].to_list() == [1, 2, volas.NA] and df["i"].dtype == "int64"
+    assert np.isnan(df["x"].to_numpy()[2])

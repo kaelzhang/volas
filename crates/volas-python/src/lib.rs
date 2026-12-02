@@ -168,13 +168,13 @@ fn parse_ff(float_format: Option<&str>) -> PyResult<Option<(Option<usize>, char)
 #[pyfunction]
 #[pyo3(signature = (obj, unit = "ns", format = None))]
 fn to_datetime(obj: &Bound<'_, PyAny>, unit: &str, format: Option<&str>) -> PyResult<PySeries> {
-    let (col, name, index) = match obj.extract::<PyRef<PySeries>>() {
-        Ok(s) => (
+    let (col, name, index) = match borrowed::<PySeries>(obj)? {
+        Some(s) => (
             s.inner.data().clone(),
             s.inner.name().map(str::to_owned),
             Arc::clone(s.inner.index()),
         ),
-        Err(_) => {
+        None => {
             let col = pyany_to_column(obj)?;
             let n = col.len();
             (col, None, Arc::new(Index::new(None, volas_core::IndexKind::Range { start: 0, len: n }).map_err(pyerr)?))

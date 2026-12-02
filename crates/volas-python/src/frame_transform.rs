@@ -44,8 +44,8 @@ impl PyDataFrame {
         if window < 1 {
             return Err(PyValueError::new_err("rolling window must be >= 1"));
         }
-        if min_periods.is_some_and(|m| m < 0) {
-            return Err(PyValueError::new_err("min_periods must be >= 0"));
+        if let Some(m) = min_periods {
+            non_negative("min_periods", m)?;
         }
         if min_periods.is_some_and(|m| m > window) {
             return Err(PyValueError::new_err("min_periods must be <= window"));
@@ -60,9 +60,7 @@ impl PyDataFrame {
     /// An expanding (cumulative) aggregator over every numeric column.
     #[pyo3(signature = (min_periods = 1))]
     pub(crate) fn expanding(&self, min_periods: i64) -> PyResult<PyExpandingFrame> {
-        if min_periods < 0 {
-            return Err(PyValueError::new_err("min_periods must be >= 0"));
-        }
+        non_negative("min_periods", min_periods)?;
         Ok(PyExpandingFrame {
             frame: self.read()?.into_owned(),
             min_periods: min_periods as usize,
@@ -82,9 +80,7 @@ impl PyDataFrame {
         adjust: bool,
         ignore_na: bool,
     ) -> PyResult<PyEwmFrame> {
-        if min_periods < 0 {
-            return Err(PyValueError::new_err("min_periods must be >= 0"));
-        }
+        non_negative("min_periods", min_periods)?;
         Ok(PyEwmFrame {
             frame: self.read()?.into_owned(),
             alpha: crate::window::resolve_alpha(com, span, halflife, alpha)?,
@@ -141,9 +137,7 @@ impl PyDataFrame {
         // and only rejects a column that actually has a hole the fill can't take
         // (no silent numeric -> non-numeric coercion). Atomic: every column is
         // resolved before any frame is built, so a rejected column mutates nothing.
-        if limit.is_some_and(|l| l < 0) {
-            return Err(PyValueError::new_err("limit must be >= 0"));
-        }
+        let limit = limit.map(|l| non_negative("limit", l)).transpose()?;
         // the fill is read once, whatever the data: a value that is no fill raises even
         // on a frame without holes
         let fill = if is_na_like_py(value)? { None } else { Some(FillScalar::of(value)?) };
@@ -158,7 +152,7 @@ impl PyDataFrame {
                 let kd = c.dtype();
                 // `limit` caps how many leading holes are filled, PER COLUMN
                 // (pandas semantics); a hole beyond the budget stays missing.
-                let mut budget = limit.map(|l| l as usize).unwrap_or(usize::MAX);
+                let mut budget = limit.unwrap_or(usize::MAX);
                 let keep: Vec<bool> = (0..n)
                     .map(|i| {
                         if c.is_valid(i) {

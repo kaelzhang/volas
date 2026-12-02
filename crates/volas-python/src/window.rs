@@ -10,7 +10,7 @@
 //! the same kernels with caching and O(lookback) per-bar refresh.
 
 use std::{borrow::Cow, sync::Arc};
-use crate::pyerr;
+use crate::{non_negative, pyerr};
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -58,15 +58,6 @@ pub(crate) fn resolve_alpha(
     let a = alpha.expect("exactly one spelling is set");
     w::validate_alpha(a).map_err(window_err)?;
     Ok(a)
-}
-
-/// a negative ddof must be a clean ValueError, never pyo3's
-/// unsigned-conversion OverflowError leak.
-pub(crate) fn validate_ddof(ddof: i64) -> PyResult<usize> {
-    if ddof < 0 {
-        return Err(PyValueError::new_err("ddof must be >= 0"));
-    }
-    Ok(ddof as usize)
 }
 
 /// The shared engine: a window specification over one series. `window ==
@@ -310,17 +301,17 @@ impl PyRolling {
     /// Rolling sample variance (pandas `var(ddof=1)`).
     #[pyo3(signature = (ddof = 1))]
     fn var(&self, ddof: i64) -> PyResult<PySeries> {
-        self.spec.var(&self.series, validate_ddof(ddof)?)
+        self.spec.var(&self.series, non_negative("ddof", ddof)?)
     }
     /// Rolling sample standard deviation (pandas `std(ddof=1)`).
     #[pyo3(signature = (ddof = 1))]
     fn std(&self, ddof: i64) -> PyResult<PySeries> {
-        self.spec.std(&self.series, validate_ddof(ddof)?)
+        self.spec.std(&self.series, non_negative("ddof", ddof)?)
     }
     /// Standard error of the mean (pandas `sem`).
     #[pyo3(signature = (ddof = 1))]
     fn sem(&self, ddof: i64) -> PyResult<PySeries> {
-        self.spec.sem(&self.series, validate_ddof(ddof)?)
+        self.spec.sem(&self.series, non_negative("ddof", ddof)?)
     }
     /// Bias-corrected sample skewness (pandas `skew`; >= 3 present values).
     fn skew(&self) -> PyResult<PySeries> {
@@ -355,7 +346,7 @@ impl PyRolling {
     /// Rolling sample covariance against another series (pandas `cov`).
     #[pyo3(signature = (other, ddof = 1))]
     fn cov(&self, other: &PySeries, ddof: i64) -> PyResult<PySeries> {
-        self.spec.cov(&self.series, other, validate_ddof(ddof)?)
+        self.spec.cov(&self.series, other, non_negative("ddof", ddof)?)
     }
 }
 
@@ -392,17 +383,17 @@ impl PyExpanding {
     /// Expanding sample variance (`ddof=1`).
     #[pyo3(signature = (ddof = 1))]
     fn var(&self, ddof: i64) -> PyResult<PySeries> {
-        self.spec.var(&self.series, validate_ddof(ddof)?)
+        self.spec.var(&self.series, non_negative("ddof", ddof)?)
     }
     /// Expanding sample standard deviation (`ddof=1`).
     #[pyo3(signature = (ddof = 1))]
     fn std(&self, ddof: i64) -> PyResult<PySeries> {
-        self.spec.std(&self.series, validate_ddof(ddof)?)
+        self.spec.std(&self.series, non_negative("ddof", ddof)?)
     }
     /// Expanding standard error of the mean.
     #[pyo3(signature = (ddof = 1))]
     fn sem(&self, ddof: i64) -> PyResult<PySeries> {
-        self.spec.sem(&self.series, validate_ddof(ddof)?)
+        self.spec.sem(&self.series, non_negative("ddof", ddof)?)
     }
     /// Expanding skewness.
     fn skew(&self) -> PyResult<PySeries> {
@@ -437,7 +428,7 @@ impl PyExpanding {
     /// Expanding sample covariance against another series.
     #[pyo3(signature = (other, ddof = 1))]
     fn cov(&self, other: &PySeries, ddof: i64) -> PyResult<PySeries> {
-        self.spec.cov(&self.series, other, validate_ddof(ddof)?)
+        self.spec.cov(&self.series, other, non_negative("ddof", ddof)?)
     }
 }
 

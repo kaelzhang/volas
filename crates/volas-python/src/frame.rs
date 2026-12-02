@@ -282,7 +282,7 @@ impl PyDataFrame {
         // Compare the logical M views (zero-cost borrow when unbounded) so the
         // result and the operand both span only the visible window.
         let df = &self.data_view()?;
-        let cols: Vec<Column> = if let Ok(o) = other.extract::<PyRef<PyDataFrame>>() {
+        let cols: Vec<Column> = if let Some(o) = borrowed::<PyDataFrame>(other)? {
             let odf = &o.data_view()?;
             if df.names() != odf.names() {
                 return Err(PyValueError::new_err(
@@ -671,6 +671,12 @@ impl PyDataFrame {
                 })
             }
         };
-        DataFrame::new(names, cols, index).map_err(pyerr)
+        // a bar is one row — also one that names no column (`append({})`: every data
+        // column missing in it), which no column's length can say
+        match index {
+            Some(index) => DataFrame::new(names, cols, Some(index)),
+            None => DataFrame::from_columns(names, cols, 1),
+        }
+        .map_err(pyerr)
     }
 }

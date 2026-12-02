@@ -5,7 +5,7 @@ use volas_core::ColumnView;
 use numpy::IntoPyArray;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyDict, PyList, PyTuple};
+use pyo3::types::{PyCapsule, PyDict, PyList, PyString, PyTuple};
 use pyo3::Borrowed;
 use volas_core::column::F64Export;
 use volas_core::{
@@ -279,7 +279,8 @@ impl PyDataFrame {
         if dtype.is_none() && na_value.is_none() {
             return column_into_numpy(py, col); // the fresh result, moved without a copy
         }
-        column_to_numpy_with(py, &col, dtype, na_value.as_ref())
+        let dtype = dtype.map(|dt| PyString::new(py, dt).into_any());
+        column_to_numpy_with(py, &col, dtype.as_ref(), na_value.as_ref())
     }
 
     /// Gets a column from the frame by name, as a Series. A column read: a stale cached
@@ -464,59 +465,8 @@ impl PyDataFrame {
         dtype: Option<&str>,
         na_value: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        // Windowed: export only the logical M rows (a zero-cost borrow when
-        // unbounded) — the NN feature matrix is exactly the visible window.
-        let view = self.read()?;
-        let df = view.as_ref();
-        let cols = df.columns();
-        if let Some(dt) = dtype {
-            return columns_to_numpy_with(py, cols, df.height(), dt, na_value.as_ref(), true);
-        }
-
-        // `na_value` fill plumbing: with a value AND any missing cell, build the 2-D NA
-        // mask once and substitute `na_value` into the holes of whichever array is built.
-        let nv = na_value.as_ref();
-        let mask = (nv.is_some() && cols.iter().any(Column::has_missing))
-            .then(|| frame_na_mask(py, df))
-            .transpose()?;
-        let mask = mask.as_ref();
-
-        // Default (no dtype) — the honest representation chosen by the dtypes.
-        // Fast path: an entirely numeric/bool frame is exactly the f64 matrix (an
-        // empty frame counts — `all` over no columns is true, checked first).
-        let all_numeric = cols.iter().all(|c| {
-            matches!(c.view(),
-                ColumnView::F64(_)
-                    | ColumnView::F32(_)
-                    | ColumnView::I64(..)
-                    | ColumnView::I32(..)
-                    | ColumnView::Bool(..)
-            )
-        });
-        if all_numeric {
-            crate::numpy_export::admit_shape(&[df.height(), cols.len()], std::mem::size_of::<f64>())?;
-            let (data, h, w) = df.to_row_major_f64();
-            let arr = ndarray::Array2::from_shape_vec((h, w), data)
-                .map_err(|e| PyValueError::new_err(e.to_string()))?
-                .into_pyarray(py)
-                .into_any();
-            return fill_na_2d(arr, mask, nv);
-        }
-        // A datetime-only frame -> a 2-D `datetime64[ns]` built DIRECTLY from the
-        // raw i64 ns buffer (ns-exact, NaT = i64::MIN native). The old path boxed
-        // each cell into a Python `Timestamp` then let NumPy re-coerce it, which
-        // truncated ns and failed outright on a NaT cell.
-        if cols.iter().all(|c| matches!(c.view(), ColumnView::Datetime(_))) {
-            crate::numpy_export::admit_shape(&[df.height(), cols.len()], std::mem::size_of::<i64>())?;
-            let (data, h, w) = df.to_row_major_i64();
-            let arr = ndarray::Array2::from_shape_vec((h, w), data)
-                .map_err(|e| PyValueError::new_err(e.to_string()))?
-                .into_pyarray(py)
-                .call_method1("astype", ("datetime64[ns]",))?;
-            return fill_na_2d(arr, mask, nv);
-        }
-        // Any other mix -> a lossless object array, each cell its own typed value.
-        fill_na_2d(object_array(py, df)?, mask, nv)
+        let dtype = dtype.map(|dt| PyString::new(py, dt).into_any());
+        self.export_numpy(py, dtype.as_ref(), na_value)
     }
 
     /// NumPy array protocol. Exports the same 2-D values as `to_numpy`.
@@ -528,7 +478,7 @@ impl PyDataFrame {
         copy: Option<bool>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let dtype = crate::numpy_export::array_dtype(py, dtype, copy)?;
-        self.to_numpy(py, dtype.as_deref(), None)
+        self.export_numpy(py, dtype.as_ref(), None)
     }
 
     /// Write the visible rows straight into a caller-preallocated 2-D NumPy array.
@@ -588,5 +538,71 @@ impl PyDataFrame {
         let (a, b) = (self.read()?, other.read()?);
         require_comparable_indexes(a.index(), b.index())?;
         Ok(a.equals(&b))
+    }
+}
+
+impl PyDataFrame {
+    /// The NumPy export of the visible rows ([`to_numpy`](Self::to_numpy)) as `dtype`
+    /// asks — any NumPy dtype-like: a `to_numpy` spelling, or the descriptor NumPy's
+    /// array protocol passes (a subarray dtype kept whole).
+    fn export_numpy<'py>(
+        &self,
+        py: Python<'py>,
+        dtype: Option<&Bound<'py, PyAny>>,
+        na_value: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        // Windowed: export only the logical M rows (a zero-cost borrow when
+        // unbounded) — the NN feature matrix is exactly the visible window.
+        let view = self.read()?;
+        let df = view.as_ref();
+        let cols = df.columns();
+        if let Some(dt) = dtype {
+            return columns_to_numpy_with(py, cols, df.height(), dt, na_value.as_ref(), true);
+        }
+
+        // `na_value` fill plumbing: with a value AND any missing cell, build the 2-D NA
+        // mask once and substitute `na_value` into the holes of whichever array is built.
+        let nv = na_value.as_ref();
+        let mask = (nv.is_some() && cols.iter().any(Column::has_missing))
+            .then(|| frame_na_mask(py, df))
+            .transpose()?;
+        let mask = mask.as_ref();
+
+        // Default (no dtype) — the honest representation chosen by the dtypes.
+        // Fast path: an entirely numeric/bool frame is exactly the f64 matrix (an
+        // empty frame counts — `all` over no columns is true, checked first).
+        let all_numeric = cols.iter().all(|c| {
+            matches!(c.view(),
+                ColumnView::F64(_)
+                    | ColumnView::F32(_)
+                    | ColumnView::I64(..)
+                    | ColumnView::I32(..)
+                    | ColumnView::Bool(..)
+            )
+        });
+        if all_numeric {
+            crate::numpy_export::admit_shape(&[df.height(), cols.len()], std::mem::size_of::<f64>())?;
+            let (data, h, w) = df.to_row_major_f64();
+            let arr = ndarray::Array2::from_shape_vec((h, w), data)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?
+                .into_pyarray(py)
+                .into_any();
+            return fill_na_2d(arr, mask, nv);
+        }
+        // A datetime-only frame -> a 2-D `datetime64[ns]` built DIRECTLY from the
+        // raw i64 ns buffer (ns-exact, NaT = i64::MIN native). The old path boxed
+        // each cell into a Python `Timestamp` then let NumPy re-coerce it, which
+        // truncated ns and failed outright on a NaT cell.
+        if cols.iter().all(|c| matches!(c.view(), ColumnView::Datetime(_))) {
+            crate::numpy_export::admit_shape(&[df.height(), cols.len()], std::mem::size_of::<i64>())?;
+            let (data, h, w) = df.to_row_major_i64();
+            let arr = ndarray::Array2::from_shape_vec((h, w), data)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?
+                .into_pyarray(py)
+                .call_method1("astype", ("datetime64[ns]",))?;
+            return fill_na_2d(arr, mask, nv);
+        }
+        // Any other mix -> a lossless object array, each cell its own typed value.
+        fill_na_2d(object_array(py, df)?, mask, nv)
     }
 }

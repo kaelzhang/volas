@@ -78,7 +78,7 @@ fn explicit_export_queries_missing_only_when_needed() {
                             py,
                             std::slice::from_ref(&col),
                             3,
-                            dtype,
+                            pyo3::types::PyString::new(py, dtype).as_any(),
                             filled.then_some(&fill),
                             frame,
                         )
@@ -104,7 +104,7 @@ fn explicit_export_queries_missing_only_when_needed() {
                             py,
                             std::slice::from_ref(&col),
                             3,
-                            dtype,
+                            pyo3::types::PyString::new(py, dtype).as_any(),
                             filled.then_some(&fill),
                             frame,
                         )
@@ -116,7 +116,7 @@ fn explicit_export_queries_missing_only_when_needed() {
             // Positive control: an integer target needs the query even without a fill.
             let col = Column::f64(vec![1., f64::NAN, 3.]);
             let result =
-                columns_to_numpy_with(py, std::slice::from_ref(&col), 3, "int64", None, frame);
+                columns_to_numpy_with(py, std::slice::from_ref(&col), 3, pyo3::types::PyString::new(py, "int64").as_any(), None, frame);
             assert!(result.unwrap_err().to_string().contains("missing"));
             let ColumnView::F64(values) = col.view() else {
                 unreachable!()

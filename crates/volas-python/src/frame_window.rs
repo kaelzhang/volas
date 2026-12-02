@@ -111,19 +111,19 @@ impl PyRollingFrame {
     /// Per-column rolling sample variance.
     #[pyo3(signature = (ddof = 1))]
     fn var(&self, ddof: i64) -> PyResult<PyDataFrame> {
-        let ddof = crate::window::validate_ddof(ddof)?;
+        let ddof = non_negative("ddof", ddof)?;
         self.agg(|w, s| w.var(s, ddof))
     }
     /// Per-column rolling sample standard deviation.
     #[pyo3(signature = (ddof = 1))]
     fn std(&self, ddof: i64) -> PyResult<PyDataFrame> {
-        let ddof = crate::window::validate_ddof(ddof)?;
+        let ddof = non_negative("ddof", ddof)?;
         self.agg(|w, s| w.std(s, ddof))
     }
     /// Per-column standard error of the mean.
     #[pyo3(signature = (ddof = 1))]
     fn sem(&self, ddof: i64) -> PyResult<PyDataFrame> {
-        let ddof = crate::window::validate_ddof(ddof)?;
+        let ddof = non_negative("ddof", ddof)?;
         self.agg(|w, s| w.sem(s, ddof))
     }
     /// Per-column rolling skewness.
@@ -187,19 +187,19 @@ impl PyExpandingFrame {
     /// Per-column expanding sample variance.
     #[pyo3(signature = (ddof = 1))]
     fn var(&self, ddof: i64) -> PyResult<PyDataFrame> {
-        let ddof = crate::window::validate_ddof(ddof)?;
+        let ddof = non_negative("ddof", ddof)?;
         self.agg(|w, s| w.var(s, ddof))
     }
     /// Per-column expanding sample standard deviation.
     #[pyo3(signature = (ddof = 1))]
     fn std(&self, ddof: i64) -> PyResult<PyDataFrame> {
-        let ddof = crate::window::validate_ddof(ddof)?;
+        let ddof = non_negative("ddof", ddof)?;
         self.agg(|w, s| w.std(s, ddof))
     }
     /// Per-column expanding standard error of the mean.
     #[pyo3(signature = (ddof = 1))]
     fn sem(&self, ddof: i64) -> PyResult<PyDataFrame> {
-        let ddof = crate::window::validate_ddof(ddof)?;
+        let ddof = non_negative("ddof", ddof)?;
         self.agg(|w, s| w.sem(s, ddof))
     }
     /// Per-column expanding skewness.

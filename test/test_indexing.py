@@ -9,6 +9,7 @@ lives in ``test_string_index.py``.
 
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 import volas
@@ -147,3 +148,78 @@ def test_range_index_iloc_and_iat():
     assert df.iloc[-1].name == 2
     assert df.iat[2, 0] == 30.0
     assert df.iat[-1, 1] == 3.0
+
+
+# --- positions and steps past isize -----------------------------------------
+
+HUGE = 10**30
+ROWS = [slice(1, None, HUGE), slice(None, None, HUGE), slice(None, None, -HUGE),
+        slice(2, 0, -HUGE), slice(1, 2, HUGE), slice(-HUGE, HUGE, HUGE)]
+
+
+@pytest.mark.parametrize('key', ROWS, ids=[str(k) for k in ROWS])
+def test_a_step_past_isize_selects_like_a_python_list(key):
+    # Python clamps such a step to isize::MAX: the slice reaches its first position only
+    df = DataFrame({'a': [1.0, 2.0, 3.0], 'b': [4.0, 5.0, 6.0], 'c': [7.0, 8.0, 9.0]})
+    values, names = [1.0, 2.0, 3.0], ['a', 'b', 'c']
+    assert df.iloc[key]['a'].to_list() == values[key]
+    assert df[key]['a'].to_list() == values[key]
+    assert df['a'][key].to_list() == values[key]
+    assert df['a'].iloc[key].to_list() == values[key]
+    assert df.iloc[key, 0].to_list() == values[key]
+    assert df.iloc[:, key].columns == names[key]
+    assert df.iloc[0:1, key].columns == names[key]
+    df.iloc[key, 1] = 0.0
+    assert df['b'].to_list() == [0.0 if i in range(3)[key] else v for i, v in enumerate([4.0, 5.0, 6.0])]
+
+
+@pytest.mark.parametrize('select', [
+    lambda df: df.iat[HUGE, 0], lambda df: df.iat[0, -HUGE], lambda df: df.iloc[HUGE],
+    lambda df: df.iloc[-HUGE, 0], lambda df: df.iloc[0, HUGE], lambda df: df.iloc[[HUGE]],
+    lambda df: df['a'][HUGE], lambda df: df['a'].iloc[-HUGE],
+])
+def test_a_position_past_isize_is_out_of_range(select):
+    df = DataFrame({'a': [1.0, 2.0, 3.0]})
+    with pytest.raises(IndexError):
+        select(df)
+    with pytest.raises(IndexError):
+        df.iat[HUGE, 0] = 1.0
+    assert df['a'].to_list() == [1.0, 2.0, 3.0]
+
+
+@pytest.mark.parametrize('key', [slice(True, None), slice(None, np.bool_(True)),
+                                 slice(None, None, np.bool_(True)), slice(None, None, True)])
+def test_a_bool_is_no_positional_slice_bound(key):
+    df = DataFrame({'a': [1.0, 2.0, 3.0]})
+    for select in (lambda: df.iloc[key], lambda: df[key], lambda: df['a'][key],
+                   lambda: df['a'].iloc[key], lambda: df.iloc[:, key]):
+        with pytest.raises(TypeError, match='must be an integer, not a boolean'):
+            select()
+
+
+def test_drop_ignores_labels_no_row_can_carry():
+    df = DataFrame({'a': [1.0, 2.0, 3.0]})
+    assert df.drop([HUGE], errors='ignore')['a'].to_list() == [1.0, 2.0, 3.0]
+    assert df.drop(['missing', 1], errors='ignore')['a'].to_list() == [1.0, 3.0]
+    days = np.array(['2024-01-01', '2024-01-02'], dtype='datetime64[ns]')
+    dated = DataFrame({'a': [1.0, 2.0]}, index=days)
+    assert dated.drop(['no date', days[1]], errors='ignore')['a'].to_list() == [1.0]
+    named = DataFrame({'a': [1.0, 2.0]}, index=['x', 'y'])
+    assert named.drop([5, 'y'], errors='ignore')['a'].to_list() == [1.0]
+    for raising in (lambda: df.drop(['missing']), lambda: df.drop([HUGE]), lambda: dated.drop(['no date'])):
+        with pytest.raises(KeyError):
+            raising()
+
+
+@pytest.mark.parametrize('label', ['1', 'x', 1.0, '1970-01-01 00:00:00.000000001',
+                                   np.datetime64(1, 'ns'), HUGE])
+def test_an_integer_index_holds_integer_labels_only(label):
+    # text, a float or an instant is no label of an integer index (never an epoch count)
+    df = DataFrame({'a': [1.0, 2.0, 3.0]})
+    with pytest.raises(KeyError, match='not found') as raised:
+        df.loc[label]
+    assert 'invalid datetime label' not in str(raised.value)
+    with pytest.raises(KeyError, match='not found'):
+        df.drop([label])
+    assert df.drop([label], errors='ignore')['a'].to_list() == [1.0, 2.0, 3.0]
+    assert df.loc[np.int64(1)]['a'] == 2.0 and df.loc[1]['a'] == 2.0

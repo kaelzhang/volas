@@ -66,3 +66,18 @@ def test_string_selection_still_parses():
     assert df.index[1] == volas.Timestamp('2024-01-02')
     assert volas.Timestamp('2024-01-02') == df.index[1]
     assert volas.Timestamp('2024-01-02') == dt.datetime(2024, 1, 2)
+
+
+@pytest.mark.parametrize('fold', [0, 1])
+def test_a_repeated_wall_clock_hashes_as_its_instant(fold):
+    # 2024-11-03 01:30 happens twice in New York; fold picks the instant, and every
+    # Timestamp of that instant — in any zone — is one dict / set key
+    from zoneinfo import ZoneInfo
+
+    local = volas.Timestamp(dt.datetime(2024, 11, 3, 1, 30, fold=fold, tzinfo=ZoneInfo('America/New_York')))
+    same = [local, local.tz_convert('UTC'), local.tz_convert('Asia/Shanghai'),
+            volas.Timestamp(local.to_pydatetime().astimezone(dt.timezone.utc))]
+    for other in same:
+        assert local == other and hash(local) == hash(other), (local, other)
+    assert len(set(same)) == 1
+    assert hash(local) == hash(local.to_pydatetime().astimezone(dt.timezone.utc))

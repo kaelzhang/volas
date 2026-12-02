@@ -40,18 +40,14 @@ impl PyDataFrame {
     /// The `n` rows with the largest values in `column` (pandas `nlargest`).
     pub(crate) fn nlargest(&self, n: i64, column: &str) -> PyResult<PyDataFrame> {
         let view = self.read()?;
-        if n < 0 {
-            return Err(PyValueError::new_err("n must be >= 0"));
-        }
-        self.extreme_rows(&view, n as usize, column, false)
+        let n = non_negative("n", n)?;
+        self.extreme_rows(&view, n, column, false)
     }
     /// The `n` rows with the smallest values in `column` (pandas `nsmallest`).
     pub(crate) fn nsmallest(&self, n: i64, column: &str) -> PyResult<PyDataFrame> {
         let view = self.read()?;
-        if n < 0 {
-            return Err(PyValueError::new_err("n must be >= 0"));
-        }
-        self.extreme_rows(&view, n as usize, column, true)
+        let n = non_negative("n", n)?;
+        self.extreme_rows(&view, n, column, true)
     }
     /// Drop later duplicate ROWS, keeping the first (pandas
     /// `drop_duplicates(keep='first')`, over all columns).
@@ -177,10 +173,15 @@ impl PyDataFrame {
             return self.derive_projection(view.contiguous(0, view.rows()).drop_columns(&drop_names).map_err(pyerr)?);
         }
         let index = df.index();
-        let targets: Vec<Label> = labels
-            .iter()
-            .map(|l| parse_label(l.bind(py), index))
-            .collect::<PyResult<_>>()?;
+        let mut targets: Vec<Label> = Vec::with_capacity(labels.len());
+        for label in &labels {
+            match parse_label(label.bind(py), index) {
+                Ok(target) => targets.push(target),
+                // a label no row of this index can carry is absent, which 'ignore' skips
+                Err(error) if ignore_missing && error.is_instance_of::<PyKeyError>(py) => {}
+                Err(error) => return Err(error),
+            }
+        }
         // every label must exist in the index, else KeyError —
         // unless errors='ignore'.
         if !ignore_missing {

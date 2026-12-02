@@ -217,3 +217,28 @@ def test_datetime_na_fill_uses_target_units(series):
     source = df['x'] if series else df
     got = source.to_numpy(dtype='datetime64[ns]', na_value=np.datetime64('2026-01-01', 'D'))
     np.testing.assert_array_equal(got.ravel(), np.array([1, np.datetime64('2026-01-01')], dtype='datetime64[ns]'))
+
+
+class Reentrant:
+    """A number whose conversion builds a frame from `source` while volas holds it."""
+
+    def __init__(self, source):
+        self.source, self.built = source, []
+
+    def __float__(self):
+        self.built.append(DataFrame(self.source))
+        return 1.0
+
+
+def test_a_frame_being_read_is_copied_by_the_constructor():
+    df = DataFrame({'a': [1.0, 2.0]})
+    operand = Reentrant(df)
+    assert (df == operand)['a'].to_list() == [True, False]  # read while compared
+    assert operand.built and operand.built[0]['a'].to_list() == [1.0, 2.0]
+
+
+def test_a_frame_being_written_is_that_borrow_error():
+    df = DataFrame({'a': [1.0, 2.0]})
+    with pytest.raises(RuntimeError, match='borrowed'):
+        df.iat[0, 0] = Reentrant(df)  # never "data must be a dict"
+    assert df['a'].to_list() == [1.0, 2.0]

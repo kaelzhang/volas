@@ -495,18 +495,9 @@ impl PyTimestamp {
     /// with this Timestamp's `tzinfo` — the same instant, `fold` set on a
     /// DST-repeated wall clock.
     fn to_pydatetime<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let dt = py.import("datetime")?;
-        let kwargs = PyDict::new(py);
-        kwargs.set_item("microseconds", self.ns.div_euclid(1_000))?;
-        let delta = dt.getattr("timedelta")?.call((), Some(&kwargs))?;
-        let epoch = dt.getattr("datetime")?;
         match self.tzinfo(py)? {
-            None => epoch.call1((1970, 1, 1))?.call_method1("__add__", (delta,)),
-            Some(zone) => {
-                let utc = dt.getattr("timezone")?.getattr("utc")?;
-                let epoch = epoch.call1((1970, 1, 1, 0, 0, 0, 0, utc))?;
-                epoch.call_method1("__add__", (delta,))?.call_method1("astimezone", (zone,))
-            }
+            None => self.epoch_offset(py, None),
+            Some(zone) => self.utc_datetime(py)?.call_method1("astimezone", (zone,)),
         }
     }
 
@@ -616,11 +607,18 @@ impl PyTimestamp {
     /// `datetime` (so `datetime in {Timestamp}` works); a sub-microsecond one by
     /// its nanosecond value — pandas' rule (an equal sub-microsecond
     /// `np.datetime64` hashes by NumPy's own rule, as it does against pandas).
+    ///
+    /// An aware instant hashes as the equal UTC `datetime`: one hash per instant,
+    /// whatever its zone. Its local `datetime` would not do — on a DST-repeated wall
+    /// clock (`fold=1`) Python hashes a `datetime` by its first (`fold=0`) offset.
     fn __hash__(&self, py: Python<'_>) -> PyResult<isize> {
         if self.ns.rem_euclid(1_000) != 0 {
             return self.ns.into_pyobject(py)?.hash();
         }
-        self.to_pydatetime(py)?.hash()
+        match self.tz.is_aware() {
+            true => self.utc_datetime(py)?.hash(),
+            false => self.to_pydatetime(py)?.hash(),
+        }
     }
 }
 
@@ -745,8 +743,10 @@ pub(crate) fn tz_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Tz> {
 }
 
 /// Parse a Python label to the [`Label`] kind expected by `index`: a string for
-/// a string index, a parsed datetime (in the index's tz) / integer for the
-/// numeric kinds.
+/// a string index, a parsed datetime (in the index's tz) for a datetime index, an
+/// integer (a Python or NumPy one, never a bool) for an integer index. A value no
+/// label of the index can be — text, an instant or a float against integers, an
+/// integer past int64 — is absent: a `KeyError` naming it.
 pub(crate) fn parse_label(key: &Bound<'_, PyAny>, index: &Index) -> PyResult<Label> {
     match index.kind() {
         IndexKind::Str(_) => key
@@ -754,12 +754,24 @@ pub(crate) fn parse_label(key: &Bound<'_, PyAny>, index: &Index) -> PyResult<Lab
             .map(Label::Str)
             .map_err(|_| PyKeyError::new_err("label must be a string for a string index")),
         IndexKind::Datetime(_, tz) => crate::convert::parse_label_in_tz(key, tz).map(Label::I64),
-        // an integer past int64 equals no label of an integer index: it is absent
-        _ if key.is_instance_of::<pyo3::types::PyInt>() && key.extract::<i64>().is_err() => {
-            Err(PyKeyError::new_err("label not found"))
+        _ => {
+            if crate::coerce::is_masked_numpy_scalar(key)? {
+                // the one error for a masked label, whatever the index
+                return crate::convert::parse_label_in_tz(key, &Tz::Naive).map(Label::I64);
+            }
+            let integer = !crate::convert::is_bool_scalar(key)
+                && (key.is_instance_of::<pyo3::types::PyInt>() || key.is_instance(&numpy_integer(key.py())?)?);
+            match integer.then(|| key.extract::<i64>().ok()).flatten() {
+                Some(label) => Ok(Label::I64(label)),
+                None => Err(PyKeyError::new_err(format!("label {} not found", key.repr()?))),
+            }
         }
-        _ => crate::convert::parse_label_in_tz(key, &Tz::Naive).map(Label::I64),
     }
+}
+
+/// `numpy.integer`, the type of every NumPy integer scalar.
+fn numpy_integer(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    py.import("numpy")?.getattr("integer")
 }
 
 /// The English day name of a civil day, e.g. `"Monday"` (pandas `day_name()`).
@@ -805,6 +817,23 @@ pub(crate) fn parse_freq_ns(freq: &str) -> PyResult<i64> {
 }
 
 impl PyTimestamp {
+    /// The instant as a `datetime.datetime` at microsecond precision in UTC — aware.
+    fn utc_datetime<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let utc = py.import("datetime")?.getattr("timezone")?.getattr("utc")?;
+        self.epoch_offset(py, Some(utc))
+    }
+
+    /// The Unix epoch in `zone` (naive for `None`) plus this instant's whole
+    /// microseconds: a naive one's wall clock, an aware one's UTC instant.
+    fn epoch_offset<'py>(&self, py: Python<'py>, zone: Option<Bound<'py, PyAny>>) -> PyResult<Bound<'py, PyAny>> {
+        let dt = py.import("datetime")?;
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("microseconds", self.ns.div_euclid(1_000))?;
+        let delta = dt.getattr("timedelta")?.call((), Some(&kwargs))?;
+        let epoch = dt.getattr("datetime")?.call1((1970, 1, 1, 0, 0, 0, 0, zone))?;
+        epoch.call_method1("__add__", (delta,))
+    }
+
     /// `self <op> array`, element-wise — pandas' `Timestamp` rule for an ndarray
     /// operand, never the scalar path: a `datetime64` array compares against this
     /// instant as `datetime64[ns]` (an aware Timestamp against that naive array is

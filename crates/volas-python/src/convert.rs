@@ -6,7 +6,7 @@ use volas_core::ColumnView;
 use std::cell::LazyCell;
 
 use numpy::{IntoPyArray, PyArray1, PyArrayMethods};
-use pyo3::exceptions::{PyIndexError, PyKeyError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyKeyError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList, PySlice, PyTuple};
@@ -113,7 +113,7 @@ fn object_cells<'py>(
 pub(crate) fn column_to_numpy_with<'py>(
     py: Python<'py>,
     col: &Column,
-    dtype: Option<&str>,
+    dtype: Option<&Bound<'py, PyAny>>,
     na_value: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     if let Some(dt) = dtype {
@@ -156,12 +156,12 @@ impl<'py> ExportColumn<'py> {
 }
 
 /// Refuse a missing cell the target cannot represent when no fill replaces it.
-fn admit_missing(col: &Column, target: ExportTarget, frame: bool, filled: bool, dtype: &str, missing: &dyn Fn() -> bool) -> PyResult<()> {
+fn admit_missing(col: &Column, target: ExportTarget, frame: bool, filled: bool, dtype: &Bound<'_, PyAny>, missing: &dyn Fn() -> bool) -> PyResult<()> {
     if filled {
         return Ok(());
     }
     if target.has_no_na() && !(frame && matches!(col.view(), ColumnView::Datetime(_))) && missing() {
-        return Err(no_na_target_err(if frame { "a frame" } else { "a column" }, dtype));
+        return Err(no_na_target_err(if frame { "a frame" } else { "a column" }, &dtype.to_string()));
     }
     if matches!(col.view(), ColumnView::Bool(..)) && !matches!(target, ExportTarget::Float | ExportTarget::Object) && missing() {
         return Err(bool_na_err());
@@ -181,7 +181,7 @@ pub(crate) fn columns_to_numpy_with<'py>(
     py: Python<'py>,
     cols: &[Column],
     height: usize,
-    dtype: &str,
+    dtype: &Bound<'py, PyAny>,
     na_value: Option<&Bound<'py, PyAny>>,
     frame: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
@@ -359,7 +359,7 @@ pub(crate) fn is_bool_scalar(v: &Bound<'_, PyAny>) -> bool {
 pub(crate) fn position_key(key: &Bound<'_, PyAny>) -> PyResult<Option<isize>> {
     // a plain `int` — every position a loop reads — is settled by its exact type
     if key.is_exact_instance_of::<pyo3::types::PyInt>() {
-        return applies(key.extract::<isize>());
+        return saturated_integer(key);
     }
     if is_bool_scalar(key) {
         return Err(PyTypeError::new_err(
@@ -370,7 +370,30 @@ pub(crate) fn position_key(key: &Bound<'_, PyAny>) -> PyResult<Option<isize>> {
     if crate::coerce::is_masked_numpy_scalar(key)? {
         return Err(masked_position());
     }
-    applies(key.extract::<isize>())
+    saturated_integer(key)
+}
+
+/// An integer as an `isize`, saturated past its range — a position (or a slice step)
+/// past `isize` is past every length all the same, as Python's own slice resolution
+/// clamps it; `None` for a value that is not an integer.
+pub(crate) fn saturated_integer(key: &Bound<'_, PyAny>) -> PyResult<Option<isize>> {
+    match key.extract::<isize>() {
+        Err(error) if error.is_instance_of::<PyOverflowError>(key.py()) => {
+            let negative = key.py().import("operator")?.call_method1("index", (key,))?.lt(0)?;
+            Ok(Some(if negative { isize::MIN } else { isize::MAX }))
+        }
+        converted => applies(converted),
+    }
+}
+
+/// `v` read as a `T` when it is one, `None` when it is of another type. A `T` that is
+/// being written (borrowed mutably while Python code runs) is that borrow's error, never
+/// "not a `T`" — the value is still one, and treating it as another kind would misread it.
+pub(crate) fn borrowed<'py, T: pyo3::PyClass>(v: &Bound<'py, PyAny>) -> PyResult<Option<PyRef<'py, T>>> {
+    match v.cast::<T>() {
+        Ok(cell) => Ok(Some(cell.try_borrow()?)),
+        Err(_) => Ok(None),
+    }
 }
 
 /// The error for a masked NumPy scalar used as a position.
@@ -404,12 +427,23 @@ pub(crate) fn position_list(key: &Bound<'_, PyAny>) -> PyResult<Option<Vec<isize
 /// masked NumPy scalar bound raises ([`position_key`]) before Python's own slice
 /// resolution could read its hidden value.
 pub(crate) fn slice_indices(slice: &Bound<'_, PySlice>, len: usize) -> PyResult<pyo3::types::slice::PySliceIndices> {
-    for bound in ["start", "stop", "step"] {
-        if crate::coerce::is_masked_numpy_scalar(&slice.getattr(bound)?)? {
-            return Err(masked_position());
-        }
+    for (part, what) in [("start", "bound"), ("stop", "bound"), ("step", "step")] {
+        slice_part(&slice.getattr(part)?, what)?;
     }
     slice.indices(len as isize)
+}
+
+/// Refuse a slice `what` (its "bound" or "step") that names no position before Python
+/// resolves it: a bool ([`is_bool_scalar`] — `True` is never "1") and a masked NumPy
+/// scalar (Python would read its hidden value).
+pub(crate) fn slice_part(part: &Bound<'_, PyAny>, what: &str) -> PyResult<()> {
+    if is_bool_scalar(part) {
+        return Err(PyTypeError::new_err(format!("slice {what} must be an integer, not a boolean")));
+    }
+    if crate::coerce::is_masked_numpy_scalar(part)? {
+        return Err(masked_position());
+    }
+    Ok(())
 }
 
 /// One position of a scalar accessor (`df.iat[i, j]`): an integer, never a bool.
@@ -665,7 +699,8 @@ pub(crate) fn labels_zone(labels: &Bound<'_, PyAny>) -> PyResult<Option<Tz>> {
     let mut seen: Option<Option<Tz>> = None;
     for item in items {
         let item = item?;
-        let timestamp = item.extract::<PyRef<PyTimestamp>>().is_ok() || item.is_instance_of::<pyo3::types::PyDateTime>();
+        // a plain `date` is a day's wall clock: naive, as a naive `datetime` is
+        let timestamp = item.extract::<PyRef<PyTimestamp>>().is_ok() || item.is_instance_of::<pyo3::types::PyDate>();
         if !timestamp {
             continue;
         }
@@ -752,7 +787,7 @@ pub(crate) fn parse_ts_in_tz(key: &Bound<'_, PyAny>, tz: &Tz) -> PyResult<i64> {
     }
     // an integer epoch past the int64 nanosecond range names no representable instant
     if key.is_instance_of::<pyo3::types::PyInt>() {
-        return Err(pyo3::exceptions::PyOverflowError::new_err(format!(
+        return Err(PyOverflowError::new_err(format!(
             "epoch {key} ns is outside the datetime64[ns] range"
         )));
     }
@@ -847,6 +882,18 @@ pub(crate) fn head_tail_window(n: isize, len: usize, is_head: bool) -> (usize, u
         let start = if n >= 0 { len.saturating_sub(n.unsigned_abs()) } else { n.unsigned_abs().min(len) };
         (start, len)
     }
+}
+
+/// A count argument (`ddof`, `n`, `window`, `max_rows`, …) as a `usize`: a negative one
+/// is a `ValueError` naming the argument — never the `OverflowError` of an unsigned
+/// conversion; one past `usize` is that `OverflowError`. The one check of every
+/// non-negative count a caller passes.
+pub(crate) fn non_negative(name: &str, value: impl Into<i128>) -> PyResult<usize> {
+    let value = value.into();
+    if value < 0 {
+        return Err(PyValueError::new_err(format!("{name} must be >= 0")));
+    }
+    usize::try_from(value).map_err(|_| PyOverflowError::new_err(format!("{name} is too large")))
 }
 
 /// Resolve a possibly-negative index to `[0, len)`.

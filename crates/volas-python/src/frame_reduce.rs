@@ -63,19 +63,25 @@ impl PyDataFrame {
     /// Variance over `n - ddof` (pandas `df.var()`): the sample variance by default
     /// (`ddof=1`), the population one for `ddof=0` (what `np.var(df)` asks for).
     #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, ddof = 1, keepdims = false))]
-    pub(crate) fn var(&self, py: Python<'_>, axis: Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, ddof: usize, keepdims: bool) -> PyResult<Py<PyAny>> {
+    pub(crate) fn var(&self, py: Python<'_>, axis: Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, ddof: i64, keepdims: bool) -> PyResult<Py<PyAny>> {
         match every_cell("var", &axis, NumpyArgs { dtype, out, keepdims })? {
             Over::EveryCell => self.whole()?.var(py, Axis::Cells, None, None, ddof, false),
-            Over::EachColumn => boxed(py, self.try_reduce_with(|s| s.var_ddof_f64(ddof))?),
+            Over::EachColumn => {
+                let ddof = non_negative("ddof", ddof)?;
+                boxed(py, self.try_reduce_with(|s| s.var_ddof_f64(ddof))?)
+            }
         }
     }
     /// Standard deviation, the square root of [`var`](Self::var) with the same `ddof`
     /// (pandas `df.std()`; `np.std(df)` asks for `ddof=0`).
     #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, ddof = 1, keepdims = false))]
-    pub(crate) fn std(&self, py: Python<'_>, axis: Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, ddof: usize, keepdims: bool) -> PyResult<Py<PyAny>> {
+    pub(crate) fn std(&self, py: Python<'_>, axis: Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, ddof: i64, keepdims: bool) -> PyResult<Py<PyAny>> {
         match every_cell("std", &axis, NumpyArgs { dtype, out, keepdims })? {
             Over::EveryCell => self.whole()?.std(py, Axis::Cells, None, None, ddof, false),
-            Over::EachColumn => boxed(py, self.try_reduce_with(|s| s.std_ddof_f64(ddof))?),
+            Over::EachColumn => {
+                let ddof = non_negative("ddof", ddof)?;
+                boxed(py, self.try_reduce_with(|s| s.std_ddof_f64(ddof))?)
+            }
         }
     }
     /// NaN-skipping median (pandas `df.median()`).
