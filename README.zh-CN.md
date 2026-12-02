@@ -837,7 +837,7 @@ df.iloc[10:20, 0] = 0.0                 # 一段列切片
 df.loc[df['close'] > df['open'], 'signal'] = 1.0   # 掩码列赋值
 ```
 
-赋给整列的标量按它自己的类型广播：数字、bool、字符串成为对应 dtype 的列，瞬时（`Timestamp`、`datetime`、`date`、`np.datetime64`）成为 datetime 列，`None` / `volas.NA` 成为全 `NaN` 的 float64 列。位置必须是整数而不是 bool：`s[True]`、`s.iloc[False]`、`df.iat[True, 0]` 抛出 `TypeError`，而不是读取第 1 行或第 0 行。时长（`np.timedelta64`、`datetime.timedelta`）和 `bytes` 对象不是列的取值：volas 没有 timedelta 或二进制 dtype，两者都会抛出 `TypeError`，而不是被当作裸数字读入。
+赋给整列的标量按它自己的类型广播：数字、bool、字符串成为对应 dtype 的列，瞬时（`Timestamp`、`datetime`、`date`、`np.datetime64`）成为 datetime 列，`None` / `volas.NA` 成为全 `NaN` 的 float64 列。位置必须是整数而不是 bool：`s[True]`、`s.iloc[False]`、`df.iat[True, 0]` 以及 bool 的切片边界或步长（`df.iloc[True:]`、`df.loc[::np.bool_(True)]`）抛出 `TypeError`，而不是读取第 1 行或第 0 行；超出机器字长的位置越界（`IndexError`），超出机器字长的步长与 Python list 一样只走到第一个位置。时长（`np.timedelta64`、`datetime.timedelta`）和 `bytes` 对象不是列的取值：volas 没有 timedelta 或二进制 dtype，两者都会抛出 `TypeError`，而不是被当作裸数字读入。
 
 零维 NumPy `MaskedArray` 整列广播时保留 dtype 和掩码。掩蔽标量在单元格写入、替换和填充时按缺失值处理；作为运算操作数、位置或时间戳时也绝不读取其被屏蔽的值。
 

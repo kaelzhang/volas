@@ -250,7 +250,8 @@ On an increasing datetime index a bound written as a **partial date** names a wh
 period, as in pandas: a year (`'2024'`), a month (`'2024-01'`), a day, an hour
 (`'2024-01-02 10'`), a minute or a second; a start bound is the period's first instant
 and a stop bound its last, so `df.loc['2024-01':'2024-02']` holds both whole months. A
-single year or month key (`df.loc['2024-01']`) selects its period's rows the same way.
+single year or month key (`df.loc['2024-01']`, `s.loc['2024-01']`) selects its period's
+rows the same way, for reading and for writing (`df.loc['2024-01', 'x'] = 0`).
 Either is a contiguous selection, so cached directive columns continue on it (see
 [Derived frames](dataframe-api.md#derived-frames)). A **column** selection
 (`df[['close', 'ma:5']]`, `df.loc[:, cols]`) and a value transform (`fillna`, `abs`,
@@ -344,8 +345,11 @@ the target dtype. In a list of cells — or any other sequence of cells, such as
 operand it is `volas.NA`; comparing with it raises `TypeError`, as comparing with
 `None` or `volas.NA` does; it is never a position, a slice bound or a timestamp.
 
-A position is an integer, never a bool — `s[True]`, `s.iloc[False]` and
-`df.iat[True, 0]` raise `TypeError` instead of reading row 1 or 0 — and a duration
+A position is an integer, never a bool — `s[True]`, `s.iloc[False]`,
+`df.iat[True, 0]` and a bool slice bound or step (`df.iloc[True:]`,
+`df.loc[::np.bool_(True)]`) raise `TypeError` instead of reading row 1 or 0; a
+position past the machine word is out of range (`IndexError`), and a step past it
+walks as in a Python list (the first position only) — and a duration
 (`np.timedelta64`, `datetime.timedelta`) or a `bytes` object is not a column value:
 volas has no timedelta or binary dtype, so both raise `TypeError` rather than being
 read as bare numbers.
