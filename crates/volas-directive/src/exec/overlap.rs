@@ -29,7 +29,7 @@ pub(super) fn dispatch(
         ("vwma", _) => {
             let close = close(0)?;
             let volume = ops.f64(1, "volume")?;
-            let within_band = ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand);
+            let within_band = ops.known_input_fact() == Some(volas_core::missing::InputFact::WithinBand);
             f64col(ind::vwma_pass_with(&close, &volume, arg_usize(args, 0), ops.origin(), within_band, &mut ()))
         }
         ("alma", _) => f64col(ind::alma(

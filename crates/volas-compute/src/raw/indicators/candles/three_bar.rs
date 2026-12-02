@@ -260,16 +260,19 @@ pub(super) fn cdl_2crows_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origi
 /// Lookback 12.
 pub(super) fn cdl_upsidegap2crows_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize) -> Vec<f64> {
     let lb = BODY_SHORT.avg_period.max(BODY_LONG.avg_period) + 2;
-    each_bar_avg_n::<2, 3, P>([BODY_LONG, BODY_SHORT], lb, o, h, l, c, origin, |i, hist| {
+    let settings = [BODY_LONG, BODY_SHORT];
+    let averages = super::Averages::new(settings, o, h, l, c, origin);
+    let view = averages.views(settings);
+    each_bar(lb, o, h, l, c, |i| {
         if color(o, c, i - 2) > 0.0
-            && realbody(o, c, i - 2) > hist[2][0] // BODY_LONG at i-2
             && color(o, c, i - 1) < 0.0
-            && realbody(o, c, i - 1) <= hist[1][1] // BODY_SHORT at i-1
             && realbody_gap_up(o, c, i - 1, i - 2)
             && color(o, c, i) < 0.0
             && o[i] > o[i - 1]
             && c[i] < c[i - 1]
             && c[i] > c[i - 2]
+            && realbody(o, c, i - 2) > view.get(0, i - 2)
+            && realbody(o, c, i - 1) <= view.get(1, i - 1)
         {
             -100.0
         } else {
@@ -452,17 +455,19 @@ pub(super) fn cdl_tristar_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], orig
 /// a new low, then a small white opening above the 2nd low — bullish `100`. Lookback 12.
 pub(super) fn cdl_unique3river_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize) -> Vec<f64> {
     let lb = BODY_SHORT.avg_period.max(BODY_LONG.avg_period) + 2;
-    // The pattern reads only BODY_LONG at i-2 and BODY_SHORT at i.
-    each_bar_avg_n::<2, 3, P>([BODY_LONG, BODY_SHORT], lb, o, h, l, c, origin, |i, hist| {
-        if realbody(o, c, i - 2) > hist[2][0] // BODY_LONG at i-2
-            && color(o, c, i - 2) < 0.0
+    let settings = [BODY_LONG, BODY_SHORT];
+    let averages = super::Averages::new(settings, o, h, l, c, origin);
+    let view = averages.views(settings);
+    each_bar(lb, o, h, l, c, |i| {
+        if color(o, c, i - 2) < 0.0
             && color(o, c, i - 1) < 0.0
             && c[i - 1] > c[i - 2]
             && o[i - 1] <= o[i - 2]
             && l[i - 1] < l[i - 2]
-            && realbody(o, c, i) < hist[0][1] // BODY_SHORT at i
             && color(o, c, i) > 0.0
             && o[i] > l[i - 1]
+            && realbody(o, c, i - 2) > view.get(0, i - 2)
+            && realbody(o, c, i) < view.get(1, i)
         {
             100.0
         } else {

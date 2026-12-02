@@ -360,34 +360,64 @@ pub fn vwma_pass_with(close: &[f64], volume: &[f64], period: usize, origin: usiz
 
 fn vwma_rows<const BANDED: bool>(close: &[f64], volume: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
     let n = close.len();
-    let mut out = vec![f64::NAN; n];
     if period == 0 || period > n {
-        return out;
+        return vec![f64::NAN; n];
     }
+    let mut out = crate::buf::OutBuf::warmup(n, period - 1);
     let mut pv = Csum::default(); // Σ close·volume
     let mut vv = Csum::default(); // Σ volume
-    let mut clean = true;
-    let product = |i: usize| if BANDED { close[i] * volume[i] } else { crate::range::checked_product(close[i], volume[i]) };
-    for i in 0..n {
-        pv.add(product(i));
-        vv.add(volume[i]);
-        if i >= period {
-            pv.sub(product(i - period));
-            vv.sub(volume[i - period]);
+    let volume = &volume[..n];
+    let reanchor = |i| {
+        Csum::of_rows((i + 1 - period..=i).map(|j| [close[j] * volume[j], volume[j]]))
+    };
+    for (i, (&c, &v)) in close[..period].iter().zip(&volume[..period]).enumerate() {
+        let entering = c * v;
+        if !BANDED && crate::range::product_needs_recovery(entering, c, v) {
+            return vwma_nonfinite(close, volume, period, origin, out, states);
         }
-        if !(pv.is_exact() && vv.is_exact()) && i + 1 >= period {
-            clean &= pv.value().is_finite() && vv.value().is_finite();
-            if clean {
-                [pv, vv] = Csum::of_rows((i + 1 - period..=i).map(|j| [product(j), volume[j]]));
+        pv.add(entering);
+        vv.add(v);
+        if i + 1 == period {
+            if !(pv.is_exact() && vv.is_exact()) {
+                if !(pv.value().is_finite() && vv.value().is_finite()) {
+                    return vwma_nonfinite(close, volume, period, origin, out, states);
+                }
+                [pv, vv] = reanchor(i);
             }
-        }
-        if i >= period - 1 {
-            out[i] = vwma_value([pv.value(), vv.value()]);
+            out.set(i, vwma_value([pv.value(), vv.value()]));
         }
         states.record(i, n, |out| Slide::append_components(out, [pv, vv], 0, origin + i + 1));
     }
-    if clean && pv.value().is_finite() && vv.value().is_finite() {
-        return out;
+    let mut start = period;
+    while start < n {
+        let end = states.next_end(start + 1, n).clamp(start + 1, n);
+        let entering_rows = close[start..end].iter().zip(&volume[start..end]);
+        let leaving_rows = close[start - period..end - period].iter().zip(&volume[start - period..end - period]);
+        for (offset, ((&c, &v), (&old_close, &old_volume))) in entering_rows.zip(leaving_rows).enumerate() {
+            let i = start + offset;
+            let entering = c * v;
+            // Each term is admitted when it enters. Departures and re-anchoring
+            // can form the same product without checking its lower bound again.
+            if !BANDED && crate::range::product_needs_recovery(entering, c, v) {
+                return vwma_nonfinite(close, volume, period, origin, out, states);
+            }
+            pv.add(entering);
+            vv.add(v);
+            pv.sub(old_close * old_volume);
+            vv.sub(old_volume);
+            if !(pv.is_exact() && vv.is_exact()) {
+                if !(pv.value().is_finite() && vv.value().is_finite()) {
+                    return vwma_nonfinite(close, volume, period, origin, out, states);
+                }
+                [pv, vv] = reanchor(i);
+            }
+            out.set(i, vwma_value([pv.value(), vv.value()]));
+        }
+        states.record(end - 1, n, |out| Slide::append_components(out, [pv, vv], 0, origin + end));
+        start = end;
+    }
+    if pv.value().is_finite() && vv.value().is_finite() {
+        return out.finish();
     }
     vwma_nonfinite(close, volume, period, origin, out, states)
 }
@@ -400,14 +430,14 @@ fn vwma_terms(close: f64, volume: f64) -> [f64; 2] {
 // Keep admission and window-local IEEE recovery out of the numerical loop's body.
 #[cold]
 #[inline(never)]
-fn vwma_nonfinite(close: &[f64], volume: &[f64], period: usize, origin: usize, mut out: Vec<f64>, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+fn vwma_nonfinite(close: &[f64], volume: &[f64], period: usize, origin: usize, mut out: crate::buf::OutBuf, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
     let n = close.len();
     states.restart();
     // A non-finite bar entered: window-local careful path (see `crate::guard`).
     crate::guard::window_sums_pass(n, period, Order::AddDrop, origin, |i| vwma_terms(close[i], volume[i]), |i, s| {
-        out[i] = vwma_settled(close, volume, period, i, s);
+        out.set(i, vwma_settled(close, volume, period, i, s));
     }, states);
-    out
+    out.finish()
 }
 
 /// A window's VWMA from its sums, or from the original rows if a product or

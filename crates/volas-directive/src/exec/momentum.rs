@@ -247,7 +247,7 @@ pub(super) fn dispatch(
                 &volume,
                 arg_usize(args, 0),
                 ops.origin(),
-                ops.input_fact_with_floor(),
+                ops.known_input_fact(),
                 &mut (),
             ))
         }
