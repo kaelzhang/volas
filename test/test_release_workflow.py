@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 
@@ -95,6 +96,65 @@ def test_every_artifact_is_checked_for_build_machine_paths_before_it_ships():
     assert "scripts/release_artifacts.py check" in runs("build-sdist")
     env = [step["run"] for step in steps("build-wheels") if "release_artifacts.py rustflags" in step.get("run", "")]
     assert len(env) == 2 and all('>> "$GITHUB_ENV"' in run for run in env)
+
+
+@pytest.mark.parametrize("failed_step", ["add", "commit", "tag", "push", None],
+                         ids=["add", "commit", "tag", "push", "success"])
+def test_bump_reports_success_only_after_every_git_step_succeeds(tmp_path, failed_step):
+    home = tmp_path / "home"
+    home.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    record = tmp_path / "git.jsonl"
+    git = bin_dir / "git"
+    git.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"with Path({str(record)!r}).open('a') as log:\n"
+        "    print(json.dumps(sys.argv[1:]), file=log)\n"
+        f"sys.exit(23 if sys.argv[1] == {failed_step!r} else (sys.argv[1] == 'rev-parse'))\n"
+    )
+    git.chmod(0o755)
+    (bin_dir / "python3").symlink_to(sys.executable)
+    cargo = bin_dir / "cargo"
+    cargo.write_text('#!/bin/sh\n[ "$*" = "update --workspace --quiet" ]\n')
+    cargo.chmod(0o755)
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    for script in ("bump_version.py", "build_config.py"):
+        shutil.copyfile(ROOT / "scripts" / script, scripts / script)
+    (tmp_path / "Cargo.toml").write_text('[workspace.package]\nversion = "3.0.4"\n')
+
+    # Use the real recipe in an isolated shell without the Make target or a real
+    # Git on PATH. Refuse to execute even the first line if Git resolves elsewhere.
+    recipe = (ROOT / "Makefile").read_text().split("\nbump:\n", 1)[1].split("\n\n", 1)[0]
+    recipe = re.sub(r"^\t@?", "", recipe, flags=re.MULTILINE)
+    recipe = recipe.replace("$(TYPE)", "major").replace("$$", "$")
+    result = subprocess.run(
+        ["/bin/sh", "-c", 'test "$(command -v git)" = "$EXPECTED_GIT" || exit 99\n' + recipe],
+        cwd=tmp_path,
+        env={"HOME": str(home), "PATH": str(bin_dir), "EXPECTED_GIT": str(git)},
+        capture_output=True, text=True,
+    )
+    output = result.stdout + result.stderr
+    assert record.is_file(), output
+    calls = [json.loads(line) for line in record.read_text().splitlines()]
+    expected = [
+        ["status", "--porcelain"],
+        ["rev-parse", "-q", "--verify", "refs/tags/4.0.0"],
+        ["add", "Cargo.toml", "Cargo.lock"],
+        ["commit", "-m", "chore(release): 4.0.0", "--", "Cargo.toml", "Cargo.lock"],
+        ["tag", "4.0.0"],
+        ["push", "origin", "HEAD", "refs/tags/4.0.0"],
+    ]
+    succeeded = failed_step is None
+    if not succeeded:
+        stop = next(i for i, call in enumerate(expected) if call[0] == failed_step)
+        expected = expected[:stop + 1]
+    assert (result.returncode, calls, "Released 4.0.0 -- pushed commit + tag" in output) == (
+        0 if succeeded else 23, expected, succeeded,
+    ), output
 
 
 def make(*args, env=None):
