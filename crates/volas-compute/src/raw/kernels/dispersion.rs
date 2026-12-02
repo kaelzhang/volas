@@ -134,7 +134,7 @@ fn rolling_mean_std_each(data: &[f64], period: usize, ddof: usize, origin: usize
     // sums are rebuilt at every anchor. A non-finite value poisons the sums (and marks
     // them inexact); that is checked at every re-anchoring and at the end, and then the
     // careful path takes over.
-    {
+    'fast: {
         let src = data;
         let mut sums = [Csum::default(); 2];
         let mut anchors = Anchors::from(origin, period);
@@ -166,9 +166,13 @@ fn rolling_mean_std_each(data: &[f64], period: usize, ddof: usize, origin: usize
                 }
                 if i + 1 >= period {
                     let (mean, c) = spread(p, &sums[0], k, &sums[1]);
-                    clean &= c.is_finite();
-                    let (m, d) = mean_std_as_read(&sums[0], mean, c, p, denom);
-                    emit(i, m, d);
+                    // A non-finite sum would also poison the centering
+                    // product. A finite moment proves the fast read, without
+                    // rereading the sum or carrying a per-row flag.
+                    if !c.is_finite() {
+                        break 'fast;
+                    }
+                    emit(i, mean, (c / denom).max(0.0).sqrt());
                 }
                 states.record(i, n, |out| Slide::append_components(out, sums, 0, origin + i + 1));
             }
