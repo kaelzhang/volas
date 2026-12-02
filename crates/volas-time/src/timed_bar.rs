@@ -24,7 +24,12 @@ impl<'b, 'a, 'p, 'z> TimedBar<'b, 'a, 'p, 'z> {
     }
     /// Reduce and append the first bar using its existing schema and time proof.
     pub fn start(&self, target: &mut volas_core::DataFrame) -> Result<volas_core::DataFrame> {
-        let row = self.reduced_named(self.bar.rows().index().name().map(str::to_owned))?;
+        let name = target.index().name().map(str::to_owned);
+        self.start_named(target, name)
+    }
+
+    pub(crate) fn start_named(&self, target: &mut volas_core::DataFrame, name: Option<String>) -> Result<volas_core::DataFrame> {
+        let row = self.reduced_named(name)?;
         row.append_new(target)?;
         Ok(row.into_frame())
     }

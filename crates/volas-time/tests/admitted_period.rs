@@ -136,3 +136,49 @@ fn admitted_cumulator_rejects_late_bars_before_rollover_or_fold() {
         assert!(before.equals(&cumulator.frame().unwrap()));
     }
 }
+
+fn named_bar(t: i64, name: Option<&str>) -> DataFrame {
+    let index = Index::new(name.map(str::to_owned), IndexKind::Datetime(vec![t].into(), Tz::Utc)).unwrap();
+    DataFrame::new(vec!["volume".into()], vec![Column::f64(vec![1.])], Some(index)).unwrap()
+}
+
+#[test]
+fn starting_a_period_uses_the_destination_index_name() {
+    let mut target = named_bar(0, Some("target"));
+    let rows = named_bar(5 * MIN, None);
+    let layout = FoldLayout::new(&target, |_| CombineOp::Sum).unwrap();
+    let admitted = layout.admit(&target, &rows).unwrap();
+    let proof = admitted.bar(0).unwrap();
+    let timed = TimedBar::new(&proof, TimeFrame::Min5, &Tz::Utc).unwrap();
+    let aggregate = PeriodAggregate::start(&mut target, &timed).unwrap();
+    assert_eq!(aggregate.current().index().name(), Some("target"));
+    assert_eq!(target.index().name(), Some("target"));
+}
+
+#[test]
+fn restarting_with_an_admitted_bar_retains_the_aggregates_index_name() {
+    let mut target = named_bar(0, Some("destination"));
+    let spec = AggSpec::ohlcv();
+    let open = OpenPeriod::new(named_bar(0, Some("aggregate"))).unwrap();
+    let mut aggregate = PeriodAggregate::new(&open, &spec, TimeFrame::Min5, &Tz::Utc).unwrap();
+    let rows = named_bar(5 * MIN, None);
+    let layout = FoldLayout::new(&target, |_| CombineOp::Sum).unwrap();
+    let admitted = layout.admit(&target, &rows).unwrap();
+    let proof = admitted.bar(0).unwrap();
+    let timed = TimedBar::new(&proof, TimeFrame::Min5, &Tz::Utc).unwrap();
+    aggregate.restart_bar(&mut target, &timed).unwrap();
+    assert_eq!(aggregate.current().index().name(), Some("aggregate"));
+    assert_eq!(target.index().name(), Some("destination"));
+}
+
+#[test]
+fn checking_a_restart_retains_the_aggregates_index_name() {
+    let spec = AggSpec::ohlcv();
+    let open = OpenPeriod::new(named_bar(0, Some("aggregate"))).unwrap();
+    let mut aggregate = PeriodAggregate::new(&open, &spec, TimeFrame::Min5, &Tz::Utc).unwrap();
+    let rows = named_bar(5 * MIN, Some("fine"));
+    let restart = aggregate.check_restart(&rows, &spec).unwrap();
+    assert_eq!(restart.current().index().name(), Some("aggregate"));
+    restart.land();
+    assert_eq!(aggregate.current().index().name(), Some("aggregate"));
+}
