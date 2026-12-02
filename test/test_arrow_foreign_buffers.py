@@ -192,7 +192,8 @@ class _BufferlessNulls:
 @pytest.mark.parametrize("copy", [False, True])
 @pytest.mark.parametrize("length", [1 << 60, (1 << 63) - 2])
 def test_a_null_array_too_long_to_hold_is_refused(copy, length):
-    with pytest.raises(ValueError, match="cannot hold"):
+    # its floats (8 bytes a cell) are counted against the import's budget first
+    with pytest.raises(ValueError, match=f"would materialize {8 * length} bytes, over the host's physical memory"):
         volas.Series.from_arrow(_BufferlessNulls(length), copy=copy)
 
 
@@ -204,7 +205,7 @@ def test_a_stream_of_null_columns_too_long_to_hold_is_refused(copy):
         child = ctypes.cast(struct.children, ctypes.POINTER(ctypes.POINTER(_CArray)))[0].contents
         child.length = child.null_count = (1 << 60) - 1
     batch = pa.record_batch({"n": pa.array([None], type=pa.null())})
-    with pytest.raises(ValueError, match="cannot hold"):
+    with pytest.raises(ValueError, match=f"would materialize {8 * ((1 << 60) - 1)} bytes"):
         volas.DataFrame.from_arrow(_OneBatchStream(batch, huge), copy=copy)
 
 
@@ -356,3 +357,46 @@ def test_stream_schema_metadata_is_never_parsed(node):
     batch = pa.record_batch({"x": pa.array([1.0, 2.0])})
     source = _MetadataBatch(batch, (-1).to_bytes(4, "little", signed=True), node)
     assert _frame(_OneBatchStream(source, lambda _: None), False) == {"x": [1.0, 2.0]}
+
+
+# --- a `null` array declares no buffer: a counted one is refused before it is read ------
+
+_ONE_STRAY_BUFFER = """
+stray = (ctypes.c_uint8 * 8)(*[0xff] * 8)  # 8 bytes, far short of a 2**30-cell bitmap
+slots = (ctypes.c_void_p * 1)(ctypes.addressof(stray))
+"""
+
+
+@pytest.mark.parametrize("copy", [False, True])
+def test_a_null_array_with_a_buffer_is_refused_before_the_buffer_is_read(copy):
+    # format `n` has no buffers, so its length is backed by none: a declared buffer is
+    # no validity bitmap, and reading it as one for 2**30 cells reads past its 8 bytes
+    done = _isolated(_ISOLATED_PRELUDE + _ONE_STRAY_BUFFER + f"""
+from test.test_arrow_foreign_buffers import _BufferlessNulls
+nulls = _BufferlessNulls(1 << 30)
+nulls._array.null_count, nulls._array.n_buffers, nulls._array.buffers = 0, 1, ctypes.addressof(slots)
+try:
+    volas.Series.from_arrow(nulls, copy={copy})
+except ValueError as e:
+    print("refused:", e)
+""")
+    assert done.returncode == 0, (done.returncode, done.stderr[-2000:])
+    assert "refused:" in done.stdout and "a 'n' array has 0 buffers, got 1" in done.stdout, done.stdout
+
+
+@pytest.mark.parametrize("copy", [False, True])
+def test_a_stream_null_column_with_a_buffer_is_refused_before_the_buffer_is_read(copy):
+    done = _isolated(_ISOLATED_PRELUDE + _ONE_STRAY_BUFFER + f"""
+from test.test_arrow_foreign_buffers import _OneBatchStream
+def stray_buffer(struct):
+    child = ctypes.cast(struct.children, ctypes.POINTER(ctypes.POINTER(_CArray)))[0].contents
+    child.n_buffers, child.buffers, child.null_count = 1, ctypes.addressof(slots), 0
+    struct.length = child.length = 1 << 30
+batch = pa.record_batch({{"n": pa.nulls(2)}})
+try:
+    volas.DataFrame.from_arrow(_OneBatchStream(batch, stray_buffer), copy={copy})
+except ValueError as e:
+    print("refused:", e)
+""")
+    assert done.returncode == 0, (done.returncode, done.stderr[-2000:])
+    assert "refused:" in done.stdout and "a 'n' array has 0 buffers, got 1" in done.stdout, done.stdout

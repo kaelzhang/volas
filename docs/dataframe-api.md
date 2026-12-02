@@ -318,7 +318,7 @@ df = DataFrame.from_pandas(pandas_df)   # pandas.DataFrame -> volas DataFrame
 
 ### DataFrame.from_arrow
 
-`DataFrame.from_arrow(data, *, copy=False) -> DataFrame`
+`DataFrame.from_arrow(data, *, copy=False, max_bytes=None) -> DataFrame`
 
 Builds a `DataFrame` from the Arrow **C-Stream** protocol (`__arrow_c_stream__`):
 `pyarrow.Table` / `RecordBatch` / `RecordBatchReader`, polars `DataFrame`, etc. Imports
@@ -330,6 +330,8 @@ and is the producer's guarantee: see the [Arrow import trust boundary](interop.m
 A null string slot's bytes are unspecified in Arrow and are never read.
 A frame holds at most 2⁶⁰ − 1 rows (every row of an 8-byte cell then fits one allocation): a source
 with no columns names its row count without any buffer, and one past that bound raises `ValueError`.
+An import that would materialize more bytes than its [memory budget](interop.md#arrow-import-trust-boundary)
+raises `ValueError` before anything is allocated.
 
 On a zero-column frame with a range index, slicing with a step and sorting by
 index preserve an implicit range, including descending ranges. Equality compares
@@ -341,6 +343,7 @@ shows five head and five tail labels past 60 rows, with the shape in its footer.
 
 - **data** the Arrow source — any object implementing `__arrow_c_stream__`.
 - **copy** keyword-only `bool = False`. `True` takes an owned snapshot, including multi-chunk sources. `False` borrows matching numeric and dense ns-datetime buffers. Arrow data is immutable. The producer and every alias must never write borrowed memory again while any imported object or view survives. Other layouts, and multi-chunk sources, copy.
+- **max_bytes** keyword-only `int | None = None`. The most bytes the import may materialize, every column of every batch together (a borrowed column counts only its missing-value mask). `None` sets the budget to the host's physical memory; a larger value does not raise it.
 
 <!-- doc-example: illustrative -->
 ```py

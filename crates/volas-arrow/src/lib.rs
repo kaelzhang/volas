@@ -5,10 +5,15 @@
 //!
 //! ## Ownership contract
 //! Arrow data is immutable. Imports borrow matching numeric / dense ns-datetime
-//! data by default; `*_with_copy(..., true)` takes an owned snapshot. The precondition is
-//! that the producer and every alias never write borrowed memory again while any
-//! imported column or view survives. Conversion layouts still copy.
-//! Exports share read-only data buffers; bool and validity are repacked.
+//! data by default; a `*_with` import given [`ImportOptions`] with `copy: true` takes
+//! an owned snapshot. The precondition is that the producer and every alias never
+//! write borrowed memory again while any imported column or view survives.
+//! Conversion layouts still copy. Exports share read-only data buffers; bool and
+//! validity are repacked.
+//!
+//! ## Memory budget
+//! An import counts the bytes it would materialize before it allocates any of them and
+//! refuses past its budget: the host's physical memory, or [`ImportOptions::max_bytes`].
 
 #[cfg(test)]
 use volas_core::ColumnView;
@@ -23,6 +28,7 @@ use volas_core::{Buffer, Validity};
 /// Default ownership policy for all Arrow-family imports, including Python bindings.
 pub const DEFAULT_IMPORT_COPY: bool = false;
 
+mod budget;
 mod chunks;
 mod export;
 mod ffi;
@@ -31,16 +37,17 @@ mod request;
 mod rows;
 mod stream;
 
+pub use budget::ImportOptions;
 pub use export::column_to_arrow;
 pub use ffi::{
-    column_from_c_capsules, column_from_c_capsules_with_copy, column_from_c_data,
-    column_from_c_data_with_copy, column_to_c_data, column_to_c_schema,
+    column_from_c_capsules, column_from_c_capsules_with, column_from_c_data,
+    column_from_c_data_with, column_to_c_data, column_to_c_schema,
 };
-pub use import::{column_from_arrow, column_from_arrow_with_copy};
+pub use import::{column_from_arrow, column_from_arrow_with};
 pub use request::{check_column_request, check_frame_request};
 pub use stream::{
-    columns_from_c_stream, columns_from_c_stream_with_copy, columns_to_c_stream,
-    frame_from_c_stream, frame_from_c_stream_with_copy, frame_to_c_stream,
+    columns_from_c_stream, columns_from_c_stream_with, columns_to_c_stream,
+    frame_from_c_stream, frame_from_c_stream_with, frame_to_c_stream,
 };
 // Re-exported so the Python layer wraps these in PyCapsules without depending on
 // arrow-rs directly — the bridge keeps arrow-rs entirely within this crate.
@@ -115,7 +122,7 @@ mod tests {
         assert_eq!(arr.null_count(), 0);
         assert_eq!(arr.as_primitive::<Float64Type>().values().as_ptr(), src_ptr); // export shares
         let arrow_ptr = arr.as_primitive::<Float64Type>().values().as_ptr();
-        let back = column_from_arrow_with_copy(&arr, false).unwrap();
+        let back = column_from_arrow_with(&arr, ImportOptions { copy: false, max_bytes: None }).unwrap();
         assert_eq!(back.as_f64().unwrap().as_ptr(), arrow_ptr); // import borrows
         assert_eq!(back.as_f64().unwrap(), &[1.0, 2.0, 3.0]);
     }
@@ -160,7 +167,7 @@ mod tests {
         let exported = column_to_arrow(&dense);
         let arrow_ptr = exported.as_primitive::<Int64Type>().values().as_ptr();
         assert_eq!(dense.as_i64().unwrap().as_ptr(), arrow_ptr);
-        assert_eq!(column_from_arrow_with_copy(&exported, false).unwrap().as_i64().unwrap().as_ptr(), arrow_ptr);
+        assert_eq!(column_from_arrow_with(&exported, ImportOptions { copy: false, max_bytes: None }).unwrap().as_i64().unwrap().as_ptr(), arrow_ptr);
     }
 
     #[test]
@@ -455,7 +462,7 @@ mod tests {
         // are still shared end to end (no copy was inserted anywhere).
         let src: ArrayRef = Arc::new(Int64Array::from(vec![11, 22, 33]));
         let src_ptr = src.as_primitive::<Int64Type>().values().as_ptr();
-        let borrowed = column_from_arrow_with_copy(&src, false).unwrap();
+        let borrowed = column_from_arrow_with(&src, ImportOptions { copy: false, max_bytes: None }).unwrap();
         let reexported = column_to_arrow(&borrowed);
         assert_eq!(reexported.as_primitive::<Int64Type>().values().as_ptr(), src_ptr);
     }

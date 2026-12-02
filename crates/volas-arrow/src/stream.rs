@@ -11,8 +11,9 @@ use arrow_array::{new_empty_array, ArrayRef, RecordBatch, RecordBatchIterator, R
 use arrow_schema::{ArrowError, DataType, Field, Schema};
 use volas_core::Column;
 
+use crate::budget::ImportOptions;
+use crate::column_to_arrow;
 use crate::ffi::{aligned_struct, check_array, check_schema, stream_fields, validate_imported, SchemaKind};
-use crate::{column_from_arrow_with_copy, column_to_arrow};
 
 /// Named columns as a one-batch Arrow C-Stream (the DataFrame export). Every column's
 /// data buffer is shared with Arrow (no copy); the stream yields a single `RecordBatch`.
@@ -71,15 +72,15 @@ pub unsafe fn columns_from_c_stream(
     frame_from_c_stream(stream).map(|(names, cols, _)| (names, cols))
 }
 
-/// Consume a columns-only stream with an explicit ownership policy.
+/// Consume a columns-only stream with explicit options (ownership and memory budget).
 ///
 /// # Safety
-/// Same preconditions as `frame_from_c_stream_with_copy`.
-pub unsafe fn columns_from_c_stream_with_copy(
+/// Same preconditions as `frame_from_c_stream_with`.
+pub unsafe fn columns_from_c_stream_with(
     stream: *mut c_void,
-    copy: bool,
+    options: ImportOptions,
 ) -> Result<(Vec<String>, Vec<Column>), ArrowError> {
-    frame_from_c_stream_with_copy(stream, copy).map(|(names, cols, _)| (names, cols))
+    frame_from_c_stream_with(stream, options).map(|(names, cols, _)| (names, cols))
 }
 
 /// Consume a frame stream, preserving its row count independently of its columns.
@@ -90,18 +91,19 @@ pub unsafe fn columns_from_c_stream_with_copy(
 pub unsafe fn frame_from_c_stream(
     stream: *mut c_void,
 ) -> Result<(Vec<String>, Vec<Column>, usize), ArrowError> {
-    frame_from_c_stream_with_copy(stream, crate::DEFAULT_IMPORT_COPY)
+    frame_from_c_stream_with(stream, ImportOptions::default())
 }
 
-/// Consume a stream with an explicit ownership policy. Conversion layouts and
-/// multi-batch imports copy (many batches share no buffer to borrow).
+/// Consume a stream with explicit options. Conversion layouts and multi-batch imports
+/// copy (many batches share no buffer to borrow). What every column of every batch
+/// would materialize is admitted against the budget, together, before any is built.
 ///
 /// # Safety
 /// `stream` must be live and valid. For `copy=false`, the producer and every alias
 /// must never write borrowed memory again while imported columns or views survive.
-pub unsafe fn frame_from_c_stream_with_copy(
+pub unsafe fn frame_from_c_stream_with(
     stream: *mut c_void,
-    copy: bool,
+    options: ImportOptions,
 ) -> Result<(Vec<String>, Vec<Column>, usize), ArrowError> {
     let stream = stream.cast::<FFI_ArrowArrayStream>();
     aligned_struct(stream, "stream")?;
@@ -147,9 +149,10 @@ pub unsafe fn frame_from_c_stream_with_copy(
         }
         let data = validate_imported(data)?;
         // A zero-column batch has no buffers, so nothing backs its length: the rows
-        // are admitted against the frame's capacity as they arrive (a held count is at
-        // most `MAX_ROWS` and a batch's at most `i64::MAX`, so the sum cannot wrap).
-        height += data.len();
+        // are admitted against the frame's capacity as they arrive. The sum saturates
+        // rather than wraps (on a 32-bit target two batch lengths can pass `usize::MAX`),
+        // and a saturated sum is past the capacity.
+        height = height.saturating_add(data.len());
         volas_core::admit_rows(height).map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
         if data.null_count() > 0 {
             // A stream's batch is a struct of its columns: a null row names no value in
@@ -161,21 +164,16 @@ pub unsafe fn frame_from_c_stream_with_copy(
         batches.push(RecordBatch::from(StructArray::from(data)));
     }
     let names: Vec<String> = fields.iter().map(|f| f.name().clone()).collect();
-    let cols = match batches.as_slice() {
-        [] => fields.iter().map(|f| column_from_arrow_with_copy(&new_empty_array(f.data_type()), copy))
-            .collect::<Result<Vec<_>, _>>()?,
-        // One batch is borrowed where layouts match (or copied, on request).
-        [batch] => batch.columns().iter().map(|a| column_from_arrow_with_copy(a, copy))
-            .collect::<Result<Vec<_>, _>>()?,
-        // Many batches share no buffer: each column is written once into its owned
-        // snapshot, every batch read through its own buffers and dictionary — never
-        // concatenated first (which would re-key merged dictionaries and decode their
-        // unchecked string values).
-        _ => (0..names.len()).map(|i| {
-            let chunks = batches.iter().map(|b| b.column(i).clone()).collect::<Vec<_>>();
-            crate::chunks::owned_chunks(&chunks)
-        }).collect::<Result<Vec<_>, _>>()?,
+    // Each column's chunks, one per batch. One batch is borrowed where layouts match (or
+    // copied, on request). Many batches share no buffer: each column is written once
+    // into its owned snapshot, every batch read through its own buffers and dictionary
+    // — never concatenated first (which would re-key merged dictionaries and decode
+    // their unchecked string values).
+    let columns: Vec<Vec<ArrayRef>> = match batches.as_slice() {
+        [] => fields.iter().map(|f| vec![new_empty_array(f.data_type())]).collect(),
+        _ => (0..names.len()).map(|i| batches.iter().map(|b| b.column(i).clone()).collect()).collect(),
     };
+    let cols = crate::import::import_columns(&columns, options)?;
     Ok((names, cols, height))
 }
 
@@ -209,7 +207,8 @@ mod tests {
             let mut stream = FFI_ArrowArrayStream::new(Box::new(reader));
             let stream: *mut FFI_ArrowArrayStream = &mut stream;
             // SAFETY: a fresh stream owned by this test.
-            let imported = std::panic::catch_unwind(|| unsafe { frame_from_c_stream_with_copy(stream.cast(), copy) })
+            let options = ImportOptions { copy, max_bytes: None };
+            let imported = std::panic::catch_unwind(|| unsafe { frame_from_c_stream_with(stream.cast(), options) })
                 .expect("an error, not a panic");
             let (_, cols, height) = imported.unwrap();
             let cells = (0..height).map(|i| cols[0].is_valid(i).then(|| cols[0].str_at(i)).flatten()).collect::<Vec<_>>();

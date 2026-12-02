@@ -282,10 +282,12 @@ class DatetimeAccessor:
 class Series:
     """An indexed column: labels stay unique; datetime labels stay strictly increasing without NaT."""
     @staticmethod
-    def from_arrow(data: Any, name: str | None = ..., *, copy: bool = False) -> Series:
+    def from_arrow(data: Any, name: str | None = ..., *, copy: bool = False, max_bytes: int | None = None) -> Series:
         """Borrow immutable matching Arrow buffers; copy=True takes an owned snapshot.
 
         The producer and every alias must never write borrowed memory while objects or views survive.
+        An import that would materialize more than max_bytes (at most the host's physical memory,
+        the default) raises ValueError before allocating.
         """
         ...
     @property
@@ -542,10 +544,12 @@ class DataFrame:
     @staticmethod
     def from_pandas(pdf: Any) -> DataFrame: ...
     @staticmethod
-    def from_arrow(data: Any, *, copy: bool = False) -> DataFrame:
+    def from_arrow(data: Any, *, copy: bool = False, max_bytes: int | None = None) -> DataFrame:
         """Borrow immutable matching Arrow buffers; copy=True takes an owned snapshot.
 
         The producer and every alias must never write borrowed memory while objects or views survive.
+        An import that would materialize more than max_bytes (at most the host's physical memory,
+        the default) raises ValueError before allocating.
         """
         ...
     @property

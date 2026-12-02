@@ -248,6 +248,8 @@ Arrow imports borrow matching buffers by default (`copy=False`) when they can
 borrow the input as one chunk. Multi-batch tables and layouts that require
 conversion are copied. Keep borrowed Arrow data and all its aliases immutable
 while imported objects or views survive. Use `copy=True` for an owned snapshot.
+An import that would materialize more than `max_bytes` (at most, and by default, the
+host's physical memory) raises `ValueError` before it allocates.
 
 <!-- doc-example: setup
 import pyarrow as pa
@@ -256,6 +258,7 @@ pa_array = pa.array([1.0, 2.0, 3.0])
 ```py
 Series.from_arrow(pa_array, name='close')              # borrows matching buffers
 Series.from_arrow(pa_array, name='close', copy=True)   # owned snapshot
+Series.from_arrow(pa_array, max_bytes=1 << 30)          # materialize at most 1 GiB
 ```
 
 Direct NumPy imports copy. See the

@@ -4,7 +4,7 @@ mod allocation;
 use std::{ffi::c_void, sync::Arc};
 use arrow_array::{Float64Array, RecordBatch, RecordBatchIterator};
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
-use volas_arrow::{column_from_arrow_with_copy, frame_from_c_stream_with_copy};
+use volas_arrow::{column_from_arrow_with, frame_from_c_stream_with, ImportOptions};
 
 #[test]
 fn one_final_allocation_per_dense_or_nullable_float_column() {
@@ -13,7 +13,7 @@ fn one_final_allocation_per_dense_or_nullable_float_column() {
         let a: arrow_array::ArrayRef = if nullable {
             Arc::new(Float64Array::from((0..N).map(|i| (i != 42).then_some(i as f64)).collect::<Vec<_>>()))
         } else { Arc::new(Float64Array::from(vec![1.; N])) };
-        let (c, _, bytes) = allocation::measure(|| column_from_arrow_with_copy(&a, true).unwrap());
+        let (c, _, bytes) = allocation::measure(|| column_from_arrow_with(&a, ImportOptions { copy: true, max_bytes: None }).unwrap());
         assert!((N * 8..N * 8 + 1024).contains(&bytes), "{bytes}");
         assert_eq!(c.len(), N);
     }
@@ -31,7 +31,7 @@ fn stream_copies_each_batch_directly_into_the_final_buffer() {
     )));
     let ((_, cols, height), _, bytes) = allocation::measure(|| {
         // SAFETY: this test owns a fresh, valid stream.
-        unsafe { frame_from_c_stream_with_copy(&mut stream as *mut _ as *mut c_void, true) }.unwrap()
+        unsafe { frame_from_c_stream_with(&mut stream as *mut _ as *mut c_void, ImportOptions { copy: true, max_bytes: None }) }.unwrap()
     });
     assert_eq!(height, N * 5);
     assert_eq!(cols[0].len(), height);

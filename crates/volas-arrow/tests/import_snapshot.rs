@@ -26,7 +26,7 @@ fn all_import_entry_points_default_to_borrowed() {
         Arc::new(TimestampNanosecondArray::from(vec![1, 2])),
     ];
     for a in arrays {
-        let owned = column_from_arrow_with_copy(&a, true).unwrap();
+        let owned = column_from_arrow_with(&a, ImportOptions { copy: true, max_bytes: None }).unwrap();
         assert!(!borrowed(&owned));
         assert!(borrowed(&column_from_arrow(&a).unwrap()));
         let (array, schema) = column_to_c_data(&owned).unwrap();
@@ -34,7 +34,7 @@ fn all_import_entry_points_default_to_borrowed() {
         assert!(borrowed(&unsafe { column_from_c_data(array, &schema) }.unwrap()));
         let (array, schema) = column_to_c_data(&owned).unwrap();
         // SAFETY: fresh exported structs; the owned source is immutable while shared.
-        assert!(borrowed(&unsafe { column_from_c_data_with_copy(array, &schema, false) }.unwrap()));
+        assert!(borrowed(&unsafe { column_from_c_data_with(array, &schema, ImportOptions { copy: false, max_bytes: None }) }.unwrap()));
         let (mut array, schema) = column_to_c_data(&owned).unwrap();
         // SAFETY: these fresh C-Data payloads live through the call; source is immutable.
         let capsule_column = unsafe {
@@ -54,7 +54,7 @@ fn all_import_entry_points_default_to_borrowed() {
             let mut stream = columns_to_c_stream(&names, &cols).unwrap();
             // SAFETY: fresh stream with immutable source columns.
             let (_, got) = unsafe {
-                columns_from_c_stream_with_copy(&mut stream as *mut _ as *mut c_void, copy)
+                columns_from_c_stream_with(&mut stream as *mut _ as *mut c_void, ImportOptions { copy, max_bytes: None })
             }.unwrap();
             assert_eq!(borrowed(&got[0]), !copy);
         }

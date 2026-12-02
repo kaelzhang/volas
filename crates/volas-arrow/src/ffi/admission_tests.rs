@@ -88,7 +88,7 @@ fn import_raw(dtype: &DataType, raw: RawArray) -> Result<Vec<Option<String>>, St
     // field; it and every buffer it points to live until the import returns.
     let array = unsafe { std::mem::transmute::<RawArray, FFI_ArrowArray>(raw) };
     // SAFETY: a live C-Data pair, as a (possibly faulty) producer exports it.
-    let column = catch_unwind(AssertUnwindSafe(|| unsafe { column_from_c_data_with_copy(array, &schema, true) }))
+    let column = catch_unwind(AssertUnwindSafe(|| unsafe { column_from_c_data_with(array, &schema, ImportOptions { copy: true, max_bytes: None }) }))
         .expect("an error, not a panic");
     column.map(|c| (0..c.len()).map(|i| c.str_at(i).map(str::to_owned)).collect()).map_err(|e| e.to_string())
 }
@@ -246,7 +246,7 @@ fn a_column_array_has_its_schemas_children() {
     // to lives until the import returns.
     let array = unsafe { std::mem::transmute::<RawArray, FFI_ArrowArray>(raw) };
     // SAFETY: a live C-Data pair, as a faulty producer exports it.
-    let error = unsafe { column_from_c_data_with_copy(array, &schema, true) }.unwrap_err().to_string();
+    let error = unsafe { column_from_c_data_with(array, &schema, ImportOptions { copy: true, max_bytes: None }) }.unwrap_err().to_string();
     assert!(error.contains("1 child arrays for 0 child fields"), "{error}");
 }
 
@@ -325,17 +325,43 @@ fn a_struct_window_lies_inside_its_children() {
     }
 }
 
-/// A `null` array has no buffers, so any length is representable: one longer than
-/// volas can hold (it imports as floats) is refused, never a capacity-overflow panic.
+/// A `null` array has no buffers, so any length is representable: one whose floats
+/// (8 bytes a cell) exceed the import's budget is refused before anything is allocated,
+/// never a capacity-overflow panic nor an overcommitted reservation.
 #[test]
 fn a_null_array_too_long_to_hold_is_refused() {
     let mut none: [*const c_void; 0] = [];
-    for length in [1i64 << 60, i64::MAX - 1] {
+    for length in [1i64 << 40, 1i64 << 60, i64::MAX - 1] {
         let raw = RawArray { null_count: length, ..raw_array(length, 0, &mut none) };
         let error = import_raw(&DataType::Null, raw).unwrap_err();
-        assert!(error.contains(&format!("cannot hold {length} missing values")), "{error}");
+        let bytes = 8 * u128::from(length.unsigned_abs());
+        assert!(error.contains(&format!("would materialize {bytes} bytes, over the host's physical memory")), "{error}");
     }
     assert_eq!(import_raw(&DataType::Null, RawArray { null_count: 3, ..raw_array(3, 0, &mut none) }), Ok(vec![None; 3]));
+}
+
+/// A `null` array has no buffers: one declaring a buffer is refused by its count
+/// before that buffer is read — not first taken for a validity bitmap of its `length`
+/// cells (2^30 here, 128 MiB of bitmap behind an 8-byte buffer).
+#[test]
+fn a_null_array_declaring_a_buffer_is_refused_before_it_is_read() {
+    let stray = [0xffu8; 8];
+    let mut one = [stray.as_ptr().cast::<c_void>()];
+    for null_count in [0, -1, 1] {
+        let raw = RawArray { null_count, ..raw_array(1 << 30, 0, &mut one) };
+        assert_eq!(import_raw(&DataType::Null, raw), Err("Invalid argument error: malformed Arrow array: a 'n' array has 0 buffers, got 1".into()));
+    }
+}
+
+/// The C ABI's `i64` counts and positions become sizes only through [`count`], which
+/// refuses what this target's `usize` cannot represent rather than wrapping it.
+#[test]
+fn a_count_this_target_cannot_represent_is_refused() {
+    for value in [-1, i64::MIN, 0, 1, i64::MAX] {
+        assert_eq!(count(value), usize::try_from(value).ok(), "{value}");
+    }
+    assert_eq!(count(-1), None);
+    assert_eq!(count(i64::MAX).is_some(), usize::BITS >= 64);
 }
 
 /// A zero-length slice of a string array keeps its parent's first offset over no
@@ -353,7 +379,7 @@ fn a_dictionary_over_a_zero_length_string_slice_imports() {
         for copy in [false, true] {
             let (array, schema) = to_ffi(&dictionary.to_data()).unwrap();
             // SAFETY: a live C-Data pair arrow-rs just exported.
-            let column = unsafe { column_from_c_data_with_copy(array, &schema, copy) }.unwrap();
+            let column = unsafe { column_from_c_data_with(array, &schema, ImportOptions { copy, max_bytes: None }) }.unwrap();
             assert_eq!((column.len(), column.is_valid(0), column.is_valid(1)), (2, false, false));
         }
     }

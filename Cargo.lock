@@ -676,6 +676,7 @@ dependencies = [
  "arrow-buffer",
  "arrow-data",
  "arrow-schema",
+ "libc",
  "volas-core",
 ]
 
