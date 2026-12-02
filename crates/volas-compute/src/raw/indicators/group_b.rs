@@ -25,7 +25,7 @@ fn rolling_mean(x: &[f64], n: usize, origin: usize) -> Vec<f64> {
 }
 
 /// The ratio `Σa / Σb` of two `n`-bar window sums read as their means `a`, `b` times
-/// `n` (a [`rolling_mean`]'s sum, the one owner of that ratio), the sums fitted into
+/// `n` (the SMA's sum), with the sums fitted into
 /// range (the means times `n·`[`crate::range::fit`]`(n)`): no window sum of finite
 /// terms overflows there, and the ratio does not see the exact scaling.
 #[inline(always)]
@@ -34,14 +34,22 @@ fn sum_ratio(a: f64, b: f64, n: usize) -> f64 {
     (a * n) / (b * n)
 }
 
-/// `Σa / Σb` over every row (see [`sum_ratio`]), times `scale`.
-fn sum_ratios(a: &[f64], b: &[f64], n: usize, scale: f64) -> Vec<f64> {
-    (0..a.len()).map(|i| sum_ratio(a[i], b[i], n) * scale).collect()
-}
-
 #[inline(always)]
 fn tiny_ratio(a: f64, b: f64) -> bool {
     a.is_subnormal() || b.is_subnormal() || (a == 0.0 && b == 0.0)
+}
+
+/// A quotient of two normal window means needs neither overflowed terms nor a
+/// rounded-away subnormal window reconstructed. Skip the predictable warm-up.
+fn normal_ratio_operands(values: &[[f64; 2]], first: usize) -> bool {
+    const NORMAL: u64 = f64::MIN_POSITIVE.to_bits();
+    const INFINITE: u64 = f64::INFINITY.to_bits();
+    values[first.min(values.len())..].as_flattened().chunks(16).all(|block| {
+        block.iter().fold(true, |ok, x| {
+            let magnitude = x.to_bits() & (i64::MAX as u64);
+            ok & (magnitude.wrapping_sub(NORMAL) < INFINITE - NORMAL)
+        })
+    })
 }
 
 #[cold]
@@ -58,26 +66,33 @@ pub fn vortex(high: &[f64], low: &[f64], close: &[f64], n: usize, plus: bool, or
     vortex_with([high, low, close], n, plus, origin, false)
 }
 
-/// Vortex from prices with an optional proof that nonzero inputs lie in the magnitude band.
-pub fn vortex_with([high, low, close]: [&[f64]; 3], n: usize, plus: bool, origin: usize, bounded: bool) -> Vec<f64> {
+/// Vortex from prices with an optional proof that inputs are finite.
+pub fn vortex_with([high, low, close]: [&[f64]; 3], n: usize, plus: bool, origin: usize, complete: bool) -> Vec<f64> {
     let len = high.len();
-    let tr = super::tr(high, low, close); // NaN at bar 0
-    let vm: Vec<f64> = (0..len)
-        .map(|i| {
-            if i == 0 {
-                f64::NAN
-            } else {
-                vortex_movement(high, low, i, plus, 1.0)
-            }
-        })
-        .collect();
-    let mean_vm = rolling_mean(&vm, n, origin);
-    let mean_tr = rolling_mean(&tr, n, origin);
-    if bounded {
-        return sum_ratios(&mean_vm, &mean_tr, n, 1.0);
+    let tr = super::tr_with(high, low, close, complete); // NaN at bar 0
+    let (current, prior) = if plus { (high, low) } else { (low, high) };
+    let vm = missing::map_terms(len, 1, complete,
+        |i| [current[i], prior[i - 1]], |_, [a, b]| (a - b).abs());
+    let means = kernels::sma_internal_pair([&vm, &tr], n, origin, 1);
+    if !normal_ratio_operands(&means, n) && !vortex_terms_in_range(&vm, &tr) {
+        return vortex_settle(means, [high, low, close], n, plus);
     }
-    (0..len).map(|i| {
-        let (vm, tr) = (mean_vm[i], mean_tr[i]);
+    means.into_iter().map(|[vm, tr]| sum_ratio(vm, tr, n)).collect()
+}
+
+#[cold]
+#[inline(never)]
+fn vortex_terms_in_range(vm: &[f64], tr: &[f64]) -> bool {
+    // Both terms are nonnegative. If all nonzero terms are in this band, a
+    // usize-sized window cannot overflow its sum or round a positive mean
+    // to a subnormal. Two zero means then describe a genuinely flat window.
+    [vm, tr].into_iter().all(|x| crate::range::within(&x[1..], -900, 900))
+}
+
+#[cold]
+#[inline(never)]
+fn vortex_settle(means: Vec<[f64; 2]>, [high, low, close]: [&[f64]; 3], n: usize, plus: bool) -> Vec<f64> {
+    means.into_iter().enumerate().map(|(i, [vm, tr])| {
         if vm.is_infinite() | tr.is_infinite() {
             vortex_wide([high, low, close], i + 1 - n..=i, n, plus)
         } else if tiny_ratio(vm, tr) {
@@ -163,24 +178,56 @@ pub fn vr(close: &[f64], volume: &[f64], n: usize, origin: usize) -> Vec<f64> {
 
 /// Batch computation with terminal-state publication.
 pub fn vr_pass<S: crate::pass::StateSink>(close: &[f64], volume: &[f64], n: usize, origin: usize, states: &mut S) -> Vec<f64> {
+    vr_pass_with(close, volume, n, origin, false, states)
+}
+
+/// Batch VR with the finiteness guarantee of its original inputs when available.
+pub fn vr_pass_with<S: crate::pass::StateSink>(close: &[f64], volume: &[f64], n: usize, origin: usize, complete: bool, states: &mut S) -> Vec<f64> {
     let len = close.len();
     let (mut uv, mut dv, mut pv) = (vec![f64::NAN; len], vec![f64::NAN; len], vec![f64::NAN; len]);
-    for i in 1..len {
-        [uv[i], dv[i], pv[i]] = vr_volumes(close, volume, i);
+    if complete {
+        for i in 1..len {
+            [uv[i], dv[i], pv[i]] = vr_volumes::<true>(close, volume, i);
+        }
+    } else {
+        for i in 1..len {
+            [uv[i], dv[i], pv[i]] = vr_volumes::<false>(close, volume, i);
+        }
     }
     let (mut a, mut b, mut c) = (states.child(), states.child(), states.child());
-    let (muv, mdv, mpv) = (kernels::sma_internal_pass(&uv, n, origin, &mut a), kernels::sma_internal_pass(&dv, n, origin, &mut b), kernels::sma_internal_pass(&pv, n, origin, &mut c));
-    states.compose(len, &[&a, &b, &c], |_, _| {});
-    (0..len).map(|i| vr_of([muv[i], mdv[i], mpv[i]], n, i, close, volume)).collect()
+    let mut muv = kernels::sma_internal_pass(&uv, n, origin, &mut a);
+    let mdv = kernels::sma_internal_pass(&dv, n, origin, &mut b);
+    let scale = vr_scale(n);
+    if len > n && n > 0 && len >= 3 && pv[1..].chunks(16).all(|block| {
+        block.iter().fold(true, |zero, value| zero & (value.to_bits() == 0))
+    }) {
+        // No flat-close flow: the third sum is exactly zero, including at the
+        // published checkpoints. The other two means supply the warm-up NaNs.
+        states.compose(len, &[&a, &b], |end, out| kernels::sma_append_zero_state(out, n, origin, end, 1));
+        for (i, (u, d)) in muv.iter_mut().zip(mdv).enumerate() {
+            *u = vr_read([*u, d, 0.0], scale, n, i, close, volume);
+        }
+    } else {
+        let mpv = kernels::sma_internal_pass(&pv, n, origin, &mut c);
+        states.compose(len, &[&a, &b, &c], |_, _| {});
+        for (i, ((u, d), p)) in muv.iter_mut().zip(mdv).zip(mpv).enumerate() {
+            *u = vr_read([*u, d, p], scale, n, i, close, volume);
+        }
+    }
+    muv
 }
 
 /// VR's numerator and denominator from the window means, the sums fitted into range
 /// (the means times `n·`[`crate::range::fit`]`(2n)`: a sum and half another): no window
 /// sum of finite volumes overflows there, and the ratio does not see the exact scaling.
 #[inline(always)]
-fn vr_parts([u, d, p]: [f64; 3], n: usize) -> (f64, f64) {
-    let nf = n as f64 * crate::range::fit(n.saturating_mul(2));
-    let (u, d, p) = (u * nf, d * nf, p * nf);
+fn vr_scale(n: usize) -> f64 {
+    n as f64 * crate::range::fit(n.saturating_mul(2))
+}
+
+#[inline(always)]
+fn vr_parts([u, d, p]: [f64; 3], scale: f64) -> (f64, f64) {
+    let (u, d, p) = (u * scale, d * scale, p * scale);
     (u + 0.5 * p, d + 0.5 * p)
 }
 
@@ -189,7 +236,12 @@ fn vr_parts([u, d, p]: [f64; 3], n: usize) -> (f64, f64) {
 /// computation and the step.
 #[inline]
 pub(super) fn vr_of(means: [f64; 3], n: usize, row: usize, close: &[f64], volume: &[f64]) -> f64 {
-    let (num, den) = vr_parts(means, n);
+    vr_read(means, vr_scale(n), n, row, close, volume)
+}
+
+#[inline(always)]
+fn vr_read(means: [f64; 3], scale: f64, n: usize, row: usize, close: &[f64], volume: &[f64]) -> f64 {
+    let (num, den) = vr_parts(means, scale);
     if tiny_ratio(num, den) && n > 0 && row >= n {
         vr_wide(close, volume, n, row)
     } else {
@@ -200,7 +252,7 @@ pub(super) fn vr_of(means: [f64; 3], n: usize, row: usize, close: &[f64], volume
 #[cold]
 fn vr_wide(close: &[f64], volume: &[f64], n: usize, row: usize) -> f64 {
     let total = |side| wide_average((row + 1 - n..=row).map(|i| {
-        let v = vr_volumes(close, volume, i);
+        let v = vr_volumes::<false>(close, volume, i);
         Wide::of(v[side]).add(Wide::new(v[2], -1))
     }), 1);
     total(0).div(total(1)).mul(Wide::of(100.0)).value()

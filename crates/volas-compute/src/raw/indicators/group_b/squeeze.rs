@@ -88,11 +88,31 @@ pub fn ttm_squeeze_on(
     kc_mult: f64,
     origin: usize,
 ) -> Vec<f64> {
+    ttm_squeeze_on_with([high, low, close], n, [bb_mult, kc_mult], origin, false)
+}
+
+/// Channel containment with an optional proof that the finite prices are within the magnitude band.
+pub fn ttm_squeeze_on_with(
+    [high, low, close]: [&[f64]; 3],
+    n: usize,
+    [bb_mult, kc_mult]: [f64; 2],
+    origin: usize,
+    within_band: bool,
+) -> Vec<f64> {
     let len = high.len();
+    let tr = ind::tr_with(high, low, close, within_band);
+    let atr = kernels::sma_internal(&tr, n, origin); // SMA of TR (skips the leading-NaN tr[0])
+    let limit = volas_core::missing::INPUT_MAGNITUDE_LIMIT;
+    if within_band && n > 0 && bb_mult.abs() <= limit && kc_mult.abs() <= limit {
+        let (sma, sd) = kernels::rolling_mean_std(close, n, 0, origin);
+        // The price bound carries through both window statistics. Both
+        // multipliers, both widths and all four rounded edges fit.
+        return range::compose_rows(len, n, |i| {
+            squeeze_inside(squeeze_edges(sma[i], bb_mult * sd[i], kc_mult * atr[i]))
+        });
+    }
     let sma = ind::ma(close, n, origin);
     let sd = ind::stddev(close, n, 1.0, origin);
-    let tr = ind::tr(high, low, close);
-    let atr = kernels::sma_internal(&tr, n, origin); // SMA of TR (skips the leading-NaN tr[0])
     (0..len).map(|i| {
         if atr[i].is_infinite() {
             let (tr, scale) = ind::tr_window_sum([high, low, close], i + 1 - n..=i);
@@ -107,19 +127,24 @@ pub fn ttm_squeeze_on(
 
 #[inline]
 fn squeeze_on_value([basis, sd, mean_tr]: [f64; 3], [bb_mult, kc_mult]: [f64; 2]) -> f64 {
-    let bb_u = basis + bb_mult * sd;
-    let bb_l = basis - bb_mult * sd;
-    let kc_u = basis + kc_mult * mean_tr;
-    let kc_l = basis - kc_mult * mean_tr;
+    let edges @ [_, bb_u, _, kc_u] = squeeze_edges(basis, bb_mult * sd, kc_mult * mean_tr);
     if bb_u.is_nan() || kc_u.is_nan() {
         f64::NAN
-    } else if [bb_l, bb_u, kc_l, kc_u].iter().any(|x| x.is_infinite()) {
+    } else if edges.iter().any(|x| x.is_infinite()) {
         squeeze_on_wide(sd, Wide::of(mean_tr), [bb_mult, kc_mult])
-    } else if bb_l > kc_l && bb_u < kc_u {
-        1.0
     } else {
-        0.0
+        squeeze_inside(edges)
     }
+}
+
+#[inline(always)]
+fn squeeze_edges(basis: f64, bb: f64, kc: f64) -> [f64; 4] {
+    [basis - bb, basis + bb, basis - kc, basis + kc]
+}
+
+#[inline(always)]
+fn squeeze_inside([bb_l, bb_u, kc_l, kc_u]: [f64; 4]) -> f64 {
+    f64::from(u8::from((bb_l > kc_l) & (bb_u < kc_u)))
 }
 
 #[cold]
