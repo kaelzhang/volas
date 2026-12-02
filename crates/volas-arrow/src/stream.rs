@@ -11,7 +11,7 @@ use arrow_array::{new_empty_array, ArrayRef, RecordBatch, RecordBatchIterator, R
 use arrow_schema::{ArrowError, DataType, Field, Schema};
 use volas_core::Column;
 
-use crate::ffi::{check_array, check_schema, validate_imported, SchemaKind};
+use crate::ffi::{aligned_struct, check_array, check_schema, stream_fields, validate_imported, SchemaKind};
 use crate::{column_from_arrow_with_copy, column_to_arrow};
 
 /// Named columns as a one-batch Arrow C-Stream (the DataFrame export). Every column's
@@ -103,8 +103,12 @@ pub unsafe fn frame_from_c_stream_with_copy(
     stream: *mut c_void,
     copy: bool,
 ) -> Result<(Vec<String>, Vec<Column>, usize), ArrowError> {
-    let mut stream =
-        std::ptr::replace(stream as *mut FFI_ArrowArrayStream, FFI_ArrowArrayStream::empty());
+    let stream = stream.cast::<FFI_ArrowArrayStream>();
+    aligned_struct(stream, "stream")?;
+    // A null stream reads as a released one.
+    let mut stream = stream
+        .as_mut()
+        .map_or_else(FFI_ArrowArrayStream::empty, |s| std::mem::replace(s, FFI_ArrowArrayStream::empty()));
     // Drive the stream by hand rather than through arrow-rs's reader, which builds each
     // batch from the producer's buffers unchecked: every batch is admitted against the
     // stream's schema (`check_array`) before arrow-rs reads it, and validated in full
@@ -120,8 +124,8 @@ pub unsafe fn frame_from_c_stream_with_copy(
         return Err(stream_error(&mut stream, rc));
     }
     check_schema(&ffi_schema, SchemaKind::Stream)?;
-    let schema = Arc::new(Schema::try_from(&ffi_schema)?);
-    let row_type = DataType::Struct(schema.fields().clone());
+    let fields = stream_fields(&ffi_schema)?;
+    let row_type = DataType::Struct(fields.clone());
     let mut batches = Vec::new();
     let mut height = 0usize;
     loop {
@@ -156,9 +160,9 @@ pub unsafe fn frame_from_c_stream_with_copy(
         }
         batches.push(RecordBatch::from(StructArray::from(data)));
     }
-    let names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
+    let names: Vec<String> = fields.iter().map(|f| f.name().clone()).collect();
     let cols = match batches.as_slice() {
-        [] => schema.fields().iter().map(|f| column_from_arrow_with_copy(&new_empty_array(f.data_type()), copy))
+        [] => fields.iter().map(|f| column_from_arrow_with_copy(&new_empty_array(f.data_type()), copy))
             .collect::<Result<Vec<_>, _>>()?,
         // One batch is borrowed where layouts match (or copied, on request).
         [batch] => batch.columns().iter().map(|a| column_from_arrow_with_copy(a, copy))

@@ -203,11 +203,15 @@ lengths the producer declares for them. No consumer can find out how much memory
 really stands behind a pointer, so an import checks everything the structs and their
 contents state and relies on the producer for the rest.
 
-**What volas checks.** Before arrow-rs reads anything: the schema's shape — a stream
+**What volas checks.** Before anything dereferences them: every struct pointer — the
+capsule payloads, the stream, and each child and dictionary — is present and aligned
+for its struct, and an array capsule and its schema capsule do not overlap. Before
+arrow-rs reads anything: the schema's shape — a stream
 is a struct of columns, and a column has no children and at most one dictionary, whose
 values are a plain column (so a schema whose pointers loop back is refused) — and the
 C structs: a supported format, a non-negative `length` and `offset` whose buffer extents fit in memory, a null
-count within the length and backed by a validity bitmap, the buffer and child counts of
+count within the length and backed by a validity bitmap (a declared count of 0 with a
+bitmap is checked against the bitmap, which arrow-rs would otherwise drop), the buffer and child counts of
 the format and its schema, a stream batch's row window (`offset + length`) inside each
 of its columns, and the presence of every pointer the layout needs — and the
 values arrow-rs's own import reads, with their alignment: a string array's last offset
@@ -216,7 +220,9 @@ remaining layout and alignment, every string offset (in range and monotonic), ev
 string view (inside the data buffer it names, by its declared size) and the UTF-8 of
 every present string. A malformed field raises `ValueError`. A `null` column has no
 buffers, so its declared length is backed by no memory: one longer than volas can
-allocate also raises `ValueError`.
+allocate also raises `ValueError`, as does a dictionary-encoded string column whose
+cells, each a copy of its value, add up to more than the host can allocate. Schema
+metadata is never read: volas imports names, types and nullability only.
 
 **What the producer guarantees.** Each buffer really holds the bytes that the array's
 `length` and `offset`, its string offsets and its string view sizes declare. An array

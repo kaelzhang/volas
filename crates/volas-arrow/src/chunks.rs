@@ -156,6 +156,13 @@ fn missing_floats(len: usize) -> Result<Vec<f64>, ArrowError> {
     Ok(out)
 }
 
+/// The builder of `len` imported strings of `bytes` in all. Dictionary keys repeat
+/// their values, so the total is bounded by no memory the input holds: a total past
+/// what the host can hold (a saturated sum included) is an error, never an abort.
+fn expanded(len: usize, bytes: usize) -> Result<StrBufferBuilder, ArrowError> {
+    StrBufferBuilder::try_with_capacities(len, bytes).map_err(|e| ArrowError::MemoryError(e.to_string()))
+}
+
 fn strings<O: arrow_array::OffsetSizeTrait>(src: &[ArrayRef], len: usize) -> Result<Column, ArrowError> {
     for s in src {
         let mut leaf = s;
@@ -187,9 +194,9 @@ fn strings<O: arrow_array::OffsetSizeTrait>(src: &[ArrayRef], len: usize) -> Res
             ArrowError::InvalidArgumentError(format!("invalid string buffer: invalid UTF-8: {e}"))
         })
     };
-    let mut bytes = 0;
-    for s in src { for i in 0..s.len() { bytes += value(s, i)?.len(); } }
-    let mut builder = StrBufferBuilder::with_capacities(len, bytes);
+    let mut bytes = 0usize;
+    for s in src { for i in 0..s.len() { bytes = bytes.saturating_add(value(s, i)?.len()); } }
+    let mut builder = expanded(len, bytes)?;
     for s in src { for i in 0..s.len() { builder.push(value(s, i)?); } }
     let validity = Validity::from_valid_iter(len, src.iter().flat_map(|a| {
         (0..a.len()).map(|i| valid(a, i))
@@ -198,15 +205,15 @@ fn strings<O: arrow_array::OffsetSizeTrait>(src: &[ArrayRef], len: usize) -> Res
 }
 
 fn string_views(src: &[ArrayRef], len: usize) -> Result<Column, ArrowError> {
-    let mut bytes = 0;
+    let mut bytes = 0usize;
     for s in src {
         for i in 0..s.len() {
             if let Some((a, i)) = cell(s, i).filter(|(a, i)| a.is_valid(*i)) {
-                bytes += a.as_string_view().value(i).len();
+                bytes = bytes.saturating_add(a.as_string_view().value(i).len());
             }
         }
     }
-    let mut builder = StrBufferBuilder::with_capacities(len, bytes);
+    let mut builder = expanded(len, bytes)?;
     for s in src {
         for i in 0..s.len() {
             builder.push(match cell(s, i).filter(|(a, i)| a.is_valid(*i)) {

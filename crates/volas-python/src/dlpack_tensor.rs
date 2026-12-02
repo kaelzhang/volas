@@ -49,8 +49,8 @@ pub(crate) struct DLManagedTensor {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct DLPackVersion {
-    pub(crate) major: i32,
-    pub(crate) minor: i32,
+    pub(crate) major: u32,
+    pub(crate) minor: u32,
 }
 
 #[repr(C)]
@@ -62,8 +62,9 @@ pub(crate) struct DLManagedTensorVersioned {
     pub(crate) dl_tensor: DLTensor,
 }
 
-/// One allocation owns the ABI tensor, its inline shape and the shared buffer.
-/// `tensor` is first, so the ABI pointer is also the owning allocation's pointer.
+/// One allocation owns the ABI tensor, its inline shape and the shared buffer. The
+/// tensor's `manager_ctx` holds the owning allocation's pointer: the deleter frees
+/// through it, whatever provenance the consumer's tensor pointer carries.
 #[repr(C)]
 pub(crate) struct ExportedTensor<T> {
     pub(crate) tensor: T,
@@ -72,11 +73,11 @@ pub(crate) struct ExportedTensor<T> {
 }
 
 pub(crate) unsafe extern "C" fn deleter(tensor: *mut DLManagedTensor) {
-    if !tensor.is_null() { drop(Box::from_raw(tensor.cast::<ExportedTensor<DLManagedTensor>>())); }
+    if !tensor.is_null() { drop(Box::from_raw((*tensor).manager_ctx.cast::<ExportedTensor<DLManagedTensor>>())); }
 }
 
 pub(crate) unsafe extern "C" fn deleter_versioned(tensor: *mut DLManagedTensorVersioned) {
-    if !tensor.is_null() { drop(Box::from_raw(tensor.cast::<ExportedTensor<DLManagedTensorVersioned>>())); }
+    if !tensor.is_null() { drop(Box::from_raw((*tensor).manager_ctx.cast::<ExportedTensor<DLManagedTensorVersioned>>())); }
 }
 
 /// Allocate the complete managed-tensor metadata block, after preparing its buffer.
@@ -100,9 +101,13 @@ pub(crate) fn managed_tensor(data: *mut c_void, dtype: DLDataType, len: usize,
             dl_tensor,
         }, _keepalive: keepalive, shape: [len as i64] });
         let raw = Box::into_raw(t);
-        // SAFETY: `raw` is the live allocation the `Box` just released; `shape` is
-        // derived from it, so no later move of an owner can invalidate the pointer.
-        unsafe { (*raw).tensor.dl_tensor.shape = (&raw mut (*raw).shape).cast() };
+        // SAFETY: `raw` is the live allocation the `Box` just released; `shape` and
+        // `manager_ctx` are derived from it, so no later move of an owner can
+        // invalidate either pointer.
+        unsafe {
+            (*raw).tensor.dl_tensor.shape = (&raw mut (*raw).shape).cast();
+            (*raw).tensor.manager_ctx = raw.cast();
+        }
         raw as *mut c_void
     } else {
         let t = Box::new(ExportedTensor {
@@ -110,9 +115,11 @@ pub(crate) fn managed_tensor(data: *mut c_void, dtype: DLDataType, len: usize,
             _keepalive: keepalive, shape: [len as i64],
         });
         let raw = Box::into_raw(t);
-        // SAFETY: `raw` is the live allocation the `Box` just released; `shape` is
-        // derived from it, so no later move of an owner can invalidate the pointer.
-        unsafe { (*raw).tensor.dl_tensor.shape = (&raw mut (*raw).shape).cast() };
+        // SAFETY: as above.
+        unsafe {
+            (*raw).tensor.dl_tensor.shape = (&raw mut (*raw).shape).cast();
+            (*raw).tensor.manager_ctx = raw.cast();
+        }
         raw as *mut c_void
     }
 }
