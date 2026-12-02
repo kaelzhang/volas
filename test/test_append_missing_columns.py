@@ -87,3 +87,17 @@ def test_append_same_columns_reordered_still_works():
     df = DataFrame({"a": [1.0], "b": [2.0]})
     out = df.append(DataFrame({"b": [4.0], "a": [3.0]}))
     assert out["a"].to_list() == [1.0, 3.0] and out["b"].to_list() == [2.0, 4.0]
+
+
+@pytest.mark.parametrize("time_frame", [None, "5m"])
+def test_append_of_no_row_missing_nullable_columns_leaves_the_frame_whole(time_frame):
+    # An empty row set naming only some columns pads the others with no cell: the
+    # frame keeps every row, value and dtype (a debug build checked the padded
+    # columns' masks and panicked on a hole-less one).
+    t0 = np.datetime64("2020-01-01T00:00", "ns")
+    df = DataFrame({"close": [10.0], "qty": [1], "ok": [True], "s": ["a"]}, index=[t0], time_frame=time_frame)
+    empty = DataFrame({"close": np.array([], dtype="float64")}, index=np.array([], dtype="datetime64[ns]"))
+    df.append(empty)
+    assert len(df) == 1
+    assert [df[c].to_list() for c in ("close", "qty", "ok", "s")] == [[10.0], [1], [True], ["a"]]
+    assert [df[c].dtype for c in ("qty", "ok", "s")] == ["int64", "bool", "str"]

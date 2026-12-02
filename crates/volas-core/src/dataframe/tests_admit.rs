@@ -513,3 +513,23 @@ fn a_new_row_never_replaces_or_precedes_the_last() {
         .unwrap();
     assert_eq!(empty.height(), 1);
 }
+
+#[test]
+fn zero_rows_pad_the_columns_they_lack_with_canonical_empty_columns() {
+    // An empty row set naming only some columns: every column it lacks is padded
+    // with no cell, so no padded column may claim a missing value.
+    let target = every_dtype(2, 0);
+    let rows = DataFrame::new(
+        vec!["f64".into()],
+        vec![Column::f64(vec![])],
+        Some(Index::new(None, crate::IndexKind::Int64(Vec::new().into())).unwrap()),
+    )
+    .unwrap();
+    let admitted = target.admit_data_rows(&rows).unwrap();
+    assert_eq!(admitted.names(), target.names());
+    for (name, col) in admitted.names().iter().zip(admitted.columns()) {
+        assert_eq!(col.len(), 0, "{name}");
+        assert!(!col.has_missing(), "{name}: an empty column has no missing value");
+        assert_eq!(col, &Column::na_of(col.dtype(), 0), "{name}");
+    }
+}

@@ -118,6 +118,9 @@ impl DataFrame {
                     let mut missing = Column::na_of(col.dtype(), 0);
                     missing.prepare_growth(rows.height, None, None, false)?;
                     missing.append_na(rows.height);
+                    // close the growth it opened: zero rows write no hole, and a
+                    // prepared mask without one is no mask
+                    missing.finish_growth();
                     missing
                 },
             });
