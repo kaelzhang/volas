@@ -101,22 +101,36 @@ def test_readme_grouped_reductions_describe_rowgroups():
         assert "分组迭代器须可重复遍历" not in text
 
 
-def test_range_append_capacity_error_keeps_index_columns_and_cache():
+@pytest.mark.parametrize(
+    "cached, message",
+    [
+        pytest.param(True, r"exceed the float64-exact absolute row limit \(2\^53\)", id="cached"),
+        pytest.param(False, "cannot reserve column growth", id="cache-free"),
+    ],
+)
+def test_range_append_refusal_keeps_index_columns_and_cache(cached, message):
     import pandas as pd
 
-    # with the target's row, as many rows as a frame holds (2**60 - 1): the column
-    # cannot grow to them
+    # With the target's row, this reaches the frame row limit (2**60 - 1).
+    # A cached frame checks the absolute row limit before reserving columns.
     source = volas.DataFrame.from_pandas(pd.DataFrame(index=pd.RangeIndex((1 << 60) - 2)))
     target = volas.DataFrame({"x": [1.0]})
-    target["ma:1@x"]
+    directive = "ma:1@x"
+    if cached:
+        target[directive]
     before = target.copy()
-    with pytest.raises(OverflowError, match="cannot reserve column growth"):
+    with pytest.raises(OverflowError, match=message):
         target.append(source)
-    assert target.shape == before.shape == (1, 2)
+    assert target.shape == before.shape == (1, 2 if cached else 1)
     assert target.equals(before)
-    assert target.index.tolist() == [0]
-    assert target["x"].to_list() == [1.0]
-    assert target["ma:1@x"].to_list() == [1.0]
+    assert target.index.tolist() == before.index.tolist() == [0]
+    assert target.columns == before.columns == (["x", directive] if cached else ["x"])
+    assert [name for name in target.columns if target.is_computed(name)] == [
+        name for name in before.columns if before.is_computed(name)
+    ] == ([directive] if cached else [])
+    assert target["x"].to_list() == before["x"].to_list() == [1.0]
+    if cached:
+        assert target[directive].to_list() == before[directive].to_list() == [1.0]
     with pytest.raises(KeyError):
         target["x"].loc[1]
 

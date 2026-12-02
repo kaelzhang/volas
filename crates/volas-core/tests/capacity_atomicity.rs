@@ -3,7 +3,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ptr;
 use std::sync::Arc;
-use volas_core::{Column, DataFrame, History, Reach, VolasError};
+use volas_core::{Column, DataFrame, History, Index, IndexKind, Reach, VolasError};
 thread_local! {
     static FAIL_LARGE: Cell<usize> = const { Cell::new(0) };
     static TRACK: Cell<bool> = const { Cell::new(false) };
@@ -124,7 +124,6 @@ fn last_string_replacement_reserves_only_its_net_payload_growth() {
 
 #[test]
 fn warm_range_materialization_keeps_the_next_labels_spare() {
-    use volas_core::{Index, IndexKind};
     let mut target = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.; 128])], None).unwrap();
     let snapshot = target.series("x").unwrap();
     let row = |label| DataFrame::new(vec!["x".into()], vec![Column::f64(vec![2.])], Some(Index::new(None, IndexKind::Int64(vec![label].into())).unwrap())).unwrap();
@@ -139,6 +138,30 @@ fn warm_range_materialization_keeps_the_next_labels_spare() {
     assert_eq!(snapshot.index().len(), 128);
     assert_eq!(target.index().len(), 130);
     assert!(matches!(target.index().kind(), IndexKind::Int64(v) if v.last() == Some(&129)));
+}
+
+#[test]
+fn a_failed_range_label_reservation_keeps_the_frame_ready_for_retry() {
+    let index = Index::new(None, IndexKind::Int64(vec![-1].into())).unwrap();
+    let mut target = DataFrame::new(vec![], vec![], Some(index)).unwrap();
+    let before = target.clone();
+    let rows = DataFrame::from_columns(vec![], vec![], 8192).unwrap();
+
+    FAIL_LARGE.with(|n| n.set(1));
+    let result = target.append(&rows);
+    let remaining = FAIL_LARGE.with(|n| n.replace(0));
+    assert_eq!(remaining, 0, "the label reservation must use the allocator");
+    assert!(matches!(result, Err(VolasError::Memory(message)) if message.contains("integer index labels")));
+    assert!(target.equals(&before));
+    assert_eq!(target.index(), before.index());
+    assert_eq!(target.height(), 1);
+
+    target.append(&rows).unwrap();
+    assert_eq!(target.height(), 8193);
+    let IndexKind::Int64(labels) = target.index().kind() else {
+        panic!("expected materialized integer labels");
+    };
+    assert!(labels.iter().copied().eq(-1..8192));
 }
 
 #[test]

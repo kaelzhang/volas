@@ -386,9 +386,7 @@ impl<T: Element> Buffer<T> {
     #[inline]
     pub(crate) fn try_extend_generated(&mut self, count: usize, value: impl Fn(usize) -> T) -> crate::Result<()> {
         if count == 0 { return Ok(()); }
-        if !self.claim(count) {
-            self.try_claim_slow(count)?;
-        }
+        if !self.claim(count) { self.try_claim_slow(count)?; }
         self.set_nan_state(UNKNOWN);
         self.input.set(UNKNOWN);
         // SAFETY: the claim wins exactly these unwritten slots for this view.

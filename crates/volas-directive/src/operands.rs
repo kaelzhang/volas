@@ -357,12 +357,8 @@ impl<'a> Operands<'a> {
         if self.borrowed.is_some() { None } else { self.input.get() }
     }
 
-    /// Whether the numeric band is already decided. A borrowed scalar plan
-    /// uses the general arithmetic. Other reads may prove the band as they go.
+    /// Whether the numeric band of the batch inputs is already decided, without scanning.
     pub(crate) fn input_band_hint(&self) -> Option<bool> {
-        if self.borrowed.is_some() {
-            return Some(false);
-        }
         match self.known_input_fact() {
             Some(InputFact::WithinBand) => Some(true),
             Some(InputFact::Finite | InputFact::NonFinite) => Some(false),
