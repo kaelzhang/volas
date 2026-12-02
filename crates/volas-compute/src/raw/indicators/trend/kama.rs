@@ -121,7 +121,7 @@ fn kama_step<'a, const BOUNDED: bool>(
     // TA-Lib's `((price − prev)·sc) + prev`: the EMA step with the adaptive constant.
     // The volatility sum bounds the endpoint change up to float rounding,
     // so SC stays below 1 and a bounded series keeps the EMA projection finite.
-    if BOUNDED { smoothing::ema_plain(prev, x, sc) } else { smoothing::ema(prev, x, sc) }
+    if BOUNDED { smoothing::ema_blend_plain(prev, x, sc) } else { smoothing::ema_blend(prev, x, sc) }
 }
 
 fn volatility(data: &[f64], row: usize, period: usize) -> Csum {
@@ -141,7 +141,7 @@ fn kama_sc_wide(window: &[f64]) -> f64 {
 
 /// KAMA's adaptive smoothing constant `SC = (ER·(fast−slow) + slow)²` from the period
 /// ROC and the sliding sum of 1-bar changes, with `ER` clamped to 1 where the sum is no
-/// larger than the ROC (TA-Lib's guard; the exact sum is zero only with the ROC, so its
+/// larger than the absolute ROC (TA-Lib's guard; the exact sum is zero only with the ROC, so its
 /// zero needs no test of its own — TA-Lib's `< 1e-14` would clamp every window of prices
 /// below about `1e-14`) (`fast = 2/3`, `slow = 2/31`), in `ta_KAMA.c`'s order
 /// `sc = (er·diff) + max; sc *= sc`, unfused.
@@ -149,11 +149,8 @@ fn kama_sc_wide(window: &[f64]) -> f64 {
 fn kama_sc(period_roc: f64, sum_roc1: f64) -> f64 {
     const CONST_MAX: f64 = 2.0 / (30.0 + 1.0); // slow smoothing constant
     let const_diff = 2.0 / (2.0 + 1.0) - CONST_MAX; // fast − slow
-    let er = if sum_roc1 <= period_roc {
-        1.0
-    } else {
-        (period_roc / sum_roc1).abs()
-    };
+    let change = period_roc.abs();
+    let er = if sum_roc1 <= change { 1.0 } else { change / sum_roc1 };
     let sc = er * const_diff + CONST_MAX;
     sc * sc
 }

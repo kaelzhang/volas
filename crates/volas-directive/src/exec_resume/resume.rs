@@ -227,12 +227,13 @@ fn resume_rows(
             Some(st)
         }
         ("tsi", _) => {
-            let st = ind::tsi_resume(
+            let st = ind::tsi_resume_with(
                 &close().ok()?,
                 arg_usize(args, 0),
                 arg_usize(args, 1),
                 from_row,
                 shape(prev_state)?,
+                ops.all_bounded(),
                 out,
             );
             Some(st)

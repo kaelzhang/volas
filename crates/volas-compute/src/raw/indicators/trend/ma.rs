@@ -85,7 +85,7 @@ fn repair_ema_tail(tail: &[f64], k: f64, mut e: f64, out: &mut [f64]) -> f64 {
 /// Single new-row EMA resume: the value at `row`, with the carried state as of `row`
 /// (`[e]`, the value itself) written into `next` — no allocation (the live single-bar
 /// fast path, bit-identical to [`ema_resume`] from the same state). `None` if the state
-/// is empty, `next` is not the state's length, or `row` is out of range.
+/// or `next` does not have exactly one word, or `row` is out of range.
 pub fn ema_resume_one(
     data: &[f64],
     period: usize,
@@ -93,7 +93,7 @@ pub fn ema_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    let e = *state.first()?;
+    let &[e] = state else { return None };
     let x = *data.get(row)?;
     let [slot] = next else { return None };
     *slot = smoothing::ema(e, x, smoothing::ema_k(period));
@@ -129,8 +129,8 @@ pub fn smma_resume(
 
 /// Single new-row SMMA resume: the value at `row`, with the state as of `row` (`[w]`,
 /// the value itself) written into `next` — no allocation (bit-identical to
-/// [`smma_resume`]). `None` if the state is empty, `next` is not the state's length, or
-/// `row` is out of range.
+/// [`smma_resume`]). `None` if the state or `next` does not have exactly one word,
+/// or `row` is out of range.
 pub fn smma_resume_one(
     data: &[f64],
     period: usize,
@@ -138,7 +138,7 @@ pub fn smma_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    let w = *state.first()?;
+    let &[w] = state else { return None };
     let x = *data.get(row)?;
     let [slot] = next else { return None };
     *slot = smoothing::Wilder::new(period).step(w, x);

@@ -868,6 +868,7 @@ WVAD, the AD close-location indicators, BOP, CHOP, MIKE and BBI retain subnormal
 WVAD, RSV and KDJ, SMI, ROCR100, NATR, BRAR, VR and scaled smoother seeds recover representable results when an intermediate quotient underflows before multiplication.
 VR, Vortex, BRAR and Relative Vigor recover ratios when one side rounds to zero. Bollinger edges, ULTOSC, ALMA and multiplied standard deviation recover representable extreme-scale values.
 Candlestick signals recover after an overflowing body, shadow, range, or threshold.
+Period-one EMA and EFI use the current observation. Connors RSI preserves extreme return ordering, and KST recovers representable weighted sums.
 Cached recursive MAVP uses the same overflow recovery through its
 [history checkpoints](docs/directives.md#refresh-cost).
 See the [indicator input reference](docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way).

@@ -167,17 +167,27 @@ pub fn stochrsi_final_state(close: &[f64], rsi_period: usize, fastk_period: usiz
 #[allow(clippy::too_many_arguments)]
 pub fn stochrsi_resume(close: &[f64], rsi_period: usize, fastk_period: usize, is_d: bool, fastd_period: usize, matype: usize, from: usize, state: &[f64], out: &mut Vec<f64>) -> Option<Vec<f64>> {
     let c = fastk_period.checked_sub(1)?;
-    let ma = super::MaStage::new(fastd_period, matype)?;
-    if state.len() != RSI_STATE + c + if is_d { ma.chained_len() } else { 0 } || from == 0 || from > close.len() { return None; }
-    let mut buf = state[RSI_STATE..RSI_STATE + c].to_vec();
+    let ma = if is_d { Some(super::MaStage::new(fastd_period, matype)?) } else { None };
+    let input_end = RSI_STATE.checked_add(c)?;
+    if state.len().checked_sub(input_end) != Some(ma.as_ref().map_or(0, super::MaStage::chained_len))
+        || from == 0 || from > close.len()
+    {
+        return None;
+    }
+    let mut buf = state[RSI_STATE..input_end].to_vec();
     let mut next = rsi_resume(close, rsi_period, from, &state[..RSI_STATE], &mut buf)?;
     let fk = stoch_fastk(&buf, &buf, &buf, fastk_period);
     next.extend_from_slice(&buf[buf.len() - c..]);
-    if is_d {
-        let mut prev = state[RSI_STATE + c..].to_vec();
+    if let Some(ma) = ma {
+        let mut prev = state[input_end..].to_vec();
         let mut new = prev.clone();
+        let at = out.len();
         for (i, &value) in fk[c..].iter().enumerate() {
-            out.push(ma.step_chained(from + i, value, &prev, &mut new)?);
+            let Some(value) = ma.step_chained(from + i, value, &prev, &mut new) else {
+                out.truncate(at);
+                return None;
+            };
+            out.push(value);
             std::mem::swap(&mut prev, &mut new);
         }
         next.extend(prev);

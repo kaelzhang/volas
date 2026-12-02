@@ -131,22 +131,36 @@ pub fn mass_index_resume(
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     let len = high.len();
-    if n == 0 || from < n || state.len() != MASS_RATIOS + n {
+    if n == 0 || from < n || from > len || state.len().checked_sub(MASS_RATIOS) != Some(n) {
         return None; // not this kernel's state: the caller recomputes in full
     }
-    let mut prev = state.to_vec();
-    let mut next = prev.clone();
+    if from == len {
+        return Some(state.to_vec());
+    }
+    let mut stages = Scaled::<2>::from_state(state);
+    let mut slide = [0.0; kernels::SMA_STATE];
+    slide.copy_from_slice(&state[STAGE_WORDS..MASS_RATIOS]);
+    let mut next = slide;
+    // Batch continuation keeps a contiguous history rather than shifting the
+    // carried n-row window after every value, as the scalar ABI requires.
+    let mut ratios = Vec::with_capacity(n + (len - from));
+    ratios.extend_from_slice(&state[MASS_RATIOS..]);
+    let origin = from - n;
     let at = out.len();
-    out.reserve(len.saturating_sub(from));
+    out.reserve(len - from);
     for i in from..len {
-        let Some(value) = mass_index_step([high[i], low[i]], n, i, &prev, &mut next) else {
+        ratios.push(advance_emas(&mut stages, [high[i], low[i]]));
+        let term = |j| ratios[j - origin];
+        let Some(mean) = kernels::sma_internal_step(n, i, term, &slide, &mut next) else {
             out.truncate(at);
             return None;
         };
-        out.push(value);
-        std::mem::swap(&mut prev, &mut next);
+        out.push(mean * n as f64);
+        std::mem::swap(&mut slide, &mut next);
     }
-    Some(prev)
+    let mut state = stages.state_with(&slide);
+    state.extend_from_slice(&ratios[ratios.len() - n..]);
+    Some(state)
 }
 
 

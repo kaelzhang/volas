@@ -83,6 +83,14 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
             let c = ops.f64(3, "close").ok()?;
             KernelPass::run_marked(marks, |s| ind::asi_pass(&o, &h, &l, &c, arg_f64(cmd.args, 0), s))
         }
+        ("sarext", _) => {
+            let h = ops.f64(0, "high").ok()?;
+            let l = ops.f64(1, "low").ok()?;
+            let arg = |i| arg_f64(cmd.args, i);
+            KernelPass::run_marked(marks, |s| ind::sarext_pass_with(
+                &h, &l, arg(0), arg(1), arg(2), arg(3), arg(4), arg(5), arg(6), arg(7), ops.all_bounded(), s,
+            ))
+        }
         ("stochrsi", _) => stochrsi(ops, cmd, marks),
         ("stoch_momentum", _) => {
             let h = ops.f64(0, "high").ok()?;
@@ -93,6 +101,17 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
         ("ma", _) if ind::generic_ma_type(p(0), p(1)) == 0 => {
             let x = close()?;
             KernelPass::run_marked(marks, |s| kernels::sma_pass(&x, p(0), origin, s))
+        }
+        ("maxindex" | "minindex" | "minmaxindex", _) => {
+            let x = close()?;
+            if !ops.all_finite() { return None; }
+            KernelPass::run_marked(marks, |s| {
+                if cmd.name == "maxindex" || cmd.sub == Some("max") {
+                    ind::index_extrema_pass::<true, _>(&x, p(0), origin, true, s)
+                } else {
+                    ind::index_extrema_pass::<false, _>(&x, p(0), origin, true, s)
+                }
+            })
         }
         ("ma", _) | ("wma" | "trima" | "sum", _) => {
             let x = close()?;

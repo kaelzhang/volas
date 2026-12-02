@@ -267,9 +267,26 @@ pub fn kst_pass_with<S: crate::pass::StateSink>(close: &[f64], origin: usize, co
     };
     let [r1, r2, r3, r4] = KST_LEGS.map(leg);
     states.compose(close.len(), &stages.iter().collect::<Vec<_>>(), |_, _| {});
-    (0..close.len())
-        .map(|i| r1[i] + 2.0 * r2[i] + 3.0 * r3[i] + 4.0 * r4[i])
-        .collect()
+    let first = close.len().min(KST_LEGS[3].0 + KST_LEGS[3].1 - 1);
+    let mut out = Vec::with_capacity(close.len());
+    out.resize(first, f64::NAN);
+    out.extend(r1[first..].iter().zip(&r2[first..]).zip(&r3[first..]).zip(&r4[first..])
+        .map(|(((&a, &b), &c), &d)| kst_weighted_sum([a, b, c, d])));
+    if missing::holds_missing(&out[first..]) {
+        crate::range::settle(&mut out, first, |i| kst_value_wide([r1[i], r2[i], r3[i], r4[i]]));
+    }
+    out
+}
+
+#[inline(always)]
+fn kst_weighted_sum([a, b, c, d]: [f64; 4]) -> f64 {
+    a + 2.0 * b + 3.0 * c + 4.0 * d
+}
+
+#[cold]
+#[inline(never)]
+fn kst_value_wide(legs: [f64; 4]) -> f64 {
+    crate::range::widened(legs, 1, kst_weighted_sum)
 }
 
 mod emv;
@@ -444,7 +461,7 @@ fn volume_index_resume_one(
     next: &mut [f64],
     on_down: bool,
 ) -> Option<f64> {
-    if row == 0 || state.len() < 3 || next.len() != state.len() || row >= close.len() {
+    if row == 0 || state.len() != 3 || next.len() != 3 || row >= close.len() {
         return None;
     }
     let val = state[0];
@@ -452,8 +469,7 @@ fn volume_index_resume_one(
     let prev_v = state[2];
     let triggered = if on_down { volume[row] < prev_v } else { volume[row] > prev_v };
     let val = if triggered { index_advance(val, close[row], prev_c) } else { val };
-    next.copy_from_slice(state);
-    next[..3].copy_from_slice(&[val, close[row], volume[row]]);
+    next.copy_from_slice(&[val, close[row], volume[row]]);
     Some(val)
 }
 
@@ -568,7 +584,8 @@ pub fn kst_step(close: &[f64], row: usize, state: &[f64], next: &mut [f64]) -> O
         let (s, n) = (&state[k * S..(k + 1) * S], &mut next[k * S..(k + 1) * S]);
         r[k] = kernels::sma_internal_step(sma, row, |j| kst_roc(close, roc, j), s, n)?;
     }
-    Some(r[0] + 2.0 * r[1] + 3.0 * r[2] + 4.0 * r[3])
+    let value = kst_weighted_sum(r);
+    Some(if value.is_finite() { value } else { kst_value_wide(r) })
 }
 }
 

@@ -6,7 +6,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
 use crate::range::Wide;
-use crate::raw::smoothing::{ema, ema_plain};
+use crate::raw::smoothing::{ema, ema_blend_plain};
 use volas_core::missing::INPUT_MAGNITUDE_LIMIT;
 
 // An input proof bounds previous/current prices and EP by INPUT_MAGNITUDE_LIMIT.
@@ -16,8 +16,8 @@ use volas_core::missing::INPUT_MAGNITUDE_LIMIT;
 // stop and has magnitude <= 2*|stop|, so the step cannot increase its magnitude.
 const STOP_LIMIT: f64 = 4.0 * INPUT_MAGNITUDE_LIMIT * INPUT_MAGNITUDE_LIMIT;
 
-fn bounded_acceleration(af: f64) -> bool {
-    (0.0..=1.0).contains(&af)
+fn bounded_nonunit_acceleration(af: f64) -> bool {
+    (0.0..1.0).contains(&af)
 }
 
 fn bounded_prices_in_state(ep: f64, stop: f64, high: f64, low: f64) -> bool {
@@ -27,7 +27,7 @@ fn bounded_prices_in_state(ep: f64, stop: f64, high: f64, low: f64) -> bool {
 
 #[inline(always)]
 fn project_stop<const PROVEN: bool>(stop: f64, ep: f64, af: f64) -> f64 {
-    if PROVEN { ema_plain(stop, ep, af) } else { ema(stop, ep, af) }
+    if PROVEN { ema_blend_plain(stop, ep, af) } else { ema(stop, ep, af) }
 }
 
 /// Parabolic SAR (TA-Lib SAR). Faithful port of TA-Lib's recurrence: initial trend is
@@ -140,8 +140,8 @@ fn sar_rows(
     mut emit: impl FnMut(usize, f64),
 ) {
     let [_, af, ep, stop, previous_high, previous_low] = *state;
-    if bounded && bounded_acceleration(maximum) && af_init >= 0.0
-        && bounded_acceleration(af) && bounded_prices_in_state(ep, stop, previous_high, previous_low)
+    if bounded && bounded_nonunit_acceleration(maximum) && af_init >= 0.0
+        && bounded_nonunit_acceleration(af) && bounded_prices_in_state(ep, stop, previous_high, previous_low)
     {
         proven_rows([high, low], from, state, |state, prices, bar| {
             sar_advance::<true>(state, prices, bar, af_init, maximum)
@@ -359,6 +359,29 @@ pub fn sarext_with(
     accel_max_short: f64,
     bounded: bool,
 ) -> Vec<f64> {
+    sarext_pass_with(
+        high, low, start_value, offset_on_reverse, accel_init_long, accel_long,
+        accel_max_long, accel_init_short, accel_short, accel_max_short, bounded, &mut (),
+    )
+}
+
+/// Produce SAREXT values and the continuation states of that same pass.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn sarext_pass_with<S: crate::pass::StateSink>(
+    high: &[f64],
+    low: &[f64],
+    start_value: f64,
+    offset_on_reverse: f64,
+    accel_init_long: f64,
+    accel_long: f64,
+    accel_max_long: f64,
+    accel_init_short: f64,
+    accel_short: f64,
+    accel_max_short: f64,
+    bounded: bool,
+    states: &mut S,
+) -> Vec<f64> {
     let n = high.len();
     let mut out = crate::buf::OutBuf::warmup(n, 1);
     if n >= 2 {
@@ -367,7 +390,13 @@ pub fn sarext_with(
             accel_short, accel_max_short,
         );
         let mut st = sarext_seed(high, low, start_value, &p);
-        sarext_rows([high, low], 1, &mut st, &p, bounded, |i, value| out.set(i, value));
+        let mut from = 1;
+        while from < n {
+            let end = states.next_end(from + 1, n);
+            sarext_rows([&high[..end], &low[..end]], from, &mut st, &p, bounded, |i, value| out.set(i, value));
+            states.record(end - 1, n, |words| words.extend_from_slice(&st));
+            from = end;
+        }
     }
     out.finish()
 }
@@ -498,7 +527,7 @@ fn sarext_rows(
 ) {
     let [direction, af_long, af_short, ep, stop, previous_high, previous_low] = *state;
     if bounded && params.proves_projection() && (0.0..=1.0).contains(&direction)
-        && bounded_acceleration(af_long) && bounded_acceleration(af_short)
+        && bounded_nonunit_acceleration(af_long) && bounded_nonunit_acceleration(af_short)
         && bounded_prices_in_state(ep, stop, previous_high, previous_low)
     {
         proven_rows([high, low], from, state, |state, prices, bar| {
@@ -546,7 +575,7 @@ impl SarextParams {
 
     fn proves_projection(&self) -> bool {
         self.offset_on_reverse.abs() <= INPUT_MAGNITUDE_LIMIT
-            && bounded_acceleration(self.accel_max_long) && bounded_acceleration(self.accel_max_short)
+            && bounded_nonunit_acceleration(self.accel_max_long) && bounded_nonunit_acceleration(self.accel_max_short)
             && [self.af_long_init, self.accel_long, self.af_short_init, self.accel_short]
                 .into_iter().all(|af| af >= 0.0)
     }
@@ -652,9 +681,12 @@ fn sarext_offset_wide(stop: f64, offset: f64, long: bool) -> [f64; 2] {
 #[cold]
 #[inline(never)]
 fn sarext_project_wide(words: [f64; 2], ep: f64, af: f64, previous: f64, current: f64, long: bool) -> (f64, f64) {
-    let stop = Wide::from_words(words);
-    let distance = Wide::of(ep).combine(stop, |a, b| a - b);
-    let projected = stop.add(distance.mul(Wide::of(af)));
+    let extreme = Wide::of(ep);
+    let projected = if af == 1.0 { extreme } else {
+        let stop = Wide::from_words(words);
+        let distance = extreme.combine(stop, |a, b| a - b);
+        stop.add(distance.mul(Wide::of(af)))
+    };
     let value = projected.value();
     let limited = sar_limit(value, previous, current, long);
     if limited.is_finite() {

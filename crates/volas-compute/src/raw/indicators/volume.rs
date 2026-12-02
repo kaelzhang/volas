@@ -314,9 +314,9 @@ pub fn adosc(
     slow: usize,
 ) -> Vec<f64> {
     let n = close.len();
-    let mut out = vec![f64::NAN; n];
-    if n == 0 || fast == 0 || slow == 0 {
-        return out; // an EMA over no bar is no average
+    let lookback = fast.max(slow).saturating_sub(1);
+    if fast == 0 || slow == 0 || lookback >= n {
+        return vec![f64::NAN; n];
     }
     let (high, low, volume) = (&high[..n], &low[..n], &volume[..n]);
     // Fuse the Chaikin A/D line into the oscillator's single pass: accumulate the A/D
@@ -328,15 +328,23 @@ pub fn adosc(
     let [fastk, slowk] = weights;
     let mut line = money_flow_volume(high[0], low[0], close[0], volume[0]);
     let (mut f, mut s) = (line, line);
-    let lookback = fast.max(slow).saturating_sub(1);
-    let masked = |i: usize, v: f64| if i >= lookback { v } else { f64::NAN };
-    out[0] = masked(0, f - s);
-    for (i, o) in out.iter_mut().enumerate().skip(1) {
-        line += money_flow_plain(high[i], low[i], close[i], volume[i]);
+    let mut out = Vec::with_capacity(n);
+    out.resize(lookback, f64::NAN);
+    if lookback == 0 {
+        out.push(f - s);
+    }
+    let mut step = |[h, l, c, v]: [f64; 4]| {
+        line += money_flow_plain(h, l, c, v);
         f = fastk.plain(f, line);
         s = slowk.plain(s, line);
-        *o = masked(i, f - s);
+        f - s
+    };
+    for i in 1..lookback {
+        step([high[i], low[i], close[i], volume[i]]);
     }
+    let start = lookback.max(1);
+    let bars = high[start..].iter().zip(&low[start..]).zip(&close[start..]).zip(&volume[start..]);
+    out.extend(bars.map(|(((&h, &l), &c), &v)| step([h, l, c, v])));
     if line.is_finite() && f.is_finite() && s.is_finite() {
         return out;
     }

@@ -50,16 +50,23 @@ fn midpoint_deltas<const BOUNDED: bool>(close: &[f64], high: &[f64], low: &[f64]
         .collect()
 }
 
+fn price_and_signal_words(price_stage: usize, signal: Option<usize>) -> usize {
+    price_stage.saturating_mul(4).saturating_add(signal.map_or(0, |p| MaStage::ema(p).state_len()))
+}
+
 fn step_prices(prices: [f64; 3], d: usize, signal: Option<usize>, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
     let ema = MaStage::ema(d);
     let len = ema.state_len();
-    let end = 4 * len + signal.map_or(0, |p| MaStage::ema(p).state_len());
-    if state.len() != end + 1 || next.len() != end + 1 { return None; }
+    let end = price_and_signal_words(len, signal);
+    if state.len().checked_sub(1) != Some(end) || next.len() != state.len() { return None; }
     let values = differences(prices);
     if state[end] < 0.0 {
         return continue_raised(prices, ema, d, signal, row, state, next);
     }
     if state[end] > 0.0 || values.iter().any(|x| x.is_infinite()) && prices.iter().all(|x| x.is_finite()) {
+        if d == 1 && values.iter().all(|x| x.is_finite()) {
+            return step_unscaled_identity(prices, signal, row, state, next, len);
+        }
         return step_lowered(prices, ema, signal, row, state, next);
     }
     if small_difference(values[1]) && can_raise(prices) {
@@ -69,6 +76,16 @@ fn step_prices(prices: [f64; 3], d: usize, signal: Option<usize>, row: usize, st
     }
     next[end] = 0.0;
     step_cascades(values, ema, signal, row, &state[..end], &mut next[..end])
+}
+
+#[cold]
+#[inline(never)]
+fn step_unscaled_identity(prices: [f64; 3], signal: Option<usize>, row: usize, state: &[f64], next: &mut [f64], len: usize) -> Option<f64> {
+    let mut original = state.to_vec();
+    original[..4 * len].fill(0.0);
+    let end = original.len() - 1;
+    original[end] = 0.0;
+    step_prices(prices, 1, signal, row, &original, next)
 }
 
 #[inline(always)]
@@ -171,6 +188,11 @@ fn ratio(numerator: f64, width: f64) -> f64 {
 /// Append only the new rows, carrying all EMA stages (including partially seeded ones).
 #[allow(clippy::too_many_arguments)]
 pub fn stoch_momentum_resume(high: &[f64], low: &[f64], close: &[f64], k: usize, d: usize, signal: Option<usize>, from: usize, state: &[f64], out: &mut Vec<f64>) -> Option<Vec<f64>> {
+    if k == 0 || d == 0 || signal == Some(0) || from > close.len()
+        || state.len().checked_sub(1) != Some(price_and_signal_words(MaStage::ema(d).state_len(), signal))
+    {
+        return None;
+    }
     let mut prev = state.to_vec();
     let mut next = prev.clone();
     for row in from..close.len() {
