@@ -5,11 +5,12 @@ use crate::raw::smoothing;
 type Averages = Scaled<4>;
 const STATE: usize = Averages::WORDS + 1;
 
-fn momentum(close: &[f64], scale: f64) -> Vec<f64> {
+fn momentum<const LOWERED: bool>(close: &[f64]) -> Vec<f64> {
     let mut out = Vec::with_capacity(close.len());
     if !close.is_empty() {
         out.push(f64::NAN);
-        out.extend(close.windows(2).map(|p| p[1] * scale - p[0] * scale));
+        let price = |x| if LOWERED { range::lower(x) } else { x };
+        out.extend(close.windows(2).map(|p| price(p[1]) - price(p[0])));
     }
     out
 }
@@ -47,7 +48,7 @@ pub fn tsi(close: &[f64], long: usize, short: usize) -> Vec<f64> {
 
 /// TSI with the caller's existing upper bound on the input magnitudes.
 pub fn tsi_with(close: &[f64], long: usize, short: usize, bounded: bool) -> Vec<f64> {
-    let m = momentum(close, 1.0);
+    let m = momentum::<false>(close);
     if !bounded && has_overflow(close, &m) {
         return wide_series(close, long, short, m).0;
     }
@@ -66,7 +67,7 @@ pub fn tsi_final_state(close: &[f64], long: usize, short: usize) -> Option<Vec<f
 
 /// Capture TSI's state with the caller's existing magnitude bound.
 pub fn tsi_final_state_with(close: &[f64], long: usize, short: usize, bounded: bool) -> Option<Vec<f64>> {
-    let m = momentum(close, 1.0);
+    let m = momentum::<false>(close);
     if !bounded && has_overflow(close, &m) {
         return wide_series(close, long, short, m).1;
     }
@@ -83,13 +84,18 @@ pub fn tsi_final_state_with(close: &[f64], long: usize, short: usize, bounded: b
 #[inline(never)]
 fn wide_series(close: &[f64], long: usize, short: usize, plain: Vec<f64>) -> (Vec<f64>, Option<Vec<f64>>) {
     let mut out = vec![f64::NAN; close.len()];
-    let seed = long.saturating_add(short);
-    if long == 0 || short == 0 || seed > close.len() {
+    if long == 0 || short == 0 {
+        return (out, None);
+    }
+    // Momentum has its own leading NaN, plus any warm-up from missing prices.
+    let lead = plain.iter().take_while(|x| x.is_nan()).count();
+    let seed = lead.saturating_add(long - 1).saturating_add(short);
+    if seed > close.len() {
         return (out, None);
     }
     let warmup = &close[..seed];
     let mut averages = if has_overflow(warmup, &plain[..seed]) {
-        let m = momentum(warmup, range::lower(1.0));
+        let m = momentum::<true>(warmup);
         Averages::lowered(cascades(&m, long, short).map(|stage| stage[seed - 1]))
     } else {
         Averages::plain(cascades(&plain[..seed], long, short).map(|stage| stage[seed - 1]))

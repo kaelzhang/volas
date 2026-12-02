@@ -823,11 +823,11 @@ The window API is pandas-aligned and differential-tested method by method
 - **Whole-column reductions keep infinities as values and skip NaN.** Variance is NaN with an infinite input, and covariance is NaN if an infinity remains after dropping NaN pairs.
   `quantile` returns an infinite endpoint at an exact rank, and returns its sign when interpolating with one infinity or two matching infinities. Opposite infinities yield NaN.
 - **A correlation does not depend on its inputs' scale and stays within `[-1, 1]`.**
-  `Series.corr`, `rolling(...).corr` and `ewm(...).corr` recover when a second moment nears the limits of the normal float range and clamp the rounded ratio. Whole-column correlation checks both sides, even if the product fits.
+  `Series.corr`, `rolling(...).corr`, `expanding(...).corr` and `ewm(...).corr` recover near the float range limits and clamp the rounded ratio. Whole-column, rolling and expanding correlation can recover underflowed cross products even with normal variances.
   EWM distinguishes a nonconstant series whose variance rounds to zero from a constant series with undefined correlation. Very small recursive `alpha` can yield a nonzero standard deviation and a defined correlation even when the variance rounds to zero. `bias=False` applies the correction at the wider scale.
   pandas 3.0.3's window correlations can return `0.0` (`rolling`, values near `1e100`), `inf` (near `1e-100`) or `nan` (near `1e160`) there.
 - **EWM means and unbiased moments hold the previous result across missing rows.** With `ignore_na=False` the next observation uses the decayed old weights even when they fall below float64 range. A large prior mean can therefore still contribute after a long gap.
-
+  The adjusted EWM sum keeps an overflowing subtotal at a wider scale so decay or cancellation can bring later results back into float64 range.
 - **`count()` / `nunique()` return `int64`** with native NA in the warm-up
   region. pandas returns `float64` (NaN-padded) because numpy ints cannot hold
   a missing value; volas ints can, so a count is an integer. volas counts only
@@ -848,8 +848,7 @@ The window API is pandas-aligned and differential-tested method by method
   3.0.3 still counts rows that have left the window (it can emit a rank above the
   window's own `count()`); volas ranks within the clipped window.
 - **EWM correlation divides by standard deviations separately** to avoid overflow
-  or underflow in their product; equal variances use `cov / variance`, preserving
-  exact self-correlation.
+  or underflow in their product. Equal variances use `cov / variance` for exact self-correlation.
 
 ## Integer exactness
 

@@ -100,6 +100,8 @@ NATR uses this same ATR; its documented period-1
 normalization remains `TR/close·100`. The period-1 directional sums likewise use
 the current movement; a direction with no movement has DI zero without dividing by
 TR, including when that TR is NaN (volas keeps its documented ×100 DI scale).
+When raw ATR continuation carries a lowered value, Wilder smoothing can recover
+even if multiplying that value by `period - 1` overflows.
 
 All true-range consumers share that definition: CHOP, Vortex and ULTOSC sum TR over
 their finite windows; `ttm_squeeze.on` uses its SMA; Keltner bands, `kcw` and
@@ -219,7 +221,10 @@ return NaN when a retained input is infinite.
 Directive windows recover when the product used to centre a moment overflows, even
 if the accumulated sums fit in float64. Two identical nonconstant return series
 still have beta `1`. Rolling and expanding covariance can also recover an oversized
-sum of deviation products. Exponentially weighted moments retain the scale of a
+sum of deviation products. Rolling, expanding and whole-column correlations use
+scaled deviations if either variance or the cross moment is too small to trust.
+The cross products can underflow while both variances are normal.
+Exponentially weighted moments retain the scale of a
 decaying second moment and of new terms whose tiny weight would underflow their
 deviation product. Recursive EWM means also carry contributions at the wider scale
 for these weights. EWM variance and covariance round at the output, including to
@@ -231,6 +236,9 @@ debiasing factor stays constant. The next observation uses the decayed weights,
 even when the old total weight is below float64 range. The mean applies the old
 weight to the prior mean before rounding to float64. Unbiased moments also retain
 the pairwise weight products at the wider scale.
+An adjusted EWM sum keeps an overflowing subtotal at a wider scale until decay
+or cancellation brings it back into float64 range. Missing rows decay this subtotal
+only with `ignore_na=False`.
 
 ### Arithmetic that leaves the float range on the way
 
@@ -259,7 +267,10 @@ every magnitude a float holds, on every path:
     including when the input prices have a known upper magnitude bound.
     VR, Vortex, BRAR and Relative Vigor recover the quotient if either side
     rounded to zero or into the subnormal range, including in-band Relative Vigor
-    batch and signal calculation. The ACCBANDS factor scales its
+    batch and signal calculation. BRAR retains subnormal remainders when
+    overflowing differences cancel. The raw Rust TSI and Mass Index use the
+    leading NaN warm-up of their derived inputs even when finite prices produce
+    an overflowing difference. The ACCBANDS factor scales its
     operands by a common power of two and recovers a range erased by fitting;
   - MIKE levels and BBI average at the original scale while their arithmetic fits.
     ALMA uses compensated weight normalisation and scales an overflowing weighted

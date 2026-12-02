@@ -86,6 +86,9 @@ pandas `sem()` uses the same raw count as its denominator; volas excludes infini
 
 With `ignore_na=False`, EWM mean uses the decayed old weight at the next
 observation, including when the weight alone is too small for float64.
+An adjusted EWM sum can return to a finite value after decay or cancellation
+of an overflowing subtotal. Rolling and expanding correlation recover
+underflowed cross products at tiny scales, even with normal variances.
 See [window arithmetic](indicator-inputs.md#centred-moments).
 
 A `DataFrame` reduction (`sum` `prod` `mean` `median` `var` `std` `sem` `skew` `kurt`

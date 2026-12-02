@@ -18,7 +18,7 @@ pub use swing::*;
 pub use squeeze::*;
 pub use resume::*;
 pub use rvi::*;
-use resume::{br_terms, vr_volumes};
+use resume::vr_volumes;
 
 /// The ratio `Σa / Σb` of two `n`-bar window sums read as their means `a`, `b` times
 /// `n` (the SMA's sum), with the sums fitted into
@@ -55,9 +55,9 @@ fn normal_ratio_operands<const PERCENT: bool>(values: &[[f64; 2]], first: usize)
 }
 
 #[cold]
-fn ratio_of_terms(rows: std::ops::RangeInclusive<usize>, scale: f64, terms: impl Fn(usize) -> [f64; 2]) -> f64 {
-    let a = wide_average(rows.clone().map(|i| Wide::of(terms(i)[0])), 1);
-    let b = wide_average(rows.map(|i| Wide::of(terms(i)[1])), 1);
+fn ratio_of_terms(rows: std::ops::RangeInclusive<usize>, scale: f64, terms: impl Fn(usize) -> [Wide; 2]) -> f64 {
+    let a = wide_average(rows.clone().map(|i| terms(i)[0]), 1);
+    let b = wide_average(rows.map(|i| terms(i)[1]), 1);
     a.div(b).mul(Wide::of(scale)).value()
 }
 
@@ -120,6 +120,7 @@ fn vortex_settle(means: Vec<[f64; 2]>, terms: Vec<[f64; 2]>, [high, low, close]:
         } else if tiny_ratio(vm, tr) {
             ratio_of_terms(i + 1 - n..=i, 1.0, |j| {
                 [vortex_movement(high, low, j, plus, 1.0), super::tr_scaled([high[j], low[j], close[j - 1]], 1.0)]
+                    .map(Wide::of)
             })
         } else {
             sum_ratio::<false>(vm, tr, n)
@@ -146,43 +147,57 @@ fn vortex_wide([high, low, close]: [&[f64]; 3], rows: std::ops::RangeInclusive<u
 /// BRAR — AR (人气指标) = `Σₙ(H − O) / Σₙ(O − L) × 100`. `H − O` and `O − L` are always ≥ 0.
 /// Source: 通达信 / MBA智库 — 人气意愿指标 (BRAR).
 pub fn brar_ar(open: &[f64], high: &[f64], low: &[f64], n: usize, origin: usize) -> Vec<f64> {
-    let len = high.len();
-    let reads = |i| [high[i], low[i], open[i]];
-    brar(len, n, origin, 0, |i, scale| {
-        let [h, l, o] = reads(i).map(|x: f64| x * scale);
-        [missing::term(&[h, o], h - o), missing::term(&[o, l], o - l)]
-    })
+    brar::<false>(high.len(), n, origin, |i| [high[i], low[i], open[i]])
 }
 
 /// BRAR — BR (意愿指标) = `Σₙ max(0, H − Cᵧ) / Σₙ max(0, Cᵧ − L) × 100`, `Cᵧ` = prior close.
 /// The `max(0, …)` clamp is the 通达信 convention (a high below — or low above — the prior
 /// close contributes nothing). Source: 通达信 / MBA智库 — 人气意愿指标 (BRAR).
 pub fn brar_br(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize) -> Vec<f64> {
-    brar(high.len(), n, origin, 1, |i, scale| br_terms(high, low, close, i, scale))
+    brar::<true>(high.len(), n, origin, |i| [high[i], low[i], close[i - 1]])
 }
 
-fn brar(len: usize, n: usize, origin: usize, start: usize, terms: impl Fn(usize, f64) -> [f64; 2]) -> Vec<f64> {
-    let inputs: Vec<_> = (0..len).map(|i| terms(i, 1.0)).collect();
+fn brar<const CLAMP: bool>(len: usize, n: usize, origin: usize, prices: impl Fn(usize) -> [f64; 3]) -> Vec<f64> {
+    let start = usize::from(CLAMP);
+    let inputs: Vec<_> = (0..len).map(|i| {
+        if i < start { return [f64::NAN; 2]; }
+        let [high, low, base] = prices(i);
+        let clamp = |x: f64| if CLAMP { x.max(0.0) } else { x };
+        [missing::term(&[high, base], clamp(high - base)), missing::term(&[base, low], clamp(base - low))]
+    }).collect();
     let means = kernels::sma_internal_pair(&inputs, n, origin, start, &mut (), |pair| pair);
     if normal_ratio_operands::<true>(&means, start.saturating_add(n.saturating_sub(1))) {
         return means.into_iter().map(|[a, b]| sum_ratio::<false>(a, b, n) * 100.0).collect();
     }
-    brar_settle(means, n, start, terms)
+    brar_settle::<CLAMP>(means, n, prices)
 }
 
 #[cold]
 #[inline(never)]
-fn brar_settle(means: Vec<[f64; 2]>, n: usize, start: usize, terms: impl Fn(usize, f64) -> [f64; 2]) -> Vec<f64> {
+fn brar_settle<const CLAMP: bool>(means: Vec<[f64; 2]>, n: usize, prices: impl Fn(usize) -> [f64; 3]) -> Vec<f64> {
+    let start = usize::from(CLAMP);
     means.into_iter().enumerate().map(|(i, [a, b])| {
-        if tiny_ratio(a, b) && n > 0 && i + 1 >= n && i + 1 - n >= start {
-            return ratio_of_terms(i + 1 - n..=i, 100.0, |j| terms(j, 1.0));
+        if a.is_finite() && b.is_finite() && !tiny_ratio(a, b) {
+            return sum_ratio::<true>(a, b, n);
         }
-        let [a, b] = if a.is_finite() && b.is_finite() {
-            [a, b]
-        } else {
-            wide_window_means(n, i, start, &terms)
-        };
-        sum_ratio::<true>(a, b, n)
+        if n == 0 || i + 1 < n || i + 1 - n < start {
+            return f64::NAN;
+        }
+        // Form the differences before any fitting can erase their tiny
+        // remainder, and retain their exponents through the two sums.
+        ratio_of_terms(i + 1 - n..=i, 100.0, |j| {
+            let [high, low, base] = prices(j);
+            let delta = |a, b| {
+                if missing::is_missing(a) || missing::is_missing(b) {
+                    Wide::of(f64::NAN)
+                } else if CLAMP && a < b {
+                    Wide::of(0.0)
+                } else {
+                    Wide::difference(a, b)
+                }
+            };
+            [delta(high, base), delta(base, low)]
+        })
     }).collect()
 }
 

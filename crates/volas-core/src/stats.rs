@@ -439,7 +439,9 @@ pub fn corr(x: &[f64], y: &[f64]) -> f64 {
     // sqrt(sxx*syy) (not sqrt(sxx)*sqrt(syy)) so a column with itself is exactly
     // 1.0; clamp to [-1, 1] against rounding (matching NumPy / pandas).
     let product = sxx * syy;
-    if product.is_normal() && sxx.min(syy) >= LOWEST_MOMENT {
+    // A small or zero cross sum can lose products even when both variances
+    // and their product are normal.
+    if product.is_normal() && sxx.min(syy).min(sxy.abs()) >= LOWEST_MOMENT {
         return (sxy / product.sqrt()).clamp(-1.0, 1.0);
     }
     corr_scaled(&p)

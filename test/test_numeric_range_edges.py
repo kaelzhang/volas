@@ -147,3 +147,37 @@ def test_a_whole_column_correlation_keeps_an_infinity_as_a_value():
     rolled = df['x'].rolling(5, min_periods=3).corr(df['y']).to_list()
     assert rolled[-1] == clean['x'].rolling(5, min_periods=3).corr(clean['y']).to_list()[-1]
     assert math.isfinite(rolled[-1])
+
+
+def test_window_correlation_is_invariant_when_cross_products_underflow():
+    x = [3e-154, -3e-154, 1e-171, -1e-171]
+    y = [1e-171, -1e-171, 3e-154, -3e-154]
+    frame = DataFrame({'x': x, 'y': y})
+    scaled = DataFrame({'x': np.ldexp(x, 512), 'y': np.ldexp(y, 512)})
+    expected = frame['x'].corr(frame['y'])
+    assert expected == pytest.approx(2 / 3 * 1e-17, rel=1e-14, abs=0)
+    for data in (frame, scaled):
+        left, right = data['x'], data['y']
+        rolling = left.rolling(4).corr(right).to_numpy()
+        expanding = left.expanding(min_periods=4).corr(right).to_numpy()
+        np.testing.assert_array_equal(rolling, expanding)
+        assert np.isnan(rolling[:3]).all()
+        assert rolling[3] == pytest.approx(expected, rel=1e-14, abs=0)
+
+
+@pytest.mark.parametrize('major_exp,minor_exp', [(-400, -630), (-400, -676), (-200, -880)])
+@pytest.mark.parametrize('mode', ['rolling', 'expanding', 'whole'])
+def test_pearson_correlation_recovers_tiny_cross_terms_with_trusted_variances(major_exp, minor_exp, mode):
+    major, minor = math.ldexp(1.0, major_exp), math.ldexp(1.0, minor_exp)
+    frame = DataFrame({'x': [major, -major, minor, -minor],
+                       'y': [minor, -minor, major, -major]})
+    # The denominator's minor squared term is below half an ulp.
+    expected = math.ldexp(1.0, minor_exp - major_exp + 1)
+    left, right = frame['x'], frame['y']
+    if mode == 'rolling':
+        actual = left.rolling(4).corr(right).to_numpy()[-1]
+    elif mode == 'expanding':
+        actual = left.expanding(min_periods=4).corr(right).to_numpy()[-1]
+    else:
+        actual = left.corr(right)
+    assert actual == expected

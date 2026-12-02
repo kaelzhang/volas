@@ -658,7 +658,7 @@ s.ewm(com=|span=|halflife=|alpha=, min_periods=0, adjust=True, ignore_na=False) 
 .mean() .sum() .var(bias=False) .std(bias=False) .corr(other) .cov(other, bias=False)  # Ewm
 ```
 
-指数加权运算保留极小新权重的贡献，因此即使方差舍入为零，标准差和相关系数仍可返回可表示的结果。均值、无偏方差、标准差和协方差在连续缺失行中保持上次结果。`ignore_na=False` 时，下一笔有效观测使用衰减后的旧权重，即使权重本身已小于 float64 的表示范围。详见[窗口中心矩](docs/indicator-inputs.md#centred-moments)。
+滚动相关系数在方差仍为正规数、交叉乘积已下溢时仍可恢复。指数加权和的中间值溢出后，衰减或抵消可使后续结果恢复到有限值。指数加权运算也保留极小新权重的贡献，因此即使方差舍入为零，标准差和相关系数仍可返回可表示的结果。均值、无偏方差、标准差和协方差在连续缺失行中保持上次结果。`ignore_na=False` 时，下一笔有效观测使用衰减后的旧权重，即使权重本身已小于 float64 的表示范围。详见[窗口中心矩](docs/indicator-inputs.md#centred-moments)。
 
 零列帧保留行数。等差索引的步长切片保持隐式标签，按行创建结果所需的内存无法预留时抛出 `MemoryError`。
 
@@ -971,7 +971,7 @@ Python 选择会检查布尔 Series 的索引对齐，并读取 NumPy MaskedArra
 
 ## 内置指标
 
-`relative_vigor` 在批量计算和追加续算中都会恢复一侧或两侧加权均值因抵消而舍入为零的比值。`iii` 在中间商下溢时仍保留可表示的资金流。[指标数值运算](docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)
+`relative_vigor` 在批量计算和追加续算中都会恢复一侧或两侧加权均值因抵消而舍入为零的比值。`iii` 在中间商下溢时仍保留可表示的资金流，BRAR 保留溢出价差抵消后的次正规余项。Rust 原始 TSI 与 Mass Index 的价差溢出时，双层 EMA 仍从前导 NaN 之后开始预热。[指标数值运算](docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)
 
 有限输入处于极端量级时，通道中点、加权价格、资金流比值、基于 ATR 的通道宽度及方向与波幅类指标仍返回可表示的结果。EFI、EMV、ASI、WAD、加速带、SAR 和 SAREXT 的中间项超出范围时，仍可恢复可表示的结果。EMV 保留缩放进入次正规范围的成交量精度，Keltner 通道宽度支持翻倍时会溢出的有限倍数。WVAD 和使用 AD 收盘位置的指标保留次正规价差。WVAD 的商下溢时会保留指数，直到乘上成交量后再读出结果。详见[指标数值运算](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)。
 BOP、CHOP、MIKE 和 BBI 保留次正规价格贡献。VR、Vortex、BRAR 和 Relative Vigor 在比值一侧舍入为零时也会恢复可表示的结果。RSI、IMI、±DI 和 ULTOSC 保留可表示的微小百分比。AD 收盘位置资金流和 EMA 种子保留抵消后显露的小项。布林带、ALMA 和带倍率的标准差同样支持极端量级。

@@ -19,7 +19,7 @@ EMV retains subnormal volume scaling and Keltner width can use a multiplier whos
 WVAD, the AD close-location indicators, BOP, CHOP, MIKE and BBI retain subnormal inputs to their formulas.
 WVAD, RSV and KDJ, SMI, ROCR100, NATR, BRAR, VR, RSI, IMI, ±DI and ULTOSC recover representable results when a quotient underflows before multiplication.
 AD, ADOSC, CMF and III retain small close-location terms after cancellation. III preserves representable flow through a subnormal or rounded-to-zero quotient. EMA seeds, including cascade seeds, keep a separate exponent when an ordered subtotal overflows.
-VR, Vortex, BRAR and Relative Vigor recover ratios when one side rounds to zero. Bollinger edges, ULTOSC, ALMA and multiplied standard deviation recover representable extreme-scale values.
+VR, Vortex, BRAR and Relative Vigor recover ratios when one side rounds to zero. BRAR also preserves subnormal remainders after overflowing differences cancel. Bollinger edges, ULTOSC, ALMA and multiplied standard deviation recover representable extreme-scale values.
 Candlestick signals recover after an overflowing body, shadow, range, or threshold.
 Period-one EMA and EFI use the current observation. Connors RSI preserves extreme return ordering, and KST recovers representable weighted sums.
 Cached recursive MAVP uses the same overflow recovery through its

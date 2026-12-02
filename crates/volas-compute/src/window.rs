@@ -720,10 +720,9 @@ pub fn corr(x: &[f64], y: &[f64], window: usize, min_periods: usize) -> Result<V
             .map(|(a, b)| (a - mx) * (b - my))
             .sum::<f64>()
             / (n - 1.0);
-        // A moment outside the normal range — a zero variance, or squared deviations
-        // that overflowed or underflowed — is settled on scaled deviations, where a
-        // zero variance (or a single row) has no correlation.
-        if !(vx.is_normal() && vy.is_normal() && c.is_finite()) {
+        // Normal variances do not rule out underflow of the cross products.
+        // A zero cross moment also needs checking on scaled deviations.
+        if !(crate::range::trusted(vx) && crate::range::trusted(vy) && crate::range::trusted(c.abs())) {
             return volas_core::stats::corr(bx, by);
         }
         // Cauchy–Schwarz holds for the exact moments; rounding can overshoot it.
@@ -738,32 +737,66 @@ pub fn corr(x: &[f64], y: &[f64], window: usize, min_periods: usize) -> Result<V
 /// (`adjust=True` only; pandas raises for `adjust=False`, and so does the caller).
 pub fn ewm_sum(data: &[f64], alpha: f64, ignore_na: bool, min_periods: usize) -> Result<Vec<f64>, WindowError> {
     validate_alpha(alpha)?;
-    Ok({
-        let old_wt_factor = 1.0 - alpha;
-        let mut s = f64::NAN;
-        let mut nobs = 0usize;
-        data.iter()
-            .map(|&x| {
-                let is_obs = !crate::missing::is_missing(x);
-                nobs += is_obs as usize;
-                if !s.is_nan() {
-                    if is_obs || !ignore_na {
-                        s *= old_wt_factor;
-                        if is_obs {
-                            s += x;
-                        }
+    let decay = 1.0 - alpha;
+    let minimum = min_periods.max(1);
+    let mut s = f64::NAN;
+    let mut nobs = 0usize;
+    let mut out: Vec<_> = data.iter().map(|&x| {
+        let is_obs = !crate::missing::is_missing(x);
+        nobs += is_obs as usize;
+        if !s.is_nan() {
+            if is_obs || !ignore_na {
+                s *= decay;
+                if is_obs {
+                    s += x;
+                }
+            }
+        } else if is_obs {
+            s = x;
+        }
+        if nobs >= minimum { s } else { f64::NAN }
+    }).collect();
+    // Nonzero decay cannot clear a plain infinity. Zero decay cannot create one.
+    if s.is_infinite() {
+        ewm_sum_recover(data, decay, ignore_na, minimum, &mut out);
+    }
+    Ok(out)
+}
+
+#[cold]
+#[inline(never)]
+fn ewm_sum_recover(data: &[f64], decay: f64, ignore_na: bool, minimum: usize, out: &mut [f64]) {
+    use crate::range::Wide;
+
+    let wide_decay = Wide::of(decay);
+    let mut wide = Wide::of(0.0);
+    let mut sum = f64::NAN;
+    let mut nobs = 0;
+    for (&x, slot) in data.iter().zip(out) {
+        let is_obs = !crate::missing::is_missing(x);
+        nobs += is_obs as usize;
+        if is_obs || !ignore_na {
+            if sum.is_infinite() {
+                wide = wide.mul(wide_decay);
+                if is_obs {
+                    wide = wide.add(Wide::of(x));
+                }
+                sum = wide.value();
+            } else if !sum.is_nan() {
+                sum *= decay;
+                if is_obs {
+                    let next = sum + x;
+                    if next.is_infinite() {
+                        wide = Wide::of(sum).add(Wide::of(x));
                     }
-                } else if is_obs {
-                    s = x;
+                    sum = next;
                 }
-                if nobs >= min_periods.max(1) {
-                    s
-                } else {
-                    f64::NAN
-                }
-            })
-            .collect()
-    })
+            } else if is_obs {
+                sum = x;
+            }
+        }
+        *slot = if nobs >= minimum { sum } else { f64::NAN };
+    }
 }
 
 #[cfg(test)]
