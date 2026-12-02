@@ -8,8 +8,8 @@ use volas_core::{Buffer, ColumnExport, StrBuffer, Validity};
 /// Resolve a NumPy array protocol request for an export that allocates: the element
 /// dtype of the requested descriptor. For a subarray dtype (`'(2,)f8'`) NumPy itself
 /// appends the subarray axes to what `__array__` returns, so the export is of its base
-/// (`f8`) — what `to_numpy(dtype='(2,)f8')` returns once NumPy has expanded it. A
-/// spelling of the descriptor would not do: `'(2,)f8'` spells `'|V16'`.
+/// (`f8`) — what `to_numpy(dtype='(2,)f8')` returns once NumPy has expanded it.
+/// The descriptor's dtype string describes a 16-byte void element and loses the subarray shape.
 pub(crate) fn array_dtype<'py>(py: Python<'py>, dtype: Option<Py<PyAny>>, copy: Option<bool>) -> PyResult<Option<Bound<'py, PyAny>>> {
     if copy == Some(false) {
         return Err(PyValueError::new_err(
