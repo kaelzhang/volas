@@ -12,20 +12,20 @@ use crate::raw::kernels::{self, canonical_zero};
 /// is). So %K is seeded from real RSVs, never from a warm-up placeholder.
 fn kdj_rsv(high: &[f64], low: &[f64], close: &[f64], period_rsv: usize) -> Vec<f64> {
     let llv = kernels::rolling_min(low, period_rsv);
-    let hhv = kernels::rolling_max(high, period_rsv);
+    let mut rsv = kernels::rolling_max(high, period_rsv);
     let n = close.len();
-    let mut rsv = vec![f64::NAN; n];
+    rsv.truncate(n);
+    let warm = period_rsv.saturating_sub(1).min(n);
     let (mut hh, mut ll) = (f64::NEG_INFINITY, f64::INFINITY);
-    for i in 0..n {
-        rsv[i] = if i + 1 < period_rsv {
-            // A partial window: NaN marks a previously missing input; ±inf are
-            // extrema identities until a real input replaces them.
-            hh = if hh.is_nan() || missing::is_missing(high[i]) { f64::NAN } else { hh.max(high[i]) };
-            ll = if ll.is_nan() || missing::is_missing(low[i]) { f64::NAN } else { ll.min(low[i]) };
-            rsv_value(close[i], canonical_zero(hh), canonical_zero(ll))
-        } else {
-            rsv_value(close[i], hhv[i], llv[i])
-        };
+    for i in 0..warm {
+        // A partial window: NaN marks a previously missing input; ±inf are
+        // extrema identities until a real input replaces them.
+        hh = if hh.is_nan() || missing::is_missing(high[i]) { f64::NAN } else { hh.max(high[i]) };
+        ll = if ll.is_nan() || missing::is_missing(low[i]) { f64::NAN } else { ll.min(low[i]) };
+        rsv[i] = rsv_value(close[i], canonical_zero(hh), canonical_zero(ll));
+    }
+    for ((h, &l), &c) in rsv[warm..n].iter_mut().zip(&llv[warm..n]).zip(&close[warm..]) {
+        *h = rsv_value(c, *h, l);
     }
     rsv
 }

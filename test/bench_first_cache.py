@@ -16,8 +16,18 @@ FIRST_CACHE_INDICATORS = ['apo:5,10,1', 'apo:5,10,7', 'stochf.d:5,3,1',
                           'boll.upper:20', 'vwma:20', 'mfi:14', 'stddev:20', 'linearreg:14']
 FIRST_CACHE_LENGTHS = (100_000, 1_000_000)
 FIRST_CACHE_ROUNDS = 20
+# These rows exercise magnitude-sensitive kernels at the workload size used
+# for first-cache regression checks.
+SUPPLEMENTAL_FIRST_CACHE_INDICATORS = (
+    'bbw:20', 'hv:20,1d,1', 'kdj.k', 'stoch_momentum', 'stoch_momentum.signal',
+    'tsi', 'tsi:1,1', 'rsi:1', 'cmo:1', 'keltner.upper', 'keltner.lower', 'asi',
+    'ttm_squeeze', 'ttm_squeeze.on', 'cog:10', 'brar.ar', 'brar.br', 'vortex.plus',
+    'vortex.minus', 'vr', 'relative_vigor', 'relative_vigor.signal',
+)
 # the rows' ids: ``<directive>@n=<rows>``
-FIRST_CACHE_IDS = [f'{d}@n={n}' for d in FIRST_CACHE_INDICATORS for n in FIRST_CACHE_LENGTHS]
+FIRST_CACHE_IDS = [
+    f'{d}@n={n}' for d in FIRST_CACHE_INDICATORS for n in FIRST_CACHE_LENGTHS
+] + [f'{d}@n=100000' for d in SUPPLEMENTAL_FIRST_CACHE_INDICATORS]
 
 
 def _ohlcv(n, seed=20261013):

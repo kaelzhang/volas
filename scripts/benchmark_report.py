@@ -107,6 +107,8 @@ def parse(data: dict) -> dict:
             category = 'tf_live'  # volas-only gate rows; not a rendered section
         elif name.startswith('test_first_cache'):
             category = 'first_cache'  # volas-only gate rows; not a rendered section
+        elif name.startswith(('test_window_covariance', 'test_ewm_moment')):
+            category = 'window_moments'  # volas-only gate rows
         else:
             category = 'append'
         params = b.get('params') or {}
