@@ -160,14 +160,17 @@ impl Mavp {
             let Entry::Vacant(entry) = existing.entry(period) else { continue; };
             let stage = self.stage(period);
             let start = self.start(stage);
+            let input = prior.get(start..).unwrap_or_default();
             let mut states = States::default();
-            stage.pass(prior.get(start..).unwrap_or_default(), origin + start, &mut states)?;
+            stage.pass(input, origin + start, &mut states)?;
             let mut record = vec![-(period as f64)];
             let len = Self::own_len(stage);
             if let Some(state) = states.after {
                 record.extend_from_slice(&state[..len]);
             } else {
+                // Before a seed fits, its count and the shared inputs are all it owns.
                 record.resize(1 + len, 0.0);
+                record[1] = input.len() as f64;
             }
             entry.insert(std::borrow::Cow::Owned(record));
         }

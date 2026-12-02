@@ -146,16 +146,18 @@ pub fn stochrsi_d_sma_with(
 /// StochRSI's single continuation: RSI's Wilder pair, the recent RSI window,
 /// and (for D) the generic MA stage including its input ring. The MA is seeded
 /// from the same raw %K series passed to ma_typed by the full computation.
+/// Returns `None` until the rows can hold the stage's seed and ring.
 #[allow(clippy::too_many_arguments)]
 pub fn stochrsi_final_state(close: &[f64], rsi_period: usize, fastk_period: usize, is_d: bool, fastd_period: usize, matype: usize, origin: usize) -> Option<Vec<f64>> {
     let c = fastk_period.checked_sub(1)?;
     let n = close.len();
     if n < rsi_period.saturating_add(c) || fastd_period == 0 { return None; }
+    let ma = if is_d { Some(super::MaStage::new(fastd_period, matype)?) } else { None };
+    if ma.is_some_and(|ma| !ma.can_capture(n) || ma.reach() > n) { return None; }
     let mut state = rsi_final_state(close, rsi_period)?;
     let rsi = rsi(close, rsi_period);
     state.extend_from_slice(&rsi[n - c..]);
-    if is_d {
-        let ma = super::MaStage::new(fastd_period, matype)?;
+    if let Some(ma) = ma {
         let k = stochrsi_fastk(close, rsi_period, fastk_period);
         let stage = crate::guard::state_after(ma.chained_initial(origin), n, |row, prev, next| ma.step_chained(row, k[row], prev, next))?;
         state.extend(stage);

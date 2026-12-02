@@ -12,6 +12,28 @@ fn closes(n: usize) -> DataFrame {
 }
 
 #[test]
+fn an_unseeded_mavp_checkpoint_keeps_only_the_rows_read() {
+    use volas_directive::exec::{capture, replay};
+
+    let mut df = closes(140);
+    let periods = (0..df.height()).map(|row| if row < 80 { 2.0 } else { 32.0 });
+    df.set_column("p", Column::f64(periods.collect())).unwrap();
+    let node = parse("mavp:2,32,3@close,p").unwrap();
+    let end = 10;
+    let checkpoint = capture(&df, &node, end).unwrap();
+    assert!(checkpoint.state.is_none(), "a short prefix has no period bank");
+    assert_eq!(checkpoint.raw.len(), 2);
+    assert!(checkpoint.raw.iter().all(|(_, rows)| rows.len() == end));
+
+    let (tail, seeded) = replay(&df, &node, &checkpoint, df.height(), 0).unwrap();
+    assert!(seeded.state.is_some());
+    let full = execute(&df, &node).unwrap().to_f64_vec();
+    assert_eq!(tail.len(), full.len() - end);
+    assert!(tail.to_f64_vec().iter().zip(&full[end..]).all(|(a, b)|
+        a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan()));
+}
+
+#[test]
 fn a_frame_with_only_data_columns_is_its_own_refresh_frame() {
     let df = closes(5);
     assert!(matches!(refresh_frame(&df), Cow::Borrowed(_)));

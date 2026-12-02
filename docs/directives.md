@@ -144,7 +144,9 @@ MAMA, the ignored smoothing period does not enlarge the retained input tail.
 MA type continues as that average does. `ttm_squeeze` still recomputes its column.
 
 When a frame discards the head of a cached recursive `mavp`, its checkpoint keeps
-the state for every legal period so a period can first be selected after the drop.
+the raw prefix during warm-up. Once the checkpoint has enough complete rows for
+the lookback, it keeps the state for every legal period so a period can first be
+selected after the drop.
 Window frames, head-dropping slices and their pickle round-trips produce the same
 float64 values bit for bit as `exec` on the full history, including finite prices
 whose intermediate seed sums, differences or volatility exceed float64.
