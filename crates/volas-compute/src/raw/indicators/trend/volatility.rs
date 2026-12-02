@@ -184,7 +184,7 @@ pub fn natr_value(atr: f64, close: f64) -> f64 {
     if close == 0.0 && !atr.is_nan() {
         0.0
     } else {
-        atr / close * 100.0
+        range::ratio_product(atr, close, 100.0)
     }
 }
 

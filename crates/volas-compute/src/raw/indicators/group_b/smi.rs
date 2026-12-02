@@ -165,7 +165,7 @@ fn step_cascades(mut values: [f64; 2], ema: MaStage, signal: Option<usize>, row:
 #[inline]
 fn ratio(numerator: f64, width: f64) -> f64 {
     if small_difference(width) { range::ratio_product(numerator, width, 200.0) }
-    else { numerator / (width * 0.5) * 100.0 }
+    else { range::ratio_product(numerator, width * 0.5, 100.0) }
 }
 
 /// Append only the new rows, carrying all EMA stages (including partially seeded ones).

@@ -249,13 +249,18 @@ every magnitude a float holds, on every path:
     rounding. ULTOSC recovers the sum of opposite overflowing buying pressures;
   - WVAD and the AD close-location flows (AD, ADOSC, CMF and III) form their
     differences at the original scale while they fit. This keeps subnormal price
-    differences. An overflowing difference or quotient goes through the range
-    recovery;
+    differences. An overflowing difference goes through range recovery. WVAD
+    preserves a subnormal close–open difference even when the bar range overflows.
+    A zero move, zero volume or nonpositive range contributes zero flow;
   - a *ratio times a factor* (the flows of AD, ADOSC, CMF, III and WVAD, and
     the PVT, NVI and PVI updates, Williams %R and beta's return rescaling)
     changes the order of operations or scales the operands when a quotient
-    overflows. This also applies to the product of two ratios in ASI and to
-    EMV's division by the box ratio. EMV keeps the scale of `volume / 1e8`
+    overflows. WVAD, RSV and KDJ, SMI, ROCR100, NATR, BRAR and VR also retain the
+    quotient's exponent through multiplication when division alone would
+    round to a subnormal or to zero. So do EMA and Wilder-family seeds when
+    reading a mean in a lowered scale.
+    The product of two ratios in ASI and EMV's division by the box ratio also
+    recover their intermediates. EMV keeps the scale of `volume / 1e8`
     separately if it would enter the subnormal range before forming the box.
     A zero-range bar with positive volume contributes zero, including after
     an oversized midpoint change;

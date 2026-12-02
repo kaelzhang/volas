@@ -79,9 +79,16 @@ fn hhv10_no_nan(data: &[f64]) -> Vec<f64> {
 /// NaN during the warm-up (no full window yet) and while the window holds a missing
 /// value. Lookback `period-1`.
 pub fn rsv(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
+    let n = close.len();
+    let start = period.saturating_sub(1);
+    if start >= n {
+        return vec![f64::NAN; n];
+    }
     let llv = kernels::rolling_min(low, period);
     let hhv = kernels::rolling_max(high, period);
-    (0..close.len()).map(|i| rsv_value(close[i], hhv[i], llv[i])).collect()
+    let pairs = close[start..].iter().zip(&hhv[start..n]).zip(&llv[start..n])
+        .map(|((&c, &hh), &ll)| (c - ll, hh - ll));
+    crate::range::percentages(start, pairs, |i| rsv_value(close[i], hhv[i], llv[i]))
 }
 
 /// The raw stochastic value of `close` in a window whose highest high is `hh` and
@@ -101,7 +108,7 @@ pub(super) fn rsv_value(close: f64, hh: f64, ll: f64) -> f64 {
 
 #[inline(always)]
 fn rsv_ratio(delta: f64, width: f64) -> f64 {
-    if width != 0.0 { delta / width * 100.0 } else { 0.0 }
+    if width != 0.0 { crate::range::ratio_product(delta, width, 100.0) } else { 0.0 }
 }
 
 #[cold]
@@ -216,10 +223,16 @@ pub fn cmo_with(close: &[f64], period: usize, bounded: bool) -> Vec<f64> {
         out.extend(close.array_windows().map(cmo_change));
         return out;
     }
+    cmo_pass_with(close, period, bounded, &mut ())
+}
+
+/// CMO with terminal and checkpoint state publication for periods greater than one.
+#[doc(hidden)]
+pub fn cmo_pass_with<S: crate::pass::StateSink>(close: &[f64], period: usize, bounded: bool, states: &mut S) -> Vec<f64> {
     if bounded {
-        gain_loss_series::<true, ()>(close, period, GainLoss::cmo::<true>, &mut ())
+        gain_loss_series::<true, S>(close, period, GainLoss::cmo::<true>, states)
     } else {
-        gain_loss_series::<false, ()>(close, period, GainLoss::cmo::<false>, &mut ())
+        gain_loss_series::<false, S>(close, period, GainLoss::cmo::<false>, states)
     }
 }
 

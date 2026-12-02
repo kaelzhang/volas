@@ -865,6 +865,7 @@ BRAR and beta also recover when finite prices have an overflowing difference.
 EFI, EMV, ASI, WAD, Acceleration Bands, SAR and SAREXT recover values after an oversized term or stop.
 EMV retains subnormal volume scaling and Keltner width can use a multiplier whose doubling exceeds float64.
 WVAD, the AD close-location indicators, BOP, CHOP, MIKE and BBI retain subnormal inputs to their formulas.
+WVAD, RSV and KDJ, SMI, ROCR100, NATR, BRAR, VR and scaled smoother seeds recover representable results when an intermediate quotient underflows before multiplication.
 VR, Vortex, BRAR and Relative Vigor recover ratios when one side rounds to zero. Bollinger edges, ULTOSC, ALMA and multiplied standard deviation recover representable extreme-scale values.
 Candlestick signals recover after an overflowing body, shadow, range, or threshold.
 Cached recursive MAVP uses the same overflow recovery through its

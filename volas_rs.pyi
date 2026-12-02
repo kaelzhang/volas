@@ -631,6 +631,8 @@ class DataFrame:
     # VR, Vortex, BRAR and Relative Vigor recover ratios when either side rounds to zero.
     # WVAD, the AD close-location indicators, BOP, CHOP, MIKE and BBI retain subnormal contributions.
     # Bollinger edges, ULTOSC, ALMA and multiplied standard deviation recover representable extreme-scale values.
+    # Relative Vigor Index recovers a lost ratio when cancellation rounds both weighted means to zero.
+    # WVAD, RSV/KDJ, SMI, ROCR100, NATR, BRAR, VR and scaled seeds recover tiny quotients.
     # Candlestick patterns preserve signals when finite OHLC geometry overflows.
     def exec(self, directive: str, dtype: str | None = ..., na_value: Any = ...) -> npt.NDArray[Any]: ...
     def get_column(self, key: str) -> Series: ...

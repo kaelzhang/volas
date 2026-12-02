@@ -46,6 +46,20 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
     let close = || ops.f64(0, "close").ok();
     let origin = ops.origin();
     match (cmd.name, cmd.sub) {
+        ("rocr100", _) => {
+            let values = ind::rocr100(&close()?, p(0));
+            // The continuation encoder frames the lagged inputs. There are no
+            // arithmetic states to extract when the batch publishes a row.
+            let mut points = volas_compute::pass::KernelPoints::with_capacity(marks.len());
+            for &end in marks.iter().take_while(|&&end| end < values.len().saturating_sub(1)) {
+                points.capture(end, |_| {});
+            }
+            Some(KernelPass { values, after: Vec::new(), before: Vec::new(), points })
+        }
+        ("cmo", _) if p(0) > 1 => {
+            let x = close()?;
+            KernelPass::run_marked(marks, |s| ind::cmo_pass_with(&x, p(0), ops.all_bounded(), s))
+        }
         ("ema" | "dema" | "tema" | "kama" | "t3" | "mama" | "rsi", _) => {
             let x = close()?;
             KernelPass::run_marked(marks, |s| match cmd.name {
@@ -204,7 +218,7 @@ pub(super) fn compute(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Op
             let c = ops.f64(3, "close").ok()?;
             if cmd.name == "wvad" {
                 let v = ops.f64(4, "volume").ok()?;
-                KernelPass::run_marked(marks, |s| ind::wvad_pass_with(&o, &h, &l, &c, &v, p(0), origin, ops.input_fact_with_floor(), s))
+                KernelPass::run_marked(marks, |s| ind::wvad_pass_with(&o, &h, &l, &c, &v, p(0), origin, ops.known_input_fact(), s))
             } else {
                 KernelPass::run_marked(marks, |s| match (cmd.name, sub) {
                     ("relative_vigor", sub) => ind::relative_vigor_batch([&o, &h, &l, &c], p(0), origin, ops.input_band_hint(), sub == Some("signal"), s),
