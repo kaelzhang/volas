@@ -13,7 +13,7 @@ fn closes(n: usize) -> DataFrame {
 
 #[test]
 fn an_unseeded_mavp_checkpoint_keeps_only_the_rows_read() {
-    use volas_directive::exec::{capture, replay};
+    use volas_directive::exec::{capture, replay, replay_live};
 
     let mut df = closes(140);
     let periods = (0..df.height()).map(|row| if row < 80 { 2.0 } else { 32.0 });
@@ -21,9 +21,23 @@ fn an_unseeded_mavp_checkpoint_keeps_only_the_rows_read() {
     let node = parse("mavp:2,32,3@close,p").unwrap();
     let end = 10;
     let checkpoint = capture(&df, &node, end).unwrap();
-    assert!(checkpoint.state.is_none(), "a short prefix has no period bank");
-    assert_eq!(checkpoint.raw.len(), 2);
-    assert!(checkpoint.raw.iter().all(|(_, rows)| rows.len() == end));
+    let huge = parse("mavp:2,100000,3@close,p").unwrap();
+    let huge_checkpoint = capture(&df, &huge, end).unwrap();
+    for point in [&checkpoint, &huge_checkpoint] {
+        let state = point.state.as_ref().expect("a short prefix has a state checkpoint");
+        assert!(point.raw.is_empty());
+        assert!(state.len() <= end + 10, "the state holds the prefix once");
+    }
+
+    let warm_end = end + 3;
+    let (warm, advanced) = replay(&df, &node, &checkpoint, warm_end, 0).unwrap();
+    assert_eq!(advanced, capture(&df, &node, warm_end).unwrap());
+    let (warm_live, live, _) = replay_live(&df, &node, &checkpoint, warm_end, 0).unwrap();
+    assert_eq!(live, volas_directive::exec::initial_state(&df, &node, warm_end));
+    for values in [warm, warm_live] {
+        assert_eq!(values.len(), warm_end - end);
+        assert!(values.to_f64_vec().iter().all(|x| x.is_nan()));
+    }
 
     let (tail, seeded) = replay(&df, &node, &checkpoint, df.height(), 0).unwrap();
     assert!(seeded.state.is_some());

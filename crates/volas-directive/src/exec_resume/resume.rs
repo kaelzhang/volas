@@ -166,8 +166,7 @@ fn resume_rows(
             if prefix == super::prefix::Use::Preserve {
                 return mavp.resume_preserved(&real, &periods, prev_state, from_row, out);
             }
-            let selected = mavp.for_values(prev_state, periods.get(from_row..)?)?;
-            mavp.resume(&real, &periods, ops.origin(), &selected, from_row, out)
+            mavp.resume_values(&real, &periods, prev_state, from_row, out)
         }
         ("crsi", _) => ind::crsi_resume(&close().ok()?, arg_usize(args, 0), arg_usize(args, 1), arg_usize(args, 2), from_row, prev_state, out),
         ("stoch_momentum", sub) => ind::stoch_momentum_resume(

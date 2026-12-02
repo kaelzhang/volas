@@ -4,9 +4,13 @@
 //! period starts by replaying its input from the history's start. Before that
 //! history is discarded, a checkpoint instead saves enough to start every
 //! possible recursion: the kernel words per period and one shared input tail.
+//! Before the common seed row, the complete inputs alone are sufficient.
 //! Replay from the checkpoint can then admit a period never selected before it.
 //!
 //! Recursive state: `[rows seen, tail length, tail..., (period, kernel...)...]`.
+//! In a boundary before warm-up, the tail contains all complete prices and
+//! there are no entries. An empty boundary uses a negative zero tail length
+//! to distinguish it from an empty live cursor.
 //! A sealed entry's period is negative until selected; live states store only
 //! selected periods. Period one reads the input directly. Every other MAMA
 //! period has the same recursion and shares one entry.
@@ -135,7 +139,7 @@ impl Mavp {
 
     /// A value replay only advances stages that it will use. The boundary
     /// keeps its untouched dormant seeds for future replays or compactions.
-    pub(super) fn for_values(&self, words: &[f64], periods: &[f64]) -> Option<Vec<f64>> {
+    fn for_values(&self, words: &[f64], periods: &[f64]) -> Option<Vec<f64>> {
         let seen = decode_state_count(*words.first()?)?;
         let requested: std::collections::BTreeSet<_> = self.requested(seen, periods).collect();
         self.retain(words, |period| period > 0.0 || requested.contains(&(-period as usize)))
@@ -190,7 +194,61 @@ impl Mavp {
     }
 
     pub(super) fn seal(&self, real: &[f64], periods: &[f64]) -> Option<Vec<f64>> {
+        if real.len() < self.lookback {
+            return Some(Self::warm_checkpoint(&[], real));
+        }
         self.advance_boundary(real, periods, None)
+    }
+
+    fn warm_checkpoint(history: &[f64], real: &[f64]) -> Vec<f64> {
+        let seen = history.len() + real.len();
+        let mut words = Vec::with_capacity(HEADER + seen);
+        words.extend([seen as f64, Self::warm_tail_word(seen)]);
+        words.extend_from_slice(history);
+        words.extend_from_slice(real);
+        words
+    }
+
+    fn warm_tail_word(seen: usize) -> f64 {
+        if seen == 0 { -0.0 } else { seen as f64 }
+    }
+
+    fn is_warm_checkpoint(&self, words: &[f64]) -> bool {
+        let [seen, tail, prices @ ..] = words else { return false; };
+        prices.len() < self.lookback && *seen == prices.len() as f64
+            && tail.to_bits() == Self::warm_tail_word(prices.len()).to_bits()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resume_warm(
+        &self, real: &[f64], periods: &[f64], state: &[f64], from: usize,
+        mode: super::prefix::Use, out: &mut Vec<f64>,
+    ) -> Option<Vec<f64>> {
+        let (at, _) = self.layout(state)?;
+        let history = &state[HEADER..at];
+        let periods = periods.get(from..real.len())?;
+        let real = real.get(from..)?;
+        let seen = history.len() + real.len();
+        if seen < self.lookback {
+            out.resize(out.len() + real.len(), f64::NAN);
+            return Some(match mode {
+                super::prefix::Use::Preserve => Self::warm_checkpoint(history, real),
+                super::prefix::Use::Values => vec![seen as f64, 0.0],
+            });
+        }
+        let real = [history, real].concat();
+        // Period requests before the common seed row never select a stage.
+        let mut requests = Vec::with_capacity(seen);
+        requests.resize(history.len(), 0.0);
+        requests.extend_from_slice(periods);
+        let pass = self.recursive_pass(&real, &requests, 0, &[])?;
+        let next = match mode {
+            super::prefix::Use::Preserve => self.advance_boundary(&real, &requests, None)?,
+            super::prefix::Use::Values => pass.after,
+        };
+        out.extend_from_slice(&pass.values[history.len()..]);
+        Some(next)
     }
 
     fn boundary_periods(&self) -> std::ops::RangeInclusive<usize> {
@@ -252,6 +310,9 @@ impl Mavp {
     /// Boundary replay needs all terminal states, but only requested averages
     /// produce values for the caller (including a parent node in a chain).
     pub(super) fn resume_preserved(&self, real: &[f64], periods: &[f64], state: &[f64], from: usize, out: &mut Vec<f64>) -> Option<Vec<f64>> {
+        if self.is_warm_checkpoint(state) {
+            return self.resume_warm(real, periods, state, from, super::prefix::Use::Preserve, out);
+        }
         let (at, stride) = self.layout(state)?;
         let entries = state[at..].chunks_exact(stride);
         let range = self.boundary_periods();
@@ -268,6 +329,14 @@ impl Mavp {
         let next = self.advance_boundary(real, periods, Some(state))?;
         self.recursive_resume(real, periods, &selected, 0, out)?;
         Some(next)
+    }
+
+    pub(super) fn resume_values(&self, real: &[f64], periods: &[f64], state: &[f64], from: usize, out: &mut Vec<f64>) -> Option<Vec<f64>> {
+        if self.is_warm_checkpoint(state) {
+            return self.resume_warm(real, periods, state, from, super::prefix::Use::Values, out);
+        }
+        let selected = self.for_values(state, periods.get(from..)?)?;
+        self.recursive_resume(real, periods, &selected, from, out)
     }
 
     /// The batch kernel publishes compact snapshots for the requested live stages.
@@ -537,6 +606,18 @@ mod tests {
             assert_eq!(out, pass.values[150..]);
             assert_eq!(mavp.live(&advanced).as_deref(), Some(pass.after.as_slice()));
         }
+    }
+
+    #[test]
+    fn a_live_mavp_without_complete_rows_does_not_carry_boundary_seeds() {
+        let mavp = Mavp::new(&[2, 10, 1].map(ArgValue::Usize));
+        let empty = mavp.state(&[], &[], 0).unwrap();
+        let real = [101.0];
+        let periods = [2.0];
+        let mut values = Vec::new();
+        let resumed = mavp.resume_preserved(&real, &periods, &empty, 0, &mut values).unwrap();
+        assert_eq!(resumed, mavp.state(&real, &periods, 0).unwrap());
+        assert!(values[0].is_nan());
     }
 
     #[test]
