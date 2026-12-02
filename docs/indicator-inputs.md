@@ -192,7 +192,11 @@ So `ma`, `wma`, `trima`, `cci`, `boll` / `bbw`, `stddev`, `var`, `correl`, `beta
 scaled by their degree; `stddev` is a number where `var` itself overflows (`inf`) or
 underflows; `correl` does not depend on either input's scale. The window API
 (`rolling` / `expanding` `var` / `std` / `sem` / `skew` / `kurt`, `ewm` `var` / `std` / `cov` / `corr`)
-and the whole-column `std` / `sem` / `skew` / `kurt` follow the same rule.
+and the whole-column `var` / `std` / `sem` / `skew` / `kurt` / `cov` / `corr`
+follow the same rule for finite inputs. Whole-column covariance scales each
+side over the retained pairs and restores the product scale after dividing by
+the degrees of freedom. Whole-column variance and covariance skip NaN and
+return NaN when a retained input is infinite.
 
 Directive windows recover when the product used to centre a moment overflows, even
 if the accumulated sums fit in float64. Two identical nonconstant return series
