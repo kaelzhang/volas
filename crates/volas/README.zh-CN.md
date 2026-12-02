@@ -79,6 +79,8 @@ Rust 归约接纳保存不可变位置切片或拥有型 Range，不能依赖任
 
 `DataFrame::set_computed_column` 一次安装列值和 computed 身份；`FoldLayout::admit_cached` 一次选择并接纳缓存 schema，`AdmittedBar::prepare_append_cached` / `prepare_checkpoint` 返回持有目标独占借用的提交计划。列值缓冲区和 validity 的增长容量先准备完毕，随后才发布索引、替换值和缓存游标。
 
+`DataFrame::set_computed` 只标记已有列，传入未知列名时保持 frame 原样。通过 `with_continuation` 恢复计算列身份会使旧的 fold 布局失效。`check_forming_fold`、`check_refold` 和 `refold_forming_row` 要求目标为最后一行。`PeriodAggregate::restart_bar` 要求沿用当前聚合器的列名、列顺序、dtype 和聚合操作。
+
 ### 缺失值(NA)
 
 单元格的缺失与其取值无关。浮点列用 `NaN` 作为 NA 标记；整数 / 布尔 / 字符串列携带一个显式的有效性掩码（validity mask）。可以用可选单元格构造（`Column::i64_from_options` / `bool_from_options` / `str_from_options`），也可以用取值加掩码经受检的 `Column::i64_with` / `i32_with` / `bool_with` / `str_with` 构造（掩码长度不符是错误）。用 `is_valid` 逐单元格检查缺失，用 `null_count` 计数。

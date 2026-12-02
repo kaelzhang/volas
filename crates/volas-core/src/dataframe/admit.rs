@@ -461,8 +461,8 @@ impl DataFrame {
         Ok(())
     }
 
-    /// Admit the complete position plan against this exact destination before a
-    /// forming-row fold. The returned plan cannot land on another frame.
+    /// Admit the complete position plan for folding this frame's last row.
+    /// The returned plan cannot land on another frame.
     pub fn check_forming_fold<'a>(&'a mut self, row: usize, src: &'a DataFrame, src_row: usize, ops: &'a [(usize, usize, CombineOp)]) -> Result<FormingFold<'a>> {
         self.check_fold_positions(row, src, Some(src_row), ops)?;
         Ok(FormingFold { frame: self, row, source: src, source_row: src_row, ops })
@@ -634,7 +634,7 @@ impl DataFrame {
         Ok(())
     }
 
-    /// Re-cumulate the forming aggregate at `row` from all of `src`'s rows, in place, per
+    /// Re-cumulate the forming aggregate at the last row from all of `src`'s rows, in place, per
     /// the fold plan `ops` (as [`fold_forming_row`](Self::fold_forming_row)), one pass
     /// per column ([`Column::reduce_into`]) — exactly the batch reduce of the period,
     /// with no allocation. Used when a bar already folded in is re-sent with new values
@@ -669,8 +669,8 @@ impl DataFrame {
         Ok(())
     }
     fn check_fold_positions(&self, row: usize, src: &DataFrame, src_row: Option<usize>, ops: &[(usize, usize, CombineOp)]) -> Result<()> {
-        if row >= self.height || src_row.is_some_and(|r| r >= src.height) {
-            return Err(VolasError::Shape("fold row position out of bounds".into()));
+        if self.height.checked_sub(1) != Some(row) || src_row.is_some_and(|r| r >= src.height) {
+            return Err(VolasError::Shape("fold requires the last target row and an in-bounds source row".into()));
         }
         for (i, &(dst, from, _)) in ops.iter().enumerate() {
             if dst >= self.width() || from >= src.width() || ops[..i].iter().any(|&(previous, _, _)| previous == dst) {

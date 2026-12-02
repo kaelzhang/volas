@@ -373,11 +373,16 @@ impl Index {
     }
 
     /// The label at position `i` (for membership tests like `drop`).
+    ///
+    /// Panics if `i` is outside the index.
     pub fn label_at(&self, i: usize) -> Label {
         #[cfg(test)]
         tests_cost::record_label_read();
         match &self.kind {
-            IndexKind::Range { start, .. } => Label::I64(start + i as i64),
+            IndexKind::Range { start, len } => {
+                assert!(i < *len, "index position out of bounds");
+                Label::I64(start + i as i64)
+            }
             IndexKind::Int64(v) => Label::I64(v[i]),
             IndexKind::Datetime(v, _) => Label::I64(v[i]),
             IndexKind::Str(v) => Label::Str(v.get(i).to_owned()),

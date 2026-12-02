@@ -521,7 +521,7 @@ impl<T: Float> Buffer<T> {
         let input_before = self.input.get() & !TESTED_FLOOR;
         // The rows from the lowest written position on are the ones a write touches.
         let from = positions.iter().copied().min().unwrap_or(self.len);
-        let w = self.writable(from);
+        let w = self.tail_mut(from);
         // Inspect the old cells before any write: a repeated position may hold a
         // temporary NaN which a later write removes, without touching an old NaN.
         let covered_nan = before == SOME_NAN
