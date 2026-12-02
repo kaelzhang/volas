@@ -1,0 +1,228 @@
+//! Relative Vigor Index and its signal, with batch continuation states.
+
+use super::{resume, tiny_ratio, wide_window_means};
+use crate::missing;
+use crate::range::{Wide, wide_average};
+use crate::raw::kernels;
+
+/// 4-bar symmetric weighted MA, weights `[1, 2, 2, 1] / 6` (newest first); NaN until 3 prior
+/// bars exist. The RVI numerator / denominator / signal smoother.
+fn swma4_signal(mut line: Vec<f64>, bounded: bool, first_ready: usize) -> Vec<f64> {
+    if !bounded {
+        let rows = |i: usize| resume::swma4_rows(|j| line[j], i);
+        let mut out = crate::range::compose_rows(line.len(), 3, |i| resume::swma4_mean(rows(i), f64::is_finite));
+        let first = first_ready.min(out.len());
+        if volas_core::missing::any_missing(&out[first..]) {
+            crate::range::settle(&mut out, first, |i| resume::swma4_wide(rows(i)));
+        }
+        return out;
+    }
+
+    // Opposite non-finite operands make the sum NaN. Finite inputs cannot
+    // overflow in this path, so a symmetric result only needs the NaN test.
+    let mean = |rows| resume::swma4_mean(rows, |value| !value.is_nan());
+    // Read the history before overwriting the rightmost four outputs.
+    let mut end = line.len();
+    while end >= 7 {
+        let start = end - 4;
+        let rows = &line[start - 3..end];
+        let out = std::array::from_fn::<_, 4, _>(|i| {
+            mean([rows[i + 3], rows[i + 2], rows[i + 1], rows[i]])
+        });
+        line[start..end].copy_from_slice(&out);
+        end = start;
+    }
+    for i in (3..end).rev() {
+        line[i] = mean(resume::swma4_rows(|j| line[j], i));
+    }
+    line[..3.min(end)].fill(f64::NAN);
+    line
+}
+
+/// Relative Vigor Index = `SMAₙ(swma4(C − O)) / SMAₙ(swma4(H − L))`.
+/// Source: Fidelity / MetaTrader — Relative Vigor Index.
+pub fn relative_vigor(
+    open: &[f64],
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    n: usize,
+    origin: usize,
+) -> Vec<f64> {
+    relative_vigor_pass(open, high, low, close, n, origin, &mut ())
+}
+
+/// Batch computation with terminal-state publication.
+pub fn relative_vigor_pass<S: crate::pass::StateSink>(open: &[f64],
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    n: usize,
+    origin: usize, states: &mut S) -> Vec<f64> {
+    relative_vigor_pass_with(open, high, low, close, n, origin, false, states)
+}
+
+/// Batch pass whose original prices are inside the magnitude band when `bounded` is true.
+#[allow(clippy::too_many_arguments)]
+pub fn relative_vigor_pass_with<S: crate::pass::StateSink>(open: &[f64],
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    n: usize,
+    origin: usize, bounded: bool, states: &mut S) -> Vec<f64> {
+    relative_vigor_batch([open, high, low, close], n, origin, Some(bounded), false, states)
+}
+
+/// Materialize an RVI line and its continuation states. A decided band keeps
+/// the caller's guarantee or general arithmetic. An undecided frame band
+/// is checked while forming the two series of price differences.
+#[doc(hidden)]
+pub fn relative_vigor_batch(prices: [&[f64]; 4], n: usize, origin: usize, band: Option<bool>,
+    signal: bool, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+    if !signal {
+        return rvi_line(prices, n, origin, band, states).0;
+    }
+    let mut stage = states.child();
+    let (rvi, bounded) = rvi_line(prices, n, origin, band, &mut stage);
+    let len = rvi.len();
+    states.compose(len, &[&stage], |end, out| out.extend_from_slice(&rvi[end.saturating_sub(3)..end]));
+    // In-band prices are multiples of 2^-452. A four-bar mean lies
+    // on a grid of 2^-507 and the SMA divides by at most 2^64.
+    // A finite quotient fits below 2^980 even with six units of
+    // signal weight. A non-finite quotient needs no range recovery.
+    swma4_signal(rvi, bounded, n.saturating_add(5))
+}
+
+fn rvi_line(prices: [&[f64]; 4], n: usize,
+    origin: usize, band: Option<bool>, states: &mut impl crate::pass::StateSink) -> (Vec<f64>, bool) {
+    let (mut terms, bounded) = rvi_differences(prices, band);
+    if bounded {
+        smooth_differences::<true>(&mut terms);
+    } else {
+        smooth_differences::<false>(&mut terms);
+    }
+    let line = if bounded {
+        kernels::sma_internal_pair(&terms, n, origin, 3, states, |[a, b]| a / b)
+    } else {
+        let means = kernels::sma_internal_pair(&terms, n, origin, 3, states, |pair| pair);
+        rvi_settle(means, prices, n)
+    };
+    (line, bounded)
+}
+
+fn smooth_differences<const FINITE: bool>(terms: &mut [[f64; 2]]) {
+    for i in (3..terms.len()).rev() {
+        terms[i] = std::array::from_fn(|part| {
+            let rows = resume::swma4_rows(|j| terms[j][part], i);
+            let mean = resume::swma4_mean(rows, |value| FINITE || value.is_finite());
+            if FINITE || mean.is_finite() { mean } else { resume::swma4_wide(rows) }
+        });
+    }
+    let first = terms.len().min(3);
+    terms[..first].fill([f64::NAN; 2]);
+}
+
+/// The difference pass already reads every price. Learn the range proof there
+/// and only revisit an IEEE difference that might read a non-finite price.
+fn rvi_differences([open, high, low, close]: [&[f64]; 4], band: Option<bool>) -> (Vec<[f64; 2]>, bool) {
+    let len = close.len();
+    let rows = close.iter().zip(&open[..len]).zip(&high[..len]).zip(&low[..len]);
+    if let Some(bounded) = band {
+        let diffs = rows.map(|(((&c, &o), &h), &l)| {
+            let [co, hl] = [c - o, h - l];
+            if bounded { [co, hl] } else { [missing::term(&[c, o], co), missing::term(&[h, l], hl)] }
+        }).collect();
+        return (diffs, bounded);
+    }
+
+    use volas_core::missing::{INPUT_MAGNITUDE_FLOOR as FLOOR, INPUT_MAGNITUDE_LIMIT as LIMIT};
+    let outside = |x: f64| {
+        let mag = x.to_bits() & i64::MAX as u64;
+        if mag.wrapping_sub(FLOOR.to_bits()) > LIMIT.to_bits() - FLOOR.to_bits() { mag } else { 0 }
+    };
+    let mut outside_band = 0;
+    let mut diffs = Vec::with_capacity(len);
+    diffs.extend(rows.map(|(((&c, &o), &h), &l)| {
+        outside_band |= outside(c) | outside(o) | outside(h) | outside(l);
+        [c - o, h - l]
+    }));
+    if outside_band != 0 && volas_core::missing::any_missing(diffs.as_flattened()) {
+        settle_differences(&mut diffs, [open, high, low, close]);
+    }
+    (diffs, outside_band == 0)
+}
+
+#[cold]
+#[inline(never)]
+fn settle_differences(diffs: &mut [[f64; 2]], [open, high, low, close]: [&[f64]; 4]) {
+    for (i, [co, hl]) in diffs.iter_mut().enumerate() {
+        *co = missing::term(&[close[i], open[i]], *co);
+        *hl = missing::term(&[high[i], low[i]], *hl);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn rvi_settle(means: Vec<[f64; 2]>, prices: [&[f64]; 4], n: usize) -> Vec<f64> {
+    means.into_iter().enumerate().map(|(i, pair)| rvi_ratio(pair, prices, n, i)).collect()
+}
+
+#[inline]
+pub(super) fn rvi_ratio([num, den]: [f64; 2], [open, high, low, close]: [&[f64]; 4], n: usize, row: usize) -> f64 {
+    if num.is_finite() && den.is_finite() {
+        return if tiny_ratio(num, den) && n > 0 && row + 1 >= n.saturating_add(3) {
+            rvi_small([open, high, low, close], n, row)
+        } else { num / den };
+    }
+    let [num, den] = wide_window_means(n, row, 3, |i, scale| {
+        let diff = |l: f64, r: f64| missing::term(&[l, r], l * scale - r * scale);
+        [resume::swma4_at(|j| diff(close[j], open[j]), i),
+         resume::swma4_at(|j| diff(high[j], low[j]), i)]
+    });
+    num / den
+}
+
+#[cold]
+fn rvi_small([open, high, low, close]: [&[f64]; 4], n: usize, row: usize) -> f64 {
+    let sum = |left: &[f64], right: &[f64]| {
+        let weights = [1.0, 2.0, 2.0, 1.0];
+        let window = row + 1 - n..=row;
+        wide_average(window.flat_map(|i| weights.into_iter().enumerate().map(move |(lag, weight)| {
+            Wide::difference(left[i - lag], right[i - lag]).mul(Wide::of(weight))
+        })), 1)
+    };
+    sum(close, open).div(sum(high, low)).value()
+}
+
+/// RVI signal line = `swma4(RVI)`. Source: Fidelity / MetaTrader — Relative Vigor Index.
+pub fn relative_vigor_signal(
+    open: &[f64],
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    n: usize,
+    origin: usize,
+) -> Vec<f64> {
+    relative_vigor_signal_pass(open, high, low, close, n, origin, &mut ())
+}
+
+/// Batch computation with terminal-state publication.
+pub fn relative_vigor_signal_pass<S: crate::pass::StateSink>(open: &[f64],
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    n: usize,
+    origin: usize, states: &mut S) -> Vec<f64> {
+    relative_vigor_signal_pass_with(open, high, low, close, n, origin, false, states)
+}
+
+/// Batch pass with its original prices known bounded when `bounded` is true.
+#[allow(clippy::too_many_arguments)]
+pub fn relative_vigor_signal_pass_with<S: crate::pass::StateSink>(open: &[f64],
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    n: usize,
+    origin: usize, bounded: bool, states: &mut S) -> Vec<f64> {
+    relative_vigor_batch([open, high, low, close], n, origin, Some(bounded), true, states)
+}

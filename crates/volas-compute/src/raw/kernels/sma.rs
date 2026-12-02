@@ -1,5 +1,5 @@
 //! Simple moving average batch and continuation rows share one guarded slide.
-use crate::accum::Csum;
+use crate::accum::{Csum, CsumPair};
 use crate::guard::{Order, Slide, Window};
 
 /// Simple moving average (a window is valid only when fully populated). Row 0 is at
@@ -129,50 +129,67 @@ pub(crate) fn sma_append_zero_state(out: &mut Vec<f64>, period: usize, origin: u
 }
 
 volas_core::fma_dispatch! {
-/// Two internal SMAs with the same known leading NaN prefix.
-pub(crate) fn sma_internal_pair(
-    terms: [&[f64]; 2], period: usize, origin: usize, first: usize,
-) -> Vec<[f64; 2]> {
-    let [left, right] = terms;
-    let len = left.len();
-    if period == 0 || period > len.saturating_sub(first) {
-        return vec![[f64::NAN; 2]; len];
+/// Project two internal SMAs with the same known leading NaN prefix.
+#[inline(never)]
+pub(crate) fn sma_internal_pair[S: crate::pass::StateSink, T: Copy, P: Fn([f64; 2]) -> T]::[S, T, P](
+    terms: &[[f64; 2]], period: usize, origin: usize, first: usize,
+    states: &mut S, project: P,
+) -> Vec<T> {
+    let len = terms.len();
+    if period == 0 || period > len || len <= first {
+        return sma_pair_checked(terms, period, origin, states, project);
     }
     let divisor = period as f64;
-    let ready = first + period;
+    let ready = first + (period - 1).min(len - first);
     let mut out = Vec::with_capacity(len);
-    out.resize(ready - 1, [f64::NAN; 2]);
-    let (mut a, mut b) = (Csum::default(), Csum::default());
-    for (&x, &y) in left[first..ready].iter().zip(&right[first..ready]) {
-        a.add(x);
-        b.add(y);
-    }
-    out.push([a.mean(divisor), b.mean(divisor)]);
-    let entering = left[ready..].iter().zip(&right[ready..]);
-    let leaving = left[first..].iter().zip(&right[first..]);
-    for ((&x, &y), (&old_x, &old_y)) in entering.zip(leaving) {
-        a.add(x);
-        b.add(y);
-        a.sub(old_x);
-        b.sub(old_y);
-        out.push([a.mean(divisor), b.mean(divisor)]);
+    out.resize(ready, project([f64::NAN; 2]));
+    let mut sum = CsumPair::default();
+    let mut from = first;
+    while from < len {
+        let end = states.next_end(from + 1, len);
+        let warm = (ready + 1).min(end).max(from);
+        for &row in &terms[from..warm] {
+            sum.add(row);
+        }
+        if from <= ready && ready < end {
+            out.push(project(sum.mean(divisor)));
+        }
+        if warm < end {
+            let entering = &terms[warm..end];
+            let leaving = &terms[warm - period..end - period];
+            out.extend(entering.iter().zip(leaving).map(|(&add, &drop)| {
+                sum.add(add);
+                sum.sub(drop);
+                project(sum.mean(divisor))
+            }));
+        }
+        states.record(end - 1, len, |out| {
+            for component in sum.components() {
+                append_clean_state(out, component, period, origin, end, first);
+            }
+        });
+        from = end;
     }
     // Exactness is sticky. A missing, overflowing or inexact sum requires
     // the independent passes' established recovery on each component.
-    if a.is_exact() && b.is_exact() {
+    if sum.is_exact() {
         out
     } else {
-        sma_pair_checked([left, right], period, origin)
+        sma_pair_checked(terms, period, origin, states, project)
     }
 }
 }
 
 #[cold]
 #[inline(never)]
-fn sma_pair_checked([left, right]: [&[f64]; 2], period: usize, origin: usize) -> Vec<[f64; 2]> {
-    let left = sma_internal(left, period, origin);
-    let right = sma_internal(right, period, origin);
-    left.into_iter().zip(right).map(|(a, b)| [a, b]).collect()
+fn sma_pair_checked<S: crate::pass::StateSink, T>(terms: &[[f64; 2]], period: usize, origin: usize, states: &mut S, project: impl Fn([f64; 2]) -> T) -> Vec<T> {
+    states.restart();
+    let (mut a, mut b) = (states.child(), states.child());
+    let (left, right): (Vec<_>, Vec<_>) = terms.iter().map(|&[a, b]| (a, b)).unzip();
+    let left = sma_internal_pass(&left, period, origin, &mut a);
+    let right = sma_internal_pass(&right, period, origin, &mut b);
+    states.compose(left.len(), &[&a, &b], |_, _| {});
+    left.into_iter().zip(right).map(|(a, b)| project([a, b])).collect()
 }
 
 #[cold]

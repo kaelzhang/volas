@@ -9,6 +9,7 @@ use crate::range::{Total, Wide, wide_average};
 use crate::raw::kernels;
 
 mod resume;
+mod rvi;
 mod levels;
 mod swing;
 mod squeeze;
@@ -16,13 +17,8 @@ pub use levels::*;
 pub use swing::*;
 pub use squeeze::*;
 pub use resume::*;
+pub use rvi::*;
 use resume::{br_terms, vr_volumes};
-
-/// Rolling `n`-window sum that skips a leading-NaN prefix — so a series with an undefined
-/// first bar (`tr`, prev-close diffs) sums from its first finite value — via `sma * n`.
-fn rolling_mean(x: &[f64], n: usize, origin: usize) -> Vec<f64> {
-    kernels::sma_internal(x, n, origin)
-}
 
 /// The ratio `Σa / Σb` of two `n`-bar window sums read as their means `a`, `b` times
 /// `n` (the SMA's sum), with the sums fitted into
@@ -69,12 +65,24 @@ pub fn vortex(high: &[f64], low: &[f64], close: &[f64], n: usize, plus: bool, or
 /// Vortex from prices with an optional proof that inputs are finite.
 pub fn vortex_with([high, low, close]: [&[f64]; 3], n: usize, plus: bool, origin: usize, complete: bool) -> Vec<f64> {
     let len = high.len();
-    let tr = super::tr_with(high, low, close, complete); // NaN at bar 0
     let (current, prior) = if plus { (high, low) } else { (low, high) };
-    let vm = missing::map_terms(len, 1, complete,
-        |i| [current[i], prior[i - 1]], |_, [a, b]| (a - b).abs());
-    let means = kernels::sma_internal_pair([&vm, &tr], n, origin, 1);
-    if !normal_ratio_operands(&means, n) && !vortex_terms_in_range(&vm, &tr) {
+    let mut terms = Vec::with_capacity(len);
+    if len != 0 {
+        terms.push([f64::NAN; 2]);
+    }
+    if complete {
+        terms.extend((1..len).map(|i| [
+            (current[i] - prior[i - 1]).abs(),
+            super::tr_value([high[i], low[i], close[i - 1]]),
+        ]));
+    } else {
+        terms.extend((1..len).map(|i| [
+            vortex_movement(high, low, i, plus, 1.0),
+            super::tr_at(high, low, close, i),
+        ]));
+    }
+    let means = kernels::sma_internal_pair(&terms, n, origin, 1, &mut (), |pair| pair);
+    if !normal_ratio_operands(&means, n) && !vortex_terms_in_range(&terms) {
         return vortex_settle(means, [high, low, close], n, plus);
     }
     means.into_iter().map(|[vm, tr]| sum_ratio(vm, tr, n)).collect()
@@ -82,11 +90,11 @@ pub fn vortex_with([high, low, close]: [&[f64]; 3], n: usize, plus: bool, origin
 
 #[cold]
 #[inline(never)]
-fn vortex_terms_in_range(vm: &[f64], tr: &[f64]) -> bool {
+fn vortex_terms_in_range(terms: &[[f64; 2]]) -> bool {
     // Both terms are nonnegative. If all nonzero terms are in this band, a
     // usize-sized window cannot overflow its sum or round a positive mean
     // to a subnormal. Two zero means then describe a genuinely flat window.
-    [vm, tr].into_iter().all(|x| crate::range::within(&x[1..], -900, 900))
+    crate::range::within(terms[1..].as_flattened(), -900, 900)
 }
 
 #[cold]
@@ -140,9 +148,18 @@ pub fn brar_br(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize
 }
 
 fn brar(len: usize, n: usize, origin: usize, start: usize, terms: impl Fn(usize, f64) -> [f64; 2]) -> Vec<f64> {
-    let (up, down): (Vec<_>, Vec<_>) = (0..len).map(|i| terms(i, 1.0).into()).unzip();
-    let (up, down) = (rolling_mean(&up, n, origin), rolling_mean(&down, n, origin));
-    up.iter().zip(&down).enumerate().map(|(i, (&a, &b))| {
+    let inputs: Vec<_> = (0..len).map(|i| terms(i, 1.0)).collect();
+    let means = kernels::sma_internal_pair(&inputs, n, origin, start, &mut (), |pair| pair);
+    if normal_ratio_operands(&means, start.saturating_add(n.saturating_sub(1))) {
+        return means.into_iter().map(|[a, b]| sum_ratio(a, b, n) * 100.0).collect();
+    }
+    brar_settle(means, n, start, terms)
+}
+
+#[cold]
+#[inline(never)]
+fn brar_settle(means: Vec<[f64; 2]>, n: usize, start: usize, terms: impl Fn(usize, f64) -> [f64; 2]) -> Vec<f64> {
+    means.into_iter().enumerate().map(|(i, [a, b])| {
         if tiny_ratio(a, b) && n > 0 && i + 1 >= n && i + 1 - n >= start {
             return ratio_of_terms(i + 1 - n..=i, 100.0, |j| terms(j, 1.0));
         }
@@ -277,135 +294,6 @@ pub fn coppock_pass_with<S: crate::pass::StateSink>(close: &[f64], w: usize, roc
         |i| [close[i], close[i - roc_long], close[i - roc_short]],
         |_, [c, long, short]| super::momentum::unguarded_roc_value(c, long) + super::momentum::unguarded_roc_value(c, short));
     super::wma_pass(&sum, w, origin, states)
-}
-
-/// 4-bar symmetric weighted MA, weights `[1, 2, 2, 1] / 6` (newest first); NaN until 3 prior
-/// bars exist. The RVI numerator / denominator / signal smoother.
-fn swma4(x: &[f64], bounded: bool, first_ready: usize) -> Vec<f64> {
-    let rows = |i: usize| resume::swma4_rows(|j| x[j], i);
-    let mut out = crate::range::compose_rows(x.len(), 3, |i| resume::swma4_mean(rows(i)));
-    // During warm-up a NaN operand already determines the IEEE result. Only
-    // later rows can need recovery from overflow on four finite operands.
-    let first = first_ready.min(out.len());
-    if !bounded && volas_core::missing::any_missing(&out[first..]) {
-        crate::range::settle(&mut out, first, |i| resume::swma4_wide(rows(i)));
-    }
-    out
-}
-
-/// Relative Vigor Index = `SMAₙ(swma4(C − O)) / SMAₙ(swma4(H − L))`.
-/// Source: Fidelity / MetaTrader — Relative Vigor Index.
-pub fn relative_vigor(
-    open: &[f64],
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    n: usize,
-    origin: usize,
-) -> Vec<f64> {
-    relative_vigor_pass(open, high, low, close, n, origin, &mut ())
-}
-
-/// Batch computation with terminal-state publication.
-pub fn relative_vigor_pass<S: crate::pass::StateSink>(open: &[f64],
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    n: usize,
-    origin: usize, states: &mut S) -> Vec<f64> {
-    relative_vigor_pass_with(open, high, low, close, n, origin, false, states)
-}
-
-/// Batch pass whose original prices are inside the magnitude band when `bounded` is true.
-#[allow(clippy::too_many_arguments)]
-pub fn relative_vigor_pass_with<S: crate::pass::StateSink>(open: &[f64],
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    n: usize,
-    origin: usize, bounded: bool, states: &mut S) -> Vec<f64> {
-    let len = close.len();
-    let differences = |left: &[f64], right: &[f64]| {
-        let rows = left[..len].iter().zip(&right[..len]);
-        if bounded { rows.map(|(&l, &r)| l - r).collect::<Vec<_>>() }
-        else { rows.map(|(&l, &r)| missing::term(&[l, r], l - r)).collect() }
-    };
-    let co = differences(close, open);
-    let hl = differences(high, low);
-    let (mut a, mut b) = (states.child(), states.child());
-    let num = kernels::sma_internal_pass(&swma4(&co, bounded, 3), n, origin, &mut a);
-    let den = kernels::sma_internal_pass(&swma4(&hl, bounded, 3), n, origin, &mut b);
-    states.compose(len, &[&a, &b], |_, _| {});
-    if bounded {
-        (0..len).map(|i| num[i] / den[i]).collect()
-    } else {
-        (0..len).map(|i| rvi_ratio([num[i], den[i]], [open, high, low, close], n, i)).collect()
-    }
-}
-
-#[inline]
-fn rvi_ratio([num, den]: [f64; 2], [open, high, low, close]: [&[f64]; 4], n: usize, row: usize) -> f64 {
-    if num.is_finite() && den.is_finite() {
-        return if tiny_ratio(num, den) && n > 0 && row + 1 >= n.saturating_add(3) {
-            rvi_small([open, high, low, close], n, row)
-        } else { num / den };
-    }
-    let [num, den] = wide_window_means(n, row, 3, |i, scale| {
-        let diff = |l: f64, r: f64| missing::term(&[l, r], l * scale - r * scale);
-        [resume::swma4_at(|j| diff(close[j], open[j]), i),
-         resume::swma4_at(|j| diff(high[j], low[j]), i)]
-    });
-    num / den
-}
-
-#[cold]
-fn rvi_small([open, high, low, close]: [&[f64]; 4], n: usize, row: usize) -> f64 {
-    let sum = |left: &[f64], right: &[f64]| {
-        let weights = [1.0, 2.0, 2.0, 1.0];
-        let window = row + 1 - n..=row;
-        wide_average(window.flat_map(|i| weights.into_iter().enumerate().map(move |(lag, weight)| {
-            Wide::difference(left[i - lag], right[i - lag]).mul(Wide::of(weight))
-        })), 1)
-    };
-    sum(close, open).div(sum(high, low)).value()
-}
-
-/// RVI signal line = `swma4(RVI)`. Source: Fidelity / MetaTrader — Relative Vigor Index.
-pub fn relative_vigor_signal(
-    open: &[f64],
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    n: usize,
-    origin: usize,
-) -> Vec<f64> {
-    relative_vigor_signal_pass(open, high, low, close, n, origin, &mut ())
-}
-
-/// Batch computation with terminal-state publication.
-pub fn relative_vigor_signal_pass<S: crate::pass::StateSink>(open: &[f64],
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    n: usize,
-    origin: usize, states: &mut S) -> Vec<f64> {
-    relative_vigor_signal_pass_with(open, high, low, close, n, origin, false, states)
-}
-
-/// Batch pass with its original prices known bounded when `bounded` is true.
-#[allow(clippy::too_many_arguments)]
-pub fn relative_vigor_signal_pass_with<S: crate::pass::StateSink>(open: &[f64],
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    n: usize,
-    origin: usize, bounded: bool, states: &mut S) -> Vec<f64> {
-    let mut stage = states.child();
-    let rvi = relative_vigor_pass_with(open, high, low, close, n, origin, bounded, &mut stage);
-    states.compose(close.len(), &[&stage], |end, out| out.extend_from_slice(&rvi[end.saturating_sub(3)..end]));
-    // The inner SMA starts no earlier than n+2, then the signal needs three
-    // more rows. The quotient itself can exceed any bound on the source prices.
-    swma4(&rvi, false, n.saturating_add(5))
 }
 
 /// DKX 多空线 = `WMA(MID, 20)`, `MID = (3·C + L + O + H) / 6`. The fixed 20-period linear

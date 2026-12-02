@@ -273,6 +273,49 @@ impl Csum {
     }
 }
 
+/// Two independent compensated sums with their words stored by component.
+/// Keeping lanes together lets the compiler share arithmetic instructions.
+#[derive(Default)]
+pub(crate) struct CsumPair {
+    sums: [f64; 2],
+    errors: [f64; 2],
+    inexact: [u64; 2],
+}
+
+impl CsumPair {
+    #[inline(always)]
+    pub(crate) fn add(&mut self, terms: [f64; 2]) {
+        for (k, term) in terms.into_iter().enumerate() {
+            let (sum, error, exact) = Csum::add_words(self.sums[k], self.errors[k], term);
+            self.sums[k] = sum;
+            self.errors[k] = error;
+            self.inexact[k] |= if exact { 0 } else { u64::MAX };
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn sub(&mut self, [a, b]: [f64; 2]) {
+        self.add([-a, -b]);
+    }
+
+    #[inline(always)]
+    pub(crate) fn mean(&self, n: f64) -> [f64; 2] {
+        std::array::from_fn(|k| mean_of_words(two_sum(self.sums[k], self.errors[k]), n))
+    }
+
+    pub(crate) fn is_exact(&self) -> bool {
+        (self.inexact[0] | self.inexact[1]) == 0
+    }
+
+    pub(crate) fn components(&self) -> [Csum; 2] {
+        std::array::from_fn(|k| Csum {
+            sum: self.sums[k],
+            comp: self.errors[k],
+            exact: self.inexact[k] == 0,
+        })
+    }
+}
+
 /// [`Csum::of_rows`]'s slow path: re-sum each inexact sum as an [`Exact`] expansion.
 #[cold]
 #[inline(never)]

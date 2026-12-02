@@ -556,7 +556,7 @@ pub fn swma_with(close: &[f64], bounded: bool) -> Vec<f64> {
 
 #[inline(always)]
 fn swma_mean(rows: [f64; 4]) -> f64 {
-    crate::range::symmetric_four_mean(rows, |[a, b, c, d]| a / 6.0 + b * 2.0 / 6.0 + c * 2.0 / 6.0 + d / 6.0)
+    crate::range::symmetric_four_mean(rows, |[a, b, c, d]| a / 6.0 + b * 2.0 / 6.0 + c * 2.0 / 6.0 + d / 6.0, f64::is_finite)
 }
 
 /// HMA's blend `2·WMA(n/2) − WMA(n)`, the one owner of it for the full computation and
