@@ -158,17 +158,81 @@ def test_a_non_native_uint64_past_int64_raises_overflow():
 
 # --- fill_into destinations ---------------------------------------------------------
 
+def strided(buffer, shape, strides):
+    """A writeable view of `buffer` stepping `strides` elements, started where every
+    element it reaches lies inside the buffer; returns the view and its start."""
+    start = -sum(min(0, (n - 1) * s) for n, s in zip(shape, strides) if n)
+    size = buffer.itemsize
+    view = np.lib.stride_tricks.as_strided(buffer[start:], shape=shape, strides=tuple(s * size for s in strides),
+                                           writeable=True)
+    return view, start
+
+
+def addresses(shape, strides, start):
+    """The buffer index of each cell of a 2-D view."""
+    rows, columns = (np.arange(n) * s for n, s in zip(shape, strides))
+    return start + np.add.outer(rows, columns)
+
+
 @pytest.mark.parametrize('dtype', ['float32', 'float64'])
-@pytest.mark.parametrize('strides', [(0, 1), (1, 1), (1, 0), (0, 0), (2, 3)])
+@pytest.mark.parametrize('strides', [(0, 1), (1, 1), (1, 0), (0, 0), (1, 2), (2, 4), (-1, 2), (1, -2), (-2, -4)])
 def test_fill_into_refuses_a_destination_with_aliased_cells(dtype, strides):
+    # each layout reaches one element through two indices (`(1, 2)`: cells (2, 0) and
+    # (0, 1) are both element 2)
     df = DataFrame({'a': [1.0, 2.0, 3.0], 'b': [4.0, 5.0, 6.0]})
-    size = np.dtype(dtype).itemsize
     buffer = np.zeros(16, dtype=dtype)
-    out = np.lib.stride_tricks.as_strided(buffer, shape=(3, 2), strides=tuple(s * size for s in strides),
-                                          writeable=True)
+    out, start = strided(buffer, (3, 2), strides)
+    assert len(set(addresses((3, 2), strides, start).ravel().tolist())) < 6
     with pytest.raises(ValueError, match='two indices'):
         df.fill_into(out)
     assert buffer.tolist() == [0.0] * 16
+
+
+@pytest.mark.parametrize('dtype', ['float32', 'float64'])
+@pytest.mark.parametrize('shape, strides', [
+    ((3, 2), (2, 3)), ((2, 3), (3, 2)),                        # interleaved, and its transpose
+    ((3, 2), (-2, 3)), ((3, 2), (2, -3)), ((3, 2), (-2, -3)),  # reversed axes
+    ((2, 3), (-3, 2)), ((3, 2), (3, 2)), ((2, 3), (2, 3)), ((3, 3), (3, 4)),
+])
+def test_fill_into_writes_interleaved_destinations_that_hold_each_cell_once(dtype, shape, strides):
+    # crossing address spans are not shared elements: `(3, 2)` stepping `(2, 3)`
+    # reaches elements 0, 3, 2, 5, 4, 7 — each once
+    rows, columns = shape
+    df = DataFrame({f'c{k}': [float(10 * k + i + 1) for i in range(rows)] for k in range(columns)})
+    expected = np.array([[10 * k + i + 1 for k in range(columns)] for i in range(rows)], dtype=dtype)
+    buffer = np.full(32, -1.0, dtype=dtype)
+    out, start = strided(buffer, shape, strides)
+    reached = addresses(shape, strides, start)
+    assert len(set(reached.ravel().tolist())) == rows * columns
+    df.fill_into(out)
+    assert out.tolist() == expected.tolist()
+    written = np.full(32, -1.0, dtype=dtype)
+    written[reached] = expected
+    assert buffer.tolist() == written.tolist()  # every cell once, nothing else touched
+
+
+def test_fill_into_admits_exactly_the_layouts_that_hold_each_cell_once():
+    # brute force over small layouts: a destination is written iff its cells reach
+    # distinct elements, and then each cell holds its own value and nothing else changes
+    names = ['c0', 'c1', 'c2', 'c3']
+    for rows in range(5):
+        df = DataFrame({name: [float(10 * k + i + 1) for i in range(rows)] for k, name in enumerate(names)})
+        for columns in range(5):
+            expected = [[float(10 * k + i + 1) for k in range(columns)] for i in range(rows)]
+            for a in range(-5, 6):
+                for b in range(-5, 6):
+                    case = (rows, columns, a, b)
+                    buffer = np.zeros(48)
+                    out, start = strided(buffer, (rows, columns), (a, b))
+                    reached = addresses((rows, columns), (a, b), start).ravel().tolist()
+                    if len(set(reached)) < len(reached):
+                        with pytest.raises(ValueError, match='two indices'):
+                            df.fill_into(out, columns=names[:columns])
+                        assert not buffer.any(), case
+                        continue
+                    df.fill_into(out, columns=names[:columns])
+                    assert out.tolist() == expected, case
+                    assert np.count_nonzero(buffer) == rows * columns, case
 
 
 def test_fill_into_writes_every_destination_without_aliased_cells():
