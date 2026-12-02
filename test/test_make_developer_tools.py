@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import shlex
@@ -27,6 +28,36 @@ def test_make_uses_the_selected_python_for_developer_tools(target, expected):
     for args in expected:
         command = [sys.executable, "-m", *args]
         assert any(words[:len(command)] == command for words in commands), result.stdout
+
+
+def test_make_types_passes_absolute_path_for_default_python(tmp_path):
+    bin_dir = tmp_path / "bin with spaces"
+    bin_dir.mkdir()
+    interpreter = bin_dir / "python"
+    interpreter.symlink_to(sys.executable)
+
+    mypy = tmp_path / "mypy"
+    mypy.mkdir()
+    for module in ("__init__.py", "__main__.py", "stubtest.py"):
+        (mypy / module).write_text("")
+    (tmp_path / "pyright.py").write_text(
+        "import json\n"
+        "from pathlib import Path\n"
+        "import sys\n"
+        "with Path('pyright.jsonl').open('a') as record:\n"
+        "    print(json.dumps(sys.argv[1:]), file=record)\n"
+    )
+    result = subprocess.run(
+        [shutil.which("make"), "-f", str(ROOT / "Makefile"), "-o", "build", "types"],
+        cwd=tmp_path, env={"HOME": str(tmp_path), "PATH": str(bin_dir)},
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = [json.loads(line) for line in (tmp_path / "pyright.jsonl").read_text().splitlines()]
+    assert calls == [
+        ["--pythonpath", str(interpreter), "test/typing/check_types.py", "test/typing/negative_types.py"],
+        ["--pythonpath", str(interpreter), "--verifytypes", "volas", "--ignoreexternal"],
+    ]
 
 
 @pytest.mark.parametrize(("strict_template", "fail"), [
