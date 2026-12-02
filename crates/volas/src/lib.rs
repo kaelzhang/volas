@@ -92,11 +92,11 @@ mod cell_admission_examples {}
 
 /// Running aggregate restarts also require their checked admission.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0624
 /// use volas::{Column, DataFrame, Index, IndexKind, TimeFrame, Tz};
 /// use volas::time::{AggSpec, Cumulator};
 /// let bar = DataFrame::new(vec!["close".into()], vec![Column::i64(vec![1])],
-///     Some(Index::new(None, IndexKind::Datetime(vec![1], Tz::Utc)).unwrap())).unwrap();
+///     Some(Index::new(None, IndexKind::Datetime(vec![1].into(), Tz::Utc)).unwrap())).unwrap();
 /// let (_, _, aggregate) = Cumulator::from_frame(&bar, TimeFrame::Min1, AggSpec::ohlcv()).unwrap().into_parts().unwrap();
 /// aggregate.unwrap().restart(bar.clone(), &bar);
 /// ```
