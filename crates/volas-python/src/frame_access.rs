@@ -460,7 +460,7 @@ impl PyDataFrame {
         if frame.has_column(name) {
             return Ok(Resolved::Column(name.to_string()));
         }
-        if let Some(actual) = Self::data_column_name(frame, name) {
+        if let Some(actual) = Self::data_column_name(frame, name, false) {
             return Ok(Resolved::Column(actual));
         }
         let parsed = parse(name).map_err(directive_err)?;
@@ -578,7 +578,7 @@ impl PyDataFrame {
         node: &volas_directive::Ast,
         directive: &str,
     ) -> PyResult<volas_directive::Ast> {
-        volas_directive::bind_frame_resolved(node, &|n| Self::data_column_name(frame, n), directive)
+        volas_directive::bind_frame_resolved(node, &|n| Self::data_column_name(frame, n, true), directive)
             .map_err(value_err)
     }
 

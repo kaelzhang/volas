@@ -81,11 +81,13 @@ impl PyDataFrame {
         Ok(())
     }
 
-    pub(crate) fn data_column_name(frame: &DataFrame, name: &str) -> Option<String> {
+    /// Look up an exact data label, then its directive identity. The binder
+    /// supplies its own canonical spelling, so that key needs no second parse.
+    pub(crate) fn data_column_name(frame: &DataFrame, name: &str, is_canonical: bool) -> Option<String> {
         if frame.has_column(name) && !frame.is_computed(name) {
             return Some(name.to_string());
         }
-        let canonical = data_identity(name);
+        let canonical = if is_canonical { Cow::Borrowed(name) } else { data_identity(name) };
         frame.names().iter().find(|actual| !frame.is_computed(actual) && data_identity(actual) == canonical).cloned()
     }
 
