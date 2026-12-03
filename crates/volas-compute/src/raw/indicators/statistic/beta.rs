@@ -99,6 +99,9 @@ fn beta_span(pass: &mut BetaPass, from: usize, x: &[f64], y: &[f64], ring: &mut 
             let start = if full { next_slot } else { 0 };
             let used = (j + 1).min(period);
             (sums, y_peak) = beta_rebuild(&ring[..used], start, shift, if anchor { 0.0 } else { y_peak });
+            if !sums.iter().all(Csum::is_exact) {
+                return false;
+            }
         }
         if !full {
             continue;
@@ -134,24 +137,100 @@ fn beta_rebuild(ring: &[(f64, f64)], start: usize, k: (f64, f64), y_peak: f64) -
 #[inline(never)]
 fn beta_careful(x: &[f64], y: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
     let n = x.len();
+    let n_ret = n - 1;
+    let p = period as f64;
     states.restart();
-    // Settle suspicious windows using only the prices they read.
     let mut out = crate::buf::OutBuf::warmup(n, period);
-    let mut slide = Slide::<4>::at(origin);
-    let mut y_peak = 0.0;
-    states.record(0, n, |out| {
-        slide.append_state(out);
-        out.push(y_peak);
-    });
-    for j in 0..n - 1 {
-        let v = beta_row(&mut slide, &mut y_peak, x, y, period, j);
-        states.record(j + 1, n, |out| {
-            slide.append_state(out);
-            out.push(y_peak);
-        });
-        if j + 1 >= period {
-            unsafe { out.set(j + 1, v) }; // SAFETY: `j < n - 1`, so `j + 1 < n`, the buffer's length.
+    let mut shifted = crate::range::amortized::AmortizedShiftedSums::<4>::default();
+    let mut y_peak = 0.0_f64;
+    let mut bad = 0usize;
+    let mut anchors = Anchors::from(origin, period);
+    let mut k = beta_returns::<true>(x, y, 0);
+    let mut peak_win = crate::range::amortized::pair::PeakWindow::default();
+    let mut amort = crate::range::amortized::AmortizedBeta::default();
+    let plain_ret = |t: usize| {
+        let ok = complete(x, y, t);
+        if ok {
+            let (rx, ry) = beta_returns::<true>(x, y, t);
+            (rx, ry, true)
+        } else {
+            (f64::NAN, f64::NAN, false)
         }
+    };
+    let wide_ret = |t: usize| (wide_return([x[t], x[t + 1]]), wide_return([y[t], y[t + 1]]));
+    states.record(0, n, |buf| {
+        Slide::append_components(buf, shifted.state_sums(), bad, origin);
+        buf.push(y_peak);
+    });
+    for j in 0..n_ret {
+        let anchor = anchors.tick();
+        if anchor {
+            k = beta_returns::<true>(x, y, j);
+            y_peak = 0.0;
+        }
+        let raw_r = beta_returns::<true>(x, y, j);
+        let (terms, sq) = beta_terms(raw_r, k);
+        if !anchor {
+            y_peak = y_peak.max(sq);
+        }
+        let ok = complete(x, y, j);
+        let entering = if ok {
+            if !anchor {
+                peak_win.advance(j, period, sq);
+            }
+            Some(terms)
+        } else {
+            bad += 1;
+            if !anchor {
+                peak_win.advance(j, period, 0.0);
+            }
+            None
+        };
+        let full = j + 1 >= period;
+        let start = (j + 1).saturating_sub(period);
+        let peak_cell = Cell::new(y_peak);
+        let cur_sums = shifted.step(anchor, full, start..=j, None, entering, |t| {
+            let (t_terms, t_sq) = beta_terms(beta_returns::<true>(x, y, t), k);
+            if anchor {
+                peak_cell.set(peak_cell.get().max(t_sq));
+            }
+            complete(x, y, t).then_some(t_terms)
+        });
+        if anchor {
+            y_peak = peak_cell.get();
+            peak_win.rebuild(start, j, |t| {
+                let (_, b, ok_t) = plain_ret(t);
+                if ok_t {
+                    let dy = b - k.1;
+                    dy * dy
+                } else {
+                    0.0
+                }
+            });
+        }
+        if full {
+            let v = if bad != 0 {
+                f64::NAN
+            } else if let Some(sums) = cur_sums {
+                beta_of_sums(&sums, k, p, y_peak)
+                    .or_else(|| beta_of_sums(&sums, k, p, peak_win.peak()))
+                    .unwrap_or_else(|| amort.step(j, period, n_ret, &plain_ret, &wide_ret))
+            } else {
+                amort.step(j, period, n_ret, &plain_ret, &wide_ret)
+            };
+            // SAFETY: `j < n - 1`, so `j + 1 < n`, the buffer's length.
+            unsafe { out.set(j + 1, v) };
+            let old = j + 1 - period;
+            if complete(x, y, old) {
+                shifted.retire(beta_terms(beta_returns::<true>(x, y, old), k).0);
+            } else {
+                bad -= 1;
+            }
+        }
+        states.record(j + 1, n, |buf| {
+            Slide::append_components(buf, shifted.state_sums(), bad, origin + j + 1);
+            buf.push(y_peak);
+        });
     }
     out.finish()
 }
@@ -231,6 +310,8 @@ fn beta_settle(s: &[Csum; 4], k: (f64, f64), x: &[f64], y: &[f64], j: usize, per
 #[cold]
 #[inline(never)]
 fn beta_y_peak(y: &[f64], ky: f64, j: usize, period: usize) -> f64 {
+    #[cfg(test)]
+    crate::range::work::count_work((j + 1).min(period));
     ((j + 1).saturating_sub(period)..=j).fold(0.0_f64, |max, i| {
         let dy = beta_return::<true>([y[i], y[i + 1]]) - ky;
         max.max(dy * dy)
@@ -251,6 +332,8 @@ fn wide_return(prices @ [prev, current]: [f64; 2]) -> Quotient {
 #[cold]
 #[inline(never)]
 fn beta_recover(x: &[f64], y: &[f64], j: usize, period: usize) -> f64 {
+    #[cfg(test)]
+    crate::range::work::count_work(period);
     let rows = j + 1 - period..=j;
     let returns = |prices: &[f64], i: usize| wide_return([prices[i], prices[i + 1]]);
     centered_quotient_ratio(rows.map(|i| (returns(x, i), returns(y, i))))

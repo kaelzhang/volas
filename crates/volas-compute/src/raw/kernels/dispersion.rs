@@ -1,7 +1,6 @@
 //! Rolling dispersion: sliding standard deviation, alone and fused with the mean
 //! (Bollinger bands / bandwidth need both).
 
-use super::mean_std_row;
 use crate::accum::{spread, Anchors, Csum};
 use crate::guard::Slide;
 use crate::range::Flat;
@@ -82,10 +81,12 @@ impl<F: Fn(usize) -> f64> Doubted<'_, F> {
         if c.is_finite() && crate::range::constant(k, || run.equal(i, period, k, &term)) {
             return mean_std_as_read(sum, mean, c, p, denom);
         }
-        let (rows, scale) = crate::range::scaled((i + 1 - period..=i).map(&term));
-        let (_, std) = window_mean_std_of(rows.into_iter(), k / scale, p, denom);
-        let mean = crate::range::mean_of((i + 1 - period..=i).map(|j| (1.0, term(j))), p);
-        (mean, std * scale)
+        let ddof = period - denom as usize;
+        let rows = (i + 1 - period..=i).map(&term);
+        let moment = crate::range::amortized::window_variance_moment(rows.clone());
+        let std = crate::range::amortized::variance_from_moment(moment, period, ddof, 1, &|v, _| v.sqrt());
+        let mean = crate::range::mean_of(rows.map(|v| (1.0, v)), p);
+        (mean, std)
     }
 }
 
@@ -163,6 +164,7 @@ fn rolling_mean_std_each(data: &[f64], period: usize, ddof: usize, origin: usize
                     if clean {
                         let rows = &src[(i + 1).saturating_sub(period)..=i];
                         sums = Csum::of_rows(rows.iter().map(|&x| shifted_terms(x, k)));
+                        clean = sums.iter().all(Csum::is_exact);
                     }
                 }
                 if i + 1 >= period {
@@ -183,12 +185,118 @@ fn rolling_mean_std_each(data: &[f64], period: usize, ddof: usize, origin: usize
         }
     }
     states.restart();
-    // Careful path — window-local (see [`crate::guard`]).
-    let mut slide = Slide::<2>::at(origin);
-    for i in 0..n {
-        let (m, d) = mean_std_row(&mut slide, period, ddof, i, |j| data[j]);
-        emit(i, m, d);
-        states.record(i, n, |out| slide.append_state(out));
-    }
+    rolling_mean_std_careful(data, period, ddof, origin, states, emit);
 }
+}
+
+#[cold]
+#[inline(never)]
+fn rolling_mean_std_careful(
+    data: &[f64],
+    period: usize,
+    ddof: usize,
+    origin: usize,
+    states: &mut impl crate::pass::StateSink,
+    mut emit: impl FnMut(usize, f64, f64),
+) {
+    let n = data.len();
+    let p = period as f64;
+    let denom = (period - ddof) as f64;
+    let mut shifted = crate::range::amortized::AmortizedShiftedSums::<2>::default();
+    let mut anchors = Anchors::from(origin, period);
+    let mut k = data[0];
+    let mut bad = 0usize;
+    let (mut nan_cnt, mut pos_inf, mut neg_inf) = (0usize, 0usize, 0usize);
+    let mut run = Flat::default();
+    let mut amort = crate::range::amortized::AmortizedVariance::default();
+    let mut amort_active = false;
+    let row = |j: usize| data[j];
+    for i in 0..n {
+        let anchor = anchors.tick();
+        if anchor {
+            k = data[i];
+        }
+        let x = data[i];
+        let entering = if !crate::missing::is_missing(x) {
+            Some(shifted_terms(x, k))
+        } else {
+            bad += 1;
+            if x.is_nan() {
+                nan_cnt += 1;
+            } else if x.is_sign_positive() {
+                pos_inf += 1;
+            } else {
+                neg_inf += 1;
+            }
+            None
+        };
+        let leaving = if i >= period {
+            let old = data[i - period];
+            if !crate::missing::is_missing(old) {
+                Some(shifted_terms(old, k))
+            } else {
+                bad -= 1;
+                if old.is_nan() {
+                    nan_cnt -= 1;
+                } else if old.is_sign_positive() {
+                    pos_inf -= 1;
+                } else {
+                    neg_inf -= 1;
+                }
+                None
+            }
+        } else {
+            None
+        };
+        let full = i + 1 >= period;
+        let start = (i + 1).saturating_sub(period);
+        let cur_sums = shifted.step(anchor, full, start..=i, leaving, entering, |j| {
+            let v = data[j];
+            (!crate::missing::is_missing(v)).then(|| shifted_terms(v, k))
+        });
+        if amort_active {
+            amort.step(i, period, n, &row);
+        }
+        let mut recover = || {
+            if !amort_active {
+                amort.step(i, period, n, &row);
+                amort_active = true;
+            }
+            let std = crate::range::amortized::variance_from_moment(
+                amort.moment(),
+                period,
+                ddof,
+                1,
+                &|v, _| v.sqrt(),
+            );
+            (amort.mean(), std)
+        };
+        let (m, d) = if !full {
+            (f64::NAN, f64::NAN)
+        } else if bad != 0 {
+            let bad_mean = if nan_cnt > 0 || (pos_inf > 0 && neg_inf > 0) {
+                f64::NAN
+            } else if pos_inf > 0 {
+                f64::INFINITY
+            } else {
+                f64::NEG_INFINITY
+            };
+            (bad_mean, f64::NAN)
+        } else if let Some(sums) = cur_sums {
+            let (mean, c) = spread(p, &sums[0], k, &sums[1]);
+            if crate::range::trusted(c) {
+                (mean, (c / denom).sqrt())
+            } else if c.is_finite() && crate::range::constant(k, || run.equal(i, period, k, row)) {
+                mean_std_as_read(&sums[0], mean, c, p, denom)
+            } else {
+                recover()
+            }
+        } else {
+            recover()
+        };
+        emit(i, m, d);
+        states.record(i, n, |out| {
+            Slide::append_components(out, shifted.state_sums(), bad, origin + i + 1);
+        });
+    }
 }

@@ -1,5 +1,5 @@
 use crate::accum::Csum;
-use crate::guard::{NonFiniteRows, RowGuard, Unguarded};
+use crate::guard::{RowGuard, Unguarded};
 use crate::pass::StateSink;
 use crate::missing;
 
@@ -57,7 +57,87 @@ fn sum_pass_with_finiteness<const INTERNAL: bool>(data: &[f64], period: usize, o
 #[inline(never)]
 fn sum_nonfinite<const INTERNAL: bool>(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
     states.restart();
-    sum_with::<NonFiniteRows, INTERNAL>(data, period, origin, states).0
+    let n = data.len();
+    let mut out = vec![f64::NAN; n];
+    let mut bad = 0usize;
+    let (mut nan_cnt, mut pos_inf, mut neg_inf) = (0usize, 0usize, 0usize);
+    let mut total = Csum::default();
+    let mut amort: Option<crate::range::amortized::AmortizedSum> = None;
+    let row = |j: usize| data[j];
+    let track_bad = |x: f64, delta: isize, bad: &mut usize, nans: &mut usize, pi: &mut usize, ni: &mut usize| {
+        *bad = bad.wrapping_add_signed(delta);
+        if INTERNAL {
+            if x.is_nan() {
+                *nans = nans.wrapping_add_signed(delta);
+            } else if x.is_sign_positive() {
+                *pi = pi.wrapping_add_signed(delta);
+            } else {
+                *ni = ni.wrapping_add_signed(delta);
+            }
+        }
+    };
+    for (i, &x) in data[..period - 1].iter().enumerate() {
+        if !crate::missing::is_missing(x) {
+            total.add(x);
+        } else {
+            track_bad(x, 1, &mut bad, &mut nan_cnt, &mut pos_inf, &mut neg_inf);
+        }
+        states.record(i, n, |out| crate::guard::Slide::append_components(out, [total], bad, origin + i + 1));
+    }
+    for (trailing, i) in ((period - 1)..n).enumerate() {
+        let x = data[i];
+        if !crate::missing::is_missing(x) {
+            if amort.is_none() {
+                total.add(x);
+            }
+        } else {
+            track_bad(x, 1, &mut bad, &mut nan_cnt, &mut pos_inf, &mut neg_inf);
+        }
+        if let Some(a) = &mut amort {
+            a.step(i, period, n, &row);
+        } else if !total.is_exact() {
+            // Try one exact re-sum; if the window sum itself overflows or needs
+            // >2 words, switch to amortized O(n) recovery (never rescan per row).
+            total = Csum::of(data[i + 1 - period..=i].iter().copied().filter(|&v| !crate::missing::is_missing(v)));
+            if !total.is_exact() {
+                let mut a = crate::range::amortized::AmortizedSum::default();
+                a.step(i, period, n, &row);
+                amort = Some(a);
+            }
+        }
+        out[i] = if bad == 0 {
+            match &amort {
+                Some(a) => a.sum_value(),
+                None => total.value(),
+            }
+        } else if INTERNAL {
+            if nan_cnt > 0 || (pos_inf > 0 && neg_inf > 0) {
+                f64::NAN
+            } else if pos_inf > 0 {
+                f64::INFINITY
+            } else {
+                f64::NEG_INFINITY
+            }
+        } else {
+            f64::NAN
+        };
+        let old = data[trailing];
+        if !crate::missing::is_missing(old) {
+            if amort.is_none() {
+                total.sub(old);
+            }
+        } else {
+            track_bad(old, -1, &mut bad, &mut nan_cnt, &mut pos_inf, &mut neg_inf);
+        }
+        states.record(i, n, |out| {
+            let state_sum = match &amort {
+                Some(a) => a.csum_state_without(old),
+                None => total,
+            };
+            crate::guard::Slide::append_components(out, [state_sum], bad, origin + i + 1);
+        });
+    }
+    out
 }
 
 /// The sliding sum under a row guard; also returns whether the total stayed finite.
@@ -90,6 +170,7 @@ fn sum_with<G: RowGuard, const INTERNAL: bool>(data: &[f64], period: usize, orig
             if finite || !guard.counts(false) {
                 let window = data[i + 1 - period..=i].iter().copied();
                 total = Csum::of(window.filter(|&x| guard.counts(!crate::missing::is_missing(x))));
+                finite &= total.is_exact();
             }
         }
         out[i] = if guard.clean() {

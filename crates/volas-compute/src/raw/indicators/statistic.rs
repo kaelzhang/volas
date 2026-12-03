@@ -1,9 +1,8 @@
 use crate::accum::{centred, deviation, shift_row, spread, Accumulator, Anchors, Csum};
 use crate::raw::kernels::shifted_terms;
 use crate::guard::{state_after, Order, Slide, Window};
-use crate::guard::{NonFiniteRows, RowGuard, Unguarded};
+use crate::guard::{RowGuard, Unguarded};
 use crate::range::Flat;
-use volas_core::float::{Wide, exact_centered_cross};
 
 mod admits;
 mod beta;
@@ -28,7 +27,85 @@ fn linreg_fit_pass<const BOUNDED: bool>(data: &[f64], period: usize, origin: usi
 #[inline(never)]
 fn linreg_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, line: LinregLine, project: &impl Fn(f64, f64) -> f64) -> Vec<f64> {
     states.restart();
-    linreg_fit_with::<NonFiniteRows, false>(data, period, origin, states, line, project).0
+    let n = data.len();
+    let p = period as f64;
+    let (sum_x, divisor) = linreg_x_sums(period);
+    let mut out = crate::buf::OutBuf::warmup(n, period - 1);
+    let mut anchors = Anchors::from(origin, period);
+    let mut k = data[0];
+    let mut bad = 0usize;
+    let (mut sum_d, mut sum_ad) = (Csum::default(), Csum::default());
+    let mut amort: Option<crate::range::amortized::AmortizedLinreg> = None;
+    let exact_line = linreg_recovery::exact_line(line);
+    let is_angle = line == LinregLine::Angle;
+    for i in 0..n {
+        if anchors.tick() {
+            k = data[i];
+        }
+        let entering = data[i];
+        let came_in = !crate::missing::is_missing(entering);
+        if !came_in {
+            bad += 1;
+        }
+        let leaving = (i >= period).then(|| data[i - period]);
+        let went_out = leaving.is_some_and(|l| !crate::missing::is_missing(l));
+        if leaving.is_some() && !went_out {
+            bad -= 1;
+        }
+        if amort.is_none() {
+            linreg_slide(&mut sum_d, &mut sum_ad, p, came_in.then_some(entering), leaving.filter(|_| went_out));
+        }
+        let full = i + 1 >= period;
+        let rows = &data[(i + 1).saturating_sub(period)..=i];
+        if let Some(a) = &mut amort {
+            if full {
+                a.step(i, period, data);
+            }
+        } else if full && !(sum_d.is_exact() && sum_ad.is_exact()) {
+            (sum_d, sum_ad) = linreg_sums(rows, |y| !crate::missing::is_missing(y));
+            if !(sum_d.is_exact() && sum_ad.is_exact()) {
+                let mut a = crate::range::amortized::AmortizedLinreg::default();
+                a.step(i, period, data);
+                amort = Some(a);
+            }
+        }
+        states.record(i, n, |buf| {
+            let (sd, sad) = amort.as_ref().map_or((sum_d, sum_ad), |a| a.csum_states());
+            Slide::append_components(buf, [sd, sad], bad, (i + 1).min(period));
+            buf.push((origin + i + 1) as f64);
+        });
+        if !full {
+            continue;
+        }
+        let value = if bad != 0 {
+            project(f64::NAN, f64::NAN)
+        } else {
+            let (sd, sad) = amort.as_ref().map_or((sum_d, sum_ad), |a| a.csum_states());
+            let fit = linreg_fit_of::<false>(p, sum_x, divisor, k, &sd, &sad);
+            if fit_is_finite(fit) {
+                project(fit.0, fit.1)
+            } else {
+                let a = amort.get_or_insert_with(|| {
+                    let mut a = crate::range::amortized::AmortizedLinreg::default();
+                    a.step(i, period, data);
+                    a
+                });
+                a.read(
+                    period,
+                    k,
+                    sum_x,
+                    divisor,
+                    is_angle,
+                    |ks, sy, sxy| linreg_fit_of::<false>(p, sum_x, divisor, ks, sy, sxy),
+                    project,
+                    exact_line,
+                )
+            }
+        };
+        // SAFETY: `i < n`, the buffer's length.
+        unsafe { out.set(i, value) };
+    }
+    out.finish()
 }
 
 volas_core::fma_dispatch! {
@@ -69,6 +146,7 @@ fn linreg_fit_with[G: RowGuard, const BOUNDED: bool]::[G, BOUNDED](data: &[f64],
             if !BOUNDED { finite &= sum_d.value().is_finite() && sum_ad.value().is_finite(); }
             if finite || !guard.counts(false) {
                 (sum_d, sum_ad) = linreg_sums(rows, |y| guard.counts(!crate::missing::is_missing(y)));
+                if !BOUNDED { finite &= sum_d.is_exact() && sum_ad.is_exact(); }
             }
         }
         states.record(i, n, |out| {
@@ -114,6 +192,8 @@ fn linreg_sums(rows: &[f64], admit: impl Fn(f64) -> bool) -> (Csum, Csum) {
 volas_core::fma_dispatch! {
 /// [`linreg_sums`] over an [`Accumulator`].
 fn linreg_sums_in[A: Accumulator]::[A](rows: &[f64], admit: &impl Fn(f64) -> bool) -> [A; 2] {
+    #[cfg(test)]
+    crate::range::work::count_work(rows.len());
     let (mut sum_y, mut sum_xy) = (A::default(), A::default());
     for (j, &y) in rows.iter().enumerate() {
         if admit(y) {
@@ -257,7 +337,70 @@ pub fn stddev_pass(data: &[f64], period: usize, nbdev: f64, origin: usize, state
 #[inline(never)]
 fn var_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, stddev: Option<f64>) -> Vec<f64> {
     states.restart();
-    rolling_var_with::<NonFiniteRows>(data, period, origin, states, stddev).0
+    let n = data.len();
+    let p = period as f64;
+    let mut shifted = crate::range::amortized::AmortizedShiftedSums::<2>::default();
+    let mut anchors = Anchors::from(origin, period);
+    let mut k = data[0];
+    let mut guard = crate::guard::NonFiniteRows::default();
+    let mut run = Flat::default();
+    let mut amort = crate::range::amortized::AmortizedVariance::default();
+    let mut amort_active = false;
+    let mut out = crate::buf::OutBuf::warmup(n, period - 1);
+    let row = |j: usize| data[j];
+    for i in 0..n {
+        let x = data[i];
+        let anchor = anchors.tick();
+        if anchor {
+            k = x;
+        }
+        let entering = guard.enter(!crate::missing::is_missing(x)).then(|| shifted_terms(x, k));
+        let full = i + 1 >= period;
+        let start = (i + 1).saturating_sub(period);
+        let cur_sums = shifted.step(anchor, full, start..=i, None, entering, |j| {
+            let v = data[j];
+            (!crate::missing::is_missing(v)).then(|| shifted_terms(v, k))
+        });
+        if amort_active {
+            amort.step(i, period, n, &row);
+        }
+        if !full {
+            states.record(i, n, |buf| {
+                Slide::append_components(buf, shifted.state_sums(), guard.bad(), origin + i + 1);
+            });
+            continue;
+        }
+        let mut recover = || {
+            if !amort_active {
+                amort.step(i, period, n, &row);
+                amort_active = true;
+            }
+            crate::range::amortized::var_stat_from_moment(amort.moment(), period, stddev)
+        };
+        let value = if !guard.clean() {
+            f64::NAN
+        } else if let Some(sums) = cur_sums {
+            var_of_sums(&sums, k, p, stddev, |c| {
+                if c.is_finite() && crate::range::constant(k, || run.equal(i, period, k, row)) {
+                    var_read(c / p, stddev)
+                } else {
+                    recover()
+                }
+            })
+        } else {
+            recover()
+        };
+        let old = data[i + 1 - period];
+        if guard.leave(!crate::missing::is_missing(old)) {
+            shifted.retire(shifted_terms(old, k));
+        }
+        states.record(i, n, |buf| {
+            Slide::append_components(buf, shifted.state_sums(), guard.bad(), origin + i + 1);
+        });
+        // SAFETY: `i < n`, the buffer's length.
+        unsafe { out.set(i, value) };
+    }
+    out.finish()
 }
 
 volas_core::fma_dispatch! {
@@ -298,6 +441,7 @@ fn rolling_var_with[G: RowGuard]::[G](data: &[f64], period: usize, origin: usize
             if finite || !guard.counts(false) {
                 let window = rows.iter().filter(|&&x| guard.counts(!crate::missing::is_missing(x)));
                 sums = Csum::of_rows(window.map(|&x| shifted_terms(x, k)));
+                finite &= sums.iter().all(Csum::is_exact);
             }
         }
         if !full {
@@ -368,13 +512,8 @@ fn var_doubted(data: &[f64], i: usize, period: usize, k: f64, c: f64, stddev: Op
     if c.is_finite() && crate::range::constant(k, || run.equal(i, period, k, |j| data[j])) {
         return var_read(c / p, stddev);
     }
-    let (rows, scale) = crate::range::scaled(data[i + 1 - period..=i].iter().copied());
-    let variance = var_of_window(&rows, k / scale, p);
-    match stddev {
-        None => variance * scale * scale,
-        Some(nbdev) if variance > 0.0 => volas_core::float::Wide::of(variance.sqrt()).mul(volas_core::float::Wide::of(scale)).mul(volas_core::float::Wide::of(nbdev)).value(),
-        Some(_) => var_read(variance, stddev),
-    }
+    let moment = crate::range::amortized::window_variance_moment(data[i + 1 - period..=i].iter().copied());
+    crate::range::amortized::var_stat_from_moment(moment, period, stddev)
 }
 
 /// Rolling population variance over `period` (TA-Lib VAR). Lookback period-1.
@@ -447,6 +586,7 @@ pub fn correl_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usiz
             if clean {
                 let rows = (i + 1).saturating_sub(period)..i + 1;
                 s = Csum::of_rows(rows.map(|j| correl_terms(x[j], y[j], k)));
+                clean = s.iter().all(Csum::is_exact);
             }
         }
         if full {
@@ -476,13 +616,57 @@ pub fn correl_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usiz
 fn correl_nonfinite(x: &[f64], y: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
     let n = x.len();
     states.restart();
-    // A non-finite row entered: window-local careful path (see `crate::guard`).
-    let mut slide = Slide::<5>::at(origin);
-    (0..n).map(|i| {
-        let v = correl_row(&mut slide, x, y, period, i);
-        states.record(i, n, |out| slide.append_state(out));
-        v
-    }).collect()
+    let p = period as f64;
+    let mut out = vec![f64::NAN; n];
+    let mut shifted = crate::range::amortized::AmortizedShiftedSums::<5>::default();
+    let mut anchors = Anchors::from(origin, period);
+    let mut k = (x[0], y[0]);
+    let mut guard = crate::guard::NonFiniteRows::default();
+    let mut runs = [Flat::default(), Flat::default()];
+    let mut amort = crate::range::amortized::AmortizedCorrel::default();
+    let is_ok = |j: usize| !crate::missing::is_missing(x[j]) && !crate::missing::is_missing(y[j]);
+    for i in 0..n {
+        let anchor = anchors.tick();
+        if anchor {
+            k = (x[i], y[i]);
+        }
+        let leaving = (i >= period && guard.leave(is_ok(i - period)))
+            .then(|| correl_terms(x[i - period], y[i - period], k));
+        let entering = guard.enter(is_ok(i)).then(|| correl_terms(x[i], y[i], k));
+        let full = i + 1 >= period;
+        let start = (i + 1).saturating_sub(period);
+        let cur_sums = shifted.step(anchor, full, start..=i, leaving, entering, |j| {
+            is_ok(j).then(|| correl_terms(x[j], y[j], k))
+        });
+        if full && guard.clean() {
+            out[i] = if let Some(s) = cur_sums {
+                correl_of_sums(&s, k, p, |(cxx, cyy)| {
+                    let [run_x, run_y] = &mut runs;
+                    let flat = |c: f64, kv: f64, data: &[f64], run: &mut Flat| {
+                        !crate::range::trusted(c)
+                            && ((c.is_finite() && crate::range::level(kv))
+                                || run.equal(i, period, kv, |j| data[j]))
+                    };
+                    if flat(cxx, k.0, x, run_x) || flat(cyy, k.1, y, run_y) {
+                        0.0
+                    } else {
+                        amort.step(i, period, x, y, k)
+                    }
+                })
+            } else {
+                let [run_x, run_y] = &mut runs;
+                if run_x.equal(i, period, k.0, |j| x[j]) || run_y.equal(i, period, k.1, |j| y[j]) {
+                    0.0
+                } else {
+                    amort.step(i, period, x, y, k)
+                }
+            };
+        }
+        states.record(i, n, |buf| {
+            Slide::append_components(buf, shifted.state_sums(), guard.bad(), origin + i + 1);
+        });
+    }
+    out
 }
 
 /// The per-row terms of [`correl`]'s exact sums under the shift `(kx, ky)`: `x`, `y`,
@@ -540,21 +724,7 @@ fn correl_doubted(x: &[f64], y: &[f64], i: usize, period: usize, (kx, ky): (f64,
     if flat(cxx, kx, x, run_x) || flat(cyy, ky, y, run_y) {
         return 0.0;
     }
-    let (x, y) = (&x[i + 1 - period..=i], &y[i + 1 - period..=i]);
-    let (xs, sx) = crate::range::scaled(x.iter().copied());
-    let (ys, sy) = crate::range::scaled(y.iter().copied());
-    let k = (kx / sx, ky / sy);
-    let s = Csum::of_rows(xs.iter().zip(&ys).map(|(&a, &b)| correl_terms(a, b, k)));
-    let p = period as f64;
-    let (xx, yy) = correl_moments(&s, k, p);
-    let value = correl_ratio(correl_cross(&s, k, p), (xx, yy));
-    // A nearly cancelled cross moment can lose terms even on losslessly scaled rows.
-    if value.abs() > f64::EPSILON && crate::range::scaling_preserves_rows(x, &xs, sx) && crate::range::scaling_preserves_rows(y, &ys, sy) {
-        return value;
-    }
-    let norm = |rows: &[f64]| exact_centered_cross(rows.iter().map(|&v| (v, v)), p).words().0.sqrt();
-    let divisor = Wide::of(norm(&xs) * norm(&ys)).mul(Wide::of(sx)).mul(Wide::of(sy));
-    exact_centered_cross(x.iter().copied().zip(y.iter().copied()), p).divided_by(divisor).clamp(-1.0, 1.0)
+    crate::range::amortized::correl_window_recover(&x[i + 1 - period..=i], &y[i + 1 - period..=i], (kx, ky))
 }
 
 volas_core::fma_dispatch! {
