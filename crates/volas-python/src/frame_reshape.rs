@@ -1,7 +1,6 @@
 //! `DataFrame` structural / row-reshaping ops (head/tail, sort, drop, rename,
 //! set_index, astype, dedup, nlargest, resample).
 
-use volas_core::ColumnView;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -376,7 +375,7 @@ impl PyDataFrame {
         let view = self.read()?;
         let mut df = view.select(&view.data_names()).map_err(pyerr)?;
         let items = crate::sequence::dict_items(dtypes);
-        let mut mapping = HashMap::new();
+        let mut targets = Vec::with_capacity(items.len());
         let mut seen: volas_core::SeededHashMap<usize, String> =
             volas_core::SeededHashMap::with_capacity_and_hasher(items.len(), Default::default());
         for entry in items {
@@ -390,23 +389,13 @@ impl PyDataFrame {
                     "astype: conflicting keys {prev:?} and {name:?} both name column {actual:?}"
                 )));
             }
-            if let Some(unit) = datetime_unit_of(&dt) {
-                // datetime target: parse a string column, or scale a numeric epoch
-                // column by the dtype's unit (truncating, like a NumPy
-                // `datetime64[unit]` cast).
-                let col = df.columns()[pos].clone();
-                let converted = match col.view() {
-                    ColumnView::Datetime(_) | ColumnView::Str(_, _) => col.to_datetime().map_err(pyerr)?,
-                    _ => col.epoch_to_datetime(unit).map_err(pyerr)?,
-                };
-                df.set_column(&actual, converted).map_err(pyerr)?;
-            } else {
-                mapping.insert(actual, parse_dtype(&dt)?);
-            }
+            targets.push((pos, actual, CastTarget::parse(&dt)?));
         }
-        // a new series of the data columns, cast (none cast when only datetimes are)
-        let inner = df.astype(&mapping).map_err(pyerr)?;
-        self.derive_relabelled(inner)
+        for (pos, actual, target) in targets {
+            let converted = target.cast(&df.columns()[pos])?;
+            df.set_column(&actual, converted).map_err(pyerr)?;
+        }
+        self.derive_relabelled(df)
     }
 }
 

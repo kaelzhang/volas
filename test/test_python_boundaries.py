@@ -70,12 +70,21 @@ def _date_container(kind):
     }[kind]()
 
 
-@pytest.mark.parametrize("kind", ["ndarray", "zero-dimensional", "masked", "series", "index"])
+@pytest.mark.parametrize("kind", ["ndarray", "masked", "series", "index"])
 def test_fillna_rejects_datetime_containers_as_scalars(kind):
     s = vl.DataFrame({"t": vl.to_datetime(["2024-01-01", None])})["t"]
     with pytest.raises(TypeError):
         s.fillna(_date_container(kind))
     assert s.to_list()[1] is vl.NA
+
+
+def test_fillna_accepts_zero_dimensional_datetime_scalar():
+    s = vl.DataFrame({"t": vl.to_datetime(["2024-01-01", None])})["t"]
+    filled = s.fillna(_date_container("zero-dimensional"))
+    assert filled.to_list() == [
+        vl.Timestamp("2024-01-01", tz="UTC"),
+        vl.Timestamp("2024-01-02", tz="UTC"),
+    ]
 
 
 @pytest.mark.parametrize("kind", ["series", "index"])

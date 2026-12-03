@@ -774,14 +774,16 @@ pub(crate) fn labels_zone(labels: &Bound<'_, PyAny>) -> PyResult<Option<Tz>> {
     let mut seen: Option<Option<Tz>> = None;
     for item in items {
         let item = item?;
-        // a plain `date` is a day's wall clock: naive, as a naive `datetime` is
-        let timestamp = item.extract::<PyRef<PyTimestamp>>().is_ok() || item.is_instance_of::<pyo3::types::PyDate>();
-        if !timestamp {
+        let scalar = CellScalar::of(&item)?;
+        if !scalar.is_instant() {
             continue;
         }
-        let zone = match timestamp_zone(&item)? {
+        // a plain `date` is a day's wall clock: naive, as a naive `datetime` is;
+        // raw NumPy datetime64 values carry no zone.
+        let zone = match timestamp_zone(scalar.value())? {
             Zone::Aware(tz) => Some(tz),
-            _ => None,
+            Zone::Naive => None,
+            Zone::Unzoned => continue,
         };
         match &seen {
             None => seen = Some(zone),

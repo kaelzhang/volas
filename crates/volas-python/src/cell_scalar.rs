@@ -14,6 +14,7 @@ use crate::{applies, broadcast, na, parse_ts, pyerr, scalar::is_pandas_nat, PyTi
 #[derive(PartialEq)]
 enum Source {
     Float(f64),
+    Bool(bool),
     Other,
     Text,
     Instant,
@@ -31,11 +32,13 @@ pub(crate) struct CellScalar<'a, 'py> {
 impl<'a, 'py> CellScalar<'a, 'py> {
     #[inline]
     pub(crate) fn of(value: &'a Bound<'py, PyAny>) -> PyResult<Self> {
-        // Built-in numbers dominate live dict appends. Their type is already known.
+        // Built-in scalars dominate live dict appends. Their type is already known.
         let source = if let Ok(float) = value.cast_exact::<PyFloat>() {
             Source::Float(float.value())
-        } else if value.is_exact_instance_of::<PyInt>() || value.is_exact_instance_of::<PyBool>() {
+        } else if value.is_exact_instance_of::<PyInt>() {
             Source::Other
+        } else if let Ok(flag) = value.cast_exact::<PyBool>() {
+            Source::Bool(flag.is_true())
         } else if value.is_instance_of::<PyString>() {
             Source::Text
         } else {
@@ -76,6 +79,13 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         &self.value
     }
 
+    pub(crate) fn bool_value(&self) -> Option<bool> {
+        match self.source {
+            Source::Bool(b) => Some(b),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_instant(&self) -> bool {
         self.source == Source::Instant
     }
@@ -98,15 +108,14 @@ impl<'a, 'py> CellScalar<'a, 'py> {
     #[inline]
     pub(crate) fn is_na(&self) -> PyResult<bool> {
         let v = self.value();
-        if let Source::Float(number) = self.source {
-            return Ok(number.is_nan());
-        }
-        Ok(self.is_missing_symbol()
-            || (self.source == Source::Other
-                && !v.is_exact_instance_of::<PyInt>()
-                && !v.is_exact_instance_of::<PyBool>()
+        match self.source {
+            Source::Float(number) => Ok(number.is_nan()),
+            Source::Missing | Source::MissingInstant => Ok(true),
+            Source::Other => Ok(!v.is_exact_instance_of::<PyInt>()
                 && !crate::array_like::is_array(v)?
-                && applies(v.extract::<f64>())?.is_some_and(f64::is_nan)))
+                && applies(v.extract::<f64>())?.is_some_and(f64::is_nan)),
+            Source::Bool(_) | Source::Text | Source::Instant => Ok(false),
+        }
     }
 
     /// Source admission for datetime columns. A constructor or index label can
@@ -151,17 +160,18 @@ impl<'a, 'py> CellScalar<'a, 'py> {
             DType::F64 | DType::F32 | DType::I64 | DType::I32 => {
                 let source = match self.source {
                     Source::Float(number) => Column::f64(vec![number]),
+                    Source::Bool(b) => Column::bool(vec![b]),
                     _ => number_column(self.numeric_operand()?, target)?,
                 };
                 source.convert_lossless(target).map_err(pyerr)
             }
-            DType::Bool => {
-                let b = self
-                    .numeric_operand()?
-                    .extract::<bool>()
-                    .map_err(|_| PyTypeError::new_err("expected a bool"))?;
-                Ok(Column::bool(vec![b]))
-            }
+            DType::Bool => match self.source {
+                Source::Bool(b) => Ok(Column::bool(vec![b])),
+                _ => {
+                    self.numeric_operand()?;
+                    Err(PyTypeError::new_err("expected a bool"))
+                }
+            },
             DType::Utf8 => {
                 let s = v
                     .extract::<String>()
@@ -182,17 +192,20 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         }
         match dtype {
             DType::Utf8 => {
-                let s = self.value.extract::<String>().map_err(|_| {
-                    PyTypeError::new_err("cannot compare a str column with a non-string scalar")
-                })?;
-                Ok(Column::str(vec![s; n]))
+                if !self.is_text() {
+                    return Err(PyTypeError::new_err(
+                        "cannot compare a str column with a non-string scalar",
+                    ));
+                }
+                Ok(Column::str(vec![self.value.extract::<String>()?; n]))
             }
             DType::Datetime => Ok(Column::datetime(vec![self.datetime()?; n])),
             _ => {
+                if let Some(b) = self.bool_value() {
+                    return Ok(Column::bool(vec![b; n]));
+                }
                 let v = self.numeric_operand()?;
-                if let Some(b) = applies(v.extract::<bool>())? {
-                    Ok(Column::bool(vec![b; n]))
-                } else if let Some(i) = applies(v.extract::<i64>())? {
+                if let Some(i) = applies(v.extract::<i64>())? {
                     Ok(Column::i64(vec![i; n]))
                 } else if applies(v.extract::<f64>())?.is_some() {
                     Ok(broadcast(&self.write(DType::F64)?, n))
@@ -202,34 +215,98 @@ impl<'a, 'py> CellScalar<'a, 'py> {
             }
         }
     }
+
+    /// A single-cell column for whole-column broadcast (`df[name] = scalar`),
+    /// or `None` when `value` is a sequence / array of values rather than a scalar.
+    /// Shares [`CellScalar`] classification with cell writes, list inference and
+    /// index-zone detection; preserves NumPy scalar width (`int32`, `float32`) and
+    /// a masked 0-d `MaskedArray`'s own dtype and mask.
+    pub(crate) fn broadcast_cell(value: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
+        if crate::array_like::is_array(value)? {
+            return Ok(None);
+        }
+        // A masked 0-d MaskedArray keeps its own dtype and mask without inspecting
+        // the hidden payload (e.g. `np.ma.array(np.int32(99), mask=True)` -> int32 NA).
+        if crate::coerce::is_masked_numpy_scalar(value)? {
+            let ma = value.py().import("numpy.ma")?;
+            let one = ma.getattr("MaskedArray")?.call_method1("reshape", (value, 1))?;
+            return crate::coerce::pyany_to_column(&one).map(Some);
+        }
+        let scalar = CellScalar::of(value)?;
+        let v = scalar.value();
+        match scalar.source {
+            Source::Float(x) => Ok(Some(Column::f64(vec![x]))),
+            Source::Bool(b) => Ok(Some(Column::bool(vec![b]))),
+            Source::Text => Ok(Some(Column::str(vec![v.extract::<String>()?]))),
+            Source::Instant => Ok(Some(Column::datetime(vec![parse_ts(v)?]))),
+            Source::MissingInstant => Ok(Some(Column::datetime(vec![NAT]))),
+            Source::Missing => Ok(Some(Column::f64(vec![f64::NAN]))),
+            Source::Other => {
+                if v.is_instance_of::<PyInt>() {
+                    let i = v.extract::<i64>().map_err(|_| crate::coerce::int64_overflow())?;
+                    return Ok(Some(Column::i64(vec![i])));
+                }
+                if v.is_instance_of::<PyFloat>() {
+                    return Ok(Some(Column::f64(vec![v.extract::<f64>()?])));
+                }
+                if v.is_instance_of::<pyo3::types::PyBytes>()
+                    || v.is_instance_of::<pyo3::types::PyByteArray>()
+                {
+                    return Err(PyTypeError::new_err(
+                        "bytes have no volas dtype; decode them to str, or pass a list of integers",
+                    ));
+                }
+                if let Some(dtype) = crate::array_like::numpy_dtype(v)? {
+                    return numpy_numeric_broadcast(v, &dtype).map(Some);
+                }
+                if matches!(scalar.value, Cow::Owned(_)) {
+                    return Err(crate::coerce::column_value_error());
+                }
+                Ok(None)
+            }
+        }
+    }
 }
 
-/// A zero-dimensional array may hold a masked cell or wrap a Python scalar.
-/// Read that scalar itself so coercing the wrapper cannot round an integer or
-/// hide an unsupported type.
+/// Unwrap a 0-d NumPy array into its scalar once so every path (list inference,
+/// scalar read/write/arithmetic, index-zone detection and whole-column broadcast)
+/// classifies the same underlying value.
 pub(crate) fn normalize_numpy_scalar<'py>(
     array: &Bound<'py, PyUntypedArray>,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
     if crate::coerce::is_masked_numpy_scalar(array.as_any())? {
         return Ok(Some(array.py().None().into_bound(array.py())));
     }
-    if array.dtype().kind() != b'O' {
-        return Ok(None);
+    match array.dtype().kind() {
+        b'O' => {
+            let item = crate::coerce::ndarray_method(array.as_any(), "item", &[], None)?;
+            if crate::array_like::is_array(&item)? || item.is_instance_of::<PyUntypedArray>() {
+                return Err(PyTypeError::new_err(
+                    "a cell takes one value, not a nested array",
+                ));
+            }
+            Ok(Some(item))
+        }
+        b'b' | b'U' | b'S' => {
+            Ok(Some(crate::coerce::ndarray_method(array.as_any(), "item", &[], None)?))
+        }
+        b'M' => {
+            // Read via base `ndarray.__getitem__(())` so datetime64 preserves its
+            // native unit and NaT sentinel (`.item()` turns ns into int and NaT into None).
+            let empty = pyo3::types::PyTuple::empty(array.py()).into_any();
+            Ok(Some(crate::coerce::ndarray_method(array.as_any(), "__getitem__", &[empty], None)?))
+        }
+        _ => Ok(None),
     }
-    let item = crate::coerce::ndarray_method(array.as_any(), "item", &[], None)?;
-    if crate::array_like::is_array(&item)? || item.is_instance_of::<PyUntypedArray>() {
-        return Err(PyTypeError::new_err(
-            "a cell takes one value, not a nested array",
-        ));
-    }
-    Ok(Some(item))
 }
 
 fn classify_scalar(item: &Bound<'_, PyAny>) -> PyResult<Source> {
     if let Ok(float) = item.cast_exact::<PyFloat>() {
         Ok(Source::Float(float.value()))
-    } else if item.is_exact_instance_of::<PyInt>() || item.is_exact_instance_of::<PyBool>() {
+    } else if item.is_exact_instance_of::<PyInt>() {
         Ok(Source::Other)
+    } else if let Ok(flag) = item.cast_exact::<PyBool>() {
+        Ok(Source::Bool(flag.is_true()))
     } else if item.is_instance_of::<PyString>() {
         Ok(Source::Text)
     } else {
@@ -241,6 +318,9 @@ fn source_type(item: &Bound<'_, PyAny>) -> PyResult<Source> {
     let py = item.py();
     if item.is_none() || item.is(na(py).bind(py)) {
         return Ok(Source::Missing);
+    }
+    if crate::convert::is_bool_scalar(item) {
+        return Ok(Source::Bool(item.extract::<bool>()?));
     }
     let kind = crate::array_like::dtype_kind(item)?;
     if kind == Some(b'c') || item.is_instance_of::<PyComplex>() {
@@ -260,11 +340,6 @@ fn source_type(item: &Bound<'_, PyAny>) -> PyResult<Source> {
         ));
     }
     // NaT is how pandas and NumPy spell a missing instant: a missing cell, never an instant.
-    if kind == Some(b'M') && item.is_instance_of::<PyUntypedArray>() {
-        return Err(PyTypeError::new_err(
-            "a datetime cell takes a scalar; pass the datetime array element itself",
-        ));
-    }
     if kind == Some(b'M') {
         if let Some(value) = crate::coerce::numpy_time_value(item, "M") {
             return Ok(if value?.2 == NAT { Source::MissingInstant } else { Source::Instant });
@@ -283,27 +358,71 @@ fn source_type(item: &Bound<'_, PyAny>) -> PyResult<Source> {
     Ok(Source::Other)
 }
 
+fn numpy_numeric_broadcast(
+    v: &Bound<'_, PyAny>,
+    dtype: &Bound<'_, numpy::PyArrayDescr>,
+) -> PyResult<Column> {
+    // Read a 0-d ndarray through base `ndarray.item` so a subclass cannot override
+    // `__float__` / `__index__` and non-native byte orders read cleanly.
+    let raw = if v.is_instance_of::<PyUntypedArray>() {
+        Cow::Owned(crate::coerce::ndarray_method(v, "item", &[], None)?)
+    } else {
+        Cow::Borrowed(v)
+    };
+    let item = raw.as_ref();
+    match (dtype.kind(), dtype.itemsize()) {
+        (b'i', 4) => Ok(Column::i32(vec![item.extract::<i32>()?])),
+        (b'i', _) => Ok(Column::i64(vec![item.extract::<i64>()?])),
+        (b'u', _) => {
+            let i = item.extract::<i64>().map_err(|_| crate::coerce::int64_overflow())?;
+            Ok(Column::i64(vec![i]))
+        }
+        (b'f', 4) => Ok(Column::f32(vec![item.extract::<f32>()?])),
+        (b'f', _) => Ok(Column::f64(vec![item.extract::<f64>()?])),
+        _ => Err(crate::coerce::column_value_error()),
+    }
+}
+
+/// An integer element read during list-column inference: classifies Python `bool`
+/// and `np.bool_` as booleans before integer extraction so NumPy 2.x never emits
+/// a `DeprecationWarning` from `np.bool_.__index__`.
+#[repr(transparent)]
+pub(crate) struct ListInt(pub(crate) i64);
+
+impl crate::sequence::Held for ListInt {}
+
+impl<'py> FromPyObject<'_, 'py> for ListInt {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        if let Ok(integer) = ob.cast_exact::<PyInt>() {
+            return integer.extract::<i64>().map(Self);
+        }
+        if crate::convert::is_bool_scalar(&ob) {
+            return Ok(Self(i64::from(ob.extract::<bool>()?)));
+        }
+        ob.extract::<i64>().map(Self)
+    }
+}
+
 /// The shared length-one conversion for cell writes and dict append values.
 #[inline]
 pub(crate) fn scalar_to_column(v: &Bound<'_, PyAny>, target: DType) -> PyResult<Column> {
     CellScalar::of(v)?.write(target)
 }
 
-/// A Python number as its natural 1-cell column, before any conversion: a bool
-/// -> `Bool`, an integer (a Python `int` or a NumPy integer, via the integer
-/// protocol `operator.index`) ->
-/// `I64`, a float -> `F64`. An integer past int64 has no column of its own: it
-/// may still land in a float `target` when float64 holds it exactly (and float32
-/// too, for a float32 target), checked by Python's exact int / float comparison;
-/// otherwise it raises — never a rounded or saturated value.
+/// A Python number as its natural 1-cell column, before any conversion: an integer
+/// (a Python `int` or a NumPy integer, via the integer protocol `operator.index`)
+/// -> `I64`, a float -> `F64`. Booleans are already classified as [`Source::Bool`].
+/// An integer past int64 has no column of its own: it may still land in a float
+/// `target` when float64 holds it exactly (and float32 too, for a float32 target),
+/// checked by Python's exact int / float comparison; otherwise it raises — never a
+/// rounded or saturated value.
 fn number_column(v: &Bound<'_, PyAny>, target: DType) -> PyResult<Column> {
     if v.is_exact_instance_of::<pyo3::types::PyInt>() {
         if let Ok(i) = v.extract::<i64>() {
             return Ok(Column::i64(vec![i]));
         }
-    }
-    if let Ok(b) = v.extract::<bool>() {
-        return Ok(Column::bool(vec![b])); // a Python or NumPy bool
     }
     // an integer-like value: Python's integer protocol, looked up on the type, whose
     // result is always an `int`; an error its `__index__` raises is the caller's
