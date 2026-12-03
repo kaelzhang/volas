@@ -18,7 +18,7 @@ pub fn compensated_add(high: f64, low: f64, term: f64) -> (f64, f64, bool) {
 }
 
 mod center;
-pub use center::Center;
+pub use center::{Center, Compensated, ExactDeviation, StepWeights};
 mod quotient;
 mod rational;
 pub use quotient::{Quotient, QuotientSum, centered_quotient_ratio};

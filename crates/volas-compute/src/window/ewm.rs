@@ -2,11 +2,13 @@
 //! uses native floats and transfers the live state to a wider exponent range
 //! before tiny weights, out-of-band observations or decay can erase a moment.
 
+use std::mem::MaybeUninit;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
 use super::{validate_alpha, validate_pair, WindowError};
+use crate::buf::build_f64;
 use crate::missing::is_missing;
-use volas_core::float::Center;
+use volas_core::float::{Center, Compensated, StepWeights};
 
 // The mean can carry another weight before it enters the moment update.
 const MIN_MOMENT_WEIGHT: f64 = f64::from_bits((1023 - 100) << 52);
@@ -18,7 +20,7 @@ const MIN_DECAY: f64 = f64::from_bits((1023 - 53) << 52);
 
 #[derive(Clone, Copy)]
 struct Weights {
-    decay: f64,
+    decay: (f64, f64),
     new: f64,
     adjust: bool,
     ignore_na: bool,
@@ -27,13 +29,18 @@ struct Weights {
 
 impl Weights {
     fn new(alpha: f64, adjust: bool, ignore_na: bool, min_periods: usize) -> Self {
-        Self { decay: 1.0 - alpha, new: if adjust { 1.0 } else { alpha },
+        Self { decay: volas_core::float::two_sum(1.0, -alpha), new: if adjust { 1.0 } else { alpha },
             adjust, ignore_na, minimum: min_periods.max(1) }
     }
 
     #[inline(always)]
     fn decayed<T: Number>(self, weight: T) -> T {
-        weight * T::from(self.decay)
+        weight * T::from(self.decay.0)
+    }
+
+    #[inline(always)]
+    fn decayed_pair<T: Number>(self, weight: (T, T)) -> (T, T) {
+        StepWeights::mul_pair(weight, (T::from(self.decay.0), T::from(self.decay.1)))
     }
 
     #[inline(always)]
@@ -60,7 +67,7 @@ struct State<T> {
     cov: T,
     vx: T,
     vy: T,
-    weight: T,
+    weight: (T, T),
     // Sum of products of distinct weights, counting each pair once. Computing
     // it from the difference of two squares would lose small weights.
     cross_weight: T,
@@ -70,29 +77,37 @@ struct State<T> {
 impl<T: Number> State<T> {
     fn new() -> Self {
         Self { means: [Center::default(); 2], cov: T::default(), vx: T::default(), vy: T::default(),
-            weight: T::from(1.0), cross_weight: T::default(), observations: 0 }
+            weight: (T::from(1.0), T::default()), cross_weight: T::default(), observations: 0 }
     }
 
     #[inline(always)]
-    fn observe<const PAIRED: bool, const CORRELATION: bool>(&mut self, x: f64, y: f64, w: Weights) -> bool {
+    fn seed<const PAIRED: bool>(&mut self, x: f64, y: f64) {
         let x = T::from(x);
         let y = if PAIRED { T::from(y) } else { x };
-        if self.observations == 0 {
-            self.means = [Center::exact(x), Center::exact(y)];
-            self.observations = 1;
-            return true;
-        }
+        self.means = [Center::exact(x), Center::exact(y)];
+        self.observations = 1;
+    }
+
+    #[inline(always)]
+    fn observe<const PAIRED: bool, const CORRELATION: bool, const ADJUST: bool>(
+        &mut self, x: f64, y: f64, w: Weights,
+    ) -> bool {
+        let x = T::from(x);
+        let y = if PAIRED { T::from(y) } else { x };
         let [mx, my] = self.means;
-        let (old, new) = (w.decayed(self.weight), T::from(w.new));
-        let total = old + new;
-        let inv = T::from(1.0) / total;
-        let (old_ratio, new_ratio) = (old * inv, new * inv);
-        let dx = mx.deviation(x);
-        let dy = if PAIRED { my.deviation(y) } else { dx };
+        let old = w.decayed_pair(self.weight);
+        let new = T::from(w.new);
+        let total = StepWeights::add_nonneg(old, new);
+        let inv = T::from(1.0) / total.0;
+        let (old_ratio, new_ratio) = (old.0 * inv, new * inv);
+        let dx_exact = mx.exact_deviation(x);
+        let dy_exact = if PAIRED { my.exact_deviation(y) } else { dx_exact };
+        let (dx, dy) = (dx_exact.value(), dy_exact.value());
         if !T::deviations_fit::<PAIRED>(dx, dy) {
             return false;
         }
-        let anchor_value = old.le_nonneg(new);
+        let anchor_value = old.0.le_nonneg(new);
+        let step = StepWeights::new(old, new, total, inv, old_ratio, new_ratio, anchor_value);
         self.observations += 1;
         let factor = old_ratio * new_ratio;
         self.cov = old_ratio * self.cov + factor * (dx * dy);
@@ -100,23 +115,24 @@ impl<T: Number> State<T> {
             self.vx = old_ratio * self.vx + factor * (dx * dx);
             self.vy = old_ratio * self.vy + factor * (dy * dy);
         }
-        self.means[0] = mx.weighted_step(x, dx, old_ratio, new_ratio, anchor_value, T::two_sum);
+        self.means[0] = mx.weighted_step(x, dx_exact, step);
         if PAIRED {
-            self.means[1] = my.weighted_step(y, dy, old_ratio, new_ratio, anchor_value, T::two_sum);
+            self.means[1] = my.weighted_step(y, dy_exact, step);
         }
-        self.cross_weight = self.cross_weight * T::from(w.decay * w.decay) + old * new;
-        self.weight = total;
-        if !w.adjust {
-            self.cross_weight = self.cross_weight / (total * total);
-            self.weight = T::from(1.0);
+        self.cross_weight = self.cross_weight * T::from(w.decay.0 * w.decay.0) + old.0 * new;
+        if ADJUST {
+            self.weight = total;
+        } else {
+            self.cross_weight = self.cross_weight / (total.0 * total.0);
+            self.weight = (T::from(1.0), T::default());
         }
         true
     }
 
     #[inline(always)]
     fn decay(&mut self, w: Weights) {
-        self.cross_weight = self.cross_weight * T::from(w.decay * w.decay);
-        self.weight = w.decayed(self.weight);
+        self.cross_weight = self.cross_weight * T::from(w.decay.0 * w.decay.0);
+        self.weight = w.decayed_pair(self.weight);
     }
 
     #[inline(always)]
@@ -127,7 +143,7 @@ impl<T: Number> State<T> {
     }
 
     #[inline]
-    fn read(&self, moment: Moment, w: Weights) -> f64 {
+    fn read<const PAIRED: bool>(&self, moment: Moment, w: Weights) -> f64 {
         if self.observations < w.minimum {
             return f64::NAN;
         }
@@ -149,11 +165,11 @@ impl<T: Number> State<T> {
                     if !self.cross_weight.positive() {
                         return f64::NAN;
                     }
-                    let numerator = self.weight * self.weight;
+                    let numerator = self.weight.0 * self.weight.0;
                     let denominator = self.cross_weight + self.cross_weight;
                     (numerator / denominator) * self.cov
                 };
-                if matches!(moment, Moment::Deviation { .. }) { cov.sqrt().to_float() }
+                if !PAIRED && matches!(moment, Moment::Deviation { .. }) { cov.sqrt().to_float() }
                 else { cov.to_float() }
             }
         }
@@ -163,7 +179,7 @@ impl<T: Number> State<T> {
 impl From<State<f64>> for State<Wide> {
     fn from(s: State<f64>) -> Self {
         Self { means: s.means.map(|c| c.map(Wide::from)), cov: s.cov.into(),
-            vx: s.vx.into(), vy: s.vy.into(), weight: s.weight.into(),
+            vx: s.vx.into(), vy: s.vy.into(), weight: (s.weight.0.into(), s.weight.1.into()),
             cross_weight: s.cross_weight.into(), observations: s.observations }
     }
 }
@@ -178,54 +194,79 @@ fn ordinary(value: f64) -> bool {
     (magnitude == 0) | (magnitude.wrapping_sub(LOW) <= HIGH - LOW)
 }
 
-fn run<const PAIRED: bool, const CORRELATION: bool>(
-    x: &[f64], y: &[f64], w: Weights, moment: Moment,
-) -> Vec<f64> {
-    let mut out = Vec::with_capacity(x.len());
-    if w.new < MIN_MOMENT_WEIGHT {
-        extend::<PAIRED, CORRELATION>(&mut out, x, y, State::new(), w, moment);
-        return out;
-    }
-
-    let mut state = State::<f64>::new();
-    for (row, (&xi, &yi)) in x.iter().zip(y).enumerate() {
-        let present = if PAIRED { ordinary(xi) & ordinary(yi) } else { ordinary(xi) };
-        if present && (w.decay == 0.0 || !state.near_underflow::<CORRELATION>())
-            && state.observe::<PAIRED, CORRELATION>(xi, yi, w)
-        {
-            out.push(state.read(moment, w));
-            continue;
-        }
-        if !present {
-            if let Some((weight, cross_weight)) = skip_native_gap::<PAIRED>(
-                xi, yi, state.weight, state.cross_weight, state.observations, w, &mut out,
-            ) {
-                state.weight = weight;
-                state.cross_weight = cross_weight;
-                continue;
+volas_core::fma_dispatch! {
+    #[inline(never)]
+    fn run[const PAIRED: bool, const CORRELATION: bool, const ADJUST: bool]::[PAIRED, CORRELATION, ADJUST](
+        x: &[f64], y: &[f64], w: Weights, moment: Moment,
+    ) -> Vec<f64> {
+        build_f64(x.len(), |out| {
+            if w.new < MIN_MOMENT_WEIGHT {
+                extend::<PAIRED, CORRELATION>(out, x, y, State::new(), w, moment, f64::NAN);
+                return;
             }
-        }
-        extend::<PAIRED, CORRELATION>(&mut out, &x[row..], &y[row..], state.into(), w, moment);
-        break;
+
+            let mut state = State::<f64>::new();
+            let mut last = f64::NAN;
+            let mut start = 0;
+            for (row, ((slot, &xi), &yi)) in out.iter_mut().zip(x).zip(y).enumerate() {
+                let present = if PAIRED { ordinary(xi) & ordinary(yi) } else { ordinary(xi) };
+                if present {
+                    state.seed::<PAIRED>(xi, yi);
+                    last = state.read::<PAIRED>(moment, w);
+                    slot.write(last);
+                    start = row + 1;
+                    break;
+                }
+                if is_missing(xi) || (PAIRED && is_missing(yi)) {
+                    slot.write(f64::NAN);
+                    start = row + 1;
+                    continue;
+                }
+                extend::<PAIRED, CORRELATION>(&mut out[row..], &x[row..], &y[row..], state.into(), w, moment, f64::NAN);
+                return;
+            }
+
+            for (offset, ((slot, &xi), &yi)) in out[start..].iter_mut().zip(&x[start..]).zip(&y[start..]).enumerate() {
+                let present = if PAIRED { ordinary(xi) & ordinary(yi) } else { ordinary(xi) };
+                if present && (w.decay.0 == 0.0 || !state.near_underflow::<CORRELATION>())
+                    && state.observe::<PAIRED, CORRELATION, ADJUST>(xi, yi, w)
+                {
+                    last = state.read::<PAIRED>(moment, w);
+                    slot.write(last);
+                    continue;
+                }
+                if !present {
+                    if let Some((weight, cross_weight)) = skip_native_gap::<PAIRED>(
+                        xi, yi, state.weight, state.cross_weight, state.observations, w,
+                    ) {
+                        state.weight = weight;
+                        state.cross_weight = cross_weight;
+                        slot.write(last);
+                        continue;
+                    }
+                }
+                let row = start + offset;
+                extend::<PAIRED, CORRELATION>(&mut out[row..], &x[row..], &y[row..], state.into(), w, moment, last);
+                break;
+            }
+        })
     }
-    out
 }
 
 #[cold]
 #[inline(never)]
 fn skip_native_gap<const PAIRED: bool>(
-    x: f64, y: f64, weight: f64, cross_weight: f64, observations: usize, w: Weights, out: &mut Vec<f64>,
-) -> Option<(f64, f64)> {
+    x: f64, y: f64, weight: (f64, f64), cross_weight: f64, observations: usize, w: Weights,
+) -> Option<((f64, f64), f64)> {
     let missing = is_missing(x) || (PAIRED && is_missing(y));
-    if !missing || !gap_fits_native(weight, observations, w) {
+    if !missing || !gap_fits_native(weight.0, observations, w) {
         return None;
     }
     let next = if w.decays_gap(observations) {
-        (w.decayed(weight), cross_weight * (w.decay * w.decay))
+        (w.decayed_pair(weight), cross_weight * (w.decay.0 * w.decay.0))
     } else {
         (weight, cross_weight)
     };
-    out.push(out.last().copied().unwrap_or(f64::NAN));
     Some(next)
 }
 
@@ -234,7 +275,7 @@ fn skip_native_gap<const PAIRED: bool>(
 fn gap_fits_native(weight: f64, observations: usize, w: Weights) -> bool {
     // Check the old weight at the next observation. Pass scalars so the native
     // moment state can stay in registers across ordinary rows.
-    !w.decays_gap(observations) || w.decay == 0.0 || weight * (w.decay * w.decay) >= MIN_DECAY
+    !w.decays_gap(observations) || w.decay.0 == 0.0 || weight * (w.decay.0 * w.decay.0) >= MIN_DECAY
 }
 
 // Test a nonzero magnitude against the floor with one unsigned comparison.
@@ -257,16 +298,23 @@ impl State<f64> {
 #[cold]
 #[inline(never)]
 fn extend<const PAIRED: bool, const CORRELATION: bool>(
-    out: &mut Vec<f64>, x: &[f64], y: &[f64], mut state: State<Wide>, w: Weights, moment: Moment,
+    out: &mut [MaybeUninit<f64>], x: &[f64], y: &[f64], mut state: State<Wide>, w: Weights, moment: Moment, mut last: f64,
 ) {
-    for (&x, &y) in x.iter().zip(y) {
+    for ((slot, &x), &y) in out.iter_mut().zip(x).zip(y) {
         if is_missing(x) || (PAIRED && is_missing(y)) {
             state.skip(w);
             // A gap preserves the previous result while the weights decay.
-            out.push(out.last().copied().unwrap_or(f64::NAN));
+            slot.write(last);
         } else {
-            state.observe::<PAIRED, CORRELATION>(x, y, w);
-            out.push(state.read(moment, w));
+            if state.observations == 0 {
+                state.seed::<PAIRED>(x, y);
+            } else if w.adjust {
+                state.observe::<PAIRED, CORRELATION, true>(x, y, w);
+            } else {
+                state.observe::<PAIRED, CORRELATION, false>(x, y, w);
+            }
+            last = state.read::<PAIRED>(moment, w);
+            slot.write(last);
         }
     }
 }
@@ -359,8 +407,12 @@ fn moments<const PAIRED: bool>(x: &[f64], y: &[f64], alpha: f64, adjust: bool, i
         validate_pair(x, y)?;
     }
     let w = Weights::new(alpha, adjust, ignore_na, min_periods);
-    Ok(if matches!(moment, Moment::Correlation) { run::<PAIRED, true>(x, y, w, moment) }
-        else { run::<PAIRED, false>(x, y, w, moment) })
+    Ok(match (matches!(moment, Moment::Correlation), adjust) {
+        (true, true) => run::<PAIRED, true, true>(x, y, w, moment),
+        (true, false) => run::<PAIRED, true, false>(x, y, w, moment),
+        (false, true) => run::<PAIRED, false, true>(x, y, w, moment),
+        (false, false) => run::<PAIRED, false, false>(x, y, w, moment),
+    })
 }
 
 /// pandas `ewm(...).cov(other)`. `bias=false` applies the debiasing factor.
@@ -384,9 +436,8 @@ pub fn ewm_corr(x: &[f64], y: &[f64], alpha: f64, adjust: bool, ignore_na: bool,
     moments::<true>(x, y, alpha, adjust, ignore_na, min_periods, Moment::Correlation)
 }
 
-trait Number: Copy + Default + PartialEq + From<f64> + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> + Div<Output = Self> + Neg<Output = Self> {
+trait Number: Compensated + PartialEq + From<f64> + Div<Output = Self> {
     fn deviations_fit<const PAIRED: bool>(dx: Self, dy: Self) -> bool;
-    fn two_sum(a: Self, b: Self) -> (Self, Self);
     fn le_nonneg(self, other: Self) -> bool;
     fn sqrt(self) -> Self;
     fn positive(self) -> bool;
@@ -399,11 +450,6 @@ impl Number for f64 {
         // Check before forming products: 2^-100 * (2^-450)^2 is still normal.
         const FLOOR: f64 = f64::from_bits((1023 - 450) << 52);
         !below_floor(dx, FLOOR) && (!PAIRED || !below_floor(dy, FLOOR))
-    }
-
-    #[inline(always)]
-    fn two_sum(a: Self, b: Self) -> (Self, Self) {
-        volas_core::float::two_sum(a, b)
     }
 
     #[inline(always)]
@@ -482,10 +528,7 @@ impl Div for Wide {
     }
 }
 
-impl Number for Wide {
-    #[inline(always)]
-    fn deviations_fit<const PAIRED: bool>(_: Self, _: Self) -> bool { true }
-
+impl Compensated for Wide {
     fn two_sum(a: Self, b: Self) -> (Self, Self) {
         if a.mantissa == 0.0 {
             return (Self { mantissa: a.mantissa + b.mantissa, exponent: b.exponent }, Self::default());
@@ -502,6 +545,40 @@ impl Number for Wide {
         let (sum, error) = volas_core::float::two_sum(big.mantissa, aligned);
         (Self::new(sum, big.exponent), Self::new(error, big.exponent))
     }
+
+    fn two_diff(a: Self, b: Self) -> (Self, Self) {
+        Self::two_sum(a, -b)
+    }
+
+    #[cold]
+    fn two_prod(a: Self, b: Self) -> (Self, Self) {
+        let p = a.mantissa * b.mantissa;
+        let e = a.mantissa.mul_add(b.mantissa, -p);
+        let exp = a.exponent.saturating_add(b.exponent);
+        (Self::new(p, exp), Self::new(e, exp))
+    }
+
+    #[cold]
+    fn mul_add(a: Self, b: Self, c: Self) -> Self {
+        if a.mantissa == 0.0 || b.mantissa == 0.0 {
+            return Self { mantissa: a.mantissa * b.mantissa, exponent: 0 } + c;
+        }
+        if c.mantissa == 0.0 {
+            return a * b;
+        }
+        let exp = a.exponent.saturating_add(b.exponent);
+        let diff = c.exponent.saturating_sub(exp);
+        if diff > 108 {
+            return c;
+        }
+        let aligned = volas_core::float::shift(c.mantissa, diff.max(-900) as i32);
+        Self::new(a.mantissa.mul_add(b.mantissa, aligned), exp)
+    }
+}
+
+impl Number for Wide {
+    #[inline(always)]
+    fn deviations_fit<const PAIRED: bool>(_: Self, _: Self) -> bool { true }
 
     fn le_nonneg(self, other: Self) -> bool {
         self.mantissa == 0.0 || (self.exponent, self.mantissa) <= (other.exponent, other.mantissa)
