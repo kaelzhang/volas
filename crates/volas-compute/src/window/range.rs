@@ -10,6 +10,7 @@
 
 use super::{buf_var, win_start, window_mean};
 use crate::range::scaled;
+use volas_core::float::{Wide, exact_centered_cube};
 
 /// The present rows of the window ending at `i`.
 fn present(data: &[f64], window: usize, i: usize) -> impl Iterator<Item = f64> + '_ {
@@ -21,8 +22,7 @@ fn present(data: &[f64], window: usize, i: usize) -> impl Iterator<Item = f64> +
 #[cold]
 #[inline(never)]
 pub(super) fn mean_of(rows: &[f64]) -> f64 {
-    let (rows, scale) = scaled(rows.iter().copied());
-    window_mean(&rows) * scale
+    crate::range::mean_of(rows.iter().map(|&x| (1.0, x)), rows.len() as f64)
 }
 
 /// An absolute deviation can overflow before the mean of the deviations is read.
@@ -36,8 +36,8 @@ pub(super) fn abs_dev_of(rows: &[f64]) -> f64 {
 /// [`mean_of`] the present rows of the window ending at `i`.
 #[cold]
 #[inline(never)]
-pub(super) fn mean_at(data: &[f64], window: usize, i: usize) -> f64 {
-    mean_of(&present(data, window, i).collect::<Vec<_>>())
+pub(super) fn mean_at(data: &[f64], window: usize, i: usize, count: usize) -> f64 {
+    crate::range::mean_of(present(data, window, i).map(|x| (1.0, x)), count as f64)
 }
 
 /// The variance statistic `read(variance, count)` of the `n` present rows of the window
@@ -71,20 +71,40 @@ pub(super) fn var_at(
 /// from it — the one branch per window, in place of the test for a variance of zero;
 /// else the window is read from its rows scaled into range (no variance there: NaN).
 #[inline(always)]
-pub(super) fn scale_free(b: &[f64], m: f64, moments: impl Fn(&[f64], f64) -> (f64, f64), read: impl Fn(f64, f64) -> f64) -> f64 {
+pub(super) fn scale_free(b: &[f64], m: f64, moments: impl Fn(&[f64], f64) -> (f64, f64), read: impl Fn(f64, f64) -> f64, recover: impl FnOnce() -> f64) -> f64 {
     let (m2, mk) = moments(b, m);
     // one comparison of the bits: `2⁻²⁴⁰ <= m2 <= 2²⁴⁰` (false for a negative or NaN one)
     const LOW: u64 = (1023 - 240) << 52;
     if m2.to_bits().wrapping_sub(LOW) <= (480 << 52) {
         return read(m2, mk);
     }
-    scale_free_scaled(b, moments, read)
+    recover()
 }
 
 #[cold]
 #[inline(never)]
-fn scale_free_scaled(b: &[f64], moments: impl Fn(&[f64], f64) -> (f64, f64), read: impl Fn(f64, f64) -> f64) -> f64 {
+pub(super) fn scale_free_scaled(b: &[f64], moments: impl Fn(&[f64], f64) -> (f64, f64), read: impl Fn(f64, f64) -> f64) -> f64 {
     let (rows, _) = scaled(b.iter().copied());
     let (m2, mk) = moments(&rows, window_mean(&rows));
     if m2 <= 0.0 { f64::NAN } else { read(m2, mk) }
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn skew_of(
+    b: &[f64], correction: f64, moments: impl Fn(&[f64], f64) -> (f64, f64),
+    read: impl Fn(f64, f64) -> f64,
+) -> f64 {
+    let n = b.len() as f64;
+    let (rows, scale) = scaled(b.iter().copied());
+    let (m2, m3) = moments(&rows, window_mean(&rows));
+    // Keep source-order rounding when scaling retained the input bits or
+    // the scaled third moment is normal. A rounded-away row can affect a
+    // third moment whose only remaining terms are at the subnormal scale.
+    if m3.is_normal() || b.iter().zip(&rows).all(|(&raw, &fitted)| raw == fitted * scale) {
+        return read(m2, m3);
+    }
+    let scale = Wide::of(scale);
+    let divisor = Wide::of(m2.powf(1.5) * n * n * n / correction).mul(scale).mul(scale).mul(scale);
+    exact_centered_cube(b.iter().copied(), n).divided_by(divisor)
 }

@@ -817,8 +817,9 @@ The window API is pandas-aligned and differential-tested method by method
   sum of its present values (`math.fsum`), however the window was reached: an
   outlier that has left the window leaves no trace, even two of different magnitudes
   (`[1.1, 1e35, 1e20, 1.3, 2.7, 3.1, 4.9]`, `rolling(4).sum()` ends at `12.0`). A mean
-  is that exact sum over the count. Window sums retain small terms through
-  cancellation after an intermediate overflow. An expanding window keeps every value, so once
+  is that exact sum over the count. Window sums and means retain small terms
+  through intermediate overflow. Window skewness retains small asymmetries
+  after oversized moment terms cancel. An expanding window keeps every value, so once
   its exact sum needs more than two words (an extreme value far from the rest's
   magnitude) each later row is summed exactly the slow way, at several times the
   per-row cost of the compensated add. pandas's Kahan-compensated running sum keeps one
@@ -829,7 +830,7 @@ The window API is pandas-aligned and differential-tested method by method
   where pandas's running moments lose digits when a window's mean dwarfs its spread.
   A window whose sums leave the float range — squares of values beyond `1.3e154` or of
   deviations below `1.5e-162`, or a sum past `1.8e308` — is computed from its own rows
-  scaled into range, so the result is the statistic itself: `[1e308, 1e308]` has the
+  with range recovery. `[1e308, 1e308]` has the
   mean `1e308`, `[1e160, 2e160]` the standard deviation `7.07e159` (pandas 3.0.3:
   `inf`), and `[1e-200, 2e-200]` the standard deviation `7.07e-201` (pandas 3.0.3:
   `0.0`). Only a statistic that is itself past the range is `inf` or `0` (the variance

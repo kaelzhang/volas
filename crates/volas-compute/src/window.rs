@@ -171,7 +171,7 @@ pub fn mean(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>,
     Ok(present_sums_at(data, window, min_periods, |x| [x], |i, [s], n| {
         let mean = s.mean(n as f64);
         // present rows are finite: only a sum past the f64 range reads non-finite
-        if mean.is_finite() { mean } else { range::mean_at(data, window, i) }
+        if mean.is_finite() { mean } else { range::mean_at(data, window, i, n) }
     }))
 }
 }
@@ -380,11 +380,14 @@ pub fn skew(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>,
         if is_constant(b) {
             return 0.0;
         }
-        range::scale_free(b, m, |b, m| {
+        let correction = (n * (n - 1.0)).sqrt() / (n - 2.0);
+        let moments = |b: &[f64], m: f64| {
             let m2 = b.iter().map(|x| (x - m).powi(2)).sum::<f64>() / n;
             let m3 = b.iter().map(|x| (x - m).powi(3)).sum::<f64>() / n;
             (m2, m3)
-        }, |m2, m3| (n * (n - 1.0)).sqrt() / (n - 2.0) * m3 / m2.powf(1.5))
+        };
+        let read = |m2: f64, m3| correction * m3 / m2.powf(1.5);
+        range::scale_free(b, m, moments, read, || range::skew_of(b, correction, moments, read))
     }))
 }
 
@@ -400,11 +403,13 @@ pub fn kurt(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>,
         if is_constant(b) {
             return -3.0;
         }
-        range::scale_free(b, m, |b, m| {
+        let moments = |b: &[f64], m: f64| {
             let m2 = b.iter().map(|x| (x - m).powi(2)).sum::<f64>() / n;
             let m4 = b.iter().map(|x| (x - m).powi(4)).sum::<f64>() / n;
             (m2, m4)
-        }, |m2, m4| ((n + 1.0) * m4 / (m2 * m2) - 3.0 * (n - 1.0)) * (n - 1.0) / ((n - 2.0) * (n - 3.0)))
+        };
+        let read = |m2, m4| ((n + 1.0) * m4 / (m2 * m2) - 3.0 * (n - 1.0)) * (n - 1.0) / ((n - 2.0) * (n - 3.0));
+        range::scale_free(b, m, moments, read, || range::scale_free_scaled(b, moments, read))
     }))
 }
 
