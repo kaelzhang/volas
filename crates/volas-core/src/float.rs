@@ -61,6 +61,8 @@ fn shift_wide(x: f64, e: i32) -> f64 {
 
 #[inline(always)]
 fn pow2(e: i32) -> f64 {
+    #[cfg(test)]
+    shift_tests::count_step();
     f64::from_bits(((1023 + e) as u64) << 52)
 }
 
@@ -858,6 +860,42 @@ mod quotient_tests {
 #[cfg(test)]
 mod shift_tests {
     use super::{shift, Wide};
+
+    thread_local! {
+        static SHIFT_STEPS: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn count_step() {
+        SHIFT_STEPS.with(|steps| {
+            if let Some((used, limit)) = steps.get() {
+                let used = used + 1;
+                assert!(used <= limit, "{used} shift steps exceed limit {limit}");
+                steps.set(Some((used, limit)));
+            }
+        });
+    }
+
+    #[test]
+    fn shift_work_is_constant_for_every_exponent() {
+        for (e, expected_steps) in [
+            (0, 1),
+            (-1022, 1),
+            (1023, 1),
+            (-1023, 2),
+            (1024, 2),
+            (-2099, 2),
+            (2098, 2),
+            (-2_147_483_136, 2),
+            (2_147_483_136, 2),
+            (i32::MIN, 2),
+            (i32::MAX, 2),
+        ] {
+            SHIFT_STEPS.set(Some((0, expected_steps)));
+            let _ = shift(1.5, e);
+            let (used, _) = SHIFT_STEPS.replace(None).unwrap();
+            assert_eq!(used, expected_steps, "e={e}");
+        }
+    }
 
     #[test]
     fn shift_matches_extremes_and_saturates_bit_identically() {

@@ -1,5 +1,5 @@
 //! Stochastic momentum's two double-EMA cascades and optional signal EMA.
-use crate::range::{self, decay::{DecayScale, near_decay, peak}};
+use crate::range::{self, decay::{DecayScale, Magnitude, near_decay}};
 use crate::raw::indicators::MaStage;
 
 fn initial(d: usize, signal: Option<usize>, rows: usize) -> Option<Vec<f64>> {
@@ -67,22 +67,23 @@ fn step_prices(prices: [f64; 3], d: usize, signal: Option<usize>, row: usize, st
     let end = price_and_signal_words(len, signal);
     if state.len().checked_sub(1) != Some(end) || next.len() != state.len() { return None; }
     let values = differences(prices);
+    let input = Magnitude::peak(&values);
     if state[end] == 1.0 {
         if d == 1 && values.iter().all(|x| x.is_finite()) {
-            return step_at_scale(prices, values, ema, signal, row, state, next, DecayScale::PLAIN, DecayScale::PLAIN, true);
+            let desired = DecayScale::PLAIN.for_step(Magnitude::ZERO, input);
+            return step_at_scale(prices, values, ema, signal, row, state, next, DecayScale::PLAIN, desired, true);
         }
         return step_lowered(prices, ema, signal, row, state, next);
     }
     let scale = DecayScale::decode(state[end])?;
-    let input = peak(&values);
-    let desired = if DecayScale::ordinary_input(input) {
+    let desired = if input.is_ordinary() {
         DecayScale::PLAIN
     } else {
-        let (stage_peak, small_stage) = if d == 1 { (0.0, false) } else {
-            state[..4 * len].chunks_exact(len).fold((0.0_f64, false), |(m, small), stage| {
+        let (stage_peak, small_stage) = if d == 1 { (Magnitude::ZERO, false) } else {
+            state[..4 * len].chunks_exact(len).fold((Magnitude::ZERO, false), |(m, small), stage| {
                 // After the seed, the input tail no longer affects the update.
                 let active = if stage[0] == d as f64 { &stage[1..2] } else { &stage[1..] };
-                (m.max(peak(active)), small || active.iter().copied().any(near_decay))
+                (m.max(Magnitude::peak(active)), small || active.iter().copied().any(near_decay))
             })
         };
         scale.for_group(stage_peak, small_stage, input)
@@ -308,4 +309,20 @@ pub fn stoch_momentum_state_admits(d: usize, signal: Option<usize>, state: &[f64
         && stoch_momentum_scale_admits(state[end])
         && state[..4 * len].chunks_exact(len).all(|chunk| stage.admit_ema_count(chunk[0]).is_some())
         && signal.is_none_or(|p| MaStage::ema(p).admit_ema_count(state[4 * len]).is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_exit_from_lowered_state_lifts_subnormal_bar() {
+        let sub = f64::from_bits(1);
+        let high = [1e308, sub, sub];
+        let low = [-1e308, 0.0, 0.0];
+        let pos = stoch_momentum_pass(&high, &low, &[0.0, sub, sub], 1, 1, None, &mut ());
+        assert_eq!(pos, [0.0, 100.0, 100.0]);
+        let neg = stoch_momentum_pass(&high, &low, &[0.0, 0.0, sub], 1, 1, None, &mut ());
+        assert_eq!(neg, [0.0, -100.0, 100.0]);
+    }
 }

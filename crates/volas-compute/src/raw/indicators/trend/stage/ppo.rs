@@ -2,7 +2,7 @@
 //! Standalone and period-bank MAs still publish values in their own price units.
 
 use crate::pass::StateSink;
-use crate::range::decay::{DecayScale, near_decay, peak};
+use crate::range::decay::{DecayScale, Magnitude, near_decay};
 use super::{MaKind, MaStage};
 use super::super::{oscillator_order, percent_oscillator, percent_oscillator_in_place};
 
@@ -112,7 +112,7 @@ fn advance(
         return Some((f64::NAN, scale));
     }
     let relevant = if count == kind.seed_len(stage.period) { &state[1..1 + kind.kernel_len()] } else { &state[1..] };
-    let desired = scale.for_step(peak(relevant), input);
+    let desired = scale.for_step(Magnitude::peak(relevant), Magnitude::of(input));
     if desired == scale {
         return Some((stage.step(row, |_| scale.input(input), state, next)?, scale));
     }
@@ -136,10 +136,10 @@ fn read(fast: f64, slow: f64, f: DecayScale, s: DecayScale) -> f64 {
     if f == s || !fast.is_finite() || !slow.is_finite() || slow == 0.0 {
         return percent_oscillator::<false>(fast, slow);
     }
-    let common = if f.word() < s.word() { f } else { s };
-    let numerator = common.convert(fast, f);
-    let base = common.convert(slow, s);
-    if base.is_normal() {
+    let high = if f.word() > s.word() { f } else { s };
+    let numerator = high.convert(fast, f);
+    let base = high.convert(slow, s);
+    if numerator.is_finite() && base.is_finite() {
         percent_oscillator::<false>(numerator, base)
     } else {
         (f.wide(fast).div(s.wide(slow)).value() - 1.0) * 100.0
@@ -167,5 +167,15 @@ mod tests {
     fn ppo_projects_a_denominator_below_the_numerator_units() {
         let scale = DecayScale::decode(2048.0).unwrap();
         assert_eq!(read(1.0, 1.0, DecayScale::PLAIN, scale), f64::INFINITY);
+    }
+
+    #[test]
+    fn ppo_preserves_subnormal_denominator_rounding_to_min_positive() {
+        let scale = DecayScale::decode(512.0).unwrap();
+        let fast = f64::MIN_POSITIVE - f64::from_bits(1);
+        let slow = 2.0_f64.powi(-510) - 2.0_f64.powi(-563);
+        let got = read(fast, slow, DecayScale::PLAIN, scale);
+        let expected = ((2.0_f64.powi(-510) - 2.0_f64.powi(-562)) - slow) / slow * 100.0;
+        assert_eq!(got.to_bits(), expected.to_bits());
     }
 }
