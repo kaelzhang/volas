@@ -8,7 +8,7 @@ use std::ops::ControlFlow;
 use pyo3::conversion::FromPyObjectOwned;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PySequence, PyString};
+use pyo3::types::{PyByteArray, PyBytes, PyDict, PySequence, PyString};
 use pyo3::PyTypeInfo;
 
 /// The most items reserved before any is read past the first. A sequence's length is
@@ -98,10 +98,38 @@ pub(crate) fn sequence_items<'py, T: FromPyObjectOwned<'py> + Held>(obj: &Bound<
     sequence_with(obj, storage, read).map(Option::unwrap_or_default)
 }
 
-/// Check that `obj` is a Python sequence (not `str`, passing `PySequence_Check`).
+/// Whether `obj` is a binary buffer object (`bytes`, `bytearray`, or `memoryview`).
+/// Python's sequence protocol exposes all three as sequences of byte integers, so
+/// sequence admission rejects them alongside `str`.
+pub(crate) fn is_binary_scalar(obj: &Bound<'_, PyAny>) -> bool {
+    obj.is_instance_of::<PyBytes>()
+        || obj.is_instance_of::<PyByteArray>()
+        // SAFETY: `obj` is a live Python object, borrowed for the call; the check
+        // runs no Python code and cannot fail.
+        || unsafe { pyo3::ffi::PyMemoryView_Check(obj.as_ptr()) != 0 }
+}
+
+/// Whether `obj` is an admissible Python sequence (passes `PySequence_Check` and is
+/// not `str`, `bytes`, `bytearray`, or `memoryview`).
+pub(crate) fn is_sequence(obj: &Bound<'_, PyAny>) -> bool {
+    !obj.is_instance_of::<PyString>()
+        && !is_binary_scalar(obj)
+        // SAFETY: `obj` is a live Python object, borrowed for the call; the check
+        // runs no Python code and cannot fail.
+        && unsafe { pyo3::ffi::PySequence_Check(obj.as_ptr()) != 0 }
+}
+
+/// Check that `obj` is a Python sequence (not `str`, `bytes`, `bytearray`, or
+/// `memoryview`, passing `PySequence_Check`).
 fn sequence_check(obj: &Bound<'_, PyAny>) -> PyResult<()> {
     if obj.is_instance_of::<PyString>() {
         return Err(PyTypeError::new_err("Can't extract `str` to `Vec`"));
+    }
+    if is_binary_scalar(obj) {
+        return Err(PyTypeError::new_err(format!(
+            "Can't extract `{}` as a sequence",
+            obj.get_type().name()?
+        )));
     }
     // SAFETY: `obj` is a live Python object, borrowed for the call; the check runs no
     // Python code and cannot fail.
@@ -111,8 +139,8 @@ fn sequence_check(obj: &Bound<'_, PyAny>) -> PyResult<()> {
     Ok(())
 }
 
-/// Iterate the Python sequence `obj` (refusing `str` and non-sequences, without reserving
-/// by declared length).
+/// Iterate the Python sequence `obj` (refusing `str`, `bytes`, `bytearray`,
+/// `memoryview`, and non-sequences, without reserving by declared length).
 pub(crate) fn sequence_iter<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, pyo3::types::PyIterator>> {
     sequence_check(obj)?;
     obj.try_iter()

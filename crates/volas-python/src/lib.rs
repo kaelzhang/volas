@@ -141,6 +141,9 @@ pub(crate) use cell_scalar::{scalar_to_column, CellScalar};
 pub(crate) use coerce::*;
 pub(crate) use convert::*;
 pub(crate) use export_target::ExportTarget;
+pub(crate) use numpy_export::{
+    column_into_numpy, column_to_numpy, column_to_numpy_with, columns_to_numpy_with,
+};
 pub(crate) use frame::*;
 pub(crate) use frame_bounded::{LookbackBound, WindowState};
 pub(crate) use frame_derive::{uncarried_cached, RowSel};
