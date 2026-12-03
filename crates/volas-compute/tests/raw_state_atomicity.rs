@@ -16,7 +16,7 @@ fn index_resume_rejects_the_largest_row_without_writing_state() {
 fn finite_ma_steps_reject_the_largest_row_before_reading_a_term() {
     for matype in [0, 2, 5] {
         let stage = ind::MaStage::new(2, matype).unwrap();
-        let state = stage.initial(0);
+        let state = stage.initial(stage.lookback() + 1, 0).unwrap();
         let mut next = vec![42.0; state.len()];
         let result = stage.step(usize::MAX, |_| panic!("invalid row reached the term"), &state, &mut next);
         assert_eq!(result, None, "matype {matype}");
