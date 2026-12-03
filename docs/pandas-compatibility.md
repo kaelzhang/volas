@@ -212,18 +212,27 @@ Index names and display zones are ignored; mixing naive and aware datetime
 indexes raises. NumPy masked arrays preserve their mask: any unknown boolean
 signal raises until explicitly filled or dropped. This applies to reads and writes.
 Label-based entries (`.loc`, `.at`, `Series.loc`, `Series.at`, `drop`, and label
-slices) match labels by value equality, as in pandas, and never call `__index__`.
+slices) match labels by value equality, as in pandas, and never call `__index__`
+or `__float__`.
 Row selection and assignment on `.loc` accept any one-dimensional label sequence
 (`list`, `tuple`, 1-D NumPy `ndarray` such as `df.index`, `Series`, pandas `Index`,
 or `range`) in addition to a single label, label slice, partial-date period, or
 boolean mask; a bare 2-tuple in `df.loc[rows, cols]` remains a `(rows, cols)` pair.
-On integer indexes, scalar integer labels are Python `int` (excluding `bool`),
-NumPy signed or unsigned integer scalars, and unmasked zero-dimensional signed or
-unsigned integer NumPy arrays. Any key equal to no label of the index — including
-non-integer objects even if they implement `__index__`, bools, floats, non-0-d or
-non-integer arrays passed as individual labels, and integers outside int64 — is
-absent and raises `KeyError`, so `drop(..., errors='ignore')` ignores it. A slice
-bound of an incomparable type raises `TypeError`, as in pandas. By contrast,
+On integer indexes, numeric scalar labels are Python `int` (excluding `bool`),
+Python `float`, NumPy signed/unsigned integer or floating-point scalars, and
+unmasked zero-dimensional integer or floating-point NumPy arrays: a finite,
+integral-valued float exactly inside `int64` (such as `20.0`, `np.float32(20)`,
+or `-0.0`) matches its equal integer label. Any key equal to no label of the
+index — including non-integral or non-finite floats, `Decimal` / `Fraction` /
+`complex`, non-numeric objects even if they implement `__index__` or `__float__`,
+bools, non-0-d or non-numeric arrays passed as individual labels, and values
+outside `int64` — is absent and raises `KeyError`, so `drop(..., errors='ignore')`
+ignores it. Integer-index label slices compare Python/NumPy integer and float
+bounds numerically against exact `int64` labels without rounding large integer
+labels to `float64` (fractional and infinite bounds work on ordered integer
+indexes; unordered integer indexes require existing exact labels; `NaN` bounds
+raise `KeyError`). A slice bound of an incomparable type raises `TypeError`, as
+in pandas. By contrast,
 position-based entries (`.iloc`, `.iat`, integer positions, slice steps), cell
 values, and `append(dict)` integer index labels use Python's `__index__` protocol
 (with bools excluded) and propagate conversion errors; an `append(dict)` integer

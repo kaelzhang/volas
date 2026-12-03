@@ -812,6 +812,13 @@ pub(crate) fn parse_ts_in_tz(key: &Bound<'_, PyAny>, tz: &Tz) -> PyResult<i64> {
     parse_ts_with(key, tz, index_integer)
 }
 
+/// The one error for a masked NumPy scalar used as a timestamp or index label.
+pub(crate) fn masked_label_error() -> PyErr {
+    PyValueError::new_err(
+        "a masked value is not a valid timestamp; a missing instant is volas.NA",
+    )
+}
+
 /// Parse a datetime index label in `tz` without invoking `__index__`: integer
 /// epoch-ns labels match exact Python/NumPy integer values only.
 pub(crate) fn parse_ts_for_label(key: &Bound<'_, PyAny>, tz: &Tz) -> PyResult<i64> {
@@ -852,9 +859,7 @@ fn parse_ts_with(
     }
     // a masked NumPy scalar names no instant: its hidden value is never read as one
     if !key.is_exact_instance_of::<pyo3::types::PyInt>() && crate::coerce::is_masked_numpy_scalar(key)? {
-        return Err(PyValueError::new_err(
-            "a masked value is not a valid timestamp; a missing instant is volas.NA",
-        ));
+        return Err(masked_label_error());
     }
     if let Some(integer) = read_int(key)? {
         // Reject the NaT sentinel and integers outside the representable epoch range.
