@@ -572,3 +572,126 @@ def test_recursive_composites_keep_exact_windowed_history(d, tf):
         want = np.asarray(u[d], dtype=np.float64)[-5:]
         np.testing.assert_array_equal(got.view(np.uint64), want.view(np.uint64), err_msg=f'{d} {i}')
     assert w._physical_height < 100
+
+
+# --- Constructing a bounded frame from a windowed source -------------------------------
+
+
+def test_rewindowed_frame_copies_only_visible_rows_across_compaction():
+    # window=2, max_lookback=1 has capacity 3 and drop bound 6.
+    wf = volas.DataFrame({'close': [10., 20., 30.]}, window=2, max_lookback=1)
+    wf.append({'close': 40.})
+    wf.append({'close': 50.})
+    assert wf._physical_height == 5  # uncompacted: 3 hidden rows behind [40., 50.]
+
+    before = volas.DataFrame(wf, window=10, max_lookback=0)
+    assert len(before) == 2
+    assert before['close'].to_list() == [40., 50.]
+    assert before.index.tolist() == [3, 4]
+
+    wf.append({'close': 60.})
+    assert wf._physical_height == 3  # compacted: 1 hidden margin row behind [50., 60.]
+
+    after = volas.DataFrame(wf, window=10, max_lookback=0)
+    assert len(after) == 2
+    assert after['close'].to_list() == [50., 60.]
+    assert after.index.tolist() == [4, 5]
+
+    # Same visible rows [50., 60.] at an uncompacted phase (capacity 4, bound 8):
+    uncompacted = volas.DataFrame({'close': [10., 20., 30., 40., 50., 60.]}, window=2, max_lookback=2)
+    assert uncompacted._physical_height == 6
+    from_uncompacted = volas.DataFrame(uncompacted, window=10, max_lookback=0)
+    assert from_uncompacted.equals(after)
+
+
+def test_rewindowed_frame_hides_pre_overwrite_values_and_new_column_margin_holes():
+    # Whole-column writes update visible rows only; hidden rows keep old values / NA.
+    # Uncompacted source (5 physical rows, bound 8) and compacted source (3 physical rows, bound 6).
+    uncompacted = volas.DataFrame({'close': [1., 2., 3., 4., 5.]}, window=2, max_lookback=2)
+    compacted = volas.DataFrame({'close': [0., 1., 2., 3., 4., 5.]}, window=2, max_lookback=1)
+    assert uncompacted._physical_height == 5 and compacted._physical_height == 3
+
+    for src, expected_index in ((uncompacted, [3, 4]), (compacted, [4, 5])):
+        src['close'] = [100., 200.]
+        src['sig'] = [7, 8]
+        copied = volas.DataFrame(src, window=10, max_lookback=0)
+        assert len(copied) == 2
+        assert copied['close'].to_list() == [100., 200.]
+        assert copied['sig'].to_list() == [7, 8]
+        assert copied.index.tolist() == expected_index
+
+
+def test_rewindowed_frame_freshly_declared_directives_match_fresh_frame():
+    # Newly declared directives compute on the source's visible rows only, matching a fresh frame.
+    wf = volas.DataFrame({'close': [1., 2., 3., 4., 5.]}, window=2, max_lookback=2)
+    for directive in ('ma:2', 'ema:2'):
+        re = volas.DataFrame(wf, window=2, max_lookback=[directive])
+        fresh = volas.DataFrame({'close': [4., 5.]}, window=2, max_lookback=[directive])
+        assert same(re[directive], fresh[directive]), directive
+        assert re.ready == fresh.ready is False
+        for nxt in (6., 7.):
+            re.append({'close': nxt})
+            fresh.append({'close': nxt})
+            assert same(re[directive], fresh[directive]), (directive, nxt)
+
+    wf['close'] = [100., 200.]
+    re_over = volas.DataFrame(wf, window=2, max_lookback=['ma:2'])
+    fresh_over = volas.DataFrame({'close': [100., 200.]}, window=2, max_lookback=['ma:2'])
+    assert same(re_over['ma:2'], fresh_over['ma:2'])  # [nan, 150.0], never 51.5 from hidden 3.0
+
+    # A smaller target window derives its own margin from the source's visible rows only.
+    wf3 = volas.DataFrame({'close': [1., 2., 3., 4., 5., 6., 7.]}, window=3, max_lookback=2)
+    re_small = volas.DataFrame(wf3, window=2, max_lookback=['ma:3'])
+    fresh_small = volas.DataFrame({'close': [5., 6., 7.]}, window=2, max_lookback=['ma:3'])
+    assert re_small['close'].to_list() == [6., 7.]
+    assert same(re_small['ma:3'], fresh_small['ma:3'])  # [nan, 6.0], margin is 5.0 only
+
+
+def test_rewindowed_frame_with_carried_recursion_keeps_visible_length_and_history():
+    # window=3, ema:3 (lookback 2) has capacity 5 and drop bound 10 -> compacted to 5 physical rows.
+    seed = [float(i) for i in range(1, 11)]
+    wf = volas.DataFrame({'close': seed}, window=3, max_lookback=['ema:3'])
+    assert wf._physical_height == 5 and len(wf) == 3
+
+    re = volas.DataFrame(wf, window=10, max_lookback=['ema:3'])
+    assert len(re) == 3
+    assert re['close'].to_list() == [8., 9., 10.]
+    full = volas.DataFrame({'close': seed})
+    assert same(re['ema:3'], full.exec('ema:3')[-3:])
+
+    # Carried lead and checkpoint continue exact across append and visible write.
+    re.append({'close': 11.})
+    full_appended = volas.DataFrame({'close': seed + [11.]})
+    assert len(re) == 4
+    assert same(re['ema:3'], full_appended.exec('ema:3')[-4:])
+
+    re.iat[0, 0] = 50.
+    full_written = volas.DataFrame({'close': seed[:7] + [50., 9., 10., 11.]})
+    assert same(re['ema:3'], full_written.exec('ema:3')[-4:])
+
+    # A newly declared directive alongside a carried one uses visible rows only, not carried lead.
+    re_mix = volas.DataFrame(wf, window=3, max_lookback=['ema:3', 'ma:2'])
+    assert len(re_mix) == 3
+    assert same(re_mix['ema:3'], full.exec('ema:3')[-3:])
+    fresh_ma = volas.DataFrame({'close': [8., 9., 10.]}, window=3, max_lookback=['ma:2'])
+    assert same(re_mix['ma:2'], fresh_ma['ma:2'])
+
+    with pytest.raises(ValueError, match="cannot keep 'ema:3' on a windowed frame with max_lookback=0"):
+        volas.DataFrame(wf, window=10, max_lookback=0)
+
+
+def test_rewindowed_frame_does_not_inherit_source_hidden_margin_labels():
+    wf = volas.DataFrame({'close': [1., 2., 3., 4.]}, index=['a', 'b', 'c', 'd'], window=2, max_lookback=1)
+    re = volas.DataFrame(wf, window=2, max_lookback=1)
+    assert re.index.tolist() == ['c', 'd']
+    # 'b' was in wf's hidden margin, not in re's visible rows, so re accepts it as a new label.
+    re.append(volas.DataFrame({'close': [5.]}, index=['b']))
+    assert re.index.tolist() == ['d', 'b']
+    assert re['close'].to_list() == [4., 5.]
+
+
+def test_rewindowed_stale_windowed_source_raises():
+    wf = volas.DataFrame({'close': [1., 2., 3., 4.]}, window=2, max_lookback=['ema:2'])
+    wf.append({'close': 5.})
+    with pytest.raises(ValueError, match='stale computed'):
+        volas.DataFrame(wf, window=5, max_lookback=['ema:2'])
