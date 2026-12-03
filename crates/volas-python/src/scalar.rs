@@ -714,7 +714,7 @@ pub(crate) fn offset_secs(delta: &Bound<'_, PyAny>) -> PyResult<i32> {
 }
 
 /// Recognize pandas' missing datetime even though pandas is optional.
-fn is_pandas_nat(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+pub(crate) fn is_pandas_nat(value: &Bound<'_, PyAny>) -> PyResult<bool> {
     if value.get_type().name()?.to_str()? != "NaTType" {
         return Ok(false);
     }
@@ -938,13 +938,14 @@ impl PyTimestamp {
                 let grid = datetime::Datetime64Comparison::new(self.ns, &unit, count).map_err(pyerr)?;
                 let counts = crate::coerce::numpy_time_counts(array)?;
                 let flat = crate::coerce::ndarray_method(&counts, "ravel", &[], None)?;
-                let raw = crate::coerce::numpy_input::<i64>(&flat)?.expect("flat native int64 counts");
+                let raw = crate::coerce::numpy_input::<i64>(&flat)?
+                    .ok_or_else(|| PyTypeError::new_err("datetime64 counts must read as a flat int64 array"))?;
                 let cells = grid.compare_values(raw.values(), cmp);
                 Ok(cells.into_pyarray(py).call_method1("reshape", (&shape,))?.unbind())
             }
             "O" => {
                 let me = Py::new(py, PyTimestamp { ns: self.ns, tz: self.tz.clone() })?;
-                let flat = other.call_method0("ravel")?;
+                let flat = crate::coerce::ndarray_method(&crate::coerce::base_ndarray(other)?, "ravel", &[], None)?;
                 let cells = flat
                     .try_iter()?
                     .map(|x| operator.call_method1(name, (&me, x?))?.is_truthy())

@@ -324,3 +324,241 @@ def test_dict_append_keeps_string_labels_and_bool_numeric_values():
     df.append({"id": "second", "x": True})
     assert df.index.tolist() == ["first", "second"]
     assert df["x"].to_list() == [0, 1]
+
+
+COMPARISONS = [
+    (operator.lt, operator.gt, [False, True]),
+    (operator.le, operator.ge, [True, True]),
+    (operator.eq, operator.eq, [True, False]),
+    (operator.ne, operator.ne, [False, True]),
+    (operator.gt, operator.lt, [False, False]),
+    (operator.ge, operator.le, [True, False]),
+]
+
+
+@pytest.mark.parametrize("dtype", ["M8[s]", "M8[D]", "M8[Y]", ">M8[s]", "object"])
+@pytest.mark.parametrize("compare,reflected,expected", COMPARISONS)
+def test_timestamp_compares_numpy_datetime_matrices(dtype, compare, reflected, expected):
+    ts = Timestamp("2020-01-01")
+    cells = [["2020-01-01", "2021-01-01"]]
+    if dtype == "object":
+        cells = [[Timestamp(day) for day in cells[0]]]
+    dates = np.array(cells, dtype=dtype).view(np.matrix)
+    for result in (compare(ts, dates), reflected(dates, ts)):
+        assert np.shape(result) == (1, 2)
+        assert np.asarray(result).tolist() == [expected]
+
+
+def write_operand(entry, df, series, value):
+    match entry:
+        case "frame-compare":
+            df == value
+        case "series-compare":
+            series == value
+        case "replace-match":
+            series.replace(value, 0)
+        case "replace-value":
+            series.replace(series.to_list()[0], value)
+        case "frame-replace-match":
+            df.replace(value, 0)
+        case "frame-replace-value":
+            df.replace(series.to_list()[0], value)
+        case "series-fillna":
+            series.fillna(value)
+        case "series-where":
+            series.where(series.notna(), value)
+        case "series-mask":
+            series.mask(series.isna(), value)
+        case "frame-fillna":
+            df.fillna(value)
+        case "frame-where":
+            df.where(df.notna(), value)
+        case "frame-mask":
+            df.mask(df.isna(), value)
+        case _:
+            write_cell(entry, df, series, value)
+
+
+class FloatIndex:
+    def __index__(self):
+        return 1.7
+
+
+class InfIndex:
+    def __index__(self):
+        return float("inf")
+
+
+class TextIndex:
+    def __index__(self):
+        return "12"
+
+
+class Liar:
+    def __float__(self):
+        return 1e300
+
+    def __eq__(self, other):
+        return True
+
+    __hash__ = None
+
+
+class HostileIndex:
+    def __index__(self):
+        return Liar()
+
+
+def test_hostile_index_result_claims_any_float():
+    # what volas used to read from an `__index__` that returned this object
+    assert float(Liar()) == 1e300
+    assert Liar() == object()
+
+
+def instance_only_index():
+    value = type("InstanceIndex", (), {})()
+    value.__index__ = lambda: 3
+    return value
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32", "int64"])
+@pytest.mark.parametrize("make", [FloatIndex, InfIndex, TextIndex, HostileIndex, instance_only_index])
+@pytest.mark.parametrize("entry", [
+    "iat", "at", "iloc", "loc", "series-set", "row-mask", "cell-mask", "append",
+    "frame-compare", "series-compare", "replace-match", "replace-value",
+    "frame-replace-match", "frame-replace-value", "series-fillna", "series-where",
+    "series-mask", "frame-fillna", "frame-where", "frame-mask",
+])
+def test_cell_scalars_use_the_python_integer_protocol(entry, make, dtype):
+    if dtype == "int64":
+        df = DataFrame({"x": [0, NA]})
+    else:
+        df = DataFrame({"x": np.array([0.5, np.nan], dtype=dtype)})
+    series = df["x"]
+    before = cells(series)
+    with pytest.raises(TypeError):
+        write_operand(entry, df, series, make())
+    assert cells(series) == before
+    assert cells(df["x"]) == before
+    assert df.index.tolist() == [0, 1]
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32", "int64"])
+def test_cell_scalars_admit_type_level_integer_protocol(dtype):
+    class Three:
+        def __index__(self):
+            return 3
+
+    df = DataFrame({"x": np.array([0, 1], dtype=dtype)})
+    df.iat[0, 0] = Three()
+    df.append({"x": Three()})
+    assert df["x"].to_list() == [3, 1, 3]
+    assert (df["x"] == Three()).to_list() == [True, False, True]
+
+
+NATS = [pd.NaT, np.datetime64("NaT"), np.datetime64("NaT", "s"), np.datetime64("NaT", "ns")]
+NAT_IDS = ["pandas", "numpy-generic", "numpy-s", "numpy-ns"]
+NAT_WRITES = ["iat", "at", "iloc", "loc", "series-set", "row-mask", "cell-mask", "append", "broadcast"]
+NAT_OPERANDS = [
+    "construct", "isin", "replace-match", "replace-value", "frame-replace-match",
+    "frame-replace-value", "series-fillna", "series-where", "series-mask",
+    "frame-fillna", "frame-where", "frame-mask",
+]
+
+
+def nat_outcome(entry, original, value):
+    df = DataFrame({"x": [original, None]})
+    series = df["x"]
+    first = original
+    operation = {
+        "broadcast": lambda: df.__setitem__("x", value),
+        "construct": lambda: DataFrame({"x": [first, value]}),
+        "isin": lambda: series.isin([value]),
+        "replace-match": lambda: series.replace(value, first),
+        "replace-value": lambda: series.replace(first, value),
+        "frame-replace-match": lambda: df.replace(value, first),
+        "frame-replace-value": lambda: df.replace(first, value),
+        "series-fillna": lambda: series.fillna(value),
+        "series-where": lambda: series.where(series.isna(), value),
+        "series-mask": lambda: series.mask(series.notna(), value),
+        "frame-fillna": lambda: df.fillna(value),
+        "frame-where": lambda: df.where(df.isna(), value),
+        "frame-mask": lambda: df.mask(df.notna(), value),
+    }.get(entry, lambda: write_cell(entry, df, series, value))
+    result = operation()
+    if isinstance(result, DataFrame):
+        result = result["x"]
+    if result is not None:
+        result = cells(result)
+    return [result, cells(series), cells(df["x"]), df.index.tolist()]
+
+
+def cells(series):
+    return [repr(value) for value in series.to_list()]
+
+
+@pytest.mark.parametrize("nat", NATS, ids=NAT_IDS)
+@pytest.mark.parametrize("original", [Timestamp("2024-01-01"), 1.5, 7, "a", True], ids=["datetime", "float", "int", "str", "bool"])
+@pytest.mark.parametrize("entry", NAT_WRITES + NAT_OPERANDS)
+def test_nat_scalars_are_missing_cells(entry, original, nat):
+    if entry == "construct" and not isinstance(original, Timestamp):
+        pytest.skip("a list infers its dtype from the present values")
+    outcome = nat_outcome(entry, original, nat)
+    if entry == "broadcast":
+        # a NaT is a missing cell of the datetime kind: the new column is datetime
+        assert outcome[2] == [repr(NA)] * 2
+        return
+    assert outcome == nat_outcome(entry, original, None)
+    if entry in NAT_WRITES:
+        written = outcome[1] if entry == "series-set" else outcome[2]
+        assert written[-1 if entry == "append" else 0] in (repr(NA), "nan")
+
+
+@pytest.mark.parametrize("nat", NATS, ids=NAT_IDS)
+@pytest.mark.parametrize("compare", [operator.eq, operator.ne, operator.lt, operator.le, operator.gt, operator.ge])
+def test_nat_comparisons_raise_the_missing_value_error(compare, nat):
+    df = DataFrame({"x": [Timestamp("2024-01-01"), None]})
+    # a DataFrame has only the equality operators
+    for operand in (df, df["x"]) if compare in (operator.eq, operator.ne) else (df["x"],):
+        with pytest.raises(TypeError, match="cannot compare with a missing value"):
+            compare(operand, nat)
+
+
+def test_exported_nat_writes_back_as_missing():
+    source = DataFrame({"x": [Timestamp("2024-01-01"), None]})
+    exported = [source["x"].to_numpy()[1], source.to_pandas()["x"].iloc[1]]
+    assert np.isnat(exported[0]) and exported[1] is pd.NaT
+    for nat in exported:
+        df = DataFrame({"x": [Timestamp("2024-01-01"), Timestamp("2024-01-02")]})
+        df.iat[1, 0] = nat
+        df.append({"x": nat})
+        assert df["x"].to_list() == [Timestamp("2024-01-01", tz="UTC"), NA, NA]
+        assert DataFrame({"x": [Timestamp("2024-01-01"), nat]})["x"].to_list() == source["x"].to_list()
+
+
+@pytest.mark.parametrize("nat", NATS, ids=NAT_IDS)
+def test_nat_infers_a_datetime_column(nat):
+    df = DataFrame({"x": [1, 2]})
+    df["x"] = nat
+    assert df.dtypes["x"] == "datetime64[ns]"
+    assert df["x"].to_list() == [NA, NA]
+    for cells in ([nat], [None, nat], [nat, Timestamp(0)], [nat, NA], [pd.NA, nat]):
+        column = DataFrame({"x": cells})["x"]
+        assert column.dtype == "datetime64[ns]"
+        assert column.isna().to_list() == [not isinstance(cell, Timestamp) for cell in cells]
+    assert DataFrame({"x": [1, nat]})["x"].to_list() == [1, NA]
+    assert DataFrame({"x": [NA, NA]}).dtypes["x"] == "float64"
+
+
+@pytest.mark.parametrize("missing", [None, NA, pd.NA])
+def test_list_missing_symbols_decide_no_dtype(missing):
+    assert DataFrame({"x": [Timestamp(0), missing]})["x"].to_list() == [Timestamp(0, tz="UTC"), NA]
+    assert DataFrame({"x": [1, missing]})["x"].to_list() == [1, NA]
+    assert DataFrame({"x": [missing, "a"]})["x"].to_list() == [NA, "a"]
+    assert DataFrame({"x": [missing, missing]}).dtypes["x"] == "float64"
+
+
+def test_timestamp_still_rejects_nat():
+    for nat in NATS:
+        with pytest.raises(ValueError, match="NaT"):
+            Timestamp(nat)

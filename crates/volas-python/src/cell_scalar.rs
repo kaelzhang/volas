@@ -7,9 +7,9 @@ use pyo3::exceptions::{PyOverflowError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyComplex, PyDate, PyDelta, PyFloat, PyInt, PyString};
-use volas_core::{Column, DType};
+use volas_core::{datetime::NAT, Column, DType};
 
-use crate::{applies, broadcast, frame_index::is_array, na, parse_ts, pyerr, PyTimestamp};
+use crate::{applies, broadcast, frame_index::is_array, na, parse_ts, pyerr, scalar::is_pandas_nat, PyTimestamp};
 
 #[derive(PartialEq)]
 enum Source {
@@ -18,6 +18,8 @@ enum Source {
     Text,
     Instant,
     Missing,
+    /// NaT, as pandas and NumPy spell it: a missing cell whose kind is datetime.
+    MissingInstant,
 }
 
 /// A cell operand whose source type has been checked before reading its value.
@@ -81,7 +83,12 @@ impl<'a, 'py> CellScalar<'a, 'py> {
     }
 
     pub(crate) fn is_missing_symbol(&self) -> bool {
-        self.source == Source::Missing
+        matches!(self.source, Source::Missing | Source::MissingInstant)
+    }
+
+    /// A NaT: missing, and of the datetime kind when a list infers its dtype.
+    pub(crate) fn is_missing_instant(&self) -> bool {
+        self.source == Source::MissingInstant
     }
 
     /// NaN belongs to the numeric domain. In particular, never run a time
@@ -238,17 +245,21 @@ fn source_type(item: &Bound<'_, PyAny>) -> PyResult<Source> {
              (e.g. float(x) for a float64 column) if lossy float is acceptable",
         ));
     }
-    if item.is_instance_of::<PyDate>()
-        || item.is_instance_of::<PyTimestamp>()
-        || (kind == Some(b'M')
-            && (item.is_instance_of::<PyUntypedArray>()
-                || crate::coerce::is_numpy_time_scalar(item, "M")?))
-    {
-        if item.is_instance_of::<PyUntypedArray>() {
-            return Err(PyTypeError::new_err(
-                "a datetime cell takes a scalar; pass the datetime array element itself",
-            ));
+    // NaT is how pandas and NumPy spell a missing instant: a missing cell, never an instant.
+    if kind == Some(b'M') && item.is_instance_of::<PyUntypedArray>() {
+        return Err(PyTypeError::new_err(
+            "a datetime cell takes a scalar; pass the datetime array element itself",
+        ));
+    }
+    if kind == Some(b'M') {
+        if let Some(value) = crate::coerce::numpy_time_value(item, "M") {
+            return Ok(if value?.2 == NAT { Source::MissingInstant } else { Source::Instant });
         }
+    }
+    if item.is_instance_of::<PyDate>() {
+        return Ok(if is_pandas_nat(item)? { Source::MissingInstant } else { Source::Instant });
+    }
+    if item.is_instance_of::<PyTimestamp>() {
         return Ok(Source::Instant);
     }
     // pandas.NA shares the missing-symbol protocol without a pandas dependency.
@@ -265,7 +276,8 @@ pub(crate) fn scalar_to_column(v: &Bound<'_, PyAny>, target: DType) -> PyResult<
 }
 
 /// A Python number as its natural 1-cell column, before any conversion: a bool
-/// -> `Bool`, an integer (a Python `int` or a NumPy integer, via `__index__`) ->
+/// -> `Bool`, an integer (a Python `int` or a NumPy integer, via the integer
+/// protocol `operator.index`) ->
 /// `I64`, a float -> `F64`. An integer past int64 has no column of its own: it
 /// may still land in a float `target` when float64 holds it exactly (and float32
 /// too, for a float32 target), checked by Python's exact int / float comparison;
@@ -279,14 +291,9 @@ fn number_column(v: &Bound<'_, PyAny>, target: DType) -> PyResult<Column> {
     if let Ok(b) = v.extract::<bool>() {
         return Ok(Column::bool(vec![b])); // a Python or NumPy bool
     }
-    // an integer-like value: its own `__index__` runs, and an error it raises — other
-    // than "not an integer" (a 0-d float array has the method and refuses) — is the caller's
-    let index = if v.hasattr("__index__")? {
-        crate::coerce::applies(v.call_method0("__index__"))?
-    } else {
-        None
-    };
-    if let Some(idx) = index {
+    // an integer-like value: Python's integer protocol, looked up on the type, whose
+    // result is always an `int`; an error its `__index__` raises is the caller's
+    if let Some(idx) = crate::convert::index_integer(v)? {
         if let Ok(i) = idx.extract::<i64>() {
             return Ok(Column::i64(vec![i]));
         }
@@ -299,7 +306,7 @@ fn number_column(v: &Bound<'_, PyAny>, target: DType) -> PyResult<Column> {
             .extract::<f64>()
             .map_err(|_| PyOverflowError::new_err(format!("{idx} is out of the {target} range")))?;
         let narrow_ok = target == DType::F64 || (f as f32) as f64 == f;
-        if !(narrow_ok && idx.eq(f)?) {
+        if !(narrow_ok && idx.as_any().eq(f)?) {
             return Err(PyTypeError::new_err(format!(
                 "{idx} is not exactly representable as {target}"
             )));

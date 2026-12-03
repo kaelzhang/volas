@@ -293,7 +293,8 @@ Datetime cells take datetime values or datetime text. Comparisons and writes
 reject bare numbers for datetime cells. Cell operands reject `Decimal`, complex
 values and durations before numeric conversion. [Numeric precision](https://github.com/kaelzhang/volas/blob/main/docs/pandas-numeric-precision.md#conversions-are-lossless-or-raise)
 A naive `Timestamp` compares with NumPy datetime64 scalars and arrays by exact
-instant, even beyond the datetime64[ns] storage range.
+instant, even beyond the datetime64[ns] storage range. A NaT scalar (`pd.NaT`,
+`np.datetime64('NaT')`) is a missing cell value.
 For equality and hashing, a whole-microsecond aware `Timestamp` uses its UTC `datetime` equivalent. Both folds of an ambiguous local datetime compare unequal. [Timestamp comparison](https://github.com/kaelzhang/volas/blob/main/PANDAS-DIFFERENCES.md#datetime-is-i64-utc-epoch-nanoseconds)
 Equality compares labels and rejects naive / aware datetime pairs. Constructor
 `columns=` shares directive projection with `df[[...]]`; explicit NumPy `na_value`

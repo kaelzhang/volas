@@ -356,21 +356,31 @@ fn datetime_column(
     Ok(Some(Column::datetime(ns)))
 }
 
-/// Read native-endian raw counts using NumPy's own methods. A direct int64
+/// Read native-endian raw counts using NumPy's own methods, as a base-class
+/// `ndarray` of the array's shape: a subclass (e.g. `np.matrix`, which keeps
+/// every result 2-D) never decides what its counts look like. A direct int64
 /// view of a non-native datetime array would reinterpret its byte order.
 pub(crate) fn numpy_time_counts<'py>(array: &Bound<'py, PyUntypedArray>) -> PyResult<Bound<'py, PyAny>> {
     let py = array.py();
-    let int64 = ["int64".into_pyobject(py)?.into_any()];
     let other_order = if cfg!(target_endian = "little") { b'>' } else { b'<' };
-    if array.dtype().byteorder() != other_order {
-        return ndarray_method(array.as_any(), "view", &int64, None);
-    }
-    let native = array.dtype().call_method1("newbyteorder", ("=",))?;
+    let native = if array.dtype().byteorder() != other_order {
+        array.as_any().clone()
+    } else {
+        let native = array.dtype().call_method1("newbyteorder", ("=",))?;
+        let kwargs = pyo3::types::PyDict::new(py);
+        kwargs.set_item("copy", false)?;
+        ndarray_method(array.as_any(), "astype", &[native], Some(&kwargs))?
+    };
     let kwargs = pyo3::types::PyDict::new(py);
-    kwargs.set_item("copy", false)?;
-    kwargs.set_item("subok", false)?;
-    let counts = ndarray_method(array.as_any(), "astype", &[native], Some(&kwargs))?;
-    ndarray_method(&counts, "view", &int64, None)
+    kwargs.set_item("dtype", "int64")?;
+    kwargs.set_item("type", py.get_type::<PyUntypedArray>())?;
+    ndarray_method(&native, "view", &[], Some(&kwargs))
+}
+
+/// `array` viewed as a base-class `ndarray`: a subclass (e.g. `np.matrix`, which
+/// keeps every result 2-D) never decides the shape of what is read from it.
+pub(crate) fn base_ndarray<'py>(array: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    ndarray_method(array, "view", &[array.py().get_type::<PyUntypedArray>().into_any()], None)
 }
 
 /// A NumPy method called as NumPy's own (`numpy.ndarray.<name>(array, *args)`): what
@@ -472,7 +482,7 @@ pub(crate) fn masked_array_column(v: &Bound<'_, PyAny>) -> PyResult<Option<Colum
     let mask = ma.call_method1("getmaskarray", (v,))?;
     let missing = sequence_items::<bool>(&mask.call_method0("tolist")?, "missing-value flags")?;
     // the data as a plain ndarray (what `.data` is, without a subclass's say in it)
-    let mut data = ndarray_method(v, "view", &[py.get_type::<PyUntypedArray>().into_any()], None)?;
+    let mut data = base_ndarray(v)?;
     if missing.contains(&true) {
         data = ndarray_method(&data, "copy", &[], None)?;
         let dtype = data.cast::<PyUntypedArray>()?.dtype();
@@ -684,16 +694,21 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     if let Some(vv) = applies(sequence_items::<Option<String>>(v, "str values"))? {
         return Ok(Column::str_from_options(vv));
     }
-    // A list may carry the `volas.NA` symbol itself (not `None`) — normalise it to
-    // `None` and retry, so `to_list()` output round-trips back into a frame.
+    // A list may spell a missing cell other than `None` — `volas.NA`, `pandas.NA`, or a
+    // NaT as pandas and NumPy export it: the cell scalar classifier names them, so
+    // normalise them to `None` and retry, and `to_list()` / `to_numpy()` /
+    // `to_pandas()` output round-trips back into a frame.
     if let Ok(list) = v.cast::<PyList>() {
         let py = v.py();
-        let na_obj = na(py);
-        let na_bound = na_obj.bind(py);
-        if list.iter().any(|item| item.is(na_bound)) {
+        let missing = |item: &Bound<'_, PyAny>| -> PyResult<bool> {
+            Ok(!item.is_none() && CellScalar::of(item)?.is_missing_symbol())
+        };
+        let flags = list.iter().map(|item| missing(&item)).collect::<PyResult<Vec<bool>>>()?;
+        if flags.contains(&true) {
             let items: Vec<Bound<'_, PyAny>> = list
                 .iter()
-                .map(|item| if item.is(na_bound) { py.None().into_bound(py) } else { item })
+                .zip(flags)
+                .map(|(item, missing)| if missing { py.None().into_bound(py) } else { item })
                 .collect();
             let normalized = PyList::new(py, items)?;
             return pyany_to_column(normalized.as_any());
@@ -863,20 +878,33 @@ fn list_special_cases(list: &Bound<'_, PyList>) -> PyResult<(Option<Column>, Vec
     let mut all_datetime = !list.is_empty();
     let mut any_present = false;
     let mut ints = Vec::new();
-    for item in list.iter() {
+    // Missing cells other than `None`: a NaT is a present datetime kind, any other
+    // missing symbol (`volas.NA`, `pandas.NA`) decides no dtype, like `None`.
+    let mut missing = Vec::new();
+    for (i, item) in list.iter().enumerate() {
         if item.is_none() {
             continue;
         }
-        any_present = true;
         if item.is_exact_instance_of::<pyo3::types::PyFloat>()
             || item.is_exact_instance_of::<pyo3::types::PyString>()
         {
+            any_present = true;
             all_datetime = false;
             continue;
         }
-        if !item.is_exact_instance_of::<pyo3::types::PyInt>() && CellScalar::of(&item)?.is_instant() {
-            continue;
+        if !item.is_exact_instance_of::<pyo3::types::PyInt>() {
+            let scalar = CellScalar::of(&item)?;
+            if scalar.is_missing_symbol() {
+                missing.push(i);
+                any_present |= scalar.is_missing_instant();
+                continue;
+            }
+            if scalar.is_instant() {
+                any_present = true;
+                continue;
+            }
         }
+        any_present = true;
         all_datetime = false;
         // An integer element (a Python int or a NumPy integer) that does not fit
         // i64 has no exact volas representation (no uint64) -> error per item, so
@@ -888,10 +916,10 @@ fn list_special_cases(list: &Bound<'_, PyList>) -> PyResult<(Option<Column>, Vec
     if all_datetime && any_present {
         // a list of datetime scalars (python datetime/date, pd.Timestamp,
         // volas.Timestamp, np.datetime64) infers a datetime column, like pandas.
-        // None becomes the NaT slot.
+        // Every missing cell becomes the NaT slot.
         let mut ns = Vec::with_capacity(list.len());
-        for item in list.iter() {
-            if item.is_none() {
+        for (i, item) in list.iter().enumerate() {
+            if item.is_none() || missing.binary_search(&i).is_ok() {
                 ns.push(i64::MIN);
             } else {
                 ns.push(crate::scalar::parse_ts(&item)?);
