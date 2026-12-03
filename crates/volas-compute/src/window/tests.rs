@@ -15,6 +15,10 @@ fn direct_moment(data: &[f64], p: usize, min: usize, kurtosis: bool) -> Vec<f64>
             .map(|&x| center.deviation(x).powi(if kurtosis { 4 } else { 3 }))
             .sum::<f64>()
             / n;
+        let trusted = kurtosis || {
+            let mag = b.iter().map(|&x| center.deviation(x).powi(3).abs()).sum::<f64>() / n;
+            higher.abs() >= mag * (1.0 / (1 << 16) as f64)
+        };
         let value = if m2 <= 0.0 {
             f64::NAN
         } else if kurtosis {
@@ -22,7 +26,7 @@ fn direct_moment(data: &[f64], p: usize, min: usize, kurtosis: bool) -> Vec<f64>
         } else {
             (n * (n - 1.0)).sqrt() / (n - 2.0) * higher / m2.powf(1.5)
         };
-        (value, m2)
+        (value, m2, trusted)
     };
     per_window(data, p, min, |b| {
         if b.len() < if kurtosis { 4 } else { 3 } {
@@ -31,12 +35,20 @@ fn direct_moment(data: &[f64], p: usize, min: usize, kurtosis: bool) -> Vec<f64>
         if is_constant(b) {
             return if kurtosis { -3.0 } else { 0.0 };
         }
-        let (value, m2) = moment(b);
+        let (value, m2, trusted) = moment(b);
         if (2f64.powi(-240)..=2f64.powi(240)).contains(&m2) {
-            return value;
+            if trusted {
+                return value;
+            }
+            return volas_core::stats::skew_present(b);
         }
         let scale = volas_core::stats::binade(b.iter().fold(0.0f64, |m, x| m.max(x.abs())));
-        moment(&b.iter().map(|x| x / scale).collect::<Vec<_>>()).0
+        let (value, _, trusted) = moment(&b.iter().map(|x| x / scale).collect::<Vec<_>>());
+        if trusted {
+            value
+        } else {
+            volas_core::stats::skew_present(b)
+        }
     })
 }
 
@@ -533,4 +545,33 @@ fn sliding_and_direct_paths_agree_across_the_inline_word_boundary() {
     let ref_skew = direct_moment(&symmetric, W, W, false)[W - 1];
     assert!((skew(&symmetric, W, W).unwrap()[W - 1] - ref_skew).abs() <= 1e-11 * ref_skew.abs().max(1.0));
     assert!((corr(&symmetric, &symmetric, W, W).unwrap()[W - 1] - 1.0).abs() <= 1e-12);
+}
+
+#[test]
+fn skew_cancellation_matches_across_direct_rows_boundary_and_extreme_scales() {
+    // Crossing DIRECT_ROWS = 256 on a NaN row must not change the expanding skew.
+    let mut arr = vec![f64::NAN; 253];
+    arr.extend_from_slice(&[1.0, -1.0, 1e-16, f64::NAN]);
+    let exp = skew(&arr, usize::MAX, 3).unwrap();
+    assert_eq!(exp[255].to_bits(), exp[256].to_bits());
+    assert!((exp[255] - (-3e-16)).abs() <= 1e-14 * 3e-16, "{:e}", exp[255]);
+
+    // Direct (w=3), sliding (w=300 on 3 present values), and whole-column must be bit-identical.
+    for xs in [
+        [1.0, -1.0, 1e-15],
+        [1.0, -1.0, 1e-16],
+        [1.0, -1.0, 1e-20],
+        [1.0, -1.0, 1e-100],
+        [-1e308, 1e308, 1e200],
+        [-1e308, 1e308, 1e-10],
+        [1e100, -1e100, 1e-10],
+    ] {
+        let mut padded = vec![f64::NAN; 297];
+        padded.extend_from_slice(&xs);
+        let direct_val = skew(&xs, 3, 3).unwrap()[2];
+        let sliding_val = skew(&padded, 300, 3).unwrap()[299];
+        let whole_val = volas_core::stats::skew(&xs);
+        assert_eq!(direct_val.to_bits(), sliding_val.to_bits(), "xs={xs:?}: direct={direct_val:e} sliding={sliding_val:e}");
+        assert_eq!(whole_val.to_bits(), sliding_val.to_bits(), "xs={xs:?}: whole={whole_val:e} sliding={sliding_val:e}");
+    }
 }

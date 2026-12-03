@@ -56,40 +56,40 @@ impl PowerSums {
 
         // Form the polynomial in n and the raw sums. No rounded mean appears
         // in the differences, including at adjacent floating-point levels.
-        let (centered_higher, degree) = if KURTOSIS {
-            let mut inner = second.scaled(6.0);
-            inner.add_scaled(&mean_squared, -3.0);
-            let mut middle = self.p3.scaled(n).scaled(n).scaled(4.0);
-            middle.add_product(&self.p1, &inner, -1.0);
+        if !KURTOSIS {
+            let cube = self.p3.centered_cube(&self.p1, &second, &mean_squared, n);
             #[cfg(test)]
             super::tests::count_work(
-                self.p1.word_count() * inner.word_count() * middle.word_count().max(1),
+                self.p1.word_count()
+                    * second.word_count().max(mean_squared.word_count()).max(1)
+                    * cube.word_count().max(1),
             );
-            let mut fourth = self.p4.scaled(n).scaled(n).scaled(n);
-            fourth.add_product(&self.p1, &middle, -1.0);
-            #[cfg(test)]
-            super::tests::count_work(
-                self.p1.word_count() * middle.word_count() * fourth.word_count().max(1),
-            );
-            (fourth, 4)
-        } else {
-            (self.centered_cube(&second, &mean_squared), 3)
-        };
+            return volas_core::stats::read_wide_skew(variance, cube, self.n);
+        }
+
+        let mut inner = second.scaled(6.0);
+        inner.add_scaled(&mean_squared, -3.0);
+        let mut middle = self.p3.scaled(n).scaled(n).scaled(4.0);
+        middle.add_product(&self.p1, &inner, -1.0);
+        #[cfg(test)]
+        super::tests::count_work(
+            self.p1.word_count() * inner.word_count() * middle.word_count().max(1),
+        );
+        let mut fourth = self.p4.scaled(n).scaled(n).scaled(n);
+        fourth.add_product(&self.p1, &middle, -1.0);
+        #[cfg(test)]
+        super::tests::count_work(
+            self.p1.word_count() * middle.word_count() * fourth.word_count().max(1),
+        );
         let count = Wide::of(n);
-        let higher = centered_higher.mean(self.n).div(count).div(count);
-        let higher = if KURTOSIS { higher.div(count) } else { higher };
+        let higher = fourth.mean(self.n).div(count).div(count).div(count);
 
         // Evaluate the usual statistic in units chosen by the variance.
         // Every window uses its own scale, independent of outside rows.
         let (v, exponent) = variance.parts();
         let scale = exponent.div_euclid(2);
         let m2 = if exponent & 1 == 0 { v } else { v * 2.0 };
-        let scaled_higher = higher.at(scale * i64::from(degree));
-        let value = read::<KURTOSIS>(n, m2, scaled_higher);
-        if !KURTOSIS && !value.is_normal() && !higher.is_zero() {
-            return read_exact_skew(centered_higher, n, m2, Wide::new(1.0, scale as i32));
-        }
-        value
+        read_kurt(n, m2, higher.at(scale * 4))
     }
 
     #[inline(always)]
@@ -109,41 +109,10 @@ impl PowerSums {
         square.add_product(&self.p1, &self.p1, 1.0);
         square
     }
-
-    /// n²·Σ(x³) − 3n·Σx·Σ(x²) + 2·(Σx)³, before any rounding.
-    fn centered_cube(&self, second: &WideSum, sum_squared: &WideSum) -> WideSum {
-        let n = self.n as f64;
-        let mut inner = second.scaled(3.0);
-        inner.add_scaled(sum_squared, -2.0);
-        let mut third = self.p3.scaled(n).scaled(n);
-        third.add_product(&self.p1, &inner, -1.0);
-        #[cfg(test)]
-        super::tests::count_work(
-            self.p1.word_count() * inner.word_count() * third.word_count().max(1),
-        );
-        third
-    }
 }
 
-fn read<const KURTOSIS: bool>(n: f64, m2: f64, higher: f64) -> f64 {
-    if KURTOSIS {
-        ((n + 1.0) * higher / (m2 * m2) - 3.0 * (n - 1.0)) * (n - 1.0) / ((n - 2.0) * (n - 3.0))
-    } else {
-        skew_correction(n) * higher / m2.powf(1.5)
-    }
-}
-
-fn skew_correction(n: f64) -> f64 {
-    (n * (n - 1.0)).sqrt() / (n - 2.0)
-}
-
-/// Round a subnormal asymmetry only after the variance and bias correction.
-#[cold]
-#[inline(never)]
-fn read_exact_skew(cube: WideSum, n: f64, m2: f64, scale: Wide) -> f64 {
-    let divisor = Wide::of(m2.powf(1.5) * n * n * n / skew_correction(n))
-        .mul(scale).mul(scale).mul(scale);
-    cube.divided_by(divisor)
+fn read_kurt(n: f64, m2: f64, higher: f64) -> f64 {
+    ((n + 1.0) * higher / (m2 * m2) - 3.0 * (n - 1.0)) * (n - 1.0) / ((n - 2.0) * (n - 3.0))
 }
 
 fn direct<const KURTOSIS: bool>(rows: &[f64], present: &mut Vec<f64>, minimum: usize) -> f64 {
@@ -161,42 +130,31 @@ fn direct_present<const KURTOSIS: bool>(rows: &[f64], minimum: usize) -> f64 {
     if rows.len() < minimum {
         return f64::NAN;
     }
+    if !KURTOSIS {
+        return volas_core::stats::skew_present(rows);
+    }
     if is_constant(rows) {
-        return if KURTOSIS { -3.0 } else { 0.0 };
+        return -3.0;
     }
     let n = rows.len() as f64;
     let moments = |b: &[f64]| {
-        let (m2, higher) = window_center(b).powers::<KURTOSIS>(b);
+        let (m2, higher) = window_center(b).fourth_powers(b);
         (m2 / n, higher / n)
     };
-    let read = |m2, higher| read::<KURTOSIS>(n, m2, higher);
+    let read = |m2, higher| read_kurt(n, m2, higher);
     range::scale_free(rows, moments, read, || {
-        recover_direct::<KURTOSIS>(rows, moments, read)
+        recover_kurt_direct(rows, moments, read)
     })
 }
 
 #[cold]
 #[inline(never)]
-fn recover_direct<const KURTOSIS: bool>(
+fn recover_kurt_direct(
     rows: &[f64], moments: impl Fn(&[f64]) -> (f64, f64), read: impl Fn(f64, f64) -> f64,
 ) -> f64 {
-    let (scaled, scale) = crate::range::scaled(rows.iter().copied());
+    let (scaled, _) = crate::range::scaled(rows.iter().copied());
     let (m2, higher) = moments(&scaled);
-    if m2 <= 0.0 {
-        return f64::NAN;
-    }
-    if KURTOSIS || higher.is_normal() || crate::range::scaling_preserves_rows(rows, &scaled, scale) {
-        return read(m2, higher);
-    }
-
-    // Lossy scaling can erase the terms left after the large cubes cancel.
-    let n = rows.len() as f64;
-    let mut sums = PowerSums::default();
-    for &row in rows {
-        sums.update::<false>(row, true);
-    }
-    let cube = sums.centered_cube(&sums.p2.scaled(n), &sums.sum_squared());
-    read_exact_skew(cube, n, m2, Wide::of(scale))
+    read(m2, higher)
 }
 
 pub(super) fn slide<const KURTOSIS: bool>(data: &[f64], window: usize, minimum: usize) -> Vec<f64> {

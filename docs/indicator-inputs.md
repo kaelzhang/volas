@@ -248,7 +248,8 @@ covers every such window, on every path (full computation, resume, live append):
   the scaled rows when scaling preserves the inputs and the signed result
   resolves at the working precision. When scaling or cancellation would lose
   small terms, recovery uses the original inputs in a wide-exponent expansion.
-  Weighted means, BETA and window skewness can also use such expansions.
+  Weighted means, BETA, and both window and whole-column skewness use such
+  expansions whenever cancellation or scaling makes rounded moments unreliable.
   BETA uses the shifted x sum of squares and an upper bound on the shifted y
   sum of squares to bound the absolute shifted products and centring correction.
   A carried bound that cannot resolve the moment is tightened from the current
