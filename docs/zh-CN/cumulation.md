@@ -33,6 +33,8 @@ print(csv)
 
 普通 DataFrame 的 datetime 索引必须严格递增且不含 NaT，不能存储上面的重复时间戳；先在原始数据中为每个时间戳保留最终记录，再将 date 提升为索引。Rust 原始细 bar 使用 `RawFineInput::new(names, columns, timestamps, tz, index_name)`：它检查时间非递减且不含 NaT，每组连续相等时间戳保留最后一行，然后构造受检 frame；通过 `Cumulator::from_raw` / `append_raw` 送入累积器。Python 的实时重发通过 `append` 进入，沿既有替换 / 折叠规则保持 frame 标签合法。
 
+首条聚合行使用目标索引名。进入下一周期时保留当前聚合的索引名。
+
 在原始数据中为每个时间戳保留最终记录后，读取整理好的 csv，并把 `date` 列解析为 `DatetimeIndex`：
 
 <!-- doc-example: setup

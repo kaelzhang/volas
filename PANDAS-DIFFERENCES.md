@@ -866,7 +866,7 @@ covers these differences in detail.
 
 Writing to a cached directive turns it into a data column and removes any window declaration for it.
 The write raises `ValueError` if a surviving cached directive uses the newly shadowed command.
-See [writing and assignment](pandas-compatibility.md#writing--assignment).
+See [writing and assignment](docs/pandas-compatibility.md#writing--assignment).
 
 ## A missing value has no truth value
 
