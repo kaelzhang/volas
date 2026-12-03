@@ -23,7 +23,7 @@ import pytest
 from volas import NA, DataFrame, Timestamp
 
 
-# --- I-2: 0-d NumPy arrays and pd.NA share one scalar classification owner ---
+# --- 0-d NumPy arrays and pd.NA share one scalar classification owner ---
 
 
 def test_zero_dim_bool_array_preserves_bool_across_all_paths():
@@ -248,7 +248,7 @@ def test_pandas_na_and_zero_dim_broadcast_edges():
             df.copy().__setitem__("bad", bad)
 
 
-# --- M-2: DataFrame(data, dtype='datetime64[...]') shares astype's dtype owner ---
+# --- DataFrame(data, dtype='datetime64[...]') shares astype's dtype owner ---
 
 
 @pytest.mark.parametrize(
@@ -282,7 +282,7 @@ def test_dataframe_constructor_datetime_dtype_strings_floats_and_errors():
         DataFrame({"b": [True]}, dtype="datetime64[s]")
 
 
-# --- F83-L2-1: bool scalar broadcasts as bool column in Series arithmetic ---
+# --- bool scalar broadcasts as bool column in Series arithmetic ---
 
 
 ARITH_OPS = [
@@ -336,7 +336,7 @@ def test_bool_scalar_arithmetic_mixed_numeric_dtypes_match_vector():
             assert rgot.to_list() == rref.to_list()
 
 
-# --- F3: np.bool_ in list inference emits no NumPy 2.x DeprecationWarning ---
+# --- np.bool_ in list inference emits no NumPy 2.x DeprecationWarning ---
 
 
 def test_numpy_bool_list_inference_emits_no_deprecation_warning():
