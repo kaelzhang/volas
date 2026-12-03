@@ -181,6 +181,7 @@ pub enum BollLine {
 /// [`boll_upper`] / [`boll_lower`] / [`bbw`]'s state after the rows of `close`:
 /// the [`Slide`] of `[Σx, Σx²]` ([`kernels::rolling_mean_std`]).
 pub fn boll_band_state(close: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
+    if period == 0 { return None; }
     state_after(Slide::<2>::initial(origin), close.len(), |row, prev, next| {
         boll_band_step(close, period, 2.0, BollLine::Width, row, prev, next)
     })
@@ -229,6 +230,7 @@ fn log_return_wide(now: f64, prior: f64) -> f64 {
 /// [`hv`]'s state after the rows of `close`: the deviation's [`Slide`] of `[Σr, Σr²]`
 /// (shifted, see [`kernels::mean_std_row`]).
 pub fn hv_state(close: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
+    if period == 0 { return None; }
     state_after(Slide::<2>::initial(origin), close.len(), |row, prev, next| {
         hv_step(close, period, 1.0, row, prev, next)
     })
@@ -261,6 +263,7 @@ pub fn accbands_band_state(
     upper: bool,
     origin: usize,
 ) -> Option<Vec<f64>> {
+    if period == 0 { return None; }
     if high.len() != low.len() { return None; }
     state_after(Slide::<1>::initial(origin), high.len(), |row, prev, next| {
         accbands_band_step(high, low, period, upper, row, prev, next)

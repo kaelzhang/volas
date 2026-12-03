@@ -170,7 +170,7 @@ pub fn crsi_resume(close: &[f64], rp: usize, sp: usize, rank: usize, from: usize
 #[cfg(test)]
 mod publication_tests {
     use super::*;
-    use crate::pass::{KernelPoints, States};
+    use crate::pass::States;
 
     fn bits(values: &[f64]) -> Vec<u64> { values.iter().map(|v| v.to_bits()).collect() }
     type Publications = (Option<Vec<u64>>, Option<Vec<u64>>, Vec<(usize, Vec<u64>)>);
@@ -179,7 +179,7 @@ mod publication_tests {
             states.points.iter().map(|(end, state)| (end, bits(state))).collect())
     }
     fn sink(marks: &[usize]) -> States {
-        States { points: KernelPoints::with_capacity(marks.len()), marks: marks.to_vec(), ..Default::default() }
+        States::with_marks(marks.to_vec())
     }
 
     #[test]

@@ -117,7 +117,7 @@ pub(crate) fn state(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
         ("apo" | "ppo" | "bias" | "dma" | "macdext", _) => {
             let rows = close()?.len();
             if !kept { return None; }
-            let mut prev = composite_initial(name, sub, args, ops.origin())?;
+            let mut prev = composite_initial(name, sub, args, rows, ops.origin())?;
             let mut next = prev.clone();
             for row in 0..rows {
                 composite_step(ops, name, sub, args, &prev, row, &mut next)?;
@@ -318,12 +318,12 @@ fn composite_len(name: &str, sub: Option<&str>, args: &[ArgValue]) -> Option<usi
 
 /// A composite command's state before its first row, at absolute position `origin`:
 /// each average's own.
-fn composite_initial(name: &str, sub: Option<&str>, args: &[ArgValue], origin: usize) -> Option<Vec<f64>> {
+fn composite_initial(name: &str, sub: Option<&str>, args: &[ArgValue], rows: usize, origin: usize) -> Option<Vec<f64>> {
     let a = averages(name, sub, args)?;
-    let mut v = a.fast.initial(origin);
-    v.extend(a.slow.initial(origin));
+    let mut v = a.fast.initial(rows, origin)?;
+    v.extend(a.slow.initial(rows, origin)?);
     if let Some(smooth) = a.smooth {
-        v.extend(smooth.chained_initial(origin));
+        v.extend(smooth.chained_initial(rows, origin)?);
     }
     Some(v)
 }

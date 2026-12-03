@@ -1,5 +1,6 @@
 use crate::accum::Csum;
 use crate::guard::{NonFiniteRows, RowGuard, Unguarded};
+use crate::pass::StateSink;
 use crate::missing;
 
 // ---------------------------------------------------------------------------
@@ -38,7 +39,12 @@ pub(crate) fn sum_source_pass_with_finiteness(data: &[f64], period: usize, origi
     sum_pass_with_finiteness::<false>(data, period, origin, states)
 }
 
+fn capture_overflows<S: StateSink>(_: &S, origin: usize, rows: usize) -> bool {
+    S::CAPTURE && origin.checked_add(rows).is_none()
+}
+
 fn sum_pass_with_finiteness<const INTERNAL: bool>(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> (Vec<f64>, bool) {
+    if capture_overflows(states, origin, data.len()) { return (vec![f64::NAN; data.len()], true); }
     let (out, finite) = sum_with::<Unguarded, INTERNAL>(data, period, origin, states);
     if finite {
         (out, true)
@@ -64,10 +70,11 @@ fn sum_with<G: RowGuard, const INTERNAL: bool>(data: &[f64], period: usize, orig
     let mut guard = G::default();
     let mut finite = true;
     let mut total = Csum::default();
-    for &x in &data[..period - 1] {
+    for (i, &x) in data[..period - 1].iter().enumerate() {
         if guard.enter(!crate::missing::is_missing(x)) {
             total.add(x);
         }
+        states.record(i, n, |out| crate::guard::Slide::append_components(out, [total], guard.bad(), origin + i + 1));
     }
     let mut trailing = 0;
     #[allow(clippy::explicit_counter_loop)] // numeric kernel: explicit counter kept for hot-path codegen stability
@@ -158,7 +165,7 @@ pub fn index_extrema_pass<const MAX: bool, S: crate::pass::StateSink>(
     data: &[f64], period: usize, origin: usize, complete: bool, states: &mut S,
 ) -> Vec<f64> {
     let n = data.len();
-    if period == 0 || period > n {
+    if period == 0 || period > n || origin.checked_add(n.saturating_sub(1)).is_none() {
         return vec![f64::NAN; n];
     }
     let takes = |candidate, extreme| if MAX { candidate >= extreme } else { candidate <= extreme };
@@ -469,6 +476,7 @@ fn sum_row_with<const INTERNAL: bool>(period: usize, row: usize, term: impl Fn(u
 
 /// [`sum`]'s state after the rows of `data` (row 0 at absolute position `origin`).
 pub fn sum_state(data: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
+    if period == 0 { return None; }
     let init = crate::guard::Slide::<1>::initial(origin);
     crate::guard::state_after(init, data.len(), |row, prev, next| {
         sum_step(data, period, row, prev, next)

@@ -61,7 +61,7 @@ impl Momentum {
     /// The value at row `i` of `data` (NaN while `i < period`).
     #[inline]
     pub fn at(self, data: &[f64], period: usize, i: usize) -> f64 {
-        if i < period { f64::NAN } else { self.value(data[i], data[i - period]) }
+        if i < period || i >= data.len() { f64::NAN } else { self.value(data[i], data[i - period]) }
     }
 
     /// The whole series: NaN warm-up `[0, period)`, then [`Momentum::value`] per row —
@@ -325,7 +325,7 @@ pub fn imi_pass_with<S: crate::pass::StateSink>(open: &[f64], close: &[f64], per
 
 fn imi_slide<const BOUNDED: bool, S: crate::pass::StateSink>(open: &[f64], close: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
     let n = close.len();
-    if period == 0 || period > n {
+    if period == 0 || period > n || origin.checked_add(n).is_none() {
         return vec![f64::NAN; n];
     }
     let lookback = period - 1;
@@ -341,6 +341,7 @@ fn imi_slide<const BOUNDED: bool, S: crate::pass::StateSink>(open: &[f64], close
         let (u, d) = updown(i);
         up_sum.add(u);
         down_sum.add(d);
+        states.record(i, n, |out| Slide::append_components(out, [up_sum, down_sum], 0, origin + i + 1));
     }
     let mut out = crate::buf::OutBuf::warmup(n, lookback);
     let mut clean = true;
@@ -405,7 +406,7 @@ volas_core::fma_dispatch! {
 pub fn cci_pass_with(high: &[f64], low: &[f64], close: &[f64], period: usize, origin: usize, bounded: bool, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
     if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     let n = close.len();
-    if period == 0 || period > n {
+    if period == 0 || period > n || origin.checked_add(n).is_none() {
         return vec![f64::NAN; n];
     }
     let prices = |i: usize| [high[i], low[i], close[i]];
@@ -447,8 +448,9 @@ fn cci_slide<const CHECKED: bool>(tp: &[f64], period: usize, origin: usize, stat
         cci_with_small_deviations(|j| tp[j], period, i, num, sum_dev)
     };
     let mut sum = Csum::default();
-    for &x in &tp[..period - 1] {
+    for (i, &x) in tp[..period - 1].iter().enumerate() {
         sum.add(x);
+        states.record(i, n, |out| Slide::append_components(out, [sum], 0, origin + i + 1));
     }
     let mut out = crate::buf::OutBuf::warmup(n, period - 1);
     let mut clean = true;
@@ -581,7 +583,7 @@ pub fn ultosc_pass_with<S: crate::pass::StateSink>(
     let n = close.len();
     let [p1, p2, p3] = periods;
     let lookback = p1.max(p2).max(p3);
-    if periods.contains(&0) || lookback >= n {
+    if periods.contains(&0) || lookback >= n || origin.checked_add(n - 1).is_none() {
         return vec![f64::NAN; n];
     }
     // The terms once (term `j` is bar `j + 1`'s): every window reads each twice.
@@ -709,6 +711,7 @@ pub fn ultosc_state(
     p3: usize,
     origin: usize,
 ) -> Option<Vec<f64>> {
+    if [p1, p2, p3].contains(&0) { return None; }
     if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
     state_after(Slide::<2>::initial(origin).repeat(3), close.len(), |row, prev, next| {
         ultosc_step(high, low, close, p1, p2, p3, row, prev, next)
@@ -752,6 +755,7 @@ pub fn ultosc_step(
 /// [`imi`]'s state after the rows (row 0 at absolute position `origin`): the [`Slide`]
 /// of its up / down sums.
 pub fn imi_state(open: &[f64], close: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
+    if open.len() != close.len() || period == 0 { return None; }
     state_after(Slide::<2>::initial(origin), close.len(), |row, prev, next| {
         imi_step(open, close, period, row, prev, next)
     })
@@ -938,6 +942,7 @@ fn cci_wide(tp: impl Fn(usize) -> f64, period: usize, i: usize, avg: f64, (num, 
 
 /// [`cci`]'s state after the rows: the [`Slide`] of the typical-price sum.
 pub fn cci_state(high: &[f64], low: &[f64], close: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
+    if period == 0 { return None; }
     if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
     state_after(Slide::<1>::initial(origin), close.len(), |row, prev, next| {
         cci_step(high, low, close, period, row, prev, next)

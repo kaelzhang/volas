@@ -143,6 +143,7 @@ pub fn coppock_state(
     roc_short: usize,
     _origin: usize,
 ) -> Option<Vec<f64>> {
+    if w == 0 { return None; }
     state_after(wma_initial(), close.len(), |row, prev, next| {
         coppock_step(close, w, roc_long, roc_short, row, prev, next)
     })
@@ -181,6 +182,7 @@ pub fn relative_vigor_state(
     signal: bool,
     origin: usize,
 ) -> Option<Vec<f64>> {
+    if n == 0 { return None; }
     if !crate::raw::indicators::same_len(&[open, high, low, close]) { return None; }
     let mut init = Slide::<1>::initial(origin).repeat(2);
     init.resize(rvi_state_len(signal), 0.0);
@@ -248,7 +250,7 @@ pub fn dkx_state(
     if !crate::raw::indicators::same_len(&[open, high, low, close]) { return None; }
     let mut init = wma_initial();
     if let Some(m) = ma {
-        init.extend(MaStage::new(m, 0)?.chained_initial(origin));
+        init.extend(MaStage::new(m, 0)?.chained_initial(close.len(), origin)?);
     }
     state_after(init, close.len(), |row, prev, next| {
         dkx_step(open, high, low, close, ma, row, prev, next)
@@ -294,6 +296,7 @@ pub fn wvad_state(
     n: usize,
     origin: usize,
 ) -> Option<Vec<f64>> {
+    if n == 0 { return None; }
     if !crate::raw::indicators::same_len(&[open, high, low, close, volume]) { return None; }
     state_after(Slide::<1>::initial(origin), close.len(), |row, prev, next| {
         wvad_step(open, high, low, close, volume, n, row, prev, next)
@@ -324,6 +327,7 @@ pub fn wvad_step(
 
 /// [`super::vr`]'s state after the rows: its three rolling sums'.
 pub fn vr_state(close: &[f64], volume: &[f64], n: usize, origin: usize) -> Option<Vec<f64>> {
+    if n == 0 { return None; }
     if close.len() != volume.len() { return None; }
     state_after(Slide::<1>::initial(origin).repeat(3), close.len(), |row, prev, next| {
         vr_step(close, volume, n, row, prev, next)

@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Generate the executable raw Rust admission matrix from public rustdoc JSON.
+
+Produce the input with cargo +nightly rustdoc -p volas-compute --lib --
+-Z unstable-options --output-format json --document-hidden-items. Build the generated crate offline.
+Run its test binary under the release executor's memory guard.
+"""
+
+import argparse
+import json
+from pathlib import Path
+
+
+def type_name(spec):
+    if spec is None:
+        return "()"
+    kind, value = next(iter(spec.items()))
+    if kind == "borrowed_ref":
+        return ("&mut " if value["is_mutable"] else "&") + type_name(value["type"])
+    if kind == "array":
+        return f"[{type_name(value['type'])}; {value['len']}]"
+    if kind == "slice":
+        return f"[{type_name(value)}]"
+    if kind == "tuple":
+        return "(" + ", ".join(map(type_name, value)) + ")"
+    if kind == "resolved_path":
+        base = value["path"].split("::")[-1]
+        args = (value["args"] or {}).get("angle_bracketed", {}).get("args", [])
+        return base + ("<" + ", ".join(type_name(arg["type"]) for arg in args) + ">" if args else "")
+    if kind == "impl_trait":
+        return "impl " + value[0]["trait_bound"]["trait"]["path"].split("::")[-1]
+    return value
+
+
+def raw_functions(document):
+    items = document["index"]
+    paths = {
+        item_id: summary
+        for item_id, summary in document["paths"].items()
+        if summary["path"][:2] == ["volas_compute", "raw"]
+    }
+    methods = {}
+    for item_id, summary in paths.items():
+        kind = summary["kind"]
+        if kind not in ("enum", "struct"):
+            continue
+        path = summary["path"]
+        for impl_id in items[item_id]["inner"][kind]["impls"]:
+            implementation = items[str(impl_id)]["inner"]["impl"]
+            if implementation["trait"]:
+                continue
+            for method_id in implementation["items"]:
+                method = items[str(method_id)]
+                if method["visibility"] == "public" and "function" in method["inner"]:
+                    methods[str(method_id)] = ("::".join([path[2], path[-1], method["name"]]), method)
+    yield from methods.values()
+    for item_id, summary in paths.items():
+        if summary["kind"] == "function" and item_id not in methods:
+            path = summary["path"]
+            yield "::".join([path[2], path[-1]]), items[item_id]
+
+
+ENUM_FIXTURES = {
+    "BollLine": "Upper",
+    "CdpLine": "Cdp",
+    "IchimokuLine": "Tenkan",
+    "KdjLine": "J",
+    "LinregLine": "Value",
+    "MikeLine": "WeakR",
+    "PivotLine": "Pp",
+    "Style": "Bullish",
+}
+NUMERIC_PERIOD_EXCEPTIONS = {"origin", "_origin", "row", "from", "i", "ddof", "matype"}
+
+
+def call_for(path, function):
+    name = path.split("::")[-1]
+    owner = path.split("::")[1] if path.count("::") == 2 else None
+    args = []
+    fields = set()
+    columns = 0
+    periods = 0
+
+    def period():
+        nonlocal periods
+        result = f"case.input.period({periods})"
+        periods += 1
+        return result
+
+    def column():
+        nonlocal columns
+        result = f"case.input.column({columns})"
+        columns += 1
+        return result
+
+    target = path
+    for argname, arg_type in function["sig"]["inputs"]:
+        kind = type_name(arg_type)
+        if kind == "&[f64]" and argname not in {"state", "own"}:
+            arg = "case.input.tail()" if argname == "tail" else column()
+        elif kind.startswith("[&[f64]; "):
+            arg = "[" + ", ".join(column() for _ in range(int(kind.split("; ")[1][:-1]))) + "]"
+        elif kind == "&[f64]":
+            fields.add("state")
+            arg = "case.input.state()"
+        elif kind.startswith("&[f64; "):
+            arg = f"&[0.0; {kind.split('; ')[1][:-1]}]"
+        elif kind == "&mut [f64]":
+            fields.add("next")
+            arg = "&mut case.next[..case.input.width]"
+        elif kind == "&mut Vec<f64>":
+            fields.add("out")
+            arg = "&mut case.out"
+        elif kind in ("&mut S", "&mut impl StateSink"):
+            fields.add("marks")
+            arg = "&mut case.marks"
+        elif kind == "usize" and argname in ("from", "row", "i"):
+            fields.add("position")
+            arg = "case.input.position"
+        elif kind == "usize" and argname == "origin":
+            fields.add("origin")
+            arg = "case.input.origin"
+        elif kind == "usize" and owner == "MaStage" and argname in ("n", "rows"):
+            arg = "case.input.len"
+        elif kind == "usize" and argname not in NUMERIC_PERIOD_EXCEPTIONS:
+            arg = period()
+        elif kind in ("usize", "i32"):
+            arg = "0"
+        elif kind == "Option<usize>":
+            if argname == "cursor":
+                fields.add("position")
+                arg = "Some(case.input.position)"
+            else:
+                arg = f"Some({period()})"
+        elif kind == "[usize; 3]":
+            arg = f"[{period()}, {period()}, {period()}]"
+        elif kind == "&[(usize, usize)]":
+            arg = f"&[({period()}, case.input.matype), ({period()}, case.input.matype)]"
+        elif kind == "(usize, T)":
+            arg = f"({period()}, 0_u8)"
+        elif kind == "NonZeroUsize":
+            arg = f"std::num::NonZeroUsize::new({period()}.max(1)).unwrap()"
+        elif kind == "bool":
+            arg = "case.input.switch"
+        elif kind == "f64":
+            arg = "0.5"
+        elif kind == "[f64; 2]":
+            arg = "[0.5, 0.5]"
+        elif kind == "Option<f64>":
+            arg = "Some(0.5)"
+        elif kind == "Option<bool>":
+            arg = "Some(case.input.switch)"
+        elif kind == "Option<InputFact>":
+            arg = "case.input.fact()"
+        elif kind == "&str":
+            arg = '"doji"' if "candle" in name else '"roc"'
+        elif kind == "&[Option<bool>]":
+            arg = "case.input.truth()"
+        elif kind == "impl Fn":
+            arg = "|x, _| x" if argname == "project" else "|i| i as f64"
+        elif kind == "&mut [f64; S]":
+            arg = "&mut [0.0; 3]"
+        elif kind in ("Self", "&Self"):
+            if owner == "MaStage":
+                receiver = f"case.input.stage({period()})"
+            elif owner == "Momentum":
+                receiver = "indicators::Momentum::Roc"
+            else:
+                raise ValueError(f"new receiver {path}")
+            target = f"{receiver}.{name}"
+            continue
+        elif kind in ENUM_FIXTURES:
+            arg = f"indicators::{kind}::{ENUM_FIXTURES[kind]}"
+        else:
+            raise ValueError(f"{path} has an unhandled argument {argname}: {kind}")
+        if argname == "matype":
+            arg = "case.input.matype"
+        args.append(arg)
+
+    generic = ""
+    if any(param["name"] == "MAX" for param in function["generics"]["params"]):
+        generic = "::<true, _>"
+    elif name.startswith("ema_cascade") and name != "ema_cascade_step":
+        generic = "::<3>"
+    call = f"{target}{generic}({', '.join(args)})"
+    result = type_name(function["sig"]["output"])
+    if result == "Option<Vec<f64>>" and ("state" in name or name.endswith(("_resume", "initial"))):
+        fields.add("state_result")
+    if result.startswith("Option<") or result.startswith("Vec<") or result == "(Vec<f64>, Vec<f64>)":
+        expression = f"rejection({call})"
+    elif result == "f64":
+        expression = f"{call}.is_nan().then_some(true)"
+    else:
+        expression = f"{{ let _ = {call}; None }}"
+    if path == "indicators::candle_pattern_with_input_fact":
+        expression = f"case.input.recognize({call})"
+        columns = 4
+    return columns, periods, fields, expression
+
+
+def generate(document, work, repo):
+    support = repo / "crates/volas-compute/tests/raw_admission_matrix/support.rs"
+    source = work / "src"
+    source.mkdir(parents=True, exist_ok=True)
+    manifest = (
+        '[package]\nname = "raw-admission-matrix"\nversion = "0.0.0"\nedition = "2024"\n'
+        '[workspace]\n[dependencies]\n'
+        f'volas-compute = {{ path = {json.dumps(str(repo / "crates/volas-compute"))} }}\n'
+        f'volas-core = {{ path = {json.dumps(str(repo / "crates/volas-core"))} }}\n'
+    )
+    (work / "Cargo.toml").write_text(manifest)
+    (source / "lib.rs").write_text("#![cfg(test)]\n" + support.read_text())
+
+    entries = sorted(raw_functions(document))
+    names = [path for path, _ in entries]
+    if len(set(names)) != len(names) or not names:
+        raise ValueError("rustdoc did not provide a unique, nonempty public raw inventory")
+    lines = []
+    inventory = []
+    flags = ["position", "origin", "marks", "state", "next", "out", "state_result"]
+    for path, item in entries:
+        columns, periods, fields, expression = call_for(path, item["inner"]["function"])
+        settings = [f"{field}: true" for field in flags if field in fields]
+        settings = ", ".join([f"columns: {columns}", f"periods: {periods}", *settings])
+        receiver = "case" if "case." in expression else "_case"
+        lines.append(
+            f'    p.run("{path}", Shape {{ {settings}, ..Shape::default() }}, |{receiver}| {expression});'
+        )
+        span = item["span"]
+        inventory.append(f"{path}\t{span['filename']}:{span['begin'][0]}\t{settings}")
+    (source / "entries.rs").write_text(
+        "fn exercise(p: &mut Probe) {\n" + "\n".join(lines) + "\n}\n"
+    )
+    (work / "entries.tsv").write_text("entry\tsource\tinputs\n" + "\n".join(inventory) + "\n")
+    print(f"Generated calls to {len(names)} public raw functions and methods")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("rustdoc_json", type=Path)
+    parser.add_argument("scratch", type=Path)
+    parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent)
+    args = parser.parse_args()
+    generate(json.loads(args.rustdoc_json.read_text()), args.scratch.resolve(), args.repo.resolve())
+
+
+if __name__ == "__main__":
+    main()

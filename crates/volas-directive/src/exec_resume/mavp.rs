@@ -367,7 +367,7 @@ impl Mavp {
             let start = self.start(stage);
             let own = Self::own_len(stage);
             let own_marks = marks.iter().filter_map(|&end| end.checked_sub(start).filter(|&end| end > 0)).collect();
-            let mut states = States { marks: own_marks, ..Default::default() };
+            let mut states = States::with_marks(own_marks);
             let values = stage.pass(real.get(start..).unwrap_or_default(), origin + start, &mut states)?;
             let zero = vec![0.0; own];
             let first = rows.first().copied().unwrap_or(usize::MAX);
@@ -469,7 +469,7 @@ impl Mavp {
             let mut own_marks: Vec<_> = marks.iter().copied().chain([n - 1, n])
                 .filter_map(selected_end).map(|end| end - start).collect();
             own_marks.dedup();
-            let mut states = States { marks: own_marks, ..Default::default() };
+            let mut states = States::with_marks(own_marks);
             let values = stage.pass(real.get(start..)?, origin + start, &mut states)?;
             let publish = |end, out: &mut Vec<f64>| {
                 let Some(end) = selected_end(end) else { return Some(()); };

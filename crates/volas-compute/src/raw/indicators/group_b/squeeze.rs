@@ -12,6 +12,7 @@ pub fn ttm_squeeze_momentum(high: &[f64], low: &[f64], close: &[f64], n: usize, 
 pub fn ttm_squeeze_momentum_with(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize, bounded: bool) -> Vec<f64> {
     if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     let len = high.len();
+    if origin.checked_add(len).is_none() { return vec![f64::NAN; len]; }
     let hh = ind::hhv(high, n);
     let ll = ind::llv(low, n);
     let sma = ind::ma(close, n, origin);

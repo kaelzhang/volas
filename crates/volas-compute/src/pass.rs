@@ -79,7 +79,7 @@ pub trait StateSink: Default {
     fn shifted(&self, _start: usize) -> Self { self.child() }
     /// Restore snapshots to the caller's row coordinates.
     fn restore_offset(&mut self, _start: usize) {}
-    /// Snapshot row counts requested by the caller.
+    /// Positive snapshot row counts requested by the caller, in strictly ascending order.
     fn marks(&self) -> &[usize] { &[] }
     /// End row count of the next publication span, including terminal rows.
     #[inline(always)]
@@ -108,13 +108,28 @@ pub struct States {
     /// State before the last row.
     pub before: Option<Vec<f64>>,
     /// Requested row counts, separate from the terminal publication.
-    pub marks: Vec<usize>,
+    marks: Vec<usize>,
     /// Kernel states captured at requested row counts in the producing pass.
     pub points: KernelPoints,
     /// Cursor into requested marks for constant-time row publication.
-    pub next_mark: usize,
+    next_mark: usize,
     /// Next row count needing publication, including terminal rows.
-    pub next_capture: usize,
+    next_capture: usize,
+}
+
+impl States {
+    /// Request snapshots at positive row counts. The pass ignores counts beyond its
+    /// output and captures each requested row once, in ascending order.
+    pub fn with_marks(mut marks: Vec<usize>) -> Self {
+        marks.sort_unstable();
+        marks.dedup();
+        if marks.first() == Some(&0) { marks.remove(0); }
+        Self::with_ordered_marks(marks)
+    }
+
+    fn with_ordered_marks(marks: Vec<usize>) -> Self {
+        Self { points: KernelPoints::with_capacity(marks.len()), marks, ..Self::default() }
+    }
 }
 
 impl StateSink for States {
@@ -128,9 +143,10 @@ impl StateSink for States {
             else { self.marks.partition_point(|&end| end < start) };
         self.marks.get(cursor).copied().unwrap_or(terminal).min(terminal)
     }
-    fn child(&self) -> Self { Self { marks: self.marks.clone(), points: KernelPoints::with_capacity(self.marks.len()), ..Self::default() } }
+    fn child(&self) -> Self { Self::with_ordered_marks(self.marks.clone()) }
     fn shifted(&self, start: usize) -> Self {
-        Self { points: KernelPoints::with_capacity(self.marks.len()), marks: self.marks.iter().filter_map(|&end| end.checked_sub(start).filter(|&end| end > 0)).collect(), ..Self::default() }
+        let first = self.marks.partition_point(|&end| end <= start);
+        Self::with_ordered_marks(self.marks[first..].iter().map(|end| end - start).collect())
     }
     fn restore_offset(&mut self, start: usize) { self.points.restore_offset(start); }
 
@@ -147,7 +163,7 @@ impl StateSink for States {
             tail(end, out);
             true
         };
-        for &end in self.marks.iter().filter(|&&end| end > 0 && end < len.saturating_sub(1)) {
+        for &end in self.marks.iter().take_while(|&&end| end < len.saturating_sub(1)) {
             self.points.capture_if(end, |words| write(end, words));
         }
         for end in len.saturating_sub(1).max(1)..=len {
@@ -194,7 +210,7 @@ impl KernelPass {
 
     /// Run with selected snapshot row counts, without revisiting any kernel rows.
     pub fn run_marked(marks: &[usize], run: impl FnOnce(&mut States) -> Vec<f64>) -> Option<Self> {
-        let mut states = States { marks: marks.to_vec(), points: KernelPoints::with_capacity(marks.len()), ..States::default() };
+        let mut states = States::with_marks(marks.to_vec());
         let values = run(&mut states);
         Some(Self { values, after: states.after?, before: states.before?, points: states.points })
     }
@@ -256,7 +272,7 @@ mod snapshot_tests {
                 for origin in [0, 17] {
                     for period in [0, 1, 20, 1000, n + 1].map(std::hint::black_box) {
                         let marks: Vec<_> = (16..n).step_by(16).collect();
-                        let mut states = States { points: KernelPoints::with_capacity(marks.len()), marks, ..Default::default() };
+                        let mut states = States::with_marks(marks);
                         let actual = sma_pass(&data, period, origin, &mut states);
                         let expected = sma(&data, period, origin);
                         assert_eq!(actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{mode}, n{n}, period{period}, origin{origin}");
@@ -280,7 +296,7 @@ mod snapshot_tests {
                     for wilder in [false, true] {
                         let step = if wilder { kernels::wilder_step(period) } else { kernels::ema_step(period) };
                         let marks: Vec<_> = (16..view.len()).step_by(16).collect();
-                        let mut states = States { points: KernelPoints::with_capacity(marks.len()), marks, ..Default::default() };
+                        let mut states = States::with_marks(marks);
                         let actual = kernels::sma_seeded_pass(&view, period, step, &mut states);
                         let expected = kernels::sma_seeded_pass(&view, period, step, &mut ());
                         assert_eq!(actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{mode}, period{period}, wilder{wilder}, length{}", view.len());
@@ -306,7 +322,7 @@ mod snapshot_tests {
                 for (rsi, streak) in [(0, 0), (1, 1), (3, 2), (1000, 1000)] {
                     for rank in [0, 1, 100, 1000, n + 1].map(std::hint::black_box) {
                         let marks = vec![16, 512, 1024];
-                        let mut states = States { points: KernelPoints::with_capacity(marks.len()), marks, ..Default::default() };
+                        let mut states = States::with_marks(marks);
                         let actual = crsi_pass(&data, rsi, streak, rank, &mut states);
                         let expected = crsi(&data, rsi, streak, rank);
                         assert_eq!(actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{mode}, n{n}, rsi{rsi}, streak{streak}, rank{rank}");
@@ -354,7 +370,7 @@ mod schedule_tests {
             values_only.record(0, len, |_| published = true);
             assert!(!published);
         }
-        let mut states = States { marks: vec![3, 7], points: KernelPoints::with_capacity(2), ..Default::default() };
+        let mut states = States::with_marks(vec![3, 7]);
         let mut from = 6;
         while from < 9 {
             let end = states.next_end(from + 1, 9);

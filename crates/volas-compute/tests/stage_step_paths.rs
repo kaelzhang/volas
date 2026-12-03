@@ -35,7 +35,7 @@ fn every_stage_steps_to_its_batch_average() {
                 let stage = ind::MaStage::new(period, matype).unwrap();
                 let want = ind::generic_ma(&data, period, matype, 0);
                 let term = |i: usize| data[i];
-                let (mut own, mut chained) = (stage.initial(0), stage.chained_initial(0));
+                let (mut own, mut chained) = (stage.initial(data.len(), 0).unwrap(), stage.chained_initial(data.len(), 0).unwrap());
                 for row in 0..data.len() {
                     let mut next = vec![0.0; own.len()];
                     let got = stage.step(row, term, &own, &mut next);

@@ -153,13 +153,13 @@ pub fn stochrsi_final_state(close: &[f64], rsi_period: usize, fastk_period: usiz
     let n = close.len();
     if n < rsi_period.saturating_add(c) || fastd_period == 0 { return None; }
     let ma = if is_d { Some(super::MaStage::new(fastd_period, matype)?) } else { None };
-    if ma.is_some_and(|ma| !ma.can_capture(n) || ma.reach() > n) { return None; }
+    if ma.is_some_and(|ma| !ma.can_capture_chained(n)) { return None; }
     let mut state = rsi_final_state(close, rsi_period)?;
     let rsi = rsi(close, rsi_period);
     state.extend_from_slice(&rsi[n - c..]);
     if let Some(ma) = ma {
         let k = stochrsi_fastk(close, rsi_period, fastk_period);
-        let stage = crate::guard::state_after(ma.chained_initial(origin), n, |row, prev, next| ma.step_chained(row, k[row], prev, next))?;
+        let stage = crate::guard::state_after(ma.chained_initial(n, origin)?, n, |row, prev, next| ma.step_chained(row, k[row], prev, next))?;
         state.extend(stage);
     }
     Some(state)
@@ -177,6 +177,7 @@ pub fn stochrsi_resume(close: &[f64], rsi_period: usize, fastk_period: usize, is
     {
         return None;
     }
+    if from == close.len() && ma.is_some_and(|ma| !ma.admits_chained(&state[input_end..])) { return None; }
     let mut buf = state[RSI_STATE..input_end].to_vec();
     let mut next = rsi_resume(close, rsi_period, from, &state[..RSI_STATE], &mut buf)?;
     let fk = stoch_fastk(&buf, &buf, &buf, fastk_period);
@@ -532,11 +533,7 @@ pub fn midprice(high: &[f64], low: &[f64], period: usize) -> Vec<f64> {
 
 /// Midpoint price with an optional trusted input bound that keeps any pair sum finite.
 pub fn midprice_with(high: &[f64], low: &[f64], period: usize, bounded: bool) -> Vec<f64> {
-    let (mut out, ll) = if high.len() == low.len() {
-        kernels::rolling_max_min(high, low, period)
-    } else {
-        (kernels::rolling_max(high, period), kernels::rolling_min(low, period))
-    };
+    let (mut out, ll) = kernels::rolling_max_min(high, low, period);
     if bounded {
         for (h, l) in out.iter_mut().zip(ll) {
             *h = crate::range::midpoint_with::<true>(*h, l);
@@ -709,6 +706,7 @@ fn cog_seed[A: Accumulator, P: Fn(usize) -> f64]::[A, P](price: P, i: usize, per
 
 /// [`cog`]'s state after the rows of `close`.
 pub fn cog_state(close: &[f64], period: usize, _origin: usize) -> Option<Vec<f64>> {
+    if period == 0 { return None; }
     crate::guard::state_after(vec![0.0; COG_STATE], close.len(), |row, prev, next| {
         cog_step(close, period, row, prev, next)
     })

@@ -25,9 +25,24 @@ An invalid position, input shape, period or encoded state can return `None`.
 On `None`, a batch continuation leaves `out` untouched and a step leaves
 `next` untouched. Pass the returned state to the next valid continuation.
 Raw total batch kernels that index aligned columns return an empty output
-for incompatible lengths. The single-row TR and Fast %K lookups return NaN
-when their input slices cannot supply the requested row. The EMA cascade
-step (`ema_cascade_step`) takes its period as a `NonZeroUsize`.
+for incompatible lengths, including the candlestick recognizers. The single-row
+TR and Fast %K lookups return NaN when their input slices cannot supply the
+requested row. The EMA cascade step (`ema_cascade_step`) takes its period as a
+`NonZeroUsize`. A raw EMA cascade emits its first value when its last stage
+has seeded, including when a NaN delays the first stage's seed. A NaN supplied
+to an already seeded raw recursive stage participates in its IEEE arithmetic.
+
+State capture for a chained moving average can decline when the supplied
+history cannot hold its ring or recursive seed. Pass the available row count
+to `MaStage::initial(rows, origin)` and `MaStage::chained_initial(rows, origin)`.
+Both return `None` when the state cannot fit. A stochastic second stage or DKX
+smoothing with a period larger than the number of rows also declines state
+capture. HMA applies the row bound to its final square-root-period WMA's input
+ring.
+
+Keep the absolute positions used by a kernel within `usize`. A batch pass
+that cannot represent a needed position yields NaNs without publishing a
+checkpoint. A scalar or resumed position must also fit the supplied slices.
 
 `volas_directive::exec::execute_resume_step` takes a reusable
 `ResumeScratch` after its `next` argument. Create one with
@@ -37,9 +52,12 @@ unchanged on `None`, including when a later node or the final expression
 in a chain declines. The workspace grows only when a state is longer than
 any it staged before, so a reused workspace makes the step allocation-free.
 
-A marked batch pass can publish states before the first complete window.
-Its carried rings have their full width, zero-padded for rows that precede
-the start of the input. A mark of zero requests no publication.
+A marked batch pass can publish states before the first complete window,
+including the state before the first value of SUM, variance, BETA, IMI, CCI and
+MFI. Its carried rings have their full width, zero-padded for rows that precede
+the start of the input. Use `States::with_marks` or `KernelPass::run_marked` to
+request snapshots. Both sort the requested row counts, remove duplicates and
+ignore zero. The pass ignores row counts beyond its input.
 
 ## Missing and non-finite inputs
 

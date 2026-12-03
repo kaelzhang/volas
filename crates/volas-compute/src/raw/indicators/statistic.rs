@@ -24,22 +24,15 @@ fn linreg_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut imp
 }
 
 volas_core::fma_dispatch! {
-/// The sliding fit under a row guard (row 0 at absolute position `origin`); also returns
-/// whether the running sums and fits stayed finite. A window holding a non-finite
-/// row is fitted directly on its own rows.
-///
-/// The sums are `Σy` and `Σ age·y` (the newest bar has age 0), both exact — the weighted
-/// terms are exact products ([`Csum::add_prod`]) — so they are first-moment slides,
-/// re-summed only where one went inexact. They slide in O(1): when the window advances
-/// one bar every retained point's age rises by one, so `Σ age·y` gains `Σy` and loses
-/// the departing point's full `period·y` — `sum_xy += sum_y − period·leaving` (old
-/// `sum_y`), then `sum_y += entering − leaving`. The fit reads them shifted by the
-/// window's anchor-row value `K` ([`linreg_fit_of`]), so the slope's numerator carries
-/// no cancellation between the level and the trend. Shared by linearreg / slope /
-/// intercept / angle / tsf.
+/// A guarded regression slide. A non-finite window is fitted directly on its rows.
+/// The exact running sums are `Σy` and `Σ age·y` (newest age zero, products
+/// from [`Csum::add_prod`]). Updating the weighted sum adds the old `Σy` and
+/// removes `period·leaving` before updating `Σy`. The fit shifts both at the
+/// window anchor ([`linreg_fit_of`]) to preserve the trend through cancellation.
+/// The pass also reports whether its running sums and fits stayed finite.
 fn linreg_fit_with[G: RowGuard, const BOUNDED: bool]::[G, BOUNDED](data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, angle: bool, project: &impl Fn(f64, f64) -> f64) -> (Vec<f64>, bool) {
     let n = data.len();
-    if period == 0 || period > n {
+    if period == 0 || period > n || origin.checked_add(n).is_none() {
         return (vec![project(f64::NAN, f64::NAN); n], true);
     }
     let p = period as f64;
@@ -271,15 +264,12 @@ fn var_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl c
 }
 
 volas_core::fma_dispatch! {
-/// The sliding variance under a row guard (row 0 at absolute position `origin`); also
-/// returns whether both running sums stayed finite. The sums are `[Σx, Σ(x − K)²]` with
-/// `K` the value at the window's anchor row ([`shift_row`]): the latest row whose
-/// absolute position is a multiple of `period` (the first row before one). They are
-/// rebuilt at every anchor — where `K` changes — and whenever one went inexact. With
-/// `Some(nbdev)` each row is `nbdev` standard deviations ([`var_read`]).
+/// A guarded variance slide over `[Σx, Σ(x − K)²]`, with an exactness report.
+/// Rebuild the sums at each absolute period boundary (where `K` changes) or
+/// when a sum goes inexact. See [`shift_row`] and [`var_read`].
 fn rolling_var_with[G: RowGuard]::[G](data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, stddev: Option<f64>) -> (Vec<f64>, bool) {
     let n = data.len();
-    if period == 0 || period > n {
+    if period == 0 || period > n || origin.checked_add(n).is_none() {
         return (vec![f64::NAN; n], true);
     }
     let p = period as f64;
@@ -314,6 +304,7 @@ fn rolling_var_with[G: RowGuard]::[G](data: &[f64], period: usize, origin: usize
             }
         }
         if !full {
+            states.record(i, n, |out| Slide::append_components(out, sums, guard.bad(), origin + i + 1));
             continue;
         }
         let value = if !guard.clean() {
@@ -426,7 +417,7 @@ pub fn correl_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usiz
         return Vec::new();
     }
     let n = x.len();
-    if period == 0 || period > n {
+    if period == 0 || period > n || origin.checked_add(n).is_none() {
         return vec![f64::NAN; n];
     }
     let p = period as f64;
@@ -593,7 +584,7 @@ volas_core::fma_dispatch! {
 /// Batch computation with terminal-state publication.
 pub fn beta_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
     let Some(n) = (x.len() == y.len()).then_some(x.len()) else { return Vec::new() };
-    if period == 0 || period >= n {
+    if period == 0 || period >= n || origin.checked_add(n - 1).is_none() {
         return vec![f64::NAN; n];
     }
     let p = period as f64;
@@ -603,6 +594,7 @@ pub fn beta_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usize,
     let mut out = crate::buf::OutBuf::warmup(n, period);
     let mut ring = vec![(0.0, 0.0); period];
     let mut s = [Csum::default(); 4];
+    states.record(0, n, |out| Slide::append_components(out, s, 0, origin));
     let mut anchors = Anchors::from(origin, period);
     let mut k = beta_returns::<false>(x, y, 0);
     let mut clean = true;
@@ -625,6 +617,7 @@ pub fn beta_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usize,
             }
         }
         if !full {
+            states.record(j + 1, n, |out| Slide::append_components(out, s, 0, origin + j + 1));
             continue;
         }
         // the fast pass reads every window as it is (see `crate::range`)
@@ -654,6 +647,7 @@ fn beta_nonfinite(x: &[f64], y: &[f64], period: usize, origin: usize, states: &m
     // A non-finite return entered: window-local careful path (see `crate::guard`).
     let mut out = crate::buf::OutBuf::warmup(n, period);
     let mut slide = Slide::<4>::at(origin);
+    states.record(0, n, |out| slide.append_state(out));
     for j in 0..n - 1 {
         let v = beta_row(&mut slide, x, y, period, j);
         states.record(j + 1, n, |out| slide.append_state(out));
@@ -787,6 +781,7 @@ const LINREG_STATE: usize = 2 * Csum::STATE + 3;
 
 /// [`linreg_fit_pass`]'s state after the rows of `data` (shared by the whole family).
 pub fn linreg_state(data: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
+    if period == 0 { return None; }
     let mut init = vec![0.0; LINREG_STATE];
     init[6] = origin as f64;
     state_after(init, data.len(), |row, prev, next| {
@@ -865,6 +860,7 @@ pub fn linreg_step(
 /// [`rolling_var`]'s state after the rows of `data`: the [`Slide`] of `[Σx, Σ(x − K)²]`
 /// (see [`rolling_var_with`]).
 pub fn var_state(data: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
+    if period == 0 { return None; }
     state_after(Slide::<2>::initial(origin), data.len(), |row, prev, next| {
         var_step(data, period, None, row, prev, next)
     })
@@ -903,6 +899,7 @@ pub fn var_step(
 /// [`correl`]'s state after the rows of `x` / `y`: the [`Slide`] of its exact shifted
 /// sums ([`correl_terms`]).
 pub fn correl_state(x: &[f64], y: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
+    if x.len() != y.len() || period == 0 { return None; }
     state_after(Slide::<5>::initial(origin), x.len(), |row, prev, next| {
         correl_step(x, y, period, row, prev, next)
     })
@@ -931,6 +928,7 @@ pub fn correl_step(
 /// [`beta`]'s state after the rows of `x` / `y`: the [`Slide`] of its exact sums
 /// ([`beta_terms`]).
 pub fn beta_state(x: &[f64], y: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
+    if x.len() != y.len() || period == 0 { return None; }
     state_after(Slide::<4>::initial(origin), x.len(), |row, prev, next| {
         beta_step(x, y, period, row, prev, next)
     })

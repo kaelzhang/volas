@@ -72,10 +72,16 @@ impl MaStage {
 
     /// Whether a capture can allocate the seed from the rows it has read.
     pub(in crate::raw::indicators) fn can_capture(&self, rows: usize) -> bool {
+        if self.period == 0 { return false; }
         match self.kind {
             MaKind::Finite(_) => true,
             MaKind::Recursive(kind) => kind.can_capture(self.period, rows),
         }
+    }
+
+    /// A chained capture also stores the finite stage's input ring.
+    pub(in crate::raw::indicators) fn can_capture_chained(&self, rows: usize) -> bool {
+        self.reach() <= rows && self.can_capture(rows)
     }
 
     /// How many rows before the current one its step reads (a stage over another
@@ -148,28 +154,46 @@ impl MaStage {
     }
 
     /// Its state before its first row, at absolute position `origin`.
-    pub fn initial(&self, origin: usize) -> Vec<f64> {
-        match self.kind {
+    /// The available `rows` must be enough to hold any recursive seed.
+    pub fn initial(&self, rows: usize, origin: usize) -> Option<Vec<f64>> {
+        if !self.can_capture(rows) { return None; }
+        Some(match self.kind {
             MaKind::Finite(FiniteKind::Sma) => Slide::<1>::initial(origin),
             MaKind::Finite(FiniteKind::Wma) => wma_initial(),
             MaKind::Finite(FiniteKind::Trima) => super::trima_initial(self.period, origin),
             MaKind::Recursive(kind) => vec![0.0; kind.state_len(self.period)],
-        }
+        })
     }
 
     /// Its state as a stage over a series produced one row at a time, before its first
     /// row (at absolute position `origin`): [`initial`](Self::initial), then the
-    /// series' (not yet seen) previous values.
-    pub fn chained_initial(&self, origin: usize) -> Vec<f64> {
-        let mut v = self.initial(origin);
+    /// series' previous values, initially zero. The ring must fit in `rows`.
+    pub fn chained_initial(&self, rows: usize, origin: usize) -> Option<Vec<f64>> {
+        if self.reach() > rows { return None; }
+        let mut v = self.initial(rows, origin)?;
         v.resize(self.chained_len(), 0.0);
-        v
+        Some(v)
     }
 
     /// The length of its state as a stage over a series produced one row at a time:
     /// its own state, then the last [`reach`](Self::reach) values of that series.
     pub fn chained_len(&self) -> usize {
         self.state_len().saturating_add(self.reach())
+    }
+
+    /// Check the carried words even when no new stage input needs processing.
+    #[cold]
+    #[inline(never)]
+    pub(in crate::raw::indicators) fn admits_chained(&self, state: &[f64]) -> bool {
+        if self.period == 0 || state.len() != self.chained_len() { return false; }
+        let own = &state[..self.state_len()];
+        match self.kind {
+            MaKind::Finite(FiniteKind::Sma) => Slide::<1>::from_state(own).is_some(),
+            MaKind::Finite(FiniteKind::Wma) => super::ma::read_wma_state(own).is_some(),
+            MaKind::Finite(FiniteKind::Trima) => own.chunks_exact(kernels::SMA_STATE)
+                .all(|words| Slide::<1>::from_state(words).is_some()),
+            MaKind::Recursive(kind) => kind.seen(self.period, own[0]).is_some(),
+        }
     }
 
     /// One row of the average of a series produced one row at a time — `newest` is its
@@ -192,8 +216,7 @@ impl MaStage {
     /// The state after the rows `0..n` of `term`, row 0 at absolute position `origin`.
     /// A period-sized seed is allocated only when those rows can hold it.
     pub fn state(&self, n: usize, origin: usize, term: impl Fn(usize) -> f64) -> Option<Vec<f64>> {
-        if !self.can_capture(n) { return None; }
-        state_after(self.initial(origin), n, |row, prev, next| self.step(row, &term, prev, next))
+        state_after(self.initial(n, origin)?, n, |row, prev, next| self.step(row, &term, prev, next))
     }
 }
 
@@ -366,11 +389,10 @@ impl RecursiveKind {
         let input = rows.gather(data);
         let input = &*input;
         let terminal = data.len().saturating_sub(1);
-        let mut marks: Vec<_> = states.marks().iter().copied()
+        let marks: Vec<_> = states.marks().iter().copied()
             .filter(|&end| end > 0 && end < terminal)
             .map(|end| rows.before(end)).collect();
-        marks.sort_unstable(); marks.dedup();
-        let mut raw = States { marks, ..States::default() };
+        let mut raw = States::with_marks(marks);
         let result = match self {
             Self::Ema if identity => input.to_vec(),
             Self::Ema => kernels::sma_seeded_pass(input, p, kernels::ema_step(p), &mut raw),
@@ -427,7 +449,7 @@ mod nonfinite_tests {
                     let mut passes = Vec::new();
                     for data in [&inf, &nan] {
                         let batch = stage.pass(data, 0, &mut ()).unwrap();
-                        let mut state = stage.initial(0);
+                        let mut state = stage.initial(data.len(), 0).unwrap();
                         let mut next = state.clone();
                         let mut values = Vec::new();
                         for row in 0..data.len() {
@@ -464,7 +486,7 @@ mod leading_missing_tests {
             let stage = MaStage::new(4, matype).unwrap();
             let held = stage.carried_inputs();
             let own = stage.state_len() - held;
-            let mut state = stage.initial(0);
+            let mut state = stage.initial(data.len(), 0).unwrap();
             let mut next = state.clone();
             let (mut words, mut after) = (vec![0.0; own], vec![0.0; own]);
             let mut inputs = vec![0.0; held];
@@ -497,7 +519,7 @@ mod leading_missing_tests {
                     data.extend_from_slice(&rest);
                     let plain = stage.pass(&data, 0, &mut ()).unwrap();
                     let captured = stage.pass(&data, 0, &mut States::default()).unwrap();
-                    let mut state = stage.initial(0);
+                    let mut state = stage.initial(data.len(), 0).unwrap();
                     let mut next = state.clone();
                     let mut stepped = Vec::new();
                     for row in 0..data.len() {

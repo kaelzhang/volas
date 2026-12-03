@@ -141,7 +141,8 @@ fn zero_period_resumes_decline_before_writing() {
 fn zero_period_stages_decline_before_reading() {
     use volas_compute::raw::indicators::MaStage;
     for stage in (0..=8).filter_map(|ty| MaStage::new(0, ty)).chain([MaStage::ema(0)]) {
-        let state = stage.initial(0);
+        assert!(stage.initial(4, 0).is_none());
+        let state = vec![0.; stage.state_len()];
         let mut next = vec![42.; state.len()];
         assert!(stage.step(0, |_| 1., &state, &mut next).is_none(), "{stage:?}");
         assert!(next.iter().all(|&x| x == 42.));
@@ -156,7 +157,7 @@ fn ema_stage_declines_when_the_carried_seed_is_missing_a_value() {
     use volas_compute::raw::indicators::MaStage;
 
     let stage = MaStage::ema(2);
-    let initial = stage.initial(0);
+    let initial = stage.initial(2, 0).unwrap();
     let mut state = initial.clone();
     assert!(stage.step(0, |_| 2., &initial, &mut state).unwrap().is_nan());
     let mut next = initial;
