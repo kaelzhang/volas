@@ -253,6 +253,45 @@ fn ewm_moments_keep_center_residual_across_gaps_and_tiny_weights() {
 }
 
 #[test]
+fn ewm_mixed_magnitude_center_step_keeps_small_term_in_native_and_wide_states() {
+    let jump = 2.0_f64.powi(54);
+    for (alpha, biased, unbiased) in [(0.25, -0.5625, -0.96), (0.5, -0.5, -0.8)] {
+        let x = [1.0, jump, alpha * jump];
+        let y = [0.0, 0.0, 4.0];
+        assert!((ewm_cov(&x, &y, alpha, false, false, true, 1).unwrap()[2] - biased).abs() < 1e-14);
+        assert!((ewm_cov(&x, &y, alpha, false, false, false, 1).unwrap()[2] - unbiased).abs() < 1e-14);
+        assert!(ewm_corr(&x, &y, alpha, false, false, 1).unwrap()[2] < 0.0);
+        // Scaling into wide-exponent space preserves exact covariance and correlation.
+        let xs = x.map(|v| volas_core::float::shift(v, 600));
+        let ys = y.map(|v| volas_core::float::shift(v, -600));
+        assert!((ewm_cov(&xs, &ys, alpha, false, false, true, 1).unwrap()[2] - biased).abs() < 1e-14);
+        assert!((ewm_cov(&xs, &ys, alpha, false, false, false, 1).unwrap()[2] - unbiased).abs() < 1e-14);
+    }
+    // 60 missing rows trigger native -> wide promotion while preserving the centre residual.
+    let mut x = vec![1.0, jump];
+    let mut y = vec![0.0, 0.0];
+    x.extend(std::iter::repeat_n(f64::NAN, 60));
+    y.extend(std::iter::repeat_n(f64::NAN, 60));
+    x.push(0.5 * jump);
+    y.push(4.0);
+    assert_eq!(ewm_cov(&x, &y, 0.5, false, false, false, 1).unwrap()[62], -1.0);
+
+    // Tiny alpha enters Wide directly and exercises large exponent separation in Wide::mul_add.
+    let tiny = 2.0_f64.powi(-200);
+    let cov_tiny = ewm_cov(
+        &[1.0, 2.0_f64.powi(120), 2.0_f64.powi(55)],
+        &[0.0, 0.0, 4.0],
+        tiny,
+        false,
+        false,
+        true,
+        1,
+    )
+    .unwrap()[2];
+    assert!(cov_tiny > 0.0 && cov_tiny.is_finite());
+}
+
+#[test]
 fn long_higher_moments_match_the_window_reference_after_outliers_leave() {
     let data: Vec<_> = (0..701).map(|i| match i {
         0 => 1e280,

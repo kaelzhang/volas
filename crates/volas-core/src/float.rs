@@ -18,7 +18,7 @@ pub fn compensated_add(high: f64, low: f64, term: f64) -> (f64, f64, bool) {
 }
 
 mod center;
-pub use center::Center;
+pub use center::{Center, Compensated, ExactDeviation, StepWeights};
 
 /// The quotient of a sum's canonical words `(hi, lo)` by `n`: the
 /// quotient of `hi`, corrected by the exact remainder (FMA) and the low word.

@@ -121,3 +121,22 @@ fn triangular_average_state_and_stochastic_steps_use_the_same_rounding() {
     };
     assert_eq!(evaluate(), isa::baseline(evaluate));
 }
+
+#[test]
+fn ewm_moments_compute_the_same_bits_on_the_baseline_and_the_fma_build() {
+    let x = [1.0, 2.0_f64.powi(54), 0.25 * 2.0_f64.powi(54), 1.0, 2.5];
+    let y = [0.0, 0.0, 4.0, -2.0, 3.0];
+    for alpha in [0.25, 0.5, 1.0 / 3.0] {
+        for adjust in [false, true] {
+            let evaluate = || {
+                [
+                    bits(&window::ewm_var(&x, alpha, adjust, false, false, 1).unwrap()),
+                    bits(&window::ewm_std(&x, alpha, adjust, false, true, 1).unwrap()),
+                    bits(&window::ewm_cov(&x, &y, alpha, adjust, false, false, 1).unwrap()),
+                    bits(&window::ewm_corr(&x, &y, alpha, adjust, false, 1).unwrap()),
+                ]
+            };
+            assert_eq!(evaluate(), isa::baseline(evaluate), "ewm alpha={alpha} adjust={adjust}");
+        }
+    }
+}

@@ -285,3 +285,71 @@ def test_ewm_anchors_at_new_observation_after_long_gap_with_large_jump():
     actual = series.ewm(alpha=.5, adjust=False, ignore_na=False).var(bias=True).iloc[-1]
     want = _ewm_reference('var', x, x, .5, False, True)
     _assert_moment(actual, want)
+
+
+@pytest.mark.parametrize('alpha', [.25, .5, .75], ids=['quarter', 'half', 'three_quarters'])
+@pytest.mark.parametrize('adjust', [False, True], ids=['recursive', 'adjusted'])
+@pytest.mark.parametrize('bias', [False, True], ids=['unbiased', 'biased'])
+@pytest.mark.parametrize('power', [0, -600, 600], ids=['native', 'small_wide', 'large_wide'])
+def test_ewm_mixed_magnitude_retains_center_residual(alpha, adjust, bias, power):
+    # Row 1 jumps from 1 to 2^54 so fl(2^54 - 1) drops the small term if
+    # deviation is rounded before updating the two-word weighted centre.
+    # For adjust=True, the third row hits the rounded exact centre after row 1
+    # so weight-division rounding errors of O(2^-54 * 2^54) = O(1) also surface.
+    if adjust:
+        # Use x0 = 2 (still a half-ULP tie at 2^54 so fl(2^54 - 2) == 2^54)
+        # so the dropped x0 and the 1-ULP ratio error do not cancel by chance.
+        exact_m1 = (Fraction(1 - Fraction(alpha)) * 2 + Fraction(2**54)) / (2 - Fraction(alpha))
+        base_x = [2., 2.**54, float(exact_m1)]
+    else:
+        base_x = [1., 2.**54, alpha * 2.**54]
+    base_y = [0., 0., 4.]
+    x = [math.ldexp(v, power) for v in base_x]
+    y = [math.ldexp(v, -power) for v in base_y]
+    frame = DataFrame({'x': x, 'y': y})
+
+    ewm_x = frame['x'].ewm(alpha=alpha, adjust=adjust)
+    ewm_y = frame['y'].ewm(alpha=alpha, adjust=adjust)
+    want_cov = _ewm_reference('cov', x, y, alpha, adjust, bias)
+    _assert_moment(ewm_x.cov(frame['y'], bias=bias).iloc[-1], want_cov)
+    _assert_moment(ewm_y.cov(frame['x'], bias=bias).iloc[-1], want_cov)
+    if bias:
+        want_corr = _ewm_reference('corr', x, y, alpha, adjust, True)
+        _assert_moment(ewm_x.corr(frame['y']).iloc[-1], want_corr)
+        _assert_moment(ewm_y.corr(frame['x']).iloc[-1], want_corr)
+
+
+@pytest.mark.parametrize('bias', [False, True], ids=['unbiased', 'biased'])
+def test_ewm_mixed_magnitude_survives_native_to_wide_promotion(bias):
+    # 60 missing rows decay the weight past the native floor and promote the
+    # state to wide exponents after row 1 has formed a non-zero centre residual.
+    gap = [math.nan] * 60
+    x = [1., 2.**54, *gap, .5 * 2.**54]
+    y = [0., 0., *gap, 4.]
+    frame = DataFrame({'x': x, 'y': y})
+    ewm = frame['x'].ewm(alpha=.5, adjust=False, ignore_na=False)
+    want_cov = _ewm_reference('cov', x, y, .5, False, bias, ignore_na=False)
+    _assert_moment(ewm.cov(frame['y'], bias=bias).iloc[-1], want_cov)
+    if bias:
+        want_corr = _ewm_reference('corr', x, y, .5, False, True, ignore_na=False)
+        _assert_moment(ewm.corr(frame['y']).iloc[-1], want_corr)
+
+
+@pytest.mark.parametrize('alpha', [1. / 3., .3], ids=['third', 'three_tenths'])
+@pytest.mark.parametrize('adjust', [False, True], ids=['recursive', 'adjusted'])
+@pytest.mark.parametrize('bias', [False, True], ids=['unbiased', 'biased'])
+def test_ewm_mixed_magnitude_keeps_non_dyadic_weight_remainder(alpha, adjust, bias):
+    # Non-dyadic alpha makes 1 - alpha inexact in one float64 word and makes
+    # the normalisation denominator non-power-of-two; row 2 lands on the
+    # rounded centre so any 1-ULP error in decay or ratio shifts dx by O(1).
+    a = Fraction(alpha)
+    decay = 1 - a
+    new = Fraction(1) if adjust else a
+    exact_m1 = (decay * 1 + new * Fraction(2**54)) / (decay + new)
+    x = [1., 2.**54, float(exact_m1)]
+    y = [0., 0., 4.]
+    frame = DataFrame({'x': x, 'y': y})
+    ewm = frame['x'].ewm(alpha=alpha, adjust=adjust)
+    _assert_moment(ewm.cov(frame['y'], bias=bias).iloc[-1], _ewm_reference('cov', x, y, alpha, adjust, bias))
+    if bias:
+        _assert_moment(ewm.corr(frame['y']).iloc[-1], _ewm_reference('corr', x, y, alpha, adjust, True))

@@ -2,6 +2,123 @@ use std::ops::{Add, Mul, Neg, Sub};
 
 use super::{compensated_add, mean_of_words, two_sum, Exact};
 
+/// Error-free two-word primitives shared by native `f64` and wide-exponent numbers.
+#[doc(hidden)]
+pub trait Compensated:
+    Copy
+    + Default
+    + Add<Output = Self>
+    + Sub<Output = Self>
+    + Mul<Output = Self>
+    + Neg<Output = Self>
+{
+    fn two_sum(a: Self, b: Self) -> (Self, Self);
+    fn two_diff(a: Self, b: Self) -> (Self, Self);
+    fn two_prod(a: Self, b: Self) -> (Self, Self);
+    fn mul_add(a: Self, b: Self, c: Self) -> Self;
+}
+
+impl Compensated for f64 {
+    #[inline(always)]
+    fn two_sum(a: Self, b: Self) -> (Self, Self) {
+        two_sum(a, b)
+    }
+
+    #[inline(always)]
+    fn two_diff(a: Self, b: Self) -> (Self, Self) {
+        let s = a - b;
+        let bv = s - a;
+        (s, (a - (s - bv)) - (b + bv))
+    }
+
+    #[inline(always)]
+    fn two_prod(a: Self, b: Self) -> (Self, Self) {
+        let p = a * b;
+        (p, a.mul_add(b, -p))
+    }
+
+    #[inline(always)]
+    fn mul_add(a: Self, b: Self, c: Self) -> Self {
+        a.mul_add(b, c)
+    }
+}
+
+/// Error-free sum when `|a| >= |b|`.
+#[inline(always)]
+fn fast_two_sum<T: Compensated>(a: T, b: T) -> (T, T) {
+    let s = a + b;
+    (s, b - (s - a))
+}
+
+/// Unrounded difference `value - center.high == diff + err` alongside the
+/// rounded deviation `value - (center.high + center.low)` for moment updates.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct ExactDeviation<T> {
+    diff: T,
+    err: T,
+    rounded: T,
+}
+
+impl<T: Copy> ExactDeviation<T> {
+    #[inline(always)]
+    pub fn value(self) -> T {
+        self.rounded
+    }
+}
+
+/// Two-word normalized step ratio computed once per observation and shared
+/// across paired columns in [`Center::weighted_step`].
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct StepWeights<T> {
+    anchor_value: bool,
+    old_ratio: T,
+    step_high: T,
+    step_low: T,
+}
+
+impl<T: Compensated> StepWeights<T> {
+    /// Multiply two canonical pairs (`|high| >> |low|`).
+    #[inline(always)]
+    pub fn mul_pair((ah, al): (T, T), (bh, bl): (T, T)) -> (T, T) {
+        let (ph, pl) = T::two_prod(ah, bh);
+        let err = T::mul_add(ah, bl, T::mul_add(al, bh, pl));
+        fast_two_sum(ph, err)
+    }
+
+    /// Add a positive single word to a non-negative canonical pair.
+    #[inline(always)]
+    pub fn add_nonneg((ah, al): (T, T), b: T) -> (T, T) {
+        let (s, e) = T::two_sum(ah, b);
+        fast_two_sum(s, al + e)
+    }
+
+    /// Form the two-word step ratio anchored at whichever side carries the
+    /// larger weight so rounding errors stay bounded by the spread and never
+    /// lose the normalisation remainder.
+    #[inline(always)]
+    pub fn new(
+        (old_high, old_low): (T, T),
+        new: T,
+        (total_high, total_low): (T, T),
+        inv_total: T,
+        old_ratio: T,
+        new_ratio: T,
+        anchor_value: bool,
+    ) -> Self {
+        let (w_hi, w_lo, r) = if anchor_value {
+            (old_high, old_low, old_ratio)
+        } else {
+            (new, T::default(), new_ratio)
+        };
+        let rem = T::mul_add(-r, total_low, T::mul_add(-r, total_high, w_hi) + w_lo);
+        let r_lo = rem * inv_total;
+        let (step_high, step_low) = if anchor_value { (-r, -r_lo) } else { (r, r_lo) };
+        Self { anchor_value, old_ratio, step_high, step_low }
+    }
+}
+
 /// A sample or weighted mean with its rounding residual. Use it in the same
 /// binary units as the sample. The caller can retry in normalized units if the
 /// sum or deviation powers leave their usable range.
@@ -36,28 +153,27 @@ impl<T: Copy + Sub<Output = T>> Center<T> {
     }
 }
 
-impl<T: Copy + Add<Output = T> + Sub<Output = T> + Mul<Output = T> + Neg<Output = T>> Center<T> {
-    /// Advance a weighted centre toward `value` (at deviation `delta`),
-    /// anchoring at whichever side carries the larger weight so rounding errors
-    /// stay bounded by the spread rather than the level.
+impl<T: Compensated> Center<T> {
+    /// Keep the exact difference `value - self.high == diff + err` alongside
+    /// the rounded deviation `value - (self.high + self.low)`.
     #[inline(always)]
-    pub fn weighted_step(
-        self,
-        value: T,
-        delta: T,
-        old_ratio: T,
-        new_ratio: T,
-        anchor_value: bool,
-        two_sum: impl Fn(T, T) -> (T, T),
-    ) -> Self {
-        if anchor_value {
-            let (high, low) = two_sum(value, -(old_ratio * delta));
-            Self { high, low }
-        } else {
-            let (sum, error) = two_sum(self.high, new_ratio * delta);
-            let (high, low) = two_sum(sum, self.low + error);
-            Self { high, low }
-        }
+    pub fn exact_deviation(self, value: T) -> ExactDeviation<T> {
+        let (diff, err) = T::two_diff(value, self.high);
+        ExactDeviation { diff, err, rounded: diff + (err - self.low) }
+    }
+
+    /// Advance a two-word weighted centre toward `value` from its unrounded
+    /// deviation and two-word step ratio, preserving subtraction, product and
+    /// normalisation remainders until the final two-word reduction.
+    #[inline(always)]
+    pub fn weighted_step(self, value: T, delta: ExactDeviation<T>, step: StepWeights<T>) -> Self {
+        let anchor = if step.anchor_value { value } else { self.high };
+        let (prod_high, prod_low) = T::two_prod(step.step_high, delta.diff);
+        let (sum_high, sum_err) = T::two_sum(anchor, prod_high);
+        let prod_tail = T::mul_add(step.step_low, delta.diff, prod_low);
+        let rem_tail = T::mul_add(step.step_high, delta.err, step.old_ratio * self.low);
+        let (high, low) = T::two_sum(sum_high, (sum_err + prod_tail) + rem_tail);
+        Self { high, low }
     }
 }
 
@@ -138,4 +254,34 @@ fn sum_words(values: impl Iterator<Item = f64>) -> (f64, f64) {
     }
     let (high, low, _) = sum.words();
     (high, low)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weighted_step_keeps_small_term_across_both_anchor_branches() {
+        let jump = 2.0_f64.powi(54);
+        for (alpha, expected_dx2) in [(0.5_f64, -0.5_f64), (0.25_f64, -0.75_f64)] {
+            let decay = two_sum(1.0, -alpha);
+            let old = StepWeights::mul_pair((1.0, 0.0), decay);
+            let total = StepWeights::add_nonneg(old, alpha);
+            let inv = 1.0 / total.0;
+            let step = StepWeights::new(
+                old,
+                alpha,
+                total,
+                inv,
+                old.0 * inv,
+                alpha * inv,
+                old.0 <= alpha,
+            );
+            let c0 = Center::exact(1.0);
+            let d1 = c0.exact_deviation(jump);
+            let c1 = c0.weighted_step(jump, d1, step);
+            let d2 = c1.exact_deviation(alpha * jump);
+            assert_eq!(d2.value(), expected_dx2);
+        }
+    }
 }
