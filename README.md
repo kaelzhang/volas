@@ -253,6 +253,10 @@ DatetimeIndex partial-date selections raise `OverflowError` if either period
 endpoint is outside the nanosecond range. See [date label slicing](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#indexing--selection).
 Zero-column frames retain their row count. Range-based slicing keeps labels implicit,
 and operations that require row storage raise `MemoryError` if it cannot be reserved.
+A length an input declares without memory behind it — a `range`, a zero-stride NumPy
+array, a class's `__len__`, a pickle state — is never reserved on trust: storage past
+the host's physical memory raises `MemoryError` naming its bytes before anything is
+allocated.
 
 Arrow imports borrow matching buffers by default (`copy=False`) when they can
 borrow the input as one chunk. Multi-batch tables and layouts that require

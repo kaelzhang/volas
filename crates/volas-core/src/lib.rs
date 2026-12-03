@@ -5,7 +5,7 @@
 
 pub mod buffer;
 mod capacity;
-pub use capacity::{repeat_rows, reserve_row_storage, reserve_rows};
+pub use capacity::{admit_storage, repeat_rows, reserve_row_storage, reserve_rows};
 pub mod column;
 pub mod dataframe;
 pub mod datetime;
@@ -15,6 +15,8 @@ pub mod error;
 #[doc(hidden)]
 pub mod float;
 pub mod fxhash;
+mod host;
+pub use host::host_memory;
 pub mod index;
 pub mod isa;
 pub mod missing;

@@ -102,6 +102,27 @@ Commit `df389c3` (`fix(python)!`).
   `cannot reserve … strings of … bytes` messages. See the
   [memory budget](interop.md#arrow-import-trust-boundary).
 
+### Inputs declaring lengths without memory raise `MemoryError`
+
+- Before: a sequence argument or key (`columns=`, `drop(labels)`, `parse_dates=`,
+  `na_values=`, list keys of `[]`, `loc` and `iloc`, masked construction tuples,
+  pickle states) was read by reserving the length its `__len__` declared before its
+  first item was checked, and a NumPy array was copied at the length it declared. A
+  `range(2**50)`, a zero-stride (broadcast) array or a class claiming a huge length
+  aborted the interpreter (`memory allocation of … bytes failed`), raised
+  `PanicException: capacity overflow`, or was materialized until the operating system
+  killed the process.
+- Now: the first item is read before anything is reserved, so a sequence of another
+  kind (a `range` of integers given as column names or a boolean mask) raises the
+  `TypeError` or `KeyError` of that kind. Storage past the host's physical memory
+  raises `MemoryError` ("cannot reserve N … : B bytes exceed the host's physical
+  memory of H bytes") before any allocation, room past the first 4096 items grows
+  with the items actually read, and a refused reservation is a `MemoryError`. A
+  `__len__` raising anything but `TypeError` (as `range(2**64)` raises
+  `OverflowError`) propagates, as `operator.length_hint` does.
+- To do: match such inputs by `MemoryError`, `TypeError` or `KeyError`; nothing
+  changes for a sequence whose items exist.
+
 ### Bounded frames keep every computed column equal to the unbounded history
 
 Commits `d671412` and `7d944b3` (`fix(window)!`).
@@ -523,6 +544,7 @@ and missing-input rules.
 | Forming-row and period folds | A fold could reuse a layout after computed roles were restored, or accept an interior row. An admitted period restart could change the running schema. | Rebuild fold layouts after restoring computed roles. Fold or refold only the last row. Reuse the aggregate's schema and operations when restarting a period, or build a new aggregate for a different schema. |
 | Default float64 export | Large int64 values could silently round in a default floating-point export. | Integers outside `±2**53` now raise `TypeError` in Python. For exact NumPy values, pass `dtype='int64'` or `dtype='object'`. In Rust, `Column::to_f64_vec`, `Column::into_f64_vec`, `Column::export_f64` and `DataFrame::to_row_major_f64` return `Result`. |
 | Rust computed columns | `set_computed` took a name and a lookback and returned `()`. An unknown name could corrupt frame metadata. | Use `set_computed(&mut self, name: &str, directive: Directive, reach: Reach) -> Result<()>` for existing values. Pass the bound directive and its reach from `volas_directive::lookback::reach`. An unknown name leaves the frame unchanged and returns `Ok(())`. An exclusive end beyond the exact integer range of the carried positions returns `VolasError::Overflow`. Call `DataFrame::check_computed_positions` to check that bound before computing a cache. Use `set_computed_column` to install the values and computed identity in one checked operation. Use `set_computed_states` to supply the last and before-last states, and `update_computed_value` in place of `update_computed_f64_value`. |
+| Row storage reservations | `reserve_rows` and `repeat_rows` reserved any count the allocator granted, so a count with no memory behind it (an implicit range, a broadcast value) could be granted by an overcommitting host and kill the process when written. | A count whose bytes exceed the host's physical memory returns `VolasError::Memory` ("cannot reserve N … : B bytes exceed the host's physical memory of H bytes") before reserving. `volas_core::admit_storage::<T>(count, storage)` applies the same check without reserving, and `volas_core::host_memory()` returns the budget, which the Arrow import's default budget also uses. |
 | Rust indexes and CSV | A range index could return a label past its end. The Rust CSV reader accepted reserved bytes as delimiters. | `Index::label_at` panics past the end of any index. `read_csv` and `read_csv_table` return `VolasError::Value` for a quote, carriage return or newline delimiter. |
 | NumPy unit conversion and Arrow validation | Overflow could wrap or panic, or malformed Arrow data could be accepted. | `volas_core::datetime` checks the conversion and rejects `count <= 0` as a `Value` error. `volas-arrow` refuses null or misaligned struct pointers, an array capsule overlapping its schema capsule, a declared null count of 0 over a bitmap with nulls, null struct rows, schemas outside the imported shape (a struct of columns; a column without children and with at most one dictionary of plain values), and arrays whose offset, length, null count, buffer or child counts or pointers, string offsets buffer alignment or last offset, or string view buffer sizes or views are malformed, with an `ArrowError` before arrow-rs reads them; buffer extents remain the producer's guarantee. Stream schema metadata is no longer parsed. An import whose materialized bytes exceed its budget is an `ArrowError::InvalidArgumentError` before anything is allocated, and an allocation within the budget that the allocator refuses is an `ArrowError::MemoryError`. Supply a positive unit count and well-formed Arrow buffers. Declare `arrow-cast` directly if downstream tooling depended on that transitive dependency. |
 | CPU dispatch and wide period ranges | FMA was a build-wide x86 setting. Wide `mavp` ranges could consume memory in proportion to the requested period range or copy per-period history. | `volas_core::isa` exposes `fma()` on x86 and `baseline()` for selecting baseline arithmetic in tests, and exports `fma_dispatch!` for kernels. `mavp` bounds state by usable periods and stores the input tail once. Recursive stages advance using their kernel state, including the three sums per TRIMA stage. Cached recursive MAVP (including expressions that contain it) skips periodic anchors and builds its full state bank when a history boundary needs it. Rust callers that explicitly need periodic anchors can use `volas_directive::exec::execute_with_states_and_anchors`. |

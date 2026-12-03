@@ -124,6 +124,7 @@ mod frame_tf;
 mod frame_transform;
 mod frame_window;
 mod scalar;
+mod sequence;
 mod series;
 mod series_construct;
 mod series_io;
@@ -260,9 +261,10 @@ fn directive_lookback(directive: &str) -> PyResult<usize> {
 fn _directive_facts<'py>(
     py: Python<'py>,
     directive: &str,
-    columns: Option<Vec<String>>,
+    columns: Option<&Bound<'py, PyAny>>,
     shadow: Option<&str>,
 ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+    let columns = crate::sequence::optional_argument_items::<String>(columns, "columns", "column labels")?;
     use volas_directive::spec::{History, Resume};
     use volas_directive::types::Node;
     let node = parse(directive).map_err(directive_err)?;

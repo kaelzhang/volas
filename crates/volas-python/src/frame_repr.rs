@@ -46,7 +46,7 @@ impl PyDataFrame {
     #[pyo3(signature = (columns = None, header = true, index = true, na_rep = NA_REPR, float_format = None, max_rows = None, min_rows = None, show_dimensions = false))]
     pub(crate) fn to_string(
         &self,
-        columns: Option<Vec<String>>,
+        columns: Option<&Bound<'_, PyAny>>,
         header: bool,
         index: bool,
         na_rep: &str,
@@ -55,6 +55,7 @@ impl PyDataFrame {
         #[pyo3(from_py_with = crate::convert::extract_optional_integer)] min_rows: Option<i64>,
         show_dimensions: bool,
     ) -> PyResult<String> {
+        let columns = crate::sequence::optional_argument_items::<String>(columns, "columns", "column labels")?;
         let max_rows = max_rows.map(|n| non_negative("max_rows", n)).transpose()?;
         let min_rows = min_rows.map(|n| non_negative("min_rows", n)).transpose()?;
         let view = self.read()?;

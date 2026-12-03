@@ -50,6 +50,7 @@ use volas_core::{
 };
 
 use crate::coerce::{numpy_bools, numpy_input, parse_dtype, Plain};
+use crate::sequence::sequence_items;
 #[allow(unused_imports)]
 use crate::*;
 
@@ -111,7 +112,7 @@ fn column_state<'py>(py: Python<'py>, column: &Column) -> PyResult<Bound<'py, Py
 /// whatever its layout.
 fn words<T: Plain>(array: &Bound<'_, PyAny>, what: impl std::fmt::Display, storage: &str) -> PyResult<Vec<T>> {
     let admitted = numpy_input::<T>(array)?.ok_or_else(|| malformed(&format!("{what} are not a 1-D {storage} array")))?;
-    Ok(admitted.into_vec())
+    admitted.into_vec()
 }
 
 /// `"{dtype} values"`, written only when an error names them.
@@ -161,7 +162,7 @@ fn column_from_state(state: &Bound<'_, PyAny>) -> PyResult<Column> {
             Column::bool_with(v, valid).map_err(pyerr)
         }
         DType::Utf8 => {
-            let cells: Vec<String> = values.extract()?;
+            let cells = sequence_items::<String>(&values, "str values")?;
             let valid = validity(cells.len())?;
             Column::str_with(cells, valid).map_err(pyerr)
         }
@@ -221,7 +222,7 @@ fn index_from_state(state: &Bound<'_, PyAny>) -> PyResult<Index> {
         "integer_range" => return Index::integer_range(name, entry(state, "start")?.extract()?,
             entry(state, "step")?.extract()?, entry(state, "len")?.extract()?).map_err(pyerr),
         "int64" => IndexKind::Int64(labels()?.into()),
-        "str" => IndexKind::Str(entry(state, "labels")?.extract::<Vec<String>>()?.into()),
+        "str" => IndexKind::Str(sequence_items::<String>(&entry(state, "labels")?, "index labels")?.into()),
         "datetime" => IndexKind::Datetime(labels()?.into(), tz_from_state(state.py(), &entry(state, "tz")?)?),
         other => return Err(malformed(&format!("index kind {other:?}"))),
     };
@@ -239,7 +240,7 @@ fn frame_state(state: &Bound<'_, PyDict>, frame: &DataFrame) -> PyResult<()> {
 
 /// The frame `names` / `columns` / `index` of `state` describe — as tall as its index.
 fn frame_from_state(state: &Bound<'_, PyDict>) -> PyResult<DataFrame> {
-    let names: Vec<String> = entry(state, "names")?.extract()?;
+    let names = sequence_items::<String>(&entry(state, "names")?, "column labels")?;
     let columns = entry(state, "columns")?.try_iter()?.map(|c| column_from_state(&c?)).collect::<PyResult<Vec<_>>>()?;
     DataFrame::new(names, columns, Some(index_from_state(&entry(state, "index")?)?)).map_err(pyerr)
 }
@@ -249,7 +250,7 @@ fn named_columns<'py>(py: Python<'py>, columns: &[(String, Column)]) -> PyResult
 }
 
 fn named_columns_from_state(state: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Column)>> {
-    let columns: Vec<(String, Bound<'_, PyAny>)> = state.extract()?;
+    let columns = sequence_items::<(String, Bound<'_, PyAny>)>(state, "named columns")?;
     columns.into_iter().map(|(name, column)| Ok((name, column_from_state(&column)?))).collect()
 }
 
@@ -450,7 +451,7 @@ impl PyDataFrame {
             held => {
                 let held = held.cast::<PyDict>()?;
                 let agg = |name: String| volas_time::Agg::from_name(&name).map_err(pyerr);
-                let by_name: Vec<(String, String)> = entry(held, "cumulators")?.extract()?;
+                let by_name = sequence_items::<(String, String)>(&entry(held, "cumulators")?, "cumulators")?;
                 let by_name = by_name.into_iter().map(|(column, name)| Ok((column, agg(name)?))).collect::<PyResult<Vec<_>>>()?;
                 let cumulators = volas_time::AggSpec::from_assignments(agg(entry(held, "default")?.extract()?)?, by_name);
                 let open = match entry(held, "open")? {
@@ -468,7 +469,7 @@ impl PyDataFrame {
                 Some(WindowState::restored(
                     entry(held, "window")?.extract()?,
                     entry(held, "max_lookback")?.extract()?,
-                    entry(held, "declared")?.extract()?,
+                    sequence_items(&entry(held, "declared")?, "lookback directives")?,
                 )?)
             }
         };

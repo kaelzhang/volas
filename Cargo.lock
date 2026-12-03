@@ -676,7 +676,6 @@ dependencies = [
  "arrow-buffer",
  "arrow-data",
  "arrow-schema",
- "libc",
  "volas-core",
 ]
 
@@ -690,6 +689,9 @@ dependencies = [
 [[package]]
 name = "volas-core"
 version = "3.0.4"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "volas-directive"

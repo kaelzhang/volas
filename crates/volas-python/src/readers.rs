@@ -82,13 +82,14 @@ pub fn read_csv(
     sep: Option<String>,
     delimiter: Option<String>,
     header: Option<bool>,
-    parse_dates: Option<Vec<String>>,
+    parse_dates: Option<&Bound<'_, PyAny>>,
     index_col: Option<Bound<'_, PyAny>>,
     na_values: Option<Bound<'_, PyAny>>,
     keep_default_na: bool,
     tz: Option<Bound<'_, PyAny>>,
     date_unit: Option<String>,
 ) -> PyResult<PyDataFrame> {
+    let parse_dates = crate::sequence::optional_argument_items::<String>(parse_dates, "parse_dates", "column labels")?;
     let delim = csv_delimiter(delimiter.or(sep).as_deref().unwrap_or(","))?;
 
     // na_values: a string or a list of strings.
@@ -97,7 +98,7 @@ pub fn read_csv(
         Some(obj) => {
             if let Ok(s) = obj.extract::<String>() {
                 vec![s]
-            } else if let Some(v) = crate::coerce::applies(obj.extract::<Vec<String>>())? {
+            } else if let Some(v) = crate::coerce::applies(crate::sequence::sequence_items::<String>(&obj, "missing-value markers"))? {
                 v
             } else {
                 return Err(PyTypeError::new_err(
