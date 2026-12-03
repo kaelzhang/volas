@@ -119,10 +119,10 @@ fn exact_sums_are_correctly_rounded() {
         for &x in &t {
             e.add(x);
         }
-        assert_eq!(e.to_csum().value().to_bits(), want.to_bits(), "seed {seed}");
+        assert_eq!(Csum::from_exact(&e).value().to_bits(), want.to_bits(), "seed {seed}");
         let c = Csum::of(t.iter().copied());
         assert_eq!(c.value().to_bits(), want.to_bits(), "seed {seed}");
-        assert_eq!(e.to_csum().value().to_bits(), want.to_bits(), "seed {seed}");
+        assert_eq!(Csum::from_exact(&e).value().to_bits(), want.to_bits(), "seed {seed}");
     }
 }
 
@@ -203,7 +203,7 @@ fn half_even_ties_follow_fsum() {
     for x in [-1.0, -ulp / 2.0, -ulp * 2f64.powi(-60)] {
         e.add(x);
     }
-    assert_eq!(e.to_csum().value(), -1.0 - ulp);
+    assert_eq!(Csum::from_exact(&e).value(), -1.0 - ulp);
 }
 
 #[test]
@@ -215,10 +215,10 @@ fn non_finite_terms_sum_like_fsum() {
     assert!(sum(&[1.0, f64::NAN]).is_nan());
     let mut e = Exact::default();
     e.add(f64::INFINITY);
-    assert_eq!(e.to_csum().value(), f64::INFINITY);
-    assert!(!e.to_csum().is_exact());
-    assert_eq!(Exact::default().to_csum().value(), 0.0);
-    assert_eq!(Exact::default().to_csum(), Csum::default());
+    assert_eq!(Csum::from_exact(&e).value(), f64::INFINITY);
+    assert!(!Csum::from_exact(&e).is_exact());
+    assert_eq!(Csum::from_exact(&Exact::default()).value(), 0.0);
+    assert_eq!(Csum::from_exact(&Exact::default()), Csum::default());
 }
 
 #[test]
@@ -238,7 +238,7 @@ fn an_overflowing_window_is_summed_at_a_scale() {
     for x in [big, big, -big, 1.0, -big / 2.0] {
         e.add(x);
     }
-    let c = e.to_csum();
+    let c = Csum::from_exact(&e);
     assert!(!c.is_exact());
     assert_eq!(c.value(), big / 2.0);
     // words already held are scaled with it when an add overflows
@@ -246,19 +246,19 @@ fn an_overflowing_window_is_summed_at_a_scale() {
     for x in [1.0, big, big, -big] {
         e.add(x);
     }
-    assert_eq!(e.to_csum().value(), big);
-    // a subnormal word below the scaled grid drops out: the documented residue
+    assert_eq!(Csum::from_exact(&e).value(), big);
+    // A subnormal word survives the overflow and reappears after cancellation.
     let mut e = Exact::default();
     for x in [5e-324, big, big, -big, -big] {
         e.add(x);
     }
-    assert_eq!(e.to_csum().value(), 0.0);
+    assert_eq!(Csum::from_exact(&e).value(), f64::from_bits(1));
     // a scaled expansion whose sum is past the threshold
     let mut e = Exact::default();
     for x in [big, big, 1.0] {
         e.add(x);
     }
-    assert_eq!(e.to_csum().value(), f64::INFINITY);
+    assert_eq!(Csum::from_exact(&e).value(), f64::INFINITY);
 }
 
 #[test]
@@ -282,7 +282,7 @@ fn a_huge_term_without_an_overflow_is_summed_unscaled() {
     for x in t {
         e.add(x);
     }
-    assert_eq!(e.to_csum().value(), 1e-300);
-    assert!(e.to_csum().is_exact());
+    assert_eq!(Csum::from_exact(&e).value(), 1e-300);
+    assert!(Csum::from_exact(&e).is_exact());
     assert_eq!(Csum::of(t).value(), 1e-300);
 }

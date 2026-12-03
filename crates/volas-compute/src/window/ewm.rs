@@ -375,11 +375,11 @@ impl Wide {
         if mantissa == 0.0 {
             return Self { mantissa, exponent: 0 };
         }
-        let mut shift = crate::range::exponent(mantissa);
+        let mut shift = volas_core::float::exponent(mantissa);
         if shift == -1023 {
-            shift = crate::range::exponent(crate::range::shift(mantissa, 54)) - 54;
+            shift = volas_core::float::exponent(volas_core::float::shift(mantissa, 54)) - 54;
         }
-        Self { mantissa: crate::range::shift(mantissa, -shift), exponent: exponent.saturating_add(i64::from(shift)) }
+        Self { mantissa: volas_core::float::shift(mantissa, -shift), exponent: exponent.saturating_add(i64::from(shift)) }
     }
 }
 
@@ -393,7 +393,7 @@ impl Add for Wide {
         if self.mantissa == 0.0 { return other; }
         if other.mantissa == 0.0 { return self; }
         let exponent = self.exponent.max(other.exponent);
-        let align = |x: Self| crate::range::shift(x.mantissa, x.exponent.saturating_sub(exponent).max(-64) as i32);
+        let align = |x: Self| volas_core::float::shift(x.mantissa, x.exponent.saturating_sub(exponent).max(-64) as i32);
         // A significand more than 64 binades away cannot affect a rounded sum.
         Self::new(align(self) + align(other), exponent)
     }
@@ -436,7 +436,7 @@ impl Number for Wide {
         if self.exponent < -1075 {
             0.0_f64.copysign(self.mantissa)
         } else {
-            crate::range::shift(self.mantissa, self.exponent.min(1024) as i32)
+            volas_core::float::shift(self.mantissa, self.exponent.min(1024) as i32)
         }
     }
 }

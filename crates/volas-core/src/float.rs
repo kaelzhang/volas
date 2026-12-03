@@ -1,0 +1,376 @@
+//! Internal summation and binary scaling shared by core statistics and compute kernels.
+
+/// `a + b` as its rounded value and its exact rounding error (Knuth's TwoSum).
+#[inline(always)]
+pub fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let bv = s - a;
+    (s, (a - (s - bv)) + (b - bv))
+}
+
+/// The quotient of a sum's canonical words `(hi, lo)` by `n`: the
+/// quotient of `hi`, corrected by the exact remainder (FMA) and the low word.
+#[inline(always)]
+pub fn mean_of_words((hi, lo): (f64, f64), n: f64) -> f64 {
+    // The reciprocal is loop-invariant where `n` is (it hoists out of a kernel's loop):
+    // `q` is within an ulp or two of the quotient, the remainder `r` is exact to the
+    // last bits (FMA), and `q + r·(1/n)` lands on the correctly rounded quotient but in
+    // the rare near-tie — a flat window's `n` equal values give exactly their value.
+    let inv = 1.0 / n;
+    let q = hi * inv;
+    let r = (-q).mul_add(n, hi) + lo;
+    q + r * inv
+}
+
+/// `x·2^e` — exact wherever the result is a normal number (in steps of at most `2^1000`,
+/// so any `e` the range spans is reached).
+pub fn shift(x: f64, e: i32) -> f64 {
+    let (mut x, mut e) = (x, e);
+    while e > 1000 {
+        x *= f64::from_bits((1023 + 1000) << 52);
+        e -= 1000;
+    }
+    while e < -1000 {
+        x *= f64::from_bits((1023 - 1000) << 52);
+        e += 1000;
+    }
+    x * f64::from_bits(((1023 + e) as u64) << 52)
+}
+
+/// The binary exponent `e` of a finite nonzero `x`, `2^e <= |x| < 2^(e+1)` (`-1023` for a
+/// subnormal).
+pub fn exponent(x: f64) -> i32 {
+    ((x.to_bits() >> 52) & 0x7ff) as i32 - 1023
+}
+
+mod partials;
+use partials::Partials;
+
+/// An exact sum of any number of `f64` terms: a nonoverlapping expansion (Shewchuk's
+/// partials, the algorithm of Python's `math.fsum`), grown by error-free additions so
+/// it never rounds. Non-finite terms are summed apart, IEEE-style (`fsum`'s rule:
+/// NaN, or ±inf, or NaN for both infinities). Where an add overflows (where `fsum`
+/// raises) each word retains a separate exponent. The
+/// slow path behind compensated sums, and the running sum of an expanding window,
+/// which never drops a term.
+#[derive(Clone, Debug, Default)]
+pub struct Exact {
+    /// Nonoverlapping words, increasing in magnitude.
+    partials: Partials,
+    /// The sum of the non-finite terms (`0` when there are none).
+    special: f64,
+    /// Present after the first overflowing addition, even if it sums to zero.
+    wide: Option<Vec<Wide>>,
+}
+
+impl Exact {
+    /// Add `x` exactly.
+    pub fn add(&mut self, x: f64) {
+        if !x.is_finite() {
+            self.special += x;
+            return;
+        }
+        if let Some(partials) = &mut self.wide {
+            grow_wide(partials, Wide::of(x));
+        } else if let Err(words) = self.grow(x) {
+            let mut partials = Vec::new();
+            for w in words {
+                grow_wide(&mut partials, Wide::of(w));
+            }
+            self.wide = Some(partials);
+        }
+    }
+
+    /// Grow the expansion by `x` (Shewchuk's `GROW-EXPANSION`, as `fsum`). If an add
+    /// overflows, the expansion is left empty and `Err` holds finite words whose exact
+    /// sum is the old total plus `x`.
+    fn grow(&mut self, mut x: f64) -> Result<(), Vec<f64>> {
+        let mut i = 0;
+        let partials: &mut [f64] = &mut self.partials;
+        for j in 0..partials.len() {
+            let mut y = partials[j];
+            if x.abs() < y.abs() {
+                std::mem::swap(&mut x, &mut y);
+            }
+            let hi = x + y;
+            if !hi.is_finite() {
+                return Err(self.take_overflowing_words(i, j, x, y));
+            }
+            let lo = y - (hi - x);
+            if lo != 0.0 {
+                partials[i] = lo;
+                i += 1;
+            }
+            x = hi;
+        }
+        self.partials.truncate(i);
+        self.partials.push(x);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_overflowing_words(&mut self, written: usize, current: usize, x: f64, y: f64) -> Vec<f64> {
+        let mut words = self.partials[..written].to_vec();
+        words.extend([x, y]);
+        words.extend_from_slice(&self.partials[current + 1..]);
+        self.partials.clear();
+        words
+    }
+
+    /// `fsum`'s final rounding of the expansion `p` (round-half-even included):
+    /// `(hi, n, lo)` with `sum(p) = hi + lo + sum(p[..n])` exactly and `hi` the
+    /// correctly rounded sum.
+    fn round(p: &[f64]) -> (f64, usize, f64) {
+        let Some((&top, below)) = p.split_last() else { return (0.0, 0, 0.0) };
+        let mut n = below.len();
+        let mut hi = top;
+        let mut lo = 0.0;
+        while n > 0 {
+            let x = hi;
+            n -= 1;
+            let y = p[n];
+            hi = x + y;
+            lo = y - (hi - x);
+            if lo != 0.0 {
+                break;
+            }
+        }
+        // Half-even fix-up: a tie in the last add that the lower words break.
+        if n > 0 && ((lo < 0.0 && p[n - 1] < 0.0) || (lo > 0.0 && p[n - 1] > 0.0)) {
+            let y = lo * 2.0;
+            let x = hi + y;
+            if y == x - hi {
+                hi = x;
+                lo -= y;
+            }
+        }
+        (hi, n, lo)
+    }
+
+    /// The canonical words of the sum: `hi` the correctly rounded sum, `lo` the
+    /// remainder rounded to nearest (nudged one ulp toward zero when that rounding
+    /// would make `hi + lo` round away from `hi`), exact when `hi + lo` is the sum. A
+    /// function of the exact sum alone, so every path that reaches the same window
+    /// reads the same bits.
+    pub fn words(&self) -> (f64, f64, bool) {
+        if self.special != 0.0 {
+            return (self.special, 0.0, false);
+        }
+        if let Some(partials) = &self.wide {
+            let power = expansion_power(partials);
+            let split = partials.partition_point(|word| power.saturating_sub(word.power) > 1022);
+            let (below, normal) = partials.split_at(split);
+            // For a sum read in float64, a tail below the normalized range
+            // can still break a tie. Its largest word gives its sign.
+            let tie = below.last().map(|word| f64::from_bits(1).copysign(word.significand));
+            let (hi, lo) = normalized_words(tie.into_iter().chain(normal.iter().map(|word| word.at(power))));
+            let hi = shift(hi, power);
+            return (hi, if hi.is_finite() { shift(lo, power) } else { 0.0 }, false);
+        }
+        self.narrow_words()
+    }
+
+    fn narrow_words(&self) -> (f64, f64, bool) {
+        let (hi, n, rest) = Exact::round(&self.partials);
+        let mut r = Exact::default();
+        for &w in self.partials[..n].iter().chain([&rest]) {
+            r.add(w);
+        }
+        let (mut lo, ..) = Exact::round(&r.partials);
+        r.add(-lo);
+        let exact = r.partials.iter().all(|&w| w == 0.0);
+        if hi + lo != hi {
+            lo = f64::from_bits(lo.to_bits() - 1); // one ulp toward zero
+        }
+        (hi, lo, exact)
+    }
+}
+
+/// A significand and a separate binary exponent. Finite nonzero
+/// significands are normalized to magnitude [1, 2).
+#[derive(Clone, Copy, Debug)]
+pub struct Wide {
+    significand: f64,
+    power: i32,
+}
+
+#[allow(clippy::should_implement_trait)]
+impl Wide {
+    pub fn new(value: f64, power: i32) -> Self {
+        if value == 0.0 || !value.is_finite() {
+            return Self { significand: value, power: 0 };
+        }
+        let (value, power) = if value.is_subnormal() { (shift(value, 54), power.saturating_sub(54)) } else { (value, power) };
+        let e = exponent(value);
+        Self { significand: shift(value, -e), power: power.saturating_add(e) }
+    }
+
+    pub fn of(value: f64) -> Self {
+        Self::new(value, 0)
+    }
+
+    pub fn difference(a: f64, b: f64) -> Self {
+        let delta = a - b;
+        if delta.is_infinite() && a.is_finite() && b.is_finite() {
+            Self::new(a * 0.5 - b * 0.5, 1)
+        } else {
+            Self::of(delta)
+        }
+    }
+
+    pub fn mul(self, other: Self) -> Self {
+        Self::new(self.significand * other.significand, self.power.saturating_add(other.power))
+    }
+
+    pub fn div(self, other: Self) -> Self {
+        Self::new(self.significand / other.significand, self.power.saturating_sub(other.power))
+    }
+
+    pub(crate) fn sqrt(self) -> Self {
+        let significand = if self.power & 1 == 0 { self.significand } else { self.significand * 2.0 };
+        Self::new(significand.sqrt(), self.power.div_euclid(2))
+    }
+
+    pub(crate) fn is_negative(self) -> bool {
+        self.significand < 0.0
+    }
+
+    pub fn add(self, other: Self) -> Self {
+        self.combine(other, |a, b| a + b)
+    }
+
+    /// Apply a homogeneous operation at a common scale. A non-finite
+    /// significand already represents an IEEE special value.
+    pub fn combine(self, other: Self, read: impl FnOnce(f64, f64) -> f64) -> Self {
+        let power = self.common_power(other);
+        Self::new(read(self.at(power), other.at(power)), power)
+    }
+
+    fn at(self, power: i32) -> f64 {
+        shift(self.significand, self.power.saturating_sub(power))
+    }
+
+    pub fn value(self) -> f64 {
+        self.at(0)
+    }
+
+    pub fn is_zero(self) -> bool {
+        self.significand == 0.0
+    }
+
+    pub fn is_nan(self) -> bool {
+        self.significand.is_nan()
+    }
+
+    pub fn less_than(self, other: Self) -> bool {
+        let power = self.common_power(other);
+        self.at(power) < other.at(power)
+    }
+
+    fn common_power(self, other: Self) -> i32 {
+        if self.is_zero() { other.power }
+        else if other.is_zero() { self.power }
+        else { self.power.max(other.power) }
+    }
+
+    /// Decode a continuation word pair. Public resume entry points can receive
+    /// unrelated or malformed words, so bound the scale before doing arithmetic.
+    /// Products, quotients and usize-sized totals of float64 terms fit this bound.
+    pub fn from_words([value, power]: [f64; 2]) -> Self {
+        if power == 0.0 {
+            Self::of(value)
+        } else if (1024.0..=8192.0).contains(&power) && power.fract() == 0.0 && (1.0..2.0).contains(&value.abs()) {
+            Self { significand: value, power: power as i32 }
+        } else {
+            Self::of(f64::NAN)
+        }
+    }
+
+    /// Store a representable state plainly, or retain a finite significand and
+    /// its exponent until a later update can bring it back into range.
+    pub fn words(self) -> [f64; 2] {
+        let value = self.value();
+        if value.is_infinite() && self.significand.is_finite() {
+            [self.significand, f64::from(self.power)]
+        } else {
+            [value, 0.0]
+        }
+    }
+}
+
+/// A mean of already-rounded terms, some of which exceeded float64. Grow
+/// an expansion at each pair's scale so a large cancellation can still
+/// expose an arbitrarily smaller term. Each addition reuses Knuth's TwoSum.
+#[cold]
+#[inline(never)]
+pub fn wide_mean(terms: impl Iterator<Item = Wide>, n: usize) -> f64 {
+    wide_average(terms, n).value()
+}
+
+/// Keep the exponent of the expansion's result for a later product or quotient.
+#[cold]
+#[inline(never)]
+pub fn wide_average(terms: impl Iterator<Item = Wide>, n: usize) -> Wide {
+    let mut partials: Vec<Wide> = Vec::new();
+    let mut special = 0.0;
+    for term in terms {
+        if !term.significand.is_finite() {
+            special += term.significand;
+        } else {
+            grow_wide(&mut partials, term);
+        }
+    }
+    if !special.is_finite() {
+        return Wide::of(special);
+    }
+    let power = expansion_power(&partials);
+    let (hi, lo) = normalized_words(partials.iter().map(|word| word.at(power)));
+    Wide::new(mean_of_words(two_sum(hi, lo), n as f64), power)
+}
+
+fn grow_wide(partials: &mut Vec<Wide>, mut term: Wide) {
+    if term.is_zero() { return; }
+    let mut len = 0;
+    for i in 0..partials.len() {
+        let mut below = partials[i];
+        if (term.power, term.significand.abs()) < (below.power, below.significand.abs()) {
+            std::mem::swap(&mut term, &mut below);
+        }
+        if term.power.saturating_sub(below.power) > 54 {
+            partials[len] = below;
+            len += 1;
+            continue;
+        }
+        let (hi, lo) = two_sum(term.significand, below.at(term.power));
+        if lo != 0.0 {
+            partials[len] = Wide::new(lo, term.power);
+            len += 1;
+        }
+        term = Wide::new(hi, term.power);
+        if hi == 0.0 {
+            // Leave the higher words in their order after exact cancellation.
+            partials.copy_within(i + 1.., len);
+            len += partials.len() - (i + 1);
+            break;
+        }
+    }
+    partials.truncate(len);
+    if !term.is_zero() {
+        partials.push(term);
+    }
+}
+
+fn expansion_power(partials: &[Wide]) -> i32 {
+    partials.last().map_or(0, |word| word.power)
+}
+
+fn normalized_words(terms: impl Iterator<Item = f64>) -> (f64, f64) {
+    let mut sum = Exact::default();
+    for term in terms {
+        sum.add(term);
+    }
+    let (hi, lo, _) = sum.narrow_words();
+    (hi, lo)
+}
+

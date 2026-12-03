@@ -226,7 +226,7 @@ fn mfi_settled(bars: [&[f64]; 4], period: usize, j: usize, value: f64) -> f64 {
 #[cold]
 #[inline(never)]
 fn mfi_wide([high, low, close, volume]: [&[f64]; 4], period: usize, j: usize, value: f64) -> f64 {
-    use crate::range::{wide_average, Wide};
+    use volas_core::float::{wide_average, Wide};
 
     let bars = j + 1 - period..=j + 1;
     let flows = bars.start() + 1..=*bars.end();

@@ -14,6 +14,7 @@
 use std::cmp::Ordering;
 
 use crate::error::Result;
+use crate::float::{Wide, wide_average};
 use crate::numeric::{overflow, Numeric};
 
 /// Cumulative sum (pandas `cumsum`, skipna=True), dtype-preserving; an integer
@@ -381,7 +382,7 @@ fn pairs(x: &[f64], y: &[f64]) -> Vec<(f64, f64)> {
 
 /// Pairwise sample covariance, ddof=1 (pandas `cov`); NaN with fewer than two
 /// present pairs or when a retained pair contains infinity. If the product
-/// sum leaves its useful range, normalize each side over the retained pairs.
+/// sum leaves its useful range, retain a separate exponent for each product.
 pub fn cov(x: &[f64], y: &[f64]) -> f64 {
     let p = pairs(x, y);
     let n = p.len();
@@ -393,7 +394,7 @@ pub fn cov(x: &[f64], y: &[f64]) -> f64 {
     if (LOWEST_MOMENT..=f64::MAX).contains(&sum.abs()) {
         sum / dof
     } else {
-        scaled_cov(&p, dof)
+        covariance_wide(p.iter().copied(), n, n - 1)
     }
 }
 
@@ -403,24 +404,55 @@ fn deviation_products(pairs: impl Iterator<Item = (f64, f64)> + Clone) -> f64 {
     pairs.map(|(a, b)| (a - mx) * (b - my)).sum()
 }
 
-fn pair_scales(pairs: &[(f64, f64)]) -> (f64, f64) {
-    (sample_scale(pairs.iter().map(|t| t.0)), sample_scale(pairs.iter().map(|t| t.1)))
+/// Deviations for an extreme pair of samples. Keep their centers and
+/// differences in range through the ensuing products.
+fn wide_deviations(pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize) -> impl Iterator<Item = (Wide, Wide)> + Clone {
+    let mx = wide_center(pairs.clone().map(|(x, _)| x), n);
+    let my = wide_center(pairs.clone().map(|(_, y)| y), n);
+    pairs.map(move |(a, b)| (Wide::of(a).combine(mx, |x, m| x - m), Wide::of(b).combine(my, |y, m| y - m)))
 }
 
+fn wide_center(values: impl Iterator<Item = f64> + Clone, n: usize) -> Wide {
+    let mut tail = values.clone();
+    let first = tail.next().unwrap_or(f64::NAN);
+    if tail.all(|v| v == first) {
+        Wide::of(first)
+    } else {
+        wide_total(values.map(Wide::of)).div(Wide::of(n as f64))
+    }
+}
+
+/// Preserve the ordered sum when all terms have the same sign. With both
+/// signs present, retain small terms through cancellation.
+fn wide_total(terms: impl Iterator<Item = Wide> + Clone) -> Wide {
+    let mut signs = 0;
+    let mut sum = Wide::of(0.0);
+    for term in terms.clone() {
+        if !term.is_zero() {
+            signs |= if term.is_negative() { 1 } else { 2 };
+        }
+        if signs == 3 { return wide_average(terms, 1); }
+        sum = sum.add(term);
+    }
+    sum
+}
+
+/// Covariance recovery shared by whole-column and window reductions.
+/// The iterator contains the retained pairs and `dof` is their positive
+/// count after subtracting the degrees-of-freedom adjustment.
+#[doc(hidden)]
 #[cold]
 #[inline(never)]
-fn scaled_cov(pairs: &[(f64, f64)], dof: f64) -> f64 {
-    let (kx, ky) = pair_scales(pairs);
-    let sum = deviation_products(pairs.iter().map(|(x, y)| (x / kx, y / ky)));
-    restore_product_scale(sum / dof, kx, ky)
+pub fn covariance_wide(pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize, dof: usize) -> f64 {
+    let terms = wide_deviations(pairs, n).map(|(dx, dy)| dx.mul(dy));
+    wide_total(terms).div(Wide::of(dof as f64)).value()
 }
 
 /// Pairwise Pearson correlation (pandas `corr`); NaN with fewer than two finite
 /// pairs or a zero-variance input. `x` / `y` are aligned positionally. The result is
 /// a ratio of second moments, so it does not depend on either side's scale: where a
 /// moment leaves the normal `f64` range (squared deviations beyond `1e±154`, or their
-/// product) it is read from deviations scaled into range ([`corr_scaled`]) — never
-/// from an overflowed or underflowed moment.
+/// product) it is read from deviations with separate binary exponents.
 pub fn corr(x: &[f64], y: &[f64]) -> f64 {
     let p = pairs(x, y);
     let n = p.len();
@@ -444,7 +476,7 @@ pub fn corr(x: &[f64], y: &[f64]) -> f64 {
     if product.is_normal() && sxx.min(syy).min(sxy.abs()) >= LOWEST_MOMENT {
         return (sxy / product.sqrt()).clamp(-1.0, 1.0);
     }
-    corr_scaled(&p)
+    corr_wide(&p)
 }
 
 /// The power of two a magnitude is scaled by to land in `[1, 2)` — dividing by it is
@@ -460,30 +492,15 @@ pub fn binade(magnitude: f64) -> f64 {
     }
 }
 
-/// [`corr`] where a moment left the normal range: each side is scaled by the binade
-/// of its largest value (so its center is a number), then its deviations by the binade
-/// of the largest deviation — every moment is then at most the pair count.
+/// Retain the cross moment and both squared deviations through normalization.
 #[cold]
 #[inline(never)]
-fn corr_scaled(p: &[(f64, f64)]) -> f64 {
-    let largest = |values: &mut dyn Iterator<Item = f64>| values.fold(0.0f64, |m, v| m.max(v.abs()));
-    let (kx, ky) = pair_scales(p);
-    let mx = deviation_center(p.iter().map(|t| t.0 / kx));
-    let my = deviation_center(p.iter().map(|t| t.1 / ky));
-    let deviations: Vec<(f64, f64)> = p.iter().map(|(a, b)| (a / kx - mx, b / ky - my)).collect();
-    let (ux, uy) = (largest(&mut deviations.iter().map(|d| d.0)), largest(&mut deviations.iter().map(|d| d.1)));
-    if ux == 0.0 || uy == 0.0 {
-        return f64::NAN;
-    }
-    let (ux, uy) = (binade(ux), binade(uy));
-    let (mut sxy, mut sxx, mut syy) = (0.0, 0.0, 0.0);
-    for (dx, dy) in &deviations {
-        let (dx, dy) = (dx / ux, dy / uy);
-        sxy += dx * dy;
-        sxx += dx * dx;
-        syy += dy * dy;
-    }
-    (sxy / (sxx * syy).sqrt()).clamp(-1.0, 1.0)
+fn corr_wide(p: &[(f64, f64)]) -> f64 {
+    let deviations = wide_deviations(p.iter().copied(), p.len());
+    let sxy = wide_total(deviations.clone().map(|(dx, dy)| dx.mul(dy)));
+    let sxx = wide_total(deviations.clone().map(|(dx, _)| dx.mul(dx)));
+    let syy = wide_total(deviations.map(|(_, dy)| dy.mul(dy)));
+    sxy.div(sxx.mul(syy).sqrt()).value().clamp(-1.0, 1.0)
 }
 
 /// How tied values share ranks (pandas `rank(method=)`).

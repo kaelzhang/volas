@@ -1,6 +1,6 @@
 //! Ease of Movement, from each bar's movement through its sliding mean.
 use crate::guard::{Slide, state_after};
-use crate::range::Wide;
+use volas_core::float::Wide;
 use crate::raw::kernels;
 use volas_core::missing::InputFact;
 
@@ -156,7 +156,7 @@ pub fn emv_step(
     }
     let value = kernels::sma_internal_step(n, row, |j| emv_term(high, low, volume, j), state, next)?;
     Some(if value.is_finite() || row + 1 < n { value } else {
-        crate::range::wide_mean((row + 1 - n..=row).map(|i| emv_term_wide(high, low, volume, i)), n)
+        volas_core::float::wide_mean((row + 1 - n..=row).map(|i| emv_term_wide(high, low, volume, i)), n)
     })
 }
 }

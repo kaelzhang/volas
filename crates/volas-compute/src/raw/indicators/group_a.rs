@@ -177,9 +177,8 @@ fn cmf_unbounded(bars: [&[f64]; 4], n: usize, sum_mfv: &[f64], sum_vol: &[f64]) 
 }
 
 /// CMF `Σmfv / Σvolume` of the window ending at `i` from its sums, or — where finite
-/// flows and volumes carried a sum past the range — from the window's rows lowered by
-/// `2⁶⁴` (an exact scaling the ratio does not see). A window holding a missing input
-/// keeps its IEEE ratio.
+/// flows or volumes carried a sum past the range — from its unrounded wide sums.
+/// A window holding a missing input keeps its IEEE ratio.
 #[inline]
 fn cmf_settled(bars: [&[f64]; 4], n: usize, i: usize, flow: f64, volume: f64) -> f64 {
     if flow.is_finite() && volume.is_finite() || n == 0 || i + 1 < n { flow / volume } else { cmf_wide(bars, n, i, flow / volume) }
@@ -188,13 +187,15 @@ fn cmf_settled(bars: [&[f64]; 4], n: usize, i: usize, flow: f64, volume: f64) ->
 #[cold]
 #[inline(never)]
 fn cmf_wide([high, low, close, volume]: [&[f64]; 4], n: usize, i: usize, value: f64) -> f64 {
+    use volas_core::float::{Wide, wide_average};
+
     let rows = i + 1 - n..=i;
     if rows.clone().any(|j| missing::any_of(&[high[j], low[j], close[j], volume[j]])) {
         return value;
     }
-    let lowered = |j: usize| [crate::range::lower(mfv(high, low, close, volume, j)), crate::range::lower(volume[j])];
-    let [flow, volume] = crate::guard::own_sums(rows, lowered);
-    flow / volume
+    let flow = wide_average(rows.clone().map(|j| super::volume::money_flow_wide(high[j], low[j], close[j], volume[j])), 1);
+    let volume = wide_average(rows.map(|j| Wide::of(volume[j])), 1);
+    flow.div(volume).value()
 }
 
 /// CHOP Choppiness Index: `100 * log10( sum_n(TR) / (HHV_n(high) - LLV_n(low)) ) / log10(n)`.
@@ -239,7 +240,7 @@ fn chop_read<const BOUNDED: bool>(high: &[f64], low: &[f64], close: &[f64], n: u
 #[cold]
 #[inline(never)]
 fn chop_wide(bars: [&[f64]; 3], tr: &[f64], rows: std::ops::RangeInclusive<usize>, mean: f64, [hh, ll]: [f64; 2]) -> f64 {
-    use crate::range::{wide_average, Wide};
+    use volas_core::float::{wide_average, Wide};
     let total = if mean.is_infinite() {
         let (sum, scale) = super::tr_window_sum(bars, rows);
         Wide::of(sum.value()).div(Wide::of(scale))

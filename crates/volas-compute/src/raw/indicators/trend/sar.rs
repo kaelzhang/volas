@@ -5,7 +5,7 @@
 // flip the NaN case to short. The negated form is deliberate, not a style slip.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
-use crate::range::Wide;
+use volas_core::float::Wide;
 use crate::raw::smoothing::{ema, ema_blend_plain};
 use volas_core::missing::INPUT_MAGNITUDE_LIMIT;
 

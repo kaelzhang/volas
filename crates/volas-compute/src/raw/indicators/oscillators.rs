@@ -3,7 +3,7 @@ pub(crate) use rsi_pair::rsi_pair_pass;
 
 use super::stochastic::{stoch_fastk, stochrsi_fastk, stochrsi_fastk_with};
 use crate::accum::{Accumulator, Csum};
-use crate::missing;
+use crate::{missing, range::fit};
 use crate::raw::kernels::{self, canonical_zero};
 use crate::raw::smoothing;
 
@@ -672,7 +672,7 @@ fn cog_sums(price: impl Fn(usize) -> f64, i: usize, period: usize) -> [Csum; 2] 
 #[cold]
 #[inline(never)]
 fn cog_recover(close: &[f64], i: usize, period: usize) -> f64 {
-    use crate::range::{Wide, exponent, fit, shift, wide_average};
+    use volas_core::float::{Wide, exponent, shift, wide_average};
 
     let scale = fit(period) * fit(period);
     let inverse = 1.0 / scale;

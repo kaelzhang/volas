@@ -1,5 +1,5 @@
 //! Connors RSI: two Wilder pairs, the signed streak and a finite ROC rank window.
-use crate::range::Wide;
+use volas_core::float::Wide;
 use crate::raw::indicators::{oscillators::RSI_STATE, rsi_final_state, rsi_resume_one};
 
 const STREAK: usize = 2 * RSI_STATE;

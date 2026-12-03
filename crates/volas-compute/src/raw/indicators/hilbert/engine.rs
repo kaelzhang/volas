@@ -299,7 +299,7 @@ impl HtCoreState {
     #[inline(never)]
     fn change_scale(&mut self, new_scale: i32) -> i32 {
         let change = self.lowered - new_scale;
-        let scale = |word| crate::range::shift(word, change);
+        let scale = |word| volas_core::float::shift(word, change);
         self.wma.rescale(scale);
         for channel in [&mut self.detrender, &mut self.q1v, &mut self.ji, &mut self.jq] {
             channel.rescale(scale);
@@ -358,23 +358,23 @@ impl HtCoreState {
         let ordinary = |m: f64| m == 0.0 || (TERM_LOW..=TERM_HIGH).contains(&m) || m.is_nan();
         let mut spread = if ordinary(m) {
             0
-        } else if ordinary(crate::range::shift(m, -self.spread)) {
+        } else if ordinary(volas_core::float::shift(m, -self.spread)) {
             self.spread
         } else {
-            crate::range::exponent(m)
+            volas_core::float::exponent(m)
         };
         let carried = self.re.abs().max(self.im.abs());
         if spread < self.spread && carried > 0.0 && carried.is_finite() {
             // `re` / `im` grow by `2^(2·(old − new))`: keep them below `2⁹⁶⁰`
-            spread = spread.max(self.spread - (960 - crate::range::exponent(carried)).div_euclid(2));
+            spread = spread.max(self.spread - (960 - volas_core::float::exponent(carried)).div_euclid(2));
         }
         if spread != self.spread {
             let by = 2 * (self.spread - spread);
-            self.re = crate::range::shift(self.re, by);
-            self.im = crate::range::shift(self.im, by);
+            self.re = volas_core::float::shift(self.re, by);
+            self.im = volas_core::float::shift(self.im, by);
             self.spread = spread;
         }
-        let s = |x: f64| crate::range::shift(x, -spread);
+        let s = |x: f64| volas_core::float::shift(x, -spread);
         let (i2, q2, pi2, pq2) = (s(i2), s(q2), s(self.prev_i2), s(self.prev_q2));
         self.re = (0.2 * ((i2 * pi2) + (q2 * pq2))) + (0.8 * self.re);
         self.im = (0.2 * ((i2 * pq2) - (q2 * pi2))) + (0.8 * self.im);
@@ -692,7 +692,7 @@ impl DcPhase {
     #[inline(always)]
     pub(super) fn bar<const CAREFUL: bool>(&mut self, bar: HtBar) -> f64 {
         if CAREFUL && bar.scale_change != 0 {
-            self.smooth_price = self.smooth_price.map(|x| crate::range::shift(x, bar.scale_change));
+            self.smooth_price = self.smooth_price.map(|x| volas_core::float::shift(x, bar.scale_change));
         }
         self.push(bar.smoothed, bar.smooth_period)
     }
@@ -826,7 +826,7 @@ impl ITrend {
     #[inline]
     pub(super) fn push<const CAREFUL: bool>(&mut self, price: &[f64], today: usize, bar: HtBar) -> f64 {
         if CAREFUL && bar.scale_change != 0 {
-            [self.it1, self.it2, self.it3] = self.words().map(|x| crate::range::shift(x, bar.scale_change));
+            [self.it1, self.it2, self.it3] = self.words().map(|x| volas_core::float::shift(x, bar.scale_change));
         }
         let avg = trendline_avg(price, today, bar.smooth_period, if CAREFUL { bar.lowered } else { 0 });
         let value = (4.0 * avg + 3.0 * self.it1 + 2.0 * self.it2 + self.it3) / 10.0;

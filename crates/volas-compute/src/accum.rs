@@ -43,20 +43,17 @@
 //!
 //! Every value read is therefore a function of the window's terms alone: the batch
 //! kernel, a resume from carried state, the live one-row step and a bounded frame read
-//! the same bits. The one residue is outside `fsum`'s own domain: when an add of the
-//! window's exact re-sum overflows (oldest term first — exactly where `fsum` raises
-//! `OverflowError`), the expansion is scaled by `2⁻⁶⁴` and the sum continues there.
-//! That scaling is exact for every term of magnitude at least `2⁻⁹⁵⁷` (their lowest
-//! bit is at least `2⁻¹⁰¹⁰`, still on the scaled grid), and then so is the rounded
-//! sum; only a nonzero term below `2⁻⁹⁵⁷` beside such an overflow can lose its low
-//! bits (each further `2⁻⁶⁴` step moves that bound up by 64 bits). A window whose adds
-//! never overflow is summed unscaled, whatever its magnitudes.
+//! the same bits. When an add in the exact re-sum overflows, each expansion
+//! word keeps its own binary exponent so later cancellation can expose even
+//! a subnormal term.
 //!
 //! The absolute position is the row's place in the series the frame continues (see
 //! `DataFrame::origin`): a bounded frame that dropped its head, or a contiguous slice,
 //! keeps its rows' positions, so its anchors fall where the full series' do. A carried
 //! state holds its next row's position, so a resume anchors where a full computation
 //! does — every path of a kernel does the same arithmetic on the same rows.
+
+use volas_core::float::{Exact, mean_of_words, two_sum};
 
 /// Something terms can be summed into: the fast checked [`Csum`] or the exact
 /// [`Exact`] expansion. A kernel's re-summing helper is written once, generic over it,
@@ -153,7 +150,13 @@ impl Csum {
             return fast;
         }
         let slow = slow();
-        std::array::from_fn(|k| if fast[k].exact { fast[k] } else { slow[k].to_csum() })
+        std::array::from_fn(|k| if fast[k].exact { fast[k] } else { Self::from_exact(&slow[k]) })
+    }
+
+    /// Read the rounded value and its remainder from an expansion.
+    pub(crate) fn from_exact(expansion: &Exact) -> Self {
+        let (sum, comp, exact) = expansion.words();
+        Self { sum, comp, exact }
     }
 
     /// Add `x`: TwoSum of `sum + x`, its exact error into `comp`, that add checked.
@@ -326,17 +329,9 @@ fn resum_exactly<const K: usize>(sums: &mut [Csum; K], rows: impl Iterator<Item 
             for t in rows.clone() {
                 e.add(t[k]);
             }
-            *s = e.to_csum();
+            *s = Csum::from_exact(&e);
         }
     }
-}
-
-/// `a + b` as its rounded value and its exact rounding error (Knuth's TwoSum).
-#[inline(always)]
-pub(crate) fn two_sum(a: f64, b: f64) -> (f64, f64) {
-    let s = a + b;
-    let bv = s - a;
-    (s, (a - (s - bv)) + (b - bv))
 }
 
 /// `a·b` as its rounded value and its exact rounding error (by FMA).
@@ -390,20 +385,6 @@ pub(crate) fn deviation(sum: &Csum, n: f64, k: f64) -> f64 {
     let (hi, lo) = sum.words();
     let (p, e) = two_prod(n, k);
     (hi - p) + (lo - e)
-}
-
-/// The quotient of a sum's canonical words `(hi, lo)` by `n` (see [`Csum::mean`]): the
-/// quotient of `hi`, corrected by the exact remainder (FMA) and the low word.
-#[inline(always)]
-fn mean_of_words((hi, lo): (f64, f64), n: f64) -> f64 {
-    // The reciprocal is loop-invariant where `n` is (it hoists out of a kernel's loop):
-    // `q` is within an ulp or two of the quotient, the remainder `r` is exact to the
-    // last bits (FMA), and `q + r·(1/n)` lands on the correctly rounded quotient but in
-    // the rare near-tie — a flat window's `n` equal values give exactly their value.
-    let inv = 1.0 / n;
-    let q = hi * inv;
-    let r = (-q).mul_add(n, hi) + lo;
-    q + r * inv
 }
 
 /// A window's mean and centred sum of squares `Σ(x − x̄)²` from its exact sums `Σx`
@@ -501,157 +482,13 @@ fn comoment_exact(n: f64, (ah, al): (f64, f64), (bh, bl): (f64, f64), sab: &[Csu
             exact.add(e);
         }
     }
-    exact.to_csum().value()
-}
-
-mod partials;
-use partials::Partials;
-
-/// `2⁻⁶⁴`: the step an [`Exact`] expansion scales down by when one of its adds
-/// overflows.
-const RESCALE: f64 = 1.0 / 18_446_744_073_709_551_616.0;
-
-/// An exact sum of any number of `f64` terms: a nonoverlapping expansion (Shewchuk's
-/// partials, the algorithm of Python's `math.fsum`), grown by error-free additions so
-/// it never rounds. Non-finite terms are summed apart, IEEE-style (`fsum`'s rule:
-/// NaN, or ±inf, or NaN for both infinities). Where an add overflows (where `fsum`
-/// raises) the expansion is scaled by `2⁻⁶⁴` and continues (see the module docs). The
-/// slow, exact form behind [`Csum::of`]; also the running sum of an expanding window,
-/// which never drops a term.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Exact {
-    /// Nonoverlapping words, increasing in magnitude, each scaled by `2^-scale`.
-    partials: Partials,
-    /// The sum of the non-finite terms (`0` when there are none).
-    special: f64,
-    /// The scaling exponent, a multiple of 64.
-    scale: i32,
+    Csum::from_exact(&exact).value()
 }
 
 impl Accumulator for Exact {
     #[inline]
     fn add(&mut self, x: f64) {
         Exact::add(self, x);
-    }
-}
-
-/// `2^-scale` for a scale in `0..1023`.
-#[inline]
-fn pow2_neg(scale: i32) -> f64 {
-    f64::from_bits(((1023 - scale) as u64) << 52)
-}
-
-impl Exact {
-    /// Add `x` exactly.
-    pub(crate) fn add(&mut self, x: f64) {
-        if !x.is_finite() {
-            self.special += x;
-            return;
-        }
-        let x = if self.scale == 0 { x } else { x * pow2_neg(self.scale) };
-        if let Err(words) = self.grow(x) {
-            // An add overflowed — the point where `fsum` raises. The words still sum
-            // exactly to the new total: scale them down and grow them again.
-            self.scale += 64;
-            self.partials.clear();
-            for w in words {
-                let scaled = w * RESCALE;
-                if scaled != 0.0 {
-                    // a few words of magnitude below 2^960 cannot overflow
-                    self.grow(scaled).expect("a total scaled by 2^-64 does not overflow");
-                }
-            }
-        }
-    }
-
-    /// Grow the expansion by `x` (Shewchuk's `GROW-EXPANSION`, as `fsum`). If an add
-    /// overflows, the expansion is left empty and `Err` holds finite words whose exact
-    /// sum is the old total plus `x`.
-    fn grow(&mut self, mut x: f64) -> Result<(), Vec<f64>> {
-        let mut i = 0;
-        for j in 0..self.partials.len() {
-            let mut y = self.partials[j];
-            if x.abs() < y.abs() {
-                std::mem::swap(&mut x, &mut y);
-            }
-            let hi = x + y;
-            if !hi.is_finite() {
-                let mut words = self.partials[..i].to_vec();
-                words.push(x);
-                words.push(y);
-                words.extend_from_slice(&self.partials[j + 1..]);
-                self.partials.clear();
-                return Err(words);
-            }
-            let lo = y - (hi - x);
-            if lo != 0.0 {
-                self.partials[i] = lo;
-                i += 1;
-            }
-            x = hi;
-        }
-        self.partials.truncate(i);
-        self.partials.push(x);
-        Ok(())
-    }
-
-    /// `fsum`'s final rounding of the expansion `p` (round-half-even included):
-    /// `(hi, n, lo)` with `sum(p) = hi + lo + sum(p[..n])` exactly and `hi` the
-    /// correctly rounded sum.
-    fn round(p: &[f64]) -> (f64, usize, f64) {
-        let Some((&top, below)) = p.split_last() else { return (0.0, 0, 0.0) };
-        let mut n = below.len();
-        let mut hi = top;
-        let mut lo = 0.0;
-        while n > 0 {
-            let x = hi;
-            n -= 1;
-            let y = p[n];
-            hi = x + y;
-            lo = y - (hi - x);
-            if lo != 0.0 {
-                break;
-            }
-        }
-        // Half-even fix-up: a tie in the last add that the lower words break.
-        if n > 0 && ((lo < 0.0 && p[n - 1] < 0.0) || (lo > 0.0 && p[n - 1] > 0.0)) {
-            let y = lo * 2.0;
-            let x = hi + y;
-            if y == x - hi {
-                hi = x;
-                lo -= y;
-            }
-        }
-        (hi, n, lo)
-    }
-
-    /// The sum as a canonical [`Csum`]: `hi` the correctly rounded sum, `lo` the
-    /// remainder rounded to nearest (nudged one ulp toward zero when that rounding
-    /// would make `hi + lo` round away from `hi`), exact when `hi + lo` is the sum. A
-    /// function of the exact sum alone, so every path that reaches the same window
-    /// reads the same bits.
-    pub(crate) fn to_csum(&self) -> Csum {
-        if self.special != 0.0 {
-            return Csum { sum: self.special, comp: 0.0, exact: false };
-        }
-        let (hi, n, rest) = Exact::round(&self.partials);
-        let mut r = Exact::default();
-        for &w in self.partials[..n].iter().chain([&rest]) {
-            r.add(w);
-        }
-        let (mut lo, ..) = Exact::round(&r.partials);
-        r.add(-lo);
-        let exact = self.scale == 0 && r.partials.iter().all(|&w| w == 0.0);
-        if hi + lo != hi {
-            lo = f64::from_bits(lo.to_bits() - 1); // one ulp toward zero
-        }
-        if self.scale == 0 {
-            Csum { sum: hi, comp: lo, exact }
-        } else {
-            let up = 1.0 / pow2_neg(self.scale);
-            let hi = hi * up;
-            Csum { sum: hi, comp: if hi.is_finite() { lo * up } else { 0.0 }, exact }
-        }
     }
 }
 

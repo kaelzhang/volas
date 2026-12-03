@@ -1,5 +1,5 @@
 //! EFI (Elder Force Index): the EMA of each bar's force, with continuation state.
-use crate::range::Wide;
+use volas_core::float::Wide;
 use crate::raw::{kernels, smoothing};
 
 /// EFI Elder Force Index: `EMA_n((C - prev C) * volume)`.
@@ -27,7 +27,7 @@ fn efi_scaled(close: &[f64], volume: &[f64], forces: &[f64], n: usize) -> Vec<f6
 fn efi_run(close: &[f64], volume: &[f64], forces: &[f64], n: usize, mut each: impl FnMut(usize, f64)) -> Option<[f64; 2]> {
     let (si, mean) = kernels::sma_seed(forces, n)?;
     let mut state = if mean.is_finite() { [mean, 0.0] } else { efi_wide_seed(close, volume, forces, si, n) };
-    each(si, crate::range::shift(state[0], state[1] as i32));
+    each(si, volas_core::float::shift(state[0], state[1] as i32));
     let k = smoothing::ema_k(n);
     for i in si + 1..close.len() {
         each(i, efi_step(&mut state, close[i], close[i - 1], volume[i], k));
@@ -93,7 +93,7 @@ fn efi_step_wide(state: &mut [f64; 2], close: f64, prev: f64, volume: f64, k: f6
         let [value, power] = force.words();
         let value = smoothing::ema_identity(value);
         *state = [value, power];
-        return crate::range::shift(value, power as i32);
+        return volas_core::float::shift(value, power as i32);
     }
     let value = Wide::from_words(*state)
         .combine(force, |previous, current| smoothing::ema_blend_plain(previous, current, k));

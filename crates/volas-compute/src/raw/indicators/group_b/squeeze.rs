@@ -1,5 +1,6 @@
 //! TTM Squeeze momentum and channel containment.
-use crate::range::{self, Wide};
+use volas_core::float::Wide;
+use crate::range;
 use crate::raw::{indicators as ind, kernels};
 
 /// TTM Squeeze momentum = `linregₙ( C − ((HHₙ + LLₙ)/2 + SMAₙ(C)) / 2 )` (John Carter /

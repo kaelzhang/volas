@@ -76,7 +76,7 @@ pub(super) fn dkx_mean([c, l, o, h]: [f64; 4]) -> f64 {
 #[cold]
 #[inline(never)]
 pub(super) fn dkx_mid_wide(prices: [f64; 4]) -> f64 {
-    crate::range::widened(prices, 1, dkx_mean)
+    crate::range::recover_weighted_mean(prices, [3., 1., 1., 1.], 6, |rows| crate::range::widened(rows, 1, dkx_mean))
 }
 
 /// WVAD's per-bar term `(C − O) / (H − L) · V`, with a no-flow bar at
@@ -104,7 +104,7 @@ pub(super) fn wvad_term(open: &[f64], high: &[f64], low: &[f64], close: &[f64], 
 #[cold]
 #[inline(never)]
 pub(super) fn wvad_wide([o, h, l, c, v]: [f64; 5]) -> f64 {
-    use crate::range::Wide;
+    use volas_core::float::Wide;
     if missing::any_of(&[o, h, l, c, v]) { return f64::NAN; }
     Wide::difference(c, o).div(Wide::difference(h, l)).mul(Wide::of(v)).value()
 }
