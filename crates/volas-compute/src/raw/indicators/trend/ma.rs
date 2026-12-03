@@ -520,14 +520,20 @@ pub fn alma(close: &[f64], period: usize, offset: f64, sigma: f64) -> Vec<f64> {
     }
     let m = offset * (period - 1) as f64;
     let s = period as f64 / sigma;
+    let width = 2.0 * s * s;
     let mut w = vec![0.0; period];
     let mut norm = Csum::default();
     for (i, wi) in w.iter_mut().enumerate() {
         let d = i as f64 - m;
-        *wi = (-(d * d) / (2.0 * s * s)).exp();
+        *wi = (-(d * d) / width).exp();
         norm.add(*wi);
     }
     let norm = norm.value();
+    let norm = if norm < f64::MIN_POSITIVE || width == 0.0 {
+        alma_shift_weights(&mut w, m, s)
+    } else {
+        norm
+    };
     for wi in w.iter_mut() {
         *wi /= norm;
     }
@@ -543,6 +549,24 @@ pub fn alma(close: &[f64], period: usize, offset: f64, sigma: f64) -> Vec<f64> {
         crate::range::settle(&mut out, start, |i| alma_wide(&close[i - start..=i], &w));
     }
     out
+}
+
+#[cold]
+#[inline(never)]
+fn alma_shift_weights(weights: &mut [f64], centre: f64, scale: f64) -> f64 {
+    let nearest = (centre - centre.round().clamp(0.0, (weights.len() - 1) as f64)).abs();
+    let mut norm = Csum::default();
+    for (i, weight) in weights.iter_mut().enumerate() {
+        let distance = (i as f64 - centre).abs();
+        let gap = distance - nearest;
+        // Shift the exponents by the nearest sample's exponent. Factor the
+        // difference of squares and divide separately so a tiny width stays usable.
+        *weight = if gap == 0.0 { 1.0 } else {
+            (-0.5 * (gap / scale) * ((distance + nearest) / scale)).exp()
+        };
+        norm.add(*weight);
+    }
+    norm.value()
 }
 
 #[cold]

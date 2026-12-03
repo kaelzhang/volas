@@ -5,6 +5,25 @@ use volas_compute::raw::indicators as ind;
 
 const SENTINEL: f64 = f64::from_bits(0x7ff8_0000_0000_0042);
 
+#[test]
+fn index_resume_rejects_the_largest_row_without_writing_state() {
+    let mut next = [42.0; 2];
+    assert_eq!(ind::index_resume_one(&[1.0], 1, usize::MAX, 0, true, &[0.0, 1.0], &mut next), None);
+    assert_eq!(next, [42.0; 2]);
+}
+
+#[test]
+fn finite_ma_steps_reject_the_largest_row_before_reading_a_term() {
+    for matype in [0, 2, 5] {
+        let stage = ind::MaStage::new(2, matype).unwrap();
+        let state = stage.initial(0);
+        let mut next = vec![42.0; state.len()];
+        let result = stage.step(usize::MAX, |_| panic!("invalid row reached the term"), &state, &mut next);
+        assert_eq!(result, None, "matype {matype}");
+        assert_eq!(next, vec![42.0; state.len()], "matype {matype}");
+    }
+}
+
 fn check_step(name: &str, data: &[f64], step: impl Fn(&[f64], &mut [f64], usize) -> Option<f64>, faults: &mut Vec<String>) {
     for len in 0..=96 {
         for word in std::iter::once(len).chain(0..len.min(24)) {
