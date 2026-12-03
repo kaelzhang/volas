@@ -154,14 +154,12 @@ impl PyDataFrame {
     /// Drop rows by index label (`axis=0`) or columns by name (`axis=1`) —
     /// returns a new DataFrame. Row labels are parsed against the index kind.
     #[pyo3(signature = (labels, axis = 0, errors = "raise"))]
-    pub(crate) fn drop(
-        &self,
-        labels: &Bound<'_, PyAny>,
+    pub(crate) fn drop<'py>(
+        slf: &Bound<'py, Self>,
+        labels: &Bound<'py, PyAny>,
         #[pyo3(from_py_with = crate::convert::extract_integer)] axis: i64,
         errors: &str,
     ) -> PyResult<PyDataFrame> {
-        let view = self.read()?;
-        let df = view.as_ref();
         let ignore_missing = match errors {
             "raise" => false,
             "ignore" => true,
@@ -176,65 +174,81 @@ impl PyDataFrame {
                 "No axis named {axis} for object type DataFrame"
             )));
         }
-        // Each label is converted as it is read — a name, or the row it labels — so no
-        // Python object is kept per label.
-        if axis == 1 {
-            // a column may be named by exact label or any equivalent directive spelling
-            let labels = crate::sequence::argument_items::<String>(labels, "labels", "labels")?;
-            let mut drop_names = Vec::with_capacity(labels.len());
-            for n in labels {
-                match Self::column_position(df, &n) {
-                    Ok(pos) => drop_names.push(df.names()[pos].clone()),
-                    Err(_) if ignore_missing => {}
-                    Err(_) => return Err(PyKeyError::new_err(format!("[{n:?}] not found in axis"))),
+        let py = slf.py();
+        let pf = slf.try_borrow()?;
+        let out: Result<PyDataFrame, crate::array_like::DeferredError<'py>> = (|| {
+            let pf = pf;
+            let view = pf.read()?;
+            let df = view.as_ref();
+            // Each label is converted as it is read — a name, or the row it labels — so no
+            // Python object is kept per label.
+            if axis == 1 {
+                // a column may be named by exact label or any equivalent directive spelling
+                let labels = crate::sequence::argument_items::<String>(labels, "labels", "labels")?;
+                let mut drop_names = Vec::with_capacity(labels.len());
+                for n in labels {
+                    match Self::column_position(df, &n) {
+                        Ok(pos) => drop_names.push(df.names()[pos].clone()),
+                        Err(_) if ignore_missing => {}
+                        Err(_) => return Err(PyKeyError::new_err(format!("[{n:?}] not found in axis")).into()),
+                    }
                 }
+                // a column removal: every other column as it is, cached ones continuing
+                return Ok(pf.derive_projection(view.contiguous(0, view.rows()).drop_columns(&drop_names).map_err(pyerr)?)?);
             }
-            // a column removal: every other column as it is, cached ones continuing
-            return self.derive_projection(view.contiguous(0, view.rows()).drop_columns(&drop_names).map_err(pyerr)?);
-        }
-        let index = df.index();
-        // every label must exist in the index, else KeyError — unless errors='ignore'.
-        let row = |label: Bound<'_, PyAny>| -> PyResult<std::ops::ControlFlow<(), Option<usize>>> {
-            let position = match parse_label(&label, index) {
-                Ok(target) => index.position_of(&target),
-                Err(LabelError::Missing(_)) if ignore_missing => None,
-                Err(error) => return Err(error.into()),
+            let index = df.index();
+            // every label must exist in the index, else KeyError — unless errors='ignore'.
+            let mut pending: Option<crate::array_like::DeferredError<'py>> = None;
+            let row = |label: Bound<'py, PyAny>| -> PyResult<std::ops::ControlFlow<(), Option<usize>>> {
+                let position = match parse_label(&label, index) {
+                    Ok(target) => index.position_of(&target),
+                    Err(LabelError::Missing(_)) if ignore_missing => None,
+                    Err(LabelError::Missing(err)) => {
+                        pending = Some(err);
+                        return Ok(std::ops::ControlFlow::Break(()));
+                    }
+                    Err(LabelError::Conversion(err)) => return Err(err),
+                };
+                match position {
+                    None if !ignore_missing => Err(PyKeyError::new_err("label not found in axis")),
+                    position => Ok(std::ops::ControlFlow::Continue(position)),
+                }
             };
-            match position {
-                None if !ignore_missing => Err(PyKeyError::new_err("label not found in axis")),
-                position => Ok(std::ops::ControlFlow::Continue(position)),
+            let mut dropped = crate::sequence::argument_with(labels, "labels", "labels", row)?;
+            if let Some(err) = pending {
+                return Err(err);
             }
-        };
-        let mut dropped = crate::sequence::argument_with(labels, "labels", "labels", row)?;
-        dropped.sort_unstable();
-        dropped.dedup();
-        let remaining = df.height() - dropped.len();
-        if remaining == 0 {
-            return self.derive_rows(&view, &RowSel::Positions(Vec::new()));
-        }
-        let mut first = 0;
-        let mut end = df.height();
-        let mut middle = dropped.as_slice();
-        while let [i, rest @ ..] = middle {
-            if *i != first { break; }
-            first += 1;
-            middle = rest;
-        }
-        while let [rest @ .., i] = middle {
-            if *i + 1 != end { break; }
-            end -= 1;
-            middle = rest;
-        }
-        if middle.is_empty() {
-            return self.derive_rows(&view, &RowSel::Range(first, end));
-        }
-        let mut positions = reserve_rows(remaining, "remaining row positions").map_err(pyerr)?;
-        for &i in middle {
-            positions.extend(first..i);
-            first = i + 1;
-        }
-        positions.extend(first..end);
-        self.derive_rows(&view, &RowSel::Positions(positions))
+            dropped.sort_unstable();
+            dropped.dedup();
+            let remaining = df.height() - dropped.len();
+            if remaining == 0 {
+                return Ok(pf.derive_rows(&view, &RowSel::Positions(Vec::new()))?);
+            }
+            let mut first = 0;
+            let mut end = df.height();
+            let mut middle = dropped.as_slice();
+            while let [i, rest @ ..] = middle {
+                if *i != first { break; }
+                first += 1;
+                middle = rest;
+            }
+            while let [rest @ .., i] = middle {
+                if *i + 1 != end { break; }
+                end -= 1;
+                middle = rest;
+            }
+            if middle.is_empty() {
+                return Ok(pf.derive_rows(&view, &RowSel::Range(first, end))?);
+            }
+            let mut positions = reserve_rows(remaining, "remaining row positions").map_err(pyerr)?;
+            for &i in middle {
+                positions.extend(first..i);
+                first = i + 1;
+            }
+            positions.extend(first..end);
+            Ok(pf.derive_rows(&view, &RowSel::Positions(positions))?)
+        })();
+        out.map_err(|err| err.into_pyerr(py))
     }
 
     /// Resample to a coarser timeframe (OHLCV cumulation / down-sampling),

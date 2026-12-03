@@ -124,12 +124,12 @@ impl<'a> Labels<'a> {
     /// The visible position of the row `key` labels — the first, when several do — in
     /// O(log rows) over ordered labels ([`Index::position_in`]); a `KeyError` when none
     /// does.
-    pub(crate) fn locate(&self, key: &Bound<'_, PyAny>) -> PyResult<usize> {
+    pub(crate) fn locate<'py>(&self, key: &Bound<'py, PyAny>) -> Result<usize, crate::array_like::DeferredError<'py>> {
         let label = parse_label(key, self.index)?;
         self.index
             .position_in(&label, self.rows.clone())
             .map(|p| p - self.rows.start)
-            .ok_or_else(|| PyKeyError::new_err("label not found"))
+            .ok_or_else(|| PyKeyError::new_err("label not found").into())
     }
 
     /// The visible labels as an index of their own — for a label slice, an alignment,
@@ -147,10 +147,10 @@ impl<'a> Labels<'a> {
 /// `Series`, pandas `Index`, `range`, ...) to row positions. Returns `None` for
 /// text, bytes, non-sequences, and arrays whose rank is not 1 (0-D scalars and
 /// 2-D+ arrays).
-fn label_sequence_positions(
-    sel: &Bound<'_, PyAny>,
+fn label_sequence_positions<'py>(
+    sel: &Bound<'py, PyAny>,
     labels: &Labels<'_>,
-) -> PyResult<Option<Vec<usize>>> {
+) -> Result<Option<Vec<usize>>, crate::array_like::DeferredError<'py>> {
     if sel.is_instance_of::<PyString>()
         || sel.is_instance_of::<PyBytes>()
         || sel.is_instance_of::<PyByteArray>()
@@ -165,19 +165,28 @@ fn label_sequence_positions(
     if unsafe { pyo3::ffi::PySequence_Check(sel.as_ptr()) } == 0 {
         return Ok(None);
     }
-    crate::sequence::sequence_with(sel, "row labels", |item| {
-        Ok(std::ops::ControlFlow::Continue(Some(labels.locate(&item)?)))
-    })
+    let mut pending: Option<crate::array_like::DeferredError<'py>> = None;
+    let positions = crate::sequence::sequence_with(sel, "row labels", |item| match labels.locate(&item) {
+        Ok(pos) => Ok(std::ops::ControlFlow::Continue(Some(pos))),
+        Err(err) => {
+            pending = Some(err);
+            Ok(std::ops::ControlFlow::Break(()))
+        }
+    })?;
+    if let Some(err) = pending {
+        return Err(err);
+    }
+    Ok(positions)
 }
 
 /// Resolve a `loc` row selector over `labels`: a single label reduces the axis
 /// (`RowAxis::One`); a label slice, a year / month string (its period), any 1-D
 /// label sequence or a boolean mask keeps it (`RowAxis::Rows`).
-fn loc_row_axis_labels(
-    sel: &Bound<'_, PyAny>,
+fn loc_row_axis_labels<'py>(
+    sel: &Bound<'py, PyAny>,
     labels: &Labels<'_>,
     height: usize,
-) -> PyResult<RowAxis> {
+) -> Result<RowAxis, crate::array_like::DeferredError<'py>> {
     if let Ok(slice) = sel.cast::<PySlice>() {
         return Ok(RowAxis::Rows(label_rows(&labels.index(), slice)?));
     }
@@ -195,14 +204,14 @@ fn loc_row_axis_labels(
 
 /// Resolve a `loc` row selector (bool-mask / label-slice / label / 1-D label
 /// sequence) to row positions.
-pub(crate) fn loc_positions(
-    sel: &Bound<'_, PyAny>,
+pub(crate) fn loc_positions<'py>(
+    sel: &Bound<'py, PyAny>,
     labels: &Labels<'_>,
     height: usize,
-) -> PyResult<Vec<usize>> {
+) -> Result<Vec<usize>, crate::array_like::DeferredError<'py>> {
     match loc_row_axis_labels(sel, labels, height)? {
         RowAxis::One(pos) => Ok(vec![pos]),
-        RowAxis::Rows(rows) => rows.positions(),
+        RowAxis::Rows(rows) => rows.positions().map_err(Into::into),
     }
 }
 
@@ -273,11 +282,11 @@ pub(crate) fn iloc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<
 /// Resolve a `loc` row axis over `index`: a single label reduces the axis
 /// (`RowAxis::One`); a label slice, a year / month string (its period), any 1-D
 /// label sequence or a boolean mask keeps it (`RowAxis::Rows`).
-pub(crate) fn loc_row_axis(
-    sel: &Bound<'_, PyAny>,
+pub(crate) fn loc_row_axis<'py>(
+    sel: &Bound<'py, PyAny>,
     index: &Index,
     height: usize,
-) -> PyResult<RowAxis> {
+) -> Result<RowAxis, crate::array_like::DeferredError<'py>> {
     loc_row_axis_labels(sel, &Labels::whole(index), height)
 }
 
@@ -522,7 +531,10 @@ pub(crate) fn positional_slice(info: &PySliceIndices) -> RowSel {
 
 /// The rows a Python slice selects — label-based when either bound is a string
 /// (`df['a':'b']`), positional otherwise.
-pub(crate) fn slice_rows(df: &DataFrame, slice: &Bound<'_, PySlice>) -> PyResult<RowSel> {
+pub(crate) fn slice_rows<'py>(
+    df: &DataFrame,
+    slice: &Bound<'py, PySlice>,
+) -> Result<RowSel, crate::array_like::DeferredError<'py>> {
     let is_text = |o: &Bound<'_, PyAny>| o.is_instance_of::<PyString>();
     if is_text(&slice.getattr("start")?) || is_text(&slice.getattr("stop")?) {
         label_rows(df.index(), slice)
@@ -557,7 +569,10 @@ pub(crate) fn stepped(a: usize, b: usize, step: isize) -> RowStride {
 /// The rows a label slice (`df.loc[lo:hi:step]`, both bounds inclusive) selects — the
 /// one owner of label-slice semantics, for every `.loc` form and `df['a':'b']`. A
 /// negative step reads the slice from its far end: `start` is then the upper bound.
-pub(crate) fn label_rows(index: &Index, slice: &Bound<'_, PySlice>) -> PyResult<RowSel> {
+pub(crate) fn label_rows<'py>(
+    index: &Index,
+    slice: &Bound<'py, PySlice>,
+) -> Result<RowSel, crate::array_like::DeferredError<'py>> {
     let step = slice_step(slice)?;
     let (a, b) = match index.kind() {
         IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) => {
@@ -578,41 +593,36 @@ pub(crate) fn label_rows(index: &Index, slice: &Bound<'_, PySlice>) -> PyResult<
     })
 }
 
-/// Format a `TypeError` for a label slice bound whose type is incomparable with `kind`.
-fn bad_slice_bound(kind: &str, obj: &Bound<'_, PyAny>) -> PyResult<PyErr> {
-    let text = obj.str()?;
-    let ty = obj.get_type().name()?;
-    Ok(PyTypeError::new_err(format!(
-        "cannot do slice indexing on {kind} index with these indexers [{text}] of type {ty}"
-    )))
-}
-
 /// Resolve a label slice on an integer index (`Range`, `IntRange`, `Int64`) using exact
 /// numeric bounds ([`volas_core::IntBound`]), without converting `i64` labels to `f64`
-/// or calling `__index__` / `__float__`.
-fn integer_label_slice(
-    slice: &Bound<'_, PySlice>,
+/// or calling `__index__` / `__float__` / comparison dunders. Error formatting is
+/// deferred until the caller drops any live frame borrow.
+fn integer_label_slice<'py>(
+    slice: &Bound<'py, PySlice>,
     index: &Index,
     reversed: bool,
-) -> PyResult<(usize, usize)> {
+) -> Result<(usize, usize), crate::array_like::DeferredError<'py>> {
     let kind = if matches!(index.kind(), IndexKind::Range { .. }) {
         "a range"
     } else {
         "an int64"
     };
-    let bound = |obj: &Bound<'_, PyAny>| -> PyResult<Option<volas_core::IntBound>> {
+    let bound = |obj: &Bound<'py, PyAny>| -> Result<Option<volas_core::IntBound>, crate::array_like::DeferredError<'py>> {
         if obj.is_none() {
             return Ok(None);
         }
         if crate::coerce::is_masked_numpy_scalar(obj)? {
-            return Err(crate::convert::masked_label_error());
+            return Err(crate::convert::masked_label_error().into());
         }
         match crate::array_like::integer_index_label(obj)? {
             Some(crate::array_like::NumericLabel::Ordered(bound)) => Ok(Some(bound)),
             Some(crate::array_like::NumericLabel::Nan) => {
-                Err(PyKeyError::new_err(format!("label {} not found", obj.repr()?)))
+                Err(crate::array_like::DeferredError::MissingLabel(obj.clone()))
             }
-            None => Err(bad_slice_bound(kind, obj)?),
+            None => Err(crate::array_like::DeferredError::BadSliceBound {
+                kind,
+                obj: obj.clone(),
+            }),
         }
     };
     let (lower, upper) = match reversed {
@@ -621,12 +631,15 @@ fn integer_label_slice(
     };
     let lo = bound(&lower)?;
     let hi = bound(&upper)?;
-    index
-        .numeric_label_slice(lo, hi, |right| {
-            let obj = if right { &upper } else { &lower };
-            obj.str().map(|s| s.to_string()).unwrap_or_default()
-        })
-        .map_err(pyerr)
+    match index.numeric_label_slice(lo, hi).map_err(pyerr)? {
+        volas_core::NumericSlice::Bounds(a, b) => Ok((a, b)),
+        volas_core::NumericSlice::MissingBound { right } => {
+            Err(crate::array_like::DeferredError::MissingSliceBound {
+                obj: if right { upper } else { lower },
+                right,
+            })
+        }
+    }
 }
 
 /// The lower and upper bound of a string (`tz == None`) or datetime (`tz == Some`)
@@ -638,12 +651,12 @@ fn integer_label_slice(
 /// `'2024-01-02 10'`, …) names a period, as pandas reads it: a start bound is the
 /// period's first instant and a stop bound its last, so `df.loc['2024-01':'2024-02']`
 /// holds both whole months ([`Tz::period_of_text`](volas_core::Tz::period_of_text)).
-fn label_bounds(
-    slice: &Bound<'_, PySlice>,
+fn label_bounds<'py>(
+    slice: &Bound<'py, PySlice>,
     tz: Option<&volas_core::Tz>,
     reversed: bool,
-) -> PyResult<(Option<SliceBound>, Option<SliceBound>)> {
-    let bound = |obj: Bound<'_, PyAny>, stop: bool| -> PyResult<Option<SliceBound>> {
+) -> Result<(Option<SliceBound>, Option<SliceBound>), crate::array_like::DeferredError<'py>> {
+    let bound = |obj: Bound<'py, PyAny>, stop: bool| -> Result<Option<SliceBound>, crate::array_like::DeferredError<'py>> {
         if obj.is_none() {
             return Ok(None);
         }
@@ -653,35 +666,38 @@ fn label_bounds(
                 if text {
                     Label::Str(obj.extract()?)
                 } else {
-                    return Err(bad_slice_bound("a string", &obj)?);
+                    return Err(crate::array_like::DeferredError::BadSliceBound {
+                        kind: "a string",
+                        obj,
+                    });
                 }
             }
             Some(tz) if text => {
                 let ns = match tz.period_of_text(&obj.extract::<String>()?, 6).map_err(pyerr)? {
                     Some((start, end, _)) => if stop { end - 1 } else { start },
                     // A string naming no instant cannot bound a datetime slice.
-                    None => crate::convert::parse_ts_in_tz(&obj, tz).map_err(|e| {
-                        let py = obj.py();
-                        if e.is_instance_of::<pyo3::exceptions::PyValueError>(py) {
-                            PyTypeError::new_err(format!(
-                                "cannot slice a DatetimeIndex with {}: {}",
-                                obj.repr()
-                                    .map_or_else(|_| "?".to_string(), |r| r.to_string()),
-                                e.value(py)
-                            ))
-                        } else {
-                            e
+                    None => match crate::convert::parse_ts_in_tz(&obj, tz) {
+                        Ok(ns) => ns,
+                        Err(e) if e.is_instance_of::<PyValueError>(obj.py()) => {
+                            return Err(crate::array_like::DeferredError::InvalidDatetimeSliceBound {
+                                obj,
+                                cause: e,
+                            });
                         }
-                    })?,
+                        Err(e) => return Err(e.into()),
+                    },
                 };
                 Label::I64(ns)
             }
             Some(tz) => match crate::convert::parse_ts_for_label(&obj, tz) {
                 Ok(ns) => Label::I64(ns),
                 Err(e) if e.is_instance_of::<PyTypeError>(obj.py()) => {
-                    return Err(bad_slice_bound("a datetime", &obj)?);
+                    return Err(crate::array_like::DeferredError::BadSliceBound {
+                        kind: "a datetime",
+                        obj,
+                    });
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             },
         };
         Ok(Some(if text {
@@ -707,23 +723,27 @@ pub struct DataFrameLoc {
 impl DataFrameLoc {
     fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let pf = self.parent.try_borrow(py)?;
-        // Resolve labels against the logical M view (zero-cost borrow when
-        // unbounded), so a margin label is never addressable through `loc`.
-        let view = pf.read()?;
-        let df = view.as_ref();
-        let index = df.index();
-        // 2-D label get: df.loc[rows, col], symmetric with __setitem__.
-        if let Ok(tup) = key.cast::<PyTuple>() {
-            if tup.len() == 2 {
-                let rows = loc_row_axis(&tup.get_item(0)?, index, df.height())?;
-                let cols = loc_col_axis(&tup.get_item(1)?, df)?;
-                return select_2d(py, &pf, &view, rows, cols, tup.get_item(1)?.cast::<PySlice>().is_err());
+        let out: Result<Py<PyAny>, crate::array_like::DeferredError<'_>> = (|| {
+            let pf = pf;
+            // Resolve labels against the logical M view (zero-cost borrow when
+            // unbounded), so a margin label is never addressable through `loc`.
+            let view = pf.read()?;
+            let df = view.as_ref();
+            let index = df.index();
+            // 2-D label get: df.loc[rows, col], symmetric with __setitem__.
+            if let Ok(tup) = key.cast::<PyTuple>() {
+                if tup.len() == 2 {
+                    let rows = loc_row_axis(&tup.get_item(0)?, index, df.height())?;
+                    let cols = loc_col_axis(&tup.get_item(1)?, df)?;
+                    return Ok(select_2d(py, &pf, &view, rows, cols, tup.get_item(1)?.cast::<PySlice>().is_err())?);
+                }
             }
-        }
-        match loc_row_axis(key, index, df.height())? {
-            RowAxis::One(i) => Ok(Py::new(py, row_at(df, i)?)?.into_any()),
-            RowAxis::Rows(sel) => Ok(Py::new(py, pf.derive_rows(&view, &sel)?)?.into_any()),
-        }
+            match loc_row_axis(key, index, df.height())? {
+                RowAxis::One(i) => Ok(Py::new(py, row_at(df, i)?)?.into_any()),
+                RowAxis::Rows(sel) => Ok(Py::new(py, pf.derive_rows(&view, &sel)?)?.into_any()),
+            }
+        })();
+        out.map_err(|err| err.into_pyerr(py))
     }
 
     /// `df.loc[rows, col] = scalar | array` (label-based; copy-on-write). `rows` is
@@ -735,18 +755,23 @@ impl DataFrameLoc {
         key: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let mut pf = self.parent.try_borrow_mut(py)?;
-        let (rows, col) = split_row_col(key, "loc")?;
-        let columns = match as_bool_mask(&col, pf.inner.width(), || Index::new(None, volas_core::IndexKind::Str(pf.inner.names().to_vec().into())).map(std::borrow::Cow::Owned).map_err(pyerr))? {
-            Some(selected) => AxisSel::Many(selected),
-            None => {
-                let name = col.extract::<String>().map_err(|_| PyTypeError::new_err("loc assignment column must be a single column name or boolean mask"))?;
-                AxisSel::One(PyDataFrame::column_position(&pf.inner, &name)?)
-            }
-        };
-        let len = pf.meta().range().1;
-        let positions = loc_positions(&rows, &pf.meta().labels(), len)?;
-        pf.assign_columns(columns, positions, value)
+        let pf = self.parent.try_borrow_mut(py)?;
+        let out: Result<(), crate::array_like::DeferredError<'_>> = (|| {
+            let mut pf = pf;
+            let (rows, col) = split_row_col(key, "loc")?;
+            let columns = match as_bool_mask(&col, pf.inner.width(), || Index::new(None, volas_core::IndexKind::Str(pf.inner.names().to_vec().into())).map(std::borrow::Cow::Owned).map_err(pyerr))? {
+                Some(selected) => AxisSel::Many(selected),
+                None => {
+                    let name = col.extract::<String>().map_err(|_| PyTypeError::new_err("loc assignment column must be a single column name or boolean mask"))?;
+                    AxisSel::One(PyDataFrame::column_position(&pf.inner, &name)?)
+                }
+            };
+            let len = pf.meta().range().1;
+            let positions = loc_positions(&rows, &pf.meta().labels(), len)?;
+            pf.assign_columns(columns, positions, value)?;
+            Ok(())
+        })();
+        out.map_err(|err| err.into_pyerr(py))
     }
 }
 
@@ -792,11 +817,15 @@ pub struct DataFrameAt {
 impl DataFrameAt {
     fn __getitem__(&self, py: Python<'_>, key: (Py<PyAny>, String)) -> PyResult<Py<PyAny>> {
         let pf = self.parent.try_borrow(py)?;
-        let view = pf.read()?;
-        let i = pf.meta().labels().locate(key.0.bind(py))?;
-        let j = PyDataFrame::column_position(&view, &key.1)?;
-        let (col, at) = view.cells(j);
-        np_scalar_to_py(py, col, at + i)
+        let out: Result<Py<PyAny>, crate::array_like::DeferredError<'_>> = (|| {
+            let pf = pf;
+            let view = pf.read()?;
+            let i = pf.meta().labels().locate(key.0.bind(py))?;
+            let j = PyDataFrame::column_position(&view, &key.1)?;
+            let (col, at) = view.cells(j);
+            Ok(np_scalar_to_py(py, col, at + i)?)
+        })();
+        out.map_err(|err| err.into_pyerr(py))
     }
 
     /// `df.at[label, col] = scalar` — set a single cell by label + column name
@@ -807,12 +836,17 @@ impl DataFrameAt {
         key: (Py<PyAny>, String),
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let mut pf = self.parent.try_borrow_mut(py)?;
-        let i = pf.meta().labels().locate(key.0.bind(py))?;
-        let j = PyDataFrame::column_position(&pf.inner, &key.1)?;
-        let target = pf.inner.columns()[j].dtype();
-        let val = scalar_to_column(value, target)?;
-        pf.write_cells(vec![(j, vec![i], val)])
+        let pf = self.parent.try_borrow_mut(py)?;
+        let out: Result<(), crate::array_like::DeferredError<'_>> = (|| {
+            let mut pf = pf;
+            let i = pf.meta().labels().locate(key.0.bind(py))?;
+            let j = PyDataFrame::column_position(&pf.inner, &key.1)?;
+            let target = pf.inner.columns()[j].dtype();
+            let val = scalar_to_column(value, target)?;
+            pf.write_cells(vec![(j, vec![i], val)])?;
+            Ok(())
+        })();
+        out.map_err(|err| err.into_pyerr(py))
     }
 }
 
@@ -825,7 +859,7 @@ pub struct SeriesLoc {
 #[pymethods]
 impl SeriesLoc {
     fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        match loc_row_axis(key, self.inner.index(), self.inner.len())? {
+        match loc_row_axis(key, self.inner.index(), self.inner.len()).map_err(|e| e.into_pyerr(py))? {
             RowAxis::One(pos) => np_scalar_to_py(py, self.inner.data(), pos),
             RowAxis::Rows(rows) => {
                 let positions = rows.positions()?;

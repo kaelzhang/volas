@@ -105,27 +105,32 @@ impl PySeries {
     }
 
     /// `series[key]`: an integer position, a datetime label, or a slice.
-    pub(crate) fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        // boolean mask -> the True rows, as a new Series (pandas `s[bool_mask]`)
-        if let Some(mask) = bool_mask_key(key, || Ok(std::borrow::Cow::Borrowed(self.inner.index())))? {
-            let sub = self.inner.filter_mask(&mask.values()).map_err(pyerr)?;
-            return Ok(Py::new(py, PySeries { inner: sub })?.into_any());
-        }
-        if let Some(i) = position_key(key)? {
-            let i = norm_idx(i, self.inner.len())?;
-            return np_scalar_to_py(py, self.inner.data(), i);
-        }
-        if let Ok(slice) = key.cast::<PySlice>() {
-            return Ok(Py::new(py, slice_series(&self.inner, slice)?)?.into_any());
-        }
-        // label lookup
-        let label = parse_label(key, self.inner.index())?;
-        let pos = self
-            .inner
-            .index()
-            .position_of(&label)
-            .ok_or_else(|| PyKeyError::new_err("label not found"))?;
-        np_scalar_to_py(py, self.inner.data(), pos)
+    pub(crate) fn __getitem__(slf: &Bound<'_, Self>, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let this = slf.try_borrow()?;
+        let out: Result<Py<PyAny>, crate::array_like::DeferredError<'_>> = (|| {
+            let this = this;
+            // boolean mask -> the True rows, as a new Series (pandas `s[bool_mask]`)
+            if let Some(mask) = bool_mask_key(key, || Ok(std::borrow::Cow::Borrowed(this.inner.index())))? {
+                let sub = this.inner.filter_mask(&mask.values()).map_err(pyerr)?;
+                return Ok(Py::new(py, PySeries { inner: sub })?.into_any());
+            }
+            if let Some(i) = position_key(key)? {
+                let i = norm_idx(i, this.inner.len())?;
+                return Ok(np_scalar_to_py(py, this.inner.data(), i)?);
+            }
+            if let Ok(slice) = key.cast::<PySlice>() {
+                return Ok(Py::new(py, slice_series(&this.inner, slice)?)?.into_any());
+            }
+            // label lookup
+            let label = parse_label(key, this.inner.index())?;
+            let pos = this
+                .inner
+                .index()
+                .position_of(&label)
+                .ok_or_else(|| PyKeyError::new_err("label not found"))?;
+            Ok(np_scalar_to_py(py, this.inner.data(), pos)?)
+        })();
+        out.map_err(|err| err.into_pyerr(py))
     }
 
     /// In-place assignment by boolean mask (`s[mask] = v`) or integer position

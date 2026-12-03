@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from volas import DataFrame
+from volas import DataFrame, to_datetime
 
 
 def test_pass88_minimal_repro():
@@ -357,3 +357,402 @@ def test_datetime_index_keeps_its_own_admission_for_floats():
         assert df.drop([key], errors="ignore")["x"].to_list() == [10, 20]
         with pytest.raises(TypeError, match="cannot do slice indexing on a datetime index"):
             df.loc[key:]
+
+
+def test_int_subclass_beyond_i64_never_calls_lt_or_index_on_loc_and_drop():
+    class EvilIntFalse(int):
+        def __lt__(self, other):
+            return False
+
+        def __index__(self):
+            raise AssertionError("__index__ must not be called")
+
+    class EvilIntTrue(int):
+        def __lt__(self, other):
+            return True
+
+        def __index__(self):
+            raise AssertionError("__index__ must not be called")
+
+    class PoisonInt(int):
+        def __lt__(self, other):
+            raise RuntimeError("PoisonInt.__lt__ called")
+
+        def __gt__(self, other):
+            raise RuntimeError("PoisonInt.__gt__ called")
+
+        def __eq__(self, other):
+            raise RuntimeError("PoisonInt.__eq__ called")
+
+        def __index__(self):
+            raise RuntimeError("PoisonInt.__index__ called")
+
+    df = DataFrame({"x": [10, 20, 30]}, index=[0, 1, 2])
+    assert df.loc[EvilIntFalse(-(10**30)):1, "x"].to_list() == [10, 20]
+    assert df.loc[EvilIntTrue(10**30):, "x"].to_list() == []
+    assert df.loc[:EvilIntTrue(10**30), "x"].to_list() == [10, 20, 30]
+    assert df.loc[PoisonInt(-(10**30)):PoisonInt(10**30), "x"].to_list() == [10, 20, 30]
+
+    df_desc = DataFrame({"x": [30, 20, 10]}, index=[30, 20, 10])
+    assert df_desc.loc[EvilIntTrue(10**30):EvilIntFalse(-(10**30)), "x"].to_list() == [30, 20, 10]
+
+    df_ir = DataFrame({"x": [10, 20, 30]}, index=pd.RangeIndex(10, 40, 10))
+    assert df_ir.loc[EvilIntFalse(-(10**30)):20, "x"].to_list() == [10, 20]
+
+    df_w1 = DataFrame({"x": [10, 20, 30]}, index=[0, 1, 2])
+    df_w1.loc[EvilIntFalse(-(10**30)):1, "x"] = 99
+    assert df_w1["x"].to_list() == [99, 99, 30]
+
+    df_w2 = DataFrame({"x": [10, 20, 30]}, index=[0, 1, 2])
+    df_w2.loc[EvilIntTrue(10**30):, "x"] = 99
+    assert df_w2["x"].to_list() == [10, 20, 30]
+
+    df_rng = DataFrame({"x": [10, 20, 30]})
+    df_rng.loc[EvilIntTrue(10**30):, "x"] = 77
+    assert df_rng["x"].to_list() == [10, 20, 30]
+
+    for op in (
+        lambda: df.loc[PoisonInt(10**30)],
+        lambda: df.loc[PoisonInt(-(10**30))],
+        lambda: df.at[PoisonInt(10**30), "x"],
+        lambda: df["x"].loc[PoisonInt(10**30)],
+        lambda: df["x"].at[PoisonInt(10**30)],
+        lambda: df.drop([PoisonInt(10**30)]),
+    ):
+        with pytest.raises(KeyError, match="not found"):
+            op()
+    with pytest.raises(IndexError, match="index out of range"):
+        df["x"][PoisonInt(10**30)]
+    assert df.drop([PoisonInt(10**30)], errors="ignore")["x"].to_list() == [10, 20, 30]
+
+
+def test_int_subclass_beyond_i64_never_reenters_under_borrow():
+    df = DataFrame({"x": [10, 20, 30]}, index=[0, 1, 2])
+    calls: list[str] = []
+
+    class ReentLtInt(int):
+        def __lt__(self, other):
+            calls.append("lt")
+            df["y"] = [1, 2, 3]
+            return False
+
+        def __index__(self):
+            calls.append("index")
+            df["y"] = [1, 2, 3]
+            return 0
+
+    assert df.loc[ReentLtInt(-(10**30)):1, "x"].to_list() == [10, 20]
+    df.loc[ReentLtInt(-(10**30)):1, "x"] = 5
+    assert df["x"].to_list() == [5, 5, 30]
+    assert calls == []
+
+
+def test_int_subclass_beyond_i64_on_iloc_and_shared_integer_range_sites():
+    class HostileInt(int):
+        def __lt__(self, other):
+            raise AssertionError("__lt__ must not be called")
+
+        def __gt__(self, other):
+            raise AssertionError("__gt__ must not be called")
+
+        def __eq__(self, other):
+            raise AssertionError("__eq__ must not be called")
+
+        def __index__(self):
+            raise AssertionError("__index__ must not be called")
+
+        def __str__(self):
+            raise AssertionError("__str__ must not be called")
+
+    df = DataFrame({"x": [10.5, 20.5, 30.5]}, index=[0, 1, 2])
+    assert df.iloc[HostileInt(1), 0] == 20.5
+    assert df.iloc[HostileInt(-(10**30)):HostileInt(10**30):HostileInt(1), 0].to_list() == [
+        10.5,
+        20.5,
+        30.5,
+    ]
+    assert df.loc[0:2:HostileInt(10**30), "x"].to_list() == [10.5]
+    assert df.loc[0:2:HostileInt(-(10**30)), "x"].to_list() == []
+    with pytest.raises(IndexError, match="index out of range"):
+        df.iloc[HostileInt(10**30)]
+
+    assert df["x"].round(HostileInt(10**30)).to_list() == [10.5, 20.5, 30.5]
+    assert df["x"].round(HostileInt(-(10**30))).to_list() == [0.0, 0.0, 0.0]
+
+    assert DataFrame.from_arrow(df, max_bytes=HostileInt(10**30))["x"].to_list() == [
+        10.5,
+        20.5,
+        30.5,
+    ]
+    with pytest.raises(ValueError, match="max_bytes must be at least 0"):
+        DataFrame.from_arrow(df, max_bytes=HostileInt(-(10**30)))
+
+    df.iat[0, 0] = HostileInt(2**64)
+    assert df.iat[0, 0] == float(2**64)
+    with pytest.raises(TypeError, match="not exactly representable"):
+        df.iat[0, 0] = HostileInt(2**64 + 1)
+
+
+def test_non_monotonic_slice_missing_bound_propagates_base_exceptions_outside_borrow():
+    df_nm = DataFrame({"x": [1, 2, 3]}, index=[10, 5, 20])
+
+    class InterruptStrInt(int):
+        def __str__(self):
+            raise KeyboardInterrupt("str interrupt")
+
+    class SystemExitStrInt(int):
+        def __str__(self):
+            raise SystemExit(7)
+
+    with pytest.raises(KeyboardInterrupt, match="str interrupt"):
+        df_nm.loc[InterruptStrInt(99):20]
+    with pytest.raises(KeyboardInterrupt, match="str interrupt"):
+        df_nm.loc[10:InterruptStrInt(99)]
+    with pytest.raises(KeyboardInterrupt, match="str interrupt"):
+        df_nm.loc[InterruptStrInt(99):20, "x"] = 5
+    with pytest.raises(SystemExit):
+        df_nm.loc[SystemExitStrInt(99):20]
+
+    # __str__ mutating the frame must not observe a live borrow on read or write.
+    reent_errors: list[tuple[str, str]] = []
+    df_read = DataFrame({"x": [1, 2, 3]}, index=[10, 5, 20])
+    df_write = DataFrame({"x": [1, 2, 3]}, index=[10, 5, 20])
+
+    class ReentStrInt(int):
+        def __init__(self, value, target):
+            self._target = target
+
+        def __new__(cls, value, target):
+            return super().__new__(cls, value)
+
+        def __str__(self):
+            try:
+                self._target["y"] = [4, 5, 6]
+            except Exception as exc:
+                reent_errors.append((type(exc).__name__, str(exc)))
+            return "99"
+
+    with pytest.raises(KeyError, match="left slice bound.*99"):
+        df_read.loc[ReentStrInt(99, df_read):20]
+    assert reent_errors == []
+    assert df_read["y"].to_list() == [4, 5, 6]
+
+    with pytest.raises(KeyError, match="left slice bound.*99"):
+        df_write.loc[ReentStrInt(99, df_write):20, "x"] = 5
+    assert reent_errors == []
+    assert df_write["y"].to_list() == [4, 5, 6]
+
+
+def test_datetime_and_label_error_formatting_propagates_base_exceptions_outside_borrow():
+    ts = to_datetime(["2024-01-01", "2024-01-02"])
+    df_dt = DataFrame({"x": [1, 2]}, index=ts)
+    df_int = DataFrame({"x": [10, 20]}, index=[1, 2])
+
+    class InterruptReprObj:
+        def __repr__(self):
+            raise KeyboardInterrupt("obj repr interrupt")
+
+    class InterruptReprStr(str):
+        def __repr__(self):
+            raise KeyboardInterrupt("str repr interrupt")
+
+    class SystemExitReprObj:
+        def __repr__(self):
+            raise SystemExit(9)
+
+    for op in (
+        lambda: df_dt.loc[InterruptReprObj()],
+        lambda: df_dt.loc[[InterruptReprObj()]],
+        lambda: df_dt.at[InterruptReprObj(), "x"],
+        lambda: df_dt.drop([InterruptReprObj()]),
+        lambda: df_dt["x"][InterruptReprObj()],
+        lambda: df_int["x"][InterruptReprObj()],
+        lambda: df_dt.loc[InterruptReprStr("not-a-date"):],
+        lambda: df_dt.loc[InterruptReprStr("not-a-date"):, "x"],
+        lambda: df_dt[InterruptReprStr("not-a-date"):],
+    ):
+        with pytest.raises(KeyboardInterrupt, match="repr interrupt"):
+            op()
+
+    with pytest.raises(KeyboardInterrupt, match="str repr interrupt"):
+        df_dt.loc[InterruptReprStr("not-a-date"):, "x"] = 5
+    with pytest.raises(SystemExit):
+        df_dt.loc[SystemExitReprObj()]
+
+    # errors='ignore' skips absent labels without invoking __repr__.
+    assert df_dt.drop([InterruptReprObj()], errors="ignore")["x"].to_list() == [1, 2]
+    assert df_int.drop([InterruptReprObj()], errors="ignore")["x"].to_list() == [10, 20]
+
+    # __repr__ / __str__ mutating the frame on error must run outside any borrow.
+    reent_errors: list[tuple[str, str]] = []
+
+    class ReentObj:
+        def __init__(self, target, tag):
+            self._target = target
+            self._tag = tag
+
+        def _mutate(self):
+            try:
+                self._target["y"] = [7, 8]
+            except Exception as exc:
+                reent_errors.append((type(exc).__name__, str(exc)))
+
+        def __repr__(self):
+            self._mutate()
+            return self._tag
+
+        def __str__(self):
+            self._mutate()
+            return self._tag
+
+    for target, op, exc_type, pattern in (
+        (df_dt, lambda o: df_dt.loc[o], KeyError, "bad-dt-loc"),
+        (df_dt, lambda o: df_dt.at[o, "x"], KeyError, "bad-dt-at"),
+        (df_dt, lambda o: df_dt.drop([o]), KeyError, "bad-dt-drop"),
+        (df_int, lambda o: df_int.loc[o], KeyError, "bad-int-loc"),
+        (df_int, lambda o: df_int.loc[[o]], KeyError, "bad-int-list"),
+        (df_int, lambda o: df_int.at[o, "x"], KeyError, "bad-int-at"),
+        (df_int, lambda o: df_int.drop([o]), KeyError, "bad-int-drop"),
+        (df_int, lambda o: df_int.loc[o:], TypeError, "bad-int-slice"),
+    ):
+        probe = ReentObj(target, pattern)
+        with pytest.raises(exc_type, match=pattern):
+            op(probe)
+        assert reent_errors == []
+
+    df_dt_w = DataFrame({"x": [1, 2]}, index=ts)
+    with pytest.raises(KeyError, match="bad-dt-write"):
+        df_dt_w.at[ReentObj(df_dt_w, "bad-dt-write"), "x"] = 99
+    assert reent_errors == []
+    assert df_dt_w["y"].to_list() == [7, 8]
+
+
+def test_longdouble_labels_and_slices_never_call_subclass_hooks():
+    class HostileLongDouble(np.longdouble):
+        def __float__(self):
+            raise AssertionError("__float__ must not be called")
+
+        def __int__(self):
+            raise AssertionError("__int__ must not be called")
+
+        def __index__(self):
+            raise AssertionError("__index__ must not be called")
+
+        def __lt__(self, other):
+            raise AssertionError("__lt__ must not be called")
+
+    class HostileArray(np.ndarray):
+        def __float__(self):
+            raise AssertionError("array __float__ must not be called")
+
+        def item(self, *args):
+            raise AssertionError("array.item override must not be called")
+
+    df = DataFrame({"x": [10, 20, 30]}, index=[10, 20, 30])
+    for key in (
+        HostileLongDouble(20.0),
+        np.array(20.0, dtype=np.longdouble).view(HostileArray),
+        np.array(20.0, dtype=">g"),
+    ):
+        assert df.loc[key, "x"] == 20
+        assert df.at[key, "x"] == 20
+        assert df["x"][key] == 20
+        assert df.drop([key]).index.tolist() == [10, 30]
+
+    assert df.loc[np.longdouble(10.5):np.longdouble(30.5), "x"].to_list() == [20, 30]
+    assert df.loc[np.longdouble("-inf"):np.longdouble("inf"), "x"].to_list() == [10, 20, 30]
+    assert df.loc[np.longdouble("inf"):, "x"].to_list() == []
+    assert df.loc[:np.longdouble("-inf"), "x"].to_list() == []
+    for bad in (
+        np.longdouble(20.5),
+        np.longdouble("nan"),
+        np.longdouble("inf"),
+        np.longdouble("-inf"),
+        np.array(np.longdouble("nan")),
+    ):
+        with pytest.raises(KeyError, match="not found"):
+            df.loc[bad]
+    with pytest.raises(KeyError, match="not found"):
+        df.loc[np.longdouble("nan"):]
+
+    df_bounds = DataFrame(
+        {"x": [1, 2, 3]},
+        index=[-(2**63), 0, 2**63 - 1024],
+    )
+    assert df_bounds.loc[np.longdouble(-(2**63)), "x"] == 1
+    assert df_bounds.loc[np.longdouble(-0.0), "x"] == 2
+    assert df_bounds.loc[np.longdouble(2**63 - 1024), "x"] == 3
+    assert df_bounds.loc[np.longdouble(float(-(2**63) - 2048)):, "x"].to_list() == [1, 2, 3]
+    assert df_bounds.loc[:np.longdouble(float(-(2**63) - 2048)), "x"].to_list() == []
+    assert df_bounds.loc[np.longdouble(float(2**63)):, "x"].to_list() == []
+    assert df_bounds.loc[:np.longdouble(float(2**63)), "x"].to_list() == [1, 2, 3]
+
+
+@pytest.mark.skipif(
+    np.finfo(np.longdouble).nmant <= 52,
+    reason="platform np.longdouble has <= 52 mantissa bits (binary64)",
+)
+def test_wide_longdouble_exact_integer_labels_and_slices():
+    base = 2**53
+    key_odd = np.longdouble(str(base + 1))
+    key_odd_0d = np.array(key_odd, dtype=np.longdouble)
+
+    df = DataFrame({"x": [10, 20, 30]}, index=[base, base + 1, base + 2])
+    for key in (key_odd, key_odd_0d):
+        assert df.loc[key, "x"] == 20
+        assert df.at[key, "x"] == 20
+        assert df["x"].loc[key] == 20
+        assert df["x"][key] == 20
+        assert df.drop([key]).index.tolist() == [base, base + 2]
+        assert df.drop([key], errors="ignore").index.tolist() == [base, base + 2]
+        assert df.loc[:key, "x"].to_list() == [10, 20]
+        assert df.loc[key:, "x"].to_list() == [20, 30]
+        assert df.loc[key:base:-1, "x"].to_list() == [20, 10]
+
+    df_w = DataFrame({"x": [10, 20]}, index=[base, base + 1])
+    df_w.at[key_odd, "x"] = 99
+    assert df_w["x"].to_list() == [10, 99]
+    df_w.loc[key_odd_0d, "x"] = 77
+    assert df_w["x"].to_list() == [10, 77]
+
+    # Non-integer adjacent to 2**53 that rounds to 2**53 in float64 must never match 2**53.
+    eps = np.ldexp(np.longdouble(1.0), -10)
+    just_above = np.longdouble(base) + eps
+    just_below = np.longdouble(base) - eps
+    for non_int in (just_above, just_below, np.array(just_above, dtype=np.longdouble)):
+        with pytest.raises(KeyError, match="not found"):
+            df.loc[non_int]
+        with pytest.raises(KeyError, match="not found"):
+            df.at[non_int, "x"]
+        with pytest.raises(KeyError, match="not found"):
+            df["x"][non_int]
+        assert df.drop([non_int], errors="ignore").index.tolist() == [base, base + 1, base + 2]
+    assert df.loc[just_above:, "x"].to_list() == [20, 30]
+    assert df.loc[:just_above, "x"].to_list() == [10]
+    assert df.loc[just_below:, "x"].to_list() == [10, 20, 30]
+    assert df.loc[:just_below, "x"].to_list() == []
+
+    # i64::MAX is exact on >= 63-mantissa-bit platforms (x87 80-bit, binary128, double-double).
+    if np.finfo(np.longdouble).nmant >= 63:
+        i64_max = 2**63 - 1
+        key_max = np.longdouble(str(i64_max))
+        key_max_0d = np.array(key_max, dtype=np.longdouble)
+        df_max = DataFrame({"x": [1, 2]}, index=[i64_max - 1, i64_max])
+        for key in (key_max, key_max_0d):
+            assert df_max.loc[key, "x"] == 2
+            assert df_max.at[key, "x"] == 2
+            assert df_max["x"][key] == 2
+            assert df_max.drop([key]).index.tolist() == [i64_max - 1]
+            assert df_max.loc[key:, "x"].to_list() == [2]
+            assert df_max.loc[:key, "x"].to_list() == [1, 2]
+        df_max.at[key_max, "x"] = 88
+        assert df_max["x"].to_list() == [1, 88]
+
+    # Non-integer strictly between i64::MAX and 2**63 on >= 64-mantissa-bit platforms.
+    if np.finfo(np.longdouble).nmant >= 64:
+        above_max = np.longdouble(str(2**63 - 1)) + np.longdouble(0.5)
+        df_max2 = DataFrame({"x": [1, 2]}, index=[2**63 - 2, 2**63 - 1])
+        with pytest.raises(KeyError, match="not found"):
+            df_max2.loc[above_max]
+        assert df_max2.loc[above_max:, "x"].to_list() == []
+        assert df_max2.loc[:above_max, "x"].to_list() == [1, 2]

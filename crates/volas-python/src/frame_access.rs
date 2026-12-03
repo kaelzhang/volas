@@ -134,17 +134,29 @@ impl PyDataFrame {
     // slice. The user-facing usage lives in the class docstring (pyo3 implements
     // `__getitem__` as a type slot and does not surface its doc comment).
     pub(crate) fn __getitem__(
-        &mut self,
+        slf: &Bound<'_, Self>,
         py: Python<'_>,
         key: &Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
+        // label / positional slice: df[:'date'], df[1:5]
+        if let Ok(slice) = key.cast::<PySlice>() {
+            let pf = slf.try_borrow()?;
+            let out: Result<Py<PyAny>, crate::array_like::DeferredError<'_>> = (|| {
+                let pf = pf;
+                let view = pf.read()?;
+                let sel = slice_rows(&view, slice)?;
+                Ok(Py::new(py, pf.derive_rows(&view, &sel)?)?.into_any())
+            })();
+            return out.map_err(|err| err.into_pyerr(py));
+        }
+        let mut this = slf.try_borrow_mut()?;
         // Row-selecting reads (mask / slice) operate on the logical M view, so a
         // windowed frame's hidden margin is never selectable (a zero-cost borrow
         // when unbounded).
         // boolean mask (Series or numpy)
-        if let Some(mask) = bool_mask_key(key, || Ok(self.meta().labels().index()))? {
+        if let Some(mask) = bool_mask_key(key, || Ok(this.meta().labels().index()))? {
             let bits = mask.values();
-            let height = self.logical_range().1;
+            let height = this.logical_range().1;
             if bits.len() != height
                 && (key.is_instance_of::<pyo3::types::PyList>() || key.is_instance_of::<pyo3::types::PyTuple>())
             {
@@ -152,25 +164,19 @@ impl PyDataFrame {
                     "boolean index has wrong length: {} instead of {}", bits.len(), height
                 )));
             }
-            return Ok(Py::new(py, self.masked(&bits)?)?.into_any());
-        }
-        // label / positional slice: df[:'date'], df[1:5]
-        if let Ok(slice) = key.cast::<PySlice>() {
-            let view = self.read()?;
-            let sel = slice_rows(&view, slice)?;
-            return Ok(Py::new(py, self.derive_rows(&view, &sel)?)?.into_any());
+            return Ok(Py::new(py, this.masked(&bits)?)?.into_any());
         }
         // column name or directive — materialize + auto-refresh a stale cached
         // directive (O(lookback), not O(n)) on the physical frame, then present the
         // result sliced to the logical M view.
         if let Ok(name) = key.extract::<&str>() {
-            let cached = self.materialize_refresh(name)?;
-            return Ok(Py::new(py, self.present_cached(cached)?)?.into_any());
+            let cached = this.materialize_refresh(name)?;
+            return Ok(Py::new(py, this.present_cached(cached)?)?.into_any());
         }
         // list of names / directives — each entry auto-refreshes exactly like the
         // single-name form, so `df[['ma:3']]` and `df['ma:3']` stay consistent.
         if let Some(list) = applies(crate::sequence::sequence_items::<String>(key, "column labels"))? {
-            let df = self.project(&list)?;
+            let df = this.project(&list)?;
             return Ok(Py::new(py, df)?.into_any());
         }
         Err(PyKeyError::new_err(
