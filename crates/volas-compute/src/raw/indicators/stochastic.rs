@@ -150,7 +150,8 @@ fn stoch_fastk_small_window<const BOUNDED: bool, const COMPLETE: bool>(
         if !COMPLETE && missing::is_missing(c) {
             return None;
         }
-        out.set(today, fastk::<BOUNDED>(c, highest, lowest));
+        // SAFETY: `today < n`, the buffer's length.
+        unsafe { out.set(today, fastk::<BOUNDED>(c, highest, lowest)) };
         trailing += 1;
         today += 1;
     }
@@ -470,7 +471,8 @@ pub fn stochrsi_d_default_sma_with(close: &[f64], bounded: bool) -> Option<Vec<f
 
         let fastk = fastk::<true>(x, highest, lowest);
         if let Some(d) = k_mean.push(fastk) {
-            out.set(start + today, d);
+            // SAFETY: `today < tail.len() = n - start`, so the row is inside the buffer.
+            unsafe { out.set(start + today, d) };
         }
 
         trailing += 1;

@@ -113,10 +113,14 @@ impl OutBuf {
     }
 
     /// Write valid slot `i` (`warm <= i < n`) exactly once — a raw store: no bounds
-    /// check (the kernel's loop bounds guarantee `i < n`) and no `&mut` to uninitialised
-    /// memory.
+    /// check and no `&mut` to uninitialised memory.
+    ///
+    /// # Safety
+    ///
+    /// `i < n`, the length this buffer was created with. The kernel's loop bounds
+    /// must prove it; nothing checks it in a release build.
     #[inline]
-    pub(crate) fn set(&mut self, i: usize, val: f64) {
+    pub(crate) unsafe fn set(&mut self, i: usize, val: f64) {
         debug_assert!(i < self.n, "OutBuf::set out of range");
         // SAFETY: `i < n <= capacity`; `f64` is `Copy` so the uninitialised prior value
         // is not dropped.
@@ -170,7 +174,8 @@ mod tests {
     fn outbuf_set_and_finish() {
         let mut out = OutBuf::warmup(5, 2);
         for i in 2..5 {
-            out.set(i, i as f64 * 10.0);
+            // SAFETY: `i < 5`, the buffer's length.
+            unsafe { out.set(i, i as f64 * 10.0) };
         }
         let v = out.finish();
         assert!(v[0].is_nan() && v[1].is_nan());
@@ -197,8 +202,11 @@ mod tests {
     #[cfg(debug_assertions)]
     fn outbuf_catches_a_missed_slot() {
         let mut out = OutBuf::warmup(3, 0);
-        out.set(0, 1.0);
-        out.set(2, 3.0); // skip slot 1
+        // SAFETY: both rows are below the buffer's length 3.
+        unsafe {
+            out.set(0, 1.0);
+            out.set(2, 3.0); // skip slot 1
+        }
         let _ = out.finish();
     }
 

@@ -88,7 +88,8 @@ fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S]
                 if from <= first && first < end {
                     let i = first;
                     slide_row!(i, src[i], {});
-                    out.set(i, sum.mean(pf));
+                    // SAFETY: `src[i]` above proved `i < n`, the buffer's length.
+                    unsafe { out.set(i, sum.mean(pf)) };
                 }
                 let ready = from.max(first + 1);
                 if ready < end {
@@ -99,7 +100,8 @@ fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S]
                     for (offset, (&add, &drop)) in incoming.iter().zip(outgoing).enumerate() {
                         let i = ready + offset;
                         slide_row!(i, add, { sum.sub(drop); });
-                        out.set(i, sum.mean(pf));
+                        // SAFETY: `i` indexes `src[ready..end]`, so `i < n`, the buffer's length.
+                        unsafe { out.set(i, sum.mean(pf)) };
                     }
                 }
                 states.record(end - 1, n, |out| append_clean_state(out, sum, period, origin, end, start));
@@ -109,7 +111,8 @@ fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S]
             for i in start..n {
                 slide_row!(i, src[i], { if i > first { sum.sub(src[i - period]); } });
                 if i >= first {
-                    out.set(i, sum.mean(pf));
+                    // SAFETY: `i < n`, the buffer's length.
+                    unsafe { out.set(i, sum.mean(pf)) };
                 }
             }
         }

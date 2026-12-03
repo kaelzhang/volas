@@ -53,7 +53,8 @@ fn mfi_pass_rows<const BANDED: bool, S: crate::pass::StateSink>(high: &[f64], lo
     // bars (`prev_tp`), so `(high+low+close)/3` is divided exactly once per bar, and the
     // slide keeps the subtract-then-add order — bit-identical to the per-bar-flow form.
     let mut ring = vec![[0.0; 2]; period];
-    // `period + 1 <= n` and both loops keep `i < n`, so the unchecked OHLCV loads
+    // `period + 1 <= n` and both loops keep `i < n` (every span ends at most at `n`:
+    // the sealed `StateSink` schedule's contract), so the unchecked OHLCV loads
     // stay in bounds while removing checks from MFI's hot path.
     let mut prev_tp = (unsafe { *high.get_unchecked(0) }
         + unsafe { *low.get_unchecked(0) }
@@ -88,12 +89,12 @@ fn mfi_pass_rows<const BANDED: bool, S: crate::pass::StateSink>(high: &[f64], lo
     };
     let mut from = 1;
     if S::CAPTURE {
-        let mut end = states.next_end(1, n).clamp(1, n);
+        let mut end = states.next_end(1, n);
         while end <= period {
             warm(from..end, &mut sums, &mut prev_tp, &mut clean);
             states.record(end - 1, n, |out| Slide::append_components(out, sums, 0, origin + (end - 1)));
             from = end;
-            end = states.next_end(from + 1, n).clamp(from + 1, n);
+            end = states.next_end(from + 1, n);
         }
     }
     warm(from..period + 1, &mut sums, &mut prev_tp, &mut clean);
@@ -101,12 +102,13 @@ fn mfi_pass_rows<const BANDED: bool, S: crate::pass::StateSink>(high: &[f64], lo
     if !sums.iter().all(Csum::is_exact) {
         mfi_reanchor(&mut clean, &mut sums, &ring, 0);
     }
-    out.set(period, mfi_value::<true>(sums.map(|sum| sum.value())));
+    // SAFETY: `period < n`, the buffer's length (the entry guard).
+    unsafe { out.set(period, mfi_value::<true>(sums.map(|sum| sum.value()))) };
     states.record(period, n, |out| Slide::append_components(out, sums, 0, origin + period));
     let mut running = MfiLoop { out, ring, sums, prev_tp, slot: 0, clean };
     let mut from = period + 1;
     while from < n {
-        let end = states.next_end(from + 1, n).clamp(from + 1, n);
+        let end = states.next_end(from + 1, n);
         running = mfi_span::<BANDED>(running, [high, low, close, volume], flow_span, from..end);
         states.record(end - 1, n, |out| Slide::append_components(out, running.sums, 0, origin + (end - 1)));
         from = end;
@@ -135,7 +137,8 @@ fn mfi_nonfinite<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[
             Window::Bad => Some(own_sums(j + 1 - period..=j, flow)),
         };
         if let Some(sums) = sums {
-            out.set(j + 1, mfi_settled([high, low, close, volume], period, j, mfi_value::<false>(sums)));
+            // SAFETY: `j < n - 1`, so `j + 1 < n`, the buffer's length.
+            unsafe { out.set(j + 1, mfi_settled([high, low, close, volume], period, j, mfi_value::<false>(sums))) };
         }
         states.record(j + 1, n, |out| slide.append_state(out));
     }
@@ -188,7 +191,8 @@ fn mfi_span<const BANDED: bool>(running: MfiLoop, [high, low, close, volume]: [&
         if !sums.iter().all(Csum::is_exact) {
             mfi_reanchor(&mut clean, &mut sums, &ring, slot);
         }
-        out.set(i, mfi_value::<true>(sums.map(|sum| sum.value())));
+        // SAFETY: every span ends at most at `n` (the sealed schedule), so `i < n`.
+        unsafe { out.set(i, mfi_value::<true>(sums.map(|sum| sum.value()))) };
     }
     MfiLoop { out, ring, sums, prev_tp, slot, clean }
 }

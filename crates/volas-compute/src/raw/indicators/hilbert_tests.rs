@@ -289,3 +289,20 @@ fn a_forged_state_is_refused() {
     // a well-formed state still resumes
     assert!(ht_dcphase_resume(&price, 80, &dc, &mut Vec::new()).is_some());
 }
+
+#[test]
+fn a_core_span_outside_the_input_is_refused_before_a_bar_is_read() {
+    // The per-bar reads are unchecked; each span is checked once against the input.
+    let price: Vec<f64> = (0..40).map(|i| 100.0 + (i as f64).sin()).collect();
+    for bars in [PERIOD_START..price.len() + 1, PERIOD_START..price.len() + 4096, 2..PERIOD_START] {
+        let refused = std::panic::catch_unwind(|| {
+            let mut core = HtCoreState::seed::<false>(&price, PERIOD_START);
+            core.steps::<false>(&price, bars.clone(), |_, _, _| {});
+        });
+        assert!(refused.is_err(), "{bars:?}");
+    }
+    let mut core = HtCoreState::seed::<false>(&price, PERIOD_START);
+    let mut seen = 0;
+    core.steps::<false>(&price, PERIOD_START..price.len(), |_, _, _| seen += 1);
+    assert_eq!(seen, price.len() - PERIOD_START);
+}

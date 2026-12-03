@@ -257,7 +257,8 @@ pub(super) fn cdl_hikkake_raw<P: Price>(_o: &[P], h: &[P], l: &[P], c: &[P], _or
         inside = high < prev_high && low > prev_low;
         (prev_high, prev_low) = (high, low);
         if i >= 5 {
-            out.set(i, signal);
+            // SAFETY: `i` numbers the rows of `h[2..n]`, so `i < n`, the buffer's length.
+            unsafe { out.set(i, signal) };
         }
     }
     out.finish()

@@ -277,7 +277,8 @@ fn wma_with[G: RowGuard, S: crate::pass::StateSink]::[G, S](data: &[f64], period
         }
     }
     states.record(start + period - 1, len, |out| Slide::append_components(out, [sum, wsum], guard.bad(), period));
-    out.set(period - 1, if guard.clean() { wma_mean(&wsum, denom, guard.counts(false), data[..period].iter().copied()) } else { f64::NAN });
+    // SAFETY: both callers admit `1 <= period <= n`, so row `period - 1` is inside the buffer.
+    unsafe { out.set(period - 1, if guard.clean() { wma_mean(&wsum, denom, guard.counts(false), data[..period].iter().copied()) } else { f64::NAN }) };
     // Slide: dropping the oldest (weight 1) raises every retained weight by one.
     for i in period..n {
         let entering = data[i];
@@ -288,7 +289,8 @@ fn wma_with[G: RowGuard, S: crate::pass::StateSink]::[G, S](data: &[f64], period
         if !exact(&sum, &wsum) {
             reanchor(&guard, &mut sum, &mut wsum, i);
         }
-        out.set(i, if guard.clean() { wma_mean(&wsum, denom, guard.counts(false), data[i + 1 - period..=i].iter().copied()) } else { f64::NAN });
+        // SAFETY: `i < n`, the buffer's length.
+        unsafe { out.set(i, if guard.clean() { wma_mean(&wsum, denom, guard.counts(false), data[i + 1 - period..=i].iter().copied()) } else { f64::NAN }) };
         states.record(start + i, len, |out| Slide::append_components(out, [sum, wsum], guard.bad(), period));
     }
     let unguarded = guard.counts(false);
@@ -415,13 +417,14 @@ fn vwma_rows<const BANDED: bool>(close: &[f64], volume: &[f64], period: usize, o
                 }
                 [pv, vv] = reanchor(i);
             }
-            out.set(i, vwma_settled(close, volume, period, i, [pv.value(), vv.value()], vv.is_exact()));
+            // SAFETY: `i < period <= n`, the buffer's length.
+            unsafe { out.set(i, vwma_settled(close, volume, period, i, [pv.value(), vv.value()], vv.is_exact())) };
         }
         states.record(i, n, |out| Slide::append_components(out, [pv, vv], 0, origin + i + 1));
     }
     let mut start = period;
     while start < n {
-        let end = states.next_end(start + 1, n).clamp(start + 1, n);
+        let end = states.next_end(start + 1, n);
         let entering_rows = close[start..end].iter().zip(&volume[start..end]);
         let leaving_rows = close[start - period..end - period].iter().zip(&volume[start - period..end - period]);
         for (offset, ((&c, &v), (&old_close, &old_volume))) in entering_rows.zip(leaving_rows).enumerate() {
@@ -442,7 +445,8 @@ fn vwma_rows<const BANDED: bool>(close: &[f64], volume: &[f64], period: usize, o
                 }
                 [pv, vv] = reanchor(i);
             }
-            out.set(i, vwma_settled(close, volume, period, i, [pv.value(), vv.value()], vv.is_exact()));
+            // SAFETY: `i` indexes `close[start..end]`, so `i < n`, the buffer's length.
+            unsafe { out.set(i, vwma_settled(close, volume, period, i, [pv.value(), vv.value()], vv.is_exact())) };
         }
         states.record(end - 1, n, |out| Slide::append_components(out, [pv, vv], 0, origin + end));
         start = end;
@@ -463,7 +467,8 @@ fn vwma_nonfinite(close: &[f64], volume: &[f64], period: usize, origin: usize, m
     states.restart();
     // A non-finite bar entered: window-local careful path (see `crate::guard`).
     crate::guard::window_sums_pass(n, period, Order::AddDrop, origin, |i| vwma_terms(close[i], volume[i]), |i, s| {
-        out.set(i, vwma_settled(close, volume, period, i, s, false));
+        // SAFETY: `window_sums_pass` emits rows below its `n`, the buffer's length.
+        unsafe { out.set(i, vwma_settled(close, volume, period, i, s, false)) };
     }, states);
     out.finish()
 }
