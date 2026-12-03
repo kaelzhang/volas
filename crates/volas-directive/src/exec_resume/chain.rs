@@ -165,7 +165,8 @@ fn evaluate(df: &DataFrame, node: &Ast, marks: &[usize], seal: bool) -> volas_co
     let l = h.min(plan.span);
     let prior_l = h.saturating_sub(1).min(plan.span);
     let mut frame = df.clone();
-    let (mut after, mut before) = (Some(vec![l as f64]), Some(vec![prior_l as f64]));
+    let mut after = Some(vec![l as f64]);
+    let mut before = (prior_l != 0).then(|| vec![prior_l as f64]);
     let mut points = super::state::FramedPoints::with_capacity(marks.len(), 1);
     for &end in marks { points.push(end, &[end.min(plan.span) as f64]); }
     for (k, own) in plan.nodes.iter().enumerate() {

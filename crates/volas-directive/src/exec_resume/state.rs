@@ -100,7 +100,10 @@ impl<'a> Node<'a> {
     fn of(&self, cmd: &BoundCommand) -> bool {
         let recursive = cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
         self.header_of(cmd, recursive) && kernel_admits(cmd, self.kernel)
-            && (!recursive || (0..8).filter_map(|slot| self.tail(slot)).flatten().all(|x| x.is_finite()))
+            && (!recursive || self.complete_tail())
+    }
+    fn complete_tail(&self) -> bool {
+        (0..8).filter_map(|slot| self.tail(slot)).flatten().all(|x| x.is_finite())
     }
     fn offset(&self, slot: usize) -> Option<usize> {
         (self.mask & (1 << slot) != 0).then(|| 6 + self.kernel.len() + self.reach * (self.mask & ((1 << slot) - 1)).count_ones() as usize)
@@ -347,22 +350,31 @@ pub(super) fn resume(
     if recursive && prev.kernel.is_empty() {
         let (gather, rows) = gathered(df, cmd, &ops, &prev, local)?;
         if rows.is_empty() {
+            if !prev.complete_tail() { return None; }
             out.resize(at + end - from, f64::NAN);
             return Some(next);
         }
         let values = crate::complete::into_f64(crate::exec::execute_inputs(&gather, cmd).ok()?);
         let kernel = super::initial_state::state_of(&gather, cmd).unwrap_or_default();
+        let next = capture_read(&gather, cmd, gather.len(), kernel, true)?;
         out.resize(at + end - from, f64::NAN);
         for (row, value) in rows.into_iter().zip(values.iter().skip(prev.count)) { out[at + row - local] = *value; }
-        return capture_read(&gather, cmd, gather.len(), kernel, true);
+        return Some(next);
     }
     let kernel = if prev.in_place(&ops, local, ops.len(), recursive) {
         run(&ops, prev.kernel, local, out)?
     } else {
-        out.truncate(at);
         let (gather, rows) = gathered(df, cmd, &ops, &prev, local)?;
         let mut values = Vec::new();
-        let kernel = if rows.is_empty() { prev.kernel.to_vec() } else { run(&gather, prev.kernel, prev.count, &mut values)? };
+        let kernel = if rows.is_empty() {
+            // An empty tail still goes through the command's kernel admission.
+            // Keep the original cursor since no complete row was consumed.
+            validate_idle_batch(df, cmd, &prev, gather.origin())?;
+            out.resize(at + end - from, f64::NAN);
+            return Some(next);
+        } else {
+            run(&gather, prev.kernel, prev.count, &mut values)?
+        };
         out.resize(at + end - from, f64::NAN);
         for (row, value) in rows.into_iter().zip(values) { out[at + row - local] = value; }
         kernel
@@ -433,16 +445,11 @@ pub(super) fn planned_step(
         missing |= volas_compute::missing::is_missing(buf[count]);
         k += 1;
     }
-    if recursive && missing { scratch.fill(0.0); return Some(f64::NAN); }
-    if recursive && prev.kernel.is_empty() { scratch.fill(0.0); return None; }
-    let mut views = [None; 8];
-    let mut k = 0;
-    for (slot, view) in views.iter_mut().enumerate() {
-        if prev.mask & (1 << slot) != 0 {
-            *view = Some(&scratch[k * prev.stride..k * prev.stride + count + 1]);
-            k += 1;
-        }
+    if recursive && missing {
+        return missing_step(cmd, &prev, stored, scratch);
     }
+    if recursive && prev.kernel.is_empty() { scratch.fill(0.0); return None; }
+    let views = prev.step_views(scratch);
     let kernel = &mut stored[6..6 + prev.kernel.len()];
     let value = if recursive {
         super::scalar::step_of(&views, cmd.name, cmd.sub, cmd.args, prev.kernel, count, kernel)
@@ -462,6 +469,54 @@ pub(super) fn planned_step(
     }
     scratch.fill(0.0);
     Some(value)
+}
+
+// Use the same decoder as a normal continuation without advancing the recurrence.
+#[cold]
+#[inline(never)]
+fn validate_idle_batch(df: &DataFrame, cmd: &BoundCommand, prev: &Node<'_>, origin: usize) -> Option<()> {
+    if !prev.complete_tail() { return None; }
+    if cmd.name == "mavp" {
+        return kernel_admits(cmd, prev.kernel).then_some(());
+    }
+    let views = std::array::from_fn(|slot| prev.tail(slot));
+    let ops = Operands::borrowed(df, cmd.series, 0, views).with_origin(origin);
+    super::resume::resume_rows(&ops, cmd, prev.kernel, prev.count, &mut Vec::new(), super::prefix::Use::Values)?;
+    Some(())
+}
+
+impl Node<'_> {
+    #[inline]
+    fn step_views<'b>(&self, scratch: &'b [f64]) -> [Option<&'b [f64]>; 8] {
+        let mut views = [None; 8];
+        let mut k = 0;
+        for (slot, view) in views.iter_mut().enumerate() {
+            if self.mask & (1 << slot) != 0 {
+                *view = Some(&scratch[k * self.stride..k * self.stride + self.count + 1]);
+                k += 1;
+            }
+        }
+        views
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn missing_step(cmd: &BoundCommand, prev: &Node<'_>, stored: &mut [f64], scratch: &mut [f64]) -> Option<f64> {
+    if !prev.complete_tail() { return None; }
+    if !prev.kernel.is_empty() {
+        // The scalar decoder is allocation-free. Repeat the last complete input
+        // in scratch, then discard the trial update: a missing row advances nothing.
+        for slot in scratch.chunks_exact_mut(prev.stride) {
+            slot[prev.count] = slot[..prev.count].last().copied().unwrap_or(0.0);
+        }
+        let views = prev.step_views(scratch);
+        let kernel = prev.kernel_mut(stored);
+        super::scalar::step_of(&views, cmd.name, cmd.sub, cmd.args, prev.kernel, prev.count, kernel)?;
+        kernel.copy_from_slice(prev.kernel);
+    }
+    scratch.fill(0.0);
+    Some(f64::NAN)
 }
 
 /// Locate a node and its ring without exposing framing to the plan executor.

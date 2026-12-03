@@ -73,7 +73,7 @@ pub(super) fn resume_carried(
 #[inline(never)]
 fn restart_deferred(df: &DataFrame, node: &Ast, state: &[f64], rows: std::ops::Range<usize>) -> Option<(Column, Vec<f64>)> {
     let end = rows.end.min(df.height());
-    if rows.start > end { return None; }
+    if rows.start > end || !super::state::admits(node, state) { return None; }
     if let Some(result) = super::prefix::admit(df, node, state, rows.start..end) {
         return Some(result);
     }
@@ -146,7 +146,7 @@ fn step_window(
 }
 
 /// Appends the bound command's rows `[from_row, ops.len())` to `out` and returns its state.
-fn resume_rows(
+pub(super) fn resume_rows(
     ops: &Operands,
     cmd: &BoundCommand,
     prev_state: &[f64],

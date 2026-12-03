@@ -546,12 +546,16 @@ impl DataFrame {
         Ok(())
     }
 
-    /// A bulk fold's validation frame: only the forming data row is copied, but
-    /// the original historical dtype constraints still apply. Older visible rows
-    /// have these same data dtypes; cached values and their computation are unused.
+    /// Stage a bulk fold on the forming row at its original absolute position.
+    /// Keep the schema and the historical inputs that constrain writes. Cached
+    /// cursors and their intermediate checkpoints are only updated on the real
+    /// frame when it commits the staged data rows through [Self::append].
     pub fn forming_fold_probe(&self) -> DataFrame {
-        let mut probe = self.data_rows(self.height.saturating_sub(1), self.height);
+        let mut probe = self.view_rows(self.height.saturating_sub(1), self.height);
         probe.lead = self.lead.clone();
+        for (name, meta) in &mut probe.computed {
+            meta.checkpoint.clone_from(&self.computed[name].checkpoint);
+        }
         probe
     }
 

@@ -395,11 +395,9 @@ impl PyDataFrame {
     /// ([`DataFrame::admit_data_rows`]: no cached or unknown column, matching index
     /// awareness, values converted losslessly, a data column a bar lacks a missing
     /// value), so the open period, the fold and the refold read one complete bar
-    /// whatever the append form left out. Several bars are then folded once on a probe
-    /// holding the forming row and the destination's historical dtype constraints,
-    /// so a failure in a later bar is found before the frame is touched. Each step
-    /// validates against that destination in column order, before committing the
-    /// aggregate, checkpoints, frame row and admitted open-period bar.
+    /// whatever the append form left out. Several bars are folded on a staged
+    /// suffix. The destination admits the whole suffix before it publishes the
+    /// rows. Then the staged open period and its checkpoints are installed.
     pub(crate) fn fold_append(&mut self, fine: &DataFrame) -> PyResult<()> {
         let fine_ts: &[i64] = match fine.index().kind() {
             IndexKind::Datetime(v, _) => v.as_slice(),
@@ -418,26 +416,46 @@ impl PyDataFrame {
         // Admitted before the order is judged: an instant and a wall clock do not compare.
         let mut plan = self.tf.as_mut().unwrap().fold_plan.take();
         let tfs = self.tf.as_ref().unwrap();
-        let bars = volas_core::FoldLayout::admit_cached(&mut plan, &self.inner, fine, |n| tfs.cumulators.agg_for(n).as_combine_op()).map_err(pyerr)?;
-        if bars.rows().height() > 1 {
-            // the forming row's data columns only: what the fold reads and writes
-            let mut probe = PyDataFrame {
-                inner: self.inner.forming_fold_probe(),
-                tf: self.tf.clone(),
-                window: None,
-            };
-            let mut probe_plan = None;
-            let probe_bars = volas_core::FoldLayout::admit_cached(&mut probe_plan, &probe.inner, bars.rows(), |n| probe.tf.as_ref().unwrap().cumulators.agg_for(n).as_combine_op()).map_err(pyerr)?;
-            probe.fold_bars(&probe_bars).map_err(|e| fold_order_error(&self.inner, self.tf.as_ref().unwrap(), fine_ts, e))?;
-        }
-        let result = self.fold_bars(&bars);
+        let bars = match volas_core::FoldLayout::admit_cached(
+            &mut plan, &self.inner, fine, |n| tfs.cumulators.agg_for(n).as_combine_op(),
+        ) {
+            Ok(bars) => bars,
+            Err(error) => {
+                self.tf.as_mut().unwrap().fold_plan = plan;
+                return Err(pyerr(error));
+            }
+        };
+        let result = if bars.rows().height() > 1 {
+            self.fold_batch(&bars)
+        } else {
+            self.fold_bars::<false>(&bars).map(|_| ())
+        };
         self.tf.as_mut().unwrap().fold_plan = plan;
         result.map_err(|e| fold_order_error(&self.inner, self.tf.as_ref().unwrap(), fine_ts, e))
     }
 
+    #[cold]
+    #[inline(never)]
+    fn fold_batch(&mut self, bars: &volas_core::AdmittedBars<'_, '_>) -> PyResult<()> {
+        let mut staged = Self {
+            inner: self.inner.forming_fold_probe(),
+            tf: self.tf.clone(),
+            window: None,
+        };
+        let first = staged.inner.height();
+        let replaced = staged.fold_bars::<true>(bars)?;
+        let suffix = staged.inner.data_rows(if replaced { 0 } else { first }, staged.inner.height());
+        drop(staged.inner);
+        self.inner.append(&suffix).map_err(pyerr)?;
+        self.tf = staged.tf;
+        Ok(())
+    }
+
     /// Fold admitted bars of the frame's data columns, in time order (see
-    /// [`fold_append`](Self::fold_append)), one by one.
-    fn fold_bars(&mut self, admitted: &volas_core::AdmittedBars<'_, '_>) -> PyResult<()> {
+    /// [`fold_append`](Self::fold_append)), one by one. A staged batch also
+    /// reports whether it changed the original forming row.
+    #[inline(never)]
+    fn fold_bars<const TRACK_REPLACEMENT: bool>(&mut self, admitted: &volas_core::AdmittedBars<'_, '_>) -> PyResult<bool> {
         let bars = admitted.rows();
         let PyDataFrame { inner, tf, window: _ } = self;
         let tfs = tf.as_deref_mut().expect("fold_append on a plain frame");
@@ -454,6 +472,7 @@ impl PyDataFrame {
             IndexKind::Datetime(_, tz) => tz.clone(),
             _ => bars.index().tz(), // LCOV_EXCL_LINE (a tf frame's index is datetime)
         };
+        let mut replaced = false;
         for i in 0..fine_ts.len() {
             // A period is identified by its start on the frame's grid.
             let proof = admitted.bar(i).map_err(pyerr)?;
@@ -490,6 +509,7 @@ impl PyDataFrame {
                 tfs.refold_next = false;
                 continue;
             }
+            if TRACK_REPLACEMENT && i == 0 { replaced = true; }
             let open = tfs.open.as_mut().unwrap();
             let rebuilt = if tfs.aggregate.is_none() {
                 PeriodAggregate::new(open, &tfs.cumulators, frame, &tz).ok()
@@ -538,7 +558,7 @@ impl PyDataFrame {
             tfs.open_key = Some(key);
             tfs.refold_next = false;
         }
-        Ok(())
+        Ok(replaced)
     }
 }
 

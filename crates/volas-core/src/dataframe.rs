@@ -347,8 +347,13 @@ impl DataFrame {
     /// keeps the rows of a frame through [`DataFrame::new`].
     /// Returns an overflow error if the exclusive end `origin + height` cannot fit
     /// in a `usize`, or exceeds 2^53 for a frame with cached directives.
+    /// Changing the origin of a frame that keeps a lead or cached directives
+    /// returns a value error. Their history is tied to this frame's positions.
     pub fn with_origin(mut self, origin: usize) -> Result<Self> {
         crate::index::admit_origin(origin, self.height, self.first_computed.is_some())?;
+        if origin != self.origin && (self.first_computed.is_some() || self.lead.is_some()) {
+            return Err(VolasError::Value("cannot change the origin of a frame with cached directives or retained leading rows".into()));
+        }
         self.origin = origin;
         Ok(self)
     }

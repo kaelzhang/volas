@@ -13,7 +13,7 @@
 
 它**不是**通用 pandas 替代品，而是一个窄而快、专服务于 K 线 / OHLCV 工作流的 DataFrame：append 一根新 bar，指标列保持缓存，只刷新受影响的尾部。
 
-**volas** 同时也是一个 Rust [crate](crates/volas/README.zh-CN.md)，它的数据模型、受检写入与 directive API 见该指南。[Rust 续算规则](docs/indicator-inputs.md#rust-indicator-continuations)介绍非法状态的处理方式和指令标量步进的可复用工作区。
+**volas** 同时也是一个 Rust [crate](crates/volas/README.zh-CN.md)，它的数据模型、受检写入与 directive API 见该指南。请在缓存指令或保留前导历史前设置帧的原点。[Rust 续算规则](docs/indicator-inputs.md#rust-indicator-continuations)介绍非法状态的处理方式和指令标量步进的可复用工作区。
 
 <!-- doc-example: setup
 bars = DataFrame({name: df[name].to_numpy() for name in df.columns})
@@ -379,7 +379,7 @@ df.append({'time_key': ts, 'open': o, 'high': h, 'low': l, 'close': c, 'volume':
 
 dict 中没有给出的数据列，就是这根 bar 在该列上的缺失值，与 `DataFrame` / `Row` 形态的 bar 完全一致；出现未知 key 则报错。缓存的指标列无需提供——它们会自动补齐并刷新。
 
-如果调用者是一个**带 tf**的 DataFrame（用 `time_frame` 构建的，或者 `cumulate` 的结果），`append` 会把细 bar **折叠**进当前未收口的周期，用累积结果**替换最后一行**。重发最新一根细 bar 会替换该 bar，较早的时间戳会抛出 `ValueError`。落在之后周期的 bar 会开启新的一行。参见[实时累积](#实时累积一个-tf-aware-dataframe)。
+如果调用者是一个**带 tf**的 DataFrame（用 `time_frame` 构建的，或者 `cumulate` 的结果），`append` 会把细 bar **折叠**进当前未收口的周期，用累积结果**替换最后一行**。重发最新一根细 bar 会替换该 bar，较早的时间戳会抛出 `ValueError`。落在之后周期的 bar 会开启新的一行。一次追加多根细 bar 时，任一根被拒绝，整批均不写入，帧和未收口周期保持原样。参见[实时累积](#实时累积一个-tf-aware-dataframe)。
 
 `append` 是惰性的：它不会重算新行上的指标列。这些列会保持过期（stale），直到对指标**列**的读取刷新它们，或调用 `df.fulfill()`（见下文）。
 

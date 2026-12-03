@@ -57,3 +57,11 @@ fn rebasing_a_cached_frame_cannot_bypass_position_admission() {
     frame.set_computed_column("signal", Column::f64(vec![2.]), Arc::new(()), reach()).unwrap();
     assert!(matches!(frame.with_origin(1usize << 53), Err(volas_core::VolasError::Overflow(_))));
 }
+
+#[test]
+fn a_cached_frame_keeps_its_origin() {
+    let mut frame = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.])], None).unwrap();
+    frame.set_computed_column("signal", Column::f64(vec![2.]), Arc::new(()), reach()).unwrap();
+    assert_eq!(frame.clone().with_origin(frame.origin()).unwrap().origin(), 0);
+    assert!(matches!(frame.with_origin(1), Err(volas_core::VolasError::Value(_))));
+}
