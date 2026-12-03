@@ -9,6 +9,8 @@ contradict is checked by the step that meets them: it declines, and the column i
 recomputed from the rows the frame holds — never a panic, never a wrong value.
 """
 
+import time
+
 import numpy as np
 import pytest
 
@@ -181,3 +183,50 @@ def test_a_recursive_ratio_refuses_malformed_checkpoint_scales(directive, scales
             bad[pos] = invalid
             with pytest.raises(ValueError, match=f'{NOT_OWN}: "state" of the cached column'):
                 volas_rs._unpickle(tampered(df, bad))
+
+
+@pytest.mark.parametrize(('directive', 'scale_slot', 'tail_kind', 'expected'), [
+    ('natr:2', 1, 'flat', 0.0),
+    ('kcw:3,2,1', 1, 'flat', 0.0),
+    ('ppo:3,4,1', -1, 'zero', float('inf')),
+])
+def test_a_maximum_scale_recursive_ratio_appends_in_bounded_work(directive, scale_slot, tail_kind, expected):
+    """A crafted checkpoint carrying the maximum DecayScale (2147483136) must do O(1) work per row."""
+    df = frame(directive)
+    words = words_of(df)
+    kernel_len = int(words[0])
+    pos = HEADER + (scale_slot if scale_slot >= 0 else kernel_len + scale_slot)
+    assert words[pos] == 0.0
+    words[pos] = 2_147_483_136.0
+    back = volas_rs._unpickle(tampered(df, words))
+
+    rows = 1000
+    if tail_kind == 'flat':
+        price = np.full(rows, float(CLOSE[-1]))
+        tail = DataFrame({'close': price, 'high': price, 'low': price}, index=list(range(N, N + rows)))
+    else:
+        zeros = np.zeros(rows)
+        tail = DataFrame({'close': zeros, 'high': zeros, 'low': zeros}, index=list(range(N, N + rows)))
+
+    start = time.process_time()
+    back.append(tail)
+    got = back[directive].to_numpy()[N:]
+    elapsed = time.process_time() - start
+    # Unbounded shift loops ~2.15M times per row (~2.5-4.7s CPU in release for 1000 rows).
+    assert elapsed < 0.5, f'{directive}: {elapsed:.3f}s CPU for {rows} rows at max scale'
+    np.testing.assert_array_equal(got, np.full(rows, expected))
+
+
+def test_a_maximum_scale_trix_scale_switch_row_is_bounded_and_exact():
+    df = frame('trix:3')
+    words = words_of(df)
+    pos = HEADER + 3
+    assert words[pos] == 0.0
+    words[pos] = 2_147_483_136.0
+    back = volas_rs._unpickle(tampered(df, words))
+    start = time.process_time()
+    back.append(one_more(df))
+    got = back['trix:3'].to_numpy()[-1]
+    elapsed = time.process_time() - start
+    assert elapsed < 0.2, f'trix:3 scale-switch row took {elapsed:.3f}s CPU'
+    assert got == float('inf')

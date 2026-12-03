@@ -913,6 +913,10 @@ mod tests {
         assert_eq!(shift(1.0, 2000), f64::INFINITY);
         assert_eq!(shift(2f64.powi(1000), -2000), 2f64.powi(-1000));
         assert_eq!(shift(2f64.powi(-1000), 2000), 2f64.powi(1000));
+        assert_eq!(shift(1.0, i32::MAX), f64::INFINITY);
+        assert_eq!(shift(-1.0, i32::MAX), f64::NEG_INFINITY);
+        assert_eq!(shift(1.0, i32::MIN).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(shift(-1.0, i32::MIN).to_bits(), (-0.0_f64).to_bits());
         assert_eq!((exponent(1.0), exponent(-3.0), exponent(f64::MAX), exponent(5e-324)), (0, 1, 1023, -1023));
         let mut total = Total::of(f64::MAX);
         total.add(f64::MAX);

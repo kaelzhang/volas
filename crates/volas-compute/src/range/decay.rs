@@ -25,6 +25,13 @@ pub(crate) fn peak(values: &[f64]) -> f64 {
 
 /// A positive exponent means the stored word is larger than the physical
 /// value by that power of two. Zero is ordinary price units.
+///
+/// Scales legitimately exceed the single-`f64` exponent range (~2099 bits) on
+/// long flat/zero runs because self-ratios (TRIX, TSI, SMI, Mass Index) and
+/// paired-scale ratios (KCW, PPO) cancel their common decay to stay finite.
+/// Admission and growth therefore share the `i32` block ceiling (`0..=i32::MAX`
+/// multiples of `BLOCK`); `volas_core::float::shift` owns the O(1) saturation
+/// bound when projecting back to `f64`, and `Wide` carries an `i64` exponent.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct DecayScale(i32);
 
@@ -94,9 +101,7 @@ impl DecayScale {
         if self == from || value == 0.0 || !value.is_finite() {
             value
         } else {
-            // No nonzero finite f64 can survive a shift of more than 2098 bits
-            // in either direction. Bound the work even for a very old state.
-            shift(value, (self.0 - from.0).clamp(-2098, 2098))
+            shift(value, self.0 - from.0)
         }
     }
 
@@ -179,5 +184,27 @@ impl<const N: usize> RatioState<N> {
         } else {
             self.stages.words = step(self.stages.words, self.scale.input(input));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DecayScale;
+
+    #[test]
+    fn convert_saturates_f64_max_to_signed_zero_past_2098_bits() {
+        let scale = DecayScale::decode(2560.0).unwrap();
+        assert_eq!(DecayScale::PLAIN.convert(f64::MAX, scale).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(DecayScale::PLAIN.convert(-f64::MAX, scale).to_bits(), (-0.0_f64).to_bits());
+    }
+
+    #[test]
+    fn wide_at_max_decay_scale_keeps_relative_ratios_exact() {
+        let max = DecayScale::decode(2_147_483_136.0).unwrap();
+        assert_eq!(
+            max.wide(2.0_f64.powi(-800)).div(max.wide(2.0_f64.powi(-600))).value(),
+            2.0_f64.powi(-200),
+        );
+        assert!(max.for_group(2.0_f64.powi(-950), false, 0.0) == max);
     }
 }
