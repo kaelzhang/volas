@@ -240,8 +240,8 @@ fn money_flow_location_plain(high: f64, low: f64, close: f64) -> f64 {
 /// expose a close that rounded away in both distances.
 #[cold]
 #[inline(never)]
-fn money_flow_location_wide(high: f64, low: f64, close: f64) -> crate::range::Wide {
-    use crate::range::{Wide, wide_average};
+fn money_flow_location_wide(high: f64, low: f64, close: f64) -> volas_core::float::Wide {
+    use volas_core::float::{Wide, wide_average};
     let twice_close = Wide::new(close, 1);
     wide_average([twice_close, Wide::of(-high), Wide::of(-low)].into_iter(), 1)
 }
@@ -282,17 +282,20 @@ fn money_flow_exception(high: f64, low: f64, close: f64, volume: f64, range: f64
 #[inline]
 pub(super) fn money_flow_volume(high: f64, low: f64, close: f64, volume: f64) -> f64 {
     let value = money_flow_plain(high, low, close, volume);
-    if value.is_finite() { value } else { money_flow_wide(high, low, close, volume) }
+    if value.is_finite() { value } else { money_flow_wide(high, low, close, volume).value() }
 }
 
 /// Recompute the close location and range independently, keeping their
 /// exponents through division and volume scaling.
 #[cold]
 #[inline(never)]
-fn money_flow_wide(high: f64, low: f64, close: f64, volume: f64) -> f64 {
-    if missing::any_of(&[high, low, close, volume]) { return f64::NAN; }
-    let range = crate::range::Wide::difference(high, low);
-    money_flow_location_wide(high, low, close).div(range).mul(crate::range::Wide::of(volume)).value()
+pub(super) fn money_flow_wide(high: f64, low: f64, close: f64, volume: f64) -> volas_core::float::Wide {
+    use volas_core::float::Wide;
+
+    if missing::any_of(&[high, low, close, volume]) { return Wide::of(f64::NAN); }
+    if high <= low { return Wide::of(0.0); }
+    let range = Wide::difference(high, low);
+    money_flow_location_wide(high, low, close).div(range).mul(Wide::of(volume))
 }
 
 /// Chaikin Accumulation/Distribution line (TA-Lib AD): the running total of each

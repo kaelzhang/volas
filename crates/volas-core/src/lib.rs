@@ -12,6 +12,8 @@ pub mod datetime;
 pub mod decimal;
 pub mod dtype;
 pub mod error;
+#[doc(hidden)]
+pub mod float;
 pub mod fxhash;
 pub mod index;
 pub mod isa;

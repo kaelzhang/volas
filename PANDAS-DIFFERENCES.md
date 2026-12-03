@@ -800,7 +800,8 @@ The window API is pandas-aligned and differential-tested method by method
   sum of its present values (`math.fsum`), however the window was reached: an
   outlier that has left the window leaves no trace, even two of different magnitudes
   (`[1.1, 1e35, 1e20, 1.3, 2.7, 3.1, 4.9]`, `rolling(4).sum()` ends at `12.0`). A mean
-  is that exact sum over the count. An expanding window keeps every value, so once
+  is that exact sum over the count. Window sums retain small terms through
+  cancellation after an intermediate overflow. An expanding window keeps every value, so once
   its exact sum needs more than two words (an extreme value far from the rest's
   magnitude) each later row is summed exactly the slow way, at several times the
   per-row cost of the compensated add. pandas's Kahan-compensated running sum keeps one
@@ -823,11 +824,12 @@ The window API is pandas-aligned and differential-tested method by method
   pandas 3.0.3 returns `nan`, `inf` or `0.0` for values near `1e±160`
   (`kurt` already near `1e±80`). The covariance window also recovers when
   the sum of deviation products overflows before division by its degrees of
-  freedom. See [centred moments](docs/indicator-inputs.md#centred-moments).
+  freedom. Whole-column covariance retains small cross products after larger
+  terms cancel. See [centred moments](docs/indicator-inputs.md#centred-moments).
 - **Whole-column reductions keep infinities as values and skip NaN.** Variance is NaN with an infinite input, and covariance is NaN if an infinity remains after dropping NaN pairs.
   `quantile` returns an infinite endpoint at an exact rank, and returns its sign when interpolating with one infinity or two matching infinities. Opposite infinities yield NaN.
 - **A correlation does not depend on its inputs' scale and stays within `[-1, 1]`.**
-  `Series.corr`, `rolling(...).corr`, `expanding(...).corr` and `ewm(...).corr` recover near the float range limits and clamp the rounded ratio. Whole-column, rolling and expanding correlation can recover underflowed cross products even with normal variances.
+  `Series.corr`, `rolling(...).corr`, `expanding(...).corr` and `ewm(...).corr` recover near the float range limits and clamp the rounded ratio. Whole-column, rolling and expanding correlation retain small cross products through cancellation and can recover underflowed cross products even with normal variances.
   EWM distinguishes a nonconstant series whose variance rounds to zero from a constant series with undefined correlation. Very small recursive `alpha` can yield a nonzero standard deviation and a defined correlation even when the variance rounds to zero. `bias=False` applies the correction at the wider scale.
   pandas 3.0.3's window correlations can return `0.0` (`rolling`, values near `1e100`), `inf` (near `1e-100`) or `nan` (near `1e160`) there.
 - **EWM means and unbiased moments hold the previous result across missing rows.** With `ignore_na=False` the next observation uses the decayed old weights even when they fall below float64 range. A large prior mean can therefore still contribute after a long gap.

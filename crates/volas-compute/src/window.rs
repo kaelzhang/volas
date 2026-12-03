@@ -17,7 +17,8 @@ pub use ewm::{ewm_corr, ewm_cov, ewm_mean, ewm_std, ewm_var};
 pub use params::{validate_alpha, validate_window, WindowError};
 use params::{validate_pair, validate_quantile, validate_rank};
 
-use crate::accum::{comoment, square_terms, Csum, Exact};
+use volas_core::float::Exact;
+use crate::accum::{comoment, square_terms, Csum};
 use std::collections::HashMap;
 
 /// The trailing window over `i`: `[start, i]`.
@@ -148,7 +149,7 @@ fn present_sums_at<const K: usize>(
             }
         }
         if let Some(e) = &expansion {
-            sums = std::array::from_fn(|j| e[j].to_csum());
+            sums = std::array::from_fn(|j| Csum::from_exact(&e[j]));
         }
         out.push(if count >= min_periods { read(i, &sums, count) } else { f64::NAN });
     }
@@ -683,23 +684,18 @@ pub fn cov(x: &[f64], y: &[f64], window: usize, min_periods: usize, ddof: usize)
             .map(|(a, b)| (a - mx) * (b - my))
             .sum::<f64>()
             / (n - ddof as f64);
-        if cov.is_finite() { cov } else { cov_wide(bx, by, mx, my, dof) }
+        if cov.is_finite() { cov } else { cov_wide(bx, by, dof) }
     }))
 }
 }
 
 #[cold]
 #[inline(never)]
-fn cov_wide(x: &[f64], y: &[f64], mx: f64, my: f64, dof: usize) -> f64 {
-    use crate::range::{wide_mean, Wide};
-
+fn cov_wide(x: &[f64], y: &[f64], dof: usize) -> f64 {
     if is_constant(x) || is_constant(y) {
         return 0.0;
     }
-    let terms = x.iter().zip(y).map(|(&a, &b)| {
-        Wide::difference(a, mx).mul(Wide::difference(b, my))
-    });
-    wide_mean(terms, dof)
+    volas_core::stats::covariance_wide(x.iter().copied().zip(y.iter().copied()), x.len(), dof)
 }
 
 volas_core::fma_dispatch! {
@@ -766,7 +762,7 @@ pub fn ewm_sum(data: &[f64], alpha: f64, ignore_na: bool, min_periods: usize) ->
 #[cold]
 #[inline(never)]
 fn ewm_sum_recover(data: &[f64], decay: f64, ignore_na: bool, minimum: usize, out: &mut [f64]) {
-    use crate::range::Wide;
+    use volas_core::float::Wide;
 
     let wide_decay = Wide::of(decay);
     let mut wide = Wide::of(0.0);

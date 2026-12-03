@@ -732,7 +732,7 @@ fn mama_step<const CAREFUL: bool, const FOLLOW: bool>(
     if CAREFUL {
         average.rescale(price_today, b.lowered);
     }
-    let price = if CAREFUL { crate::range::shift(price_today, -average.scale) } else { price_today };
+    let price = if CAREFUL { volas_core::float::shift(price_today, -average.scale) } else { price_today };
     average.mama = Weighted::new(alpha).plain(average.mama, price);
     if FOLLOW {
         average.fama = Weighted::new(0.5 * alpha).plain(average.fama, average.mama);
@@ -753,13 +753,13 @@ impl MamaState {
     #[cold]
     fn rescale(&mut self, price: f64, core_scale: i32) {
         let magnitude = self.mama.abs().max(self.fama.abs());
-        let top = crate::range::shift(magnitude, self.scale).max(price.abs());
+        let top = volas_core::float::shift(magnitude, self.scale).max(price.abs());
         let scale = if top != 0.0 && top < PRICE_LOW { -64 }
             else if core_scale > 0 || top > PRICE_HIGH { 64 } else { 0 };
         if scale != self.scale {
             let change = self.scale - scale;
-            self.mama = crate::range::shift(self.mama, change);
-            self.fama = crate::range::shift(self.fama, change);
+            self.mama = volas_core::float::shift(self.mama, change);
+            self.fama = volas_core::float::shift(self.fama, change);
             self.scale = scale;
         }
     }
@@ -767,7 +767,7 @@ impl MamaState {
     #[inline]
     fn value(&self, following: bool) -> f64 {
         let value = if following { self.fama } else { self.mama };
-        if self.scale == 0 { value } else { crate::range::shift(value, self.scale) }
+        if self.scale == 0 { value } else { volas_core::float::shift(value, self.scale) }
     }
 
     fn words(&self) -> [f64; Self::WORDS] {

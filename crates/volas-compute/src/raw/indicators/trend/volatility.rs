@@ -435,7 +435,7 @@ pub fn kcw_value(ema: f64, atr: f64, mult: f64) -> f64 {
 #[cold]
 #[inline(never)]
 fn kcw_value_wide(ema: f64, atr: f64, mult: f64) -> f64 {
-    use range::Wide;
+    use volas_core::float::Wide;
     Wide::of(atr).mul(Wide::new(mult, 1)).div(Wide::of(ema)).value()
 }
 

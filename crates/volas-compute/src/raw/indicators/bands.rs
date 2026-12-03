@@ -112,8 +112,8 @@ fn accband_edge<const BOUNDED: bool>(high: f64, low: f64, upper: bool) -> f64 {
     base * factor
 }
 
-fn accband_wide(high: f64, low: f64, upper: bool) -> crate::range::Wide {
-    use crate::range::Wide;
+fn accband_wide(high: f64, low: f64, upper: bool) -> volas_core::float::Wide {
+    use volas_core::float::Wide;
     let (base, factor) = accband_base_factor::<false>(high, low, upper);
     let value = base * factor;
     if value.is_finite() { Wide::of(value) } else { Wide::of(base).mul(Wide::of(factor)) }
@@ -288,7 +288,7 @@ pub fn accbands_band_step(
     }
     let value = kernels::sma_internal_step(period, row, |j| accband_edge::<false>(high[j], low[j], upper), state, next)?;
     Some(if value.is_finite() || row + 1 < period { value } else {
-        crate::range::wide_mean((row + 1 - period..=row).map(|i| accband_wide(high[i], low[i], upper)), period)
+        volas_core::float::wide_mean((row + 1 - period..=row).map(|i| accband_wide(high[i], low[i], upper)), period)
     })
 }
 }

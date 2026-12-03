@@ -1,6 +1,7 @@
 //! ASI, Wilder's Accumulative Swing Index: the swing increment and its running total.
 
-use crate::{pass::StateSink, range::Wide};
+use crate::pass::StateSink;
+use volas_core::float::Wide;
 
 /// One Wilder Swing Index increment: `SI = 50·(N/R)·(K/T)`, or zero where R is zero.
 /// An overflowing divisor can hide the problem by producing a finite zero.

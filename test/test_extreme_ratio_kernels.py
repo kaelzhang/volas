@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from volas import DataFrame
 
-from .exact import same_exact
+from .exact import assert_exact, same_exact
 from .test_pickle_copy import state_of
 
 UNIT = np.nextafter(0.0, 1.0)
@@ -55,6 +55,64 @@ def test_relative_vigor_preserves_a_one_sided_underflowed_weighted_term(invert):
     expected = 1e-300 / UNIT * 6 if invert else UNIT / 1e-300 / 6
     assert_last('relative_vigor:1', {'open': [0.] * 4, 'high': high, 'low': [0.] * 4,
                                     'close': close}, expected, append=True)
+
+
+def _assert_recovered_window(command, columns, row, value):
+    full = DataFrame(columns)
+    result = full.exec(command, dtype='float64')
+    assert result[row] == value
+    assert_exact(full[command], result)
+    for cut in range(1, len(result)):
+        prefix = DataFrame({name: values[:cut] for name, values in columns.items()})
+        assert_exact(prefix[command], result[:cut])
+        assert_exact(prefix.exec(command, dtype='float64'), result[:cut])
+        rows = [{name: values[i] for name, values in columns.items()} for i in range(cut, len(result))]
+        restored = pickle.loads(pickle.dumps(prefix))
+        restored.append(DataFrame({name: values[cut:] for name, values in columns.items()},
+                                  index=list(range(cut, len(result)))))
+        assert_exact(restored[command], result)
+        for end, bar in enumerate(rows, cut + 1):
+            prefix.append(bar)
+            assert_exact(prefix[command], result[:end])
+
+
+@pytest.mark.parametrize('small', [1., 1e-310])
+@pytest.mark.parametrize('signal', [False, True])
+def test_relative_vigor_preserves_a_remainder_after_opposite_overflows(small, signal):
+    close = [1e308, small, small, -1e308, 2., 3., 4., 5.]
+    open_ = [-1e308, 0., 0., 1e308, 0., 0., 0., 0.]
+    columns = dict(open=open_, close=close, high=close, low=open_)
+    command = 'relative_vigor.signal:1' if signal else 'relative_vigor:1'
+    _assert_recovered_window(command, columns, 6 if signal else 3, 1.)
+
+
+@pytest.mark.parametrize('close,expected', [(2., 1.), (3., 2.)])
+def test_cmf_preserves_a_subnormal_remainder_after_opposite_overflows(close, expected):
+    volume = [1e308, 1e308, 1e-310, -1e308, -1e308, 2., 3.]
+    columns = dict(high=[2.] * 7, low=[0.] * 7, close=[close] * 7, volume=volume)
+    _assert_recovered_window('cmf:5', columns, 4, expected)
+
+
+def test_sum_preserves_a_subnormal_remainder_after_opposite_overflows():
+    values = [1e308, 1e308, 1e-310, -1e308, -1e308, 1.]
+    _assert_recovered_window('sum:5', {'close': values}, 4, values[2])
+
+
+def test_sum_keeps_a_subnormal_tie_breaker_after_opposite_overflows():
+    high = 2.**1000
+    values = [1e308, 1e308, -1e308, -1e308, high, 2.**947, UNIT]
+    _assert_recovered_window('sum:7', {'close': values}, 6, np.nextafter(high, np.inf))
+
+
+def test_swma_preserves_a_small_remainder_after_weighted_terms_overflow():
+    _assert_recovered_window('swma', {'close': [3 * UNIT, -1e308, 1e308, 3 * UNIT, 2.]}, 3, UNIT)
+
+
+def test_dkx_preserves_a_small_remainder_after_weighted_terms_overflow():
+    big = 2.**1023
+    columns = dict(close=[big] * 21, open=[-1.5 * big] * 21,
+                   low=[-1.5 * big] * 21, high=[6 * UNIT] * 21)
+    _assert_recovered_window('dkx', columns, 19, UNIT)
 
 
 def test_brar_ar_preserves_a_tiny_remainder_after_opposite_overflows():

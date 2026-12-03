@@ -1,7 +1,8 @@
 //! Extended-exponent candle geometry. An overflowing body or range must still be
 //! available to a later comparison, average, or penetration calculation.
 use super::*;
-use crate::range::{exponent, fit, shift};
+use volas_core::float::{exponent, shift};
+use crate::range::fit;
 use std::cmp::Ordering;
 use std::ops::{Add, Div, Mul, Sub};
 

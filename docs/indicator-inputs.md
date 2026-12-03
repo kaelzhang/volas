@@ -161,11 +161,10 @@ is that of its own rows, however long the history and whatever has left it: afte
 window's `stddev` is exactly `0` and its `ma` exactly its value, after any history.
 TA-Lib's plain running sums give `[nan, 5e19, 1, 2, 3, 4]` for the first example (every
 window after the spike stays wrong) and drift over a long history; volas follows the
-exact values instead, so on such data the two differ. (Where `math.fsum` itself fails —
-an intermediate sum of the window's terms, oldest first, overflows `f64` — volas sums
-the window at a scale of `2⁻⁶⁴` instead of raising; that is exact unless the same window
-also holds a nonzero term smaller than `2⁻⁹⁵⁷` (about `1e-288`), whose lowest bits can
-then be lost. A window whose sums never overflow is exact whatever its magnitudes.)
+exact values instead, so on such data the two differ. If an intermediate sum
+overflows float64, each term retains its own binary exponent through cancellation.
+For example, `sum:5` over `[1e308, 1e308, 1e-310, -1e308, -1e308]` returns `1e-310`
+at the last row.
 A row's absolute position is kept by a contiguous slice and by a bounded
 (`window=`) frame dropping its head, so they compute exactly what the full series does —
 the position indicators (`maxindex`, `minindex`, `minmaxindex`) included: they report
@@ -247,16 +246,17 @@ scaled by their degree; `stddev` is a number where `var` itself overflows (`inf`
 underflows; `correl` does not depend on either input's scale. The window API
 (`rolling` / `expanding` `var` / `std` / `sem` / `skew` / `kurt`, `ewm` `var` / `std` / `cov` / `corr`)
 and the whole-column `var` / `std` / `sem` / `skew` / `kurt` / `cov` / `corr`
-follow the same rule for finite inputs. Whole-column covariance scales each
-side over the retained pairs and restores the product scale after dividing by
-the degrees of freedom. Whole-column variance and covariance skip NaN and
+follow the same rule for finite inputs. Whole-column covariance retains each
+deviation product's exponent and divides the accumulated result by the degrees of
+freedom before restoring float64. Whole-column variance and covariance skip NaN and
 return NaN when a retained input is infinite.
 
 Directive windows recover when the product used to centre a moment overflows, even
 if the accumulated sums fit in float64. Two identical nonconstant return series
 still have beta `1`. Rolling and expanding covariance can also recover an oversized
-sum of deviation products. Rolling, expanding and whole-column correlations use
-scaled deviations if either variance or the cross moment is too small to trust.
+sum of deviation products. Rolling, expanding and whole-column correlations retain
+the exponents of the deviations and their products when the ordinary moments leave
+their useful range.
 The cross products can underflow while both variances are normal.
 Exponentially weighted moments retain the scale of a
 decaying second moment and of new terms whose tiny weight would underflow their
@@ -378,8 +378,8 @@ every magnitude a float holds, on every path:
     subnormal prices in the same lookback. Batch and live evaluation use the same
     price window and pattern formulas;
   - the four-term symmetric average (`swma` and the weighted averages in RVI)
-    recomputes the weighted sum at a scale that fits all six units of weight
-    when the plain arithmetic overflows;
+    and the DKX midpoint retain each weighted term's exponent when overflowing
+    terms can cancel;
   - KST's four-leg sum and the Rust KDJ J-line projection recover from overflowing
     intermediate products when the result fits in float64.
   - Connors RSI orders the one-bar price ratios before converting to percent and
@@ -390,14 +390,14 @@ every magnitude a float holds, on every path:
     that scale. TSI also scales its percent calculation if the multiplication
     would overflow before division. At period one, each EMA uses the current
     observation and SMI's price stages choose the scale from the current window.
-  - BRAR and Relative Vigor fit prices in the affected window before taking
-    differences, averaging them and reading the ratio. Beta fits the two prices
+  - BRAR and Relative Vigor retain exponents through the window's weighted
+    differences and read their ratio before rounding. CMF retains exponents
+    through the money-flow and volume sums on its recovery path. Beta fits the two prices
     before taking a difference when that difference overflows but the return
     can still fit;
   - a *recursion* (the EMA / Wilder family, DEMA / TEMA / T3, MACD, ADX) runs its plain
     steps, and a pass whose values tell an overflow is run again with steps that form
-    a non-finite one from their scaled operands; CMF's ratio is read plainly wherever
-    its two window-sum passes found every sum finite.
+    a non-finite one from their scaled operands.
 
   Only a result that is itself past the range is `±inf`.
 - **Running totals** — OBV, AD / ADOSC, PVT, WAD and ASI retain a cumulative total

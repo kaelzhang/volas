@@ -34,10 +34,24 @@
 //! ([`Total`], [`totals`]), and TA-Lib's absolute zero read at the price's scale
 //! ([`negligible`]).
 
-use crate::accum::{Accumulator, Exact};
+use crate::accum::Accumulator;
+use volas_core::float::{Exact, Wide, shift, wide_average, wide_mean};
+#[cfg(test)]
+use volas_core::float::exponent;
 
-mod wide;
-pub(crate) use wide::{Wide, repair_wide_means, wide_average, wide_mean};
+/// Repair only windows that could not be read by the ordinary internal SMA.
+#[cold]
+#[inline(never)]
+pub(crate) fn repair_wide_means(out: &mut [f64], period: usize, term: impl Fn(usize) -> Wide) {
+    if period == 0 {
+        return;
+    }
+    for (i, value) in out.iter_mut().enumerate().skip(period - 1) {
+        if !value.is_finite() {
+            *value = wide_mean((i + 1 - period..=i).map(&term), period);
+        }
+    }
+}
 
 /// `rows` divided by the binade of their largest magnitude (which lands in `[1, 2)`),
 /// and that power of two.
@@ -163,7 +177,7 @@ fn mean_of(rows: impl Iterator<Item = (f64, f64)>, n: f64) -> f64 {
     for (w, v) in weights.into_iter().zip(values) {
         sum.add_prod(w, v);
     }
-    sum.to_csum().mean(n) * scale
+    crate::accum::Csum::from_exact(&sum).mean(n) * scale
 }
 
 /// A batch of plain mean read-outs is valid only if every complete window
@@ -381,11 +395,23 @@ pub(crate) fn symmetric_four_mean(rows: [f64; 4], plain: impl Fn([f64; 4]) -> f6
 }
 
 /// Recover a four-term symmetric mean after an intermediate overflows.
-/// Fitting six units of weight keeps the caller's plain expression in range.
 #[cold]
 #[inline(never)]
 pub(crate) fn symmetric_four_mean_wide(rows: [f64; 4], plain: impl Fn([f64; 4]) -> f64) -> f64 {
-    fitted_value::<6, 4>(rows, plain)
+    recover_weighted_mean(rows, [1., 2., 2., 1.], 6, |rows| fitted_value::<6, 4>(rows, plain))
+}
+
+/// Recover cancellation before rounding the weighted mean. A one-sided
+/// window keeps the rounding order of its fitted expression.
+#[cold]
+pub(crate) fn recover_weighted_mean<const K: usize>(rows: [f64; K], weights: [f64; K], divisor: usize,
+    fitted: impl FnOnce([f64; K]) -> f64) -> f64 {
+    if rows.iter().all(|x| x.is_finite()) && rows.iter().any(|&x| x > 0.0) && rows.iter().any(|&x| x < 0.0) {
+        let terms = rows.into_iter().zip(weights).map(|(value, weight)| Wide::of(value).mul(Wide::of(weight)));
+        wide_mean(terms, divisor)
+    } else {
+        fitted(rows)
+    }
 }
 
 /// `factor · value / divisor`, keeping that order unless the product overflows.
@@ -563,27 +589,6 @@ pub(crate) fn scaled_ratio_product(a: f64, b: f64, c: f64, d: f64, factor: f64) 
 #[inline(always)]
 pub(crate) fn raise(x: f64) -> f64 {
     x * RAISE
-}
-
-/// `x·2^e` — exact wherever the result is a normal number (in steps of at most `2^1000`,
-/// so any `e` the range spans is reached).
-pub(crate) fn shift(x: f64, e: i32) -> f64 {
-    let (mut x, mut e) = (x, e);
-    while e > 1000 {
-        x *= f64::from_bits((1023 + 1000) << 52);
-        e -= 1000;
-    }
-    while e < -1000 {
-        x *= f64::from_bits((1023 - 1000) << 52);
-        e += 1000;
-    }
-    x * f64::from_bits(((1023 + e) as u64) << 52)
-}
-
-/// The binary exponent `e` of a finite nonzero `x`, `2^e <= |x| < 2^(e+1)` (`-1023` for a
-/// subnormal).
-pub(crate) fn exponent(x: f64) -> i32 {
-    ((x.to_bits() >> 52) & 0x7ff) as i32 - 1023
 }
 
 /// Values of the price or volume scale carried through a recursion — a running total,

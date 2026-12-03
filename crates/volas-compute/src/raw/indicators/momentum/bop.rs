@@ -1,5 +1,6 @@
 use crate::missing::{self, Finiteness};
-use crate::range::{self, Wide};
+use volas_core::float::Wide;
+use crate::range;
 use crate::raw::indicators::volume::range_flow_plain;
 
 /// Balance of Power: `(close − open)/(high − low)` (TA-Lib BOP). A bar with

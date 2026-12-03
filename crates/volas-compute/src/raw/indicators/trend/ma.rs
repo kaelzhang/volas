@@ -501,7 +501,7 @@ fn vwma_recover_value(close: &[f64], volume: &[f64], period: usize, i: usize, vv
 #[cold]
 #[inline(never)]
 fn vwma_wide(close: &[f64], volume: &[f64], period: usize, i: usize) -> f64 {
-    use crate::range::{wide_average, Wide};
+    use volas_core::float::{wide_average, Wide};
 
     let rows = i + 1 - period..=i;
     if rows.clone().any(|j| crate::missing::any_of(&[close[j], volume[j]])) {

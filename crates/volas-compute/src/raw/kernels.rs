@@ -15,7 +15,7 @@ use std::num::NonZeroUsize;
 use crate::accum::shift_row;
 use crate::guard::{Order, Slide, Window};
 use crate::missing;
-use crate::range::Wide;
+use volas_core::float::Wide;
 use crate::raw::smoothing;
 
 mod sma;

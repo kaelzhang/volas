@@ -5,7 +5,8 @@
 //! members carry a `*_final_state` / `*_resume` pair like Group A.
 
 use crate::missing;
-use crate::range::{Total, Wide, wide_average};
+use volas_core::float::{Wide, wide_average};
+use crate::range::Total;
 use crate::raw::kernels;
 
 mod resume;
@@ -202,20 +203,6 @@ fn brar_settle<const CLAMP: bool>(means: Vec<[f64; 2]>, n: usize, prices: impl F
             [delta(high, base), delta(base, low)]
         })
     }).collect()
-}
-
-/// Recover a pair of means in the same fitted price scale. Six weighted
-/// terms of two prices each fit, as does an unweighted price difference.
-#[cold]
-#[inline(never)]
-fn wide_window_means(n: usize, row: usize, start: usize, terms: impl Fn(usize, f64) -> [f64; 2]) -> [f64; 2] {
-    if n == 0 || row + 1 < n || row + 1 - n < start {
-        return [f64::NAN; 2];
-    }
-    let scale = crate::range::fit(n.saturating_mul(16));
-    let rows = (row + 1 - n..=row).map(|i| terms(i, scale));
-    let [up, down] = crate::accum::Csum::of_rows(rows);
-    [up.mean(n as f64), down.mean(n as f64)]
 }
 
 /// VR 成交量比率 = `(UVS + ½·PVS) / (DVS + ½·PVS) × 100` over `n` bars, where UVS / DVS / PVS

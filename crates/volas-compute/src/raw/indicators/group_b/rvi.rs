@@ -1,8 +1,8 @@
 //! Relative Vigor Index and its signal, with batch continuation states.
 
-use super::{resume, tiny_ratio, wide_window_means};
+use super::{resume, tiny_ratio};
 use crate::missing;
-use crate::range::{Wide, wide_average};
+use volas_core::float::{Wide, wide_average};
 use crate::raw::kernels;
 
 /// 4-bar symmetric weighted MA, weights `[1, 2, 2, 1] / 6` (newest first); NaN until 3 prior
@@ -201,19 +201,12 @@ fn rvi_settle(means: Vec<[f64; 2]>, prices: [&[f64]; 4], n: usize) -> Vec<f64> {
 }
 
 #[inline]
-pub(super) fn rvi_ratio([num, den]: [f64; 2], [open, high, low, close]: [&[f64]; 4], n: usize, row: usize) -> f64 {
+pub(super) fn rvi_ratio([num, den]: [f64; 2], prices: [&[f64]; 4], n: usize, row: usize) -> f64 {
+    let has_window = n > 0 && row >= n.saturating_add(2);
     if num.is_finite() && den.is_finite() {
-        let has_window = n > 0 && row >= n.saturating_add(2);
-        return rvi_finite_ratio([num, den], has_window, || {
-            rvi_small([open, high, low, close], n, row)
-        });
+        return rvi_finite_ratio([num, den], has_window, || rvi_small(prices, n, row));
     }
-    let [num, den] = wide_window_means(n, row, 3, |i, scale| {
-        let diff = |l: f64, r: f64| missing::term(&[l, r], l * scale - r * scale);
-        [resume::swma4_at(|j| diff(close[j], open[j]), i),
-         resume::swma4_at(|j| diff(high[j], low[j]), i)]
-    });
-    num / den
+    if has_window { rvi_small(prices, n, row) } else { f64::NAN }
 }
 
 #[inline(always)]
@@ -224,6 +217,9 @@ fn rvi_finite_ratio([num, den]: [f64; 2], has_window: bool, recover: impl FnOnce
 #[cold]
 #[inline(never)]
 fn rvi_small([open, high, low, close]: [&[f64]; 4], n: usize, row: usize) -> f64 {
+    if (row - (n + 2)..=row).any(|i| missing::any_of(&[open[i], high[i], low[i], close[i]])) {
+        return f64::NAN;
+    }
     let sum = |left: &[f64], right: &[f64]| {
         let weights = [1.0, 2.0, 2.0, 1.0];
         let window = row + 1 - n..=row;

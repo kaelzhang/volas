@@ -49,3 +49,27 @@ def test_whole_column_moments_keep_inf_as_a_present_value(infinite):
     assert frame['x'].cov(frame['z']) == 2.
     assert frame['x'].corr(frame['z']) == 1.
     np.testing.assert_array_equal(frame.cov()['x'].to_numpy(), [np.nan, np.nan, 2.])
+
+
+@pytest.mark.parametrize('x,y,expected', [
+    ([2.**600, -2.**600, 2.**-500, -2.**-500], [0., 0., 2.**-500, -2.**-500], 2.**-999 / 3),
+    ([2.**800, 2.**800, -2.**800, -2.**800, 1., -1.],
+     [2.**800, -2.**800, 2.**800, -2.**800, 1., -1.], .4),
+])
+def test_covariance_preserves_cross_products_across_mixed_exponents(x, y, expected):
+    frame = DataFrame(dict(x=x, y=y))
+    left, right = frame['x'], frame['y']
+    assert left.cov(right) == expected
+    assert left.rolling(len(x)).cov(right).iloc[-1] == expected
+    assert frame.cov()['x'].iloc[1] == frame.cov()['y'].iloc[0] == expected
+
+
+def test_correlation_keeps_small_cross_products_between_cancelling_large_terms():
+    large, small = 2.**600, 2.**-450
+    frame = DataFrame(dict(x=[large, small, large, -large, -small, -large],
+                           y=[1., 1., -1., 1., -1., -1.]))
+    left, right = frame['x'], frame['y']
+    expected = 2.**-1050 / np.sqrt(6.)
+    assert left.corr(right) == expected
+    assert left.rolling(6).corr(right).iloc[-1] == expected
+    assert frame.corr()['x'].iloc[1] == expected

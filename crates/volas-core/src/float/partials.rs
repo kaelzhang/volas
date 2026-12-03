@@ -102,15 +102,15 @@ mod tests {
         }
         assert!(exact.partials.spill.is_some());
         assert_eq!(exact.partials.len(), words.len());
-        let a = exact.to_csum();
+        let a = exact.words();
         let mut reverse = super::super::Exact::default();
         for &w in words.iter().rev() {
             reverse.add(w);
         }
-        assert_eq!(a, reverse.to_csum());
+        assert_eq!(a, reverse.words());
         for &w in &words {
             exact.add(-w);
         }
-        assert_eq!(exact.to_csum().value().to_bits(), 0.0f64.to_bits());
+        assert_eq!(exact.words().0.to_bits(), 0.0f64.to_bits());
     }
 }
