@@ -40,7 +40,7 @@ fn frame_window(
     frame: &DataFrame,
     op: impl Fn(&PySeries) -> PyResult<PySeries>,
 ) -> PyResult<PyDataFrame> {
-    let wrapper = PyDataFrame::plain(frame.clone());
+    let wrapper = PyDataFrame::plain(frame.clone())?;
     wrapper.map_cols(|s| {
         s.inner.data().require_numeric().map_err(pyerr)?;
         op(s)

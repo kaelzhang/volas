@@ -251,9 +251,8 @@ impl PySeries {
         )
         .map_err(pyerr)?;
         // the index label and the value name are two data columns: one directive
-        // identity each, as for every frame-producing path
-        PyDataFrame::validate_schema(&df)?;
-        Ok(Py::new(py, PyDataFrame::plain(df))?.into_any())
+        // identity each, enforced by `PyDataFrame::plain`
+        Ok(Py::new(py, PyDataFrame::plain(df)?)?.into_any())
     }
 
     /// Sort by index labels (pandas `sort_index`).
@@ -290,7 +289,7 @@ impl PySeries {
             Some(self.inner.index().as_ref().clone()),
         )
         .map_err(pyerr)?;
-        Ok(PyDataFrame::plain(df))
+        PyDataFrame::plain(df)
     }
 }
 

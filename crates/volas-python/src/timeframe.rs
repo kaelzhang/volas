@@ -197,24 +197,31 @@ pub(crate) fn resolve_time_frame(obj: &Bound<'_, PyAny>) -> PyResult<TimeFrame> 
 /// convinced they overrode an aggregation they did not.
 pub(crate) fn build_agg_spec_for(
     cumulators: Option<&Bound<'_, PyDict>>,
-    names: Option<&[String]>,
+    frame: &volas_core::DataFrame,
 ) -> PyResult<AggSpec> {
     let mut spec = AggSpec::ohlcv();
     if let Some(dict) = cumulators {
-        for entry in crate::sequence::dict_items(dict) {
+        let items = crate::sequence::dict_items(dict);
+        let mut seen: volas_core::SeededHashMap<usize, String> =
+            volas_core::SeededHashMap::with_capacity_and_hasher(items.len(), Default::default());
+        for entry in items {
             let (k, v) = entry?;
             let name: String = k.extract()?;
-            if let Some(cols) = names {
-                if !cols.iter().any(|c| c == &name) {
-                    return Err(PyValueError::new_err(format!(
-                        "cumulators: column {name:?} does not exist in the frame"
-                    )));
-                }
+            let pos = crate::PyDataFrame::column_position(frame, &name).map_err(|_| {
+                PyValueError::new_err(format!(
+                    "cumulators: column {name:?} does not exist in the frame"
+                ))
+            })?;
+            let actual = frame.names()[pos].as_str();
+            if let Some(prev) = seen.insert(pos, name.clone()) {
+                return Err(PyValueError::new_err(format!(
+                    "cumulators: conflicting keys {prev:?} and {name:?} both name column {actual:?}"
+                )));
             }
             let agg_name: String = v.extract().map_err(|_| {
                 PyTypeError::new_err("cumulator values must be aggregator names like 'sum'")
             })?;
-            spec.set(name, Agg::from_name(&agg_name).map_err(pyerr)?);
+            spec.set(actual.to_string(), Agg::from_name(&agg_name).map_err(pyerr)?);
         }
     }
     Ok(spec)

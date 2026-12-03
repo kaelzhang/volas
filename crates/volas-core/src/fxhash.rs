@@ -1,13 +1,10 @@
-//! A fast hasher for the library's INTERNAL string maps — the column-name index
-//! and the directive cache. It is not suitable for security-sensitive keys because
-//! these maps use internal column / directive names, never adversarial input, so the standard
-//! library's SipHash (which trades speed for DoS resistance) is pure overhead. These
-//! maps are hit on the live-append hot path — every `column_pos` / `column` lookup
-//! and every directive refresh — where SipHash dominated the per-bar cost; FxHash
-//! (the hasher rustc itself uses) is several times faster on short keys.
+//! A fast, unseeded hasher strictly for **bounded internal caches** (such as the
+//! directive parser's thread-local memo, capped at 512 entries) where hash-flooding
+//! amplification is structurally impossible.
 //!
-//! This is ONLY for internal-keyed maps. A map over user-supplied keys keeps the
-//! default SipHash.
+//! Never use `FxHash` for maps keyed by column names, directive strings stored in a
+//! frame, index labels, or any other user-derived / untrusted input: those maps MUST
+//! use [`crate::seeded_hash::SeededHashMap`] / [`crate::seeded_hash::SeededHashSet`].
 
 use std::hash::{BuildHasherDefault, Hasher};
 

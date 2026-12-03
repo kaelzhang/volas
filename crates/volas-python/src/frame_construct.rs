@@ -56,17 +56,24 @@ impl PyDataFrame {
                     (names, vcols)
                 }
                 Some(cols) => {
-                    // Strict select: snapshot the requested values first, then convert
-                    // from the snapshot so callbacks cannot mutate later lookups.
-                    let mut raw = Vec::with_capacity(cols.len());
+                    // Snapshot the whole dict once in C before any lookup or conversion
+                    // so key `__eq__` or value callbacks cannot mutate later lookups.
+                    let items = crate::sequence::dict_items(dict);
+                    let mut entries = volas_core::SeededHashMap::with_capacity_and_hasher(
+                        items.len(),
+                        Default::default(),
+                    );
+                    for entry in items {
+                        let (k, v) = entry?;
+                        if let Ok(key) = k.extract::<String>() {
+                            entries.entry(key).or_insert(v);
+                        }
+                    }
+                    let mut vcols = Vec::with_capacity(cols.len());
                     for name in cols {
-                        let v = dict.get_item(name)?.ok_or_else(|| {
+                        let v = entries.get(name).ok_or_else(|| {
                             PyKeyError::new_err(format!("column \"{name}\" not found"))
                         })?;
-                        raw.push(v);
-                    }
-                    let mut vcols = Vec::with_capacity(raw.len());
-                    for v in &raw {
                         vcols.push(pyany_to_column(v)?);
                     }
                     (cols.clone(), vcols)
@@ -150,9 +157,7 @@ impl PyDataFrame {
     /// attached without the naive-guard that protects user-facing `tz_convert`.
     pub(crate) fn _set_index_tz(&self, py: Python<'_>, tz: &str) -> PyResult<PyDataFrame> {
         let tzv = crate::timezone::parse(py, tz)?;
-        Ok(PyDataFrame::plain(
-            self.read()?.set_index_tz(tzv).map_err(pyerr)?,
-        ))
+        PyDataFrame::plain(self.read()?.set_index_tz(tzv).map_err(pyerr)?)
     }
 
     pub(crate) fn tz_convert(&self, tz: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
@@ -289,9 +294,9 @@ impl PyDataFrame {
         self.logical_range().1
     }
 
-    /// `name in df` — whether a column exists.
+    /// `name in df` — whether a column exists (exact name or equivalent directive spelling).
     pub(crate) fn __contains__(&self, key: &str) -> bool {
-        self.inner.has_column(key)
+        Self::column_position(&self.inner, key).is_ok()
     }
 
     /// `for x in df` — iterate the column names (pandas semantics).
@@ -390,7 +395,7 @@ impl PyDataFrame {
         // its period folds into it. Requires a DatetimeIndex (build one with `set_index`).
         if let Some(tf_obj) = time_frame {
             let frame = resolve_time_frame(tf_obj)?;
-            let spec = build_agg_spec_for(cumulators, Some(df.names()))?;
+            let spec = build_agg_spec_for(cumulators, &df)?;
             let tf = TfState::seeded(frame, spec, &df)?;
             return PyDataFrame { inner: df, tf: Some(Box::new(tf)), window: None }.bounded(bounds);
         }

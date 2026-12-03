@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use crate::column::Column;
 use crate::error::{Result, VolasError};
-use crate::fxhash::FxHashMap;
+use crate::seeded_hash::SeededHashMap;
 
 use super::{ComputedMeta, DataFrame, History};
 
@@ -28,7 +28,7 @@ use super::{ComputedMeta, DataFrame, History};
 /// columns may retain the other copied ranges until the lead is copied again.
 #[derive(Clone, Debug)]
 pub(super) struct Lead {
-    name_to_idx: Arc<FxHashMap<String, usize>>,
+    name_to_idx: Arc<SeededHashMap<String, usize>>,
     columns: Vec<Option<Column>>,
     /// The rows each held column has.
     height: usize,
@@ -38,7 +38,7 @@ pub(super) struct Lead {
 
 /// How many rows before absolute row `first` the cached columns `computed` read (see the
 /// module docs).
-fn wanted(computed: &FxHashMap<Arc<str>, ComputedMeta>, first: usize) -> usize {
+fn wanted(computed: &SeededHashMap<Arc<str>, ComputedMeta>, first: usize) -> usize {
     computed
         .values()
         .filter(|m| m.since < first)
@@ -61,7 +61,7 @@ fn wanted(computed: &FxHashMap<Arc<str>, ComputedMeta>, first: usize) -> usize {
 impl Lead {
     /// A lead of `rows` rows over a frame's schema (`name_to_idx`): `columns` holds, per
     /// column of the frame, its `rows` rows before row 0 (`None` where none is held).
-    pub(super) fn holding(name_to_idx: Arc<FxHashMap<String, usize>>, columns: Vec<Option<Column>>, rows: usize) -> Lead {
+    pub(super) fn holding(name_to_idx: Arc<SeededHashMap<String, usize>>, columns: Vec<Option<Column>>, rows: usize) -> Lead {
         Lead { name_to_idx, columns, height: rows, from: 0, to: rows }
     }
 
@@ -125,7 +125,7 @@ impl Lead {
 impl DataFrame {
     /// A short float selection may copy its visible rows and raw lead into one
     /// immutable allocation. Older lead or mostly-shared history follows `lead_before`.
-    pub(super) fn copied_slab_lead_rows(&self, start: usize, computed: &FxHashMap<Arc<str>, ComputedMeta>) -> usize {
+    pub(super) fn copied_slab_lead_rows(&self, start: usize, computed: &SeededHashMap<Arc<str>, ComputedMeta>) -> usize {
         let rows = wanted(computed, self.origin + start);
         if rows > 0 && rows <= start && rows < self.height - rows && computed.len() < self.width() {
             rows
@@ -167,7 +167,7 @@ impl DataFrame {
     /// Finish the bounded copied slab, preserving the visible prefix and adding only
     /// raw operand rows. The caller checked that all columns are float64.
     pub(super) fn finish_copied_slab_lead(
-        &self, start: usize, computed: &FxHashMap<Arc<str>, ComputedMeta>, rows: usize, mut values: Vec<f64>,
+        &self, start: usize, computed: &SeededHashMap<Arc<str>, ComputedMeta>, rows: usize, mut values: Vec<f64>,
     ) -> (Arc<Vec<f64>>, Option<Lead>) {
         if rows == 0 {
             return (Arc::new(values), None);
@@ -201,7 +201,7 @@ impl DataFrame {
     /// `computed`: the rows they read before it (see the module docs), taken from this
     /// frame's rows before `start`, then its own lead. `None` when no column reads
     /// before it.
-    pub(super) fn lead_before(&self, start: usize, computed: &FxHashMap<Arc<str>, ComputedMeta>) -> Option<Lead> {
+    pub(super) fn lead_before(&self, start: usize, computed: &SeededHashMap<Arc<str>, ComputedMeta>) -> Option<Lead> {
         let first = self.origin + start;
         let wanted = wanted(computed, first);
         let own = wanted.min(start);

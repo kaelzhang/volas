@@ -31,8 +31,8 @@ impl PyRow {
     /// Returns:
     ///     the typed scalar at that column.
     pub(crate) fn __getitem__(&self, py: Python<'_>, key: &str) -> PyResult<Py<PyAny>> {
-        let col = self.inner.column(key).map_err(pyerr)?;
-        np_scalar_to_py(py, col, 0)
+        let pos = PyDataFrame::column_position(&self.inner, key)?;
+        np_scalar_to_py(py, &self.inner.columns()[pos], 0)
     }
 
     /// The row's values as a 1-D ``(n_columns,)`` float64 NumPy array. Only valid for

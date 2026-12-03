@@ -5,7 +5,7 @@ use crate::column::ColumnData;
 use std::sync::Arc;
 
 use crate::column::Column;
-use crate::fxhash::FxHashMap;
+use crate::seeded_hash::SeededHashMap;
 use crate::error::{Result, VolasError};
 use crate::index::Index;
 use crate::series::Series;
@@ -157,16 +157,16 @@ pub struct DataFrame {
     // rebuild of the name strings + hash map (copy-on-write on mutation).
     names: Arc<Vec<String>>,
     columns: Vec<Column>,
-    // These internal name maps use FxHash (not the default SipHash): their keys are
-    // internal column / directive names, and they are hit on the live-append hot path.
-    name_to_idx: Arc<FxHashMap<String, usize>>,
+    // Column names and directive text come from user input, so these maps use the
+    // randomly seeded hasher (`SeededHashMap`) while staying fast on short keys.
+    name_to_idx: Arc<SeededHashMap<String, usize>>,
     index: Arc<Index>,
     height: usize,
     /// Materialized directive columns (name -> meta). Tracked so `fulfill` can
     /// incrementally recompute their tail after an append. Carried through
     /// `clone` / `append`; dropped by shape-changing ops (slice/select/…), where
     /// the columns become plain data.
-    computed: FxHashMap<Arc<str>, ComputedMeta>,
+    computed: SeededHashMap<Arc<str>, ComputedMeta>,
     /// The position of the first cached directive column (`None` without one) — derived
     /// from `computed` (`note_computed` keeps it), so whether the leading columns hold a
     /// cached one is O(1) on the per-bar append path.
@@ -277,7 +277,7 @@ impl DataFrame {
             }
             None => match extent { Some(extent) => Index::for_extent(extent), None => Index::positional(height)? },
         };
-        let mut name_to_idx = FxHashMap::with_capacity_and_hasher(names.len(), Default::default());
+        let mut name_to_idx = SeededHashMap::with_capacity_and_hasher(names.len(), Default::default());
         for (i, n) in names.iter().enumerate() {
             name_to_idx.insert(n.clone(), i);
         }
@@ -290,7 +290,7 @@ impl DataFrame {
             name_to_idx: Arc::new(name_to_idx),
             index: Arc::new(index),
             height,
-            computed: FxHashMap::default(),
+            computed: SeededHashMap::default(),
             first_computed: None,
             origin: 0,
             stale_by: STALE_BY_APPEND,
@@ -410,6 +410,14 @@ impl DataFrame {
     /// `fulfill`. A read-only metadata lookup — off every compute / append hot path.
     pub fn is_computed(&self, name: &str) -> bool {
         self.computed.contains_key(name)
+    }
+
+    /// Whether column `pos` is a cached directive column. O(1) without hashing when
+    /// every cached column follows `pos` (the live OHLCV layout).
+    #[inline]
+    pub fn is_computed_at(&self, pos: usize) -> bool {
+        self.first_computed.is_some_and(|first| pos >= first)
+            && self.computed.contains_key(self.names[pos].as_str())
     }
 
     /// Borrow a column by name.

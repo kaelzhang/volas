@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use crate::column::Column;
 use crate::error::{Result, VolasError};
-use crate::fxhash::FxHashMap;
+use crate::seeded_hash::SeededHashMap;
 use crate::index::{Index, IndexKind};
 
 use super::{Checkpoint, CheckpointRef, ComputedMeta, DataFrame, Reach, ANCHOR_SPACING, STALE_BY_APPEND};
@@ -94,7 +94,7 @@ impl DataFrame {
             columns,
             index: Arc::new(index),
             height,
-            computed: FxHashMap::default(),
+            computed: SeededHashMap::default(),
             first_computed: None,
             origin,
             stale_by: STALE_BY_APPEND,
@@ -189,9 +189,9 @@ impl DataFrame {
     }
 
     fn continued_columns(&self, start: usize, end: usize, replay: &dyn Replay, live: bool)
-        -> FxHashMap<Arc<str>, ComputedMeta>
+        -> SeededHashMap<Arc<str>, ComputedMeta>
     {
-        let mut computed = FxHashMap::with_capacity_and_hasher(self.computed.len(), Default::default());
+        let mut computed = SeededHashMap::with_capacity_and_hasher(self.computed.len(), Default::default());
         for (name, meta) in &self.computed {
             let mut continued = self.continued(name, meta, start, end, replay);
             // Compaction replaces its source immediately. Preserve the recycled
@@ -423,7 +423,7 @@ impl DataFrame {
     /// coordinates; use `project` for a public new-series projection.
     pub fn select(&self, names: &[String]) -> Result<DataFrame> {
         let mut columns = Vec::with_capacity(names.len());
-        let mut name_to_idx = FxHashMap::with_capacity_and_hasher(names.len(), Default::default());
+        let mut name_to_idx = SeededHashMap::with_capacity_and_hasher(names.len(), Default::default());
         for (i, n) in names.iter().enumerate() {
             columns.push(self.column(n)?.clone());
             if name_to_idx.insert(n.clone(), i).is_some() {
@@ -437,7 +437,7 @@ impl DataFrame {
             name_to_idx: Arc::new(name_to_idx),
             index: Arc::clone(&self.index),
             height: self.height,
-            computed: FxHashMap::default(),
+            computed: SeededHashMap::default(),
             first_computed: None,
             origin: self.origin,
             stale_by: self.stale_by,
@@ -473,7 +473,19 @@ impl DataFrame {
     /// the cached columns left read (a column removal, not a projection: see
     /// [`select`](Self::select)).
     pub fn drop_columns(&self, names: &[String]) -> Result<DataFrame> {
-        let keep: Vec<String> = self.names.iter().filter(|n| !names.contains(n)).cloned().collect();
+        let mut dropped = vec![false; self.names.len()];
+        for name in names {
+            if let Some(pos) = self.column_pos(name) {
+                dropped[pos] = true;
+            }
+        }
+        let keep: Vec<String> = self
+            .names
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| !dropped[i])
+            .map(|(_, n)| n.clone())
+            .collect();
         let mut df = self.select(&keep)?;
         df.computed = keep.iter().filter_map(|n| self.computed.get_key_value(n.as_str()).map(|(key, m)| (Arc::clone(key), m.forked(self.origin)))).collect();
         df.note_computed();
@@ -511,11 +523,21 @@ impl DataFrame {
     /// Cast the named data columns to new dtypes (pandas `astype`) — a new series of the
     /// data columns; a name that is not one is a [`VolasError::ColumnNotFound`].
     pub fn astype(&self, mapping: &HashMap<String, crate::dtype::DType>) -> Result<DataFrame> {
-        let (names, mut columns) = self.data_parts();
+        let mut data_pos = vec![None; self.width()];
+        let data_cap = self.width() - self.computed.len();
+        let mut names = Vec::with_capacity(data_cap);
+        let mut columns = Vec::with_capacity(data_cap);
+        for (i, (n, c)) in self.names.iter().zip(&self.columns).enumerate() {
+            if !self.is_computed_at(i) {
+                data_pos[i] = Some(columns.len());
+                names.push(n.clone());
+                columns.push(c.clone());
+            }
+        }
         for (name, dtype) in mapping {
-            let pos = names
-                .iter()
-                .position(|n| n == name)
+            let pos = self
+                .column_pos(name)
+                .and_then(|i| data_pos[i])
                 .ok_or_else(|| VolasError::ColumnNotFound(name.clone()))?;
             columns[pos] = columns[pos].cast(*dtype)?;
         }
@@ -552,7 +574,7 @@ impl DataFrame {
     pub fn reset_index(&self, label: Option<&str>) -> Result<DataFrame> {
         let (mut names, mut columns) = self.data_parts();
         if let Some(label) = label {
-            if names.iter().any(|n| n == label) {
+            if self.has_column(label) && !self.is_computed(label) {
                 return Err(VolasError::Value(format!(
                     "reset_index: column name {label:?} already exists (would duplicate)"
                 )));

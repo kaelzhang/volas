@@ -87,7 +87,9 @@ impl PyDataFrame {
         let df = view.as_ref();
         let all_missing = df.columns().iter().all(|c| c.null_count() == c.len());
         if all_missing {
-            return Ok(PyDataFrame::plain(DataFrame::new(df.names().to_vec(), df.columns().iter().map(|c| c.take(&[])).collect(), None).map_err(pyerr)?));
+            return PyDataFrame::plain(
+                DataFrame::new(df.names().to_vec(), df.columns().iter().map(|c| c.take(&[])).collect(), None).map_err(pyerr)?,
+            );
         }
         let mut cols = Vec::with_capacity(df.width());
         for (position, (_name, col)) in df.names().iter().zip(df.columns()).enumerate() {
@@ -101,9 +103,9 @@ impl PyDataFrame {
                 m.inner.data().take(&[0])
             });
         }
-        Ok(PyDataFrame::plain(
+        PyDataFrame::plain(
             DataFrame::new(df.names().to_vec(), cols, None).map_err(pyerr)?,
-        ))
+        )
     }
     /// Counts of unique values (pandas `df.value_counts()`); volas has no
     /// MultiIndex, so only a single-column frame is supported — call it on the
@@ -178,19 +180,14 @@ impl PyDataFrame {
         // Each label is converted as it is read — a name, or the row it labels — so no
         // Python object is kept per label.
         if axis == 1 {
-            // a cached directive may be named by any spelling of it
-            let drop_names: Vec<String> = crate::sequence::argument_items::<String>(labels, "labels", "labels")?
-                .into_iter()
-                .map(|n| self.column_name(&n).unwrap_or(n))
-                .collect();
-            // a missing label is an error (pandas KeyError), not a silent
-            // no-op — unless explicitly opted out with errors='ignore'.
-            let names = df.names();
-            if !ignore_missing {
-                for n in &drop_names {
-                    if !names.iter().any(|m| m == n) {
-                        return Err(PyKeyError::new_err(format!("[{n:?}] not found in axis")));
-                    }
+            // a column may be named by exact label or any equivalent directive spelling
+            let labels = crate::sequence::argument_items::<String>(labels, "labels", "labels")?;
+            let mut drop_names = Vec::with_capacity(labels.len());
+            for n in labels {
+                match Self::column_position(df, &n) {
+                    Ok(pos) => drop_names.push(df.names()[pos].clone()),
+                    Err(_) if ignore_missing => {}
+                    Err(_) => return Err(PyKeyError::new_err(format!("[{n:?}] not found in axis"))),
                 }
             }
             // a column removal: every other column as it is, cached ones continuing
@@ -289,7 +286,7 @@ impl PyDataFrame {
         let data: Vec<String> =
             view.names().iter().filter(|n| !view.is_computed(n)).cloned().collect();
         let base = view.select(&data).map_err(pyerr)?;
-        let spec = build_agg_spec_for(cumulators, Some(base.names()))?;
+        let spec = build_agg_spec_for(cumulators, &base)?;
         if let Some(tfs) = &self.tf {
             if tfs.time_frame() == target {
                 if !tfs.same_cumulators(&spec, base.names()) {
@@ -318,13 +315,25 @@ impl PyDataFrame {
         let view = self.read()?;
         let df = view.as_ref();
         let items = crate::sequence::dict_items(columns);
-        let mut requested = HashMap::with_capacity(items.len());
+        let mut mapping = HashMap::with_capacity(items.len());
+        let mut sources: volas_core::SeededHashMap<usize, String> =
+            volas_core::SeededHashMap::with_capacity_and_hasher(items.len(), Default::default());
         for entry in items {
             let (k, v) = entry?;
-            requested.insert(k.extract::<String>()?, v.extract::<String>()?);
+            let from = k.extract::<String>()?;
+            let to = v.extract::<String>()?;
+            if let Ok(pos) = Self::column_position(df, &from) {
+                if !df.is_computed_at(pos) {
+                    let actual = df.names()[pos].as_str();
+                    if let Some(prev) = sources.insert(pos, from.clone()) {
+                        return Err(PyValueError::new_err(format!(
+                            "rename: conflicting keys {prev:?} and {from:?} both name column {actual:?}"
+                        )));
+                    }
+                    mapping.insert(actual.to_string(), to);
+                }
+            }
         }
-        // the one mapping the columns, the open period and the aggregators follow
-        let mapping = df.renaming(&requested);
         // a rename must not collide two columns onto one name (duplicate
         // column names violate the unique-name contract) — fail-loud. A rename is a
         // new series of the data columns: the cached ones are not carried.
@@ -333,7 +342,7 @@ impl PyDataFrame {
             .into_iter()
             .map(|n| mapping.get(&n).cloned().unwrap_or(n))
             .collect();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = volas_core::SeededHashSet::with_capacity_and_hasher(result.len(), Default::default());
         for n in &result {
             if !seen.insert(n) {
                 return Err(PyValueError::new_err(format!(
@@ -350,7 +359,13 @@ impl PyDataFrame {
     /// new frame. A datetime / int / string column becomes the matching index.
     #[pyo3(signature = (keys))]
     pub(crate) fn set_index(&self, keys: &str) -> PyResult<PyDataFrame> {
-        let inner = self.read()?.set_index(keys).map_err(pyerr)?;
+        let view = self.read()?;
+        let pos = Self::column_position(&view, keys)?;
+        let name = view.names()[pos].as_str();
+        if view.is_computed_at(pos) {
+            return Err(pyerr(VolasError::ColumnNotFound(keys.to_string())));
+        }
+        let inner = view.set_index(name).map_err(pyerr)?;
         self.derive_relabelled(inner)
     }
 
@@ -360,23 +375,33 @@ impl PyDataFrame {
     pub(crate) fn astype(&self, dtypes: &Bound<'_, PyDict>) -> PyResult<PyDataFrame> {
         let view = self.read()?;
         let mut df = view.select(&view.data_names()).map_err(pyerr)?;
+        let items = crate::sequence::dict_items(dtypes);
         let mut mapping = HashMap::new();
-        for entry in crate::sequence::dict_items(dtypes) {
+        let mut seen: volas_core::SeededHashMap<usize, String> =
+            volas_core::SeededHashMap::with_capacity_and_hasher(items.len(), Default::default());
+        for entry in items {
             let (k, v) = entry?;
             let name = k.extract::<String>()?;
             let dt = v.extract::<String>()?;
+            let pos = Self::column_position(&df, &name)?;
+            let actual = df.names()[pos].clone();
+            if let Some(prev) = seen.insert(pos, name.clone()) {
+                return Err(PyValueError::new_err(format!(
+                    "astype: conflicting keys {prev:?} and {name:?} both name column {actual:?}"
+                )));
+            }
             if let Some(unit) = datetime_unit_of(&dt) {
                 // datetime target: parse a string column, or scale a numeric epoch
                 // column by the dtype's unit (truncating, like a NumPy
                 // `datetime64[unit]` cast).
-                let col = df.column(&name).map_err(pyerr)?.clone();
+                let col = df.columns()[pos].clone();
                 let converted = match col.view() {
                     ColumnView::Datetime(_) | ColumnView::Str(_, _) => col.to_datetime().map_err(pyerr)?,
                     _ => col.epoch_to_datetime(unit).map_err(pyerr)?,
                 };
-                df.set_column(&name, converted).map_err(pyerr)?;
+                df.set_column(&actual, converted).map_err(pyerr)?;
             } else {
-                mapping.insert(name, parse_dtype(&dt)?);
+                mapping.insert(actual, parse_dtype(&dt)?);
             }
         }
         // a new series of the data columns, cast (none cast when only datetimes are)
@@ -389,7 +414,8 @@ impl PyDataFrame {
 
     /// The `n` extreme rows by `column` (ascending for nsmallest).
     fn extreme_rows(&self, df: &Fresh<'_>, n: usize, column: &str, ascending: bool) -> PyResult<PyDataFrame> {
-        let order = df.column(column).map_err(pyerr)?.top_positions(n, ascending).map_err(pyerr)?;
+        let pos = Self::column_position(df, column)?;
+        let order = df.columns()[pos].top_positions(n, ascending).map_err(pyerr)?;
         self.derive_rows(df, &RowSel::Positions(order))
     }
 

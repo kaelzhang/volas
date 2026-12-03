@@ -30,9 +30,8 @@ pub(crate) fn reduces(col: &Column) -> bool {
 /// The new series of the transformed `cols` of `df` (a [`PyDataFrame::data_view`]): its
 /// names and index, its row 0 at position 0.
 pub(crate) fn cells(df: &DataFrame, cols: Vec<Column>) -> PyResult<PyDataFrame> {
-    DataFrame::new(df.names().to_vec(), cols, Some((**df.index()).clone()))
-        .map(PyDataFrame::plain)
-        .map_err(pyerr)
+    let inner = DataFrame::new(df.names().to_vec(), cols, Some((**df.index()).clone())).map_err(pyerr)?;
+    PyDataFrame::plain(inner)
 }
 
 /// A frame's values as a reader may see them: fresh (no cached directive column waits
@@ -211,10 +210,12 @@ pub struct PyDataFrame {
 }
 
 impl PyDataFrame {
-    /// Wrap a core frame as a plain (non-cumulating) DataFrame — the default for
-    /// every derived frame (slices, projections, head/tail, ...).
-    pub(crate) fn plain(inner: DataFrame) -> Self {
-        PyDataFrame { inner, tf: None, window: None }
+    /// Wrap a core frame as a plain (non-cumulating) DataFrame — the one validated
+    /// construction owner for plain frames, enforcing directive-identity uniqueness
+    /// so no entry point can return a frame with conflicting column identities.
+    pub(crate) fn plain(inner: DataFrame) -> PyResult<Self> {
+        Self::validate_schema(&inner)?;
+        Ok(PyDataFrame { inner, tf: None, window: None })
     }
 
     /// The logical `[start, len)` row range a windowed frame exposes (the last
@@ -388,9 +389,13 @@ impl PyDataFrame {
             .iter()
             .map(|(_, cj)| Column::f64(numeric.iter().map(|(_, ci)| op(ci, cj)).collect()))
             .collect();
-        DataFrame::new(names.clone(), cols, Some(Index::new(None, volas_core::IndexKind::Str(names.into())).map_err(pyerr)?))
-            .map(PyDataFrame::plain)
-            .map_err(pyerr)
+        let inner = DataFrame::new(
+            names.clone(),
+            cols,
+            Some(Index::new(None, volas_core::IndexKind::Str(names.into())).map_err(pyerr)?),
+        )
+        .map_err(pyerr)?;
+        PyDataFrame::plain(inner)
     }
 
     /// `df.where` / `df.mask` shared core: per-cell keep/replace against a
@@ -434,7 +439,7 @@ impl PyDataFrame {
         // and the row labels must agree (the one alignment rule) — a cond built on a
         // different index would silently filter the wrong rows.
         require_aligned(base.index(), cond_inner.index())?;
-        let cond = &PyDataFrame::plain(cond_inner);
+        let cond = &PyDataFrame::plain(cond_inner)?;
         // the condition must be boolean — a numeric mask is rejected (pandas-shaped)
         if let Some(cc) = cond
             .inner
@@ -642,7 +647,7 @@ impl PyDataFrame {
             if is_idx {
                 ts = Some(v.clone());
             }
-            if let Some(pos) = inner.column_pos(key).filter(|_| !inner.is_computed(key)) {
+            if let Some(pos) = inner.column_pos(key).filter(|&pos| !inner.is_computed_at(pos)) {
                 data_vals[pos] = Some(v);
             } else if !is_idx {
                 extras.push((key.to_owned(), v));

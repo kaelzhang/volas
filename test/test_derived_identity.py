@@ -177,6 +177,23 @@ def test_import_rejects_equivalent_physical_owners(source, tmp_path):
             read_csv(str(path))
 
 
+@pytest.mark.parametrize('tz', [None, 'UTC', 'America/New_York'])
+@pytest.mark.parametrize('empty', [False, True])
+@pytest.mark.parametrize('pair', [('ema:2', 'EMA:02'), ('macd', 'MACD')])
+def test_from_pandas_rejects_equivalent_physical_owners_tz_and_empty(tz, empty, pair):
+    import pandas as pd
+
+    left, right = pair
+    vals = [] if empty else [1.0, 2.0]
+    if tz is None:
+        pdf = pd.DataFrame({left: vals, right: vals})
+    else:
+        idx = pd.DatetimeIndex([] if empty else ['2024-01-01 00:00', '2024-01-01 00:01'], tz=tz)
+        pdf = pd.DataFrame({left: vals, right: vals}, index=idx)
+    with pytest.raises(ValueError, match='both own directive identity'):
+        DataFrame.from_pandas(pdf)
+
+
 @pytest.mark.parametrize('accessor', ['iloc', 'loc'])
 def test_bool_mask_wrong_length_never_becomes_positions(accessor):
     f = DataFrame({'close': np.arange(6.)})

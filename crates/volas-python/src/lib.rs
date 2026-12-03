@@ -272,9 +272,12 @@ fn _directive_facts<'py>(
     if let Some(columns) = columns {
         // Harness inventory facts use the same binding owner as execution. A physical
         // directive label is data at every nesting level, with no command warm-up.
-        let identities: Vec<_> = columns.iter().map(|c| crate::frame_identity::data_identity(c)).collect();
+        let mut by_identity = volas_core::SeededHashMap::with_capacity_and_hasher(columns.len(), Default::default());
+        for col in &columns {
+            by_identity.entry(crate::frame_identity::data_identity(col)).or_insert(col.as_str());
+        }
         let bound = volas_directive::bind_frame_resolved(&node, &|name| {
-            identities.iter().position(|id| id.as_ref() == name).map(|i| columns[i].clone())
+            by_identity.get(name).map(|&col| col.to_string())
         }, directive).map_err(directive_err)?;
         let reach = volas_directive::lookback::reach(&bound);
         let class = reach.history.class();
