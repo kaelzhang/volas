@@ -1,0 +1,627 @@
+"""Cumulative materialization budget and pre-allocation admission for ``_unpickle``.
+
+Every channel a pickled payload carries — frame columns, index labels, carried states,
+raw checkpoints, lead rows, open time-frame bars, Series and Row payloads — validates
+structure and charges one shared host-memory budget before copying or allocating any
+payload buffer, so memo sharing cannot amplify a small pickle past physical memory.
+"""
+
+import pickle
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import volas_rs
+from volas import DataFrame
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _rss_mib(pid: int) -> float:
+    out = subprocess.run(
+        ['ps', '-o', 'rss=', '-p', str(pid)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    text = out.stdout.strip()
+    return int(text) / 1024.0 if text.isdigit() else 0.0
+
+
+def _run_under_rss_cap(code: str, cap_mib: int = 220) -> tuple[int, str, str, float, bool]:
+    """Run ``code`` in a fresh Python child, terminating it if live RSS exceeds ``cap_mib``."""
+    proc = subprocess.Popen(
+        [sys.executable, '-B', '-c', code],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=ROOT,
+    )
+    peak_live = 0.0
+    killed = False
+    deadline = time.monotonic() + 60.0
+    while proc.poll() is None and time.monotonic() < deadline:
+        rss = _rss_mib(proc.pid)
+        if rss > peak_live:
+            peak_live = rss
+        if rss > cap_mib:
+            killed = True
+            proc.kill()
+            break
+        time.sleep(0.015)
+    stdout, stderr = proc.communicate(timeout=60)
+    peak = peak_live
+    for line in stdout.splitlines():
+        if line.startswith('PEAK_MIB='):
+            peak = max(peak, float(line.split('=', 1)[1]))
+    return proc.returncode, stdout, stderr, peak, killed
+
+
+CHILD_PRELUDE = """
+import os, pickle, resource, sys
+import numpy as np
+import volas, volas_rs
+
+def peak_mib():
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return ru / (1024.0 * 1024.0) if sys.platform == 'darwin' else ru / 1024.0
+
+def host_bytes():
+    return os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGESIZE')
+
+def run_expect(payload, expected_exc, needle, roundtrip=True):
+    state = pickle.loads(pickle.dumps(payload)) if roundtrip else payload
+    try:
+        volas_rs._unpickle(state)
+    except expected_exc as exc:
+        msg = str(exc)
+        assert needle in msg, f'unexpected message: {msg!r}'
+        print(f'EXC={type(exc).__name__}: {msg}')
+        print(f'PEAK_MIB={peak_mib():.1f}')
+    else:
+        raise AssertionError(f'expected {expected_exc.__name__}, but _unpickle succeeded')
+"""
+
+
+# --- 1. Invalid memo-shared payloads refused before any payload copy ----------
+
+INVALID_MEMO_CASES = [
+    (
+        'state',
+        """
+df = volas.DataFrame({'close': [10.0 + i for i in range(10)]})
+for p in range(2, 182):
+    _ = df[f'ema:{p}']
+st = dict(df.__reduce__()[1][0])
+bad = np.ones(500_000, dtype=np.float64)
+st['computed'] = [dict(c, state=(9, bad), state_before_last=None) for c in st['computed']]
+# A non-array sentinel in column 19 must never be reached before column 0 rejects.
+st['computed'][19]['state'] = (9, 'not-an-array')
+run_expect(st, ValueError, '"state" of the cached column "ema:2"')
+""",
+        '"state" of the cached column "ema:2"',
+    ),
+    (
+        'state_before_last',
+        """
+df = volas.DataFrame({'close': [10.0 + i for i in range(10)]})
+for p in range(2, 182):
+    _ = df[f'ema:{p}']
+st = dict(df.__reduce__()[1][0])
+bad = np.ones(500_000, dtype=np.float64)
+st['computed'] = [dict(c, state_before_last=bad) for c in st['computed']]
+run_expect(st, ValueError, '"state_before_last" of the cached column "ema:2"')
+""",
+        '"state_before_last" of the cached column "ema:2"',
+    ),
+    (
+        'checkpoint_state',
+        """
+df = volas.DataFrame({'close': [10.0 + i for i in range(10)]})
+for p in range(2, 182):
+    _ = df[f'ema:{p}']
+st = dict(df.__reduce__()[1][0])
+bad = np.ones(500_000, dtype=np.float64)
+st['computed'] = [
+    dict(c, checkpoint={'at': 5, 'state': bad, 'raw': []})
+    for c in st['computed']
+]
+run_expect(st, ValueError, '"checkpoint.state" of the cached column "ema:2"')
+""",
+        '"checkpoint.state" of the cached column "ema:2"',
+    ),
+    (
+        'checkpoint_raw_with_lost',
+        """
+df = volas.DataFrame({'close': [10.0 + i for i in range(10)]})
+for p in range(2, 162):
+    _ = df[f'ema:{p}']
+st = dict(df.__reduce__()[1][0])
+bad = np.ones(500_000, dtype=np.float64)
+raw_col = ('float64', bad, None)
+st['computed'] = [
+    dict(c, checkpoint={'at': 5, 'state': None, 'raw': [('close', raw_col)]},
+         lost=('value', 'mutually exclusive'))
+    for c in st['computed']
+]
+run_expect(st, ValueError, '"lost" of the cached column "ema:2"')
+""",
+        '"lost" of the cached column "ema:2"',
+    ),
+    (
+        'checkpoint_raw_bad_at',
+        """
+df = volas.DataFrame({'close': [10.0 + i for i in range(10)]})
+for p in range(2, 162):
+    _ = df[f'ema:{p}']
+st = dict(df.__reduce__()[1][0])
+bad = np.ones(500_000, dtype=np.float64)
+raw_col = ('float64', bad, None)
+st['computed'] = [
+    dict(c, checkpoint={'at': 99, 'state': None, 'raw': [('close', raw_col)]})
+    for c in st['computed']
+]
+run_expect(st, ValueError, '"checkpoint.at" of the cached column "ema:2"')
+""",
+        '"checkpoint.at" of the cached column "ema:2"',
+    ),
+    (
+        'checkpoint_raw_overtall',
+        """
+df = volas.DataFrame({'close': [10.0 + i for i in range(10)]})
+for p in range(2, 162):
+    _ = df[f'ema:{p}']
+st = dict(df.__reduce__()[1][0])
+bad = np.ones(500_000, dtype=np.float64)
+raw_col = ('float64', bad, None)
+st['computed'] = [
+    dict(c, checkpoint={'at': 5, 'state': None, 'raw': [('close', raw_col)]})
+    for c in st['computed']
+]
+run_expect(st, ValueError, '"checkpoint.raw" of the cached column "ema:2"')
+""",
+        '"checkpoint.raw" of the cached column "ema:2"',
+    ),
+    (
+        'checkpoint_raw_bad_dtype',
+        """
+df = volas.DataFrame({'close': [10.0 + i for i in range(10)]})
+for p in range(2, 162):
+    _ = df[f'ema:{p}']
+st = dict(df.__reduce__()[1][0])
+bad_dt = np.arange(500_000, dtype=np.int64)
+raw_col = ('datetime64[ns]', bad_dt, None)
+st['origin'] = 500_000
+st['computed'] = [
+    dict(c, since=0, valid_rows=10, first_present=None, state=None, state_before_last=None,
+         checkpoint={'at': 499_999, 'state': None, 'raw': [('close', raw_col)]})
+    for c in st['computed']
+]
+run_expect(st, ValueError, '"checkpoint.raw" of the cached column "ema:2"')
+""",
+        '"checkpoint.raw" of the cached column "ema:2"',
+    ),
+    (
+        'frame_columns_height_mismatch',
+        """
+st = dict(volas.DataFrame({'c0': [1.0]}).__reduce__()[1][0])
+bad = np.ones(500_000, dtype=np.float64)
+st['names'] = [f'c{i}' for i in range(160)]
+st['columns'] = [('float64', bad, None)] * 160
+run_expect(st, ValueError, 'has length 500000')
+""",
+        'has length 500000',
+    ),
+    (
+        'row_height_mismatch',
+        """
+st = dict(volas.DataFrame({'c0': [1.0]}).iloc[0].__reduce__()[1][0])
+bad = np.ones(500_000, dtype=np.float64)
+st['names'] = [f'c{i}' for i in range(160)]
+st['columns'] = [('float64', bad, None)] * 160
+st['index'] = {'kind': 'range', 'name': None, 'start': 0, 'len': 500_000}
+run_expect(st, ValueError, 'a Row of other than one row')
+""",
+        'a Row of other than one row',
+    ),
+    (
+        'lead_origin_zero',
+        """
+st = dict(volas.DataFrame({f'c{i}': [1.0] for i in range(160)}).__reduce__()[1][0])
+bad = np.ones(500_000, dtype=np.float64)
+st['lead'] = [(f'c{i}', ('float64', bad, None)) for i in range(160)]
+run_expect(st, ValueError, '500000 rows before row 0, at position 0')
+""",
+        '500000 rows before row 0, at position 0',
+    ),
+    (
+        'time_frame_open_on_range_index',
+        """
+ts = np.array(['2024-01-01'], dtype='datetime64[ns]')
+tf_st = dict(volas.DataFrame({'c0': [1.0]}, index=ts).cumulate('5m').__reduce__()[1][0])['time_frame']
+st = dict(volas.DataFrame({'c0': [1.0]}).__reduce__()[1][0])
+bad = np.ones(500_000, dtype=np.float64)
+open_bad = {
+    'names': [f'c{i}' for i in range(160)],
+    'columns': [('float64', bad, None)] * 160,
+    'index': {'kind': 'range', 'name': None, 'start': 0, 'len': 500_000},
+}
+st['time_frame'] = {**tf_st, 'open': open_bad}
+run_expect(st, ValueError, 'DatetimeIndex')
+""",
+        'DatetimeIndex',
+    ),
+    (
+        'time_frame_open_wrong_period',
+        """
+ts = np.array(['2024-01-01'], dtype='datetime64[ns]')
+df = volas.DataFrame({f'c{i}': [1.0] for i in range(160)}, index=ts).cumulate('5m')
+st = dict(df.__reduce__()[1][0])
+bad = np.ones(500_000, dtype=np.float64)
+later = (np.arange(500_000, dtype=np.int64) + 1_704_153_600_000_000_000)
+open_bad = {
+    'names': [f'c{i}' for i in range(160)],
+    'columns': [('float64', bad, None)] * 160,
+    'index': {'kind': 'datetime', 'name': None, 'labels': later, 'tz': None},
+}
+st['time_frame'] = {**st['time_frame'], 'open': open_bad}
+run_expect(st, ValueError, '"open" holds other bars')
+""",
+        '"open" holds other bars',
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ('case', 'script', 'needle'),
+    INVALID_MEMO_CASES,
+    ids=[c[0] for c in INVALID_MEMO_CASES],
+)
+def test_invalid_memo_shared_payload_refuses_before_allocating(case, script, needle):
+    rc, stdout, stderr, peak, killed = _run_under_rss_cap(CHILD_PRELUDE + script, cap_mib=220)
+    assert not killed, f'{case}: killed for exceeding RSS cap (peak={peak:.1f} MiB)'
+    assert rc == 0, f'{case}: rc={rc}, stdout={stdout!r}, stderr={stderr[-400:]!r}'
+    assert needle in stdout, stdout
+    assert peak < 220.0, f'{case}: peak RSS {peak:.1f} MiB exceeded guard'
+
+
+# --- 2. Valid memo-shared payloads exceeding physical memory refused ----------
+
+@pytest.mark.parametrize('channel', [
+    'dataframe_columns',
+    'series_str_column',
+    'series_str_index',
+    'row_str_columns',
+    'lead_columns',
+    'checkpoint_raw',
+    'time_frame_open',
+    'cross_channel_columns_plus_lead',
+    'strided_state_broadcast',
+])
+def test_valid_memo_shared_payload_over_host_memory_refuses_before_allocating(channel):
+    scripts = {
+        'dataframe_columns': """
+arr = np.zeros(4_000_000, dtype=np.float64)  # 32 MB
+n = host_bytes() // arr.nbytes + 2
+st = dict(volas.DataFrame({'c0': [1.0]}).__reduce__()[1][0])
+st['names'] = [f'c{i}' for i in range(n)]
+st['columns'] = [('float64', arr, None)] * n
+st['index'] = {'kind': 'range', 'name': None, 'start': 0, 'len': len(arr)}
+run_expect(st, MemoryError, 'physical memory')
+""",
+        'series_str_column': """
+big = 'a' * 4_000_000  # 4 MB string shared across list slots
+n = host_bytes() // len(big) + 2
+st = dict(volas.DataFrame({'s': ['x']})['s'].__reduce__()[1][0])
+st['column'] = ('str', [big] * n, None)
+st['index'] = {'kind': 'range', 'name': None, 'start': 0, 'len': n}
+run_expect(st, MemoryError, 'physical memory')
+""",
+        'series_str_index': """
+big = 'a' * 4_000_000  # 4 MB string shared across str index labels
+n = host_bytes() // len(big) + 2
+st = dict(volas.DataFrame({'x': [1.0]})['x'].__reduce__()[1][0])
+st['column'] = ('float64', np.zeros(n, dtype=np.float64), None)
+st['index'] = {'kind': 'str', 'name': None, 'labels': [big] * n}
+run_expect(st, MemoryError, 'physical memory')
+""",
+        'row_str_columns': """
+big = 'a' * 4_000_000
+n = host_bytes() // len(big) + 2
+st = dict(volas.DataFrame({'c0': ['x']}).iloc[0].__reduce__()[1][0])
+st['names'] = [f'c{i}' for i in range(n)]
+st['columns'] = [('str', [big], None)] * n
+run_expect(st, MemoryError, 'physical memory')
+""",
+        'lead_columns': """
+arr = np.zeros(4_000_000, dtype=np.float64)  # 32 MB
+n = host_bytes() // arr.nbytes + 2
+one = np.array([1.0], dtype=np.float64)
+st = dict(volas.DataFrame({'c0': [1.0]}).__reduce__()[1][0])
+st['names'] = [f'c{i}' for i in range(n)]
+st['columns'] = [('float64', one, None)] * n
+st['origin'] = len(arr)
+st['lead'] = [(f'c{i}', ('float64', arr, None)) for i in range(n)]
+run_expect(st, MemoryError, 'physical memory')
+""",
+        'checkpoint_raw': """
+arr = np.zeros(4_000_000, dtype=np.float64)  # 32 MB; each atr:k reads 3 cols (96 MB)
+n_cached = host_bytes() // (3 * arr.nbytes) + 2
+base = volas.DataFrame({'high': [2.0], 'low': [0.5], 'close': [1.0]})
+base['atr:2']
+st = dict(base.__reduce__()[1][0])
+one = np.array([1.0], dtype=np.float64)
+c0 = dict(st['computed'][0])
+raw = [('high', ('float64', arr, None)), ('low', ('float64', arr, None)), ('close', ('float64', arr, None))]
+cached_names = [f'atr:{k}' for k in range(2, 2 + n_cached)]
+st['names'] = ['high', 'low', 'close'] + cached_names
+st['columns'] = [('float64', one, None)] * len(st['names'])
+st['origin'] = len(arr)
+st['computed'] = [
+    dict(c0, name=nm, valid_rows=1, since=0, first_present=None, state=None,
+         state_before_last=None, checkpoint={'at': len(arr) - 1, 'state': None, 'raw': raw}, lost=None)
+    for nm in cached_names
+]
+run_expect(st, MemoryError, 'physical memory')
+""",
+        'time_frame_open': """
+arr = np.zeros(4_000_000, dtype=np.float64)  # 32 MB
+n = host_bytes() // arr.nbytes + 2
+base_ns = np.array(['2024-01-01'], dtype='datetime64[ns]')
+tf_st = dict(volas.DataFrame({'c0': [1.0]}, index=base_ns).cumulate('1D').__reduce__()[1][0])
+one = np.array([1.0], dtype=np.float64)
+open_ts = int(base_ns[0].astype('int64')) + np.arange(len(arr), dtype=np.int64)
+tf_st['names'] = [f'c{i}' for i in range(n)]
+tf_st['columns'] = [('float64', one, None)] * n
+tf_st['time_frame'] = {
+    **tf_st['time_frame'],
+    'open': {
+        'names': tf_st['names'],
+        'columns': [('float64', arr, None)] * n,
+        'index': {'kind': 'datetime', 'name': None, 'labels': open_ts, 'tz': None},
+    },
+}
+run_expect(tf_st, MemoryError, 'physical memory')
+""",
+        'cross_channel_columns_plus_lead': """
+arr = np.zeros(4_000_000, dtype=np.float64)  # 32 MB
+# Each channel alone is ~60% of host RAM (fits); combined is ~120% (must refuse).
+n = (host_bytes() * 3) // (5 * arr.nbytes) + 2
+st = dict(volas.DataFrame({'c0': [1.0]}).__reduce__()[1][0])
+st['names'] = [f'c{i}' for i in range(n)]
+st['columns'] = [('float64', arr, None)] * n
+st['index'] = {'kind': 'range', 'name': None, 'start': 0, 'len': len(arr)}
+st['origin'] = len(arr)
+st['lead'] = [(f'c{i}', ('float64', arr, None)) for i in range(n)]
+run_expect(st, MemoryError, 'physical memory')
+""",
+        'strided_state_broadcast': """
+arr = np.zeros(4_000_000, dtype=np.float64)  # 32 MB
+# Columns alone (~60% of host RAM) and a strided state (~60% of host RAM) each fit alone,
+# but together exceed host physical memory; refused before either materializes.
+n = (host_bytes() * 3) // (5 * arr.nbytes) + 2
+base = volas.DataFrame({'close': [10.0 + i for i in range(10)]})
+base['ema:3']
+st = dict(base.__reduce__()[1][0])
+data_names = [f'c{i}' for i in range(n - 1)]
+st['names'] = ['close'] + data_names + ['ema:3']
+st['columns'] = [('float64', arr, None)] * len(st['names'])
+st['index'] = {'kind': 'range', 'name': None, 'start': 0, 'len': len(arr)}
+huge = np.broadcast_to(np.array([1.0], dtype=np.float64), ((host_bytes() * 3) // (5 * 8) + 2,))
+st['computed'] = [dict(st['computed'][0], valid_rows=len(arr), state=(len(arr) - 1, huge), state_before_last=None)]
+run_expect(st, MemoryError, 'physical memory', roundtrip=False)
+""",
+    }
+    rc, stdout, stderr, peak, killed = _run_under_rss_cap(CHILD_PRELUDE + scripts[channel], cap_mib=320)
+    assert not killed, f'{channel}: killed for exceeding RSS cap (peak={peak:.1f} MiB)'
+    assert rc == 0, f'{channel}: rc={rc}, stdout={stdout!r}, stderr={stderr[-400:]!r}'
+    assert 'MemoryError' in stdout, stdout
+    assert peak < 320.0, f'{channel}: peak RSS {peak:.1f} MiB exceeded guard'
+
+
+def test_legal_non_regular_layouts_and_str_validity_round_trip():
+    """Byte-swapped and strided legal payloads still unpickle cleanly."""
+    df = DataFrame({
+        'f64': [1.5, float('nan'), 3.5],
+        'f32': np.array([1.0, 2.0, 3.0], dtype='float32'),
+        'i64': [10, None, 30],
+        'i32': DataFrame({'x': np.array([1, 2, 3], dtype='int32')})['x'].where(
+            DataFrame({'m': [True, False, True]})['m'],
+        ),
+        'flag': [True, None, False],
+        'text': ['alpha', None, 'gamma'],
+    }, index=['r0', 'r1', 'r2'])
+    st = dict(df.__reduce__()[1][0])
+    # Swap byte order on numeric columns and stride the bool validity / bool values.
+    cols = []
+    for dtype, values, valid in st['columns']:
+        if isinstance(values, np.ndarray) and values.dtype.kind in ('f', 'i'):
+            values = values.astype(values.dtype.newbyteorder('>'))
+        elif isinstance(values, np.ndarray) and values.dtype == bool:
+            padded = np.empty(len(values) * 2, dtype=bool)
+            padded[::2] = values
+            values = padded[::2]
+        if valid is not None:
+            padded = np.empty(len(valid) * 2, dtype=bool)
+            padded[::2] = valid
+            valid = padded[::2]
+        cols.append((dtype, values, valid))
+    restored = volas_rs._unpickle({**st, 'columns': cols})
+    assert restored.equals(df)
+
+    # Byte-swapped state words on a cached directive also round-trip.
+    df_ema = DataFrame({'close': [1.0, 2.0, 3.0, 4.0, 5.0]})
+    df_ema['ema:3']
+    st_ema = dict(df_ema.__reduce__()[1][0])
+    c0 = dict(st_ema['computed'][0])
+    at, words = c0['state']
+    c0['state'] = (at, words.astype('>f8'))
+    c0['state_before_last'] = c0['state_before_last'].astype('>f8')
+    restored_ema = volas_rs._unpickle({**st_ema, 'computed': [c0]})
+    assert restored_ema.equals(df_ema)
+    assert restored_ema.is_computed('ema:3')
+
+    # Integer-range index and byte-swapped datetime index (incl. open bars) round-trip.
+    ts = np.array(['2024-01-01', '2024-01-02', '2024-01-03'], dtype='datetime64[ns]')
+    ir_df = DataFrame({'x': [1.0, 2.0, 3.0]}).iloc[::2]
+    assert pickle.loads(pickle.dumps(ir_df)).equals(ir_df)
+    tf_df = DataFrame({'close': [1.0, 2.0]}, index=ts[:2]).cumulate('5m')
+    tf_st = dict(tf_df.__reduce__()[1][0])
+    tf_st['index'] = {**tf_st['index'], 'labels': tf_st['index']['labels'].astype('>i8')}
+    tf_st['time_frame'] = {
+        **tf_st['time_frame'],
+        'open': {
+            **tf_st['time_frame']['open'],
+            'index': {
+                **tf_st['time_frame']['open']['index'],
+                'labels': tf_st['time_frame']['open']['index']['labels'].astype('>i8'),
+            },
+        },
+    }
+    assert volas_rs._unpickle(tf_st).equals(tf_df)
+
+
+def test_unpickle_malformed_and_mutated_edge_cases():
+    """Purpose-built edge cases for column, index, continuation and open-bar admission."""
+    df = DataFrame({'a': [1.0, 2.0], 'b': [3.0, 4.0]})
+    st = dict(df.__reduce__()[1][0])
+    s_st = dict(df['a'].__reduce__()[1][0])
+
+    # Column validity rules and array type checks.
+    for dtype, bad_val in [
+        ('float64', [1.0, 2.0]),
+        ('float32', [1.0, 2.0]),
+        ('datetime64[ns]', [1, 2]),
+        ('int64', [1, 2]),
+        ('int32', [1, 2]),
+        ('bool', [True, False]),
+    ]:
+        with pytest.raises(ValueError, match='not a 1-D'):
+            volas_rs._unpickle({**s_st, 'column': (dtype, bad_val, None)})
+    with pytest.raises(ValueError, match='carries no validity'):
+        volas_rs._unpickle({**s_st, 'column': ('float64', np.array([1.0, 2.0]), np.array([True, True]))})
+    with pytest.raises(ValueError, match='validity is not a 1-D bool array'):
+        volas_rs._unpickle({**s_st, 'column': ('int64', np.array([1, 2]), [True, True])})
+    with pytest.raises(ValueError, match='validity of 1 cells for 2 values'):
+        volas_rs._unpickle({**s_st, 'column': ('int64', np.array([1, 2]), np.array([True]))})
+
+    # Series height mismatch and str column over/under-length.
+    with pytest.raises(ValueError, match='index length 2 != series length 1'):
+        volas_rs._unpickle({**s_st, 'column': ('float64', np.array([1.0]), None)})
+    with pytest.raises(ValueError, match='index length 2 != series length 3'):
+        volas_rs._unpickle({**s_st, 'column': ('str', ['a', 'b', 'c'], None)})
+    with pytest.raises(ValueError, match='index length 2 != series length 1'):
+        volas_rs._unpickle({**s_st, 'column': ('str', ['a'], None)})
+
+    # Fewer columns than names.
+    with pytest.raises(ValueError, match='2 names but 1 columns'):
+        volas_rs._unpickle({**st, 'columns': [st['columns'][0]]})
+
+    # Malformed int64 and datetime indexes (non-array, NaT, non-increasing).
+    with pytest.raises(ValueError, match='not a 1-D int64 array'):
+        volas_rs._unpickle({**s_st, 'index': {'kind': 'int64', 'name': None, 'labels': [1, 2]}})
+    with pytest.raises(ValueError, match='not a 1-D int64 array'):
+        volas_rs._unpickle({**s_st, 'index': {'kind': 'datetime', 'name': None, 'labels': [1, 2], 'tz': None}})
+    nat = np.iinfo(np.int64).min
+    for bad_ts in ([nat, 1], [1, nat], [2, 1]):
+        with pytest.raises(ValueError):
+            volas_rs._unpickle({
+                **s_st,
+                'index': {'kind': 'datetime', 'name': None, 'labels': np.array(bad_ts, dtype=np.int64), 'tz': None},
+            })
+
+    # Open bars with an int64 index, and time_frame on an int64-indexed frame.
+    ts = np.array(['2024-01-01'], dtype='datetime64[ns]')
+    tf_st = dict(DataFrame({'close': [1.0]}, index=ts).cumulate('5m').__reduce__()[1][0])
+    open_int_idx = {
+        **tf_st['time_frame']['open'],
+        'index': {'kind': 'int64', 'name': None, 'labels': np.array([0], dtype=np.int64)},
+    }
+    with pytest.raises(ValueError, match='without a DatetimeIndex'):
+        volas_rs._unpickle({**tf_st, 'time_frame': {**tf_st['time_frame'], 'open': open_int_idx}})
+    int_df_st = dict(DataFrame({'close': [1.0]}, index=[10]).__reduce__()[1][0])
+    with pytest.raises(ValueError, match='DatetimeIndex'):
+        volas_rs._unpickle({**int_df_st, 'time_frame': tf_st['time_frame']})
+
+    # Non-regular invalid state words, non-array state words, invalid cursor / carried state.
+    df_ema = DataFrame({'close': [1.0, 2.0, 3.0, 4.0, 5.0]})
+    df_ema['ema:3']
+    st_ema = dict(df_ema.__reduce__()[1][0])
+    c0 = dict(st_ema['computed'][0])
+    at, words = c0['state']
+    with pytest.raises(ValueError, match='not a 1-D float64 array'):
+        volas_rs._unpickle({**st_ema, 'computed': [dict(c0, state=(at, [1.0, 2.0]))]})
+    with pytest.raises(ValueError, match='"state" of the cached column "ema:3"'):
+        volas_rs._unpickle({**st_ema, 'computed': [dict(c0, state=(at, np.array([1e300, 0.0], dtype='>f8')), state_before_last=None)]})
+    with pytest.raises(ValueError, match='the cached column "ema:3"'):
+        volas_rs._unpickle({**st_ema, 'computed': [dict(c0, valid_rows=99)]})
+    with pytest.raises(ValueError, match='the carried state of "ema:3"'):
+        volas_rs._unpickle({**st_ema, 'computed': [dict(c0, state=(0, words))]})
+
+    # Lead with unknown column name and unequal column lengths.
+    df_ab = DataFrame({'a': [1.0, 2.0, 3.0], 'b': [4.0, 5.0, 6.0]})
+    st_ab = dict(df_ab.__reduce__()[1][0])
+    st_ab['origin'] = 2
+    with pytest.raises(ValueError, match='rows of "bogus" before row 0'):
+        volas_rs._unpickle({**st_ab, 'lead': [('bogus', ('float64', np.array([1.0]), None))]})
+    with pytest.raises(ValueError, match='rows of "b" before row 0'):
+        volas_rs._unpickle({
+            **st_ab,
+            'lead': [
+                ('a', ('float64', np.array([1.0, 2.0]), None)),
+                ('b', ('float64', np.array([3.0]), None)),
+            ],
+        })
+    # Equal-length two-column lead is admitted cleanly.
+    ok_lead = volas_rs._unpickle({
+        **st_ab,
+        'lead': [
+            ('a', ('float64', np.array([1.0, 2.0]), None)),
+            ('b', ('float64', np.array([3.0, 4.0]), None)),
+        ],
+    })
+    assert ok_lead.equals(df_ab)
+
+    # Mutating string sequence between scan and materialize is refused.
+    class MutatingStrings:
+        def __init__(self, first, second):
+            self._passes = [first, second]
+            self._n = 0
+
+        def __getitem__(self, idx):
+            items = self._passes[min(self._n, 1)]
+            if idx >= len(items):
+                self._n += 1
+                raise IndexError(idx)
+            return items[idx]
+
+    for second in (['toolong', 'b'], ['a']):
+        with pytest.raises(ValueError, match='state mutated while unpickling'):
+            volas_rs._unpickle({**s_st, 'column': ('str', MutatingStrings(['a', 'b'], second), None)})
+
+    # Resizing a NumPy array via a sequence callback between inspect and materialize is refused.
+    arr = np.array([1.0, 2.0], dtype=np.float64)
+
+    class ResizingCols:
+        def __getitem__(self, idx):
+            if idx == 0:
+                return ('float64', arr, None)
+            if idx == 1:
+                arr.resize(1, refcheck=False)
+                return ('float64', np.array([3.0, 4.0], dtype=np.float64), None)
+            raise IndexError(idx)
+
+    with pytest.raises(ValueError, match='state mutated while unpickling'):
+        volas_rs._unpickle({**st, 'columns': ResizingCols()})
+
+    # Self-check: the RSS cap helper actively kills a child that exceeds its cap.
+    _, _, _, _, killed = _run_under_rss_cap(
+        'import time; buf = bytearray(40 * 1024 * 1024); time.sleep(0.5); print(len(buf))',
+        cap_mib=10,
+    )
+    assert killed
+

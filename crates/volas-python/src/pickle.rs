@@ -47,12 +47,13 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use volas_core::{
-    Carried, Checkpoint, Column, ColumnView, ComputedContinuation, Continuation, DataFrame, Index,
-    IndexKind, Series, StateWords, Tz, Validity, VolasError,
+    Carried, Column, ColumnView, ComputedContinuation, Continuation, DataFrame, Index,
+    IndexKind, Series, Tz, Validity, VolasError,
 };
 
-use crate::coerce::{numpy_bools, numpy_input, parse_dtype, Plain};
-use crate::sequence::{sequence_items, sequence_iter};
+use crate::pickle_admit::{budgeted_sequence_items, ColumnPlan, FramePlan, IndexPlan, PickleBudget};
+use crate::pickle_continuation::{admit_origin_range, ComputedPlan, LeadPlan};
+use crate::sequence::sequence_iter;
 #[allow(unused_imports)]
 use crate::*;
 
@@ -63,12 +64,12 @@ pub(crate) const FORMAT: u32 = 1;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// A pickle that is not what [`FORMAT`] describes.
-fn malformed(what: &str) -> PyErr {
+pub(crate) fn malformed(what: &str) -> PyErr {
     PyValueError::new_err(format!("not a volas pickle of format {FORMAT}: {what}"))
 }
 
 /// The entry `key` of a pickled state.
-fn entry<'py>(state: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, PyAny>> {
+pub(crate) fn entry<'py>(state: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, PyAny>> {
     state.get_item(key)?.ok_or_else(|| malformed(&format!("no {key:?} entry")))
 }
 
@@ -109,73 +110,11 @@ fn column_state<'py>(py: Python<'py>, column: &Column) -> PyResult<Bound<'py, Py
     Ok((column.dtype().name(), values, valid).into_pyobject(py)?.into_any())
 }
 
-/// The values of a pickled array of `what` (named only in the error): a 1-D NumPy
-/// array of `T`, admitted into Rust by the one NumPy input rule ([`numpy_input`]) —
-/// whatever its layout.
-fn words<T: Plain>(array: &Bound<'_, PyAny>, what: impl std::fmt::Display, storage: &str) -> PyResult<Vec<T>> {
-    let admitted = numpy_input::<T>(array)?.ok_or_else(|| malformed(&format!("{what} are not a 1-D {storage} array")))?;
-    admitted.into_vec()
-}
-
-/// `"{dtype} values"`, written only when an error names them.
-struct ValuesOf<'a>(&'a str);
-
-impl std::fmt::Display for ValuesOf<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} values", self.0)
-    }
-}
-
-fn column_from_state(state: &Bound<'_, PyAny>) -> PyResult<Column> {
-    let (dtype, values, valid): (String, Bound<'_, PyAny>, Option<Bound<'_, PyAny>>) = state.extract()?;
-    use volas_core::DType;
-    let kind = parse_dtype(&dtype)?;
-    // only int / bool / str cells are ever missing apart from their values
-    if valid.is_some() && matches!(kind, DType::F64 | DType::F32 | DType::Datetime) {
-        return Err(malformed(&format!("a {dtype} column carries no validity")));
-    }
-    let validity = |n: usize| -> PyResult<Validity> {
-        let Some(bits) = &valid else { return Ok(Validity::dense()) };
-        let bits = numpy_bools(bits)?.ok_or_else(|| malformed("the validity is not a 1-D bool array"))?;
-        if bits.len() != n {
-            return Err(malformed(&format!("a validity of {} cells for {n} values", bits.len())));
-        }
-        Ok(Validity::from_valid_iter(n, bits))
-    };
-    let what = ValuesOf(&dtype);
-    match kind {
-        DType::F64 => Ok(Column::f64(words(&values, &what, "float64")?)),
-        DType::F32 => Ok(Column::f32(words(&values, &what, "float32")?)),
-        DType::Datetime => Ok(Column::datetime(words(&values, &what, "int64")?)),
-        DType::I64 => {
-            let v = words::<i64>(&values, &what, "int64")?;
-            let valid = validity(v.len())?;
-            Column::i64_with(v, valid).map_err(pyerr)
-        }
-        DType::I32 => {
-            let v = words::<i32>(&values, &what, "int32")?;
-            let valid = validity(v.len())?;
-            Column::i32_with(v, valid).map_err(pyerr)
-        }
-        DType::Bool => {
-            // read by byte value: a Rust `bool` is never formed from another byte
-            let v = numpy_bools(&values)?.ok_or_else(|| malformed(&format!("{what} are not a 1-D bool array")))?;
-            let valid = validity(v.len())?;
-            Column::bool_with(v, valid).map_err(pyerr)
-        }
-        DType::Utf8 => {
-            let cells = sequence_items::<String>(&values, "str values")?;
-            let valid = validity(cells.len())?;
-            Column::str_with(cells, valid).map_err(pyerr)
-        }
-    }
-}
-
 fn tz_state(tz: &Tz) -> Option<String> {
     tz.is_aware().then(|| tz.name())
 }
 
-fn tz_from_state(py: Python<'_>, state: &Bound<'_, PyAny>) -> PyResult<Tz> {
+pub(crate) fn tz_from_state(py: Python<'_>, state: &Bound<'_, PyAny>) -> PyResult<Tz> {
     match state.extract::<Option<String>>()? {
         Some(name) => crate::timezone::parse(py, &name),
         None => Ok(Tz::Naive),
@@ -215,22 +154,6 @@ fn index_state<'py>(py: Python<'py>, index: &Index) -> PyResult<Bound<'py, PyDic
     Ok(state)
 }
 
-fn index_from_state(state: &Bound<'_, PyAny>) -> PyResult<Index> {
-    let state = state.cast::<PyDict>()?;
-    let labels = || words::<i64>(&entry(state, "labels")?, "the index labels", "int64");
-    let name = entry(state, "name")?.extract()?;
-    let kind = match entry(state, "kind")?.extract::<String>()?.as_str() {
-        "range" => IndexKind::Range { start: entry(state, "start")?.extract()?, len: entry(state, "len")?.extract()? },
-        "integer_range" => return Index::integer_range(name, entry(state, "start")?.extract()?,
-            entry(state, "step")?.extract()?, entry(state, "len")?.extract()?).map_err(pyerr),
-        "int64" => IndexKind::Int64(labels()?.into()),
-        "str" => IndexKind::Str(sequence_items::<String>(&entry(state, "labels")?, "index labels")?.into()),
-        "datetime" => IndexKind::Datetime(labels()?.into(), tz_from_state(state.py(), &entry(state, "tz")?)?),
-        other => return Err(malformed(&format!("index kind {other:?}"))),
-    };
-    Index::new(name, kind).map_err(pyerr)
-}
-
 /// The columns and index of `frame` into `state`: `names`, `columns`, `index`.
 fn frame_state(state: &Bound<'_, PyDict>, frame: &DataFrame) -> PyResult<()> {
     let py = state.py();
@@ -240,81 +163,8 @@ fn frame_state(state: &Bound<'_, PyDict>, frame: &DataFrame) -> PyResult<()> {
     state.set_item("index", index_state(py, frame.index())?)
 }
 
-/// The frame `names` / `columns` / `index` of `state` describe — as tall as its index.
-fn frame_from_state(state: &Bound<'_, PyDict>) -> PyResult<DataFrame> {
-    let names = sequence_items::<String>(&entry(state, "names")?, "column labels")?;
-    let mut columns = Vec::new();
-    for column in entry(state, "columns")?.try_iter()? {
-        if columns.len() == names.len() {
-            return Err(pyerr(VolasError::Shape(format!(
-                "column names and columns have different lengths ({} vs more)",
-                names.len()
-            ))));
-        }
-        columns.push(column_from_state(&column?)?);
-    }
-    DataFrame::new(names, columns, Some(index_from_state(&entry(state, "index")?)?)).map_err(pyerr)
-}
-
 fn named_columns<'py>(py: Python<'py>, columns: &[(String, Column)]) -> PyResult<Vec<(String, Bound<'py, PyAny>)>> {
     columns.iter().map(|(name, column)| Ok((name.clone(), column_state(py, column)?))).collect()
-}
-
-/// Read `checkpoint.raw` for a bound cached column: admit the column-name set
-/// against `node` (and empty when `has_state`) before converting any column object.
-fn raw_from_state(
-    state: &Bound<'_, PyAny>,
-    node: &volas_directive::Ast,
-    has_state: bool,
-    column: &str,
-) -> PyResult<Vec<(String, Column)>> {
-    let refuse = || {
-        PyValueError::new_err(format!(
-            "the frame's continuation is not its own: \"checkpoint.raw\" of the cached column \"{column}\""
-        ))
-    };
-    let mut items = sequence_iter(state)?;
-    if has_state {
-        return match items.next() {
-            None => Ok(Vec::new()),
-            Some(item) => {
-                let _ = item?;
-                Err(refuse())
-            }
-        };
-    }
-    let Some(mut expected) = volas_directive::exec::checkpoint_raw_columns(node) else {
-        return Err(refuse());
-    };
-    let mut pairs = Vec::with_capacity(expected.len());
-    for pair in items {
-        let (name, col) = pair?.extract::<(String, Bound<'_, PyAny>)>()?;
-        if !expected.remove(&name) {
-            return Err(refuse());
-        }
-        pairs.push((name, col));
-    }
-    if !expected.is_empty() {
-        return Err(refuse());
-    }
-    pairs.into_iter().map(|(name, col)| Ok((name, column_from_state(&col)?))).collect()
-}
-
-/// Read `lead` `(name, column)` pairs: admit each name as a unique data column before
-/// converting any column object.
-fn lead_from_state(state: &Bound<'_, PyAny>, data_names: &HashSet<String>) -> PyResult<Vec<(String, Column)>> {
-    let mut seen = HashSet::with_capacity(data_names.len());
-    let mut pairs = Vec::new();
-    for pair in sequence_iter(state)? {
-        let (name, col) = pair?.extract::<(String, Bound<'_, PyAny>)>()?;
-        if !data_names.contains(&name) || !seen.insert(name.clone()) {
-            return Err(PyValueError::new_err(format!(
-                "the frame's continuation is not its own: rows of \"{name}\" before row 0"
-            )));
-        }
-        pairs.push((name, col));
-    }
-    pairs.into_iter().map(|(name, col)| Ok((name, column_from_state(&col)?))).collect()
 }
 
 /// An error a frame keeps (why a history has no checkpoint) as `(kind, message)`.
@@ -336,7 +186,7 @@ fn error_state(error: &VolasError) -> (&'static str, String) {
     }
 }
 
-fn error_from_state((kind, message): (String, String)) -> PyResult<VolasError> {
+pub(crate) fn error_from_state((kind, message): (String, String)) -> PyResult<VolasError> {
     match kind.as_str() {
         "column" => Ok(VolasError::ColumnNotFound(message)),
         "dtype" => Ok(VolasError::DType(message)),
@@ -372,42 +222,6 @@ fn computed_state<'py>(py: Python<'py>, column: &ComputedContinuation) -> PyResu
     state.set_item("checkpoint", checkpoint)?;
     state.set_item("lost", column.lost.as_ref().map(error_state))?;
     Ok(state)
-}
-
-fn computed_from_state(
-    state: &Bound<'_, PyDict>,
-    name: String,
-    node: &volas_directive::Ast,
-) -> PyResult<ComputedContinuation> {
-    let state_words = |value: Bound<'_, PyAny>| -> PyResult<Option<Vec<f64>>> {
-        (!value.is_none()).then(|| words::<f64>(&value, "the state words", "float64")).transpose()
-    };
-    let carried: Option<(usize, Bound<'_, PyAny>)> = entry(state, "state")?.extract()?;
-    let carried = carried.map(|(at, value)| Ok::<_, PyErr>((at, words::<f64>(&value, "the state words", "float64")?))).transpose()?;
-    let checkpoint = match entry(state, "checkpoint")? {
-        point if point.is_none() => None,
-        point => {
-            let point = point.cast::<PyDict>()?;
-            let at = entry(point, "at")?.extract()?;
-            let cp_state = state_words(entry(point, "state")?)?.map(StateWords::from);
-            let raw = raw_from_state(&entry(point, "raw")?, node, cp_state.is_some(), &name)?;
-            Some(Checkpoint { at, state: cp_state, raw })
-        }
-    };
-    let lost = entry(state, "lost")?
-        .extract::<Option<(String, String)>>()?
-        .map(error_from_state)
-        .transpose()?;
-    Ok(ComputedContinuation {
-        name,
-        valid_rows: entry(state, "valid_rows")?.extract()?,
-        since: entry(state, "since")?.extract()?,
-        first_present: entry(state, "first_present")?.extract()?,
-        state: carried,
-        state_before_last: state_words(entry(state, "state_before_last")?)?,
-        checkpoint,
-        lost,
-    })
 }
 
 // --- DataFrame ---------------------------------------------------------------
@@ -478,20 +292,24 @@ impl PyDataFrame {
         Ok(state)
     }
 
-    fn from_pickle_state(state: &Bound<'_, PyDict>) -> PyResult<PyDataFrame> {
-        let frame = frame_from_state(state)?;
+    fn from_pickle_state(state: &Bound<'_, PyDict>, budget: &mut PickleBudget) -> PyResult<PyDataFrame> {
+        // Phase 1: admit every structure, invariant and cumulative byte budget before
+        // copying or allocating any payload buffer.
+        let frame_plan = FramePlan::admit(state, None, budget)?;
         let written: String = entry(state, "volas")?.extract()?;
-        // Pass 1: read each cached column's dict and name without touching state/raw payloads.
         let mut raw_computed = Vec::new();
         let mut computed_names = HashSet::new();
-        for item in entry(state, "computed")?.try_iter()? {
+        for item in sequence_iter(&entry(state, "computed")?)? {
             let dict = item?.cast_into::<PyDict>()?;
             let name: String = entry(&dict, "name")?.extract()?;
-            if !computed_names.insert(name.clone()) {
+            if !frame_plan.has_column(&name) || !computed_names.insert(name.clone()) {
                 return Err(PyValueError::new_err(format!(
                     "the frame's continuation is not its own: the cached column \"{name}\""
                 )));
             }
+            let entry_bytes =
+                std::mem::size_of::<(String, Bound<'_, PyDict>)>() as u128 + name.capacity() as u128;
+            budget.charge(1, entry_bytes, "computed columns")?;
             raw_computed.push((name, dict));
         }
         if !raw_computed.is_empty() && written != VERSION {
@@ -503,36 +321,126 @@ impl PyDataFrame {
                  (df.drop([{names}], axis=1)), then load it and compute them again."
             )));
         }
-        // Each cached column bound again, against the data columns only (as it was cached).
-        let data_names: Vec<String> = frame
+        let data_names: Vec<String> = frame_plan
             .names()
             .iter()
             .filter(|n| !computed_names.contains(n.as_str()))
             .cloned()
             .collect();
-        let data_set: HashSet<String> = data_names.iter().cloned().collect();
-        let empty = frame.select(&data_names).map_err(pyerr)?.slice_data(0, 0);
-        let held = |name: &str| frame.column(name).ok().map(|column| column.dtype());
+        PyDataFrame::validate_data_names(data_names.iter().map(String::as_str))?;
+        let data_dtypes_vec: Vec<volas_core::DType> = data_names
+            .iter()
+            .map(|n| frame_plan.dtype_of(n).expect("data column exists"))
+            .collect();
+        let data_dtypes: HashMap<&str, volas_core::DType> = data_names
+            .iter()
+            .zip(&data_dtypes_vec)
+            .map(|(n, &dt)| (n.as_str(), dt))
+            .collect();
+        let empty = frame_plan.empty_data_frame(&data_names);
+        let height = frame_plan.height();
+        let origin: usize = entry(state, "origin")?.extract()?;
+        let stale_by_write: bool = entry(state, "stale_by_write")?.extract()?;
+        let lead_plan = LeadPlan::admit(&entry(state, "lead")?, origin, &data_dtypes, budget)?;
+        let held_end = admit_origin_range(origin, height, !raw_computed.is_empty())?;
         let mut bound = HashMap::with_capacity(raw_computed.len());
-        let mut computed = Vec::with_capacity(raw_computed.len());
+        let mut computed_plans = Vec::with_capacity(raw_computed.len());
         for (name, dict) in raw_computed {
-            if !frame.has_column(&name) {
-                return Err(PyValueError::new_err(format!(
-                    "the frame's continuation is not its own: the cached column \"{name}\""
-                )));
-            }
-            let (directive, reach) = rebind(&empty, &name, held(&name))?;
+            let (directive, reach) = rebind(&empty, &name, frame_plan.dtype_of(&name))?;
             let node = directive.downcast_ref::<volas_directive::Ast>().expect("bound by rebind");
-            let col = computed_from_state(&dict, name.clone(), node)?;
+            let col = ComputedPlan::admit(
+                &dict, name.clone(), node, height, origin, held_end, &data_dtypes, budget,
+            )?;
             bound.insert(name, (directive, reach));
-            computed.push(col);
+            computed_plans.push(col);
         }
-        let continuation = Continuation {
-            origin: entry(state, "origin")?.extract()?,
-            stale_by_write: entry(state, "stale_by_write")?.extract()?,
-            lead: lead_from_state(&entry(state, "lead")?, &data_set)?,
-            computed,
+        let tf_plan = match entry(state, "time_frame")? {
+            held if held.is_none() => None,
+            held => {
+                let held = held.cast::<PyDict>()?;
+                let agg = |name: String| volas_time::Agg::from_name(&name).map_err(pyerr);
+                let by_name = budgeted_sequence_items::<(String, String)>(
+                    &entry(held, "cumulators")?, "cumulators", budget,
+                )?;
+                let mut seen = HashSet::with_capacity(by_name.len());
+                let by_name = by_name
+                    .into_iter()
+                    .map(|(column, name)| {
+                        if !seen.insert(column.clone()) {
+                            return Err(PyValueError::new_err(format!(
+                                "the time_frame state is not the frame's own: duplicate cumulator for {column:?}"
+                            )));
+                        }
+                        Ok((column, agg(name)?))
+                    })
+                    .collect::<PyResult<Vec<_>>>()?;
+                let cumulators = volas_time::AggSpec::from_assignments(
+                    agg(entry(held, "default")?.extract()?)?,
+                    by_name,
+                );
+                let tf_frame = volas_time::TimeFrame::from_label(
+                    &entry(held, "label")?.extract::<String>()?,
+                )
+                .map_err(pyerr)?;
+                let refold_next: bool = entry(held, "refold_next")?.extract()?;
+                let open_obj = entry(held, "open")?;
+                let has_open = !open_obj.is_none();
+                let (main_tz, main_last_ns) = match frame_plan.index().datetime_meta() {
+                    Some((tz, last)) => (Some(tz), last),
+                    None => (None, None),
+                };
+                let forming = TfState::admit_restored_header(
+                    height > 0, main_tz, main_last_ns, &empty, tf_frame, &cumulators, has_open,
+                )?;
+                let open_plan = if has_open {
+                    let tz = main_tz.expect("admit_restored_header required a strict DatetimeIndex");
+                    Some(FramePlan::admit_open(
+                        open_obj.cast::<PyDict>()?,
+                        &data_names,
+                        &data_dtypes_vec,
+                        tz,
+                        tf_frame,
+                        forming,
+                        budget,
+                    )?)
+                } else {
+                    None
+                };
+                Some((tf_frame, cumulators, open_plan, refold_next))
+            }
         };
+        let window = match entry(state, "window")? {
+            held if held.is_none() => None,
+            held => {
+                let held = held.cast::<PyDict>()?;
+                let declared = budgeted_sequence_items::<String>(
+                    &entry(held, "declared")?, "lookback directives", budget,
+                )?;
+                let w = WindowState::restored(
+                    entry(held, "window")?.extract()?,
+                    entry(held, "max_lookback")?.extract()?,
+                    declared,
+                )?;
+                w.admit_restored(
+                    height,
+                    bound.iter().map(|(n, (d, _))| {
+                        (n.as_str(), d.downcast_ref::<volas_directive::Ast>().expect("bound by rebind"))
+                    }),
+                    |n| computed_names.contains(n),
+                )?;
+                Some(w)
+            }
+        };
+
+        // Phase 2: materialize admitted buffers now that every invariant and the full
+        // cumulative budget have been verified.
+        let frame = frame_plan.materialize()?;
+        let lead = lead_plan.materialize()?;
+        let computed = computed_plans
+            .into_iter()
+            .map(ComputedPlan::materialize)
+            .collect::<PyResult<Vec<_>>>()?;
+        let continuation = Continuation { origin, stale_by_write, lead, computed };
         let inner = frame
             .with_continuation(
                 continuation,
@@ -550,47 +458,14 @@ impl PyDataFrame {
             )
             .map_err(pyerr)?;
         PyDataFrame::validate_schema(&inner)?;
-        let tf = match entry(state, "time_frame")? {
-            held if held.is_none() => None,
-            held => {
-                let held = held.cast::<PyDict>()?;
-                let agg = |name: String| volas_time::Agg::from_name(&name).map_err(pyerr);
-                let by_name = sequence_items::<(String, String)>(&entry(held, "cumulators")?, "cumulators")?;
-                let mut seen = HashSet::with_capacity(by_name.len());
-                let by_name = by_name
-                    .into_iter()
-                    .map(|(column, name)| {
-                        if !seen.insert(column.clone()) {
-                            return Err(PyValueError::new_err(format!(
-                                "the time_frame state is not the frame's own: duplicate cumulator for {column:?}"
-                            )));
-                        }
-                        Ok((column, agg(name)?))
-                    })
-                    .collect::<PyResult<Vec<_>>>()?;
-                let cumulators = volas_time::AggSpec::from_assignments(agg(entry(held, "default")?.extract()?)?, by_name);
-                let open = match entry(held, "open")? {
-                    bars if bars.is_none() => None,
-                    bars => Some(frame_from_state(bars.cast::<PyDict>()?)?),
-                };
-                let frame = volas_time::TimeFrame::from_label(&entry(held, "label")?.extract::<String>()?).map_err(pyerr)?;
-                Some(Box::new(TfState::restored(&inner, frame, cumulators, open, entry(held, "refold_next")?.extract()?)?))
+        let tf = match tf_plan {
+            None => None,
+            Some((tf_frame, cumulators, open_plan, refold_next)) => {
+                let open = open_plan.map(FramePlan::materialize).transpose()?;
+                Some(Box::new(TfState::from_admitted(tf_frame, cumulators, open, refold_next)?))
             }
         };
-        let window = match entry(state, "window")? {
-            held if held.is_none() => None,
-            held => {
-                let held = held.cast::<PyDict>()?;
-                Some(WindowState::restored(
-                    entry(held, "window")?.extract()?,
-                    entry(held, "max_lookback")?.extract()?,
-                    sequence_items(&entry(held, "declared")?, "lookback directives")?,
-                )?)
-            }
-        };
-        let frame = PyDataFrame { inner, tf, window };
-        frame.admit_restored_window()?;
-        Ok(frame)
+        Ok(PyDataFrame { inner, tf, window })
     }
 }
 
@@ -690,20 +565,28 @@ pub(crate) fn _unpickle(py: Python<'_>, state: &Bound<'_, PyDict>) -> PyResult<P
         )));
     }
     let kind: String = entry(state, "type")?.extract()?;
+    let mut budget = PickleBudget::new();
     match kind.as_str() {
-        "DataFrame" => Ok(Py::new(py, PyDataFrame::from_pickle_state(state)?)?.into_any()),
+        "DataFrame" => Ok(Py::new(py, PyDataFrame::from_pickle_state(state, &mut budget)?)?.into_any()),
         "Series" => {
-            let index = std::sync::Arc::new(index_from_state(&entry(state, "index")?)?);
-            let column = column_from_state(&entry(state, "column")?)?;
-            let inner = Series::new(entry(state, "name")?.extract()?, column, index).map_err(pyerr)?;
+            let name: Option<String> = entry(state, "name")?.extract()?;
+            if let Some(n) = &name {
+                budget.charge(1, n.capacity() as u128, "series name")?;
+            }
+            let index_plan = IndexPlan::admit(&entry(state, "index")?, &mut budget)?;
+            let col_plan = ColumnPlan::inspect(
+                &entry(state, "column")?, None, Some(index_plan.len()), &mut budget,
+            )?;
+            let index = std::sync::Arc::new(index_plan.materialize()?);
+            let column = col_plan.materialize()?;
+            let inner = Series::new(name, column, index).map_err(pyerr)?;
             Ok(Py::new(py, PySeries { inner })?.into_any())
         }
         "Row" => {
-            let inner = frame_from_state(state)?;
-            if inner.height() != 1 {
-                return Err(malformed("a Row of other than one row"));
-            }
-            Ok(Py::new(py, PyRow { inner })?.into_any())
+            let plan = FramePlan::admit(state, Some(1), &mut budget)?;
+            PyDataFrame::validate_data_names(plan.names().iter().map(String::as_str))?;
+            let inner = plan.materialize()?;
+            Ok(Py::new(py, PyRow::from_frame(inner)?)?.into_any())
         }
         "Timestamp" => {
             let ns: i64 = entry(state, "ns")?.extract()?;

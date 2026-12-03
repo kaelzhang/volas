@@ -18,6 +18,15 @@ pub struct PyRow {
     pub(crate) inner: DataFrame,
 }
 
+impl PyRow {
+    /// Construct a `Row` from a single-row frame, validating its column schema
+    /// through the same owner as [`PyDataFrame`].
+    pub(crate) fn from_frame(inner: DataFrame) -> PyResult<Self> {
+        PyDataFrame::validate_schema(&inner)?;
+        Ok(PyRow { inner })
+    }
+}
+
 #[pymethods]
 impl PyRow {
     /// The row's index label.
