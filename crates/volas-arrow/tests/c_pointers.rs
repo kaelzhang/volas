@@ -9,8 +9,8 @@ use std::sync::Arc;
 use arrow_array::ffi::to_ffi;
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_array::{
-    Array, ArrayRef, DictionaryArray, Float64Array, Int32Array, RecordBatch, RecordBatchIterator, StringArray,
-    StructArray,
+    Array, ArrayRef, DictionaryArray, Float64Array, Int32Array, Int8Array, LargeStringArray, RecordBatch,
+    RecordBatchIterator, StringArray, StructArray,
 };
 use arrow_schema::{DataType, Field};
 use volas_arrow::{column_from_c_capsules, frame_from_c_stream, FFI_ArrowArray, FFI_ArrowSchema};
@@ -303,4 +303,39 @@ fn stream_schema_metadata_volas_never_reads_is_never_parsed() {
         let got = read(stream(batch(), tamper, untouched_batch));
         assert_eq!(got, format!("imported [\"x\"] {:?} 2", [Column::f64(vec![1., 2.])]));
     }
+}
+
+#[test]
+fn an_empty_string_window_needs_no_value_buffer() {
+    // An empty window past a cell with text: arrow-rs reads no value byte for it (the
+    // value buffer of an empty array is empty), so a producer may leave it null.
+    for column in [Arc::new(StringArray::from(vec!["abc"])) as ArrayRef, Arc::new(LargeStringArray::from(vec!["abc"]))] {
+        let (mut array, schema) = c_data(column);
+        // SAFETY: the exported array is live; its release frees its buffers through its
+        // private data, never through this pointer list.
+        unsafe {
+            let raw = (&mut *array as *mut FFI_ArrowArray).cast::<RawArray>();
+            ((*raw).offset, (*raw).length) = (1, 0);
+            *(*raw).buffers.add(2) = std::ptr::null();
+        }
+        let imported = import(&mut *array, &*schema);
+        assert!(imported.starts_with("imported"), "{imported}");
+    }
+}
+
+#[test]
+fn an_array_extent_is_bounded_by_its_own_item_width() {
+    // 2^58 one-byte cells fit an `isize` of bytes: the window is admitted (and the
+    // import refused by its memory budget, before any cell is read), where the item of
+    // the widest format (32 bytes) would put it past every address space.
+    let (mut array, schema) = c_data(Arc::new(Int8Array::from(vec![1i8])));
+    // SAFETY: the exported array is live; no cell past the first is ever read.
+    unsafe { (*(&mut *array as *mut FFI_ArrowArray).cast::<RawArray>()).length = 1 << 58 };
+    let error = import(&mut *array, &*schema);
+    assert!(error.contains("would materialize 2341871806232657920 bytes, over the host's physical memory"), "{error}");
+    let (mut array, schema) = c_data(Arc::new(Int8Array::from(vec![1i8])));
+    // SAFETY: as above; this window's one-byte cells (and the one past it) pass an `isize`.
+    unsafe { (*(&mut *array as *mut FFI_ArrowArray).cast::<RawArray>()).length = i64::MAX };
+    let error = import(&mut *array, &*schema);
+    assert!(error.contains("are out of range"), "{error}");
 }

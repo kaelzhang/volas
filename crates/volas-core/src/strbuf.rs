@@ -10,7 +10,7 @@
 
 use std::fmt;
 
-use crate::buffer::Buffer;
+use crate::buffer::{Appender, Buffer};
 use crate::error::{Result, VolasError};
 use crate::validity::Validity;
 
@@ -210,11 +210,34 @@ impl StrBuffer {
     /// every other view rather than being rebuilt, so a live row-by-row append stays
     /// amortised `O(1)` per cell instead of `O(n)` (which made repeated append `O(n²)`).
     /// A borrowed buffer materialises once on the first append.
+    ///
+    /// # Panics
+    ///
+    /// When a buffer cannot grow. The cells appended before then stay whole, and the
+    /// offsets still end at the data's length (see [`Appending`]).
     pub fn extend<S: AsRef<str>>(&mut self, items: impl IntoIterator<Item = S>) {
-        let (mut data, mut offsets) = (self.data.appender(), self.offsets.appender());
+        let mut run = Appending { data: self.data.appender(), offsets: self.offsets.appender() };
         for s in items {
-            data.extend_from_slice(s.as_ref().as_bytes());
-            offsets.extend_from_slice(&[data.len() as i64]);
+            run.data.extend_from_slice(s.as_ref().as_bytes());
+            run.offsets.extend_from_slice(&[run.data.len() as i64]);
+        }
+    }
+}
+
+/// A run of [`StrBuffer::extend`]. A cell's bytes are written before its end offset,
+/// so an unwind between the two (the offsets could not grow) leaves bytes past the
+/// last offset: ending the run drops them, keeping `offsets[len] == data.len()` — the
+/// bound the unchecked readers rely on — at no cost per cell.
+struct Appending<'a> {
+    data: Appender<'a, u8>,
+    offsets: Appender<'a, i64>,
+}
+
+impl Drop for Appending<'_> {
+    fn drop(&mut self) {
+        let end = self.offsets.last() as usize;
+        if self.data.len() != end {
+            self.data.truncate(end);
         }
     }
 }
@@ -223,12 +246,21 @@ impl StrBuffer {
     /// Overwrite the last cell with `s` in place (its bytes are the tail of the data
     /// buffer, so only they are rewritten; the offsets stay zero-based and end at the
     /// data's length). No-op on an empty buffer.
+    ///
+    /// # Panics
+    ///
+    /// When the data cannot grow; the cells are then unchanged — the room for the new
+    /// bytes is won before the old ones are dropped, so no write can fail half-way (the
+    /// end offset's write cannot unwind).
     pub fn set_last(&mut self, s: &str) {
         let n = self.len();
         if n == 0 {
             return;
         }
         let start = self.offsets.as_slice()[n - 1] as usize;
+        if let Err(error) = self.data.try_reserve_from(start, s.len().saturating_sub(self.data.len() - start)) {
+            panic!("{error}");
+        }
         self.data.truncate(start);
         self.data.extend_from_slice(s.as_bytes());
         let end = self.data.len() as i64;

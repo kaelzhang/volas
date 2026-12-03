@@ -33,13 +33,7 @@ pub fn frame_to_c_stream(
     // Checked here, never inside the stream's `extern "C"` callbacks (a panic there
     // aborts the process): one name per column, none holding a NUL byte (the C
     // interface carries names as NUL-terminated strings).
-    if names.len() != cols.len() {
-        return Err(ArrowError::InvalidArgumentError(format!(
-            "{} names for {} columns",
-            names.len(),
-            cols.len()
-        )));
-    }
+    named_columns(names, cols)?;
     if let Some(bad) = names.iter().find(|n| n.contains('\0')) {
         return Err(ArrowError::InvalidArgumentError(format!(
             "column name {bad:?} contains a NUL byte, which the Arrow C interface cannot carry"
@@ -57,6 +51,14 @@ pub fn frame_to_c_stream(
     )?;
     let reader = RecordBatchIterator::new(std::iter::once(Ok(batch)), schema);
     Ok(FFI_ArrowArrayStream::new(Box::new(reader)))
+}
+
+/// A frame's columns as an export (or an export request) reads them: one name each.
+pub(crate) fn named_columns(names: &[String], cols: &[Column]) -> Result<(), ArrowError> {
+    if names.len() != cols.len() {
+        return Err(ArrowError::InvalidArgumentError(format!("{} names for {} columns", names.len(), cols.len())));
+    }
+    Ok(())
 }
 
 /// Consume an Arrow C-Stream capsule payload into `(names, columns)` (the DataFrame

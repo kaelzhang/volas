@@ -36,6 +36,7 @@ use std::sync::Arc;
 
 #[path = "buffer/shared.rs"]
 mod shared;
+pub(crate) use shared::Appender;
 use shared::Allocation;
 use crate::missing::{self, InputFact};
 

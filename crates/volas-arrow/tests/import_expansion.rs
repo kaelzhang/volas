@@ -58,3 +58,20 @@ fn a_null_column_the_host_refuses_is_an_import_error() {
         assert!(error.contains("cannot hold 268435456 missing values"), "{error}");
     }
 }
+
+/// The text an expanded string column holds is counted exactly, past what a 32-bit
+/// address space holds (2^32 bytes here, from 4097 keys over one 1 MiB value): a
+/// count that stopped at `usize::MAX` there would sit under a larger budget.
+#[test]
+fn an_expansion_past_a_32_bit_address_space_is_counted_exactly() {
+    let long = "x".repeat(1 << 20);
+    let keys = || arrow_array::Int16Array::from(vec![0; 4097]);
+    let columns: [ArrayRef; 2] = [
+        Arc::new(DictionaryArray::try_new(keys(), Arc::new(LargeStringArray::from(vec![long.as_str()]))).unwrap()),
+        Arc::new(DictionaryArray::try_new(keys(), Arc::new(StringViewArray::from(vec![long.as_str()]))).unwrap()),
+    ];
+    for column in columns {
+        let error = volas_arrow::column_from_arrow_with(&column, ImportOptions { copy: false, max_bytes: Some(1) }).unwrap_err().to_string();
+        assert!(error.contains("would materialize 4296049176 bytes, over max_bytes=1"), "{error}");
+    }
+}

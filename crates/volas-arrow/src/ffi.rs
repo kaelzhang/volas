@@ -63,9 +63,22 @@ unsafe fn import_c_array(
     column_from_validated_data(validate_imported(from_ffi(array, schema)?)?, options)
 }
 
-/// The widest item admitted by `check_schema` (`Decimal256`). Arrow-rs
-/// multiplies the length by the bit width before rounding to bytes.
-const WIDEST_ITEM_BITS: usize = 256;
+/// The bits of one item of an admitted `format`'s widest buffer — the one whose extent
+/// arrow-rs computes from the window, multiplying the length by this width before
+/// rounding to bytes: a bit of a validity bitmap (`n`, `+s`) or a bool, a primitive's
+/// width, a string's offset, a view. A dictionary's format is its keys'.
+fn item_bits(format: &[u8]) -> usize {
+    match format {
+        b"n" | b"+s" | b"b" => 1,
+        b"c" | b"C" => 8,
+        b"s" | b"S" => 16,
+        b"i" | b"I" | b"f" | b"u" | b"tdD" => 32,
+        b"l" | b"L" | b"g" | b"U" | b"tdm" | [b't', b's', ..] => 64,
+        b"vu" => 128,
+        [b'd', b':', ..] if !format.ends_with(b",256") => 128,
+        _ => 256, // `Decimal256`, the widest
+    }
+}
 
 /// The C ABI `ArrowArray` struct (the Arrow C Data Interface spec's stable layout), as
 /// `FFI_ArrowArray` wraps it field for field: what must be checked before arrow-rs
@@ -132,20 +145,17 @@ fn count(value: i64) -> Option<usize> {
 }
 
 fn check_raw_array(a: &RawArray, s: &RawSchema) -> Result<(), ArrowError> {
+    // SAFETY: `check_schema` admitted this format: a live, NUL-terminated string.
+    let format = unsafe { CStr::from_ptr(s.format) }.to_bytes();
     let window = count(a.offset).zip(count(a.length));
     let items = window.and_then(|(offset, length)| offset.checked_add(length)?.checked_add(1));
-    let bytes = match a.n_buffers {
-        0 | 1 => items.map(|n| n.div_ceil(8)), // a validity bitmap at most
-        _ => items.and_then(|n| n.checked_mul(WIDEST_ITEM_BITS)).map(|bits| bits / 8),
-    };
+    let bytes = items.and_then(|n| n.checked_mul(item_bits(format))).map(|bits| bits.div_ceil(8));
     let (Some((offset, length)), Some(_)) = (window, bytes.filter(|&bytes| bytes <= isize::MAX as usize)) else {
         return malformed(format!("the offset ({}) and length ({}) are out of range", a.offset, a.length));
     };
     let Some(n_buffers) = count(a.n_buffers).filter(|&n| n == 0 || !a.buffers.is_null()) else {
         return malformed("the buffers are inconsistent".into());
     };
-    // SAFETY: `check_schema` admitted this format: a live, NUL-terminated string.
-    let format = unsafe { CStr::from_ptr(s.format) }.to_bytes();
     // The format's buffer count first: no buffer is read before it is known to be one
     // of the format's (a `null` array has none, so it has no validity bitmap either).
     buffer_count(format, n_buffers)?;
@@ -251,8 +261,8 @@ fn buffer_count(format: &[u8], n: usize) -> Result<(), ArrowError> {
 /// declared sizes go.
 fn buffer_contents(a: &RawArray, format: &[u8], offset: usize, end: usize, n_buffers: usize) -> Result<(), ArrowError> {
     match format {
-        b"u" => string_offsets::<i32>(a, end),
-        b"U" => string_offsets::<i64>(a, end),
+        b"u" => string_offsets::<i32>(a, end, end > offset),
+        b"U" => string_offsets::<i64>(a, end, end > offset),
         b"vu" => string_views(a, n_buffers, offset, end),
         _ => Ok(()),
     }
@@ -270,18 +280,19 @@ fn aligned(p: *const u8, align: usize, what: &str) -> Result<(), ArrowError> {
 }
 
 /// A string array's offsets buffer: present (it always spans `offset + 1` offsets),
-/// aligned, and ending at an offset an `isize` holds — the offset arrow-rs reads to
-/// size the value buffer of an array with cells — behind which, when it is not 0, the
-/// value buffer is present.
-fn string_offsets<O: OffsetSizeTrait>(a: &RawArray, end: usize) -> Result<(), ArrowError> {
+/// aligned for an offset, and ending at an offset an `isize` holds — the offset
+/// arrow-rs reads to size the value buffer of an array `with_cells` — behind which,
+/// when it is not 0, the value buffer is present. An empty array's value buffer is
+/// empty, whatever offset its window starts at, so it may be null.
+fn string_offsets<O: OffsetSizeTrait>(a: &RawArray, end: usize, with_cells: bool) -> Result<(), ArrowError> {
     let offsets = buffer(a, 1);
-    aligned(offsets, std::mem::size_of::<O>(), "offsets")?;
+    aligned(offsets, std::mem::align_of::<O>(), "offsets")?;
     // SAFETY: the buffer is aligned and spans `end + 1` offsets (the producer's
     // contract).
     let last = unsafe { *offsets.cast::<O>().add(end) };
     match last.to_isize().filter(|&offset| offset >= 0) {
         None => malformed(format!("the last offset ({last:?}) is out of range")),
-        Some(last) if last > 0 && buffer(a, 2).is_null() => malformed("the values buffer is missing".into()),
+        Some(last) if with_cells && last > 0 && buffer(a, 2).is_null() => malformed("the values buffer is missing".into()),
         Some(_) => Ok(()),
     }
 }
@@ -865,9 +876,10 @@ mod tests {
 
     #[test]
     fn primitive_buffer_bound_accounts_for_arrow_rusts_bit_arithmetic() {
+        // An `int64` ("l") window whose bit count passes `usize`, though its bytes would not.
         let mut slots = [std::ptr::null::<c_void>(); 2];
         let array = RawArray {
-            length: (usize::MAX / 256) as i64,
+            length: (usize::MAX / 64) as i64,
             null_count: 0,
             offset: 0,
             n_buffers: 2,

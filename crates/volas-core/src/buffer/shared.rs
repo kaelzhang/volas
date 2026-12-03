@@ -101,6 +101,20 @@ impl<T: Element> Appender<'_, T> {
         self.buffer.len
     }
 
+    /// The last row (the buffer is not empty).
+    #[inline]
+    pub(crate) fn last(&self) -> T {
+        self.buffer.as_slice()[self.buffer.len - 1]
+    }
+
+    /// End the hold and keep the first `len` rows, as [`Buffer::truncate`].
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.release();
+        self.buffer.truncate(len);
+    }
+
     #[inline]
     pub(crate) fn extend_from_slice(&mut self, other: &[T]) {
         let k = other.len();

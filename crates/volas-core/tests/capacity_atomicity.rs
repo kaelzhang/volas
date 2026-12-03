@@ -177,3 +177,41 @@ fn a_run_of_appends_that_cannot_grow_panics_and_leaves_the_rows_readable() {
     assert_eq!(snapshot.as_slice(), &[7; 8]);
     assert!(buffer.len() >= 8 && buffer.as_slice()[..8] == [7; 8]);
 }
+
+/// A string buffer's offsets end at its data's length — the bound its unchecked
+/// readers rely on — also when a rewrite of its last cell cannot grow and unwinds:
+/// the cells are then exactly as before.
+#[test]
+fn a_last_string_rewrite_that_cannot_grow_panics_and_keeps_the_cells() {
+    use volas_core::StrBuffer;
+    let mut cells = StrBuffer::from_vec(vec!["a".into(), "bc".into()]);
+    let long = "x".repeat(1 << 17);
+    FAIL_LARGE.with(|n| n.set(1));
+    let rewritten = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cells.set_last(&long)));
+    FAIL_LARGE.with(|n| n.set(0));
+    let message = *rewritten.unwrap_err().downcast::<String>().unwrap();
+    assert!(message.contains("cannot reserve column growth"), "{message}");
+    let (offsets, data) = cells.buffers();
+    assert_eq!(offsets.as_slice().last().copied(), Some(data.len() as i64));
+    assert_eq!(cells.to_vec(), ["a", "bc"]);
+}
+
+/// A run of string appends whose offsets cannot grow unwinds with every cell before
+/// the refused one whole and no stray bytes past the last offset.
+#[test]
+fn a_string_append_whose_offsets_cannot_grow_panics_and_keeps_whole_cells() {
+    use volas_core::StrBuffer;
+    let mut cells = StrBuffer::from_vec(vec!["a".into()]);
+    FAIL_LARGE.with(|n| n.set(1));
+    let grown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cells.extend(std::iter::repeat_n("b", 1 << 14))));
+    FAIL_LARGE.with(|n| n.set(0));
+    let message = *grown.unwrap_err().downcast::<String>().unwrap();
+    assert!(message.contains("cannot reserve column growth"), "{message}");
+    let (offsets, data) = cells.buffers();
+    assert_eq!(offsets.as_slice().last().copied(), Some(data.len() as i64));
+    assert!(cells.len() > 1 && cells.len() < 1 + (1 << 14));
+    assert!(cells.iter().skip(1).all(|cell| cell == "b") && cells.get(0) == "a");
+    // The buffer appends again from its last whole cell.
+    cells.extend(["cd"]);
+    assert_eq!(cells.get(cells.len() - 1), "cd");
+}

@@ -79,12 +79,18 @@ fn null_buffer_of(validity: &Validity, len: usize) -> Option<NullBuffer> {
         .then(|| NullBuffer::from_iter((0..len).map(|i| validity.is_valid(i))))
 }
 
-/// Import an Arrow null buffer into a volas [`Validity`] (copies the small bitmap).
-fn validity_of(nulls: Option<&NullBuffer>, len: usize) -> Validity {
+/// Import an Arrow null buffer into a volas [`Validity`] (copies the bitmap; a mask the
+/// host refuses is an import error).
+fn validity_of(nulls: Option<&NullBuffer>, len: usize) -> Result<Validity, arrow_schema::ArrowError> {
     match nulls {
-        None => Validity::dense(),
-        Some(nb) => Validity::from_valid_iter(len, (0..len).map(|i| nb.is_valid(i))),
+        None => Ok(Validity::dense()),
+        Some(nb) => Validity::try_from_valid_iter(len, (0..len).map(|i| nb.is_valid(i))).map_err(refused),
     }
+}
+
+/// An import allocation the host refused, within the import's budget.
+fn refused(error: volas_core::VolasError) -> arrow_schema::ArrowError {
+    arrow_schema::ArrowError::MemoryError(error.to_string())
 }
 
 /// View an imported Arrow primitive slice as a zero-copy buffer. Keep the typed
