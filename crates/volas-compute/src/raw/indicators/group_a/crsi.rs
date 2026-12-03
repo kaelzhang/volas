@@ -167,6 +167,13 @@ pub fn crsi_resume(close: &[f64], rp: usize, sp: usize, rank: usize, from: usize
     Some(prev)
 }
 
+#[doc(hidden)]
+pub fn crsi_state_admits(state: &[f64]) -> bool {
+    state.len() == STREAK + 1
+        && crate::raw::indicators::oscillators::admit_rsi_state(&state[..RSI_STATE]).is_some()
+        && crate::raw::indicators::oscillators::admit_rsi_state(&state[RSI_STATE..STREAK]).is_some()
+}
+
 #[cfg(test)]
 mod publication_tests {
     use super::*;

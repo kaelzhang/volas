@@ -197,6 +197,11 @@ fn smooth_tail(
     }
 }
 
+#[doc(hidden)]
+pub fn kdj_state_admits(want_d: bool, state: &[f64]) -> bool {
+    state.len() == if want_d { 2 } else { 1 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

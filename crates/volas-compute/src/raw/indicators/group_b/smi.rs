@@ -298,9 +298,14 @@ fn stoch_momentum_scale_admits(word: f64) -> bool {
     word == 1.0 || DecayScale::decode(word).is_some()
 }
 
-/// Validate the layout and common price scale of a stochastic-momentum checkpoint.
+/// Validate the layout, stage counts and common price scale of a stochastic-momentum checkpoint.
 #[doc(hidden)]
 pub fn stoch_momentum_state_admits(d: usize, signal: Option<usize>, state: &[f64]) -> bool {
-    let end = price_and_signal_words(MaStage::ema(d).state_len(), signal);
-    state.len().checked_sub(1) == Some(end) && stoch_momentum_scale_admits(state[end])
+    let stage = MaStage::ema(d);
+    let len = stage.state_len();
+    let end = price_and_signal_words(len, signal);
+    d > 0 && signal != Some(0) && state.len().checked_sub(1) == Some(end)
+        && stoch_momentum_scale_admits(state[end])
+        && state[..4 * len].chunks_exact(len).all(|chunk| stage.admit_ema_count(chunk[0]).is_some())
+        && signal.is_none_or(|p| MaStage::ema(p).admit_ema_count(state[4 * len]).is_some())
 }

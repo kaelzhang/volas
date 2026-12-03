@@ -255,3 +255,21 @@ pub fn adxr_resume_one(
     next[DM_TR_WORDS + period - 1] = adx;
     Some((adx + next[DM_TR_WORDS]) / 2.0)
 }
+
+#[doc(hidden)]
+pub fn dm_state_admits(state: &[f64]) -> bool {
+    state.len() == DM_WORDS && Scaled::<1>::from_state(state).is_some()
+}
+#[doc(hidden)]
+pub fn di_state_admits(state: &[f64]) -> bool {
+    state.len() == DM_TR_WORDS && Scaled::<3>::from_state(state).is_some()
+}
+#[doc(hidden)]
+pub fn dx_state_admits(state: &[f64]) -> bool {
+    state.len() == DM_TR_WORDS + 1 && Scaled::<3>::from_state(state).is_some()
+}
+#[doc(hidden)]
+pub fn adxr_state_admits(period: usize, state: &[f64]) -> bool {
+    period > 0 && state.len().checked_sub(DM_TR_WORDS) == Some(period)
+        && Scaled::<3>::from_state(state).is_some()
+}

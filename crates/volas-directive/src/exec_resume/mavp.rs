@@ -104,7 +104,7 @@ impl Mavp {
         for entry in entries {
             let period = decode_state_count(entry[0].abs())
                 .filter(|&p| p > last && self.period(p as f64) == Some(p))?;
-            decode_state_count(entry[1])?;
+            if !self.stage(period).admits_own(&entry[1..]) { return None; }
             last = period;
         }
         // stages read ever more inputs as their periods grow: the last reads the most
@@ -123,7 +123,14 @@ impl Mavp {
         decode_state_count(seen).is_some() && entries.remainder().is_empty() && entries.into_iter().all(|entry| {
             let period = decode_state_count(entry[0])
                 .filter(|&p| p > last && ind::mavp_period(p as f64, self.lo, self.hi) == Some(p));
-            period.inspect(|&p| last = p).is_some() && decode_state_count(entry[1]).is_some()
+            period.inspect(|&p| last = p).is_some_and(|p| {
+                MaStage::new(p, self.matype).is_some_and(|stage| {
+                    let len = stage.state_len();
+                    decode_state_count(entry[1]).is_some()
+                        && stage.admits_state(&entry[2..2 + len])
+                        && entry[2 + len..].iter().all(|&w| w == 0.0)
+                })
+            })
         })
     }
 

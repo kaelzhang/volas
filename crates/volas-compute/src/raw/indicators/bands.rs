@@ -292,3 +292,12 @@ pub fn accbands_band_step(
     })
 }
 }
+
+#[doc(hidden)]
+pub fn boll_band_state_admits(state: &[f64]) -> bool { Slide::<2>::from_state(state).is_some() }
+#[doc(hidden)]
+pub fn hv_state_admits(period: usize, state: &[f64]) -> bool {
+    period > 1 && Slide::<2>::from_state(state).is_some()
+}
+#[doc(hidden)]
+pub fn accbands_band_state_admits(state: &[f64]) -> bool { Slide::<1>::from_state(state).is_some() }

@@ -209,3 +209,8 @@ pub fn asi_resume_one(
     next.copy_from_slice(&[total[0], total[1], c, o]);
     Some(value)
 }
+
+#[doc(hidden)]
+pub fn asi_state_admits(state: &[f64]) -> bool {
+    matches!(*state, [value, power, _, _] if Wide::admits_words([value, power]))
+}

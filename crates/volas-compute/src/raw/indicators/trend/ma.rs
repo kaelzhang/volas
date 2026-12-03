@@ -671,7 +671,7 @@ pub(crate) fn wma_initial() -> Vec<f64> {
     WMA_INITIAL.to_vec()
 }
 
-pub(super) fn read_wma_state(state: &[f64]) -> Option<(Csum, Csum, usize, usize)> {
+pub(crate) fn read_wma_state(state: &[f64]) -> Option<(Csum, Csum, usize, usize)> {
     let [sum, sum_error, weighted, weighted_error, bad, seen] = *<&[f64; WMA_STATE]>::try_from(state).ok()?;
     Some((
         Csum::from_state(&[sum, sum_error])?,
@@ -895,6 +895,27 @@ pub fn bbi_step(
     next.copy_from_slice(&staged);
     Some(bbi_of::<false>(m))
 }
+}
+
+#[doc(hidden)]
+pub fn ema_state_admits(state: &[f64]) -> bool { state.len() == 1 }
+#[doc(hidden)]
+pub fn smma_state_admits(state: &[f64]) -> bool { state.len() == 1 }
+#[doc(hidden)]
+pub fn ma_state_admits(period: usize, matype: usize, state: &[f64]) -> bool {
+    super::MaStage::new(period, matype).is_some_and(|stage| stage.admits_state(state))
+}
+#[doc(hidden)]
+pub fn vwma_state_admits(state: &[f64]) -> bool { Slide::<2>::from_state(state).is_some() }
+#[doc(hidden)]
+pub fn hma_state_admits(period: usize, state: &[f64]) -> bool {
+    period >= 2 && state.len() == hma_state_len(period)
+        && state[..3 * WMA_STATE].chunks_exact(WMA_STATE).all(|w| read_wma_state(w).is_some())
+}
+#[doc(hidden)]
+pub fn bbi_state_admits(state: &[f64]) -> bool {
+    state.len() == 4 * kernels::SMA_STATE
+        && state.chunks_exact(kernels::SMA_STATE).all(|w| Slide::<1>::from_state(w).is_some())
 }
 
 #[cfg(test)]

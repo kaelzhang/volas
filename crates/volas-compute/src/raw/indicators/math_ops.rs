@@ -511,6 +511,13 @@ pub fn index_resume_one(data: &[f64], period: usize, row: usize, origin: usize, 
     Some(position(data, trailing, row, index))
 }
 
+#[doc(hidden)]
+pub fn sum_state_admits(state: &[f64]) -> bool { crate::guard::Slide::<1>::from_state(state).is_some() }
+#[doc(hidden)]
+pub fn index_state_admits(state: &[f64]) -> bool {
+    matches!(*state, [index, _] if crate::guard::decode_state_count(index).is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

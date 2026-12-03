@@ -495,3 +495,13 @@ fn keltner_resume_at(
     let ema = super::ema_resume_one(bars[2], ema_period, row, &state[0..1], ne)?;
     Some(read(atr, ema))
 }
+
+#[doc(hidden)]
+pub fn atr_state_admits(state: &[f64]) -> bool {
+    matches!(*state, [word] if Atr::from_state(word).is_some())
+}
+
+#[doc(hidden)]
+pub fn keltner_band_state_admits(state: &[f64]) -> bool {
+    matches!(*state, [_, atr] if Atr::from_state(atr).is_some())
+}

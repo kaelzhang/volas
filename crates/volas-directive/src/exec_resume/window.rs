@@ -374,3 +374,16 @@ pub(super) fn recursive_ppo(name: &str, args: &[ArgValue]) -> Option<ind::Recurs
     if name != "ppo" { return None; }
     ind::RecursivePpo::new(arg_usize(args, 0), arg_usize(args, 1), arg_usize(args, 2))
 }
+
+pub(super) fn composite_admits(name: &str, sub: Option<&str>, args: &[ArgValue], state: &[f64]) -> bool {
+    if let Some(ppo) = recursive_ppo(name, args) {
+        return ppo.admits(state);
+    }
+    let Some(a) = averages(name, sub, args) else { return false };
+    let (lf, ls) = (a.fast.state_len(), a.slow.state_len());
+    let smooth = a.smooth.map_or(0, |s| s.chained_len());
+    state.len() == lf + ls + smooth
+        && a.fast.admits_state(&state[..lf])
+        && a.slow.admits_state(&state[lf..lf + ls])
+        && a.smooth.is_none_or(|s| s.admits_chained(&state[lf + ls..]))
+}

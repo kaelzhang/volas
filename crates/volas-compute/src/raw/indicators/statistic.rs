@@ -5,7 +5,7 @@ use crate::guard::{NonFiniteRows, RowGuard, Unguarded};
 use crate::range::Flat;
 use volas_core::float::{Wide, exact_centered_cross};
 
-mod linreg_recovery;
+mod admits; mod linreg_recovery; pub use admits::*;
 
 // ---------------------------------------------------------------------------
 // Statistic — rolling regression & dispersion
@@ -778,7 +778,7 @@ pub enum LinregLine {
 /// The length of [`linreg_fit_pass`]'s resumable state: `[Σy, Σage·y]` (each a [`Csum`]),
 /// the non-finite rows in the window, the rows of the first window seen, the absolute
 /// position of the next row (for re-anchoring).
-const LINREG_STATE: usize = 2 * Csum::STATE + 3;
+pub(super) const LINREG_STATE: usize = 2 * Csum::STATE + 3;
 
 /// [`linreg_fit_pass`]'s state after the rows of `data` (shared by the whole family).
 pub fn linreg_state(data: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {

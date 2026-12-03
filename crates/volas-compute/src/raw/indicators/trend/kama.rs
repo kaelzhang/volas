@@ -353,3 +353,6 @@ pub(super) fn kama_append(prior: &[f64], newest: f64, state: &[f64], next: &mut 
     k.write_state(next);
     Some(k.kama)
 }
+
+#[doc(hidden)]
+pub fn kama_state_admits(state: &[f64]) -> bool { KamaState::from_state(state).is_some() }

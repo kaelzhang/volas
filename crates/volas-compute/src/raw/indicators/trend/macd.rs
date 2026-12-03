@@ -220,3 +220,8 @@ pub fn macd_signal_resume_one(
     Some(if histogram { line - sig } else { sig })
 }
 
+#[doc(hidden)]
+pub fn macd_state_admits(state: &[f64]) -> bool { state.len() == 2 }
+#[doc(hidden)]
+pub fn macd_signal_state_admits(state: &[f64]) -> bool { state.len() == 3 }
+

@@ -508,6 +508,19 @@ pub fn ad_resume_one(
     Some(ad.value())
 }
 
+#[doc(hidden)]
+pub fn obv_state_admits(state: &[f64]) -> bool {
+    state.len() == Total::WORDS + 1 && Total::from_state(state).is_some()
+}
+#[doc(hidden)]
+pub fn ad_state_admits(state: &[f64]) -> bool {
+    state.len() == Total::WORDS && Total::from_state(state).is_some()
+}
+#[doc(hidden)]
+pub fn adosc_state_admits(state: &[f64]) -> bool {
+    state.len() == Scaled::<3>::WORDS && Scaled::<3>::from_state(state).is_some()
+}
+
 
 #[cfg(test)]
 mod tests {

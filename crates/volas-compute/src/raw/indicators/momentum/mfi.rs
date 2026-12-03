@@ -347,3 +347,6 @@ pub fn mfi_step(
     slide.write_state(next);
     Some(out)
 }
+
+#[doc(hidden)]
+pub fn mfi_state_admits(state: &[f64]) -> bool { Slide::<2>::from_state(state).is_some() }

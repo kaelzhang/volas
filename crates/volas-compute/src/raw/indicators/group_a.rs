@@ -652,6 +652,25 @@ pub fn kst_step(close: &[f64], row: usize, state: &[f64], next: &mut [f64]) -> O
 }
 }
 
+#[doc(hidden)]
+pub fn pvt_state_admits(state: &[f64]) -> bool {
+    state.len() == Total::WORDS + 1 && Total::from_state(state).is_some()
+}
+#[doc(hidden)]
+pub fn volume_index_state_admits(state: &[f64]) -> bool { state.len() == 3 }
+#[doc(hidden)]
+pub fn cmf_state_admits(state: &[f64]) -> bool {
+    state.len() == 2 * super::SUM_STATE
+        && state.chunks_exact(super::SUM_STATE).all(|w| Slide::<1>::from_state(w).is_some())
+}
+#[doc(hidden)]
+pub fn dpo_state_admits(state: &[f64]) -> bool { Slide::<1>::from_state(state).is_some() }
+#[doc(hidden)]
+pub fn kst_state_admits(state: &[f64]) -> bool {
+    state.len() == 4 * kernels::SMA_STATE
+        && state.chunks_exact(kernels::SMA_STATE).all(|w| Slide::<1>::from_state(w).is_some())
+}
+
 
 #[cfg(test)]
 mod tests {

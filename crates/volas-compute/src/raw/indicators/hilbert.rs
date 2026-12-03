@@ -839,6 +839,33 @@ pub fn mama_resume_one(price: &[f64], fast: f64, slow: f64, fama_line: bool, row
     Some(masked(row, LB_PERIOD, average.value(fama_line)))
 }
 
+#[doc(hidden)]
+pub fn ht_core_state_admits(state: &[f64]) -> bool {
+    <&[f64; CORE_STATE_LEN]>::try_from(state).ok().and_then(HtCoreState::deserialize).is_some()
+}
+#[doc(hidden)]
+pub fn ht_dcphase_state_admits(state: &[f64]) -> bool {
+    state.len() == CORE_STATE_LEN + DCPHASE_STATE_LEN
+        && ht_core_state_admits(&state[..CORE_STATE_LEN])
+        && DcPhase::from_state(state, &mut { CORE_STATE_LEN }).is_some()
+}
+#[doc(hidden)]
+pub fn ht_trendline_state_admits(state: &[f64]) -> bool {
+    state.len() == CORE_STATE_LEN + ITrend::STATE_LEN
+        && ht_core_state_admits(&state[..CORE_STATE_LEN])
+        && ITrend::from_state(state, &mut { CORE_STATE_LEN }).is_some()
+}
+#[doc(hidden)]
+pub fn ht_trendmode_state_admits(state: &[f64]) -> bool {
+    TrendModeRun::deserialize(state, PHASE_START + 1, PHASE_START + 1).is_some()
+}
+#[doc(hidden)]
+pub fn mama_state_admits(state: &[f64]) -> bool {
+    state.len() == MAMA_STATE_LEN
+        && ht_core_state_admits(&state[..CORE_STATE_LEN])
+        && MamaState::read(&state[CORE_STATE_LEN..]).is_some()
+}
+
 
 #[cfg(test)]
 #[path = "hilbert_tests.rs"]

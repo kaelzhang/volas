@@ -760,3 +760,8 @@ pub fn sarext_resume_one(
     Some(sarext_step(out, high[row], low[row], &p))
 }
 
+#[doc(hidden)]
+pub fn sar_state_admits(state: &[f64]) -> bool { state.len() == 6 }
+#[doc(hidden)]
+pub fn sarext_state_admits(state: &[f64]) -> bool { state.len() == 7 }
+

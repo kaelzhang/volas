@@ -590,6 +590,15 @@ fn stoch_step_with<const COMPLETE: bool>(high: &[f64], low: &[f64], close: &[f64
     }
 }
 
+#[doc(hidden)]
+pub fn stoch_state_admits(stages: &[(usize, usize)], state: &[f64]) -> bool {
+    let Some(ma) = stoch_stages(stages) else { return false };
+    let l1 = ma.0.state_len();
+    state.len() == stoch_state_len(ma)
+        && ma.0.admits_state(&state[..l1])
+        && ma.1.is_none_or(|s| s.admits_chained(&state[l1..]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
