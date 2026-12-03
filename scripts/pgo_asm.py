@@ -16,6 +16,38 @@ from asm_references import References, disassemble
 
 
 
+def _forwarding_wrapper_call(text, wrapper, target):
+    """Return ``(line, statement)`` if ``pub fn <wrapper>`` forwards directly to ``<target>(...)``."""
+    matches = list(re.finditer(
+        rf"^\s*pub\s+fn\s+{re.escape(wrapper)}\b[^{{]*\{{([^{{}}]*)\}}",
+        text,
+        re.MULTILINE,
+    ))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    base = text.count("\n", 0, match.start(1)) + 1
+    body = [
+        (base + offset, line.strip())
+        for offset, line in enumerate(match.group(1).splitlines())
+        if line.strip() and not line.strip().startswith("//")
+    ]
+    if len(body) != 1 or not re.fullmatch(rf"{re.escape(target)}\([^;]*\)", body[0][1]):
+        return None
+    return body[0]
+
+
+def _unique_callsite(text, callee):
+    """Return ``(line, statement)`` if ``.<callee>(...)`` appears at one non-comment call site."""
+    call = re.compile(rf"\.{re.escape(callee)}\(")
+    hits = [
+        (n + 1, line.strip())
+        for n, line in enumerate(text.splitlines())
+        if call.search(line.split("//", 1)[0])
+    ]
+    return hits[0] if len(hits) == 1 else None
+
+
 def inline_carriers(source, functions):
     """Locate source-reviewed containers, never count an absent body as zero.
 
@@ -27,7 +59,8 @@ def inline_carriers(source, functions):
     mappings = {
         "fold_forming_row": (
             "crates/volas-core/src/dataframe/fold_input.rs",
-            "frame.fold_forming_row(row, &self.rows, 0, &self.layout.ops, false)",
+            _unique_callsite,
+            ("fold_forming_row",),
             (
                 "volas_rs::frame_tf::_$LT$impl$u20$volas_rs..frame..PyDataFrame$GT$::fold_bars",
                 "volas_rs::frame_tf::<impl volas_rs::frame::PyDataFrame>::fold_bars",
@@ -36,23 +69,24 @@ def inline_carriers(source, functions):
         ),
         "execute": (
             "crates/volas-directive/src/exec.rs",
-            "execute_node(df, node.node())",
+            _forwarding_wrapper_call,
+            ("execute", "execute_node"),
             ("volas_directive::exec::execute_node",),
             "forwarding-wrapper-target",
         ),
     }
     evidence = {}
-    for name, (path, statement, symbols, kind) in mappings.items():
-        lines = (source / path).read_text().splitlines()
-        locations = [n + 1 for n, line in enumerate(lines) if statement in line]
+    for name, (path, locate, locate_args, symbols, kind) in mappings.items():
+        location = locate((source / path).read_text(), *locate_args)
         # LLVM can retain legacy Rust escapes and a Mach-O leading underscore.
         # Only these exact display forms and an optional Rust hash are admitted.
         pattern = r"_?(?:" + "|".join(re.escape(s) for s in symbols) + r")(?:::h[0-9a-f]{16})?"
         hits = [symbol for symbol in functions if re.fullmatch(pattern, symbol)]
-        if len(locations) == 1 and hits:
+        if location and hits:
+            line, statement = location
             evidence[name] = {
                 "kind": kind,
-                "source": {"path": path, "line": locations[0], "statement": statement},
+                "source": {"path": path, "line": line, "statement": statement},
                 "containers": hits,
                 "isolated_instruction_count": None,
             }

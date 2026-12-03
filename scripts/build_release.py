@@ -258,7 +258,7 @@ def build(root, artifacts, mode, target, ident, profile=None):
     if len(wheels) != 1:
         raise ValueError("expected exactly one wheel")
     wheel = wheels[0]
-    release_artifacts.check_wheel_typing(wheel)
+    release_artifacts.check_wheel_typing(wheel, root)
     if mode != "generate":
         # A deliverable wheel carries no build-machine path. The instrumented training
         # build is never delivered: it records profiles under its own stage directory.
