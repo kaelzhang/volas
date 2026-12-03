@@ -334,7 +334,8 @@ def test_a_row_an_indicator_cannot_compute_never_fails_a_windowed_append():
     w['vr:1']
     for i in range(12):
         w.append(bar(10 + i, 2**53 + 3 if i == 0 else 10 + i))  # never raises
-        assert len(w) == 2 and w._physical_height <= 2 * 3
+        # capacity = window 2 + margin max(lookback 1, resume rows 2) = 4
+        assert len(w) == 2 and w._physical_height <= 2 * 4
         if i == 1:
             with pytest.raises(OverflowError):
                 w['vr:1']  # the bad row is still retained
