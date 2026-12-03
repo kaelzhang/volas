@@ -259,8 +259,14 @@ impl PyDataFrame {
                 )));
             }
         }
-        if let Some(name) = w.declared.iter().find(|n| !self.inner.is_computed(n)) {
-            return Err(refuse(format!("it declares '{name}', which is no cached column")));
+        let mut seen = std::collections::HashSet::with_capacity(w.declared.len());
+        for name in &w.declared {
+            if !self.inner.is_computed(name) {
+                return Err(refuse(format!("it declares '{name}', which is no cached column")));
+            }
+            if !seen.insert(name.as_str()) {
+                return Err(refuse(format!("it declares '{name}' twice")));
+            }
         }
         if self.inner.height() >= w.bound {
             return Err(refuse(format!("it holds {} rows, at or past its drop bound of {}", self.inner.height(), w.bound)));

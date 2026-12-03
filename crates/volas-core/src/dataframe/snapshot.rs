@@ -10,6 +10,7 @@
 //! checkpoint captured for the next drop of the head, the recycled state buffer — are
 //! not part of it: the frame forms them again as it runs.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::column::Column;
@@ -17,6 +18,15 @@ use crate::error::{Result, VolasError};
 
 use super::lead::Lead;
 use super::{Anchors, Checkpoint, CheckpointRef, ComputedMeta, DataFrame, Directive, Reach, STALE_BY_APPEND, STALE_BY_WRITE};
+
+/// What the directive layer admits of a restored continuation: either carried state
+/// words (`state`, `state_before_last`, `checkpoint.state`) or a whole [`Checkpoint`]
+/// (its state and raw-column semantics for the bound directive).
+#[derive(Clone, Copy, Debug)]
+pub enum Carried<'a> {
+    State(&'a [f64]),
+    Checkpoint(&'a Checkpoint),
+}
 
 /// What a cached column carries beyond its values and its directive (see
 /// [`ComputedMeta`], whose fields these are).
@@ -101,7 +111,7 @@ impl DataFrame {
         mut self,
         continuation: Continuation,
         bind: impl Fn(&str) -> Result<(Directive, Reach)>,
-        admits: impl Fn(&Directive, &[f64]) -> bool,
+        admits: impl Fn(&Directive, Carried<'_>) -> bool,
     ) -> Result<DataFrame> {
         let refuse = |why: String| VolasError::Value(format!("the frame's continuation is not its own: {why}"));
         let Continuation { origin, stale_by_write, lead, computed } = continuation;
@@ -117,7 +127,10 @@ impl DataFrame {
         let held_end = crate::index::admit_origin(origin, self.height, !computed.is_empty())
             .map_err(|_| refuse(format!("{} rows at position {origin}", self.height)))?;
         // the frame's data columns: those no cached column names
-        let data: Vec<String> = self.names.iter().filter(|n| !computed.iter().any(|c| &c.name == *n)).cloned().collect();
+        let data: HashSet<String> = {
+            let computed_names: HashSet<&str> = computed.iter().map(|c| c.name.as_str()).collect();
+            self.names.iter().filter(|n| !computed_names.contains(n.as_str())).cloned().collect()
+        };
         let mut held: Vec<Option<Column>> = vec![None; self.names.len()];
         for (name, column) in lead {
             let position = self.column_pos(&name).filter(|&at| column.len() == rows && data.contains(&name) && held[at].is_none());
@@ -147,11 +160,14 @@ impl DataFrame {
             if first_present.is_some_and(|at| at < since || at >= held_end) {
                 return Err(field("first_present"));
             }
-            if state.as_ref().is_some_and(|(_, words)| !admits(&directive, words)) {
+            if state.as_ref().is_some_and(|(_, words)| !admits(&directive, Carried::State(words))) {
                 return Err(field("state"));
             }
-            if state_before_last.as_deref().is_some_and(|words| !admits(&directive, words)) {
+            if state_before_last.as_deref().is_some_and(|words| !admits(&directive, Carried::State(words))) {
                 return Err(field("state_before_last"));
+            }
+            if checkpoint.is_some() && lost.is_some() {
+                return Err(field("lost"));
             }
             if let Some(point) = &checkpoint {
                 // the last row of the history it covers: in the history, at most the
@@ -159,21 +175,22 @@ impl DataFrame {
                 if point.at < since || point.at >= held_end {
                     return Err(field("checkpoint.at"));
                 }
-                if point.state.as_deref().is_some_and(|words| !admits(&directive, words)) {
+                if point.state.as_deref().is_some_and(|words| !admits(&directive, Carried::State(words))) {
                     return Err(field("checkpoint.state"));
                 }
-                // raw rows of the history up to that row: alike, and no more than it has, of
-                // data columns each once, in a dtype the column's rows continue
+                // structural checks on raw rows: alike, no more than the history up to
+                // `point.at`, of distinct data columns, in a dtype the column continues;
+                // semantic admission (state vs raw, exact columns read) lives in `admits`
                 let raw = point.raw.first().map_or(0, |(_, column)| column.len());
-                let continued = |(i, (name, column)): (usize, &(String, Column))| {
-                    data.contains(name)
-                        && !point.raw[..i].iter().any(|(earlier, _)| earlier == name)
-                        && self.column(name).is_ok_and(|rows| column.check_join_lossless(rows).is_ok())
-                };
-                if raw > point.at - since + 1
-                    || point.raw.iter().any(|(_, column)| column.len() != raw)
-                    || !point.raw.iter().enumerate().all(continued)
-                {
+                let mut seen = HashSet::with_capacity(point.raw.len());
+                let structural = raw <= point.at - since + 1
+                    && point.raw.iter().all(|(col_name, column)| {
+                        column.len() == raw
+                            && data.contains(col_name)
+                            && seen.insert(col_name.as_str())
+                            && self.column(col_name).is_ok_and(|rows| column.check_join_lossless(rows).is_ok())
+                    });
+                if !structural || !admits(&directive, Carried::Checkpoint(point)) {
                     return Err(field("checkpoint.raw"));
                 }
             }
@@ -243,8 +260,8 @@ mod tests {
         df.rows(4, 8, &NoReplay)
     }
 
-    /// The directive layer's admission, for a directive of these tests: any words.
-    fn admit(_: &Directive, _: &[f64]) -> bool {
+    /// The directive layer's admission, for a directive of these tests: any words or checkpoint.
+    fn admit(_: &Directive, _: Carried<'_>) -> bool {
         true
     }
 
@@ -398,7 +415,7 @@ mod tests {
         let mut carried = df.continuation();
         carried.computed[0].checkpoint = Some(Checkpoint { at: 5, state: Some(vec![3.0].into()), raw: Vec::new() });
         // the directive layer refuses words holding a 3, here
-        let admits = |_: &Directive, words: &[f64]| !words.contains(&3.0);
+        let admits = |_: &Directive, carried: Carried<'_>| !matches!(carried, Carried::State(words) if words.contains(&3.0));
         assert!(rebuilt(&df).with_continuation(carried.clone(), bind, admit).is_ok());
         for (field, words) in [("state", vec![1.0, 3.0]), ("state_before_last", vec![3.0]), ("checkpoint.state", vec![1.0])] {
             let mut bad = carried.clone();
@@ -425,5 +442,21 @@ mod tests {
         // integer rows before a float column read in their common dtype
         carried.lead[0].1 = Column::i64_with(vec![1; rows], crate::Validity::dense()).unwrap();
         assert!(rebuilt(&df).with_continuation(carried, bind, admit).is_ok());
+    }
+
+    #[test]
+    fn checkpoint_and_lost_are_mutually_exclusive_and_checkpoint_admits_runs() {
+        let df = continued();
+        let bind = |_: &str| Ok((directive(), reach(2)));
+        let mut carried = df.continuation();
+        carried.computed[0].checkpoint = Some(Checkpoint { at: 5, state: Some(vec![1.0].into()), raw: Vec::new() });
+        carried.computed[0].lost = Some(VolasError::Value("gone".into()));
+        let error = rebuilt(&df).with_continuation(carried.clone(), bind, admit).unwrap_err();
+        assert!(matches!(&error, VolasError::Value(why) if why.contains("\"lost\" of")), "{error}");
+
+        carried.computed[0].lost = None;
+        let reject_cp = |_: &Directive, c: Carried<'_>| matches!(c, Carried::State(_));
+        let error = rebuilt(&df).with_continuation(carried, bind, reject_cp).unwrap_err();
+        assert!(matches!(&error, VolasError::Value(why) if why.contains("\"checkpoint.raw\" of")), "{error}");
     }
 }

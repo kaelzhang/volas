@@ -33,7 +33,7 @@ pub use column::{BinOp, BoolOp, CmpOp, Column, ColumnExport, ColumnBorrowExport,
 pub use numeric::{binary_supertype, fits, Numeric};
 pub use validity::{Bitmap, Validity};
 pub use dataframe::{
-    AdmittedAppend, AdmittedBar, AdmittedBars, CheckpointFold, FoldLayout, Anchors, CellWrite, CellWrites, Checkpoint, CheckpointRef, ComputedContinuation, Continuation, DataFrame, Directive, History, Reach, Replay, Retained, StaleComputed, StateWords,
+    AdmittedAppend, AdmittedBar, AdmittedBars, Carried, CheckpointFold, FoldLayout, Anchors, CellWrite, CellWrites, Checkpoint, CheckpointRef, ComputedContinuation, Continuation, DataFrame, Directive, History, Reach, Replay, Retained, StaleComputed, StateWords,
 };
 pub use dtype::DType;
 pub use error::{IoFailure, Result, VolasError};
