@@ -84,10 +84,15 @@ impl Exact {
     /// Add a product of finite floats without rounding its significand or
     /// restricting its exponent to the float64 range.
     pub fn add_product(&mut self, a: f64, b: f64) {
+        self.add_wide_product(Wide::of(a), Wide::of(b));
+    }
+
+    /// Add a product of significands with separate binary exponents.
+    pub fn add_wide_product(&mut self, a: Wide, b: Wide) {
         if a.is_finite() && b.is_finite() {
-            grow_product(self.wide_terms(), Wide::of(a), Wide::of(b));
+            grow_product(self.wide_terms(), a, b);
         } else {
-            self.add(a * b);
+            self.add(a.significand * b.significand);
         }
     }
 
@@ -104,6 +109,22 @@ impl Exact {
         if !divisor.significand.is_finite() || divisor.significand <= 0.0 {
             return f64::NAN;
         }
+        self.divide_expansions(&[divisor])
+    }
+
+    /// Divide by an exact, positive expansion, or return None when the
+    /// divisor is zero, negative or non-finite.
+    #[cold]
+    #[inline(never)]
+    pub fn divided_by_exact(mut self, mut divisor: Self) -> Option<f64> {
+        if divisor.special != 0.0 {
+            return None;
+        }
+        let divisor = divisor.wide_terms();
+        (divisor.last()?.significand > 0.0).then(|| self.divide_expansions(divisor))
+    }
+
+    fn divide_expansions(&mut self, divisor: &[Wide]) -> f64 {
         if self.special != 0.0 {
             return self.special;
         }
@@ -260,6 +281,22 @@ impl Wide {
         Self::new(self.significand / other.significand, self.power.saturating_sub(other.power))
     }
 
+    /// Keep two quotient corrections for arithmetic that can cancel the high word.
+    #[cold]
+    pub fn div_words(self, other: Self) -> [Self; 3] {
+        let power = self.power.saturating_sub(other.power);
+        let head = self.significand / other.significand;
+        let high = Self::new(head, power);
+        let zero = Self::of(0.0);
+        if !head.is_finite() || !other.is_finite() {
+            return [high, zero, zero];
+        }
+        let rest = (-head).mul_add(other.significand, self.significand);
+        let mid = rest / other.significand;
+        let low = (-mid).mul_add(other.significand, rest) / other.significand;
+        [high, Self::new(mid, power), Self::new(low, power)]
+    }
+
     pub(crate) fn sqrt(self) -> Self {
         let significand = if self.power & 1 == 0 { self.significand } else { self.significand * 2.0 };
         Self::new(significand.sqrt(), self.power.div_euclid(2))
@@ -290,6 +327,10 @@ impl Wide {
 
     pub fn is_zero(self) -> bool {
         self.significand == 0.0
+    }
+
+    pub fn is_finite(self) -> bool {
+        self.significand.is_finite()
     }
 
     pub fn is_nan(self) -> bool {
@@ -366,12 +407,23 @@ pub fn wide_average(terms: impl Iterator<Item = Wide>, n: usize) -> Wide {
 /// cross products and the centering correction have cancelled.
 #[cold]
 pub fn exact_centered_cross(pairs: impl Iterator<Item = (f64, f64)>, n: f64) -> Exact {
+    exact_centered_cross_words(pairs.map(|(x, y)| ([Wide::of(x)], [Wide::of(y)])), n)
+}
+
+/// Centred cross moment of finite pairs whose values are sums of wide words.
+#[cold]
+pub fn exact_centered_cross_words<const N: usize>(
+    pairs: impl Iterator<Item = ([Wide; N], [Wide; N])>, n: f64,
+) -> Exact {
     let (mut xs, mut ys, mut products) = (Vec::new(), Vec::new(), Vec::new());
     for (x, y) in pairs {
-        let (x, y) = (Wide::of(x), Wide::of(y));
-        grow_wide(&mut xs, x);
-        grow_wide(&mut ys, Wide { significand: -y.significand, ..y });
-        grow_product(&mut products, x, y);
+        for word in x {
+            grow_wide(&mut xs, word);
+        }
+        for word in y {
+            grow_wide(&mut ys, Wide { significand: -word.significand, ..word });
+        }
+        grow_products(&mut products, &x, &y);
     }
     let mut sum = Exact::default();
     let terms = sum.wide_terms();
@@ -480,20 +532,25 @@ fn normalized_words(terms: impl Iterator<Item = f64>) -> (f64, f64) {
     (hi, lo)
 }
 
-fn quotient_estimate(terms: &[Wide], power: i32, divisor: Wide) -> f64 {
+fn quotient_estimate(terms: &[Wide], power: i32, divisor: &[Wide]) -> f64 {
     let (hi, lo) = normalized_wide_words(terms, power);
-    let d = divisor.significand;
+    let divisor_power = expansion_power(divisor);
+    let (d, tail) = if let [word] = divisor {
+        (word.significand, 0.0)
+    } else {
+        normalized_wide_words(divisor, divisor_power)
+    };
     let q = hi / d;
     // Correct the division before restoring the exponent. The compensated
     // quotient is within one neighboring float even after subnormal rounding.
-    let remainder = (-q).mul_add(d, hi) + lo;
-    shift(q + remainder / d, power.saturating_sub(divisor.power)).clamp(-f64::MAX, f64::MAX)
+    let remainder = (-q).mul_add(d, hi) + (-q).mul_add(tail, lo);
+    shift(q + remainder / d, power.saturating_sub(divisor_power)).clamp(-f64::MAX, f64::MAX)
 }
 
-fn quotient_at_midpoint(terms: &[Wide], divisor: Wide, quotient: f64, residual: &mut Vec<Wide>) -> f64 {
+fn quotient_at_midpoint(terms: &[Wide], divisor: &[Wide], quotient: f64, residual: &mut Vec<Wide>) -> f64 {
     residual.clear();
     residual.extend_from_slice(terms);
-    grow_product(residual, Wide::of(-quotient), divisor);
+    grow_products(residual, &[Wide::of(-quotient)], divisor);
     let Some(&error) = residual.last() else { return quotient };
     let up = !error.is_negative();
     let next = if up { quotient.next_up() } else { quotient.next_down() };
@@ -502,7 +559,7 @@ fn quotient_at_midpoint(terms: &[Wide], divisor: Wide, quotient: f64, residual: 
     // near-ties in the estimate, including the midpoint beyond MAX.
     let gap = if next.is_infinite() { Wide::new(1.0, 970) } else { Wide::new((next - quotient).abs(), -1) };
     let signed_gap = if up { Wide { significand: -gap.significand, ..gap } } else { gap };
-    grow_product(residual, signed_gap, divisor);
+    grow_products(residual, &[signed_gap], divisor);
     let past_midpoint = residual.last().map_or(quotient.to_bits() & 1 != 0, |word| word.is_negative() != up);
     if past_midpoint { next } else { quotient }
 }
@@ -546,6 +603,23 @@ mod quotient_tests {
     }
 
     #[test]
+    fn exact_divisors_preserve_their_low_word_and_reject_invalid_values() {
+        let make = |rows: &[f64]| {
+            let mut sum = Exact::default();
+            for &row in rows {
+                sum.add(row);
+            }
+            sum
+        };
+        let n = make(&[1.0]);
+        let u = f64::EPSILON * 0.5;
+        assert_eq!(n.clone().divided_by_exact(make(&[1.0, u])), Some(1.0_f64.next_down()));
+        for rows in [&[0.0][..], &[-1.0], &[f64::INFINITY]] {
+            assert_eq!(n.clone().divided_by_exact(make(rows)), None);
+        }
+    }
+
+    #[test]
     fn divides_overlapping_words_left_by_opposite_product_overflows() {
         for sign in [1.0, -1.0] {
             let big = sign * 2.0f64.powi(1023);
@@ -555,7 +629,7 @@ mod quotient_tests {
             sum.add_product(2.0, -1.5 * big);
             sum.add_product(3.0, big + 8.0 * small);
             let terms = sum.wide_terms();
-            let divisor = Wide::of(6.0);
+            let divisor = &[Wide::of(6.0)];
             let estimate = quotient_estimate(terms, super::expansion_power(terms), divisor);
             let mut residual = Vec::new();
             let rounded = quotient_at_midpoint(terms, divisor, estimate, &mut residual);

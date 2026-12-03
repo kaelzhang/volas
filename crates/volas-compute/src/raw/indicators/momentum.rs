@@ -155,18 +155,28 @@ fn roc_internal_value(current: f64, prior: f64) -> f64 {
     std::hint::select_unpredictable(current.is_nan() | prior.is_nan(), f64::NAN, Momentum::Roc.ieee_value(current, prior))
 }
 
-/// ROC terms of KST / Coppock have IEEE division at a zero base. Their batch
-/// callers can admit the inputs once; scalar steps retain per-row admission.
+/// Internal ROC keeps IEEE zero-base division and can reuse batch input admission.
 #[inline]
 pub(super) fn unguarded_roc<const COMPLETE: bool>(close: &[f64], p: usize, i: usize) -> f64 {
     if i < p { return f64::NAN; }
     let value = unguarded_roc_value(close[i], close[i - p]);
     if COMPLETE { value } else { missing::term(&[close[i], close[i - p]], value) }
 }
-
 #[inline(always)]
 pub(super) fn unguarded_roc_value(current: f64, prior: f64) -> f64 {
     (current / prior - 1.0) * 100.0
+}
+
+/// Rebuild an overflowing ROC. Its scale becomes part of the consumer's weight.
+pub(super) fn wide_roc(close: &[f64], lag: usize, row: usize) -> ([volas_core::float::Wide; 4], f64) {
+    use volas_core::float::Wide;
+    let (current, prior) = (close[row], close[row - lag]);
+    let value = missing::term(&[current, prior], unguarded_roc_value(current, prior));
+    let zero = Wide::of(0.0);
+    if value.is_infinite() && prior != 0.0 {
+        let [high, mid, low] = Wide::of(current).div_words(Wide::of(prior));
+        ([high, mid, low, Wide::of(-1.0)], 100.0)
+    } else { ([Wide::of(value), zero, zero, zero], 1.0) }
 }
 
 /// Rate of change percentage: `data/data[period ago] - 1` (TA-Lib ROCP).

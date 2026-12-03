@@ -281,7 +281,7 @@ pub fn kst_pass_with<S: crate::pass::StateSink>(close: &[f64], origin: usize, co
     out.extend(r1[first..].iter().zip(&r2[first..]).zip(&r3[first..]).zip(&r4[first..])
         .map(|(((&a, &b), &c), &d)| kst_weighted_sum([a, b, c, d])));
     if missing::holds_missing(&out[first..]) {
-        crate::range::settle(&mut out, first, |i| kst_value_wide([r1[i], r2[i], r3[i], r4[i]]));
+        crate::range::settle(&mut out, first, |i| kst_value_wide(close, i, [r1[i], r2[i], r3[i], r4[i]]));
     }
     out
 }
@@ -293,8 +293,25 @@ fn kst_weighted_sum([a, b, c, d]: [f64; 4]) -> f64 {
 
 #[cold]
 #[inline(never)]
-fn kst_value_wide(legs: [f64; 4]) -> f64 {
-    crate::range::widened(legs, 1, kst_weighted_sum)
+fn kst_value_wide(close: &[f64], row: usize, legs: [f64; 4]) -> f64 {
+    if legs.iter().all(|v| v.is_finite()) {
+        return crate::range::widened(legs, 1, kst_weighted_sum);
+    }
+    use volas_core::float::{Exact, Wide};
+    let mut sum = Exact::default();
+    // A common denominator keeps the weighted legs together until rounding.
+    const DIVISOR: usize = 30;
+    for (leg, (lag, width)) in KST_LEGS.into_iter().enumerate() {
+        let weight = ((leg + 1) * DIVISOR / width) as f64;
+        for bar in row + 1 - width..=row {
+            let (words, scale) = super::momentum::wide_roc(close, lag, bar);
+            let weight = Wide::of(weight * scale);
+            for word in words {
+                sum.add_wide_product(word, weight);
+            }
+        }
+    }
+    sum.divided_by(Wide::of(DIVISOR as f64))
 }
 
 mod emv;
@@ -597,7 +614,8 @@ pub fn kst_step(close: &[f64], row: usize, state: &[f64], next: &mut [f64]) -> O
     }
     next.copy_from_slice(&staged);
     let value = kst_weighted_sum(r);
-    Some(if value.is_finite() { value } else { kst_value_wide(r) })
+    let (lag, width) = KST_LEGS[3];
+    Some(if value.is_finite() || row < lag + width - 1 { value } else { kst_value_wide(close, row, r) })
 }
 }
 

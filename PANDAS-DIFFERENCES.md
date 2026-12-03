@@ -23,7 +23,8 @@ own type system.
 | Datetime storage | `datetime64[ns]` (`i64`) | `i64` UTC epoch-ns (never funneled through `f64`) |
 | `df[name]` for a name that is no column | `KeyError` | a directive is tried: neither a column nor a built-in command raises `DirectiveValueError` (a `ValueError`) |
 | Cached negated comparison directive, e.g. `-(ema:3 > ema:5)` | no directive cache | nullable `int64` in both the first result and refresh after append |
-| Relative Vigor Index | no built-in indicator | batch calculation and append recover the ratio when cancellation rounds either mean to zero. [Relative Vigor Index](docs/indicators-volas.md#user-content-indicator-relative_vigor) |
+| Relative Vigor Index | no built-in indicator | batch calculation and append recover the ratio when cancellation rounds either mean to zero. Its signal recovers representable averages after an internal ratio overflows. [Relative Vigor Index](docs/indicators-volas.md#user-content-indicator-relative_vigor) |
+| BETA, KST and Coppock | no built-in indicators | recover representable outputs after overflowing internal returns. BETA also recovers small cross moments exposed by cancellation. [Indicator arithmetic](docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way) |
 | ALMA, PPO, BIAS, NVI and PVI | no built-in indicators | preserve relative Gaussian weights, representable percentages and volume-index growth across extreme input scales. [Indicator arithmetic](docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way) |
 | A `timedelta64` array as a column | a `timedelta64[ns]` column | raises `TypeError` — there is no timedelta dtype |
 

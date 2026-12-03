@@ -7,13 +7,17 @@ use crate::raw::kernels;
 
 /// 4-bar symmetric weighted MA, weights `[1, 2, 2, 1] / 6` (newest first); NaN until 3 prior
 /// bars exist. The RVI numerator / denominator / signal smoother.
-fn swma4_signal(mut line: Vec<f64>, bounded: bool, first_ready: usize) -> Vec<f64> {
+#[inline(never)]
+fn swma4_signal(
+    mut line: Vec<f64>, bounded: bool, first_ready: usize,
+    recover: impl Fn([f64; 4], usize) -> f64,
+) -> Vec<f64> {
     if !bounded {
         let rows = |i: usize| resume::swma4_rows(|j| line[j], i);
         let mut out = crate::range::compose_rows(line.len(), 3, |i| resume::swma4_mean(rows(i), f64::is_finite));
         let first = first_ready.min(out.len());
         if volas_core::missing::any_missing(&out[first..]) {
-            crate::range::settle(&mut out, first, |i| resume::swma4_wide(rows(i)));
+            crate::range::settle(&mut out, first, |i| recover(rows(i), i));
         }
         return out;
     }
@@ -90,8 +94,8 @@ pub fn relative_vigor_batch(prices: [&[f64]; 4], n: usize, origin: usize, band: 
     // In-band prices are multiples of 2^-452. A four-bar mean lies
     // on a grid of 2^-507 and the SMA divides by at most 2^64.
     // A finite quotient fits below 2^980 even with six units of
-    // signal weight. A non-finite quotient needs no range recovery.
-    swma4_signal(rvi, bounded, n.saturating_add(5))
+    // signal weight. In this band, infinity comes from a zero denominator.
+    swma4_signal(rvi, bounded, n.saturating_add(5), |rows, row| rvi_signal_wide(rows, prices, n, row))
 }
 
 fn rvi_line(prices: [&[f64]; 4], n: usize,
@@ -133,7 +137,7 @@ fn rvi_recover_cancellation(line: &mut [f64], prices: [&[f64]; 4], n: usize) {
             if (start.max(flat_through)..=row).all(|i| close[i] == open[i] && high[i] == low[i]) {
                 flat_through = row + 1;
             } else {
-                *ratio = rvi_small(prices, n, row);
+                *ratio = rvi_wide(prices, n, row).value();
             }
         }
     }
@@ -204,9 +208,9 @@ fn rvi_settle(means: Vec<[f64; 2]>, prices: [&[f64]; 4], n: usize) -> Vec<f64> {
 pub(super) fn rvi_ratio([num, den]: [f64; 2], prices: [&[f64]; 4], n: usize, row: usize) -> f64 {
     let has_window = n > 0 && row >= n.saturating_add(2);
     if num.is_finite() && den.is_finite() {
-        return rvi_finite_ratio([num, den], has_window, || rvi_small(prices, n, row));
+        return rvi_finite_ratio([num, den], has_window, || rvi_wide(prices, n, row).value());
     }
-    if has_window { rvi_small(prices, n, row) } else { f64::NAN }
+    if has_window { rvi_wide(prices, n, row).value() } else { f64::NAN }
 }
 
 #[inline(always)]
@@ -216,9 +220,16 @@ fn rvi_finite_ratio([num, den]: [f64; 2], has_window: bool, recover: impl FnOnce
 
 #[cold]
 #[inline(never)]
-fn rvi_small([open, high, low, close]: [&[f64]; 4], n: usize, row: usize) -> f64 {
+fn rvi_wide(prices: [&[f64]; 4], n: usize, row: usize) -> Wide {
+    let (num, den) = rvi_wide_parts(prices, n, row);
+    num.div(den)
+}
+
+#[cold]
+#[inline(never)]
+fn rvi_wide_parts([open, high, low, close]: [&[f64]; 4], n: usize, row: usize) -> (Wide, Wide) {
     if (row - (n + 2)..=row).any(|i| missing::any_of(&[open[i], high[i], low[i], close[i]])) {
-        return f64::NAN;
+        return (Wide::of(f64::NAN), Wide::of(1.0));
     }
     let sum = |left: &[f64], right: &[f64]| {
         let weights = [1.0, 2.0, 2.0, 1.0];
@@ -227,7 +238,28 @@ fn rvi_small([open, high, low, close]: [&[f64]; 4], n: usize, row: usize) -> f64
             Wide::difference(left[i - lag], right[i - lag]).mul(Wide::of(weight))
         })), 1)
     };
-    sum(close, open).div(sum(high, low)).value()
+    (sum(close, open), sum(high, low))
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn rvi_signal_wide(rows: [f64; 4], prices: [&[f64]; 4], n: usize, row: usize) -> f64 {
+    if rows.iter().all(|v| v.is_finite()) {
+        return resume::swma4_wide(rows);
+    }
+    let mut sum = volas_core::float::Exact::default();
+    for (lag, (value, weight)) in rows.into_iter().zip([1.0, 2.0, 2.0, 1.0]).enumerate() {
+        let weight = Wide::of(weight);
+        if value.is_finite() {
+            sum.add_wide_product(Wide::of(value), weight);
+        } else {
+            let (num, den) = rvi_wide_parts(prices, n, row - lag);
+            for word in num.div_words(den) {
+                sum.add_wide_product(word, weight);
+            }
+        }
+    }
+    sum.divided_by(Wide::of(6.0))
 }
 
 /// RVI signal line = `swma4(RVI)`. Source: Fidelity / MetaTrader — Relative Vigor Index.
