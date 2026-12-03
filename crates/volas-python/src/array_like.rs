@@ -115,3 +115,70 @@ pub(crate) fn label_integer<'py>(key: &Bound<'py, PyAny>) -> PyResult<Option<Bou
     };
     Ok(Some(item.cast_into()?))
 }
+
+/// A Python value admitted as a numeric key or slice bound against an integer index,
+/// matched by value equality without calling `__index__` or `__float__`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NumericLabel {
+    /// A finite or infinite real number placed exactly on the `i64` lattice.
+    Ordered(volas_core::IntBound),
+    /// IEEE-754 NaN: a float value, equal to no integer label and unorderable.
+    Nan,
+}
+
+impl NumericLabel {
+    /// Exact `i64` label when this value equals an `i64` integer; `None` otherwise.
+    #[inline]
+    pub(crate) const fn exact_i64(self) -> Option<i64> {
+        match self {
+            Self::Ordered(bound) => bound.exact_i64(),
+            Self::Nan => None,
+        }
+    }
+}
+
+/// Classify `key` for integer-index label equality and numeric slice bounds, without
+/// calling `__index__` or `__float__`:
+/// - Python `int` (excluding `bool`), NumPy signed or unsigned integer scalars, and
+///   unmasked zero-dimensional integer NumPy arrays;
+/// - Python `float`, NumPy floating-point scalars, and unmasked zero-dimensional
+///   floating-point NumPy arrays.
+///
+/// Every other value (`bool`, `str`, `Decimal`, `Fraction`, `complex`, objects with
+/// `__index__` or `__float__`, non-0-d arrays, …) returns `Ok(None)`. Callers reject
+/// masked NumPy scalars before calling this helper.
+pub(crate) fn integer_index_label(key: &Bound<'_, PyAny>) -> PyResult<Option<NumericLabel>> {
+    if let Ok(value) = key.cast::<PyFloat>() {
+        return Ok(Some(match volas_core::IntBound::from_f64(value.value()) {
+            Some(bound) => NumericLabel::Ordered(bound),
+            None => NumericLabel::Nan,
+        }));
+    }
+    if let Some(integer) = label_integer(key)? {
+        let bound = match integer.extract::<i64>() {
+            Ok(v) => volas_core::IntBound::Exact(v),
+            Err(_) if integer.lt(0)? => volas_core::IntBound::BelowMin,
+            Err(_) => volas_core::IntBound::AboveMax,
+        };
+        return Ok(Some(NumericLabel::Ordered(bound)));
+    }
+    let Some(dtype) = numpy_dtype(key)? else {
+        return Ok(None);
+    };
+    if dtype.kind() != b'f' {
+        return Ok(None);
+    }
+    let item = if let Ok(array) = key.cast::<PyUntypedArray>() {
+        if array.ndim() != 0 {
+            return Ok(None);
+        }
+        crate::coerce::ndarray_method(key, "item", &[], None)?
+    } else {
+        key.py().import("numpy")?.getattr("generic")?.call_method1("item", (key,))?
+    };
+    let float = item.extract::<f64>()?;
+    Ok(Some(match volas_core::IntBound::from_f64(float) {
+        Some(bound) => NumericLabel::Ordered(bound),
+        None => NumericLabel::Nan,
+    }))
+}

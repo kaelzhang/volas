@@ -811,11 +811,12 @@ impl From<LabelError> for PyErr {
 
 /// Parse a Python label to the [`Label`] kind expected by `index`: a string for
 /// a string index, a parsed datetime (in the index's tz) for a datetime index, or
-/// an exact integer value (Python `int` excluding `bool`, NumPy signed/unsigned
-/// integer scalar, or unmasked 0-d integer array) for an integer index. Labels
-/// match by value equality and never call `__index__`: any key equal to no label
-/// of the index — including `__index__`-only objects, bools, floats, text,
-/// instants against integers, and integers past int64 — is absent (`KeyError`).
+/// a numeric value equal to an `i64` (Python `int` excluding `bool`, Python `float`,
+/// NumPy integer/float scalar, or unmasked 0-d integer/float array) for an integer
+/// index. Labels match by value equality and never call `__index__` or `__float__`:
+/// any key equal to no label of the index — including `__index__`-only objects,
+/// bools, non-integral or non-finite floats, `Decimal`/`Fraction`/`complex`, text,
+/// instants against integers, and numbers past int64 — is absent (`KeyError`).
 pub(crate) fn parse_label(key: &Bound<'_, PyAny>, index: &Index) -> Result<Label, LabelError> {
     match index.kind() {
         IndexKind::Str(_) => key
@@ -825,11 +826,11 @@ pub(crate) fn parse_label(key: &Bound<'_, PyAny>, index: &Index) -> Result<Label
         IndexKind::Datetime(_, tz) => crate::convert::parse_label_in_tz(key, tz).map(Label::I64),
         _ => {
             if crate::coerce::is_masked_numpy_scalar(key)? {
-                // the one error for a masked label, whatever the index
-                return crate::convert::parse_label_in_tz(key, &Tz::Naive).map(Label::I64);
+                return Err(LabelError::Conversion(crate::convert::masked_label_error()));
             }
-            let integer = crate::array_like::label_integer(key)?;
-            match integer.and_then(|value| value.extract::<i64>().ok()) {
+            match crate::array_like::integer_index_label(key)?
+                .and_then(crate::array_like::NumericLabel::exact_i64)
+            {
                 Some(label) => Ok(Label::I64(label)),
                 None => Err(LabelError::Missing(PyKeyError::new_err(format!("label {} not found", key.repr()?)))),
             }

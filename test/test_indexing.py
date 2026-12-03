@@ -211,10 +211,10 @@ def test_drop_ignores_labels_no_row_can_carry():
             raising()
 
 
-@pytest.mark.parametrize('label', ['1', 'x', 1.0, '1970-01-01 00:00:00.000000001',
+@pytest.mark.parametrize('label', ['1', 'x', 1.5, '1970-01-01 00:00:00.000000001',
                                    np.datetime64(1, 'ns'), HUGE])
 def test_an_integer_index_holds_integer_labels_only(label):
-    # text, a float or an instant is no label of an integer index (never an epoch count)
+    # text, a non-integral float or an instant is no label of an integer index (never an epoch count)
     df = DataFrame({'a': [1.0, 2.0, 3.0]})
     with pytest.raises(KeyError, match='not found') as raised:
         df.loc[label]
@@ -376,6 +376,7 @@ def test_bool_is_absent_from_an_integer_index(key):
 
 def test_out_of_int64_labels_are_absent_everywhere():
     df = _labelled()
+    unsorted = DataFrame({'a': [2.0, 1.0, 3.0]}, index=[20, 10, 30])
     for key in (HUGE, 2**64, np.uint64(2**64 - 1)):
         for op in (
             lambda k=key: df.loc[k],
@@ -383,11 +384,13 @@ def test_out_of_int64_labels_are_absent_everywhere():
             lambda k=key: df.at[k, 'a'],
             lambda k=key: df['a'].loc[k],
             lambda k=key: df.drop([k]),
-            lambda k=key: df.loc[k:],
-            lambda k=key: df.loc[:k],
+            lambda k=key: unsorted.loc[k:],
+            lambda k=key: unsorted.loc[:k],
         ):
-            with pytest.raises(KeyError, match='not found'):
+            with pytest.raises(KeyError):
                 op()
+        assert df.loc[key:]['a'].to_list() == []
+        assert df.loc[:key]['a'].to_list() == [1.0, 2.0, 3.0]
         assert df.drop([key], errors='ignore')['a'].to_list() == [1.0, 2.0, 3.0]
 
 

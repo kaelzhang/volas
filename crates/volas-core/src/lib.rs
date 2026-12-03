@@ -39,6 +39,6 @@ pub use dataframe::{
 };
 pub use dtype::DType;
 pub use error::{IoFailure, Result, VolasError};
-pub use index::{admit_rows, Index, IndexKind, Label, SliceBound, MAX_ROWS};
+pub use index::{admit_rows, Index, IndexKind, IntBound, Label, SliceBound, MAX_ROWS};
 pub use series::Series;
 pub use tz::Tz;

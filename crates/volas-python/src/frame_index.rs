@@ -559,8 +559,19 @@ pub(crate) fn stepped(a: usize, b: usize, step: isize) -> RowStride {
 /// negative step reads the slice from its far end: `start` is then the upper bound.
 pub(crate) fn label_rows(index: &Index, slice: &Bound<'_, PySlice>) -> PyResult<RowSel> {
     let step = slice_step(slice)?;
-    let (lo, hi) = label_bounds(slice, index, step < 0)?;
-    let (a, b) = index.label_slice(lo.as_ref(), hi.as_ref()).map_err(pyerr)?;
+    let (a, b) = match index.kind() {
+        IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) => {
+            integer_label_slice(slice, index, step < 0)?
+        }
+        IndexKind::Str(_) => {
+            let (lo, hi) = label_bounds(slice, None, step < 0)?;
+            index.label_slice(lo.as_ref(), hi.as_ref()).map_err(pyerr)?
+        }
+        IndexKind::Datetime(_, tz) => {
+            let (lo, hi) = label_bounds(slice, Some(tz), step < 0)?;
+            index.label_slice(lo.as_ref(), hi.as_ref()).map_err(pyerr)?
+        }
+    };
     Ok(match step {
         1 => RowSel::Range(a, b),
         step => RowSel::Stride(stepped(a, b, step)),
@@ -576,10 +587,52 @@ fn bad_slice_bound(kind: &str, obj: &Bound<'_, PyAny>) -> PyResult<PyErr> {
     )))
 }
 
-/// The lower and upper bound of a label slice (`None` for an open end; `reversed`, a
-/// negative step, makes `stop` the lower one), each tagged with whether it was written
-/// as a string — the one place a Python slice bound becomes a [`SliceBound`]. A bound
-/// of an incomparable type raises `TypeError` without calling `__index__`.
+/// Resolve a label slice on an integer index (`Range`, `IntRange`, `Int64`) using exact
+/// numeric bounds ([`volas_core::IntBound`]), without converting `i64` labels to `f64`
+/// or calling `__index__` / `__float__`.
+fn integer_label_slice(
+    slice: &Bound<'_, PySlice>,
+    index: &Index,
+    reversed: bool,
+) -> PyResult<(usize, usize)> {
+    let kind = if matches!(index.kind(), IndexKind::Range { .. }) {
+        "a range"
+    } else {
+        "an int64"
+    };
+    let bound = |obj: &Bound<'_, PyAny>| -> PyResult<Option<volas_core::IntBound>> {
+        if obj.is_none() {
+            return Ok(None);
+        }
+        if crate::coerce::is_masked_numpy_scalar(obj)? {
+            return Err(crate::convert::masked_label_error());
+        }
+        match crate::array_like::integer_index_label(obj)? {
+            Some(crate::array_like::NumericLabel::Ordered(bound)) => Ok(Some(bound)),
+            Some(crate::array_like::NumericLabel::Nan) => {
+                Err(PyKeyError::new_err(format!("label {} not found", obj.repr()?)))
+            }
+            None => Err(bad_slice_bound(kind, obj)?),
+        }
+    };
+    let (lower, upper) = match reversed {
+        true => (slice.getattr("stop")?, slice.getattr("start")?),
+        false => (slice.getattr("start")?, slice.getattr("stop")?),
+    };
+    let lo = bound(&lower)?;
+    let hi = bound(&upper)?;
+    index
+        .numeric_label_slice(lo, hi, |right| {
+            let obj = if right { &upper } else { &lower };
+            obj.str().map(|s| s.to_string()).unwrap_or_default()
+        })
+        .map_err(pyerr)
+}
+
+/// The lower and upper bound of a string (`tz == None`) or datetime (`tz == Some`)
+/// label slice (`None` for an open end; `reversed`, a negative step, makes `stop` the
+/// lower one), each tagged with whether it was written as a string. A bound of an
+/// incomparable type raises `TypeError` without calling `__index__`.
 ///
 /// A string bound on a `DatetimeIndex` written as a partial date (`'2024-01'`,
 /// `'2024-01-02 10'`, …) names a period, as pandas reads it: a start bound is the
@@ -587,7 +640,7 @@ fn bad_slice_bound(kind: &str, obj: &Bound<'_, PyAny>) -> PyResult<PyErr> {
 /// holds both whole months ([`Tz::period_of_text`](volas_core::Tz::period_of_text)).
 fn label_bounds(
     slice: &Bound<'_, PySlice>,
-    index: &Index,
+    tz: Option<&volas_core::Tz>,
     reversed: bool,
 ) -> PyResult<(Option<SliceBound>, Option<SliceBound>)> {
     let bound = |obj: Bound<'_, PyAny>, stop: bool| -> PyResult<Option<SliceBound>> {
@@ -595,37 +648,15 @@ fn label_bounds(
             return Ok(None);
         }
         let text = obj.is_instance_of::<PyString>();
-        let label = match index.kind() {
-            IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) => {
-                if crate::coerce::is_masked_numpy_scalar(&obj)? {
-                    return Ok(Some(SliceBound::exact(parse_label(&obj, index)?)));
-                }
-                let kind = if matches!(index.kind(), IndexKind::Range { .. }) {
-                    "a range"
-                } else {
-                    "an int64"
-                };
-                match crate::array_like::label_integer(&obj)? {
-                    Some(integer) => match integer.extract::<i64>() {
-                        Ok(x) => Label::I64(x),
-                        Err(_) => {
-                            return Err(PyKeyError::new_err(format!(
-                                "label {} not found",
-                                obj.repr()?
-                            )));
-                        }
-                    },
-                    None => return Err(bad_slice_bound(kind, &obj)?),
-                }
-            }
-            IndexKind::Str(_) => {
+        let label = match tz {
+            None => {
                 if text {
                     Label::Str(obj.extract()?)
                 } else {
                     return Err(bad_slice_bound("a string", &obj)?);
                 }
             }
-            IndexKind::Datetime(_, tz) if text => {
+            Some(tz) if text => {
                 let ns = match tz.period_of_text(&obj.extract::<String>()?, 6).map_err(pyerr)? {
                     Some((start, end, _)) => if stop { end - 1 } else { start },
                     // A string naming no instant cannot bound a datetime slice.
@@ -645,7 +676,7 @@ fn label_bounds(
                 };
                 Label::I64(ns)
             }
-            IndexKind::Datetime(_, tz) => match crate::convert::parse_ts_for_label(&obj, tz) {
+            Some(tz) => match crate::convert::parse_ts_for_label(&obj, tz) {
                 Ok(ns) => Label::I64(ns),
                 Err(e) if e.is_instance_of::<PyTypeError>(obj.py()) => {
                     return Err(bad_slice_bound("a datetime", &obj)?);
