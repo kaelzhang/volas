@@ -59,7 +59,7 @@ pub fn admits_checkpoint(node: &Ast, point: &Checkpoint) -> bool {
 pub fn capture(df: &DataFrame, node: &Ast, end: usize) -> Option<Checkpoint> {
     if !supported(node) || end == 0 || end > df.height() { return None; }
     // Validate every input even while no node has seeded yet.
-    crate::exec::execute(&df.slice_data(0, end), node).ok()?;
+    crate::exec::execute(&df.slice_data(0, end).ok()?, node).ok()?;
     checkpoint(df, node, super::prefix::seal(df.into(), node, end), end, true)
 }
 
@@ -70,7 +70,7 @@ pub fn checkpoint(df: &DataFrame, node: &Ast, state: Option<Vec<f64>>, end: usiz
         let mut names = Vec::new();
         let mut seen = HashSet::new();
         columns(node.node(), &mut names, &mut seen);
-        names.into_iter().map(|n| Some((n.clone(), df.column(&n).ok()?.slice(0, end)))).collect::<Option<Vec<_>>>()?
+        names.into_iter().map(|n| Some((n.clone(), df.column(&n).ok()?.slice(0, end).ok()?))).collect::<Option<Vec<_>>>()?
     } else { Vec::new() };
     Some(Checkpoint { at: df.origin() + end - 1, state: state.map(volas_core::StateWords::from), raw })
 }
@@ -115,7 +115,7 @@ fn join_raw(df: &DataFrame, cp: &Checkpoint, end: usize) -> Option<(DataFrame, u
     let held = cp.raw.first()?.1.len();
     let names: Vec<String> = cp.raw.iter().map(|(n, _)| n.clone()).collect();
     let cols = cp.raw.iter().map(|(n, c)| {
-        c.clone().join_lossless(&df.column(n).ok()?.slice(first, end)).ok()
+        c.clone().join_lossless(&df.column(n).ok()?.slice(first, end).ok()?).ok()
     }).collect::<Option<Vec<_>>>()?;
     let joined = DataFrame::new(names, cols, None).ok()?.with_origin(next.checked_sub(held)?).ok()?;
     Some((joined, held))
@@ -151,7 +151,7 @@ pub fn replay_raw(
         };
         checkpoint(&joined, node, state, end, true)
     });
-    Some((values.slice(held, joined.height()), last, before, kept))
+    Some((values.slice(held, joined.height()).ok()?, last, before, kept))
 }
 
 /// Advance a raw warm-up checkpoint through absolute row `at` in one pass, publishing
@@ -215,7 +215,7 @@ fn replay_for(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize, since: us
     if first > end || end > df.height() { return None; }
     if first == end {
         // no rows: no values, of the dtype the directive's own rows have
-        let none = crate::exec::execute(&df.slice_data(first, first), node).ok()?;
+        let none = crate::exec::execute(&df.slice_data(first, first).ok()?, node).ok()?;
         return Some((none, cp.clone()));
     }
     if let Some(state) = &cp.state {
@@ -223,7 +223,7 @@ fn replay_for(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize, since: us
         // cannot warm up the replay's stateless operands.
         let skip = since.saturating_sub(df.origin());
         let rows = first.checked_sub(skip)?..end - skip;
-        let retained = (skip > 0).then(|| df.slice_data(skip, end));
+        let retained = if skip > 0 { Some(df.slice_data(skip, end).ok()?) } else { None };
         let (values, state) = super::resume::resume_for(
             retained.as_ref().unwrap_or(df).into(), node, state, rows, since, prefix,
         )?;
@@ -235,7 +235,7 @@ fn replay_for(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize, since: us
         state = super::prefix::seal((&joined).into(), node, joined.height());
     }
     let next = checkpoint(&joined, node, state, joined.height(), true)?;
-    Some((values.slice(held, joined.height()), next))
+    Some((values.slice(held, joined.height()).ok()?, next))
 }
 
 #[cfg(test)]
@@ -257,7 +257,7 @@ mod tests {
     fn a_checkpoint_whose_row_and_rows_disagree_is_not_replayed() {
         let df = DataFrame::new(vec!["close".into()], vec![Column::f64((0..30).map(|i| 100.0 + i as f64).collect())], None).unwrap();
         let node = crate::parse("ema:5").unwrap();
-        let raw = |n| vec![("close".to_string(), df.column("close").unwrap().slice(0, n))];
+        let raw = |n| vec![("close".to_string(), df.column("close").unwrap().slice(0, n).unwrap())];
         let own = Checkpoint { at: 9, state: None, raw: raw(10) };
         assert!(replay(&df, &node, &own, 20, 0).is_some());
         let sealed = capture(&df, &node, 10).unwrap();
@@ -350,7 +350,7 @@ mod tests {
             vec![Column::f64(full_close[550..604].to_vec())],
             None,
         ).unwrap().with_origin(550).unwrap();
-        let expected = crate::execute(&full.slice_data(0, 604), &node).unwrap().to_f64_vec().unwrap();
+        let expected = crate::execute(&full.slice_data(0, 604).unwrap(), &node).unwrap().to_f64_vec().unwrap();
 
         // Reject unsupported directives and state checkpoints
         assert!(replay_raw(&tail_short, &crate::parse("close + 1").unwrap(), &raw_cp, None).is_none());
@@ -384,8 +384,8 @@ mod tests {
         // Single-pass state recovery from a raw warm-up checkpoint
         let bits = |v: Option<Vec<f64>>| v.map(|w| w.into_iter().map(f64::to_bits).collect::<Vec<_>>());
         let (after, before) = replay_raw_states(&tail_short, &node, &raw_cp, 603, true).unwrap();
-        assert_eq!(bits(Some(after)), bits(super::super::initial_state(&full.slice_data(0, 604), &node, 604)));
-        assert_eq!(bits(before), bits(super::super::initial_state(&full.slice_data(0, 603), &node, 603)));
+        assert_eq!(bits(Some(after)), bits(super::super::initial_state(&full.slice_data(0, 604).unwrap(), &node, 604)));
+        assert_eq!(bits(before), bits(super::super::initial_state(&full.slice_data(0, 603).unwrap(), &node, 603)));
 
         // Anchors crossing periodic spacing (1023), stopping on an anchor, and past warm_span
         let tail_long = DataFrame::new(

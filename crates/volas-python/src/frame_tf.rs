@@ -63,14 +63,18 @@ fn data_columns(frame: &DataFrame) -> Vec<String> {
 
 /// The last (forming) row of `frame` as a bar of its data columns, at its own label
 /// (`None` when the frame has no row).
-fn forming_row(frame: &DataFrame) -> Option<DataFrame> {
-    frame.height().checked_sub(1).map(|last| frame.data_rows(last, last + 1))
+fn forming_row(frame: &DataFrame) -> PyResult<Option<DataFrame>> {
+    frame
+        .height()
+        .checked_sub(1)
+        .map(|last| frame.data_rows(last, last + 1).map_err(pyerr))
+        .transpose()
 }
 
 /// The last row of `frame` as a bar of its data columns, at its own label — a
 /// constructed forming bar, the single entry of an open period.
 fn forming_bar(frame: &DataFrame) -> PyResult<OpenPeriod> {
-    let row = forming_row(frame).expect("a frame with rows");
+    let row = forming_row(frame)?.expect("a frame with rows");
     OpenPeriod::new(row).map_err(pyerr)
 }
 
@@ -97,9 +101,14 @@ impl TfWrite<'_> {
     /// The forming row as this change leaves it: a bar of the data columns after it
     /// (`None` when the frame has no row). O(columns + cells written) — the forming row
     /// alone, never a copy of the frame.
-    fn forming(&self) -> Option<DataFrame> {
+    fn forming(&self) -> PyResult<Option<DataFrame>> {
         match self {
-            TfWrite::Cells(w) => w.frame().height().checked_sub(1).map(|last| w.data_row_after(last)),
+            TfWrite::Cells(w) => w
+                .frame()
+                .height()
+                .checked_sub(1)
+                .map(|last| w.data_row_after(last).map_err(pyerr))
+                .transpose(),
             TfWrite::Frame { next, .. } => forming_row(next),
         }
     }
@@ -163,7 +172,7 @@ impl TfState {
     /// turns into data enters the bars as missing.
     pub(crate) fn projected(&self, inner: &DataFrame) -> PyResult<TfState> {
         let mut t = self.clone();
-        let row = forming_row(inner);
+        let row = forming_row(inner)?;
         t.follow(row.as_ref(), row.as_ref())?; // every kept value is unchanged
         Ok(t)
     }
@@ -342,7 +351,9 @@ impl TfState {
             }
         }
         let mut state = self.clone();
-        state.follow(forming_row(change.frame()).as_ref(), change.forming().as_ref())?;
+        let before = forming_row(change.frame())?;
+        let after = change.forming()?;
+        state.follow(before.as_ref(), after.as_ref())?;
         change.land();
         *self = state;
         Ok(())
@@ -506,13 +517,16 @@ impl PyDataFrame {
     #[inline(never)]
     fn fold_batch(&mut self, bars: &volas_core::AdmittedBars<'_, '_>) -> PyResult<()> {
         let mut staged = Self {
-            inner: self.inner.forming_fold_probe(),
+            inner: self.inner.forming_fold_probe().map_err(pyerr)?,
             tf: self.tf.clone(),
             window: None,
         };
         let first = staged.inner.height();
         let replaced = staged.fold_bars::<true>(bars)?;
-        let suffix = staged.inner.data_rows(if replaced { 0 } else { first }, staged.inner.height());
+        let suffix = staged
+            .inner
+            .data_rows(if replaced { 0 } else { first }, staged.inner.height())
+            .map_err(pyerr)?;
         drop(staged.inner);
         self.inner.append(&suffix).map_err(pyerr)?;
         self.tf = staged.tf;

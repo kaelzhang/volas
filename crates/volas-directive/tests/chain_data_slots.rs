@@ -64,7 +64,7 @@ fn first_cache_reads_physical_columns_with_colliding_names() {
 fn vector_resume_reads_physical_columns_with_colliding_names() {
     for slot in [0, 1, 2] {
         let (frame, node) = fixture(slot);
-        let (_, state, _, _) = execute_for_cache(&frame.slice_data(0, 28), &node).unwrap();
+        let (_, state, _, _) = execute_for_cache(&frame.slice_data(0, 28).unwrap(), &node).unwrap();
         let (actual, _) = execute_resume(&frame, &node, &state.unwrap(), 28, 32, 0).unwrap();
         let expected = execute(&frame, &node).unwrap();
         for (actual, expected) in actual
@@ -82,7 +82,7 @@ fn vector_resume_reads_physical_columns_with_colliding_names() {
 fn scalar_resume_reads_physical_columns_with_colliding_names() {
     for slot in [0, 1, 2] {
         let (frame, node) = fixture(slot);
-        let head = frame.slice_data(0, 31);
+        let head = frame.slice_data(0, 31).unwrap();
         let (_, cached, _, _) = execute_for_cache(&head, &node).unwrap();
         let (captured, _) = capture_states(&head, &node);
         let expected = execute(&frame, &node).unwrap();

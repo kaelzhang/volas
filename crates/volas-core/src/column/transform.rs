@@ -192,7 +192,7 @@ impl Column {
     /// dtype (`str` included). Vacated cells become missing (`NaN` for float,
     /// `volas.NA` for int/bool/str, `NaT` for datetime); a shifted-in value keeps
     /// its own missingness.
-    pub fn shift(&self, n: isize) -> Column {
+    pub fn shift(&self, n: isize) -> Result<Column> {
         let len = self.len();
         // Validity of the result: a cell is present when its source cell exists and
         // was itself present. Only the nullable (int/bool) variants build it; the
@@ -203,7 +203,7 @@ impl Column {
                 (0..len).map(|i| super::shift_source(i, n, len).is_some_and(|s| self.is_valid(s))),
             )
         };
-        match self {
+        Ok(match self {
             Column { data: ColumnData::F64(v) } => Column::f64(shift_fill(v, n, f64::NAN)),
             Column { data: ColumnData::F32(v) } => Column::f32(shift_fill(v, n, f32::NAN)),
             Column { data: ColumnData::I64(v, _) } => Column::i64_masked(shift_fill(v, n, 0), nulls()),
@@ -211,13 +211,12 @@ impl Column {
             Column { data: ColumnData::Bool(v, _) } => Column::bool_masked(shift_fill(v, n, false), nulls()),
             Column { data: ColumnData::Datetime(v) } => Column::datetime(shift_fill(v, n, i64::MIN)),
             Column { data: ColumnData::Str(v, _) } => {
-                let shifted = (0..len)
-                    // a gap cell holds a placeholder, masked by the gap validity
-                    .map(|i| super::shift_source(i, n, len).map_or("", |s| v.get(s)))
-                    .collect();
+                // a gap cell holds an empty placeholder, masked by the gap validity
+                let cells = (0..len).map(|i| super::shift_source(i, n, len).map_or("", |s| v.get(s)));
+                let shifted = StrBuffer::try_from_slices(cells)?;
                 Column { data: ColumnData::Str(shifted, nulls()) }
             }
-        }
+        })
     }
 
     /// Discrete difference `x[i] - x[i-n]` (pandas `diff`), dtype-preserving: the
@@ -231,7 +230,7 @@ impl Column {
             Column { data: ColumnData::F32(v) } => Ok(Column::f32(diff_kernel(v, n, f32::NAN))),
             // int -> int diff; bool -> "bool subtraction unsupported"; str/datetime
             // -> require_numeric error (all enforced by `binary`).
-            _ => self.binary(&self.shift(n), BinOp::Sub),
+            _ => self.binary(&self.shift(n)?, BinOp::Sub),
         }
     }
 

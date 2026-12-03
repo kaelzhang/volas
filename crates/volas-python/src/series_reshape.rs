@@ -93,16 +93,17 @@ impl PySeries {
             ));
         }
         let n = self.inner.len();
-        let mut order: Vec<String> = Vec::new();
-        let mut counts: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
-        let mut sample: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let col = self.inner.data();
+        let mut order: Vec<CellKey<'_>> = Vec::new();
+        let mut counts: volas_core::SeededHashMap<CellKey<'_>, i64> = Default::default();
+        let mut sample: volas_core::SeededHashMap<CellKey<'_>, usize> = Default::default();
         for i in 0..n {
-            let Some(key) = cell_key(self.inner.data(), i) else { continue };
+            let Some(key) = cell_key(col, i) else { continue };
             match counts.get_mut(&key) {
                 Some(c) => *c += 1,
                 None => {
-                    counts.insert(key.clone(), 1);
-                    sample.insert(key.clone(), i);
+                    counts.insert(key, 1);
+                    sample.insert(key, i);
                     order.push(key);
                 }
             }
@@ -116,7 +117,7 @@ impl PySeries {
             }
         }
         let positions: Vec<usize> = order.iter().map(|k| sample[k]).collect();
-        let labels = self.inner.data().take(&positions).map_err(pyerr)?;
+        let labels = col.take(&positions).map_err(pyerr)?;
         let index = match labels.view() {
             ColumnView::I64(v, _) => Index::new(None, volas_core::IndexKind::Int64(v.to_vec().into())).map_err(pyerr)?,
             ColumnView::I32(v, _) => Index::new(None, volas_core::IndexKind::Int64(v.iter().map(|&x| x as i64).collect())).map_err(pyerr)?,
@@ -153,23 +154,11 @@ impl PySeries {
 
     /// The most frequent value(s), ascending, on a fresh RangeIndex (pandas `mode`).
     pub(crate) fn mode(&self) -> PyResult<PySeries> {
-        let n = self.inner.len();
-        let mut counts: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
-        let mut sample: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        for i in 0..n {
-            let Some(key) = cell_key(self.inner.data(), i) else { continue };
-            *counts.entry(key.clone()).or_insert(0) += 1;
-            sample.entry(key).or_insert(i);
-        }
-        let top = counts.values().copied().max().unwrap_or(0);
-        let mut positions: Vec<usize> = counts
-            .iter()
-            .filter(|(_, &c)| c == top)
-            .map(|(k, _)| sample[k])
-            .collect();
+        let col = self.inner.data();
+        let mut positions = mode_positions(col);
         positions.sort_unstable();
         // ascending by value (the tied values are distinct, so the order is total)
-        let tied = self.inner.data().take(&positions).map_err(pyerr)?;
+        let tied = col.take(&positions).map_err(pyerr)?;
         let data = tied.take(&tied.argsort(true)).map_err(pyerr)?;
         let h = positions.len();
         Ok(PySeries { inner: Series::new(self.inner.name().map(str::to_owned), data, Arc::new(Index::new(None, volas_core::IndexKind::Range { start: 0, len: h }).map_err(pyerr)?)).map_err(pyerr)? })
@@ -298,5 +287,39 @@ impl PySeries {
     fn extreme_rows(&self, n: usize, ascending: bool) -> PyResult<PySeries> {
         let positions = self.inner.data().top_positions(n, ascending).map_err(pyerr)?;
         self.reindexed(&positions)
+    }
+}
+
+/// First-appearance row positions of every tied mode in `col` (zero-copy keys).
+pub(crate) fn mode_positions(col: &Column) -> Vec<usize> {
+    let mut counts: volas_core::SeededHashMap<CellKey<'_>, (usize, usize)> = Default::default();
+    let mut top = 0usize;
+    for i in 0..col.len() {
+        let Some(key) = cell_key(col, i) else { continue };
+        let entry = counts.entry(key).or_insert((0, i));
+        entry.0 += 1;
+        top = top.max(entry.0);
+    }
+    counts
+        .into_values()
+        .filter_map(|(c, pos)| (c == top).then_some(pos))
+        .collect()
+}
+
+/// Row index of the smallest-value mode in `col`, or `None` when all cells are missing.
+pub(crate) fn first_mode_row(col: &Column) -> Option<usize> {
+    let positions = mode_positions(col);
+    positions.into_iter().min_by(|&a, &b| cmp_present_cells(col, a, b))
+}
+
+fn cmp_present_cells(col: &Column, a: usize, b: usize) -> std::cmp::Ordering {
+    match col.view() {
+        ColumnView::F64(v) => v[a].partial_cmp(&v[b]).unwrap_or(std::cmp::Ordering::Equal),
+        ColumnView::F32(v) => v[a].partial_cmp(&v[b]).unwrap_or(std::cmp::Ordering::Equal),
+        ColumnView::I64(v, _) => v[a].cmp(&v[b]),
+        ColumnView::I32(v, _) => v[a].cmp(&v[b]),
+        ColumnView::Bool(v, _) => v[a].cmp(&v[b]),
+        ColumnView::Str(v, _) => v.get(a).cmp(v.get(b)),
+        ColumnView::Datetime(v) => v[a].cmp(&v[b]),
     }
 }

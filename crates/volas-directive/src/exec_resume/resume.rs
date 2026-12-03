@@ -77,9 +77,9 @@ fn restart_deferred(df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Ra
     if let Some(result) = super::prefix::admit(df, node, state, rows.start..end) {
         return Some(result);
     }
-    let prefix = df.slice_data(0, end);
+    let prefix = df.slice_data(0, end).ok()?;
     let (values, state, _, _) = super::states::execute_marked(df.sliced(&prefix), node, &[]).ok()?;
-    Some((values.slice(rows.start, end), state?))
+    Some((values.slice(rows.start, end).ok()?, state?))
 }
 
 /// Appends rows `[from_row, end)` to `out` and returns the carried state.
@@ -737,7 +737,7 @@ mod tests {
         let mut state = super::super::initial_state(&frame(open.clone()), &node, 20).unwrap();
         state.push(0.0); // an invalid serialized state declines without touching the sink
         open[20..30].fill(f64::NAN);
-        let df = frame(open).slice_data(18, 40);
+        let df = frame(open).slice_data(18, 40).unwrap();
         let mut out = vec![-0.0];
         use super::super::prefix::Use::Preserve;
         assert!(resume_into((&df).into(), &node, &state, 12..df.height(), df.origin(), Preserve, &mut out).is_none());

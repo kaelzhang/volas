@@ -624,7 +624,7 @@ mod framing_tests {
         ).unwrap();
         let ast = crate::parse("atr:3").unwrap();
         let from = 2;
-        let (_, state, _) = crate::exec::execute_with_states(&df.slice_data(0, from), &ast).unwrap();
+        let (_, state, _) = crate::exec::execute_with_states(&df.slice_data(0, from).unwrap(), &ast).unwrap();
         let state = state.expect("the warm prefix carries a tail");
         let node = Node::read(&state).unwrap();
         assert!(node.kernel.is_empty());
@@ -649,7 +649,7 @@ mod framing_tests {
     fn a_header_whose_scratch_is_not_one_row_past_its_tail_is_refused() {
         let df = DataFrame::new(vec!["close".into()], vec![volas_core::Column::f64((0..40).map(f64::from).collect())], None).unwrap();
         let node = crate::parse("ema:5").unwrap();
-        let (_, Some(state), _) = crate::exec::execute_with_states(&df.slice_data(0, 39), &node).unwrap() else { panic!("a carried state") };
+        let (_, Some(state), _) = crate::exec::execute_with_states(&df.slice_data(0, 39).unwrap(), &node).unwrap() else { panic!("a carried state") };
         assert!(admits(&node, &state));
         let read = Node::read(&state).unwrap();
         let (reach, slots) = (read.reach, read.mask.count_ones() as usize);
@@ -703,7 +703,7 @@ mod framing_tests {
     fn a_chain_span_word_that_is_no_count_is_declined() {
         let df = DataFrame::new(vec!["close".into()], vec![volas_core::Column::f64((0..40).map(|i| 100.0 + (i as f64 * 0.3).sin()).collect())], None).unwrap();
         let chain = crate::parse("ema:3 - ema:5").unwrap();
-        let (_, Some(words), _) = crate::exec::execute_with_states(&df.slice_data(0, 39), &chain).unwrap() else { panic!("a carried chain") };
+        let (_, Some(words), _) = crate::exec::execute_with_states(&df.slice_data(0, 39).unwrap(), &chain).unwrap() else { panic!("a carried chain") };
         let span = decode_state_count(words[0]).unwrap();
         assert!(span > 0 && admits(&chain, &words));
         assert!(crate::exec::execute_resume_step(&df, &chain, &words, (39, 0), &mut words.clone(), &mut crate::exec::ResumeScratch::default()).is_some());
@@ -739,7 +739,7 @@ mod framing_tests {
             assert!(!admits(&node, &bad), "{word}");
         }
         // a warm recursion's padding is its own
-        let (_, Some(warm), _) = crate::exec::execute_with_states(&df.slice_data(0, 2), &node).unwrap() else { panic!("a warm tail") };
+        let (_, Some(warm), _) = crate::exec::execute_with_states(&df.slice_data(0, 2).unwrap(), &node).unwrap() else { panic!("a warm tail") };
         let read = Node::read(&warm).unwrap();
         assert!(read.kernel.is_empty() && read.count < read.reach && admits(&node, &warm));
     }

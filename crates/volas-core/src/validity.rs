@@ -144,6 +144,12 @@ impl Bitmap {
         }
     }
 
+    /// Storage identity of the bitmap (full-word pointer + inline trailing word).
+    #[inline]
+    pub(crate) fn identity(&self) -> (usize, u64) {
+        (self.full.as_ptr() as usize, self.last)
+    }
+
     /// Where the full words live (storage identity in tests).
     #[cfg(test)]
     pub(crate) fn words_ptr(&self) -> *const u64 {

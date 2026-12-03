@@ -342,7 +342,7 @@ impl Column {
             let (src, r) = if src.dtype() == dtype {
                 (src, r)
             } else {
-                converted = src.slice(r, r + 1).convert_lossless(dtype).map_err(|e| self.append_error(src, e))?;
+                converted = src.slice(r, r + 1)?.convert_lossless(dtype).map_err(|e| self.append_error(src, e))?;
                 (&converted, 0)
             };
             if integer {
@@ -480,7 +480,7 @@ impl Column {
             return Err(op.unsupported(self.dtype()));
         }
         let cell = src
-            .slice(src_row, src_row + 1)
+            .slice(src_row, src_row + 1)?
             .convert_lossless(self.dtype())
             .map_err(|e| self.append_error(src, e))?;
         if init {

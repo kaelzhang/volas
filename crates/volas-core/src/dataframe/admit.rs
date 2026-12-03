@@ -252,7 +252,7 @@ impl DataFrame {
         // The same plan proves that only dropped labels collide. Compact through
         // the derivation owner on a candidate, then consume it without re-routing.
         let mut candidate = self.clone();
-        candidate.compact_tail(self.height - from, replay);
+        candidate.compact_tail(self.height - from, replay)?;
         candidate.commit_rows(&rows, leads, plan)?;
         *self = candidate;
         Ok(())
@@ -411,7 +411,7 @@ impl DataFrame {
                 let to = self.columns[pos].dtype();
                 self.check_lead_values(&self.names[pos], &src.columns[j], src_row, src_row + 1)?;
                 if src.columns[j].dtype() != to {
-                    let cell = src.columns[j].slice(src_row, src_row + 1).convert_lossless(to)?;
+                    let cell = src.columns[j].slice(src_row, src_row + 1)?.convert_lossless(to)?;
                     converted.get_or_insert_with(HashMap::new).insert(j, cell);
                 }
             }
@@ -550,13 +550,13 @@ impl DataFrame {
     /// Keep the schema and the historical inputs that constrain writes. Cached
     /// cursors and their intermediate checkpoints are only updated on the real
     /// frame when it commits the staged data rows through [Self::append].
-    pub fn forming_fold_probe(&self) -> DataFrame {
-        let mut probe = self.view_rows(self.height.saturating_sub(1), self.height);
+    pub fn forming_fold_probe(&self) -> Result<DataFrame> {
+        let mut probe = self.view_rows(self.height.saturating_sub(1), self.height)?;
         probe.lead = self.lead.clone();
         for (name, meta) in &mut probe.computed {
             meta.checkpoint.clone_from(&self.computed[name].checkpoint);
         }
-        probe
+        Ok(probe)
     }
 
     /// Validate a checkpoint prefix followed by one admitted bar against this

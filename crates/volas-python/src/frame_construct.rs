@@ -131,7 +131,7 @@ impl PyDataFrame {
                 // uncompacted prefix); contiguous derivation preserves any cached columns' lead
                 // and checkpoints through volas-core.
                 let view = source.read()?;
-                view.contiguous(0, view.rows())
+                view.contiguous(0, view.rows())?
             } else {
                 if window.is_some() || time_frame.is_some() {
                     // Re-windowing or re-framing an unbounded source reads its rows.

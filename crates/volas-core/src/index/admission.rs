@@ -53,7 +53,7 @@ impl ValidatedSlice<'_> {
         }
     }
 
-    pub(super) fn to_index(&self, name: Option<String>) -> Index {
+    pub(super) fn to_index(&self, name: Option<String>) -> Result<Index> {
         let kind = match &self.labels {
             Labels::Range { labels, positional: true, .. } => {
                 let (start, _, len) = labels.parts();
@@ -62,9 +62,9 @@ impl ValidatedSlice<'_> {
             Labels::Range { labels, positional: false, .. } => IndexKind::IntRange(*labels),
             Labels::Int64(v) => IndexKind::Int64(v.to_vec().into()),
             Labels::Datetime(v, tz) => IndexKind::Datetime(v.to_vec().into(), (*tz).clone()),
-            Labels::Str(v) => IndexKind::Str(v.iter().collect()),
+            Labels::Str(v) => IndexKind::Str(StrBuffer::try_from_slices(v.iter())?),
         };
-        Index::from_validated(name, ValidatedLabels { kind, order: self.order })
+        Ok(Index::from_validated(name, ValidatedLabels { kind, order: self.order }))
     }
 }
 

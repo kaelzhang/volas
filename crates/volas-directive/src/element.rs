@@ -206,8 +206,8 @@ mod traversal_tests {
                 for op in [Op::Lt, Op::Le, Op::Eq, Op::Ne, Op::Ge, Op::Gt, Op::CrossUp, Op::CrossDown,
                     Op::Cross, Op::Add, Op::Sub, Op::Mul, Op::Div, Op::And, Op::Or, Op::Xor] {
                     for (start, end) in [(0, 0), (0, 1), (0, 6), (2, 6)] {
-                        let l = left.slice(start, end);
-                        let r = right.slice(start, end);
+                        let l = left.slice(start, end).unwrap();
+                        let r = right.slice(start, end).unwrap();
                         let expected: Vec<_> = (0..l.len()).map(|i| {
                             let previous = i.checked_sub(1).and_then(|p| Some((at(&l, p)?, at(&r, p)?)));
                             binary(op, at(&l, i).unwrap(), at(&r, i).unwrap(), previous)
@@ -241,7 +241,7 @@ mod traversal_tests {
             if op == Op::CrossUp { assert_eq!(result.get_f64(0), 0.0); }
             assert_eq!(result.get_f64(1), f64::from(u8::from(middle)));
             assert_eq!(result.get_f64(2), f64::from(u8::from(last)));
-            let slice = binary_column(op, &l.slice(1, 3), &r.slice(1, 3)).unwrap();
+            let slice = binary_column(op, &l.slice(1, 3).unwrap(), &r.slice(1, 3).unwrap()).unwrap();
             // A slice starts a new traversal and must not read outside its boundary.
             if op != Op::CrossDown { assert!(!slice.is_valid(0)); }
         }

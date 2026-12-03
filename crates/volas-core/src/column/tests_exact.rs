@@ -107,7 +107,7 @@ fn change_detection_compares_present_bits_and_ignores_missing_payloads() {
     ];
     for (a, b) in pairs {
         assert!(a.equals_exact(&b) && b.equals_exact(&a));
-        assert!(!a.equals_exact(&b.slice(0, 1)));
+        assert!(!a.equals_exact(&b.slice(0, 1).unwrap()));
     }
     for (a, b) in [
         (Column::f64(vec![f64::NAN]), Column::f64(vec![0.0])),

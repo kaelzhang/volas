@@ -84,8 +84,23 @@ impl PyDataFrame {
     pub(crate) fn mode(&self) -> PyResult<PyDataFrame> {
         let view = self.read()?;
         let df = view.as_ref();
-        let all_missing = df.columns().iter().all(|c| c.null_count() == c.len());
-        if all_missing {
+        let mut cache: volas_core::SeededHashMap<volas_core::ColumnIdentity, Option<usize>> = Default::default();
+        let mut winners = Vec::with_capacity(df.width());
+        let mut any_present = false;
+        for col in df.columns() {
+            let id = col.storage_identity();
+            let pos = match cache.get(&id) {
+                Some(&cached) => cached,
+                None => {
+                    let found = crate::series_reshape::first_mode_row(col);
+                    cache.insert(id, found);
+                    found
+                }
+            };
+            any_present |= pos.is_some();
+            winners.push(pos);
+        }
+        if !any_present {
             return PyDataFrame::plain(
                 DataFrame::new(
                     df.names().to_vec(),
@@ -95,16 +110,23 @@ impl PyDataFrame {
                 .map_err(pyerr)?,
             );
         }
+        let total_bytes = df
+            .columns()
+            .iter()
+            .zip(&winners)
+            .fold(0u128, |sum, (col, &pos)| {
+                let bytes = match pos {
+                    Some(i) => col.gather_bytes(std::iter::once(i)),
+                    None => volas_core::dtype_storage_bytes(col.dtype(), 1),
+                };
+                sum.saturating_add(bytes)
+            });
+        volas_core::admit_bytes(df.width(), total_bytes, "mode frame bytes").map_err(pyerr)?;
         let mut cols = Vec::with_capacity(df.width());
-        for (position, (_name, col)) in df.names().iter().zip(df.columns()).enumerate() {
-            let s = PySeries {
-                inner: df.series_at(position),
-            };
-            let m = s.mode()?;
-            cols.push(if m.inner.is_empty() {
-                Column::na_of(col.dtype(), 1)
-            } else {
-                m.inner.data().take(&[0]).map_err(pyerr)?
+        for (col, pos) in df.columns().iter().zip(winners) {
+            cols.push(match pos {
+                Some(i) => col.take(&[i]).map_err(pyerr)?,
+                None => Column::na_of(col.dtype(), 1),
             });
         }
         PyDataFrame::plain(
@@ -199,7 +221,7 @@ impl PyDataFrame {
                     }
                 }
                 // a column removal: every other column as it is, cached ones continuing
-                return Ok(pf.derive_projection(view.contiguous(0, view.rows()).drop_columns(&drop_names).map_err(pyerr)?)?);
+                return Ok(pf.derive_projection(view.contiguous(0, view.rows())?.drop_columns(&drop_names).map_err(pyerr)?)?);
             }
             let index = df.index();
             // every label must exist in the index, else KeyError — unless errors='ignore'.
@@ -410,6 +432,15 @@ impl PyDataFrame {
             }
             targets.push((pos, actual, CastTarget::parse(&dt)?));
         }
+        let cast_bytes = targets.iter().fold(0u128, |sum, (pos, _, target)| {
+            let to = target.target_dtype();
+            if df.columns()[*pos].dtype() == to {
+                sum
+            } else {
+                sum.saturating_add(volas_core::dtype_storage_bytes(to, df.height()))
+            }
+        });
+        volas_core::admit_bytes(df.height(), cast_bytes, "cast frame bytes").map_err(pyerr)?;
         for (pos, actual, target) in targets {
             let converted = target.cast(&df.columns()[pos])?;
             df.set_column(&actual, converted).map_err(pyerr)?;
@@ -427,8 +458,10 @@ impl PyDataFrame {
         self.derive_rows(df, &RowSel::Positions(order))
     }
 
-    /// Row-level duplicate mask over all columns.
+    /// Row-level duplicate mask over all columns, borrowing cell values and
+    /// deduplicating pointer-identical columns so shared-buffer frames stay O(rows).
     fn row_duplicated(df: &Fresh<'_>, last: bool) -> PyResult<Vec<bool>> {
+        use std::hash::{BuildHasher, Hash, Hasher};
         let h = df.height();
         let mut out = reserve_rows(h, "duplicate flags").map_err(pyerr)?;
         if df.width() == 0 {
@@ -437,20 +470,45 @@ impl PyDataFrame {
             if let Some(kept) = out.get_mut(i) { *kept = false; }
             return Ok(out);
         }
-        let key_of = |i: usize| -> Vec<Option<String>> {
-            df.columns()
-                .iter()
-                .map(|c| crate::series::cell_key(c, i))
-                .collect()
+        let mut unique_ids = volas_core::SeededHashSet::default();
+        let unique_cols: Vec<&Column> = df
+            .columns()
+            .iter()
+            .filter(|c| unique_ids.insert(c.storage_identity()))
+            .collect();
+        let hasher_builder = volas_core::SeededHashBuilder::default();
+        let row_hash = |i: usize| -> u64 {
+            let mut hasher = hasher_builder.build_hasher();
+            for col in &unique_cols {
+                crate::series::cell_key(col, i).hash(&mut hasher);
+            }
+            hasher.finish()
         };
-        let mut seen = std::collections::HashSet::with_capacity(h);
+        let rows_equal = |a: usize, b: usize| -> bool {
+            unique_cols
+                .iter()
+                .all(|col| crate::series::cell_key(col, a) == crate::series::cell_key(col, b))
+        };
+        let mut buckets: volas_core::SeededHashMap<u64, Vec<usize>> = Default::default();
+        let mut mark = |i: usize| -> bool {
+            let hash = row_hash(i);
+            let bucket = buckets.entry(hash).or_default();
+            if bucket.iter().any(|&prev| rows_equal(prev, i)) {
+                true
+            } else {
+                bucket.push(i);
+                false
+            }
+        };
         if last {
             out.resize(h, false);
             for i in (0..h).rev() {
-                out[i] = !seen.insert(key_of(i));
+                out[i] = mark(i);
             }
         } else {
-            out.extend((0..h).map(|i| !seen.insert(key_of(i))));
+            for i in 0..h {
+                out.push(mark(i));
+            }
         }
         Ok(out)
     }

@@ -138,16 +138,16 @@ fn set_column_replacing_with_a_nan_column() {
 #[test]
 fn slicing_and_selecting_keep_the_fact_right() {
     let df = known_clean();
-    assert_eq!(x(&df.slice_data(0, 2)).known_has_nan(), Some(false));
-    assert_eq!(x(&df.rows(1, 3, &super::derive::NoReplay)).known_has_nan(), Some(false));
+    assert_eq!(x(&df.slice_data(0, 2).unwrap()).known_has_nan(), Some(false));
+    assert_eq!(x(&df.rows(1, 3, &super::derive::NoReplay).unwrap()).known_has_nan(), Some(false));
     assert_eq!(
         x(&df.select(&["x".into()]).unwrap()).known_has_nan(),
         Some(false)
     );
     let nan = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![NAN, 1.0])], None).unwrap();
     assert!(x(&nan).has_nan());
-    assert!(x(&nan.slice_data(0, 1)).has_nan());
-    assert!(!x(&nan.slice_data(1, 2)).has_nan());
+    assert!(x(&nan.slice_data(0, 1).unwrap()).has_nan());
+    assert!(!x(&nan.slice_data(1, 2).unwrap()).has_nan());
     assert!(x(&nan.select(&["x".into()]).unwrap()).has_nan());
 }
 

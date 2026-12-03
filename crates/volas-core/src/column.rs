@@ -591,7 +591,8 @@ impl Column {
         }
     }
 
-    /// Render each value as a `String` (for `astype(str)`).
+    /// Render each value as a `String` (test helper).
+    #[cfg(test)]
     fn to_string_vec(&self) -> Vec<String> {
         match self {
             Column { data: ColumnData::Str(v, _) } => v.to_vec(),
@@ -925,6 +926,7 @@ mod tests_layout;
 mod tests_arithmetic_bits;
 
 pub(crate) mod capacity;
+pub use capacity::{admit_column_bytes, dtype_storage_bytes, sum_column_bytes, ColumnIdentity};
 
 mod export;
 pub use export::{ColumnExport, ColumnBorrowExport, F64Export};

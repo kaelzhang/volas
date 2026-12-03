@@ -157,7 +157,7 @@ fn chains_replay_from_a_window_checkpoint() {
                     reach.lookback + 1
                 };
                 let start = cut.saturating_sub(span);
-                let frame = data.frame.slice_data(start, 120);
+                let frame = data.frame.slice_data(start, 120).unwrap();
                 let cp = if cp.state.is_some() {
                     checkpoint(&frame, &node, cp.state.map(|state| state.to_vec()), cut - start, false).unwrap()
                 } else { cp };

@@ -832,12 +832,12 @@ mod live_replay_cost_tests {
         frame.set_computed(text, std::sync::Arc::new((*node).clone()), crate::lookback::reach(&node)).unwrap();
         frame.set_computed_states(text, state, before);
 
-        let slice = frame.rows(start, 700, &crate::Replayer);
+        let slice = frame.rows(start, 700, &crate::Replayer).unwrap();
         let work = BOUNDARY_ADVANCES.replace(0);
         assert_eq!(work, 39 * start, "slice starting at {start}");
         let states = crate::replay::states_at(&slice, text, slice.height()).unwrap();
         assert_eq!(BOUNDARY_ADVANCES.get(), 0, "terminal replay starting at {start}");
-        let expected = crate::exec::execute_with_states(&frame.slice_data(0, 700), &node).unwrap();
+        let expected = crate::exec::execute_with_states(&frame.slice_data(0, 700).unwrap(), &node).unwrap();
         assert_eq!(Some(states.0), expected.1);
         assert_eq!(states.1, expected.2);
     }

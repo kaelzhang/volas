@@ -246,8 +246,8 @@ impl PyDataFrame {
             // `slice_data` skips the per-cached-column ComputedMeta clone; the window is
             // read-only and discarded.
             let windowed =
-                volas_directive::execute(&df.slice_data(start, height), node).map_err(value_err)?;
-            let tail = windowed.slice(vr - start, windowed.len());
+                volas_directive::execute(&df.slice_data(start, height).map_err(pyerr)?, node).map_err(value_err)?;
+            let tail = windowed.slice(vr - start, windowed.len()).map_err(pyerr)?;
             self.inner
                 .update_computed_tail(name, vr, &tail)
                 .map_err(pyerr)?;
@@ -268,7 +268,7 @@ impl PyDataFrame {
         let (recomputed, state, before, anchors) =
             volas_directive::exec::execute_for_cache(df, node).map_err(value_err)?;
         let from = if warm { vr } else { 0 };
-        let tail = recomputed.slice(from, recomputed.len());
+        let tail = recomputed.slice(from, recomputed.len()).map_err(pyerr)?;
         self.inner
             .update_computed_tail(name, from, &tail)
             .map_err(pyerr)?;
@@ -372,7 +372,7 @@ impl PyDataFrame {
             self.inner.keep_computed_anchors(name, anchors);
         }
         let from = if warm { row } else { 0 };
-        let tail = recomputed.slice(off + from, recomputed.len());
+        let tail = recomputed.slice(off + from, recomputed.len()).map_err(pyerr)?;
         self.inner
             .continue_computed(name, from, &tail, state, before)
             .map_err(pyerr)

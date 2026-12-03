@@ -241,7 +241,7 @@ mod tests {
         let node = parse("rsi:3@open").unwrap();
         let st = initial_state(&frame(open[..20].to_vec()), &node, usize::MAX).unwrap();
         // the frame keeps rows 18.. (origin 18): two complete rows before row 30
-        let kept = frame(open.clone()).slice_data(18, n);
+        let kept = frame(open.clone()).slice_data(18, n).unwrap();
         let mut next = vec![0.0; st.len()];
         assert!(execute_resume(&kept, &node, &st, 12, kept.height(), 0).is_some());
         assert!(execute_resume_step(&kept, &node, &st, (12, 0), &mut next, &mut crate::exec::ResumeScratch::default()).is_some());

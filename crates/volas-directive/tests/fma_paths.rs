@@ -34,14 +34,14 @@ fn outputs(df: &DataFrame, node: &Ast) -> Vec<Vec<f64>> {
     }
     let n = df.height();
     let from = n / 2;
-    let head = df.slice_data(0, from);
+    let head = df.slice_data(0, from).unwrap();
     if let Some(state) = initial_state(&head, node, usize::MAX) {
         if let Some((tail, next)) = execute_resume(df, node, &state, from, n, 0) {
             out.push(values(&tail));
             out.push(next);
         }
         let mut next = vec![0.0; state.len()];
-        if let Some(v) = execute_resume_step(&df.slice_data(0, from + 1), node, &state, (from, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()) {
+        if let Some(v) = execute_resume_step(&df.slice_data(0, from + 1).unwrap(), node, &state, (from, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()) {
             out.push(vec![v]);
             out.push(next);
         }

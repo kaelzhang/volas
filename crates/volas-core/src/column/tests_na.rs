@@ -214,38 +214,38 @@ fn na_binary_and_select_propagate() {
 fn na_shift_and_diff() {
     // float gap = NaN
     assert_na(
-        &Column::f64(vec![1.0, 2.0, 3.0]).shift(1),
+        &Column::f64(vec![1.0, 2.0, 3.0]).shift(1).unwrap(),
         &[f64::NAN, 1.0, 2.0],
     );
     assert_na(
-        &Column::f32(vec![1.0, 2.0, 3.0]).shift(1),
+        &Column::f32(vec![1.0, 2.0, 3.0]).shift(1).unwrap(),
         &[f64::NAN, 1.0, 2.0],
     );
     // int / bool keep their dtype with an NA gap (PDEP-16 alignment)
     let i = Column::i64(vec![1, 2, 3]);
-    assert_eq!(i.shift(1).dtype(), DType::I64);
-    assert_na(&i.shift(1), &[f64::NAN, 1.0, 2.0]);
-    assert_na(&i.shift(-1), &[2.0, 3.0, f64::NAN]);
-    assert_na(&Column::i32(vec![1, 2, 3]).shift(1), &[f64::NAN, 1.0, 2.0]);
+    assert_eq!(i.shift(1).unwrap().dtype(), DType::I64);
+    assert_na(&i.shift(1).unwrap(), &[f64::NAN, 1.0, 2.0]);
+    assert_na(&i.shift(-1).unwrap(), &[2.0, 3.0, f64::NAN]);
+    assert_na(&Column::i32(vec![1, 2, 3]).shift(1).unwrap(), &[f64::NAN, 1.0, 2.0]);
     let b = Column::bool(vec![true, false, true]);
-    assert_eq!(b.shift(1).dtype(), DType::Bool);
-    assert_na(&b.shift(1), &[f64::NAN, 1.0, 0.0]);
+    assert_eq!(b.shift(1).unwrap().dtype(), DType::Bool);
+    assert_na(&b.shift(1).unwrap(), &[f64::NAN, 1.0, 0.0]);
     // datetime gap = NaT; str degrades to an all-missing float column
     assert_na(
-        &Column::datetime(vec![10, 20, 30]).shift(1),
+        &Column::datetime(vec![10, 20, 30]).shift(1).unwrap(),
         &[f64::NAN, 10.0, 20.0],
     );
     assert_na(
-        &Column::str(vec!["a".into(), "b".into()]).shift(1),
+        &Column::str(vec!["a".into(), "b".into()]).shift(1).unwrap(),
         &[f64::NAN, f64::NAN],
     );
     // shift carries a pre-existing NA; shift(0) is identity; beyond len -> all NA
     assert_na(
-        &na_i64(&[1, 0, 3], &[true, false, true]).shift(1),
+        &na_i64(&[1, 0, 3], &[true, false, true]).shift(1).unwrap(),
         &[f64::NAN, 1.0, f64::NAN],
     );
-    assert_na(&i.shift(0), &[1.0, 2.0, 3.0]);
-    assert_na(&i.shift(5), &[f64::NAN, f64::NAN, f64::NAN]);
+    assert_na(&i.shift(0).unwrap(), &[1.0, 2.0, 3.0]);
+    assert_na(&i.shift(5).unwrap(), &[f64::NAN, f64::NAN, f64::NAN]);
 
     // diff is subtraction: int keeps int + NA gap, float stays float.
     assert_eq!(
@@ -279,10 +279,10 @@ fn na_shift_and_diff() {
 #[test]
 fn na_take_slice_append_preserve_validity() {
     let c = na_i64(&[1, 0, 3, 0, 5], &[true, false, true, false, true]); // 1,NA,3,NA,5
-    assert_na(&c.slice(1, 4), &[f64::NAN, 3.0, f64::NAN]);
+    assert_na(&c.slice(1, 4).unwrap(), &[f64::NAN, 3.0, f64::NAN]);
     assert_na(&c.take(&[4, 1, 0]).unwrap(), &[5.0, f64::NAN, 1.0]);
     // dense slice / take stay dense (the validity fast path)
-    assert_eq!(Column::i64(vec![1, 2, 3]).slice(0, 2).null_count(), 0);
+    assert_eq!(Column::i64(vec![1, 2, 3]).slice(0, 2).unwrap().null_count(), 0);
     assert_eq!(Column::i64(vec![1, 2, 3]).take(&[2, 0]).unwrap().null_count(), 0);
     // append concatenates validity (NA ++ NA)
     let mut a = na_i64(&[1, 0], &[true, false]);
@@ -560,12 +560,12 @@ fn na_str_carries_validity() {
     ); // a, NA, c
     assert!(s.is_valid(0) && !s.is_valid(1) && s.is_valid(2) && s.null_count() == 1);
     // shift keeps str with an NA gap: [NA, a, NA] (the trailing NA was already missing)
-    let sh = s.shift(1);
+    let sh = s.shift(1).unwrap();
     assert_eq!(sh.dtype(), DType::Utf8);
     assert!(!sh.is_valid(0) && sh.is_valid(1) && !sh.is_valid(2));
     assert_eq!(sh.str_at(1).unwrap(), "a");
     // slice / take carry validity
-    assert!(!s.slice(1, 3).is_valid(0) && s.slice(1, 3).is_valid(1));
+    assert!(!s.slice(1, 3).unwrap().is_valid(0) && s.slice(1, 3).unwrap().is_valid(1));
     assert!(!s.take(&[1, 0]).unwrap().is_valid(0) && s.take(&[1, 0]).unwrap().is_valid(1));
     // append concatenates validity
     let mut a = Column::str_masked(

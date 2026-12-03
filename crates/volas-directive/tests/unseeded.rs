@@ -13,7 +13,7 @@ fn missing_history_carries_a_bounded_seed_through_completion() {
         assert_eq!(state.len(), short.len());
         for (row, want) in full.iter().enumerate().skip(100) {
             // The caller has discarded all but its latest raw rows.
-            let window = df.slice_data(row - 2, row + 1);
+            let window = df.slice_data(row - 2, row + 1).unwrap();
             let mut next = state.clone();
             let scalar = execute_resume_step(&window, &node, &state, (2, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default());
             let (out, after) = execute_resume(&window, &node, &state, 2, 3, 0).unwrap_or_else(|| panic!("{d}: row {row}: {state:?}"));

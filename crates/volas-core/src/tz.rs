@@ -191,6 +191,16 @@ impl Tz {
         }
     }
 
+    /// Exact UTF-8 byte length written by [`write_zone_name`](Self::write_zone_name) at `ns`.
+    pub(crate) fn zone_name_len_at(&self, ns: i64) -> usize {
+        match self {
+            Tz::Naive => 0,
+            Tz::Utc => 3,
+            Tz::Offset(s) => 9 + if s.unsigned_abs().is_multiple_of(60) { 0 } else { 3 },
+            Tz::Named(rules) => rules.reading(ns.div_euclid(1_000_000_000)).abbr.len(),
+        }
+    }
+
     pub fn wall_to_utc_ns(&self, y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> Option<i64> {
         self.localize(Civil::new(y as i64, mo as i64, d as i64, h as i64, mi as i64, s as i64, 0)?).ok()
     }

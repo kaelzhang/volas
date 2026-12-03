@@ -28,7 +28,7 @@ impl AdmittedBars<'_, '_> {
     pub fn bar(&self, row: usize) -> Result<AdmittedBar<'_, '_>> {
         if row >= self.rows.height { return Err(schema_error()); }
         let rows = if self.rows.height == 1 { Cow::Borrowed(self.rows.as_ref()) }
-            else { Cow::Owned(self.rows.slice_data(row, row + 1)) };
+            else { Cow::Owned(self.rows.slice_data(row, row + 1)?) };
         Ok(AdmittedBar { rows, layout: self.layout })
     }
 }

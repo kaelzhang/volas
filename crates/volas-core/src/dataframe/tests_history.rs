@@ -38,11 +38,11 @@ fn a_checkpoint_moves_with_the_window_drop_only() {
     df.keep_computed_anchors("close", vec![checkpoint(5)]); // likewise
     assert_eq!(df.computed_checkpoint("close"), None);
     assert_eq!(df.computed_checkpoint("ema"), Some(&checkpoint(5)));
-    assert_eq!(df.retain_tail(4, &NoReplay).computed_checkpoint("ema"), Some(&checkpoint(5)));
+    assert_eq!(df.retain_tail(4, &NoReplay).unwrap().computed_checkpoint("ema"), Some(&checkpoint(5)));
     // any selection holding the row after it keeps it; one starting later keeps it too,
     // with the rows after it in its lead (within ANCHOR_SPACING rows)
-    assert_eq!(df.rows(6, 10, &NoReplay).computed_checkpoint("ema"), Some(&checkpoint(5)));
-    let later = df.rows(7, 10, &NoReplay);
+    assert_eq!(df.rows(6, 10, &NoReplay).unwrap().computed_checkpoint("ema"), Some(&checkpoint(5)));
+    let later = df.rows(7, 10, &NoReplay).unwrap();
     assert_eq!(later.computed_checkpoint("ema"), Some(&checkpoint(5)));
     assert_eq!(later.lead_rows(), 1); // row 6; the checkpoint owns its kernel tails
     assert_eq!(df.clone().computed_checkpoint("ema"), Some(&checkpoint(5)));
@@ -53,8 +53,8 @@ fn a_checkpoint_moves_with_the_window_drop_only() {
     assert_eq!((df.computed_checkpoint("ema"), df.computed_history_lost("ema")), (None, None));
     let why = VolasError::Value("an input past 2^53".into());
     df.set_computed_checkpoint("ema", Err(Some(why.clone())));
-    assert_eq!(df.retain_tail(4, &NoReplay).computed_history_lost("ema"), Some(&why));
-    assert_eq!(df.rows(6, 10, &NoReplay).computed_history_lost("ema"), Some(&why));
+    assert_eq!(df.retain_tail(4, &NoReplay).unwrap().computed_history_lost("ema"), Some(&why));
+    assert_eq!(df.rows(6, 10, &NoReplay).unwrap().computed_history_lost("ema"), Some(&why));
     assert_eq!(df.computed_history_lost("close"), None);
 }
 
@@ -63,7 +63,7 @@ fn a_checkpoint_moves_with_the_window_drop_only() {
 /// still starts where it did.
 #[test]
 fn a_replay_continues_the_column() {
-    let mut df = frame(10).retain_tail(6, &NoReplay); // rows 4..10, origin 4
+    let mut df = frame(10).retain_tail(6, &NoReplay).unwrap(); // rows 4..10, origin 4
     df.invalidate_computed_on_write("close"); // stale from row 0, no state
     let since = df.computed_columns()[0].1.since;
     df.continue_computed("ema", 2, &Column::f64(vec![7.0, 8.0, 9.0, 10.0]), Some(vec![10.0]), Some(vec![9.0]))
@@ -265,7 +265,7 @@ fn a_publication_identity_differs_from_an_unopened_independent_owner() {
 
 #[test]
 fn promoting_a_pending_boundary_preserves_its_checkpoint_owner() {
-    let mut df = frame(3).rows(1, 3, &NoReplay);
+    let mut df = frame(3).rows(1, 3, &NoReplay).unwrap();
     df.set_computed_pending("ema", Some(checkpoint(0)));
     let before = std::ptr::from_ref(&**df.computed.get("ema").unwrap().pending.as_ref().unwrap());
     assert!(!df.promote_computed_pending("ema", 1));
@@ -331,7 +331,7 @@ fn a_short_live_window_does_not_keep_a_unique_owned_seed_allocation() {
         Column::f64((0..seed).map(|i| i as f64).collect()),
         Column::f32((0..seed).map(|i| i as f32).collect()),
     ], None).unwrap();
-    df.compact_tail(keep, &NoReplay);
+    df.compact_tail(keep, &NoReplay).unwrap();
     assert_eq!(df.height(), keep);
     assert_eq!(df.columns[0].to_f64_vec().unwrap()[0], (seed - keep) as f64);
     assert_eq!(df.columns[1].to_f64_vec().unwrap()[0], (seed - keep) as f64);
@@ -347,7 +347,7 @@ fn a_short_live_window_does_not_keep_a_unique_owned_seed_allocation() {
 fn rewriting_a_cached_column_from_row_zero_restarts_its_first_present_position() {
     let mut source = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1., 2., 3., 4.])], None).unwrap();
     source.set_computed_column("signal", Column::f64(vec![2.; 4]), std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
-    let mut frame = source.rows(2, 4, &NoReplay);
+    let mut frame = source.rows(2, 4, &NoReplay).unwrap();
     assert_eq!(frame.continuation().computed[0].first_present, Some(0));
     frame.update_computed_tail("signal", 0, &Column::f64(vec![f64::NAN, 7.])).unwrap();
     let continuation = frame.continuation();
@@ -392,7 +392,7 @@ fn advancing_past_a_raw_checkpoint_retains_its_prefix_in_the_new_lead() {
     // Selecting at start=520 (origin 1070) exceeds ANCHOR_SPACING and needs 600 lead rows [470, 1070):
     // 520 from frame columns + 80 from raw checkpoints (`close` full, `short` partially padded, `extra` NA-padded).
     assert!(StateAt.continuation(&frame, "full", 1).is_none());
-    let sliced = frame.rows(520, 580, &StateAt);
+    let sliced = frame.rows(520, 580, &StateAt).unwrap();
     assert_eq!(sliced.lead_rows(), 600);
     let cont = sliced.continuation();
     let lead_col = |name: &str| cont.lead.iter().find(|(n, _)| n == name).unwrap().1.to_f64_vec().unwrap();

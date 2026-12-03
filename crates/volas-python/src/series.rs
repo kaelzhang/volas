@@ -56,7 +56,7 @@ impl PySeries {
         Ok(PySeries {
             inner: Series::new(
                 self.inner.name().map(str::to_owned),
-                self.inner.data().slice(start, end),
+                self.inner.data().slice(start, end).map_err(pyerr)?,
                 Arc::new(self.inner.index().slice(start, end)),
             ).map_err(pyerr)?,
         })
@@ -208,11 +208,20 @@ impl SeriesILoc {
     }
 }
 
-/// A value-exact, hash-able key for a cell: `None` for a missing cell.
+/// A borrowed, value-exact, hashable key for a present cell (`None` for missing).
 /// Numeric integers share keys across storage dtypes; other floats use bits.
 /// Signed zeros share the integer zero key. Backs
-/// value_counts / mode / isin / duplicated / replace.
-pub(crate) fn cell_key(col: &Column, i: usize) -> Option<String> {
+/// value_counts / mode / isin / duplicated / replace without allocating Strings.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum CellKey<'a> {
+    Int(i64),
+    Float(u64),
+    Bool(bool),
+    Str(&'a str),
+    Datetime(i64),
+}
+
+pub(crate) fn cell_key(col: &Column, i: usize) -> Option<CellKey<'_>> {
     if !col.is_valid(i) {
         return None;
     }
@@ -220,19 +229,19 @@ pub(crate) fn cell_key(col: &Column, i: usize) -> Option<String> {
     // Never cast an integer to float: adjacent large integers must stay distinct.
     let float = |x: f64| {
         if x.fract() == 0.0 && x >= i64::MIN as f64 && x < -(i64::MIN as f64) {
-            format!("i{}", x as i64)
+            CellKey::Int(x as i64)
         } else {
-            format!("f{:x}", x.to_bits())
+            CellKey::Float(x.to_bits())
         }
     };
     Some(match col.view() {
         ColumnView::F64(v) => float(v[i]),
         ColumnView::F32(v) => float(v[i] as f64),
-        ColumnView::I64(v, _) => format!("i{}", v[i]),
-        ColumnView::I32(v, _) => format!("i{}", v[i]),
-        ColumnView::Bool(v, _) => format!("b{}", v[i]),
-        ColumnView::Str(v, _) => format!("s{}", v.get(i)),
-        ColumnView::Datetime(v) => format!("d{}", v[i]),
+        ColumnView::I64(v, _) => CellKey::Int(v[i]),
+        ColumnView::I32(v, _) => CellKey::Int(v[i] as i64),
+        ColumnView::Bool(v, _) => CellKey::Bool(v[i]),
+        ColumnView::Str(v, _) => CellKey::Str(v.get(i)),
+        ColumnView::Datetime(v) => CellKey::Datetime(v[i]),
     })
 }
 
@@ -240,7 +249,7 @@ pub(crate) fn cell_key(col: &Column, i: usize) -> Option<String> {
 /// with `'last'`, earlier ones are. NA cells share one "missing" identity.
 pub(crate) fn duplicated_mask_keep(col: &Column, keep: &str) -> PyResult<Vec<bool>> {
     let n = col.len();
-    let mut seen: std::collections::HashSet<Option<String>> = std::collections::HashSet::new();
+    let mut seen: volas_core::SeededHashSet<Option<CellKey<'_>>> = Default::default();
     match keep {
         "first" => Ok((0..n).map(|i| !seen.insert(cell_key(col, i))).collect()),
         "last" => {

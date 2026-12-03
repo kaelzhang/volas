@@ -33,7 +33,7 @@
                    VolasError::Overflow(format!("3 rows at position {origin} exceed the absolute row limit")));
         let frame = sample().with_origin(usize::MAX - 3).unwrap();
         assert_eq!(frame.origin() + frame.height(), usize::MAX);
-        let empty = frame.rows(3, 3, &NoReplay);
+        let empty = frame.rows(3, 3, &NoReplay).unwrap();
         assert_eq!((empty.origin(), empty.height()), (usize::MAX, 0));
     }
 
@@ -76,7 +76,7 @@
     #[test]
     fn slice_and_filter() {
         let df = sample();
-        let s = df.rows(1, 3, &NoReplay);
+        let s = df.rows(1, 3, &NoReplay).unwrap();
         assert_eq!(s.height(), 2);
         assert_eq!(s.column("a").unwrap().as_f64().unwrap(), &[2.0, 3.0]);
 
@@ -310,25 +310,25 @@
         df.set_computed_states("close", Some(vec![42.0]), None);
         // A slice keeping >= lookback rows AND ending at `valid_rows` carries the column
         // as continuable, threading the recursive state through (the `Some` branch).
-        let keep = df.rows(40, 60, &NoReplay); // 20 rows >= 11, end == valid_rows (60)
+        let keep = df.rows(40, 60, &NoReplay).unwrap(); // 20 rows >= 11, end == valid_rows (60)
         assert_eq!(keep.computed_columns().len(), 1);
         assert_eq!(keep.computed_columns()[0].1.valid_rows, 20);
         assert_eq!(keep.computed_columns()[0].1.state.as_ref().map(|words| words.to_vec()), Some(vec![42.0]));
         // a TAIL slice keeps >= lookback rows but ends BEFORE `valid_rows`, so the carried
         // state (attached to a row this sub-frame no longer ends on) is dropped — the column
         // stays computed but state-less, continuable only via the full-recompute fallback.
-        let tail = df.rows(0, 50, &NoReplay); // 50 rows >= 11, end (50) < valid_rows (60)
+        let tail = df.rows(0, 50, &NoReplay).unwrap(); // 50 rows >= 11, end (50) < valid_rows (60)
         assert_eq!(tail.computed_columns().len(), 1);
         assert_eq!(tail.computed_columns()[0].1.state.as_ref().map(|words| words.to_vec()), None);
         // A short selection keeps its cached identity and the lead its recompute reads.
-        let too_short = df.rows(55, 60, &NoReplay); // 5 rows < 11
+        let too_short = df.rows(55, 60, &NoReplay).unwrap(); // 5 rows < 11
         assert_eq!(too_short.computed_columns().len(), 1);
         assert_eq!(too_short.lead_rows(), 12);
         // A column needing one row past its lookback retains that row in its lead
         df.set_computed("close", std::sync::Arc::new(()), Reach { lookback: 11, resume: 0, continuation: 12, history: History::Window }).unwrap();
-        assert_eq!(df.rows(49, 60, &NoReplay).computed_columns().len(), 1);
-        assert_eq!(df.rows(49, 60, &NoReplay).lead_rows(), 12);
-        assert_eq!(df.rows(48, 60, &NoReplay).computed_columns()[0].1.reach.continuation, 12);
+        assert_eq!(df.rows(49, 60, &NoReplay).unwrap().computed_columns().len(), 1);
+        assert_eq!(df.rows(49, 60, &NoReplay).unwrap().lead_rows(), 12);
+        assert_eq!(df.rows(48, 60, &NoReplay).unwrap().computed_columns()[0].1.reach.continuation, 12);
     }
 
     fn meta(df: &DataFrame) -> ComputedMeta {
@@ -449,28 +449,28 @@
     fn a_slice_carries_both_states_together() {
         let mut df = ten_rows();
         df.set_computed_states("close", Some(vec![9.0]), Some(vec![8.0]));
-        let tail = df.rows(5, 10, &NoReplay);
+        let tail = df.rows(5, 10, &NoReplay).unwrap();
         assert_eq!((meta(&tail).state.as_ref().map(|words| words.to_vec()), meta(&tail).state_before_last.as_ref().map(|words| words.to_vec())), (Some(vec![9.0]), Some(vec![8.0])));
         assert_eq!(tail.computed_resume_state("close"), Some((&[9.0][..], 5)));
-        let last_two = df.rows(8, 10, &NoReplay);
+        let last_two = df.rows(8, 10, &NoReplay).unwrap();
         assert_eq!(meta(&last_two).state_before_last.as_ref().map(|words| words.to_vec()), Some(vec![8.0]));
         let last_one = ten_rows_lookback(1);
-        let last_one = { let mut d = last_one; d.set_computed_states("close", Some(vec![9.0]), Some(vec![8.0])); d.rows(9, 10, &NoReplay) };
+        let last_one = { let mut d = last_one; d.set_computed_states("close", Some(vec![9.0]), Some(vec![8.0])); d.rows(9, 10, &NoReplay).unwrap() };
         assert_eq!((meta(&last_one).state.as_ref().map(|words| words.to_vec()), meta(&last_one).state_before_last.as_ref().map(|words| words.to_vec())), (Some(vec![9.0]), None));
-        let head = df.rows(0, 9, &NoReplay);
+        let head = df.rows(0, 9, &NoReplay).unwrap();
         assert_eq!((meta(&head).state.as_ref().map(|words| words.to_vec()), meta(&head).state_before_last.as_ref().map(|words| words.to_vec())), (None, None));
         // a stale frame (valid through row 8) sliced after its last valid row: the state
         // describes a row before the slice, so it is not carried and nothing is valid
         let mut stale = stale_last_row();
         stale.append(&DataFrame::new(vec!["x".into()], vec![Column::f64(vec![10.0])], None).unwrap())
             .unwrap();
-        let after = stale.rows(9, 11, &NoReplay);
+        let after = stale.rows(9, 11, &NoReplay).unwrap();
         let m = after.computed_columns().into_iter().find(|(n, _)| n == "close").unwrap().1;
         assert_eq!((m.valid_rows, m.state.as_ref().map(|words| words.to_vec()), m.state_before_last.as_ref().map(|words| words.to_vec())), (0, None, None));
         // the history behind a carried column is kept: past warm-up from the first row
-        assert_eq!(df.rows(9, 10, &NoReplay).computed_columns().len(), 1);
-        assert_eq!(df.rows(9, 10, &NoReplay).lead_rows(), 3);
-        assert!(meta(&df.rows(8, 10, &NoReplay)).warm(8));
+        assert_eq!(df.rows(9, 10, &NoReplay).unwrap().computed_columns().len(), 1);
+        assert_eq!(df.rows(9, 10, &NoReplay).unwrap().lead_rows(), 3);
+        assert!(meta(&df.rows(8, 10, &NoReplay).unwrap()).warm(8));
     }
 
     fn ten_rows_lookback(lookback: usize) -> DataFrame {
@@ -523,10 +523,10 @@
         df.set_computed("close", std::sync::Arc::new(()), Reach { lookback: 11, resume: 0, continuation: 11, history: History::Window }).unwrap();
         df.set_computed_states("close", Some(vec![42.0]), None);
         // slice() carries it (continuable, with the recursive state) ...
-        assert_eq!(df.rows(40, 60, &NoReplay).computed_columns().len(), 1);
+        assert_eq!(df.rows(40, 60, &NoReplay).unwrap().computed_columns().len(), 1);
         // ... slice_data() drops it (same row data, no resume carry) — and the underlying
         // raw values are identical, so a read-only probe sees exactly the same columns.
-        let data = df.slice_data(40, 60);
+        let data = df.slice_data(40, 60).unwrap();
         assert!(data.computed_columns().is_empty());
         assert_eq!(data.height(), 20);
         assert_eq!(data.column("close").unwrap().get_f64(0), 40.0);

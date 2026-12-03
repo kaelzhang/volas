@@ -475,6 +475,34 @@ impl DataFrameILoc {
     }
 }
 
+/// Per-dtype cache so multi-column scalar assignment converts one Python scalar
+/// at most once per distinct dtype rather than allocating per column.
+pub(crate) struct CachedScalar([Option<Column>; 7]);
+
+impl CachedScalar {
+    pub(crate) fn new() -> Self {
+        Self([None, None, None, None, None, None, None])
+    }
+
+    pub(crate) fn get(&mut self, value: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Column> {
+        let slot = match dtype {
+            DType::F64 => 0,
+            DType::F32 => 1,
+            DType::I64 => 2,
+            DType::I32 => 3,
+            DType::Bool => 4,
+            DType::Utf8 => 5,
+            DType::Datetime => 6,
+        };
+        if let Some(col) = &self.0[slot] {
+            return Ok(col.clone());
+        }
+        let col = scalar_to_column(value, dtype)?;
+        self.0[slot] = Some(col.clone());
+        Ok(col)
+    }
+}
+
 impl PyDataFrame {
     /// Resolve every target value before the existing atomic cell-write owner runs.
     fn assign_columns(&mut self, columns: AxisSel, positions: Vec<usize>, value: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -489,10 +517,20 @@ impl PyDataFrame {
             return Err(PyTypeError::new_err("array assignment requires a single selected column"));
         }
         let count = columns.len();
+        if count == 1 {
+            let j = columns[0];
+            let values = resolve_assignment(value, self.inner.columns()[j].dtype(), positions.len())?;
+            return self.write_cells(vec![(j, positions, values)]);
+        }
+        let pos_bytes = (count as u128)
+            .saturating_mul(positions.len() as u128)
+            .saturating_mul(std::mem::size_of::<usize>() as u128);
+        volas_core::admit_bytes(count, pos_bytes, "cell-write positions").map_err(pyerr)?;
+        let mut scalar_cache = CachedScalar::new();
         let mut positions = positions;
         let mut writes = Vec::with_capacity(count);
         for (i, j) in columns.into_iter().enumerate() {
-            let values = resolve_assignment(value, self.inner.columns()[j].dtype(), positions.len())?;
+            let values = scalar_cache.get(value, self.inner.columns()[j].dtype())?;
             let rows = if i + 1 == count { std::mem::take(&mut positions) } else { positions.clone() };
             writes.push((j, rows, values));
         }
@@ -501,6 +539,14 @@ impl PyDataFrame {
 }
 
 pub(crate) fn row_at(df: &DataFrame, i: usize) -> PyResult<PyRow> {
+    // A 1-row frame already holds row 0 in place: materialize only the index label
+    // and share the column buffers without copying every column.
+    if df.height() == 1 && i == 0 {
+        let index = df.index().take(&[0]).map_err(pyerr)?;
+        return Ok(PyRow {
+            inner: DataFrame::new(df.names().to_vec(), df.columns().to_vec(), Some(index)).map_err(pyerr)?,
+        });
+    }
     // `take` materializes the index label (Range -> Int64([i])) and preserves
     // every column's dtype — a faithful 1-row frame.
     Ok(PyRow {

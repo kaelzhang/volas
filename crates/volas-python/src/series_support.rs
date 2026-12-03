@@ -402,6 +402,35 @@ impl<'a, 'py> FillScalar<'a, 'py> {
         col.select(keep, &other_col, target).map_err(pyerr)
     }
 
+    /// Validate that this scalar can fill `dtype` and return the resulting
+    /// target dtype when applied to a column of `dtype`.
+    pub(crate) fn target_dtype(&self, dtype: DType) -> PyResult<DType> {
+        let not_numeric = || PyTypeError::new_err("fill must be a number, a matching-dtype scalar, or a Series");
+        let odt = match (dtype, &self.kind) {
+            (DType::Utf8, FillKind::Text(_)) => return Ok(DType::Utf8),
+            (DType::Utf8, _) => return Err(PyTypeError::new_err("fill for a str column must be a string")),
+            (DType::Datetime, _) => {
+                self.scalar.datetime_candidate().ok_or_else(|| PyTypeError::new_err(
+                    "fill for a datetime column must be a Timestamp, a datetime or a datetime string, not a number",
+                ))??;
+                return Ok(DType::Datetime);
+            }
+            (_, FillKind::Text(_) | FillKind::Instant) => return Err(not_numeric()),
+            (DType::Bool, FillKind::Bool(_)) => return Ok(DType::Bool),
+            (DType::Bool, FillKind::Int(i)) if *i == 0 || *i == 1 => return Ok(DType::Bool),
+            (DType::Bool, FillKind::Float(x)) if *x == 0.0 || *x == 1.0 => return Ok(DType::Bool),
+            (DType::Bool, _) => return Err(PyTypeError::new_err("fill for a bool column must be a bool (or 0/1)")),
+            (_, FillKind::Bool(_)) => DType::Bool,
+            (_, FillKind::Int(i)) => if dtype == DType::I32 && i32::try_from(*i).is_ok() { DType::I32 } else { DType::I64 },
+            (_, FillKind::Float(x)) => match dtype {
+                DType::I32 if fits(DType::I32, *x) => DType::I32,
+                _ if fits(DType::I64, *x) => DType::I64,
+                _ => DType::F64,
+            },
+        };
+        Ok(if dtype.is_float() || dtype == odt { dtype } else { volas_core::binary_supertype(dtype, odt) })
+    }
+
     /// Broadcast a non-(Utf8, Text) scalar fill to `n` rows for a `dtype` column,
     /// plus the dtype it contributes.
     fn non_text_column(&self, dtype: DType, n: usize) -> PyResult<(Column, DType)> {
@@ -441,6 +470,50 @@ impl<'a, 'py> FillScalar<'a, 'py> {
             }
         }
     }
+}
+
+/// Exact output bytes for selecting `col` with a per-row predicate `keep_at(i)`
+/// and optional scalar `fill` (or NA when `fill` is `None`), without allocating.
+pub(crate) fn select_output_bytes(
+    col: &Column,
+    fill: Option<&FillScalar<'_, '_>>,
+    mut keep_at: impl FnMut(usize) -> bool,
+) -> PyResult<u128> {
+    let n = col.len();
+    let target = match fill {
+        Some(f) => f.target_dtype(col.dtype())?,
+        None => col.dtype(),
+    };
+    if let ColumnView::Str(buf, validity) = col.view() {
+        let fill_bytes = match fill {
+            Some(FillScalar { kind: FillKind::Text(s), .. }) => s.len() as u128,
+            _ => 0,
+        };
+        let (off, _) = buf.buffers();
+        let off = off.as_slice();
+        let mut payload = 0u128;
+        let mut replaced = 0u128;
+        for i in 0..n {
+            if keep_at(i) {
+                if validity.is_valid(i) {
+                    payload = payload.saturating_add((off[i + 1] - off[i]) as u128);
+                }
+            } else {
+                replaced += 1;
+            }
+        }
+        payload = payload.saturating_add(replaced.saturating_mul(fill_bytes));
+        let offsets = (n as u128)
+            .saturating_add(1)
+            .saturating_mul(std::mem::size_of::<i64>() as u128);
+        let null_bytes = if validity.has_nulls() || fill.is_none() {
+            n.div_ceil(8) as u128
+        } else {
+            0
+        };
+        return Ok(offsets.saturating_add(payload).saturating_add(null_bytes));
+    }
+    Ok(volas_core::dtype_storage_bytes(target, n))
 }
 
 /// Element-wise boolean logic -> bool Series (both operands coerced to bool).

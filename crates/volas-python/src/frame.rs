@@ -54,7 +54,11 @@ impl std::ops::Deref for Fresh<'_> {
         if self.start == 0 && self.len == self.frame.height() {
             return self.frame;
         }
-        self.view.get_or_init(|| self.frame.view_rows(self.start, self.start + self.len))
+        self.view.get_or_init(|| {
+            self.frame
+                .view_rows(self.start, self.start + self.len)
+                .expect("visible window admitted in PyDataFrame::read")
+        })
     }
 }
 
@@ -71,7 +75,10 @@ impl Fresh<'_> {
         match self.view.into_inner() {
             Some(view) => view,
             None if whole => self.frame.clone(),
-            None => self.frame.view_rows(self.start, self.start + self.len),
+            None => self
+                .frame
+                .view_rows(self.start, self.start + self.len)
+                .expect("visible window admitted in PyDataFrame::read"),
         }
     }
 
@@ -244,6 +251,9 @@ impl PyDataFrame {
     pub(crate) fn read(&self) -> PyResult<Fresh<'_>> {
         self.require_fresh()?;
         let (start, len) = self.logical_range();
+        if start != 0 || len != self.inner.height() {
+            self.inner.admit_slice_bytes(start, start + len).map_err(pyerr)?;
+        }
         Ok(Fresh { frame: &self.inner, start, len, view: std::cell::OnceCell::new() })
     }
 
@@ -291,6 +301,9 @@ impl PyDataFrame {
                 ));
             }
             require_aligned(df.index(), odf.index())?;
+            let bytes = (df.width() as u128)
+                .saturating_mul(volas_core::dtype_storage_bytes(DType::Bool, df.height()));
+            volas_core::admit_bytes(df.height(), bytes, "compared frame bytes").map_err(pyerr)?;
             df.columns()
                 .iter()
                 .zip(odf.columns())
@@ -301,6 +314,9 @@ impl PyDataFrame {
             // a scalar is broadcast and typed per column; a column whose dtype the
             // scalar cannot match is a TypeError (no silent all-False mask).
             let scalar = CellScalar::of(other)?;
+            let bytes = (df.width() as u128)
+                .saturating_mul(volas_core::dtype_storage_bytes(DType::Bool, df.height()));
+            volas_core::admit_bytes(df.height(), bytes, "compared frame bytes").map_err(pyerr)?;
             df.columns()
                 .iter()
                 .map(|c| scalar.compare_column(c, op))
@@ -317,15 +333,6 @@ impl PyDataFrame {
     pub(crate) fn data_view(&self) -> PyResult<DataFrame> {
         let view = self.read()?;
         view.select(view.names()).map_err(pyerr)
-    }
-
-    /// Column-wise transform chokepoint: map every data column of the visible rows
-    /// ([`data_view`](Self::data_view)) through `op` — a new series. Behind
-    /// `ffill`/`bfill`/`isna`/`round`/`clip`/….
-    pub(crate) fn map_columns(&self, op: impl Fn(&Column) -> PyResult<Column>) -> PyResult<PyDataFrame> {
-        let df = &self.data_view()?;
-        let cols = df.columns().iter().map(&op).collect::<PyResult<Vec<_>>>()?;
-        cells(df, cols)
     }
 
     /// Apply a Series transform to every column -> a new frame (pandas column-wise
@@ -367,7 +374,20 @@ impl PyDataFrame {
     /// bool / str holes carry directionally too (like the Series version), not
     /// only float NaN. Backs `ffill` / `bfill`.
     pub(crate) fn fill_dir(&self, forward: bool) -> PyResult<PyDataFrame> {
-        self.map_columns(|c| c.fill_dir(forward).map_err(pyerr))
+        let df = &self.data_view()?;
+        volas_core::admit_column_bytes(
+            df.height(),
+            df.columns(),
+            "filled frame bytes",
+            |c| c.fill_dir_bytes(forward),
+        )
+        .map_err(pyerr)?;
+        let cols = df
+            .columns()
+            .iter()
+            .map(|c| c.fill_dir(forward).map_err(pyerr))
+            .collect::<PyResult<Vec<_>>>()?;
+        cells(df, cols)
     }
 
     /// Pairwise matrix (corr / cov) over the reducible columns ([`reduces`]); result column `j`
@@ -376,6 +396,12 @@ impl PyDataFrame {
     pub(crate) fn corr_cov(&self, op_name: &str, op: fn(&[f64], &[f64]) -> f64) -> PyResult<PyDataFrame> {
         let view = self.read()?;
         let df = view.as_ref();
+        let k = df.columns().iter().filter(|c| reduces(c)).count() as u128;
+        let work_bytes = k
+            .saturating_mul(df.height() as u128)
+            .saturating_add(k.saturating_mul(k))
+            .saturating_mul(std::mem::size_of::<f64>() as u128);
+        volas_core::admit_bytes(df.height(), work_bytes, "pairwise matrix bytes").map_err(pyerr)?;
         // float64 math: an int64 past 2^53 raises
         let numeric: Vec<(String, Vec<f64>)> = df
             .names()
@@ -458,6 +484,42 @@ impl PyDataFrame {
         // The fill is read once, whatever the data: a value that is no fill raises even
         // where every cell is kept.
         let fill = other.map(FillScalar::of).transpose()?.flatten();
+        // Admit cumulative output bytes across all modified columns before any
+        // column allocates, deduplicating Arc-shared (data, cond) pairs.
+        let mut cache: [Option<((volas_core::ColumnIdentity, volas_core::ColumnIdentity), u128)>; 4] =
+            [None; 4];
+        let mut next_slot = 0usize;
+        let mut total_bytes = 0u128;
+        for (keep_col, cond_col) in base.columns().iter().zip(cond.inner.columns()) {
+            let key = (keep_col.storage_identity(), cond_col.storage_identity());
+            let bytes = if let Some((_, cached)) = cache.iter().flatten().find(|&&(k, _)| k == key) {
+                *cached
+            } else {
+                let ColumnView::Bool(vals, validity) = cond_col.view() else {
+                    unreachable!("validated boolean frame above"); // LCOV_EXCL_LINE
+                };
+                if validity.has_nulls() {
+                    return Err(PyValueError::new_err(
+                        "boolean mask/condition contains volas.NA; an unknown signal is not \
+                         treated as False — fill or drop the NA before masking",
+                    ));
+                }
+                let computed = if vals.iter().all(|&b| b == is_where) {
+                    0
+                } else {
+                    crate::series_support::select_output_bytes(
+                        keep_col,
+                        fill.as_ref(),
+                        |i| vals[i] == is_where,
+                    )?
+                };
+                cache[next_slot] = Some((key, computed));
+                next_slot = (next_slot + 1) & 3;
+                computed
+            };
+            total_bytes = total_bytes.saturating_add(bytes);
+        }
+        volas_core::admit_bytes(base.height(), total_bytes, "masked frame bytes").map_err(pyerr)?;
         let cols = base
             .columns()
             .iter()
@@ -542,11 +604,17 @@ impl PyDataFrame {
         let writes = if rows.is_empty() {
             Vec::new()
         } else {
+            let pos_bytes = (self.inner.width() as u128)
+                .saturating_mul(rows.len() as u128)
+                .saturating_mul(std::mem::size_of::<usize>() as u128);
+            volas_core::admit_bytes(self.inner.width(), pos_bytes, "cell-write positions")
+                .map_err(pyerr)?;
+            let mut scalar_cache = crate::frame_index::CachedScalar::new();
             self.inner
                 .columns()
                 .iter()
                 .enumerate()
-                .map(|(j, c)| Ok((j, rows.clone(), scalar_to_column(value, c.dtype())?)))
+                .map(|(j, c)| Ok((j, rows.clone(), scalar_cache.get(value, c.dtype())?)))
                 .collect::<PyResult<Vec<_>>>()?
         };
         self.write_cells(writes)
@@ -586,12 +654,31 @@ impl PyDataFrame {
                 cc.dtype()
             )));
         }
+        let mut total_true = 0u128;
+        for cond_col in cond_df.columns() {
+            let ColumnView::Bool(vals, validity) = cond_col.view() else {
+                unreachable!("validated boolean frame above"); // LCOV_EXCL_LINE
+            };
+            if validity.has_nulls() {
+                return Err(PyValueError::new_err(
+                    "boolean mask/condition contains volas.NA; an unknown signal is not \
+                     treated as False — fill or drop the NA before masking",
+                ));
+            }
+            total_true = total_true.saturating_add(vals.iter().filter(|&&m| m).count() as u128);
+        }
+        let pos_bytes = total_true.saturating_mul(std::mem::size_of::<usize>() as u128);
+        volas_core::admit_bytes(self.inner.width(), pos_bytes, "cell-write positions")
+            .map_err(pyerr)?;
+        let mut scalar_cache = crate::frame_index::CachedScalar::new();
         let mut writes = Vec::new();
         for (j, (col, cond_col)) in self.inner.columns().iter().zip(cond_df.columns()).enumerate() {
-            let rows: Vec<usize> =
-                bool_mask_vec(cond_col)?.iter().enumerate().filter_map(|(i, &m)| m.then_some(i)).collect();
+            let ColumnView::Bool(vals, _) = cond_col.view() else {
+                unreachable!("validated boolean frame above"); // LCOV_EXCL_LINE
+            };
+            let rows: Vec<usize> = vals.iter().enumerate().filter_map(|(i, &m)| m.then_some(i)).collect();
             if !rows.is_empty() {
-                writes.push((j, rows, scalar_to_column(value, col.dtype())?));
+                writes.push((j, rows, scalar_cache.get(value, col.dtype())?));
             }
         }
         self.write_cells(writes)
@@ -600,9 +687,16 @@ impl PyDataFrame {
     /// `notna`. Reads the column validity (every dtype), so an int/bool/str NA
     /// and a datetime NaT are detected, not just a float NaN.
     pub(crate) fn mask_na(&self, want_na: bool) -> PyResult<PyDataFrame> {
-        self.map_columns(|c| {
-            Ok(Column::bool(c.validity_mask(!want_na)))
-        })
+        let df = &self.data_view()?;
+        let bytes = (df.width() as u128)
+            .saturating_mul(volas_core::dtype_storage_bytes(DType::Bool, df.height()));
+        volas_core::admit_bytes(df.height(), bytes, "missing-mask frame bytes").map_err(pyerr)?;
+        let cols = df
+            .columns()
+            .iter()
+            .map(|c| Ok(Column::bool(c.validity_mask(!want_na))))
+            .collect::<PyResult<Vec<_>>>()?;
+        cells(df, cols)
     }
 
     /// Build a one-row bar frame from a scalar `dict` for `append`. The timestamp lives

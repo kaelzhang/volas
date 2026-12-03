@@ -131,7 +131,7 @@ impl PyDataFrame {
             None => this.inner.set_column(&name, col).map_err(pyerr)?,
         }
         if adds_rows {
-            this.maybe_compact();
+            this.maybe_compact()?;
         }
         if converts_cached_column {
             this.prune_window_declarations();
@@ -351,7 +351,7 @@ impl PyDataFrame {
         };
         let mut col = match self.inner.column(name) {
             Ok(old) => {
-                let hidden = old.slice(0, start);
+                let hidden = old.slice(0, start).map_err(pyerr)?;
                 let kept = hidden.convert_lossless(dtype).map_err(|_| inexact())?;
                 // a float narrowing rounds by design: every hidden value must survive it
                 if dtype.is_float() && hidden.dtype().is_float() {
@@ -390,7 +390,7 @@ impl PyDataFrame {
             let retained = volas_core::Retained { from, shown };
             self.inner.append_retaining(rows, retained, &volas_directive::Replayer).map_err(pyerr)?;
         }
-        self.maybe_compact();
+        self.maybe_compact()?;
         Ok(())
     }
 
@@ -422,7 +422,7 @@ impl PyDataFrame {
                 let (data, index) = match &self.window {
                     Some(_) => {
                         let (start, len) = self.logical_range();
-                        (col.slice(start, start + len), Arc::new(self.inner.index().slice(start, start + len)))
+                        (col.slice(start, start + len).map_err(pyerr)?, Arc::new(self.inner.index().slice(start, start + len)))
                     }
                     None => (col, Arc::clone(self.inner.index())),
                 };

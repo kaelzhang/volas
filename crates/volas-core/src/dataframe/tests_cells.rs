@@ -101,7 +101,7 @@ fn the_row_a_batch_leaves_is_read_without_landing_it() {
             w(2, &[0], Column::f64(vec![99.0])),
         ])
         .unwrap();
-    let row = writes.data_row_after(3);
+    let row = writes.data_row_after(3).unwrap();
     assert_eq!(row.names(), ["x", "n", "c"]);
     assert_eq!(row.height(), 1);
     assert_eq!(f64s(&row, "x"), [12.0]);
@@ -111,14 +111,14 @@ fn the_row_a_batch_leaves_is_read_without_landing_it() {
     assert_eq!(f64s(&df, "x"), [1.0, 2.0, 3.0, 4.0]);
     // a cached column the batch does not write stays out of the row
     let only_x = df.check_writes(vec![w(0, &[1], Column::f64(vec![0.5]))]).unwrap();
-    assert_eq!(only_x.data_row_after(3).names(), ["x", "n"]);
+    assert_eq!(only_x.data_row_after(3).unwrap().names(), ["x", "n"]);
 }
 
 #[test]
 fn data_rows_hold_the_data_columns_at_their_labels() {
     let df = frame();
-    assert_eq!((df.data_rows(4, 4).height(), df.data_rows(4, 4).names()), (0, &["x".to_string(), "n".to_string()][..]));
-    let row = df.data_rows(2, 3);
+    assert_eq!((df.data_rows(4, 4).unwrap().height(), df.data_rows(4, 4).unwrap().names()), (0, &["x".to_string(), "n".to_string()][..]));
+    let row = df.data_rows(2, 3).unwrap();
     assert_eq!(row.names(), ["x", "n"]);
     assert_eq!(row.index().label_at(0), Label::I64(2));
     assert_eq!(f64s(&row, "x"), [3.0]);

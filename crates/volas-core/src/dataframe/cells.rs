@@ -74,13 +74,19 @@ impl CellWrites<'_> {
     /// of the columns that are data after them — a written cached column becomes data —
     /// at the row's label. O(columns + cells written): the rest of the frame is never
     /// touched.
-    pub fn data_row_after(&self, row: usize) -> DataFrame {
+    pub fn data_row_after(&self, row: usize) -> Result<DataFrame> {
         let frame = self.frame();
         let written = |j: usize| self.writes.iter().any(|w| w.col == j);
         let keep: Vec<usize> = (0..frame.columns.len())
             .filter(|&j| !frame.is_computed(&frame.names[j]) || written(j))
             .collect();
-        let mut cells: Vec<Column> = keep.iter().map(|&j| frame.columns[j].slice(row, row + 1)).collect();
+        crate::admit_column_bytes(1, keep.iter().map(|&j| &frame.columns[j]), "frame slice bytes", |c| {
+            c.slice_bytes(row, row + 1)
+        })?;
+        let mut cells: Vec<Column> = keep
+            .iter()
+            .map(|&j| frame.columns[j].slice(row, row + 1))
+            .collect::<Result<Vec<_>>>()?;
         for w in &self.writes {
             let Some(k) = w.rows.iter().rposition(|&r| r == row) else { continue };
             let at = keep.binary_search(&w.col).expect("a written column is kept");
@@ -88,16 +94,16 @@ impl CellWrites<'_> {
                 WriteAction::InPlace(values) => {
                     let value = match values.len() {
                         1 => values.clone(),
-                        _ => values.slice(k, k + 1),
+                        _ => values.slice(k, k + 1)?,
                     };
                     cells[at].scatter_fixed(&[0], &value);
                 }
                 WriteAction::Replace(column) => {
-                    cells[at] = column.slice(row, row + 1);
+                    cells[at] = column.slice(row, row + 1)?;
                 }
             }
         }
-        frame.row_frame(&keep, cells, row, row + 1)
+        Ok(frame.row_frame(&keep, cells, row, row + 1))
     }
 }
 
@@ -128,7 +134,8 @@ impl DataFrame {
     /// column's dtype ([`Column::assignable`]); the first failure is the error. A write
     /// selecting no row changes nothing: it is dropped unchecked.
     pub fn check_writes(&mut self, writes: Vec<CellWrite>) -> Result<CellWrites<'_>> {
-        let mut checked: Vec<CheckedWrite> = Vec::with_capacity(writes.len());
+        // Phase 1: validate every write before rebuilding any string column.
+        let mut validated: Vec<(usize, Vec<usize>, Column)> = Vec::with_capacity(writes.len());
         for CellWrite { col, rows, values } in writes {
             if rows.is_empty() {
                 continue;
@@ -154,6 +161,27 @@ impl DataFrame {
             }
             let values = column.assignable(&values)?;
             self.check_lead_values(&self.names[col], &values, 0, values.len())?;
+            validated.push((col, rows, values));
+        }
+
+        // Phase 2: admit cumulative materialized bytes across the whole batch
+        // before allocating any rebuilt string buffer or COW-copied column.
+        let mut total_bytes = 0u128;
+        let mut seen_fixed = crate::SeededHashSet::default();
+        for (col, rows, values) in &validated {
+            let column = &self.columns[*col];
+            if column.dtype() == DType::Utf8 {
+                total_bytes = total_bytes.saturating_add(scatter_str_bytes(column, rows, values));
+            } else if seen_fixed.insert(*col) {
+                total_bytes = total_bytes.saturating_add(column.storage_bytes());
+            }
+        }
+        crate::admit_bytes(validated.len(), total_bytes, "cell write bytes")?;
+
+        // Phase 3: rebuild admitted string columns.
+        let mut checked: Vec<CheckedWrite> = Vec::with_capacity(validated.len());
+        for (col, rows, values) in validated {
+            let column = &self.columns[col];
             let action = if column.dtype() == DType::Utf8 {
                 let mut next = checked
                     .iter()
@@ -176,10 +204,13 @@ impl DataFrame {
     /// Rows `[start, end)` as bars of this frame's data columns (every column but the
     /// cached ones), at their labels — a time-frame frame's forming row (or none, when
     /// the frame is empty) as its fold reads it. O(columns × rows).
-    pub fn data_rows(&self, start: usize, end: usize) -> DataFrame {
+    pub fn data_rows(&self, start: usize, end: usize) -> Result<DataFrame> {
         let keep: Vec<usize> = (0..self.columns.len()).filter(|&j| !self.is_computed(&self.names[j])).collect();
-        let cells = keep.iter().map(|&j| self.columns[j].slice(start, end)).collect();
-        self.row_frame(&keep, cells, start, end)
+        let total = crate::sum_column_bytes(keep.iter().map(|&j| &self.columns[j]), |c| c.slice_bytes(start, end))
+            .saturating_add(self.index.slice_bytes(start, end));
+        crate::admit_bytes(end.saturating_sub(start), total, "frame slice bytes")?;
+        let cells = keep.iter().map(|&j| self.columns[j].slice(start, end)).collect::<Result<Vec<_>>>()?;
+        Ok(self.row_frame(&keep, cells, start, end))
     }
 
     /// A frame of the columns at positions `keep` holding `cells`, the rows
@@ -189,6 +220,42 @@ impl DataFrame {
         DataFrame::new(names, cells, Some(self.index.slice(start, end)))
             .expect("the rows of distinct columns of one frame")
     }
+}
+
+fn scatter_str_bytes(column: &Column, rows: &[usize], values: &Column) -> u128 {
+    let (crate::column::ColumnData::Str(v, _), crate::column::ColumnData::Str(s, sv)) =
+        (&column.data, &values.data)
+    else {
+        unreachable!("caller checked DType::Utf8"); // LCOV_EXCL_LINE
+    };
+    let cell_len = |k: usize| {
+        let i = if s.len() == 1 { 0 } else { k };
+        if sv.is_valid(i) { s.get(i).len() as u128 } else { 0 }
+    };
+    if let &[p] = rows {
+        return v
+            .storage_bytes()
+            .saturating_sub(v.get(p).len() as u128)
+            .saturating_add(cell_len(0));
+    }
+    let mut delta_sub = 0u128;
+    let mut delta_add = 0u128;
+    if rows.windows(2).all(|w| w[0] < w[1]) {
+        for (k, &p) in rows.iter().enumerate() {
+            delta_sub = delta_sub.saturating_add(v.get(p).len() as u128);
+            delta_add = delta_add.saturating_add(cell_len(k));
+        }
+        return v.storage_bytes().saturating_sub(delta_sub).saturating_add(delta_add);
+    }
+    let mut latest = crate::SeededHashMap::default();
+    for (k, &p) in rows.iter().enumerate() {
+        latest.insert(p, cell_len(k));
+    }
+    for (p, new_len) in latest {
+        delta_sub = delta_sub.saturating_add(v.get(p).len() as u128);
+        delta_add = delta_add.saturating_add(new_len);
+    }
+    v.storage_bytes().saturating_sub(delta_sub).saturating_add(delta_add)
 }
 
 #[cfg(test)]

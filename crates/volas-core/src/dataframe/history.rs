@@ -926,7 +926,7 @@ mod pending_read_cost_tests {
         assert!(frame.has_computed_pending("ema", 2));
         assert!(!frame.has_computed_pending("ema", 3));
         assert!(!frame.has_computed_pending("missing", 2));
-        let selected = frame.rows(0, 4, &super::super::derive::NoReplay);
+        let selected = frame.rows(0, 4, &super::super::derive::NoReplay).unwrap();
         assert!(selected.has_computed_pending("ema", 2));
         frame.invalidate_computed_forming_row(3);
         assert!(frame.has_computed_pending("ema", 2));

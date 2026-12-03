@@ -27,7 +27,214 @@ fn written_from(len: usize, replaces: bool) -> usize {
     len - usize::from(replaces && len > 0)
 }
 
+/// Pointer-level storage identity of a [`Column`]: two columns with equal
+/// identities share the same backing buffers and validity bitmap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ColumnIdentity(u8, usize, usize, Option<(usize, u64)>, usize);
+
+#[inline]
+fn validity_id(v: &Validity) -> Option<(usize, u64)> {
+    v.bitmap().map(crate::Bitmap::identity)
+}
+
+#[inline]
+fn validity_bytes(len: usize, has_nulls: bool) -> u128 {
+    if has_nulls { len.div_ceil(8) as u128 } else { 0 }
+}
+
+/// Exact value-storage bytes for a fixed-width dtype of `len` rows (lower bound
+/// for `DType::Utf8`: offset array plus 1 byte per cell).
+#[inline]
+pub fn dtype_storage_bytes(dtype: DType, len: usize) -> u128 {
+    let n = len as u128;
+    match dtype {
+        DType::F64 | DType::I64 | DType::Datetime => n.saturating_mul(8),
+        DType::F32 | DType::I32 => n.saturating_mul(4),
+        DType::Bool => n,
+        DType::Utf8 => (n.saturating_add(1)).saturating_mul(8).saturating_add(n),
+    }
+}
+
+/// Sum materialized bytes across `cols`, deduplicating repeated `Arc`-shared
+/// columns with a tiny stack cache so wide shared frames run in O(unique columns).
+pub fn sum_column_bytes<'a>(
+    cols: impl IntoIterator<Item = &'a Column>,
+    mut bytes_of: impl FnMut(&Column) -> u128,
+) -> u128 {
+    let mut cache: [Option<(ColumnIdentity, u128)>; 4] = [None; 4];
+    let mut next_slot = 0usize;
+    let mut total = 0u128;
+    for col in cols {
+        let id = col.storage_identity();
+        let bytes = if let Some((_, cached)) = cache.iter().flatten().find(|&&(k, _)| k == id) {
+            *cached
+        } else {
+            let computed = bytes_of(col);
+            cache[next_slot] = Some((id, computed));
+            next_slot = (next_slot + 1) & 3;
+            computed
+        };
+        total = total.saturating_add(bytes);
+    }
+    total
+}
+
+/// Admit cumulative materialized bytes across a multi-column frame operation
+/// before any column allocates, deduplicating repeated `Arc`-shared columns
+/// with a tiny stack cache.
+pub fn admit_column_bytes<'a>(
+    rows: usize,
+    cols: impl IntoIterator<Item = &'a Column>,
+    role: &str,
+    bytes_of: impl FnMut(&Column) -> u128,
+) -> Result<()> {
+    crate::admit_bytes(rows, sum_column_bytes(cols, bytes_of), role)
+}
+
 impl Column {
+    /// Storage identity for deduplicating `Arc`-shared columns across a frame.
+    #[inline]
+    pub fn storage_identity(&self) -> ColumnIdentity {
+        match &self.data {
+            ColumnData::F64(b) => ColumnIdentity(0, b.as_ptr() as usize, 0, None, b.len()),
+            ColumnData::F32(b) => ColumnIdentity(1, b.as_ptr() as usize, 0, None, b.len()),
+            ColumnData::Bool(b, v) => ColumnIdentity(2, b.as_ptr() as usize, 0, validity_id(v), b.len()),
+            ColumnData::I64(b, v) => ColumnIdentity(3, b.as_ptr() as usize, 0, validity_id(v), b.len()),
+            ColumnData::I32(b, v) => ColumnIdentity(4, b.as_ptr() as usize, 0, validity_id(v), b.len()),
+            ColumnData::Str(b, v) => {
+                let (off, data, len) = b.identity();
+                ColumnIdentity(5, off, data, validity_id(v), len)
+            }
+            ColumnData::Datetime(b) => ColumnIdentity(6, b.as_ptr() as usize, 0, None, b.len()),
+        }
+    }
+
+    /// Exact byte footprint of materializing this whole column.
+    #[inline]
+    pub fn storage_bytes(&self) -> u128 {
+        match &self.data {
+            ColumnData::Str(b, v) => b.storage_bytes().saturating_add(validity_bytes(b.len(), v.has_nulls())),
+            _ => dtype_storage_bytes(self.dtype(), self.len())
+                .saturating_add(validity_bytes(self.len(), self.validity().is_some_and(Validity::has_nulls))),
+        }
+    }
+
+    /// Exact byte footprint of materializing `[start, end)`.
+    #[inline]
+    pub fn slice_bytes(&self, start: usize, end: usize) -> u128 {
+        let count = end - start;
+        match &self.data {
+            ColumnData::Str(b, v) => b.slice_bytes(start, end).saturating_add(validity_bytes(count, v.has_nulls())),
+            _ => dtype_storage_bytes(self.dtype(), count)
+                .saturating_add(validity_bytes(count, self.validity().is_some_and(Validity::has_nulls))),
+        }
+    }
+
+    /// Exact byte footprint of materializing [`Column::shift`].
+    #[inline]
+    pub fn shift_bytes(&self, n: isize) -> u128 {
+        let len = self.len();
+        match &self.data {
+            ColumnData::Str(b, v) => {
+                let (off, _) = b.buffers();
+                let off = off.as_slice();
+                let data = if n >= 0 {
+                    let k = (n as usize).min(len);
+                    (off[len - k] - off[0]) as u128
+                } else {
+                    let k = n.unsigned_abs().min(len);
+                    (off[len] - off[k]) as u128
+                };
+                ((len as u128).saturating_add(1))
+                    .saturating_mul(std::mem::size_of::<i64>() as u128)
+                    .saturating_add(data)
+                    .saturating_add(validity_bytes(len, n != 0 || v.has_nulls()))
+            }
+            _ => dtype_storage_bytes(self.dtype(), len)
+                .saturating_add(validity_bytes(len, self.validity().is_some() && (n != 0 || self.has_missing()))),
+        }
+    }
+
+    /// Exact byte footprint of materializing a gather over `rows`.
+    pub fn gather_bytes(&self, rows: impl ExactSizeIterator<Item = usize>) -> u128 {
+        let count = rows.len();
+        match &self.data {
+            ColumnData::Str(b, v) => {
+                let data: u128 = rows.map(|i| b.get(i).len() as u128).sum();
+                ((count as u128).saturating_add(1))
+                    .saturating_mul(std::mem::size_of::<i64>() as u128)
+                    .saturating_add(data)
+                    .saturating_add(validity_bytes(count, v.has_nulls()))
+            }
+            _ => dtype_storage_bytes(self.dtype(), count)
+                .saturating_add(validity_bytes(count, self.validity().is_some_and(Validity::has_nulls))),
+        }
+    }
+
+    /// Exact byte footprint of materializing [`Column::fill_dir`] (`0` when no
+    /// cell is missing and the column is cloned zero-copy).
+    pub fn fill_dir_bytes(&self, forward: bool) -> u128 {
+        if !self.has_missing() {
+            return 0;
+        }
+        let len = self.len();
+        match &self.data {
+            ColumnData::Str(b, v) => {
+                let mut last_len = 0u128;
+                let mut data = 0u128;
+                for k in 0..len {
+                    let i = if forward { k } else { len - 1 - k };
+                    if v.is_valid(i) {
+                        last_len = b.get(i).len() as u128;
+                    }
+                    data = data.saturating_add(last_len);
+                }
+                let has_out_nulls = len > 0 && !v.is_valid(if forward { 0 } else { len - 1 });
+                ((len as u128).saturating_add(1))
+                    .saturating_mul(std::mem::size_of::<i64>() as u128)
+                    .saturating_add(data)
+                    .saturating_add(validity_bytes(len, has_out_nulls))
+            }
+            _ => self.storage_bytes(),
+        }
+    }
+
+    /// Exact byte footprint of materializing [`Column::cum_extreme`].
+    pub fn cum_extreme_bytes(&self, want_max: bool) -> u128 {
+        let len = self.len();
+        match &self.data {
+            ColumnData::Str(b, v) => {
+                let mut best: Option<usize> = None;
+                let mut data = 0u128;
+                for i in 0..len {
+                    if v.is_valid(i) {
+                        best = Some(match best {
+                            None => i,
+                            Some(prev) => {
+                                let o = b.get(i).cmp(b.get(prev));
+                                if (want_max && o == Ordering::Greater)
+                                    || (!want_max && o == Ordering::Less)
+                                {
+                                    i
+                                } else {
+                                    prev
+                                }
+                            }
+                        });
+                        data = data.saturating_add(b.get(best.unwrap()).len() as u128);
+                    } else {
+                        data = data.saturating_add(b.get(i).len() as u128);
+                    }
+                }
+                ((len as u128).saturating_add(1))
+                    .saturating_mul(std::mem::size_of::<i64>() as u128)
+                    .saturating_add(data)
+                    .saturating_add(validity_bytes(len, v.has_nulls()))
+            }
+            _ => self.storage_bytes(),
+        }
+    }
+
     /// Whether growing by `added` rows (rewriting the last one when `replaces`) needs
     /// no preparation: value-only storage that already holds its spare rows and the
     /// rows it rewrites, the state every appended bar after the

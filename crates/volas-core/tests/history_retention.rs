@@ -52,7 +52,7 @@ fn retained(rows: usize, middle: bool, chunked: bool) -> isize {
         drop(words);
     }
     let end = if middle { rows / 2 + 100 } else { rows };
-    let short = parent.rows(end - 5, end, &NoReplay);
+    let short = parent.rows(end - 5, end, &NoReplay).unwrap();
     assert!(short.computed_checkpoint("ema").is_some());
     drop(parent);
     let bytes = LIVE.load(Ordering::Relaxed) - before;
