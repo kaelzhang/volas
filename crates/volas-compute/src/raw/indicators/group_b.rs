@@ -324,17 +324,12 @@ pub fn coppock_pass_with<S: crate::pass::StateSink>(close: &[f64], w: usize, roc
 #[cold]
 #[inline(never)]
 fn coppock_recover(close: &[f64], w: usize, lags: [usize; 2], row: usize) -> f64 {
-    use volas_core::float::{Exact, Wide};
-    let mut sum = Exact::default();
+    use volas_core::float::{QuotientSum, Wide};
+    let mut sum = QuotientSum::default();
     for (i, bar) in (row + 1 - w..=row).enumerate() {
         for lag in lags {
-            let (words, scale) = super::momentum::wide_roc(close, lag, bar);
-            if !words[0].is_finite() {
+            if !super::momentum::add_wide_roc(&mut sum, close, lag, bar, (i + 1) as f64) {
                 return f64::NAN;
-            }
-            let weight = Wide::of((i + 1) as f64 * scale);
-            for word in words {
-                sum.add_wide_product(word, weight);
             }
         }
     }

@@ -168,16 +168,28 @@ pub(super) fn unguarded_roc_value(current: f64, prior: f64) -> f64 {
     (current / prior - 1.0) * 100.0
 }
 
-/// Rebuild an overflowing ROC. Its scale becomes part of the consumer's weight.
-pub(super) fn wide_roc(close: &[f64], lag: usize, row: usize) -> ([volas_core::float::Wide; 4], f64) {
+/// Accumulate a weighted ROC term, retaining the exact quotient and offset when
+/// `(current / prior - 1) * 100` overflows float64. Returns `false` on missing
+/// inputs or zero prior.
+pub(super) fn add_wide_roc(
+    sum: &mut volas_core::float::QuotientSum,
+    close: &[f64],
+    lag: usize,
+    row: usize,
+    weight: f64,
+) -> bool {
     use volas_core::float::Wide;
     let (current, prior) = (close[row], close[row - lag]);
     let value = missing::term(&[current, prior], unguarded_roc_value(current, prior));
-    let zero = Wide::of(0.0);
     if value.is_infinite() && prior != 0.0 {
-        let [high, mid, low] = Wide::of(current).div_words(Wide::of(prior));
-        ([high, mid, low, Wide::of(-1.0)], 100.0)
-    } else { ([Wide::of(value), zero, zero, zero], 1.0) }
+        let scaled = Wide::of(weight * 100.0);
+        sum.add_weighted_ratio(Wide::of(current), Wide::of(prior), scaled);
+        sum.add_wide(Wide::of(-weight * 100.0));
+        true
+    } else {
+        sum.add_product(Wide::of(value), Wide::of(weight));
+        value.is_finite()
+    }
 }
 
 /// Rate of change percentage: `data/data[period ago] - 1` (TA-Lib ROCP).

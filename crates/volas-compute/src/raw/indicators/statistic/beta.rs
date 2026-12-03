@@ -3,7 +3,7 @@
 use crate::accum::{Anchors, Csum, anchors_at, deviation, shift_row};
 use crate::guard::{Order, Slide, Window, state_after};
 use std::cell::Cell;
-use volas_core::float::{Wide, exact_centered_cross_words};
+use volas_core::float::{Quotient, Wide, centered_quotient_ratio};
 
 /// Rolling beta of `x` against `y` over `period` (TA-Lib BETA): the slope
 /// `Σ(rx−r̄x)(ry−r̄y) / Σ(rx−r̄x)²` of the two series' one-bar **returns**
@@ -237,17 +237,14 @@ fn beta_y_peak(y: &[f64], ky: f64, j: usize, period: usize) -> f64 {
     })
 }
 
-/// Keep the usual rounded returns that fit in f64. Widen the subtraction and
-/// division from the original finite prices wherever the quotient does not fit.
-fn wide_return(prices @ [prev, current]: [f64; 2]) -> [Wide; 4] {
+/// Keep the usual rounded returns that fit in f64. Retain the exact quotient
+/// and return offset wherever the return does not fit in float64.
+fn wide_return(prices @ [prev, current]: [f64; 2]) -> Quotient {
     let value = beta_return::<true>(prices);
-    let zero = Wide::of(0.0);
     if value.is_finite() {
-        [Wide::of(value), zero, zero, zero]
+        Quotient::of(value)
     } else {
-        // Keep the quotient corrections and the fixed offset through cancellation.
-        let [high, mid, low] = Wide::of(current).div_words(Wide::of(prev));
-        [high, mid, low, Wide::of(-1.0)]
+        Quotient::ratio_offset(Wide::of(current), Wide::of(prev), -1.0)
     }
 }
 
@@ -256,13 +253,7 @@ fn wide_return(prices @ [prev, current]: [f64; 2]) -> [Wide; 4] {
 fn beta_recover(x: &[f64], y: &[f64], j: usize, period: usize) -> f64 {
     let rows = j + 1 - period..=j;
     let returns = |prices: &[f64], i: usize| wide_return([prices[i], prices[i + 1]]);
-    let p = period as f64;
-    let variance = exact_centered_cross_words(rows.clone().map(|i| {
-        let value = returns(x, i);
-        (value, value)
-    }), p);
-    let cross = exact_centered_cross_words(rows.map(|i| (returns(x, i), returns(y, i))), p);
-    cross.divided_by_exact(variance).unwrap_or(0.0)
+    centered_quotient_ratio(rows.map(|i| (returns(x, i), returns(y, i))))
 }
 
 volas_core::fma_dispatch! {
