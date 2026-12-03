@@ -15,7 +15,6 @@ import sysconfig
 import tempfile
 import time
 import tomllib
-import zipfile
 
 DRIVER = Path(__file__).resolve().parent.parent
 MANIFEST_SCHEMA = 3
@@ -259,9 +258,7 @@ def build(root, artifacts, mode, target, ident, profile=None):
     if len(wheels) != 1:
         raise ValueError("expected exactly one wheel")
     wheel = wheels[0]
-    with zipfile.ZipFile(wheel) as z:
-        if not any(n.endswith(".pyi") for n in z.namelist()):
-            raise ValueError("wheel missing stubs")
+    release_artifacts.check_wheel_typing(wheel)
     if mode != "generate":
         # A deliverable wheel carries no build-machine path. The instrumented training
         # build is never delivered: it records profiles under its own stage directory.

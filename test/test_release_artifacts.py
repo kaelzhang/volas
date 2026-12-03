@@ -9,12 +9,15 @@ import base64
 import hashlib
 import io
 from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
 import subprocess
 import sys
 import tarfile
 import zipfile
 
 import pytest
+
+from scripts import build_release
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -56,6 +59,31 @@ def sdist(path, files):
 
 
 SBOM = f'{{"bom-ref": "path+file://{WORKSPACE}/crates/volas-core#1", "purl": "pkg:cargo/volas-core@1?download_url=file://."}}'.encode()
+
+TYPING_FILES = ("volas_rs/__init__.pyi", "volas/_timestamp.pyi", "volas/py.typed")
+
+
+@pytest.mark.parametrize("missing", TYPING_FILES)
+def test_local_build_refuses_a_wheel_missing_any_typing_file(tmp_path, monkeypatch, missing):
+    def build_wheel(command, log, root, env):
+        output = Path(command[command.index("--out") + 1])
+        output.mkdir()
+        wheel(output / "volas-1-py3-none-any.whl", {
+            name: b"" for name in (*TYPING_FILES, "unrelated.pyi") if name != missing
+        })
+        log.touch()
+
+    def install(*args):
+        pytest.fail(f"the wheel reached installation without {missing}")
+
+    monkeypatch.setattr(build_release, "resolved_flags", lambda *args: [])
+    monkeypatch.setattr(build_release, "tool_environment", lambda config: {})
+    monkeypatch.setattr(build_release, "run", build_wheel)
+    monkeypatch.setattr(build_release, "validate_argv", lambda *args: None)
+    monkeypatch.setattr(build_release, "install", install)
+    identity = {"configuration": {"flags": [], "tools": {"linker": {"path": "cc"}}}}
+    with pytest.raises(ValueError, match=re.escape(missing)):
+        build_release.build(tmp_path, tmp_path / "artifacts", "normal", "test-target", identity)
 
 
 def test_the_sbom_names_the_remapped_workspace_and_the_record_follows(tmp_path):

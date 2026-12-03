@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Release artifacts carry no build-machine path.
+"""Validate the contents of release wheels and source distributions.
 
-One owner for the three steps every published wheel and sdist goes through, in the
-release workflow and in a local release build alike:
+The release workflow and the local release build share these checks:
 
 - ``rustflags``: the ``--remap-path-prefix`` flags that make rustc write the
   workspace and the Cargo home (the registry sources of the dependencies) under fixed
@@ -12,7 +11,9 @@ release workflow and in a local release build alike:
   there too, and the wheel's RECORD entry is updated;
 - ``check``: every file of each wheel or sdist is searched for the workspace root,
   the Cargo home and the home directory of this machine, and for a Cargo or rustup
-  directory under any root; a match fails the release.
+  directory under any root; a match fails the release;
+- ``check-wheel-typing``: each wheel contains the extension stub, the Timestamp
+  stub and the volas package's PEP 561 marker.
 """
 
 from __future__ import annotations
@@ -106,6 +107,14 @@ def normalize(wheel: Path, workspace: PurePath | str) -> bool:
     return True
 
 
+def check_wheel_typing(wheel: Path) -> None:
+    required = {"volas_rs/__init__.pyi", "volas/_timestamp.pyi", "volas/py.typed"}
+    with zipfile.ZipFile(wheel) as archive:
+        missing = required.difference(archive.namelist())
+    if missing:
+        raise ValueError(f"{wheel.name}: missing typing files: {', '.join(sorted(missing))}")
+
+
 def members(artifact: Path):
     """``(name, bytes)`` of every file in a wheel or a gzipped sdist."""
     if artifact.suffix == ".whl":
@@ -146,7 +155,7 @@ def check(artifacts, workspace: PurePath | str, home: PurePath | str) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("action", choices=["rustflags", "normalize", "check"])
+    ap.add_argument("action", choices=["rustflags", "normalize", "check", "check-wheel-typing"])
     ap.add_argument("artifacts", nargs="*", type=Path)
     ap.add_argument("--workspace", type=Path, default=Path.cwd())
     ap.add_argument("--cargo-home", type=Path, default=None)
@@ -162,6 +171,11 @@ def main() -> int:
             print(f"{wheel.name}: {'SBOM normalized' if normalize(wheel, args.workspace) else 'unchanged'}")
         return 0
     try:
+        if args.action == "check-wheel-typing":
+            for wheel in args.artifacts:
+                check_wheel_typing(wheel)
+            print(f"typing files present in {len(args.artifacts)} wheel(s)")
+            return 0
         check(args.artifacts, args.workspace, home)
     except ValueError as error:
         print(error, file=sys.stderr)
