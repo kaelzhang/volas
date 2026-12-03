@@ -42,6 +42,7 @@ pub unsafe fn check_frame_request(
     names: &[String],
     cols: &[Column],
 ) -> Result<(), ArrowError> {
+    crate::stream::named_columns(names, cols)?;
     let node = SchemaNode::read(live_schema(schema)?)?;
     if node.format != "+s" || node.dictionary.is_some() {
         return incompatible(format!("a frame exports a struct of its columns, not the format {:?}", node.format));
@@ -162,6 +163,14 @@ mod tests {
         assert!(check(&request(&[("b", DataType::Float64)])).contains(r#"field name "b" at position 0"#));
         assert!(check(&request(&[("a", DataType::Boolean)])).contains(r#"column "a" (float64) cannot cast to Boolean"#));
         assert!(check(&DataType::Float64).contains(r#"not the format "g""#));
+        // every column has its one name: a request naming fewer is not checked short
+        let request_a = FFI_ArrowSchema::try_from(&request(&[("a", DataType::Float64)])).unwrap();
+        let two = [Column::f64(vec![1.0]), Column::f64(vec![2.0])];
+        for (names, cols) in [(&["a".to_string(), "b".to_string()][..], &cols[..]), (&names[..0], &cols[..]), (&names[..], &two[..1])] {
+            // SAFETY: a live schema this test owns.
+            let error = unsafe { check_frame_request(&request_a, names, cols) }.map_err(|e| e.to_string());
+            assert_eq!(error, if names.len() == cols.len() { Ok(()) } else { Err(format!("Invalid argument error: {} names for {} columns", names.len(), cols.len())) });
+        }
         // SAFETY: a null request is refused before any read.
         let released = unsafe { check_frame_request(std::ptr::null(), &names, &cols) }.unwrap_err();
         assert!(released.to_string().contains("released"));
