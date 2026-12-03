@@ -93,7 +93,7 @@ fn zero_period_resumes_decline_before_writing() {
         ("rsi", ind::rsi_resume(&data, 0, 3, &[1., 1., 0.], &mut out)),
         ("cmo", ind::cmo_resume(&data, 0, 3, &[1., 1., 0.], &mut out)),
         ("stochrsi", ind::stochrsi_resume(&data, 0, 1, false, 1, 0, 3, &[1., 1., 0.], &mut out)),
-        ("kcw EMA", ind::kcw_resume(&data, &data, &data, 0, 2, 2., 3, &[1.; 2], &mut out)),
+        ("kcw EMA", ind::kcw_resume(&data, &data, &data, 0, 2, 2., 3, &[1., 0., 1., 0.], &mut out)),
         ("keltner ATR", ind::keltner_band_resume(&data, &data, &data, 2, 0, 2., false, 3, &[1.; 2], &mut out)),
     ] {
         if result.is_some() { rejected.push(name); }
@@ -109,7 +109,7 @@ fn zero_period_resumes_decline_before_writing() {
     }
     decline!(rsi_resume_one(&data, 0, 3); 3);
     decline!(cmo_resume_one(&data, 0, 3); 3);
-    decline!(kcw_resume_one(&data, &data, &data, 0, 2, 2., 3); 2);
+    decline!(kcw_resume_one(&data, &data, &data, 0, 2, 2., 3); 4);
     decline!(keltner_band_resume_one(&data, &data, &data, 2, 0, 2., true, 3); 2);
     decline!(ema_resume_one(&data, 0, 3); 1);
     decline!(smma_resume_one(&data, 0, 3); 1);

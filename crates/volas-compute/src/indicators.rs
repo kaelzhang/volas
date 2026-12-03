@@ -169,6 +169,8 @@ on_complete_rows! { state:
     adxr_final_state(high, low, close; period: usize) -> Option<Vec<f64>>;
     asi_final_state(open, high, low, close; t: f64) -> Option<Vec<f64>>;
     atr_final_state(high, low, close; period: usize) -> Option<Vec<f64>>;
+    natr_final_state(high, low, close; period: usize) -> Option<Vec<f64>>;
+    kcw_final_state(close, high, low; ema_period: usize, atr_period: usize) -> Option<Vec<f64>>;
     cmo_final_state(close; period: usize) -> Option<Vec<f64>>;
     dema_final_state(data; period: usize) -> Option<Vec<f64>>;
     dx_final_state(high, low, close; period: usize) -> Option<Vec<f64>>;

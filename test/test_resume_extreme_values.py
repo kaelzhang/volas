@@ -26,16 +26,17 @@ def _appended(data, directive, cut):
 
 
 def test_mass_index_resumes_its_guarded_sum_over_an_infinite_ratio():
-    # subnormal ranges: the double EMA underflows to 0 first, so a ratio is infinite
-    data = {"high": np.array([0.0] * 17 + [5e-323] * 3), "low": np.zeros(20)}
+    # With the EMA9 factor 1/5, these signed ranges take the two EMA stages
+    # through (5, 1) and then (-4, 0). The genuine -inf leaves the two-row sum.
+    data = {"high": np.array([0.0] * 17 + [25.0, -40.0, 20.0, 20.0]), "low": np.zeros(21)}
     full = volas.DataFrame(data).exec("mass_index:2")
-    assert np.isinf(full[-2]) and np.isfinite(full[-1])
-    for cut in range(14, 20):
+    assert np.isneginf(full[-2]) and np.isfinite(full[-1])
+    for cut in range(14, 21):
         assert _bits(_appended(data, "mass_index:2", cut), full), cut
     # a same-label replacement of the newest row
-    df = volas.DataFrame(data, index=list(range(20)))
+    df = volas.DataFrame(data, index=list(range(21)))
     df["mass_index:2"]
-    df.append(volas.DataFrame({"high": [5e-323], "low": [0.0]}, index=[19]))
+    df.append(volas.DataFrame({"high": [20.0], "low": [0.0]}, index=[20]))
     assert _bits(df["mass_index:2"], full)
 
 

@@ -515,7 +515,7 @@ fn a_resume_continues_over_the_complete_rows() {
         x[1], 5, from, st, out).into_option(), &|x, from, st, out| raw::minus_dm_resume(x[0], x[1], 5,
         from, st, out).into_option());
     resume("natr_resume", &[&d.high[..], &d.low[..], &d.close[..]], &|x|
-        raw::atr_final_state(x[0], x[1], x[2], 5), &|x, from, st, out| ind::natr_resume(x[0],
+        raw::natr_final_state(x[0], x[1], x[2], 5), &|x, from, st, out| ind::natr_resume(x[0],
         x[1], x[2], 5, from, st, out).into_option(), &|x, from, st, out| raw::natr_resume(x[0], x[1],
         x[2], 5, from, st, out).into_option());
     resume("nvi_resume", &[&d.close[..], &d.volume[..]], &|x| raw::nvi_final_state(x[0],

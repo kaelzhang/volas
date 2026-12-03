@@ -503,50 +503,8 @@ fn cci_row(slide: &mut Slide<1>, period: usize, i: usize, tp: impl Fn(usize) -> 
     }
 }
 
-/// TRIX (TA-Lib): the 1-period percent rate-of-change of a triple SMA-seeded EMA of
-/// `close`. Lookback `3·(period-1) + 1`. The three cascaded EMAs are fused into a single
-/// pass via [`kernels::ema_cascade`] (one traversal, one allocation), then the verified
-/// `roc` finishes it. Bit-identical to chaining three `ema_seeded` calls.
-pub fn trix(close: &[f64], period: usize) -> Vec<f64> {
-    let e3 = kernels::ema_cascade::<3>(close, period);
-    roc_with::<true, true>(&e3, 1)
-}
-
-/// Final TRIX state `[e0, e1, e2]` — the three cascaded EMAs as of the last row (the
-/// 3rd stage `e2` is the prior cascade output the 1-period ROC needs). `None` if the
-/// cascade never seeds (`3·(period−1) >= n` → all-NaN, keep the fallback). Pairs with
-/// [`trix_resume`].
-pub fn trix_final_state(close: &[f64], period: usize) -> Option<Vec<f64>> {
-    let e = kernels::ema_cascade_final::<3>(close, period)?;
-    Some(e.to_vec())
-}
-
-/// Resume [`trix`] from `state = [e0, e1, e2]` over rows `[from, n)`, bit-identical to a
-/// full recompute: advance the 3-deep cascade per bar, then the 1-period ROC of the 3rd
-/// stage — [`roc`]'s own rule (`roc_value`, its zero-base guard included), with `e2_prev`
-/// the carried 3rd-stage value (= the cascade output at `from−1`). Reads only
-/// `close[from..]`.
-/// Appends rows `[from, n)` to `out` and returns the carried state.
-/// Returns `None` without changing `out` if the input extents or periods are invalid.
-pub fn trix_resume(
-    close: &[f64],
-    period: usize,
-    from: usize,
-    state: &[f64; 3],
-    out: &mut Vec<f64>,
-) -> Option<Vec<f64>> {
-    if from > close.len() { return None; }
-    let period = std::num::NonZeroUsize::new(period)?;
-    let n = close.len();
-    let mut e = [state[0], state[1], state[2]];
-    out.reserve(n.saturating_sub(from));
-    for &x in &close[from..n] {
-        let prev = e[2]; // the cascade output at the previous row (ROC's denominator)
-        kernels::ema_cascade_step(&mut e, x, period);
-        out.push(roc_internal_value(e[2], prev));
-    }
-    Some(e.to_vec())
-}
+mod trix;
+pub use trix::*;
 
 /// Ultimate Oscillator (TA-Lib ULTOSC): a weighted blend of buying-pressure / true-
 /// range ratios over three periods. Per bar, BP = `close − min(low, prevClose)` and
@@ -827,32 +785,6 @@ fn imi_wide(open: &[f64], close: &[f64], rows: std::ops::RangeInclusive<usize>) 
 #[inline]
 fn ultosc_value([a1, b1, a2, b2, a3, b3]: [f64; 6]) -> f64 {
     crate::range::weighted_ratio_product([(a1, b1, 4.0), (a2, b2, 2.0), (a3, b3, 1.0)], 7.0, 100.0)
-}
-
-
-/// Scalar single-row twin of [`trix_resume`]: the value at `row` only, from
-/// `state = [e0, e1, e2]` (the 3-deep cascade as of `row-1`), zero-alloc and
-/// bit-identical to the `trix_resume` loop body at index `row`. Advances the
-/// 3-deep cascade one bar with `close[row]` by [`kernels::ema_cascade_step`], then the
-/// 1-period ROC of the 3rd stage by [`roc`]'s own rule (`roc_value`), with
-/// `e2_prev = state[2]`. The advanced
-/// cascade (the state as of `row`) is written into `next`.
-pub fn trix_resume_one(
-    close: &[f64],
-    period: usize,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    let period = std::num::NonZeroUsize::new(period)?;
-    if state.len() != 3 || next.len() != 3 || row >= close.len() {
-        return None;
-    }
-    let mut e = [state[0], state[1], state[2]];
-    let prev = e[2]; // cascade output at row-1 (ROC's denominator)
-    kernels::ema_cascade_step(&mut e, close[row], period);
-    next.copy_from_slice(&e);
-    Some(roc_internal_value(e[2], prev))
 }
 
 

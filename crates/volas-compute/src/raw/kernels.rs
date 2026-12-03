@@ -394,19 +394,23 @@ pub(crate) fn cascade_final<const S: usize>(
 /// registers and unrolled (no per-stage memory traffic). For cascaded-EMA indicators
 /// (TRIX).
 pub fn ema_cascade<const S: usize>(data: &[f64], period: usize) -> Vec<f64> {
+    ema_cascade_with_state::<S>(data, period).0
+}
+
+pub(crate) fn ema_cascade_with_state<const S: usize>(data: &[f64], period: usize) -> (Vec<f64>, Option<[f64; S]>) {
     let n = data.len();
     let mut out = vec![f64::NAN; n];
     let k = smoothing::ema_k(period);
     let step = |prev: f64, x: f64| smoothing::ema(prev, x, k);
     let Some((lookback, mut e)) = cascade_warmup::<S>(data, period, false, step) else {
-        return out;
+        return (out, None);
     };
     out[lookback] = e[S - 1];
     for (i, slot) in out.iter_mut().enumerate().skip(lookback + 1) {
         cascade_step(&mut e, data[i], step);
         *slot = e[S - 1];
     }
-    out
+    (out, Some(e))
 }
 
 /// The seeded stage vector `[e0..e_{S-1}]` of [`ema_cascade`] *after consuming all of

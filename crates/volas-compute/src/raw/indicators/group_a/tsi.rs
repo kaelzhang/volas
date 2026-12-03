@@ -1,8 +1,8 @@
 //! True Strength Index: the signed and absolute momentum EMA cascades.
-use crate::range::{self, Scaled};
+use crate::range::{self, decay::{DecayScale, RatioState, near_decay, peak}};
 use crate::raw::smoothing;
 
-type Averages = Scaled<4>;
+type Averages = RatioState<4>;
 const STATE: usize = Averages::WORDS + 1;
 
 fn momentum<const LOWERED: bool>(close: &[f64]) -> Vec<f64> {
@@ -52,7 +52,11 @@ pub fn tsi_with(close: &[f64], long: usize, short: usize, bounded: bool) -> Vec<
     if !bounded && has_overflow(close, &m) {
         return wide_series(close, long, short, m).0;
     }
-    let [_, num, _, den] = cascades(&m, long, short);
+    let stages = cascades(&m, long, short);
+    if decay_seen(&m, &stages) {
+        return wide_series(close, long, short, m).0;
+    }
+    let [_, num, _, den] = stages;
     if bounded {
         num.into_iter().zip(den).map(|(n, d)| 100.0 * n / d).collect()
     } else {
@@ -71,13 +75,20 @@ pub fn tsi_final_state_with(close: &[f64], long: usize, short: usize, bounded: b
     if !bounded && has_overflow(close, &m) {
         return wide_series(close, long, short, m).1;
     }
-    let absolute: Vec<_> = m.iter().map(|x| x.abs()).collect();
-    let inner = super::super::ema(&m, long);
-    let abs_inner = super::super::ema(&absolute, long);
-    let outer = super::super::ema_final_state(&inner, short)?;
-    let abs_outer = super::super::ema_final_state(&abs_inner, short)?;
-    let words = [*inner.last()?, outer[0], *abs_inner.last()?, abs_outer[0]];
+    let stages = cascades(&m, long, short);
+    if decay_seen(&m, &stages) {
+        return wide_series(close, long, short, m).1;
+    }
+    let lead = m.iter().take_while(|x| x.is_nan()).count();
+    if long == 0 || short == 0 || lead.saturating_add(long).saturating_add(short - 1) > m.len() {
+        return None;
+    }
+    let words = stages.map(|line| line[m.len() - 1]);
     Some(Averages::plain(words).state_with(&[*close.last()?]))
+}
+
+fn decay_seen(inputs: &[f64], stages: &[Vec<f64>; 4]) -> bool {
+    inputs.iter().chain(stages.iter().flatten()).copied().any(near_decay)
 }
 
 #[cold]
@@ -98,9 +109,13 @@ fn wide_series(close: &[f64], long: usize, short: usize, plain: Vec<f64>) -> (Ve
         let m = momentum::<true>(warmup);
         Averages::lowered(cascades(&m, long, short).map(|stage| stage[seed - 1]))
     } else {
-        Averages::plain(cascades(&plain[..seed], long, short).map(|stage| stage[seed - 1]))
+        let input = &plain[..seed];
+        let scale = DecayScale::PLAIN.for_step(0.0, peak(input));
+        let momentum: Vec<_> = input.iter().map(|&x| scale.input(x)).collect();
+        Averages::scaled(cascades(&momentum, long, short).map(|stage| stage[seed - 1]), scale)
     };
-    out[seed - 1] = averages.read_unitless(|[_, n, _, d]| percent(n, d));
+    let [_, n, _, d] = averages.words();
+    out[seed - 1] = percent(n, d);
     let factors = [smoothing::ema_k(long), smoothing::ema_k(short)];
     for row in seed..close.len() {
         out[row] = advance(&mut averages, factors, close[row], close[row - 1]);
@@ -113,10 +128,11 @@ fn advance(averages: &mut Averages, [kl, ks]: [f64; 2], current: f64, prior: f64
     if kl == 1.0 && ks == 1.0 {
         *averages = Averages::plain([0.0; 4]);
     }
-    averages.advance(|words, scale| {
-        cascade_step(words, [kl, ks], current * scale - prior * scale, smoothing::ema, smoothing::ema)
+    averages.advance(current - prior, || range::lower(current) - range::lower(prior), |words, change| {
+        cascade_step(words, [kl, ks], change, smoothing::ema, smoothing::ema)
     });
-    averages.read_unitless(|[_, n, _, d]| percent(n, d))
+    let [_, n, _, d] = averages.words();
+    percent(n, d)
 }
 
 #[inline(always)]
@@ -206,13 +222,19 @@ fn resume_plain<const BOUNDED: bool>(
 ) -> Option<Vec<f64>> {
     let start = out.len();
     let mut peak = 0.0_f64;
-    out.extend(tail.iter().map(|&current| {
-        words = cascade_step(words, factors, current - prior, &inner_step, &outer_step);
-        prior = current;
-        let product = 100.0 * words[1];
-        if !BOUNDED { peak = peak.max(product.abs()); }
-        product / words[3]
-    }));
+    for span in tail.chunks(DecayScale::SPAN) {
+        if !ordinary_span(span, prior, words) {
+            out.truncate(start);
+            return None;
+        }
+        out.extend(span.iter().map(|&current| {
+            words = cascade_step(words, factors, current - prior, &inner_step, &outer_step);
+            prior = current;
+            let product = 100.0 * words[1];
+            if !BOUNDED { peak = peak.max(product.abs()); }
+            product / words[3]
+        }));
+    }
     // A non-finite value in a plain EMA cannot disappear. A percent product
     // can overflow and recover independently, so witness its peak separately.
     if BOUNDED || (peak.is_finite() && words.into_iter().all(f64::is_finite)) {
@@ -221,6 +243,20 @@ fn resume_plain<const BOUNDED: bool>(
         out.truncate(start);
         None
     }
+}
+
+/// New momentum in the ordinary band selects plain units immediately. In a
+/// flat span, each nonzero stage can also be shown safe if the signed stages
+/// agree on sign, so the cascade cannot cancel one of those carried values.
+fn ordinary_span(tail: &[f64], prior: f64, words: [f64; 4]) -> bool {
+    let mut changes = std::iter::once(&prior).chain(tail).zip(tail).map(|(&a, &b)| b - a);
+    if changes.clone().all(DecayScale::ordinary_input) {
+        return true;
+    }
+    let same_sign = words[0] == 0.0 || words[1] == 0.0
+        || words[0].is_sign_positive() == words[1].is_sign_positive();
+    same_sign && words.into_iter().all(|x| x == 0.0 || DecayScale::within_span(x.abs()))
+        && changes.all(|x| x == 0.0)
 }
 
 #[cold]
@@ -248,4 +284,10 @@ pub fn tsi_resume_one(close: &[f64], long: usize, short: usize, row: usize, stat
     let value = advance(&mut averages, factors, current, state[Averages::WORDS]);
     averages.write_state(&[current], next);
     Some(value)
+}
+
+/// Validate the momentum-cascade scale and layout before admitting a checkpoint.
+#[doc(hidden)]
+pub fn tsi_state_admits(state: &[f64]) -> bool {
+    state.len() == STATE && Averages::from_state(state).is_some()
 }

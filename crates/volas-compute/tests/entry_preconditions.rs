@@ -130,7 +130,7 @@ fn a_resume_declines_a_state_of_another_length() {
         ("smma", 1, Box::new(|s, o| pubd::smma_resume(c, 5, from, s, o))),
         ("t3", 6, Box::new(|s, o| pubd::t3_resume(c, 5, 0.7, from, s, o))),
         ("tema", 3, Box::new(|s, o| pubd::tema_resume(c, 5, from, s, o))),
-        ("trix", 3, Box::new(|s, o| pubd::trix_resume(c, 5, from, s, o))),
+        ("trix", 4, Box::new(|s, o| pubd::trix_resume(c, 5, from, s, o))),
         ("tsi", 6, Box::new(|s, o| pubd::tsi_resume(c, 6, 3, from, s, o))),
         ("wad", 3, Box::new(|s, o| pubd::wad_resume(h, l, c, from, s, o))),
         ("plus_dm", 2, Box::new(|s, o| pubd::plus_dm_resume(h, l, 5, from, s, o))),
@@ -151,7 +151,11 @@ fn a_resume_declines_a_state_of_another_length() {
     for (name, own, resume) in &entries {
         for len in 0..=10 {
             let mut out = vec![7.0];
-            let next = resume(&vec![1.0; len], &mut out);
+            let mut state = vec![1.0; len];
+            if *name == "trix" && len == *own {
+                state[3] = 0.0;
+            }
+            let next = resume(&state, &mut out);
             if len == *own {
                 assert_eq!((next.map(|s| s.len()), out.len()), (Some(*own), 1 + 60 - from), "{name}: its own {own} words");
             } else {
@@ -238,14 +242,15 @@ fn a_step_declines_a_count_that_is_not_one() {
 fn keltner_resumes_decline_invalid_extents() {
     let data = [1.0, 2.0, 3.0];
     let state = [1.0, 1.0];
+    let width_state = [1.0, 0.0, 1.0, 0.0];
     for (h, l, c, from) in [(&data[..], &data[..], &data[..], 4), (&data[..], &data[..1], &data[..2], 2)] {
         let mut out = vec![42.0];
         assert!(ind::keltner_band_resume(c, h, l, 2, 2, 2.0, true, from, &state, &mut out).is_none());
-        assert!(ind::kcw_resume(c, h, l, 2, 2, 2.0, from, &state, &mut out).is_none());
+        assert!(ind::kcw_resume(c, h, l, 2, 2, 2.0, from, &width_state, &mut out).is_none());
         assert_eq!(out, [42.0]);
-        let mut next = [42.0; 2];
-        assert!(ind::kcw_resume_one(c, h, l, 2, 2, 2.0, from, &state, &mut next).is_none());
-        assert_eq!(next, [42.0; 2]);
+        let mut next = [42.0; 4];
+        assert!(ind::kcw_resume_one(c, h, l, 2, 2, 2.0, from, &width_state, &mut next).is_none());
+        assert_eq!(next, [42.0; 4]);
     }
 }
 

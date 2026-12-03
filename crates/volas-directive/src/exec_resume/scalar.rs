@@ -189,7 +189,7 @@ pub(super) fn step_of(
             let (h, l, c) = hlc()?;
             ind::wad_resume_one(h, l, c, row, prev, next)
         }
-        // kcw = 2·mult·ATR/EMA over the Keltner band's EMA + ATR pair
+        // Width continues both stages before rounding them to price units.
         ("kcw", _) => {
             let (h, l, c) = hlc()?;
             ind::kcw_resume_one(c, h, l, p(0), p(1), arg_f64(args, 2), row, prev, next)

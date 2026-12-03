@@ -7,7 +7,7 @@
 mod cascade;
 mod generic;
 mod stage;
-pub use stage::MaStage;
+pub use stage::{MaStage, RecursivePpo};
 mod kama;
 mod ma;
 mod macd;

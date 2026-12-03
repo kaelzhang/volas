@@ -239,7 +239,7 @@ pub(super) fn resume_rows(
             Some(st)
         }
 
-        // kcw = 2·mult·ATR/EMA over the Keltner band's EMA + ATR pair.
+        // Width continues both stages before rounding them to price units.
         ("kcw", _) => {
             let high = ops.f64(0, "high").ok()?;
             let low = ops.f64(1, "low").ok()?;
