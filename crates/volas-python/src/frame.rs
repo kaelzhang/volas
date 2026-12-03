@@ -631,23 +631,33 @@ impl PyDataFrame {
         } else {
             None
         };
-        // The frame's data columns, in its order, then any other key.
-        let mut names = Vec::new();
-        let mut cols = Vec::new();
-        for name in inner.names() {
-            if inner.is_computed(name) {
-                continue;
+        // One snapshot of the bar dict before any conversion runs Python code.
+        let mut data_vals: Vec<Option<Bound<'_, PyAny>>> = vec![None; inner.width()];
+        let mut extras: Vec<(String, Bound<'_, PyAny>)> = Vec::new();
+        let mut ts: Option<Bound<'_, PyAny>> = None;
+        for entry in crate::sequence::dict_items(dict) {
+            let (k, v) = entry?;
+            let key: &str = k.extract()?;
+            let is_idx = idx_name.as_deref() == Some(key);
+            if is_idx {
+                ts = Some(v.clone());
             }
-            let Some(v) = dict.get_item(name)? else { continue };
-            let dt = inner.column(name).map_err(pyerr)?.dtype();
-            cols.push(scalar_to_column(&v, dt)?);
-            names.push(name.clone());
+            if let Some(pos) = inner.column_pos(key).filter(|_| !inner.is_computed(key)) {
+                data_vals[pos] = Some(v);
+            } else if !is_idx {
+                extras.push((key.to_owned(), v));
+            }
         }
-        for (k, v) in dict.iter() {
-            let key: String = k.extract()?;
-            if idx_name.as_deref() == Some(key.as_str()) || names.contains(&key) {
-                continue;
-            }
+        // The frame's data columns, in its order, then any other key.
+        let mut names = Vec::with_capacity(inner.width() + extras.len());
+        let mut cols = Vec::with_capacity(inner.width() + extras.len());
+        for (pos, value) in data_vals.into_iter().enumerate() {
+            let Some(v) = value else { continue };
+            let dt = inner.columns()[pos].dtype();
+            cols.push(scalar_to_column(&v, dt)?);
+            names.push(inner.names()[pos].clone());
+        }
+        for (key, v) in extras {
             cols.push(pyany_to_column(&pyo3::types::PyList::new(dict.py(), [v])?.into_any())?);
             names.push(key);
         }
@@ -655,7 +665,7 @@ impl PyDataFrame {
         let index = match idx_name {
             None => None,
             Some(key) => {
-                let ts = dict.get_item(&key)?.ok_or_else(|| {
+                let ts = ts.ok_or_else(|| {
                     PyValueError::new_err(format!(
                         "append(dict): missing index key {key:?} (the bar's timestamp)"
                     ))

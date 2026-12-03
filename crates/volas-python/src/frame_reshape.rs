@@ -317,8 +317,10 @@ impl PyDataFrame {
     pub(crate) fn rename(&self, columns: &Bound<'_, PyDict>) -> PyResult<PyDataFrame> {
         let view = self.read()?;
         let df = view.as_ref();
-        let mut requested = HashMap::new();
-        for (k, v) in columns.iter() {
+        let items = crate::sequence::dict_items(columns);
+        let mut requested = HashMap::with_capacity(items.len());
+        for entry in items {
+            let (k, v) = entry?;
             requested.insert(k.extract::<String>()?, v.extract::<String>()?);
         }
         // the one mapping the columns, the open period and the aggregators follow
@@ -359,7 +361,8 @@ impl PyDataFrame {
         let view = self.read()?;
         let mut df = view.select(&view.data_names()).map_err(pyerr)?;
         let mut mapping = HashMap::new();
-        for (k, v) in dtypes.iter() {
+        for entry in crate::sequence::dict_items(dtypes) {
+            let (k, v) = entry?;
             let name = k.extract::<String>()?;
             let dt = v.extract::<String>()?;
             if let Some(unit) = datetime_unit_of(&dt) {

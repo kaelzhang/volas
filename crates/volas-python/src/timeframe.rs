@@ -201,7 +201,8 @@ pub(crate) fn build_agg_spec_for(
 ) -> PyResult<AggSpec> {
     let mut spec = AggSpec::ohlcv();
     if let Some(dict) = cumulators {
-        for (k, v) in dict.iter() {
+        for entry in crate::sequence::dict_items(dict) {
+            let (k, v) = entry?;
             let name: String = k.extract()?;
             if let Some(cols) = names {
                 if !cols.iter().any(|c| c == &name) {

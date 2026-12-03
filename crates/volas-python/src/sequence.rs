@@ -1,14 +1,14 @@
-//! Python sequences read into Rust vectors: the one way this crate turns a sequence
+//! Python sequences and dicts read into Rust: the one way this crate turns a sequence
 //! into a `Vec` (PyO3's own `Vec<T>` extraction is not used — see [`sequence_with`]),
-//! and the one place a declared length meets memory: what Python or NumPy itself would
-//! expand (a list, a `tolist()`, an `astype`) is admitted here first ([`admit_cells`]).
+//! the one place a declared length meets memory ([`admit_cells`]), and the one snapshot
+//! reader for Python dicts ([`dict_items`]).
 
 use std::ops::ControlFlow;
 
 use pyo3::conversion::FromPyObjectOwned;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PySequence, PyString};
+use pyo3::types::{PyDict, PySequence, PyString};
 use pyo3::PyTypeInfo;
 
 /// The most items reserved before any is read past the first. A sequence's length is
@@ -189,4 +189,16 @@ fn noted<T>(read: PyResult<T>, obj: &Bound<'_, PyAny>, argument: &str) -> PyResu
 /// [`argument_items`] of an optional argument: `None` stays `None`.
 pub(crate) fn optional_argument_items<'py, T: FromPyObjectOwned<'py> + Held>(obj: Option<&Bound<'py, PyAny>>, argument: &str, storage: &'static str) -> PyResult<Option<Vec<T>>> {
     obj.map(|obj| argument_items(obj, argument, storage)).transpose()
+}
+
+/// Iterate a single-instant snapshot of a Python `dict` as `(key, value)` pairs.
+///
+/// PyO3's `PyDict::iter()` panics (`PanicException`) if Python code or another thread
+/// mutates the dict mid-iteration. `PyDict_Items` (`dict.items()`) copies the entries
+/// in C under the GIL without running Python code, producing a private list nothing
+/// outside this call can mutate.
+pub(crate) fn dict_items<'py>(
+    dict: &Bound<'py, PyDict>,
+) -> impl ExactSizeIterator<Item = PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> + 'py {
+    dict.items().into_iter().map(|entry| entry.extract())
 }
