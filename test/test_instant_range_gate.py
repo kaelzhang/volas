@@ -114,6 +114,98 @@ def test_parse_onto_the_sentinel_raises():
         volas.Timestamp("1677-09-21T00:12:43.145224192Z")
 
 
+@pytest.fixture
+def partial_date_frame():
+    index = np.array([
+        "1677-09-21T00:12:43.145224193",
+        "1677-09-21T00:12:43.900",
+        "2024-04-11T00:00:00",
+        "2024-04-11T12:00:00",
+        "2262-04-11T00:00:00",
+        "2262-04-11T12:00:00",
+        "2262-04-11T23:47:16.854775807",
+    ], dtype="datetime64[ns]")
+    return volas.DataFrame({"x": list(range(7))}, index=index)
+
+
+_PERIOD_READS = [
+    pytest.param(lambda df, key: df.loc[key], id="frame-loc"),
+    pytest.param(lambda df, key: df.loc[key, "x"], id="frame-loc-2d"),
+    pytest.param(lambda df, key: df["x"].loc[key], id="series-loc"),
+]
+_SLICE_READS = [
+    *_PERIOD_READS,
+    pytest.param(lambda df, key: df[key], id="frame-getitem"),
+]
+_OVERFLOWING_MONTH_OR_YEAR = ["1677", "1677-09", "2262", "2262-04"]
+_OVERFLOWING_PERIOD = [
+    *_OVERFLOWING_MONTH_OR_YEAR,
+    "1677-09-21", "1677-09-21 00", "1677-09-21 00:12", "1677-09-21 00:12:43",
+    "2262-04-11", "2262-04-11 23", "2262-04-11 23:47", "2262-04-11 23:47:16",
+]
+
+
+@pytest.mark.parametrize("read", _SLICE_READS)
+@pytest.mark.parametrize("key", _OVERFLOWING_PERIOD)
+def test_partial_date_slice_rejects_an_overflowing_period(partial_date_frame, key, read):
+    with pytest.raises(OverflowError, match="outside the datetime64"):
+        read(partial_date_frame, slice(key, key))
+
+
+@pytest.mark.parametrize("key", ["1677-09", "2262-04-11"])
+def test_partial_date_stop_bound_rejects_an_overflowing_period(partial_date_frame, key):
+    with pytest.raises(OverflowError, match="outside the datetime64"):
+        partial_date_frame.loc[:key]
+
+
+@pytest.mark.parametrize("read", _PERIOD_READS)
+@pytest.mark.parametrize("key", _OVERFLOWING_MONTH_OR_YEAR)
+def test_year_or_month_key_rejects_an_overflowing_period(partial_date_frame, key, read):
+    with pytest.raises(OverflowError, match="outside the datetime64"):
+        read(partial_date_frame, key)
+
+
+@pytest.mark.parametrize("key", [
+    *(pytest.param(slice(key, key), id=f"slice-{key}") for key in _OVERFLOWING_PERIOD),
+    *_OVERFLOWING_MONTH_OR_YEAR,
+])
+def test_loc_assignment_leaves_values_unchanged_when_a_period_overflows(partial_date_frame, key):
+    df = partial_date_frame
+    before = df["x"].to_list()
+    # Check the source even on a build that fails to raise.
+    try:
+        with pytest.raises(OverflowError, match="outside the datetime64"):
+            df.loc[key, "x"] = 9
+    finally:
+        assert df["x"].to_list() == before
+
+
+def test_partial_date_slice_still_selects_a_whole_in_range_day(partial_date_frame):
+    df = partial_date_frame
+    day = "2024-04-11"
+    assert df.loc[day:day]["x"].to_list() == [2, 3]
+    assert df.loc[day:day, "x"].to_list() == [2, 3]
+    assert df["x"].loc[day:day].to_list() == [2, 3]
+    assert df[day:day]["x"].to_list() == [2, 3]
+    df.loc[day:day, "x"] = 9
+    assert df["x"].to_list() == [0, 1, 9, 9, 4, 5, 6]
+
+
+def test_exact_keys_still_locate_instants_on_the_last_day(partial_date_frame):
+    df = partial_date_frame
+    assert df.loc["2262-04-11", "x"] == 4
+    assert df["x"].loc["2262-04-11"] == 4
+    last = "2262-04-11T23:47:16.854775807"
+    assert df.loc[last:last, "x"].to_list() == [6]
+
+
+def test_non_period_slice_bounds_keep_exact_datetime_errors(partial_date_frame):
+    with pytest.raises(TypeError, match="cannot slice a DatetimeIndex"):
+        partial_date_frame.loc[:"not-a-date"]
+    with pytest.raises(OverflowError, match="outside the datetime64"):
+        partial_date_frame.loc[:"2262-04-11T23:47:16.854775808"]
+
+
 # --- NumPy units ---------------------------------------------------------------
 
 def test_numpy_scalar_units_scale_checked():

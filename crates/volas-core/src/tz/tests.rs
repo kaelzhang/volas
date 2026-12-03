@@ -196,7 +196,7 @@ fn tz_edge_branches() {
 #[test]
 fn a_partial_date_text_names_its_period() {
     let ns = |s: &str| crate::datetime::parse_ns(s).unwrap();
-    let period = |t: &str| Tz::Utc.period_of_text(t);
+    let period = |t: &str| Tz::Utc.period_of_text(t, 6).unwrap();
     assert_eq!(period("2024"), Some((ns("2024-01-01 00:00:00"), ns("2025-01-01 00:00:00"), 1)));
     assert_eq!(period("2024-12"), Some((ns("2024-12-01 00:00:00"), ns("2025-01-01 00:00:00"), 2)));
     assert_eq!(period("2024-02-29"), Some((ns("2024-02-29 00:00:00"), ns("2024-03-01 00:00:00"), 3)));
@@ -209,9 +209,18 @@ fn a_partial_date_text_names_its_period() {
     }
     // a wall clock in a DST gap or fold names no instant, so no period; a day does
     let ny = Tz::parse("America/New_York").unwrap();
-    assert_eq!(ny.period_of_text("2024-03-10 02:30"), None);
-    assert_eq!(ny.period_of_text("2024-11-03 01:30"), None);
-    assert!(ny.period_of_text("2024-03-10").is_some());
+    assert_eq!(ny.period_of_text("2024-03-10 02:30", 6).unwrap(), None);
+    assert_eq!(ny.period_of_text("2024-11-03 01:30", 6).unwrap(), None);
+    assert!(ny.period_of_text("2024-03-10", 6).unwrap().is_some());
+}
+
+#[test]
+fn a_partial_date_reports_either_endpoint_overflow() {
+    let utc = Tz::Utc;
+    for text in ["1677-09-21 00:12:43", "2262-04-11 23:47:16"] {
+        assert!(matches!(utc.period_of_text(text, 6), Err(VolasError::Overflow(_))), "{text}");
+        assert_eq!(utc.period_of_text(text, 2).unwrap(), None);
+    }
 }
 
 /// The calendar day of an instant never runs backwards: a fall-back across midnight
