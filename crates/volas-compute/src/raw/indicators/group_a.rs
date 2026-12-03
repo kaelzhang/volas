@@ -11,6 +11,7 @@ use crate::range::Total;
 use crate::guard::Slide;
 use crate::guard::state_after;
 use crate::raw::kernels;
+use volas_core::missing::InputFact;
 
 /// PSY (心理线): `100 * mean(up, n)`, where `up[i] = 1` when `close[i] > close[i-1]`. The
 /// first bar has no prior close, so no flag: the first full window of `n` flags ends at
@@ -206,48 +207,76 @@ pub fn chop(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize) -
 
 /// CHOP with a remembered bound on the price inputs.
 pub fn chop_with(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize, bounded: bool) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
-    if bounded { chop_read::<true>(high, low, close, n, origin) }
-    else { chop_read::<false>(high, low, close, n, origin) }
+    chop_with_fact(high, low, close, n, origin, bounded.then_some(InputFact::Bounded))
 }
 
-fn chop_read<const BOUNDED: bool>(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize) -> Vec<f64> {
-    let tr = super::tr(high, low, close);
-    // TR[0] is NaN; `sma` skips the leading-NaN prefix. A rounded mean or an
-    // overflowing difference needs its original scale recovered before division.
-    let mean_tr = kernels::sma_internal(&tr, n, origin);
+/// Batch CHOP with any magnitude proof already established by the caller.
+#[doc(hidden)]
+pub fn chop_with_fact(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize, fact: Option<InputFact>) -> Vec<f64> {
+    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
+    let tr = super::tr_with(high, low, close, fact.is_some_and(|fact| fact != InputFact::NonFinite));
+    let mut ratios = kernels::sma_internal(&tr, n, origin);
     let (hh, ll) = kernels::rolling_max_min(&high[..close.len()], &low[..close.len()], n);
-    let denom = (n as f64).log10();
-    (0..close.len())
-        .map(|i| {
-            let width = hh[i] - ll[i];
-            let total = mean_tr[i] * n as f64;
-            // An upper bound rules out overflow, but its averages can still
-            // round in the subnormal range.
-            let recover = (!BOUNDED && (width.is_infinite() | total.is_infinite()))
-                | (mean_tr[i].abs() < f64::MIN_POSITIVE);
-            let ratio = if recover && n > 0 && i >= n
-            {
-                chop_wide([high, low, close], &tr, i + 1 - n..=i, mean_tr[i], [hh[i], ll[i]])
-            } else {
-                total / width
-            };
-            100.0 * ratio.log10() / denom
-        })
-        .collect()
+    let period = n as f64;
+    let denom = period.log10();
+    let first = n.min(ratios.len());
+    let ready = &mut ratios[first..];
+    let extents = hh[first..].iter().zip(&ll[first..]);
+    // In-band prices lie on a 2^-452 grid. A nonzero TR mean is at
+    // least 2^-516, the total is at most 2^465, and a nonzero width is
+    // between 2^-452 and 2^401. All nonzero finite quotients are normal.
+    if fact == Some(InputFact::WithinBand) {
+        for (mean, (&high, &low)) in ready.iter_mut().zip(extents) {
+            *mean = 100.0 * ((*mean * period) / (high - low)).log10() / denom;
+        }
+        return ratios;
+    }
+    // TR starts at row 1. Form and mark quotients in a separate arithmetic
+    // pass so the division can vectorize and the ordinary log loop stays plain.
+    for (mean, (&high, &low)) in ready.iter_mut().zip(extents) {
+        let total = *mean * period;
+        let ratio = total / (high - low);
+        // An overflowing width gives a zero quotient (or NaN if the total also
+        // overflowed). A subnormal mean can lose precision even for a normal ratio.
+        let recover = total.is_infinite()
+            | (mean.abs() < f64::MIN_POSITIVE)
+            | (ratio.abs() < f64::MIN_POSITIVE);
+        *mean = std::hint::select_unpredictable(recover, f64::INFINITY, ratio);
+    }
+    if missing::holds_missing(ready) {
+        chop_finish_wide([high, low, close], &tr, [&hh, &ll], n, denom, ready);
+    } else {
+        for ratio in ready {
+            *ratio = 100.0 * ratio.log10() / denom;
+        }
+    }
+    ratios
 }
 
 #[cold]
 #[inline(never)]
-fn chop_wide(bars: [&[f64]; 3], tr: &[f64], rows: std::ops::RangeInclusive<usize>, mean: f64, [hh, ll]: [f64; 2]) -> f64 {
+fn chop_finish_wide(bars: [&[f64]; 3], tr: &[f64], [hh, ll]: [&[f64]; 2], n: usize, denom: f64, ratios: &mut [f64]) {
+    for (i, ratio) in (n..).zip(ratios) {
+        let log = if ratio.is_infinite() {
+            chop_log_wide(bars, tr, i + 1 - n..=i, [hh[i], ll[i]])
+        } else {
+            ratio.log10()
+        };
+        *ratio = 100.0 * log / denom;
+    }
+}
+
+#[cold]
+fn chop_log_wide(bars: [&[f64]; 3], tr: &[f64], rows: std::ops::RangeInclusive<usize>, [hh, ll]: [f64; 2]) -> f64 {
     use volas_core::float::{wide_average, Wide};
-    let total = if mean.is_infinite() {
+    let ranges = &tr[rows.clone()];
+    let total = if ranges.iter().any(|x| x.is_infinite()) {
         let (sum, scale) = super::tr_window_sum(bars, rows);
         Wide::of(sum.value()).div(Wide::of(scale))
     } else {
-        wide_average(tr[rows].iter().copied().map(Wide::of), 1)
+        wide_average(ranges.iter().copied().map(Wide::of), 1)
     };
-    total.div(Wide::difference(hh, ll)).value()
+    total.div(Wide::difference(hh, ll)).log10()
 }
 
 /// KST Know Sure Thing (Pring): `1*RCMA1 + 2*RCMA2 + 3*RCMA3 + 4*RCMA4`, where
@@ -275,13 +304,13 @@ pub fn kst_pass_with<S: crate::pass::StateSink>(close: &[f64], origin: usize, co
     };
     let [r1, r2, r3, r4] = KST_LEGS.map(leg);
     states.compose(close.len(), &stages.iter().collect::<Vec<_>>(), |_, _| {});
-    let first = close.len().min(KST_LEGS[3].0 + KST_LEGS[3].1 - 1);
+    let first = close.len().min(KST_FIRST);
     let mut out = Vec::with_capacity(close.len());
     out.resize(first, f64::NAN);
     out.extend(r1[first..].iter().zip(&r2[first..]).zip(&r3[first..]).zip(&r4[first..])
         .map(|(((&a, &b), &c), &d)| kst_weighted_sum([a, b, c, d])));
     if missing::holds_missing(&out[first..]) {
-        crate::range::settle(&mut out, first, |i| kst_value_wide([r1[i], r2[i], r3[i], r4[i]]));
+        crate::range::settle(&mut out, first, |i| kst_value_wide(close, i));
     }
     out
 }
@@ -293,8 +322,29 @@ fn kst_weighted_sum([a, b, c, d]: [f64; 4]) -> f64 {
 
 #[cold]
 #[inline(never)]
-fn kst_value_wide(legs: [f64; 4]) -> f64 {
-    crate::range::widened(legs, 1, kst_weighted_sum)
+fn kst_value_wide(close: &[f64], row: usize) -> f64 {
+    use volas_core::float::{wide_average, Wide};
+    if row < KST_FIRST { return f64::NAN; }
+
+    // Put all four means over the common denominator. Add each integer
+    // weight exactly to the expansion so cancellation can cross legs.
+    const DIVISOR: usize = 30;
+    let ratios = KST_LEGS.into_iter().enumerate().flat_map(|(leg, (lag, period))| {
+        let weight = (leg + 1) * (DIVISOR / period);
+        (row + 1 - period..=row).flat_map(move |i| {
+            let [now, prior] = [close[i], close[i - lag]];
+            let ratio = if missing::any_of(&[now, prior]) {
+                Wide::of(f64::NAN)
+            } else {
+                Wide::of(now).div(Wide::of(prior))
+            };
+            std::iter::repeat_n(ratio, weight)
+        })
+    });
+    // Subtract the ROC baselines in the expansion. Subtracting 1 from each
+    // huge quotient would round it away before opposite quotients cancel.
+    let baseline = Wide::of(-10.0 * DIVISOR as f64);
+    wide_average(ratios.chain([baseline]), DIVISOR).mul(Wide::of(100.0)).value()
 }
 
 mod emv;
@@ -568,6 +618,7 @@ pub fn dpo_step(close: &[f64], n: usize, row: usize, state: &[f64], next: &mut [
 
 /// KST's four `(rate-of-change period, SMA period)` pairs.
 const KST_LEGS: [(usize, usize); 4] = [(10, 10), (15, 10), (20, 10), (30, 15)];
+const KST_FIRST: usize = KST_LEGS[3].0 + KST_LEGS[3].1 - 1;
 
 /// The `p`-bar rate of change of `close` at `i`, as [`kst`] averages it.
 #[inline]
@@ -597,7 +648,7 @@ pub fn kst_step(close: &[f64], row: usize, state: &[f64], next: &mut [f64]) -> O
     }
     next.copy_from_slice(&staged);
     let value = kst_weighted_sum(r);
-    Some(if value.is_finite() { value } else { kst_value_wide(r) })
+    Some(if value.is_finite() { value } else { kst_value_wide(close, row) })
 }
 }
 

@@ -96,7 +96,7 @@ pub(super) fn dispatch(
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
-            f64col(ind::chop_with(&high, &low, &close, arg_usize(args, 0), ops.origin(), ops.known_input_fact().is_some_and(|fact| fact.is_bounded())))
+            f64col(ind::chop_with_fact(&high, &low, &close, arg_usize(args, 0), ops.origin(), ops.input_fact_with_floor()))
         }
         ("kst", _) => { let c = close(0)?; f64col(ind::kst_pass_with(&c, ops.origin(), ops.clean(), &mut ())) },
         ("emv", _) => {
