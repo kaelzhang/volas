@@ -287,16 +287,43 @@ fn averages(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Option<Kerne
     fast.after.extend(slow.after);
     fast.before.extend(slow.before);
     if matches!(cmd.name, "ppo" | "bias") {
-        ind::percent_oscillator_in_place(&mut fast.values, &slow.values, ops.all_bounded());
+        let within_band = ops.input_fact_with_floor() == Some(InputFact::WithinBand);
+        crate::exec::overlap::finite_ppo_in_place(
+            &data,
+            &mut fast.values,
+            &slow.values,
+            a.fast,
+            a.slow,
+            ops.all_bounded(),
+            within_band,
+        );
     } else {
+        if !ops.all_bounded()
+            && (fast.values.iter().any(|x| x.is_infinite()) || slow.values.iter().any(|x| x.is_infinite()))
+        {
+            return None;
+        }
         for (f, s) in fast.values.iter_mut().zip(slow.values) { *f -= s; }
     }
     if let Some(smooth) = a.smooth {
+        if !ops.all_bounded() && fast.values.iter().any(|x| x.is_infinite()) {
+            return None;
+        }
         let mut signal = stage(smooth, &fast.values, ops.origin(), marks)?;
+        if !ops.all_bounded() && cmd.sub == Some("histogram") && signal.values.iter().any(|x| x.is_infinite()) {
+            return None;
+        }
         append_tails(&mut signal, &fast.values, smooth.reach())?;
         merge_points(&mut fast.points, &signal.points, 0);
+        fast.points.transform(|_, state, out| {
+            out.extend_from_slice(state);
+            out.push(0.0);
+            true
+        });
         fast.after.extend(signal.after);
+        fast.after.push(0.0);
         fast.before.extend(signal.before);
+        fast.before.push(0.0);
         if cmd.sub == Some("histogram") {
             for (f, s) in fast.values.iter_mut().zip(signal.values) { *f -= s; }
         } else { fast.values = signal.values; }

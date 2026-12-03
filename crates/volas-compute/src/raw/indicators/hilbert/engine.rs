@@ -297,8 +297,7 @@ impl HtCoreState {
     /// discriminator's quadratic state so it retains its range and precision.
     #[cold]
     #[inline(never)]
-    fn change_scale(&mut self, new_scale: i32) -> i32 {
-        let change = self.lowered - new_scale;
+    pub(super) fn rescale_units(&mut self, change: i32) {
         let scale = |word| volas_core::float::shift(word, change);
         self.wma.rescale(scale);
         for channel in [&mut self.detrender, &mut self.q1v, &mut self.ji, &mut self.jq] {
@@ -309,6 +308,13 @@ impl HtCoreState {
             *word = scale(*word);
         }
         self.spread += change;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn change_scale(&mut self, new_scale: i32) -> i32 {
+        let change = self.lowered - new_scale;
+        self.rescale_units(change);
         self.lowered = new_scale;
         self.quiet = 0;
         change

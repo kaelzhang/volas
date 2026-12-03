@@ -782,7 +782,7 @@ pub(super) const LINREG_STATE: usize = 2 * Csum::STATE + 3;
 
 /// [`linreg_fit_pass`]'s state after the rows of `data` (shared by the whole family).
 pub fn linreg_state(data: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
-    if period == 0 { return None; }
+    if period == 0 || !crate::guard::origin_in_range(origin, data.len()) { return None; }
     let mut init = vec![0.0; LINREG_STATE];
     init[6] = origin as f64;
     state_after(init, data.len(), |row, prev, next| {
@@ -814,7 +814,11 @@ pub fn linreg_step(
         crate::guard::decode_state_count(state[5])?,
         crate::guard::decode_state_count(state[6])?,
     );
-    if !crate::guard::holds_window(row, seen, period) {
+    if pos >= crate::guard::EXACT_POS_LIMIT
+        || seen > period
+        || bad > seen
+        || !crate::guard::holds_window(row, seen, period)
+    {
         return None;
     }
     let p = period as f64;

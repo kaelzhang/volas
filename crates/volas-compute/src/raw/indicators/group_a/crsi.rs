@@ -18,7 +18,9 @@ fn rsi_pairs<S: crate::pass::StateSink>(close: &[f64], streak: &[f64], rsi_len: 
     let (mut a, mut b) = (states.child(), states.child());
     let rsi_close = crate::raw::indicators::rsi_pass_with(close, rsi_len, bounded, &mut a);
     let rsi_streak = crate::raw::indicators::rsi_pass_with(streak, streak_len, true, &mut b);
-    if close.len() > rank_len.saturating_add(2) { states.compose(close.len(), &[&a, &b], |end, s| append_streak(streak, end, s)); }
+    if rank_len > 0 && close.len() > rsi_len.max(streak_len).max(rank_len.saturating_add(1)) {
+        states.compose(close.len(), &[&a, &b], |end, s| append_streak(streak, end, s));
+    }
     (rsi_close, rsi_streak)
 }
 
@@ -27,7 +29,7 @@ fn rsi_pairs<S: crate::pass::StateSink>(close: &[f64], streak: &[f64], rsi_len: 
 #[inline(never)]
 fn captured_rsi_pairs<S: crate::pass::StateSink>(close: &[f64], streak: &[f64], rsi_len: usize, streak_len: usize, rank_len: usize, bounded: bool, states: &mut S) -> (Vec<f64>, Vec<f64>) {
     use super::super::oscillators::rsi_pair_pass;
-    if close.len() > rank_len.saturating_add(2) {
+    if rank_len > 0 && close.len() > rsi_len.max(streak_len).max(rank_len.saturating_add(1)) {
         let tail = |end, out: &mut Vec<f64>| append_streak(streak, end, out);
         let pair = if bounded {
             rsi_pair_pass::<true, S>(close, streak, rsi_len, streak_len, states, tail)

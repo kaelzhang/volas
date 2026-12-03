@@ -127,7 +127,7 @@ pub fn sar_resume_with(
         return None;
     }
     let af_init = acceleration.min(maximum);
-    let mut st = <[f64; 6]>::try_from(state).ok()?;
+    let mut st = sar_admits(state)?;
     out.reserve(high.len().saturating_sub(from));
     sar_rows([high, low], from, &mut st, [af_init, maximum], bounded, |_, value| out.push(value));
     Some(st.to_vec())
@@ -516,7 +516,7 @@ pub fn sarext_resume_with(
         offset_on_reverse, accel_init_long, accel_long, accel_max_long, accel_init_short,
         accel_short, accel_max_short,
     );
-    let mut st = <[f64; 7]>::try_from(state).ok()?;
+    let mut st = sarext_admits(state)?;
     out.reserve(high.len().saturating_sub(from));
     sarext_rows([high, low], from, &mut st, &p, bounded, |_, value| out.push(value));
     Some(st.to_vec())
@@ -673,7 +673,7 @@ fn sarext_finish<const PROVEN: bool>(
 #[cold]
 #[inline(never)]
 fn sarext_wide_value(words: [f64; 2]) -> f64 {
-    Wide::from_words(words).value()
+    Wide::from_words(words).expect("admitted wide stop").value()
 }
 
 #[cold]
@@ -689,7 +689,7 @@ fn sarext_offset_wide(stop: f64, offset: f64, long: bool) -> [f64; 2] {
 fn sarext_project_wide(words: [f64; 2], ep: f64, af: f64, previous: f64, current: f64, long: bool) -> (f64, f64) {
     let extreme = Wide::of(ep);
     let projected = if af == 1.0 { extreme } else {
-        let stop = Wide::from_words(words);
+        let stop = Wide::from_words(words).expect("admitted wide stop");
         let distance = extreme.combine(stop, |a, b| a - b);
         stop.add(distance.mul(Wide::of(af)))
     };
@@ -720,7 +720,7 @@ pub fn sar_resume_one(
     if high.len() != low.len() || row < 2 || row >= high.len() {
         return None;
     }
-    let (Ok(st), Ok(out)) = (<[f64; 6]>::try_from(state), <&mut [f64; 6]>::try_from(next)) else {
+    let (Some(st), Ok(out)) = (sar_admits(state), <&mut [f64; 6]>::try_from(next)) else {
         return None;
     };
     *out = st;
@@ -749,7 +749,7 @@ pub fn sarext_resume_one(
     if high.len() != low.len() || row < 2 || row >= high.len() {
         return None;
     }
-    let (Ok(st), Ok(out)) = (<[f64; 7]>::try_from(state), <&mut [f64; 7]>::try_from(next)) else {
+    let (Some(st), Ok(out)) = (sarext_admits(state), <&mut [f64; 7]>::try_from(next)) else {
         return None;
     };
     let p = SarextParams::new(
@@ -760,8 +760,24 @@ pub fn sarext_resume_one(
     Some(sarext_step(out, high[row], low[row], &p))
 }
 
+fn sar_admits(state: &[f64]) -> Option<[f64; 6]> {
+    let st = <[f64; 6]>::try_from(state).ok()?;
+    matches!(st[0], 0.0 | 1.0).then_some(st)
+}
+
+fn sarext_admits(state: &[f64]) -> Option<[f64; 7]> {
+    let st = <[f64; 7]>::try_from(state).ok()?;
+    let direction = st[0];
+    let ok = matches!(direction, 0.0 | 1.0)
+        || ({
+            let power = direction.abs() - 2.0;
+            power > 0.0 && Wide::admits_words([st[4], power])
+        });
+    ok.then_some(st)
+}
+
 #[doc(hidden)]
-pub fn sar_state_admits(state: &[f64]) -> bool { state.len() == 6 }
+pub fn sar_state_admits(state: &[f64]) -> bool { sar_admits(state).is_some() }
 #[doc(hidden)]
-pub fn sarext_state_admits(state: &[f64]) -> bool { state.len() == 7 }
+pub fn sarext_state_admits(state: &[f64]) -> bool { sarext_admits(state).is_some() }
 

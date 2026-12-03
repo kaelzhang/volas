@@ -570,7 +570,7 @@ pub fn stoch_step_complete(high: &[f64], low: &[f64], close: &[f64], fastk_perio
 
 #[allow(clippy::too_many_arguments)]
 fn stoch_step_with<const COMPLETE: bool>(high: &[f64], low: &[f64], close: &[f64], fastk_period: usize, stages: &[(usize, usize)], row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
+    if fastk_period == 0 || !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
     let ma = stoch_stages(stages)?;
     if row >= close.len() {
         return None;

@@ -316,10 +316,12 @@ pub(super) fn averages(name: &str, sub: Option<&str>, args: &[ArgValue]) -> Opti
     })
 }
 
+const COMPOSITE_SHIFT: i32 = 10;
+
 /// The length of a composite command's state.
 fn composite_len(name: &str, sub: Option<&str>, args: &[ArgValue]) -> Option<usize> {
     let a = averages(name, sub, args)?;
-    let smooth = a.smooth.map_or(0, |s| s.chained_len());
+    let smooth = a.smooth.map_or(0, |s| s.chained_len() + 1);
     Some(a.fast.state_len() + a.slow.state_len() + smooth)
 }
 
@@ -331,8 +333,22 @@ fn composite_initial(name: &str, sub: Option<&str>, args: &[ArgValue], rows: usi
     v.extend(a.slow.initial(rows, origin)?);
     if let Some(smooth) = a.smooth {
         v.extend(smooth.chained_initial(rows, origin)?);
+        v.push(0.0);
     }
     Some(v)
+}
+
+#[cold]
+#[inline(never)]
+fn composite_wide_diff(
+    fast: MaStage,
+    slow: MaStage,
+    n_fast: &[f64],
+    n_slow: &[f64],
+    f: f64,
+    s: f64,
+) -> volas_core::float::Wide {
+    fast.read_wide(n_fast, f).combine(slow.read_wide(n_slow, s), |x, y| x - y)
 }
 
 /// One row of a composite command at `row`, from `prev` into `next`.
@@ -357,14 +373,55 @@ fn composite_step(
     let f = a.fast.step(row, term, &prev[..lf], n_fast)?;
     let s = a.slow.step(row, term, &prev[lf..lf + ls], n_slow)?;
     Some(match (name, a.smooth) {
-        ("ppo" | "bias", _) => ind::percent_oscillator::<false>(f, s),
-        (_, None) => f - s,
+        ("ppo" | "bias", _) => {
+            if !f.is_nan() && !s.is_nan() && (f.abs() < f64::MIN_POSITIVE || s.abs() < f64::MIN_POSITIVE) {
+                crate::exec::overlap::finite_ppo_tiny_row(&data, row, a.fast, a.slow, f, s)
+            } else {
+                ind::percent_oscillator::<false>(f, s)
+            }
+        }
+        (_, None) => {
+            if (f.is_infinite() || s.is_infinite()) && !f.is_nan() && !s.is_nan() {
+                composite_wide_diff(a.fast, a.slow, n_fast, n_slow, f, s).value()
+            } else {
+                f - s
+            }
+        }
         (_, Some(smooth)) => {
-            let line = f - s;
-            let signal = smooth.step_chained(row, line, &prev[lf + ls..], n_rest)?;
-            match (name, sub) {
-                ("macdext", Some("histogram")) => line - signal,
-                _ => signal,
+            let lsmooth = smooth.chained_len();
+            let prev_smooth = &prev[lf + ls..lf + ls + lsmooth];
+            let lowered = match prev[lf + ls + lsmooth] {
+                0.0 => false,
+                10.0 => true,
+                _ => return None,
+            };
+            let (n_smooth, n_scale) = n_rest.split_at_mut(lsmooth);
+            let hist = matches!((name, sub), ("macdext", Some("histogram")));
+            if !lowered {
+                let line = f - s;
+                if (f.is_nan() || s.is_nan()) || (!f.is_infinite() && !s.is_infinite() && line.is_finite()) {
+                    let signal = smooth.step_chained(row, line, prev_smooth, n_smooth)?;
+                    if !(hist && signal.is_infinite() && line.is_finite()) {
+                        n_scale[0] = 0.0;
+                        return Some(if hist { line - signal } else { signal });
+                    }
+                }
+                let scaled_prev = smooth.scale_chained_state(prev_smooth, -COMPOSITE_SHIFT)?;
+                let line_s = composite_wide_diff(a.fast, a.slow, n_fast, n_slow, f, s)
+                    .at(COMPOSITE_SHIFT as i64);
+                let sig_s = smooth.step_chained(row, line_s, &scaled_prev, n_smooth)?;
+                n_scale[0] = COMPOSITE_SHIFT as f64;
+                volas_core::float::shift(if hist { line_s - sig_s } else { sig_s }, COMPOSITE_SHIFT)
+            } else {
+                let line_s = if f.is_nan() || s.is_nan() {
+                    f64::NAN
+                } else {
+                    composite_wide_diff(a.fast, a.slow, n_fast, n_slow, f, s)
+                        .at(COMPOSITE_SHIFT as i64)
+                };
+                let sig_s = smooth.step_chained(row, line_s, prev_smooth, n_smooth)?;
+                n_scale[0] = COMPOSITE_SHIFT as f64;
+                volas_core::float::shift(if hist { line_s - sig_s } else { sig_s }, COMPOSITE_SHIFT)
             }
         }
     })
@@ -381,9 +438,13 @@ pub(super) fn composite_admits(name: &str, sub: Option<&str>, args: &[ArgValue],
     }
     let Some(a) = averages(name, sub, args) else { return false };
     let (lf, ls) = (a.fast.state_len(), a.slow.state_len());
-    let smooth = a.smooth.map_or(0, |s| s.chained_len());
+    let smooth = a.smooth.map_or(0, |s| s.chained_len() + 1);
     state.len() == lf + ls + smooth
         && a.fast.admits_state(&state[..lf])
         && a.slow.admits_state(&state[lf..lf + ls])
-        && a.smooth.is_none_or(|s| s.admits_chained(&state[lf + ls..]))
+        && a.smooth.is_none_or(|s| {
+            let len = s.chained_len();
+            s.admits_chained(&state[lf + ls..lf + ls + len])
+                && matches!(state[lf + ls + len], 0.0 | 10.0)
+        })
 }

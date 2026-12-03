@@ -182,7 +182,10 @@ fn wide_preserves_ratio_at_max_decay_scale() {
     assert_eq!(Wide::new(-1.0, -max_scale).value().to_bits(), (-0.0_f64).to_bits());
     let words = Wide::new(1.5, 2048).words();
     assert_eq!(words, [1.5, 2048.0]);
-    assert_eq!(Wide::from_words(words).div(Wide::new(1.0, 2048)).value(), 1.5);
+    assert_eq!(Wide::from_words(words).unwrap().div(Wide::new(1.0, 2048)).value(), 1.5);
+    assert!(Wide::from_words([1.5, 99999.0]).is_none());
+    assert!(Wide::from_words([1.5, 0.5]).is_none());
+    assert!(Wide::from_words([3.0, 2048.0]).is_none());
 }
 
 #[test]

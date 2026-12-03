@@ -333,4 +333,6 @@ pub fn cci_step(
 }
 
 #[doc(hidden)]
-pub fn cci_state_admits(state: &[f64]) -> bool { Slide::<1>::from_state(state).is_some() }
+pub fn cci_state_admits(period: usize, state: &[f64]) -> bool {
+    Slide::<1>::admits(state, Order::AddReadDrop, period)
+}

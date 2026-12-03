@@ -340,10 +340,22 @@ pub fn ewm_mean(data: &[f64], alpha: f64, adjust: bool, ignore_na: bool, min_per
                 let old = w.decayed(weight);
                 if mean != x {
                     let new = w.mean_new_weight(old);
-                    let weighted = |[mean, x]: [f64; 2]| (old * mean + new * x) / (old + new);
-                    let next = weighted([mean, x]);
-                    // The weighted sum can overflow even when the mean fits.
-                    mean = if next.is_finite() { next } else { crate::range::widened([mean, x], 1, weighted) };
+                    let om = old * mean;
+                    let nx = new * x;
+                    let num = om + nx;
+                    let next = num / (old + new);
+                    if !next.is_finite() {
+                        // The weighted sum can overflow even when the mean fits.
+                        mean = crate::range::widened([mean, x], 1, |[mean, x]| (old * mean + new * x) / (old + new));
+                    } else if (om.abs() < f64::MIN_POSITIVE && mean != 0.0)
+                        || (nx.abs() < f64::MIN_POSITIVE && x != 0.0)
+                        || (next.abs() < f64::MIN_POSITIVE && num != 0.0)
+                    {
+                        extend_mean(&mut out, &data[row..], mean.into(), weight.into(), observations - 1, w);
+                        break;
+                    } else {
+                        mean = next;
+                    }
                 }
                 weight = if w.adjust { old + w.new } else { 1.0 };
             }
@@ -366,7 +378,9 @@ fn extend_mean(out: &mut Vec<f64>, data: &[f64], mut mean: Wide, mut weight: Wid
     let mut value = out[out.len() - 1];
     for &x in data {
         if is_missing(x) {
-            weight = w.decayed(weight);
+            if w.decays_gap(observations) {
+                weight = w.decayed(weight);
+            }
         } else {
             observations += 1;
             let x = Wide::from(x);

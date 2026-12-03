@@ -471,16 +471,16 @@ impl Wide {
             || ((1024.0..=8192.0).contains(&power) && power.fract() == 0.0 && (1.0..2.0).contains(&value.abs()))
     }
 
-    /// Decode a continuation word pair. Public resume entry points can receive
-    /// unrelated or malformed words, so bound the scale before doing arithmetic.
+    /// Decode a continuation word pair, returning `None` if its exponent or
+    /// significand lies outside the admitted wire representation.
     /// Products, quotients and usize-sized totals of float64 terms fit this bound.
-    pub fn from_words([value, power]: [f64; 2]) -> Self {
+    pub fn from_words([value, power]: [f64; 2]) -> Option<Self> {
         if power == 0.0 {
-            Self::of(value)
+            Some(Self::of(value))
         } else if Self::admits_words([value, power]) {
-            Self { significand: value, power: power as i64 }
+            Some(Self { significand: value, power: power as i64 })
         } else {
-            Self::of(f64::NAN)
+            None
         }
     }
 

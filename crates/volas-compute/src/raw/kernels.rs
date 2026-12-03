@@ -20,7 +20,7 @@ use crate::raw::smoothing;
 
 mod sma;
 pub use sma::{sma, sma_pass};
-pub(crate) use sma::{sma_append_zero_state, sma_internal_admitted_pass, sma_internal_pair, sma_internal_slid_pass, sma_row, sma_slid_pass, sma_step, sma_internal, sma_internal_pass, sma_internal_step, SMA_STATE};
+pub(crate) use sma::{sma_append_zero_state, sma_internal_pair, sma_internal_slid_pass, sma_row, sma_slid_pass, sma_step, sma_internal, sma_internal_pass, sma_internal_step, SMA_STATE};
 
 /// The seed of an SMA-seeded smoother over `data` (TA-Lib's EMA / Wilder shape): the row
 /// of its `period`-th present (non-NaN) value and the mean of the first `period` present
@@ -202,7 +202,7 @@ pub fn wilder(data: &[f64], period: usize) -> Vec<f64> {
 /// arithmetic can change a negative zero. Public wrappers remove missing rows.
 pub(crate) fn wilder_last(data: &[f64], period: usize) -> Option<f64> {
     if period == 1 {
-        return data.last().copied();
+        return data.iter().any(|x| !x.is_nan()).then(|| *data.last().unwrap());
     }
     sma_seeded_last(data, period, wilder_step(period))
 }

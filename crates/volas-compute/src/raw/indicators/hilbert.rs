@@ -926,6 +926,21 @@ pub(crate) fn mama_admits_scaled(state: &[f64], scale: DecayScale) -> bool {
     mama_state_admits(state) && (scale == DecayScale::PLAIN || state[MAMA_STATE_LEN - 1] == 0.0)
 }
 
+/// Shift every price-valued word in a serialized MAMA kernel by `2^shift`.
+#[cold]
+#[inline(never)]
+pub(crate) fn mama_scale_state(kernel: &mut [f64], shift: i32) -> Option<()> {
+    let core_slice: &[f64; CORE_STATE_LEN] = kernel.get(..CORE_STATE_LEN)?.try_into().ok()?;
+    let mut core = HtCoreState::deserialize(core_slice)?;
+    let mut average = MamaState::read(&kernel[CORE_STATE_LEN..])?;
+    core.rescale_units(shift);
+    average.mama = volas_core::float::shift(average.mama, shift);
+    average.fama = volas_core::float::shift(average.fama, shift);
+    core.write_state(&mut kernel[..CORE_STATE_LEN]);
+    kernel[CORE_STATE_LEN..].copy_from_slice(&average.words());
+    Some(())
+}
+
 /// Seed MAMA over its 33-row window with `mama` carried under `DecayScale`.
 #[cold]
 #[inline(never)]

@@ -79,12 +79,18 @@ pub fn tsi_final_state_with(close: &[f64], long: usize, short: usize, bounded: b
     if decay_seen(&m, &stages) {
         return wide_series(close, long, short, m).1;
     }
-    let lead = m.iter().take_while(|x| x.is_nan()).count();
-    if long == 0 || short == 0 || lead.saturating_add(long).saturating_add(short - 1) > m.len() {
-        return None;
-    }
+    cascade_seed_end(&m, long, short)?;
     let words = stages.map(|line| line[m.len() - 1]);
     Some(Averages::plain(words).state_with(&[*close.last()?]))
+}
+
+fn cascade_seed_end(input: &[f64], first_period: usize, second_period: usize) -> Option<usize> {
+    if first_period == 0 || second_period == 0 {
+        return None;
+    }
+    let first = input.iter().enumerate().filter(|(_, x)| !x.is_nan()).nth(first_period - 1)?.0;
+    let end = first.checked_add(second_period)?;
+    (end <= input.len()).then_some(end)
 }
 
 fn decay_seen(inputs: &[f64], stages: &[Vec<f64>; 4]) -> bool {
@@ -95,15 +101,9 @@ fn decay_seen(inputs: &[f64], stages: &[Vec<f64>; 4]) -> bool {
 #[inline(never)]
 fn wide_series(close: &[f64], long: usize, short: usize, plain: Vec<f64>) -> (Vec<f64>, Option<Vec<f64>>) {
     let mut out = vec![f64::NAN; close.len()];
-    if long == 0 || short == 0 {
+    let Some(seed) = cascade_seed_end(&plain, long, short) else {
         return (out, None);
-    }
-    // Momentum has its own leading NaN, plus any warm-up from missing prices.
-    let lead = plain.iter().take_while(|x| x.is_nan()).count();
-    let seed = lead.saturating_add(long - 1).saturating_add(short);
-    if seed > close.len() {
-        return (out, None);
-    }
+    };
     let warmup = &close[..seed];
     let mut averages = if has_overflow(warmup, &plain[..seed]) {
         let m = momentum::<true>(warmup);
@@ -161,7 +161,7 @@ pub fn tsi_resume_with(
 ) -> Option<Vec<f64>> {
     use volas_core::missing::INPUT_MAGNITUDE_LIMIT;
 
-    if long == 0 || short == 0 { return None; }
+    if long == 0 || short == 0 || from == 0 { return None; }
     let tail = close.get(from..)?;
     let [inner, outer, abs_inner, abs_outer, scale, prior] = *state;
     let factors = [smoothing::ema_k(long), smoothing::ema_k(short)];

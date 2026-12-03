@@ -134,58 +134,97 @@ pub fn ttm_squeeze_on_with(
     let len = high.len();
     let tr = ind::tr_with(high, low, close, within_band);
     let atr = kernels::sma_internal(&tr, n, origin); // SMA of TR (skips the leading-NaN tr[0])
+    let floor = volas_core::missing::INPUT_MAGNITUDE_FLOOR;
     let limit = volas_core::missing::INPUT_MAGNITUDE_LIMIT;
-    if within_band && n > 0 && bb_mult.abs() <= limit && kc_mult.abs() <= limit {
-        let (sma, sd) = kernels::rolling_mean_std(close, n, 0, origin);
-        // The price bound carries through both window statistics. Both
-        // multipliers, both widths and all four rounded edges fit.
+    let mult_in_band = |m: f64| m == 0.0 || (floor..=limit).contains(&m.abs());
+    if within_band && n > 0 && mult_in_band(bb_mult) && mult_in_band(kc_mult) {
+        let (_, sd) = kernels::rolling_mean_std(close, n, 0, origin);
+        // Both bands share the same center `sma[i]`, so containment holds iff
+        // `bb_mult * sd[i] < kc_mult * atr[i]`. Within the band both half-widths
+        // stay normal (or exact zero) with no basis-cancellation loss.
         return range::compose_rows(len, n, |i| {
-            squeeze_inside(squeeze_edges(sma[i], bb_mult * sd[i], kc_mult * atr[i]))
+            f64::from(u8::from(bb_mult * sd[i] < kc_mult * atr[i]))
         });
     }
     let sma = ind::ma(close, n, origin);
     let sd = ind::stddev(close, n, 1.0, origin);
     (0..len).map(|i| {
-        if atr[i].is_infinite() {
-            let (tr, scale) = ind::tr_window_sum([high, low, close], i + 1 - n..=i);
-            let atr = Wide::of(tr.mean(n as f64)).div(Wide::of(scale));
-            if sma[i].is_nan() || sd[i].is_nan() { f64::NAN }
-            else { squeeze_on_wide(sd[i], atr, [bb_mult, kc_mult]) }
+        if sma[i].is_nan() || sd[i].is_nan() || atr[i].is_nan() || bb_mult.is_nan() || kc_mult.is_nan() {
+            return f64::NAN;
+        }
+        let bb = bb_mult * sd[i];
+        let kc = kc_mult * atr[i];
+        if bb.is_nan() || kc.is_nan() {
+            return f64::NAN;
+        }
+        let needs_wide = atr[i].is_infinite()
+            || sd[i].is_infinite()
+            || bb.is_infinite()
+            || kc.is_infinite()
+            || (atr[i] < f64::MIN_POSITIVE && tr[i + 1 - n..=i].iter().any(|&t| t != 0.0))
+            || (sd[i] < f64::MIN_POSITIVE && close[i + 1 - n..=i].iter().any(|&c| c != close[i]))
+            || (bb.abs() < f64::MIN_POSITIVE && bb_mult != 0.0 && sd[i] != 0.0)
+            || (kc.abs() < f64::MIN_POSITIVE && kc_mult != 0.0 && atr[i] != 0.0);
+        if needs_wide {
+            squeeze_on_wide_row([high, low, close], n, i, sd[i], atr[i], [bb_mult, kc_mult])
         } else {
-            squeeze_on_value([sma[i], sd[i], atr[i]], [bb_mult, kc_mult])
+            f64::from(u8::from(bb < kc))
         }
     }).collect()
 }
 
-#[inline]
-fn squeeze_on_value([basis, sd, mean_tr]: [f64; 3], [bb_mult, kc_mult]: [f64; 2]) -> f64 {
-    let edges @ [_, bb_u, _, kc_u] = squeeze_edges(basis, bb_mult * sd, kc_mult * mean_tr);
-    if bb_u.is_nan() || kc_u.is_nan() {
-        f64::NAN
-    } else if edges.iter().any(|x| x.is_infinite()) {
-        squeeze_on_wide(sd, Wide::of(mean_tr), [bb_mult, kc_mult])
-    } else {
-        squeeze_inside(edges)
-    }
-}
-
-#[inline(always)]
-fn squeeze_edges(basis: f64, bb: f64, kc: f64) -> [f64; 4] {
-    [basis - bb, basis + bb, basis - kc, basis + kc]
-}
-
-#[inline(always)]
-fn squeeze_inside([bb_l, bb_u, kc_l, kc_u]: [f64; 4]) -> f64 {
-    f64::from(u8::from((bb_l > kc_l) & (bb_u < kc_u)))
-}
-
 #[cold]
 #[inline(never)]
-fn squeeze_on_wide(sd: f64, atr: Wide, [bb_mult, kc_mult]: [f64; 2]) -> f64 {
-    // Both bands share a basis. Compare their unrounded half widths when a
-    // boundary cannot be represented.
-    let bb = Wide::of(bb_mult).mul(Wide::of(sd));
+fn squeeze_on_wide_row(
+    [high, low, close]: [&[f64]; 3],
+    n: usize,
+    i: usize,
+    sd_plain: f64,
+    atr_plain: f64,
+    [bb_mult, kc_mult]: [f64; 2],
+) -> f64 {
+    let sd = if sd_plain.is_finite()
+        && (sd_plain >= f64::MIN_POSITIVE || close[i + 1 - n..=i].iter().all(|&c| c == close[i]))
+    {
+        Wide::of(sd_plain)
+    } else {
+        wide_window_stddev(&close[i + 1 - n..=i])
+    };
+    let atr = if atr_plain.is_finite() && atr_plain >= f64::MIN_POSITIVE {
+        Wide::of(atr_plain)
+    } else {
+        wide_window_atr([high, low, close], i + 1 - n..=i, n)
+    };
+    // Both bands share a basis: compare unrounded half-widths directly.
+    let bb = Wide::of(bb_mult).mul(sd);
     let kc = Wide::of(kc_mult).mul(atr);
     if bb.is_nan() || kc.is_nan() { f64::NAN } else { f64::from(u8::from(bb.less_than(kc))) }
+}
+
+fn wide_window_stddev(win: &[f64]) -> Wide {
+    let max_exp = win
+        .iter()
+        .copied()
+        .filter(|&x| x != 0.0 && x.is_finite())
+        .map(volas_core::float::exponent)
+        .max()
+        .unwrap_or(0);
+    let scaled: Vec<f64> = win.iter().map(|&x| volas_core::float::shift(x, -max_exp)).collect();
+    let sd = ind::stddev(&scaled, win.len(), 1.0, 0)[win.len() - 1];
+    Wide::new(sd, max_exp)
+}
+
+fn wide_window_atr([high, low, close]: [&[f64]; 3], rows: std::ops::RangeInclusive<usize>, n: usize) -> Wide {
+    let mut sum = volas_core::float::WideSum::default();
+    for j in rows {
+        let (h, l, pc) = (high[j], low[j], close[j - 1]);
+        let d1 = Wide::difference(h.max(l), h.min(l));
+        let d2 = Wide::difference(h.max(pc), h.min(pc));
+        let d3 = Wide::difference(l.max(pc), l.min(pc));
+        let tr = if d2.less_than(d1) { d1 } else { d2 };
+        let tr = if d3.less_than(tr) { tr } else { d3 };
+        sum.add(tr);
+    }
+    sum.mean(n)
 }
 

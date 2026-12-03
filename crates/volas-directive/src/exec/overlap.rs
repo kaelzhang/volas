@@ -120,7 +120,11 @@ pub(super) fn dispatch(
         ("apo", _) => {
             let data = close(0)?;
             let mt = arg_usize(args, 2);
-            let (f, s) = oscillator_mas(&data, (arg_usize(args, 0), mt), (arg_usize(args, 1), mt), ops.origin());
+            let (fast, slow) = ((arg_usize(args, 0), mt), (arg_usize(args, 1), mt));
+            let (f, s) = oscillator_mas(&data, fast, slow, ops.origin());
+            if !ops.all_bounded() && (f.iter().any(|x| x.is_infinite()) || s.iter().any(|x| x.is_infinite())) {
+                return f64col(scaled_oscillator_diff(&data, fast, slow, ops.origin()));
+            }
             f64col((0..data.len()).map(|i| f[i] - s[i]).collect())
         }
         // MACDEXT: a MACD whose fast/slow/signal MAs each take a configurable type
@@ -129,14 +133,30 @@ pub(super) fn dispatch(
         ("macdext", sub) => {
             let data = close(0)?;
             let fast = (arg_usize(args, 0), arg_usize(args, 1));
-            let (f, s) = oscillator_mas(&data, fast, (arg_usize(args, 2), arg_usize(args, 3)), ops.origin());
+            let slow = (arg_usize(args, 2), arg_usize(args, 3));
+            let (f, s) = oscillator_mas(&data, fast, slow, ops.origin());
+            let inf_leg = !ops.all_bounded()
+                && (f.iter().any(|x| x.is_infinite()) || s.iter().any(|x| x.is_infinite()));
             let line: Vec<f64> = (0..data.len()).map(|i| f[i] - s[i]).collect();
             match sub {
-                None => f64col(line),
+                None => {
+                    if inf_leg {
+                        return f64col(scaled_oscillator_diff(&data, fast, slow, ops.origin()));
+                    }
+                    f64col(line)
+                }
                 _ => {
+                    let sig_spec = (arg_usize(args, 4), arg_usize(args, 5));
+                    let hist = sub != Some("signal");
+                    if inf_leg || (!ops.all_bounded() && line.iter().any(|x| x.is_infinite())) {
+                        return f64col(scaled_macdext(&data, fast, slow, sig_spec, hist, ops.origin()));
+                    }
                     // the MACD line warms up with NaN: not known complete
-                    let signal = ma_typed(&line, arg_usize(args, 4), arg_usize(args, 5), false, ops.origin());
-                    if sub == Some("signal") {
+                    let signal = ma_typed(&line, sig_spec.0, sig_spec.1, false, ops.origin());
+                    if !ops.all_bounded() && hist && signal.iter().any(|x| x.is_infinite()) {
+                        return f64col(scaled_macdext(&data, fast, slow, sig_spec, true, ops.origin()));
+                    }
+                    if !hist {
                         f64col(signal)
                     } else {
                         f64col((0..line.len()).map(|i| line[i] - signal[i]).collect())
@@ -150,8 +170,13 @@ pub(super) fn dispatch(
             if let Some(ppo) = ind::RecursivePpo::new(arg_usize(args, 0), arg_usize(args, 1), mt) {
                 return f64col(ppo.pass(&data, ops.origin(), ops.all_bounded(), &mut ()));
             }
-            let (mut f, s) = oscillator_mas(&data, (arg_usize(args, 0), mt), (arg_usize(args, 1), mt), ops.origin());
-            ind::percent_oscillator_in_place(&mut f, &s, ops.all_bounded());
+            let ((fp, fm), (sp, sm)) = ind::oscillator_order((arg_usize(args, 0), mt), (arg_usize(args, 1), mt));
+            let mut f = ma_typed(&data, fp, fm, true, ops.origin());
+            let s = ma_typed(&data, sp, sm, true, ops.origin());
+            let within_band = ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand);
+            let fs = ind::MaStage::new(fp, fm).expect("validated fast MA stage");
+            let ss = ind::MaStage::new(sp, sm).expect("validated slow MA stage");
+            finite_ppo_in_place(&data, &mut f, &s, fs, ss, ops.all_bounded(), within_band);
             f64col(f)
         }
 
@@ -159,21 +184,32 @@ pub(super) fn dispatch(
         // bias:N ≡ ppo:1,N,0 — the percentage deviation of close from its N-period SMA.
         ("bias", _) => {
             let data = close(0)?;
+            let sp = arg_usize(args, 0);
             let mut f = ma_typed(&data, 1, 0, true, ops.origin());
-            let s = ma_typed(&data, arg_usize(args, 0), 0, true, ops.origin());
-            ind::percent_oscillator_in_place(&mut f, &s, ops.all_bounded());
+            let s = ma_typed(&data, sp, 0, true, ops.origin());
+            let within_band = ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand);
+            let fs = ind::MaStage::new(1, 0).expect("validated fast SMA stage");
+            let ss = ind::MaStage::new(sp, 0).expect("validated slow SMA stage");
+            finite_ppo_in_place(&data, &mut f, &s, fs, ss, ops.all_bounded(), within_band);
             f64col(f)
         }
         // dma's DDD line = SMA(fast) − SMA(slow), positional as 通达信 (≡ apo:fast,slow,0 for
         // fast ≤ slow; apo orders its averages as TA-Lib); dma.ama is the M-period SMA of that line.
         ("dma", sub) => {
             let data = close(0)?;
-            let f = ma_typed(&data, arg_usize(args, 0), 0, true, ops.origin());
-            let s = ma_typed(&data, arg_usize(args, 1), 0, true, ops.origin());
+            let (p0, p1) = (arg_usize(args, 0), arg_usize(args, 1));
+            let f = ma_typed(&data, p0, 0, true, ops.origin());
+            let s = ma_typed(&data, p1, 0, true, ops.origin());
             let line: Vec<f64> = (0..data.len()).map(|i| f[i] - s[i]).collect();
             match sub {
                 None => f64col(line),
-                _ => f64col(ma_typed(&line, arg_usize(args, 2), 0, false, ops.origin())),
+                _ => {
+                    let p2 = arg_usize(args, 2);
+                    if !ops.all_bounded() && line.iter().any(|x| x.is_infinite()) {
+                        return f64col(scaled_dma_ama(&data, p0, p1, p2, ops.origin()));
+                    }
+                    f64col(ma_typed(&line, p2, 0, false, ops.origin()))
+                }
             }
         }
 
@@ -385,6 +421,133 @@ pub(super) fn dispatch(
 fn oscillator_mas(data: &[f64], fast: (usize, usize), slow: (usize, usize), origin: usize) -> (Vec<f64>, Vec<f64>) {
     let ((fp, fm), (sp, sm)) = ind::oscillator_order(fast, slow);
     (ma_typed(data, fp, fm, true, origin), ma_typed(data, sp, sm, true, origin))
+}
+
+const COMPOSITE_DOWN: f64 = 1.0 / 1024.0;
+const COMPOSITE_UP: f64 = 1024.0;
+
+fn scale_finite(data: &[f64]) -> Vec<f64> {
+    data.iter().map(|&x| if x.is_finite() { x * COMPOSITE_DOWN } else { f64::NAN }).collect()
+}
+
+#[cold]
+#[inline(never)]
+fn scaled_oscillator_diff(
+    data: &[f64],
+    fast: (usize, usize),
+    slow: (usize, usize),
+    origin: usize,
+) -> Vec<f64> {
+    let scaled = scale_finite(data);
+    let (f, s) = oscillator_mas(&scaled, fast, slow, origin);
+    (0..data.len()).map(|i| (f[i] - s[i]) * COMPOSITE_UP).collect()
+}
+
+#[cold]
+#[inline(never)]
+fn scaled_macdext(
+    data: &[f64],
+    fast: (usize, usize),
+    slow: (usize, usize),
+    signal: (usize, usize),
+    histogram: bool,
+    origin: usize,
+) -> Vec<f64> {
+    let scaled = scale_finite(data);
+    let (f, s) = oscillator_mas(&scaled, fast, slow, origin);
+    let line: Vec<f64> = (0..data.len()).map(|i| f[i] - s[i]).collect();
+    let sig = ma_typed(&line, signal.0, signal.1, false, origin);
+    if histogram {
+        (0..line.len()).map(|i| (line[i] - sig[i]) * COMPOSITE_UP).collect()
+    } else {
+        sig.into_iter().map(|v| v * COMPOSITE_UP).collect()
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn scaled_dma_ama(data: &[f64], p0: usize, p1: usize, p2: usize, origin: usize) -> Vec<f64> {
+    let scaled = scale_finite(data);
+    let f = ma_typed(&scaled, p0, 0, true, origin);
+    let s = ma_typed(&scaled, p1, 0, true, origin);
+    let line: Vec<f64> = (0..data.len()).map(|i| f[i] - s[i]).collect();
+    ma_typed(&line, p2, 0, false, origin)
+        .into_iter()
+        .map(|v| v * COMPOSITE_UP)
+        .collect()
+}
+
+pub(crate) fn finite_ppo_in_place(
+    data: &[f64],
+    fast: &mut [f64],
+    slow: &[f64],
+    fast_stage: ind::MaStage,
+    slow_stage: ind::MaStage,
+    bounded: bool,
+    within_band: bool,
+) {
+    if within_band {
+        ind::percent_oscillator_in_place(fast, slow, bounded);
+        return;
+    }
+    let tiny = fast
+        .iter()
+        .zip(slow)
+        .any(|(&f, &s)| !f.is_nan() && !s.is_nan() && (f.abs() < f64::MIN_POSITIVE || s.abs() < f64::MIN_POSITIVE));
+    if !tiny {
+        ind::percent_oscillator_in_place(fast, slow, bounded);
+        return;
+    }
+    finite_ppo_repair(data, fast, slow, fast_stage, slow_stage);
+}
+
+#[cold]
+#[inline(never)]
+fn finite_ppo_repair(
+    data: &[f64],
+    fast: &mut [f64],
+    slow: &[f64],
+    fast_stage: ind::MaStage,
+    slow_stage: ind::MaStage,
+) {
+    for (row, (f, &s)) in fast.iter_mut().zip(slow).enumerate() {
+        let fv = *f;
+        *f = if !fv.is_nan() && !s.is_nan() && (fv.abs() < f64::MIN_POSITIVE || s.abs() < f64::MIN_POSITIVE) {
+            finite_ppo_tiny_row(data, row, fast_stage, slow_stage, fv, s)
+        } else {
+            ind::percent_oscillator::<false>(fv, s)
+        };
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn finite_ppo_tiny_row(
+    data: &[f64],
+    row: usize,
+    fast: ind::MaStage,
+    slow: ind::MaStage,
+    f: f64,
+    s: f64,
+) -> f64 {
+    let span = slow.lookback() + 1;
+    let win = &data[row + 1 - span..=row];
+    let Some(max_exp) = win
+        .iter()
+        .copied()
+        .filter(|&x| x != 0.0 && x.is_finite())
+        .map(volas_core::float::exponent)
+        .max()
+    else {
+        return ind::percent_oscillator::<false>(f, s);
+    };
+    if max_exp >= -900 {
+        return ind::percent_oscillator::<false>(f, s);
+    }
+    let shifted: Vec<f64> = win.iter().map(|&x| volas_core::float::shift(x, -max_exp)).collect();
+    let fu = fast.pass(&shifted, 0, &mut ()).and_then(|v| v.last().copied()).unwrap_or(f64::NAN);
+    let su = slow.pass(&shifted, 0, &mut ()).and_then(|v| v.last().copied()).unwrap_or(f64::NAN);
+    ind::percent_oscillator::<false>(fu, su)
 }
 
 #[cfg(test)]
