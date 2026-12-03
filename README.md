@@ -246,6 +246,8 @@ one identity (for example, `ema:2` and `EMA:02`). Column projections preserve
 labels and values and start a new computation series. See
 [derived frames](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#derived-frames). NumPy bool masks on either
 indexing axis respect positive and negative strides.
+DatetimeIndex partial-date selections raise `OverflowError` if either period
+endpoint is outside the nanosecond range. See [date label slicing](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#indexing--selection).
 Zero-column frames retain their row count. Range-based slicing keeps labels implicit,
 and operations that require row storage raise `MemoryError` if it cannot be reserved.
 

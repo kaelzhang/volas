@@ -558,6 +558,10 @@ corrupted. volas keeps datetime a distinct logical type (so it is never summed,
 averaged, or compared through the float funnel), with `NaT` as its missing value and
 a per-frame timezone that governs display and matching while storage stays UTC.
 
+Partial-date label slices and standalone year or month keys on a DatetimeIndex
+require both period endpoints to fit in `datetime64[ns]`. An out-of-range
+endpoint raises `OverflowError` in volas. See [indexing and selection](docs/pandas-compatibility.md#indexing--selection).
+
 The timezone lives on the **DatetimeIndex only** — a datetime **column** holds UTC
 instants and stores no zone (pandas attaches one to every datetime column). Every
 export that can state a zone states UTC: `to_pandas()` gives `datetime64[ns, UTC]`,

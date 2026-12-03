@@ -201,54 +201,22 @@ impl Tz {
     /// `[start, end)` instants and how many fields the text gives (1 for a year … 6 for a
     /// second). A day or longer starts like a calendar period ([`Tz::day_start`]); an
     /// hour, a minute or a second names a wall clock, which must be one real instant —
-    /// a DST gap or fold is no period. `None` for any other text (an exact label, a
-    /// fraction of a second, an offset, a gap / fold wall clock) and for a period outside
-    /// the datetime64[ns] range.
-    pub fn period_of_text(&self, text: &str) -> Option<(i64, i64, usize)> {
-        let text = text.trim();
-        let (date, time) = match text.split_once(['T', ' ']) {
-            Some((d, t)) => (d, Some(t)),
-            None => (text, None),
-        };
-        let digits = |t: &str, n: usize| -> Option<u32> {
-            (t.len() == n && t.bytes().all(|b| b.is_ascii_digit())).then(|| t.parse().ok()).flatten()
-        };
-        let mut fields: Vec<u32> = Vec::with_capacity(6);
-        for (i, part) in date.split('-').enumerate() {
-            // a date is at most year-month-day: a fourth dashed field is no period
-            if i == 3 {
-                return None;
-            }
-            fields.push(digits(part, if i == 0 { 4 } else { 2 })?);
-        }
-        if let Some(time) = time {
-            if fields.len() != 3 {
-                return None;
-            }
-            for part in time.split(':') {
-                fields.push(digits(part, 2)?);
-            }
-        }
-        let given = fields.len();
-        if given > 6 {
-            return None;
-        }
-        let at = |i: usize, default: u32| fields.get(i).copied().unwrap_or(default);
-        let start = Civil::new(at(0, 0) as i64, at(1, 1) as i64, at(2, 1) as i64,
-            at(3, 0) as i64, at(4, 0) as i64, at(5, 0) as i64, 0)?;
-        let end = match given {
-            1 => Civil::new(start.year() + 1, 1, 1, 0, 0, 0, 0)?,
-            2 => Civil::new(start.year() + i64::from(start.month() == 12), start.month() % 12 + 1, 1, 0, 0, 0, 0)?,
-            3 => start.checked_add_seconds(86_400)?,
-            4 => start.checked_add_seconds(3_600)?,
-            5 => start.checked_add_seconds(60)?,
-            _ => start.checked_add_seconds(1)?,
+    /// a DST gap or fold is no period. `Ok(None)` also covers other text and text
+    /// with more than `max_fields` fields. A period endpoint outside the
+    /// datetime64[ns] range returns an `Overflow` error.
+    pub fn period_of_text(&self, text: &str, max_fields: usize) -> Result<Option<(i64, i64, usize)>> {
+        let Some((start, end, given)) = civil_period_of_text(text, max_fields) else {
+            return Ok(None);
         };
         let first = match given {
-            1..=3 => self.localize_earliest(start).ok()?,
-            _ => self.localize(start).ok()?,
+            1..=3 => self.localize_earliest(start)?,
+            _ => match self.localize(start) {
+                Ok(ns) => ns,
+                Err(VolasError::Value(_)) => return Ok(None), // DST gap or fold
+                Err(err) => return Err(err),
+            },
         };
-        Some((first, self.localize_earliest(end).ok()?, given))
+        Ok(Some((first, self.localize_earliest(end)?, given)))
     }
 
     /// The first real instant of the local civil day `year-month-day` in this
@@ -334,6 +302,49 @@ pub(crate) fn parse_offset_seconds(s: &str) -> Option<i32> {
     }
     let [h, m, sec] = parts;
     (h < 24 && m < 60 && sec < 60).then_some(sign * (h * 3600 + m * 60 + sec))
+}
+
+fn civil_period_of_text(text: &str, max_fields: usize) -> Option<(Civil, Civil, usize)> {
+    let text = text.trim();
+    let (date, time) = match text.split_once(['T', ' ']) {
+        Some((d, t)) => (d, Some(t)),
+        None => (text, None),
+    };
+    let digits = |t: &str, n: usize| -> Option<u32> {
+        (t.len() == n && t.bytes().all(|b| b.is_ascii_digit())).then(|| t.parse().ok()).flatten()
+    };
+    let mut fields: Vec<u32> = Vec::with_capacity(6);
+    for (i, part) in date.split('-').enumerate() {
+        // a date is at most year-month-day
+        if i == 3 {
+            return None;
+        }
+        fields.push(digits(part, if i == 0 { 4 } else { 2 })?);
+    }
+    if let Some(time) = time {
+        if fields.len() != 3 {
+            return None;
+        }
+        for part in time.split(':') {
+            fields.push(digits(part, 2)?);
+        }
+    }
+    let given = fields.len();
+    if given > max_fields.min(6) {
+        return None;
+    }
+    let at = |i: usize, default: u32| fields.get(i).copied().unwrap_or(default);
+    let start = Civil::new(at(0, 0) as i64, at(1, 1) as i64, at(2, 1) as i64,
+        at(3, 0) as i64, at(4, 0) as i64, at(5, 0) as i64, 0)?;
+    let end = match given {
+        1 => Civil::new(start.year() + 1, 1, 1, 0, 0, 0, 0)?,
+        2 => Civil::new(start.year() + i64::from(start.month() == 12), start.month() % 12 + 1, 1, 0, 0, 0, 0)?,
+        3 => start.checked_add_seconds(86_400)?,
+        4 => start.checked_add_seconds(3_600)?,
+        5 => start.checked_add_seconds(60)?,
+        _ => start.checked_add_seconds(1)?,
+    };
+    Some((start, end, given))
 }
 
 /// Render `secs` east of UTC as `±HH<sep>MM`, plus `<sep>SS` when the offset is not

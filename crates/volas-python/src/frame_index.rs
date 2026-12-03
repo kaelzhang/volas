@@ -417,7 +417,7 @@ pub(crate) fn period_rows(key: &Bound<'_, PyAny>, labels: &Labels<'_>) -> PyResu
     let (IndexKind::Datetime(_, tz), Ok(text)) = (labels.index.kind(), key.extract::<String>()) else {
         return Ok(None);
     };
-    let Some((lo, hi, _)) = tz.period_of_text(&text).filter(|p| p.2 <= 2) else {
+    let Some((lo, hi, _)) = tz.period_of_text(&text, 2).map_err(pyerr)? else {
         return Ok(None);
     };
     let positions: Vec<usize> = labels
@@ -722,31 +722,25 @@ fn label_bounds(
                 Some(x) => Label::I64(x),
                 None => parse_label(&obj, index)?,
             },
-            // a partial date names a period: its first instant starts, its last stops
-            IndexKind::Datetime(_, tz)
-                if text && tz.period_of_text(&obj.extract::<String>()?).is_some() =>
-            {
-                let (start, end, _) = tz
-                    .period_of_text(&obj.extract::<String>()?)
-                    .expect("checked above");
-                Label::I64(if stop { end - 1 } else { start })
-            }
-            // text naming no instant (not a datetime, a DST gap / fold wall clock) cannot
-            // bound a datetime slice: a TypeError with the reason, as pandas raises
             IndexKind::Datetime(_, tz) if text => {
-                Label::I64(crate::convert::parse_ts_in_tz(&obj, tz).map_err(|e| {
-                    let py = obj.py();
-                    if e.is_instance_of::<pyo3::exceptions::PyValueError>(py) {
-                        PyTypeError::new_err(format!(
-                            "cannot slice a DatetimeIndex with {}: {}",
-                            obj.repr()
-                                .map_or_else(|_| "?".to_string(), |r| r.to_string()),
-                            e.value(py)
-                        ))
-                    } else {
-                        e
-                    }
-                })?)
+                let ns = match tz.period_of_text(&obj.extract::<String>()?, 6).map_err(pyerr)? {
+                    Some((start, end, _)) => if stop { end - 1 } else { start },
+                    // A string naming no instant cannot bound a datetime slice.
+                    None => crate::convert::parse_ts_in_tz(&obj, tz).map_err(|e| {
+                        let py = obj.py();
+                        if e.is_instance_of::<pyo3::exceptions::PyValueError>(py) {
+                            PyTypeError::new_err(format!(
+                                "cannot slice a DatetimeIndex with {}: {}",
+                                obj.repr()
+                                    .map_or_else(|_| "?".to_string(), |r| r.to_string()),
+                                e.value(py)
+                            ))
+                        } else {
+                            e
+                        }
+                    })?,
+                };
+                Label::I64(ns)
             }
             _ => parse_label(&obj, index)?,
         };

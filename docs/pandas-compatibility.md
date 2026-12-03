@@ -283,7 +283,13 @@ and a stop bound its last, so `df.loc['2024-01':'2024-02']` holds both whole mon
 single year or month key (`df.loc['2024-01']`, `s.loc['2024-01']`) selects its period's
 rows the same way, for reading and for writing (`df.loc['2024-01', 'x'] = 0`).
 Either is a contiguous selection, so cached directive columns continue on it (see
-[Derived frames](dataframe-api.md#derived-frames)). A **column** selection
+[Derived frames](dataframe-api.md#derived-frames)).
+
+Both period endpoints, including the exclusive end, must fit in `datetime64[ns]`
+in the index's time zone. An out-of-range endpoint raises `OverflowError` for
+`.loc` and `df[lo:hi]`. If assignment raises this error, the source data keeps its values.
+
+A **column** selection
 (`df[['close', 'ma:5']]`, `df.loc[:, cols]`) and a value transform (`fillna`, `abs`,
 `where`, …) give plain data columns, as pandas does: a cached directive column becomes
 its values and is never continued afterwards. `drop(axis=1)` only removes the columns it

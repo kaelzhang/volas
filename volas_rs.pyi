@@ -351,6 +351,7 @@ class SeriesILoc:
 
 @final
 class SeriesLoc:
+    """Label indexing. Partial-date periods with an out-of-range endpoint raise OverflowError."""
     @overload
     def __getitem__(self, key: slice, /) -> Series: ...
     # a year or month string on a DatetimeIndex selects its period's values
@@ -481,7 +482,9 @@ class DataFrame:
     @overload
     def __getitem__(self, key: str, /) -> Series: ...
     @overload
-    def __getitem__(self, key: slice, /) -> DataFrame: ...
+    def __getitem__(self, key: slice, /) -> DataFrame:
+        """Slice rows. Partial-date periods with an out-of-range endpoint raise OverflowError."""
+        ...
     @overload
     def __getitem__(self, key: _BoolMask | list[str], /) -> DataFrame: ...
     # See docs/indicator-inputs.md for intermediate overflow and underflow recovery.
@@ -630,7 +633,10 @@ class DataFrameILoc:
 
 @final
 class DataFrameLoc:
-    """Label indexing; either tuple axis accepts a one-dimensional bool mask."""
+    """Label indexing. Either tuple axis accepts a one-dimensional bool mask.
+
+    Partial-date periods with an out-of-range endpoint raise OverflowError before assignment.
+    """
     @overload
     def __getitem__(self, key: slice | _BoolMask | list[Any], /) -> DataFrame: ...
     @overload
