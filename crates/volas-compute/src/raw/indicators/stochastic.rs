@@ -532,10 +532,10 @@ pub fn stoch_state(
     if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
     let (first, second) = stoch_stages(stages)?;
     let n = close.len();
-    if !first.can_capture(n) || second.is_some_and(|ma| !ma.can_capture(n)) { return None; }
-    let mut init = first.initial(origin);
+    if fastk_period == 0 { return None; }
+    let mut init = first.initial(n, origin)?;
     if let Some(second) = second {
-        init.extend(second.chained_initial(origin));
+        init.extend(second.chained_initial(n, origin)?);
     }
     crate::guard::state_after(init, n, |row, prev, next| {
         stoch_step(high, low, close, fastk_period, stages, row, prev, next)

@@ -530,6 +530,7 @@ pub fn cmf_state(
     n: usize,
     origin: usize,
 ) -> Option<Vec<f64>> {
+    if n == 0 { return None; }
     if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return None; }
     state_after(Slide::<1>::initial(origin).repeat(2), close.len(), |row, prev, next| {
         cmf_step(high, low, close, volume, n, row, prev, next)

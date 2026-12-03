@@ -164,7 +164,7 @@ volas_core::fma_dispatch! {
 pub fn trima_pass[S: crate::pass::StateSink](data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
     let n = data.len();
     let mut out = vec![f64::NAN; n];
-    if period == 0 || period > n {
+    if period == 0 || period > n || origin.checked_add(n).is_none() {
         return out;
     }
     // Skip a leading-NaN warm-up prefix (see `wma`).

@@ -63,7 +63,24 @@ fn check(
     state: impl Fn(usize) -> Option<Vec<f64>>,
     step: impl Fn(usize, &[f64], &mut [f64]) -> Option<f64>,
 ) {
-    for k in [0, 1, 5, 37, 80, N - 1] {
+    check_from(what, full, 0, state, step);
+}
+
+/// A ring-backed capture starts once the history can hold the ring.
+fn check_from(
+    what: &str,
+    full: &[f64],
+    first: usize,
+    state: impl Fn(usize) -> Option<Vec<f64>>,
+    step: impl Fn(usize, &[f64], &mut [f64]) -> Option<f64>,
+) {
+    for (k, value) in full.iter().enumerate().take(first) {
+        assert!(state(k).is_none(), "{what}: captured before the ring fits at {k}");
+        assert!(value.is_nan(), "{what}: emitted before the ring fits at {k}");
+    }
+    let mut starts = vec![first];
+    starts.extend([0, 1, 5, 37, 80, N - 1].into_iter().filter(|&k| k > first));
+    for k in starts {
         let mut prev = state(k).unwrap_or_else(|| panic!("{what}: no state at {k}"));
         let mut next = prev.clone();
         for (row, &want) in full.iter().enumerate().skip(k) {
@@ -139,9 +156,10 @@ fn every_accumulating_kernel_resumes_bit_exactly() {
                 |k| ind::vwma_state(&c[..k], &v[..k], 6, origin),
                 |r, s, n| ind::vwma_step(c, v, 6, r, s, n),
             );
-            check(
+            check_from(
                 &tag("hma"),
                 &ind::hma(c, 9, origin),
+                3,
                 |k| ind::hma_state(&c[..k], 9, origin),
                 |r, s, n| ind::hma_step(c, 9, r, s, n),
             );
@@ -317,9 +335,10 @@ fn every_accumulating_kernel_resumes_bit_exactly() {
                     None => ind::dkx(o, h, l, c, origin),
                     Some(m) => ind::dkx_ma(o, h, l, c, m, origin),
                 };
-                check(
+                check_from(
                     &tag("dkx"),
                     &full,
+                    ma.unwrap_or(0),
                     |k| ind::dkx_state(&o[..k], &h[..k], &l[..k], &c[..k], ma, origin),
                     |r, s, n| ind::dkx_step(o, h, l, c, ma, r, s, n),
                 );
@@ -349,9 +368,10 @@ fn every_accumulating_kernel_resumes_bit_exactly() {
                         ind::trima(&full, p, origin)
                     };
                 }
-                check(
+                check_from(
                     &tag("stoch"),
                     &full,
+                    stages.get(1).map_or(0, |stage| stage.0),
                     |k| ind::stoch_state(&h[..k], &l[..k], &c[..k], 5, &stages, origin),
                     |r, s, n| ind::stoch_step(h, l, c, 5, &stages, r, s, n),
                 );
@@ -494,7 +514,7 @@ fn stage_selector_boundary_preserves_identity_values_and_state() {
     let bits = |s: &[f64]| s.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
     for selector in 0..=9 {
         let stage = MaStage::new(1, selector).unwrap();
-        let (mut state, mut reference) = (stage.initial(0), sma.initial(0));
+        let (mut state, mut reference) = (stage.initial(data.len(), 0).unwrap(), sma.initial(data.len(), 0).unwrap());
         for row in 0..data.len() {
             let (mut next, mut want) = (state.clone(), reference.clone());
             let got = stage.step(row, |i| data[i], &state, &mut next).unwrap();

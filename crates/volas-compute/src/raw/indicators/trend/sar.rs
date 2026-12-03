@@ -122,8 +122,7 @@ pub fn sar_resume_with(
     out: &mut Vec<f64>,
     bounded: bool,
 ) -> Option<Vec<f64>> {
-    if high.len() != low.len() { return None; }
-    if from < 2 {
+    if high.len() != low.len() || from < 2 || from > high.len() {
         return None;
     }
     let af_init = acceleration.min(maximum);
@@ -508,8 +507,7 @@ pub fn sarext_resume_with(
     out: &mut Vec<f64>,
     bounded: bool,
 ) -> Option<Vec<f64>> {
-    if high.len() != low.len() { return None; }
-    if from < 2 {
+    if high.len() != low.len() || from < 2 || from > high.len() {
         return None;
     }
     let p = SarextParams::new(
@@ -717,7 +715,7 @@ pub fn sar_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if row < 2 || row >= high.len() || row >= low.len() {
+    if high.len() != low.len() || row < 2 || row >= high.len() {
         return None;
     }
     let (Ok(st), Ok(out)) = (<[f64; 6]>::try_from(state), <&mut [f64; 6]>::try_from(next)) else {
@@ -746,7 +744,7 @@ pub fn sarext_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if row < 2 || row >= high.len() || row >= low.len() {
+    if high.len() != low.len() || row < 2 || row >= high.len() {
         return None;
     }
     let (Ok(st), Ok(out)) = (<[f64; 7]>::try_from(state), <&mut [f64; 7]>::try_from(next)) else {

@@ -212,9 +212,8 @@ pub(crate) fn wilder_last(data: &[f64], period: usize) -> Option<f64> {
 /// loop lets the out-of-order core overlap the two dependency chains (ILP) —
 /// roughly the cost of one EMA, not two — and emits the difference directly (no
 /// intermediate `fast` / `slow` arrays, no separate subtraction pass).
-/// Bit-identical to two [`ema_seeded`] calls minus each other. Requires `fast <= slow`
-/// (the fast EMA seeds no later than the slow one): its callers order the periods by
-/// TA-Lib's rule first (`indicators::oscillator_order`).
+/// Bit-identical to two [`ema_seeded`] calls minus each other for `fast <= slow`.
+/// A zero period or `fast > slow` yields NaN at every row.
 #[inline]
 pub fn ema_diff_seeded(data: &[f64], fast: usize, slow: usize) -> Vec<f64> {
     let out = ema_diff_with::<false>(data, fast, slow);
@@ -231,10 +230,9 @@ fn ema_diff_tested(data: &[f64], fast: usize, slow: usize) -> Vec<f64> {
 #[inline(always)]
 fn ema_diff_with<const TESTED: bool>(data: &[f64], fast: usize, slow: usize) -> Vec<f64> {
     let ema = |prev: f64, x: f64, k: f64| if TESTED { smoothing::ema(prev, x, k) } else { smoothing::ema_plain(prev, x, k) };
-    debug_assert!(fast <= slow, "ema_diff_seeded needs fast <= slow, got {fast} > {slow}");
     let n = data.len();
     let mut out = vec![f64::NAN; n];
-    if fast == 0 || slow == 0 || n == 0 {
+    if fast == 0 || fast > slow || n == 0 {
         return out;
     }
     let kf = smoothing::ema_k(fast);
@@ -293,11 +291,10 @@ pub fn ema_seeded(data: &[f64], period: usize) -> Vec<f64> {
 
 /// The warm-up of `S` SMA-seeded smoothers in cascade — each stage's input is the
 /// previous stage's output; stage `j` SMA-seeds over the first `period` present values it
-/// sees (its predecessor's, from that one's seed), so it seeds `j·(period−1)` rows after
-/// the first present input — stepped with `step` (one of [`smoothing`]'s). Returns
-/// `(lookback, stages)` at the first row where all `S` are seeded, `lookback = start +
-/// S·(period−1)` (`start` = the first present input, after a leading-NaN warm-up of a
-/// derived input), or `None` if they never are. The one warm-up of every cascade — TRIX,
+/// sees (its predecessor's, from that one's seed), stepped with `step`. Returns
+/// the first row at which all `S` stages are seeded, or `None` if any seed is
+/// incomplete. On complete input the stages seed `S·(period−1)` rows after the
+/// leading NaN prefix. The one warm-up of every cascade — TRIX,
 /// DEMA, TEMA, T3 — and of their captured states.
 pub(crate) fn cascade_warmup<const S: usize>(
     data: &[f64],
@@ -320,7 +317,7 @@ pub(crate) fn cascade_warmup<const S: usize>(
     let mut wide: [Option<Wide>; S] = [None; S];
     let mut cnt = [0usize; S];
     let mut seeded = [false; S];
-    for &raw in &data[..=lookback] {
+    let mut seed_row = |raw| {
         let mut x = raw;
         for s in 0..S {
             if seeded[s] {
@@ -349,8 +346,15 @@ pub(crate) fn cascade_warmup<const S: usize>(
                 x = f64::NAN;
             }
         }
-    }
-    Some((lookback, e))
+        seeded[S - 1]
+    };
+    let seeded_at_lookback = data[start..=lookback].iter().copied().fold(false, |_, raw| seed_row(raw));
+    let end = if seeded_at_lookback {
+        lookback
+    } else {
+        lookback + 1 + data[lookback + 1..].iter().copied().position(seed_row)?
+    };
+    Some((end, e))
 }
 
 /// Advance an `S`-deep cascade one bar from the carried stage vector `e`, each stage
@@ -938,12 +942,10 @@ mod tests {
         assert_eq!(bits(&got[..4]), bits(&clean[..4]));
     }
 
-    /// The periods out of order break `ema_diff_seeded`'s precondition (its callers order
-    /// them first), caught in a debug build.
     #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "fast <= slow")]
     fn ema_diff_seeded_rejects_a_fast_period_longer_than_the_slow() {
-        let _ = ema_diff_seeded(&[3.0, 1.5, 4.25, 2.0, 5.5], 5, 2);
+        let out = ema_diff_seeded(&[3.0, 1.5, 4.25, 2.0, 5.5], 5, 2);
+        assert_eq!(out.len(), 5);
+        assert!(out.iter().all(|x| x.is_nan()));
     }
 }

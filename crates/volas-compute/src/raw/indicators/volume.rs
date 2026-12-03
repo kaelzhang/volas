@@ -206,7 +206,7 @@ pub fn adosc_resume(
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return None; }
-    if fast == 0 || slow == 0 { return None; }
+    if fast == 0 || slow == 0 || from == 0 || from > close.len() { return None; }
     let state: &[f64; 4] = state.try_into().ok()?;
     let mut a = Adosc(Scaled::from_state(state)?);
     let weights = adosc_weights(fast, slow);

@@ -41,7 +41,7 @@ fn mfi_pass_rows<const BANDED: bool, S: crate::pass::StateSink>(high: &[f64], lo
         return Vec::new();
     }
     let n = close.len();
-    if period == 0 || period >= n {
+    if period == 0 || period >= n || origin.checked_add(n - 1).is_none() {
         return vec![f64::NAN; n];
     }
     // Single-write: NaN warm-up `[0, period)`, valid region written once via
@@ -66,25 +66,37 @@ fn mfi_pass_rows<const BANDED: bool, S: crate::pass::StateSink>(high: &[f64], lo
     let flow_limit = crate::range::fit(period) * (f64::MAX / 128.0);
     let flow_span = flow_limit.to_bits() - f64::MIN_POSITIVE.to_bits();
     let mut clean = BANDED || prev_tp.is_finite();
-    // Warm up the first window — bars `1..=period` fill ring slots `0..period`.
-    let mut i = 1usize;
-    while i <= period {
-        let tp = (unsafe { *high.get_unchecked(i) }
-            + unsafe { *low.get_unchecked(i) }
-            + unsafe { *close.get_unchecked(i) })
-            / 3.0;
-        // Match TA-Lib's signed-flow branch shape; on real price series adjacent
-        // typical-price direction is predictable enough to beat boolean-to-float masks.
-        let volume = unsafe { *volume.get_unchecked(i) };
-        let flow = observed_flow::<BANDED>(tp, volume, flow_span, &mut clean);
-        let signed = signed_flow_terms(tp, prev_tp, flow);
-        ring[i - 1] = signed;
-        for (sum, value) in sums.iter_mut().zip(signed) {
-            sum.add(value);
+    // Warm up in spans ending at requested snapshots, including the first bar,
+    // which has no flow. The value-only path warms the entire first window at once.
+    let mut warm = |rows: std::ops::Range<usize>, sums: &mut [Csum; 2], prev_tp: &mut f64, clean: &mut bool| {
+        for i in rows {
+            let tp = (unsafe { *high.get_unchecked(i) }
+                + unsafe { *low.get_unchecked(i) }
+                + unsafe { *close.get_unchecked(i) })
+                / 3.0;
+            // Match TA-Lib's signed-flow branch shape; on real price series adjacent
+            // typical-price direction is predictable enough to beat boolean-to-float masks.
+            let volume = unsafe { *volume.get_unchecked(i) };
+            let flow = observed_flow::<BANDED>(tp, volume, flow_span, clean);
+            let signed = signed_flow_terms(tp, *prev_tp, flow);
+            ring[i - 1] = signed;
+            for (sum, value) in sums.iter_mut().zip(signed) {
+                sum.add(value);
+            }
+            *prev_tp = tp;
         }
-        prev_tp = tp;
-        i += 1;
+    };
+    let mut from = 1;
+    if S::CAPTURE {
+        let mut end = states.next_end(1, n).clamp(1, n);
+        while end <= period {
+            warm(from..end, &mut sums, &mut prev_tp, &mut clean);
+            states.record(end - 1, n, |out| Slide::append_components(out, sums, 0, origin + (end - 1)));
+            from = end;
+            end = states.next_end(from + 1, n).clamp(from + 1, n);
+        }
     }
+    warm(from..period + 1, &mut sums, &mut prev_tp, &mut clean);
     // Re-anchor from the ring: the window's flows, oldest (slot `oldest`) first.
     if !sums.iter().all(Csum::is_exact) {
         mfi_reanchor(&mut clean, &mut sums, &ring, 0);
@@ -96,7 +108,7 @@ fn mfi_pass_rows<const BANDED: bool, S: crate::pass::StateSink>(high: &[f64], lo
     while from < n {
         let end = states.next_end(from + 1, n).clamp(from + 1, n);
         running = mfi_span::<BANDED>(running, [high, low, close, volume], flow_span, from..end);
-        states.record(end - 1, n, |out| Slide::append_components(out, running.sums, 0, origin + end - 1));
+        states.record(end - 1, n, |out| Slide::append_components(out, running.sums, 0, origin + (end - 1)));
         from = end;
     }
     if running.clean && running.sums.iter().all(|sum| sum.value().is_finite()) {
@@ -114,10 +126,19 @@ fn mfi_nonfinite<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[
     // exist for bars `1..n`; flow `j` is bar `j + 1`'s.
     let flow = |j: usize| mfi_flow(high, low, close, volume, j);
     let mut out = crate::buf::OutBuf::warmup(n, period);
-    let mut child = states.shifted(1);
-    crate::guard::window_sums_pass(n - 1, period, Order::DropAdd, origin, flow, |j, s| out.set(j + 1, mfi_settled([high, low, close, volume], period, j, mfi_value::<false>(s))), &mut child);
-    child.restore_offset(1);
-    *states = child;
+    let mut slide = Slide::<2>::at(origin);
+    states.record(0, n, |out| slide.append_state(out));
+    for j in 0..n - 1 {
+        let sums = match slide.row(Order::DropAdd, period, j, |i| all_finite(flow(i))) {
+            Window::Partial => None,
+            Window::Sums(sums) => Some(sums.map(|sum| sum.value())),
+            Window::Bad => Some(own_sums(j + 1 - period..=j, flow)),
+        };
+        if let Some(sums) = sums {
+            out.set(j + 1, mfi_settled([high, low, close, volume], period, j, mfi_value::<false>(sums)));
+        }
+        states.record(j + 1, n, |out| slide.append_state(out));
+    }
     out.finish()
 }
 
@@ -283,6 +304,7 @@ pub fn mfi_state(
     origin: usize,
 ) -> Option<Vec<f64>> {
     if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return None; }
+    if period == 0 { return None; }
     state_after(Slide::<2>::initial(origin), close.len(), |row, prev, next| {
         mfi_step(high, low, close, volume, period, row, prev, next)
     })

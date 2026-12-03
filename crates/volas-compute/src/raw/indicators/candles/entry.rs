@@ -20,6 +20,7 @@ fn detect<const CLEAN: bool>(
     plain: impl Fn(Bars<'_, f64>, usize) -> Vec<f64>,
     wide: impl Fn(Bars<'_, WidePrice>, usize) -> Vec<f64>,
 ) -> Vec<f64> {
+    if !super::super::same_len(&bars) { return Vec::new(); }
     let factor = if penetration.is_finite() { penetration.abs().max(1.0) } else { 1.0 };
     let low_factor = if penetration == 0.0 || !penetration.is_finite() { 1.0 } else { penetration.abs().min(1.0) };
     let mut out = check_range(bars, reach, origin, PRICE_FLOOR / low_factor..=SUM_LIMIT / factor, &plain, &wide);
@@ -44,6 +45,7 @@ fn check_range(
     wide: &dyn Fn(Bars<'_, WidePrice>, usize) -> Vec<f64>,
 ) -> Vec<f64> {
     let n = bars[3].len();
+    if origin.checked_add(n).is_none() { return vec![f64::NAN; n]; }
     let mut risks = (0..n).filter(|&i| bars.iter().any(|x| {
         let price = x[i].abs();
         price != 0.0 && price.is_finite() && !band.contains(&price)
@@ -118,8 +120,12 @@ macro_rules! candle_resolve {
         fn finite(o: &[f64], h: &[f64], l: &[f64], c: &[f64], origin: usize) -> Vec<f64> {
             candle_entry!(@plain true, $kernel, $reach, o, h, l, c, origin)
         }
+        fn bounded(o: &[f64], h: &[f64], l: &[f64], c: &[f64], origin: usize) -> Vec<f64> {
+            if !super::super::same_len(&[o, h, l, c]) { return Vec::new(); }
+            $kernel(o, h, l, c, origin)
+        }
         CandlePattern::Plain(match $fact {
-            Some(InputFact::WithinBand) => $kernel,
+            Some(InputFact::WithinBand) => bounded,
             Some(InputFact::Bounded | InputFact::Finite) => finite,
             _ => $entry,
         })
@@ -129,6 +135,7 @@ macro_rules! candle_resolve {
             candle_entry!(@pen true, $kernel, $reach, o, h, l, c, pen, origin)
         }
         fn bounded(o: &[f64], h: &[f64], l: &[f64], c: &[f64], pen: f64, origin: usize) -> Vec<f64> {
+            if !super::super::same_len(&[o, h, l, c]) { return Vec::new(); }
             if pen == 0.0 || (INPUT_MAGNITUDE_FLOOR..=INPUT_MAGNITUDE_LIMIT).contains(&pen.abs()) {
                 $kernel(o, h, l, c, pen, origin)
             } else {

@@ -675,6 +675,7 @@ pub fn ichimoku_with(
     line: IchimokuLine,
     complete: bool,
 ) -> Vec<f64> {
+    if !super::same_len(&[high, low, close]) { return Vec::new(); }
     let midpoint = |period| super::midprice(high, low, period);
     match line {
         IchimokuLine::Tenkan => midpoint(tenkan),

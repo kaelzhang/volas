@@ -270,7 +270,7 @@ fn append_tails(pass: &mut KernelPass, values: &[f64], reach: usize) -> Option<(
 }
 
 fn stage(stage: ind::MaStage, data: &[f64], origin: usize, marks: &[usize]) -> Option<KernelPass> {
-    let mut states = volas_compute::pass::States { marks: marks.iter().copied().filter(|&end| end > 0).collect(), points: volas_compute::pass::KernelPoints::with_capacity(marks.len()), ..Default::default() };
+    let mut states = volas_compute::pass::States::with_marks(marks.to_vec());
     let values = stage.pass(data, origin, &mut states)?;
     Some(KernelPass { values, after: states.after?, before: states.before?, points: states.points })
 }

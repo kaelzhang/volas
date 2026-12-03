@@ -15,7 +15,8 @@ pub fn aroon_up(high: &[f64], low: &[f64], period: usize) -> Vec<f64> {
 }
 
 /// Aroon over inputs whose missing-value fact is already known.
-pub fn aroon_up_with(high: &[f64], _low: &[f64], period: usize, complete: bool) -> Vec<f64> {
+pub fn aroon_up_with(high: &[f64], low: &[f64], period: usize, complete: bool) -> Vec<f64> {
+    if high.len() != low.len() { return Vec::new(); }
     aroon_line::<true>(high, period, complete)
 }
 
@@ -26,7 +27,8 @@ pub fn aroon_down(high: &[f64], low: &[f64], period: usize) -> Vec<f64> {
 }
 
 /// Aroon over inputs whose missing-value fact is already known.
-pub fn aroon_down_with(_high: &[f64], low: &[f64], period: usize, complete: bool) -> Vec<f64> {
+pub fn aroon_down_with(high: &[f64], low: &[f64], period: usize, complete: bool) -> Vec<f64> {
+    if high.len() != low.len() { return Vec::new(); }
     aroon_line::<false>(low, period, complete)
 }
 

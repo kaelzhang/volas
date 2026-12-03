@@ -391,7 +391,7 @@ pub fn vwma_pass_with(close: &[f64], volume: &[f64], period: usize, origin: usiz
 
 fn vwma_rows<const BANDED: bool>(close: &[f64], volume: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
     let n = close.len();
-    if period == 0 || period > n {
+    if period == 0 || period > n || origin.checked_add(n).is_none() {
         return vec![f64::NAN; n];
     }
     let mut out = crate::buf::OutBuf::warmup(n, period - 1);
@@ -694,6 +694,16 @@ pub(crate) fn wma_initial() -> Vec<f64> {
     WMA_INITIAL.to_vec()
 }
 
+pub(super) fn read_wma_state(state: &[f64]) -> Option<(Csum, Csum, usize, usize)> {
+    let [sum, sum_error, weighted, weighted_error, bad, seen] = *<&[f64; WMA_STATE]>::try_from(state).ok()?;
+    Some((
+        Csum::from_state(&[sum, sum_error])?,
+        Csum::from_state(&[weighted, weighted_error])?,
+        crate::guard::decode_state_count(bad)?,
+        crate::guard::decode_state_count(seen)?,
+    ))
+}
+
 volas_core::fma_dispatch! {
 /// One row of [`wma`] over the series `term` (the careful [`wma_with`] loop, its
 /// leading-NaN skip included), from `state` into `next`.
@@ -701,9 +711,7 @@ pub(crate) fn wma_row(period: usize, row: usize, term: &impl Fn(usize) -> f64, s
     // Every caller (`MaStage::step`, the HMA / DKX / Coppock steps) checks both lengths.
     debug_assert!(state.len() == WMA_STATE && next.len() == WMA_STATE);
     if period == 0 { return None; }
-    let mut sum = Csum::from_state(&state[..2])?;
-    let mut wsum = Csum::from_state(&state[2..4])?;
-    let (mut bad, seen) = (crate::guard::decode_state_count(state[4])?, crate::guard::decode_state_count(state[5])?);
+    let (mut sum, mut wsum, mut bad, seen) = read_wma_state(state)?;
     if !crate::guard::holds_window(row, seen, period) {
         return None;
     }
@@ -791,6 +799,7 @@ pub fn ma_step(
 
 /// [`vwma`]'s state (row 0 at absolute position `origin`): the [`Slide`] of `[Σc·v, Σv]`.
 pub fn vwma_state(close: &[f64], volume: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
+    if period == 0 { return None; }
     if close.len() != volume.len() { return None; }
     state_after(Slide::<2>::initial(origin), close.len(), |row, prev, next| {
         vwma_step(close, volume, period, row, prev, next)
@@ -834,7 +843,7 @@ fn hma_state_len(period: usize) -> usize {
 
 /// [`hma`]'s state after the rows of `close` (row 0 at absolute position `origin`).
 pub fn hma_state(close: &[f64], period: usize, _origin: usize) -> Option<Vec<f64>> {
-    if period < 2 {
+    if period < 2 || hma_parts(period).1 > close.len() {
         return None;
     }
     let mut init = [wma_initial(), wma_initial(), wma_initial()].concat();
@@ -877,6 +886,7 @@ pub fn hma_step(
 
 /// [`bbi`]'s state: the four SMAs of close (row 0 at absolute position `origin`).
 pub fn bbi_state(close: &[f64], a: usize, b: usize, c: usize, d: usize, origin: usize) -> Option<Vec<f64>> {
+    if [a, b, c, d].contains(&0) { return None; }
     state_after(Slide::<1>::initial(origin).repeat(4), close.len(), |row, prev, next| {
         bbi_step(close, a, b, c, d, row, prev, next)
     })
@@ -936,7 +946,7 @@ mod tests {
     #[test]
     fn wma_prefix_anchors_and_fallback_states_match_the_row_owner() {
         for data in [vec![f64::NAN; 8], vec![f64::NAN, f64::NAN, f64::NAN, f64::NAN, 2.0, 3.0, f64::INFINITY, 4.0]] {
-            let mut states = crate::pass::States { marks: vec![2, 4, 6], ..Default::default() };
+            let mut states = crate::pass::States::with_marks(vec![2, 4, 6]);
             wma_pass(&data, 2, 0, &mut states);
             let expected = |end| state_after(wma_initial(), end, |row, prev, next| {
                 wma_row(2, row, &|j| data[j], prev, next)

@@ -20,10 +20,7 @@ fn stochrsi_state_storage_is_bounded_by_its_rows() {
 fn an_unmet_recursive_average_does_not_publish_a_period_sized_state() {
     for matype in [1, 3, 4, 6, 8] {
         let stage = MaStage::new(PERIOD, matype).unwrap();
-        let mut states = States {
-            marks: vec![5],
-            ..States::default()
-        };
+        let mut states = States::with_marks(vec![5]);
         let values = stage.pass(&CLOSE, 0, &mut states).unwrap();
         assert_eq!(values.len(), CLOSE.len());
         assert!(values.iter().all(|x| x.is_nan()));
@@ -59,4 +56,39 @@ fn smi_capture_does_not_allocate_an_unmet_recursive_seed() {
             "{d}, {signal:?}"
         );
     }
+}
+
+#[test]
+fn short_histories_do_not_allocate_period_sized_state() {
+    let c = &CLOSE[..3];
+    let period = 8192;
+    let captures = [
+        (
+            "stoch",
+            ind::stoch_state(c, c, c, 3, &[(3, 0), (period, 0)], 0),
+        ),
+        ("dkx", ind::dkx_state(c, c, c, c, Some(period), 0)),
+        ("hma", ind::hma_state(c, period, 0)),
+    ];
+    let allocated: Vec<_> = captures
+        .into_iter()
+        .filter_map(|(name, v)| v.map(|v| (name, v.capacity())))
+        .collect();
+    assert!(allocated.is_empty(), "{allocated:?}");
+}
+
+#[test]
+fn stage_initializers_respect_the_available_rows() {
+    let rows = CLOSE.len();
+    let ema = MaStage::ema(8192);
+    let sma = MaStage::new(8192, 0).unwrap();
+    let unused = [ema.initial(rows, 0), sma.chained_initial(rows, 0)];
+    assert!(
+        unused.iter().all(Option::is_none),
+        "cannot capture a seed or ring on {rows} rows: {:?}",
+        unused
+            .iter()
+            .map(|state| state.as_ref().map(Vec::len))
+            .collect::<Vec<_>>()
+    );
 }

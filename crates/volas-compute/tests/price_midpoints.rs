@@ -18,10 +18,14 @@ fn channel_midpoints_stay_finite_at_both_price_extremes() {
 }
 
 #[test]
-fn midprice_keeps_the_high_extent_when_the_low_input_is_shorter() {
-    let out = ind::midprice(&[2.0, 4.0, 3.0, 8.0], &[1.0, 3.0], 2);
+fn midprice_rejects_unequal_high_and_low_extents() {
+    let high = [2.0, 4.0, 3.0, 8.0];
+    let low = [1.0, 3.0];
+    assert!(ind::midprice(&high, &low, 2).is_empty());
+    assert!(ind::midprice(&low, &high, 2).is_empty());
+    let out = ind::midprice(&high[..2], &low, 2);
     assert!(out[0].is_nan());
-    assert_eq!(out[1..], [2.5, 4.0, 8.0]);
+    assert_eq!(out[1..], [2.5]);
 }
 
 #[test]

@@ -193,7 +193,7 @@ fn a_stage_seed_from_missing_carried_inputs_declines_without_writing() {
     let mut declined = 0;
     for matype in [1, 3, 4, 6, 7, 8] {
         let stage = ind::MaStage::new(3, matype).unwrap();
-        let mut state = stage.initial(0);
+        let mut state = stage.initial(stage.lookback() + 1, 0).unwrap();
         let carried = stage.carried_inputs();
         let at = state.len() - carried;
         state[0] = (carried - 2) as f64; // one row short of the seed

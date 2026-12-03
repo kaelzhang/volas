@@ -2,11 +2,11 @@
 use crate::range;
 use crate::raw::indicators::MaStage;
 
-fn initial(d: usize, signal: Option<usize>) -> Vec<f64> {
+fn initial(d: usize, signal: Option<usize>, rows: usize) -> Option<Vec<f64>> {
     let mut state = Vec::new();
-    for p in std::iter::repeat_n(d, 4).chain(signal) { state.extend(MaStage::ema(p).initial(0)); }
+    for p in std::iter::repeat_n(d, 4).chain(signal) { state.extend(MaStage::ema(p).initial(rows, 0)?); }
     state.push(0.0); // both price cascades share a scale; the signal is unitless
-    state
+    Some(state)
 }
 
 /// Capture by feeding the identical HH/LL-derived inputs from row `k-1`. Each EMA
@@ -19,7 +19,7 @@ pub fn stoch_momentum_final_state(high: &[f64], low: &[f64], close: &[f64], k: u
     {
         return None;
     }
-    crate::guard::state_after(initial(d, signal), n, |row, prev, next| {
+    crate::guard::state_after(initial(d, signal, n)?, n, |row, prev, next| {
         step(high, low, close, k, d, signal, row, prev, next)
     })
 }
@@ -255,27 +255,29 @@ pub fn stoch_momentum_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[
         }
         return wide_series(&hh, &ll, close, d, signal, states);
     }
-    let ema = MaStage::ema(d);
-    let (mut a, mut b, mut c, mut e) = (states.child(), states.child(), states.child(), states.child());
-    let a_values = ema.pass(&rdiff, 0, &mut a).expect("EMA stage");
-    let mut values = ema.pass(&a_values, 0, &mut b).expect("EMA stage");
-    let c_values = ema.pass(&diff, 0, &mut c).expect("EMA stage");
-    let denominator = ema.pass(&c_values, 0, &mut e).expect("EMA stage");
-    for (numerator, width) in values.iter_mut().zip(denominator) {
-        *numerator = ratio(*numerator, width);
-    }
-    if let Some(p) = signal {
-        let mut s = states.child();
-        values = MaStage::ema(p).pass(&values, 0, &mut s).expect("EMA stage");
-        states.compose(n, &[&a, &b, &c, &e, &s], |_, out| out.push(0.0));
-    } else { states.compose(n, &[&a, &b, &c, &e], |_, out| out.push(0.0)); }
-    values
+    (|| {
+        let ema = MaStage::ema(d);
+        let (mut a, mut b, mut c, mut e) = (states.child(), states.child(), states.child(), states.child());
+        let a_values = ema.pass(&rdiff, 0, &mut a)?;
+        let mut values = ema.pass(&a_values, 0, &mut b)?;
+        let c_values = ema.pass(&diff, 0, &mut c)?;
+        let denominator = ema.pass(&c_values, 0, &mut e)?;
+        for (numerator, width) in values.iter_mut().zip(denominator) {
+            *numerator = ratio(*numerator, width);
+        }
+        if let Some(p) = signal {
+            let mut s = states.child();
+            values = MaStage::ema(p).pass(&values, 0, &mut s)?;
+            states.compose(n, &[&a, &b, &c, &e, &s], |_, out| out.push(0.0));
+        } else { states.compose(n, &[&a, &b, &c, &e], |_, out| out.push(0.0)); }
+        Some(values)
+    })().unwrap_or_else(|| vec![f64::NAN; n])
 }
 
 #[cold]
 #[inline(never)]
 fn wide_series(hh: &[f64], ll: &[f64], close: &[f64], d: usize, signal: Option<usize>, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
-    let mut state = initial(d, signal);
+    let Some(mut state) = initial(d, signal, close.len()) else { return vec![f64::NAN; close.len()]; };
     let mut next = state.clone();
     (0..close.len()).map(|row| {
         let prices = [close[row], hh[row], ll[row]];

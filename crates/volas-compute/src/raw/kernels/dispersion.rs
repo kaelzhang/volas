@@ -123,7 +123,7 @@ volas_core::fma_dispatch! {
 fn rolling_mean_std_each(data: &[f64], period: usize, ddof: usize, origin: usize, states: &mut impl crate::pass::StateSink, emit: impl FnMut(usize, f64, f64)) {
     let mut emit = emit;
     let n = data.len();
-    if period == 0 || period > n || period <= ddof {
+    if period == 0 || period > n || period <= ddof || origin.checked_add(n).is_none() {
         return;
     }
     let p = period as f64;

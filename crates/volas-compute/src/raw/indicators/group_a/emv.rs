@@ -133,6 +133,7 @@ fn emv_wide(bar: [f64; 5], distance: f64, scaled_volume: f64, box_size: f64, val
 
 /// [`emv`]'s state after the rows: its SMA's.
 pub fn emv_state(high: &[f64], low: &[f64], volume: &[f64], n: usize, origin: usize) -> Option<Vec<f64>> {
+    if n == 0 { return None; }
     if !crate::raw::indicators::same_len(&[high, low, volume]) { return None; }
     state_after(Slide::<1>::initial(origin), high.len(), |row, prev, next| {
         emv_step(high, low, volume, n, row, prev, next)

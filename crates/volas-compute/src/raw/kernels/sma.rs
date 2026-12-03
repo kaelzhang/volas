@@ -43,7 +43,7 @@ volas_core::fma_dispatch! {
 #[inline]
 fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S](data: &[f64], period: usize, origin: usize, bounded: bool, states: &mut S) -> Vec<f64> {
     let n = data.len();
-    if period == 0 || period > n {
+    if period == 0 || period > n || (S::CAPTURE && origin.checked_add(n).is_none()) {
         return vec![f64::NAN; n];
     }
     // Skip leading NaNs, including the warm-up of a cascaded indicator.
@@ -166,6 +166,7 @@ pub(crate) fn sma_internal_pair[S: crate::pass::StateSink, T: Copy, P: Fn([f64; 
     states: &mut S, project: P,
 ) -> Vec<T> {
     let len = terms.len();
+    if origin.checked_add(len).is_none() { return vec![project([f64::NAN; 2]); len]; }
     if period == 0 || period > len || len <= first {
         return sma_pair_checked(terms, period, origin, states, project);
     }
@@ -246,15 +247,17 @@ pub(crate) fn sma_internal_slid_pass<S: crate::pass::StateSink>(data: &[f64], pe
 #[inline(always)]
 fn sma_careful<const INTERNAL: bool, S: crate::pass::StateSink>(data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
     let n = data.len();
+    if S::CAPTURE && origin.checked_add(n).is_none() { return vec![f64::NAN; n]; }
     states.restart();
     // Careful path — window-local (see [`crate::guard`]): the running sum holds only
     // finite rows; a window holding a non-finite input is missing, so a bad row
     // never outlives its window.
-    let mut slide = Slide::<1>::at(origin);
-    // Keep the value-only iterator free of the capturing closure environment.
+    // The SMA's position belongs only to its carried state.
     if !S::CAPTURE {
+        let mut slide = Slide::<1>::at(0);
         return (0..n).map(|i| sma_row_with::<INTERNAL>(&mut slide, period, i, |j| data[j])).collect();
     }
+    let mut slide = Slide::<1>::at(origin);
     let mut out = Vec::with_capacity(n);
     let mut from = 0;
     while from < n {

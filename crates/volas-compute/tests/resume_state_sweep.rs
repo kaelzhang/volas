@@ -206,7 +206,7 @@ fn cog_declines_impossible_window_state() {
 #[test]
 fn recursive_stage_ignores_marks_outside_the_pass() {
     use volas_compute::{pass::States, raw::indicators::MaStage};
-    let mut sink = States { marks: vec![0, 2, usize::MAX], ..Default::default() };
+    let mut sink = States::with_marks(vec![0, 2, usize::MAX]);
     let stage = MaStage::new(3, 1).unwrap();
     assert_eq!(stage.pass(&[1., 2., 3., 4.], 0, &mut sink).unwrap()[2..], [2., 3.]);
     assert_eq!(sink.points.iter().map(|(end, _)| end).collect::<Vec<_>>(), [2]);
@@ -249,7 +249,7 @@ fn malformed_state_is_declined_before_a_missing_or_initial_row() {
     for (name, mut state, step) in [
         ("mfi", mfi, Box::new(|s: &[f64], n: &mut [f64]| raw::mfi_step(&h, &l, &c, &v, 5, 0, s, n)) as CheckedStep<'_>),
         ("beta", beta, Box::new(|s, n| raw::beta_step(&c, &h, 5, 0, s, n))),
-        ("ema stage", stage.initial(0), Box::new(|s, n| stage.step(0, |_| f64::NAN, s, n))),
+        ("ema stage", stage.initial(c.len(), 0).unwrap(), Box::new(|s, n| stage.step(0, |_| f64::NAN, s, n))),
     ] {
         let word = if name == "ema stage" { 0 } else { state.len() - 1 };
         state[word] = -1.0;

@@ -88,7 +88,7 @@ pub fn mass_index_final_state(high: &[f64], low: &[f64], n: usize, origin: usize
 
 /// Capture the Mass Index state with a known price bound.
 pub fn mass_index_final_state_with(high: &[f64], low: &[f64], n: usize, origin: usize, bounded: bool) -> Option<Vec<f64>> {
-    if high.len() != low.len() { return None; }
+    if high.len() != low.len() || n == 0 { return None; }
     let len = high.len();
     let (ratio, stages) = mass_index_ratios(high, low, bounded);
     let start = ratio.iter().position(|x| !x.is_nan()).unwrap_or(len);
