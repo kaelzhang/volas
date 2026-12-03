@@ -110,20 +110,21 @@ impl PyDataFrame {
             // window, staleness and time-frame continuation state.
             return Ok(source.copy());
         }
-        if index.is_some() || dtype.is_some() || window.is_some() || time_frame.is_some() {
-            // a derivation that re-labels, re-types, re-windows or re-frames the rows reads them
-            source.read()?;
-        }
         let df = if index.is_some() || dtype.is_some() {
             // Re-labelled or re-typed: a new series of the visible rows' data columns.
             let view = source.read()?;
             view.select(&view.data_names()).map_err(pyerr)?
-        } else if source.window.is_some() && window.is_none() {
-            // a windowed source made an unbounded frame gives its visible rows (its hidden
-            // margin serving as their history); re-windowed, all the rows it holds
+        } else if source.window.is_some() {
+            // A windowed source exposes only its visible rows (never its hidden margin or
+            // uncompacted prefix); contiguous derivation preserves any cached columns' lead
+            // and checkpoints through volas-core.
             let view = source.read()?;
             view.contiguous(0, view.rows())
         } else {
+            if window.is_some() || time_frame.is_some() {
+                // Re-windowing or re-framing an unbounded source reads its rows.
+                source.read()?;
+            }
             source.inner.clone()
         };
         Self::assemble(df, source.tf.clone(), index, dtype, time_frame, cumulators, bounds)
