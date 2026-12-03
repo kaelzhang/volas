@@ -801,7 +801,7 @@ class Expanding:
 
 @final
 class Ewm:
-    """Exponentially weighted statistics that retain tiny weights and recover overflowing subtotals."""
+    """Exponentially weighted statistics that retain the weighted centre's residual, tiny weights and overflowing subtotals."""
 
     def mean(self) -> Series:
         """Apply decayed old weights after missing rows even below float64 weight range."""

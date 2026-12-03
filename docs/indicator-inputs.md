@@ -172,11 +172,12 @@ the series' own positions, on a slice as on the full frame.
 
 ## Centred moments
 
-Whole-column and short-window central statistics keep the mean's low word when
-forming each deviation. For `[1, 1, nextafter(1, +inf)]`, the mean lies a third
-of a float64 step above `1`. That offset contributes to skewness, variance and
-both the numerator and the mean absolute deviation used by `cci`. Long windows
-center their power, product or ordered prefix sums before rounding.
+Whole-column, short-window and exponentially weighted central statistics keep
+the mean's low word when forming each deviation. For `[1, 1, nextafter(1, +inf)]`,
+the mean lies a third of a float64 step above `1`. That offset contributes to
+skewness, variance, EWM moments and both the numerator and the mean absolute
+deviation used by `cci`. Long windows center their power, product or ordered
+prefix sums before rounding.
 
 `var`, `stddev`, `boll`, `hv`, `correl`, `beta` and the `linearreg` family take each
 window's spread from **shifted data**; the window API's `var()` / `std()` / `sem()` from
@@ -285,11 +286,12 @@ correlation update removable power or product sums in one pass. Median, quantile
 rank, mode and mean absolute deviation maintain an ordered multiset with
 logarithmic updates and queries. These statistics incorporate only present rows,
 including both sides of each retained pair for covariance and correlation.
-Exponentially weighted moments retain the scale of a
-decaying second moment and of new terms whose tiny weight would underflow their
-deviation product. EWM moments recover in binary units using the same
-recurrence where those units can hold the rows and state. Otherwise the carried
-means, deviations, moments and weights keep their own exponents.
+Exponentially weighted moments retain the weighted centre's rounding residual
+and the scale of a decaying second moment or tiny new weight. When a row,
+deviation, weight or moment leaves the native float64 working band, the live
+state promotes causally to separate binary exponents using the same two-word
+centre recurrence so earlier outputs never depend on later rows and decayed
+moments recover without intermediate underflow.
 Recursive EWM means also carry contributions at the wider scale
 for these weights. EWM variance and covariance round at the output, including to
 signed zero below half the smallest subnormal. Standard deviation takes the square

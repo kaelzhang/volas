@@ -223,6 +223,24 @@ fn scaled_ewm_uses_the_native_rounding() {
 }
 
 #[test]
+fn ewm_moments_keep_center_residual_across_gaps_and_tiny_weights() {
+    let upper = 1.0_f64.next_up();
+    let u = upper - 1.0;
+    let x = [f64::NAN, 1.0, f64::NAN, upper];
+    let y = [f64::NAN, upper, f64::NAN, 1.0];
+    // Leading missing row and interior gap with ignore_na=true keep native state.
+    assert_eq!(ewm_var(&x, 0.5, false, true, false, 1).unwrap()[3], u * u * 0.5);
+    assert_eq!(ewm_corr(&x, &y, 0.5, false, true, 1).unwrap()[3], -1.0);
+    // Counted interior gap decays native weights before the next observation.
+    let expected_gap = u * u * 0.5;
+    assert_eq!(ewm_var(&x, 0.5, false, false, false, 1).unwrap()[3], expected_gap);
+    assert_eq!(ewm_cov(&x, &y, 0.5, false, false, false, 1).unwrap()[3], -expected_gap);
+    // Tiny alpha enters the wide recurrence directly and keeps the exact centre.
+    let tiny = 2.0_f64.powi(-120);
+    assert_eq!(ewm_corr(&[1.0, upper], &[upper, 1.0], tiny, false, false, 1).unwrap()[1], -1.0);
+}
+
+#[test]
 fn long_higher_moments_match_the_window_reference_after_outliers_leave() {
     let data: Vec<_> = (0..701).map(|i| match i {
         0 => 1e280,

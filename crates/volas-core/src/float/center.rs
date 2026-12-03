@@ -1,13 +1,64 @@
+use std::ops::{Add, Mul, Neg, Sub};
+
 use super::{compensated_add, mean_of_words, two_sum, Exact};
 
-/// A sample mean with its quotient residual. Use it in the same binary units
-/// as the sample. The caller can retry in normalized units if the sum or
-/// deviation powers leave their usable range.
+/// A sample or weighted mean with its rounding residual. Use it in the same
+/// binary units as the sample. The caller can retry in normalized units if the
+/// sum or deviation powers leave their usable range.
 #[doc(hidden)]
-#[derive(Clone, Copy)]
-pub struct Center {
-    high: f64,
-    low: f64,
+#[derive(Clone, Copy, Default)]
+pub struct Center<T = f64> {
+    high: T,
+    low: T,
+}
+
+impl<T> Center<T> {
+    /// A single exact observation with no rounding residual.
+    #[inline(always)]
+    pub fn exact(value: T) -> Self
+    where
+        T: Default,
+    {
+        Self { high: value, low: T::default() }
+    }
+
+    /// Convert both words into a wider representation without rounding.
+    #[inline(always)]
+    pub fn map<U>(self, mut f: impl FnMut(T) -> U) -> Center<U> {
+        Center { high: f(self.high), low: f(self.low) }
+    }
+}
+
+impl<T: Copy + Sub<Output = T>> Center<T> {
+    #[inline(always)]
+    pub fn deviation(self, value: T) -> T {
+        (value - self.high) - self.low
+    }
+}
+
+impl<T: Copy + Add<Output = T> + Sub<Output = T> + Mul<Output = T> + Neg<Output = T>> Center<T> {
+    /// Advance a weighted centre toward `value` (at deviation `delta`),
+    /// anchoring at whichever side carries the larger weight so rounding errors
+    /// stay bounded by the spread rather than the level.
+    #[inline(always)]
+    pub fn weighted_step(
+        self,
+        value: T,
+        delta: T,
+        old_ratio: T,
+        new_ratio: T,
+        anchor_value: bool,
+        two_sum: impl Fn(T, T) -> (T, T),
+    ) -> Self {
+        if anchor_value {
+            let (high, low) = two_sum(value, -(old_ratio * delta));
+            Self { high, low }
+        } else {
+            let (sum, error) = two_sum(self.high, new_ratio * delta);
+            let (high, low) = two_sum(sum, self.low + error);
+            Self { high, low }
+        }
+    }
 }
 
 impl Center {
@@ -46,11 +97,6 @@ impl Center {
             };
             Self::from_sum(words, count as f64)
         })
-    }
-
-    #[inline(always)]
-    pub fn deviation(self, value: f64) -> f64 {
-        (value - self.high) - self.low
     }
 
     /// Sum the second and the requested higher power in the same pass.

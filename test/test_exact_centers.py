@@ -1,5 +1,6 @@
 """Reference statistics formed from the exact values of binary64 observations."""
 
+from decimal import Decimal, localcontext
 import math
 import pickle
 from fractions import Fraction
@@ -152,3 +153,135 @@ def test_exact_cci_center_feeds_the_period_bank_after_pickle():
     actual = live[directive].to_numpy(dtype='float64')
     _assert_moment(actual[-1], want)
     assert_exact(actual, np.asarray(expected))
+
+
+def _fraction_sqrt(value):
+    with localcontext() as ctx:
+        ctx.prec = 80
+        return float((Decimal(value.numerator) / Decimal(value.denominator)).sqrt())
+
+
+def _ewm_reference(kind, x, y, alpha, adjust, bias, ignore_na=False):
+    """Exact rational EWM moment over the full sequence (skipping NaN rows)."""
+    alpha = Fraction(alpha)
+    decay = 1 - alpha
+    weights, xs, ys = [], [], []
+    for a, b in zip(x, y, strict=True):
+        if math.isnan(a) or math.isnan(b):
+            if weights and not ignore_na:
+                weights = [w * decay for w in weights]
+            continue
+        if not weights:
+            weights = [Fraction(1)]
+        else:
+            weights = [w * decay for w in weights]
+            weights.append(Fraction(1) if adjust else alpha)
+            if not adjust:
+                total = sum(weights)
+                weights = [w / total for w in weights]
+        xs.append(Fraction(a))
+        ys.append(Fraction(b))
+    total = sum(weights)
+    mx = sum(w * v for w, v in zip(weights, xs)) / total
+    my = sum(w * v for w, v in zip(weights, ys)) / total
+    dx = [v - mx for v in xs]
+    dy = [v - my for v in ys]
+    cov = sum(w * a * b for w, a, b in zip(weights, dx, dy)) / total
+    if kind == 'corr':
+        vx = sum(w * a * a for w, a in zip(weights, dx)) / total
+        vy = sum(w * b * b for w, b in zip(weights, dy)) / total
+        return math.copysign(_fraction_sqrt(cov * cov / (vx * vy)), float(cov))
+    if not bias:
+        denom = total * total - sum(w * w for w in weights)
+        cov = cov * total * total / denom
+    if kind == 'std':
+        return _fraction_sqrt(cov)
+    return float(cov)
+
+
+@pytest.mark.parametrize('adjust', [False, True], ids=['recursive', 'adjusted'])
+@pytest.mark.parametrize('bias', [False, True], ids=['unbiased', 'biased'])
+@pytest.mark.parametrize('steps', [2, 3], ids=['two_points', 'three_points'])
+def test_ewm_moments_use_the_exact_center_of_adjacent_floats(adjust, bias, steps):
+    upper = math.nextafter(1., math.inf)
+    x = [1., upper, upper][:steps]
+    y = [upper, 1., 1.][:steps]
+    frame = DataFrame({'x': x, 'y': y})
+    ewm_x = frame['x'].ewm(alpha=.5, adjust=adjust)
+    ewm_df = frame.ewm(alpha=.5, adjust=adjust)
+
+    expected_var = _ewm_reference('var', x, x, .5, adjust, bias)
+    expected_std = _ewm_reference('std', x, x, .5, adjust, bias)
+    expected_cov = _ewm_reference('cov', x, y, .5, adjust, bias)
+
+    _assert_moment(ewm_x.var(bias=bias).iloc[-1], expected_var)
+    _assert_moment(ewm_x.std(bias=bias).iloc[-1], expected_std)
+    _assert_moment(ewm_df.var(bias=bias)['x'].iloc[-1], expected_var)
+    _assert_moment(ewm_df.std(bias=bias)['x'].iloc[-1], expected_std)
+    _assert_moment(ewm_x.cov(frame['y'], bias=bias).iloc[-1], expected_cov)
+    if bias:
+        assert ewm_x.corr(frame['y']).iloc[-1] == -1.0
+
+
+@pytest.mark.parametrize('alpha', [.5, 1. / 3.], ids=['half', 'third'])
+@pytest.mark.parametrize('adjust', [False, True], ids=['recursive', 'adjusted'])
+@pytest.mark.parametrize('bias', [False, True], ids=['unbiased', 'biased'])
+def test_ewm_moments_are_shift_invariant_under_large_offset(alpha, adjust, bias):
+    offset = 2.**40
+    step = math.ulp(offset)
+    dx = [0., step, step, 0., step]
+    dy = [step, 0., 0., step, 0.]
+    shifted = DataFrame({'x': [offset + v for v in dx], 'y': [offset + v for v in dy]})
+    unshifted = DataFrame({'x': dx, 'y': dy})
+
+    for kind in ('var', 'std', 'cov', 'corr'):
+        if kind == 'corr' and not bias:
+            continue
+        ewm_s = shifted['x'].ewm(alpha=alpha, adjust=adjust)
+        ewm_u = unshifted['x'].ewm(alpha=alpha, adjust=adjust)
+        if kind in ('cov', 'corr'):
+            kw = {'bias': bias} if kind == 'cov' else {}
+            got = getattr(ewm_s, kind)(shifted['y'], **kw).iloc[-1]
+            plain = getattr(ewm_u, kind)(unshifted['y'], **kw).iloc[-1]
+            want = _ewm_reference(kind, dx, dy, alpha, adjust, bias)
+        else:
+            got = getattr(ewm_s, kind)(bias=bias).iloc[-1]
+            plain = getattr(ewm_u, kind)(bias=bias).iloc[-1]
+            got_df = getattr(shifted.ewm(alpha=alpha, adjust=adjust), kind)(bias=bias)['x'].iloc[-1]
+            want = _ewm_reference(kind, dx, dx, alpha, adjust, bias)
+            _assert_moment(got_df, want)
+        _assert_moment(got, want)
+        _assert_moment(got, plain)
+
+
+@pytest.mark.parametrize('power', [-600, 600], ids=['underflow_band', 'overflow_band'])
+@pytest.mark.parametrize('adjust', [False, True], ids=['recursive', 'adjusted'])
+def test_ewm_wide_state_preserves_the_exact_center(power, adjust):
+    level = math.ldexp(1., power)
+    upper = math.nextafter(level, math.inf)
+    x = [level, upper, upper]
+    y = [upper, level, level]
+    frame = DataFrame({'x': x, 'y': y})
+    ewm = frame['x'].ewm(alpha=.5, adjust=adjust)
+    _assert_moment(ewm.std(bias=False).iloc[-1], _ewm_reference('std', x, x, .5, adjust, False))
+    assert ewm.corr(frame['y']).iloc[-1] == -1.0
+
+
+def test_ewm_native_to_wide_promotion_carries_the_center_residual():
+    upper = math.nextafter(1., math.inf)
+    gap = [math.nan] * 60
+    x = [1., upper, *gap, upper]
+    y = [upper, 1., *gap, 1.]
+    frame = DataFrame({'x': x, 'y': y})
+    ewm = frame['x'].ewm(alpha=.5, adjust=False, ignore_na=False)
+    _assert_moment(ewm.var(bias=True).iloc[-1], _ewm_reference('var', x, x, .5, False, True))
+    _assert_moment(ewm.cov(frame['y'], bias=True).iloc[-1], _ewm_reference('cov', x, y, .5, False, True))
+    assert ewm.corr(frame['y']).iloc[-1] == -1.0
+
+
+def test_ewm_anchors_at_new_observation_after_long_gap_with_large_jump():
+    x = [1., *([math.nan] * 500), 1e20, 1e20]
+    series = DataFrame({'x': x})['x']
+    actual = series.ewm(alpha=.5, adjust=False, ignore_na=False).var(bias=True).iloc[-1]
+    want = _ewm_reference('var', x, x, .5, False, True)
+    _assert_moment(actual, want)
