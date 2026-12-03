@@ -490,6 +490,7 @@ class DataFrame:
     @overload
     def __getitem__(self, key: _BoolMask | list[str], /) -> DataFrame: ...
     # See docs/indicator-inputs.md for intermediate overflow and underflow recovery.
+    # Linear regression and CORREL reuse ordinary rounding when lossless scaling resolves the result.
     # ALMA preserves relative Gaussian weights at extreme sigma.
     # PPO and BIAS recover overflowing MA differences. NVI and PVI preserve growth after steep drops.
     # RSI, IMI, ±DI and ULTOSC keep representable percentages from tiny quotients.

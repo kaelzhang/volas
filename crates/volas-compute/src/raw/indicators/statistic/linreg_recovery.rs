@@ -1,11 +1,27 @@
-use super::LinregLine;
+use super::{LinregLine, linreg_fit_of, linreg_sums};
 
-/// Read the requested projection as a single linear form of the finite rows
-/// when the ordinary fit leaves float64. Rounding the slope and intercept
-/// separately would lose a small term that survives in the projection.
+/// Reuse ordinary rounding when scaling retains the inputs and the projection
+/// resolves at the window's scale. Otherwise read a single exact linear form.
 #[cold]
 #[inline(never)]
-pub(super) fn read(rows: &[f64], line: LinregLine) -> f64 {
+pub(super) fn read(rows: &[f64], line: LinregLine, k: f64, sum_x: f64, divisor: f64, project: impl FnOnce(f64, f64) -> f64) -> f64 {
+    let (fitted, scale) = crate::range::scaled(rows.iter().copied());
+    if crate::range::scaling_preserves_rows(rows, &fitted, scale) {
+        let (sum_y, sum_xy) = linreg_sums(&fitted, |_| true);
+        let (m, b) = linreg_fit_of::<false>(rows.len() as f64, sum_x, divisor, k / scale, &sum_y, &sum_xy);
+        // A projection below the input scale's precision can lose its small
+        // terms when the slope and intercept round separately.
+        if line == LinregLine::Angle {
+            if m.abs() > f64::EPSILON { return project(m * scale, b * scale); }
+        } else {
+            let value = project(m, b);
+            if value.abs() > f64::EPSILON { return value * scale; }
+        }
+    }
+    exact_projection(rows, line)
+}
+
+fn exact_projection(rows: &[f64], line: LinregLine) -> f64 {
     let n = rows.len() as f64;
     let span = n - 1.0;
     let square = span * (n + 1.0);

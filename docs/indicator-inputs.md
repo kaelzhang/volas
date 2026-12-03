@@ -237,10 +237,13 @@ covers every such window, on every path (full computation, resume, live append):
   least `2⁻³⁸⁰` in magnitude cannot hold a smaller nonzero deviation, so it is constant;
   any other is told by its own rows (followed row by row, amortized `O(1)`);
 - the remaining dispersion windows are computed from their own rows scaled
-  by a power of two. An overflowing mean or regression fit is recovered
-  from the original rows with an exact expansion that retains each term's
-  binary exponent. CORREL, BETA and window skewness also retain the signed
-  moment through cancellation before dividing by the dispersion scale.
+  by a power of two. Linear regression and CORREL use the ordinary formula on
+  the scaled rows when scaling preserves the inputs and the signed result
+  resolves at the working precision. When scaling or cancellation would lose
+  small terms, recovery uses the original inputs in a wide-exponent expansion.
+  Weighted means, BETA and window skewness can also use such expansions.
+  Division of an expansion uses a compensated quotient estimate and an exact
+  remainder comparison to round it in a fixed number of steps.
 
 So `ma`, `wma`, `trima`, `cci`, `boll` / `bbw`, `stddev`, `var`, `correl`, `beta` and the
 `linearreg` family return, for prices near `1e-200` or `1e200`, the ordinary result
