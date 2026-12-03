@@ -436,21 +436,25 @@ pub fn cci_pass_with(high: &[f64], low: &[f64], close: &[f64], period: usize, or
     if period == 0 || period > n || origin.checked_add(n).is_none() {
         return vec![f64::NAN; n];
     }
+    let bars = [high, low, close];
     let prices = |i: usize| [high[i], low[i], close[i]];
     let plain = |i| typical_of(prices(i));
-    let (tp, top) = if bounded {
+    let (mut tp, mut top) = if bounded {
         // A typical price of three admitted inputs is itself within the input
         // bound, which is smaller than MAX / (4·period) even for usize::MAX.
         (crate::range::compose_rows(n, 0, plain), volas_core::missing::INPUT_MAGNITUDE_LIMIT)
     } else {
-        crate::range::compose_top(n, 0, plain, |i| typical_wide(prices(i)))
+        crate::range::compose_top(n, 0, plain, |i| crate::range::centered::typical_price_exact(prices(i)))
     };
+    if high.iter().chain(low).chain(close).any(|&x| x < 0.0) {
+        top = settle_mixed_typical(&mut tp, bars, top);
+    }
     // Typical prices below `MAX / (4·period)` cannot carry a window's summed deviations
     // (each at most twice the largest) past the range: their windows read plainly.
     if top < f64::MAX / (4.0 * period as f64) {
-        cci_slide::<false>(&tp, period, origin, states)
+        cci_slide::<false>(bars, &tp, period, origin, states)
     } else {
-        cci_slide::<true>(&tp, period, origin, states)
+        cci_slide::<true>(bars, &tp, period, origin, states)
     }
 }
 }
@@ -458,7 +462,7 @@ pub fn cci_pass_with(high: &[f64], low: &[f64], close: &[f64], period: usize, or
 /// CCI's sliding pass over the typical prices `tp`, each window read by [`cci_value`]
 /// (`CHECKED`) or, where the typical prices bound its deviations, plainly.
 #[inline(always)]
-fn cci_slide<const CHECKED: bool>(tp: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+fn cci_slide<const CHECKED: bool>(bars: [&[f64]; 3], tp: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
     let n = tp.len();
     // The window mean is a sliding sum (add the entering bar, drop the leaving one) — O(1)
     // per bar instead of re-summing the window. The mean-absolute-deviation still scans the
@@ -482,26 +486,26 @@ fn cci_slide<const CHECKED: bool>(tp: &[f64], period: usize, origin: usize, stat
         }
         // SAFETY: `i < n`, the buffer's length.
         let prices = tp[i + 1 - period..=i].iter().copied();
-        unsafe { out.set(i, cci_value::<CHECKED>(prices, period, &sum)) };
+        unsafe { out.set(i, cci_value::<CHECKED>(bars, prices, period, i, &sum)) };
         sum.sub(tp[i + 1 - period]);
         states.record(i, n, |out| Slide::append_components(out, [sum], 0, origin + i + 1));
     }
     if clean && sum.value().is_finite() {
         return out.finish();
     }
-    cci_nonfinite(tp, period, origin, states)
+    cci_nonfinite(bars, tp, period, origin, states)
 }
 
 #[cold]
 #[inline(never)]
-fn cci_nonfinite(tp: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
     let n = tp.len();
     states.restart();
     // A non-finite bar entered: window-local careful path (see `crate::guard`).
     let mut slide = Slide::<1>::at(origin);
     let tpf = |j: usize| tp[j];
     (0..n).map(|i| {
-        let v = cci_row(&mut slide, period, i, tpf);
+        let v = cci_row(bars, &mut slide, period, i, tpf);
         states.record(i, n, |out| slide.append_state(out));
         v
     }).collect()
@@ -509,10 +513,10 @@ fn cci_nonfinite(tp: &[f64], period: usize, origin: usize, states: &mut impl cra
 
 /// One row of [`cci`] over the typical prices `tp`, resumed from `slide` (add, read,
 /// drop) — the careful slide, which the fast loop follows on clean windows.
-fn cci_row(slide: &mut Slide<1>, period: usize, i: usize, tp: impl Fn(usize) -> f64) -> f64 {
+fn cci_row(bars: [&[f64]; 3], slide: &mut Slide<1>, period: usize, i: usize, tp: impl Fn(usize) -> f64) -> f64 {
     match slide.row(Order::AddReadDrop, period, i, |j| all_finite([tp(j)])) {
         Window::Partial | Window::Bad => f64::NAN,
-        Window::Sums([sum]) => cci_value::<true>((i + 1 - period..=i).map(&tp), period, &sum),
+        Window::Sums([sum]) => cci_value::<true>(bars, (i + 1 - period..=i).map(&tp), period, i, &sum),
     }
 }
 
@@ -809,10 +813,7 @@ fn ultosc_value([a1, b1, a2, b2, a3, b3]: [f64; 6]) -> f64 {
 /// The typical price `(high + low + close) / 3` at `i`.
 #[inline]
 fn typical(high: &[f64], low: &[f64], close: &[f64], i: usize) -> f64 {
-    let prices = [high[i], low[i], close[i]];
-    let value = typical_of(prices);
-    // finite prices whose sum overflows: summed scaled into range
-    if value.is_finite() { value } else { typical_wide(prices) }
+    typical_checked([high[i], low[i], close[i]])
 }
 
 /// [`typical`] in plain arithmetic.
@@ -821,42 +822,51 @@ fn typical_of([h, l, c]: [f64; 3]) -> f64 {
     (h + l + c) / 3.0
 }
 
-/// [`typical`] of prices whose plain value is not finite.
+/// [`typical`] in plain arithmetic, recovering overflow or mixed-sign cancellation.
+#[inline(always)]
+fn typical_checked(prices @ [h, l, c]: [f64; 3]) -> f64 {
+    let value = typical_of(prices);
+    if !value.is_finite() || ((h.min(l).min(c) < 0.0) & (h.max(l).max(c) > 0.0)) {
+        crate::range::centered::typical_price_exact(prices)
+    } else {
+        value
+    }
+}
+
+/// Recompute only bars whose three prices have opposite signs, keeping the hot
+/// batch typical-price pass branchless and vectorizable on positive prices.
 #[cold]
 #[inline(never)]
-fn typical_wide(prices: [f64; 3]) -> f64 {
-    crate::range::widened(prices, 1, typical_of)
+fn settle_mixed_typical(tp: &mut [f64], [high, low, close]: [&[f64]; 3], mut top: f64) -> f64 {
+    for (i, slot) in tp.iter_mut().enumerate() {
+        let prices @ [h, l, c] = [high[i], low[i], close[i]];
+        if (h.min(l).min(c) < 0.0) & (h.max(l).max(c) > 0.0) {
+            *slot = crate::range::centered::typical_price_exact(prices);
+            top = top.max(slot.abs());
+        }
+    }
+    top
 }
 
 /// CCI of the last price in a nonempty window and its exact sum.
 #[inline(always)]
-fn cci_value<const CHECKED: bool>(prices: impl DoubleEndedIterator<Item = f64> + Clone, period: usize, sum: &Csum) -> f64 {
-    let center = Center::from_sum(sum.words(), period as f64);
-    let (num, sum_dev) = cci_parts(prices.clone(), center);
-    if CHECKED && !sum_dev.is_finite() {
-        return cci_at_scale(prices, period, f64::from_bits((1023 + 64) << 52));
-    }
-    if sum_dev != 0.0 && sum_dev < (f64::MIN_POSITIVE / 0.015) * period as f64 {
-        return cci_raised(prices, period);
-    }
-    cci_of(num, sum_dev, period)
-}
-
-#[cold]
-#[inline(never)]
-fn cci_raised(prices: impl DoubleEndedIterator<Item = f64> + Clone, period: usize) -> f64 {
-    let scale = crate::range::scale_of(prices.clone());
-    cci_at_scale(prices, period, scale)
-}
-
-/// Rebuild both words of the center in the units used for the deviations.
-#[cold]
-#[inline(never)]
-fn cci_at_scale(prices: impl DoubleEndedIterator<Item = f64> + Clone, period: usize, scale: f64) -> f64 {
-    let prices = prices.map(|price| price / scale);
-    let sum = Csum::of(prices.clone());
+fn cci_value<const CHECKED: bool>(
+    bars: [&[f64]; 3],
+    prices: impl DoubleEndedIterator<Item = f64>,
+    period: usize,
+    row: usize,
+    sum: &Csum,
+) -> f64 {
+    const NARROW_RATIO: f64 = f64::from_bits((1023 - 20) << 52);
     let center = Center::from_sum(sum.words(), period as f64);
     let (num, sum_dev) = cci_parts(prices, center);
+    let narrow = sum_dev <= (period as f64) * NARROW_RATIO * center.high().abs();
+    if narrow
+        || (CHECKED && !sum_dev.is_finite())
+        || (sum_dev != 0.0 && sum_dev < (f64::MIN_POSITIVE / 0.015) * period as f64)
+    {
+        return crate::range::centered::cci_exact_window(bars[0], bars[1], bars[2], row + 1 - period..=row);
+    }
     cci_of(num, sum_dev, period)
 }
 
@@ -904,7 +914,7 @@ pub fn cci_step(
     }
     let tp = |j: usize| typical(high, low, close, j);
     let mut slide = Slide::<1>::from_state(state)?.counting(Order::AddReadDrop, period, row, |j| !crate::missing::is_missing(tp(j)))?;
-    let value = cci_row(&mut slide, period, row, tp);
+    let value = cci_row([high, low, close], &mut slide, period, row, tp);
     slide.write_state(next);
     Some(value)
 }

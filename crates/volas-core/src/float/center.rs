@@ -146,6 +146,20 @@ impl<T> Center<T> {
     }
 }
 
+impl<T: Copy> Center<T> {
+    /// Rounded mean word.
+    #[inline(always)]
+    pub fn high(self) -> T {
+        self.high
+    }
+
+    /// Rounding residual word of the mean.
+    #[inline(always)]
+    pub fn low(self) -> T {
+        self.low
+    }
+}
+
 impl<T: Copy + Sub<Output = T>> Center<T> {
     #[inline(always)]
     pub fn deviation(self, value: T) -> T {

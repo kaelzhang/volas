@@ -56,30 +56,36 @@ fn mfi_pass_rows<const BANDED: bool, S: crate::pass::StateSink>(high: &[f64], lo
     // `period + 1 <= n` and both loops keep `i < n` (every span ends at most at `n`:
     // the sealed `StateSink` schedule's contract), so the unchecked OHLCV loads
     // stay in bounds while removing checks from MFI's hot path.
-    let mut prev_tp = (unsafe { *high.get_unchecked(0) }
-        + unsafe { *low.get_unchecked(0) }
-        + unsafe { *close.get_unchecked(0) })
-        / 3.0;
+    let (h0, l0, c0) = (
+        unsafe { *high.get_unchecked(0) },
+        unsafe { *low.get_unchecked(0) },
+        unsafe { *close.get_unchecked(0) },
+    );
+    let mut prev_tp = (h0 + l0 + c0) / 3.0;
     let mut sums = [Csum::default(); 2];
     // Observe the flow already computed by the loop. If every flow fits this
     // limit, both subtotals, their sum and the percentage numerator fit too.
     // This proves the plain outputs without a separate scan of four columns.
     let flow_limit = crate::range::fit(period) * (f64::MAX / 128.0);
     let flow_span = flow_limit.to_bits() - f64::MIN_POSITIVE.to_bits();
-    let mut clean = BANDED || prev_tp.is_finite();
+    let mut clean = (BANDED || prev_tp.is_finite()) && (h0 >= 0.0) && (l0 >= 0.0) && (c0 >= 0.0);
+    let bars = [high, low, close, volume];
     // Warm up in spans ending at requested snapshots, including the first bar,
     // which has no flow. The value-only path warms the entire first window at once.
     let mut warm = |rows: std::ops::Range<usize>, sums: &mut [Csum; 2], prev_tp: &mut f64, clean: &mut bool| {
         for i in rows {
-            let tp = (unsafe { *high.get_unchecked(i) }
-                + unsafe { *low.get_unchecked(i) }
-                + unsafe { *close.get_unchecked(i) })
-                / 3.0;
+            let (h, l, c) = (
+                unsafe { *high.get_unchecked(i) },
+                unsafe { *low.get_unchecked(i) },
+                unsafe { *close.get_unchecked(i) },
+            );
+            *clean &= (h >= 0.0) & (l >= 0.0) & (c >= 0.0);
+            let tp = (h + l + c) / 3.0;
             // Match TA-Lib's signed-flow branch shape; on real price series adjacent
             // typical-price direction is predictable enough to beat boolean-to-float masks.
             let volume = unsafe { *volume.get_unchecked(i) };
             let flow = observed_flow::<BANDED>(tp, volume, flow_span, clean);
-            let signed = signed_flow_terms(tp, *prev_tp, flow);
+            let signed = signed_flow_at(tp, *prev_tp, flow, &bars, i);
             ring[i - 1] = signed;
             for (sum, value) in sums.iter_mut().zip(signed) {
                 sum.add(value);
@@ -109,7 +115,7 @@ fn mfi_pass_rows<const BANDED: bool, S: crate::pass::StateSink>(high: &[f64], lo
     let mut from = period + 1;
     while from < n {
         let end = states.next_end(from + 1, n);
-        running = mfi_span::<BANDED>(running, [high, low, close, volume], flow_span, from..end);
+        running = mfi_span::<BANDED>(running, bars, flow_span, from..end);
         states.record(end - 1, n, |out| Slide::append_components(out, running.sums, 0, origin + (end - 1)));
         from = end;
     }
@@ -168,17 +174,20 @@ struct MfiLoop {
 // The publication arena must not share the numerical loop's register frame.
 // Both value-only and capturing calls run this same arithmetic owner.
 #[inline(never)]
-fn mfi_span<const BANDED: bool>(running: MfiLoop, [high, low, close, volume]: [&[f64]; 4], flow_span: u64, rows: std::ops::Range<usize>) -> MfiLoop {
+fn mfi_span<const BANDED: bool>(running: MfiLoop, bars @ [high, low, close, volume]: [&[f64]; 4], flow_span: u64, rows: std::ops::Range<usize>) -> MfiLoop {
     let MfiLoop { mut out, mut ring, mut sums, mut prev_tp, mut slot, mut clean } = running;
     let period = ring.len();
     for i in rows {
-        let tp = (unsafe { *high.get_unchecked(i) }
-            + unsafe { *low.get_unchecked(i) }
-            + unsafe { *close.get_unchecked(i) })
-            / 3.0;
+        let (h, l, c) = (
+            unsafe { *high.get_unchecked(i) },
+            unsafe { *low.get_unchecked(i) },
+            unsafe { *close.get_unchecked(i) },
+        );
+        clean &= (h >= 0.0) & (l >= 0.0) & (c >= 0.0);
+        let tp = (h + l + c) / 3.0;
         let volume = unsafe { *volume.get_unchecked(i) };
         let flow = observed_flow::<BANDED>(tp, volume, flow_span, &mut clean);
-        let signed = signed_flow_terms(tp, prev_tp, flow);
+        let signed = signed_flow_at(tp, prev_tp, flow, &bars, i);
         let departing = std::mem::replace(&mut ring[slot], signed);
         for ((sum, leaving), entering) in sums.iter_mut().zip(departing).zip(signed) {
             sum.slide(leaving, entering);
@@ -200,20 +209,17 @@ fn mfi_span<const BANDED: bool>(running: MfiLoop, [high, low, close, volume]: [&
 /// MFI's signed money flow of bar `j + 1` (term `j`): `[positive, negative]`.
 #[inline]
 fn mfi_flow(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], j: usize) -> [f64; 2] {
-    let (now, prev) = (typical(high, low, close, j + 1), typical(high, low, close, j));
-    missing::terms(&[high[j], low[j], close[j], high[j + 1], low[j + 1], close[j + 1], volume[j + 1]],
-        signed_flow(now, prev, volume[j + 1]))
-}
-
-/// A bar's money flow `tp·volume`, signed by the typical price `tp`'s direction against
-/// the prior bar's `prev_tp` (`[flow, 0]` up, `[0, flow]` down, `[0, 0]` flat) — the one
-/// owner of MFI's term, for the fast loop and [`mfi_flow`] alike. It reads both typical
-/// prices and the volume, and is missing when one of them is (the per-row term rule,
-/// [`missing::terms`]): a comparison with a missing value would read as "flat".
-#[inline(always)]
-fn signed_flow(tp: f64, prev_tp: f64, volume: f64) -> [f64; 2] {
-    if tp.is_nan() | prev_tp.is_nan() | volume.is_nan() { [f64::NAN; 2] }
-    else { signed_flow_terms(tp, prev_tp, crate::range::checked_product(tp, volume)) }
+    let cur = [high[j + 1], low[j + 1], close[j + 1]];
+    let prev = [high[j], low[j], close[j]];
+    let vol = volume[j + 1];
+    if missing::any_of(&cur) || missing::any_of(&prev) || missing::is_missing(vol) {
+        return [f64::NAN; 2];
+    }
+    let now = typical_checked(cur);
+    let prev_tp = typical_checked(prev);
+    let flow = crate::range::checked_product(now, vol);
+    let bars = [high, low, close, volume];
+    signed_flow_at(now, prev_tp, flow, &bars, j + 1)
 }
 
 // The sliding loop witnesses the range of all products, even flat bars whose
@@ -229,15 +235,34 @@ fn observed_flow<const BANDED: bool>(tp: f64, volume: f64, flow_span: u64, clean
     flow
 }
 
+/// Sign `flow` by comparing the bar's typical price against the prior bar's.
+/// When the rounded difference lies within the rounding error of `(H+L+C)/3`,
+/// decide direction from the exact unrounded triple sums instead.
 #[inline(always)]
-fn signed_flow_terms(tp: f64, prev_tp: f64, flow: f64) -> [f64; 2] {
-    if tp > prev_tp {
+fn signed_flow_at(tp: f64, prev_tp: f64, flow: f64, bars: &[&[f64]; 4], i: usize) -> [f64; 2] {
+    let diff = tp - prev_tp;
+    let tol = (tp.abs() + prev_tp.abs()) * (8.0 * f64::EPSILON);
+    if diff > tol {
         [flow, 0.0]
-    } else if tp < prev_tp {
+    } else if diff < -tol {
         [0.0, flow]
     } else {
-        [0.0, 0.0]
+        match compare_typical_at(bars, i) {
+            std::cmp::Ordering::Greater => [flow, 0.0],
+            std::cmp::Ordering::Less => [0.0, flow],
+            std::cmp::Ordering::Equal => [0.0, 0.0],
+        }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn compare_typical_at(bars: &[&[f64]; 4], i: usize) -> std::cmp::Ordering {
+    let [high, low, close, _] = *bars;
+    crate::range::centered::compare_sum3(
+        [high[i], low[i], close[i]],
+        [high[i - 1], low[i - 1], close[i - 1]],
+    )
 }
 
 /// A window's MFI `value` (flows `j + 1 - period ..= j`) from its sums, or — where
@@ -251,7 +276,8 @@ fn mfi_settled(bars: [&[f64]; 4], period: usize, j: usize, value: f64) -> f64 {
 #[cold]
 #[inline(never)]
 fn mfi_wide([high, low, close, volume]: [&[f64]; 4], period: usize, j: usize, value: f64) -> f64 {
-    use volas_core::float::{wide_average, Wide};
+    use std::cmp::Ordering;
+    use volas_core::float::{QuotientSum, Wide, WideSum};
 
     let bars = j + 1 - period..=j + 1;
     let flows = bars.start() + 1..=*bars.end();
@@ -260,15 +286,23 @@ fn mfi_wide([high, low, close, volume]: [&[f64]; 4], period: usize, j: usize, va
     {
         return value;
     }
-    let tp = |b| typical(high, low, close, b);
-    let sum = |rises| wide_average(flows.clone().filter_map(|b| {
-        let (now, previous) = (tp(b), tp(b - 1));
-        let selected = if rises { now > previous } else { now < previous };
-        selected.then(|| Wide::of(now).mul(Wide::of(volume[b])))
-    }), 1);
-    let (pos, neg) = (sum(true), sum(false));
-    let total = pos.add(neg);
-    if total.is_zero() { 0.0 } else { pos.mul(Wide::of(100.0)).div(total).value() }
+    let (mut pos, mut neg) = (WideSum::default(), WideSum::default());
+    for b in flows {
+        let cur = [high[b], low[b], close[b]];
+        let prev = [high[b - 1], low[b - 1], close[b - 1]];
+        let target = match crate::range::centered::compare_sum3(cur, prev) {
+            Ordering::Greater => &mut pos,
+            Ordering::Less => &mut neg,
+            Ordering::Equal => continue,
+        };
+        let v = Wide::of(volume[b]);
+        for price in cur {
+            target.add_float_product(Wide::of(price), v);
+        }
+    }
+    let mut total = pos.clone();
+    total.add_scaled(&neg, 1.0);
+    if total.is_empty() { 0.0 } else { QuotientSum::ratio_of_sums(pos.scaled(100.0), total) }
 }
 
 /// MFI from its window's flow sums: `100·pos/(pos+neg)`, 0 when no money flowed (both

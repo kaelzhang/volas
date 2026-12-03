@@ -48,12 +48,12 @@ fn extremum(rows: &[f64], start: f64, reduce: fn(f64, f64) -> f64) -> f64 {
 
 #[inline(always)]
 fn differences([close, high, low]: [f64; 3]) -> [f64; 2] {
-    [close - range::midpoint(high, low), high - low]
+    [range::centered::value_minus_midpoint::<false>(close, high, low), high - low]
 }
 
 fn midpoint_deltas<const BOUNDED: bool>(close: &[f64], high: &[f64], low: &[f64]) -> Vec<f64> {
     close.iter().zip(high).zip(low)
-        .map(|((&c, &h), &l)| c - range::midpoint_with::<BOUNDED>(h, l))
+        .map(|((&c, &h), &l)| range::centered::value_minus_midpoint::<BOUNDED>(c, h, l))
         .collect()
 }
 
