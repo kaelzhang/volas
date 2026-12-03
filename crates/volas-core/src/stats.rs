@@ -14,7 +14,7 @@
 use std::cmp::Ordering;
 
 use crate::error::Result;
-use crate::float::{Wide, wide_average};
+use crate::float::{Center, NormalizedPairs, Wide, WideSum};
 use crate::numeric::{overflow, Numeric};
 
 /// Cumulative sum (pandas `cumsum`, skipna=True), dtype-preserving; an integer
@@ -140,23 +140,6 @@ fn non_nan(v: &[f64]) -> Vec<f64> {
     v.iter().copied().filter(|x| !x.is_nan()).collect()
 }
 
-/// The center every deviation-based statistic (variance, moments, covariance)
-/// measures from: the sample mean — except that a constant sample's center is its
-/// value EXACTLY. `sum / n` leaves a rounding residue for a constant that is not
-/// exactly representable (`101.37 × 20 / 20 ≠ 101.37`), which the deviations would
-/// then report as dispersion. `0.0 == -0.0`, so signed zeros are one value.
-pub fn deviation_center(xs: impl Iterator<Item = f64> + Clone) -> f64 {
-    let mut it = xs.clone();
-    let Some(first) = it.next() else {
-        return f64::NAN;
-    };
-    if it.all(|x| x == first) {
-        return first;
-    }
-    let (sum, n) = xs.fold((0.0, 0usize), |(s, n), x| (s + x, n + 1));
-    sum / n as f64
-}
-
 /// The linear-interpolated `q`-quantile of an ascending, NaN-free, non-empty
 /// `sorted` sample. Use the weighted endpoints when the span overflows or is
 /// infinite. An exact rank at infinity, or interpolation between equal infinities,
@@ -211,8 +194,11 @@ pub fn var_ddof(v: &[f64], ddof: usize) -> f64 {
 }
 
 fn squared_deviations(xs: impl Iterator<Item = f64> + Clone) -> f64 {
-    let mean = deviation_center(xs.clone());
-    xs.map(|x| (x - mean) * (x - mean)).sum()
+    let center = Center::of(xs.clone());
+    xs.map(|x| {
+        let delta = center.deviation(x);
+        delta * delta
+    }).sum()
 }
 
 /// The variance of the sample divided by a power of two, and that power.
@@ -332,12 +318,8 @@ pub fn skew(v: &[f64]) -> f64 {
         return f64::NAN;
     }
     let nf = n as f64;
-    scale_free(&xs, 0.0, |xs| {
-        let mean = deviation_center(xs.iter().copied());
-        let m2: f64 = xs.iter().map(|&x| (x - mean).powi(2)).sum();
-        let m3: f64 = xs.iter().map(|&x| (x - mean).powi(3)).sum();
-        (m2, m3)
-    }, |m2, m3| (nf * (nf - 1.0).sqrt() / (nf - 2.0)) * (m3 / m2.powf(1.5)))
+    scale_free(&xs, 0.0, |xs| Center::of(xs.iter().copied()).powers::<false>(xs),
+        |m2, m3| (nf * (nf - 1.0).sqrt() / (nf - 2.0)) * (m3 / m2.powf(1.5)))
 }
 
 /// Bias-corrected excess kurtosis (pandas `kurt`, Fisher's definition). NaN with
@@ -349,12 +331,7 @@ pub fn kurt(v: &[f64]) -> f64 {
         return f64::NAN;
     }
     let nf = n as f64;
-    scale_free(&xs, 0.0, |xs| {
-        let mean = deviation_center(xs.iter().copied());
-        let m2: f64 = xs.iter().map(|&x| (x - mean).powi(2)).sum();
-        let m4: f64 = xs.iter().map(|&x| (x - mean).powi(4)).sum();
-        (m2, m4)
-    }, |m2, m4| {
+    scale_free(&xs, 0.0, |xs| Center::of(xs.iter().copied()).powers::<true>(xs), |m2, m4| {
         let num = nf * (nf + 1.0) * (nf - 1.0) * m4;
         let den = (nf - 2.0) * (nf - 3.0) * m2 * m2;
         let adj = 3.0 * (nf - 1.0).powi(2) / ((nf - 2.0) * (nf - 3.0));
@@ -389,63 +366,82 @@ pub fn cov(x: &[f64], y: &[f64]) -> f64 {
     if n < 2 {
         return f64::NAN;
     }
-    let dof = (n - 1) as f64;
-    let sum = deviation_products(p.iter().copied());
-    if (LOWEST_MOMENT..=f64::MAX).contains(&sum.abs()) {
-        sum / dof
-    } else {
-        covariance_wide(p.iter().copied(), n, n - 1)
-    }
+    let rows = p.iter().copied();
+    covariance_from(deviation_products(rows.clone()), n - 1, false, || recover_covariance(rows, n, n - 1))
 }
 
-fn deviation_products(pairs: impl Iterator<Item = (f64, f64)> + Clone) -> f64 {
-    let mx = deviation_center(pairs.clone().map(|t| t.0));
-    let my = deviation_center(pairs.clone().map(|t| t.1));
-    pairs.map(|(a, b)| (a - mx) * (b - my)).sum()
-}
-
-/// Deviations for an extreme pair of samples. Keep their centers and
-/// differences in range through the ensuing products.
-fn wide_deviations(pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize) -> impl Iterator<Item = (Wide, Wide)> + Clone {
-    let mx = wide_center(pairs.clone().map(|(x, _)| x), n);
-    let my = wide_center(pairs.clone().map(|(_, y)| y), n);
-    pairs.map(move |(a, b)| (Wide::of(a).combine(mx, |x, m| x - m), Wide::of(b).combine(my, |y, m| y - m)))
-}
-
-fn wide_center(values: impl Iterator<Item = f64> + Clone, n: usize) -> Wide {
-    let mut tail = values.clone();
-    let first = tail.next().unwrap_or(f64::NAN);
-    if tail.all(|v| v == first) {
-        Wide::of(first)
-    } else {
-        wide_total(values.map(Wide::of)).div(Wide::of(n as f64))
-    }
-}
-
-/// Preserve the ordered sum when all terms have the same sign. With both
-/// signs present, retain small terms through cancellation.
-fn wide_total(terms: impl Iterator<Item = Wide> + Clone) -> Wide {
-    let mut signs = 0;
-    let mut sum = Wide::of(0.0);
-    for term in terms.clone() {
-        if !term.is_zero() {
-            signs |= if term.is_negative() { 1 } else { 2 };
-        }
-        if signs == 3 { return wide_average(terms, 1); }
-        sum = sum.add(term);
-    }
-    sum
-}
-
-/// Covariance recovery shared by whole-column and window reductions.
-/// The iterator contains the retained pairs and `dof` is their positive
-/// count after subtracting the degrees-of-freedom adjustment.
+/// The ordinary cross sum in source order, or NaN when cancellation needs recovery.
 #[doc(hidden)]
+pub fn deviation_products(pairs: impl Iterator<Item = (f64, f64)> + Clone) -> f64 {
+    let [mx, my] = Center::of_rows(pairs.clone().map(|(a, b)| [a, b]));
+    let (mut cross, mut magnitude) = (0.0, 0.0);
+    for (a, b) in pairs {
+        let product = mx.deviation(a) * my.deviation(b);
+        cross += product;
+        magnitude += product.abs();
+    }
+    cross_or_recover(cross, magnitude)
+}
+
+/// A residual from cancellation may still be a normal number, even though
+/// rounding the individual deviations erased contributions of its own size.
+#[inline(always)]
+fn cross_or_recover(cross: f64, magnitude: f64) -> f64 {
+    const MIN_FRACTION: f64 = 1.0 / (1 << 24) as f64;
+    if cross.abs() >= magnitude * MIN_FRACTION { cross } else { f64::NAN }
+}
+
+#[inline(always)]
+fn trusted_cross(sum: f64) -> bool {
+    (LOWEST_MOMENT..=f64::MAX).contains(&sum.abs())
+}
+
+/// Read a cross sum, whether reduced in row order or maintained by a slide.
+/// A certified zero from exact, in-range products needs no recovery.
+#[doc(hidden)]
+#[inline]
+pub fn covariance_from(sum: f64, dof: usize, exact_zero: bool, recover: impl FnOnce() -> f64) -> f64 {
+    if exact_zero || trusted_cross(sum) { sum / dof as f64 } else { recover() }
+}
+
 #[cold]
 #[inline(never)]
-pub fn covariance_wide(pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize, dof: usize) -> f64 {
-    let terms = wide_deviations(pairs, n).map(|(dx, dy)| dx.mul(dy));
-    wide_total(terms).div(Wide::of(dof as f64)).value()
+#[doc(hidden)]
+pub fn recover_covariance(pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize, dof: usize) -> f64 {
+    if let Some(NormalizedPairs { rows, scales: [x, y] }) = NormalizedPairs::new(pairs.clone()) {
+        let sum = deviation_products(rows.iter().copied());
+        if trusted_cross(sum) {
+            return x.product(y).restore(sum / dof as f64, 1);
+        }
+    }
+    wide_comoments::<false>(pairs, n)[2].div(Wide::of(dof as f64)).value()
+}
+
+/// Center exact product sums before rounding any moment. Independent exponents
+/// preserve small cross terms even when no common scaling holds all rows.
+#[cold]
+#[inline(never)]
+fn wide_comoments<const CORRELATION: bool>(pairs: impl Iterator<Item = (f64, f64)>, n: usize) -> [Wide; 3] {
+    let [mut x, mut y, mut xy, mut xx, mut yy]: [WideSum; 5] = Default::default();
+    for (a, b) in pairs {
+        if !(a.is_finite() && b.is_finite()) {
+            return [Wide::of(f64::NAN); 3];
+        }
+        let (a, b) = (Wide::of(a), Wide::of(b));
+        x.add(a);
+        y.add(b);
+        xy.add_float_product(a, b);
+        if CORRELATION {
+            xx.add_float_product(a, a);
+            yy.add_float_product(b, b);
+        }
+    }
+    let cross = xy.comoment(&x, &y, n);
+    if CORRELATION {
+        [xx.comoment(&x, &x, n), yy.comoment(&y, &y, n), cross]
+    } else {
+        [Wide::of(0.0), Wide::of(0.0), cross]
+    }
 }
 
 /// Pairwise Pearson correlation (pandas `corr`); NaN with fewer than two finite
@@ -459,24 +455,54 @@ pub fn corr(x: &[f64], y: &[f64]) -> f64 {
     if n < 2 {
         return f64::NAN;
     }
-    let mx = deviation_center(p.iter().map(|t| t.0));
-    let my = deviation_center(p.iter().map(|t| t.1));
-    let (mut sxy, mut sxx, mut syy) = (0.0, 0.0, 0.0);
-    for (a, b) in &p {
-        let (dx, dy) = (a - mx, b - my);
+    let rows = p.iter().copied();
+    correlation_from(deviation_sums(rows.clone()), false, || recover_correlation(rows, n))
+}
+
+/// The two squared sums and the cross sum, all formed around the same centers.
+#[doc(hidden)]
+pub fn deviation_sums(pairs: impl Iterator<Item = (f64, f64)> + Clone) -> [f64; 3] {
+    let [mx, my] = Center::of_rows(pairs.clone().map(|(a, b)| [a, b]));
+    let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
+    for (a, b) in pairs {
+        let (dx, dy) = (mx.deviation(a), my.deviation(b));
         sxy += dx * dy;
         sxx += dx * dx;
         syy += dy * dy;
     }
-    // sqrt(sxx*syy) (not sqrt(sxx)*sqrt(syy)) so a column with itself is exactly
-    // 1.0; clamp to [-1, 1] against rounding (matching NumPy / pandas).
+    // Cauchy–Schwarz bounds the sum of the absolute cross products.
+    [sxx, syy, cross_or_recover(sxy, (sxx * syy).sqrt())]
+}
+
+#[inline(always)]
+fn read_correlation([sxx, syy, sxy]: [f64; 3], exact_zero: bool) -> Option<f64> {
     let product = sxx * syy;
-    // A small or zero cross sum can lose products even when both variances
-    // and their product are normal.
-    if product.is_normal() && sxx.min(syy).min(sxy.abs()) >= LOWEST_MOMENT {
-        return (sxy / product.sqrt()).clamp(-1.0, 1.0);
+    if product.is_normal() && sxx.min(syy) >= LOWEST_MOMENT && (exact_zero || trusted_cross(sxy)) {
+        // The product under one root also preserves exact self-correlation.
+        Some((sxy / product.sqrt()).clamp(-1.0, 1.0))
+    } else {
+        None
     }
-    corr_wide(&p)
+}
+
+/// Read a correlation from ordinary or sliding sums with the same cross-sum
+/// reliability check as covariance.
+#[doc(hidden)]
+#[inline]
+pub fn correlation_from(sums: [f64; 3], exact_zero: bool, recover: impl FnOnce() -> f64) -> f64 {
+    read_correlation(sums, exact_zero).unwrap_or_else(recover)
+}
+
+#[cold]
+#[inline(never)]
+#[doc(hidden)]
+pub fn recover_correlation(pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize) -> f64 {
+    if let Some(NormalizedPairs { rows, .. }) = NormalizedPairs::new(pairs.clone()) {
+        if let Some(result) = read_correlation(deviation_sums(rows.iter().copied()), false) {
+            return result;
+        }
+    }
+    correlation_wide(wide_comoments::<true>(pairs, n))
 }
 
 /// The power of two a magnitude is scaled by to land in `[1, 2)` — dividing by it is
@@ -492,14 +518,9 @@ pub fn binade(magnitude: f64) -> f64 {
     }
 }
 
-/// Retain the cross moment and both squared deviations through normalization.
-#[cold]
-#[inline(never)]
-fn corr_wide(p: &[(f64, f64)]) -> f64 {
-    let deviations = wide_deviations(p.iter().copied(), p.len());
-    let sxy = wide_total(deviations.clone().map(|(dx, dy)| dx.mul(dy)));
-    let sxx = wide_total(deviations.clone().map(|(dx, _)| dx.mul(dx)));
-    let syy = wide_total(deviations.map(|(_, dy)| dy.mul(dy)));
+/// Read an already recovered set of centered moments.
+#[doc(hidden)]
+pub fn correlation_wide([sxx, syy, sxy]: [Wide; 3]) -> f64 {
     sxy.div(sxx.mul(syy).sqrt()).value().clamp(-1.0, 1.0)
 }
 
@@ -657,9 +678,9 @@ mod tests {
 
     #[test]
     fn constant_samples_are_centered_exactly() {
-        assert!(deviation_center(std::iter::empty()).is_nan());
-        assert_eq!(deviation_center([101.37; 20].into_iter()), 101.37);
-        assert_eq!(deviation_center([1.0, 2.0].into_iter()), 1.5);
+        assert!(Center::of(std::iter::empty()).deviation(0.0).is_nan());
+        assert_eq!(Center::of([101.37; 20].into_iter()).deviation(101.37), 0.0);
+        assert_eq!(Center::of([1.0, 2.0].into_iter()).deviation(1.5), 0.0);
         let flat = [101.37; 20];
         assert_eq!((var(&flat), sem(&flat), skew(&flat), kurt(&flat)), (0.0, 0.0, 0.0, 0.0));
         assert_eq!(cov(&flat, &flat), 0.0);

@@ -1,45 +1,45 @@
 //! Expansion storage: common sums stay inline; precision is never capacity-bound.
 use std::ops::{Deref, DerefMut};
 
-const INLINE: usize = 8;
+const INLINE: usize = 16;
 
 #[derive(Clone, Debug)]
-pub(super) struct Partials {
-    inline: [f64; INLINE],
+pub(super) struct Partials<T = f64> {
+    inline: [T; INLINE],
     len: usize,
-    spill: Option<Vec<f64>>,
+    spill: Option<Vec<T>>,
 }
-impl Default for Partials {
+impl<T: Copy + Default> Default for Partials<T> {
     fn default() -> Self {
         Self {
-            inline: [0.0; INLINE],
+            inline: [T::default(); INLINE],
             len: 0,
             spill: None,
         }
     }
 }
-impl Deref for Partials {
-    type Target = [f64];
+impl<T> Deref for Partials<T> {
+    type Target = [T];
     #[inline]
-    fn deref(&self) -> &[f64] {
+    fn deref(&self) -> &[T] {
         match &self.spill {
             Some(v) => v,
             None => &self.inline[..self.len],
         }
     }
 }
-impl DerefMut for Partials {
+impl<T> DerefMut for Partials<T> {
     #[inline]
-    fn deref_mut(&mut self) -> &mut [f64] {
+    fn deref_mut(&mut self) -> &mut [T] {
         match &mut self.spill {
             Some(v) => v,
             None => &mut self.inline[..self.len],
         }
     }
 }
-impl Partials {
+impl<T: Copy> Partials<T> {
     #[inline]
-    pub(super) fn push(&mut self, x: f64) {
+    pub(super) fn push(&mut self, x: T) {
         if let Some(v) = &mut self.spill {
             v.push(x);
         } else if self.len < INLINE {
@@ -71,7 +71,7 @@ mod tests {
     use super::*;
     #[test]
     fn spill_preserves_every_word_and_reuses_its_capacity() {
-        let mut p = Partials::default();
+        let mut p = Partials::<f64>::default();
         p.truncate(2);
         for i in 0..INLINE {
             p.push(i as f64);
@@ -95,7 +95,9 @@ mod tests {
     }
     #[test]
     fn exact_expansions_can_exceed_the_inline_capacity() {
-        let words: Vec<_> = (0..16).map(|i| 2.0f64.powi(-1000 + 60 * i)).collect();
+        let words: Vec<_> = (0..2 * INLINE)
+            .map(|i| 2.0_f64.powi(-1000 + 60 * i as i32))
+            .collect();
         let mut exact = super::super::Exact::default();
         for &w in &words {
             exact.add(w);

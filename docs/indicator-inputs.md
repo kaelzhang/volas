@@ -172,6 +172,12 @@ the series' own positions, on a slice as on the full frame.
 
 ## Centred moments
 
+Whole-column and short-window central statistics keep the mean's low word when
+forming each deviation. For `[1, 1, nextafter(1, +inf)]`, the mean lies a third
+of a float64 step above `1`. That offset contributes to skewness, variance and
+both the numerator and the mean absolute deviation used by `cci`. Long windows
+center their power, product or ordered prefix sums before rounding.
+
 `var`, `stddev`, `boll`, `hv`, `correl`, `beta` and the `linearreg` family take each
 window's spread from **shifted data**; the window API's `var()` / `std()` / `sem()` from
 **exact sums of squares** (see [Why two methods](#why-two-methods) below). The
@@ -256,16 +262,26 @@ deviation product's exponent and divides the accumulated result by the degrees o
 freedom before restoring float64. Whole-column variance and covariance skip NaN and
 return NaN when a retained input is infinite.
 
-Directive windows recover when the product used to centre a moment overflows, even
-if the accumulated sums fit in float64. Two identical nonconstant return series
-still have beta `1`. Rolling and expanding covariance can also recover an oversized
-sum of deviation products. Rolling, expanding and whole-column correlations retain
-the exponents of the deviations and their products when the ordinary moments leave
-their useful range.
-The cross products can underflow while both variances are normal.
+Directive windows recover when the product used to centre a moment overflows,
+even if the accumulated sums fit in float64. Two identical nonconstant return
+series still have beta `1`. Rolling and expanding variance, standard deviation
+and standard error use the same exact centered difference on scaled rows.
+Whole-column and window covariance and correlation use the same cross-sum
+recovery threshold, including cancellation to zero. They use separate binary
+units for each side before retaining the individual product exponents. The cross
+products can underflow while both variances are normal.
+
+For long rolling and expanding windows, skewness, kurtosis, covariance and
+correlation update removable power or product sums in one pass. Median, quantile,
+rank, mode and mean absolute deviation maintain an ordered multiset with
+logarithmic updates and queries. These statistics incorporate only present rows,
+including both sides of each retained pair for covariance and correlation.
 Exponentially weighted moments retain the scale of a
 decaying second moment and of new terms whose tiny weight would underflow their
-deviation product. Recursive EWM means also carry contributions at the wider scale
+deviation product. EWM moments recover in binary units using the same
+recurrence where those units can hold the rows and state. Otherwise the carried
+means, deviations, moments and weights keep their own exponents.
+Recursive EWM means also carry contributions at the wider scale
 for these weights. EWM variance and covariance round at the output, including to
 signed zero below half the smallest subnormal. Standard deviation takes the square
 root before that rounding, and correlation uses the retained moments directly.
@@ -372,7 +388,8 @@ every magnitude a float holds, on every path:
     scale when a high–low range overflows;
   - Vortex, CHOP, IMI and ULTOSC recover overflowing price differences and
     window sums from the prices in the affected window. Scaled sums feed the
-    ratio directly, including CHOP's ratio before taking the logarithm;
+    ratio directly. CHOP retains the quotient's exponent through the logarithm
+    when the quotient overflows or enters the subnormal range;
   - Supertrend reads the ATR at its carried scale when forming the trailing bands.
     `ttm_squeeze.on` compares the bands at a common scale when a true range overflows;
   - KAMA bounds the efficiency ratio at one for rising and falling prices and fits
@@ -393,8 +410,10 @@ every magnitude a float holds, on every path:
     divided before rounding to float64. The four-term symmetric average
     (`swma` and the weighted averages in RVI) and the DKX midpoint retain
     each weighted term's exponent when overflowing terms can cancel;
-  - KST's four-leg sum and the Rust KDJ J-line projection recover from overflowing
-    intermediate products when the result fits in float64.
+  - KST carries oversized single-bar rates of change through each leg's SMA and
+    the weighted sum across legs. Cancellation can reveal a finite result within
+    or across the legs. The Rust KDJ J-line projection also recovers from
+    overflowing intermediate products when the result fits in float64.
   - Connors RSI orders the one-bar price ratios before converting to percent and
     uses a wide quotient to distinguish ties caused by overflow or underflow.
   - RSI and CMO keep the Wilder gain and loss in a common scale when a close

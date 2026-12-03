@@ -1,5 +1,6 @@
 use crate::accum::Csum;
 use crate::guard::{all_finite, own_sums, state_after, Order, Slide, Window};
+use volas_core::float::Center;
 use crate::missing;
 use crate::raw::kernels;
 // ---------------------------------------------------------------------------
@@ -442,15 +443,6 @@ fn cci_slide<const CHECKED: bool>(tp: &[f64], period: usize, origin: usize, stat
     // window (each `|x - avg|` depends on the just-computed mean, so it cannot slide). The
     // sliding sum is exact ([`Csum`], re-summed where it could not hold its sum), so a window's
     // mean is its own however long the slide. The value at row `i` from its window mean.
-    let p = period as f64;
-    let value = |i: usize, sum: &Csum| if CHECKED {
-        let avg = crate::range::mean(sum, p, || tp[i + 1 - period..=i].iter().map(|&x| (1.0, x)));
-        cci_value(|j| tp[j], period, i, avg)
-    } else {
-        let avg = sum.mean(p);
-        let (num, sum_dev) = cci_parts(|j| tp[j], period, i, avg);
-        cci_with_small_deviations(|j| tp[j], period, i, num, sum_dev)
-    };
     let mut sum = Csum::default();
     for (i, &x) in tp[..period - 1].iter().enumerate() {
         sum.add(x);
@@ -467,7 +459,8 @@ fn cci_slide<const CHECKED: bool>(tp: &[f64], period: usize, origin: usize, stat
             }
         }
         // SAFETY: `i < n`, the buffer's length.
-        unsafe { out.set(i, value(i, &sum)) };
+        let prices = tp[i + 1 - period..=i].iter().copied();
+        unsafe { out.set(i, cci_value::<CHECKED>(prices, period, &sum)) };
         sum.sub(tp[i + 1 - period]);
         states.record(i, n, |out| Slide::append_components(out, [sum], 0, origin + i + 1));
     }
@@ -495,11 +488,9 @@ fn cci_nonfinite(tp: &[f64], period: usize, origin: usize, states: &mut impl cra
 /// One row of [`cci`] over the typical prices `tp`, resumed from `slide` (add, read,
 /// drop) — the careful slide, which the fast loop follows on clean windows.
 fn cci_row(slide: &mut Slide<1>, period: usize, i: usize, tp: impl Fn(usize) -> f64) -> f64 {
-    let p = period as f64;
     match slide.row(Order::AddReadDrop, period, i, |j| all_finite([tp(j)])) {
-        Window::Partial => f64::NAN,
-        Window::Sums([sum]) => cci_value(&tp, period, i, crate::range::mean(&sum, p, || (i + 1 - period..=i).map(|j| (1.0, tp(j))))),
-        Window::Bad => cci_value(&tp, period, i, own_sums(i + 1 - period..=i, |j| [tp(j)])[0] / p),
+        Window::Partial | Window::Bad => f64::NAN,
+        Window::Sums([sum]) => cci_value::<true>((i + 1 - period..=i).map(&tp), period, &sum),
     }
 }
 
@@ -815,42 +806,44 @@ fn typical_wide(prices: [f64; 3]) -> f64 {
     crate::range::widened(prices, 1, typical_of)
 }
 
-/// CCI's value at row `i` from its window's mean typical price.
-#[inline]
-fn cci_value(tp: impl Fn(usize) -> f64, period: usize, i: usize, avg: f64) -> f64 {
-    let (num, sum_dev) = cci_parts(&tp, period, i, avg);
-    // a finite sum of deviations holds the numerator's (`|tp(i) − avg|`) among them
-    if sum_dev < f64::INFINITY {
-        cci_with_small_deviations(tp, period, i, num, sum_dev)
-    } else {
-        cci_wide(tp, period, i, avg, (num, sum_dev))
-    }
-}
-
+/// CCI of the last price in a nonempty window and its exact sum.
 #[inline(always)]
-fn cci_with_small_deviations(tp: impl Fn(usize) -> f64, period: usize, i: usize, num: f64, sum_dev: f64) -> f64 {
+fn cci_value<const CHECKED: bool>(prices: impl DoubleEndedIterator<Item = f64> + Clone, period: usize, sum: &Csum) -> f64 {
+    let center = Center::from_sum(sum.words(), period as f64);
+    let (num, sum_dev) = cci_parts(prices.clone(), center);
+    if CHECKED && !sum_dev.is_finite() {
+        return cci_at_scale(prices, period, f64::from_bits((1023 + 64) << 52));
+    }
     if sum_dev != 0.0 && sum_dev < (f64::MIN_POSITIVE / 0.015) * period as f64 {
-        return cci_raised(tp, period, i);
+        return cci_raised(prices, period);
     }
     cci_of(num, sum_dev, period)
 }
 
 #[cold]
 #[inline(never)]
-fn cci_raised(tp: impl Fn(usize) -> f64, period: usize, i: usize) -> f64 {
-    let rows = i + 1 - period..=i;
-    let scale = crate::range::scale_of(rows.clone().map(&tp));
-    let price = |j| tp(j) / scale;
-    let mean = Csum::of(rows.map(price)).mean(period as f64);
-    let (num, sum_dev) = cci_parts(price, period, i, mean);
+fn cci_raised(prices: impl DoubleEndedIterator<Item = f64> + Clone, period: usize) -> f64 {
+    let scale = crate::range::scale_of(prices.clone());
+    cci_at_scale(prices, period, scale)
+}
+
+/// Rebuild both words of the center in the units used for the deviations.
+#[cold]
+#[inline(never)]
+fn cci_at_scale(prices: impl DoubleEndedIterator<Item = f64> + Clone, period: usize, scale: f64) -> f64 {
+    let prices = prices.map(|price| price / scale);
+    let sum = Csum::of(prices.clone());
+    let center = Center::from_sum(sum.words(), period as f64);
+    let (num, sum_dev) = cci_parts(prices, center);
     cci_of(num, sum_dev, period)
 }
 
-/// CCI's numerator `tp − avg` and summed absolute deviation of the window at `i`.
+/// CCI's numerator and the summed absolute deviations of a nonempty window.
 #[inline(always)]
-fn cci_parts(tp: impl Fn(usize) -> f64, period: usize, i: usize, avg: f64) -> (f64, f64) {
-    let sum_dev: f64 = (i + 1 - period..=i).map(|j| (tp(j) - avg).abs()).sum();
-    (tp(i) - avg, sum_dev)
+fn cci_parts(mut prices: impl DoubleEndedIterator<Item = f64>, center: Center) -> (f64, f64) {
+    let num = center.deviation(prices.next_back().unwrap());
+    let earlier: f64 = prices.map(|price| center.deviation(price).abs()).sum();
+    (num, earlier + num.abs())
 }
 
 /// CCI from its parts: `num / (0.015 · sum_dev / period)`, 0 where either is zero.
@@ -861,20 +854,6 @@ fn cci_of(num: f64, sum_dev: f64, period: usize) -> f64 {
     } else {
         0.0
     }
-}
-
-/// [`cci_value`] of a window of finite typical prices whose deviations or their sum
-/// left the range: the same arithmetic on the prices and mean lowered by `2⁶⁴` (an
-/// exact scaling the ratio does not see). A window holding a missing price keeps its
-/// IEEE value.
-#[cold]
-#[inline(never)]
-fn cci_wide(tp: impl Fn(usize) -> f64, period: usize, i: usize, avg: f64, (num, sum_dev): (f64, f64)) -> f64 {
-    if !avg.is_finite() || (i + 1 - period..=i).any(|j| !tp(j).is_finite()) {
-        return cci_of(num, sum_dev, period);
-    }
-    let (num, sum_dev) = cci_parts(|j| crate::range::lower(tp(j)), period, i, crate::range::lower(avg));
-    cci_of(num, sum_dev, period)
 }
 
 /// [`cci`]'s state after the rows: the [`Slide`] of the typical-price sum.

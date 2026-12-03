@@ -8,36 +8,32 @@
 //! computed from the window's own rows scaled into range by a power of two (an exact
 //! scaling) and scaled back. Only a statistic that itself exceeds the range is infinite.
 
-use super::{buf_var, win_start, window_mean};
+use super::{variance_moment, win_start};
+use crate::accum::{square_terms, Csum};
+use volas_core::float::{BinaryScale, Wide, WideSum, shift};
 use crate::range::scaled;
-use volas_core::float::{Wide, exact_centered_cube};
 
 /// The present rows of the window ending at `i`.
-fn present(data: &[f64], window: usize, i: usize) -> impl Iterator<Item = f64> + '_ {
+fn present(data: &[f64], window: usize, i: usize) -> impl DoubleEndedIterator<Item = f64> + Clone + '_ {
     data[win_start(i, window)..=i].iter().copied().filter(|&x| !crate::missing::is_missing(x))
 }
 
-/// The mean of non-empty finite `rows` whose sum overflowed: a mean never exceeds its
-/// largest row, so it is always a number.
+/// The exact mean of the present rows whose sum overflowed.
 #[cold]
 #[inline(never)]
-pub(super) fn mean_of(rows: &[f64]) -> f64 {
-    crate::range::mean_of(rows.iter().map(|&x| (1.0, x)), rows.len() as f64)
+pub(super) fn mean_at(data: &[f64], window: usize, i: usize, count: usize) -> f64 {
+    crate::range::mean_of(present(data, window, i).map(|x| (1.0, x)), count as f64)
 }
 
 /// An absolute deviation can overflow before the mean of the deviations is read.
 #[cold]
 #[inline(never)]
 pub(super) fn abs_dev_of(rows: &[f64]) -> f64 {
+    if super::is_constant(rows) {
+        return 0.0;
+    }
     let (rows, scale) = scaled(rows.iter().copied());
     super::abs_dev(&rows) * scale
-}
-
-/// [`mean_of`] the present rows of the window ending at `i`.
-#[cold]
-#[inline(never)]
-pub(super) fn mean_at(data: &[f64], window: usize, i: usize, count: usize) -> f64 {
-    crate::range::mean_of(present(data, window, i).map(|x| (1.0, x)), count as f64)
 }
 
 /// The variance statistic `read(variance, count)` of the `n` present rows of the window
@@ -55,56 +51,49 @@ pub(super) fn var_at(
     run: &mut crate::range::Flat, read: impl Fn(f64, usize) -> f64,
 ) -> f64 {
     let start = win_start(i, window);
-    let newest = present(data, window, i).last().unwrap_or(f64::NAN);
+    let newest = present(data, window, i).next_back().unwrap_or(f64::NAN);
     let same = |j: usize| crate::missing::is_missing(data[j]) || data[j] == newest;
     if moment.is_finite() && crate::range::constant(mean, || run.window(i, start, newest, same)) {
         return read(0.0, n);
     }
-    let (rows, scale) = scaled(present(data, window, i));
-    (0..degree).fold(read(buf_var(&rows, ddof), rows.len()), |v, _| v * scale)
+    let rows = present(data, window, i);
+    let scale = BinaryScale::of(rows.clone());
+    let nf = n as f64;
+    let dof = n - ddof;
+    if let Some(rows) = rows.clone().map(|x| scale.normalize(x)).collect::<Option<Vec<_>>>() {
+        let sums = Csum::of_rows(rows.into_iter().map(square_terms));
+        let variance = variance_moment(&sums, n) / (nf * dof as f64);
+        return scale.restore(read(variance, n), degree.into());
+    }
+
+    // Retain independent exponents when no common scaling holds every row.
+    let (mut sum, mut squares) = (WideSum::default(), WideSum::default());
+    for x in rows.map(Wide::of) {
+        sum.add(x);
+        squares.add_float_product(x, x);
+    }
+    let [variance, exponent] = squares.comoment(&sum, &sum, n).div(Wide::of(dof as f64)).words();
+    let exponent = exponent as i32;
+    let normalized = shift(variance, exponent.rem_euclid(2));
+    Wide::new(read(normalized, n), exponent.div_euclid(2) * i32::from(degree)).value()
 }
 
-/// A statistic of a non-constant window `b` (mean `m`) that does not depend on the
-/// window's scale: `moments(rows, mean)` gives its mean square deviation and the higher
+/// A statistic of a non-constant window `b` that does not depend on the
+/// window's scale: `moments(rows)` gives its mean square deviation and the higher
 /// central moment it reads, `read(m2, mk)` the statistic. Where `m2` lies in `[2⁻²⁴⁰,
 /// 2²⁴⁰]` every power up to the fourth was formed in range and the statistic is read
 /// from it — the one branch per window, in place of the test for a variance of zero;
 /// else the window is read from its rows scaled into range (no variance there: NaN).
 #[inline(always)]
-pub(super) fn scale_free(b: &[f64], m: f64, moments: impl Fn(&[f64], f64) -> (f64, f64), read: impl Fn(f64, f64) -> f64, recover: impl FnOnce() -> f64) -> f64 {
-    let (m2, mk) = moments(b, m);
+pub(super) fn scale_free(
+    b: &[f64], moments: impl Fn(&[f64]) -> (f64, f64), read: impl Fn(f64, f64) -> f64,
+    recover: impl FnOnce() -> f64,
+) -> f64 {
+    let (m2, mk) = moments(b);
     // one comparison of the bits: `2⁻²⁴⁰ <= m2 <= 2²⁴⁰` (false for a negative or NaN one)
     const LOW: u64 = (1023 - 240) << 52;
     if m2.to_bits().wrapping_sub(LOW) <= (480 << 52) {
         return read(m2, mk);
     }
     recover()
-}
-
-#[cold]
-#[inline(never)]
-pub(super) fn scale_free_scaled(b: &[f64], moments: impl Fn(&[f64], f64) -> (f64, f64), read: impl Fn(f64, f64) -> f64) -> f64 {
-    let (rows, _) = scaled(b.iter().copied());
-    let (m2, mk) = moments(&rows, window_mean(&rows));
-    if m2 <= 0.0 { f64::NAN } else { read(m2, mk) }
-}
-
-#[cold]
-#[inline(never)]
-pub(super) fn skew_of(
-    b: &[f64], correction: f64, moments: impl Fn(&[f64], f64) -> (f64, f64),
-    read: impl Fn(f64, f64) -> f64,
-) -> f64 {
-    let n = b.len() as f64;
-    let (rows, scale) = scaled(b.iter().copied());
-    let (m2, m3) = moments(&rows, window_mean(&rows));
-    // Keep source-order rounding when scaling retained the input bits or
-    // the scaled third moment is normal. A rounded-away row can affect a
-    // third moment whose only remaining terms are at the subnormal scale.
-    if m3.is_normal() || crate::range::scaling_preserves_rows(b, &rows, scale) {
-        return read(m2, m3);
-    }
-    let scale = Wide::of(scale);
-    let divisor = Wide::of(m2.powf(1.5) * n * n * n / correction).mul(scale).mul(scale).mul(scale);
-    exact_centered_cube(b.iter().copied(), n).divided_by(divisor)
 }
