@@ -107,11 +107,13 @@ pub fn dpo(close: &[f64], n: usize, origin: usize) -> Vec<f64> {
 /// Batch computation with terminal-state publication.
 pub fn dpo_pass<S: crate::pass::StateSink>(close: &[f64], n: usize, origin: usize, states: &mut S) -> Vec<f64> {
     let len = close.len();
-    if n == 0 || n > len || (S::CAPTURE && origin.checked_add(len).is_none()) {
+    if n == 0 || n > len {
         return vec![f64::NAN; len];
     }
+    let Some(mut slide) = Slide::<1>::for_unshifted::<S>(origin, len) else {
+        return vec![f64::NAN; len];
+    };
     let shift = n / 2 + 1;
-    let mut slide = Slide::<1>::at(origin);
     let mut out = Vec::with_capacity(len);
     let mut from = 0;
     while from < len {
