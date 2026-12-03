@@ -268,7 +268,7 @@ impl PyDt {
         let names = vec!["year".to_string(), "week".to_string(), "day".to_string()];
         let df = DataFrame::new(names, cols, Some(self.series.index().as_ref().clone()))
             .map_err(pyerr)?;
-        Ok(PyDataFrame::plain(df))
+        PyDataFrame::plain(df)
     }
 
     /// The column-level timezone — always ``'UTC'``: a datetime column holds UTC

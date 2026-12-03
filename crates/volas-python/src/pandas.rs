@@ -173,19 +173,17 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>) -> PyRes
         Index::from_column(&pyany_to_column(&instants)?).map_err(pyerr)?.with_name(idx_name)
     };
     // Index construction validates labels; keep the named default RangeIndex too.
-    let df = PyDataFrame::plain(
-        DataFrame::new(names, cols, Some(index)).map_err(pyerr)?,
-    );
+    let mut inner = DataFrame::new(names, cols, Some(index)).map_err(pyerr)?;
 
     // The imported instants are already true UTC; re-attach a tz-aware index's display
     // zone directly (tz_convert would hit the naive-axis guard; localize would shift).
     if datetime_index {
         if let Some(tz) = idx.getattr("tz").ok().filter(|t| !t.is_none()) {
             let zone = crate::scalar::tz_from_py(&tz)?;
-            return Ok(PyDataFrame::plain(df.inner.set_index_tz(zone).map_err(pyerr)?));
+            inner = inner.set_index_tz(zone).map_err(pyerr)?;
         }
     }
-    Ok(df)
+    PyDataFrame::plain(inner)
 }
 
 /// Extract present items from a pandas `tolist()` `PyList`, writing `filler` at masked

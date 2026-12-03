@@ -87,6 +87,59 @@ def test_dataframe_from_dict_columns_subset_callback_mutates_dict_uses_snapshot(
     assert df['b'].to_list() == [3.0, 4.0]
 
 
+def test_dataframe_from_dict_columns_key_eq_mutation_uses_snapshot():
+    d: dict = {}
+
+    class _MutatingKey(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            if str.__eq__(self, other):
+                d['a'] = [2.0]
+                d[self] = [20.0]
+                return True
+            return False
+
+    key = _MutatingKey('b')
+    d['a'] = [1.0]
+    d[key] = [10.0]
+    df = DataFrame(d, columns=['a', 'b'])
+    assert df.columns == ['a', 'b']
+    assert df.to_numpy().tolist() == [[1.0, 10.0]]
+
+
+def test_dataframe_from_dict_columns_key_eq_deletes_later_key_uses_snapshot():
+    d: dict = {}
+
+    class _DeletingKey(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            if str.__eq__(self, other):
+                d.pop('b', None)
+                return True
+            return False
+
+    d[_DeletingKey('a')] = [1.0]
+    d['b'] = [10.0]
+    df = DataFrame(d, columns=['a', 'b'])
+    assert df.to_numpy().tolist() == [[1.0, 10.0]]
+
+
+def test_dataframe_from_dict_columns_ignores_unselected_non_string_keys_and_values():
+    class _Exploding:
+        def __len__(self):
+            raise AssertionError('unselected value must not be converted')
+
+    d: dict = {1: _Exploding(), 'unused': _Exploding(), 'a': [1.0, 2.0], 'b': [3.0, 4.0]}
+    df = DataFrame(d, columns=['b', 'a'])
+    assert df.columns == ['b', 'a']
+    assert df['b'].to_list() == [3.0, 4.0]
+    assert df['a'].to_list() == [1.0, 2.0]
+    with pytest.raises(KeyError, match='missing'):
+        DataFrame(d, columns=['a', 'missing'])
+
+
 def test_dataframe_from_dict_callback_mutates_and_mismatched_length_raises_value_error():
     d: dict = {}
     d['a'] = _MutatingSeq([1.0], lambda: d.__setitem__('zz', [9.0]))

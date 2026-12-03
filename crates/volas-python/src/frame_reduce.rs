@@ -235,9 +235,8 @@ impl PyDataFrame {
         } else {
             Index::new(None, volas_core::IndexKind::Str(describe_labels().into())).map_err(pyerr)?
         };
-        DataFrame::new(names, cols, Some(index))
-            .map(PyDataFrame::plain)
-            .map_err(pyerr)
+        let inner = DataFrame::new(names, cols, Some(index)).map_err(pyerr)?;
+        PyDataFrame::plain(inner)
     }
 
     /// Pairwise Pearson correlation matrix over the numeric columns (pandas

@@ -449,8 +449,7 @@ impl PyDataFrame {
         let options = volas_arrow::ImportOptions { copy, max_bytes: max_bytes.map(|m| m.0) };
         let (names, cols, height) = crate::arrow::frame_from_arrow_obj(data, options)?;
         let frame = DataFrame::from_columns(names, cols, height).map_err(pyerr)?;
-        Self::validate_schema(&frame)?;
-        Ok(PyDataFrame::plain(frame))
+        PyDataFrame::plain(frame)
     }
 
     /// Export as a `pyarrow.Table` (zero-copy where dtypes match; requires pyarrow).
