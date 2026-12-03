@@ -4,7 +4,7 @@
 
 use std::ffi::{c_void, CStr};
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods, PyTuple};
 use volas_arrow::{
@@ -16,6 +16,27 @@ use volas_core::Column;
 const ARRAY_NAME: &CStr = c"arrow_array";
 const SCHEMA_NAME: &CStr = c"arrow_schema";
 const STREAM_NAME: &CStr = c"arrow_array_stream";
+
+/// `from_arrow`'s `max_bytes`: a byte count by Python's integer protocol (an `int`, a
+/// NumPy integer, any `__index__` object — whose own error propagates), never a bool or
+/// a masked NumPy scalar, and at least 0. A count past `u64` is past the host's
+/// physical memory as well, so like every count above that memory it lowers nothing.
+pub(crate) struct MaxBytes(pub(crate) u64);
+
+impl<'py> FromPyObject<'_, 'py> for MaxBytes {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        let integer = if crate::coerce::is_masked_numpy_scalar(&ob)? { None } else { crate::convert::index_integer(&ob)? };
+        let Some(integer) = integer else {
+            return Err(PyTypeError::new_err(format!("max_bytes must be an integer, got {}", ob.get_type().name()?)));
+        };
+        if integer.lt(0)? {
+            return Err(PyValueError::new_err(format!("max_bytes must be at least 0, got {integer}")));
+        }
+        Ok(MaxBytes(integer.extract::<u64>().unwrap_or(u64::MAX)))
+    }
+}
 
 fn arrow_err(e: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(format!("Arrow C-Data interface error: {e}"))

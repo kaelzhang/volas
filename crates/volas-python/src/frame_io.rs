@@ -434,8 +434,8 @@ impl PyDataFrame {
     /// An import that would materialize more than `max_bytes` (at most the host's physical memory, the default) raises `ValueError`.
     #[staticmethod]
     #[pyo3(signature = (data, *, copy = volas_arrow::DEFAULT_IMPORT_COPY, max_bytes = None), text_signature = "(data, *, copy=False, max_bytes=None)")]
-    pub(crate) fn from_arrow(data: &Bound<'_, PyAny>, copy: bool, max_bytes: Option<u64>) -> PyResult<PyDataFrame> {
-        let options = volas_arrow::ImportOptions { copy, max_bytes };
+    pub(crate) fn from_arrow(data: &Bound<'_, PyAny>, copy: bool, max_bytes: Option<crate::arrow::MaxBytes>) -> PyResult<PyDataFrame> {
+        let options = volas_arrow::ImportOptions { copy, max_bytes: max_bytes.map(|m| m.0) };
         let (names, cols, height) = crate::arrow::frame_from_arrow_obj(data, options)?;
         let frame = DataFrame::from_columns(names, cols, height).map_err(pyerr)?;
         Self::validate_schema(&frame)?;

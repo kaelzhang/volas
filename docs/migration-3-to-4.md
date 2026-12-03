@@ -93,7 +93,10 @@ Commit `df389c3` (`fix(python)!`).
   would materialize, over every column of every batch, before allocating any of them,
   and raise `ValueError` ("the Arrow import would materialize N bytes, over …") past
   the budget: the host's physical memory, or the new keyword-only `max_bytes`, which
-  can only lower it.
+  can only lower it. `max_bytes` is a byte count read by `__index__`: a bool or a
+  masked NumPy scalar raises `TypeError`, a negative count `ValueError`, and a count
+  of 2⁶⁴ or more keeps the host's budget. An allocation the host refuses within the
+  budget raises `ValueError` for every imported layout, never aborting the process.
 - To do: pass `max_bytes=` when importing untrusted data, and match oversized inputs
   by `ValueError` rather than by the old `cannot hold N missing values` or
   `cannot reserve … strings of … bytes` messages. See the

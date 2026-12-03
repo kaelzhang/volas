@@ -69,8 +69,8 @@ impl PySeries {
     /// An import that would materialize more than `max_bytes` (at most the host's physical memory, the default) raises `ValueError`.
     #[staticmethod]
     #[pyo3(signature = (data, name = None, *, copy = volas_arrow::DEFAULT_IMPORT_COPY, max_bytes = None), text_signature = "(data, name=None, *, copy=False, max_bytes=None)")]
-    pub(crate) fn from_arrow(data: &Bound<'_, PyAny>, name: Option<String>, copy: bool, max_bytes: Option<u64>) -> PyResult<PySeries> {
-        let col = crate::arrow::column_from_arrow_obj(data, volas_arrow::ImportOptions { copy, max_bytes })?;
+    pub(crate) fn from_arrow(data: &Bound<'_, PyAny>, name: Option<String>, copy: bool, max_bytes: Option<crate::arrow::MaxBytes>) -> PyResult<PySeries> {
+        let col = crate::arrow::column_from_arrow_obj(data, volas_arrow::ImportOptions { copy, max_bytes: max_bytes.map(|m| m.0) })?;
         Ok(PySeries { inner: Series::from_column(name, col).map_err(pyerr)? })
     }
 

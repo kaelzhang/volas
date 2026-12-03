@@ -166,8 +166,57 @@ def test_series_max_bytes_counts_offsets_text_and_mask():
     assert volas.Series.from_arrow(strings, max_bytes=45).to_list() == ["ab", volas.NA, "cde"]
 
 
-def test_max_bytes_is_a_byte_count():
-    with pytest.raises(OverflowError):
-        volas.Series.from_arrow(pa.array([1.0]), max_bytes=-1)
-    with pytest.raises(TypeError):
-        volas.DataFrame.from_arrow(pa.table({"x": [1.0]}), max_bytes=1.5)
+class _Bytes:
+    """A byte count by Python's integer protocol alone."""
+
+    def __init__(self, n):
+        self.n = n
+
+    def __index__(self):
+        return self.n
+
+
+class _Boom(Exception):
+    pass
+
+
+class _Raising:
+    def __index__(self):
+        raise _Boom
+
+
+_IMPORTS = {
+    "series": lambda max_bytes: volas.Series.from_arrow(pa.array([1.0, 2.0]), copy=True, max_bytes=max_bytes),
+    "frame": lambda max_bytes: volas.DataFrame.from_arrow(pa.table({"x": [1.0, 2.0]}), copy=True, max_bytes=max_bytes),
+}
+
+
+@pytest.mark.parametrize("entry", sorted(_IMPORTS))
+@pytest.mark.parametrize("count", [15, np.int64(15), np.uint8(15), np.array(15), _Bytes(15)],
+                         ids=["int", "int64", "uint8", "0-d", "__index__"])
+def test_max_bytes_is_read_by_the_integer_protocol(entry, count):
+    with pytest.raises(ValueError, match="would materialize 16 bytes, over max_bytes=15"):
+        _IMPORTS[entry](count)
+    assert len(_IMPORTS[entry](16)) == 2
+
+
+@pytest.mark.parametrize("entry", sorted(_IMPORTS))
+@pytest.mark.parametrize("count", [False, True, np.bool_(False), np.ma.array(100, mask=True), np.ma.masked,
+                                   1.5, np.float64(16.0), np.array(16.0), "16", object()],
+                         ids=["False", "True", "bool_", "masked", "ma.masked", "float", "float64", "0-d float",
+                              "str", "object"])
+def test_max_bytes_is_no_bool_masked_value_or_non_integer(entry, count):
+    with pytest.raises(TypeError, match="max_bytes must be an integer"):
+        _IMPORTS[entry](count)
+
+
+@pytest.mark.parametrize("entry", sorted(_IMPORTS))
+def test_max_bytes_is_a_byte_count(entry):
+    for negative in (-1, np.int64(-1), -(2**70), _Bytes(-1)):
+        with pytest.raises(ValueError, match="max_bytes must be at least 0"):
+            _IMPORTS[entry](negative)
+    with pytest.raises(_Boom):
+        _IMPORTS[entry](_Raising())
+    # past what a byte count can name is past the host's memory: it lowers nothing
+    for huge in (2**64 - 1, 2**64, 2**100, np.uint64(2**64 - 1)):
+        assert len(_IMPORTS[entry](huge)) == 2

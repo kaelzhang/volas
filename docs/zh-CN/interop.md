@@ -22,7 +22,7 @@ df = DataFrame.from_pandas(pandas_df)   # pandas.DataFrame -> volas DataFrame
 **volas 独有的静态方法**——从任何实现 Arrow **C-Stream** 协议（`__arrow_c_stream__`）的对象构造 `DataFrame`：`pyarrow.Table` / `RecordBatch` / `RecordBatchReader`、polars `DataFrame` 等。默认 `copy=False` 借用匹配的数值与密集 ns-datetime 缓冲区，结果带一个全新的 `RangeIndex`；`copy=True` 创建 owned 快照，多 chunk 来源直接写入最终缓冲区。Arrow 数据不可变；在任何导入对象或视图存活期间，生产方及所有别名都不得再写借用内存。需转换的布局与多 chunk 来源仍会复制。生产方的数组在其值被使用之前先校验：格式错误的数组（缓冲区个数或对齐不符、offsets 越界或非单调、字符串视图越出其缓冲区、非空字符串不是合法 UTF-8）抛出 `ValueError`；缓冲区实际有多大无法校验，由生产方保证，见 [Arrow 导入的信任边界](#arrow-导入的信任边界)。Arrow 中 null 字符串槽位的字节未作规定，volas 从不读取它们。一个帧最多容纳 2⁶⁰ − 1 行（这样每行一个 8 字节单元仍能放进一次分配）：没有列的来源只声明行数而不带任何缓冲区，超过这个上限时抛出 `ValueError`。导入将物化的字节数超过其[内存预算](#arrow-导入的信任边界)时，在分配之前抛出 `ValueError`。
 
 - **data** Arrow 来源——任何实现 `__arrow_c_stream__` 的对象。
-- **max_bytes** 仅限关键字的 `int | None = None`：导入最多可物化的字节数（所有批次的所有列合计）。`None` 时预算为宿主机的物理内存；更大的值不会抬高预算。
+- **max_bytes** 仅限关键字的 `SupportsIndex | None = None`：导入最多可物化的字节数（所有批次的所有列合计）。`None` 时预算为宿主机的物理内存；更大的值无论多大都不会抬高预算。它按 Python 的整数协议（`__index__`，其自身抛出的错误原样传播）读取：bool、带掩码的 NumPy 标量或非整数抛出 `TypeError`，负数抛出 `ValueError`。
 
 <!-- doc-example: illustrative -->
 ```py
@@ -177,7 +177,7 @@ t.dt.floor('15min')        # 对齐到 15 分钟 bar
 
 - **data** Arrow 来源——任何实现 `__arrow_c_array__` 的对象。
 - **name?** `str | None = None` 结果 `Series` 的名字。
-- **max_bytes** 仅限关键字的 `int | None = None`：导入最多可物化的字节数，与 [`DataFrame.from_arrow`](#dataframefrom_arrow) 相同。
+- **max_bytes** 仅限关键字的 `SupportsIndex | None = None`：导入最多可物化的字节数，读取与取值范围与 [`DataFrame.from_arrow`](#dataframefrom_arrow) 相同。
 
 <!-- doc-example: setup
 pa_array = pa.array([1.0, 2.0])
