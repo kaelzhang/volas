@@ -57,7 +57,7 @@ fn an_interior_copy_and_its_raw_history_share_their_value_owner() {
 fn a_single_shared_stale_snapshot_allocates_nothing() {
     let mut frame = DataFrame::new(vec!["x".into(), "ema".into()],
         vec![Column::f64(vec![1.0; 4]), Column::f64(vec![2.0; 4])], None).unwrap();
-    frame.set_computed("ema", std::sync::Arc::new(()), Reach { lookback: 2, resume: 0, continuation: 2, history: History::Carried { operands: 0 } }).unwrap();
+    frame.set_computed("ema", std::sync::Arc::new(()), Reach { lookback: 2, resume: 0, continuation: 2, history: History::Carried }).unwrap();
     frame.invalidate_computed_on_write("x");
     let (old, calls, _) = measure(|| frame.stale_computed_columns(None));
     assert_eq!(old.len(), 1);
@@ -129,7 +129,7 @@ fn promoting_a_pending_boundary_allocates_nothing_and_clears_only_its_loss() {
     let mut frame = DataFrame::new(vec!["close".into(), "ema".into()],
         vec![Column::f64(vec![1.0; 2]); 2], None).unwrap();
     frame.set_computed("ema", std::sync::Arc::new(()), Reach {
-        lookback: 0, resume: 0, continuation: 0, history: History::Carried { operands: 0 },
+        lookback: 0, resume: 0, continuation: 0, history: History::Carried,
     }).unwrap();
     let mut frame = frame.rows(1, 2, &NoReplay);
     frame.set_computed_checkpoint("ema", Err(Some(volas_core::VolasError::DType("old loss".into()))));
@@ -178,7 +178,7 @@ fn a_compacted_float_window_owns_writable_columns_until_its_next_drop() {
         let mut frame = DataFrame::new(vec!["close".into(), "ema".into()],
             vec![raw(32, 1.0), Column::f64(vec![2.0; 32])], None).unwrap();
         frame.set_computed("ema", std::sync::Arc::new(()),
-            Reach { lookback: 11, resume: 0, continuation: 11, history: History::Carried { operands: 0 } }).unwrap();
+            Reach { lookback: 11, resume: 0, continuation: 11, history: History::Carried }).unwrap();
         frame.set_computed_states("ema", Some(vec![1.0]), Some(vec![1.0]));
         frame.set_computed_checkpoint("ema", Ok(Checkpoint { at: 15, state: Some(vec![1.0].into()), raw: vec![] }));
         let (mut kept, retain_calls, retain_bytes) = measure(|| frame.retain_tail(16, &NoReplay));
@@ -204,7 +204,7 @@ fn live_retention_keeps_the_recycled_resume_buffer() {
     let mut frame = DataFrame::new(vec!["close".into(), "ema".into()],
         vec![Column::f64(vec![1.0; 32]); 2], None).unwrap();
     frame.set_computed("ema", std::sync::Arc::new(()),
-        Reach { lookback: 0, resume: 0, continuation: 0, history: History::Carried { operands: 0 } }).unwrap();
+        Reach { lookback: 0, resume: 0, continuation: 0, history: History::Carried }).unwrap();
     frame.set_computed_states("ema", Some(vec![2.0]), Some(vec![1.0]));
     let row = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![3.0])], None).unwrap();
     let step = |_: &DataFrame, old: &[f64], _: usize, next: &mut [f64]| {

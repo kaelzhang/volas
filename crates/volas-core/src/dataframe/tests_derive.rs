@@ -32,7 +32,7 @@ fn frame(rows: usize) -> DataFrame {
     )
     .unwrap();
     df.set_computed("ma", std::sync::Arc::new(()), Reach { lookback: 2, resume: 3, continuation: 2, history: History::Window }).unwrap();
-    df.set_computed("ema", std::sync::Arc::new(()), Reach { lookback: 4, resume: 0, continuation: 4, history: History::Carried { operands: 0 } }).unwrap();
+    df.set_computed("ema", std::sync::Arc::new(()), Reach { lookback: 4, resume: 0, continuation: 4, history: History::Carried }).unwrap();
     let last = rows as f64 - 1.0;
     df.set_computed_states("ema", Some(vec![last]), Some(vec![last - 1.0]));
     df
@@ -192,7 +192,7 @@ fn a_tail_keeps_every_cached_column_with_its_states_and_lead() {
 fn a_recursion_without_a_state_keeps_its_whole_history() {
     let mut df = frame(10);
     df.set_column("kcw", Column::f64(vec![0.0; 10])).unwrap();
-    df.set_computed("kcw", std::sync::Arc::new(()), Reach { lookback: 1, resume: 0, continuation: 1, history: History::Carried { operands: 0 } }).unwrap();
+    df.set_computed("kcw", std::sync::Arc::new(()), Reach { lookback: 1, resume: 0, continuation: 1, history: History::Carried }).unwrap();
     let tail = df.rows(6, 10, &NoReplay);
     assert_eq!(lead(&tail), vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
     // a short lead of a long frame is a copy; one of most of its rows shares its buffers
@@ -236,7 +236,7 @@ fn a_lead_keeps_its_history_whatever_dtype_a_column_takes() {
 fn a_lead_shrinks_with_the_columns_that_read_it() {
     let mut df = frame(100);
     df.set_column("kcw", Column::f64(vec![0.0; 100])).unwrap();
-    df.set_computed("kcw", std::sync::Arc::new(()), Reach { lookback: 1, resume: 0, continuation: 1, history: History::Carried { operands: 0 } }).unwrap();
+    df.set_computed("kcw", std::sync::Arc::new(()), Reach { lookback: 1, resume: 0, continuation: 1, history: History::Carried }).unwrap();
     // ema replays from its checkpoint at row 89, which the tail holds the row after
     df.set_computed_checkpoint("ema", Ok(Checkpoint { at: 89, state: Some(vec![89.0].into()), raw: vec![] }));
     let tail = df.rows(90, 100, &NoReplay);
@@ -770,7 +770,7 @@ fn exact_integer_folds_with_float_history_succeed_and_inexact_folds_are_atomic()
 fn a_checkpoint_lead_keeps_raw_operands_but_does_not_duplicate_carried_tails() {
     let mut source = frame(100);
     source.set_computed("ema", std::sync::Arc::new(()), Reach {
-        lookback: 40, resume: 40, continuation: 40, history: History::Carried { operands: 7 },
+        lookback: 40, resume: 7, continuation: 40, history: History::Carried,
     }).unwrap();
     source.set_computed_checkpoint("ema", Ok(Checkpoint { at: 79, state: Some(vec![79.0].into()), raw: vec![] }));
     let tail = source.rows(90, 100, &NoReplay);

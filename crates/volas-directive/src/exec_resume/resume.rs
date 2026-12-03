@@ -106,8 +106,10 @@ pub(crate) fn resume_into(
     }
     let bc = bound(cmd);
     let start = window_start(node, cmd, from_row);
-    super::state::resume(df, &bc, start, prev_state, from_row, end, out, |ops, kernel, from, out| {
-        if !recursive(cmd) && resume == Resume::Step { step_rows(ops, &bc, kernel, from, out) }
+    let recursive = recursive(cmd);
+    let raw_tail = recursive || from_row >= node.resume_rows();
+    super::state::resume(df, &bc, start, prev_state, from_row, end, out, raw_tail, |ops, kernel, from, out| {
+        if !recursive && resume == Resume::Step { step_rows(ops, &bc, kernel, from, out) }
         else { resume_rows(ops, &bc, kernel, from, out, prefix) }
     })
 }

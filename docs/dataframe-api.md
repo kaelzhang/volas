@@ -117,8 +117,8 @@ Which gets the 2-period simple moving average on column `"close"`.
   valid only with it): the hidden margin of rows kept behind the visible ones, and the
   directives the frame computes exactly (see
   [What a bounded window computes](#bounded-rolling-window)). Pass a **list of
-  directives** to **declare** them: the margin is the largest of their
-  lookbacks (e.g. `['atr:14', 'ma:50']` → margin 49), and each is computed at
+  directives** to **declare** them: the margin covers their largest lookback or
+  continuation reach (e.g. `['atr:14', 'ma:50']` → margin 50), and each is computed at
   construction over all the given rows and cached — a running accumulator or a recursive
   one (`ma`, EMA, Wilder smoothing, a cumulative line, …) can only be computed this way.
   Or pass an **int**: the margin alone, declaring nothing. A raw-column directive
@@ -229,7 +229,8 @@ checkpoint and lead retain the history needed to replay a visible write exactly.
 
 `ready` (a property) is `True` only when every declared directive is past its warm-up
 on every visible row, counting the rows it reads complete (non-missing): the first value
-of each declared column is at or before the first visible row. It is updated in O(1)
+of each declared column is at or before the first visible row. It is `False` if any
+declared column has lost the history it needs to resume exactly. It is updated in O(1)
 per append. An assignment that turns a declared column into data removes its declaration.
 With no declarations left, `ready` is always `True`. Call `fulfill()` to refresh values.
 

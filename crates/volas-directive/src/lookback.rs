@@ -75,16 +75,11 @@ pub(crate) fn evaluates_on_a_window_node(node: &BoundNode) -> bool {
 /// The rows a cached directive column reads around its own ([`volas_core::Reach`]),
 /// fixed per directive: computed once when the column is cached, never per refresh.
 pub fn reach(node: &Ast) -> volas_core::Reach {
-    let history = history(node);
-    // The framed state owns the kernel's complete tail. Resolve the raw-frame
-    // requirement here, once per cached directive, rather than at every refresh.
-    let resume = match history {
-        volas_core::History::Carried { operands } => operands,
-        _ => resume_reach(node.node()),
-    };
     volas_core::Reach {
-        lookback: lookback_node(node.node()), resume,
-        continuation: continuation_reach(node.node()), history,
+        lookback: lookback_node(node.node()),
+        resume: node.resume_rows(),
+        continuation: continuation_reach(node.node()),
+        history: history(node),
     }
 }
 
@@ -103,19 +98,28 @@ pub fn history(node: &Ast) -> volas_core::History {
     if matches!(node.continuation(), Continuation::None) {
         unreachable!("every recursive line has a continuation"); // LCOV_EXCL_LINE
     }
-    History::Carried { operands: node.operand_rows() }
+    History::Carried
 }
 
-/// The rows of raw history a continuation reads before its first new row: the window of
-/// a carried command's operands, or of a chain's stateless remainder and its nodes'
-/// operands (a carried kernel's own rows are in its state). The one count behind
-/// [`volas_core::History::Carried`] and the rows a resume requires of its frame.
-pub(crate) fn operand_rows(root: &BoundNode, continuation: &crate::types::Continuation) -> usize {
+/// The raw rows a continuation needs, and the input warm-up if it uses a carried tail.
+/// A recursive state carries its complete kernel inputs. A finite-window kernel can
+/// read its outgoing input directly from the frame,
+/// so even that input must be past the operand's warm-up.
+pub(crate) fn resume_rows(continuation: &crate::types::Continuation) -> (usize, usize) {
     use crate::types::Continuation;
     match continuation {
-        Continuation::Own(_) => series_of(root).iter().map(lookback_node).max().unwrap_or(0),
-        Continuation::Chain(p) => p.frame_span,
-        Continuation::None => 0,
+        Continuation::Own(cmd) => {
+            let spec = &cmd.args.spec;
+            let kernel_rows = if spec.history(&cmd.args) == History::Recursive {
+                0
+            } else {
+                spec.window_resume_reach(&cmd.args)
+            };
+            let inputs = operand_lookback(&cmd.series);
+            (kernel_rows.saturating_add(inputs), inputs)
+        }
+        Continuation::Chain(p) => (p.frame_span, p.frame_span),
+        Continuation::None => (0, 0),
     }
 }
 
@@ -125,6 +129,10 @@ fn series_of(node: &BoundNode) -> &[BoundNode] {
         Node::Command(c) => &c.series,
         _ => &[],
     }
+}
+
+fn operand_lookback(series: &[BoundNode]) -> usize {
+    series.iter().map(lookback_node).max().unwrap_or(0)
 }
 
 /// The highest history class among a directive's commands (0 with none), and how many of
@@ -152,7 +160,7 @@ fn classes(node: &BoundNode) -> (u8, usize) {
 /// input tails carry those kernel rows across missing runs and head compaction.
 fn resume_reach(node: &BoundNode) -> usize {
     match command_of(node) {
-        Some((spec, args)) => spec.resume_reach(&args).saturating_add(series_of(node).iter().map(lookback_node).max().unwrap_or(0)),
+        Some((spec, args)) => spec.resume_reach(&args).saturating_add(operand_lookback(series_of(node))),
         _ => 0,
     }
 }
@@ -376,7 +384,7 @@ mod resume_frame_reach_tests {
 
     #[test]
     fn cached_resume_reach_counts_external_rows_not_the_framed_kernel_tail() {
-        for (text, raw_rows) in [("ema:12", 0), ("ema:5@(ma:200)", 0), ("sar", 0),
+        for (text, raw_rows) in [("ema:12", 0), ("ema:5@(hhv:20)", 19), ("sar", 0),
             ("ema:12 >< close", 1)] {
             let reach = reach(&parse(text).unwrap());
             assert_eq!(reach.resume, raw_rows, "{text}: the state owns the kernel tail");
@@ -384,5 +392,9 @@ mod resume_frame_reach_tests {
         }
         let window = reach(&parse("ma:200").unwrap());
         assert_eq!(window.resume, 200, "a window resume still reads its outgoing row");
+        let chain = reach(&parse("ma:3@(hhv:12-ema:3)").unwrap());
+        assert_eq!(chain.resume, 14, "the outgoing operand also needs its own lookback");
+        let nested = reach(&parse("ema:5@(ma:200)").unwrap());
+        assert_eq!(nested.resume, 200, "the inner window still reads its outgoing row");
     }
 }

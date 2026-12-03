@@ -486,6 +486,16 @@ def test_a_lost_history_reads_back_with_its_reason():
     assert state_of(pickle.loads(pickle.dumps(loaded)))['computed'][0]['lost'] == column['lost']
 
 
+def test_a_window_without_the_history_to_refresh_is_not_ready():
+    df = DataFrame(bars(0, 400), window=10, max_lookback=['ema:12'])
+    df.append(bars(400, 700))
+    column = dict(state_of(df)['computed'][0], checkpoint=None, state=None, state_before_last=None)
+    loaded = volas_rs._unpickle(altered(df, computed=[column]))
+    with pytest.raises(ValueError, match="cannot recompute 'ema:12' exactly"):
+        loaded['ema:12']
+    assert not loaded.ready
+
+
 def test_python_values_inside_a_frame_state_stay_plain():
     state = state_of(DataFrame(typed(), index=INDEXES['str']))
     for dtype, values, valid in state['columns']:

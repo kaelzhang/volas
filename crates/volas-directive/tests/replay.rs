@@ -304,7 +304,7 @@ fn a_short_first_anchor_replays_when_the_frame_holds_its_nonzero_history_start()
     frame.set_column("low", Column::f64(close.iter().map(|x| x - 1.0).collect())).unwrap();
     let text = "ema:5@(willr:5)";
     let node = parse(text).unwrap();
-    assert_eq!(node.operand_rows(), 4);
+    assert_eq!(node.resume_rows(), 4);
     let (column, state, before, anchors) = execute_for_cache(&frame, &node).unwrap();
     assert_eq!(anchors[0].at, frame.origin());
     assert!(anchors[0].state.is_some());

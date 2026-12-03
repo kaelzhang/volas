@@ -11,7 +11,7 @@ fn frame(rows: usize) -> DataFrame {
         None,
     )
     .unwrap();
-    let reach = Reach { lookback: 2, resume: 0, continuation: 2, history: History::Carried { operands: 0 } };
+    let reach = Reach { lookback: 2, resume: 0, continuation: 2, history: History::Carried };
     df.set_computed("ema", std::sync::Arc::new(()), reach).unwrap();
     df
 }
@@ -23,7 +23,7 @@ fn checkpoint(at: usize) -> Checkpoint {
 #[test]
 fn a_recursion_is_any_history_but_a_window() {
     assert!(!History::Window.recursive());
-    assert!(History::Carried { operands: 0 }.recursive());
+    assert!(History::Carried.recursive());
 }
 
 /// A checkpoint is kept per cached column, travels with a bounded window's own drop of

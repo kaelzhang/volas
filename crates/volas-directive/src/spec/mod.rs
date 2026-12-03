@@ -541,6 +541,11 @@ impl CommandSpec {
         if self.reads_past() { self.lookback_of(args).saturating_add(1) } else { self.resume_before }
     }
 
+    /// Prior inputs a finite-window kernel can read when continuing in place.
+    pub(crate) fn window_resume_reach(&self, args: &[ArgValue]) -> usize {
+        self.resume_reach(args).max(self.lookback_of(args))
+    }
+
     pub(crate) fn resume_rows(mut self, rows: usize) -> Self {
         self.resume_before = rows;
         self

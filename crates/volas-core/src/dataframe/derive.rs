@@ -33,7 +33,7 @@ use crate::error::{Result, VolasError};
 use crate::fxhash::FxHashMap;
 use crate::index::{Index, IndexKind};
 
-use super::{Checkpoint, CheckpointRef, ComputedMeta, DataFrame, History, Reach, ANCHOR_SPACING, STALE_BY_APPEND};
+use super::{Checkpoint, CheckpointRef, ComputedMeta, DataFrame, Reach, ANCHOR_SPACING, STALE_BY_APPEND};
 
 /// The directive layer's half of a contiguous selection: the history of a recursive
 /// cached column carried by its state at a row the source frame keeps no point of it
@@ -254,7 +254,7 @@ impl DataFrame {
         // history's start), kept with the rows after it in the lead, when it is within
         // `ANCHOR_SPACING` rows; else its checkpoint at the selection's boundary, replayed
         // now (forming the anchors it passes)
-        let carried = matches!(meta.reach.history, History::Carried { .. }) && meta.since < first;
+        let carried = meta.reach.history.recursive() && meta.since < first;
         let boundary_needed = carried && kept.is_none();
         let (mut anchors, nearest) = meta.anchors.selection(first, last.saturating_sub(1), boundary_needed.then(|| first - 1));
         let lazy = match carried && kept.is_none() {

@@ -131,7 +131,7 @@ impl PyDataFrame {
         if !has_resume
             && can_resume
             && vr > 0
-            && matches!(reach.history, volas_core::History::Carried { .. })
+            && reach.history.recursive()
         {
             has_resume = self.restore_carried_state(name, vr);
             has_state |= has_resume;
@@ -143,7 +143,7 @@ impl PyDataFrame {
         let lead = self.inner.lead_rows();
         if since < origin && lead > 0 {
             let stateless = reach.history.recursive() && !has_state;
-            let needed = if has_resume && reach.history.recursive() { reach.resume } else { reach.lead() };
+            let needed = if has_state && reach.history.recursive() { reach.resume } else { reach.lead() };
             let rows = match stateless {
                 true if since + lead >= origin => Some(origin - since),
                 _ if vr < needed => Some(needed - vr),
@@ -182,7 +182,7 @@ impl PyDataFrame {
             // One row at a time through the allocation-free step: each row's value and
             // the state as of it; the last two states are kept. Passing the row the next
             // drop of a bounded frame's head keeps, it leaves the checkpoint there.
-            let pending = self.pending_row(name, node, reach.history, vr);
+            let pending = self.pending_row(name, node, reach, vr);
             let mut row = vr;
             while row < height {
                 let value = self.inner.resume_computed_value(name, |live, prev, _, next| {
@@ -256,7 +256,7 @@ impl PyDataFrame {
         if reach.history.recursive() && !held {
             // The rows the recursion started on are gone: replay its checkpoint.
             // Replay may pass rows before the stale tail.
-            let pending = self.pending_row(name, node, reach.history, 0);
+            let pending = self.pending_row(name, node, reach, 0);
             return self.replay_column(name, node, (vr, height, since), pending);
         }
         // Cold / warm-up / no resume: recompute the column and capture both states.
@@ -379,15 +379,13 @@ impl PyDataFrame {
     }
 
     /// The absolute row whose checkpoint the next drop of a bounded frame's head keeps for
-    /// cached recursion `name` (`history`), when it is not kept yet: the drop keeps the
+    /// cached recursion `name`, when it is not kept yet: the drop keeps the
     /// frame's last `capacity` rows of twice that, so its head is `capacity` rows on.
-    fn pending_row(&self, name: &str, node: &Ast, history: volas_core::History, from: usize) -> Option<usize> {
-        let (Some(w), volas_core::History::Carried { operands }) = (&self.window, history) else {
-            return None;
-        };
+    fn pending_row(&self, name: &str, node: &Ast, reach: volas_core::Reach, from: usize) -> Option<usize> {
+        let w = self.window.as_ref().filter(|_| reach.history.recursive())?;
         // Compare frame-relative rows first: an ordinary append is already past
         // this boundary and needs neither absolute-coordinate sums nor an owner read.
-        let row = w.capacity - 1 + operands;
+        let row = w.capacity - 1 + reach.resume;
         if row < from || row >= self.inner.height() {
             return None;
         }

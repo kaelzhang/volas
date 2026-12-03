@@ -237,7 +237,7 @@ df['ma:2']
   缺失值从不被跳过：只要桶内任一输入值缺失（含 `NaN`、`±inf`），该列的聚合结果（`'first'` / `'last'` / `'max'` / `'min'` / `'sum'` 皆然）即为缺失（全缺失的桶也是缺失；有限输入相加溢出的 IEEE 中间结果仍可为 `±inf`），实时折叠与批量 `cumulate` 结果一致。`datetime` 列不支持 `'sum'`，`bool` / `str` 列只支持 `'first'` / `'last'`；不支持的组合在构造 frame 时即被拒绝。
 - **dtype** `Optional[str] = None` 构造时把每一列都转换为这一个 dtype（例如 `'float32'`），与 pandas 的 `DataFrame(data, dtype=...)` 相同。
 - **window** `Optional[int] = None` 把它变成一个**有界滚动窗口** frame，只暴露最后 `window` 行（参见[有界滚动窗口](#有界滚动窗口)）。需要配合 `max_lookback`。
-- **max_lookback** `Optional[int | list[str]] = None` **与 `window` 同时必填**（且只在有 `window` 时有效）：可见行之前保留的隐藏 margin 行数，以及该 frame 能精确计算的 directive（参见[有界窗口能计算什么](#有界窗口能计算什么)）。传一个**指标 directive 列表**即为**声明**它们：margin 取它们 lookback 的最大值（例如 `['atr:14', 'ma:50']` → margin 49），每个声明的 directive 在构造时基于全部给定行计算并缓存——滑动累加类或递归类指标（`ma`、EMA、Wilder 平滑、累积线等）只能以这种方式计算。传一个 **int** 则只给出 margin，不声明任何 directive。原始数据列（`'close'`）也是合法的列表项：它的 lookback 为零，并保持为数据列。未知名字 / 笔误（`'ma50'`）和空列表会被拒绝；列名与 frame 中某个数据列相同的 directive（数据列 `macd` 旁的 `'macd:'`）同样会被拒绝：请先重命名该数据列再声明。
+- **max_lookback** `Optional[int | list[str]] = None` **与 `window` 同时必填**（且只在有 `window` 时有效）：可见行之前保留的隐藏 margin 行数，以及该 frame 能精确计算的 directive（参见[有界窗口能计算什么](#有界窗口能计算什么)）。传一个**指标 directive 列表**即为**声明**它们：margin 取其预热和续算所需行数的最大值（例如 `['atr:14', 'ma:50']` → margin 50），每个声明的 directive 在构造时基于全部给定行计算并缓存——滑动累加类或递归类指标（`ma`、EMA、Wilder 平滑、累积线等）只能以这种方式计算。传一个 **int** 则只给出 margin，不声明任何 directive。原始数据列（`'close'`）也是合法的列表项：它的 lookback 为零，并保持为数据列。未知名字 / 笔误（`'ma50'`）和空列表会被拒绝；列名与 frame 中某个数据列相同的 directive（数据列 `macd` 旁的 `'macd:'`）同样会被拒绝：请先重命名该数据列再声明。
 
 ### 有界滚动窗口
 
@@ -264,7 +264,7 @@ for bar in feed:            # 可以永远运行；内存不增长
 
 #### `ready`——窗口是否已预热？
 
-`ready` 只有在仍声明的每个 directive 在每个可见行上都已度过预热期时才为 `True`，预热按它读取的完整（非缺失）行计数。声明列被成功覆盖为数据列后会退出这项检查。如果没有剩余声明，`ready` 恒为 `True`。它在每次 append 时以 O(1) 维护；读取新鲜值前仍需 `fulfill()`。
+`ready` 只有在仍声明的每个 directive 在每个可见行上都已度过预热期时才为 `True`，预热按它读取的完整（非缺失）行计数。任何声明列无法恢复精确续算所需的历史时，`ready` 为 `False`。声明列被成功覆盖为数据列后会退出这项检查。如果没有剩余声明，`ready` 恒为 `True`。它在每次 append 时以 O(1) 维护；读取新鲜值前仍需 `fulfill()`。
 
 ```py
 wf = DataFrame(seed, time_frame='15m', window=30, max_lookback=['atr:14'])

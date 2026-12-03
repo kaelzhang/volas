@@ -791,6 +791,13 @@ bar as a missing row. The supported aggregations per dtype are tabled in
 [Cumulation](docs/cumulation.md) (a datetime has no `sum`; `bool` / `str` only
 `first` / `last`), and an unsupported pair is rejected when the frame is built.
 
+## Bounded DataFrame retention
+
+An optional volas frame-level retention window also carries declared indicator history
+across batch appends. A declaration list sizes the hidden margin for both warm-up and
+continuation. `ready` requires recoverable history for every declaration.
+See [bounded rolling windows](docs/dataframe-api.md#bounded-rolling-window).
+
 ## Window aggregations (`rolling` / `expanding`): deliberate divergences
 
 The window API is pandas-aligned and differential-tested method by method

@@ -36,10 +36,7 @@ pub enum History {
     /// recomputing its window.
     Counted,
     /// Class 3, kept by the directive's continuation state (Own or Chain).
-    Carried {
-        /// Frame rows the continuation reads before a new row, beyond its carried tails.
-        operands: usize,
-    },
+    Carried,
 }
 
 impl History {
@@ -48,14 +45,14 @@ impl History {
         match self {
             History::Window => 1,
             History::Accumulator => 2,
-            History::Counted | History::Carried { .. } => 3,
+            History::Counted | History::Carried => 3,
         }
     }
 
     /// Whether a value depends on every row before it (a recursion anywhere): only a
     /// carried state or the whole history reproduces it.
     pub fn recursive(self) -> bool {
-        matches!(self, History::Carried { .. })
+        matches!(self, History::Carried)
     }
 }
 
@@ -775,10 +772,11 @@ impl DataFrame {
         true
     }
 
-    /// Each cached column's name, history class and the absolute row its history starts
-    /// at — what a bounded frame's drop of its head reads, without copying the states.
-    pub fn computed_histories(&self) -> Vec<(String, History, usize)> {
-        self.computed.iter().map(|(n, m)| (n.as_ref().to_owned(), m.reach.history, m.since)).collect()
+    /// The name, resume reach and absolute history start of every carried column.
+    /// Compaction uses this snapshot to move the checkpoints before dropping rows.
+    pub fn carried_histories(&self) -> Vec<(String, usize, usize)> {
+        self.computed.iter().filter(|(_, m)| m.reach.history.recursive())
+            .map(|(name, m)| (name.as_ref().to_owned(), m.reach.resume, m.since)).collect()
     }
 
     /// Whether cached column `name` keeps a pending checkpoint as of absolute row `at`.
@@ -921,7 +919,7 @@ mod pending_read_cost_tests {
     fn testing_a_pending_position_never_reads_its_cold_bank() {
         let mut frame = DataFrame::new(vec!["ema".into()], vec![Column::f64(vec![1.0; 4])], None).unwrap();
         frame.set_computed("ema", Arc::new(()), super::super::Reach {
-            lookback: 2, resume: 0, continuation: 2, history: History::Carried { operands: 0 },
+            lookback: 2, resume: 0, continuation: 2, history: History::Carried,
         }).unwrap();
         frame.set_computed_pending("ema", Some(Checkpoint { at: 2, state: Some(vec![42.0].into()), raw: vec![] }));
         BANK_READS.with(|reads| reads.set(0));

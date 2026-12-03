@@ -8,6 +8,13 @@ LINES = [f'{outer}@({operand})' for outer in ['ema:2', 'rsi:2']
          for operand in ['maxindex:2', 'minindex:3']]
 LINES += ['ema:5@(ema:3)', 'close>ema:5', 'close-ma:5+obv', 'ema:3-ema:5']
 
+CATCHUP_COMMANDS = [
+    'ma', 'wma', 'trima', 'vwma', 'boll', 'boll.upper', 'boll.lower', 'bbw', 'bias',
+    'accbands', 'accbands.upper', 'accbands.lower', 'linearreg', 'linearreg_angle',
+    'linearreg_intercept', 'linearreg_slope', 'tsf', 'cog', 'dpo', 'emv', 'hv', 'mfi',
+    'relative_vigor', 'stoch.k', 'stoch.slowk', 'stochf.d', 'stochf.fastd', 'vr', 'wvad',
+]
+
 
 def equal(got, want):
     a, b = np.asarray(got, dtype=float), np.asarray(want, dtype=float)
@@ -50,3 +57,60 @@ def test_declared_chain_events(d, tf, gaps):
             w.iat[1, 0] = 0.; u.iat[len(u)-2, 0] = 0.
             equal(w[d], u.exec(d, dtype='float64')[-3:])
     assert w._physical_height < 2 * (3 + __import__('volas').directive_lookback(d))
+
+
+@pytest.mark.parametrize('command', CATCHUP_COMMANDS)
+@pytest.mark.parametrize('window_term', ['hhv:12', 'llv:16', 'rsv:20'])
+@pytest.mark.parametrize('recursive_term', ['ema:3', 'obv', 'kama:4'])
+@pytest.mark.parametrize('window', [1, 4, 30, 200])
+def test_declared_window_chain_keeps_exact_history_across_large_appends(
+    command, window_term, recursive_term, window,
+):
+    rng = np.random.default_rng(12)
+    close = 100 + rng.normal(size=1070).cumsum()
+    open_ = close + rng.uniform(-1, 1, size=len(close))
+    data = {
+        'open': open_, 'high': np.maximum(open_, close) + 1,
+        'low': np.minimum(open_, close) - 1, 'close': close,
+        'volume': rng.integers(1, 10, size=len(close)),
+    }
+    d = f'{command}:3@({window_term}-{recursive_term})'
+
+    def frame(start, end):
+        return DataFrame({name: values[start:end] for name, values in data.items()})
+
+    def assert_matches_full_history(end):
+        actual = np.asarray(w[d], dtype=np.float64)
+        expected = np.asarray(frame(0, end).exec(d, dtype='float64'))
+        np.testing.assert_array_equal(actual.view(np.uint64), expected[-window:].view(np.uint64))
+        assert w.ready == np.isfinite(expected[:end - window + 1]).any()
+
+    w = DataFrame(frame(0, 300), window=window, max_lookback=[d])
+    w.append(frame(300, 550))
+    assert_matches_full_history(550)
+    w.append(frame(550, 800))
+    w.append(frame(800, len(close)))
+    w.fulfill()
+    assert_matches_full_history(len(close))
+
+
+def test_window_is_not_ready_when_a_declared_history_cannot_be_recovered():
+    d = 'ema:2@v'
+    w = DataFrame({'v': [1, 2, 3, 4]}, window=2, max_lookback=[d])
+    assert w.ready
+    for k in range(20):
+        w.append(DataFrame({'v': [2**60 if k == 3 else k]}))
+    with pytest.raises((ValueError, OverflowError), match=r'2\^53'):
+        w[d]
+    assert not w.ready
+
+
+@pytest.mark.parametrize('d', ['mom:3@(hhv:12-ema:3)', 'ma:3@(hhv:12-ema:3)'])
+def test_slice_replay_keeps_the_raw_rows_for_the_first_visible_operand(d):
+    close = 100 + np.random.default_rng(12).normal(size=1000).cumsum()
+    full = DataFrame({'close': close, 'high': close + 1})
+    expected = full[d][512:520]
+    tail = full.iloc[512:520]
+    # A write at the checkpoint boundary requires replay from the retained lead.
+    tail.iat[0, 1] = close[512] + 1
+    equal(tail[d], expected)
