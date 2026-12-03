@@ -10,7 +10,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use volas_core::{
-    binary_supertype, CellWrite, CmpOp, Column, DataFrame, DType, Index,
+    CellWrite, CmpOp, Column, DataFrame, DType, Index,
     IndexKind, Series,
 };
 
@@ -303,7 +303,7 @@ impl PyDataFrame {
             let scalar = CellScalar::of(other)?;
             df.columns()
                 .iter()
-                .map(|c| c.compare(&scalar.comparison(c.dtype(), c.len())?, op).map_err(pyerr))
+                .map(|c| scalar.compare_column(c, op))
                 .collect::<PyResult<_>>()?
         };
         cells(df, cols)
@@ -367,7 +367,7 @@ impl PyDataFrame {
     /// bool / str holes carry directionally too (like the Series version), not
     /// only float NaN. Backs `ffill` / `bfill`.
     pub(crate) fn fill_dir(&self, forward: bool) -> PyResult<PyDataFrame> {
-        self.map_columns(|c| Ok(c.fill_dir(forward)))
+        self.map_columns(|c| c.fill_dir(forward).map_err(pyerr))
     }
 
     /// Pairwise matrix (corr / cov) over the reducible columns ([`reduces`]); result column `j`
@@ -474,20 +474,10 @@ impl PyDataFrame {
                     return Ok(keep_col.clone());
                 }
                 let kd = keep_col.dtype();
-                let (other_col, target) = if let Some(fill) = &fill {
-                    let (oc, odt) = fill.column(kd, keep_col.len())?;
-                    // a float column absorbs any fill; a same-dtype fill keeps that
-                    // dtype; a mixed numeric fill promotes by the supertype.
-                    let target = if kd.is_float() || kd == odt {
-                        kd
-                    } else {
-                        binary_supertype(kd, odt)
-                    };
-                    (oc, target)
-                } else {
-                    (Column::na_of(kd, keep_col.len()), kd)
-                };
-                keep_col.select(&c, &other_col, target).map_err(pyerr)
+                match &fill {
+                    Some(fill) => fill.apply(keep_col, &c),
+                    None => keep_col.select(&c, &Column::na_of(kd, keep_col.len()), kd).map_err(pyerr),
+                }
             })
             .collect::<PyResult<Vec<_>>>()?;
         cells(base, cols)

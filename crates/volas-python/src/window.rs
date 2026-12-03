@@ -210,7 +210,7 @@ impl WinSpec {
         Ok(PySeries {
             inner: Series::new(
                 s.name().map(str::to_owned),
-                s.data().take_optional(&pos),
+                s.data().take_optional(&pos).map_err(pyerr)?,
                 Arc::clone(s.index()),
             ).map_err(pyerr)?,
         })

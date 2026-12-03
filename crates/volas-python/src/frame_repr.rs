@@ -88,6 +88,6 @@ impl PyDataFrame {
     /// DataFrame — a Series falls back to its text repr — so volas matches and
     /// exposes it on DataFrame alone.
     pub(crate) fn _repr_html_(&self) -> PyResult<String> {
-        Ok(render_frame_html(&*self.read()?))
+        render_frame_html(&*self.read()?)
     }
 }

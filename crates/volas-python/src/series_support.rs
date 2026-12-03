@@ -19,7 +19,7 @@ pub(crate) fn slice_series(s: &Series, slice: &Bound<'_, PySlice>) -> PyResult<P
     let info = slice_indices(slice, len)?;
     let positions = crate::frame_index::positional_slice(&info).positions()?;
     let index = Arc::new(s.index().take(&positions).map_err(pyerr)?);
-    let data = s.data().take(&positions);
+    let data = s.data().take(&positions).map_err(pyerr)?;
     Ok(PySeries {
         inner: Series::new(s.name().map(str::to_owned), data, index).map_err(pyerr)?,
     })
@@ -58,7 +58,7 @@ pub(crate) fn series_rhs_col(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<C
         }
         // an integer past int64 that float64 holds exactly (else a TypeError:
         // arithmetic on a rounded operand would be silently wrong), as a comparison
-        Ok(broadcast(&scalar.write(DType::F64)?, s.len()))
+        broadcast(&scalar.write(DType::F64)?, s.len())
     } else {
         Err(PyTypeError::new_err(
             "unsupported operand for a Series operation",
@@ -179,22 +179,15 @@ pub(crate) fn series_floordiv(s: &Series, other: &Bound<'_, PyAny>, swap: bool) 
 /// The right operand is built to the left column's dtype (a str scalar for a str
 /// column, a parsed timestamp for a datetime column, a number for a numeric one).
 pub(crate) fn series_cmp(s: &Series, other: &Bound<'_, PyAny>, op: CmpOp) -> PyResult<PySeries> {
-    let rhs = compare_rhs_col(s, other)?;
-    col_to_series(s, s.data().compare(&rhs, op).map_err(pyerr)?)
-}
-
-/// Build the right operand of a comparison as a column matching the left column's
-/// dtype: a `Series` contributes its own column (index-aligned); a scalar is
-/// broadcast and typed by the left dtype.
-pub(crate) fn compare_rhs_col(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<Column> {
-    if let Some(o) = borrowed::<PySeries>(other)? {
+    let out = if let Some(o) = borrowed::<PySeries>(other)? {
         require_aligned(s.index(), o.inner.index())?;
-        return Ok(o.inner.data().clone());
-    }
-    if let Some(values) = array_operand(s, other)? {
-        return Ok(values);
-    }
-    CellScalar::of(other)?.comparison(s.data().dtype(), s.len())
+        s.data().compare(o.inner.data(), op).map_err(pyerr)?
+    } else if let Some(values) = array_operand(s, other)? {
+        s.data().compare(&values, op).map_err(pyerr)?
+    } else {
+        CellScalar::of(other)?.compare_column(s.data(), op)?
+    };
+    col_to_series(s, out)
 }
 
 /// The non-NaN `f64` values of a column for the NaN-skipping float64 reduction
@@ -203,9 +196,9 @@ pub(crate) fn non_nan(col: &Column, op: &str) -> PyResult<Vec<f64>> {
     Ok(col.to_f64_domain(op).map_err(pyerr)?.into_iter().filter(|x| !x.is_nan()).collect())
 }
 
-/// A 1-row column repeated to `n` rows.
-pub(crate) fn broadcast(cell: &Column, n: usize) -> Column {
-    cell.take(&vec![0; n])
+/// A 1-row column repeated to `n` rows through the checked admission owner.
+pub(crate) fn broadcast(cell: &Column, n: usize) -> PyResult<Column> {
+    cell.repeat_first(n).map_err(pyerr)
 }
 
 /// The position of the first maximum (`want_max`) or minimum present value,
@@ -306,15 +299,21 @@ impl<'a, 'py> Fill<'a, 'py> {
         }
     }
 
-    /// The length-`n` fill column for a `dtype` column, plus the dtype it contributes.
-    pub(crate) fn column(&self, dtype: DType, n: usize) -> PyResult<(Column, DType)> {
+    /// Apply this fill to `col` wherever `keep[i]` is false, preserving or
+    /// promoting `col`'s dtype. String scalar fills charge only replaced cells.
+    pub(crate) fn apply(&self, col: &Column, keep: &[bool]) -> PyResult<Column> {
+        let kd = col.dtype();
         match self {
             // the default fill is a dtype-preserving all-NA column (str -> NA str,
             // datetime -> NaT, int/bool -> their NA), so a str/datetime `where` keeps
             // its kept values instead of funneling them to NaN.
-            Fill::Na => Ok((Column::na_of(dtype, n), dtype)),
-            Fill::Series(col) => Ok((col.clone(), col.dtype())),
-            Fill::Scalar(scalar) => scalar.column(dtype, n),
+            Fill::Na => col.select(keep, &Column::na_of(kd, col.len()), kd).map_err(pyerr),
+            Fill::Series(other) => {
+                let odt = other.dtype();
+                let target = if kd.is_float() || kd == odt { kd } else { volas_core::binary_supertype(kd, odt) };
+                col.select(keep, other, target).map_err(pyerr)
+            }
+            Fill::Scalar(scalar) => scalar.apply(col, keep),
         }
     }
 }
@@ -379,12 +378,30 @@ impl<'a, 'py> FillScalar<'a, 'py> {
         Ok(Some(FillScalar { scalar, kind }))
     }
 
-    /// The scalar broadcast to `n` rows for a `dtype` column, plus the dtype it
-    /// contributes.
-    pub(crate) fn column(&self, dtype: DType, n: usize) -> PyResult<(Column, DType)> {
+    /// Apply this scalar fill to `col` wherever `keep[i]` is false. A string
+    /// scalar fills only the replaced slots directly (never broadcasting across
+    /// kept cells) and admits total bytes before allocating.
+    pub(crate) fn apply(&self, col: &Column, keep: &[bool]) -> PyResult<Column> {
+        let kd = col.dtype();
+        if let (DType::Utf8, FillKind::Text(text)) = (kd, &self.kind) {
+            return col.select_str_scalar(keep, text).map_err(pyerr);
+        }
+        let (other_col, odt) = self.non_text_column(kd, col.len())?;
+        // a float column absorbs any fill; a same-dtype fill keeps that
+        // dtype; a mixed numeric fill promotes by the supertype.
+        let target = if kd.is_float() || kd == odt {
+            kd
+        } else {
+            volas_core::binary_supertype(kd, odt)
+        };
+        col.select(keep, &other_col, target).map_err(pyerr)
+    }
+
+    /// Broadcast a non-(Utf8, Text) scalar fill to `n` rows for a `dtype` column,
+    /// plus the dtype it contributes.
+    fn non_text_column(&self, dtype: DType, n: usize) -> PyResult<(Column, DType)> {
         let not_numeric = || PyTypeError::new_err("fill must be a number, a matching-dtype scalar, or a Series");
         match (dtype, &self.kind) {
-            (DType::Utf8, FillKind::Text(text)) => Ok((Column::str(vec![text.clone(); n]), DType::Utf8)),
             (DType::Utf8, _) => Err(PyTypeError::new_err("fill for a str column must be a string")),
             (DType::Datetime, _) => {
                 let instant = self.scalar.datetime_candidate().ok_or_else(|| PyTypeError::new_err(

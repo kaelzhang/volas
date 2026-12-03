@@ -87,7 +87,12 @@ impl PyDataFrame {
         let all_missing = df.columns().iter().all(|c| c.null_count() == c.len());
         if all_missing {
             return PyDataFrame::plain(
-                DataFrame::new(df.names().to_vec(), df.columns().iter().map(|c| c.take(&[])).collect(), None).map_err(pyerr)?,
+                DataFrame::new(
+                    df.names().to_vec(),
+                    df.columns().iter().map(|c| c.take(&[])).collect::<Result<Vec<_>, _>>().map_err(pyerr)?,
+                    None,
+                )
+                .map_err(pyerr)?,
             );
         }
         let mut cols = Vec::with_capacity(df.width());
@@ -99,7 +104,7 @@ impl PyDataFrame {
             cols.push(if m.inner.is_empty() {
                 Column::na_of(col.dtype(), 1)
             } else {
-                m.inner.data().take(&[0])
+                m.inner.data().take(&[0]).map_err(pyerr)?
             });
         }
         PyDataFrame::plain(

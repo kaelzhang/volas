@@ -17,7 +17,7 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 
 use volas_core::datetime::{Civil, Rounding};
-use volas_core::{datetime, Column, DataFrame, Series, Tz};
+use volas_core::{datetime, Column, DataFrame, Series, StrBufferBuilder, Tz, Validity};
 
 use crate::frame::PyDataFrame;
 use crate::scalar::{day_name, month_name, PyTimestamp};
@@ -228,13 +228,31 @@ impl PyDt {
     /// ``.dt.strftime``); str, NaT -> NA.
     fn strftime(&self, fmt: &str) -> PyResult<PySeries> {
         let formatter = datetime::Strftime::new(fmt);
-        let out = self
-            .map_ns(|ns| formatter.format(ns, &Tz::DATETIME_COLUMN))
-            .into_iter()
-            .map(Option::transpose)
-            .collect::<volas_core::Result<Vec<_>>>()
-            .map_err(pyerr)?;
-        self.wrap(Column::str_from_options(out))
+        let ns = self.ns();
+        let n = ns.len();
+        let present = ns.iter().filter(|&&x| x != datetime::NAT).count();
+        let min_total = if present > 0 {
+            formatter
+                .min_output_bytes()
+                .map_or(0, |row| (present as u128).saturating_mul(row))
+        } else {
+            0
+        };
+        let mut builder = StrBufferBuilder::try_with_total(n, min_total).map_err(pyerr)?;
+        let mut scratch = String::new();
+        for &instant in ns {
+            if instant == datetime::NAT {
+                builder.try_push("").map_err(pyerr)?;
+            } else {
+                formatter
+                    .format_into(instant, &Tz::DATETIME_COLUMN, &mut scratch)
+                    .map_err(pyerr)?;
+                builder.try_push(&scratch).map_err(pyerr)?;
+            }
+        }
+        let validity = Validity::from_valid_iter(n, ns.iter().map(|&x| x != datetime::NAT));
+        let col = Column::from_str_buffer(builder.finish(), validity).map_err(pyerr)?;
+        self.wrap(col)
     }
 
     /// Midnight of each element's day (pandas ``.dt.normalize()``); datetime,

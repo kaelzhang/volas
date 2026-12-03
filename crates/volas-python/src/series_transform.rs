@@ -308,7 +308,7 @@ impl PySeries {
         let c = self.inner.data();
         let keep: Vec<usize> = (0..c.len()).filter(|&i| c.is_valid(i)).collect();
         let index = Arc::new(self.inner.index().take(&keep).map_err(pyerr)?);
-        let data = self.inner.data().take(&keep);
+        let data = self.inner.data().take(&keep).map_err(pyerr)?;
         Ok(PySeries {
             inner: Series::new(self.inner.name().map(str::to_owned), data, index).map_err(pyerr)?,
         })
