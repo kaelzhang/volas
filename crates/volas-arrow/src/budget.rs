@@ -5,9 +5,8 @@
 //! import counts the bytes it would materialize before it allocates any of them, and
 //! refuses past its budget.
 
-use std::sync::OnceLock;
-
 use arrow_schema::ArrowError;
+use volas_core::host_memory;
 
 /// How an Arrow import takes its data: whether it borrows or copies, and how many bytes
 /// it may materialize.
@@ -47,60 +46,6 @@ pub(crate) fn admit(bytes: u128, options: ImportOptions) -> Result<(), ArrowErro
     Err(ArrowError::InvalidArgumentError(format!("the Arrow import would materialize {bytes} bytes, over {over}")))
 }
 
-/// The host's physical memory in bytes, queried once. Where the platform offers no
-/// query, the largest single allocation (`isize::MAX`) bounds an import instead.
-fn host_memory() -> u64 {
-    static HOST: OnceLock<u64> = OnceLock::new();
-    *HOST.get_or_init(|| physical_memory().unwrap_or(isize::MAX as u64))
-}
-
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-fn physical_memory() -> Option<u64> {
-    // SAFETY: `sysconf` reads a system configuration value; it takes no memory.
-    let (pages, size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
-    Some(u64::try_from(pages).ok()?.saturating_mul(u64::try_from(size).ok()?)).filter(|&bytes| bytes > 0)
-}
-
-#[cfg(windows)]
-fn physical_memory() -> Option<u64> {
-    /// `MEMORYSTATUSEX` (Win32 `sysinfoapi.h`).
-    #[repr(C)]
-    struct MemoryStatus {
-        length: u32,
-        memory_load: u32,
-        total_phys: u64,
-        avail_phys: u64,
-        total_page_file: u64,
-        avail_page_file: u64,
-        total_virtual: u64,
-        avail_virtual: u64,
-        avail_extended_virtual: u64,
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatus) -> i32;
-    }
-    let mut status = MemoryStatus {
-        length: std::mem::size_of::<MemoryStatus>() as u32,
-        memory_load: 0,
-        total_phys: 0,
-        avail_phys: 0,
-        total_page_file: 0,
-        avail_page_file: 0,
-        total_virtual: 0,
-        avail_virtual: 0,
-        avail_extended_virtual: 0,
-    };
-    // SAFETY: a `MEMORYSTATUSEX` whose `dwLength` names its size, as the call requires.
-    let done = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
-    done.then_some(status.total_phys).filter(|&bytes| bytes > 0)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows)))]
-fn physical_memory() -> Option<u64> {
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,7 +53,6 @@ mod tests {
     #[test]
     fn the_budget_is_the_host_memory_unless_max_bytes_tightens_it() {
         let host = host_memory();
-        assert!(host > 0 && host == physical_memory().unwrap_or(isize::MAX as u64), "{host}");
         let limit = |max_bytes| ImportOptions { copy: false, max_bytes };
         assert!(admit(u128::from(host), limit(None)).is_ok());
         let error = admit(u128::from(host) + 1, limit(None)).unwrap_err().to_string();
