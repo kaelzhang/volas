@@ -42,7 +42,7 @@ dtypes — a fast, pandas-subset CSV reader.
   so the index is tz-aware); the column may also be listed in `parse_dates`. See
   [Timezones](cumulation.md#timezones). Accepts either:
   - a fixed UTC offset, e.g. `'+08:00'` / `'-05:00'`
-  - an IANA timezone name, e.g. `'America/New_York'` / `'Asia/Shanghai'` / `'UTC'`
+  - an exact-case canonical IANA timezone key, e.g. `'America/New_York'` / `'Asia/Shanghai'` / `'UTC'` (case aliases such as `'america/new_york'` raise `ValueError` on every platform)
   - a `zoneinfo.ZoneInfo` or any other `tzinfo`
 - **date_unit?** `str | None = None` read `index_col` as an epoch number in this unit,
   exactly from its text (absolute UTC, a fractional epoch kept to the nearest
@@ -160,7 +160,8 @@ directive_lookback('repeat:5@(close > boll.upper)')
 ## tz_database(key: str = 'UTC') -> dict[str, str | None]
 
 Report the timezone database source and IANA release selected on first use for an
-IANA zone key. The call initializes the key if it has not been used yet.
+exact-case canonical IANA zone key. The call initializes the key if it has not been
+used yet.
 
 - **`source`** is the selected `TZPATH` directory or `'tzdata'` for the Python package.
 - **`version`** is the IANA release string when available and `None` otherwise.

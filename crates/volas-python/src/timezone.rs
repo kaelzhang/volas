@@ -25,8 +25,9 @@ pub(crate) fn parse(py: Python<'_>, key: &str) -> PyResult<Tz> {
     named(py, key)
 }
 
+static CACHE: OnceLock<Mutex<HashMap<String, Tz>>> = OnceLock::new();
+
 fn named(py: Python<'_>, key: &str) -> PyResult<Tz> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Tz>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Mutex::default);
     if let Some(zone) = cache.lock_py_attached(py)
         .unwrap_or_else(|error| error.into_inner()).get(key) {
@@ -34,6 +35,8 @@ fn named(py: Python<'_>, key: &str) -> PyResult<Tz> {
     }
     // Python I/O may release the GIL. Resolve and compile without the registry
     // lock; racing cold reads are harmless, and every caller uses the winner.
+    // `_resolve` enforces exact-case canonical keys, so `CACHE` and `_zones`
+    // store only canonical keys present in the selected database.
     let helper = adapter(py)?;
     let (data, source, version): (Bound<'_, PyBytes>, String, Option<String>) =
         helper.call_method1("_resolve", (key,))?.extract()?;

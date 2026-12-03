@@ -33,12 +33,32 @@ fn load_once(registry: &Registry, key: &str, read: impl FnOnce() -> Result<Arc<Z
 }
 
 fn read(key: &str) -> Result<Arc<ZoneRules>> {
-    for path in directories(std::env::var_os("TZDIR")) {
-        if let Ok(bytes) = std::fs::read(path.join(key)) {
-            return ZoneRules::load(key, bytes, path.to_string_lossy().into_owned(), version(&path));
+    read_from(&directories(std::env::var_os("TZDIR")), key)
+}
+
+fn read_from(dirs: &[std::path::PathBuf], key: &str) -> Result<Arc<ZoneRules>> {
+    for path in dirs {
+        if let Some(bytes) = exact_file(path, key).and_then(|file| std::fs::read(file).ok()) {
+            return ZoneRules::load(key, bytes, path.to_string_lossy().into_owned(), version(path));
         }
     }
     Err(VolasError::Value(format!("unknown timezone {key:?}")))
+}
+
+fn exact_file(root: &Path, key: &str) -> Option<std::path::PathBuf> {
+    let mut current = root.to_path_buf();
+    let mut parts = key.split('/').peekable();
+    while let Some(part) = parts.next() {
+        let entry = std::fs::read_dir(&current)
+            .ok()?
+            .filter_map(std::result::Result::ok)
+            .find(|entry| entry.file_name() == part)?;
+        current = entry.path();
+        if parts.peek().is_some() && !current.is_dir() {
+            return None;
+        }
+    }
+    current.is_file().then_some(current)
 }
 
 fn directories(override_path: Option<std::ffi::OsString>) -> Vec<std::path::PathBuf> {
@@ -131,6 +151,58 @@ mod tests {
         assert_eq!(version(&temp).as_deref(), Some("2026b"));
         std::fs::write(temp.join("tzdata.zi"), "# unknown\n").unwrap();
         assert_eq!(version(&temp), None);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn non_canonical_case_aliases_are_refused() {
+        for alias in ["america/new_york", "AMERICA/NEW_YORK", "America/new_york"] {
+            let err = load(alias).unwrap_err().to_string();
+            assert!(err.contains("unknown timezone"), "{alias:?} -> {err}");
+        }
+        assert!(load("America/New_York").is_ok());
+    }
+
+    #[test]
+    fn exact_file_and_registry_reject_case_aliases_and_non_files() {
+        let temp = std::env::temp_dir().join(format!("volas-tz-exact-{}", std::process::id()));
+        let missing = temp.join("does-not-exist");
+        let root = temp.join("zoneinfo");
+        std::fs::create_dir_all(root.join("America")).unwrap();
+        let tzif = super::super::tests_tzif::fixture(0, &[], &[(0, false, 0)], b"UTC\0", "");
+        std::fs::write(root.join("America/New_York"), &tzif).unwrap();
+        std::fs::write(root.join("UTC"), &tzif).unwrap();
+        std::fs::write(root.join("tzdata.zi"), "# version 2026b\n").unwrap();
+
+        let dirs = [missing, root.clone()];
+        let registry = Registry::default();
+        for bad in ["america/new_york", "America/new_york", "AMERICA/NEW_YORK", "utc", "America", "UTC/x"] {
+            let err = load_once(&registry, bad, || read_from(&dirs, bad)).unwrap_err().to_string();
+            assert!(err.contains("unknown timezone"), "{bad:?} -> {err}");
+        }
+        assert_eq!(registry.lock().unwrap().len(), 0);
+
+        let canonical = load_once(&registry, "America/New_York", || read_from(&dirs, "America/New_York")).unwrap();
+        assert_eq!(canonical.key(), "America/New_York");
+        assert_eq!(canonical.version(), Some("2026b"));
+        assert_eq!(registry.lock().unwrap().len(), 1);
+
+        // 16 distinct case aliases leave the registry size unchanged.
+        for mask in 1u8..=16 {
+            let mut bytes = b"America/New_York".to_vec();
+            for (bit, byte) in bytes.iter_mut().enumerate().take(5) {
+                if mask & (1 << bit) != 0 {
+                    *byte = if byte.is_ascii_lowercase() {
+                        byte.to_ascii_uppercase()
+                    } else {
+                        byte.to_ascii_lowercase()
+                    };
+                }
+            }
+            let alias = String::from_utf8(bytes).unwrap();
+            assert!(load_once(&registry, &alias, || read_from(&dirs, &alias)).is_err());
+        }
+        assert_eq!(registry.lock().unwrap().len(), 1);
         std::fs::remove_dir_all(temp).unwrap();
     }
 }

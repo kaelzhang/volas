@@ -40,11 +40,12 @@ impl Tz {
     /// Datetime columns carry UTC instants; only an index owns a named zone.
     pub const DATETIME_COLUMN: Tz = Tz::Utc;
 
-    /// Resolve a zone for Rust-only use: numeric offset, UTC, or an OS zoneinfo
-    /// file (`TZDIR` when set). Each named key keeps its first successful load
-    /// for the process; later calls share those rules without reading files.
-    /// Python uses its separate interpreter-source registry and passes bytes
-    /// to [`Tz::from_tzif`], which does not populate this OS-name registry.
+    /// Resolve a zone for Rust-only use: numeric offset, UTC, or an exact-case
+    /// canonical key in an OS zoneinfo directory (`TZDIR` when set). Each named
+    /// key keeps its first successful load for the process; later calls share
+    /// those rules without reading files. Python uses its separate
+    /// interpreter-source registry and passes bytes to [`Tz::from_tzif`], which
+    /// does not populate this OS-name registry.
     pub fn parse(s: &str) -> Result<Tz> {
         let s = s.trim();
         if let Some(fixed) = Self::parse_fixed(s) { return fixed; }

@@ -60,3 +60,19 @@ _timezone._resolve = resolve
     }).collect();
     assert!(rules.iter().all(|rule| Arc::ptr_eq(&rules[0], rule)));
 }
+
+#[test]
+fn non_canonical_case_aliases_do_not_grow_cache() {
+    Python::initialize();
+    Python::attach(|py| {
+        let before = CACHE.get_or_init(Mutex::default).lock_py_attached(py)
+            .unwrap_or_else(|error| error.into_inner()).len();
+        for alias in ["america/new_york", "AMERICA/NEW_YORK", "America/new_york", "utc"] {
+            let err = named(py, alias).unwrap_err();
+            assert!(err.to_string().contains("unknown timezone"), "{alias:?} -> {err}");
+        }
+        let after = CACHE.get_or_init(Mutex::default).lock_py_attached(py)
+            .unwrap_or_else(|error| error.into_inner()).len();
+        assert_eq!(after, before);
+    });
+}

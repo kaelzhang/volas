@@ -47,9 +47,9 @@ pub(crate) fn csv_delimiter(sep: &str) -> PyResult<u8> {
 ///     tz (str | tzinfo, optional): timezone for the ``index_col`` datetime — a *naive*
 ///         date string is interpreted in ``tz`` (stored UTC, the index tagged
 ///         with ``tz``, ``'UTC'`` included);
-///         accepts a fixed offset (``'+08:00'``), an IANA name
-///         (``'America/New_York'``), a ``zoneinfo.ZoneInfo`` or any ``tzinfo``. The column may also be listed in
-///         ``parse_dates``.
+///         accepts a fixed offset (``'+08:00'``), an exact-case canonical IANA
+///         key (``'America/New_York'``), a ``zoneinfo.ZoneInfo`` or any ``tzinfo``.
+///         The column may also be listed in ``parse_dates``.
 ///     date_unit (str, optional): read ``index_col`` as an epoch number in this
 ///         unit, exactly from its text (``'s'`` / ``'ms'`` / ``'us'`` / ``'ns'``,
 ///         absolute UTC; a
