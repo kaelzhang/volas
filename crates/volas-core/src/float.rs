@@ -447,13 +447,19 @@ impl Wide {
         else { self.power.max(other.power) }
     }
 
+    /// Whether `[value, power]` is a word pair [`Wide::words`] can write.
+    pub fn admits_words([value, power]: [f64; 2]) -> bool {
+        power == 0.0
+            || ((1024.0..=8192.0).contains(&power) && power.fract() == 0.0 && (1.0..2.0).contains(&value.abs()))
+    }
+
     /// Decode a continuation word pair. Public resume entry points can receive
     /// unrelated or malformed words, so bound the scale before doing arithmetic.
     /// Products, quotients and usize-sized totals of float64 terms fit this bound.
     pub fn from_words([value, power]: [f64; 2]) -> Self {
         if power == 0.0 {
             Self::of(value)
-        } else if (1024.0..=8192.0).contains(&power) && power.fract() == 0.0 && (1.0..2.0).contains(&value.abs()) {
+        } else if Self::admits_words([value, power]) {
             Self { significand: value, power: power as i64 }
         } else {
             Self::of(f64::NAN)

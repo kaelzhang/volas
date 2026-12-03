@@ -98,6 +98,26 @@ pub(crate) fn sequence_items<'py, T: FromPyObjectOwned<'py> + Held>(obj: &Bound<
     sequence_with(obj, storage, read).map(Option::unwrap_or_default)
 }
 
+/// Check that `obj` is a Python sequence (not `str`, passing `PySequence_Check`).
+fn sequence_check(obj: &Bound<'_, PyAny>) -> PyResult<()> {
+    if obj.is_instance_of::<PyString>() {
+        return Err(PyTypeError::new_err("Can't extract `str` to `Vec`"));
+    }
+    // SAFETY: `obj` is a live Python object, borrowed for the call; the check runs no
+    // Python code and cannot fail.
+    if unsafe { pyo3::ffi::PySequence_Check(obj.as_ptr()) } == 0 {
+        return Err(pyo3::CastError::new(obj.as_borrowed(), PySequence::type_object(obj.py()).into_any()).into());
+    }
+    Ok(())
+}
+
+/// Iterate the Python sequence `obj` (refusing `str` and non-sequences, without reserving
+/// by declared length).
+pub(crate) fn sequence_iter<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, pyo3::types::PyIterator>> {
+    sequence_check(obj)?;
+    obj.try_iter()
+}
+
 /// The items of the Python sequence `obj` as `read` converts them, one at a time — no
 /// item is kept as a Python object — `storage` naming them in a refusal. `read` keeps
 /// an item (`Continue(Some)`), skips it (`Continue(None)`), or finds `obj` no sequence
@@ -118,14 +138,7 @@ pub(crate) fn sequence_with<'py, T: Held>(
     storage: &'static str,
     mut read: impl FnMut(Bound<'py, PyAny>) -> PyResult<ControlFlow<(), Option<T>>>,
 ) -> PyResult<Option<Vec<T>>> {
-    if obj.is_instance_of::<PyString>() {
-        return Err(PyTypeError::new_err("Can't extract `str` to `Vec`"));
-    }
-    // SAFETY: `obj` is a live Python object, borrowed for the call; the check runs no
-    // Python code and cannot fail.
-    if unsafe { pyo3::ffi::PySequence_Check(obj.as_ptr()) } == 0 {
-        return Err(pyo3::CastError::new(obj.as_borrowed(), PySequence::type_object(obj.py()).into_any()).into());
-    }
+    sequence_check(obj)?;
     let declared = declared_len(obj)?.unwrap_or(0);
     let mut items = obj.try_iter()?;
     let Some(first) = items.next() else { return Ok(Some(Vec::new())) };

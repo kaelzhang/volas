@@ -621,7 +621,7 @@ pub use state_words::StateWordArena;
 mod history;
 pub use history::{Anchors, Checkpoint, CheckpointRef, History, ANCHOR_SPACING};
 mod snapshot;
-pub use snapshot::{ComputedContinuation, Continuation};
+pub use snapshot::{Carried, ComputedContinuation, Continuation};
 #[doc(hidden)]
 pub use history::ANCHOR_CHUNK_POINTS;
 

@@ -183,19 +183,39 @@ impl MaStage {
         self.state_len().saturating_add(self.reach())
     }
 
-    /// Check the carried words even when no new stage input needs processing.
+    /// Validate a recursive stage's own words (`[seen, kernel...]`) without its shared tail.
+    #[doc(hidden)]
     #[cold]
     #[inline(never)]
-    pub(in crate::raw::indicators) fn admits_chained(&self, state: &[f64]) -> bool {
-        if self.period == 0 || state.len() != self.chained_len() { return false; }
-        let own = &state[..self.state_len()];
+    pub fn admits_own(&self, own: &[f64]) -> bool {
+        let MaKind::Recursive(kind) = self.kind else { return false };
+        own.len() == 1 + kind.kernel_len()
+            && kind.seen(self.period, own[0]).is_some_and(|seen| {
+                seen < kind.seed_len(self.period) || kind.admits_kernel(&own[1..])
+            })
+    }
+
+    /// Validate the carried words of a standalone moving-average stage.
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn admits_state(&self, state: &[f64]) -> bool {
+        if self.period == 0 || state.len() != self.state_len() { return false; }
         match self.kind {
-            MaKind::Finite(FiniteKind::Sma) => Slide::<1>::from_state(own).is_some(),
-            MaKind::Finite(FiniteKind::Wma) => super::ma::read_wma_state(own).is_some(),
-            MaKind::Finite(FiniteKind::Trima) => own.chunks_exact(kernels::SMA_STATE)
+            MaKind::Finite(FiniteKind::Sma) => Slide::<1>::from_state(state).is_some(),
+            MaKind::Finite(FiniteKind::Wma) => super::ma::read_wma_state(state).is_some(),
+            MaKind::Finite(FiniteKind::Trima) => state.chunks_exact(kernels::SMA_STATE)
                 .all(|words| Slide::<1>::from_state(words).is_some()),
-            MaKind::Recursive(kind) => kind.seen(self.period, own[0]).is_some(),
+            MaKind::Recursive(kind) => self.admits_own(&state[..1 + kind.kernel_len()]),
         }
+    }
+
+    /// Check the carried words even when no new stage input needs processing.
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn admits_chained(&self, state: &[f64]) -> bool {
+        state.len() == self.chained_len() && self.admits_state(&state[..self.state_len()])
     }
 
     /// One row of the average of a series produced one row at a time — `newest` is its
@@ -258,6 +278,17 @@ impl RecursiveKind {
             Self::Tema | Self::Kama => 3,
             Self::Mama => crate::raw::indicators::MAMA_STATE_LEN,
             Self::T3 => 6,
+        }
+    }
+
+    fn admits_kernel(self, kernel: &[f64]) -> bool {
+        match self {
+            Self::Ema => super::ema_state_admits(kernel),
+            Self::Dema => super::dema_state_admits(kernel),
+            Self::Tema => super::tema_state_admits(kernel),
+            Self::Kama => super::kama_state_admits(kernel),
+            Self::Mama => crate::raw::indicators::mama_state_admits(kernel),
+            Self::T3 => super::t3_state_admits(kernel),
         }
     }
     /// Whether the raw kernel starts at the first non-NaN input itself (the EMA cascades

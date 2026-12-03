@@ -634,6 +634,34 @@ pub fn cog_step(close: &[f64], period: usize, row: usize, state: &[f64], next: &
     Some(value)
 }
 
+#[doc(hidden)]
+pub fn rsi_state_admits(state: &[f64]) -> bool { GainLoss::from_state(state).is_some() }
+
+#[doc(hidden)]
+pub fn stochrsi_state_admits(
+    fastk_period: usize, is_d: bool, fastd_period: usize, matype: usize, state: &[f64],
+) -> bool {
+    let Some(c) = fastk_period.checked_sub(1) else { return false };
+    let ma = if is_d {
+        let Some(m) = super::MaStage::new(fastd_period, matype) else { return false };
+        Some(m)
+    } else { None };
+    let Some(input_end) = RSI_STATE.checked_add(c) else { return false };
+    state.len().checked_sub(input_end) == Some(ma.as_ref().map_or(0, super::MaStage::chained_len))
+        && GainLoss::from_state(&state[..RSI_STATE]).is_some()
+        && ma.is_none_or(|m| m.admits_chained(&state[input_end..]))
+}
+
+#[doc(hidden)]
+pub fn cog_state_admits(period: usize, state: &[f64]) -> bool {
+    let Ok(st) = <[f64; COG_STATE]>::try_from(state) else { return false };
+    let (Some(bad), Some(seen)) = (crate::guard::decode_state_count(st[4]), crate::guard::decode_state_count(st[5])) else {
+        return false;
+    };
+    period > 0 && matches!(st[6], 0.0 | 1.0) && !(st[6] == 1.0 && (seen < period || bad != 0))
+        && bad <= seen.min(period) && seen <= period.saturating_add(1)
+}
+
 
 /// Rank Correlation Index (TradingView `ta.rci`): Spearman's rank correlation
 /// between `close` and the bar index over `period` bars, scaled to `[-100, 100]`.

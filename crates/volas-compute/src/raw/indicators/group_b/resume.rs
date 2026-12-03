@@ -5,7 +5,7 @@
 
 use crate::guard::{ring_push, state_after, Slide};
 use crate::missing;
-use crate::raw::indicators::{wma_initial, wma_row, MaStage, WMA_STATE};
+use crate::raw::indicators::{read_wma_state, wma_initial, wma_row, MaStage, WMA_STATE};
 use crate::raw::kernels::{self, SMA_STATE};
 
 /// The `p`-bar rate of change of `close` at `i` (NaN before `p` bars exist).
@@ -360,4 +360,26 @@ pub fn vr_step(close: &[f64], volume: &[f64], n: usize, row: usize, state: &[f64
     next.copy_from_slice(&staged);
     Some(super::vr_of(means, n, row, close, volume))
 }
+}
+
+#[doc(hidden)]
+pub fn coppock_state_admits(state: &[f64]) -> bool {
+    read_wma_state(state).is_some()
+}
+#[doc(hidden)]
+pub fn relative_vigor_state_admits(signal: bool, state: &[f64]) -> bool {
+    state.len() == rvi_state_len(signal)
+        && state[..2 * SMA_STATE].chunks_exact(SMA_STATE).all(|w| Slide::<1>::from_state(w).is_some())
+}
+#[doc(hidden)]
+pub fn dkx_state_admits(ma: Option<usize>, state: &[f64]) -> bool {
+    state.len() == dkx_state_len(ma)
+        && read_wma_state(&state[..WMA_STATE]).is_some()
+        && ma.is_none_or(|m| MaStage::new(m, 0).is_some_and(|s| s.admits_chained(&state[WMA_STATE..])))
+}
+#[doc(hidden)]
+pub fn wvad_state_admits(state: &[f64]) -> bool { Slide::<1>::from_state(state).is_some() }
+#[doc(hidden)]
+pub fn vr_state_admits(state: &[f64]) -> bool {
+    state.len() == 3 * SMA_STATE && state.chunks_exact(SMA_STATE).all(|w| Slide::<1>::from_state(w).is_some())
 }

@@ -2,6 +2,7 @@
 //! Recursive warm-up uses the same bounded continuation model as seeded history.
 //! Lines without a representable continuation retain raw inputs until they can resume.
 
+use std::collections::HashSet;
 use volas_core::{Checkpoint, Column, DataFrame};
 use crate::types::{Ast, BoundNode, Node};
 
@@ -9,25 +10,50 @@ fn supported(node: &Ast) -> bool {
     !matches!(node.continuation(), crate::types::Continuation::None)
 }
 
-fn columns(node: &BoundNode, names: &mut Vec<String>) {
+fn columns(node: &BoundNode, names: &mut Vec<String>, seen: &mut HashSet<String>) {
     match node {
         Node::Data(n) => {
-            if !names.contains(n) { names.push(n.clone()); }
+            if seen.insert(n.clone()) { names.push(n.clone()); }
         }
         Node::Name(n) if super::as_command(node).is_none() => {
-            if !names.contains(n) { names.push(n.clone()); }
+            if seen.insert(n.clone()) { names.push(n.clone()); }
         }
         Node::Command(_) | Node::Name(_) => {
             let cmd = super::as_command(node).expect("a bound command or a command name");
             for (i, default) in cmd.args.spec.series.iter().enumerate() {
-                if let Some(s) = crate::exec::operand(&cmd.series, i) { columns(s, names); }
-                else if !names.iter().any(|n| n == default) { names.push((*default).into()); }
+                if let Some(s) = crate::exec::operand(&cmd.series, i) { columns(s, names, seen); }
+                else if seen.insert((*default).into()) { names.push((*default).into()); }
             }
         }
-        Node::Unary { operand, .. } => columns(operand, names),
-        Node::Binary { left, right, .. } => { columns(left, names); columns(right, names); }
+        Node::Unary { operand, .. } => columns(operand, names, seen),
+        Node::Binary { left, right, .. } => { columns(left, names, seen); columns(right, names, seen); }
         Node::Scalar(_) => {}
     }
+}
+
+/// The data column names a raw (unseeded) checkpoint of `node` carries, or `None`
+/// when `node` has no continuation and therefore never carries a checkpoint.
+pub fn checkpoint_raw_columns(node: &Ast) -> Option<HashSet<String>> {
+    if !supported(node) {
+        return None;
+    }
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    columns(node.node(), &mut names, &mut seen);
+    Some(seen)
+}
+
+/// Whether `point` is a history checkpoint of `node` in the producer's format:
+/// `node` supports continuation, a carried state has no raw columns and passes
+/// [`super::admits_state`], and a raw checkpoint carries exactly the columns `node` reads.
+pub fn admits_checkpoint(node: &Ast, point: &Checkpoint) -> bool {
+    let Some(mut expected) = checkpoint_raw_columns(node) else {
+        return false;
+    };
+    if let Some(words) = point.state.as_deref() {
+        return point.raw.is_empty() && super::state::admits(node, words);
+    }
+    point.raw.len() == expected.len() && point.raw.iter().all(|(n, _)| expected.remove(n))
 }
 
 pub fn capture(df: &DataFrame, node: &Ast, end: usize) -> Option<Checkpoint> {
@@ -42,7 +68,8 @@ pub fn checkpoint(df: &DataFrame, node: &Ast, state: Option<Vec<f64>>, end: usiz
     let raw = if state.is_none() {
         if !whole { return None; }
         let mut names = Vec::new();
-        columns(node.node(), &mut names);
+        let mut seen = HashSet::new();
+        columns(node.node(), &mut names, &mut seen);
         names.into_iter().map(|n| Some((n.clone(), df.column(&n).ok()?.slice(0, end)))).collect::<Option<Vec<_>>>()?
     } else { Vec::new() };
     Some(Checkpoint { at: df.origin() + end - 1, state: state.map(volas_core::StateWords::from), raw })
@@ -145,5 +172,70 @@ mod tests {
             assert!(replay(&df, &node, &cp, 20, 0).is_none(), "at {}", cp.at);
             assert!(replay_live(&df, &node, &cp, 20, 0).is_none(), "at {}", cp.at);
         }
+    }
+
+    #[test]
+    fn checkpoint_admission_enforces_state_xor_raw_and_exact_column_set() {
+        let df = DataFrame::new(
+            vec!["high".into(), "low".into(), "close".into(), "extra".into()],
+            vec![
+                Column::f64(vec![2., 3., 4., 5., 6., 7.]),
+                Column::f64(vec![0., 1., 2., 3., 4., 5.]),
+                Column::f64(vec![1., 2., 3., 4., 5., 6.]),
+                Column::f64(vec![9., 9., 9., 9., 9., 9.]),
+            ],
+            None,
+        ).unwrap();
+        let bind = |expr: &str| {
+            let parsed = crate::parse(expr).unwrap();
+            crate::bind_frame_resolved(&parsed, &|n| df.has_column(n).then(|| n.to_string()), expr).unwrap()
+        };
+        let col = || Column::f64(vec![1., 2., 3.]);
+
+        // Single recursive directive (ema:3)
+        let ema = bind("ema:3");
+        let expected = checkpoint_raw_columns(&ema).unwrap();
+        assert_eq!(expected, HashSet::from(["close".to_string()]));
+        let sealed = capture(&df, &ema, 4).unwrap();
+        assert!(admits_checkpoint(&ema, &sealed));
+        assert!(!admits_checkpoint(&ema, &Checkpoint {
+            raw: vec![("close".into(), col())],
+            ..sealed.clone()
+        }));
+        assert!(!admits_checkpoint(&ema, &Checkpoint {
+            at: 3,
+            state: Some(vec![99.0].into()),
+            raw: Vec::new(),
+        }));
+        assert!(admits_checkpoint(&ema, &Checkpoint { at: 2, state: None, raw: vec![("close".into(), col())] }));
+        assert!(!admits_checkpoint(&ema, &Checkpoint { at: 2, state: None, raw: Vec::new() }));
+        assert!(!admits_checkpoint(&ema, &Checkpoint {
+            at: 2,
+            state: None,
+            raw: vec![("close".into(), col()), ("extra".into(), col())],
+        }));
+        assert!(!admits_checkpoint(&ema, &Checkpoint {
+            at: 2,
+            state: None,
+            raw: vec![("close".into(), col()), ("close".into(), col())],
+        }));
+
+        // Multi-column directive (atr:3)
+        let atr = bind("atr:3");
+        assert!(admits_checkpoint(&atr, &Checkpoint {
+            at: 2,
+            state: None,
+            raw: vec![("high".into(), col()), ("low".into(), col()), ("close".into(), col())],
+        }));
+        assert!(!admits_checkpoint(&atr, &Checkpoint {
+            at: 2,
+            state: None,
+            raw: vec![("high".into(), col()), ("low".into(), col())],
+        }));
+
+        // Stateless directive (close + 1)
+        let plain = bind("close + 1");
+        assert!(checkpoint_raw_columns(&plain).is_none());
+        assert!(!admits_checkpoint(&plain, &Checkpoint { at: 2, state: None, raw: vec![("close".into(), col())] }));
     }
 }

@@ -698,6 +698,17 @@ pub fn trima_state(data: &[f64], period: usize, origin: usize) -> Option<Vec<f64
     super::MaStage::new(period, 5)?.state(data.len(), origin, |j| data[j])
 }
 
+#[doc(hidden)]
+pub fn dema_state_admits(state: &[f64]) -> bool { state.len() == 2 }
+#[doc(hidden)]
+pub fn tema_state_admits(state: &[f64]) -> bool { state.len() == 3 }
+#[doc(hidden)]
+pub fn t3_state_admits(state: &[f64]) -> bool { state.len() == 6 }
+#[doc(hidden)]
+pub fn trima_state_admits(period: usize, state: &[f64]) -> bool {
+    super::MaStage::new(period, 5).is_some_and(|stage| stage.admits_state(state))
+}
+
 /// One row of [`trima`] at `row`, from `state` into `next`.
 pub fn trima_step(data: &[f64], period: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
     if row >= data.len() {

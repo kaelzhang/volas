@@ -40,17 +40,19 @@
 //!   `refold_next`;
 //! - `"window"`: `None`, or `window`, `max_lookback` and `declared`.
 
+use std::collections::{HashMap, HashSet};
+
 use numpy::IntoPyArray;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use volas_core::{
-    Checkpoint, Column, ColumnView, ComputedContinuation, Continuation, DataFrame, Index, IndexKind,
-    Series, StateWords, Tz, Validity, VolasError,
+    Carried, Checkpoint, Column, ColumnView, ComputedContinuation, Continuation, DataFrame, Index,
+    IndexKind, Series, StateWords, Tz, Validity, VolasError,
 };
 
 use crate::coerce::{numpy_bools, numpy_input, parse_dtype, Plain};
-use crate::sequence::{sequence_items, sequence_with};
+use crate::sequence::{sequence_items, sequence_iter};
 #[allow(unused_imports)]
 use crate::*;
 
@@ -241,7 +243,16 @@ fn frame_state(state: &Bound<'_, PyDict>, frame: &DataFrame) -> PyResult<()> {
 /// The frame `names` / `columns` / `index` of `state` describe — as tall as its index.
 fn frame_from_state(state: &Bound<'_, PyDict>) -> PyResult<DataFrame> {
     let names = sequence_items::<String>(&entry(state, "names")?, "column labels")?;
-    let columns = entry(state, "columns")?.try_iter()?.map(|c| column_from_state(&c?)).collect::<PyResult<Vec<_>>>()?;
+    let mut columns = Vec::new();
+    for column in entry(state, "columns")?.try_iter()? {
+        if columns.len() == names.len() {
+            return Err(pyerr(VolasError::Shape(format!(
+                "column names and columns have different lengths ({} vs more)",
+                names.len()
+            ))));
+        }
+        columns.push(column_from_state(&column?)?);
+    }
     DataFrame::new(names, columns, Some(index_from_state(&entry(state, "index")?)?)).map_err(pyerr)
 }
 
@@ -249,19 +260,62 @@ fn named_columns<'py>(py: Python<'py>, columns: &[(String, Column)]) -> PyResult
     columns.iter().map(|(name, column)| Ok((name.clone(), column_state(py, column)?))).collect()
 }
 
-/// Each `(name, column)` pair converted as it is read: no Python object is kept per
-/// column.
-fn named_columns_from_state(state: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Column)>> {
-    let read = |pair: Bound<'_, PyAny>| {
-        let (name, column) = pair.extract::<(String, Bound<'_, PyAny>)>()?;
-        Ok(std::ops::ControlFlow::Continue(Some((name, column_from_state(&column)?))))
+/// Read `checkpoint.raw` for a bound cached column: admit the column-name set
+/// against `node` (and empty when `has_state`) before converting any column object.
+fn raw_from_state(
+    state: &Bound<'_, PyAny>,
+    node: &volas_directive::Ast,
+    has_state: bool,
+    column: &str,
+) -> PyResult<Vec<(String, Column)>> {
+    let refuse = || {
+        PyValueError::new_err(format!(
+            "the frame's continuation is not its own: \"checkpoint.raw\" of the cached column \"{column}\""
+        ))
     };
-    sequence_with(state, "named columns", read).map(Option::unwrap_or_default)
+    let mut items = sequence_iter(state)?;
+    if has_state {
+        return match items.next() {
+            None => Ok(Vec::new()),
+            Some(item) => {
+                let _ = item?;
+                Err(refuse())
+            }
+        };
+    }
+    let Some(mut expected) = volas_directive::exec::checkpoint_raw_columns(node) else {
+        return Err(refuse());
+    };
+    let mut pairs = Vec::with_capacity(expected.len());
+    for pair in items {
+        let (name, col) = pair?.extract::<(String, Bound<'_, PyAny>)>()?;
+        if !expected.remove(&name) {
+            return Err(refuse());
+        }
+        pairs.push((name, col));
+    }
+    if !expected.is_empty() {
+        return Err(refuse());
+    }
+    pairs.into_iter().map(|(name, col)| Ok((name, column_from_state(&col)?))).collect()
 }
 
-/// A column read from a state was admitted where its values were read
-/// ([`column_from_state`]): its pair is charged the slot and the name.
-impl crate::sequence::Held for Column {}
+/// Read `lead` `(name, column)` pairs: admit each name as a unique data column before
+/// converting any column object.
+fn lead_from_state(state: &Bound<'_, PyAny>, data_names: &HashSet<String>) -> PyResult<Vec<(String, Column)>> {
+    let mut seen = HashSet::with_capacity(data_names.len());
+    let mut pairs = Vec::new();
+    for pair in sequence_iter(state)? {
+        let (name, col) = pair?.extract::<(String, Bound<'_, PyAny>)>()?;
+        if !data_names.contains(&name) || !seen.insert(name.clone()) {
+            return Err(PyValueError::new_err(format!(
+                "the frame's continuation is not its own: rows of \"{name}\" before row 0"
+            )));
+        }
+        pairs.push((name, col));
+    }
+    pairs.into_iter().map(|(name, col)| Ok((name, column_from_state(&col)?))).collect()
+}
 
 /// An error a frame keeps (why a history has no checkpoint) as `(kind, message)`.
 fn error_state(error: &VolasError) -> (&'static str, String) {
@@ -282,17 +336,18 @@ fn error_state(error: &VolasError) -> (&'static str, String) {
     }
 }
 
-fn error_from_state((kind, message): (String, String)) -> VolasError {
+fn error_from_state((kind, message): (String, String)) -> PyResult<VolasError> {
     match kind.as_str() {
-        "column" => VolasError::ColumnNotFound(message),
-        "dtype" => VolasError::DType(message),
-        "shape" => VolasError::Shape(message),
-        "index" => VolasError::Index(message),
-        "key" => VolasError::Key(message),
-        "overflow" => VolasError::Overflow(message),
-        "memory" => VolasError::Memory(message),
-        "parse" => VolasError::Parse(message),
-        _ => VolasError::Value(message),
+        "column" => Ok(VolasError::ColumnNotFound(message)),
+        "dtype" => Ok(VolasError::DType(message)),
+        "shape" => Ok(VolasError::Shape(message)),
+        "index" => Ok(VolasError::Index(message)),
+        "key" => Ok(VolasError::Key(message)),
+        "value" => Ok(VolasError::Value(message)),
+        "overflow" => Ok(VolasError::Overflow(message)),
+        "memory" => Ok(VolasError::Memory(message)),
+        "parse" => Ok(VolasError::Parse(message)),
+        other => Err(malformed(&format!("error kind {other:?}"))),
     }
 }
 
@@ -319,8 +374,11 @@ fn computed_state<'py>(py: Python<'py>, column: &ComputedContinuation) -> PyResu
     Ok(state)
 }
 
-fn computed_from_state(state: &Bound<'_, PyAny>) -> PyResult<ComputedContinuation> {
-    let state = state.cast::<PyDict>()?;
+fn computed_from_state(
+    state: &Bound<'_, PyDict>,
+    name: String,
+    node: &volas_directive::Ast,
+) -> PyResult<ComputedContinuation> {
     let state_words = |value: Bound<'_, PyAny>| -> PyResult<Option<Vec<f64>>> {
         (!value.is_none()).then(|| words::<f64>(&value, "the state words", "float64")).transpose()
     };
@@ -330,39 +388,42 @@ fn computed_from_state(state: &Bound<'_, PyAny>) -> PyResult<ComputedContinuatio
         point if point.is_none() => None,
         point => {
             let point = point.cast::<PyDict>()?;
-            Some(Checkpoint {
-                at: entry(point, "at")?.extract()?,
-                state: state_words(entry(point, "state")?)?.map(StateWords::from),
-                raw: named_columns_from_state(&entry(point, "raw")?)?,
-            })
+            let at = entry(point, "at")?.extract()?;
+            let cp_state = state_words(entry(point, "state")?)?.map(StateWords::from);
+            let raw = raw_from_state(&entry(point, "raw")?, node, cp_state.is_some(), &name)?;
+            Some(Checkpoint { at, state: cp_state, raw })
         }
     };
+    let lost = entry(state, "lost")?
+        .extract::<Option<(String, String)>>()?
+        .map(error_from_state)
+        .transpose()?;
     Ok(ComputedContinuation {
-        name: entry(state, "name")?.extract()?,
+        name,
         valid_rows: entry(state, "valid_rows")?.extract()?,
         since: entry(state, "since")?.extract()?,
         first_present: entry(state, "first_present")?.extract()?,
         state: carried,
         state_before_last: state_words(entry(state, "state_before_last")?)?,
         checkpoint,
-        lost: entry(state, "lost")?.extract::<Option<(String, String)>>()?.map(error_from_state),
+        lost,
     })
 }
 
 // --- DataFrame ---------------------------------------------------------------
 
 /// The directive cached column `name` (holding `held` values, when the frame has it)
-/// computes, bound against the data columns of `data` — what a refresh of it continues.
-/// The name is the canonical spelling of that directive, so it binds to itself, and the
-/// column holds the dtype the directive's rows have over those columns (its rows over
-/// none of them say which); anything else is not a frame's own.
-fn rebind(data: &DataFrame, name: &str, held: Option<volas_core::DType>) -> PyResult<(volas_core::Directive, volas_core::Reach)> {
+/// computes, bound against the zero-row schema of the data columns (`empty`) — what a
+/// refresh of it continues. The name is the canonical spelling of that directive, so it
+/// binds to itself, and the column holds the dtype the directive's rows have over those
+/// columns (its rows over none of them say which); anything else is not a frame's own.
+fn rebind(empty: &DataFrame, name: &str, held: Option<volas_core::DType>) -> PyResult<(volas_core::Directive, volas_core::Reach)> {
     let parsed = volas_directive::parse(name).map_err(directive_err)?;
-    let bound = PyDataFrame::bind(data, &parsed, name)?;
+    let bound = PyDataFrame::bind(empty, &parsed, name)?;
     if volas_directive::stringify(&bound) != name {
         return Err(malformed(&format!("the cached column {name:?} is not the directive of that name")));
     }
-    let computes = volas_directive::exec::execute(&data.slice_data(0, 0), &bound).map_err(value_err)?.dtype();
+    let computes = volas_directive::exec::execute(empty, &bound).map_err(value_err)?.dtype();
     if let Some(held) = held.filter(|&held| held != computes) {
         return Err(malformed(&format!("the cached column {name:?} holds {held} values, not the {computes} values its directive computes")));
     }
@@ -419,10 +480,22 @@ impl PyDataFrame {
 
     fn from_pickle_state(state: &Bound<'_, PyDict>) -> PyResult<PyDataFrame> {
         let frame = frame_from_state(state)?;
-        let computed = entry(state, "computed")?.try_iter()?.map(|c| computed_from_state(&c?)).collect::<PyResult<Vec<_>>>()?;
         let written: String = entry(state, "volas")?.extract()?;
-        if !computed.is_empty() && written != VERSION {
-            let names = computed.iter().map(|c| format!("'{}'", c.name)).collect::<Vec<_>>().join(", ");
+        // Pass 1: read each cached column's dict and name without touching state/raw payloads.
+        let mut raw_computed = Vec::new();
+        let mut computed_names = HashSet::new();
+        for item in entry(state, "computed")?.try_iter()? {
+            let dict = item?.cast_into::<PyDict>()?;
+            let name: String = entry(&dict, "name")?.extract()?;
+            if !computed_names.insert(name.clone()) {
+                return Err(PyValueError::new_err(format!(
+                    "the frame's continuation is not its own: the cached column \"{name}\""
+                )));
+            }
+            raw_computed.push((name, dict));
+        }
+        if !raw_computed.is_empty() && written != VERSION {
+            let names = raw_computed.iter().map(|(n, _)| format!("'{n}'")).collect::<Vec<_>>().join(", ");
             return Err(PyValueError::new_err(format!(
                 "this pickled DataFrame was written by volas {written} and this is volas {VERSION}: \
                  its cached directive columns [{names}] carry state only the writing version reads. \
@@ -430,27 +503,49 @@ impl PyDataFrame {
                  (df.drop([{names}], axis=1)), then load it and compute them again."
             )));
         }
-        // each cached column bound again, against the data columns only (as it was cached)
-        let data: Vec<String> = frame.names().iter().filter(|n| !computed.iter().any(|c| &c.name == *n)).cloned().collect();
-        let data = frame.select(&data).map_err(pyerr)?;
+        // Each cached column bound again, against the data columns only (as it was cached).
+        let data_names: Vec<String> = frame
+            .names()
+            .iter()
+            .filter(|n| !computed_names.contains(n.as_str()))
+            .cloned()
+            .collect();
+        let data_set: HashSet<String> = data_names.iter().cloned().collect();
+        let empty = frame.select(&data_names).map_err(pyerr)?.slice_data(0, 0);
         let held = |name: &str| frame.column(name).ok().map(|column| column.dtype());
-        let bound = computed.iter().map(|c| Ok((c.name.clone(), rebind(&data, &c.name, held(&c.name))?))).collect::<PyResult<Vec<_>>>()?;
+        let mut bound = HashMap::with_capacity(raw_computed.len());
+        let mut computed = Vec::with_capacity(raw_computed.len());
+        for (name, dict) in raw_computed {
+            if !frame.has_column(&name) {
+                return Err(PyValueError::new_err(format!(
+                    "the frame's continuation is not its own: the cached column \"{name}\""
+                )));
+            }
+            let (directive, reach) = rebind(&empty, &name, held(&name))?;
+            let node = directive.downcast_ref::<volas_directive::Ast>().expect("bound by rebind");
+            let col = computed_from_state(&dict, name.clone(), node)?;
+            bound.insert(name, (directive, reach));
+            computed.push(col);
+        }
         let continuation = Continuation {
             origin: entry(state, "origin")?.extract()?,
             stale_by_write: entry(state, "stale_by_write")?.extract()?,
-            lead: named_columns_from_state(&entry(state, "lead")?)?,
+            lead: lead_from_state(&entry(state, "lead")?, &data_set)?,
             computed,
         };
         let inner = frame
             .with_continuation(
                 continuation,
                 |name| {
-                    let (_, (directive, reach)) = bound.iter().find(|(n, _)| n == name).expect("every cached column is bound");
+                    let (directive, reach) = bound.get(name).expect("every cached column is bound");
                     Ok((directive.clone(), *reach))
                 },
-                |directive, words| {
+                |directive, carried| {
                     let node = directive.downcast_ref::<volas_directive::Ast>().expect("bound by rebind");
-                    volas_directive::exec::admits_state(node, words)
+                    match carried {
+                        Carried::State(words) => volas_directive::exec::admits_state(node, words),
+                        Carried::Checkpoint(point) => volas_directive::exec::admits_checkpoint(node, point),
+                    }
                 },
             )
             .map_err(pyerr)?;
@@ -461,7 +556,18 @@ impl PyDataFrame {
                 let held = held.cast::<PyDict>()?;
                 let agg = |name: String| volas_time::Agg::from_name(&name).map_err(pyerr);
                 let by_name = sequence_items::<(String, String)>(&entry(held, "cumulators")?, "cumulators")?;
-                let by_name = by_name.into_iter().map(|(column, name)| Ok((column, agg(name)?))).collect::<PyResult<Vec<_>>>()?;
+                let mut seen = HashSet::with_capacity(by_name.len());
+                let by_name = by_name
+                    .into_iter()
+                    .map(|(column, name)| {
+                        if !seen.insert(column.clone()) {
+                            return Err(PyValueError::new_err(format!(
+                                "the time_frame state is not the frame's own: duplicate cumulator for {column:?}"
+                            )));
+                        }
+                        Ok((column, agg(name)?))
+                    })
+                    .collect::<PyResult<Vec<_>>>()?;
                 let cumulators = volas_time::AggSpec::from_assignments(agg(entry(held, "default")?.extract()?)?, by_name);
                 let open = match entry(held, "open")? {
                     bars if bars.is_none() => None,
@@ -508,9 +614,9 @@ impl PyDataFrame {
     /// frame that continues exactly like `df.copy()`.
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyDict>,))> {
         // a cached column that would not bind again must fail here, not on reading
-        let data = self.inner.select(&self.inner.data_names()).map_err(pyerr)?;
+        let empty = self.inner.select(&self.inner.data_names()).map_err(pyerr)?.slice_data(0, 0);
         for name in self.inner.names().iter().filter(|n| self.inner.is_computed(n)) {
-            rebind(&data, name, self.inner.column(name).ok().map(|column| column.dtype()))?;
+            rebind(&empty, name, self.inner.column(name).ok().map(|column| column.dtype()))?;
         }
         reduced(self.pickle_state(py)?)
     }
@@ -627,11 +733,12 @@ mod tests {
             VolasError::Parse("p".into()),
         ] {
             let (kind, message) = error_state(&error);
-            assert_eq!(error_from_state((kind.to_string(), message)), error);
+            assert_eq!(error_from_state((kind.to_string(), message)).unwrap(), error);
         }
         // an I/O failure is no computation's error: it reads back as its text
         let io = VolasError::io(&std::io::Error::other("closed"), std::path::Path::new("a.csv"));
         let (kind, message) = error_state(&io);
-        assert_eq!(error_from_state((kind.to_string(), message)), VolasError::Value(io.to_string()));
+        assert_eq!(error_from_state((kind.to_string(), message)).unwrap(), VolasError::Value(io.to_string()));
+        assert!(error_from_state(("bogus".into(), "nope".into())).is_err());
     }
 }

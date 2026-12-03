@@ -318,6 +318,14 @@ pub fn beta_state(x: &[f64], y: &[f64], period: usize, origin: usize) -> Option<
     })
 }
 
+/// Whether `state` has exactly the layout [`beta_state`] writes: the exact-sum
+/// [`Slide`] words followed by a non-negative largest squared y deviation.
+#[doc(hidden)]
+pub fn beta_state_admits(state: &[f64]) -> bool {
+    state.len() == BETA_STATE
+        && state.split_last().is_some_and(|(&peak, words)| peak >= 0.0 && Slide::<4>::from_state(words).is_some())
+}
+
 /// One row of [`beta`] at `row`, from `state` into `next`.
 pub fn beta_step(
     x: &[f64],

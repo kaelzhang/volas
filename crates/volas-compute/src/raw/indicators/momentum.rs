@@ -909,3 +909,13 @@ pub use aroon::*;
 pub fn mom_complete(data: &[f64], period: usize) -> Vec<f64> { Momentum::Mom.series_with(data, period, true) }
 /// ROCP over inputs already admitted as finite.
 pub fn rocp_complete(data: &[f64], period: usize) -> Vec<f64> { Momentum::Rocp.series_with(data, period, true) }
+
+#[doc(hidden)]
+pub fn ultosc_state_admits(state: &[f64]) -> bool {
+    const S: usize = Slide::<2>::STATE;
+    state.len() == 3 * S && state.chunks_exact(S).all(|w| Slide::<2>::from_state(w).is_some())
+}
+#[doc(hidden)]
+pub fn imi_state_admits(state: &[f64]) -> bool { Slide::<2>::from_state(state).is_some() }
+#[doc(hidden)]
+pub fn cci_state_admits(state: &[f64]) -> bool { Slide::<1>::from_state(state).is_some() }

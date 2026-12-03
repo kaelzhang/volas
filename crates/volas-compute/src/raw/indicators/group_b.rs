@@ -840,6 +840,15 @@ pub fn supertrend_resume_one(
     Some(line.value(want_direction))
 }
 
+#[doc(hidden)]
+pub fn wad_state_admits(state: &[f64]) -> bool {
+    state.len() == Total::WORDS + 1 && Total::from_state(state).is_some()
+}
+#[doc(hidden)]
+pub fn supertrend_state_admits(state: &[f64]) -> bool {
+    matches!(*state, [_, _, _, _, atr] if super::atr_state_admits(&[atr]))
+}
+
 
 #[cfg(test)]
 mod tests {

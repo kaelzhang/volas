@@ -173,24 +173,97 @@ pub(super) fn admits(node: &crate::types::Ast, words: &[f64]) -> bool {
     }
 }
 
-/// Whether a command's kernel words are its own where the kernel reads some of them as
-/// counts or periods (the rest are values a kernel only computes with).
+/// Whether a command's kernel words are admitted by the kernel's own state decoder.
 fn kernel_admits(cmd: &BoundCommand, kernel: &[f64]) -> bool {
     use crate::exec::arg_usize;
     use volas_compute::raw::indicators as ind;
+    if cmd.name == "mavp" {
+        return super::mavp::Mavp::new(cmd.args).admits(kernel);
+    }
     // The frame header already admits the unseeded recursive form.
-    let unseeded = kernel.is_empty() && cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
+    if kernel.is_empty() && cmd.spec.history(cmd.args) == crate::spec::History::Recursive {
+        return true;
+    }
     let p = |i| arg_usize(cmd.args, i);
-    match cmd.name {
-        "mavp" => super::mavp::Mavp::new(cmd.args).admits(kernel),
-        "trix" => unseeded || ind::trix_state_admits(kernel),
-        "tsi" => unseeded || ind::tsi_state_admits(kernel),
-        "stoch_momentum" => unseeded || ind::stoch_momentum_state_admits(p(1), cmd.sub.map(|_| p(2)), kernel),
-        "mass_index" => unseeded || ind::mass_index_state_admits(p(0), kernel),
-        "natr" => unseeded || ind::natr_state_admits(kernel),
-        "kcw" => unseeded || ind::kcw_state_admits(kernel),
-        "ppo" => unseeded || super::window::recursive_ppo(cmd.name, cmd.args).is_none_or(|ppo| ppo.admits(kernel)),
-        _ => true,
+    match (cmd.name, cmd.sub) {
+        ("avgprice" | "medprice" | "typprice" | "wclprice" | "tr" | "bop", _)
+        | ("mom" | "roc" | "rocp" | "rocr" | "rocr100", _) => kernel.is_empty(),
+        ("ema", _) | ("keltner", None) => ind::ema_state_admits(kernel),
+        ("smma", _) => ind::smma_state_admits(kernel),
+        ("dema", _) => ind::dema_state_admits(kernel),
+        ("tema", _) => ind::tema_state_admits(kernel),
+        ("t3", _) => ind::t3_state_admits(kernel),
+        ("trix", _) => ind::trix_state_admits(kernel),
+        ("kama", _) => ind::kama_state_admits(kernel),
+        ("macd" | "macdfix", None) => ind::macd_state_admits(kernel),
+        ("macd" | "macdfix", Some("signal" | "histogram")) => ind::macd_signal_state_admits(kernel),
+        ("rsi" | "cmo", _) => ind::rsi_state_admits(kernel),
+        ("atr", _) => ind::atr_state_admits(kernel),
+        ("natr", _) => ind::natr_state_admits(kernel),
+        ("kcw", _) => ind::kcw_state_admits(kernel),
+        ("keltner", Some(_)) => ind::keltner_band_state_admits(kernel),
+        ("plus_dm" | "minus_dm", _) => ind::dm_state_admits(kernel),
+        ("plus_di" | "minus_di", _) => ind::di_state_admits(kernel),
+        ("dx" | "adx", _) => ind::dx_state_admits(kernel),
+        ("adxr", _) => ind::adxr_state_admits(p(0), kernel),
+        ("obv", _) => ind::obv_state_admits(kernel),
+        ("ad", _) => ind::ad_state_admits(kernel),
+        ("adosc", _) => ind::adosc_state_admits(kernel),
+        ("pvt", _) => ind::pvt_state_admits(kernel),
+        ("nvi" | "pvi", _) => ind::volume_index_state_admits(kernel),
+        ("efi", _) => ind::efi_state_admits(kernel),
+        ("tsi", _) => ind::tsi_state_admits(kernel),
+        ("mass_index", _) => ind::mass_index_state_admits(p(0), kernel),
+        ("crsi", _) => ind::crsi_state_admits(kernel),
+        ("wad", _) => ind::wad_state_admits(kernel),
+        ("asi", _) => ind::asi_state_admits(kernel),
+        ("supertrend", _) => ind::supertrend_state_admits(kernel),
+        ("sar", _) => ind::sar_state_admits(kernel),
+        ("sarext", _) => ind::sarext_state_admits(kernel),
+        ("ht_dcperiod" | "ht_phasor", _) => ind::ht_core_state_admits(kernel),
+        ("ht_dcphase" | "ht_sine", _) => ind::ht_dcphase_state_admits(kernel),
+        ("ht_trendline", _) => ind::ht_trendline_state_admits(kernel),
+        ("ht_trendmode", _) => ind::ht_trendmode_state_admits(kernel),
+        ("mama", _) => ind::mama_state_admits(kernel),
+        ("stoch_momentum", _) => ind::stoch_momentum_state_admits(p(1), cmd.sub.map(|_| p(2)), kernel),
+        ("stochrsi", Some(line @ ("k" | "d"))) => ind::stochrsi_state_admits(p(1), line == "d", p(2), p(3), kernel),
+        ("kdj", Some(line @ ("k" | "d" | "j"))) => ind::kdj_state_admits(line != "k", kernel),
+        ("maxindex" | "minindex" | "minmaxindex", _) => ind::index_state_admits(kernel),
+        ("ma", _) => ind::ma_state_admits(p(0), p(1), kernel),
+        ("wma", _) => ind::ma_state_admits(p(0), 2, kernel),
+        ("trima", _) => ind::trima_state_admits(p(0), kernel),
+        ("boll" | "accbands", None) => ind::ma_state_admits(p(0), 0, kernel),
+        ("boll", Some(_)) | ("bbw", _) => ind::boll_band_state_admits(kernel),
+        ("accbands", Some(_)) => ind::accbands_band_state_admits(kernel),
+        ("bbi", _) => ind::bbi_state_admits(kernel),
+        ("hma", _) => ind::hma_state_admits(p(0), kernel),
+        ("vwma", _) => ind::vwma_state_admits(kernel),
+        ("hv", _) => ind::hv_state_admits(p(0), kernel),
+        ("var" | "stddev", _) => ind::var_state_admits(kernel),
+        ("sum", _) => ind::sum_state_admits(kernel),
+        ("linearreg" | "linearreg_slope" | "linearreg_intercept" | "linearreg_angle" | "tsf", _) => ind::linreg_state_admits(kernel),
+        ("correl", _) => ind::correl_state_admits(kernel),
+        ("beta", _) => ind::beta_state_admits(kernel),
+        ("cci", _) => ind::cci_state_admits(kernel),
+        ("mfi", _) => ind::mfi_state_admits(kernel),
+        ("cog", _) => ind::cog_state_admits(p(0), kernel),
+        ("imi", _) => ind::imi_state_admits(kernel),
+        ("ultosc", _) => ind::ultosc_state_admits(kernel),
+        ("cmf", _) => ind::cmf_state_admits(kernel),
+        ("dpo", _) => ind::dpo_state_admits(kernel),
+        ("emv", _) => ind::emv_state_admits(kernel),
+        ("kst", _) => ind::kst_state_admits(kernel),
+        ("coppock", _) => ind::coppock_state_admits(kernel),
+        ("relative_vigor", _) => ind::relative_vigor_state_admits(cmd.sub == Some("signal"), kernel),
+        ("dkx", _) => ind::dkx_state_admits((cmd.sub == Some("ma")).then(|| p(0)), kernel),
+        ("wvad", _) => ind::wvad_state_admits(kernel),
+        ("vr", _) => ind::vr_state_admits(kernel),
+        ("stoch", Some("k" | "d")) | ("stochf", Some("d")) => {
+            let (stages, k) = super::window::stoch_stages(cmd.name, cmd.sub, cmd.args);
+            ind::stoch_state_admits(&stages[..k], kernel)
+        }
+        ("apo" | "ppo" | "bias" | "dma" | "macdext", _) => super::window::composite_admits(cmd.name, cmd.sub, cmd.args, kernel),
+        _ => false, // LCOV_EXCL_LINE every resumable command has a state decoder
     }
 }
 

@@ -199,3 +199,79 @@ fn a_line_admits_its_own_states_and_no_admitted_alteration_panics() {
     assert!(lines > 100 && admitted > 1000, "{lines} lines, {admitted} admitted alterations");
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
+
+/// Every resumable line across the entire command table — plus every MA type variant —
+/// admits its own state and refuses a kernel widened by one word or shortened by one word.
+#[test]
+fn every_resumable_line_rejects_an_extra_or_short_kernel_word() {
+    let df = frame(128);
+    let mut nodes: Vec<(String, Ast)> = every_line()
+        .into_iter()
+        .map(|(name, sub, spec)| (format!("{name}.{sub:?}"), directive(name, &sub, spec.clone(), defaults(&spec))))
+        .collect();
+    // Cover all MA types 0..=8 for commands whose kernel layout depends on `matype`, plus a Chain.
+    for expr in [
+        "ma:4,0", "ma:4,1", "ma:4,2", "ma:4,3", "ma:4,4", "ma:4,5", "ma:4,6", "ma:4,7", "ma:4,8",
+        "apo:2,4,0", "apo:2,4,1", "apo:2,4,2", "apo:2,4,3", "apo:2,4,4", "apo:2,4,5", "apo:2,4,6", "apo:2,4,7", "apo:2,4,8",
+        "ppo:2,4,0", "ppo:2,4,1", "ppo:2,4,2", "ppo:2,4,3", "ppo:2,4,4", "ppo:2,4,5", "ppo:2,4,6", "ppo:2,4,7", "ppo:2,4,8",
+        "macdext:2,0,4,1", "macdext.signal:2,3,4,4,3,5", "macdext.histogram:2,6,4,7,3,8",
+        "stoch.k:4,2,0,2,1", "stoch.d:4,2,3,2,4", "stochf.d:4,2,6",
+        "stochrsi.k:4,4,2,0", "stochrsi.d:4,4,2,1", "stochrsi.d:4,4,2,6",
+        "mavp:2,5,0@close,volume", "mavp:2,5,1@close,volume", "mavp:2,5,2@close,volume",
+        "mavp:2,5,3@close,volume", "mavp:2,5,4@close,volume", "mavp:2,5,5@close,volume",
+        "mavp:2,5,6@close,volume", "mavp:2,5,7@close,volume", "mavp:2,5,8@close,volume",
+        "ema:2 - ema:4",
+    ] {
+        let parsed = crate::parse(expr).unwrap();
+        let bound = crate::bind_frame_resolved(&parsed, &|n| df.has_column(n).then(|| n.to_string()), expr).unwrap();
+        nodes.push((expr.to_string(), bound));
+    }
+
+    let mut checked = 0usize;
+    let mut failures = Vec::new();
+    for (label, node) in nodes {
+        let Ok((_, Some(after), _)) = super::execute_with_states(&df, &node) else { continue; };
+        checked += 1;
+        if !super::admits_state(&node, &after) {
+            failures.push(format!("{label}: refused its own state"));
+            continue;
+        }
+        let is_chain = matches!(super::plan(node.node()), crate::Continuation::Chain(_));
+        if is_chain {
+            let n0 = after[1] as usize;
+            let k = after[2] as usize;
+            let mut wide_node = Vec::with_capacity(n0 + 1);
+            wide_node.push((k + 1) as f64);
+            wide_node.extend_from_slice(&after[3..2 + 6 + k]);
+            wide_node.push(0.0);
+            wide_node.extend_from_slice(&after[2 + 6 + k..2 + n0]);
+            let mut wide = vec![after[0], wide_node.len() as f64];
+            wide.extend_from_slice(&wide_node);
+            wide.extend_from_slice(&after[2 + n0..]);
+            if super::admits_state(&node, &wide) {
+                failures.push(format!("{label}: admitted +1 kernel word in chain node 0"));
+            }
+        } else {
+            let k = after[0] as usize;
+            let mut wide = Vec::with_capacity(after.len() + 1);
+            wide.push((k + 1) as f64);
+            wide.extend_from_slice(&after[1..6 + k]);
+            wide.push(0.0);
+            wide.extend_from_slice(&after[6 + k..]);
+            if super::admits_state(&node, &wide) {
+                failures.push(format!("{label}: admitted +1 kernel word (k={k})"));
+            }
+            if k > 0 {
+                let mut short = Vec::with_capacity(after.len() - 1);
+                short.push((k - 1) as f64);
+                short.extend_from_slice(&after[1..6 + k - 1]);
+                short.extend_from_slice(&after[6 + k..]);
+                if super::admits_state(&node, &short) {
+                    failures.push(format!("{label}: admitted -1 kernel word (k={k})"));
+                }
+            }
+        }
+    }
+    assert!(checked > 150, "checked {checked} resumable lines");
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}

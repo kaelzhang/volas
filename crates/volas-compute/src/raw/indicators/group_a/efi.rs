@@ -176,3 +176,8 @@ pub fn efi_resume_one(
     next.copy_from_slice(&[ema[0], ema[1], close[row]]);
     Some(value)
 }
+
+#[doc(hidden)]
+pub fn efi_state_admits(state: &[f64]) -> bool {
+    matches!(*state, [value, power, _] if Wide::admits_words([value, power]))
+}
