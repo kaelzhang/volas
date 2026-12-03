@@ -57,7 +57,7 @@ pub fn execute_with_states_and_anchors(df: &DataFrame, node: &Ast) -> Result<Wit
 /// chain shares that root request and the same continuation encoder.
 pub fn execute_for_cache(df: &DataFrame, node: &Ast) -> Result<WithCheckpoints> {
     df.check_computed_positions()?;
-    let requested = if matches!(crate::lookback::reach(node).history, volas_core::History::Carried { .. })
+    let requested = if crate::lookback::history(node).recursive()
         && !super::prefix::requires_prefix_checkpoint(node) { marks(df) } else { Vec::new() };
     let (column, state, before, points) = execute_marked(df, node, &requested)?;
     Ok((column, state, before, super::history::checkpoints(df, node, points)))

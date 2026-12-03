@@ -105,9 +105,11 @@ fn a_checkpoint_replays_every_carried_line_bit_exactly() {
         for text in matrix::variants(line) {
             let Ok(node) = parse(&text) else { panic!("{text} does not parse") };
             if matches!(node.continuation(), volas_directive::types::Continuation::None) { continue; }
-            let operands = match reach(&node).history {
-                History::Carried { operands } => operands,
-                _ => lookback(&node),
+            let reach = reach(&node);
+            let operands = if reach.history.recursive() {
+                reach.resume
+            } else {
+                reach.lookback
             };
             carried += 1;
             for data in &classes {
@@ -136,7 +138,7 @@ fn the_history_class_agrees_with_the_carried_states() {
                 continue;
             }
             let state = initial_state(&frame, &node, usize::MAX);
-            if let History::Carried { .. } = history(&node) {
+            if let History::Carried = history(&node) {
                 assert!(state.is_some(), "{text}: Carried without a state");
             }
         }
@@ -199,19 +201,21 @@ fn every_command_has_its_history_class() {
     assert!(seen > 100);
     // an MA-type argument selecting a recursive average makes a recursion: `ma` runs as
     // that average and keeps its state; a composite carries every stage
-    assert_eq!(history(&parse("ma:5,1").unwrap()), History::Carried { operands: 0 });
-    assert_eq!(history(&parse("apo:5,9,1").unwrap()), History::Carried { operands: 0 });
+    assert_eq!(history(&parse("ma:5,1").unwrap()), History::Carried);
+    assert_eq!(history(&parse("apo:5,9,1").unwrap()), History::Carried);
+    assert_eq!(parse("ma:5,1").unwrap().resume_rows(), 0);
+    assert_eq!(parse("apo:5,9,1").unwrap().resume_rows(), 0);
 }
 
 #[test]
 fn a_directive_takes_its_highest_class() {
     for (text, want) in [
-        ("ema:5", History::Carried { operands: 0 }),
-        ("obv", History::Carried { operands: 0 }),
-        ("rsi:5@open", History::Carried { operands: 0 }),
-        ("rsi:4@(ma:3)", History::Carried { operands: 0 }),
-        ("ema:4@(high + low)", History::Carried { operands: 0 }),
-        ("ema:4@(increase:2)", History::Carried { operands: 2 }),
+        ("ema:5", History::Carried),
+        ("obv", History::Carried),
+        ("rsi:5@open", History::Carried),
+        ("rsi:4@(ma:3)", History::Carried),
+        ("ema:4@(high + low)", History::Carried),
+        ("ema:4@(increase:2)", History::Carried),
         ("roc:5", History::Window),
         ("close > open", History::Window),
         ("maxindex:5", History::Window),
@@ -220,18 +224,24 @@ fn a_directive_takes_its_highest_class() {
         ("close > ma:3", History::Accumulator),
         ("increase:3", History::Counted),
         ("increase:2 & (close > ma:3)", History::Counted),
-        ("ema:3@(rsi:5)", History::Carried { operands: 0 }),
-        ("ma:3@(ema:2)", History::Carried { operands: 0 }),
-        ("ema:3 - ema:5", History::Carried { operands: 0 }),
-        ("close > ema:5", History::Carried { operands: 0 }),
-        ("kcw", History::Carried { operands: 0 }),
-        ("crsi", History::Carried { operands: 0 }),
-        ("stoch_momentum", History::Carried { operands: 0 }),
-        ("ma:5,1", History::Carried { operands: 0 }),
+        ("ema:3@(rsi:5)", History::Carried),
+        ("ma:3@(ema:2)", History::Carried),
+        ("ema:3 - ema:5", History::Carried),
+        ("close > ema:5", History::Carried),
+        ("kcw", History::Carried),
+        ("crsi", History::Carried),
+        ("stoch_momentum", History::Carried),
+        ("ma:5,1", History::Carried),
     ] {
         let h = history(&parse(text).unwrap());
         assert_eq!(h, want, "{text}");
         assert_eq!(h.class(), match want { History::Window => 1, History::Accumulator => 2, _ => 3 }, "{text}");
+    }
+    for (text, want) in [("ema:5", 0), ("obv", 0), ("rsi:5@open", 0),
+        ("rsi:4@(ma:3)", 3), ("ema:4@(high + low)", 0), ("ema:4@(increase:2)", 2),
+        ("ema:3@(rsi:5)", 0), ("ma:3@(ema:2)", 3), ("ema:3 - ema:5", 0),
+        ("close > ema:5", 0), ("kcw", 0), ("crsi", 0), ("stoch_momentum", 0), ("ma:5,1", 0)] {
+        assert_eq!(parse(text).unwrap().resume_rows(), want, "{text}");
     }
 }
 

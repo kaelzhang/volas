@@ -62,17 +62,22 @@ pub(crate) fn plan(node: &BoundNode) -> Continuation {
     stateful(node, &mut nodes);
     let own_only = nodes.len() == 1 && std::ptr::eq(nodes[0], node);
     if !nodes.is_empty() && !own_only {
+        let top = substitute(node, &nodes);
+        // Outputs of stateful children come from their rings. Each remaining operand
+        // needs its warm-up before the oldest row its consumer's kernel still reads.
+        let mut frame_span = lookback_node(&top);
+        let prepared = (0..nodes.len()).map(|k| {
+            let own = Ast::bound(own_node(&nodes, k));
+            frame_span = frame_span.max(own.resume_rows());
+            own
+        }).collect();
         return Continuation::Chain(ChainPlan {
-            // each a part of the tree being sealed, whose lookback bounds its own
-            nodes: (0..nodes.len()).map(|k| Ast::bound(own_node(&nodes, k))).collect(),
-            top: Box::new(substitute(node, &nodes)),
+            nodes: prepared,
+            top: Box::new(top),
             names: (0..nodes.len()).map(hidden).collect(),
             span: crate::lookback::warm_span(lookback_node(node)),
             integer_result: integer_result(node),
-            frame_span: lookback_node(&substitute(node, &nodes)).max(nodes.iter().enumerate().map(|(k, _)| {
-                let own = own_node(&nodes, k);
-                as_command(&own).expect("own_node constructs a command").series.iter().map(lookback_node).max().unwrap_or(0)
-            }).max().unwrap_or(0)),
+            frame_span,
         });
     }
     if let Some(c) = as_command(node).filter(|c| resume_of(c) != Resume::Recompute) {

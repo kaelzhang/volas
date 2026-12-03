@@ -40,7 +40,7 @@ pub(super) fn admit(df: &DataFrame, node: &Ast, state: &[f64], rows: std::ops::R
         Some(real.into_owned())
     })?;
     let mut values = Vec::new();
-    let next = super::state::resume(df, &cmd, 0, state, rows.start, rows.end, &mut values, |ops, words, from, out| {
+    let next = super::state::resume(df, &cmd, 0, state, rows.start, rows.end, &mut values, true, |ops, words, from, out| {
         let (real, periods) = (ops.f64(0, "close").ok()?, ops.f64_required(1).ok()?);
         let state = mavp.admit(words, &prior, periods.get(from..)?, df.origin())?;
         let result = mavp.resume(&real, &periods, ops.origin(), &state, from, out)?;

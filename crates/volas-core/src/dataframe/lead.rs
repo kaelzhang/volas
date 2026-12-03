@@ -42,27 +42,20 @@ fn wanted(computed: &FxHashMap<Arc<str>, ComputedMeta>, first: usize) -> usize {
     computed
         .values()
         .filter(|m| m.since < first)
-        .map(|m| match (m.reach.history, replays_from(m)) {
-            // Checkpoint state already owns every kernel tail and chain ring. Only
-            // stateless operands read raw rows before its next row (`operands`).
-            (History::Carried { operands }, Some(from)) => {
-                first.saturating_sub(from.saturating_sub(operands)).min(first - m.since)
+        .map(|m| match m.reach.history {
+            History::Carried => {
+                let from = m.checkpoint.as_ref().map_or(m.since, |point| {
+                    // A warm-up checkpoint already holds its raw prefix. A state
+                    // checkpoint reads its resume operands from the frame or lead.
+                    let resume = if point.state.is_some() { m.reach.resume } else { 0 };
+                    (point.position() + 1).saturating_sub(resume)
+                });
+                first.saturating_sub(from.max(m.since))
             }
             _ => m.reach.lead().min(first - m.since),
         })
         .max()
         .unwrap_or(0)
-}
-
-/// The absolute row a recompute of recursion `m` replays from, when it is a recursion
-/// that a frame not holding its history keeps by a point of it: the row after its
-/// checkpoint — or its history's start when no checkpoint has formed yet.
-fn replays_from(m: &ComputedMeta) -> Option<usize> {
-    match (m.reach.history, &m.checkpoint) {
-        (History::Carried { .. }, Some(cp)) => Some(cp.position() + 1),
-        (History::Carried { .. }, None) => Some(m.since),
-        _ => None,
-    }
 }
 
 impl Lead {

@@ -85,11 +85,6 @@ fn recursive(cmd: &Command<Bound>) -> bool {
     cmd.args.spec.history(&cmd.args) == History::Recursive
 }
 
-/// Whether `df` holds the rows a continuation of `node` from its row `from` reads before
-/// it ([`Ast::operand_rows`]): that many, or every row its history has — one starting at
-/// `since`, at or after the frame's first row, has none before it. A frame that dropped
-/// rows the continuation reads cannot continue it: an operand evaluated over the rows
-/// left would read as still warming up, and a recursion would skip rows it has.
 /// The words of a carried state as the array a kernel declares for it (`&[f64; N]`), or
 /// `None` for words of any other length. A kernel that reads its state by position takes
 /// it typed, so the words a caller hands back are checked against that shape here, once,
@@ -106,8 +101,11 @@ pub fn admits_state(node: &Ast, words: &[f64]) -> bool {
     state::admits(node, words)
 }
 
+/// A continuation needs the raw rows it reads, or the whole history when it has
+/// fewer. A standalone finite window can supply its kernel tail from state as
+/// long as the frame can still evaluate its new operands.
 fn holds_operands(df: &volas_core::DataFrame, node: &Ast, from: usize, since: usize) -> bool {
-    from >= node.operand_rows() || df.origin() <= since
+    from >= node.resume_inputs() || df.origin() <= since
 }
 
 /// The first frame row read by a continuation: a bounded operand window. Binding

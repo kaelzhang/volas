@@ -137,7 +137,8 @@ fn a_crsi_operand_carries_its_continuation() {
     let data = matrix::classes(120).remove(0);
     let node = parse("ema:4@(crsi:3,2,5)").unwrap();
     assert!(initial_state(&data.frame, &node, 90).is_some());
-    assert_eq!(volas_directive::lookback::history(&node), volas_core::History::Carried { operands: 0 });
+    assert_eq!(volas_directive::lookback::history(&node), volas_core::History::Carried);
+    assert_eq!(node.resume_rows(), 0);
 }
 
 #[test]
@@ -149,9 +150,11 @@ fn chains_replay_from_a_window_checkpoint() {
             let whole = values(&execute(&data.frame, &node).unwrap());
             for cut in [2, 40, 75, 100] {
                 let cp = capture(&data.frame, &node, cut).expect(text);
-                let span = match volas_directive::lookback::history(&node) {
-                    volas_core::History::Carried { operands } => operands,
-                    _ => volas_directive::lookback::lookback(&node) + 1,
+                let reach = volas_directive::lookback::reach(&node);
+                let span = if reach.history.recursive() {
+                    reach.resume
+                } else {
+                    reach.lookback + 1
                 };
                 let start = cut.saturating_sub(span);
                 let frame = data.frame.slice_data(start, 120);

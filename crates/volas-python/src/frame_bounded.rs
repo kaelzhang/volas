@@ -27,8 +27,8 @@ use volas_directive::{parse, stringify};
 use crate::*;
 
 /// The windowed-frame lookback bound — how `max_lookback=` is supplied: either an
-/// explicit row count, or a list of directives whose largest lookback it is
-/// derived from (so the caller never hand-computes a compound indicator's warm-up).
+/// explicit row count, or a list of directives whose warm-up and resume reach
+/// determine it.
 pub(crate) enum LookbackBound {
     Count(i128),
     Directives(Vec<String>),
@@ -51,8 +51,7 @@ impl<'py> FromPyObject<'_, 'py> for LookbackBound {
 pub(crate) struct WindowState {
     /// The output window M — the logical row count once warmed.
     pub(crate) window: usize,
-    /// The hidden margin: the largest lookback a directive computed on the frame may
-    /// read (`max_lookback`).
+    /// The hidden margin (`max_lookback`), shared by evaluation and continuation.
     pub(crate) lookback: usize,
     /// The rows retained after a drop: `window + lookback`, at least `lookback + 2`.
     pub(crate) capacity: usize,
@@ -114,7 +113,7 @@ pub(crate) struct Bounds {
 
 /// Validate the windowing arguments — before any data is touched. `max_lookback` only
 /// applies with `window`; with `window` it is required, an int or a non-empty list of
-/// directives (whose largest lookback is the margin).
+/// directives (whose largest lookback or resume reach is the margin).
 pub(crate) fn bounds(
     window: Option<i128>,
     max_lookback: Option<LookbackBound>,
@@ -152,7 +151,8 @@ pub(crate) fn bounds(
             let mut max = 0usize;
             for d in &inds {
                 let node = parse(d).map_err(directive_err)?;
-                max = max.max(volas_directive::lookback::lookback(&node));
+                let reach = volas_directive::lookback::reach(&node);
+                max = max.max(reach.lookback).max(reach.resume);
             }
             (max, inds)
         }
@@ -251,7 +251,7 @@ impl PyDataFrame {
         let refuse = |why: String| PyValueError::new_err(format!("the window state is not the frame's own: {why}"));
         for name in self.inner.names().iter().filter(|n| self.inner.is_computed(n)) {
             let directive = self.inner.computed_directive(name).expect("a cached column");
-            let lookback = volas_directive::lookback::lookback(bound_directive(directive));
+            let lookback = Self::kept_margin(bound_directive(directive));
             if lookback > w.lookback {
                 return Err(refuse(format!(
                     "it keeps {} rows before each row (max_lookback), and the cached column '{name}' reads {lookback}",
@@ -271,7 +271,7 @@ impl PyDataFrame {
     /// `node` (spelled `text`) reads no more rows than the bounded margin holds.
     fn check_kept(&self, node: &Ast, text: &str) -> PyResult<()> {
         let w = self.window.as_ref().expect("a bounded frame");
-        let lookback = volas_directive::lookback::lookback(node);
+        let lookback = Self::kept_margin(node);
         if lookback > w.lookback {
             return Err(PyValueError::new_err(format!(
                 "cannot keep '{text}' on a windowed frame with max_lookback={}: it reads {lookback} \
@@ -280,6 +280,13 @@ impl PyDataFrame {
             )));
         }
         Ok(())
+    }
+
+    /// With a fixed margin, a finite directive can recompute from its lookback.
+    /// A carried directive must also be able to resume from the retained boundary.
+    fn kept_margin(node: &Ast) -> usize {
+        let reach = volas_directive::lookback::reach(node);
+        if reach.history.recursive() { reach.lookback.max(reach.resume) } else { reach.lookback }
     }
 
     /// Whether a directive requested after construction (`df[d]`, `df[[...]]`,
@@ -301,7 +308,7 @@ impl PyDataFrame {
                 "it carries a running accumulator (a class-2 directive)".to_string()
             }
             History::Counted => "it counts a run of rows (a class-3 directive)".to_string(),
-            History::Carried { .. } => format!(
+            History::Carried => format!(
                 "each of its values depends on every row before it, and the frame keeps only its \
                  last {} rows",
                 w.capacity
@@ -329,18 +336,11 @@ impl PyDataFrame {
         }
     }
 
-    /// Whether every declared directive is past its warm-up on every visible row: its
-    /// first present value (where its warm-up ended, counted in the rows it reads
-    /// complete) is at or before the first visible row. O(declared columns).
+    /// Whether each declaration still has recoverable history and first emitted at or
+    /// before the first visible row. O(declared columns).
     pub(crate) fn warmed(&self, w: &WindowState) -> bool {
         let first_visible = self.inner.origin() + self.logical_range().0;
-        w.declared
-            .iter()
-            .all(|n| {
-                self.inner
-                    .computed_first_present(n)
-                    .is_some_and(|f| f <= first_visible)
-            })
+        w.declared.iter().all(|name| self.inner.computed_warmed_at(name, first_visible))
     }
 
     /// After rows were added: once the physical rows reach the drop bound, drop the head
@@ -366,15 +366,12 @@ impl PyDataFrame {
         }
         let origin = self.inner.origin();
         let head = origin + (h - keep); // the absolute position of the first kept row
-        for (name, history, since) in self.inner.computed_histories() {
-            let History::Carried { operands } = history else {
-                continue;
-            };
+        for (name, resume, since) in self.inner.carried_histories() {
             if since >= head {
                 continue; // its history starts in the kept rows
             }
             // the last row before the kept rows whose operands the kept rows recompute
-            let end = head + operands - origin; // frame rows the checkpoint covers
+            let end = head + resume - origin; // frame rows the checkpoint covers
             let at = origin + end - 1;
             if self.inner.promote_computed_pending(&name, at) {
                 continue; // the refresh already captured this immutable boundary
@@ -415,7 +412,7 @@ impl PyDataFrame {
         let origin = self.inner.origin();
         let held = origin - self.inner.lead_rows(); // the first row the frame holds
         for (name, meta) in self.inner.computed_columns() {
-            if !matches!(meta.reach.history, History::Carried { .. })
+            if !meta.reach.history.recursive()
                 || meta.since >= held
                 || self.inner.computed_checkpoint(&name).is_some()
             {

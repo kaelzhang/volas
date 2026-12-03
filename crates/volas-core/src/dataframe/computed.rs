@@ -349,6 +349,26 @@ impl DataFrame {
         self.computed.get(name)?.first_present
     }
 
+    /// Whether the cached column has warmed up by `row` and still has recoverable history.
+    pub fn computed_warmed_at(&self, name: &str, row: usize) -> bool {
+        self.computed.get(name).is_some_and(|meta| {
+            if meta.first_present.is_none_or(|first| first > row) || meta.lost.is_some() {
+                return false;
+            }
+            if !meta.reach.history.recursive() {
+                return true;
+            }
+            let lead = self.lead_rows();
+            let held = self.origin - lead;
+            let next = self.origin + meta.valid_rows;
+            meta.since >= held
+                || meta.checkpoint.as_ref().is_some_and(|point| {
+                    point.position() + 1 >= held && point.position() < row.max(next)
+                })
+                || (meta.resume_ready(self.origin) && meta.valid_rows + lead >= meta.reach.resume)
+        })
+    }
+
     /// Snapshot of the materialized-directive columns (`name`, meta).
     pub fn computed_columns(&self) -> Vec<(String, ComputedMeta)> {
         self.computed

@@ -4,7 +4,7 @@
 
 use volas_core::{Column, DataFrame};
 use volas_directive::exec::{capture, execute, execute_resume, execute_resume_step, initial_state, replay};
-use volas_directive::lookback::{history, lookback};
+use volas_directive::lookback::{lookback, reach};
 use volas_directive::parse;
 
 const ROWS: usize = 80;
@@ -24,10 +24,9 @@ fn bits(col: &Column) -> Vec<Option<u64>> {
 
 /// The rows of raw history a continuation of `text` reads before its first new row.
 fn operands(text: &str) -> usize {
-    match history(&parse(text).unwrap()) {
-        volas_core::History::Carried { operands } => operands,
-        _ => panic!("{text} carries no state"),
-    }
+    let reach = reach(&parse(text).unwrap());
+    assert!(reach.history.recursive(), "{text} carries no state");
+    reach.resume
 }
 
 /// Lines whose continuation reads rows before the new one: an operator or a window over

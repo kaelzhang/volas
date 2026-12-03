@@ -171,10 +171,9 @@ impl PyDataFrame {
         (self.logical_range().1, self.inner.width())
     }
 
-    /// Whether a windowed frame has warmed up: ``True`` only when every declared directive
-    /// (``max_lookback=[...]``) is past its warm-up on every visible row, counting the rows
-    /// it reads complete (non-missing) — its first value is at or before the first visible
-    /// row. O(1) per append; reading fresh values stays the reader's job (``fulfill``).
+    /// Whether every declared directive (``max_lookback=[...]``) in a windowed frame
+    /// has recoverable history and is past its warm-up on every visible row. Its first
+    /// value must be at or before the first visible row. Call ``fulfill`` for fresh values.
     /// Always ``True`` for an unbounded frame (no warm-up contract).
     ///
     /// Returns:

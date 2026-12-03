@@ -51,6 +51,7 @@ features = df.to_numpy()
 - Incremental refresh after `append`: **O(lookback)**, not O(n) — also while earlier
   Series or Arrow / DLPack exports of the frame are still held
   ([snapshot contract](https://github.com/kaelzhang/volas/blob/main/docs/interop.md#arrow--dlpack-interop-zero-copy))
+- Bounded frames retain the rows that declared chains need for exact continuation after batch appends. `ready` requires recoverable history for every declaration. [Bounded rolling window](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#bounded-rolling-window)
 - Rust kernels, no pandas runtime dependency
 - pandas-shaped indexing: `.loc` / `.iloc` / `.at` / `read_csv` / `to_numpy`
   - `read_csv` reserves original headers when suffixing duplicates, so `a,a,a.1` reads as `a,a.2,a.1`.

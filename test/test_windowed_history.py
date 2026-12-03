@@ -194,9 +194,13 @@ def test_a_recursion_requested_late_raises_naming_the_two_paths():
 
 
 def test_a_window_directive_past_the_margin_raises():
-    w = volas.DataFrame(rows(bars(40), 0, 40), window=5, max_lookback=['ma:10'])
-    for read in (lambda: w['mom:10'], lambda: w.exec('mom:10')):
-        with pytest.raises(ValueError, match=r"'mom:10' .* reads 10 rows before each row, more than the 9 "
+    full = rows(bars(40), 0, 40)
+    w = volas.DataFrame(full, window=5, max_lookback=['ma:10'])
+    expected = full.exec('mom:10')[-5:]
+    assert same(w['mom:10'], expected)
+    assert same(w.exec('mom:10'), expected)
+    for read in (lambda: w['mom:11'], lambda: w.exec('mom:11')):
+        with pytest.raises(ValueError, match=r"'mom:11' .* reads 11 rows before each row, more than the 10 "
                                              r"it keeps \(max_lookback\)"):
             read()
 
@@ -342,18 +346,18 @@ def test_an_empty_declaration_raises():
 @pytest.mark.parametrize('tf', [None, '1m'])
 @pytest.mark.parametrize('d', ['ma:3', 'boll.upper:3', 'wma:3', 'linearreg:3', 'tsf:3'])
 def test_a_window_of_one_keeps_a_replaced_rows_reach(tf, d):
-    # a margin of 2 behind a window of 1 retains 2 + 2 rows after a drop: the replaced
-    # last row resumes from the row before it, which reads 3 rows behind
+    # The directive's three resume rows set its margin. After a drop the frame also
+    # holds the replaced row and its predecessor.
     w, u = pair([1., 2., 3.], d, tf)
     drops = 0
-    for i in range(3, 12):
+    for i in range(3, 17):
         before = w._physical_height
         assert same(*feed(w, u, [float(i + 1)], [i], d))
         if w._physical_height < before:
             drops += 1
-            assert w._physical_height == 4
+            assert w._physical_height == 5
         assert same(*feed(w, u, [7.], [i], d))  # the last row replaced
-    assert drops
+    assert drops == 2
 
 
 @pytest.mark.parametrize('d, xs, last', [('maxindex:3', [0., 0., 100., 1., 2., 3.], 0.),

@@ -50,7 +50,7 @@ fn restoring_different_computed_roles_retires_fold_proofs() {
 fn forming_fold_with_state() -> (DataFrame, DataFrame) {
     let mut target = frame(vec![1., 2., 3.]);
     target.set_column("ema", Column::f64(vec![1., 1.5, 2.25])).unwrap();
-    target.set_computed("ema", Arc::new(()), Reach { lookback: 2, resume: 0, continuation: 2, history: History::Carried { operands: 0 } }).unwrap();
+    target.set_computed("ema", Arc::new(()), Reach { lookback: 2, resume: 0, continuation: 2, history: History::Carried }).unwrap();
     target.set_computed_states("ema", Some(vec![2.25]), Some(vec![1.5]));
     (target, frame(vec![9.]))
 }

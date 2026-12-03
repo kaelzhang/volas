@@ -201,7 +201,7 @@ pub(super) fn capture(df: &DataFrame, cmd: &BoundCommand, end: usize, kernel: Ve
 /// (a ring of its window, a seed tail of its warm-up), and what a frame carries is
 /// bounded by the rows it holds, whatever the periods.
 pub(super) fn kept_from(cmd: &BoundCommand, recursive: bool) -> usize {
-    if recursive { cmd.reach() } else { cmd.reach().max(cmd.spec.lookback_of(cmd.args)) }
+    if recursive { cmd.reach() } else { cmd.spec.window_resume_reach(cmd.args) }
 }
 
 /// Whether the rows `ops` reads are enough for `cmd`'s kernel state to be kept
@@ -334,7 +334,7 @@ fn gathered<'a>(df: &'a DataFrame, cmd: &'a BoundCommand, ops: &Operands, prev: 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resume(
     df: &DataFrame, cmd: &BoundCommand, start: usize, words: &[f64], from: usize, end: usize,
-    out: &mut Vec<f64>, run: impl Fn(&Operands, &[f64], usize, &mut Vec<f64>) -> Option<Vec<f64>>,
+    out: &mut Vec<f64>, raw_tail: bool, run: impl Fn(&Operands, &[f64], usize, &mut Vec<f64>) -> Option<Vec<f64>>,
 ) -> Option<Vec<f64>> {
     let prev = Node::read(words)?;
     let recursive = cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
@@ -361,7 +361,7 @@ pub(super) fn resume(
         for (row, value) in rows.into_iter().zip(values.iter().skip(prev.count)) { out[at + row - local] = *value; }
         return Some(next);
     }
-    let kernel = if prev.in_place(&ops, local, ops.len(), recursive) {
+    let kernel = if raw_tail && prev.in_place(&ops, local, ops.len(), recursive) {
         run(&ops, prev.kernel, local, out)?
     } else {
         let (gather, rows) = gathered(df, cmd, &ops, &prev, local)?;
