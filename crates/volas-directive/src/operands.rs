@@ -101,9 +101,51 @@ fn convert(col: &Column, start: usize, end: usize) -> Result<Cow<'_, [f64]>> {
     Ok(Cow::Owned(indicator_f64_values(&rows)?))
 }
 
+/// A read-only frame and the chain outputs available for the same rows. Slicing
+/// the data keeps slot coordinates relative to the original output columns.
+#[derive(Clone, Copy)]
+pub(crate) struct Frame<'a> {
+    data: &'a DataFrame,
+    slots: &'a [Column],
+    offset: usize,
+}
+
+impl<'a> From<&'a DataFrame> for Frame<'a> {
+    fn from(data: &'a DataFrame) -> Self {
+        Self::with_slots(data, &[])
+    }
+}
+
+impl std::ops::Deref for Frame<'_> {
+    type Target = DataFrame;
+
+    fn deref(&self) -> &DataFrame {
+        self.data
+    }
+}
+
+impl<'a> Frame<'a> {
+    pub(crate) fn with_slots(data: &'a DataFrame, slots: &'a [Column]) -> Self {
+        Self { data, slots, offset: 0 }
+    }
+
+    pub(crate) fn sliced<'b>(self, data: &'b DataFrame) -> Frame<'b>
+    where
+        'a: 'b,
+    {
+        Frame { data, slots: self.slots, offset: self.offset + (data.origin() - self.data.origin()) }
+    }
+
+    pub(crate) fn slot(self, slot: usize) -> (&'a Column, usize) {
+        (&self.slots[slot], self.offset)
+    }
+
+    pub(crate) fn data(self) -> &'a DataFrame { self.data }
+}
+
 /// The operands a command's arm reads (see the module docs).
 pub(crate) struct Operands<'a> {
-    df: &'a DataFrame,
+    df: Frame<'a>,
     series: &'a [BoundNode],
     reads: [OnceCell<Read<'a>>; SLOTS],
     /// The first frame row read: `0`, or the start of a trailing window.
@@ -137,19 +179,22 @@ impl<'a> Operands<'a> {
     pub(crate) fn with_origin(mut self, origin: usize) -> Self { self.absolute_origin = Some(origin); self }
 
     /// Read the frame's columns and the `@` operands evaluated over it.
-    pub(crate) fn new(df: &'a DataFrame, series: &'a [BoundNode]) -> Self {
+    pub(crate) fn new(df: impl Into<Frame<'a>>, series: &'a [BoundNode]) -> Self {
+        let df = df.into();
         Operands::rows(df, series, 0, df.height())
     }
 
     /// Read only the frame's rows from `start` on (each keeping its absolute position).
-    pub(crate) fn window(df: &'a DataFrame, series: &'a [BoundNode], start: usize) -> Self {
+    pub(crate) fn window(df: impl Into<Frame<'a>>, series: &'a [BoundNode], start: usize) -> Self {
+        let df = df.into();
         Operands::rows(df, series, start, df.height())
     }
 
     /// Read only the frame's rows `[start, end)` (each keeping its absolute position):
     /// the columns' rows there, and the `@` operands evaluated over them. The arm sees
     /// row `start` as its row 0 (see the module docs).
-    pub(crate) fn rows(df: &'a DataFrame, series: &'a [BoundNode], start: usize, end: usize) -> Self {
+    pub(crate) fn rows(df: impl Into<Frame<'a>>, series: &'a [BoundNode], start: usize, end: usize) -> Self {
+        let df = df.into();
         let end = end.min(df.height());
         let start = start.min(end);
         Operands {
@@ -173,7 +218,7 @@ impl<'a> Operands<'a> {
 
     /// As [`rows`](Self::rows) over the rows `[0, end)`, stopping the arm at the first
     /// frame column known to hold a missing input (see [`missing`](Self::missing)).
-    pub(crate) fn stopping(df: &'a DataFrame, series: &'a [BoundNode], end: usize) -> Self {
+    pub(crate) fn stopping(df: impl Into<Frame<'a>>, series: &'a [BoundNode], end: usize) -> Self {
         Operands {
             stop_on_missing: true,
             ..Operands::rows(df, series, 0, end)
@@ -183,7 +228,7 @@ impl<'a> Operands<'a> {
     /// Read `views[slot]` for each slot instead (the complete rows of the inputs: each
     /// as long as the first) of the frame's rows from `start` on.
     pub(crate) fn over(
-        df: &'a DataFrame,
+        df: impl Into<Frame<'a>>,
         series: &'a [BoundNode],
         start: usize,
         inputs: Vec<Option<Read<'a>>>,
@@ -199,7 +244,7 @@ impl<'a> Operands<'a> {
     }
 
     /// Prepared input slots for a scalar plan step, borrowed from reusable scratch.
-    pub(crate) fn borrowed(df: &'a DataFrame, series: &'a [BoundNode], start: usize, views: [Option<&'a [f64]>; SLOTS]) -> Self {
+    pub(crate) fn borrowed(df: impl Into<Frame<'a>>, series: &'a [BoundNode], start: usize, views: [Option<&'a [f64]>; SLOTS]) -> Self {
         Self {
             len: views.iter().flatten().next().map_or(0, |v| v.len()),
             borrowed: Some(views),
@@ -229,6 +274,16 @@ impl<'a> Operands<'a> {
         self.absolute_origin.unwrap_or(self.df.origin() + self.start)
     }
 
+    /// First row of an operand that belongs to the original history. A re-evaluated
+    /// expression must warm up on a truncated frame. Raw columns and carried rows
+    /// already contain their original values, including any genuine warm-up NaNs.
+    pub(crate) fn first_real_row(&self, slot: usize, since: usize) -> usize {
+        if self.over { return 0; }
+        crate::lookback::first_real_row(self.origin(), since, || {
+            operand(self.series, slot).map_or(0, crate::lookback::lookback_node)
+        })
+    }
+
     /// `Ok` when an input of `len` rows fits the others, `want` rows (see the module docs).
     fn fit(&self, slot: usize, len: usize, want: usize) -> Result<()> {
         if len == want {
@@ -240,11 +295,11 @@ impl<'a> Operands<'a> {
     }
 
     /// The frame an `@` operand is evaluated over: the frame, or its window's rows.
-    fn operand_frame(&self) -> &DataFrame {
+    fn operand_frame(&self) -> Frame<'_> {
         if self.whole() {
             return self.df;
         }
-        self.window.get_or_init(|| self.df.slice_data(self.start, self.end))
+        self.df.sliced(self.window.get_or_init(|| self.df.slice_data(self.start, self.end)))
     }
 
     /// The input at `slot`, resolved on its first read by `resolve`; a failed read is
@@ -267,6 +322,10 @@ impl<'a> Operands<'a> {
     fn resolve(&self, slot: usize, default: &str) -> Result<Read<'a>> {
         match operand(self.series, slot) {
             Some(Node::Data(name)) => self.column_read(slot, name),
+            Some(Node::Command(cmd)) if let Some(output) = cmd.args.slot => {
+                let (col, offset) = self.df.slot(output);
+                self.read_column(col, offset + self.start, offset + self.end)
+            },
             Some(node) => {
                 let col = execute_node(self.operand_frame(), node)?;
                 Ok(Read::prepared(Cow::Owned(indicator_f64_values(&col)?), col.known_input_fact()))
@@ -278,10 +337,14 @@ impl<'a> Operands<'a> {
     /// A bound data reference shares the default-column read path: borrow float64
     /// rows and retain the column's missing-value fact without evaluating a subtree.
     fn column_read(&self, slot: usize, name: &str) -> Result<Read<'a>> {
-        let col = self.df.column(name)?;
+        let col = self.df.data().column(name)?;
         self.fit(slot, col.len(), self.df.height())?;
-        let values = convert(col, self.start, self.end)?;
-        Ok(match self.whole() {
+        self.read_column(col, self.start, self.end)
+    }
+
+    fn read_column(&self, col: &'a Column, start: usize, end: usize) -> Result<Read<'a>> {
+        let values = convert(col, start, end)?;
+        Ok(match (start, end) == (0, col.len()) {
             true => Read { values, column: Some(col), known_input: Cell::new(None) },
             false => Read::prepared(values, col.known_input_fact().and_then(InputFact::subrange)),
         })

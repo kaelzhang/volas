@@ -2,6 +2,7 @@
 //! Terminal states need only the active stages. A boundary checkpoint has to
 //! stand in for rows a future stage could need, so it materializes their seeds.
 
+use crate::operands::Frame;
 use crate::types::{Ast, Continuation};
 use volas_core::{Column, DataFrame};
 
@@ -30,7 +31,7 @@ pub fn requires_prefix_checkpoint(node: &Ast) -> bool {
 }
 
 /// Recover a newly selected stage while its input still lives in the frame.
-pub(super) fn admit(df: &DataFrame, node: &Ast, state: &[f64], rows: std::ops::Range<usize>) -> Option<(Column, Vec<f64>)> {
+pub(super) fn admit(df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Range<usize>) -> Option<(Column, Vec<f64>)> {
     let mavp = own(node)?;
     let Continuation::Own(cmd) = node.continuation() else { return None; };
     let cmd = bound(cmd);
@@ -43,13 +44,13 @@ pub(super) fn admit(df: &DataFrame, node: &Ast, state: &[f64], rows: std::ops::R
     let next = super::state::resume(df, &cmd, 0, state, rows.start, rows.end, &mut values, true, |ops, words, from, out| {
         let (real, periods) = (ops.f64(0, "close").ok()?, ops.f64_required(1).ok()?);
         let state = mavp.admit(words, &prior, periods.get(from..)?, df.origin())?;
-        let result = mavp.resume(&real, &periods, ops.origin(), &state, from, out)?;
+        let result = mavp.resume(&real, &periods, (ops.origin(), 0), &state, from, out)?;
         mavp.live(&result)
     })?;
     Some((Column::f64(values), next))
 }
 
-pub(crate) fn seal(df: &DataFrame, node: &Ast, end: usize) -> Option<Vec<f64>> {
+pub(crate) fn seal(df: Frame<'_>, node: &Ast, end: usize) -> Option<Vec<f64>> {
     if let Some(mavp) = own(node) {
         let Continuation::Own(cmd) = node.continuation() else { unreachable!() };
         let cmd = bound(cmd);
@@ -63,9 +64,9 @@ pub(crate) fn seal(df: &DataFrame, node: &Ast, end: usize) -> Option<Vec<f64>> {
         return super::state::capture(df, &cmd, end, kernel, true);
     }
     if requires_prefix_checkpoint(node) {
-        super::chain::seal(df, node, end)
+        super::chain::seal(df.data(), node, end)
     } else {
-        super::initial_state(df, node, end)
+        super::initial_state::initial_state_in(df, node, end)
     }
 }
 
@@ -76,9 +77,9 @@ pub(super) fn anchors(df: &DataFrame, node: &Ast, marks: &[usize]) -> Vec<volas_
     for &end in marks {
         let state = points.last().and_then(|point| {
             let from = point.at + 1 - df.origin();
-            super::resume::resume_for(df, node, point.state.as_ref()?, from..end, df.origin(), Use::Preserve)
+            super::resume::resume_for(df.into(), node, point.state.as_ref()?, from..end, df.origin(), Use::Preserve)
                 .map(|(_, state)| state)
-        }).or_else(|| seal(df, node, end));
+        }).or_else(|| seal(df.into(), node, end));
         if let Some(point) = super::history::checkpoint(df, node, state, end, true) {
             points.push(point);
         }

@@ -501,10 +501,15 @@ impl Mavp {
     /// Continue from the published stages — of a state of this line ([`admits`](Self::admits)),
     /// declined otherwise. A newly selected finite stage only needs its own window and
     /// guard rows, which are in the continuation's input tail.
-    pub(super) fn resume(&self, real: &[f64], periods: &[f64], origin: usize, state: &[f64], from: usize, out: &mut Vec<f64>) -> Option<Vec<f64>> {
+    pub(super) fn resume(&self, real: &[f64], periods: &[f64], (origin, first_real): (usize, usize), state: &[f64], from: usize, out: &mut Vec<f64>) -> Option<Vec<f64>> {
         if self.recursive() {
             return self.recursive_resume(real, periods, state, from, out);
         }
+        // Rebase the finite stages' source window once. Their per-row reads now
+        // see only genuine inputs, while their carried cursors stay history-relative.
+        let (real, periods) = (real.get(first_real..)?, periods.get(first_real..)?);
+        let from = from.checked_sub(first_real)?;
+        let origin = origin + first_real;
         if !self.admits(state) { return None; }
         let mut seen = state[0] as usize; // admitted: a count
         let width = MaStage::new(self.hi, self.matype)?.state_len();
@@ -553,10 +558,7 @@ impl Mavp {
                 return Some(value);
             }
         }
-        let start = if offset <= row { row - offset } else { row.saturating_sub(stage.reach()) };
-        let mut state = States::default();
-        let values = stage.pass(&real[start..=row], origin + start, &mut state)?;
-        let state = state.after?;
+        let (value, state) = restart_finite(stage, real, origin, row, offset)?;
         if present {
             words[at + 1] = (seen + 1) as f64;
             words[at + 2..at + 2 + len].copy_from_slice(&state);
@@ -564,8 +566,17 @@ impl Mavp {
             Self::push_finite(words, period, seen + 1, width, &state);
             words[at..].rotate_right(stride);
         }
-        values.last().copied()
+        Some(value)
     }
+}
+
+#[cold]
+#[inline(never)]
+fn restart_finite(stage: MaStage, real: &[f64], origin: usize, row: usize, offset: usize) -> Option<(f64, Vec<f64>)> {
+    let start = if offset <= row { row - offset } else { row.checked_sub(stage.reach())? };
+    let mut state = States::default();
+    let values = stage.pass(&real[start..=row], origin + start, &mut state)?;
+    Some((*values.last()?, state.after?))
 }
 
 // Each row can decline after earlier rows have appended values. The kernel owns
@@ -590,7 +601,7 @@ mod tests {
         periods[from + 1] = 3.0;
         let state = mavp.pass(&real[..from], &periods[..from], 0, &[]).unwrap().after;
         let mut out = vec![-0.0, 42.0];
-        assert!(mavp.resume(&real, &periods, 0, &state, from, &mut out).is_none());
+        assert!(mavp.resume(&real, &periods, (0, 0), &state, from, &mut out).is_none());
         assert_eq!(out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), [(-0.0_f64).to_bits(), 42.0_f64.to_bits()]);
     }
 
@@ -606,7 +617,7 @@ mod tests {
         let stride = 2 + mavp.stage(3).state_len();
         state[2 + stride] = real.len() as f64;
         let mut out = vec![-0.0, 42.0];
-        assert!(mavp.resume(&real, &periods, 0, &state, from, &mut out).is_none());
+        assert!(mavp.resume(&real, &periods, (0, 0), &state, from, &mut out).is_none());
         assert_eq!(out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), [(-0.0_f64).to_bits(), 42.0_f64.to_bits()]);
     }
 
@@ -630,11 +641,11 @@ mod tests {
         assert_eq!(pass.after.len(), late.len() + width);
 
         let mut out = Vec::new();
-        mavp.resume(&real, &periods, 10, early, 12, &mut out).unwrap();
+        mavp.resume(&real, &periods, (10, 0), early, 12, &mut out).unwrap();
         assert_eq!(out, pass.values[12..]);
 
         let duplicate: Vec<_> = early.iter().chain(&early[1..]).copied().collect();
-        assert!(mavp.resume(&real, &periods, 10, &duplicate, 12, &mut Vec::new()).is_none());
+        assert!(mavp.resume(&real, &periods, (10, 0), &duplicate, 12, &mut Vec::new()).is_none());
     }
 
     #[test]
@@ -651,7 +662,7 @@ mod tests {
             let sealed = mavp.seal(&real[..150], &periods[..150]).unwrap();
             assert_eq!(mavp.live(&sealed).as_deref(), Some(early));
             let mut out = Vec::new();
-            let advanced = mavp.resume(&real, &periods, 0, &sealed, 150, &mut out).unwrap();
+            let advanced = mavp.resume(&real, &periods, (0, 0), &sealed, 150, &mut out).unwrap();
             assert_eq!(out, pass.values[150..]);
             assert_eq!(mavp.live(&advanced).as_deref(), Some(pass.after.as_slice()));
         }
@@ -741,12 +752,12 @@ mod tests {
         let periods = vec![2.0; real.len()];
         let pass = mavp.pass(&real, &periods, 0, &[12]).unwrap();
         let own = pass.points.at(12).unwrap();
-        assert!(mavp.admits(own) && mavp.resume(&real, &periods, 0, own, 12, &mut Vec::new()).is_some());
+        assert!(mavp.admits(own) && mavp.resume(&real, &periods, (0, 0), own, 12, &mut Vec::new()).is_some());
         for (at, word) in [(1, f64::NAN), (1, -5.0), (1, 1.5), (1, 11.0), (2, f64::NAN), (2, -1.0)] {
             let mut bad = own.to_vec();
             bad[at] = word;
             assert!(!mavp.admits(&bad), "word {at} = {word}");
-            assert!(mavp.resume(&real, &periods, 0, &bad, 12, &mut Vec::new()).is_none(), "word {at} = {word}");
+            assert!(mavp.resume(&real, &periods, (0, 0), &bad, 12, &mut Vec::new()).is_none(), "word {at} = {word}");
         }
     }
 

@@ -12,7 +12,7 @@ use crate::types::{ArgValue, Ast, BoundNode, Node};
 /// command (`None` for anything else: a column, a scalar, an operation).
 fn command_of(node: &BoundNode) -> Option<(Cow<'_, CommandSpec>, Cow<'_, [ArgValue]>)> {
     match node {
-        Node::Command(c) => Some((Cow::Borrowed(&c.args.spec), Cow::Borrowed(&c.args.values[..]))),
+        Node::Command(c) if c.args.slot.is_none() => Some((Cow::Borrowed(&c.args.spec), Cow::Borrowed(&c.args.values[..]))),
         Node::Name(name) => crate::bind::bind_command_node(name, None, &[], &[])
             .ok()
             .map(|c| (Cow::Owned(c.args.spec), Cow::Owned(c.args.values.into_vec()))),
@@ -35,11 +35,18 @@ pub fn warm_span(lookback: usize) -> usize {
     lookback.saturating_add(1).saturating_mul(2)
 }
 
+/// The first row of a re-evaluated operand that matches its original history.
+/// A window at the history start reproduces the original warm-up rows too.
+pub(crate) fn first_real_row(origin: usize, since: usize, lookback: impl FnOnce() -> usize) -> usize {
+    if origin > since { lookback() } else { 0 }
+}
+
 pub(crate) fn lookback_node(node: &BoundNode) -> usize {
     match node {
         Node::Data(_) | Node::Scalar(_) => 0,
         // A bare name is a column (no warm-up) or a no-argument command.
         Node::Name(_) => command_of(node).map_or(0, |(spec, args)| spec.lookback_of(&args)),
+        Node::Command(c) if c.args.slot.is_some() => 0,
         Node::Command(c) => {
             let own = c.args.spec.lookback_of(&c.args);
             own.saturating_add(c.series.iter().map(lookback_node).max().unwrap_or(0))

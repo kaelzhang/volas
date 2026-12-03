@@ -210,7 +210,7 @@ impl Replayed<'_> {
                         _ if h.df.origin() == h.since => std::borrow::Cow::Borrowed(h.df),
                         skip => std::borrow::Cow::Owned(self.rows.slice_data(skip, skip + k)),
                     };
-                    let state = crate::exec_resume::prefix::seal(&df, h.node, k);
+                    let state = crate::exec_resume::prefix::seal(df.as_ref().into(), h.node, k);
                     crate::exec::checkpoint(&df, h.node, state, k, true)?
                 }
                 Some(cp) => self.step(cp, stop)?,

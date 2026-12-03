@@ -191,6 +191,8 @@ pub struct Bound {
     pub(crate) spec: CommandSpec,
     /// The spelling of a command written as a bare name, if it was.
     pub(crate) bare: Option<Box<str>>,
+    /// The output of this command already supplied by an earlier chain node.
+    pub(crate) slot: Option<usize>,
 }
 
 impl Bound {
@@ -213,7 +215,7 @@ impl std::ops::Deref for Bound {
 /// function of the command's name and sub-command.
 impl PartialEq for Bound {
     fn eq(&self, other: &Bound) -> bool {
-        self.values == other.values && self.bare == other.bare
+        self.values == other.values && self.bare == other.bare && self.slot == other.slot
     }
 }
 
@@ -380,12 +382,11 @@ pub enum Continuation {
     Chain(ChainPlan),
 }
 
-/// A binder-owned continuation plan. Its prepared nodes and column names are immutable.
+/// A binder-owned continuation plan. Its prepared nodes and slot references are immutable.
 #[derive(Clone, Debug)]
 pub struct ChainPlan {
     pub(crate) nodes: Vec<Ast>,
     pub(crate) top: Box<BoundNode>,
-    pub(crate) names: Vec<String>,
     pub(crate) span: usize,
     pub(crate) frame_span: usize,
     pub(crate) integer_result: bool,

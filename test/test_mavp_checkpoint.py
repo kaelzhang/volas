@@ -224,3 +224,27 @@ def test_ema_can_keep_distinct_bits_after_a_million_identical_inputs():
     ]
     print("identical suffix, terminal float bits:", [float(value).hex() for value in ends])
     assert ends[0] == 1.0 < ends[1]
+
+
+@pytest.mark.parametrize("matype", [0, 2, 5])
+@pytest.mark.parametrize("path", ["append", "slice", "pickle"])
+def test_finite_mavp_dormant_stage_with_a_sliced_operand(matype, path):
+    directive = f"mavp:2,5,{matype}@(hhv:30 + close),p"
+    rows = np.arange(90)
+    high = 100.0 + rows % 7 * 0.5
+    close = 100.0 + rows % 5 * 0.3
+    close[36:40] = np.nan
+    close[40] = 100_000.0
+    close[44:80:4] = np.nan
+    periods = np.full(len(rows), 2.0)
+    periods[[40, 80]] = 5.0
+    data = {"high": high, "close": close, "p": periods}
+    expected = DataFrame(data).exec(directive, dtype="float64")
+    frame = DataFrame({name: values[:80] for name, values in data.items()})
+    equal_bits(frame[directive].to_numpy(), expected[:80])
+    if path != "append":
+        frame = frame.iloc[50:]
+    if path == "pickle":
+        frame = pickle.loads(pickle.dumps(frame, protocol=5))
+    frame.append({name: values[80] for name, values in data.items()})
+    equal_bits(frame[directive].to_numpy(), expected[81 - len(frame):81])

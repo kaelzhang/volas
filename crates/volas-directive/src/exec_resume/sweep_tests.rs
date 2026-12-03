@@ -47,7 +47,7 @@ fn directive(name: &str, sub: &Option<String>, spec: CommandSpec, values: Vec<Ar
     Ast::bound(Node::Command(Command {
         name: name.to_string(),
         sub: sub.clone(),
-        args: Bound { values: values.into_boxed_slice(), spec, bare: None },
+        args: Bound { values: values.into_boxed_slice(), spec, bare: None, slot: None },
         series,
     }))
 }

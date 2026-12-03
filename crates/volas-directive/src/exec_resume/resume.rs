@@ -3,7 +3,7 @@
 
 use crate::complete::BoundCommand;
 use crate::exec::{arg_f64, arg_usize};
-use crate::operands::Operands;
+use crate::operands::{Frame, Operands};
 use crate::spec::Resume;
 use crate::types::Ast;
 use volas_compute::raw::indicators as ind;
@@ -39,11 +39,11 @@ pub fn execute_resume(
     end: usize,
     since: usize,
 ) -> Option<(Column, Vec<f64>)> {
-    resume_for(df, node, prev_state, from_row..end, since, super::prefix::Use::Preserve)
+    resume_for(df.into(), node, prev_state, from_row..end, since, super::prefix::Use::Preserve)
 }
 
 pub(super) fn resume_for(
-    df: &DataFrame, node: &Ast, prev_state: &[f64], rows: std::ops::Range<usize>, since: usize,
+    df: Frame<'_>, node: &Ast, prev_state: &[f64], rows: std::ops::Range<usize>, since: usize,
     prefix: super::prefix::Use,
 ) -> Option<(Column, Vec<f64>)> {
     let resumed = resume_carried(df, node, prev_state, rows.clone(), since, prefix);
@@ -54,40 +54,42 @@ pub(super) fn resume_for(
 }
 
 pub(super) fn resume_carried(
-    df: &DataFrame, node: &Ast, prev_state: &[f64], rows: std::ops::Range<usize>, since: usize,
+    df: Frame<'_>, node: &Ast, prev_state: &[f64], rows: std::ops::Range<usize>, since: usize,
     prefix: super::prefix::Use,
 ) -> Option<(Column, Vec<f64>)> {
-    if !super::holds_operands(df, node, rows.start, since) {
+    if !super::holds_operands(df.data(), node, rows.start, since) {
         return None;
     }
     if super::chain::chained(node) {
-        super::chain::resume(df, node, prev_state, rows, since, prefix)
+        super::chain::resume(df.data(), node, prev_state, rows, since, prefix)
     } else {
         let mut out = Vec::new();
-        resume_into(df, node, prev_state, rows, prefix, &mut out)
+        resume_into(df, node, prev_state, rows, since, prefix, &mut out)
             .map(|state| (Column::f64(out), state))
     }
 }
 
 #[cold]
 #[inline(never)]
-fn restart_deferred(df: &DataFrame, node: &Ast, state: &[f64], rows: std::ops::Range<usize>) -> Option<(Column, Vec<f64>)> {
+fn restart_deferred(df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Range<usize>) -> Option<(Column, Vec<f64>)> {
     let end = rows.end.min(df.height());
     if rows.start > end || !super::state::admits(node, state) { return None; }
     if let Some(result) = super::prefix::admit(df, node, state, rows.start..end) {
         return Some(result);
     }
-    let (values, state, _, _) = super::states::execute_marked(&df.slice_data(0, end), node, &[]).ok()?;
+    let prefix = df.slice_data(0, end);
+    let (values, state, _, _) = super::states::execute_marked(df.sliced(&prefix), node, &[]).ok()?;
     Some((values.slice(rows.start, end), state?))
 }
 
 /// Appends rows `[from_row, end)` to `out` and returns the carried state.
 /// Chained nodes may produce a boolean column and use `execute_resume` instead.
 pub(crate) fn resume_into(
-    df: &DataFrame,
+    df: Frame<'_>,
     node: &Ast,
     prev_state: &[f64],
     rows: std::ops::Range<usize>,
+    since: usize,
     prefix: super::prefix::Use,
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
@@ -110,7 +112,7 @@ pub(crate) fn resume_into(
     let raw_tail = recursive || from_row >= node.resume_rows();
     super::state::resume(df, &bc, start, prev_state, from_row, end, out, raw_tail, |ops, kernel, from, out| {
         if !recursive && resume == Resume::Step { step_rows(ops, &bc, kernel, from, out) }
-        else { resume_rows(ops, &bc, kernel, from, out, prefix) }
+        else { resume_rows(ops, &bc, kernel, from, out, since, prefix) }
     })
 }
 
@@ -154,6 +156,7 @@ pub(super) fn resume_rows(
     prev_state: &[f64],
     from_row: usize,
     out: &mut Vec<f64>,
+    since: usize,
     prefix: super::prefix::Use,
 ) -> Option<Vec<f64>> {
     let (name, sub, args) = (cmd.name, cmd.sub, cmd.args);
@@ -163,7 +166,8 @@ pub(super) fn resume_rows(
             let mavp = super::mavp::Mavp::new(args);
             let (real, periods) = (close().ok()?, ops.f64_required(1).ok()?);
             if !mavp.recursive() {
-                return mavp.resume(&real, &periods, ops.origin(), prev_state, from_row, out);
+                let first_real = ops.first_real_row(0, since);
+                return mavp.resume(&real, &periods, (ops.origin(), first_real), prev_state, from_row, out);
             }
             if prefix == super::prefix::Use::Preserve {
                 return mavp.resume_preserved(&real, &periods, prev_state, from_row, out);
@@ -715,9 +719,9 @@ mod tests {
             let mut out = vec![-0.0, f64::from_bits(0x7ff8_0000_0000_1234)];
             let prefix: Vec<u64> = out.iter().map(|v| v.to_bits()).collect();
             use super::super::prefix::Use::Preserve;
-            let next = resume_into(&df, &node, &state, 20..49, Preserve, &mut out).unwrap();
-            let last = resume_into(&df, &node, &next, 49..50, Preserve, &mut out).unwrap();
-            let end = resume_into(&df, &node, &last, 50..50, Preserve, &mut out).unwrap();
+            let next = resume_into((&df).into(), &node, &state, 20..49, df.origin(), Preserve, &mut out).unwrap();
+            let last = resume_into((&df).into(), &node, &next, 49..50, df.origin(), Preserve, &mut out).unwrap();
+            let end = resume_into((&df).into(), &node, &last, 50..50, df.origin(), Preserve, &mut out).unwrap();
             assert_eq!(out[..2].iter().map(|v| v.to_bits()).collect::<Vec<_>>(), prefix);
             let full = crate::exec::execute(&df, &node).unwrap().to_f64_vec().unwrap();
             assert_eq!(out.len(), 32);
@@ -736,10 +740,10 @@ mod tests {
         let df = frame(open).slice_data(18, 40);
         let mut out = vec![-0.0];
         use super::super::prefix::Use::Preserve;
-        assert!(resume_into(&df, &node, &state, 12..df.height(), Preserve, &mut out).is_none());
+        assert!(resume_into((&df).into(), &node, &state, 12..df.height(), df.origin(), Preserve, &mut out).is_none());
         assert_eq!(out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), vec![(-0.0f64).to_bits()]);
         let chained = crate::parse("rsi:3@open > 50").unwrap();
-        assert!(resume_into(&df, &chained, &state, 12..df.height(), Preserve, &mut out).is_none());
+        assert!(resume_into((&df).into(), &chained, &state, 12..df.height(), df.origin(), Preserve, &mut out).is_none());
         assert_eq!(out.len(), 1);
     }
 }

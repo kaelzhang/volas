@@ -34,7 +34,7 @@ pub fn capture(df: &DataFrame, node: &Ast, end: usize) -> Option<Checkpoint> {
     if !supported(node) || end == 0 || end > df.height() { return None; }
     // Validate every input even while no node has seeded yet.
     crate::exec::execute(&df.slice_data(0, end), node).ok()?;
-    checkpoint(df, node, super::prefix::seal(df, node, end), end, true)
+    checkpoint(df, node, super::prefix::seal(df.into(), node, end), end, true)
 }
 
 pub fn checkpoint(df: &DataFrame, node: &Ast, state: Option<Vec<f64>>, end: usize, whole: bool) -> Option<Checkpoint> {
@@ -97,7 +97,7 @@ fn replay_for(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize, since: us
         let rows = first.checked_sub(skip)?..end - skip;
         let retained = (skip > 0).then(|| df.slice_data(skip, end));
         let (values, state) = super::resume::resume_for(
-            retained.as_ref().unwrap_or(df), node, state, rows, since, prefix,
+            retained.as_ref().unwrap_or(df).into(), node, state, rows, since, prefix,
         )?;
         return Some((values, Checkpoint { at: df.origin() + end - 1, state: Some(state.into()), raw: Vec::new() }));
     }
@@ -109,7 +109,7 @@ fn replay_for(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize, since: us
     let joined = DataFrame::new(names, cols, None).ok()?.with_origin(next.checked_sub(held)?).ok()?;
     let (values, mut state, _) = super::execute_with_states(&joined, node).ok()?;
     if prefix == super::prefix::Use::Preserve && super::prefix::requires_prefix_checkpoint(node) {
-        state = super::prefix::seal(&joined, node, joined.height());
+        state = super::prefix::seal((&joined).into(), node, joined.height());
     }
     let next = checkpoint(&joined, node, state, joined.height(), true)?;
     Some((values.slice(held, joined.height()), next))

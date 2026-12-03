@@ -1,4 +1,6 @@
 """A declared continuation keeps the entire directive across bounded history events."""
+import pickle
+
 import numpy as np
 import pytest
 from volas import DataFrame
@@ -114,3 +116,42 @@ def test_slice_replay_keeps_the_raw_rows_for_the_first_visible_operand(d):
     # A write at the checkpoint boundary requires replay from the retained lead.
     tail.iat[0, 1] = close[512] + 1
     equal(tail[d], expected)
+
+
+@pytest.mark.parametrize('matype', [0, 2, 5])
+@pytest.mark.parametrize('path', ['window', 'slice', 'pickle'])
+def test_clean_windowed_finite_mavp_restarts_dormant_stages_after_compaction(matype, path):
+    rng = np.random.default_rng(2026)
+    close = 100.0 + rng.normal(0, 1.5, size=100).cumsum()
+    data = {
+        'high': close + rng.uniform(0.1, 2.0, size=100),
+        'low': close - rng.uniform(0.1, 2.0, size=100),
+        'close': close,
+        'p': rng.choice([2.0, 3.0, 4.0, 5.0], size=100),
+    }
+    d = f'mavp:2,5,{matype}@(hhv:10 - ema:3),p'
+    want = DataFrame(data).exec(d, dtype='float64')
+
+    def frame(start, end):
+        return DataFrame({name: values[start:end] for name, values in data.items()})
+
+    if path != 'window':
+        w = DataFrame(frame(0, 40), window=3, max_lookback=[d])
+        equal(w[d], want[37:40])
+        w = w.iloc[1:]
+        if path == 'pickle':
+            w = pickle.loads(pickle.dumps(w, protocol=5))
+        w.append(frame(40, 41))
+        equal(w[d], want[41 - len(w):41])
+        return
+
+    w = DataFrame(frame(0, 15), window=3, max_lookback=[d])
+    equal(w[d], want[12:15])
+    pos = 15
+    for step in [1, 2, 7, 15, 25]:
+        end = pos + step
+        w.append(frame(pos, end))
+        equal(w[d], want[end - 3:end])
+        pos = end
+    assert w.ready
+    assert w.__reduce__()[1][0]['origin'] > 0
