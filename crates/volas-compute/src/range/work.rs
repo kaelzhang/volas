@@ -163,7 +163,7 @@ mod tests {
         }
     }
 
-    /// R72: small hand-built windows with exact power-of-two scaling (no rounding
+    /// Small hand-built windows with exact power-of-two scaling (no rounding
     /// in scaling) verify bit-identical / closed-form results across all 13 kernel
     /// families and window statistics, plus a spike window that forces WideSum.
     #[test]
@@ -309,7 +309,7 @@ mod tests {
         assert!(out[N - 1].is_finite(), "beta spike returns: used={used}");
     }
 
-    /// R72: purpose-built small fixtures for state capture on careful passes,
+    /// Purpose-built small fixtures for state capture on careful passes,
     /// `NEG_INFINITY` propagation, `BetaMode::Scaled` segment extension,
     /// `linreg_step` exact recovery on spikes, `cci` deviation overflow, and
     /// `Correl` Wide↔Scaled transitions.
