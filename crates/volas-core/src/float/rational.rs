@@ -4,268 +4,101 @@
 //! power of two separate from the odd denominator keeps exact sums and centred
 //! moments compact even across extreme float64 exponent spans, and rounds once
 //! to IEEE-754 `f64` (round-to-nearest-even) at the end.
+//!
+//! # Worst-case per-row cost bound
+//!
+//! Over a window of `W` terms with `m <= W` distinct odd denominators of at most
+//! `B` bits (for single-word `f64`, `B <= 53`) and total binary exponent span `E`
+//! (for `f64` quotients, `E <= 6300`), distinct-denominator groups are sorted by
+//! exponent and reduced via a balanced binary tree:
+//!
+//! - `sum_rationals`: at most `3 * (m - 1)` `BigInt`/`BigUint` multiplications,
+//!   `O(M(m) + E * m)` bit-multiplication work (where `M(m)` is `num-bigint`'s
+//!   balanced `m`-limb multiplication cost — `O(m^2)` schoolbook at small `m`,
+//!   `O(m^1.585)` Karatsuba / `O(m^1.465)` Toom-3 at larger `m`), and `O(m + E)`
+//!   peak limbs.
+//! - `centered_ratio_exact`: at most `16 * W` `BigInt`/`BigUint` multiplications,
+//!   `O(M(W) + E * W)` bit-multiplication work, and `O(W + E)` peak limbs.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
+pub(super) use num_bigint::{BigInt, BigUint, Sign};
+
 use super::{Wide, WideSum};
-
-/// Canonical little-endian unsigned big integer (no trailing zero limbs; zero is empty).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct BigUint(Vec<u64>);
-
-impl PartialOrd for BigUint {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for BigUint {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.0
-            .len()
-            .cmp(&other.0.len())
-            .then_with(|| self.0.iter().rev().cmp(other.0.iter().rev()))
-    }
-}
-
-impl BigUint {
-    pub(super) fn from_u64(v: u64) -> Self {
-        if v == 0 { Self::default() } else { Self(vec![v]) }
-    }
-
-    pub(super) fn is_zero(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    fn trim(&mut self) {
-        while self.0.last() == Some(&0) {
-            self.0.pop();
-        }
-    }
-
-    fn bit_len(&self) -> usize {
-        self.0
-            .last()
-            .map_or(0, |&top| (self.0.len() - 1) * 64 + (64 - top.leading_zeros() as usize))
-    }
-
-    fn trailing_zeros(&self) -> usize {
-        let idx = self.0.iter().position(|&w| w != 0).unwrap();
-        idx * 64 + self.0[idx].trailing_zeros() as usize
-    }
-
-    fn add(&self, other: &Self) -> Self {
-        let len = self.0.len().max(other.0.len());
-        let mut out = Vec::with_capacity(len + 1);
-        let mut carry = 0u128;
-        for i in 0..len {
-            let a = u128::from(self.0.get(i).copied().unwrap_or(0));
-            let b = u128::from(other.0.get(i).copied().unwrap_or(0));
-            let sum = a + b + carry;
-            out.push(sum as u64);
-            carry = sum >> 64;
-        }
-        if carry != 0 {
-            out.push(carry as u64);
-        }
-        Self(out)
-    }
-
-    fn sub_ge(&self, other: &Self) -> Self {
-        let mut out = Vec::with_capacity(self.0.len());
-        let mut borrow = 0u128;
-        for i in 0..self.0.len() {
-            let a = u128::from(self.0[i]);
-            let b = u128::from(other.0.get(i).copied().unwrap_or(0)) + borrow;
-            let (diff, next) = if a >= b { (a - b, 0) } else { ((1u128 << 64) + a - b, 1) };
-            out.push(diff as u64);
-            borrow = next;
-        }
-        let mut res = Self(out);
-        res.trim();
-        res
-    }
-
-    pub(super) fn mul(&self, other: &Self) -> Self {
-        if self.is_zero() || other.is_zero() {
-            return Self::default();
-        }
-        let mut out = vec![0u64; self.0.len() + other.0.len()];
-        for (i, &a) in self.0.iter().enumerate() {
-            let mut carry = 0u128;
-            for (j, &b) in other.0.iter().enumerate() {
-                let prod = u128::from(a) * u128::from(b) + u128::from(out[i + j]) + carry;
-                out[i + j] = prod as u64;
-                carry = prod >> 64;
-            }
-            out[i + other.0.len()] = carry as u64;
-        }
-        let mut res = Self(out);
-        res.trim();
-        res
-    }
-
-    fn mul_u64(&self, k: u64) -> Self {
-        if self.is_zero() || k == 0 {
-            return Self::default();
-        }
-        let mut out = Vec::with_capacity(self.0.len() + 1);
-        let mut carry = 0u128;
-        for &a in &self.0 {
-            let prod = u128::from(a) * u128::from(k) + carry;
-            out.push(prod as u64);
-            carry = prod >> 64;
-        }
-        if carry != 0 {
-            out.push(carry as u64);
-        }
-        Self(out)
-    }
-
-    fn shl(&self, bits: usize) -> Self {
-        if self.is_zero() || bits == 0 {
-            return self.clone();
-        }
-        let words = bits / 64;
-        let shift = bits % 64;
-        let mut out = vec![0u64; words + self.0.len() + usize::from(shift != 0)];
-        if shift == 0 {
-            out[words..words + self.0.len()].copy_from_slice(&self.0);
-        } else {
-            let mut carry = 0u64;
-            for (i, &a) in self.0.iter().enumerate() {
-                out[words + i] = (a << shift) | carry;
-                carry = a >> (64 - shift);
-            }
-            out[words + self.0.len()] = carry;
-        }
-        let mut res = Self(out);
-        res.trim();
-        res
-    }
-
-    fn shr(&self, bits: usize) -> Self {
-        let words = bits / 64;
-        let shift = bits % 64;
-        let slice = &self.0[words..];
-        let mut out = Vec::with_capacity(slice.len());
-        if shift == 0 {
-            out.extend_from_slice(slice);
-        } else {
-            for i in 0..slice.len() {
-                let lo = slice[i] >> shift;
-                let hi = slice.get(i + 1).copied().unwrap_or(0) << (64 - shift);
-                out.push(lo | hi);
-            }
-        }
-        let mut res = Self(out);
-        res.trim();
-        res
-    }
-
-    fn shr_to_u128(&self, shift: usize) -> u128 {
-        let w = shift / 64;
-        let b = shift % 64;
-        let limb = |i: usize| u128::from(self.0.get(i).copied().unwrap_or(0));
-        if b == 0 {
-            limb(w) | (limb(w + 1) << 64)
-        } else {
-            (limb(w) >> b) | (limb(w + 1) << (64 - b)) | (limb(w + 2) << (128 - b))
-        }
-    }
-}
-
-/// Signed big integer; zero always has `neg == false`.
-#[derive(Clone, Debug, Default)]
-pub(super) struct BigInt {
-    pub(super) neg: bool,
-    pub(super) mag: BigUint,
-}
-
-impl BigInt {
-    pub(super) fn zero() -> Self {
-        Self::default()
-    }
-
-    fn from_signed_u64(neg: bool, mag: u64) -> Self {
-        let mag = BigUint::from_u64(mag);
-        Self { neg: neg && !mag.is_zero(), mag }
-    }
-
-    pub(super) fn is_zero(&self) -> bool {
-        self.mag.is_zero()
-    }
-
-    pub(super) fn negate(mut self) -> Self {
-        if !self.is_zero() {
-            self.neg = !self.neg;
-        }
-        self
-    }
-
-    pub(super) fn add(&self, other: &Self) -> Self {
-        if self.neg == other.neg {
-            let mag = self.mag.add(&other.mag);
-            Self { neg: self.neg && !mag.is_zero(), mag }
-        } else {
-            match self.mag.cmp(&other.mag) {
-                Ordering::Equal => Self::zero(),
-                Ordering::Greater => Self { neg: self.neg, mag: self.mag.sub_ge(&other.mag) },
-                Ordering::Less => Self { neg: other.neg, mag: other.mag.sub_ge(&self.mag) },
-            }
-        }
-    }
-
-    fn sub(&self, other: &Self) -> Self {
-        self.add(&other.clone().negate())
-    }
-
-    pub(super) fn mul(&self, other: &Self) -> Self {
-        let mag = self.mag.mul(&other.mag);
-        Self { neg: (self.neg ^ other.neg) && !mag.is_zero(), mag }
-    }
-
-    pub(super) fn mul_uint(&self, other: &BigUint) -> Self {
-        let mag = self.mag.mul(other);
-        Self { neg: self.neg && !mag.is_zero(), mag }
-    }
-
-    fn mul_u64(&self, k: u64) -> Self {
-        let mag = self.mag.mul_u64(k);
-        Self { neg: self.neg && !mag.is_zero(), mag }
-    }
-
-    pub(super) fn shl(&self, bits: usize) -> Self {
-        Self { neg: self.neg, mag: self.mag.shl(bits) }
-    }
-
-    pub(super) fn strip_twos(&mut self) -> i64 {
-        if self.is_zero() {
-            return 0;
-        }
-        let tz = self.mag.trailing_zeros();
-        if tz > 0 {
-            self.mag = self.mag.shr(tz);
-        }
-        tz as i64
-    }
-}
 
 /// Exact rational term `(num / den) · 2^exp` with `den > 0` odd.
 pub(super) type Rational = (BigInt, BigUint, i64);
+
+#[inline]
+fn mul_uint(a: &BigUint, b: &BigUint) -> BigUint {
+    #[cfg(test)]
+    tests::record_mul(a.bits(), b.bits());
+    a * b
+}
+
+#[inline]
+fn mul_uint_u64(a: &BigUint, k: u64) -> BigUint {
+    #[cfg(test)]
+    tests::record_mul(a.bits(), u64::from(64 - k.leading_zeros()));
+    a * k
+}
+
+#[inline]
+fn mul_int(a: &BigInt, b: &BigInt) -> BigInt {
+    #[cfg(test)]
+    tests::record_mul(a.bits(), b.bits());
+    a * b
+}
+
+#[inline]
+fn mul_int_u64(a: &BigInt, k: u64) -> BigInt {
+    #[cfg(test)]
+    tests::record_mul(a.bits(), u64::from(64 - k.leading_zeros()));
+    BigInt::from_biguint(a.sign(), a.magnitude() * k)
+}
+
+#[inline]
+pub(super) fn mul_int_uint(a: &BigInt, b: &BigUint) -> BigInt {
+    #[cfg(test)]
+    tests::record_mul(a.bits(), b.bits());
+    BigInt::from_biguint(a.sign(), a.magnitude() * b)
+}
+
+fn strip_twos(n: &mut BigInt) -> i64 {
+    let Some(tz) = n.trailing_zeros() else {
+        return 0;
+    };
+    if tz > 0 {
+        *n >>= tz;
+    }
+    tz as i64
+}
+
+pub(super) fn combine_shifted(a: BigInt, ea: i64, b: BigInt, eb: i64) -> (BigInt, i64) {
+    if a.sign() == Sign::NoSign {
+        return (b, eb);
+    }
+    if b.sign() == Sign::NoSign {
+        return (a, ea);
+    }
+    let min_e = ea.min(eb);
+    let mut sum = (a << ((ea - min_e) as usize)) + (b << ((eb - min_e) as usize));
+    let shift = strip_twos(&mut sum);
+    (sum, min_e + shift)
+}
 
 /// Convert a finite `Wide` into an exact odd dyadic `(mantissa, exp)` with `value = mantissa · 2^exp`.
 pub(super) fn wide_to_dyadic(w: Wide) -> (BigInt, i64) {
     let (sig, power) = w.parts();
     if sig == 0.0 {
-        return (BigInt::zero(), 0);
+        return (BigInt::ZERO, 0);
     }
     let bits = sig.to_bits();
-    let neg = (bits >> 63) != 0;
+    let sign = if (bits >> 63) != 0 { Sign::Minus } else { Sign::Plus };
     let mant = (1u64 << 52) | (bits & ((1u64 << 52) - 1));
     let tz = mant.trailing_zeros();
-    (BigInt::from_signed_u64(neg, mant >> tz), power - 52 + i64::from(tz))
+    (BigInt::from_biguint(sign, BigUint::from(mant >> tz)), power - 52 + i64::from(tz))
 }
 
 /// Convert a finite `WideSum` into an exact odd dyadic `(mantissa, exp)`.
@@ -278,145 +111,183 @@ pub(super) fn wide_sum_to_dyadic(ws: &WideSum) -> (BigInt, i64) {
         .map(wide_to_dyadic)
         .collect();
     if words.is_empty() {
-        return (BigInt::zero(), 0);
+        return (BigInt::ZERO, 0);
     }
     let min_exp = words.iter().map(|&(_, e)| e).min().unwrap();
-    let mut total = BigInt::zero();
+    let mut total = BigInt::ZERO;
     for (m, e) in words {
-        total = total.add(&m.shl((e - min_exp) as usize));
+        total += m << ((e - min_exp) as usize);
     }
-    let shift = total.strip_twos();
+    let shift = strip_twos(&mut total);
     (total, min_exp + shift)
 }
 
-/// Prefix-suffix products: `cofactors[i] = Π_{j != i} dens[j]`, `common = Π dens[j]`.
-fn common_denominator(dens: &[&BigUint]) -> (Vec<BigUint>, BigUint) {
-    let m = dens.len();
-    let one = BigUint::from_u64(1);
-    let mut prefix = Vec::with_capacity(m + 1);
-    prefix.push(one.clone());
-    for d in dens {
-        prefix.push(prefix.last().unwrap().mul(d));
+fn reduce_tree<T>(mut items: Vec<T>, mut merge: impl FnMut(T, T) -> T) -> T {
+    while items.len() > 1 {
+        let mut next = Vec::with_capacity(items.len().div_ceil(2));
+        let mut iter = items.into_iter();
+        while let Some(left) = iter.next() {
+            next.push(match iter.next() {
+                Some(right) => merge(left, right),
+                None => left,
+            });
+        }
+        items = next;
     }
-    let common = prefix.pop().unwrap();
-    let mut suffix = one;
-    let mut cofactors = vec![BigUint::default(); m];
-    for i in (0..m).rev() {
-        cofactors[i] = prefix[i].mul(&suffix);
-        suffix = suffix.mul(dens[i]);
+    items.pop().unwrap()
+}
+
+fn merge_rational((na, da, ea): Rational, (nb, db, eb): Rational) -> Rational {
+    let left = mul_int_uint(&na, &db);
+    let right = mul_int_uint(&nb, &da);
+    let (num, exp) = combine_shifted(left, ea, right, eb);
+    if num.sign() == Sign::NoSign {
+        return (BigInt::ZERO, BigUint::from(1u64), 0);
     }
-    (cofactors, common)
+    (num, mul_uint(&da, &db), exp)
 }
 
 /// Sum exact rationals `(n_k / d_k) · 2^e_k` (`d_k` odd and positive) into one exact rational.
 pub(super) fn sum_rationals(terms: &[Rational]) -> Rational {
     let mut by_den: BTreeMap<&BigUint, Vec<(&BigInt, i64)>> = BTreeMap::new();
     for (n, d, e) in terms {
-        if !n.is_zero() {
+        if n.sign() != Sign::NoSign {
             by_den.entry(d).or_default().push((n, *e));
         }
     }
-    let mut groups: Vec<(&BigUint, BigInt, i64)> = Vec::with_capacity(by_den.len());
+    let mut groups: Vec<Rational> = Vec::with_capacity(by_den.len());
     for (d, items) in by_den {
         let min_e = items.iter().map(|&(_, e)| e).min().unwrap();
-        let mut sum = BigInt::zero();
+        let mut sum = BigInt::ZERO;
         for (n, e) in items {
-            sum = sum.add(&n.shl((e - min_e) as usize));
+            sum += n << ((e - min_e) as usize);
         }
-        let shift = sum.strip_twos();
-        if !sum.is_zero() {
-            groups.push((d, sum, min_e + shift));
+        let shift = strip_twos(&mut sum);
+        if sum.sign() != Sign::NoSign {
+            groups.push((sum, d.clone(), min_e + shift));
         }
     }
     if groups.is_empty() {
-        return (BigInt::zero(), BigUint::from_u64(1), 0);
+        return (BigInt::ZERO, BigUint::from(1u64), 0);
     }
-    let dens: Vec<&BigUint> = groups.iter().map(|&(d, _, _)| d).collect();
-    let (cofactors, common) = common_denominator(&dens);
-    let min_e = groups.iter().map(|&(_, _, e)| e).min().unwrap();
-    let mut total = BigInt::zero();
-    for ((_, n, e), cof) in groups.into_iter().zip(&cofactors) {
-        total = total.add(&n.mul_uint(cof).shl((e - min_e) as usize));
-    }
-    let shift = total.strip_twos();
-    (total, common, min_e + shift)
+    groups.sort_unstable_by_key(|&(_, _, e)| e);
+    reduce_tree(groups, merge_rational)
 }
 
-/// Clear all distinct odd denominators of `series`, returning `(u, D, e_min)` such that
-/// `series[i] == (u[i] / D) · 2^e_min`.
-fn clear_denominators(series: &[Rational]) -> (Vec<BigInt>, BigUint, i64) {
-    let mut index: BTreeMap<&BigUint, usize> = BTreeMap::new();
-    let mut dens: Vec<&BigUint> = Vec::new();
-    for (n, d, _) in series {
-        if !n.is_zero() && !index.contains_key(d) {
-            index.insert(d, dens.len());
-            dens.push(d);
+/// First and second moments over a shared odd denominator `den`:
+/// `Σx = (sum / den) · 2^exp_sum`, `Σx² = (sum_sq / den²) · 2^exp_sq`.
+struct MomentNode {
+    sum: BigInt,
+    exp_sum: i64,
+    sum_sq: BigInt,
+    exp_sq: i64,
+    den: BigUint,
+    den_sq: BigUint,
+}
+
+fn merge_moments(a: MomentNode, b: MomentNode) -> MomentNode {
+    let (sum, exp_sum) = combine_shifted(
+        mul_int_uint(&a.sum, &b.den),
+        a.exp_sum,
+        mul_int_uint(&b.sum, &a.den),
+        b.exp_sum,
+    );
+    let (sum_sq, exp_sq) = combine_shifted(
+        mul_int_uint(&a.sum_sq, &b.den_sq),
+        a.exp_sq,
+        mul_int_uint(&b.sum_sq, &a.den_sq),
+        b.exp_sq,
+    );
+    let den = mul_uint(&a.den, &b.den);
+    let den_sq = mul_uint(&a.den_sq, &b.den_sq);
+    MomentNode { sum, exp_sum, sum_sq, exp_sq, den, den_sq }
+}
+
+fn sum_first_and_second_moments(xs: &[Rational]) -> Option<MomentNode> {
+    let mut by_den: BTreeMap<&BigUint, Vec<(&BigInt, i64)>> = BTreeMap::new();
+    for (n, d, e) in xs {
+        if n.sign() != Sign::NoSign {
+            by_den.entry(d).or_default().push((n, *e));
         }
     }
-    if dens.is_empty() {
-        return (vec![BigInt::zero(); series.len()], BigUint::from_u64(1), 0);
+    if by_den.is_empty() {
+        return None;
     }
-    let (cofactors, common) = common_denominator(&dens);
-    let min_e = series
-        .iter()
-        .filter(|(n, _, _)| !n.is_zero())
-        .map(|&(_, _, e)| e)
-        .min()
-        .unwrap();
-    let ints = series
-        .iter()
-        .map(|(n, d, e)| {
-            if n.is_zero() {
-                BigInt::zero()
-            } else {
-                n.mul_uint(&cofactors[index[d]]).shl((e - min_e) as usize)
-            }
-        })
-        .collect();
-    (ints, common, min_e)
+    let mut groups: Vec<MomentNode> = Vec::with_capacity(by_den.len());
+    for (d, items) in by_den {
+        let min_e = items.iter().map(|&(_, e)| e).min().unwrap();
+        let mut sum = BigInt::ZERO;
+        let mut sum_sq = BigInt::ZERO;
+        for (n, e) in items {
+            let shift = (e - min_e) as usize;
+            sum += n << shift;
+            sum_sq += mul_int(n, n) << (2 * shift);
+        }
+        let s1 = strip_twos(&mut sum);
+        let s2 = strip_twos(&mut sum_sq);
+        let den = d.clone();
+        let den_sq = mul_uint(&den, &den);
+        groups.push(MomentNode {
+            sum,
+            exp_sum: min_e + s1,
+            sum_sq,
+            exp_sq: 2 * min_e + s2,
+            den,
+            den_sq,
+        });
+    }
+    groups.sort_unstable_by_key(|g| g.exp_sq);
+    Some(reduce_tree(groups, merge_moments))
 }
 
 /// Exact rational `(p·Σ(x_i·y_i) − Σx_i·Σy_i) / (p·Σ(x_i²) − (Σx_i)²)` rounded once to `f64`,
 /// or `0.0` when the exact variance is zero.
 pub(super) fn centered_ratio_exact(xs: &[Rational], ys: &[Rational]) -> f64 {
     let p = xs.len() as u64;
-    let (ux, dx, ex) = clear_denominators(xs);
-    let mut sum_x = BigInt::zero();
-    let mut sum_xx = BigInt::zero();
-    for x in &ux {
-        sum_x = sum_x.add(x);
-        sum_xx = sum_xx.add(&x.mul(x));
-    }
-    let var_int = sum_xx.mul_u64(p).sub(&sum_x.mul(&sum_x));
-    if var_int.is_zero() {
+    let Some(mx) = sum_first_and_second_moments(xs) else {
+        return 0.0;
+    };
+    let p_sum_xx = mul_int_u64(&mx.sum_sq, p);
+    let sum_x_sq = mul_int(&mx.sum, &mx.sum);
+    let (var_num, ev) = combine_shifted(p_sum_xx, mx.exp_sq, -sum_x_sq, 2 * mx.exp_sum);
+    if var_num.sign() == Sign::NoSign {
         return 0.0;
     }
-    let (uy, dy, ey) = clear_denominators(ys);
-    let mut sum_y = BigInt::zero();
-    let mut sum_xy = BigInt::zero();
-    for (x, y) in ux.iter().zip(&uy) {
-        sum_y = sum_y.add(y);
-        sum_xy = sum_xy.add(&x.mul(y));
-    }
-    let cross_int = sum_xy.mul_u64(p).sub(&sum_x.mul(&sum_y));
-    let num = cross_int.mul_uint(&dx);
-    let den = var_int.mag.mul(&dy);
-    round_rational_to_f64(&num, &den, ey - ex)
+    let (ny, dy, ey) = sum_rationals(ys);
+    let xys: Vec<Rational> = xs
+        .iter()
+        .zip(ys)
+        .filter_map(|((nx, dx, ex), (ny, dy, ey))| {
+            if nx.sign() == Sign::NoSign || ny.sign() == Sign::NoSign {
+                return None;
+            }
+            Some((mul_int(nx, ny), mul_uint(dx, dy), ex + ey))
+        })
+        .collect();
+    let (nxy, dxy, exy) = sum_rationals(&xys);
+    let dx_dy = mul_uint(&mx.den, &dy);
+    let left = mul_int_uint(&mul_int_u64(&nxy, p), &dx_dy);
+    let right = -mul_int_uint(&mul_int(&mx.sum, &ny), &dxy);
+    let (cross_num, ec) = combine_shifted(left, exy, right, mx.exp_sum + ey);
+    let num = mul_int_uint(&cross_num, &mx.den);
+    let den = mul_uint(var_num.magnitude(), &mul_uint(&dxy, &dy));
+    round_rational_to_f64(&num, &den, ec - ev)
 }
 
 /// Exact IEEE-754 round-to-nearest-even of `(num / den) · 2^exp`, with `den > 0`.
 pub(super) fn round_rational_to_f64(num: &BigInt, den: &BigUint, exp: i64) -> f64 {
-    if num.is_zero() {
-        return 0.0;
-    }
-    let a = &num.mag;
+    let neg = match num.sign() {
+        Sign::NoSign => return 0.0,
+        Sign::Minus => true,
+        Sign::Plus => false,
+    };
+    let a = num.magnitude();
     let b = den;
-    let neg = num.neg;
-    let diff = a.bit_len() as i64 - b.bit_len() as i64;
+    let diff = a.bits() as i64 - b.bits() as i64;
     let ge = if diff >= 0 {
-        a.cmp(&b.shl(diff as usize)) != Ordering::Less
+        *a >= (b << (diff as usize))
     } else {
-        a.shl((-diff) as usize).cmp(b) != Ordering::Less
+        (a << ((-diff) as usize)) >= *b
     };
     let mut k = exp + diff - i64::from(!ge);
     if k > 1023 {
@@ -428,22 +299,15 @@ pub(super) fn round_rational_to_f64(num: &BigInt, den: &BigUint, exp: i64) -> f6
     let u = (k - 52).max(-1074);
     let s = exp - u;
     let (num_scaled, den_scaled) = if s >= 0 {
-        (a.shl(s as usize), b.clone())
+        (a << (s as usize), b.clone())
     } else {
-        (a.clone(), b.shl((-s) as usize))
+        (a.clone(), b << ((-s) as usize))
     };
-    let shift = den_scaled.bit_len().saturating_sub(64);
-    let d_top = den_scaled.shr_to_u128(shift);
-    let n_top = num_scaled.shr_to_u128(shift);
-    let mut q = (n_top / d_top) as u64;
-    let mut prod = den_scaled.mul_u64(q);
-    if prod > num_scaled {
-        q -= 1;
-        prod = prod.sub_ge(&den_scaled);
-    }
-    let rem = num_scaled.sub_ge(&prod);
+    let q_big = &num_scaled / &den_scaled;
+    let mut q = q_big.iter_u64_digits().next().unwrap_or(0);
+    let rem = num_scaled - mul_uint_u64(&den_scaled, q);
     debug_assert!(rem < den_scaled);
-    let round_up = match rem.shl(1).cmp(&den_scaled) {
+    let round_up = match (rem << 1usize).cmp(&den_scaled) {
         Ordering::Less => false,
         Ordering::Greater => true,
         Ordering::Equal => (q & 1) != 0,
@@ -473,35 +337,57 @@ pub(super) fn round_rational_to_f64(num: &BigInt, den: &BigUint, exp: i64) -> f6
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static MUL_STATS: Cell<Option<(usize, u64)>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn record_mul(a_bits: u64, b_bits: u64) {
+        MUL_STATS.with(|cell| {
+            if let Some((muls, pairs)) = cell.get() {
+                let a_limbs = a_bits.div_ceil(64).max(1);
+                let b_limbs = b_bits.div_ceil(64).max(1);
+                cell.set(Some((muls + 1, pairs + a_limbs * b_limbs)));
+            }
+        });
+    }
+
+    fn measure_muls<T>(f: impl FnOnce() -> T) -> (T, usize, u64) {
+        MUL_STATS.set(Some((0, 0)));
+        let out = f();
+        let (muls, pairs) = MUL_STATS.replace(None).unwrap();
+        (out, muls, pairs)
+    }
+
+    fn big_u(v: u64) -> BigUint {
+        BigUint::from(v)
+    }
+
+    fn big_i(neg: bool, v: u64) -> BigInt {
+        let sign = if v == 0 {
+            Sign::NoSign
+        } else if neg {
+            Sign::Minus
+        } else {
+            Sign::Plus
+        };
+        BigInt::from_biguint(sign, BigUint::from(v))
+    }
 
     #[test]
     fn rational_rounding_matches_ieee_boundaries_and_multi_limb_edges() {
         let u = f64::from_bits(1);
-        let big_u = BigUint::from_u64;
-        let big_i = |neg: bool, v: u64| BigInt::from_signed_u64(neg, v);
 
-        // BigUint / BigInt edge operations (zeros, carries, word-aligned shifts)
-        assert_eq!(big_u(0).bit_len(), 0);
-        assert!(big_u(0).mul(&big_u(5)).is_zero());
-        assert!(big_u(5).mul_u64(0).is_zero());
-        assert_eq!(big_u(u64::MAX).mul_u64(2), big_u(1).shl(65).sub_ge(&big_u(2)));
-        assert_eq!(big_u(u64::MAX).add(&big_u(1)), big_u(1).shl(64));
-        assert_eq!(big_u(1).shl(64).shr(64), big_u(1));
-        assert_eq!(big_u(3).shl(128).shr(128), big_u(3));
-        assert_eq!(big_u(1).shl(64).sub_ge(&big_u(1)), big_u(u64::MAX));
-        assert!(big_i(false, 5).add(&big_i(true, 5)).is_zero());
-        assert!(big_i(false, 2).add(&big_i(true, 5)).neg);
-        assert!(!big_i(false, 5).add(&big_i(true, 2)).neg);
-        assert!(big_i(false, 0).negate().is_zero());
-        let mut z = BigInt::zero();
-        assert_eq!(z.strip_twos(), 0);
-        assert!(sum_rationals(&[]).0.is_zero());
+        let mut z = BigInt::ZERO;
+        assert_eq!(strip_twos(&mut z), 0);
+        assert_eq!(sum_rationals(&[]).0.sign(), Sign::NoSign);
         assert_eq!(wide_sum_to_dyadic(&WideSum::default()).1, 0);
         assert_eq!(wide_to_dyadic(Wide::of(0.0)).1, 0);
         let mut cancel_ws = WideSum::default();
         cancel_ws.add(Wide::new(1.0, 100));
         cancel_ws.add(Wide::new(-1.0, 100));
-        assert!(wide_sum_to_dyadic(&cancel_ws).0.is_zero());
+        assert_eq!(wide_sum_to_dyadic(&cancel_ws).0.sign(), Sign::NoSign);
 
         // Zero, overflow, and deep underflow (including -0.0)
         assert_eq!(round_rational_to_f64(&big_i(false, 0), &big_u(3), 0).to_bits(), 0.0_f64.to_bits());
@@ -527,15 +413,127 @@ mod tests {
         assert_eq!(round_rational_to_f64(&big_i(false, (1u64 << 54) - 1), &big_u(1), 970), f64::INFINITY);
         assert_eq!(round_rational_to_f64(&big_i(true, (1u64 << 54) - 1), &big_u(1), 970), f64::NEG_INFINITY);
 
-        // Multi-limb denominator where top-64 estimate overestimates q by 1 (prod > num_scaled)
-        let den = big_u(1).shl(65).add(&big_u(1));
-        let num = BigInt { neg: false, mag: big_u(1).shl(117) };
+        // Multi-limb denominator and word-aligned boundary
+        let den = (big_u(1) << 65usize) + big_u(1);
+        let num = BigInt::from_biguint(Sign::Plus, big_u(1) << 117usize);
         assert_eq!(round_rational_to_f64(&num, &den, -52), 1.0);
-        // Word-aligned shift (shift % 64 == 0)
-        let den_word = big_u(1).shl(128).add(&big_u(1));
-        let num_word = BigInt { neg: false, mag: big_u(1).shl(128) };
+        let den_word = (big_u(1) << 128usize) + big_u(1);
+        let num_word = BigInt::from_biguint(Sign::Plus, big_u(1) << 128usize);
         assert_eq!(round_rational_to_f64(&num_word, &den_word, 0), 1.0);
-        // diff < 0 branch (a.bit_len() < b.bit_len())
+        // diff < 0 branch (a.bits() < b.bits())
         assert_eq!(round_rational_to_f64(&big_i(false, 1), &big_u(3), 0), 1.0 / 3.0);
+
+        // Odd count of distinct odd denominators (exercises the odd-carry branch of reduce_tree)
+        let odd_terms = [
+            (big_i(false, 1), big_u(3), 0),
+            (big_i(false, 1), big_u(5), 0),
+            (big_i(false, 1), big_u(7), 0),
+        ];
+        let (odd_num, odd_den, odd_exp) = sum_rationals(&odd_terms);
+        assert_eq!(round_rational_to_f64(&odd_num, &odd_den, odd_exp), 71.0 / 105.0);
+
+        // Centered ratio edge cases: all-zero xs, and cancelling denominator groups on both sides of merge
+        let all_zero_x = [(BigInt::ZERO, big_u(1), 0), (BigInt::ZERO, big_u(1), 0)];
+        let nonzero_y = [(big_i(false, 1), big_u(3), 0), (big_i(false, 1), big_u(5), 0)];
+        assert_eq!(centered_ratio_exact(&all_zero_x, &nonzero_y), 0.0);
+
+        // Odd count of distinct x denominators in centered_ratio_exact (slope = 2.0)
+        let odd_y = [
+            (big_i(false, 2), big_u(3), 0),
+            (big_i(false, 2), big_u(5), 0),
+            (big_i(false, 2), big_u(7), 0),
+        ];
+        assert_eq!(centered_ratio_exact(&odd_terms, &odd_y), 2.0);
+
+        // Group d=3 cancels to 0 in Σx while remaining nonzero in Σx² (exercises both sides of combine_shifted)
+        let cancel_left_x = [
+            (big_i(false, 1), big_u(3), 0),
+            (big_i(true, 1), big_u(3), 0),
+            (big_i(false, 1), big_u(5), 10),
+        ];
+        let cancel_left_y = [
+            (big_i(false, 2), big_u(3), 0),
+            (big_i(true, 2), big_u(3), 0),
+            (big_i(false, 2), big_u(5), 10),
+        ];
+        assert_eq!(centered_ratio_exact(&cancel_left_x, &cancel_left_y), 2.0);
+        let cancel_right_x = [
+            (big_i(false, 1), big_u(5), 0),
+            (big_i(false, 1), big_u(3), 10),
+            (big_i(true, 1), big_u(3), 10),
+        ];
+        let cancel_right_y = [
+            (big_i(false, 3), big_u(5), 0),
+            (big_i(false, 3), big_u(3), 10),
+            (big_i(true, 3), big_u(3), 10),
+        ];
+        assert_eq!(centered_ratio_exact(&cancel_right_x, &cancel_right_y), 3.0);
+    }
+
+    #[test]
+    fn hostile_distinct_denominators_stay_within_tree_cost_bound() {
+        let make_terms = |w: usize, base: u64, alt_exp: i64| -> Vec<Rational> {
+            (0..w)
+                .map(|i| {
+                    let den = big_u((1u64 << 52) + base + 2 * (i as u64) + 1);
+                    let num = big_i(i % 2 == 1, (1u64 << 52) + 2 * (i as u64) + 3);
+                    let exp = if i % 2 == 0 { 0 } else { alt_exp };
+                    (num, den, exp)
+                })
+                .collect()
+        };
+
+        // 1. Uniform exponents, W distinct 53-bit odd denominators:
+        //    sum_rationals does <= 3(W - 1) multiplications and O(W^2) schoolbook limb-pairs
+        //    (<= 4.5x per doubling, ruling out the old O(W^3) prefix-suffix cofactor blowup).
+        let (_, m32, p32) = measure_muls(|| sum_rationals(&make_terms(32, 0, 0)));
+        let (_, m64, p64) = measure_muls(|| sum_rationals(&make_terms(64, 0, 0)));
+        let (_, m128, p128) = measure_muls(|| sum_rationals(&make_terms(128, 0, 0)));
+        assert!(
+            m32 <= 3 * 31 && m64 <= 3 * 63 && m128 <= 3 * 127,
+            "sum_rationals muls must be <= 3(W - 1): m32={m32}, m64={m64}, m128={m128}"
+        );
+        assert!(
+            p64 * 10 <= p32 * 45 && p128 * 10 <= p64 * 45,
+            "sum_rationals limb-pair work grew super-quadratically: p32={p32}, p64={p64}, p128={p128}"
+        );
+        assert!(
+            p128 <= 3 * 128 * 128,
+            "sum_rationals limb-pair work exceeded 3*W^2: p128={p128}"
+        );
+
+        // 2. Hostile alternating extreme exponent span (0 vs +4000 bits) with distinct denominators:
+        //    exponent sorting telescopes the span so the extra cost stays O(E * W).
+        let (_, em64, ep64) = measure_muls(|| sum_rationals(&make_terms(64, 0, 4000)));
+        let (_, em128, ep128) = measure_muls(|| sum_rationals(&make_terms(128, 0, 4000)));
+        assert!(em64 <= 3 * 63 && em128 <= 3 * 127, "alt-exp muls: em64={em64}, em128={em128}");
+        assert!(
+            ep128 * 10 <= ep64 * 45,
+            "alt-exp limb-pair work grew beyond tree bound: ep64={ep64}, ep128={ep128}"
+        );
+
+        // 3. Duplicate denominators collapse before the tree (0 tree multiplications).
+        let same_den: Vec<Rational> = (0..64)
+            .map(|i| (big_i(false, i as u64 + 1), big_u(3), 0))
+            .collect();
+        let (_, dup_muls, _) = measure_muls(|| sum_rationals(&same_den));
+        assert_eq!(dup_muls, 0);
+
+        // 4. centered_ratio_exact over W distinct denominators in both x and y:
+        //    <= 16W multiplications and <= 4.5x limb-pair growth per doubling (vs old ~7.3x).
+        let (_, cm32, cp32) = measure_muls(|| {
+            centered_ratio_exact(&make_terms(32, 0, 0), &make_terms(32, 1000, 0))
+        });
+        let (_, cm64, cp64) = measure_muls(|| {
+            centered_ratio_exact(&make_terms(64, 0, 0), &make_terms(64, 1000, 0))
+        });
+        assert!(
+            cm32 <= 16 * 32 && cm64 <= 16 * 64,
+            "centered_ratio_exact muls must be <= 16W: cm32={cm32}, cm64={cm64}"
+        );
+        assert!(
+            cp64 * 10 <= cp32 * 45,
+            "centered_ratio_exact limb-pair work grew super-quadratically: cp32={cp32}, cp64={cp64}"
+        );
     }
 }

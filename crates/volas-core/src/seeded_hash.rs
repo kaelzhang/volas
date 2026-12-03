@@ -2,17 +2,14 @@
 //! user-derived strings (column names, directive text, rename / cast mappings,
 //! snapshot lookups, and membership sets).
 //!
-//! Uses a folded-multiply 128-bit mixer (the `foldhash::fast` construction)
-//! seeded with per-process random secrets and a per-builder random seed drawn
-//! from [`std::hash::RandomState`] (OS entropy). Short keys (`<= 16` bytes,
-//! covering OHLCV and indicator names) take a single branch-free 128-bit
-//! multiply without a loop, staying faster than unseeded `FxHash` on the
-//! live-append lookup path while preventing adversarial hash-flooding
-//! collisions.
+//! Backed by `foldhash::fast::RandomState`, a randomly seeded fast hasher
+//! that stays faster than unseeded `FxHash` on short OHLCV / indicator names
+//! while preventing adversarial hash-flooding collisions.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasher, Hasher, RandomState};
-use std::sync::OnceLock;
+
+/// Randomly seeded [`std::hash::BuildHasher`] for maps keyed by user-supplied strings.
+pub type SeededHashBuilder = foldhash::fast::RandomState;
 
 /// A [`HashMap`] using [`SeededHashBuilder`] for user-derived keys.
 pub type SeededHashMap<K, V> = HashMap<K, V, SeededHashBuilder>;
@@ -20,147 +17,12 @@ pub type SeededHashMap<K, V> = HashMap<K, V, SeededHashBuilder>;
 /// A [`HashSet`] using [`SeededHashBuilder`] for user-derived keys.
 pub type SeededHashSet<K> = HashSet<K, SeededHashBuilder>;
 
-#[inline(always)]
-fn folded_multiply(x: u64, y: u64) -> u64 {
-    let full = (x as u128).wrapping_mul(y as u128);
-    (full as u64) ^ ((full >> 64) as u64)
-}
-
-fn process_secrets() -> &'static [u64; 3] {
-    static SECRETS: OnceLock<[u64; 3]> = OnceLock::new();
-    SECRETS.get_or_init(|| {
-        [
-            RandomState::new().hash_one(0x2d35_8dcc_aa6c_78a5u64) | 1,
-            RandomState::new().hash_one(0x8bb8_4b93_962e_acc9u64) | 1,
-            RandomState::new().hash_one(0x4b33_a62e_d433_d4a3u64) | 1,
-        ]
-    })
-}
-
-/// Randomly seeded [`BuildHasher`] for maps keyed by untrusted / user-supplied
-/// strings. Each builder draws a fresh 64-bit seed from [`RandomState`] and
-/// mixes keys with per-process random 64-bit odd secrets.
-#[derive(Clone, Copy)]
-pub struct SeededHashBuilder {
-    seed: u64,
-    secrets: &'static [u64; 3],
-}
-
-impl SeededHashBuilder {
-    /// Construct a fresh randomly seeded builder.
-    #[inline]
-    pub fn new() -> Self {
-        let secrets = process_secrets();
-        let seed = RandomState::new().hash_one(secrets[0]);
-        Self { seed, secrets }
-    }
-}
-
-impl Default for SeededHashBuilder {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl BuildHasher for SeededHashBuilder {
-    type Hasher = SeededHasher;
-
-    #[inline]
-    fn build_hasher(&self) -> SeededHasher {
-        SeededHasher {
-            acc: self.seed,
-            secrets: self.secrets,
-        }
-    }
-}
-
-/// Stateful folded-multiply [`Hasher`] constructed by [`SeededHashBuilder`].
-pub struct SeededHasher {
-    acc: u64,
-    secrets: &'static [u64; 3],
-}
-
-impl SeededHasher {
-    #[inline(always)]
-    fn hash_bytes(&mut self, bytes: &[u8]) {
-        let len = bytes.len();
-        // Mix the length with an odd process-random secret so distinct lengths
-        // perturb all 64 bits unpredictably before byte mixing.
-        let s0 = self.acc ^ (len as u64).wrapping_mul(self.secrets[2]);
-        let (lo, hi) = if len <= 16 {
-            if len >= 8 {
-                let a = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-                let b = u64::from_le_bytes(bytes[len - 8..].try_into().unwrap());
-                (a, b)
-            } else if len >= 4 {
-                let a = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as u64;
-                let b = u32::from_le_bytes(bytes[len - 4..].try_into().unwrap()) as u64;
-                (a, b)
-            } else if len > 0 {
-                let a = bytes[0] as u64;
-                let b = bytes[len >> 1] as u64;
-                let c = bytes[len - 1] as u64;
-                (a | (b << 8), c)
-            } else {
-                (0, 0)
-            }
-        } else {
-            self.hash_long_bytes(bytes, s0);
-            return;
-        };
-        self.acc = folded_multiply(lo ^ s0, hi ^ self.secrets[1]);
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn hash_long_bytes(&mut self, mut bytes: &[u8], mut acc: u64) {
-        let mut acc2 = self.secrets[0];
-        let tail_a = u64::from_le_bytes(
-            bytes[bytes.len() - 16..bytes.len() - 8].try_into().unwrap(),
-        );
-        let tail_b = u64::from_le_bytes(bytes[bytes.len() - 8..].try_into().unwrap());
-        while bytes.len() > 32 {
-            let a = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
-            let b = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-            let c = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
-            let d = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
-            acc = folded_multiply(a ^ acc, b ^ self.secrets[1]);
-            acc2 = folded_multiply(c ^ acc2, d ^ self.secrets[2]);
-            bytes = &bytes[32..];
-        }
-        if bytes.len() > 16 {
-            let a = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
-            let b = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-            acc = folded_multiply(a ^ acc, b ^ self.secrets[1]);
-        }
-        self.acc = folded_multiply(tail_a ^ acc, tail_b ^ acc2);
-    }
-}
-
-impl Hasher for SeededHasher {
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        self.hash_bytes(bytes);
-    }
-
-    #[inline]
-    fn write_u8(&mut self, i: u8) {
-        self.acc = folded_multiply(self.acc ^ (i as u64), self.secrets[0]);
-    }
-
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.acc
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fxhash::{FxHashMap, FxHasher};
     use std::cell::Cell;
-    use std::hash::Hash;
+    use std::hash::{BuildHasher, Hash, Hasher};
 
     const FX_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
 
@@ -231,38 +93,11 @@ mod tests {
 
     #[test]
     fn two_builders_hash_same_key_differently() {
-        let a = SeededHashBuilder::new();
+        let a = SeededHashBuilder::default();
         let b = SeededHashBuilder::default();
         assert_ne!(a.hash_one("close"), b.hash_one("close"));
         // Deterministic within one builder.
         assert_eq!(a.hash_one("close"), a.hash_one("close"));
-    }
-
-    #[test]
-    fn distinguishes_keys_across_all_length_branches() {
-        let builder = SeededHashBuilder::new();
-        let keys = [
-            "",
-            "a",
-            "ab",
-            "low",
-            "open",
-            "close",
-            "volume",
-            "volume_x",
-            "macd.signal",
-            "sixteen_byte_key",
-            "seventeen_byte_k!",
-            "thirty_two_byte_key_0123456789ab",
-            "thirty_three_byte_key_0123456789!",
-            "sixty_four_byte_key_0123456789abcdef_0123456789abcdef_0123456789",
-        ];
-        let hashes: Vec<u64> = keys.iter().map(|k| builder.hash_one(k)).collect();
-        for i in 0..hashes.len() {
-            for j in (i + 1)..hashes.len() {
-                assert_ne!(hashes[i], hashes[j], "collision: {:?} vs {:?}", keys[i], keys[j]);
-            }
-        }
     }
 
     #[test]

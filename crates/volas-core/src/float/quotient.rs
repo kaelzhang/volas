@@ -9,8 +9,8 @@
 //! original finite binary inputs and rounded once to `f64`.
 
 use super::rational::{
-    BigUint, Rational, centered_ratio_exact, round_rational_to_f64, sum_rationals,
-    wide_sum_to_dyadic, wide_to_dyadic,
+    BigUint, Rational, Sign, centered_ratio_exact, combine_shifted, mul_int_uint,
+    round_rational_to_f64, sum_rationals, wide_sum_to_dyadic, wide_to_dyadic,
 };
 use super::{Wide, WideSum, shift};
 
@@ -51,25 +51,22 @@ impl Quotient {
     fn to_rational(self) -> Rational {
         if !self.is_ratio {
             let (m, e) = wide_to_dyadic(self.num);
-            return (m, BigUint::from_u64(1), e);
+            return (m, BigUint::from(1u64), e);
         }
         let (mut mn, en) = wide_to_dyadic(self.num);
         let (md, ed) = wide_to_dyadic(self.den);
-        if md.neg {
-            mn = mn.negate();
+        let (den_sign, den_mag) = md.into_parts();
+        if den_sign == Sign::Minus {
+            mn = -mn;
         }
         let e1 = en - ed;
         if self.offset == 0.0 {
-            return (mn, md.mag, e1);
+            return (mn, den_mag, e1);
         }
         let (mo, eo) = wide_to_dyadic(Wide::of(self.offset));
-        let offset_num = mo.mul_uint(&md.mag);
-        let min_e = e1.min(eo);
-        let mut num = mn
-            .shl((e1 - min_e) as usize)
-            .add(&offset_num.shl((eo - min_e) as usize));
-        let shift = num.strip_twos();
-        (num, md.mag, min_e + shift)
+        let offset_num = mul_int_uint(&mo, &den_mag);
+        let (num, exp) = combine_shifted(mn, e1, offset_num, eo);
+        (num, den_mag, exp)
     }
 }
 
@@ -83,7 +80,7 @@ enum ExactTerm {
 
 impl ExactTerm {
     fn to_rational(&self) -> Rational {
-        let one = BigUint::from_u64(1);
+        let one = BigUint::from(1u64);
         match self {
             Self::Wide(w) => {
                 let (m, e) = wide_to_dyadic(*w);
@@ -92,27 +89,29 @@ impl ExactTerm {
             Self::Product(a, b) => {
                 let (ma, ea) = wide_to_dyadic(*a);
                 let (mb, eb) = wide_to_dyadic(*b);
-                (ma.mul(&mb), one, ea + eb)
+                (ma * mb, one, ea + eb)
             }
             Self::WeightedRatio { num, den, weight } => {
                 let (mn, en) = wide_to_dyadic(*num);
                 let (mw, ew) = wide_to_dyadic(*weight);
                 let (md, ed) = wide_to_dyadic(*den);
-                let mut n = mn.mul(&mw);
-                if md.neg {
-                    n = n.negate();
+                let (den_sign, den_mag) = md.into_parts();
+                let mut n = mn * mw;
+                if den_sign == Sign::Minus {
+                    n = -n;
                 }
-                (n, md.mag, en + ew - ed)
+                (n, den_mag, en + ew - ed)
             }
             Self::WeightedSumRatio { parts, weight } => {
                 let (mn, en) = wide_sum_to_dyadic(&parts.0);
                 let (mw, ew) = wide_to_dyadic(*weight);
                 let (md, ed) = wide_sum_to_dyadic(&parts.1);
-                let mut n = mn.mul(&mw);
-                if md.neg {
-                    n = n.negate();
+                let (den_sign, den_mag) = md.into_parts();
+                let mut n = mn * mw;
+                if den_sign == Sign::Minus {
+                    n = -n;
                 }
-                (n, md.mag, en + ew - ed)
+                (n, den_mag, en + ew - ed)
             }
         }
     }
@@ -236,7 +235,7 @@ impl QuotientSum {
         let rationals: Vec<Rational> = self.terms.iter().map(ExactTerm::to_rational).collect();
         let (num, den, exp) = sum_rationals(&rationals);
         let (div_num, div_exp) = wide_sum_to_dyadic(&pos_div);
-        let total_den = den.mul(&div_num.mag);
+        let total_den = den * div_num.magnitude();
         let q = round_rational_to_f64(&num, &total_den, exp - div_exp);
         if neg_div { -q } else { q }
     }
@@ -273,12 +272,10 @@ impl QuotientSum {
         }
         let rationals: Vec<Rational> = self.terms.iter().map(ExactTerm::to_rational).collect();
         let (num, _, _) = sum_rationals(&rationals);
-        if num.is_zero() {
-            0.0
-        } else if num.neg {
-            -1.0
-        } else {
-            1.0
+        match num.sign() {
+            Sign::NoSign => 0.0,
+            Sign::Minus => -1.0,
+            Sign::Plus => 1.0,
         }
     }
 }
