@@ -585,7 +585,7 @@ fn swma_mean<const SMALL: bool>(rows: [f64; 4]) -> f64 {
 #[cold]
 #[inline(never)]
 fn swma_small(rows: [f64; 4]) -> f64 {
-    use crate::range::Wide;
+    use volas_core::float::Wide;
     rows.into_iter().zip([1.0, 2.0, 2.0, 1.0]).fold(Wide::of(0.0), |sum, (price, weight)| {
         sum.add(Wide::of(price).mul(Wide::of(weight)).div(Wide::of(6.0)))
     }).value()

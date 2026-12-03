@@ -1,6 +1,7 @@
 use crate::accum::Csum;
 use crate::missing;
-use crate::range::{self, Wide};
+use crate::range;
+use volas_core::float::Wide;
 
 /// Arnaud Legoux Moving Average (TradingView `ta.alma`): a Gaussian-weighted
 /// window MA. `m = offset·(period-1)` (NOT floored — matching Pine's standard

@@ -74,7 +74,7 @@ impl GainLoss {
             let power = pair_power(sums, 0, 0.0);
             if power < 0 {
                 return Self {
-                    values: Scaled::plain(sums.map(|x| range::shift(x, -power) / period as f64)),
+                    values: Scaled::plain(sums.map(|x| volas_core::float::shift(x, -power) / period as f64)),
                     power,
                 };
             }
@@ -172,7 +172,7 @@ impl GainLoss {
         let before = self.values.values();
         let power = pair_power(before, self.power, change);
         if avg.is_identity() || power >= 0 || !change.is_finite() {
-            let values = before.map(|x| range::shift(x, self.power));
+            let values = before.map(|x| volas_core::float::shift(x, self.power));
             *self = Self::unraised(Scaled::plain(values));
             self.step::<false>(avg, current, prior);
         } else {
@@ -181,10 +181,10 @@ impl GainLoss {
     }
 
     fn set_raised(&mut self, avg: smoothing::Wilder, before: [f64; 2], old: i32, change: f64, power: i32) {
-        let [gain, loss] = before.map(|x| range::shift(x, old - power));
-        let change = range::shift(change, -power);
+        let [gain, loss] = before.map(|x| volas_core::float::shift(x, old - power));
+        let change = volas_core::float::shift(change, -power);
         let (gain, loss) = avg.gain_loss::<true>(gain, loss, change);
-        let unraised = [gain, loss].map(|x| range::shift(x, power));
+        let unraised = [gain, loss].map(|x| volas_core::float::shift(x, power));
         *self = if !needs_scale(unraised, [gain, loss]) {
             Self::unraised(Scaled::plain(unraised))
         } else {
@@ -227,7 +227,7 @@ fn needs_scale([gain, loss]: [f64; 2], [up, down]: [f64; 2]) -> bool {
 
 fn pair_power([gain, loss]: [f64; 2], power: i32, change: f64) -> i32 {
     let largest = gain.max(loss);
-    let carried = if largest == 0.0 { i32::MIN } else { range::exponent(largest) + power };
-    let incoming = if change == 0.0 { i32::MIN } else { range::exponent(change) };
+    let carried = if largest == 0.0 { i32::MIN } else { volas_core::float::exponent(largest) + power };
+    let incoming = if change == 0.0 { i32::MIN } else { volas_core::float::exponent(change) };
     carried.max(incoming).saturating_sub(CARRIED_EXPONENT).max(LOWEST_POWER - 2048)
 }
