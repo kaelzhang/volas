@@ -73,7 +73,7 @@ pub(crate) struct Doubted<'a, F> {
 
 impl<F: Fn(usize) -> f64> Doubted<'_, F> {
     /// Its mean and standard deviation: a constant window's reading stands; any other
-    /// window is read from its rows scaled into range ([`crate::range`]) and scaled back.
+    /// window keeps the exact mean and scales its dispersion into range.
     #[cold]
     #[inline(never)]
     pub(crate) fn mean_std(self, sum: &Csum, mean: f64, c: f64) -> (f64, f64) {
@@ -82,9 +82,10 @@ impl<F: Fn(usize) -> f64> Doubted<'_, F> {
         if c.is_finite() && crate::range::constant(k, || run.equal(i, period, k, &term)) {
             return mean_std_as_read(sum, mean, c, p, denom);
         }
-        let (rows, scale) = crate::range::scaled((i + 1 - period..=i).map(term));
-        let (mean, std) = window_mean_std_of(rows.into_iter(), k / scale, p, denom);
-        (mean * scale, std * scale)
+        let (rows, scale) = crate::range::scaled((i + 1 - period..=i).map(&term));
+        let (_, std) = window_mean_std_of(rows.into_iter(), k / scale, p, denom);
+        let mean = crate::range::mean_of((i + 1 - period..=i).map(|j| (1.0, term(j))), p);
+        (mean, std * scale)
     }
 }
 

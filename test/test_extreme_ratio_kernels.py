@@ -1,4 +1,7 @@
 import pickle
+from decimal import Decimal, localcontext
+from fractions import Fraction
+from math import degrees, pi
 
 import numpy as np
 import pytest
@@ -106,6 +109,143 @@ def test_sum_keeps_a_subnormal_tie_breaker_after_opposite_overflows():
 
 def test_swma_preserves_a_small_remainder_after_weighted_terms_overflow():
     _assert_recovered_window('swma', {'close': [3 * UNIT, -1e308, 1e308, 3 * UNIT, 2.]}, 3, UNIT)
+
+
+@pytest.mark.parametrize('command', ['wma:3', 'ma:3,2', 'mavp:3,3,2@close,p'])
+@pytest.mark.parametrize('small', [2.**-600, -(2.**-600), UNIT, -UNIT])
+@pytest.mark.parametrize('path', ['exec', 'cache', 'warmup', 'seeded', 'compact'])
+def test_wma_keeps_the_exact_remainder_after_opposite_product_overflows(command, small, path):
+    big = 2.**1023
+    sign = float(np.sign(small))
+    tail = [6 * small, -1.5 * sign * big, sign * big]
+    expected = float(sum(Fraction(value) * weight for weight, value in enumerate(tail, 1)) / 6)
+    prefix = [2.] * (270 if path in ('seeded', 'compact') else 0)
+    close = prefix + tail
+    data = {'close': close, 'p': [3.] * len(close)}
+
+    if path in ('exec', 'cache'):
+        frame = DataFrame(data)
+        result = frame.exec(command, dtype='float64') if path == 'exec' else frame[command]
+    else:
+        kwargs = {'window': 2, 'max_lookback': [command]} if path == 'compact' else {}
+        frame = DataFrame({name: values[:-1] for name, values in data.items()}, **kwargs)
+        frame[command]
+        frame = pickle.loads(pickle.dumps(frame))
+        frame.append({name: values[-1] for name, values in data.items()})
+        if path == 'compact':
+            assert len(frame) == 2
+        result = frame[command]
+
+    assert_exact(result.to_numpy()[-1:] if path != 'exec' else result[-1:], [expected])
+    batch = DataFrame(data).exec(command, dtype='float64')
+    assert_exact(result, batch[-len(result):])
+
+
+def test_mavp_new_period_after_compaction_keeps_the_wma_remainder():
+    command = 'mavp:2,3,2@close,p'
+    big, small = 2.**1023, -UNIT
+    tail = [6 * small, 1.5 * big, -big]
+    expected = float(sum(Fraction(value) * weight for weight, value in enumerate(tail, 1)) / 6)
+    close = [2.] * 270 + tail
+    periods = [2.] * (len(close) - 1) + [3.]
+    frame = DataFrame({'close': close[:-1], 'p': periods[:-1]}, window=2, max_lookback=[command])
+    frame[command]
+    frame = pickle.loads(pickle.dumps(frame))
+    frame.append({'close': close[-1], 'p': periods[-1]})
+    assert len(frame) == 2
+    batch = DataFrame({'close': close, 'p': periods}).exec(command, dtype='float64')
+    assert_exact(batch[-1:], [expected])
+    assert_exact(frame[command], batch[-len(frame):])
+
+
+@pytest.mark.parametrize('window', ['rolling', 'expanding'])
+def test_window_mean_keeps_a_tie_breaker_after_sum_overflow(window):
+    big = 2.**1023
+    close = [big, big, float(np.nextafter(big, np.inf)), 2.**-600]
+    expected = float(sum(map(Fraction, close)) / len(close))
+    series = DataFrame({'close': close})['close']
+    reader = series.rolling(len(close)) if window == 'rolling' else series.expanding()
+    assert_exact(reader.mean().to_numpy()[-1:], [expected])
+
+
+@pytest.mark.parametrize('command', ['boll.upper:3,0', 'boll.lower:3,0'])
+def test_fused_bollinger_mean_preserves_a_small_remainder(command):
+    close = [2.**1023, -(2.**1023), 3 * 2.**-600]
+    expected = float(sum(map(Fraction, close)) / 3)
+    _assert_recovered_window(command, {'close': close}, 2, expected)
+
+
+@pytest.mark.parametrize('line', ['linearreg', 'linearreg_intercept', 'linearreg_slope', 'linearreg_angle', 'tsf'])
+def test_linear_regression_keeps_the_small_term_of_an_overflowing_fit(line):
+    big, small = 2.**1023, 2.**-600
+    close = {
+        'linearreg': [big, big / 2, 6 * small],
+        'linearreg_intercept': [6 * small, big / 2, big],
+        'linearreg_slope': [big, 10 * small, 0., big],
+        'linearreg_angle': [big, 10 * small, 0., big],
+        'tsf': [big / 2, big, 3 * small],
+    }[line]
+    n = len(close)
+    center = Fraction(n - 1, 2)
+    sales = list(map(Fraction, close))
+    slope = sum((j - center) * value for j, value in enumerate(sales)) / sum((j - center)**2 for j in range(n))
+    if line == 'linearreg_slope':
+        expected = float(slope)
+    elif line == 'linearreg_angle':
+        expected = degrees(float(slope))
+    else:
+        x = {'linearreg': n - 1, 'linearreg_intercept': 0, 'tsf': n}[line]
+        expected = float(sum(sales) / n + slope * (x - center))
+    _assert_recovered_window(f'{line}:{n}', {'close': close}, n - 1, expected)
+
+
+def test_linear_regression_angle_keeps_a_slope_smaller_than_float64():
+    big = 2.**1023
+    close = [big, UNIT, 0., big]
+    slope = -Fraction(float(UNIT)) / 10
+    expected = float(slope * Fraction(180. / pi))
+    _assert_recovered_window('linearreg_angle:4', {'close': close}, 3, expected)
+
+
+def test_correl_keeps_small_terms_whose_combined_contribution_is_subnormal():
+    big, small = 2.**1023, 2.**-53
+    x = [big, -big] + [small] * 10 + [-small] * 10
+    y = [0., 0.] + [1.] * 10 + [-1.] * 10
+    xx = sum(Fraction(a)**2 for a in x)
+    xy = sum(Fraction(a) * Fraction(b) for a, b in zip(x, y))
+    with localcontext() as context:
+        context.prec = 100
+        expected = float(_decimal(xy) / (_decimal(xx) * 20).sqrt())
+    _assert_recovered_window('correl:22@x,y', {'x': x, 'y': y}, 21, expected)
+
+
+def test_beta_keeps_the_small_cross_term_after_overflow():
+    small = 2.**-1023
+    x = [1., 1., 1., 1., 2., 0.]
+    y = [small, 1., small, -1., -1., -1. - 2.**-52]
+    rx, ry = [[Fraction((right - left) / left) for left, right in zip(column, column[1:])]
+              for column in (x, y)]
+    expected = float(sum(a * b for a, b in zip(rx, ry)) / sum(a * a for a in rx))
+    _assert_recovered_window('beta:5@x,y', {'x': x, 'y': y}, 5, expected)
+
+
+def _decimal(value):
+    return Decimal(value.numerator) / Decimal(value.denominator)
+
+
+def test_window_skew_keeps_a_subnormal_asymmetry_after_overflow():
+    big, small = 2.**1023, 2.**-53
+    close = [big, -big] + [small] * 10
+    n = len(close)
+    mean = sum(map(Fraction, close)) / n
+    centered = [Fraction(x) - mean for x in close]
+    m2 = sum(x**2 for x in centered) / n
+    m3 = sum(x**3 for x in centered) / n
+    with localcontext() as context:
+        context.prec = 100
+        expected = float(Decimal(n * (n - 1)).sqrt() / (n - 2) * _decimal(m3) / (_decimal(m2) * _decimal(m2).sqrt()))
+    actual = DataFrame({'close': close})['close'].rolling(n).skew().to_numpy()
+    assert_exact(actual[-1:], [expected])
 
 
 def test_dkx_preserves_a_small_remainder_after_weighted_terms_overflow():

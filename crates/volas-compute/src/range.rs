@@ -15,9 +15,10 @@
 //!   whose deviations are too small to square: told apart by the window's level (a
 //!   constant window at an ordinary level cannot hold a smaller deviation, [`level`])
 //!   and else by its own rows ([`Flat`], amortized `O(1)` per row);
-//! - every other window is read from **its own rows scaled by a power of two**
-//!   ([`scaled`], an exact scaling), and the result scaled back by the statistic's
-//!   degree. Only a statistic that itself exceeds the range is infinite.
+//! - a doubtful dispersion is read from **its own rows scaled by a power of two**
+//!   ([`scaled`]), and scaled back by the statistic's degree. Means and signed
+//!   moments that can expose small terms after cancellation keep each term's own
+//!   exponent.
 //!
 //! The clean-data loops keep their arithmetic and settle nothing. A window is shifted by
 //! one of its own rows — its anchor row — so a window whose shift is at an ordinary
@@ -34,7 +35,6 @@
 //! ([`Total`], [`totals`]), and TA-Lib's absolute zero read at the price's scale
 //! ([`negligible`]).
 
-use crate::accum::Accumulator;
 use volas_core::float::{Exact, Wide, shift, wide_average, wide_mean};
 #[cfg(test)]
 use volas_core::float::exponent;
@@ -157,8 +157,7 @@ pub(crate) fn constant(k: f64, rows: impl FnOnce() -> bool) -> bool {
 }
 
 /// The mean `Σ weight·value / n` of a window from its exact sum, or — where finite rows
-/// carried that sum past the range — from the window's own `rows` (`(weight, value)`)
-/// scaled into it: a mean never exceeds its largest row, so it is always a number.
+/// carried that sum past the range — from the window's own `rows` (`(weight, value)`).
 #[inline(always)]
 pub(crate) fn mean<R: Iterator<Item = (f64, f64)>>(sum: &crate::accum::Csum, n: f64, rows: impl FnOnce() -> R) -> f64 {
     let mean = sum.mean(n);
@@ -167,17 +166,15 @@ pub(crate) fn mean<R: Iterator<Item = (f64, f64)>>(sum: &crate::accum::Csum, n: 
     if mean - mean == 0.0 { mean } else { mean_of(rows(), n) }
 }
 
-/// [`mean`] from the rows.
+/// Read a weighted sum from its original factors and divide before rounding.
 #[cold]
 #[inline(never)]
-fn mean_of(rows: impl Iterator<Item = (f64, f64)>, n: f64) -> f64 {
-    let (weights, values): (Vec<f64>, Vec<f64>) = rows.unzip();
-    let (values, scale) = scaled(values.into_iter());
+pub(crate) fn mean_of(rows: impl Iterator<Item = (f64, f64)>, n: f64) -> f64 {
     let mut sum = Exact::default();
-    for (w, v) in weights.into_iter().zip(values) {
-        sum.add_prod(w, v);
+    for (w, v) in rows {
+        sum.add_product(w, v);
     }
-    crate::accum::Csum::from_exact(&sum).mean(n) * scale
+    sum.divided_by(Wide::of(n))
 }
 
 /// A batch of plain mean read-outs is valid only if every complete window

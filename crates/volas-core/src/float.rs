@@ -81,6 +81,59 @@ impl Exact {
         }
     }
 
+    /// Add a product of finite floats without rounding its significand or
+    /// restricting its exponent to the float64 range.
+    pub fn add_product(&mut self, a: f64, b: f64) {
+        if a.is_finite() && b.is_finite() {
+            grow_product(self.wide_terms(), Wide::of(a), Wide::of(b));
+        } else {
+            self.add(a * b);
+        }
+    }
+
+    fn wide_terms(&mut self) -> &mut Vec<Wide> {
+        self.wide.get_or_insert_with(|| self.partials.iter().copied().filter(|&x| x != 0.0).map(Wide::of).collect())
+    }
+
+    /// Divide by a positive finite wide value and round the exact quotient to
+    /// float64, including at the subnormal and overflow boundaries. An
+    /// invalid divisor yields NaN.
+    #[cold]
+    #[inline(never)]
+    pub fn divided_by(mut self, divisor: Wide) -> f64 {
+        if !divisor.significand.is_finite() || divisor.significand <= 0.0 {
+            return f64::NAN;
+        }
+        if self.special != 0.0 {
+            return self.special;
+        }
+        let terms = self.wide_terms();
+        let Some(&top) = terms.last() else { return 0.0 };
+        let mut quotient = top.div(divisor).value().clamp(-f64::MAX, f64::MAX);
+        let mut residual = Vec::new();
+        loop {
+            residual.clone_from(terms);
+            grow_product(&mut residual, Wide::of(-quotient), divisor);
+            let Some(&error) = residual.last() else { return quotient };
+            let up = !error.is_negative();
+            let next = if up { quotient.next_up() } else { quotient.next_down() };
+
+            // Compare the exact remainder with divisor times the distance to
+            // the midpoint. Beyond MAX that distance is half its last ulp.
+            let half_gap = if next.is_infinite() { Wide::new(1.0, 970) } else { Wide::new((next - quotient).abs(), -1) };
+            let signed_gap = if up { Wide { significand: -half_gap.significand, ..half_gap } } else { half_gap };
+            grow_product(&mut residual, signed_gap, divisor);
+            let move_to_next = residual.last().map_or(quotient.to_bits() & 1 != 0, |word| word.is_negative() != up);
+            if !move_to_next {
+                return quotient;
+            }
+            if next.is_infinite() {
+                return next;
+            }
+            quotient = next;
+        }
+    }
+
     /// Grow the expansion by `x` (Shewchuk's `GROW-EXPANSION`, as `fsum`). If an add
     /// overflows, the expansion is left empty and `Err` holds finite words whose exact
     /// sum is the old total plus `x`.
@@ -329,6 +382,70 @@ pub fn wide_average(terms: impl Iterator<Item = Wide>, n: usize) -> Wide {
     Wide::new(mean_of_words(two_sum(hi, lo), n as f64), power)
 }
 
+/// n·Σ(x·y) − Σx·Σy for finite pairs. Keep both expansions until the
+/// cross products and the centering correction have cancelled.
+#[cold]
+pub fn exact_centered_cross(pairs: impl Iterator<Item = (f64, f64)>, n: f64) -> Exact {
+    let (mut xs, mut ys, mut products) = (Vec::new(), Vec::new(), Vec::new());
+    for (x, y) in pairs {
+        let (x, y) = (Wide::of(x), Wide::of(y));
+        grow_wide(&mut xs, x);
+        grow_wide(&mut ys, Wide { significand: -y.significand, ..y });
+        grow_product(&mut products, x, y);
+    }
+    let mut sum = Exact::default();
+    let terms = sum.wide_terms();
+    grow_products(terms, &products, &[Wide::of(n)]);
+    grow_products(terms, &xs, &ys);
+    sum
+}
+
+/// n²·Σ(x³) − 3n·Σx·Σ(x²) + 2·(Σx)³, the centered cube sum
+/// multiplied by n². The raw moments cancel in the expansion.
+#[cold]
+pub fn exact_centered_cube(rows: impl Iterator<Item = f64>, n: f64) -> Exact {
+    let (mut linear, mut square, mut cube) = (Vec::new(), Vec::new(), Vec::new());
+    for x in rows.map(Wide::of) {
+        grow_wide(&mut linear, x);
+        let terms = product_words(x, x);
+        for term in terms {
+            grow_wide(&mut square, term);
+            grow_product(&mut cube, term, x);
+        }
+    }
+    let mut sum = Exact::default();
+    let output = sum.wide_terms();
+    grow_products(output, &cube, &product_words(Wide::of(n), Wide::of(n)));
+    let mut correction = Vec::new();
+    grow_products(&mut correction, &square, &product_words(Wide::of(-3.0), Wide::of(n)));
+    for &term in &linear {
+        grow_products(&mut correction, &linear, &[term.mul(Wide::of(2.0))]);
+    }
+    grow_products(output, &linear, &correction);
+    sum
+}
+
+fn product_words(a: Wide, b: Wide) -> [Wide; 2] {
+    let power = a.power.saturating_add(b.power);
+    let hi = a.significand * b.significand;
+    let lo = a.significand.mul_add(b.significand, -hi);
+    [Wide::new(hi, power), Wide::new(lo, power)]
+}
+
+fn grow_product(terms: &mut Vec<Wide>, a: Wide, b: Wide) {
+    for word in product_words(a, b) {
+        grow_wide(terms, word);
+    }
+}
+
+fn grow_products(terms: &mut Vec<Wide>, a: &[Wide], b: &[Wide]) {
+    for &x in a {
+        for &y in b {
+            grow_product(terms, x, y);
+        }
+    }
+}
+
 fn grow_wide(partials: &mut Vec<Wide>, mut term: Wide) {
     if term.is_zero() { return; }
     let mut len = 0;
@@ -372,5 +489,37 @@ fn normalized_words(terms: impl Iterator<Item = f64>) -> (f64, f64) {
     }
     let (hi, lo, _) = sum.narrow_words();
     (hi, lo)
+}
+
+#[cfg(test)]
+mod quotient_tests {
+    use super::{Exact, Wide};
+
+    #[test]
+    fn divides_an_exact_expansion_at_float64_rounding_boundaries() {
+        let unit = f64::from_bits(1);
+        let quotient = |rows: &[f64], divisor| {
+            let mut sum = Exact::default();
+            for &row in rows {
+                sum.add(row);
+            }
+            sum.divided_by(Wide::of(divisor)).to_bits()
+        };
+        assert_eq!(quotient(&[1.0, 2.0f64.powi(-53)], 1.0), 1.0f64.to_bits());
+        assert_eq!(quotient(&[1.0, 2.0f64.powi(-53), unit], 1.0), 1.0f64.next_up().to_bits());
+        assert_eq!(quotient(&[-unit], 2.0), (-0.0f64).to_bits());
+        assert_eq!(quotient(&[3.0 * unit], 2.0), (2.0 * unit).to_bits());
+        assert_eq!(quotient(&[f64::MAX, 2.0f64.powi(969)], 1.0), f64::MAX.to_bits());
+        assert_eq!(quotient(&[f64::MAX, 2.0f64.powi(970)], 1.0), f64::INFINITY.to_bits());
+        assert_eq!(quotient(&[1.0, -1.0], 1.0), 0.0f64.to_bits());
+    }
+
+    #[test]
+    fn weighted_quotient_preserves_nonfinite_arithmetic() {
+        let mut sum = Exact::default();
+        sum.add_product(f64::INFINITY, -2.0);
+        assert_eq!(sum.clone().divided_by(Wide::of(1.0)), f64::NEG_INFINITY);
+        assert!(sum.divided_by(Wide::of(0.0)).is_nan());
+    }
 }
 

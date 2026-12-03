@@ -3,24 +3,27 @@ use crate::raw::kernels::shifted_terms;
 use crate::guard::{state_after, Order, Slide, Window};
 use crate::guard::{NonFiniteRows, RowGuard, Unguarded};
 use crate::range::Flat;
+use volas_core::float::{Wide, exact_centered_cross};
+
+mod linreg_recovery;
 
 // ---------------------------------------------------------------------------
 // Statistic — rolling regression & dispersion
 // ---------------------------------------------------------------------------
 
 /// Compute only the requested regression line, using the shared exact sliding fit.
-fn linreg_fit_pass<const BOUNDED: bool>(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, angle: bool, project: impl Fn(f64, f64) -> f64) -> Vec<f64> {
-    let (out, finite) = linreg_fit_with::<Unguarded, BOUNDED>(data, period, origin, states, angle, &project);
+fn linreg_fit_pass<const BOUNDED: bool>(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, line: LinregLine, project: impl Fn(f64, f64) -> f64) -> Vec<f64> {
+    let (out, finite) = linreg_fit_with::<Unguarded, BOUNDED>(data, period, origin, states, line, &project);
     if BOUNDED || finite { out } else {
-        linreg_nonfinite(data, period, origin, states, angle, &project)
+        linreg_nonfinite(data, period, origin, states, line, &project)
     }
 }
 
 #[cold]
 #[inline(never)]
-fn linreg_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, angle: bool, project: &impl Fn(f64, f64) -> f64) -> Vec<f64> {
+fn linreg_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, line: LinregLine, project: &impl Fn(f64, f64) -> f64) -> Vec<f64> {
     states.restart();
-    linreg_fit_with::<NonFiniteRows, false>(data, period, origin, states, angle, project).0
+    linreg_fit_with::<NonFiniteRows, false>(data, period, origin, states, line, project).0
 }
 
 volas_core::fma_dispatch! {
@@ -30,7 +33,7 @@ volas_core::fma_dispatch! {
 /// removes `period·leaving` before updating `Σy`. The fit shifts both at the
 /// window anchor ([`linreg_fit_of`]) to preserve the trend through cancellation.
 /// The pass also reports whether its running sums and fits stayed finite.
-fn linreg_fit_with[G: RowGuard, const BOUNDED: bool]::[G, BOUNDED](data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, angle: bool, project: &impl Fn(f64, f64) -> f64) -> (Vec<f64>, bool) {
+fn linreg_fit_with[G: RowGuard, const BOUNDED: bool]::[G, BOUNDED](data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, line: LinregLine, project: &impl Fn(f64, f64) -> f64) -> (Vec<f64>, bool) {
     let n = data.len();
     if period == 0 || period > n || origin.checked_add(n).is_none() {
         return (vec![project(f64::NAN, f64::NAN); n], true);
@@ -79,7 +82,7 @@ fn linreg_fit_with[G: RowGuard, const BOUNDED: bool]::[G, BOUNDED](data: &[f64],
             if guard.counts(false) {
                 finite &= fitted;
             } else if !fitted {
-                unsafe { out.set(i, linreg_scaled_value(rows, k, sum_x, divisor, angle, project)) }; // SAFETY: `i < n`, the buffer's length.
+                unsafe { out.set(i, linreg_recovery::read(rows, line)) }; // SAFETY: `i < n`, the buffer's length.
                 continue;
             }
             project(fit.0, fit.1)
@@ -144,17 +147,6 @@ fn fit_is_finite(fit: (f64, f64)) -> bool {
     // Self-subtraction is zero exactly for a finite value.
     #[allow(clippy::eq_op)]
     { (fit.0 - fit.0 == 0.0) & (fit.1 - fit.1 == 0.0) }
-}
-
-/// Project the fit in scaled units: the slope can exceed float64 even when
-/// the requested point on the line is finite. An angle uses the unscaled slope.
-#[cold]
-#[inline(never)]
-fn linreg_scaled_value(rows: &[f64], k: f64, sum_x: f64, divisor: f64, angle: bool, project: impl FnOnce(f64, f64) -> f64) -> f64 {
-    let (rows, scale) = crate::range::scaled(rows.iter().copied());
-    let (sum_y, sum_xy) = linreg_sums(&rows, |_| true);
-    let (m, b) = linreg_fit_of::<false>(rows.len() as f64, sum_x, divisor, k / scale, &sum_y, &sum_xy);
-    if angle { project(m * scale, b * scale) } else { project(m, b) * scale }
 }
 
 #[cold]
@@ -547,9 +539,16 @@ fn correl_doubted(x: &[f64], y: &[f64], i: usize, period: usize, (kx, ky): (f64,
     let (xs, sx) = crate::range::scaled(x[rows.clone()].iter().copied());
     let (ys, sy) = crate::range::scaled(y[rows].iter().copied());
     let k = (kx / sx, ky / sy);
-    let s = Csum::of_rows(xs.iter().zip(&ys).map(|(&a, &b)| correl_terms(a, b, k)));
-    // neither side is constant here, and scaled into range neither variance is zero
-    correl_ratio(correl_cross(&s, k, period as f64), correl_moments(&s, k, period as f64))
+    let [sx_sum, sy_sum, sx_sq, sy_sq] = Csum::of_rows(xs.iter().zip(&ys).map(|(&a, &b)| {
+        let [x, xx] = shifted_terms(a, k.0);
+        let [y, yy] = shifted_terms(b, k.1);
+        [x, y, xx, yy]
+    }));
+    let p = period as f64;
+    let (xx, yy) = (centred(p, (&sx_sum, k.0), (&sx_sum, k.0), &sx_sq), centred(p, (&sy_sum, k.1), (&sy_sum, k.1), &sy_sq));
+    let divisor = Wide::of(p * xx.sqrt() * yy.sqrt()).mul(Wide::of(sx)).mul(Wide::of(sy));
+    let pairs = (i + 1 - period..=i).map(|j| (x[j], y[j]));
+    exact_centered_cross(pairs, p).divided_by(divisor).clamp(-1.0, 1.0)
 }
 
 volas_core::fma_dispatch! {
@@ -730,11 +729,12 @@ fn beta_doubted(x: &[f64], y: &[f64], j: usize, period: usize, (kx, ky): (f64, f
     }
     let returns = || (j + 1 - period..=j).map(|t| beta_returns::<true>(x, y, t));
     let (rx, sx) = crate::range::scaled(returns().map(|r| r.0));
-    let (ry, sy) = crate::range::scaled(returns().map(|r| r.1));
-    let k = (kx / sx, ky / sy);
-    let s = Csum::of_rows(rx.iter().zip(&ry).map(|(&a, &b)| beta_terms((a, b), k)));
-    let (cxx, cxy) = beta_moments(&s, k, period as f64);
-    if rx.iter().all(|&x| x == rx[0]) { 0.0 } else { crate::range::ratio_product(sy, sx, cxy / cxx) }
+    if rx.iter().all(|&value| value == rx[0]) { return 0.0; }
+    let [sum, sq] = Csum::of_rows(rx.into_iter().map(|value| shifted_terms(value, kx / sx)));
+    let p = period as f64;
+    let xx = centred(p, (&sum, kx / sx), (&sum, kx / sx), &sq);
+    let divisor = Wide::of(p * xx).mul(Wide::of(sx)).mul(Wide::of(sx));
+    exact_centered_cross(returns(), p).divided_by(divisor)
 }
 
 volas_core::fma_dispatch! {
@@ -846,7 +846,7 @@ pub fn linreg_step(
             LinregLine::Forecast => linreg_point(m, b, p),
         };
         if fit_is_finite(fit) { project(fit.0, fit.1) }
-        else { linreg_scaled_value(rows, k, sum_x, divisor, matches!(line, LinregLine::Angle), project) }
+        else { linreg_recovery::read(rows, line) }
     };
     sum_d.write_state(&mut next[..2]);
     sum_ad.write_state(&mut next[2..4]);
@@ -989,10 +989,10 @@ pub fn linreg_pass_with(data: &[f64], period: usize, line: LinregLine, origin: u
 fn linreg_project<const BOUNDED: bool>(data: &[f64], period: usize, line: LinregLine, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
     let point = |m, b, x| if BOUNDED { b + m * x } else { linreg_point(m, b, x) };
     match line {
-        LinregLine::Value => linreg_fit_pass::<BOUNDED>(data, period, origin, states, false, |m, b| point(m, b, period.saturating_sub(1) as f64)),
-        LinregLine::Slope => linreg_fit_pass::<BOUNDED>(data, period, origin, states, false, |m, _| m),
-        LinregLine::Intercept => linreg_fit_pass::<BOUNDED>(data, period, origin, states, false, |_, b| b),
-        LinregLine::Angle => linreg_fit_pass::<BOUNDED>(data, period, origin, states, true, |m, _| m.atan() * (180.0 / std::f64::consts::PI)),
-        LinregLine::Forecast => linreg_fit_pass::<BOUNDED>(data, period, origin, states, false, |m, b| point(m, b, period as f64)),
+        LinregLine::Value => linreg_fit_pass::<BOUNDED>(data, period, origin, states, line, |m, b| point(m, b, period.saturating_sub(1) as f64)),
+        LinregLine::Slope => linreg_fit_pass::<BOUNDED>(data, period, origin, states, line, |m, _| m),
+        LinregLine::Intercept => linreg_fit_pass::<BOUNDED>(data, period, origin, states, line, |_, b| b),
+        LinregLine::Angle => linreg_fit_pass::<BOUNDED>(data, period, origin, states, line, |m, _| m.atan() * (180.0 / std::f64::consts::PI)),
+        LinregLine::Forecast => linreg_fit_pass::<BOUNDED>(data, period, origin, states, line, |m, b| point(m, b, period as f64)),
     }
 }

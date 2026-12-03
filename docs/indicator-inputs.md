@@ -236,9 +236,11 @@ covers every such window, on every path (full computation, resume, live append):
   window whose deviations are too small to square. A window whose anchor value is at
   least `2⁻³⁸⁰` in magnitude cannot hold a smaller nonzero deviation, so it is constant;
   any other is told by its own rows (followed row by row, amortized `O(1)`);
-- every other window — and a mean, weighted mean or regression fit whose sum is not a
-  number — is computed from **its own rows scaled by a power of two** (an exact
-  scaling) and scaled back by the statistic's degree, at `O(W)` for that row.
+- the remaining dispersion windows are computed from their own rows scaled
+  by a power of two. An overflowing mean or regression fit is recovered
+  from the original rows with an exact expansion that retains each term's
+  binary exponent. CORREL, BETA and window skewness also retain the signed
+  moment through cancellation before dividing by the dispersion scale.
 
 So `ma`, `wma`, `trima`, `cci`, `boll` / `bbw`, `stddev`, `var`, `correl`, `beta` and the
 `linearreg` family return, for prices near `1e-200` or `1e200`, the ordinary result
@@ -377,9 +379,11 @@ every magnitude a float holds, on every path:
     exposed to extreme finite prices. This retains comparisons involving
     subnormal prices in the same lookback. Batch and live evaluation use the same
     price window and pattern formulas;
-  - the four-term symmetric average (`swma` and the weighted averages in RVI)
-    and the DKX midpoint retain each weighted term's exponent when overflowing
-    terms can cancel;
+  - WMA, including MA and MAVP type 2, retains each weighted product and its
+    rounding residual through cancellation. The exact weighted total is
+    divided before rounding to float64. The four-term symmetric average
+    (`swma` and the weighted averages in RVI) and the DKX midpoint retain
+    each weighted term's exponent when overflowing terms can cancel;
   - KST's four-leg sum and the Rust KDJ J-line projection recover from overflowing
     intermediate products when the result fits in float64.
   - Connors RSI orders the one-bar price ratios before converting to percent and
