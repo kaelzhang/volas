@@ -313,7 +313,33 @@ pub fn coppock_pass_with<S: crate::pass::StateSink>(close: &[f64], w: usize, roc
     let sum = missing::map_terms(len, roc_long.max(roc_short), complete,
         |i| [close[i], close[i - roc_long], close[i - roc_short]],
         |_, [c, long, short]| super::momentum::unguarded_roc_value(c, long) + super::momentum::unguarded_roc_value(c, short));
-    super::wma_pass(&sum, w, origin, states)
+    let mut out = super::wma_pass(&sum, w, origin, states);
+    let first = roc_long.max(roc_short).saturating_add(w.saturating_sub(1));
+    if w != 0 && missing::holds_missing(&out[first.min(len)..]) {
+        crate::range::settle(&mut out, first, |row| coppock_recover(close, w, [roc_long, roc_short], row));
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+fn coppock_recover(close: &[f64], w: usize, lags: [usize; 2], row: usize) -> f64 {
+    use volas_core::float::{Exact, Wide};
+    let mut sum = Exact::default();
+    for (i, bar) in (row + 1 - w..=row).enumerate() {
+        for lag in lags {
+            let (words, scale) = super::momentum::wide_roc(close, lag, bar);
+            if !words[0].is_finite() {
+                return f64::NAN;
+            }
+            let weight = Wide::of((i + 1) as f64 * scale);
+            for word in words {
+                sum.add_wide_product(word, weight);
+            }
+        }
+    }
+    let w = w as f64;
+    sum.divided_by(Wide::of(w * (w + 1.0) * 0.5))
 }
 
 /// DKX 多空线 = `WMA(MID, 20)`, `MID = (3·C + L + O + H) / 6`. The fixed 20-period linear

@@ -163,7 +163,11 @@ pub fn coppock_step(
         return None;
     }
     let sum = |j: usize| roc_at(close, roc_long, j) + roc_at(close, roc_short, j);
-    wma_row(w, row, &sum, state, next)
+    let value = wma_row(w, row, &sum, state, next)?;
+    let first = roc_long.max(roc_short).saturating_add(w - 1);
+    Some(if value.is_finite() || row < first { value } else {
+        super::coppock_recover(close, w, [roc_long, roc_short], row)
+    })
 }
 
 /// The length of [`super::relative_vigor`]'s state (its two SMAs), plus with `signal`
@@ -227,6 +231,11 @@ pub fn relative_vigor_step(
     let ring = &state[2 * S..];
     let at = |j: usize| if j == row { rvi } else { ring[3 - (row - j)] };
     let value = swma4_at(at, row);
+    let value = if value.is_finite() || row < n.saturating_add(5) {
+        value
+    } else {
+        super::rvi::rvi_signal_wide(swma4_rows(at, row), [open, high, low, close], n, row)
+    };
     ring_push(ring, rvi, &mut next[2 * S..]);
     Some(value)
 }

@@ -5,7 +5,10 @@ use crate::guard::{NonFiniteRows, RowGuard, Unguarded};
 use crate::range::Flat;
 use volas_core::float::{Wide, exact_centered_cross};
 
+mod beta;
 mod linreg_recovery;
+
+pub use beta::{beta, beta_pass, beta_state, beta_step};
 
 // ---------------------------------------------------------------------------
 // Statistic — rolling regression & dispersion
@@ -568,193 +571,6 @@ fn correl_row(slide: &mut Slide<5>, x: &[f64], y: &[f64], period: usize, i: usiz
 }
 }
 
-/// Rolling beta of `x` against `y` over `period` (TA-Lib BETA): the slope
-/// `Σ(rx−r̄x)(ry−r̄y) / Σ(rx−r̄x)²` of the two series' one-bar **returns**
-/// `(p[i]−p[i-1])/p[i-1]` (a zero prior price gives a 0 return), from exact sums of the
-/// returns shifted by the window's anchor-row returns ([`crate::accum`]'s second
-/// moments). A window whose `x` returns are constant (zero variance, tested exactly)
-/// gives 0 — TA-Lib's result, reached there through an absolute `1e-14` threshold
-/// instead. Row 0 is at absolute position `origin` (return `j`, of bar `j + 1`, at
-/// `origin + j`). First value at index `period` (lookback = period).
-pub fn beta(x: &[f64], y: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    beta_pass(x, y, period, origin, &mut ())
-}
-
-volas_core::fma_dispatch! {
-/// Batch computation with terminal-state publication.
-pub fn beta_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
-    let Some(n) = (x.len() == y.len()).then_some(x.len()) else { return Vec::new() };
-    if period == 0 || period >= n || origin.checked_add(n - 1).is_none() {
-        return vec![f64::NAN; n];
-    }
-    let p = period as f64;
-    // Fast path: add the new return, read, drop the one the next window loses — the
-    // careful slide's arithmetic ([`beta_row`]) on clean data. The returns in the window
-    // are kept, so a leaving one is not divided out again.
-    let mut out = crate::buf::OutBuf::warmup(n, period);
-    let mut ring = vec![(0.0, 0.0); period];
-    let mut s = [Csum::default(); 4];
-    states.record(0, n, |out| Slide::append_components(out, s, 0, origin));
-    let mut anchors = Anchors::from(origin, period);
-    let mut k = beta_returns::<false>(x, y, 0);
-    let mut clean = true;
-    for j in 0..n - 1 {
-        let r = beta_returns::<false>(x, y, j);
-        ring[j % period] = r;
-        let anchor = anchors.tick();
-        if anchor {
-            k = r;
-        }
-        for (a, v) in s.iter_mut().zip(beta_terms(r, k)) {
-            a.add(v);
-        }
-        let full = j + 1 >= period;
-        if anchor || (full && !s.iter().all(Csum::is_exact)) {
-            clean &= s.iter().all(|a| a.value().is_finite());
-            if clean {
-                let rows = (j + 1).saturating_sub(period)..j + 1;
-                s = Csum::of_rows(rows.map(|t| beta_terms(ring[t % period], k)));
-            }
-        }
-        if !full {
-            states.record(j + 1, n, |out| Slide::append_components(out, s, 0, origin + j + 1));
-            continue;
-        }
-        // the fast pass reads every window as it is (see `crate::range`)
-        let (cxx, cxy) = beta_moments(&s, k, p);
-        clean &= cxx.is_finite() && cxy.is_finite();
-        unsafe { out.set(j + 1, if cxx <= 0.0 { 0.0 } else { cxy / cxx }) }; // SAFETY: `j < n - 1`, so `j + 1 < n`, the buffer's length.
-        for (a, v) in s.iter_mut().zip(beta_terms(ring[(j + 1 - period) % period], k)) {
-            a.sub(v);
-        }
-        states.record(j + 1, n, |out| Slide::append_components(out, s, 0, origin + j + 1));
-    }
-    // Finite nonzero returns are at least 2⁻⁵³ (see beta_doubted). Their
-    // differences and products have headroom even when a return anchors at zero.
-    // The accumulators and centred moments witness arithmetic exceeding the upper range.
-    if clean && s.iter().all(|a| a.value().is_finite()) {
-        return out.finish();
-    }
-    beta_nonfinite(x, y, period, origin, states)
-}
-}
-
-#[cold]
-#[inline(never)]
-fn beta_nonfinite(x: &[f64], y: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
-    let n = x.len();
-    states.restart();
-    // A non-finite return entered: window-local careful path (see `crate::guard`).
-    let mut out = crate::buf::OutBuf::warmup(n, period);
-    let mut slide = Slide::<4>::at(origin);
-    states.record(0, n, |out| slide.append_state(out));
-    for j in 0..n - 1 {
-        let v = beta_row(&mut slide, x, y, period, j);
-        states.record(j + 1, n, |out| slide.append_state(out));
-        if j + 1 >= period {
-            unsafe { out.set(j + 1, v) }; // SAFETY: `j < n - 1`, so `j + 1 < n`, the buffer's length.
-        }
-    }
-    out.finish()
-}
-
-/// The one-bar return of `arr` at bar `i` (`>= 1`); 0 after a zero price (tested exactly:
-/// TA-Lib's `|price| < 1e-14` would zero every return of prices below it). A
-/// missing price on either side is a missing return: the zero-price branch reads the
-/// current price too (the division carries a missing value by itself).
-#[inline(always)]
-fn beta_return<const RECOVER: bool>(arr: &[f64], i: usize) -> f64 {
-    let (current, prev) = (arr[i], arr[i - 1]);
-    if prev == 0.0 {
-        return crate::missing::term(&[current], 0.0);
-    }
-    let change = current - prev;
-    if RECOVER && change.is_infinite() {
-        return crate::range::widened([current, prev], 0, |[c, p]| (c - p) / p);
-    }
-    change / prev
-}
-
-/// The returns `(rx, ry)` of return `j` (bar `j + 1`).
-#[inline(always)]
-fn beta_returns<const RECOVER: bool>(x: &[f64], y: &[f64], j: usize) -> (f64, f64) {
-    (beta_return::<RECOVER>(x, j + 1), beta_return::<RECOVER>(y, j + 1))
-}
-
-/// The terms of [`beta`]'s exact sums for the returns `(rx, ry)` under the shift `(kx,
-/// ky)`: `rx`, `ry`, and the shifted `drx²`, `drx·dry`.
-#[inline(always)]
-fn beta_terms((rx, ry): (f64, f64), (kx, ky): (f64, f64)) -> [f64; 4] {
-    let (dx, dy) = (rx - kx, ry - ky);
-    [rx, ry, dx * dx, dx * dy]
-}
-
-/// Beta of a window of `p` returns from its exact sums ([`beta_terms`]) where the `x`
-/// returns' centred sum of squares and the cross moment are in the trusted range
-/// ([`crate::range`]), else whatever `doubt` settles the window as (0 when the `x`
-/// returns' variance is exactly zero).
-#[inline]
-fn beta_of_sums(s: &[Csum; 4], k: (f64, f64), p: f64, doubt: impl FnOnce((f64, f64)) -> f64) -> f64 {
-    let (cxx, cxy) = beta_moments(s, k, p);
-    if !(crate::range::trusted(cxx) && crate::range::trusted(cxy.abs())) {
-        return doubt((cxx, cxy));
-    }
-    cxy / cxx
-}
-
-/// The `x` returns' centred sum of squares and the cross moment `(Cxx, Cxy)` of a window
-/// from its exact sums.
-#[inline(always)]
-fn beta_moments(s: &[Csum; 4], (kx, ky): (f64, f64), p: f64) -> (f64, f64) {
-    (centred(p, (&s[0], kx), (&s[0], kx), &s[2]), centred(p, (&s[0], kx), (&s[1], ky), &s[3]))
-}
-
-/// Beta of the window of finite returns ending at return `j` whose moments `(cxx, cxy)`
-/// read outside the trusted range: 0 when the `x` returns are constant (TA-Lib BETA's
-/// result there), the reading itself when the `y` returns are (a zero cross moment);
-/// else beta of the window's own returns, each side scaled into range and the slope
-/// scaled back ([`crate::range`]).
-///
-/// A return of finite prices is 0 or at least `2⁻⁵³` in magnitude (the price change is
-/// at least an ulp of the prior price, or the prior price is zero and the
-/// return 0), so two distinct returns differ by more than `2⁻¹⁰⁶`: a finite `Cxx` below
-/// the trusted range is the zero of constant `x` returns.
-#[cold]
-#[inline(never)]
-fn beta_doubted(x: &[f64], y: &[f64], j: usize, period: usize, (kx, ky): (f64, f64), (cxx, cxy): (f64, f64), run_y: &mut Flat) -> f64 {
-    if cxx.is_finite() && !crate::range::trusted(cxx) {
-        return 0.0;
-    }
-    if run_y.equal(j, period, ky, |t| beta_returns::<true>(x, y, t).1) {
-        return if cxx.is_finite() && cxy.is_finite() { cxy / cxx } else { 0.0 };
-    }
-    let returns = || (j + 1 - period..=j).map(|t| beta_returns::<true>(x, y, t));
-    let (rx, sx) = crate::range::scaled(returns().map(|r| r.0));
-    if rx.iter().all(|&value| value == rx[0]) { return 0.0; }
-    let [sum, sq] = Csum::of_rows(rx.into_iter().map(|value| shifted_terms(value, kx / sx)));
-    let p = period as f64;
-    let xx = centred(p, (&sum, kx / sx), (&sum, kx / sx), &sq);
-    let divisor = Wide::of(p * xx).mul(Wide::of(sx)).mul(Wide::of(sx));
-    exact_centered_cross(returns(), p).divided_by(divisor)
-}
-
-volas_core::fma_dispatch! {
-/// One row of [`beta`] over return `j`, resumed from `slide` (add, read, drop).
-fn beta_row(slide: &mut Slide<4>, x: &[f64], y: &[f64], period: usize, j: usize) -> f64 {
-    let k = beta_returns::<true>(x, y, shift_row(j, slide.pos(), period));
-    let term = |t: usize| beta_terms(beta_returns::<true>(x, y, t), k);
-    let finite = |t: usize| {
-        let (rx, ry) = beta_returns::<true>(x, y, t);
-        !crate::missing::is_missing(rx) && !crate::missing::is_missing(ry)
-    };
-    match slide.row_shifted(Order::AddReadDrop, period, j, |t| (term(t), finite(t))) {
-        Window::Partial => f64::NAN,
-        Window::Sums(s) => beta_of_sums(&s, k, period as f64, |c| beta_doubted(x, y, j, period, k, c, &mut Flat::default())),
-        Window::Bad => f64::NAN,
-    }
-}
-}
-
 // ---------------------------------------------------------------------------
 // Resumable forms: the running sums of each full computation, in its exact operation
 // order, so a resume of one row at a time is bit-identical to recomputing the column.
@@ -926,41 +742,6 @@ pub fn correl_step(
     Some(out)
 }
 
-/// [`beta`]'s state after the rows of `x` / `y`: the [`Slide`] of its exact sums
-/// ([`beta_terms`]).
-pub fn beta_state(x: &[f64], y: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
-    if x.len() != y.len() || period == 0 { return None; }
-    state_after(Slide::<4>::initial(origin), x.len(), |row, prev, next| {
-        beta_step(x, y, period, row, prev, next)
-    })
-}
-
-/// One row of [`beta`] at `row`, from `state` into `next`.
-pub fn beta_step(
-    x: &[f64],
-    y: &[f64],
-    period: usize,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    if x.len() != y.len() || period == 0 || row >= x.len() || next.len() != Slide::<4>::STATE || state.len() != next.len() {
-        return None;
-    }
-    let slide = Slide::<4>::from_state(state)?;
-    if row == 0 {
-        next.copy_from_slice(state);
-        return Some(f64::NAN);
-    }
-    let finite = |t: usize| {
-        let (rx, ry) = beta_returns::<true>(x, y, t);
-        !crate::missing::is_missing(rx) && !crate::missing::is_missing(ry)
-    };
-    let mut slide = slide.counting(Order::AddReadDrop, period, row - 1, finite)?;
-    let out = beta_row(&mut slide, x, y, period, row - 1);
-    slide.write_state(next);
-    Some(out)
-}
 /// The fitted line `b + m·x` at age `x` (LINEARREG at `period − 1`, TSF at `period`), the
 /// one owner for the batch pass and the step: a fit of finite `m`, `b` whose point
 /// overflows on the way although it is a number is formed scaled into range.
