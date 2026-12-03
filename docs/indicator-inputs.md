@@ -255,11 +255,15 @@ covers every such window, on every path (full computation, resume, live append):
   window. A cross moment within the combined bound times
   128u is recomputed from the window's returns, with both centred moments held
   in exact expansions until the ratio is rounded. Where a price quotient
-  overflows, its wide head and two quotient corrections carry into the
-  expansion along with the return offset. Coppock, KST and the Relative Vigor
-  signal also carry these quotient corrections through their final weighting.
-  Division of an expansion uses a compensated quotient estimate and an exact
-  remainder comparison to round it in a fixed number of steps.
+  overflows, recovery carries its three-word quotient expansion alongside a
+  rigorous bound on the remaining division error through the centred moments or
+  weighted sum. Whenever cancellation or a near-tie leaves the final float64
+  rounding undetermined, it evaluates the exact rational result from the
+  original finite binary inputs over a common denominator and rounds once to
+  float64. BETA, Coppock, KST, the Relative Vigor signal, EMV and CMF all share
+  this exact quotient-sum recovery. Division of an expansion uses a compensated
+  quotient estimate and an exact remainder comparison to round it in a fixed
+  number of steps.
 
 So `ma`, `wma`, `trima`, `cci`, `boll` / `bbw`, `stddev`, `var`, `correl`, `beta` and the
 `linearreg` family return, for prices near `1e-200` or `1e200`, the ordinary result

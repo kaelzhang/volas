@@ -332,3 +332,51 @@ fn the_window_statistics_follow_their_inputs_scale() {
     let constant = window::ewm_corr(&[2e-200; 4], &tiny, 0.5, true, false, 2).unwrap();
     assert!(constant.iter().all(|v| v.is_nan()), "{constant:?}");
 }
+
+#[test]
+fn out_of_range_quotient_sums_cancel_exactly_across_all_indicator_families() {
+    let big = 2.0_f64.powi(600);
+    let tiny = 2.0_f64.powi(-600);
+
+    // BETA:6
+    let bx = [1., 2., 2., 4., 4., 8., 8.];
+    let by = [3. * tiny, big, 6. * tiny, big, -2. * tiny, big, 3. * tiny];
+    assert_eq!(ind::beta(&bx, &by, 6, 0)[6].to_bits(), 0.0_f64.to_bits());
+
+    // KST
+    let mut kst_close = [1.0; 45];
+    kst_close[25..28].copy_from_slice(&[3. * tiny, 6. * tiny, -2. * tiny]);
+    kst_close[35..38].copy_from_slice(&[big, big, big]);
+    assert_eq!(ind::kst(&kst_close, 0)[44], 9.543885808426284e182);
+
+    // Coppock:4,4,4
+    let cop = [3. * tiny, 12. * tiny, tiny, 8. * tiny, big, big, 0., -big];
+    assert_eq!(ind::coppock(&cop, 4, 4, 4, 0)[7], -200.0);
+
+    // RVI signal:1
+    let z7 = [0.0; 7];
+    let rh = [0., 0., 0., 3. * tiny, 6. * tiny, -14. * tiny, 16. * tiny];
+    let rc = [0., 0., 0., big, -big, -big, 3. * big];
+    assert_eq!(ind::relative_vigor_signal(&z7, &rh, &z7, &rc, 1, 0)[6].to_bits(), 0.0_f64.to_bits());
+
+    // CMF:3
+    let ch = [3. * tiny, 6. * tiny, 2. * tiny];
+    let cl = [0., 0., 0.];
+    let cc = [big, big, -big];
+    let cv = [1., 1., 1.];
+    assert_eq!(ind::cmf(&ch, &cl, &cc, &cv, 3, 0)[2], -1.0);
+
+    // EMV:3 exact cancellation + overflowing midpoint distance + zero volume + subnormal scaled volume
+    let r = 2.0_f64.powi(550);
+    let eh = [r, big + r, 2. * big + r, r];
+    let el = [0., big, 2. * big, 0.];
+    let ev = [0., 1e8 * 3. * tiny * r, 1e8 * 6. * tiny * r, 1e8 * 4. * tiny * r];
+    assert_eq!(ind::emv(&eh, &el, &ev, 3, 0)[3].to_bits(), 0.0_f64.to_bits());
+
+    // EMV window wide: overflowing midpoint distance, zero volume, and subnormal scaled volume
+    let emv_dist = ind::emv(&[f64::MAX, -0.5 * f64::MAX, 2.0], &[f64::MAX, -f64::MAX, 0.0], &[1.0, 0.0, 1e8], 2, 0);
+    assert_eq!(emv_dist[2], f64::NEG_INFINITY);
+    let tiny_vol = 2.0_f64.powi(-1000); // tiny_vol / 1e8 is subnormal
+    let emv_sub = ind::emv(&[0.0, 1.0, 2.0], &[0.0, 0.0, 1.0], &[1.0, tiny_vol, tiny_vol], 2, 0);
+    assert_eq!(emv_sub[2], f64::INFINITY);
+}

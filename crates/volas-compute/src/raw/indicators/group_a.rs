@@ -188,15 +188,19 @@ fn cmf_settled(bars: [&[f64]; 4], n: usize, i: usize, flow: f64, volume: f64) ->
 #[cold]
 #[inline(never)]
 fn cmf_wide([high, low, close, volume]: [&[f64]; 4], n: usize, i: usize, value: f64) -> f64 {
-    use volas_core::float::{Wide, wide_average};
+    use volas_core::float::{QuotientSum, Wide, WideSum};
 
     let rows = i + 1 - n..=i;
     if rows.clone().any(|j| missing::any_of(&[high[j], low[j], close[j], volume[j]])) {
         return value;
     }
-    let flow = wide_average(rows.clone().map(|j| super::volume::money_flow_wide(high[j], low[j], close[j], volume[j])), 1);
-    let volume = wide_average(rows.map(|j| Wide::of(volume[j])), 1);
-    flow.div(volume).value()
+    let mut flow = QuotientSum::default();
+    let mut total_volume = WideSum::default();
+    for j in rows {
+        super::volume::add_money_flow_quotient(&mut flow, high[j], low[j], close[j], volume[j]);
+        total_volume.add(Wide::of(volume[j]));
+    }
+    flow.divided_by_sum(total_volume)
 }
 
 /// CHOP Choppiness Index: `100 * log10( sum_n(TR) / (HHV_n(high) - LLV_n(low)) ) / log10(n)`.
@@ -326,18 +330,14 @@ fn kst_value_wide(close: &[f64], row: usize, legs: [f64; 4]) -> f64 {
     if legs.iter().all(|v| v.is_finite()) {
         return crate::range::widened(legs, 1, kst_weighted_sum);
     }
-    use volas_core::float::{Exact, Wide};
-    let mut sum = Exact::default();
+    use volas_core::float::{QuotientSum, Wide};
+    let mut sum = QuotientSum::default();
     // A common denominator keeps the weighted legs together until rounding.
     const DIVISOR: usize = 30;
     for (leg, (lag, width)) in KST_LEGS.into_iter().enumerate() {
         let weight = ((leg + 1) * DIVISOR / width) as f64;
         for bar in row + 1 - width..=row {
-            let (words, scale) = super::momentum::wide_roc(close, lag, bar);
-            let weight = Wide::of(weight * scale);
-            for word in words {
-                sum.add_wide_product(word, weight);
-            }
+            super::momentum::add_wide_roc(&mut sum, close, lag, bar, weight);
         }
     }
     sum.divided_by(Wide::of(DIVISOR as f64))

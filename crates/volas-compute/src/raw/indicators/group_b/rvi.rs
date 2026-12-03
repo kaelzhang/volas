@@ -2,7 +2,7 @@
 
 use super::{resume, tiny_ratio};
 use crate::missing;
-use volas_core::float::{Wide, wide_average};
+use volas_core::float::{QuotientSum, Wide, WideSum};
 use crate::raw::kernels;
 
 /// 4-bar symmetric weighted MA, weights `[1, 2, 2, 1] / 6` (newest first); NaN until 3 prior
@@ -137,7 +137,7 @@ fn rvi_recover_cancellation(line: &mut [f64], prices: [&[f64]; 4], n: usize) {
             if (start.max(flat_through)..=row).all(|i| close[i] == open[i] && high[i] == low[i]) {
                 flat_through = row + 1;
             } else {
-                *ratio = rvi_wide(prices, n, row).value();
+                *ratio = rvi_wide(prices, n, row);
             }
         }
     }
@@ -208,9 +208,9 @@ fn rvi_settle(means: Vec<[f64; 2]>, prices: [&[f64]; 4], n: usize) -> Vec<f64> {
 pub(super) fn rvi_ratio([num, den]: [f64; 2], prices: [&[f64]; 4], n: usize, row: usize) -> f64 {
     let has_window = n > 0 && row >= n.saturating_add(2);
     if num.is_finite() && den.is_finite() {
-        return rvi_finite_ratio([num, den], has_window, || rvi_wide(prices, n, row).value());
+        return rvi_finite_ratio([num, den], has_window, || rvi_wide(prices, n, row));
     }
-    if has_window { rvi_wide(prices, n, row).value() } else { f64::NAN }
+    if has_window { rvi_wide(prices, n, row) } else { f64::NAN }
 }
 
 #[inline(always)]
@@ -220,25 +220,30 @@ fn rvi_finite_ratio([num, den]: [f64; 2], has_window: bool, recover: impl FnOnce
 
 #[cold]
 #[inline(never)]
-fn rvi_wide(prices: [&[f64]; 4], n: usize, row: usize) -> Wide {
-    let (num, den) = rvi_wide_parts(prices, n, row);
-    num.div(den)
+fn rvi_wide(prices: [&[f64]; 4], n: usize, row: usize) -> f64 {
+    let Some((num, den)) = rvi_wide_parts(prices, n, row) else {
+        return f64::NAN;
+    };
+    QuotientSum::ratio_of_sums(num, den)
 }
 
 #[cold]
 #[inline(never)]
-fn rvi_wide_parts([open, high, low, close]: [&[f64]; 4], n: usize, row: usize) -> (Wide, Wide) {
+fn rvi_wide_parts([open, high, low, close]: [&[f64]; 4], n: usize, row: usize) -> Option<(WideSum, WideSum)> {
     if (row - (n + 2)..=row).any(|i| missing::any_of(&[open[i], high[i], low[i], close[i]])) {
-        return (Wide::of(f64::NAN), Wide::of(1.0));
+        return None;
     }
     let sum = |left: &[f64], right: &[f64]| {
         let weights = [1.0, 2.0, 2.0, 1.0];
-        let window = row + 1 - n..=row;
-        wide_average(window.flat_map(|i| weights.into_iter().enumerate().map(move |(lag, weight)| {
-            Wide::difference(left[i - lag], right[i - lag]).mul(Wide::of(weight))
-        })), 1)
+        let mut total = WideSum::default();
+        for i in row + 1 - n..=row {
+            for (lag, weight) in weights.into_iter().enumerate() {
+                total.add(Wide::difference(left[i - lag], right[i - lag]).mul(Wide::of(weight)));
+            }
+        }
+        total
     };
-    (sum(close, open), sum(high, low))
+    Some((sum(close, open), sum(high, low)))
 }
 
 #[cold]
@@ -247,16 +252,15 @@ pub(super) fn rvi_signal_wide(rows: [f64; 4], prices: [&[f64]; 4], n: usize, row
     if rows.iter().all(|v| v.is_finite()) {
         return resume::swma4_wide(rows);
     }
-    let mut sum = volas_core::float::Exact::default();
+    let mut sum = QuotientSum::default();
     for (lag, (value, weight)) in rows.into_iter().zip([1.0, 2.0, 2.0, 1.0]).enumerate() {
         let weight = Wide::of(weight);
         if value.is_finite() {
-            sum.add_wide_product(Wide::of(value), weight);
+            sum.add_product(Wide::of(value), weight);
+        } else if let Some((num, den)) = rvi_wide_parts(prices, n, row - lag) {
+            sum.add_weighted_sum_ratio(num, den, weight);
         } else {
-            let (num, den) = rvi_wide_parts(prices, n, row - lag);
-            for word in num.div_words(den) {
-                sum.add_wide_product(word, weight);
-            }
+            return f64::NAN;
         }
     }
     sum.divided_by(Wide::of(6.0))

@@ -298,6 +298,31 @@ pub(super) fn money_flow_wide(high: f64, low: f64, close: f64, volume: f64) -> v
     money_flow_location_wide(high, low, close).div(range).mul(Wide::of(volume))
 }
 
+/// Accumulate one bar's exact money-flow quotient `((2C − H − L) · V) / (H − L)`
+/// for finite inputs.
+#[cold]
+#[inline(never)]
+pub(super) fn add_money_flow_quotient(
+    sum: &mut volas_core::float::QuotientSum,
+    high: f64,
+    low: f64,
+    close: f64,
+    volume: f64,
+) {
+    use volas_core::float::{Wide, WideSum};
+    if high <= low || volume == 0.0 {
+        return;
+    }
+    let mut location = WideSum::default();
+    location.add(Wide::new(close, 1));
+    location.add(Wide::of(-high));
+    location.add(Wide::of(-low));
+    let mut range = WideSum::default();
+    range.add(Wide::of(high));
+    range.add(Wide::of(-low));
+    sum.add_weighted_sum_ratio(location, range, Wide::of(volume));
+}
+
 /// Chaikin Accumulation/Distribution line (TA-Lib AD): the running total of each
 /// bar's money flow volume. Lookback 0 (no warm-up).
 pub fn ad(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> {

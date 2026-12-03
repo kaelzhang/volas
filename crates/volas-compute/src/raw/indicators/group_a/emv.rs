@@ -26,8 +26,8 @@ pub fn emv_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[f64], volum
         emv_terms_with_recovery(high, low, volume)
     };
     let mut out = kernels::sma_internal_pass(&terms, n, origin, states);
-    if !finite {
-        crate::range::repair_wide_means(&mut out, n, |i| emv_term_wide(high, low, volume, i));
+    if !finite && n != 0 {
+        crate::range::settle(&mut out, n - 1, |row| emv_window_wide(high, low, volume, row, n));
     }
     out
 }
@@ -96,11 +96,52 @@ fn rounded_box(scaled_volume: f64, box_size: f64) -> bool {
     scaled_volume.abs() >= f64::MIN_POSITIVE && box_size.is_normal()
 }
 
-fn emv_term_wide(high: &[f64], low: &[f64], volume: &[f64], i: usize) -> Wide {
-    if i == 0 { return Wide::of(f64::NAN); }
-    let bar = [high[i], low[i], high[i - 1], low[i - 1], volume[i]];
-    let (distance, _, scaled_volume, box_size) = emv_parts(bar);
-    emv_wide(bar, distance, scaled_volume, box_size, distance / box_size)
+#[cold]
+#[inline(never)]
+fn emv_window_wide(high: &[f64], low: &[f64], volume: &[f64], row: usize, n: usize) -> f64 {
+    use volas_core::float::{QuotientSum, WideSum};
+    let mut sum = QuotientSum::default();
+    for i in row + 1 - n..=row {
+        if i == 0 {
+            return f64::NAN;
+        }
+        let bar = [high[i], low[i], high[i - 1], low[i - 1], volume[i]];
+        if crate::missing::any_of(&bar) {
+            return f64::NAN;
+        }
+        let [h, l, prior_h, prior_l, vol] = bar;
+        let (distance, _, scaled_volume, box_size) = emv_parts(bar);
+        let value = distance / box_size;
+        let use_rounded_box = rounded_box(scaled_volume, box_size);
+        if value.is_finite() && use_rounded_box {
+            sum.add_wide(Wide::of(value));
+            continue;
+        }
+        let distance = if distance.is_finite() {
+            Wide::of(distance)
+        } else {
+            use crate::range::midpoint;
+            Wide::difference(midpoint(h, l), midpoint(prior_h, prior_l))
+        };
+        if use_rounded_box {
+            sum.add_weighted_ratio(distance, Wide::of(box_size), Wide::of(1.0));
+        } else {
+            let range = Wide::difference(h, l);
+            if scaled_volume.is_normal() {
+                sum.add_weighted_ratio(distance, Wide::of(scaled_volume), range);
+            } else if vol == 0.0 {
+                let ieee = distance
+                    .div(Wide::of(vol).div(Wide::of(VOLUME_SCALE)).div(range))
+                    .value();
+                sum.add_wide(Wide::of(ieee));
+            } else {
+                let mut num = WideSum::default();
+                num.add_float_product(distance, range);
+                sum.add_weighted_sum_ratio(num, WideSum::of(vol), Wide::of(VOLUME_SCALE));
+            }
+        }
+    }
+    sum.divided_by(Wide::of(n as f64))
 }
 
 #[cold]
@@ -157,7 +198,7 @@ pub fn emv_step(
     }
     let value = kernels::sma_internal_step(n, row, |j| emv_term(high, low, volume, j), state, next)?;
     Some(if value.is_finite() || row + 1 < n { value } else {
-        volas_core::float::wide_mean((row + 1 - n..=row).map(|i| emv_term_wide(high, low, volume, i)), n)
+        emv_window_wide(high, low, volume, row, n)
     })
 }
 }
