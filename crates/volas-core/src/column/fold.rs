@@ -86,7 +86,7 @@ impl Column {
         if kept.iter().any(|&i| i >= self.len()) {
             return Err(VolasError::Value("aggregation row is outside the column".into()));
         }
-        let mut out = self.take(&[*first]);
+        let mut out = self.take(&[*first])?;
         out.reduce_into(0, op, self, kept.iter().copied())?;
         Ok(out)
     }
@@ -133,7 +133,7 @@ impl Column {
             _ => false,
         };
         if op.is_endpoint() {
-            return Ok(self.endpoint_columns(op, groups, spare_rows, spare_bytes, finite));
+            return self.endpoint_columns(op, groups, spare_rows, spare_bytes, finite).map_err(|e| (0, e));
         }
         Ok(match self {
             Column { data: ColumnData::F64(s) } => Column::f64(collect_with_spare(groups.map(|r| float_reduce(op, s, r[0], r[1..].iter().copied(), finite)), spare_rows)),
@@ -156,8 +156,8 @@ impl Column {
     fn endpoint_columns<'a>(
         &self, op: CombineOp, groups: impl ExactSizeIterator<Item = &'a [usize]>,
         spare: usize, bytes: usize, finite: bool,
-    ) -> Column {
-        match self {
+    ) -> Result<Column> {
+        Ok(match self {
             Column { data: ColumnData::F64(s) } => {
                 let (values, _, missing) = float_endpoint_values(op, groups, s, spare, finite);
                 let mut out = Column::f64(values);
@@ -189,11 +189,11 @@ impl Column {
             }
             Column { data: ColumnData::Str(_, v) } => {
                 let (positions, valid) = endpoint_groups(op, groups, |r| v.is_valid(r));
-                let mut out = self.take_with_spare(&positions, spare, bytes);
+                let mut out = self.take_with_spare(&positions, spare, bytes)?;
                 if let Column { data: ColumnData::Str(_, v) } = &mut out { *v = valid; }
                 out
             }
-        }
+        })
     }
 
     /// Set cell `row` to the aggregate of the single value `src[src_row]` under

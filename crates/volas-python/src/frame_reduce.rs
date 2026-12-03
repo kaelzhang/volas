@@ -354,7 +354,11 @@ impl PyDataFrame {
             IndexKind::IntRange(_) => Column::i64(positions.iter().map(|&i| index.label_at(i).as_i64().unwrap()).collect()),
             IndexKind::Int64(v) => Column::i64(positions.iter().map(|&i| v[i]).collect()),
             IndexKind::Datetime(v, _) => Column::datetime(positions.iter().map(|&i| v[i]).collect()),
-            IndexKind::Str(v) => Column::str(positions.iter().map(|&i| v.get(i).to_owned()).collect()),
+            IndexKind::Str(v) => Column::from_str_buffer(
+                volas_core::StrBuffer::try_from_slices(positions.iter().map(|&i| v.get(i))).map_err(pyerr)?,
+                volas_core::Validity::dense(),
+            )
+            .map_err(pyerr)?,
         };
         let s = PySeries {
             inner: Series::new(None, labels, Arc::new(Index::new(None, volas_core::IndexKind::Str(names.into())).map_err(pyerr)?)).map_err(pyerr)?,

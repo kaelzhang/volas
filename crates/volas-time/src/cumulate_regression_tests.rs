@@ -191,13 +191,13 @@ fn nonfinite_inputs_are_missing_in_initial_fold_and_resend_checkpoints() {
         for col in [Column::f64(vec![bad, 2., 3.]), Column::f32(vec![bad as f32, 2., 3.])] {
             for agg in [Agg::First, Agg::Last, Agg::Max, Agg::Min, Agg::Sum] {
                 let op = agg.as_combine_op();
-                let mut initial = col.take(&[1]);
+                let mut initial = col.take(&[1]).unwrap();
                 initial.check_fold_cell(0, op, &col, 0, true).unwrap().land().unwrap();
                 assert!(initial.get_f64(0).is_nan(), "initial {agg:?} {bad}");
-                let mut fold = col.take(&[1]);
+                let mut fold = col.take(&[1]).unwrap();
                 fold.check_fold_cell(0, op, &col, 0, false).unwrap().land().unwrap();
                 assert!(fold.get_f64(0).is_nan(), "fold {agg:?} {bad}");
-                let mut checkpoint = col.take(&[1]);
+                let mut checkpoint = col.take(&[1]).unwrap();
                 checkpoint.check_reduced_cell(0, op, &col, 0, false).unwrap().land().unwrap();
                 assert!(checkpoint.get_f64(0).is_nan(), "checkpoint {agg:?} {bad}");
                 let raw = frame(&[0, MINUTE, 2 * MINUTE], vec![col.clone()]);

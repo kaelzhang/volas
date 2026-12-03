@@ -27,7 +27,7 @@ impl PySeries {
         Ok(PySeries {
             inner: Series::new(
                 self.inner.name().map(str::to_owned),
-                self.inner.data().take(&idx),
+                self.inner.data().take(&idx).map_err(pyerr)?,
                 Arc::new(Index::new(None, volas_core::IndexKind::Range { start: 0, len: idx.len() }).map_err(pyerr)?),
             ).map_err(pyerr)?,
         })
@@ -116,7 +116,7 @@ impl PySeries {
             }
         }
         let positions: Vec<usize> = order.iter().map(|k| sample[k]).collect();
-        let labels = self.inner.data().take(&positions);
+        let labels = self.inner.data().take(&positions).map_err(pyerr)?;
         let index = match labels.view() {
             ColumnView::I64(v, _) => Index::new(None, volas_core::IndexKind::Int64(v.to_vec().into())).map_err(pyerr)?,
             ColumnView::I32(v, _) => Index::new(None, volas_core::IndexKind::Int64(v.iter().map(|&x| x as i64).collect())).map_err(pyerr)?,
@@ -169,8 +169,8 @@ impl PySeries {
             .collect();
         positions.sort_unstable();
         // ascending by value (the tied values are distinct, so the order is total)
-        let tied = self.inner.data().take(&positions);
-        let data = tied.take(&tied.argsort(true));
+        let tied = self.inner.data().take(&positions).map_err(pyerr)?;
+        let data = tied.take(&tied.argsort(true)).map_err(pyerr)?;
         let h = positions.len();
         Ok(PySeries { inner: Series::new(self.inner.name().map(str::to_owned), data, Arc::new(Index::new(None, volas_core::IndexKind::Range { start: 0, len: h }).map_err(pyerr)?)).map_err(pyerr)? })
     }
@@ -194,7 +194,7 @@ impl PySeries {
         let dup = duplicated_mask_keep(self.inner.data(), keep)?;
         let positions: Vec<usize> = (0..self.inner.len()).filter(|&i| !dup[i]).collect();
         let index = Arc::new(self.inner.index().take(&positions).map_err(pyerr)?);
-        let data = self.inner.data().take(&positions);
+        let data = self.inner.data().take(&positions).map_err(pyerr)?;
         Ok(PySeries { inner: Series::new(self.inner.name().map(str::to_owned), data, index).map_err(pyerr)? })
     }
 
@@ -260,7 +260,7 @@ impl PySeries {
     pub(crate) fn sort_index(&self, ascending: bool) -> PyResult<PySeries> {
         let perm = self.inner.index().argsort(ascending).map_err(pyerr)?;
         let index = Arc::new(self.inner.index().take(&perm).map_err(pyerr)?);
-        let data = self.inner.data().take(&perm);
+        let data = self.inner.data().take(&perm).map_err(pyerr)?;
         Ok(PySeries { inner: Series::new(self.inner.name().map(str::to_owned), data, index).map_err(pyerr)? })
     }
 

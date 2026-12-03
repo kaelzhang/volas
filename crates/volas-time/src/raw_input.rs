@@ -44,7 +44,7 @@ impl RawFineInput {
             (raw.columns().to_vec(), timestamps)
         } else {
             (
-                raw.columns().iter().map(|c| c.take(&kept)).collect(),
+                raw.columns().iter().map(|c| c.take(&kept)).collect::<Result<Vec<_>>>()?,
                 kept.iter().map(|&i| timestamps[i]).collect(),
             )
         };

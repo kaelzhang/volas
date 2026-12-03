@@ -106,7 +106,7 @@ impl Series {
             .filter_map(|(i, &b)| if b { Some(i) } else { None })
             .collect();
         let index = Arc::new(self.index.take(&idx)?);
-        Series::new(self.name.clone(), self.data.take(&idx), index)
+        Series::new(self.name.clone(), self.data.take(&idx)?, index)
     }
 }
 

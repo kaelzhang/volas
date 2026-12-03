@@ -388,7 +388,7 @@ impl DataFrame {
     pub fn take_data(&self, positions: &[usize]) -> Result<DataFrame> {
         let index = self.index.take(positions)?;
         let (names, columns) = self.data_parts();
-        let columns = columns.iter().map(|c| c.take(positions)).collect();
+        let columns = columns.iter().map(|c| c.take(positions)).collect::<Result<Vec<_>>>()?;
         DataFrame::new_series(names, columns, index)
     }
 
@@ -398,7 +398,9 @@ impl DataFrame {
         stride.check(self.height)?;
         if let Some(index) = self.index.strided_range(stride)? {
             let (names, mut columns) = self.data_parts();
-            columns.iter_mut().for_each(|col| *col = col.gather(stride.iter(), 0, 0));
+            for col in &mut columns {
+                *col = col.gather(stride.iter(), 0, 0)?;
+            }
             DataFrame::new_series(names, columns, index)
         } else {
             self.take_data(&stride.positions()?)
@@ -410,7 +412,7 @@ impl DataFrame {
     /// carries no cached column.
     pub fn take(&self, positions: &[usize]) -> Result<DataFrame> {
         let index = self.index.take(positions)?;
-        let columns: Vec<Column> = self.columns.iter().map(|c| c.take(positions)).collect();
+        let columns: Vec<Column> = self.columns.iter().map(|c| c.take(positions)).collect::<Result<Vec<_>>>()?;
         Ok(self.same_schema(columns, index, 0))
     }
 

@@ -13,12 +13,12 @@ impl PySeries {
     /// pandas-style vertical repr (`label   value` rows + a
     /// `Name: <name>, dtype: <dtype>` footer), truncating to 5 head + 5 tail rows
     /// past 60 (`display.max_rows` / `min_rows`). `str` and `repr` are identical.
-    pub(crate) fn __repr__(&self) -> String {
+    pub(crate) fn __repr__(&self) -> PyResult<String> {
         let truncate = if self.inner.len() > 60 { Some((5, 5)) } else { None };
         render_series(&self.inner, NA_REPR, None, truncate, true)
     }
 
-    pub(crate) fn __str__(&self) -> String {
+    pub(crate) fn __str__(&self) -> PyResult<String> {
         self.__repr__()
     }
 
@@ -34,6 +34,6 @@ impl PySeries {
         let max_rows = max_rows.map(|n| non_negative("max_rows", n)).transpose()?;
         let ff = parse_ff(float_format)?;
         let truncate = crate::format::row_truncation(self.inner.len(), max_rows, None);
-        Ok(render_series(&self.inner, na_rep, ff, truncate, false))
+        render_series(&self.inner, na_rep, ff, truncate, false)
     }
 }

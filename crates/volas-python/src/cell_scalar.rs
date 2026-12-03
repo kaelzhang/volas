@@ -7,7 +7,7 @@ use pyo3::exceptions::{PyOverflowError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyComplex, PyDate, PyDelta, PyFloat, PyInt, PyString};
-use volas_core::{datetime::NAT, Column, DType};
+use volas_core::{datetime::NAT, CmpOp, Column, DType};
 
 use crate::{applies, broadcast, na, parse_ts, pyerr, scalar::is_pandas_nat, PyTimestamp};
 
@@ -182,6 +182,27 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         }
     }
 
+    /// Compare a column against this scalar. String columns compare directly
+    /// against the borrowed `&str` with O(1) extra memory instead of broadcasting
+    /// the scalar across every row.
+    pub(crate) fn compare_column(&self, col: &Column, op: CmpOp) -> PyResult<Column> {
+        if self.is_missing_symbol() {
+            return Err(PyTypeError::new_err(
+                "cannot compare with a missing value (None, volas.NA or a masked scalar); test cells with isna()",
+            ));
+        }
+        if col.dtype() == DType::Utf8 {
+            if !self.is_text() {
+                return Err(PyTypeError::new_err(
+                    "cannot compare a str column with a non-string scalar",
+                ));
+            }
+            let text = self.value.cast::<PyString>()?.to_cow()?;
+            return col.compare_str_scalar(&text, op).map_err(pyerr);
+        }
+        col.compare(&self.comparison(col.dtype(), col.len())?, op).map_err(pyerr)
+    }
+
     /// Broadcast a comparison operand by its own numeric dtype, or parse a
     /// string/instant for the corresponding column type.
     pub(crate) fn comparison(&self, dtype: DType, n: usize) -> PyResult<Column> {
@@ -197,7 +218,9 @@ impl<'a, 'py> CellScalar<'a, 'py> {
                         "cannot compare a str column with a non-string scalar",
                     ));
                 }
-                Ok(Column::str(vec![self.value.extract::<String>()?; n]))
+                Column::str(vec![self.value.extract::<String>()?])
+                    .repeat_first(n)
+                    .map_err(pyerr)
             }
             DType::Datetime => Ok(Column::datetime(vec![self.datetime()?; n])),
             _ => {
@@ -208,7 +231,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
                 if let Some(i) = applies(v.extract::<i64>())? {
                     Ok(Column::i64(vec![i; n]))
                 } else if applies(v.extract::<f64>())?.is_some() {
-                    Ok(broadcast(&self.write(DType::F64)?, n))
+                    broadcast(&self.write(DType::F64)?, n)
                 } else {
                     Err(PyTypeError::new_err("unsupported operand for a comparison"))
                 }

@@ -206,29 +206,68 @@ pub(crate) struct DisplayOpts<'a> {
     pub truncate: Option<(usize, usize)>,
 }
 
-/// Left-justify `s` to `w` columns (padding on the right).
-fn ljust(s: &str, w: usize) -> String {
-    let pad = w.saturating_sub(s.chars().count());
-    format!("{s}{}", " ".repeat(pad))
+/// Admit `bytes` of rendered text against host memory and reserve one output
+/// buffer fallibly before writing any padded lines.
+fn admit_rendered_string(lines: usize, bytes: u128) -> PyResult<String> {
+    volas_core::admit_bytes(lines, bytes, "rendered text bytes").map_err(crate::pyerr)?;
+    let cap = usize::try_from(bytes).unwrap_or(usize::MAX);
+    let mut out = String::new();
+    volas_core::reserve_row_storage(cap, "rendered text bytes", |n| out.try_reserve_exact(n))
+        .map_err(crate::pyerr)?;
+    Ok(out)
 }
 
-/// Right-justify `s` to `w` columns (padding on the left).
-fn rjust(s: &str, w: usize) -> String {
-    let pad = w.saturating_sub(s.chars().count());
-    format!("{}{s}", " ".repeat(pad))
+fn push_spaces(out: &mut String, mut count: usize) {
+    const SPACES: &str = "                                                                ";
+    while count >= SPACES.len() {
+        out.push_str(SPACES);
+        count -= SPACES.len();
+    }
+    if count > 0 {
+        out.push_str(&SPACES[..count]);
+    }
+}
+
+/// Append `s` left-justified to `w` columns (padding on the right).
+fn push_ljust(out: &mut String, s: &str, w: usize) {
+    out.push_str(s);
+    push_spaces(out, w.saturating_sub(s.chars().count()));
+}
+
+/// Append `s` right-justified to `w` columns (padding on the left).
+fn push_rjust(out: &mut String, s: &str, w: usize) {
+    push_spaces(out, w.saturating_sub(s.chars().count()));
+    out.push_str(s);
+}
+
+/// Measure a column of formatted cells: maximum character width and total
+/// multibyte UTF-8 overhead (`bytes - chars`) across all cells.
+fn measure_column(cells: &[String]) -> (usize, u128) {
+    let mut width = 0usize;
+    let mut utf8_extra = 0u128;
+    for s in cells {
+        let chars = s.chars().count();
+        width = width.max(chars);
+        utf8_extra = utf8_extra.saturating_add((s.len() - chars) as u128);
+    }
+    (width, utf8_extra)
 }
 
 /// Center `s` in `w` columns, matching Python's `str.center` (which biases the
 /// extra space left or right via the `marg & width & 1` term). Used for the
 /// Series truncation ellipsis.
-fn py_center(s: &str, w: usize) -> String {
+fn py_center(s: &str, w: usize) -> PyResult<String> {
     let n = s.chars().count();
     if w <= n {
-        return s.to_string();
+        return Ok(s.to_string());
     }
     let marg = w - n;
     let left = marg / 2 + (marg & w & 1);
-    format!("{}{s}{}", " ".repeat(left), " ".repeat(marg - left))
+    let mut out = admit_rendered_string(1, (s.len() as u128).saturating_add(marg as u128))?;
+    push_spaces(&mut out, left);
+    out.push_str(s);
+    push_spaces(&mut out, marg - left);
+    Ok(out)
 }
 
 /// The displayed row positions and whether truncation occurred. Head and tail
@@ -319,6 +358,35 @@ fn lead_num(neg: bool, s: String) -> String {
     }
 }
 
+/// Lower bound on UTF-8 bytes materialized by [`data_cells`] for `col` at `rows`,
+/// charging every missing cell `na_rep.len()` and every present string cell its
+/// leading-space text length before allocating.
+fn column_cell_bytes(col: &Column, rows: &[usize], na_rep: &str) -> u128 {
+    let mut missing = 0u128;
+    let mut present_bytes = 0u128;
+    match col.view() {
+        ColumnView::Str(v, val) => {
+            for &i in rows {
+                if val.is_valid(i) {
+                    present_bytes = present_bytes.saturating_add(v.get(i).len() as u128 + 1);
+                } else {
+                    missing += 1;
+                }
+            }
+        }
+        _ => {
+            for &i in rows {
+                if col.is_valid(i) {
+                    present_bytes += 1;
+                } else {
+                    missing += 1;
+                }
+            }
+        }
+    }
+    present_bytes.saturating_add(missing.saturating_mul(na_rep.len() as u128))
+}
+
 /// Format a data column's cells at `rows`, pandas-style: per-column float
 /// decimals (or `float_format`), a leading sign-space on numeric / bool / string
 /// cells, `na_rep` for any missing cell, and date-or-full datetimes. Datetime
@@ -328,8 +396,10 @@ fn data_cells(
     rows: &[usize],
     na_rep: &str,
     ff: Option<(Option<usize>, char)>,
-) -> Vec<String> {
-    match col.view() {
+) -> PyResult<Vec<String>> {
+    volas_core::admit_bytes(rows.len(), column_cell_bytes(col, rows, na_rep), "rendered text bytes")
+        .map_err(crate::pyerr)?;
+    Ok(match col.view() {
         ColumnView::F64(v) => {
             let d = float_decimals(v);
             rows.iter()
@@ -408,7 +478,7 @@ fn data_cells(
                 })
                 .collect()
         }
-    }
+    })
 }
 
 /// The empty-frame placeholder (pandas's `Empty DataFrame\nColumns: [...]\n
@@ -444,6 +514,13 @@ pub(crate) fn render_frame(df: &DataFrame, col_pos: &[usize], opts: &DisplayOpts
     }
     let (rows, truncated) = displayed_rows(n, opts.truncate);
 
+    // Admit total materialized cell text across all displayed columns before
+    // building any column's cell vector (catches huge `na_rep` across columns).
+    let cell_bytes = col_pos.iter().fold(0u128, |sum, &j| {
+        sum.saturating_add(column_cell_bytes(&df.columns()[j], &rows, opts.na_rep))
+    });
+    volas_core::admit_bytes(rows.len(), cell_bytes, "rendered text bytes").map_err(crate::pyerr)?;
+
     // Index column (left-justified). Its header is blank; the index name, if
     // any, occupies a second header row.
     let mut idx = index_cells(df.index(), &rows);
@@ -460,19 +537,24 @@ pub(crate) fn render_frame(df: &DataFrame, col_pos: &[usize], opts: &DisplayOpts
         } else {
             format!(" {name}")
         });
-        bodies.push(data_cells(col, &rows, opts.na_rep, opts.float_format));
+        bodies.push(data_cells(col, &rows, opts.na_rep, opts.float_format)?);
     }
     // Per-column value width (cells only), measured before the ellipsis row is
     // inserted — the ellipsis never widens a column.
-    let vws: Vec<usize> = bodies
-        .iter()
-        .map(|cells| cells.iter().map(|s| s.chars().count()).max().unwrap_or(0))
-        .collect();
+    let mut vws: Vec<usize> = Vec::with_capacity(bodies.len());
+    let mut body_utf8_extra = 0u128;
+    for cells in &bodies {
+        let (vw, extra) = measure_column(cells);
+        vws.push(vw);
+        body_utf8_extra = body_utf8_extra.saturating_add(extra);
+    }
+    let (mut idx_w, mut idx_utf8_extra) = measure_column(&idx);
     if truncated {
         let k = opts.truncate.unwrap().0.min(rows.len());
         // pandas uses "..." for a wide column/index, ".." for a narrow one.
-        let iw = idx.iter().map(|s| s.chars().count()).max().unwrap_or(0);
-        idx.insert(k, if iw > 3 { "..." } else { ".." }.to_string());
+        let ell_idx = if idx_w > 3 { "..." } else { ".." };
+        idx_w = idx_w.max(ell_idx.len());
+        idx.insert(k, ell_idx.to_string());
         for (cells, &vw) in bodies.iter_mut().zip(&vws) {
             cells.insert(k, if vw > 3 { "..." } else { ".." }.to_string());
         }
@@ -484,89 +566,127 @@ pub(crate) fn render_frame(df: &DataFrame, col_pos: &[usize], opts: &DisplayOpts
     let widths: Vec<usize> = headers
         .iter()
         .zip(&vws)
-        .map(|(h, &vw)| {
-            if opts.header {
-                vw.max(h.chars().count())
-            } else {
-                vw
-            }
-        })
+        .map(|(h, &vw)| if opts.header { vw.max(h.chars().count()) } else { vw })
         .collect();
     let iname = df.index().name().unwrap_or("");
-    let idx_w = idx
-        .iter()
-        .map(|s| s.chars().count())
-        .chain(std::iter::once(iname.chars().count()))
-        .max()
-        .unwrap_or(0);
+    let iname_chars = iname.chars().count();
+    idx_w = idx_w.max(iname_chars);
+    if !opts.index {
+        idx_utf8_extra = 0;
+    }
 
-    let mut lines: Vec<String> = Vec::new();
+    // Compute exact rendered output byte length before padding any row.
+    let sep_count = if opts.index { widths.len() } else { widths.len().saturating_sub(1) };
+    let row_chars = (if opts.index { idx_w as u128 } else { 0 })
+        .saturating_add(widths.iter().fold(0u128, |sum, &w| sum.saturating_add(w as u128)))
+        .saturating_add(sep_count as u128);
+    let body_rows = idx.len();
+    let show_iname = opts.header && opts.index && !iname.is_empty();
+    let header_lines = usize::from(opts.header) + usize::from(show_iname);
+    let total_lines = header_lines + body_rows;
+    let header_utf8_extra = if opts.header {
+        headers.iter().fold(0u128, |sum, h| sum.saturating_add((h.len() - h.chars().count()) as u128))
+    } else {
+        0
+    };
+    let iname_utf8_extra = if show_iname { (iname.len() - iname_chars) as u128 } else { 0 };
+    let footer = dimensions_footer(opts.dimensions, truncated, n, df.width());
+    let total_bytes = (total_lines as u128)
+        .saturating_mul(row_chars)
+        .saturating_add(header_utf8_extra)
+        .saturating_add(iname_utf8_extra)
+        .saturating_add(idx_utf8_extra)
+        .saturating_add(body_utf8_extra)
+        .saturating_add(total_lines.saturating_sub(1) as u128)
+        .saturating_add(footer.len() as u128);
+
+    let mut out = admit_rendered_string(total_lines, total_bytes)?;
+    let mut wrote_line = false;
     if opts.header {
-        let mut h = String::new();
         if opts.index {
-            h.push_str(&" ".repeat(idx_w));
+            push_spaces(&mut out, idx_w);
         }
         for (j, name) in headers.iter().enumerate() {
             if opts.index || j > 0 {
-                h.push(' ');
+                out.push(' ');
             }
-            h.push_str(&rjust(name, widths[j]));
+            push_rjust(&mut out, name, widths[j]);
         }
-        lines.push(h);
+        wrote_line = true;
         // The index-name row (only when the index is named and shown).
-        if opts.index && !iname.is_empty() {
-            let mut h2 = ljust(iname, idx_w);
+        if show_iname {
+            out.push('\n');
+            push_ljust(&mut out, iname, idx_w);
             for &w in &widths {
-                h2.push(' ');
-                h2.push_str(&" ".repeat(w));
+                out.push(' ');
+                push_spaces(&mut out, w);
             }
-            lines.push(h2);
         }
     }
-    for r in 0..idx.len() {
-        let mut line = String::new();
+    for r in 0..body_rows {
+        if wrote_line {
+            out.push('\n');
+        }
+        wrote_line = true;
         if opts.index {
-            line.push_str(&ljust(&idx[r], idx_w));
+            push_ljust(&mut out, &idx[r], idx_w);
         }
         for (j, cells) in bodies.iter().enumerate() {
             if opts.index || j > 0 {
-                line.push(' ');
+                out.push(' ');
             }
-            line.push_str(&rjust(&cells[r], widths[j]));
+            push_rjust(&mut out, &cells[r], widths[j]);
         }
-        lines.push(line);
     }
-
-    let mut out = lines.join("\n");
-    frame_dimensions(&mut out, opts.dimensions, truncated, n, df.width());
+    out.push_str(&footer);
     Ok(out)
 }
 
-fn frame_dimensions(out: &mut String, dimensions: Dimensions, truncated: bool, rows: usize, cols: usize) {
+fn dimensions_footer(dimensions: Dimensions, truncated: bool, rows: usize, cols: usize) -> String {
     let show_footer = match dimensions {
         Dimensions::Always => true,
         Dimensions::OnTruncate => truncated,
         Dimensions::Never => false,
     };
     if show_footer {
-        out.push_str(&format!("\n\n[{rows} rows x {cols} columns]"));
+        format!("\n\n[{rows} rows x {cols} columns]")
+    } else {
+        String::new()
     }
+}
+
+fn frame_dimensions(out: &mut String, dimensions: Dimensions, truncated: bool, rows: usize, cols: usize) {
+    out.push_str(&dimensions_footer(dimensions, truncated, rows, cols));
 }
 
 // --- vertical (Series / Row) rendering -------------------------------------
 
 /// Assemble the vertical body shared by `Series` and `Row`: each row is
 /// `<label>   <value>` with the labels left-justified and the leading-spaced
-/// values right-justified.
-fn vertical_body(labels: &[String], values: &[String]) -> String {
-    let lw = labels.iter().map(|s| s.chars().count()).max().unwrap_or(0);
-    let vw = values.iter().map(|s| s.chars().count()).max().unwrap_or(0);
-    labels
-        .iter()
-        .zip(values)
-        .map(|(l, v)| format!("{}   {}", ljust(l, lw), rjust(v, vw)))
-        .collect::<Vec<_>>()
-        .join("\n")
+/// values right-justified, admitting total rendered bytes before allocating.
+fn vertical_body(labels: &[String], values: &[String], prefix: &str, suffix: &str) -> PyResult<String> {
+    let (lw, l_extra) = measure_column(labels);
+    let (vw, v_extra) = measure_column(values);
+    let n = labels.len();
+    let row_chars = (lw as u128).saturating_add(3).saturating_add(vw as u128);
+    let total_bytes = (prefix.len() as u128)
+        .saturating_add((n as u128).saturating_mul(row_chars))
+        .saturating_add(l_extra)
+        .saturating_add(v_extra)
+        .saturating_add(n.saturating_sub(1) as u128)
+        .saturating_add(suffix.len() as u128);
+    let mut out = admit_rendered_string(n, total_bytes)?;
+    out.push_str(prefix);
+    for (i, (l, v)) in labels.iter().zip(values).enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        push_ljust(&mut out, l, lw);
+        out.push_str("   ");
+        push_rjust(&mut out, v, vw);
+    }
+    out.push_str(suffix);
+    Ok(out)
 }
 
 /// Render a `Series` as pandas does: a vertical `label   value` table, with a
@@ -578,33 +698,30 @@ pub(crate) fn render_series(
     ff: Option<(Option<usize>, char)>,
     truncate: Option<(usize, usize)>,
     footer: bool,
-) -> String {
+) -> PyResult<String> {
     let n = s.len();
     let dtype = s.data().dtype().name();
     if n == 0 {
-        return match &s.name() {
+        return Ok(match &s.name() {
             Some(name) => format!("Series([], Name: {name}, dtype: {dtype})"),
             None => format!("Series([], dtype: {dtype})"),
-        };
+        });
     }
     let (rows, truncated) = displayed_rows(n, truncate);
     let mut labels = index_cells(s.index(), &rows);
-    let mut values = data_cells(s.data(), &rows, na_rep, ff);
+    let mut values = data_cells(s.data(), &rows, na_rep, ff)?;
     if truncated {
         let k = truncate.unwrap().0.min(rows.len());
         let vw = values.iter().map(|s| s.chars().count()).max().unwrap_or(0);
         labels.insert(k, String::new());
         // pandas center-justifies the Series ellipsis within the value width.
-        values.insert(k, py_center(if vw > 3 { "..." } else { ".." }, vw));
+        values.insert(k, py_center(if vw > 3 { "..." } else { ".." }, vw)?);
     }
-    let mut out = String::new();
-    // A named index prints its name on a leading line (pandas).
-    if let Some(name) = s.index().name() {
-        out.push_str(name);
-        out.push('\n');
-    }
-    out.push_str(&vertical_body(&labels, &values));
-    if footer {
+    let prefix = match s.index().name() {
+        Some(name) => format!("{name}\n"),
+        None => String::new(),
+    };
+    let suffix = if footer {
         let mut parts: Vec<String> = Vec::new();
         if let Some(name) = &s.name() {
             parts.push(format!("Name: {name}"));
@@ -613,29 +730,24 @@ pub(crate) fn render_series(
             parts.push(format!("Length: {n}"));
         }
         parts.push(format!("dtype: {dtype}"));
-        out.push('\n');
-        out.push_str(&parts.join(", "));
-    }
-    out
+        format!("\n{}", parts.join(", "))
+    } else {
+        String::new()
+    };
+    vertical_body(&labels, &values, &prefix, &suffix)
 }
 
 /// Render a `Row` (a 1-row frame) vertically — `column   value` lines with a
 /// `Name: <row label>` footer. Unlike pandas (whose row IS an object Series and
 /// prints `dtype: object`), a volas Row is a typed record with no single dtype,
 /// so the footer never claims one.
-pub(crate) fn render_row(df: &DataFrame, footer: bool) -> String {
+pub(crate) fn render_row(df: &DataFrame, footer: bool) -> PyResult<String> {
     let labels: Vec<String> = df.names().to_vec();
     // A uniform row formats its values in that one dtype (floats share decimals);
     // a mixed row formats each value in its own dtype.
     let first = df.columns().first().map(|c| c.dtype());
     let uniform = first.filter(|d0| df.columns().iter().all(|c| c.dtype() == *d0));
-    let values: Vec<String> = df
-        .columns()
-        .iter()
-        .map(|c| data_cells(c, &[0], NA_REPR, None).pop().unwrap())
-        .collect();
-    // When uniform-float, re-derive decimals across the whole row for alignment.
-    let values = match uniform {
+    let values: Vec<String> = match uniform {
         Some(volas_core::DType::F64) => {
             let xs: Vec<f64> = df
                 .columns()
@@ -653,14 +765,19 @@ pub(crate) fn render_row(df: &DataFrame, footer: bool) -> String {
                 })
                 .collect()
         }
-        _ => values,
+        _ => df
+            .columns()
+            .iter()
+            .map(|c| Ok(data_cells(c, &[0], NA_REPR, None)?.pop().unwrap()))
+            .collect::<PyResult<_>>()?,
     };
-    let mut out = vertical_body(&labels, &values);
-    if footer {
+    let suffix = if footer {
         let label = index_label_csv(df.index(), 0);
-        out.push_str(&format!("\nName: {label}"));
-    }
-    out
+        format!("\nName: {label}")
+    } else {
+        String::new()
+    };
+    vertical_body(&labels, &values, "", &suffix)
 }
 
 // --- HTML (Jupyter) --------------------------------------------------------
@@ -677,7 +794,7 @@ fn html_escape(s: &str) -> String {
 /// Render a frame as the Jupyter HTML table pandas emits (`_repr_html_`). Cell
 /// text uses the same per-column float / datetime formatting as the text table,
 /// but without the leading sign-space (HTML right-aligns via CSS).
-pub(crate) fn render_frame_html(df: &DataFrame) -> String {
+pub(crate) fn render_frame_html(df: &DataFrame) -> PyResult<String> {
     let n = df.height();
     let cols: Vec<usize> = (0..df.width()).collect();
     // Truncation in HTML mirrors the text repr (max_rows = 60, min_rows = 10).
@@ -688,13 +805,13 @@ pub(crate) fn render_frame_html(df: &DataFrame) -> String {
     let mut body: Vec<Vec<String>> = cols
         .iter()
         .map(|&j| {
-            data_cells(&df.columns()[j], &rows, NA_REPR, None)
+            Ok(data_cells(&df.columns()[j], &rows, NA_REPR, None)?
                 .into_iter()
                 // strip the leading sign-space; HTML aligns via CSS, not padding
                 .map(|s| s.trim_start().to_string())
-                .collect()
+                .collect())
         })
-        .collect();
+        .collect::<PyResult<_>>()?;
     if truncated {
         let k = truncate.unwrap().0.min(rows.len());
         idx.insert(k, "...".to_string());
@@ -733,5 +850,5 @@ pub(crate) fn render_frame_html(df: &DataFrame) -> String {
         s.push_str(&format!("<p>{} rows × {} columns</p>\n", n, df.width()));
     }
     s.push_str("</div>");
-    s
+    Ok(s)
 }

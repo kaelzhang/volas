@@ -64,11 +64,11 @@ impl PyRow {
     /// No `dtype:` is printed: a Row is a typed record, not a Series, and has no
     /// single dtype (pandas prints `dtype: object` only because its row IS an
     /// object Series). `str` and `repr` are identical.
-    pub(crate) fn __repr__(&self) -> String {
+    pub(crate) fn __repr__(&self) -> PyResult<String> {
         render_row(&self.inner, true)
     }
 
-    pub(crate) fn __str__(&self) -> String {
+    pub(crate) fn __str__(&self) -> PyResult<String> {
         self.__repr__()
     }
 
@@ -76,7 +76,7 @@ impl PyRow {
     /// `Series.to_string`).
     // Pandas-parity method name, exposed to Python; not a Rust `Display` impl.
     #[allow(clippy::inherent_to_string)]
-    pub(crate) fn to_string(&self) -> String {
+    pub(crate) fn to_string(&self) -> PyResult<String> {
         render_row(&self.inner, false)
     }
 }

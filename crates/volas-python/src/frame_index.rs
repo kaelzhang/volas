@@ -822,7 +822,7 @@ impl SeriesLoc {
             RowAxis::Rows(rows) => {
                 let positions = rows.positions()?;
                 let index = Arc::new(self.inner.index().take(&positions).map_err(pyerr)?);
-                let data = self.inner.data().take(&positions);
+                let data = self.inner.data().take(&positions).map_err(pyerr)?;
                 let series = PySeries {
                     inner: Series::new(self.inner.name().map(str::to_owned), data, index).map_err(pyerr)?,
                 };

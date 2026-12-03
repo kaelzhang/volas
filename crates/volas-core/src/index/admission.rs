@@ -406,6 +406,78 @@ impl Index {
         }
         Ok(())
     }
+
+    pub(super) fn take_validated(&self, idx: &[usize]) -> Result<Index> {
+        if idx.iter().any(|&i| i >= self.len()) {
+            return Err(VolasError::Shape("index selection position out of bounds".into()));
+        }
+        // Every index already owns unique labels (and strictly increasing ones for
+        // Datetime), so duplicate or misordered positions are rejected on the integer
+        // positions alone before materializing any label bytes.
+        match &self.kind {
+            IndexKind::Datetime(_, _) => {
+                if !idx.windows(2).all(|w| w[0] < w[1]) {
+                    if has_duplicate_positions(idx, self.len())? {
+                        return Err(duplicate_label_error("datetime"));
+                    }
+                    return Err(datetime_order_error());
+                }
+            }
+            IndexKind::Str(_) => {
+                if has_duplicate_positions(idx, self.len())? {
+                    return Err(duplicate_label_error("str"));
+                }
+            }
+            IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) => {
+                if has_duplicate_positions(idx, self.len())? {
+                    return Err(duplicate_label_error("int64"));
+                }
+            }
+        }
+        let (kind, order) = match &self.kind {
+            IndexKind::Range { .. } | IndexKind::IntRange(_) => {
+                let range = self.range_labels().unwrap();
+                let mut labels = crate::reserve_rows(idx.len(), "integer index labels")?;
+                range.extend_at(&mut labels, idx.iter().copied());
+                let order = LabelOrder::of(labels.as_slice());
+                (IndexKind::Int64(labels.into()), order)
+            }
+            IndexKind::Int64(v) => {
+                let mut labels = crate::reserve_rows(idx.len(), "integer index labels")?;
+                labels.extend(idx.iter().map(|&i| v[i]));
+                let order = LabelOrder::of(labels.as_slice());
+                (IndexKind::Int64(labels.into()), order)
+            }
+            IndexKind::Datetime(v, tz) => {
+                let mut labels = crate::reserve_rows(idx.len(), "datetime index labels")?;
+                labels.extend(idx.iter().map(|&i| v[i]));
+                let order = LabelOrder::ascending(labels.len());
+                (IndexKind::Datetime(labels.into(), tz.clone()), order)
+            }
+            IndexKind::Str(v) => {
+                let taken = StrBuffer::try_from_slices(idx.iter().map(|&i| v.get(i)))?;
+                let order = LabelOrder::of(&taken.cells());
+                (IndexKind::Str(taken), order)
+            }
+        };
+        Ok(Index::from_validated(self.name.clone(), ValidatedLabels { kind, order }))
+    }
+}
+
+fn has_duplicate_positions(idx: &[usize], domain: usize) -> Result<bool> {
+    if idx.len() <= 1 {
+        return Ok(false);
+    }
+    if idx.len() > domain {
+        return Ok(true);
+    }
+    if idx.windows(2).all(|w| w[0] < w[1]) || idx.windows(2).all(|w| w[0] > w[1]) {
+        return Ok(false);
+    }
+    crate::admit_storage::<usize>(idx.len(), "index selection positions")?;
+    let mut seen = crate::SeededHashSet::default();
+    crate::reserve_row_storage(idx.len(), "index selection positions", |n| seen.try_reserve(n))?;
+    Ok(idx.iter().any(|&i| !seen.insert(i)))
 }
 
 fn note_overlap(position: Option<usize>, compact: &mut usize, from: usize, shown: usize, mode: AppendMode, kind: &str, text: impl FnOnce() -> String) -> Result<()> {

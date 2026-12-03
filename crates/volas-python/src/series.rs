@@ -7,7 +7,7 @@ use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PySlice;
 use volas_core::{
-    binary_supertype, stats, Column, DType, Series,
+    stats, Column, DType, Series,
 };
 
 #[allow(unused_imports)]
@@ -44,7 +44,7 @@ impl PySeries {
         Ok(PySeries {
             inner: Series::new(
                 self.inner.name().map(str::to_owned),
-                self.inner.data().take(idx),
+                self.inner.data().take(idx).map_err(pyerr)?,
                 index,
             ).map_err(pyerr)?,
         })
@@ -164,20 +164,7 @@ impl PySeries {
         if keep.iter().all(|&b| b) {
             return Ok(PySeries { inner: self.inner.clone() });
         }
-        let self_dt = self.inner.data().dtype();
-        let (other_col, other_dt) = fill.column(self_dt, self.inner.len())?;
-        // A float column keeps its float dtype (it absorbs any fill); a same-dtype
-        // `other` (incl. the default NA, and bool/str/datetime) keeps that dtype so
-        // it is not funneled to f64; a mixed int/float promotes by the supertype.
-        let target = if self_dt.is_float() || self_dt == other_dt {
-            self_dt
-        } else {
-            binary_supertype(self_dt, other_dt)
-        };
-        col_to_series(
-            &self.inner,
-            self.inner.data().select(keep, &other_col, target).map_err(pyerr)?,
-        )
+        col_to_series(&self.inner, fill.apply(self.inner.data(), keep)?)
     }
 
     /// Apply an element-wise `f64 -> f64` map, preserving name and index. The single
@@ -195,7 +182,7 @@ impl PySeries {
     /// Directional fill (`forward` = ffill, else bfill), dtype-aware over every
     /// dtype (int / bool / str / datetime / float). Shared by `ffill` / `bfill`.
     pub(crate) fn fill_dir(&self, forward: bool) -> PyResult<PySeries> {
-        col_to_series(&self.inner, self.inner.data().fill_dir(forward))
+        col_to_series(&self.inner, self.inner.data().fill_dir(forward).map_err(pyerr)?)
     }
 }
 

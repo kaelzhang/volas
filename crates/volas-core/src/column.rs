@@ -537,11 +537,11 @@ impl Column {
         }
     }
 
-    /// The column's `String` values (a `Str` column directly); errors otherwise.
-    /// Used by `select` so a str `where` / `mask` keeps its values dtype-preserving.
-    fn as_str_vec(&self) -> Result<Vec<String>> {
+    /// Borrow the column's contiguous string buffer; errors on any other dtype.
+    /// Used by `select` so a str `where` / `mask` keeps its values without copying.
+    fn as_str_buf(&self) -> Result<&StrBuffer> {
         match self {
-            Column { data: ColumnData::Str(v, _) } => Ok(v.to_vec()),
+            Column { data: ColumnData::Str(v, _) } => Ok(v),
             other => Err(VolasError::DType(format!(
                 "cannot select a {} column as str",
                 other.dtype()

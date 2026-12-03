@@ -4,9 +4,7 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use volas_core::{
-    binary_supertype, Column,
-};
+use volas_core::Column;
 
 #[allow(unused_imports)]
 use crate::*;
@@ -178,20 +176,10 @@ impl PyDataFrame {
                         }
                     })
                     .collect();
-                let (other_col, target) = if let Some(fill) = &fill {
-                    let (oc, odt) = fill.column(kd, n)?;
-                    // a float column absorbs any fill; a same-dtype fill keeps that
-                    // dtype; a mixed numeric fill promotes by the supertype.
-                    let target = if kd.is_float() || kd == odt {
-                        kd
-                    } else {
-                        binary_supertype(kd, odt)
-                    };
-                    (oc, target)
-                } else {
-                    (Column::na_of(kd, n), kd)
-                };
-                c.select(&keep, &other_col, target).map_err(pyerr)
+                match &fill {
+                    Some(fill) => fill.apply(c, &keep),
+                    None => c.select(&keep, &Column::na_of(kd, n), kd).map_err(pyerr),
+                }
             })
             .collect::<PyResult<Vec<_>>>()?;
         cells(&view, cols)

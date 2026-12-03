@@ -4,7 +4,7 @@ use super::*;
 #[test]
 fn gather_strings_reserves_room_for_future_rows() {
     let column = Column::str(vec!["first".into(), "second".into()]);
-    let gathered = column.take_with_spare(&[1, 0], 1, 8);
+    let gathered = column.take_with_spare(&[1, 0], 1, 8).unwrap();
     assert!(gathered.equals(&Column::str(vec!["second".into(), "first".into()])));
 }
 
@@ -17,7 +17,7 @@ fn datetime_column_basics() {
     assert_eq!(c.get_f64(1), 20.0);
     assert_eq!(c.to_f64_vec().unwrap(), vec![10.0, 20.0, 30.0]);
     assert_eq!(c.slice(1, 3), Column::datetime(vec![20, 30]));
-    assert_eq!(c.take(&[2, 0]), Column::datetime(vec![30, 10]));
+    assert_eq!(c.take(&[2, 0]).unwrap(), Column::datetime(vec![30, 10]));
 }
 
 #[test]
@@ -204,11 +204,11 @@ fn per_variant_get_slice_take() {
         Column::bool(vec![false, true])
     );
     assert_eq!(
-        Column::i64(vec![1, 2, 3]).take(&[2, 0]),
+        Column::i64(vec![1, 2, 3]).take(&[2, 0]).unwrap(),
         Column::i64(vec![3, 1])
     );
     assert_eq!(
-        Column::str(vec!["a".into(), "b".into(), "c".into()]).take(&[1, 2]),
+        Column::str(vec!["a".into(), "b".into(), "c".into()]).take(&[1, 2]).unwrap(),
         Column::str(vec!["b".into(), "c".into()])
     );
     assert_eq!(
@@ -585,7 +585,7 @@ fn f32_i32_columns() {
     assert_eq!(f.to_f64_vec().unwrap(), vec![1.5, 2.5, 3.5]);
     assert_eq!(i.get_f64(0), 3.0);
     assert_eq!(f.slice(0, 2), Column::f32(vec![1.5, 2.5]));
-    assert_eq!(i.take(&[2, 0]), Column::i32(vec![4, 3]));
+    assert_eq!(i.take(&[2, 0]).unwrap(), Column::i32(vec![4, 3]));
     assert_eq!(Column::i64(vec![1, 2]).to_f32_vec(), vec![1.0_f32, 2.0]);
     assert_eq!(i.to_string_vec(), vec!["3", "1", "4"]);
     assert!(Column::f32(vec![f32::NAN]).equals(&Column::f32(vec![f32::NAN]))); // NaN == NaN
@@ -670,7 +670,7 @@ fn f32_i32_columns() {
     // sub/mul kernels through the trait, bool->i32, append/append_na)
     assert_eq!(f.get_f64(0), 1.5);
     assert_eq!(i.slice(1, 3), Column::i32(vec![1, 4]));
-    assert_eq!(f.take(&[2, 0]), Column::f32(vec![3.5, 1.5]));
+    assert_eq!(f.take(&[2, 0]).unwrap(), Column::f32(vec![3.5, 1.5]));
     assert_eq!(f.to_string_vec(), vec!["1.5", "2.5", "3.5"]);
     assert_eq!(f.prod().unwrap(), F32(13.125));
     assert!(matches!(Column::i32(vec![]).extreme(false), Scalar::F64(x) if x.is_nan()));
@@ -773,23 +773,23 @@ fn bool_matches_pandas() {
 fn take_optional_every_dtype() {
     // `Some(i)` gathers row i, `None` is a dtype-preserving NA — every arm.
     let idx = [Some(1), None, Some(0)];
-    let f = Column::f64(vec![1.5, 2.5]).take_optional(&idx);
+    let f = Column::f64(vec![1.5, 2.5]).take_optional(&idx).unwrap();
     assert!(f.is_valid(0) && !f.is_valid(1) && f.to_f64_vec().unwrap()[2] == 1.5);
-    let f32c = Column::f32(vec![1.5, 2.5]).take_optional(&idx);
+    let f32c = Column::f32(vec![1.5, 2.5]).take_optional(&idx).unwrap();
     assert!(f32c.is_valid(0) && !f32c.is_valid(1));
-    let i = Column::i64(vec![10, 20]).take_optional(&idx);
+    let i = Column::i64(vec![10, 20]).take_optional(&idx).unwrap();
     assert_eq!((i.is_valid(1), i.to_f64_vec().unwrap()[0]), (false, 20.0));
-    let i32c = Column::i32(vec![10, 20]).take_optional(&idx);
+    let i32c = Column::i32(vec![10, 20]).take_optional(&idx).unwrap();
     assert_eq!((i32c.is_valid(1), i32c.to_f64_vec().unwrap()[2]), (false, 10.0));
-    let b = Column::bool(vec![true, false]).take_optional(&idx);
+    let b = Column::bool(vec![true, false]).take_optional(&idx).unwrap();
     assert!(!b.is_valid(1) && b.is_valid(2));
-    let s = Column::str(vec!["a".into(), "b".into()]).take_optional(&idx);
+    let s = Column::str(vec!["a".into(), "b".into()]).take_optional(&idx).unwrap();
     assert_eq!((s.to_string_vec()[0].as_str(), s.is_valid(1)), ("b", false));
-    let d = Column::datetime(vec![100, 200]).take_optional(&idx);
+    let d = Column::datetime(vec![100, 200]).take_optional(&idx).unwrap();
     assert!(d.is_valid(0) && !d.is_valid(1));
     // a Some(i) pointing at a missing source cell stays missing
     let holey = Column::i64_masked(vec![0, 7], crate::validity::Validity::from_valid_iter(2, [false, true]));
-    let g = holey.take_optional(&[Some(0), Some(1)]);
+    let g = holey.take_optional(&[Some(0), Some(1)]).unwrap();
     assert!(!g.is_valid(0) && g.is_valid(1));
 }
 

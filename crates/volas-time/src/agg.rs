@@ -329,7 +329,7 @@ mod tests {
         for col in &cols {
             for agg in [Agg::First, Agg::Last, Agg::Max, Agg::Min, Agg::Sum] {
                 let (op, batch) = (agg.as_combine_op(), agg.reduce(col, &[0, 1, 2, 3]));
-                let mut fold = col.take(&[0]);
+                let mut fold = col.take(&[0]).unwrap();
                 let folded = (1..4).try_for_each(|r| fold.check_fold_cell(0, op, col, r, false).and_then(|write| write.land()));
                 match batch {
                     Ok(b) => assert!(folded.is_ok() && b.equals(&fold), "{agg:?} {}", col.dtype()),
