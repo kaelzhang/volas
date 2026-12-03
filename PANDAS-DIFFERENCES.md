@@ -75,7 +75,9 @@ Whole-column assignment preserves the mask and dtype of a zero-dimensional NumPy
 hidden value cannot produce a match in `isin`; every other sequence of cells (a
 `tuple`, a `collections.deque`, a `range`, …) is read as that list, under the same
 rules. Arithmetic with a masked scalar gives the same all-missing result as
-arithmetic with `volas.NA`. Comparing with `None`, `volas.NA`, `pd.NA` or a
+arithmetic with `volas.NA`. A NaT scalar (`pd.NaT`, `np.datetime64('NaT')`) is
+a missing cell too, of the datetime kind when a list or a whole-column assignment
+infers its dtype. Comparing with `None`, `volas.NA`, `pd.NA`, a NaT or a
 masked scalar raises `TypeError`. A masked position or positional slice bound
 raises `TypeError` and an integer or datetime label or instant raises `ValueError`.
 NumPy can hand the hidden value to `__index__` / `__float__`.
@@ -600,7 +602,8 @@ Ordering of aware instants uses UTC nanoseconds. Python datetimes can be compare
 across their full year range, including with sub-second UTC offsets. Exceptions
 from `utcoffset()` propagate. A naive `Timestamp` also compares exactly with
 `np.datetime64` scalars and arrays in their native unit, including instants
-outside the datetime64[ns] storage range and instants between nanoseconds.
+outside the datetime64[ns] storage range and instants between nanoseconds. An
+array subclass such as `np.matrix` compares as its base `ndarray`.
 Array `NaT` elements are unequal and every ordering comparison with them is
 false. Creating or storing an instant still requires a whole nanosecond in range.
 Datetime cells take instants and datetime text. Series and DataFrame comparisons

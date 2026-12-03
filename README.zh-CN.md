@@ -901,7 +901,7 @@ naive.tz_convert('+08:00')                   # TypeError ——先用 tz_localiz
 aware.tz_localize('UTC')                     # TypeError ——已锚定；请用 tz_convert
 ```
 
-`cumulate` 到日线（或更粗）时，会把桶对齐到 frame 的本地交易日；如果使用具名时区，这个对齐具备 DST 意识。裸 `.index` 的 NumPy 导出仍保持 UTC（与 pandas `.values` 一致，NumPy 没有时区槽位）；行的 `.name` 与单元格是 aware `Timestamp`。读回的标签（如 `df.index[-1]`）可以原样用于 `append`：`np.datetime64` / 整数 ns 按帧自身的时区读作 epoch 瞬时。用 `index=df.index` 构造的帧是 naive 的（UTC 瞬时），不会与 aware 帧对齐，需要先恢复时区：`mask.tz_localize('UTC').tz_convert(zone)`。无时区的 `Timestamp` 与 NumPy datetime64 标量和数组按精确瞬时比较，包含超出纳秒存储范围的日期。Datetime 单元格的比较和写入只接受瞬时或日期时间文本，写入时也接受缺失值。单元格操作会在数值转换前拒绝 `Decimal`、复数和时长。带时区且精确到整微秒的 `Timestamp` 按对应的 UTC `datetime` 与 Python `datetime` 判等并计算哈希。夏令时回拨期间的歧义本地 `datetime` 在 `fold=0` 和 `fold=1` 时都判为不等。
+`cumulate` 到日线（或更粗）时，会把桶对齐到 frame 的本地交易日；如果使用具名时区，这个对齐具备 DST 意识。裸 `.index` 的 NumPy 导出仍保持 UTC（与 pandas `.values` 一致，NumPy 没有时区槽位）；行的 `.name` 与单元格是 aware `Timestamp`。读回的标签（如 `df.index[-1]`）可以原样用于 `append`：`np.datetime64` / 整数 ns 按帧自身的时区读作 epoch 瞬时。用 `index=df.index` 构造的帧是 naive 的（UTC 瞬时），不会与 aware 帧对齐，需要先恢复时区：`mask.tz_localize('UTC').tz_convert(zone)`。无时区的 `Timestamp` 与 NumPy datetime64 标量和数组按精确瞬时比较，包含超出纳秒存储范围的日期。Datetime 单元格的比较和写入只接受瞬时或日期时间文本，写入时也接受缺失值。NaT 标量（`pd.NaT`、`np.datetime64('NaT')`）在所有单元格入口都是缺失值，与它比较会抛出缺失值 `TypeError`。单元格操作会在数值转换前拒绝 `Decimal`、复数和时长。带时区且精确到整微秒的 `Timestamp` 按对应的 UTC `datetime` 与 Python `datetime` 判等并计算哈希。夏令时回拨期间的歧义本地 `datetime` 在 `fold=0` 和 `fold=1` 时都判为不等。
 
 ## 缺失值（`volas.NA`）
 

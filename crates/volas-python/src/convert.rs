@@ -373,7 +373,10 @@ pub(crate) fn index_integer<'py>(key: &Bound<'py, PyAny>) -> PyResult<Option<Bou
     {
         return Ok(None);
     }
-    Ok(Some(key.py().import("operator")?.call_method1("index", (key,))?.cast_into()?))
+    // SAFETY: `key` is a live object; `PyNumber_Index` (what `operator.index` runs)
+    // returns a new reference, or NULL with the Python error set.
+    let integer = unsafe { Bound::from_owned_ptr_or_err(key.py(), pyo3::ffi::PyNumber_Index(key.as_ptr())) }?;
+    Ok(Some(integer.cast_into()?))
 }
 
 /// Require an integer argument before applying the caller's range or unit rules.

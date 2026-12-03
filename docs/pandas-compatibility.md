@@ -217,6 +217,8 @@ integer dtype. Other arrays passed as individual labels are absent, so
 `drop(..., errors='ignore')` can ignore them. Conversion errors raised by an
 integer-like object's own `__index__` propagate. A dict passed to `append` uses
 the same integer-label protocol. A label outside int64 raises `OverflowError`.
+Cell values follow the same protocol: `__index__` is looked up on the type, and
+one that returns anything but an `int` raises `TypeError`.
 
 `DataFrame.equals` and `Series.equals` compare index labels, ignoring index names
 and display zones; a naive / aware datetime pair raises. Different labels return
@@ -392,7 +394,12 @@ volas has no timedelta or binary dtype, so both raise `TypeError` rather than be
 read as bare numbers.
 
 A datetime cell accepts a `Timestamp`, Python date or datetime, NumPy datetime64
-scalar, datetime string, or missing value. Series and DataFrame comparisons with
+scalar, datetime string, or missing value. A NaT scalar (`pd.NaT`,
+`np.datetime64('NaT')`, as `to_pandas()` and `to_numpy()` export a missing
+instant) is a missing value in every cell entry: writes, `append`, fills,
+`where` / `mask`, `replace`, `isin` and list construction. Comparing with it raises
+the missing-value `TypeError`, and a NaT assigned to a whole column or listed
+without other values gives a datetime column. Series and DataFrame comparisons with
 datetime columns require a datetime scalar or datetime string. This rule also
 applies to datetime replacement values and fills. A bare number still represents
 epoch nanoseconds when passed to `Timestamp` or used as a datetime index label.
