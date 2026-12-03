@@ -255,3 +255,79 @@ def make_case(source, dest, windowed, rows, width):
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     });
 }
+
+#[test]
+fn unpickle_refusal_allocates_no_payload_buffers() {
+    initialize();
+    Python::attach(|py| {
+        let module = PyModule::new(py, "volas_rs").unwrap();
+        crate::volas_rs(&module).unwrap();
+        let scope = PyDict::new(py);
+        scope.set_item("DataFrame", module.getattr("DataFrame").unwrap()).unwrap();
+        py.run(
+            c"
+import os, numpy as np
+
+big = np.ones(500_000, dtype=np.float64)  # 4 MB shared array
+df = DataFrame({'close': [10.0 + i for i in range(10)]})
+df['ema:3']
+base_st = dict(df.__reduce__()[1][0])
+
+cases = {
+    'state': {
+        **base_st,
+        'computed': [dict(base_st['computed'][0], state=(9, big), state_before_last=None)],
+    },
+    'checkpoint_raw': {
+        **base_st,
+        'computed': [dict(base_st['computed'][0], checkpoint={'at': 5, 'state': None, 'raw': [('close', ('float64', big, None))]})],
+    },
+    'columns_height': {
+        **base_st,
+        'names': ['c0', 'c1'],
+        'columns': [('float64', big, None)] * 2,
+        'computed': [],
+    },
+    'lead_origin_zero': {
+        **base_st,
+        'names': ['close'],
+        'columns': [base_st['columns'][0]],
+        'computed': [],
+        'lead': [('close', ('float64', big, None))],
+    },
+}
+# Over-budget legal wide frame exceeding physical memory via memo sharing.
+host = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGESIZE')
+n_over = host // (4_000_000 * 8) + 2
+chunk = np.zeros(4_000_000, dtype=np.float64)
+cases['over_budget_columns'] = {
+    **base_st,
+    'names': [f'c{i}' for i in range(n_over)],
+    'columns': [('float64', chunk, None)] * n_over,
+    'index': {'kind': 'range', 'name': None, 'start': 0, 'len': len(chunk)},
+    'computed': [],
+}
+",
+            Some(&scope),
+            None,
+        )
+        .unwrap();
+        let cases = scope.get_item("cases").unwrap().unwrap();
+        let cases = cases.cast::<PyDict>().unwrap();
+        for entry in crate::sequence::dict_items(cases) {
+            let (name, payload) = entry.unwrap();
+            let name: String = name.extract().unwrap();
+            let payload = payload.cast::<PyDict>().unwrap();
+            let (result, _calls, bytes) =
+                allocation::measure(|| crate::pickle::_unpickle(py, payload));
+            assert!(result.is_err(), "{name}: expected refusal");
+            // Never copy the 4 MB or 32 MB payload buffers before rejecting.
+            let ceiling = if name == "over_budget_columns" { 2 * 1024 * 1024 } else { 256 * 1024 };
+            assert!(
+                bytes < ceiling,
+                "{name}: refusal allocated {bytes} bytes (ceiling {ceiling})"
+            );
+            eprintln!("unpickle refusal {name}: {bytes} Rust heap bytes");
+        }
+    });
+}

@@ -614,3 +614,92 @@ def test_sweep_other_pickle_admission_entries():
         volas_rs._unpickle({**st, 'computed': [st['computed'][0], dict(st['computed'][0])]})
     with pytest.raises(ValueError, match=f'{NOT_OWN}: the cached column "ema:9"'):
         volas_rs._unpickle({**st, 'computed': [dict(st['computed'][0], name='ema:9')]})
+
+
+class _FakeUnpickle:
+    def __init__(self, state):
+        self._state = state
+
+    def __reduce__(self):
+        return (volas_rs._unpickle, (self._state,))
+
+
+@pytest.mark.parametrize(('names', 'canonical'), [
+    (['ma:2', 'ma: 2'], 'ma:2'),
+    (['ema:2', 'EMA:02'], 'ema:2'),
+    (['macd', 'MACD'], 'macd'),
+])
+def test_row_unpickle_refuses_conflicting_directive_identity_names(names, canonical):
+    df = DataFrame({'ma:2': [1.0, 2.0], 'close': [3.0, 4.0]})
+    df_state = state_of(df)
+    row_state = state_of(df.iloc[0])
+
+    with pytest.raises(ValueError) as df_err:
+        volas_rs._unpickle({**df_state, 'names': names})
+    with pytest.raises(ValueError) as row_err:
+        pickle.loads(pickle.dumps(_FakeUnpickle({**row_state, 'names': names})))
+
+    assert str(row_err.value) == str(df_err.value)
+    assert f"both own directive identity '{canonical}'" in str(row_err.value)
+
+    # A legal Row carrying a single directive-shaped column name still round-trips.
+    legal = pickle.loads(pickle.dumps(df.iloc[0]))
+    assert legal.to_dict() == {'ma:2': 1.0, 'close': 3.0}
+    assert legal['MA:2'] == 1.0
+
+
+def test_columns_and_computed_require_real_sequences():
+    empty_state = state_of(DataFrame({}))
+    one_col_state = state_of(DataFrame({'close': [1.0, 2.0]}))
+    empty_row_state = state_of(DataFrame({}, index=[0]).iloc[0])
+
+    for bad in ('', {}, set(), iter([])):
+        with pytest.raises(TypeError):
+            volas_rs._unpickle({**empty_state, 'columns': bad})
+        with pytest.raises(TypeError):
+            volas_rs._unpickle({**empty_state, 'computed': bad})
+        with pytest.raises(TypeError):
+            volas_rs._unpickle({**empty_row_state, 'columns': bad})
+
+    for bad in ('', {}, set()):
+        with pytest.raises(TypeError):
+            pickle.loads(pickle.dumps(_FakeUnpickle({**one_col_state, 'computed': bad})))
+
+    # time_frame.cumulators and window.declared also go through shared sequence admission.
+    tf_st = state_of(tf_frame())
+    with pytest.raises(TypeError):
+        volas_rs._unpickle({**tf_st, 'time_frame': {**tf_st['time_frame'], 'cumulators': ''}})
+    win_st = state_of(windowed())
+    with pytest.raises(TypeError):
+        volas_rs._unpickle({**win_st, 'window': {**win_st['window'], 'declared': ''}})
+
+
+def test_computed_stage_one_bounds_to_frame_columns_without_draining():
+    st = state_of(DataFrame({'close': [1.0, 2.0]}))
+
+    class CountingSeq:
+        def __init__(self, items):
+            self._items = items
+            self.reads = 0
+
+        def __getitem__(self, idx):
+            self.reads += 1
+            return self._items[idx]
+
+    bogus = CountingSeq([{'name': f'bogus_{i}'} for i in range(500)])
+    with pytest.raises(ValueError, match=f'{NOT_OWN}: the cached column "bogus_0"'):
+        volas_rs._unpickle({**st, 'computed': bogus})
+    assert bogus.reads == 1
+
+    # Cross-version frames also stop on the first bogus entry rather than draining.
+    bogus_cross = CountingSeq([{'name': f'bogus_{i}'} for i in range(500)])
+    with pytest.raises(ValueError, match=f'{NOT_OWN}: the cached column "bogus_0"'):
+        volas_rs._unpickle({**st, 'volas': '0.0.1', 'computed': bogus_cross})
+    assert bogus_cross.reads == 1
+
+    # Duplicate real column stops on the second item.
+    dups = CountingSeq([{'name': 'close'}, {'name': 'close'}, {'name': 'bogus_2'}])
+    with pytest.raises(ValueError, match=f'{NOT_OWN}: the cached column "close"'):
+        volas_rs._unpickle({**st, 'computed': dups})
+    assert dups.reads == 2
+

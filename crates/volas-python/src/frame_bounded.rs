@@ -102,6 +102,41 @@ impl WindowState {
     pub(crate) fn window_and_margin(&self) -> usize {
         self.window + self.lookback // fits: at most `capacity`
     }
+
+    /// A restored retention ([`WindowState::restored`]) as the frame's own — what
+    /// [`bound`](PyDataFrame::bound) and the drops keep true of a windowed frame: every
+    /// cached column reads no more rows than the margin holds, every declared column is
+    /// cached, and the rows held are below the drop bound. Anything else is a `ValueError`.
+    pub(crate) fn admit_restored<'a>(
+        &self,
+        height: usize,
+        cached: impl IntoIterator<Item = (&'a str, &'a Ast)>,
+        is_computed: impl Fn(&str) -> bool,
+    ) -> PyResult<()> {
+        let refuse = |why: String| PyValueError::new_err(format!("the window state is not the frame's own: {why}"));
+        for (name, node) in cached {
+            let lookback = PyDataFrame::kept_margin(node);
+            if lookback > self.lookback {
+                return Err(refuse(format!(
+                    "it keeps {} rows before each row (max_lookback), and the cached column '{name}' reads {lookback}",
+                    self.lookback
+                )));
+            }
+        }
+        let mut seen = std::collections::HashSet::with_capacity(self.declared.len());
+        for name in &self.declared {
+            if !is_computed(name) {
+                return Err(refuse(format!("it declares '{name}', which is no cached column")));
+            }
+            if !seen.insert(name.as_str()) {
+                return Err(refuse(format!("it declares '{name}' twice")));
+            }
+        }
+        if height >= self.bound {
+            return Err(refuse(format!("it holds {height} rows, at or past its drop bound of {}", self.bound)));
+        }
+        Ok(())
+    }
 }
 
 /// A windowed frame's construction arguments, validated: its retention and the declared
@@ -240,38 +275,6 @@ impl PyDataFrame {
              DataFrame. Rename the data column — df.rename(columns={{'{canonical}': \
              '{canonical}_data'}}) — or declare another directive."
         )))
-    }
-
-    /// A restored retention ([`WindowState::restored`]) as the frame's own — what
-    /// [`bound`](Self::bound) and the drops keep true of a windowed frame: every cached
-    /// column reads no more rows than the margin holds, every declared column is cached,
-    /// and the rows held are below the drop bound. Anything else is a `ValueError`.
-    pub(crate) fn admit_restored_window(&self) -> PyResult<()> {
-        let Some(w) = &self.window else { return Ok(()) };
-        let refuse = |why: String| PyValueError::new_err(format!("the window state is not the frame's own: {why}"));
-        for name in self.inner.names().iter().filter(|n| self.inner.is_computed(n)) {
-            let directive = self.inner.computed_directive(name).expect("a cached column");
-            let lookback = Self::kept_margin(bound_directive(directive));
-            if lookback > w.lookback {
-                return Err(refuse(format!(
-                    "it keeps {} rows before each row (max_lookback), and the cached column '{name}' reads {lookback}",
-                    w.lookback
-                )));
-            }
-        }
-        let mut seen = std::collections::HashSet::with_capacity(w.declared.len());
-        for name in &w.declared {
-            if !self.inner.is_computed(name) {
-                return Err(refuse(format!("it declares '{name}', which is no cached column")));
-            }
-            if !seen.insert(name.as_str()) {
-                return Err(refuse(format!("it declares '{name}' twice")));
-            }
-        }
-        if self.inner.height() >= w.bound {
-            return Err(refuse(format!("it holds {} rows, at or past its drop bound of {}", self.inner.height(), w.bound)));
-        }
-        Ok(())
     }
 
     /// `node` (spelled `text`) reads no more rows than the bounded margin holds.

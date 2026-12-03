@@ -442,3 +442,5 @@ fn volas_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
 mod numpy_export;
 mod pandas;
 mod pickle;
+mod pickle_admit;
+mod pickle_continuation;
