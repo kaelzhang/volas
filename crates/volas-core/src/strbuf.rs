@@ -249,22 +249,31 @@ impl StrBuffer {
     ///
     /// # Panics
     ///
-    /// When the data cannot grow; the cells are then unchanged — the room for the new
-    /// bytes is won before the old ones are dropped, so no write can fail half-way (the
-    /// end offset's write cannot unwind).
+    /// When a buffer cannot grow or be copied; the cells are then unchanged. Both
+    /// buffers are made writable at the rewritten cell before any byte changes, and the
+    /// only write that can still grow — the bytes past the old cell — comes first and
+    /// leaves the old cell in place; the rest are writes no view but this one can see.
+    /// The data is shortened last, so the end it gives back to other views is never
+    /// one this rewrite still has to win.
     pub fn set_last(&mut self, s: &str) {
         let n = self.len();
         if n == 0 {
             return;
         }
         let start = self.offsets.as_slice()[n - 1] as usize;
-        if let Err(error) = self.data.try_reserve_from(start, s.len().saturating_sub(self.data.len() - start)) {
+        let (kept, grown) = s.as_bytes().split_at(s.len().min(self.data.len() - start));
+        if let Err(error) = self.offsets.try_reserve_from(n, 0) {
             panic!("{error}");
         }
-        self.data.truncate(start);
-        self.data.extend_from_slice(s.as_bytes());
-        let end = self.data.len() as i64;
-        self.offsets.put(n, end);
+        if let Err(error) = self.data.try_reserve_from(start, grown.len()) {
+            panic!("{error}");
+        }
+        if !grown.is_empty() {
+            self.data.extend_from_slice(grown);
+        }
+        self.data.tail_mut(start)[..kept.len()].copy_from_slice(kept);
+        self.data.truncate(start + s.len());
+        self.offsets.put(n, (start + s.len()) as i64);
     }
 }
 

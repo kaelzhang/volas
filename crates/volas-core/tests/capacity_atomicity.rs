@@ -215,3 +215,60 @@ fn a_string_append_whose_offsets_cannot_grow_panics_and_keeps_whole_cells() {
     cells.extend(["cd"]);
     assert_eq!(cells.get(cells.len() - 1), "cd");
 }
+
+/// A rewrite of the last cell of a string buffer a snapshot shares copies the shared
+/// offsets before any byte changes: when that copy is refused the rewrite unwinds
+/// with every cell (its own and the snapshot's) as before — shorter or longer, ASCII
+/// or not — instead of leaving the last offset past the data or inside a character.
+#[test]
+fn a_shared_last_string_rewrite_whose_offsets_cannot_copy_panics_and_keeps_the_cells() {
+    use volas_core::StrBuffer;
+    for (old, new) in [("a".repeat(10), "x"), ("aa".into(), "a中")] {
+        // 8192 cells: the offsets copy is 65544 bytes, the only refused size.
+        let cells_before: Vec<String> = std::iter::repeat_n("b".to_string(), 8191).chain([old]).collect();
+        let mut cells = StrBuffer::from_vec(cells_before.clone());
+        let snapshot = cells.clone();
+        FAIL_LARGE.with(|n| n.set(1));
+        let rewritten = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cells.set_last(new)));
+        let remaining = FAIL_LARGE.with(|n| n.replace(0));
+        assert_eq!(remaining, 0, "the offsets copy must use the allocator");
+        let message = *rewritten.unwrap_err().downcast::<String>().unwrap();
+        assert!(message.contains("cannot reserve column growth"), "{message}");
+        let (offsets, data) = cells.buffers();
+        assert_eq!(offsets.as_slice().last().copied(), Some(data.len() as i64));
+        assert_eq!(cells.to_vec(), cells_before);
+        assert_eq!(snapshot.to_vec(), cells_before);
+        // The refused rewrite left nothing half-done: it succeeds once memory allows.
+        cells.set_last(new);
+        assert_eq!(cells.get(8191), new);
+        assert_eq!(snapshot.to_vec(), cells_before);
+    }
+}
+
+/// Two views of a string buffer whose last cell is empty both end where its bytes
+/// do, so the sibling can win that end first (replayed in order, no timing). The
+/// rewrite then needs a copy of its data; when that copy is refused it unwinds with
+/// both views' cells as before, and it rewrites once memory allows.
+#[test]
+fn a_last_string_rewrite_after_a_sibling_wins_the_end_panics_and_keeps_both_views() {
+    use volas_core::StrBuffer;
+    let mut cells = StrBuffer::from_vec(vec!["a".repeat(40_000)]);
+    cells.extend(["a".repeat(30_000), String::new()]);
+    let before = cells.to_vec();
+    let mut sibling = cells.clone();
+    sibling.extend(["d"]);
+    FAIL_LARGE.with(|n| n.set(1));
+    let rewritten = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cells.set_last("cc")));
+    let remaining = FAIL_LARGE.with(|n| n.replace(0));
+    assert_eq!(remaining, 0, "the data copy must use the allocator");
+    let message = *rewritten.unwrap_err().downcast::<String>().unwrap();
+    assert!(message.contains("cannot reserve column growth"), "{message}");
+    let (offsets, data) = cells.buffers();
+    assert_eq!(offsets.as_slice().last().copied(), Some(data.len() as i64));
+    assert_eq!(cells.to_vec(), before);
+    assert_eq!(sibling.get(3), "d");
+    cells.set_last("cc");
+    assert_eq!(cells.get(2), "cc");
+    assert_eq!(sibling.to_vec()[..3], before[..]);
+    assert_eq!(sibling.get(3), "d");
+}

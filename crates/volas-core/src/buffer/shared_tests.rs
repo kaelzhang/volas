@@ -147,6 +147,29 @@ fn of_two_views_at_the_end_one_appends_in_place_and_the_other_copies() {
     assert_eq!((b.as_slice(), b.as_ptr()), (&[1.0, 20.0][..], at));
 }
 
+/// Two views at one length, replayed step by step (no timing): a truncation gives
+/// the end back, so a sibling at the new length wins it and the shortened view's
+/// next append copies even though it reserved room before it shortened. A rewrite
+/// that must not allocate after its first write therefore shortens last
+/// (`StrBuffer::set_last`).
+#[test]
+fn a_truncation_gives_the_end_to_a_sibling_at_its_new_length() {
+    let mut a = roomy(&[1.0, 2.0], 8);
+    let at = a.as_ptr();
+    let mut b = a.clone();
+    a.append(&[3.0, 4.0]);
+    a.try_reserve_from(2, 2).unwrap();
+    assert!(a.is_reserved_from(2, 2));
+    a.truncate(2);
+    b.append(&[5.0, 6.0]);
+    assert_eq!((b.as_slice(), b.as_ptr()), (&[1.0, 2.0, 5.0, 6.0][..], at));
+    assert!(!a.is_reserved_from(2, 2), "the reservation went with the end");
+    a.append(&[7.0, 8.0]);
+    assert_ne!(a.as_ptr(), at);
+    assert_eq!(a.as_slice(), &[1.0, 2.0, 7.0, 8.0]);
+    assert_eq!(b.as_slice(), &[1.0, 2.0, 5.0, 6.0]);
+}
+
 #[test]
 fn growth_past_the_capacity_reallocates_alone_and_copies_when_shared() {
     let mut alone = roomy(&[1.0, 2.0], 2);
