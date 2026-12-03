@@ -291,7 +291,7 @@ def _exact_trix3(close):
 
 
 def test_kcw_signed_ema_and_cross_scale_paths():
-    # F79-L1-1: negative EMA state must pass |ema| to DecayScale selection.
+    # A negative EMA state must pass |ema| to DecayScale selection.
     neg = [-2.0**600] * 3 + [2.0**-1000, 1.0]
     neg_data = {'high': neg, 'low': neg, 'close': neg}
     assert_all_paths(neg_data, 'kcw:3,1,2', _exact_kcw(neg, neg, neg, 3, 1, 2), splits=(3, 4), exact_bits=True)
@@ -306,7 +306,7 @@ def test_kcw_signed_ema_and_cross_scale_paths():
 
 
 def test_trix_scale_change_preserves_prior_denominator_at_all_boundaries():
-    # F79-L1-2: non-zero subnormal prior, prior rounding up to MIN_POSITIVE,
+    # A non-zero subnormal prior, a prior rounding up to MIN_POSITIVE,
     # prior flushing to zero (finite ratio), and genuinely zero prior.
     subnormal_prior = [2.0**-1022] * 7 + [0.0] * 60 + [2.0**-600]
     subnormal_ref = _exact_trix3(subnormal_prior)
@@ -328,7 +328,7 @@ def test_trix_scale_change_preserves_prior_denominator_at_all_boundaries():
 
 
 def test_ppo_scale_mismatch_preserves_subnormal_base_rounding_to_min_positive():
-    # Same root cause as F79-L1-2: slow EMA at scale 512 rounds up to MIN_POSITIVE if converted down.
+    # Same root cause: the slow EMA at scale 512 rounds up to MIN_POSITIVE if converted down.
     close = [2.0**-1022] * 3 + [2.0**-1022 - 2.0**-1074]
     cq = [Fraction.from_float(v) for v in close]
     slow = fraction_ema(cq, 3)[-1]
@@ -337,7 +337,7 @@ def test_ppo_scale_mismatch_preserves_subnormal_base_rounding_to_min_positive():
 
 
 def test_smi_d_one_after_overflow_preserves_subnormal_midpoint():
-    # Pass-87 F2: d == 1 scale-down exit must select scale from input magnitude, not hard-code PLAIN.
+    # With d == 1 the scale-down exit must select the scale from the input magnitude, not hard-code PLAIN.
     pos = {'high': [1e308, 5e-324, 5e-324], 'low': [-1e308, 0.0, 0.0], 'close': [0.0, 5e-324, 5e-324]}
     assert_all_paths(pos, 'stoch_momentum:1,1', {0: 0.0, 1: 100.0, 2: 100.0}, splits=(1, 2), exact_bits=True)
 

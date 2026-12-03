@@ -1,5 +1,5 @@
-"""Purpose-built regression tests for seeded name indexing (F1), indexed
-name-membership checks (F2), and unified equivalent-spelling lookups (M-1)."""
+"""Purpose-built regression tests for seeded name indexing, indexed
+name-membership checks, and unified equivalent-spelling lookups."""
 
 from __future__ import annotations
 
