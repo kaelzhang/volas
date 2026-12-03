@@ -15,6 +15,10 @@ A resume at the length has an empty tail. The state and its history must
 still meet the indicator's requirements, including when the current row is
 missing.
 
+Directive chains publish a before-last cursor only when at least one row
+precedes the last row. Recursive `mavp` can recover a newly requested stage
+from the available prefix when given an admitted state.
+
 Raw batch continuations return `Option<Vec<f64>>`. This includes the EMA
 family (EMA, SMMA, DEMA, TEMA, T3, TRIX and MACD), ASI, EFI, NVI and PVI.
 An invalid position, input shape, period or encoded state can return `None`.

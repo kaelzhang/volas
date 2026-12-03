@@ -43,3 +43,11 @@ fn every_command_publishes_safe_short_history_states() {
         }
     }
 }
+
+#[test]
+fn a_single_row_chain_publishes_no_state_before_its_first_row() {
+    let node = parse("ema:3@(ema:2)").unwrap();
+    let (_, after, before) = execute_with_states(&frame(1), &node).unwrap();
+    assert!(volas_directive::exec::admits_state(&node, &after.unwrap()));
+    assert!(before.is_none(), "published an empty chain cursor: {before:?}");
+}

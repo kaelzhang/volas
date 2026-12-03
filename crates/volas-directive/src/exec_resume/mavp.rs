@@ -406,37 +406,39 @@ impl Mavp {
         let mut seen = decode_state_count(state[0])?;
         let mut words = state.to_vec();
         let mut scratch = vec![0.0; stride - 1];
-        for (row, &request) in (from..).zip(periods.get(from..real.len())?) {
-            let x = real[row];
-            let want = (seen >= self.lookback).then(|| self.period(request)).flatten();
-            let mut value = if want == Some(1) { x + 0.0 } else { f64::NAN };
-            let (head, entries) = words.split_at_mut(at);
-            let tail = &mut head[HEADER..];
-            if let Some(last) = tail.len().checked_sub(1) {
-                tail.copy_within(1.., 0);
-                tail[last] = x;
-            }
-            let mut found = false;
-            for entry in entries.chunks_exact_mut(stride) {
-                let period = decode_state_count(entry[0].abs())?;
-                if period < 2 || period < self.lo || period > self.hi { return None; }
-                let stage = self.stage(period);
-                if seen < self.start(stage) { continue; }
-                let held = tail.len().checked_sub(stage.carried_inputs())?;
-                let v = stage.step_over(&entry[1..], &tail[held..], &mut scratch)?;
-                entry[1..].copy_from_slice(&scratch);
-                if want == Some(period) {
-                    value = v;
-                    entry[0] = period as f64;
-                    found = true;
+        append_atomically(out, |out| {
+            for (row, &request) in (from..).zip(periods.get(from..real.len())?) {
+                let x = real[row];
+                let want = (seen >= self.lookback).then(|| self.period(request)).flatten();
+                let mut value = if want == Some(1) { x + 0.0 } else { f64::NAN };
+                let (head, entries) = words.split_at_mut(at);
+                let tail = &mut head[HEADER..];
+                if let Some(last) = tail.len().checked_sub(1) {
+                    tail.copy_within(1.., 0);
+                    tail[last] = x;
                 }
+                let mut found = false;
+                for entry in entries.chunks_exact_mut(stride) {
+                    let period = decode_state_count(entry[0].abs())?;
+                    if period < 2 || period < self.lo || period > self.hi { return None; }
+                    let stage = self.stage(period);
+                    if seen < self.start(stage) { continue; }
+                    let held = tail.len().checked_sub(stage.carried_inputs())?;
+                    let v = stage.step_over(&entry[1..], &tail[held..], &mut scratch)?;
+                    entry[1..].copy_from_slice(&scratch);
+                    if want == Some(period) {
+                        value = v;
+                        entry[0] = period as f64;
+                        found = true;
+                    }
+                }
+                if want.is_some_and(|p| p != 1) && !found { return None; }
+                out.push(value);
+                seen += 1;
             }
-            if want.is_some_and(|p| p != 1) && !found { return None; }
-            out.push(value);
-            seen += 1;
-        }
-        words[0] = seen as f64;
-        Some(words)
+            words[0] = seen as f64;
+            Some(words)
+        })
     }
 
     pub(super) fn pass(&self, real: &[f64], periods: &[f64], origin: usize, marks: &[usize]) -> Option<KernelPass> {
@@ -507,16 +509,18 @@ impl Mavp {
         let mut seen = state[0] as usize; // admitted: a count
         let width = MaStage::new(self.hi, self.matype)?.state_len();
         let mut next = state.to_vec();
-        for (row, &requested) in (from..).zip(periods.get(from..real.len())?) {
-            let want = if seen >= self.lookback { ind::mavp_period(requested, self.lo, self.hi) } else { None };
-            let value = if let Some(period) = want {
-                self.finite_value(real, origin, (row, seen), period, width, &mut next)?
-            } else { f64::NAN };
-            out.push(value);
-            seen += 1;
-        }
-        next[0] = seen as f64;
-        Some(next)
+        append_atomically(out, |out| {
+            for (row, &requested) in (from..).zip(periods.get(from..real.len())?) {
+                let want = if seen >= self.lookback { ind::mavp_period(requested, self.lo, self.hi) } else { None };
+                let value = if let Some(period) = want {
+                    self.finite_value(real, origin, (row, seen), period, width, &mut next)?
+                } else { f64::NAN };
+                out.push(value);
+                seen += 1;
+            }
+            next[0] = seen as f64;
+            Some(next)
+        })
     }
 
     /// Only the requested stage advances. A dormant finite stage can restart
@@ -564,9 +568,47 @@ impl Mavp {
     }
 }
 
+// Each row can decline after earlier rows have appended values. The kernel owns
+// that whole append and leaves the caller's prefix bit-for-bit intact on refusal.
+fn append_atomically<T>(out: &mut Vec<f64>, append: impl FnOnce(&mut Vec<f64>) -> Option<T>) -> Option<T> {
+    let at = out.len();
+    let result = append(out);
+    if result.is_none() { out.truncate(at); }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_declined_recursive_resume_keeps_earlier_output_words() {
+        let mavp = Mavp::new(&[2, 3, 1].map(ArgValue::Usize));
+        let real: Vec<_> = (1..=10).map(f64::from).collect();
+        let mut periods = vec![2.0; real.len()];
+        let from = real.len() - 2;
+        periods[from + 1] = 3.0;
+        let state = mavp.pass(&real[..from], &periods[..from], 0, &[]).unwrap().after;
+        let mut out = vec![-0.0, 42.0];
+        assert!(mavp.resume(&real, &periods, 0, &state, from, &mut out).is_none());
+        assert_eq!(out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), [(-0.0_f64).to_bits(), 42.0_f64.to_bits()]);
+    }
+
+    #[test]
+    fn a_declined_finite_resume_keeps_earlier_output_words() {
+        let mavp = Mavp::new(&[2, 3, 0].map(ArgValue::Usize));
+        let real: Vec<_> = (1..=10).map(f64::from).collect();
+        let mut periods = vec![2.0; real.len()];
+        periods[5] = 3.0;
+        let from = real.len() - 2;
+        periods[from + 1] = 3.0;
+        let mut state = mavp.pass(&real[..from], &periods[..from], 0, &[]).unwrap().after;
+        let stride = 2 + mavp.stage(3).state_len();
+        state[2 + stride] = real.len() as f64;
+        let mut out = vec![-0.0, 42.0];
+        assert!(mavp.resume(&real, &periods, 0, &state, from, &mut out).is_none());
+        assert_eq!(out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), [(-0.0_f64).to_bits(), 42.0_f64.to_bits()]);
+    }
 
     #[test]
     fn finite_mavp_checkpoints_keep_only_periods_selected_before_the_mark() {
