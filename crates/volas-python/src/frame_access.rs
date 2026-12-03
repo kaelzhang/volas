@@ -38,43 +38,9 @@ struct Computed {
     anchors: Vec<volas_core::Checkpoint>,
 }
 
-/// A value assigned to a whole column as the one cell it names, when it is a scalar —
-/// classified by its Python type, never by whether it converts to a number: a Python
-/// `int` / `float` / `bool` / `str` (an int an exact int64), a NumPy scalar
-/// (`np.generic`, keeping its width: `np.int32` an int32 column) or a 0-d array (its
-/// one element, likewise), an instant (a `Timestamp` / `datetime` / `date`: a
-/// datetime column) or a missing value (`None` / `volas.NA`: a float64 column of
-/// `NaN`, the dtype a column of no present value has). An array (any dimension but
-/// 0), a list or a tuple is a sequence of values: `None`.
+/// A value assigned to a whole column as a broadcast scalar, through [`CellScalar`].
 fn scalar_cell(value: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
-    use pyo3::types::{PyBool, PyDate, PyFloat, PyInt, PyList, PyString};
-    let py = value.py();
-    if value.is_instance_of::<PyBool>()
-        || value.is_instance_of::<PyInt>()
-        || value.is_instance_of::<PyFloat>()
-        || value.is_instance_of::<PyString>()
-        || value.is_instance_of::<PyDate>()
-        || value.extract::<PyRef<PyTimestamp>>().is_ok()
-        || value.is_none()
-        || value.is(na(py).bind(py))
-    {
-        return pyany_to_column(&PyList::new(py, [value])?.into_any()).map(Some);
-    }
-    if crate::array_like::is_array(value)? {
-        return Ok(None);
-    }
-    // a 0-d array or a NumPy scalar: one value, read as NumPy holds it
-    if crate::array_like::numpy_dtype(value)?.is_some() {
-        let np = py.import("numpy")?;
-        // Reshape a MaskedArray before coercion so the column owner sees its mask.
-        let one = if let Some(ma) = crate::coerce::numpy_ma(value)? {
-            ma.getattr("MaskedArray")?.call_method1("reshape", (value, 1))?
-        } else {
-            np.call_method1("asarray", (value,))?.call_method1("reshape", (1,))?
-        };
-        return pyany_to_column(&one).map(Some);
-    }
-    Ok(None)
+    CellScalar::broadcast_cell(value)
 }
 
 #[pymethods]

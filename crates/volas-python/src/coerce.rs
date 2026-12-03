@@ -437,6 +437,36 @@ pub(crate) fn datetime_unit_of(s: &str) -> Option<&'static str> {
     }
 }
 
+/// The single column-cast dtype owner shared by `Series.astype`, `DataFrame.astype`,
+/// and `DataFrame(..., dtype=...)`: datetime targets carry their epoch unit so
+/// numeric columns scale by unit while text / datetime columns parse or pass through.
+#[derive(Clone, Copy)]
+pub(crate) enum CastTarget {
+    Datetime(&'static str),
+    DType(DType),
+}
+
+impl CastTarget {
+    pub(crate) fn parse(s: &str) -> PyResult<Self> {
+        match datetime_unit_of(s) {
+            Some(unit) => Ok(Self::Datetime(unit)),
+            None => Ok(Self::DType(parse_dtype(s)?)),
+        }
+    }
+
+    pub(crate) fn cast(self, col: &Column) -> PyResult<Column> {
+        match self {
+            Self::Datetime(unit) => match col.view() {
+                volas_core::ColumnView::Datetime(_) | volas_core::ColumnView::Str(_, _) => {
+                    col.to_datetime().map_err(pyerr)
+                }
+                _ => col.epoch_to_datetime(unit).map_err(pyerr),
+            },
+            Self::DType(dt) => col.cast(dt).map_err(pyerr),
+        }
+    }
+}
+
 /// The NumPy mask API for a genuine MaskedArray, including `np.ma.masked`.
 pub(crate) fn numpy_ma<'py>(v: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyModule>>> {
     if !v.is_instance_of::<PyUntypedArray>() || v.is_exact_instance_of::<PyUntypedArray>() {
@@ -627,9 +657,9 @@ fn infer_list_column(list: &Bound<'_, PyList>) -> PyResult<Option<Column>> {
             return Ok(Some(Column::bool(vv)));
         }
     }
-    if let Some(vv) = applies(sequence_items::<i64>(v, "int64 values"))? {
+    if let Some(vv) = applies(sequence_items::<crate::cell_scalar::ListInt>(v, "int64 values"))? {
         if !vv.is_empty() {
-            return Ok(Some(Column::i64(vv)));
+            return Ok(Some(Column::i64(vv.into_iter().map(|x| x.0).collect())));
         }
     }
     // Values with NO exact volas representation must error, never silently
@@ -664,9 +694,9 @@ fn infer_list_column(list: &Bound<'_, PyList>) -> PyResult<Option<Column>> {
             return Ok(Some(Column::bool_from_options(vv)));
         }
     }
-    if let Some(vv) = applies(sequence_items::<Option<i64>>(v, "int64 values"))? {
+    if let Some(vv) = applies(sequence_items::<Option<crate::cell_scalar::ListInt>>(v, "int64 values"))? {
         if vv.iter().any(Option::is_some) {
-            return Ok(Some(Column::i64_from_options(vv)));
+            return Ok(Some(Column::i64_from_options(vv.into_iter().map(|x| x.map(|i| i.0)))));
         }
     }
     if let Some(vv) = applies(sequence_items::<Option<f64>>(v, "float64 values"))? {
@@ -833,7 +863,7 @@ pub(crate) fn no_timedelta_dtype() -> PyErr {
 }
 
 /// The error for an integer past int64 (volas has no uint64 / big-int dtype).
-fn int64_overflow() -> PyErr {
+pub(crate) fn int64_overflow() -> PyErr {
     PyOverflowError::new_err(
         "integer does not fit int64 (volas has no uint64); pass floats explicitly \
          if lossy float64 is acceptable",
@@ -844,7 +874,7 @@ fn column_rank_error() -> PyErr {
     PyTypeError::new_err("column values must be a 1-D array")
 }
 
-fn column_value_error() -> PyErr {
+pub(crate) fn column_value_error() -> PyErr {
     PyTypeError::new_err(
         "column values must be a 1-D numeric array, a list of numbers, or a list of strings",
     )

@@ -30,8 +30,9 @@ pub(crate) fn slice_series(s: &Series, slice: &Bound<'_, PySlice>) -> PyResult<P
 /// [`require_aligned`]); volas never silently aligns by label.
 /// The right-hand operand of a Series arithmetic op as a length-aligned column.
 /// A Series must share the index; a scalar broadcasts with a *type-based* dtype
-/// (Python `int`/`bool` -> i64, `float` -> f64) so `int_series + 2 -> int64` but
-/// `+ 2.0 -> float64`, matching pandas. Anything else is unsupported.
+/// (Python `bool` / `np.bool_` -> bool, `int` -> i64, `float` -> f64) so
+/// `bool_series + True -> bool` and `int_series + 2 -> int64` but `+ 2.0 -> float64`,
+/// matching pandas. Anything else is unsupported.
 pub(crate) fn series_rhs_col(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<Column> {
     if let Some(o) = borrowed::<PySeries>(other)? {
         require_aligned(s.index(), o.inner.index())?;
@@ -45,10 +46,11 @@ pub(crate) fn series_rhs_col(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<C
         // A missing operand propagates with the Series' dtype.
         return Ok(Column::na_of(s.data().dtype(), s.len()));
     }
+    if let Some(b) = scalar.bool_value() {
+        return Ok(Column::bool(vec![b; s.len()]));
+    }
     let other = scalar.numeric_operand()?;
-    if let Some(b) = applies(other.extract::<bool>())? {
-        Ok(Column::i64(vec![b as i64; s.len()]))
-    } else if let Some(i) = applies(other.extract::<i64>())? {
+    if let Some(i) = applies(other.extract::<i64>())? {
         Ok(Column::i64(vec![i; s.len()]))
     } else if let Some(x) = applies(other.extract::<f64>())? {
         if other.is_exact_instance_of::<pyo3::types::PyFloat>() {
@@ -361,11 +363,11 @@ impl<'a, 'py> FillScalar<'a, 'py> {
         if crate::array_like::is_array(value)? {
             return Err(invalid()?);
         }
-        let kind = if let Ok(text) = value.extract::<String>() {
-            FillKind::Text(text)
+        let kind = if scalar.is_text() {
+            FillKind::Text(value.extract::<String>()?)
         } else if scalar.is_instant() {
             FillKind::Instant
-        } else if let Some(b) = applies(value.extract::<bool>())? {
+        } else if let Some(b) = scalar.bool_value() {
             FillKind::Bool(b)
         } else if let Some(i) = applies(value.extract::<i64>())? {
             FillKind::Int(i)
@@ -432,11 +434,11 @@ pub(crate) fn series_logical(s: &Series, other: &Bound<'_, PyAny>, op: BoolOp) -
         if scalar.is_na()? {
             // A missing scalar supplies the unknown truth value in Kleene logic.
             Column::na_of(DType::Bool, n)
+        } else if let Some(b) = scalar.bool_value() {
+            Column::bool(vec![b; n])
         } else {
             let value = scalar.numeric_operand()?;
-            if let Some(b) = applies(value.extract::<bool>())? {
-                Column::bool(vec![b; n])
-            } else if let Some(x) = applies(value.extract::<f64>())? {
+            if let Some(x) = applies(value.extract::<f64>())? {
                 Column::bool(vec![x != 0.0; n])
             } else {
                 return Err(PyTypeError::new_err("unsupported operand for a Series logical op"));

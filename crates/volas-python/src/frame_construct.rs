@@ -367,15 +367,18 @@ impl PyDataFrame {
                 }
             }
         };
-        // `dtype=` casts every column to a single dtype (pandas `DataFrame(data,
-        // dtype=...)`), e.g. dtype='float32'.
+        // `dtype=` casts every column through the same dtype owner as `astype`.
         let df = match dtype {
             None => df,
             Some(dt_str) => {
-                let dt = parse_dtype(dt_str)?;
+                let target = CastTarget::parse(dt_str)?;
                 // a new series: its data columns cast (a cached one is not carried)
-                let mapping = df.data_names().into_iter().map(|n| (n, dt)).collect();
-                df.astype(&mapping).map_err(pyerr)?
+                let mut out = df.select(&df.data_names()).map_err(pyerr)?;
+                for name in out.names().to_vec() {
+                    let converted = target.cast(out.column(&name).map_err(pyerr)?)?;
+                    out.set_column(&name, converted).map_err(pyerr)?;
+                }
+                out
             }
         };
         // Re-labelled or re-typed rows of a time-frame frame are bars that the open

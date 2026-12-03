@@ -1,7 +1,6 @@
 //! `Series` element-wise transforms + missing-value handling (cumulatives, shift,
 //! fillna/ffill, clip/round/rank, the math/trig functions, rolling/ewm, where/mask).
 
-use volas_core::ColumnView;
 use std::sync::Arc;
 
 use pyo3::exceptions::PyValueError;
@@ -318,18 +317,7 @@ impl PySeries {
     /// Cast to a dtype (`'float64'` / `'int64'` / `'bool'` / `'str'` /
     /// `'datetime64[ns]'` / ...), pandas `astype`.
     pub(crate) fn astype(&self, dtype: &str) -> PyResult<PySeries> {
-        let col = if let Some(unit) = datetime_unit_of(dtype) {
-            match self.inner.data().view() {
-                ColumnView::Datetime(_) | ColumnView::Str(_, _) => {
-                    self.inner.data().to_datetime().map_err(pyerr)?
-                }
-                _ => self.inner.data().epoch_to_datetime(unit).map_err(pyerr)?,
-            }
-        } else {
-            self.inner.data()
-                .cast(parse_dtype(dtype)?)
-                .map_err(pyerr)?
-        };
+        let col = CastTarget::parse(dtype)?.cast(self.inner.data())?;
         Ok(PySeries {
             inner: Series::new(self.inner.name().map(str::to_owned), col, Arc::clone(self.inner.index())).map_err(pyerr)?,
         })
