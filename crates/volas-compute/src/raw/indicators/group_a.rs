@@ -106,19 +106,36 @@ pub fn dpo(close: &[f64], n: usize, origin: usize) -> Vec<f64> {
 
 /// Batch computation with terminal-state publication.
 pub fn dpo_pass<S: crate::pass::StateSink>(close: &[f64], n: usize, origin: usize, states: &mut S) -> Vec<f64> {
-    let sma = kernels::sma_pass(close, n, origin, states);
+    let len = close.len();
+    if n == 0 || n > len || (S::CAPTURE && origin.checked_add(len).is_none()) {
+        return vec![f64::NAN; len];
+    }
     let shift = n / 2 + 1;
-    (0..close.len())
-        .map(|i| if i >= shift { dpo_value(close[i - shift], sma[i], shift < n) } else { f64::NAN })
-        .collect()
+    let mut slide = Slide::<1>::at(origin);
+    let mut out = Vec::with_capacity(len);
+    let mut from = 0;
+    while from < len {
+        let end = states.next_end(from + 1, len);
+        out.extend((from..end).map(|i| dpo_row(&mut slide, close, n, shift, i)));
+        states.record(end - 1, len, |out| slide.append_state(out));
+        from = end;
+    }
+    out
 }
 
-/// One row of [`dpo`]: the displaced price less the average. With `n < 3` the displaced
-/// price lies before the averaged window (`averaged` is false), which then does not
-/// carry its missing value: the term rule does.
-#[inline(always)]
-fn dpo_value(displaced: f64, sma: f64, averaged: bool) -> f64 {
-    if averaged { displaced - sma } else { missing::term(&[displaced], displaced - sma) }
+/// One row of [`dpo`]: the displaced price less the unrounded window mean.
+fn dpo_row(slide: &mut Slide<1>, close: &[f64], n: usize, shift: usize, row: usize) -> f64 {
+    use crate::guard::{Order, Window};
+    match slide.row(Order::AddDrop, n, row, |j| {
+        let x = close[j];
+        ([x], !missing::is_missing(x))
+    }) {
+        Window::Partial | Window::Bad => f64::NAN,
+        Window::Sums([sum]) if row >= shift => {
+            crate::range::centered::value_minus_mean(close[row - shift], &sum, n, &close[row + 1 - n..=row])
+        }
+        Window::Sums(_) => f64::NAN,
+    }
 }
 
 /// CMF Chaikin Money Flow: `sum_n(MFV) / sum_n(volume)`, `MFV = ((C-L)-(H-C))/(H-L) * V`
@@ -607,9 +624,14 @@ pub fn dpo_state(close: &[f64], n: usize, origin: usize) -> Option<Vec<f64>> {
 
 /// One row of [`dpo`] at `row`, from `state` into `next`.
 pub fn dpo_step(close: &[f64], n: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    let sma = super::ma_step(close, n, 0, row, state, next)?;
-    let shift = n / 2 + 1;
-    Some(if row >= shift { dpo_value(close[row - shift], sma, shift < n) } else { f64::NAN })
+    if n == 0 || row >= close.len() || next.len() != kernels::SMA_STATE {
+        return None;
+    }
+    let mut slide = Slide::<1>::from_state(state)?
+        .counting(crate::guard::Order::AddDrop, n, row, |j| !missing::is_missing(close[j]))?;
+    let value = dpo_row(&mut slide, close, n, n / 2 + 1, row);
+    slide.write_state(next);
+    Some(value)
 }
 
 /// KST's four `(rate-of-change period, SMA period)` pairs.

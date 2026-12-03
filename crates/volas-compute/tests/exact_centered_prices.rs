@@ -1,0 +1,300 @@
+//! Exact differences from local price midpoints, typical prices, and sliding means.
+//! Each test pins one narrow-range or cancellation case with hand-built data and
+//! verifies bitwise parity across batch, bounded, captured-state, and step paths.
+
+use volas_compute::pass::States;
+use volas_compute::raw::indicators as ind;
+use volas_core::missing::InputFact;
+
+fn assert_bits_eq(label: &str, actual: &[f64], expected: &[f64]) {
+    assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
+    for (i, (&got, &want)) in actual.iter().zip(expected).enumerate() {
+        if want.is_nan() {
+            assert!(got.is_nan(), "{label}[{i}]: expected NaN, got {got}");
+        } else {
+            assert_eq!(got.to_bits(), want.to_bits(), "{label}[{i}]: got {got} != {want}");
+        }
+    }
+}
+
+#[test]
+fn smi_preserves_midpoint_residual_on_one_ulp_range() {
+    let low = 1.0_f64;
+    let high = low.next_up();
+    let highs = [high; 8];
+    let lows = [low; 8];
+
+    for (close_val, expected) in [(high, 100.0_f64), (low, -100.0_f64)] {
+        let closes = [close_val; 8];
+        for (d, signal) in [(1, None), (3, None), (1, Some(3))] {
+            let full = ind::stoch_momentum_pass(&highs, &lows, &closes, 1, d, signal, &mut ());
+            let mut states = States::default();
+            let bounded = ind::stoch_momentum_pass_with(&highs, &lows, &closes, 1, d, signal, true, &mut states);
+            assert_eq!(full[7], expected, "close={close_val} d={d} signal={signal:?}");
+            assert_bits_eq("smi bounded vs full", &bounded, &full);
+
+            let split = 4;
+            let state = ind::stoch_momentum_final_state(&highs[..split], &lows[..split], &closes[..split], 1, d, signal).unwrap();
+            let mut resumed = Vec::new();
+            ind::stoch_momentum_resume(&highs, &lows, &closes, 1, d, signal, split, &state, &mut resumed).unwrap();
+            assert_bits_eq("smi resumed vs full", &resumed, &full[split..]);
+        }
+    }
+}
+
+#[test]
+fn smi_preserves_opposite_rounding_direction_negative_mirror_and_signal_transition() {
+    let u = f64::EPSILON;
+    // Sum rounds up: (1 + u) + (1 + 2u) = 2 + 3u -> rounds to 2 + 4u.
+    let lo_up = 1.0 + u;
+    let hi_up = 1.0 + 2.0 * u;
+    assert_eq!(ind::stoch_momentum(&[hi_up; 4], &[lo_up; 4], &[hi_up; 4], 1, 1)[3], 100.0);
+    assert_eq!(ind::stoch_momentum(&[hi_up; 4], &[lo_up; 4], &[lo_up; 4], 1, 1)[3], -100.0);
+
+    // Negative mirror around -1.0.
+    let lo_neg = -(1.0 + u);
+    let hi_neg = -1.0;
+    assert_eq!(ind::stoch_momentum(&[hi_neg; 4], &[lo_neg; 4], &[hi_neg; 4], 1, 1)[3], 100.0);
+    assert_eq!(ind::stoch_momentum(&[hi_neg; 4], &[lo_neg; 4], &[lo_neg; 4], 1, 1)[3], -100.0);
+
+    // Narrow 1-ULP bars followed by a wide centred bar: signal line must be [nan, nan, 100, 50].
+    let h = 1.0_f64.next_up();
+    let highs = [h, h, h, 2.0];
+    let lows = [1.0, 1.0, 1.0, 0.0];
+    let closes = [h, h, h, 1.0];
+    let sig = ind::stoch_momentum_signal(&highs, &lows, &closes, 1, 1, 3);
+    assert!(sig[0].is_nan() && sig[1].is_nan());
+    assert_eq!(sig[2], 100.0);
+    assert_eq!(sig[3], 50.0);
+
+    // Wide-range close near midpoint: (close - low) loses low bits unless midpoint residual is kept.
+    let h_wide = 64.0 + 2.0_f64.powi(-46);
+    let l_wide = 2.0_f64.powi(-48);
+    let c_wide = 32.0 + 2.0_f64.powi(-47);
+    // Exact 2C - H - L = -2^-48; SMI = -2^-48 / (64 + 2^-46 - 2^-48) * 100.
+    let want = (-2.0_f64.powi(-48) / (h_wide - l_wide)) * 100.0;
+    let got = ind::stoch_momentum(&[h_wide; 4], &[l_wide; 4], &[c_wide; 4], 1, 1)[3];
+    assert!((got - want).abs() <= want.abs() * 1e-14, "got={got}, want={want}");
+
+    // Extreme magnitudes: 2^600, 2^-600, and MAX / next_down(MAX).
+    for (lo, hi) in [
+        (2.0_f64.powi(600), 2.0_f64.powi(600).next_up()),
+        (2.0_f64.powi(-600), 2.0_f64.powi(-600).next_up()),
+        (f64::MAX.next_down(), f64::MAX),
+    ] {
+        assert_eq!(ind::stoch_momentum(&[hi; 4], &[lo; 4], &[hi; 4], 1, 1)[3], 100.0);
+        assert_eq!(ind::stoch_momentum(&[hi; 4], &[lo; 4], &[lo; 4], 1, 1)[3], -100.0);
+    }
+}
+
+#[test]
+fn cci_avoids_typical_price_rounding_distortion_on_narrow_and_extreme_ranges() {
+    let u = f64::EPSILON;
+    // Strictly linear typical prices: [1, 1 + u/3, 1 + 2u/3, 1 + u] -> exact CCI:3 is [nan, nan, 100, 100].
+    let high = [1.0, 1.0 + u, 1.0 + u, 1.0 + u];
+    let low = [1.0, 1.0, 1.0 + u, 1.0 + u];
+    let close = [1.0, 1.0, 1.0, 1.0 + u];
+
+    let full = ind::cci(&high, &low, &close, 3, 0);
+    let bounded = ind::cci_pass_with(&high, &low, &close, 3, 0, true, &mut ());
+    assert!(full[0].is_nan() && full[1].is_nan());
+    assert_eq!(full[2], 100.0);
+    assert_eq!(full[3], 100.0);
+    assert_bits_eq("cci bounded vs full", &bounded, &full);
+
+    let mut state = ind::cci_state(&high[..2], &low[..2], &close[..2], 3, 0).unwrap();
+    let mut next = state.clone();
+    for (row, &expected) in full.iter().enumerate().skip(2) {
+        let got = ind::cci_step(&high, &low, &close, 3, row, &state, &mut next).unwrap();
+        assert_eq!(got.to_bits(), expected.to_bits(), "cci step row {row}");
+        std::mem::swap(&mut state, &mut next);
+    }
+
+    // Single-ULP step [3, 3+u, 3+u] -> exact CCI:3 = 50.0 (rounded H+L+C also loses +u at 3.0).
+    let step_cci = ind::cci(&[1.0, 1.0 + u, 1.0 + u], &[1.0; 3], &[1.0; 3], 3, 0);
+    assert_eq!(step_cci[2], 50.0);
+
+    // Distinct H/L/C bars with identical typical sum (num == 0, sum_dev == 0) -> exact 0.0.
+    let same_sum = ind::cci(&[1.0 + u, 1.0 + 2.0 * u], &[1.0 + u, 1.0], &[1.0, 1.0], 2, 0);
+    assert_eq!(same_sum[1].to_bits(), 0.0_f64.to_bits());
+
+    // Mixed-sign cancellation bar where naive (H + L + C) loses the middle term.
+    let mix = ind::cci(&[1e16, 1e16, 1e16], &[1.0, 2.0, 3.0], &[-1e16, -1e16, -1e16], 3, 0);
+    assert_eq!(mix[2], 100.0);
+
+    // Same linear construction at 1e308 scale.
+    let base = 1e308_f64;
+    let hi = base.next_up();
+    let big_cci = ind::cci(&[base, hi, hi, hi], &[base, base, hi, hi], &[base, base, base, hi], 3, 0);
+    assert_eq!(big_cci[2], 100.0);
+    assert_eq!(big_cci[3], 100.0);
+}
+
+#[test]
+fn mfi_preserves_exact_typical_price_direction_on_narrow_and_extreme_ranges() {
+    let u = f64::EPSILON;
+    // Bar 1 rises by +u/3 with volume 1e6; bar 2 falls by -2u/3 with volume 1.
+    let high = [1.0 + u; 3];
+    let low = [1.0 + u, 1.0 + u, 1.0];
+    let close = [1.0, 1.0 + u, 1.0];
+    let volume = [1.0, 1e6, 1.0];
+
+    let full = ind::mfi(&high, &low, &close, &volume, 2, 0);
+    let banded = ind::mfi_pass_with(&high, &low, &close, &volume, 2, 0, Some(InputFact::WithinBand), &mut ());
+    assert!(full[0].is_nan() && full[1].is_nan());
+    assert!((full[2] - 99.9999000001).abs() < 1e-10, "mfi={}", full[2]);
+    assert_bits_eq("mfi banded vs full", &banded, &full);
+
+    let state = ind::mfi_state(&high[..2], &low[..2], &close[..2], &volume[..2], 2, 0).unwrap();
+    let mut next = state.clone();
+    let step = ind::mfi_step(&high, &low, &close, &volume, 2, 2, &state, &mut next).unwrap();
+    assert_eq!(step.to_bits(), full[2].to_bits());
+
+    // Exact sum falls (3 + 2u -> 3 + 1.5u) while rounded typical price rises (1.0 -> 1.0 + u).
+    let flip = ind::mfi(
+        &[1.0 + u, 1.0 + 2.0 * u],
+        &[1.0, 1.0],
+        &[1.0 + u, 1.0 - 0.5 * u],
+        &[1.0, 10.0],
+        1,
+        0,
+    );
+    assert_eq!(flip[1], 0.0, "strictly falling sum must count as negative flow");
+
+    // Equal exact sums (both 3 + 2u) with different rounded typical prices must be flat (0.0).
+    let equal = ind::mfi(
+        &[1.0 + u, 1.0 + 2.0 * u],
+        &[1.0, 1.0],
+        &[1.0 + u, 1.0],
+        &[1.0, 10.0],
+        1,
+        0,
+    );
+    assert_eq!(equal[1], 0.0, "equal exact sums must be flat");
+
+    // Same rising/falling construction at 1e308 scale, plus an overflowing window with a flat bar.
+    let base = 1e308_f64;
+    let hi = base.next_up();
+    let big = ind::mfi(&[hi; 3], &[hi, hi, base], &[base, hi, base], &volume, 2, 0);
+    assert!((big[2] - 99.9999000001).abs() < 1e-10, "big mfi={}", big[2]);
+    let big_flat = ind::mfi(&[hi; 3], &[hi; 3], &[base, hi, hi], &[1.0, 1e6, 1e6], 2, 0);
+    assert_eq!(big_flat[2], 100.0);
+
+    // Mixed-sign cancellation bars where naive (H + L + C) loses the middle term.
+    let mix = ind::mfi(&[1e17; 4], &[3.0, 6.0, 9.0, 12.0], &[-1e17; 4], &[10.0; 4], 2, 0);
+    let mix_banded = ind::mfi_pass_with(&[1e17; 4], &[3.0, 6.0, 9.0, 12.0], &[-1e17; 4], &[10.0; 4], 2, 0, Some(InputFact::WithinBand), &mut ());
+    assert_eq!(mix[2], 100.0);
+    assert_eq!(mix[3], 100.0);
+    assert_bits_eq("mfi mixed-sign banded vs full", &mix_banded, &mix);
+}
+
+#[test]
+fn emv_avoids_midpoint_rounding_before_bar_to_bar_difference() {
+    let u = f64::EPSILON;
+    let high = [1.0, 1.0 + u, 1.0 + 2.0 * u];
+    let low = [1.0, 1.0, 1.0 + u];
+    let volume = [1.0; 3];
+    // Bar 1: distance = +u/2, range = u, box = 1e-8 / u -> term = 0.5 * 1e8 * u^2.
+    // Bar 2: distance = +u,   range = u, box = 1e-8 / u -> term = 1.0 * 1e8 * u^2.
+    let want1 = 0.5 * 1e8 * u * u;
+    let want2 = 1e8 * u * u;
+
+    let full = ind::emv(&high, &low, &volume, 1, 0);
+    let banded = ind::emv_pass_with(&high, &low, &volume, 1, 0, Some(InputFact::WithinBand), &mut ());
+    assert!(full[0].is_nan());
+    assert!((full[1] - want1).abs() <= want1 * 1e-14, "bar1 got={} want={want1}", full[1]);
+    assert!((full[2] - want2).abs() <= want2 * 1e-14, "bar2 got={} want={want2}", full[2]);
+    assert_bits_eq("emv banded vs full", &banded, &full);
+
+    let mut state = ind::emv_state(&high[..1], &low[..1], &volume[..1], 1, 0).unwrap();
+    let mut next = state.clone();
+    for (row, &expected) in full.iter().enumerate().skip(1) {
+        let got = ind::emv_step(&high, &low, &volume, 1, row, &state, &mut next).unwrap();
+        assert_eq!(got.to_bits(), expected.to_bits(), "emv step row {row}");
+        std::mem::swap(&mut state, &mut next);
+    }
+
+    // Four-term cancellation across large opposite-signed components:
+    // 2^-45 is representable at -156.0, yet 100.0 - (-156.0 + 2^-45) rounds to 256.0.
+    // Exact (2^60 + 100) - ((2^60 + 256) + (-156 + 2^-45)) = -2^-45 -> distance = -2^-46.
+    let big = 2.0_f64.powi(60);
+    let tiny = 2.0_f64.powi(-45);
+    let cancel_h = [big + 256.0, big];
+    let cancel_l = [-156.0 + tiny, 100.0];
+    let cancel_v = [1e8, 1e8];
+    let cancel = ind::emv(&cancel_h, &cancel_l, &cancel_v, 1, 0);
+    let want_cancel = -(0.5 * tiny) * (big - 100.0);
+    assert!((cancel[1] - want_cancel).abs() <= want_cancel.abs() * 1e-12, "got={} want={want_cancel}", cancel[1]);
+}
+
+#[test]
+fn ttm_squeeze_momentum_preserves_nested_midpoint_and_sma_residuals() {
+    let u = f64::EPSILON;
+
+    // Case 1: close at low of 1-ULP range -> exact delta = -u/4.
+    let sq1 = ind::ttm_squeeze_momentum(&[1.0 + u; 6], &[1.0; 6], &[1.0; 6], 3, 0);
+    let sq1_b = ind::ttm_squeeze_momentum_with(&[1.0 + u; 6], &[1.0; 6], &[1.0; 6], 3, 0, true);
+    assert_eq!(sq1[5], -0.25 * u);
+    assert_bits_eq("ttm_squeeze1 bounded", &sq1_b, &sq1);
+
+    // Case 2: close at high of 1-ULP range -> exact delta = +u/4.
+    let sq2 = ind::ttm_squeeze_momentum(&[1.0 + u; 6], &[1.0; 6], &[1.0 + u; 6], 3, 0);
+    let sq2_b = ind::ttm_squeeze_momentum_with(&[1.0 + u; 6], &[1.0; 6], &[1.0 + u; 6], 3, 0, true);
+    assert_eq!(sq2[5], 0.25 * u);
+    assert_bits_eq("ttm_squeeze2 bounded", &sq2_b, &sq2);
+
+    // Case 3: flat HH/LL with 1-ULP SMA residual -> exact linreg values [-5u/6, +u/6].
+    let sq3 = ind::ttm_squeeze_momentum(
+        &[1.0 + u; 6],
+        &[1.0 + u; 6],
+        &[1.0, 1.0, 1.0 + u, 1.0, 1.0, 1.0 + u],
+        3,
+        0,
+    );
+    assert!((sq3[4] - (-5.0 / 6.0 * u)).abs() <= u * 1e-14, "sq3[4]={}", sq3[4]);
+    assert!((sq3[5] - (1.0 / 6.0 * u)).abs() <= u * 1e-14, "sq3[5]={}", sq3[5]);
+
+    // Case 4: midpoint deviation (-1) cancels SMA deviation (+1 - 2u):
+    // mid = 5, SMA = (2 + 4u + 4)/2 = 3 + 2u, outer sum 5 + (3 + 2u) rounds to 8 -> exact delta = -u.
+    let sq4 = ind::ttm_squeeze_momentum(&[9.0; 3], &[1.0; 3], &[4.0, 2.0 + 4.0 * u, 4.0], 2, 0);
+    assert_eq!(sq4[2], -u, "sq4[2]={}", sq4[2]);
+
+    // Missing high propagates NaN through the wide residual path even when close is finite;
+    // an all-missing series yields all NaNs.
+    let sq_nan = ind::ttm_squeeze_momentum(&[1.0, f64::NAN, 1.0, 1.0], &[1.0; 4], &[1.0; 4], 2, 0);
+    assert!(sq_nan[1].is_nan() && sq_nan[2].is_nan());
+    assert!(ind::ttm_squeeze_momentum(&[f64::NAN; 4], &[f64::NAN; 4], &[f64::NAN; 4], 2, 0)
+        .iter().all(|x| x.is_nan()));
+
+    // Bounded path re-anchors when a three-scale window overflows two-word compensation.
+    let spike = [1e35, 1e20, 1.3, 2.7, 3.1, 4.9];
+    let sq_spike_b = ind::ttm_squeeze_momentum_with(&spike, &spike, &spike, 3, 0, true);
+    let sq_spike = ind::ttm_squeeze_momentum(&spike, &spike, &spike, 3, 0);
+    assert_bits_eq("ttm_squeeze bounded reanchor", &sq_spike_b, &sq_spike);
+
+    // Overflowing delta recovers via lowered exact regression.
+    let m = f64::MAX;
+    let sq_wide = ind::ttm_squeeze_momentum(&[-m; 4], &[-m; 4], &[-m, m, -m, m], 2, 0);
+    assert!(sq_wide[2].is_finite() || sq_wide[2].is_infinite());
+    assert!(sq_wide[3].is_infinite() && sq_wide[3].is_sign_positive());
+}
+
+#[test]
+fn dpo_preserves_sma_rounding_residual_in_displaced_difference() {
+    let u = f64::EPSILON;
+    assert!(ind::dpo(&[1.0, 2.0], 0, 0).iter().all(|x| x.is_nan()));
+    assert!(ind::dpo(&[1.0, 2.0], 5, 0).iter().all(|x| x.is_nan()));
+    for (close, want) in [
+        ([1.0, 1.0, 1.0 + u], -u / 3.0),
+        ([1.0 + u, 1.0, 1.0], 2.0 * u / 3.0),
+    ] {
+        let full = ind::dpo(&close, 3, 0);
+        assert!(full[0].is_nan() && full[1].is_nan());
+        assert!((full[2] - want).abs() <= want.abs() * 1e-14, "dpo got={} want={want}", full[2]);
+
+        let state = ind::dpo_state(&close[..2], 3, 0).unwrap();
+        let mut next = state.clone();
+        let step = ind::dpo_step(&close, 3, 2, &state, &mut next).unwrap();
+        assert_eq!(step.to_bits(), full[2].to_bits());
+    }
+}

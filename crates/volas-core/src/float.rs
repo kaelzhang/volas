@@ -532,12 +532,20 @@ impl WideSum {
         sum
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    pub(super) fn is_negative(&self) -> bool {
+    pub fn is_negative(&self) -> bool {
         self.0.last().is_some_and(|word| word.is_negative())
+    }
+
+    pub fn cmp_zero(&self) -> std::cmp::Ordering {
+        match self.0.last() {
+            None => std::cmp::Ordering::Equal,
+            Some(word) if word.is_negative() => std::cmp::Ordering::Less,
+            Some(_) => std::cmp::Ordering::Greater,
+        }
     }
 
     pub(super) fn is_positive(&self) -> bool {
@@ -548,12 +556,20 @@ impl WideSum {
         self.0.last().map_or(0.0, |word| 1.0_f64.copysign(word.significand))
     }
 
-    pub(super) fn negated(&self) -> Self {
+    pub fn negated(&self) -> Self {
         let mut out = Self::default();
         for &word in &*self.0 {
             out.0.push(word.negated());
         }
         out
+    }
+
+    /// Accumulate `|other|` without rounding its expansion.
+    pub fn add_abs(&mut self, other: &Self) {
+        let neg = other.is_negative();
+        for &word in &*other.0 {
+            self.add(if neg { word.negated() } else { word });
+        }
     }
 
     pub fn of(value: f64) -> Self {

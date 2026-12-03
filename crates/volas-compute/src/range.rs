@@ -37,6 +37,7 @@
 
 use volas_core::float::{Exact, Wide, shift, wide_average, wide_mean};
 
+pub(crate) mod centered;
 pub(crate) mod decay;
 #[cfg(test)]
 use volas_core::float::exponent;

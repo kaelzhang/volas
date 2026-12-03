@@ -13,20 +13,17 @@ pub fn ttm_squeeze_momentum(high: &[f64], low: &[f64], close: &[f64], n: usize, 
 pub fn ttm_squeeze_momentum_with(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize, bounded: bool) -> Vec<f64> {
     if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     let len = high.len();
-    if origin.checked_add(len).is_none() { return vec![f64::NAN; len]; }
+    if n == 0 || n > len || origin.checked_add(len).is_none() { return vec![f64::NAN; len]; }
     let hh = ind::hhv(high, n);
     let ll = ind::llv(low, n);
-    let sma = ind::ma(close, n, origin);
-    let warmup = n.saturating_sub(1).min(len);
-    let (mut delta, start, bounded) = if bounded && n >= 2 && warmup < len {
-        let (close, ll, sma) = (&close[..len], &ll[..len], &sma[..len]);
-        let delta = crate::range::compose_rows(len, warmup, |i| squeeze_delta(close[i], hh[i], ll[i], sma[i]));
+    let warmup = n - 1;
+    let (mut delta, start, bounded) = if bounded && n >= 2 {
         // Extrema and means stay within the prices' 2^400 bound. The difference
         // can reach 2^401, still inside the regression's arithmetic range:
         // even its cubic-in-period numerator stays below 2^600 on 64-bit hosts.
-        (delta, warmup, true)
+        (squeeze_delta_bounded(close, &hh, &ll, n), warmup, true)
     } else {
-        squeeze_delta_checked(close, &hh, &ll, &sma, warmup)
+        squeeze_delta_checked(close, &hh, &ll, n, origin)
     };
     if start < len {
         let rows = &delta[start..];
@@ -34,8 +31,9 @@ pub fn ttm_squeeze_momentum_with(high: &[f64], low: &[f64], close: &[f64], n: us
         if !bounded && rows.iter().any(|x| x.is_infinite()) {
             repair_regression(&mut sub, rows, n, origin + start, |j| {
                 let i = start + j;
-                let center = range::midpoint(range::midpoint(hh[i], ll[i]), sma[i]);
-                range::lower(close[i]) - range::lower(center)
+                range::centered::value_minus_midpoint_mean_wide(
+                    close[i], hh[i], ll[i], n, &close[i + 1 - n..=i], -64,
+                )
             });
         }
         delta[start..].copy_from_slice(&sub);
@@ -46,7 +44,6 @@ pub fn ttm_squeeze_momentum_with(high: &[f64], low: &[f64], close: &[f64], n: us
 #[cold]
 #[inline(never)]
 fn repair_regression(out: &mut [f64], delta: &[f64], n: usize, origin: usize, wide_delta: impl Fn(usize) -> f64) {
-    if n == 0 { return; }
     let mut window = Vec::with_capacity(n.min(out.len()));
     let mut last_wide = None;
     for (i, value) in out.iter_mut().enumerate() {
@@ -62,21 +59,52 @@ fn repair_regression(out: &mut [f64], delta: &[f64], n: usize, origin: usize, wi
     }
 }
 
-#[inline(always)]
-fn squeeze_delta(close: f64, high: f64, low: f64, sma: f64) -> f64 {
-    close - ((high + low) * 0.5 + sma) * 0.5
+fn squeeze_delta_bounded(close: &[f64], hh: &[f64], ll: &[f64], n: usize) -> Vec<f64> {
+    use crate::accum::Csum;
+    let len = close.len();
+    let (hh, ll) = (&hh[..len], &ll[..len]);
+    let mut sum = Csum::default();
+    for &x in &close[..n - 1] {
+        sum.add(x);
+    }
+    range::compose_rows(len, n - 1, |i| {
+        sum.add(close[i]);
+        if i >= n {
+            sum.sub(close[i - n]);
+        }
+        if !sum.is_exact() {
+            sum = Csum::of(close[i + 1 - n..=i].iter().copied());
+        }
+        range::centered::value_minus_midpoint_mean(close[i], hh[i], ll[i], &sum, n, &close[i + 1 - n..=i])
+    })
 }
 
 #[cold]
 #[inline(never)]
-fn squeeze_delta_checked(close: &[f64], hh: &[f64], ll: &[f64], sma: &[f64], warmup: usize) -> (Vec<f64>, usize, bool) {
-    let (delta, maximum) = crate::range::compose_top(hh.len(), warmup,
-        |i| squeeze_delta(close[i], hh[i], ll[i], sma[i]),
-        |i| close[i] - crate::range::midpoint(crate::range::midpoint(hh[i], ll[i]), sma[i]));
+fn squeeze_delta_checked(close: &[f64], hh: &[f64], ll: &[f64], n: usize, origin: usize) -> (Vec<f64>, usize, bool) {
+    use crate::guard::{Order, Slide, Window};
+    let len = close.len();
+    let mut slide = Slide::<1>::at(origin);
+    let mut maximum = 0_u64;
+    let delta: Vec<f64> = (0..len).map(|i| {
+        match slide.row(Order::AddDrop, n, i, |j| {
+            let x = close[j];
+            ([x], !crate::missing::is_missing(x))
+        }) {
+            Window::Partial | Window::Bad => f64::NAN,
+            Window::Sums([sum]) => {
+                let value = range::centered::value_minus_midpoint_mean(
+                    close[i], hh[i], ll[i], &sum, n, &close[i + 1 - n..=i],
+                );
+                maximum = maximum.max(value.abs().to_bits());
+                value
+            }
+        }
+    }).collect();
     // Missing inputs can extend the leading NaN run. Linear regression starts
     // at the first available difference, at its original absolute position.
-    let start = delta.iter().position(|x| !x.is_nan()).unwrap_or(delta.len());
-    (delta, start, maximum <= volas_core::missing::INPUT_MAGNITUDE_LIMIT)
+    let start = delta.iter().position(|x| !x.is_nan()).unwrap_or(len);
+    (delta, start, maximum <= volas_core::missing::INPUT_MAGNITUDE_LIMIT.to_bits())
 }
 
 /// TTM Squeeze on/off: `1.0` when the Bollinger Bands (n, `bb_mult`·σ) sit inside the Keltner

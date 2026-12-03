@@ -175,9 +175,13 @@ the series' own positions, on a slice as on the full frame.
 Whole-column, short-window and exponentially weighted central statistics keep
 the mean's low word when forming each deviation. For `[1, 1, nextafter(1, +inf)]`,
 the mean lies a third of a float64 step above `1`. That offset contributes to
-skewness, variance, EWM moments and both the numerator and the mean absolute
-deviation used by `cci`. Long windows center their power, product or ordered
-prefix sums before rounding.
+skewness, variance, EWM moments, `dpo`, `ttm_squeeze`, and both the numerator
+and the mean absolute deviation used by `cci`. `cci` and `mfi` also preserve
+exact triple sums `H + L + C` without prematurely rounding `(H + L + C) / 3`
+when window deviations or adjacent typical prices lie within rounding error,
+and `stoch_momentum`, `emv` and `ttm_squeeze` keep midpoint residuals before
+subtracting. Long windows center their power, product or ordered prefix sums
+before rounding.
 
 `var`, `stddev`, `boll`, `hv`, `correl`, `beta` and the `linearreg` family take each
 window's spread from **shifted data**; the window API's `var()` / `std()` / `sem()` from
@@ -331,8 +335,10 @@ every magnitude a float holds, on every path:
     their own values and form those that are not finite again from the operands scaled
     by `2⁻⁶⁴` (an exact scaling) and scaled back by their degree;
   - a *price midpoint* uses `(a + b) / 2` while the sum fits, and `a / 2 + b / 2` if
-    it overflows. This applies to the Ichimoku lines, Donchian, MIDPOINT and MIDPRICE,
-    and to the price midpoints within EMV, SMI, Supertrend and TTM Squeeze;
+    it overflows. This applies to the Ichimoku lines, Donchian, MIDPOINT, MIDPRICE
+    and Supertrend. Indicators that subtract or difference price midpoints (SMI,
+    EMV and TTM Squeeze) keep the midpoint's rounding residual through the
+    difference and recover overflowing or cancelling sums in an exact expansion;
   - BOP forms price differences at their original scale. CHOP uses the original
     range and rereads true ranges when their mean is subnormal or rounded to zero,
     including when the input prices have a known upper magnitude bound.
