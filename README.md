@@ -256,7 +256,9 @@ and operations that require row storage raise `MemoryError` if it cannot be rese
 A length an input declares without memory behind it — a `range`, a zero-stride NumPy
 array, a class's `__len__`, a pickle state — is never reserved on trust: storage past
 the host's physical memory raises `MemoryError` naming its bytes before anything is
-allocated.
+allocated. This holds for what Python or NumPy would expand on volas's behalf too (a
+sequence listed as cells, an `object` array's values, a masked array's mask), and a
+string is charged with the text it holds.
 
 Arrow imports borrow matching buffers by default (`copy=False`) when they can
 borrow the input as one chunk. Multi-batch tables and layouts that require

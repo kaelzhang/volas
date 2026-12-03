@@ -581,11 +581,12 @@ impl PyTimestamp {
     ) -> PyResult<Py<PyAny>> {
         use pyo3::basic::CompareOp::{Eq, Ne};
         let np = py.import("numpy")?;
-        if other.is_instance(&np.getattr("ndarray")?)? {
+        // a NumPy array by NumPy's own type check — never by its `__class__`
+        if let Ok(array) = other.cast::<numpy::PyUntypedArray>() {
             if crate::coerce::numpy_ma(other)?.is_some() {
                 return Ok(py.NotImplemented()); // the masked array owns its mask
             }
-            return self.compare_array(py, &np, other, op);
+            return self.compare_array(py, &np, array, op);
         }
         let (order, aware) = if let Some((ns, aware)) = comparable_instant(other)? {
             (i128::from(self.ns).cmp(&ns), aware)
@@ -898,14 +899,17 @@ impl PyTimestamp {
     /// operand: a `datetime64` array compares on its unit grid (an aware Timestamp against that naive array is
     /// all-unequal, and ordering raises `TypeError`); an `object` array compares
     /// each element with this Timestamp; any other array is all-unequal, and its
-    /// ordering is left to NumPy.
+    /// ordering is left to NumPy. The array is read as its base `ndarray` — its shape,
+    /// dtype and values as NumPy holds them — so a subclass (`np.matrix`, an override of
+    /// `dtype`, `shape` or `__array_ufunc__`) never decides the result, a plain `ndarray`.
     fn compare_array(
         &self,
         py: Python<'_>,
         np: &Bound<'_, PyModule>,
-        other: &Bound<'_, PyAny>,
+        array: &Bound<'_, numpy::PyUntypedArray>,
         op: pyo3::basic::CompareOp,
     ) -> PyResult<Py<PyAny>> {
+        use numpy::{PyArrayDescrMethods, PyUntypedArrayMethods};
         use pyo3::basic::CompareOp::*;
         let (name, cmp) = match op {
             Lt => ("lt", CmpOp::Lt),
@@ -915,37 +919,40 @@ impl PyTimestamp {
             Gt => ("gt", CmpOp::Gt),
             Ge => ("ge", CmpOp::Ge),
         };
-        let shape = other.getattr("shape")?;
+        let base = crate::coerce::base_ndarray(array.as_any())?;
+        let shape = pyo3::types::PyTuple::new(py, array.shape())?;
+        // the cells NumPy flattens (a copy, unless contiguous) are admitted first
+        let cells = Some(array.shape().iter().product());
         let fill = |value: bool| -> PyResult<Py<PyAny>> {
             let fun = if value { "ones" } else { "zeros" };
             Ok(np.call_method1(fun, (&shape, np.getattr("bool_")?))?.unbind())
         };
-        let kind: String = other.getattr("dtype")?.getattr("kind")?.extract()?;
         let operator = py.import("operator")?;
-        match kind.as_str() {
-            "M" if self.tz.is_aware() => match op {
+        match array.dtype().kind() {
+            b'M' if self.tz.is_aware() => match op {
                 Eq => fill(false),
                 Ne => fill(true),
                 _ => Err(PyTypeError::new_err("Cannot compare tz-naive and tz-aware timestamps")),
             },
-            "M" => {
-                use numpy::{IntoPyArray, PyUntypedArray, PyUntypedArrayMethods};
-                let array = other.cast::<PyUntypedArray>()?;
+            b'M' => {
+                use numpy::IntoPyArray;
                 let (unit, count) = crate::coerce::numpy_time_dtype(array.dtype().as_any())?;
                 if (unit == "ns" && count == 1) || unit == "generic" {
-                    return Ok(operator.call_method1(name, (self.to_numpy(py)?, other))?.unbind());
+                    return Ok(operator.call_method1(name, (self.to_numpy(py)?, &base))?.unbind());
                 }
                 let grid = datetime::Datetime64Comparison::new(self.ns, &unit, count).map_err(pyerr)?;
                 let counts = crate::coerce::numpy_time_counts(array)?;
+                crate::sequence::admit_cells(cells, 8, "NumPy values")?;
                 let flat = crate::coerce::ndarray_method(&counts, "ravel", &[], None)?;
                 let raw = crate::coerce::numpy_input::<i64>(&flat)?
                     .ok_or_else(|| PyTypeError::new_err("datetime64 counts must read as a flat int64 array"))?;
                 let cells = grid.compare_values(raw.values(), cmp);
                 Ok(cells.into_pyarray(py).call_method1("reshape", (&shape,))?.unbind())
             }
-            "O" => {
+            b'O' => {
                 let me = Py::new(py, PyTimestamp { ns: self.ns, tz: self.tz.clone() })?;
-                let flat = crate::coerce::ndarray_method(&crate::coerce::base_ndarray(other)?, "ravel", &[], None)?;
+                crate::sequence::admit_cells(cells, crate::sequence::LIST_SLOT, "NumPy values")?;
+                let flat = crate::coerce::ndarray_method(&base, "ravel", &[], None)?;
                 let cells = flat
                     .try_iter()?
                     .map(|x| operator.call_method1(name, (&me, x?))?.is_truthy())

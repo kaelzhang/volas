@@ -38,7 +38,14 @@ pub fn repeat_rows<T: Copy>(value: T, count: usize, storage: &'static str) -> Re
 /// memory ([`host_memory`]), never left to allocator failure. `storage` names them.
 #[inline]
 pub fn admit_storage<T>(count: usize, storage: &str) -> Result<()> {
-    let bytes = count as u128 * std::mem::size_of::<T>() as u128;
+    admit_bytes(count, count as u128 * std::mem::size_of::<T>() as u128, storage)
+}
+
+/// [`admit_storage`]'s rule for `count` items whose cost is not one `size_of` each: an
+/// item that holds memory past its slot (a string's text, a masked cell's flag) is
+/// charged `bytes` in all, so what is admitted is what will be held.
+#[inline]
+pub fn admit_bytes(count: usize, bytes: u128, storage: &str) -> Result<()> {
     if bytes <= u128::from(host_memory()) { Ok(()) } else { Err(over_host(count, storage, bytes)) }
 }
 
@@ -78,5 +85,9 @@ mod tests {
         assert!(matches!(reserve_rows::<u64>(words + 1, "words"), Err(VolasError::Memory(m)) if m.contains("physical memory")));
         assert!(matches!(repeat_rows(0u64, words + 1, "words"), Err(VolasError::Memory(_))));
         assert_eq!(reserve_rows::<u64>(3, "words").unwrap().capacity(), 3);
+        // items charged by the bytes they hold, past their slots
+        assert!(admit_bytes(1, u128::from(host), "names").is_ok());
+        let error = admit_bytes(1, u128::from(host) + 1, "names").unwrap_err();
+        assert_eq!(error, VolasError::Memory(format!("cannot reserve 1 names: {} bytes exceed the host's physical memory of {host} bytes", u128::from(host) + 1)));
     }
 }

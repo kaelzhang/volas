@@ -462,15 +462,21 @@ pub(crate) fn position_list(key: &Bound<'_, PyAny>) -> PyResult<Option<Vec<isize
             return Ok(Some(positions));
         }
     }
-    let Some(items) = applies(crate::sequence::sequence_items::<Bound<'_, PyAny>>(key, "row positions"))? else { return Ok(None) };
-    let mut positions = volas_core::reserve_rows(items.len(), "row positions").map_err(crate::pyerr)?;
-    for item in &items {
-        match position_key(item)? {
-            Some(i) => positions.push(i),
-            None => return Ok(None),
-        }
-    }
-    Ok(Some(positions))
+    // Each item is converted as it is read: no Python object is kept per position. An
+    // item's own error (a bool, a masked scalar) is the caller's, never "no positions".
+    let mut refused = None;
+    let read = |item: Bound<'_, PyAny>| {
+        Ok(match position_key(&item) {
+            Ok(Some(i)) => std::ops::ControlFlow::Continue(Some(i)),
+            Ok(None) => std::ops::ControlFlow::Break(()),
+            Err(error) => {
+                refused = Some(error);
+                std::ops::ControlFlow::Break(())
+            }
+        })
+    };
+    let positions = applies(crate::sequence::sequence_with(key, "row positions", read))?.flatten();
+    refused.map_or(Ok(positions), Err)
 }
 
 /// A positional slice resolved over `len` items, its bounds read as positions: a
@@ -744,8 +750,8 @@ pub(crate) fn labels_zone(labels: &Bound<'_, PyAny>) -> PyResult<Option<Tz>> {
     if labels.is_instance_of::<PySeries>() {
         return Ok(None);
     }
-    // An ordinary NumPy array can carry zones only in its object elements.
-    if labels.cast_exact::<PyUntypedArray>().is_ok_and(|array| array.dtype().kind() != b'O') {
+    // A NumPy array (by its own dtype) can carry zones only in its object elements.
+    if labels.cast::<PyUntypedArray>().is_ok_and(|array| array.dtype().kind() != b'O') {
         return Ok(None);
     }
     if let Ok(tz) = labels.getattr("tz") {
@@ -760,7 +766,7 @@ pub(crate) fn labels_zone(labels: &Bound<'_, PyAny>) -> PyResult<Option<Tz>> {
             return Ok(Some(crate::scalar::tz_from_py(&tz)?));
         }
     }
-    let raw = dtype.and_then(|d| d.getattr("kind").ok()).is_some_and(|k| !k.eq("O").unwrap_or(false));
+    let raw = crate::array_like::dtype_kind(labels)?.is_some_and(|kind| kind != b'O');
     if raw || labels.is_instance_of::<pyo3::types::PyString>() {
         return Ok(None);
     }

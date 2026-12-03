@@ -19,6 +19,7 @@ import pytest
 import volas
 
 _RSS_LIMIT = 2 << 30
+N, Z = 2**50, 2**35  # as the prelude names them
 _ROOT = Path(__file__).resolve().parent.parent
 
 _PRELUDE = """
@@ -28,6 +29,7 @@ from numpy.lib.stride_tricks import as_strided
 from volas import DataFrame
 N = 2**50
 R = range(N)
+Z = 2**35
 df = DataFrame({'a': [1., 2., 3.], 'b': [4., 5., 6.]})
 s = df['a']
 def zero_stride(dtype, n=2**45):
@@ -77,48 +79,78 @@ def _outcome(code, timeout=120):
     return out.strip()
 
 
-def _refused(code, count, size, storage):
-    """`code` raised `MemoryError` for `count` items of `size` bytes past the host."""
+_HOST = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+
+
+def _refused(code, count, size, storage, held=0):
+    """`code` raised `MemoryError` for `count` items of `size` bytes, plus `held` bytes
+    the items read so far hold past their slots, past the host."""
     out = _outcome(code)
-    host = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
-    assert count * size > host
-    expected = f"MemoryError: cannot reserve {count} {storage}: {count * size} bytes exceed the host's physical memory of {host} bytes"
+    charged = count * size + held
+    assert charged > _HOST
+    expected = f"MemoryError: cannot reserve {count} {storage}: {charged} bytes exceed the host's physical memory of {_HOST} bytes"
     assert out == expected, out
 
 
 # A sequence whose first item is of the kind read, declaring 2**50 items: refused by
-# the bytes those items would take (a `Bound` / `Py` object pointer is 8 bytes, a
-# `String` 24), before anything is reserved.
-@pytest.mark.parametrize(("code", "size", "storage"), [
-    ("outcome(lambda: df.iloc[R])", 8, "row positions"),
-    ("outcome(lambda: df.iloc[R, 0])", 8, "row positions"),
-    ("outcome(lambda: df.drop(R))", 8, "labels"),
-    ("outcome(lambda: df.drop(R, axis=1))", 8, "labels"),
-    ("outcome(lambda: df.iloc.__setitem__((R, 0), 1.0))", 8, "row positions"),
-    ("outcome(lambda: DataFrame({'a': [1.]}, columns=Lying('a')))", 24, "column labels"),
-    ("outcome(lambda: df.to_string(columns=Lying('a')))", 24, "column labels"),
-    ("outcome(lambda: df.to_csv(columns=Lying('a')))", 24, "column labels"),
-    ("outcome(lambda: df.fill_into(np.zeros((3, 1)), columns=Lying('a')))", 24, "column labels"),
-    ("outcome(lambda: df[Lying('a')])", 24, "column labels"),
-    ("outcome(lambda: df.loc[:, Lying('a')])", 24, "column labels"),
-    ("outcome(lambda: df.iloc[Lying(0)])", 8, "row positions"),
-    ("outcome(lambda: df.iloc[Lying(True)])", 1, "mask values"),
-    ("outcome(lambda: s[Lying(True)])", 1, "mask values"),
-    ("outcome(lambda: volas.read_csv(CSV.name, parse_dates=Lying('a')))", 24, "column labels"),
-    ("outcome(lambda: volas.read_csv(CSV.name, na_values=Lying('a')))", 24, "missing-value markers"),
-    ("outcome(lambda: volas_rs._directive_facts('ma:3', columns=Lying('close')))", 24, "column labels"),
-    ("outcome(lambda: DataFrame({'a': [1.]}, window=5, max_lookback=Lying('ma:3')))", 24, "lookback directives"),
-    ("outcome(lambda: DataFrame({'a': (R, [False], 'int64')}))", 8, "int64 values"),
-    ("outcome(lambda: DataFrame({'a': ([1], Lying(False), 'int64')}))", 1, "missing-value flags"),
+# the bytes those items would take (a position or a row number is 8 bytes, a `String`
+# 24 plus the text it holds), before anything is reserved.
+@pytest.mark.parametrize(("code", "size", "storage", "held"), [
+    ("outcome(lambda: df.iloc[R])", 8, "row positions", 0),
+    ("outcome(lambda: df.iloc[R, 0])", 8, "row positions", 0),
+    ("outcome(lambda: df.drop(R))", 8, "labels", 0),
+    ("outcome(lambda: df.iloc.__setitem__((R, 0), 1.0))", 8, "row positions", 0),
+    ("outcome(lambda: DataFrame({'a': [1.]}, columns=Lying('a')))", 24, "column labels", 1),
+    ("outcome(lambda: df.to_string(columns=Lying('a')))", 24, "column labels", 1),
+    ("outcome(lambda: df.to_csv(columns=Lying('a')))", 24, "column labels", 1),
+    ("outcome(lambda: df.fill_into(np.zeros((3, 1)), columns=Lying('a')))", 24, "column labels", 1),
+    ("outcome(lambda: df[Lying('a')])", 24, "column labels", 1),
+    ("outcome(lambda: df.loc[:, Lying('a')])", 24, "column labels", 1),
+    ("outcome(lambda: df.drop(Lying('a'), axis=1))", 24, "labels", 1),
+    ("outcome(lambda: df.iloc[Lying(0)])", 8, "row positions", 0),
+    ("outcome(lambda: df.iloc[Lying(True)])", 1, "mask values", 0),
+    ("outcome(lambda: s[Lying(True)])", 1, "mask values", 0),
+    ("outcome(lambda: volas.read_csv(CSV.name, parse_dates=Lying('a')))", 24, "column labels", 1),
+    ("outcome(lambda: volas.read_csv(CSV.name, na_values=Lying('a')))", 24, "missing-value markers", 1),
+    ("outcome(lambda: volas_rs._directive_facts('ma:3', columns=Lying('close')))", 24, "column labels", 5),
+    ("outcome(lambda: DataFrame({'a': [1.]}, window=5, max_lookback=Lying('ma:3')))", 24, "lookback directives", 4),
+    ("outcome(lambda: DataFrame({'a': (R, [False], 'int64')}))", 8, "int64 values", 0),
+    ("outcome(lambda: DataFrame({'a': ([1], Lying(False), 'int64')}))", 1, "missing-value flags", 0),
 ])
-def test_a_declared_sequence_past_the_host_is_refused_before_any_reservation(code, size, storage):
-    _refused(code, 2**50, size, storage)
+def test_a_declared_sequence_past_the_host_is_refused_before_any_reservation(code, size, storage, held):
+    _refused(code, 2**50, size, storage, held)
+
+
+def test_text_is_charged_with_the_bytes_it_holds():
+    # the slots of these names fit the host by 8 bytes; the 16 bytes of text the first
+    # name holds do not (only the slot was charged before: the names were then read)
+    count = _HOST // 24
+    assert count * 24 <= _HOST < count * 24 + 16
+    _refused(f"outcome(lambda: df.to_csv(columns=Lying('z' * 16, length={count})))", count, 24, "column labels", 16)
+
+
+# Positions and labels are converted one at a time: no Python object is kept per item,
+# so what they hold is what was charged (8 bytes a position), not several times that.
+@pytest.mark.parametrize("call", ["frame.iloc[items]", "frame.drop(items)"])
+def test_positions_and_labels_hold_only_their_converted_values(call):
+    code = f"""
+import resource
+n = 4_000_000
+frame = DataFrame({{'a': np.arange(n, dtype=float)}})
+items = range(n)
+held = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+{call}
+print((resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - held) / n)
+"""
+    per_item = float(_outcome(code)) * (1 if sys.platform == "darwin" else 1024)  # Linux counts KiB
+    assert per_item < 32, per_item
 
 
 # A range of integers is no sequence of labels, flags or names: it is refused as that
 # kind on its first item, whatever length it declares (it aborted the process before).
 @pytest.mark.parametrize(("code", "error"), [
     ("outcome(lambda: df[R])", "KeyError"),
+    ("outcome(lambda: df.drop(R, axis=1))", "TypeError"),
     ("outcome(lambda: DataFrame({'a': [1.]}, columns=R))", "TypeError"),
     ("outcome(lambda: df.to_string(columns=R))", "TypeError"),
     ("outcome(lambda: df.to_csv(columns=R))", "TypeError"),
@@ -140,7 +172,7 @@ def test_a_length_past_py_ssize_t_propagates_its_own_overflow():
 def test_a_count_past_the_address_space_is_refused_like_any_other():
     # 2**62 eight-byte items overflowed the capacity computation (a PanicException)
     _refused("outcome(lambda: df.drop(range(2**62)))", 2**62, 8, "labels")
-    _refused("outcome(lambda: df.fill_into(np.zeros((3, 1)), columns=Lying('a', length=2**62)))", 2**62, 24, "column labels")
+    _refused("outcome(lambda: df.fill_into(np.zeros((3, 1)), columns=Lying('a', length=2**62)))", 2**62, 24, "column labels", 1)
 
 
 # A zero-stride array declares 2**45 cells over one element of memory: its values are
@@ -175,6 +207,89 @@ def test_a_zero_stride_array_past_the_host_is_refused_before_it_is_read(code, si
 ])
 def test_a_zero_stride_array_of_another_kind_is_refused_on_its_first_item(code, error):
     assert _outcome(code).startswith(error)
+
+
+_SHAPED = '''
+class Shaped:
+    """An array-like (no NumPy array) of `dtype` declaring Z cells it never expands."""
+    ndim = 1
+    def __init__(self, dtype):
+        self.dtype = np.dtype(dtype)
+    def __len__(self):
+        return Z
+    def __array__(self, dtype=None, copy=None):
+        raise AssertionError("expanded")
+    def astype(self, dtype):
+        raise AssertionError("expanded")
+    def tolist(self):
+        raise AssertionError("expanded")
+'''
+
+
+# Inputs Python or NumPy itself would expand — a `range` or another sequence read as a
+# list, an `object` array's `tolist()`, a masked array's mask and data, a datetime
+# array in the other byte order, an array-like's own conversion — are admitted by their
+# declared length before any of that runs: 2**35 cells of 8 bytes are past the 128 GiB
+# host this suite runs on.
+@pytest.mark.parametrize(("code", "count", "size", "storage"), [
+    ("outcome(lambda: DataFrame({'a': range(Z)}))", Z, 8, "int64 values"),
+    ("outcome(lambda: DataFrame({'a': R}))", N, 8, "int64 values"),
+    ("outcome(lambda: df.__setitem__('c', range(Z)))", Z, 8, "int64 values"),
+    ("outcome(lambda: s.isin(range(Z)))", Z, 8, "int64 values"),
+    ("outcome(lambda: DataFrame({'a': [1.]}, index=range(Z)))", Z, 8, "int64 values"),
+    *[(f"outcome(lambda: {call})", Z, 8, "NumPy values") for call in [
+        "DataFrame({'a': zero_stride('>M8[ns]', Z)})",
+        "df.__setitem__('c', zero_stride('>M8[ns]', Z))",
+        "DataFrame({'a': [1.]}, index=zero_stride('>M8[ns]', Z))",
+        "DataFrame({'a': zero_stride('O', Z)})",
+        "df.__setitem__('c', zero_stride('O', Z))",
+        "s.isin(zero_stride('O', Z))",
+        "s + zero_stride('O', Z)",
+        "DataFrame({'a': zero_stride('i2', Z)})",
+        "DataFrame({'a': zero_stride('U1', Z)})",
+        "DataFrame({'a': (zero_stride('f8', Z), [True], 'float64')})",
+        "DataFrame({'a': Shaped('M8[ns]')})",
+        "DataFrame({'a': Shaped('u2')})",
+        "DataFrame({'a': Shaped('u8')})",
+        "DataFrame({'a': Shaped('O')})",
+        "volas.Timestamp('2020-01-01') < zero_stride('M8[s]', Z)",
+        "volas.Timestamp('2020-01-01') == zero_stride('O', Z)",
+    ]],
+    ("outcome(lambda: DataFrame({'a': (range(Z), [True], 'float64')}))", Z, 8, "column values"),
+    ("outcome(lambda: DataFrame({'a': np.ma.array(zero_stride('f8', Z))}))", Z, 9, "NumPy values"),
+    ("outcome(lambda: DataFrame({'a': np.ma.array(zero_stride('f8', Z), mask=zero_stride('bool', Z))}))", Z, 9, "NumPy values"),
+])
+def test_what_python_or_numpy_would_expand_is_admitted_first(code, count, size, storage):
+    _refused(_SHAPED + code, count, size, storage)
+
+
+def test_a_mask_of_another_length_is_refused_before_the_values_expand():
+    assert _outcome("outcome(lambda: DataFrame({'a': ([1.0, 2.0], [True], 'float64')}))").startswith("ValueError")
+
+
+def test_ordinary_inputs_keep_their_columns():
+    big = 2**63 - 1
+    assert volas.DataFrame({"a": range(3)})["a"].to_list() == [0, 1, 2]
+    assert volas.DataFrame({"a": range(0)})["a"].dtype == "float64"
+    with pytest.raises(OverflowError, match="does not fit int64"):
+        volas.DataFrame({"a": range(big, big + 2)})
+    swapped = volas.DataFrame({"a": np.array([1, 2], ">M8[s]")})["a"]
+    assert swapped.to_list() == volas.DataFrame({"a": np.array([1, 2], "M8[s]")})["a"].to_list()
+    masked = volas.DataFrame({"a": np.ma.array([1.0, 2.0], mask=[False, True])})["a"]
+    assert masked.isna().to_list() == [False, True]
+    exact = volas.DataFrame({"a": ([1, 2**53 + 1], [False, True], "float64")})["a"]
+    assert exact.isna().to_list() == [False, True]
+
+    class Lengthless:
+        def __getitem__(self, i):
+            return [1, 2**53 + 1][i]
+
+    lengthless = volas.DataFrame({"a": (Lengthless(), [False, True], "float64")})["a"]
+    assert lengthless.isna().to_list() == [False, True]
+    assert volas.DataFrame({"a": np.array([1, 2], "i2")})["a"].to_list() == [1, 2]
+    assert volas.DataFrame({"a": np.array([1.5, None], object)})["a"].isna().to_list() == [False, True]
+    with pytest.raises(TypeError, match="mask"):
+        volas.DataFrame({"a": np.ma.array(np.zeros(2, "f8,f8"))})
 
 
 def test_a_zero_stride_array_past_the_host_is_never_materialized_by_overcommit():

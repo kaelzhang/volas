@@ -12,7 +12,7 @@ use volas_core::{
 
 #[allow(unused_imports)]
 use crate::*;
-use crate::sequence::sequence_items;
+use crate::sequence::{admit_cells, declared_cells, listed, sequence_items, LIST_SLOT};
 
 /// A NumPy element type every bit pattern of which is a value of the type — what Rust
 /// may read out of a foreign buffer as it is. `bool` is not one (a byte other than 0 /
@@ -332,8 +332,7 @@ fn datetime_column(
         Some(array) if array.dtype().kind() == b'M' => array.clone(),
         Some(_) => return Ok(None),
         None => {
-            let Ok(dtype) = obj.getattr("dtype") else { return Ok(None) };
-            if dtype_kind(&dtype) != Some(b'M') {
+            if crate::array_like::dtype_kind(obj)? != Some(b'M') {
                 return Ok(None);
             }
             if let Some(values) = obj.getattr_opt("values")?
@@ -343,7 +342,9 @@ fn datetime_column(
             } else {
                 // A pandas DatetimeArray also implements NumPy's array protocol.
                 // Its base dtype carries the native unit without the display zone.
-                obj.py().import("numpy")?.call_method1("asarray", (obj, dtype.getattr("base")?))?
+                admit_cells(declared_cells(obj)?, 8, "NumPy values")?;
+                let base = obj.getattr("dtype")?.getattr("base")?;
+                obj.py().import("numpy")?.call_method1("asarray", (obj, base))?
                     .cast_into::<PyUntypedArray>()?
             }
         }
@@ -356,25 +357,17 @@ fn datetime_column(
     Ok(Some(Column::datetime(ns)))
 }
 
-/// Read native-endian raw counts using NumPy's own methods, as a base-class
-/// `ndarray` of the array's shape: a subclass (e.g. `np.matrix`, which keeps
-/// every result 2-D) never decides what its counts look like. A direct int64
-/// view of a non-native datetime array would reinterpret its byte order.
+/// A datetime array's raw counts as a view — int64 in the array's own byte order, a
+/// base-class `ndarray` of its shape (a subclass such as `np.matrix`, which keeps every
+/// result 2-D, never decides what its counts look like). Nothing is expanded: counts
+/// in the other byte order are read, swapped, by [`numpy_input`].
 pub(crate) fn numpy_time_counts<'py>(array: &Bound<'py, PyUntypedArray>) -> PyResult<Bound<'py, PyAny>> {
     let py = array.py();
-    let other_order = if cfg!(target_endian = "little") { b'>' } else { b'<' };
-    let native = if array.dtype().byteorder() != other_order {
-        array.as_any().clone()
-    } else {
-        let native = array.dtype().call_method1("newbyteorder", ("=",))?;
-        let kwargs = pyo3::types::PyDict::new(py);
-        kwargs.set_item("copy", false)?;
-        ndarray_method(array.as_any(), "astype", &[native], Some(&kwargs))?
-    };
+    let order = char::from(array.dtype().byteorder()).to_string();
     let kwargs = pyo3::types::PyDict::new(py);
-    kwargs.set_item("dtype", "int64")?;
+    kwargs.set_item("dtype", numpy::dtype::<i64>(py).call_method1("newbyteorder", (order,))?)?;
     kwargs.set_item("type", py.get_type::<PyUntypedArray>())?;
-    ndarray_method(&native, "view", &[], Some(&kwargs))
+    ndarray_method(array.as_any(), "view", &[], Some(&kwargs))
 }
 
 /// `array` viewed as a base-class `ndarray`: a subclass (e.g. `np.matrix`, which
@@ -476,11 +469,17 @@ pub(crate) fn is_masked_numpy_scalar(v: &Bound<'_, PyAny>) -> PyResult<bool> {
 /// The mask is read first: a masked cell holds no value, so whatever its slot hides (an
 /// integer past int64, an instant out of range, any object) is never converted — the
 /// slot is converted holding the dtype's zero (`None` in an `object` array) instead.
+///
+/// NumPy expands both before the column is read — the mask (a flag a cell, made when the
+/// array has none) and a copy of the data — so a cell's value and flag are admitted first.
 pub(crate) fn masked_array_column(v: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
     let Some(ma) = numpy_ma(v)? else { return Ok(None) };
     let py = v.py();
+    let array = v.cast::<PyUntypedArray>()?;
+    admit_cells(Some(array.len()), array.dtype().itemsize() + 1, "NumPy values")?;
     let mask = ma.call_method1("getmaskarray", (v,))?;
-    let missing = sequence_items::<bool>(&mask.call_method0("tolist")?, "missing-value flags")?;
+    let missing = numpy_bools(&mask)?.ok_or_else(|| PyTypeError::new_err("a masked array's mask must be a 1-D bool array"))?;
+    Column::check_missing_mask(array.len(), &missing).map_err(pyerr)?;
     // the data as a plain ndarray (what `.data` is, without a subclass's say in it)
     let mut data = base_ndarray(v)?;
     if missing.contains(&true) {
@@ -508,7 +507,7 @@ fn masked_typed_column(t: &Bound<'_, pyo3::types::PyTuple>) -> PyResult<Option<C
     let Ok(dtype) = t.get_item(2)?.extract::<String>() else {
         return Ok(None);
     };
-    let Some(mask) = applies(sequence_items::<bool>(&t.get_item(1)?, "missing-value flags"))? else {
+    let Some(mask) = applies(missing_flags(&t.get_item(1)?))? else {
         return Ok(None);
     };
     let dt = parse_dtype(&dtype)?;
@@ -519,7 +518,7 @@ fn masked_typed_column(t: &Bound<'_, pyo3::types::PyTuple>) -> PyResult<Option<C
         DType::I32 => Column::i32(sequence_items(&vals, "int32 values")?),
         DType::Bool => Column::bool(sequence_items(&vals, "bool values")?),
         DType::Utf8 => Column::str(sequence_items(&vals, "str values")?),
-        DType::F64 => return masked_f64_column(&vals, &mask, array.is_some()).map(Some),
+        DType::F64 => return masked_f64_column(&vals, &mask, array).map(Some),
         _ => {
             return Err(PyTypeError::new_err(
                 "masked construction supports int64/int32/bool/str/float64",
@@ -530,12 +529,22 @@ fn masked_typed_column(t: &Bound<'_, pyo3::types::PyTuple>) -> PyResult<Option<C
     Ok(Some(dense.with_missing_mask(&mask).map_err(pyerr)?))
 }
 
-/// Check exactness of the present cells before a declared float64 conversion.
-fn masked_f64_column(vals: &Bound<'_, PyAny>, mask: &[bool], ndarray: bool) -> PyResult<Column> {
+/// Check exactness of the present cells before a declared float64 conversion. The values
+/// are listed (a masked cell's own value is never read) only once their declared count is
+/// admitted and matches the mask's.
+fn masked_f64_column(vals: &Bound<'_, PyAny>, mask: &[bool], array: Option<&Bound<'_, PyUntypedArray>>) -> PyResult<Column> {
+    let declared = declared_cells(vals)?;
+    let masked = mask.contains(&true);
+    if masked {
+        admit_cells(declared, LIST_SLOT, if array.is_some() { "NumPy values" } else { "column values" })?;
+    }
+    if let Some(declared) = declared {
+        Column::check_missing_mask(declared, mask).map_err(pyerr)?;
+    }
     let normalized;
-    let values = if mask.contains(&true) {
+    let values = if masked {
         let py = vals.py();
-        let cells = if ndarray {
+        let cells = if array.is_some() {
             ndarray_method(vals, "tolist", &[], None)?
         } else {
             py.get_type::<PyList>().call1((vals,))?
@@ -623,8 +632,14 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     // past int64, mixed int / float, `volas.NA` — is the list's, whichever sequence
     // carried the cells, and only a list reaches them. A string is one value, not a
     // sequence of characters.
+    // A `range` is read as its integers directly, never listed.
     if !v.is_instance_of::<PyList>() && !v.is_instance_of::<pyo3::types::PyString>() && is_sequence(v) {
-        if let Some(list) = applies(v.py().get_type::<PyList>().call1((v,)))? {
+        if v.is_instance_of::<pyo3::types::PyRange>() {
+            if let Some(values) = applies(sequence_items::<i64>(v, "int64 values"))? {
+                return Ok(if values.is_empty() { Column::f64(Vec::new()) } else { Column::i64(values) });
+            }
+        }
+        if let Some(list) = applies(listed(v))? {
             return pyany_to_column(&list);
         }
     }
@@ -753,6 +768,15 @@ fn is_sequence(v: &Bound<'_, PyAny>) -> bool {
     unsafe { pyo3::ffi::PySequence_Check(v.as_ptr()) == 1 }
 }
 
+/// Missing-value flags: a NumPy bool array read by value ([`numpy_bools`]), any other
+/// sequence of bools item by item.
+pub(crate) fn missing_flags(v: &Bound<'_, PyAny>) -> PyResult<Vec<bool>> {
+    match numpy_bools(v)? {
+        Some(flags) => Ok(flags),
+        None => sequence_items(v, "missing-value flags"),
+    }
+}
+
 /// Copy a supported native numeric dtype through the checked NumPy layout.
 fn native_numeric_column(v: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
     if let Some(a) = numpy_input::<f64>(v)? {
@@ -782,16 +806,9 @@ fn exact_array_kind(v: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
         let dtype = array.dtype();
         return array_kind_column(v, dtype.kind(), dtype.itemsize(), Some(array.ndim()));
     }
-    let Ok(dtype) = v.getattr("dtype") else {
-        return Ok(None);
-    };
-    let (Ok(kind), Ok(size)) = (
-        dtype.getattr("kind").and_then(|k| k.extract::<String>()),
-        dtype.getattr("itemsize").and_then(|k| k.extract::<usize>()),
-    ) else {
-        return Ok(None);
-    };
-    kind.bytes().next().map_or(Ok(None), |kind| array_kind_column(v, kind, size, None))
+    let Some(kind) = crate::array_like::dtype_kind(v)? else { return Ok(None) };
+    let Some(size) = v.getattr("dtype")?.getattr_opt("itemsize")? else { return Ok(None) };
+    array_kind_column(v, kind, size.extract()?, None)
 }
 
 /// [`exact_array_kind`] for a value of dtype `kind` / `size`: `ndim` is a NumPy array's
@@ -804,9 +821,15 @@ fn array_kind_column(v: &Bound<'_, PyAny>, kind: u8, size: usize, ndim: Option<u
     match kind {
         b'c' => Err(no_complex_dtype()),
         b'm' => Err(no_timedelta_dtype()),
-        b'O' if ndarray => pyany_to_column(&ndarray_method(v, "tolist", &[], None)?).map(Some),
-        b'O' if v.getattr("ndim")?.extract::<usize>()? != 1 => Err(column_rank_error()),
-        b'O' => pyany_to_column(&v.call_method0("tolist")?).map(Some),
+        b'O' if ndarray => {
+            admit_cells(declared_cells(v)?, LIST_SLOT, "NumPy values")?;
+            pyany_to_column(&ndarray_method(v, "tolist", &[], None)?).map(Some)
+        }
+        b'O' if crate::array_like::rank(v)? != Some(1) => Err(column_rank_error()),
+        b'O' => {
+            admit_cells(declared_cells(v)?, LIST_SLOT, "NumPy values")?;
+            pyany_to_column(&v.call_method0("tolist")?).map(Some)
+        }
         // a NumPy unsigned array widens in Rust; another object through its own cast
         b'u' if ndarray && size < 8 => {
             let mut values = int64_storage()?;
@@ -820,10 +843,16 @@ fn array_kind_column(v: &Bound<'_, PyAny>, kind: u8, size: usize, ndim: Option<u
             }
             widened(values)
         }
-        b'u' if size < 8 => pyany_to_column(&v.call_method1("astype", ("int64",))?).map(Some),
+        b'u' if size < 8 => {
+            admit_cells(declared_cells(v)?, 8, "NumPy values")?;
+            pyany_to_column(&v.call_method1("astype", ("int64",))?).map(Some)
+        }
         // another uint64 array-like (a pandas Series) as the NumPy array of its values,
         // admitted by the range check below — its own cast to int64 would wrap
-        b'u' if !ndarray => pyany_to_column(&v.py().import("numpy")?.call_method1("asarray", (v,))?).map(Some),
+        b'u' if !ndarray => {
+            admit_cells(declared_cells(v)?, 8, "NumPy values")?;
+            pyany_to_column(&v.py().import("numpy")?.call_method1("asarray", (v,))?).map(Some)
+        }
         b'u' => {
             let mut values = int64_storage()?;
             let a = numpy_input::<u64>(v)?
@@ -928,21 +957,6 @@ fn list_special_cases(list: &Bound<'_, PyList>) -> PyResult<(Option<Column>, Vec
         return Ok((Some(Column::datetime(ns)), ints));
     }
     Ok((None, ints))
-}
-
-pub(crate) fn numpy_kind(item: &Bound<'_, PyAny>) -> Option<u8> {
-    if let Ok(array) = item.cast::<PyUntypedArray>() {
-        return Some(array.dtype().kind());
-    }
-    dtype_kind(&item.getattr("dtype").ok()?)
-}
-
-fn dtype_kind(dtype: &Bound<'_, PyAny>) -> Option<u8> {
-    let kind = dtype.getattr("kind").ok()?.cast_into::<pyo3::types::PyString>().ok()?;
-    match kind.to_str().ok()?.as_bytes() {
-        [kind] => Some(*kind),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
