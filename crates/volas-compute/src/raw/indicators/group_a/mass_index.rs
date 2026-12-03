@@ -1,7 +1,7 @@
 //! The Mass Index EMA9 cascade and its rolling ratio, including live state.
 
 use crate::guard::{Slide, state_after};
-use crate::range::{self, decay::{DecayScale, RatioState, near_decay, peak}};
+use crate::range::{self, decay::{DecayScale, Magnitude, RatioState, near_decay}};
 use crate::raw::{kernels, smoothing};
 
 const EMA_PERIOD: usize = 9;
@@ -64,7 +64,7 @@ fn mass_index_wide(
         (ratio, RatioState::lowered(plain.words()))
     } else {
         let seed = &ranges[..seed_end];
-        let scale = DecayScale::PLAIN.for_step(0.0, peak(seed));
+        let scale = DecayScale::PLAIN.for_step(Magnitude::ZERO, Magnitude::peak(seed));
         let scaled: Vec<_> = seed.iter().map(|&x| scale.input(x)).collect();
         let (single, double) = cascades(&scaled);
         ratios_from_cascades(&single, &double, scale)

@@ -1,7 +1,7 @@
 //! TRIX keeps the three EMA stages in the units of their rate of change.
 
 use std::num::NonZeroUsize;
-use crate::range::decay::{DecayScale, near_decay, peak};
+use crate::range::decay::{DecayScale, Magnitude, near_decay};
 use crate::raw::kernels;
 use super::{roc_internal_value, roc_with};
 
@@ -43,7 +43,7 @@ fn wide_series(close: &[f64], period: usize) -> (Vec<f64>, Option<Vec<f64>>) {
     let lead = close.iter().take_while(|x| x.is_nan()).count();
     let end = lead.saturating_add(3_usize.saturating_mul(period.get() - 1)).saturating_add(1);
     let Some(seed) = close.get(..end) else { return (out, None); };
-    let scale = DecayScale::PLAIN.for_step(0.0, peak(seed));
+    let scale = DecayScale::PLAIN.for_step(Magnitude::ZERO, Magnitude::peak(seed));
     let scaled: Vec<_> = seed.iter().map(|&x| scale.input(x)).collect();
     let Some(ema) = kernels::ema_cascade_final(&scaled, period.get()) else { return (out, None); };
     let mut trix = Trix { ema, scale };
@@ -74,18 +74,26 @@ impl Trix {
         let old_scale = self.scale;
         let prior = self.ema[2];
         if period.get() > 1 {
-            self.scale = old_scale.for_step(peak(&self.ema), input);
+            self.scale = old_scale.for_step(Magnitude::peak(&self.ema), Magnitude::of(input));
         }
-        if self.scale != old_scale {
-            self.ema = self.ema.map(|value| self.scale.convert(value, old_scale));
+        if self.scale == old_scale {
+            kernels::ema_cascade_step(&mut self.ema, self.scale.input(input), period);
+            roc_internal_value(self.ema[2], prior)
+        } else {
+            self.step_rescaled(old_scale, prior, input, period)
         }
-        let converted_prior = self.ema[2];
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_rescaled(&mut self, old_scale: DecayScale, prior: f64, input: f64, period: NonZeroUsize) -> f64 {
+        self.ema = self.ema.map(|value| self.scale.convert(value, old_scale));
         kernels::ema_cascade_step(&mut self.ema, self.scale.input(input), period);
-        if converted_prior == 0.0 && prior != 0.0 {
+        if prior == 0.0 {
+            roc_internal_value(self.ema[2], 0.0)
+        } else {
             let quotient = self.scale.wide(self.ema[2]).div(old_scale.wide(prior)).value();
             roc_internal_value(quotient, 1.0)
-        } else {
-            roc_internal_value(self.ema[2], converted_prior)
         }
     }
 }

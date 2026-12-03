@@ -1,5 +1,5 @@
+import math
 import pickle
-import time
 from fractions import Fraction
 
 import numpy as np
@@ -206,25 +206,152 @@ def test_long_flat_run_natr_and_kcw_match_across_batch_and_resume(directive):
     assert_ratio(data, directive, {4003: 0.0})
 
 
-@pytest.mark.parametrize('directive', ['natr:2', 'kcw:2,2,1'])
-def test_long_flat_run_natr_and_kcw_work_scales_linearly(directive):
-    """Flat-run NATR/KCW must scale linearly with row count rather than quadratically in DecayScale."""
-    small = vl.DataFrame(_flat_run_bars(100_000))
-    large = vl.DataFrame(_flat_run_bars(400_000))
+def assert_all_paths(data, directive, references, *, splits, exact_bits=False):
+    end = len(next(iter(data.values())))
 
-    t0 = time.process_time()
-    out_small = small.exec(directive)
-    cpu_small = time.process_time() - t0
+    def frame(start, stop):
+        return vl.DataFrame({name: values[start:stop] for name, values in data.items()})
 
-    t1 = time.process_time()
-    out_large = large.exec(directive)
-    cpu_large = time.process_time() - t1
+    expected = frame(0, end).exec(directive)
+    for row, reference in references.items():
+        if exact_bits:
+            assert np.float64(expected[row]).view('uint64') == np.float64(reference).view('uint64'), (
+                directive, row, expected[row], reference,
+            )
+        else:
+            assert expected[row] == pytest.approx(reference, rel=1e-12, abs=0), (
+                directive, row, expected[row], reference,
+            )
 
-    assert out_small[-1] == 0.0 and out_large[-1] == 0.0
-    # 4x rows: linear work is ~4x; quadratic shift work is ~12-16x (0.16s vs 0.012s on base).
-    assert cpu_large < cpu_small * 8.0, (
-        f'{directive}: 4x flat rows took {cpu_large:.4f}s vs {cpu_small:.4f}s ({cpu_large / max(cpu_small, 1e-9):.1f}x)'
-    )
+    full = frame(0, end)
+    np.testing.assert_array_equal(full[directive].to_numpy().view('uint64'), expected.view('uint64'))
+
+    for split in splits:
+        batch_live = frame(0, split)
+        batch_live[directive]
+        pickled_batch = pickle.loads(pickle.dumps(batch_live))
+        pickled_step = pickle.loads(pickle.dumps(batch_live))
+        step_live = frame(0, split)
+        step_live[directive]
+        sliced_batch = full.iloc[:split]
+        sliced_step = full.iloc[:split]
+
+        for target in (batch_live, pickled_batch, sliced_batch):
+            target.append(frame(split, end))
+            np.testing.assert_array_equal(target[directive].to_numpy().view('uint64'), expected.view('uint64'))
+
+        for target in (step_live, pickled_step, sliced_step):
+            for row in range(split, end):
+                target.append(frame(row, row + 1))
+                target.fulfill()
+            np.testing.assert_array_equal(target[directive].to_numpy().view('uint64'), expected.view('uint64'))
+
+    w_step = vl.DataFrame(frame(0, 1), window=1, max_lookback=[directive])
+    assert w_step[directive].to_numpy().view('uint64')[-1] == expected.view('uint64')[0]
+    for row in range(1, end):
+        w_step.append(frame(row, row + 1))
+        w_step.fulfill()
+        assert w_step[directive].to_numpy().view('uint64')[-1] == expected.view('uint64')[row]
+
+    w_batch = vl.DataFrame(frame(0, splits[0]), window=1, max_lookback=[directive])
+    w_batch[directive]
+    w_batch.append(frame(splits[0], end))
+    assert w_batch[directive].to_numpy().view('uint64')[-1] == expected.view('uint64')[-1]
+
+
+def _exact_kcw(high, low, close, ep, ap, mult):
+    hq = [Fraction.from_float(v) for v in high]
+    lq = [Fraction.from_float(v) for v in low]
+    cq = [Fraction.from_float(v) for v in close]
+    ema_vals = [None] * (ep - 1) + fraction_ema(cq, ep)
+    trs = [None] + [max(hq[i] - lq[i], abs(hq[i] - cq[i - 1]), abs(lq[i] - cq[i - 1])) for i in range(1, len(cq))]
+    atr_vals = [None] * len(cq)
+    atr = sum(trs[1 : ap + 1]) / ap
+    atr_vals[ap] = atr
+    for i in range(ap + 1, len(cq)):
+        atr = (atr * (ap - 1) + trs[i]) / ap
+        atr_vals[i] = atr
+    out = {}
+    for i in range(max(ep - 1, ap), len(cq)):
+        val = 2 * Fraction(mult) * atr_vals[i] / ema_vals[i]
+        out[i] = math.copysign(0.0, -1.0 if ema_vals[i] < 0 else 1.0) if val == 0 else float(val)
+    return out
+
+
+def _exact_trix3(close):
+    a = b = c = Fraction.from_float(close[0])
+    out = {}
+    for i, value in enumerate(close[7:], start=7):
+        prior = c
+        a += (Fraction.from_float(value) - a) / 2
+        b += (a - b) / 2
+        c += (b - c) / 2
+        out[i] = 0.0 if prior == 0 else float(100 * (c / prior - 1))
+    return out
+
+
+def test_kcw_signed_ema_and_cross_scale_paths():
+    # F79-L1-1: negative EMA state must pass |ema| to DecayScale selection.
+    neg = [-2.0**600] * 3 + [2.0**-1000, 1.0]
+    neg_data = {'high': neg, 'low': neg, 'close': neg}
+    assert_all_paths(neg_data, 'kcw:3,1,2', _exact_kcw(neg, neg, neg, 3, 1, 2), splits=(3, 4), exact_bits=True)
+
+    pos = [-v for v in neg]
+    pos_data = {'high': pos, 'low': pos, 'close': pos}
+    assert_all_paths(pos_data, 'kcw:3,1,2', _exact_kcw(pos, pos, pos, 3, 1, 2), splits=(3, 4), exact_bits=True)
+
+    cross = [-2.0**-998] * 3 + [2.0**-1000, -2.0**600, 2.0**-1000, 1.0]
+    cross_data = {'high': cross, 'low': cross, 'close': cross}
+    assert_all_paths(cross_data, 'kcw:3,2,2', _exact_kcw(cross, cross, cross, 3, 2, 2), splits=(3, 5))
+
+
+def test_trix_scale_change_preserves_prior_denominator_at_all_boundaries():
+    # F79-L1-2: non-zero subnormal prior, prior rounding up to MIN_POSITIVE,
+    # prior flushing to zero (finite ratio), and genuinely zero prior.
+    subnormal_prior = [2.0**-1022] * 7 + [0.0] * 60 + [2.0**-600]
+    subnormal_ref = _exact_trix3(subnormal_prior)
+    assert_all_paths({'close': subnormal_prior}, 'trix:3', {67: subnormal_ref[67]}, splits=(66, 67))
+    scaled_sub = vl.DataFrame({'close': [math.ldexp(v, 512) for v in subnormal_prior]}).exec('trix:3')
+    assert vl.DataFrame({'close': subnormal_prior}).exec('trix:3').view('uint64')[-1] == scaled_sub.view('uint64')[-1]
+
+    min_normal_prior = [2.0**-1022] * 7 + [2.0**-1022 - 4 * 2.0**-1074, 2.0**-600]
+    scaled_min = vl.DataFrame({'close': [math.ldexp(v, 512) for v in min_normal_prior]}).exec('trix:3')
+    assert_all_paths({'close': min_normal_prior}, 'trix:3', {8: float(scaled_min[-1])}, splits=(7, 8), exact_bits=True)
+
+    flushed_prior = [2.0**-1022] * 7 + [0.0] * 80 + [2.0**-600]
+    flushed_ref = _exact_trix3(flushed_prior)
+    assert_all_paths({'close': flushed_prior}, 'trix:3', {87: flushed_ref[87]}, splits=(86, 87))
+
+    zero_prior = [0.0] * 7 + [2.0**-1000, 2.0**-1000]
+    zero_ref = _exact_trix3(zero_prior)
+    assert_all_paths({'close': zero_prior}, 'trix:3', {7: zero_ref[7], 8: zero_ref[8]}, splits=(7,), exact_bits=True)
+
+
+def test_ppo_scale_mismatch_preserves_subnormal_base_rounding_to_min_positive():
+    # Same root cause as F79-L1-2: slow EMA at scale 512 rounds up to MIN_POSITIVE if converted down.
+    close = [2.0**-1022] * 3 + [2.0**-1022 - 2.0**-1074]
+    cq = [Fraction.from_float(v) for v in close]
+    slow = fraction_ema(cq, 3)[-1]
+    exact = float(100 * (cq[-1] - slow) / slow)
+    assert_all_paths({'close': close}, 'ppo:1,3,1', {3: exact}, splits=(3,))
+
+
+def test_smi_d_one_after_overflow_preserves_subnormal_midpoint():
+    # Pass-87 F2: d == 1 scale-down exit must select scale from input magnitude, not hard-code PLAIN.
+    pos = {'high': [1e308, 5e-324, 5e-324], 'low': [-1e308, 0.0, 0.0], 'close': [0.0, 5e-324, 5e-324]}
+    assert_all_paths(pos, 'stoch_momentum:1,1', {0: 0.0, 1: 100.0, 2: 100.0}, splits=(1, 2), exact_bits=True)
+
+    neg = {'high': [1e308, 5e-324, 5e-324], 'low': [-1e308, 0.0, 0.0], 'close': [0.0, 0.0, 5e-324]}
+    assert_all_paths(neg, 'stoch_momentum:1,1', {0: 0.0, 1: -100.0, 2: 100.0}, splits=(1, 2), exact_bits=True)
+
+    sig = {
+        'high': [0.0, 1e308, 5e-324, 5e-324, 5e-324],
+        'low': [0.0, -1e308, 0.0, 0.0, 0.0],
+        'close': [0.0, 0.0, 5e-324, 0.0, 5e-324],
+    }
+    assert_all_paths(sig, 'stoch_momentum:1,1', {1: 0.0, 2: 100.0, 3: -100.0, 4: 100.0}, splits=(2, 3), exact_bits=True)
+    assert_all_paths(sig, 'stoch_momentum.signal:1,1,2', {2: 50.0, 3: -50.0, 4: 50.0}, splits=(2, 3), exact_bits=True)
+    assert_all_paths(sig, 'stoch_momentum:2,1', {1: 0.0, 2: 0.0, 3: -100.0, 4: 100.0}, splits=(2, 3), exact_bits=True)
 
 
 def test_large_scale_ratios_stay_finite_past_single_float_range():

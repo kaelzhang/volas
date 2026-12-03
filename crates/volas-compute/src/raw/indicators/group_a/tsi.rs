@@ -1,5 +1,5 @@
 //! True Strength Index: the signed and absolute momentum EMA cascades.
-use crate::range::{self, decay::{DecayScale, RatioState, near_decay, peak}};
+use crate::range::{self, decay::{DecayScale, Magnitude, RatioState, near_decay}};
 use crate::raw::smoothing;
 
 type Averages = RatioState<4>;
@@ -110,7 +110,7 @@ fn wide_series(close: &[f64], long: usize, short: usize, plain: Vec<f64>) -> (Ve
         Averages::lowered(cascades(&m, long, short).map(|stage| stage[seed - 1]))
     } else {
         let input = &plain[..seed];
-        let scale = DecayScale::PLAIN.for_step(0.0, peak(input));
+        let scale = DecayScale::PLAIN.for_step(Magnitude::ZERO, Magnitude::peak(input));
         let momentum: Vec<_> = input.iter().map(|&x| scale.input(x)).collect();
         Averages::scaled(cascades(&momentum, long, short).map(|stage| stage[seed - 1]), scale)
     };

@@ -18,9 +18,34 @@ pub(crate) fn near_decay(value: f64) -> bool {
     magnitude.wrapping_sub(1) < EDGE.to_bits() - 1
 }
 
-#[inline]
-pub(crate) fn peak(values: &[f64]) -> f64 {
-    values.iter().fold(0.0_f64, |peak, value| peak.max(value.abs()))
+/// A non-negative float magnitude (`|x|`), constructed only from absolute
+/// values so scale selection cannot confuse a negative state with a smaller
+/// non-negative magnitude.
+#[derive(Clone, Copy)]
+pub(crate) struct Magnitude(f64);
+
+impl Magnitude {
+    pub(crate) const ZERO: Self = Self(0.0);
+
+    #[inline(always)]
+    pub(crate) fn of(value: f64) -> Self {
+        Self(value.abs())
+    }
+
+    #[inline]
+    pub(crate) fn peak(values: &[f64]) -> Self {
+        Self(values.iter().fold(0.0_f64, |peak, value| peak.max(value.abs())))
+    }
+
+    #[inline(always)]
+    pub(crate) fn max(self, other: Self) -> Self {
+        Self(self.0.max(other.0))
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_ordinary(self) -> bool {
+        self.0 >= EDGE
+    }
 }
 
 /// A positive exponent means the stored word is larger than the physical
@@ -64,26 +89,26 @@ impl DecayScale {
     /// current units and the next homogeneous input in price units.
     #[inline(always)]
     pub(crate) fn ordinary_input(input: f64) -> bool {
-        input.abs() >= EDGE
+        Magnitude::of(input).is_ordinary()
     }
 
     #[inline]
-    pub(crate) fn for_step(self, carried: f64, input: f64) -> Self {
+    pub(crate) fn for_step(self, carried: Magnitude, input: Magnitude) -> Self {
         self.for_group(carried, false, input)
     }
 
     /// A signed stage may cancel a slow mode and decay faster than its peers.
     /// Lift it with its group whenever the larger stages have enough headroom.
     #[inline]
-    pub(crate) fn for_group(self, carried: f64, small_stage: bool, input: f64) -> Self {
-        if Self::ordinary_input(input) {
+    pub(crate) fn for_group(self, carried: Magnitude, small_stage: bool, input: Magnitude) -> Self {
+        if input.is_ordinary() {
             return Self::PLAIN;
         }
-        let input_at_scale = self.input(input).abs();
+        let input_at_scale = self.input(input.0);
         if input_at_scale >= HEADROOM {
             return Self(BLOCK);
         }
-        let admitted = carried.max(input_at_scale);
+        let admitted = carried.0.max(input_at_scale);
         if (near_decay(admitted) || small_stage && admitted < GROUP_LIMIT) && self.0 <= i32::MAX - BLOCK {
             Self(self.0 + BLOCK)
         } else {
@@ -101,6 +126,8 @@ impl DecayScale {
         if self == from || value == 0.0 || !value.is_finite() {
             value
         } else {
+            #[cfg(test)]
+            tests::count_work(1);
             shift(value, self.0 - from.0)
         }
     }
@@ -168,11 +195,12 @@ impl<const N: usize> RatioState<N> {
         step: impl Fn([f64; N], f64) -> [f64; N],
     ) {
         if !self.stages.lowered {
-            let next = if DecayScale::ordinary_input(input) {
+            let input_mag = Magnitude::of(input);
+            let next = if input_mag.is_ordinary() {
                 DecayScale::PLAIN
             } else {
                 let stages = &self.stages.words;
-                self.scale.for_group(peak(stages), stages.iter().copied().any(near_decay), input)
+                self.scale.for_group(Magnitude::peak(stages), stages.iter().copied().any(near_decay), input_mag)
             };
             if next != self.scale {
                 self.stages.words = self.stages.words.map(|word| next.convert(word, self.scale));
@@ -189,7 +217,32 @@ impl<const N: usize> RatioState<N> {
 
 #[cfg(test)]
 mod tests {
-    use super::DecayScale;
+    use super::{DecayScale, Magnitude};
+    use crate::raw::indicators::{
+        RecursivePpo, kcw, kcw_final_state, kcw_resume, natr, natr_final_state, natr_resume,
+        trix_final_state, trix_resume,
+    };
+
+    thread_local! {
+        static WORK: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn count_work(ops: usize) {
+        WORK.with(|work| {
+            if let Some((used, limit)) = work.get() {
+                let used = used + ops;
+                assert!(used <= limit, "{used} decay conversions exceed limit {limit}");
+                work.set(Some((used, limit)));
+            }
+        });
+    }
+
+    fn run_counted<T>(limit: usize, f: impl FnOnce() -> T) -> (T, usize) {
+        WORK.set(Some((0, limit)));
+        let out = f();
+        let (used, _) = WORK.replace(None).unwrap();
+        (out, used)
+    }
 
     #[test]
     fn convert_saturates_f64_max_to_signed_zero_past_2098_bits() {
@@ -205,6 +258,93 @@ mod tests {
             max.wide(2.0_f64.powi(-800)).div(max.wide(2.0_f64.powi(-600))).value(),
             2.0_f64.powi(-200),
         );
-        assert!(max.for_group(2.0_f64.powi(-950), false, 0.0) == max);
+        assert!(max.for_group(Magnitude::of(2.0_f64.powi(-950)), false, Magnitude::ZERO) == max);
+    }
+
+    #[test]
+    fn negative_carried_magnitude_prevents_spurious_scale_lift() {
+        let scale = DecayScale::PLAIN.for_step(Magnitude::of(-2.0_f64.powi(600)), Magnitude::of(2.0_f64.powi(-1000)));
+        assert!(scale == DecayScale::PLAIN);
+    }
+
+    #[test]
+    fn flat_run_natr_and_kcw_conversion_work_scales_linearly() {
+        let bars = |flat_rows: usize| {
+            let mut h = vec![101.0, 103.0, 100.0, 102.0];
+            let mut l = vec![99.0, 101.0, 98.0, 100.0];
+            let mut c = vec![100.0, 102.0, 99.0, 101.0];
+            h.resize(4 + flat_rows, 100.0);
+            l.resize(4 + flat_rows, 100.0);
+            c.resize(4 + flat_rows, 100.0);
+            (h, l, c)
+        };
+        let (sh, sl, sc) = bars(4_000);
+        let (lh, ll, lc) = bars(16_000);
+
+        let (small_natr, small_n_ops) = run_counted(sh.len() * 4, || natr(&sh, &sl, &sc, 2));
+        let (large_natr, large_n_ops) = run_counted(lh.len() * 4, || natr(&lh, &ll, &lc, 2));
+        assert_eq!(small_natr.last(), Some(&0.0));
+        assert_eq!(large_natr.last(), Some(&0.0));
+        assert!(small_n_ops > 0 && large_n_ops <= small_n_ops * 5);
+
+        let (small_kcw, small_k_ops) = run_counted(sh.len() * 6, || kcw(&sc, &sh, &sl, 2, 2, 1.0));
+        let (large_kcw, large_k_ops) = run_counted(lh.len() * 6, || kcw(&lc, &lh, &ll, 2, 2, 1.0));
+        assert_eq!(small_kcw.last(), Some(&0.0));
+        assert_eq!(large_kcw.last(), Some(&0.0));
+        assert!(small_k_ops > 0 && large_k_ops <= small_k_ops * 5);
+    }
+
+    #[test]
+    fn maximum_scale_recursive_ratios_append_in_bounded_work() {
+        const MAX_SCALE: f64 = 2_147_483_136.0;
+        const ROWS: usize = 1000;
+        let seed_c = [100.0, 102.0, 99.0, 101.0, 103.0, 100.0, 102.0, 101.0];
+        let seed_h: Vec<_> = seed_c.iter().map(|x| x + 1.0).collect();
+        let seed_l: Vec<_> = seed_c.iter().map(|x| x - 1.0).collect();
+        let n = seed_c.len();
+
+        let mut flat_h = seed_h.clone();
+        let mut flat_l = seed_l.clone();
+        let mut flat_c = seed_c.to_vec();
+        flat_h.resize(n + ROWS, seed_c[n - 1]);
+        flat_l.resize(n + ROWS, seed_c[n - 1]);
+        flat_c.resize(n + ROWS, seed_c[n - 1]);
+
+        let mut natr_state = natr_final_state(&seed_h, &seed_l, &seed_c, 2).unwrap();
+        natr_state[1] = MAX_SCALE;
+        let mut out = Vec::new();
+        let (next, ops) = run_counted(ROWS * 4, || natr_resume(&flat_h, &flat_l, &flat_c, 2, n, &natr_state, &mut out));
+        assert!(next.is_some());
+        assert!(out.len() == ROWS && out.iter().all(|&v| v == 0.0) && ops <= ROWS * 2);
+
+        let mut kcw_state = kcw_final_state(&seed_c, &seed_h, &seed_l, 3, 2).unwrap();
+        kcw_state[1] = MAX_SCALE;
+        out.clear();
+        let (next, ops) = run_counted(ROWS * 6, || kcw_resume(&flat_c, &flat_h, &flat_l, 3, 2, 1.0, n, &kcw_state, &mut out));
+        assert!(next.is_some());
+        assert!(out.len() == ROWS && out.iter().all(|&v| v == 0.0) && ops <= ROWS * 2);
+
+        let ppo = RecursivePpo::new(3, 4, 1).unwrap();
+        let mut ppo_state = ppo.state(&seed_c, 0).unwrap();
+        *ppo_state.last_mut().unwrap() = MAX_SCALE;
+        let mut ppo_next = vec![0.0; ppo_state.len()];
+        let (values, ops) = run_counted(ROWS * 12, || {
+            let mut prev = ppo_state;
+            let mut vals = Vec::with_capacity(ROWS);
+            for row in n..n + ROWS {
+                vals.push(ppo.step(0.0, row, &prev, &mut ppo_next).unwrap());
+                std::mem::swap(&mut prev, &mut ppo_next);
+            }
+            vals
+        });
+        assert!(values.iter().all(|&v| v == f64::INFINITY) && ops > 0);
+
+        let mut trix_state: [f64; 4] = trix_final_state(&seed_c, 3).unwrap().try_into().unwrap();
+        trix_state[3] = MAX_SCALE;
+        let mut trix_close = seed_c.to_vec();
+        trix_close.push(101.0);
+        out.clear();
+        let (next, ops) = run_counted(8, || trix_resume(&trix_close, 3, n, &trix_state, &mut out));
+        assert!(next.is_some() && out == [f64::INFINITY] && ops == 3);
     }
 }

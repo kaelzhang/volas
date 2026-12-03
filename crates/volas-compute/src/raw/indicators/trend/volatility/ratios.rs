@@ -1,6 +1,6 @@
 //! The normalized true-range projections keep decaying ATR and EMA terms live.
 
-use crate::range::decay::{DecayScale, near_decay, peak};
+use crate::range::decay::{DecayScale, Magnitude, near_decay};
 use volas_core::float::Wide;
 use super::{Atr, atr_final_state, atr_project, kcw_value, natr_value, smoothing, tr_at_aligned, tr_value};
 use super::super::{ema, ema_final_state};
@@ -19,8 +19,8 @@ impl RatioAtr {
         let mut scale = DecayScale::PLAIN;
         if atr.0 >= 0.0 && (atr.0 == 0.0 || near_decay(atr.0)) {
             let values = (1..end).map(|row| tr_at_aligned(h, l, c, row));
-            let peak = values.clone().fold(0.0_f64, f64::max);
-            scale = scale.for_step(0.0, peak);
+            let peak = values.clone().fold(Magnitude::ZERO, |peak, x| peak.max(Magnitude::of(x)));
+            scale = scale.for_step(Magnitude::ZERO, peak);
             if scale != DecayScale::PLAIN {
                 let sum = values.map(|x| scale.input(x)).fold(0.0, |sum, x| sum + x);
                 return Some(Self { atr: Atr(sum / period as f64), scale });
@@ -53,8 +53,8 @@ impl RatioAtr {
             return;
         }
         let tr = crate::missing::term(&reads, tr_value(reads));
-        let retained = if average.is_identity() { 0.0 } else { self.atr.0 };
-        let scale = self.scale.for_step(retained, tr);
+        let retained = if average.is_identity() { Magnitude::ZERO } else { Magnitude::of(self.atr.0) };
+        let scale = self.scale.for_step(retained, Magnitude::of(tr));
         let carried = scale.convert(self.atr.0, self.scale);
         self.atr = if scale == DecayScale::PLAIN {
             Atr(carried).step(average, reads)
@@ -99,7 +99,7 @@ impl RatioEma {
         let lead = close.iter().take_while(|x| x.is_nan()).count();
         let end = lead.checked_add(period)?;
         let seed = close.get(..end)?;
-        let scale = DecayScale::PLAIN.for_step(0.0, peak(seed));
+        let scale = DecayScale::PLAIN.for_step(Magnitude::ZERO, Magnitude::peak(seed));
         let value = if scale == DecayScale::PLAIN {
             ema_final_state(seed, period)?[0]
         } else {
@@ -115,8 +115,8 @@ impl RatioEma {
     }
 
     fn step(&mut self, input: f64, k: f64) {
-        let retained = if k == 1.0 { 0.0 } else { self.value };
-        let scale = self.scale.for_step(retained, input);
+        let retained = if k == 1.0 { Magnitude::ZERO } else { Magnitude::of(self.value) };
+        let scale = self.scale.for_step(retained, Magnitude::of(input));
         self.value = smoothing::ema(scale.convert(self.value, self.scale), scale.input(input), k);
         self.scale = scale;
     }
