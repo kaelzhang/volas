@@ -63,7 +63,7 @@ impl<'py> FromPyObject<'_, 'py> for FillNames<'py> {
         } else if let Ok(tuple) = obj.cast_exact::<PyTuple>() {
             Self::Tuple(tuple.to_owned())
         } else {
-            return Ok(Self::Sequence(obj.extract()?));
+            return Ok(Self::Sequence(crate::sequence::sequence_items(&obj, "column labels")?));
         };
         names.visit(|_, _| Ok(()))?;
         Ok(names)
@@ -345,9 +345,10 @@ impl PyDataFrame {
         index: bool,
         header: bool,
         na_rep: &str,
-        columns: Option<Vec<String>>,
+        columns: Option<&Bound<'_, PyAny>>,
         float_format: Option<&str>,
     ) -> PyResult<Option<String>> {
+        let columns = crate::sequence::optional_argument_items::<String>(columns, "columns", "column labels")?;
         // Windowed: emit only the logical M rows (a zero-cost borrow when unbounded)
         // — the CSV never carries the hidden margin.
         let view = self.read()?;

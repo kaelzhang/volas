@@ -19,7 +19,7 @@ impl PyDataFrame {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         data: &Bound<'_, PyAny>,
-        columns: Option<Vec<String>>,
+        columns: Option<&Bound<'_, PyAny>>,
         index: Option<&Bound<'_, PyAny>>,
         time_frame: Option<&Bound<'_, PyAny>>,
         cumulators: Option<&Bound<'_, PyDict>>,
@@ -27,6 +27,7 @@ impl PyDataFrame {
         #[pyo3(from_py_with = crate::convert::extract_optional_integer)] window: Option<i128>,
         max_lookback: Option<LookbackBound>,
     ) -> PyResult<Self> {
+        let columns = crate::sequence::optional_argument_items::<String>(columns, "columns", "column labels")?;
         // The windowing arguments are checked before any data is read.
         let bounds = crate::frame_bounded::bounds(window, max_lookback)?;
         // `data` is polymorphic over volas's own inputs: another volas DataFrame (copied —

@@ -156,10 +156,11 @@ impl PyDataFrame {
     pub(crate) fn drop(
         &self,
         py: Python<'_>,
-        labels: Vec<Py<PyAny>>,
+        labels: &Bound<'_, PyAny>,
         #[pyo3(from_py_with = crate::convert::extract_integer)] axis: i64,
         errors: &str,
     ) -> PyResult<PyDataFrame> {
+        let labels = crate::sequence::argument_items::<Py<PyAny>>(labels, "labels", "labels")?;
         let view = self.read()?;
         let df = view.as_ref();
         let ignore_missing = match errors {

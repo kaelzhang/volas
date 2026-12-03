@@ -337,7 +337,10 @@ On a zero-column frame with a range index, slicing with a step and sorting by
 index preserve an implicit range, including descending ranges. Equality compares
 ranges without materializing labels. Operations that need per-row storage, such
 as `df.index`, `reset_index(drop=False)`, scalar column assignment, and
-`duplicated()`, raise `MemoryError` if the reservation fails. The text repr
+`duplicated()`, raise `MemoryError` if the reservation fails. A length an input
+declares without memory behind it (a `range`, a zero-stride NumPy array, a class's
+`__len__`, a pickle state) is admitted before anything is reserved: storage past the
+host's physical memory raises `MemoryError` naming its bytes. The text repr
 shows five head and five tail labels past 60 rows, with the shape in its footer.
 `to_string(max_rows=...)` uses the same truncation rules as for populated frames.
 

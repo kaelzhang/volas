@@ -450,11 +450,13 @@ pub(crate) fn position_list(key: &Bound<'_, PyAny>) -> PyResult<Option<Vec<isize
         if let Some(a) = crate::coerce::numpy_input::<i64>(key)? {
             // a position past `isize` saturates: it is out of range, as `norm_idx` says
             let saturate = |i: i64| isize::try_from(i).unwrap_or(if i < 0 { isize::MIN } else { isize::MAX });
-            return Ok(Some(a.values().iter().map(|&i| saturate(i)).collect()));
+            let mut positions = volas_core::reserve_rows(a.values().len(), "row positions").map_err(crate::pyerr)?;
+            positions.extend(a.values().iter().map(|&i| saturate(i)));
+            return Ok(Some(positions));
         }
     }
-    let Some(items) = applies(key.extract::<Vec<Bound<'_, PyAny>>>())? else { return Ok(None) };
-    let mut positions = Vec::with_capacity(items.len());
+    let Some(items) = applies(crate::sequence::sequence_items::<Bound<'_, PyAny>>(key, "row positions"))? else { return Ok(None) };
+    let mut positions = volas_core::reserve_rows(items.len(), "row positions").map_err(crate::pyerr)?;
     for item in &items {
         match position_key(item)? {
             Some(i) => positions.push(i),

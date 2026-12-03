@@ -12,6 +12,7 @@ use volas_core::{
 
 #[allow(unused_imports)]
 use crate::*;
+use crate::sequence::sequence_items;
 
 /// A NumPy element type every bit pattern of which is a value of the type — what Rust
 /// may read out of a foreign buffer as it is. `bool` is not one (a byte other than 0 /
@@ -83,10 +84,10 @@ impl<T: Plain> NumpyInput<'_, T> {
     }
 
     /// The values as an owned vector (Rust's own copy moves out; a borrow is copied).
-    pub(crate) fn into_vec(self) -> Vec<T> {
+    pub(crate) fn into_vec(self) -> PyResult<Vec<T>> {
         match self.0 {
-            Admitted::Owned(values) => values,
-            Admitted::Borrowed(_) => self.values().to_vec(),
+            Admitted::Owned(values) => Ok(values),
+            Admitted::Borrowed(_) => numpy_values(self.values().len(), |out| out.extend_from_slice(self.values())),
         }
     }
 }
@@ -99,23 +100,30 @@ fn regular<T>(data: *const T, len: usize, stride: isize) -> bool {
     (data as usize).is_multiple_of(std::mem::align_of::<T>()) && (len < 2 || stride == std::mem::size_of::<T>() as isize)
 }
 
+/// The `len` values `fill` reads out of a NumPy array, admitted against the host's memory
+/// and reserved fallibly first (`MemoryError` naming the bytes, [`volas_core::reserve_rows`]):
+/// an array's length is no proof of memory — a zero-stride array declares any length.
+fn numpy_values<T>(len: usize, fill: impl FnOnce(&mut Vec<T>)) -> PyResult<Vec<T>> {
+    let mut out = volas_core::reserve_rows(len, "NumPy values").map_err(pyerr)?;
+    fill(&mut out);
+    Ok(out)
+}
+
 /// `len` elements of `T` at `data`, `stride` bytes apart, read unaligned into Rust's
-/// own buffer (byte-swapped when `swapped`). Out of line: the regular layout never
-/// comes here.
+/// own buffer (byte-swapped when `swapped`), admitted first ([`numpy_values`]). Out of
+/// line: the regular layout never comes here.
 ///
 /// # Safety
 /// The `len` elements must lie inside one live allocation, readable for the call.
 #[cold]
 #[inline(never)]
-unsafe fn gathered<T: Plain>(data: *const u8, len: usize, stride: isize, swapped: bool) -> Vec<T> {
-    (0..len)
-        .map(|i| {
-            // SAFETY: element `i` lies inside the allocation (the caller's contract);
-            // every bit pattern is a `T` (`Plain`), read without assuming alignment.
-            let value = unsafe { data.offset(i as isize * stride).cast::<T>().read_unaligned() };
-            if swapped { value.swapped() } else { value }
-        })
-        .collect()
+unsafe fn gathered<T: Plain>(data: *const u8, len: usize, stride: isize, swapped: bool) -> PyResult<Vec<T>> {
+    numpy_values(len, |out| out.extend((0..len).map(|i| {
+        // SAFETY: element `i` lies inside the allocation (the caller's contract);
+        // every bit pattern is a `T` (`Plain`), read without assuming alignment.
+        let value = unsafe { data.offset(i as isize * stride).cast::<T>().read_unaligned() };
+        if swapped { value.swapped() } else { value }
+    })))
 }
 
 /// A 1-D NumPy array of `T` values — native, or in the other byte order — admitted
@@ -129,7 +137,7 @@ pub(crate) fn numpy_input<'py, T: Plain>(v: &Bound<'py, PyAny>) -> PyResult<Opti
             return Ok(Some(NumpyInput(Admitted::Borrowed(reading))));
         }
         // SAFETY: NumPy's own description of a live array, borrowed for reading.
-        let values = unsafe { gathered(array.data().cast::<u8>(), len, stride, false) };
+        let values = unsafe { gathered(array.data().cast::<u8>(), len, stride, false) }?;
         return Ok(Some(NumpyInput(Admitted::Owned(values))));
     }
     let Ok(array) = v.cast::<PyUntypedArray>() else { return Ok(None) };
@@ -147,7 +155,7 @@ pub(crate) fn numpy_input<'py, T: Plain>(v: &Bound<'py, PyAny>) -> PyResult<Opti
     // Python (or writes the array) while they are read.
     let values = unsafe {
         gathered((*array.as_array_ptr()).fields.data.cast::<u8>(), array.len(), array.strides()[0], true)
-    };
+    }?;
     Ok(Some(NumpyInput(Admitted::Owned(values))))
 }
 
@@ -167,11 +175,12 @@ pub(crate) fn numpy_bools(v: &Bound<'_, PyAny>) -> PyResult<Option<Vec<bool>>> {
         // SAFETY: `len` initialized bytes at `data` (alignment 1), borrowed for reading
         // while `_reading` lives. A byte holds any bit pattern, a Rust `bool` does not.
         let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-        return Ok(Some(bytes.iter().map(|&b| b != 0).collect()));
+        return numpy_values(len, |out| out.extend(bytes.iter().map(|&b| b != 0))).map(Some);
     }
     // SAFETY: NumPy's own description of the live array, borrowed for reading.
-    let bytes = unsafe { gathered::<u8>(data, len, stride, false) };
-    Ok(Some(bytes.iter().map(|&b| b != 0).collect()))
+    let bytes = unsafe { gathered::<u8>(data, len, stride, false) }?;
+    // the gathered bytes become the bits in place: no second buffer
+    Ok(Some(bytes.into_iter().map(|b| b != 0).collect()))
 }
 
 /// Whether two indices of a 2-D view reach one element — decided exactly, in constant
@@ -466,7 +475,7 @@ pub(crate) fn masked_array_column(v: &Bound<'_, PyAny>) -> PyResult<Option<Colum
     let Some(ma) = numpy_ma(v)? else { return Ok(None) };
     let py = v.py();
     let mask = ma.call_method1("getmaskarray", (v,))?;
-    let missing: Vec<bool> = mask.call_method0("tolist")?.extract()?;
+    let missing = sequence_items::<bool>(&mask.call_method0("tolist")?, "missing-value flags")?;
     // the data as a plain ndarray (what `.data` is, without a subclass's say in it)
     let mut data = ndarray_method(v, "view", &[py.get_type::<PyUntypedArray>().into_any()], None)?;
     if missing.contains(&true) {
@@ -494,17 +503,17 @@ fn masked_typed_column(t: &Bound<'_, pyo3::types::PyTuple>) -> PyResult<Option<C
     let Ok(dtype) = t.get_item(2)?.extract::<String>() else {
         return Ok(None);
     };
-    let Some(mask) = applies(t.get_item(1)?.extract::<Vec<bool>>())? else {
+    let Some(mask) = applies(sequence_items::<bool>(&t.get_item(1)?, "missing-value flags"))? else {
         return Ok(None);
     };
     let dt = parse_dtype(&dtype)?;
     let vals = t.get_item(0)?;
     let array = column_array(&vals)?;
     let dense = match dt {
-        DType::I64 => Column::i64(vals.extract()?),
-        DType::I32 => Column::i32(vals.extract()?),
-        DType::Bool => Column::bool(vals.extract()?),
-        DType::Utf8 => Column::str(vals.extract()?),
+        DType::I64 => Column::i64(sequence_items(&vals, "int64 values")?),
+        DType::I32 => Column::i32(sequence_items(&vals, "int32 values")?),
+        DType::Bool => Column::bool(sequence_items(&vals, "bool values")?),
+        DType::Utf8 => Column::str(sequence_items(&vals, "str values")?),
         DType::F64 => return masked_f64_column(&vals, &mask, array.is_some()).map(Some),
         _ => {
             return Err(PyTypeError::new_err(
@@ -622,12 +631,12 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     // A Python list infers its dtype like pandas/NumPy: all-bool -> bool, all-int
     // -> int64, else float64 (empty -> float64). Bool / int are tried before float
     // because a strict bool/int extraction won't match a float list.
-    if let Some(vv) = applies(v.extract::<Vec<bool>>())? {
+    if let Some(vv) = applies(sequence_items::<bool>(v, "bool values"))? {
         if !vv.is_empty() {
             return Ok(Column::bool(vv));
         }
     }
-    if let Some(vv) = applies(v.extract::<Vec<i64>>())? {
+    if let Some(vv) = applies(sequence_items::<i64>(v, "int64 values"))? {
         if !vv.is_empty() {
             return Ok(Column::i64(vv));
         }
@@ -652,32 +661,32 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
         }
         Ok(())
     };
-    if let Some(vv) = applies(v.extract::<Vec<f64>>())? {
+    if let Some(vv) = applies(sequence_items::<f64>(v, "float64 values"))? {
         check_float_inference()?;
         return Ok(Column::f64(vv));
     }
-    if let Some(vv) = applies(v.extract::<Vec<String>>())? {
+    if let Some(vv) = applies(sequence_items::<String>(v, "str values"))? {
         return Ok(Column::str(vv));
     }
     // A list containing `None` carries missing values: infer the present values'
     // dtype (bool -> int -> float, like the dense case) and mark each `None` cell
     // `volas.NA`. int/bool keep their dtype (pandas upcasts to float/object).
-    if let Some(vv) = applies(v.extract::<Vec<Option<bool>>>())? {
+    if let Some(vv) = applies(sequence_items::<Option<bool>>(v, "bool values"))? {
         if vv.iter().any(Option::is_some) {
             return Ok(Column::bool_from_options(vv));
         }
     }
-    if let Some(vv) = applies(v.extract::<Vec<Option<i64>>>())? {
+    if let Some(vv) = applies(sequence_items::<Option<i64>>(v, "int64 values"))? {
         if vv.iter().any(Option::is_some) {
             return Ok(Column::i64_from_options(vv));
         }
     }
-    if let Some(vv) = applies(v.extract::<Vec<Option<f64>>>())? {
+    if let Some(vv) = applies(sequence_items::<Option<f64>>(v, "float64 values"))? {
         check_float_inference()?;
         // a float carries missing in-band as NaN (also the all-`None` fallback).
         return Ok(Column::f64(vv.iter().map(|x| x.unwrap_or(f64::NAN)).collect()));
     }
-    if let Some(vv) = applies(v.extract::<Vec<Option<String>>>())? {
+    if let Some(vv) = applies(sequence_items::<Option<String>>(v, "str values"))? {
         return Ok(Column::str_from_options(vv));
     }
     // A list may carry the `volas.NA` symbol itself (not `None`) — normalise it to
@@ -741,16 +750,16 @@ fn is_sequence(v: &Bound<'_, PyAny>) -> bool {
 /// Copy a supported native numeric dtype through the checked NumPy layout.
 fn native_numeric_column(v: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
     if let Some(a) = numpy_input::<f64>(v)? {
-        return Ok(Some(Column::f64(a.into_vec())));
+        return Ok(Some(Column::f64(a.into_vec()?)));
     }
     if let Some(a) = numpy_input::<f32>(v)? {
-        return Ok(Some(Column::f32(a.into_vec())));
+        return Ok(Some(Column::f32(a.into_vec()?)));
     }
     if let Some(a) = numpy_input::<i64>(v)? {
-        return Ok(Some(Column::i64(a.into_vec())));
+        return Ok(Some(Column::i64(a.into_vec()?)));
     }
     if let Some(a) = numpy_input::<i32>(v)? {
-        return Ok(Some(Column::i32(a.into_vec())));
+        return Ok(Some(Column::i32(a.into_vec()?)));
     }
     Ok(None)
 }
@@ -784,6 +793,8 @@ fn exact_array_kind(v: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
 fn array_kind_column(v: &Bound<'_, PyAny>, kind: u8, size: usize, ndim: Option<usize>) -> PyResult<Option<Column>> {
     let ndarray = ndim.is_some();
     let widened = |values: Vec<i64>| Ok(Some(Column::i64(values)));
+    // the int64 values are admitted before any narrower value is read
+    let int64_storage = || volas_core::reserve_rows::<i64>(v.cast::<PyUntypedArray>()?.len(), "NumPy values").map_err(pyerr);
     match kind {
         b'c' => Err(PyTypeError::new_err(
             "complex values have no volas dtype; take .real / .imag / abs() explicitly",
@@ -794,30 +805,29 @@ fn array_kind_column(v: &Bound<'_, PyAny>, kind: u8, size: usize, ndim: Option<u
         b'O' => pyany_to_column(&v.call_method0("tolist")?).map(Some),
         // a NumPy unsigned array widens in Rust; another object through its own cast
         b'u' if ndarray && size < 8 => {
+            let mut values = int64_storage()?;
             if let Some(a) = numpy_input::<u32>(v)? {
-                return widened(a.values().iter().map(|&x| i64::from(x)).collect());
+                values.extend(a.values().iter().map(|&x| i64::from(x)));
+            } else if let Some(a) = numpy_input::<u16>(v)? {
+                values.extend(a.values().iter().map(|&x| i64::from(x)));
+            } else {
+                let a = numpy_input::<u8>(v)?.ok_or_else(column_rank_error)?;
+                values.extend(a.values().iter().map(|&x| i64::from(x)));
             }
-            if let Some(a) = numpy_input::<u16>(v)? {
-                return widened(a.values().iter().map(|&x| i64::from(x)).collect());
-            }
-            if let Some(a) = numpy_input::<u8>(v)? {
-                return widened(a.values().iter().map(|&x| i64::from(x)).collect());
-            }
-            Err(PyTypeError::new_err("column values must be a 1-D array"))
+            widened(values)
         }
         b'u' if size < 8 => pyany_to_column(&v.call_method1("astype", ("int64",))?).map(Some),
         // another uint64 array-like (a pandas Series) as the NumPy array of its values,
         // admitted by the range check below — its own cast to int64 would wrap
         b'u' if !ndarray => pyany_to_column(&v.py().import("numpy")?.call_method1("asarray", (v,))?).map(Some),
         b'u' => {
+            let mut values = int64_storage()?;
             let a = numpy_input::<u64>(v)?
                 .ok_or_else(|| PyTypeError::new_err("column values must be a 1-D array"))?;
-            let vals = a
-                .values()
-                .iter()
-                .map(|&x| i64::try_from(x).map_err(|_| int64_overflow()))
-                .collect::<PyResult<Vec<i64>>>()?;
-            widened(vals)
+            for &x in a.values() {
+                values.push(i64::try_from(x).map_err(|_| int64_overflow())?);
+            }
+            widened(values)
         }
         _ => Ok(None),
     }

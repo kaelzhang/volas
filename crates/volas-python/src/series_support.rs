@@ -305,7 +305,7 @@ pub(crate) fn bool_mask_key<'a>(
         }
         return Ok(Some(BoolMask(bits)));
     }
-    match applies(key.extract::<Vec<bool>>())? {
+    match applies(crate::sequence::sequence_items::<bool>(key, "mask values"))? {
         Some(m) if !m.is_empty() => Ok(Some(BoolMask(m))),
         _ => Ok(None),
     }

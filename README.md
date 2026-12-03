@@ -248,6 +248,10 @@ labels and values and start a new computation series. See
 indexing axis respect positive and negative strides.
 Zero-column frames retain their row count. Range-based slicing keeps labels implicit,
 and operations that require row storage raise `MemoryError` if it cannot be reserved.
+A length an input declares without memory behind it — a `range`, a zero-stride NumPy
+array, a class's `__len__`, a pickle state — is never reserved on trust: storage past
+the host's physical memory raises `MemoryError` naming its bytes before anything is
+allocated.
 
 Arrow imports borrow matching buffers by default (`copy=False`) when they can
 borrow the input as one chunk. Multi-batch tables and layouts that require
