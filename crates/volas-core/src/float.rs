@@ -325,6 +325,16 @@ impl Wide {
         Self::new(self.significand / other.significand, self.power.saturating_sub(other.power))
     }
 
+    /// Base-10 logarithm with the exponent retained when conversion would
+    /// overflow or round into the subnormal range.
+    pub fn log10(self) -> f64 {
+        if (-1022..=1023).contains(&self.power) {
+            self.value().log10()
+        } else {
+            self.significand.log10() + f64::from(self.power) * std::f64::consts::LOG10_2
+        }
+    }
+
     pub(crate) fn sqrt(self) -> Self {
         let significand = if self.power & 1 == 0 { self.significand } else { self.significand * 2.0 };
         Self::new(significand.sqrt(), self.power.div_euclid(2))

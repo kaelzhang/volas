@@ -388,7 +388,8 @@ every magnitude a float holds, on every path:
     scale when a high–low range overflows;
   - Vortex, CHOP, IMI and ULTOSC recover overflowing price differences and
     window sums from the prices in the affected window. Scaled sums feed the
-    ratio directly, including CHOP's ratio before taking the logarithm;
+    ratio directly. CHOP retains the quotient's exponent through the logarithm
+    when the quotient overflows or enters the subnormal range;
   - Supertrend reads the ATR at its carried scale when forming the trailing bands.
     `ttm_squeeze.on` compares the bands at a common scale when a true range overflows;
   - KAMA bounds the efficiency ratio at one for rising and falling prices and fits
@@ -409,8 +410,10 @@ every magnitude a float holds, on every path:
     divided before rounding to float64. The four-term symmetric average
     (`swma` and the weighted averages in RVI) and the DKX midpoint retain
     each weighted term's exponent when overflowing terms can cancel;
-  - KST's four-leg sum and the Rust KDJ J-line projection recover from overflowing
-    intermediate products when the result fits in float64.
+  - KST carries oversized single-bar rates of change through each leg's SMA and
+    the weighted sum across legs. Cancellation can reveal a finite result within
+    or across the legs. The Rust KDJ J-line projection also recovers from
+    overflowing intermediate products when the result fits in float64.
   - Connors RSI orders the one-bar price ratios before converting to percent and
     uses a wide quotient to distinguish ties caused by overflow or underflow.
   - RSI and CMO keep the Wilder gain and loss in a common scale when a close

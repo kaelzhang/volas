@@ -25,6 +25,7 @@ own type system.
 | Cached negated comparison directive, e.g. `-(ema:3 > ema:5)` | no directive cache | nullable `int64` in both the first result and refresh after append |
 | Relative Vigor Index | no built-in indicator | batch calculation and append recover the ratio when cancellation rounds either mean to zero. [Relative Vigor Index](docs/indicators-volas.md#user-content-indicator-relative_vigor) |
 | ALMA, SWMA, T3, ADOSC, KDJ, RSI, CMO, PPO, BIAS, NVI and PVI | no built-in indicators | preserve representable weighted values, percentages and volume-index growth across extreme input scales. [Indicator arithmetic](docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way) |
+| KST and CHOP | no built-in indicators | preserve representable results when a rate of change exceeds float64 before averaging or when CHOP's quotient leaves the normal range before taking its logarithm. [Indicator arithmetic](docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way) |
 | A `timedelta64` array as a column | a `timedelta64[ns]` column | raises `TypeError` — there is no timedelta dtype |
 
 ---

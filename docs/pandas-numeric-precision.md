@@ -21,7 +21,7 @@ WVAD, RSV and KDJ, SMI, ROCR100, NATR, BRAR, VR, RSI, IMI, ±DI and ULTOSC recov
 AD, ADOSC, CMF and III retain small close-location terms after cancellation. III preserves representable flow through a subnormal or rounded-to-zero quotient. EMA seeds, including cascade seeds, keep a separate exponent when an ordered subtotal overflows.
 VR, Vortex, BRAR and Relative Vigor recover ratios when one side rounds to zero. BRAR also preserves subnormal remainders after overflowing differences cancel. Bollinger edges, ULTOSC, ALMA and multiplied standard deviation recover representable extreme-scale values.
 Candlestick signals recover after an overflowing body, shadow, range, or threshold.
-Period-one EMA and EFI use the current observation. Connors RSI preserves extreme return ordering, and KST recovers representable weighted sums.
+Period-one EMA and EFI use the current observation. Connors RSI preserves extreme return ordering. KST can average oversized rates of change, and CHOP can take the logarithm of a quotient outside the normal float64 range.
 Cached recursive MAVP uses the same overflow recovery through its
 [history checkpoints](directives.md#refresh-cost).
 See the [indicator input reference](indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way).
