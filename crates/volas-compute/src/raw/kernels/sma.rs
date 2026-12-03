@@ -68,6 +68,7 @@ fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S]
                     clean = clean && sum.value().is_finite();
                     if clean {
                         sum = Csum::of(src[($i + 1 - period).max(start)..=$i].iter().copied());
+                        clean = sum.is_exact();
                     }
                 }
 
@@ -247,26 +248,101 @@ pub(crate) fn sma_internal_slid_pass<S: crate::pass::StateSink>(data: &[f64], pe
 // External-input SMA's original careful pass predates internal IEEE terms. Keep
 // its original value-only code generation; only the new internal fallback needs
 // the cold boundary above. Both use this one owner for state and admission.
-#[inline(always)]
+#[cold]
+#[inline(never)]
 fn sma_careful<const INTERNAL: bool, S: crate::pass::StateSink>(data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
     let n = data.len();
-    if S::CAPTURE && origin.checked_add(n).is_none() { return vec![f64::NAN; n]; }
     states.restart();
-    // Careful path — window-local (see [`crate::guard`]): the running sum holds only
-    // finite rows; a window holding a non-finite input is missing, so a bad row
-    // never outlives its window.
-    // The SMA's position belongs only to its carried state.
-    if !S::CAPTURE {
-        let mut slide = Slide::<1>::at(0);
-        return (0..n).map(|i| sma_row_with::<INTERNAL>(&mut slide, period, i, |j| data[j])).collect();
-    }
-    let mut slide = Slide::<1>::at(origin);
-    let mut out = Vec::with_capacity(n);
+    let pf = period as f64;
+    let mut out = vec![f64::NAN; n];
+    let mut sum = Csum::default();
+    let mut bad = 0usize;
+    let (mut nan_cnt, mut pos_inf, mut neg_inf) = (0usize, 0usize, 0usize);
+    let mut amort: Option<crate::range::amortized::AmortizedSum> = None;
+    let row = |j: usize| data[j];
+    let track_bad = |x: f64, delta: isize, bad: &mut usize, nans: &mut usize, pi: &mut usize, ni: &mut usize| {
+        *bad = bad.wrapping_add_signed(delta);
+        if INTERNAL {
+            if x.is_nan() {
+                *nans = nans.wrapping_add_signed(delta);
+            } else if x.is_sign_positive() {
+                *pi = pi.wrapping_add_signed(delta);
+            } else {
+                *ni = ni.wrapping_add_signed(delta);
+            }
+        }
+    };
     let mut from = 0;
     while from < n {
         let end = states.next_end(from + 1, n);
-        out.extend((from..end).map(|i| sma_row_with::<INTERNAL>(&mut slide, period, i, |j| data[j])));
-        states.record(end - 1, n, |out| slide.append_state(out));
+        for i in from..end {
+            let x = data[i];
+            if !crate::missing::is_missing(x) {
+                if amort.is_none() {
+                    sum.add(x);
+                }
+            } else {
+                track_bad(x, 1, &mut bad, &mut nan_cnt, &mut pos_inf, &mut neg_inf);
+            }
+            if i >= period {
+                let old = data[i - period];
+                if !crate::missing::is_missing(old) {
+                    if amort.is_none() {
+                        sum.sub(old);
+                    }
+                } else {
+                    track_bad(old, -1, &mut bad, &mut nan_cnt, &mut pos_inf, &mut neg_inf);
+                }
+            }
+            if let Some(a) = &mut amort {
+                a.step(i, period, n, &row);
+            } else if i + 1 >= period && !sum.is_exact() {
+                sum = Csum::of(data[i + 1 - period..=i].iter().copied().filter(|&v| !crate::missing::is_missing(v)));
+                if !sum.is_exact() {
+                    let mut a = crate::range::amortized::AmortizedSum::default();
+                    a.step(i, period, n, &row);
+                    amort = Some(a);
+                }
+            }
+            if i + 1 >= period {
+                out[i] = if bad == 0 {
+                    if let Some(a) = &amort {
+                        let c = a.csum_state();
+                        let m = c.mean(pf);
+                        if m.is_finite() { m } else { a.mean_value(pf) }
+                    } else {
+                        let m = sum.mean(pf);
+                        if m.is_finite() {
+                            m
+                        } else {
+                            let mut a = crate::range::amortized::AmortizedSum::default();
+                            a.step(i, period, n, &row);
+                            let val = a.mean_value(pf);
+                            amort = Some(a);
+                            val
+                        }
+                    }
+                } else if INTERNAL {
+                    let s = if nan_cnt > 0 || (pos_inf > 0 && neg_inf > 0) {
+                        f64::NAN
+                    } else if pos_inf > 0 {
+                        f64::INFINITY
+                    } else {
+                        f64::NEG_INFINITY
+                    };
+                    s / pf
+                } else {
+                    f64::NAN
+                };
+            }
+        }
+        states.record(end - 1, n, |buf| {
+            let state_sum = match &amort {
+                Some(a) => a.csum_state(),
+                None => sum,
+            };
+            Slide::append_components(buf, [state_sum], bad, origin + end);
+        });
         from = end;
     }
     out

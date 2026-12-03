@@ -503,7 +503,11 @@ cannot shift by a value chosen by absolute position. It keeps exact `Σx` and an
 and forms `n·Σx² − (Σx)²` from their canonical words: rounded once by FMA with the
 low-order terms added, or, within `2⁻⁴⁰` of cancellation, summed exactly. That is within
 an ulp or two of the exact variance, exactly `0` for a constant window, and a function of
-the window's values only; O(n), one sliding pass.
+the window's values only; amortized O(n) across both ordinary and extreme-magnitude inputs
+(ordinary windows run in one sliding pass; windows whose sums leave the trusted range
+either prove constant in amortized O(1) or hand off to segment-amortized scaled / wide
+sliding sums that rebuild at most once per window length, or doubling segments for
+expanding windows).
 
 A window with a constant series (zero variance, tested exactly) has `correl` and `beta`
 `0` — TA-Lib's result there, which TA-Lib reaches through an absolute `1e-14` threshold

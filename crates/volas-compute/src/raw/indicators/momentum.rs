@@ -464,8 +464,13 @@ fn cci_slide<const CHECKED: bool>(tp: &[f64], period: usize, origin: usize, stat
         sum.add(tp[i]);
         if !sum.is_exact() {
             clean &= sum.value().is_finite();
-            if clean {
-                sum = Csum::of(tp[i + 1 - period..=i].iter().copied());
+            if !clean {
+                break;
+            }
+            sum = Csum::of(tp[i + 1 - period..=i].iter().copied());
+            if !sum.is_exact() {
+                clean = false;
+                break;
             }
         }
         // SAFETY: `i < n`, the buffer's length.
@@ -485,14 +490,73 @@ fn cci_slide<const CHECKED: bool>(tp: &[f64], period: usize, origin: usize, stat
 fn cci_nonfinite(tp: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
     let n = tp.len();
     states.restart();
-    // A non-finite bar entered: window-local careful path (see `crate::guard`).
-    let mut slide = Slide::<1>::at(origin);
-    let tpf = |j: usize| tp[j];
-    (0..n).map(|i| {
-        let v = cci_row(&mut slide, period, i, tpf);
-        states.record(i, n, |out| slide.append_state(out));
-        v
-    }).collect()
+    let mut out = vec![f64::NAN; n];
+    let mut sum = Csum::default();
+    let mut bad = 0usize;
+    let mut amort: Option<crate::range::amortized::AmortizedSum> = None;
+    let row = |j: usize| tp[j];
+    let pf = period as f64;
+    let low_limit = (f64::MIN_POSITIVE / 0.015) * pf;
+    for i in 0..n {
+        let x = tp[i];
+        if !crate::missing::is_missing(x) {
+            if amort.is_none() {
+                sum.add(x);
+            }
+        } else {
+            bad += 1;
+        }
+        let full = i + 1 >= period;
+        if let Some(a) = &mut amort {
+            a.step(i, period, n, &row);
+        } else if full && !sum.is_exact() {
+            sum = Csum::of(tp[i + 1 - period..=i].iter().copied().filter(|&v| !crate::missing::is_missing(v)));
+            if !sum.is_exact() {
+                let mut a = crate::range::amortized::AmortizedSum::default();
+                a.step(i, period, n, &row);
+                amort = Some(a);
+            }
+        }
+        let leaving = if full { tp[i + 1 - period] } else { f64::NAN };
+        if full {
+            if bad == 0 {
+                let prices = tp[i + 1 - period..=i].iter().copied();
+                let read_amort = |a: &mut Option<crate::range::amortized::AmortizedSum>| {
+                    let a = a.get_or_insert_with(|| {
+                        let mut fresh = crate::range::amortized::AmortizedSum::default();
+                        fresh.step(i, period, n, &row);
+                        fresh
+                    });
+                    let (unit, center) = a.scaled_center(pf);
+                    let (num, sum_dev) = cci_parts(prices.clone().map(|p| volas_core::float::shift(p, -unit)), center);
+                    cci_of(num, sum_dev, period)
+                };
+                out[i] = if amort.is_some() {
+                    read_amort(&mut amort)
+                } else {
+                    let center = Center::from_sum(sum.words(), pf);
+                    let (num, sum_dev) = cci_parts(prices.clone(), center);
+                    if !sum_dev.is_finite() || (sum_dev != 0.0 && sum_dev < low_limit) {
+                        read_amort(&mut amort)
+                    } else {
+                        cci_of(num, sum_dev, period)
+                    }
+                };
+            }
+            if !crate::missing::is_missing(leaving) {
+                if amort.is_none() {
+                    sum.sub(leaving);
+                }
+            } else {
+                bad -= 1;
+            }
+        }
+        states.record(i, n, |buf| {
+            let state_sum = amort.as_ref().map_or(sum, |a| a.csum_state_without(leaving));
+            Slide::append_components(buf, [state_sum], bad, origin + i + 1);
+        });
+    }
+    out
 }
 
 /// One row of [`cci`] over the typical prices `tp`, resumed from `slide` (add, read,
