@@ -42,7 +42,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use numpy::IntoPyArray;
+use crate::numpy_array::from_vec;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
@@ -96,17 +96,17 @@ fn valid_state(validity: &Validity, n: usize) -> Option<Vec<bool>> {
 fn column_state<'py>(py: Python<'py>, column: &Column) -> PyResult<Bound<'py, PyAny>> {
     let dense = Validity::dense();
     let (values, validity): (Bound<'py, PyAny>, &Validity) = match column.view() {
-        ColumnView::F64(v) => (v.to_vec().into_pyarray(py).into_any(), &dense),
-        ColumnView::F32(v) => (v.to_vec().into_pyarray(py).into_any(), &dense),
-        ColumnView::Datetime(v) => (v.to_vec().into_pyarray(py).into_any(), &dense),
-        ColumnView::I64(v, valid) => (v.to_vec().into_pyarray(py).into_any(), valid),
-        ColumnView::I32(v, valid) => (v.to_vec().into_pyarray(py).into_any(), valid),
-        ColumnView::Bool(v, valid) => (v.to_vec().into_pyarray(py).into_any(), valid),
+        ColumnView::F64(v) => (from_vec(py, v.to_vec())?.into_any(), &dense),
+        ColumnView::F32(v) => (from_vec(py, v.to_vec())?.into_any(), &dense),
+        ColumnView::Datetime(v) => (from_vec(py, v.to_vec())?.into_any(), &dense),
+        ColumnView::I64(v, valid) => (from_vec(py, v.to_vec())?.into_any(), valid),
+        ColumnView::I32(v, valid) => (from_vec(py, v.to_vec())?.into_any(), valid),
+        ColumnView::Bool(v, valid) => (from_vec(py, v.to_vec())?.into_any(), valid),
         ColumnView::Str(v, valid) => {
             (PyList::new(py, (0..v.len()).map(|i| v.get(i)))?.into_any(), valid)
         }
     };
-    let valid = valid_state(validity, column.len()).map(|bits| bits.into_pyarray(py));
+    let valid = valid_state(validity, column.len()).map(|bits| from_vec(py, bits)).transpose()?;
     Ok((column.dtype().name(), values, valid).into_pyobject(py)?.into_any())
 }
 
@@ -139,7 +139,7 @@ fn index_state<'py>(py: Python<'py>, index: &Index) -> PyResult<Bound<'py, PyDic
         }
         IndexKind::Int64(labels) => {
             state.set_item("kind", "int64")?;
-            state.set_item("labels", labels.to_vec().into_pyarray(py))?;
+            state.set_item("labels", from_vec(py, labels.to_vec())?)?;
         }
         IndexKind::Str(labels) => {
             state.set_item("kind", "str")?;
@@ -147,7 +147,7 @@ fn index_state<'py>(py: Python<'py>, index: &Index) -> PyResult<Bound<'py, PyDic
         }
         IndexKind::Datetime(labels, tz) => {
             state.set_item("kind", "datetime")?;
-            state.set_item("labels", labels.to_vec().into_pyarray(py))?;
+            state.set_item("labels", from_vec(py, labels.to_vec())?)?;
             state.set_item("tz", tz_state(tz))?;
         }
     }
@@ -207,13 +207,16 @@ fn computed_state<'py>(py: Python<'py>, column: &ComputedContinuation) -> PyResu
     state.set_item("valid_rows", column.valid_rows)?;
     state.set_item("since", column.since)?;
     state.set_item("first_present", column.first_present)?;
-    state.set_item("state", column.state.as_ref().map(|(at, words)| (*at, words.clone().into_pyarray(py))))?;
-    state.set_item("state_before_last", column.state_before_last.as_ref().map(|words| words.clone().into_pyarray(py)))?;
+    let state_pair = column.state.as_ref().map(|(at, words)| Ok::<_, PyErr>((*at, from_vec(py, words.clone())?))).transpose()?;
+    state.set_item("state", state_pair)?;
+    let before_last = column.state_before_last.as_ref().map(|words| from_vec(py, words.clone())).transpose()?;
+    state.set_item("state_before_last", before_last)?;
     let checkpoint = match &column.checkpoint {
         Some(point) => {
             let held = PyDict::new(py);
             held.set_item("at", point.at)?;
-            held.set_item("state", point.state.as_ref().map(|words| words.to_vec().into_pyarray(py)))?;
+            let point_state = point.state.as_ref().map(|words| from_vec(py, words.to_vec())).transpose()?;
+            held.set_item("state", point_state)?;
             held.set_item("raw", named_columns(py, &point.raw)?)?;
             Some(held)
         }

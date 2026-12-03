@@ -2,7 +2,6 @@
 //! (`to_pandas`), and a `pandas.DataFrame` as a volas frame (`from_pandas`). pandas is
 //! imported lazily by the callers, so volas stays pandas-free at import.
 
-use numpy::IntoPyArray;
 use pyo3::conversion::FromPyObjectOwned;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -41,17 +40,17 @@ pub(crate) fn column_to_pandas<'py>(
     }
     let arrays = pd.getattr("arrays")?;
     let mask = |val: &Validity, n: usize| {
-        (0..n).map(|i| !val.is_valid(i)).collect::<Vec<bool>>().into_pyarray(py)
+        crate::numpy_array::from_vec(py, (0..n).map(|i| !val.is_valid(i)).collect::<Vec<bool>>())
     };
     match col.view() {
         ColumnView::I64(v, val) => {
-            arrays.call_method1("IntegerArray", (v.to_vec().into_pyarray(py), mask(val, v.len())))
+            arrays.call_method1("IntegerArray", (crate::numpy_array::from_vec(py, v.to_vec())?, mask(val, v.len())?))
         }
         ColumnView::I32(v, val) => {
-            arrays.call_method1("IntegerArray", (v.to_vec().into_pyarray(py), mask(val, v.len())))
+            arrays.call_method1("IntegerArray", (crate::numpy_array::from_vec(py, v.to_vec())?, mask(val, v.len())?))
         }
         ColumnView::Bool(v, val) => {
-            arrays.call_method1("BooleanArray", (v.to_vec().into_pyarray(py), mask(val, v.len())))
+            arrays.call_method1("BooleanArray", (crate::numpy_array::from_vec(py, v.to_vec())?, mask(val, v.len())?))
         }
         // A str column exports as the pandas string dtype under the
         // nullable backend, so its declared dtype survives a round-trip even

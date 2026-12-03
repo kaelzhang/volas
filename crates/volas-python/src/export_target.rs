@@ -9,7 +9,7 @@
 //! / bool cell takes the target's missing value. The owner applies a caller's
 //! fill afterwards.
 use numpy::datetime::{units::Nanoseconds, Datetime};
-use numpy::{Element, PyArrayDescr, PyArrayDescrMethods, PyArrayDyn, PyArrayMethods};
+use numpy::{Element, PyArrayDescr, PyArrayDescrMethods, PyArrayMethods};
 use pyo3::prelude::*;
 use volas_core::{datetime::NAT, Column, ColumnView, Validity};
 
@@ -93,7 +93,8 @@ pub(crate) fn export<'py>(
     height: usize,
     frame: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let shape = if frame { vec![height, cols.len()] } else { vec![height] };
+    let shape_2d = [height, cols.len()];
+    let shape = if frame { &shape_2d[..] } else { &shape_2d[..1] };
     match target {
         NativeTarget::Float64 => assemble(py, shape, cols, float_cells),
         NativeTarget::DatetimeNs => assemble(py, shape, cols, instant_cells),
@@ -125,12 +126,11 @@ impl<T> Slots<'_, T> {
 
 fn assemble<'py, T: Element>(
     py: Python<'py>,
-    shape: Vec<usize>,
+    shape: &[usize],
     cols: &[Column],
     write: impl Fn(&Column, Slots<'_, T>),
 ) -> PyResult<Bound<'py, PyAny>> {
-    crate::numpy_export::admit_shape(&shape, std::mem::size_of::<T>())?;
-    let output = PyArrayDyn::<T>::zeros(py, shape, false);
+    let output = crate::numpy_array::zeros::<T>(py, shape)?;
     {
         let mut owned = output.readwrite();
         let cells = owned.as_slice_mut()?;

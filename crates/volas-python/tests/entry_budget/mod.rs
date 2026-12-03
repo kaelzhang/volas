@@ -12,7 +12,7 @@ unsafe extern "C" {
     fn budget_initialize_python();
 }
 
-fn initialize() {
+pub(crate) fn initialize() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| unsafe { budget_initialize_python() });
     Python::attach(|py| {

@@ -1,7 +1,7 @@
 //! Boundary marshalling between volas scalars, positions, timestamps, and
 //! index labels at the Python / NumPy boundary.
 
-use numpy::{IntoPyArray, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
+use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -566,11 +566,12 @@ pub(crate) fn parse_label_in_tz<'py>(key: &Bound<'py, PyAny>, tz: &Tz) -> Result
 pub(crate) fn index_values<'py>(py: Python<'py>, index: &Index) -> PyResult<Bound<'py, PyAny>> {
     match index.kind() {
         IndexKind::Datetime(v, _) => {
-            let arr = v.to_vec().into_pyarray(py);
+            let arr = crate::numpy_array::from_vec(py, v.to_vec())?;
             Ok(arr.call_method1("astype", ("datetime64[ns]",))?)
         }
-        IndexKind::Int64(_) | IndexKind::Range { .. } | IndexKind::IntRange(_) =>
-            Ok(index.to_i64_labels().map_err(pyerr)?.into_pyarray(py).into_any()),
+        IndexKind::Int64(_) | IndexKind::Range { .. } | IndexKind::IntRange(_) => {
+            Ok(crate::numpy_array::from_vec(py, index.to_i64_labels().map_err(pyerr)?)?.into_any())
+        }
         IndexKind::Str(v) => {
             let list = PyList::new(py, v.iter())?;
             let kwargs = PyDict::new(py);
