@@ -355,7 +355,7 @@ impl Wide {
         if (-1022..=1023).contains(&self.power) {
             self.value().log10()
         } else {
-            self.significand.log10() + f64::from(self.power) * std::f64::consts::LOG10_2
+            self.significand.log10() + self.power as f64 * std::f64::consts::LOG10_2
         }
     }
 
@@ -479,7 +479,7 @@ impl WideSum {
 
     pub fn add_product(&mut self, a: &Self, b: &Self, sign: f64) {
         for &left in &*a.0 {
-            let left = Wide::new(left.significand * sign, left.power);
+            let left = Wide::with_power(left.significand * sign, left.power);
             for &right in &*b.0 {
                 self.add_float_product(left, right);
             }
@@ -489,7 +489,7 @@ impl WideSum {
     pub fn mean(&self, count: usize) -> Wide {
         let power = expansion_power(&self.0);
         let (hi, lo) = normalized_words(self.0.iter().map(|word| word.at(power)));
-        Wide::new(mean_of_words(two_sum(hi, lo), count as f64), power)
+        Wide::with_power(mean_of_words(two_sum(hi, lo), count as f64), power)
     }
 
     /// The unnormalized central cross moment, Σab − Σa·Σb/count.
