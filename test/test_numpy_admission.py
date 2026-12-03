@@ -161,19 +161,26 @@ def test_mixed_scalar_inference_never_rounds_a_large_integer(values):
         DataFrame({'x': values})
 
 
-def test_a_typed_masked_column_still_requires_one_dimensional_values():
-    values = np.array([[1.0], [2.0]])
+def test_a_masked_array_still_requires_one_dimensional_values():
+    values = np.ma.array(np.array([[1.0], [2.0]]), mask=[[False], [False]])
     with pytest.raises(TypeError, match='column values must be a 1-D array'):
-        DataFrame({'x': (values, [False, False], 'float64')})
+        DataFrame({'x': values})
 
 
-@pytest.mark.parametrize('values', [[2**53 + 1, 1.5], np.array([2**53 + 1, 1])])
-def test_a_typed_masked_float_column_checks_only_present_integers(values):
+def test_a_masked_object_array_checks_only_present_integers():
+    values = np.array([2**53 + 1, 1.5], dtype=object)
     with pytest.raises(TypeError, match='not exactly representable as float64'):
-        DataFrame({'x': (values, [False, False], 'float64')})
-    masked = DataFrame({'x': (values, [True, False], 'float64')})['x']
+        DataFrame({'x': np.ma.array(values, mask=[False, False])})
+    masked = DataFrame({'x': np.ma.array(values, mask=[True, False])})['x']
     assert masked.dtype == 'float64' and masked.isna().to_list() == [True, False]
-    assert masked.to_list()[1] == float(values[1])
+    assert masked.to_list()[1] == 1.5
+
+
+def test_three_tuple_is_not_a_public_masked_column_channel():
+    with pytest.raises(TypeError):
+        DataFrame({'x': ([1, 2], [False, True], 'int64')})
+    with pytest.raises(TypeError):
+        DataFrame({'x': ([1.0, 2.0], [False, True], 'float64')})
 
 
 @pytest.mark.parametrize('values', [[np.array([1.0]), np.array([2.0])], [None, np.array([1])]])
@@ -624,4 +631,250 @@ def test_a_pandas_uint64_series_is_read_as_its_array():
     assert DataFrame({'a': pd.Series([1, 2], dtype='uint64')})['a'].dtype == 'int64'
     with pytest.raises(OverflowError, match='int64'):
         DataFrame({'a': pd.Series([2**63], dtype='uint64')})
+
+
+# --- finite staged coercion: no unbounded Rust recursion -----------------------------
+
+
+def _assert_subprocess_raises(code, exc_name):
+    script = (
+        "import sys, volas\n"
+        "try:\n"
+        + "\n".join(f"    {line}" for line in code.strip().splitlines())
+        + f"\nexcept {exc_name}:\n"
+        + "    print('OK')\n"
+        + "else:\n"
+        + "    sys.exit('expected exception')\n"
+    )
+    run = subprocess.run([sys.executable, '-B', '-c', script], capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0, f"rc={run.returncode} stdout={run.stdout!r} stderr={run.stderr!r}"
+    assert run.stdout.strip() == 'OK'
+
+
+@pytest.mark.parametrize('entry', [
+    "volas.DataFrame({'a': t})",
+    "volas.DataFrame({'a': [1.0, 2.0, 3.0]}, index=t)",
+    "df = volas.DataFrame({'a': [1.0, 2.0, 3.0]}); df['b'] = t",
+    "df = volas.DataFrame({'a': [1.0, 2.0, 3.0]}); df.loc[:, 'a'] = t",
+    "df = volas.DataFrame({'a': [1.0, 2.0, 3.0]}); df.iloc[:, 0] = t",
+    "s = volas.DataFrame({'a': [1.0, 2.0, 3.0]})['a']; _ = s + t",
+    "s = volas.DataFrame({'a': [1.0, 2.0, 3.0]})['a']; _ = s == t",
+    "s = volas.DataFrame({'a': [1.0, 2.0, 3.0]})['a']; s.isin(t)",
+    "volas.DataFrame({'a': [1.0, 2.0, 3.0]}).isin(t)",
+    "volas.to_datetime(t)",
+])
+def test_deeply_nested_masked_tuple_raises_type_error_not_sigsegv(entry):
+    # 7000 levels exceeds the 8 MiB native stack limit that previously triggered SIGSEGV (rc=-11).
+    code = f"""
+t = [1.0, 2.0, 3.0]
+for _ in range(7000):
+    t = (t, [False, False, False], 'float64')
+{entry}
+"""
+    _assert_subprocess_raises(code, 'TypeError')
+
+
+@pytest.mark.parametrize('via', ['dataframe', 'from_pandas_object', 'from_pandas_nullable', 'list_subclass'])
+def test_object_array_like_tolist_returning_non_exact_list_raises_type_error(via):
+    if via.startswith('from_pandas'):
+        pytest.importorskip('pandas')
+    cases = {
+        'dataframe': """
+import numpy as np
+class LoopObj:
+    ndim = 1
+    dtype = np.dtype('O')
+    def __len__(self): return 1
+    def tolist(self): return self
+volas.DataFrame({'a': LoopObj()})
+""",
+        'list_subclass': """
+import numpy as np
+class SubList(list):
+    pass
+class SubListObj:
+    ndim = 1
+    dtype = np.dtype('O')
+    def __len__(self): return 1
+    def tolist(self): return SubList([1.0])
+volas.DataFrame({'a': SubListObj()})
+""",
+        'from_pandas_object': """
+import numpy as np, pandas as pd
+class LoopObj:
+    ndim = 1
+    dtype = np.dtype('O')
+    def __len__(self): return 1
+    def tolist(self): return self
+class FakePDF:
+    columns = ['a']
+    index = pd.RangeIndex(1)
+    def __getitem__(self, _): return LoopObj()
+volas.DataFrame.from_pandas(FakePDF())
+""",
+        'from_pandas_nullable': """
+import pandas as pd
+class SubList(list):
+    pass
+class LoopNullable:
+    dtype = pd.Int64Dtype()
+    def __len__(self): return 1
+    def isna(self): return pd.Series([False])
+    def tolist(self): return SubList([1])
+class FakePDF:
+    columns = ['a']
+    index = pd.RangeIndex(1)
+    def __getitem__(self, _): return LoopNullable()
+volas.DataFrame.from_pandas(FakePDF())
+""",
+    }
+    _assert_subprocess_raises(cases[via], 'TypeError')
+
+
+@pytest.mark.parametrize('dtype', ['uint8', 'uint16', 'uint32'])
+def test_non_ndarray_unsigned_astype_returning_self_raises_type_error(dtype):
+    code = f"""
+import numpy as np
+class LoopU:
+    ndim = 1
+    dtype = np.dtype({dtype!r})
+    def __len__(self): return 1
+    def astype(self, dt): return self
+volas.DataFrame({{'a': LoopU()}})
+"""
+    _assert_subprocess_raises(code, 'TypeError')
+
+
+def test_non_ndarray_unsigned_bad_rank_or_array_protocol_raises_type_error():
+    class TwoDimU:
+        ndim = 2
+        dtype = np.dtype('uint8')
+
+        def __len__(self):
+            return 1
+
+    class WrongKindU:
+        ndim = 1
+        dtype = np.dtype('uint8')
+
+        def __len__(self):
+            return 1
+
+        def __array__(self, dtype=None, copy=None):
+            return np.array([1.0], dtype='float64')
+
+    class SelfArrayU:
+        ndim = 1
+        dtype = np.dtype('uint8')
+
+        def __len__(self):
+            return 1
+
+        def __array__(self, dtype=None, copy=None):
+            return self
+
+    for bad in (TwoDimU(), WrongKindU()):
+        with pytest.raises(TypeError):
+            DataFrame({'a': bad})
+    with pytest.raises((TypeError, ValueError)):
+        DataFrame({'a': SelfArrayU()})
+
+
+def test_stateful_list_elements_normalize_at_most_once():
+    # A 4-element list whose 0-d MaskedArray elements flip mask on call 1, 2, 3, 4:
+    # single-pass scalar normalization replaces only element 0 (previously all 4 in 4 recursions).
+    calls = [0]
+
+    class FlipMask(np.ma.MaskedArray):
+        def __new__(cls, trigger):
+            obj = np.ma.array(1.0, mask=False).view(cls)
+            obj._trigger = trigger
+            obj._count = 0
+            return obj
+
+        @property
+        def _mask(self):
+            c = getattr(self, '_count', None)
+            if c is None:
+                return np.bool_(False)
+            self._count = c + 1
+            calls[0] += 1
+            return np.bool_(self._count >= self._trigger)
+
+        @_mask.setter
+        def _mask(self, v):
+            pass
+
+    # 6 elements with triggers 1..6: single-pass scalar normalization replaces only item 0,
+    # so items 3..5 never reach their trigger (unfixed recursed 6 times and masked all 6).
+    with pytest.warns(UserWarning, match='converting a masked element to nan'):
+        df = DataFrame({'a': [FlipMask(i + 1) for i in range(6)]})
+    assert df['a'].isna().to_list() == [True, True, True, False, False, False]
+    assert calls[0] <= 18
+
+    # Subprocess regression: 2000 stateful elements + unconvertible tail raise TypeError
+    # cleanly in linear time without re-entering pyany_to_column per element.
+    code = """
+import numpy as np
+calls = [0]
+class FlipMask(np.ma.MaskedArray):
+    def __new__(cls, trigger):
+        obj = np.ma.array(1.0, mask=False).view(cls)
+        obj._trigger = trigger
+        obj._count = 0
+        return obj
+    @property
+    def _mask(self):
+        c = getattr(self, '_count', None)
+        if c is None:
+            return np.bool_(False)
+        self._count = c + 1
+        calls[0] += 1
+        return np.bool_(self._count >= self._trigger)
+    @_mask.setter
+    def _mask(self, v):
+        pass
+xs = [FlipMask(3 + 3 * i) for i in range(2000)] + [object()]
+try:
+    volas.DataFrame({'a': xs})
+finally:
+    # At most 7 fixed linear passes over 2000 elements (~14k calls vs ~6M quadratic calls before).
+    assert calls[0] <= 16000, f'quadratic re-entry detected: {calls[0]}'
+"""
+    _assert_subprocess_raises(code, 'TypeError')
+
+
+def test_from_pandas_object_and_nullable_columns_build_directly():
+    pd = pytest.importorskip('pandas')
+    import volas
+
+    pdf = pd.DataFrame({
+        'obj': pd.Series(['x', 'y'], dtype=object),
+        'i64': pd.array([1, pd.NA], dtype='Int64'),
+        'i32': pd.array([pd.NA, 2], dtype='Int32'),
+        'b': pd.array([True, pd.NA], dtype='boolean'),
+        's': pd.array(['ok', pd.NA], dtype='string'),
+    })
+    df = DataFrame.from_pandas(pdf)
+    assert df.dtypes == {'obj': 'str', 'i64': 'int64', 'i32': 'int32', 'b': 'bool', 's': 'str'}
+    assert df['obj'].to_list() == ['x', 'y']
+    assert df['i64'].to_list() == [1, volas.NA]
+    assert df['i32'].to_list() == [volas.NA, 2]
+    assert df['b'].to_list() == [True, volas.NA]
+    assert df['s'].to_list() == ['ok', volas.NA]
+
+
+def test_zero_dim_object_ndarray_scalars_classify_without_recursion():
+    df = DataFrame({'f': [1.0, None], 'i': [1, None], 'b': [True, None], 's': ['a', None]})
+    assert df['f'].fillna(np.array(2.5, dtype=object)).to_list() == [1.0, 2.5]
+    assert df['i'].fillna(np.array(7, dtype=object)).to_list() == [1, 7]
+    assert df['b'].fillna(np.array(False, dtype=object)).to_list() == [True, False]
+    assert df['s'].fillna(np.array('z', dtype=object)).to_list() == ['a', 'z']
+
+
+def test_complex_ndarray_is_rejected_at_stage_one():
+    with pytest.raises(TypeError, match='complex values have no volas dtype'):
+        DataFrame({'a': np.array([1 + 2j], dtype=np.complex128)})
+
+
 

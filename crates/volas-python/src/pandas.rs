@@ -3,11 +3,14 @@
 //! imported lazily by the callers, so volas stays pandas-free at import.
 
 use numpy::IntoPyArray;
+use pyo3::conversion::FromPyObjectOwned;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::types::{PyDict, PyList};
 use volas_core::{Column, ColumnView, DataFrame, Index, Tz, Validity};
 
+use crate::coerce::{expect_list, list_to_column, missing_flags};
+use crate::sequence::{admit_cells, declared_cells, Held, LIST_SLOT};
 #[allow(unused_imports)]
 use crate::*;
 
@@ -111,31 +114,32 @@ pub(crate) fn index_to_pandas<'py>(
 }
 
 /// `DataFrame.from_pandas`: build a volas frame from a `pandas.DataFrame` — the faithful
-/// inverse of [`column_to_pandas`] / `to_pandas`. Each column is lowered to a value the
-/// frame constructor already ingests (a numpy array, a list, or the typed masked
-/// `(values, mask, dtype)` channel), then the index is carried natively. pandas is
-/// imported lazily here, so volas stays pandas-free at import.
+/// inverse of [`column_to_pandas`] / `to_pandas`. Each column is built directly into a
+/// [`Column`] (including nullable `Int64` / `Int32` / `boolean` / `string` columns via
+/// the internal [`masked_pandas_column`] helper), then the index is carried natively.
+/// pandas is imported lazily here, so volas stays pandas-free at import.
 pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
     let pd = py.import("pandas")?;
     let types = pd.getattr("api")?.getattr("types")?;
 
-    // Each column -> a constructor-ingestible value, keyed by its (stringified) name.
-    let data = PyDict::new(py);
-    let mut names = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
     let mut labels = Vec::new();
     for c in pdf.getattr("columns")?.try_iter()? {
         let c = c?;
         let name = c.str()?.to_string();
-        if !names.insert(name.clone()) {
+        if !seen.insert(name.clone()) {
             return Err(PyValueError::new_err(format!(
                 "duplicate column name {name:?} after stringification"
             )));
         }
         labels.push((c, name));
     }
+    let mut names = Vec::with_capacity(labels.len());
+    let mut cols = Vec::with_capacity(labels.len());
     for (c, name) in labels {
         let series = pdf.get_item(&c)?;
-        data.set_item(name, pandas_series_to_values(py, &types, &series)?)?;
+        cols.push(pandas_series_to_column(&types, &series)?);
+        names.push(name);
     }
 
     let idx = pdf.getattr("index")?;
@@ -168,11 +172,9 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>) -> PyRes
         };
         Index::from_column(&pyany_to_column(&instants)?).map_err(pyerr)?.with_name(idx_name)
     };
-    let cols = PyDataFrame::new(data.as_any(), None, None, None, None, None, None, None)?.inner;
     // Index construction validates labels; keep the named default RangeIndex too.
     let df = PyDataFrame::plain(
-        DataFrame::new(cols.names().to_vec(), cols.columns().to_vec(), Some(index))
-            .map_err(pyerr)?,
+        DataFrame::new(names, cols, Some(index)).map_err(pyerr)?,
     );
 
     // The imported instants are already true UTC; re-attach a tz-aware index's display
@@ -186,63 +188,93 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>) -> PyRes
     Ok(df)
 }
 
-/// One pandas column -> a value the volas frame constructor ingests: a `datetime64[ns]`
-/// numpy array for datetimes; the typed masked `(values, mask, dtype)` tuple for a
-/// nullable `Int64` / `Int32` / `boolean` / `string` column (keeping its declared dtype
-/// plus `volas.NA`, even all-NA / empty); a plain list for an `object` column; otherwise
-/// the numpy array.
-fn pandas_series_to_values<'py>(
-    py: Python<'py>,
-    types: &Bound<'py, PyAny>,
-    s: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyAny>> {
+/// Extract present items from a pandas `tolist()` `PyList`, writing `filler` at masked
+/// positions so missing cells are never converted, admitting storage against host memory.
+fn masked_list_items<'py, T: FromPyObjectOwned<'py> + Held>(
+    list: &Bound<'py, PyList>,
+    masked: &[bool],
+    filler: impl Fn() -> T,
+    storage: &'static str,
+) -> PyResult<Vec<T>> {
+    let mut out = volas_core::reserve_rows::<T>(list.len(), storage).map_err(pyerr)?;
+    let mut held = 0u128;
+    for (cell, &m) in list.iter().zip(masked) {
+        let value = if m { filler() } else { cell.extract::<T>().map_err(Into::into)? };
+        let heap = value.heap();
+        if heap != 0 {
+            held += heap as u128;
+            let bytes = list.len() as u128 * std::mem::size_of::<T>() as u128 + held;
+            volas_core::admit_bytes(list.len(), bytes, storage).map_err(pyerr)?;
+        }
+        out.push(value);
+    }
+    Ok(out)
+}
+
+/// Internal helper for `from_pandas` nullable `Int64` / `Int32` / `boolean` / `string`
+/// columns: builds the typed [`Column`] with its validity bitmap directly, keeping the
+/// declared dtype + `volas.NA` (even when all-NA or empty) without any public tuple channel.
+fn masked_pandas_column(
+    s: &Bound<'_, PyAny>,
+    dtype: &Bound<'_, PyAny>,
+    is_int: bool,
+    is_bool: bool,
+) -> PyResult<Column> {
+    let mask = s.call_method0("isna")?.call_method0("to_numpy")?;
+    let masked = missing_flags(&mask)?;
+    admit_cells(declared_cells(s)?, LIST_SLOT, "column values")?;
+    let raw = s.call_method0("tolist")?;
+    let list = expect_list(&raw, "pandas column tolist()")?;
+    Column::check_missing_mask(list.len(), &masked).map_err(pyerr)?;
+    let dense = if is_int {
+        let numpy_dtype = dtype.getattr("numpy_dtype")?;
+        let is_i32 = numpy_dtype.getattr("kind")?.extract::<String>()? == "i"
+            && numpy_dtype.getattr("itemsize")?.extract::<usize>()? == 4;
+        if is_i32 {
+            Column::i32(masked_list_items(list, &masked, || 0i32, "int32 values")?)
+        } else {
+            Column::i64(masked_list_items(list, &masked, || 0i64, "int64 values")?)
+        }
+    } else if is_bool {
+        Column::bool(masked_list_items(list, &masked, || false, "bool values")?)
+    } else {
+        Column::str(masked_list_items(list, &masked, String::new, "str values")?)
+    };
+    dense.with_missing_mask(&masked).map_err(pyerr)
+}
+
+/// One pandas column -> a volas [`Column`]: UTC instants for datetimes; direct typed
+/// masked construction for nullable `Int64` / `Int32` / `boolean` / `string` columns;
+/// exact list lowering for `object` columns; otherwise NumPy array coercion.
+fn pandas_series_to_column(
+    types: &Bound<'_, PyAny>,
+    s: &Bound<'_, PyAny>,
+) -> PyResult<Column> {
     let dtype = s.getattr("dtype")?;
     // datetime (naive or tz-aware) -> its UTC instants as a NumPy datetime64 array in
-    // the native unit; the column coercion scales them to ns, checked (NumPy's own
+    // the native unit; column coercion scales them to ns, checked (NumPy's own
     // `datetime64[ns]` cast would wrap an out-of-range coarse value).
     if types.call_method1("is_datetime64_any_dtype", (&dtype,))?.extract::<bool>()? {
-        return s.getattr("values");
+        return pyany_to_column(&s.getattr("values")?);
     }
-    // A nullable masked int / boolean / string column -> the typed masked channel, so
-    // volas keeps the DECLARED dtype + volas.NA (an Int32 stays int32; an all-NA / empty
-    // column keeps its dtype). The inverse of `to_pandas(dtype_backend='numpy_nullable')`.
+    // A nullable masked int / boolean / string column -> direct typed masked Column,
+    // inverse of `to_pandas(dtype_backend='numpy_nullable')`.
     if types.call_method1("is_extension_array_dtype", (&dtype,))?.extract::<bool>()? {
         let is_int = types.call_method1("is_integer_dtype", (&dtype,))?.extract::<bool>()?;
         let is_bool = types.call_method1("is_bool_dtype", (&dtype,))?.extract::<bool>()?;
         let is_str = types.call_method1("is_string_dtype", (&dtype,))?.extract::<bool>()?;
         if is_int || is_bool || is_str {
-            let mask = s.call_method0("isna")?.call_method0("to_numpy")?;
-            let masked = crate::coerce::missing_flags(&mask)?;
-            let (volas_dtype, filler): (&str, Bound<'py, PyAny>) = if is_int {
-                let numpy_dtype = dtype.getattr("numpy_dtype")?;
-                let dt = if numpy_dtype.getattr("kind")?.extract::<String>()? == "i"
-                    && numpy_dtype.getattr("itemsize")?.extract::<usize>()? == 4
-                { "int32" } else { "int64" };
-                (dt, 0i64.into_pyobject(py)?.into_any())
-            } else if is_bool {
-                ("bool", false.into_pyobject(py)?.to_owned().into_any())
-            } else {
-                ("str", "".into_pyobject(py)?.into_any())
-            };
-            // values: present cells verbatim, missing cells the dtype's filler — so the
-            // tuple's value list extracts cleanly as a typed `Vec<dtype>`.
-            let values = PyList::empty(py);
-            for (cell, &m) in s.call_method0("tolist")?.try_iter()?.zip(masked.iter()) {
-                if m {
-                    values.append(&filler)?;
-                } else {
-                    values.append(cell?)?;
-                }
-            }
-            let tuple = PyTuple::new(py, [values.into_any(), mask, volas_dtype.into_pyobject(py)?.into_any()])?;
-            return Ok(tuple.into_any());
+            return masked_pandas_column(s, &dtype, is_int, is_bool);
         }
     }
-    // A pandas `object` column of plain strings -> a `str` column (the constructor rejects
+    // A pandas `object` column of plain strings -> a `str` column (list inference rejects
     // an object column mixing strings with other values; volas has no `object` dtype).
     if dtype.getattr("kind")?.extract::<String>()? == "O" {
-        return s.call_method0("tolist");
+        admit_cells(declared_cells(s)?, LIST_SLOT, "column values")?;
+        let raw = s.call_method0("tolist")?;
+        let list = expect_list(&raw, "pandas object column tolist()")?;
+        return list_to_column(list);
     }
     // numeric / bool / other native -> a numpy array.
-    s.call_method0("to_numpy")
+    pyany_to_column(&s.call_method0("to_numpy")?)
 }

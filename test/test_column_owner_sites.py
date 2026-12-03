@@ -43,14 +43,42 @@ def _cells(values):
 # --- the validity layout ------------------------------------------------------------
 
 
-@pytest.mark.parametrize('dtype', ['int64', 'int32', 'bool', 'str', 'float64'])
+@pytest.mark.parametrize('dtype', ['Int64', 'Int32', 'boolean', 'string'])
 def test_a_missing_mask_of_another_length_is_rejected(dtype):
-    values = {'int64': [1, 2, 3], 'int32': [1, 2, 3], 'bool': [True, False, True],
-              'str': ['a', 'b', 'c'], 'float64': [1.0, 2.0, 3.0]}[dtype]
+    pd = pytest.importorskip('pandas')
+    values = {'Int64': [1, 2, 3], 'Int32': [1, 2, 3], 'boolean': [True, False, True],
+              'string': ['a', 'b', 'c']}[dtype]
+    pd_dtype = {'Int64': pd.Int64Dtype(), 'Int32': pd.Int32Dtype(),
+                'boolean': pd.BooleanDtype(), 'string': pd.StringDtype()}[dtype]
+
+    class FakeSeries:
+        def __init__(self, mask):
+            self.dtype = pd_dtype
+            self._mask = mask
+
+        def __len__(self):
+            return len(values)
+
+        def isna(self):
+            return pd.Series(self._mask)
+
+        def tolist(self):
+            return list(values)
+
+    class FakePDF:
+        columns = ['x']
+        index = pd.RangeIndex(len(values))
+
+        def __init__(self, mask):
+            self._s = FakeSeries(mask)
+
+        def __getitem__(self, _):
+            return self._s
+
     for mask in ([False] * 5, [True] * 5, [False]):
         with pytest.raises(ValueError, match='missing mask has'):
-            volas.DataFrame({'x': (values, mask, dtype)})
-    ok = volas.DataFrame({'x': (values, [False, True, False], dtype)})
+            volas.DataFrame.from_pandas(FakePDF(mask))
+    ok = volas.DataFrame.from_pandas(FakePDF([False, True, False]))
     assert ok['x'].isna().to_list() == [False, True, False]
 
 
@@ -126,7 +154,7 @@ def _fine(cols, n=6):
 @pytest.mark.parametrize('dtype', ['float64', 'float32', 'int64', 'int32'])
 def test_fold_equals_cumulate_with_a_missing_input(dtype):
     vals = [3, 9, None, 4, 7, 1]
-    col = ([v or 0 for v in vals], [v is None for v in vals], dtype) if dtype.startswith('int') else \
+    col = np.ma.array(np.array([v or 0 for v in vals], dtype=dtype), mask=[v is None for v in vals]) if dtype.startswith('int') else \
         np.array([np.nan if v is None else v for v in vals], dtype=dtype)
     fine = _fine({'open': [1.0] * 6, 'high': [1.0] * 6, 'low': [1.0] * 6, 'close': [1.0] * 6, 'x': col})
     for agg in ('max', 'min', 'sum', 'first', 'last'):
@@ -144,8 +172,7 @@ def test_fold_equals_cumulate_with_a_missing_input(dtype):
 def test_bool_and_str_columns_fold_like_the_batch():
     flags = [True, None, False, True, True, False]
     syms = ['a', 'b', None, 'c', 'd', 'e']
-    fine = _fine({'close': [1.0] * 6, 'f': ([bool(v) for v in flags], [v is None for v in flags], 'bool'),
-                  's': ([v or '' for v in syms], [v is None for v in syms], 'str')})
+    fine = _fine({'close': [1.0] * 6, 'f': flags, 's': syms})
     for agg in ('first', 'last'):
         cum = {'f': agg, 's': agg}
         batch = fine.cumulate('3m', cumulators=cum)
@@ -300,10 +327,26 @@ def test_a_cached_int_or_bool_directive_through_window_compaction(d):
 
 
 def test_setting_a_column_checks_its_layout():
-    # a column whose validity mask does not cover it never enters a frame
-    df = volas.DataFrame({'x': [1.0, 2.0, 3.0]})
+    # a nullable pandas column whose mask length disagrees with its values is rejected
+    pd = pytest.importorskip('pandas')
+
+    class MismatchedMaskSeries:
+        dtype = pd.Int64Dtype()
+        def __len__(self):
+            return 3
+        def isna(self):
+            return pd.Series([False, True])
+        def tolist(self):
+            return [1, 2, 3]
+
+    class FakePDF:
+        columns = ['y']
+        index = pd.RangeIndex(3)
+        def __getitem__(self, _):
+            return MismatchedMaskSeries()
+
     with pytest.raises(ValueError, match='missing mask has'):
-        df['y'] = ([1, 2, 3], [False, True], 'int64')
+        volas.DataFrame.from_pandas(FakePDF())
 
 
 @pytest.mark.parametrize('text', ['9007199254740993.0', '9007199254740993.000', '18446744073709551617.0'])

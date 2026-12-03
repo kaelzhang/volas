@@ -79,7 +79,7 @@ def test_frame_reductions_keep_integers_exact():
     assert mixed.max().to_list() == [2.0**60, 2.0]
     with pytest.raises(TypeError, match="not exactly representable"):
         volas.DataFrame({"a": [B, 0], "f": [1.5, 2.0]}).max()
-    na = volas.DataFrame({"a": ([0, 0], [True, True], "int64"), "b": [1, 2]})
+    na = volas.DataFrame({"a": np.ma.array(np.array([0, 0], dtype="int64"), mask=[True, True]), "b": [1, 2]})
     assert na["a"].dtype == "int64"
     assert na.min().to_list() == [volas.NA, 1]
     with pytest.raises(OverflowError):
