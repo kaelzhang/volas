@@ -353,7 +353,7 @@ mod tests {
                 assert!(col
                     .repeat_first(count)
                     .unwrap()
-                    .equals_exact(&col.take(&vec![0; count])));
+                    .equals_exact(&col.take(&vec![0; count]).unwrap()));
             }
         }
         assert!(Column::i32(vec![]).repeat_first(1).is_err());

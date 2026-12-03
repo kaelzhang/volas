@@ -184,19 +184,39 @@ pub(super) fn number(c: Civil, code: char, seconds: i64) -> Option<(i64, usize, 
 pub struct Strftime<'a> {
     fmt: &'a str,
     tokens: Option<Vec<Token<'a>>>,
+    min_bytes: u128,
 }
 
 impl<'a> Strftime<'a> {
     /// Compile once. Validation stays at the first non-NaT value, as on the scalar path.
     pub fn new(fmt: &'a str) -> Self {
-        Self { fmt, tokens: tokens(fmt) }
+        let tokens = tokens(fmt);
+        let min_bytes = tokens.as_deref().map_or(0, min_token_bytes);
+        Self { fmt, tokens, min_bytes }
+    }
+
+    /// Sound lower bound on UTF-8 bytes emitted for each formatted non-NaT instant
+    /// when the format compiled cleanly (`None` for an invalid format).
+    #[inline]
+    pub fn min_output_bytes(&self) -> Option<u128> {
+        self.tokens.as_ref().map(|_| self.min_bytes)
     }
 
     /// Format one value with the shared compiled vocabulary.
     pub fn format(&self, ns: i64, tz: &Tz) -> Result<String> {
+        let mut out = String::new();
+        self.format_into(ns, tz, &mut out)?;
+        Ok(out)
+    }
+
+    /// Format one value into a caller-owned scratch string (cleared first), admitting
+    /// its lower-bound byte length against host memory before reserving.
+    pub fn format_into(&self, ns: i64, tz: &Tz, out: &mut String) -> Result<()> {
+        out.clear();
         let fmt = self.fmt;
         if ns == NAT {
-            return Ok("NaT".into());
+            out.push_str("NaT");
+            return Ok(());
         }
         let invalid = || VolasError::Value(format!("invalid strftime format {fmt:?}"));
         let tokens = self.tokens.as_ref().ok_or_else(invalid)?;
@@ -205,7 +225,10 @@ impl<'a> Strftime<'a> {
             return Err(invalid());
         }
         let wall = tz.wall(ns);
-        let mut out = String::with_capacity(fmt.len() + 16);
+        let reserve = self.min_bytes.max(fmt.len() as u128).saturating_add(16);
+        crate::admit_bytes(1, reserve, "strftime bytes")?;
+        let reserve = usize::try_from(reserve).unwrap_or(usize::MAX);
+        crate::reserve_row_storage(reserve, "strftime bytes", |n| out.try_reserve(n))?;
         for token in tokens {
             match token {
                 Token::Literal(s) | Token::Space(s) => out.push_str(s),
@@ -228,15 +251,15 @@ impl<'a> Strftime<'a> {
                             Some('0') => Some('0'),
                             _ => Some(default_pad),
                         };
-                        push_number(&mut out, n, width, pad);
+                        push_number(out, n, width, pad);
                         continue;
                     }
                     match spec.code {
                         '+' => {
                             write!(out, "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
                                 wall.year(), wall.month(), wall.day(), wall.hour(), wall.minute(), wall.second()).unwrap();
-                            push_fraction(&mut out, wall.nanosecond());
-                            push_offset(&mut out, off, 1);
+                            push_fraction(out, wall.nanosecond());
+                            push_offset(out, off, 1);
                         }
                         'a' => out.push_str(&WEEKDAYS[wall.weekday() as usize][..3]),
                         'A' => out.push_str(WEEKDAYS[wall.weekday() as usize]),
@@ -247,25 +270,60 @@ impl<'a> Strftime<'a> {
                         'f' => {
                             let n = wall.nanosecond();
                             if spec.dot && spec.digits == 0 {
-                                push_fraction(&mut out, n);
+                                push_fraction(out, n);
                             } else {
                                 if spec.dot {
                                     out.push('.');
                                 }
                                 let width = if spec.digits == 0 { 6 } else { spec.digits };
-                                push_number(&mut out, (n / 10u32.pow((9 - width) as u32)) as i64, width, Some('0'));
+                                push_number(out, (n / 10u32.pow((9 - width) as u32)) as i64, width, Some('0'));
                             }
                         }
-                        'z' if tz.is_aware() => push_offset(&mut out, off, spec.colons),
-                        'Z' if tz.is_aware() => tz.write_zone_name(ns, &mut out),
+                        'z' if tz.is_aware() => push_offset(out, off, spec.colons),
+                        'Z' if tz.is_aware() => tz.write_zone_name(ns, out),
                         'z' | 'Z' => {}
                         _ => unreachable!("the tokenizer admits only supported fields"), // LCOV_EXCL_LINE
                     }
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
+}
+
+fn min_token_bytes(tokens: &[Token<'_>]) -> u128 {
+    tokens.iter().fold(0u128, |bytes, token| {
+        let add: usize = match token {
+            Token::Literal(s) | Token::Space(s) => s.len(),
+            Token::Field(spec) => match spec.code {
+                '+' => 25,
+                'a' | 'b' | 'h' | 'B' => 3,
+                'A' => 6,
+                'p' | 'P' => 2,
+                'f' => {
+                    if spec.dot && spec.digits == 0 {
+                        0
+                    } else {
+                        usize::from(spec.dot)
+                            + match spec.pad {
+                                Some('-') => 1,
+                                Some(_) => 9,
+                                None if spec.digits == 0 => 6,
+                                None => spec.digits,
+                            }
+                    }
+                }
+                'z' | 'Z' => 0,
+                _ if spec.pad == Some('-') => 1,
+                'Y' | 'G' => 4,
+                'j' => 3,
+                'C' | 'y' | 'g' | 'm' | 'd' | 'e' | 'H' | 'k' | 'I' | 'l' | 'M' | 'S' | 'V'
+                | 'U' | 'W' => 2,
+                _ => 1,
+            },
+        };
+        bytes.saturating_add(add as u128)
+    })
 }
 
 /// Decimal scratch includes the sign in its width, keeping the original padding

@@ -13,6 +13,7 @@
 //! rebuilt.
 
 use crate::column::Column;
+use crate::dtype::DType;
 use crate::error::{Result, VolasError};
 
 use super::DataFrame;
@@ -29,6 +30,21 @@ pub struct CellWrite {
     pub values: Column,
 }
 
+#[derive(Debug)]
+struct CheckedWrite {
+    col: usize,
+    rows: Vec<usize>,
+    action: WriteAction,
+}
+
+#[derive(Debug)]
+enum WriteAction {
+    /// Fixed-width in-place scatter (cannot fail once admitted).
+    InPlace(Column),
+    /// Pre-admitted and rebuilt string column (swapped in O(1) on land).
+    Replace(Column),
+}
+
 /// A batch of [`CellWrite`]s checked against a frame ([`DataFrame::check_writes`]),
 /// holding that frame: each write selects at least one row, and its values are of its
 /// column's dtype. It lands on that frame alone ([`land`](Self::land)), which cannot
@@ -36,7 +52,7 @@ pub struct CellWrite {
 #[derive(Debug)]
 pub struct CellWrites<'a> {
     frame: &'a mut DataFrame,
-    writes: Vec<CellWrite>,
+    writes: Vec<CheckedWrite>,
 }
 
 impl CellWrites<'_> {
@@ -68,11 +84,18 @@ impl CellWrites<'_> {
         for w in &self.writes {
             let Some(k) = w.rows.iter().rposition(|&r| r == row) else { continue };
             let at = keep.binary_search(&w.col).expect("a written column is kept");
-            let value = match w.values.len() {
-                1 => w.values.clone(),
-                _ => w.values.slice(k, k + 1),
-            };
-            cells[at].scatter_assignable(&[0], &value);
+            match &w.action {
+                WriteAction::InPlace(values) => {
+                    let value = match values.len() {
+                        1 => values.clone(),
+                        _ => values.slice(k, k + 1),
+                    };
+                    cells[at].scatter_fixed(&[0], &value);
+                }
+                WriteAction::Replace(column) => {
+                    cells[at] = column.slice(row, row + 1);
+                }
+            }
         }
         frame.row_frame(&keep, cells, row, row + 1)
     }
@@ -87,7 +110,10 @@ impl CellWrites<'_> {
     pub fn land(self) {
         let frame = self.frame;
         for w in self.writes {
-            frame.columns[w.col].scatter_assignable(&w.rows, &w.values);
+            match w.action {
+                WriteAction::InPlace(values) => frame.columns[w.col].scatter_fixed(&w.rows, &values),
+                WriteAction::Replace(column) => frame.columns[w.col] = column,
+            }
             frame.invalidate_computed_on_write_at(w.col);
         }
         #[cfg(debug_assertions)]
@@ -102,7 +128,7 @@ impl DataFrame {
     /// column's dtype ([`Column::assignable`]); the first failure is the error. A write
     /// selecting no row changes nothing: it is dropped unchecked.
     pub fn check_writes(&mut self, writes: Vec<CellWrite>) -> Result<CellWrites<'_>> {
-        let mut checked = Vec::with_capacity(writes.len());
+        let mut checked: Vec<CheckedWrite> = Vec::with_capacity(writes.len());
         for CellWrite { col, rows, values } in writes {
             if rows.is_empty() {
                 continue;
@@ -128,7 +154,21 @@ impl DataFrame {
             }
             let values = column.assignable(&values)?;
             self.check_lead_values(&self.names[col], &values, 0, values.len())?;
-            checked.push(CellWrite { col, rows, values });
+            let action = if column.dtype() == DType::Utf8 {
+                let mut next = checked
+                    .iter()
+                    .rev()
+                    .find_map(|w| match (&w.action, w.col == col) {
+                        (WriteAction::Replace(c), true) => Some(c.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| column.clone());
+                next.scatter_assignable(&rows, &values)?;
+                WriteAction::Replace(next)
+            } else {
+                WriteAction::InPlace(values)
+            };
+            checked.push(CheckedWrite { col, rows, action });
         }
         Ok(CellWrites { frame: self, writes: checked })
     }

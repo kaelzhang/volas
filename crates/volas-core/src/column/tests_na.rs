@@ -280,10 +280,10 @@ fn na_shift_and_diff() {
 fn na_take_slice_append_preserve_validity() {
     let c = na_i64(&[1, 0, 3, 0, 5], &[true, false, true, false, true]); // 1,NA,3,NA,5
     assert_na(&c.slice(1, 4), &[f64::NAN, 3.0, f64::NAN]);
-    assert_na(&c.take(&[4, 1, 0]), &[5.0, f64::NAN, 1.0]);
+    assert_na(&c.take(&[4, 1, 0]).unwrap(), &[5.0, f64::NAN, 1.0]);
     // dense slice / take stay dense (the validity fast path)
     assert_eq!(Column::i64(vec![1, 2, 3]).slice(0, 2).null_count(), 0);
-    assert_eq!(Column::i64(vec![1, 2, 3]).take(&[2, 0]).null_count(), 0);
+    assert_eq!(Column::i64(vec![1, 2, 3]).take(&[2, 0]).unwrap().null_count(), 0);
     // append concatenates validity (NA ++ NA)
     let mut a = na_i64(&[1, 0], &[true, false]);
     a.append(&na_i64(&[0, 4], &[false, true])).unwrap();
@@ -411,36 +411,36 @@ fn na_of_and_select_edge_arms() {
 #[test]
 fn na_fill_dir() {
     let c = na_i64(&[0, 2, 0, 0, 5], &[false, true, false, false, true]); // NA,2,NA,NA,5
-    assert_na(&c.fill_dir(true), &[f64::NAN, 2.0, 2.0, 2.0, 5.0]); // ffill: leading NA stays
-    assert_na(&c.fill_dir(false), &[2.0, 2.0, 5.0, 5.0, 5.0]); // bfill: trailing filled
+    assert_na(&c.fill_dir(true).unwrap(), &[f64::NAN, 2.0, 2.0, 2.0, 5.0]); // ffill: leading NA stays
+    assert_na(&c.fill_dir(false).unwrap(), &[2.0, 2.0, 5.0, 5.0, 5.0]); // bfill: trailing filled
     let i32c = Column::i32_masked(
         vec![7, 0, 0],
         Validity::from_valid_iter(3, [true, false, false]),
     );
-    assert_na(&i32c.fill_dir(true), &[7.0, 7.0, 7.0]);
+    assert_na(&i32c.fill_dir(true).unwrap(), &[7.0, 7.0, 7.0]);
     let bc = Column::bool_masked(
         vec![true, false, false],
         Validity::from_valid_iter(3, [true, false, false]),
     );
-    assert_na(&bc.fill_dir(true), &[1.0, 1.0, 1.0]);
+    assert_na(&bc.fill_dir(true).unwrap(), &[1.0, 1.0, 1.0]);
     assert_na(
-        &Column::f64(vec![1.0, f64::NAN, 3.0]).fill_dir(true),
+        &Column::f64(vec![1.0, f64::NAN, 3.0]).fill_dir(true).unwrap(),
         &[1.0, 1.0, 3.0],
     );
     assert_na(
-        &Column::f32(vec![1.0, f32::NAN]).fill_dir(true),
+        &Column::f32(vec![1.0, f32::NAN]).fill_dir(true).unwrap(),
         &[1.0, 1.0],
     );
     assert_na(
-        &Column::datetime(vec![i64::MIN, 20]).fill_dir(false),
+        &Column::datetime(vec![i64::MIN, 20]).fill_dir(false).unwrap(),
         &[20.0, 20.0],
     );
     assert_eq!(
-        Column::i64(vec![1, 2]).fill_dir(true),
+        Column::i64(vec![1, 2]).fill_dir(true).unwrap(),
         Column::i64(vec![1, 2])
     ); // dense clone
     assert_eq!(
-        Column::str(vec!["a".into()]).fill_dir(true),
+        Column::str(vec!["a".into()]).fill_dir(true).unwrap(),
         Column::str(vec!["a".into()])
     );
     // str + NA carries values directionally like every other dtype (regression:
@@ -450,11 +450,11 @@ fn na_fill_dir() {
         Validity::from_valid_iter(4, [true, false, false, true]),
     ); // "x", NA, NA, "z"
     assert_eq!(
-        sc.fill_dir(true), // ffill -> x, x, x, z (no holes left -> dense)
+        sc.fill_dir(true).unwrap(), // ffill -> x, x, x, z (no holes left -> dense)
         Column::str(vec!["x".into(), "x".into(), "x".into(), "z".into()])
     );
     assert_eq!(
-        sc.fill_dir(false), // bfill -> x, z, z, z
+        sc.fill_dir(false).unwrap(), // bfill -> x, z, z, z
         Column::str(vec!["x".into(), "z".into(), "z".into(), "z".into()])
     );
     // a leading gap stays NA on ffill (nothing to carry in)
@@ -462,14 +462,15 @@ fn na_fill_dir() {
         vec![String::new(), "a".into()],
         Validity::from_valid_iter(2, [false, true]),
     )
-    .fill_dir(true);
+    .fill_dir(true)
+    .unwrap();
     assert!(!ff.is_valid(0) && ff.is_valid(1)); // NA, "a"
                                                 // a fully-missing str column ffills to itself (all still NA)
     let allna = Column::str_masked(
         vec![String::new(), String::new()],
         Validity::from_valid_iter(2, [false, false]),
     );
-    assert_eq!(allna.fill_dir(true).null_count(), 2);
+    assert_eq!(allna.fill_dir(true).unwrap().null_count(), 2);
 }
 
 #[test]
@@ -565,7 +566,7 @@ fn na_str_carries_validity() {
     assert_eq!(sh.str_at(1).unwrap(), "a");
     // slice / take carry validity
     assert!(!s.slice(1, 3).is_valid(0) && s.slice(1, 3).is_valid(1));
-    assert!(!s.take(&[1, 0]).is_valid(0) && s.take(&[1, 0]).is_valid(1));
+    assert!(!s.take(&[1, 0]).unwrap().is_valid(0) && s.take(&[1, 0]).unwrap().is_valid(1));
     // append concatenates validity
     let mut a = Column::str_masked(
         vec!["x".into(), String::new()],

@@ -199,6 +199,22 @@ impl Column {
         }
     }
 
+    /// Element-wise comparison of a `Str` column against one scalar `&str`,
+    /// without broadcasting the scalar across rows.
+    pub fn compare_str_scalar(&self, target: &str, op: CmpOp) -> Result<Column> {
+        let Column { data: ColumnData::Str(a, av) } = self else {
+            return Err(VolasError::DType(format!(
+                "cannot compare a {} column with a str scalar",
+                self.dtype()
+            )));
+        };
+        let n = a.len();
+        Ok(Column::bool(mapped_orders(n, &|o| op.matches_optional(o), |i| {
+            // SAFETY: `i < n == a.len()`.
+            av.is_valid(i).then(|| unsafe { a.get_unchecked(i).cmp(target) })
+        })))
+    }
+
     /// The exact order of `self[i]` against `other[i]` for every row, `None` where
     /// either side is missing — the one comparison owner: `str` lexically,
     /// `datetime` by instant, `bool` with `false < true`, and numeric (or bool vs

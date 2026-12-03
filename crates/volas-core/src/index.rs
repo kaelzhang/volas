@@ -499,23 +499,7 @@ impl Index {
 
     /// Gather the given positions (the name and a datetime tz are preserved).
     pub fn take(&self, idx: &[usize]) -> Result<Index> {
-        if idx.iter().any(|&i| i >= self.len()) {
-            return Err(VolasError::Shape("index selection position out of bounds".into()));
-        }
-        let kind = match &self.kind {
-            IndexKind::Range { .. } | IndexKind::IntRange(_) => {
-                let range = self.range_labels().unwrap();
-                let mut labels = crate::reserve_rows(idx.len(), "integer index labels")?;
-                range.extend_at(&mut labels, idx.iter().copied());
-                IndexKind::Int64(labels.into())
-            }
-            IndexKind::Int64(v) => IndexKind::Int64(idx.iter().map(|&i| v[i]).collect()),
-            IndexKind::Datetime(v, tz) => {
-                IndexKind::Datetime(idx.iter().map(|&i| v[i]).collect(), tz.clone())
-            }
-            IndexKind::Str(v) => IndexKind::Str(idx.iter().map(|&i| v.get(i)).collect()),
-        };
-        Index::new(self.name.clone(), kind)
+        self.take_validated(idx)
     }
 
     /// Value equality of the **labels** (pandas `.equals` index semantics): a

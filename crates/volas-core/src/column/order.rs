@@ -41,18 +41,18 @@ impl Column {
     }
 
     /// Gather the given positions into a new column (fancy indexing).
-    pub fn take(&self, idx: &[usize]) -> Column {
+    pub fn take(&self, idx: &[usize]) -> Result<Column> {
         self.take_with_spare(idx, 0, 0)
     }
 
     /// Gather into the final buffers with room for rows the builder will append.
-    pub(super) fn take_with_spare(&self, idx: &[usize], spare: usize, bytes: usize) -> Column {
+    pub(super) fn take_with_spare(&self, idx: &[usize], spare: usize, bytes: usize) -> Result<Column> {
         self.gather(idx.iter().copied(), spare, bytes)
     }
 
-    pub(crate) fn gather(&self, rows: impl ExactSizeIterator<Item = usize> + Clone, spare: usize, bytes: usize) -> Column {
+    pub(crate) fn gather(&self, rows: impl ExactSizeIterator<Item = usize> + Clone, spare: usize, bytes: usize) -> Result<Column> {
         let validity = |val: &Validity| val.take_indices(rows.clone());
-        match self {
+        Ok(match self {
             Column { data: ColumnData::F64(v) } => Column::f64(collect_with_spare(rows.map(|i| v[i]), spare)),
             Column { data: ColumnData::F32(v) } => Column::f32(collect_with_spare(rows.map(|i| v[i]), spare)),
             Column { data: ColumnData::Bool(v, val) } => {
@@ -68,36 +68,63 @@ impl Column {
                 Column::i32_masked(collect_with_spare(rows.map(|i| v[i]), spare), valid)
             }
             // Gather straight into one contiguous `StrBuffer` (no intermediate
-            // `Vec<String>`, so no per-cell allocation).
+            // `Vec<String>`, so no per-cell allocation), admitting total bytes first.
             Column { data: ColumnData::Str(v, val) } => {
                 let valid = validity(val);
-                if spare == 0 && bytes == 0 {
-                    return Column { data: ColumnData::Str(rows.map(|i| v.get(i)).collect(), valid) };
-                }
-                let size = rows.clone().map(|i| v.get(i).len()).sum::<usize>();
-                let capacity = if spare == 0 { size + bytes } else { (size * 2).max(size + bytes) };
-                let capacity = if capacity == 0 || spare == 0 { capacity } else { capacity.max(8) };
-                let row_capacity = rows.len() + spare + usize::from(spare != 0);
-                let mut builder = crate::strbuf::StrBufferBuilder::with_capacities(row_capacity, capacity);
+                let size: u128 = rows.clone().map(|i| v.get(i).len() as u128).sum();
+                let (row_cap, data_cap) = if spare == 0 && bytes == 0 {
+                    let exact_rows = rows.len();
+                    let next_rows = exact_rows
+                        .checked_add(1)
+                        .and_then(usize::checked_next_power_of_two)
+                        .unwrap_or(exact_rows);
+                    let next_data = usize::try_from(size)
+                        .ok()
+                        .and_then(|s| s.max(8).checked_next_power_of_two())
+                        .map_or(size, |s| s as u128);
+                    let hint_total = (next_rows as u128 + 1)
+                        .saturating_mul(std::mem::size_of::<i64>() as u128)
+                        .saturating_add(next_data);
+                    if exact_rows > 0 && hint_total <= u128::from(crate::host_memory()) {
+                        (next_rows, next_data)
+                    } else {
+                        (exact_rows, size)
+                    }
+                } else {
+                    let extra = bytes as u128;
+                    let capacity = if spare == 0 {
+                        size.saturating_add(extra)
+                    } else {
+                        size.saturating_mul(2).max(size.saturating_add(extra))
+                    };
+                    let capacity = if capacity == 0 || spare == 0 { capacity } else { capacity.max(8) };
+                    let row_capacity = rows
+                        .len()
+                        .checked_add(spare)
+                        .and_then(|n| n.checked_add(usize::from(spare != 0)))
+                        .ok_or_else(|| crate::capacity::reservation_error(rows.len(), "string offsets"))?;
+                    (row_capacity, capacity)
+                };
+                let mut builder = crate::strbuf::StrBufferBuilder::try_with_total(row_cap, data_cap)?;
                 for i in rows { builder.push(v.get(i)); }
                 Column { data: ColumnData::Str(builder.finish(), valid) }
             }
             Column { data: ColumnData::Datetime(v) } => Column::datetime(collect_with_spare(rows.map(|i| v[i]), spare)),
-        }
+        })
     }
 
     /// Gather optional positions into a new column of the SAME dtype: `Some(i)`
     /// reads row `i`, `None` is a missing cell (dtype-preserving NA — int/bool/str
     /// grow a validity hole, float `NaN`, datetime `NaT`). Backs the window
     /// `first` / `last` aggregations.
-    pub fn take_optional(&self, idx: &[Option<usize>]) -> Column {
+    pub fn take_optional(&self, idx: &[Option<usize>]) -> Result<Column> {
         let validity = || {
             Validity::from_valid_iter(
                 idx.len(),
                 idx.iter().map(|p| p.is_some_and(|i| self.is_valid(i))),
             )
         };
-        match self {
+        Ok(match self {
             Column { data: ColumnData::F64(v) } => {
                 Column::f64(idx.iter().map(|p| p.map_or(f64::NAN, |i| v[i])).collect())
             }
@@ -117,15 +144,17 @@ impl Column {
                 validity(),
             ),
             // `None` → empty placeholder (the validity marks it NA); gather builds the
-            // `StrBuffer` in one pass.
-            Column { data: ColumnData::Str(v, _) } => Column { data: ColumnData::Str(
-                idx.iter().map(|p| p.map_or("", |i| v.get(i))).collect(),
-                validity(),
-            ) },
+            // `StrBuffer` in one pass after admitting total bytes.
+            Column { data: ColumnData::Str(v, _) } => Column {
+                data: ColumnData::Str(
+                    StrBuffer::try_from_slices(idx.iter().map(|p| p.map_or("", |i| v.get(i))))?,
+                    validity(),
+                ),
+            },
             Column { data: ColumnData::Datetime(v) } => Column::datetime(
                 idx.iter().map(|p| p.map_or(i64::MIN, |i| v[i])).collect(),
             ),
-        }
+        })
     }
 
     /// Number of present (non-missing) values (pandas `count`): `len - null_count`,
@@ -270,7 +299,7 @@ impl Column {
                 *slot = best.expect("just set"); // present cell -> running extreme so far
             }
         }
-        Ok(self.take(&positions))
+        self.take(&positions)
     }
 
     /// Order-based rank (pandas `rank`, 1-based, missing -> `NaN`), dtype-aware
@@ -546,8 +575,13 @@ impl Column {
                 presence(av, bv);
             }
             (Column { data: ColumnData::Str(a, av) }, Column { data: ColumnData::Str(b, bv) }) => {
-                let mut rebuilt = a.slice(0, from);
-                rebuilt.extend(b.iter().take(k).chain(a.iter().skip(from + k)));
+                let rebuilt = StrBuffer::try_from_slices((0..n).map(|i| {
+                    if i >= from && i < from + k {
+                        b.get(i - from)
+                    } else {
+                        a.get(i)
+                    }
+                }))?;
                 *a = rebuilt;
                 presence(av, bv);
             }
@@ -623,8 +657,7 @@ impl Column {
             return Err(VolasError::Shape("Series assignment values length != selected rows".into()));
         }
         let src = self.assignable(values)?;
-        self.scatter_assignable(positions, &src);
-        Ok(())
+        self.scatter_assignable(positions, &src)
     }
 
     /// [`scatter`](Self::scatter) on a copy, returned (tests compare whole columns).
@@ -636,12 +669,25 @@ impl Column {
     }
 
     /// [`scatter`](Self::scatter) of a source already of this column's dtype (from
-    /// [`assignable`](Self::assignable)): cannot fail. A later repeat of a position
-    /// wins, as a sequence of single writes would.
-    pub(crate) fn scatter_assignable(&mut self, positions: &[usize], src: &Column) {
+    /// [`assignable`](Self::assignable)). A later repeat of a position wins, as a
+    /// sequence of single writes would. String scatter admits the rebuilt byte count
+    /// before allocating, leaving `self` unchanged on refusal.
+    pub(crate) fn scatter_assignable(&mut self, positions: &[usize], src: &Column) -> Result<()> {
+        if let (Column { data: ColumnData::Str(v, val) }, Column { data: ColumnData::Str(s, sv) }) = (&*self, src) {
+            let (rebuilt, next_val) = scatter_str(v, val, positions, s, sv)?;
+            *self = Column { data: ColumnData::Str(rebuilt, next_val) };
+            return Ok(());
+        }
+        self.scatter_fixed(positions, src);
+        Ok(())
+    }
+
+    /// In-place scatter for fixed-width columns whose source already matches `self`'s
+    /// dtype (infallible once admitted).
+    pub(crate) fn scatter_fixed(&mut self, positions: &[usize], src: &Column) {
         let len = self.len();
         let pick = |k: usize| if src.len() == 1 { 0 } else { k };
-        // The validity-carrying targets (int / bool / str) stamp every written position
+        // The validity-carrying targets (int / bool) stamp every written position
         // with the source's presence; float and datetime carry missing in-band.
         let presence = |val: &mut Validity, sv: &Validity| {
             for (k, &p) in positions.iter().enumerate() {
@@ -664,14 +710,7 @@ impl Column {
                 v.write_at(positions, |k| s[pick(k)]);
                 presence(val, sv);
             }
-            (Column { data: ColumnData::Str(v, val) }, Column { data: ColumnData::Str(s, sv) }) => {
-                let mut cells: Vec<&str> = v.iter().collect();
-                positions.iter().enumerate().for_each(|(k, &p)| cells[p] = s.get(pick(k)));
-                let rebuilt: StrBuffer = cells.into_iter().collect();
-                *v = rebuilt;
-                presence(val, sv);
-            }
-            _ => unreachable!("an assignable source has the column's dtype"), // LCOV_EXCL_LINE
+            _ => unreachable!("an assignable fixed-width source has the column's dtype"), // LCOV_EXCL_LINE
         }
     }
 
@@ -721,4 +760,27 @@ impl Column {
             _ => false,
         }
     }
+}
+
+fn scatter_str(
+    v: &StrBuffer,
+    val: &Validity,
+    positions: &[usize],
+    s: &StrBuffer,
+    sv: &Validity,
+) -> Result<(StrBuffer, Validity)> {
+    let len = v.len();
+    let pick = |k: usize| if s.len() == 1 { 0 } else { k };
+    let mut cells: Vec<&str> = crate::reserve_rows(len, "string cells")?;
+    cells.extend(v.iter());
+    for (k, &p) in positions.iter().enumerate() {
+        let src_i = pick(k);
+        cells[p] = if sv.is_valid(src_i) { s.get(src_i) } else { "" };
+    }
+    let rebuilt = StrBuffer::try_from_slices(cells.into_iter())?;
+    let mut next_val = val.clone();
+    for (k, &p) in positions.iter().enumerate() {
+        next_val.set_in_bounds(p, len, sv.is_valid(pick(k)));
+    }
+    Ok((rebuilt, next_val))
 }

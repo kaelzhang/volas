@@ -65,7 +65,7 @@ fn dense_fills_learn_the_buffer_fact_and_share_storage() {
             assert_eq!(c.known_has_nan(), None);
             let (out, calls, _) = measure(|| match forward {
                 None => c.fillna(2.).unwrap(),
-                Some(dir) => c.fill_dir(dir),
+                Some(dir) => c.fill_dir(dir).unwrap(),
             });
             assert_eq!(c.known_has_nan(), Some(false));
             assert!(out.equals(&c));
@@ -81,7 +81,7 @@ fn ordinary_string_gather_keeps_first_append_capacity() {
     let idx: Vec<_> = (0..n).collect();
     let groups: Vec<Vec<_>> = (0..n).map(|i| vec![i]).collect();
     let bar = source.slice(0, 1);
-    for mut out in [source.take(&idx), volas_core::RowGroups::new(&groups, source.len()).unwrap().reduce(&source, volas_core::CombineOp::Replace).unwrap()] {
+    for mut out in [source.take(&idx).unwrap(), volas_core::RowGroups::new(&groups, source.len()).unwrap().reduce(&source, volas_core::CombineOp::Replace).unwrap()] {
         let (_, calls, bytes) = measure(|| out.append(&bar).unwrap());
         assert_eq!(out.len(), n + 1);
         assert_eq!(calls, 0, "{calls} allocations / {bytes} bytes");

@@ -31,14 +31,32 @@ pub struct StrBuffer {
 
 impl StrBuffer {
     pub(crate) fn repeat(cell: &str, count: usize) -> Result<Self> {
-        let offsets = crate::reserve_rows(count + 1, "string offsets")?;
-        let data = crate::reserve_rows(cell.len().saturating_mul(count), "string bytes")?;
-        let mut builder = StrBufferBuilder { offsets, data };
-        builder.offsets.push(0);
+        let data_bytes = (cell.len() as u128).saturating_mul(count as u128);
+        let mut builder = StrBufferBuilder::try_with_total(count, data_bytes)?;
         for _ in 0..count {
             builder.push(cell);
         }
         Ok(builder.finish())
+    }
+
+    /// Build from borrowed slices after admitting total offset + UTF-8 bytes
+    /// against the host's physical memory and reserving storage fallibly.
+    pub fn try_from_slices<'a>(iter: impl ExactSizeIterator<Item = &'a str> + Clone) -> Result<Self> {
+        let count = iter.len();
+        let data_bytes: u128 = iter.clone().map(|s| s.len() as u128).sum();
+        let mut builder = StrBufferBuilder::try_with_total(count, data_bytes)?;
+        for s in iter {
+            builder.push(s);
+        }
+        Ok(builder.finish())
+    }
+
+    /// `count` empty string cells with zero payload bytes (used for all-NA columns).
+    pub(crate) fn empty_cells(count: usize) -> Self {
+        StrBuffer {
+            offsets: Buffer::from_vec(vec![0i64; count + 1]),
+            data: Buffer::from_vec(Vec::new()),
+        }
     }
 
     /// Build from owned `String`s.
@@ -103,7 +121,11 @@ impl StrBuffer {
         // Slow path — some span is not UTF-8 (were all of them, their concatenation
         // would have passed above). A present cell's must be; a missing cell's bytes
         // are dropped: repack with every missing cell as an empty span.
-        let mut b = StrBufferBuilder::with_capacity(len);
+        let present_bytes: u128 = (0..len)
+            .filter(|&i| validity.is_valid(i))
+            .map(|i| (off[i + 1] - off[i]) as u128)
+            .sum();
+        let mut b = StrBufferBuilder::try_with_total(len, present_bytes)?;
         for i in 0..len {
             if validity.is_valid(i) {
                 let cell = std::str::from_utf8(&bytes[off[i] as usize..off[i + 1] as usize])
@@ -343,30 +365,58 @@ impl Default for StrBufferBuilder {
 
 impl StrBufferBuilder {
     pub fn with_capacity(n: usize) -> Self {
-        Self::with_capacities(n, 0)
-    }
-    /// Reserve row offsets and UTF-8 bytes for a known-size output.
-    pub fn with_capacities(n: usize, bytes: usize) -> Self {
         let mut offsets = Vec::with_capacity(n + 1);
         offsets.push(0);
-        StrBufferBuilder { offsets, data: Vec::with_capacity(bytes) }
+        StrBufferBuilder { offsets, data: Vec::new() }
     }
-    /// Reserve exactly `n` cells of `bytes` UTF-8 bytes, or fail — never abort — when
-    /// the allocator cannot provide them: for sizes no input in memory bounds, such as
-    /// dictionary-encoded strings expanded cell by cell.
-    pub fn try_with_capacities(n: usize, bytes: usize) -> Result<Self> {
-        let refused = |e| VolasError::Overflow(format!("cannot reserve {n} strings of {bytes} bytes: {e}"));
+    /// Admit `n` strings of `data_bytes` total UTF-8 bytes against the host's
+    /// physical memory and reserve both backing buffers fallibly.
+    pub fn try_with_total(n: usize, data_bytes: u128) -> Result<Self> {
+        let offsets_len = n
+            .checked_add(1)
+            .ok_or_else(|| crate::capacity::reservation_error(n, "string offsets"))?;
+        let offsets_bytes = (offsets_len as u128).saturating_mul(std::mem::size_of::<i64>() as u128);
+        let total_bytes = offsets_bytes.saturating_add(data_bytes);
+        crate::admit_bytes(n, total_bytes, "string bytes")?;
+        let data_len = usize::try_from(data_bytes)
+            .map_err(|_| crate::capacity::reservation_error(n, "string bytes"))?;
+        let refused = |e| VolasError::Memory(format!("cannot reserve {n} strings of {data_bytes} bytes: {e}"));
         let mut offsets = Vec::new();
-        offsets.try_reserve_exact(n.saturating_add(1)).map_err(refused)?;
+        offsets.try_reserve_exact(offsets_len).map_err(refused)?;
         offsets.push(0);
         let mut data = Vec::new();
-        data.try_reserve_exact(bytes).map_err(refused)?;
+        data.try_reserve_exact(data_len).map_err(refused)?;
         Ok(StrBufferBuilder { offsets, data })
+    }
+    /// Reserve exactly `n` cells of `bytes` UTF-8 bytes, or fail — never abort — when
+    /// the host memory budget or allocator cannot provide them: for sizes no input in
+    /// memory bounds, such as dictionary-encoded strings expanded cell by cell.
+    pub fn try_with_capacities(n: usize, bytes: usize) -> Result<Self> {
+        Self::try_with_total(n, bytes as u128)
     }
     #[inline]
     pub fn push(&mut self, s: &str) {
         self.data.extend_from_slice(s.as_bytes());
         self.offsets.push(self.data.len() as i64);
+    }
+    /// Append one cell after admitting the cumulative offset + UTF-8 byte total
+    /// against the host's physical memory and reserving growth fallibly.
+    #[inline]
+    pub fn try_push(&mut self, s: &str) -> Result<()> {
+        let next_offsets = self
+            .offsets
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| crate::capacity::reservation_error(self.offsets.len(), "string offsets"))?;
+        let next_data = (self.data.len() as u128).saturating_add(s.len() as u128);
+        let total = (next_offsets as u128)
+            .saturating_mul(std::mem::size_of::<i64>() as u128)
+            .saturating_add(next_data);
+        crate::admit_bytes(next_offsets - 1, total, "string bytes")?;
+        crate::reserve_row_storage(1, "string offsets", |k| self.offsets.try_reserve(k))?;
+        crate::reserve_row_storage(s.len(), "string bytes", |k| self.data.try_reserve(k))?;
+        self.push(s);
+        Ok(())
     }
     pub fn finish(self) -> StrBuffer {
         StrBuffer {

@@ -184,9 +184,9 @@ fn a_one_pass_reduce_equals_init_then_combine() {
                 continue;
             }
             for rows in [vec![0, 1, 2, 3], vec![1, 3], vec![2]] {
-                let mut one = src.take(&[0]);
+                let mut one = src.take(&[0]).unwrap();
                 one.reduce_into(0, op, src, rows.iter().copied()).unwrap();
-                let mut step = src.take(&[0]);
+                let mut step = src.take(&[0]).unwrap();
                 step.init_at(0, op, src, rows[0]).unwrap();
                 for &r in &rows[1..] {
                     step.combine_at(0, op, src, r).unwrap();

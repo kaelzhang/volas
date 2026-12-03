@@ -309,9 +309,9 @@ impl Column {
     /// Forward-fill (`forward = true`, pandas `ffill`) or backward-fill (`bfill`)
     /// missing cells from the nearest present value in that direction,
     /// dtype-preserving; leading / trailing cells with no source stay missing.
-    pub fn fill_dir(&self, forward: bool) -> Column {
+    pub fn fill_dir(&self, forward: bool) -> Result<Column> {
         if !self.has_missing() {
-            return self.clone();
+            return Ok(self.clone());
         }
         let len = self.len();
         // For each position, the source index of the value to carry in, or `None`.
@@ -325,7 +325,7 @@ impl Column {
             src[i] = last;
         }
         let validity = Validity::from_valid_iter(len, src.iter().map(|s| s.is_some()));
-        match self {
+        Ok(match self {
             Column { data: ColumnData::F64(v) } => {
                 Column::f64(src.iter().map(|s| s.map_or(f64::NAN, |j| v[j])).collect())
             }
@@ -348,12 +348,15 @@ impl Column {
                 Column::datetime(src.iter().map(|s| s.map_or(i64::MIN, |j| v[j])).collect())
             }
             // str carries missing too: gather the carried value (empty placeholder
-            // for an unfilled cell, which `validity` then marks NA), like int/bool.
-            Column { data: ColumnData::Str(v, _) } => Column { data: ColumnData::Str(
-                src.iter().map(|s| s.map_or("", |j| v.get(j))).collect(),
-                validity,
-            ) },
-        }
+            // for an unfilled cell, which `validity` then marks NA) after admitting
+            // the total materialized byte count.
+            Column { data: ColumnData::Str(v, _) } => Column {
+                data: ColumnData::Str(
+                    StrBuffer::try_from_slices(src.iter().map(|s| s.map_or("", |j| v.get(j))))?,
+                    validity,
+                ),
+            },
+        })
     }
 
     /// `where` / `mask` core: pick `self` where `cond` is true, else `other`,
@@ -412,13 +415,18 @@ impl Column {
             // kept values and marks the rest missing) instead of an f64 funnel that
             // turned every kept string into NaN.
             DType::Utf8 => {
-                let (a, b) = (self.as_str_vec()?, other.as_str_vec()?);
-                Ok(Column::str_masked(
-                    (0..cond.len())
-                        .map(|i| if cond[i] { a[i].clone() } else { b[i].clone() })
-                        .collect(),
-                    self.select_nulls(cond, other),
-                ))
+                let (a, b) = (self.as_str_buf()?, other.as_str_buf()?);
+                let valid = self.select_nulls(cond, other);
+                let picked = StrBuffer::try_from_slices((0..cond.len()).map(|i| {
+                    if !valid.is_valid(i) {
+                        ""
+                    } else if cond[i] {
+                        a.get(i)
+                    } else {
+                        b.get(i)
+                    }
+                }))?;
+                Ok(Column { data: ColumnData::Str(picked, valid) })
             }
             DType::Datetime => {
                 let (a, b) = (self.as_datetime_vec()?, other.as_datetime_vec()?);
@@ -433,6 +441,36 @@ impl Column {
                 Ok(Column::f64(stats::select(cond, &a.project_f64_vec(), &b.project_f64_vec())))
             }
         }
+    }
+
+    /// Pick `self` where `cond` is true, else the scalar string `fill`, charging
+    /// only the slots where `cond` is false and admitting total bytes before
+    /// allocation (so `fillna(big, limit=1)` materializes one copy, not `len`).
+    pub fn select_str_scalar(&self, cond: &[bool], fill: &str) -> Result<Column> {
+        let n = self.len();
+        if cond.len() != n {
+            return Err(VolasError::Shape(format!(
+                "condition has {} entries but the operands have {n}",
+                cond.len()
+            )));
+        }
+        let Column { data: ColumnData::Str(a, av) } = self else {
+            return Err(VolasError::DType(format!(
+                "cannot select a {} column as str",
+                self.dtype()
+            )));
+        };
+        let valid = Validity::from_valid_iter(n, (0..n).map(|i| !cond[i] || av.is_valid(i)));
+        let picked = StrBuffer::try_from_slices((0..n).map(|i| {
+            if !cond[i] {
+                fill
+            } else if av.is_valid(i) {
+                a.get(i)
+            } else {
+                ""
+            }
+        }))?;
+        Ok(Column { data: ColumnData::Str(picked, valid) })
     }
 
     /// `self`'s cells where `cond` holds and `other`'s where it does not, each

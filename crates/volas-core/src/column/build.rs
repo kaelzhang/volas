@@ -183,7 +183,7 @@ impl Column {
             DType::I64 => Column::i64_masked(vec![0; len], all_na()),
             DType::I32 => Column::i32_masked(vec![0; len], all_na()),
             DType::Bool => Column::bool_masked(vec![false; len], all_na()),
-            DType::Utf8 => Column::str_masked(vec![String::new(); len], all_na()),
+            DType::Utf8 => Column { data: ColumnData::Str(StrBuffer::empty_cells(len), all_na()) },
             DType::Datetime => Column::datetime(vec![i64::MIN; len]),
         }
     }
