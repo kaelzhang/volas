@@ -508,7 +508,7 @@ volas 无法得知你的各行数据是怎样产生的，因此依赖下面两�
 - **keep_default_na?** `bool = True` 同时把默认的 NA 标记也当作缺失。
 - **tz?** `str | tzinfo | None = None` `index_col` datetime 的时区（时区名、`zoneinfo.ZoneInfo` 或任意 `tzinfo`）：一个*naive*日期字符串按 `tz` 读入（存为 UTC，索引被标记为 `tz`，`'UTC'` 也不例外，因此索引是 tz-aware 的）。该列也可以同时列在 `parse_dates` 里。参见[时区](#时区)。接受以下之一：
   - 一个固定 UTC 偏移，例如 `'+08:00'` / `'-05:00'`
-  - 一个 IANA 时区名称，例如 `'America/New_York'` / `'Asia/Shanghai'` / `'UTC'`
+  - 一个精确大小写的规范 IANA 时区键，例如 `'America/New_York'` / `'Asia/Shanghai'` / `'UTC'`（不接受 `'america/new_york'` 等大小写别名）
 - **date_unit?** `str | None = None` 把 `index_col` 当作此单位下的 epoch 数值、按其文本精确读取（绝对 UTC，带小数的 epoch 保留到最近的纳秒；此时 `tz` 只设置显示时区）。为以下之一：
   - `'s'`——秒
   - `'ms'`——毫秒
@@ -849,7 +849,7 @@ df.loc[df['close'] > df['open'], 'signal'] = 1.0   # 掩码列赋值
 
 `volas.tz_database()` 返回指定 key 首次使用时的数据来源和 IANA 版本；未使用的 key 会在查询时初始化。同一进程内，每个具名时区在首次初始化时确定规则，后续对象共享同一份规则。多主机部署应在 lockfile 中固定 `tzdata`，在首次使用前设置 `PYTHONTZPATH=""`，更新数据后重启进程；详见[时区数据与部署](docs/cumulation.md#reproducible-timezone-deployment)。
 
-底层统一使用 **UTC 纪元纳秒**存储。用不带时区的时间标签构造 `DatetimeIndex` 时，默认无时区（naive，`tz=None`）。使用带时区的标签或显式本地化时，索引可携带一个**frame 级时区**，决定瞬时如何显示、裸字符串标签如何匹配，以及 `cumulate` 如何对齐日线及更粗周期。时区可以是**固定偏移**（如 `'+08:00'`，成本低，适合 A 股 / 港股），也可以是**具名 IANA 时区**（如 `'America/New_York'`，由 volas 读取当前 Python 的 TZif 数据并支持 DST，适合美股 / 欧洲）。所有 `tz` 参数（`Timestamp(..., tz=)`，`Timestamp`、`DataFrame`、`Series` 的 `tz_localize` / `tz_convert`，以及 `read_csv(tz=)`）都接受时区名、`zoneinfo.ZoneInfo` 或任意 `tzinfo`；不是时区的名字（拼写错误、像 `'America'` 这样的时区目录、时区文件旁边的其它文件）抛出 `ValueError: unknown timezone ...`。
+底层统一使用 **UTC 纪元纳秒**存储。用不带时区的时间标签构造 `DatetimeIndex` 时，默认无时区（naive，`tz=None`）。使用带时区的标签或显式本地化时，索引可携带一个**frame 级时区**，决定瞬时如何显示、裸字符串标签如何匹配，以及 `cumulate` 如何对齐日线及更粗周期。时区可以是**固定偏移**（如 `'+08:00'`，成本低，适合 A 股 / 港股），也可以是**具名 IANA 时区**（如 `'America/New_York'`，由 volas 读取当前 Python 的 TZif 数据并支持 DST，适合美股 / 欧洲）。所有 `tz` 参数（`Timestamp(..., tz=)`，`Timestamp`、`DataFrame`、`Series` 的 `tz_localize` / `tz_convert`，以及 `read_csv(tz=)`）都接受时区名、`zoneinfo.ZoneInfo` 或任意 `tzinfo`；具名 IANA 时区键必须在所选数据源中与规范拼写精确区分大小写匹配（在大小写不敏感文件系统上同样拒绝 `'america/new_york'`、`'AMERICA/NEW_YORK'` 等大小写别名，各平台与 `tzdata` 部署行为一致），不是有效时区的名字（拼写错误、大小写别名、像 `'America'` 这样的时区目录、时区文件旁边的其它文件）抛出 `ValueError: unknown timezone ...`。
 
 完整流程如下：先用 `to_datetime` 解析一列，构建 `DatetimeIndex`；再用 `set_index` 提升为索引；最后用 `tz_localize`（把 naive 挂钟*重新解释为*某个时区，瞬时会移动）或 `tz_convert`（保持瞬时不变，只改显示时区）打上时区标记。下面的例子表示美国交易所在 2021-01-04 当地 09:30 开盘，原始数据是一个 naive 本地字符串：
 

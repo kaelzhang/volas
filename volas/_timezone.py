@@ -23,17 +23,44 @@ def _version(directory: str) -> str | None:
     return None
 
 
+def _exact_file(directory: str, parts: list[str]) -> str | None:
+    """Resolve `parts` under `directory` by exact segment name, ignoring filesystem case."""
+    current = directory
+    for index, part in enumerate(parts):
+        last = index == len(parts) - 1
+        try:
+            with os.scandir(current) as entries:
+                match = next((entry for entry in entries if entry.name == part), None)
+            if match is None or not (match.is_file() if last else match.is_dir()):
+                return None
+        except OSError:
+            return None
+        current = match.path
+    return current
+
+
+def _exact_resource(parts: list[str]) -> bytes:
+    """Read `parts` inside `tzdata.zoneinfo` by exact segment name."""
+    current = resources.files("tzdata.zoneinfo")
+    for index, part in enumerate(parts):
+        last = index == len(parts) - 1
+        match = next((entry for entry in current.iterdir() if entry.name == part), None)
+        if match is None or not (match.is_file() if last else match.is_dir()):
+            raise FileNotFoundError(part)
+        current = match
+    return current.read_bytes()
+
+
 def _resolve(key: str) -> tuple[bytes, str, str | None]:
-    """Read exactly the first existing file, then the tzdata resource."""
-    # IANA keys use forward slashes on every platform.
-    normalized = os.path.normpath(key)
-    base = os.path.normpath(os.path.join("_", "_"))[:-1]
-    if ("\\" in key or "\x00" in key or os.path.isabs(key) or len(normalized) != len(key)
-            or not os.path.normpath(os.path.join(base, normalized)).startswith(base)):
+    """Read exactly the first exact-case file under TZPATH, then the tzdata resource."""
+    # IANA keys use forward slashes and exact canonical case on every platform.
+    parts = key.split("/")
+    if ("\\" in key or "\x00" in key or os.path.isabs(key)
+            or any(part in ("", ".", "..") for part in parts)):
         raise ValueError(f"unknown timezone {key!r}")
     for directory in zoneinfo.TZPATH:
-        path = os.path.join(directory, key)
-        if os.path.isfile(path):
+        path = _exact_file(directory, parts)
+        if path is not None:
             try:
                 with open(path, "rb") as stream:
                     data = stream.read()
@@ -41,16 +68,12 @@ def _resolve(key: str) -> tuple[bytes, str, str | None]:
                 raise ValueError(f"unknown timezone {key!r}") from None
             return _zone_data(key, data), directory, _version(directory)
     try:
-        package = "tzdata.zoneinfo"
-        components = key.split("/")
-        if len(components) > 1:
-            package += "." + ".".join(components[:-1])
-        data = resources.files(package).joinpath(components[-1]).read_bytes()
+        data = _exact_resource(parts)
         import tzdata
-    # A key naming no readable resource — absent, a directory of zones
-    # ("America"), a file used as a directory — names no zone: never an OSError
-    # carrying this machine's paths.
-    except (ImportError, OSError, UnicodeEncodeError):
+    # A key naming no exact-case readable resource — absent, wrong case, a directory
+    # of zones ("America"), a file used as a directory — names no zone: never an
+    # OSError carrying this machine's paths.
+    except (ImportError, OSError):
         raise ValueError(f"unknown timezone {key!r}") from None
     return _zone_data(key, data), "tzdata", getattr(tzdata, "IANA_VERSION", None)
 

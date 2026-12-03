@@ -370,9 +370,12 @@ day-and-coarser buckets. A timezone is either a **fixed offset** (`'+08:00'`,
 cheap; A-share / HK equities) or a **named IANA zone** (`'America/New_York'`).
 Every `tz` argument — `Timestamp(..., tz=)`, `tz_localize` / `tz_convert` of a
 `Timestamp`, a `DataFrame` or a `Series`, and `read_csv(tz=)` — takes the name, a
-`zoneinfo.ZoneInfo` or any other `tzinfo`. A name that is no zone (a typo, a
-directory of zones such as `'America'`, any other file beside the zones), a key
-containing a backslash or NUL, or an unreadable timezone file raises
+`zoneinfo.ZoneInfo` or any other `tzinfo`. Named IANA keys require an **exact-case
+canonical match** in the selected data source (including on case-insensitive file
+systems — `'america/new_york'` and `'AMERICA/NEW_YORK'` are refused on every
+platform and data source). A name that is no zone (a typo, a non-canonical case
+spelling, a directory of zones such as `'America'`, any other file beside the
+zones), a key containing a backslash or NUL, or an unreadable timezone file raises
 `ValueError: unknown timezone ...`.
 volas reads named-zone TZif bytes from the running interpreter's `zoneinfo.TZPATH`
 directories in order, then the `tzdata` package, and evaluates them in Rust across
@@ -481,10 +484,11 @@ assert volas.tz_database() == {"source": "tzdata", "version": expected_iana_vers
 `source` is the selected `TZPATH` directory, or `"tzdata"` for
 the package. `version` is the `# version` entry in that directory's `tzdata.zi`,
 or `tzdata.IANA_VERSION`; it is `None` when the source does not identify a release.
-Pass a specific IANA key to inspect its source when directories contain only
-some zones, for example `volas.tz_database("America/New_York")`. This initializes
-an unused key; later calls report its first-use source and version. The default
-key is `UTC`. String `"UTC"` and numeric UTC offsets remain fixed specifications.
+Pass a specific exact-case canonical IANA key to inspect its source when
+directories contain only some zones, for example
+`volas.tz_database("America/New_York")`. This initializes an unused key; later
+calls report its first-use source and version. The default key is `UTC`. String
+`"UTC"` and numeric UTC offsets remain fixed specifications.
 
 `cumulate` to a daily (or coarser) bar aligns buckets to the frame's local
 trading day — DST-aware for a named zone — while the raw `.index` numpy export

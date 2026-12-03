@@ -91,19 +91,24 @@ fn timedelta_ns(delta: &Bound<'_, PyAny>) -> PyResult<i64> {
         ))
 }
 
-/// ``volas.Timestamp(value, tz=None)`` — a typed datetime label carrying its own
-/// timezone, resolving to an absolute **UTC** instant.
+/// ``volas.Timestamp(value, tz=None)`` — a typed datetime scalar, either
+/// tz-naive (unanchored wall clock, ``tz is None``) or tz-aware (an absolute
+/// instant with its display timezone).
 ///
-/// Use it for precise / cross-tz ``.loc`` / ``.loc[a:b]`` / ``.at`` lookups: a
-/// Timestamp built in one zone matches the right row of a frame displayed in
-/// another, because both compare on the UTC axis. (A bare string label is
-/// instead interpreted in the index's own tz.)
+/// Use an aware Timestamp for precise / cross-tz ``.loc`` / ``.loc[a:b]`` /
+/// ``.at`` lookups: a Timestamp built in one zone matches the right row of a
+/// frame displayed in another, because both compare on the UTC axis. (A bare
+/// string label is instead interpreted in the index's own tz.)
 ///
 /// Args:
-///     value (str | int): a datetime string (e.g. ``'2021-01-04 09:30'``) or
-///         epoch nanoseconds. A naive string is interpreted in ``tz``.
-///     tz (str, optional): the zone the value is given in, e.g.
-///         ``'America/New_York'`` or ``'+08:00'`` (default UTC).
+///     value (str | int | datetime | Timestamp): a datetime string (e.g.
+///         ``'2021-01-04 09:30'``), epoch nanoseconds, ``datetime``, or
+///         ``Timestamp``. A naive string is interpreted in ``tz``.
+///     tz (str | tzinfo, optional): the zone the value is given in — a fixed
+///         offset (``'+08:00'``), ``'UTC'``, an exact-case canonical IANA key
+///         (``'America/New_York'``), a ``zoneinfo.ZoneInfo``, or a ``tzinfo``.
+///         When omitted, an input carrying a zone keeps it and a naive input
+///         stays naive (``tz is None``); pass ``tz='UTC'`` for UTC.
 ///
 /// Raises:
 ///     ValueError: text that is not a datetime, or a wall clock ``tz`` skips (a
