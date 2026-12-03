@@ -387,6 +387,29 @@ fn column_cell_bytes(col: &Column, rows: &[usize], na_rep: &str) -> u128 {
     present_bytes.saturating_add(missing.saturating_mul(na_rep.len() as u128))
 }
 
+fn float_cells(
+    values: &[f64],
+    rows: &[usize],
+    na_rep: &str,
+    ff: Option<(Option<usize>, char)>,
+) -> Vec<String> {
+    let d = float_decimals(values);
+    rows.iter()
+        .map(|&i| {
+            let x = values[i];
+            if x.is_nan() {
+                na_rep.to_string()
+            } else {
+                let s = match ff {
+                    Some((prec, kind)) => fmt_f64_with(prec, kind, x),
+                    None => format!("{x:.d$}"),
+                };
+                lead_num(x.is_sign_negative(), s)
+            }
+        })
+        .collect()
+}
+
 /// Format a data column's cells at `rows`, pandas-style: per-column float
 /// decimals (or `float_format`), a leading sign-space on numeric / bool / string
 /// cells, `na_rep` for any missing cell, and date-or-full datetimes. Datetime
@@ -400,40 +423,10 @@ fn data_cells(
     volas_core::admit_bytes(rows.len(), column_cell_bytes(col, rows, na_rep), "rendered text bytes")
         .map_err(crate::pyerr)?;
     Ok(match col.view() {
-        ColumnView::F64(v) => {
-            let d = float_decimals(v);
-            rows.iter()
-                .map(|&i| {
-                    let x = v[i];
-                    if x.is_nan() {
-                        na_rep.to_string()
-                    } else {
-                        let s = match ff {
-                            Some((prec, kind)) => fmt_f64_with(prec, kind, x),
-                            None => format!("{x:.d$}"),
-                        };
-                        lead_num(x.is_sign_negative(), s)
-                    }
-                })
-                .collect()
-        }
+        ColumnView::F64(v) => float_cells(v, rows, na_rep, ff),
         ColumnView::F32(v) => {
             let asf: Vec<f64> = v.iter().map(|&x| x as f64).collect();
-            let d = float_decimals(&asf);
-            rows.iter()
-                .map(|&i| {
-                    let x = v[i] as f64;
-                    if x.is_nan() {
-                        na_rep.to_string()
-                    } else {
-                        let s = match ff {
-                            Some((prec, kind)) => fmt_f64_with(prec, kind, x),
-                            None => format!("{x:.d$}"),
-                        };
-                        lead_num(x.is_sign_negative(), s)
-                    }
-                })
-                .collect()
+            float_cells(&asf, rows, na_rep, ff)
         }
         // Every dtype renders a missing cell as `na_rep` (the `volas.NA` symbol
         // `<NA>` by default), uniform with the float arms above.
@@ -748,22 +741,10 @@ pub(crate) fn render_row(df: &DataFrame, footer: bool) -> PyResult<String> {
     let first = df.columns().first().map(|c| c.dtype());
     let uniform = first.filter(|d0| df.columns().iter().all(|c| c.dtype() == *d0));
     let values: Vec<String> = match uniform {
-        Some(volas_core::DType::F64) => {
-            let xs: Vec<f64> = df
-                .columns()
-                .iter()
-                .map(|c| c.as_f64().unwrap()[0])
-                .collect();
-            let d = float_decimals(&xs);
-            xs.iter()
-                .map(|&x| {
-                    if x.is_nan() {
-                        NA_REPR.to_string()
-                    } else {
-                        lead_num(x < 0.0, format!("{x:.d$}"))
-                    }
-                })
-                .collect()
+        Some(volas_core::DType::F64 | volas_core::DType::F32) => {
+            let xs: Vec<f64> = df.columns().iter().map(|c| c.get_f64(0)).collect();
+            let rows: Vec<usize> = (0..xs.len()).collect();
+            data_cells(&Column::f64(xs), &rows, NA_REPR, None)?
         }
         _ => df
             .columns()

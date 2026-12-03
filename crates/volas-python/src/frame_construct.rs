@@ -85,49 +85,63 @@ impl PyDataFrame {
             return Self::assemble(df, None, index, dtype, time_frame, cumulators, bounds);
         };
         if let Some(cols) = columns {
-            // Only projection can write to the source cache. Stage those writes until
-            // index, dtype, time-frame and window validation have all succeeded; the
-            // source is borrowed for writing only here.
-            let mut source = cell.try_borrow_mut()?;
-            if index.is_some() || dtype.is_some() || window.is_some() || time_frame.is_some() {
-                source.read()?;
-            }
-            let mut staged = source.copy();
+            // Only projection can write to the source cache. Take a shared-buffer
+            // snapshot and release the source borrow before running Python assembly
+            // callbacks (such as `index=`), then publish any cache change only if
+            // the source was not mutated in the meantime.
+            let (before, mut staged) = {
+                let source = cell.try_borrow()?;
+                if index.is_some() || dtype.is_some() || window.is_some() || time_frame.is_some() {
+                    source.read()?;
+                }
+                (source.inner.clone(), source.copy())
+            };
             let projected = staged.project(&cols)?;
+            let cache_changed = staged.inner.width() != before.width() || before.has_stale_computed();
             let result = Self::assemble(projected.inner, projected.tf, index, dtype, time_frame, cumulators, bounds)?;
-            source.inner = staged.inner;
+            if cache_changed {
+                let callbacks = index.is_some() || time_frame.is_some() || cumulators.is_some();
+                let mut source = cell.try_borrow_mut()?;
+                if !callbacks || source.inner.equals(&before) {
+                    source.inner = staged.inner;
+                }
+            }
             return Ok(result);
         }
-        // Every other derivation only reads the source.
-        let source = cell.try_borrow()?;
-        if index.is_none()
-            && dtype.is_none()
-            && window.is_none()
-            && time_frame.is_none()
-            && cumulators.is_none()
-        {
-            // `DataFrame(other)` takes exactly one snapshot, including
-            // window, staleness and time-frame continuation state.
-            return Ok(source.copy());
-        }
-        let df = if index.is_some() || dtype.is_some() {
-            // Re-labelled or re-typed: a new series of the visible rows' data columns.
-            let view = source.read()?;
-            view.select(&view.data_names()).map_err(pyerr)?
-        } else if source.window.is_some() {
-            // A windowed source exposes only its visible rows (never its hidden margin or
-            // uncompacted prefix); contiguous derivation preserves any cached columns' lead
-            // and checkpoints through volas-core.
-            let view = source.read()?;
-            view.contiguous(0, view.rows())
-        } else {
-            if window.is_some() || time_frame.is_some() {
-                // Re-windowing or re-framing an unbounded source reads its rows.
-                source.read()?;
+        // Every other derivation only reads the source; release the borrow before
+        // `Self::assemble` so Python callbacks on `index=` / `time_frame=` see it.
+        let (df, tf) = {
+            let source = cell.try_borrow()?;
+            if index.is_none()
+                && dtype.is_none()
+                && window.is_none()
+                && time_frame.is_none()
+                && cumulators.is_none()
+            {
+                // `DataFrame(other)` takes exactly one snapshot, including
+                // window, staleness and time-frame continuation state.
+                return Ok(source.copy());
             }
-            source.inner.clone()
+            let df = if index.is_some() || dtype.is_some() {
+                // Re-labelled or re-typed: a new series of the visible rows' data columns.
+                let view = source.read()?;
+                view.select(&view.data_names()).map_err(pyerr)?
+            } else if source.window.is_some() {
+                // A windowed source exposes only its visible rows (never its hidden margin or
+                // uncompacted prefix); contiguous derivation preserves any cached columns' lead
+                // and checkpoints through volas-core.
+                let view = source.read()?;
+                view.contiguous(0, view.rows())
+            } else {
+                if window.is_some() || time_frame.is_some() {
+                    // Re-windowing or re-framing an unbounded source reads its rows.
+                    source.read()?;
+                }
+                source.inner.clone()
+            };
+            (df, source.tf.clone())
         };
-        Self::assemble(df, source.tf.clone(), index, dtype, time_frame, cumulators, bounds)
+        Self::assemble(df, tf, index, dtype, time_frame, cumulators, bounds)
     }
 
     /// The DatetimeIndex timezone name (`"UTC"` / `"+08:00"` /

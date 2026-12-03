@@ -572,12 +572,15 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     if let Ok(list) = v.cast_exact::<PyList>() {
         return list_to_column_at(list, depth.descend()?);
     }
-    if let Ok(t) = v.cast::<pyo3::types::PyTuple>() {
+    if let Ok(t) = v.cast_exact::<pyo3::types::PyTuple>() {
         return list_to_column_at(&PyList::new(v.py(), t)?, depth.descend()?);
     }
     // A volas Series clones its Column directly (preserving dtype + volas.NA).
     if let Some(s) = borrowed::<PySeries>(v)? {
         return Ok(s.inner.data().clone());
+    }
+    if crate::sequence::is_binary_scalar(v) {
+        return Err(PyTypeError::new_err("bytes have no volas dtype; decode them to str, or pass a list of integers"));
     }
     if let Ok(array) = v.cast::<PyUntypedArray>() {
         if array.ndim() != 1 {
@@ -590,18 +593,19 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
         }
         return plain_ndarray_to_column(array, depth.descend()?);
     }
+    let rank = crate::array_like::rank(v)?;
+    if rank.is_some_and(|r| r != 1) {
+        return Err(column_rank_error());
+    }
     if let Some(col) = datetime_array_like_column(v)? {
         return Ok(col);
     }
-    if let Some(col) = array_like_kind_column(v, depth)? {
+    if let Some(col) = array_like_kind_column(v, rank, depth)? {
         return Ok(col);
     }
-    if crate::sequence::is_binary_scalar(v) {
-        return Err(PyTypeError::new_err("bytes have no volas dtype; decode them to str, or pass a list of integers"));
-    }
-    // Any other sequence (`deque`, `range`, pandas object, list subclass, custom
+    // Any other 1-D sequence (`deque`, `range`, pandas object, list subclass, custom
     // `__getitem__`) lowers once into a plain list; `range` reads integers directly.
-    if crate::sequence::is_sequence(v) {
+    if crate::sequence::is_sequence(v)? {
         if v.is_instance_of::<pyo3::types::PyRange>() {
             if let Some(values) = applies(sequence_items::<i64>(v, "int64 values"))? {
                 return Ok(if values.is_empty() { Column::f64(Vec::new()) } else { Column::i64(values) });
@@ -804,13 +808,13 @@ fn unsigned_ndarray_column(array: &Bound<'_, PyUntypedArray>) -> PyResult<Column
 /// `Index`, custom array-likes): complex and timedelta raise, 1-D `object` lowers once
 /// via an exact `PyList` from `tolist()` into Stage 2, and unsigned array-likes convert
 /// once via `numpy.asarray` to a 1-D unsigned ndarray widened by [`unsigned_ndarray_column`].
-fn array_like_kind_column(v: &Bound<'_, PyAny>, depth: CoerceDepth) -> PyResult<Option<Column>> {
+fn array_like_kind_column(v: &Bound<'_, PyAny>, rank: Option<usize>, depth: CoerceDepth) -> PyResult<Option<Column>> {
     let Some(kind) = crate::array_like::dtype_kind(v)? else { return Ok(None) };
     let Some(_size) = v.getattr("dtype")?.getattr_opt("itemsize")? else { return Ok(None) };
     match kind {
         b'c' => Err(no_complex_dtype()),
         b'm' => Err(no_timedelta_dtype()),
-        b'O' if crate::array_like::rank(v)? != Some(1) => Err(column_rank_error()),
+        b'O' if rank != Some(1) => Err(column_rank_error()),
         b'O' => {
             admit_cells(declared_cells(v)?, LIST_SLOT, "NumPy values")?;
             let raw = v.call_method0("tolist")?;
@@ -818,9 +822,6 @@ fn array_like_kind_column(v: &Bound<'_, PyAny>, depth: CoerceDepth) -> PyResult<
             list_to_column_at(list, depth.descend()?).map(Some)
         }
         b'u' => {
-            if crate::array_like::rank(v)?.is_some_and(|r| r != 1) {
-                return Err(column_rank_error());
-            }
             admit_cells(declared_cells(v)?, 8, "NumPy values")?;
             let raw = v.py().import("numpy")?.call_method1("asarray", (v,))?;
             let array = raw.cast::<PyUntypedArray>()?;

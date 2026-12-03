@@ -183,16 +183,65 @@ pub(crate) fn is_array(v: &Bound<'_, PyAny>) -> PyResult<bool> {
     Ok(rank(v)?.is_some_and(|n| n >= 1))
 }
 
-/// The number of dimensions of `v`: a NumPy array's own, 0 for a NumPy scalar, another
-/// object's `ndim` attribute; `None` for an object without one.
+/// The number of dimensions of `v`: a NumPy array's own rank, 0 for a NumPy scalar,
+/// 2 for `volas.DataFrame`, 1 for `volas.Series`, or another array-like's `ndim`,
+/// tuple `shape`, or `__array__()` result; `None` for plain Python scalars, built-in
+/// sequences, binary buffers, and objects exposing none of those.
 pub(crate) fn rank(v: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
+    if v.is_exact_instance_of::<PyList>()
+        || v.is_exact_instance_of::<PyTuple>()
+        || v.is_exact_instance_of::<pyo3::types::PyRange>()
+        || v.is_exact_instance_of::<PyFloat>()
+        || v.is_exact_instance_of::<PyInt>()
+        || v.is_exact_instance_of::<PyBool>()
+        || v.is_instance_of::<PyString>()
+        || v.is_none()
+        || crate::sequence::is_binary_scalar(v)
+    {
+        return Ok(None);
+    }
     if let Ok(array) = v.cast::<PyUntypedArray>() {
         return Ok(Some(array.ndim()));
     }
     if is_numpy_scalar(v) {
         return Ok(Some(0));
     }
-    v.getattr_opt("ndim")?.map(|n| n.extract::<usize>()).transpose()
+    if v.is_instance_of::<crate::PyDataFrame>() {
+        return Ok(Some(2));
+    }
+    if v.is_instance_of::<PySeries>() {
+        return Ok(Some(1));
+    }
+    if let Some(ndim) = v.getattr_opt("ndim")? {
+        if ndim.is_instance_of::<PyBool>() {
+            return Err(PyTypeError::new_err("ndim must be a non-negative integer"));
+        }
+        return ndim.extract::<usize>().map(Some);
+    }
+    if let Some(shape) = v.getattr_opt("shape")? {
+        if let Ok(dims) = shape.cast::<PyTuple>() {
+            if dims
+                .iter()
+                .all(|d| d.is_instance_of::<PyInt>() && !d.is_instance_of::<PyBool>())
+            {
+                return Ok(Some(dims.len()));
+            }
+        }
+    }
+    if let Some(array_fn) = v.getattr_opt("__array__")? {
+        if !array_fn.is_none() && array_fn.is_callable() {
+            crate::sequence::admit_cells(crate::sequence::declared_cells(v)?, 8, "NumPy values")?;
+            let arr = array_fn.call0()?;
+            if let Ok(array) = arr.cast::<PyUntypedArray>() {
+                return Ok(Some(array.ndim()));
+            }
+            return Err(PyTypeError::new_err(format!(
+                "__array__() must return a numpy.ndarray, got {}",
+                arr.get_type().name()?
+            )));
+        }
+    }
+    Ok(None)
 }
 
 /// The dtype NumPy holds for `v`: a NumPy array's own descriptor, a NumPy scalar's;

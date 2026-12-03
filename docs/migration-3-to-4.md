@@ -452,8 +452,9 @@ and missing-input rules.
   `Series.fillna`. NumPy time arrays and pandas containers are excluded from
   the scalar path. `Timestamp` compares Python datetimes at their exact
   offsets, across the Python year range, and propagates conversion errors.
-- A DataFrame used as a one-dimensional selector raises `TypeError`.
-  A boolean frame remains a cell mask for `df[mask] = value`.
+- A DataFrame (volas or pandas) or any non-1-D array-like used as a column,
+  sequence or one-dimensional selector raises `TypeError`. A volas boolean frame
+  remains a cell mask for `df[mask] = value`.
 
 ### Pickle, copy and held snapshots
 
