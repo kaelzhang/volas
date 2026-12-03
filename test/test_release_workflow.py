@@ -89,7 +89,45 @@ def test_the_smoke_test_installs_this_jobs_wheel_and_never_the_index():
     install = next(line for line in smoke.splitlines() if "pip install" in line and "volas" in line)
     assert "--no-index" in install and "--find-links dist" in install
     assert '"$PY" scripts/release_smoke.py' in smoke
-    assert "'__init__.pyi'" in smoke
+
+
+def test_every_wheel_checks_typing_files_before_the_upload_step(tmp_path):
+    import zipfile
+
+    steps_ = steps("build-wheels")
+    upload = next(i for i, step in enumerate(steps_) if step.get("uses", "").startswith("actions/upload-artifact"))
+    checks = [
+        (step, line)
+        for step in steps_[:upload]
+        for line in step.get("run", "").splitlines()
+        if line.startswith("python scripts/release_artifacts.py check-wheel-typing ")
+    ]
+    assert len(checks) == 1, "the build-wheels job does not check the typing inventory"
+    step, command = checks[0]
+    assert "if" not in step
+    assert shlex.split(command) == ["python", "scripts/release_artifacts.py", "check-wheel-typing", "dist/*.whl"]
+    wheel = tmp_path / "volas-1-py3-none-any.whl"
+    files = ("volas_rs/__init__.pyi", "volas/_timestamp.pyi", "volas/py.typed")
+    for missing in (*files, None):
+        with zipfile.ZipFile(wheel, "w") as archive:
+            for name in files:
+                if name != missing:
+                    archive.writestr(name, "")
+        result = subprocess.run(
+            [sys.executable, *shlex.split(command)[1:-1], str(wheel)],
+            cwd=ROOT, capture_output=True, text=True,
+        )
+        if missing is None:
+            assert result.returncode == 0, result.stderr
+        else:
+            assert result.returncode == 1 and missing in result.stderr, result.stderr
+
+
+def test_ci_lint_enforces_handwritten_file_line_limits():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    lint = workflow["jobs"]["lint"]
+    assert any(step.get("run") == "python scripts/check_line_count.py" and "if" not in step
+               for step in lint["steps"])
 
 
 def test_every_artifact_is_checked_for_build_machine_paths_before_it_ships():

@@ -24,7 +24,7 @@ def test_mode_directive_documents_the_full_window_missing_rule():
 @pytest.mark.parametrize(("section", "details"), [
     ("Rust crates", ("`ndarray`", "`ArrayView1<f64>`", "`&[f64]`", "`Vec<f64>`",
                      "`sma`", "`rolling_std`", "`rolling_mean_std`", "`origin`",
-                     "`ema_cascade_step`", "`k: f64`", "`period: usize`", "`volas_compute::raw`")),
+                     "`ema_cascade_step`", "`k: f64`", "`period: NonZeroUsize`", "`volas_compute::raw`")),
     ("Rust crates", ("`volas::core`", "`volas_core`", "`volas::Column`")),
     ("Rust crates", ("`ColumnView`", "`.view()`", "`Series::new`", "`Result<Self>`",
                      "`name()`", "`data()`", "`index()`")),
@@ -36,6 +36,63 @@ def test_migration_guide_covers_breaking_changes(section, details):
     migration = (DOCS / "migration-3-to-4.md").read_text()
     focused = migration.split(f"\n## {section}\n", 1)[1].split("\n## ", 1)[0]
     assert not (missing := [detail for detail in details if detail not in focused]), missing
+
+
+@pytest.mark.parametrize(("area", "details"), [
+    ("`volas_compute` resume functions", (
+        "`(Vec<f64>, Vec<f64>)`",
+        "`raw::indicators::*_resume` takes `&[f64; N]` and returns `Option<Vec<f64>>`",
+        "`indicators::*_resume` keeps a slice and also returns `Option<Vec<f64>>`",
+        "`tsi_resume_with`", "`out: &mut Vec<f64>`",
+    )),
+    ("Rust directive execution", (
+        "`execute_refresh`", "`execute_resume_one`", "`execute_resume_one_node`",
+        "`execute_resume_default_series`", "`execute_resume_default_series_one`", "`execute_resume_value`",
+        "`exec::execute_resume_step`", "`&mut ResumeScratch`", "`next`", "`ResumeScratch::default()`",
+        "`exec::execute_resume`", "`end`", "`since`", "`refresh_frame`",
+    )),
+    ("Raw input extents and continuation outputs", (
+        "unequal input lengths", "empty output", "`tr_at`", "`stoch_fastk_at`", "`NaN`",
+        "`None`", "`out` and `next` untouched",
+    )),
+    ("Rust computed columns", (
+        "`set_computed(&mut self, name: &str, directive: Directive, reach: Reach) -> Result<()>`",
+        "`set_computed_column`", "`volas_directive::lookback::reach`", "`Ok(())`", "`VolasError::Overflow`",
+        "`DataFrame::check_computed_positions`",
+    )),
+    ("Core table and error APIs", (
+        "`Column::join_lossless`",
+    )),
+    ("Names of cumulative indexes", (
+        "The first aggregate row uses the destination index name",
+        "keeps its index name when it starts a later period",
+    )),
+    ("Command and subcommand spelling", (
+        "`MACD.SIGNAL`", "`macd.signal`", "ASCII", "Column names remain case-sensitive",
+    )),
+], ids=["raw-option", "directive-scratch", "raw-extents", "computed-result", "lossless-join", "index-name", "subcommand-case"])
+def test_migration_guide_describes_current_rust_continuation_calls(area, details):
+    migration = (DOCS / "migration-3-to-4.md").read_text()
+    row = next((line for line in migration.splitlines() if line.startswith(f"| {area} |")), "")
+    assert row, f"missing migration row for {area}"
+    assert not (missing := [detail for detail in details if detail not in row]), missing
+
+
+def test_pandas_differences_links_to_docs_relative_to_the_repository_root():
+    page = DOCS.parent / "PANDAS-DIFFERENCES.md"
+    links = re.findall(r"\]\(([^/: #]+(?:/[^/: #]+)*\.md)(?:#[^)]*)?\)", page.read_text())
+    assert links
+    assert not (broken := sorted({link for link in links if not (page.parent / link).is_file()})), broken
+
+
+@pytest.mark.parametrize(("page", "details"), [
+    ("cumulation.md", ("首条聚合行使用目标索引名", "进入下一周期时保留当前聚合的索引名")),
+    ("interop.md", ("解引用之前", "结构体指针均存在且对齐", "array 与 schema capsule 互不重叠",
+                    "`null_count == 0`", "位图中没有空值")),
+], ids=["aggregate-index-name", "arrow-import-checks"])
+def test_chinese_docs_cover_the_current_cumulation_and_arrow_contracts(page, details):
+    text = (DOCS / "zh-CN" / page).read_text()
+    assert not (missing := [detail for detail in details if detail not in text]), missing
 
 
 def test_candle_style_links_to_the_talib_pattern_table():

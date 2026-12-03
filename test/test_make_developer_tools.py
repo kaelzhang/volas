@@ -27,28 +27,38 @@ def test_make_uses_the_selected_python_for_developer_tools(target, expected):
     commands = [shlex.split(line) for line in result.stdout.splitlines()]
     for args in expected:
         command = [sys.executable, "-m", *args]
-        assert any(words[:len(command)] == command for words in commands), result.stdout
+        assert any(
+            [word for word in words if not word.startswith("PATH=")][:len(command)] == command
+            for words in commands
+        ), result.stdout
 
 
-def test_make_types_passes_absolute_path_for_default_python(tmp_path):
+@pytest.mark.parametrize("on_path", [True, False], ids=["default-python", "explicit-python-off-path"])
+def test_make_types_passes_absolute_path_and_exposes_python_to_verifytypes(tmp_path, on_path):
     bin_dir = tmp_path / "bin with spaces"
     bin_dir.mkdir()
-    interpreter = bin_dir / "python"
-    interpreter.symlink_to(sys.executable)
+    if on_path:
+        interpreter = bin_dir / "python"
+        interpreter.symlink_to(sys.executable)
+    else:
+        interpreter = Path(sys.executable)
 
     mypy = tmp_path / "mypy"
     mypy.mkdir()
     for module in ("__init__.py", "__main__.py", "stubtest.py"):
         (mypy / module).write_text("")
     (tmp_path / "pyright.py").write_text(
-        "import json\n"
+        "import json, shutil\n"
         "from pathlib import Path\n"
         "import sys\n"
         "with Path('pyright.jsonl').open('a') as record:\n"
         "    print(json.dumps(sys.argv[1:]), file=record)\n"
+        "if '--verifytypes' in sys.argv:\n"
+        "    assert shutil.which(Path(sys.executable).name) == sys.executable, 'Python is missing from PATH'\n"
     )
     result = subprocess.run(
-        [shutil.which("make"), "-f", str(ROOT / "Makefile"), "-o", "build", "types"],
+        [shutil.which("make"), "-f", str(ROOT / "Makefile"), "-o", "build", "types",
+         *([] if on_path else [f"PYTHON={interpreter}"])],
         cwd=tmp_path, env={"HOME": str(tmp_path), "PATH": str(bin_dir)},
         capture_output=True, text=True,
     )
@@ -57,6 +67,29 @@ def test_make_types_passes_absolute_path_for_default_python(tmp_path):
     assert calls == [
         ["--pythonpath", str(interpreter), "test/typing/check_types.py", "test/typing/negative_types.py"],
         ["--pythonpath", str(interpreter), "--verifytypes", "volas", "--ignoreexternal"],
+    ]
+
+
+def test_make_cargo_test_runs_the_workspace_and_standalone_binding_test(tmp_path):
+    cargo = tmp_path / "cargo"
+    cargo.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "with open('cargo.jsonl', 'a') as record:\n"
+        "    print(json.dumps(sys.argv[1:]), file=record)\n"
+        "if sys.argv[1:] == ['test']:\n"
+        "    sys.exit('volas-python is an extension module and cannot link as an unconfigured test binary')\n"
+    )
+    cargo.chmod(0o755)
+    result = subprocess.run(
+        [shutil.which("make"), "-f", str(ROOT / "Makefile"), "cargo-test", f"PYTHON={sys.executable}"],
+        cwd=tmp_path, env={"HOME": str(tmp_path), "PATH": str(tmp_path)},
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert [json.loads(line) for line in (tmp_path / "cargo.jsonl").read_text().splitlines()] == [
+        ["test", "--workspace", "--exclude", "volas-python"],
+        ["test", "-p", "volas-python", "--test", "dlpack_metadata"],
     ]
 
 

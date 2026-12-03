@@ -135,15 +135,17 @@ jobs:
 
       # The SBOM maturin writes names the workspace crates by their absolute source
       # path; they are renamed to the remapped workspace, then every file of the wheel
-      # is checked for a build-machine path before the wheel can ship.
-      - name: Check the wheel for build-machine paths
+      # is checked for a build-machine path before the wheel can ship. Check the
+      # typing files in the archive, including in wheels built for another CPU.
+      - name: Check wheel contents
         shell: bash
         run: |
           python scripts/release_artifacts.py normalize --workspace "$GITHUB_WORKSPACE" dist/*.whl
           python scripts/release_artifacts.py check --workspace "$GITHUB_WORKSPACE" dist/*.whl
+          python scripts/release_artifacts.py check-wheel-typing dist/*.whl
 
-      # A wheel must prove it installs, computes and carries its stubs before it can
-      # ship. The runtime dependencies come from the index; volas itself comes only
+      # A wheel must prove it installs and computes before it can ship. The runtime
+      # dependencies come from the index; volas itself comes only
       # from this job's wheel (`--no-index`), never from a release already on PyPI.
       # The linux-aarch64 wheel is cross-compiled and cannot run on the x86_64 build
       # runner, so it is excluded here (its sibling platforms exercise the identical
@@ -158,7 +160,6 @@ jobs:
           "$PY" -m pip install -r runtime-requirements.txt
           "$PY" -m pip install --no-index --find-links dist volas
           "$PY" scripts/release_smoke.py
-          "$PY" -c "import importlib.util, pathlib; stub = pathlib.Path(importlib.util.find_spec('volas_rs').origin).with_name('__init__.pyi'); assert stub.is_file(), 'stub missing from the wheel'; print('stub present')"
 
       - name: Upload wheel artifact
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0

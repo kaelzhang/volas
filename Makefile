@@ -276,6 +276,7 @@ lint:
 #                   and known-wrong usage is flagged (negative_types.py)
 #   --verifytypes — the public API is 100% typed
 PY_EXECUTABLE = $(shell $(PYTHON) -c "import sys; print(sys.executable)")
+PY_EXECUTABLE_DIR = $(shell $(PYTHON) -c "import os, sys; print(os.path.dirname(sys.executable))")
 types: build
 	@echo "\033[1m>> stubtest (stub == runtime)... <<\033[0m"
 	@$(PYTHON) -m mypy.stubtest volas_rs --allowlist stubtest_allowlist.txt
@@ -284,7 +285,7 @@ types: build
 	@echo "\033[1m>> pyright (assert_type + negative)... <<\033[0m"
 	@$(PYTHON) -m pyright --pythonpath "$(PY_EXECUTABLE)" test/typing/check_types.py test/typing/negative_types.py
 	@echo "\033[1m>> pyright --verifytypes (public-API completeness)... <<\033[0m"
-	@$(PYTHON) -m pyright --pythonpath "$(PY_EXECUTABLE)" --verifytypes volas --ignoreexternal
+	@PATH="$(PY_EXECUTABLE_DIR):$$PATH" $(PYTHON) -m pyright --pythonpath "$(PY_EXECUTABLE)" --verifytypes volas --ignoreexternal
 
 # Auto-fix lint issues
 fix:
@@ -300,9 +301,10 @@ check:
 	$(BUILD_ENV) cargo check
 	$(BUILD_ENV) cargo clippy
 
-# Run Rust unit tests
+# Run the workspace tests and the standalone PyO3 metadata test.
 cargo-test:
-	$(BUILD_ENV) cargo test
+	$(BUILD_ENV) cargo test --workspace --exclude volas-python
+	$(BUILD_ENV) cargo test -p volas-python --test dlpack_metadata
 
 # Releases have one publish path: pushing a version tag (`make bump`) runs
 # .github/workflows/release.yml, which builds every wheel and the sdist and publishes

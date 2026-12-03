@@ -28,6 +28,9 @@ jobs:
       - name: Install ruff, mypy and numpy
         run: python -m pip install ruff mypy numpy
 
+      - name: Check handwritten file line counts
+        run: python scripts/check_line_count.py
+
       - name: ruff (package + tests)
         run: ruff check volas test
 
