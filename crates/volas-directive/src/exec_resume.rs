@@ -48,7 +48,7 @@ pub use states::{capture as capture_states, execute_with_states, execute_with_st
 /// else.
 fn as_command(node: &BoundNode) -> Option<Cow<'_, Command<Bound>>> {
     let cmd = match node {
-        Node::Command(cmd) => Cow::Borrowed(cmd),
+        Node::Command(cmd) if cmd.args.slot.is_none() => Cow::Borrowed(cmd),
         Node::Name(name) if !name.is_empty() => Cow::Owned(bind_bare(name).ok()?),
         _ => return None,
     };
@@ -59,7 +59,7 @@ fn as_command(node: &BoundNode) -> Option<Cow<'_, Command<Bound>>> {
     Some(Cow::Owned(Command {
         name: name.to_string(),
         sub: None,
-        args: Bound { values: values.into_boxed_slice(), spec, bare: None },
+        args: Bound { values: values.into_boxed_slice(), spec, bare: None, slot: None },
         series: cmd.series.clone(),
     }))
 }
@@ -105,7 +105,7 @@ pub fn admits_state(node: &Ast, words: &[f64]) -> bool {
 /// fewer. A standalone finite window can supply its kernel tail from state as
 /// long as the frame can still evaluate its new operands.
 fn holds_operands(df: &volas_core::DataFrame, node: &Ast, from: usize, since: usize) -> bool {
-    from >= node.resume_inputs() || df.origin() <= since
+    from >= crate::lookback::first_real_row(df.origin(), since, || node.resume_inputs())
 }
 
 /// The first frame row read by a continuation: a bounded operand window. Binding

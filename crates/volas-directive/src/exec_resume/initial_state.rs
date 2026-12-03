@@ -2,7 +2,7 @@
 //! append can resume over only the new tail rows (per-directive `initial_state`).
 
 use crate::exec::{arg_f64, arg_usize};
-use crate::operands::Operands;
+use crate::operands::{Frame, Operands};
 use crate::complete::BoundCommand;
 use crate::types::Ast;
 use volas_compute::raw::indicators as ind;
@@ -20,8 +20,12 @@ use super::{bound, recursive};
 /// running sums are stepped from row 0, so the state is the one a continuation of the
 /// whole history carries, representation and all.
 pub fn initial_state(df: &DataFrame, node: &Ast, end: usize) -> Option<Vec<f64>> {
+    initial_state_in(df.into(), node, end)
+}
+
+pub(super) fn initial_state_in(df: Frame<'_>, node: &Ast, end: usize) -> Option<Vec<f64>> {
     if super::chain::chained(node) {
-        return super::chain::capture(df, node, end);
+        return super::chain::capture(df.data(), node, end);
     }
     if !matches!(node.continuation(), crate::types::Continuation::Own(_)) {
         return None;

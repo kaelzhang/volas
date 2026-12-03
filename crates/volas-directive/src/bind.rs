@@ -131,7 +131,7 @@ pub(crate) fn bind_command_node(
     Ok(Command {
         name: name.to_string(),
         sub: sub.map(str::to_string),
-        args: Bound { values: bound.into_boxed_slice(), spec, bare: None },
+        args: Bound { values: bound.into_boxed_slice(), spec, bare: None, slot: None },
         series,
     })
 }

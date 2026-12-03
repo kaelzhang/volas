@@ -1,10 +1,10 @@
 //! Binding a batch kernel that publishes its own terminal continuation states.
-use crate::{complete::BoundCommand, exec::{arg_f64, arg_usize}, operands::{Operands, Read}};
+use crate::{complete::BoundCommand, exec::{arg_f64, arg_usize}, operands::{Frame, Operands, Read}};
 use volas_compute::{pass::{KernelPass, StateSink}, raw::{indicators as ind, kernels}};
 use volas_core::missing::InputFact;
 
 /// Run recursive batch kernels once, over exactly the recorded complete inputs.
-pub(super) fn recursive_pass(df: &volas_core::DataFrame, cmd: &BoundCommand, marks: &[usize]) -> Option<super::states::WithAnchors> {
+pub(super) fn recursive_pass(df: Frame<'_>, cmd: &BoundCommand, marks: &[usize]) -> Option<super::states::WithAnchors> {
     use volas_compute::missing::{CompleteRows, Input};
     let ops = Operands::new(df, cmd.series);
     ops.probe();

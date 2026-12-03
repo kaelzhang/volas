@@ -15,9 +15,9 @@ use std::borrow::Cow;
 
 use volas_compute::missing::{CompleteRows, Input};
 use volas_core::missing::InputFact;
-use volas_core::{Column, DataFrame, Result};
+use volas_core::{Column, Result};
 
-use crate::operands::{Operands, Read};
+use crate::operands::{Frame, Operands, Read};
 use crate::spec::CommandSpec;
 use crate::types::{ArgValue, BoundNode};
 
@@ -72,7 +72,7 @@ fn inputs<'v>(recorded: &'v [Recorded], end: usize) -> Vec<Input<'v>> {
 /// Operands that read, for each slot `ops` recorded, `gather(values)`.
 fn over<'v>(
     ops: &Operands<'v>,
-    df: &'v DataFrame,
+    df: Frame<'v>,
     series: &'v [BoundNode],
     recorded: &'v [Recorded<'v>],
     gather: impl Fn(&'v [f64]) -> Cow<'v, [f64]>,
@@ -94,7 +94,7 @@ pub(crate) fn into_f64(column: Column) -> Result<Vec<f64>> {
 /// complete rows of its inputs' rows `[0, end)`: `run` is its arm, `finish` places the
 /// result of a run over the complete rows back on those rows.
 fn on_complete_rows<T>(
-    df: &DataFrame,
+    df: Frame<'_>,
     series: &[BoundNode],
     end: usize,
     run: impl Fn(&Operands) -> T,
@@ -129,7 +129,7 @@ fn on_complete_rows<T>(
 /// Compute a recursive command over the complete rows of its inputs: `run` is its
 /// dispatch arm.
 pub(crate) fn compute(
-    df: &DataFrame,
+    df: Frame<'_>,
     series: &[BoundNode],
     run: impl Fn(&Operands) -> Result<Column>,
 ) -> Result<Column> {
@@ -142,7 +142,7 @@ pub(crate) fn compute(
 /// complete rows of its inputs' rows `[0, end)` — the state as of the last complete row
 /// among them. `run` is its state-capture arm.
 pub(crate) fn state(
-    df: &DataFrame,
+    df: Frame<'_>,
     series: &[BoundNode],
     end: usize,
     run: impl Fn(&Operands) -> Option<Vec<f64>>,
@@ -186,17 +186,17 @@ mod tests {
             }
             Ok(Column::f64(x.to_vec()))
         };
-        let first = super::compute(&df, &[], run).unwrap().to_f64_vec().unwrap();
+        let first = super::compute((&df).into(), &[], run).unwrap().to_f64_vec().unwrap();
         assert_eq!(*runs.borrow(), vec![12, 10]); // unknown: in place, then gathered
         runs.borrow_mut().clear();
-        let again = super::compute(&df, &[], run).unwrap().to_f64_vec().unwrap();
+        let again = super::compute((&df).into(), &[], run).unwrap().to_f64_vec().unwrap();
         assert_eq!(*runs.borrow(), vec![10]); // known: gathered only
         assert_eq!(format!("{first:?}"), format!("{again:?}"));
         // a clean frame column, once known clean, is read in place with no scan
         let clean = frame((0..12).map(|i| 40.0 + i as f64).collect());
         assert!(!clean.column("open").unwrap().has_nonfinite());
         runs.borrow_mut().clear();
-        super::compute(&clean, &[], run).unwrap();
+        super::compute((&clean).into(), &[], run).unwrap();
         assert_eq!(*runs.borrow(), vec![12]);
     }
 

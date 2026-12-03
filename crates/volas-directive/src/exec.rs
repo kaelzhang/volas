@@ -4,7 +4,7 @@
 use volas_core::ColumnView;
 #[cfg(test)]
 use crate::bind::bind_command_node;
-use crate::operands::Operands;
+use crate::operands::{Frame, Operands};
 use crate::spec::History;
 use crate::types::{ArgValue, Ast, Bound, BoundNode, Command, Node, Number};
 use volas_compute::raw::indicators as ind;
@@ -22,10 +22,10 @@ use volas_time::Span;
 /// Booleans carry presence: a comparison with a
 /// missing operand is missing, and `~ & | ^` use Kleene logic.
 pub fn execute(df: &DataFrame, node: &Ast) -> Result<Column> {
-    execute_node(df, node.node())
+    execute_node(df.into(), node.node())
 }
 
-pub(crate) fn execute_node(df: &DataFrame, node: &BoundNode) -> Result<Column> {
+pub(crate) fn execute_node(df: Frame<'_>, node: &BoundNode) -> Result<Column> {
     match node {
         Node::Scalar(Number::Int(v)) => Ok(Column::i64(volas_core::repeat_rows(*v, df.height(), "literal values")?)),
         Node::Scalar(Number::Float(v)) => Ok(Column::f64(volas_core::repeat_rows(*v, df.height(), "literal values")?)),
@@ -42,7 +42,13 @@ pub(crate) fn execute_node(df: &DataFrame, node: &BoundNode) -> Result<Column> {
                 dispatch(df, &crate::bind::bind_unowned(name)?)
             }
         }
-        Node::Command(cmd) => dispatch(df, cmd),
+        Node::Command(cmd) => match cmd.args.slot {
+            Some(slot) => {
+                let (column, start) = df.slot(slot);
+                Ok(column.slice(start, start + df.height()))
+            }
+            None => dispatch(df, cmd),
+        },
         Node::Unary { op, operand } => {
             let c = execute_node(df, operand)?;
             require_numeric(&c)?; // a str/datetime operand can't go through the f64 funnel
@@ -131,7 +137,7 @@ mod overlap;
 /// normalization already happened at `bind`, so this is pure dispatch — the `overlap`
 /// -> `momentum` -> `cycle` chain is an internal split of the one command table. A
 /// recursive line runs on the complete rows of its inputs (see `crate::complete`).
-fn dispatch(df: &DataFrame, cmd: &Command<Bound>) -> Result<Column> {
+fn dispatch(df: Frame<'_>, cmd: &Command<Bound>) -> Result<Column> {
     let (name, sub, args) = (cmd.name.as_str(), cmd.sub.as_deref(), &cmd.args.values[..]);
     if cmd.args.spec.emits_position() {
         df.check_computed_positions()?;
@@ -627,7 +633,7 @@ mod tests {
 
     #[test]
     fn empty_name_is_an_error() {
-        assert!(execute_node(&stock(), &Node::Name(String::new())).is_err());
+        assert!(execute_node((&stock()).into(), &Node::Name(String::new())).is_err());
     }
 
     /// `initial_state` / `execute_resume` decline (return `None`, so the engine keeps the

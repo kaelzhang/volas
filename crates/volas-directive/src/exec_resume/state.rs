@@ -11,7 +11,7 @@
 use std::borrow::Cow;
 use volas_compute::decode_state_count;
 use volas_core::DataFrame;
-use crate::{complete::BoundCommand, operands::{Operands, Read}};
+use crate::{complete::BoundCommand, operands::{Frame, Operands, Read}};
 
 /// Framed continuation snapshots share immutable word chunks. The byte layout
 /// is exactly this module's ordinary node/chain wire format; core stores only slices.
@@ -182,7 +182,7 @@ fn kernel_admits(cmd: &BoundCommand, kernel: &[f64]) -> bool {
     }
 }
 
-pub(super) fn capture(df: &DataFrame, cmd: &BoundCommand, end: usize, kernel: Vec<f64>, recursive: bool) -> Option<Vec<f64>> {
+pub(super) fn capture(df: Frame<'_>, cmd: &BoundCommand, end: usize, kernel: Vec<f64>, recursive: bool) -> Option<Vec<f64>> {
     let ops = Operands::rows(df, cmd.series, 0, end);
     ops.probe();
     if recursive {
@@ -316,7 +316,7 @@ impl<'a> FrameEncoder<'a> {
 
 /// Gather only the carried complete tail and complete *new* rows. Never look behind
 /// the operand window, even after an arbitrarily long run of missing rows.
-fn gathered<'a>(df: &'a DataFrame, cmd: &'a BoundCommand, ops: &Operands, prev: &Node, from: usize) -> Option<(Operands<'a>, Vec<usize>)> {
+fn gathered<'a>(df: Frame<'a>, cmd: &'a BoundCommand, ops: &Operands, prev: &Node, from: usize) -> Option<(Operands<'a>, Vec<usize>)> {
     let recursive = cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
     let rows: Vec<usize> = (from..ops.len()).filter(|&i| !recursive || ops.reads().all(|(_, r)| !volas_compute::missing::is_missing(r.view()[i]))).collect();
     let mut views = (0..8).map(|_| None).collect::<Vec<_>>();
@@ -333,7 +333,7 @@ fn gathered<'a>(df: &'a DataFrame, cmd: &'a BoundCommand, ops: &Operands, prev: 
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resume(
-    df: &DataFrame, cmd: &BoundCommand, start: usize, words: &[f64], from: usize, end: usize,
+    df: Frame<'_>, cmd: &BoundCommand, start: usize, words: &[f64], from: usize, end: usize,
     out: &mut Vec<f64>, raw_tail: bool, run: impl Fn(&Operands, &[f64], usize, &mut Vec<f64>) -> Option<Vec<f64>>,
 ) -> Option<Vec<f64>> {
     let prev = Node::read(words)?;
@@ -474,14 +474,14 @@ pub(super) fn planned_step(
 // Use the same decoder as a normal continuation without advancing the recurrence.
 #[cold]
 #[inline(never)]
-fn validate_idle_batch(df: &DataFrame, cmd: &BoundCommand, prev: &Node<'_>, origin: usize) -> Option<()> {
+fn validate_idle_batch(df: Frame<'_>, cmd: &BoundCommand, prev: &Node<'_>, origin: usize) -> Option<()> {
     if !prev.complete_tail() { return None; }
     if cmd.name == "mavp" {
         return kernel_admits(cmd, prev.kernel).then_some(());
     }
     let views = std::array::from_fn(|slot| prev.tail(slot));
     let ops = Operands::borrowed(df, cmd.series, 0, views).with_origin(origin);
-    super::resume::resume_rows(&ops, cmd, prev.kernel, prev.count, &mut Vec::new(), super::prefix::Use::Values)?;
+    super::resume::resume_rows(&ops, cmd, prev.kernel, prev.count, &mut Vec::new(), origin, super::prefix::Use::Values)?;
     Some(())
 }
 

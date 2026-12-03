@@ -9,6 +9,7 @@ use volas_core::{Column, DataFrame};
 
 use super::{as_command, resume_of};
 use crate::complete::into_f64;
+use crate::operands::Frame;
 use crate::lookback::lookback_node;
 use crate::spec::Resume;
 use crate::types::{Ast, BoundNode, ChainPlan, Command, Continuation, Node, UnaryOp};
@@ -74,7 +75,6 @@ pub(crate) fn plan(node: &BoundNode) -> Continuation {
         return Continuation::Chain(ChainPlan {
             nodes: prepared,
             top: Box::new(top),
-            names: (0..nodes.len()).map(hidden).collect(),
             span: crate::lookback::warm_span(lookback_node(node)),
             integer_result: integer_result(node),
             frame_span,
@@ -97,15 +97,21 @@ fn chain_plan(node: &Ast) -> &ChainPlan {
     plan
 }
 
-/// The name of the column holding the values of the `k`-th stateful node.
-fn hidden(k: usize) -> String {
-    format!("\u{1}chain{k}")
-}
-
-/// `node` with each of its subtrees among `done` (by identity) read from its column.
+/// `node` with each of its completed subtrees (by identity) read from its slot.
 fn substitute(node: &BoundNode, done: &[&BoundNode]) -> BoundNode {
     if let Some(k) = done.iter().position(|d| std::ptr::eq(*d, node)) {
-        return Node::Name(hidden(k));
+        let command = match node {
+            Node::Command(command) => std::borrow::Cow::Borrowed(command),
+            _ => as_command(node).expect("a stateful command"),
+        };
+        let mut args = command.args.clone();
+        args.slot = Some(k);
+        return Node::Command(Command {
+            name: command.name.clone(),
+            sub: command.sub.clone(),
+            args,
+            series: Vec::new(),
+        });
     }
     match node {
         Node::Command(c) => Node::Command(Command {
@@ -124,7 +130,7 @@ fn substitute(node: &BoundNode, done: &[&BoundNode]) -> BoundNode {
     }
 }
 
-/// The `k`-th stateful node with its children read from their columns.
+/// The `k`-th stateful node with its children read from their slots.
 fn own_node(nodes: &[&BoundNode], k: usize) -> BoundNode {
     match nodes[k] {
         Node::Command(c) => Node::Command(Command {
@@ -169,15 +175,16 @@ fn evaluate(df: &DataFrame, node: &Ast, marks: &[usize], seal: bool) -> volas_co
     let h = df.height();
     let l = h.min(plan.span);
     let prior_l = h.saturating_sub(1).min(plan.span);
-    let mut frame = df.clone();
+    let mut slots = Vec::with_capacity(plan.nodes.len());
     let mut after = Some(vec![l as f64]);
     let mut before = (prior_l != 0).then(|| vec![prior_l as f64]);
     let mut points = super::state::FramedPoints::with_capacity(marks.len(), 1);
     for &end in marks { points.push(end, &[end.min(plan.span) as f64]); }
-    for (k, own) in plan.nodes.iter().enumerate() {
-        let (col, mut a, b, snapshots) = super::states::execute_marked(&frame, own, marks)?;
+    for own in &plan.nodes {
+        let frame = Frame::with_slots(df, &slots);
+        let (col, mut a, b, snapshots) = super::states::execute_marked(frame, own, marks)?;
         if seal && super::prefix::requires_prefix_checkpoint(own) {
-            a = super::prefix::seal(&frame, own, h);
+            a = super::prefix::seal(frame, own, h);
         }
         let values = into_f64(col)?;
         after = after.zip(a.clone()).map(|(mut chain, a)| {
@@ -201,9 +208,9 @@ fn evaluate(df: &DataFrame, node: &Ast, marks: &[usize], seal: bool) -> volas_co
                 true
             } else { false }
         });
-        frame.set_column(&plan.names[k], Column::f64(values))?;
+        slots.push(Column::f64(values));
     }
-    let top = crate::exec::execute_node(&frame, &plan.top)?;
+    let top = crate::exec::execute_node(Frame::with_slots(df, &slots), &plan.top)?;
     Ok((top, after, before, points.finish()))
 }
 
@@ -251,24 +258,25 @@ pub(super) fn resume(
     let (new, held) = (end - from, from.min(l));
     let needed = plan.frame_span.min((df.origin() + from).saturating_sub(since));
     if held < needed { return None; }
-    let mut win = df.slice_data(from - held, end);
+    let win = df.slice_data(from - held, end);
+    let mut slots = Vec::with_capacity(plan.nodes.len());
     let next_l = (l + new).min(plan.span);
     let mut next = vec![next_l as f64];
     let mut at = 1;
-    for (k, own) in plan.nodes.iter().enumerate() {
+    for own in &plan.nodes {
         let (state, ring) = super::state::chain_node(chain, &mut at, l)?;
-        let (col, state) = super::resume::resume_for(&win, own, state, held..held + new, since, prefix)?;
+        let (col, state) = super::resume::resume_for(Frame::with_slots(&win, &slots), own, state, held..held + new, since, prefix)?;
         // the node's values over the window: those remembered, then the new rows'
         let mut values = Vec::with_capacity(held + new);
         values.extend_from_slice(&ring[l - held..]);
         values.extend(into_f64(col).ok()?);
         super::state::push_chain(&mut next, &state, ring.iter().copied().chain(values[held..].iter().copied()).skip(l + new - next_l));
-        win.set_column(&plan.names[k], Column::f64(values)).ok()?;
+        slots.push(Column::f64(values));
     }
     if at != chain.len() {
         return None;
     }
-    let top = crate::exec::execute_node(&win, &plan.top).ok()?;
+    let top = crate::exec::execute_node(Frame::with_slots(&win, &slots), &plan.top).ok()?;
     Some((top.slice(held, held + new), next))
 }
 
@@ -285,28 +293,26 @@ pub(super) fn step(df: &DataFrame, node: &Ast, chain: &[f64], row: usize, next: 
         let begin = at;
         let (state, prior_ring) = super::state::chain_node(chain, &mut at, plan.span)?;
         let (done, pending) = next.split_at_mut(begin);
-        let hidden = |name: &str, wanted: usize| ring_value(plan, done, name, wanted, row);
+        let slots = |slot, wanted| ring_value(plan.span, done, slot, wanted, row);
         let crate::types::Continuation::Own(cmd) = own.continuation() else { return None; };
         if resume_of(cmd) != Resume::Step { return None; }
         pending[0] = chain[begin];
         let (next_state, ring) = super::state::chain_part_mut(pending, state.len(), plan.span)?;
         let value = super::state::planned_step(df, &super::bound(cmd), state, row, next_state, |slot, default, wanted| {
-            super::row::operand(df, cmd, slot, default, wanted, &hidden)
+            super::row::operand(df, cmd, slot, default, wanted, &slots)
         })?;
         let (newest, prior) = ring.split_last_mut()?;
         prior.copy_from_slice(&prior_ring[1..]);
         *newest = value;
     }
     if at != chain.len() { return None; }
-    super::row::evaluate(df, &plan.top, row, &|name, wanted| ring_value(plan, next, name, wanted, row))?.float()
+    super::row::evaluate(df, &plan.top, row, &|slot, wanted| ring_value(plan.span, next, slot, wanted, row))?.float()
 }
 
 /// A value of the chain `words` — of [`step`]'s, which retains `plan.span` output rows.
-fn ring_value(plan: &ChainPlan, words: &[f64], name: &str, wanted: usize, row: usize) -> Option<f64> {
-    let k = plan.names.iter().position(|n| n == name)?;
-    let l = plan.span;
+fn ring_value(l: usize, words: &[f64], slot: usize, wanted: usize, row: usize) -> Option<f64> {
     let mut at = 1;
-    for _ in 0..k {
+    for _ in 0..slot {
         super::state::chain_node(words, &mut at, l)?;
     }
     let (_, ring) = super::state::chain_node(words, &mut at, l)?;
