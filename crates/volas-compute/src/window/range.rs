@@ -1,16 +1,11 @@
 //! Window statistics whose exact sums leave the `f64` range.
 //!
-//! A window's mean and spread are read from the exact sums of its rows and of their
-//! squares. Finite rows can carry those sums past the largest `f64` — the squares of
-//! values beyond `1.3e154`, or a sum of values near `1.8e308` — although the statistic
-//! itself is an ordinary number: `[1e154, 2e154]` has the variance `5e307`. A sum that
-//! overflowed reads as a non-finite statistic, never as a number; the statistic is then
-//! computed from the window's own rows scaled into range by a power of two (an exact
-//! scaling) and scaled back. Only a statistic that itself exceeds the range is infinite.
+//! Delegates segment-amortized sliding recovery to [`crate::range::amortized`]
+//! so both rolling and expanding windows stay `O(n)` under extreme magnitudes
+//! and spikes without per-window rescans.
 
-use super::{variance_moment, win_start};
-use crate::accum::{square_terms, Csum};
-use volas_core::float::{BinaryScale, Wide, WideSum};
+use super::win_start;
+use crate::range::amortized::{AmortizedSum, AmortizedVariance, variance_from_moment};
 use crate::range::scaled;
 
 /// The present rows of the window ending at `i`.
@@ -18,11 +13,108 @@ fn present(data: &[f64], window: usize, i: usize) -> impl DoubleEndedIterator<It
     data[win_start(i, window)..=i].iter().copied().filter(|&x| !crate::missing::is_missing(x))
 }
 
-/// The exact mean of the present rows whose sum overflowed.
+/// Whether the window ending at `i` is constant (told by its mean's level, else
+/// tracked row by row by `run`).
 #[cold]
 #[inline(never)]
-pub(super) fn mean_at(data: &[f64], window: usize, i: usize, count: usize) -> f64 {
-    crate::range::mean_of(present(data, window, i).map(|x| (1.0, x)), count as f64)
+pub(super) fn is_constant_window(
+    data: &[f64],
+    window: usize,
+    i: usize,
+    mean: f64,
+    run: &mut crate::range::Flat,
+) -> bool {
+    let start = win_start(i, window);
+    let newest = present(data, window, i).next_back().unwrap_or(f64::NAN);
+    let same = |j: usize| crate::missing::is_missing(data[j]) || data[j] == newest;
+    crate::range::constant(mean, || run.window(i, start, newest, same))
+}
+
+/// Finish a rolling / expanding `sum` pass from `start_i` in amortized `O(n)`.
+#[cold]
+#[inline(never)]
+pub(super) fn finish_sum(
+    data: &[f64],
+    window: usize,
+    min_periods: usize,
+    start_i: usize,
+    out: &mut Vec<f64>,
+) {
+    let n = data.len();
+    let row = |j: usize| data[j];
+    let mut amort = AmortizedSum::default();
+    for i in start_i..n {
+        amort.step(i, window, n, &row);
+        out.push(if amort.count() >= min_periods { amort.sum_value() } else { f64::NAN });
+    }
+}
+
+/// Finish a rolling / expanding `mean` pass from `start_i` in amortized `O(n)`.
+#[cold]
+#[inline(never)]
+pub(super) fn finish_mean(
+    data: &[f64],
+    window: usize,
+    min_periods: usize,
+    start_i: usize,
+    out: &mut Vec<f64>,
+) {
+    let n = data.len();
+    let row = |j: usize| data[j];
+    let mut amort = AmortizedSum::default();
+    for i in start_i..n {
+        amort.step(i, window, n, &row);
+        let count = amort.count();
+        out.push(if count >= min_periods {
+            let c = amort.csum_state();
+            let m = c.mean(count as f64);
+            if m.is_finite() { m } else { amort.mean_value(count as f64) }
+        } else {
+            f64::NAN
+        });
+    }
+}
+
+/// Finish a rolling / expanding `var` / `std` / `sem` pass from `start_i` in
+/// amortized `O(n)` using [`AmortizedVariance`].
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_var(
+    data: &[f64],
+    window: usize,
+    min_periods: usize,
+    (ddof, degree): (usize, u8),
+    start_i: usize,
+    read: &impl Fn(f64, usize) -> f64,
+    out: &mut Vec<f64>,
+) {
+    let n = data.len();
+    let row = |j: usize| data[j];
+    let mut run = crate::range::Flat::default();
+    let mut amort = AmortizedVariance::default();
+    let mut last_present = f64::NAN;
+    for i in start_i..n {
+        if !crate::missing::is_missing(data[i]) {
+            last_present = data[i];
+        } else if last_present.is_nan() {
+            last_present = present(data, window, i).next_back().unwrap_or(f64::NAN);
+        }
+        amort.step(i, window, n, &row);
+        let count = amort.count();
+        if count < min_periods || count <= ddof {
+            out.push(f64::NAN);
+            continue;
+        }
+        let start = win_start(i, window);
+        let newest = last_present;
+        let same = |j: usize| crate::missing::is_missing(data[j]) || data[j] == newest;
+        if run.window(i, start, newest, same) {
+            out.push(read(0.0, count));
+            continue;
+        }
+        out.push(variance_from_moment(amort.moment(), count, ddof, degree, read));
+    }
 }
 
 /// An absolute deviation can overflow before the mean of the deviations is read.
@@ -34,47 +126,6 @@ pub(super) fn abs_dev_of(rows: &[f64]) -> f64 {
     }
     let (rows, scale) = scaled(rows.iter().copied());
     super::abs_dev(&rows) * scale
-}
-
-/// The variance statistic `read(variance, count)` of the `n` present rows of the window
-/// ending at `i` whose centred `moment` (`n²` times the variance, around the mean
-/// `mean`) read outside the trusted range ([`crate::range`]). A constant window — told
-/// by its level, else by its rows (`run`) — has no variance. Any other one carried its
-/// squares out of the range: `read` is homogeneous of degree `degree` in the data (2
-/// for a variance, 1 for a standard deviation or error), so it is read on the scaled
-/// rows and scaled back — a standard deviation is a number wherever the variance it is
-/// the root of would overflow or underflow.
-#[cold]
-#[inline(never)]
-pub(super) fn var_at(
-    data: &[f64], window: usize, i: usize, (ddof, degree): (usize, u8), (moment, mean, n): (f64, f64, usize),
-    run: &mut crate::range::Flat, read: impl Fn(f64, usize) -> f64,
-) -> f64 {
-    let start = win_start(i, window);
-    let newest = present(data, window, i).next_back().unwrap_or(f64::NAN);
-    let same = |j: usize| crate::missing::is_missing(data[j]) || data[j] == newest;
-    if moment.is_finite() && crate::range::constant(mean, || run.window(i, start, newest, same)) {
-        return read(0.0, n);
-    }
-    let rows = present(data, window, i);
-    let scale = BinaryScale::of(rows.clone());
-    let nf = n as f64;
-    let dof = n - ddof;
-    if let Some(rows) = rows.clone().map(|x| scale.normalize(x)).collect::<Option<Vec<_>>>() {
-        let sums = Csum::of_rows(rows.into_iter().map(square_terms));
-        let variance = variance_moment(&sums, n) / (nf * dof as f64);
-        return scale.restore(read(variance, n), degree.into());
-    }
-
-    // Retain independent exponents when no common scaling holds every row.
-    let (mut sum, mut squares) = (WideSum::default(), WideSum::default());
-    for x in rows.map(Wide::of) {
-        sum.add(x);
-        squares.add_float_product(x, x);
-    }
-    let (variance, exponent) = squares.comoment(&sum, &sum, n).div(Wide::of(dof as f64)).parts();
-    let normalized = if exponent & 1 == 0 { variance } else { variance * 2.0 };
-    Wide::new(read(normalized, n), exponent.div_euclid(2) as i32 * i32::from(degree)).value()
 }
 
 /// A statistic of a non-constant window `b` that does not depend on the

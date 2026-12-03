@@ -283,54 +283,144 @@ impl QuotientSum {
     }
 }
 
+/// Sliding accumulator for the centred quotient ratio
+/// `(p·Σ(x_i·y_i) − Σx_i·Σy_i) / (p·Σ(x_i²) − (Σx_i)²)`.
+///
+/// Tracks bounded-word exact `WideSum` expansions of each term's three-word
+/// quotient approximation together with exact sliding sums of per-term
+/// magnitudes and truncation error bounds. Adding and removing the same
+/// `(Quotient, Quotient)` pair cancels identically, keeping sliding windows
+/// amortized O(1) per step in O(1) space.
+#[derive(Clone, Debug, Default)]
+pub struct CenteredQuotientSums {
+    sx: WideSum,
+    sy: WideSum,
+    sxx: WideSum,
+    sxy: WideSum,
+    mx: WideSum,
+    my: WideSum,
+    ex: WideSum,
+    ey: WideSum,
+}
+
+impl CenteredQuotientSums {
+    /// Add `(x, y)` to the window.
+    #[inline]
+    pub fn add(&mut self, x: Quotient, y: Quotient) {
+        self.update(x, y, 1.0);
+    }
+
+    /// Remove a previously added `(x, y)` from the window.
+    #[inline]
+    pub fn sub(&mut self, x: Quotient, y: Quotient) {
+        self.update(x, y, -1.0);
+    }
+
+    fn update(&mut self, x: Quotient, y: Quotient, sign: f64) {
+        let signed = |w: Wide| Wide::with_power(w.parts().0 * sign, w.parts().1);
+        let (xw, xe, xa) = x.expand();
+        let (yw, ye, ya) = y.expand();
+        for w in xw {
+            if !w.is_zero() {
+                self.sx.add_bounded(signed(w));
+            }
+        }
+        for w in yw {
+            if !w.is_zero() {
+                self.sy.add_bounded(signed(w));
+            }
+        }
+        for l in xw {
+            if l.is_zero() {
+                continue;
+            }
+            let sl = signed(l);
+            for r in xw {
+                if !r.is_zero() {
+                    self.sxx.add_float_product_bounded(sl, r);
+                }
+            }
+            for r in yw {
+                if !r.is_zero() {
+                    self.sxy.add_float_product_bounded(sl, r);
+                }
+            }
+        }
+        if !xa.is_zero() {
+            self.mx.add_bounded(signed(xa));
+        }
+        if !ya.is_zero() {
+            self.my.add_bounded(signed(ya));
+        }
+        if !xe.is_zero() {
+            self.ex.add_bounded(signed(xe));
+        }
+        if !ye.is_zero() {
+            self.ey.add_bounded(signed(ye));
+        }
+    }
+
+    /// Compress all internal expansions into strictly non-overlapping form.
+    pub fn compress(&mut self) {
+        self.sx.compress();
+        self.sy.compress();
+        self.sxx.compress();
+        self.sxy.compress();
+        self.mx.compress();
+        self.my.compress();
+        self.ex.compress();
+        self.ey.compress();
+    }
+
+    /// Attempt to prove the exact IEEE-754 `f64` centred ratio over `count` pairs
+    /// from the accumulated error-bounded expansions without rescanning the window.
+    ///
+    /// Returns `Some(value)` only when the rounding is proven identical to the
+    /// exact rational ratio (`0.0` when exact variance is zero and error bounds
+    /// are zero); returns `None` when cancellation or a near-tie requires
+    /// [`Self::exact_ratio`].
+    #[cold]
+    #[inline(never)]
+    pub fn try_ratio(&mut self, count: usize) -> Option<f64> {
+        let ex = self.ex.upper_bound_wide();
+        let ey = self.ey.upper_bound_wide();
+        let pf = count as f64;
+        self.sx.ensure_nonoverlapping();
+        self.sy.ensure_nonoverlapping();
+        self.sxx.ensure_nonoverlapping();
+        self.sxy.ensure_nonoverlapping();
+        let variance = self.sxx.comoment_numerator(&self.sx, &self.sx, pf);
+        let cross = self.sxy.comoment_numerator(&self.sx, &self.sy, pf);
+        if ex.is_zero() && ey.is_zero() {
+            return Some(cross.divided_by_exact_ref(&variance).unwrap_or(0.0));
+        }
+        let mx = self.mx.upper_bound_wide();
+        let my = self.my.upper_bound_wide();
+        try_beta_tier1(&variance, &cross, count, mx, my, ex, ey)
+    }
+
+    /// Exact rational fallback for windows where [`Self::try_ratio`] returned `None`.
+    #[cold]
+    #[inline(never)]
+    pub fn exact_ratio(pairs: impl Iterator<Item = (Quotient, Quotient)>) -> f64 {
+        let (xs_exact, ys_exact): (Vec<Rational>, Vec<Rational>) =
+            pairs.map(|(qx, qy)| (qx.to_rational(), qy.to_rational())).unzip();
+        centered_ratio_exact(&xs_exact, &ys_exact)
+    }
+}
+
 /// Exact slope `(p·Σ(x_i·y_i) − Σx_i·Σy_i) / (p·Σ(x_i²) − (Σx_i)²)` for finite binary
 /// values or quotients, rounded once to `f64` (`0.0` when exact variance is zero).
 #[cold]
 #[inline(never)]
 pub fn centered_quotient_ratio(pairs: impl Iterator<Item = (Quotient, Quotient)>) -> f64 {
     let pairs: Vec<(Quotient, Quotient)> = pairs.collect();
-    let p = pairs.len();
-    let (mut xs, mut ys, mut xx, mut xy) = (
-        WideSum::default(),
-        WideSum::default(),
-        WideSum::default(),
-        WideSum::default(),
-    );
-    let (mut mx, mut my, mut ex, mut ey) = (Wide::of(0.0), Wide::of(0.0), Wide::of(0.0), Wide::of(0.0));
+    let mut sums = CenteredQuotientSums::default();
     for &(qx, qy) in &pairs {
-        let (xw, xe, xa) = qx.expand();
-        let (yw, ye, ya) = qy.expand();
-        for w in xw {
-            xs.add(w);
-        }
-        for w in yw {
-            ys.add(w);
-        }
-        for a in xw {
-            for b in xw {
-                xx.add_float_product(a, b);
-            }
-            for b in yw {
-                xy.add_float_product(a, b);
-            }
-        }
-        mx = wide_add_up(mx, xa);
-        my = wide_add_up(my, ya);
-        ex = wide_add_up(ex, xe);
-        ey = wide_add_up(ey, ye);
+        sums.add(qx, qy);
     }
-    let pf = p as f64;
-    let variance = xx.comoment_numerator(&xs, &xs, pf);
-    let cross = xy.comoment_numerator(&xs, &ys, pf);
-    if ex.is_zero() && ey.is_zero() {
-        return cross.into_exact().divided_by_exact(variance.into_exact()).unwrap_or(0.0);
-    }
-    if let Some(q) = try_beta_tier1(&variance, &cross, p, mx, my, ex, ey) {
-        return q;
-    }
-    let xs_exact: Vec<Rational> = pairs.iter().map(|&(qx, _)| qx.to_rational()).collect();
-    let ys_exact: Vec<Rational> = pairs.iter().map(|&(_, qy)| qy.to_rational()).collect();
-    centered_ratio_exact(&xs_exact, &ys_exact)
+    sums.try_ratio(pairs.len())
+        .unwrap_or_else(|| CenteredQuotientSums::exact_ratio(pairs.into_iter()))
 }
 
 fn try_beta_tier1(
@@ -356,24 +446,28 @@ fn try_beta_tier1(
     );
     let mut v_lo = variance.clone();
     v_lo.add(ev.negated());
+    v_lo.ensure_nonoverlapping();
     if !v_lo.is_positive() {
         return None;
     }
     let mut v_hi = variance.clone();
     v_hi.add(ev);
+    v_hi.ensure_nonoverlapping();
     let mut c_lo = cross.clone();
     c_lo.add(ec.negated());
+    c_lo.ensure_nonoverlapping();
     let mut c_hi = cross.clone();
     c_hi.add(ec);
+    c_hi.ensure_nonoverlapping();
     let (q_lo, q_hi) = if !c_lo.is_negative() {
         (
-            c_lo.into_exact().divided_by_exact(v_hi.into_exact())?,
-            c_hi.into_exact().divided_by_exact(v_lo.into_exact())?,
+            c_lo.divided_by_exact_ref(&v_hi)?,
+            c_hi.divided_by_exact_ref(&v_lo)?,
         )
     } else if !c_hi.is_positive() {
         (
-            c_lo.into_exact().divided_by_exact(v_lo.into_exact())?,
-            c_hi.into_exact().divided_by_exact(v_hi.into_exact())?,
+            c_lo.divided_by_exact_ref(&v_lo)?,
+            c_hi.divided_by_exact_ref(&v_hi)?,
         )
     } else {
         return None;
@@ -591,5 +685,40 @@ mod tests {
         let huge = Wide::new(1.0, 200);
         let small = Wide::new(1.0, 100);
         assert_eq!(wide_add_up(small, huge).parts(), (1.0_f64.next_up(), 200));
+
+        // CenteredQuotientSums sliding: add, compress, slide through cancellation and back to exact.
+        let stream = [
+            (Quotient::of(1.0), Quotient::ratio_offset(Wide::of(big), Wide::of(3.0 * tiny), 0.0)),
+            (Quotient::of(0.0), Quotient::of(0.0)),
+            (Quotient::of(1.0), Quotient::ratio_offset(Wide::of(big), Wide::of(6.0 * tiny), 0.0)),
+            (Quotient::of(0.0), Quotient::of(0.0)),
+            (Quotient::of(1.0), Quotient::ratio_offset(Wide::of(big), Wide::of(-2.0 * tiny), 0.0)),
+            (Quotient::of(0.0), Quotient::of(0.0)),
+            (Quotient::of(1.0), Quotient::of(2.0)),
+            (Quotient::of(0.0), Quotient::of(0.0)),
+            (Quotient::of(1.0), Quotient::of(2.0)),
+            (Quotient::of(0.0), Quotient::of(0.0)),
+            (Quotient::of(1.0), Quotient::of(2.0)),
+            (Quotient::of(0.0), Quotient::of(0.0)),
+        ];
+        let w = 6usize;
+        let mut sliding = CenteredQuotientSums::default();
+        for &(qx, qy) in &stream[..w] {
+            sliding.add(qx, qy);
+        }
+        sliding.compress();
+        // Window 0..6: exact cancellation leaves Tier 1 undetermined, Tier 2 returns +0.0.
+        assert_eq!(sliding.try_ratio(w), None);
+        assert_eq!(CenteredQuotientSums::exact_ratio(stream[..w].iter().copied()).to_bits(), 0.0_f64.to_bits());
+        for i in w..stream.len() {
+            sliding.add(stream[i].0, stream[i].1);
+            sliding.sub(stream[i - w].0, stream[i - w].1);
+            let win = &stream[i + 1 - w..=i];
+            let got = sliding.try_ratio(w).unwrap_or_else(|| CenteredQuotientSums::exact_ratio(win.iter().copied()));
+            let want = centered_quotient_ratio(win.iter().copied());
+            assert_eq!(got.to_bits(), want.to_bits(), "slide step {i}");
+        }
+        // Final window has only finite terms: error sums cancelled to exact zero, Tier 1 resolves 2.0.
+        assert_eq!(sliding.try_ratio(w), Some(2.0));
     }
 }

@@ -130,11 +130,19 @@ impl Csum {
     {
         let rows = rows.into_iter();
         let mut sums = [Csum::default(); K];
+        #[cfg(test)]
+        let mut visited = 0usize;
         for t in rows.clone() {
+            #[cfg(test)]
+            {
+                visited += 1;
+            }
             for (s, x) in sums.iter_mut().zip(t) {
                 s.add(x);
             }
         }
+        #[cfg(test)]
+        crate::range::work::count_work(visited);
         if !sums.iter().all(Csum::is_exact) {
             resum_exactly(&mut sums, rows);
         }
@@ -151,6 +159,12 @@ impl Csum {
         }
         let slow = slow();
         std::array::from_fn(|k| if fast[k].exact { fast[k] } else { Self::from_exact(&slow[k]) })
+    }
+
+    /// Construct a compensated sum from already-canonical `(sum, comp, exact)` words.
+    #[inline(always)]
+    pub(crate) fn from_parts(sum: f64, comp: f64, exact: bool) -> Self {
+        Csum { sum, comp, exact }
     }
 
     /// Read the rounded value and its remainder from an expansion.
@@ -316,9 +330,17 @@ fn resum_exactly<const K: usize>(sums: &mut [Csum; K], rows: impl Iterator<Item 
     for (k, s) in sums.iter_mut().enumerate() {
         if !s.exact {
             let mut e = Exact::default();
+            #[cfg(test)]
+            let mut visited = 0usize;
             for t in rows.clone() {
+                #[cfg(test)]
+                {
+                    visited += 1;
+                }
                 e.add(t[k]);
             }
+            #[cfg(test)]
+            crate::range::work::count_work(visited);
             *s = Csum::from_exact(&e);
         }
     }
@@ -456,7 +478,7 @@ pub(crate) fn comoment(n: f64, a: (f64, f64), b: (f64, f64), sab: &[Csum]) -> f6
 /// summed exactly.
 #[cold]
 #[inline(never)]
-fn comoment_exact(n: f64, (ah, al): (f64, f64), (bh, bl): (f64, f64), sab: &[Csum]) -> f64 {
+pub(crate) fn comoment_exact(n: f64, (ah, al): (f64, f64), (bh, bl): (f64, f64), sab: &[Csum]) -> f64 {
     let mut exact = Exact::default();
     for (h, l) in sab.iter().map(Csum::words) {
         for w in [h, l] {
