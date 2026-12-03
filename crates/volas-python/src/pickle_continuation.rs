@@ -56,6 +56,7 @@ impl<'py> StateWordsPlan<'py> {
         let (len, regular) = inspect_plain::<f64>(&array)?
             .ok_or_else(|| malformed("the state words are not a 1-D float64 array"))?;
         let bytes = len as u128 * 8;
+        budget.check_additional(len, bytes, "NumPy values")?;
         let refuse = || {
             PyValueError::new_err(format!(
                 "the frame's continuation is not its own: \"{field}\" of the cached column \"{column}\""
@@ -67,15 +68,14 @@ impl<'py> StateWordsPlan<'py> {
             if !volas_directive::exec::admits_state(node, admitted.values()) {
                 return Err(refuse());
             }
-            budget.charge(len, bytes, "pickled state words")?;
+            budget.charge(len, bytes, "NumPy values")?;
             Ok(StateWordsPlan::Deferred { array, len })
         } else {
-            budget.check_additional(len, bytes, "pickled state words")?;
             let words = materialize_plain::<f64>(&array, len, "the state words", "float64")?;
             if !volas_directive::exec::admits_state(node, &words) {
                 return Err(refuse());
             }
-            budget.charge(len, bytes, "pickled state words")?;
+            budget.charge(len, bytes, "NumPy values")?;
             Ok(StateWordsPlan::Ready(words))
         }
     }
@@ -133,12 +133,15 @@ impl<'py> RawPlan<'py> {
         if !expected.is_empty() {
             return Err(refuse());
         }
-        // Pass B: inspect heights, dtypes and charge the cumulative budget before copying.
+        // Pass B: admit every column's declared length against the shared budget, then
+        // check row bounds, equal heights and dtype compatibility before copying.
         let mut planned = Vec::with_capacity(pairs.len());
-        let mut common_len: Option<usize> = None;
         for (name, col_obj) in pairs {
+            planned.push((name, ColumnPlan::inspect(&col_obj, budget)?));
+        }
+        let mut common_len: Option<usize> = None;
+        for (name, plan) in &planned {
             let target_dtype = data_dtypes[name.as_str()];
-            let plan = ColumnPlan::inspect(&col_obj, Some(&name), None, budget)?;
             if plan.len() > max_rows
                 || common_len.is_some_and(|n| n != plan.len())
                 || !dtypes_joinable(plan.dtype(), target_dtype)
@@ -146,7 +149,6 @@ impl<'py> RawPlan<'py> {
                 return Err(refuse());
             }
             common_len = Some(plan.len());
-            planned.push((name, plan));
         }
         Ok(RawPlan(planned))
     }
@@ -168,20 +170,18 @@ impl<'py> LeadPlan<'py> {
     ) -> PyResult<Self> {
         let mut seen = HashSet::with_capacity(data_dtypes.len());
         let mut planned = Vec::new();
-        let mut lead_rows: Option<usize> = None;
         for pair in sequence_iter(state)? {
             let (name, col_obj) = pair?.extract::<(String, Bound<'py, PyAny>)>()?;
-            let Some(&target_dtype) = data_dtypes.get(name.as_str()) else {
-                return Err(PyValueError::new_err(format!(
-                    "the frame's continuation is not its own: rows of \"{name}\" before row 0"
-                )));
-            };
-            if !seen.insert(name.clone()) {
+            if !data_dtypes.contains_key(name.as_str()) || !seen.insert(name.clone()) {
                 return Err(PyValueError::new_err(format!(
                     "the frame's continuation is not its own: rows of \"{name}\" before row 0"
                 )));
             }
-            let plan = ColumnPlan::inspect(&col_obj, Some(&name), None, budget)?;
+            planned.push((name, ColumnPlan::inspect(&col_obj, budget)?));
+        }
+        let mut lead_rows: Option<usize> = None;
+        for (name, plan) in &planned {
+            let target_dtype = data_dtypes[name.as_str()];
             match lead_rows {
                 None => {
                     if plan.len() > origin {
@@ -206,7 +206,6 @@ impl<'py> LeadPlan<'py> {
                     target_dtype
                 )));
             }
-            planned.push((name, plan));
         }
         Ok(LeadPlan(planned))
     }

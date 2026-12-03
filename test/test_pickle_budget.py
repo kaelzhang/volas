@@ -625,3 +625,204 @@ def test_unpickle_malformed_and_mutated_edge_cases():
     )
     assert killed
 
+
+# --- 3. Declared-length memory admission runs before shape consistency -------
+
+MEMORY_BEFORE_SHAPE_CASES = [
+    (
+        'series_float64_height_mismatch',
+        """
+st = dict(volas.DataFrame({'a': [1.0, 2.0]})['a'].__reduce__()[1][0])
+st['column'] = ('float64', F, None)
+run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
+""",
+    ),
+    (
+        'series_valid_mask_over_host',
+        """
+st = dict(volas.DataFrame({'a': [1, 2]})['a'].__reduce__()[1][0])
+st['column'] = ('int64', np.array([1], dtype=np.int64), M)
+run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
+""",
+    ),
+    (
+        'series_str_column_lying',
+        """
+st = dict(volas.DataFrame({'a': ['x', 'y']})['a'].__reduce__()[1][0])
+st['column'] = ('str', Lying('a'), None)
+run_expect(st, MemoryError, f'cannot reserve {N_SEQ} str values', roundtrip=False)
+""",
+    ),
+    (
+        'series_int64_index_over_host',
+        """
+st = dict(volas.DataFrame({'a': [1.0, 2.0]}, index=[10, 20])['a'].__reduce__()[1][0])
+st['index'] = dict(st['index'], labels=B)
+run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
+""",
+    ),
+    (
+        'series_datetime_index_over_host',
+        """
+ts = np.array(['2024-01-01', '2024-01-02'], dtype='datetime64[ns]')
+st = dict(volas.DataFrame({'a': [1.0, 2.0]}, index=ts)['a'].__reduce__()[1][0])
+st['index'] = dict(st['index'], labels=B, tz='Not/A_Zone')
+run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
+""",
+    ),
+    (
+        'row_height_mismatch_and_over_host_column',
+        """
+st = dict(volas.DataFrame({'a': [1.0]}).iloc[0].__reduce__()[1][0])
+st['index'] = {'kind': 'range', 'name': None, 'start': 0, 'len': 2}
+st['columns'] = [('float64', F, None)]
+run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
+""",
+    ),
+    (
+        'frame_second_column_over_host_before_first_height',
+        """
+st = dict(volas.DataFrame({'a': [1.0, 2.0], 'b': [3.0, 4.0]}).__reduce__()[1][0])
+st['columns'] = [('float64', np.array([1.0]), None), ('float64', F, None)]
+run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
+""",
+    ),
+    (
+        'frame_duplicate_names_and_over_host_column',
+        """
+st = dict(volas.DataFrame({'a': [1.0, 2.0], 'b': [3.0, 4.0]}).__reduce__()[1][0])
+st['names'] = ['a', 'a']
+st['columns'] = [('float64', F, None), ('float64', F, None)]
+run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
+""",
+    ),
+    (
+        'frame_bool_column_over_host',
+        """
+st = dict(volas.DataFrame({'a': [True, False]}).__reduce__()[1][0])
+st['columns'] = [('bool', M, None)]
+run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
+""",
+    ),
+    (
+        'lead_second_column_over_host_before_origin_check',
+        """
+st = dict(volas.DataFrame({'a': [1.0, 2.0], 'b': [3.0, 4.0]}).__reduce__()[1][0])
+st['lead'] = [('a', ('float64', np.array([1.0]), None)), ('b', ('float64', F, None))]
+run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
+""",
+    ),
+    (
+        'checkpoint_raw_second_column_over_host_before_overtall',
+        """
+df = volas.DataFrame({'high': [2.0, 3.0], 'low': [0.5, 1.0], 'close': [1.0, 2.0]})
+df['atr:2']
+st = dict(df.__reduce__()[1][0])
+c0 = dict(st['computed'][0])
+raw = [
+    ('high', ('float64', np.zeros(5), None)),
+    ('low', ('float64', F, None)),
+    ('close', ('float64', np.zeros(1), None)),
+]
+st['computed'] = [dict(c0, checkpoint={'at': 0, 'state': None, 'raw': raw})]
+run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
+""",
+    ),
+    (
+        'state_words_over_host_uses_numpy_values_label',
+        """
+df = volas.DataFrame({'close': [1.0, 2.0, 3.0]})
+df['ema:2']
+st = dict(df.__reduce__()[1][0])
+c0 = dict(st['computed'][0])
+st['computed'] = [dict(c0, state=(2, F), state_before_last=None)]
+run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
+""",
+    ),
+    (
+        'time_frame_open_wrong_name_and_over_host_column',
+        """
+ts = np.array(['2024-01-01'], dtype='datetime64[ns]')
+st = dict(volas.DataFrame({'close': [1.0]}, index=ts).cumulate('5m').__reduce__()[1][0])
+open_bad = {
+    'names': ['other'],
+    'columns': [('float64', F, None)],
+    'index': st['time_frame']['open']['index'],
+}
+st['time_frame'] = {**st['time_frame'], 'open': open_bad}
+run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
+""",
+    ),
+    (
+        'cross_channel_window_declared_lying_over_shared_budget',
+        """
+arr = np.zeros(4_000_000, dtype=np.float64)  # 32 MB
+n_cols = (host_bytes() * 3) // (5 * arr.nbytes) + 2
+df = volas.DataFrame(volas.DataFrame({'close': [1.0, 2.0]}), window=2, max_lookback=['ema:2'])
+st = dict(df.__reduce__()[1][0])
+st['names'] = [f'c{i}' for i in range(n_cols)]
+st['columns'] = [('float64', arr, None)] * n_cols
+st['index'] = {'kind': 'range', 'name': None, 'start': 0, 'len': len(arr)}
+st['computed'] = []
+half_strings = (host_bytes() * 3) // (5 * 24) + 2
+st['window'] = {**st['window'], 'declared': Lying('ema:2', length=half_strings)}
+run_expect(st, MemoryError, f'cannot reserve {half_strings} lookback directives', roundtrip=False)
+""",
+    ),
+]
+
+MEMORY_BEFORE_SHAPE_PRELUDE = CHILD_PRELUDE + """
+from numpy.lib.stride_tricks import as_strided
+N_SEQ = 2**50
+N_ARR = 2**45
+F = as_strided(np.zeros(1, dtype=np.float64), (N_ARR,), (0,))
+B = as_strided(np.zeros(1, dtype=np.int64), (N_ARR,), (0,))
+M = as_strided(np.zeros(1, dtype=bool), (N_ARR,), (0,))
+class Lying:
+    def __init__(self, *items, length=N_SEQ):
+        self.items, self.length = items, length
+    def __len__(self):
+        return self.length
+    def __getitem__(self, i):
+        return self.items[i]
+"""
+
+
+@pytest.mark.parametrize(
+    ('case', 'script'),
+    MEMORY_BEFORE_SHAPE_CASES,
+    ids=[c[0] for c in MEMORY_BEFORE_SHAPE_CASES],
+)
+def test_declared_length_over_budget_refuses_before_shape_checks(case, script):
+    rc, stdout, stderr, peak, killed = _run_under_rss_cap(
+        MEMORY_BEFORE_SHAPE_PRELUDE + script, cap_mib=220,
+    )
+    assert not killed, f'{case}: killed for exceeding RSS cap (peak={peak:.1f} MiB)'
+    assert rc == 0, f'{case}: rc={rc}, stdout={stdout!r}, stderr={stderr[-400:]!r}'
+    assert 'MemoryError' in stdout, stdout
+    assert peak < 220.0, f'{case}: peak RSS {peak:.1f} MiB exceeded guard'
+
+
+def test_empty_and_lengthless_str_sequences_round_trip():
+    """Empty and lengthless Python sequences in pickled names and string columns/indexes unpickle cleanly."""
+    empty_df = DataFrame({'s': ['a']}, index=['x']).iloc[0:0]
+    assert pickle.loads(pickle.dumps(empty_df)).equals(empty_df)
+
+    df = DataFrame({'s': ['alpha', 'beta']})
+    st = dict(df.__reduce__()[1][0])
+
+    class Lengthless:
+        def __init__(self, items):
+            self._items = items
+
+        def __getitem__(self, idx):
+            return self._items[idx]
+
+    restored = volas_rs._unpickle({
+        **st,
+        'names': Lengthless(('s',)),
+        'columns': [('str', Lengthless(('alpha', 'beta')), None)],
+    })
+    assert restored.equals(df)
+
+

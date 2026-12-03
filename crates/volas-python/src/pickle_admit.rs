@@ -11,7 +11,6 @@ use numpy::{
     PyArray1, PyArrayDescrMethods, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods,
 };
 use pyo3::conversion::FromPyObjectOwned;
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 use volas_core::{
@@ -21,7 +20,7 @@ use volas_core::{
 
 use crate::coerce::{numpy_bools, numpy_input, parse_dtype, Plain};
 use crate::pickle::{entry, malformed, tz_from_state};
-use crate::sequence::{sequence_iter, sequence_with, Held};
+use crate::sequence::{declared_len, sequence_iter, sequence_with, Held};
 use crate::{pyerr, TfState};
 
 /// Cumulative byte budget for one `_unpickle` call, bounded by the host's physical
@@ -52,16 +51,27 @@ impl PickleBudget {
     }
 }
 
-/// Read sequence items through [`sequence_with`], charging every item's slot and heap
-/// bytes into `budget` as it is read.
+/// Read sequence items through [`sequence_with`], admitting the sequence's declared
+/// length against the shared `budget` on the first valid item and charging every item's
+/// slot and heap bytes into `budget` as it is read.
 pub(crate) fn budgeted_sequence_items<'py, T: FromPyObjectOwned<'py> + Held>(
     obj: &Bound<'py, PyAny>,
     storage: &'static str,
     budget: &mut PickleBudget,
 ) -> PyResult<Vec<T>> {
     let slot = std::mem::size_of::<T>() as u128;
+    let mut checked_declared = false;
     sequence_with(obj, storage, |item| {
         let value = item.extract::<T>().map_err(Into::into)?;
+        if !checked_declared {
+            checked_declared = true;
+            if let Some(declared) = declared_len(obj)? {
+                let bytes = (declared as u128)
+                    .saturating_mul(slot)
+                    .saturating_add(value.heap() as u128);
+                budget.check_additional(declared, bytes, storage)?;
+            }
+        }
         budget.charge(1, slot + value.heap() as u128, storage)?;
         Ok(ControlFlow::Continue(Some(value)))
     })
@@ -145,28 +155,15 @@ fn height_error(name: Option<&str>, got: usize, expected: usize) -> PyErr {
     }
 }
 
-fn check_height(name: Option<&str>, len: usize, expected_height: Option<usize>) -> PyResult<()> {
-    if let Some(expected) = expected_height {
-        if len != expected {
-            return Err(height_error(name, len, expected));
-        }
-    }
-    Ok(())
-}
-
 fn inspect_numeric<T: Plain>(
     values: &Bound<'_, PyAny>,
     what: &ValuesOf<'_>,
     storage: &str,
-    budget_label: &str,
-    name: Option<&str>,
-    expected_height: Option<usize>,
     budget: &mut PickleBudget,
 ) -> PyResult<usize> {
     let (len, _) = inspect_plain::<T>(values)?
         .ok_or_else(|| malformed(&format!("{what} are not a 1-D {storage} array")))?;
-    check_height(name, len, expected_height)?;
-    budget.charge(len, len as u128 * std::mem::size_of::<T>() as u128, budget_label)?;
+    budget.charge(len, len as u128 * std::mem::size_of::<T>() as u128, "NumPy values")?;
     Ok(len)
 }
 
@@ -179,28 +176,35 @@ struct StrScan<'py> {
 
 fn scan_str_sequence<'py>(
     obj: Bound<'py, PyAny>,
-    name: Option<&str>,
-    expected_height: Option<usize>,
     storage: &'static str,
     budget: &mut PickleBudget,
 ) -> PyResult<StrScan<'py>> {
     let mut iter = sequence_iter(&obj)?;
-    budget.charge(1, std::mem::size_of::<i64>() as u128, storage)?;
-    let mut len = 0usize;
-    let mut data_bytes = 0usize;
+    let declared = declared_len(&obj)?.unwrap_or(0);
+    let sentinel = std::mem::size_of::<i64>() as u128;
+    let Some(first) = iter.next() else {
+        budget.charge(1, sentinel, storage)?;
+        return Ok(StrScan { seq: obj, len: 0, data_bytes: 0 });
+    };
+    let first = first?;
+    let first_bytes = first.cast::<PyString>()?.to_str()?.len();
+    if declared > 0 {
+        let declared_bytes = (declared as u128)
+            .saturating_mul(sentinel)
+            .saturating_add(sentinel)
+            .saturating_add(first_bytes as u128);
+        budget.check_additional(declared, declared_bytes, storage)?;
+    }
+    budget.charge(1, sentinel.saturating_add(sentinel).saturating_add(first_bytes as u128), storage)?;
+    let mut len = 1usize;
+    let mut data_bytes = first_bytes;
     for item in &mut iter {
-        if let Some(expected) = expected_height {
-            if len == expected {
-                return Err(height_error(name, len + 1, expected));
-            }
-        }
         let item = item?;
         let cell_bytes = item.cast::<PyString>()?.to_str()?.len();
-        budget.charge(len + 1, std::mem::size_of::<i64>() as u128 + cell_bytes as u128, storage)?;
+        budget.charge(len + 1, sentinel + cell_bytes as u128, storage)?;
         data_bytes += cell_bytes;
         len += 1;
     }
-    check_height(name, len, expected_height)?;
     Ok(StrScan { seq: obj, len, data_bytes })
 }
 
@@ -246,8 +250,6 @@ pub(crate) struct ColumnPlan<'py> {
 impl<'py> ColumnPlan<'py> {
     pub(crate) fn inspect(
         state: &Bound<'py, PyAny>,
-        name: Option<&str>,
-        expected_height: Option<usize>,
         budget: &mut PickleBudget,
     ) -> PyResult<Self> {
         let (dtype_name, values, valid): (String, Bound<'py, PyAny>, Option<Bound<'py, PyAny>>) =
@@ -259,34 +261,33 @@ impl<'py> ColumnPlan<'py> {
         let what = ValuesOf(&dtype_name);
         let (payload, len) = match dtype {
             DType::F64 => {
-                let len = inspect_numeric::<f64>(&values, &what, "float64", "pickled float64 values", name, expected_height, budget)?;
+                let len = inspect_numeric::<f64>(&values, &what, "float64", budget)?;
                 (ColumnPayload::F64(values, len), len)
             }
             DType::F32 => {
-                let len = inspect_numeric::<f32>(&values, &what, "float32", "pickled float32 values", name, expected_height, budget)?;
+                let len = inspect_numeric::<f32>(&values, &what, "float32", budget)?;
                 (ColumnPayload::F32(values, len), len)
             }
             DType::Datetime => {
-                let len = inspect_numeric::<i64>(&values, &what, "int64", "pickled datetime values", name, expected_height, budget)?;
+                let len = inspect_numeric::<i64>(&values, &what, "int64", budget)?;
                 (ColumnPayload::Datetime(values, len), len)
             }
             DType::I64 => {
-                let len = inspect_numeric::<i64>(&values, &what, "int64", "pickled int64 values", name, expected_height, budget)?;
+                let len = inspect_numeric::<i64>(&values, &what, "int64", budget)?;
                 (ColumnPayload::I64(values, len), len)
             }
             DType::I32 => {
-                let len = inspect_numeric::<i32>(&values, &what, "int32", "pickled int32 values", name, expected_height, budget)?;
+                let len = inspect_numeric::<i32>(&values, &what, "int32", budget)?;
                 (ColumnPayload::I32(values, len), len)
             }
             DType::Bool => {
                 let len = inspect_bools(&values)?
                     .ok_or_else(|| malformed(&format!("{what} are not a 1-D bool array")))?;
-                check_height(name, len, expected_height)?;
-                budget.charge(len, len as u128, "pickled bool values")?;
+                budget.charge(len, len as u128, "NumPy values")?;
                 (ColumnPayload::Bool(values, len), len)
             }
             DType::Utf8 => {
-                let scan = scan_str_sequence(values, name, expected_height, "str values", budget)?;
+                let scan = scan_str_sequence(values, "str values", budget)?;
                 let len = scan.len;
                 (ColumnPayload::Str(scan), len)
             }
@@ -294,12 +295,19 @@ impl<'py> ColumnPlan<'py> {
         if let Some(bits) = &valid {
             let bits_len = inspect_bools(bits)?
                 .ok_or_else(|| malformed("the validity is not a 1-D bool array"))?;
+            budget.charge(bits_len, validity_budget_bytes(bits_len), "NumPy values")?;
             if bits_len != len {
                 return Err(malformed(&format!("a validity of {bits_len} cells for {len} values")));
             }
-            budget.charge(len, validity_budget_bytes(len), "pickled validity")?;
         }
         Ok(ColumnPlan { dtype_name, payload, valid })
+    }
+
+    pub(crate) fn check_height(&self, name: Option<&str>, expected: usize) -> PyResult<()> {
+        if self.len() != expected {
+            return Err(height_error(name, self.len(), expected));
+        }
+        Ok(())
     }
 
     pub(crate) fn dtype(&self) -> DType {
@@ -413,22 +421,22 @@ impl<'py> IndexPlan<'py> {
                 let array = entry(state, "labels")?;
                 let (len, _) = inspect_plain::<i64>(&array)?
                     .ok_or_else(|| malformed("the index labels are not a 1-D int64 array"))?;
+                budget.charge(len, len as u128 * 8, "NumPy values")?;
                 volas_core::admit_rows(len).map_err(pyerr)?;
-                budget.charge(len, len as u128 * 8, "the index labels")?;
                 Ok(IndexPlan(IndexPlanKind::Int64 { name, array, len }))
             }
             "str" => {
-                let scan = scan_str_sequence(entry(state, "labels")?, None, None, "index labels", budget)?;
+                let scan = scan_str_sequence(entry(state, "labels")?, "index labels", budget)?;
                 volas_core::admit_rows(scan.len).map_err(pyerr)?;
                 Ok(IndexPlan(IndexPlanKind::Str { name, scan }))
             }
             "datetime" => {
-                let tz = tz_from_state(state.py(), &entry(state, "tz")?)?;
                 let array = entry(state, "labels")?;
                 let (len, regular) = inspect_plain::<i64>(&array)?
                     .ok_or_else(|| malformed("the index labels are not a 1-D int64 array"))?;
+                budget.charge(len, len as u128 * 8, "NumPy values")?;
                 volas_core::admit_rows(len).map_err(pyerr)?;
-                budget.charge(len, len as u128 * 8, "the index labels")?;
+                let tz = tz_from_state(state.py(), &entry(state, "tz")?)?;
                 if regular {
                     let admitted = numpy_input::<i64>(&array)?
                         .expect("inspected as regular 1-D int64 array");
@@ -540,25 +548,9 @@ pub(crate) struct FramePlan<'py> {
     index: IndexPlan<'py>,
 }
 
-fn admit_unique_names(
-    state: &Bound<'_, PyDict>,
-    budget: &mut PickleBudget,
-) -> PyResult<(Vec<String>, HashMap<String, usize>)> {
-    let names = budgeted_sequence_items::<String>(&entry(state, "names")?, "column labels", budget)?;
-    let mut name_to_pos = HashMap::with_capacity(names.len());
-    for (pos, name) in names.iter().enumerate() {
-        if name_to_pos.insert(name.clone(), pos).is_some() {
-            return Err(pyerr(VolasError::Value(format!("duplicate column name \"{name}\""))));
-        }
-    }
-    Ok((names, name_to_pos))
-}
-
 fn admit_frame_columns<'py>(
     state: &Bound<'py, PyDict>,
     names: &[String],
-    height: usize,
-    expected_dtypes: Option<&[DType]>,
     budget: &mut PickleBudget,
 ) -> PyResult<Vec<ColumnPlan<'py>>> {
     let mut columns = Vec::with_capacity(names.len());
@@ -569,16 +561,7 @@ fn admit_frame_columns<'py>(
                 names.len()
             ))));
         }
-        let pos = columns.len();
-        let col = ColumnPlan::inspect(&column?, Some(&names[pos]), Some(height), budget)?;
-        if let Some(dtypes) = expected_dtypes {
-            if col.dtype() != dtypes[pos] {
-                return Err(PyValueError::new_err(
-                    "the time_frame state is not the frame's own: \"open\" holds other bars than the forming period's of its data columns",
-                ));
-            }
-        }
-        columns.push(col);
+        columns.push(ColumnPlan::inspect(&column?, budget)?);
     }
     if columns.len() != names.len() {
         return Err(pyerr(VolasError::Shape(format!(
@@ -596,21 +579,29 @@ impl<'py> FramePlan<'py> {
         require_height: Option<usize>,
         budget: &mut PickleBudget,
     ) -> PyResult<Self> {
-        let (names, name_to_pos) = admit_unique_names(state, budget)?;
+        let names = budgeted_sequence_items::<String>(&entry(state, "names")?, "column labels", budget)?;
         let index = IndexPlan::admit(&entry(state, "index")?, budget)?;
+        let columns = admit_frame_columns(state, &names, budget)?;
+        let mut name_to_pos = HashMap::with_capacity(names.len());
+        for (pos, name) in names.iter().enumerate() {
+            if name_to_pos.insert(name.clone(), pos).is_some() {
+                return Err(pyerr(VolasError::Value(format!("duplicate column name \"{name}\""))));
+            }
+        }
         let height = index.len();
+        for (name, col) in names.iter().zip(&columns) {
+            col.check_height(Some(name), height)?;
+        }
         if let Some(required) = require_height {
             if height != required {
                 return Err(malformed("a Row of other than one row"));
             }
         }
-        let columns = admit_frame_columns(state, &names, height, None, budget)?;
         Ok(FramePlan { names, name_to_pos, columns, index })
     }
 
-    /// Admit an open time-frame bar frame, checking its column names, index kind/tz/period
-    /// and column dtypes against the parent frame before inspecting or charging any large
-    /// column buffers.
+    /// Admit an open time-frame bar frame, budgeting its declared lengths before checking
+    /// its column names, index kind/tz/period and column dtypes against the parent frame.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn admit_open(
         state: &Bound<'py, PyDict>,
@@ -621,14 +612,13 @@ impl<'py> FramePlan<'py> {
         forming: Option<i64>,
         budget: &mut PickleBudget,
     ) -> PyResult<Self> {
-        let (names, name_to_pos) = admit_unique_names(state, budget)?;
-        let index = IndexPlan::admit(&entry(state, "index")?, budget)?;
-        index.admit_open_timestamps(
+        let plan = FramePlan::admit(state, None, budget)?;
+        let open_dtypes: Vec<DType> = plan.columns.iter().map(ColumnPlan::dtype).collect();
+        plan.index.admit_open_timestamps(
             data_names, data_dtypes, main_tz, time_frame, forming,
-            &names, data_dtypes,
+            &plan.names, &open_dtypes,
         )?;
-        let columns = admit_frame_columns(state, &names, index.len(), Some(data_dtypes), budget)?;
-        Ok(FramePlan { names, name_to_pos, columns, index })
+        Ok(plan)
     }
 
     pub(crate) fn names(&self) -> &[String] {

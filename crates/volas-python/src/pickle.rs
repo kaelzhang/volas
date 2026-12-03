@@ -574,9 +574,8 @@ pub(crate) fn _unpickle(py: Python<'_>, state: &Bound<'_, PyDict>) -> PyResult<P
                 budget.charge(1, n.capacity() as u128, "series name")?;
             }
             let index_plan = IndexPlan::admit(&entry(state, "index")?, &mut budget)?;
-            let col_plan = ColumnPlan::inspect(
-                &entry(state, "column")?, None, Some(index_plan.len()), &mut budget,
-            )?;
+            let col_plan = ColumnPlan::inspect(&entry(state, "column")?, &mut budget)?;
+            col_plan.check_height(None, index_plan.len())?;
             let index = std::sync::Arc::new(index_plan.materialize()?);
             let column = col_plan.materialize()?;
             let inner = Series::new(name, column, index).map_err(pyerr)?;
