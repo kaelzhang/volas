@@ -344,7 +344,7 @@ fn var_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl c
     let mut k = data[0];
     let mut guard = crate::guard::NonFiniteRows::default();
     let mut run = Flat::default();
-    let mut amort = crate::range::amortized::AmortizedVariance::default();
+    let mut amort = crate::range::amortized::AmortizedShiftedVariance::default();
     let mut amort_active = false;
     let mut out = crate::buf::OutBuf::warmup(n, period - 1);
     let row = |j: usize| data[j];
@@ -361,21 +361,21 @@ fn var_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl c
             let v = data[j];
             (!crate::missing::is_missing(v)).then(|| shifted_terms(v, k))
         });
-        if amort_active {
-            amort.step(i, period, n, &row);
-        }
         if !full {
             states.record(i, n, |buf| {
                 Slide::append_components(buf, shifted.state_sums(), guard.bad(), origin + i + 1);
             });
             continue;
         }
+        if amort_active && guard.clean() {
+            amort.step(i, period, n, k, &row);
+        }
         let mut recover = || {
             if !amort_active {
-                amort.step(i, period, n, &row);
+                amort.step(i, period, n, k, &row);
                 amort_active = true;
             }
-            crate::range::amortized::var_stat_from_moment(amort.moment(), period, stddev)
+            amort.read_var_stat(period, stddev)
         };
         let value = if !guard.clean() {
             f64::NAN
@@ -517,8 +517,12 @@ fn var_doubted(data: &[f64], i: usize, period: usize, k: f64, c: f64, stddev: Op
     if c.is_finite() && crate::range::constant(k, || run.equal(i, period, k, |j| data[j])) {
         return var_read(c / p, stddev);
     }
-    let moment = crate::range::amortized::window_variance_moment(data[i + 1 - period..=i].iter().copied());
-    crate::range::amortized::var_stat_from_moment(moment, period, stddev)
+    crate::range::amortized::window_shifted_var_stat(
+        data[i + 1 - period..=i].iter().copied(),
+        k,
+        period,
+        stddev,
+    )
 }
 
 /// Rolling population variance over `period` (TA-Lib VAR). Lookback period-1.

@@ -13,12 +13,16 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 
-use crate::accum::{Csum, comoment_exact, square_terms};
+use crate::accum::{Csum, comoment, square_terms};
 use volas_core::float::{Center, Wide, WideSum, exponent, shift};
 
+pub(crate) mod dispersion;
 pub(crate) mod pair;
 pub(crate) mod shifted;
 pub(crate) mod weighted;
+pub(crate) use dispersion::{
+    AmortizedShiftedVariance, window_shifted_mean_std, window_shifted_var_stat,
+};
 pub(crate) use pair::{AmortizedBeta, AmortizedCorrel, correl_window_recover};
 pub(crate) use shifted::AmortizedShiftedSums;
 pub(crate) use weighted::{AmortizedLinreg, AmortizedWma, LinregExactLine, linreg_exact_from_wide};
@@ -160,61 +164,6 @@ pub(crate) fn variance_from_moment(
     let norm = if exp & 1 == 0 { sig } else { sig * 2.0 };
     let variance = norm / (n as f64 * (n - ddof) as f64);
     Wide::new(read(variance, n), exp.div_euclid(2) as i32 * i32::from(degree)).value()
-}
-
-/// Evaluate `stddev` (with `nbdev`) or `var` (`None`) from the exact population
-/// comoment `p·Σx² − (Σx)²`.
-#[inline]
-pub(crate) fn var_stat_from_moment(moment: Wide, period: usize, stddev: Option<f64>) -> f64 {
-    let (sig, exp) = moment.parts();
-    if sig <= 0.0 {
-        return 0.0;
-    }
-    let norm = if exp & 1 == 0 { sig } else { sig * 2.0 };
-    let p = period as f64;
-    let variance = norm / (p * p);
-    match stddev {
-        None => Wide::new(variance, exp.div_euclid(2) as i32 * 2).value(),
-        Some(nbdev) => Wide::new(variance.sqrt(), exp.div_euclid(2) as i32)
-            .mul(Wide::of(nbdev))
-            .value(),
-    }
-}
-
-/// Single-window exact comoment `n·Σx² − (Σx)²` using the same rule as
-/// [`AmortizedVariance`], so single-row `*_step` resumes are bit-identical to batch.
-#[cold]
-#[inline(never)]
-pub(crate) fn window_variance_moment(rows: impl Iterator<Item = f64> + Clone) -> Wide {
-    let mut lo = i32::MAX;
-    let mut hi = i32::MIN;
-    let mut count = 0usize;
-    for x in rows.clone() {
-        count += 1;
-        if let Some(e) = value_exponent(x) {
-            lo = lo.min(e);
-            hi = hi.max(e);
-        }
-    }
-    charge(count);
-    if lo > hi {
-        return Wide::of(0.0);
-    }
-    if hi - lo <= QUAD_SPAN {
-        let sums = Csum::of_rows(rows.clone().map(|x| square_terms(shift(x, -hi))));
-        if sums.iter().all(Csum::is_exact) {
-            let s = sums[0].words();
-            let m = comoment_exact(count as f64, s, s, &sums[1..]);
-            return Wide::new(m, 2 * hi);
-        }
-    }
-    let (mut sum, mut sq) = (WideSum::default(), WideSum::default());
-    for x in rows {
-        let w = Wide::of(x);
-        sum.add_bounded(w);
-        sq.add_float_product_bounded(w, w);
-    }
-    sq.comoment_wide_bounded(&sum, &sum, count as f64)
 }
 
 // --- Monotonic exponent tracker (O(1) amortized exact window min/max exp) -------
@@ -648,25 +597,17 @@ impl AmortizedVariance {
         self.count
     }
 
-    /// Exact rounded comoment `count·Σx² − (Σx)²` in O(1).
+    /// Comoment `count·Σx² − (Σx)²` in O(1), matching `window::variance_moment`
+    /// bit for bit on scaled segments.
     pub(crate) fn moment(&self) -> Wide {
         let n = self.count as f64;
         match &self.mode {
             VarMode::Scaled { exp, sums } => {
                 let s = sums[0].words();
-                let m = comoment_exact(n, s, s, &sums[1..]);
+                let m = comoment(n, s, s, &sums[1..]);
                 Wide::new(m, 2 * *exp)
             }
             VarMode::Wide { sum, sq } => sq.comoment_wide_bounded(sum, sum, n),
-        }
-    }
-
-    /// Exact correctly-rounded mean of the current window.
-    pub(crate) fn mean(&self) -> f64 {
-        let n = self.count as f64;
-        match &self.mode {
-            VarMode::Scaled { exp, sums } => exact_mean_from_csum(sums[0], *exp, n),
-            VarMode::Wide { sum, .. } => sum.divided_by_wide(Wide::of(n)),
         }
     }
 }

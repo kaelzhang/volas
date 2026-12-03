@@ -83,10 +83,7 @@ impl<F: Fn(usize) -> f64> Doubted<'_, F> {
         }
         let ddof = period - denom as usize;
         let rows = (i + 1 - period..=i).map(&term);
-        let moment = crate::range::amortized::window_variance_moment(rows.clone());
-        let std = crate::range::amortized::variance_from_moment(moment, period, ddof, 1, &|v, _| v.sqrt());
-        let mean = crate::range::mean_of(rows.map(|v| (1.0, v)), p);
-        (mean, std)
+        crate::range::amortized::window_shifted_mean_std(rows, k, period, ddof)
     }
 }
 
@@ -208,7 +205,7 @@ fn rolling_mean_std_careful(
     let mut bad = 0usize;
     let (mut nan_cnt, mut pos_inf, mut neg_inf) = (0usize, 0usize, 0usize);
     let mut run = Flat::default();
-    let mut amort = crate::range::amortized::AmortizedVariance::default();
+    let mut amort = crate::range::amortized::AmortizedShiftedVariance::default();
     let mut amort_active = false;
     let row = |j: usize| data[j];
     for i in 0..n {
@@ -254,22 +251,15 @@ fn rolling_mean_std_careful(
             let v = data[j];
             (!crate::missing::is_missing(v)).then(|| shifted_terms(v, k))
         });
-        if amort_active {
-            amort.step(i, period, n, &row);
+        if amort_active && full && bad == 0 {
+            amort.step(i, period, n, k, &row);
         }
         let mut recover = || {
             if !amort_active {
-                amort.step(i, period, n, &row);
+                amort.step(i, period, n, k, &row);
                 amort_active = true;
             }
-            let std = crate::range::amortized::variance_from_moment(
-                amort.moment(),
-                period,
-                ddof,
-                1,
-                &|v, _| v.sqrt(),
-            );
-            (amort.mean(), std)
+            amort.read_mean_std(period, ddof)
         };
         let (m, d) = if !full {
             (f64::NAN, f64::NAN)

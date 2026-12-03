@@ -474,7 +474,8 @@ mod tests {
         let r_hi = shift(1.0, 520) + shift(1.0, 468);
         let three_band = [r_lo, r_mid, r_hi];
         assert!(window::std(&three_band, 3, 3, 1).unwrap()[2].is_finite());
-        assert!(crate::range::amortized::window_variance_moment(three_band.into_iter()).parts().0 > 0.0);
+        assert!(crate::range::amortized::window_shifted_var_stat(three_band.into_iter(), r_lo, 3, None) > 0.0);
+        assert!(crate::range::amortized::window_shifted_mean_std(three_band.into_iter(), r_lo, 3, 0).1 > 0.0);
         assert!(crate::range::amortized::correl_window_recover(&three_band, &[r_mid, r_lo, r_hi], (r_lo, r_mid)).is_finite());
         assert!(ind::correl(&three_band, &[r_mid, r_lo, r_hi], 3, 0)[2].is_finite());
 
@@ -513,8 +514,24 @@ mod tests {
 
         // 11. Direct unit checks for amortized helpers on all-zero and constant windows (Scaled & Wide).
         assert_eq!(
-            crate::range::amortized::window_variance_moment([0.0, 0.0, 0.0].into_iter()).parts(),
-            volas_core::float::Wide::of(0.0).parts()
+            crate::range::amortized::window_shifted_var_stat([0.0, 0.0, 0.0].into_iter(), 0.0, 3, None),
+            0.0
+        );
+        assert_eq!(
+            crate::range::amortized::window_shifted_var_stat([0.0, 0.0, 0.0].into_iter(), 0.0, 3, Some(1.0)),
+            0.0
+        );
+        assert_eq!(
+            crate::range::amortized::window_shifted_mean_std([0.0, 0.0, 0.0].into_iter(), 0.0, 3, 0),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            crate::range::amortized::window_shifted_var_stat([1.0, 1.0, 2.0_f64.powi(600)].into_iter(), 1.0, 3, Some(1.0)),
+            ind::stddev(&[1.0, 1.0, 2.0_f64.powi(600)], 3, 1.0, 0)[2]
+        );
+        assert_eq!(
+            crate::range::amortized::window_shifted_mean_std([1.0, 1.0, 2.0_f64.powi(600)].into_iter(), 1.0, 3, 0).1,
+            crate::raw::kernels::rolling_std(&[1.0, 1.0, 2.0_f64.powi(600)], 3, 0, 0)[2]
         );
         assert_eq!(
             crate::range::amortized::correl_window_recover(&[0.0, 0.0, 0.0], &[1.0, 2.0, 3.0], (0.0, 1.0)),
@@ -528,5 +545,122 @@ mod tests {
             crate::range::amortized::correl_window_recover(&[1e200, 1e200, 1e200], &[1e-200, 1e200, 2e200], (1e200, 1e-200)),
             0.0
         );
+    }
+
+    /// Purpose-built non-exact-mantissa fixtures verifying bitwise power-of-two scale
+    /// invariance and batch-vs-step parity across anchor-shifted dispersion kernels and
+    /// stateless window variance, plus Scaled <-> Wide mode transitions and NaN gaps.
+    #[test]
+    fn shifted_dispersion_and_window_var_scale_bitwise_and_match_steps() {
+        use crate::raw::kernels;
+        use volas_core::float::shift;
+
+        // Small deterministic series with non-dyadic mantissas so shifted `spread`
+        // rounding and fast `comoment` rounding both differ from `comoment_exact`.
+        let base: Vec<f64> = (0..24)
+            .map(|i| {
+                let t = i as f64;
+                64.1 + (t * 0.73).sin() * 4.3 + (t * 0.29).cos() * 2.7
+            })
+            .collect();
+        let p = 5usize;
+
+        let ref_var = ind::var(&base, p, 0);
+        let ref_std = ind::stddev(&base, p, 1.0, 0);
+        let ref_up = ind::boll_upper(&base, p, 2.0, 0);
+        let ref_lo = ind::boll_lower(&base, p, 2.0, 0);
+        let ref_bbw = ind::bbw(&base, p, 0);
+        let ref_rstd = kernels::rolling_std(&base, p, 1, 0);
+        let ref_wvar_r = window::var(&base, p, 2, 1).unwrap();
+        let ref_wvar_e = window::var(&base, usize::MAX, 2, 1).unwrap();
+        let ref_wstd_e = window::std(&base, usize::MAX, 2, 1).unwrap();
+        let ref_wsem_e = window::sem(&base, usize::MAX, 2, 1).unwrap();
+
+        let assert_scaled_bits = |label: &str, got: &[f64], ord: &[f64], exp: i32, deg: i32| {
+            for (i, (&g, &o)) in got.iter().zip(ord).enumerate() {
+                if o.is_nan() {
+                    assert!(g.is_nan(), "{label} exp={exp} row {i}: want NaN got {g:?}");
+                } else {
+                    let want = shift(o, exp * deg);
+                    assert_eq!(g.to_bits(), want.to_bits(), "{label} exp={exp} row {i}: got {g:?} want {want:?}");
+                }
+            }
+        };
+
+        for exp in [-900, -520, 504, 508, 513, 900] {
+            let scaled: Vec<f64> = base.iter().map(|&x| shift(x, exp)).collect();
+            let got_var = ind::var(&scaled, p, 0);
+            let got_std = ind::stddev(&scaled, p, 1.0, 0);
+            let got_up = ind::boll_upper(&scaled, p, 2.0, 0);
+            let got_lo = ind::boll_lower(&scaled, p, 2.0, 0);
+            let got_bbw = ind::bbw(&scaled, p, 0);
+            let got_rstd = kernels::rolling_std(&scaled, p, 1, 0);
+            assert_scaled_bits("var", &got_var, &ref_var, exp, 2);
+            assert_scaled_bits("stddev", &got_std, &ref_std, exp, 1);
+            assert_scaled_bits("boll_upper", &got_up, &ref_up, exp, 1);
+            assert_scaled_bits("boll_lower", &got_lo, &ref_lo, exp, 1);
+            assert_scaled_bits("bbw", &got_bbw, &ref_bbw, exp, 0);
+            assert_scaled_bits("rolling_std", &got_rstd, &ref_rstd, exp, 1);
+            assert_scaled_bits("win_var_r", &window::var(&scaled, p, 2, 1).unwrap(), &ref_wvar_r, exp, 2);
+            assert_scaled_bits("win_var_e", &window::var(&scaled, usize::MAX, 2, 1).unwrap(), &ref_wvar_e, exp, 2);
+            assert_scaled_bits("win_std_e", &window::std(&scaled, usize::MAX, 2, 1).unwrap(), &ref_wstd_e, exp, 1);
+            assert_scaled_bits("win_sem_e", &window::sem(&scaled, usize::MAX, 2, 1).unwrap(), &ref_wsem_e, exp, 1);
+
+            // Row-by-row var_step and boll_band_step must agree bit-for-bit with batch.
+            let mut vst = ind::var_state(&scaled[..p], p, 0).unwrap();
+            let mut vnx = vst.clone();
+            let mut bst = ind::boll_band_state(&scaled[..p], p, 0).unwrap();
+            let mut bnx = bst.clone();
+            for r in p..scaled.len() {
+                let v = ind::var_step(&scaled, p, None, r, &vst, &mut vnx).unwrap();
+                assert_eq!(v.to_bits(), got_var[r].to_bits(), "var_step exp={exp} row {r}");
+                let s = ind::var_step(&scaled, p, Some(1.0), r, &vst, &mut vnx).unwrap();
+                assert_eq!(s.to_bits(), got_std[r].to_bits(), "stddev_step exp={exp} row {r}");
+                let u = ind::boll_band_step(&scaled, p, 2.0, ind::BollLine::Upper, r, &bst, &mut bnx).unwrap();
+                assert_eq!(u.to_bits(), got_up[r].to_bits(), "boll_upper_step exp={exp} row {r}");
+                std::mem::swap(&mut vst, &mut vnx);
+                std::mem::swap(&mut bst, &mut bnx);
+            }
+        }
+
+        // Transitions: Scaled -> Wide (span > 300 inside 400-bit band, then > 400 across
+        // segment boundary) -> Scaled when spikes leave -> NaN gap -> Scaled again, plus
+        // all-zero extreme segment and constant Scaled/Wide windows.
+        let s600 = shift(1.3, 600);
+        let s600b = shift(1.7, 600);
+        let s250 = shift(1.1, 250);
+        let s900 = shift(1.5, 900);
+        let trans = [
+            s600, s600b, s600, s600b, // Scaled at exp=600 (d^2 overflows -> activates amort at row 2)
+            s250,                     // span 350 > 300 (fits 400-bit segment): Scaled -> Wide
+            s900, s250, s900, s250,   // Wide across segment boundary
+            s600, s600b, s600, s600b, // spikes leave: Wide -> Scaled
+            f64::NAN,                 // NaN gap suspends clean amortized updates
+            s600, s600b, s600, s600b, // clean again: rebuilds Scaled
+            f64::NAN,                 // NaN gap before all-zero segment forces zero-segment rebuild
+            0.0, 0.0, 0.0, 0.0,       // all-zero window after extreme segment
+        ];
+        let tp = 3usize;
+        let t_var = ind::var(&trans, tp, 0);
+        let t_std = ind::stddev(&trans, tp, 1.0, 0);
+        let t_up = ind::boll_upper(&trans, tp, 2.0, 0);
+        let mut vst = ind::var_state(&trans[..tp], tp, 0).unwrap();
+        let mut vnx = vst.clone();
+        let mut bst = ind::boll_band_state(&trans[..tp], tp, 0).unwrap();
+        let mut bnx = bst.clone();
+        for r in tp..trans.len() {
+            let v = ind::var_step(&trans, tp, None, r, &vst, &mut vnx).unwrap();
+            let s = ind::var_step(&trans, tp, Some(1.0), r, &vst, &mut vnx).unwrap();
+            let u = ind::boll_band_step(&trans, tp, 2.0, ind::BollLine::Upper, r, &bst, &mut bnx).unwrap();
+            if t_var[r].is_nan() {
+                assert!(v.is_nan() && s.is_nan() && u.is_nan(), "row {r}");
+            } else {
+                assert_eq!(v.to_bits(), t_var[r].to_bits(), "trans var_step row {r}");
+                assert_eq!(s.to_bits(), t_std[r].to_bits(), "trans stddev_step row {r}");
+                assert_eq!(u.to_bits(), t_up[r].to_bits(), "trans boll_upper_step row {r}");
+            }
+            std::mem::swap(&mut vst, &mut vnx);
+            std::mem::swap(&mut bst, &mut bnx);
+        }
     }
 }
