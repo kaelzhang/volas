@@ -289,6 +289,13 @@ fn restore_product_scale(value: f64, x: f64, y: f64) -> f64 {
     }
 }
 
+/// One bit-check for `2⁻²⁴⁰ <= m2 <= 2²⁴⁰` (false for zero, negative, infinite, or NaN).
+#[inline(always)]
+fn moment_in_range(m2: f64) -> bool {
+    const LOW: u64 = (1023 - 240) << 52;
+    m2.to_bits().wrapping_sub(LOW) <= (480 << 52)
+}
+
 /// A statistic that does not depend on its sample's scale: `moments(xs)` gives the sum
 /// of squared deviations and the higher central sum it reads, `read(m2, mk)` the
 /// statistic. Where `m2` lies in `[2⁻²⁴⁰, 2²⁴⁰]` every power up to the fourth was formed
@@ -298,9 +305,7 @@ fn restore_product_scale(value: f64, x: f64, y: f64) -> f64 {
 #[inline(always)]
 fn scale_free(xs: &[f64], flat: f64, moments: impl Fn(&[f64]) -> (f64, f64), read: impl Fn(f64, f64) -> f64) -> f64 {
     let (m2, mk) = moments(xs);
-    // one comparison of the bits: `2⁻²⁴⁰ <= m2 <= 2²⁴⁰` (false for a negative or NaN one)
-    const LOW: u64 = (1023 - 240) << 52;
-    if m2.to_bits().wrapping_sub(LOW) <= (480 << 52) {
+    if moment_in_range(m2) {
         return read(m2, mk);
     }
     let scale = sample_scale(xs.iter().copied());
@@ -309,17 +314,120 @@ fn scale_free(xs: &[f64], flat: f64, moments: impl Fn(&[f64]) -> (f64, f64), rea
     if m2 == 0.0 { flat } else { read(m2, mk) }
 }
 
+#[inline(always)]
+fn skew_correction(n: f64) -> f64 {
+    (n * (n - 1.0)).sqrt() / (n - 2.0)
+}
+
+#[inline(always)]
+fn read_skew_moments(n: f64, m2: f64, m3: f64) -> f64 {
+    skew_correction(n) * m3 / m2.powf(1.5)
+}
+
+/// Whether `third = Σδ³` retained enough of `magnitude = Σ|δ³|` to trust the
+/// rounded float64 deviations rather than centering exact cubes.
+#[inline(always)]
+fn trusted_third_moment(third: f64, magnitude: f64) -> bool {
+    const MIN_FRACTION: f64 = 1.0 / (1 << 16) as f64;
+    third.abs() >= magnitude * MIN_FRACTION
+}
+
 /// Adjusted Fisher-Pearson sample skewness (pandas `skew`). NaN with fewer than
 /// three finite values; 0.0 for a zero-variance sample.
 pub fn skew(v: &[f64]) -> f64 {
     let xs = non_nan(v);
+    skew_present(&xs)
+}
+
+/// Sample skewness of a NaN-free slice (`len >= 3`), shared by whole-column
+/// [`skew`] and direct windows. Finite constants return `0.0`; infinities return `NaN`.
+#[doc(hidden)]
+pub fn skew_present(xs: &[f64]) -> f64 {
     let n = xs.len();
     if n < 3 {
         return f64::NAN;
     }
     let nf = n as f64;
-    scale_free(&xs, 0.0, |xs| Center::of(xs.iter().copied()).powers::<false>(xs),
-        |m2, m3| (nf * (nf - 1.0).sqrt() / (nf - 2.0)) * (m3 / m2.powf(1.5)))
+    let (sum2, sum3, magnitude) = Center::of(xs.iter().copied()).third_powers(xs);
+    let m2 = sum2 / nf;
+    if moment_in_range(m2) && trusted_third_moment(sum3, magnitude) {
+        return read_skew_moments(nf, m2, sum3 / nf);
+    }
+    recover_skew(xs, m2)
+}
+
+#[cold]
+#[inline(never)]
+fn recover_skew(xs: &[f64], m2: f64) -> f64 {
+    if xs.iter().any(|x| !x.is_finite()) {
+        return f64::NAN;
+    }
+    if xs.iter().all(|&x| x == xs[0]) {
+        return 0.0;
+    }
+    if !moment_in_range(m2) {
+        let scale = BinaryScale::of(xs.iter().copied());
+        let scaled: Vec<_> = xs.iter().map(|&x| scale.scale(x)).collect();
+        let nf = scaled.len() as f64;
+        let (sum2, sum3, magnitude) = Center::of(scaled.iter().copied()).third_powers(&scaled);
+        if trusted_third_moment(sum3, magnitude) {
+            return read_skew_moments(nf, sum2 / nf, sum3 / nf);
+        }
+    }
+    wide_skew(xs)
+}
+
+#[cold]
+#[inline(never)]
+fn wide_skew(xs: &[f64]) -> f64 {
+    let (mut p1, mut p2, mut p3) = (WideSum::default(), WideSum::default(), WideSum::default());
+    for &x in xs {
+        let input = WideSum::of(x);
+        let mut square = WideSum::default();
+        square.add_product(&input, &input, 1.0);
+        p1.add_scaled(&input, 1.0);
+        p2.add_scaled(&square, 1.0);
+        p3.add_product(&square, &input, 1.0);
+    }
+    let n = xs.len();
+    let nf = n as f64;
+    let mut sum_squared = WideSum::default();
+    sum_squared.add_product(&p1, &p1, 1.0);
+    let second = p2.scaled(nf);
+    let mut centered = second.clone();
+    centered.add_scaled(&sum_squared, -1.0);
+    let variance = centered.mean(n).div(Wide::of(nf));
+    let cube = p3.centered_cube(&p1, &second, &sum_squared, nf);
+    read_wide_skew(variance, cube, n)
+}
+
+/// Read skewness from a nonzero exact wide variance `m2 = Σδ²/n` and exact
+/// unrounded centered cube `n²·Σx³ − 3n·Σx·Σx² + 2·(Σx)³`.
+#[doc(hidden)]
+pub fn read_wide_skew(variance: Wide, cube: WideSum, n: usize) -> f64 {
+    let nf = n as f64;
+    let count = Wide::of(nf);
+    let higher = cube.mean(n).div(count).div(count);
+    let (v, exponent) = variance.parts();
+    let scale = exponent.div_euclid(2);
+    let m2 = if exponent & 1 == 0 { v } else { v * 2.0 };
+    let scaled_higher = higher.at(scale * 3);
+    let value = read_skew_moments(nf, m2, scaled_higher);
+    if (!scaled_higher.is_normal() || !value.is_normal()) && !higher.is_zero() {
+        return read_exact_skew(cube, nf, m2, Wide::new(1.0, scale as i32));
+    }
+    value
+}
+
+/// Round a subnormal or near-subnormal asymmetry only after the variance and bias correction.
+#[cold]
+#[inline(never)]
+fn read_exact_skew(cube: WideSum, n: f64, m2: f64, scale: Wide) -> f64 {
+    let divisor = Wide::of(m2.powf(1.5) * n * n * n / skew_correction(n))
+        .mul(scale)
+        .mul(scale)
+        .mul(scale);
+    cube.divided_by(divisor)
 }
 
 /// Bias-corrected excess kurtosis (pandas `kurt`, Fisher's definition). NaN with
@@ -331,7 +439,7 @@ pub fn kurt(v: &[f64]) -> f64 {
         return f64::NAN;
     }
     let nf = n as f64;
-    scale_free(&xs, 0.0, |xs| Center::of(xs.iter().copied()).powers::<true>(xs), |m2, m4| {
+    scale_free(&xs, 0.0, |xs| Center::of(xs.iter().copied()).fourth_powers(xs), |m2, m4| {
         let num = nf * (nf + 1.0) * (nf - 1.0) * m4;
         let den = (nf - 2.0) * (nf - 3.0) * m2 * m2;
         let adj = 3.0 * (nf - 1.0).powi(2) / ((nf - 2.0) * (nf - 3.0));
@@ -797,5 +905,33 @@ mod tests {
         assert_eq!(select(&cond, &a, &b), vec![1.0, 20.0, 3.0]);
         // backs `mask` by swapping the branches
         assert_eq!(select(&cond, &b, &a), vec![10.0, 2.0, 30.0]);
+    }
+
+    #[test]
+    fn skew_recovers_third_moment_cancellation_and_extreme_scales() {
+        // [1.0, -1.0, eps] has exact skew = -3*eps + O(eps^3); rounded deviations
+        // erase the mean shift for small eps and flip the sign by 30+ orders.
+        for eps in [1e-15, 1e-16, 1e-20, 1e-100] {
+            let expected = -3.0 * eps;
+            let got = skew(&[1.0, -1.0, eps]);
+            assert!((got - expected).abs() <= 1e-14 * expected.abs(), "eps={eps}: {got:e} vs {expected:e}");
+        }
+        // Extreme magnitudes where binary scaling either preserves rows ([-1e308, 1e308, 1e200])
+        // or underflows the small term ([-1e308, 1e308, 1e-10]).
+        let got_200 = skew(&[-1e308, 1e308, 1e200]);
+        assert!((got_200 - (-3e-108)).abs() <= 1e-14 * 3e-108, "{got_200:e}");
+        let got_sub = skew(&[-1e308, 1e308, 1e-10]);
+        assert!((got_sub - (-3.000_001e-318)).abs() <= 1e-6 * 3e-318, "{got_sub:e}");
+        let got_100 = skew(&[1e100, -1e100, 1e-10]);
+        assert!((got_100 - (-3e-110)).abs() <= 1e-14 * 3e-110, "{got_100:e}");
+        // Exact symmetric sample -> 0.0; infinite element -> NaN; non-cancelled extreme -> exact scale invariance.
+        assert_eq!(skew(&[1.0, -1.0, 0.0]), 0.0);
+        assert!(skew(&[1.0, 2.0, f64::INFINITY]).is_nan());
+        let base = [2.0, 4.0, 5.0];
+        let scaled = base.map(|x| crate::float::shift(x, 600));
+        assert_eq!(skew(&scaled).to_bits(), skew(&base).to_bits());
+        let cancelled = [1.0, -1.0, 1e-16];
+        let cancelled_scaled = cancelled.map(|x| crate::float::shift(x, 600));
+        assert_eq!(skew(&cancelled_scaled).to_bits(), skew(&cancelled).to_bits());
     }
 }

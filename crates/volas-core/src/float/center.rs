@@ -53,17 +53,33 @@ impl Center {
         (value - self.high) - self.low
     }
 
-    /// Sum the second and the requested higher power in the same pass.
+    /// Sum the second and third deviation powers and the absolute cube sum
+    /// used to detect third-moment cancellation.
     #[inline(always)]
-    pub fn powers<const FOURTH: bool>(self, values: &[f64]) -> (f64, f64) {
-        let (mut second, mut higher) = (0.0, 0.0);
+    pub fn third_powers(self, values: &[f64]) -> (f64, f64, f64) {
+        let (mut second, mut third, mut magnitude) = (0.0, 0.0, 0.0);
+        for &value in values {
+            let delta = self.deviation(value);
+            let square = delta * delta;
+            let cube = square * delta;
+            second += square;
+            third += cube;
+            magnitude += cube.abs();
+        }
+        (second, third, magnitude)
+    }
+
+    /// Sum the second and fourth deviation powers in the same pass.
+    #[inline(always)]
+    pub fn fourth_powers(self, values: &[f64]) -> (f64, f64) {
+        let (mut second, mut fourth) = (0.0, 0.0);
         for &value in values {
             let delta = self.deviation(value);
             let square = delta * delta;
             second += square;
-            higher += square * if FOURTH { square } else { delta };
+            fourth += square * square;
         }
-        (second, higher)
+        (second, fourth)
     }
 }
 

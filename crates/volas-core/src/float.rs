@@ -580,6 +580,16 @@ impl WideSum {
         numerator
     }
 
+    /// Exact centered cube `n²·Σx³ − 3n·Σx·Σx² + 2·(Σx)³`, where `self` is `Σx³`,
+    /// `second` is `n·Σx²`, and `sum_squared` is `(Σx)²`.
+    pub fn centered_cube(&self, p1: &Self, second: &Self, sum_squared: &Self, n: f64) -> Self {
+        let mut inner = second.scaled(3.0);
+        inner.add_scaled(sum_squared, -2.0);
+        let mut third = self.scaled(n).scaled(n);
+        third.add_product(p1, &inner, -1.0);
+        third
+    }
+
     /// Round the quotient after all signed terms have cancelled.
     pub fn divided_by(self, divisor: Wide) -> f64 {
         self.into_exact().divided_by(divisor)
