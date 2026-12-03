@@ -130,7 +130,10 @@ fn atr_seed_wide(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Atr
 pub(crate) struct Atr(pub(crate) f64);
 
 impl Atr {
-    fn from_state(word: f64) -> Option<Self> {
+    pub(crate) fn from_state(word: f64) -> Option<Self> {
+        if !word.is_finite() {
+            return None;
+        }
         if word < 0.0 {
             let scaled = -word;
             if scaled > 2.0 * range::lower(f64::MAX) || range::raise(scaled).is_finite() {
@@ -448,6 +451,7 @@ fn keltner_resume(
     let [ema, atr] = state else { return None };
     if ema_period == 0 || atr_period == 0 || from == 0 || from > close.len()
         || high.len() != close.len() || low.len() != close.len()
+        || !keltner_band_state_admits(state)
     {
         return None;
     }
@@ -487,7 +491,7 @@ fn keltner_resume_at(
     bars: [&[f64]; 3], [ema_period, atr_period]: [usize; 2], row: usize,
     state: &[f64], next: &mut [f64], read: impl Fn(Atr, f64) -> f64,
 ) -> Option<f64> {
-    if ema_period == 0 || state.len() != 2 || next.len() != 2 {
+    if ema_period == 0 || !keltner_band_state_admits(state) || next.len() != 2 {
         return None;
     }
     let (ne, na) = next.split_at_mut(1);
@@ -503,5 +507,5 @@ pub fn atr_state_admits(state: &[f64]) -> bool {
 
 #[doc(hidden)]
 pub fn keltner_band_state_admits(state: &[f64]) -> bool {
-    matches!(*state, [_, atr] if Atr::from_state(atr).is_some())
+    matches!(*state, [ema, atr] if ema.is_finite() && Atr::from_state(atr).is_some())
 }

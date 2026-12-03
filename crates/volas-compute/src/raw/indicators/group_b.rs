@@ -505,7 +505,7 @@ pub fn wad_resume(
     state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if from > close.len() || high.len() != close.len() || low.len() != close.len() { return None; }
+    if from > close.len() || high.len() != close.len() || low.len() != close.len() || !wad_state_admits(state) { return None; }
     let mut acc = Total::from_state(state)?;
     let mut prev = state[2];
     out.reserve(close.len().saturating_sub(from));
@@ -737,6 +737,16 @@ impl Supertrend {
     fn state(self) -> [f64; 4] {
         [self.trend, self.upper, self.lower, self.close]
     }
+
+    fn from_state(state: &[f64]) -> Option<(Self, f64)> {
+        let &[trend, upper, lower, close, atr] = state else { return None };
+        let valid = matches!(trend, -1.0 | 1.0)
+            && upper.is_finite()
+            && lower.is_finite()
+            && close.is_finite()
+            && super::atr_state_admits(&[atr]);
+        valid.then_some((Self { trend, upper, lower, close }, atr))
+    }
 }
 
 /// Supertrend's batch/capture fold reads the ATR before it is rounded.
@@ -783,8 +793,7 @@ pub fn supertrend_resume(
     high: &[f64], low: &[f64], close: &[f64], period: usize, mult: f64,
     want_direction: bool, from: usize, state: &[f64], out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    let &[trend, upper, lower, close_prev, atr] = state else { return None };
-    let mut line = Supertrend { trend, upper, lower, close: close_prev };
+    let (mut line, atr) = Supertrend::from_state(state)?;
     let atr = super::atr_resume_project([high, low, close], period, from, &[atr], out, |row, atr| {
         let mid = crate::range::midpoint(high[row], low[row]);
         line = line.step(mid, atr, mult, close[row]);
@@ -809,7 +818,7 @@ pub fn wad_resume_one(
     next: &mut [f64],
 ) -> Option<f64> {
     if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
-    if row == 0 || state.len() != Total::WORDS + 1 || next.len() != state.len() || row >= close.len() {
+    if row == 0 || !wad_state_admits(state) || next.len() != state.len() || row >= close.len() {
         return None;
     }
     let mut acc = Total::from_state(state)?;
@@ -824,24 +833,24 @@ pub fn supertrend_resume_one(
     high: &[f64], low: &[f64], close: &[f64], period: usize, mult: f64,
     want_direction: bool, row: usize, state: &[f64], next: &mut [f64],
 ) -> Option<f64> {
-    let &[trend, upper, lower, close_prev, _] = state else { return None };
+    let (line, _) = Supertrend::from_state(state)?;
     if next.len() != 5 {
         return None;
     }
     let atr = super::atr_resume_at([high, low, close], period, row, &state[4..], &mut next[4..])?;
     let mid = crate::range::midpoint(high[row], low[row]);
-    let line = Supertrend { trend, upper, lower, close: close_prev }.step(mid, atr, mult, close[row]);
+    let line = line.step(mid, atr, mult, close[row]);
     next[..4].copy_from_slice(&line.state());
     Some(line.value(want_direction))
 }
 
 #[doc(hidden)]
 pub fn wad_state_admits(state: &[f64]) -> bool {
-    state.len() == Total::WORDS + 1 && Total::from_state(state).is_some()
+    state.len() == Total::WORDS + 1 && Total::from_state(state).is_some() && state[2].is_finite()
 }
 #[doc(hidden)]
 pub fn supertrend_state_admits(state: &[f64]) -> bool {
-    matches!(*state, [_, _, _, _, atr] if super::atr_state_admits(&[atr]))
+    Supertrend::from_state(state).is_some()
 }
 
 

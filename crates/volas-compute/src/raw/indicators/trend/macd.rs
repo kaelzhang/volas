@@ -97,7 +97,7 @@ pub fn macd_resume(
     state: &[f64; 2],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if fast == 0 || slow == 0 || from > close.len() { return None; }
+    if fast == 0 || slow == 0 || from > close.len() || !macd_state_admits(state) { return None; }
     let (fast, slow) = oscillator_periods(fast, slow);
     let (kf, ks) = (ema_k(fast), ema_k(slow));
     let n = close.len();
@@ -147,7 +147,7 @@ pub fn macd_signal_resume(
     state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if fast == 0 || slow == 0 || signal == 0 || from > close.len() { return None; }
+    if fast == 0 || slow == 0 || signal == 0 || from > close.len() || !macd_signal_state_admits(state) { return None; }
     let (fast, slow) = oscillator_periods(fast, slow);
     let (kf, ks, ksig) = (ema_k(fast), ema_k(slow), ema_k(signal));
     let n = close.len();
@@ -177,7 +177,7 @@ pub fn macd_resume_one(
 ) -> Option<f64> {
     if fast == 0 || slow == 0 { return None; }
     let (fast, slow) = oscillator_periods(fast, slow);
-    if state.len() != 2 || next.len() != 2 || row >= close.len() {
+    if !macd_state_admits(state) || next.len() != 2 || row >= close.len() {
         return None;
     }
     let (kf, ks) = (ema_k(fast), ema_k(slow));
@@ -206,7 +206,7 @@ pub fn macd_signal_resume_one(
 ) -> Option<f64> {
     if fast == 0 || slow == 0 || signal == 0 { return None; }
     let (fast, slow) = oscillator_periods(fast, slow);
-    if state.len() != 3 || next.len() != 3 || row >= close.len() {
+    if !macd_signal_state_admits(state) || next.len() != 3 || row >= close.len() {
         return None;
     }
     let (kf, ks, ksig) = (ema_k(fast), ema_k(slow), ema_k(signal));
@@ -221,7 +221,7 @@ pub fn macd_signal_resume_one(
 }
 
 #[doc(hidden)]
-pub fn macd_state_admits(state: &[f64]) -> bool { state.len() == 2 }
+pub fn macd_state_admits(state: &[f64]) -> bool { state.len() == 2 && state.iter().all(|w| w.is_finite()) }
 #[doc(hidden)]
-pub fn macd_signal_state_admits(state: &[f64]) -> bool { state.len() == 3 }
+pub fn macd_signal_state_admits(state: &[f64]) -> bool { state.len() == 3 && state.iter().all(|w| w.is_finite()) }
 

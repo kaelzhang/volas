@@ -363,23 +363,30 @@ pub fn vr_step(close: &[f64], volume: &[f64], n: usize, row: usize, state: &[f64
 }
 
 #[doc(hidden)]
-pub fn coppock_state_admits(state: &[f64]) -> bool {
-    read_wma_state(state).is_some()
+pub fn coppock_state_admits(w: usize, state: &[f64]) -> bool {
+    read_wma_state(w, state).is_some()
 }
 #[doc(hidden)]
-pub fn relative_vigor_state_admits(signal: bool, state: &[f64]) -> bool {
+pub fn relative_vigor_state_admits(n: usize, signal: bool, state: &[f64]) -> bool {
     state.len() == rvi_state_len(signal)
-        && state[..2 * SMA_STATE].chunks_exact(SMA_STATE).all(|w| Slide::<1>::from_state(w).is_some())
+        && state[..2 * SMA_STATE]
+            .chunks_exact(SMA_STATE)
+            .all(|w| Slide::<1>::from_state_for(crate::guard::Order::AddDrop, n, w).is_some())
 }
 #[doc(hidden)]
 pub fn dkx_state_admits(ma: Option<usize>, state: &[f64]) -> bool {
     state.len() == dkx_state_len(ma)
-        && read_wma_state(&state[..WMA_STATE]).is_some()
+        && read_wma_state(20, &state[..WMA_STATE]).is_some()
         && ma.is_none_or(|m| MaStage::new(m, 0).is_some_and(|s| s.admits_chained(&state[WMA_STATE..])))
 }
 #[doc(hidden)]
-pub fn wvad_state_admits(state: &[f64]) -> bool { Slide::<1>::from_state(state).is_some() }
+pub fn wvad_state_admits(n: usize, state: &[f64]) -> bool {
+    Slide::<1>::from_state_for(crate::guard::Order::AddReadDrop, n, state).is_some()
+}
 #[doc(hidden)]
-pub fn vr_state_admits(state: &[f64]) -> bool {
-    state.len() == 3 * SMA_STATE && state.chunks_exact(SMA_STATE).all(|w| Slide::<1>::from_state(w).is_some())
+pub fn vr_state_admits(n: usize, state: &[f64]) -> bool {
+    state.len() == 3 * SMA_STATE
+        && state
+            .chunks_exact(SMA_STATE)
+            .all(|w| Slide::<1>::from_state_for(crate::guard::Order::AddDrop, n, w).is_some())
 }

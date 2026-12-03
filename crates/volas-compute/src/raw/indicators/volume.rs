@@ -117,7 +117,7 @@ pub fn obv_resume(
     state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if from > real.len() || volume.len() != real.len() { return None; }
+    if from > real.len() || volume.len() != real.len() || !obv_state_admits(state) { return None; }
     if state[1] == 0.0 {
         let start = out.len();
         let [mut total, _, mut prev] = *state;
@@ -501,7 +501,7 @@ pub fn obv_resume_one(
     next: &mut [f64],
 ) -> Option<f64> {
     if real.len() != volume.len() { return None; }
-    if row == 0 || state.len() != Total::WORDS + 1 || next.len() != state.len() || row >= real.len() {
+    if row == 0 || !obv_state_admits(state) || next.len() != state.len() || row >= real.len() {
         return None;
     }
     let prev = state[2];
@@ -535,7 +535,7 @@ pub fn ad_resume_one(
 
 #[doc(hidden)]
 pub fn obv_state_admits(state: &[f64]) -> bool {
-    state.len() == Total::WORDS + 1 && Total::from_state(state).is_some()
+    state.len() == Total::WORDS + 1 && Total::from_state(state).is_some() && state[2].is_finite()
 }
 #[doc(hidden)]
 pub fn ad_state_admits(state: &[f64]) -> bool {

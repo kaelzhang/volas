@@ -147,9 +147,10 @@ pub fn kdj_resume(
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     let n = close.len();
-    let state_len = if matches!(line, KdjLine::K) { 1 } else { 2 };
     if period_rsv == 0 || period_k == 0 || period_d == 0 || from == 0 || from > n
-        || from < period_rsv - 1 || state.len() != state_len || high.len() != n || low.len() != n {
+        || from < period_rsv - 1 || !kdj_state_admits(!matches!(line, KdjLine::K), state)
+        || high.len() != n || low.len() != n
+    {
         return None;
     }
     let lo = from + 1 - period_rsv;
@@ -199,7 +200,7 @@ fn smooth_tail(
 
 #[doc(hidden)]
 pub fn kdj_state_admits(want_d: bool, state: &[f64]) -> bool {
-    state.len() == if want_d { 2 } else { 1 }
+    state.len() == if want_d { 2 } else { 1 } && state.iter().all(|w| w.is_finite())
 }
 
 #[cfg(test)]

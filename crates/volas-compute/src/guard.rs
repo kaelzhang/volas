@@ -148,18 +148,38 @@ impl<const K: usize> Slide<K> {
     }
 
     /// A slide from its state (`[sum, comp, …, count, position]`); `None` for a
-    /// malformed one: another length, or a count or position rejected by [`decode_state_count`].
+    /// malformed one: another length, a count above the position, or a count or position
+    /// rejected by [`decode_state_count`].
     pub(crate) fn from_state(state: &[f64]) -> Option<Self> {
         if state.len() != Self::STATE {
             return None;
         }
         let bad = decode_state_count(state[K * Csum::STATE])?;
         let pos = decode_state_count(state[K * Csum::STATE + 1])?;
+        if bad > pos {
+            return None;
+        }
         let mut sums = [Csum::default(); K];
         for (k, s) in sums.iter_mut().enumerate() {
             *s = Csum::from_state(&state[k * Csum::STATE..(k + 1) * Csum::STATE])?;
         }
         Some(Slide { sums, bad, pos })
+    }
+
+    /// A slide admitted for a `period`-row window under `order`: `bad` cannot exceed the
+    /// rows held by the slide between steps (`period` for `AddDrop`/`DropAdd`, `period - 1`
+    /// for `AddReadDrop`).
+    pub(crate) fn from_state_for(order: Order, period: usize, state: &[f64]) -> Option<Self> {
+        let slide = Self::from_state(state)?;
+        (period > 0 && slide.bad <= Self::max_bad(order, period)).then_some(slide)
+    }
+
+    #[inline(always)]
+    fn max_bad(order: Order, period: usize) -> usize {
+        match order {
+            Order::AddDrop | Order::DropAdd => period,
+            Order::AddReadDrop => period.saturating_sub(1),
+        }
     }
 
     /// Write the state into `out` (`[sum, comp, …, count, position]`).
@@ -189,6 +209,9 @@ impl<const K: usize> Slide<K> {
     /// contradicts the rows the state claims to have slid over: declined here, where the
     /// state's words meet the rows, so a count never goes below zero.
     pub(crate) fn counting(self, order: Order, period: usize, i: usize, finite: impl Fn(usize) -> bool) -> Option<Self> {
+        if period == 0 || self.bad > Self::max_bad(order, period) {
+            return None;
+        }
         let leaving = match order {
             Order::AddDrop | Order::DropAdd => i.checked_sub(period),
             Order::AddReadDrop => (i + 1).checked_sub(period),

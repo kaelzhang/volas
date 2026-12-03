@@ -137,8 +137,10 @@ fn advance(
     after: After<'_>,
 ) -> Option<(f64, DecayScale, DecayScale)> {
     let MaKind::Recursive(kind) = stage.kind else { return None; };
+    if !admits_stage(stage, state, scale) {
+        return None;
+    }
     if stage.period == 1 {
-        if scale != DecayScale::PLAIN { return None; }
         return stage.step_then(row, |_| input, state, next, |value| finish(value, scale, after));
     }
     if kind == RecursiveKind::Kama {
@@ -161,21 +163,24 @@ fn advance(
     if desired == scale {
         return stage.step_then(row, |_| scale.input(input), state, next, |value| finish(value, scale, after));
     }
-    advance_scaled(stage, row, input, state, scale, desired, next, after)
+    advance_scaled(stage, row, input, count, state, scale, desired, next, after)
 }
 
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn advance_scaled(
-    stage: MaStage, row: usize, input: f64,
+    stage: MaStage, row: usize, input: f64, count: usize,
     state: &[f64], scale: DecayScale, desired: DecayScale, next: &mut [f64],
     after: After<'_>,
 ) -> Option<(f64, DecayScale, DecayScale)> {
+    let MaKind::Recursive(kind) = stage.kind else { return None; };
     let mut converted = state.to_vec();
-    for value in &mut converted[1..] {
+    let active_end = if count == kind.seed_len(stage.period) { 1 + kind.kernel_len() } else { converted.len() };
+    for value in &mut converted[1..active_end] {
         *value = desired.convert(*value, scale);
     }
+    converted[active_end..].fill(0.0);
     stage.step_then(row, |_| desired.input(input), &converted, next, |value| finish(value, desired, after))
 }
 
@@ -186,9 +191,6 @@ fn advance_kama(
 ) -> Option<(f64, DecayScale, DecayScale)> {
     let seed = RecursiveKind::Kama.seed_len(stage.period);
     let count = RecursiveKind::Kama.seen(stage.period, state[0])?;
-    if scale != DecayScale::PLAIN && count < seed {
-        return None;
-    }
     if crate::missing::is_missing(input) {
         let result = finish(f64::NAN, scale, after)?;
         next.copy_from_slice(state);
@@ -221,13 +223,7 @@ fn advance_mama(
 ) -> Option<(f64, DecayScale, DecayScale)> {
     let seed = MAMA_LOOKBACK + 1;
     let count = RecursiveKind::Mama.seen(stage.period, state[0])?;
-    if scale != DecayScale::PLAIN && count < seed {
-        return None;
-    }
     if crate::missing::is_missing(input) {
-        if scale != DecayScale::PLAIN && !mama_admits_scaled(&state[1..1 + MAMA_STATE_LEN], scale) {
-            return None;
-        }
         let result = finish(f64::NAN, scale, after)?;
         next.copy_from_slice(state);
         return Some(result);
