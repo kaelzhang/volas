@@ -277,3 +277,38 @@ def test_a_bound_of_the_other_label_kind_is_a_type_error(labels, lo, hi, indexer
     with pytest.raises(TypeError, match=text):
         df.loc[lo:hi, "x"] = 0
     assert df["x"].to_list() == [1, 2, 3]
+
+
+@pytest.mark.parametrize(
+    "labels, lo, hi, indexer",
+    [
+        (["a", "b", "c"], 1.5, None, "[1.5] of type float"),
+        (["a", "b", "c"], None, 1.5, "[1.5] of type float"),
+        (["a", "b", "c"], True, None, "[True] of type bool"),
+        ([10, 20, 30], 1.5, None, "[1.5] of type float"),
+        ([10, 20, 30], None, 20.0, "[20.0] of type float"),
+        ([10, 20, 30], True, None, "[True] of type bool"),
+        (None, 1.5, None, "[1.5] of type float"),
+        (np.array(["2024-01-01", "2024-01-02", "2024-01-03"], dtype="datetime64[ns]"), 1.5, None, "[1.5] of type float"),
+        (np.array(["2024-01-01", "2024-01-02", "2024-01-03"], dtype="datetime64[ns]"), True, None, "[True] of type bool"),
+    ],
+)
+def test_cross_type_slice_bounds_raise_type_error(labels, lo, hi, indexer):
+    df = volas.DataFrame({"x": [1, 2, 3]}, index=labels)
+    text = "cannot do slice indexing on .* with these indexers " + re.escape(indexer)
+    for read in (lambda: df.loc[lo:hi], lambda: df["x"].loc[lo:hi], lambda: df.loc[lo:hi, "x"]):
+        with pytest.raises(TypeError, match=text):
+            read()
+    with pytest.raises(TypeError, match=text):
+        df.loc[lo:hi, "x"] = 0
+    assert df["x"].to_list() == [1, 2, 3]
+
+
+def test_masked_scalar_slice_bound_raises_value_error():
+    df = volas.DataFrame({"x": [1, 2, 3]}, index=[10, 20, 30])
+    with pytest.raises(ValueError, match="masked value is not a valid timestamp"):
+        df.loc[np.ma.array(10, mask=True):]
+    days = np.array(["2024-01-01", "2024-01-02", "2024-01-03"], dtype="datetime64[ns]")
+    df_t = volas.DataFrame({"x": [1, 2, 3]}, index=days)
+    with pytest.raises(ValueError, match="masked value is not a valid timestamp"):
+        df_t.loc[np.ma.array(0, mask=True):]

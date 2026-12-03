@@ -211,14 +211,24 @@ order (row masks use only the visible window; column masks use column names).
 Index names and display zones are ignored; mixing naive and aware datetime
 indexes raises. NumPy masked arrays preserve their mask: any unknown boolean
 signal raises until explicitly filled or dropped. This applies to reads and writes.
-On integer indexes, scalar labels follow `__index__` with bools excluded. A NumPy
-array is an integer label only if it is zero-dimensional with signed or unsigned
-integer dtype. Other arrays passed as individual labels are absent, so
-`drop(..., errors='ignore')` can ignore them. Conversion errors raised by an
-integer-like object's own `__index__` propagate. A dict passed to `append` uses
-the same integer-label protocol. A label outside int64 raises `OverflowError`.
-Cell values follow the same protocol: `__index__` is looked up on the type, and
-one that returns anything but an `int` raises `TypeError`.
+Label-based entries (`.loc`, `.at`, `Series.loc`, `Series.at`, `drop`, and label
+slices) match labels by value equality, as in pandas, and never call `__index__`.
+Row selection and assignment on `.loc` accept any one-dimensional label sequence
+(`list`, `tuple`, 1-D NumPy `ndarray` such as `df.index`, `Series`, pandas `Index`,
+or `range`) in addition to a single label, label slice, partial-date period, or
+boolean mask; a bare 2-tuple in `df.loc[rows, cols]` remains a `(rows, cols)` pair.
+On integer indexes, scalar integer labels are Python `int` (excluding `bool`),
+NumPy signed or unsigned integer scalars, and unmasked zero-dimensional signed or
+unsigned integer NumPy arrays. Any key equal to no label of the index — including
+non-integer objects even if they implement `__index__`, bools, floats, non-0-d or
+non-integer arrays passed as individual labels, and integers outside int64 — is
+absent and raises `KeyError`, so `drop(..., errors='ignore')` ignores it. A slice
+bound of an incomparable type raises `TypeError`, as in pandas. By contrast,
+position-based entries (`.iloc`, `.iat`, integer positions, slice steps), cell
+values, and `append(dict)` integer index labels use Python's `__index__` protocol
+(with bools excluded) and propagate conversion errors; an `append(dict)` integer
+label outside int64 raises `OverflowError`, and a cell `__index__` returning
+anything but an `int` raises `TypeError`.
 
 `DataFrame.equals` and `Series.equals` compare index labels, ignoring index names
 and display zones; a naive / aware datetime pair raises. Different labels return
@@ -302,8 +312,9 @@ Datetime labels must strictly increase and contain no NaT at every construction
 entry, including `index=`, `set_index`, `read_csv(index_col=...)` and `from_pandas`.
 Duplicates, decreasing order and missing labels raise `ValueError` immediately;
 there is no invalid datetime index to repair later with Timestamp bounds or sorting.
-A bound of the other label kind (a string against an integer index, an integer
-against a string index) raises `TypeError`.
+A slice bound of an incomparable type (such as a string or float against an
+integer index, any non-string against a string index, or an incomparable object
+against a datetime index) raises `TypeError`.
 
 A DataFrame or Series derivation must preserve those label invariants. Selecting
 the same row twice raises `ValueError` for every index kind. On a datetime index,

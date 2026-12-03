@@ -128,7 +128,6 @@ CONVERSIONS = {
     'frame key': lambda df: df[Iterates()],
     'series key': lambda df: df['a'][Iterates()],
     'loc row key': lambda df: df.loc[Iterates()],
-    'loc label list': lambda df: df.loc[[Indexes()]],
     'iloc row': lambda df: df.iloc[Indexes()],
     'iloc rows': lambda df: df.iloc[[Indexes()]],
     'series iloc': lambda df: df['a'].iloc[Indexes()],
@@ -146,7 +145,6 @@ def test_an_error_raised_by_a_value_being_converted_propagates(name):
 SWEPT = {
     'missing-value check': lambda df, csv: df['a'].where(df['a'] > 1, Floats()),
     'label slice step': lambda df, csv: df.loc[0:1:Indexes()],
-    'text-index slice bound': lambda df, csv: DataFrame({'a': [1.0]}, index=['x']).loc[Indexes():],
     'label zone': lambda df, csv: DataFrame({'a': [1.0]}, index=[Indexes()]),
     'timestamp offset': lambda df, csv: volas.Timestamp(0) + Indexes(),
     'csv missing markers': lambda df, csv: volas.read_csv(csv, na_values=Iterates()),
@@ -161,6 +159,24 @@ def test_every_other_converter_lets_the_value_s_own_error_through(name, tmp_path
     csv.write_text('a\n1\n')
     with pytest.raises(Boom):
         SWEPT[name](_frame(), str(csv))
+
+
+def test_label_entries_match_by_equality_and_never_call_index():
+    df = _frame()
+    for read in (
+        lambda: df.loc[[Indexes()]],
+        lambda: df.loc[Indexes()],
+        lambda: df.at[Indexes(), 'a'],
+        lambda: df['a'].loc[Indexes()],
+        lambda: df.drop([Indexes()]),
+    ):
+        with pytest.raises(KeyError):
+            read()
+    with pytest.raises(TypeError, match='cannot do slice indexing'):
+        df.loc[Indexes():]
+    with pytest.raises(TypeError, match='cannot do slice indexing'):
+        DataFrame({'a': [1.0]}, index=['x']).loc[Indexes():]
+    assert df.columns == ['a', 'i', 's'] and df['a'].to_list() == [1.0, 2.0] and len(df) == 2
 
 
 def _holes():

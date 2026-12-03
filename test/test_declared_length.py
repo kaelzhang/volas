@@ -198,15 +198,23 @@ def test_a_zero_stride_array_past_the_host_is_refused_before_it_is_read(code, si
     _refused(code, 2**45, size, "NumPy values")
 
 
-# An int64 array is no mask and no label list of `loc` / `s[]`: it was read as a mask
-# at its declared length (aborting); now its first item settles that it is none.
+# A float64 array holds no integer labels of `loc`, and an int64 array is no mask or
+# label list of `s[]`: each is refused on its first item without reading the claimed length.
+# An int64 zero-stride array passed to `df.loc[B]` is a 1-D label sequence whose claimed
+# length is refused by memory admission before allocation.
 @pytest.mark.parametrize(("code", "error"), [
-    ("outcome(lambda: df.loc[B])", "KeyError"),
+    ("outcome(lambda: df.loc[F])", "KeyError"),
     ("outcome(lambda: s[B])", "KeyError"),
     ("outcome(lambda: s.__setitem__(B, 1.0))", "TypeError: Series assignment takes a boolean mask or an integer position"),
 ])
 def test_a_zero_stride_array_of_another_kind_is_refused_on_its_first_item(code, error):
     assert _outcome(code).startswith(error)
+
+
+def test_a_zero_stride_label_array_past_the_host_is_refused_before_allocation():
+    _refused("outcome(lambda: df.loc[B])", 2**45, 8, "row labels")
+    _refused("outcome(lambda: df.loc.__setitem__((B, 'a'), 1.0))", 2**45, 8, "row labels")
+    _refused("outcome(lambda: s.loc[B])", 2**45, 8, "row labels")
 
 
 _SHAPED = '''
