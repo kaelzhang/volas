@@ -84,6 +84,12 @@ pandas / NumPy round, saturate or wrap in these cases. For volas ingress:
 - tuples and `object` arrays follow the list rules (so `Decimal` raises everywhere);
 - complex values raise `TypeError` (pandas keeps `complex128`).
 
+Cell assignment, dict append values, comparisons, arithmetic, logical operators,
+`replace`, `fillna`, `where` and `mask` reject Decimal, complex and timedelta
+scalars before numeric conversion or NaN detection. A datetime scalar belongs
+to a datetime column. A numeric scalar cannot be interpreted as an epoch when
+used as a datetime cell value or compared with a datetime column.
+
 `astype('int64')` from a float still truncates toward zero (`2.7 → 2`, as pandas),
 but a value past int64 raises instead of saturating to `±2⁶³`; a float epoch past
 int64 is unconvertible for `astype('datetime64[...]')` likewise.

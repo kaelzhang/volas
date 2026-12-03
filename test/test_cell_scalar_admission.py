@@ -1,0 +1,326 @@
+"""Exact NumPy datetime comparisons and source-type admission for cells."""
+
+import datetime
+import operator
+from decimal import Decimal
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from volas import NA, DataFrame, Timestamp, to_datetime
+
+
+@pytest.mark.parametrize("unit,raw", [
+    ("D", [193579, -135140, 19723]),
+    ("Y", [530, -370, 54]),
+    ("M", [6360, -4440, 648]),
+    ("s", [1704067200 + (1 << 55), -1, 1704067200]),
+    ("2D", [100000, -100000, 9861]),
+])
+def test_timestamp_compares_numpy_datetimes_by_exact_instant(unit, raw):
+    dtype = np.dtype(f"datetime64[{unit}]")
+    third = raw[2]
+    ts = Timestamp("2024-01-01") if unit != "2D" else Timestamp("2023-12-31")
+    values = np.array([raw[0], raw[1], third, -(1 << 63)], dtype=dtype.newbyteorder("S"))
+    dates = values.reshape(2, 2)[:, ::-1]
+    for compare, expected in [
+        (operator.lt, [True, False, False, False]),
+        (operator.le, [True, False, True, False]),
+        (operator.eq, [False, False, True, False]),
+        (operator.ne, [True, True, False, True]),
+        (operator.gt, [False, True, False, False]),
+        (operator.ge, [False, True, True, False]),
+    ]:
+        want = np.array(expected).reshape(2, 2)[:, ::-1]
+        np.testing.assert_array_equal(compare(ts, dates), want)
+        for raw_value, answer in zip(values[:3], expected, strict=False):
+            assert bool(compare(ts, raw_value)) is answer
+    np.testing.assert_array_equal(dates > ts, ts < dates)
+    assert bool(values[0] > ts)
+    assert (ts < np.array(values[0], dtype=dtype)).shape == ()
+
+
+@pytest.mark.parametrize("unit", ["ps", "fs", "as", "3ps"])
+def test_timestamp_compares_fractional_nanoseconds_on_both_sides_of_epoch(unit):
+    dates = np.array([-1, 0, 1, -(1 << 63)], dtype=f"datetime64[{unit}]")
+    ts = Timestamp(0)
+    assert (ts < dates).tolist() == [False, False, True, False]
+    assert (ts > dates).tolist() == [True, False, False, False]
+    assert (ts == dates).tolist() == [False, True, False, False]
+    assert ts < dates[2]
+    assert ts > dates[0]
+    assert Timestamp(-1) < dates[0]
+
+
+@pytest.mark.parametrize("entry", ["iat", "at", "iloc", "loc", "series-set", "row-mask", "cell-mask", "append"])
+def test_datetime_cell_writes_reject_integer_epoch(entry):
+    df = DataFrame({"x": [Timestamp("2024-01-01")]})
+    series = df["x"]
+    with pytest.raises(TypeError):
+        write_cell(entry, df, series, np.int64(0))
+    assert series.to_list() == [Timestamp("2024-01-01", tz="UTC")]
+    assert df["x"].to_list() == series.to_list()
+
+
+@pytest.mark.parametrize("compare", [operator.eq, operator.ne, operator.lt, operator.le, operator.gt, operator.ge])
+def test_datetime_series_comparison_rejects_bare_integer(compare):
+    with pytest.raises(TypeError):
+        compare(to_datetime(["1970-01-01", None]), 0)
+
+
+@pytest.mark.parametrize("compare", [operator.eq, operator.ne])
+def test_datetime_frame_comparison_rejects_bare_integer(compare):
+    with pytest.raises(TypeError):
+        compare(DataFrame({"x": [0], "t": [Timestamp(0)]}), 0)
+
+
+def test_datetime_replace_and_fill_use_datetime_cell_admission():
+    series = to_datetime(["1970-01-01", None])
+    with pytest.raises(TypeError):
+        series.replace("1970-01-01", 0)
+    with pytest.raises(TypeError, match="fill for a datetime column"):
+        series.fillna(0)
+    assert series.replace(0, "2024-01-01").equals(series)
+    assert series.isin([0]).to_list() == [False, False]
+    filled = series.fillna(np.datetime64("2024-01-01"))
+    assert filled.to_list() == [Timestamp(0, tz="UTC"), Timestamp("2024-01-01", tz="UTC")]
+
+
+def write_cell(entry, df, series, value):
+    match entry:
+        case "iat":
+            df.iat[0, 0] = value
+        case "at":
+            df.at[0, "x"] = value
+        case "iloc":
+            df.iloc[0, 0] = value
+        case "loc":
+            df.loc[0, "x"] = value
+        case "series-set":
+            series[0] = value
+        case "row-mask":
+            df[[True] * len(df)] = value
+        case "cell-mask":
+            df[df.notna()] = value
+        case "append":
+            df.append({"x": value})
+
+
+@pytest.mark.parametrize("entry", ["iat", "at", "iloc", "loc", "series-set", "row-mask", "cell-mask", "append"])
+@pytest.mark.parametrize("value", [
+    Decimal(2**53 + 1),
+    np.complex128(1 + 2j),
+    np.timedelta64(7, "ns"),
+    np.datetime64(7, "ns"),
+    np.complex128(complex(float("nan"), 2)),
+])
+def test_scalar_writes_reject_unsupported_sources_before_conversion(entry, value):
+    df = DataFrame({"x": [2**53]})
+    series = df["x"]
+    with pytest.raises(TypeError):
+        write_cell(entry, df, series, value)
+    assert series.to_list() == [2**53]
+    assert df["x"].to_list() == [2**53]
+    assert df.index.tolist() == [0]
+
+
+@pytest.mark.parametrize("value", [Decimal(2**53 + 1), np.complex128(1 + 2j), np.timedelta64(7, "ns")])
+@pytest.mark.parametrize("entry", [
+    "frame-compare", "series-compare", "arithmetic", "logical",
+    "replace-match", "replace-value", "frame-replace-match", "frame-replace-value",
+    "series-fillna", "series-where", "series-mask", "frame-fillna", "frame-where", "frame-mask",
+])
+def test_scalar_operands_reject_unsupported_sources_before_conversion(entry, value):
+    df = DataFrame({"x": [2**53, NA]})
+    series = df["x"]
+    operation = {
+        "frame-compare": lambda: df == value,
+        "series-compare": lambda: series == value,
+        "arithmetic": lambda: series + value,
+        "logical": lambda: series.notna() & value,
+        "replace-match": lambda: series.replace(value, 0),
+        "replace-value": lambda: series.replace(2**53, value),
+        "frame-replace-match": lambda: df.replace(value, 0),
+        "frame-replace-value": lambda: df.replace(2**53, value),
+        "series-fillna": lambda: series.fillna(value),
+        "series-where": lambda: series.where(series.notna(), value),
+        "series-mask": lambda: series.mask(series.isna(), value),
+        "frame-fillna": lambda: df.fillna(value),
+        "frame-where": lambda: df.where(df.notna(), value),
+        "frame-mask": lambda: df.mask(df.isna(), value),
+    }
+    with pytest.raises(TypeError):
+        operation[entry]()
+    assert df["x"].to_list() == [2**53, NA]
+
+
+@pytest.mark.parametrize("label", [Decimal(2**53 + 1), float(2**53), True, np.timedelta64(7, "ns")])
+def test_dict_append_rejects_non_integer_labels_without_replacing_last_row(label):
+    df = DataFrame({"id": [2**53], "x": [1]}).set_index("id")
+    with pytest.raises(TypeError):
+        df.append({"id": label, "x": 2})
+    assert df.index.tolist() == [2**53]
+    assert df["x"].to_list() == [1]
+
+
+def test_dict_append_uses_lossless_integer_label_protocol():
+    class Label:
+        def __index__(self):
+            return 2**53 + 1
+
+    df = DataFrame({"id": [2**53], "x": [1]}).set_index("id")
+    df.append({"id": Label(), "x": 2})
+    df.append({"id": np.array(2**53 + 2), "x": 3})
+    assert df.index.tolist() == [2**53, 2**53 + 1, 2**53 + 2]
+    assert df["x"].to_list() == [1, 2, 3]
+
+
+def test_datetime_cell_writes_accept_instants_and_datetime_text():
+    df = DataFrame({"x": [Timestamp(0)]})
+    df.iat[0, 0] = datetime.date(2024, 1, 1)
+    df.append({"x": np.datetime64("2024-01-02")})
+    df.loc[1, "x"] = "2024-01-03"
+    assert df["x"].to_list() == [Timestamp(day, tz="UTC") for day in ("2024-01-01", "2024-01-03")]
+
+
+@pytest.mark.parametrize("value", [
+    Decimal("NaN"),
+    np.array(Decimal(2**53 + 1), dtype=object),
+    np.array(1 + 2j),
+    np.array(np.timedelta64(7, "ns")),
+    np.array(np.datetime64(7, "ns")),
+])
+def test_scalar_admission_rejects_wrapped_or_missing_looking_unsupported_sources(value):
+    df = DataFrame({"x": [1]})
+    with pytest.raises(TypeError):
+        df.iat[0, 0] = value
+    assert df["x"].to_list() == [1]
+
+
+@pytest.mark.parametrize("value", [np.complex128(complex(float("nan"), 2)), Decimal("NaN")])
+@pytest.mark.parametrize("original", [True, "price", Timestamp(0)])
+def test_unsupported_scalars_cannot_enter_non_numeric_cells_as_missing(original, value):
+    df = DataFrame({"x": [original]})
+    before = df["x"].to_list()
+    with pytest.raises(TypeError):
+        df.iat[0, 0] = value
+    assert df["x"].to_list() == before
+
+
+def test_timestamp_comparison_does_not_expand_the_datetime_storage_range():
+    too_far = np.datetime64("2500-01-01", "D")
+    assert Timestamp("2024-01-01") < too_far
+    with pytest.raises(OverflowError):
+        Timestamp(too_far)
+    with pytest.raises(OverflowError):
+        DataFrame({"x": [too_far]})
+    with pytest.raises(OverflowError):
+        to_datetime(["2024-01-01"]).replace(too_far, Timestamp(0))
+
+
+def test_datetime_cell_admission_requires_an_instant_or_text():
+    class Epoch:
+        dtype = np.dtype("datetime64[ns]")
+
+        def __index__(self):
+            return 0
+
+    df = DataFrame({"x": [Timestamp("2024-01-01")]})
+    with pytest.raises(TypeError):
+        df.iat[0, 0] = Epoch()
+    assert df["x"].to_list() == [Timestamp("2024-01-01", tz="UTC")]
+
+
+def test_missing_numpy_datetime_array_compares_as_missing():
+    ts = Timestamp(0)
+    dates = np.array(["NaT", "NaT"], dtype="datetime64")
+    assert (ts != dates).tolist() == [True, True]
+    assert (ts < dates).tolist() == [False, False]
+    assert (ts == np.empty((0, 2), dtype="datetime64")).shape == (0, 2)
+
+
+def test_scalar_admission_rejects_nested_array_payload():
+    array = np.empty((), dtype=object)
+    array[()] = np.array(1.0)
+    df = DataFrame({"x": [0]})
+    with pytest.raises(TypeError):
+        df.iat[0, 0] = array
+    assert df["x"].to_list() == [0]
+
+
+def test_masked_scalar_has_no_source_value_to_admit():
+    df = DataFrame({"x": [7]})
+    df.iat[0, 0] = np.ma.array(Decimal("NaN"), dtype=object, mask=True)
+    assert df["x"].to_list() == [NA]
+
+
+def test_replace_checks_replacement_source_even_without_a_match():
+    df = DataFrame({"x": [1]})
+    with pytest.raises(TypeError, match="Decimal"):
+        df.replace(0, Decimal(2**53 + 1))
+    assert df["x"].to_list() == [1]
+
+
+def test_missing_type_name_does_not_admit_a_decimal_subclass():
+    class NAType(Decimal):
+        pass
+
+    df = DataFrame({"x": [1]})
+    with pytest.raises(TypeError, match="Decimal"):
+        df.iat[0, 0] = NAType("NaN")
+    assert df["x"].to_list() == [1]
+
+
+def test_timestamp_does_not_equal_a_wraparound_second_count():
+    ts = Timestamp("2024-01-01")
+    count = ts.value // 10**9 + (1 << 55)
+    dates = np.array([count], dtype="datetime64[s]")
+    assert (ts == dates).tolist() == [False]
+    assert (ts != dates).tolist() == [True]
+
+
+def test_zero_dimensional_object_uses_its_scalar_without_rounding():
+    exact = 2**53 + 1
+    wrapped = np.array(exact, dtype=object)
+    df = DataFrame({"x": [2**53, NA]})
+    series = df["x"]
+    assert (series == wrapped).to_list() == [False, False]
+    assert series.fillna(wrapped).to_list() == [2**53, exact]
+    df.iat[0, 0] = wrapped
+    assert df["x"].to_list() == [exact, NA]
+
+
+def test_column_list_reads_zero_dimensional_object_payload_without_rounding():
+    exact = 2**53 + 1
+    df = DataFrame({"x": [np.array(exact, dtype=object)]})
+    assert df.dtypes["x"] == "int64"
+    assert df["x"].to_list() == [exact]
+
+
+def test_comparison_rejects_scalars_of_an_incompatible_kind():
+    with pytest.raises(TypeError, match="cannot compare a str column"):
+        operator.eq(DataFrame({"x": ["a"]})["x"], 1)
+    with pytest.raises(TypeError, match="unsupported operand for a comparison"):
+        operator.eq(DataFrame({"x": [1]})["x"], object())
+
+
+def test_scalar_logic_preserves_kleene_missing_and_numeric_truth():
+    s = DataFrame({"x": [True, False]})["x"]
+    assert (s & None).to_list() == [NA, False]
+    assert (s & np.float32(1)).to_list() == [True, False]
+    with pytest.raises(TypeError, match="unsupported operand for a Series logical op"):
+        s & object()
+
+
+def test_pandas_na_is_admitted_as_missing():
+    df = DataFrame({"x": [1]})
+    df.iat[0, 0] = pd.NA
+    assert df["x"].to_list() == [NA]
+
+
+def test_dict_append_keeps_string_labels_and_bool_numeric_values():
+    df = DataFrame({"id": ["first"], "x": [0]}).set_index("id")
+    df.append({"id": "second", "x": True})
+    assert df.index.tolist() == ["first", "second"]
+    assert df["x"].to_list() == [0, 1]

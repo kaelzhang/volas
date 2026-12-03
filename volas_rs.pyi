@@ -31,6 +31,8 @@ _Scalar: TypeAlias = "float | int | bool | str | Timestamp | NAType | np.float64
 # A zero-dimensional MaskedArray with its mask set is a missing scalar input.
 _MaskedScalar: TypeAlias = "np.ma.MaskedArray[Any, np.dtype[np.generic]]"
 # Typed fills also take missing `None` and non-volas datetime scalars.
+# On datetime columns, use datetime values or datetime text. On numeric
+# columns, use Python/NumPy numbers. Decimal, complex and timedelta are rejected.
 _FillScalar: TypeAlias = "_Scalar | _MaskedScalar | datetime.date | np.datetime64 | None"
 # Boolean Series keys require axis-label alignment; masked unknown signals raise.
 # Anything accepted as a boolean row-mask on a frame.
@@ -576,6 +578,7 @@ class DataFrame:
     def drop(self, labels: list[Any], axis: SupportsIndex = ..., errors: str = ...) -> DataFrame: ...
     # A frame with cached directives raises OverflowError if its new absolute end exceeds 2**53.
     # A rejected time_frame batch leaves the frame and open period unchanged.
+    # Dicts on an integer index supply an int64 label via __index__, with bools excluded.
     def append(self, other: DataFrame | Row | dict[str, Any]) -> DataFrame: ...
     def to_numpy(self, dtype: str | None = ..., na_value: Any = ...) -> npt.NDArray[Any]: ...
     def __array__(self, dtype: Any = ..., copy: bool | None = ...) -> npt.NDArray[Any]: ...

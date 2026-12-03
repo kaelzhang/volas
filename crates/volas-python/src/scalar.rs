@@ -7,7 +7,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::PyDict;
 use volas_core::datetime::{Civil, Rounding};
 use volas_core::{
-    datetime, Index,
+    datetime, CmpOp, Index,
     IndexKind, Label, Tz,
 };
 
@@ -587,18 +587,27 @@ impl PyTimestamp {
             }
             return self.compare_array(py, &np, other, op);
         }
-        let Some((ns, aware)) = comparable_instant(other)? else {
+        let (order, aware) = if let Some((ns, aware)) = comparable_instant(other)? {
+            (i128::from(self.ns).cmp(&ns), aware)
+        } else if let Some(value) = crate::coerce::numpy_time_value(other, "M") {
+            let (unit, count, raw) = value?;
+            if raw == datetime::NAT {
+                return Ok(py.NotImplemented());
+            }
+            let grid = datetime::Datetime64Comparison::new(self.ns, &unit, count).map_err(pyerr)?;
+            (grid.compare(raw).expect("non-NaT count"), false)
+        } else {
             return Ok(py.NotImplemented());
         };
         let answer = if aware == self.tz.is_aware() {
             match op {
-                Eq | Ne if aware && i128::from(self.ns) == ns && self.ns.rem_euclid(1_000) == 0
+                Eq | Ne if aware && order.is_eq() && self.ns.rem_euclid(1_000) == 0
                     && other.is_instance_of::<pyo3::types::PyDateTime>() => {
                     // Use the same UTC datetime for equality and hashing. Python
                     // rejects inter-zone equality when the operand's offset depends on fold.
                     self.utc_datetime(py)?.rich_compare(other, op)?.is_truthy()?
                 }
-                _ => op.matches(i128::from(self.ns).cmp(&ns)),
+                _ => op.matches(order),
             }
         } else {
             match op {
@@ -633,9 +642,8 @@ impl PyTimestamp {
 }
 
 /// The `(instant, is_aware)` of a comparison operand that is an instant — a
-/// Timestamp, a `datetime.datetime` (incl. `pd.Timestamp`) or an `np.datetime64` —
-/// or `None` for anything else (a string, an integer, `None`, a plain `date`,
-/// `NaT`, …), which is not comparable with a Timestamp.
+/// Timestamp or a `datetime.datetime` (incl. `pd.Timestamp`). NumPy instants
+/// compare on their own unit grid in `__richcmp__`.
 fn comparable_instant(other: &Bound<'_, PyAny>) -> PyResult<Option<(i128, bool)>> {
     if let Ok(t) = other.extract::<PyRef<PyTimestamp>>() {
         return Ok(Some((i128::from(t.ns), t.tz.is_aware())));
@@ -649,16 +657,7 @@ fn comparable_instant(other: &Bound<'_, PyAny>) -> PyResult<Option<(i128, bool)>
         let ns = datetime_wall(other)?.epoch_nanoseconds();
         return Ok(Some((if aware { ns - i128::from(offset_ns(&offset)?) } else { ns }, aware)));
     }
-    match crate::coerce::numpy_time_value(other, "M") {
-        Some(value) => {
-            let (unit, count, raw) = value?;
-            if raw == datetime::NAT {
-                return Ok(None);
-            }
-            Ok(Some((i128::from(datetime::datetime64_to_ns(raw, &unit, count).map_err(pyerr)?), false)))
-        }
-        None => Ok(None),
-    }
+    Ok(None)
 }
 
 /// The zone a constructor value carries: a Timestamp's tz, the canonical key
@@ -896,8 +895,7 @@ impl PyTimestamp {
     }
 
     /// `self <op> array`, element-wise — pandas' `Timestamp` rule for an ndarray
-    /// operand, never the scalar path: a `datetime64` array compares against this
-    /// instant as `datetime64[ns]` (an aware Timestamp against that naive array is
+    /// operand: a `datetime64` array compares on its unit grid (an aware Timestamp against that naive array is
     /// all-unequal, and ordering raises `TypeError`); an `object` array compares
     /// each element with this Timestamp; any other array is all-unequal, and its
     /// ordering is left to NumPy.
@@ -909,13 +907,13 @@ impl PyTimestamp {
         op: pyo3::basic::CompareOp,
     ) -> PyResult<Py<PyAny>> {
         use pyo3::basic::CompareOp::*;
-        let name = match op {
-            Lt => "lt",
-            Le => "le",
-            Eq => "eq",
-            Ne => "ne",
-            Gt => "gt",
-            Ge => "ge",
+        let (name, cmp) = match op {
+            Lt => ("lt", CmpOp::Lt),
+            Le => ("le", CmpOp::Le),
+            Eq => ("eq", CmpOp::Eq),
+            Ne => ("ne", CmpOp::Ne),
+            Gt => ("gt", CmpOp::Gt),
+            Ge => ("ge", CmpOp::Ge),
         };
         let shape = other.getattr("shape")?;
         let fill = |value: bool| -> PyResult<Py<PyAny>> {
@@ -930,7 +928,20 @@ impl PyTimestamp {
                 Ne => fill(true),
                 _ => Err(PyTypeError::new_err("Cannot compare tz-naive and tz-aware timestamps")),
             },
-            "M" => Ok(operator.call_method1(name, (self.to_numpy(py)?, other))?.unbind()),
+            "M" => {
+                use numpy::{IntoPyArray, PyUntypedArray, PyUntypedArrayMethods};
+                let array = other.cast::<PyUntypedArray>()?;
+                let (unit, count) = crate::coerce::numpy_time_dtype(array.dtype().as_any())?;
+                if (unit == "ns" && count == 1) || unit == "generic" {
+                    return Ok(operator.call_method1(name, (self.to_numpy(py)?, other))?.unbind());
+                }
+                let grid = datetime::Datetime64Comparison::new(self.ns, &unit, count).map_err(pyerr)?;
+                let counts = crate::coerce::numpy_time_counts(array)?;
+                let flat = crate::coerce::ndarray_method(&counts, "ravel", &[], None)?;
+                let raw = crate::coerce::numpy_input::<i64>(&flat)?.expect("flat native int64 counts");
+                let cells = grid.compare_values(raw.values(), cmp);
+                Ok(cells.into_pyarray(py).call_method1("reshape", (&shape,))?.unbind())
+            }
             "O" => {
                 let me = Py::new(py, PyTimestamp { ns: self.ns, tz: self.tz.clone() })?;
                 let flat = other.call_method0("ravel")?;

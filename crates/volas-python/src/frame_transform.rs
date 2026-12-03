@@ -153,7 +153,7 @@ impl PyDataFrame {
         let limit = limit.map(|l| non_negative("limit", l)).transpose()?;
         // the fill is read once, whatever the data: a value that is no fill raises even
         // on a frame without holes
-        let fill = if is_na_like_py(value)? { None } else { Some(FillScalar::of(value)?) };
+        let fill = FillScalar::of(value)?;
         let cols = view
             .columns()
             .iter()
