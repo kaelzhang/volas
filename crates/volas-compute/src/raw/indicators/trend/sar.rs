@@ -48,7 +48,8 @@ pub fn sar_with(high: &[f64], low: &[f64], acceleration: f64, maximum: f64, boun
     if n >= 2 {
         let af_init = acceleration.min(maximum); // TA-Lib clamps the step to the cap
         let mut st = sar_seed(high, low, af_init);
-        sar_rows([high, low], 1, &mut st, [af_init, maximum], bounded, |i, value| out.set(i, value));
+        // SAFETY: `sar_rows` emits only rows of `high`, whose length is the buffer's.
+        sar_rows([high, low], 1, &mut st, [af_init, maximum], bounded, |i, value| unsafe { out.set(i, value) });
     }
     out.finish()
 }
@@ -396,7 +397,8 @@ pub fn sarext_pass_with<S: crate::pass::StateSink>(
         let mut from = 1;
         while from < n {
             let end = states.next_end(from + 1, n);
-            sarext_rows([&high[..end], &low[..end]], from, &mut st, &p, bounded, |i, value| out.set(i, value));
+            // SAFETY: `sarext_rows` emits only rows of `high[..end]`, a prefix of the buffer's `n` rows.
+            sarext_rows([&high[..end], &low[..end]], from, &mut st, &p, bounded, |i, value| unsafe { out.set(i, value) });
             states.record(end - 1, n, |words| words.extend_from_slice(&st));
             from = end;
         }

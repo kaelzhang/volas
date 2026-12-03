@@ -139,7 +139,8 @@ fn roc_with<const INTERNAL: bool, const COMPLETE: bool>(data: &[f64], period: us
         remaining -= 1;
     }
     if !inputs.all_finite() {
-        missing::repair_slots(n, period, |i| [data[i], data[i - period]], |i, value| out.set(i, value));
+        // SAFETY: `repair_slots` writes rows `period..n`, inside the buffer's `n` rows.
+        missing::repair_slots(n, period, |i| [data[i], data[i - period]], |i, value| unsafe { out.set(i, value) });
     }
     out.finish()
 }
@@ -258,7 +259,8 @@ fn willr_kernel<const BANDED: bool>(high: &[f64], low: &[f64], close: &[f64], pe
             highest = high_today;
         }
 
-        out.set(today, willr_value::<BANDED>(highest, lowest, unsafe { *close.get_unchecked(today) }));
+        // SAFETY: `today < n`, the buffer's length (the loop condition).
+        unsafe { out.set(today, willr_value::<BANDED>(highest, lowest, *close.get_unchecked(today))) };
         trailing += 1;
         today += 1;
     }
@@ -360,7 +362,8 @@ fn imi_slide<const BOUNDED: bool, S: crate::pass::StateSink>(open: &[f64], close
         }
         let (up, down) = (up_sum.value(), down_sum.value());
         let value = if BOUNDED { imi_value(up, down) } else { imi_read(open, close, period, today, [up, down]) };
-        out.set(today, value);
+        // SAFETY: `today < n`, the buffer's length.
+        unsafe { out.set(today, value) };
         let (lu, ld) = updown(today - lookback);
         up_sum.sub(lu);
         down_sum.sub(ld);
@@ -381,7 +384,8 @@ fn imi_nonfinite(open: &[f64], close: &[f64], period: usize, origin: usize, stat
     // A non-finite bar entered: window-local careful path (see `crate::guard`).
     let mut out = crate::buf::OutBuf::warmup(n, lookback);
     crate::guard::window_sums_pass(n, period, Order::AddReadDrop, origin, |i| imi_term(open[i], close[i]), |i, sums| {
-        out.set(i, imi_read(open, close, period, i, sums));
+        // SAFETY: `window_sums_pass` emits rows below its `n`, the buffer's length.
+        unsafe { out.set(i, imi_read(open, close, period, i, sums)) };
     }, states);
     out.finish()
 }
@@ -462,7 +466,8 @@ fn cci_slide<const CHECKED: bool>(tp: &[f64], period: usize, origin: usize, stat
                 sum = Csum::of(tp[i + 1 - period..=i].iter().copied());
             }
         }
-        out.set(i, value(i, &sum));
+        // SAFETY: `i < n`, the buffer's length.
+        unsafe { out.set(i, value(i, &sum)) };
         sum.sub(tp[i + 1 - period]);
         states.record(i, n, |out| Slide::append_components(out, [sum], 0, origin + i + 1));
     }

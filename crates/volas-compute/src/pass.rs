@@ -70,7 +70,26 @@ impl<'a> KernelCursor<'a> {
 }
 
 /// Where a batch kernel publishes a row's state.
-pub trait StateSink: Default {
+///
+/// The publication schedule belongs to the kernels: each span end it returns bounds an
+/// unchecked kernel loop, so the trait is sealed to [`States`] and the value-only `()`.
+/// A caller's own schedule does not compile:
+///
+/// ```compile_fail,E0277
+/// use volas_compute::{pass::StateSink, raw::indicators::mama_pass};
+///
+/// #[derive(Default)]
+/// struct Past;
+/// impl StateSink for Past {
+///     const CAPTURE: bool = true;
+///     fn next_end(&self, _: usize, len: usize) -> usize { len + 4096 }
+///     fn record(&mut self, _: usize, _: usize, _: impl FnOnce(&mut Vec<f64>)) {}
+///     fn compose(&mut self, _: usize, _: &[&Self], _: impl Fn(usize, &mut Vec<f64>)) {}
+/// }
+/// let price: Vec<f64> = (0..40).map(|i| 100.0 + (i as f64).sin()).collect();
+/// mama_pass(&price, 0.5, 0.05, false, &mut Past);
+/// ```
+pub trait StateSink: Default + sealed::Sealed {
     /// A component pass with the same requested snapshot rows.
     fn child(&self) -> Self { Self::default() }
     /// Discard snapshots from a speculative pass before its careful replacement.
@@ -81,7 +100,8 @@ pub trait StateSink: Default {
     fn restore_offset(&mut self, _start: usize) {}
     /// Positive snapshot row counts requested by the caller, in strictly ascending order.
     fn marks(&self) -> &[usize] { &[] }
-    /// End row count of the next publication span, including terminal rows.
+    /// End row count of the next publication span, including terminal rows: for
+    /// `start <= len`, always in `start..=len`, so it bounds the kernels' unchecked spans.
     #[inline(always)]
     fn next_end(&self, _start: usize, len: usize) -> usize { len }
     /// Whether state publication is requested.
@@ -90,6 +110,13 @@ pub trait StateSink: Default {
     fn record(&mut self, row: usize, len: usize, state: impl FnOnce(&mut Vec<f64>));
     /// Publish a composition only when all its component stages have terminal states.
     fn compose(&mut self, len: usize, stages: &[&Self], tail: impl Fn(usize, &mut Vec<f64>));
+}
+
+/// The seal: the kernels trust only the schedules defined here.
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for () {}
+    impl Sealed for super::States {}
 }
 
 impl StateSink for () {
@@ -383,6 +410,30 @@ mod schedule_tests {
         assert_eq!(states.before.as_deref(), Some(&[8.0][..]));
         assert_eq!(states.after.as_deref(), Some(&[9.0][..]));
     }
+
+    #[test]
+    fn every_span_ends_between_its_start_and_the_input_end() {
+        let marks: [Vec<usize>; 5] = [vec![], vec![1], vec![3, 7, 39], (1..45).collect(), vec![0, 5, 5, 100]];
+        for len in 0..41 {
+            for start in 0..=len {
+                assert_eq!(().next_end(start, len), len);
+            }
+            for marks in &marks {
+                for start in 0..=len {
+                    let end = States::with_marks(marks.clone()).next_end(start, len);
+                    assert!((start..=len).contains(&end), "len{len} start{start} {marks:?}");
+                }
+                let mut states = States::with_marks(marks.clone());
+                let mut from = 0;
+                while from < len {
+                    let end = states.next_end(from + 1, len);
+                    assert!((from + 1..=len).contains(&end), "len{len} from{from} {marks:?}");
+                    states.record(end - 1, len, |out| out.push(end as f64));
+                    from = end;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -390,6 +441,7 @@ mod publication_cost {
     use super::*;
     #[derive(Default)]
     struct Calls(usize);
+    impl super::sealed::Sealed for Calls {}
     impl StateSink for Calls {
         const CAPTURE: bool = true;
         fn next_end(&self, start: usize, len: usize) -> usize {

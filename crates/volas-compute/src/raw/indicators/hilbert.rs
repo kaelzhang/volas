@@ -104,7 +104,8 @@ fn ht_phasor_line_as<const CAREFUL: bool>(price: &[f64], quadrature: bool) -> Ve
     let mut core = HtCoreState::seed::<CAREFUL>(price, PERIOD_START);
     core.steps::<CAREFUL>(price, PERIOD_START..n, |_, i, b| {
         if i >= LB_PERIOD {
-            out.set(i, raise(if quadrature { b.q1 } else { b.i1 }, b.lowered));
+            // SAFETY: `steps` checked its span against `price`, so `i < n`, the buffer's length.
+            unsafe { out.set(i, raise(if quadrature { b.q1 } else { b.i1 }, b.lowered)) };
         }
     });
     out.finish()
@@ -257,7 +258,8 @@ fn mama_pass_as<const CAREFUL: bool, const FAMA: bool, S: crate::pass::StateSink
                 mama_step::<CAREFUL, false>(&b, price[i], fast_limit, slow_limit, &mut average);
             }
             if i >= LB_PERIOD {
-                out.set(i, average.value(FAMA));
+                // SAFETY: `steps` checked its span against `price`, so `i < n`, the buffer's length.
+                unsafe { out.set(i, average.value(FAMA)) };
             }
         });
         states.record(end - 1, n, |out| { out.extend(core.serialize()); out.extend(average.words()); });

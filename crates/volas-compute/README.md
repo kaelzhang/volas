@@ -18,7 +18,8 @@ see the [Rust continuation rules](https://github.com/kaelzhang/volas/blob/main/d
 
 `rolling_mean_std` returns both columns when both are requested.
 `rolling_dispersion_pass` projects the same mean/std arithmetic into one column,
-with optional terminal-state publication through `StateSink`. Regression kernels
+with optional terminal-state publication through `StateSink`, which only `States`
+(snapshots) and `()` (values only) implement. Regression kernels
 likewise emit only the selected line. Exact sums retain their original arithmetic
 and rounding; their common expansions stay inline and larger expansions spill to
 heap storage without a precision limit.

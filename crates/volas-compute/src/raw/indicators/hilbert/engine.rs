@@ -395,8 +395,10 @@ impl HtCoreState {
     }
 
     /// [`Self::step_as`] over the bars `bars`, each bar's [`HtBar`] handed to `each`.
+    /// The span is checked once against `price`, so its per-bar reads stay unchecked.
     #[inline(always)]
     pub(super) fn steps<const CAREFUL: bool>(&mut self, price: &[f64], bars: std::ops::Range<usize>, mut each: impl FnMut(&Self, usize, HtBar)) {
+        assert!(bars.start >= 3 && bars.end <= price.len(), "Hilbert span {bars:?} outside {} bars", price.len());
         for today in bars {
             let bar = self.step_as::<CAREFUL>(price, today);
             each(self, today, bar);

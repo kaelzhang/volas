@@ -390,7 +390,8 @@ pub fn adx_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded
     if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     let warm = if period == 0 { high.len() } else { period.saturating_mul(2).saturating_sub(1) };
     let mut out = crate::buf::OutBuf::warmup(high.len(), warm);
-    adx_fold(high, low, close, period, bounded, |i, _, adx| out.set(i, adx));
+    // SAFETY: `adx_fold` emits rows it read from `high` (`bars[0][i]`), so `i < high.len()`.
+    adx_fold(high, low, close, period, bounded, |i, _, adx| unsafe { out.set(i, adx) });
     out.finish()
 }
 

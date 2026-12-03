@@ -48,7 +48,8 @@ fn hhv10_no_nan(data: &[f64]) -> Vec<f64> {
             highest = value;
         }
     }
-    out.set(9, canonical_zero(highest));
+    // SAFETY: the caller admits only `n >= 10`, so row 9 is inside the buffer.
+    unsafe { out.set(9, canonical_zero(highest)) };
 
     for today in 10..n {
         let trailing = today - 9;
@@ -70,7 +71,8 @@ fn hhv10_no_nan(data: &[f64]) -> Vec<f64> {
                 idx += 1;
             }
         }
-        out.set(today, canonical_zero(highest));
+        // SAFETY: `today < n`, the buffer's length.
+        unsafe { out.set(today, canonical_zero(highest)) };
     }
     out.finish()
 }

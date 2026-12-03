@@ -79,14 +79,14 @@ fn linreg_fit_with[G: RowGuard, const BOUNDED: bool]::[G, BOUNDED](data: &[f64],
             if guard.counts(false) {
                 finite &= fitted;
             } else if !fitted {
-                out.set(i, linreg_scaled_value(rows, k, sum_x, divisor, angle, project));
+                unsafe { out.set(i, linreg_scaled_value(rows, k, sum_x, divisor, angle, project)) }; // SAFETY: `i < n`, the buffer's length.
                 continue;
             }
             project(fit.0, fit.1)
         } else {
             project(f64::NAN, f64::NAN)
         };
-        out.set(i, value);
+        unsafe { out.set(i, value) }; // SAFETY: `i < n`, the buffer's length.
     }
     let finite = BOUNDED || (finite && sum_d.value().is_finite() && sum_ad.value().is_finite());
     (out.finish(), finite)
@@ -324,7 +324,7 @@ fn rolling_var_with[G: RowGuard]::[G](data: &[f64], period: usize, origin: usize
             }
         }
         states.record(i, n, |out| Slide::append_components(out, sums, guard.bad(), origin + i + 1));
-        out.set(i, value);
+        unsafe { out.set(i, value) }; // SAFETY: `i < n`, the buffer's length.
     }
     let finite = finite && sums.iter().all(|s| s.value().is_finite());
     (out.finish(), finite && (level || crate::range::ordinary(data)))
@@ -463,7 +463,7 @@ pub fn correl_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usiz
                 clean &= cxy.is_finite();
                 correl_ratio(cxy, (cxx, cyy))
             };
-            out.set(i, value);
+            unsafe { out.set(i, value) }; // SAFETY: `i < n`, the buffer's length.
         }
         states.record(i, n, |out| Slide::append_components(out, s, 0, origin + i + 1));
     }
@@ -623,7 +623,7 @@ pub fn beta_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usize,
         // the fast pass reads every window as it is (see `crate::range`)
         let (cxx, cxy) = beta_moments(&s, k, p);
         clean &= cxx.is_finite() && cxy.is_finite();
-        out.set(j + 1, if cxx <= 0.0 { 0.0 } else { cxy / cxx });
+        unsafe { out.set(j + 1, if cxx <= 0.0 { 0.0 } else { cxy / cxx }) }; // SAFETY: `j < n - 1`, so `j + 1 < n`, the buffer's length.
         for (a, v) in s.iter_mut().zip(beta_terms(ring[(j + 1 - period) % period], k)) {
             a.sub(v);
         }
@@ -652,7 +652,7 @@ fn beta_nonfinite(x: &[f64], y: &[f64], period: usize, origin: usize, states: &m
         let v = beta_row(&mut slide, x, y, period, j);
         states.record(j + 1, n, |out| slide.append_state(out));
         if j + 1 >= period {
-            out.set(j + 1, v);
+            unsafe { out.set(j + 1, v) }; // SAFETY: `j < n - 1`, so `j + 1 < n`, the buffer's length.
         }
     }
     out.finish()

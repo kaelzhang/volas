@@ -94,7 +94,8 @@ pub(super) fn cdl_3outside_raw<P: Price>(o: &[P], _h: &[P], _l: &[P], c: &[P], _
             } else {
                 0.0
             };
-            out.set(row + 3, signal);
+            // SAFETY: `closes` yields the windows starting at rows `1..n - 2`, so `row + 3 < n`.
+            unsafe { out.set(row + 3, signal) };
         }
     }
     out.finish()
@@ -445,7 +446,8 @@ pub(super) fn cdl_tristar_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], orig
             } else {
                 0.0
             };
-            out.set(lb + i, signal);
+            // SAFETY: `opens` yields `n - lb` windows, so `lb + i < n`.
+            unsafe { out.set(lb + i, signal) };
         }
     }
     out.finish()
