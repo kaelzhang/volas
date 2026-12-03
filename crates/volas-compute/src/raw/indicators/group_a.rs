@@ -46,13 +46,13 @@ fn pvt_totals(close: &[f64], volume: &[f64]) -> (Vec<f64>, Total) {
         |acc, i| pvt_add(acc, close[i], close[i - 1], volume[i]))
 }
 
-/// NVI Negative Volume Index (base 1000): on a down-volume bar `*= 1 + ROC`, otherwise held.
+/// NVI Negative Volume Index (base 1000): on a down-volume bar `*= close / previous_close`, otherwise held.
 /// Source: StockCharts — Negative Volume Index.
 pub fn nvi(close: &[f64], volume: &[f64]) -> Vec<f64> {
     volume_index(close, volume, true)
 }
 
-/// PVI Positive Volume Index (base 1000): on an up-volume bar `*= 1 + ROC`, otherwise held.
+/// PVI Positive Volume Index (base 1000): on an up-volume bar `*= close / previous_close`, otherwise held.
 /// Source: StockCharts — Positive Volume Index.
 pub fn pvi(close: &[f64], volume: &[f64]) -> Vec<f64> {
     volume_index(close, volume, false)
@@ -67,8 +67,8 @@ fn volume_index(close: &[f64], volume: &[f64], on_down: bool) -> Vec<f64> {
     out
 }
 
-// Once a plain index becomes non-finite its multiplicative updates stay
-// non-finite. The last row therefore witnesses the need for recovery.
+// The plain pass marks a quotient that loses precision with NaN. Any non-finite
+// index then propagates through subsequent updates and is visible at the end.
 #[cold]
 #[inline(never)]
 fn volume_index_wide(close: &[f64], volume: &[f64], on_down: bool) -> Vec<f64> {
@@ -90,7 +90,7 @@ fn volume_index_pass<const RECOVER: bool>(close: &[f64], volume: &[f64], on_down
         if RECOVER {
             if triggered { index = index_advance(index, c, p); }
         } else {
-            index = std::hint::select_unpredictable(triggered, index * index_growth(c, p), index);
+            index = std::hint::select_unpredictable(triggered, crate::range::checked_ratio_product(c, p, index), index);
         }
         index
     }));
@@ -308,7 +308,7 @@ pub use crsi::*;
 pub use efi::*;
 pub use mass_index::*;
 pub use tsi::*;
-use trends::{index_advance, index_growth, pvt_add};
+use trends::{index_advance, pvt_add};
 
 // --- state-carry (append O(new rows) + bit-exact slice continuation) ----------
 //
@@ -355,60 +355,51 @@ pub fn pvt_resume(
 
 /// `[index, prev_close, prev_volume]` after a full [`volume_index`]. `None` for an empty
 /// series. `on_down` selects the NVI (volume-falling) variant, matching the kernel.
-fn volume_index_final_state(close: &[f64], volume: &[f64], on_down: bool) -> Option<Vec<f64>> {
+fn volume_index_final_state<const ON_DOWN: bool>(close: &[f64], volume: &[f64]) -> Option<Vec<f64>> {
     if close.len() != volume.len() { return None; }
-    let n = close.len();
-    if n == 0 {
-        return None;
-    }
+    let (&first_close, close) = close.split_first()?;
+    let (&first_volume, volume) = volume.split_first()?;
     let mut val = 1000.0; // BASE
-    for i in 1..n {
-        let triggered = if on_down {
-            volume[i] < volume[i - 1]
-        } else {
-            volume[i] > volume[i - 1]
-        };
+    let (mut prev_c, mut prev_v) = (first_close, first_volume);
+    for (&c, &v) in close.iter().zip(volume) {
+        let triggered = if ON_DOWN { v < prev_v } else { v > prev_v };
         if triggered {
-            val = index_advance(val, close[i], close[i - 1]);
+            val = index_advance(val, c, prev_c);
         }
+        prev_c = c;
+        prev_v = v;
     }
-    Some(vec![val, close[n - 1], volume[n - 1]])
+    Some(vec![val, prev_c, prev_v])
 }
 
 /// Resume [`volume_index`] from `[index_{from-1}, close_{from-1}, volume_{from-1}]` over
 /// `[from, n)`, bit-identical to a full recompute.
-fn volume_index_resume(
+fn volume_index_resume<const ON_DOWN: bool>(
     close: &[f64],
     volume: &[f64],
     from: usize,
     state: &[f64; 3],
-    on_down: bool,
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     if from > close.len() || close.len() != volume.len() { return None; }
     let mut val = state[0];
     let mut prev_c = state[1];
     let mut prev_v = state[2];
-    out.reserve(close.len().saturating_sub(from));
-    for i in from..close.len() {
-        let triggered = if on_down {
-            volume[i] < prev_v
-        } else {
-            volume[i] > prev_v
-        };
+    out.extend(close[from..].iter().zip(&volume[from..]).map(|(&c, &v)| {
+        let triggered = if ON_DOWN { v < prev_v } else { v > prev_v };
         if triggered {
-            val = index_advance(val, close[i], prev_c);
+            val = index_advance(val, c, prev_c);
         }
-        out.push(val);
-        prev_c = close[i];
-        prev_v = volume[i];
-    }
+        prev_c = c;
+        prev_v = v;
+        val
+    }));
     Some(vec![val, prev_c, prev_v])
 }
 
 /// `[nvi, prev_close, prev_volume]` after a full [`nvi`].
 pub fn nvi_final_state(close: &[f64], volume: &[f64]) -> Option<Vec<f64>> {
-    volume_index_final_state(close, volume, true)
+    volume_index_final_state::<true>(close, volume)
 }
 
 /// Resume [`nvi`]; see [`volume_index_resume`].
@@ -421,12 +412,12 @@ pub fn nvi_resume(
     state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    volume_index_resume(close, volume, from, state, true, out)
+    volume_index_resume::<true>(close, volume, from, state, out)
 }
 
 /// `[pvi, prev_close, prev_volume]` after a full [`pvi`].
 pub fn pvi_final_state(close: &[f64], volume: &[f64]) -> Option<Vec<f64>> {
-    volume_index_final_state(close, volume, false)
+    volume_index_final_state::<false>(close, volume)
 }
 
 /// Resume [`pvi`]; see [`volume_index_resume`].
@@ -439,7 +430,7 @@ pub fn pvi_resume(
     state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    volume_index_resume(close, volume, from, state, false, out)
+    volume_index_resume::<false>(close, volume, from, state, out)
 }
 
 

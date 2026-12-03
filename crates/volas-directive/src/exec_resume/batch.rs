@@ -283,8 +283,10 @@ fn averages(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Option<Kerne
     merge_points(&mut fast.points, &slow.points, 0);
     fast.after.extend(slow.after);
     fast.before.extend(slow.before);
-    for (f, s) in fast.values.iter_mut().zip(slow.values) {
-        *f = if matches!(cmd.name, "ppo" | "bias") { crate::exec::percent_oscillator(*f, s) } else { *f - s };
+    if matches!(cmd.name, "ppo" | "bias") {
+        ind::percent_oscillator_in_place(&mut fast.values, &slow.values, ops.all_bounded());
+    } else {
+        for (f, s) in fast.values.iter_mut().zip(slow.values) { *f -= s; }
     }
     if let Some(smooth) = a.smooth {
         let mut signal = stage(smooth, &fast.values, ops.origin(), marks)?;

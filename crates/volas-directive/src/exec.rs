@@ -125,7 +125,6 @@ fn ma_typed(data: &[f64], period: usize, matype: usize, complete: bool, origin: 
 pub(crate) mod cycle;
 mod momentum;
 mod overlap;
-pub(crate) use overlap::percent_oscillator;
 
 /// The dispatch entry point: a bound command (canonical name / sub, typed args, bound
 /// series, its line's spec) routed to its kernel. Validation / defaulting /

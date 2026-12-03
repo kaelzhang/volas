@@ -285,8 +285,12 @@ every magnitude a float holds, on every path:
     an overflowing difference. The ACCBANDS factor scales its
     operands by a common power of two and recovers a range erased by fitting;
   - MIKE levels and BBI average at the original scale while their arithmetic fits.
-    ALMA uses compensated weight normalisation and scales an overflowing weighted
-    sum before rounding it back into the price range of its window;
+    ALMA uses compensated weight normalisation. If its Gaussian weights enter
+    the underflow range together, it measures their exponents relative to the
+    nearest sample to the centre, which gives that sample unit weight. It scales
+    an overflowing weighted sum before rounding it back into the price range
+    of its window. PPO and BIAS scale both averages together if their difference
+    overflows, so a representable percentage stays finite;
   - Bollinger edges recover cancellation between an overflowing width and the
     basis. Standard deviation carries the scale through its multiplier before
     rounding. ULTOSC recovers the sum of opposite overflowing buying pressures;
@@ -300,7 +304,10 @@ every magnitude a float holds, on every path:
   - a *ratio times a factor* (the flows of AD, ADOSC, CMF, III and WVAD, and
     the PVT, NVI and PVI updates, Williams %R and beta's return rescaling)
     changes the order of operations or scales the operands when a quotient
-    overflows. III, WVAD, RSV and KDJ, SMI, ROCR100, NATR, BRAR, VR, RSI, IMI, ±DI
+    overflows. NVI and PVI use the ratio of adjacent closes directly to preserve
+    the growth factor after a steep price drop. They retain the quotient's scale
+    through multiplication if that quotient is subnormal or rounds to zero.
+    III, WVAD, RSV and KDJ, SMI, ROCR100, NATR, BRAR, VR, RSI, IMI, ±DI
     and ULTOSC retain the
     quotient's exponent through multiplication when division alone would
     round to a subnormal or to zero. ULTOSC keeps the exponent through its

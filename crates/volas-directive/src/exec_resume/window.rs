@@ -11,7 +11,7 @@
 //! [`MaStage`] stages, as their dispatch arms compose `ma_typed`; `mavp`'s stages are
 //! [`Mavp`]'s.
 
-use crate::exec::{arg_f64, arg_usize, hv_annualization, percent_oscillator};
+use crate::exec::{arg_f64, arg_usize, hv_annualization};
 use crate::operands::Operands;
 use crate::complete::BoundCommand;
 use crate::types::ArgValue;
@@ -350,7 +350,7 @@ fn composite_step(
     let f = a.fast.step(row, term, &prev[..lf], n_fast)?;
     let s = a.slow.step(row, term, &prev[lf..lf + ls], n_slow)?;
     Some(match (name, a.smooth) {
-        ("ppo" | "bias", _) => percent_oscillator(f, s),
+        ("ppo" | "bias", _) => ind::percent_oscillator::<false>(f, s),
         (_, None) => f - s,
         (_, Some(smooth)) => {
             let line = f - s;

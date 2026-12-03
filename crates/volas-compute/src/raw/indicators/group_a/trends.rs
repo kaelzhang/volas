@@ -27,28 +27,21 @@ fn pvt_change_wide(close: f64, prev: f64) -> f64 {
     crate::range::widened([close, prev], 0, |[c, p]| (c - p) / p)
 }
 
-/// Advance NVI / PVI by its growth `1 + (close − prev)/prev` on a triggered bar.
-/// When that growth is infinite for finite prices, recover `index · close/prev`
-/// without the overflowing quotient. Keep the usual operation order otherwise.
+/// Advance NVI / PVI by the ratio of adjacent closes. Form the ratio directly
+/// so a sharp drop cannot cancel it against 1. Preserve the quotient's scale
+/// through multiplication if it cannot be represented as a normal float.
 #[inline(always)]
 pub(super) fn index_advance(index: f64, close: f64, prev: f64) -> f64 {
-    let value = index_growth(close, prev);
-    if value.is_finite() { index * value } else { index_advance_wide(index, close, prev) }
-}
-
-/// The growth factor in ordinary arithmetic.
-#[inline(always)]
-pub(super) fn index_growth(close: f64, prev: f64) -> f64 {
-    1.0 + (close - prev) / prev
+    let ratio = close / prev;
+    if (f64::MIN_POSITIVE..=f64::MAX).contains(&ratio.abs()) {
+        index * ratio
+    } else {
+        index_advance_wide(index, close, prev)
+    }
 }
 
 #[cold]
 #[inline(never)]
 fn index_advance_wide(index: f64, close: f64, prev: f64) -> f64 {
-    let growth = crate::range::widened([close, prev], 0, |[c, p]| index_growth(c, p));
-    if growth.is_infinite() && prev != 0.0 && close.is_finite() {
-        ratio_product(close, prev, index)
-    } else {
-        index * growth
-    }
+    ratio_product(close, prev, index)
 }

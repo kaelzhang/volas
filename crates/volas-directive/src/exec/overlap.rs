@@ -147,17 +147,19 @@ pub(super) fn dispatch(
         ("ppo", _) => {
             let data = close(0)?;
             let mt = arg_usize(args, 2);
-            let (f, s) = oscillator_mas(&data, (arg_usize(args, 0), mt), (arg_usize(args, 1), mt), ops.origin());
-            f64col((0..data.len()).map(|i| percent_oscillator(f[i], s[i])).collect())
+            let (mut f, s) = oscillator_mas(&data, (arg_usize(args, 0), mt), (arg_usize(args, 1), mt), ops.origin());
+            ind::percent_oscillator_in_place(&mut f, &s, ops.all_bounded());
+            f64col(f)
         }
 
         // Group E China-market wrappers (formula-equivalent to apo/ppo, fixed to SMA).
         // bias:N ≡ ppo:1,N,0 — the percentage deviation of close from its N-period SMA.
         ("bias", _) => {
             let data = close(0)?;
-            let f = ma_typed(&data, 1, 0, true, ops.origin());
+            let mut f = ma_typed(&data, 1, 0, true, ops.origin());
             let s = ma_typed(&data, arg_usize(args, 0), 0, true, ops.origin());
-            f64col((0..data.len()).map(|i| percent_oscillator(f[i], s[i])).collect())
+            ind::percent_oscillator_in_place(&mut f, &s, ops.all_bounded());
+            f64col(f)
         }
         // dma's DDD line = SMA(fast) − SMA(slow), positional as 通达信 (≡ apo:fast,slow,0 for
         // fast ≤ slow; apo orders its averages as TA-Lib); dma.ama is the M-period SMA of that line.
@@ -382,17 +384,6 @@ fn oscillator_mas(data: &[f64], fast: (usize, usize), slow: (usize, usize), orig
     (ma_typed(data, fp, fm, true, origin), ma_typed(data, sp, sm, true, origin))
 }
 
-/// TA-Lib `TA_INT_PO` (PPO, and `bias` ≡ `ppo:1,N,0`): `(fast - slow) / slow * 100`,
-/// and 0 where the slow MA is exactly zero (TA-Lib's `TA_IS_ZERO` is an absolute
-/// epsilon; volas tests exact zero). A fast MA still warming up stays NaN.
-pub(crate) fn percent_oscillator(fast: f64, slow: f64) -> f64 {
-    if slow == 0.0 && !fast.is_nan() {
-        0.0
-    } else {
-        (fast - slow) / slow * 100.0
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::{exec::execute, parse};
@@ -415,8 +406,8 @@ mod tests {
     /// The zero guard does not invent a value where the fast MA is still warming up.
     #[test]
     fn ppo_zero_slow_ma_keeps_fast_warm_up_nan() {
-        assert!(super::percent_oscillator(f64::NAN, 0.0).is_nan());
-        assert_eq!(super::percent_oscillator(1.0, 0.0), 0.0);
+        assert!(super::ind::percent_oscillator::<false>(f64::NAN, 0.0).is_nan());
+        assert_eq!(super::ind::percent_oscillator::<false>(1.0, 0.0), 0.0);
     }
 
     /// TA-Lib's oscillator order: the longer period is the slow average whichever

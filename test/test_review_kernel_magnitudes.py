@@ -2,6 +2,7 @@
 
 import pickle
 from fractions import Fraction
+from math import exp
 
 import numpy as np
 import pytest
@@ -12,6 +13,65 @@ from volas import DataFrame
 
 
 Q = float.fromhex('0x0.0000000000001p-1022')
+
+
+@pytest.mark.parametrize('period,offset,sigma,weights', [
+    (2, 0.5, 1000., [0.5, 0.5]),
+    (2, 0.5001, 154., None),
+    (2, 0.5001, 1000., None),
+    (2, 0.5, 1.7e308, [0.5, 0.5]),
+    (3, 0.2, 1.7e308, [1., 0., 0.]),
+    (1, 0.85, 1.7e308, [1.]),
+])
+def test_alma_keeps_relative_weights_at_extreme_sigma(period, offset, sigma, weights):
+    close = np.array([1., 3., 7., 2., 5., 11.])
+    directive = f'alma:{period},{offset},{sigma}'
+    # With two samples the squared-distance gap is 2 * offset - 1.
+    # Specify weights relative to the nearest sample without tiny absolute exponentials.
+    if weights is None:
+        weights = [exp(-(2. * offset - 1.) * sigma ** 2 / 8.), 1.]
+    weights = np.asarray(weights) / sum(weights)
+    expected = np.array([np.nan] * (period - 1) + [
+        sum(close[end - period:end] * weights) for end in range(period, len(close) + 1)
+    ])
+    data = {'close': close}
+    result = _run(data, directive)
+    np.testing.assert_allclose(result, expected, rtol=2e-14, atol=0)
+    _assert_paths_match(directive, data, result, prefix=max(1, period - 1))
+
+
+@pytest.mark.parametrize('directive', ['ppo:1,3,0', 'bias:3'])
+@pytest.mark.parametrize('sign', [1., -1.])
+def test_percentage_oscillator_recovers_an_overflowing_difference(directive, sign):
+    x = sign * 1.6e308
+    data = {'close': np.array([-x, -x, x, x, -x, -x])}
+    result = _run(data, directive)
+    np.testing.assert_allclose(result, [np.nan, np.nan, -400., 200., -400., 200.], rtol=4e-16, atol=0)
+    _assert_paths_match(directive, data, result, prefix=2)
+
+
+@pytest.mark.parametrize('directive,volume', [
+    ('nvi', [4., 3., 2., 1.]),
+    ('pvi', [1., 2., 3., 4.]),
+])
+@pytest.mark.parametrize('big,small', [
+    (2. ** 54, 1.),
+    (2. ** 54, -1.),
+    (2. ** 1000, 2. ** -75),
+    (2. ** 1000, 3. * 2. ** -75),
+])
+def test_volume_index_keeps_growth_after_a_large_price_drop(directive, volume, big, small):
+    data = {'close': np.array([1., big, small, 2. * small]), 'volume': np.array(volume)}
+    expected = np.array([1000., 1000. * big, 1000. * small, 2000. * small])
+    assert_exact(_run(data, directive), expected)
+    _assert_paths_match(directive, data, expected, prefix=2)
+    for cut in (2, 3):
+        live = DataFrame({name: values[:cut] for name, values in data.items()})
+        assert_exact(live[directive].to_numpy(), expected[:cut])
+        restored = pickle.loads(pickle.dumps(live))
+        for row in range(cut, len(expected)):
+            restored.append({name: float(values[row]) for name, values in data.items()})
+            assert_exact(restored[directive].to_numpy(), expected[:row + 1])
 
 
 @pytest.mark.parametrize('small, large', [

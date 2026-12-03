@@ -108,6 +108,45 @@ pub fn generic_ma(data: &[f64], period: usize, matype: usize, origin: usize) -> 
     }
 }
 
+/// PPO and BIAS use the same percentage and zero-base rules in a batch and in
+/// each continuation step. A fast average still warming up stays NaN.
+#[doc(hidden)]
+#[inline(always)]
+pub fn percent_oscillator<const BOUNDED: bool>(fast: f64, slow: f64) -> f64 {
+    if slow == 0.0 && !fast.is_nan() {
+        return 0.0;
+    }
+    let difference = fast - slow;
+    if !BOUNDED && difference.is_infinite() {
+        return crate::range::widened([fast, slow], 0, |[f, s]| (f - s) / s * 100.0);
+    }
+    difference / slow * 100.0
+}
+
+/// Replace the fast generic MA with the oscillator. Bounded inputs to those
+/// stages leave ample headroom for their difference.
+#[doc(hidden)]
+#[inline(never)]
+pub fn percent_oscillator_in_place(fast: &mut [f64], slow: &[f64], bounded: bool) {
+    if !bounded {
+        return percent_oscillators_wide(fast, slow);
+    }
+    apply_percent_oscillator::<true>(fast, slow);
+}
+
+#[cold]
+#[inline(never)]
+fn percent_oscillators_wide(fast: &mut [f64], slow: &[f64]) {
+    apply_percent_oscillator::<false>(fast, slow);
+}
+
+#[inline(always)]
+fn apply_percent_oscillator<const BOUNDED: bool>(fast: &mut [f64], slow: &[f64]) {
+    for (fast, &slow) in fast.iter_mut().zip(slow) {
+        *fast = percent_oscillator::<BOUNDED>(*fast, slow);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
