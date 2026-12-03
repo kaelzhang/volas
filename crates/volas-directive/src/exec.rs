@@ -45,7 +45,7 @@ pub(crate) fn execute_node(df: Frame<'_>, node: &BoundNode) -> Result<Column> {
         Node::Command(cmd) => match cmd.args.slot {
             Some(slot) => {
                 let (column, start) = df.slot(slot);
-                Ok(column.slice(start, start + df.height()))
+                column.slice(start, start + df.height())
             }
             None => dispatch(df, cmd),
         },

@@ -489,7 +489,12 @@ impl PyDataFrame {
     /// frame that continues exactly like `df.copy()`.
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyDict>,))> {
         // a cached column that would not bind again must fail here, not on reading
-        let empty = self.inner.select(&self.inner.data_names()).map_err(pyerr)?.slice_data(0, 0);
+        let empty = self
+            .inner
+            .select(&self.inner.data_names())
+            .map_err(pyerr)?
+            .slice_data(0, 0)
+            .map_err(pyerr)?;
         for name in self.inner.names().iter().filter(|n| self.inner.is_computed(n)) {
             rebind(&empty, name, self.inner.column(name).ok().map(|column| column.dtype()))?;
         }

@@ -24,7 +24,7 @@ fn a_short_interior_float_selection_has_one_value_owner() {
     let names = (0..12).map(|i| format!("input{i}")).collect();
     let columns = (0..12).map(|_| Column::f64(vec![1.0; 1000])).collect();
     let frame = DataFrame::new(names, columns, None).unwrap();
-    let (copy, calls, _) = measure(|| frame.rows(400, 500, &NoReplay));
+    let (copy, calls, _) = measure(|| frame.rows(400, 500, &NoReplay).unwrap());
     assert_eq!(copy.height(), 100);
     assert_eq!(copy.width(), 12);
     assert!(calls <= 6, "short copies should not allocate two buffers per input: {calls}");
@@ -36,7 +36,7 @@ fn selecting_many_float_inputs_copies_their_bounded_history_together() {
     let columns = (0..6).map(|_| Column::f64(vec![1.0; 1000])).collect();
     let mut frame = DataFrame::new(names, columns, None).unwrap();
     frame.set_computed("ma", std::sync::Arc::new(()), Reach { lookback: 19, resume: 20, continuation: 20, history: History::Window }).unwrap();
-    let (tail, calls, _) = measure(|| frame.rows(900, 1000, &NoReplay));
+    let (tail, calls, _) = measure(|| frame.rows(900, 1000, &NoReplay).unwrap());
     assert_eq!(tail.lead_rows(), 20);
     assert!(calls <= 20, "small selections should share one copied history allocation: {calls}");
 }
@@ -47,7 +47,7 @@ fn an_interior_copy_and_its_raw_history_share_their_value_owner() {
     let columns = (0..6).map(|_| Column::f64(vec![1.0; 1000])).collect();
     let mut frame = DataFrame::new(names, columns, None).unwrap();
     frame.set_computed("ma", std::sync::Arc::new(()), Reach { lookback: 19, resume: 20, continuation: 20, history: History::Window }).unwrap();
-    let (copy, calls, _) = measure(|| frame.rows(900, 950, &NoReplay));
+    let (copy, calls, _) = measure(|| frame.rows(900, 950, &NoReplay).unwrap());
     assert_eq!(copy.lead_rows(), 20);
     assert_eq!(copy.height(), 50);
     assert!(calls <= 6, "visible values and lead should not need separate owners: {calls}");
@@ -131,7 +131,7 @@ fn promoting_a_pending_boundary_allocates_nothing_and_clears_only_its_loss() {
     frame.set_computed("ema", std::sync::Arc::new(()), Reach {
         lookback: 0, resume: 0, continuation: 0, history: History::Carried,
     }).unwrap();
-    let mut frame = frame.rows(1, 2, &NoReplay);
+    let mut frame = frame.rows(1, 2, &NoReplay).unwrap();
     frame.set_computed_checkpoint("ema", Err(Some(volas_core::VolasError::DType("old loss".into()))));
     let state = volas_core::StateWords::from(vec![-0.0, f64::from_bits(0x7ff8000000000123)]);
     let words = state.as_ptr();
@@ -160,7 +160,7 @@ fn large_float_row_selections_do_not_allocate_per_column() {
             Reach { lookback: 19, resume: 20, continuation: 20, history: History::Window }).unwrap();
     }
     for (start, end) in [(250_000, 500_000), (750_000, 1_000_000)] {
-        let (mut copy, calls, bytes) = measure(|| frame.rows(start, end, &NoReplay));
+        let (mut copy, calls, bytes) = measure(|| frame.rows(start, end, &NoReplay).unwrap());
         assert_eq!((copy.height(), copy.width(), copy.lead_rows()), (250_000, 12, 20));
         assert!(calls <= 8, "selection {start}..{end} must not allocate per column: {calls}");
         assert!(bytes < 24_010_000, "copy only visible values, bounded lead and metadata: {bytes}");
@@ -181,7 +181,7 @@ fn a_compacted_float_window_owns_writable_columns_until_its_next_drop() {
             Reach { lookback: 11, resume: 0, continuation: 11, history: History::Carried }).unwrap();
         frame.set_computed_states("ema", Some(vec![1.0]), Some(vec![1.0]));
         frame.set_computed_checkpoint("ema", Ok(Checkpoint { at: 15, state: Some(vec![1.0].into()), raw: vec![] }));
-        let (mut kept, retain_calls, retain_bytes) = measure(|| frame.retain_tail(16, &NoReplay));
+        let (mut kept, retain_calls, retain_bytes) = measure(|| frame.retain_tail(16, &NoReplay).unwrap());
         let borrowed = ["close", "ema"].iter().filter(|name| {
             matches!(kept.column(name).unwrap().view(), volas_core::ColumnView::F64(values) if values.is_borrowed())
         }).count();
@@ -214,7 +214,7 @@ fn live_retention_keeps_the_recycled_resume_buffer() {
     frame.append(&row).unwrap();
     let value = frame.step_computed_state("ema", step).unwrap();
     frame.update_computed_value("ema", 32, value).unwrap();
-    let mut kept = frame.retain_tail(16, &NoReplay);
+    let mut kept = frame.retain_tail(16, &NoReplay).unwrap();
     drop(frame); // compaction replaces its source, making the recycled buffer unique
     kept.append(&row).unwrap();
     let (value, calls, bytes) = measure(|| kept.step_computed_state("ema", step).unwrap());
@@ -229,7 +229,7 @@ fn live_compaction_reuses_unique_float_column_capacity() {
             else { Column::f64((0..32).map(|i| i as f64).collect()) };
         let mut frame = DataFrame::new(vec!["close".into(), "open".into()],
             vec![column(), column()], None).unwrap();
-        let (_, calls, bytes) = measure(|| frame.compact_tail(16, &NoReplay));
+        let (_, calls, bytes) = measure(|| frame.compact_tail(16, &NoReplay).unwrap());
         assert_eq!(frame.height(), 16);
         assert_eq!(frame.column("close").unwrap().to_f64_vec().unwrap()[0], 16.0);
         assert_eq!((calls, bytes), (0, 0), "unique live columns and range index need no new owner");
@@ -244,9 +244,9 @@ fn live_compaction_bounds_shared_borrowed_and_oversized_owners() {
             let mut frame = DataFrame::new(vec!["close".into(), "open".into()],
                 vec![column(), column()], None).unwrap();
             assert!(frame.column("close").unwrap().has_nan());
-            if borrowed { frame = frame.rows(0, size, &NoReplay); }
+            if borrowed { frame = frame.rows(0, size, &NoReplay).unwrap(); }
             let parent = shared.then(|| frame.clone());
-            let (_, _, bytes) = measure(|| frame.compact_tail(16, &NoReplay));
+            let (_, _, bytes) = measure(|| frame.compact_tail(16, &NoReplay).unwrap());
             assert!(bytes < 4096, "copy only the bounded retained range: {bytes}");
             assert_eq!(frame.column("close").unwrap().to_f64_vec().unwrap()[0], (size - 16) as f64);
             assert!(!frame.column("close").unwrap().has_nan());
@@ -255,18 +255,18 @@ fn live_compaction_bounds_shared_borrowed_and_oversized_owners() {
                 assert!(parent.column("close").unwrap().to_f64_vec().unwrap()[0].is_nan());
             }
             drop(parent);
-            frame.compact_tail(16, &NoReplay);
+            frame.compact_tail(16, &NoReplay).unwrap();
             assert_eq!(frame.height(), 16);
-            frame.compact_tail(0, &NoReplay);
+            frame.compact_tail(0, &NoReplay).unwrap();
             assert_eq!(frame.height(), 0);
         }
     }
     let mut ints = DataFrame::new(vec!["x".into()], vec![Column::i64((0..32).collect())], None).unwrap();
-    let mut retained = ints.retain_tail(16, &NoReplay);
+    let mut retained = ints.retain_tail(16, &NoReplay).unwrap();
     assert_eq!((retained.origin(), retained.height()), (16, 16));
     assert_eq!(retained.column("x").unwrap().to_f64_vec().unwrap(), (16..32).map(f64::from).collect::<Vec<_>>());
     retained.set_column("x", Column::i64(vec![99; 16])).unwrap();
     assert_eq!(ints.column("x").unwrap().to_f64_vec().unwrap()[16], 16.0);
-    ints.compact_tail(16, &NoReplay);
+    ints.compact_tail(16, &NoReplay).unwrap();
     assert_eq!(ints.column("x").unwrap().to_f64_vec().unwrap()[0], 16.0);
 }

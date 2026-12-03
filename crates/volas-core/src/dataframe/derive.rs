@@ -120,6 +120,16 @@ impl DataFrame {
         (names, columns)
     }
 
+    /// Admit the cumulative byte footprint of materializing rows `[start, end)`
+    /// across all columns and the index before any slice allocates.
+    pub fn admit_slice_bytes(&self, start: usize, end: usize) -> Result<()> {
+        let start = start.min(self.height);
+        let end = end.max(start).min(self.height);
+        let col_bytes = crate::sum_column_bytes(&self.columns, |c| c.slice_bytes(start, end));
+        let total = col_bytes.saturating_add(self.index.slice_bytes(start, end));
+        crate::admit_bytes(end - start, total, "frame slice bytes")
+    }
+
     // --- contiguous row selections ----------------------------------------------------
 
     /// The rows `[start, end)` as a continuation of this frame's series (see the module
@@ -130,20 +140,21 @@ impl DataFrame {
     /// an independent frame, so selecting the recent tail of a long history does not pin
     /// the whole history alive. What it keeps of the rows before it is bounded by its
     /// cached columns' reach (the lead).
-    pub fn rows(&self, start: usize, end: usize, replay: &dyn Replay) -> DataFrame {
+    pub fn rows(&self, start: usize, end: usize, replay: &dyn Replay) -> Result<DataFrame> {
         self.copied_rows(start, end, replay, false)
     }
 
     /// Metadata and bounded history follow one derivation rule. Read-mostly row
     /// copies pool their values; a live retention owns each mutable float column
     /// directly, so the next append never copies that pool out again.
-    fn copied_rows(&self, start: usize, end: usize, replay: &dyn Replay, live: bool) -> DataFrame {
+    fn copied_rows(&self, start: usize, end: usize, replay: &dyn Replay, live: bool) -> Result<DataFrame> {
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
+        self.admit_slice_bytes(start, end)?;
         let computed = self.continued_columns(start, end, replay, live);
         let mut copied_lead = None;
         let columns: Vec<Column> = if live {
-            self.columns.iter().map(|c| c.slice_with_spare(start, end, end - start)).collect()
+            self.columns.iter().map(|c| c.slice_with_spare(start, end, end - start)).collect::<Result<Vec<_>>>()?
         } else if end > start
             && self.width() > 1 && self.columns.iter().all(|c| matches!(c, Column { data: ColumnData::F64(_) }))
         {
@@ -154,11 +165,15 @@ impl DataFrame {
             let lead_rows = self.copied_slab_lead_rows(start, &computed);
             let raw = self.width() - computed.len();
             if lead_rows > 0 && self.first_computed == Some(raw) {
-                let (columns, lead) = self.copy_float_prefix_rows(start, end, raw, lead_rows);
+                let (columns, lead) = self.copy_float_prefix_rows(start, end, raw, lead_rows)?;
                 copied_lead = Some(lead);
                 columns
             } else {
-                let mut values = Vec::with_capacity(rows * self.width() + lead_rows * (self.width() - computed.len()));
+                let total = rows
+                    .checked_mul(self.width())
+                    .and_then(|v| lead_rows.checked_mul(raw).and_then(|l| v.checked_add(l)))
+                    .ok_or_else(|| crate::capacity::reservation_error(rows, "float slab values"))?;
+                let mut values = crate::reserve_rows::<f64>(total, "float slab values")?;
                 for col in &self.columns {
                     values.extend_from_slice(&col.as_f64().expect("checked floats")[start..end]);
                 }
@@ -174,18 +189,21 @@ impl DataFrame {
                 }).collect()
             }
         } else {
-            self.columns.iter().map(|c| c.slice(start, end)).collect()
+            self.columns.iter().map(|c| c.slice(start, end)).collect::<Result<Vec<_>>>()?
         };
         let mut df = self.same_schema(columns, self.index.slice(start, end), self.origin + start);
         df.stale_by = self.stale_by;
         df.computed = computed;
-        df.lead = copied_lead.or_else(|| self.lead_before(start, &df.computed));
+        df.lead = match copied_lead {
+            Some(lead) => Some(lead),
+            None => self.lead_before(start, &df.computed)?,
+        };
         // Same schema and same cached names: preserve the memo directly. The lead
         // was already built to exactly the wanted reach, so no second trim is needed.
         df.first_computed = self.first_computed;
         #[cfg(debug_assertions)]
         df.debug_check();
-        df
+        Ok(df)
     }
 
     fn continued_columns(&self, start: usize, end: usize, replay: &dyn Replay, live: bool)
@@ -206,21 +224,22 @@ impl DataFrame {
     /// The last `rows` rows, as a bounded window keeps them when it drops its older ones:
     /// the contiguous selection ending at the last row (which never replays — every
     /// column's states describe its last valid row, which it keeps).
-    pub fn retain_tail(&self, rows: usize, replay: &dyn Replay) -> DataFrame {
+    pub fn retain_tail(&self, rows: usize, replay: &dyn Replay) -> Result<DataFrame> {
         self.copied_rows(self.height.saturating_sub(rows), self.height, replay, true)
     }
 
     /// Drop older live rows, reusing uniquely owned column capacity.
     #[doc(hidden)]
-    pub fn compact_tail(&mut self, rows: usize, replay: &dyn Replay) {
+    pub fn compact_tail(&mut self, rows: usize, replay: &dyn Replay) -> Result<()> {
         let end = self.height;
         let start = end.saturating_sub(rows);
-        if start == 0 { return; }
+        if start == 0 { return Ok(()); }
+        self.admit_slice_bytes(start, end)?;
         let kept = end - start;
         let computed = self.continued_columns(start, end, replay, true);
-        let lead = self.lead_before(start, &computed);
+        let lead = self.lead_before(start, &computed)?;
         let index = self.index.slice(start, end);
-        for column in &mut self.columns { column.compact_range(start, end, kept); }
+        for column in &mut self.columns { column.compact_range(start, end, kept)?; }
         match Arc::get_mut(&mut self.index) {
             Some(current) => *current = index,
             None => self.index = Arc::new(index),
@@ -231,6 +250,7 @@ impl DataFrame {
         self.origin += start;
         #[cfg(debug_assertions)]
         self.debug_check();
+        Ok(())
     }
 
     /// Cached column `name` (`meta`) as the selection `[start, end)` of this frame keeps
@@ -322,11 +342,12 @@ impl DataFrame {
     /// continues it — no state, checkpoint or lead. It is never appended to and never
     /// derived from: a derivation maps its rows onto this frame instead
     /// ([`rows`](Self::rows)).
-    pub fn view_rows(&self, start: usize, end: usize) -> DataFrame {
+    pub fn view_rows(&self, start: usize, end: usize) -> Result<DataFrame> {
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
+        self.admit_slice_bytes(start, end)?;
         let held_end = self.origin + end;
-        let columns: Vec<Column> = self.columns.iter().map(|c| c.slice(start, end)).collect();
+        let columns: Vec<Column> = self.columns.iter().map(|c| c.slice(start, end)).collect::<Result<Vec<_>>>()?;
         let mut df = self.same_schema(columns, self.index.slice(start, end), self.origin + start);
         df.stale_by = self.stale_by;
         df.computed.reserve(self.computed.len());
@@ -337,7 +358,7 @@ impl DataFrame {
             df.computed.insert(name.clone(), view);
         }
         df.first_computed = self.first_computed;
-        df
+        Ok(df)
     }
 
     /// A `[start, end)` row slice that does **not** carry the cached-directive metadata —
@@ -345,11 +366,12 @@ impl DataFrame {
     /// row-select feeding a computation). The result's computed columns are plain data —
     /// correct values, but it MUST NOT be appended to (use [`rows`](Self::rows) for
     /// anything that continues).
-    pub fn slice_data(&self, start: usize, end: usize) -> DataFrame {
+    pub fn slice_data(&self, start: usize, end: usize) -> Result<DataFrame> {
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
-        let columns: Vec<Column> = self.columns.iter().map(|c| c.slice(start, end)).collect();
-        self.same_schema(columns, self.index.slice(start, end), self.origin + start)
+        self.admit_slice_bytes(start, end)?;
+        let columns: Vec<Column> = self.columns.iter().map(|c| c.slice(start, end)).collect::<Result<Vec<_>>>()?;
+        Ok(self.same_schema(columns, self.index.slice(start, end), self.origin + start))
     }
 
     // --- selections of rows by position --------------------------------------------------
@@ -364,7 +386,7 @@ impl DataFrame {
         }
         match positions {
             [first, ..] if positions.windows(2).all(|w| w[1] == w[0] + 1) => {
-                Ok(self.rows(*first, first + positions.len(), replay))
+                self.rows(*first, first + positions.len(), replay)
             }
             _ => self.take_data(positions),
         }
@@ -388,6 +410,9 @@ impl DataFrame {
     pub fn take_data(&self, positions: &[usize]) -> Result<DataFrame> {
         let index = self.index.take(positions)?;
         let (names, columns) = self.data_parts();
+        crate::admit_column_bytes(positions.len(), &columns, "gathered frame bytes", |c| {
+            c.gather_bytes(positions.iter().copied())
+        })?;
         let columns = columns.iter().map(|c| c.take(positions)).collect::<Result<Vec<_>>>()?;
         DataFrame::new_series(names, columns, index)
     }
@@ -398,6 +423,9 @@ impl DataFrame {
         stride.check(self.height)?;
         if let Some(index) = self.index.strided_range(stride)? {
             let (names, mut columns) = self.data_parts();
+            crate::admit_column_bytes(stride.iter().len(), &columns, "gathered frame bytes", |c| {
+                c.gather_bytes(stride.iter())
+            })?;
             for col in &mut columns {
                 *col = col.gather(stride.iter(), 0, 0)?;
             }
@@ -412,6 +440,9 @@ impl DataFrame {
     /// carries no cached column.
     pub fn take(&self, positions: &[usize]) -> Result<DataFrame> {
         let index = self.index.take(positions)?;
+        crate::admit_column_bytes(positions.len(), &self.columns, "gathered frame bytes", |c| {
+            c.gather_bytes(positions.iter().copied())
+        })?;
         let columns: Vec<Column> = self.columns.iter().map(|c| c.take(positions)).collect::<Result<Vec<_>>>()?;
         Ok(self.same_schema(columns, index, 0))
     }
@@ -458,7 +489,10 @@ impl DataFrame {
         let end = end.max(start).min(self.height);
         let mut projected = self.select(names)?;
         if start != 0 || end != self.height {
-            projected.columns = projected.columns.iter().map(|c| c.slice(start, end)).collect();
+            let total = crate::sum_column_bytes(&projected.columns, |c| c.slice_bytes(start, end))
+                .saturating_add(self.index.slice_bytes(start, end));
+            crate::admit_bytes(end - start, total, "frame slice bytes")?;
+            projected.columns = projected.columns.iter().map(|c| c.slice(start, end)).collect::<Result<Vec<_>>>()?;
             projected.index = Arc::new(self.index.slice(start, end));
             projected.height = end - start;
         }
@@ -536,12 +570,21 @@ impl DataFrame {
                 columns.push(c.clone());
             }
         }
+        let mut cast_bytes = 0u128;
+        let mut resolved = Vec::with_capacity(mapping.len());
         for (name, dtype) in mapping {
             let pos = self
                 .column_pos(name)
                 .and_then(|i| data_pos[i])
                 .ok_or_else(|| VolasError::ColumnNotFound(name.clone()))?;
-            columns[pos] = columns[pos].cast(*dtype)?;
+            if columns[pos].dtype() != *dtype {
+                cast_bytes = cast_bytes.saturating_add(crate::dtype_storage_bytes(*dtype, self.height));
+            }
+            resolved.push((pos, *dtype));
+        }
+        crate::admit_bytes(self.height, cast_bytes, "cast frame bytes")?;
+        for (pos, dtype) in resolved {
+            columns[pos] = columns[pos].cast(dtype)?;
         }
         DataFrame::new_series(names, columns, (*self.index).clone())
     }

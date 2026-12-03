@@ -259,7 +259,7 @@ impl PyDataFrame {
                 declarations.push(canonical.clone());
             }
         }
-        self.maybe_compact();
+        self.maybe_compact()?;
         Ok(())
     }
 
@@ -354,11 +354,12 @@ impl PyDataFrame {
 
     /// After rows were added: once the physical rows reach the drop bound, drop the head
     /// down to the retention (amortized O(1) per row). No-op when unbounded.
-    pub(crate) fn maybe_compact(&mut self) {
-        let Some(w) = &self.window else { return };
+    pub(crate) fn maybe_compact(&mut self) -> PyResult<()> {
+        let Some(w) = &self.window else { return Ok(()) };
         if self.inner.height() >= w.bound {
-            self.compact(w.capacity);
+            self.compact(w.capacity)?;
         }
+        Ok(())
     }
 
     /// Keep the last `keep` rows. Every recursive column whose history starts in the
@@ -368,11 +369,9 @@ impl PyDataFrame {
     /// cursor and carried states move with the rows, `DataFrame::retain_tail`), and the
     /// checkpoint reads input rows only, so dropping never fails. A recursion whose
     /// checkpoint cannot be formed keeps none; recomputing it then raises.
-    fn compact(&mut self, keep: usize) {
+    fn compact(&mut self, keep: usize) -> PyResult<()> {
         let h = self.inner.height();
-        if keep >= h {
-            return;
-        }
+        debug_assert!(keep < h);
         let origin = self.inner.origin();
         let head = origin + (h - keep); // the absolute position of the first kept row
         for (name, resume, since) in self.inner.carried_histories() {
@@ -410,7 +409,7 @@ impl PyDataFrame {
             });
             self.inner.set_computed_checkpoint(&name, checkpoint);
         }
-        self.inner.compact_tail(keep, &Replayer);
+        self.inner.compact_tail(keep, &Replayer).map_err(pyerr)
     }
 
     /// A recursion the frame carries in a state whose history started before the frame's

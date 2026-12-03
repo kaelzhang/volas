@@ -380,7 +380,7 @@ fn schema_preserving_derivation_reuses_proof_and_coercion_retires_it() {
     let source = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![3, 4])], None).unwrap();
     let proof = FoldLayout::new(&source, |_| CombineOp::Sum).unwrap();
     assert!(proof.matches(&source.take(&[1]).unwrap()));
-    assert!(proof.matches(&source.slice_data(1, 2)));
+    assert!(proof.matches(&source.slice_data(1, 2).unwrap()));
     let target = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![0.])], None).unwrap();
     let converted = target.admit_data_rows(&source).unwrap();
     assert_eq!(converted.columns()[0].as_f64().unwrap(), &[3., 4.]);

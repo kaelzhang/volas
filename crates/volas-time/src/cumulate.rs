@@ -52,7 +52,7 @@ impl Cumulator {
             if !matches!(fine.index().kind(), IndexKind::Datetime(..)) {
                 return Err(VolasError::Value("cumulation target must have a DatetimeIndex".into()));
             }
-            cumulator.closed = Some(fine.slice_data(0, 0));
+            cumulator.closed = Some(fine.slice_data(0, 0)?);
         } else {
             cumulator.append_inner(fine, true)?;
         }
@@ -128,7 +128,7 @@ impl Cumulator {
         let closing = if last == 0 { None } else { Some(runs.aggregate(&raw, &self.spec, last, tz, materializing)?) };
         // The last run remains open (re-sent bars collapsed to the last one).
         let a = runs.starts[last];
-        let open = OpenPeriod::new(raw.slice_data(a, raw.height()))?;
+        let open = OpenPeriod::new(raw.slice_data(a, raw.height())?)?;
         let aggregate = PeriodAggregate::new(&open, &self.spec, self.tf, tz).ok();
 
         // Commit: one atomic append of the closed rows, then the open period.
@@ -164,7 +164,7 @@ impl Cumulator {
             // Release the unused target-bound plan after its boundary check.
             drop(push);
             let index = Index::new(None, IndexKind::Datetime(ts.to_vec().into(), tz.clone()))?.with_name(open.bars().index().name().map(String::from));
-            let columns = bars.columns().iter().map(|c| c.slice(0, 1)).collect();
+            let columns = bars.columns().iter().map(|c| c.slice(0, 1)).collect::<Result<Vec<_>>>()?;
             let next = OpenPeriod::new(DataFrame::new(bars.names().to_vec(), columns, Some(index))?)?;
             let next_aggregate = PeriodAggregate::from_bar(&timed, open.bars().index().name().map(String::from)).ok();
             match &mut self.closed {
@@ -538,7 +538,7 @@ mod tests {
 
         let mut cum = Cumulator::new(TimeFrame::Min5, AggSpec::ohlcv());
         for i in 0..df.height() {
-            cum.append(&df.slice_data(i, i + 1)).unwrap();
+            cum.append(&df.slice_data(i, i + 1).unwrap()).unwrap();
         }
         assert!(cum.frame().unwrap().equals(&one_shot));
     }
@@ -550,7 +550,7 @@ mod tests {
         assert_eq!(cum.frame().unwrap().height(), 0);
         assert!(cum.last().unwrap().is_none());
         // feed part of the first period: only an open period exists
-        cum.append(&sample().slice_data(0, 2)).unwrap();
+        cum.append(&sample().slice_data(0, 2).unwrap()).unwrap();
         assert!(cum.last().unwrap().is_some());
         assert_eq!(cum.frame().unwrap().height(), 1);
     }
@@ -612,8 +612,8 @@ mod tests {
     fn closed_periods_accumulate_across_calls() {
         let df = sample();
         let mut cum = Cumulator::new(TimeFrame::Min1, AggSpec::ohlcv());
-        cum.append(&df.slice_data(0, 3)).unwrap();
-        cum.append(&df.slice_data(3, 6)).unwrap();
+        cum.append(&df.slice_data(0, 3).unwrap()).unwrap();
+        cum.append(&df.slice_data(3, 6).unwrap()).unwrap();
         assert!(cum.frame().unwrap().equals(&cumulate(&df, TimeFrame::Min1, &AggSpec::ohlcv()).unwrap()));
     }
 

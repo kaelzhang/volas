@@ -515,9 +515,9 @@ pub(crate) fn render_frame(df: &DataFrame, col_pos: &[usize], opts: &DisplayOpts
     let (rows, truncated) = displayed_rows(n, opts.truncate);
 
     // Admit total materialized cell text across all displayed columns before
-    // building any column's cell vector (catches huge `na_rep` across columns).
-    let cell_bytes = col_pos.iter().fold(0u128, |sum, &j| {
-        sum.saturating_add(column_cell_bytes(&df.columns()[j], &rows, opts.na_rep))
+    // building any column's cell vector (catches huge `na_rep` and shared columns).
+    let cell_bytes = volas_core::sum_column_bytes(col_pos.iter().map(|&j| &df.columns()[j]), |c| {
+        column_cell_bytes(c, &rows, opts.na_rep)
     });
     volas_core::admit_bytes(rows.len(), cell_bytes, "rendered text bytes").map_err(crate::pyerr)?;
 
@@ -742,7 +742,11 @@ pub(crate) fn render_series(
 /// prints `dtype: object`), a volas Row is a typed record with no single dtype,
 /// so the footer never claims one.
 pub(crate) fn render_row(df: &DataFrame, footer: bool) -> PyResult<String> {
-    let labels: Vec<String> = df.names().to_vec();
+    volas_core::admit_column_bytes(df.width(), df.columns(), "rendered text bytes", |c| {
+        column_cell_bytes(c, &[0], NA_REPR)
+    })
+    .map_err(crate::pyerr)?;
+    let labels = df.names();
     // A uniform row formats its values in that one dtype (floats share decimals);
     // a mixed row formats each value in its own dtype.
     let first = df.columns().first().map(|c| c.dtype());
@@ -777,78 +781,192 @@ pub(crate) fn render_row(df: &DataFrame, footer: bool) -> PyResult<String> {
     } else {
         String::new()
     };
-    vertical_body(&labels, &values, "", &suffix)
+    vertical_body(labels, &values, "", &suffix)
 }
 
 // --- HTML (Jupyter) --------------------------------------------------------
 
-/// HTML-escape the five XML special characters.
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#x27;")
+/// Exact UTF-8 byte length after HTML-escaping the five XML special characters.
+fn html_escaped_len(s: &str) -> u128 {
+    let mut extra = 0u128;
+    for b in s.bytes() {
+        extra += match b {
+            b'&' => 4,
+            b'<' | b'>' => 3,
+            b'"' | b'\'' => 5,
+            _ => 0,
+        };
+    }
+    (s.len() as u128).saturating_add(extra)
+}
+
+/// Write `s` with XML special characters escaped directly into a pre-reserved buffer.
+fn push_html_escaped(out: &mut String, s: &str) {
+    let mut start = 0usize;
+    for (i, b) in s.bytes().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#x27;",
+            _ => continue,
+        };
+        out.push_str(&s[start..i]);
+        out.push_str(esc);
+        start = i + 1;
+    }
+    out.push_str(&s[start..]);
+}
+
+/// Lower bound on HTML-escaped cell bytes for `col` at `rows` before materializing.
+fn column_html_cell_bytes(col: &Column, rows: &[usize]) -> u128 {
+    const CELL_TAG_BYTES: u128 = 16; // "      <td></td>\n"
+    match col.view() {
+        ColumnView::Str(v, val) => {
+            let mut sum = 0u128;
+            for &i in rows {
+                let text = if val.is_valid(i) { v.get(i).trim_start() } else { NA_REPR };
+                sum = sum.saturating_add(html_escaped_len(text)).saturating_add(CELL_TAG_BYTES);
+            }
+            sum
+        }
+        _ => (rows.len() as u128).saturating_mul(CELL_TAG_BYTES + 1),
+    }
+}
+
+enum HtmlCol<'a> {
+    Str(&'a volas_core::StrBuffer, &'a volas_core::Validity),
+    Formatted(Vec<String>),
 }
 
 /// Render a frame as the Jupyter HTML table pandas emits (`_repr_html_`). Cell
 /// text uses the same per-column float / datetime formatting as the text table,
 /// but without the leading sign-space (HTML right-aligns via CSS).
 pub(crate) fn render_frame_html(df: &DataFrame) -> PyResult<String> {
+    const HTML_PREFIX: &str = "<div>\n<style scoped>\n    .dataframe tbody tr th:only-of-type {\n        vertical-align: middle;\n    }\n\n    .dataframe tbody tr th {\n        vertical-align: top;\n    }\n\n    .dataframe thead th {\n        text-align: right;\n    }\n</style>\n<table border=\"1\" class=\"dataframe\">\n  <thead>\n    <tr style=\"text-align: right;\">\n      <th></th>\n";
     let n = df.height();
-    let cols: Vec<usize> = (0..df.width()).collect();
+    let width = df.width();
     // Truncation in HTML mirrors the text repr (max_rows = 60, min_rows = 10).
     let truncate = repr_row_truncation(n);
     let (rows, truncated) = displayed_rows(n, truncate);
+    let pre_bytes = volas_core::sum_column_bytes(df.columns(), |c| column_html_cell_bytes(c, &rows));
+    volas_core::admit_bytes(rows.len(), pre_bytes, "rendered text bytes").map_err(crate::pyerr)?;
 
     let mut idx = index_cells(df.index(), &rows);
-    let mut body: Vec<Vec<String>> = cols
-        .iter()
-        .map(|&j| {
-            Ok(data_cells(&df.columns()[j], &rows, NA_REPR, None)?
-                .into_iter()
-                // strip the leading sign-space; HTML aligns via CSS, not padding
-                .map(|s| s.trim_start().to_string())
-                .collect())
-        })
-        .collect::<PyResult<_>>()?;
-    if truncated {
-        let k = truncate.unwrap().0.min(rows.len());
+    let mut body: Vec<HtmlCol<'_>> = Vec::with_capacity(width);
+    for col in df.columns() {
+        match col.view() {
+            ColumnView::Str(v, val) => body.push(HtmlCol::Str(v, val)),
+            _ => {
+                let cells = data_cells(col, &rows, NA_REPR, None)?
+                    .into_iter()
+                    // strip the leading sign-space; HTML aligns via CSS, not padding
+                    .map(|s| s.trim_start().to_string())
+                    .collect();
+                body.push(HtmlCol::Formatted(cells));
+            }
+        }
+    }
+    let ellipsis_at = truncated.then(|| truncate.unwrap().0.min(rows.len()));
+    if let Some(k) = ellipsis_at {
         idx.insert(k, "...".to_string());
         for col in &mut body {
-            col.insert(k, "...".to_string());
+            if let HtmlCol::Formatted(cells) = col {
+                cells.insert(k, "...".to_string());
+            }
         }
     }
 
-    let mut s = String::from(
-        "<div>\n<style scoped>\n    .dataframe tbody tr th:only-of-type {\n        vertical-align: middle;\n    }\n\n    .dataframe tbody tr th {\n        vertical-align: top;\n    }\n\n    .dataframe thead th {\n        text-align: right;\n    }\n</style>\n<table border=\"1\" class=\"dataframe\">\n  <thead>\n    <tr style=\"text-align: right;\">\n      <th></th>\n",
-    );
-    for &j in &cols {
-        s.push_str(&format!("      <th>{}</th>\n", html_escape(&df.names()[j])));
+    fn html_cell_text<'a>(
+        col: &'a HtmlCol<'a>,
+        rows: &[usize],
+        ellipsis_at: Option<usize>,
+        r: usize,
+    ) -> &'a str {
+        match col {
+            HtmlCol::Formatted(cells) => cells[r].as_str(),
+            HtmlCol::Str(v, val) => match ellipsis_at {
+                Some(k) if r == k => "...",
+                Some(k) if r > k => {
+                    let i = rows[r - 1];
+                    if val.is_valid(i) { v.get(i).trim_start() } else { NA_REPR }
+                }
+                _ => {
+                    let i = rows[r];
+                    if val.is_valid(i) { v.get(i).trim_start() } else { NA_REPR }
+                }
+            },
+        }
+    }
+
+    // Exact rendered HTML byte length before reserving the output buffer.
+    let mut total = HTML_PREFIX.len() as u128;
+    for name in df.names() {
+        total = total.saturating_add(16).saturating_add(html_escaped_len(name)); // "      <th>{}</th>\n"
+    }
+    total = total.saturating_add(10); // "    </tr>\n"
+    if let Some(name) = df.index().name() {
+        total = total
+            .saturating_add(25) // "    <tr>\n      <th></th>\n"
+            .saturating_add(html_escaped_len(name))
+            .saturating_add((width as u128).saturating_mul(16)) // "      <th></th>\n"
+            .saturating_add(10); // "    </tr>\n"
+    }
+    total = total.saturating_add(21); // "  </thead>\n  <tbody>\n"
+    for (r, label) in idx.iter().enumerate() {
+        total = total
+            .saturating_add(25) // "    <tr>\n      <th></th>\n"
+            .saturating_add(html_escaped_len(label))
+            .saturating_add(10); // "    </tr>\n"
+        for col in &body {
+            total = total
+                .saturating_add(16)
+                .saturating_add(html_escaped_len(html_cell_text(col, &rows, ellipsis_at, r)));
+        }
+    }
+    let footer = if truncated {
+        format!("<p>{n} rows × {width} columns</p>\n")
+    } else {
+        String::new()
+    };
+    total = total
+        .saturating_add(20) // "  </tbody>\n</table>\n"
+        .saturating_add(footer.len() as u128)
+        .saturating_add(6); // "</div>"
+
+    let mut s = admit_rendered_string(idx.len(), total)?;
+    s.push_str(HTML_PREFIX);
+    for name in df.names() {
+        s.push_str("      <th>");
+        push_html_escaped(&mut s, name);
+        s.push_str("</th>\n");
     }
     s.push_str("    </tr>\n");
     if let Some(name) = df.index().name() {
-        s.push_str(&format!("    <tr>\n      <th>{}</th>\n", html_escape(name)));
-        for _ in &cols {
+        s.push_str("    <tr>\n      <th>");
+        push_html_escaped(&mut s, name);
+        s.push_str("</th>\n");
+        for _ in 0..width {
             s.push_str("      <th></th>\n");
         }
         s.push_str("    </tr>\n");
     }
     s.push_str("  </thead>\n  <tbody>\n");
-    for r in 0..idx.len() {
-        s.push_str(&format!(
-            "    <tr>\n      <th>{}</th>\n",
-            html_escape(&idx[r])
-        ));
+    for (r, label) in idx.iter().enumerate() {
+        s.push_str("    <tr>\n      <th>");
+        push_html_escaped(&mut s, label);
+        s.push_str("</th>\n");
         for col in &body {
-            s.push_str(&format!("      <td>{}</td>\n", html_escape(&col[r])));
+            s.push_str("      <td>");
+            push_html_escaped(&mut s, html_cell_text(col, &rows, ellipsis_at, r));
+            s.push_str("</td>\n");
         }
         s.push_str("    </tr>\n");
     }
     s.push_str("  </tbody>\n</table>\n");
-    if truncated {
-        s.push_str(&format!("<p>{} rows × {} columns</p>\n", n, df.width()));
-    }
+    s.push_str(&footer);
     s.push_str("</div>");
+    debug_assert_eq!(s.len() as u128, total);
     Ok(s)
 }

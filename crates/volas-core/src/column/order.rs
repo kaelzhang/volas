@@ -5,9 +5,9 @@ use super::*;
 use super::fold::collect_with_spare;
 
 impl Column {
-    /// A contiguous `[start, end)` slice (a fresh buffer).
-    pub fn slice(&self, start: usize, end: usize) -> Column {
-        match self {
+    /// A contiguous `[start, end)` slice (a fresh buffer, admitting string bytes).
+    pub fn slice(&self, start: usize, end: usize) -> Result<Column> {
+        Ok(match self {
             Column { data: ColumnData::F64(v) } => Column { data: ColumnData::F64(v.slice(start, end)) },
             Column { data: ColumnData::F32(v) } => Column { data: ColumnData::F32(v.slice(start, end)) },
             Column { data: ColumnData::Bool(v, val) } => {
@@ -15,29 +15,30 @@ impl Column {
             }
             Column { data: ColumnData::I64(v, val) } => Column::i64_masked(v[start..end].to_vec(), val.slice(start, end)),
             Column { data: ColumnData::I32(v, val) } => Column::i32_masked(v[start..end].to_vec(), val.slice(start, end)),
-            Column { data: ColumnData::Str(v, val) } => Column { data: ColumnData::Str(v.slice(start, end), val.slice(start, end)) },
+            Column { data: ColumnData::Str(v, val) } => Column { data: ColumnData::Str(v.slice(start, end)?, val.slice(start, end)) },
             Column { data: ColumnData::Datetime(v) } => Column::datetime(v[start..end].to_vec()),
-        }
+        })
     }
 
     /// Live retention keeps float columns independently writable, with room for
     /// the next append cycle. Other dtypes already have ordinary owned slices.
-    pub(crate) fn slice_with_spare(&self, start: usize, end: usize, spare: usize) -> Column {
+    pub(crate) fn slice_with_spare(&self, start: usize, end: usize, spare: usize) -> Result<Column> {
         match self {
-            Column { data: ColumnData::F64(v) } => Column { data: ColumnData::F64(v.slice_with_spare(start, end, spare)) },
-            Column { data: ColumnData::F32(v) } => Column { data: ColumnData::F32(v.slice_with_spare(start, end, spare)) },
+            Column { data: ColumnData::F64(v) } => Ok(Column { data: ColumnData::F64(v.slice_with_spare(start, end, spare)) }),
+            Column { data: ColumnData::F32(v) } => Ok(Column { data: ColumnData::F32(v.slice_with_spare(start, end, spare)) }),
             _ => self.slice(start, end),
         }
     }
 
     /// Live compaction reuses unique bounded float allocations; other dtypes
     /// retain their ordinary independent slicing semantics.
-    pub(crate) fn compact_range(&mut self, start: usize, end: usize, spare: usize) {
+    pub(crate) fn compact_range(&mut self, start: usize, end: usize, spare: usize) -> Result<()> {
         match self {
             Column { data: ColumnData::F64(v) } => v.compact_range(start, end, spare),
             Column { data: ColumnData::F32(v) } => v.compact_range(start, end, spare),
-            _ => *self = self.slice(start, end),
+            _ => *self = self.slice(start, end)?,
         }
+        Ok(())
     }
 
     /// Gather the given positions into a new column (fancy indexing).
@@ -190,7 +191,7 @@ impl Column {
             Column { data: ColumnData::I64(v, val) } => group_by(len, |i| val.is_valid(i).then_some(v[i])),
             Column { data: ColumnData::I32(v, val) } => group_by(len, |i| val.is_valid(i).then_some(v[i] as i64)),
             Column { data: ColumnData::Bool(v, val) } => group_by(len, |i| val.is_valid(i).then_some(v[i] as i64)),
-            Column { data: ColumnData::Str(v, val) } => group_by(len, |i| val.is_valid(i).then(|| v.get(i).to_string())),
+            Column { data: ColumnData::Str(v, val) } => group_by(len, |i| val.is_valid(i).then(|| v.get(i))),
             Column { data: ColumnData::Datetime(v) } => group_by(len, |i| (v[i] != i64::MIN).then_some(v[i])),
         }
     }
@@ -230,7 +231,7 @@ impl Column {
 
     /// Order two **present** values at `a` / `b` (helper for [`argsort`](Self::argsort);
     /// floats are non-`NaN` here, so `partial_cmp` is total).
-    fn cmp_at(&self, a: usize, b: usize) -> Ordering {
+    pub(super) fn cmp_at(&self, a: usize, b: usize) -> Ordering {
         match self {
             Column { data: ColumnData::F64(v) } => v[a].partial_cmp(&v[b]).unwrap_or(Ordering::Equal),
             Column { data: ColumnData::F32(v) } => v[a].partial_cmp(&v[b]).unwrap_or(Ordering::Equal),
@@ -454,7 +455,7 @@ impl Column {
             return Err(VolasError::Shape("no last row to replace".into()));
         };
         if self.dtype() != src.dtype() {
-            let cell = src.slice(src_row, src_row + 1);
+            let cell = src.slice(src_row, src_row + 1)?;
             let converted = cell.convert_lossless(self.dtype()).map_err(|e| self.append_error(src, e))?;
             self.set_last_from_admitted(last, &converted, 0);
             return Ok(());

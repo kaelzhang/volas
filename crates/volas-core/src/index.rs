@@ -493,8 +493,22 @@ impl Index {
 
     /// A `[start, end)` slice, clamped to the available rows like frame slices.
     /// The name and a datetime timezone are preserved.
+    /// Byte footprint of materializing `[start, end)` of this index.
+    #[inline]
+    pub fn slice_bytes(&self, start: usize, end: usize) -> u128 {
+        let start = start.min(self.len());
+        let end = end.max(start).min(self.len());
+        match &self.kind {
+            IndexKind::Range { .. } | IndexKind::IntRange(_) => 0,
+            IndexKind::Int64(_) | IndexKind::Datetime(_, _) => ((end - start) as u128).saturating_mul(8),
+            IndexKind::Str(v) => v.slice_bytes(start, end),
+        }
+    }
+
     pub fn slice(&self, start: usize, end: usize) -> Index {
-        self.validated_slice(start, end).to_index(self.name.clone())
+        self.validated_slice(start, end)
+            .to_index(self.name.clone())
+            .expect("an index slice fits within the source index's admitted memory")
     }
 
     /// Gather the given positions (the name and a datetime tz are preserved).

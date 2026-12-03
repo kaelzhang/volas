@@ -134,7 +134,7 @@ fn one_pass(df: Frame<'_>, node: &Ast, marks: &[usize]) -> Option<WithAnchors> {
     let mut state = super::initial_state::initial_state_in(df, node, head)?;
     use super::prefix::Use::Preserve;
     // the head's values in front of the resumed rows, the last row after them
-    let head_frame = df.slice_data(0, head);
+    let head_frame = df.slice_data(0, head).ok()?;
     let head_values = crate::exec::execute_node(df.sliced(&head_frame), node.node()).ok()?;
     let mut values = Vec::with_capacity(h);
     values.extend(into_f64(head_values).ok()?);

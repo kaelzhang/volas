@@ -282,7 +282,7 @@ impl PyDataFrame {
         let col = match &self.window {
             Some(_) => {
                 let (start, len) = self.logical_range();
-                col.slice(start, start + len)
+                col.slice(start, start + len).map_err(pyerr)?
             }
             None => col,
         };

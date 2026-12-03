@@ -55,7 +55,7 @@ fn a_warmup_checkpoint_keeps_bounded_state_without_raw_columns() {
     let cp = capture(&df, &node, 2).unwrap();
     assert!(cp.state.is_some());
     assert!(cp.raw.is_empty());
-    let (got, next) = replay(&df.slice_data(2, 60), &node, &cp, 58, df.origin()).unwrap();
+    let (got, next) = replay(&df.slice_data(2, 60).unwrap(), &node, &cp, 58, df.origin()).unwrap();
     let full = execute(&df, &node).unwrap();
     assert_eq!(got.to_f64_vec().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         full.to_f64_vec().unwrap()[2..].iter().map(|v| v.to_bits()).collect::<Vec<_>>());
@@ -89,7 +89,7 @@ fn a_chain_declines_an_impossible_retained_span() {
 
 #[test]
 fn an_empty_history_has_no_terminal_states() {
-    let df = frame().slice_data(0, 0);
+    let df = frame().slice_data(0, 0).unwrap();
     let (values, after, before) = volas_directive::exec::execute_with_states(&df, &parse("ema:3").unwrap()).unwrap();
     assert_eq!(values.len(), 0);
     assert!(after.is_none() && before.is_none());
@@ -114,7 +114,7 @@ fn finite_warmup_checkpoints_retain_expression_inputs_for_replay() {
         let cp = capture(&df, &node, 2).unwrap();
         assert!(cp.state.is_none());
         assert!(!cp.raw.is_empty());
-        let (got, _) = replay(&df.slice_data(2, 60), &node, &cp, 58, df.origin()).unwrap();
+        let (got, _) = replay(&df.slice_data(2, 60).unwrap(), &node, &cp, 58, df.origin()).unwrap();
         let full = execute(&df, &node).unwrap();
         for i in 0..got.len() {
             let (a, b) = (got.get_f64(i), full.get_f64(i + 2));

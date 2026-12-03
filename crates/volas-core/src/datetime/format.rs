@@ -179,27 +179,170 @@ pub(super) fn number(c: Civil, code: char, seconds: i64) -> Option<(i64, usize, 
     ))
 }
 
+const UNPADDED_CODES: [char; 12] = ['y', 'g', 'm', 'd', 'H', 'I', 'M', 'S', 'j', 'V', 'U', 'W'];
+const VAR_SLOTS: usize = 23;
+
+/// Compact compile-time summary of token byte widths (stack-only, no extra heap
+/// allocation): `fixed_bytes` sums constant-width tokens while `counts` tallies
+/// each variable-width directive so [`Strftime::output_bytes`] is exact in O(1).
+struct OutputWidth {
+    fixed_bytes: u128,
+    min_bytes: u128,
+    var_mask: u32,
+    counts: [usize; VAR_SLOTS],
+    has_alternate: bool,
+}
+
+impl OutputWidth {
+    fn from_tokens(tokens: &[Token<'_>]) -> Self {
+        let mut width = Self {
+            fixed_bytes: 0,
+            min_bytes: 0,
+            var_mask: 0,
+            counts: [0; VAR_SLOTS],
+            has_alternate: false,
+        };
+        for token in tokens {
+            match *token {
+                Token::Literal(s) | Token::Space(s) => {
+                    let n = s.len() as u128;
+                    width.fixed_bytes = width.fixed_bytes.saturating_add(n);
+                    width.min_bytes = width.min_bytes.saturating_add(n);
+                }
+                Token::Field(spec) => {
+                    if spec.alternate {
+                        width.has_alternate = true;
+                        continue;
+                    }
+                    if let Some((slot, min)) = var_slot(spec) {
+                        width.var_mask |= 1u32 << slot;
+                        width.counts[slot] = width.counts[slot].saturating_add(1);
+                        width.min_bytes = width.min_bytes.saturating_add(min as u128);
+                    } else {
+                        let n = fixed_field_bytes(spec) as u128;
+                        width.fixed_bytes = width.fixed_bytes.saturating_add(n);
+                        width.min_bytes = width.min_bytes.saturating_add(n);
+                    }
+                }
+            }
+        }
+        width
+    }
+}
+
+fn var_slot(spec: Spec) -> Option<(usize, usize)> {
+    Some(match spec.code {
+        '+' => (0, 25),
+        'A' => (1, 6),
+        'B' => (2, 3),
+        'f' if spec.dot && spec.digits == 0 => (3, 0),
+        'f' if spec.pad == Some('-') => (4, 1),
+        'z' => (5 + spec.colons, 0),
+        'Z' => (9, 0),
+        's' => (10, 1),
+        c if spec.pad == Some('-') => {
+            let norm = match c {
+                'e' => 'd',
+                'k' => 'H',
+                'l' => 'I',
+                other => other,
+            };
+            let pos = UNPADDED_CODES.iter().position(|&k| k == norm)?;
+            (11 + pos, 1)
+        }
+        _ => return None,
+    })
+}
+
+fn fixed_field_bytes(spec: Spec) -> usize {
+    match spec.code {
+        'a' | 'b' | 'h' | 'j' => 3,
+        'p' | 'P' | 'C' => 2,
+        'Y' | 'G' => 4,
+        'f' => {
+            if spec.pad.is_some() {
+                9
+            } else {
+                usize::from(spec.dot) + if spec.digits == 0 { 6 } else { spec.digits }
+            }
+        }
+        'q' | 'w' | 'u' => 1,
+        _ => 2,
+    }
+}
+
 /// Format one instant's civil fields with Python's six-digit `%f` and its real
 /// UTC `%s`; all zone fields come from the value's retained rules.
 pub struct Strftime<'a> {
     fmt: &'a str,
     tokens: Option<Vec<Token<'a>>>,
-    min_bytes: u128,
+    width: OutputWidth,
 }
 
 impl<'a> Strftime<'a> {
     /// Compile once. Validation stays at the first non-NaT value, as on the scalar path.
     pub fn new(fmt: &'a str) -> Self {
         let tokens = tokens(fmt);
-        let min_bytes = tokens.as_deref().map_or(0, min_token_bytes);
-        Self { fmt, tokens, min_bytes }
+        let width = tokens
+            .as_deref()
+            .map_or_else(|| OutputWidth::from_tokens(&[]), OutputWidth::from_tokens);
+        Self { fmt, tokens, width }
     }
 
     /// Sound lower bound on UTF-8 bytes emitted for each formatted non-NaT instant
     /// when the format compiled cleanly (`None` for an invalid format).
     #[inline]
     pub fn min_output_bytes(&self) -> Option<u128> {
-        self.tokens.as_ref().map(|_| self.min_bytes)
+        (self.tokens.is_some() && !self.width.has_alternate).then_some(self.width.min_bytes)
+    }
+
+    /// Whether every non-NaT instant in any valid zone produces the same byte length.
+    #[inline]
+    pub fn is_fixed_width(&self) -> bool {
+        self.tokens.is_some() && !self.width.has_alternate && self.width.var_mask == 0
+    }
+
+    /// Exact UTF-8 byte length emitted for `(ns, tz)`, validating the format and
+    /// offset before any allocation.
+    pub fn output_bytes(&self, ns: i64, tz: &Tz) -> Result<u128> {
+        if ns == NAT {
+            return Ok(3);
+        }
+        let invalid = || VolasError::Value(format!("invalid strftime format {:?}", self.fmt));
+        if self.tokens.is_none() || self.width.has_alternate {
+            return Err(invalid());
+        }
+        let off = tz.offset_secs_at(ns);
+        if off.unsigned_abs() >= 86_400 {
+            return Err(invalid());
+        }
+        let mut total = self.width.fixed_bytes;
+        let mut mask = self.width.var_mask;
+        if mask == 0 {
+            return Ok(total);
+        }
+        let mut cached_wall: Option<Civil> = None;
+        let mut wall = || *cached_wall.get_or_insert_with(|| tz.wall(ns));
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let each: usize = match idx {
+                0 => 19 + fraction_len(ns.rem_euclid(1_000_000_000) as u32) + offset_len(off, 1),
+                1 => WEEKDAYS[wall().weekday() as usize].len(),
+                2 => MONTHS[wall().month() as usize - 1].len(),
+                3 => fraction_len(ns.rem_euclid(1_000_000_000) as u32),
+                4 => signed_digits_len(ns.rem_euclid(1_000_000_000)),
+                5..=8 => if tz.is_aware() { offset_len(off, idx - 5) } else { 0 },
+                9 => tz.zone_name_len_at(ns),
+                10 => signed_digits_len(ns.div_euclid(1_000_000_000)),
+                _ => {
+                    let (n, _, _) = number(wall(), UNPADDED_CODES[idx - 11], 0).unwrap();
+                    signed_digits_len(n)
+                }
+            };
+            total = total.saturating_add((self.width.counts[idx] as u128).saturating_mul(each as u128));
+        }
+        Ok(total)
     }
 
     /// Format one value with the shared compiled vocabulary.
@@ -210,32 +353,26 @@ impl<'a> Strftime<'a> {
     }
 
     /// Format one value into a caller-owned scratch string (cleared first), admitting
-    /// its lower-bound byte length against host memory before reserving.
+    /// its exact byte length against host memory before reserving.
     pub fn format_into(&self, ns: i64, tz: &Tz, out: &mut String) -> Result<()> {
         out.clear();
-        let fmt = self.fmt;
         if ns == NAT {
             out.push_str("NaT");
             return Ok(());
         }
-        let invalid = || VolasError::Value(format!("invalid strftime format {fmt:?}"));
-        let tokens = self.tokens.as_ref().ok_or_else(invalid)?;
-        let off = tz.offset_secs_at(ns);
-        if off.unsigned_abs() >= 86_400 {
-            return Err(invalid());
+        let exact = self.output_bytes(ns, tz)?;
+        crate::admit_bytes(1, exact, "strftime bytes")?;
+        let need = usize::try_from(exact).unwrap_or(usize::MAX);
+        if out.capacity() < need {
+            crate::reserve_row_storage(need, "strftime bytes", |n| out.try_reserve_exact(n))?;
         }
+        let tokens = self.tokens.as_ref().expect("validated by output_bytes");
+        let off = tz.offset_secs_at(ns);
         let wall = tz.wall(ns);
-        let reserve = self.min_bytes.max(fmt.len() as u128).saturating_add(16);
-        crate::admit_bytes(1, reserve, "strftime bytes")?;
-        let reserve = usize::try_from(reserve).unwrap_or(usize::MAX);
-        crate::reserve_row_storage(reserve, "strftime bytes", |n| out.try_reserve(n))?;
         for token in tokens {
             match token {
                 Token::Literal(s) | Token::Space(s) => out.push_str(s),
                 Token::Field(spec) => {
-                    if spec.alternate {
-                        return Err(invalid());
-                    }
                     if let Some((n, width, default_pad)) =
                         number(wall, spec.code, ns.div_euclid(1_000_000_000)).or_else(|| {
                             (spec.code == 'f' && spec.pad.is_some()).then_some((
@@ -287,43 +424,43 @@ impl<'a> Strftime<'a> {
                 }
             }
         }
+        debug_assert_eq!(out.len() as u128, exact);
         Ok(())
     }
 }
 
-fn min_token_bytes(tokens: &[Token<'_>]) -> u128 {
-    tokens.iter().fold(0u128, |bytes, token| {
-        let add: usize = match token {
-            Token::Literal(s) | Token::Space(s) => s.len(),
-            Token::Field(spec) => match spec.code {
-                '+' => 25,
-                'a' | 'b' | 'h' | 'B' => 3,
-                'A' => 6,
-                'p' | 'P' => 2,
-                'f' => {
-                    if spec.dot && spec.digits == 0 {
-                        0
-                    } else {
-                        usize::from(spec.dot)
-                            + match spec.pad {
-                                Some('-') => 1,
-                                Some(_) => 9,
-                                None if spec.digits == 0 => 6,
-                                None => spec.digits,
-                            }
-                    }
-                }
-                'z' | 'Z' => 0,
-                _ if spec.pad == Some('-') => 1,
-                'Y' | 'G' => 4,
-                'j' => 3,
-                'C' | 'y' | 'g' | 'm' | 'd' | 'e' | 'H' | 'k' | 'I' | 'l' | 'M' | 'S' | 'V'
-                | 'U' | 'W' => 2,
-                _ => 1,
-            },
-        };
-        bytes.saturating_add(add as u128)
-    })
+fn signed_digits_len(n: i64) -> usize {
+    let mut v = n.unsigned_abs();
+    let mut digits = 1usize;
+    while v >= 10 {
+        v /= 10;
+        digits += 1;
+    }
+    digits + usize::from(n < 0)
+}
+
+fn fraction_len(n: u32) -> usize {
+    if n == 0 {
+        0
+    } else if n.is_multiple_of(1_000_000) {
+        4
+    } else if n.is_multiple_of(1_000) {
+        7
+    } else {
+        10
+    }
+}
+
+fn offset_len(off: i32, colons: usize) -> usize {
+    if colons == 3 {
+        return 3;
+    }
+    let has_colon = usize::from(colons > 0);
+    let mut len = 5 + has_colon;
+    if colons == 2 || !off.unsigned_abs().is_multiple_of(60) {
+        len += 2 + has_colon;
+    }
+    len
 }
 
 /// Decimal scratch includes the sign in its width, keeping the original padding

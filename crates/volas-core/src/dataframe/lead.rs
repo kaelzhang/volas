@@ -67,7 +67,7 @@ impl Lead {
 
     /// The rows the lead keeps of column `name`, if it holds the column.
     pub(super) fn rows_of(&self, name: &str) -> Option<Column> {
-        self.column(name).map(|column| column.slice(self.from, self.to))
+        self.column(name).map(|column| column.slice(self.from, self.to).expect("admitted lead column"))
     }
 
     /// How many rows the lead keeps.
@@ -86,7 +86,7 @@ impl Lead {
     /// frame reads it).
     fn tail(&self, name: &str, n: usize, dtype: crate::DType) -> Column {
         match self.column(name) {
-            Some(c) => c.slice(self.to - n, self.to),
+            Some(c) => c.slice(self.to - n, self.to).expect("admitted lead column"),
             None => Column::na_of(dtype, n),
         }
     }
@@ -110,7 +110,11 @@ impl Lead {
         if 2 * rows >= self.height {
             return Some(Lead { from, ..self.clone() });
         }
-        let columns = self.columns.iter().map(|c| c.as_ref().map(|c| c.slice(from, self.to))).collect();
+        let columns = self
+            .columns
+            .iter()
+            .map(|c| c.as_ref().map(|c| c.slice(from, self.to).expect("admitted lead column")))
+            .collect();
         Some(Lead { columns, height: rows, from: 0, to: rows, ..self.clone() })
     }
 
@@ -136,9 +140,13 @@ impl DataFrame {
 
     /// Raw inputs precede the cached suffix: copy each input's adjacent lead and
     /// visible rows together. Every column still has its own COW range and NaN fact.
-    pub(super) fn copy_float_prefix_rows(&self, start: usize, end: usize, raw: usize, lead_rows: usize) -> (Vec<Column>, Lead) {
+    pub(super) fn copy_float_prefix_rows(&self, start: usize, end: usize, raw: usize, lead_rows: usize) -> Result<(Vec<Column>, Lead)> {
         let rows = end - start;
-        let mut values = Vec::with_capacity(rows * self.width() + lead_rows * raw);
+        let total = rows
+            .checked_mul(self.width())
+            .and_then(|v| lead_rows.checked_mul(raw).and_then(|l| v.checked_add(l)))
+            .ok_or_else(|| crate::capacity::reservation_error(rows, "float slab values"))?;
+        let mut values = crate::reserve_rows::<f64>(total, "float slab values")?;
         for (i, col) in self.columns.iter().enumerate() {
             let from = if i < raw { start - lead_rows } else { start };
             values.extend_from_slice(&col.as_f64().expect("checked floats")[from..end]);
@@ -161,7 +169,7 @@ impl DataFrame {
             history.push((i < raw).then(|| buffer(from..from + lead_rows)));
         }
         let lead = Lead { name_to_idx: Arc::clone(&self.name_to_idx), columns: history, height: lead_rows, from: 0, to: lead_rows };
-        (columns, lead)
+        Ok((columns, lead))
     }
 
     /// Finish the bounded copied slab, preserving the visible prefix and adding only
@@ -201,7 +209,7 @@ impl DataFrame {
     /// `computed`: the rows they read before it (see the module docs), taken from this
     /// frame's rows before `start`, then its own lead. `None` when no column reads
     /// before it.
-    pub(super) fn lead_before(&self, start: usize, computed: &SeededHashMap<Arc<str>, ComputedMeta>) -> Option<Lead> {
+    pub(super) fn lead_before(&self, start: usize, computed: &SeededHashMap<Arc<str>, ComputedMeta>) -> Result<Option<Lead>> {
         let first = self.origin + start;
         let wanted = wanted(computed, first);
         let own = wanted.min(start);
@@ -213,7 +221,7 @@ impl DataFrame {
             0
         };
         if own + older + raw_older == 0 {
-            return None;
+            return Ok(None);
         }
         let data_count = self.width().saturating_sub(computed.len());
         // When every raw column precedes the cached suffix, its count and the
@@ -227,14 +235,17 @@ impl DataFrame {
         if older == 0 && raw_older == 0 && 2 * own >= self.height {
             // most of this frame's rows: share its buffers rather than copy them
             let columns = self.columns.iter().enumerate().map(|(i, c)| data(i).then(|| c.clone())).collect();
-            return Some(Lead { name_to_idx, columns, height: self.height, from: start - own, to: start });
+            return Ok(Some(Lead { name_to_idx, columns, height: self.height, from: start - own, to: start }));
         }
         if older == 0 && raw_older == 0 && data_count > 1
             && self.columns.iter().all(|col| matches!(col, Column { data: ColumnData::F64(_) }))
         {
             // One bounded copy for the raw float lead, not a separate Vec and Arc
             // per column. The visible columns remain independent value copies.
-            let mut values = Vec::with_capacity(own * data_count);
+            let total = own
+                .checked_mul(data_count)
+                .ok_or_else(|| crate::capacity::reservation_error(own, "float lead values"))?;
+            let mut values = crate::reserve_rows::<f64>(total, "float lead values")?;
             for (i, col) in self.columns.iter().enumerate() {
                 if data(i) {
                     values.extend_from_slice(&col.as_f64().expect("checked floats")[start - own..start]);
@@ -251,33 +262,34 @@ impl DataFrame {
                     Column { data: ColumnData::F64(buffer) }
                 })
             }).collect();
-            return Some(Lead { name_to_idx, columns, height: own, from: 0, to: own });
+            return Ok(Some(Lead { name_to_idx, columns, height: own, from: 0, to: own }));
         }
         let before_held = self.origin - held;
         let columns = self
             .columns
             .iter()
             .enumerate()
-            .map(|(i, col)| {
-                data(i).then(|| {
-                    let own_rows = col.slice(start - own, start);
-                    let with_lead = match &self.lead {
-                        Some(lead) if older > 0 => lead.tail(&self.names[i], older, col.dtype()).join_lossless(&own_rows)
-                            .expect("checked when the column was written"),
-                        _ => own_rows,
-                    };
-                    if raw_older > 0 {
-                        self.raw_checkpoint_prefix(&self.names[i], before_held - raw_older, before_held, with_lead.dtype())
-                            .join_lossless(&with_lead)
-                            .expect("checked when the column was written")
-                    } else {
-                        with_lead
-                    }
-                })
+            .map(|(i, col)| -> Result<Option<Column>> {
+                if !data(i) {
+                    return Ok(None);
+                }
+                let own_rows = col.slice(start - own, start)?;
+                let with_lead = match &self.lead {
+                    Some(lead) if older > 0 => lead.tail(&self.names[i], older, col.dtype()).join_lossless(&own_rows)
+                        .expect("checked when the column was written"),
+                    _ => own_rows,
+                };
+                Ok(Some(if raw_older > 0 {
+                    self.raw_checkpoint_prefix(&self.names[i], before_held - raw_older, before_held, with_lead.dtype())
+                        .join_lossless(&with_lead)
+                        .expect("checked when the column was written")
+                } else {
+                    with_lead
+                }))
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         let len = own + older + raw_older;
-        Some(Lead { name_to_idx, columns, height: len, from: 0, to: len })
+        Ok(Some(Lead { name_to_idx, columns, height: len, from: 0, to: len }))
     }
 
     /// The lead trimmed to what the cached columns read now — after the set of cached
@@ -413,7 +425,7 @@ impl DataFrame {
         match best {
             Some((raw_start, held)) => {
                 let take_from = need_from.max(raw_start);
-                let tail = held.slice(take_from - raw_start, before_held - raw_start);
+                let tail = held.slice(take_from - raw_start, before_held - raw_start).expect("admitted checkpoint column");
                 if take_from > need_from {
                     let mut padded = Column::na_of(tail.dtype(), take_from - need_from);
                     padded.append(&tail).expect("same dtype");

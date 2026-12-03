@@ -197,7 +197,51 @@ impl Column {
                     n,
                     (0..n).map(|i| self.is_valid(i)),
                 );
-                Ok(Column::str_masked(self.to_string_vec(), validity))
+                let mut builder = crate::strbuf::StrBufferBuilder::try_with_total(n, n as u128)?;
+                let mut scratch = String::new();
+                use std::fmt::Write as _;
+                match self {
+                    Column { data: ColumnData::F64(v) } => {
+                        for &x in v.iter() {
+                            scratch.clear();
+                            let _ = write!(scratch, "{x}");
+                            builder.try_push(&scratch)?;
+                        }
+                    }
+                    Column { data: ColumnData::F32(v) } => {
+                        for &x in v.iter() {
+                            scratch.clear();
+                            let _ = write!(scratch, "{x}");
+                            builder.try_push(&scratch)?;
+                        }
+                    }
+                    Column { data: ColumnData::I64(v, _) } => {
+                        for &x in v.iter() {
+                            scratch.clear();
+                            let _ = write!(scratch, "{x}");
+                            builder.try_push(&scratch)?;
+                        }
+                    }
+                    Column { data: ColumnData::I32(v, _) } => {
+                        for &x in v.iter() {
+                            scratch.clear();
+                            let _ = write!(scratch, "{x}");
+                            builder.try_push(&scratch)?;
+                        }
+                    }
+                    Column { data: ColumnData::Bool(v, _) } => {
+                        for &b in v.iter() {
+                            builder.try_push(if b { "True" } else { "False" })?;
+                        }
+                    }
+                    Column { data: ColumnData::Datetime(v) } => {
+                        for &ns in v.iter() {
+                            builder.try_push(&datetime::format_ns(ns))?;
+                        }
+                    }
+                    Column { data: ColumnData::Str(..) } => unreachable!("same-dtype returned above"), // LCOV_EXCL_LINE
+                }
+                Ok(Column { data: ColumnData::Str(builder.finish(), validity) })
             }
             DType::Datetime => self.to_datetime(),
         }

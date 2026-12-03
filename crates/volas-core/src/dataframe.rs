@@ -449,7 +449,7 @@ impl DataFrame {
         let col = self.column(&name)?;
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
-        Ok(Series::from_frame_parts(Some(name), col.slice(start, end), Arc::new(self.index.slice(start, end))))
+        Ok(Series::from_frame_parts(Some(name), col.slice(start, end)?, Arc::new(self.index.slice(start, end))))
     }
 
     /// Add a new column or replace an existing one (must match `height`, unless

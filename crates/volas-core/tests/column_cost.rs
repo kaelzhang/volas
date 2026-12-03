@@ -80,7 +80,7 @@ fn ordinary_string_gather_keeps_first_append_capacity() {
     let source = Column::str(vec!["bar".into(); n]);
     let idx: Vec<_> = (0..n).collect();
     let groups: Vec<Vec<_>> = (0..n).map(|i| vec![i]).collect();
-    let bar = source.slice(0, 1);
+    let bar = source.slice(0, 1).unwrap();
     for mut out in [source.take(&idx).unwrap(), volas_core::RowGroups::new(&groups, source.len()).unwrap().reduce(&source, volas_core::CombineOp::Replace).unwrap()] {
         let (_, calls, bytes) = measure(|| out.append(&bar).unwrap());
         assert_eq!(out.len(), n + 1);

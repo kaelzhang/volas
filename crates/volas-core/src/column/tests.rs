@@ -16,7 +16,7 @@ fn datetime_column_basics() {
     assert_eq!(c.as_datetime().unwrap(), &[10, 20, 30]);
     assert_eq!(c.get_f64(1), 20.0);
     assert_eq!(c.to_f64_vec().unwrap(), vec![10.0, 20.0, 30.0]);
-    assert_eq!(c.slice(1, 3), Column::datetime(vec![20, 30]));
+    assert_eq!(c.slice(1, 3).unwrap(), Column::datetime(vec![20, 30]));
     assert_eq!(c.take(&[2, 0]).unwrap(), Column::datetime(vec![30, 10]));
 }
 
@@ -200,7 +200,7 @@ fn per_variant_get_slice_take() {
 
     // slice / take across Bool / I64 / Str
     assert_eq!(
-        Column::bool(vec![true, false, true]).slice(1, 3),
+        Column::bool(vec![true, false, true]).slice(1, 3).unwrap(),
         Column::bool(vec![false, true])
     );
     assert_eq!(
@@ -212,7 +212,7 @@ fn per_variant_get_slice_take() {
         Column::str(vec!["b".into(), "c".into()])
     );
     assert_eq!(
-        Column::str(vec!["a".into(), "b".into()]).slice(0, 1),
+        Column::str(vec!["a".into(), "b".into()]).slice(0, 1).unwrap(),
         Column::str(vec!["a".into()])
     );
 
@@ -584,7 +584,7 @@ fn f32_i32_columns() {
     assert_eq!((f.dtype(), i.dtype(), f.len()), (DType::F32, DType::I32, 3));
     assert_eq!(f.to_f64_vec().unwrap(), vec![1.5, 2.5, 3.5]);
     assert_eq!(i.get_f64(0), 3.0);
-    assert_eq!(f.slice(0, 2), Column::f32(vec![1.5, 2.5]));
+    assert_eq!(f.slice(0, 2).unwrap(), Column::f32(vec![1.5, 2.5]));
     assert_eq!(i.take(&[2, 0]).unwrap(), Column::i32(vec![4, 3]));
     assert_eq!(Column::i64(vec![1, 2]).to_f32_vec(), vec![1.0_f32, 2.0]);
     assert_eq!(i.to_string_vec(), vec!["3", "1", "4"]);
@@ -669,7 +669,7 @@ fn f32_i32_columns() {
     // remaining f32/i32 arms (both directions of slice/take, the other reductions,
     // sub/mul kernels through the trait, bool->i32, append/append_na)
     assert_eq!(f.get_f64(0), 1.5);
-    assert_eq!(i.slice(1, 3), Column::i32(vec![1, 4]));
+    assert_eq!(i.slice(1, 3).unwrap(), Column::i32(vec![1, 4]));
     assert_eq!(f.take(&[2, 0]).unwrap(), Column::f32(vec![3.5, 1.5]));
     assert_eq!(f.to_string_vec(), vec!["1.5", "2.5", "3.5"]);
     assert_eq!(f.prod().unwrap(), F32(13.125));

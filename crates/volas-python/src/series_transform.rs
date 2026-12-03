@@ -19,7 +19,7 @@ impl PySeries {
     /// A missing cell is False (NA is not "in" anything).
     pub(crate) fn isin(&self, values: &Bound<'_, PyAny>) -> PyResult<PySeries> {
         let probe = pyany_to_column(values)?;
-        let keys: std::collections::HashSet<String> =
+        let keys: volas_core::SeededHashSet<CellKey<'_>> =
             (0..probe.len()).filter_map(|i| cell_key(&probe, i)).collect();
         let out: Vec<bool> = (0..self.inner.len())
             .map(|i| cell_key(self.inner.data(), i).is_some_and(|k| keys.contains(&k)))
@@ -231,7 +231,7 @@ impl PySeries {
     ///     Series: a new series of the same length.
     #[pyo3(signature = (n = 1))]
     pub(crate) fn shift(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PySeries> {
-        col_to_series(&self.inner, self.inner.data().shift(n))
+        col_to_series(&self.inner, self.inner.data().shift(n).map_err(pyerr)?)
     }
 
     /// Discrete difference ``x[i] - x[i-n]`` (equivalent to ``s - s.shift(n)``).

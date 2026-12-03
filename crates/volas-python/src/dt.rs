@@ -73,7 +73,14 @@ impl PyDt {
 
     /// A str calendar-name column.
     fn map_str(&self, f: impl Fn(&Civil) -> &'static str) -> PyResult<PySeries> {
-        self.wrap(Column::str_from_options(self.map_civil(|c| f(c).to_string())))
+        let ns = self.ns();
+        let buf = volas_core::StrBuffer::try_from_slices(ns.iter().map(|&x| {
+            if x == datetime::NAT { "" } else { f(&Tz::DATETIME_COLUMN.civil(x)) }
+        }))
+        .map_err(pyerr)?;
+        let validity = Validity::from_valid_iter(ns.len(), ns.iter().map(|&x| x != datetime::NAT));
+        let col = Column::from_str_buffer(buf, validity).map_err(pyerr)?;
+        self.wrap(col)
     }
 
     /// An int64 sub-second component column, read from the instant itself.
@@ -231,23 +238,36 @@ impl PyDt {
         let ns = self.ns();
         let n = ns.len();
         let present = ns.iter().filter(|&&x| x != datetime::NAT).count();
-        let min_total = if present > 0 {
-            formatter
-                .min_output_bytes()
-                .map_or(0, |row| (present as u128).saturating_mul(row))
-        } else {
+        let total_bytes = if present == 0 {
             0
+        } else if formatter.is_fixed_width() {
+            let sample = ns.iter().copied().find(|&x| x != datetime::NAT).unwrap();
+            let per_row = formatter
+                .output_bytes(sample, &Tz::DATETIME_COLUMN)
+                .map_err(pyerr)?;
+            (present as u128).saturating_mul(per_row)
+        } else {
+            let mut sum = 0u128;
+            for &instant in ns {
+                if instant != datetime::NAT {
+                    let each = formatter
+                        .output_bytes(instant, &Tz::DATETIME_COLUMN)
+                        .map_err(pyerr)?;
+                    sum = sum.saturating_add(each);
+                }
+            }
+            sum
         };
-        let mut builder = StrBufferBuilder::try_with_total(n, min_total).map_err(pyerr)?;
+        let mut builder = StrBufferBuilder::try_with_total(n, total_bytes).map_err(pyerr)?;
         let mut scratch = String::new();
         for &instant in ns {
             if instant == datetime::NAT {
-                builder.try_push("").map_err(pyerr)?;
+                builder.push("");
             } else {
                 formatter
                     .format_into(instant, &Tz::DATETIME_COLUMN, &mut scratch)
                     .map_err(pyerr)?;
-                builder.try_push(&scratch).map_err(pyerr)?;
+                builder.push(&scratch);
             }
         }
         let validity = Validity::from_valid_iter(n, ns.iter().map(|&x| x != datetime::NAT));

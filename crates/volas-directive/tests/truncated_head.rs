@@ -51,20 +51,20 @@ fn a_replay_over_a_frame_missing_the_rows_it_reads_declines() {
         let cp = capture(&df, &node, CUT).unwrap_or_else(|| panic!("{text}: no checkpoint"));
         // every lead shorter than the rows it reads: declined, never a wrong column
         for lead in 0..need {
-            let short = df.slice_data(CUT - lead, ROWS);
+            let short = df.slice_data(CUT - lead, ROWS).unwrap();
             if let Some((got, _)) = replay(&short, &node, &cp, short.height(), df.origin()) {
                 assert_eq!(bits(&got), whole[CUT..], "{text}: a replay with {lead} of {need} lead rows");
                 panic!("{text}: a replay with {lead} of {need} lead rows must decline");
             }
         }
         // the rows it reads: exact, and so is the replay continued from its checkpoint
-        let held = df.slice_data(CUT - need, ROWS);
+        let held = df.slice_data(CUT - need, ROWS).unwrap();
         let (got, next) = replay(&held, &node, &cp, held.height(), df.origin()).unwrap_or_else(|| panic!("{text}: declined with its lead"));
         assert_eq!(bits(&got), whole[CUT..], "{text}");
         assert_eq!(next.at, ROWS - 1);
         let mid = CUT + 17;
         let (head, cp2) = replay(&held, &node, &cp, mid - (CUT - need), df.origin()).unwrap();
-        let (tail, _) = replay(&df.slice_data(mid - need, ROWS), &node, &cp2, ROWS - (mid - need), df.origin()).unwrap();
+        let (tail, _) = replay(&df.slice_data(mid - need, ROWS).unwrap(), &node, &cp2, ROWS - (mid - need), df.origin()).unwrap();
         let joined: Vec<_> = bits(&head).into_iter().chain(bits(&tail)).collect();
         assert_eq!(joined, whole[CUT..], "{text}: chained");
     }
@@ -79,7 +79,7 @@ fn a_resume_over_a_frame_missing_the_rows_it_reads_declines() {
         let whole = bits(&execute(&df, &node).unwrap());
         let state = initial_state(&df, &node, CUT).unwrap_or_else(|| panic!("{text}: no state"));
         for lead in 0..=need {
-            let part = df.slice_data(CUT - lead, ROWS);
+            let part = df.slice_data(CUT - lead, ROWS).unwrap();
             let rows = execute_resume(&part, &node, &state, lead, part.height(), 0);
             let mut next = state.clone();
             let one = execute_resume_step(&part, &node, &state, (lead, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default());
@@ -113,7 +113,7 @@ fn a_history_starting_at_the_frame_is_continued_from_its_first_rows() {
             assert_eq!(bits(&got), whole[from..], "{text} from {from}");
         }
         // the same rows as a slice that is its own history: its origin is where it starts
-        let own = df.slice_data(CUT, ROWS);
+        let own = df.slice_data(CUT, ROWS).unwrap();
         let alone = bits(&execute(&own, &node).unwrap());
         for from in 1..=lookback(&node) + 2 {
             let Some(state) = initial_state(&own, &node, from) else { continue };
@@ -132,7 +132,7 @@ fn a_replay_over_no_rows_keeps_the_directives_dtype() {
         let node = parse(text).unwrap();
         assert_eq!(execute(&df, &node).unwrap().dtype(), dtype, "{text}");
         let cp = capture(&df, &node, CUT).unwrap();
-        let rest = df.slice_data(CUT - operands(text), ROWS);
+        let rest = df.slice_data(CUT - operands(text), ROWS).unwrap();
         let (none, same) = replay(&rest, &node, &cp, operands(text), df.origin()).unwrap();
         assert_eq!((none.len(), none.dtype(), same.at), (0, dtype, cp.at), "{text}");
     }
@@ -149,13 +149,13 @@ fn a_checkpoint_of_an_empty_or_later_history_is_none() {
         df.set_computed("ema:5", std::sync::Arc::new((*node).clone()), volas_directive::lookback::reach(&node)).unwrap();
         df
     };
-    let empty = cached(&frame().slice_data(0, 0));
+    let empty = cached(&frame().slice_data(0, 0).unwrap());
     for at in [0, 1, 7] {
         assert_eq!(volas_directive::checkpoint_at(&empty, "ema:5", at), None, "an empty frame, row {at}");
     }
     assert_eq!(volas_directive::states_at(&empty, "ema:5", 0), None);
     // a history that starts at absolute row 40: no checkpoint as of a row before it
-    let later = cached(&frame().slice_data(CUT, ROWS));
+    let later = cached(&frame().slice_data(CUT, ROWS).unwrap());
     assert_eq!(later.origin(), CUT);
     for at in [0, CUT - 2, CUT - 1] {
         assert_eq!(volas_directive::checkpoint_at(&later, "ema:5", at), None, "row {at} before the history");

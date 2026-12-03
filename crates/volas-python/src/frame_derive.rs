@@ -70,10 +70,10 @@ impl RowSel {
 impl Fresh<'_> {
     /// The visible rows `[a, b)` as the contiguous selection of the physical frame (its
     /// hidden margin, if any, serving as the lead).
-    pub(crate) fn contiguous(&self, a: usize, b: usize) -> DataFrame {
+    pub(crate) fn contiguous(&self, a: usize, b: usize) -> PyResult<DataFrame> {
         let (start, len) = self.range();
         let (a, b) = (a.min(len), b.max(a).min(len));
-        self.physical().rows(start + a, start + b, &Replayer)
+        self.physical().rows(start + a, start + b, &Replayer).map_err(pyerr)
     }
 }
 
@@ -84,7 +84,7 @@ impl PyDataFrame {
     pub(crate) fn derive_rows(&self, view: &Fresh, sel: &RowSel) -> PyResult<PyDataFrame> {
         let range = sel.range();
         let inner = match (range, sel) {
-            (Some((a, b)), _) => view.contiguous(a, b),
+            (Some((a, b)), _) => view.contiguous(a, b)?,
             (None, RowSel::Stride(stride)) => {
                 let (first, len, step) = stride.parts();
                 let physical = RowStride::new(view.range().0 + first, len, step);

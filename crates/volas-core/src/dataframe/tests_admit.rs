@@ -60,13 +60,14 @@ fn every_dtype_replaces_its_last_cell() {
     assert_eq!(df.height(), 3);
     for (name, col) in df.names().iter().zip(df.columns()) {
         let want = &src.columns()[src.column_pos(name).unwrap()];
-        assert!(col.slice(2, 3).equals(want), "{name}");
+        assert!(col.slice(2, 3).unwrap().equals(want), "{name}");
     }
     // the rows before are untouched
     assert!(df
         .column("str")
         .unwrap()
         .slice(0, 2)
+        .unwrap()
         .equals(&Column::str(vec!["s0".into(), "s1".into()])));
 }
 
@@ -472,7 +473,7 @@ fn refolding_the_forming_row_is_the_period_reduce() {
     )
     .unwrap();
     let before = snapshot(&df);
-    df.check_refold(1, &period, &period.slice_data(2, 3), &ops).unwrap();
+    df.check_refold(1, &period, &period.slice_data(2, 3).unwrap(), &ops).unwrap();
     assert_eq!(snapshot(&df), before); // float / NaN validation leaves cells and cache states alone
     df.refold_forming_row(1, &period, &ops).unwrap();
     assert_eq!(df.column("first").unwrap().get_f64(1), 4.0);

@@ -119,7 +119,7 @@ mod tests {
         let raw = volas_core::Checkpoint {
             at: 1023, state: None,
             raw: ["close", "p"].into_iter()
-                .map(|name| (name.into(), df.column(name).unwrap().slice(0, 1024))).collect(),
+                .map(|name| (name.into(), df.column(name).unwrap().slice(0, 1024).unwrap())).collect(),
         };
         let (_, next) = super::super::history::replay(&df, &node, &raw, 1100, df.origin()).unwrap();
         let (values, _) = super::super::history::replay(&df, &node, &next, df.height(), df.origin()).unwrap();

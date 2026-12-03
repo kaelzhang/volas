@@ -30,7 +30,7 @@ fn first_append_after_materialization_retains_live_capacity() {
         let fine = DataFrame::new(vec!["v".into()], vec![col], Some(Index::new(None, volas_core::IndexKind::Datetime(
             (0..n).map(|i| i as i64 * 60_000_000_000).collect(), Tz::Utc,
         )).unwrap())).unwrap();
-        let bar = DataFrame::new(vec!["v".into()], vec![fine.columns()[0].slice(0, 1)],
+        let bar = DataFrame::new(vec!["v".into()], vec![fine.columns()[0].slice(0, 1).unwrap()],
             Some(Index::new(None, volas_core::IndexKind::Datetime(vec![n as i64 * 60_000_000_000].into(), Tz::Utc)).unwrap())).unwrap();
         let mut out = cumulate(&fine, TimeFrame::Min1, &AggSpec::ohlcv()).unwrap();
         let (_, calls, bytes) = measure(|| out.append(&bar).unwrap());

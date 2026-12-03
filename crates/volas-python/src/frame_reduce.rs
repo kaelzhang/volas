@@ -142,10 +142,10 @@ impl PyDataFrame {
             .columns()
             .iter()
             .map(|c| {
-                let mut seen = std::collections::HashSet::new();
+                let mut seen = volas_core::SeededHashSet::default();
                 (0..c.len())
                     .filter_map(|i| crate::series::cell_key(c, i))
-                    .filter(|k| seen.insert(k.clone()))
+                    .filter(|&k| seen.insert(k))
                     .count() as i64
             })
             .collect();

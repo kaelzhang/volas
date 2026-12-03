@@ -454,6 +454,13 @@ impl CastTarget {
         }
     }
 
+    pub(crate) fn target_dtype(self) -> DType {
+        match self {
+            Self::Datetime(_) => DType::Datetime,
+            Self::DType(dt) => dt,
+        }
+    }
+
     pub(crate) fn cast(self, col: &Column) -> PyResult<Column> {
         match self {
             Self::Datetime(unit) => match col.view() {

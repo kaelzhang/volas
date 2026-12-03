@@ -212,10 +212,44 @@ impl StrBuffer {
         self.iter().map(String::from).collect()
     }
 
-    /// A contiguous sub-range `[start, end)` as a fresh `StrBuffer` (re-packs the
-    /// bytes; `Buffer` borrowing of a sub-span is a future refinement).
-    pub fn slice(&self, start: usize, end: usize) -> StrBuffer {
-        (start..end).map(|i| self.get(i)).collect()
+    /// Exact offset + UTF-8 byte footprint of this buffer.
+    #[inline]
+    pub fn storage_bytes(&self) -> u128 {
+        (self.offsets.len() as u128)
+            .saturating_mul(std::mem::size_of::<i64>() as u128)
+            .saturating_add(self.data.len() as u128)
+    }
+
+    /// Exact offset + UTF-8 byte footprint of materializing `[start, end)`.
+    #[inline]
+    pub fn slice_bytes(&self, start: usize, end: usize) -> u128 {
+        let off = self.offsets.as_slice();
+        let count = end - start;
+        ((count as u128).saturating_add(1))
+            .saturating_mul(std::mem::size_of::<i64>() as u128)
+            .saturating_add((off[end] - off[start]) as u128)
+    }
+
+    /// Pointer identity of the backing offset/data buffers for deduplicating
+    /// shared columns during frame-wide admission checks.
+    #[inline]
+    pub(crate) fn identity(&self) -> (usize, usize, usize) {
+        (self.offsets.as_ptr() as usize, self.data.as_ptr() as usize, self.len())
+    }
+
+    /// A contiguous sub-range `[start, end)` as a fresh `StrBuffer`, admitting
+    /// total offset + UTF-8 bytes against host memory before reserving.
+    pub fn slice(&self, start: usize, end: usize) -> Result<StrBuffer> {
+        let off = self.offsets.as_slice();
+        let count = end - start;
+        let base = off[start];
+        let byte_start = base as usize;
+        let byte_end = off[end] as usize;
+        let data_bytes = (byte_end - byte_start) as u128;
+        let mut builder = StrBufferBuilder::try_with_total(count, data_bytes)?;
+        builder.data.extend_from_slice(&self.data.as_slice()[byte_start..byte_end]);
+        builder.offsets.extend(off[start + 1..=end].iter().map(|&o| o - base));
+        Ok(builder.finish())
     }
 
     /// Reserve `rows` more cells of `bytes` more payload; with `replaces`, the last
@@ -345,7 +379,7 @@ impl<'a> StrCells<'a> {
         self.len().checked_sub(1).map(|i| self.get(i))
     }
 
-    pub(crate) fn iter(self) -> impl Iterator<Item = &'a str> {
+    pub(crate) fn iter(self) -> impl ExactSizeIterator<Item = &'a str> + Clone {
         (0..self.len()).map(move |i| self.get(i))
     }
 }
@@ -487,7 +521,7 @@ mod tests {
         let rebuilt =
             StrBuffer::try_from_buffers(offsets.clone(), data.clone(), &Validity::dense()).unwrap();
         assert_eq!(rebuilt, sb);
-        assert_eq!(rebuilt.slice(1, 2), StrBuffer::from_vec(vec!["z".into()]));
+        assert_eq!(rebuilt.slice(1, 2).unwrap(), StrBuffer::from_vec(vec!["z".into()]));
     }
 
     #[test]

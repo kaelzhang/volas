@@ -257,7 +257,7 @@ mod tests {
         .unwrap();
         df.set_computed("m", directive(), reach(2)).unwrap();
         df.set_computed_states("m", Some(vec![1.0, 2.0]), Some(vec![0.5]));
-        df.rows(4, 8, &NoReplay)
+        df.rows(4, 8, &NoReplay).unwrap()
     }
 
     /// The directive layer's admission, for a directive of these tests: any words or checkpoint.

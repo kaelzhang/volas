@@ -62,6 +62,17 @@ impl PyRow {
 
     /// The row as a typed `{column: value}` dict (pandas `Series.to_dict`).
     pub(crate) fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let mut total_bytes = volas_core::sum_column_bytes(self.inner.columns(), |col| match col.view() {
+            volas_core::ColumnView::Str(v, val) if val.is_valid(0) => v.get(0).len() as u128,
+            _ => 0,
+        });
+        let entry_overhead = (std::mem::size_of::<usize>() * 4) as u128;
+        for name in self.inner.names() {
+            total_bytes = total_bytes
+                .saturating_add(name.len() as u128)
+                .saturating_add(entry_overhead);
+        }
+        volas_core::admit_bytes(self.inner.width(), total_bytes, "row dict bytes").map_err(pyerr)?;
         let d = PyDict::new(py);
         for (name, col) in self.inner.names().iter().zip(self.inner.columns()) {
             d.set_item(name, scalar_to_py(py, col, 0)?)?;

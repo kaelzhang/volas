@@ -97,7 +97,7 @@ fn convert(col: &Column, start: usize, end: usize) -> Result<Cow<'_, [f64]>> {
     if (start, end) == (0, col.len()) {
         return Ok(Cow::Owned(indicator_f64_values(col)?));
     }
-    let rows = col.slice(start, end);
+    let rows = col.slice(start, end)?;
     Ok(Cow::Owned(indicator_f64_values(&rows)?))
 }
 
@@ -295,11 +295,16 @@ impl<'a> Operands<'a> {
     }
 
     /// The frame an `@` operand is evaluated over: the frame, or its window's rows.
-    fn operand_frame(&self) -> Frame<'_> {
+    fn operand_frame(&self) -> Result<Frame<'_>> {
         if self.whole() {
-            return self.df;
+            return Ok(self.df);
         }
-        self.df.sliced(self.window.get_or_init(|| self.df.slice_data(self.start, self.end)))
+        if let Some(window) = self.window.get() {
+            return Ok(self.df.sliced(window));
+        }
+        let window = self.df.slice_data(self.start, self.end)?;
+        let _ = self.window.set(window);
+        Ok(self.df.sliced(self.window.get().expect("just initialized")))
     }
 
     /// The input at `slot`, resolved on its first read by `resolve`; a failed read is
@@ -327,7 +332,7 @@ impl<'a> Operands<'a> {
                 self.read_column(col, offset + self.start, offset + self.end)
             },
             Some(node) => {
-                let col = execute_node(self.operand_frame(), node)?;
+                let col = execute_node(self.operand_frame()?, node)?;
                 Ok(Read::prepared(Cow::Owned(indicator_f64_values(&col)?), col.known_input_fact()))
             }
             None => self.column_read(slot, default),
@@ -395,7 +400,7 @@ impl<'a> Operands<'a> {
                 let read = self.read(slot, || {
                     let node = operand(self.series, slot)
                         .ok_or_else(|| VolasError::Value("a boolean series argument is required".into()))?;
-                    let col = execute_node(self.operand_frame(), node)?;
+                    let col = execute_node(self.operand_frame()?, node)?;
                     require_numeric(&col)?;
                     // Truth only distinguishes zero from nonzero, so even an int64
                     // outside the arithmetic f64 domain converts without losing truth.

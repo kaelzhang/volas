@@ -133,7 +133,7 @@ fn compare_str_scalar_and_check_writes_string_atomicity() {
             CellWrite { col: 0, rows: vec![1], values: Column::str(vec!["q".into()]) },
         ])
         .unwrap();
-    let after = batch.data_row_after(1);
+    let after = batch.data_row_after(1).unwrap();
     assert!(after.column("s").unwrap().equals(&Column::str(vec!["q".into()])));
     batch.land();
     assert!(df.column("s").unwrap().equals(&Column::str(vec!["p".into(), "q".into()])));
@@ -199,4 +199,181 @@ fn strftime_min_output_bytes_is_sound_across_format_tokens() {
     f.format_into(NAT, &Tz::DATETIME_COLUMN, &mut out).unwrap();
     assert_eq!(out, "NaT");
     assert!(Strftime::new("%Q").min_output_bytes().is_none());
+}
+
+#[test]
+fn strftime_output_bytes_is_exact_and_admits_variable_directives() {
+    let fixed_specs = [
+        "%F %T",
+        "%Y-%m-%d %H:%M:%S %C %y %G %g %a %b %h %p %P %w %u %q %.3f %.6f %.9f %f %0f %e %k %l %% %n %t",
+        "%-Y %-G %-C",
+    ];
+    for fmt in fixed_specs {
+        assert!(Strftime::new(fmt).is_fixed_width(), "expected fixed-width: {fmt}");
+    }
+    let var_specs = [
+        "%.f", "%-f", "%z", "%:z", "%::z", "%:::z", "%Z", "%B", "%A", "%+", "%s",
+        "%-m", "%-d", "%-H", "%-I", "%-M", "%-S", "%-j", "%-V", "%-U", "%-W", "%-y", "%-g",
+        "%-e", "%-k", "%-l",
+    ];
+    for fmt in var_specs {
+        assert!(!Strftime::new(fmt).is_fixed_width(), "expected variable-width: {fmt}");
+    }
+
+    let zones = [
+        Tz::Naive,
+        Tz::Utc,
+        Tz::Offset(0),
+        Tz::Offset(3600),
+        Tz::Offset(-18_000),
+        Tz::Offset(5 * 3600 + 30 * 60),
+        Tz::Offset(3661),
+        Tz::parse("America/New_York").unwrap(),
+        Tz::parse("Asia/Shanghai").unwrap(),
+    ];
+    let stamps = [
+        NAT,
+        0,
+        -1_000_000_000,
+        -1,
+        1_704_067_200_000_000_000, // 2024-01-01 00:00:00
+        1_704_067_200_120_000_000, // millis
+        1_704_067_200_123_450_000, // micros
+        1_704_067_200_123_456_789, // nanos
+        1_715_778_605_000_000_000, // May (3-char month), mid-day, single-digit sec
+        1_726_358_400_000_000_000, // September (9-char month), Saturday
+        946_684_800_000_000_000,   // 2000-01-01 (single-digit %y = 0)
+    ];
+    let combined = "%+ | %Y-%m-%d %H:%M:%S %.f %-f %z %:z %::z %:::z %Z %B %A %s \
+                    %-m %-d %-H %-I %-M %-S %-j %-V %-U %-W %-y %-g %-e %-k %-l";
+    let compiled = Strftime::new(combined);
+    let mut out = String::new();
+    for tz in &zones {
+        for &ns in &stamps {
+            let exact = compiled.output_bytes(ns, tz).unwrap();
+            compiled.format_into(ns, tz, &mut out).unwrap();
+            assert_eq!(out.len() as u128, exact, "tz={tz:?} ns={ns} out={out:?}");
+        }
+    }
+    for fmt in fixed_specs.into_iter().chain(var_specs) {
+        let f = Strftime::new(fmt);
+        for &ns in &[NAT, 0, 1_704_067_200_123_456_789] {
+            let exact = f.output_bytes(ns, &zones[7]).unwrap();
+            f.format_into(ns, &zones[7], &mut out).unwrap();
+            assert_eq!(out.len() as u128, exact, "fmt={fmt} ns={ns} out={out:?}");
+        }
+    }
+    assert!(Strftime::new("%Q").output_bytes(0, &Tz::Utc).is_err());
+    assert!(Strftime::new("%#z").output_bytes(0, &Tz::Utc).is_err());
+}
+
+#[test]
+fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
+    use volas_core::{
+        admit_column_bytes, dtype_storage_bytes, index::RowStride, sum_column_bytes, DType, Replay,
+    };
+    struct NoReplay;
+    impl Replay for NoReplay {
+        fn boundary(&self, _: &DataFrame, _: &str, _: usize) -> Option<volas_core::Checkpoint> {
+            None
+        }
+        fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> Option<(Vec<f64>, Option<Vec<f64>>)> {
+            None
+        }
+    }
+
+    // ColumnIdentity distinguishes inline Bitmap bits for <= 64 rows.
+    let m1 = Column::i64_with(vec![1, 2], Validity::from_valid_iter(2, [true, false])).unwrap();
+    let m2 = Column::i64_with(vec![1, 2], Validity::from_valid_iter(2, [false, true])).unwrap();
+    assert_ne!(m1.storage_identity(), m2.storage_identity());
+    assert_eq!(m1.storage_identity(), m1.clone().storage_identity());
+
+    // Exact byte estimators across dtypes and shift / fill / cummax / cast.
+    let s = Column::str_from_options([Some("alpha".into()), None, Some("beta".into())]);
+    assert_eq!(s.shift(1).unwrap().storage_bytes(), s.shift_bytes(1));
+    assert_eq!(s.shift(-1).unwrap().storage_bytes(), s.shift_bytes(-1));
+    assert_eq!(s.shift(0).unwrap().storage_bytes(), s.shift_bytes(0));
+    assert_eq!(s.shift(5).unwrap().storage_bytes(), s.shift_bytes(5));
+    assert_eq!(s.slice(1, 3).unwrap().storage_bytes(), s.slice_bytes(1, 3));
+    assert_eq!(s.fill_dir(true).unwrap().storage_bytes(), s.fill_dir_bytes(true));
+    assert_eq!(s.fill_dir(false).unwrap().storage_bytes(), s.fill_dir_bytes(false));
+    assert_eq!(s.cummax().unwrap().storage_bytes(), s.cum_extreme_bytes(true));
+    assert_eq!(s.cummin().unwrap().storage_bytes(), s.cum_extreme_bytes(false));
+    assert_eq!(s.take(&[1, 0]).unwrap().storage_bytes(), s.gather_bytes([1, 0].into_iter()));
+    assert!(s.gather_bytes([2, 0].into_iter()) >= s.take(&[2, 0]).unwrap().storage_bytes());
+    assert!(dtype_storage_bytes(DType::F64, 10) == 80);
+    assert!(dtype_storage_bytes(DType::F32, 10) == 40);
+    assert!(dtype_storage_bytes(DType::Bool, 10) == 10);
+    assert!(dtype_storage_bytes(DType::Utf8, 10) > 80);
+
+    // Streaming Column::cast(DType::Utf8) across every dtype + missing cells.
+    let f_cast = Column::f64(vec![1.5, f64::NAN]).cast(DType::Utf8).unwrap();
+    assert!(f_cast.is_valid(0) && !f_cast.is_valid(1));
+    assert_eq!(f_cast.str_at(0).unwrap(), "1.5");
+    let i_cast = m1.cast(DType::Utf8).unwrap();
+    assert!(i_cast.is_valid(0) && !i_cast.is_valid(1));
+    assert_eq!(i_cast.str_at(0).unwrap(), "1");
+    let b_cast = Column::bool_with(vec![true, false], Validity::from_valid_iter(2, [true, false]))
+        .unwrap()
+        .cast(DType::Utf8)
+        .unwrap();
+    assert_eq!(b_cast.str_at(0).unwrap(), "True");
+    assert!(!b_cast.is_valid(1));
+    let dt_cast = Column::datetime(vec![0, NAT]).cast(DType::Utf8).unwrap();
+    assert!(dt_cast.is_valid(0) && !dt_cast.is_valid(1));
+    assert_eq!(s.cast(DType::Utf8).unwrap(), s);
+
+    // Oversized shared-column DataFrame operations refuse before allocating.
+    let big = "x".repeat(4_000_000);
+    let cols_n = ((host_memory() / (2 * big.len() as u64)) + 4) as usize;
+    let shared = Column::str(vec![big.clone(); 3]);
+    let names: Vec<String> = (0..cols_n).map(|j| format!("c{j}")).collect();
+    let cols: Vec<Column> = vec![shared; cols_n];
+    assert!(sum_column_bytes(&cols, Column::storage_bytes) > u128::from(host_memory()));
+    assert!(matches!(
+        admit_column_bytes(3, &cols, "shared frame", Column::storage_bytes),
+        Err(VolasError::Memory(_))
+    ));
+
+    let mut df = DataFrame::new(names.clone(), cols, None).unwrap();
+    assert!(matches!(df.rows(0, 2, &NoReplay), Err(VolasError::Memory(_))));
+    assert!(matches!(df.view_rows(0, 2), Err(VolasError::Memory(_))));
+    assert!(matches!(df.slice_data(0, 2), Err(VolasError::Memory(_))));
+    assert!(matches!(df.data_rows(0, 2), Err(VolasError::Memory(_))));
+    assert!(matches!(df.retain_tail(2, &NoReplay), Err(VolasError::Memory(_))));
+    assert!(matches!(df.compact_tail(2, &NoReplay), Err(VolasError::Memory(_))));
+    assert!(matches!(df.take(&[1, 0]), Err(VolasError::Memory(_))));
+    assert!(matches!(df.take_data(&[1, 0]), Err(VolasError::Memory(_))));
+    assert!(matches!(
+        df.take_data_stride(RowStride::new(1, 2, -1)),
+        Err(VolasError::Memory(_))
+    ));
+    assert!(matches!(df.project(&names, 0, 2), Err(VolasError::Memory(_))));
+
+    // Multi-column check_writes on shared columns refuses before rebuilding any column.
+    let one = Column::str(vec!["y".into()]);
+    let writes: Vec<CellWrite> = (0..cols_n)
+        .map(|col| CellWrite { col, rows: vec![0], values: one.clone() })
+        .collect();
+    assert!(matches!(df.check_writes(writes), Err(VolasError::Memory(_))));
+
+    // Multi-row unsorted duplicate check_writes on a small Str column preserves exact last-write-wins.
+    let mut small = DataFrame::new(
+        vec!["s".into()],
+        vec![Column::str(vec!["aa".into(), "bbb".into(), "cccc".into()])],
+        None,
+    )
+    .unwrap();
+    let batch = small
+        .check_writes(vec![CellWrite {
+            col: 0,
+            rows: vec![2, 0, 2],
+            values: Column::str(vec!["first".into(), "zero".into(), "last".into()]),
+        }])
+        .unwrap();
+    batch.land();
+    assert!(small
+        .column("s")
+        .unwrap()
+        .equals(&Column::str(vec!["zero".into(), "bbb".into(), "last".into()])));
 }

@@ -339,8 +339,7 @@ impl Column {
             return true;
         }
         let op = if increasing { CmpOp::Ge } else { CmpOp::Le };
-        let ok = self.slice(1, n).compare(&self.slice(0, n - 1), op).expect("a column compares with itself");
-        ok.as_bool().expect("compare yields bool").iter().all(|&b| b)
+        (1..n).all(|i| op.matches(self.cmp_at(i, i - 1)))
     }
 
     /// Three-valued logical `and` / `or` / `xor` (pandas `&` / `|` / `^`), Kleene

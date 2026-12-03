@@ -182,7 +182,7 @@ impl Replayed<'_> {
             Some(cp) => crate::exec::replay_live(&self.rows, h.node, &cp, end, h.since)?,
             None => {
                 let start = h.since.checked_sub(self.rows.origin())?;
-                let prefix = self.rows.slice_data(start, end);
+                let prefix = self.rows.slice_data(start, end).ok()?;
                 crate::exec::execute_with_states(&prefix, h.node).ok()?
             }
         };
@@ -221,7 +221,7 @@ impl Replayed<'_> {
                     let k = stop + 1 - h.since;
                     let df = match h.since.checked_sub(self.rows.origin())? {
                         _ if h.df.origin() == h.since => std::borrow::Cow::Borrowed(h.df),
-                        skip => std::borrow::Cow::Owned(self.rows.slice_data(skip, skip + k)),
+                        skip => std::borrow::Cow::Owned(self.rows.slice_data(skip, skip + k).ok()?),
                     };
                     let state = crate::exec_resume::prefix::seal(df.as_ref().into(), h.node, k);
                     crate::exec::checkpoint(&df, h.node, state, k, true)?
@@ -288,15 +288,15 @@ mod cache_policy_tests {
             let source = closes(1700, origin);
             for text in ["ma:20", "close>ma:20", "ma:20@(roc:2)"] {
                 let node = crate::parse(text).unwrap();
-                let mut cached = source.slice_data(0, 1600);
+                let mut cached = source.slice_data(0, 1600).unwrap();
                 let (column, state, before, anchors) = crate::exec::execute_for_cache(&cached, &node).unwrap();
                 assert!(anchors.is_empty());
                 cached.set_column(text, column).unwrap();
                 cached.set_computed(text, std::sync::Arc::new((*node).clone()), crate::lookback::reach(&node)).unwrap();
                 cached.set_computed_states(text, state, before);
-                let mut part = cached.rows(600, 1600, &Replayer);
+                let mut part = cached.rows(600, 1600, &Replayer).unwrap();
                 let carried = part.computed_resume_state(text).unwrap().0.to_vec();
-                let rows = DataFrame::new(vec!["close".into()], vec![source.column("close").unwrap().slice(1600, 1700)], None).unwrap();
+                let rows = DataFrame::new(vec!["close".into()], vec![source.column("close").unwrap().slice(1600, 1700).unwrap()], None).unwrap();
                 part.append(&rows).unwrap();
                 let (tail, next) = crate::exec::execute_resume(&part, &node, &carried, 1000, part.height(), part.origin()).unwrap();
                 let expected = crate::execute(&source, &node).unwrap().to_f64_vec().unwrap();

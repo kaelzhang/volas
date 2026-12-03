@@ -221,11 +221,11 @@ fn evaluate(df: &DataFrame, node: &Ast, marks: &[usize], seal: bool) -> volas_co
 
 /// The chain of `node` as of `df`'s row `end - 1`.
 pub(super) fn capture(df: &DataFrame, node: &Ast, end: usize) -> Option<Vec<f64>> {
-    with_states(&df.slice_data(0, end.min(df.height())), node).ok()?.1
+    with_states(&df.slice_data(0, end.min(df.height())).ok()?, node).ok()?.1
 }
 
 pub(super) fn seal(df: &DataFrame, node: &Ast, end: usize) -> Option<Vec<f64>> {
-    evaluate(&df.slice_data(0, end), node, &[], true).ok()?.1
+    evaluate(&df.slice_data(0, end).ok()?, node, &[], true).ok()?.1
 }
 
 pub(super) fn live(node: &Ast, words: &[f64]) -> Option<Vec<f64>> {
@@ -263,7 +263,7 @@ pub(super) fn resume(
     let (new, held) = (end - from, from.min(l));
     let needed = plan.input_span.min((df.origin() + from).saturating_sub(since));
     if held < needed { return None; }
-    let win = df.slice_data(from - held, end);
+    let win = df.slice_data(from - held, end).ok()?;
     let mut slots = Vec::with_capacity(plan.nodes.len());
     let next_l = (l + new).min(plan.span);
     let mut next = vec![next_l as f64];
@@ -282,7 +282,7 @@ pub(super) fn resume(
         return None;
     }
     let top = crate::exec::execute_node(Frame::with_slots(&win, &slots), &plan.top).ok()?;
-    Some((top.slice(held, held + new), next))
+    Some((top.slice(held, held + new).ok()?, next))
 }
 
 /// One row, directly from node states and scalar plan operands. The published scalar
