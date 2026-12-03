@@ -168,6 +168,8 @@ def test_an_early_chain_cursor_remains_valid_at_its_own_boundary():
     ('kcw:3,2,1', [1, 3]),
     ('natr:2', [1]),
     ('ppo:3,4,1', [-2, -1]),
+    ('ppo:2,3,6', [-2, -1]),
+    ('ppo:1,5,7', [-2, -1]),
 ])
 def test_a_recursive_ratio_refuses_malformed_checkpoint_scales(directive, scales):
     df = frame(directive)
@@ -225,3 +227,41 @@ def test_a_maximum_scale_trix_scale_switch_row_is_exact():
     back.append(one_more(df))
     got = back['trix:3'].to_numpy()[-1]
     assert got == float('inf')
+
+
+def test_adaptive_ppo_refuses_dual_or_pre_seed_decay_scale():
+    kama_df = frame('ppo:2,3,6')
+    kama_words = words_of(kama_df)
+    kama_len = int(kama_words[0])
+    # Fast stage is KAMA(2): [seen, kama, sum, comp, prior(4)] (8 words); slow KAMA(3) starts next.
+    kama_slow_start = HEADER + 8
+    kama_slow_decay = HEADER + kama_len - 1
+    assert kama_words[kama_slow_start] == 4.0 and kama_words[kama_slow_decay] == 0.0
+    kama_pre_seed = kama_words.copy()
+    kama_pre_seed[kama_slow_start] = 1.0
+    kama_pre_seed[kama_slow_decay] = 512.0
+    with pytest.raises(ValueError, match=f'{NOT_OWN}: "state" of the cached column'):
+        volas_rs._unpickle(tampered(kama_df, kama_pre_seed))
+
+    df = frame('ppo:1,5,7')
+    words = words_of(df)
+    kernel_len = int(words[0])
+    # Fast stage is EMA(1) (4 words); slow stage is MAMA: [seen, core(59), mama, fama, phase, scale, prior(34)].
+    slow_start = HEADER + 4
+    mama_scale = slow_start + 1 + 62
+    slow_decay = HEADER + kernel_len - 1
+    assert words[slow_start] == 33.0 and words[mama_scale] == 0.0 and words[slow_decay] == 0.0
+
+    # Conflicting dual scale: DecayScale != 0 with MamaState.scale != 0.
+    dual = words.copy()
+    dual[mama_scale] = -64.0
+    dual[slow_decay] = 512.0
+    with pytest.raises(ValueError, match=f'{NOT_OWN}: "state" of the cached column'):
+        volas_rs._unpickle(tampered(df, dual))
+
+    # Nonzero DecayScale before MAMA has seeded.
+    pre_seed = words.copy()
+    pre_seed[slow_start] = 5.0
+    pre_seed[slow_decay] = 512.0
+    with pytest.raises(ValueError, match=f'{NOT_OWN}: "state" of the cached column'):
+        volas_rs._unpickle(tampered(df, pre_seed))

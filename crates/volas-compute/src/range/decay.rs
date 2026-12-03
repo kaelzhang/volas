@@ -132,6 +132,19 @@ impl DecayScale {
         }
     }
 
+    /// Convert a value stored at `2^shift_bits` physical units into this decay scale.
+    #[inline]
+    pub(crate) fn convert_shifted(self, value: f64, shift_bits: i32) -> f64 {
+        let delta = self.0 + shift_bits;
+        if delta == 0 || value == 0.0 || !value.is_finite() {
+            value
+        } else {
+            #[cfg(test)]
+            tests::count_work(1);
+            shift(value, delta)
+        }
+    }
+
     pub(crate) fn wide(self, value: f64) -> Wide {
         Wide::new(value, -self.0)
     }
@@ -346,5 +359,27 @@ mod tests {
         out.clear();
         let (next, ops) = run_counted(8, || trix_resume(&trix_close, 3, n, &trix_state, &mut out));
         assert!(next.is_some() && out == [f64::INFINITY] && ops == 3);
+    }
+
+    #[test]
+    fn adaptive_ppo_scale_shifts_stay_bounded_in_work() {
+        let mut kama_data = vec![1.0, 2.0, 2.0];
+        kama_data.resize(1500, 0.0);
+        let kama_ppo = RecursivePpo::new(2, 3, 6).unwrap();
+        let (kama_vals, kama_ops) = run_counted(200, || kama_ppo.pass(&kama_data, 0, false, &mut ()));
+        assert!((*kama_vals.last().unwrap() - -40.24044773025634).abs() < 1e-11 && kama_ops > 0);
+
+        // Wide seed window where endpoint / 1-bar differences overflow on the seed bar.
+        let wide_kama = RecursivePpo::new(1, 2, 6).unwrap();
+        assert!(wide_kama.state(&[-1e308, 1e308, 0.0], 0).is_some());
+
+        let mut mama_data = vec![1.0; 40];
+        mama_data.resize(1600, 0.0);
+        mama_data.push(1.0);
+        let mama_ppo = RecursivePpo::new(1, 5, 7).unwrap();
+        let (mama_vals, mama_ops) = run_counted(4000, || mama_ppo.pass(&mama_data, 0, false, &mut ()));
+        assert_eq!(mama_vals[mama_vals.len() - 2], -100.0);
+        assert_eq!(mama_vals[mama_vals.len() - 1], 100.0);
+        assert!(mama_ops > 0);
     }
 }
