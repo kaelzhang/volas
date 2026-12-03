@@ -114,8 +114,8 @@ thread_local! {
     /// the bound [`Ast`] is bit-identical — and `df.exec` re-parses on every call, so a
     /// repeated directive in a hot loop skips both tokenizing **and** binding/validation
     /// (the whole per-exec validation cost) and shares one `Rc<Ast>` with no deep clone.
-    /// FxHash (not SipHash): the keys are internal, non-adversarial directive strings —
-    /// the same trust level as `name_to_idx` — and the per-bar refresh hits this memo.
+    /// FxHash (unseeded): safe here only because the memo is bounded to
+    /// `MEMO_MAX_ENTRIES` (512), so collisions have no quadratic amplification.
     static PARSE_CACHE: RefCell<Memo> = RefCell::new(Memo {
         rng: 0x9E37_79B9_7F4A_7C15,
         ..Memo::default()

@@ -15,6 +15,8 @@ pub mod error;
 #[doc(hidden)]
 pub mod float;
 pub mod fxhash;
+pub mod seeded_hash;
+pub use seeded_hash::{SeededHashBuilder, SeededHashMap, SeededHashSet};
 mod host;
 pub use host::host_memory;
 pub mod index;
