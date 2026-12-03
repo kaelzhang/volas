@@ -6,17 +6,19 @@ use arrow_array::types::*;
 use arrow_array::{Array, ArrayRef, OffsetSizeTrait};
 use arrow_schema::{ArrowError, DataType, TimeUnit};
 use crate::budget::mask_bytes;
+use crate::refused;
 use crate::rows::{cell, dtype, valid};
 use volas_core::{datetime, decimal, Buffer, Column, StrBufferBuilder, Validity};
 
 /// A column to be written into owned storage from its chunks (one per batch), planned
 /// before anything is allocated: its cells and, for a string column, the bytes of text
 /// its present cells hold — a dictionary's keys each copy their value, so that total
-/// is bounded by no memory the input holds.
+/// is bounded by no memory the input holds, nor by the address space: it is counted
+/// exactly, in `u128` (fewer than 2^64 cells of fewer than 2^64 bytes each).
 pub(crate) struct Owned<'a> {
     src: &'a [ArrayRef],
     len: usize,
-    text: usize,
+    text: u128,
 }
 
 impl<'a> Owned<'a> {
@@ -45,7 +47,7 @@ impl<'a> Owned<'a> {
             DataType::Float32 => 4 * len,
             DataType::Int32 => 4 * len + mask,
             DataType::Boolean => len + mask,
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => 8 * (len + 1) + self.text as u128 + mask,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => 8 * (len + 1) + self.text + mask,
             _ => 8 * len + mask, // every other integer widens to `i64`
         }
     }
@@ -56,9 +58,8 @@ impl<'a> Owned<'a> {
 }
 
 /// The text a string column's present cells hold, read from its offsets once they are
-/// checked (in range, monotonic) — nothing is decoded. Saturates: a total past what an
-/// address space holds is past every budget.
-fn string_bytes<O: OffsetSizeTrait>(src: &[ArrayRef]) -> Result<usize, ArrowError> {
+/// checked (in range, monotonic) — nothing is decoded.
+fn string_bytes<O: OffsetSizeTrait>(src: &[ArrayRef]) -> Result<u128, ArrowError> {
     for s in src {
         let mut leaf = s;
         while matches!(leaf.data_type(), DataType::Dictionary(..)) {
@@ -79,26 +80,25 @@ fn string_bytes<O: OffsetSizeTrait>(src: &[ArrayRef]) -> Result<usize, ArrowErro
             return Err(ArrowError::InvalidArgumentError("string offsets are not monotonic".into()));
         }
     }
-    let mut bytes = 0usize;
+    let mut bytes = 0u128;
     for s in src {
         for i in 0..s.len() {
             if let Some((a, i)) = cell(s, i).filter(|(a, i)| a.is_valid(*i)) {
                 let offsets = a.as_string::<O>().value_offsets();
-                bytes = bytes.saturating_add(offsets[i + 1].as_usize() - offsets[i].as_usize());
+                bytes += (offsets[i + 1].as_usize() - offsets[i].as_usize()) as u128;
             }
         }
     }
     Ok(bytes)
 }
 
-/// The text a string view column's present cells hold (saturating, as
-/// [`string_bytes`]).
-fn view_bytes(src: &[ArrayRef]) -> usize {
-    let mut bytes = 0usize;
+/// The text a string view column's present cells hold, counted as [`string_bytes`].
+fn view_bytes(src: &[ArrayRef]) -> u128 {
+    let mut bytes = 0u128;
     for s in src {
         for i in 0..s.len() {
             if let Some((a, i)) = cell(s, i).filter(|(a, i)| a.is_valid(*i)) {
-                bytes = bytes.saturating_add(a.as_string_view().value(i).len());
+                bytes += a.as_string_view().value(i).len() as u128;
             }
         }
     }
@@ -107,13 +107,13 @@ fn view_bytes(src: &[ArrayRef]) -> usize {
 
 /// Write `src` (planned by [`Owned::plan`]: `len` cells, `text` bytes of string text)
 /// into its owned column.
-fn owned_chunks(src: &[ArrayRef], len: usize, text: usize) -> Result<Column, ArrowError> {
-    let validity = || Validity::from_valid_iter(len, src.iter().flat_map(|a| {
+fn owned_chunks(src: &[ArrayRef], len: usize, text: u128) -> Result<Column, ArrowError> {
+    let validity = || Validity::try_from_valid_iter(len, src.iter().flat_map(|a| {
         (0..a.len()).map(|i| valid(a, i))
-    }));
+    })).map_err(refused);
     macro_rules! values {
         ($ty:ty, $f:expr, $missing:expr) => {{
-            let mut out = Vec::with_capacity(len);
+            let mut out = reserved(len)?;
             for s in src {
                 out.extend((0..s.len()).map(|i| match cell(s, i) {
                     Some((a, i)) => ($f)(a.as_primitive::<$ty>(), i),
@@ -125,7 +125,7 @@ fn owned_chunks(src: &[ArrayRef], len: usize, text: usize) -> Result<Column, Arr
     }
     macro_rules! native {
         ($ty:ty) => {{
-            let mut out = Vec::with_capacity(len);
+            let mut out = reserved(len)?;
             for s in src {
                 if matches!(s.data_type(), DataType::Dictionary(..)) {
                     out.extend((0..s.len()).map(|i| match cell(s, i) {
@@ -139,7 +139,7 @@ fn owned_chunks(src: &[ArrayRef], len: usize, text: usize) -> Result<Column, Arr
     }
     macro_rules! float {
         ($ty:ty, $nan:expr) => {{
-            let mut out = Vec::with_capacity(len);
+            let mut out = reserved(len)?;
             for s in src {
                 if matches!(s.data_type(), DataType::Dictionary(..)) {
                     out.extend((0..s.len()).map(|i| match cell(s, i) {
@@ -159,11 +159,11 @@ fn owned_chunks(src: &[ArrayRef], len: usize, text: usize) -> Result<Column, Arr
         }};
     }
     macro_rules! integer {
-        ($ty:ty) => { Column::from_i64_buffer(Buffer::from_vec(values!($ty, |a: &arrow_array::PrimitiveArray<$ty>, i| a.value(i) as i64, 0)), validity()).map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))? };
+        ($ty:ty) => { Column::from_i64_buffer(Buffer::from_vec(values!($ty, |a: &arrow_array::PrimitiveArray<$ty>, i| a.value(i) as i64, 0)), validity()?).map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))? };
     }
     macro_rules! instant {
         ($ty:ty, $unit:expr) => {{
-            let mut out = Vec::with_capacity(len);
+            let mut out = reserved(len)?;
             for s in src {
                 for i in 0..s.len() {
                     out.push(match cell(s, i) {
@@ -181,15 +181,15 @@ fn owned_chunks(src: &[ArrayRef], len: usize, text: usize) -> Result<Column, Arr
     Ok(match dtype(src[0].data_type()) {
         DataType::Float64 => Column::from_f64_buffer(float!(Float64Type, f64::NAN)),
         DataType::Float32 => Column::from_f32_buffer(float!(Float32Type, f32::NAN)),
-        DataType::Int64 => Column::from_i64_buffer(native!(Int64Type), validity()).map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))?,
-        DataType::Int32 => Column::from_i32_buffer(native!(Int32Type), validity()).map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))?,
+        DataType::Int64 => Column::from_i64_buffer(native!(Int64Type), validity()?).map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))?,
+        DataType::Int32 => Column::from_i32_buffer(native!(Int32Type), validity()?).map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))?,
         DataType::Int8 => integer!(Int8Type),
         DataType::Int16 => integer!(Int16Type),
         DataType::UInt8 => integer!(UInt8Type),
         DataType::UInt16 => integer!(UInt16Type),
         DataType::UInt32 => integer!(UInt32Type),
         DataType::UInt64 => {
-            let mut out = Vec::with_capacity(len);
+            let mut out = reserved(len)?;
             for s in src {
                 for i in 0..s.len() {
                     let Some((a, i)) = cell(s, i) else { out.push(0); continue; };
@@ -204,16 +204,16 @@ fn owned_chunks(src: &[ArrayRef], len: usize, text: usize) -> Result<Column, Arr
                     out.push(v as i64);
                 }
             }
-            Column::from_i64_buffer(Buffer::from_vec(out), validity()).map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))?
+            Column::from_i64_buffer(Buffer::from_vec(out), validity()?).map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))?
         }
         DataType::Boolean => {
-            let mut out = Vec::with_capacity(len);
+            let mut out = reserved(len)?;
             for s in src {
                 if matches!(s.data_type(), DataType::Dictionary(..)) {
                     out.extend((0..s.len()).map(|i| cell(s, i).is_some_and(|(a, i)| a.as_boolean().value(i))));
                 } else { out.extend(s.as_boolean().values().iter()); }
             }
-            Column::from_bool_buffer(Buffer::from_vec(out), validity()).map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))?
+            Column::from_bool_buffer(Buffer::from_vec(out), validity()?).map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))?
         }
         DataType::Timestamp(TimeUnit::Nanosecond, _) => instant!(TimestampNanosecondType, "ns"),
         DataType::Timestamp(TimeUnit::Microsecond, _) => instant!(TimestampMicrosecondType, "us"),
@@ -242,6 +242,12 @@ fn owned_chunks(src: &[ArrayRef], len: usize, text: usize) -> Result<Column, Arr
     })
 }
 
+/// Room for an owned column's `len` cells: the import's budget admitted them, and a
+/// reservation the host still refuses is an import error, never an abort.
+fn reserved<T>(len: usize) -> Result<Vec<T>, ArrowError> {
+    volas_core::reserve_rows(len, "imported values").map_err(refused)
+}
+
 /// A `null` array's cells as `NaN`s. Such an array has no buffers, so no memory backs
 /// its declared length: the import's budget admitted it, and the allocation stays
 /// fallible — an error, never an abort, on a host that refuses it.
@@ -255,8 +261,12 @@ fn missing_floats(len: usize) -> Result<Vec<f64>, ArrowError> {
 
 /// The builder of `len` imported strings of `bytes` in all. Dictionary keys repeat
 /// their values, so the total is bounded by no memory the input holds: the import's
-/// budget admitted it, and a reservation the host refuses is an error, never an abort.
-fn expanded(len: usize, bytes: usize) -> Result<StrBufferBuilder, ArrowError> {
+/// budget admitted it, and a reservation the host refuses — or one past the address
+/// space, which a 32-bit process meets below a budget it admits — is an error, never
+/// an abort.
+fn expanded(len: usize, bytes: u128) -> Result<StrBufferBuilder, ArrowError> {
+    let bytes = usize::try_from(bytes)
+        .map_err(|_| ArrowError::MemoryError(format!("cannot reserve {len} strings of {bytes} bytes: past the address space")))?;
     StrBufferBuilder::try_with_capacities(len, bytes).map_err(|e| ArrowError::MemoryError(e.to_string()))
 }
 
@@ -265,7 +275,7 @@ fn expanded(len: usize, bytes: usize) -> Result<StrBufferBuilder, ArrowError> {
 // Out of line, as `string_views`: the per-cell numeric loops of `owned_chunks` keep
 // registers the string builders would otherwise take.
 #[inline(never)]
-fn strings<O: OffsetSizeTrait>(src: &[ArrayRef], len: usize, text: usize) -> Result<Column, ArrowError> {
+fn strings<O: OffsetSizeTrait>(src: &[ArrayRef], len: usize, text: u128) -> Result<Column, ArrowError> {
     let value = |s, i| -> Result<&str, ArrowError> {
         let Some((a, i)) = cell(s, i) else { return Ok(""); };
         if a.is_null(i) { return Ok(""); }
@@ -278,14 +288,14 @@ fn strings<O: OffsetSizeTrait>(src: &[ArrayRef], len: usize, text: usize) -> Res
     };
     let mut builder = expanded(len, text)?;
     for s in src { for i in 0..s.len() { builder.push(value(s, i)?); } }
-    let validity = Validity::from_valid_iter(len, src.iter().flat_map(|a| {
+    let validity = Validity::try_from_valid_iter(len, src.iter().flat_map(|a| {
         (0..a.len()).map(|i| valid(a, i))
-    }));
+    })).map_err(refused)?;
     Column::from_str_buffer(builder.finish(), validity).map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))
 }
 
 #[inline(never)]
-fn string_views(src: &[ArrayRef], len: usize, text: usize) -> Result<Column, ArrowError> {
+fn string_views(src: &[ArrayRef], len: usize, text: u128) -> Result<Column, ArrowError> {
     let mut builder = expanded(len, text)?;
     for s in src {
         for i in 0..s.len() {
@@ -295,6 +305,17 @@ fn string_views(src: &[ArrayRef], len: usize, text: usize) -> Result<Column, Arr
             });
         }
     }
-    Column::from_str_buffer(builder.finish(), Validity::from_valid_iter(len,
-        src.iter().flat_map(|a| (0..a.len()).map(|i| valid(a, i))))).map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))
+    let validity = Validity::try_from_valid_iter(len, src.iter().flat_map(|a| (0..a.len()).map(|i| valid(a, i))))
+        .map_err(refused)?;
+    Column::from_str_buffer(builder.finish(), validity).map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_text_past_the_address_space_is_refused_before_any_reservation() {
+        let past = usize::MAX as u128 + 1;
+        let error = super::expanded(1, past).err().unwrap().to_string();
+        assert!(error.contains(&format!("cannot reserve 1 strings of {past} bytes: past the address space")), "{error}");
+    }
 }

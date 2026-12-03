@@ -110,11 +110,11 @@ fn borrow(src: &ArrayRef, layout: Shared) -> Result<Column, ArrowError> {
         Shared::F32 => Column::from_f32_buffer(borrow_primitive(src.as_primitive::<Float32Type>().values())),
         Shared::I64 => Column::from_i64_buffer(
             borrow_primitive(src.as_primitive::<Int64Type>().values()),
-            validity_of(src.nulls(), src.len()),
+            validity_of(src.nulls(), src.len())?,
         ).map_err(invalid)?,
         Shared::I32 => Column::from_i32_buffer(
             borrow_primitive(src.as_primitive::<Int32Type>().values()),
-            validity_of(src.nulls(), src.len()),
+            validity_of(src.nulls(), src.len())?,
         ).map_err(invalid)?,
         Shared::Instant => Column::from_datetime_buffer(borrow_primitive(src.as_primitive::<TimestampNanosecondType>().values())),
     })

@@ -76,7 +76,11 @@ impl Bitmap {
 
     /// Build from an iterator of `valid` flags (true = present).
     pub fn from_valid_iter(len: usize, valid: impl IntoIterator<Item = bool>) -> Bitmap {
-        let mut words = vec![0; words_for(len)];
+        Bitmap::filled(vec![0; words_for(len)], len, valid)
+    }
+
+    /// The mask of `len` bits set from `valid` in `words`, the zeroed words covering it.
+    fn filled(mut words: Vec<u64>, len: usize, valid: impl IntoIterator<Item = bool>) -> Bitmap {
         for (i, v) in valid.into_iter().enumerate().take(len) {
             if v {
                 words[i / 64] |= 1u64 << (i % 64);
@@ -227,6 +231,13 @@ impl Validity {
     /// Build from an iterator of `valid` flags; dense when all are present.
     pub fn from_valid_iter(len: usize, valid: impl IntoIterator<Item = bool>) -> Validity {
         Validity::from_bitmap(Bitmap::from_valid_iter(len, valid))
+    }
+
+    /// [`from_valid_iter`](Self::from_valid_iter) for a length no memory bounds yet (an
+    /// import's declared cells): a mask the allocator refuses is an error, never an abort.
+    pub fn try_from_valid_iter(len: usize, valid: impl IntoIterator<Item = bool>) -> Result<Validity> {
+        let words = crate::repeat_rows(0, words_for(len), "validity words")?;
+        Ok(Validity::from_bitmap(Bitmap::filled(words, len, valid)))
     }
 
     /// Whether element `i` is present. A standalone dense mask has no length
