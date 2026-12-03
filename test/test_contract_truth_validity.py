@@ -33,7 +33,16 @@ def test_logical_with_missing_numeric_cells_is_kleene():
     assert (~_s([None, 1])).to_list() == [NA, False]
     assert (~_s([nan, 0.0])).to_list() == [NA, True]
     # a payload under an Arrow-style NA slot is never read
-    masked = volas.DataFrame({"a": ([7, 0], [True, False], "int64")})["a"]
+    import numpy as np
+    import volas_rs
+
+    masked = volas_rs._unpickle({
+        "format": 1,
+        "type": "Series",
+        "name": "a",
+        "column": ("int64", np.array([7, 0], dtype=np.int64), np.array([False, True])),
+        "index": {"kind": "range", "name": None, "start": 0, "len": 2},
+    })
     assert (~masked).to_list() == [NA, True]
 
 

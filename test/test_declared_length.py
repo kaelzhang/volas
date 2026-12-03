@@ -114,8 +114,16 @@ def _refused(code, count, size, storage, held=0):
     ("outcome(lambda: volas.read_csv(CSV.name, na_values=Lying('a')))", 24, "missing-value markers", 1),
     ("outcome(lambda: volas_rs._directive_facts('ma:3', columns=Lying('close')))", 24, "column labels", 5),
     ("outcome(lambda: DataFrame({'a': [1.]}, window=5, max_lookback=Lying('ma:3')))", 24, "lookback directives", 4),
-    ("outcome(lambda: DataFrame({'a': (R, [False], 'int64')}))", 8, "int64 values", 0),
-    ("outcome(lambda: DataFrame({'a': ([1], Lying(False), 'int64')}))", 1, "missing-value flags", 0),
+    ("import pandas as pd\n"
+     "class _M:\n"
+     "    def to_numpy(self): return Lying(False)\n"
+     "class _S:\n"
+     "    dtype = pd.Int64Dtype()\n"
+     "    def isna(self): return _M()\n"
+     "class _P:\n"
+     "    columns = ['a']; index = pd.RangeIndex(1)\n"
+     "    def __getitem__(self, _): return _S()\n"
+     "outcome(lambda: DataFrame.from_pandas(_P()))", 1, "missing-value flags", 0),
 ])
 def test_a_declared_sequence_past_the_host_is_refused_before_any_reservation(code, size, storage, held):
     _refused(code, 2**50, size, storage, held)
@@ -156,7 +164,16 @@ print((resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - held) / n)
     ("outcome(lambda: df.to_csv(columns=R))", "TypeError"),
     ("outcome(lambda: df.fill_into(np.zeros((3, 1)), columns=R))", "TypeError"),
     ("outcome(lambda: volas_rs._directive_facts('ma:3', columns=R))", "TypeError"),
-    ("outcome(lambda: DataFrame({'a': ([1.0], R, 'Int64')}))", "TypeError"),
+    ("import pandas as pd\n"
+     "class _M:\n"
+     "    def to_numpy(self): return R\n"
+     "class _S:\n"
+     "    dtype = pd.Int64Dtype()\n"
+     "    def isna(self): return _M()\n"
+     "class _P:\n"
+     "    columns = ['a']; index = pd.RangeIndex(1)\n"
+     "    def __getitem__(self, _): return _S()\n"
+     "outcome(lambda: DataFrame.from_pandas(_P()))", "TypeError"),
 ])
 def test_a_range_of_another_kind_is_refused_on_its_first_item(code, error):
     assert _outcome(code).startswith(error)
@@ -247,7 +264,6 @@ class Shaped:
         "s + zero_stride('O', Z)",
         "DataFrame({'a': zero_stride('i2', Z)})",
         "DataFrame({'a': zero_stride('U1', Z)})",
-        "DataFrame({'a': (zero_stride('f8', Z), [True], 'float64')})",
         "DataFrame({'a': Shaped('M8[ns]')})",
         "DataFrame({'a': Shaped('u2')})",
         "DataFrame({'a': Shaped('u8')})",
@@ -255,7 +271,16 @@ class Shaped:
         "volas.Timestamp('2020-01-01') < zero_stride('M8[s]', Z)",
         "volas.Timestamp('2020-01-01') == zero_stride('O', Z)",
     ]],
-    ("outcome(lambda: DataFrame({'a': (range(Z), [True], 'float64')}))", Z, 8, "column values"),
+    ("import pandas as pd\n"
+     "class _S:\n"
+     "    dtype = pd.Int64Dtype()\n"
+     "    def __len__(self): return Z\n"
+     "    def isna(self): return pd.Series([True])\n"
+     "    def tolist(self): raise AssertionError('expanded')\n"
+     "class _P:\n"
+     "    columns = ['a']; index = pd.RangeIndex(1)\n"
+     "    def __getitem__(self, _): return _S()\n"
+     "outcome(lambda: DataFrame.from_pandas(_P()))", Z, 8, "column values"),
     ("outcome(lambda: DataFrame({'a': np.ma.array(zero_stride('f8', Z))}))", Z, 9, "NumPy values"),
     ("outcome(lambda: DataFrame({'a': np.ma.array(zero_stride('f8', Z), mask=zero_stride('bool', Z))}))", Z, 9, "NumPy values"),
 ])
@@ -264,7 +289,20 @@ def test_what_python_or_numpy_would_expand_is_admitted_first(code, count, size, 
 
 
 def test_a_mask_of_another_length_is_refused_before_the_values_expand():
-    assert _outcome("outcome(lambda: DataFrame({'a': ([1.0, 2.0], [True], 'float64')}))").startswith("ValueError")
+    code = """
+import pandas as pd
+class _S:
+    dtype = pd.Int64Dtype()
+    def __len__(self): return 2
+    def isna(self): return pd.Series([True])
+    def tolist(self): return [1, 2]
+class _P:
+    columns = ['a']
+    index = pd.RangeIndex(2)
+    def __getitem__(self, _): return _S()
+outcome(lambda: DataFrame.from_pandas(_P()))
+"""
+    assert _outcome(code).startswith("ValueError")
 
 
 def test_ordinary_inputs_keep_their_columns():
@@ -277,15 +315,6 @@ def test_ordinary_inputs_keep_their_columns():
     assert swapped.to_list() == volas.DataFrame({"a": np.array([1, 2], "M8[s]")})["a"].to_list()
     masked = volas.DataFrame({"a": np.ma.array([1.0, 2.0], mask=[False, True])})["a"]
     assert masked.isna().to_list() == [False, True]
-    exact = volas.DataFrame({"a": ([1, 2**53 + 1], [False, True], "float64")})["a"]
-    assert exact.isna().to_list() == [False, True]
-
-    class Lengthless:
-        def __getitem__(self, i):
-            return [1, 2**53 + 1][i]
-
-    lengthless = volas.DataFrame({"a": (Lengthless(), [False, True], "float64")})["a"]
-    assert lengthless.isna().to_list() == [False, True]
     assert volas.DataFrame({"a": np.array([1, 2], "i2")})["a"].to_list() == [1, 2]
     assert volas.DataFrame({"a": np.array([1.5, None], object)})["a"].isna().to_list() == [False, True]
     with pytest.raises(TypeError, match="mask"):

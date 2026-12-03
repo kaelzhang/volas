@@ -143,6 +143,27 @@ def test_an_error_raised_by_a_value_being_converted_propagates(name):
     assert df.columns == ['a', 'i', 's'] and df['a'].to_list() == [1.0, 2.0] and len(df) == 2
 
 
+def _pandas_masked_iterates():
+    pd = pytest.importorskip('pandas')
+
+    class _MaskWrap:
+        def to_numpy(self):
+            return Iterates()
+
+    class _BadSeries:
+        dtype = pd.Int64Dtype()
+        def isna(self):
+            return _MaskWrap()
+
+    class _FakePDF:
+        columns = ['a']
+        index = pd.RangeIndex(2)
+        def __getitem__(self, _):
+            return _BadSeries()
+
+    return DataFrame.from_pandas(_FakePDF())
+
+
 SWEPT = {
     'missing-value check': lambda df, csv: df['a'].where(df['a'] > 1, Floats()),
     'label slice step': lambda df, csv: df.loc[0:1:Indexes()],
@@ -151,7 +172,7 @@ SWEPT = {
     'timestamp offset': lambda df, csv: volas.Timestamp(0) + Indexes(),
     'csv missing markers': lambda df, csv: volas.read_csv(csv, na_values=Iterates()),
     'csv index column': lambda df, csv: volas.read_csv(csv, index_col=Indexes()),
-    'masked column tuple': lambda df, csv: DataFrame({'a': ([1, 2], Iterates(), 'int64')}),
+    'pandas masked column': lambda df, csv: _pandas_masked_iterates(),
 }
 
 

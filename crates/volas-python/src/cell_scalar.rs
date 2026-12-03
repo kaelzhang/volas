@@ -58,7 +58,9 @@ impl<'a, 'py> CellScalar<'a, 'py> {
             .transpose()?
             .flatten();
         if let Some(item) = item {
-            let source = CellScalar::of(&item)?.source;
+            // `normalize_numpy_scalar` already refused nested arrays; classify directly
+            // without re-entering `CellScalar::of`.
+            let source = classify_scalar(&item)?;
             return Ok(Self {
                 value: Cow::Owned(item),
                 source,
@@ -221,6 +223,18 @@ pub(crate) fn normalize_numpy_scalar<'py>(
         ));
     }
     Ok(Some(item))
+}
+
+fn classify_scalar(item: &Bound<'_, PyAny>) -> PyResult<Source> {
+    if let Ok(float) = item.cast_exact::<PyFloat>() {
+        Ok(Source::Float(float.value()))
+    } else if item.is_exact_instance_of::<PyInt>() || item.is_exact_instance_of::<PyBool>() {
+        Ok(Source::Other)
+    } else if item.is_instance_of::<PyString>() {
+        Ok(Source::Text)
+    } else {
+        source_type(item)
+    }
 }
 
 fn source_type(item: &Bound<'_, PyAny>) -> PyResult<Source> {

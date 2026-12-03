@@ -85,10 +85,10 @@ pub(crate) fn admit_cells(count: Option<usize>, size: usize, storage: &'static s
 
 /// The cells of the sequence `v` as a Python list, their declared count admitted first
 /// ([`admit_cells`], a list slot each).
-pub(crate) fn listed<'py>(v: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+pub(crate) fn listed<'py>(v: &Bound<'py, PyAny>) -> PyResult<Bound<'py, pyo3::types::PyList>> {
     let storage = if v.is_instance_of::<numpy::PyUntypedArray>() { "NumPy values" } else { "column values" };
     admit_cells(declared_cells(v)?, LIST_SLOT, storage)?;
-    v.py().get_type::<pyo3::types::PyList>().call1((v,))
+    Ok(v.py().get_type::<pyo3::types::PyList>().call1((v,))?.cast_into()?)
 }
 
 /// The items of the Python sequence `obj`, each read as a `T` (`storage` names them in

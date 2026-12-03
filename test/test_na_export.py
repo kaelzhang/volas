@@ -72,7 +72,7 @@ def test_float_exports_keep_working():
     assert np.isnan(ma[:2]).all()
     # a dense boolean exports as bool, a float column / int column with NA as float
     assert df.exec('close > 0').dtype == np.bool_
-    ints = volas.DataFrame({'n': ([1, 0, 3], [False, True, False], 'int64')})['n']
+    ints = volas.DataFrame({'n': [1, None, 3]})['n']
     assert np.isnan(ints.to_numpy()[1])
 
 
