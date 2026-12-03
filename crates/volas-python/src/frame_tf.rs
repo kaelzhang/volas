@@ -305,10 +305,49 @@ impl TfState {
             change.land();
             return Ok(());
         }
+        // There is no forming row whose dtype the follow can check on an empty frame.
+        if let TfWrite::Frame { next, .. } = &change {
+            if next.height() == 0 {
+                let data = next.select(&data_columns(next)).map_err(pyerr)?;
+                self.cumulators.check(&data).map_err(pyerr)?;
+            }
+        }
         let mut state = self.clone();
         state.follow(forming_row(change.frame()).as_ref(), change.forming().as_ref())?;
         change.land();
         *self = state;
+        Ok(())
+    }
+
+    /// Start the next period from the incoming raw bar on the target's index.
+    /// Publish the open state only after the new aggregate row has landed.
+    #[inline(never)]
+    fn rollover(
+        &mut self,
+        target: &mut DataFrame,
+        bar: &DataFrame,
+        timed: &volas_time::TimedBar<'_, '_, '_, '_>,
+        tz: &volas_core::Tz,
+    ) -> PyResult<()> {
+        let source = bar.index().as_ref();
+        let name = target.index().name();
+        let raw = if matches!(source.kind(), IndexKind::Datetime(_, zone) if zone == tz)
+            && source.name() == name
+        {
+            bar.clone()
+        } else {
+            let index = source.clone().with_tz(tz.clone()).with_name(name.map(str::to_owned));
+            DataFrame::new(bar.names().to_vec(), bar.columns().to_vec(), Some(index)).map_err(pyerr)?
+        };
+        let open = OpenPeriod::new(raw).map_err(pyerr)?;
+        if let Some(aggregate) = &mut self.aggregate {
+            aggregate.restart_bar(target, timed).map_err(pyerr)?;
+        } else {
+            self.aggregate = Some(PeriodAggregate::start(target, timed).map_err(pyerr)?);
+        }
+        self.open = Some(open);
+        self.open_key = Some(timed.key());
+        self.refold_next = false;
         Ok(())
     }
 
@@ -498,15 +537,7 @@ impl PyDataFrame {
                 // stale row like any appended one, resumed from the state as of the closed
                 // bar (never stepping the closed bar again). The open period switches only
                 // once the row is in.
-                let open = OpenPeriod::new(bar.clone()).map_err(pyerr)?;
-                if let Some(aggregate) = &mut tfs.aggregate {
-                    aggregate.restart_bar(inner, &timed).map_err(pyerr)?;
-                } else {
-                    tfs.aggregate = Some(PeriodAggregate::start(inner, &timed).map_err(pyerr)?);
-                }
-                tfs.open = Some(open);
-                tfs.open_key = Some(key);
-                tfs.refold_next = false;
+                tfs.rollover(inner, bar, &timed, &tz)?;
                 continue;
             }
             if TRACK_REPLACEMENT && i == 0 { replaced = true; }

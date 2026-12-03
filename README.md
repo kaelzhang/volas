@@ -276,6 +276,10 @@ Whole-column assignment broadcasts a zero-dimensional NumPy masked array with
 its dtype and mask intact. Masked cells and arithmetic operands are missing
 values. A masked scalar raises when used in a comparison, as a position or
 as a timestamp.
+Integer counts, sizes and axes use Python's `__index__` protocol. Python and NumPy
+bools and masked NumPy scalars raise `TypeError`. [Integer arguments](PANDAS-DIFFERENCES.md#integer-arguments)
+An empty time-frame frame needs indexed rows via `append`. A first column that
+populates a range-indexed windowed frame compacts its history immediately.
 For equality and hashing, a whole-microsecond aware `Timestamp` uses its UTC `datetime` equivalent. Both folds of an ambiguous local datetime compare unequal. [Timestamp comparison](https://github.com/kaelzhang/volas/blob/main/PANDAS-DIFFERENCES.md#datetime-is-i64-utc-epoch-nanoseconds)
 Equality compares labels and rejects naive / aware datetime pairs. Constructor
 `columns=` shares directive projection with `df[[...]]`; explicit NumPy `na_value`

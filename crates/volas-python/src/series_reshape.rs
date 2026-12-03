@@ -60,7 +60,7 @@ impl PySeries {
     /// First `n` rows (pandas `head` = `iloc[:n]`, so a negative `n` drops the
     /// last `-n` rows — Python slicing semantics).
     #[pyo3(signature = (n = 5))]
-    pub(crate) fn head(&self, n: isize) -> PyResult<PySeries> {
+    pub(crate) fn head(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PySeries> {
         let (a, b) = head_tail_window(n, self.inner.len(), true);
         self.sliced(a, b)
     }
@@ -68,7 +68,7 @@ impl PySeries {
     /// Last `n` rows (pandas `tail` = `iloc[-n:]`, so a negative `n` drops the
     /// first `-n` rows — Python slicing semantics).
     #[pyo3(signature = (n = 5))]
-    pub(crate) fn tail(&self, n: isize) -> PyResult<PySeries> {
+    pub(crate) fn tail(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PySeries> {
         let (a, b) = head_tail_window(n, self.inner.len(), false);
         self.sliced(a, b)
     }
@@ -176,13 +176,13 @@ impl PySeries {
     }
 
     /// The `n` largest values, descending (pandas `nlargest`).
-    pub(crate) fn nlargest(&self, n: i64) -> PyResult<PySeries> {
+    pub(crate) fn nlargest(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] n: i64) -> PyResult<PySeries> {
         let n = non_negative("n", n)?;
         self.extreme_rows(n, false)
     }
 
     /// The `n` smallest values, ascending (pandas `nsmallest`).
-    pub(crate) fn nsmallest(&self, n: i64) -> PyResult<PySeries> {
+    pub(crate) fn nsmallest(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] n: i64) -> PyResult<PySeries> {
         let n = non_negative("n", n)?;
         self.extreme_rows(n, true)
     }

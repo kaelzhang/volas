@@ -79,7 +79,10 @@ def test_an_axis_a_frame_cannot_reduce_over_raises(name):
     method = getattr(DataFrame(FRAMES['float']), name)
     with pytest.raises(ValueError, match=fr'DataFrame.{name}\(\) reduces each column \(axis=0\)'):
         method(axis=1)
-    for axis in (2, -1, 'columns', True):
+    # Bool is a rejected scalar type under the integer-argument contract.
+    with pytest.raises(TypeError, match="axis must be an integer"):
+        method(axis=True)
+    for axis in (2, -1, 'columns'):
         with pytest.raises(ValueError, match='No axis named .* for object type DataFrame'):
             method(axis=axis)
 

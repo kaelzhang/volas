@@ -101,11 +101,11 @@ impl PyDataFrame {
         let mut this = slf.try_borrow_mut()?;
         let this = &mut *this;
         // Boolean-mask assignment with a scalar fill: df[mask] = v
-        if let Some(mask) = bool_mask_key(key, || Ok(this.meta().labels().index()))? {
-            return this.assign_row_mask(&mask.values(), value);
-        }
         if let Some(cond) = borrowed::<PyDataFrame>(key)? {
             return this.assign_cell_mask(&cond, value);
+        }
+        if let Some(mask) = bool_mask_key(key, || Ok(this.meta().labels().index()))? {
+            return this.assign_row_mask(&mask.values(), value);
         }
         // Column assignment: df[name] = value
         let name: String = key.extract().map_err(|_| {
@@ -137,9 +137,10 @@ impl PyDataFrame {
         let col = this.whole_column(&name, values)?;
         // A data column under a name a cached directive reads as a command is refused;
         // replacing a column stales the caches that may read it (inside `set_column`).
-        if converts_cached_column || !this.inner.has_column(&name) {
-            this.check_new_data_columns(&[&name])?;
-        }
+        let names = [name.as_str()];
+        let introduced = if converts_cached_column || !this.inner.has_column(&name) { &names[..] } else { &[] };
+        let adds_rows = this.inner.height() == 0 && this.inner.width() == 0 && !col.is_empty();
+        this.admit_assignment(introduced, adds_rows)?;
         // A time-frame frame takes the column through its one write entry: the open
         // period follows the forming cell it leaves, or the write is refused unchanged.
         match this.tf.as_mut() {
@@ -152,6 +153,9 @@ impl PyDataFrame {
                 })?
             }
             None => this.inner.set_column(&name, col).map_err(pyerr)?,
+        }
+        if adds_rows {
+            this.maybe_compact();
         }
         if converts_cached_column {
             this.prune_window_declarations();

@@ -340,7 +340,9 @@ pub(crate) fn columns_to_numpy_with<'py>(
 
 /// Whether `v` is a NumPy bool scalar (`numpy.bool_`).
 fn type_is_numpy_bool(v: &Bound<'_, PyAny>) -> bool {
-    v.get_type().name().is_ok_and(|n| n.to_str().is_ok_and(|n| n == "bool" || n == "bool_"))
+    let ty = v.get_type();
+    ty.name().is_ok_and(|n| n.to_str().is_ok_and(|n| matches!(n, "bool" | "bool_")))
+        && numpy_types(v.py()).is_ok_and(|types| ty.is(types.bool_.bind(v.py())))
 }
 
 /// Whether `v` is a bool scalar — a Python `bool` or a NumPy `bool_`. Python's
@@ -353,7 +355,7 @@ pub(crate) fn is_bool_scalar(v: &Bound<'_, PyAny>) -> bool {
 
 /// The Python integer protocol for a scalar. NumPy exposes it on all arrays,
 /// but only a zero-dimensional signed or unsigned integer array implements it
-/// for its value. A bool has no integer interpretation here.
+/// for its value. A bool or a masked scalar supplies no integer.
 pub(crate) fn index_integer<'py>(key: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyInt>>> {
     if let Ok(integer) = key.cast_exact::<PyInt>() {
         return Ok(Some(integer.clone()));
@@ -362,11 +364,32 @@ pub(crate) fn index_integer<'py>(key: &Bound<'py, PyAny>) -> PyResult<Option<Bou
         || key.cast::<PyUntypedArray>().is_ok_and(|array| {
             array.ndim() != 0 || !matches!(array.dtype().kind(), b'i' | b'u')
         })
+        || crate::coerce::is_masked_numpy_scalar(key)?
         || !key.get_type().hasattr("__index__")?
     {
         return Ok(None);
     }
     Ok(Some(key.py().import("operator")?.call_method1("index", (key,))?.cast_into()?))
+}
+
+/// Require an integer argument before applying the caller's range or unit rules.
+pub(crate) fn integer_argument<'py>(key: &Bound<'py, PyAny>, name: &str) -> PyResult<Bound<'py, PyInt>> {
+    index_integer(key)?.ok_or_else(|| PyTypeError::new_err(format!("{name} must be an integer")))
+}
+
+/// PyO3 argument readers keep the method's native Rust type and its default.
+pub(crate) fn extract_integer<T>(key: &Bound<'_, PyAny>) -> PyResult<T>
+where
+    T: for<'a, 'py> FromPyObject<'a, 'py, Error = PyErr>,
+{
+    integer_argument(key, "argument")?.extract()
+}
+
+pub(crate) fn extract_optional_integer<T>(key: &Bound<'_, PyAny>) -> PyResult<Option<T>>
+where
+    T: for<'a, 'py> FromPyObject<'a, 'py, Error = PyErr>,
+{
+    if key.is_none() { Ok(None) } else { extract_integer(key).map(Some) }
 }
 
 /// A key as an integer row position: `None` when it is not an integer (a slice, a
@@ -395,12 +418,12 @@ pub(crate) fn position_key(key: &Bound<'_, PyAny>) -> PyResult<Option<isize>> {
 /// past `isize` is past every length all the same, as Python's own slice resolution
 /// clamps it; `None` for a value that is not an integer.
 pub(crate) fn saturated_integer(key: &Bound<'_, PyAny>) -> PyResult<Option<isize>> {
-    match key.extract::<isize>() {
+    let Some(integer) = index_integer(key)? else { return Ok(None) };
+    match integer.extract::<isize>() {
         Err(error) if error.is_instance_of::<PyOverflowError>(key.py()) => {
-            let negative = key.py().import("operator")?.call_method1("index", (key,))?.lt(0)?;
-            Ok(Some(if negative { isize::MIN } else { isize::MAX }))
+            Ok(Some(if integer.lt(0)? { isize::MIN } else { isize::MAX }))
         }
-        converted => applies(converted),
+        converted => converted.map(Some),
     }
 }
 
@@ -541,15 +564,16 @@ pub(crate) fn scalar_to_py(py: Python<'_>, col: &Column, i: usize) -> PyResult<P
 }
 
 /// Cached numpy scalar **type** objects (`np.float64` etc.), so a boundary box is
-/// a single call rather than a re-import + attribute lookup per value. Holds only
-/// the numeric types that need boxing; `bool` / `str` / `datetime` are handled
-/// directly. Indexed by [`DType`] for `O(1)` lookup.
+/// a single call rather than a re-import + attribute lookup per value. The time
+/// types also distinguish time scalars from containers with the same dtype.
 pub(crate) struct NumpyTypes {
     float64: Py<PyAny>,
     float32: Py<PyAny>,
     int64: Py<PyAny>,
     int32: Py<PyAny>,
     bool_: Py<PyAny>,
+    pub(crate) datetime64: Py<PyAny>,
+    pub(crate) timedelta64: Py<PyAny>,
 }
 pub(crate) static NUMPY_TYPES: PyOnceLock<NumpyTypes> = PyOnceLock::new();
 pub(crate) fn numpy_types(py: Python<'_>) -> PyResult<&'static NumpyTypes> {
@@ -565,6 +589,8 @@ pub(crate) fn numpy_types(py: Python<'_>) -> PyResult<&'static NumpyTypes> {
         int64: ty("int64")?,
         int32: ty("int32")?,
         bool_: ty("bool_")?,
+        datetime64: ty("datetime64")?,
+        timedelta64: ty("timedelta64")?,
     };
     Ok(NUMPY_TYPES.get_or_init(py, || types))
 }
@@ -693,20 +719,24 @@ pub(crate) fn timestamp_zone(key: &Bound<'_, PyAny>) -> PyResult<Zone> {
         }
         return Ok(Zone::Naive);
     }
-    if applies(key.extract::<i64>())?.is_some() || crate::coerce::numpy_time_value(key, "M").is_some() {
+    if index_integer(key)?.is_some() || crate::coerce::numpy_time_value(key, "M").is_some() {
         return Ok(Zone::Unzoned);
     }
     Ok(Zone::Naive)
 }
 
-/// The zone row labels given as `index=` are written in: the zone of a pandas
-/// `DatetimeIndex`, or the one zone every aware `Timestamp` / `datetime` among them
-/// carries (a frame's own aware `.index`); `None` for wall clocks and raw values.
+/// The zone of the row labels supplied as `index=`: pandas index or dtype metadata,
+/// or the one zone every aware `Timestamp` / `datetime` among the labels carries.
+/// Raw NumPy values and naive wall clocks have no zone.
 /// Aware and naive timestamps, or two zones, in one index raise.
 pub(crate) fn labels_zone(labels: &Bound<'_, PyAny>) -> PyResult<Option<Tz>> {
     // Series.tz belongs to its own row index. Here the column supplies the labels,
     // the same operation as DataFrame.set_index.
     if labels.is_instance_of::<PySeries>() {
+        return Ok(None);
+    }
+    // An ordinary NumPy array can carry zones only in its object elements.
+    if labels.cast_exact::<PyUntypedArray>().is_ok_and(|array| array.dtype().kind() != b'O') {
         return Ok(None);
     }
     if let Ok(tz) = labels.getattr("tz") {
@@ -715,11 +745,17 @@ pub(crate) fn labels_zone(labels: &Bound<'_, PyAny>) -> PyResult<Option<Tz>> {
         }
         return Ok(None);
     }
-    let raw = labels.getattr("dtype").and_then(|d| d.getattr("kind")).is_ok_and(|k| !k.eq("O").unwrap_or(false));
-    let Ok(items) = labels.try_iter() else { return Ok(None) };
+    let dtype = labels.getattr_opt("dtype")?;
+    if let Some(tz) = dtype.as_ref().map(|d| d.getattr_opt("tz")).transpose()?.flatten() {
+        if !tz.is_none() {
+            return Ok(Some(crate::scalar::tz_from_py(&tz)?));
+        }
+    }
+    let raw = dtype.and_then(|d| d.getattr("kind").ok()).is_some_and(|k| !k.eq("O").unwrap_or(false));
     if raw || labels.is_instance_of::<pyo3::types::PyString>() {
         return Ok(None);
     }
+    let Ok(items) = labels.try_iter() else { return Ok(None) };
     let mut seen: Option<Option<Tz>> = None;
     for item in items {
         let item = item?;
@@ -791,29 +827,17 @@ pub(crate) fn parse_ts_in_tz(key: &Bound<'_, PyAny>, tz: &Tz) -> PyResult<i64> {
             "a masked value is not a valid timestamp; a missing instant is volas.NA",
         ));
     }
-    if let Some(i) = applies(key.extract::<i64>())? {
-        // a bool is not an epoch count (`True` is not "1 ns after the epoch"); a plain
-        // `int`, the live bar's epoch, is told apart by its exact type alone
-        if !key.is_exact_instance_of::<pyo3::types::PyInt>() && is_bool_scalar(key) {
-            return Err(not_a_timestamp(key));
-        }
-        // i64::MIN is the NaT sentinel: a missing instant is volas.NA, not a
-        // constructable timestamp. Reject it here — the single chokepoint for
-        // Timestamp(...), datetime cell writes and datetime label lookups — so a
-        // raw NaT can never become a civil timestamp (which would render "NaT"
-        // yet expose a real 1677 .year, an internal inconsistency).
+    if let Some(integer) = index_integer(key)? {
+        // Reject the NaT sentinel and integers outside the representable epoch range.
+        let i = integer.extract::<i64>().map_err(|_| PyOverflowError::new_err(format!(
+            "epoch {integer} ns is outside the datetime64[ns] range",
+        )))?;
         if i == datetime::NAT {
             return Err(PyValueError::new_err(
                 "NaT (i64::MIN) is not a valid timestamp; a missing instant is volas.NA",
             ));
         }
         return Ok(i);
-    }
-    // an integer epoch past the int64 nanosecond range names no representable instant
-    if key.is_instance_of::<pyo3::types::PyInt>() {
-        return Err(PyOverflowError::new_err(format!(
-            "epoch {key} ns is outside the datetime64[ns] range"
-        )));
     }
     // A numpy datetime64 scalar (any unit): its native-unit value scaled by the core
     // unit owner (checked; NumPy's own ns cast would wrap). This lets a Timestamp cell
@@ -932,17 +956,7 @@ impl<'py> FromPyObject<'_, 'py> for DecimalPlaces {
     type Error = PyErr;
 
     fn extract(ob: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
-        let integer = if crate::coerce::is_masked_numpy_scalar(&ob)? {
-            None
-        } else {
-            index_integer(&ob)?
-        };
-        let Some(integer) = integer else {
-            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
-                "decimals must be an integer, got {}",
-                ob.get_type().name()?
-            )));
-        };
+        let integer = integer_argument(&ob, "decimals")?;
         Ok(DecimalPlaces(match integer.extract::<i64>() {
             Ok(k) => k.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
             Err(_) if integer.gt(0)? => i32::MAX,

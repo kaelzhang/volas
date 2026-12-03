@@ -37,8 +37,8 @@ impl PyDataFrame {
     #[pyo3(signature = (window, min_periods = None, center = false))]
     pub(crate) fn rolling(
         &self,
-        window: i64,
-        min_periods: Option<i64>,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] window: i64,
+        #[pyo3(from_py_with = crate::convert::extract_optional_integer)] min_periods: Option<i64>,
         center: bool,
     ) -> PyResult<PyRollingFrame> {
         if window < 1 {
@@ -59,7 +59,10 @@ impl PyDataFrame {
     }
     /// An expanding (cumulative) aggregator over every numeric column.
     #[pyo3(signature = (min_periods = 1))]
-    pub(crate) fn expanding(&self, min_periods: i64) -> PyResult<PyExpandingFrame> {
+    pub(crate) fn expanding(
+        &self,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_periods: i64,
+    ) -> PyResult<PyExpandingFrame> {
         non_negative("min_periods", min_periods)?;
         Ok(PyExpandingFrame {
             frame: self.read()?.into_owned(),
@@ -76,7 +79,7 @@ impl PyDataFrame {
         span: Option<f64>,
         halflife: Option<f64>,
         alpha: Option<f64>,
-        min_periods: i64,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_periods: i64,
         adjust: bool,
         ignore_na: bool,
     ) -> PyResult<PyEwmFrame> {
@@ -133,7 +136,11 @@ impl PyDataFrame {
     /// types). For directional fill use `ffill` / `bfill` (pandas 3.0 removed
     /// `fillna(method=)`).
     #[pyo3(signature = (value, limit = None))]
-    pub(crate) fn fillna(&self, value: &Bound<'_, PyAny>, limit: Option<i64>) -> PyResult<PyDataFrame> {
+    pub(crate) fn fillna(
+        &self,
+        value: &Bound<'_, PyAny>,
+        #[pyo3(from_py_with = crate::convert::extract_optional_integer)] limit: Option<i64>,
+    ) -> PyResult<PyDataFrame> {
         let view = self.data_view()?;
         // Per column, fill the missing cells with the typed scalar (str into str,
         // Timestamp / datetime string into datetime, number / bool into a numeric-
@@ -257,13 +264,13 @@ impl PyDataFrame {
     /// Column-wise discrete difference (pandas `diff`), dtype-preserving; the gap
     /// is missing (`volas.NA` for int/bool).
     #[pyo3(signature = (n = 1))]
-    pub(crate) fn diff(&self, n: isize) -> PyResult<PyDataFrame> {
+    pub(crate) fn diff(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PyDataFrame> {
         self.map_cols(|s| s.diff(n))
     }
     /// Column-wise shift by `n` rows (pandas `shift`), dtype-preserving; the
     /// vacated cells are missing (`volas.NA` for int/bool).
     #[pyo3(signature = (n = 1))]
-    pub(crate) fn shift(&self, n: isize) -> PyResult<PyDataFrame> {
+    pub(crate) fn shift(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PyDataFrame> {
         self.map_cols(|s| s.shift(n))
     }
     /// Column-wise rank (pandas `rank`); always float.

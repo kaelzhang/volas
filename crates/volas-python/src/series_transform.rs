@@ -75,7 +75,7 @@ impl PySeries {
             Column::na_of(dtype, 1)
         } else {
             let is_text = to_replace.extract::<String>().is_ok();
-            let is_instant = crate::coerce::is_datetime_like(to_replace);
+            let is_instant = crate::coerce::is_datetime_like(to_replace)?;
             let matches_kind = match dtype {
                 volas_core::DType::Utf8 => is_text,
                 volas_core::DType::Datetime => is_instant || (is_text && parse_ts(to_replace).is_ok()),
@@ -144,8 +144,8 @@ impl PySeries {
     #[pyo3(signature = (window, min_periods = None, center = false))]
     pub(crate) fn rolling(
         &self,
-        window: i64,
-        min_periods: Option<i64>,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] window: i64,
+        #[pyo3(from_py_with = crate::convert::extract_optional_integer)] min_periods: Option<i64>,
         center: bool,
     ) -> PyResult<crate::window::PyRolling> {
         // i64 params + explicit guards: a negative value must be a clean
@@ -175,7 +175,10 @@ impl PySeries {
     /// An expanding (cumulative) window aggregator (pandas `expanding()`).
     /// Compatibility surface — see `rolling`.
     #[pyo3(signature = (min_periods = 1))]
-    pub(crate) fn expanding(&self, min_periods: i64) -> PyResult<crate::window::PyExpanding> {
+    pub(crate) fn expanding(
+        &self,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_periods: i64,
+    ) -> PyResult<crate::window::PyExpanding> {
         non_negative("min_periods", min_periods)?;
         self.inner.data().require_numeric().map_err(pyerr)?;
         Ok(crate::window::PyExpanding {
@@ -199,7 +202,7 @@ impl PySeries {
         span: Option<f64>,
         halflife: Option<f64>,
         alpha: Option<f64>,
-        min_periods: i64,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_periods: i64,
         adjust: bool,
         ignore_na: bool,
     ) -> PyResult<crate::window::PyEwm> {
@@ -227,7 +230,7 @@ impl PySeries {
     /// Returns:
     ///     Series: a new series of the same length.
     #[pyo3(signature = (n = 1))]
-    pub(crate) fn shift(&self, n: isize) -> PyResult<PySeries> {
+    pub(crate) fn shift(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PySeries> {
         col_to_series(&self.inner, self.inner.data().shift(n))
     }
 
@@ -240,7 +243,7 @@ impl PySeries {
     /// Returns:
     ///     Series: a new series of the same length.
     #[pyo3(signature = (n = 1))]
-    pub(crate) fn diff(&self, n: isize) -> PyResult<PySeries> {
+    pub(crate) fn diff(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PySeries> {
         col_to_series(&self.inner, self.inner.data().diff(n).map_err(pyerr)?)
     }
 
@@ -252,7 +255,11 @@ impl PySeries {
     /// into a `str` column) raises a `TypeError`. For directional fill use
     /// `ffill` / `bfill` (pandas 3.0 removed `fillna(method=)`).
     #[pyo3(signature = (value, limit = None))]
-    pub(crate) fn fillna(&self, value: &Bound<'_, PyAny>, limit: Option<i64>) -> PyResult<PySeries> {
+    pub(crate) fn fillna(
+        &self,
+        value: &Bound<'_, PyAny>,
+        #[pyo3(from_py_with = crate::convert::extract_optional_integer)] limit: Option<i64>,
+    ) -> PyResult<PySeries> {
         let limit = limit.map(|l| non_negative("limit", l)).transpose()?;
         // fillna keeps present cells and fills missing ones, so it is `where` over
         // the validity mask — reusing the same typed-fill resolution. `limit`

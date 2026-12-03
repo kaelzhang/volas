@@ -78,12 +78,12 @@ class Timestamp:
     def time(self) -> datetime.time: ...
     def replace(
         self,
-        year: int | None = ...,
-        month: int | None = ...,
-        day: int | None = ...,
-        hour: int | None = ...,
-        minute: int | None = ...,
-        second: int | None = ...,
+        year: SupportsIndex | None = ...,
+        month: SupportsIndex | None = ...,
+        day: SupportsIndex | None = ...,
+        hour: SupportsIndex | None = ...,
+        minute: SupportsIndex | None = ...,
+        second: SupportsIndex | None = ...,
     ) -> Timestamp: ...
     def floor(self, freq: str) -> Timestamp: ...
     def ceil(self, freq: str) -> Timestamp: ...

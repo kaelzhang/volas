@@ -24,7 +24,7 @@ impl PyDataFrame {
         time_frame: Option<&Bound<'_, PyAny>>,
         cumulators: Option<&Bound<'_, PyDict>>,
         dtype: Option<&str>,
-        window: Option<i128>,
+        #[pyo3(from_py_with = crate::convert::extract_optional_integer)] window: Option<i128>,
         max_lookback: Option<LookbackBound>,
     ) -> PyResult<Self> {
         // The windowing arguments are checked before any data is read.

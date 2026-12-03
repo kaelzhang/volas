@@ -595,7 +595,9 @@ impl DataFrameILoc {
             Some(selected) => AxisSel::Many(selected),
             None => AxisSel::One(norm_idx(match position_key(&col)? {
                 Some(j) => j,
-                None => col.extract::<isize>()?, // no position: its own TypeError
+                None => return Err(PyTypeError::new_err(format!(
+                    "'{}' object cannot be interpreted as an integer", col.get_type().name()?,
+                ))),
             }, pf.inner.width())?),
         };
         let positions = iloc_positions(&rows, &pf.meta().labels())?;

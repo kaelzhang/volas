@@ -300,17 +300,17 @@ impl PyRolling {
     }
     /// Rolling sample variance (pandas `var(ddof=1)`).
     #[pyo3(signature = (ddof = 1))]
-    fn var(&self, ddof: i64) -> PyResult<PySeries> {
+    fn var(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64) -> PyResult<PySeries> {
         self.spec.var(&self.series, non_negative("ddof", ddof)?)
     }
     /// Rolling sample standard deviation (pandas `std(ddof=1)`).
     #[pyo3(signature = (ddof = 1))]
-    fn std(&self, ddof: i64) -> PyResult<PySeries> {
+    fn std(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64) -> PyResult<PySeries> {
         self.spec.std(&self.series, non_negative("ddof", ddof)?)
     }
     /// Standard error of the mean (pandas `sem`).
     #[pyo3(signature = (ddof = 1))]
-    fn sem(&self, ddof: i64) -> PyResult<PySeries> {
+    fn sem(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64) -> PyResult<PySeries> {
         self.spec.sem(&self.series, non_negative("ddof", ddof)?)
     }
     /// Bias-corrected sample skewness (pandas `skew`; >= 3 present values).
@@ -345,7 +345,7 @@ impl PyRolling {
     }
     /// Rolling sample covariance against another series (pandas `cov`).
     #[pyo3(signature = (other, ddof = 1))]
-    fn cov(&self, other: &PySeries, ddof: i64) -> PyResult<PySeries> {
+    fn cov(&self, other: &PySeries, #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64) -> PyResult<PySeries> {
         self.spec.cov(&self.series, other, non_negative("ddof", ddof)?)
     }
 }
@@ -382,17 +382,17 @@ impl PyExpanding {
     }
     /// Expanding sample variance (`ddof=1`).
     #[pyo3(signature = (ddof = 1))]
-    fn var(&self, ddof: i64) -> PyResult<PySeries> {
+    fn var(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64) -> PyResult<PySeries> {
         self.spec.var(&self.series, non_negative("ddof", ddof)?)
     }
     /// Expanding sample standard deviation (`ddof=1`).
     #[pyo3(signature = (ddof = 1))]
-    fn std(&self, ddof: i64) -> PyResult<PySeries> {
+    fn std(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64) -> PyResult<PySeries> {
         self.spec.std(&self.series, non_negative("ddof", ddof)?)
     }
     /// Expanding standard error of the mean.
     #[pyo3(signature = (ddof = 1))]
-    fn sem(&self, ddof: i64) -> PyResult<PySeries> {
+    fn sem(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64) -> PyResult<PySeries> {
         self.spec.sem(&self.series, non_negative("ddof", ddof)?)
     }
     /// Expanding skewness.
@@ -427,7 +427,7 @@ impl PyExpanding {
     }
     /// Expanding sample covariance against another series.
     #[pyo3(signature = (other, ddof = 1))]
-    fn cov(&self, other: &PySeries, ddof: i64) -> PyResult<PySeries> {
+    fn cov(&self, other: &PySeries, #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64) -> PyResult<PySeries> {
         self.spec.cov(&self.series, other, non_negative("ddof", ddof)?)
     }
 }
