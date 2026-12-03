@@ -211,8 +211,9 @@ pub fn trima_pass[S: crate::pass::StateSink](data: &[f64], period: usize, origin
                     (true, false) => ahead_bad -= 1,
                 }
             }
-            if i + 1 >= a && !ahead.is_exact() {
+            if clean && i + 1 >= a && !ahead.is_exact() {
                 ahead = Csum::of((i + 1 - a..=i).map(delayed).filter(|x| !crate::missing::is_missing(*x)));
+                clean &= ahead.is_exact();
             }
         }
         sum1.add(data[i]);
@@ -223,7 +224,11 @@ pub fn trima_pass[S: crate::pass::StateSink](data: &[f64], period: usize, origin
             clean &= sum1.value().is_finite();
             if clean {
                 sum1 = Csum::of(data[i + 1 - a..=i].iter().copied());
+                clean &= sum1.is_exact();
             }
+        }
+        if !clean {
+            break;
         }
         if i + 1 >= a {
             let inner = sum1.mean(af);
@@ -243,7 +248,11 @@ pub fn trima_pass[S: crate::pass::StateSink](data: &[f64], period: usize, origin
                     // the window's inner means, oldest first (fewer than `b` at the start)
                     let m = inner_cnt.min(b);
                     sum2 = Csum::of((0..m).map(|k| ring[(slot + b - m + k) % b]));
+                    clean &= sum2.is_exact();
                 }
+            }
+            if !clean {
+                break;
             }
             if inner_cnt >= b {
                 out[i] = sum2.mean(bf);

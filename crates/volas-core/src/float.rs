@@ -21,7 +21,7 @@ mod center;
 pub use center::{Center, Compensated, ExactDeviation, StepWeights};
 mod quotient;
 mod rational;
-pub use quotient::{Quotient, QuotientSum, centered_quotient_ratio};
+pub use quotient::{CenteredQuotientSums, Quotient, QuotientSum, centered_quotient_ratio};
 
 /// The quotient of a sum's canonical words `(hi, lo)` by `n`: the
 /// quotient of `hi`, corrected by the exact remainder (FMA) and the low word.
@@ -139,6 +139,7 @@ impl NormalizedPairs {
 }
 
 mod partials;
+mod wide;
 use partials::Partials;
 
 /// An exact sum of any number of `f64` terms: a nonoverlapping expansion (Shewchuk's
@@ -760,21 +761,31 @@ fn expansion_power(partials: &[Wide]) -> i64 {
 }
 
 fn normalized_wide_words(partials: &[Wide], power: i64) -> (f64, f64) {
+    let (hi, lo, _) = normalized_wide_words_exact(partials, power);
+    (hi, lo)
+}
+
+fn normalized_wide_words_exact(partials: &[Wide], power: i64) -> (f64, f64, bool) {
     let split = partials.partition_point(|word| power.saturating_sub(word.power) > 1022);
     let (below, normal) = partials.split_at(split);
     // A tail below the normalized range can still break a tie. Its largest
     // word gives its sign.
     let tie = below.last().map(|word| f64::from_bits(1).copysign(word.significand));
-    normalized_words(tie.into_iter().chain(normal.iter().map(|word| word.at(power))))
+    let (hi, lo, exact) = normalized_words_exact(tie.into_iter().chain(normal.iter().map(|word| word.at(power))));
+    (hi, lo, exact && below.is_empty())
 }
 
 fn normalized_words(terms: impl Iterator<Item = f64>) -> (f64, f64) {
+    let (hi, lo, _) = normalized_words_exact(terms);
+    (hi, lo)
+}
+
+fn normalized_words_exact(terms: impl Iterator<Item = f64>) -> (f64, f64, bool) {
     let mut sum = Exact::default();
     for term in terms {
         sum.add(term);
     }
-    let (hi, lo, _) = sum.narrow_words();
-    (hi, lo)
+    sum.narrow_words()
 }
 
 fn quotient_estimate(terms: &[Wide], power: i64, divisor: &[Wide]) -> f64 {

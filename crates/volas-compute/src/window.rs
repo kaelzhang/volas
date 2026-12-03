@@ -20,7 +20,7 @@ pub use ewm::{ewm_corr, ewm_cov, ewm_mean, ewm_std, ewm_var};
 pub use params::{validate_alpha, validate_window, WindowError};
 use params::{validate_pair, validate_quantile, validate_rank};
 
-use volas_core::float::{Center, Exact};
+use volas_core::float::Center;
 use crate::accum::{comoment, square_terms, Csum};
 use std::collections::HashMap;
 
@@ -91,27 +91,23 @@ pub fn count(
 
 /// Slide finite present values, skipping NaN and both infinity signs. Read each
 /// window with at least `min_periods` present values, otherwise emit NaN. The
-/// running sums are the exact ones of [`crate::accum`], re-summed whenever one went
-/// inexact, so each window's sums are the correctly rounded sums of its own terms
+/// running sums are the exact ones of [`crate::accum`], re-summed once whenever one
+/// goes inexact, so each window's sums are the correctly rounded sums of its own terms
 /// (`math.fsum`), however long the slide — and depend on the window's values alone,
-/// not on where the series starts. An expanding window never drops a value: its sums
-/// are kept exactly by [`Exact`] expansions once the compensated form can no longer
-/// hold them — after an extreme value (its magnitude far from the rest's), every later
-/// row is added to the expansion and rounded from it, an `O(expansion words)` step with
-/// inline storage for common expansions instead of the compensated add, for the rest of that series.
-/// `read(sums, count)`.
+/// not on where the series starts. Whenever a sum stays inexact (overflow or > 2 words)
+/// or `read` signals a doubted window (`None`), control hands off once to `finish`
+/// (`crate::range::amortized`), which completes the remaining rows in amortized `O(n)`.
 #[inline(always)]
 fn present_sums_at<const K: usize>(
     data: &[f64],
     window: usize,
     min_periods: usize,
     terms: impl Fn(f64) -> [f64; K],
-    read: impl FnMut(usize, &[Csum; K], usize) -> f64,
+    mut read: impl FnMut(usize, &[Csum; K], usize) -> Option<f64>,
+    finish: impl FnOnce(usize, &mut Vec<f64>),
 ) -> Vec<f64> {
-    let mut read = read;
     let rolling = window != usize::MAX;
     let mut sums = [Csum::default(); K];
-    let mut expansion: Option<[Exact; K]> = None;
     let mut count = 0usize;
     let mut out = Vec::with_capacity(data.len());
     for i in 0..data.len() {
@@ -119,43 +115,37 @@ fn present_sums_at<const K: usize>(
             let x = data[i - window];
             if !crate::missing::is_missing(x) {
                 count -= 1;
-                {
-                    for (s, t) in sums.iter_mut().zip(terms(x)) {
-                        s.sub(t);
-                    }
+                for (s, t) in sums.iter_mut().zip(terms(x)) {
+                    s.sub(t);
                 }
             }
         }
         let x = data[i];
         if !crate::missing::is_missing(x) {
             count += 1;
-            if let Some(e) = &mut expansion {
-                for (e, t) in e.iter_mut().zip(terms(x)) {
-                    e.add(t);
-                }
-            } else {
-                for (s, t) in sums.iter_mut().zip(terms(x)) {
-                    s.add(t);
-                }
+            for (s, t) in sums.iter_mut().zip(terms(x)) {
+                s.add(t);
             }
         }
-        if expansion.is_none() && !sums.iter().all(Csum::is_exact) {
+        if !sums.iter().all(Csum::is_exact) {
             let rows = &data[win_start(i, window)..=i];
             sums = Csum::of_rows(rows.iter().filter(|&&x| !crate::missing::is_missing(x)).map(|&x| terms(x)));
-            if !rolling && !sums.iter().all(Csum::is_exact) {
-                let mut e: [Exact; K] = std::array::from_fn(|_| Exact::default());
-                for &x in rows.iter().filter(|&&x| !crate::missing::is_missing(x)) {
-                    for (e, t) in e.iter_mut().zip(terms(x)) {
-                        e.add(t);
-                    }
-                }
-                expansion = Some(e);
+            if !sums.iter().all(Csum::is_exact) {
+                finish(i, &mut out);
+                return out;
             }
         }
-        if let Some(e) = &expansion {
-            sums = std::array::from_fn(|j| Csum::from_exact(&e[j]));
+        if count >= min_periods {
+            match read(i, &sums, count) {
+                Some(v) => out.push(v),
+                None => {
+                    finish(i, &mut out);
+                    return out;
+                }
+            }
+        } else {
+            out.push(f64::NAN);
         }
-        out.push(if count >= min_periods { read(i, &sums, count) } else { f64::NAN });
     }
     out
 }
@@ -164,7 +154,14 @@ fn present_sums_at<const K: usize>(
 /// finite ones; missing inputs are skipped.
 pub fn sum(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok(present_sums_at(data, window, min_periods, |x| [x], |_, [s], _| s.value()))
+    Ok(present_sums_at(
+        data,
+        window,
+        min_periods,
+        |x| [x],
+        |_, [s], _| Some(s.value()),
+        |start, out| range::finish_sum(data, window, min_periods, start, out),
+    ))
 }
 
 volas_core::fma_dispatch! {
@@ -172,11 +169,18 @@ volas_core::fma_dispatch! {
 /// the count ([`Csum::mean`] — a flat window has its value as mean).
 pub fn mean(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok(present_sums_at(data, window, min_periods, |x| [x], |i, [s], n| {
-        let mean = s.mean(n as f64);
-        // present rows are finite: only a sum past the f64 range reads non-finite
-        if mean.is_finite() { mean } else { range::mean_at(data, window, i, n) }
-    }))
+    Ok(present_sums_at(
+        data,
+        window,
+        min_periods,
+        |x| [x],
+        |_, [s], n| {
+            let mean = s.mean(n as f64);
+            // present rows are finite: only a sum past the f64 range reads non-finite
+            mean.is_finite().then_some(mean)
+        },
+        |start, out| range::finish_mean(data, window, min_periods, start, out),
+    ))
 }
 }
 
@@ -256,28 +260,39 @@ volas_core::fma_dispatch! {
 /// by [`comoment`] — within an ulp or two of the exact variance however the window's
 /// level dwarfs its spread, exactly zero for a constant window, NaN when the window
 /// holds no more than `ddof` values. A function of the window's values alone (no shift
-/// by an absolute position: this API is a stateless snapshot). O(n): one exact sliding
-/// pass, no per-window rescan — but for a window whose sums left the trusted range
-/// ([`crate::range`]: squares that overflowed, or underflowed), which is a constant
-/// window or is read from its own rows ([`range`]): `read(variance, count)` is the
-/// statistic, of degree `degree` in the data (2 a variance, 1 a standard deviation or
-/// error).
+/// by an absolute position: this API is a stateless snapshot). Amortized `O(n)` across
+/// both ordinary and extreme-magnitude inputs: windows whose sums leave the trusted
+/// range ([`crate::range`]: squares that overflowed, or underflowed) either prove
+/// constant in amortized `O(1)` or hand off to segment-amortized scaled / wide sliding
+/// sums ([`crate::range::amortized`]), rebuilding at most once per window length
+/// (doubling segments for expanding windows). `read(variance, count)` is the statistic,
+/// of degree `degree` in the data (2 a variance, 1 a standard deviation or error).
 fn present_var(data: &[f64], window: usize, min_periods: usize, ddof: usize, degree: u8, read: impl Fn(f64, usize) -> f64) -> Vec<f64> {
     let mut run = crate::range::Flat::default();
-    present_sums_at(data, window, min_periods, square_terms, |i, sums, n| {
-        if n <= ddof {
-            return f64::NAN;
-        }
-        let nf = n as f64;
-        let s = sums[0].words();
-        let moment = variance_moment(sums, n);
-        // Present rows are finite: a moment that is not a trusted number is an
-        // overflowed or underflowed sum, or a constant window — never rounding noise.
-        if !crate::range::trusted(moment) {
-            return range::var_at(data, window, i, (ddof, degree), (moment, s.0 / nf, n), &mut run, &read);
-        }
-        read(moment / (nf * (n - ddof) as f64), n)
-    })
+    present_sums_at(
+        data,
+        window,
+        min_periods,
+        square_terms,
+        |i, sums, n| {
+            if n <= ddof {
+                return Some(f64::NAN);
+            }
+            let nf = n as f64;
+            let s = sums[0].words();
+            let moment = variance_moment(sums, n);
+            // Present rows are finite: a moment that is not a trusted number is an
+            // overflowed or underflowed sum, or a constant window — never rounding noise.
+            if !crate::range::trusted(moment) {
+                if moment.is_finite() && range::is_constant_window(data, window, i, s.0 / nf, &mut run) {
+                    return Some(read(0.0, n));
+                }
+                return None;
+            }
+            Some(read(moment / (nf * (n - ddof) as f64), n))
+        },
+        |start, out| range::finish_var(data, window, min_periods, (ddof, degree), start, &read, out),
+    )
 }
 }
 
