@@ -268,6 +268,8 @@ lint:
 	@$(PYTHON) -m mypy volas
 	@echo "\033[1m>> Running cargo clippy (warnings are errors)... <<\033[0m"
 	@$(BUILD_ENV) cargo clippy --workspace --all-targets -- -D warnings
+	@echo "\033[1m>> Checking that no PyO3 Vec extraction reserves a declared length... <<\033[0m"
+	@$(BUILD_ENV) $(PYTHON) scripts/check_sequence_extraction.py
 
 # Static type gates — deterministic oracles that prove the shipped typings are correct
 # (no human review needed). Needs the extension built so the stub is installed.
