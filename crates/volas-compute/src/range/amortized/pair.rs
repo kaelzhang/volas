@@ -7,7 +7,7 @@ use super::{
     value_exponent,
 };
 use crate::accum::{Csum, centred, two_prod};
-use volas_core::float::{Wide, WideSum, shift};
+use volas_core::float::{CenteredQuotientSums, Quotient, Wide, WideSum, shift};
 
 /// Window exponent span below which `correl` preserves the ordinary shifted-sum
 /// rounding; segments allow up to `CORREL_SEG_SPAN` (100 bits of headroom) so
@@ -370,64 +370,9 @@ impl PeakWindow {
     }
 }
 
-#[derive(Default)]
-struct WideBeta {
-    sx: WideSum,
-    sy: WideSum,
-    sxx: WideSum,
-    sxy: WideSum,
-}
-
-impl WideBeta {
-    #[inline]
-    fn update_return(&mut self, rx: [Wide; 4], ry: [Wide; 4], enter: bool) {
-        let sign = if enter { 1.0 } else { -1.0 };
-        let signed = |w: Wide| Wide::new(w.parts().0 * sign, w.parts().1 as i32);
-        for w in rx {
-            if !w.is_zero() {
-                self.sx.add_bounded(signed(w));
-            }
-        }
-        for w in ry {
-            if !w.is_zero() {
-                self.sy.add_bounded(signed(w));
-            }
-        }
-        for l in rx {
-            if l.is_zero() {
-                continue;
-            }
-            let sl = signed(l);
-            for r in rx {
-                if !r.is_zero() {
-                    self.sxx.add_float_product_bounded(sl, r);
-                }
-            }
-            for r in ry {
-                if !r.is_zero() {
-                    self.sxy.add_float_product_bounded(sl, r);
-                }
-            }
-        }
-    }
-
-    fn compress(&mut self) {
-        self.sx.compress();
-        self.sy.compress();
-        self.sxx.compress();
-        self.sxy.compress();
-    }
-
-    fn read(&self, p: f64) -> f64 {
-        let variance = self.sxx.comoment_numerator_bounded(&self.sx, &self.sx, p);
-        let cross = self.sxy.comoment_numerator_bounded(&self.sx, &self.sy, p);
-        cross.divided_by_exact_ref(&variance).unwrap_or(0.0)
-    }
-}
-
 enum BetaMode {
     Scaled { ex: i32, ey: i32, sums: [Csum; 6] },
-    Wide(Box<WideBeta>),
+    Wide(Box<CenteredQuotientSums>),
 }
 
 #[inline(always)]
@@ -475,7 +420,7 @@ impl AmortizedBeta {
         period: usize,
         n_returns: usize,
         plain_return: &impl Fn(usize) -> (f64, f64, bool),
-        wide_return: &impl Fn(usize) -> ([Wide; 4], [Wide; 4]),
+        wide_return: &impl Fn(usize) -> (Quotient, Quotient),
     ) -> f64 {
         if self.next_j == j && j < self.seg_end {
             self.slide_one(j, period, n_returns, plain_return, wide_return);
@@ -497,7 +442,7 @@ impl AmortizedBeta {
         } else {
             self.rebuild(j, period, n_returns, plain_return, wide_return);
         }
-        self.read(period as f64)
+        self.read(j, period, wide_return)
     }
 
     fn fits_returns(
@@ -531,7 +476,7 @@ impl AmortizedBeta {
         period: usize,
         n_returns: usize,
         plain_return: &impl Fn(usize) -> (f64, f64, bool),
-        wide_return: &impl Fn(usize) -> ([Wide; 4], [Wide; 4]),
+        wide_return: &impl Fn(usize) -> (Quotient, Quotient),
     ) {
         // Callers invoke `step` only on clean windows (`bad == 0`), so consecutive
         // calls guarantee both entering return `j` and leaving return `j - period` are complete.
@@ -555,9 +500,9 @@ impl AmortizedBeta {
             BetaMode::Wide(wb) => {
                 charge(1);
                 let (rx, ry) = wide_return(j);
-                wb.update_return(rx, ry, true);
+                wb.add(rx, ry);
                 let (rx, ry) = wide_return(j - period);
-                wb.update_return(rx, ry, false);
+                wb.sub(rx, ry);
             }
         }
         self.next_j = j + 1;
@@ -571,7 +516,7 @@ impl AmortizedBeta {
         period: usize,
         n_returns: usize,
         plain_return: &impl Fn(usize) -> (f64, f64, bool),
-        wide_return: &impl Fn(usize) -> ([Wide; 4], [Wide; 4]),
+        wide_return: &impl Fn(usize) -> (Quotient, Quotient),
     ) {
         let start = j + 1 - period;
         let seg_end = segment_end(j, period, n_returns);
@@ -628,15 +573,15 @@ impl AmortizedBeta {
         period: usize,
         n_returns: usize,
         plain_return: &impl Fn(usize) -> (f64, f64, bool),
-        wide_return: &impl Fn(usize) -> ([Wide; 4], [Wide; 4]),
+        wide_return: &impl Fn(usize) -> (Quotient, Quotient),
     ) {
         let start = j + 1 - period;
-        let mut wb = Box::<WideBeta>::default();
+        let mut wb = Box::<CenteredQuotientSums>::default();
         charge(period);
         for t in start..=j {
             if plain_return(t).2 {
                 let (rx, ry) = wide_return(t);
-                wb.update_return(rx, ry, true);
+                wb.add(rx, ry);
             }
         }
         wb.compress();
@@ -645,8 +590,14 @@ impl AmortizedBeta {
         self.next_j = j + 1;
     }
 
-    fn read(&self, p: f64) -> f64 {
-        match &self.mode {
+    fn read(
+        &mut self,
+        j: usize,
+        period: usize,
+        wide_return: &impl Fn(usize) -> (Quotient, Quotient),
+    ) -> f64 {
+        let p = period as f64;
+        match &mut self.mode {
             BetaMode::Scaled { ex, ey, sums } => {
                 let sx = csum_pair_to_wide(sums[0], *ex);
                 let sy = csum_pair_to_wide(sums[1], *ey);
@@ -670,7 +621,11 @@ impl AmortizedBeta {
                 let cross = sxy.comoment_numerator_bounded(&sx, &sy, p);
                 cross.divided_by_exact_ref(&variance).unwrap_or(0.0)
             }
-            BetaMode::Wide(wb) => wb.read(p),
+            BetaMode::Wide(wb) => wb.try_ratio(period).unwrap_or_else(|| {
+                charge(period);
+                let start = j + 1 - period;
+                CenteredQuotientSums::exact_ratio((start..=j).map(wide_return))
+            }),
         }
     }
 }

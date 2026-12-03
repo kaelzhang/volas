@@ -250,7 +250,7 @@ fn rolling_mean_std_careful(
         };
         let full = i + 1 >= period;
         let start = (i + 1).saturating_sub(period);
-        let cur_sums = shifted.step(anchor, full, start..=i, leaving, entering, |j| {
+        let cur_sums = shifted.step_add_drop(anchor, full, start..=i, leaving, entering, |j| {
             let v = data[j];
             (!crate::missing::is_missing(v)).then(|| shifted_terms(v, k))
         });
@@ -296,7 +296,11 @@ fn rolling_mean_std_careful(
         };
         emit(i, m, d);
         states.record(i, n, |out| {
-            Slide::append_components(out, shifted.state_sums(), bad, origin + i + 1);
+            let sums = shifted.publish_sums(start..=i, None, |j| {
+                let v = data[j];
+                (!crate::missing::is_missing(v)).then(|| shifted_terms(v, k))
+            });
+            Slide::append_components(out, sums, bad, origin + i + 1);
         });
     }
 }

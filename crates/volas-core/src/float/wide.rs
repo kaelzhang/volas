@@ -234,10 +234,32 @@ impl WideSum {
     /// or `Wide::of(0.0)` when the exact numerator is zero.
     pub fn comoment_wide_bounded(&self, a: &Self, b: &Self, count: f64) -> Wide {
         let mut num = self.comoment_numerator_bounded(a, b, count);
-        if num.0.len() > 1 && !is_strictly_nonoverlapping(&num.0) {
-            num.compress();
-        }
+        num.ensure_nonoverlapping();
         num.rounded_wide()
+    }
+
+    /// Compress into strictly non-overlapping ascending order when needed.
+    pub(super) fn ensure_nonoverlapping(&mut self) {
+        if self.0.len() > 1 && !is_strictly_nonoverlapping(&self.0) {
+            self.compress();
+        }
+    }
+
+    /// Rigorous upper bound `w >= exact_sum(self)` for a non-negative `WideSum`,
+    /// returning exact `Wide::of(0.0)` iff the exact sum is zero.
+    pub(super) fn upper_bound_wide(&mut self) -> Wide {
+        self.ensure_nonoverlapping();
+        let Some(&top) = self.0.last() else {
+            return Wide::of(0.0);
+        };
+        if self.0.len() == 1 {
+            top
+        } else {
+            // Strictly non-overlapping lower words satisfy `|sum(lower)| < 2^-52 · 2^top.power
+            // = ulp(top.significand) · 2^top.power`, so `top.significand.next_up()` bounds
+            // the exact sum from above (and normalizes cleanly when `top.significand` carries).
+            Wide::with_power(top.significand.next_up(), top.power)
+        }
     }
 }
 
@@ -465,5 +487,13 @@ mod tests {
         let one = WideSum::of(1.0);
         let mixed_m = s.comoment_wide_bounded(&a, &one, 2.0);
         assert!(mixed_m.parts().0 != 0.0);
+
+        // upper_bound_wide: empty, single-word exact, and multi-word strict upper bound.
+        let mut ub = WideSum::default();
+        assert!(ub.upper_bound_wide().is_zero());
+        ub.add(Wide::new(1.5, 400));
+        assert_eq!(ub.upper_bound_wide().parts(), (1.5, 400));
+        ub.add(Wide::new(1.0, 200));
+        assert_eq!(ub.upper_bound_wide().parts(), (1.5_f64.next_up(), 400));
     }
 }

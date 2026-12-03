@@ -208,6 +208,7 @@ fn beta_careful(x: &[f64], y: &[f64], period: usize, origin: usize, states: &mut
                 }
             });
         }
+        let mut retired = None;
         if full {
             let v = if bad != 0 {
                 f64::NAN
@@ -222,13 +223,18 @@ fn beta_careful(x: &[f64], y: &[f64], period: usize, origin: usize, states: &mut
             unsafe { out.set(j + 1, v) };
             let old = j + 1 - period;
             if complete(x, y, old) {
-                shifted.retire(beta_terms(beta_returns::<true>(x, y, old), k).0);
+                let old_t = beta_terms(beta_returns::<true>(x, y, old), k).0;
+                shifted.retire(old_t);
+                retired = Some(old_t);
             } else {
                 bad -= 1;
             }
         }
         states.record(j + 1, n, |buf| {
-            Slide::append_components(buf, shifted.state_sums(), bad, origin + j + 1);
+            let sums = shifted.publish_sums(start..=j, retired, |t| {
+                complete(x, y, t).then(|| beta_terms(beta_returns::<true>(x, y, t), k).0)
+            });
+            Slide::append_components(buf, sums, bad, origin + j + 1);
             buf.push(y_peak);
         });
     }

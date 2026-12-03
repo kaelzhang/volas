@@ -21,7 +21,7 @@ mod center;
 pub use center::{Center, Compensated, ExactDeviation, StepWeights};
 mod quotient;
 mod rational;
-pub use quotient::{Quotient, QuotientSum, centered_quotient_ratio};
+pub use quotient::{CenteredQuotientSums, Quotient, QuotientSum, centered_quotient_ratio};
 
 /// The quotient of a sum's canonical words `(hi, lo)` by `n`: the
 /// quotient of `hi`, corrected by the exact remainder (FMA) and the low word.

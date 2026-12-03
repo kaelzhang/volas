@@ -382,6 +382,25 @@ mod tests {
         assert!(ind::beta(&bx_3word, &by_dyadic, 3, 0)[3..].iter().all(|v| v.is_finite()));
         assert!(ind::beta(&bx_3word, &by_dyadic, 4, 0)[4..].iter().all(|v| v.is_finite()));
 
+        // AmortizedBeta sliding through exact-cancellation overflowing quotients (Tier 2),
+        // non-cancelling overflowing quotients (Tier 1), and back to finite returns: batch
+        // must match row-by-row beta_step bit-for-bit at every row.
+        let big_q = shift(1.0, 600);
+        let tiny_q = shift(1.0, -600);
+        let bx_q = [1.0, 2.0, 2.0, 4.0, 4.0, 8.0, 8.0, 16.0, 16.0, 32.0, 32.0, 64.0, 64.0];
+        let by_q = [3.0 * tiny_q, big_q, 6.0 * tiny_q, big_q, -2.0 * tiny_q, big_q, 3.0 * tiny_q,
+            1.0, 2.0, 2.0, 4.0, 4.0, 8.0];
+        let bq_batch = ind::beta(&bx_q, &by_q, 6, 0);
+        assert_eq!(bq_batch[6].to_bits(), 0.0_f64.to_bits());
+        assert!(KernelPass::run_marked(&[7, 8, 9], |s| ind::beta_pass(&bx_q, &by_q, 6, 0, s)).is_some());
+        let mut st_q = ind::beta_state(&bx_q[..6], &by_q[..6], 6, 0).unwrap();
+        let mut nx_q = st_q.clone();
+        for (r, &want) in bq_batch.iter().enumerate().skip(6) {
+            let v = ind::beta_step(&bx_q, &by_q, 6, r, &st_q, &mut nx_q).unwrap();
+            assert_eq!(v.to_bits(), want.to_bits(), "beta quotient slide row {r}");
+            std::mem::swap(&mut st_q, &mut nx_q);
+        }
+
         // 5. linreg_step + linreg on overflowing wide-span spike ([1e-200, 2^1022, 2^1022, 2^1022])
         //    hitting linreg_recovery::exact_projection and all 5 LinregExactLine arms,
         //    plus finite-sum fit overflow (1e307), scaled d!=0 shift, and 2-word exact cancellation.

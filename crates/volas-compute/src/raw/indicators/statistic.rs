@@ -391,11 +391,16 @@ fn var_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl c
             recover()
         };
         let old = data[i + 1 - period];
-        if guard.leave(!crate::missing::is_missing(old)) {
-            shifted.retire(shifted_terms(old, k));
+        let retired = guard.leave(!crate::missing::is_missing(old)).then(|| shifted_terms(old, k));
+        if let Some(old_t) = retired {
+            shifted.retire(old_t);
         }
         states.record(i, n, |buf| {
-            Slide::append_components(buf, shifted.state_sums(), guard.bad(), origin + i + 1);
+            let sums = shifted.publish_sums(start..=i, retired, |j| {
+                let v = data[j];
+                (!crate::missing::is_missing(v)).then(|| shifted_terms(v, k))
+            });
+            Slide::append_components(buf, sums, guard.bad(), origin + i + 1);
         });
         // SAFETY: `i < n`, the buffer's length.
         unsafe { out.set(i, value) };
@@ -663,7 +668,10 @@ fn correl_nonfinite(x: &[f64], y: &[f64], period: usize, origin: usize, states: 
             };
         }
         states.record(i, n, |buf| {
-            Slide::append_components(buf, shifted.state_sums(), guard.bad(), origin + i + 1);
+            let sums = shifted.publish_sums(start..=i, None, |j| {
+                is_ok(j).then(|| correl_terms(x[j], y[j], k))
+            });
+            Slide::append_components(buf, sums, guard.bad(), origin + i + 1);
         });
     }
     out
