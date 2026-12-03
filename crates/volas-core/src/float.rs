@@ -34,19 +34,39 @@ pub fn mean_of_words((hi, lo): (f64, f64), n: f64) -> f64 {
     q + r * inv
 }
 
-/// `x·2^e` — exact wherever the result is a normal number (in steps of at most `2^1000`,
-/// so any `e` the range spans is reached).
+/// `x·2^e`, exact for every IEEE-754 `f64` and `e` in O(1) work (including
+/// subnormal rounding and saturation to signed zero / signed infinity).
+#[inline]
 pub fn shift(x: f64, e: i32) -> f64 {
-    let (mut x, mut e) = (x, e);
-    while e > 1000 {
-        x *= f64::from_bits((1023 + 1000) << 52);
-        e -= 1000;
+    if (-1022..=1023).contains(&e) {
+        x * pow2(e)
+    } else {
+        shift_wide(x, e)
     }
-    while e < -1000 {
-        x *= f64::from_bits((1023 - 1000) << 52);
-        e += 1000;
-    }
-    x * f64::from_bits(((1023 + e) as u64) << 52)
+}
+
+#[cold]
+#[inline(never)]
+fn shift_wide(x: f64, e: i32) -> f64 {
+    // Beyond [-2099, 2098], every finite nonzero f64 already rounds to
+    // signed zero (f64::MAX * 2^-2099 < 2^-1075) or signed infinity
+    // (2^-1074 * 2^2098 = 2^1024), while ±0, ±inf and NaN are unchanged.
+    // Three steps of ~e/3 keep the first two products normal whenever the
+    // result can be nonzero, avoiding double rounding in the subnormal range.
+    let e = e.clamp(-2099, 2098);
+    let third = e / 3;
+    let step = pow2(third);
+    ((x * step) * step) * pow2(e - 2 * third)
+}
+
+#[inline(always)]
+fn pow2(e: i32) -> f64 {
+    f64::from_bits(((1023 + e) as u64) << 52)
+}
+
+#[inline(always)]
+fn shift_i64(x: f64, e: i64) -> f64 {
+    shift(x, e.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
 }
 
 /// The binary exponent `e` of a finite nonzero `x`, `2^e <= |x| < 2^(e+1)` (`-1023` for a
@@ -263,8 +283,8 @@ impl Exact {
         if let Some(partials) = &self.wide {
             let power = expansion_power(partials);
             let (hi, lo) = normalized_wide_words(partials, power);
-            let hi = shift(hi, power);
-            return (hi, if hi.is_finite() { shift(lo, power) } else { 0.0 }, false);
+            let hi = shift_i64(hi, power);
+            return (hi, if hi.is_finite() { shift_i64(lo, power) } else { 0.0 }, false);
         }
         self.narrow_words()
     }
@@ -290,18 +310,22 @@ impl Exact {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Wide {
     significand: f64,
-    power: i32,
+    power: i64,
 }
 
 #[allow(clippy::should_implement_trait)]
 impl Wide {
     pub fn new(value: f64, power: i32) -> Self {
+        Self::with_power(value, i64::from(power))
+    }
+
+    fn with_power(value: f64, power: i64) -> Self {
         if value == 0.0 || !value.is_finite() {
             return Self { significand: value, power: 0 };
         }
         let (value, power) = if value.is_subnormal() { (shift(value, 54), power.saturating_sub(54)) } else { (value, power) };
         let e = exponent(value);
-        Self { significand: shift(value, -e), power: power.saturating_add(e) }
+        Self { significand: shift(value, -e), power: power.saturating_add(i64::from(e)) }
     }
 
     pub fn of(value: f64) -> Self {
@@ -318,11 +342,11 @@ impl Wide {
     }
 
     pub fn mul(self, other: Self) -> Self {
-        Self::new(self.significand * other.significand, self.power.saturating_add(other.power))
+        Self::with_power(self.significand * other.significand, self.power.saturating_add(other.power))
     }
 
     pub fn div(self, other: Self) -> Self {
-        Self::new(self.significand / other.significand, self.power.saturating_sub(other.power))
+        Self::with_power(self.significand / other.significand, self.power.saturating_sub(other.power))
     }
 
     /// Base-10 logarithm with the exponent retained when conversion would
@@ -337,7 +361,7 @@ impl Wide {
 
     pub(crate) fn sqrt(self) -> Self {
         let significand = if self.power & 1 == 0 { self.significand } else { self.significand * 2.0 };
-        Self::new(significand.sqrt(), self.power.div_euclid(2))
+        Self::with_power(significand.sqrt(), self.power.div_euclid(2))
     }
 
     pub(crate) fn is_negative(self) -> bool {
@@ -352,11 +376,11 @@ impl Wide {
     /// significand already represents an IEEE special value.
     pub fn combine(self, other: Self, read: impl FnOnce(f64, f64) -> f64) -> Self {
         let power = self.common_power(other);
-        Self::new(read(self.at(power), other.at(power)), power)
+        Self::with_power(read(self.at(power), other.at(power)), power)
     }
 
-    fn at(self, power: i32) -> f64 {
-        shift(self.significand, self.power.saturating_sub(power))
+    fn at(self, power: i64) -> f64 {
+        shift_i64(self.significand, self.power.saturating_sub(power))
     }
 
     pub fn value(self) -> f64 {
@@ -376,7 +400,7 @@ impl Wide {
         self.at(power) < other.at(power)
     }
 
-    fn common_power(self, other: Self) -> i32 {
+    fn common_power(self, other: Self) -> i64 {
         if self.is_zero() { other.power }
         else if other.is_zero() { self.power }
         else { self.power.max(other.power) }
@@ -389,7 +413,7 @@ impl Wide {
         if power == 0.0 {
             Self::of(value)
         } else if (1024.0..=8192.0).contains(&power) && power.fract() == 0.0 && (1.0..2.0).contains(&value.abs()) {
-            Self { significand: value, power: power as i32 }
+            Self { significand: value, power: power as i64 }
         } else {
             Self::of(f64::NAN)
         }
@@ -400,7 +424,7 @@ impl Wide {
     pub fn words(self) -> [f64; 2] {
         let value = self.value();
         if value.is_infinite() && self.significand.is_finite() {
-            [self.significand, f64::from(self.power)]
+            [self.significand, self.power as f64]
         } else {
             [value, 0.0]
         }
@@ -528,7 +552,7 @@ pub fn wide_average(terms: impl Iterator<Item = Wide>, n: usize) -> Wide {
     }
     let power = expansion_power(&partials);
     let (hi, lo) = normalized_words(partials.iter().map(|word| word.at(power)));
-    Wide::new(mean_of_words(two_sum(hi, lo), n as f64), power)
+    Wide::with_power(mean_of_words(two_sum(hi, lo), n as f64), power)
 }
 
 /// n·Σ(x·y) − Σx·Σy for finite pairs. Keep both expansions until the
@@ -549,7 +573,7 @@ fn product_words(a: Wide, b: Wide) -> [Wide; 2] {
     let power = a.power.saturating_add(b.power);
     let hi = a.significand * b.significand;
     let lo = a.significand.mul_add(b.significand, -hi);
-    [Wide::new(hi, power), Wide::new(lo, power)]
+    [Wide::with_power(hi, power), Wide::with_power(lo, power)]
 }
 
 fn grow_product(terms: &mut Partials<Wide>, a: Wide, b: Wide) {
@@ -583,10 +607,10 @@ fn grow_wide_prefix(partials: &mut [Wide], mut term: Wide) -> (usize, Wide) {
         }
         let (hi, lo) = two_sum(term.significand, below.at(term.power));
         if lo != 0.0 {
-            partials[len] = Wide::new(lo, term.power);
+            partials[len] = Wide::with_power(lo, term.power);
             len += 1;
         }
-        term = Wide::new(hi, term.power);
+        term = Wide::with_power(hi, term.power);
         if hi == 0.0 {
             // Leave the higher words in their order after exact cancellation.
             partials.copy_within(i + 1.., len);
@@ -597,11 +621,11 @@ fn grow_wide_prefix(partials: &mut [Wide], mut term: Wide) -> (usize, Wide) {
     (len, term)
 }
 
-fn expansion_power(partials: &[Wide]) -> i32 {
+fn expansion_power(partials: &[Wide]) -> i64 {
     partials.last().map_or(0, |word| word.power)
 }
 
-fn normalized_wide_words(partials: &[Wide], power: i32) -> (f64, f64) {
+fn normalized_wide_words(partials: &[Wide], power: i64) -> (f64, f64) {
     let split = partials.partition_point(|word| power.saturating_sub(word.power) > 1022);
     let (below, normal) = partials.split_at(split);
     // A tail below the normalized range can still break a tie. Its largest
@@ -619,14 +643,14 @@ fn normalized_words(terms: impl Iterator<Item = f64>) -> (f64, f64) {
     (hi, lo)
 }
 
-fn quotient_estimate(terms: &[Wide], power: i32, divisor: Wide) -> f64 {
+fn quotient_estimate(terms: &[Wide], power: i64, divisor: Wide) -> f64 {
     let (hi, lo) = normalized_wide_words(terms, power);
     let d = divisor.significand;
     let q = hi / d;
     // Correct the division before restoring the exponent. The compensated
     // quotient is within one neighboring float even after subnormal rounding.
     let remainder = (-q).mul_add(d, hi) + lo;
-    shift(q + remainder / d, power.saturating_sub(divisor.power)).clamp(-f64::MAX, f64::MAX)
+    shift_i64(q + remainder / d, power.saturating_sub(divisor.power)).clamp(-f64::MAX, f64::MAX)
 }
 
 fn quotient_at_midpoint(terms: &[Wide], divisor: Wide, quotient: f64, residual: &mut Vec<Wide>) -> f64 {
@@ -712,6 +736,90 @@ mod quotient_tests {
             assert_eq!(quotient_at_midpoint(terms, divisor, rounded, &mut residual), rounded);
             assert_eq!(sum.divided_by(Wide::of(6.0)), (25.0 * small) / 6.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod shift_tests {
+    use super::{shift, Wide};
+
+    #[test]
+    fn shift_matches_extremes_and_saturates_bit_identically() {
+        let min_sub = f64::from_bits(1);
+        let max_sub = f64::from_bits((1u64 << 52) - 1);
+        let values = [
+            min_sub, -min_sub, max_sub, -max_sub,
+            f64::MIN_POSITIVE, -f64::MIN_POSITIVE,
+            1.0, -1.0, 1.5, -1.5,
+            f64::MAX, -f64::MAX,
+            0.0, -0.0,
+            f64::INFINITY, f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for x in values {
+            let id = shift(x, 0);
+            if x.is_nan() {
+                assert!(id.is_nan());
+            } else {
+                assert_eq!(id.to_bits(), x.to_bits());
+            }
+        }
+
+        // Exact saturation boundaries for finite nonzero f64:
+        // -2098 still leaves f64::MAX nonzero (2^-1074); -2099 underflows every finite f64 to ±0.0.
+        assert_eq!(shift(f64::MAX, -2098).to_bits(), min_sub.to_bits());
+        assert_eq!(shift(-f64::MAX, -2098).to_bits(), (-min_sub).to_bits());
+        assert_eq!(shift(f64::MAX, -2099).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(shift(-f64::MAX, -2099).to_bits(), (-0.0_f64).to_bits());
+        // +2097 still leaves 2^-1074 finite (2^1023); +2098 overflows every finite nonzero f64 to ±inf.
+        assert_eq!(shift(min_sub, 2097).to_bits(), 2.0_f64.powi(1023).to_bits());
+        assert_eq!(shift(-min_sub, 2097).to_bits(), (-2.0_f64.powi(1023)).to_bits());
+        assert_eq!(shift(min_sub, 2098).to_bits(), f64::INFINITY.to_bits());
+        assert_eq!(shift(-min_sub, 2098).to_bits(), f64::NEG_INFINITY.to_bits());
+
+        for x in values {
+            let neg_ref = shift(x, -2099);
+            for e in [-2101, -2100, -2099, -10_000, i32::MIN + 1, i32::MIN] {
+                let got = shift(x, e);
+                if x.is_nan() {
+                    assert!(got.is_nan());
+                } else {
+                    assert_eq!(got.to_bits(), neg_ref.to_bits(), "x={x:?} e={e}");
+                }
+            }
+            let pos_ref = shift(x, 2098);
+            for e in [2098, 2099, 2100, 10_000, i32::MAX - 1, i32::MAX] {
+                let got = shift(x, e);
+                if x.is_nan() {
+                    assert!(got.is_nan());
+                } else {
+                    assert_eq!(got.to_bits(), pos_ref.to_bits(), "x={x:?} e={e}");
+                }
+            }
+        }
+
+        // Single-rounding exactness at the subnormal boundary (no double rounding across -1000 / -1022).
+        // 2^-1025 + 2^-1074 has bit pattern (1 << 49) + 1 (562949953421313);
+        // double-rounding at -1000 then -1 rounds up to (1 << 49) + 2 (562949953421314).
+        let expected_sub = (1u64 << 49) + 1;
+        let x = (1.0 + 11.0 * 2.0_f64.powi(-52)) * 2.0_f64.powi(-24);
+        assert_eq!(shift(x, -1001).to_bits(), expected_sub);
+        let y = (1.0 + 11.0 * 2.0_f64.powi(-52)) * 2.0_f64.powi(999);
+        assert_eq!(shift(y, -2024).to_bits(), expected_sub);
+    }
+
+    #[test]
+    fn wide_preserves_ratio_at_max_decay_scale() {
+        let max_scale = 2_147_483_136;
+        let ratio = Wide::new(2.0_f64.powi(-800), -max_scale)
+            .div(Wide::new(2.0_f64.powi(-600), -max_scale))
+            .value();
+        assert_eq!(ratio, 2.0_f64.powi(-200));
+        assert_eq!(Wide::new(1.0, -max_scale).value().to_bits(), 0.0_f64.to_bits());
+        assert_eq!(Wide::new(-1.0, -max_scale).value().to_bits(), (-0.0_f64).to_bits());
+        let words = Wide::new(1.5, 2048).words();
+        assert_eq!(words, [1.5, 2048.0]);
+        assert_eq!(Wide::from_words(words).div(Wide::new(1.0, 2048)).value(), 1.5);
     }
 }
 

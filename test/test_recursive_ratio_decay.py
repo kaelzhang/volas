@@ -1,4 +1,5 @@
 import pickle
+import time
 from fractions import Fraction
 
 import numpy as np
@@ -184,3 +185,54 @@ def test_tsi_keeps_a_faster_signed_decay_while_the_absolute_cascade_is_normal():
     signed = fraction_ema(fraction_ema(changes, 3), 2)[-1]
     absolute = fraction_ema(fraction_ema([abs(x) for x in changes], 3), 2)[-1]
     assert_ratio({'close': close}, 'tsi:3,2', {rows - 1: float(100 * signed / absolute)})
+
+
+def _flat_run_bars(flat_rows):
+    seed_close = [100.0, 102.0, 99.0, 101.0]
+    seed_high = [101.0, 103.0, 100.0, 102.0]
+    seed_low = [99.0, 101.0, 98.0, 100.0]
+    flat = [100.0] * flat_rows
+    return {
+        'high': seed_high + flat,
+        'low': seed_low + flat,
+        'close': seed_close + flat,
+    }
+
+
+@pytest.mark.parametrize('directive', ['natr:2', 'kcw:2,2,1'])
+def test_long_flat_run_natr_and_kcw_match_across_batch_and_resume(directive):
+    """A 4000-bar zero-range run pushes ATR's DecayScale past 3584 bits; batch and resume stay bit-exact."""
+    data = _flat_run_bars(4000)
+    assert_ratio(data, directive, {4003: 0.0})
+
+
+@pytest.mark.parametrize('directive', ['natr:2', 'kcw:2,2,1'])
+def test_long_flat_run_natr_and_kcw_work_scales_linearly(directive):
+    """Flat-run NATR/KCW must scale linearly with row count rather than quadratically in DecayScale."""
+    small = vl.DataFrame(_flat_run_bars(100_000))
+    large = vl.DataFrame(_flat_run_bars(400_000))
+
+    t0 = time.process_time()
+    out_small = small.exec(directive)
+    cpu_small = time.process_time() - t0
+
+    t1 = time.process_time()
+    out_large = large.exec(directive)
+    cpu_large = time.process_time() - t1
+
+    assert out_small[-1] == 0.0 and out_large[-1] == 0.0
+    # 4x rows: linear work is ~4x; quadratic shift work is ~12-16x (0.16s vs 0.012s on base).
+    assert cpu_large < cpu_small * 8.0, (
+        f'{directive}: 4x flat rows took {cpu_large:.4f}s vs {cpu_small:.4f}s ({cpu_large / max(cpu_small, 1e-9):.1f}x)'
+    )
+
+
+def test_large_scale_ratios_stay_finite_past_single_float_range():
+    """Scales > 2099 bits remain essential: self-ratios and paired-scale ratios stay finite and exact."""
+    rows = 4001
+    p = impulse(rows)
+    trix_line = exact_cascade(2, 3, rows)[-1]
+    assert_ratio({'close': p}, 'trix:2', {rows - 1: float(100 * (trix_line[-1] / trix_line[-2] - 1))})
+    assert_ratio({'high': [2 * v for v in p], 'low': [0.0] * rows, 'close': p},
+                 'kcw:3,2,1', {rows - 1: 3.0})
+    assert_ratio({'close': p}, 'ppo:3,4,1', {rows - 1: -100.0})
