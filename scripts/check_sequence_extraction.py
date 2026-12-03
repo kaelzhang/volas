@@ -15,9 +15,13 @@ an explicit ``extract::<Vec<…>>``, a ``Vec`` method argument, a derived or typ
 from __future__ import annotations
 
 import re
-import subprocess
 import sys
 from pathlib import Path
+
+if __package__:
+    from . import build_config as processes
+else:
+    import build_config as processes
 
 ROOT = Path(__file__).resolve().parent.parent
 TARGET = ROOT / "target" / "sequence-gate"
@@ -45,7 +49,7 @@ def binding_mir() -> str:
     """The MIR of the ``volas-python`` library, compiled as an rlib (nothing to link)."""
     command = ["cargo", "rustc", "-p", "volas-python", "--lib", "--crate-type", "rlib",
                "--target-dir", str(TARGET), "--", "--emit=mir"]
-    subprocess.run(command, cwd=ROOT, check=True)
+    processes.run_child(command, cwd=ROOT, check=True)
     emitted = sorted(TARGET.glob("debug/deps/volas_rs*.mir"), key=lambda path: path.stat().st_mtime)
     if not emitted:
         raise SystemExit(f"check_sequence_extraction: no MIR under {TARGET}")

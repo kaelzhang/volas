@@ -234,3 +234,38 @@ def test_normal_asm_rejects_cargo_feedback_before_compiler(tmp_path, gate, table
     )
     assert not marker.exists(), "normal asm started Cargo with feedback flags"
     assert result.returncode != 0 and "feedback" in result.stderr
+
+
+def test_inline_source_locators_verify_forwarding_wrappers_and_unique_callsites():
+    import sys
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import pgo_asm
+
+    wrapper = "pub fn execute(df: &DataFrame, node: &Ast) -> Result<Column> {\n    // forward\n    execute_node(df.into(), node.node())\n}\n"
+    assert pgo_asm._forwarding_wrapper_call(wrapper, "execute", "execute_node") == (
+        3,
+        "execute_node(df.into(), node.node())",
+    )
+    assert pgo_asm._forwarding_wrapper_call("fn other() {}", "execute", "execute_node") is None
+    assert pgo_asm._forwarding_wrapper_call(
+        "pub fn execute() {\n    check();\n    execute_node(df)\n}\n",
+        "execute",
+        "execute_node",
+    ) is None
+    assert pgo_asm._forwarding_wrapper_call(
+        "pub fn execute() { other_fn(df) }\n",
+        "execute",
+        "execute_node",
+    ) is None
+
+    callsite = "// frame.fold_forming_row(commented)\nframe.fold_forming_row(row, ops)\n"
+    assert pgo_asm._unique_callsite(callsite, "fold_forming_row") == (
+        2,
+        "frame.fold_forming_row(row, ops)",
+    )
+    assert pgo_asm._unique_callsite("// frame.fold_forming_row(only_comment)\n", "fold_forming_row") is None
+    assert pgo_asm._unique_callsite(
+        "a.fold_forming_row(1);\nb.fold_forming_row(2);\n",
+        "fold_forming_row",
+    ) is None

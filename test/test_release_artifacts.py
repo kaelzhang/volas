@@ -83,7 +83,32 @@ def test_local_build_refuses_a_wheel_missing_any_typing_file(tmp_path, monkeypat
     monkeypatch.setattr(build_release, "install", install)
     identity = {"configuration": {"flags": [], "tools": {"linker": {"path": "cc"}}}}
     with pytest.raises(ValueError, match=re.escape(missing)):
-        build_release.build(tmp_path, tmp_path / "artifacts", "normal", "test-target", identity)
+        build_release.build(ROOT, tmp_path / "artifacts", "normal", "test-target", identity)
+
+
+def test_wheel_typing_files_follow_the_workspace_packaging_layout(tmp_path):
+    assert R.wheel_typing_files(ROOT) == set(TYPING_FILES)
+
+    with pytest.raises(ValueError, match="missing pyproject.toml"):
+        R.wheel_typing_files(tmp_path)
+
+    minimal = tmp_path / "minimal"
+    minimal.mkdir()
+    (minimal / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\n[tool.maturin]\npython-packages = ["pkg"]\n'
+    )
+    (minimal / "pkg/__pycache__").mkdir(parents=True)
+    (minimal / "pkg/__init__.py").write_text("")
+    (minimal / "pkg/extra.pyi").write_text("x: int\n")
+    (minimal / "pkg/py.typed").write_text("")
+    (minimal / "pkg/__pycache__/ignored.pyi").write_text("")
+    assert R.wheel_typing_files(minimal) == {"demo/__init__.pyi", "pkg/extra.pyi", "pkg/py.typed"}
+
+    nameless = tmp_path / "nameless"
+    nameless.mkdir()
+    (nameless / "pyproject.toml").write_text("[tool.maturin]\n")
+    with pytest.raises(ValueError, match="extension module name"):
+        R.wheel_typing_files(nameless)
 
 
 def test_the_sbom_names_the_remapped_workspace_and_the_record_follows(tmp_path):

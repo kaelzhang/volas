@@ -12,8 +12,8 @@ The release workflow and the local release build share these checks:
 - ``check``: every file of each wheel or sdist is searched for the workspace root,
   the Cargo home and the home directory of this machine, and for a Cargo or rustup
   directory under any root; a match fails the release;
-- ``check-wheel-typing``: each wheel contains the extension stub, the Timestamp
-  stub and the volas package's PEP 561 marker.
+- ``check-wheel-typing``: each wheel contains the extension stub and every
+  ``.pyi`` / ``py.typed`` file declared by the workspace's Python packages.
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ from pathlib import Path, PurePath, PurePosixPath
 import re
 import sys
 import tarfile
+import tomllib
 import zipfile
 
 WORKSPACE = "/volas"
@@ -107,8 +108,39 @@ def normalize(wheel: Path, workspace: PurePath | str) -> bool:
     return True
 
 
-def check_wheel_typing(wheel: Path) -> None:
-    required = {"volas_rs/__init__.pyi", "volas/_timestamp.pyi", "volas/py.typed"}
+def wheel_typing_files(workspace: Path) -> set[str]:
+    """Typing files the source tree at ``workspace`` ships inside a wheel."""
+    root = Path(workspace).resolve()
+    pyproject = root / "pyproject.toml"
+    if not pyproject.is_file():
+        raise ValueError(f"{root}: missing pyproject.toml")
+    config = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    project = config.get("project", {})
+    maturin = config.get("tool", {}).get("maturin", {})
+    manifest = (root / maturin.get("manifest-path", "Cargo.toml")).resolve()
+    crate = tomllib.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else {}
+    module = (
+        maturin.get("module-name")
+        or crate.get("lib", {}).get("name")
+        or project.get("name")
+        or crate.get("package", {}).get("name")
+    )
+    if not module:
+        raise ValueError(f"{root}: cannot determine extension module name")
+    required = {f"{module}/__init__.pyi"}
+    for package in maturin.get("python-packages", ()):
+        for path in (root / package).rglob("*"):
+            if (
+                path.is_file()
+                and "__pycache__" not in path.relative_to(root).parts
+                and (path.suffix == ".pyi" or path.name == "py.typed")
+            ):
+                required.add(path.relative_to(root).as_posix())
+    return required
+
+
+def check_wheel_typing(wheel: Path, workspace: Path) -> None:
+    required = wheel_typing_files(workspace)
     with zipfile.ZipFile(wheel) as archive:
         missing = required.difference(archive.namelist())
     if missing:
@@ -173,7 +205,7 @@ def main() -> int:
     try:
         if args.action == "check-wheel-typing":
             for wheel in args.artifacts:
-                check_wheel_typing(wheel)
+                check_wheel_typing(wheel, args.workspace)
             print(f"typing files present in {len(args.artifacts)} wheel(s)")
             return 0
         check(args.artifacts, args.workspace, home)

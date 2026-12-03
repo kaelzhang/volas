@@ -55,7 +55,7 @@ def test_the_gate_reports_each_extraction_and_fails(monkeypatch, capsys):
 def test_the_binding_mir_is_the_newest_one_cargo_emitted(monkeypatch, tmp_path):
     commands = []
     monkeypatch.setattr(gate, "TARGET", tmp_path)
-    monkeypatch.setattr(gate.subprocess, "run", lambda command, **kwargs: commands.append((command, kwargs)))
+    monkeypatch.setattr(gate.processes, "run_child", lambda command, **kwargs: commands.append((command, kwargs)))
     with pytest.raises(SystemExit, match="no MIR under"):
         gate.binding_mir()
     deps = tmp_path / "debug" / "deps"
