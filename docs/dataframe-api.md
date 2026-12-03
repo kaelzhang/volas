@@ -341,8 +341,10 @@ ranges without materializing labels. Operations that need per-row storage, such
 as `df.index`, `reset_index(drop=False)`, scalar column assignment, and
 `duplicated()`, raise `MemoryError` if the reservation fails. A length an input
 declares without memory behind it (a `range`, a zero-stride NumPy array, a class's
-`__len__`, a pickle state) is admitted before anything is reserved: storage past the
-host's physical memory raises `MemoryError` naming its bytes. The text repr
+`__len__`, a pickle state) is admitted before anything is reserved, as is what Python
+or NumPy would expand for volas (a sequence listed as cells, an `object` array's
+values, a masked array's mask): storage past the host's physical memory raises
+`MemoryError` naming its bytes. A string is charged with the text it holds. The text repr
 shows five head and five tail labels past 60 rows, with the shape in its footer.
 `to_string(max_rows=...)` uses the same truncation rules as for populated frames.
 

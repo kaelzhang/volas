@@ -99,6 +99,7 @@ fn bound_directive(directive: &volas_core::Directive) -> &volas_directive::Ast {
         .expect("a cached column's directive is a bound volas_directive::Ast")
 }
 
+mod array_like;
 mod arrow;
 mod cell_scalar;
 mod coerce;

@@ -15,33 +15,6 @@ use crate::*;
 
 // --- Helpers shared by label and position assignment ---------------------
 
-/// Whether an assigned value is an array of values rather than one value — the one
-/// classification every assignment surface shares: a list, a tuple, a `Series`, or
-/// anything with one or more dimensions (an `ndarray`, a pandas object) is an array;
-/// a Python / NumPy scalar and a 0-d array are one value. Never decided by whether
-/// the value converts to a number (NumPy converts a one-element array, deprecated).
-pub(crate) fn is_array(v: &Bound<'_, PyAny>) -> bool {
-    use pyo3::types::{PyBool, PyFloat, PyInt};
-    if v.is_exact_instance_of::<PyFloat>()
-        || v.is_exact_instance_of::<PyInt>()
-        || v.is_exact_instance_of::<PyBool>()
-        || v.is_instance_of::<PyString>()
-        || v.is_none()
-    {
-        return false; // the live bar cells: no attribute lookup
-    }
-    if v.is_instance_of::<PyList>()
-        || v.is_instance_of::<PyTuple>()
-        || v.is_instance_of::<PySeries>()
-    {
-        return true;
-    }
-    v.getattr("ndim")
-        .ok()
-        .and_then(|n| n.extract::<usize>().ok())
-        .is_some_and(|n| n >= 1)
-}
-
 /// Convert an array-like assignment value (list / NumPy array / `Series`) to a
 /// [`Column`]; core coerces it toward the target dtype.
 pub(crate) fn value_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
@@ -58,7 +31,7 @@ pub(crate) fn resolve_assignment(
     target: DType,
     n: usize,
 ) -> PyResult<Column> {
-    if is_array(v) {
+    if crate::array_like::is_array(v)? {
         let col = value_to_column(v)?;
         if col.len() != n {
             return Err(PyValueError::new_err(format!(
@@ -101,11 +74,7 @@ pub(crate) fn as_bool_mask<'a>(
     if let Some(bits) = bool_mask_key(sel, labels)? {
         return collect(&bits.values());
     }
-    let bool_dtype = sel.getattr("dtype")
-        .and_then(|d| d.getattr("kind"))
-        .and_then(|k| k.extract::<String>())
-        .is_ok_and(|kind| kind == "b");
-    if bool_dtype {
+    if crate::array_like::dtype_kind(sel)? == Some(b'b') {
         return Err(PyTypeError::new_err("boolean mask must be a one-dimensional bool array, Series or list"));
     }
     Ok(None)
@@ -492,7 +461,7 @@ impl PyDataFrame {
             }
             AxisSel::Many(cols) => cols,
         };
-        if columns.len() > 1 && is_array(value) {
+        if columns.len() > 1 && crate::array_like::is_array(value)? {
             return Err(PyTypeError::new_err("array assignment requires a single selected column"));
         }
         let count = columns.len();

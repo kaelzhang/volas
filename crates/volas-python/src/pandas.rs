@@ -211,8 +211,8 @@ fn pandas_series_to_values<'py>(
         let is_bool = types.call_method1("is_bool_dtype", (&dtype,))?.extract::<bool>()?;
         let is_str = types.call_method1("is_string_dtype", (&dtype,))?.extract::<bool>()?;
         if is_int || is_bool || is_str {
-            let mask = s.call_method0("isna")?.call_method0("tolist")?;
-            let masked = crate::sequence::sequence_items::<bool>(&mask, "missing-value flags")?;
+            let mask = s.call_method0("isna")?.call_method0("to_numpy")?;
+            let masked = crate::coerce::missing_flags(&mask)?;
             let (volas_dtype, filler): (&str, Bound<'py, PyAny>) = if is_int {
                 let numpy_dtype = dtype.getattr("numpy_dtype")?;
                 let dt = if numpy_dtype.getattr("kind")?.extract::<String>()? == "i"

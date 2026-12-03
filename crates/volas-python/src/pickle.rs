@@ -50,7 +50,7 @@ use volas_core::{
 };
 
 use crate::coerce::{numpy_bools, numpy_input, parse_dtype, Plain};
-use crate::sequence::sequence_items;
+use crate::sequence::{sequence_items, sequence_with};
 #[allow(unused_imports)]
 use crate::*;
 
@@ -249,10 +249,19 @@ fn named_columns<'py>(py: Python<'py>, columns: &[(String, Column)]) -> PyResult
     columns.iter().map(|(name, column)| Ok((name.clone(), column_state(py, column)?))).collect()
 }
 
+/// Each `(name, column)` pair converted as it is read: no Python object is kept per
+/// column.
 fn named_columns_from_state(state: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Column)>> {
-    let columns = sequence_items::<(String, Bound<'_, PyAny>)>(state, "named columns")?;
-    columns.into_iter().map(|(name, column)| Ok((name, column_from_state(&column)?))).collect()
+    let read = |pair: Bound<'_, PyAny>| {
+        let (name, column) = pair.extract::<(String, Bound<'_, PyAny>)>()?;
+        Ok(std::ops::ControlFlow::Continue(Some((name, column_from_state(&column)?))))
+    };
+    sequence_with(state, "named columns", read).map(Option::unwrap_or_default)
 }
+
+/// A column read from a state was admitted where its values were read
+/// ([`column_from_state`]): its pair is charged the slot and the name.
+impl crate::sequence::Held for Column {}
 
 /// An error a frame keeps (why a history has no checkpoint) as `(kind, message)`.
 fn error_state(error: &VolasError) -> (&'static str, String) {

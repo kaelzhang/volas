@@ -9,7 +9,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyComplex, PyDate, PyDelta, PyFloat, PyInt, PyString};
 use volas_core::{datetime::NAT, Column, DType};
 
-use crate::{applies, broadcast, frame_index::is_array, na, parse_ts, pyerr, scalar::is_pandas_nat, PyTimestamp};
+use crate::{applies, broadcast, na, parse_ts, pyerr, scalar::is_pandas_nat, PyTimestamp};
 
 #[derive(PartialEq)]
 enum Source {
@@ -103,7 +103,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
             || (self.source == Source::Other
                 && !v.is_exact_instance_of::<PyInt>()
                 && !v.is_exact_instance_of::<PyBool>()
-                && !is_array(v)
+                && !crate::array_like::is_array(v)?
                 && applies(v.extract::<f64>())?.is_some_and(f64::is_nan)))
     }
 
@@ -139,7 +139,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
             return Ok(Column::na_of(target, 1));
         }
         let v = self.value();
-        if self.source == Source::Other && is_array(v) {
+        if self.source == Source::Other && crate::array_like::is_array(v)? {
             return Err(PyTypeError::new_err(format!(
                 "a cell takes one value, not an array ({}) — pass the element itself",
                 v.get_type().name()?
@@ -215,7 +215,7 @@ pub(crate) fn normalize_numpy_scalar<'py>(
         return Ok(None);
     }
     let item = crate::coerce::ndarray_method(array.as_any(), "item", &[], None)?;
-    if is_array(&item) || item.is_instance_of::<PyUntypedArray>() {
+    if crate::array_like::is_array(&item)? || item.is_instance_of::<PyUntypedArray>() {
         return Err(PyTypeError::new_err(
             "a cell takes one value, not a nested array",
         ));
@@ -228,7 +228,7 @@ fn source_type(item: &Bound<'_, PyAny>) -> PyResult<Source> {
     if item.is_none() || item.is(na(py).bind(py)) {
         return Ok(Source::Missing);
     }
-    let kind = crate::coerce::numpy_kind(item);
+    let kind = crate::array_like::dtype_kind(item)?;
     if kind == Some(b'c') || item.is_instance_of::<PyComplex>() {
         return Err(crate::coerce::no_complex_dtype());
     }

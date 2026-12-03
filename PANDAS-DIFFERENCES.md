@@ -603,7 +603,10 @@ across their full year range, including with sub-second UTC offsets. Exceptions
 from `utcoffset()` propagate. A naive `Timestamp` also compares exactly with
 `np.datetime64` scalars and arrays in their native unit, including instants
 outside the datetime64[ns] storage range and instants between nanoseconds. An
-array subclass such as `np.matrix` compares as its base `ndarray`.
+array subclass such as `np.matrix` compares as its base `ndarray` (its shape, dtype
+and `__array_ufunc__` take no part), and the result is a plain `ndarray`. An array is
+told from a scalar by NumPy's own rank wherever a value is assigned, filled or
+compared: an `ndarray` subclass overriding `ndim` is the array it is.
 Array `NaT` elements are unequal and every ordering comparison with them is
 false. Creating or storing an instant still requires a whole nanosecond in range.
 Datetime cells take instants and datetime text. Series and DataFrame comparisons

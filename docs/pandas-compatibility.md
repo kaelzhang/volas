@@ -348,7 +348,8 @@ never re-aligns by label, so a differently-labelled Series raises. A scalar — 
 keeps its exact type: an int is an `int64` column (never a float), `np.int32(7)` an
 `int32` one, `np.float32(0.5)` a `float32` one, `np.array(True)` a `bool` one. An array
 of any other shape, a list or a tuple is values, one per row (a one-element array on a
-two-row frame is a length error, never a broadcast). A boolean-frame mask
+two-row frame is a length error, never a broadcast; an array is told from a scalar by
+NumPy's own rank, so an `ndarray` subclass overriding `ndim` is the array it is). A boolean-frame mask
 (`df[mask] = v`) pairs with the columns by **name** and must carry the frame's index.
 Every cell write (`iloc` / `loc` / `iat` / `at`, `df[mask] = v`) lands in place, all or
 nothing, and on a numeric, bool or datetime column costs time in the cells it writes,

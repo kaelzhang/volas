@@ -110,14 +110,20 @@ impl Column {
     /// of another length is a [`VolasError::Shape`] error, never a partial or
     /// out-of-bounds read.
     pub fn with_missing_mask(&self, missing: &[bool]) -> Result<Column> {
-        let n = self.len();
+        Self::check_missing_mask(self.len(), missing)?;
+        Ok(self.missing_unless(|i| !missing[i]))
+    }
+
+    /// The rule [`Column::with_missing_mask`] holds a mask to — one flag a cell — checked
+    /// against the `n` cells a column will have before they are read.
+    pub fn check_missing_mask(n: usize, missing: &[bool]) -> Result<()> {
         if missing.len() != n {
             return Err(VolasError::Shape(format!(
                 "missing mask has {} entries but the column has {n}",
                 missing.len()
             )));
         }
-        Ok(self.missing_unless(|i| !missing[i]))
+        Ok(())
     }
 
     // The crate's own kernels derive each validity from the values they build (the

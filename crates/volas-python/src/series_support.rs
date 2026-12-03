@@ -69,7 +69,7 @@ pub(crate) fn series_rhs_col(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<C
 /// with the series by position and must have its length (a `ValueError` otherwise).
 /// `None` for any other operand (a scalar, a 0-d array).
 pub(crate) fn array_operand(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
-    if !crate::frame_index::is_array(other) {
+    if !crate::array_like::is_array(other)? {
         return Ok(None);
     }
     let values = pyany_to_column(other)?;
@@ -358,7 +358,7 @@ impl<'a, 'py> FillScalar<'a, 'py> {
                 "fill must be a number, a bool, a string, an instant, volas.NA or a Series, not {name}",
             )))
         };
-        if is_array(value) {
+        if crate::array_like::is_array(value)? {
             return Err(invalid()?);
         }
         let kind = if let Ok(text) = value.extract::<String>() {

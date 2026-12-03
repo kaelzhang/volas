@@ -155,12 +155,10 @@ impl PyDataFrame {
     #[pyo3(signature = (labels, axis = 0, errors = "raise"))]
     pub(crate) fn drop(
         &self,
-        py: Python<'_>,
         labels: &Bound<'_, PyAny>,
         #[pyo3(from_py_with = crate::convert::extract_integer)] axis: i64,
         errors: &str,
     ) -> PyResult<PyDataFrame> {
-        let labels = crate::sequence::argument_items::<Py<PyAny>>(labels, "labels", "labels")?;
         let view = self.read()?;
         let df = view.as_ref();
         let ignore_missing = match errors {
@@ -177,15 +175,14 @@ impl PyDataFrame {
                 "No axis named {axis} for object type DataFrame"
             )));
         }
+        // Each label is converted as it is read — a name, or the row it labels — so no
+        // Python object is kept per label.
         if axis == 1 {
             // a cached directive may be named by any spelling of it
-            let drop_names: Vec<String> = labels
-                .iter()
-                .map(|l| {
-                    let n = l.bind(py).extract::<String>()?;
-                    Ok(self.column_name(&n).unwrap_or(n))
-                })
-                .collect::<PyResult<_>>()?;
+            let drop_names: Vec<String> = crate::sequence::argument_items::<String>(labels, "labels", "labels")?
+                .into_iter()
+                .map(|n| self.column_name(&n).unwrap_or(n))
+                .collect();
             // a missing label is an error (pandas KeyError), not a silent
             // no-op — unless explicitly opted out with errors='ignore'.
             let names = df.names();
@@ -200,23 +197,19 @@ impl PyDataFrame {
             return self.derive_projection(view.contiguous(0, view.rows()).drop_columns(&drop_names).map_err(pyerr)?);
         }
         let index = df.index();
-        let mut targets = Vec::with_capacity(labels.len());
-        for label in &labels {
-            match parse_label(label.bind(py), index) {
-                Ok(target) => targets.push(target),
-                Err(LabelError::Missing(_)) if ignore_missing => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
         // every label must exist in the index, else KeyError — unless errors='ignore'.
-        let mut dropped = Vec::with_capacity(targets.len());
-        for target in &targets {
-            match index.position_of(target) {
-                Some(i) => dropped.push(i),
-                None if !ignore_missing => return Err(PyKeyError::new_err("label not found in axis")),
-                None => {}
+        let row = |label: Bound<'_, PyAny>| -> PyResult<std::ops::ControlFlow<(), Option<usize>>> {
+            let position = match parse_label(&label, index) {
+                Ok(target) => index.position_of(&target),
+                Err(LabelError::Missing(_)) if ignore_missing => None,
+                Err(error) => return Err(error.into()),
+            };
+            match position {
+                None if !ignore_missing => Err(PyKeyError::new_err("label not found in axis")),
+                position => Ok(std::ops::ControlFlow::Continue(position)),
             }
-        }
+        };
+        let mut dropped = crate::sequence::argument_with(labels, "labels", "labels", row)?;
         dropped.sort_unstable();
         dropped.dedup();
         let remaining = df.height() - dropped.len();
