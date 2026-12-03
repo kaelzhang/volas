@@ -321,7 +321,13 @@ impl T3 {
         let value = c1 * e[5] + c2 * e[4] + c3 * e[3] + c4 * e[2];
         // a combine of finite stages past the range is formed from them scaled into it
         // (the stages by value: the hot loop keeps them in registers)
-        if value.is_finite() { value } else { self.wide([e[2], e[3], e[4], e[5]]) }
+        if value.abs() < crate::range::WEIGHTED_FLOOR {
+            crate::range::wide_dot([(c1, e[5]), (c2, e[4]), (c3, e[3]), (c4, e[2])])
+        } else if value.is_finite() {
+            value
+        } else {
+            self.wide([e[2], e[3], e[4], e[5]])
+        }
     }
 
     #[cold]
@@ -355,6 +361,10 @@ fn t3_stage(period: usize) -> Weighted {
     Weighted::new(ema_k(period))
 }
 
+fn t3_factor_in_range(vfactor: f64) -> bool {
+    vfactor == 0.0 || (f64::from_bits((1023 - 128) << 52)..=1.0).contains(&vfactor)
+}
+
 /// Tillson T3 (TA-Lib T3): `c1·e6 + c2·e5 + c3·e4 + c4·e3` over six cascaded
 /// SMA-seeded EMAs in TA-Lib's arithmetic ([`T3`]). Default period 5, vfactor 0.7;
 /// lookback `6·(period-1)`.
@@ -369,6 +379,12 @@ pub fn t3_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, vfactor: 
 
 /// T3 with prices known bounded when `bounded` is true.
 pub fn t3_admitted_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, vfactor: f64, bounded: bool, states: &mut S) -> Vec<f64> {
+    // With these coefficients all the nonzero terms of the combination
+    // stay normal when the stages stay in the signed input band.
+    if !t3_factor_in_range(vfactor) || !smoothing::weighted_prices_in_range(data.iter().copied())
+    {
+        return t3_pass_with::<true, false, S>(data, period, vfactor, states).0;
+    }
     if bounded && (0.0..=1.0).contains(&vfactor) {
         return t3_pass_with::<false, true, S>(data, period, vfactor, states).0;
     }
@@ -473,7 +489,11 @@ pub fn tema_resume(
 /// Final T3 state `[e0..e5]`, or `None` if unseeded. Pairs with [`t3_resume`].
 pub fn t3_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
     let stage = t3_stage(period);
-    let e = kernels::cascade_final::<6>(data, period, move |p: f64, x: f64| stage.step(p, x))?;
+    let e = if smoothing::weighted_prices_in_range(data.iter().copied()) {
+        kernels::cascade_final::<6>(data, period, move |p, x| stage.plain(p, x))
+    } else {
+        kernels::cascade_final::<6>(data, period, move |p, x| stage.step(p, x))
+    }?;
     Some(e.to_vec())
 }
 
@@ -491,10 +511,14 @@ pub fn t3_resume(
 ) -> Option<Vec<f64>> {
     if period == 0 || from > data.len() { return None; }
     let t3 = T3::new(period, vfactor);
-    let n = data.len();
-    let mut e = [state[0], state[1], state[2], state[3], state[4], state[5]];
-    out.reserve(n.saturating_sub(from));
-    out.extend(data[from..n].iter().map(|&x| t3.advance(&mut e, x)));
+    let tail = &data[from..];
+    let mut e = *state;
+    out.reserve(tail.len());
+    if t3_factor_in_range(vfactor) && smoothing::weighted_prices_in_range(e.into_iter().chain(tail.iter().copied())) {
+        out.extend(tail.iter().map(|&x| t3.advance_plain(&mut e, x)));
+    } else {
+        out.extend(tail.iter().map(|&x| t3.advance(&mut e, x)));
+    }
     Some(e.to_vec())
 }
 

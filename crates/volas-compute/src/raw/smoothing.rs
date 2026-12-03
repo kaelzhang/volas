@@ -91,11 +91,28 @@ impl Weighted {
     /// One step `(k·x) + ((1 − k)·prev)`.
     #[inline(always)]
     pub(crate) fn step(self, prev: f64, x: f64) -> f64 {
-        let value = self.k * x + self.rest * prev;
+        let value = self.underflow_checked(prev, x);
         if value.is_finite() { value } else { self.wide(prev, x) }
     }
 
-    /// [`Weighted::step`] in plain arithmetic (see [`ema_plain`]).
+    /// Use when the caller recovers overflow at the recurrence's carried scale.
+    #[inline(always)]
+    pub(crate) fn underflow_checked(self, prev: f64, x: f64) -> f64 {
+        let value = self.plain(prev, x);
+        if value.abs() < crate::range::WEIGHTED_FLOOR { self.small(prev, x, value) }
+        else { value }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn small(self, prev: f64, x: f64, value: f64) -> f64 {
+        let lost = crate::range::product_needs_recovery(self.k * x, self.k, x)
+            || crate::range::product_needs_recovery(self.rest * prev, self.rest, prev);
+        if lost { crate::range::wide_dot([(self.k, x), (self.rest, prev)]) }
+        else { value }
+    }
+
+    /// [`Weighted::step`] in plain arithmetic for a proven operand range.
     #[inline(always)]
     pub(crate) fn plain(self, prev: f64, x: f64) -> f64 {
         self.k * x + self.rest * prev
@@ -107,6 +124,15 @@ impl Weighted {
     fn wide(self, prev: f64, x: f64) -> f64 {
         crate::range::widened([prev, x], 1, |[prev, x]| self.k * x + self.rest * prev)
     }
+}
+
+/// A convex cascade on same-sign inputs in this band stays far above
+/// underflow, even with the smallest nonzero weight of a usize-sized period.
+pub(crate) fn weighted_prices_in_range(mut prices: impl Iterator<Item = f64>) -> bool {
+    let Some(first) = prices.next() else { return true };
+    let band = f64::from_bits((1023 - 484) << 52)..=volas_core::missing::INPUT_MAGNITUDE_LIMIT;
+    let signed = |x: f64| x.is_sign_negative() == first.is_sign_negative() && band.contains(&x.abs());
+    signed(first) && prices.all(signed)
 }
 
 /// Wilder's average over `period` (`ta_ATR.c`, `ta_NATR.c`, `ta_RSI.c`, `ta_CMO.c`, the
@@ -178,6 +204,12 @@ impl Wilder {
 /// by the period. Returns `(gain, loss)`.
 #[inline]
 pub(crate) fn gain_loss_seed(period: usize, change: impl Fn(usize) -> f64) -> (f64, f64) {
+    let [gain, loss] = gain_loss_sums(period, &change).map(|sum| sum / period as f64);
+    if gain.is_finite() && loss.is_finite() { (gain, loss) } else { gain_loss_seed_wide(period, change) }
+}
+
+/// The ordered sums before the seed's division.
+pub(crate) fn gain_loss_sums(period: usize, change: impl Fn(usize) -> f64) -> [f64; 2] {
     let (mut gain, mut loss) = (0.0, 0.0);
     for i in 1..=period {
         let d = change(i);
@@ -187,8 +219,7 @@ pub(crate) fn gain_loss_seed(period: usize, change: impl Fn(usize) -> f64) -> (f
             gain += d;
         }
     }
-    let (gain, loss) = (gain / period as f64, loss / period as f64);
-    if gain.is_finite() && loss.is_finite() { (gain, loss) } else { gain_loss_seed_wide(period, change) }
+    [gain, loss]
 }
 
 /// [`gain_loss_seed`] where finite changes carried a side's sum past the range: both

@@ -483,7 +483,9 @@ class DataFrame:
     @overload
     def __getitem__(self, key: _BoolMask | list[str], /) -> DataFrame: ...
     # See docs/indicator-inputs.md for intermediate overflow and underflow recovery.
-    # ALMA preserves relative Gaussian weights at extreme sigma.
+    # ALMA preserves tiny Gaussian weight contributions through multiplication.
+    # SWMA, T3, ADOSC and KDJ recover subnormal weighted terms.
+    # RSI and CMO preserve gain/loss ratios through seed and decay underflow.
     # PPO and BIAS recover overflowing MA differences. NVI and PVI preserve growth after steep drops.
     # RSI, IMI, ±DI and ULTOSC keep representable percentages from tiny quotients.
     # AD close-location flows and EMA seeds retain small terms exposed by cancellation.
