@@ -82,6 +82,30 @@ fn observes_owned_allocator_checks() {
     assert {'LDFLAGS', 'RUSTFLAGS'} <= set(environment['removed'])
 
 
+def test_coverage_dlpack_test_observes_owned_allocator_checks(tmp_path):
+    cargo = tmp_path / "cargo"
+    cargo.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "print(json.dumps([sys.argv[1:], os.environ.get('MallocPreScribble'), "
+        "os.environ.get('MALLOC_PERTURB_'), os.environ.get('RUSTFLAGS')]))\n"
+    )
+    cargo.chmod(0o755)
+    source = (ROOT / "scripts/coverage.sh").read_text()
+    # Run only the production metadata-test command, with Cargo replaced by a recorder.
+    command = next(line for line in source.splitlines() if "cargo test -p volas-python --test dlpack_metadata" in line)
+    result = subprocess.run(
+        ["/bin/bash", "-eu", "-c", command], cwd=ROOT,
+        env={"HOME": str(tmp_path), "PATH": str(tmp_path), "PYTHON": sys.executable,
+             "MallocPreScribble": "1", "MALLOC_PERTURB_": "170", "RUSTFLAGS": "--invalid-ambient"},
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == [
+        ["test", "-p", "volas-python", "--test", "dlpack_metadata", "--quiet"], "1", "170", None,
+    ]
+
+
 def test_owned_inputs_survive_by_provenance_in_real_child(tmp_path):
     keys = ['MallocPreScribble', 'MALLOC_PERTURB_', 'MallocScribble',
             'ASAN_OPTIONS', 'VOLAS_CUSTOM_HARNESS_GUARD']
