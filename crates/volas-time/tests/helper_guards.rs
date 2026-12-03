@@ -36,7 +36,7 @@ fn one_period_aggregator_keeps_last_duplicate_and_grid_label() {
         vec![Column::f64(vec![1.,2.,3.]),Column::f64(vec![10.,20.,30.])],
         vec![60_000_000_000,60_000_000_000,120_000_000_000], Tz::Utc, None).unwrap();
     let out = Cumulator::from_raw(&input, TimeFrame::Min5, AggSpec::ohlcv()).unwrap().into_frame().unwrap();
-    assert_eq!(out.column("open").unwrap().to_f64_vec(),[2.]);
-    assert_eq!(out.column("close").unwrap().to_f64_vec(),[30.]);
-    assert_eq!(out.index().to_column().unwrap().to_f64_vec(),[0.]);
+    assert_eq!(out.column("open").unwrap().to_f64_vec().unwrap(),[2.]);
+    assert_eq!(out.column("close").unwrap().to_f64_vec().unwrap(),[30.]);
+    assert_eq!(out.index().to_column().unwrap().to_f64_vec().unwrap(),[0.]);
 }

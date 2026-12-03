@@ -131,7 +131,7 @@ fn one_pass(df: &DataFrame, node: &Ast, marks: &[usize]) -> Option<WithAnchors> 
     // the head's values in front of the resumed rows, the last row after them
     let head_values = crate::exec::execute(&df.slice_data(0, head), node).ok()?;
     let mut values = Vec::with_capacity(h);
-    values.extend(into_f64(head_values));
+    values.extend(into_f64(head_values).ok()?);
     let mut from = head;
     let mut points = super::state::FramedPoints::with_capacity(marks.len(), state.len());
     if marks.contains(&head) { points.push(head, &state); }

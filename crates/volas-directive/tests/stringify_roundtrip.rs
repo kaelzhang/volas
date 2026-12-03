@@ -126,7 +126,7 @@ fn expr(rng: &mut Rng, depth: usize) -> String {
 }
 
 fn same_column(a: &Column, b: &Column) -> bool {
-    let (a, b) = (a.to_f64_vec(), b.to_f64_vec());
+    let (a, b) = (a.to_f64_vec().unwrap(), b.to_f64_vec().unwrap());
     a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()))
 }
 

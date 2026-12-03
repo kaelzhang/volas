@@ -25,19 +25,19 @@ fn every_command_publishes_safe_short_history_states() {
                 let mut sparse = frame(2 * (lookback(&node) + 1) + 2 + n);
                 let total = sparse.height();
                 for name in ["open", "high", "low", "close", "volume"] {
-                    let mut values = sparse.column(name).unwrap().to_f64_vec();
+                    let mut values = sparse.column(name).unwrap().to_f64_vec().unwrap();
                     values[..total - n].fill(f64::NAN);
                     sparse.set_column(name, Column::f64(values)).unwrap();
                 }
                 let (got, _, _) = execute_with_states(&sparse, &node).unwrap();
-                assert!(same(&got.to_f64_vec(), &execute(&sparse, &node).unwrap().to_f64_vec()), "sparse {text} n={n}");
+                assert!(same(&got.to_f64_vec().unwrap(), &execute(&sparse, &node).unwrap().to_f64_vec().unwrap()), "sparse {text} n={n}");
             }
             let (got, after, _) = execute_with_states(&head, &node).unwrap();
-            assert!(same(&got.to_f64_vec(), &execute(&head, &node).unwrap().to_f64_vec()), "{text} n={n}");
+            assert!(same(&got.to_f64_vec().unwrap(), &execute(&head, &node).unwrap().to_f64_vec().unwrap()), "{text} n={n}");
             if let Some(state) = after {
                 let next = frame(n + 1);
                 if let Some((tail, _)) = execute_resume(&next, &node, &state, n, n+1, 0) {
-                    assert!(same(&tail.to_f64_vec(), &execute(&next, &node).unwrap().to_f64_vec()[n..]), "{text} n={n}");
+                    assert!(same(&tail.to_f64_vec().unwrap(), &execute(&next, &node).unwrap().to_f64_vec().unwrap()[n..]), "{text} n={n}");
                 }
             }
         }

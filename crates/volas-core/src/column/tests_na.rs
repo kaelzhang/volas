@@ -14,7 +14,7 @@ fn na_i64(vals: &[i64], present: &[bool]) -> Column {
 
 /// Assert a column's present/missing pattern and present values (NA -> NaN).
 fn assert_na(c: &Column, expected: &[f64]) {
-    let got = c.to_f64_vec();
+    let got = c.to_f64_vec().unwrap();
     assert_eq!(got.len(), expected.len());
     for (g, e) in got.iter().zip(expected) {
         if e.is_nan() {
@@ -72,7 +72,7 @@ fn na_reductions_skip_missing() {
     ));
     // the f64-funnel (mean / std / …) skips NA because to_f64_vec maps it to
     // NaN: here the present values are 1 and 3.
-    let present: Vec<f64> = c.to_f64_vec().into_iter().filter(|x| !x.is_nan()).collect();
+    let present: Vec<f64> = c.to_f64_vec().unwrap().into_iter().filter(|x| !x.is_nan()).collect();
     assert_eq!(present, vec![1.0, 3.0]);
 }
 

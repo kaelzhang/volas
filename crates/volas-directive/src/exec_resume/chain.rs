@@ -179,7 +179,7 @@ fn evaluate(df: &DataFrame, node: &Ast, marks: &[usize], seal: bool) -> volas_co
         if seal && super::prefix::requires_prefix_checkpoint(own) {
             a = super::prefix::seal(&frame, own, h);
         }
-        let values = into_f64(col);
+        let values = into_f64(col)?;
         after = after.zip(a.clone()).map(|(mut chain, a)| {
             keep(&mut chain, &a, &values, h, l);
             chain
@@ -261,7 +261,7 @@ pub(super) fn resume(
         // the node's values over the window: those remembered, then the new rows'
         let mut values = Vec::with_capacity(held + new);
         values.extend_from_slice(&ring[l - held..]);
-        values.extend(into_f64(col));
+        values.extend(into_f64(col).ok()?);
         super::state::push_chain(&mut next, &state, ring.iter().copied().chain(values[held..].iter().copied()).skip(l + new - next_l));
         win.set_column(&plan.names[k], Column::f64(values)).ok()?;
     }

@@ -36,9 +36,8 @@ impl PyRow {
     }
 
     /// The row's values as a 1-D ``(n_columns,)`` float64 NumPy array. Only valid for
-    /// an all-numeric row — a str / datetime cell cannot be represented as float64
-    /// without a silent NaN, so it errors; read those via ``to_dict()`` or
-    /// ``row[col]`` instead.
+    /// a numeric/bool row with every integer in the float64-exact range.
+    /// Read large integers, strings and datetimes via ``to_dict()`` or ``row[col]``.
     ///
     /// Returns:
     ///     numpy.ndarray
@@ -48,7 +47,7 @@ impl PyRow {
         }
         // a Row is a single 1-D record -> shape (n,), like pandas
         // df.iloc[0].to_numpy() (was a 2-D (1, n) frame export).
-        let (data, _h, _w) = self.inner.to_row_major_f64();
+        let (data, _h, _w) = self.inner.to_row_major_f64().map_err(pyerr)?;
         Ok(data.into_pyarray(py))
     }
 

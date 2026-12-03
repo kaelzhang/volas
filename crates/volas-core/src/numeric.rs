@@ -269,7 +269,9 @@ pub const F64_EXACT_INT: u64 = 1 << 53;
 /// Whether integer `x` may enter float64 math (`|x| <= 2^53`).
 #[inline]
 pub fn in_f64_domain(x: i64) -> bool {
-    x.unsigned_abs() <= F64_EXACT_INT
+    // Shift the signed interval to an unsigned interval so one comparison
+    // admits both endpoints and rejects i64::MIN as well.
+    (x as u64).wrapping_add(F64_EXACT_INT) <= 2 * F64_EXACT_INT
 }
 
 /// The error a float64-domain operation raises for an integer past 2^53.

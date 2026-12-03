@@ -133,7 +133,7 @@
     #[test]
     fn row_major_export() {
         let df = sample();
-        let (data, h, w) = df.to_row_major_f64();
+        let (data, h, w) = df.to_row_major_f64().unwrap();
         assert_eq!((h, w), (3, 2));
         assert_eq!(data, vec![1.0, 10.0, 2.0, 20.0, 3.0, 30.0]);
         // A missing cell (int NA, bool NA, datetime NaT) exports as NaN, never the
@@ -148,7 +148,7 @@
             None,
         )
         .unwrap();
-        let (d2, _, _) = na_df.to_row_major_f64(); // row-major, w = 3
+        let (d2, _, _) = na_df.to_row_major_f64().unwrap(); // row-major, w = 3
         assert_eq!(d2[0], 1.0); // i[0]
         assert!(d2[3].is_nan() && d2[4].is_nan() && d2[5].is_nan()); // row 1: NA, NA, NaT
         assert_eq!(d2[6], 3.0); // i[2]

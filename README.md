@@ -231,6 +231,8 @@ df.to_numpy()                    # 2-D ndarray (rows x columns)
 
 `np.asarray(df, dtype=...)` follows the same dtype and missing-value rules as
 `df.to_numpy()`. The NumPy export allocates, so `copy=False` raises `ValueError`.
+The default numeric matrix is `float64` and raises `TypeError` for integers outside
+`±2**53`. Use `dtype='int64'` or `dtype='object'` to keep large integers exact.
 Use `df.fill_into(out, columns=names)` to write native column values into a
 preallocated float32 or float64 array, with no temporary storage that grows
 with the frame's rows or columns. With exact labels in a built-in list or tuple,

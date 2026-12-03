@@ -3,7 +3,7 @@ use numpy::IntoPyArray;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
-use volas_core::{Buffer, ColumnExport, StrBuffer, Validity};
+use volas_core::{Buffer, Column, ColumnExport, StrBuffer, Validity};
 
 /// Resolve a NumPy array protocol request for an export that allocates: the element
 /// dtype of the requested descriptor. For a subarray dtype (`'(2,)f8'`) NumPy itself
@@ -32,14 +32,14 @@ pub(crate) fn admit_shape(shape: &[usize], itemsize: usize) -> PyResult<()> {
     Err(PyValueError::new_err(format!("a {shape:?} array of {itemsize}-byte cells is more than NumPy can hold")))
 }
 
-pub(crate) struct NumpyExport<'py>(pub(crate) Python<'py>);
-impl<'py> ColumnExport for NumpyExport<'py> {
+pub(crate) struct NumpyExport<'py, 'a>(pub(crate) Python<'py>, pub(crate) &'a str);
+impl<'py> ColumnExport for NumpyExport<'py, '_> {
     type Output = PyResult<Bound<'py, PyAny>>;
     fn f64(self, v: Buffer<f64>) -> Self::Output { Ok(v.into_vec().into_pyarray(self.0).into_any()) }
     fn f32(self, v: Buffer<f32>) -> Self::Output { Ok(v.into_vec().into_pyarray(self.0).into_any()) }
     fn i64(self, v: Buffer<i64>, valid: &Validity) -> Self::Output {
         Ok(if valid.has_nulls() {
-            v.iter().enumerate().map(|(i, &x)| if valid.is_valid(i) { x as f64 } else { f64::NAN }).collect::<Vec<_>>().into_pyarray(self.0).into_any()
+            Column::export_i64_as_f64(&v, valid, Some(self.1)).map_err(crate::pyerr)?.into_pyarray(self.0).into_any()
         } else { v.into_vec().into_pyarray(self.0).into_any() })
     }
     fn i32(self, v: Buffer<i32>, valid: &Validity) -> Self::Output {

@@ -72,12 +72,12 @@ impl Column {
         Self { data: ColumnData::Datetime(values) }
     }
 
-    /// Take ownership of float64 values, converting other dtypes when needed.
+    /// Take ownership of a checked float64 export, converting other dtypes when needed.
     /// A uniquely owned float64 buffer is moved without copying.
     #[inline]
-    pub fn into_f64_vec(self) -> Vec<f64> {
+    pub fn into_f64_vec(self) -> Result<Vec<f64>> {
         match self.data {
-            ColumnData::F64(values) => values.into_vec(),
+            ColumnData::F64(values) => Ok(values.into_vec()),
             _ => self.to_f64_vec(),
         }
     }

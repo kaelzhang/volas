@@ -25,7 +25,7 @@ impl PySeries {
         na_value: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let dtype = dtype.map(|dt| PyString::new(py, dt).into_any());
-        column_to_numpy_with(py, self.inner.data(), dtype.as_ref(), na_value.as_ref())
+        column_to_numpy_with(py, self.inner.data(), self.inner.name(), dtype.as_ref(), na_value.as_ref())
     }
 
     /// NumPy array protocol, so `np.isnan(series)` etc. work directly. Honors a
@@ -38,7 +38,7 @@ impl PySeries {
         copy: Option<bool>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let dtype = crate::numpy_export::array_dtype(py, dtype, copy)?;
-        column_to_numpy_with(py, self.inner.data(), dtype.as_ref(), None)
+        column_to_numpy_with(py, self.inner.data(), self.inner.name(), dtype.as_ref(), None)
     }
 
     /// Arrow PyCapsule schema protocol: a lone `arrow_schema` capsule (the column's
@@ -85,7 +85,7 @@ impl PySeries {
         let kwargs = PyDict::new(py);
         kwargs.set_item("index", crate::pandas::index_to_pandas(py, &pd, self.inner.index())?)?;
         kwargs.set_item("name", self.inner.name())?;
-        let values = crate::pandas::column_to_pandas(py, &pd, self.inner.data(), nullable)?;
+        let values = crate::pandas::column_to_pandas(py, &pd, self.inner.data(), self.inner.name(), nullable)?;
         pd.call_method("Series", (values,), Some(&kwargs))
     }
 

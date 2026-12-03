@@ -446,13 +446,16 @@ impl Column {
         self.known_input_fact().map(|fact| fact == crate::missing::InputFact::NonFinite)
     }
 
-    /// Materialize the values as `f64` (`bool` -> 0.0/1.0, `i64` / `datetime` ->
-    /// as f64, `str` -> NaN). Used to feed indicator kernels, which operate on
-    /// `f64`.
-    pub fn to_f64_vec(&self) -> Vec<f64> {
+    /// Materialize the default float64 export. An int64 outside the float64
+    /// domain raises. See [`export_f64`](Self::export_f64) for the projection rules.
+    pub fn to_f64_vec(&self) -> Result<Vec<f64>> {
+        self.export_f64(0..self.len(), None, export::CollectF64)
+    }
+
+    fn project_f64_vec(&self) -> Vec<f64> {
         match &self.data {
             ColumnData::F64(v) => v.to_vec(),
-            _ => self.export_f64(0..self.len(), export::CollectF64),
+            _ => self.project_f64(0..self.len(), export::CollectF64),
         }
     }
 
@@ -464,7 +467,7 @@ impl Column {
     /// int32 / bool / float inputs always fit; missing cells read as `NaN`.
     pub fn to_f64_domain(&self, op: &str) -> Result<Vec<f64>> {
         self.check_f64_domain(op)?;
-        Ok(self.to_f64_vec())
+        Ok(self.project_f64_vec())
     }
 
     /// The check of [`to_f64_domain`](Self::to_f64_domain) alone, for a reader that
@@ -480,7 +483,7 @@ impl Column {
 
     /// Value at position `i` coerced to `f64`, **ignoring validity** (a missing
     /// cell reads its raw placeholder); callers check validity first (e.g.
-    /// [`truth_at`](Self::truth_at)). NumPy export goes through `to_f64_vec`.
+    /// [`truth_at`](Self::truth_at)). Bulk float64 exports use [`export_f64`](Self::export_f64).
     pub fn get_f64(&self, i: usize) -> f64 {
         match self {
             Column { data: ColumnData::F64(v) } => v[i],
@@ -518,7 +521,7 @@ impl Column {
         match self {
             Column { data: ColumnData::I64(v, _) } => Ok(v.to_vec()),
             _ => self
-                .to_f64_vec()
+                .project_f64_vec()
                 .iter()
                 .enumerate()
                 .map(|(i, &x)| {
@@ -564,7 +567,7 @@ impl Column {
             Column { data: ColumnData::I32(v, _) } => Ok(v.to_vec()),
             Column { data: ColumnData::Bool(v, _) } => Ok(v.iter().map(|&b| b as i32).collect()),
             _ => self
-                .to_f64_vec()
+                .project_f64_vec()
                 .iter()
                 .enumerate()
                 .map(|(i, &x)| {
@@ -584,7 +587,7 @@ impl Column {
     pub fn to_f32_vec(&self) -> Vec<f32> {
         match self {
             Column { data: ColumnData::F32(v) } => v.to_vec(),
-            _ => self.to_f64_vec().iter().map(|&x| x as f32).collect(),
+            _ => self.project_f64_vec().iter().map(|&x| x as f32).collect(),
         }
     }
 

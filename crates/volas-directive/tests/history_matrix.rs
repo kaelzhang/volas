@@ -38,7 +38,7 @@ fn first_diff(got: &[f64], want: &[f64]) -> Option<String> {
 fn check(df: &DataFrame, node: &Ast, operands: usize) -> Vec<String> {
     let mut fails = Vec::new();
     let n = df.height();
-    let Ok(whole) = execute(df, node).map(|c| c.to_f64_vec()) else { return fails };
+    let Ok(whole) = execute(df, node).map(|c| c.to_f64_vec().unwrap()) else { return fails };
     let lb = lookback(node);
     let cuts: BTreeSet<usize> = [1, 2, lb, lb + 1, lb + 2, n / 2, n - 2]
         .into_iter()
@@ -57,7 +57,7 @@ fn check(df: &DataFrame, node: &Ast, operands: usize) -> Vec<String> {
                 FROM_STATE.with(|c| c.set(c.get() + 1));
                 match replay(&part, node, &kept, part.height(), df.origin()) {
                     Some((got, _)) => {
-                        if let Some(why) = first_diff(&got.to_f64_vec(), &whole[cut..]) {
+                        if let Some(why) = first_diff(&got.to_f64_vec().unwrap(), &whole[cut..]) {
                             fails.push(format!("replay from a carried state at {cut}: {why}"));
                         }
                     }
@@ -70,7 +70,7 @@ fn check(df: &DataFrame, node: &Ast, operands: usize) -> Vec<String> {
         let end = frame.height();
         match replay(&frame, node, &cp, end, df.origin()) {
             Some((got, next)) => {
-                if let Some(why) = first_diff(&got.to_f64_vec(), &whole[cut..]) {
+                if let Some(why) = first_diff(&got.to_f64_vec().unwrap(), &whole[cut..]) {
                     fails.push(format!("replay from {cut}: {why}"));
                 }
                 assert_eq!(next.at, n - 1);
@@ -87,8 +87,8 @@ fn check(df: &DataFrame, node: &Ast, operands: usize) -> Vec<String> {
             fails.push(format!("replay {mid}.. declined"));
             continue;
         };
-        let mut chained = a.to_f64_vec();
-        chained.extend(b.to_f64_vec());
+        let mut chained = a.to_f64_vec().unwrap();
+        chained.extend(b.to_f64_vec().unwrap());
         if let Some(why) = first_diff(&chained, &whole[cut..]) {
             fails.push(format!("chained {cut}..{mid}..: {why}"));
         }
@@ -266,8 +266,8 @@ fn a_warm_up_checkpoint_keeps_bounded_seed_state() {
     assert!(cp.state.is_some());
     assert!(cp.raw.is_empty());
     let (got, next) = replay(&df.slice_data(4, 40), &node, &cp, 36, df.origin()).unwrap();
-    let want = execute(&df, &node).unwrap().to_f64_vec();
-    assert!(first_diff(&got.to_f64_vec(), &want[4..]).is_none());
+    let want = execute(&df, &node).unwrap().to_f64_vec().unwrap();
+    assert!(first_diff(&got.to_f64_vec().unwrap(), &want[4..]).is_none());
     assert!(next.state.is_some());
     // a replay with nothing after the checkpoint keeps it
     let (none, same_cp) = replay(&df.slice_data(4, 40), &node, &cp, 0, df.origin()).unwrap();
@@ -329,10 +329,10 @@ fn a_window_line_depends_on_its_lookback_rows_alone() {
             let l = lookback(&node);
             for data in &classes {
                 let Ok(whole) = execute(&data.frame, &node) else { continue };
-                let whole = whole.to_f64_vec();
+                let whole = whole.to_f64_vec().unwrap();
                 for k in (l..ROWS).step_by(7).chain([ROWS - 1]) {
                     let Ok(part) = execute(&data.frame.slice_data(k - l, k + 1), &node) else { continue };
-                    let got = part.to_f64_vec()[l];
+                    let got = part.to_f64_vec().unwrap()[l];
                     if !same(got, whole[k]) {
                         fails.push(format!("{text} [{}] row {k}: {got:?} != {:?}", data.name, whole[k]));
                         break;
@@ -354,9 +354,9 @@ fn a_cross_reads_the_row_before_its_operands() {
         let node = parse(text).unwrap();
         let l = lookback(&node);
         for data in &classes {
-            let whole = execute(&data.frame, &node).unwrap().to_f64_vec();
+            let whole = execute(&data.frame, &node).unwrap().to_f64_vec().unwrap();
             for (k, &want) in whole.iter().enumerate().skip(l) {
-                let got = execute(&data.frame.slice_data(k - l, k + 1), &node).unwrap().to_f64_vec()[l];
+                let got = execute(&data.frame.slice_data(k - l, k + 1), &node).unwrap().to_f64_vec().unwrap()[l];
                 if !same(got, want) {
                     fails.push(format!("{text} [{}] row {k}: {got:?} != {want:?}", data.name));
                     break;
@@ -377,14 +377,14 @@ fn macdext_wma_tema_checkpoint_replays_the_complete_window() {
     close[80] = f64::NAN;
     let df = frame(close);
     let node = parse("macdext:5,2,10,4").unwrap();
-    let full = execute(&df, &node).unwrap().to_f64_vec();
+    let full = execute(&df, &node).unwrap().to_f64_vec().unwrap();
     let mut cp = capture(&df, &node, 82).unwrap();
     assert!(cp.state.is_some());
     let kept = df.slice_data(40, 160);
     let mut from = 82;
     for end in [83, 90, 160] {
         let (got, next) = replay(&kept, &node, &cp, end - 40, df.origin()).unwrap();
-        assert_eq!(got.to_f64_vec().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        assert_eq!(got.to_f64_vec().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             full[from..end].iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "rows {from}..{end}");
         let fresh = capture(&df, &node, end).unwrap();
         assert_eq!(next.state.as_ref().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),

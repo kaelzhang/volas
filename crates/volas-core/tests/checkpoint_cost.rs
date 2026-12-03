@@ -194,8 +194,8 @@ fn a_compacted_float_window_owns_writable_columns_until_its_next_drop() {
         assert_eq!((borrowed, calls), (0, 0),
             "live retention must not copy its slab into mutable columns or grow them again: {bytes} B");
         assert_eq!(kept.height(), 32);
-        assert_eq!(kept.column("close").unwrap().to_f64_vec()[16], 3.0);
-        assert_eq!(frame.column("close").unwrap().to_f64_vec()[16], 1.0);
+        assert_eq!(kept.column("close").unwrap().to_f64_vec().unwrap()[16], 3.0);
+        assert_eq!(frame.column("close").unwrap().to_f64_vec().unwrap()[16], 1.0);
     }
 }
 
@@ -231,7 +231,7 @@ fn live_compaction_reuses_unique_float_column_capacity() {
             vec![column(), column()], None).unwrap();
         let (_, calls, bytes) = measure(|| frame.compact_tail(16, &NoReplay));
         assert_eq!(frame.height(), 16);
-        assert_eq!(frame.column("close").unwrap().to_f64_vec()[0], 16.0);
+        assert_eq!(frame.column("close").unwrap().to_f64_vec().unwrap()[0], 16.0);
         assert_eq!((calls, bytes), (0, 0), "unique live columns and range index need no new owner");
     }
 }
@@ -248,11 +248,11 @@ fn live_compaction_bounds_shared_borrowed_and_oversized_owners() {
             let parent = shared.then(|| frame.clone());
             let (_, _, bytes) = measure(|| frame.compact_tail(16, &NoReplay));
             assert!(bytes < 4096, "copy only the bounded retained range: {bytes}");
-            assert_eq!(frame.column("close").unwrap().to_f64_vec()[0], (size - 16) as f64);
+            assert_eq!(frame.column("close").unwrap().to_f64_vec().unwrap()[0], (size - 16) as f64);
             assert!(!frame.column("close").unwrap().has_nan());
             assert!(!frame.column("close").unwrap().has_nonfinite());
             if let Some(parent) = &parent {
-                assert!(parent.column("close").unwrap().to_f64_vec()[0].is_nan());
+                assert!(parent.column("close").unwrap().to_f64_vec().unwrap()[0].is_nan());
             }
             drop(parent);
             frame.compact_tail(16, &NoReplay);
@@ -264,9 +264,9 @@ fn live_compaction_bounds_shared_borrowed_and_oversized_owners() {
     let mut ints = DataFrame::new(vec!["x".into()], vec![Column::i64((0..32).collect())], None).unwrap();
     let mut retained = ints.retain_tail(16, &NoReplay);
     assert_eq!((retained.origin(), retained.height()), (16, 16));
-    assert_eq!(retained.column("x").unwrap().to_f64_vec(), (16..32).map(f64::from).collect::<Vec<_>>());
+    assert_eq!(retained.column("x").unwrap().to_f64_vec().unwrap(), (16..32).map(f64::from).collect::<Vec<_>>());
     retained.set_column("x", Column::i64(vec![99; 16])).unwrap();
-    assert_eq!(ints.column("x").unwrap().to_f64_vec()[16], 16.0);
+    assert_eq!(ints.column("x").unwrap().to_f64_vec().unwrap()[16], 16.0);
     ints.compact_tail(16, &NoReplay);
-    assert_eq!(ints.column("x").unwrap().to_f64_vec()[0], 16.0);
+    assert_eq!(ints.column("x").unwrap().to_f64_vec().unwrap()[0], 16.0);
 }

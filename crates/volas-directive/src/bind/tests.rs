@@ -147,11 +147,11 @@ fn directive_named_data_shadows_commands_in_every_operand() {
         vec![Column::f64(data.clone()), Column::f64(data.clone())], None).unwrap();
     for text in ["atr:14", "ATR:14", "atr:014@high,low,close", "atr:14+0", "CHANGE", "change:", "change:*1"] {
         let node = bind_frame(&parse(text).unwrap(), &|n| frame.has_column(n), text).unwrap();
-        assert_eq!(crate::execute(&frame, &node).unwrap().to_f64_vec(), data, "{text}");
+        assert_eq!(crate::execute(&frame, &node).unwrap().to_f64_vec().unwrap(), data, "{text}");
     }
     let text = "ema:2@(ATR:14)";
     let node = bind_frame(&parse(text).unwrap(), &|n| frame.has_column(n), text).unwrap();
-    let got = crate::execute(&frame, &node).unwrap().to_f64_vec();
+    let got = crate::execute(&frame, &node).unwrap().to_f64_vec().unwrap();
     let expected = volas_compute::raw::indicators::ema(&data, 2);
     assert!(got.iter().zip(expected).all(|(a,b)| a.to_bits()==b.to_bits() || a.is_nan() && b.is_nan()));
 }
@@ -200,7 +200,7 @@ fn expression_literals_remain_constants_beside_numeric_data_labels() {
     let frame = DataFrame::new(vec!["close".into(), "1".into()],
         vec![Column::f64(vec![2.0, 3.0]), Column::f64(vec![100.0, 200.0])], None).unwrap();
     let node = bind_frame(&parse("close+1").unwrap(), &|name| frame.has_column(name), "").unwrap();
-    assert_eq!(crate::execute(&frame, &node).unwrap().to_f64_vec(), vec![3.0, 4.0]);
+    assert_eq!(crate::execute(&frame, &node).unwrap().to_f64_vec().unwrap(), vec![3.0, 4.0]);
 }
 
 #[test]

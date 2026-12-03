@@ -51,8 +51,8 @@ fn resume_matches_full(df: &DataFrame, directive: &str, from: usize) {
         .unwrap_or_else(|| panic!("no initial state for {directive}"));
     let (tail, _) = execute_resume(df, &node, &state, from, df.height(), 0)
         .unwrap_or_else(|| panic!("no resume for {directive}"));
-    let full = execute(df, &node).unwrap().to_f64_vec();
-    assert_f64_same(&tail.to_f64_vec(), &full[from..]);
+    let full = execute(df, &node).unwrap().to_f64_vec().unwrap();
+    assert_f64_same(&tail.to_f64_vec().unwrap(), &full[from..]);
 }
 
 /// One step of `directive` at `row` from its state over the rows before.
@@ -73,7 +73,7 @@ fn a_row_formula_steps_like_its_kernel() {
         "avgprice", "medprice", "typprice", "wclprice", "bop", "tr", "mom:3", "roc:3", "rocp:3", "rocr:3",
         "rocr100:3", "mom:30",
     ] {
-        let full = execute(&df, &parse(directive).unwrap()).unwrap().to_f64_vec();
+        let full = execute(&df, &parse(directive).unwrap()).unwrap().to_f64_vec().unwrap();
         for row in [1, 5, 19] {
             let Some(value) = step(&df, directive, row) else {
                 assert!(row < volas_directive::lookback::lookback(&parse(directive).unwrap()));
@@ -102,7 +102,7 @@ fn a_row_formula_resumes_its_tail_like_its_kernel() {
         let (tail, state) = execute_resume(&df, &node, &seed, from, usize::MAX, 0)
             .unwrap_or_else(|| panic!("tail resume failed for {directive}"));
         assert_eq!(state, initial_state(&df, &node, usize::MAX).unwrap());
-        assert_f64_same(&tail.to_f64_vec(), &execute(&df, &node).unwrap().to_f64_vec()[from..]);
+        assert_f64_same(&tail.to_f64_vec().unwrap(), &execute(&df, &node).unwrap().to_f64_vec().unwrap()[from..]);
     }
 }
 
@@ -221,7 +221,7 @@ fn execute_dispatch_covers_specialized_indicator_defaults() {
 fn execute_dispatch_covers_specialized_default_fallbacks() {
     let mut df = ohlcv(120);
     df.set_column("high", {
-        let mut high = df.column("high").unwrap().to_f64_vec();
+        let mut high = df.column("high").unwrap().to_f64_vec().unwrap();
         high[4] = f64::NAN;
         Column::f64(high)
     })
@@ -234,7 +234,7 @@ fn execute_dispatch_covers_specialized_default_fallbacks() {
 
     let mut df = ohlcv(120);
     df.set_column("close", {
-        let mut close = df.column("close").unwrap().to_f64_vec();
+        let mut close = df.column("close").unwrap().to_f64_vec().unwrap();
         close[20] = f64::NAN;
         Column::f64(close)
     })
@@ -256,7 +256,7 @@ fn unclassified_raw_indicators_match_full_history_execution_bit_for_bit() {
         ("vortex.minus:5", ind::vortex(high, low, close, 5, false, 0)),
         ("stochrsi.d:2,2,2", ind::stochrsi_d_sma(close, 2, 2, 2, 0)),
     ] {
-        let full = execute(&df, &parse(text).unwrap()).unwrap().to_f64_vec();
+        let full = execute(&df, &parse(text).unwrap()).unwrap().to_f64_vec().unwrap();
         assert_eq!(raw.len(), full.len(), "{text}");
         assert!(full.iter().any(|value| value.is_finite()), "{text}");
         for (row, (&raw, &full)) in raw.iter().zip(&full).enumerate() {
@@ -275,19 +275,19 @@ fn recursive_moving_averages_and_kcw_continue_from_a_state() {
     let mut df = ohlcv(160);
     for gap in [false, true] {
         if gap {
-            let mut close = df.column("close").unwrap().to_f64_vec();
+            let mut close = df.column("close").unwrap().to_f64_vec().unwrap();
             close[120] = f64::NAN;
             df.set_column("close", Column::f64(close)).unwrap();
         }
         for directive in ["ma:5,1", "ma:5,3", "ma:5,4", "ma:5,6", "ma:5,7", "ma:5,8", "kcw", "kcw:7,4,1.5"] {
             let node = parse(directive).unwrap();
-            let full = execute(&df, &node).unwrap().to_f64_vec();
+            let full = execute(&df, &node).unwrap().to_f64_vec().unwrap();
             let exact = |a: f64, b: f64| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
             for from in [100, 121, 159] {
                 let head = df.slice_data(0, from);
                 let state = initial_state(&head, &node, usize::MAX).unwrap();
                 let (tail, _) = execute_resume(&df, &node, &state, from, usize::MAX, 0).unwrap();
-                let tail = tail.to_f64_vec();
+                let tail = tail.to_f64_vec().unwrap();
                 assert!(tail.iter().zip(&full[from..]).all(|(&a, &b)| exact(a, b)), "{directive} from {from}");
                 let mut next = state.clone();
                 if let Some(v) = execute_resume_step(&df.slice_data(0, from + 1), &node, &state, (from, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()) {

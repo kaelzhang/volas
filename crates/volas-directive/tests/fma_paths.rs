@@ -22,7 +22,7 @@ use volas_directive::types::Ast;
 fn outputs(df: &DataFrame, node: &Ast) -> Vec<Vec<f64>> {
     let values = |c: &Column| match c.as_bool() {
         Some(b) => b.iter().map(|&x| f64::from(u8::from(x))).collect(),
-        None => c.to_f64_vec(),
+        None => c.to_f64_vec().unwrap(),
     };
     let mut out = Vec::new();
     let Ok(whole) = execute(df, node) else { return out };

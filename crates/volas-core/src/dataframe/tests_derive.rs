@@ -45,7 +45,7 @@ fn meta(df: &DataFrame, name: &str) -> ComputedMeta {
 /// The lead's rows of column `name` (missing where it does not hold it).
 fn lead_of(df: &DataFrame, name: &str) -> Vec<f64> {
     let n = df.lead_rows();
-    df.led(&df.select(&[name.to_string()]).unwrap(), n).column(name).unwrap().to_f64_vec()[..n].to_vec()
+    df.led(&df.select(&[name.to_string()]).unwrap(), n).column(name).unwrap().to_f64_vec().unwrap()[..n].to_vec()
 }
 
 fn lead(df: &DataFrame) -> Vec<f64> {
@@ -69,7 +69,7 @@ fn a_multi_column_float_lead_keeps_copied_history_after_writes_and_drops() {
         tail.set_column("open", Column::f64(vec![7.0; rows])).unwrap();
         let dropped = tail.drop_columns(&["close".into()]).unwrap();
         assert_eq!(lead_of(&dropped, "open"), vec![1087.0, 1088.0, 1089.0]);
-        assert_eq!(dropped.column("open").unwrap().to_f64_vec(), vec![7.0; rows]);
+        assert_eq!(dropped.column("open").unwrap().to_f64_vec().unwrap(), vec![7.0; rows]);
     }
 }
 
@@ -86,9 +86,9 @@ fn interior_float_copies_keep_column_nan_facts_and_independent_writes() {
     assert_eq!(copy.column("mixed").unwrap().known_has_nan(), Some(false));
     df.set_column("mixed", Column::f64(vec![9.0; 4])).unwrap();
     copy.check_writes(vec![CellWrite { col: 0, rows: vec![0], values: Column::f64(vec![8.0]) }]).unwrap().land();
-    assert_eq!(copy.column("clean").unwrap().to_f64_vec(), vec![8.0, 3.0]);
-    assert_eq!(copy.column("mixed").unwrap().to_f64_vec(), vec![5.0, 6.0]);
-    assert_eq!(df.column("clean").unwrap().to_f64_vec(), vec![1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(copy.column("clean").unwrap().to_f64_vec().unwrap(), vec![8.0, 3.0]);
+    assert_eq!(copy.column("mixed").unwrap().to_f64_vec().unwrap(), vec![5.0, 6.0]);
+    assert_eq!(df.column("clean").unwrap().to_f64_vec().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
 }
 
 #[test]
@@ -103,7 +103,7 @@ fn an_interior_float_copy_releases_its_source_and_memoizes_only_its_own_bytes() 
     assert!(!copy.column("a").unwrap().has_nan());
     df.check_writes(vec![CellWrite { col: 0, rows: vec![1], values: Column::f64(vec![f64::NAN]) }]).unwrap().land();
     assert_eq!(copy.column("a").unwrap().known_has_nan(), Some(false));
-    assert_eq!(copy.column("a").unwrap().to_f64_vec(), vec![2.0, 3.0]);
+    assert_eq!(copy.column("a").unwrap().to_f64_vec().unwrap(), vec![2.0, 3.0]);
     drop(df);
     assert!(weak.upgrade().is_none(), "the copied slab does not pin its source allocation");
 }
@@ -147,8 +147,8 @@ fn a_prefix_copy_writes_only_its_visible_range_and_releases_the_source() {
     df.check_writes(vec![CellWrite { col: 0, rows: vec![90], values: Column::f64(vec![f64::NAN]) }]).unwrap().land();
     copied.check_writes(vec![CellWrite { col: 0, rows: vec![0], values: Column::f64(vec![8.0]) }]).unwrap().land();
     assert_eq!(lead_of(&copied, "x"), vec![87.0, 88.0, 89.0]);
-    assert_eq!(copied.column("x").unwrap().to_f64_vec(), vec![8.0, 91.0, 92.0, 93.0, 94.0]);
-    assert_eq!(copied.column("y").unwrap().to_f64_vec(), vec![2.0; 5]);
+    assert_eq!(copied.column("x").unwrap().to_f64_vec().unwrap(), vec![8.0, 91.0, 92.0, 93.0, 94.0]);
+    assert_eq!(copied.column("y").unwrap().to_f64_vec().unwrap(), vec![2.0; 5]);
     drop(df);
     assert!(weak.upgrade().is_none(), "the prefix copy keeps no source values allocation");
 }
@@ -221,7 +221,7 @@ fn a_lead_keeps_its_history_whatever_dtype_a_column_takes() {
         written.set_column("close", col).unwrap();
         let led = written.led(&written.select(&["close".to_string()]).unwrap(), 3);
         let close = led.column("close").unwrap();
-        assert_eq!((close.dtype(), close.to_f64_vec()[0]), (crate::DType::F64, 4.123456789));
+        assert_eq!((close.dtype(), close.to_f64_vec().unwrap()[0]), (crate::DType::F64, 4.123456789));
     }
     // a dtype the history cannot be read in is refused before anything is written
     let mut text = tail.clone();
@@ -365,11 +365,11 @@ fn the_led_frame_puts_the_lead_rows_before_row_0() {
     let data = tail.select(&["close".to_string()]).unwrap();
     let led = tail.led(&data, 2);
     assert_eq!((led.origin(), led.height()), (5, 5));
-    assert_eq!(led.column("close").unwrap().to_f64_vec(), vec![5.0, 6.0, 7.0, 8.0, 9.0]);
+    assert_eq!(led.column("close").unwrap().to_f64_vec().unwrap(), vec![5.0, 6.0, 7.0, 8.0, 9.0]);
     // more than it holds: all of it; a column it does not hold is missing
     let led = tail.led(&tail, 9);
     assert_eq!(led.height(), 10);
-    assert!(led.column("ma").unwrap().to_f64_vec()[0].is_nan());
+    assert!(led.column("ma").unwrap().to_f64_vec().unwrap()[0].is_nan());
     // a frame without a lead is itself
     assert!(df.led(&df, 3).equals(&df));
     assert_eq!(df.lead_rows(), 0);

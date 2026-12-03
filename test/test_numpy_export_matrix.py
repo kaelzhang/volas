@@ -40,12 +40,19 @@ class Source:
         if self.kind == 'b' and self.mask.any():
             raise ValueError('bool NA needs a meaning')
         if self.kind == 'i' and self.mask.any():
-            result = self.native.astype('f8')
-            result[self.mask] = np.nan
-            return result
+            return self.float64()
         if self.kind == 'U':
             return self.objects(default_string=True)
         return self.native.copy()
+
+    def float64(self):
+        if self.kind == 'i':
+            valid = self.native[~self.mask]
+            if ((valid < -(2**53)) | (valid > 2**53)).any():
+                raise TypeError('integer outside the default float64 export domain')
+        result = self.native.astype('f8')
+        result[self.mask] = np.nan
+        return result
 
 
 def sources():
@@ -139,9 +146,7 @@ def reference(columns, dtype, filled, frame):
             return default_column(columns[0], fill, filled)
         kinds = {s.kind for s in columns}
         if kinds <= set('ifb'):
-            arrays = [s.native.astype('f8') for s in columns]
-            for a, s in zip(arrays, columns):
-                a[s.mask] = np.nan
+            arrays = [s.float64() for s in columns]
         elif kinds == {'M'}:
             arrays = [s.native.copy() for s in columns]
         else:

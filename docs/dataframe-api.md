@@ -268,8 +268,9 @@ Contract:
   exclude it.
 - A **missing / NA cell becomes `NaN`**. Values are read from native storage
   without a temporary float64 column. Conversion follows the float64 export:
-  booleans become 0/1, datetimes become epoch nanoseconds, and a float32 target
-  rounds the float64 result.
+  booleans become 0/1 and datetimes become epoch nanoseconds. An integer outside
+  `±2**53` raises `TypeError` naming the column and leaves the destination untouched.
+  A float32 target rounds the float64 result after this check.
 - An `append` leaves the cached indicators stale, so **call `fulfill()` before
   `fill_into()`** — exporting with an unrefreshed directive column raises.
 
@@ -729,14 +730,13 @@ every pickle, load only data you trust.
 
 ### df.to_numpy(dtype=None, na_value=...) -> np.ndarray
 
-The frame as a 2-D NumPy array (rows × columns). It tracks pandas except for one
-deliberate guard: an **integer** or **bool** `dtype` over a frame that holds missing
-values **raises** instead of silently writing garbage (NumPy cannot store `NA` in an
-integer or bool array) — give `na_value` to fill instead.
+The frame as a 2-D NumPy array (rows × columns). An explicit **integer** or
+**bool** `dtype` over missing numeric/bool cells **raises** unless `na_value` fills
+them, because NumPy cannot store `NA` in those dtypes.
 
 - **dtype** `str | None` — an optional export cast. `None` (the default) gives the
-  honest per-dtype representation; otherwise the target is whatever NumPy resolves the
-  spelling to (`'f8'`, `'d'` and `'<f8'` are `float64`, `'|O'` is `object`):
+  dtype-dependent representation described below. NumPy resolves explicit dtype
+  spellings (`'f8'`, `'d'` and `'<f8'` are `float64`, `'|O'` is `object`):
   - `'object'` (or `'O'`) — a lossless 2-D array of typed cells (number / `str` /
     `Timestamp` / `volas.NA`); the only dtype that keeps a `str` or datetime column intact.
   - `'int64'`, `'int32'`, `'int16'`, `'int8'` (and the unsigned `'uint*'`) — the **exact**
@@ -765,9 +765,11 @@ DataFrame({'a': [1, None]}).to_numpy(dtype='int64', na_value=0)   # -> [[1], [0]
 ```
 
 Notes:
-- The default (no `dtype`) is the honest representation: an all-numeric/bool frame
-  is a `float64` matrix (a missing cell → `NaN`), a frame containing `str` or mixed
-  dtypes is an `object` matrix of typed cells, and a datetime frame is `datetime64[ns]`.
+- The default for a numeric/bool frame is a `float64` matrix (missing cells become
+  `NaN`). An integer outside `±2**53` raises `TypeError` naming its column. Use
+  `dtype='int64'` or `dtype='object'` to preserve large integers, or an explicit float
+  dtype to allow rounding. A datetime-only frame uses `datetime64[ns]`. Other frames
+  use an `object` matrix of typed cells.
 - `dtype='object'` is always lossless — each cell keeps its own typed value (a
   number, a `str`, a `Timestamp`, or `volas.NA`).
 - A `str` column has no numeric meaning, so any numeric/temporal `dtype` raises —
@@ -812,7 +814,9 @@ The reverse bridge is [`DataFrame.from_pandas`](#dataframefrom_pandaspdf---dataf
 
 - **dtype_backend?** `str = 'numpy'` how a missing value is carried into pandas:
   - `'numpy'` — the most ecosystem-compatible form: an int column with a missing
-    value becomes `float64` with `NaN` (like `pandas.Int64.to_numpy()`); a bool column with a missing value becomes the masked `boolean` dtype (`pd.NA`), never a truthy `NaN`.
+    value becomes `float64` with `NaN`. An integer outside `±2**53` raises `TypeError` naming
+    the column. Use `'numpy_nullable'` to keep large integers and NA. A bool column
+    with a missing value becomes the masked `boolean` dtype (`pd.NA`).
   - `'numpy_nullable'` — a faithful, lossless masked round-trip: an int / bool / str
     column stays `Int64` / `boolean` / `string` with the hole as `pandas.NA`.
 
@@ -915,6 +919,9 @@ row.name               # its index label (e.g. a Timestamp for a DatetimeIndex)
 row.to_dict()          # {column: value}
 row.to_numpy()         # the numeric cells as a 1-D ndarray
 ```
+
+`Row.to_numpy()` raises `TypeError` for an integer outside `±2**53`. Read the
+exact value with `row[column]` or `row.to_dict()`.
 
 ### Live cumulation — a tf-aware DataFrame
 

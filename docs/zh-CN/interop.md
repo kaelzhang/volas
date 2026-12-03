@@ -62,7 +62,7 @@ DataFrame({'a': [1, None]}).to_numpy(dtype='int64', na_value=0)   # -> [[1], [0]
 
 注意：
 
-- 默认（不传 `dtype`）是诚实表示：全数值/bool 的 frame 是 `float64` 矩阵（缺失 →`NaN`），含 `str` 或混合 dtype 的 frame 是带类型单元格的 `object` 矩阵，datetimeframe 是 `datetime64[ns]`。
+- 不传 `dtype` 时，全数值或布尔 frame 导出为 `float64` 矩阵，缺失值为 `NaN`。若整数超出 `±2**53`，会抛出带列名的 `TypeError`。可用 `dtype='int64'` 或 `dtype='object'` 精确保留大整数，也可显式指定浮点 dtype 来允许舍入。纯 datetime frame 导出为 `datetime64[ns]`，其余 frame 导出为保留各单元格类型的 `object` 矩阵。
 - `dtype='object'` 始终无损——每个单元格保留各自的类型值（数字、`str`、`Timestamp`或 `volas.NA`）。
 - `str` 列没有数值含义，因此任何数值/时间 dtype 都会抛错——用 `dtype='object'` 保留字符串。
 - datetime 列**豁免**整型缺失值的抛错规则：在 `dtype='int64'` 下，`NaT` 导出为其精确的epoch-ns 哨兵值（datetime 永不经由 `float` 往返）；给了 `na_value` 时它覆盖该哨兵值。
@@ -89,7 +89,7 @@ polars 经同一协议读取这个 frame：`polars.from_dataframe(df)`。
 导出为 `pandas.DataFrame`（pandas 仅在此处惰性 import——它不是运行时依赖）。`DatetimeIndex` 可往返，`RangeIndex` 连同步长隐式导入和导出。反向桥接是 [`DataFrame.from_pandas`](#dataframefrom_pandaspdf---dataframe)。
 
 - **dtype_backend?** `str = 'numpy'` 缺失值如何带入 pandas：
-  - `'numpy'`——生态兼容性最好的形式：带缺失值的 int 列变成 `float64` + `NaN`（与 `pandas.Int64.to_numpy()` 一致）；带缺失值的 bool 列变成 masked `boolean`（`pd.NA`），绝不会是会被当作真值的 `NaN`。
+  - `'numpy'`——生态兼容性最好的形式：带缺失值的 int 列变成 `float64` + `NaN`，整数超出 `±2**53` 时抛出 `TypeError`，可改用 `'numpy_nullable'` 保留大整数和 NA。带缺失值的 bool 列变成 masked `boolean`（`pd.NA`），绝不会是会被当作真值的 `NaN`。
   - `'numpy_nullable'`——忠实、无损的 masked 往返：int / bool / str 列保持`Int64` / `boolean` / `string`，空洞为 `pandas.NA`。
 
 ```py
@@ -375,6 +375,6 @@ Arrow C-Data 与 C-Stream 接口交过来的是裸指针，以及生产方为它
 
 ### NumPy 逐列目标转换
 
-默认数值／bool Frame 导出为 `float64` 矩阵（缺失 bool 为 `NaN`）；纯 datetime Frame 保留 `datetime64[ns]`；其余组合使用类型化 object 单元格。Series / `exec` 的默认导出保留稠密原生类型，带 NA 的整数提升为 `float64` + `NaN`，缺失 bool 则拒绝默认导出。所有显式 dtype 转换无论是否提供 `na_value`，有效槽始终直接读取各列原生表示；整数不经默认 float64 导出。在目标可无损容纳有效值时，其他位置引入 NA 不会改变该值，包括时间和文本目标。默认缺失表示单独选择并转换：整数／bool 空洞使用 NaN，字符串空洞使用 None，datetime 空洞保留 NaT；缺失 bool 未给填充时只允许 float／complex／object 目标。浮点与时间两种表示之间的缺失只有一条规则，Frame、Series 与 `exec` 相同：float／complex 目标把 NaT 导出为 NaN，datetime／timedelta 目标把不对应任何时刻的浮点数（NaN、+inf、-inf）导出为 NaT。Frame 只保留一个 datetime 例外：整数／bool 目标保留 NaT 的 epoch-ns 哨兵。含字符串的 Frame 拒绝 numeric／temporal 目标，全缺失字符串也一样；这些是优先于 NumPy cast 的 volas 规则。
+默认数值／bool Frame 导出为 `float64` 矩阵（缺失 bool 为 `NaN`）；纯 datetime Frame 保留 `datetime64[ns]`；其余组合使用类型化 object 单元格。Series / `exec` 的默认导出保留稠密原生类型，带 NA 的整数提升为 `float64` + `NaN`，整数超出 `±2**53` 时抛出带列名的 `TypeError`，缺失 bool 则拒绝默认导出。所有显式 dtype 转换无论是否提供 `na_value`，有效槽始终直接读取各列原生表示；整数不经默认 float64 导出。在目标可无损容纳有效值时，其他位置引入 NA 不会改变该值，包括时间和文本目标。默认缺失表示单独选择并转换：整数／bool 空洞使用 NaN，字符串空洞使用 None，datetime 空洞保留 NaT；缺失 bool 未给填充时只允许 float／complex／object 目标。浮点与时间两种表示之间的缺失只有一条规则，Frame、Series 与 `exec` 相同：float／complex 目标把 NaT 导出为 NaN，datetime／timedelta 目标把不对应任何时刻的浮点数（NaN、+inf、-inf）导出为 NaT。Frame 只保留一个 datetime 例外：整数／bool 目标保留 NaT 的 epoch-ns 哨兵。含字符串的 Frame 拒绝 numeric／temporal 目标，全缺失字符串也一样；这些是优先于 NumPy cast 的 volas 规则。
 
 显式 dtype 与 `na_value` 一起使用时，每列保留自己的源 dtype，只选择有效槽。由 NumPy 统一解析共同目标的单位、kind 和 itemsize，再从各列源表示转换，在目标中填缺失槽，最后组装。datetime 与数值混合时，datetime 仍按源 ns 单位转换，数值 epoch 计数按解析后的目标单位解释；不先压成裸 i64／f64／object 矩阵。未定宽 U／S 的宽度同时容纳有效值和填充值；定宽仍遵守 NumPy 截断规则。

@@ -32,7 +32,7 @@ fn homogeneous_arithmetic_keeps_every_float_bit() {
         assert_eq!(match &out { Column { data: ColumnData::F32(v) } => v.iter(), _ => unreachable!() }.map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
     }
     for (a, b) in [(Column::f64(a), Column::f64(b)), (Column::f32(af), Column::f32(bf))] {
-        let av = a.to_f64_vec(); let bv = b.to_f64_vec();
+        let av = a.to_f64_vec().unwrap(); let bv = b.to_f64_vec().unwrap();
         let want: Vec<_> = av.iter().zip(&bv).map(|(&x, &y)| (x / y).to_bits()).collect();
         let out = a.div(&b).unwrap();
         assert_eq!(out.dtype(), DType::F64);

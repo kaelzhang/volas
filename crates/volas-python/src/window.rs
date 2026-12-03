@@ -15,7 +15,7 @@ use crate::{non_negative, pyerr};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use volas_compute::window as w;
-use volas_core::{Column, Series};
+use volas_core::{Column, ColumnView, Series};
 
 use crate::series::PySeries;
 
@@ -126,7 +126,13 @@ impl WinSpec {
     pub(crate) fn count(&self, s: &Series) -> PyResult<PySeries> {
         // count gates on window COVERAGE (see the kernel), so it handles
         // `center` itself instead of going through the NaN-padding `run`.
-        let out = w::count(&s.data().to_f64_vec(), self.window, self.min_periods, self.center).map_err(window_err)?;
+        let values = if let ColumnView::I64(v, valid) = s.data().view() {
+            // The count only needs presence. Every valid int64 is present.
+            (0..v.len()).map(|i| if valid.is_valid(i) { 0.0 } else { f64::NAN }).collect()
+        } else {
+            s.data().to_f64_vec().map_err(crate::pyerr)?
+        };
+        let out = w::count(&values, self.window, self.min_periods, self.center).map_err(window_err)?;
         self.i64_series(s, out)
     }
     pub(crate) fn nunique(&self, s: &Series) -> PyResult<PySeries> {

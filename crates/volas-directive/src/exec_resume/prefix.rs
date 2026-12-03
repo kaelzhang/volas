@@ -113,7 +113,7 @@ mod tests {
         let (column, _, _, points) = super::super::states::execute_with_states_and_anchors(&df, &node).unwrap();
         assert_eq!(points.len(), 3);
         let (values, _, _) = super::super::history::replay_live(&df, &node, &points[1], df.height(), df.origin()).unwrap();
-        assert_eq!(values.to_f64_vec(), column.to_f64_vec()[1024..]);
+        assert_eq!(values.to_f64_vec().unwrap(), column.to_f64_vec().unwrap()[1024..]);
 
         let raw = volas_core::Checkpoint {
             at: 1023, state: None,
@@ -122,6 +122,6 @@ mod tests {
         };
         let (_, next) = super::super::history::replay(&df, &node, &raw, 1100, df.origin()).unwrap();
         let (values, _) = super::super::history::replay(&df, &node, &next, df.height(), df.origin()).unwrap();
-        assert_eq!(values.to_f64_vec(), column.to_f64_vec()[1100..]);
+        assert_eq!(values.to_f64_vec().unwrap(), column.to_f64_vec().unwrap()[1100..]);
     }
 }

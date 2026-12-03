@@ -139,7 +139,7 @@ impl Column {
             DType::F64 | DType::F32 => self.convert_lossless(to),
             DType::I64 => match self {
                 // F32 truncates like F64 (consistent with F32 -> I32).
-                Column { data: ColumnData::F64(_) } | Column { data: ColumnData::F32(_) } => truncate_to_i64(&self.to_f64_vec()),
+                Column { data: ColumnData::F64(_) } | Column { data: ColumnData::F32(_) } => truncate_to_i64(&self.project_f64_vec()),
                 // int/bool sources are handled by `cast_int_bool` above.
                 // The exact epoch nanoseconds; a NaT cell stays missing in the
                 // int64 validity instead of surfacing the i64::MIN sentinel
@@ -176,7 +176,7 @@ impl Column {
                 ))),
             },
             DType::I32 => self
-                .to_f64_vec()
+                .project_f64_vec()
                 .iter()
                 .map(|&x| {
                     i32::try_from_f64(x).ok_or_else(|| {

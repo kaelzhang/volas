@@ -286,8 +286,8 @@ mod cache_policy_tests {
                 let rows = DataFrame::new(vec!["close".into()], vec![source.column("close").unwrap().slice(1600, 1700)], None).unwrap();
                 part.append(&rows).unwrap();
                 let (tail, next) = crate::exec::execute_resume(&part, &node, &carried, 1000, part.height(), part.origin()).unwrap();
-                let expected = crate::execute(&source, &node).unwrap().to_f64_vec();
-                assert_eq!(bits(&tail.to_f64_vec()), bits(&expected[1600..]), "{text}, origin{origin}");
+                let expected = crate::execute(&source, &node).unwrap().to_f64_vec().unwrap();
+                assert_eq!(bits(&tail.to_f64_vec().unwrap()), bits(&expected[1600..]), "{text}, origin{origin}");
                 assert_eq!(bits(&next), bits(&crate::exec::initial_state(&source, &node, 1700).unwrap()), "state {text}, origin{origin}");
             }
         }
@@ -311,7 +311,7 @@ mod cache_policy_tests {
                         assert_eq!(bits(cp.state.as_ref().unwrap()), bits(&prefix), "{text}, origin{origin}, missing{missing}, at{}", cp.at);
                     }
                     let explicit = crate::exec::execute_with_states_and_anchors(&source, &node).unwrap();
-                    assert_eq!(bits(&column.to_f64_vec()), bits(&explicit.0.to_f64_vec()));
+                    assert_eq!(bits(&column.to_f64_vec().unwrap()), bits(&explicit.0.to_f64_vec().unwrap()));
                     assert_eq!(state.as_deref().map(bits), explicit.1.as_deref().map(bits));
                     assert_eq!(before.as_deref().map(bits), explicit.2.as_deref().map(bits));
                     assert_eq!(resume_states(&source, &node).anchors.len(), ends.len());

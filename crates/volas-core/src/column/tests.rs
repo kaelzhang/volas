@@ -15,7 +15,7 @@ fn datetime_column_basics() {
     assert_eq!(c.dtype(), DType::Datetime);
     assert_eq!(c.as_datetime().unwrap(), &[10, 20, 30]);
     assert_eq!(c.get_f64(1), 20.0);
-    assert_eq!(c.to_f64_vec(), vec![10.0, 20.0, 30.0]);
+    assert_eq!(c.to_f64_vec().unwrap(), vec![10.0, 20.0, 30.0]);
     assert_eq!(c.slice(1, 3), Column::datetime(vec![20, 30]));
     assert_eq!(c.take(&[2, 0]), Column::datetime(vec![30, 10]));
 }
@@ -79,7 +79,7 @@ fn cast_between_dtypes_and_errors() {
         .cast(DType::F64)
         .unwrap();
     assert_eq!(parsed.dtype(), DType::F64);
-    let pv = parsed.to_f64_vec();
+    let pv = parsed.to_f64_vec().unwrap();
     assert_eq!(pv[0], 1.5);
     assert!(pv[1].is_nan());
     assert!(Column::str(vec!["a".into()]).cast(DType::F64).is_err());
@@ -149,7 +149,7 @@ fn cast_str_to_numeric_parses_blanks_and_rejects() {
     // a valid number parses, a blank cell -> NaN.
     let f32c = s(&["3.25", "  "]).cast(DType::F32).unwrap();
     assert_eq!(f32c.dtype(), DType::F32);
-    let f32v = f32c.to_f64_vec();
+    let f32v = f32c.to_f64_vec().unwrap();
     assert_eq!(f32v[0], 3.25);
     assert!(f32v[1].is_nan());
 
@@ -157,9 +157,9 @@ fn cast_str_to_numeric_parses_blanks_and_rejects() {
     // out-of-i32-range value raises.
     let i32c = s(&["5", "", "-7"]).cast(DType::I32).unwrap();
     assert_eq!(i32c.dtype(), DType::I32);
-    assert_eq!(i32c.to_f64_vec()[0], 5.0);
+    assert_eq!(i32c.to_f64_vec().unwrap()[0], 5.0);
     assert!(!i32c.is_valid(1)); // blank -> NA
-    assert_eq!(i32c.to_f64_vec()[2], -7.0);
+    assert_eq!(i32c.to_f64_vec().unwrap()[2], -7.0);
     assert!(s(&["9999999999"]).cast(DType::I32).is_err()); // > i32::MAX
 
     // int target rejects a non-integral / non-numeric literal (no truncation).
@@ -217,8 +217,8 @@ fn per_variant_get_slice_take() {
     );
 
     // to_f64_vec Bool / I64 arms
-    assert_eq!(Column::bool(vec![true, false]).to_f64_vec(), vec![1.0, 0.0]);
-    assert_eq!(Column::i64(vec![3, 4]).to_f64_vec(), vec![3.0, 4.0]);
+    assert_eq!(Column::bool(vec![true, false]).to_f64_vec().unwrap(), vec![1.0, 0.0]);
+    assert_eq!(Column::i64(vec![3, 4]).to_f64_vec().unwrap(), vec![3.0, 4.0]);
 }
 
 #[test]
@@ -582,7 +582,7 @@ fn f32_i32_columns() {
     let i = Column::i32(vec![3, 1, 4]);
     // storage basics
     assert_eq!((f.dtype(), i.dtype(), f.len()), (DType::F32, DType::I32, 3));
-    assert_eq!(f.to_f64_vec(), vec![1.5, 2.5, 3.5]);
+    assert_eq!(f.to_f64_vec().unwrap(), vec![1.5, 2.5, 3.5]);
     assert_eq!(i.get_f64(0), 3.0);
     assert_eq!(f.slice(0, 2), Column::f32(vec![1.5, 2.5]));
     assert_eq!(i.take(&[2, 0]), Column::i32(vec![4, 3]));
@@ -774,13 +774,13 @@ fn take_optional_every_dtype() {
     // `Some(i)` gathers row i, `None` is a dtype-preserving NA — every arm.
     let idx = [Some(1), None, Some(0)];
     let f = Column::f64(vec![1.5, 2.5]).take_optional(&idx);
-    assert!(f.is_valid(0) && !f.is_valid(1) && f.to_f64_vec()[2] == 1.5);
+    assert!(f.is_valid(0) && !f.is_valid(1) && f.to_f64_vec().unwrap()[2] == 1.5);
     let f32c = Column::f32(vec![1.5, 2.5]).take_optional(&idx);
     assert!(f32c.is_valid(0) && !f32c.is_valid(1));
     let i = Column::i64(vec![10, 20]).take_optional(&idx);
-    assert_eq!((i.is_valid(1), i.to_f64_vec()[0]), (false, 20.0));
+    assert_eq!((i.is_valid(1), i.to_f64_vec().unwrap()[0]), (false, 20.0));
     let i32c = Column::i32(vec![10, 20]).take_optional(&idx);
-    assert_eq!((i32c.is_valid(1), i32c.to_f64_vec()[2]), (false, 10.0));
+    assert_eq!((i32c.is_valid(1), i32c.to_f64_vec().unwrap()[2]), (false, 10.0));
     let b = Column::bool(vec![true, false]).take_optional(&idx);
     assert!(!b.is_valid(1) && b.is_valid(2));
     let s = Column::str(vec!["a".into(), "b".into()]).take_optional(&idx);

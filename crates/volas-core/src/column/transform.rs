@@ -287,7 +287,7 @@ impl Column {
                     .collect(),
             ),
             Column { data: ColumnData::Bool(..) } => Column::f64(
-                self.to_f64_vec()
+                self.project_f64_vec()
                     .iter()
                     .map(|&x| if x.is_nan() { value } else { x })
                     .collect(),
@@ -430,7 +430,7 @@ impl Column {
             }
             _ => {
                 let (a, b) = self.picked_as(cond, other, DType::F64)?;
-                Ok(Column::f64(stats::select(cond, &a.to_f64_vec(), &b.to_f64_vec())))
+                Ok(Column::f64(stats::select(cond, &a.project_f64_vec(), &b.project_f64_vec())))
             }
         }
     }

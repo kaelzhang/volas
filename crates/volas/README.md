@@ -36,7 +36,7 @@ let directive = parse("ma:2").unwrap();
 let ma = execute(&df, &directive).unwrap();
 
 assert!(!ma.is_valid(0));             // the warm-up row is NA (no value yet)
-assert_eq!(ma.to_f64_vec()[3], 3.5);  // (3.0 + 4.0) / 2
+assert_eq!(ma.to_f64_vec().unwrap()[3], 3.5);  // (3.0 + 4.0) / 2
 ```
 
 ## The data model
@@ -63,12 +63,12 @@ assert_eq!(df.names(), &["open".to_string(), "close".to_string()]);
 
 let close = df.column("close").unwrap();   // -> &Column
 assert_eq!(close.dtype(), DType::F64);
-assert_eq!(close.to_f64_vec()[2], 13.0);    // owned Vec<f64>
+assert_eq!(close.to_f64_vec().unwrap()[2], 13.0);    // owned Vec<f64>
 assert_eq!(close.as_f64(), Some(&[10.5, 10.5, 13.0][..])); // borrowed slice (F64 only)
 ```
 
 Column constructors: `Column::f64`, `Column::i64`, `Column::bool`,
-`Column::str`. Read values with `Column::to_f64_vec` (owned), `Column::as_f64`
+`Column::str`. Read values with `Column::to_f64_vec` (owned, checked float64 export), `Column::as_f64`
 (borrowed, `None` for non-`f64`), `Column::is_valid` (per-cell NA check),
 `Column::len`, and `Column::dtype`.
 `Column::validity_mask(true)` marks present rows in a dense boolean vector.
