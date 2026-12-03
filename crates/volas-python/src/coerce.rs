@@ -749,7 +749,7 @@ fn normalize_list_cell<'py>(item: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'
     if array.ndim() != 0 {
         return Err(PyTypeError::new_err("column list elements must be scalars"));
     }
-    crate::cell_scalar::normalize_numpy_scalar(array)
+    crate::cell_scalar::normalize_numpy_scalar(array).map(Some)
 }
 
 /// Missing-value flags: a NumPy bool array read by value ([`numpy_bools`]), any other
