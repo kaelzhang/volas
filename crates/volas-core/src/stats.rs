@@ -14,7 +14,7 @@
 use std::cmp::Ordering;
 
 use crate::error::Result;
-use crate::float::{Center, NormalizedPairs, Wide, WideSum};
+use crate::float::{BinaryScale, Center, Wide, WideSum};
 use crate::numeric::{overflow, Numeric};
 
 /// Cumulative sum (pandas `cumsum`, skipna=True), dtype-preserving; an integer
@@ -408,11 +408,12 @@ pub fn covariance_from(sum: f64, dof: usize, exact_zero: bool, recover: impl FnO
 #[inline(never)]
 #[doc(hidden)]
 pub fn recover_covariance(pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize, dof: usize) -> f64 {
-    if let Some(NormalizedPairs { rows, scales: [x, y] }) = NormalizedPairs::new(pairs.clone()) {
-        let sum = deviation_products(rows.iter().copied());
-        if trusted_cross(sum) {
-            return x.product(y).restore(sum / dof as f64, 1);
-        }
+    let x = BinaryScale::of(pairs.clone().map(|(x, _)| x));
+    let y = BinaryScale::of(pairs.clone().map(|(_, y)| y));
+    let rows: Vec<_> = pairs.clone().map(|(a, b)| (x.scale(a), y.scale(b))).collect();
+    let sum = deviation_products(rows.iter().copied());
+    if trusted_cross(sum) {
+        return x.product(y).restore(sum / dof as f64, 1);
     }
     wide_comoments::<false>(pairs, n)[2].div(Wide::of(dof as f64)).value()
 }
@@ -497,10 +498,11 @@ pub fn correlation_from(sums: [f64; 3], exact_zero: bool, recover: impl FnOnce()
 #[inline(never)]
 #[doc(hidden)]
 pub fn recover_correlation(pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize) -> f64 {
-    if let Some(NormalizedPairs { rows, .. }) = NormalizedPairs::new(pairs.clone()) {
-        if let Some(result) = read_correlation(deviation_sums(rows.iter().copied()), false) {
-            return result;
-        }
+    let x = BinaryScale::of(pairs.clone().map(|(x, _)| x));
+    let y = BinaryScale::of(pairs.clone().map(|(_, y)| y));
+    let rows: Vec<_> = pairs.clone().map(|(a, b)| (x.scale(a), y.scale(b))).collect();
+    if let Some(result) = read_correlation(deviation_sums(rows.iter().copied()), false) {
+        return result;
     }
     correlation_wide(wide_comoments::<true>(pairs, n))
 }

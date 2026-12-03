@@ -10,7 +10,7 @@
 
 use super::{variance_moment, win_start};
 use crate::accum::{square_terms, Csum};
-use volas_core::float::{BinaryScale, Wide, WideSum, shift};
+use volas_core::float::{BinaryScale, Wide, WideSum};
 use crate::range::scaled;
 
 /// The present rows of the window ending at `i`.
@@ -72,10 +72,9 @@ pub(super) fn var_at(
         sum.add(x);
         squares.add_float_product(x, x);
     }
-    let [variance, exponent] = squares.comoment(&sum, &sum, n).div(Wide::of(dof as f64)).words();
-    let exponent = exponent as i32;
-    let normalized = shift(variance, exponent.rem_euclid(2));
-    Wide::new(read(normalized, n), exponent.div_euclid(2) * i32::from(degree)).value()
+    let (variance, exponent) = squares.comoment(&sum, &sum, n).div(Wide::of(dof as f64)).parts();
+    let normalized = if exponent & 1 == 0 { variance } else { variance * 2.0 };
+    Wide::new(read(normalized, n), exponent.div_euclid(2) as i32 * i32::from(degree)).value()
 }
 
 /// A statistic of a non-constant window `b` that does not depend on the

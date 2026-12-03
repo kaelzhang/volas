@@ -4,7 +4,7 @@
 
 use super::{is_constant, range, win_start, window_center};
 use crate::missing::is_missing;
-use volas_core::float::{shift, Wide, WideSum};
+use volas_core::float::{Wide, WideSum};
 
 /// Two passes over a bounded sample keep the reference rounding and avoid
 /// building expansions for small windows. This also bounds warm-up work.
@@ -42,6 +42,10 @@ impl PowerSums {
     fn read<const KURTOSIS: bool>(&self) -> f64 {
         let n = self.n as f64;
         let mean_squared = self.sum_squared();
+        #[cfg(test)]
+        super::tests::count_work(
+            self.p1.word_count() * self.p1.word_count() * mean_squared.word_count().max(1),
+        );
         let second = self.p2.scaled(n);
         let mut centered = second.clone();
         centered.add_scaled(&mean_squared, -1.0);
@@ -57,8 +61,16 @@ impl PowerSums {
             inner.add_scaled(&mean_squared, -3.0);
             let mut middle = self.p3.scaled(n).scaled(n).scaled(4.0);
             middle.add_product(&self.p1, &inner, -1.0);
+            #[cfg(test)]
+            super::tests::count_work(
+                self.p1.word_count() * inner.word_count() * middle.word_count().max(1),
+            );
             let mut fourth = self.p4.scaled(n).scaled(n).scaled(n);
             fourth.add_product(&self.p1, &middle, -1.0);
+            #[cfg(test)]
+            super::tests::count_work(
+                self.p1.word_count() * middle.word_count() * fourth.word_count().max(1),
+            );
             (fourth, 4)
         } else {
             (self.centered_cube(&second, &mean_squared), 3)
@@ -69,17 +81,27 @@ impl PowerSums {
 
         // Evaluate the usual statistic in units chosen by the variance.
         // Every window uses its own scale, independent of outside rows.
-        let [v, exponent] = variance.words();
-        let exponent = exponent as i32;
+        let (v, exponent) = variance.parts();
         let scale = exponent.div_euclid(2);
-        let [h, h_power] = higher.words();
-        let m2 = shift(v, exponent.rem_euclid(2));
-        let scaled_higher = shift(h, h_power as i32 - scale * degree);
+        let m2 = if exponent & 1 == 0 { v } else { v * 2.0 };
+        let scaled_higher = higher.at(scale * i64::from(degree));
         let value = read::<KURTOSIS>(n, m2, scaled_higher);
         if !KURTOSIS && !value.is_normal() && !higher.is_zero() {
-            return read_exact_skew(centered_higher, n, m2, Wide::new(1.0, scale));
+            return read_exact_skew(centered_higher, n, m2, Wide::new(1.0, scale as i32));
         }
         value
+    }
+
+    #[inline(always)]
+    fn can_slide<const KURTOSIS: bool>(&self) -> bool {
+        // Degree-4 centering forms p1^4: with |p1| <= 3, every intermediate
+        // product has at most C(3 + 3, 4) = 15 <= INLINE_WORDS terms.
+        const FIRST_WORD_LIMIT: usize = 3;
+        let mut max = self.p2.word_count().max(self.p3.word_count());
+        if KURTOSIS {
+            max = max.max(self.p4.word_count());
+        }
+        self.p1.word_count() <= FIRST_WORD_LIMIT && max <= WideSum::INLINE_WORDS
     }
 
     fn sum_squared(&self) -> WideSum {
@@ -95,6 +117,10 @@ impl PowerSums {
         inner.add_scaled(sum_squared, -2.0);
         let mut third = self.p3.scaled(n).scaled(n);
         third.add_product(&self.p1, &inner, -1.0);
+        #[cfg(test)]
+        super::tests::count_work(
+            self.p1.word_count() * inner.word_count() * third.word_count().max(1),
+        );
         third
     }
 }
@@ -193,7 +219,7 @@ pub(super) fn slide<const KURTOSIS: bool>(data: &[f64], window: usize, minimum: 
                 return f64::NAN;
             }
             let start = win_start(i, window);
-            if i - start < DIRECT_ROWS {
+            if i - start < DIRECT_ROWS || !sums.can_slide::<KURTOSIS>() {
                 return direct::<KURTOSIS>(&data[start..=i], &mut present, minimum);
             }
             sums.read::<KURTOSIS>()

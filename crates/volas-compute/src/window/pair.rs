@@ -4,7 +4,7 @@
 
 use super::{moments::DIRECT_ROWS, win_start};
 use crate::missing::is_missing;
-use volas_core::float::{shift, Wide, WideSum};
+use volas_core::float::{Wide, WideSum};
 use volas_core::stats;
 
 #[derive(Clone, Copy)]
@@ -97,6 +97,10 @@ impl Pairs {
     }
 
     fn read(&self, statistic: Statistic) -> f64 {
+        #[cfg(test)]
+        super::tests::count_work(
+            self.x.word_count() * self.y.word_count() * self.xy.word_count().max(1),
+        );
         let xy = self.xy.comoment(&self.x, &self.y, self.n);
         match statistic {
             Statistic::Covariance(ddof) => {
@@ -106,6 +110,11 @@ impl Pairs {
                 })
             }
             Statistic::Correlation => {
+                #[cfg(test)]
+                super::tests::count_work(
+                    self.x.word_count() * self.x.word_count() * self.xx.word_count().max(1)
+                        + self.y.word_count() * self.y.word_count() * self.yy.word_count().max(1),
+                );
                 let xx = self.xx.comoment(&self.x, &self.x, self.n);
                 let yy = self.yy.comoment(&self.y, &self.y, self.n);
                 if xx.is_zero() || yy.is_zero() {
@@ -113,22 +122,33 @@ impl Pairs {
                 }
                 // Use the same native formula at independent binary units
                 // for x and y, before resorting to the retained exponents.
-                let [x, x_exp] = xx.words();
-                let [y, y_exp] = yy.words();
-                let [c, c_exp] = xy.words();
-                let x_exp = x_exp as i32;
-                let y_exp = y_exp as i32;
-                let c_exp = c_exp as i32 - x_exp.div_euclid(2) - y_exp.div_euclid(2);
+                let (x, x_exp) = xx.parts();
+                let (y, y_exp) = yy.parts();
+                let (x_scale, y_scale) = (x_exp.div_euclid(2), y_exp.div_euclid(2));
                 let sums = [
-                    shift(x, x_exp.rem_euclid(2)),
-                    shift(y, y_exp.rem_euclid(2)),
-                    shift(c, c_exp),
+                    if x_exp & 1 == 0 { x } else { x * 2.0 },
+                    if y_exp & 1 == 0 { y } else { y * 2.0 },
+                    xy.at(x_scale + y_scale),
                 ];
                 stats::correlation_from(sums, xy.is_zero(), || {
                     stats::correlation_wide([xx, yy, xy])
                 })
             }
         }
+    }
+
+    #[inline(always)]
+    fn can_slide(&self) -> bool {
+        // Degree-2 centering forms x·y: with |x|, |y| <= 4, every product
+        // expansion stays within 4·4 = 16 = INLINE_WORDS terms.
+        const FIRST_WORD_LIMIT: usize = 4;
+        self.x.word_count().max(self.y.word_count()) <= FIRST_WORD_LIMIT
+            && self
+                .xy
+                .word_count()
+                .max(self.xx.word_count())
+                .max(self.yy.word_count())
+                <= WideSum::INLINE_WORDS
     }
 }
 
@@ -167,11 +187,12 @@ pub(super) fn slide(
             if state.n < minimum {
                 return f64::NAN;
             }
-            if i - win_start(i, window) < DIRECT_ROWS {
+            let start = win_start(i, window);
+            if i - start < DIRECT_ROWS || !state.can_slide() {
                 return direct_at(
                     x,
                     y,
-                    win_start(i, window),
+                    start,
                     i,
                     minimum,
                     statistic,
