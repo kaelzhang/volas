@@ -8,7 +8,7 @@ use crate::tz::Tz;
 mod admission;
 mod numeric;
 mod range;
-pub use numeric::IntBound;
+pub use numeric::{IntBound, NumericSlice};
 pub use range::{RangeLabels, RowStride};
 pub(crate) use admission::{AppendMode, AppendPlan, AppendTail, IndexInput, RowPlan};
 use admission::ValidatedLabels;

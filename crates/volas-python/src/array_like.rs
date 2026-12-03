@@ -8,10 +8,158 @@
 
 use numpy::npyffi::{get_type_object, NpyTypes, PY_ARRAY_API};
 use numpy::{PyArrayDescr, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
+use pyo3::exceptions::{PyKeyError, PyTypeError};
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use crate::PySeries;
+
+/// `2^63` as `f64` — exact power of two in every binary floating-point format
+/// (binary64, 80-bit extended, IEEE binary128, double-double).
+const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+
+/// Cached NumPy callables for reading base scalars and classifying wide floating-point
+/// values (`np.longdouble`) without narrowing to `f64` or calling subclass hooks.
+struct NumpyScalarOps {
+    generic_item: Py<PyAny>,
+    generic_astype: Py<PyAny>,
+    int64_type: Py<PyAny>,
+    isnan: Py<PyAny>,
+    less: Py<PyAny>,
+    greater_equal: Py<PyAny>,
+    floor: Py<PyAny>,
+    equal: Py<PyAny>,
+}
+
+fn numpy_scalar_ops(py: Python<'_>) -> PyResult<&'static NumpyScalarOps> {
+    static OPS: PyOnceLock<NumpyScalarOps> = PyOnceLock::new();
+    OPS.get_or_try_init(py, || {
+        let np = py.import("numpy")?;
+        let generic = np.getattr("generic")?;
+        Ok(NumpyScalarOps {
+            generic_item: generic.getattr("item")?.unbind(),
+            generic_astype: generic.getattr("astype")?.unbind(),
+            int64_type: np.getattr("int64")?.unbind(),
+            isnan: np.getattr("isnan")?.unbind(),
+            less: np.getattr("less")?.unbind(),
+            greater_equal: np.getattr("greater_equal")?.unbind(),
+            floor: np.getattr("floor")?.unbind(),
+            equal: np.getattr("equal")?.unbind(),
+        })
+    })
+}
+
+/// Placement of a Python `int` (exact or subclass) relative to `i64`, read directly
+/// from the C `PyLongObject` payload without invoking any Python comparison or
+/// conversion dunder (`__lt__`, `__gt__`, `__index__`, ...).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PyIntRange {
+    BelowMin,
+    Exact(i64),
+    AboveMax,
+}
+
+impl PyIntRange {
+    #[inline]
+    pub(crate) const fn into_bound(self) -> volas_core::IntBound {
+        match self {
+            Self::BelowMin => volas_core::IntBound::BelowMin,
+            Self::Exact(v) => volas_core::IntBound::Exact(v),
+            Self::AboveMax => volas_core::IntBound::AboveMax,
+        }
+    }
+}
+
+/// Classify a Python `int` (including subclasses) against `i64` directly through
+/// `PyLong_AsLongLongAndOverflow`, never invoking user comparison dunders.
+#[inline]
+pub(crate) fn py_int_range(integer: &Bound<'_, PyInt>) -> PyIntRange {
+    const _: () = assert!(std::mem::size_of::<std::ffi::c_longlong>() == std::mem::size_of::<i64>());
+    let mut overflow: std::ffi::c_int = 0;
+    // SAFETY: `integer` is a live `PyInt` (`PyLong_Check` holds), so
+    // `PyLong_AsLongLongAndOverflow` reads the `PyLongObject` payload directly without
+    // calling Python dunders, cannot set a Python exception, and writes the overflow
+    // direction (`-1`, `0`, or `+1`) to `overflow`.
+    let raw = unsafe { pyo3::ffi::PyLong_AsLongLongAndOverflow(integer.as_ptr(), &mut overflow) };
+    match overflow.cmp(&0) {
+        std::cmp::Ordering::Less => PyIntRange::BelowMin,
+        std::cmp::Ordering::Equal => PyIntRange::Exact(raw),
+        std::cmp::Ordering::Greater => PyIntRange::AboveMax,
+    }
+}
+
+/// Compare a Python `int` (exact or subclass) against a finite integral `f64` using
+/// the base `int.__eq__` slot, never calling a subclass's `__eq__`.
+pub(crate) fn py_int_equals_f64(integer: &Bound<'_, PyInt>, value: f64) -> PyResult<bool> {
+    let py = integer.py();
+    // SAFETY: `value` is finite and integral (`|value| >= 2^63`); `PyLong_FromDouble`
+    // returns a new exact `int` reference or NULL with the error set.
+    let other = unsafe { Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyLong_FromDouble(value)) }?;
+    py.get_type::<PyInt>().call_method1("__eq__", (integer, other))?.is_truthy()
+}
+
+/// A label / slice error whose user-facing text requires calling `__str__` or `__repr__`
+/// on an untrusted Python key. Held as a value until every `PyDataFrame` / `PySeries`
+/// borrow has been dropped, then materialized by [`DeferredError::into_pyerr`], where any
+/// exception raised by `__str__` / `__repr__` (including `KeyboardInterrupt` / `SystemExit`)
+/// propagates instead of being swallowed.
+pub(crate) enum DeferredError<'py> {
+    Ready(PyErr),
+    MissingLabel(Bound<'py, PyAny>),
+    InvalidDatetimeLabel { key: Bound<'py, PyAny>, cause: PyErr },
+    MissingSliceBound { obj: Bound<'py, PyAny>, right: bool },
+    BadSliceBound { kind: &'static str, obj: Bound<'py, PyAny> },
+    InvalidDatetimeSliceBound { obj: Bound<'py, PyAny>, cause: PyErr },
+}
+
+impl From<PyErr> for DeferredError<'_> {
+    fn from(err: PyErr) -> Self {
+        Self::Ready(err)
+    }
+}
+
+impl DeferredError<'_> {
+    /// Format the deferred exception outside any frame/series borrow. Any error raised
+    /// while formatting (`KeyboardInterrupt`, `SystemExit`, `RuntimeError`, ...) wins
+    /// and propagates verbatim.
+    pub(crate) fn into_pyerr(self, py: Python<'_>) -> PyErr {
+        let formatted = || -> PyResult<PyErr> {
+            match self {
+                Self::Ready(err) => Ok(err),
+                Self::MissingLabel(key) => {
+                    Ok(PyKeyError::new_err(format!("label {} not found", key.repr()?)))
+                }
+                Self::InvalidDatetimeLabel { key, cause } => Ok(PyKeyError::new_err(format!(
+                    "invalid datetime label {}: {}",
+                    key.repr()?,
+                    cause.value(py)
+                ))),
+                Self::MissingSliceBound { obj, right } => {
+                    let side = if right { "right" } else { "left" };
+                    Ok(PyKeyError::new_err(format!(
+                        "Cannot get {side} slice bound for non-monotonic index with a \
+                         missing label {}. Either sort the index or specify an existing label.",
+                        obj.str()?
+                    )))
+                }
+                Self::BadSliceBound { kind, obj } => Ok(PyTypeError::new_err(format!(
+                    "cannot do slice indexing on {kind} index with these indexers [{}] of type {}",
+                    obj.str()?,
+                    obj.get_type().name()?
+                ))),
+                Self::InvalidDatetimeSliceBound { obj, cause } => Ok(PyTypeError::new_err(format!(
+                    "cannot slice a DatetimeIndex with {}: {}",
+                    obj.repr()?,
+                    cause.value(py)
+                ))),
+            }
+        };
+        match formatted() {
+            Ok(err) | Err(err) => err,
+        }
+    }
+}
 
 /// Whether `v` is an array of values rather than one value: a list, a tuple, a
 /// `Series`, or anything of one or more dimensions ([`rank`]: an `ndarray`, a pandas
@@ -114,7 +262,7 @@ pub(crate) fn label_integer<'py>(key: &Bound<'py, PyAny>) -> PyResult<Option<Bou
         }
         crate::coerce::ndarray_method(key, "item", &[], None)?
     } else {
-        key.py().import("numpy")?.getattr("generic")?.call_method1("item", (key,))?
+        numpy_scalar_ops(key.py())?.generic_item.bind(key.py()).call1((key,))?
     };
     Ok(Some(item.cast_into()?))
 }
@@ -140,8 +288,33 @@ impl NumericLabel {
     }
 }
 
+/// Classify a concrete wide NumPy floating-point scalar (e.g. `np.longdouble`, already
+/// unwrapped via base `ndarray.item` / `generic.item`) directly in its native precision,
+/// without ever narrowing to `f64` or calling user conversion hooks.
+fn wide_numpy_float_label(item: &Bound<'_, PyAny>) -> PyResult<NumericLabel> {
+    let py = item.py();
+    let ops = numpy_scalar_ops(py)?;
+    if ops.isnan.bind(py).call1((item,))?.is_truthy()? {
+        return Ok(NumericLabel::Nan);
+    }
+    if ops.less.bind(py).call1((item, -TWO_POW_63))?.is_truthy()? {
+        return Ok(NumericLabel::Ordered(volas_core::IntBound::BelowMin));
+    }
+    if ops.greater_equal.bind(py).call1((item, TWO_POW_63))?.is_truthy()? {
+        return Ok(NumericLabel::Ordered(volas_core::IntBound::AboveMax));
+    }
+    // `item` is finite and `-2^63 <= item < 2^63`, so `floor(item)` is an exact integer
+    // in `[i64::MIN, i64::MAX]` and casting `floored` to `np.int64` in native precision
+    // is exact on every floating-point format (binary64, 80-bit, binary128, double-double).
+    let floored = ops.floor.bind(py).call1((item,))?;
+    let exact = ops.equal.bind(py).call1((&floored, item))?.is_truthy()?;
+    let int64_scalar = ops.generic_astype.bind(py).call1((&floored, ops.int64_type.bind(py)))?;
+    let floor: i64 = ops.generic_item.bind(py).call1((int64_scalar,))?.extract()?;
+    Ok(NumericLabel::Ordered(volas_core::IntBound::from_i64_floor(floor, exact)))
+}
+
 /// Classify `key` for integer-index label equality and numeric slice bounds, without
-/// calling `__index__` or `__float__`:
+/// calling `__index__`, `__float__`, or comparison dunders:
 /// - Python `int` (excluding `bool`), NumPy signed or unsigned integer scalars, and
 ///   unmasked zero-dimensional integer NumPy arrays;
 /// - Python `float`, NumPy floating-point scalars, and unmasked zero-dimensional
@@ -158,12 +331,7 @@ pub(crate) fn integer_index_label(key: &Bound<'_, PyAny>) -> PyResult<Option<Num
         }));
     }
     if let Some(integer) = label_integer(key)? {
-        let bound = match integer.extract::<i64>() {
-            Ok(v) => volas_core::IntBound::Exact(v),
-            Err(_) if integer.lt(0)? => volas_core::IntBound::BelowMin,
-            Err(_) => volas_core::IntBound::AboveMax,
-        };
-        return Ok(Some(NumericLabel::Ordered(bound)));
+        return Ok(Some(NumericLabel::Ordered(py_int_range(&integer).into_bound())));
     }
     let Some(dtype) = numpy_dtype(key)? else {
         return Ok(None);
@@ -171,17 +339,20 @@ pub(crate) fn integer_index_label(key: &Bound<'_, PyAny>) -> PyResult<Option<Num
     if dtype.kind() != b'f' {
         return Ok(None);
     }
+    let py = key.py();
     let item = if let Ok(array) = key.cast::<PyUntypedArray>() {
         if array.ndim() != 0 {
             return Ok(None);
         }
         crate::coerce::ndarray_method(key, "item", &[], None)?
     } else {
-        key.py().import("numpy")?.getattr("generic")?.call_method1("item", (key,))?
+        numpy_scalar_ops(py)?.generic_item.bind(py).call1((key,))?
     };
-    let float = item.extract::<f64>()?;
-    Ok(Some(match volas_core::IntBound::from_f64(float) {
-        Some(bound) => NumericLabel::Ordered(bound),
-        None => NumericLabel::Nan,
-    }))
+    if let Ok(value) = item.cast_exact::<PyFloat>() {
+        return Ok(Some(match volas_core::IntBound::from_f64(value.value()) {
+            Some(bound) => NumericLabel::Ordered(bound),
+            None => NumericLabel::Nan,
+        }));
+    }
+    wide_numpy_float_label(&item).map(Some)
 }

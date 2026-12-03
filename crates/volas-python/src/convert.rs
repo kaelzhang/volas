@@ -2,7 +2,7 @@
 //! index labels at the Python / NumPy boundary.
 
 use numpy::{IntoPyArray, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
-use pyo3::exceptions::{PyIndexError, PyKeyError, PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyInt, PyList, PySlice};
@@ -37,9 +37,8 @@ pub(crate) fn index_integer<'py>(key: &Bound<'py, PyAny>) -> PyResult<Option<Bou
         return Ok(Some(integer.clone()));
     }
     if is_bool_scalar(key)
-        || key.cast::<PyUntypedArray>().is_ok_and(|array| {
-            array.ndim() != 0 || !matches!(array.dtype().kind(), b'i' | b'u')
-        })
+        || key.cast::<PyUntypedArray>().is_ok_and(|array| array.ndim() != 0)
+        || crate::array_like::numpy_dtype(key)?.is_some_and(|dtype| !matches!(dtype.kind(), b'i' | b'u'))
         || crate::coerce::is_masked_numpy_scalar(key)?
         || !key.get_type().hasattr("__index__")?
     {
@@ -98,12 +97,11 @@ pub(crate) fn position_key(key: &Bound<'_, PyAny>) -> PyResult<Option<isize>> {
 /// clamps it; `None` for a value that is not an integer.
 pub(crate) fn saturated_integer(key: &Bound<'_, PyAny>) -> PyResult<Option<isize>> {
     let Some(integer) = index_integer(key)? else { return Ok(None) };
-    match integer.extract::<isize>() {
-        Err(error) if error.is_instance_of::<PyOverflowError>(key.py()) => {
-            Ok(Some(if integer.lt(0)? { isize::MIN } else { isize::MAX }))
-        }
-        converted => converted.map(Some),
-    }
+    Ok(Some(match crate::array_like::py_int_range(&integer) {
+        crate::array_like::PyIntRange::BelowMin => isize::MIN,
+        crate::array_like::PyIntRange::AboveMax => isize::MAX,
+        crate::array_like::PyIntRange::Exact(v) => v.clamp(isize::MIN as i64, isize::MAX as i64) as isize,
+    }))
 }
 
 /// `v` read as a `T` when it is one, `None` when it is of another type. A `T` that is
@@ -524,16 +522,16 @@ fn parse_ts_with(
         }
         return datetime::datetime64_to_ns(raw, &unit, count).map_err(pyerr);
     }
-    Err(not_a_timestamp(key))
+    Err(not_a_timestamp(key)?)
 }
 
 /// The error for a value of no timestamp type.
-fn not_a_timestamp(key: &Bound<'_, PyAny>) -> PyErr {
-    PyTypeError::new_err(format!(
+fn not_a_timestamp(key: &Bound<'_, PyAny>) -> PyResult<PyErr> {
+    Ok(PyTypeError::new_err(format!(
         "cannot convert {} to a timestamp: expected a datetime string, a datetime, an \
          integer (epoch ns) or a numpy datetime64",
-        key.get_type().name().map_or_else(|_| "?".to_string(), |n| n.to_string())
-    ))
+        key.get_type().name()?
+    )))
 }
 
 /// A row label of a datetime index in `tz`: the instant [`parse_ts_for_label`] builds,
@@ -541,13 +539,12 @@ fn not_a_timestamp(key: &Bound<'_, PyAny>) -> PyErr {
 /// DST gap / fold wall clock, or a value of no timestamp type — is a missing label: a
 /// KeyError carrying the reason, as pandas' `.loc` raises KeyError for it. `None`, NaT
 /// and an out-of-range instant keep their ValueError / OverflowError.
-pub(crate) fn parse_label_in_tz(key: &Bound<'_, PyAny>, tz: &Tz) -> Result<i64, LabelError> {
+pub(crate) fn parse_label_in_tz<'py>(key: &Bound<'py, PyAny>, tz: &Tz) -> Result<i64, LabelError<'py>> {
     parse_ts_for_label(key, tz).map_err(|e| {
         let py = key.py();
         let text = key.is_instance_of::<pyo3::types::PyString>();
         if (text && e.is_instance_of::<PyValueError>(py)) || e.is_instance_of::<PyTypeError>(py) {
-            let label = key.repr().map_or_else(|_| "?".to_string(), |r| r.to_string());
-            LabelError::Missing(PyKeyError::new_err(format!("invalid datetime label {label}: {}", e.value(py))))
+            LabelError::Missing(crate::array_like::DeferredError::InvalidDatetimeLabel { key: key.clone(), cause: e })
         } else {
             LabelError::Conversion(e)
         }
@@ -627,10 +624,10 @@ impl<'py> FromPyObject<'_, 'py> for DecimalPlaces {
 
     fn extract(ob: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
         let integer = integer_argument(&ob, "decimals")?;
-        Ok(DecimalPlaces(match integer.extract::<i64>() {
-            Ok(k) => k.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-            Err(_) if integer.gt(0)? => i32::MAX,
-            Err(_) => i32::MIN,
+        Ok(DecimalPlaces(match crate::array_like::py_int_range(&integer) {
+            crate::array_like::PyIntRange::Exact(k) => k.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+            crate::array_like::PyIntRange::AboveMax => i32::MAX,
+            crate::array_like::PyIntRange::BelowMin => i32::MIN,
         }))
     }
 }

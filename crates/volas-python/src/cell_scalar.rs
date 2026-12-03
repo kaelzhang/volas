@@ -460,7 +460,7 @@ fn number_column(v: &Bound<'_, PyAny>, target: DType) -> PyResult<Column> {
             .extract::<f64>()
             .map_err(|_| PyOverflowError::new_err(format!("{idx} is out of the {target} range")))?;
         let narrow_ok = target == DType::F64 || (f as f32) as f64 == f;
-        if !(narrow_ok && idx.as_any().eq(f)?) {
+        if !(narrow_ok && crate::array_like::py_int_equals_f64(&idx, f)?) {
             return Err(PyTypeError::new_err(format!(
                 "{idx} is not exactly representable as {target}"
             )));

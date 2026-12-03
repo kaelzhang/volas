@@ -28,10 +28,15 @@ impl<'py> FromPyObject<'_, 'py> for MaxBytes {
 
     fn extract(ob: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
         let integer = crate::convert::integer_argument(&ob, "max_bytes")?;
-        if integer.lt(0)? {
-            return Err(PyValueError::new_err(format!("max_bytes must be at least 0, got {integer}")));
+        match crate::array_like::py_int_range(&integer) {
+            crate::array_like::PyIntRange::Exact(v) if v >= 0 => Ok(MaxBytes(v as u64)),
+            crate::array_like::PyIntRange::AboveMax => {
+                Ok(MaxBytes(integer.extract::<u64>().unwrap_or(u64::MAX)))
+            }
+            crate::array_like::PyIntRange::BelowMin | crate::array_like::PyIntRange::Exact(_) => {
+                Err(PyValueError::new_err(format!("max_bytes must be at least 0, got {integer}")))
+            }
         }
-        Ok(MaxBytes(integer.extract::<u64>().unwrap_or(u64::MAX)))
     }
 }
 
