@@ -6,7 +6,7 @@ use std::sync::Arc;
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::slice::PySliceIndices;
-use pyo3::types::{PyByteArray, PyBytes, PySlice, PyString, PyTuple};
+use pyo3::types::{PySlice, PyString, PyTuple};
 use volas_core::{Column, DType, DataFrame, Index, IndexKind, Label, Series, SliceBound};
 use volas_core::index::RowStride;
 
@@ -151,18 +151,10 @@ fn label_sequence_positions(
     sel: &Bound<'_, PyAny>,
     labels: &Labels<'_>,
 ) -> PyResult<Option<Vec<usize>>> {
-    if sel.is_instance_of::<PyString>()
-        || sel.is_instance_of::<PyBytes>()
-        || sel.is_instance_of::<PyByteArray>()
-    {
+    if !crate::sequence::is_sequence(sel) {
         return Ok(None);
     }
     if crate::array_like::rank(sel)?.is_some_and(|n| n != 1) {
-        return Ok(None);
-    }
-    // SAFETY: `sel` is a live Python object, borrowed for the call; the check runs no
-    // Python code and cannot fail.
-    if unsafe { pyo3::ffi::PySequence_Check(sel.as_ptr()) } == 0 {
         return Ok(None);
     }
     crate::sequence::sequence_with(sel, "row labels", |item| {
@@ -347,7 +339,7 @@ pub(crate) fn loc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<A
         };
         return Ok(AxisSel::Many(stepped(lo, end, step).positions().map_err(pyerr)?));
     }
-    Err(PyTypeError::new_err(
+    Err(PyKeyError::new_err(
         "loc column selector must be a name, name list, or name slice",
     ))
 }

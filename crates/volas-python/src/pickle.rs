@@ -244,7 +244,7 @@ fn frame_state(state: &Bound<'_, PyDict>, frame: &DataFrame) -> PyResult<()> {
 fn frame_from_state(state: &Bound<'_, PyDict>) -> PyResult<DataFrame> {
     let names = sequence_items::<String>(&entry(state, "names")?, "column labels")?;
     let mut columns = Vec::new();
-    for column in entry(state, "columns")?.try_iter()? {
+    for column in sequence_iter(&entry(state, "columns")?)? {
         if columns.len() == names.len() {
             return Err(pyerr(VolasError::Shape(format!(
                 "column names and columns have different lengths ({} vs more)",
@@ -484,7 +484,7 @@ impl PyDataFrame {
         // Pass 1: read each cached column's dict and name without touching state/raw payloads.
         let mut raw_computed = Vec::new();
         let mut computed_names = HashSet::new();
-        for item in entry(state, "computed")?.try_iter()? {
+        for item in sequence_iter(&entry(state, "computed")?)? {
             let dict = item?.cast_into::<PyDict>()?;
             let name: String = entry(&dict, "name")?.extract()?;
             if !computed_names.insert(name.clone()) {

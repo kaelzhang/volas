@@ -124,7 +124,7 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>) -> PyRes
 
     let mut seen = std::collections::HashSet::new();
     let mut labels = Vec::new();
-    for c in pdf.getattr("columns")?.try_iter()? {
+    for c in crate::sequence::sequence_iter(&pdf.getattr("columns")?)? {
         let c = c?;
         let name = c.str()?.to_string();
         if !seen.insert(name.clone()) {

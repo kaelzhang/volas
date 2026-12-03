@@ -29,6 +29,9 @@ pub(crate) fn is_array(v: &Bound<'_, PyAny>) -> PyResult<bool> {
     if v.is_instance_of::<PyList>() || v.is_instance_of::<PyTuple>() || v.is_instance_of::<PySeries>() {
         return Ok(true);
     }
+    if crate::sequence::is_binary_scalar(v) {
+        return Ok(false);
+    }
     Ok(rank(v)?.is_some_and(|n| n >= 1))
 }
 

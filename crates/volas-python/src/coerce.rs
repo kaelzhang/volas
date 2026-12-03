@@ -596,12 +596,12 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     if let Some(col) = array_like_kind_column(v, depth)? {
         return Ok(col);
     }
-    if v.is_instance_of::<pyo3::types::PyBytes>() || v.is_instance_of::<pyo3::types::PyByteArray>() {
+    if crate::sequence::is_binary_scalar(v) {
         return Err(PyTypeError::new_err("bytes have no volas dtype; decode them to str, or pass a list of integers"));
     }
     // Any other sequence (`deque`, `range`, pandas object, list subclass, custom
     // `__getitem__`) lowers once into a plain list; `range` reads integers directly.
-    if !v.is_instance_of::<pyo3::types::PyString>() && is_sequence(v) {
+    if crate::sequence::is_sequence(v) {
         if v.is_instance_of::<pyo3::types::PyRange>() {
             if let Some(values) = applies(sequence_items::<i64>(v, "int64 values"))? {
                 return Ok(if values.is_empty() { Column::f64(Vec::new()) } else { Column::i64(values) });
@@ -750,15 +750,6 @@ fn normalize_list_cell<'py>(item: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'
         return Err(PyTypeError::new_err("column list elements must be scalars"));
     }
     crate::cell_scalar::normalize_numpy_scalar(array)
-}
-
-/// Whether `v` supports the sequence protocol (`PySequence_Check`: any object with
-/// `__getitem__` but a `dict`) — what a Rust `Vec` extraction reads as a sequence,
-/// whether or not it is registered as a `collections.abc.Sequence`.
-fn is_sequence(v: &Bound<'_, PyAny>) -> bool {
-    // SAFETY: `v` is a live Python object, borrowed for the call; the check runs no
-    // Python code and cannot fail.
-    unsafe { pyo3::ffi::PySequence_Check(v.as_ptr()) == 1 }
 }
 
 /// Missing-value flags: a NumPy bool array read by value ([`numpy_bools`]), any other

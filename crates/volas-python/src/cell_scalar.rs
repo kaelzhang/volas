@@ -249,9 +249,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
                 if v.is_instance_of::<PyFloat>() {
                     return Ok(Some(Column::f64(vec![v.extract::<f64>()?])));
                 }
-                if v.is_instance_of::<pyo3::types::PyBytes>()
-                    || v.is_instance_of::<pyo3::types::PyByteArray>()
-                {
+                if crate::sequence::is_binary_scalar(v) {
                     return Err(PyTypeError::new_err(
                         "bytes have no volas dtype; decode them to str, or pass a list of integers",
                     ));

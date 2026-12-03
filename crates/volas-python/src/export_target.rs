@@ -2,7 +2,7 @@
 //! native targets (`float64`, `datetime64[ns]`) whose cells volas writes itself.
 //!
 //! For a native target the explicit-dtype export owner
-//! (`convert::columns_to_numpy_with`) reads every column once, in one typed
+//! (`numpy_export::columns_to_numpy_with`) reads every column once, in one typed
 //! pass, straight into its slice of the output. The missing rule between the
 //! two representations lives here: an instant that is `NaT` is `NaN` as a float,
 //! and a float that names no instant (`NaN`, `±inf`) is `NaT`. A missing integer
