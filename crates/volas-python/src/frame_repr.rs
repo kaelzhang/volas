@@ -51,8 +51,8 @@ impl PyDataFrame {
         index: bool,
         na_rep: &str,
         float_format: Option<&str>,
-        max_rows: Option<i64>,
-        min_rows: Option<i64>,
+        #[pyo3(from_py_with = crate::convert::extract_optional_integer)] max_rows: Option<i64>,
+        #[pyo3(from_py_with = crate::convert::extract_optional_integer)] min_rows: Option<i64>,
         show_dimensions: bool,
     ) -> PyResult<String> {
         let max_rows = max_rows.map(|n| non_negative("max_rows", n)).transpose()?;

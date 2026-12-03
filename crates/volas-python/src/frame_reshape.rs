@@ -22,7 +22,7 @@ impl PyDataFrame {
     /// First `n` rows (pandas `head` = `iloc[:n]`, so a negative `n` drops the
     /// last `-n` rows — Python slicing semantics).
     #[pyo3(signature = (n = 5))]
-    pub(crate) fn head(&self, n: isize) -> PyResult<PyDataFrame> {
+    pub(crate) fn head(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PyDataFrame> {
         let view = self.read()?;
         let (a, b) = head_tail_window(n, view.height(), true);
         self.derive_rows(&view, &RowSel::Range(a, b))
@@ -31,19 +31,27 @@ impl PyDataFrame {
     /// Last `n` rows (pandas `tail` = `iloc[-n:]`, so a negative `n` drops the
     /// first `-n` rows — Python slicing semantics).
     #[pyo3(signature = (n = 5))]
-    pub(crate) fn tail(&self, n: isize) -> PyResult<PyDataFrame> {
+    pub(crate) fn tail(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PyDataFrame> {
         let view = self.read()?;
         let (a, b) = head_tail_window(n, view.height(), false);
         self.derive_rows(&view, &RowSel::Range(a, b))
     }
     /// The `n` rows with the largest values in `column` (pandas `nlargest`).
-    pub(crate) fn nlargest(&self, n: i64, column: &str) -> PyResult<PyDataFrame> {
+    pub(crate) fn nlargest(
+        &self,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] n: i64,
+        column: &str,
+    ) -> PyResult<PyDataFrame> {
         let view = self.read()?;
         let n = non_negative("n", n)?;
         self.extreme_rows(&view, n, column, false)
     }
     /// The `n` rows with the smallest values in `column` (pandas `nsmallest`).
-    pub(crate) fn nsmallest(&self, n: i64, column: &str) -> PyResult<PyDataFrame> {
+    pub(crate) fn nsmallest(
+        &self,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] n: i64,
+        column: &str,
+    ) -> PyResult<PyDataFrame> {
         let view = self.read()?;
         let n = non_negative("n", n)?;
         self.extreme_rows(&view, n, column, true)
@@ -145,7 +153,13 @@ impl PyDataFrame {
     /// Drop rows by index label (`axis=0`) or columns by name (`axis=1`) —
     /// returns a new DataFrame. Row labels are parsed against the index kind.
     #[pyo3(signature = (labels, axis = 0, errors = "raise"))]
-    pub(crate) fn drop(&self, py: Python<'_>, labels: Vec<Py<PyAny>>, axis: i64, errors: &str) -> PyResult<PyDataFrame> {
+    pub(crate) fn drop(
+        &self,
+        py: Python<'_>,
+        labels: Vec<Py<PyAny>>,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] axis: i64,
+        errors: &str,
+    ) -> PyResult<PyDataFrame> {
         let view = self.read()?;
         let df = view.as_ref();
         let ignore_missing = match errors {

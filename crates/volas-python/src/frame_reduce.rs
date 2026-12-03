@@ -63,7 +63,15 @@ impl PyDataFrame {
     /// Variance over `n - ddof` (pandas `df.var()`): the sample variance by default
     /// (`ddof=1`), the population one for `ddof=0` (what `np.var(df)` asks for).
     #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, ddof = 1, keepdims = false))]
-    pub(crate) fn var(&self, py: Python<'_>, axis: Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, ddof: i64, keepdims: bool) -> PyResult<Py<PyAny>> {
+    pub(crate) fn var(
+        &self,
+        py: Python<'_>,
+        axis: Axis,
+        dtype: Option<&Bound<'_, PyAny>>,
+        out: Option<&Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64,
+        keepdims: bool,
+    ) -> PyResult<Py<PyAny>> {
         match every_cell("var", &axis, NumpyArgs { dtype, out, keepdims })? {
             Over::EveryCell => self.whole()?.var(py, Axis::Cells, None, None, ddof, false),
             Over::EachColumn => {
@@ -75,7 +83,15 @@ impl PyDataFrame {
     /// Standard deviation, the square root of [`var`](Self::var) with the same `ddof`
     /// (pandas `df.std()`; `np.std(df)` asks for `ddof=0`).
     #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, ddof = 1, keepdims = false))]
-    pub(crate) fn std(&self, py: Python<'_>, axis: Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, ddof: i64, keepdims: bool) -> PyResult<Py<PyAny>> {
+    pub(crate) fn std(
+        &self,
+        py: Python<'_>,
+        axis: Axis,
+        dtype: Option<&Bound<'_, PyAny>>,
+        out: Option<&Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64,
+        keepdims: bool,
+    ) -> PyResult<Py<PyAny>> {
         match every_cell("std", &axis, NumpyArgs { dtype, out, keepdims })? {
             Over::EveryCell => self.whole()?.std(py, Axis::Cells, None, None, ddof, false),
             Over::EachColumn => {

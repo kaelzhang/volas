@@ -29,10 +29,20 @@ use crate::*;
 /// The windowed-frame lookback bound — how `max_lookback=` is supplied: either an
 /// explicit row count, or a list of directives whose largest lookback it is
 /// derived from (so the caller never hand-computes a compound indicator's warm-up).
-#[derive(FromPyObject)]
 pub(crate) enum LookbackBound {
     Count(i128),
     Directives(Vec<String>),
+}
+
+impl<'py> FromPyObject<'_, 'py> for LookbackBound {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        match crate::convert::index_integer(&ob)? {
+            Some(integer) => Ok(Self::Count(integer.extract()?)),
+            None => Ok(Self::Directives(ob.extract()?)),
+        }
+    }
 }
 
 /// A bounded frame's retention (see the module docs). Every count is checked when it is

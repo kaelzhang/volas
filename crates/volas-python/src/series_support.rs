@@ -277,14 +277,17 @@ impl BoolMask {
 }
 
 /// Recognise a boolean-mask key (`s[mask]` / `df[mask] = v`): a boolean Series, a
-/// boolean ndarray, or a non-empty `list[bool]`. Returns `None` for any other key
-/// so the caller can fall through to its label / position / column handling.
+/// boolean ndarray, or a non-empty `list[bool]`. A DataFrame is never a 1-D
+/// selector. Other unrecognized keys fall through to label / position / column handling.
 pub(crate) fn bool_mask_key<'a>(
     key: &Bound<'_, PyAny>,
     labels: impl FnOnce() -> PyResult<std::borrow::Cow<'a, Index>>,
 ) -> PyResult<Option<BoolMask>> {
     if key.is_instance_of::<PyString>() || key.is_instance_of::<PySlice>() {
         return Ok(None);
+    }
+    if key.is_instance_of::<PyDataFrame>() {
+        return Err(PyTypeError::new_err("a DataFrame is not a one-dimensional selector"));
     }
     if let Some(s) = borrowed::<PySeries>(key)? {
         return Ok(match s.inner.data().view() {
@@ -378,9 +381,18 @@ pub(crate) struct FillScalar<'a, 'py> {
 
 impl<'a, 'py> FillScalar<'a, 'py> {
     pub(crate) fn of(value: &'a Bound<'py, PyAny>) -> PyResult<Self> {
+        let invalid = || -> PyResult<PyErr> {
+            let name = value.get_type().name()?;
+            Ok(PyTypeError::new_err(format!(
+                "fill must be a number, a bool, a string, an instant, volas.NA or a Series, not {name}",
+            )))
+        };
+        if is_array(value) || crate::coerce::is_numpy_time_array(value) {
+            return Err(invalid()?);
+        }
         let kind = if let Ok(text) = value.extract::<String>() {
             FillKind::Text(text)
-        } else if crate::coerce::is_datetime_like(value) {
+        } else if crate::coerce::is_datetime_like(value)? {
             FillKind::Instant
         } else if let Some(b) = applies(value.extract::<bool>())? {
             FillKind::Bool(b)
@@ -389,10 +401,7 @@ impl<'a, 'py> FillScalar<'a, 'py> {
         } else if applies(value.extract::<f64>())?.is_some() {
             FillKind::Float(scalar_to_column(value, DType::F64)?.to_f64_vec()[0])
         } else {
-            return Err(PyTypeError::new_err(format!(
-                "fill must be a number, a bool, a string, an instant, volas.NA or a Series, not {}",
-                value.get_type().name()?
-            )));
+            return Err(invalid()?);
         };
         Ok(FillScalar { value, kind })
     }

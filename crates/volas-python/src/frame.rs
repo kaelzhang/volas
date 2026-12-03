@@ -519,7 +519,7 @@ impl PyDataFrame {
                 CellWrite { col, rows: rows.into_iter().map(|r| r + start).collect(), values }
             })
             .collect();
-        self.check_new_data_columns(&introduced)?;
+        self.admit_assignment(&introduced, false)?;
         let converts_cached_columns = !introduced.is_empty();
         let writes = self.inner.check_writes(writes).map_err(pyerr)?;
         match self.tf.as_mut() {

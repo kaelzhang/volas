@@ -341,15 +341,14 @@ def test_quantile_nan_q_rejected():
 
 def test_window_param_irep_and_boundaries():
     """NumPy integers work as window sizes. A window larger than the
-    data degrades gracefully to expanding-like (min_periods still gates);
-    window == len is exact; bool window is accepted as int 1 (python bool IS
-    an int subclass; volas keeps int-parameter behaviour uniform — a pinned
-    divergence from pandas's window-only bool rejection)."""
+    data degrades gracefully to expanding-like (min_periods still gates).
+    Boolean window sizes raise TypeError under the integer-argument contract."""
     assert VS.rolling(np.int64(7)).mean().to_list()[6] is not None
     assert VS.rolling(10**9).mean().isna().to_list()[-1]      # min_periods=10^9 never met
     assert not np.isnan(VS.rolling(10**9, min_periods=1).mean().to_numpy()[-1])
     assert VS.rolling(1).mean().to_list()[0] == VS.to_list()[0]
-    assert volas.DataFrame({"a": [1.0, 2.0]})["a"].rolling(True).count().to_list() == [1, 1]
+    with pytest.raises(TypeError, match="argument must be an integer"):
+        volas.DataFrame({"a": [1.0, 2.0]})["a"].rolling(True).count()
 
 
 def test_window_and_dt_on_empty_and_allna():

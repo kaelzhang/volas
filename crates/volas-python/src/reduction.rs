@@ -35,8 +35,10 @@ impl<'py> FromPyObject<'_, 'py> for Axis {
         if ob.is_none() {
             return Ok(Axis::Cells);
         }
-        if !is_bool_scalar(&ob) {
-            match applies(ob.extract::<i64>())? {
+        // Text axis names are unsupported and retain the method-specific diagnostic.
+        if !ob.is_instance_of::<pyo3::types::PyString>() {
+            let integer = crate::convert::integer_argument(&ob, "axis")?;
+            match applies(integer.extract::<i64>())? {
                 Some(0) => return Ok(Axis::Index),
                 Some(1) => return Ok(Axis::Columns),
                 _ => {}

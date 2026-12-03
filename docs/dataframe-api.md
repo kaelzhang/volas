@@ -498,6 +498,12 @@ before it raises `ValueError`. The period's cumulation **replaces the last row**
 and a bar of a later period starts a new row. See
 [Live cumulation](#live-cumulation--a-tf-aware-dataframe).
 
+A rollover keeps the target index's timezone and name on the open period's bars.
+Populate an empty time-frame frame by appending indexed rows. First-column
+assignment on an empty range-indexed windowed frame applies the usual compaction
+bound before returning. A window with an explicit non-range index requires
+indexed rows via `append`.
+
 `append` is lazy: it does not recompute the indicator columns of the new rows.
 They stay stale until an indicator-**column read** refreshes them or `df.fulfill()`
 is called (see below).

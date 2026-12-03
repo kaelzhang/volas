@@ -326,12 +326,12 @@ impl PyTimestamp {
     #[pyo3(signature = (year = None, month = None, day = None, hour = None, minute = None, second = None))]
     fn replace(
         &self,
-        year: Option<i64>,
-        month: Option<i64>,
-        day: Option<i64>,
-        hour: Option<i64>,
-        minute: Option<i64>,
-        second: Option<i64>,
+        #[pyo3(from_py_with = crate::convert::extract_optional_integer)] year: Option<i64>,
+        #[pyo3(from_py_with = crate::convert::extract_optional_integer)] month: Option<i64>,
+        #[pyo3(from_py_with = crate::convert::extract_optional_integer)] day: Option<i64>,
+        #[pyo3(from_py_with = crate::convert::extract_optional_integer)] hour: Option<i64>,
+        #[pyo3(from_py_with = crate::convert::extract_optional_integer)] minute: Option<i64>,
+        #[pyo3(from_py_with = crate::convert::extract_optional_integer)] second: Option<i64>,
     ) -> PyResult<Self> {
         let fields = [year, month, day, hour, minute, second];
         let ns = self.tz.replace_civil(self.ns, fields).map_err(pyerr)?;
@@ -582,6 +582,9 @@ impl PyTimestamp {
         use pyo3::basic::CompareOp::{Eq, Ne};
         let np = py.import("numpy")?;
         if other.is_instance(&np.getattr("ndarray")?)? {
+            if crate::coerce::numpy_ma(other)?.is_some() {
+                return Ok(py.NotImplemented()); // the masked array owns its mask
+            }
             return self.compare_array(py, &np, other, op);
         }
         let Some((ns, aware)) = comparable_instant(other)? else {
@@ -589,13 +592,13 @@ impl PyTimestamp {
         };
         let answer = if aware == self.tz.is_aware() {
             match op {
-                Eq | Ne if aware && self.ns == ns && ns.rem_euclid(1_000) == 0
+                Eq | Ne if aware && i128::from(self.ns) == ns && self.ns.rem_euclid(1_000) == 0
                     && other.is_instance_of::<pyo3::types::PyDateTime>() => {
                     // Use the same UTC datetime for equality and hashing. Python
                     // rejects inter-zone equality when the operand's offset depends on fold.
                     self.utc_datetime(py)?.rich_compare(other, op)?.is_truthy()?
                 }
-                _ => op.matches(self.ns.cmp(&ns)),
+                _ => op.matches(i128::from(self.ns).cmp(&ns)),
             }
         } else {
             match op {
@@ -633,17 +636,18 @@ impl PyTimestamp {
 /// Timestamp, a `datetime.datetime` (incl. `pd.Timestamp`) or an `np.datetime64` —
 /// or `None` for anything else (a string, an integer, `None`, a plain `date`,
 /// `NaT`, …), which is not comparable with a Timestamp.
-fn comparable_instant(other: &Bound<'_, PyAny>) -> PyResult<Option<(i64, bool)>> {
+fn comparable_instant(other: &Bound<'_, PyAny>) -> PyResult<Option<(i128, bool)>> {
     if let Ok(t) = other.extract::<PyRef<PyTimestamp>>() {
-        return Ok(Some((t.ns, t.tz.is_aware())));
+        return Ok(Some((i128::from(t.ns), t.tz.is_aware())));
     }
     if other.is_instance_of::<pyo3::types::PyDateTime>() {
-        // `pd.NaT` is a datetime with no offset or components: not an instant
-        let Ok(offset) = other.call_method0("utcoffset") else {
+        if is_pandas_nat(other)? {
             return Ok(None);
-        };
+        }
+        let offset = other.call_method0("utcoffset")?;
         let aware = !offset.is_none();
-        return Ok(datetime_instant(other, &Tz::Naive).ok().map(|ns| (ns, aware)));
+        let ns = datetime_wall(other)?.epoch_nanoseconds();
+        return Ok(Some((if aware { ns - i128::from(offset_ns(&offset)?) } else { ns }, aware)));
     }
     match crate::coerce::numpy_time_value(other, "M") {
         Some(value) => {
@@ -651,7 +655,7 @@ fn comparable_instant(other: &Bound<'_, PyAny>) -> PyResult<Option<(i64, bool)>>
             if raw == datetime::NAT {
                 return Ok(None);
             }
-            Ok(Some((datetime::datetime64_to_ns(raw, &unit, count).map_err(pyerr)?, false)))
+            Ok(Some((i128::from(datetime::datetime64_to_ns(raw, &unit, count).map_err(pyerr)?), false)))
         }
         None => Ok(None),
     }
@@ -665,10 +669,11 @@ pub(crate) fn zone_of(value: &Bound<'_, PyAny>) -> PyResult<Tz> {
         return Ok(t.tz.clone());
     }
     if value.is_instance_of::<pyo3::types::PyDateTime>() {
-        // `pd.NaT` (a datetime without components) has no zone; the instant
-        // parse then rejects it
+        if is_pandas_nat(value)? {
+            return Ok(Tz::Naive); // the instant parser reports the missing value
+        }
         let offset = value.call_method0("utcoffset")?;
-        if offset.is_none() || value.getattr("year")?.extract::<i64>().is_err() {
+        if offset.is_none() {
             return Ok(Tz::Naive);
         }
         let tzinfo = value.getattr("tzinfo")?;
@@ -685,38 +690,68 @@ pub(crate) fn zone_of(value: &Bound<'_, PyAny>) -> PyResult<Tz> {
     })
 }
 
-/// A `datetime.timedelta` UTC offset as whole seconds; a sub-second offset raises
-/// (volas offsets have second precision — truncating would shift the instant).
+/// CPython UTC offsets are timedeltas of less than a day in either direction.
+fn offset_ns(delta: &Bound<'_, PyAny>) -> PyResult<i64> {
+    use pyo3::types::{PyDelta, PyDeltaAccess};
+    let delta = delta.cast::<PyDelta>()?;
+    let sec = i64::from(delta.get_days()) * 86_400 + i64::from(delta.get_seconds());
+    let ns = i128::from(sec) * 1_000_000_000 + i128::from(delta.get_microseconds()) * 1_000;
+    const DAY_NS: i128 = 86_400_000_000_000;
+    if !((-DAY_NS + 1)..DAY_NS).contains(&ns) {
+        return Err(PyValueError::new_err("a UTC offset must be under a day"));
+    }
+    Ok(ns as i64)
+}
+
+/// The stored timezone representation has whole-second precision.
 pub(crate) fn offset_secs(delta: &Bound<'_, PyAny>) -> PyResult<i32> {
-    let micros: i64 = delta.getattr("microseconds")?.extract()?;
-    if micros != 0 {
+    let ns = offset_ns(delta)?;
+    if ns % 1_000_000_000 != 0 {
         return Err(PyValueError::new_err(
             "a UTC offset with a sub-second part is not supported (volas offsets have second precision)",
         ));
     }
-    let days: i64 = delta.getattr("days")?.extract()?;
-    let secs: i64 = delta.getattr("seconds")?.extract()?;
-    i32::try_from(days * 86_400 + secs)
-        .map_err(|_| PyValueError::new_err("a UTC offset must be under a day"))
+    Ok((ns / 1_000_000_000) as i32)
 }
 
-/// A `datetime.datetime` / `datetime.date` (incl. `pd.Timestamp`) as an instant,
-/// from its components — exact to the nanosecond (`pd.Timestamp.nanosecond`),
-/// never through text. An aware value is read at its own UTC offset; a naive one
-/// is a wall clock in `tz`. `pd.NaT` (no components) is a `ValueError`.
-pub(crate) fn datetime_instant(value: &Bound<'_, PyAny>, tz: &Tz) -> PyResult<i64> {
-    let missing = || PyValueError::new_err("NaT is not a valid timestamp; a missing instant is volas.NA");
-    let field = |name: &str| -> PyResult<i64> { value.getattr(name)?.extract().map_err(|_| missing()) };
+/// Recognize pandas' missing datetime even though pandas is optional.
+fn is_pandas_nat(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if value.get_type().name()?.to_str()? != "NaTType" {
+        return Ok(false);
+    }
+    let modules = value.py().import("sys")?.getattr("modules")?.cast_into::<PyDict>()?;
+    let nat = modules.get_item("pandas")?.map(|pandas| pandas.getattr("NaT")).transpose()?;
+    Ok(nat.is_some_and(|nat| value.is(&nat)))
+}
+
+/// Read civil components exactly, including pandas' extra nanosecond fraction.
+fn datetime_wall(value: &Bound<'_, PyAny>) -> PyResult<Civil> {
+    let field = |name: &str| -> PyResult<i64> { value.getattr(name)?.extract() };
     let is_dt = value.is_instance_of::<pyo3::types::PyDateTime>();
     let time = |name: &str| if is_dt { field(name) } else { Ok(0) };
     let fields = [field("year")?, field("month")?, field("day")?, time("hour")?, time("minute")?, time("second")?];
-    let nanos = time("microsecond")? * 1_000
-        + if value.hasattr("nanosecond")? { field("nanosecond")? } else { 0 };
-    let offset_zone = match is_dt.then(|| value.call_method0("utcoffset")).transpose()? {
-        Some(off) if !off.is_none() => Some(Tz::fixed(offset_secs(&off)?).map_err(pyerr)?),
-        _ => None,
-    };
-    offset_zone.as_ref().unwrap_or(tz).localize_fields(fields, nanos as u32).map_err(pyerr)
+    let micros = i128::from(time("microsecond")?);
+    let extra = if value.hasattr("nanosecond")? { i128::from(field("nanosecond")?) } else { 0 };
+    let [y, m, d, h, min, sec] = fields;
+    u32::try_from(micros * 1_000 + extra).ok()
+        .and_then(|ns| Civil::new(y, m, d, h, min, sec, ns))
+        .ok_or_else(|| PyValueError::new_err(format!("{fields:?} is not a valid wall clock")))
+}
+
+/// Read a Python datetime/date at its own offset, or localize a naive wall clock.
+pub(crate) fn datetime_instant(value: &Bound<'_, PyAny>, tz: &Tz) -> PyResult<i64> {
+    if is_pandas_nat(value)? {
+        return Err(PyValueError::new_err("NaT is not a valid timestamp; a missing instant is volas.NA"));
+    }
+    let wall = datetime_wall(value)?;
+    if value.is_instance_of::<pyo3::types::PyDateTime>() {
+        let offset = value.call_method0("utcoffset")?;
+        if !offset.is_none() {
+            let offset = i128::from(offset_secs(&offset)?) * 1_000_000_000;
+            return datetime::instant_wide(wall.epoch_nanoseconds() - offset).map_err(pyerr);
+        }
+    }
+    tz.localize(wall).map_err(pyerr)
 }
 
 /// Parse a Python timestamp (datetime string or epoch-ns integer) to UTC ns,

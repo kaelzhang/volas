@@ -49,7 +49,10 @@ def test_the_pandas_oracle_agrees_on_numpy_reductions(s):
 @pytest.mark.parametrize('name', REDUCTIONS + ['std', 'var'])
 def test_arguments_a_series_cannot_honour_raise(s, name):
     method = getattr(s, name)
-    for axis in (1, -1, 'columns', True):
+    # Bool is a rejected scalar type under the integer-argument contract.
+    with pytest.raises(TypeError, match="axis must be an integer"):
+        method(axis=True)
+    for axis in (1, -1, 'columns'):
         with pytest.raises(ValueError, match='No axis named .* for object type Series'):
             method(axis=axis)
     with pytest.raises(ValueError, match=f"the 'out' parameter is not supported by Series.{name}"):

@@ -123,7 +123,7 @@ pub fn read_csv(
     // A bool is not a position (Python's `bool` is an `int`): `False` asks for no
     // index column, as in pandas, and `True` names nothing.
     let index_col = match index_col {
-        Some(ic) if ic.is_instance_of::<pyo3::types::PyBool>() => {
+        Some(ic) if crate::convert::is_bool_scalar(&ic) => {
             if ic.is_truthy()? {
                 return Err(PyValueError::new_err("The value of index_col couldn't be 'True'"));
             }

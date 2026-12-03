@@ -69,7 +69,15 @@ impl PySeries {
     /// `n - ddof` — the sample variance by default (`ddof=1`), the population one for
     /// `ddof=0` (what `np.var(s)` asks for).
     #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, ddof = 1, keepdims = false))]
-    pub(crate) fn var(&self, py: Python<'_>, axis: Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, ddof: i64, keepdims: bool) -> PyResult<Py<PyAny>> {
+    pub(crate) fn var(
+        &self,
+        py: Python<'_>,
+        axis: Axis,
+        dtype: Option<&Bound<'_, PyAny>>,
+        out: Option<&Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64,
+        keepdims: bool,
+    ) -> PyResult<Py<PyAny>> {
         series_args("var", &axis, dtype, out, keepdims)?;
         let ddof = non_negative("ddof", ddof)?;
         self.inner.data().require_numeric().map_err(pyerr)?;
@@ -78,7 +86,15 @@ impl PySeries {
     /// Standard deviation (pandas `std`) -> `np.float64`: the square root of
     /// [`var`](Self::var), with the same `ddof` (`np.std(s)` asks for `ddof=0`).
     #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, ddof = 1, keepdims = false))]
-    pub(crate) fn std(&self, py: Python<'_>, axis: Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, ddof: i64, keepdims: bool) -> PyResult<Py<PyAny>> {
+    pub(crate) fn std(
+        &self,
+        py: Python<'_>,
+        axis: Axis,
+        dtype: Option<&Bound<'_, PyAny>>,
+        out: Option<&Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64,
+        keepdims: bool,
+    ) -> PyResult<Py<PyAny>> {
         series_args("std", &axis, dtype, out, keepdims)?;
         let ddof = non_negative("ddof", ddof)?;
         self.inner.data().require_numeric().map_err(pyerr)?;

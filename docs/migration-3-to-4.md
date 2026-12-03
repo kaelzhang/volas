@@ -401,6 +401,25 @@ and missing-input rules.
   a datetime or a datetime string, not a number`. A one-dimensional array is no
   longer interpreted as an NA scalar, and single-cell writes reject arrays.
 
+### Python integer arguments and time boundaries
+
+- Counts, sizes and axes use `__index__` and propagate its exceptions. Python
+  and NumPy bools and masked NumPy scalars raise `TypeError`. Pandas accepts
+  `head(True)`; use `head(1)` for that count in volas. In `read_csv`,
+  `index_col=np.bool_(False)` now works like `index_col=False`.
+- Use `append` with indexed rows to populate an empty time-frame frame or an
+  empty windowed frame with an explicit non-range index. A first column on an
+  empty range-indexed windowed frame now compacts its history before returning.
+- A time-frame rollover keeps the target's zone and index name on its open
+  bars, including across pickle. Passing a zoned pandas Series as `index=`
+  preserves its dtype's timezone.
+- Pass a datetime scalar to `fillna` or `replace`, or an aligned volas Series to
+  `Series.fillna`. NumPy time arrays and pandas containers are excluded from
+  the scalar path. `Timestamp` compares Python datetimes at their exact
+  offsets, across the Python year range, and propagates conversion errors.
+- A DataFrame used as a one-dimensional selector raises `TypeError`.
+  A boolean frame remains a cell mask for `df[mask] = value`.
+
 ### Pickle, copy and held snapshots
 
 #### Copy and pickle support

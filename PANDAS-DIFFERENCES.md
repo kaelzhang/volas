@@ -577,15 +577,19 @@ frame follows one rule — an aware value is an instant, a naive `Timestamp` /
 an integer or an `np.datetime64`, is read in the frame's zone. A frame built with
 `index=df.index` of an aware frame is naive (UTC instants) and does not align with it;
 restore the zone as for a column: `mask.tz_localize('UTC').tz_convert(zone)`. Labels
-given as `index=` keep the one zone their aware timestamps carry; aware and naive
-timestamps, or two zones, in one index raise.
+given as `index=` keep the one zone their aware timestamps carry, including a
+pandas Series whose datetime dtype carries a zone. Aware and naive timestamps,
+or two zones, in one index raise.
 
 Two `Timestamp` objects of the same awareness compare by instant. For equality
 with an aware `datetime` (including `pd.Timestamp` at whole-microsecond precision),
 volas uses the UTC `datetime` corresponding to the instant. An ambiguous local
 datetime compares unequal for both `fold` values under Python's inter-zone rule.
 Convert it to UTC before comparing or using it as the same dictionary key.
-Ordering of aware instants uses UTC nanoseconds. Strings and integers compare
+Ordering of aware instants uses UTC nanoseconds. Python datetimes can be compared
+across their full year range, including with sub-second UTC offsets. Exceptions
+from `utcoffset()` propagate. NumPy time scalars can serve as scalar fills; time
+arrays and pandas containers cannot. Strings and integers compare
 unequal and raise `TypeError` for ordering, as does ordering against `NaT`.
 Parse strings with `Timestamp(...)` for scalar comparison. Index selection and
 `.loc` also accept strings.
@@ -849,6 +853,14 @@ The window API is pandas-aligned and differential-tested method by method
   window's own `count()`); volas ranks within the clipped window.
 - **EWM correlation divides by standard deviations separately** to avoid overflow
   or underflow in their product. Equal variances use `cov / variance` for exact self-correlation.
+
+## Integer arguments
+
+Python integer counts, sizes and axes use `__index__` and propagate exceptions
+from that method. Python `bool`, `numpy.bool_`, and masked NumPy scalars raise
+`TypeError`; pandas accepts `head(True)` and treats it as `head(1)`. Pass an
+integer explicitly. For CSV's separate boolean option, `index_col=False` and
+`index_col=np.bool_(False)` both request the default index.
 
 ## Integer exactness
 

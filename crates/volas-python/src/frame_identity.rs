@@ -91,9 +91,16 @@ impl PyDataFrame {
         frame.names().iter().find(|actual| !frame.is_computed(actual) && data_identity(actual) == canonical).cloned()
     }
 
-    /// Admit the distinct labels this write introduces as data, including cached
-    /// columns it converts to data. Only caches that survive the write can conflict.
-    pub(crate) fn check_new_data_columns(&self, introduced: &[&str]) -> PyResult<()> {
+    /// Admit a write's new data columns and any rows a first column would create.
+    /// Only caches that survive the write can conflict with its column identities.
+    pub(crate) fn admit_assignment(&self, introduced: &[&str], adds_rows: bool) -> PyResult<()> {
+        if adds_rows && (self.tf.is_some()
+            || (self.window.is_some() && !matches!(self.inner.index().kind(), volas_core::IndexKind::Range { .. })))
+        {
+            return Err(PyValueError::new_err(
+                "cannot add rows by assigning a column to this empty frame; append rows with a matching index",
+            ));
+        }
         if introduced.is_empty() {
             return Ok(());
         }

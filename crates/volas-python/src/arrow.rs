@@ -4,7 +4,7 @@
 
 use std::ffi::{c_void, CStr};
 
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods, PyTuple};
 use volas_arrow::{
@@ -27,10 +27,7 @@ impl<'py> FromPyObject<'_, 'py> for MaxBytes {
     type Error = PyErr;
 
     fn extract(ob: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
-        let integer = if crate::coerce::is_masked_numpy_scalar(&ob)? { None } else { crate::convert::index_integer(&ob)? };
-        let Some(integer) = integer else {
-            return Err(PyTypeError::new_err(format!("max_bytes must be an integer, got {}", ob.get_type().name()?)));
-        };
+        let integer = crate::convert::integer_argument(&ob, "max_bytes")?;
         if integer.lt(0)? {
             return Err(PyValueError::new_err(format!("max_bytes must be at least 0, got {integer}")));
         }

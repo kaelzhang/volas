@@ -302,22 +302,16 @@ pub(crate) fn numpy_output<'py, T: Element>(out: &Bound<'py, PyAny>, what: &str)
     Ok(Some(NumpyOutput(writing)))
 }
 
-/// The `(unit, count)` of a NumPy datetime64 (`kind == "M"`) / timedelta64
-/// (`kind == "m"`) array or scalar (`np.datetime_data`), or `None` for any other
-/// object — the one place NumPy's time-unit vocabulary is read.
-fn numpy_time_unit(obj: &Bound<'_, PyAny>, kind: &str) -> PyResult<Option<(String, i64)>> {
-    // an array's own dtype (no subclass property stands in for it); a scalar's attribute
-    let dtype = match obj.cast::<PyUntypedArray>() {
-        Ok(array) => array.dtype().into_any(),
-        Err(_) => match obj.getattr("dtype") {
-            Ok(dtype) => dtype,
-            Err(_) => return Ok(None),
-        },
-    };
-    if dtype.getattr("kind").and_then(|k| k.extract::<String>()).ok().as_deref() != Some(kind) {
-        return Ok(None);
-    }
-    numpy_time_dtype(&dtype).map(Some)
+/// Genuine NumPy time scalars, separate from any container with a time dtype.
+fn is_numpy_time_scalar(obj: &Bound<'_, PyAny>, kind: &str) -> PyResult<bool> {
+    let types = crate::convert::numpy_types(obj.py())?;
+    let ty = if kind == "M" { &types.datetime64 } else { &types.timedelta64 };
+    obj.is_instance(ty.bind(obj.py()))
+}
+
+pub(crate) fn is_numpy_time_array(obj: &Bound<'_, PyAny>) -> bool {
+    obj.cast::<PyUntypedArray>()
+        .is_ok_and(|array| matches!(array.dtype().kind(), b'M' | b'm'))
 }
 
 fn numpy_time_dtype(dtype: &Bound<'_, PyAny>) -> PyResult<(String, i64)> {
@@ -396,7 +390,10 @@ pub(crate) fn numpy_time_value(
     kind: &str,
 ) -> Option<PyResult<(String, i64, i64)>> {
     let read = || -> PyResult<Option<(String, i64, i64)>> {
-        let Some((unit, count)) = numpy_time_unit(obj, kind)? else { return Ok(None) };
+        if !is_numpy_time_scalar(obj, kind)? {
+            return Ok(None);
+        }
+        let (unit, count) = numpy_time_dtype(&obj.getattr("dtype")?)?;
         let raw = obj.call_method1("astype", ("int64",))?.call_method0("item")?.extract::<i64>()?;
         Ok(Some((unit, count, raw)))
     };
@@ -440,7 +437,7 @@ pub(crate) fn datetime_unit_of(s: &str) -> Option<&'static str> {
 
 /// The NumPy mask API for a genuine MaskedArray, including `np.ma.masked`.
 pub(crate) fn numpy_ma<'py>(v: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyModule>>> {
-    if !v.hasattr("mask")? {
+    if !v.is_instance_of::<PyUntypedArray>() || v.is_exact_instance_of::<PyUntypedArray>() {
         return Ok(None);
     }
     let ma = v.py().import("numpy.ma")?;
@@ -929,8 +926,8 @@ fn list_special_cases(list: &Bound<'_, PyList>) -> PyResult<(Option<Column>, Vec
 
 /// Whether a scalar is datetime-like: python datetime/date (and subclasses, e.g.
 /// pd.Timestamp), volas.Timestamp, or a numpy datetime64 scalar.
-pub(crate) fn is_datetime_like(item: &Bound<'_, PyAny>) -> bool {
-    is_python_datetime(item) || numpy_kind(item) == Some(b'M')
+pub(crate) fn is_datetime_like(item: &Bound<'_, PyAny>) -> PyResult<bool> {
+    Ok(is_python_datetime(item) || is_numpy_time_scalar(item, "M")?)
 }
 
 fn is_python_datetime(item: &Bound<'_, PyAny>) -> bool {
