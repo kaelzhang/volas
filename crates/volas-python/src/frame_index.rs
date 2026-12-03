@@ -151,10 +151,7 @@ fn label_sequence_positions<'py>(
     sel: &Bound<'py, PyAny>,
     labels: &Labels<'_>,
 ) -> Result<Option<Vec<usize>>, crate::array_like::DeferredError<'py>> {
-    if !crate::sequence::is_sequence(sel) {
-        return Ok(None);
-    }
-    if crate::array_like::rank(sel)?.is_some_and(|n| n != 1) {
+    if !crate::sequence::is_sequence(sel)? {
         return Ok(None);
     }
     let mut pending: Option<crate::array_like::DeferredError<'py>> = None;

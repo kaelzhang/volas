@@ -457,6 +457,9 @@ def test_an_array_without_an_integer_scalar_label_is_absent(key):
     if key.dtype.kind != 'b':
         if key.ndim == 1:
             assert df.loc[key]['a'].to_list() == [3]
+        elif key.ndim >= 2:
+            with pytest.raises(TypeError, match='one-dimensional'):
+                df.loc[key]
         else:
             with pytest.raises(KeyError, match='label .* not found'):
                 df.loc[key]

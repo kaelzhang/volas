@@ -109,18 +109,23 @@ pub(crate) fn is_binary_scalar(obj: &Bound<'_, PyAny>) -> bool {
         || unsafe { pyo3::ffi::PyMemoryView_Check(obj.as_ptr()) != 0 }
 }
 
-/// Whether `obj` is an admissible Python sequence (passes `PySequence_Check` and is
-/// not `str`, `bytes`, `bytearray`, or `memoryview`).
-pub(crate) fn is_sequence(obj: &Bound<'_, PyAny>) -> bool {
-    !obj.is_instance_of::<PyString>()
-        && !is_binary_scalar(obj)
-        // SAFETY: `obj` is a live Python object, borrowed for the call; the check
-        // runs no Python code and cannot fail.
-        && unsafe { pyo3::ffi::PySequence_Check(obj.as_ptr()) != 0 }
+/// Whether `obj` is an admissible 1-D Python sequence (passes `PySequence_Check`,
+/// is not `str`, `bytes`, `bytearray`, or `memoryview`, and has no array-like rank
+/// other than 1).
+pub(crate) fn is_sequence(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if obj.is_instance_of::<PyString>() || is_binary_scalar(obj) {
+        return Ok(false);
+    }
+    // SAFETY: `obj` is a live Python object, borrowed for the call; the check
+    // runs no Python code and cannot fail.
+    if unsafe { pyo3::ffi::PySequence_Check(obj.as_ptr()) } == 0 {
+        return Ok(false);
+    }
+    Ok(crate::array_like::rank(obj)?.is_none_or(|r| r == 1))
 }
 
-/// Check that `obj` is a Python sequence (not `str`, `bytes`, `bytearray`, or
-/// `memoryview`, passing `PySequence_Check`).
+/// Check that `obj` is a 1-D Python sequence (not `str`, `bytes`, `bytearray`,
+/// `memoryview`, or a non-1-D array-like, passing `PySequence_Check`).
 fn sequence_check(obj: &Bound<'_, PyAny>) -> PyResult<()> {
     if obj.is_instance_of::<PyString>() {
         return Err(PyTypeError::new_err("Can't extract `str` to `Vec`"));
@@ -130,6 +135,14 @@ fn sequence_check(obj: &Bound<'_, PyAny>) -> PyResult<()> {
             "Can't extract `{}` as a sequence",
             obj.get_type().name()?
         )));
+    }
+    if let Some(r) = crate::array_like::rank(obj)? {
+        if r != 1 {
+            return Err(PyTypeError::new_err(format!(
+                "Can't extract {r}-D `{}` as a 1-D sequence",
+                obj.get_type().name()?
+            )));
+        }
     }
     // SAFETY: `obj` is a live Python object, borrowed for the call; the check runs no
     // Python code and cannot fail.

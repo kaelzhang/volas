@@ -219,6 +219,33 @@ def test_row_to_string_drops_footer():
     assert vdf({"open": [1.5, 2.0], "close": [3.0, 4.0]}).iloc[0].to_string() == "open     1.5\nclose    3.0"
 
 
+def test_row_uniform_float64_negative_zero_matches_column_formatting():
+    row_pos = volas.DataFrame({"a": [-0.0], "b": [1.0]}).iloc[0]
+    assert repr(row_pos) == "a   -0.0\nb    1.0\nName: 0"
+    assert row_pos.to_string() == "a   -0.0\nb    1.0"
+
+    row_neg = volas.DataFrame({"a": [-0.0], "b": [-1.0]}).iloc[0]
+    assert repr(row_neg) == "a   -0.0\nb   -1.0\nName: 0"
+
+    row_nan = volas.DataFrame({"a": [-0.0], "b": [float("nan")]}).iloc[0]
+    assert repr(row_nan) == "a   -0.0\nb   <NA>\nName: 0"
+
+
+def test_row_uniform_float32_shares_decimal_places_and_negative_zero_alignment():
+    row = volas.DataFrame({"a": np.array([1.25], dtype=np.float32), "b": np.array([1.0], dtype=np.float32)}).iloc[0]
+    assert repr(row) == "a    1.25\nb    1.00\nName: 0"
+    assert row.to_string() == "a    1.25\nb    1.00"
+
+    row_neg0 = volas.DataFrame({"a": np.array([-0.0], dtype=np.float32), "b": np.array([1.25], dtype=np.float32)}).iloc[0]
+    assert repr(row_neg0) == "a   -0.00\nb    1.25\nName: 0"
+
+    row_nan = volas.DataFrame({"a": np.array([np.nan], dtype=np.float32), "b": np.array([1.25], dtype=np.float32)}).iloc[0]
+    assert repr(row_nan) == "a    <NA>\nb    1.25\nName: 0"
+
+    df_f32 = volas.DataFrame({"a": np.array([1.25, 1.0, -0.0], dtype=np.float32)})
+    assert repr(df_f32["a"]) == "0    1.25\n1    1.00\n2   -0.00\nName: a, dtype: float32"
+
+
 # --- _repr_html_ -------------------------------------------------------------
 
 def test_dataframe_repr_html():

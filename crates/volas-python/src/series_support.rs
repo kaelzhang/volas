@@ -248,8 +248,13 @@ pub(crate) fn bool_mask_key<'a>(
     if key.is_instance_of::<PyString>() || key.is_instance_of::<PySlice>() {
         return Ok(None);
     }
-    if key.is_instance_of::<PyDataFrame>() {
-        return Err(PyTypeError::new_err("a DataFrame is not a one-dimensional selector"));
+    if let Some(r) = crate::array_like::rank(key)? {
+        if r >= 2 {
+            return Err(PyTypeError::new_err(format!(
+                "a {r}-D {} is not a one-dimensional selector",
+                key.get_type().name()?
+            )));
+        }
     }
     if let Some(s) = borrowed::<PySeries>(key)? {
         return Ok(match s.inner.data().view() {

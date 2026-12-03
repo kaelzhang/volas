@@ -359,3 +359,119 @@ def test_float_format_writes_every_digit_a_float64_has():
         text = DataFrame({'a': [value]}).to_csv(float_format='%.1074f', index=False)
         assert text.splitlines()[1] == '%.1074f' % value
     assert DataFrame({'a': [0.5]}).to_csv(float_format='%.3f', index=False).splitlines()[1] == '0.500'
+
+
+# --- self-referential assignment and construction ----------------------------------
+
+@pytest.mark.parametrize('case', ['series-pos', 'series-mask', 'series-self-mask', 'frame-col', 'frame-append-ts'])
+def test_self_referential_writes_never_leak_borrow_error(case):
+    if case == 'series-pos':
+        s = DataFrame({'a': [1.0, 2.0]})['a']
+        with pytest.raises(TypeError, match='a cell takes one value'):
+            s[0] = s
+        assert s.to_list() == [1.0, 2.0]
+    elif case == 'series-mask':
+        s = DataFrame({'a': [1.0, 2.0]})['a']
+        with pytest.raises(TypeError, match='a cell takes one value'):
+            s[[True, True]] = s
+        assert s.to_list() == [1.0, 2.0]
+    elif case == 'series-self-mask':
+        sb_true = DataFrame({'p': [True, False]})['p']
+        with pytest.raises(TypeError, match='a cell takes one value'):
+            sb_true[sb_true] = sb_true
+        assert sb_true.to_list() == [True, False]
+        sb_false = DataFrame({'p': [False, False]})['p']
+        sb_false[sb_false] = sb_false
+        assert sb_false.to_list() == [False, False]
+    elif case == 'frame-col':
+        df = DataFrame({'a': [1.0, 2.0], 'b': [3.0, 4.0]})
+        with pytest.raises(TypeError, match='1-D'):
+            df['x'] = df
+        with pytest.raises(TypeError, match='a cell takes one value'):
+            df[[True, True]] = df
+        with pytest.raises(TypeError, match='1-D'):
+            df.iloc[:, 0] = df
+        with pytest.raises(TypeError, match='1-D'):
+            df.loc[:, 'a'] = df
+        with pytest.raises(TypeError, match='a cell takes one value'):
+            df.iat[0, 0] = df
+        with pytest.raises(TypeError, match='a cell takes one value'):
+            df.at[0, 'a'] = df
+        assert df.columns == ['a', 'b'] and df['a'].to_list() == [1.0, 2.0]
+        bf = DataFrame({'a': [True, False], 'b': [False, True]})
+        with pytest.raises(TypeError, match='a cell takes one value'):
+            bf[bf] = bf
+        assert bf['a'].to_list() == [True, False]
+    else:
+        dt_df = DataFrame({'ts': ['2024-01-01', '2024-01-02'], 'a': [1.0, 2.0]})
+        dt_df['ts'] = volas.to_datetime(dt_df['ts'])
+        dt_df = dt_df.set_index('ts')
+        with pytest.raises(TypeError, match='cannot convert DataFrame to a timestamp'):
+            dt_df.append({'ts': dt_df, 'a': 3.0})
+        assert len(dt_df) == 2
+
+
+def test_dataframe_columns_projection_with_self_index_or_reading_index_never_leaks_borrow_error():
+    df = DataFrame({'a': [1.0, 2.0], 'b': [3.0, 4.0]})
+    with pytest.raises(TypeError, match='1-D'):
+        DataFrame(df, columns=['a'], index=df)
+    assert df.columns == ['a', 'b']
+
+    class _IndexReadingSource:
+        def __len__(self):
+            return len(df)
+
+        def __getitem__(self, i):
+            return [10, 20][i]
+
+    out = DataFrame(df, columns=['a'], index=_IndexReadingSource())
+    assert out['a'].to_list() == [1.0, 2.0]
+    assert out.index.tolist() == [10, 20]
+
+    # Caching a new directive through columns= still commits to source when untouched.
+    df_cache = DataFrame({'close': [10.0, 20.0]})
+
+    class _IndexReadingCacheSource:
+        def __len__(self):
+            return len(df_cache)
+
+        def __getitem__(self, i):
+            return [100, 200][i]
+
+    proj = DataFrame(df_cache, columns=['ma:2'], index=_IndexReadingCacheSource())
+    assert proj.columns == ['ma:2']
+    assert 'ma:2' in df_cache.columns
+    assert df_cache.is_computed('ma:2')
+
+    # If the index callback mutates source during assembly, do not overwrite that mutation.
+    df_mut = DataFrame({'close': [10.0, 20.0]})
+
+    class _IndexMutatingSource:
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, i):
+            if i == 0:
+                df_mut['extra'] = [7.0, 8.0]
+            return [10, 20][i]
+
+    proj_mut = DataFrame(df_mut, columns=['ma:2'], index=_IndexMutatingSource())
+    assert proj_mut.columns == ['ma:2']
+    assert 'extra' in df_mut.columns and df_mut['extra'].to_list() == [7.0, 8.0]
+    assert 'ma:2' not in df_mut.columns
+
+    # Refreshing a stale cached directive through columns= also publishes back to source.
+    df_stale = DataFrame({'close': [10.0, 20.0]})
+    _ = df_stale['ma:2']
+    df_stale.append({'close': 30.0})
+    proj_stale = DataFrame(df_stale, columns=['ma:2'])
+    assert proj_stale['ma:2'].to_list()[1:] == [15.0, 25.0]
+    assert df_stale['ma:2'].to_list()[1:] == [15.0, 25.0]
+
+    # A failed assembly must not publish the staged directive cache onto source.
+    df_fail = DataFrame({'close': [10.0, 20.0]})
+    with pytest.raises(ValueError):
+        DataFrame(df_fail, columns=['ma:2'], index=[1])
+    assert 'ma:2' not in df_fail.columns
+    with pytest.raises(ValueError, match='cumulators requires time_frame'):
+        DataFrame(df_fail, cumulators={'close': 'last'})

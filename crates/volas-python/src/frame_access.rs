@@ -58,13 +58,22 @@ impl PyDataFrame {
         key: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        // `df[df] = v`: the condition is this frame, which the write below borrows
-        // exclusively — so it is read through a copy taken first (sharing its buffers).
-        let own = match slf.is(key) {
-            true => Some(Py::new(slf.py(), slf.try_borrow()?.copy())?),
+        // `df[df] = v` / `df[k] = df`: key or value aliases this frame, which the write
+        // below borrows exclusively — snapshot it first (sharing its buffers).
+        let py = slf.py();
+        let own_key = match slf.is(key) {
+            true => Some(Py::new(py, slf.try_borrow()?.copy())?),
             false => None,
         };
-        let key = own.as_ref().map_or(key, |cond| cond.bind(slf.py()).as_any());
+        let own_value = match slf.is(value) {
+            true => Some(match &own_key {
+                Some(copy) => copy.clone_ref(py),
+                None => Py::new(py, slf.try_borrow()?.copy())?,
+            }),
+            false => None,
+        };
+        let key = own_key.as_ref().map_or(key, |cond| cond.bind(py).as_any());
+        let value = own_value.as_ref().map_or(value, |val| val.bind(py).as_any());
         let mut this = slf.try_borrow_mut()?;
         let this = &mut *this;
         // Boolean-mask assignment with a scalar fill: df[mask] = v

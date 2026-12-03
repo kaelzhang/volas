@@ -67,7 +67,7 @@ def test_negative_zero_and_1d_float_arrays_match_integer_labels():
         assert df.drop([arr], errors="ignore").index.tolist() == [0, 1, 2]
         with pytest.raises(TypeError, match="cannot do slice indexing"):
             df.loc[arr:]
-    with pytest.raises(KeyError, match="not found"):
+    with pytest.raises(TypeError, match="one-dimensional"):
         df.loc[np.array([[1.0]])]
 
 

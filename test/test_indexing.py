@@ -463,8 +463,10 @@ def test_loc_assignment_accepts_one_dimensional_label_sequences():
 
 def test_loc_excludes_bytes_mappings_and_non_1d_arrays_from_label_sequences():
     df = DataFrame({'x': list(range(100))})
-    for bad in (b'a', bytearray(b'a'), {0: 1}, np.array([[0]])):
+    for bad in (b'a', bytearray(b'a'), {0: 1}):
         with pytest.raises(KeyError):
             df.loc[bad]
+    with pytest.raises(TypeError, match='one-dimensional'):
+        df.loc[np.array([[0]])]
     assert df.loc[np.array(5)]['x'] == 5
     assert df['x'].loc[np.array(5)] == 5
