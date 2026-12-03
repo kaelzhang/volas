@@ -485,16 +485,18 @@ pub fn sum_step(data: &[f64], period: usize, row: usize, state: &[f64], next: &m
 
 /// One extremum-position tracker step, preserving the full tracker's tie and missing
 /// window rules. The state is the absolute index and value of the retained extreme.
+/// An invalid row leaves `next` untouched and returns `None`.
 pub fn index_resume_one(data: &[f64], period: usize, row: usize, origin: usize, max: bool, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    if period == 0 || row + 1 < period || row >= data.len() || next.len() != 2 { return None; }
-    let trailing = row + 1 - period;
+    if row >= data.len() || period == 0 || row < period - 1 || next.len() != 2 { return None; }
+    let trailing = row - (period - 1);
     let (mut index, mut value) = carried_extreme(state, origin.checked_add(row)?)?;
     let better = |a: f64, b: f64| if max { a >= b } else { a <= b };
     if index < origin + trailing {
         value = data[trailing];
         index = origin + trailing;
-        for (i, &v) in data.iter().enumerate().take(row + 1).skip(trailing + 1) {
-            if better(v, value) { value = v; index = origin + i; }
+        let start = trailing + 1;
+        for (offset, &v) in data[start..=row].iter().enumerate() {
+            if better(v, value) { value = v; index = origin + start + offset; }
         }
     } else if better(data[row], value) { value = data[row]; index = origin + row; }
     next.copy_from_slice(&[index as f64, value]);

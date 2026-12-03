@@ -89,6 +89,7 @@ impl MaStage {
     }
 
     /// One row of the average of `term` at `row`, from `state` into `next`.
+    /// A row whose exclusive end cannot be represented returns `None`.
     pub fn step(
         &self,
         row: usize,
@@ -96,7 +97,7 @@ impl MaStage {
         state: &[f64],
         next: &mut [f64],
     ) -> Option<f64> {
-        if self.period == 0 { return None; }
+        if self.period == 0 || row == usize::MAX { return None; }
         match self.kind {
             MaKind::Finite(FiniteKind::Sma) => kernels::sma_step(self.period, row, term, state, next),
             MaKind::Finite(FiniteKind::Trima) => super::trima_row(self.period, row, &term, state, next),
