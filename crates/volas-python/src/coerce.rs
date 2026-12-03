@@ -303,18 +303,13 @@ pub(crate) fn numpy_output<'py, T: Element>(out: &Bound<'py, PyAny>, what: &str)
 }
 
 /// Genuine NumPy time scalars, separate from any container with a time dtype.
-fn is_numpy_time_scalar(obj: &Bound<'_, PyAny>, kind: &str) -> PyResult<bool> {
+pub(crate) fn is_numpy_time_scalar(obj: &Bound<'_, PyAny>, kind: &str) -> PyResult<bool> {
     let types = crate::convert::numpy_types(obj.py())?;
     let ty = if kind == "M" { &types.datetime64 } else { &types.timedelta64 };
     obj.is_instance(ty.bind(obj.py()))
 }
 
-pub(crate) fn is_numpy_time_array(obj: &Bound<'_, PyAny>) -> bool {
-    obj.cast::<PyUntypedArray>()
-        .is_ok_and(|array| matches!(array.dtype().kind(), b'M' | b'm'))
-}
-
-fn numpy_time_dtype(dtype: &Bound<'_, PyAny>) -> PyResult<(String, i64)> {
+pub(crate) fn numpy_time_dtype(dtype: &Bound<'_, PyAny>) -> PyResult<(String, i64)> {
     dtype.py().import("numpy")?.call_method1("datetime_data", (dtype,))?.extract()
 }
 
@@ -354,7 +349,7 @@ fn datetime_column(
 
 /// Read native-endian raw counts using NumPy's own methods. A direct int64
 /// view of a non-native datetime array would reinterpret its byte order.
-fn numpy_time_counts<'py>(array: &Bound<'py, PyUntypedArray>) -> PyResult<Bound<'py, PyAny>> {
+pub(crate) fn numpy_time_counts<'py>(array: &Bound<'py, PyUntypedArray>) -> PyResult<Bound<'py, PyAny>> {
     let py = array.py();
     let int64 = ["int64".into_pyobject(py)?.into_any()];
     let other_order = if cfg!(target_endian = "little") { b'>' } else { b'<' };
@@ -371,7 +366,7 @@ fn numpy_time_counts<'py>(array: &Bound<'py, PyUntypedArray>) -> PyResult<Bound<
 
 /// A NumPy method called as NumPy's own (`numpy.ndarray.<name>(array, *args)`): what
 /// the array is, never what a subclass's override of `name` makes of it.
-fn ndarray_method<'py>(
+pub(crate) fn ndarray_method<'py>(
     array: &Bound<'py, PyAny>,
     name: &str,
     args: &[Bound<'py, PyAny>],
@@ -615,7 +610,7 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
         }
     }
     if let Ok(list) = v.cast::<PyList>() {
-        if let Some(normalized) = normalize_masked_scalars(list)? {
+        if let Some(normalized) = normalize_list_scalars(list)? {
             return pyany_to_column(normalized.as_any());
         }
     }
@@ -700,20 +695,16 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     ))
 }
 
-/// Require scalar cells and replace masked scalars with None before inference
-/// can invoke a numeric conversion.
-fn normalize_masked_scalars<'py>(list: &Bound<'py, PyList>) -> PyResult<Option<Bound<'py, PyList>>> {
+/// Resolve masked and object-array scalars before dtype inference can invoke
+/// a numeric conversion.
+fn normalize_list_scalars<'py>(list: &Bound<'py, PyList>) -> PyResult<Option<Bound<'py, PyList>>> {
     let mut items = list.iter();
     for (i, item) in items.by_ref().enumerate() {
-        if list_cell_masked(&item)? {
+        if let Some(value) = normalize_list_cell(&item)? {
             let normalized = list.get_slice(0, i);
-            normalized.append(list.py().None())?;
+            normalized.append(value)?;
             for item in items {
-                if list_cell_masked(&item)? {
-                    normalized.append(list.py().None())?;
-                } else {
-                    normalized.append(item)?;
-                }
+                normalized.append(normalize_list_cell(&item)?.unwrap_or(item))?;
             }
             return Ok(Some(normalized));
         }
@@ -721,12 +712,12 @@ fn normalize_masked_scalars<'py>(list: &Bound<'py, PyList>) -> PyResult<Option<B
     Ok(None)
 }
 
-fn list_cell_masked(item: &Bound<'_, PyAny>) -> PyResult<bool> {
-    let Ok(array) = item.cast::<PyUntypedArray>() else { return Ok(false) };
+fn normalize_list_cell<'py>(item: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let Ok(array) = item.cast::<PyUntypedArray>() else { return Ok(None) };
     if array.ndim() != 0 {
         return Err(PyTypeError::new_err("column list elements must be scalars"));
     }
-    is_masked_numpy_scalar(item)
+    crate::cell_scalar::normalize_numpy_scalar(array)
 }
 
 /// Whether `v` supports the sequence protocol (`PySequence_Check`: any object with
@@ -785,9 +776,7 @@ fn array_kind_column(v: &Bound<'_, PyAny>, kind: u8, size: usize, ndim: Option<u
     let ndarray = ndim.is_some();
     let widened = |values: Vec<i64>| Ok(Some(Column::i64(values)));
     match kind {
-        b'c' => Err(PyTypeError::new_err(
-            "complex values have no volas dtype; take .real / .imag / abs() explicitly",
-        )),
+        b'c' => Err(no_complex_dtype()),
         b'm' => Err(no_timedelta_dtype()),
         b'O' if ndarray => pyany_to_column(&ndarray_method(v, "tolist", &[], None)?).map(Some),
         b'O' if v.getattr("ndim")?.extract::<usize>()? != 1 => Err(column_rank_error()),
@@ -823,6 +812,10 @@ fn array_kind_column(v: &Bound<'_, PyAny>, kind: u8, size: usize, ndim: Option<u
     }
 }
 
+pub(crate) fn no_complex_dtype() -> PyErr {
+    PyTypeError::new_err("complex values have no volas dtype; take .real / .imag / abs() explicitly")
+}
+
 /// The error for a duration (`np.timedelta64`, `datetime.timedelta`) given as a
 /// column value: volas has no timedelta dtype, and a duration is never read as a
 /// bare number of its unit.
@@ -854,14 +847,6 @@ fn column_array<'a, 'py>(v: &'a Bound<'py, PyAny>) -> PyResult<Option<&'a Bound<
     Ok(array)
 }
 
-/// One Python scalar as a 1-row [`Column`] of EXACTLY `dtype` for the bar-append
-/// path (`df.append(dict)` / `Row` / the index label): the same lossless
-/// target-typed conversion as every other scalar write ([`scalar_to_column`],
-/// lossless conversion rule) — one rule, so a dict append and an `iat` write agree.
-pub(crate) fn bar_scalar_to_column(v: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Column> {
-    crate::frame_index::scalar_to_column(v, dtype)
-}
-
 /// Resolve datetime lists and reject scalars with no supported dtype. Keep the
 /// integers so a list that actually infers float64 can check their exactness.
 fn list_special_cases(list: &Bound<'_, PyList>) -> PyResult<(Option<Column>, Vec<i64>)> {
@@ -879,25 +864,8 @@ fn list_special_cases(list: &Bound<'_, PyList>) -> PyResult<(Option<Column>, Vec
             all_datetime = false;
             continue;
         }
-        if !item.is_exact_instance_of::<pyo3::types::PyInt>() {
-            let kind = numpy_kind(&item);
-            if kind == Some(b'c') || item.is_instance_of::<pyo3::types::PyComplex>() {
-                return Err(PyTypeError::new_err(
-                    "complex values have no volas dtype; take .real / .imag / abs() explicitly",
-                ));
-            }
-            if kind == Some(b'm') || item.is_instance_of::<pyo3::types::PyDelta>() {
-                return Err(no_timedelta_dtype());
-            }
-            if item.get_type().name()? == "Decimal" {
-                return Err(PyTypeError::new_err(
-                    "Decimal has no exact volas dtype (no object dtype); convert explicitly \
-                     (e.g. float(x) for a float64 column) if lossy float is acceptable",
-                ));
-            }
-            if kind == Some(b'M') || is_python_datetime(&item) {
-                continue;
-            }
+        if !item.is_exact_instance_of::<pyo3::types::PyInt>() && CellScalar::of(&item)?.is_instant() {
+            continue;
         }
         all_datetime = false;
         // An integer element (a Python int or a NumPy integer) that does not fit
@@ -924,19 +892,7 @@ fn list_special_cases(list: &Bound<'_, PyList>) -> PyResult<(Option<Column>, Vec
     Ok((None, ints))
 }
 
-/// Whether a scalar is datetime-like: python datetime/date (and subclasses, e.g.
-/// pd.Timestamp), volas.Timestamp, or a numpy datetime64 scalar.
-pub(crate) fn is_datetime_like(item: &Bound<'_, PyAny>) -> PyResult<bool> {
-    Ok(is_python_datetime(item) || is_numpy_time_scalar(item, "M")?)
-}
-
-fn is_python_datetime(item: &Bound<'_, PyAny>) -> bool {
-    item.is_instance_of::<pyo3::types::PyDate>()
-        || item.is_instance_of::<pyo3::types::PyDateTime>()
-        || item.extract::<PyRef<crate::scalar::PyTimestamp>>().is_ok()
-}
-
-fn numpy_kind(item: &Bound<'_, PyAny>) -> Option<u8> {
+pub(crate) fn numpy_kind(item: &Bound<'_, PyAny>) -> Option<u8> {
     if let Ok(array) = item.cast::<PyUntypedArray>() {
         return Some(array.dtype().kind());
     }

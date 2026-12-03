@@ -71,20 +71,21 @@ impl PySeries {
     ) -> PyResult<PySeries> {
         let n = self.inner.len();
         let dtype = self.inner.data().dtype();
-        let old = if is_na_like_py(to_replace)? {
+        let operand = CellScalar::of(to_replace)?;
+        let replacement = CellScalar::of(value)?;
+        let unchanged = || col_to_series(&self.inner, self.inner.data().clone());
+        let old = if operand.is_na()? {
             Column::na_of(dtype, 1)
-        } else {
-            let is_text = to_replace.extract::<String>().is_ok();
-            let is_instant = crate::coerce::is_datetime_like(to_replace)?;
-            let matches_kind = match dtype {
-                volas_core::DType::Utf8 => is_text,
-                volas_core::DType::Datetime => is_instant || (is_text && parse_ts(to_replace).is_ok()),
-                _ => !is_text && !is_instant,
-            };
-            if !matches_kind {
-                return col_to_series(&self.inner, self.inner.data().clone());
+        } else if dtype == volas_core::DType::Datetime {
+            match operand.datetime_candidate() {
+                None => return unchanged(),
+                Some(Err(_)) if operand.is_text() => return unchanged(),
+                Some(instant) => Column::datetime(vec![instant?]),
             }
-            cmp_scalar_col(to_replace, dtype, 1)?
+        } else if operand.is_instant() || (dtype == volas_core::DType::Utf8) != operand.is_text() {
+            return unchanged();
+        } else {
+            operand.comparison(dtype, 1)?
         };
         let old_key = cell_key(&old, 0);
         let positions: Vec<usize> = (0..n)
@@ -93,7 +94,7 @@ impl PySeries {
         if positions.is_empty() {
             return col_to_series(&self.inner, self.inner.data().clone());
         }
-        let newc = scalar_to_column(value, self.inner.data().dtype())?;
+        let newc = replacement.write(dtype)?;
         let mut data = self.inner.data().clone();
         data.scatter(&positions, &newc).map_err(pyerr)?;
         col_to_series(&self.inner, data)

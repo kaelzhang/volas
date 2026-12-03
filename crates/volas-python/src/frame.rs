@@ -299,9 +299,10 @@ impl PyDataFrame {
         } else {
             // a scalar is broadcast and typed per column; a column whose dtype the
             // scalar cannot match is a TypeError (no silent all-False mask).
+            let scalar = CellScalar::of(other)?;
             df.columns()
                 .iter()
-                .map(|c| c.compare(&cmp_scalar_col(other, c.dtype(), c.len())?, op).map_err(pyerr))
+                .map(|c| c.compare(&scalar.comparison(c.dtype(), c.len())?, op).map_err(pyerr))
                 .collect::<PyResult<_>>()?
         };
         cells(df, cols)
@@ -451,10 +452,7 @@ impl PyDataFrame {
         // bool) path runs per column otherwise, mirroring the Series surface.
         // The fill is read once, whatever the data: a value that is no fill raises even
         // where every cell is kept.
-        let fill = match other {
-            Some(o) if !is_na_like_py(o)? => Some(FillScalar::of(o)?),
-            _ => None,
-        };
+        let fill = other.map(FillScalar::of).transpose()?.flatten();
         let cols = base
             .columns()
             .iter()
@@ -642,7 +640,7 @@ impl PyDataFrame {
             }
             let Some(v) = dict.get_item(name)? else { continue };
             let dt = inner.column(name).map_err(pyerr)?.dtype();
-            cols.push(crate::coerce::bar_scalar_to_column(&v, dt)?);
+            cols.push(scalar_to_column(&v, dt)?);
             names.push(name.clone());
         }
         for (k, v) in dict.iter() {
@@ -673,11 +671,11 @@ impl PyDataFrame {
                         Index::new(None, volas_core::IndexKind::Datetime(vec![ns].into(), tz)).map_err(pyerr)?
                     }
                     IndexKind::Int64(_) | IndexKind::IntRange(_) => {
-                        Index::from_column(&crate::coerce::bar_scalar_to_column(&ts, DType::I64)?)
-                            .map_err(pyerr)?
+                        let label = crate::convert::integer_argument(&ts, "append(dict) index label")?.extract::<i64>()?;
+                        Index::from_column(&Column::i64(vec![label])).map_err(pyerr)?
                     }
                     IndexKind::Str(_) => {
-                        Index::from_column(&crate::coerce::bar_scalar_to_column(&ts, DType::Utf8)?)
+                        Index::from_column(&scalar_to_column(&ts, DType::Utf8)?)
                             .map_err(pyerr)?
                     }
                     IndexKind::Range { .. } => unreachable!("labeled excludes Range"), // LCOV_EXCL_LINE

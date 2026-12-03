@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use pyo3::exceptions::{PyKeyError, PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::slice::PySliceIndices;
 use pyo3::types::{PyList, PySlice, PyString, PyTuple};
@@ -14,39 +14,6 @@ use volas_core::index::RowStride;
 use crate::*;
 
 // --- Helpers shared by label and position assignment ---------------------
-
-/// Whether `v` is a missing-value scalar: Python `None`, a `NaN` float,
-/// `volas.NA` or a masked NumPy scalar. The predicate scalar writes and fills share, so the
-/// canonical `volas.NA` symbol (what `to_list()` returns) is usable wherever
-/// `None` is — constructor, Series setitem, DataFrame indexers, mask assignment,
-/// and `where` / `mask` `other`. A value that is no number is not `NaN`, nor is an
-/// array ([`is_array`]: it is many values, never converted to one); an error the
-/// value's own `__float__` raises is the caller's ([`applies`]).
-pub(crate) fn is_na_like_py(v: &Bound<'_, PyAny>) -> PyResult<bool> {
-    use pyo3::types::{PyBool, PyFloat, PyInt};
-    if let Ok(f) = v.cast_exact::<PyFloat>() {
-        return Ok(f.value().is_nan()); // the live bar cells
-    }
-    if v.is_exact_instance_of::<PyInt>() || v.is_exact_instance_of::<PyBool>() {
-        return Ok(false);
-    }
-    Ok(is_missing_symbol(v)? || (!is_array(v) && applies(v.extract::<f64>())?.is_some_and(|x| x.is_nan())))
-}
-
-/// Whether `v` stands for "no value" whatever its type: Python `None`, `volas.NA`,
-/// pandas's `NA`, or a masked NumPy scalar — which still holds a value NumPy hands
-/// to `__index__` / `__float__`, so it is recognised before any number is read from
-/// it. Every scalar operand and key is read through this first; [`is_na_like_py`]
-/// adds a `NaN` float, a missing value only where a cell is written.
-pub(crate) fn is_missing_symbol(v: &Bound<'_, PyAny>) -> PyResult<bool> {
-    let py = v.py();
-    Ok(v.is_none()
-        || v.is(na(py).bind(py))
-        || crate::coerce::is_masked_numpy_scalar(v)?
-        // pd.NA (pandas's NAType) is a legitimate missing-value synonym at the
-        // boundary — volas's own NAType is already covered by `is(na)`.
-        || v.get_type().name().map(|n| n == "NAType").unwrap_or(false))
-}
 
 /// Whether an assigned value is an array of values rather than one value — the one
 /// classification every assignment surface shares: a list, a tuple, a `Series`, or
@@ -73,96 +40,6 @@ pub(crate) fn is_array(v: &Bound<'_, PyAny>) -> bool {
         .ok()
         .and_then(|n| n.extract::<usize>().ok())
         .is_some_and(|n| n >= 1)
-}
-
-/// Build a length-1 [`Column`] of EXACTLY the `target` dtype from a Python scalar
-/// — the one scalar-write conversion behind every target-typed write (`iat` /
-/// `iloc` / `at` / `loc` / Series setitem / mask assignment / dict `append`). A
-/// missing scalar becomes the target's NA; a number converts through the core
-/// lossless owner ([`Column::convert_lossless`]): exact converts,
-/// inexact raises (`2**53 + 1` into float64, `2.5` into int64, `1e300` into
-/// float32), never a silent round or saturation. A string lands in a str / datetime
-/// column; a bool column takes a bool.
-pub(crate) fn scalar_to_column(v: &Bound<'_, PyAny>, target: DType) -> PyResult<Column> {
-    // `None` / `NaN` / `volas.NA` -> a typed single-cell NA (marks the position
-    // missing while keeping the dtype), so `x[i] = None / nan / volas.NA` is
-    // uniform across every dtype and every assignment surface.
-    if is_na_like_py(v)? {
-        return Ok(Column::na_of(target, 1));
-    }
-    if is_array(v) {
-        return Err(PyTypeError::new_err(format!(
-            "a cell takes one value, not an array ({}) — pass the element itself",
-            v.get_type().name()?
-        )));
-    }
-    match target {
-        DType::F64 | DType::F32 | DType::I64 | DType::I32 => number_column(v, target)?
-            .convert_lossless(target)
-            .map_err(pyerr),
-        DType::Bool => {
-            let b = v
-                .extract::<bool>()
-                .map_err(|_| PyTypeError::new_err("expected a bool"))?;
-            Ok(Column::bool(vec![b]))
-        }
-        DType::Utf8 => {
-            let s = v
-                .extract::<String>()
-                .map_err(|_| PyTypeError::new_err("expected a string"))?;
-            Ok(Column::str(vec![s]))
-        }
-        DType::Datetime => Ok(Column::datetime(vec![parse_ts(v)?])),
-    }
-}
-
-/// A Python number as its natural 1-cell column, before any conversion: a bool
-/// -> `Bool`, an integer (a Python `int` or a NumPy integer, via `__index__`) ->
-/// `I64`, a float -> `F64`. An integer past int64 has no column of its own: it
-/// may still land in a float `target` when float64 holds it exactly (and float32
-/// too, for a float32 target), checked by Python's exact int / float comparison;
-/// otherwise it raises — never a rounded or saturated value.
-fn number_column(v: &Bound<'_, PyAny>, target: DType) -> PyResult<Column> {
-    // fast path for the live bar-append cells: a Python float is a float64 as-is
-    if let Ok(f) = v.cast_exact::<pyo3::types::PyFloat>() {
-        return Ok(Column::f64(vec![f.value()]));
-    }
-    if v.is_exact_instance_of::<pyo3::types::PyInt>() {
-        if let Ok(i) = v.extract::<i64>() {
-            return Ok(Column::i64(vec![i]));
-        }
-    }
-    if let Ok(b) = v.extract::<bool>() {
-        return Ok(Column::bool(vec![b])); // a Python or NumPy bool
-    }
-    // an integer-like value: its own `__index__` runs, and an error it raises — other
-    // than "not an integer" (a 0-d float array has the method and refuses) — is the caller's
-    let index = if v.hasattr("__index__")? { crate::coerce::applies(v.call_method0("__index__"))? } else { None };
-    if let Some(idx) = index {
-        if let Ok(i) = idx.extract::<i64>() {
-            return Ok(Column::i64(vec![i]));
-        }
-        if !target.is_float() {
-            return Err(PyOverflowError::new_err(format!(
-                "{idx} is out of the {target} range"
-            )));
-        }
-        let f = idx
-            .extract::<f64>()
-            .map_err(|_| PyOverflowError::new_err(format!("{idx} is out of the {target} range")))?;
-        let narrow_ok = target == DType::F64 || (f as f32) as f64 == f;
-        if !(narrow_ok && idx.eq(f)?) {
-            return Err(PyTypeError::new_err(format!(
-                "{idx} is not exactly representable as {target}"
-            )));
-        }
-        return Ok(Column::f64(vec![f]));
-    }
-    // a float-like value: an error its own `__float__` raises is the caller's, not "no number"
-    match crate::coerce::applies(v.extract::<f64>())? {
-        Some(x) => Ok(Column::f64(vec![x])),
-        None => Err(PyTypeError::new_err("expected a number")),
-    }
 }
 
 /// Convert an array-like assignment value (list / NumPy array / `Series`) to a

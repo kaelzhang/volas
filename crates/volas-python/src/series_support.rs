@@ -35,16 +35,18 @@ pub(crate) fn slice_series(s: &Series, slice: &Bound<'_, PySlice>) -> PyResult<P
 pub(crate) fn series_rhs_col(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<Column> {
     if let Some(o) = borrowed::<PySeries>(other)? {
         require_aligned(s.index(), o.inner.index())?;
-        Ok(o.inner.data().clone())
-    } else if let Some(values) = array_operand(s, other)? {
-        Ok(values)
-    } else if is_missing_symbol(other)? {
-        // an NA scalar operand (a masked NumPy scalar included: never its hidden
-        // value) poisons the whole result (known op unknown = unknown),
-        // dtype-preserved — consistent with column-NA propagation and with
-        // accepting np.nan. Broadcast an all-NA column of the series' dtype.
-        Ok(Column::na_of(s.data().dtype(), s.len()))
-    } else if let Some(b) = applies(other.extract::<bool>())? {
+        return Ok(o.inner.data().clone());
+    }
+    if let Some(values) = array_operand(s, other)? {
+        return Ok(values);
+    }
+    let scalar = CellScalar::of(other)?;
+    if scalar.is_missing_symbol() {
+        // A missing operand propagates with the Series' dtype.
+        return Ok(Column::na_of(s.data().dtype(), s.len()));
+    }
+    let other = scalar.numeric_operand()?;
+    if let Some(b) = applies(other.extract::<bool>())? {
         Ok(Column::i64(vec![b as i64; s.len()]))
     } else if let Some(i) = applies(other.extract::<i64>())? {
         Ok(Column::i64(vec![i; s.len()]))
@@ -54,7 +56,7 @@ pub(crate) fn series_rhs_col(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<C
         }
         // an integer past int64 that float64 holds exactly (else a TypeError:
         // arithmetic on a rounded operand would be silently wrong), as a comparison
-        Ok(broadcast(&scalar_to_column(other, DType::F64)?, s.len()))
+        Ok(broadcast(&scalar.write(DType::F64)?, s.len()))
     } else {
         Err(PyTypeError::new_err(
             "unsupported operand for a Series operation",
@@ -190,42 +192,7 @@ pub(crate) fn compare_rhs_col(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<
     if let Some(values) = array_operand(s, other)? {
         return Ok(values);
     }
-    cmp_scalar_col(other, s.data().dtype(), s.len())
-}
-
-/// Broadcast a comparison scalar to `n` rows, typed for a `dtype` column: a `str`
-/// scalar for a `Str` column, a parsed timestamp for a `Datetime` column,
-/// otherwise a bool / int / float column. A scalar that cannot match the dtype is
-/// a `TypeError` (rather than a silent all-`False` mask).
-pub(crate) fn cmp_scalar_col(v: &Bound<'_, PyAny>, dtype: DType, n: usize) -> PyResult<Column> {
-    if is_missing_symbol(v)? {
-        // no value to compare with (a masked NumPy scalar's hidden one included)
-        return Err(PyTypeError::new_err(
-            "cannot compare with a missing value (None, volas.NA or a masked scalar); test cells with isna()",
-        ));
-    }
-    match dtype {
-        DType::Utf8 => {
-            let s = v.extract::<String>().map_err(|_| {
-                PyTypeError::new_err("cannot compare a str column with a non-string scalar")
-            })?;
-            Ok(Column::str(vec![s; n]))
-        }
-        DType::Datetime => Ok(Column::datetime(vec![parse_ts(v)?; n])),
-        _ => {
-            if let Some(b) = applies(v.extract::<bool>())? {
-                Ok(Column::bool(vec![b; n]))
-            } else if let Some(i) = applies(v.extract::<i64>())? {
-                Ok(Column::i64(vec![i; n]))
-            } else if applies(v.extract::<f64>())?.is_some() {
-                // a float, or an integer past int64 that float64 holds exactly (else a
-                // TypeError: comparing against a rounded value would be silently wrong)
-                Ok(broadcast(&scalar_to_column(v, DType::F64)?, n))
-            } else {
-                Err(PyTypeError::new_err("unsupported operand for a comparison"))
-            }
-        }
-    }
+    CellScalar::of(other)?.comparison(s.data().dtype(), s.len())
 }
 
 /// The non-NaN `f64` values of a column for the NaN-skipping float64 reduction
@@ -327,13 +294,12 @@ impl<'a, 'py> Fill<'a, 'py> {
     pub(crate) fn of(other: Option<&'a Bound<'py, PyAny>>, s: &Series) -> PyResult<Self> {
         match other {
             None => Ok(Fill::Na),
-            Some(o) if is_na_like_py(o)? => Ok(Fill::Na),
             Some(o) => {
                 if let Some(ser) = borrowed::<PySeries>(o)? {
                     require_aligned(s.index(), ser.inner.index())?;
                     return Ok(Fill::Series(ser.inner.data().clone()));
                 }
-                Ok(Fill::Scalar(FillScalar::of(o)?))
+                Ok(FillScalar::of(o)?.map_or(Fill::Na, Fill::Scalar))
             }
         }
     }
@@ -375,35 +341,40 @@ enum FillKind {
 ///
 /// [`column`]: FillScalar::column
 pub(crate) struct FillScalar<'a, 'py> {
-    value: &'a Bound<'py, PyAny>,
+    scalar: CellScalar<'a, 'py>,
     kind: FillKind,
 }
 
 impl<'a, 'py> FillScalar<'a, 'py> {
-    pub(crate) fn of(value: &'a Bound<'py, PyAny>) -> PyResult<Self> {
+    pub(crate) fn of(value: &'a Bound<'py, PyAny>) -> PyResult<Option<Self>> {
+        let scalar = CellScalar::of(value)?;
+        if scalar.is_na()? {
+            return Ok(None);
+        }
+        let value = scalar.value();
         let invalid = || -> PyResult<PyErr> {
             let name = value.get_type().name()?;
             Ok(PyTypeError::new_err(format!(
                 "fill must be a number, a bool, a string, an instant, volas.NA or a Series, not {name}",
             )))
         };
-        if is_array(value) || crate::coerce::is_numpy_time_array(value) {
+        if is_array(value) {
             return Err(invalid()?);
         }
         let kind = if let Ok(text) = value.extract::<String>() {
             FillKind::Text(text)
-        } else if crate::coerce::is_datetime_like(value)? {
+        } else if scalar.is_instant() {
             FillKind::Instant
         } else if let Some(b) = applies(value.extract::<bool>())? {
             FillKind::Bool(b)
         } else if let Some(i) = applies(value.extract::<i64>())? {
             FillKind::Int(i)
         } else if applies(value.extract::<f64>())?.is_some() {
-            FillKind::Float(scalar_to_column(value, DType::F64)?.get_f64(0))
+            FillKind::Float(scalar.write(DType::F64)?.get_f64(0))
         } else {
             return Err(invalid()?);
         };
-        Ok(FillScalar { value, kind })
+        Ok(Some(FillScalar { scalar, kind }))
     }
 
     /// The scalar broadcast to `n` rows for a `dtype` column, plus the dtype it
@@ -413,14 +384,12 @@ impl<'a, 'py> FillScalar<'a, 'py> {
         match (dtype, &self.kind) {
             (DType::Utf8, FillKind::Text(text)) => Ok((Column::str(vec![text.clone(); n]), DType::Utf8)),
             (DType::Utf8, _) => Err(PyTypeError::new_err("fill for a str column must be a string")),
-            // a bare number is not a datetime: an instant or a datetime string only, so
-            // a number cannot silently become an epoch-ns instant.
-            (DType::Datetime, FillKind::Instant | FillKind::Text(_)) => {
-                Ok((Column::datetime(vec![parse_ts(self.value)?; n]), DType::Datetime))
+            (DType::Datetime, _) => {
+                let instant = self.scalar.datetime_candidate().ok_or_else(|| PyTypeError::new_err(
+                    "fill for a datetime column must be a Timestamp, a datetime or a datetime string, not a number",
+                ))??;
+                Ok((Column::datetime(vec![instant; n]), DType::Datetime))
             }
-            (DType::Datetime, _) => Err(PyTypeError::new_err(
-                "fill for a datetime column must be a Timestamp, a datetime or a datetime string, not a number",
-            )),
             (_, FillKind::Text(_) | FillKind::Instant) => Err(not_numeric()),
             // a bool column stays bool — a bool or 0/1 fills it; any
             // other number is an error, never a silent promotion to float.
@@ -458,18 +427,21 @@ pub(crate) fn series_logical(s: &Series, other: &Bound<'_, PyAny>, op: BoolOp) -
         o.inner.data().clone()
     } else if let Some(values) = array_operand(s, other)? {
         values
-    } else if is_na_like_py(other)? {
-        // a missing scalar (None / NaN / volas.NA / pd.NA) is an unknown truth
-        // value: Kleene NA, never a present `NaN != 0 == True`
-        Column::na_of(DType::Bool, n)
-    } else if let Some(b) = applies(other.extract::<bool>())? {
-        Column::bool(vec![b; n])
-    } else if let Some(x) = applies(other.extract::<f64>())? {
-        Column::bool(vec![x != 0.0; n])
     } else {
-        return Err(PyTypeError::new_err(
-            "unsupported operand for a Series logical op",
-        ));
+        let scalar = CellScalar::of(other)?;
+        if scalar.is_na()? {
+            // A missing scalar supplies the unknown truth value in Kleene logic.
+            Column::na_of(DType::Bool, n)
+        } else {
+            let value = scalar.numeric_operand()?;
+            if let Some(b) = applies(value.extract::<bool>())? {
+                Column::bool(vec![b; n])
+            } else if let Some(x) = applies(value.extract::<f64>())? {
+                Column::bool(vec![x != 0.0; n])
+            } else {
+                return Err(PyTypeError::new_err("unsupported operand for a Series logical op"));
+            }
+        }
     };
     // Kleene three-valued logic, propagating volas.NA.
     col_to_series(s, s.data().logical(&rhs, op).map_err(pyerr)?)

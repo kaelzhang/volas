@@ -1,6 +1,9 @@
 //! Datetime parsing / formatting for the `DatetimeIndex`. Storage is **UTC
 //! epoch-ns**; per-frame display/matching tz lives in [`crate::tz`].
 
+use std::cmp::Ordering;
+
+use crate::column::CmpOp;
 use crate::error::{Result, VolasError};
 use crate::tz::Tz;
 
@@ -208,6 +211,68 @@ pub fn datetime64_to_ns(value: i64, unit: &str, count: i64) -> Result<i64> {
     let date = Civil::new(year, months.rem_euclid(12) as i64 + 1, 1, 0, 0, 0, 0)
         .ok_or_else(out_of_range)?;
     fixed_wall_instant(&date, 0)
+}
+
+/// Compare one stored instant with raw NumPy datetime64 counts, even if the
+/// counts denote instants outside the storage range or between nanoseconds.
+/// Project the stored instant onto the operand's grid once. Scaling the raw
+/// counts in the other direction could overflow even i128 for coarse units.
+pub struct Datetime64Comparison {
+    floor: i64,
+    on_floor: Ordering,
+}
+
+impl Datetime64Comparison {
+    pub fn new(ns: i64, unit: &str, count: i64) -> Result<Self> {
+        let count = unit_steps(1, count)?;
+        let (numerator, denominator, on_boundary) = match unit {
+            "Y" | "M" => {
+                let date = Civil::from_epoch_ns(ns);
+                let months = i128::from(date.year() - 1970) * 12 + i128::from(date.month() - 1);
+                let months_per_unit = if unit == "Y" { 12 } else { 1 };
+                let at_month_start = date.day() == 1 && ns.rem_euclid(86_400 * NS_PER_SEC) == 0;
+                (months, count * months_per_unit, at_month_start)
+            }
+            _ => {
+                let (num, den) = unit_ns(unit)
+                    .ok_or_else(|| VolasError::Value(format!("unsupported time unit {unit:?}")))?;
+                (i128::from(ns) * den, count * num, true)
+            }
+        };
+        let wide_floor = numerator.div_euclid(denominator);
+        // No present raw value lies past these bounds. Preserve the exact
+        // order at the clamped endpoint and use native-width comparisons.
+        let floor = wide_floor.clamp(i128::from(NAT + 1), i128::from(i64::MAX)) as i64;
+        let on_floor = match wide_floor.cmp(&i128::from(floor)) {
+            Ordering::Equal if !on_boundary || numerator.rem_euclid(denominator) != 0 => Ordering::Greater,
+            order => order,
+        };
+        Ok(Self { floor, on_floor })
+    }
+
+    /// The stored instant's order relative to the count, or no order for NaT.
+    #[inline]
+    pub fn compare(&self, raw: i64) -> Option<Ordering> {
+        (raw != NAT).then(|| self.floor.cmp(&raw).then(self.on_floor))
+    }
+
+    /// Compare the stored instant with every count. Resolve the predicate once
+    /// so the element loops contain only integer tests and boolean stores.
+    pub fn compare_values(&self, counts: &[i64], op: CmpOp) -> Vec<bool> {
+        use CmpOp::*;
+        let floor = self.floor;
+        let on_floor = op.matches(self.on_floor);
+        match op {
+            Eq if on_floor => counts.iter().map(|&raw| raw == floor).collect(),
+            Eq => vec![false; counts.len()],
+            Ne if on_floor => vec![true; counts.len()],
+            Ne => counts.iter().map(|&raw| raw != floor).collect(),
+            Lt | Le if on_floor => counts.iter().map(|&raw| raw >= floor).collect(),
+            Lt | Le => counts.iter().map(|&raw| raw > floor).collect(),
+            Gt | Ge if on_floor => counts.iter().map(|&raw| raw != NAT && raw <= floor).collect(),
+            Gt | Ge => counts.iter().map(|&raw| raw != NAT && raw < floor).collect(),
+        }
+    }
 }
 
 /// A NumPy `datetime64[count unit]` array's raw values as a `Datetime` column's
@@ -480,6 +545,53 @@ pub fn parse_ns_format(s: &str, fmt: &str) -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn datetime64_comparison_handles_counts_that_cannot_be_scaled() {
+        for unit in ["Y", "M", "W", "D", "h", "m", "s", "ms", "us", "ns", "ps", "fs", "as"] {
+            let grid = Datetime64Comparison::new(0, unit, i64::MAX).unwrap();
+            assert_eq!(grid.compare(i64::MIN + 1), Some(Ordering::Greater));
+            assert_eq!(grid.compare(0), Some(Ordering::Equal));
+            assert_eq!(grid.compare(i64::MAX), Some(Ordering::Less));
+            assert_eq!(grid.compare(NAT), None);
+        }
+    }
+
+    #[test]
+    fn datetime64_comparison_respects_calendar_boundaries_and_multiples() {
+        let month_start = parse_ns("1969-10-01").unwrap();
+        let hours_later = parse_ns("1969-10-01 03:00:00").unwrap();
+        let compare = |ns, unit, count, raw| {
+            Datetime64Comparison::new(ns, unit, count).unwrap().compare(raw)
+        };
+        assert_eq!(compare(month_start, "M", 3, -1), Some(Ordering::Equal));
+        assert_eq!(compare(hours_later, "M", 3, -1), Some(Ordering::Greater));
+        assert_eq!(compare(month_start, "M", 2, -1), Some(Ordering::Less));
+        assert_eq!(compare(month_start, "Y", 1, -1), Some(Ordering::Greater));
+        assert_eq!(compare(month_start, "Y", 2, -1), Some(Ordering::Greater));
+        assert_eq!(compare(0, "Y", 2, 0), Some(Ordering::Equal));
+    }
+
+    #[test]
+    fn datetime64_comparison_rejects_an_invalid_grid() {
+        assert!(matches!(Datetime64Comparison::new(0, "s", 0), Err(VolasError::Value(_))));
+        assert!(matches!(Datetime64Comparison::new(0, "invalid", 1), Err(VolasError::Value(_))));
+    }
+
+    #[test]
+    fn datetime64_batch_comparison_agrees_at_every_threshold_edge() {
+        use CmpOp::*;
+        let values = [NAT, NAT + 1, -2, -1, 0, 1, 2, i64::MAX];
+        for (ns, unit, count) in [(0, "ns", 1), (-1, "ns", 2), (NAT + 1, "as", 1), (i64::MAX, "as", 1)] {
+            let grid = Datetime64Comparison::new(ns, unit, count).unwrap();
+            for op in [Eq, Ne, Lt, Le, Gt, Ge] {
+                let expected: Vec<bool> = values.iter().map(|&raw| {
+                    grid.compare(raw).map_or(op == Ne, |order| op.matches(order))
+                }).collect();
+                assert_eq!(grid.compare_values(&values, op), expected);
+            }
+        }
+    }
 
     #[test]
     fn round_trip() {

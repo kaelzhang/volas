@@ -100,6 +100,7 @@ fn bound_directive(directive: &volas_core::Directive) -> &volas_directive::Ast {
 }
 
 mod arrow;
+mod cell_scalar;
 mod coerce;
 mod convert;
 mod dlpack;
@@ -134,6 +135,7 @@ mod series_support;
 mod series_transform;
 mod window;
 
+pub(crate) use cell_scalar::{scalar_to_column, CellScalar};
 pub(crate) use coerce::*;
 pub(crate) use convert::*;
 pub(crate) use export_target::ExportTarget;

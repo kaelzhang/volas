@@ -598,8 +598,14 @@ datetime compares unequal for both `fold` values under Python's inter-zone rule.
 Convert it to UTC before comparing or using it as the same dictionary key.
 Ordering of aware instants uses UTC nanoseconds. Python datetimes can be compared
 across their full year range, including with sub-second UTC offsets. Exceptions
-from `utcoffset()` propagate. NumPy time scalars can serve as scalar fills; time
-arrays and pandas containers cannot. Strings and integers compare
+from `utcoffset()` propagate. A naive `Timestamp` also compares exactly with
+`np.datetime64` scalars and arrays in their native unit, including instants
+outside the datetime64[ns] storage range and instants between nanoseconds.
+Array `NaT` elements are unequal and every ordering comparison with them is
+false. Creating or storing an instant still requires a whole nanosecond in range.
+Datetime cells take instants and datetime text. Series and DataFrame comparisons
+with a bare numeric operand on a datetime column raise `TypeError`, as do writes
+of bare numbers into datetime cells. Strings and integers compare
 unequal and raise `TypeError` for ordering, as does ordering against `NaT`.
 Parse strings with `Timestamp(...)` for scalar comparison. Index selection and
 `.loc` also accept strings.
