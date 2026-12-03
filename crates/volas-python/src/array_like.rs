@@ -87,3 +87,31 @@ fn is_numpy_scalar(v: &Bound<'_, PyAny>) -> bool {
         pyo3::ffi::PyObject_TypeCheck(v.as_ptr(), generic) != 0
     }
 }
+
+/// An exact integer label value matched by value equality, never through `__index__`:
+/// Python `int` (excluding `bool`), NumPy signed or unsigned integer scalars, and
+/// unmasked zero-dimensional signed or unsigned integer NumPy arrays. Callers reject
+/// masked scalars before calling this helper.
+pub(crate) fn label_integer<'py>(key: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyInt>>> {
+    if crate::convert::is_bool_scalar(key) {
+        return Ok(None);
+    }
+    if let Ok(integer) = key.cast::<PyInt>() {
+        return Ok(Some(integer.clone()));
+    }
+    let Some(dtype) = numpy_dtype(key)? else {
+        return Ok(None);
+    };
+    if !matches!(dtype.kind(), b'i' | b'u') {
+        return Ok(None);
+    }
+    let item = if let Ok(array) = key.cast::<PyUntypedArray>() {
+        if array.ndim() != 0 {
+            return Ok(None);
+        }
+        crate::coerce::ndarray_method(key, "item", &[], None)?
+    } else {
+        key.py().import("numpy")?.getattr("generic")?.call_method1("item", (key,))?
+    };
+    Ok(Some(item.cast_into()?))
+}

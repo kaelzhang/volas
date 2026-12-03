@@ -455,8 +455,11 @@ def test_a_datetime_series_used_as_index_does_not_lend_its_row_zone():
 def test_an_array_without_an_integer_scalar_label_is_absent(key):
     df = DataFrame({'a': [3, 4]})
     if key.dtype.kind != 'b':
-        with pytest.raises(KeyError, match='label .* not found'):
-            df.loc[key]
+        if key.ndim == 1:
+            assert df.loc[key]['a'].to_list() == [3]
+        else:
+            with pytest.raises(KeyError, match='label .* not found'):
+                df.loc[key]
     with pytest.raises(KeyError, match='label .* not found'):
         df.loc[[key]]
     with pytest.raises(KeyError, match='label .* not found'):
@@ -464,7 +467,7 @@ def test_an_array_without_an_integer_scalar_label_is_absent(key):
     assert df.drop([key], errors='ignore').equals(df)
 
 
-def test_drop_propagates_a_keyerror_raised_during_integer_conversion():
+def test_drop_ignores_objects_implementing_index_without_calling_it():
     error = KeyError('caller conversion')
 
     class BrokenIndex:
@@ -472,9 +475,10 @@ def test_drop_propagates_a_keyerror_raised_during_integer_conversion():
             raise error
 
     df = DataFrame({'a': [3, 4]})
-    with pytest.raises(KeyError) as raised:
-        df.drop([BrokenIndex()], errors='ignore')
-    assert raised.value is error
+    assert df.drop([BrokenIndex()], errors='ignore').equals(df)
+    with pytest.raises(KeyError, match='not found') as raised:
+        df.drop([BrokenIndex()])
+    assert raised.value is not error
 
 
 def test_drop_only_ignores_missing_labels_on_a_datetime_index():

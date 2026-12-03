@@ -52,9 +52,14 @@ assert_type(s.round(np.int64(2)), Series)
 assert_type(df.round(np.array(2)), DataFrame)
 
 # indexers
+label_ids: npt.NDArray[np.int64] = np.array([0, 1], dtype=np.int64)
 assert_type(df.iloc[0], Row)
 assert_type(df.loc[[0, 1]], DataFrame)
+assert_type(df.loc[label_ids], DataFrame)
 assert_type(df.loc[0], Row)
+assert_type(s.loc[[0, 1]], Series)
+assert_type(s.loc[(0, 1)], Series)
+assert_type(s.loc[label_ids], Series)
 assert_type(df.iloc[0:5], DataFrame)
 assert_type(df.iat[0, 0], float | int | bool | str | Timestamp | NAType | np.float64 | np.float32 | np.int64 | np.int32 | np.bool_)
 

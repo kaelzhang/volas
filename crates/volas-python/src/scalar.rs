@@ -805,15 +805,12 @@ impl From<LabelError> for PyErr {
 }
 
 /// Parse a Python label to the [`Label`] kind expected by `index`: a string for
-/// a string index, a parsed datetime (in the index's tz) for a datetime index, an
-/// integer (a Python or NumPy one, never a bool) for an integer index. A value no
-/// label of the index can be — text, an instant or a float against integers, an
-/// integer past int64 — is absent: a `KeyError` naming it.
-///
-/// An integer index reads a key by Python's integer protocol (`operator.index`): a
-/// key whose type implements `__index__` (an `int`, a NumPy integer, a 0-d integer
-/// array, any integer-like object) is the integer it converts to, and an error the
-/// conversion raises is the caller's, unchanged. A bool is no integer label.
+/// a string index, a parsed datetime (in the index's tz) for a datetime index, or
+/// an exact integer value (Python `int` excluding `bool`, NumPy signed/unsigned
+/// integer scalar, or unmasked 0-d integer array) for an integer index. Labels
+/// match by value equality and never call `__index__`: any key equal to no label
+/// of the index — including `__index__`-only objects, bools, floats, text,
+/// instants against integers, and integers past int64 — is absent (`KeyError`).
 pub(crate) fn parse_label(key: &Bound<'_, PyAny>, index: &Index) -> Result<Label, LabelError> {
     match index.kind() {
         IndexKind::Str(_) => key
@@ -826,7 +823,7 @@ pub(crate) fn parse_label(key: &Bound<'_, PyAny>, index: &Index) -> Result<Label
                 // the one error for a masked label, whatever the index
                 return crate::convert::parse_label_in_tz(key, &Tz::Naive).map(Label::I64);
             }
-            let integer = crate::convert::index_integer(key)?;
+            let integer = crate::array_like::label_integer(key)?;
             match integer.and_then(|value| value.extract::<i64>().ok()) {
                 Some(label) => Ok(Label::I64(label)),
                 None => Err(LabelError::Missing(PyKeyError::new_err(format!("label {} not found", key.repr()?)))),

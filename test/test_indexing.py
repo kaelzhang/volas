@@ -225,24 +225,32 @@ def test_an_integer_index_holds_integer_labels_only(label):
     assert df.loc[np.int64(1)]['a'] == 2.0 and df.loc[1]['a'] == 2.0
 
 
-class _Twenty:
-    """An integer-like key (Python's ``__index__`` protocol) naming label 20."""
+class _RowId:
+    """An object implementing ``__index__`` only — not equal to any int label."""
+
+    def __init__(self, value=20):
+        self.value = value
 
     def __index__(self):
-        return 20
+        return self.value
 
 
 class _Refuses(Exception):
     pass
 
 
-class _Raising:
+class _BrokenId:
     def __index__(self):
         raise _Refuses('index')
 
 
+class _NotAnInt:
+    def __index__(self):
+        return 20.0
+
+
 class _FloatLike:
-    """A number that is not integer-like: no ``__index__``."""
+    """A number that is not an integer label: no ``__index__``."""
 
     def __float__(self):
         return 20.0
@@ -252,74 +260,208 @@ def _labelled():
     return DataFrame({'a': [1.0, 2.0, 3.0]}, index=[10, 20, 30])
 
 
-LABEL_SITES = {
+LABEL_LOOKUP_SITES = {
     'loc row': lambda df, key: df.loc[key]['a'],
     'loc list': lambda df, key: df.loc[[key]]['a'].to_list(),
     'loc cell': lambda df, key: df.loc[key, 'a'],
-    'loc slice bound': lambda df, key: df.loc[key:]['a'].to_list(),
     'at': lambda df, key: df.at[key, 'a'],
     'series loc': lambda df, key: df['a'].loc[key],
+    'series loc list': lambda df, key: df['a'].loc[[key]].to_list(),
+    'series at': lambda df, key: df['a'].at[key],
     'drop': lambda df, key: df.drop([key])['a'].to_list(),
-    'drop ignore': lambda df, key: df.drop([key], errors='ignore')['a'].to_list(),
 }
 
 
-@pytest.mark.parametrize('site', LABEL_SITES)
-def test_an_integer_like_key_is_the_integer_label_it_converts_to(site):
+@pytest.mark.parametrize('site', LABEL_LOOKUP_SITES)
+@pytest.mark.parametrize('key', [20, np.int64(20), np.int32(20), np.uint64(20), np.array(20)],
+                         ids=['int', 'int64', 'int32', 'uint64', '0d-array'])
+def test_integer_labels_match_by_value_equality(site, key):
     df = _labelled()
-    expected = {'loc row': 2.0, 'loc list': [2.0], 'loc cell': 2.0, 'loc slice bound': [2.0, 3.0],
-                'at': 2.0, 'series loc': 2.0, 'drop': [1.0, 3.0], 'drop ignore': [1.0, 3.0]}
-    assert LABEL_SITES[site](df, _Twenty()) == expected[site]
-    assert LABEL_SITES[site](df, np.array(20)) == expected[site]
+    expected = {
+        'loc row': 2.0, 'loc list': [2.0], 'loc cell': 2.0,
+        'at': 2.0, 'series loc': 2.0, 'series loc list': [2.0],
+        'series at': 2.0, 'drop': [1.0, 3.0],
+    }
+    assert LABEL_LOOKUP_SITES[site](df, key) == expected[site]
+    assert df.loc[key:]['a'].to_list() == [2.0, 3.0]
+    assert df['a'].loc[key:].to_list() == [2.0, 3.0]
+    assert df.drop([key], errors='ignore')['a'].to_list() == [1.0, 3.0]
 
 
-def test_an_integer_like_key_writes_the_cell_it_names():
+def test_integer_value_keys_write_the_cell_they_name():
     df = _labelled()
-    df.at[_Twenty(), 'a'] = 5.0
-    df.loc[_Twenty(), 'a'] += 1.0
+    df.at[np.int64(20), 'a'] = 5.0
+    df.loc[np.array(20), 'a'] += 1.0
     assert df['a'].to_list() == [1.0, 6.0, 3.0]
 
 
-@pytest.mark.parametrize('site', LABEL_SITES)
-def test_an_error_an_integer_like_key_raises_propagates(site):
+@pytest.mark.parametrize('key', [_RowId(20), _BrokenId(), _NotAnInt(), _FloatLike(), object()],
+                         ids=['row-id', 'broken-id', 'non-int-index', 'float-like', 'object'])
+@pytest.mark.parametrize('site', LABEL_LOOKUP_SITES)
+def test_label_lookup_never_calls_index_and_missing_keys_raise_keyerror(key, site):
     df = _labelled()
-    with pytest.raises(_Refuses):
-        LABEL_SITES[site](df, _Raising())
-    with pytest.raises(_Refuses):
-        df.at[_Raising(), 'a'] = 5.0
+    with pytest.raises(KeyError, match='not found'):
+        LABEL_LOOKUP_SITES[site](df, key)
+    assert df.drop([key], errors='ignore')['a'].to_list() == [1.0, 2.0, 3.0]
+
+
+@pytest.mark.parametrize('key', [_RowId(20), _BrokenId(), _NotAnInt()],
+                         ids=['row-id', 'broken-id', 'non-int-index'])
+def test_label_write_and_slice_never_call_index_protocol(key):
+    df = _labelled()
+    for write in (
+        lambda: df.at.__setitem__((key, 'a'), 5.0),
+        lambda: df.loc.__setitem__((key, 'a'), 5.0),
+        lambda: df.loc.__setitem__(([key], 'a'), 5.0),
+    ):
+        with pytest.raises(KeyError, match='not found'):
+            write()
+    for read in (lambda: df.loc[key:], lambda: df['a'].loc[key:], lambda: df.loc[key:, 'a']):
+        with pytest.raises(TypeError, match='cannot do slice indexing'):
+            read()
+    with pytest.raises(TypeError, match='cannot do slice indexing'):
+        df.loc[key:, 'a'] = 5.0
     assert df['a'].to_list() == [1.0, 2.0, 3.0]
 
 
-@pytest.mark.parametrize('key', [_FloatLike(), object(), True, np.True_])
-def test_a_key_that_is_not_integer_like_is_absent_from_an_integer_index(key):
-    # a bool is no label of an integer index; `loc` reads a bool key as a mask instead
+@pytest.mark.parametrize('index_kind', ['string', 'datetime'])
+@pytest.mark.parametrize('key', [_RowId(0), _BrokenId()], ids=['row-id', 'broken-id'])
+def test_non_integer_indexes_never_call_index_on_label_entries(index_kind, key):
+    if index_kind == 'string':
+        df = DataFrame({'a': [1.0, 2.0]}, index=['x', 'y'])
+    else:
+        df = DataFrame({'a': [1.0, 2.0]}, index=np.array(['2024-01-01', '2024-01-02'], dtype='datetime64[ns]'))
+    for site in LABEL_LOOKUP_SITES:
+        with pytest.raises(KeyError):
+            LABEL_LOOKUP_SITES[site](df, key)
+    assert df.drop([key], errors='ignore')['a'].to_list() == [1.0, 2.0]
+    for read in (lambda: df.loc[key:], lambda: df['a'].loc[key:]):
+        with pytest.raises(TypeError, match='cannot do slice indexing'):
+            read()
+    if index_kind == 'string':
+        with pytest.raises(TypeError, match='cannot do slice indexing'):
+            df['x':key]
+        with pytest.raises(TypeError, match='cannot do slice indexing'):
+            df['x':1.5]
+
+
+def test_position_entries_keep_the_integer_protocol():
     df = _labelled()
-    sites = ('at', 'drop') if isinstance(key, (bool, np.bool_)) else ('loc row', 'loc list', 'at', 'series loc', 'drop')
-    for site in sites:
-        with pytest.raises(KeyError, match='not found'):
-            LABEL_SITES[site](df, key)
-    assert LABEL_SITES['drop ignore'](df, key) == [1.0, 2.0, 3.0]
+    one = _RowId(1)
+    assert df.iloc[one]['a'] == 2.0
+    assert df.iloc[[one]]['a'].to_list() == [2.0]
+    assert df.iat[one, 0] == 2.0
+    assert df['a'].iloc[one] == 2.0
+    assert df['a'][one] == 2.0
+    for op in (
+        lambda: df.iloc[_BrokenId()],
+        lambda: df.iloc[[_BrokenId()]],
+        lambda: df.iat[_BrokenId(), 0],
+        lambda: df['a'].iloc[_BrokenId()],
+        lambda: df['a'][_BrokenId()],
+        lambda: df.loc[10:30:_BrokenId()],
+    ):
+        with pytest.raises(_Refuses):
+            op()
 
 
-class _Huge:
-    def __index__(self):
-        return HUGE
-
-
-class _NotAnInt:
-    def __index__(self):
-        return 20.0
-
-
-def test_an_integer_like_key_follows_python_s_integer_protocol():
-    # past int64 no label can carry it (absent); an `__index__` returning a non-int
-    # is the TypeError `operator.index` raises
+@pytest.mark.parametrize('key', [True, np.True_])
+def test_bool_is_absent_from_an_integer_index(key):
     df = _labelled()
-    for key in (_Huge(), np.uint64(2**64 - 1)):
+    for site in ('at', 'drop'):
         with pytest.raises(KeyError, match='not found'):
-            df.loc[key]
+            LABEL_LOOKUP_SITES[site](df, key)
+    assert df.drop([key], errors='ignore')['a'].to_list() == [1.0, 2.0, 3.0]
+
+
+def test_out_of_int64_labels_are_absent_everywhere():
+    df = _labelled()
+    for key in (HUGE, 2**64, np.uint64(2**64 - 1)):
+        for op in (
+            lambda k=key: df.loc[k],
+            lambda k=key: df.loc[[k]],
+            lambda k=key: df.at[k, 'a'],
+            lambda k=key: df['a'].loc[k],
+            lambda k=key: df.drop([k]),
+            lambda k=key: df.loc[k:],
+            lambda k=key: df.loc[:k],
+        ):
+            with pytest.raises(KeyError, match='not found'):
+                op()
         assert df.drop([key], errors='ignore')['a'].to_list() == [1.0, 2.0, 3.0]
-    with pytest.raises(TypeError, match='returned non-int'):
-        df.loc[_NotAnInt()]
-    with pytest.raises(TypeError, match='returned non-int'):
-        df.drop([_NotAnInt()], errors='ignore')
+
+
+# --- 1-D label sequences for .loc (read and write) --------------------------
+
+def test_loc_accepts_one_dimensional_label_sequences_on_every_index():
+    import pandas as pd
+
+    df_s = DataFrame({'x': [10, 20, 30]}, index=['a', 'b', 'c'])
+    df_i = DataFrame({'x': [10, 20, 30]}, index=[100, 200, 300])
+    df_r = DataFrame({'x': [10, 20, 30]})
+    days = np.array(['2020-01-01', '2020-01-02', '2020-01-03'], dtype='datetime64[ns]')
+    df_t = DataFrame({'x': [10, 20, 30]}, index=days)
+
+    # df.index (np.ndarray) selects all rows on every index kind
+    for frame in (df_s, df_i, df_r, df_t):
+        assert frame.loc[frame.index].equals(frame)
+        assert frame['x'].loc[frame.index].equals(frame['x'])
+
+    # list, ndarray, Series, pd.Index, tuple, range
+    assert df_s.loc[np.array(['a', 'c'])]['x'].to_list() == [10, 30]
+    assert df_s.loc[('a', 'c'), 'x'].to_list() == [10, 30]
+    assert df_s.loc[('a',)]['x'].to_list() == [10]
+    assert df_s.loc[('c', 'b', 'a')]['x'].to_list() == [30, 20, 10]
+    assert df_s.loc[()]['x'].to_list() == []
+    assert df_s.loc[(), 'x'].to_list() == []
+    assert df_s['x'].loc[('a', 'c')].to_list() == [10, 30]
+    assert df_s.loc[DataFrame({'k': ['c', 'a']})['k']]['x'].to_list() == [30, 10]
+    assert df_s.loc[pd.Index(['b', 'c'])]['x'].to_list() == [20, 30]
+
+    assert df_i.loc[np.array([300, 100], dtype=np.int32)]['x'].to_list() == [30, 10]
+    assert df_i.loc[DataFrame({'k': [100, 300]})['k']]['x'].to_list() == [10, 30]
+    assert df_i.loc[pd.Index([200, 300])]['x'].to_list() == [20, 30]
+    assert df_i.loc[pd.Series([100, 300])]['x'].to_list() == [10, 30]
+    assert df_i.loc[(100, 300), 'x'].to_list() == [10, 30]
+    assert df_i['x'].loc[np.array([100, 300])].to_list() == [10, 30]
+
+    assert df_r.loc[range(0, 3, 2)]['x'].to_list() == [10, 30]
+    assert df_r.loc[np.array([], dtype=np.int64)]['x'].to_list() == []
+
+    assert df_t.loc[pd.DatetimeIndex(['2020-01-01', '2020-01-03'])]['x'].to_list() == [10, 30]
+    assert df_t.loc[DataFrame({'t': [days[0], days[2]]})['t']]['x'].to_list() == [10, 30]
+    assert df_t.loc[(days[0], days[2]), 'x'].to_list() == [10, 30]
+
+
+def test_loc_assignment_accepts_one_dimensional_label_sequences():
+    import pandas as pd
+
+    df_s = DataFrame({'x': [10, 20, 30]}, index=['a', 'b', 'c'])
+    df_s.loc[df_s.index, 'x'] = 1
+    assert df_s['x'].to_list() == [1, 1, 1]
+    df_s.loc[('a', 'c'), 'x'] = [7, 9]
+    assert df_s['x'].to_list() == [7, 1, 9]
+    df_s.loc[DataFrame({'k': ['b']})['k'], 'x'] = 5
+    assert df_s['x'].to_list() == [7, 5, 9]
+    df_s.loc[(), 'x'] = 99
+    assert df_s['x'].to_list() == [7, 5, 9]
+
+    df_i = DataFrame({'x': [10, 20, 30]}, index=[100, 200, 300])
+    df_i.loc[np.array([100, 300]), 'x'] = 0
+    assert df_i['x'].to_list() == [0, 20, 0]
+    df_i.loc[pd.Index([200]), 'x'] = 42
+    assert df_i['x'].to_list() == [0, 42, 0]
+
+    wf = DataFrame({'x': [1, 2, 3, 4]}, index=[10, 20, 30, 40], window=2, max_lookback=0)
+    assert wf.loc[wf.index]['x'].to_list() == [3, 4]
+    wf.loc[wf.index, 'x'] = [30, 40]
+    assert wf['x'].to_list() == [30, 40]
+
+
+def test_loc_excludes_bytes_mappings_and_non_1d_arrays_from_label_sequences():
+    df = DataFrame({'x': list(range(100))})
+    for bad in (b'a', bytearray(b'a'), {0: 1}, np.array([[0]])):
+        with pytest.raises(KeyError):
+            df.loc[bad]
+    assert df.loc[np.array(5)]['x'] == 5
+    assert df['x'].loc[np.array(5)] == 5

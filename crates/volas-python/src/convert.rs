@@ -809,6 +809,20 @@ pub(crate) fn labels_zone(labels: &Bound<'_, PyAny>) -> PyResult<Option<Tz>> {
 /// (so it matches across zones); an offset-aware string is already absolute; an
 /// integer is epoch-ns.
 pub(crate) fn parse_ts_in_tz(key: &Bound<'_, PyAny>, tz: &Tz) -> PyResult<i64> {
+    parse_ts_with(key, tz, index_integer)
+}
+
+/// Parse a datetime index label in `tz` without invoking `__index__`: integer
+/// epoch-ns labels match exact Python/NumPy integer values only.
+pub(crate) fn parse_ts_for_label(key: &Bound<'_, PyAny>, tz: &Tz) -> PyResult<i64> {
+    parse_ts_with(key, tz, crate::array_like::label_integer)
+}
+
+fn parse_ts_with(
+    key: &Bound<'_, PyAny>,
+    tz: &Tz,
+    read_int: impl for<'py> Fn(&Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyInt>>>,
+) -> PyResult<i64> {
     // None is not a constructable instant: volas has no NaT scalar — a missing
     // instant is volas.NA. A clean ValueError, never a label
     // KeyError.
@@ -842,7 +856,7 @@ pub(crate) fn parse_ts_in_tz(key: &Bound<'_, PyAny>, tz: &Tz) -> PyResult<i64> {
             "a masked value is not a valid timestamp; a missing instant is volas.NA",
         ));
     }
-    if let Some(integer) = index_integer(key)? {
+    if let Some(integer) = read_int(key)? {
         // Reject the NaT sentinel and integers outside the representable epoch range.
         let i = integer.extract::<i64>().map_err(|_| PyOverflowError::new_err(format!(
             "epoch {integer} ns is outside the datetime64[ns] range",
@@ -880,14 +894,13 @@ fn not_a_timestamp(key: &Bound<'_, PyAny>) -> PyErr {
     ))
 }
 
-/// A row label of a datetime index in `tz` (an integer index reads `Tz::Naive`): the
-/// instant [`parse_ts_in_tz`] builds, except that a key which names no instant — text
-/// that is not a datetime or names a DST gap / fold wall clock, or a value of no
-/// timestamp type — is a missing label: a KeyError carrying the reason, as pandas'
-/// `.loc` raises KeyError for it. `None`, NaT and an out-of-range instant keep their
-/// ValueError / OverflowError.
+/// A row label of a datetime index in `tz`: the instant [`parse_ts_for_label`] builds,
+/// except that a key which names no instant — text that is not a datetime or names a
+/// DST gap / fold wall clock, or a value of no timestamp type — is a missing label: a
+/// KeyError carrying the reason, as pandas' `.loc` raises KeyError for it. `None`, NaT
+/// and an out-of-range instant keep their ValueError / OverflowError.
 pub(crate) fn parse_label_in_tz(key: &Bound<'_, PyAny>, tz: &Tz) -> Result<i64, LabelError> {
-    parse_ts_in_tz(key, tz).map_err(|e| {
+    parse_ts_for_label(key, tz).map_err(|e| {
         let py = key.py();
         let text = key.is_instance_of::<pyo3::types::PyString>();
         if (text && e.is_instance_of::<PyValueError>(py)) || e.is_instance_of::<PyTypeError>(py) {

@@ -393,7 +393,7 @@ and missing-input rules.
 | Looking up an unknown bare name such as `df['Close']` | The error could say `unknown command "close"`. | `DirectiveValueError` keeps the original spelling and says that `"Close" is neither a column nor a built-in command`. Update literal message matches. |
 | Constructing a datetime index that is out of order or contains NaT | Messages could blame `time_frame` on an ordinary frame. | Messages say the `DatetimeIndex` must be strictly increasing or must be without NaT. Sort by time and remove NaT labels before construction. |
 | Invalid timezone keys or unreadable zone files | Low-level errors could mention a local path or an embedded NUL. | Invalid or unreadable zones raise `ValueError` naming the unknown timezone. IANA keys use forward slashes on every platform. |
-| NumPy arrays as individual labels on an integer index | Non-scalar or non-integer arrays could leak NumPy's `TypeError`, even in `drop(errors='ignore')`. | Only zero-dimensional signed or unsigned integer arrays are scalar integer labels. Other arrays used as individual labels are absent and follow the ordinary `KeyError` rule. Exceptions from user-defined `__index__` methods propagate through `drop`. |
+| NumPy arrays as individual labels on an integer index | Non-scalar or non-integer arrays could leak NumPy's `TypeError`, even in `drop(errors='ignore')`. | Label-based entries (`.loc`, `.at`, `drop`, label slices) match labels by value equality and never call `__index__`: only Python `int` (excluding `bool`), NumPy signed or unsigned integer scalars, and unmasked zero-dimensional signed or unsigned integer arrays are scalar integer labels. Other objects and arrays used as individual labels are absent and follow the ordinary `KeyError` rule (ignored by `drop(..., errors='ignore')`). |
 | `datetime64` or `timedelta64` values outside the supported nanosecond range, or `Timestamp(10**20)` | Depending on the path the operation could wrap, panic or raise `TypeError`. | These raise `OverflowError`. Check the range and catch `OverflowError` when reading external timestamps or durations. |
 | Comparing a Series (including `between`) or a DataFrame's cells with `None`, `volas.NA`, `pd.NA` or a masked NumPy scalar | A masked scalar could compare by its hidden value. For `None` or `volas.NA` the earlier error was generic. | `TypeError` now says “cannot compare with a missing value”. Use `isna()` or `notna()` to test cells, and update message matches. |
 | Masked NumPy scalars in positions, slices or `read_csv(index_col=...)` | The hidden value could be used as an integer position, and a label slice such as `df.loc[::step]` used it as its step. | `TypeError` says “a masked value is not a position”. Supply an unmasked integer or omit an optional bound. |
@@ -421,8 +421,9 @@ and missing-input rules.
   and `mask` could ignore an invalid or misaligned fill when there was nothing to fill.
 - Now: exceptions from conversion hooks such as `__float__`, `__index__` or
   `__iter__` propagate when raised during construction, writes, append, `isin`,
-  `replace`, operators, selectors and label slicing, timestamp arithmetic, or
-  CSV parameter parsing. Conversion probes can still reject incompatible values.
+  `replace`, operators, positional selectors and slice steps, timestamp arithmetic, or
+  CSV parameter parsing. Label lookups match by equality and never call `__index__`.
+  Conversion probes can still reject incompatible values.
   `fillna`, `where` and `mask` validate the fill object and Series alignment even
   on a no-op fill. Dtype compatibility is checked where cells actually need filling.
 - To do: handle the original exception and pass a supported fill value (a number,

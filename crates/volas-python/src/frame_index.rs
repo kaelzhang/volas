@@ -6,7 +6,7 @@ use std::sync::Arc;
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::slice::PySliceIndices;
-use pyo3::types::{PyList, PySlice, PyString, PyTuple};
+use pyo3::types::{PyByteArray, PyBytes, PySlice, PyString, PyTuple};
 use volas_core::{Column, DType, DataFrame, Index, IndexKind, Label, Series, SliceBound};
 use volas_core::index::RowStride;
 
@@ -143,26 +143,67 @@ impl<'a> Labels<'a> {
     }
 }
 
-/// Resolve a `loc` row selector (bool-mask / label-slice / label / label-list) to
-/// row positions.
+/// Resolve a one-dimensional sequence of row labels (list, tuple, 1-D ndarray,
+/// `Series`, pandas `Index`, `range`, ...) to row positions. Returns `None` for
+/// text, bytes, non-sequences, and arrays whose rank is not 1 (0-D scalars and
+/// 2-D+ arrays).
+fn label_sequence_positions(
+    sel: &Bound<'_, PyAny>,
+    labels: &Labels<'_>,
+) -> PyResult<Option<Vec<usize>>> {
+    if sel.is_instance_of::<PyString>()
+        || sel.is_instance_of::<PyBytes>()
+        || sel.is_instance_of::<PyByteArray>()
+    {
+        return Ok(None);
+    }
+    if crate::array_like::rank(sel)?.is_some_and(|n| n != 1) {
+        return Ok(None);
+    }
+    // SAFETY: `sel` is a live Python object, borrowed for the call; the check runs no
+    // Python code and cannot fail.
+    if unsafe { pyo3::ffi::PySequence_Check(sel.as_ptr()) } == 0 {
+        return Ok(None);
+    }
+    crate::sequence::sequence_with(sel, "row labels", |item| {
+        Ok(std::ops::ControlFlow::Continue(Some(labels.locate(&item)?)))
+    })
+}
+
+/// Resolve a `loc` row selector over `labels`: a single label reduces the axis
+/// (`RowAxis::One`); a label slice, a year / month string (its period), any 1-D
+/// label sequence or a boolean mask keeps it (`RowAxis::Rows`).
+fn loc_row_axis_labels(
+    sel: &Bound<'_, PyAny>,
+    labels: &Labels<'_>,
+    height: usize,
+) -> PyResult<RowAxis> {
+    if let Ok(slice) = sel.cast::<PySlice>() {
+        return Ok(RowAxis::Rows(label_rows(&labels.index(), slice)?));
+    }
+    if let Some(positions) = as_bool_mask(sel, height, || Ok(labels.index()))? {
+        return Ok(RowAxis::Rows(RowSel::Positions(positions)));
+    }
+    if let Some(positions) = label_sequence_positions(sel, labels)? {
+        return Ok(RowAxis::Rows(RowSel::Positions(positions)));
+    }
+    if let Some(period) = period_rows(sel, labels)? {
+        return Ok(RowAxis::Rows(period));
+    }
+    Ok(RowAxis::One(labels.locate(sel)?))
+}
+
+/// Resolve a `loc` row selector (bool-mask / label-slice / label / 1-D label
+/// sequence) to row positions.
 pub(crate) fn loc_positions(
     sel: &Bound<'_, PyAny>,
     labels: &Labels<'_>,
     height: usize,
 ) -> PyResult<Vec<usize>> {
-    if let Some(pos) = as_bool_mask(sel, height, || Ok(labels.index()))? {
-        return Ok(pos);
+    match loc_row_axis_labels(sel, labels, height)? {
+        RowAxis::One(pos) => Ok(vec![pos]),
+        RowAxis::Rows(rows) => rows.positions(),
     }
-    if let Ok(slice) = sel.cast::<PySlice>() {
-        return label_rows(&labels.index(), slice)?.positions();
-    }
-    if let Ok(list) = sel.cast::<PyList>() {
-        return list.iter().map(|item| labels.locate(&item)).collect();
-    }
-    if let Some(period) = period_rows(sel, labels)? {
-        return period.positions();
-    }
-    Ok(vec![labels.locate(sel)?])
 }
 
 /// One axis of a 2-D `iloc` / `loc` get: a single scalar position (the axis is
@@ -230,29 +271,14 @@ pub(crate) fn iloc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<
 }
 
 /// Resolve a `loc` row axis over `index`: a single label reduces the axis
-/// (`RowAxis::One`); a label slice, a year / month string (its period), a label list or
-/// a boolean mask keeps it (`RowAxis::Rows`).
+/// (`RowAxis::One`); a label slice, a year / month string (its period), any 1-D
+/// label sequence or a boolean mask keeps it (`RowAxis::Rows`).
 pub(crate) fn loc_row_axis(
     sel: &Bound<'_, PyAny>,
     index: &Index,
     height: usize,
 ) -> PyResult<RowAxis> {
-    if let Ok(slice) = sel.cast::<PySlice>() {
-        return Ok(RowAxis::Rows(label_rows(index, slice)?));
-    }
-    let labels = Labels::whole(index);
-    if let Some(positions) = as_bool_mask(sel, height, || Ok(std::borrow::Cow::Borrowed(index)))? {
-        return Ok(RowAxis::Rows(RowSel::Positions(positions)));
-    }
-    if sel.cast::<PyList>().is_ok() {
-        return Ok(RowAxis::Rows(RowSel::Positions(loc_positions(
-            sel, &labels, height,
-        )?)));
-    }
-    if let Some(period) = period_rows(sel, &labels)? {
-        return Ok(RowAxis::Rows(period));
-    }
-    Ok(RowAxis::One(labels.locate(sel)?))
+    loc_row_axis_labels(sel, &Labels::whole(index), height)
 }
 
 /// The rows a year or a month string selects among `labels` on a datetime index — its
@@ -541,12 +567,19 @@ pub(crate) fn label_rows(index: &Index, slice: &Bound<'_, PySlice>) -> PyResult<
     })
 }
 
+/// Format a `TypeError` for a label slice bound whose type is incomparable with `kind`.
+fn bad_slice_bound(kind: &str, obj: &Bound<'_, PyAny>) -> PyResult<PyErr> {
+    let text = obj.str()?;
+    let ty = obj.get_type().name()?;
+    Ok(PyTypeError::new_err(format!(
+        "cannot do slice indexing on {kind} index with these indexers [{text}] of type {ty}"
+    )))
+}
+
 /// The lower and upper bound of a label slice (`None` for an open end; `reversed`, a
-/// negative step, makes `stop` the lower one), each tagged with
-/// whether it was written as a string — the one place a Python slice bound
-/// becomes a [`SliceBound`]. A bound of the other label kind (a string against a
-/// numeric index, an integer against a string index) is kept as written, so
-/// [`Index::label_slice`] rejects it with a `TypeError`.
+/// negative step, makes `stop` the lower one), each tagged with whether it was written
+/// as a string — the one place a Python slice bound becomes a [`SliceBound`]. A bound
+/// of an incomparable type raises `TypeError` without calling `__index__`.
 ///
 /// A string bound on a `DatetimeIndex` written as a partial date (`'2024-01'`,
 /// `'2024-01-02 10'`, …) names a period, as pandas reads it: a start bound is the
@@ -563,11 +596,35 @@ fn label_bounds(
         }
         let text = obj.is_instance_of::<PyString>();
         let label = match index.kind() {
-            IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) if text => Label::Str(obj.extract()?),
-            IndexKind::Str(_) if !text => match applies(obj.extract::<i64>())? {
-                Some(x) => Label::I64(x),
-                None => parse_label(&obj, index)?,
-            },
+            IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) => {
+                if crate::coerce::is_masked_numpy_scalar(&obj)? {
+                    return Ok(Some(SliceBound::exact(parse_label(&obj, index)?)));
+                }
+                let kind = if matches!(index.kind(), IndexKind::Range { .. }) {
+                    "a range"
+                } else {
+                    "an int64"
+                };
+                match crate::array_like::label_integer(&obj)? {
+                    Some(integer) => match integer.extract::<i64>() {
+                        Ok(x) => Label::I64(x),
+                        Err(_) => {
+                            return Err(PyKeyError::new_err(format!(
+                                "label {} not found",
+                                obj.repr()?
+                            )));
+                        }
+                    },
+                    None => return Err(bad_slice_bound(kind, &obj)?),
+                }
+            }
+            IndexKind::Str(_) => {
+                if text {
+                    Label::Str(obj.extract()?)
+                } else {
+                    return Err(bad_slice_bound("a string", &obj)?);
+                }
+            }
             IndexKind::Datetime(_, tz) if text => {
                 let ns = match tz.period_of_text(&obj.extract::<String>()?, 6).map_err(pyerr)? {
                     Some((start, end, _)) => if stop { end - 1 } else { start },
@@ -588,7 +645,13 @@ fn label_bounds(
                 };
                 Label::I64(ns)
             }
-            _ => parse_label(&obj, index)?,
+            IndexKind::Datetime(_, tz) => match crate::convert::parse_ts_for_label(&obj, tz) {
+                Ok(ns) => Label::I64(ns),
+                Err(e) if e.is_instance_of::<PyTypeError>(obj.py()) => {
+                    return Err(bad_slice_bound("a datetime", &obj)?);
+                }
+                Err(e) => return Err(e),
+            },
         };
         Ok(Some(if text {
             SliceBound::text(label)
@@ -731,29 +794,17 @@ pub struct SeriesLoc {
 #[pymethods]
 impl SeriesLoc {
     fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        // a label slice or a period key selects rows: a Series of them
-        let rows = match key.cast::<PySlice>() {
-            Ok(slice) => Some(label_rows(self.inner.index(), slice)?),
-            Err(_) => period_rows(key, &Labels::whole(self.inner.index()))?,
-        };
-        if let Some(rows) = rows {
-            let positions = rows.positions()?;
-            let index = Arc::new(self.inner.index().take(&positions).map_err(pyerr)?);
-            let data = self.inner.data().take(&positions);
-            return Ok(Py::new(
-                py,
-                PySeries {
+        match loc_row_axis(key, self.inner.index(), self.inner.len())? {
+            RowAxis::One(pos) => np_scalar_to_py(py, self.inner.data(), pos),
+            RowAxis::Rows(rows) => {
+                let positions = rows.positions()?;
+                let index = Arc::new(self.inner.index().take(&positions).map_err(pyerr)?);
+                let data = self.inner.data().take(&positions);
+                let series = PySeries {
                     inner: Series::new(self.inner.name().map(str::to_owned), data, index).map_err(pyerr)?,
-                },
-            )?
-            .into_any());
+                };
+                Ok(Py::new(py, series)?.into_any())
+            }
         }
-        let label = parse_label(key, self.inner.index())?;
-        let pos = self
-            .inner
-            .index()
-            .position_of(&label)
-            .ok_or_else(|| PyKeyError::new_err("label not found"))?;
-        np_scalar_to_py(py, self.inner.data(), pos)
     }
 }
