@@ -442,12 +442,19 @@ pub fn ewma_with_init(data: &[f64], period: usize, init: f64) -> Vec<f64> {
     if n == 0 || period == 0 {
         return result; // a zero period has no weight
     }
-    let alpha = 1.0 / period as f64;
-    let base = 1.0 - alpha;
-    let mut k = init;
-    for i in 0..n {
-        k = base * k + alpha * data[i];
-        result[i] = k;
+    let weight = smoothing::Weighted::new(1.0 / period as f64);
+    if smoothing::weighted_prices_in_range(std::iter::once(init).chain(data.iter().copied())) {
+        let mut prev = init;
+        for (&x, target) in data.iter().zip(&mut result) {
+            prev = weight.plain(prev, x);
+            *target = prev;
+        }
+    } else {
+        let mut prev = init;
+        for (&x, target) in data.iter().zip(&mut result) {
+            prev = weight.underflow_checked(prev, x);
+            *target = prev;
+        }
     }
     result
 }

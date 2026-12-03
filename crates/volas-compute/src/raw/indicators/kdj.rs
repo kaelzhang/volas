@@ -5,6 +5,7 @@
 use super::oscillators::rsv_value;
 use crate::missing;
 use crate::raw::kernels::{self, canonical_zero};
+use crate::raw::smoothing::{self, Weighted};
 
 /// KDJ's RSV: [`rsv_value`] over each `period_rsv`-bar window, and — before the first
 /// full window — over the bars available so far (the 通达信 convention for KDJ, a
@@ -155,32 +156,43 @@ pub fn kdj_resume(
     // RSV over [from, n): compute on the windowed tail, then drop its `period_rsv - 1` warm-up.
     let rsv = kdj_rsv(&high[lo..n], &low[lo..n], &close[lo..n], period_rsv);
     let skip = from - lo; // == period_rsv - 1
-    let (ak, bk) = (1.0 / period_k as f64, 1.0 - 1.0 / period_k as f64);
+    let tail = &rsv[skip..];
+    let weights = [period_k, period_d].map(|p| Weighted::new(1.0 / p as f64));
+    if smoothing::weighted_prices_in_range(state.iter().chain(tail).copied()) {
+        Some(smooth_tail(tail, line, state, weights, Weighted::plain, out))
+    } else {
+        Some(smooth_tail(tail, line, state, weights, Weighted::underflow_checked, out))
+    }
+}
+
+#[inline(always)]
+fn smooth_tail(
+    tail: &[f64], line: KdjLine, state: &[f64], [k_weight, d_weight]: [Weighted; 2],
+    smooth: impl Fn(Weighted, f64, f64) -> f64, out: &mut Vec<f64>,
+) -> Vec<f64> {
     let mut k_prev = state[0];
+    out.reserve(tail.len());
     match line {
         KdjLine::K => {
-            out.reserve(n - from);
-            for &r in rsv.iter().skip(skip) {
-                k_prev = bk * k_prev + ak * r;
+            for &r in tail {
+                k_prev = smooth(k_weight, k_prev, r);
                 out.push(k_prev);
             }
-            Some(vec![k_prev])
+            vec![k_prev]
         }
         KdjLine::D | KdjLine::J => {
-            let (ad, bd) = (1.0 / period_d as f64, 1.0 - 1.0 / period_d as f64);
             let mut d_prev = state[1];
             let is_j = matches!(line, KdjLine::J);
-            out.reserve(n - from);
-            for &r in rsv.iter().skip(skip) {
-                k_prev = bk * k_prev + ak * r;
-                d_prev = bd * d_prev + ad * k_prev;
+            for &r in tail {
+                k_prev = smooth(k_weight, k_prev, r);
+                d_prev = smooth(d_weight, d_prev, k_prev);
                 out.push(if is_j {
                     j_value(k_prev, d_prev)
                 } else {
                     d_prev
                 });
             }
-            Some(vec![k_prev, d_prev])
+            vec![k_prev, d_prev]
         }
     }
 }

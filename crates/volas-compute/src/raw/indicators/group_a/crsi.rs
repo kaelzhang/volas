@@ -152,8 +152,8 @@ pub fn crsi_resume(close: &[f64], rp: usize, sp: usize, rank: usize, from: usize
         return None;
     }
     if from == close.len() {
-        crate::range::Scaled::<2>::from_state(&state[..RSI_STATE])?;
-        crate::range::Scaled::<2>::from_state(&state[RSI_STATE..STREAK])?;
+        crate::raw::indicators::oscillators::admit_rsi_state(&state[..RSI_STATE])?;
+        crate::raw::indicators::oscillators::admit_rsi_state(&state[RSI_STATE..STREAK])?;
         return Some(state.to_vec());
     }
     let mut prev = state.to_vec();

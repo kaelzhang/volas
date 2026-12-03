@@ -47,10 +47,14 @@ impl MaStage {
             }
         };
         let bound = f64::MAX / (4.0 * hi as f64);
-        let bounded = data.iter().chain(states.iter()).all(|x| x.abs() <= bound);
+        let in_range = data.iter().chain(states.iter()).all(|x| x.abs() <= bound);
+        let bounded = in_range && (kind != RecursiveKind::T3 || {
+            let seeds = states.iter().copied().filter(|_| cursor.is_some());
+            smoothing::weighted_prices_in_range(data.iter().copied().chain(seeds))
+        });
         // `data` is complete rows: a missing one is input outside the bank's domain (a
         // seed could not complete over it), declined here
-        if !bounded && crate::missing::holds_missing(data) {
+        if !in_range && crate::missing::holds_missing(data) {
             return None;
         }
         let advance = |lo, states| advance(lo, lookback, data, cursor, bounded, states);

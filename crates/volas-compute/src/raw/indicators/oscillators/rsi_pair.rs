@@ -18,20 +18,12 @@ pub(crate) fn rsi_pair_pass<const BOUNDED: bool, S: StateSink>(close: &[f64], st
     advance::<true>(streak, &mut b, sp, seed, &mut right);
     let avg_left = smoothing::Wilder::new(rp);
     let avg_right = smoothing::Wilder::new(sp);
-    let mut prior_left = close[seed];
-    let mut prior_right = streak[seed];
     states.record(seed, n, |out| { left.append_state(out); right.append_state(out); tail(seed + 1, out); });
     let mut from = seed + 1;
     while from < n {
         let end = states.next_end(from + 1, n);
-        for (((&x, &y), ax), by) in close[from..end].iter().zip(&streak[from..end]).zip(&mut a[from..end]).zip(&mut b[from..end]) {
-            left.step::<BOUNDED>(avg_left, x, prior_left);
-            right.step::<true>(avg_right, y, prior_right);
-            prior_left = x;
-            prior_right = y;
-            *ax = left.rsi::<BOUNDED>();
-            *by = right.rsi::<true>();
-        }
+        left.walk::<BOUNDED>(avg_left, &close[from - 1..end], |i, pair| a[from + i] = pair.rsi::<BOUNDED>());
+        right.walk::<true>(avg_right, &streak[from - 1..end], |i, pair| b[from + i] = pair.rsi::<true>());
         states.record(end - 1, n, |out| { left.append_state(out); right.append_state(out); tail(end, out); });
         from = end;
     }
@@ -40,10 +32,5 @@ pub(crate) fn rsi_pair_pass<const BOUNDED: bool, S: StateSink>(close: &[f64], st
 
 fn advance<const BOUNDED: bool>(data: &[f64], out: &mut [f64], period: usize, end: usize, pair: &mut GainLoss) {
     let avg = smoothing::Wilder::new(period);
-    let mut prior = data[period];
-    for (&current, target) in data[period + 1..end + 1].iter().zip(&mut out[period + 1..end + 1]) {
-        pair.step::<BOUNDED>(avg, current, prior);
-        prior = current;
-        *target = pair.rsi::<BOUNDED>();
-    }
+    pair.walk::<BOUNDED>(avg, &data[period..=end], |i, pair| out[period + 1 + i] = pair.rsi::<BOUNDED>());
 }

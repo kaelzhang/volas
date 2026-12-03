@@ -314,9 +314,11 @@ every magnitude a float holds, on every path:
   - MIKE levels and BBI average at the original scale while their arithmetic fits.
     ALMA uses compensated weight normalisation. If its Gaussian weights enter
     the underflow range together, it measures their exponents relative to the
-    nearest sample to the centre, which gives that sample unit weight. It scales
-    an overflowing weighted sum before rounding it back into the price range
-    of its window. PPO and BIAS scale both averages together if their difference
+    nearest sample to the centre, which gives that sample unit weight. It keeps
+    each underflowing weight at a wider scale until it multiplies the price.
+    SWMA, T3, ADOSC and KDJ recover subnormal weighted terms at the scale of
+    the weighted sum. ALMA clamps a recovered result to its window's price
+    range. PPO and BIAS scale both averages together if their difference
     overflows, so a representable percentage stays finite;
   - Bollinger edges recover cancellation between an overflowing width and the
     basis. Standard deviation carries the scale through its multiplier before
@@ -342,6 +344,10 @@ every magnitude a float holds, on every path:
   - EMA and Wilder-family seeds, including cascaded EMA seeds, keep a separate
     exponent for an overflowing ordered sum. When cancellation exposes a
     small subsequent input, it keeps its original precision through division.
+    RSI and CMO share a binary scale for gains and losses when the seed or
+    a decay would otherwise round a nonzero side into the subnormal range.
+    Their batch, cache and resume paths use that scale through the ratio,
+    including the RSI components of Connors RSI and StochRSI.
   - The product of two ratios in ASI and EMV's division by the box ratio also
     recover their intermediates. EMV keeps the scale of `volume / 1e8`
     separately if it would enter the subnormal range before forming the box.

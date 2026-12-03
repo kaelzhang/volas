@@ -260,6 +260,10 @@ fn cmo_change(&[prior, current]: &[f64; 2]) -> f64 {
     missing::term(&[prior, current], value)
 }
 
+mod gain_loss;
+use gain_loss::GainLoss;
+pub(crate) use gain_loss::{RSI_STATE, admit_rsi_state};
+
 /// The full RSI / CMO series: NaN before index `period`, then `value` of the averages.
 fn gain_loss_series<const BOUNDED: bool, S: crate::pass::StateSink>(close: &[f64], period: usize, value: impl Fn(GainLoss) -> f64, states: &mut S) -> Vec<f64> {
     let n = close.len();
@@ -271,118 +275,18 @@ fn gain_loss_series<const BOUNDED: bool, S: crate::pass::StateSink>(close: &[f64
     out[period] = value(w);
     states.record(period, n, |out| w.append_state(out));
     let avg = smoothing::Wilder::new(period);
-    macro_rules! average_value {
-        ($current:expr, $prior:expr) => {{ w.step::<BOUNDED>(avg, $current, $prior); value(w) }};
-    }
-    macro_rules! average_rows {
-        ($from:expr, $end:expr) => {{
-            for i in $from..$end {
-                out[i] = average_value!(close[i], close[i - 1]);
-            }
-        }};
-    }
     if S::CAPTURE {
         let mut from = period + 1;
-        let mut previous = close[period];
         while from < n {
             let end = states.next_end(from + 1, n);
-            for (&current, target) in close[from..end].iter().zip(&mut out[from..end]) {
-                *target = average_value!(current, previous);
-                previous = current;
-            }
+            w.walk::<BOUNDED>(avg, &close[from - 1..end], |i, w| out[from + i] = value(w));
             states.record(end - 1, n, |out| w.append_state(out));
             from = end;
         }
-    } else { average_rows!(period + 1, n); }
+    } else {
+        w.walk::<BOUNDED>(avg, &close[period..], |i, w| out[period + 1 + i] = value(w));
+    }
     out
-}
-
-/// The Wilder-averaged gain and loss shared by RSI, CMO and their composites.
-#[derive(Clone, Copy, Debug)]
-struct GainLoss(crate::range::Scaled<2>);
-
-pub(crate) const RSI_STATE: usize = crate::range::Scaled::<2>::WORDS;
-
-impl GainLoss {
-    fn from_state(state: &[f64]) -> Option<Self> {
-        Some(Self(crate::range::Scaled::from_state(<&[f64; RSI_STATE]>::try_from(state).ok()?)?))
-    }
-
-    fn state(self) -> Vec<f64> {
-        self.0.state_with(&[])
-    }
-
-    fn append_state(self, state: &mut Vec<f64>) {
-        self.0.state(state);
-    }
-
-    /// Seed by side, in the same order as Wilder's original recurrence.
-    fn seed(close: &[f64], period: usize) -> Self {
-        let (gain, loss) = smoothing::gain_loss_seed(period, |i| close[i] - close[i - 1]);
-        if gain.is_finite() && loss.is_finite() {
-            Self(crate::range::Scaled::plain([gain, loss]))
-        } else {
-            Self::wide_seed(&close[..=period], period, [gain, loss])
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn wide_seed(close: &[f64], period: usize, plain: [f64; 2]) -> Self {
-        if crate::missing::any_missing(close) {
-            return Self(crate::range::Scaled::plain(plain));
-        }
-        let (gain, loss) = smoothing::gain_loss_seed(period, |i| {
-            crate::range::lower(close[i]) - crate::range::lower(close[i - 1])
-        });
-        Self(crate::range::Scaled::lowered([gain, loss]))
-    }
-
-    #[inline(always)]
-    fn step<const BOUNDED: bool>(&mut self, avg: smoothing::Wilder, current: f64, prior: f64) {
-        if BOUNDED {
-            let [gain, loss] = self.0.values();
-            // Bounded prices and a usize-sized period keep the weighted sum
-            // finite even before division by the period.
-            let (gain, loss) = avg.gain_loss::<true>(gain, loss, current - prior);
-            self.0 = crate::range::Scaled::plain([gain, loss]);
-            return;
-        }
-        if avg.is_identity() {
-            self.0 = crate::range::Scaled::plain([0.0; 2]);
-        }
-        self.0.advance(|[gain, loss], scale| {
-            let (gain, loss) = avg.gain_loss::<false>(gain, loss, current * scale - prior * scale);
-            [gain, loss]
-        });
-    }
-
-    /// RSI and CMO use the same exact zero test. A true zero gives 0 and tiny
-    /// nonzero movement keeps its ratio.
-    #[inline(always)]
-    fn read<const BOUNDED: bool>(self, percent: impl Fn(f64, f64, f64) -> f64) -> f64 {
-        self.0.read_unitless(|[gain, loss]| {
-            let ratio = |[g, l]: [f64; 2]| {
-                let total = g + l;
-                if total == 0.0 { 0.0 } else { percent(g, l, total) }
-            };
-            if !BOUNDED && gain + loss == f64::INFINITY {
-                crate::range::widened([gain, loss], 0, ratio)
-            } else {
-                ratio([gain, loss])
-            }
-        })
-    }
-
-    #[inline(always)]
-    fn rsi<const BOUNDED: bool>(self) -> f64 {
-        self.read::<BOUNDED>(|gain, _, total| crate::range::ratio_product(gain, total, 100.0))
-    }
-
-    #[inline(always)]
-    fn cmo<const BOUNDED: bool>(self) -> f64 {
-        self.read::<BOUNDED>(|gain, loss, total| 100.0 * ((gain - loss) / total))
-    }
 }
 
 /// The averages `[avg_gain, avg_loss, scale]` after a full RSI / CMO compute, or `None` if they
@@ -393,10 +297,7 @@ fn gain_loss_final_state(close: &[f64], period: usize) -> Option<Vec<f64>> {
         return None;
     }
     let mut w = GainLoss::seed(close, period);
-    let avg = smoothing::Wilder::new(period);
-    for i in (period + 1)..n {
-        w.step::<false>(avg, close[i], close[i - 1]);
-    }
+    w.walk::<false>(smoothing::Wilder::new(period), &close[period..], |_, _| {});
     Some(w.state())
 }
 
@@ -416,10 +317,7 @@ fn gain_loss_resume(
     let mut w = GainLoss::from_state(state)?;
     let avg = smoothing::Wilder::new(period);
     out.reserve(close.len().saturating_sub(from));
-    out.extend((from..close.len()).map(|i| {
-        w.step::<false>(avg, close[i], close[i - 1]);
-        value(w)
-    }));
+    w.walk::<false>(avg, &close[from - 1..], |_, w| out.push(value(w)));
     Some(w.state())
 }
 
@@ -439,7 +337,7 @@ fn gain_loss_resume_one(
     }
     let mut w = GainLoss::from_state(state)?;
     w.step::<false>(smoothing::Wilder::new(period), close[row], close[row - 1]);
-    w.0.write_state(&[], next);
+    w.write_state(next);
     Some(value(w))
 }
 

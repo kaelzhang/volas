@@ -1,0 +1,177 @@
+use crate::accum::Csum;
+use crate::missing;
+use crate::range::{self, Wide};
+
+/// Arnaud Legoux Moving Average (TradingView `ta.alma`): a Gaussian-weighted
+/// window MA. `m = offset·(period-1)` (NOT floored — matching Pine's standard
+/// form), `s = period/sigma`, weight `wᵢ = exp(-(i-m)²/(2s²))` for `i = 0..period`
+/// applied oldest→newest, normalized to sum 1. Lookback `period-1`.
+pub fn alma(close: &[f64], period: usize, offset: f64, sigma: f64) -> Vec<f64> {
+    let n = close.len();
+    let mut out = vec![f64::NAN; n];
+    if period == 0 || period > n {
+        return out;
+    }
+    let m = offset * (period - 1) as f64;
+    let s = period as f64 / sigma;
+    let width = 2.0 * s * s;
+    let mut w = vec![0.0; period];
+    let mut norm = Csum::default();
+    for (i, wi) in w.iter_mut().enumerate() {
+        let d = i as f64 - m;
+        *wi = (-(d * d) / width).exp();
+        norm.add(*wi);
+    }
+    let norm = norm.value();
+    let raw_underflow = w.iter().any(|&weight| weight < f64::MIN_POSITIVE);
+    // Even a normal sum can inherit rounding from subnormal raw weights.
+    let shifted = norm < f64::MIN_POSITIVE || width == 0.0
+        || (raw_underflow && norm < range::WEIGHTED_FLOOR);
+    let norm = if shifted {
+        alma_shift_weights(&mut w, m, s)
+    } else {
+        norm
+    };
+    for wi in w.iter_mut() {
+        *wi /= norm;
+    }
+    let start = period - 1;
+    let smallest = w.iter().copied().fold(f64::INFINITY, f64::min);
+    if smallest < f64::MIN_POSITIVE || (raw_underflow && !shifted) {
+        let nearest = nearest_distance(m, period);
+        let weights: Vec<_> = w.iter().enumerate().map(|(i, &weight)| {
+            let d = i as f64 - m;
+            let log = if shifted { relative_log_weight(d.abs(), nearest, s) } else { -(d * d) / width };
+            if weight >= f64::MIN_POSITIVE && log >= f64::MIN_POSITIVE.ln() {
+                return Wide::of(weight);
+            }
+            let log = log - norm.ln();
+            // Further down, even multiplying by f64::MAX cannot reach half
+            // the smallest subnormal. All retained exponents fit this offset.
+            if log >= f64::MIN_POSITIVE.ln() {
+                Wide::of(log.exp())
+            } else if log < -1500.0 {
+                Wide::of(0.0)
+            } else {
+                Wide::new((log + 1536.0 * std::f64::consts::LN_2).exp(), -1536)
+            }
+        }).collect();
+        for (value, prices) in out[start..].iter_mut().zip(close.windows(period)) {
+            *value = weighted_window(prices, weights.iter().copied());
+        }
+        return out;
+    }
+    let floor = f64::MIN_POSITIVE / smallest;
+    if close.iter().any(|x| x.abs() < floor && *x != 0.0) {
+        return tiny_prices(out, close, &w, floor);
+    }
+    for (value, prices) in out[start..].iter_mut().zip(close.windows(period)) {
+        *value = dot(prices, &w);
+    }
+    if missing::any_missing(&out[start..]) {
+        crate::range::settle(&mut out, start, |i| alma_wide(&close[i - start..=i], &w));
+    }
+    out
+}
+
+#[inline(always)]
+fn dot(prices: &[f64], weights: &[f64]) -> f64 {
+    let mut acc = 0.0;
+    for (&price, &weight) in prices.iter().zip(weights) { acc += price * weight; }
+    acc
+}
+
+#[cold]
+#[inline(never)]
+fn tiny_prices(mut out: Vec<f64>, close: &[f64], weights: &[f64], floor: f64) -> Vec<f64> {
+    let start = weights.len() - 1;
+    for (value, prices) in out[start..].iter_mut().zip(close.windows(weights.len())) {
+        if prices.iter().any(|x| x.abs() < floor && *x != 0.0) {
+            let terms = prices.iter().zip(weights);
+            if terms.clone().any(|(&p, &w)| range::product_needs_recovery(p * w, p, w)) {
+                *value = weighted_window(prices, weights.iter().copied().map(Wide::of));
+                continue;
+            }
+        }
+        let plain = dot(prices, weights);
+        *value = if plain.is_finite() { plain } else { alma_wide(prices, weights) };
+    }
+    out
+}
+
+fn weighted_window(prices: &[f64], weights: impl Iterator<Item = Wide>) -> f64 {
+    if missing::any_missing(prices) { return f64::NAN; }
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+    let sum = prices.iter().zip(weights).fold(Wide::of(0.0), |sum, (&price, weight)| {
+        low = low.min(price);
+        high = high.max(price);
+        sum.add(Wide::of(price).mul(weight))
+    });
+    sum.value().clamp(low, high)
+}
+
+fn nearest_distance(centre: f64, period: usize) -> f64 {
+    (centre - centre.round().clamp(0.0, (period - 1) as f64)).abs()
+}
+
+fn relative_log_weight(distance: f64, nearest: f64, scale: f64) -> f64 {
+    let gap = distance - nearest;
+    // Factor the difference of squares so a tiny width stays usable.
+    if gap == 0.0 { 0.0 } else { -0.5 * (gap / scale) * ((distance + nearest) / scale) }
+}
+
+#[cold]
+#[inline(never)]
+fn alma_shift_weights(weights: &mut [f64], centre: f64, scale: f64) -> f64 {
+    let nearest = nearest_distance(centre, weights.len());
+    let mut norm = Csum::default();
+    for (i, weight) in weights.iter_mut().enumerate() {
+        let distance = (i as f64 - centre).abs();
+        *weight = relative_log_weight(distance, nearest, scale).exp();
+        norm.add(*weight);
+    }
+    norm.value()
+}
+
+#[cold]
+#[inline(never)]
+fn alma_wide(prices: &[f64], weights: &[f64]) -> f64 {
+    use crate::range::{lower, raise};
+    if missing::any_missing(prices) { return f64::NAN; }
+    let (mut acc, mut low, mut high) = (0.0, f64::INFINITY, f64::NEG_INFINITY);
+    for (&price, &weight) in prices.iter().zip(weights) {
+        acc += lower(price) * weight;
+        low = low.min(price);
+        high = high.max(price);
+    }
+    // Rounding the normalised weights can move their convex combination past
+    // the range of the window by an ulp, including past f64::MAX.
+    raise(acc).clamp(low, high)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::alma;
+
+    #[test]
+    fn normalization_preserves_a_weight_whose_gaussian_is_subnormal() {
+        for peak in [600.0_f64, 700.0] {
+            let offset = 1.0 / (1.0 + (744.0 / peak).sqrt());
+            let sigma = 2.0 * (2.0 * peak).sqrt() / offset;
+            let scale = 2.0 / sigma;
+            let width = 2.0 * scale * scale;
+            let relative = ((offset * offset - (1.0 - offset).powi(2)) / width).exp();
+            let expected = relative / (1.0 + relative);
+            let actual = alma(&[0.0, 1.0], 2, offset, sigma)[1];
+            assert!((actual / expected - 1.0).abs() < 2e-13, "{peak}: {actual} != {expected}");
+        }
+    }
+
+    #[test]
+    fn a_tiny_price_does_not_change_the_recovery_of_a_later_overflowing_window() {
+        let prices = [f64::from_bits(1), f64::MAX, f64::MAX];
+        let values = alma(&prices, 2, 0.0, 8.0);
+        assert_eq!(values[2], f64::MAX);
+        assert!(alma(&prices, 4, 0.0, 8.0).iter().all(|x| x.is_nan()));
+    }
+}

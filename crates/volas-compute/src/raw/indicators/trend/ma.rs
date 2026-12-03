@@ -9,6 +9,9 @@ use super::MaStage;
 use crate::raw::kernels;
 use crate::raw::smoothing;
 
+mod alma;
+pub use alma::alma;
+
 /// Simple moving average; row 0 is at absolute position `origin` (see
 /// [`crate::accum`]).
 pub fn ma(close: &[f64], period: usize, origin: usize) -> Vec<f64> {
@@ -513,83 +516,6 @@ fn vwma_wide(close: &[f64], volume: &[f64], period: usize, i: usize) -> f64 {
     if vv.is_zero() { f64::NAN } else { pv.div(vv).value() }
 }
 
-/// Arnaud Legoux Moving Average (TradingView `ta.alma`): a Gaussian-weighted
-/// window MA. `m = offset·(period-1)` (NOT floored — matching Pine's standard
-/// form), `s = period/sigma`, weight `wᵢ = exp(-(i-m)²/(2s²))` for `i = 0..period`
-/// applied oldest→newest, normalized to sum 1. Lookback `period-1`.
-pub fn alma(close: &[f64], period: usize, offset: f64, sigma: f64) -> Vec<f64> {
-    let n = close.len();
-    let mut out = vec![f64::NAN; n];
-    if period == 0 || period > n {
-        return out;
-    }
-    let m = offset * (period - 1) as f64;
-    let s = period as f64 / sigma;
-    let width = 2.0 * s * s;
-    let mut w = vec![0.0; period];
-    let mut norm = Csum::default();
-    for (i, wi) in w.iter_mut().enumerate() {
-        let d = i as f64 - m;
-        *wi = (-(d * d) / width).exp();
-        norm.add(*wi);
-    }
-    let norm = norm.value();
-    let norm = if norm < f64::MIN_POSITIVE || width == 0.0 {
-        alma_shift_weights(&mut w, m, s)
-    } else {
-        norm
-    };
-    for wi in w.iter_mut() {
-        *wi /= norm;
-    }
-    let start = period - 1;
-    for (value, prices) in out[start..].iter_mut().zip(close.windows(period)) {
-        let mut acc = 0.0;
-        for (&price, &weight) in prices.iter().zip(&w) {
-            acc += price * weight;
-        }
-        *value = acc;
-    }
-    if missing::any_missing(&out[start..]) {
-        crate::range::settle(&mut out, start, |i| alma_wide(&close[i - start..=i], &w));
-    }
-    out
-}
-
-#[cold]
-#[inline(never)]
-fn alma_shift_weights(weights: &mut [f64], centre: f64, scale: f64) -> f64 {
-    let nearest = (centre - centre.round().clamp(0.0, (weights.len() - 1) as f64)).abs();
-    let mut norm = Csum::default();
-    for (i, weight) in weights.iter_mut().enumerate() {
-        let distance = (i as f64 - centre).abs();
-        let gap = distance - nearest;
-        // Shift the exponents by the nearest sample's exponent. Factor the
-        // difference of squares and divide separately so a tiny width stays usable.
-        *weight = if gap == 0.0 { 1.0 } else {
-            (-0.5 * (gap / scale) * ((distance + nearest) / scale)).exp()
-        };
-        norm.add(*weight);
-    }
-    norm.value()
-}
-
-#[cold]
-#[inline(never)]
-fn alma_wide(prices: &[f64], weights: &[f64]) -> f64 {
-    use crate::range::{lower, raise};
-    if missing::any_missing(prices) { return f64::NAN; }
-    let (mut acc, mut low, mut high) = (0.0, f64::INFINITY, f64::NEG_INFINITY);
-    for (&price, &weight) in prices.iter().zip(weights) {
-        acc += lower(price) * weight;
-        low = low.min(price);
-        high = high.max(price);
-    }
-    // Rounding the normalised weights can move their convex combination past
-    // the range of the window by an ulp, including past f64::MAX.
-    raise(acc).clamp(low, high)
-}
-
 /// Hull Moving Average (TradingView `ta.hma`): `WMA(2·WMA(close, n/2) −
 /// WMA(close, n), round(√n))`, with `n/2` floored. Lower lag than a plain WMA.
 /// Row 0 is at absolute position `origin`. Lookback `n + round(√n) − 2`.
@@ -627,11 +553,19 @@ pub fn swma(close: &[f64]) -> Vec<f64> {
 
 /// SWMA with prices known finite and within the input magnitude limit.
 pub fn swma_with(close: &[f64], bounded: bool) -> Vec<f64> {
+    if close.iter().any(|x| x.abs() < 6.0 * f64::MIN_POSITIVE && *x != 0.0) {
+        swma_series::<true>(close, bounded)
+    } else {
+        swma_series::<false>(close, bounded)
+    }
+}
+
+fn swma_series<const SMALL: bool>(close: &[f64], bounded: bool) -> Vec<f64> {
     let rows = |i: usize| [close[i - 3], close[i - 2], close[i - 1], close[i]];
-    crate::range::compose(close.len(), 3, bounded, |i| swma_mean(rows(i)), |i| {
+    crate::range::compose(close.len(), 3, bounded, |i| swma_mean::<SMALL>(rows(i)), |i| {
         let window = rows(i);
         if window.iter().all(|x| x.is_finite()) {
-            crate::range::symmetric_four_mean_wide(window, swma_mean)
+            crate::range::symmetric_four_mean_wide(window, swma_mean::<false>)
         } else {
             f64::NAN
         }
@@ -639,8 +573,22 @@ pub fn swma_with(close: &[f64], bounded: bool) -> Vec<f64> {
 }
 
 #[inline(always)]
-fn swma_mean(rows: [f64; 4]) -> f64 {
-    crate::range::symmetric_four_mean(rows, |[a, b, c, d]| a / 6.0 + b * 2.0 / 6.0 + c * 2.0 / 6.0 + d / 6.0, f64::is_finite)
+fn swma_mean<const SMALL: bool>(rows: [f64; 4]) -> f64 {
+    crate::range::symmetric_four_mean(rows, |[a, b, c, d]| {
+        let value = a / 6.0 + b * 2.0 / 6.0 + c * 2.0 / 6.0 + d / 6.0;
+        if SMALL && value.abs() < crate::range::WEIGHTED_FLOOR && rows.iter().any(|x| x.abs() < 6.0 * f64::MIN_POSITIVE && *x != 0.0) {
+            swma_small(rows)
+        } else { value }
+    }, f64::is_finite)
+}
+
+#[cold]
+#[inline(never)]
+fn swma_small(rows: [f64; 4]) -> f64 {
+    use crate::range::Wide;
+    rows.into_iter().zip([1.0, 2.0, 2.0, 1.0]).fold(Wide::of(0.0), |sum, (price, weight)| {
+        sum.add(Wide::of(price).mul(Wide::of(weight)).div(Wide::of(6.0)))
+    }).value()
 }
 
 /// HMA's blend `2·WMA(n/2) − WMA(n)`, the one owner of it for the full computation and

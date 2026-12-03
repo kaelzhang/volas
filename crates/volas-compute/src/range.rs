@@ -359,6 +359,19 @@ pub(crate) fn product_needs_recovery(product: f64, a: f64, b: f64) -> bool {
     product.abs() < f64::MIN_POSITIVE && a != 0.0 && b != 0.0
 }
 
+/// Above this binade, even the largest subnormal term is less than half an ulp.
+pub(crate) const WEIGHTED_FLOOR: f64 = f64::from_bits((1023 - 968) << 52);
+
+/// Evaluate a short dot product in its original order, rounding to float64
+/// only after the terms have been added at their own binary scales.
+#[cold]
+#[inline(never)]
+pub(crate) fn wide_dot(terms: impl IntoIterator<Item = (f64, f64)>) -> f64 {
+    terms.into_iter()
+        .fold(Wide::of(0.0), |sum, (weight, value)| sum.add(Wide::of(weight).mul(Wide::of(value))))
+        .value()
+}
+
 /// Read a scale-free statistic of two differences, preserving each formula's
 /// operation order. A finite quotient does not prove the differences fit.
 #[inline(always)]

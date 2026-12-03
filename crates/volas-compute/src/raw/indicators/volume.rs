@@ -352,8 +352,8 @@ pub fn adosc(
     }
     let mut step = |[h, l, c, v]: [f64; 4]| {
         line += money_flow_plain(h, l, c, v);
-        f = fastk.plain(f, line);
-        s = slowk.plain(s, line);
+        f = fastk.underflow_checked(f, line);
+        s = slowk.underflow_checked(s, line);
         f - s
     };
     for i in 1..lookback {
@@ -411,7 +411,7 @@ impl Adosc {
         // the EMAs follow the line at its scale (an exact scaling they commute with)
         self.0.advance(|[line, fast, slow], scale| {
             let line = line + flow * scale;
-            [line, fastk.plain(fast, line), slowk.plain(slow, line)]
+            [line, fastk.underflow_checked(fast, line), slowk.underflow_checked(slow, line)]
         });
     }
 
