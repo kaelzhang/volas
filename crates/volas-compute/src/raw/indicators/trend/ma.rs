@@ -1,9 +1,11 @@
 //! Moving averages: SMA / EMA / SMMA / WMA / BBI, with the EMA / SMMA state-carry
 //! resumes (their steps are [`smoothing`]'s, shared with the cascade and MACD families).
 
+mod wma;
+
 use crate::accum::{Accumulator, Csum};
 use crate::guard::{all_finite, own_sums, ring_push, state_after, Order, Slide, Window};
-use crate::guard::{NonFiniteRows, RowGuard, Unguarded};
+use crate::guard::{RowGuard, Unguarded};
 use crate::missing;
 use super::MaStage;
 use crate::raw::kernels;
@@ -214,7 +216,7 @@ pub fn wma_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, _origin:
 fn wma_nonfinite<S: crate::pass::StateSink>(data: &[f64], period: usize, states: &mut S, start: usize) -> Vec<f64> {
     states.restart();
     wma_publish_prefix(states, start, data.len());
-    wma_with::<NonFiniteRows, S>(&data[start..], period, states, start, data.len()).0
+    wma::wma_careful(&data[start..], period, states, start, data.len())
 }
 
 /// Skipped leading NaNs carry the initial WMA state, including requested anchors.
@@ -248,6 +250,7 @@ fn wma_with[G: RowGuard, S: crate::pass::StateSink]::[G, S](data: &[f64], period
         finite &= sum.value().is_finite() && wsum.value().is_finite();
         if finite || !guard.counts(false) {
             (*sum, *wsum) = wma_sums(data[end + 1 - period..=end].iter().copied(), |x| guard.counts(!crate::missing::is_missing(x)));
+            finite &= sum.is_exact() && wsum.is_exact();
         }
     };
     let exact = |a: &Csum, b: &Csum| a.is_exact() && b.is_exact();
@@ -333,11 +336,19 @@ volas_core::fma_dispatch! {
 /// [`wma_sums`] over an [`Accumulator`].
 fn wma_sums_in[A: Accumulator]::[A](rows: impl Iterator<Item = f64>, admit: &impl Fn(f64) -> bool) -> [A; 2] {
     let (mut sum, mut wsum) = (A::default(), A::default());
+    #[cfg(test)]
+    let mut visited = 0usize;
     for (j, x) in rows.enumerate() {
+        #[cfg(test)]
+        {
+            visited += 1;
+        }
         if admit(x) {
             wma_seed(&mut sum, &mut wsum, j, x);
         }
     }
+    #[cfg(test)]
+    crate::range::work::count_work(visited);
     [sum, wsum]
 }
 }

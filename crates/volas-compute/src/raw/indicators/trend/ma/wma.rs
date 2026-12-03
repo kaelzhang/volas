@@ -1,0 +1,131 @@
+//! Amortized O(n) careful pass for weighted moving average (`wma`).
+
+use crate::accum::Csum;
+use crate::guard::Slide;
+
+use super::{wma_seed, wma_slide, wma_sums, wma_weight_sum};
+
+#[cold]
+#[inline(never)]
+pub(super) fn wma_careful<S: crate::pass::StateSink>(
+    data: &[f64],
+    period: usize,
+    states: &mut S,
+    start: usize,
+    len: usize,
+) -> Vec<f64> {
+    let n = data.len();
+    let mut out = crate::buf::OutBuf::warmup(n, period - 1);
+    let denom = wma_weight_sum(period);
+    let pf = period as f64;
+    let mut bad = 0usize;
+    let (mut sum, mut wsum) = (Csum::default(), Csum::default());
+    let mut amort: Option<crate::range::amortized::AmortizedWma> = None;
+    let mut seeded = 0;
+    if S::CAPTURE {
+        let mut end = states.next_end(start + 1, len);
+        while end < start + period {
+            for (j, &price) in data.iter().enumerate().take(end - start).skip(seeded) {
+                if !crate::missing::is_missing(price) {
+                    wma_seed(&mut sum, &mut wsum, j, price);
+                } else {
+                    bad += 1;
+                }
+            }
+            seeded = end - start;
+            states.record(end - 1, len, |out| Slide::append_components(out, [sum, wsum], bad, seeded));
+            end = states.next_end(end + 1, len);
+        }
+    }
+    for (j, &price) in data[..period].iter().enumerate().skip(seeded) {
+        if !crate::missing::is_missing(price) {
+            wma_seed(&mut sum, &mut wsum, j, price);
+        } else {
+            bad += 1;
+        }
+    }
+    let settle_read = |i: usize,
+                       bad: usize,
+                       sum: &mut Csum,
+                       wsum: &mut Csum,
+                       amort: &mut Option<crate::range::amortized::AmortizedWma>|
+     -> f64 {
+        if let Some(a) = amort.as_mut() {
+            a.step(i, period, data);
+            if bad != 0 {
+                return f64::NAN;
+            }
+            let (_, wc) = a.csum_states();
+            let m = wc.mean(denom);
+            return if m.is_finite() { m } else { a.mean(denom) };
+        }
+        if !(sum.is_exact() && wsum.is_exact()) {
+            (*sum, *wsum) = wma_sums(data[i + 1 - period..=i].iter().copied(), |x| {
+                !crate::missing::is_missing(x)
+            });
+            if !(sum.is_exact() && wsum.is_exact()) {
+                let mut a = crate::range::amortized::AmortizedWma::default();
+                a.step(i, period, data);
+                *amort = Some(a);
+            }
+        }
+        if bad != 0 {
+            return f64::NAN;
+        }
+        match amort.as_ref() {
+            Some(a) => {
+                let (_, wc) = a.csum_states();
+                let m = wc.mean(denom);
+                if m.is_finite() { m } else { a.mean(denom) }
+            }
+            None => {
+                let m = wsum.mean(denom);
+                if m.is_finite() {
+                    m
+                } else {
+                    let mut a = crate::range::amortized::AmortizedWma::default();
+                    a.step(i, period, data);
+                    let val = a.mean(denom);
+                    *amort = Some(a);
+                    val
+                }
+            }
+        }
+    };
+    let first = settle_read(period - 1, bad, &mut sum, &mut wsum, &mut amort);
+    // SAFETY: `period <= n`, so `period - 1` is in range.
+    unsafe { out.set(period - 1, first) };
+    states.record(start + period - 1, len, |out| {
+        let (sc, wc) = amort.as_ref().map_or((sum, wsum), |a| a.csum_states());
+        Slide::append_components(out, [sc, wc], bad, period);
+    });
+    for i in period..n {
+        let entering = data[i];
+        let leaving = data[i - period];
+        let came_in = !crate::missing::is_missing(entering);
+        let went_out = !crate::missing::is_missing(leaving);
+        if !came_in {
+            bad += 1;
+        }
+        if !went_out {
+            bad -= 1;
+        }
+        if amort.is_none() {
+            wma_slide(
+                &mut sum,
+                &mut wsum,
+                pf,
+                came_in.then_some(entering),
+                went_out.then_some(leaving),
+            );
+        }
+        let val = settle_read(i, bad, &mut sum, &mut wsum, &mut amort);
+        // SAFETY: `i < n`.
+        unsafe { out.set(i, val) };
+        states.record(start + i, len, |out| {
+            let (sc, wc) = amort.as_ref().map_or((sum, wsum), |a| a.csum_states());
+            Slide::append_components(out, [sc, wc], bad, period);
+        });
+    }
+    out.finish()
+}

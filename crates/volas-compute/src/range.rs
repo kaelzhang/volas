@@ -37,8 +37,11 @@
 
 use volas_core::float::{Exact, Wide, shift, wide_average, wide_mean};
 
+pub(crate) mod amortized;
 pub(crate) mod centered;
 pub(crate) mod decay;
+#[cfg(test)]
+pub(crate) mod work;
 #[cfg(test)]
 use volas_core::float::exponent;
 
@@ -60,6 +63,8 @@ pub(crate) fn repair_wide_means(out: &mut [f64], period: usize, term: impl Fn(us
 /// and that power of two.
 pub(crate) fn scaled(rows: impl Iterator<Item = f64>) -> (Vec<f64>, f64) {
     let rows: Vec<f64> = rows.collect();
+    #[cfg(test)]
+    work::count_work(rows.len());
     let scale = scale_of(rows.iter().copied());
     (rows.iter().map(|x| x / scale).collect(), scale)
 }
@@ -179,9 +184,17 @@ pub(crate) fn mean<R: Iterator<Item = (f64, f64)>>(sum: &crate::accum::Csum, n: 
 #[inline(never)]
 pub(crate) fn mean_of(rows: impl Iterator<Item = (f64, f64)>, n: f64) -> f64 {
     let mut sum = Exact::default();
+    #[cfg(test)]
+    let mut visited = 0usize;
     for (w, v) in rows {
+        #[cfg(test)]
+        {
+            visited += 1;
+        }
         sum.add_product(w, v);
     }
+    #[cfg(test)]
+    work::count_work(visited);
     sum.divided_by(Wide::of(n))
 }
 
