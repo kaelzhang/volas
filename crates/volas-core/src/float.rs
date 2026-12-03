@@ -108,30 +108,15 @@ impl Exact {
             return self.special;
         }
         let terms = self.wide_terms();
-        let Some(&top) = terms.last() else { return 0.0 };
-        let mut quotient = top.div(divisor).value().clamp(-f64::MAX, f64::MAX);
+        let Some(top) = terms.last() else { return 0.0 };
+        let estimate = quotient_estimate(terms, top.power, divisor);
         let mut residual = Vec::new();
-        loop {
-            residual.clone_from(terms);
-            grow_product(&mut residual, Wide::of(-quotient), divisor);
-            let Some(&error) = residual.last() else { return quotient };
-            let up = !error.is_negative();
-            let next = if up { quotient.next_up() } else { quotient.next_down() };
-
-            // Compare the exact remainder with divisor times the distance to
-            // the midpoint. Beyond MAX that distance is half its last ulp.
-            let half_gap = if next.is_infinite() { Wide::new(1.0, 970) } else { Wide::new((next - quotient).abs(), -1) };
-            let signed_gap = if up { Wide { significand: -half_gap.significand, ..half_gap } } else { half_gap };
-            grow_product(&mut residual, signed_gap, divisor);
-            let move_to_next = residual.last().map_or(quotient.to_bits() & 1 != 0, |word| word.is_negative() != up);
-            if !move_to_next {
-                return quotient;
-            }
-            if next.is_infinite() {
-                return next;
-            }
-            quotient = next;
-        }
+        let rounded = quotient_at_midpoint(terms, divisor, estimate, &mut residual);
+        debug_assert!(
+            rounded.is_infinite() || rounded == estimate
+                || quotient_at_midpoint(terms, divisor, rounded, &mut residual) == rounded
+        );
+        rounded
     }
 
     /// Grow the expansion by `x` (Shewchuk's `GROW-EXPANSION`, as `fsum`). If an add
@@ -212,12 +197,7 @@ impl Exact {
         }
         if let Some(partials) = &self.wide {
             let power = expansion_power(partials);
-            let split = partials.partition_point(|word| power.saturating_sub(word.power) > 1022);
-            let (below, normal) = partials.split_at(split);
-            // For a sum read in float64, a tail below the normalized range
-            // can still break a tie. Its largest word gives its sign.
-            let tie = below.last().map(|word| f64::from_bits(1).copysign(word.significand));
-            let (hi, lo) = normalized_words(tie.into_iter().chain(normal.iter().map(|word| word.at(power))));
+            let (hi, lo) = normalized_wide_words(partials, power);
             let hi = shift(hi, power);
             return (hi, if hi.is_finite() { shift(lo, power) } else { 0.0 }, false);
         }
@@ -482,6 +462,15 @@ fn expansion_power(partials: &[Wide]) -> i32 {
     partials.last().map_or(0, |word| word.power)
 }
 
+fn normalized_wide_words(partials: &[Wide], power: i32) -> (f64, f64) {
+    let split = partials.partition_point(|word| power.saturating_sub(word.power) > 1022);
+    let (below, normal) = partials.split_at(split);
+    // A tail below the normalized range can still break a tie. Its largest
+    // word gives its sign.
+    let tie = below.last().map(|word| f64::from_bits(1).copysign(word.significand));
+    normalized_words(tie.into_iter().chain(normal.iter().map(|word| word.at(power))))
+}
+
 fn normalized_words(terms: impl Iterator<Item = f64>) -> (f64, f64) {
     let mut sum = Exact::default();
     for term in terms {
@@ -491,9 +480,36 @@ fn normalized_words(terms: impl Iterator<Item = f64>) -> (f64, f64) {
     (hi, lo)
 }
 
+fn quotient_estimate(terms: &[Wide], power: i32, divisor: Wide) -> f64 {
+    let (hi, lo) = normalized_wide_words(terms, power);
+    let d = divisor.significand;
+    let q = hi / d;
+    // Correct the division before restoring the exponent. The compensated
+    // quotient is within one neighboring float even after subnormal rounding.
+    let remainder = (-q).mul_add(d, hi) + lo;
+    shift(q + remainder / d, power.saturating_sub(divisor.power)).clamp(-f64::MAX, f64::MAX)
+}
+
+fn quotient_at_midpoint(terms: &[Wide], divisor: Wide, quotient: f64, residual: &mut Vec<Wide>) -> f64 {
+    residual.clear();
+    residual.extend_from_slice(terms);
+    grow_product(residual, Wide::of(-quotient), divisor);
+    let Some(&error) = residual.last() else { return quotient };
+    let up = !error.is_negative();
+    let next = if up { quotient.next_up() } else { quotient.next_down() };
+
+    // The sign of the exact remainder relative to the midpoint resolves
+    // near-ties in the estimate, including the midpoint beyond MAX.
+    let gap = if next.is_infinite() { Wide::new(1.0, 970) } else { Wide::new((next - quotient).abs(), -1) };
+    let signed_gap = if up { Wide { significand: -gap.significand, ..gap } } else { gap };
+    grow_product(residual, signed_gap, divisor);
+    let past_midpoint = residual.last().map_or(quotient.to_bits() & 1 != 0, |word| word.is_negative() != up);
+    if past_midpoint { next } else { quotient }
+}
+
 #[cfg(test)]
 mod quotient_tests {
-    use super::{Exact, Wide};
+    use super::{Exact, Wide, quotient_at_midpoint, quotient_estimate};
 
     #[test]
     fn divides_an_exact_expansion_at_float64_rounding_boundaries() {
@@ -512,6 +528,13 @@ mod quotient_tests {
         assert_eq!(quotient(&[f64::MAX, 2.0f64.powi(969)], 1.0), f64::MAX.to_bits());
         assert_eq!(quotient(&[f64::MAX, 2.0f64.powi(970)], 1.0), f64::INFINITY.to_bits());
         assert_eq!(quotient(&[1.0, -1.0], 1.0), 0.0f64.to_bits());
+
+        // Restoring the exponent rounds the estimate up at 1.5 subnormal
+        // units. The exact negative tail puts the quotient below that midpoint.
+        let mut sum = Exact::default();
+        sum.add_product(3.0 * unit, 0.5);
+        sum.add_product(-2.0f64.powi(-600), 2.0f64.powi(-600));
+        assert_eq!(sum.divided_by(Wide::of(1.0)).to_bits(), unit.to_bits());
     }
 
     #[test]
@@ -520,6 +543,25 @@ mod quotient_tests {
         sum.add_product(f64::INFINITY, -2.0);
         assert_eq!(sum.clone().divided_by(Wide::of(1.0)), f64::NEG_INFINITY);
         assert!(sum.divided_by(Wide::of(0.0)).is_nan());
+    }
+
+    #[test]
+    fn divides_overlapping_words_left_by_opposite_product_overflows() {
+        for sign in [1.0, -1.0] {
+            let big = sign * 2.0f64.powi(1023);
+            let small = sign * 2.0f64.powi(969);
+            let mut sum = Exact::default();
+            sum.add_product(1.0, small);
+            sum.add_product(2.0, -1.5 * big);
+            sum.add_product(3.0, big + 8.0 * small);
+            let terms = sum.wide_terms();
+            let divisor = Wide::of(6.0);
+            let estimate = quotient_estimate(terms, super::expansion_power(terms), divisor);
+            let mut residual = Vec::new();
+            let rounded = quotient_at_midpoint(terms, divisor, estimate, &mut residual);
+            assert_eq!(quotient_at_midpoint(terms, divisor, rounded, &mut residual), rounded);
+            assert_eq!(sum.divided_by(Wide::of(6.0)), (25.0 * small) / 6.0);
+        }
     }
 }
 

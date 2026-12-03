@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 from volas import DataFrame
 
-from .exact import assert_exact, same_exact
+from .exact import assert_exact, exact_mask, same_exact
 from .test_pickle_copy import state_of
 
 UNIT = np.nextafter(0.0, 1.0)
@@ -231,6 +231,90 @@ def test_beta_keeps_the_small_cross_term_after_overflow():
 
 def _decimal(value):
     return Decimal(value.numerator) / Decimal(value.denominator)
+
+
+def _opposite_overflow_case(command):
+    big = 2.**1023
+    if command == 'correl:4@x,y':
+        x = [4.4942328371557893e307, 1.348269851146737e308, 1.6853373139334212e307,
+             -137438953472., -140737488355328., 5.617791046444737e306]
+        y = [-1.52270531428125e287, -4.213343284833553e306, 6.090821257125e287,
+             -8.988465674311588e307, 8.98846567431158e307, -1.5729814930045248e308]
+        left, right = (list(map(Fraction, v[-4:])) for v in (x, y))
+        xx, xy, yy = (_centered_cross(a, b) for a, b in ((left, left), (left, right), (right, right)))
+        with localcontext() as context:
+            context.prec = 100
+            return {'x': x, 'y': y}, float(_decimal(xy) / _decimal(xx * yy).sqrt())
+    if command == 'beta:2@x,y':
+        x = [1048576., -128., -2.43632850285e288, -0.0625]
+        y = [2.247116418577895e307, -7.864907465022634e307, 7.98336123813888e292, -1.487016908477783e284]
+        left, right = ([Fraction((b - a) / a) for a, b in zip(v[1:], v[2:])] for v in (x, y))
+        return {'x': x, 'y': y}, float(_centered_cross(left, right) / _centered_cross(left, left))
+    if command == 'tsf:3':
+        close = [-2.**967, -1.5 * big, 1.5 * 2.**1021 + 2.**969]
+        weights, divisor = [-2, 1, 4], 3
+    elif command == 'boll.upper:5,0':
+        close = [2.**969, -big, -big, big, big + 2.**972]
+        weights, divisor = [1] * 5, 5
+    else:
+        close = [2.**969, -1.5 * big, big + 2.**972]
+        weights, divisor = [1, 2, 3], 6
+    expected = float(sum(w * Fraction(x) for w, x in zip(weights, close)) / divisor)
+    columns = {'close': close}
+    if command.startswith('mavp'):
+        columns['p'] = [3.] * 3
+    return columns, expected
+
+
+def _centered_cross(left, right):
+    return len(left) * sum(a * b for a, b in zip(left, right)) - sum(left) * sum(right)
+
+
+@pytest.mark.parametrize('command', [
+    'wma:3', 'ma:3,2', 'mavp:2,3,2@close,p', 'boll.upper:5,0', 'tsf:3', 'correl:4@x,y', 'beta:2@x,y',
+])
+@pytest.mark.parametrize('path', ['batch', 'cache', 'append', 'pickle-append'])
+def test_quotient_finishes_with_the_exact_remainder_after_cancellation(command, path):
+    columns, expected = _opposite_overflow_case(command)
+    if path == 'batch':
+        result = DataFrame(columns).exec(command, dtype='float64')
+    elif path == 'cache':
+        result = DataFrame(columns)[command].to_numpy()
+    else:
+        frame = DataFrame({name: rows[:-1] for name, rows in columns.items()})
+        frame[command]
+        if path == 'pickle-append':
+            frame = pickle.loads(pickle.dumps(frame))
+        frame.append({name: rows[-1] for name, rows in columns.items()})
+        result = frame[command].to_numpy()
+    assert_exact(result[-1:], [expected])
+
+
+@pytest.mark.parametrize('command,degree', [
+    ('linearreg:14', 1), ('linearreg:5', 1), ('linearreg_slope:14', 1), ('linearreg_intercept:14', 1),
+    ('tsf:14', 1), ('tsf:3', 1), ('correl:10@close,open', 0),
+])
+def test_statistic_recovery_matches_the_ordinary_result_under_exact_scaling(command, degree):
+    mismatches = 0
+    for seed in range(10):
+        rng = np.random.default_rng(seed)
+        close = 50 + np.cumsum(rng.normal(0, 1, 120))
+        columns = {'close': close, 'open': close + rng.normal(0, 0.5, 120)}
+        ordinary = DataFrame(columns).exec(command, dtype='float64')
+        for power in (1015, 1016, 1017):
+            scaled = {name: np.ldexp(rows, power) for name, rows in columns.items()}
+            recovered = DataFrame(scaled).exec(command, dtype='float64')
+            expected = np.ldexp(ordinary, power * degree)
+            mismatches += np.count_nonzero(~exact_mask(recovered, expected))
+    assert mismatches == 0, f'{command}: {mismatches} rows differ from the scaled ordinary result'
+
+
+def test_linear_regression_angle_restores_the_slope_scale_before_projection():
+    close = np.array([0.25, 0.5, 1.])
+    slope = DataFrame({'close': close}).exec('linearreg_slope:3', dtype='float64')[-1]
+    scaled = DataFrame({'close': np.ldexp(close, 1023)})
+    expected = degrees(np.arctan(np.ldexp(slope, 1023)))
+    assert_exact(scaled.exec('linearreg_angle:3', dtype='float64')[-1:], [expected])
 
 
 def test_window_skew_keeps_a_subnormal_asymmetry_after_overflow():

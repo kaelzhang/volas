@@ -61,6 +61,11 @@ pub(crate) fn scaled(rows: impl Iterator<Item = f64>) -> (Vec<f64>, f64) {
     (rows.iter().map(|x| x / scale).collect(), scale)
 }
 
+/// Whether fitting the rows to a power-of-two scale preserved every input bit.
+pub(crate) fn scaling_preserves_rows(rows: &[f64], fitted: &[f64], scale: f64) -> bool {
+    rows.iter().zip(fitted).all(|(&raw, &scaled)| raw == scaled * scale)
+}
+
 /// The binade of the largest magnitude in a finite input window. For products,
 /// each factor column has its own scale, so the fitted terms and their sum stay
 /// in range even when both operands need much more than 64 bits of headroom.

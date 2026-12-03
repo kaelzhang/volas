@@ -82,7 +82,7 @@ fn linreg_fit_with[G: RowGuard, const BOUNDED: bool]::[G, BOUNDED](data: &[f64],
             if guard.counts(false) {
                 finite &= fitted;
             } else if !fitted {
-                unsafe { out.set(i, linreg_recovery::read(rows, line)) }; // SAFETY: `i < n`, the buffer's length.
+                unsafe { out.set(i, linreg_recovery::read(rows, line, k, sum_x, divisor, project)) }; // SAFETY: `i < n`, the buffer's length.
                 continue;
             }
             project(fit.0, fit.1)
@@ -535,20 +535,21 @@ fn correl_doubted(x: &[f64], y: &[f64], i: usize, period: usize, (kx, ky): (f64,
     if flat(cxx, kx, x, run_x) || flat(cyy, ky, y, run_y) {
         return 0.0;
     }
-    let rows = i + 1 - period..=i;
-    let (xs, sx) = crate::range::scaled(x[rows.clone()].iter().copied());
-    let (ys, sy) = crate::range::scaled(y[rows].iter().copied());
+    let (x, y) = (&x[i + 1 - period..=i], &y[i + 1 - period..=i]);
+    let (xs, sx) = crate::range::scaled(x.iter().copied());
+    let (ys, sy) = crate::range::scaled(y.iter().copied());
     let k = (kx / sx, ky / sy);
-    let [sx_sum, sy_sum, sx_sq, sy_sq] = Csum::of_rows(xs.iter().zip(&ys).map(|(&a, &b)| {
-        let [x, xx] = shifted_terms(a, k.0);
-        let [y, yy] = shifted_terms(b, k.1);
-        [x, y, xx, yy]
-    }));
+    let s = Csum::of_rows(xs.iter().zip(&ys).map(|(&a, &b)| correl_terms(a, b, k)));
     let p = period as f64;
-    let (xx, yy) = (centred(p, (&sx_sum, k.0), (&sx_sum, k.0), &sx_sq), centred(p, (&sy_sum, k.1), (&sy_sum, k.1), &sy_sq));
-    let divisor = Wide::of(p * xx.sqrt() * yy.sqrt()).mul(Wide::of(sx)).mul(Wide::of(sy));
-    let pairs = (i + 1 - period..=i).map(|j| (x[j], y[j]));
-    exact_centered_cross(pairs, p).divided_by(divisor).clamp(-1.0, 1.0)
+    let (xx, yy) = correl_moments(&s, k, p);
+    let value = correl_ratio(correl_cross(&s, k, p), (xx, yy));
+    // A nearly cancelled cross moment can lose terms even on losslessly scaled rows.
+    if value.abs() > f64::EPSILON && crate::range::scaling_preserves_rows(x, &xs, sx) && crate::range::scaling_preserves_rows(y, &ys, sy) {
+        return value;
+    }
+    let norm = |rows: &[f64]| exact_centered_cross(rows.iter().map(|&v| (v, v)), p).words().0.sqrt();
+    let divisor = Wide::of(norm(&xs) * norm(&ys)).mul(Wide::of(sx)).mul(Wide::of(sy));
+    exact_centered_cross(x.iter().copied().zip(y.iter().copied()), p).divided_by(divisor).clamp(-1.0, 1.0)
 }
 
 volas_core::fma_dispatch! {
@@ -846,7 +847,7 @@ pub fn linreg_step(
             LinregLine::Forecast => linreg_point(m, b, p),
         };
         if fit_is_finite(fit) { project(fit.0, fit.1) }
-        else { linreg_recovery::read(rows, line) }
+        else { linreg_recovery::read(rows, line, k, sum_x, divisor, project) }
     };
     sum_d.write_state(&mut next[..2]);
     sum_ad.write_state(&mut next[2..4]);

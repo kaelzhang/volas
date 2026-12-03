@@ -896,7 +896,7 @@ integer explicitly. For CSV's separate boolean option, `index_col=False` and
 The [numeric precision and conversions guide](docs/pandas-numeric-precision.md)
 covers these differences in detail.
 
-- <a name="indicator-arithmetic-at-extreme-magnitudes"></a>[Indicator arithmetic at extreme magnitudes](docs/pandas-numeric-precision.md#indicator-arithmetic-at-extreme-magnitudes)
+- <a name="indicator-arithmetic-at-extreme-magnitudes"></a>[Indicator arithmetic at extreme magnitudes](docs/pandas-numeric-precision.md#indicator-arithmetic-at-extreme-magnitudes), including [power-of-two recovery for linear regression and CORREL](docs/indicator-inputs.md#centred-moments).
 - <a name="integer-overflow-raises"></a>[Checked integer overflow](docs/pandas-numeric-precision.md#integer-overflow-raises)
 - <a name="integer-results-are-exact-float64-math-past-2⁵³-raises"></a>[Exact integer results and float64 limits](docs/pandas-numeric-precision.md#integer-results-are-exact-float64-math-past-2⁵³-raises)
 - <a name="conversions-are-lossless-or-raise"></a>[Lossless dtype conversions](docs/pandas-numeric-precision.md#conversions-are-lossless-or-raise)

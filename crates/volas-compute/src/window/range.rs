@@ -101,7 +101,7 @@ pub(super) fn skew_of(
     // Keep source-order rounding when scaling retained the input bits or
     // the scaled third moment is normal. A rounded-away row can affect a
     // third moment whose only remaining terms are at the subnormal scale.
-    if m3.is_normal() || b.iter().zip(&rows).all(|(&raw, &fitted)| raw == fitted * scale) {
+    if m3.is_normal() || crate::range::scaling_preserves_rows(b, &rows, scale) {
         return read(m2, m3);
     }
     let scale = Wide::of(scale);
