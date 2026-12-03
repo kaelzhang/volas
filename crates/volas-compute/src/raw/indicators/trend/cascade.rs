@@ -454,7 +454,7 @@ pub fn dema_resume(
     state: &[f64; 2],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if from > data.len() { return None; }
+    if from > data.len() || !dema_state_admits(state) { return None; }
     let period = std::num::NonZeroUsize::new(period)?;
     let n = data.len();
     let mut e = [state[0], state[1]];
@@ -483,7 +483,7 @@ pub fn tema_resume(
     state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if from > data.len() { return None; }
+    if from > data.len() || !tema_state_admits(state) { return None; }
     let period = std::num::NonZeroUsize::new(period)?;
     let n = data.len();
     let mut e = [state[0], state[1], state[2]];
@@ -518,7 +518,7 @@ pub fn t3_resume(
     state: &[f64; 6],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if period == 0 || from > data.len() { return None; }
+    if period == 0 || from > data.len() || !t3_state_admits(state) { return None; }
     let t3 = T3::new(period, vfactor);
     let tail = &data[from..];
     let mut e = *state;
@@ -547,6 +547,7 @@ pub fn dema_resume_one(
     let (Ok(st), Ok(e)) = (<[f64; 2]>::try_from(state), <&mut [f64; 2]>::try_from(next)) else {
         return None;
     };
+    if !dema_state_admits(&st) { return None; }
     let x = *data.get(row)?;
     *e = st;
     kernels::ema_cascade_step(e, x, period);
@@ -568,6 +569,7 @@ pub fn tema_resume_one(
     let (Ok(st), Ok(e)) = (<[f64; 3]>::try_from(state), <&mut [f64; 3]>::try_from(next)) else {
         return None;
     };
+    if !tema_state_admits(&st) { return None; }
     let x = *data.get(row)?;
     *e = st;
     kernels::ema_cascade_step(e, x, period);
@@ -590,6 +592,7 @@ pub fn t3_resume_one(
     let (Ok(st), Ok(e)) = (<[f64; 6]>::try_from(state), <&mut [f64; 6]>::try_from(next)) else {
         return None;
     };
+    if !t3_state_admits(&st) { return None; }
     let x = *data.get(row)?;
     *e = st;
     Some(T3::new(period, vfactor).advance(e, x))
@@ -597,7 +600,7 @@ pub fn t3_resume_one(
 
 
 /// TRIMA's two SMA windows `(a, b)` for `period` (see [`trima`]).
-fn trima_windows(period: usize) -> (usize, usize) {
+pub(super) fn trima_windows(period: usize) -> (usize, usize) {
     if period % 2 == 1 {
         let m = period.div_ceil(2);
         (m, m)
@@ -708,11 +711,11 @@ pub fn trima_state(data: &[f64], period: usize, origin: usize) -> Option<Vec<f64
 }
 
 #[doc(hidden)]
-pub fn dema_state_admits(state: &[f64]) -> bool { state.len() == 2 }
+pub fn dema_state_admits(state: &[f64]) -> bool { state.len() == 2 && state.iter().all(|w| w.is_finite()) }
 #[doc(hidden)]
-pub fn tema_state_admits(state: &[f64]) -> bool { state.len() == 3 }
+pub fn tema_state_admits(state: &[f64]) -> bool { state.len() == 3 && state.iter().all(|w| w.is_finite()) }
 #[doc(hidden)]
-pub fn t3_state_admits(state: &[f64]) -> bool { state.len() == 6 }
+pub fn t3_state_admits(state: &[f64]) -> bool { state.len() == 6 && state.iter().all(|w| w.is_finite()) }
 #[doc(hidden)]
 pub fn trima_state_admits(period: usize, state: &[f64]) -> bool {
     super::MaStage::new(period, 5).is_some_and(|stage| stage.admits_state(state))

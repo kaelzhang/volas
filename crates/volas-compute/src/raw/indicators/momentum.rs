@@ -616,7 +616,7 @@ pub fn ultosc_step(
     let term = |j: usize| ultosc_term(high, low, close, j + 1);
     let mut slides = [Slide::<2>::at(0); 3];
     for (k, slide) in slides.iter_mut().enumerate() {
-        *slide = Slide::from_state(&state[k * S..(k + 1) * S])?;
+        *slide = Slide::from_state_for(Order::AddReadDrop, periods[k], &state[k * S..(k + 1) * S])?;
         if let Some(j) = row.checked_sub(1) {
             *slide = slide.counting(Order::AddReadDrop, periods[k], j, |i| all_finite(term(i)).1)?;
         }
@@ -714,9 +714,15 @@ pub fn mom_complete(data: &[f64], period: usize) -> Vec<f64> { Momentum::Mom.ser
 pub fn rocp_complete(data: &[f64], period: usize) -> Vec<f64> { Momentum::Rocp.series_with(data, period, true) }
 
 #[doc(hidden)]
-pub fn ultosc_state_admits(state: &[f64]) -> bool {
+pub fn ultosc_state_admits(periods: [usize; 3], state: &[f64]) -> bool {
     const S: usize = Slide::<2>::STATE;
-    state.len() == 3 * S && state.chunks_exact(S).all(|w| Slide::<2>::from_state(w).is_some())
+    state.len() == 3 * S
+        && state
+            .chunks_exact(S)
+            .zip(periods)
+            .all(|(w, p)| Slide::<2>::from_state_for(Order::AddReadDrop, p, w).is_some())
 }
 #[doc(hidden)]
-pub fn imi_state_admits(state: &[f64]) -> bool { Slide::<2>::from_state(state).is_some() }
+pub fn imi_state_admits(period: usize, state: &[f64]) -> bool {
+    Slide::<2>::from_state_for(Order::AddReadDrop, period, state).is_some()
+}

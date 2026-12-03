@@ -112,7 +112,7 @@ pub fn crsi_final_state(close: &[f64], rp: usize, sp: usize, rank: usize) -> Opt
 /// One allocation-free row of CRSI. The rank reads the preceding `rank` one-bar
 /// returns; their comparisons and arithmetic order are the full kernel's.
 pub fn crsi_resume_one(close: &[f64], rp: usize, sp: usize, rank: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    if rp == 0 || sp == 0 || rank == 0 || state.len() != STREAK + 1 || next.len() != STREAK + 1 || row <= rank || row >= close.len() { return None; }
+    if rp == 0 || sp == 0 || rank == 0 || !crsi_state_admits(state) || next.len() != STREAK + 1 || row <= rank || row >= close.len() { return None; }
     let streak = streak_next(close[row - 1], close[row], state[STREAK]);
     let mut words = [0.0; STREAK + 1];
     let price_rsi = rsi_resume_one(close, rp, row, &state[..RSI_STATE], &mut words[..RSI_STATE])?;
@@ -148,12 +148,10 @@ fn count_wide_ratios(close: &[f64], row: usize, rank: usize, current: f64, histo
 
 /// Append CRSI's new rows and return the same state.
 pub fn crsi_resume(close: &[f64], rp: usize, sp: usize, rank: usize, from: usize, state: &[f64], out: &mut Vec<f64>) -> Option<Vec<f64>> {
-    if rp == 0 || sp == 0 || rank == 0 || from <= rank || from > close.len() || state.len() != STREAK + 1 {
+    if rp == 0 || sp == 0 || rank == 0 || from <= rank || from > close.len() || !crsi_state_admits(state) {
         return None;
     }
     if from == close.len() {
-        crate::raw::indicators::oscillators::admit_rsi_state(&state[..RSI_STATE])?;
-        crate::raw::indicators::oscillators::admit_rsi_state(&state[RSI_STATE..STREAK])?;
         return Some(state.to_vec());
     }
     let mut prev = state.to_vec();
@@ -172,6 +170,8 @@ pub fn crsi_state_admits(state: &[f64]) -> bool {
     state.len() == STREAK + 1
         && crate::raw::indicators::oscillators::admit_rsi_state(&state[..RSI_STATE]).is_some()
         && crate::raw::indicators::oscillators::admit_rsi_state(&state[RSI_STATE..STREAK]).is_some()
+        && state[STREAK].is_finite()
+        && state[STREAK].fract() == 0.0
 }
 
 #[cfg(test)]

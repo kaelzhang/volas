@@ -1,7 +1,7 @@
 //! The generic moving-average stage: finite sums and recursive kernels share one
 //! compositional interface. Recursive warm-up retains only the seed window; after
 //! seeding, the existing kernel resumes over a fixed complete tail.
-use crate::guard::{ring_push, state_after, Slide};
+use crate::guard::{ring_push, state_after, Order, Slide};
 use crate::raw::kernels;
 use super::generic::{FiniteKind, MaKind, RecursiveKind};
 use super::ma::{wma_initial, wma_row, WMA_STATE};
@@ -30,10 +30,6 @@ impl MaStage {
 
     /// An EMA stage with the shared complete-input rule.
     pub fn ema(period: usize) -> Self { Self { period, kind: MaKind::Recursive(RecursiveKind::Ema) } }
-
-    pub(in crate::raw::indicators) fn admit_ema_count(&self, count: f64) -> Option<usize> {
-        RecursiveKind::Ema.seen(self.period, count)
-    }
 
     /// The batch kernel publishes the exact states used by `step`, including
     /// partially seeded recursive stages.
@@ -151,6 +147,9 @@ impl MaStage {
         if self.period == 0 || own.len() != len || next.len() != len || tail.len() != self.carried_inputs() {
             return None;
         }
+        if !self.admits_own(own) || !tail.iter().all(|w| w.is_finite()) {
+            return None;
+        }
         let seen = kind.seen(self.period, own[0])?;
         kind.advance(self.period, seen, own, StepRows::Contiguous(tail), next)
     }
@@ -189,10 +188,7 @@ impl MaStage {
     #[inline(never)]
     pub fn admits_own(&self, own: &[f64]) -> bool {
         let MaKind::Recursive(kind) = self.kind else { return false };
-        own.len() == 1 + kind.kernel_len()
-            && kind.seen(self.period, own[0]).is_some_and(|seen| {
-                seen < kind.seed_len(self.period) || kind.admits_kernel(&own[1..])
-            })
+        kind.admit_own(self.period, own).is_some()
     }
 
     /// Validate the carried words of a standalone moving-average stage.
@@ -202,11 +198,18 @@ impl MaStage {
     pub fn admits_state(&self, state: &[f64]) -> bool {
         if self.period == 0 || state.len() != self.state_len() { return false; }
         match self.kind {
-            MaKind::Finite(FiniteKind::Sma) => Slide::<1>::from_state(state).is_some(),
-            MaKind::Finite(FiniteKind::Wma) => super::ma::read_wma_state(state).is_some(),
-            MaKind::Finite(FiniteKind::Trima) => state.chunks_exact(kernels::SMA_STATE)
-                .all(|words| Slide::<1>::from_state(words).is_some()),
-            MaKind::Recursive(kind) => self.admits_own(&state[..1 + kind.kernel_len()]),
+            MaKind::Finite(FiniteKind::Sma) => Slide::<1>::from_state_for(Order::AddDrop, self.period, state).is_some(),
+            MaKind::Finite(FiniteKind::Wma) => super::ma::read_wma_state(self.period, state).is_some(),
+            MaKind::Finite(FiniteKind::Trima) => {
+                let (a, b) = super::trima_windows(self.period);
+                state.chunks_exact(kernels::SMA_STATE)
+                    .zip([a, b, a])
+                    .all(|(words, p)| Slide::<1>::from_state_for(Order::AddDrop, p, words).is_some())
+            }
+            MaKind::Recursive(kind) => {
+                let (own, tail) = state.split_at(1 + kind.kernel_len());
+                kind.admit_own_and_tail(self.period, own, tail).is_some()
+            }
         }
     }
 
@@ -306,19 +309,45 @@ impl RecursiveKind {
         self == Self::Mama || self.lookback(period) <= rows
     }
 
+    fn admit_own(self, period: usize, own: &[f64]) -> Option<usize> {
+        if period == 0 || own.len() != 1 + self.kernel_len() {
+            return None;
+        }
+        let seen = self.seen(period, own[0])?;
+        let kernel_ok = if seen < self.seed_len(period) {
+            own[1..].iter().all(|&w| w == 0.0)
+        } else {
+            self.admits_kernel(&own[1..])
+        };
+        kernel_ok.then_some(seen)
+    }
+
+    fn admit_own_and_tail(self, period: usize, own: &[f64], tail: &[f64]) -> Option<usize> {
+        let seen = self.admit_own(period, own)?;
+        let seed = self.seed_len(period);
+        debug_assert_eq!(tail.len(), seed + 1);
+        let tail_ok = if seen < seed {
+            let leading = tail.len() - seen;
+            tail[..leading].iter().all(|&w| w == 0.0) && tail[leading..].iter().all(|w| w.is_finite())
+        } else {
+            tail.iter().all(|w| w.is_finite())
+        };
+        tail_ok.then_some(seen)
+    }
+
     // [complete count (saturated), kernel..., complete tail + newest scratch].
     // The seed uses exactly the same rows and kernels as generic_ma. NaN stage
     // inputs are skipped, matching ma_typed's complete-row evaluation.
     fn step_then<T>(self, p: usize, x: f64, state: &[f64], next: &mut [f64],
                     then: impl FnOnce(f64) -> Option<T>) -> Option<T> {
-        let seen = self.seen(p, state[0])?;
+        let head_len = 1 + self.kernel_len();
+        let (own, prior) = state.split_at(head_len);
+        let seen = self.admit_own_and_tail(p, own, prior)?;
         if crate::missing::is_missing(x) {
             let result = then(f64::NAN)?;
             next.copy_from_slice(state);
             return Some(result);
         }
-        let head_len = 1 + self.kernel_len();
-        let (own, prior) = state.split_at(head_len);
         let mut words = [0.0; 1 + crate::raw::indicators::MAMA_STATE_LEN];
         let staged = &mut words[..head_len];
         let value = self.advance(p, seen, own, StepRows::Append(&prior[1..], x), staged)?;

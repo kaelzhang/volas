@@ -747,6 +747,28 @@ impl<const N: usize> Scaled<N> {
     /// [`Scaled::WORDS`] words, with scale 0 for plain words or 1 for lowered words.
     pub(crate) fn from_state(state: &[f64]) -> Option<Self> {
         let words = *state.first_chunk::<N>()?;
+        if words.iter().any(|w| !w.is_finite()) {
+            return None;
+        }
+        match *state.get(N)? {
+            0.0 => Some(Scaled::plain(words)),
+            1.0 => Some(Scaled::lowered(words)),
+            _ => None,
+        }
+    }
+
+    /// [`from_state`](Self::from_state) for non-negative carried quantities (Wilder DM/TR,
+    /// RSI gains/losses).
+    pub(crate) fn from_nonneg_state(state: &[f64]) -> Option<Self> {
+        let scaled = Self::from_state(state)?;
+        scaled.words.iter().all(|&w| w >= 0.0).then_some(scaled)
+    }
+
+    /// [`from_state`](Self::from_state) for cumulative lines whose per-bar ratio can
+    /// legitimately divide by zero (PVT at `prev_close == 0.0`), leaving IEEE `NaN`/`±inf`
+    /// in the running total while the scale flag remains `0.0` or `1.0`.
+    pub(crate) fn from_state_unbounded(state: &[f64]) -> Option<Self> {
+        let words = *state.first_chunk::<N>()?;
         match *state.get(N)? {
             0.0 => Some(Scaled::plain(words)),
             1.0 => Some(Scaled::lowered(words)),

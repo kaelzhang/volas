@@ -631,6 +631,9 @@ impl TrendModeRun {
         let &[days, prev_phase, sine, lead] = &state[off..] else { return None };
         // the days since the last crossing: a count the run's counter holds
         let days = crate::guard::decode_state_count(days).and_then(|days| i32::try_from(days).ok())?;
+        if !prev_phase.is_finite() || !(-1.0..=1.0).contains(&sine) || !(-1.0..=1.0).contains(&lead) {
+            return None;
+        }
         let mode = TrendMode { days_in_trend: days, prev_phase, sine, lead };
         Some(TrendModeRun { core, dc, itrend, mode })
     }
@@ -830,7 +833,9 @@ impl MamaState {
 
     fn read(tail: &[f64]) -> Option<Self> {
         let &[mama, fama, phase, scale] = tail else { return None; };
-        if !matches!(scale, -64.0 | 0.0 | 64.0) { return None; }
+        if !mama.is_finite() || !fama.is_finite() || !phase.is_finite() || !matches!(scale, -64.0 | 0.0 | 64.0) {
+            return None;
+        }
         Some(Self { mama, fama, phase, scale: scale as i32 })
     }
 }
@@ -885,8 +890,8 @@ fn mama_continue(
 pub fn mama_resume_one(price: &[f64], fast: f64, slow: f64, fama_line: bool, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
     if state.len() != MAMA_STATE_LEN || next.len() != MAMA_STATE_LEN || row >= price.len() { return None; }
     let mut core = ht_core_resume_setup(state, row, price.len(), PERIOD_START, MamaState::WORDS)?;
-    let bar = core.step(price, row);
     let mut average = MamaState::read(&state[CORE_STATE_LEN..])?;
+    let bar = core.step(price, row);
     mama_step::<true, true>(&bar, price[row], fast, slow, &mut average);
     core.write_state(&mut next[..CORE_STATE_LEN]);
     next[CORE_STATE_LEN..].copy_from_slice(&average.words());

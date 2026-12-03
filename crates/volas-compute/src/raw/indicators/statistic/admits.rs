@@ -1,20 +1,18 @@
 //! Carried-state decoders for the rolling regression and dispersion kernels.
 
-use crate::accum::Csum;
-use crate::guard::{decode_state_count, Slide};
+use crate::guard::{Order, Slide};
 
 #[doc(hidden)]
-pub fn linreg_state_admits(state: &[f64]) -> bool {
-    state.len() == super::LINREG_STATE
-        && Csum::from_state(&state[..2]).is_some()
-        && Csum::from_state(&state[2..4]).is_some()
-        && decode_state_count(state[4]).is_some()
-        && decode_state_count(state[5]).is_some()
-        && decode_state_count(state[6]).is_some()
+pub fn linreg_state_admits(period: usize, state: &[f64]) -> bool {
+    super::read_linreg_state(period, state).is_some()
 }
 
 #[doc(hidden)]
-pub fn var_state_admits(state: &[f64]) -> bool { Slide::<2>::from_state(state).is_some() }
+pub fn var_state_admits(period: usize, state: &[f64]) -> bool {
+    Slide::<2>::from_state_for(Order::AddReadDrop, period, state).is_some()
+}
 
 #[doc(hidden)]
-pub fn correl_state_admits(state: &[f64]) -> bool { Slide::<5>::from_state(state).is_some() }
+pub fn correl_state_admits(period: usize, state: &[f64]) -> bool {
+    Slide::<5>::from_state_for(Order::DropAdd, period, state).is_some()
+}
