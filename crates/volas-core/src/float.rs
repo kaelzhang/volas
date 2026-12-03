@@ -43,6 +43,53 @@ pub fn exponent(x: f64) -> i32 {
     ((x.to_bits() >> 52) & 0x7ff) as i32 - 1023
 }
 
+/// A statistic's binary units, chosen from the largest finite observation.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct BinaryScale(i32);
+
+impl BinaryScale {
+    pub fn of(values: impl Iterator<Item = f64>) -> Self {
+        let max = values.filter(|x| x.is_finite()).fold(0.0_f64, |max, x| max.max(x.abs()));
+        Self(if max == 0.0 { 0 } else { exponent(max).max(-1022) })
+    }
+
+    /// Scale a row only when the conversion keeps every bit. Missing rows
+    /// pass through for consumers that apply their own pairwise mask.
+    pub fn normalize(self, value: f64) -> Option<f64> {
+        if !value.is_finite() {
+            return Some(value);
+        }
+        let scaled = shift(value, -self.0);
+        (shift(scaled, self.0) == value).then_some(scaled)
+    }
+
+    pub fn restore(self, value: f64, degree: i32) -> f64 {
+        Wide::new(value, self.0 * degree).value()
+    }
+
+    pub fn product(self, other: Self) -> Self {
+        Self(self.0 + other.0)
+    }
+}
+
+/// Paired rows in independent binary units.
+#[doc(hidden)]
+pub struct NormalizedPairs {
+    pub rows: Vec<(f64, f64)>,
+    pub scales: [BinaryScale; 2],
+}
+
+impl NormalizedPairs {
+    pub fn new(rows: impl Iterator<Item = (f64, f64)> + Clone) -> Option<Self> {
+        let x = BinaryScale::of(rows.clone().map(|(x, _)| x));
+        let y = BinaryScale::of(rows.clone().map(|(_, y)| y));
+        let rows = rows.map(|(a, b)| Some((x.normalize(a)?, y.normalize(b)?)))
+            .collect::<Option<_>>()?;
+        Some(Self { rows, scales: [x, y] })
+    }
+}
+
 mod partials;
 use partials::Partials;
 
@@ -60,7 +107,7 @@ pub struct Exact {
     /// The sum of the non-finite terms (`0` when there are none).
     special: f64,
     /// Present after the first overflowing addition, even if it sums to zero.
-    wide: Option<Vec<Wide>>,
+    wide: Option<Box<Partials<Wide>>>,
 }
 
 impl Exact {
@@ -73,7 +120,7 @@ impl Exact {
         if let Some(partials) = &mut self.wide {
             grow_wide(partials, Wide::of(x));
         } else if let Err(words) = self.grow(x) {
-            let mut partials = Vec::new();
+            let mut partials = Box::<Partials<Wide>>::default();
             for w in words {
                 grow_wide(&mut partials, Wide::of(w));
             }
@@ -189,7 +236,7 @@ impl Exact {
 
 /// A significand and a separate binary exponent. Finite nonzero
 /// significands are normalized to magnitude [1, 2).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Wide {
     significand: f64,
     power: i32,
@@ -308,11 +355,68 @@ pub fn wide_mean(terms: impl Iterator<Item = Wide>, n: usize) -> f64 {
     wide_average(terms, n).value()
 }
 
+/// Exact sum of signed products with separate binary exponents. Adding the
+/// negative of an observation removes its terms even after a larger term has
+/// passed through the sum. Common expansions stay in inline storage.
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct WideSum(Partials<Wide>);
+
+impl WideSum {
+    pub fn of(value: f64) -> Self {
+        let mut sum = Self::default();
+        sum.add(Wide::of(value));
+        sum
+    }
+
+    #[inline]
+    pub fn add(&mut self, value: Wide) {
+        grow_wide(&mut self.0, value);
+    }
+
+    pub fn add_float_product(&mut self, a: Wide, b: Wide) {
+        let high = a.significand * b.significand;
+        let low = a.significand.mul_add(b.significand, -high);
+        let power = a.power + b.power;
+        self.add(Wide::new(high, power));
+        self.add(Wide::new(low, power));
+    }
+
+    /// Accumulate `factor * other` without rounding the other sum.
+    pub fn add_scaled(&mut self, other: &Self, factor: f64) {
+        let factor = Wide::of(factor);
+        for &word in &*other.0 {
+            self.add_float_product(word, factor);
+        }
+    }
+
+    pub fn scaled(&self, factor: f64) -> Self {
+        let mut result = Self::default();
+        result.add_scaled(self, factor);
+        result
+    }
+
+    pub fn add_product(&mut self, a: &Self, b: &Self, sign: f64) {
+        for &left in &*a.0 {
+            let left = Wide::new(left.significand * sign, left.power);
+            for &right in &*b.0 {
+                self.add_float_product(left, right);
+            }
+        }
+    }
+
+    pub fn mean(&self, count: usize) -> Wide {
+        let power = expansion_power(&self.0);
+        let (hi, lo) = normalized_words(self.0.iter().map(|word| word.at(power)));
+        Wide::new(mean_of_words(two_sum(hi, lo), count as f64), power)
+    }
+}
+
 /// Keep the exponent of the expansion's result for a later product or quotient.
 #[cold]
 #[inline(never)]
 pub fn wide_average(terms: impl Iterator<Item = Wide>, n: usize) -> Wide {
-    let mut partials: Vec<Wide> = Vec::new();
+    let mut partials = Partials::<Wide>::default();
     let mut special = 0.0;
     for term in terms {
         if !term.significand.is_finite() {
@@ -329,7 +433,7 @@ pub fn wide_average(terms: impl Iterator<Item = Wide>, n: usize) -> Wide {
     Wide::new(mean_of_words(two_sum(hi, lo), n as f64), power)
 }
 
-fn grow_wide(partials: &mut Vec<Wide>, mut term: Wide) {
+fn grow_wide(partials: &mut Partials<Wide>, mut term: Wide) {
     if term.is_zero() { return; }
     let mut len = 0;
     for i in 0..partials.len() {

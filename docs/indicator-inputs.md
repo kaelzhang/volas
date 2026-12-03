@@ -251,16 +251,26 @@ deviation product's exponent and divides the accumulated result by the degrees o
 freedom before restoring float64. Whole-column variance and covariance skip NaN and
 return NaN when a retained input is infinite.
 
-Directive windows recover when the product used to centre a moment overflows, even
-if the accumulated sums fit in float64. Two identical nonconstant return series
-still have beta `1`. Rolling and expanding covariance can also recover an oversized
-sum of deviation products. Rolling, expanding and whole-column correlations retain
-the exponents of the deviations and their products when the ordinary moments leave
-their useful range.
-The cross products can underflow while both variances are normal.
+Directive windows recover when the product used to centre a moment overflows,
+even if the accumulated sums fit in float64. Two identical nonconstant return
+series still have beta `1`. Rolling and expanding variance, standard deviation
+and standard error use the same exact centered difference on scaled rows.
+Whole-column and window covariance and correlation use the same cross-sum
+recovery threshold, including cancellation to zero. They use separate binary
+units for each side before retaining the individual product exponents. The cross
+products can underflow while both variances are normal.
+
+For long rolling and expanding windows, skewness, kurtosis, covariance and
+correlation update removable power or product sums in one pass. Median, quantile,
+rank, mode and mean absolute deviation maintain an ordered multiset with
+logarithmic updates and queries. These statistics incorporate only present rows,
+including both sides of each retained pair for covariance and correlation.
 Exponentially weighted moments retain the scale of a
 decaying second moment and of new terms whose tiny weight would underflow their
-deviation product. Recursive EWM means also carry contributions at the wider scale
+deviation product. EWM moments recover in binary units using the same
+recurrence where those units can hold the rows and state. Otherwise the carried
+means, deviations, moments and weights keep their own exponents.
+Recursive EWM means also carry contributions at the wider scale
 for these weights. EWM variance and covariance round at the output, including to
 signed zero below half the smallest subnormal. Standard deviation takes the square
 root before that rounding, and correlation uses the retained moments directly.
