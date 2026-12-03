@@ -125,7 +125,7 @@ pub(crate) fn resume_rows(continuation: &crate::types::Continuation) -> (usize, 
             let inputs = operand_lookback(&cmd.series);
             (kernel_rows.saturating_add(inputs), inputs)
         }
-        Continuation::Chain(p) => (p.frame_span, p.frame_span),
+        Continuation::Chain(p) => (p.frame_span, p.input_span),
         Continuation::None => (0, 0),
     }
 }
@@ -401,7 +401,13 @@ mod resume_frame_reach_tests {
         assert_eq!(window.resume, 200, "a window resume still reads its outgoing row");
         let chain = reach(&parse("ma:3@(hhv:12-ema:3)").unwrap());
         assert_eq!(chain.resume, 14, "the outgoing operand also needs its own lookback");
+        assert_eq!(parse("ma:3@(hhv:12-ema:3)").unwrap().resume_inputs(), 11);
         let nested = reach(&parse("ema:5@(ma:200)").unwrap());
         assert_eq!(nested.resume, 200, "the inner window still reads its outgoing row");
+        assert_eq!(parse("ema:5@(ma:200)").unwrap().resume_inputs(), 0);
+        let sum = parse("ema:3+wma:600").unwrap();
+        assert_eq!((sum.resume_rows(), sum.resume_inputs()), (600, 0));
+        let mixed = parse("ema:3+wma:600+hhv:100@close").unwrap();
+        assert_eq!((mixed.resume_rows(), mixed.resume_inputs()), (600, 99));
     }
 }

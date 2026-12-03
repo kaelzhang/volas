@@ -65,11 +65,15 @@ pub(crate) fn plan(node: &BoundNode) -> Continuation {
     if !nodes.is_empty() && !own_only {
         let top = substitute(node, &nodes);
         // Outputs of stateful children come from their rings. Each remaining operand
-        // needs its warm-up before the oldest row its consumer's kernel still reads.
-        let mut frame_span = lookback_node(&top);
+        // needs its warm-up before the oldest row its consumer's kernel still reads;
+        // `input_span` is the minimum when finite-window nodes read their carried tails.
+        let top_lookback = lookback_node(&top);
+        let mut frame_span = top_lookback;
+        let mut input_span = top_lookback;
         let prepared = (0..nodes.len()).map(|k| {
             let own = Ast::bound(own_node(&nodes, k));
             frame_span = frame_span.max(own.resume_rows());
+            input_span = input_span.max(own.resume_inputs());
             own
         }).collect();
         return Continuation::Chain(ChainPlan {
@@ -78,6 +82,7 @@ pub(crate) fn plan(node: &BoundNode) -> Continuation {
             span: crate::lookback::warm_span(lookback_node(node)),
             integer_result: integer_result(node),
             frame_span,
+            input_span,
         });
     }
     if let Some(c) = as_command(node).filter(|c| resume_of(c) != Resume::Recompute) {
@@ -256,7 +261,7 @@ pub(super) fn resume(
         return None;
     }
     let (new, held) = (end - from, from.min(l));
-    let needed = plan.frame_span.min((df.origin() + from).saturating_sub(since));
+    let needed = plan.input_span.min((df.origin() + from).saturating_sub(since));
     if held < needed { return None; }
     let win = df.slice_data(from - held, end);
     let mut slots = Vec::with_capacity(plan.nodes.len());

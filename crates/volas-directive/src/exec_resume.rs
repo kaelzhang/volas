@@ -21,7 +21,7 @@ use crate::types::{Ast, Bound, BoundNode, Command, Node};
 
 mod chain;
 pub(crate) use chain::plan;
-mod history;
+pub(crate) mod history;
 mod initial_state;
 mod mavp;
 pub(crate) mod prefix;
@@ -35,7 +35,7 @@ mod window;
 #[cfg(test)]
 mod sweep_tests;
 
-pub use history::{admits_checkpoint, capture, checkpoint, checkpoint_raw_columns, checkpoints, replay, replay_live};
+pub use history::{admits_checkpoint, capture, checkpoint, checkpoint_raw_columns, checkpoints, replay, replay_live, replay_raw};
 pub use initial_state::initial_state;
 pub use resume::execute_resume;
 pub use scalar::{execute_resume_step, ResumeScratch};

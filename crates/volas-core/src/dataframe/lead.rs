@@ -207,7 +207,12 @@ impl DataFrame {
         let own = wanted.min(start);
         let held = self.lead.as_ref().map_or(0, Lead::len);
         let older = (wanted - own).min(held);
-        if own + older == 0 {
+        let raw_older = if own + older < wanted {
+            self.raw_checkpoint_lead_rows(self.origin - held, wanted - own - older)
+        } else {
+            0
+        };
+        if own + older + raw_older == 0 {
             return None;
         }
         let data_count = self.width().saturating_sub(computed.len());
@@ -219,12 +224,12 @@ impl DataFrame {
                 || !computed.contains_key(self.names[i].as_str())
         };
         let name_to_idx = Arc::clone(&self.name_to_idx);
-        if older == 0 && 2 * own >= self.height {
+        if older == 0 && raw_older == 0 && 2 * own >= self.height {
             // most of this frame's rows: share its buffers rather than copy them
             let columns = self.columns.iter().enumerate().map(|(i, c)| data(i).then(|| c.clone())).collect();
             return Some(Lead { name_to_idx, columns, height: self.height, from: start - own, to: start });
         }
-        if older == 0 && data_count > 1
+        if older == 0 && raw_older == 0 && data_count > 1
             && self.columns.iter().all(|col| matches!(col, Column { data: ColumnData::F64(_) }))
         {
             // One bounded copy for the raw float lead, not a separate Vec and Arc
@@ -248,6 +253,7 @@ impl DataFrame {
             }).collect();
             return Some(Lead { name_to_idx, columns, height: own, from: 0, to: own });
         }
+        let before_held = self.origin - held;
         let columns = self
             .columns
             .iter()
@@ -255,15 +261,22 @@ impl DataFrame {
             .map(|(i, col)| {
                 data(i).then(|| {
                     let own_rows = col.slice(start - own, start);
-                    match &self.lead {
+                    let with_lead = match &self.lead {
                         Some(lead) if older > 0 => lead.tail(&self.names[i], older, col.dtype()).join_lossless(&own_rows)
                             .expect("checked when the column was written"),
                         _ => own_rows,
+                    };
+                    if raw_older > 0 {
+                        self.raw_checkpoint_prefix(&self.names[i], before_held - raw_older, before_held, with_lead.dtype())
+                            .join_lossless(&with_lead)
+                            .expect("checked when the column was written")
+                    } else {
+                        with_lead
                     }
                 })
             })
             .collect();
-        let len = own + older;
+        let len = own + older + raw_older;
         Some(Lead { name_to_idx, columns, height: len, from: 0, to: len })
     }
 
@@ -361,6 +374,56 @@ impl DataFrame {
             let (_, held) = point.raw.iter().find(|(input, _)| input == name)?;
             Some((cached.as_ref(), held))
         })
+    }
+
+    /// Extra rows before `before_held` available from retained raw warm-up checkpoints
+    /// when a selection advances past a raw checkpoint into a state checkpoint whose lead
+    /// reaches past `self.lead`.
+    #[cold]
+    fn raw_checkpoint_lead_rows(&self, before_held: usize, missing: usize) -> usize {
+        self.computed
+            .values()
+            .filter_map(|m| m.checkpoint.as_ref())
+            .filter(|cp| cp.state.is_none())
+            .filter_map(|cp| {
+                let raw_len = cp.raw.first()?.1.len();
+                let raw_end = cp.at + 1;
+                let raw_start = raw_end.checked_sub(raw_len)?;
+                (raw_end >= before_held && raw_start < before_held)
+                    .then(|| (before_held - raw_start).min(missing))
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[cold]
+    fn raw_checkpoint_prefix(&self, name: &str, need_from: usize, before_held: usize, dtype: crate::DType) -> Column {
+        let best = self
+            .computed
+            .values()
+            .filter_map(|m| m.checkpoint.as_ref())
+            .filter(|cp| cp.state.is_none())
+            .filter_map(|cp| {
+                let (_, held) = cp.raw.iter().find(|(input, _)| input == name)?;
+                let raw_end = cp.at + 1;
+                let raw_start = raw_end.checked_sub(held.len())?;
+                (raw_end >= before_held && raw_start < before_held).then_some((raw_start, held))
+            })
+            .min_by_key(|&(raw_start, _)| raw_start);
+        match best {
+            Some((raw_start, held)) => {
+                let take_from = need_from.max(raw_start);
+                let tail = held.slice(take_from - raw_start, before_held - raw_start);
+                if take_from > need_from {
+                    let mut padded = Column::na_of(tail.dtype(), take_from - need_from);
+                    padded.append(&tail).expect("same dtype");
+                    padded
+                } else {
+                    tail
+                }
+            }
+            None => Column::na_of(dtype, before_held - need_from),
+        }
     }
 
     /// How many data rows before row 0 this frame keeps in its lead (see the module docs).
