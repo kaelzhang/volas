@@ -749,8 +749,7 @@ pub fn mavp_period(value: f64, min_period: usize, max_period: usize) -> Option<u
     if missing::is_missing(value) || min_period > max_period {
         return None; // limits out of order hold no period
     }
-    let limit = |p: usize| i64::try_from(p).unwrap_or(i64::MAX);
-    Some((value as i64).clamp(limit(min_period), limit(max_period)) as usize)
+    Some((value as usize).clamp(min_period, max_period))
 }
 
 /// [`ma`]'s state after the rows of `close` (row 0 at absolute position `origin`) —

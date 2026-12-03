@@ -32,6 +32,7 @@ macro_rules! ht_pass {
 /// Serialized MAMA kernel words, owned by the Hilbert family.
 pub const MAMA_STATE_LEN: usize = CORE_STATE_LEN + MamaState::WORDS;
 pub(crate) const MAMA_LOOKBACK: usize = LB_PERIOD;
+use crate::range::decay::{DecayScale, Magnitude};
 use crate::raw::smoothing::Weighted;
 
 /// `HT_DCPERIOD`: the smoothed dominant-cycle period.
@@ -703,6 +704,27 @@ pub fn mama_state(price: &[f64], fast_limit: f64, slow_limit: f64) -> Option<Vec
     mama_final_state(price, fast_limit, slow_limit)
 }
 
+/// Dimensionless adaptive smoothing factor `alpha` from the Hilbert core's
+/// `q1 / i1` ratio and previous phase; never depends on the price scale.
+#[inline(always)]
+fn mama_alpha(b: &HtBar, fast_limit: f64, slow_limit: f64, prev_phase: &mut f64) -> f64 {
+    let phase = if b.i1 != 0.0 {
+        (b.q1 / b.i1).atan() * RAD2DEG
+    } else {
+        0.0
+    };
+    let mut delta = *prev_phase - phase;
+    *prev_phase = phase;
+    if delta < 1.0 {
+        delta = 1.0;
+    }
+    if delta > 1.0 {
+        (fast_limit / delta).max(slow_limit)
+    } else {
+        fast_limit
+    }
+}
+
 /// Advance the MAMA/FAMA recurrence by one bar (the verbatim body of [`mama`]'s
 /// loop), mutating `mama`/`fama`/`prev_phase`. Shared by the full compute,
 /// `*_final_state`, and the resume so continuation is bit-identical.
@@ -714,21 +736,7 @@ fn mama_step<const CAREFUL: bool, const FOLLOW: bool>(
     slow_limit: f64,
     average: &mut MamaState,
 ) {
-    let phase = if b.i1 != 0.0 {
-        (b.q1 / b.i1).atan() * RAD2DEG
-    } else {
-        0.0
-    };
-    let mut delta = average.phase - phase;
-    average.phase = phase;
-    if delta < 1.0 {
-        delta = 1.0;
-    }
-    let alpha = if delta > 1.0 {
-        (fast_limit / delta).max(slow_limit)
-    } else {
-        fast_limit
-    };
+    let alpha = mama_alpha(b, fast_limit, slow_limit, &mut average.phase);
     if CAREFUL {
         average.rescale(price_today, b.lowered);
     }
@@ -736,6 +744,52 @@ fn mama_step<const CAREFUL: bool, const FOLLOW: bool>(
     average.mama = Weighted::new(alpha).plain(average.mama, price);
     if FOLLOW {
         average.fama = Weighted::new(0.5 * alpha).plain(average.fama, average.mama);
+    }
+}
+
+/// Advance `average.mama` under `scale` while keeping the Hilbert core in raw
+/// price units and `fama` in plain units so their slower decays (`0.8^t` and
+/// `0.75^t`) neither overflow nor hold back `mama`'s `DecayScale`.
+fn mama_step_scaled(
+    b: &HtBar,
+    price_today: f64,
+    fast_limit: f64,
+    slow_limit: f64,
+    average: &mut MamaState,
+    scale: &mut DecayScale,
+) -> f64 {
+    let alpha = mama_alpha(b, fast_limit, slow_limit, &mut average.phase);
+    let carried = if *scale == DecayScale::PLAIN {
+        Magnitude::of(DecayScale::PLAIN.convert_shifted(average.mama, average.scale))
+    } else {
+        Magnitude::of(average.mama)
+    };
+    let desired = scale.for_step(carried, Magnitude::of(price_today));
+    if desired == DecayScale::PLAIN {
+        if *scale != DecayScale::PLAIN {
+            average.mama = DecayScale::PLAIN.convert(average.mama, *scale);
+            *scale = DecayScale::PLAIN;
+        }
+        average.rescale(price_today, b.lowered);
+        let price = volas_core::float::shift(price_today, -average.scale);
+        average.mama = Weighted::new(alpha).plain(average.mama, price);
+        average.fama = Weighted::new(0.5 * alpha).plain(average.fama, average.mama);
+        average.value(false)
+    } else {
+        if *scale != desired {
+            if *scale == DecayScale::PLAIN {
+                average.mama = desired.convert_shifted(average.mama, average.scale);
+                average.fama = DecayScale::PLAIN.convert_shifted(average.fama, average.scale);
+                average.scale = 0;
+            } else {
+                average.mama = desired.convert(average.mama, *scale);
+            }
+            *scale = desired;
+        }
+        let price = desired.input(price_today);
+        average.mama = Weighted::new(alpha).plain(average.mama, price);
+        average.fama = Weighted::new(0.5 * alpha).plain(average.fama, DecayScale::PLAIN.convert(average.mama, desired));
+        average.mama
     }
 }
 
@@ -864,6 +918,51 @@ pub fn mama_state_admits(state: &[f64]) -> bool {
     state.len() == MAMA_STATE_LEN
         && ht_core_state_admits(&state[..CORE_STATE_LEN])
         && MamaState::read(&state[CORE_STATE_LEN..]).is_some()
+}
+
+/// A persisted scaled MAMA state must carry `MamaState.scale == 0` whenever
+/// `DecayScale` owns the scaling, preventing conflicting dual scales.
+pub(crate) fn mama_admits_scaled(state: &[f64], scale: DecayScale) -> bool {
+    mama_state_admits(state) && (scale == DecayScale::PLAIN || state[MAMA_STATE_LEN - 1] == 0.0)
+}
+
+/// Seed MAMA over its 33-row window with `mama` carried under `DecayScale`.
+#[cold]
+#[inline(never)]
+pub(crate) fn mama_seed_scaled(
+    price: &[f64; MAMA_LOOKBACK + 1], fast_limit: f64, slow_limit: f64,
+    kernel: &mut [f64; MAMA_STATE_LEN],
+) -> (f64, DecayScale) {
+    let mut core = HtCoreState::seed::<true>(price, PERIOD_START);
+    let mut average = MamaState::default();
+    let mut scale = DecayScale::PLAIN;
+    let mut value = f64::NAN;
+    for today in PERIOD_START..price.len() {
+        let bar = core.step(price, today);
+        value = mama_step_scaled(&bar, price[today], fast_limit, slow_limit, &mut average, &mut scale);
+    }
+    core.write_state(&mut kernel[..CORE_STATE_LEN]);
+    kernel[CORE_STATE_LEN..].copy_from_slice(&average.words());
+    (value, scale)
+}
+
+/// Step one MAMA row with `mama` carried under `DecayScale`, staging into `next`.
+#[cold]
+#[inline(never)]
+pub(crate) fn mama_step_one_scaled(
+    price: &[f64], fast_limit: f64, slow_limit: f64, row: usize,
+    state: &[f64], mut scale: DecayScale, next: &mut [f64],
+) -> Option<(f64, DecayScale)> {
+    let mut core = ht_core_resume_setup(state, row, price.len(), PERIOD_START, MamaState::WORDS)?;
+    let mut average = MamaState::read(&state[CORE_STATE_LEN..])?;
+    if scale != DecayScale::PLAIN && average.scale != 0 {
+        return None;
+    }
+    let bar = core.step(price, row);
+    let value = mama_step_scaled(&bar, price[row], fast_limit, slow_limit, &mut average, &mut scale);
+    core.write_state(&mut next[..CORE_STATE_LEN]);
+    next[CORE_STATE_LEN..].copy_from_slice(&average.words());
+    Some((value, scale))
 }
 
 

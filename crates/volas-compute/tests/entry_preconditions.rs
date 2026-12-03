@@ -44,7 +44,7 @@ fn mavp_limits_out_of_order_select_no_period() {
     assert_eq!(ind::mavp_period(f64::NAN, 2, 10), None);
     // limits past the int64 range clamp like any other
     assert_eq!(ind::mavp_period(5.0, 1, usize::MAX), Some(5));
-    assert_eq!(ind::mavp_period(1e300, 1, usize::MAX), Some(i64::MAX as usize));
+    assert_eq!(ind::mavp_period(1e300, 1, usize::MAX), Some(usize::MAX));
 }
 
 #[test]
@@ -306,4 +306,67 @@ fn atr_and_smi_capture_decline_unequal_slices() {
     ];
     let accepted: Vec<_> = cases.iter().filter(|(_, result)| !matches!(result, Ok(None))).map(|(name, _)| *name).collect();
     assert!(accepted.is_empty(), "unequal capture panicked or returned state: {accepted:?}");
+}
+
+#[test]
+fn recursive_ppo_declines_extreme_positions_without_panicking() {
+    use volas_compute::pass::States;
+
+    for matype in [1, 3, 4, 6, 7, 8] {
+        let ppo_id = ind::RecursivePpo::new(1, 2, matype).unwrap();
+        let ppo_pair = ind::RecursivePpo::new(2, 3, matype).unwrap();
+
+        // Batch pass at usize::MAX (finite near-decay input triggering wide_pass, and checkpointed batch):
+        // must yield NaN without panicking and without publishing any checkpoint.
+        let mut sink = States::with_marks(vec![1]);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ppo_id.pass(&[1e-300], usize::MAX, false, &mut sink)
+        }));
+        let values = res.unwrap_or_else(|_| panic!("matype {matype}: pass panicked at usize::MAX"));
+        assert!(all_missing(&values, 1), "matype {matype}: {values:?}");
+        assert!(sink.after.is_none() && sink.before.is_none() && sink.points.at(1).is_none(),
+            "matype {matype}: published checkpoint at usize::MAX");
+
+        let mut sink2 = States::with_marks(vec![1]);
+        let res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ppo_pair.pass(&[1.0, 2.0], usize::MAX - 1, false, &mut sink2)
+        }));
+        let values2 = res2.unwrap_or_else(|_| panic!("matype {matype}: pass panicked at usize::MAX - 1"));
+        assert!(all_missing(&values2, 2), "matype {matype}: {values2:?}");
+        assert!(sink2.after.is_none() && sink2.before.is_none() && sink2.points.at(1).is_none(),
+            "matype {matype}: published checkpoint at usize::MAX - 1");
+
+        // State capture at extreme positions must decline, for both finite and missing inputs.
+        assert!(ppo_id.state(&[1e-300], usize::MAX).is_none(), "matype {matype}: state finite at usize::MAX");
+        assert!(ppo_pair.state(&[f64::NAN; 20], usize::MAX - 19).is_none(), "matype {matype}: state missing at usize::MAX");
+
+        // Step at usize::MAX must decline unconditionally (finite AND missing inputs), leaving next untouched.
+        let seed: Vec<f64> = (0..40).map(|i| 10.0 + (i % 5) as f64).collect();
+        for ppo in [ppo_id, ppo_pair] {
+            let state = ppo.state(&seed, 0).unwrap();
+            for input in [1.0, 1e-300, f64::NAN, f64::INFINITY] {
+                let mut next = vec![42.0; state.len()];
+                assert_eq!(ppo.step(input, usize::MAX, &state, &mut next), None,
+                    "matype {matype}: step({input}, usize::MAX) should decline");
+                assert_eq!(next, vec![42.0; state.len()],
+                    "matype {matype}: step({input}, usize::MAX) mutated next");
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn mavp_period_keeps_unsigned_bounds() {
+    let p = (i64::MAX as usize) + 1;
+    assert_eq!(ind::mavp_period(1.0, p, p), Some(p));
+    assert_eq!(ind::mavp_period(p as f64, 1, usize::MAX), Some(p));
+    assert_eq!(ind::mavp_period(1e300, 1, usize::MAX), Some(usize::MAX));
+    assert_eq!(ind::mavp_period(-5.0, 2, 10), Some(2));
+    assert_eq!(ind::mavp_period(-5.0, p, usize::MAX), Some(p));
+    assert_eq!(ind::mavp_period(7.9, 2, 10), Some(7));
+    assert_eq!(ind::mavp_period(f64::NAN, 2, 10), None);
+    assert_eq!(ind::mavp_period(f64::INFINITY, 2, 10), None);
+    assert_eq!(ind::mavp_period(f64::NEG_INFINITY, 2, 10), None);
+    assert_eq!(ind::mavp_period(5.0, p, p - 1), None);
 }

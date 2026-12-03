@@ -363,3 +363,72 @@ def test_large_scale_ratios_stay_finite_past_single_float_range():
     assert_ratio({'high': [2 * v for v in p], 'low': [0.0] * rows, 'close': p},
                  'kcw:3,2,1', {rows - 1: 3.0})
     assert_ratio({'close': p}, 'ppo:3,4,1', {rows - 1: -100.0})
+
+
+def _exact_kama(data, period):
+    fast = Fraction(2, 3)
+    slow = Fraction(2, 31)
+    diff = fast - slow
+    k = data[period - 1]
+    out = [None] * period
+    for t in range(period, len(data)):
+        roc = abs(data[t] - data[t - period])
+        vol = sum(abs(data[j] - data[j - 1]) for j in range(t - period + 1, t + 1))
+        er = Fraction(1) if vol <= roc else roc / vol
+        sc = (er * diff + slow) ** 2
+        k += sc * (data[t] - k)
+        out.append(k)
+    return out
+
+
+def test_adaptive_kama_ppo_keeps_its_decaying_ratio():
+    # On [1, 2, 2, 0, 0, ...], both KAMA(2) and KAMA(3) decay by 5/9 per zero bar
+    # once the volatility window is all zeros, keeping a constant analytic tail ratio.
+    prefix = [Fraction(1), Fraction(2), Fraction(2)] + [Fraction(0)] * 10
+    k2, k3 = _exact_kama(prefix, 2)[-1], _exact_kama(prefix, 3)[-1]
+    expected = float(100 * (k2 - k3) / k3)
+    rows = 1500
+    close = [1.0, 2.0, 2.0] + [0.0] * (rows - 3)
+    assert_ratio({'close': close}, 'ppo:2,3,6', {16: expected, rows - 1: expected})
+    assert_ratio({'close': close}, 'ppo:1,3,6', {16: -100.0, rows - 1: -100.0})
+
+    # Re-entering ordinary prices after long decay rebases both KAMA stages cleanly.
+    rebound = [1.0, 2.0, 2.0] + [0.0] * (rows - 4) + [1.0]
+    assert_ratio({'close': rebound}, 'ppo:2,3,6', {rows - 2: expected, rows - 1: 0.0})
+
+    # Starting directly in the near-decay range preserves the same scale-free ratio.
+    scale = 2.0**-1000
+    tiny = [scale, 2 * scale, 2 * scale] + [0.0] * 100
+    assert_ratio({'close': tiny}, 'ppo:2,3,6', {16: expected, len(tiny) - 1: expected})
+
+    # Mid-decay missing rows are skipped without disturbing the carried scale or ratio.
+    with_gap = [1.0, 2.0, 2.0] + [0.0] * 1200 + [float('nan')] + [0.0] * 296
+    assert_ratio({'close': with_gap}, 'ppo:2,3,6', {len(with_gap) - 1: expected})
+
+    # A long-period KAMA decays while an ordinary price still sits in its volatility window;
+    # isolating KAMA's average scale from its window keeps ppo:2,1500,6 at 0 instead of -100.
+    long_window = [1.0] * 1502 + [0.0] * 1400
+    assert_ratio({'close': long_window}, 'ppo:2,1500,6', {1520: 0.0, len(long_window) - 1: 0.0})
+
+
+def test_adaptive_mama_ppo_keeps_the_slow_average_through_decay():
+    # MAMA seeds after 32 bars, then halves on each zero bar while Hilbert core
+    # (0.8^t) and FAMA (0.75^t) decay more slowly; ppo:1,5,7 stays -100 past 3500 bars.
+    rows = 3540
+    close = [1.0] * 40 + [0.0] * (rows - 40)
+    assert_ratio({'close': close}, 'ppo:1,5,7', {64: -100.0, rows - 1: -100.0})
+
+    # Returning to an ordinary price or a tiny price after deep decay rebases cleanly.
+    rebound = [1.0] * 40 + [0.0] * 1500 + [1.0]
+    assert_ratio({'close': rebound}, 'ppo:1,5,7', {len(rebound) - 2: -100.0, len(rebound) - 1: 100.0})
+
+    tiny_rebound = [1.0] * 40 + [0.0] * 2000 + [2.0**-1050]
+    assert_ratio({'close': tiny_rebound}, 'ppo:1,5,7', {len(tiny_rebound) - 2: -100.0, len(tiny_rebound) - 1: 100.0})
+
+    # Seeding directly on subnormal prices keeps MAMA out of subnormal rounding.
+    subnormal = [2.0**-1050] * 40 + [0.0] * 200
+    assert_ratio({'close': subnormal}, 'ppo:1,5,7', {40: -100.0, len(subnormal) - 1: -100.0})
+
+    # Mid-decay missing rows are skipped without disturbing the carried MAMA scale.
+    with_gap = [1.0] * 40 + [0.0] * 1200 + [float('nan')] + [0.0] * 200
+    assert_ratio({'close': with_gap}, 'ppo:1,5,7', {len(with_gap) - 1: -100.0})

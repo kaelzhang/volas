@@ -440,8 +440,8 @@ every magnitude a float holds, on every path:
     that scale. TSI also scales its percent calculation if the multiplication
     would overflow before division. At period one, each EMA uses the current
     observation and SMI's price stages choose the scale from the current window.
-  - SMI and its signal, TSI, TRIX, Mass Index, Keltner width, PPO with MA
-    types 1, 3, 4 or 8, and NATR retain the scale of decaying averages
+  - SMI and its signal, TSI, TRIX, Mass Index, Keltner width, PPO with recursive
+    MA types (1, 3, 4, 6, 7 or 8), and NATR retain the scale of decaying averages
     before taking a ratio. A cascade switches to a shared binary scale
     before subnormal rounding. Independent averages can keep different
     scales until the ratio is formed. Cached and pickled continuations
