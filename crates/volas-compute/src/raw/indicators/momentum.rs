@@ -857,17 +857,15 @@ fn cci_value<const CHECKED: bool>(
     row: usize,
     sum: &Csum,
 ) -> f64 {
-    const NARROW_RATIO: f64 = f64::from_bits((1023 - 20) << 52);
     let center = Center::from_sum(sum.words(), period as f64);
     let (num, sum_dev) = cci_parts(prices, center);
-    let narrow = sum_dev <= (period as f64) * NARROW_RATIO * center.high().abs();
-    if narrow
+    if !crate::range::centered::cci_parts_trusted(num, sum_dev, center, period)
         || (CHECKED && !sum_dev.is_finite())
-        || (sum_dev != 0.0 && sum_dev < (f64::MIN_POSITIVE / 0.015) * period as f64)
+        || sum_dev < (f64::MIN_POSITIVE / 0.015) * period as f64
     {
         return crate::range::centered::cci_exact_window(bars[0], bars[1], bars[2], row + 1 - period..=row);
     }
-    cci_of(num, sum_dev, period)
+    num / (0.015 * (sum_dev / period as f64))
 }
 
 /// CCI's numerator and the summed absolute deviations of a nonempty window.
@@ -876,16 +874,6 @@ fn cci_parts(mut prices: impl DoubleEndedIterator<Item = f64>, center: Center) -
     let num = center.deviation(prices.next_back().unwrap());
     let earlier: f64 = prices.map(|price| center.deviation(price).abs()).sum();
     (num, earlier + num.abs())
-}
-
-/// CCI from its parts: `num / (0.015 · sum_dev / period)`, 0 where either is zero.
-#[inline(always)]
-fn cci_of(num: f64, sum_dev: f64, period: usize) -> f64 {
-    if num != 0.0 && sum_dev != 0.0 {
-        num / (0.015 * (sum_dev / period as f64))
-    } else {
-        0.0
-    }
 }
 
 /// [`cci`]'s state after the rows: the [`Slide`] of the typical-price sum.

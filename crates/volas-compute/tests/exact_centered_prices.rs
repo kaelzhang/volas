@@ -298,3 +298,158 @@ fn dpo_preserves_sma_rounding_residual_in_displaced_difference() {
         assert_eq!(step.to_bits(), full[2].to_bits());
     }
 }
+
+#[test]
+fn dkx_weighted_mean_recovery_keeps_product_remainders() {
+    for k in [1.0_f64, 2.0, 3.0] {
+        let d = -(1.5 + k * f64::EPSILON) * 2.0_f64.powi(1022);
+        let open = [-2.0 * d; 25];
+        let high = [-2.0 * d; 25];
+        let low = [d; 25];
+        let close = [d; 25];
+
+        let scale = 2.0_f64.powi(-64);
+        let s_open = open.map(|x| x * scale);
+        let s_high = high.map(|x| x * scale);
+        let s_low = low.map(|x| x * scale);
+        let s_close = close.map(|x| x * scale);
+
+        let dkx = ind::dkx(&open, &high, &low, &close, 0);
+        let dkx_ctrl = ind::dkx(&s_open, &s_high, &s_low, &s_close, 0);
+        assert_eq!(dkx[24], 0.0, "k={k}: expected exact 0.0, got {}", dkx[24]);
+        assert_eq!(dkx[24], dkx_ctrl[24] / scale, "k={k}: dkx diverged from scaled control");
+
+        let dkx_ma = ind::dkx_ma(&open, &high, &low, &close, 3, 0);
+        let dkx_ma_ctrl = ind::dkx_ma(&s_open, &s_high, &s_low, &s_close, 3, 0);
+        assert_eq!(dkx_ma[24], 0.0, "k={k}: expected exact 0.0 for dkx_ma, got {}", dkx_ma[24]);
+        assert_eq!(dkx_ma[24], dkx_ma_ctrl[24] / scale, "k={k}: dkx_ma diverged from scaled control");
+
+        for ma in [None, Some(3)] {
+            let split = 21;
+            let expected = if ma.is_some() { &dkx_ma } else { &dkx };
+            let mut state = ind::dkx_state(&open[..split], &high[..split], &low[..split], &close[..split], ma, 0).unwrap();
+            let mut next = state.clone();
+            for (row, &want) in expected.iter().enumerate().skip(split) {
+                let got = ind::dkx_step(&open, &high, &low, &close, ma, row, &state, &mut next).unwrap();
+                assert_eq!(got.to_bits(), want.to_bits(), "k={k} ma={ma:?} row={row}");
+                std::mem::swap(&mut state, &mut next);
+            }
+        }
+    }
+
+    // Preserves a tiny residual surviving mixed-sign overflow cancellation.
+    let big = 1.5 * 2.0_f64.powi(1022);
+    let tiny = 6.0e-300;
+    let res = ind::dkx(&[tiny; 20], &[2.0 * big; 20], &[big; 20], &[-big; 20], 0);
+    assert_eq!(res[19], 1.0e-300);
+}
+
+#[test]
+fn smi_subnormal_midpoint_residual_preserves_exact_ratio() {
+    let q = f64::from_bits(1);
+    let h = 2.0_f64.powi(-800);
+    let c = h * 0.5;
+    let highs = [h; 8];
+    let lows = [q; 8];
+    let closes = [c; 8];
+    // Exact: 100 * (2*c - h - q) / (h - q) = -100 * 2^-1074 / 2^-800 = -100 * 2^-274.
+    let expected = -100.0 * 2.0_f64.powi(-274);
+
+    let scale = 2.0_f64.powi(500);
+    let s_highs = highs.map(|x| x * scale);
+    let s_lows = lows.map(|x| x * scale);
+    let s_closes = closes.map(|x| x * scale);
+
+    for (d, signal) in [(1, None), (3, None), (1, Some(3))] {
+        let full = ind::stoch_momentum_pass(&highs, &lows, &closes, 1, d, signal, &mut ());
+        let mut states = States::default();
+        let bounded = ind::stoch_momentum_pass_with(&highs, &lows, &closes, 1, d, signal, true, &mut states);
+        let control = ind::stoch_momentum_pass(&s_highs, &s_lows, &s_closes, 1, d, signal, &mut ());
+        assert_eq!(full[7].to_bits(), expected.to_bits(), "d={d} signal={signal:?}: got {}", full[7]);
+        assert_eq!(full[7].to_bits(), control[7].to_bits(), "d={d} signal={signal:?}: diverged from scaled control");
+        assert_bits_eq("smi subnormal bounded vs full", &bounded, &full);
+
+        let split = 4;
+        let state = ind::stoch_momentum_final_state(&highs[..split], &lows[..split], &closes[..split], 1, d, signal).unwrap();
+        let mut resumed = Vec::new();
+        ind::stoch_momentum_resume(&highs, &lows, &closes, 1, d, signal, split, &state, &mut resumed).unwrap();
+        assert_bits_eq("smi subnormal resumed vs full", &resumed, &full[split..]);
+    }
+
+    // Wide bar with subnormal low: exact SMI = -100 * ulp(0) is still representable.
+    let wide = ind::stoch_momentum(&[1.0; 6], &[q; 6], &[0.5; 6], 1, 3);
+    assert_eq!(wide[5].to_bits(), (-100.0 * q).to_bits());
+
+    // Identity exit from a lowered 1e308 bar directly into the subnormal-residual bar.
+    let h_seq = [1e308, h, h];
+    let l_seq = [-1e308, q, q];
+    let c_seq = [0.0, c, c];
+    let exited = ind::stoch_momentum(&h_seq, &l_seq, &c_seq, 1, 1);
+    assert_eq!(exited[2].to_bits(), expected.to_bits());
+}
+
+#[test]
+fn cci_wide_window_near_zero_last_deviation_avoids_sign_flip_and_zeroing() {
+    let u = f64::EPSILON;
+    let s = 2.0_f64.powi(-18);
+
+    // Case 1: wide window whose last-row deviation is near zero and flips sign if tp rounds early.
+    let close = [1.0 - s, 1.0 + s, 1.0];
+    let high = [close[0], close[1] + 5.0 * u, 1.0 + 2.0 * u];
+    let low = close;
+    let scale = 2.0_f64.powi(-1000);
+    let ctrl = ind::cci(
+        &high.map(|x| x * scale),
+        &low.map(|x| x * scale),
+        &close.map(|x| x * scale),
+        3,
+        0,
+    );
+    let full = ind::cci(&high, &low, &close, 3, 0);
+    let bounded = ind::cci_pass_with(&high, &low, &close, 3, 0, true, &mut ());
+    assert!(full[2] < 0.0, "expected negative CCI, got {}", full[2]);
+    assert_eq!(full[2].to_bits(), ctrl[2].to_bits());
+    assert_bits_eq("cci sign-flip bounded vs full", &bounded, &full);
+
+    let state = ind::cci_state(&high[..2], &low[..2], &close[..2], 3, 0).unwrap();
+    let mut next = state.clone();
+    let step = ind::cci_step(&high, &low, &close, 3, 2, &state, &mut next).unwrap();
+    assert_eq!(step.to_bits(), full[2].to_bits());
+
+    // Case 2: wide window where rounded typical prices yield num == 0 while exact num < 0.
+    let high_zero = [close[0], close[1] + u, 1.0];
+    let zero_out = ind::cci(&high_zero, &low, &close, 3, 0);
+    let zero_ctrl = ind::cci(
+        &high_zero.map(|x| x * scale),
+        &low.map(|x| x * scale),
+        &close.map(|x| x * scale),
+        3,
+        0,
+    );
+    assert!(zero_out[2] < 0.0, "expected negative nonzero CCI, got {}", zero_out[2]);
+    assert_eq!(zero_out[2].to_bits(), zero_ctrl[2].to_bits());
+
+    // Case 3: opposite-sign bars cancel center to 0 while sum_dev is large; exact num = -u/9.
+    let opp_h = [1.0 + u, -1.0, 0.0];
+    let opp_l = [1.0, -1.0, 0.0];
+    let opp_c = [1.0, -1.0, 0.0];
+    let opp = ind::cci(&opp_h, &opp_l, &opp_c, 3, 0);
+    let want_opp = (-u / 9.0) / (0.015 * (2.0 / 3.0));
+    assert!((opp[2] - want_opp).abs() <= want_opp.abs() * 1e-12, "opp={} want={want_opp}", opp[2]);
+
+    // Case 4: both sides of the recovery threshold (below and above 2^-20 of the window scale).
+    for offset in [2.0_f64.powi(-21), 2.0_f64.powi(-19)] {
+        let c_t = [1.0 - s, 1.0 + s, 1.0 + offset];
+        let h_t = [c_t[0], c_t[1] + 5.0 * u, c_t[2] + 2.0 * u];
+        let got = ind::cci(&h_t, &c_t, &c_t, 3, 0)[2];
+        let ref_val = ind::cci(
+            &h_t.map(|x| x * scale),
+            &c_t.map(|x| x * scale),
+            &c_t.map(|x| x * scale),
+            3,
+            0,
+        )[2];
+        assert!(got > 0.0 && ref_val > 0.0);
+        assert!((got - ref_val).abs() <= ref_val.abs() * 1e-9, "offset={offset}: got={got} ref={ref_val}");
+    }
+}

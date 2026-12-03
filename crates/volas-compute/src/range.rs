@@ -425,8 +425,7 @@ pub(crate) fn symmetric_four_mean_wide(rows: [f64; 4], plain: impl Fn([f64; 4]) 
 pub(crate) fn recover_weighted_mean<const K: usize>(rows: [f64; K], weights: [f64; K], divisor: usize,
     fitted: impl FnOnce([f64; K]) -> f64) -> f64 {
     if rows.iter().all(|x| x.is_finite()) && rows.iter().any(|&x| x > 0.0) && rows.iter().any(|&x| x < 0.0) {
-        let terms = rows.into_iter().zip(weights).map(|(value, weight)| Wide::of(value).mul(Wide::of(weight)));
-        wide_mean(terms, divisor)
+        mean_of(weights.into_iter().zip(rows), divisor as f64)
     } else {
         fitted(rows)
     }
