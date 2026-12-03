@@ -354,7 +354,7 @@ pub(super) fn resume(
             out.resize(at + end - from, f64::NAN);
             return Some(next);
         }
-        let values = crate::complete::into_f64(crate::exec::execute_inputs(&gather, cmd).ok()?);
+        let values = crate::complete::into_f64(crate::exec::execute_inputs(&gather, cmd).ok()?).ok()?;
         let kernel = super::initial_state::state_of(&gather, cmd).unwrap_or_default();
         let next = capture_read(&gather, cmd, gather.len(), kernel, true)?;
         out.resize(at + end - from, f64::NAN);

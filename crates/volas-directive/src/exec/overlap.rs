@@ -391,7 +391,7 @@ mod tests {
 
     fn run(close: Vec<f64>, d: &str) -> Vec<f64> {
         let df = DataFrame::new(vec!["close".into()], vec![Column::f64(close)], None).unwrap();
-        execute(&df, &parse(d).unwrap()).unwrap().to_f64_vec()
+        execute(&df, &parse(d).unwrap()).unwrap().to_f64_vec().unwrap()
     }
 
     /// TA-Lib `TA_INT_PO`: a slow MA of exactly zero gives 0, not ±inf.

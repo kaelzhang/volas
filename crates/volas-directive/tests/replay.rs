@@ -36,14 +36,14 @@ fn an_unseeded_mavp_checkpoint_keeps_only_the_rows_read() {
     assert_eq!(live, volas_directive::exec::initial_state(&df, &node, warm_end));
     for values in [warm, warm_live] {
         assert_eq!(values.len(), warm_end - end);
-        assert!(values.to_f64_vec().iter().all(|x| x.is_nan()));
+        assert!(values.to_f64_vec().unwrap().iter().all(|x| x.is_nan()));
     }
 
     let (tail, seeded) = replay(&df, &node, &checkpoint, df.height(), 0).unwrap();
     assert!(seeded.state.is_some());
-    let full = execute(&df, &node).unwrap().to_f64_vec();
+    let full = execute(&df, &node).unwrap().to_f64_vec().unwrap();
     assert_eq!(tail.len(), full.len() - end);
-    assert!(tail.to_f64_vec().iter().zip(&full[end..]).all(|(a, b)|
+    assert!(tail.to_f64_vec().unwrap().iter().zip(&full[end..]).all(|(a, b)|
         a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan()));
 }
 
@@ -144,7 +144,7 @@ fn same_pass_anchors_match_prefix_continuations() {
                 let node = parse(text).unwrap();
                 let (col, state, before, anchors) = execute_with_states_and_anchors(&df, &node).unwrap();
                 let expected = execute(&df, &node).unwrap();
-                assert!(col.to_f64_vec().iter().zip(expected.to_f64_vec()).all(|(a,b)| a.to_bits()==b.to_bits() || a.is_nan() && b.is_nan()), "{text}");
+                assert!(col.to_f64_vec().unwrap().iter().zip(expected.to_f64_vec().unwrap()).all(|(a,b)| a.to_bits()==b.to_bits() || a.is_nan() && b.is_nan()), "{text}");
                 assert_eq!(anchors.len(), 3, "{text}, origin {origin}, missing {missing}");
                 for cp in anchors {
                     let end = cp.at + 1 - origin;
@@ -275,7 +275,7 @@ fn anchor_boundaries_before_a_long_seed_remain_resumable() {
                     let expected = initial_state(&source, &node, cp.at + 1 - origin).unwrap();
                     assert_eq!(format!("{:?}", cp.state.as_ref().unwrap()), format!("{expected:?}"), "{text}, {mode}, origin{origin}, at{}", cp.at);
                 }
-                let expected = execute(&source, &node).unwrap().to_f64_vec();
+                let expected = execute(&source, &node).unwrap().to_f64_vec().unwrap();
                 let mut cached = source.clone();
                 cached.set_column(text, column).unwrap();
                 cached.set_computed(text, std::sync::Arc::new((*node).clone()), volas_directive::lookback::reach(&node)).unwrap();
@@ -287,7 +287,7 @@ fn anchor_boundaries_before_a_long_seed_remain_resumable() {
                 let rows = DataFrame::new(vec!["close".into()], vec![source.column("close").unwrap().slice(900, 1800)], None).unwrap();
                 part.append(&rows).unwrap();
                 let (tail, next) = execute_resume(&part, &node, &carried, 300, part.height(), part.origin()).unwrap();
-                assert!(tail.to_f64_vec().iter().zip(&expected[900..1800]).all(|(a,b)| a.to_bits()==b.to_bits() || a.is_nan() && b.is_nan()), "append {text}, {mode}, origin{origin}");
+                assert!(tail.to_f64_vec().unwrap().iter().zip(&expected[900..1800]).all(|(a,b)| a.to_bits()==b.to_bits() || a.is_nan() && b.is_nan()), "append {text}, {mode}, origin{origin}");
                 assert_eq!(format!("{next:?}"), format!("{:?}", initial_state(&source, &node, 1800).unwrap()), "append state {text}, {mode}, origin{origin}");
             }
         }
@@ -299,7 +299,7 @@ fn a_short_first_anchor_replays_when_the_frame_holds_its_nonzero_history_start()
     use volas_directive::exec::{execute_for_cache, initial_state};
 
     let mut frame = closes(620).with_origin(511).unwrap();
-    let close = frame.column("close").unwrap().to_f64_vec();
+    let close = frame.column("close").unwrap().to_f64_vec().unwrap();
     frame.set_column("high", Column::f64(close.iter().map(|x| x + 1.0).collect())).unwrap();
     frame.set_column("low", Column::f64(close.iter().map(|x| x - 1.0).collect())).unwrap();
     let text = "ema:5@(willr:5)";
@@ -344,7 +344,7 @@ fn raw_checkpoint_replay_accepts_lossless_numeric_widening() {
     frame.set_column("close", Column::f64(vec![100.5; 30])).unwrap();
     let (values, _) = volas_directive::exec::replay(&frame, &node, &checkpoint, frame.height(), 0).unwrap();
     assert_eq!(values.len(), 30);
-    assert!(values.to_f64_vec().into_iter().all(f64::is_nan));
+    assert!(values.to_f64_vec().unwrap().into_iter().all(f64::is_nan));
 }
 
 #[test]

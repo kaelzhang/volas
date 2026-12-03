@@ -32,9 +32,9 @@ use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 
 use volas_core::missing::{self as input, InputFact};
-use volas_core::{Column, DataFrame, Result, VolasError};
+use volas_core::{Column, ColumnView, DataFrame, Result, VolasError};
 
-use crate::exec::{execute_node, operand, require_f64_input, require_numeric};
+use crate::exec::{execute_node, indicator_f64_values, operand, require_numeric};
 use crate::types::{BoundNode, Node};
 
 /// How many input slots a command can read (every command reads at most five; an arm
@@ -95,12 +95,10 @@ fn convert(col: &Column, start: usize, end: usize) -> Result<Cow<'_, [f64]>> {
         return Ok(Cow::Borrowed(&v[start..end]));
     }
     if (start, end) == (0, col.len()) {
-        require_f64_input(col)?;
-        return Ok(Cow::Owned(col.to_f64_vec()));
+        return Ok(Cow::Owned(indicator_f64_values(col)?));
     }
     let rows = col.slice(start, end);
-    require_f64_input(&rows)?;
-    Ok(Cow::Owned(rows.to_f64_vec()))
+    Ok(Cow::Owned(indicator_f64_values(&rows)?))
 }
 
 /// The operands a command's arm reads (see the module docs).
@@ -271,8 +269,7 @@ impl<'a> Operands<'a> {
             Some(Node::Data(name)) => self.column_read(slot, name),
             Some(node) => {
                 let col = execute_node(self.operand_frame(), node)?;
-                require_f64_input(&col)?;
-                Ok(Read::prepared(Cow::Owned(col.to_f64_vec()), col.known_input_fact()))
+                Ok(Read::prepared(Cow::Owned(indicator_f64_values(&col)?), col.known_input_fact()))
             }
             None => self.column_read(slot, default),
         }
@@ -339,7 +336,14 @@ impl<'a> Operands<'a> {
                     require_numeric(&col)?;
                     // Truth only distinguishes zero from nonzero, so even an int64
                     // outside the arithmetic f64 domain converts without losing truth.
-                    Ok(Read::prepared(Cow::Owned(col.to_f64_vec()), col.known_input_fact()))
+                    let values = if let ColumnView::I64(v, valid) = col.view() {
+                        v.iter().enumerate().map(|(i, &value)| {
+                            if valid.is_valid(i) { f64::from(u8::from(value != 0)) } else { f64::NAN }
+                        }).collect()
+                    } else {
+                        col.to_f64_vec()?
+                    };
+                    Ok(Read::prepared(Cow::Owned(values), col.known_input_fact()))
                 })?;
                 self.hand_out(read)?
         };

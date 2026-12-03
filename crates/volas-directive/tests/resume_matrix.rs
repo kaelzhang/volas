@@ -35,7 +35,7 @@ const KNOWN_DIVERGENT: &[(&str, &str)] = &[];
 fn values(col: &Column) -> Vec<f64> {
     match col.as_bool() {
         Some(b) => b.iter().map(|&x| f64::from(u8::from(x))).collect(),
-        None => col.to_f64_vec(),
+        None => col.to_f64_vec().unwrap(),
     }
 }
 
@@ -168,7 +168,7 @@ fn with_last_row_scaled(df: &DataFrame, k: f64) -> DataFrame {
         .iter()
         .zip(df.columns())
         .map(|(name, col)| {
-            let mut v = col.to_f64_vec();
+            let mut v = col.to_f64_vec().unwrap();
             if name == "close" || name == "high" || name == "volume" {
                 v[last] *= k;
             }

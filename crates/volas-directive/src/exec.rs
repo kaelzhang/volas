@@ -101,9 +101,9 @@ pub(crate) fn require_numeric(col: &Column) -> Result<()> {
 
 /// An indicator input: a numeric column whose values are what float64 math reads —
 /// an int64 past 2^53 raises instead of feeding a rounded value.
-pub(crate) fn require_f64_input(col: &Column) -> Result<()> {
+pub(crate) fn indicator_f64_values(col: &Column) -> Result<Vec<f64>> {
     require_numeric(col)?;
-    col.check_f64_domain("an indicator input")
+    col.to_f64_domain("an indicator input")
 }
 
 /// The generic moving average (TA-Lib `TA_MA`, [`ind::generic_ma`]) of `period` and
@@ -197,7 +197,7 @@ mod tests {
     }
 
     fn run(df: &DataFrame, d: &str) -> Vec<f64> {
-        execute(df, &parse(d).unwrap()).unwrap().to_f64_vec()
+        execute(df, &parse(d).unwrap()).unwrap().to_f64_vec().unwrap()
     }
 
     #[test]

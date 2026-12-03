@@ -48,7 +48,7 @@ fn appending_past_the_exact_position_limit_keeps_a_cached_frame_unchanged() {
     frame.set_computed_column("signal", Column::f64(vec![2.]), Arc::new(()), reach()).unwrap();
     assert!(matches!(frame.append(&rows), Err(volas_core::VolasError::Overflow(_))));
     assert_eq!(frame.height(), 1);
-    assert_eq!(frame.column("signal").unwrap().to_f64_vec(), [2.]);
+    assert_eq!(frame.column("signal").unwrap().to_f64_vec().unwrap(), [2.]);
 }
 
 #[test]

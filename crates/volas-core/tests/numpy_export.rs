@@ -2,7 +2,7 @@
 #[path = "support/allocation.rs"]
 mod allocation;
 use allocation::measure;
-use volas_core::{Column, DataFrame};
+use volas_core::{Column, DataFrame, Validity, VolasError};
 
 #[test]
 fn row_major_export_allocates_only_the_destination() {
@@ -15,10 +15,35 @@ fn row_major_export_allocates_only_the_destination() {
         None,
     )
     .unwrap();
-    let ((out, h, w), calls, bytes) = measure(|| df.to_row_major_f64());
+    let ((out, h, w), calls, bytes) = measure(|| df.to_row_major_f64().unwrap());
     assert_eq!((h, w), (30_000, 2));
     assert_eq!(out[1].to_bits(), (-0f64).to_bits());
     assert_eq!((calls, bytes), (1, out.len() * 8));
+}
+
+#[test]
+fn row_major_and_column_exports_reject_out_of_domain_int64() {
+    for value in [(1 << 53) + 1, (1 << 60) + 1] {
+        for column in [
+            Column::i64(vec![value, 3]),
+            Column::i64_from_options([Some(value), None]),
+        ] {
+            assert!(matches!(column.to_f64_vec(), Err(VolasError::DType(_))));
+            let df = DataFrame::new(vec!["trade_id".into()], vec![column], None).unwrap();
+            assert!(matches!(df.to_row_major_f64(), Err(VolasError::DType(message))
+                if message.contains("trade_id") && message.contains(&value.to_string())));
+        }
+    }
+}
+
+#[test]
+fn row_major_export_ignores_out_of_range_missing_payload() {
+    let validity = Validity::from_valid_iter(2, [false, true]);
+    let column = Column::from_i64_buffer(vec![i64::MAX, 1 << 53].into(), validity).unwrap();
+    let df = DataFrame::new(vec!["trade_id".into()], vec![column], None).unwrap();
+    let (values, _, _) = df.to_row_major_f64().unwrap();
+    assert!(values[0].is_nan());
+    assert_eq!(values[1], (1_u64 << 53) as f64);
 }
 
 #[test]
@@ -26,17 +51,17 @@ fn row_major_export_keeps_layout_missing_and_float_bits() {
     let cols = vec![
         Column::f64(vec![-0., f64::from_bits(0xfff8_0000_0000_0024), 1.]),
         Column::f32(vec![-0., f32::NAN, f32::from_bits(1)]),
-        Column::i64_from_options([Some((1 << 53) + 1), None, Some(-2)]),
+        Column::i64_from_options([Some(1 << 53), None, Some(-2)]),
         Column::bool_from_options([None, Some(false), Some(true)]),
         Column::datetime(vec![1, i64::MIN, 3]),
         Column::str_from_options([Some("text".into()), None, Some("".into())]),
     ];
     let names = (0..cols.len()).map(|i| format!("c{i}")).collect();
     let df = DataFrame::new(names, cols.clone(), None).unwrap();
-    let (mut out, h, w) = df.to_row_major_f64();
+    let (mut out, h, w) = df.to_row_major_f64().unwrap();
     assert_eq!((h, w), (3, 6));
     for (j, c) in cols.iter().enumerate() {
-        for (i, x) in c.to_f64_vec().iter().enumerate() {
+        for (i, x) in c.to_f64_vec().unwrap().iter().enumerate() {
             assert_eq!(out[i * w + j].to_bits(), x.to_bits());
         }
     }

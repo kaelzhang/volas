@@ -381,7 +381,7 @@ impl Column {
             // int32 / bool sum promotes to int64 (pandas / numpy accumulator)
             Column { data: ColumnData::I32(v, val) } => Scalar::I64(sum_valid(&widen_i64(v), val)?),
             Column { data: ColumnData::Bool(v, val) } => Scalar::I64(sum_valid(&widen_i64(v), val)?),
-            other => Scalar::F64(stats::sum(&other.to_f64_vec())?),
+            other => Scalar::F64(stats::sum(&other.project_f64_vec())?),
         })
     }
 
@@ -394,7 +394,7 @@ impl Column {
             Column { data: ColumnData::I64(v, val) } => Scalar::I64(prod_valid(v, val)?),
             Column { data: ColumnData::I32(v, val) } => Scalar::I64(prod_valid(&widen_i64(v), val)?),
             Column { data: ColumnData::Bool(v, val) } => Scalar::I64(prod_valid(&widen_i64(v), val)?),
-            other => Scalar::F64(stats::prod(&other.to_f64_vec())?),
+            other => Scalar::F64(stats::prod(&other.project_f64_vec())?),
         })
     }
 
@@ -427,7 +427,7 @@ impl Column {
             Column { data: ColumnData::F64(v) } => {
                 Scalar::F64(stats::extreme(v.as_slice(), want_max).unwrap_or(f64::NAN))
             }
-            other => Scalar::F64(stats::extreme(&other.to_f64_vec(), want_max).unwrap_or(f64::NAN)),
+            other => Scalar::F64(stats::extreme(&other.project_f64_vec(), want_max).unwrap_or(f64::NAN)),
         }
     }
 }

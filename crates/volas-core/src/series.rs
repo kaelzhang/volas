@@ -161,12 +161,12 @@ mod tests {
         let values_pointer = series.data().as_f64().unwrap().as_ptr();
         series.scatter(&[0], &Column::f64(vec![3.0])).unwrap();
         assert_eq!(series.data().as_f64().unwrap().as_ptr(), values_pointer);
-        assert_eq!(series.data().to_f64_vec(), vec![3.0, 2.0]);
+        assert_eq!(series.data().to_f64_vec().unwrap(), vec![3.0, 2.0]);
         assert!(Arc::ptr_eq(&index, series.index()));
         assert!(series.scatter(&[2], &Column::f64(vec![9.0])).is_err());
         assert!(series.scatter(&[0, 1], &Column::f64(vec![])).is_err());
         assert!(series.scatter(&[0], &Column::str(vec!["bad".into()])).is_err());
-        assert_eq!(series.data().to_f64_vec(), vec![3.0, 2.0]);
+        assert_eq!(series.data().to_f64_vec().unwrap(), vec![3.0, 2.0]);
     }
 
     #[test]
@@ -177,7 +177,7 @@ mod tests {
             Arc::new(Index::new(None, crate::IndexKind::Range { start: 0, len: 3 }).unwrap()),
         ).unwrap();
         let sub = s.filter_mask(&[false, true, true]).unwrap();
-        assert_eq!(sub.data.to_f64_vec(), vec![20.0, 30.0]);
+        assert_eq!(sub.data.to_f64_vec().unwrap(), vec![20.0, 30.0]);
         // RangeIndex -> the surviving original labels (1, 2)
         assert_eq!(sub.index.label_at(0), Index::new(None, crate::IndexKind::Range { start: 0, len: 3 }).unwrap().label_at(1));
         assert!(s.filter_mask(&[true, false]).is_err()); // length mismatch

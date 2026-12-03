@@ -297,6 +297,9 @@ The default numeric / bool Frame is a `float64` matrix (including `NaN` for
 missing bools); datetime-only Frames retain `datetime64[ns]`; other mixtures
 use typed object cells. Series / `exec` defaults retain dense native types,
 promote missing integers to `float64` + `NaN`, and reject missing bools.
+These default float64 conversions raise `TypeError` naming the column when an
+integer lies outside `±2**53`. Use `dtype='int64'` or `dtype='object'` for exact
+large integers, or pass a float dtype explicitly to allow rounding.
 Every explicit dtype converts valid slots directly from each column's native
 representation, with or without `na_value`. Adding NA in another row never
 changes a valid value in a target that holds it losslessly (including time and

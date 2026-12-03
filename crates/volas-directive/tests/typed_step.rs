@@ -44,8 +44,8 @@ fn check(d: &str, a: &Column, b: &Column) {
     let vector = execute_resume(&df, &node, &prev, 11, 12, 0);
     match full {
         Ok(full) => {
-            let want = full.to_f64_vec()[11];
-            for got in [step, vector.map(|(v, _)| v.to_f64_vec()[0])] {
+            let want = full.to_f64_vec().unwrap()[11];
+            for got in [step, vector.map(|(v, _)| v.to_f64_vec().unwrap()[0])] {
                 let got = got.unwrap_or_else(|| panic!("declined {d}: {a:?}, {b:?}"));
                 assert!(got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
                     "{d}: {a:?}, {b:?}: {got:?} != {want:?}");

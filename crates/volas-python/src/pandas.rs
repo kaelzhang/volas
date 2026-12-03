@@ -19,13 +19,14 @@ pub(crate) fn column_to_pandas<'py>(
     py: Python<'py>,
     pd: &Bound<'py, PyModule>,
     col: &Column,
+    name: Option<&str>,
     nullable: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     // A datetime column holds UTC instants: pandas gets `datetime64[ns, UTC]` (the
     // NumPy export has no zone slot), under either backend.
     if let ColumnView::Datetime(_) = col.view() {
         return pd
-            .call_method1("array", (column_to_numpy(py, col)?,))?
+            .call_method1("array", (column_to_numpy(py, col, name)?,))?
             .call_method1("tz_localize", (Tz::DATETIME_COLUMN.name(),));
     }
     // A bool column holding a missing cell has no NumPy form (see
@@ -33,7 +34,7 @@ pub(crate) fn column_to_pandas<'py>(
     // `pd.NA`, never a truthy `nan`.
     let bool_na = matches!(col.view(), ColumnView::Bool(_, val) if val.has_nulls());
     if !nullable && !bool_na {
-        return column_to_numpy(py, col);
+        return column_to_numpy(py, col, name);
     }
     let arrays = pd.getattr("arrays")?;
     let mask = |val: &Validity, n: usize| {
@@ -68,7 +69,7 @@ pub(crate) fn column_to_pandas<'py>(
             pd.call_method("array", (list,), Some(&kwargs))
         }
         // float (NaN in-band) has no nullable masked form here.
-        _ => column_to_numpy(py, col),
+        _ => column_to_numpy(py, col, name),
     }
 }
 

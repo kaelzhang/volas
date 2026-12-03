@@ -30,7 +30,7 @@ let directive = parse("ma:2").unwrap();
 let ma = execute(&df, &directive).unwrap();
 
 assert!(!ma.is_valid(0));             // 预热行是 NA（尚无取值）
-assert_eq!(ma.to_f64_vec()[3], 3.5);  // (3.0 + 4.0) / 2
+assert_eq!(ma.to_f64_vec().unwrap()[3], 3.5);  // (3.0 + 4.0) / 2
 ```
 
 ## 数据模型
@@ -55,11 +55,11 @@ assert_eq!(df.names(), &["open".to_string(), "close".to_string()]);
 
 let close = df.column("close").unwrap();   // -> &Column
 assert_eq!(close.dtype(), DType::F64);
-assert_eq!(close.to_f64_vec()[2], 13.0);    // 拥有所有权的 Vec<f64>
+assert_eq!(close.to_f64_vec().unwrap()[2], 13.0);    // 拥有所有权的 Vec<f64>
 assert_eq!(close.as_f64(), Some(&[10.5, 10.5, 13.0][..])); // 借用切片（仅 F64）
 ```
 
-列构造器：`Column::f64`、`Column::i64`、`Column::bool`、`Column::str`。取值用 `Column::to_f64_vec`（拥有所有权）、`Column::as_f64`（借用，非 `f64` 返回 `None`）、`Column::is_valid`（逐单元格 NA 检查）、`Column::len`、`Column::dtype`。
+列构造器：`Column::f64`、`Column::i64`、`Column::bool`、`Column::str`。取值用 `Column::to_f64_vec`（拥有所有权，检查 float64 整数范围）、`Column::as_f64`（借用，非 `f64` 返回 `None`）、`Column::is_valid`（逐单元格 NA 检查）、`Column::len`、`Column::dtype`。
 
 缓存指令的 DataFrame 要求 `origin + height <= 2^53`。`DataFrame::set_computed` 和 `DataFrame::set_computed_column` 会在超出该范围时返回 `VolasError::Overflow`。请在缓存指令或保留前导历史前调用 `DataFrame::with_origin` 设置原点。已有任一种历史的帧更改原点会返回 `VolasError::Value`。
 

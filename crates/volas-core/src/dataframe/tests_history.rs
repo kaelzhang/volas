@@ -72,7 +72,7 @@ fn a_replay_continues_the_column() {
     assert_eq!((meta.valid_rows, meta.since), (6, since));
     assert_eq!((meta.state.as_ref().map(|words| words.to_vec()), meta.state_before_last.as_ref().map(|words| words.to_vec())), (Some(vec![10.0]), Some(vec![9.0])));
     assert_eq!(df.computed_resume_state("ema"), Some((&[10.0][..], 4)));
-    assert_eq!(df.column("ema").unwrap().to_f64_vec(), vec![4.0, 5.0, 7.0, 8.0, 9.0, 10.0]);
+    assert_eq!(df.column("ema").unwrap().to_f64_vec().unwrap(), vec![4.0, 5.0, 7.0, 8.0, 9.0, 10.0]);
     // a replay ending inside the warm-up carries no state
     df.continue_computed("ema", 5, &Column::f64(vec![1.0]), None, Some(vec![0.5])).unwrap();
     let meta = df.computed_columns().into_iter().find(|(n, _)| n == "ema").unwrap().1;
@@ -333,8 +333,8 @@ fn a_short_live_window_does_not_keep_a_unique_owned_seed_allocation() {
     ], None).unwrap();
     df.compact_tail(keep, &NoReplay);
     assert_eq!(df.height(), keep);
-    assert_eq!(df.columns[0].to_f64_vec()[0], (seed - keep) as f64);
-    assert_eq!(df.columns[1].to_f64_vec()[0], (seed - keep) as f64);
+    assert_eq!(df.columns[0].to_f64_vec().unwrap()[0], (seed - keep) as f64);
+    assert_eq!(df.columns[1].to_f64_vec().unwrap()[0], (seed - keep) as f64);
     let Column { data: ColumnData::F64(wide) } = &mut df.columns[0] else { unreachable!() };
     assert!(!wide.is_borrowed());
     assert!(wide.capacity() <= 2 * keep, "release the unique wide seed capacity");

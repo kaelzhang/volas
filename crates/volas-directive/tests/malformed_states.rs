@@ -226,10 +226,10 @@ fn a_missing_row_cannot_resume_a_kernel_of_the_wrong_shape() {
     let node = parse("ema:3").unwrap();
     let state = initial_state(&frame, &node, CUT).unwrap();
     let broken = reshaped(&state, state[0] as usize + 1, 2.0).unwrap();
-    let mut close = frame.column("close").unwrap().to_f64_vec();
+    let mut close = frame.column("close").unwrap().to_f64_vec().unwrap();
     close[CUT] = f64::NAN;
     frame.set_column("close", volas_core::Column::f64(close)).unwrap();
-    assert!(execute_resume(&frame, &node, &state, CUT, CUT + 1, 0).unwrap().0.to_f64_vec()[0].is_nan());
+    assert!(execute_resume(&frame, &node, &state, CUT, CUT + 1, 0).unwrap().0.to_f64_vec().unwrap()[0].is_nan());
     assert!(execute_resume(&frame, &node, &broken, CUT, CUT + 1, 0).is_none());
 }
 
@@ -239,7 +239,7 @@ fn a_missing_row_cannot_step_a_kernel_of_the_wrong_shape() {
     let node = parse("ema:3").unwrap();
     let state = initial_state(&frame, &node, CUT).unwrap();
     let broken = reshaped(&state, state[0] as usize + 1, 2.0).unwrap();
-    let mut close = frame.column("close").unwrap().to_f64_vec();
+    let mut close = frame.column("close").unwrap().to_f64_vec().unwrap();
     close[CUT] = f64::NAN;
     frame.set_column("close", volas_core::Column::f64(close)).unwrap();
     let mut next = vec![SENTINEL; broken.len()];
@@ -256,11 +256,11 @@ fn an_all_missing_tail_still_admits_the_variable_period_kernel() {
     let mut broken = state.clone();
     broken[6] = -1.0;
     assert!(!volas_directive::exec::admits_state(&node, &broken));
-    let mut close = frame.column("close").unwrap().to_f64_vec();
+    let mut close = frame.column("close").unwrap().to_f64_vec().unwrap();
     close[CUT..].fill(f64::NAN);
     frame.set_column("close", volas_core::Column::f64(close)).unwrap();
     let (values, next) = execute_resume(&frame, &node, &state, CUT, ROWS, 1).unwrap();
-    assert!(values.to_f64_vec().iter().all(|value| value.is_nan()));
+    assert!(values.to_f64_vec().unwrap().iter().all(|value| value.is_nan()));
     assert_eq!(next, state);
     assert!(execute_resume(&frame, &node, &broken, CUT, ROWS, 1).is_none());
 }
@@ -274,7 +274,7 @@ fn missing_rows_preserve_a_valid_unseeded_cursor() {
     assert_eq!(state[0], 0.0);
     let words = |state: &[f64]| state.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
     let (values, next) = execute_resume(&frame, &node, &state, 1, 2, 0).unwrap();
-    assert!(values.to_f64_vec()[0].is_nan());
+    assert!(values.to_f64_vec().unwrap()[0].is_nan());
     assert_eq!(words(&next), words(&state));
     let mut next = vec![SENTINEL; state.len()];
     let value = execute_resume_step(&frame, &node, &state, (1, 0), &mut next,

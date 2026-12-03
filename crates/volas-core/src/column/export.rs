@@ -50,6 +50,8 @@ pub trait F64Export: Sized {
     type Output;
     /// Consume the projected cells in row order.
     fn write(self, values: impl ExactSizeIterator<Item = f64>) -> Self::Output;
+    /// Consume an int64 projection, stopping at the first out-of-range value.
+    fn try_write(self, values: impl ExactSizeIterator<Item = Result<f64>>) -> Result<Self::Output>;
     /// Consume float32 cells, with the same result as widening them first.
     #[inline]
     fn write_f32(self, values: &[f32]) -> Self::Output {
@@ -64,6 +66,14 @@ impl F64Export for CollectF64 {
 
     fn write(self, values: impl ExactSizeIterator<Item = f64>) -> Self::Output {
         values.collect()
+    }
+
+    fn try_write(self, values: impl ExactSizeIterator<Item = Result<f64>>) -> Result<Self::Output> {
+        let mut out = Vec::with_capacity(values.len());
+        for value in values {
+            out.push(value?);
+        }
+        Ok(out)
     }
 }
 
@@ -98,11 +108,40 @@ fn export_masked_f64<T, E: F64Export>(
 }
 
 impl Column {
-    /// Read an in-bounds row range as float64, without allocating a column.
+    /// Export an in-bounds row range as float64. A present int64 outside
+    /// the float64 domain raises a dtype error, using `name` to identify the column.
     /// Bool becomes 0/1, datetime becomes epoch nanoseconds, and null / NaT or
-    /// string values become NaN. The consumer may narrow the float64 values.
+    /// string values become NaN.
     #[inline]
-    pub fn export_f64<E: F64Export>(&self, range: Range<usize>, export: E) -> E::Output {
+    pub fn export_f64<E: F64Export>(&self, range: Range<usize>, name: Option<&str>, export: E) -> Result<E::Output> {
+        if let ColumnData::I64(v, valid) = &self.data {
+            export_i64(v, valid, range, name, export)
+        } else {
+            Ok(self.project_f64(range, export))
+        }
+    }
+
+    /// Convert int64 storage to the default float64 export representation.
+    /// The storage and validity must belong to the same column.
+    pub fn export_i64_as_f64(values: &[i64], valid: &Validity, name: Option<&str>) -> Result<Vec<f64>> {
+        export_i64(values, valid, 0..values.len(), name, CollectF64)
+    }
+
+    /// Validate the float64 export domain before writing to caller-owned storage.
+    pub fn check_f64_export(&self, range: Range<usize>, name: &str) -> Result<()> {
+        if let ColumnData::I64(v, valid) = &self.data {
+            let start = range.start;
+            for (i, &x) in v.as_slice()[range].iter().enumerate() {
+                if valid.is_valid(start + i) && !in_f64_domain(x) {
+                    return Err(f64_export_error(x, Some(name)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn project_f64<E: F64Export>(&self, range: Range<usize>, export: E) -> E::Output {
         match &self.data {
             ColumnData::F64(v) => export.write(v.as_slice()[range].iter().copied()),
             ColumnData::F32(v) => export.write_f32(&v.as_slice()[range]),
@@ -115,6 +154,52 @@ impl Column {
             ColumnData::Str(v, _) => export.write(std::iter::repeat_n(f64::NAN, in_bounds(range, v.len()))),
         }
     }
+}
+
+#[inline]
+fn export_i64<E: F64Export>(
+    values: &[i64],
+    validity: &Validity,
+    range: Range<usize>,
+    name: Option<&str>,
+    export: E,
+) -> Result<E::Output> {
+    let start = range.start;
+    let values = &values[range];
+    if validity.has_nulls() {
+        return export_masked_i64(values, validity, start, name, export);
+    }
+    export.try_write(values.iter().map(|&x| export_i64_value(x, name)))
+}
+
+#[cold]
+fn export_masked_i64<E: F64Export>(
+    values: &[i64],
+    validity: &Validity,
+    start: usize,
+    name: Option<&str>,
+    export: E,
+) -> Result<E::Output> {
+    export.try_write(values.iter().enumerate().map(|(i, &x)| {
+        if validity.is_valid(start + i) { export_i64_value(x, name) } else { Ok(f64::NAN) }
+    }))
+}
+
+#[inline]
+fn export_i64_value(value: i64, name: Option<&str>) -> Result<f64> {
+    if in_f64_domain(value) {
+        Ok(value as f64)
+    } else {
+        Err(f64_export_error(value, name))
+    }
+}
+
+#[cold]
+fn f64_export_error(value: i64, name: Option<&str>) -> VolasError {
+    let column = name.map_or_else(|| "unnamed column".to_owned(), |name| format!("column {name:?}"));
+    VolasError::DType(format!(
+        "cannot export {column} as float64: int64 value {value} is outside the float64-exact range |x| <= 2^53. +         Use dtype='int64' or dtype='object' for exact values"
+    ))
 }
 
 /// The length of an in-bounds row `range` of a `len`-row column; a range past its end

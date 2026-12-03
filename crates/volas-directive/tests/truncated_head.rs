@@ -18,7 +18,7 @@ fn frame() -> DataFrame {
 }
 
 fn bits(col: &Column) -> Vec<Option<u64>> {
-    let values = col.to_f64_vec();
+    let values = col.to_f64_vec().unwrap();
     (0..col.len()).map(|i| col.is_valid(i).then(|| values[i].to_bits())).collect()
 }
 

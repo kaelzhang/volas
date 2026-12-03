@@ -104,16 +104,13 @@ impl FillNames<'_> {
 fn visit_fill_columns(
     frame: &DataFrame,
     columns: Option<&FillNames<'_>>,
-    mut visit: impl FnMut(usize, usize),
+    mut visit: impl FnMut(usize, usize) -> PyResult<()>,
 ) -> PyResult<()> {
     if let Some(names) = columns {
-        names.visit(|j, name| {
-            visit(j, PyDataFrame::column_position(frame, name)?);
-            Ok(())
-        })
+        names.visit(|j, name| visit(j, PyDataFrame::column_position(frame, name)?))
     } else {
         for j in 0..frame.width() {
-            visit(j, j);
+            visit(j, j)?;
         }
         Ok(())
     }
@@ -165,6 +162,14 @@ impl<T: FillFloat> F64Export for FillColumn<'_, T> {
     }
 
     #[inline]
+    fn try_write(mut self, values: impl ExactSizeIterator<Item = volas_core::Result<f64>>) -> volas_core::Result<()> {
+        for (cell, value) in self.0.iter_mut().zip(values) {
+            *cell = T::from_f64(value?);
+        }
+        Ok(())
+    }
+
+    #[inline]
     fn write_f32(mut self, values: &[f32]) {
         for (cell, &value) in self.0.iter_mut().zip(values) {
             *cell = T::from_f32(value);
@@ -183,10 +188,15 @@ fn fill_array<T: FillFloat + numpy::Element>(
     // cells before it is known to be the right one.
     check_fill_shape(out.shape(), rows, columns.map_or_else(|| frame.width(), FillNames::len))?;
     let Some(mut array) = out.cells() else { return Ok(()) }; // no cell to write
+    // Validate all selected integers before modifying the caller's destination.
+    visit_fill_columns(frame, columns, |_, source| {
+        let (column, start) = view.cells(source);
+        column.check_f64_export(start..start + rows, &frame.names()[source]).map_err(pyerr)
+    })?;
     visit_fill_columns(frame, columns, |dest, source| {
         let (column, start) = view.cells(source);
         let out = array.column_mut(dest);
-        column.export_f64(start..start + rows, FillColumn(out));
+        column.export_f64(start..start + rows, Some(&frame.names()[source]), FillColumn(out)).map_err(pyerr)
     })
 }
 
@@ -277,10 +287,10 @@ impl PyDataFrame {
             None => col,
         };
         if dtype.is_none() && na_value.is_none() {
-            return column_into_numpy(py, col); // the fresh result, moved without a copy
+            return column_into_numpy(py, col, directive); // the fresh result, moved without a copy
         }
         let dtype = dtype.map(|dt| PyString::new(py, dt).into_any());
-        column_to_numpy_with(py, &col, dtype.as_ref(), na_value.as_ref())
+        column_to_numpy_with(py, &col, Some(directive), dtype.as_ref(), na_value.as_ref())
     }
 
     /// Gets a column from the frame by name, as a Series. A column read: a stale cached
@@ -320,7 +330,7 @@ impl PyDataFrame {
         let pd = py.import("pandas")?;
         let data = PyDict::new(py);
         for (name, col) in df.names().iter().zip(df.columns()) {
-            data.set_item(name, crate::pandas::column_to_pandas(py, &pd, col, nullable)?)?;
+            data.set_item(name, crate::pandas::column_to_pandas(py, &pd, col, Some(name), nullable)?)?;
         }
         // the index in its own zone and under its name ([`index_to_pandas`])
         let kwargs = PyDict::new(py);
@@ -521,6 +531,7 @@ impl PyDataFrame {
             if first_string.is_none() && matches!(view.cells(j).0.view(), ColumnView::Str(..)) {
                 first_string = Some(j);
             }
+            Ok(())
         })?;
         if let Some(c) = first_string {
             return Err(PyValueError::new_err(format!(
@@ -575,8 +586,7 @@ impl PyDataFrame {
             .transpose()?;
         let mask = mask.as_ref();
 
-        // Default (no dtype) — the honest representation chosen by the dtypes.
-        // Fast path: an entirely numeric/bool frame is exactly the f64 matrix (an
+        // Default (no dtype): a numeric/bool frame uses a checked f64 matrix (an
         // empty frame counts — `all` over no columns is true, checked first).
         let all_numeric = cols.iter().all(|c| {
             matches!(c.view(),
@@ -589,7 +599,7 @@ impl PyDataFrame {
         });
         if all_numeric {
             crate::numpy_export::admit_shape(&[df.height(), cols.len()], std::mem::size_of::<f64>())?;
-            let (data, h, w) = df.to_row_major_f64();
+            let (data, h, w) = df.to_row_major_f64().map_err(pyerr)?;
             let arr = ndarray::Array2::from_shape_vec((h, w), data)
                 .map_err(|e| PyValueError::new_err(e.to_string()))?
                 .into_pyarray(py)

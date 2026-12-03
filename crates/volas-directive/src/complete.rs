@@ -86,7 +86,7 @@ fn over<'v>(
 }
 
 /// A result column's values as `f64`, taken over without a copy when they are.
-pub(crate) fn into_f64(column: Column) -> Vec<f64> {
+pub(crate) fn into_f64(column: Column) -> Result<Vec<f64>> {
     column.into_f64_vec()
 }
 
@@ -134,7 +134,7 @@ pub(crate) fn compute(
     run: impl Fn(&Operands) -> Result<Column>,
 ) -> Result<Column> {
     on_complete_rows(df, series, df.height(), run, |out, rows, n| {
-        Ok(Column::f64(rows.scatter(n, into_f64(out?))))
+        Ok(Column::f64(rows.scatter(n, into_f64(out?)?)))
     })
 }
 
@@ -186,10 +186,10 @@ mod tests {
             }
             Ok(Column::f64(x.to_vec()))
         };
-        let first = super::compute(&df, &[], run).unwrap().to_f64_vec();
+        let first = super::compute(&df, &[], run).unwrap().to_f64_vec().unwrap();
         assert_eq!(*runs.borrow(), vec![12, 10]); // unknown: in place, then gathered
         runs.borrow_mut().clear();
-        let again = super::compute(&df, &[], run).unwrap().to_f64_vec();
+        let again = super::compute(&df, &[], run).unwrap().to_f64_vec().unwrap();
         assert_eq!(*runs.borrow(), vec![10]); // known: gathered only
         assert_eq!(format!("{first:?}"), format!("{again:?}"));
         // a clean frame column, once known clean, is read in place with no scan
@@ -202,8 +202,8 @@ mod tests {
 
     #[test]
     fn a_result_column_is_taken_over_as_f64() {
-        assert_eq!(super::into_f64(Column::f64(vec![1.5])), vec![1.5]);
-        assert_eq!(super::into_f64(Column::i64(vec![2])), vec![2.0]);
+        assert_eq!(super::into_f64(Column::f64(vec![1.5])).unwrap(), vec![1.5]);
+        assert_eq!(super::into_f64(Column::i64(vec![2])).unwrap(), vec![2.0]);
     }
 
     /// A single-row resume over an explicit operand evaluates it like any other read —
@@ -219,7 +219,7 @@ mod tests {
         let full = frame(open.clone());
         let mut next = vec![0.0; st.len()];
         let value = execute_resume_step(&full, &node, &st, (n - 1, 0), &mut next, &mut crate::exec::ResumeScratch::default()).unwrap();
-        let want = execute(&full, &node).unwrap().to_f64_vec()[n - 1];
+        let want = execute(&full, &node).unwrap().to_f64_vec().unwrap()[n - 1];
         assert_eq!(value.to_bits(), want.to_bits());
         let mut gap = open;
         gap[n - 1] = f64::NAN;
@@ -254,9 +254,9 @@ mod tests {
         // the last as well (the inputs read up to it, borrowed)
         let whole = frame(open);
         let (tail, _) = execute_resume(&whole, &node, &st, 20, 35, 0).unwrap();
-        let want = execute(&whole, &node).unwrap().to_f64_vec();
+        let want = execute(&whole, &node).unwrap().to_f64_vec().unwrap();
         assert_eq!(tail.len(), 15);
-        assert!(tail.to_f64_vec().iter().zip(&want[20..35]).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert!(tail.to_f64_vec().unwrap().iter().zip(&want[20..35]).all(|(a, b)| a.to_bits() == b.to_bits()));
     }
 
     /// An input the frame cannot supply is the command's own error — also when another

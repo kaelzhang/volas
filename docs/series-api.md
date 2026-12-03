@@ -95,7 +95,9 @@ s = Series.from_arrow(pa_array, name='close')   # pyarrow.Array -> Series
 
 ## series.to_numpy(dtype=None, na_value=...) -> np.ndarray
 
-The column values as a 1-D NumPy array — `pandas.Series.to_numpy` semantics:
+The column values as a 1-D NumPy array. A dense integer column keeps its native
+dtype by default. An integer column with missing cells uses float64 and raises
+`TypeError` if a present integer lies outside `±2**53`.
 
 - **dtype** `str | None` — an optional export cast. `None` (the default) gives the
   column's native representation; otherwise any NumPy dtype string accepted by

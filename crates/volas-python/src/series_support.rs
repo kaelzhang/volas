@@ -399,7 +399,7 @@ impl<'a, 'py> FillScalar<'a, 'py> {
         } else if let Some(i) = applies(value.extract::<i64>())? {
             FillKind::Int(i)
         } else if applies(value.extract::<f64>())?.is_some() {
-            FillKind::Float(scalar_to_column(value, DType::F64)?.to_f64_vec()[0])
+            FillKind::Float(scalar_to_column(value, DType::F64)?.get_f64(0))
         } else {
             return Err(invalid()?);
         };

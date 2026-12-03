@@ -313,7 +313,7 @@ def test_fill_into_unbounded_frame():
     assert same_exact(out[:, 0], data['close'])
 
 
-@pytest.mark.parametrize('source', ['float64', 'float32', 'int64', 'int32', 'bool', 'datetime64[ns]'])
+@pytest.mark.parametrize('source', ['float64', 'float32', 'int64', 'int64-outside-domain', 'int32', 'bool', 'datetime64[ns]'])
 @pytest.mark.parametrize('dest, bits', [(np.float32, np.uint32), (np.float64, np.uint64)])
 @pytest.mark.parametrize('missing', [False, True])
 @pytest.mark.parametrize('window', [None, 3])
@@ -321,8 +321,8 @@ def test_fill_into_native_values_match_float64_export(source, dest, bits, missin
     values = {
         'float64': [10., -0., 1.5, -2.5],
         'float32': [10., -0., 1.5, -2.5],
-        # This rounds differently if cast directly from int64 to float32.
-        'int64': [10, -(2**63), 2**62 + 2**38 + 1, 2**63 - 1],
+        'int64': [10, -(2**53), 2**52 + 2**28 + 1, 2**53],
+        'int64-outside-domain': [10, -(2**63), 2**62 + 2**38 + 1, 2**63 - 1],
         'int32': [10, -(2**31), 2**24 + 1, 2**31 - 1],
         'bool': [False, True, False, True],
         'datetime64[ns]': [10, -1, 2**62 + 2**38 + 1, 2**63 - 1],
@@ -333,12 +333,19 @@ def test_fill_into_native_values_match_float64_export(source, dest, bits, missin
             values[2] = np.datetime64('NaT', 'ns')
     elif missing:
         values[2] = None
-    df = DataFrame({'x': values, 'y': values}, dtype=source, window=window,
+    dtype = 'int64' if source == 'int64-outside-domain' else source
+    df = DataFrame({'x': values, 'y': values}, dtype=dtype, window=window,
                    max_lookback=1 if window else None)
-    assert df['x'].dtype == source
-    # The allocating float64 export is the legacy conversion oracle.
+    assert df['x'].dtype == dtype
+    out = np.full(df.shape, -1, dtype=dest, order='F')[::-1, ::-1]
+    if source == 'int64-outside-domain':
+        with pytest.raises(TypeError, match='column "x".*outside the float64-exact range'):
+            df.fill_into(out)
+        np.testing.assert_array_equal(out, -1)
+        return
+
+    # Compare the float32 narrowing bit for bit to the allocated float64 export.
     expected = df.to_numpy(dtype='float64').astype(dest)
-    out = np.empty(df.shape, dtype=dest, order='F')[::-1, ::-1]
     df.fill_into(out)
     np.testing.assert_array_equal(out.view(bits), expected.view(bits))
 

@@ -372,8 +372,8 @@ impl PyDataFrame {
                 let hidden = old.slice(0, start);
                 let kept = hidden.convert_lossless(dtype).map_err(|_| inexact())?;
                 // a float narrowing rounds by design: every hidden value must survive it
-                if dtype.is_float() && hidden.require_numeric().is_ok() {
-                    let (was, now) = (hidden.to_f64_vec(), kept.to_f64_vec());
+                if dtype.is_float() && hidden.dtype().is_float() {
+                    let (was, now) = (hidden.to_f64_vec().map_err(pyerr)?, kept.to_f64_vec().map_err(pyerr)?);
                     if was
                         .iter()
                         .zip(&now)

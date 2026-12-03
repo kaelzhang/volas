@@ -12,7 +12,7 @@ fn short_passes(text: &str) {
         let ops = Operands::new(&df, cmd.series);
         let marks: Vec<_> = (1..n).collect();
         if let Some(pass) = compute(&ops, &cmd, &marks) {
-            let want = crate::exec::execute(&df, &node).unwrap().to_f64_vec();
+            let want = crate::exec::execute(&df, &node).unwrap().to_f64_vec().unwrap();
             assert_eq!(pass.values.len(), want.len());
             assert!(pass.values.iter().zip(want).all(|(a, b)| *a == b || a.is_nan() && b.is_nan()), "{text} n={n}");
         }

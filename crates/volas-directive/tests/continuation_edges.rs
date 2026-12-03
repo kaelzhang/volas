@@ -57,8 +57,8 @@ fn a_warmup_checkpoint_keeps_bounded_state_without_raw_columns() {
     assert!(cp.raw.is_empty());
     let (got, next) = replay(&df.slice_data(2, 60), &node, &cp, 58, df.origin()).unwrap();
     let full = execute(&df, &node).unwrap();
-    assert_eq!(got.to_f64_vec().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-        full.to_f64_vec()[2..].iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    assert_eq!(got.to_f64_vec().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        full.to_f64_vec().unwrap()[2..].iter().map(|v| v.to_bits()).collect::<Vec<_>>());
     assert!(next.state.is_some());
     assert!(next.raw.is_empty());
 }

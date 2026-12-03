@@ -717,7 +717,7 @@ mod tests {
             let last = resume_into(&df, &node, &next, 49..50, Preserve, &mut out).unwrap();
             let end = resume_into(&df, &node, &last, 50..50, Preserve, &mut out).unwrap();
             assert_eq!(out[..2].iter().map(|v| v.to_bits()).collect::<Vec<_>>(), prefix);
-            let full = crate::exec::execute(&df, &node).unwrap().to_f64_vec();
+            let full = crate::exec::execute(&df, &node).unwrap().to_f64_vec().unwrap();
             assert_eq!(out.len(), 32);
             assert!(out[2..].iter().zip(&full[20..]).all(|(a, b)| a.to_bits() == b.to_bits()));
             assert_eq!(end, last);

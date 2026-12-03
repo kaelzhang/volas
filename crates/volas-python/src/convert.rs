@@ -23,11 +23,11 @@ use crate::*;
 /// the fresh-result path (`df.exec(directive)`). A bool / int column holding a
 /// missing cell, and the rarer `Str` / `Datetime` columns, take the borrowing export
 /// instead, so a missing cell is exported as missing — never as its payload.
-pub(crate) fn column_into_numpy<'py>(py: Python<'py>, col: Column) -> PyResult<Bound<'py, PyAny>> {
-    col.into_export(crate::numpy_export::NumpyExport(py))
+pub(crate) fn column_into_numpy<'py>(py: Python<'py>, col: Column, name: &str) -> PyResult<Bound<'py, PyAny>> {
+    col.into_export(crate::numpy_export::NumpyExport(py, name))
 }
 
-pub(crate) fn column_to_numpy<'py>(py: Python<'py>, col: &Column) -> PyResult<Bound<'py, PyAny>> {
+pub(crate) fn column_to_numpy<'py>(py: Python<'py>, col: &Column, name: Option<&str>) -> PyResult<Bound<'py, PyAny>> {
     Ok(match col.view() {
         ColumnView::F64(v) => v.to_vec().into_pyarray(py).into_any(),
         ColumnView::F32(v) => v.to_vec().into_pyarray(py).into_any(),
@@ -44,8 +44,11 @@ pub(crate) fn column_to_numpy<'py>(py: Python<'py>, col: &Column) -> PyResult<Bo
         ColumnView::Bool(..) => return Err(bool_na_err()),
         // numpy int cannot hold a missing value -> float64 with NaN (pandas
         // Int64.to_numpy() semantics); a dense column keeps its native dtype.
-        ColumnView::I64(..) | ColumnView::I32(..) => {
-            col.to_f64_vec().into_pyarray(py).into_any()
+        ColumnView::I64(v, val) => {
+            Column::export_i64_as_f64(v, val, name).map_err(pyerr)?.into_pyarray(py).into_any()
+        }
+        ColumnView::I32(..) => {
+            col.to_f64_vec().map_err(pyerr)?.into_pyarray(py).into_any()
         }
         // String columns become NumPy object arrays (pandas `object` dtype).
         ColumnView::Str(v, val) => crate::numpy_export::string_array(py, v, val)?,
@@ -113,6 +116,7 @@ fn object_cells<'py>(
 pub(crate) fn column_to_numpy_with<'py>(
     py: Python<'py>,
     col: &Column,
+    name: Option<&str>,
     dtype: Option<&Bound<'py, PyAny>>,
     na_value: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
@@ -120,7 +124,7 @@ pub(crate) fn column_to_numpy_with<'py>(
         return columns_to_numpy_with(py, std::slice::from_ref(col), col.len(), dt, na_value, false);
     }
     let Some(nv) = na_value.filter(|_| col.has_missing()) else {
-        return column_to_numpy(py, col);
+        return column_to_numpy(py, col, name);
     };
     // The default NA model is independent of explicit target conversion.
     if let ColumnView::Bool(v, val) = col.view() {
@@ -131,7 +135,7 @@ pub(crate) fn column_to_numpy_with<'py>(
             Ok(cells)
         };
     }
-    let base = column_to_numpy(py, col)?;
+    let base = column_to_numpy(py, col, name)?;
     base.set_item(na_mask(py, col), nv)?;
     Ok(base)
 }

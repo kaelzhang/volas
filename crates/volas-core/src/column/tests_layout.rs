@@ -234,9 +234,9 @@ fn adopted_buffers_validate_storage_pairing_and_keep_the_allocation() {
 fn consuming_typed_exports_move_unique_buffers_and_convert_other_dtypes() {
     let floats = Column::f64(vec![1.0, 2.0]);
     let ptr = floats.as_f64().unwrap().as_ptr();
-    let values = floats.into_f64_vec();
+    let values = floats.into_f64_vec().unwrap();
     assert_eq!(values.as_ptr(), ptr);
-    assert_eq!(Column::i64(vec![1]).into_f64_vec(), vec![1.0]);
+    assert_eq!(Column::i64(vec![1]).into_f64_vec().unwrap(), vec![1.0]);
     let ints = Column::i64(vec![1, 2]);
     let ptr = ints.as_i64().unwrap().as_ptr();
     let values = ints.into_i64_vec().unwrap();
@@ -272,10 +272,10 @@ fn a_float64_export_reads_only_an_in_bounds_range_for_every_dtype() {
         Column::datetime(vec![1, 2]),
     ];
     for col in &columns {
-        assert_eq!(col.export_f64(0..2, export::CollectF64).len(), 2, "{}", col.dtype());
+        assert_eq!(col.export_f64(0..2, None, export::CollectF64).unwrap().len(), 2, "{}", col.dtype());
         #[allow(clippy::reversed_empty_ranges)]
         for range in [0..3, 2..3, 3..3, 2..1] {
-            let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| col.export_f64(range.clone(), export::CollectF64)));
+            let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| col.export_f64(range.clone(), None, export::CollectF64)));
             assert!(read.is_err(), "{} read {range:?} of 2 rows", col.dtype());
         }
     }

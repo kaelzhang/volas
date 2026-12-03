@@ -530,24 +530,22 @@ impl DataFrame {
     }
 
     /// Flatten to a row-major (C-order) 2-D `f64` buffer for NumPy export,
-    /// returning `(data, height, width)`. Float64 inputs are borrowed; other
-    /// dtypes use the validity-aware conversion, so a missing cell (int/bool NA, datetime NaT,
-    /// str) exports as `NaN` — not the raw placeholder — matching the 1-D
-    /// `Series` export and `pandas` `Int64.to_numpy()`.
-    pub fn to_row_major_f64(&self) -> (Vec<f64>, usize, usize) {
+    /// returning `(data, height, width)`. Missing cells become NaN. A present
+    /// int64 outside the float64 domain raises a dtype error naming the column.
+    pub fn to_row_major_f64(&self) -> Result<(Vec<f64>, usize, usize)> {
         let h = self.height;
         let w = self.columns.len();
         let mut out = vec![0.0f64; h * w];
         for (j, c) in self.columns.iter().enumerate() {
-            let col = match c {
-                Column { data: ColumnData::F64(v) } => std::borrow::Cow::Borrowed(v.as_slice()),
-                _ => std::borrow::Cow::Owned(c.to_f64_vec()),
-            };
-            for i in 0..h {
-                out[i * w + j] = col[i];
+            if let Some(col) = c.as_f64() {
+                for (i, &value) in col.iter().enumerate() {
+                    out[i * w + j] = value;
+                }
+            } else {
+                c.export_f64(0..h, Some(&self.names[j]), RowMajorF64 { out: &mut out, width: w, column: j })?;
             }
         }
-        (out, h, w)
+        Ok((out, h, w))
     }
 
     /// Flatten to a row-major (C-order) 2-D `i64` buffer for an **exact** integer
@@ -576,6 +574,31 @@ impl DataFrame {
             }
         }
         (out, h, w)
+    }
+}
+
+struct RowMajorF64<'a> {
+    out: &'a mut [f64],
+    width: usize,
+    column: usize,
+}
+
+impl crate::column::F64Export for RowMajorF64<'_> {
+    type Output = ();
+
+    #[inline]
+    fn write(self, values: impl ExactSizeIterator<Item = f64>) {
+        for (i, value) in values.enumerate() {
+            self.out[i * self.width + self.column] = value;
+        }
+    }
+
+    #[inline]
+    fn try_write(self, values: impl ExactSizeIterator<Item = Result<f64>>) -> Result<()> {
+        for (i, value) in values.enumerate() {
+            self.out[i * self.width + self.column] = value?;
+        }
+        Ok(())
     }
 }
 

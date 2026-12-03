@@ -47,7 +47,7 @@ fn same_chain(a: Option<&Vec<f64>>, b: Option<&Vec<f64>>) -> bool {
 fn values(col: &volas_core::Column) -> Vec<f64> {
     match col.as_bool() {
         Some(_) => (0..col.len()).map(|i| col.truth_at(i).map_or(f64::NAN, |t| f64::from(u8::from(t)))).collect(),
-        None => col.to_f64_vec(),
+        None => col.to_f64_vec().unwrap(),
     }
 }
 

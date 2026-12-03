@@ -467,7 +467,7 @@ that has lost both the `int` dtype and the distinction between a real value and 
 hole. Because volas keeps it a `Series`, the result flows losslessly into the next
 operation.
 
-### `to_numpy` / `to_pandas` are explicit, lossy boundaries
+### `to_numpy` / `to_pandas` choose a missing-value representation
 
 numpy genuinely cannot represent `volas.NA` in an integer or boolean array, so when —
 and only when — you explicitly ask to leave volas, missing values export as `NaN`
@@ -512,7 +512,7 @@ contract governs *computation*, not what you convert *out*). The matrix:
 
 | frame \ dtype | `None` (default) | `"object"` | integer / bool | float |
 |---|---|---|---|---|
-| numeric / bool | `float64` matrix | typed-cell object | exact cast | cast |
+| numeric / bool | `float64` matrix, exact integer domain | typed-cell object | exact cast | cast |
 | datetime | 2-D `datetime64[ns]` | `Timestamp` / `NA` | **exact epoch-ns** (NaT → `i64::MIN`) | epoch-ns as float (lossy past 2⁵³, NaT → `NaN`) |
 | mixed | object (typed cells) | typed-cell object | exact cast | cast |
 | contains `str` | object (typed cells) | strings kept | **error** | **error** |
@@ -522,11 +522,17 @@ So `dtype="object"` is always **lossless** (each cell its own typed value —
 channel (a datetime exports its true epoch-ns; a large `int64` survives past 2⁵³ —
 neither round-trips through `float64`), a **float** dtype is your sanctioned lossy
 opt-in (epoch-ns as float), and a `str` column rejects any **numeric** dtype (it has
-no numeric meaning — use `dtype="object"`). This mirrors `pandas.DataFrame.to_numpy`.
+no numeric meaning — use `dtype="object"`). pandas can keep a homogeneous integer
+or bool dtype by default. volas uses a float64 matrix for any numeric/bool frame
+and raises `TypeError` naming the column for any integer outside `±2**53`. The
+same check applies when a nullable integer Series or directive result uses its
+default float64 export, or when the pandas `'numpy'` backend converts a nullable
+integer column. The pandas `'numpy_nullable'` backend preserves the integers and NA.
 
 `DataFrame.fill_into(out)` writes into a preallocated float32 or float64 matrix.
-It applies the float64 conversion rules before narrowing to float32 and maps
-missing cells to NaN. The export uses no temporary storage that grows with the
+It checks the float64 integer domain before writing to either destination dtype
+and maps missing cells to NaN. A float32 destination then rounds the float64
+result. The export uses no temporary storage that grows with the
 frame's rows or columns. See the [DataFrame API](docs/dataframe-api.md#fill_intoout-columnsnone--write-into-a-preallocated-array)
 for writable-borrow and column-selection bookkeeping.
 
