@@ -126,3 +126,59 @@ def test_raw_warmup_checkpoint_refuses_a_nonnumeric_replacement():
     with pytest.raises(TypeError, match='checkpoint'):
         sliced['close'] = ['bad'] * 30
     assert sliced['close'].to_list() == list(range(551, 581))
+
+
+def test_raw_warmup_checkpoint_with_stateless_operand_crosses_warmup_and_continues():
+    directive = 'ema:3+wma:600+hhv:100@close'
+    source = DataFrame({'close': list(range(1, 581))})
+    source[directive]
+    sliced = source.iloc[550:]
+    assert _state(sliced)['computed'][0]['checkpoint']['raw']
+    sliced['close'] = [100.5] * 30
+    sliced.fulfill()
+    for _ in range(24):
+        sliced.append({'close': 101.5})
+    expected = DataFrame({'close': [*map(float, range(1, 551)), *([100.5] * 30), *([101.5] * 24)]})
+    assert_exact(sliced[directive].to_numpy(), expected[directive].to_numpy()[550:])
+    sliced.append({'close': 102.5})
+    expected_next = DataFrame({'close': [*map(float, range(1, 551)), *([100.5] * 30), *([101.5] * 24), 102.5]})
+    assert_exact(sliced[directive].to_numpy(), expected_next[directive].to_numpy()[550:])
+
+
+def test_raw_warmup_checkpoint_survives_anchor_slice_prefix_slice_and_compaction():
+    # Advancing past an anchor boundary retains lead rows from the raw checkpoint.
+    directive = 'ema:3+wma:600+hhv:600@close'
+    seed = [float(i) for i in range(1, 581)]
+    tail_vals = [101.5] * 600
+    source = DataFrame({'close': seed})
+    source[directive]
+    sliced = source.iloc[550:]
+    sliced.append(DataFrame({'close': tail_vals}, index=list(range(580, 1180))))
+    sliced.fulfill()
+    far = sliced.iloc[520:]
+    far.iloc[0, 0] = 999.0
+    full_far = [*seed, *tail_vals]
+    full_far[1070] = 999.0
+    assert_exact(far[directive].to_numpy(), DataFrame({'close': full_far})[directive].to_numpy()[1070:])
+
+    # A prefix slice recovers its carried states lazily from the raw warm-up checkpoint.
+    prefix = sliced.iloc[:60]
+    prefix.append(DataFrame({'close': [102.5]}, index=[610]))
+    full_prefix = [*seed, *tail_vals[:30], 102.5]
+    assert_exact(prefix[directive].to_numpy(), DataFrame({'close': full_prefix})[directive].to_numpy()[550:])
+
+    # Wrapping a raw-checkpoint slice in a windowed frame captures pending across replay and compacts cleanly.
+    window_dir = 'ema:3+wma:600'
+    src_w = DataFrame({'close': seed})
+    src_w[window_dir]
+    win = DataFrame(src_w.iloc[550:], window=10, max_lookback=[window_dir])
+    pre_compact = [101.5] * 1185
+    post_compact = [102.5] * 15
+    win.append(DataFrame({'close': pre_compact}, index=list(range(580, 1765))))
+    win.fulfill()
+    win.append(DataFrame({'close': post_compact}, index=list(range(1765, 1780))))
+    win.fulfill()
+    win.iloc[0, 0] = 999.0
+    full_win = [*seed, *pre_compact, *post_compact]
+    full_win[-10] = 999.0
+    assert_exact(win[window_dir].to_numpy(), DataFrame({'close': full_win})[window_dir].to_numpy()[-10:])

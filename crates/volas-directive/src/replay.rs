@@ -95,9 +95,13 @@ pub fn states_at(frame: &DataFrame, name: &str, end: usize) -> Option<(Vec<f64>,
         if crate::exec::requires_prefix_checkpoint(node) {
             return history.live_at(last, end > 1);
         }
-        let from = history.nearest(last).map_or(history.history.since, |cp| cp.at + 1);
+        let nearest = history.nearest(last);
+        let from = nearest.as_ref().map_or(history.history.since, |cp| cp.at + 1);
         if last - from.min(last) > volas_core::dataframe::ANCHOR_SPACING {
             return None;
+        }
+        if let Some(cp) = nearest.as_ref().filter(|cp| cp.state.is_none()) {
+            return crate::exec_resume::history::replay_raw_states(&history.rows, node, cp, last, end > 1);
         }
         let before = (end > 1).then(|| history.at(last - 1)).flatten();
         let at = match &before {
@@ -199,6 +203,15 @@ impl Replayed<'_> {
             return None;
         }
         let mut from = self.nearest(at);
+        if let Some(cp) = from.as_ref().filter(|cp| cp.state.is_none()) {
+            let (point, anchors) = crate::exec_resume::history::replay_raw_anchors(
+                &self.rows, h.node, cp, at, last_row, deferred,
+            )?;
+            for anchor in anchors {
+                h.anchors.keep(volas_core::CheckpointRef::from(anchor));
+            }
+            return Some(point);
+        }
         loop {
             let done = from.as_ref().map_or(h.since, |cp| cp.at + 1); // the next row to replay
             let stop = if deferred { at } else { ((done / spacing + 1) * spacing - 1).min(at) };
@@ -359,5 +372,38 @@ mod checkpoint_sharing_tests {
                 assert!(checkpoint_at(&frame, text, at).is_none(), "{text} at {at}");
             }
         }
+    }
+
+    #[test]
+    fn raw_warmup_checkpoint_replays_states_and_anchors_through_replayer() {
+        let text = "ema:3+wma:600+hhv:100@close";
+        let node = crate::parse(text).unwrap();
+        let mut frame = DataFrame::new(
+            vec!["close".into()],
+            vec![volas_core::Column::f64((551..=1040).map(|i| i as f64).collect())],
+            None,
+        ).unwrap().with_origin(550).unwrap();
+        let reach = crate::lookback::reach(&node);
+        frame.set_computed_column(text, volas_core::Column::f64(vec![f64::NAN; 490]), std::sync::Arc::new((*node).clone()), reach).unwrap();
+        let mut carried = frame.continuation();
+        carried.computed[0].since = 0;
+        carried.computed[0].checkpoint = Some(volas_core::Checkpoint {
+            at: 549,
+            state: None,
+            raw: vec![("close".into(), volas_core::Column::i64((1..=550).collect()))],
+        });
+        let base = DataFrame::new(frame.names().to_vec(), frame.columns().to_vec(), None).unwrap();
+        let frame = base.with_continuation(carried, |_| Ok((std::sync::Arc::new((*node).clone()), reach)), |_, _| true).unwrap();
+
+        let (state, before) = states_at(&frame, text, 54).unwrap();
+        assert!(!state.is_empty() && before.is_some());
+        let anchor_pt = checkpoint_at(&frame, text, 1030).unwrap();
+        assert_eq!(anchor_pt.at, 1030);
+        assert!(anchor_pt.state.is_some());
+
+        // An invalid raw checkpoint (empty raw columns) declines cleanly.
+        let mut bad = frame.clone();
+        bad.set_computed_checkpoint(text, Ok(volas_core::Checkpoint { at: 549, state: None, raw: vec![] }));
+        assert!(checkpoint_at(&bad, text, 603).is_none());
     }
 }

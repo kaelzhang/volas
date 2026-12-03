@@ -361,8 +361,9 @@ impl Ast {
     /// The raw frame rows a continuation needs before its first new row, fixed at binding.
     pub fn resume_rows(&self) -> usize { self.resume_rows }
 
-    /// The frame rows still needed when a standalone kernel takes its tail from state.
-    pub(crate) fn resume_inputs(&self) -> usize { self.resume_inputs }
+    /// The minimum raw frame rows a continuation needs before its first new row
+    /// when finite-window nodes read their carried tails from state.
+    pub fn resume_inputs(&self) -> usize { self.resume_inputs }
 }
 
 impl PartialEq for Ast {
@@ -389,6 +390,7 @@ pub struct ChainPlan {
     pub(crate) top: Box<BoundNode>,
     pub(crate) span: usize,
     pub(crate) frame_span: usize,
+    pub(crate) input_span: usize,
     pub(crate) integer_result: bool,
 }
 

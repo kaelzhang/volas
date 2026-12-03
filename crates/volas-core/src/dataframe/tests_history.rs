@@ -354,3 +354,57 @@ fn rewriting_a_cached_column_from_row_zero_restarts_its_first_present_position()
     assert_eq!(continuation.computed[0].since, 2);
     assert_eq!(continuation.computed[0].first_present, Some(3));
 }
+
+#[test]
+fn advancing_past_a_raw_checkpoint_retains_its_prefix_in_the_new_lead() {
+    struct StateAt;
+    impl Replay for StateAt {
+        fn boundary(&self, frame: &DataFrame, _name: &str, start: usize) -> Option<Checkpoint> {
+            Some(Checkpoint { at: frame.origin() + start - 1, state: Some(vec![1.0].into()), raw: vec![] })
+        }
+        fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> Option<(Vec<f64>, Option<Vec<f64>>)> { None }
+    }
+
+    let mut frame = DataFrame::new(
+        vec!["close".into(), "short".into(), "extra".into()],
+        vec![
+            Column::f64((550..1130).map(|i| i as f64).collect()),
+            Column::f64((550..1130).map(|i| i as f64).collect()),
+            Column::f64((550..1130).map(|i| i as f64).collect()),
+        ],
+        None,
+    ).unwrap().with_origin(550).unwrap();
+    let reach = Reach { lookback: 599, resume: 600, continuation: 599, history: History::Carried };
+    frame.set_computed_column("full", Column::f64(vec![0.0; 580]), std::sync::Arc::new(()), reach).unwrap();
+    frame.set_computed_column("part", Column::f64(vec![0.0; 580]), std::sync::Arc::new(()), reach).unwrap();
+    let mut carried = frame.continuation();
+    carried.computed[0].since = 0;
+    carried.computed[0].checkpoint = Some(Checkpoint {
+        at: 549, state: None, raw: vec![("close".into(), Column::i64((0..550).collect()))],
+    });
+    carried.computed[1].since = 500;
+    carried.computed[1].checkpoint = Some(Checkpoint {
+        at: 549, state: None, raw: vec![("short".into(), Column::i64((500..550).collect()))],
+    });
+    let base = DataFrame::new(frame.names().to_vec(), frame.columns().to_vec(), None).unwrap();
+    let frame = base.with_continuation(carried, |_| Ok((std::sync::Arc::new(()), reach)), |_, _| true).unwrap();
+
+    // Selecting at start=520 (origin 1070) exceeds ANCHOR_SPACING and needs 600 lead rows [470, 1070):
+    // 520 from frame columns + 80 from raw checkpoints (`close` full, `short` partially padded, `extra` NA-padded).
+    assert!(StateAt.continuation(&frame, "full", 1).is_none());
+    let sliced = frame.rows(520, 580, &StateAt);
+    assert_eq!(sliced.lead_rows(), 600);
+    let cont = sliced.continuation();
+    let lead_col = |name: &str| cont.lead.iter().find(|(n, _)| n == name).unwrap().1.to_f64_vec().unwrap();
+    let close_lead = lead_col("close");
+    assert_eq!(close_lead[0], 470.0);
+    assert_eq!(close_lead[79], 549.0);
+    assert_eq!(close_lead[80], 550.0);
+    let short_lead = lead_col("short");
+    assert!(short_lead[..30].iter().all(|v| v.is_nan()));
+    assert_eq!(short_lead[30], 500.0);
+    assert_eq!(short_lead[80], 550.0);
+    let extra_lead = lead_col("extra");
+    assert!(extra_lead[..80].iter().all(|v| v.is_nan()));
+    assert_eq!(extra_lead[80], 550.0);
+}

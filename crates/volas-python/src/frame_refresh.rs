@@ -123,7 +123,7 @@ impl PyDataFrame {
         let origin = self.inner.origin();
         // The snapshot already checked this cursor while borrowing its metadata.
         // Only a replay or step needs to borrow the state words again.
-        let can_resume = warm && vr >= reach.resume;
+        let can_resume = warm && vr >= node.resume_inputs();
         let mut has_resume = can_resume && has_state;
         // A selection ending before its source's last row carries a recursion's states
         // lazily: those as of its last valid row are replayed here, the first time the
@@ -302,7 +302,7 @@ impl PyDataFrame {
     ) -> PyResult<()> {
         let off = led.height() - height;
         let mut row = vr;
-        if warm && vr + off >= reach.resume && self.inner.computed_resume_state(name).is_some() {
+        if warm && vr + off >= node.resume_inputs() && self.inner.computed_resume_state(name).is_some() {
             while row < height {
                 let value = self.inner.resume_computed_value(name, |_, prev, _, next| {
                     step_row(
@@ -557,6 +557,17 @@ impl PyDataFrame {
             let (tail, after, before) =
                 volas_directive::exec::replay_live(df, node, &checkpoint, df.height(), since).ok_or_else(fail)?;
             return self.inner.continue_computed(name, from, &tail, after, before).map_err(pyerr);
+        }
+        if checkpoint.state.is_none() {
+            let (tail, last, before, kept) =
+                volas_directive::exec::replay_raw(df, node, &checkpoint, pending).ok_or_else(fail)?;
+            self.inner
+                .continue_computed(name, from, &tail, last, before)
+                .map_err(pyerr)?;
+            if kept.is_some() {
+                self.inner.set_computed_pending(name, kept);
+            }
+            return Ok(());
         }
         // the replay's stops, in `df`'s rows: the pending row's, the row before the last, the last
         let stop = pending
