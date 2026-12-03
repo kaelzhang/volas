@@ -1,0 +1,10 @@
+disallowed-methods = [
+    { path = "pyo3::types::PyDictMethods::iter", reason = "panics (PanicException) if Python code or another thread mutates the dict mid-iteration; snapshot via crate::sequence::dict_items instead" },
+    { path = "pyo3::types::PyDictMethods::locked_for_each", reason = "calls PyDictMethods::iter and panics (PanicException) on mid-iteration mutation; snapshot via crate::sequence::dict_items instead" },
+    { path = "pyo3::types::PySetMethods::iter", reason = "panics (PanicException) if the set is mutated mid-iteration; snapshot or iterate via try_iter instead" },
+]
+
+disallowed-types = [
+    { path = "pyo3::types::iter::BoundDictIterator", reason = "panics (PanicException) if Python code or another thread mutates the dict mid-iteration; snapshot via crate::sequence::dict_items instead" },
+    { path = "pyo3::types::iter::BoundSetIterator", reason = "panics (PanicException) if the set is mutated mid-iteration; snapshot or iterate via try_iter instead" },
+]

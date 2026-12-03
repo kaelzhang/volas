@@ -45,22 +45,29 @@ impl PyDataFrame {
             };
             let (names, vcols) = match &columns {
                 None => {
-                    let mut names = Vec::new();
-                    let mut vcols = Vec::new();
-                    for (k, v) in dict.iter() {
+                    let items = crate::sequence::dict_items(dict);
+                    let mut names = Vec::with_capacity(items.len());
+                    let mut vcols = Vec::with_capacity(items.len());
+                    for entry in items {
+                        let (k, v) = entry?;
                         names.push(k.extract::<String>()?);
                         vcols.push(pyany_to_column(&v)?);
                     }
                     (names, vcols)
                 }
                 Some(cols) => {
-                    // Strict select: build only the named columns, in order.
-                    let mut vcols = Vec::with_capacity(cols.len());
+                    // Strict select: snapshot the requested values first, then convert
+                    // from the snapshot so callbacks cannot mutate later lookups.
+                    let mut raw = Vec::with_capacity(cols.len());
                     for name in cols {
                         let v = dict.get_item(name)?.ok_or_else(|| {
                             PyKeyError::new_err(format!("column \"{name}\" not found"))
                         })?;
-                        vcols.push(pyany_to_column(&v)?);
+                        raw.push(v);
+                    }
+                    let mut vcols = Vec::with_capacity(raw.len());
+                    for v in &raw {
+                        vcols.push(pyany_to_column(v)?);
                     }
                     (cols.clone(), vcols)
                 }
