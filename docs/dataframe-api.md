@@ -923,6 +923,8 @@ its last row is their cumulation. On a tf-aware frame:
   last row** (`df.iloc[-1]`) with the period's cumulation. A bar with the same
   timestamp as the latest fine bar replaces that bar. An earlier timestamp raises
   `ValueError` and leaves the frame unchanged. A bar of a later period starts a new row.
+- One append of multiple fine bars commits the entire batch together. A rejected
+  bar leaves the frame, cached directives and open period unchanged.
 - A bar of the frame's **own** time frame stamped at the period start — e.g. an
   exchange `15m` kline pushed again and again while it forms — **replaces the
   last row whole** while it is the only bar held in the open period.

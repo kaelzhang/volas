@@ -165,12 +165,20 @@ impl volas_core::Replay for NoReplay {
     fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> Option<(Vec<f64>, Option<Vec<f64>>)> { None }
 }
 
+fn projected_frame_with_lead() -> DataFrame {
+    let plain = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![3.])], None).unwrap();
+    let history = volas_core::dataframe::Continuation {
+        origin: 2,
+        stale_by_write: false,
+        lead: vec![("x".into(), Column::f64(vec![2.]))],
+        computed: vec![],
+    };
+    plain.with_continuation(history, |_| unreachable!(), |_, _| unreachable!()).unwrap()
+}
+
 #[test]
 fn projected_writes_admit_their_own_retained_history() {
-    let mut parent = DataFrame::new(vec!["x".into(), "cache".into()], vec![Column::f64(vec![1., 2., 3.]), Column::f64(vec![1., 2., 3.])], None).unwrap();
-    parent.set_computed("cache", Arc::new(()), Reach { lookback: 1, resume: 1, continuation: 1, history: History::Window }).unwrap();
-    let slice = parent.rows(2, 3, &NoReplay);
-    let mut before = slice.forming_fold_probe();
+    let mut before = projected_frame_with_lead();
     assert!(before.lead_rows() > 0);
     let mut current = before.clone();
     let plan = FoldLayout::new(&current, |_| CombineOp::Sum).unwrap();
@@ -442,10 +450,7 @@ fn bound_checkpoint_rejects_shape_schema_and_overflow_before_publication() {
 
 #[test]
 fn bound_checkpoint_keeps_retained_lead_and_cancelled_append_keeps_dense_mask() {
-    let mut parent = DataFrame::new(vec!["x".into(), "cache".into()], vec![Column::f64(vec![1., 2., 3.]), Column::f64(vec![1., 2., 3.])], None).unwrap();
-    parent.set_computed("cache", Arc::new(()), Reach { lookback: 1, resume: 1, continuation: 1, history: History::Window }).unwrap();
-    let slice = parent.rows(2, 3, &NoReplay);
-    let mut before = slice.forming_fold_probe();
+    let mut before = projected_frame_with_lead();
     let mut current = before.clone();
     let plan = FoldLayout::new(&current, |_| CombineOp::Sum).unwrap();
     let rows = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![4.])], None).unwrap();
@@ -470,6 +475,15 @@ fn bound_checkpoint_keeps_retained_lead_and_cancelled_append_keeps_dense_mask() 
     assert_eq!(target.column("x").unwrap().null_count(), 0);
     bar.prepare_append_cached(&mut target, &mut projected).unwrap().land().unwrap();
     assert_eq!(target.column("x").unwrap().null_count(), 1);
+}
+
+#[test]
+fn a_frame_with_only_a_lead_keeps_its_origin() {
+    let frame = projected_frame_with_lead();
+    assert_eq!(frame.lead_rows(), 1);
+    assert!(!frame.is_computed("x"));
+    assert_eq!(frame.clone().with_origin(frame.origin()).unwrap().origin(), 2);
+    assert!(matches!(frame.with_origin(3), Err(volas_core::VolasError::Value(_))));
 }
 
 #[test]

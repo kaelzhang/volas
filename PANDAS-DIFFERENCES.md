@@ -656,8 +656,8 @@ the live feed must be well-ordered: a `NaT`-timestamped bar (no period — symme
 with `cumulate`, which also rejects `NaT`) and an **out-of-order** bar (a timestamp
 earlier than the forming period's latest bar) both **raise**, rather than silently
 producing a `NaT` period row or a non-monotonic index. Re-sending the latest fine
-bar (same timestamp) replaces it. Handle late / re-ordered data explicitly
-before folding.
+bar (same timestamp) replaces it. A rejected multi-bar append leaves the frame
+and open period unchanged. Handle late or reordered data explicitly before folding.
 
 ### A missing column name raises `DirectiveValueError`, not `KeyError`
 

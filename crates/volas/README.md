@@ -78,6 +78,8 @@ Use `Column::validity_mask(false)` to mark missing rows.
 `origin + height` must fit in a `usize`. Appending rows rejects a result
 past that limit with `VolasError::Overflow` before publishing any row changes.
 For cached directives the exclusive end must also be at most `2^53`.
+Set the origin before caching directives or retaining leading rows. Changing
+the origin of a frame with either kind of history returns `VolasError::Value`.
 `DataFrame::set_computed` and `DataFrame::set_computed_column` return
 `VolasError::Overflow` if the cache would exceed that limit.
 
