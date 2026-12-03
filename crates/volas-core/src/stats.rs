@@ -14,7 +14,7 @@
 use std::cmp::Ordering;
 
 use crate::error::Result;
-use crate::float::{Wide, wide_average};
+use crate::float::{NormalizedPairs, Wide, wide_average};
 use crate::numeric::{overflow, Numeric};
 
 /// Cumulative sum (pandas `cumsum`, skipna=True), dtype-preserving; an integer
@@ -389,19 +389,42 @@ pub fn cov(x: &[f64], y: &[f64]) -> f64 {
     if n < 2 {
         return f64::NAN;
     }
-    let dof = (n - 1) as f64;
-    let sum = deviation_products(p.iter().copied());
-    if (LOWEST_MOMENT..=f64::MAX).contains(&sum.abs()) {
-        sum / dof
-    } else {
-        covariance_wide(p.iter().copied(), n, n - 1)
-    }
+    let rows = p.iter().copied();
+    covariance_from(deviation_products(rows.clone()), n - 1, false, || recover_covariance(rows, n, n - 1))
 }
 
-fn deviation_products(pairs: impl Iterator<Item = (f64, f64)> + Clone) -> f64 {
+/// The ordinary cross sum, in source order.
+#[doc(hidden)]
+pub fn deviation_products(pairs: impl Iterator<Item = (f64, f64)> + Clone) -> f64 {
     let mx = deviation_center(pairs.clone().map(|t| t.0));
     let my = deviation_center(pairs.clone().map(|t| t.1));
     pairs.map(|(a, b)| (a - mx) * (b - my)).sum()
+}
+
+#[inline(always)]
+fn trusted_cross(sum: f64) -> bool {
+    (LOWEST_MOMENT..=f64::MAX).contains(&sum.abs())
+}
+
+/// Read a cross sum, whether reduced in row order or maintained by a slide.
+/// A certified zero from exact, in-range products needs no recovery.
+#[doc(hidden)]
+#[inline]
+pub fn covariance_from(sum: f64, dof: usize, exact_zero: bool, recover: impl FnOnce() -> f64) -> f64 {
+    if exact_zero || trusted_cross(sum) { sum / dof as f64 } else { recover() }
+}
+
+#[cold]
+#[inline(never)]
+#[doc(hidden)]
+pub fn recover_covariance(pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize, dof: usize) -> f64 {
+    if let Some(NormalizedPairs { rows, scales: [x, y] }) = NormalizedPairs::new(pairs.clone()) {
+        let sum = deviation_products(rows.iter().copied());
+        if trusted_cross(sum) {
+            return x.product(y).restore(sum / dof as f64, 1);
+        }
+    }
+    covariance_wide(pairs, n, dof)
 }
 
 /// Deviations for an extreme pair of samples. Keep their centers and
@@ -437,13 +460,10 @@ fn wide_total(terms: impl Iterator<Item = Wide> + Clone) -> Wide {
     sum
 }
 
-/// Covariance recovery shared by whole-column and window reductions.
-/// The iterator contains the retained pairs and `dof` is their positive
-/// count after subtracting the degrees-of-freedom adjustment.
-#[doc(hidden)]
+/// Retain small products through cancellation or out-of-range products.
 #[cold]
 #[inline(never)]
-pub fn covariance_wide(pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize, dof: usize) -> f64 {
+fn covariance_wide(pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize, dof: usize) -> f64 {
     let terms = wide_deviations(pairs, n).map(|(dx, dy)| dx.mul(dy));
     wide_total(terms).div(Wide::of(dof as f64)).value()
 }
@@ -459,24 +479,54 @@ pub fn corr(x: &[f64], y: &[f64]) -> f64 {
     if n < 2 {
         return f64::NAN;
     }
-    let mx = deviation_center(p.iter().map(|t| t.0));
-    let my = deviation_center(p.iter().map(|t| t.1));
-    let (mut sxy, mut sxx, mut syy) = (0.0, 0.0, 0.0);
-    for (a, b) in &p {
+    let rows = p.iter().copied();
+    correlation_from(deviation_sums(rows.clone()), false, || recover_correlation(rows, n))
+}
+
+/// The two squared sums and the cross sum, all formed around the same centers.
+#[doc(hidden)]
+pub fn deviation_sums(pairs: impl Iterator<Item = (f64, f64)> + Clone) -> [f64; 3] {
+    let mx = deviation_center(pairs.clone().map(|t| t.0));
+    let my = deviation_center(pairs.clone().map(|t| t.1));
+    let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
+    for (a, b) in pairs {
         let (dx, dy) = (a - mx, b - my);
         sxy += dx * dy;
         sxx += dx * dx;
         syy += dy * dy;
     }
-    // sqrt(sxx*syy) (not sqrt(sxx)*sqrt(syy)) so a column with itself is exactly
-    // 1.0; clamp to [-1, 1] against rounding (matching NumPy / pandas).
+    [sxx, syy, sxy]
+}
+
+#[inline(always)]
+fn read_correlation([sxx, syy, sxy]: [f64; 3], exact_zero: bool) -> Option<f64> {
     let product = sxx * syy;
-    // A small or zero cross sum can lose products even when both variances
-    // and their product are normal.
-    if product.is_normal() && sxx.min(syy).min(sxy.abs()) >= LOWEST_MOMENT {
-        return (sxy / product.sqrt()).clamp(-1.0, 1.0);
+    if product.is_normal() && sxx.min(syy) >= LOWEST_MOMENT && (exact_zero || trusted_cross(sxy)) {
+        // The product under one root also preserves exact self-correlation.
+        Some((sxy / product.sqrt()).clamp(-1.0, 1.0))
+    } else {
+        None
     }
-    corr_wide(&p)
+}
+
+/// Read a correlation from ordinary or sliding sums with the same cross-sum
+/// reliability check as covariance.
+#[doc(hidden)]
+#[inline]
+pub fn correlation_from(sums: [f64; 3], exact_zero: bool, recover: impl FnOnce() -> f64) -> f64 {
+    read_correlation(sums, exact_zero).unwrap_or_else(recover)
+}
+
+#[cold]
+#[inline(never)]
+#[doc(hidden)]
+pub fn recover_correlation(pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize) -> f64 {
+    if let Some(NormalizedPairs { rows, .. }) = NormalizedPairs::new(pairs.clone()) {
+        if let Some(result) = read_correlation(deviation_sums(rows.iter().copied()), false) {
+            return result;
+        }
+    }
+    corr_wide(pairs, n)
 }
 
 /// The power of two a magnitude is scaled by to land in `[1, 2)` — dividing by it is
@@ -495,11 +545,17 @@ pub fn binade(magnitude: f64) -> f64 {
 /// Retain the cross moment and both squared deviations through normalization.
 #[cold]
 #[inline(never)]
-fn corr_wide(p: &[(f64, f64)]) -> f64 {
-    let deviations = wide_deviations(p.iter().copied(), p.len());
+fn corr_wide(pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize) -> f64 {
+    let deviations = wide_deviations(pairs, n);
     let sxy = wide_total(deviations.clone().map(|(dx, dy)| dx.mul(dy)));
     let sxx = wide_total(deviations.clone().map(|(dx, _)| dx.mul(dx)));
     let syy = wide_total(deviations.map(|(_, dy)| dy.mul(dy)));
+    correlation_wide([sxx, syy, sxy])
+}
+
+/// Read an already recovered set of centered moments.
+#[doc(hidden)]
+pub fn correlation_wide([sxx, syy, sxy]: [Wide; 3]) -> f64 {
     sxy.div(sxx.mul(syy).sqrt()).value().clamp(-1.0, 1.0)
 }
 

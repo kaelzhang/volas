@@ -835,8 +835,8 @@ The window API is pandas-aligned and differential-tested method by method
   pandas 3.0.3 returns `nan`, `inf` or `0.0` for values near `1e±160`
   (`kurt` already near `1e±80`). The covariance window also recovers when
   the sum of deviation products overflows before division by its degrees of
-  freedom. Whole-column covariance retains small cross products after larger
-  terms cancel. See [centred moments](docs/indicator-inputs.md#centred-moments).
+  freedom. Both window and whole-column covariance retain small cross products
+  after larger terms cancel. See [centred moments](docs/indicator-inputs.md#centred-moments).
 - **Whole-column reductions keep infinities as values and skip NaN.** Variance is NaN with an infinite input, and covariance is NaN if an infinity remains after dropping NaN pairs.
   `quantile` returns an infinite endpoint at an exact rank, and returns its sign when interpolating with one infinity or two matching infinities. Opposite infinities yield NaN.
 - **A correlation does not depend on its inputs' scale and stays within `[-1, 1]`.**
@@ -850,12 +850,12 @@ The window API is pandas-aligned and differential-tested method by method
   a missing value; volas ints can, so a count is an integer. volas counts only
   finite inputs; pandas 3.0.3's `count()` also counts infinities because it builds
   the non-NA mask before preparing window values.
-- **`kurt()` is computed with two-pass central moments.** pandas accumulates
-  raw power sums (`Σx … Σx⁴`), which loses ~8 significant digits when a
-  window's mean dwarfs its spread (a price series at 42.60 ± 0.1 is enough to
-  move pandas's kurtosis by 0.4%). volas's values are the numerically correct
-  ones; differential tests compare against pandas at a loosened tolerance and
-  pin volas against the closed form exactly.
+- **`kurt()` preserves precision when the mean dwarfs the spread.** volas uses
+  two-pass central moments for small windows and exact power sums with exact
+  centering for long windows. pandas's rounded power sums can lose ~8
+  significant digits when centering (a price series at 42.60 ± 0.1 is enough
+  to move its kurtosis by 0.4%). Differential tests compare against pandas
+  with a tolerance and check volas against the closed form.
 - **`skew()` keeps working after an NA gap at `min_periods < 3`.** pandas's
   sliding skew kernel goes permanently NaN for every window after an interior
   NA gap in that configuration (kernel-state bug); volas emits the correct

@@ -168,9 +168,9 @@ df['skew:60@(change)']     # skew of returns over the last 60 bars
 kurt:<period>@<series>
 ```
 
-The bias-corrected **excess** kurtosis of the trailing `period` values
-(computed with two-pass central moments — numerically exact even when the
-window mean dwarfs its spread).
+The bias-corrected **excess** kurtosis of the trailing `period` values.
+Long windows update exact power sums and center them before rounding, preserving
+precision when the window mean dwarfs its spread.
 
 - **period** `int` (required) Must be `>= 4` (kurtosis is undefined below 4 samples).
 - **series?** `str='close'` Which column or directive the calculation is based on.

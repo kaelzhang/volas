@@ -10,6 +10,9 @@
 //! dtype-preserving members `first` / `last` / `count` / `nunique` through the
 //! position / count kernels instead).
 
+mod moments;
+mod order;
+mod pair;
 mod params;
 mod range;
 mod ewm;
@@ -27,9 +30,8 @@ fn win_start(i: usize, window: usize) -> usize {
     (i + 1).saturating_sub(window)
 }
 
-/// Generic per-window fold over the PRESENT values (reusable buffer): the
-/// simple, numerically transparent path used by the order / moment statistics.
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
+/// Independent direct-window oracle used by the higher-moment tests.
+#[cfg(test)]
 fn per_window(
     data: &[f64],
     window: usize,
@@ -41,6 +43,8 @@ fn per_window(
     let mut buf: Vec<f64> = Vec::with_capacity(window.min(n));
     for i in 0..n {
         buf.clear();
+        #[cfg(test)]
+        tests::count_work(i + 1 - win_start(i, window));
         for &x in &data[win_start(i, window)..=i] {
             if !crate::missing::is_missing(x) {
                 buf.push(x);
@@ -244,15 +248,11 @@ fn window_mean(b: &[f64]) -> f64 {
     if mean.is_finite() || b.is_empty() { mean } else { range::mean_of(b) }
 }
 
-/// The two-pass variance of a window with `ddof` degrees of freedom: the exact sum of
-/// the squared deviations from [`window_mean`] over `n − ddof`.
+/// The same exact formula reads both the running sums and recovered rows.
 #[inline(always)]
-fn buf_var(b: &[f64], ddof: usize) -> f64 {
-    if b.len() <= ddof {
-        return f64::NAN;
-    }
-    let m = window_mean(b);
-    Csum::of(b.iter().map(|x| (x - m) * (x - m))).value() / (b.len() - ddof) as f64
+fn variance_moment(sums: &[Csum; 3], n: usize) -> f64 {
+    let sum = sums[0].words();
+    comoment(n as f64, sum, sum, &sums[1..])
 }
 
 volas_core::fma_dispatch! {
@@ -275,7 +275,7 @@ fn present_var(data: &[f64], window: usize, min_periods: usize, ddof: usize, deg
         }
         let nf = n as f64;
         let s = sums[0].words();
-        let moment = comoment(nf, s, s, &sums[1..]);
+        let moment = variance_moment(sums, n);
         // Present rows are finite: a moment that is not a trusted number is an
         // overflowed or underflowed sum, or a constant window — never rounding noise.
         if !crate::range::trusted(moment) {
@@ -310,10 +310,7 @@ volas_core::fma_dispatch! {
 /// is built on, and the one statistic missing from var/std/sem.
 pub fn dev(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok(per_window(data, window, min_periods, |b| {
-        let dev = abs_dev(b);
-        if dev.is_infinite() { range::abs_dev_of(b) } else { dev }
-    }))
+    Ok(order::dev(data, window, min_periods))
 }
 }
 
@@ -329,101 +326,37 @@ fn abs_dev(rows: &[f64]) -> f64 {
 /// is `+0.0` whichever signed zeros the window holds.
 pub fn mode(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok(per_sorted_window(data, window, min_periods, |sorted, _| {
-        // `sorted` is ascending (total order: the signed zeros sit side by side), so
-        // numerically equal values are contiguous: scan runs and keep the value with
-        // the longest run; on a tie the earlier (smaller) value is already held,
-        // giving "ties -> smallest" for free.
-        let (mut best_val, mut best_len) = (sorted[0], 1usize);
-        let (mut cur_val, mut cur_len) = (sorted[0], 1usize);
-        for &x in &sorted[1..] {
-            if x == cur_val {
-                cur_len += 1;
-            } else {
-                cur_val = x;
-                cur_len = 1;
-            }
-            if cur_len > best_len {
-                best_len = cur_len;
-                best_val = cur_val;
-            }
-        }
-        best_val + 0.0 // a zero mode is +0
-    }))
+    Ok(order::slide::<true, false>(data, window, min_periods, |order, _| order.mode()))
 }
 
-volas_core::fma_dispatch! {
-/// Borrow finite windows and read their exact mean from the shared sliding sum.
-/// Central moments still reduce in the original row order. Missing/non-finite
-/// inputs retain the present-value gather and direct exact mean.
-fn per_moment(data: &[f64], window: usize, min_periods: usize, f: impl FnMut(&[f64], f64) -> f64) -> Vec<f64> {
-    let mut f = f;
-    if !crate::missing::any_missing(data) {
-        present_sums_at(data, window, min_periods, |x| [x], |i, sums, count| {
-            f(&data[win_start(i, window)..=i], sums[0].mean(count as f64))
-        })
-    } else {
-        per_window(data, window, min_periods, |b| f(b, window_mean(b)))
-    }
-}
-}
-
-/// Bias-corrected sample skewness (pandas `skew`; needs >= 3 present values). A
-/// constant window is exactly `0` (pandas 3's degenerate-window rule).
+/// Bias-corrected sample skewness (pandas `skew`; needs >= 3 present values).
 pub fn skew(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok(per_moment(data, window, min_periods, |b, m| {
-        let n = b.len() as f64;
-        if b.len() < 3 {
-            return f64::NAN;
-        }
-        if is_constant(b) {
-            return 0.0;
-        }
-        range::scale_free(b, m, |b, m| {
-            let m2 = b.iter().map(|x| (x - m).powi(2)).sum::<f64>() / n;
-            let m3 = b.iter().map(|x| (x - m).powi(3)).sum::<f64>() / n;
-            (m2, m3)
-        }, |m2, m3| (n * (n - 1.0)).sqrt() / (n - 2.0) * m3 / m2.powf(1.5))
-    }))
+    Ok(moments::slide::<false>(data, window, min_periods))
 }
 
-/// Bias-corrected excess kurtosis (pandas `kurt`; needs >= 4 present values). A
-/// constant window is exactly `-3` (pandas 3's degenerate-window rule).
+/// Bias-corrected excess kurtosis (pandas `kurt`; needs >= 4 present values).
 pub fn kurt(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok(per_moment(data, window, min_periods, |b, m| {
-        let n = b.len() as f64;
-        if b.len() < 4 {
-            return f64::NAN;
-        }
-        if is_constant(b) {
-            return -3.0;
-        }
-        range::scale_free(b, m, |b, m| {
-            let m2 = b.iter().map(|x| (x - m).powi(2)).sum::<f64>() / n;
-            let m4 = b.iter().map(|x| (x - m).powi(4)).sum::<f64>() / n;
-            (m2, m4)
-        }, |m2, m4| ((n + 1.0) * m4 / (m2 * m2) - 3.0 * (n - 1.0)) * (n - 1.0) / ((n - 2.0) * (n - 3.0)))
-    }))
+    Ok(moments::slide::<true>(data, window, min_periods))
 }
 
 // --- order statistics ----------------------------------------------------------
 
 /// `q`-quantile of a SORTED buffer under a pandas interpolation mode.
-fn sorted_quantile(sorted: &[f64], q: f64, interpolation: &str) -> f64 {
+fn sorted_quantile(sorted: &order::Order, q: f64, interpolation: &str) -> f64 {
     let n = sorted.len();
     let pos = q * (n - 1) as f64;
     let (lo, hi) = (pos.floor() as usize, pos.ceil() as usize);
     let frac = pos - lo as f64;
     match interpolation {
-        "lower" => sorted[lo],
-        "higher" => sorted[hi],
+        "lower" => sorted.select(lo),
+        "higher" => sorted.select(hi),
         // a .5 tie rounds to the EVEN index (pandas/numpy 'nearest')
-        "nearest" => sorted[if frac > 0.5 || (frac == 0.5 && lo % 2 == 1) { hi } else { lo }],
-        "midpoint" => crate::range::midpoint(sorted[lo], sorted[hi]),
+        "nearest" => sorted.select(if frac > 0.5 || (frac == 0.5 && lo % 2 == 1) { hi } else { lo }),
+        "midpoint" => crate::range::midpoint(sorted.select(lo), sorted.select(hi)),
         // "linear" (validated by the caller)
-        _ => lerp(sorted[lo], sorted[hi], frac),
+        _ => lerp(sorted.select(lo), sorted.select(hi), frac),
     }
 }
 
@@ -442,45 +375,10 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 {
     }
 }
 
-/// Run `f` over each window's present values kept sorted in IEEE total order — one
-/// canonical multiset per window, so the row a value leaves at removes exactly that
-/// value (a `-0.0` leaving never takes a `+0.0` with it) and a value never depends on
-/// the rows before its window.
-fn per_sorted_window(
-    data: &[f64],
-    window: usize,
-    min_periods: usize,
-    mut f: impl FnMut(&[f64], usize) -> f64,
-) -> Vec<f64> {
-    let n = data.len();
-    let mut out = vec![f64::NAN; n];
-    // a maintained sorted multiset of the window's present values
-    let mut sorted: Vec<f64> = Vec::with_capacity(window.min(n));
-    for i in 0..n {
-        if window != usize::MAX && i >= window {
-            let leaving = data[i - window];
-            if !crate::missing::is_missing(leaving) {
-                // the very value leaving (total order: a `-0.0` is not a `+0.0`)
-                let pos = sorted.partition_point(|v| v.total_cmp(&leaving).is_lt());
-                sorted.remove(pos);
-            }
-        }
-        let x = data[i];
-        if !crate::missing::is_missing(x) {
-            let pos = sorted.partition_point(|v| v.total_cmp(&x).is_lt());
-            sorted.insert(pos, x);
-        }
-        if sorted.len() >= min_periods.max(1) {
-            out[i] = f(&sorted, i);
-        }
-    }
-    out
-}
-
 /// Rolling / expanding median (pandas `median`).
 pub fn median(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok(per_sorted_window(data, window, min_periods, |s, _| {
+    Ok(order::slide::<false, false>(data, window, min_periods, |s, _| {
         sorted_quantile(s, 0.5, "linear")
     }))
 }
@@ -495,7 +393,7 @@ pub fn quantile(
 ) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
     validate_quantile(q, interpolation)?;
-    Ok(per_sorted_window(data, window, min_periods, |s, _| {
+    Ok(order::slide::<false, false>(data, window, min_periods, |s, _| {
         sorted_quantile(s, q, interpolation)
     }))
 }
@@ -534,13 +432,12 @@ pub fn rank_padded(
     validate_window(window, min_periods)?;
     validate_rank(method)?;
     if data_len > data.len() || (data_len == 0 && !data.is_empty()) { return Err(WindowError::Padding); }
-    Ok(per_sorted_window(data, window, min_periods, |s, i| {
+    Ok(order::slide::<false, false>(data, window, min_periods, |s, i| {
         let x = data[i.min(data_len.saturating_sub(1))];
         if crate::missing::is_missing(x) {
             return f64::NAN;
         }
-        let below = s.partition_point(|&v| v < x);
-        let through = s.partition_point(|&v| v <= x);
+        let (below, through) = s.ranks(x);
         let (lo, hi) = if ascending {
             (below + 1, through)
         } else {
@@ -634,97 +531,18 @@ pub fn edge_positions(
 
 // --- two-series ---------------------------------------------------------------
 
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
-fn pairwise(
-    x: &[f64],
-    y: &[f64],
-    window: usize,
-    min_periods: usize,
-    mut f: impl FnMut(&[f64], &[f64]) -> f64,
-) -> Vec<f64> {
-    let n = x.len();
-    let mut out = vec![f64::NAN; n];
-    let mut bx: Vec<f64> = Vec::new();
-    let mut by: Vec<f64> = Vec::new();
-    #[allow(clippy::needless_range_loop)] // numeric kernel: index-loop kept for hot-path codegen stability
-    for i in 0..n {
-        bx.clear();
-        by.clear();
-        for k in win_start(i, window)..=i {
-            // pandas pairwise rule: a row counts only when BOTH sides are present
-            if !crate::missing::is_missing(x[k]) && !crate::missing::is_missing(y[k]) {
-                bx.push(x[k]);
-                by.push(y[k]);
-            }
-        }
-        if bx.len() >= min_periods.max(1) {
-            out[i] = f(&bx, &by);
-        }
-    }
-    out
-}
-
-volas_core::fma_dispatch! {
 /// Rolling / expanding sample covariance of two series (pandas `cov`).
 pub fn cov(x: &[f64], y: &[f64], window: usize, min_periods: usize, ddof: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
     validate_pair(x, y)?;
-    Ok(pairwise(x, y, window, min_periods, |bx, by| {
-        if bx.len() <= ddof {
-            return f64::NAN;
-        }
-        let n = bx.len() as f64;
-        let (mx, my) = (
-            window_mean(bx),
-            window_mean(by),
-        );
-        let dof = bx.len() - ddof;
-        let cov = bx.iter()
-            .zip(by)
-            .map(|(a, b)| (a - mx) * (b - my))
-            .sum::<f64>()
-            / (n - ddof as f64);
-        if cov.is_finite() { cov } else { cov_wide(bx, by, dof) }
-    }))
-}
+    Ok(pair::slide(x, y, window, min_periods, pair::Statistic::Covariance(ddof)))
 }
 
-#[cold]
-#[inline(never)]
-fn cov_wide(x: &[f64], y: &[f64], dof: usize) -> f64 {
-    if is_constant(x) || is_constant(y) {
-        return 0.0;
-    }
-    volas_core::stats::covariance_wide(x.iter().copied().zip(y.iter().copied()), x.len(), dof)
-}
-
-volas_core::fma_dispatch! {
 /// Rolling / expanding Pearson correlation of two series (pandas `corr`).
 pub fn corr(x: &[f64], y: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
     validate_pair(x, y)?;
-    Ok(pairwise(x, y, window, min_periods, |bx, by| {
-        let (vx, vy) = (buf_var(bx, 1), buf_var(by, 1));
-        let n = bx.len() as f64;
-        let (mx, my) = (
-            window_mean(bx),
-            window_mean(by),
-        );
-        let c = bx
-            .iter()
-            .zip(by)
-            .map(|(a, b)| (a - mx) * (b - my))
-            .sum::<f64>()
-            / (n - 1.0);
-        // Normal variances do not rule out underflow of the cross products.
-        // A zero cross moment also needs checking on scaled deviations.
-        if !(crate::range::trusted(vx) && crate::range::trusted(vy) && crate::range::trusted(c.abs())) {
-            return volas_core::stats::corr(bx, by);
-        }
-        // Cauchy–Schwarz holds for the exact moments; rounding can overshoot it.
-        (c / (vx.sqrt() * vy.sqrt())).clamp(-1.0, 1.0)
-    }))
-}
+    Ok(pair::slide(x, y, window, min_periods, pair::Statistic::Correlation))
 }
 
 // --- exponentially weighted ----------------------------------------------------

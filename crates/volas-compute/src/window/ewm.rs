@@ -6,11 +6,12 @@ use std::ops::{Add, Div, Mul, Sub};
 
 use super::{validate_alpha, validate_pair, WindowError};
 use crate::missing::is_missing;
+use volas_core::float::NormalizedPairs;
 
-// At the bottom of the ordinary input band, a distinct float can be 2^-433
-// away. Two such deviations weighted by at least 2^-156 have a normal
-// product, since -156 - 2*433 = -1022.
-const MIN_MOMENT_WEIGHT: f64 = f64::from_bits((1023 - 156) << 52);
+// The mean can carry another weight before it enters the moment update.
+const MIN_MOMENT_WEIGHT: f64 = f64::from_bits((1023 - 100) << 52);
+const MIN_MEAN_WEIGHT: f64 = f64::from_bits((1023 - 156) << 52);
+const MIN_OBSERVATION: f64 = f64::from_bits((1023 - 380) << 52);
 // The smallest nonzero 1 - alpha. The native moment guard allows for this
 // much decay of a carried moment in one update.
 const MIN_DECAY: f64 = f64::from_bits((1023 - 53) << 52);
@@ -73,16 +74,15 @@ impl<T: Number> State<T> {
     }
 
     #[inline(always)]
-    fn observe<const CORRELATION: bool>(&mut self, x: f64, y: f64, w: Weights) {
-        self.observations += 1;
+    fn observe<const CORRELATION: bool>(&mut self, x: f64, y: f64, w: Weights) -> bool {
         let (x, y) = (T::from(x), T::from(y));
-        if self.observations == 1 {
+        if self.observations == 0 {
             self.means = [x, y];
-            return;
+            self.observations = 1;
+            return true;
         }
-        self.decay(w);
         let [mx, my] = self.means;
-        let (old, new) = (self.weight, T::from(w.new));
+        let (old, new) = (w.decayed(self.weight), T::from(w.new));
         let total = old + new;
         let normalize = total.normalizer();
         let mean = |before, value| {
@@ -90,6 +90,10 @@ impl<T: Number> State<T> {
         };
         let (next_x, next_y) = (mean(mx, x), mean(my, y));
         let (dx, dy, ex, ey) = (mx - next_x, my - next_y, x - next_x, y - next_y);
+        if !T::deviations_fit([dx, dy, ex, ey]) {
+            return false;
+        }
+        self.observations += 1;
         let update = |moment, dx, dy, ex, ey| normalize(old * (moment + dx * dy) + new * ex * ey);
         self.cov = update(self.cov, dx, dy, ex, ey);
         if CORRELATION {
@@ -97,12 +101,13 @@ impl<T: Number> State<T> {
             self.vy = update(self.vy, dy, dy, ey, ey);
         }
         self.means = [next_x, next_y];
-        self.cross_weight = self.cross_weight + old * new;
+        self.cross_weight = self.cross_weight * T::from(w.decay * w.decay) + old * new;
         self.weight = total;
         if !w.adjust {
             self.cross_weight = self.cross_weight / (total * total);
             self.weight = T::from(1.0);
         }
+        true
     }
 
     #[inline(always)]
@@ -164,13 +169,19 @@ impl From<State<f64>> for State<Wide> {
 /// deviations to be multiplied. The band excludes non-finite values too.
 #[inline(always)]
 fn ordinary(value: f64) -> bool {
-    const LOW: u64 = (1023 - 380) << 52;
+    const LOW: u64 = MIN_OBSERVATION.to_bits();
     const HIGH: u64 = (1023 + 480) << 52;
     let magnitude = value.abs().to_bits();
     (magnitude == 0) | (magnitude.wrapping_sub(LOW) <= HIGH - LOW)
 }
 
 fn run<const CORRELATION: bool>(x: &[f64], y: &[f64], w: Weights, moment: Moment) -> Vec<f64> {
+    run_at_scale::<CORRELATION>(x, y, w, moment, true)
+}
+
+fn run_at_scale<const CORRELATION: bool>(
+    x: &[f64], y: &[f64], w: Weights, moment: Moment, can_rescale: bool,
+) -> Vec<f64> {
     let mut out = Vec::with_capacity(x.len());
     if w.new < MIN_MOMENT_WEIGHT {
         extend::<CORRELATION>(&mut out, x, y, State::new(), w, moment);
@@ -180,22 +191,53 @@ fn run<const CORRELATION: bool>(x: &[f64], y: &[f64], w: Weights, moment: Moment
     let mut state = State::<f64>::new();
     for (row, (&xi, &yi)) in x.iter().zip(y).enumerate() {
         let present = ordinary(xi) & ordinary(yi);
-        if present && (w.decay == 0.0 || !state.near_underflow::<CORRELATION>()) {
-            state.observe::<CORRELATION>(xi, yi, w);
+        if present && (w.decay == 0.0 || !state.near_underflow::<CORRELATION>())
+            && state.observe::<CORRELATION>(xi, yi, w)
+        {
             out.push(state.read(moment, w));
             continue;
         }
-        if !present && (is_missing(xi) || is_missing(yi))
-            && gap_fits_native(state.weight, state.observations, w)
-        {
+        let missing = !present && (is_missing(xi) || is_missing(yi));
+        if missing && gap_fits_native(state.weight, state.observations, w) {
             state.skip(w);
             out.push(out.last().copied().unwrap_or(f64::NAN));
             continue;
+        }
+        if can_rescale && !present && !missing {
+            if let Some(mut scaled) = rescale::<CORRELATION>(x, y, w, moment) {
+                scaled[..row].copy_from_slice(&out);
+                return scaled;
+            }
         }
         extend::<CORRELATION>(&mut out, &x[row..], &y[row..], state.into(), w, moment);
         break;
     }
     out
+}
+
+#[cold]
+#[inline(never)]
+fn rescale<const CORRELATION: bool>(
+    x: &[f64], y: &[f64], w: Weights, moment: Moment,
+) -> Option<Vec<f64>> {
+    let pairs = x.iter().copied().zip(y.iter().copied()).map(|(x, y)| {
+        if is_missing(x) || is_missing(y) { (f64::NAN, f64::NAN) } else { (x, y) }
+    });
+    let NormalizedPairs { rows, scales: [x_scale, y_scale] } = NormalizedPairs::new(pairs)?;
+    if rows.iter().any(|&(x, y)| !(x.is_nan() || ordinary(x) && ordinary(y))) {
+        return None;
+    }
+    let (x, y): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+    let mut out = run_at_scale::<CORRELATION>(&x, &y, w, moment, false);
+    match moment {
+        Moment::Correlation => {}
+        Moment::Covariance { .. } => {
+            let scale = x_scale.product(y_scale);
+            out.iter_mut().for_each(|v| *v = scale.restore(*v, 1));
+        }
+        Moment::Deviation { .. } => out.iter_mut().for_each(|v| *v = x_scale.restore(*v, 1)),
+    }
+    Some(out)
 }
 
 #[cold]
@@ -206,13 +248,22 @@ fn gap_fits_native(weight: f64, observations: usize, w: Weights) -> bool {
     !w.decays_gap(observations) || w.decay == 0.0 || weight * (w.decay * w.decay) >= MIN_DECAY
 }
 
+// Test a nonzero magnitude against the floor with one unsigned comparison.
+#[inline(always)]
+fn below_floor(value: f64, floor: f64) -> bool {
+    value.abs().to_bits().wrapping_sub(1) < floor.to_bits() - 1
+}
+
 impl State<f64> {
     #[inline(always)]
     fn near_underflow<const CORRELATION: bool>(&self) -> bool {
         // A nonzero decay is at least 2^-53. Change units while the
         // carried moments still have a full significand before the next step.
-        let small = |x: f64| x != 0.0 && x.abs() < f64::from_bits((1023 - 958) << 52);
-        small(self.cov) || (CORRELATION && (small(self.vx) || small(self.vy)))
+        const MOMENT_FLOOR: f64 = f64::from_bits((1023 - 958) << 52);
+        below_floor(self.means[0], MIN_OBSERVATION)
+            | below_floor(self.means[1], MIN_OBSERVATION)
+            | below_floor(self.cov, MOMENT_FLOOR)
+            | (CORRELATION && (below_floor(self.vx, MOMENT_FLOOR) | below_floor(self.vy, MOMENT_FLOOR)))
     }
 }
 
@@ -237,7 +288,7 @@ fn extend<const CORRELATION: bool>(out: &mut Vec<f64>, x: &[f64], y: &[f64], mut
 pub fn ewm_mean(data: &[f64], alpha: f64, adjust: bool, ignore_na: bool, min_periods: usize) -> Result<Vec<f64>, WindowError> {
     validate_alpha(alpha)?;
     let w = Weights::new(alpha, adjust, ignore_na, min_periods);
-    if w.new < MIN_MOMENT_WEIGHT {
+    if w.new < MIN_MEAN_WEIGHT {
         return Ok(tiny_weight_mean(data, w));
     }
 
@@ -344,12 +395,21 @@ pub fn ewm_corr(x: &[f64], y: &[f64], alpha: f64, adjust: bool, ignore_na: bool,
 
 trait Number: Copy + Default + PartialEq + From<f64> + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> + Div<Output = Self> {
     fn normalizer(self) -> impl Fn(Self) -> Self;
+    fn deviations_fit(values: [Self; 4]) -> bool;
     fn sqrt(self) -> Self;
     fn positive(self) -> bool;
     fn to_float(self) -> f64;
 }
 
 impl Number for f64 {
+    #[inline(always)]
+    fn deviations_fit(values: [Self; 4]) -> bool {
+        // A nonzero deviation can be much smaller than either observation
+        // after rounding the weighted mean. Check before forming products:
+        // 2^-100 * (2^-450)^2 is still normal.
+        values.into_iter().all(|v| !below_floor(v, f64::from_bits((1023 - 450) << 52)))
+    }
+
     fn normalizer(self) -> impl Fn(Self) -> Self {
         // Reuse the reciprocal for both means and all moments in this update.
         let reciprocal = 1.0 / self;
@@ -421,6 +481,9 @@ impl Div for Wide {
 }
 
 impl Number for Wide {
+    #[inline(always)]
+    fn deviations_fit(_: [Self; 4]) -> bool { true }
+
     fn normalizer(self) -> impl Fn(Self) -> Self {
         move |value| value / self
     }

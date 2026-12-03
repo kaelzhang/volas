@@ -8,11 +8,13 @@
 //! computed from the window's own rows scaled into range by a power of two (an exact
 //! scaling) and scaled back. Only a statistic that itself exceeds the range is infinite.
 
-use super::{buf_var, win_start, window_mean};
+use super::{variance_moment, win_start, window_mean};
+use crate::accum::{square_terms, Csum};
+use volas_core::float::{BinaryScale, Wide, shift, wide_average};
 use crate::range::scaled;
 
 /// The present rows of the window ending at `i`.
-fn present(data: &[f64], window: usize, i: usize) -> impl Iterator<Item = f64> + '_ {
+fn present(data: &[f64], window: usize, i: usize) -> impl DoubleEndedIterator<Item = f64> + Clone + '_ {
     data[win_start(i, window)..=i].iter().copied().filter(|&x| !crate::missing::is_missing(x))
 }
 
@@ -55,13 +57,35 @@ pub(super) fn var_at(
     run: &mut crate::range::Flat, read: impl Fn(f64, usize) -> f64,
 ) -> f64 {
     let start = win_start(i, window);
-    let newest = present(data, window, i).last().unwrap_or(f64::NAN);
+    let newest = present(data, window, i).next_back().unwrap_or(f64::NAN);
     let same = |j: usize| crate::missing::is_missing(data[j]) || data[j] == newest;
     if moment.is_finite() && crate::range::constant(mean, || run.window(i, start, newest, same)) {
         return read(0.0, n);
     }
-    let (rows, scale) = scaled(present(data, window, i));
-    (0..degree).fold(read(buf_var(&rows, ddof), rows.len()), |v, _| v * scale)
+    let rows = present(data, window, i);
+    let scale = BinaryScale::of(rows.clone());
+    let nf = n as f64;
+    let dof = n - ddof;
+    if let Some(rows) = rows.clone().map(|x| scale.normalize(x)).collect::<Option<Vec<_>>>() {
+        let sums = Csum::of_rows(rows.into_iter().map(square_terms));
+        let variance = variance_moment(&sums, n) / (nf * dof as f64);
+        return scale.restore(read(variance, n), degree.into());
+    }
+
+    // A sample may span more binades than an exact common scaling can hold.
+    // Shift by a row before centering so the center does not round at the
+    // scale of a common offset.
+    let anchor = newest;
+    let deviations = rows.map(|x| Wide::difference(x, anchor));
+    let center = wide_average(deviations.clone(), n);
+    let squares = deviations.map(|x| {
+        let d = x.combine(center, |a, b| a - b);
+        d.mul(d)
+    });
+    let [variance, exponent] = wide_average(squares, dof).words();
+    let exponent = exponent as i32;
+    let normalized = shift(variance, exponent.rem_euclid(2));
+    Wide::new(read(normalized, n), exponent.div_euclid(2) * i32::from(degree)).value()
 }
 
 /// A statistic of a non-constant window `b` (mean `m`) that does not depend on the
