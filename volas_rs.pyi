@@ -491,6 +491,7 @@ class DataFrame:
     def __getitem__(self, key: _BoolMask | list[str], /) -> DataFrame: ...
     # See docs/indicator-inputs.md for intermediate overflow and underflow recovery.
     # Linear regression and CORREL reuse ordinary rounding when lossless scaling resolves the result.
+    # BETA recovers overflowing returns and cancelled cross moments. KST, Coppock and the RVI signal recover oversized internal ratios.
     # ALMA preserves relative Gaussian weights at extreme sigma and tiny weight contributions through multiplication.
     # SWMA, T3, ADOSC and KDJ recover subnormal weighted terms.
     # RSI and CMO preserve gain/loss ratios through seed and decay underflow.

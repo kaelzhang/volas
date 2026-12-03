@@ -248,6 +248,15 @@ covers every such window, on every path (full computation, resume, live append):
   resolves at the working precision. When scaling or cancellation would lose
   small terms, recovery uses the original inputs in a wide-exponent expansion.
   Weighted means, BETA and window skewness can also use such expansions.
+  BETA uses the shifted x sum of squares and an upper bound on the shifted y
+  sum of squares to bound the absolute shifted products and centring correction.
+  A carried bound that cannot resolve the moment is tightened from the current
+  window. A cross moment within the combined bound times
+  128u is recomputed from the window's returns, with both centred moments held
+  in exact expansions until the ratio is rounded. Where a price quotient
+  overflows, its wide head and two quotient corrections carry into the
+  expansion along with the return offset. Coppock, KST and the Relative Vigor
+  signal also carry these quotient corrections through their final weighting.
   Division of an expansion uses a compensated quotient estimate and an exact
   remainder comparison to round it in a fixed number of steps.
 
@@ -410,10 +419,12 @@ every magnitude a float holds, on every path:
     divided before rounding to float64. The four-term symmetric average
     (`swma` and the weighted averages in RVI) and the DKX midpoint retain
     each weighted term's exponent when overflowing terms can cancel;
-  - KST carries oversized single-bar rates of change through each leg's SMA and
-    the weighted sum across legs. Cancellation can reveal a finite result within
-    or across the legs. The Rust KDJ J-line projection also recovers from
-    overflowing intermediate products when the result fits in float64.
+  - KST and Coppock carry oversized single-bar rates of change through their
+    weighted windows and preserve the offset when opposite rates cancel; KST
+    also carries them across legs so cancellation can reveal a finite result
+    within or across legs, and its four-leg sum and the Rust KDJ J-line
+    projection recover from overflowing intermediate products when the result
+    fits in float64.
   - Connors RSI orders the one-bar price ratios before converting to percent and
     uses a wide quotient to distinguish ties caused by overflow or underflow.
   - RSI and CMO keep the Wilder gain and loss in a common scale when a close
@@ -430,10 +441,12 @@ every magnitude a float holds, on every path:
     carry those scales. The Rust `natr_resume` and `kcw_resume` families
     use the states from `natr_final_state` and `kcw_final_state`.
   - BRAR and Relative Vigor retain exponents through the window's weighted
-    differences and read their ratio before rounding. CMF retains exponents
-    through the money-flow and volume sums on its recovery path. Beta fits the two prices
-    before taking a difference when that difference overflows but the return
-    can still fit;
+    differences and read their ratio before rounding. The Relative Vigor signal
+    retains the exponent of an overflowing ratio through its signal average. CMF retains exponents
+    through the money-flow and volume sums on its recovery path. BETA admits
+    adjacent prices before computing returns and retains the exponent of an
+    overflowing return through the centred moments. Missing prices still yield
+    a missing window;
   - a *recursion* (the EMA / Wilder family, DEMA / TEMA / T3, MACD, ADX) runs its plain
     steps, and a pass whose values tell an overflow is run again with steps that form
     a non-finite one from their scaled operands.
@@ -465,8 +478,8 @@ every magnitude a float holds, on every path:
   decays after a flat run and never reaches zero, so there the test stays TA-Lib's at a
   price level of magnitude `1` or more and scales with the level below it.
 
-Results on ordinary data are unchanged bit for bit: every rescue runs only where the
-plain value is not finite, a ratio's fitted operands round as the plain ones wherever
+Results outside the recovery conditions are unchanged bit for bit. Range recovery
+runs where the plain value is not finite, a ratio's fitted operands round as the plain ones wherever
 they are zero or of magnitude at least `2^(k−1022)` (`2⁻¹⁰¹⁸` for a ratio of 16 terms),
 the Hilbert discriminator's scaling is exact (the period is the same wherever its plain
 arithmetic held) and a price series is lowered only above `2¹⁰⁰⁰`, a running total's

@@ -263,6 +263,19 @@ fn a_beta_of_returns_past_the_range_reads_its_own_rows() {
     }
 }
 
+#[test]
+fn beta_publishes_zero_when_retiring_a_return_overflows_the_carried_sum() {
+    let small = f64::from_bits(1 << 51); // 2^-1023: the large return is finite, its double is not.
+    let x = [1.0; 7];
+    let y = [small, -1.0, small, 1.0, small, 1.0, small];
+    assert!(ind::beta(&x[..5], &y[..5], 5, 4).iter().all(|v| v.is_nan()));
+    let prefix = ind::beta(&x[..6], &y[..6], 5, 4);
+    assert_eq!(prefix[5], 0.0);
+    let mut kernel = ind::beta_state(&x[..6], &y[..6], 5, 4).unwrap();
+    let previous = kernel.clone();
+    assert_eq!(ind::beta_step(&x, &y, 5, 6, &previous, &mut kernel), Some(0.0));
+}
+
 /// Returns whose cross moment cancels to zero although neither side is constant: the
 /// window is read from its own returns, a beta of zero (not a reading of rounding).
 #[test]
@@ -275,6 +288,16 @@ fn a_beta_whose_cross_moment_cancels_is_zero() {
     assert!(got[4].abs() < 1e-15, "{got:?}");
     let step = resumed(5, 2, ind::beta_state(&x[..2], &y[..2], 4, 0), |r, s, nx| ind::beta_step(&x, &y, 4, r, s, nx));
     same("beta_step", &step, &got[2..]);
+}
+
+#[test]
+fn kst_cancels_opposite_weighted_overflows_from_finite_legs() {
+    let small = f64::from_bits(6 << 52); // 2^-1017
+    let mut close = [1.0; 45];
+    close[..15].fill(small);
+    close[15..25].fill(-small);
+    // The four means are [0, -r/2, -r, r] for a finite r greater than MAX/3.
+    assert_eq!(ind::kst(&close, 0)[44], 0.0);
 }
 
 #[test]
