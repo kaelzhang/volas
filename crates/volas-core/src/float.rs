@@ -8,6 +8,18 @@ pub fn two_sum(a: f64, b: f64) -> (f64, f64) {
     (s, (a - (s - bv)) + (b - bv))
 }
 
+/// Add a term to two sum words and report whether they still hold the exact sum.
+#[doc(hidden)]
+#[inline(always)]
+pub fn compensated_add(high: f64, low: f64, term: f64) -> (f64, f64, bool) {
+    let (sum, error) = two_sum(high, term);
+    let correction = low + error;
+    (sum, correction, (correction - low == error) & (correction - error == low))
+}
+
+mod center;
+pub use center::Center;
+
 /// The quotient of a sum's canonical words `(hi, lo)` by `n`: the
 /// quotient of `hi`, corrected by the exact remainder (FMA) and the low word.
 #[inline(always)]
@@ -409,6 +421,34 @@ impl WideSum {
         let power = expansion_power(&self.0);
         let (hi, lo) = normalized_words(self.0.iter().map(|word| word.at(power)));
         Wide::new(mean_of_words(two_sum(hi, lo), count as f64), power)
+    }
+
+    /// The unnormalized central cross moment, Σab − Σa·Σb/count.
+    pub fn comoment(&self, a: &Self, b: &Self, count: usize) -> Wide {
+        let mut numerator = self.scaled(count as f64);
+        numerator.add_product(a, b, -1.0);
+        numerator.mean(count)
+    }
+
+    /// Greatest input value that can be included in the prefix at or below the
+    /// exact mean. Only equality at the rounded candidate needs a residual check.
+    pub fn mean_floor(&self, count: usize) -> f64 {
+        let pivot = self.mean(count).value();
+        let mut residual = self.clone();
+        residual.add_float_product(Wide::of(pivot), Wide::of(-(count as f64)));
+        if residual.0.last().is_some_and(|word| word.is_negative()) {
+            pivot.next_down()
+        } else {
+            pivot
+        }
+    }
+
+    /// Mean absolute deviation from a prefix at or below the exact mean.
+    /// Its numerator is 2·(prefix_count·Σx − count·Σprefix) / count.
+    pub fn mean_abs_deviation(&self, count: usize, prefix: &Self, prefix_count: usize) -> f64 {
+        let mut numerator = self.scaled(2.0 * prefix_count as f64);
+        numerator.add_scaled(prefix, -2.0 * count as f64);
+        numerator.mean(count).div(Wide::of(count as f64)).value()
     }
 }
 

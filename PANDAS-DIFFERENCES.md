@@ -862,9 +862,10 @@ The window API is pandas-aligned and differential-tested method by method
   a missing value; volas ints can, so a count is an integer. volas counts only
   finite inputs; pandas 3.0.3's `count()` also counts infinities because it builds
   the non-NA mask before preparing window values.
-- **`kurt()` preserves precision when the mean dwarfs the spread.** volas uses
-  two-pass central moments for small windows and exact power sums with exact
-  centering for long windows. pandas's rounded power sums can lose ~8
+- **Central moments preserve precision when the mean dwarfs the spread.** Whole-column
+  reductions and short-window `skew()`, `kurt()`, `cov()` and `corr()` retain the
+  mean's residual in each deviation. Long windows center exact power and product
+  sums before reading the moment. pandas's rounded power sums can lose ~8
   significant digits when centering (a price series at 42.60 ± 0.1 is enough
   to move its kurtosis by 0.4%). Differential tests compare against pandas
   with a tolerance and check volas against the closed form.

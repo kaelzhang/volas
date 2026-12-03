@@ -20,7 +20,7 @@ pub use ewm::{ewm_corr, ewm_cov, ewm_mean, ewm_std, ewm_var};
 pub use params::{validate_alpha, validate_window, WindowError};
 use params::{validate_pair, validate_quantile, validate_rank};
 
-use volas_core::float::Exact;
+use volas_core::float::{Center, Exact};
 use crate::accum::{comoment, square_terms, Csum};
 use std::collections::HashMap;
 
@@ -237,15 +237,10 @@ fn is_constant(b: &[f64]) -> bool {
     b.iter().all(|&x| x == b[0])
 }
 
-/// The window mean as the center of every deviation-based statistic: the exact sum of
-/// the window ([`Csum::of`]) over its count. A constant window's mean is its value
-/// EXACTLY — a rounded `sum / n` would leave a residue (`101.37 × 20 / 20 ≠ 101.37`)
-/// that the deviations then mistake for dispersion.
+/// The window mean including its quotient residual, in the rows' binary units.
 #[inline(always)]
-fn window_mean(b: &[f64]) -> f64 {
-    let mean = Csum::of(b.iter().copied()).mean(b.len() as f64);
-    // the rows are finite: only a sum past the f64 range reads non-finite
-    if mean.is_finite() || b.is_empty() { mean } else { range::mean_of(b) }
+fn window_center(rows: &[f64]) -> Center {
+    Center::from_sum(Csum::of(rows.iter().copied()).words(), rows.len() as f64)
 }
 
 /// The same exact formula reads both the running sums and recovered rows.
@@ -316,8 +311,8 @@ pub fn dev(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, 
 
 #[inline(always)]
 fn abs_dev(rows: &[f64]) -> f64 {
-    let mean = window_mean(rows);
-    rows.iter().map(|x| (x - mean).abs()).sum::<f64>() / rows.len() as f64
+    let center = window_center(rows);
+    rows.iter().map(|&x| center.deviation(x).abs()).sum::<f64>() / rows.len() as f64
 }
 
 /// Rolling mode (TradingView `ta.mode`): the most frequent present value; ties

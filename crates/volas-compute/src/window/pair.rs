@@ -96,14 +96,8 @@ impl Pairs {
         }
     }
 
-    fn centered(&self, a: &WideSum, b: &WideSum, product: &WideSum) -> Wide {
-        let mut moment = product.scaled(self.n as f64);
-        moment.add_product(a, b, -1.0);
-        moment.mean(self.n)
-    }
-
     fn read(&self, statistic: Statistic) -> f64 {
-        let xy = self.centered(&self.x, &self.y, &self.xy);
+        let xy = self.xy.comoment(&self.x, &self.y, self.n);
         match statistic {
             Statistic::Covariance(ddof) => {
                 let dof = self.n - ddof;
@@ -112,8 +106,8 @@ impl Pairs {
                 })
             }
             Statistic::Correlation => {
-                let xx = self.centered(&self.x, &self.x, &self.xx);
-                let yy = self.centered(&self.y, &self.y, &self.yy);
+                let xx = self.xx.comoment(&self.x, &self.x, self.n);
+                let yy = self.yy.comoment(&self.y, &self.y, self.n);
                 if xx.is_zero() || yy.is_zero() {
                     return f64::NAN;
                 }

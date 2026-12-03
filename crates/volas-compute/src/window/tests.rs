@@ -8,11 +8,11 @@ use super::*;
 fn direct_moment(data: &[f64], p: usize, min: usize, kurtosis: bool) -> Vec<f64> {
     let moment = |b: &[f64]| {
         let n = b.len() as f64;
-        let m = window_mean(b);
-        let m2 = b.iter().map(|x| (x - m).powi(2)).sum::<f64>() / n;
+        let center = window_center(b);
+        let m2 = b.iter().map(|&x| center.deviation(x).powi(2)).sum::<f64>() / n;
         let higher = b
             .iter()
-            .map(|x| (x - m).powi(if kurtosis { 4 } else { 3 }))
+            .map(|&x| center.deviation(x).powi(if kurtosis { 4 } else { 3 }))
             .sum::<f64>()
             / n;
         let value = if m2 <= 0.0 {

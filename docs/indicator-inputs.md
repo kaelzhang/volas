@@ -172,6 +172,12 @@ the series' own positions, on a slice as on the full frame.
 
 ## Centred moments
 
+Whole-column and short-window central statistics keep the mean's low word when
+forming each deviation. For `[1, 1, nextafter(1, +inf)]`, the mean lies a third
+of a float64 step above `1`. That offset contributes to skewness, variance and
+both the numerator and the mean absolute deviation used by `cci`. Long windows
+center their power, product or ordered prefix sums before rounding.
+
 `var`, `stddev`, `boll`, `hv`, `correl`, `beta` and the `linearreg` family take each
 window's spread from **shifted data**; the window API's `var()` / `std()` / `sem()` from
 **exact sums of squares** (see [Why two methods](#why-two-methods) below). The

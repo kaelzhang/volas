@@ -211,17 +211,13 @@ impl Order {
         let n = self.len();
         let mut total = WideSum::default();
         self.sums[1].add_to(&mut total, 1.0);
-        let mean = total.mean(n);
-        let center = mean.value();
-        // Σ|x - m| = Σx - 2Σ(x <= m) + (2·count(x <= m) - n)·m.
-        // Combine at the retained scale before narrowing, including the
-        // centered differences in a nearly constant window.
+        let floor = total.mean_floor(n);
+        let mut prefix = WideSum::default();
         let below = self.prefix(
-            |x| x <= center,
-            |node| self.sums[node].add_to(&mut total, -2.0),
+            |x| x <= floor,
+            |node| self.sums[node].add_to(&mut prefix, 1.0),
         );
-        total.add_float_product(mean, Wide::of(2.0 * below as f64 - n as f64));
-        total.mean(n).value()
+        total.mean_abs_deviation(n, &prefix, below)
     }
 }
 
@@ -274,7 +270,7 @@ pub(super) fn dev(data: &[f64], window: usize, minimum: usize) -> Vec<f64> {
             return f64::NAN;
         }
         let value = abs_dev(&present);
-        if value.is_finite() {
+        if (f64::MIN_POSITIVE..=f64::MAX).contains(&value) {
             value
         } else {
             range::abs_dev_of(&present)

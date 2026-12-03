@@ -2,7 +2,7 @@
 //! the centered polynomial is an exact rebase around the present sample's
 //! own mean. An expired outlier cannot affect the summary of later windows.
 
-use super::{is_constant, range, win_start, window_mean};
+use super::{is_constant, range, win_start, window_center};
 use crate::missing::is_missing;
 use volas_core::float::{shift, Wide, WideSum};
 
@@ -116,20 +116,10 @@ fn direct_present<const KURTOSIS: bool>(rows: &[f64], minimum: usize) -> f64 {
         return if KURTOSIS { -3.0 } else { 0.0 };
     }
     let n = rows.len() as f64;
-    range::scale_free(
-        rows,
-        window_mean(rows),
-        |b, m| {
-            let m2 = b.iter().map(|x| (x - m).powi(2)).sum::<f64>() / n;
-            let higher = b
-                .iter()
-                .map(|x| (x - m).powi(if KURTOSIS { 4 } else { 3 }))
-                .sum::<f64>()
-                / n;
-            (m2, higher)
-        },
-        |m2, higher| read::<KURTOSIS>(n, m2, higher),
-    )
+    range::scale_free(rows, |b| {
+        let (m2, higher) = window_center(b).powers::<KURTOSIS>(b);
+        (m2 / n, higher / n)
+    }, |m2, higher| read::<KURTOSIS>(n, m2, higher))
 }
 
 pub(super) fn slide<const KURTOSIS: bool>(data: &[f64], window: usize, minimum: usize) -> Vec<f64> {

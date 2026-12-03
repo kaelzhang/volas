@@ -8,9 +8,9 @@
 //! computed from the window's own rows scaled into range by a power of two (an exact
 //! scaling) and scaled back. Only a statistic that itself exceeds the range is infinite.
 
-use super::{variance_moment, win_start, window_mean};
+use super::{variance_moment, win_start};
 use crate::accum::{square_terms, Csum};
-use volas_core::float::{BinaryScale, Wide, shift, wide_average};
+use volas_core::float::{BinaryScale, Wide, WideSum, shift};
 use crate::range::scaled;
 
 /// The present rows of the window ending at `i`.
@@ -24,13 +24,16 @@ fn present(data: &[f64], window: usize, i: usize) -> impl DoubleEndedIterator<It
 #[inline(never)]
 pub(super) fn mean_of(rows: &[f64]) -> f64 {
     let (rows, scale) = scaled(rows.iter().copied());
-    window_mean(&rows) * scale
+    Csum::of(rows.iter().copied()).mean(rows.len() as f64) * scale
 }
 
 /// An absolute deviation can overflow before the mean of the deviations is read.
 #[cold]
 #[inline(never)]
 pub(super) fn abs_dev_of(rows: &[f64]) -> f64 {
+    if super::is_constant(rows) {
+        return 0.0;
+    }
     let (rows, scale) = scaled(rows.iter().copied());
     super::abs_dev(&rows) * scale
 }
@@ -72,31 +75,27 @@ pub(super) fn var_at(
         return scale.restore(read(variance, n), degree.into());
     }
 
-    // A sample may span more binades than an exact common scaling can hold.
-    // Shift by a row before centering so the center does not round at the
-    // scale of a common offset.
-    let anchor = newest;
-    let deviations = rows.map(|x| Wide::difference(x, anchor));
-    let center = wide_average(deviations.clone(), n);
-    let squares = deviations.map(|x| {
-        let d = x.combine(center, |a, b| a - b);
-        d.mul(d)
-    });
-    let [variance, exponent] = wide_average(squares, dof).words();
+    // Retain independent exponents when no common scaling holds every row.
+    let (mut sum, mut squares) = (WideSum::default(), WideSum::default());
+    for x in rows.map(Wide::of) {
+        sum.add(x);
+        squares.add_float_product(x, x);
+    }
+    let [variance, exponent] = squares.comoment(&sum, &sum, n).div(Wide::of(dof as f64)).words();
     let exponent = exponent as i32;
     let normalized = shift(variance, exponent.rem_euclid(2));
     Wide::new(read(normalized, n), exponent.div_euclid(2) * i32::from(degree)).value()
 }
 
-/// A statistic of a non-constant window `b` (mean `m`) that does not depend on the
-/// window's scale: `moments(rows, mean)` gives its mean square deviation and the higher
+/// A statistic of a non-constant window `b` that does not depend on the
+/// window's scale: `moments(rows)` gives its mean square deviation and the higher
 /// central moment it reads, `read(m2, mk)` the statistic. Where `m2` lies in `[2⁻²⁴⁰,
 /// 2²⁴⁰]` every power up to the fourth was formed in range and the statistic is read
 /// from it — the one branch per window, in place of the test for a variance of zero;
 /// else the window is read from its rows scaled into range (no variance there: NaN).
 #[inline(always)]
-pub(super) fn scale_free(b: &[f64], m: f64, moments: impl Fn(&[f64], f64) -> (f64, f64), read: impl Fn(f64, f64) -> f64) -> f64 {
-    let (m2, mk) = moments(b, m);
+pub(super) fn scale_free(b: &[f64], moments: impl Fn(&[f64]) -> (f64, f64), read: impl Fn(f64, f64) -> f64) -> f64 {
+    let (m2, mk) = moments(b);
     // one comparison of the bits: `2⁻²⁴⁰ <= m2 <= 2²⁴⁰` (false for a negative or NaN one)
     const LOW: u64 = (1023 - 240) << 52;
     if m2.to_bits().wrapping_sub(LOW) <= (480 << 52) {
@@ -107,8 +106,8 @@ pub(super) fn scale_free(b: &[f64], m: f64, moments: impl Fn(&[f64], f64) -> (f6
 
 #[cold]
 #[inline(never)]
-fn scale_free_scaled(b: &[f64], moments: impl Fn(&[f64], f64) -> (f64, f64), read: impl Fn(f64, f64) -> f64) -> f64 {
+fn scale_free_scaled(b: &[f64], moments: impl Fn(&[f64]) -> (f64, f64), read: impl Fn(f64, f64) -> f64) -> f64 {
     let (rows, _) = scaled(b.iter().copied());
-    let (m2, mk) = moments(&rows, window_mean(&rows));
+    let (m2, mk) = moments(&rows);
     if m2 <= 0.0 { f64::NAN } else { read(m2, mk) }
 }
