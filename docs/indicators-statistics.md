@@ -153,7 +153,8 @@ df['rank:20 > 0.95']       # near the top of its 20-bar range (bool signal)
 skew:<period>@<series>
 ```
 
-The bias-corrected sample skewness of the trailing `period` values.
+The bias-corrected sample skewness of the trailing `period` values. The center
+retains its residual even when the spread is only one float64 step.
 
 - **period** `int` (required) Must be `>= 3` (skewness is undefined below 3 samples).
 - **series?** `str='close'` Which column or directive the calculation is based on.
@@ -168,9 +169,9 @@ df['skew:60@(change)']     # skew of returns over the last 60 bars
 kurt:<period>@<series>
 ```
 
-The bias-corrected **excess** kurtosis of the trailing `period` values
-(computed with two-pass central moments — numerically exact even when the
-window mean dwarfs its spread).
+The bias-corrected **excess** kurtosis of the trailing `period` values.
+Short windows retain the mean's residual in their deviations. Long windows
+update exact power sums and center them before rounding.
 
 - **period** `int` (required) Must be `>= 4` (kurtosis is undefined below 4 samples).
 - **series?** `str='close'` Which column or directive the calculation is based on.

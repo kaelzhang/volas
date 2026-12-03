@@ -318,6 +318,8 @@ TA-Lib-compatible directives.
 
 `relative_vigor` recovers ratios when either weighted mean cancels to zero during batch calculation or append. `iii` retains representable money flow when its intermediate quotient underflows. [Indicator arithmetic](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)
 
+Central statistics and the `dev` and `cci` directives retain the mean's residual when observations differ by as little as one float64 step. [Centred moments](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#centred-moments)
+
 # Contributing & feedback
 
 Issues, indicator requests, benchmark challenges, and PRs are welcome — see

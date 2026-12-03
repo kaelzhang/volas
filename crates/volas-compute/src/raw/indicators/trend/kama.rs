@@ -1,6 +1,7 @@
 //! Kaufman Adaptive Moving Average (KAMA) and its adaptive smoothing constant.
 
 use crate::accum::Csum;
+use volas_core::float::compensated_add;
 use crate::range;
 use crate::raw::smoothing;
 
@@ -187,7 +188,7 @@ fn advance_as<const BOUNDED: bool>(
             let start = (lookback + 1 - row).saturating_sub(lo);
             let x = change(data, row);
             for (sum, comp) in sums[start..].iter_mut().zip(&mut comps[start..]) {
-                let (s, c, ok) = Csum::add_words(*sum, *comp, x);
+                let (s, c, ok) = compensated_add(*sum, *comp, x);
                 *sum = s;
                 *comp = if ok { c } else { f64::NAN };
                 bad |= !ok;

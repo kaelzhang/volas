@@ -8,6 +8,18 @@ pub fn two_sum(a: f64, b: f64) -> (f64, f64) {
     (s, (a - (s - bv)) + (b - bv))
 }
 
+/// Add a term to two sum words and report whether they still hold the exact sum.
+#[doc(hidden)]
+#[inline(always)]
+pub fn compensated_add(high: f64, low: f64, term: f64) -> (f64, f64, bool) {
+    let (sum, error) = two_sum(high, term);
+    let correction = low + error;
+    (sum, correction, (correction - low == error) & (correction - error == low))
+}
+
+mod center;
+pub use center::Center;
+
 /// The quotient of a sum's canonical words `(hi, lo)` by `n`: the
 /// quotient of `hi`, corrected by the exact remainder (FMA) and the low word.
 #[inline(always)]
@@ -43,6 +55,53 @@ pub fn exponent(x: f64) -> i32 {
     ((x.to_bits() >> 52) & 0x7ff) as i32 - 1023
 }
 
+/// A statistic's binary units, chosen from the largest finite observation.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct BinaryScale(i32);
+
+impl BinaryScale {
+    pub fn of(values: impl Iterator<Item = f64>) -> Self {
+        let max = values.filter(|x| x.is_finite()).fold(0.0_f64, |max, x| max.max(x.abs()));
+        Self(if max == 0.0 { 0 } else { exponent(max).max(-1022) })
+    }
+
+    /// Scale a row only when the conversion keeps every bit. Missing rows
+    /// pass through for consumers that apply their own pairwise mask.
+    pub fn normalize(self, value: f64) -> Option<f64> {
+        if !value.is_finite() {
+            return Some(value);
+        }
+        let scaled = shift(value, -self.0);
+        (shift(scaled, self.0) == value).then_some(scaled)
+    }
+
+    pub fn restore(self, value: f64, degree: i32) -> f64 {
+        Wide::new(value, self.0 * degree).value()
+    }
+
+    pub fn product(self, other: Self) -> Self {
+        Self(self.0 + other.0)
+    }
+}
+
+/// Paired rows in independent binary units.
+#[doc(hidden)]
+pub struct NormalizedPairs {
+    pub rows: Vec<(f64, f64)>,
+    pub scales: [BinaryScale; 2],
+}
+
+impl NormalizedPairs {
+    pub fn new(rows: impl Iterator<Item = (f64, f64)> + Clone) -> Option<Self> {
+        let x = BinaryScale::of(rows.clone().map(|(x, _)| x));
+        let y = BinaryScale::of(rows.clone().map(|(_, y)| y));
+        let rows = rows.map(|(a, b)| Some((x.normalize(a)?, y.normalize(b)?)))
+            .collect::<Option<_>>()?;
+        Some(Self { rows, scales: [x, y] })
+    }
+}
+
 mod partials;
 use partials::Partials;
 
@@ -59,8 +118,8 @@ pub struct Exact {
     partials: Partials,
     /// The sum of the non-finite terms (`0` when there are none).
     special: f64,
-    /// Present after the first overflowing addition, even if it sums to zero.
-    wide: Option<Vec<Wide>>,
+    /// Present after a product or an overflowing addition, even if it sums to zero.
+    wide: Option<Box<Partials<Wide>>>,
 }
 
 impl Exact {
@@ -73,7 +132,7 @@ impl Exact {
         if let Some(partials) = &mut self.wide {
             grow_wide(partials, Wide::of(x));
         } else if let Err(words) = self.grow(x) {
-            let mut partials = Vec::new();
+            let mut partials = Box::<Partials<Wide>>::default();
             for w in words {
                 grow_wide(&mut partials, Wide::of(w));
             }
@@ -91,8 +150,14 @@ impl Exact {
         }
     }
 
-    fn wide_terms(&mut self) -> &mut Vec<Wide> {
-        self.wide.get_or_insert_with(|| self.partials.iter().copied().filter(|&x| x != 0.0).map(Wide::of).collect())
+    fn wide_terms(&mut self) -> &mut Partials<Wide> {
+        self.wide.get_or_insert_with(|| {
+            let mut terms = Box::<Partials<Wide>>::default();
+            for &word in self.partials.iter().filter(|&&word| word != 0.0) {
+                terms.push(Wide::of(word));
+            }
+            terms
+        })
     }
 
     /// Divide by a positive finite wide value and round the exact quotient to
@@ -222,7 +287,7 @@ impl Exact {
 
 /// A significand and a separate binary exponent. Finite nonzero
 /// significands are normalized to magnitude [1, 2).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Wide {
     significand: f64,
     power: i32,
@@ -341,11 +406,105 @@ pub fn wide_mean(terms: impl Iterator<Item = Wide>, n: usize) -> f64 {
     wide_average(terms, n).value()
 }
 
+/// Exact sum of signed products with separate binary exponents. Adding the
+/// negative of an observation removes its terms even after a larger term has
+/// passed through the sum. Common expansions stay in inline storage.
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct WideSum(Partials<Wide>);
+
+impl WideSum {
+    pub fn of(value: f64) -> Self {
+        let mut sum = Self::default();
+        sum.add(Wide::of(value));
+        sum
+    }
+
+    #[inline]
+    pub fn add(&mut self, value: Wide) {
+        grow_wide(&mut self.0, value);
+    }
+
+    pub fn add_float_product(&mut self, a: Wide, b: Wide) {
+        grow_product(&mut self.0, a, b);
+    }
+
+    /// Accumulate `factor * other` without rounding the other sum.
+    pub fn add_scaled(&mut self, other: &Self, factor: f64) {
+        let factor = Wide::of(factor);
+        for &word in &*other.0 {
+            self.add_float_product(word, factor);
+        }
+    }
+
+    pub fn scaled(&self, factor: f64) -> Self {
+        let mut result = Self::default();
+        result.add_scaled(self, factor);
+        result
+    }
+
+    pub fn add_product(&mut self, a: &Self, b: &Self, sign: f64) {
+        for &left in &*a.0 {
+            let left = Wide::new(left.significand * sign, left.power);
+            for &right in &*b.0 {
+                self.add_float_product(left, right);
+            }
+        }
+    }
+
+    pub fn mean(&self, count: usize) -> Wide {
+        let power = expansion_power(&self.0);
+        let (hi, lo) = normalized_words(self.0.iter().map(|word| word.at(power)));
+        Wide::new(mean_of_words(two_sum(hi, lo), count as f64), power)
+    }
+
+    /// The unnormalized central cross moment, Σab − Σa·Σb/count.
+    pub fn comoment(&self, a: &Self, b: &Self, count: usize) -> Wide {
+        self.comoment_numerator(a, b, count as f64).mean(count)
+    }
+
+    fn comoment_numerator(&self, a: &Self, b: &Self, count: f64) -> Self {
+        let mut numerator = self.scaled(count);
+        numerator.add_product(a, b, -1.0);
+        numerator
+    }
+
+    /// Round the quotient after all signed terms have cancelled.
+    pub fn divided_by(self, divisor: Wide) -> f64 {
+        self.into_exact().divided_by(divisor)
+    }
+
+    fn into_exact(self) -> Exact {
+        Exact { wide: Some(Box::new(self.0)), ..Exact::default() }
+    }
+
+    /// Greatest input value that can be included in the prefix at or below the
+    /// exact mean. Only equality at the rounded candidate needs a residual check.
+    pub fn mean_floor(&self, count: usize) -> f64 {
+        let pivot = self.mean(count).value();
+        let mut residual = self.clone();
+        residual.add_float_product(Wide::of(pivot), Wide::of(-(count as f64)));
+        if residual.0.last().is_some_and(|word| word.is_negative()) {
+            pivot.next_down()
+        } else {
+            pivot
+        }
+    }
+
+    /// Mean absolute deviation from a prefix at or below the exact mean.
+    /// Its numerator is 2·(prefix_count·Σx − count·Σprefix) / count.
+    pub fn mean_abs_deviation(&self, count: usize, prefix: &Self, prefix_count: usize) -> f64 {
+        let mut numerator = self.scaled(2.0 * prefix_count as f64);
+        numerator.add_scaled(prefix, -2.0 * count as f64);
+        numerator.mean(count).div(Wide::of(count as f64)).value()
+    }
+}
+
 /// Keep the exponent of the expansion's result for a later product or quotient.
 #[cold]
 #[inline(never)]
 pub fn wide_average(terms: impl Iterator<Item = Wide>, n: usize) -> Wide {
-    let mut partials: Vec<Wide> = Vec::new();
+    let mut partials = Partials::<Wide>::default();
     let mut special = 0.0;
     for term in terms {
         if !term.significand.is_finite() {
@@ -366,43 +525,14 @@ pub fn wide_average(terms: impl Iterator<Item = Wide>, n: usize) -> Wide {
 /// cross products and the centering correction have cancelled.
 #[cold]
 pub fn exact_centered_cross(pairs: impl Iterator<Item = (f64, f64)>, n: f64) -> Exact {
-    let (mut xs, mut ys, mut products) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut xs, mut ys, mut products) = (WideSum::default(), WideSum::default(), WideSum::default());
     for (x, y) in pairs {
         let (x, y) = (Wide::of(x), Wide::of(y));
-        grow_wide(&mut xs, x);
-        grow_wide(&mut ys, Wide { significand: -y.significand, ..y });
-        grow_product(&mut products, x, y);
+        xs.add(x);
+        ys.add(y);
+        products.add_float_product(x, y);
     }
-    let mut sum = Exact::default();
-    let terms = sum.wide_terms();
-    grow_products(terms, &products, &[Wide::of(n)]);
-    grow_products(terms, &xs, &ys);
-    sum
-}
-
-/// n²·Σ(x³) − 3n·Σx·Σ(x²) + 2·(Σx)³, the centered cube sum
-/// multiplied by n². The raw moments cancel in the expansion.
-#[cold]
-pub fn exact_centered_cube(rows: impl Iterator<Item = f64>, n: f64) -> Exact {
-    let (mut linear, mut square, mut cube) = (Vec::new(), Vec::new(), Vec::new());
-    for x in rows.map(Wide::of) {
-        grow_wide(&mut linear, x);
-        let terms = product_words(x, x);
-        for term in terms {
-            grow_wide(&mut square, term);
-            grow_product(&mut cube, term, x);
-        }
-    }
-    let mut sum = Exact::default();
-    let output = sum.wide_terms();
-    grow_products(output, &cube, &product_words(Wide::of(n), Wide::of(n)));
-    let mut correction = Vec::new();
-    grow_products(&mut correction, &square, &product_words(Wide::of(-3.0), Wide::of(n)));
-    for &term in &linear {
-        grow_products(&mut correction, &linear, &[term.mul(Wide::of(2.0))]);
-    }
-    grow_products(output, &linear, &correction);
-    sum
+    products.comoment_numerator(&xs, &ys, n).into_exact()
 }
 
 fn product_words(a: Wide, b: Wide) -> [Wide; 2] {
@@ -412,22 +542,24 @@ fn product_words(a: Wide, b: Wide) -> [Wide; 2] {
     [Wide::new(hi, power), Wide::new(lo, power)]
 }
 
-fn grow_product(terms: &mut Vec<Wide>, a: Wide, b: Wide) {
+fn grow_product(terms: &mut Partials<Wide>, a: Wide, b: Wide) {
     for word in product_words(a, b) {
         grow_wide(terms, word);
     }
 }
 
-fn grow_products(terms: &mut Vec<Wide>, a: &[Wide], b: &[Wide]) {
-    for &x in a {
-        for &y in b {
-            grow_product(terms, x, y);
-        }
+fn grow_wide(partials: &mut Partials<Wide>, term: Wide) {
+    if term.is_zero() { return; }
+    let (len, tail) = grow_wide_prefix(partials, term);
+    partials.truncate(len);
+    if !tail.is_zero() {
+        partials.push(tail);
     }
 }
 
-fn grow_wide(partials: &mut Vec<Wide>, mut term: Wide) {
-    if term.is_zero() { return; }
+/// Update the existing words and return the retained prefix and any new tail.
+#[inline(always)]
+fn grow_wide_prefix(partials: &mut [Wide], mut term: Wide) -> (usize, Wide) {
     let mut len = 0;
     for i in 0..partials.len() {
         let mut below = partials[i];
@@ -452,10 +584,7 @@ fn grow_wide(partials: &mut Vec<Wide>, mut term: Wide) {
             break;
         }
     }
-    partials.truncate(len);
-    if !term.is_zero() {
-        partials.push(term);
-    }
+    (len, term)
 }
 
 fn expansion_power(partials: &[Wide]) -> i32 {
@@ -493,7 +622,7 @@ fn quotient_estimate(terms: &[Wide], power: i32, divisor: Wide) -> f64 {
 fn quotient_at_midpoint(terms: &[Wide], divisor: Wide, quotient: f64, residual: &mut Vec<Wide>) -> f64 {
     residual.clear();
     residual.extend_from_slice(terms);
-    grow_product(residual, Wide::of(-quotient), divisor);
+    grow_residual_product(residual, Wide::of(-quotient), divisor);
     let Some(&error) = residual.last() else { return quotient };
     let up = !error.is_negative();
     let next = if up { quotient.next_up() } else { quotient.next_down() };
@@ -502,9 +631,20 @@ fn quotient_at_midpoint(terms: &[Wide], divisor: Wide, quotient: f64, residual: 
     // near-ties in the estimate, including the midpoint beyond MAX.
     let gap = if next.is_infinite() { Wide::new(1.0, 970) } else { Wide::new((next - quotient).abs(), -1) };
     let signed_gap = if up { Wide { significand: -gap.significand, ..gap } } else { gap };
-    grow_product(residual, signed_gap, divisor);
+    grow_residual_product(residual, signed_gap, divisor);
     let past_midpoint = residual.last().map_or(quotient.to_bits() & 1 != 0, |word| word.is_negative() != up);
     if past_midpoint { next } else { quotient }
+}
+
+fn grow_residual_product(residual: &mut Vec<Wide>, a: Wide, b: Wide) {
+    for word in product_words(a, b) {
+        if word.is_zero() { continue; }
+        let (len, tail) = grow_wide_prefix(residual, word);
+        residual.truncate(len);
+        if !tail.is_zero() {
+            residual.push(tail);
+        }
+    }
 }
 
 #[cfg(test)]

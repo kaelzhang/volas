@@ -53,7 +53,7 @@
 //! state holds its next row's position, so a resume anchors where a full computation
 //! does — every path of a kernel does the same arithmetic on the same rows.
 
-use volas_core::float::{Exact, mean_of_words, two_sum};
+use volas_core::float::{compensated_add, Exact, mean_of_words, two_sum};
 
 /// Something terms can be summed into: the fast checked [`Csum`] or the exact
 /// [`Exact`] expansion. A kernel's re-summing helper is written once, generic over it,
@@ -162,20 +162,10 @@ impl Csum {
     /// Add `x`: TwoSum of `sum + x`, its exact error into `comp`, that add checked.
     #[inline(always)]
     pub(crate) fn add(&mut self, x: f64) {
-        let (sum, comp, exact) = Self::add_words(self.sum, self.comp, x);
+        let (sum, comp, exact) = compensated_add(self.sum, self.comp, x);
         self.exact &= exact;
         self.sum = sum;
         self.comp = comp;
-    }
-
-    /// The same compensated add over independently stored sum and error words.
-    #[inline(always)]
-    pub(crate) fn add_words(sum: f64, comp: f64, x: f64) -> (f64, f64, bool) {
-        let t = sum + x;
-        let bv = t - sum;
-        let e = (sum - (t - bv)) + (x - bv);
-        let c = comp + e;
-        (t, c, (c - comp == e) & (c - e == comp))
     }
 
     /// Subtract `x` (add `-x`).
@@ -196,8 +186,8 @@ impl Csum {
     /// The same slide over independently stored sum and error words.
     #[inline(always)]
     pub(crate) fn slide_words(sum: f64, comp: f64, outgoing: f64, incoming: f64) -> (f64, f64, bool) {
-        let (sum, comp, dropped) = Self::add_words(sum, comp, -outgoing);
-        let (sum, comp, added) = Self::add_words(sum, comp, incoming);
+        let (sum, comp, dropped) = compensated_add(sum, comp, -outgoing);
+        let (sum, comp, added) = compensated_add(sum, comp, incoming);
         (sum, comp, dropped & added)
     }
 
@@ -289,7 +279,7 @@ impl CsumPair {
     #[inline(always)]
     pub(crate) fn add(&mut self, terms: [f64; 2]) {
         for (k, term) in terms.into_iter().enumerate() {
-            let (sum, error, exact) = Csum::add_words(self.sums[k], self.errors[k], term);
+            let (sum, error, exact) = compensated_add(self.sums[k], self.errors[k], term);
             self.sums[k] = sum;
             self.errors[k] = error;
             self.inexact[k] |= if exact { 0 } else { u64::MAX };
