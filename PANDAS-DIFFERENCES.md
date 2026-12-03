@@ -24,6 +24,7 @@ own type system.
 | `df[name]` for a name that is no column | `KeyError` | a directive is tried: neither a column nor a built-in command raises `DirectiveValueError` (a `ValueError`) |
 | Cached negated comparison directive, e.g. `-(ema:3 > ema:5)` | no directive cache | nullable `int64` in both the first result and refresh after append |
 | Relative Vigor Index | no built-in indicator | batch calculation and append recover the ratio when cancellation rounds either mean to zero. [Relative Vigor Index](docs/indicators-volas.md#user-content-indicator-relative_vigor) |
+| Stochastic momentum, TSI, TRIX, Mass Index, Keltner width, recursive PPO and NATR | no built-in indicators | keep recurrence terms in binary units through long decays so representable ratios survive. [Indicator arithmetic](docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way) |
 | ALMA, SWMA, T3, ADOSC, KDJ, RSI, CMO, PPO, BIAS, NVI and PVI | no built-in indicators | preserve representable weighted values, percentages and volume-index growth across extreme input scales. [Indicator arithmetic](docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way) |
 | A `timedelta64` array as a column | a `timedelta64[ns]` column | raises `TypeError` — there is no timedelta dtype |
 

@@ -403,6 +403,13 @@ every magnitude a float holds, on every path:
     that scale. TSI also scales its percent calculation if the multiplication
     would overflow before division. At period one, each EMA uses the current
     observation and SMI's price stages choose the scale from the current window.
+  - SMI and its signal, TSI, TRIX, Mass Index, Keltner width, PPO with MA
+    types 1, 3, 4 or 8, and NATR retain the scale of decaying averages
+    before taking a ratio. A cascade switches to a shared binary scale
+    before subnormal rounding. Independent averages can keep different
+    scales until the ratio is formed. Cached and pickled continuations
+    carry those scales. The Rust `natr_resume` and `kcw_resume` families
+    use the states from `natr_final_state` and `kcw_final_state`.
   - BRAR and Relative Vigor retain exponents through the window's weighted
     differences and read their ratio before rounding. CMF retains exponents
     through the money-flow and volume sums on its recovery path. Beta fits the two prices

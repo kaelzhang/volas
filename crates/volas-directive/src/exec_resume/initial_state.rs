@@ -122,12 +122,12 @@ pub(super) fn state_of(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
             &ops.f64(0, "close").ok()?,
             arg_usize(args, 0),
         ),
-        // kcw = 2·mult·ATR/EMA continues the Keltner band's pair of states.
         ("keltner", Some(_)) | ("kcw", _) => {
             let high = ops.f64(0, "high").ok()?;
             let low = ops.f64(1, "low").ok()?;
             let close = ops.f64(2, "close").ok()?;
-            ind::keltner_band_final_state(
+            let state = if cmd.name == "kcw" { ind::kcw_final_state } else { ind::keltner_band_final_state };
+            state(
                 &close,
                 &high,
                 &low,
@@ -266,7 +266,7 @@ pub(super) fn state_of(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
             &ops.f64(2, "close").ok()?,
             arg_usize(args, 0),
         ),
-        ("natr", _) => ind::atr_final_state(
+        ("natr", _) => ind::natr_final_state(
             &ops.f64(0, "high").ok()?,
             &ops.f64(1, "low").ok()?,
             &ops.f64(2, "close").ok()?,

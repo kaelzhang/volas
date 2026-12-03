@@ -54,9 +54,10 @@ fn atr_and_natr_captures_and_both_resumes_match_full_at_every_split() {
                     same(&tail, &full[from..]);
                     same(&end, &ind::atr_final_state(&h, &l, &c, period).unwrap());
                     let mut tail = Vec::new();
-                    let nend = ind::natr_resume(&h, &l, &c, period, from, &state, &mut tail).unwrap();
+                    let nstate = ind::natr_final_state(&h[..from], &l[..from], &c[..from], period).unwrap();
+                    let nend = ind::natr_resume(&h, &l, &c, period, from, &nstate, &mut tail).unwrap();
                     same(&tail, &normalized[from..]);
-                    same(&nend, &end);
+                    same(&nend, &ind::natr_final_state(&h, &l, &c, period).unwrap());
                     let mut live = state;
                     for row in from..14 {
                         let mut next = [0.];

@@ -1,11 +1,11 @@
 //! The Mass Index EMA9 cascade and its rolling ratio, including live state.
 
 use crate::guard::{Slide, state_after};
-use crate::range::{self, Scaled};
+use crate::range::{self, decay::{DecayScale, RatioState, near_decay, peak}};
 use crate::raw::{kernels, smoothing};
 
 const EMA_PERIOD: usize = 9;
-const STAGE_WORDS: usize = Scaled::<2>::WORDS;
+const STAGE_WORDS: usize = RatioState::<2>::WORDS;
 const MASS_RATIOS: usize = STAGE_WORDS + kernels::SMA_STATE;
 
 /// Mass Index: `sum_n( EMA9(H-L) / EMA9(EMA9(H-L)) )`.
@@ -25,54 +25,66 @@ pub fn mass_index_with(high: &[f64], low: &[f64], n: usize, origin: usize, bound
     out
 }
 
-fn mass_index_ratios(high: &[f64], low: &[f64], bounded: bool) -> (Vec<f64>, Scaled<2>) {
+fn mass_index_ratios(high: &[f64], low: &[f64], bounded: bool) -> (Vec<f64>, RatioState<2>) {
     let ranges: Vec<_> = high.iter().enumerate().map(|(i, &h)| h - low[i]).collect();
-    if !bounded {
-        if let Some(first) = ranges.iter().position(|v| v.is_infinite()) {
-            return mass_index_wide(high, low, ranges, first);
-        }
+    let first_overflow = if bounded { None } else { ranges.iter().position(|x| x.is_infinite()) };
+    if first_overflow.is_some() || ranges.iter().copied().any(near_decay) {
+        return mass_index_wide(high, low, &ranges, first_overflow);
     }
-    mass_index_plain(&ranges)
+    let (single, double) = cascades(&ranges);
+    if single.iter().chain(&double).copied().any(near_decay) {
+        return mass_index_wide(high, low, &ranges, None);
+    }
+    ratios_from_cascades(&single, &double, DecayScale::PLAIN)
 }
 
-fn mass_index_plain(ranges: &[f64]) -> (Vec<f64>, Scaled<2>) {
+fn cascades(ranges: &[f64]) -> (Vec<f64>, Vec<f64>) {
     let single = kernels::ema_seeded(ranges, EMA_PERIOD);
     let double = kernels::ema_seeded(&single, EMA_PERIOD);
-    let ratio = single.iter().zip(&double).map(|(a, b)| a / b).collect();
+    (single, double)
+}
+
+fn ratios_from_cascades(single: &[f64], double: &[f64], scale: DecayScale) -> (Vec<f64>, RatioState<2>) {
+    let ratio = single.iter().zip(double).map(|(a, b)| a / b).collect();
     let last = |line: &[f64]| line.last().copied().unwrap_or(f64::NAN);
-    (ratio, Scaled::plain([last(&single), last(&double)]))
+    (ratio, RatioState::scaled([last(single), last(double)], scale))
 }
 
 #[cold]
 #[inline(never)]
-fn mass_index_wide(high: &[f64], low: &[f64], mut ranges: Vec<f64>, first: usize) -> (Vec<f64>, Scaled<2>) {
+fn mass_index_wide(
+    high: &[f64], low: &[f64], ranges: &[f64], overflow: Option<usize>,
+) -> (Vec<f64>, RatioState<2>) {
     let lead = ranges.iter().take_while(|x| x.is_nan()).count();
     let seed_end = lead.saturating_add(2 * (EMA_PERIOD - 1) + 1).min(ranges.len());
-    let (mut ratio, mut stages, from) = if first < seed_end {
-        for (i, slot) in ranges[..seed_end].iter_mut().enumerate() {
-            *slot = range::lower(high[i]) - range::lower(low[i]);
-        }
-        let (ratio, stages) = mass_index_plain(&ranges[..seed_end]);
-        (ratio, Scaled::lowered(stages.values()), seed_end)
+    let (mut ratio, mut stages) = if overflow.is_some_and(|row| row < seed_end) {
+        let seed: Vec<_> = high[..seed_end].iter().zip(low).map(|(&h, &l)| range::lower(h) - range::lower(l)).collect();
+        let (single, double) = cascades(&seed);
+        let (ratio, plain) = ratios_from_cascades(&single, &double, DecayScale::PLAIN);
+        (ratio, RatioState::lowered(plain.words()))
     } else {
-        let (ratio, stages) = mass_index_plain(&ranges[..first]);
-        (ratio, stages, first)
+        let seed = &ranges[..seed_end];
+        let scale = DecayScale::PLAIN.for_step(0.0, peak(seed));
+        let scaled: Vec<_> = seed.iter().map(|&x| scale.input(x)).collect();
+        let (single, double) = cascades(&scaled);
+        ratios_from_cascades(&single, &double, scale)
     };
-    ratio.reserve(high.len() - from);
-    for i in from..high.len() {
+    ratio.reserve(high.len() - seed_end);
+    for i in seed_end..high.len() {
         ratio.push(advance_emas(&mut stages, [high[i], low[i]]));
     }
     (ratio, stages)
 }
 
 #[inline(always)]
-fn advance_emas(stages: &mut Scaled<2>, [high, low]: [f64; 2]) -> f64 {
-    stages.advance(|[single, double], scale| {
+fn advance_emas(stages: &mut RatioState<2>, [high, low]: [f64; 2]) -> f64 {
+    stages.advance(high - low, || range::lower(high) - range::lower(low), |[single, double], input| {
         let k = smoothing::ema_k(EMA_PERIOD);
-        let single = smoothing::ema(single, high * scale - low * scale, k);
+        let single = smoothing::ema(single, input, k);
         [single, smoothing::ema(double, single, k)]
     });
-    stages.read_scale_free(|[single, double], _| single / double)
+    let [single, double] = stages.words();
+    single / double
 }
 
 /// `[single_ema, double_ema, scale, <the n-sum's slide>, ratio[len-n..len]…]` after a full
@@ -109,7 +121,7 @@ volas_core::fma_dispatch! {
 /// `n`-sum over the window of carried ratios plus the new one; the state as of the row is
 /// written into `next`. Returns `sum` (`mean·n`). The one step of the Vec and scalar resumes.
 fn mass_index_step(prices: [f64; 2], n: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    let mut stages = Scaled::from_state(state)?;
+    let mut stages = RatioState::from_state(state)?;
     let ratio = advance_emas(&mut stages, prices);
     let ring = &state[MASS_RATIOS..MASS_RATIOS + n]; // the ratios of rows `row-n .. row-1`
     let term = |j: usize| if j == row { ratio } else { ring[j + n - row] };
@@ -137,7 +149,7 @@ pub fn mass_index_resume(
     if n == 0 || from < n || from > len || low.len() != len || state.len().checked_sub(MASS_RATIOS) != Some(n) {
         return None; // not this kernel's state: the caller recomputes in full
     }
-    let mut stages = Scaled::<2>::from_state(state)?;
+    let mut stages = RatioState::<2>::from_state(state)?;
     let mut slide = [0.0; kernels::SMA_STATE];
     slide.copy_from_slice(&state[STAGE_WORDS..MASS_RATIOS]);
     if from == len {
@@ -183,4 +195,10 @@ pub fn mass_index_resume_one(
         return None;
     }
     mass_index_step([high[row], low[row]], n, row, state, next)
+}
+
+/// Validate the EMA scale and rolling-sum layout of a Mass Index checkpoint.
+#[doc(hidden)]
+pub fn mass_index_state_admits(n: usize, state: &[f64]) -> bool {
+    state.len().checked_sub(MASS_RATIOS) == Some(n) && RatioState::<2>::from_state(state).is_some()
 }

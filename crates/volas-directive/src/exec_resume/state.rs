@@ -176,8 +176,20 @@ pub(super) fn admits(node: &crate::types::Ast, words: &[f64]) -> bool {
 /// Whether a command's kernel words are its own where the kernel reads some of them as
 /// counts or periods (the rest are values a kernel only computes with).
 fn kernel_admits(cmd: &BoundCommand, kernel: &[f64]) -> bool {
+    use crate::exec::arg_usize;
+    use volas_compute::raw::indicators as ind;
+    // The frame header already admits the unseeded recursive form.
+    let unseeded = kernel.is_empty() && cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
+    let p = |i| arg_usize(cmd.args, i);
     match cmd.name {
         "mavp" => super::mavp::Mavp::new(cmd.args).admits(kernel),
+        "trix" => unseeded || ind::trix_state_admits(kernel),
+        "tsi" => unseeded || ind::tsi_state_admits(kernel),
+        "stoch_momentum" => unseeded || ind::stoch_momentum_state_admits(p(1), cmd.sub.map(|_| p(2)), kernel),
+        "mass_index" => unseeded || ind::mass_index_state_admits(p(0), kernel),
+        "natr" => unseeded || ind::natr_state_admits(kernel),
+        "kcw" => unseeded || ind::kcw_state_admits(kernel),
+        "ppo" => unseeded || super::window::recursive_ppo(cmd.name, cmd.args).is_none_or(|ppo| ppo.admits(kernel)),
         _ => true,
     }
 }

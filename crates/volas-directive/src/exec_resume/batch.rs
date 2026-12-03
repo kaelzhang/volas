@@ -277,6 +277,9 @@ fn stage(stage: ind::MaStage, data: &[f64], origin: usize, marks: &[usize]) -> O
 
 fn averages(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Option<KernelPass> {
     let data = ops.f64(0, "close").ok()?;
+    if let Some(ppo) = super::window::recursive_ppo(cmd.name, cmd.args) {
+        return KernelPass::run_marked(marks, |s| ppo.pass(&data, ops.origin(), ops.all_bounded(), s));
+    }
     let a = super::window::averages(cmd.name, cmd.sub, cmd.args)?;
     let mut fast = stage(a.fast, &data, ops.origin(), marks)?;
     let slow = stage(a.slow, &data, ops.origin(), marks)?;

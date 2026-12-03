@@ -147,6 +147,9 @@ pub(super) fn dispatch(
         ("ppo", _) => {
             let data = close(0)?;
             let mt = arg_usize(args, 2);
+            if let Some(ppo) = ind::RecursivePpo::new(arg_usize(args, 0), arg_usize(args, 1), mt) {
+                return f64col(ppo.pass(&data, ops.origin(), ops.all_bounded(), &mut ()));
+            }
             let (mut f, s) = oscillator_mas(&data, (arg_usize(args, 0), mt), (arg_usize(args, 1), mt), ops.origin());
             ind::percent_oscillator_in_place(&mut f, &s, ops.all_bounded());
             f64col(f)

@@ -982,7 +982,7 @@ BOP、CHOP、MIKE 和 BBI 保留次正规价格贡献。VR、Vortex、BRAR 和 R
 
 蜡烛形态在有限价格造成实体、影线或全幅的中间计算溢出时，仍能给出相应的形态信号。
 
-有限价格之间的差值溢出时，RSI、CMO、Connors RSI、StochRSI、TSI、SMI、Relative Vigor、BRAR 和 beta 仍返回可表示的结果。Connors RSI 还保留极端收益率的排序，周期为 1 的 EMA 和 EFI 直接采用当期输入。
+有限价格之间的差值溢出时，RSI、CMO、Connors RSI、StochRSI、TSI、SMI、Relative Vigor、BRAR 和 beta 仍返回可表示的结果。Connors RSI 还保留极端收益率的排序，周期为 1 的 EMA 和 EFI 直接采用当期输入。 随机动量、TSI、TRIX、Mass Index、肯特纳通道宽度、递归 PPO 和 NATR 在长期衰减后仍保留可表示的比值。[指标运算规则](docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)
 
 完整 directive 参考见 [INDICATORS.md](INDICATORS.md)，其中覆盖 Volas 独有指标、内置统计命令，以及与 TA-Lib 兼容的 directive。
 

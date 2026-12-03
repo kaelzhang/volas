@@ -210,11 +210,8 @@ fn tr_lowered(reads: [f64; 3]) -> f64 {
     missing::term(&reads, tr_value(reads.map(range::lower)))
 }
 
-/// Normalized Average True Range — `ATR/close · 100` (TA-Lib NATR), expressing ATR
-/// as a percentage of price. Lookback = period (same as ATR).
-pub fn natr(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
-    atr_project(high, low, close, period, |i, atr| atr.read_ratio(close[i], [100.0, 1.0], natr_value))
-}
+mod ratios;
+pub use ratios::*;
 
 /// One row's NATR from its ATR and close: `ATR/close · 100`, and 0 where the close is
 /// exactly zero (TA-Lib's guard, applied at the current row; TA-Lib's `TA_IS_ZERO` is an
@@ -320,30 +317,6 @@ pub(crate) fn atr_resume_at(
     Some(atr)
 }
 
-/// Normalized ATR for a single resumed row.
-pub fn natr_resume_one(
-    high: &[f64], low: &[f64], close: &[f64], period: usize, row: usize, state: &[f64], next: &mut [f64],
-) -> Option<f64> {
-    let atr = atr_resume_at([high, low, close], period, row, state, next)?;
-    Some(atr.read_ratio(close[row], [100.0, 1.0], natr_value))
-}
-
-/// Resume [`natr`] from `state = [atr_{from-1}]` over rows `[from, n)`: the ATR resume,
-/// rescaled per row by `atr/close·100`. `None` at `from == 0`. Reads only
-/// `high/low/close[from-1..]`.
-/// Appends rows `[from, n)` to `out` and returns the carried state.
-pub fn natr_resume(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    period: usize,
-    from: usize,
-    state: &[f64],
-    out: &mut Vec<f64>,
-) -> Option<Vec<f64>> {
-    atr_resume_project([high, low, close], period, from, state, out, |i, atr| atr.read_ratio(close[i], [100.0, 1.0], natr_value))
-}
-
 /// TR over prices already admitted as finite, retaining the original comparison loop.
 pub fn tr_complete(high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
     tr_with(high, low, close, true)
@@ -399,28 +372,6 @@ pub fn keltner_band(
     let ema = super::ema(close, ema_period);
     let multiplier = if upper { mult } else { -mult };
     atr_project(high, low, close, atr_period, |i, atr| band_value(atr, ema[i], multiplier))
-}
-
-/// Keltner Channel Width (TradingView `ta.kcw`): the channel span normalized by
-/// the basis, `(upper - lower) / middle = 2·mult·ATR(atr_period) / EMA(ema_period)`.
-/// This is the width of volas's OWN Keltner Channel (EMA basis + ATR range), so
-/// `kcw` is the span of the bands before they are rounded to float64. Pine's `ta.kcw` uses an EMA-of-range basis instead of ATR — a
-/// documented divergence that keeps volas's Keltner family internally consistent.
-pub fn kcw(
-    close: &[f64],
-    high: &[f64],
-    low: &[f64],
-    ema_period: usize,
-    atr_period: usize,
-    mult: f64,
-) -> Vec<f64> {
-    let ema = super::ema(close, ema_period);
-    atr_project(high, low, close, atr_period, |i, atr| width_value(atr, ema[i], mult))
-}
-
-#[inline]
-fn width_value(atr: Atr, ema: f64, mult: f64) -> f64 {
-    atr.read_ratio(ema, [mult, 2.0], |a, e| kcw_value(e, a, mult))
 }
 
 /// Keltner Channel Width from the row's EMA and ATR.
@@ -490,16 +441,6 @@ pub fn keltner_band_resume(
                    |atr, ema| band_value(atr, ema, multiplier))
 }
 
-/// Continue the Keltner channel width with the same EMA and ATR states as its bands.
-#[allow(clippy::too_many_arguments)]
-pub fn kcw_resume(
-    close: &[f64], high: &[f64], low: &[f64], ema_period: usize, atr_period: usize,
-    mult: f64, from: usize, state: &[f64], out: &mut Vec<f64>,
-) -> Option<Vec<f64>> {
-    keltner_resume([high, low, close], [ema_period, atr_period], from, state, out,
-                   |atr, ema| width_value(atr, ema, mult))
-}
-
 fn keltner_resume(
     [high, low, close]: [&[f64]; 3], [ema_period, atr_period]: [usize; 2], from: usize,
     state: &[f64], out: &mut Vec<f64>, read: impl Fn(Atr, f64) -> f64,
@@ -540,16 +481,6 @@ pub fn keltner_band_resume_one(
     let multiplier = if upper { mult } else { -mult };
     keltner_resume_at([high, low, close], [ema_period, atr_period], row, state, next,
                       |atr, ema| band_value(atr, ema, multiplier))
-}
-
-/// Single-row continuation of the Keltner channel width.
-#[allow(clippy::too_many_arguments)]
-pub fn kcw_resume_one(
-    close: &[f64], high: &[f64], low: &[f64], ema_period: usize, atr_period: usize,
-    mult: f64, row: usize, state: &[f64], next: &mut [f64],
-) -> Option<f64> {
-    keltner_resume_at([high, low, close], [ema_period, atr_period], row, state, next,
-                      |atr, ema| width_value(atr, ema, mult))
 }
 
 fn keltner_resume_at(

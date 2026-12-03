@@ -416,7 +416,7 @@ fn raw_batch_resumes_with_invalid_extents_do_not_panic_or_append() {
     declines!("t3", |out| raw::t3_resume(&data, 0, 0.7, 1, &[3.0; 6], &mut out));
     declines!("macd", |out| raw::macd_resume(&data, 2, 0, 1, &[3.0; 2], &mut out));
     declines!("macd_signal", |out| raw::macd_signal_resume(&data, 2, 3, 0, true, 1, &[3.0; 3], &mut out));
-    declines!("trix", |out| raw::trix_resume(&data, 0, 1, &[3.0; 3], &mut out));
+    declines!("trix", |out| raw::trix_resume(&data, 0, 1, &[3.0; 4], &mut out));
     declines!("nvi", |out| raw::nvi_resume(&data, &short, 1, &[3.0; 3], &mut out));
     declines!("pvi", |out| raw::pvi_resume(&data, &short, 1, &[3.0; 3], &mut out));
     declines!("efi", |out| raw::efi_resume(&data, &short, 2, 1, &[3.0; 3], &mut out));

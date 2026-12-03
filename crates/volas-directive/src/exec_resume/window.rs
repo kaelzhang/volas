@@ -39,6 +39,10 @@ pub(crate) fn state(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
             ops.f64(3, "close").ok()?,
         ))
     };
+    if let Some(ppo) = recursive_ppo(name, args) {
+        let data = close()?;
+        return if kept { ppo.state(&data, ops.origin()) } else { None };
+    }
     match (name, sub) {
         // a formula of its own row (and a fixed prior one) carries nothing
         ("avgprice" | "medprice" | "typprice" | "wclprice" | "tr" | "bop", _)
@@ -152,6 +156,9 @@ pub(crate) fn step(
             ops.f64(3, "close").ok()?,
         ))
     };
+    if let Some(ppo) = recursive_ppo(name, args) {
+        return ppo.step(*close()?.get(row)?, row.checked_add(ops.origin())?, prev, next);
+    }
     match (name, sub) {
         ("maxindex" | "minindex" | "minmaxindex", _) => {
             let max = name == "maxindex" || sub == Some("max");
@@ -361,4 +368,9 @@ fn composite_step(
             }
         }
     })
+}
+
+pub(super) fn recursive_ppo(name: &str, args: &[ArgValue]) -> Option<ind::RecursivePpo> {
+    if name != "ppo" { return None; }
+    ind::RecursivePpo::new(arg_usize(args, 0), arg_usize(args, 1), arg_usize(args, 2))
 }

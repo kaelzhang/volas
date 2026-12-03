@@ -496,6 +496,7 @@ class DataFrame:
     # RSI and CMO preserve gain/loss ratios through seed and decay underflow.
     # PPO and BIAS recover overflowing MA differences. NVI and PVI preserve growth after steep drops.
     # RSI, IMI, ±DI and ULTOSC keep representable percentages from tiny quotients.
+    # Recursive dimensionless indicators retain their ratios during long decays.
     # AD close-location flows and EMA seeds retain small terms exposed by cancellation.
     def exec(self, directive: str, dtype: str | None = ..., na_value: Any = ...) -> npt.NDArray[Any]:
         """Evaluate a directive. Weighted mean recovery retains small terms through cancellation."""

@@ -157,3 +157,27 @@ def test_an_early_chain_cursor_remains_valid_at_its_own_boundary():
     for value in closes[5:]:
         df.append({'close': value})
     np.testing.assert_array_equal(df[directive].to_numpy(), DataFrame({'close': closes})[directive].to_numpy())
+
+
+@pytest.mark.parametrize(('directive', 'scales'), [
+    ('stoch_momentum:1,3', [-1]),
+    ('stoch_momentum.signal:1,3,2', [-1]),
+    ('tsi:3,3', [4]),
+    ('trix:3', [3]),
+    ('mass_index:25', [2]),
+    ('kcw:3,2,1', [1, 3]),
+    ('natr:2', [1]),
+    ('ppo:3,4,1', [-2, -1]),
+])
+def test_a_recursive_ratio_refuses_malformed_checkpoint_scales(directive, scales):
+    df = frame(directive)
+    words = words_of(df)
+    kernel_len = int(words[0])
+    for scale in scales:
+        pos = HEADER + (scale if scale >= 0 else kernel_len + scale)
+        assert words[pos] == 0.0
+        for invalid in [np.nan, np.inf, -512., 1.5, 513., 2.**31]:
+            bad = words.copy()
+            bad[pos] = invalid
+            with pytest.raises(ValueError, match=f'{NOT_OWN}: "state" of the cached column'):
+                volas_rs._unpickle(tampered(df, bad))
