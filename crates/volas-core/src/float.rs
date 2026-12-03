@@ -66,7 +66,11 @@ fn pow2(e: i32) -> f64 {
 
 #[inline(always)]
 fn shift_i64(x: f64, e: i64) -> f64 {
-    shift(x, e.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+    if (-1022..=1023).contains(&e) {
+        x * pow2(e as i32)
+    } else {
+        shift_wide(x, e.clamp(-2099, 2098) as i32)
+    }
 }
 
 /// The binary exponent `e` of a finite nonzero `x`, `2^e <= |x| < 2^(e+1)` (`-1023` for a
@@ -86,13 +90,20 @@ impl BinaryScale {
         Self(if max == 0.0 { 0 } else { exponent(max).max(-1022) })
     }
 
+    /// Express `value` in this binary unit (`value * 2^-scale`). Terms more
+    /// than 1074 bits below the largest observation round to subnormal or zero.
+    #[inline(always)]
+    pub fn scale(self, value: f64) -> f64 {
+        shift(value, -self.0)
+    }
+
     /// Scale a row only when the conversion keeps every bit. Missing rows
     /// pass through for consumers that apply their own pairwise mask.
     pub fn normalize(self, value: f64) -> Option<f64> {
         if !value.is_finite() {
             return Some(value);
         }
-        let scaled = shift(value, -self.0);
+        let scaled = self.scale(value);
         (shift(scaled, self.0) == value).then_some(scaled)
     }
 
@@ -379,8 +390,17 @@ impl Wide {
         Self::with_power(read(self.at(power), other.at(power)), power)
     }
 
-    fn at(self, power: i64) -> f64 {
+    /// Value expressed in binary units `2^power`.
+    #[inline(always)]
+    pub fn at(self, power: i64) -> f64 {
         shift_i64(self.significand, self.power.saturating_sub(power))
+    }
+
+    /// Normalized significand (magnitude in `[1, 2)` for finite nonzero values;
+    /// zero or non-finite values keep exponent `0`) and its binary exponent.
+    #[inline(always)]
+    pub fn parts(self) -> (f64, i64) {
+        (self.significand, self.power)
     }
 
     pub fn value(self) -> f64 {
@@ -448,6 +468,16 @@ pub fn wide_mean(terms: impl Iterator<Item = Wide>, n: usize) -> f64 {
 pub struct WideSum(Partials<Wide>);
 
 impl WideSum {
+    /// Inline word capacity of an expansion; sliding polynomial reads stay on
+    /// the O(1) path while every sum stays at or below this bound.
+    pub const INLINE_WORDS: usize = partials::INLINE;
+
+    /// Number of nonoverlapping words currently stored in this expansion.
+    #[inline(always)]
+    pub fn word_count(&self) -> usize {
+        self.0.len()
+    }
+
     pub fn of(value: f64) -> Self {
         let mut sum = Self::default();
         sum.add(Wide::of(value));
@@ -820,6 +850,30 @@ mod shift_tests {
         let words = Wide::new(1.5, 2048).words();
         assert_eq!(words, [1.5, 2048.0]);
         assert_eq!(Wide::from_words(words).div(Wide::new(1.0, 2048)).value(), 1.5);
+    }
+
+    #[test]
+    fn wide_parts_always_returns_normalized_significand_and_exponent() {
+        // Representable normal values keep their true exponent in parts(),
+        // whereas words() stays the state encoding with power 0.
+        let normal = Wide::of(1.5 * 2.0_f64.powi(600));
+        assert_eq!(normal.parts(), (1.5, 600));
+        assert_eq!(normal.words(), [1.5 * 2.0_f64.powi(600), 0.0]);
+        assert_eq!(normal.at(600), 1.5);
+
+        let neg_sub = Wide::of(-f64::from_bits(1));
+        assert_eq!(neg_sub.parts(), (-1.0, -1074));
+        assert_eq!(neg_sub.at(-1074), -1.0);
+
+        let zero = Wide::of(0.0);
+        assert_eq!(zero.parts(), (0.0, 0));
+        assert_eq!(Wide::of(f64::INFINITY).parts(), (f64::INFINITY, 0));
+        assert!(Wide::of(f64::NAN).parts().0.is_nan());
+
+        let max_scale = 2_147_483_136;
+        let deep = Wide::new(2.0_f64.powi(-800), -max_scale);
+        assert_eq!(deep.parts(), (1.0, -i64::from(max_scale) - 800));
+        assert_eq!(deep.at(-i64::from(max_scale) - 800), 1.0);
     }
 }
 

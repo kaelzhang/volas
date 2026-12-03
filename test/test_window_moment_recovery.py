@@ -157,3 +157,81 @@ def test_whole_column_correlation_retains_a_column_wider_than_binary_scaling():
     big, tiny = 2.**1023, math.ulp(0.)
     x = DataFrame({'x': [big, tiny, -big, -tiny]})['x']
     assert x.corr(x) == 1.0
+
+
+def _exact_skew_kurt(values):
+    n = len(values)
+    xs = [Fraction(v) for v in values]
+    mean = sum(xs) / n
+    diffs = [x - mean for x in xs]
+    m2 = sum(d * d for d in diffs) / n
+    m3 = sum(d * d * d for d in diffs) / n
+    m4 = sum(d * d * d * d for d in diffs) / n
+    kurt = ((n + 1) * m4 / (m2 * m2) - 3 * (n - 1)) * (n - 1) / ((n - 2) * (n - 3))
+    with localcontext() as ctx:
+        ctx.prec = 80
+        d_m2 = Decimal(m2.numerator) / Decimal(m2.denominator)
+        d_m3 = Decimal(m3.numerator) / Decimal(m3.denominator)
+        skew = (Decimal(n * (n - 1)).sqrt() / Decimal(n - 2)) * d_m3 / (d_m2 * d_m2.sqrt())
+    return float(skew), float(kurt)
+
+
+@pytest.mark.parametrize('power', [0, 200, -200, 300, -300, 400, -400, 500, -500, 560, -560])
+def test_long_window_higher_moments_preserve_scale_across_exponents(power):
+    """Rolling(300), expanding, and kurt:300/skew:300 must be invariant to 2^k scaling."""
+    base = [((i * 139) % 223) / 128.0 for i in range(310)]
+    ref_df = DataFrame({'close': base})
+    ref = (
+        ref_df['close'].rolling(300).kurt().iloc[-1],
+        ref_df['close'].rolling(300).skew().iloc[-1],
+        ref_df['close'].expanding().kurt().iloc[-1],
+        ref_df['close'].expanding().skew().iloc[-1],
+        ref_df['kurt:300'].iloc[-1],
+        ref_df['skew:300'].iloc[-1],
+    )
+    scaled_df = DataFrame({'close': [math.ldexp(v, power) for v in base]})
+    got = (
+        scaled_df['close'].rolling(300).kurt().iloc[-1],
+        scaled_df['close'].rolling(300).skew().iloc[-1],
+        scaled_df['close'].expanding().kurt().iloc[-1],
+        scaled_df['close'].expanding().skew().iloc[-1],
+        scaled_df['kurt:300'].iloc[-1],
+        scaled_df['skew:300'].iloc[-1],
+    )
+    np.testing.assert_array_equal(
+        np.asarray(got, dtype=np.float64).view(np.uint64),
+        np.asarray(ref, dtype=np.float64).view(np.uint64),
+    )
+
+
+def test_long_window_higher_moments_match_fraction_reference_on_wide_span():
+    """A ±2^500-span 300-row window must never emit NaN and must match exact Fraction math."""
+    values = [
+        math.ldexp(1.0 + ((i * 29) % 32) / 32.0, ((i * 53) % 1001) - 500) * (1.0 if i % 2 == 0 else -1.0)
+        for i in range(310)
+    ]
+    df = DataFrame({'close': values})
+    got_skew = df['close'].rolling(300).skew().iloc[-1]
+    got_kurt = df['close'].rolling(300).kurt().iloc[-1]
+    dir_skew = df['skew:300'].iloc[-1]
+    dir_kurt = df['kurt:300'].iloc[-1]
+    ref_skew, ref_kurt = _exact_skew_kurt(values[-300:])
+    assert got_skew == pytest.approx(ref_skew, rel=1e-12, abs=1e-12)
+    assert got_kurt == pytest.approx(ref_kurt, rel=1e-12, abs=1e-12)
+    assert dir_skew == pytest.approx(ref_skew, rel=1e-12, abs=1e-12)
+    assert dir_kurt == pytest.approx(ref_kurt, rel=1e-12, abs=1e-12)
+
+
+@pytest.mark.parametrize('power', [0, 300, -300, 500, -500])
+def test_window_256_direct_path_agrees_with_sliding_path(power):
+    """The same 256 present rows give matching skew/kurt on direct (w=256) and sliding (w=300) paths."""
+    sample = [math.ldexp(((i * 139) % 223) / 128.0, power) for i in range(256)]
+    padded = [float('nan')] * 44 + sample
+    direct_s = DataFrame({'x': sample})['x']
+    sliding_s = DataFrame({'x': padded})['x']
+    assert sliding_s.rolling(300, min_periods=256).kurt().iloc[-1] == pytest.approx(
+        direct_s.rolling(256).kurt().iloc[-1], rel=1e-12, abs=1e-12
+    )
+    assert sliding_s.rolling(300, min_periods=256).skew().iloc[-1] == pytest.approx(
+        direct_s.rolling(256).skew().iloc[-1], rel=1e-12, abs=1e-12
+    )

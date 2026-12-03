@@ -1,7 +1,7 @@
 //! Expansion storage: common sums stay inline; precision is never capacity-bound.
 use std::ops::{Deref, DerefMut};
 
-const INLINE: usize = 16;
+pub(super) const INLINE: usize = 16;
 
 #[derive(Clone, Debug)]
 pub(super) struct Partials<T = f64> {
@@ -44,25 +44,28 @@ impl<T: Copy> Partials<T> {
             v.push(x);
         } else if self.len < INLINE {
             self.inline[self.len] = x;
-            self.len += 1;
         } else {
             let mut v = Vec::with_capacity(INLINE * 2);
             v.extend_from_slice(&self.inline);
             v.push(x);
             self.spill = Some(v);
         }
+        self.len += 1;
     }
     #[inline]
     pub(super) fn truncate(&mut self, len: usize) {
         if let Some(v) = &mut self.spill {
             v.truncate(len);
-        } else {
-            self.len = self.len.min(len);
         }
+        self.len = self.len.min(len);
     }
     #[inline]
     pub(super) fn clear(&mut self) {
         self.truncate(0);
+    }
+    #[inline(always)]
+    pub(super) fn len(&self) -> usize {
+        self.len
     }
 }
 
@@ -91,6 +94,7 @@ mod tests {
         p.push(9.0);
         p.push(10.0);
         assert_eq!(&*p, &[9.0, 10.0]);
+        assert_eq!(p.len(), 2);
         assert!(p.spill.is_some());
     }
     #[test]

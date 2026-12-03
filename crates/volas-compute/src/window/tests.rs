@@ -294,6 +294,11 @@ fn deviation_and_variance_recover_when_the_sum_exceeds_float64() {
     assert!((actual / want - 1.0).abs() < 2e-15);
     let stddev = std(&[f64::MAX, f64::from_bits(1)], 2, 2, 1).unwrap()[1];
     assert!((stddev / f64::MAX - std::f64::consts::FRAC_1_SQRT_2).abs() < 2e-15);
+    // Even variance exponent on the WideSum branch of window::range::var_at
+    // (2^512 - 0)^2 / 2 = 2^1023 -> wait: [2^512, 2^-1074] has ddof=1 var ≈ 2^1023 (odd);
+    // ddof=0 gives var ≈ 2^1022 (even exponent 1022).
+    let even_std = std(&[2.0_f64.powi(512), f64::from_bits(1)], 2, 2, 0).unwrap()[1];
+    assert_eq!(even_std, 2.0_f64.powi(511));
 }
 
 #[test]
@@ -328,4 +333,186 @@ fn ordered_windows_include_the_largest_key_and_keep_only_the_live_overlap() {
 
     let opposite = [-f64::MAX, f64::MAX];
     assert_eq!(dev(&opposite, 2, 2).unwrap()[1], f64::MAX);
+}
+
+#[test]
+fn long_higher_moments_are_scale_invariant_across_exponent_range() {
+    let base: Vec<f64> = (0..310).map(|i| ((i * 139) % 223) as f64 / 128.0).collect();
+    let other: Vec<f64> = (0..310).map(|i| ((i * 173 + 17) % 223) as f64 / 128.0).collect();
+    for window in [300, usize::MAX] {
+        let ref_kurt = kurt(&base, window, 4).unwrap()[309];
+        let ref_skew = skew(&base, window, 4).unwrap()[309];
+        let ref_corr = corr(&base, &other, window, 4).unwrap()[309];
+        assert!(ref_kurt.is_finite() && ref_skew.is_finite() && ref_corr.is_finite());
+        for k in [200, -200, 300, -300, 400, -400, 500, -500, 560, -560] {
+            let xs: Vec<f64> = base.iter().map(|&v| volas_core::float::shift(v, k)).collect();
+            let ys: Vec<f64> = other.iter().map(|&v| volas_core::float::shift(v, -k)).collect();
+            let got_kurt = kurt(&xs, window, 4).unwrap()[309];
+            let got_skew = skew(&xs, window, 4).unwrap()[309];
+            let got_corr = corr(&xs, &ys, window, 4).unwrap()[309];
+            assert_eq!(got_kurt.to_bits(), ref_kurt.to_bits(), "kurt w={window} k={k}: {got_kurt} vs {ref_kurt}");
+            assert_eq!(got_skew.to_bits(), ref_skew.to_bits(), "skew w={window} k={k}: {got_skew} vs {ref_skew}");
+            assert!((got_corr - ref_corr).abs() < 1e-14, "corr w={window} k={k}: {got_corr} vs {ref_corr}");
+        }
+    }
+
+    // Window 256 (direct path) vs sliding path on the exact same 256 present rows.
+    let sample = &base[..256];
+    for k in [0, 300, -300, 500, -500] {
+        let direct_rows: Vec<f64> = sample.iter().map(|&v| volas_core::float::shift(v, k)).collect();
+        let mut padded = vec![f64::NAN; 44];
+        padded.extend_from_slice(&direct_rows);
+        for kurtosis in [false, true] {
+            let direct_val = if kurtosis {
+                kurt(&direct_rows, 256, 256).unwrap()[255]
+            } else {
+                skew(&direct_rows, 256, 256).unwrap()[255]
+            };
+            let sliding_val = if kurtosis {
+                kurt(&padded, 300, 256).unwrap()[299]
+            } else {
+                skew(&padded, 300, 256).unwrap()[299]
+            };
+            assert!(
+                (sliding_val - direct_val).abs() < 1e-12,
+                "kurt={kurtosis} k={k}: sliding={sliding_val} vs direct={direct_val}"
+            );
+        }
+    }
+}
+
+#[test]
+fn wide_span_sliding_moments_stay_within_linear_window_work() {
+    const N: usize = 320;
+    const W: usize = 300;
+    let x: Vec<f64> = (0..N)
+        .map(|i| {
+            let sign = if i.is_multiple_of(2) { 1.0 } else { -1.0 };
+            let exp = ((i * 73) % 2001) as i32 - 1000;
+            volas_core::float::shift(sign * (1.0 + ((i * 37) % 64) as f64 / 64.0), exp)
+        })
+        .collect();
+    let y: Vec<f64> = (0..N)
+        .map(|i| {
+            let sign = if i.is_multiple_of(3) { -1.0 } else { 1.0 };
+            let exp = ((i * 97 + 13) % 2001) as i32 - 1000;
+            volas_core::float::shift(sign * (1.0 + ((i * 41) % 64) as f64 / 64.0), exp)
+        })
+        .collect();
+    let limit = N * (4 * W);
+    for (name, finite_expected, op) in [
+        ("skew", true, Box::new(|x: &[f64], _: &[f64], w| skew(x, w, 4).unwrap()) as Box<dyn Fn(&[f64], &[f64], usize) -> Vec<f64>>),
+        ("kurt", true, Box::new(|x: &[f64], _: &[f64], w| kurt(x, w, 4).unwrap())),
+        ("cov", false, Box::new(|x: &[f64], y: &[f64], w| cov(x, y, w, 4, 1).unwrap())),
+        ("corr", true, Box::new(|x: &[f64], y: &[f64], w| corr(x, y, w, 4).unwrap())),
+    ] {
+        for window in [W, usize::MAX] {
+            WORK.set(Some((0, limit)));
+            let out = op(&x, &y, window);
+            let (used, _) = WORK.replace(None).unwrap();
+            assert!(used <= limit, "{name} w={window}: {used} > {limit}");
+            if finite_expected {
+                assert!(out[N - 1].is_finite(), "{name} w={window}: expected finite, got {}", out[N - 1]);
+            } else {
+                // True covariance of ±2^1000 series exceeds f64::MAX and overflows to ±inf, never NaN.
+                assert!(!out[N - 1].is_nan(), "{name} w={window}: unexpected NaN");
+            }
+        }
+    }
+
+    // Once wide-span rows leave a rolling window, the slide returns to O(1) per row.
+    let mut recovering = x[..W].to_vec();
+    recovering.extend((0..1200).map(|i| 1.0 + ((i * 3217) % 65521) as f64 / 65536.0));
+    let tail_budget = W * (4 * W) + 1200 * 25;
+    WORK.set(Some((0, tail_budget)));
+    let out = kurt(&recovering, W, 4).unwrap();
+    let (used, _) = WORK.replace(None).unwrap();
+    assert!(used <= tail_budget, "recovery work {used} > {tail_budget}");
+    assert!(out.last().unwrap().is_finite());
+}
+
+#[test]
+fn sliding_and_direct_paths_agree_across_the_inline_word_boundary() {
+    // Purpose-built 300-row windows straddling the sliding word limits:
+    // k distinct 60-bit-spaced powers of two give exactly k words in p1/x/y.
+    // Moments slide for |p1| <= 3 and switch to direct for |p1| >= 4;
+    // pairs slide for |x|, |y| <= 4 and switch to direct for |x|, |y| >= 5.
+    const W: usize = 300;
+    let build = |levels: usize, offset: i32| -> Vec<f64> {
+        (0..W)
+            .map(|i| {
+                let level = (i % levels) as i32;
+                let sign = if (i / levels).is_multiple_of(2) { 1.0 } else { -1.0 };
+                let mantissa = 1.0 + ((i * 29) % 32) as f64 / 32.0;
+                volas_core::float::shift(sign * mantissa, offset + level * 60)
+            })
+            .collect()
+    };
+
+    for (label, levels, expect_slide_moments, expect_slide_pairs) in [
+        ("moments_sliding_boundary", 3, true, true),
+        ("moments_direct_pairs_sliding", 4, false, true),
+        ("all_direct_boundary", 5, false, false),
+    ] {
+        let xs = build(levels, -200);
+        let ys = build(levels, -180);
+        let mut p1 = volas_core::float::WideSum::default();
+        for &v in &xs {
+            p1.add(volas_core::float::Wide::of(v));
+        }
+        assert_eq!(p1.word_count() <= 3, expect_slide_moments, "{label}: p1={}", p1.word_count());
+        assert_eq!(p1.word_count() <= 4, expect_slide_pairs, "{label}: x={}", p1.word_count());
+
+        let got_kurt = kurt(&xs, W, W).unwrap()[W - 1];
+        let ref_kurt = direct_moment(&xs, W, W, true)[W - 1];
+        assert!(
+            (got_kurt - ref_kurt).abs() <= 1e-11 * ref_kurt.abs().max(1.0),
+            "{label} kurt: {got_kurt} vs {ref_kurt}"
+        );
+
+        let got_skew = skew(&xs, W, W).unwrap()[W - 1];
+        let ref_skew = direct_moment(&xs, W, W, false)[W - 1];
+        assert!(
+            (got_skew - ref_skew).abs() <= 1e-11 * ref_skew.abs().max(1.0),
+            "{label} skew: {got_skew} vs {ref_skew}"
+        );
+
+        let got_corr = corr(&xs, &ys, W, W).unwrap()[W - 1];
+        let ref_corr = volas_core::stats::corr(&xs, &ys);
+        assert!(
+            (got_corr - ref_corr).abs() <= 1e-12,
+            "{label} corr: {got_corr} vs {ref_corr}"
+        );
+
+        let got_cov = cov(&xs, &ys, W, W, 1).unwrap()[W - 1];
+        let ref_cov = volas_core::stats::cov(&xs, &ys);
+        assert!(
+            (got_cov - ref_cov).abs() <= 1e-12 * ref_cov.abs().max(1.0),
+            "{label} cov: {got_cov} vs {ref_cov}"
+        );
+    }
+
+    // Symmetric ±pairs cancel in p1/x/y (word_count <= 1) while spilling p2/p4/xx/yy/xy
+    // past INLINE_WORDS (16), exercising the higher-order word bound directly.
+    let mut symmetric: Vec<f64> = (0..W)
+        .map(|i| {
+            let pair = (i / 2) % 20;
+            let sign = if i.is_multiple_of(2) { 1.0 } else { -1.0 };
+            volas_core::float::shift(sign, -900 + pair as i32 * 90)
+        })
+        .collect();
+    symmetric[W - 1] = 1.0;
+    let mut p1 = volas_core::float::WideSum::default();
+    let mut p2 = volas_core::float::WideSum::default();
+    for &v in &symmetric {
+        let w = volas_core::float::Wide::of(v);
+        p1.add(w);
+        p2.add_float_product(w, w);
+    }
+    assert!(p1.word_count() <= 3 && p2.word_count() > volas_core::float::WideSum::INLINE_WORDS);
+    let ref_kurt = direct_moment(&symmetric, W, W, true)[W - 1];
+    assert!((kurt(&symmetric, W, W).unwrap()[W - 1] - ref_kurt).abs() <= 1e-11 * ref_kurt.abs().max(1.0));
+    let ref_skew = direct_moment(&symmetric, W, W, false)[W - 1];
+    assert!((skew(&symmetric, W, W).unwrap()[W - 1] - ref_skew).abs() <= 1e-11 * ref_skew.abs().max(1.0));
+    assert!((corr(&symmetric, &symmetric, W, W).unwrap()[W - 1] - 1.0).abs() <= 1e-12);
 }
