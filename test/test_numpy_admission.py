@@ -805,12 +805,12 @@ def test_stateful_list_elements_normalize_at_most_once():
         def _mask(self, v):
             pass
 
-    # 6 elements with triggers 1..6: single-pass scalar normalization replaces only item 0,
-    # so items 3..5 never reach their trigger (unfixed recursed 6 times and masked all 6).
-    with pytest.warns(UserWarning, match='converting a masked element to nan'):
-        df = DataFrame({'a': [FlipMask(i + 1) for i in range(6)]})
-    assert df['a'].isna().to_list() == [True, True, True, False, False, False]
-    assert calls[0] <= 18
+    # 6 elements with triggers 1..6: single-pass scalar normalization reads each
+    # element's mask once — replacing item 0 with None and unwrapping items 1..5
+    # into plain NumPy float64 scalars so their mask/conversion hooks never run again.
+    df = DataFrame({'a': [FlipMask(i + 1) for i in range(6)]})
+    assert df['a'].isna().to_list() == [True, False, False, False, False, False]
+    assert calls[0] == 6
 
     # Subprocess regression: 2000 stateful elements + unconvertible tail raise TypeError
     # cleanly in linear time without re-entering pyany_to_column per element.
@@ -838,8 +838,8 @@ xs = [FlipMask(3 + 3 * i) for i in range(2000)] + [object()]
 try:
     volas.DataFrame({'a': xs})
 finally:
-    # At most 7 fixed linear passes over 2000 elements (~14k calls vs ~6M quadratic calls before).
-    assert calls[0] <= 16000, f'quadratic re-entry detected: {calls[0]}'
+    # Single pass unwraps each 0-d MaskedArray once (2000 calls vs ~6M quadratic calls before).
+    assert calls[0] == 2000, f'unexpected mask probe count: {calls[0]}'
 """
     _assert_subprocess_raises(code, 'TypeError')
 

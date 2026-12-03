@@ -39,6 +39,12 @@ def test_numeric_construct_irep(label, xs):
 @pytest.mark.parametrize("label,val", I.numeric_scalars(),
                          ids=[l for l, _ in I.numeric_scalars()])
 def test_numeric_scalar_operand_irep(label, val):
+    if label == "decimal":
+        # Decimal has no exact volas dtype; operands reject it before numeric conversion
+        # (docs/pandas-numeric-precision.md, README "Cell operands reject Decimal").
+        with pytest.raises(TypeError, match="Decimal has no exact volas dtype"):
+            _col([1, 2, 3]) + val
+        return
     got = (_col([1, 2, 3]) + val).to_list()
     want = (pd.Series([1, 2, 3]) + val).tolist()
     assert [float(x) for x in got] == [float(x) for x in want], f"s + {label}"

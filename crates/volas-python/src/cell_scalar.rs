@@ -53,21 +53,17 @@ impl<'a, 'py> CellScalar<'a, 'py> {
     #[cold]
     #[inline(never)]
     fn of_other(value: &'a Bound<'py, PyAny>) -> PyResult<Self> {
-        let item = value
-            .cast::<PyUntypedArray>()
-            .ok()
-            .filter(|a| a.ndim() == 0)
-            .map(normalize_numpy_scalar)
-            .transpose()?
-            .flatten();
-        if let Some(item) = item {
-            // `normalize_numpy_scalar` already refused nested arrays; classify directly
-            // without re-entering `CellScalar::of`.
-            let source = classify_scalar(&item)?;
-            return Ok(Self {
-                value: Cow::Owned(item),
-                source,
-            });
+        if let Ok(array) = value.cast::<PyUntypedArray>() {
+            if array.ndim() == 0 {
+                let item = normalize_numpy_scalar(array)?;
+                // `normalize_numpy_scalar` already refused nested arrays; classify directly
+                // without re-entering `CellScalar::of`.
+                let source = classify_scalar(&item)?;
+                return Ok(Self {
+                    value: Cow::Owned(item),
+                    source,
+                });
+            }
         }
         Ok(Self {
             value: Cow::Borrowed(value),
@@ -289,14 +285,15 @@ impl<'a, 'py> CellScalar<'a, 'py> {
     }
 }
 
-/// Unwrap a 0-d NumPy array into its scalar once so every path (list inference,
-/// scalar read/write/arithmetic, index-zone detection and whole-column broadcast)
-/// classifies the same underlying value.
+/// Unwrap a 0-d NumPy array into its scalar once through NumPy's base class so
+/// every path (list inference, scalar read/write/arithmetic, index-zone detection
+/// and whole-column broadcast) classifies the same underlying value without
+/// calling any `ndarray` subclass overrides.
 pub(crate) fn normalize_numpy_scalar<'py>(
     array: &Bound<'py, PyUntypedArray>,
-) -> PyResult<Option<Bound<'py, PyAny>>> {
+) -> PyResult<Bound<'py, PyAny>> {
     if crate::coerce::is_masked_numpy_scalar(array.as_any())? {
-        return Ok(Some(array.py().None().into_bound(array.py())));
+        return Ok(array.py().None().into_bound(array.py()));
     }
     match array.dtype().kind() {
         b'O' => {
@@ -306,18 +303,19 @@ pub(crate) fn normalize_numpy_scalar<'py>(
                     "a cell takes one value, not a nested array",
                 ));
             }
-            Ok(Some(item))
+            Ok(item)
         }
         b'b' | b'U' | b'S' => {
-            Ok(Some(crate::coerce::ndarray_method(array.as_any(), "item", &[], None)?))
+            crate::coerce::ndarray_method(array.as_any(), "item", &[], None)
         }
-        b'M' => {
-            // Read via base `ndarray.__getitem__(())` so datetime64 preserves its
-            // native unit and NaT sentinel (`.item()` turns ns into int and NaT into None).
+        _ => {
+            // Read via base `ndarray.__getitem__(())` so numeric, temporal and void
+            // dtypes produce a plain NumPy scalar keeping width (`int32`, `float32`),
+            // datetime unit, NaT sentinel and native byte order, bypassing subclass
+            // `__index__` / `__float__` overrides.
             let empty = pyo3::types::PyTuple::empty(array.py()).into_any();
-            Ok(Some(crate::coerce::ndarray_method(array.as_any(), "__getitem__", &[empty], None)?))
+            crate::coerce::ndarray_method(array.as_any(), "__getitem__", &[empty], None)
         }
-        _ => Ok(None),
     }
 }
 
@@ -380,17 +378,9 @@ fn source_type(item: &Bound<'_, PyAny>) -> PyResult<Source> {
 }
 
 fn numpy_numeric_broadcast(
-    v: &Bound<'_, PyAny>,
+    item: &Bound<'_, PyAny>,
     dtype: &Bound<'_, numpy::PyArrayDescr>,
 ) -> PyResult<Column> {
-    // Read a 0-d ndarray through base `ndarray.item` so a subclass cannot override
-    // `__float__` / `__index__` and non-native byte orders read cleanly.
-    let raw = if v.is_instance_of::<PyUntypedArray>() {
-        Cow::Owned(crate::coerce::ndarray_method(v, "item", &[], None)?)
-    } else {
-        Cow::Borrowed(v)
-    };
-    let item = raw.as_ref();
     match (dtype.kind(), dtype.itemsize()) {
         (b'i', 4) => Ok(Column::i32(vec![item.extract::<i32>()?])),
         (b'i', _) => Ok(Column::i64(vec![item.extract::<i64>()?])),

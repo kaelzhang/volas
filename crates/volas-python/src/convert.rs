@@ -37,16 +37,24 @@ pub(crate) fn index_integer<'py>(key: &Bound<'py, PyAny>) -> PyResult<Option<Bou
         return Ok(Some(integer.clone()));
     }
     if is_bool_scalar(key)
-        || key.cast::<PyUntypedArray>().is_ok_and(|array| array.ndim() != 0)
         || crate::array_like::numpy_dtype(key)?.is_some_and(|dtype| !matches!(dtype.kind(), b'i' | b'u'))
         || crate::coerce::is_masked_numpy_scalar(key)?
-        || !key.get_type().hasattr("__index__")?
     {
         return Ok(None);
     }
-    // SAFETY: `key` is a live object; `PyNumber_Index` (what `operator.index` runs)
+    let target = if let Ok(array) = key.cast::<PyUntypedArray>() {
+        if array.ndim() != 0 || !matches!(array.dtype().kind(), b'i' | b'u') {
+            return Ok(None);
+        }
+        std::borrow::Cow::Owned(crate::cell_scalar::normalize_numpy_scalar(array)?)
+    } else if !key.get_type().hasattr("__index__")? {
+        return Ok(None);
+    } else {
+        std::borrow::Cow::Borrowed(key)
+    };
+    // SAFETY: `target` is a live object; `PyNumber_Index` (what `operator.index` runs)
     // returns a new reference, or NULL with the Python error set.
-    let integer = unsafe { Bound::from_owned_ptr_or_err(key.py(), pyo3::ffi::PyNumber_Index(key.as_ptr())) }?;
+    let integer = unsafe { Bound::from_owned_ptr_or_err(key.py(), pyo3::ffi::PyNumber_Index(target.as_ptr())) }?;
     Ok(Some(integer.cast_into()?))
 }
 
