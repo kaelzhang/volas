@@ -417,3 +417,53 @@ fn mavp_boundary_layout_and_admission_share_one_owner() {
         assert!(super::replay(&longer, &node, &bad_seen, longer.height(), 0).is_none(), "matype={matype}: replay accepted forged outer seen");
     }
 }
+
+/// Finite OHLC bars with default multiplier 3.0 can overflow Supertrend bands
+/// to `±inf` before recovering on a narrower bar. Directive state admission,
+/// batch resume, and scalar step must accept that state for both the line and
+/// `.direction`, while still rejecting NaN bands, non-finite close, and bad
+/// trend tags.
+#[test]
+fn supertrend_infinite_bands_admit_and_resume_in_directive() {
+    use volas_core::{Column, DataFrame};
+    let df3 = DataFrame::new(
+        vec!["high".into(), "low".into(), "close".into()],
+        vec![
+            Column::f64(vec![1e308, 1e308, 1.25]),
+            Column::f64(vec![0.0, 0.0, 0.75]),
+            Column::f64(vec![1.0, 1.0, 1.0]),
+        ],
+        None,
+    )
+    .unwrap();
+    let df2 = df3.slice_data(0, 2).unwrap();
+    let mut scratch = crate::exec::ResumeScratch::default();
+
+    for (expr, expected) in [("supertrend:1,3.0", 2.5_f64), ("supertrend.direction:1,3.0", -1.0_f64)] {
+        let parsed = crate::parse(expr).unwrap();
+        let node = crate::bind_frame_resolved(&parsed, &|n| df3.has_column(n).then(|| n.to_string()), expr).unwrap();
+        let (_, Some(state2), _) = super::execute_with_states(&df2, &node).unwrap() else {
+            panic!("{expr}: expected carried state at row 2");
+        };
+        assert_eq!(state2[6 + 1], f64::INFINITY, "{expr}: upper band should be +inf");
+        assert_eq!(state2[6 + 2], f64::NEG_INFINITY, "{expr}: lower band should be -inf");
+        assert!(super::admits_state(&node, &state2), "{expr}: own infinite-band state rejected");
+
+        let (col, next_batch) = super::execute_resume(&df3, &node, &state2, 2, 3, 0)
+            .unwrap_or_else(|| panic!("{expr}: execute_resume refused own infinite-band state"));
+        assert_eq!(col.as_f64().unwrap(), &[expected], "{expr}: batch value");
+
+        let mut next_step = vec![0.0; state2.len()];
+        let val = super::execute_resume_step(&df3, &node, &state2, (2, 0), &mut next_step, &mut scratch)
+            .unwrap_or_else(|| panic!("{expr}: execute_resume_step refused own infinite-band state"));
+        assert_eq!(val, expected, "{expr}: step value");
+        assert_eq!(next_step, next_batch, "{expr}: step vs batch state");
+
+        // Also check state_before_last on the 3-row frame carries the infinite bands and admits.
+        let (_, Some(state3), Some(before3)) = super::execute_with_states(&df3, &node).unwrap() else {
+            panic!("{expr}: expected both state and state_before_last");
+        };
+        assert!(super::admits_state(&node, &state3), "{expr}: state3");
+        assert!(super::admits_state(&node, &before3), "{expr}: before3");
+    }
+}

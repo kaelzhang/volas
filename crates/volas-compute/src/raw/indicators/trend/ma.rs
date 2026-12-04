@@ -64,7 +64,7 @@ pub fn ema_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
 /// Appends rows `[from, n)` to `out` and returns the carried state.
 /// Returns `None` without changing `out` if the input extents or periods are invalid.
 pub fn ema_resume(data: &[f64], period: usize, from: usize, state: &[f64; 1], out: &mut Vec<f64>) -> Option<Vec<f64>> {
-    if period == 0 || !ema_state_admits(state) { return None; }
+    if period == 0 { return None; }
     let k = smoothing::ema_k(period);
     let tail = data.get(from..)?;
     let first = out.len();
@@ -104,7 +104,6 @@ pub fn ema_resume_one(
 ) -> Option<f64> {
     if period == 0 { return None; }
     let &[e] = state else { return None };
-    if !e.is_finite() { return None; }
     let x = *data.get(row)?;
     let [slot] = next else { return None };
     *slot = smoothing::ema(e, x, smoothing::ema_k(period));
@@ -128,7 +127,7 @@ pub fn smma_resume(
     state: &[f64; 1],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if period == 0 || from > data.len() || !smma_state_admits(state) { return None; }
+    if period == 0 || from > data.len() { return None; }
     let wilder = smoothing::Wilder::new(period);
     let n = data.len();
     let mut w = state[0];
@@ -153,7 +152,6 @@ pub fn smma_resume_one(
 ) -> Option<f64> {
     if period == 0 { return None; }
     let &[w] = state else { return None };
-    if !w.is_finite() { return None; }
     let x = *data.get(row)?;
     let [slot] = next else { return None };
     *slot = smoothing::Wilder::new(period).step(w, x);

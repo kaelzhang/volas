@@ -170,11 +170,10 @@ pub fn stochrsi_final_state(close: &[f64], rsi_period: usize, fastk_period: usiz
 /// Append StochRSI rows, continuing RSI and every generic MA type from their own states.
 #[allow(clippy::too_many_arguments)]
 pub fn stochrsi_resume(close: &[f64], rsi_period: usize, fastk_period: usize, is_d: bool, fastd_period: usize, matype: usize, from: usize, state: &[f64], out: &mut Vec<f64>) -> Option<Vec<f64>> {
-    if from == 0 || from > close.len() || !stochrsi_state_admits(fastk_period, is_d, fastd_period, matype, state) {
+    if from == 0 || from > close.len() {
         return None;
     }
-    let c = fastk_period - 1;
-    let ma = if is_d { Some(super::MaStage::new(fastd_period, matype)?) } else { None };
+    let (c, ma) = stochrsi_admits_in::<false>(fastk_period, is_d, fastd_period, matype, state)?;
     let input_end = RSI_STATE + c;
     let mut buf = state[RSI_STATE..input_end].to_vec();
     let mut next = rsi_resume(close, rsi_period, from, &state[..RSI_STATE], &mut buf)?;
@@ -257,8 +256,7 @@ fn cmo_change(&[prior, current]: &[f64; 2]) -> f64 {
 }
 
 mod gain_loss;
-use gain_loss::GainLoss;
-pub(crate) use gain_loss::{RSI_STATE, admit_rsi_state};
+pub(crate) use gain_loss::{GainLoss, RSI_STATE};
 
 /// The full RSI / CMO series: NaN before index `period`, then `value` of the averages.
 fn gain_loss_series<const BOUNDED: bool, S: crate::pass::StateSink>(close: &[f64], period: usize, value: impl Fn(GainLoss) -> f64, states: &mut S) -> Vec<f64> {
@@ -310,7 +308,7 @@ fn gain_loss_resume(
     if period == 0 || from == 0 || from > close.len() {
         return None;
     }
-    let mut w = GainLoss::from_state(state)?;
+    let mut w = GainLoss::from_state_in::<false>(state)?;
     let avg = smoothing::Wilder::new(period);
     out.reserve(close.len().saturating_sub(from));
     w.walk::<false>(avg, &close[from - 1..], |_, w| out.push(value(w)));
@@ -331,7 +329,7 @@ fn gain_loss_resume_one(
     if period == 0 || row == 0 || next.len() != RSI_STATE || row >= close.len() {
         return None;
     }
-    let mut w = GainLoss::from_state(state)?;
+    let mut w = GainLoss::from_state_in::<false>(state)?;
     w.step::<false>(smoothing::Wilder::new(period), close[row], close[row - 1]);
     w.write_state(next);
     Some(value(w))
@@ -373,7 +371,7 @@ pub fn cmo_resume(
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     if period == 1 && from > 0 && from < close.len() {
-        let mut pair = GainLoss::from_state(state)?;
+        let mut pair = GainLoss::from_state_in::<false>(state)?;
         out.extend(close[from - 1..].array_windows().map(cmo_change));
         let n = close.len();
         pair.step::<false>(smoothing::Wilder::new(1), close[n - 1], close[n - 2]);
@@ -638,23 +636,27 @@ pub fn cog_step(close: &[f64], period: usize, row: usize, state: &[f64], next: &
     Some(value)
 }
 
+fn stochrsi_admits_in<const COMPLETE: bool>(
+    fastk_period: usize, is_d: bool, fastd_period: usize, matype: usize, state: &[f64],
+) -> Option<(usize, Option<super::MaStage>)> {
+    let c = fastk_period.checked_sub(1)?;
+    let ma = if is_d { Some(super::MaStage::new(fastd_period, matype)?) } else { None };
+    let input_end = RSI_STATE.checked_add(c)?;
+    let valid = state.len().checked_sub(input_end) == Some(ma.as_ref().map_or(0, super::MaStage::chained_len))
+        && GainLoss::from_state_in::<COMPLETE>(&state[..RSI_STATE]).is_some()
+        && state[RSI_STATE..input_end].iter().all(|w| (0.0..=100.0).contains(w) || (!COMPLETE && w.is_nan()))
+        && ma.is_none_or(|m| m.admits_chained(&state[input_end..]));
+    valid.then_some((c, ma))
+}
+
 #[doc(hidden)]
-pub fn rsi_state_admits(state: &[f64]) -> bool { GainLoss::from_state(state).is_some() }
+pub fn rsi_state_admits(state: &[f64]) -> bool { GainLoss::from_state_in::<true>(state).is_some() }
 
 #[doc(hidden)]
 pub fn stochrsi_state_admits(
     fastk_period: usize, is_d: bool, fastd_period: usize, matype: usize, state: &[f64],
 ) -> bool {
-    let Some(c) = fastk_period.checked_sub(1) else { return false };
-    let ma = if is_d {
-        let Some(m) = super::MaStage::new(fastd_period, matype) else { return false };
-        Some(m)
-    } else { None };
-    let Some(input_end) = RSI_STATE.checked_add(c) else { return false };
-    state.len().checked_sub(input_end) == Some(ma.as_ref().map_or(0, super::MaStage::chained_len))
-        && GainLoss::from_state(&state[..RSI_STATE]).is_some()
-        && state[RSI_STATE..input_end].iter().all(|w| (0.0..=100.0).contains(w))
-        && ma.is_none_or(|m| m.admits_chained(&state[input_end..]))
+    stochrsi_admits_in::<true>(fastk_period, is_d, fastd_period, matype, state).is_some()
 }
 
 #[doc(hidden)]

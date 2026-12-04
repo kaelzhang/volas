@@ -117,7 +117,7 @@ volas_core::fma_dispatch! {
 /// `n`-sum over the window of carried ratios plus the new one; the state as of the row is
 /// written into `next`. Returns the exact window sum. The one step of the Vec and scalar resumes.
 fn mass_index_step(prices: [f64; 2], n: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    let mut stages = RatioState::from_state(state)?;
+    let mut stages = RatioState::from_state_in::<false>(state)?;
     let ratio = advance_emas(&mut stages, prices);
     let ring = &state[MASS_RATIOS..MASS_RATIOS + n]; // the ratios of rows `row-n .. row-1`
     let term = |j: usize| if j == row { ratio } else { ring[j + n - row] };
@@ -127,6 +127,19 @@ fn mass_index_step(prices: [f64; 2], n: usize, row: usize, state: &[f64], next: 
     next[MASS_RATIOS + n - 1] = ratio;
     Some(total)
 }
+}
+
+fn read_mass_index_state<const COMPLETE: bool>(n: usize, state: &[f64]) -> Option<RatioState<2>> {
+    if n == 0 || state.len().checked_sub(MASS_RATIOS) != Some(n) {
+        return None;
+    }
+    let stages = RatioState::<2>::from_state_in::<COMPLETE>(state)?;
+    crate::guard::Slide::<1>::from_state_for(
+        crate::guard::Order::AddReadDrop,
+        n,
+        &state[STAGE_WORDS..MASS_RATIOS],
+    )?;
+    Some(stages)
 }
 
 /// Resume [`mass_index`] over `[from, n)`: one [`mass_index_step`] per row — bit-identical
@@ -142,14 +155,13 @@ pub fn mass_index_resume(
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     let len = high.len();
-    if n == 0 || from < n || from > len || low.len() != len || state.len().checked_sub(MASS_RATIOS) != Some(n) {
+    if from < n || from > len || low.len() != len {
         return None; // not this kernel's state: the caller recomputes in full
     }
-    let mut stages = RatioState::<2>::from_state(state)?;
+    let mut stages = read_mass_index_state::<false>(n, state)?;
     let mut slide = [0.0; super::super::SUM_STATE];
     slide.copy_from_slice(&state[STAGE_WORDS..MASS_RATIOS]);
     if from == len {
-        crate::guard::Slide::<1>::from_state_for(crate::guard::Order::AddDrop, n, &slide)?;
         return Some(state.to_vec());
     }
     let mut next = slide;
@@ -196,7 +208,5 @@ pub fn mass_index_resume_one(
 /// Validate the EMA scale and rolling-sum layout of a Mass Index checkpoint.
 #[doc(hidden)]
 pub fn mass_index_state_admits(n: usize, state: &[f64]) -> bool {
-    n > 0 && state.len().checked_sub(MASS_RATIOS) == Some(n)
-        && RatioState::<2>::from_state(state).is_some()
-        && crate::guard::Slide::<1>::from_state_for(crate::guard::Order::AddDrop, n, &state[STAGE_WORDS..MASS_RATIOS]).is_some()
+    read_mass_index_state::<true>(n, state).is_some()
 }

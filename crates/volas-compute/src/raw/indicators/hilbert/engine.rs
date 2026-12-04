@@ -564,10 +564,10 @@ impl HtCoreState {
     /// Reconstruct the fixed-size core written by [`serialize`](Self::serialize).
     /// The ring cursor indexes the channels' rings unchecked, so validate it
     /// along with the other encoded state fields before returning the core.
-    pub(super) fn deserialize(s: &[f64; CORE_STATE_LEN]) -> Option<Self> {
+    pub(super) fn deserialize_in<const COMPLETE: bool>(s: &[f64; CORE_STATE_LEN]) -> Option<Self> {
         const MIN_PERIOD: f64 = 0.2 * 6.0;
         const MIN_SMOOTH_PERIOD: f64 = 0.33 * MIN_PERIOD;
-        if !s.iter().all(|w| w.is_finite()) {
+        if COMPLETE && !s.iter().all(|w| w.is_finite()) {
             return None;
         }
         let wma = PriceWma {
@@ -589,9 +589,10 @@ impl HtCoreState {
         // Every serialized core has completed at least one step from the 0.0 seed,
         // clamping the raw period to 6..=50 before smoothing; the bounds keep the
         // DFT window and trendline rescan within `SMOOTH_PRICE_SIZE`.
-        if !(MIN_PERIOD..=SMOOTH_PRICE_SIZE as f64).contains(&s[off])
-            || !(MIN_SMOOTH_PERIOD..=SMOOTH_PRICE_SIZE as f64).contains(&s[off + 1])
-        {
+        let in_cycle = |v: f64, min: f64| {
+            (min..=SMOOTH_PRICE_SIZE as f64).contains(&v) || (!COMPLETE && v.is_nan())
+        };
+        if !in_cycle(s[off], MIN_PERIOD) || !in_cycle(s[off + 1], MIN_SMOOTH_PERIOD) {
             return None;
         }
         let quiet = ring_index(s[off + 10], PRICE_HISTORY + 1)?;
@@ -784,10 +785,10 @@ impl DcPhase {
     /// Reconstruct from `DCPHASE_STATE_LEN` words at `s[off..]`, advancing `off`.
     /// Inverse of [`DcPhase::push_state`]; `None` if `s` is too short or the ring index
     /// is not one of `0..SMOOTH_PRICE_SIZE`.
-    pub(super) fn from_state(s: &[f64], off: &mut usize) -> Option<Self> {
+    pub(super) fn from_state_in<const COMPLETE: bool>(s: &[f64], off: &mut usize) -> Option<Self> {
         let o = *off;
         let words = s.get(o..o + DCPHASE_STATE_LEN)?;
-        if !words.iter().all(|w| w.is_finite()) {
+        if COMPLETE && !words.iter().all(|w| w.is_finite()) {
             return None;
         }
         let mut smooth_price = [0.0f64; SMOOTH_PRICE_SIZE];
@@ -883,9 +884,9 @@ impl ITrend {
 
     /// Reconstruct from [`ITrend::STATE_LEN`] words at `s[*off..]`, advancing `off`;
     /// `None` if `s` is too short. Inverse of [`ITrend::push_state`].
-    pub(super) fn from_state(s: &[f64], off: &mut usize) -> Option<Self> {
+    pub(super) fn from_state_in<const COMPLETE: bool>(s: &[f64], off: &mut usize) -> Option<Self> {
         let &[it1, it2, it3] = s.get(*off..*off + Self::STATE_LEN)? else { return None };
-        if !it1.is_finite() || !it2.is_finite() || !it3.is_finite() {
+        if COMPLETE && (!it1.is_finite() || !it2.is_finite() || !it3.is_finite()) {
             return None;
         }
         *off += Self::STATE_LEN;

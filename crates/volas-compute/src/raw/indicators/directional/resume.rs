@@ -27,7 +27,7 @@ macro_rules! dm_resume {
             if period == 0 || from == 0 || from > high.len() || high.len() != low.len() || state.len() != DM_WORDS {
                 return None;
             }
-            let mut sum = Scaled::from_nonneg_state(state)?;
+            let mut sum = dm_decode::<false>(state)?;
             out.reserve(high.len().saturating_sub(from));
             with_wilder_step!(period, |step| {
                 for i in from..high.len() {
@@ -45,7 +45,7 @@ macro_rules! dm_resume {
             if period == 0 || row == 0 || row >= high.len() || high.len() != low.len() || state.len() != DM_WORDS || next.len() != DM_WORDS {
                 return None;
             }
-            let mut sum = Scaled::from_nonneg_state(state)?;
+            let mut sum = dm_decode::<false>(state)?;
             dm_step::<$line>(&mut sum, [high, low], row, period, |s, term| {
                 smoothing::wilder_sum(s, period as f64, term)
             });
@@ -78,7 +78,7 @@ macro_rules! di_resume {
             if period == 0 || from == 0 || from > high.len() || !crate::raw::indicators::same_len(&[high, low, close]) || state.len() != DM_TR_WORDS {
                 return None;
             }
-            let mut sums = Scaled::from_nonneg_state(state)?;
+            let mut sums = di_decode::<false>(state)?;
             out.reserve(high.len().saturating_sub(from));
             with_wilder_step!(period, |step| {
                 for i in from..high.len() {
@@ -110,7 +110,7 @@ di_resume!(minus_di_final_state, minus_di_final_state_with, minus_di_resume, min
 #[inline(always)]
 fn resume_sums(bars: [&[f64]; 3], period: usize, row: usize, state: &[f64]) -> Option<Scaled<3>> {
     if !crate::raw::indicators::same_len(&bars) { return None; }
-    let mut sums = Scaled::from_nonneg_state(state)?;
+    let mut sums = Scaled::from_nonneg_state_in::<false>(state)?;
     dm_tr_step(&mut sums, bars, row, period, |s, term| smoothing::wilder_sum(s, period as f64, term));
     Some(sums)
 }
@@ -149,11 +149,10 @@ macro_rules! dx_resume {
             high: &[f64], low: &[f64], close: &[f64], $period: usize,
             from: usize, state: &[f64], out: &mut Vec<f64>,
         ) -> Option<Vec<f64>> {
-            if $period == 0 || from == 0 || from > high.len() || !crate::raw::indicators::same_len(&[high, low, close]) || !dx_state_admits(state) {
+            if $period == 0 || from == 0 || from > high.len() || !crate::raw::indicators::same_len(&[high, low, close]) {
                 return None;
             }
-            let mut sums = Scaled::from_nonneg_state(state)?;
-            let mut prev = state[DM_TR_WORDS];
+            let (mut sums, mut prev) = dx_decode::<false>(state)?;
             let read = $read;
             out.reserve(high.len().saturating_sub(from));
             with_wilder_step!($period, |step| {
@@ -172,11 +171,12 @@ macro_rules! dx_resume {
             high: &[f64], low: &[f64], close: &[f64], $period: usize,
             row: usize, state: &[f64], next: &mut [f64],
         ) -> Option<f64> {
-            if $period == 0 || row == 0 || row >= high.len() || !dx_state_admits(state) || next.len() != state.len() {
+            if $period == 0 || row == 0 || row >= high.len() || next.len() != state.len() {
                 return None;
             }
+            let (_, prev) = dx_decode::<false>(state)?;
             let sums = resume_sums([high, low, close], $period, row, state)?;
-            let value = ($read)(state[DM_TR_WORDS], sums, high[row]);
+            let value = ($read)(prev, sums, high[row]);
             sums.write_state(&[value], next);
             Some(value)
         }
@@ -218,11 +218,11 @@ pub fn adxr_resume(
     high: &[f64], low: &[f64], close: &[f64], period: usize,
     from: usize, state: &[f64], out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
-    if from == 0 || from > high.len() || !adxr_state_admits(period, state) {
+    if !crate::raw::indicators::same_len(&[high, low, close]) || from == 0 || from > high.len() {
         return None;
     }
-    let (mut sums, mut win) = (Scaled::from_nonneg_state(state)?, state[DM_TR_WORDS..].to_vec());
+    let (mut sums, win) = adxr_decode::<false>(period, state)?;
+    let mut win = win.to_vec();
     let average = smoothing::Wilder::new(period);
     let mut adx = win[period - 1];
     out.reserve(high.len().saturating_sub(from));
@@ -243,35 +243,44 @@ pub fn adxr_resume_one(
     high: &[f64], low: &[f64], close: &[f64], period: usize,
     row: usize, state: &[f64], next: &mut [f64],
 ) -> Option<f64> {
-    if row == 0 || row >= high.len() || !adxr_state_admits(period, state) || next.len() != state.len() {
+    if row == 0 || row >= high.len() || next.len() != state.len() {
         return None;
     }
+    let (_, win) = adxr_decode::<false>(period, state)?;
     let sums = resume_sums([high, low, close], period, row, state)?;
-    let adx = adx_next(state[DM_TR_WORDS + period - 1], smoothing::Wilder::new(period), dx_read(sums, high[row]));
+    let adx = adx_next(win[period - 1], smoothing::Wilder::new(period), dx_read(sums, high[row]));
     sums.write_state(&[], &mut next[..DM_TR_WORDS]);
-    next[DM_TR_WORDS..DM_TR_WORDS + period - 1].copy_from_slice(&state[DM_TR_WORDS + 1..]);
+    next[DM_TR_WORDS..DM_TR_WORDS + period - 1].copy_from_slice(&win[1..]);
     next[DM_TR_WORDS + period - 1] = adx;
     Some((adx + next[DM_TR_WORDS]) / 2.0)
 }
 
-#[doc(hidden)]
-pub fn dm_state_admits(state: &[f64]) -> bool {
-    state.len() == DM_WORDS && Scaled::<1>::from_nonneg_state(state).is_some()
+fn dm_decode<const COMPLETE: bool>(state: &[f64]) -> Option<Scaled<1>> {
+    (state.len() == DM_WORDS).then(|| Scaled::<1>::from_nonneg_state_in::<COMPLETE>(state))?
 }
-#[doc(hidden)]
-pub fn di_state_admits(state: &[f64]) -> bool {
-    state.len() == DM_TR_WORDS && Scaled::<3>::from_nonneg_state(state).is_some()
+fn di_decode<const COMPLETE: bool>(state: &[f64]) -> Option<Scaled<3>> {
+    (state.len() == DM_TR_WORDS).then(|| Scaled::<3>::from_nonneg_state_in::<COMPLETE>(state))?
 }
-#[doc(hidden)]
-pub fn dx_state_admits(state: &[f64]) -> bool {
-    state.len() == DM_TR_WORDS + 1
-        && Scaled::<3>::from_nonneg_state(state).is_some()
-        && (0.0..=100.0).contains(&state[DM_TR_WORDS])
+fn dx_decode<const COMPLETE: bool>(state: &[f64]) -> Option<(Scaled<3>, f64)> {
+    if state.len() != DM_TR_WORDS + 1 { return None; }
+    let sums = Scaled::<3>::from_nonneg_state_in::<COMPLETE>(state)?;
+    let prev = state[DM_TR_WORDS];
+    ((0.0..=100.0).contains(&prev) || (!COMPLETE && prev.is_nan())).then_some((sums, prev))
 }
+fn adxr_decode<const COMPLETE: bool>(period: usize, state: &[f64]) -> Option<(Scaled<3>, &[f64])> {
+    if period == 0 || state.len().checked_sub(DM_TR_WORDS) != Some(period) { return None; }
+    let sums = Scaled::<3>::from_nonneg_state_in::<COMPLETE>(state)?;
+    let win = &state[DM_TR_WORDS..];
+    win.iter().all(|w| (0.0..=100.0).contains(w) || (!COMPLETE && w.is_nan())).then_some((sums, win))
+}
+
+#[doc(hidden)]
+pub fn dm_state_admits(state: &[f64]) -> bool { dm_decode::<true>(state).is_some() }
+#[doc(hidden)]
+pub fn di_state_admits(state: &[f64]) -> bool { di_decode::<true>(state).is_some() }
+#[doc(hidden)]
+pub fn dx_state_admits(state: &[f64]) -> bool { dx_decode::<true>(state).is_some() }
 #[doc(hidden)]
 pub fn adxr_state_admits(period: usize, state: &[f64]) -> bool {
-    period > 0
-        && state.len().checked_sub(DM_TR_WORDS) == Some(period)
-        && Scaled::<3>::from_nonneg_state(state).is_some()
-        && state[DM_TR_WORDS..].iter().all(|w| (0.0..=100.0).contains(w))
+    adxr_decode::<true>(period, state).is_some()
 }

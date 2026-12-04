@@ -68,10 +68,10 @@ impl KamaState {
         KamaState { kama: data[period - 1], sum_roc1: Csum::default() }
     }
 
-    fn from_state(state: &[f64]) -> Option<Self> {
+    fn from_state_in<const COMPLETE: bool>(state: &[f64]) -> Option<Self> {
         let [kama, sum, comp] = *state else { return None };
         let sum_roc1 = Csum::from_state(&[sum, comp])?;
-        if !kama.is_finite() || (sum_roc1.is_exact() && sum_roc1.value() < 0.0) {
+        if (COMPLETE && !kama.is_finite()) || (sum_roc1.is_exact() && sum_roc1.value() < 0.0) {
             return None;
         }
         Some(KamaState { kama, sum_roc1 })
@@ -329,7 +329,7 @@ pub fn kama_resume(
     if period == 0 || from <= period || from > n {
         return None;
     }
-    let mut k = KamaState::from_state(state)?;
+    let mut k = KamaState::from_state_in::<false>(state)?;
     out.reserve(n.saturating_sub(from));
     out.extend((from..n).map(|today| kama_bar::<false>(data, period, today, &mut k)));
     Some(k.to_vec())
@@ -350,7 +350,7 @@ pub fn kama_resume_one(
     if period == 0 || row <= period || row >= n || next.len() != KAMA_STATE {
         return None;
     }
-    let mut k = KamaState::from_state(state)?;
+    let mut k = KamaState::from_state_in::<false>(state)?;
     let value = kama_bar::<false>(data, period, row, &mut k);
     k.write_state(next);
     Some(value)
@@ -361,7 +361,7 @@ pub fn kama_resume_one(
 fn kama_window_step(prior: &[f64], newest: f64, state: &[f64]) -> Option<(KamaState, f64)> {
     let (&oldest, window) = prior.split_first()?;
     let (&start, &last) = (window.first()?, window.last()?);
-    let mut k = KamaState::from_state(state)?;
+    let mut k = KamaState::from_state_in::<true>(state)?;
     let newest_change = price_change(last, newest);
     k.sum_roc1.slide(price_change(oldest, start), newest_change);
     if !k.sum_roc1.is_exact() {
@@ -418,4 +418,4 @@ pub(super) fn kama_step_one_scaled(
 }
 
 #[doc(hidden)]
-pub fn kama_state_admits(state: &[f64]) -> bool { KamaState::from_state(state).is_some() }
+pub fn kama_state_admits(state: &[f64]) -> bool { KamaState::from_state_in::<true>(state).is_some() }

@@ -245,3 +245,25 @@ def test_legitimate_edge_pickles_roundtrip_and_match_recompute() -> None:
     fresh_z = DataFrame({"close": [0.0, 0.0, 10.0, 11.0, 9.0], "volume": [100.0, 200.0, 150.0, 120.0, 180.0]})
     for expr in ("pvt", "nvi", "pvi"):
         np.testing.assert_allclose(restored_z[expr].to_numpy(), fresh_z[expr].to_numpy(), equal_nan=True)
+
+
+@pytest.mark.parametrize("expr", ["supertrend:1,3.0", "supertrend.direction:1,3.0"])
+def test_supertrend_finite_infinite_bands_pickle_roundtrip_and_resume(expr: str) -> None:
+    # Finite OHLC with default mult=3.0 produces upper=+inf, lower=-inf on bar 1,
+    # then recovers to 2.5 (direction -1.0) on bar 2.
+    df2 = DataFrame({"high": [1e308, 1e308], "low": [0.0, 0.0], "close": [1.0, 1.0]})
+    df2[expr]
+    restored2 = pickle.loads(pickle.dumps(df2))
+    restored2.append(DataFrame({"high": [1.25], "low": [0.75], "close": [1.0]}, index=[2]))
+    fresh3 = DataFrame({"high": [1e308, 1e308, 1.25], "low": [0.0, 0.0, 0.75], "close": [1.0, 1.0, 1.0]})
+    np.testing.assert_array_equal(restored2[expr].to_numpy(), fresh3[expr].to_numpy())
+
+    # 3-bar frame holds the infinite-band state in state_before_last while current
+    # state has recovered finite bands; pickle restore must admit both.
+    fresh3[expr]
+    restored3 = pickle.loads(pickle.dumps(fresh3))
+    restored3.append(DataFrame({"high": [1.5], "low": [0.5], "close": [1.2]}, index=[3]))
+    fresh4 = DataFrame(
+        {"high": [1e308, 1e308, 1.25, 1.5], "low": [0.0, 0.0, 0.75, 0.5], "close": [1.0, 1.0, 1.0, 1.2]}
+    )
+    np.testing.assert_array_equal(restored3[expr].to_numpy(), fresh4[expr].to_numpy())

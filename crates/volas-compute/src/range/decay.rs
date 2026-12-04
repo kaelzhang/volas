@@ -198,9 +198,9 @@ impl<const N: usize> RatioState<N> {
         Self { stages: Scaled::lowered(words), scale: DecayScale::PLAIN }
     }
 
-    pub(crate) fn from_state(state: &[f64]) -> Option<Self> {
+    pub(crate) fn from_state_in<const COMPLETE: bool>(state: &[f64]) -> Option<Self> {
         let words = *state.first_chunk::<N>()?;
-        if words.iter().any(|w| !w.is_finite()) {
+        if COMPLETE && words.iter().any(|w| !w.is_finite()) {
             return None;
         }
         let scale = *state.get(N)?;

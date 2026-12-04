@@ -85,7 +85,7 @@ fn a_hilbert_resume_declines_a_state_outside_the_cycle_range() {
     // the two cycle-period words, past the 50 bars the transform ever measures
     // (the core state's words 45 and 46: the period and its smoothing)
     assert!((6.0..=50.0).contains(&state[45]) && (6.0..=50.0).contains(&state[46]), "{:?}", &state[45..47]);
-    for bad in [51.0, 1e6, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -100.0, 0.0] {
+    for bad in [51.0, 1e6, f64::INFINITY, f64::NEG_INFINITY, -100.0, 0.0] {
         for word in [45, 46] {
             let mut broken = state.clone();
             broken[word] = bad;
@@ -95,6 +95,17 @@ fn a_hilbert_resume_declines_a_state_outside_the_cycle_range() {
             assert!(ind::ht_trendline_resume(&price, 150, &broken, &mut Vec::new()).is_none());
             assert!(ind::ht_dcperiod_resume(&price, 150, &broken, &mut Vec::new()).is_none());
         }
+    }
+    // A NaN cycle period is admitted by raw IEEE resume (which clamps/casts NaN to 0)
+    // and refused by complete-input resume (`volas_compute::indicators`).
+    for word in [45, 46] {
+        let mut nan_period = state.clone();
+        nan_period[word] = f64::NAN;
+        assert!(ind::ht_dcphase_resume(&price, 150, &nan_period, &mut Vec::new()).is_some(), "raw word {word} = NaN");
+        assert!(volas_compute::indicators::ht_dcphase_resume(&price, 150, &nan_period, &mut Vec::new()).is_none(), "complete word {word} = NaN");
+        assert!(volas_compute::indicators::ht_sine_resume(&price, false, 150, &nan_period, &mut Vec::new()).is_none());
+        assert!(volas_compute::indicators::ht_trendline_resume(&price, 150, &nan_period, &mut Vec::new()).is_none());
+        assert!(volas_compute::indicators::ht_dcperiod_resume(&price, 150, &nan_period, &mut Vec::new()).is_none());
     }
 }
 

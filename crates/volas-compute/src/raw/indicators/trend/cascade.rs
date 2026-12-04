@@ -480,7 +480,7 @@ pub fn dema_resume(
     state: &[f64; 2],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if from > data.len() || !dema_state_admits(state) { return None; }
+    if from > data.len() { return None; }
     let period = std::num::NonZeroUsize::new(period)?;
     let n = data.len();
     let mut e = [state[0], state[1]];
@@ -509,7 +509,7 @@ pub fn tema_resume(
     state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if from > data.len() || !tema_state_admits(state) { return None; }
+    if from > data.len() { return None; }
     let period = std::num::NonZeroUsize::new(period)?;
     let n = data.len();
     let mut e = [state[0], state[1], state[2]];
@@ -544,7 +544,7 @@ pub fn t3_resume(
     state: &[f64; 6],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if period == 0 || from > data.len() || !t3_state_admits(state) { return None; }
+    if period == 0 || from > data.len() { return None; }
     let t3 = T3::new(period, vfactor);
     let tail = &data[from..];
     let mut e = *state;
@@ -573,7 +573,6 @@ pub fn dema_resume_one(
     let (Ok(st), Ok(e)) = (<[f64; 2]>::try_from(state), <&mut [f64; 2]>::try_from(next)) else {
         return None;
     };
-    if !dema_state_admits(&st) { return None; }
     let x = *data.get(row)?;
     *e = st;
     kernels::ema_cascade_step(e, x, period);
@@ -595,7 +594,6 @@ pub fn tema_resume_one(
     let (Ok(st), Ok(e)) = (<[f64; 3]>::try_from(state), <&mut [f64; 3]>::try_from(next)) else {
         return None;
     };
-    if !tema_state_admits(&st) { return None; }
     let x = *data.get(row)?;
     *e = st;
     kernels::ema_cascade_step(e, x, period);
@@ -618,7 +616,6 @@ pub fn t3_resume_one(
     let (Ok(st), Ok(e)) = (<[f64; 6]>::try_from(state), <&mut [f64; 6]>::try_from(next)) else {
         return None;
     };
-    if !t3_state_admits(&st) { return None; }
     let x = *data.get(row)?;
     *e = st;
     Some(T3::new(period, vfactor).advance(e, x))
