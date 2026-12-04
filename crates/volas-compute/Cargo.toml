@@ -13,3 +13,6 @@ repository.workspace = true
 [dependencies]
 volas-numeric = { workspace = true }
 volas-core = { workspace = true }
+
+[dev-dependencies]
+volas-numeric = { workspace = true, features = ["test-work"] }

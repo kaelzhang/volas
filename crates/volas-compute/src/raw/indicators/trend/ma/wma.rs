@@ -1,6 +1,6 @@
 //! Amortized O(n) careful pass for weighted moving average (`wma`).
 
-use crate::accum::Csum;
+use volas_numeric::exact::Csum;
 use crate::guard::Slide;
 
 use super::{wma_seed, wma_slide, wma_sums, wma_weight_sum};

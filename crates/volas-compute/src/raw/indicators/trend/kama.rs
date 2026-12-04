@@ -1,6 +1,6 @@
 //! Kaufman Adaptive Moving Average (KAMA) and its adaptive smoothing constant.
 
-use crate::accum::Csum;
+use volas_numeric::exact::Csum;
 use volas_numeric::ieee::compensated_add;
 use crate::range;
 use crate::range::decay::{DecayScale, Magnitude};
@@ -79,7 +79,7 @@ impl KamaState {
 
     fn write_state(&self, out: &mut [f64]) {
         out[0] = self.kama;
-        self.sum_roc1.write_state(&mut out[1..3]);
+        out[1..3].copy_from_slice(&self.sum_roc1.state());
     }
 
     fn to_vec(self) -> Vec<f64> {
@@ -279,9 +279,7 @@ fn repair_row(
         let period = lo + i;
         let total = if comp.is_nan() {
             let v = volatility(data, row, period);
-            let mut words = [0.0; 2];
-            v.write_state(&mut words);
-            [*sum, *comp] = words;
+            [*sum, *comp] = v.state();
             v.value()
         } else {
             *sum + *comp

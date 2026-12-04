@@ -7,6 +7,7 @@ pub mod decimal;
 pub mod exact;
 pub mod ieee;
 pub mod isa;
+pub mod moments;
 pub mod quotient;
 pub mod wide;
 

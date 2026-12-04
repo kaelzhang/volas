@@ -61,7 +61,7 @@ fn repair_regression(out: &mut [f64], delta: &[f64], n: usize, origin: usize, wi
 }
 
 fn squeeze_delta_bounded(close: &[f64], hh: &[f64], ll: &[f64], n: usize) -> Vec<f64> {
-    use crate::accum::Csum;
+    use volas_numeric::exact::Csum;
     let len = close.len();
     let (hh, ll) = (&hh[..len], &ll[..len]);
     let mut sum = Csum::default();

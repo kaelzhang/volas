@@ -6,9 +6,8 @@ use std::sync::Arc;
 use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PySlice;
-use volas_core::{
-    stats, Column, DType, Series,
-};
+use volas_core::{Column, DType, Series};
+use volas_numeric::moments;
 
 #[allow(unused_imports)]
 use crate::*;
@@ -77,23 +76,23 @@ impl PySeries {
     // an int64 past 2^53 raises through `to_f64_domain`.
     pub(crate) fn mean_f64(&self) -> PyResult<f64> {
         let v = non_nan(self.inner.data(), "mean")?;
-        Ok(stats::mean(&v))
+        Ok(moments::mean(&v))
     }
     /// The variance over `n - ddof` (`ddof = 1`: the sample variance).
     pub(crate) fn var_ddof_f64(&self, ddof: usize) -> PyResult<f64> {
-        Ok(stats::var_ddof(&self.f64_domain("var")?, ddof))
+        Ok(moments::var_ddof(&self.f64_domain("var")?, ddof))
     }
-    /// The sample standard deviation ([`stats::std_ddof`] with `ddof = 1`).
+    /// The sample standard deviation ([`moments::std_ddof`] with `ddof = 1`).
     pub(crate) fn std_f64(&self) -> PyResult<f64> {
-        Ok(stats::std_ddof(&self.f64_domain("var")?, 1))
+        Ok(moments::std_ddof(&self.f64_domain("var")?, 1))
     }
     pub(crate) fn std_ddof_f64(&self, ddof: usize) -> PyResult<f64> {
-        Ok(stats::std_ddof(&self.f64_domain("var")?, ddof))
+        Ok(moments::std_ddof(&self.f64_domain("var")?, ddof))
     }
     pub(crate) fn median_f64(&self) -> PyResult<f64> {
         let mut v = non_nan(self.inner.data(), "median")?;
         v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        Ok(stats::sorted_median(&v))
+        Ok(moments::sorted_median(&v))
     }
     /// The values as `f64` for the float64 operation `op` (raises past 2^53).
     pub(crate) fn f64_domain(&self, op: &str) -> PyResult<Vec<f64>> {
@@ -109,7 +108,7 @@ impl PySeries {
             return Ok(f64::NAN);
         }
         v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        Ok(stats::sorted_quantile(&v, q))
+        Ok(moments::sorted_quantile(&v, q))
     }
 
     /// The boolean mask for a `where` / `mask` condition, validating it matches

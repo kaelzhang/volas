@@ -1,4 +1,4 @@
-use crate::accum::Csum;
+use volas_numeric::exact::Csum;
 use crate::guard::{all_finite, state_after, Order, Slide, Window};
 use volas_numeric::exact::Center;
 

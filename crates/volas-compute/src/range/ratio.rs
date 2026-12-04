@@ -167,7 +167,7 @@ fn ratio_product_wide(a: f64, b: f64, c: f64, ratio: f64) -> f64 {
 /// The new quotients and their product are normal before restoring the scale.
 pub(crate) fn scaled_ratio_product(a: f64, b: f64, c: f64, d: f64, factor: f64) -> f64 {
     let parts = |x: f64| {
-        let scale = volas_core::stats::binade(x.abs());
+        let scale = volas_numeric::moments::sample_scale(std::iter::once(x));
         (x / scale, (scale.to_bits() >> 52) as i32 - 1023)
     };
     let (a, ae) = parts(a);
@@ -203,5 +203,13 @@ mod tests {
         assert!(ratio_product(1.0, f64::INFINITY, f64::INFINITY).is_nan());
         assert_eq!(ratio_product(1.0, f64::INFINITY, large), 0.0);
         assert!(ratio_product(2f64.powi(-700), large, f64::INFINITY).is_nan());
+    }
+
+    #[test]
+    fn scaled_ratio_product_cancels_opposite_quotient_exponents() {
+        let low = 2f64.powi(-700);
+        let high = 2f64.powi(700);
+        // The two quotients would round to zero and infinity separately.
+        assert_eq!(scaled_ratio_product(low, high, high, low, 1.0), 1.0);
     }
 }

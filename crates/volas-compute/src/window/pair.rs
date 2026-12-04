@@ -5,7 +5,7 @@
 use super::{moments::DIRECT_ROWS, win_start};
 use crate::missing::is_missing;
 use volas_numeric::wide::{Wide, WideSum};
-use volas_core::stats;
+use volas_numeric::moments;
 
 #[derive(Clone, Copy)]
 pub(super) enum Statistic {
@@ -53,14 +53,14 @@ fn direct_at(
     }
     match statistic {
         Statistic::Covariance(ddof) => {
-            let sum = stats::deviation_products(rows.clone());
-            stats::covariance_from(sum, n - ddof, false, || {
-                stats::recover_covariance(rows, n, n - ddof)
+            let sum = moments::deviation_products(rows.clone());
+            moments::covariance_from(sum, n - ddof, false, || {
+                moments::recover_covariance(rows, n, n - ddof)
             })
         }
         Statistic::Correlation => {
-            let sums = stats::deviation_sums(rows.clone());
-            stats::correlation_from(sums, false, || stats::recover_correlation(rows, n))
+            let sums = moments::deviation_sums(rows.clone());
+            moments::correlation_from(sums, false, || moments::recover_correlation(rows, n))
         }
     }
 }
@@ -105,7 +105,7 @@ impl Pairs {
         match statistic {
             Statistic::Covariance(ddof) => {
                 let dof = self.n - ddof;
-                stats::covariance_from(xy.value(), dof, xy.is_zero(), || {
+                moments::covariance_from(xy.value(), dof, xy.is_zero(), || {
                     (xy / Wide::of(dof as f64)).value()
                 })
             }
@@ -130,8 +130,8 @@ impl Pairs {
                     if y_exp & 1 == 0 { y } else { y * 2.0 },
                     xy.at(x_scale + y_scale),
                 ];
-                stats::correlation_from(sums, xy.is_zero(), || {
-                    stats::correlation_wide([xx, yy, xy])
+                moments::correlation_from(sums, xy.is_zero(), || {
+                    moments::correlation_wide([xx, yy, xy])
                 })
             }
         }

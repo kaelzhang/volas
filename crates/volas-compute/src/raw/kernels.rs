@@ -12,7 +12,7 @@
 //! SIMD buys nothing here.
 
 use std::num::NonZeroUsize;
-use crate::accum::shift_row;
+use volas_numeric::exact::shift_row;
 use crate::guard::{Order, Slide, Window};
 use crate::missing;
 use volas_numeric::wide::Wide;

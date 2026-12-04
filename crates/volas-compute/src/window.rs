@@ -21,7 +21,7 @@ pub use params::{validate_alpha, validate_window, WindowError};
 use params::{validate_pair, validate_quantile, validate_rank};
 
 use volas_numeric::exact::Center;
-use crate::accum::{comoment, square_terms, Csum};
+use volas_numeric::exact::{comoment, square_terms, Csum};
 use std::collections::HashMap;
 
 /// The trailing window over `i`: `[start, i]`.
@@ -91,7 +91,7 @@ pub fn count(
 
 /// Slide finite present values, skipping NaN and both infinity signs. Read each
 /// window with at least `min_periods` present values, otherwise emit NaN. The
-/// running sums are the exact ones of [`crate::accum`], re-summed once whenever one
+/// running sums are the exact ones of [`volas_numeric::exact`], re-summed once whenever one
 /// goes inexact, so each window's sums are the correctly rounded sums of its own terms
 /// (`math.fsum`), however long the slide — and depend on the window's values alone,
 /// not on where the series starts. Whenever a sum stays inexact (overflow or > 2 words)

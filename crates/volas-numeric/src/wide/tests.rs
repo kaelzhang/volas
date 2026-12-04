@@ -242,7 +242,7 @@ fn csum_words_matches_exact_words_across_scales_and_ties() {
             ws.add_bounded(Wide::of(x));
         }
         ws.compress();
-        let (eh, el, e_exact) = ex.words();
+        let (eh, el, e_exact) = ex.csum_words();
         let (wh, wl, w_exact) = ws.csum_words();
         assert_eq!(wh.to_bits(), eh.to_bits(), "hi mismatch for {rows:?}");
         assert_eq!(wl.to_bits(), el.to_bits(), "lo mismatch for {rows:?}");

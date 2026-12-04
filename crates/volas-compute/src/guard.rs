@@ -18,11 +18,11 @@
 //! a bad row is non-finite at the end. Clean data therefore costs nothing extra and is
 //! bit-identical to the unguarded loop.
 //!
-//! Every running sum is an exact one ([`Csum`] — see [`crate::accum`]), so a window's
+//! Every running sum is an exact one ([`Csum`] — see [`volas_numeric::exact`]), so a window's
 //! sums are its own: the fast pass, the careful pass and a resume step agree bit for
 //! bit, and a bad row stops mattering once it has left the window.
 
-use crate::accum::{anchors_at, Csum};
+use volas_numeric::exact::{anchors_at, Csum};
 
 /// How a sliding kernel treats each row entering and leaving its window.
 pub(crate) trait RowGuard: Default {
@@ -211,7 +211,8 @@ impl<const K: usize> Slide<K> {
     /// Write the state into `out` (`[sum, comp, …, count, position]`).
     pub(crate) fn write_state(&self, out: &mut [f64]) {
         for (k, s) in self.sums.iter().enumerate() {
-            s.write_state(&mut out[k * Csum::STATE..]);
+            let start = k * Csum::STATE;
+            out[start..start + Csum::STATE].copy_from_slice(&s.state());
         }
         out[K * Csum::STATE] = self.bad as f64;
         out[K * Csum::STATE + 1] = self.pos as f64;
@@ -252,7 +253,7 @@ impl<const K: usize> Slide<K> {
     }
 
     /// Recompute the sums from the window's own rows `rows`, oldest first (the
-    /// re-anchoring of [`crate::accum`]); the count of bad rows is unchanged.
+    /// re-anchoring of [`volas_numeric::exact`]); the count of bad rows is unchanged.
     fn reanchor(&mut self, rows: std::ops::RangeInclusive<usize>, term: &impl Fn(usize) -> ([f64; K], bool)) {
         self.sums = Csum::of_rows(rows.filter_map(|j| {
             let (t, finite) = term(j);
@@ -317,7 +318,7 @@ impl<const K: usize> Slide<K> {
     /// running sums (the kernel's own finiteness test, of the row itself). A full window
     /// whose sums went inexact is re-summed from its own rows before it is read — the one
     /// re-sum a first-moment slide needs (its values are exact sums, see
-    /// [`crate::accum`]).
+    /// [`volas_numeric::exact`]).
     #[inline]
     pub(crate) fn row(
         &mut self,
@@ -331,7 +332,7 @@ impl<const K: usize> Slide<K> {
 
     /// [`row`](Self::row) for a shifted second moment: its window is also re-summed at
     /// every anchor position (full or still filling), where its shift changes (see
-    /// [`crate::accum::shift_row`]).
+    /// [`volas_numeric::exact::shift_row`]).
     #[inline]
     pub(crate) fn row_shifted(
         &mut self,

@@ -6,7 +6,8 @@ use super::{
     AmortizedShiftedSums, ExpWindow, QUAD_SPAN, ScaleChoice, charge, fits_scale, pick_scale,
     segment_end, value_exponent,
 };
-use crate::accum::{Csum, centred, two_prod};
+use volas_numeric::exact::{Csum, centred};
+use volas_numeric::ieee::two_prod;
 use volas_numeric::ieee::shift;
 use volas_numeric::quotient::{CenteredQuotientSums, Quotient};
 use volas_numeric::wide::{Wide, WideSum};

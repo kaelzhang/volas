@@ -1,6 +1,6 @@
 //! Rolling slope of adjacent-price returns.
 
-use crate::accum::{Anchors, Csum, anchors_at, deviation, shift_row};
+use volas_numeric::exact::{Anchors, Csum, anchors_at, deviation, shift_row};
 use crate::guard::{Order, Slide, Window, state_after};
 use std::cell::Cell;
 use volas_numeric::quotient::{centered_quotient_ratio, Quotient};
@@ -9,7 +9,7 @@ use volas_numeric::wide::Wide;
 /// Rolling beta of `x` against `y` over `period` (TA-Lib BETA): the slope
 /// `Σ(rx−r̄x)(ry−r̄y) / Σ(rx−r̄x)²` of the two series' one-bar **returns**
 /// `(p[i]−p[i-1])/p[i-1]` (a zero prior price gives a 0 return), from exact sums of the
-/// returns shifted by the window's anchor-row returns ([`crate::accum`]'s second
+/// returns shifted by the window's anchor-row returns ([`volas_numeric::exact`]'s second
 /// moments). A window whose `x` returns are constant (zero variance, tested exactly)
 /// gives 0 — TA-Lib's result, reached there through an absolute `1e-14` threshold
 /// instead. Row 0 is at absolute position `origin` (return `j`, of bar `j + 1`, at
@@ -86,7 +86,7 @@ fn beta_span(pass: &mut BetaPass, from: usize, x: &[f64], y: &[f64], ring: &mut 
         if next_slot == period {
             next_slot = 0;
         }
-        let anchor = anchors.tick();
+        let anchor = anchors.step();
         if anchor {
             shift = r;
         }
@@ -164,7 +164,7 @@ fn beta_careful(x: &[f64], y: &[f64], period: usize, origin: usize, states: &mut
         buf.push(y_peak);
     });
     for j in 0..n_ret {
-        let anchor = anchors.tick();
+        let anchor = anchors.step();
         if anchor {
             k = beta_returns::<true>(x, y, j);
             y_peak = 0.0;
@@ -312,7 +312,7 @@ fn beta_settle(s: &[Csum; 4], k: (f64, f64), x: &[f64], y: &[f64], j: usize, per
 #[inline(never)]
 fn beta_y_peak(y: &[f64], ky: f64, j: usize, period: usize) -> f64 {
     #[cfg(test)]
-    crate::range::work::count_work((j + 1).min(period));
+    volas_numeric::exact::work::count_work((j + 1).min(period));
     ((j + 1).saturating_sub(period)..=j).fold(0.0_f64, |max, i| {
         let dy = beta_return::<true>([y[i], y[i + 1]]) - ky;
         max.max(dy * dy)
@@ -334,7 +334,7 @@ fn wide_return(prices @ [prev, current]: [f64; 2]) -> Quotient {
 #[inline(never)]
 fn beta_recover(x: &[f64], y: &[f64], j: usize, period: usize) -> f64 {
     #[cfg(test)]
-    crate::range::work::count_work(period);
+    volas_numeric::exact::work::count_work(period);
     let rows = j + 1 - period..=j;
     let returns = |prices: &[f64], i: usize| wide_return([prices[i], prices[i + 1]]);
     centered_quotient_ratio(rows.map(|i| (returns(x, i), returns(y, i))))

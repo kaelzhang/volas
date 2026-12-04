@@ -11,3 +11,7 @@ repository.workspace = true
 
 [dependencies]
 num-bigint = "0.4.6"
+
+[features]
+# Instrument numerical work for downstream operation-count tests.
+test-work = []

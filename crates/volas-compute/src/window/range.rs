@@ -127,23 +127,3 @@ pub(super) fn abs_dev_of(rows: &[f64]) -> f64 {
     let (rows, scale) = scaled(rows.iter().copied());
     super::abs_dev(&rows) * scale
 }
-
-/// A statistic of a non-constant window `b` that does not depend on the
-/// window's scale: `moments(rows)` gives its mean square deviation and the higher
-/// central moment it reads, `read(m2, mk)` the statistic. Where `m2` lies in `[2⁻²⁴⁰,
-/// 2²⁴⁰]` every power up to the fourth was formed in range and the statistic is read
-/// from it — the one branch per window, in place of the test for a variance of zero;
-/// else the window is read from its rows scaled into range (no variance there: NaN).
-#[inline(always)]
-pub(super) fn scale_free(
-    b: &[f64], moments: impl Fn(&[f64]) -> (f64, f64), read: impl Fn(f64, f64) -> f64,
-    recover: impl FnOnce() -> f64,
-) -> f64 {
-    let (m2, mk) = moments(b);
-    // one comparison of the bits: `2⁻²⁴⁰ <= m2 <= 2²⁴⁰` (false for a negative or NaN one)
-    const LOW: u64 = (1023 - 240) << 52;
-    if m2.to_bits().wrapping_sub(LOW) <= (480 << 52) {
-        return read(m2, mk);
-    }
-    recover()
-}

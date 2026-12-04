@@ -35,7 +35,7 @@ use one_bar::*;
 use three_bar::*;
 use two_bar::*;
 
-use crate::accum::Csum;
+use volas_numeric::exact::Csum;
 use crate::missing;
 use crate::raw::kernels;
 

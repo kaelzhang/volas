@@ -1,4 +1,4 @@
-use crate::accum::Csum;
+use volas_numeric::exact::Csum;
 use crate::guard::{RowGuard, Unguarded};
 use crate::pass::StateSink;
 use crate::missing;

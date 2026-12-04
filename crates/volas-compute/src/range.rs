@@ -75,16 +75,9 @@ pub(crate) fn repair_wide_means(out: &mut [f64], period: usize, term: impl Fn(us
 pub(crate) fn scaled(rows: impl Iterator<Item = f64>) -> (Vec<f64>, f64) {
     let rows: Vec<f64> = rows.collect();
     #[cfg(test)]
-    work::count_work(rows.len());
-    let scale = scale_of(rows.iter().copied());
+    volas_numeric::exact::work::count_work(rows.len());
+    let scale = volas_numeric::moments::sample_scale(rows.iter().copied());
     (rows.iter().map(|x| x / scale).collect(), scale)
-}
-
-/// The binade of the largest magnitude in a finite input window. For products,
-/// each factor column has its own scale, so the fitted terms and their sum stay
-/// in range even when both operands need much more than 64 bits of headroom.
-pub(crate) fn scale_of(rows: impl Iterator<Item = f64>) -> f64 {
-    volas_core::stats::binade(rows.fold(0.0f64, |m, x| m.max(x.abs())))
 }
 
 /// The bits of `2⁻⁹⁶⁰`, the lowest trusted moment, and of `+inf`.
@@ -178,7 +171,7 @@ pub(crate) fn constant(k: f64, rows: impl FnOnce() -> bool) -> bool {
 /// The mean `Σ weight·value / n` of a window from its exact sum, or — where finite rows
 /// carried that sum past the range — from the window's own `rows` (`(weight, value)`).
 #[inline(always)]
-pub(crate) fn mean<R: Iterator<Item = (f64, f64)>>(sum: &crate::accum::Csum, n: f64, rows: impl FnOnce() -> R) -> f64 {
+pub(crate) fn mean<R: Iterator<Item = (f64, f64)>>(sum: &volas_numeric::exact::Csum, n: f64, rows: impl FnOnce() -> R) -> f64 {
     let mean = sum.mean(n);
     // Self-subtraction is zero exactly for a finite mean.
     #[allow(clippy::eq_op)]
@@ -200,7 +193,7 @@ pub(crate) fn mean_of(rows: impl Iterator<Item = (f64, f64)>, n: f64) -> f64 {
         sum.add_product(w, v);
     }
     #[cfg(test)]
-    work::count_work(visited);
+    volas_numeric::exact::work::count_work(visited);
     sum.divided_by(Wide::of(n))
 }
 
@@ -342,9 +335,9 @@ pub(crate) const fn fit(terms: usize) -> f64 {
 pub(crate) fn difference_sums<const K: usize>(
     rows: std::ops::RangeInclusive<usize>,
     term: impl Fn(usize, f64) -> [f64; K],
-) -> ([crate::accum::Csum; K], f64) {
+) -> ([volas_numeric::exact::Csum; K], f64) {
     let scale = fit(rows.clone().count().saturating_mul(2));
-    let sums = crate::accum::Csum::of_rows(rows.map(|i| term(i, scale)));
+    let sums = volas_numeric::exact::Csum::of_rows(rows.map(|i| term(i, scale)));
     (sums, scale)
 }
 
@@ -527,11 +520,11 @@ mod tests {
 
     #[test]
     fn a_mean_past_the_range_is_read_from_scaled_rows() {
-        let sum = crate::accum::Csum::of([1e308, 1e308, 1.5e308]);
+        let sum = volas_numeric::exact::Csum::of([1e308, 1e308, 1.5e308]);
         assert!(!sum.mean(3.0).is_finite());
         let got = mean(&sum, 3.0, || [1e308, 1e308, 1.5e308].into_iter().map(|x| (1.0, x)));
         assert!((got / 1e308 - 3.5 / 3.0).abs() < 1e-15, "{got}");
-        let small = crate::accum::Csum::of([1.0, 2.0]);
+        let small = volas_numeric::exact::Csum::of([1.0, 2.0]);
         assert_eq!(mean(&small, 2.0, std::iter::empty::<(f64, f64)>), 1.5);
         // weighted: (1·a + 2·b) / 3
         assert_eq!(mean_of([(1.0, 1e308), (2.0, 1e308)].into_iter(), 3.0), 1e308);
