@@ -2,7 +2,7 @@
 //! the centered polynomial is an exact rebase around the present sample's
 //! own mean. An expired outlier cannot affect the summary of later windows.
 
-use super::{is_constant, range, win_start, window_center};
+use super::{is_constant, win_start, window_center};
 use crate::missing::is_missing;
 use volas_numeric::wide::{Wide, WideSum};
 
@@ -64,7 +64,7 @@ impl PowerSums {
                     * second.word_count().max(mean_squared.word_count()).max(1)
                     * cube.word_count().max(1),
             );
-            return volas_core::stats::read_wide_skew(variance, cube, self.n);
+            return volas_numeric::moments::read_wide_skew(variance, cube, self.n);
         }
 
         let mut inner = second.scaled(6.0);
@@ -131,7 +131,7 @@ fn direct_present<const KURTOSIS: bool>(rows: &[f64], minimum: usize) -> f64 {
         return f64::NAN;
     }
     if !KURTOSIS {
-        return volas_core::stats::skew_present(rows);
+        return volas_numeric::moments::skew_present(rows);
     }
     if is_constant(rows) {
         return -3.0;
@@ -142,7 +142,7 @@ fn direct_present<const KURTOSIS: bool>(rows: &[f64], minimum: usize) -> f64 {
         (m2 / n, higher / n)
     };
     let read = |m2, higher| read_kurt(n, m2, higher);
-    range::scale_free(rows, moments, read, || {
+    volas_numeric::moments::scale_free(rows, moments, read, || {
         recover_kurt_direct(rows, moments, read)
     })
 }

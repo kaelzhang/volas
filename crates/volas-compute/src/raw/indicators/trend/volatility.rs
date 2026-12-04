@@ -119,7 +119,7 @@ fn atr_project(high: &[f64], low: &[f64], close: &[f64], period: usize, read: im
 #[cold]
 #[inline(never)]
 fn atr_seed_wide(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Atr {
-    let sum = crate::accum::Csum::of((1..=period).map(|i| tr_lowered([high[i], low[i], close[i - 1]])));
+    let sum = volas_numeric::exact::Csum::of((1..=period).map(|i| tr_lowered([high[i], low[i], close[i - 1]])));
     Atr::from_lowered(sum.mean(period as f64))
 }
 
@@ -373,7 +373,7 @@ pub(crate) fn tr_scaled(reads: [f64; 3], scale: f64) -> f64 {
 #[inline(never)]
 pub(crate) fn tr_window_sum(
     [h, l, c]: [&[f64]; 3], rows: std::ops::RangeInclusive<usize>,
-) -> (crate::accum::Csum, f64) {
+) -> (volas_numeric::exact::Csum, f64) {
     let ([tr], scale) = range::difference_sums(rows, |i, scale| [tr_scaled([h[i], l[i], c[i - 1]], scale)]);
     (tr, scale)
 }

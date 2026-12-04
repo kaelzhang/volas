@@ -9,7 +9,7 @@
 
 use std::ops::RangeInclusive;
 
-use crate::accum::Csum;
+use volas_numeric::exact::Csum;
 use volas_numeric::wide::{Wide, WideSum};
 
 use super::charge;

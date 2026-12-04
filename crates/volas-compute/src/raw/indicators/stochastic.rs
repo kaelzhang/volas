@@ -1,6 +1,6 @@
 //! Stochastic oscillator batch fast paths.
 
-use crate::accum::StreamMean;
+use volas_numeric::exact::StreamMean;
 use crate::missing;
 use crate::raw::indicators::MaStage;
 use crate::raw::kernels::{self, canonical_zero};

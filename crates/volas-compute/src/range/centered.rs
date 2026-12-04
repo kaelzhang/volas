@@ -13,7 +13,7 @@ use volas_numeric::ieee::two_sum;
 use volas_numeric::quotient::QuotientSum;
 use volas_numeric::wide::{Wide, WideSum};
 
-use crate::accum::Csum;
+use volas_numeric::exact::Csum;
 
 /// Exact `2 * value - (a + b)` without early halving, so a subnormal midpoint
 /// residual (`ulp(0)`) never underflows to zero before scaling or ratio

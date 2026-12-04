@@ -1,6 +1,6 @@
 //! Amortized weighted sliding sums: [`AmortizedWma`] and [`AmortizedLinreg`].
 
-use crate::accum::Csum;
+use volas_numeric::exact::Csum;
 use volas_numeric::ieee::shift;
 use volas_numeric::wide::{Wide, WideSum};
 

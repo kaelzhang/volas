@@ -3,7 +3,7 @@
 
 mod wma;
 
-use crate::accum::{Accumulator, Csum};
+use volas_numeric::exact::{Accumulator, Csum};
 use crate::guard::{all_finite, own_sums, state_after, Order, Slide, Window};
 use crate::guard::{RowGuard, Unguarded};
 use crate::missing;
@@ -17,7 +17,7 @@ pub use alma::alma;
 pub use hma::{hma, hma_pass, hma_state, hma_state_admits, hma_state_len, hma_step};
 
 /// Simple moving average; row 0 is at absolute position `origin` (see
-/// [`crate::accum`]).
+/// [`volas_numeric::exact`]).
 pub fn ma(close: &[f64], period: usize, origin: usize) -> Vec<f64> {
     // Move the kernel's owned buffer out (no copy) rather than `to_vec`.
     kernels::sma(close, period, origin)
@@ -350,7 +350,7 @@ fn wma_sums_in[A: Accumulator]::[A](rows: impl Iterator<Item = f64>, admit: &imp
         }
     }
     #[cfg(test)]
-    crate::range::work::count_work(visited);
+    volas_numeric::exact::work::count_work(visited);
     [sum, wsum]
 }
 }
@@ -698,8 +698,8 @@ pub(crate) fn wma_row(period: usize, row: usize, term: &impl Fn(usize) -> f64, s
         }
         if bad == 0 { wma_mean(&wsum, denom, false, (row + 1 - period..=row).map(term)) } else { f64::NAN }
     };
-    sum.write_state(&mut next[..2]);
-    wsum.write_state(&mut next[2..4]);
+    next[..2].copy_from_slice(&sum.state());
+    next[2..4].copy_from_slice(&wsum.state());
     next[4] = bad as f64;
     next[5] = (seen + 1).min(period) as f64;
     Some(value)

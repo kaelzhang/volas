@@ -1,4 +1,4 @@
-use crate::accum::Csum;
+use volas_numeric::exact::Csum;
 use crate::guard::{all_finite, own_sums, state_after, Order, Slide, Window};
 use crate::missing;
 use crate::raw::kernels;

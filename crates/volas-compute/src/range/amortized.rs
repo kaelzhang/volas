@@ -13,7 +13,7 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 
-use crate::accum::{Csum, comoment, square_terms};
+use volas_numeric::exact::{Csum, comoment, square_terms};
 use volas_numeric::exact::Center;
 use volas_numeric::ieee::{lsb_msb_exponent, mean_of_words, shift, unbiased_exponent};
 use volas_numeric::wide::{Wide, WideSum};
@@ -103,7 +103,7 @@ pub(super) fn win_start(i: usize, window: usize) -> usize {
 #[inline(always)]
 pub(super) fn charge(visits: usize) {
     #[cfg(test)]
-    crate::range::work::count_work(visits);
+    volas_numeric::exact::work::count_work(visits);
     #[cfg(not(test))]
     let _ = visits;
 }

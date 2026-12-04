@@ -64,12 +64,7 @@ impl WideSum {
 
     /// Correctly rounded top `Wide` value of the expansion (normalized significand + power).
     pub fn rounded_wide(&self) -> Wide {
-        if self.0.is_empty() {
-            return Wide::of(0.0);
-        }
-        let power = expansion_power(&self.0);
-        let (hi, _) = normalized_wide_words(&self.0, power);
-        Wide::new(hi, power)
+        super::rounded_wide_words(&self.0)
     }
 
     /// Correctly rounded `f64` sum of the expansion without cloning.
@@ -77,7 +72,7 @@ impl WideSum {
         self.csum_words().0
     }
 
-    /// Canonical `(hi, lo, exact)` words matching [`crate::exact::Exact::words`] without cloning.
+    /// Canonical `(hi, lo, exact)` words matching [`crate::exact::Exact::csum_words`] without cloning.
     pub fn csum_words(&self) -> (f64, f64, bool) {
         super::wide_csum_words(&self.0)
     }

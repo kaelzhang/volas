@@ -1,4 +1,4 @@
-use crate::accum::Csum;
+use volas_numeric::exact::Csum;
 use crate::missing;
 use crate::range;
 use volas_numeric::wide::Wide;

@@ -14,7 +14,7 @@ fn assert_same_bits(actual: &[f64], expected: &[f64]) {
 fn window_correlation_recovers_underflowed_cross_products() {
     let x = [3e-154, -3e-154, 1e-171, -1e-171];
     let y = [1e-171, -1e-171, 3e-154, -3e-154];
-    let expected = volas_core::stats::corr(&x, &y);
+    let expected = volas_numeric::moments::corr(&x, &y);
     assert_ne!(expected, 0.0);
     for window in [4, usize::MAX] {
         let actual = window::corr(&x, &y, window, 4).unwrap();

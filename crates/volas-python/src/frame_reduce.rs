@@ -3,9 +3,8 @@
 use std::sync::Arc;
 
 use pyo3::prelude::*;
-use volas_core::{
-    stats, Column, DType, DataFrame, Index, IndexKind, Scalar, Series,
-};
+use volas_core::{Column, DType, DataFrame, Index, IndexKind, Scalar, Series};
+use volas_numeric::moments;
 
 #[allow(unused_imports)]
 use crate::*;
@@ -190,7 +189,7 @@ impl PyDataFrame {
     pub(crate) fn sem(&self, py: Python<'_>, axis: Axis) -> PyResult<Py<PyAny>> {
         match every_cell("sem", &axis, NumpyArgs::default())? {
             Over::EveryCell => self.whole()?.sem(py),
-            Over::EachColumn => boxed(py, self.reduce_cols("sem", stats::sem)?),
+            Over::EachColumn => boxed(py, self.reduce_cols("sem", moments::sem)?),
         }
     }
     /// Unbiased skewness (pandas `skew`).
@@ -198,7 +197,7 @@ impl PyDataFrame {
     pub(crate) fn skew(&self, py: Python<'_>, axis: Axis) -> PyResult<Py<PyAny>> {
         match every_cell("skew", &axis, NumpyArgs::default())? {
             Over::EveryCell => self.whole()?.skew(py),
-            Over::EachColumn => boxed(py, self.reduce_cols("skew", stats::skew)?),
+            Over::EachColumn => boxed(py, self.reduce_cols("skew", moments::skew)?),
         }
     }
     /// Unbiased excess kurtosis (pandas `kurt`).
@@ -206,7 +205,7 @@ impl PyDataFrame {
     pub(crate) fn kurt(&self, py: Python<'_>, axis: Axis) -> PyResult<Py<PyAny>> {
         match every_cell("kurt", &axis, NumpyArgs::default())? {
             Over::EveryCell => self.whole()?.kurt(py),
-            Over::EachColumn => boxed(py, self.reduce_cols("kurt", stats::kurt)?),
+            Over::EachColumn => boxed(py, self.reduce_cols("kurt", moments::kurt)?),
         }
     }
 
@@ -242,12 +241,12 @@ impl PyDataFrame {
     /// Pairwise Pearson correlation matrix over the numeric columns (pandas
     /// `corr`): a square frame indexed and labelled by those column names.
     pub(crate) fn corr(&self) -> PyResult<PyDataFrame> {
-        self.corr_cov("corr", stats::corr)
+        self.corr_cov("corr", moments::corr)
     }
 
     /// Pairwise sample covariance matrix over the numeric columns (pandas `cov`).
     pub(crate) fn cov(&self) -> PyResult<PyDataFrame> {
-        self.corr_cov("cov", stats::cov)
+        self.corr_cov("cov", |x, y| moments::cov(x, y, 1))
     }
 }
 

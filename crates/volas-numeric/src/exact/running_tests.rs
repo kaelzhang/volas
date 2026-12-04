@@ -8,8 +8,7 @@ fn a_compensated_sum_forgets_a_spike() {
     s.sub(1e300);
     assert_eq!(s.value(), 0.1);
     assert!(s.is_exact());
-    let mut st = [0.0; 2];
-    s.write_state(&mut st);
+    let st = s.state();
     assert_eq!(st, [0.1, 0.0]);
     assert_eq!(Csum::from_state(&st), Some(s.canonical()));
     assert_eq!(Csum::from_state(&[1.0]), None);
@@ -19,8 +18,7 @@ fn a_compensated_sum_forgets_a_spike() {
     over.add(2.0_f64.powi(969));
     over.add(2.0_f64.powi(969));
     assert!(over.is_exact());
-    let mut ost = [0.0; 2];
-    over.write_state(&mut ost);
+    let ost = over.state();
     assert_eq!(ost[0], f64::INFINITY);
     assert!(ost[1].is_nan());
     assert!(!over.canonical().is_exact());
@@ -56,7 +54,7 @@ fn anchors_fall_on_multiples_of_the_period() {
     for (from, period) in [(0, 3), (5, 3), (6, 3), (7, 1), (11, 4)] {
         let mut a = Anchors::from(from, period);
         for pos in from..from + 20 {
-            assert_eq!(a.tick(), anchors_at(pos, period), "{from} {period} {pos}");
+            assert_eq!(a.step(), anchors_at(pos, period), "{from} {period} {pos}");
         }
     }
     assert!(!anchors_at(5, 0));
@@ -79,8 +77,7 @@ fn a_rounded_compensation_is_detected() {
     assert!(w.is_exact());
     assert_eq!(w.value(), 12.0);
     // an inexact sum is carried with a NaN low word and read back inexact
-    let mut st = [0.0; 2];
-    s.write_state(&mut st);
+    let st = s.state();
     assert!(st[1].is_nan());
     assert!(!Csum::from_state(&st).unwrap().is_exact());
     // the inexactness of a sum spreads to one it is added to
@@ -293,6 +290,14 @@ fn a_stream_mean_re_sums_an_inexact_window() {
     assert!(m.finite());
 }
 
+#[test]
+fn a_default_stream_mean_starts_with_an_empty_window() {
+    let mut mean = StreamMean::<2>::default();
+    assert_eq!(mean.mean(), None);
+    assert_eq!(mean.push(1.0), None);
+    assert_eq!(mean.push(3.0), Some(2.0));
+}
+
 /// A huge term that never overflows an add does not scale the sum: the tiny terms
 /// beside it keep every bit (`fsum`'s own result).
 #[test]
@@ -305,4 +310,81 @@ fn a_huge_term_without_an_overflow_is_summed_unscaled() {
     assert_eq!(Csum::from_exact(&e).value(), 1e-300);
     assert!(Csum::from_exact(&e).is_exact());
     assert_eq!(Csum::of(t).value(), 1e-300);
+}
+
+#[test]
+fn overflow_and_cancellation_agree_between_accumulators() {
+    // The first two terms overflow, then cancel so the smallest subnormal survives.
+    let smallest = f64::from_bits(1);
+    let terms = [f64::MAX, f64::MAX, -f64::MAX, -f64::MAX, smallest];
+    let mut exact = Exact::default();
+    for term in terms {
+        exact.add(term);
+    }
+    assert_eq!(exact.csum_words().0.to_bits(), smallest.to_bits());
+    assert_eq!(Csum::of(terms).value().to_bits(), smallest.to_bits());
+}
+
+#[test]
+fn anchor_schedule_does_not_restart_at_a_slice_boundary() {
+    // A suffix starting at absolute row 5 should first anchor at row 6.
+    let mut full = Anchors::from(0, 3);
+    let expected: Vec<_> = (0..10).map(|_| full.step()).skip(5).collect();
+    let mut suffix = Anchors::from(5, 3);
+    assert_eq!(expected, [false, true, false, false, true]);
+    assert_eq!((0..5).map(|_| suffix.step()).collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn scaled_compensation_detects_underflow_in_the_low_word() {
+    let mut sum = Csum::of([1.0, f64::from_bits(1)]);
+    let down = sum.scaled(-1);
+    assert_eq!(down.value(), 0.5);
+    assert!(!down.is_exact());
+    assert_eq!(sum.scaled(1).words(), (2.0, f64::from_bits(2)));
+    assert!(sum.scaled(1).is_exact());
+    assert!(sum.is_finite());
+    sum.add(f64::INFINITY);
+    assert!(!sum.is_finite());
+}
+
+#[test]
+fn adding_an_expansion_reports_a_third_word_that_will_not_fit() {
+    let mut exact = Exact::default();
+    exact.add(1.0);
+    exact.add(2.0f64.powi(-60));
+    let mut sum = Csum::default();
+    sum.add_exact(&exact);
+    assert_eq!(sum.words(), (1.0, 2.0f64.powi(-60)));
+    assert!(sum.is_exact());
+    exact.add(2.0f64.powi(-120));
+    let mut sum = Csum::default();
+    sum.add_exact(&exact);
+    assert!(!sum.is_exact());
+}
+
+#[test]
+fn paired_state_preserves_product_residue_and_inexact_lane() {
+    let offset = 2.0f64.powi(-27);
+    let mut pair = CsumPair::default();
+    pair.add_prod([1.0 + offset, 2.0], [1.0 - offset, 3.0]);
+    let state = pair.state();
+    assert_eq!(state, [[1.0, -2.0f64.powi(-54)], [6.0, 0.0]]);
+    let mut pair = CsumPair::from_state(state);
+    pair.sub([1.0, 6.0]);
+    assert_eq!(pair.mean(1.0), [-2.0f64.powi(-54), 0.0]);
+    assert!(!CsumPair::from_state([[1.0, f64::NAN], [6.0, 0.0]]).is_exact());
+}
+
+#[test]
+fn generic_accumulators_read_the_same_residue() {
+    fn residue<A: Accumulator>() -> f64 {
+        let mut sum = A::default();
+        sum.add(1.0);
+        sum.add(2.0f64.powi(-54));
+        sum.add(-1.0);
+        sum.total()
+    }
+    assert_eq!(residue::<Csum>(), 2.0f64.powi(-54));
+    assert_eq!(residue::<Exact>(), 2.0f64.powi(-54));
 }

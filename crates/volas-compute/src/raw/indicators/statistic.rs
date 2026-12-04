@@ -1,4 +1,4 @@
-use crate::accum::{centred, deviation, shift_row, spread, Accumulator, Anchors, Csum};
+use volas_numeric::exact::{centred, deviation, shift_row, spread, Accumulator, Anchors, Csum};
 use crate::raw::kernels::shifted_terms;
 use crate::guard::{state_after, Order, Slide, Window};
 use crate::guard::{RowGuard, Unguarded};
@@ -39,7 +39,7 @@ fn linreg_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut imp
     let exact_line = linreg_recovery::exact_line(line);
     let is_angle = line == LinregLine::Angle;
     for i in 0..n {
-        if anchors.tick() {
+        if anchors.step() {
             k = data[i];
         }
         let entering = data[i];
@@ -128,7 +128,7 @@ fn linreg_fit_with[G: RowGuard, const BOUNDED: bool]::[G, BOUNDED](data: &[f64],
     let mut finite = true;
     let (mut sum_d, mut sum_ad) = (Csum::default(), Csum::default());
     for i in 0..n {
-        if anchors.tick() {
+        if anchors.step() {
             k = data[i];
         }
         let entering = data[i];
@@ -202,7 +202,7 @@ volas_numeric::fma_dispatch! {
 /// [`linreg_sums`] over an [`Accumulator`].
 fn linreg_sums_in[A: Accumulator]::[A](rows: &[f64], term: &impl Fn(f64) -> Option<f64>) -> [A; 2] {
     #[cfg(test)]
-    crate::range::work::count_work(rows.len());
+    volas_numeric::exact::work::count_work(rows.len());
     let (mut sum_y, mut sum_xy) = (A::default(), A::default());
     for (j, &y) in rows.iter().enumerate() {
         if let Some(v) = term(y) {
@@ -309,7 +309,7 @@ pub fn tsf(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
 }
 
 /// Rolling population variance over `period`: `(Σd² − (Σd)²/p) / p` on the data shifted
-/// by the window's anchor-row value (`d = x − K`, see [`crate::accum`]'s second moments),
+/// by the window's anchor-row value (`d = x − K`, see [`volas_numeric::exact`]'s second moments),
 /// O(n) via sliding exact sums of `x` and `d²` in TA-Lib's operation order (add the
 /// current row, read, drop the trailing one) — within `(36p + 2)·2⁻⁵³` of the exact
 /// variance however the window's level dwarfs its spread, never negative, exactly zero
@@ -359,7 +359,7 @@ fn var_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl c
     let row = |j: usize| data[j];
     for i in 0..n {
         let x = data[i];
-        let anchor = anchors.tick();
+        let anchor = anchors.step();
         if anchor {
             k = x;
         }
@@ -432,7 +432,7 @@ fn rolling_var_with[G: RowGuard]::[G](data: &[f64], period: usize, origin: usize
     let mut out = crate::buf::OutBuf::warmup(n, period - 1);
     for i in 0..n {
         let x = data[i];
-        let anchor = anchors.tick();
+        let anchor = anchors.step();
         if anchor {
             k = x;
         }
@@ -548,7 +548,7 @@ pub fn stddev(data: &[f64], period: usize, nbdev: f64, origin: usize) -> Vec<f64
 
 /// Rolling Pearson correlation of `x` and `y` over `period`: `Σ(x−x̄)(y−ȳ) /
 /// sqrt(Σ(x−x̄)²·Σ(y−ȳ)²)` over each window, from exact sums of the data shifted by the
-/// window's anchor-row values ([`crate::accum`]'s second moments) — no cancellation
+/// window's anchor-row values ([`volas_numeric::exact`]'s second moments) — no cancellation
 /// between the level and the spread, `|r| ≤ 1`, and a flat window is not rounding
 /// noise. A window where `x` or `y` is constant (zero variance, tested exactly) yields
 /// 0 — TA-Lib CORREL's result there, which TA-Lib reaches through an absolute `1e-14`
@@ -580,7 +580,7 @@ pub fn correl_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usiz
     // whether every shift so far was at an ordinary level (see `crate::range`)
     let mut level = true;
     for i in 0..n {
-        let anchor = anchors.tick();
+        let anchor = anchors.step();
         if anchor {
             k = (x[i], y[i]);
         }
@@ -639,7 +639,7 @@ fn correl_nonfinite(x: &[f64], y: &[f64], period: usize, origin: usize, states: 
     let mut amort = crate::range::amortized::AmortizedCorrel::default();
     let is_ok = |j: usize| !crate::missing::is_missing(x[j]) && !crate::missing::is_missing(y[j]);
     for i in 0..n {
-        let anchor = anchors.tick();
+        let anchor = anchors.step();
         if anchor {
             k = (x[i], y[i]);
         }
@@ -856,8 +856,8 @@ pub fn linreg_step(
         if fit_is_finite(fit) { project(fit.0, fit.1) }
         else { linreg_recovery::read(rows, line, k, sum_x, divisor, project) }
     };
-    sum_d.write_state(&mut next[..2]);
-    sum_ad.write_state(&mut next[2..4]);
+    next[..2].copy_from_slice(&sum_d.state());
+    next[2..4].copy_from_slice(&sum_ad.state());
     next[4] = bad as f64;
     next[5] = (seen + 1).min(period) as f64;
     next[6] = (pos + 1) as f64;

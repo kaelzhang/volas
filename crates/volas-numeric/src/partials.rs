@@ -117,15 +117,15 @@ mod tests {
         }
         assert!(exact.partials_spilled());
         assert_eq!(exact.partials_len(), words.len());
-        let a = exact.words();
+        let a = exact.csum_words();
         let mut reverse = crate::exact::Exact::default();
         for &w in words.iter().rev() {
             reverse.add(w);
         }
-        assert_eq!(a, reverse.words());
+        assert_eq!(a, reverse.csum_words());
         for &w in &words {
             exact.add(-w);
         }
-        assert_eq!(exact.words().0.to_bits(), 0.0f64.to_bits());
+        assert_eq!(exact.csum_words().0.to_bits(), 0.0f64.to_bits());
     }
 }

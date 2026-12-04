@@ -258,7 +258,7 @@ fn finite_ppo_wide_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::range::work::measure_work;
+    use volas_numeric::exact::work::measure_work;
 
     #[test]
     fn finite_ppo_repair_stays_amortized_linear_for_contiguous_and_sparse_triggers() {

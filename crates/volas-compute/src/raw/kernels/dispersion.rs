@@ -1,15 +1,15 @@
 //! Rolling dispersion: sliding standard deviation, alone and fused with the mean
 //! (Bollinger bands / bandwidth need both).
 
-use crate::accum::{spread, Anchors, Csum};
+use volas_numeric::exact::{spread, Anchors, Csum};
 use crate::guard::Slide;
 use crate::range::Flat;
 
 /// Rolling standard deviation with `ddof` degrees of freedom; row 0 is at absolute
-/// position `origin` (see [`crate::accum`]).
+/// position `origin` (see [`volas_numeric::exact`]).
 ///
 /// O(n) sliding exact sums of `x` and of the squared deviations `(x − K)²` from the
-/// window's shift `K` (the value at its anchor row, see [`crate::accum`]'s second
+/// window's shift `K` (the value at its anchor row, see [`volas_numeric::exact`]'s second
 /// moments): `var = (Σd² − (Σd)²/n) / (n − ddof)` — within `(36n + 2)·2⁻⁵³` of the exact
 /// variance however the window's level dwarfs its spread, exactly zero for a flat
 /// window — emitted only for fully-populated windows.
@@ -143,7 +143,7 @@ fn rolling_mean_std_each(data: &[f64], period: usize, ddof: usize, origin: usize
         let mut level = true;
         {
             for i in 0..n {
-                let anchor = anchors.tick();
+                let anchor = anchors.step();
                 if anchor {
                     k = src[i];
                 }
@@ -209,7 +209,7 @@ fn rolling_mean_std_careful(
     let mut amort_active = false;
     let row = |j: usize| data[j];
     for i in 0..n {
-        let anchor = anchors.tick();
+        let anchor = anchors.step();
         if anchor {
             k = data[i];
         }

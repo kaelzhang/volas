@@ -1,7 +1,7 @@
 //! Cascaded EMA trend MAs: DEMA / TEMA / TRIMA / T3, sharing the staggered
 //! [`kernels::cascade_warmup`] and the cascade lattice resume.
 
-use crate::accum::Csum;
+use volas_numeric::exact::Csum;
 use crate::guard::Slide;
 use crate::raw::kernels;
 use crate::raw::smoothing::{self, ema_k, Weighted};
@@ -659,7 +659,7 @@ volas_numeric::fma_dispatch! {
 /// from slides of the series: the inner one, and the same slide over the series delayed
 /// by `b − 1` rows ([`trima_delayed`]), which as of the row before holds the window of
 /// `row − b`. An inner mean is a function of its window's rows alone (an exact sum,
-/// [`crate::accum`]), so that slide gives the very value the inner slide gave `b` rows
+/// [`volas_numeric::exact`]), so that slide gives the very value the inner slide gave `b` rows
 /// before: three slides carry the state, whatever the period, a row costs `O(1)`, and
 /// no row older than the one an SMA over the whole period drops is read. Only
 /// re-summing an outer window (its exact sum went inexact) reads the window's other

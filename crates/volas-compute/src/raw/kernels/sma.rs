@@ -1,9 +1,9 @@
 //! Simple moving average batch and continuation rows share one guarded slide.
-use crate::accum::{Csum, CsumPair};
+use volas_numeric::exact::{Csum, CsumPair};
 use crate::guard::{Order, Slide, Window};
 
 /// Simple moving average (a window is valid only when fully populated). Row 0 is at
-/// absolute position `origin` (see [`crate::accum`]).
+/// absolute position `origin` (see [`volas_numeric::exact`]).
 ///
 /// O(n) sliding running sum: each step adds the entering value and subtracts the
 /// leaving one — an exact sum ([`Csum`], re-summed where it could not hold its sum), so each

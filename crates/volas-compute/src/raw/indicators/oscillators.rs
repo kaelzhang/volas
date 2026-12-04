@@ -2,7 +2,7 @@ mod rsi_pair;
 pub(crate) use rsi_pair::rsi_pair_pass;
 
 use super::stochastic::{stoch_fastk, stochrsi_fastk, stochrsi_fastk_with};
-use crate::accum::{Accumulator, Csum};
+use volas_numeric::exact::{Accumulator, Csum};
 use crate::{missing, range::fit};
 use crate::raw::kernels::{self, canonical_zero};
 use crate::raw::smoothing;
@@ -485,7 +485,7 @@ volas_numeric::fma_dispatch! {
 /// den[i-1] - (period+1)·leaving + close[i]` and `den[i] = den[i-1] - leaving +
 /// close[i]` (the WMA-slide trick, mirrored to cog's newest-weighted-1 orientation).
 /// The sums are exact and the weighted terms enter and leave exactly (see
-/// [`crate::accum`]), so a window whose prices sum to zero reads exactly zero (`NaN`).
+/// [`volas_numeric::exact`]), so a window whose prices sum to zero reads exactly zero (`NaN`).
 #[inline]
 fn cog_row(close: &[f64], period: usize, i: usize, seen: usize, st: &mut [f64; COG_STATE]) -> f64 {
     let price = |j| close[j];
@@ -508,7 +508,7 @@ fn cog_row(close: &[f64], period: usize, i: usize, seen: usize, st: &mut [f64; C
         cog_value(num.value(), den.value())
     } else {
         // Re-anchoring at an absolute position, or when a slid sum went inexact, is
-        // re-seeding the window (see `crate::accum`).
+        // re-seeding the window (see `volas_numeric::exact`).
         let slid = valid && seen >= period;
         if slid {
             let leaving = close[i - period];
@@ -531,8 +531,8 @@ fn cog_row(close: &[f64], period: usize, i: usize, seen: usize, st: &mut [f64; C
             cog_recover(close, i, period)
         }
     };
-    num.write_state(&mut st[0..2]);
-    den.write_state(&mut st[2..4]);
+    st[0..2].copy_from_slice(&num.state());
+    st[2..4].copy_from_slice(&den.state());
     st[4] = bad as f64;
     st[6] = f64::from(u8::from(valid));
     value
@@ -580,7 +580,7 @@ fn cog_recover(close: &[f64], i: usize, period: usize) -> f64 {
     if den.is_zero() { return f64::NAN; }
     let num = wide_mean(prices.enumerate().flat_map(|(age, price)| {
         let power = unbiased_exponent(price).unwrap_or(0);
-        let (hi, lo) = crate::accum::two_prod((age + 1) as f64, shift(price, -power));
+        let (hi, lo) = volas_numeric::ieee::two_prod((age + 1) as f64, shift(price, -power));
         [Wide::new(hi, i64::from(power)), Wide::new(lo, i64::from(power))]
     }), 1);
     -(num / den).value()

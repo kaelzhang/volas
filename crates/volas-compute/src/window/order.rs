@@ -4,7 +4,7 @@
 //! at a time. Empty leaves cannot win a selection or a mode.
 
 use super::{abs_dev, range, win_start};
-use crate::accum::Csum;
+use volas_numeric::exact::Csum;
 use crate::missing::is_missing;
 use volas_numeric::wide::{Wide, WideSum};
 

@@ -11,7 +11,7 @@
 //! [`SHIFTED_WIN_SPAN`], both batch and single-window recovery switch to exact
 //! unscaled `WideSum` comoments.
 
-use crate::accum::{Csum, spread};
+use volas_numeric::exact::{Csum, spread};
 use crate::raw::kernels::shifted_terms;
 use volas_numeric::ieee::shift;
 use volas_numeric::wide::{Wide, WideSum};

@@ -6,6 +6,7 @@ use pyo3::prelude::*;
 use volas_core::{
     stats, Column, Index, Series,
 };
+use volas_numeric::moments;
 
 #[allow(unused_imports)]
 use crate::*;
@@ -108,17 +109,17 @@ impl PySeries {
     /// Standard error of the mean (`ddof=1`, pandas `sem`) -> `np.float64`.
     pub(crate) fn sem(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.inner.data().require_numeric().map_err(pyerr)?;
-        self.box_float(py, stats::sem(&self.f64_domain("sem")?))
+        self.box_float(py, moments::sem(&self.f64_domain("sem")?))
     }
     /// Adjusted Fisher-Pearson skewness (pandas `skew`) -> `np.float64`.
     pub(crate) fn skew(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.inner.data().require_numeric().map_err(pyerr)?;
-        self.box_float(py, stats::skew(&self.f64_domain("skew")?))
+        self.box_float(py, moments::skew(&self.f64_domain("skew")?))
     }
     /// Excess kurtosis, Fisher's definition (pandas `kurt`) -> `np.float64`.
     pub(crate) fn kurt(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.inner.data().require_numeric().map_err(pyerr)?;
-        self.box_float(py, stats::kurt(&self.f64_domain("kurt")?))
+        self.box_float(py, moments::kurt(&self.f64_domain("kurt")?))
     }
 
     /// Pairwise Pearson correlation with `other` (pandas `corr`), dropping NaN
@@ -127,7 +128,7 @@ impl PySeries {
         require_aligned(self.inner.index(), other.inner.index())?;
         self.inner.data().require_numeric().map_err(pyerr)?;
         other.inner.data().require_numeric().map_err(pyerr)?;
-        Ok(stats::corr(&self.f64_domain("corr")?, &other.f64_domain("corr")?))
+        Ok(moments::corr(&self.f64_domain("corr")?, &other.f64_domain("corr")?))
     }
 
     /// Pairwise sample covariance with `other`, ddof=1 (pandas `cov`), dropping NaN
@@ -136,7 +137,7 @@ impl PySeries {
         require_aligned(self.inner.index(), other.inner.index())?;
         self.inner.data().require_numeric().map_err(pyerr)?;
         other.inner.data().require_numeric().map_err(pyerr)?;
-        Ok(stats::cov(&self.f64_domain("cov")?, &other.f64_domain("cov")?))
+        Ok(moments::cov(&self.f64_domain("cov")?, &other.f64_domain("cov")?, 1))
     }
 
     /// Summary statistics (pandas `describe`): a Series indexed by

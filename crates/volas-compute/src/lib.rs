@@ -16,7 +16,6 @@
 
 #![doc = include_str!("../README.md")]
 
-mod accum;
 mod buf;
 mod guard;
 pub use guard::decode_state_count;

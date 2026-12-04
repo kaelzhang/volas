@@ -615,6 +615,15 @@ pub(crate) fn expansion_power(partials: &[Wide]) -> i64 {
     partials.last().map_or(0, |word| word.power)
 }
 
+pub(crate) fn rounded_wide_words(partials: &[Wide]) -> Wide {
+    if partials.is_empty() {
+        return Wide::of(0.0);
+    }
+    let power = expansion_power(partials);
+    let (hi, _) = normalized_wide_words(partials, power);
+    Wide::new(hi, power)
+}
+
 pub(crate) fn wide_csum_words(partials: &[Wide]) -> (f64, f64, bool) {
     if partials.is_empty() {
         return (0.0, 0.0, true);

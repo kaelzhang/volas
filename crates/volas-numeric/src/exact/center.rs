@@ -262,7 +262,7 @@ fn sum_words(values: impl Iterator<Item = f64>) -> (f64, f64) {
     for value in values {
         sum.add(value);
     }
-    let (high, low, _) = sum.words();
+    let (high, low, _) = sum.csum_words();
     (high, low)
 }
 
