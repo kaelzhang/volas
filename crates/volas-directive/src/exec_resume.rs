@@ -35,7 +35,8 @@ mod window;
 #[cfg(test)]
 mod sweep_tests;
 
-pub use history::{admits_checkpoint, capture, checkpoint, checkpoint_raw_columns, checkpoints, replay, replay_live, replay_raw};
+pub use history::{admits_checkpoint, capture, checkpoint, checkpoint_raw_columns, checkpoints, replay, replay_live, replay_raw, working_bytes};
+pub(crate) use history::{propagate_memory, working_buffers};
 pub use initial_state::initial_state;
 pub use resume::execute_resume;
 pub use scalar::{execute_resume_step, ResumeScratch};

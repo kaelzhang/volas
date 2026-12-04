@@ -308,6 +308,25 @@ cases['over_budget_columns'] = {
     'index': {'kind': 'range', 'name': None, 'start': 0, 'len': len(chunk)},
     'computed': [],
 }
+# Zero-column raw warm-up checkpoint whose replay working set exceeds physical memory.
+df_const = DataFrame({'close': [1.0]})
+df_const['ema:5@(1)']
+const_st = dict(df_const.__reduce__()[1][0])
+over_work = host // 16 + 1
+cases['zero_col_checkpoint_raw'] = {
+    **const_st,
+    'origin': over_work,
+    'computed': [dict(
+        const_st['computed'][0],
+        since=0,
+        valid_rows=1,
+        first_present=None,
+        state=None,
+        state_before_last=None,
+        checkpoint={'at': over_work - 1, 'state': None, 'raw_rows': over_work, 'raw': []},
+        lost=None,
+    )],
+}
 ",
             Some(&scope),
             None,

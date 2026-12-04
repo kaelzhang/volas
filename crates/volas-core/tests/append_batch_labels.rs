@@ -3,8 +3,8 @@ use volas_core::{Column, DataFrame, Index, IndexKind, Result, Retained, Replay, 
 
 struct NoReplay;
 impl Replay for NoReplay {
-    fn boundary(&self, _: &DataFrame, _: &str, _: usize) -> Option<Checkpoint> { None }
-    fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> Option<(Vec<f64>, Option<Vec<f64>>)> { None }
+    fn boundary(&self, _: &DataFrame, _: &str, _: usize) -> Result<Option<Checkpoint>> { Ok(None) }
+    fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> Result<Option<volas_core::CarriedStates>> { Ok(None) }
 }
 
 fn checked_frame(labels: &[i64], strings: bool) -> Result<DataFrame> {

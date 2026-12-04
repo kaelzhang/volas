@@ -357,10 +357,10 @@ fn rewriting_a_cached_column_from_row_zero_restarts_its_first_present_position()
 
 struct StateAt;
 impl Replay for StateAt {
-    fn boundary(&self, frame: &DataFrame, _name: &str, start: usize) -> Option<Checkpoint> {
-        Some(Checkpoint::with_state(frame.origin() + start - 1, vec![1.0]))
+    fn boundary(&self, frame: &DataFrame, _name: &str, start: usize) -> Result<Option<Checkpoint>> {
+        Ok(Some(Checkpoint::with_state(frame.origin() + start - 1, vec![1.0])))
     }
-    fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> Option<(Vec<f64>, Option<Vec<f64>>)> { None }
+    fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> Result<Option<crate::CarriedStates>> { Ok(None) }
 }
 
 #[test]
@@ -392,7 +392,7 @@ fn advancing_past_a_raw_checkpoint_retains_its_prefix_in_the_new_lead() {
 
     // Selecting at start=520 (origin 1070) exceeds ANCHOR_SPACING and needs 600 lead rows [470, 1070):
     // 520 from frame columns + 80 from raw checkpoints (`close` full, `short` partially padded, `extra` NA-padded).
-    assert!(StateAt.continuation(&frame, "full", 1).is_none());
+    assert!(StateAt.continuation(&frame, "full", 1).unwrap().is_none());
     let sliced = frame.rows(520, 580, &StateAt).unwrap();
     assert_eq!(sliced.lead_rows(), 600);
     let cont = sliced.continuation().unwrap();
@@ -795,4 +795,37 @@ fn raw_checkpoint_count_tracks_every_transition_removal_copy_and_restore() {
     assert!(guarded(&shifted));
     shifted.update_computed_tail("b", 0, &Column::f64(vec![1.0, 2.0, 3.0])).unwrap();
     assert!(!guarded(&shifted));
+}
+
+#[test]
+fn replay_memory_error_propagates_out_of_derived_frame_and_compaction() {
+    struct MemoryFailReplay;
+    impl Replay for MemoryFailReplay {
+        fn boundary(&self, _: &DataFrame, _: &str, _: usize) -> crate::Result<Option<Checkpoint>> {
+            Err(crate::VolasError::Memory("oom boundary".into()))
+        }
+        fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> crate::Result<Option<crate::CarriedStates>> {
+            Err(crate::VolasError::Memory("oom continuation".into()))
+        }
+    }
+
+    let n = crate::dataframe::ANCHOR_SPACING + 5;
+    let reach = Reach { lookback: 2, resume: 0, continuation: 2, history: History::Carried };
+    let mut frame = DataFrame::new(
+        vec!["close".into()],
+        vec![Column::f64((0..n).map(|i| i as f64).collect())],
+        None,
+    ).unwrap();
+    frame.set_computed_column("ema", Column::f64(vec![1.0; n]), std::sync::Arc::new(()), reach).unwrap();
+
+    // Past ANCHOR_SPACING without anchors, derived selection and compaction call Replay::boundary.
+    let err = frame.rows(crate::dataframe::ANCHOR_SPACING + 1, n, &MemoryFailReplay).unwrap_err();
+    assert!(matches!(&err, crate::VolasError::Memory(msg) if msg == "oom boundary"), "{err}");
+
+    let mut compacting = frame.clone();
+    let err = compacting.compact_tail(4, &MemoryFailReplay).unwrap_err();
+    assert!(matches!(&err, crate::VolasError::Memory(msg) if msg == "oom boundary"), "{err}");
+
+    let err = MemoryFailReplay.continuation(&frame, "ema", n).unwrap_err();
+    assert!(matches!(&err, crate::VolasError::Memory(msg) if msg == "oom continuation"), "{err}");
 }

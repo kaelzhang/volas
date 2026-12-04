@@ -397,7 +397,7 @@ impl PyDataFrame {
                 // The history owner selects the nearest anchor, checkpoint or
                 // retained start. Re-capturing the whole seed here discards its
                 // same-pass publications and makes window construction O(seed).
-                _ => volas_directive::checkpoint_at(frame, &name, at),
+                _ => volas_directive::checkpoint_at(frame, &name, at).map_err(pyerr)?,
             };
             // none formed: an input the computation cannot read is why, if one is (a reason
             // found at an earlier drop stays — its row may be gone now)

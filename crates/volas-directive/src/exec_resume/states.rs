@@ -69,6 +69,7 @@ pub(super) fn execute_anchored(df: &DataFrame, node: &Ast) -> Result<WithAnchors
 }
 
 pub(super) fn execute_marked(df: Frame<'_>, node: &Ast, requested: &[usize]) -> Result<WithAnchors> {
+    volas_core::admit_bytes(df.height(), super::working_bytes(node, df.height()), "directive working values")?;
     if super::chain::chained(node) {
         return super::chain::with_marked(df.data(), node, requested);
     }

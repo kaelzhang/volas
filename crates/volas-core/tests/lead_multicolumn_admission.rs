@@ -3,19 +3,19 @@
 use std::sync::Arc;
 
 use volas_core::{
-    host_memory, CellWrite, Checkpoint, Column, DType, DataFrame, History, Reach, Replay,
-    Validity, VolasError,
+    host_memory, CarriedStates, CellWrite, Checkpoint, Column, DType, DataFrame, History, Reach,
+    Replay, Result, Validity, VolasError,
 };
 
 struct NoReplay;
 
 impl Replay for NoReplay {
-    fn boundary(&self, _: &DataFrame, _: &str, _: usize) -> Option<Checkpoint> {
-        None
+    fn boundary(&self, _: &DataFrame, _: &str, _: usize) -> Result<Option<Checkpoint>> {
+        Ok(None)
     }
 
-    fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> Option<(Vec<f64>, Option<Vec<f64>>)> {
-        None
+    fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> Result<Option<CarriedStates>> {
+        Ok(None)
     }
 }
 

@@ -832,3 +832,124 @@ def test_empty_and_lengthless_str_sequences_round_trip():
     assert restored.equals(df)
 
 
+# --- 4. Zero-column raw warm-up checkpoints and unbacked working-set budgets --
+
+RAW_WARMUP_PRELUDE = CHILD_PRELUDE + """
+def raw_cp_state(exprs, raw_n, raw=()):
+    df = volas.DataFrame({'close': [1.0]})
+    for expr in exprs:
+        df[expr]
+    st = dict(df.__reduce__()[1][0])
+    st['origin'] = raw_n
+    cp = {'at': raw_n - 1, 'state': None, 'raw_rows': raw_n, 'raw': list(raw)}
+    st['computed'] = [
+        dict(c, since=0, valid_rows=1, first_present=None, state=None, state_before_last=None, lost=None, checkpoint=cp)
+        for c in st['computed']
+    ]
+    return st
+"""
+
+ZERO_COL_RAW_CASES = [
+    ('zero_col_raw_over_host_bytes', "run_expect(raw_cp_state(['ema:5@(1)'], host_bytes() // 8 + 1), MemoryError, 'checkpoint raw rows')"),
+    # raw_rows * 8 is ~50% of host RAM, while ema:5@(1) needs 3 * 8 * raw_rows (~150% > RAM).
+    ('zero_col_raw_working_set_over_host', "run_expect(raw_cp_state(['ema:5@(1)'], host_bytes() // 16 + 1), MemoryError, 'checkpoint raw rows')"),
+    ('zero_col_raw_deferred_prefix_mavp', "run_expect(raw_cp_state(['ma:550@(mavp:2,3,1@(1),(2))'], host_bytes() // 16 + 1), MemoryError, 'checkpoint raw rows')"),
+    # Each zero-column checkpoint alone is ~60% working-set RAM; together ~120% > RAM.
+    ('multi_zero_col_raw_cumulative', "run_expect(raw_cp_state(['ema:5@(1)', 'ema:6@(1)'], (host_bytes() * 3) // (5 * 24) + 2), MemoryError, 'checkpoint raw rows')"),
+    (
+        'cross_channel_columns_plus_zero_col_raw',
+        """
+arr = np.zeros(4_000_000, dtype=np.float64)  # 32 MB
+n_cols = (host_bytes() * 3) // (5 * arr.nbytes) + 2  # ~60% RAM
+raw_n = host_bytes() // (2 * 24) + 2                 # ~50% RAM working set for ema:5@(1)
+st = raw_cp_state(['ema:5@(1)'], raw_n)
+st['names'] = ['close'] + [f'c{i}' for i in range(n_cols - 1)] + ['ema:5@(1)']
+st['columns'] = [('float64', arr, None)] * len(st['names'])
+st['index'] = {'kind': 'range', 'name': None, 'start': 0, 'len': len(arr)}
+st['computed'][0]['valid_rows'] = len(arr)
+run_expect(st, MemoryError, 'checkpoint raw rows')
+""",
+    ),
+    (
+        'backed_f32_raw_working_set_over_host',
+        """
+from numpy.lib.stride_tricks import as_strided
+df = volas.DataFrame({'x': np.array([1.0], dtype=np.float32)})
+df['ema:5@x']
+st = dict(df.__reduce__()[1][0])
+# 4 B/row raw column is ~25% RAM (fits), while 16 B/row working set brings total to ~125% > RAM.
+raw_n = host_bytes() // 16 + 1
+raw_arr = as_strided(np.array([1.0], dtype=np.float32), (raw_n,), (0,))
+st['origin'] = raw_n
+st['computed'] = [dict(
+    st['computed'][0], since=0, valid_rows=1, first_present=None,
+    state=None, state_before_last=None, lost=None,
+    checkpoint={'at': raw_n - 1, 'state': None, 'raw_rows': raw_n, 'raw': [('x', ('float32', raw_arr, None))]},
+)]
+run_expect(st, MemoryError, 'checkpoint raw rows', roundtrip=False)
+""",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ('case', 'script'),
+    ZERO_COL_RAW_CASES,
+    ids=[c[0] for c in ZERO_COL_RAW_CASES],
+)
+def test_zero_column_raw_warmup_checkpoint_admitted_against_budget(case, script):
+    rc, stdout, stderr, peak, killed = _run_under_rss_cap(RAW_WARMUP_PRELUDE + script, cap_mib=320)
+    assert not killed, f'{case}: killed for exceeding RSS cap (peak={peak:.1f} MiB)'
+    assert rc == 0, f'{case}: rc={rc}, stdout={stdout!r}, stderr={stderr[-400:]!r}'
+    assert 'MemoryError' in stdout, stdout
+    assert peak < 320.0, f'{case}: peak RSS {peak:.1f} MiB exceeded guard'
+
+
+def test_legal_zero_column_raw_warmup_checkpoint_round_trips_and_refreshes():
+    """A legal zero-column raw warm-up checkpoint unpickles and replays bit-identically."""
+    df = DataFrame({'unused': [1.0, 2.0, 3.0, 4.0, 5.0]})
+    df['ema:5@(1)']
+    st = dict(df.__reduce__()[1][0])
+    # Retain only row 4 with a 4-row zero-column raw warm-up checkpoint covering rows 0..4.
+    st['columns'] = [('float64', np.array([5.0]), None), ('float64', np.array([df['ema:5@(1)'].iloc[4]]), None)]
+    st['index'] = {'kind': 'range', 'name': None, 'start': 4, 'len': 1}
+    st['origin'] = 4
+    st['computed'] = [dict(
+        st['computed'][0], since=0, valid_rows=1, first_present=None,
+        state=None, state_before_last=None, lost=None,
+        checkpoint={'at': 3, 'state': None, 'raw_rows': 4, 'raw': []},
+    )]
+    restored = pickle.loads(pickle.dumps(volas_rs._unpickle(st)))
+    restored.append(DataFrame({'unused': [6.0, 7.0]}))
+    expected = DataFrame({'unused': [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]})['ema:5@(1)'].to_numpy()[4:]
+    np.testing.assert_allclose(restored['ema:5@(1)'].to_numpy(), expected, equal_nan=True)
+    # Also force full raw warm-up replay after invalidating row 0 via a write.
+    restored.loc[restored.index[0], 'unused'] = 5.0
+    np.testing.assert_allclose(restored['ema:5@(1)'].to_numpy(), expected, equal_nan=True)
+
+
+def test_unbacked_range_index_directive_refuses_over_working_set_budget():
+    """A zero-column RangeIndex frame refuses directives whose working set exceeds host RAM."""
+    script = CHILD_PRELUDE + """
+n = host_bytes() // 16 + 1
+st = dict(volas.DataFrame({'x': [1.0]}).__reduce__()[1][0])
+st['names'] = []
+st['columns'] = []
+st['index'] = {'kind': 'range', 'name': None, 'start': 0, 'len': n}
+df = volas_rs._unpickle(st)
+for op in (lambda: df['ema:5@(1)'], lambda: df.exec('ema:5@(1)')):
+    try:
+        op()
+    except MemoryError as exc:
+        assert 'directive working values' in str(exc), str(exc)
+    else:
+        raise AssertionError('expected MemoryError')
+print(f'PEAK_MIB={peak_mib():.1f}')
+"""
+    rc, stdout, stderr, peak, killed = _run_under_rss_cap(script, cap_mib=220)
+    assert not killed, f'killed for exceeding RSS cap (peak={peak:.1f} MiB)'
+    assert rc == 0, f'rc={rc}, stdout={stdout!r}, stderr={stderr[-400:]!r}'
+    assert peak < 220.0, f'peak RSS {peak:.1f} MiB exceeded guard'
+
+
+

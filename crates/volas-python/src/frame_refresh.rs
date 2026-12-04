@@ -133,7 +133,7 @@ impl PyDataFrame {
             && vr > 0
             && reach.history.recursive()
         {
-            has_resume = self.restore_carried_state(name, vr);
+            has_resume = self.restore_carried_state(name, vr)?;
             has_state |= has_resume;
         }
         // The rows before row `vr` that a resume or a recompute of it reads, when the frame
@@ -209,12 +209,13 @@ impl PyDataFrame {
     // enlarge the stack of every later scalar refresh.
     #[cold]
     #[inline(never)]
-    fn restore_carried_state(&mut self, name: &str, end: usize) -> bool {
+    fn restore_carried_state(&mut self, name: &str, end: usize) -> PyResult<bool> {
         let Some((state, before)) = volas_core::Replay::continuation(
             &volas_directive::Replayer, &self.inner, name, end,
-        ) else { return false; };
+        )
+        .map_err(pyerr)? else { return Ok(false); };
         self.inner.set_computed_states(name, Some(state), before);
-        true
+        Ok(true)
     }
 
     // The vector recompute owns its large temporary frame and state buffers.
@@ -551,18 +552,24 @@ impl PyDataFrame {
             // the nearest point of the history before row 0 a selection keeps (a checkpoint,
             // or the history's start, with the rows after it in its lead): replayed to the
             // row before row 0
-            _ => volas_directive::checkpoint_at(&self.inner, name, origin - 1).ok_or_else(fail)?,
+            _ => volas_directive::checkpoint_at(&self.inner, name, origin - 1)
+                .map_err(pyerr)?
+                .ok_or_else(fail)?,
         };
         // the frame's first row the replay writes (the rows before it keep their values)
         let from = (checkpoint.at + 1).checked_sub(origin).ok_or_else(fail)?;
         if volas_directive::exec::requires_prefix_checkpoint(node) {
             let (tail, after, before) =
-                volas_directive::exec::replay_live(df, node, &checkpoint, df.height(), since).ok_or_else(fail)?;
+                volas_directive::exec::replay_live(df, node, &checkpoint, df.height(), since)
+                    .map_err(pyerr)?
+                    .ok_or_else(fail)?;
             return self.inner.continue_computed(name, from, &tail, after, before).map_err(pyerr);
         }
         if checkpoint.state.is_none() {
             let (tail, last, before, kept) =
-                volas_directive::exec::replay_raw(df, node, &checkpoint, pending).ok_or_else(fail)?;
+                volas_directive::exec::replay_raw(df, node, &checkpoint, pending)
+                    .map_err(pyerr)?
+                    .ok_or_else(fail)?;
             self.inner
                 .continue_computed(name, from, &tail, last, before)
                 .map_err(pyerr)?;
@@ -582,7 +589,9 @@ impl PyDataFrame {
         let mut at = checkpoint.clone();
         for end in ends {
             let (part, next) =
-                volas_directive::exec::replay(df, node, &at, end, since).ok_or_else(fail)?;
+                volas_directive::exec::replay(df, node, &at, end, since)
+                    .map_err(pyerr)?
+                    .ok_or_else(fail)?;
             if !part.is_empty() {
                 match &mut tail {
                     Some(tail) => tail.append(&part).map_err(pyerr)?,

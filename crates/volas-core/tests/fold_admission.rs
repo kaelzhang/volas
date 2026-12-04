@@ -161,8 +161,8 @@ fn integer_overflow_is_atomic_across_checkpoint_and_destination() {
 
 struct NoReplay;
 impl volas_core::Replay for NoReplay {
-    fn boundary(&self, _: &DataFrame, _: &str, _: usize) -> Option<volas_core::Checkpoint> { None }
-    fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> Option<(Vec<f64>, Option<Vec<f64>>)> { None }
+    fn boundary(&self, _: &DataFrame, _: &str, _: usize) -> volas_core::Result<Option<volas_core::Checkpoint>> { Ok(None) }
+    fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> volas_core::Result<Option<volas_core::CarriedStates>> { Ok(None) }
 }
 
 fn projected_frame_with_lead() -> DataFrame {
