@@ -634,6 +634,8 @@ mod cells;
 pub use cells::{CellWrite, CellWrites};
 mod derive;
 pub use derive::Replay;
+#[doc(hidden)]
+pub use derive::CompactionCheckpoint;
 mod lead;
 mod computed;
 pub use computed::StaleComputed;

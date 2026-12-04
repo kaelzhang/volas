@@ -126,6 +126,29 @@ impl Lead {
         }
     }
 
+    fn tail_bytes(
+        &self,
+        names: &[String],
+        columns: &[Column],
+        n: usize,
+        data: &impl Fn(usize) -> bool,
+    ) -> u128 {
+        let mut total = crate::sum_column_bytes(
+            names
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| data(i))
+                .filter_map(|(_, name)| self.column(name)),
+            |c| c.slice_bytes(self.to - n, self.to),
+        );
+        for (i, name) in names.iter().enumerate() {
+            if data(i) && self.column(name).is_none() {
+                total = total.saturating_add(crate::column::capacity::na_storage_bytes(columns[i].dtype(), n));
+            }
+        }
+        total
+    }
+
     /// This lead over the data columns of `frame` (the frame it was taken for, less some
     /// columns): those it holds, in `frame`'s schema.
     pub(super) fn over(&self, frame: &DataFrame) -> Lead {
@@ -238,6 +261,62 @@ impl DataFrame {
         })).collect();
         let lead = Lead { name_to_idx: Arc::clone(&self.name_to_idx), columns, height: rows, from: 0, to: rows };
         (owner, Some(lead))
+    }
+
+    /// Exact byte footprint of materializing the lead rows before `start` for `computed`.
+    pub(super) fn lead_before_bytes(
+        &self,
+        start: usize,
+        computed: &SeededHashMap<Arc<str>, ComputedMeta>,
+    ) -> u128 {
+        let first = self.origin + start;
+        let wanted = wanted(computed, first);
+        let own = wanted.min(start);
+        let held = self.lead.as_ref().map_or(0, Lead::len);
+        let older = (wanted - own).min(held);
+        let raw_older = if own + older < wanted && self.raw_checkpoints != 0 {
+            self.raw_checkpoint_lead_rows(self.origin - held, wanted - own - older)
+        } else {
+            0
+        };
+        if own + older + raw_older == 0 || (older == 0 && raw_older == 0 && 2 * own >= self.height) {
+            return 0;
+        }
+        let data_count = self.width().saturating_sub(computed.len());
+        let raw_prefix = self.first_computed == Some(data_count);
+        let data = |i: usize| {
+            if raw_prefix {
+                i < data_count
+            } else {
+                self.first_computed.is_none_or(|first| i < first)
+                    || !computed.contains_key(self.names[i].as_str())
+            }
+        };
+        let mut total = crate::sum_column_bytes(
+            self.columns
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| data(i))
+                .map(|(_, col)| col),
+            |col| col.slice_bytes(start - own, start),
+        );
+        if let Some(lead) = self.lead.as_ref().filter(|_| older > 0) {
+            total = total.saturating_add(lead.tail_bytes(&self.names, &self.columns, older, &data));
+        }
+        if raw_older > 0 {
+            let before_held = self.origin - held;
+            for (i, col) in self.columns.iter().enumerate() {
+                if data(i) {
+                    total = total.saturating_add(self.raw_checkpoint_prefix_bytes(
+                        &self.names[i],
+                        before_held - raw_older,
+                        before_held,
+                        col.dtype(),
+                    ));
+                }
+            }
+        }
+        total
     }
 
     /// The lead of the selection starting at row `start` whose cached columns are
@@ -443,9 +522,8 @@ impl DataFrame {
     }
 
     #[cold]
-    fn raw_checkpoint_prefix(&self, name: &str, need_from: usize, before_held: usize, dtype: crate::DType) -> Result<Column> {
-        let best = self
-            .computed
+    fn best_raw_checkpoint(&self, name: &str, before_held: usize) -> Option<(usize, &Column)> {
+        self.computed
             .values()
             .filter_map(|m| m.checkpoint.as_ref())
             .filter_map(|cp| {
@@ -454,8 +532,37 @@ impl DataFrame {
                 (raw_end >= before_held && raw_start < before_held && held.len() == cp.raw_rows)
                     .then_some((raw_start, held))
             })
-            .min_by_key(|&(raw_start, _)| raw_start);
-        match best {
+            .min_by_key(|&(raw_start, _)| raw_start)
+    }
+
+    #[cold]
+    fn raw_checkpoint_prefix_bytes(
+        &self,
+        name: &str,
+        need_from: usize,
+        before_held: usize,
+        dtype: crate::DType,
+    ) -> u128 {
+        match self.best_raw_checkpoint(name, before_held) {
+            Some((raw_start, held)) => {
+                let take_from = need_from.max(raw_start);
+                let tail = held.slice_bytes(take_from - raw_start, before_held - raw_start);
+                if take_from > need_from {
+                    tail.saturating_add(crate::column::capacity::na_storage_bytes(
+                        held.dtype(),
+                        take_from - need_from,
+                    ))
+                } else {
+                    tail
+                }
+            }
+            None => crate::column::capacity::na_storage_bytes(dtype, before_held - need_from),
+        }
+    }
+
+    #[cold]
+    fn raw_checkpoint_prefix(&self, name: &str, need_from: usize, before_held: usize, dtype: crate::DType) -> Result<Column> {
+        match self.best_raw_checkpoint(name, before_held) {
             Some((raw_start, held)) => {
                 let take_from = need_from.max(raw_start);
                 let tail = held.slice(take_from - raw_start, before_held - raw_start)?;

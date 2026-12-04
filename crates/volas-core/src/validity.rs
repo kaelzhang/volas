@@ -412,22 +412,22 @@ impl Validity {
     }
 
     /// Gather present-flags at `idx` (fancy indexing / dropna). Dense stays dense.
-    pub fn take(&self, idx: &[usize]) -> Validity {
-        self.take_indices(idx.iter().copied())
+    pub fn take(&self, idx: &[usize]) -> Result<Validity> {
+        self.try_take_indices(idx.iter().copied())
     }
 
-    pub(crate) fn take_indices(&self, rows: impl ExactSizeIterator<Item = usize>) -> Validity {
+    pub(crate) fn try_take_indices(&self, rows: impl ExactSizeIterator<Item = usize>) -> Result<Validity> {
         match &self.0 {
-            None => Validity::dense(),
-            Some(bm) => Validity::from_valid_iter(rows.len(), rows.map(|i| bm.get(i))),
+            None => Ok(Validity::dense()),
+            Some(bm) => Validity::try_from_valid_iter(rows.len(), rows.map(|i| bm.get(i))),
         }
     }
 
     /// Present-flags over `[start, end)` (slicing). Dense stays dense.
-    pub fn slice(&self, start: usize, end: usize) -> Validity {
+    pub fn slice(&self, start: usize, end: usize) -> Result<Validity> {
         match &self.0 {
-            None => Validity::dense(),
-            Some(bm) => Validity::from_valid_iter(end - start, (start..end).map(|i| bm.get(i))),
+            None => Ok(Validity::dense()),
+            Some(bm) => Validity::try_from_valid_iter(end - start, (start..end).map(|i| bm.get(i))),
         }
     }
 }
@@ -452,8 +452,9 @@ mod tests {
 
     #[test]
     fn take_gathers_mask_bits_in_the_requested_order() {
+        assert_eq!(Validity::dense().take(&[0, 1]).unwrap(), Validity::dense());
         let mask = Validity::from_valid_iter(3, [true, false, true]);
-        let taken = mask.take(&[2, 1, 0, 1]);
+        let taken = mask.take(&[2, 1, 0, 1]).unwrap();
         assert_eq!(taken.null_count(), 2);
         assert!(taken.is_valid(0) && !taken.is_valid(1) && taken.is_valid(2) && !taken.is_valid(3));
     }

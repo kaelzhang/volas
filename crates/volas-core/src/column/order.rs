@@ -5,18 +5,24 @@ use super::*;
 use super::fold::collect_with_spare;
 
 impl Column {
-    /// A contiguous `[start, end)` slice (a fresh buffer, admitting string bytes).
+    /// A contiguous `[start, end)` slice (a fresh buffer, admitting and reserving fallibly).
     pub fn slice(&self, start: usize, end: usize) -> Result<Column> {
         Ok(match self {
-            Column { data: ColumnData::F64(v) } => Column { data: ColumnData::F64(v.slice(start, end)) },
-            Column { data: ColumnData::F32(v) } => Column { data: ColumnData::F32(v.slice(start, end)) },
+            Column { data: ColumnData::F64(v) } => Column { data: ColumnData::F64(v.slice(start, end)?) },
+            Column { data: ColumnData::F32(v) } => Column { data: ColumnData::F32(v.slice(start, end)?) },
             Column { data: ColumnData::Bool(v, val) } => {
-                Column::bool_masked(v[start..end].to_vec(), val.slice(start, end))
+                Column { data: ColumnData::Bool(v.slice(start, end)?, val.slice(start, end)?) }
             }
-            Column { data: ColumnData::I64(v, val) } => Column::i64_masked(v[start..end].to_vec(), val.slice(start, end)),
-            Column { data: ColumnData::I32(v, val) } => Column::i32_masked(v[start..end].to_vec(), val.slice(start, end)),
-            Column { data: ColumnData::Str(v, val) } => Column { data: ColumnData::Str(v.slice(start, end)?, val.slice(start, end)) },
-            Column { data: ColumnData::Datetime(v) } => Column::datetime(v[start..end].to_vec()),
+            Column { data: ColumnData::I64(v, val) } => {
+                Column { data: ColumnData::I64(v.slice(start, end)?, val.slice(start, end)?) }
+            }
+            Column { data: ColumnData::I32(v, val) } => {
+                Column { data: ColumnData::I32(v.slice(start, end)?, val.slice(start, end)?) }
+            }
+            Column { data: ColumnData::Str(v, val) } => {
+                Column { data: ColumnData::Str(v.slice(start, end)?, val.slice(start, end)?) }
+            }
+            Column { data: ColumnData::Datetime(v) } => Column { data: ColumnData::Datetime(v.slice(start, end)?) },
         })
     }
 
@@ -24,21 +30,32 @@ impl Column {
     /// the next append cycle. Other dtypes already have ordinary owned slices.
     pub(crate) fn slice_with_spare(&self, start: usize, end: usize, spare: usize) -> Result<Column> {
         match self {
-            Column { data: ColumnData::F64(v) } => Ok(Column { data: ColumnData::F64(v.slice_with_spare(start, end, spare)) }),
-            Column { data: ColumnData::F32(v) } => Ok(Column { data: ColumnData::F32(v.slice_with_spare(start, end, spare)) }),
+            Column { data: ColumnData::F64(v) } => Ok(Column { data: ColumnData::F64(v.slice_with_spare(start, end, spare)?) }),
+            Column { data: ColumnData::F32(v) } => Ok(Column { data: ColumnData::F32(v.slice_with_spare(start, end, spare)?) }),
             _ => self.slice(start, end),
         }
     }
 
-    /// Live compaction reuses unique bounded float allocations; other dtypes
-    /// retain their ordinary independent slicing semantics.
-    pub(crate) fn compact_range(&mut self, start: usize, end: usize, spare: usize) -> Result<()> {
-        match self {
-            Column { data: ColumnData::F64(v) } => v.compact_range(start, end, spare),
-            Column { data: ColumnData::F32(v) } => v.compact_range(start, end, spare),
-            _ => *self = self.slice(start, end)?,
+    /// Prepare the fallible half of compacting `[start, end)` with `spare` live float
+    /// capacity: `Ok(None)` when the column can shift in place without allocating
+    /// (committed by [`compact_in_place`](Self::compact_in_place)), or `Ok(Some(col))`
+    /// holding a freshly allocated replacement. Never mutates `self`.
+    pub(crate) fn prepare_compact(&self, start: usize, end: usize, spare: usize) -> Result<Option<Column>> {
+        if self.can_compact_in_place(start, end, spare) {
+            Ok(None)
+        } else {
+            self.slice_with_spare(start, end, spare).map(Some)
         }
-        Ok(())
+    }
+
+    /// Commit the allocation-free in-place half of compaction for a column where
+    /// [`prepare_compact`](Self::prepare_compact) returned `Ok(None)`.
+    pub(crate) fn compact_in_place(&mut self, start: usize, end: usize) {
+        match self {
+            Column { data: ColumnData::F64(v) } => v.compact_in_place(start, end),
+            Column { data: ColumnData::F32(v) } => v.compact_in_place(start, end),
+            _ => unreachable!("only float columns compact in place"), // LCOV_EXCL_LINE
+        }
     }
 
     /// Gather the given positions into a new column (fancy indexing).
@@ -52,26 +69,26 @@ impl Column {
     }
 
     pub(crate) fn gather(&self, rows: impl ExactSizeIterator<Item = usize> + Clone, spare: usize, bytes: usize) -> Result<Column> {
-        let validity = |val: &Validity| val.take_indices(rows.clone());
+        let validity = |val: &Validity| val.try_take_indices(rows.clone());
         Ok(match self {
-            Column { data: ColumnData::F64(v) } => Column::f64(collect_with_spare(rows.map(|i| v[i]), spare)),
-            Column { data: ColumnData::F32(v) } => Column::f32(collect_with_spare(rows.map(|i| v[i]), spare)),
+            Column { data: ColumnData::F64(v) } => Column::f64(collect_with_spare(rows.map(|i| v[i]), spare)?),
+            Column { data: ColumnData::F32(v) } => Column::f32(collect_with_spare(rows.map(|i| v[i]), spare)?),
             Column { data: ColumnData::Bool(v, val) } => {
-                let valid = validity(val);
-                Column::bool_masked(collect_with_spare(rows.map(|i| v[i]), spare), valid)
+                let valid = validity(val)?;
+                Column::bool_masked(collect_with_spare(rows.map(|i| v[i]), spare)?, valid)
             }
             Column { data: ColumnData::I64(v, val) } => {
-                let valid = validity(val);
-                Column::i64_masked(collect_with_spare(rows.map(|i| v[i]), spare), valid)
+                let valid = validity(val)?;
+                Column::i64_masked(collect_with_spare(rows.map(|i| v[i]), spare)?, valid)
             }
             Column { data: ColumnData::I32(v, val) } => {
-                let valid = validity(val);
-                Column::i32_masked(collect_with_spare(rows.map(|i| v[i]), spare), valid)
+                let valid = validity(val)?;
+                Column::i32_masked(collect_with_spare(rows.map(|i| v[i]), spare)?, valid)
             }
             // Gather straight into one contiguous `StrBuffer` (no intermediate
             // `Vec<String>`, so no per-cell allocation), admitting total bytes first.
             Column { data: ColumnData::Str(v, val) } => {
-                let valid = validity(val);
+                let valid = validity(val)?;
                 let size: u128 = rows.clone().map(|i| v.get(i).len() as u128).sum();
                 let (row_cap, data_cap) = if spare == 0 && bytes == 0 {
                     let exact_rows = rows.len();
@@ -110,7 +127,7 @@ impl Column {
                 for i in rows { builder.push(v.get(i)); }
                 Column { data: ColumnData::Str(builder.finish(), valid) }
             }
-            Column { data: ColumnData::Datetime(v) } => Column::datetime(collect_with_spare(rows.map(|i| v[i]), spare)),
+            Column { data: ColumnData::Datetime(v) } => Column::datetime(collect_with_spare(rows.map(|i| v[i]), spare)?),
         })
     }
 

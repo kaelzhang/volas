@@ -55,6 +55,18 @@ pub fn dtype_storage_bytes(dtype: DType, len: usize) -> u128 {
     }
 }
 
+#[inline]
+pub(crate) fn na_storage_bytes(dtype: DType, len: usize) -> u128 {
+    let base = match dtype {
+        DType::Utf8 => ((len as u128).saturating_add(1)).saturating_mul(std::mem::size_of::<i64>() as u128),
+        _ => dtype_storage_bytes(dtype, len),
+    };
+    base.saturating_add(validity_bytes(
+        len,
+        len > 0 && matches!(dtype, DType::I64 | DType::I32 | DType::Bool | DType::Utf8),
+    ))
+}
+
 /// Sum materialized bytes across `cols`, deduplicating repeated `Arc`-shared
 /// columns with a tiny stack cache so wide shared frames run in O(unique columns).
 pub fn sum_column_bytes<'a>(
@@ -127,6 +139,37 @@ impl Column {
             ColumnData::Str(b, v) => b.slice_bytes(start, end).saturating_add(validity_bytes(count, v.has_nulls())),
             _ => dtype_storage_bytes(self.dtype(), count)
                 .saturating_add(validity_bytes(count, self.validity().is_some_and(Validity::has_nulls))),
+        }
+    }
+
+    /// Exact byte footprint of materializing `[start, end)` with `spare` live float capacity.
+    #[inline]
+    pub fn slice_with_spare_bytes(&self, start: usize, end: usize, spare: usize) -> u128 {
+        let count = end - start;
+        match &self.data {
+            ColumnData::F64(_) => ((count as u128).saturating_add(spare as u128)).saturating_mul(8),
+            ColumnData::F32(_) => ((count as u128).saturating_add(spare as u128)).saturating_mul(4),
+            _ => self.slice_bytes(start, end),
+        }
+    }
+
+    /// Whether live compaction can shift `[start, end)` in place without allocating.
+    #[inline]
+    pub(crate) fn can_compact_in_place(&self, start: usize, end: usize, spare: usize) -> bool {
+        match &self.data {
+            ColumnData::F64(v) => v.can_compact_in_place(start, end, spare),
+            ColumnData::F32(v) => v.can_compact_in_place(start, end, spare),
+            _ => false,
+        }
+    }
+
+    /// Exact new bytes allocated by compacting `[start, end)` with `spare` live float capacity.
+    #[inline]
+    pub(crate) fn compact_range_bytes(&self, start: usize, end: usize, spare: usize) -> u128 {
+        if self.can_compact_in_place(start, end, spare) {
+            0
+        } else {
+            self.slice_with_spare_bytes(start, end, spare)
         }
     }
 

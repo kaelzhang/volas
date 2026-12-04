@@ -372,16 +372,20 @@ impl PyDataFrame {
     fn compact(&mut self, keep: usize) -> PyResult<()> {
         let h = self.inner.height();
         debug_assert!(keep < h);
+        self.inner.admit_compact_tail_bytes(keep).map_err(pyerr)?;
         let origin = self.inner.origin();
         let head = origin + (h - keep); // the absolute position of the first kept row
-        for (name, resume, since) in self.inner.carried_histories() {
+        let carried = self.inner.carried_histories();
+        let mut updates = Vec::with_capacity(carried.len());
+        for (name, resume, since) in carried {
             if since >= head {
                 continue; // its history starts in the kept rows
             }
             // the last row before the kept rows whose operands the kept rows recompute
             let end = head + resume - origin; // frame rows the checkpoint covers
             let at = origin + end - 1;
-            if self.inner.promote_computed_pending(&name, at) {
+            if self.inner.has_computed_pending(&name, at) {
+                updates.push((name, volas_core::CompactionCheckpoint::PromotePending { at }));
                 continue; // the refresh already captured this immutable boundary
             }
             let directive = std::sync::Arc::clone(
@@ -407,9 +411,11 @@ impl PyDataFrame {
                     .cloned()
                     .or_else(|| volas_directive::execute(frame, node).err())
             });
-            self.inner.set_computed_checkpoint(&name, checkpoint);
+            updates.push((name, volas_core::CompactionCheckpoint::Set(checkpoint)));
         }
-        self.inner.compact_tail(keep, &Replayer).map_err(pyerr)
+        self.inner
+            .compact_tail_with_checkpoints(keep, &Replayer, updates)
+            .map_err(pyerr)
     }
 
     /// A recursion the frame carries in a state whose history started before the frame's
@@ -442,5 +448,132 @@ impl PyDataFrame {
             });
             self.inner.set_computed_checkpoint(&name, cp.ok_or(None));
         }
+    }
+}
+
+#[cfg(test)]
+mod compact_atomicity_tests {
+    use pyo3::exceptions::PyMemoryError;
+    use pyo3::prelude::*;
+    use volas_core::{host_memory, Checkpoint, Column, DataFrame};
+
+    use super::*;
+
+    #[test]
+    fn compact_failure_leaves_checkpoints_and_pending_unchanged() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let cell_len = 16_000_000usize;
+            let ncols = (host_memory() / (cell_len as u64 * 4) + 2) as usize;
+            let big = "a".repeat(cell_len);
+            let shared = Column::str(vec![
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                big.clone(),
+                big.clone(),
+                big.clone(),
+                big,
+            ]);
+            let mut names = Vec::with_capacity(ncols + 1);
+            let mut cols = Vec::with_capacity(ncols + 1);
+            names.push("close".to_string());
+            cols.push(Column::f64((1..=8).map(|i| i as f64).collect()));
+            for i in 0..ncols {
+                names.push(format!("s{i}"));
+                cols.push(shared.clone());
+            }
+            let inner = DataFrame::new(names, cols, None).unwrap();
+            let mut pf = PyDataFrame::plain(inner).unwrap();
+            pf.window = Some(WindowState::new(2, 2).unwrap());
+
+            for text in ["ema:3", "ema:4"] {
+                let parsed = parse(text).unwrap();
+                let bound = PyDataFrame::bind(&pf.inner, &parsed, text).unwrap();
+                let canonical = stringify(&bound);
+                assert_eq!(canonical, text);
+                let node = std::sync::Arc::new(bound);
+                pf.cache_new(&canonical, &node).unwrap();
+                pf.window.as_mut().unwrap().declared.push(canonical);
+            }
+
+            let old_ema3 = Checkpoint::with_state(1, vec![1.0]);
+            let pending_ema3 = Checkpoint::with_state(3, vec![3.0]);
+            let old_ema4 = Checkpoint::with_state(1, vec![10.0]);
+            pf.inner.set_computed_checkpoint("ema:3", Ok(old_ema3.clone()));
+            pf.inner.set_computed_pending("ema:3", Some(pending_ema3));
+            pf.inner.set_computed_checkpoint("ema:4", Ok(old_ema4.clone()));
+            assert!(pf.inner.has_computed_pending("ema:3", 3));
+            assert_eq!(pf.inner.computed_checkpoint("ema:3"), Some(&old_ema3));
+            assert_eq!(pf.inner.computed_checkpoint("ema:4"), Some(&old_ema4));
+
+            let err = pf.compact(4).unwrap_err();
+            assert!(err.is_instance_of::<PyMemoryError>(py), "expected MemoryError, got {err}");
+            assert_eq!(pf.inner.height(), 8);
+            assert_eq!(pf.inner.origin(), 0);
+            assert!(
+                pf.inner.has_computed_pending("ema:3", 3),
+                "pending checkpoint was consumed before compact_tail succeeded"
+            );
+            assert_eq!(
+                pf.inner.computed_checkpoint("ema:3"),
+                Some(&old_ema3),
+                "ema:3 checkpoint was overwritten before compact_tail succeeded"
+            );
+            assert_eq!(
+                pf.inner.computed_checkpoint("ema:4"),
+                Some(&old_ema4),
+                "ema:4 checkpoint was overwritten before compact_tail succeeded"
+            );
+
+            // Second case: kept slice [10..16] is empty strings (passes early admission so
+            // `compact` stages both PromotePending and Set updates), while lead [6..10] for
+            // `ma:5` exceeds host RAM and fails inside `compact_tail_with_checkpoints`.
+            let lead_ncols = (host_memory() / cell_len as u64 + 2) as usize;
+            let lead_big = "b".repeat(cell_len);
+            let mut lead_cells = vec![String::new(); 16];
+            lead_cells[9] = lead_big;
+            let lead_shared = Column::str(lead_cells);
+            let mut lnames = Vec::with_capacity(lead_ncols + 1);
+            let mut lcols = Vec::with_capacity(lead_ncols + 1);
+            lnames.push("close".to_string());
+            lcols.push(Column::f64((1..=16).map(|i| i as f64).collect()));
+            for i in 0..lead_ncols {
+                lnames.push(format!("s{i}"));
+                lcols.push(lead_shared.clone());
+            }
+            let mut lpf = PyDataFrame::plain(DataFrame::new(lnames, lcols, None).unwrap()).unwrap();
+            lpf.window = Some(WindowState::new(2, 4).unwrap());
+            for text in ["ma:5", "ema:3", "ema:4"] {
+                let parsed = parse(text).unwrap();
+                let bound = PyDataFrame::bind(&lpf.inner, &parsed, text).unwrap();
+                let canonical = stringify(&bound);
+                assert_eq!(canonical, text);
+                let node = std::sync::Arc::new(bound);
+                lpf.cache_new(&canonical, &node).unwrap();
+                lpf.window.as_mut().unwrap().declared.push(canonical);
+            }
+            let old_l3 = volas_directive::checkpoint_at(&lpf.inner, "ema:3", 4).unwrap();
+            let pending_l3 = volas_directive::checkpoint_at(&lpf.inner, "ema:3", 9).unwrap();
+            let old_l4 = volas_directive::checkpoint_at(&lpf.inner, "ema:4", 4).unwrap();
+            lpf.inner.set_computed_checkpoint("ema:3", Ok(old_l3.clone()));
+            lpf.inner.set_computed_pending("ema:3", Some(pending_l3));
+            lpf.inner.set_computed_checkpoint("ema:4", Ok(old_l4.clone()));
+            assert!(lpf.inner.has_computed_pending("ema:3", 9));
+            assert_eq!(lpf.inner.computed_checkpoint("ema:3"), Some(&old_l3));
+            assert_eq!(lpf.inner.computed_checkpoint("ema:4"), Some(&old_l4));
+
+            let err = lpf.compact(6).unwrap_err();
+            assert!(err.is_instance_of::<PyMemoryError>(py), "expected MemoryError, got {err}");
+            assert_eq!(lpf.inner.height(), 16);
+            assert_eq!(lpf.inner.origin(), 0);
+            assert!(
+                lpf.inner.has_computed_pending("ema:3", 9),
+                "pending checkpoint was consumed before lead-checked compaction succeeded"
+            );
+            assert_eq!(lpf.inner.computed_checkpoint("ema:3"), Some(&old_l3));
+            assert_eq!(lpf.inner.computed_checkpoint("ema:4"), Some(&old_l4));
+        });
     }
 }
