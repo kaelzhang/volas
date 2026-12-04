@@ -1,10 +1,11 @@
 //! The two recursive price averages used only by the percentage oscillator.
 //! Standalone and period-bank MAs still publish values in their own price units.
 
+use volas_numeric::ieee::near_decay;
 use crate::pass::StateSink;
-use crate::range::decay::{DecayScale, Magnitude, near_decay};
+use volas_numeric::scale::{ScalePower, Magnitude};
 use crate::raw::indicators::hilbert::{
-    MAMA_LOOKBACK, MAMA_STATE_LEN, mama_admits_scaled, mama_seed_scaled, mama_step_one_scaled,
+    MAMA_LOOKBACK, MAMA_STATE_LEN, mama_decay_scale, mama_seed_scaled, mama_step_one_scaled,
 };
 use super::{MaKind, MaStage, RecursiveKind};
 use super::super::kama::{KAMA_STATE, kama_seed_scaled, kama_step_one_scaled};
@@ -43,7 +44,8 @@ impl RecursivePpo {
             {
                 return Some(self.wide_pass(data, origin, states));
             }
-            states.compose(data.len(), &[&f, &s], 2, |_, out| out.extend([0.0, 0.0]));
+            let scales = self.scale_words();
+            states.compose(data.len(), &[&f, &s], scales, |_, out| out.extend(std::iter::repeat_n(0.0, scales)));
             percent_oscillator_in_place(&mut fast, &slow, bounded);
             Some(fast)
         })();
@@ -77,13 +79,17 @@ impl RecursivePpo {
     fn initial(self, rows: usize, origin: usize) -> Option<Vec<f64>> {
         let mut state = self.fast.initial(rows, origin)?;
         state.extend(self.slow.initial(rows, origin)?);
-        state.extend([0.0, 0.0]);
+        state.resize(self.state_len(), 0.0);
         Some(state)
     }
 
     /// Exact word length of a persisted recursive PPO state.
     pub fn state_len(self) -> usize {
-        self.fast.state_len().saturating_add(self.slow.state_len()).saturating_add(2)
+        self.fast.state_len().saturating_add(self.slow.state_len()).saturating_add(self.scale_words())
+    }
+
+    fn scale_words(self) -> usize {
+        usize::from(!has_own_scale(self.fast)) + usize::from(!has_own_scale(self.slow))
     }
 
     /// Admit both stage layouts and the scale words of a persisted PPO state.
@@ -93,13 +99,21 @@ impl RecursivePpo {
         })
     }
 
-    fn parts(self, state: &[f64]) -> Option<(&[f64], &[f64], [DecayScale; 2])> {
+    fn parts(self, state: &[f64]) -> Option<(&[f64], &[f64], [ScalePower; 2])> {
         let lf = self.fast.state_len();
         let ls = self.slow.state_len();
         let (fast, rest) = state.split_at_checked(lf)?;
         let (slow, scales) = rest.split_at_checked(ls)?;
-        let &[f, s] = scales else { return None; };
-        Some((fast, slow, [DecayScale::decode(f)?, DecayScale::decode(s)?]))
+        if scales.len() != self.scale_words() { return None; }
+        let mut scales = scales.iter().copied();
+        let mut scale = |stage, state: &[f64]| {
+            if has_own_scale(stage) {
+                mama_decay_scale(&state[1..1 + MAMA_STATE_LEN])
+            } else {
+                ScalePower::decode(scales.next()?)
+            }
+        };
+        Some((fast, slow, [scale(self.fast, fast)?, scale(self.slow, slow)?]))
     }
 
     /// Continue one row, including both the price stages and their output ratio.
@@ -109,7 +123,7 @@ impl RecursivePpo {
         if next.len() != state.len() { return None; }
         let (n_fast, rest) = next.split_at_mut(fast.len());
         let (n_slow, next_scales) = rest.split_at_mut(slow.len());
-        let mut run_slow = |fast_val: f64, f_scale: DecayScale| {
+        let mut run_slow = |fast_val: f64, f_scale: ScalePower| {
             let (slow_val, _, s_scale, _) = advance(self.slow, row, input, slow, s, n_slow, None)?;
             Some((fast_val, slow_val, f_scale, s_scale))
         };
@@ -119,31 +133,37 @@ impl RecursivePpo {
         } else {
             read(fast_val, slow_val, f, s)
         };
-        next_scales.copy_from_slice(&[f.word(), s.word()]);
+        let mut next_scales = next_scales.iter_mut();
+        for (stage, scale) in [(self.fast, f), (self.slow, s)] {
+            if !has_own_scale(stage) { *next_scales.next()? = scale.encode(); }
+        }
         Some(value)
     }
 }
 
-type After<'a> = Option<&'a mut dyn FnMut(f64, DecayScale) -> Option<(f64, f64, DecayScale, DecayScale)>>;
+type After<'a> = Option<&'a mut dyn FnMut(f64, ScalePower) -> Option<(f64, f64, ScalePower, ScalePower)>>;
 
 #[inline(always)]
-fn finish(value: f64, scale: DecayScale, after: After<'_>) -> Option<(f64, f64, DecayScale, DecayScale)> {
+fn finish(value: f64, scale: ScalePower, after: After<'_>) -> Option<(f64, f64, ScalePower, ScalePower)> {
     match after {
         Some(f) => f(value, scale),
         None => Some((value, 0.0, scale, scale)),
     }
 }
 
-fn admits_stage(stage: MaStage, state: &[f64], scale: DecayScale) -> bool {
-    if !stage.admits_chained(state) { return false; }
-    if stage.period == 1 { return scale == DecayScale::PLAIN; }
+fn has_own_scale(stage: MaStage) -> bool {
+    matches!(stage.kind, MaKind::Recursive(RecursiveKind::Mama))
+}
+
+fn admits_stage(stage: MaStage, state: &[f64], scale: ScalePower) -> bool {
+    if !scale.is_decay() || !stage.admits_chained(state) { return false; }
+    if stage.period == 1 { return scale == ScalePower::PLAIN; }
     match stage.kind {
-        MaKind::Recursive(RecursiveKind::Kama) if scale != DecayScale::PLAIN => {
+        MaKind::Recursive(RecursiveKind::Kama) if scale != ScalePower::PLAIN => {
             RecursiveKind::Kama.seen(stage.period, state[0]) == Some(RecursiveKind::Kama.seed_len(stage.period))
         }
-        MaKind::Recursive(RecursiveKind::Mama) if scale != DecayScale::PLAIN => {
-            let seeded = RecursiveKind::Mama.seen(stage.period, state[0]) == Some(MAMA_LOOKBACK + 1);
-            seeded && mama_admits_scaled(&state[1..1 + MAMA_STATE_LEN], scale)
+        MaKind::Recursive(RecursiveKind::Mama) if scale != ScalePower::PLAIN => {
+            RecursiveKind::Mama.seen(stage.period, state[0]) == Some(MAMA_LOOKBACK + 1)
         }
         _ => true,
     }
@@ -151,9 +171,9 @@ fn admits_stage(stage: MaStage, state: &[f64], scale: DecayScale) -> bool {
 
 #[inline(never)]
 fn advance(
-    stage: MaStage, row: usize, input: f64, state: &[f64], scale: DecayScale, next: &mut [f64],
+    stage: MaStage, row: usize, input: f64, state: &[f64], scale: ScalePower, next: &mut [f64],
     after: After<'_>,
-) -> Option<(f64, f64, DecayScale, DecayScale)> {
+) -> Option<(f64, f64, ScalePower, ScalePower)> {
     let MaKind::Recursive(kind) = stage.kind else { return None; };
     if !admits_stage(stage, state, scale) {
         return None;
@@ -167,7 +187,7 @@ fn advance(
     if kind == RecursiveKind::Mama {
         return advance_mama(stage, row, input, state, scale, next, after);
     }
-    if scale == DecayScale::PLAIN && DecayScale::ordinary_input(input) {
+    if scale == ScalePower::PLAIN && ScalePower::ordinary_input(input) {
         return stage.step_then(row, |_| input, state, next, |value| finish(value, scale, after));
     }
     let count = kind.seen(stage.period, state[0])?;
@@ -189,9 +209,9 @@ fn advance(
 #[allow(clippy::too_many_arguments)]
 fn advance_scaled(
     stage: MaStage, row: usize, input: f64, count: usize,
-    state: &[f64], scale: DecayScale, desired: DecayScale, next: &mut [f64],
+    state: &[f64], scale: ScalePower, desired: ScalePower, next: &mut [f64],
     after: After<'_>,
-) -> Option<(f64, f64, DecayScale, DecayScale)> {
+) -> Option<(f64, f64, ScalePower, ScalePower)> {
     let MaKind::Recursive(kind) = stage.kind else { return None; };
     let mut converted = state.to_vec();
     let active_end = if count == kind.seed_len(stage.period) { 1 + kind.kernel_len() } else { converted.len() };
@@ -204,9 +224,9 @@ fn advance_scaled(
 
 #[inline(never)]
 fn advance_kama(
-    stage: MaStage, row: usize, input: f64, state: &[f64], scale: DecayScale, next: &mut [f64],
+    stage: MaStage, row: usize, input: f64, state: &[f64], scale: ScalePower, next: &mut [f64],
     after: After<'_>,
-) -> Option<(f64, f64, DecayScale, DecayScale)> {
+) -> Option<(f64, f64, ScalePower, ScalePower)> {
     let seed = RecursiveKind::Kama.seed_len(stage.period);
     let count = RecursiveKind::Kama.seen(stage.period, state[0])?;
     if crate::missing::is_missing(input) {
@@ -214,7 +234,7 @@ fn advance_kama(
         next.copy_from_slice(state);
         return Some(result);
     }
-    if count + 1 < seed || (scale == DecayScale::PLAIN && DecayScale::ordinary_input(input)) {
+    if count + 1 < seed || (scale == ScalePower::PLAIN && ScalePower::ordinary_input(input)) {
         return stage.step_then(row, |_| input, state, next, |value| finish(value, scale, after));
     }
     let head_len = 1 + KAMA_STATE;
@@ -236,9 +256,9 @@ fn advance_kama(
 
 #[inline(never)]
 fn advance_mama(
-    stage: MaStage, row: usize, input: f64, state: &[f64], scale: DecayScale, next: &mut [f64],
+    stage: MaStage, row: usize, input: f64, state: &[f64], scale: ScalePower, next: &mut [f64],
     after: After<'_>,
-) -> Option<(f64, f64, DecayScale, DecayScale)> {
+) -> Option<(f64, f64, ScalePower, ScalePower)> {
     let seed = MAMA_LOOKBACK + 1;
     let count = RecursiveKind::Mama.seen(stage.period, state[0])?;
     if crate::missing::is_missing(input) {
@@ -253,8 +273,8 @@ fn advance_mama(
     let (own, prior) = state.split_at(head_len);
     let mut staged = [0.0; 1 + MAMA_STATE_LEN];
     let (value, next_scale) = if count < seed {
-        if scale == DecayScale::PLAIN
-            && DecayScale::ordinary_input(input)
+        if scale == ScalePower::PLAIN
+            && ScalePower::ordinary_input(input)
             && !prior[2..].iter().copied().any(near_decay)
         {
             return stage.step_then(row, |_| input, state, next, |value| finish(value, scale, after));
@@ -264,13 +284,13 @@ fn advance_mama(
         prices[MAMA_LOOKBACK] = input;
         let kernel: &mut [f64; MAMA_STATE_LEN] = (&mut staged[1..]).try_into().unwrap();
         mama_seed_scaled(&prices, 0.5, 0.05, kernel)
-    } else if scale == DecayScale::PLAIN && DecayScale::ordinary_input(input) {
+    } else if scale == ScalePower::PLAIN && ScalePower::ordinary_input(input) {
         return stage.step_then(row, |_| input, state, next, |value| finish(value, scale, after));
     } else {
         let mut prices = [0.0; MAMA_LOOKBACK + 2];
         prices[..seed].copy_from_slice(&prior[1..]);
         prices[seed] = input;
-        mama_step_one_scaled(&prices, 0.5, 0.05, seed, &own[1..], scale, &mut staged[1..])?
+        mama_step_one_scaled(&prices, 0.5, 0.05, seed, &own[1..], &mut staged[1..])?
     };
     staged[0] = seed as f64;
     let result = finish(value, next_scale, after)?;
@@ -285,14 +305,14 @@ fn advance_mama(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn read_overshoot(
-    fast_stage: MaStage, n_fast: &[f64], fast: f64, f: DecayScale,
-    slow_stage: MaStage, n_slow: &[f64], slow: f64, s: DecayScale,
+    fast_stage: MaStage, n_fast: &[f64], fast: f64, f: ScalePower,
+    slow_stage: MaStage, n_slow: &[f64], slow: f64, s: ScalePower,
 ) -> Option<f64> {
     if fast.is_nan() || slow.is_nan() {
         return Some(f64::NAN);
     }
-    let wf = fast_stage.read_wide(n_fast, fast)? * f.wide(1.0);
-    let ws = slow_stage.read_wide(n_slow, slow)? * s.wide(1.0);
+    let wf = fast_stage.read_wide(n_fast, fast)? * f.to_wide(1.0);
+    let ws = slow_stage.read_wide(n_slow, slow)? * s.to_wide(1.0);
     if ws.is_zero() {
         return Some(0.0);
     }
@@ -300,17 +320,17 @@ fn read_overshoot(
 }
 
 #[inline]
-fn read(fast: f64, slow: f64, f: DecayScale, s: DecayScale) -> f64 {
+fn read(fast: f64, slow: f64, f: ScalePower, s: ScalePower) -> f64 {
     if f == s || !fast.is_finite() || !slow.is_finite() || slow == 0.0 {
         return percent_oscillator::<false>(fast, slow);
     }
-    let high = if f.word() > s.word() { f } else { s };
+    let high = if f.encode() > s.encode() { f } else { s };
     let numerator = high.convert(fast, f);
     let base = high.convert(slow, s);
     if numerator.is_finite() && base.is_finite() {
         percent_oscillator::<false>(numerator, base)
     } else {
-        ((f.wide(fast) / s.wide(slow)).value() - 1.0) * 100.0
+        ((f.to_wide(fast) / s.to_wide(slow)).value() - 1.0) * 100.0
     }
 }
 
@@ -333,16 +353,16 @@ mod tests {
 
     #[test]
     fn ppo_projects_a_denominator_below_the_numerator_units() {
-        let scale = DecayScale::decode(2048.0).unwrap();
-        assert_eq!(read(1.0, 1.0, DecayScale::PLAIN, scale), f64::INFINITY);
+        let scale = ScalePower::decode(2048.0).unwrap();
+        assert_eq!(read(1.0, 1.0, ScalePower::PLAIN, scale), f64::INFINITY);
     }
 
     #[test]
     fn ppo_preserves_subnormal_denominator_rounding_to_min_positive() {
-        let scale = DecayScale::decode(512.0).unwrap();
+        let scale = ScalePower::decode(512.0).unwrap();
         let fast = f64::MIN_POSITIVE - f64::from_bits(1);
         let slow = 2.0_f64.powi(-510) - 2.0_f64.powi(-563);
-        let got = read(fast, slow, DecayScale::PLAIN, scale);
+        let got = read(fast, slow, ScalePower::PLAIN, scale);
         let expected = ((2.0_f64.powi(-510) - 2.0_f64.powi(-562)) - slow) / slow * 100.0;
         assert_eq!(got.to_bits(), expected.to_bits());
     }

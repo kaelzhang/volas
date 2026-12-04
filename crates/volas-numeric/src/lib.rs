@@ -10,6 +10,7 @@ pub mod ieee;
 pub mod isa;
 pub mod moments;
 pub mod quotient;
+pub mod scale;
 pub mod wide;
 
 mod partials;

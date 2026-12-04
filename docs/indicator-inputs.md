@@ -402,7 +402,9 @@ every magnitude a float holds, on every path:
     the ratio;
   - ATR fits the true ranges before accumulating its seed. If the average itself
     exceeds float64, Wilder smoothing keeps the scaled value until it fits again.
-    NATR, Keltner bands and Keltner width read that value before rounding.
+    ATR keeps decaying values in binary units through subnormal seed and update
+    arithmetic. NATR, Keltner bands, Keltner width and Supertrend read the
+    carried ATR before rounding.
     Keltner width also defers overflow of twice its finite multiplier until
     after the ratio is formed;
   - the directional family (`plus_dm`, `minus_dm`, `plus_di`, `minus_di`, DX,
@@ -451,7 +453,9 @@ every magnitude a float holds, on every path:
     MA types (1, 3, 4, 6, 7 or 8), and NATR retain the scale of decaying averages
     before taking a ratio. A cascade switches to a shared binary scale
     before subnormal rounding. Independent averages can keep different
-    scales until the ratio is formed. Cached and pickled continuations
+    scales until the ratio is formed. A composed KAMA signal keeps its price
+    differences in their original units when the average needs to change scale.
+    Cached and pickled continuations
     carry those scales. The Rust `natr_resume` and `kcw_resume` families
     use the states from `natr_final_state` and `kcw_final_state`.
   - BRAR and Relative Vigor retain exponents through the window's weighted

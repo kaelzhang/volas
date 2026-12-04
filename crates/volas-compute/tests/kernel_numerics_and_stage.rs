@@ -35,7 +35,7 @@ fn atr_state_rejects_positive_infinity() {
     assert!(!raw::atr_state_admits(&bad));
     assert!(!raw::natr_state_admits(&[f64::INFINITY, 0.0]));
     assert!(!raw::kcw_state_admits(&[f64::INFINITY, 0.0, 12.0, 0.0]));
-    assert!(!raw::keltner_band_state_admits(&[12.0, f64::INFINITY]));
+    assert!(!raw::keltner_band_state_admits(&[12.0, f64::INFINITY, 0.0]));
     let mut out = Vec::new();
     assert!(raw::atr_resume(&high, &low, &close, 2, 4, &bad, &mut out).is_none());
     assert!(out.is_empty());

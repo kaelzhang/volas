@@ -1,7 +1,7 @@
 //! The per-bar terms of the running volume trends (PVT, NVI / PVI): relative price
 //! changes, formed in range where finite prices overflow their difference.
 
-use crate::range::Total;
+use volas_numeric::scale::Total;
 use volas_numeric::algebra::{ratio_product, relative_change, relative_change_rounded};
 
 /// Add PVT's flow at the running total's scale. If the relative change itself
@@ -27,7 +27,7 @@ pub(super) fn pvt_add(total: &mut Total, close: f64, prev: f64, volume: f64) {
 fn pvt_change_wide(close: f64, prev: f64) -> f64 {
     // A zero prior retains the flow's IEEE result in the carried units.
     if prev == 0.0 {
-        crate::range::widened([close, prev], 0, |[c, p]| relative_change_rounded(c, p))
+        volas_numeric::scale::widened([close, prev], 0, |[c, p]| relative_change_rounded(c, p))
     } else {
         relative_change(close, prev)
     }

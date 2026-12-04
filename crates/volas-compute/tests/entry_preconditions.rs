@@ -147,7 +147,7 @@ fn a_resume_declines_a_state_of_another_length() {
         ("adxr", 9, Box::new(|s, o| pubd::adxr_resume(h, l, c, 5, from, s, o))),
         ("sar", 6, Box::new(|s, o| pubd::sar_resume(h, l, 0.02, 0.2, from, s, o))),
         ("sarext", 7, Box::new(|s, o| pubd::sarext_resume(h, l, 0.0, 0.02, 0.02, 0.2, 0.02, 0.02, 0.2, from, s, o))),
-        ("supertrend", 5, Box::new(|s, o| pubd::supertrend_resume(h, l, c, 5, 3.0, false, from, s, o))),
+        ("supertrend", 6, Box::new(|s, o| pubd::supertrend_resume(h, l, c, 5, 3.0, false, from, s, o))),
     ];
     // a state of the kernel's own length is still declined where a resume has no prior bar
     let mut out = Vec::new();
@@ -161,6 +161,10 @@ fn a_resume_declines_a_state_of_another_length() {
                 match *name {
                     "trix" => state[3] = 0.0,
                     "asi" | "efi" => state[1] = 0.0,
+                    "ad" | "obv" | "pvt" | "wad" | "plus_dm" | "minus_dm" => state[1] = -64.0,
+                    "adosc" | "macd_signal" | "plus_di" | "minus_di" | "dx" | "adx" | "adxr" => state[3] = -64.0,
+                    "tsi" => state[4] = -64.0,
+                    "supertrend" => state[5] = 0.0,
                     _ => {}
                 }
             }

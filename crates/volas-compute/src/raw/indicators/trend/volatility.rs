@@ -3,6 +3,9 @@
 use crate::missing;
 use crate::range;
 use crate::raw::smoothing;
+use volas_numeric::ieee::near_decay;
+use volas_numeric::scale::{Magnitude, ScalePower, ScaledState, lower, raise, widened};
+use volas_numeric::wide::Wide;
 
 /// True Range (TA-Lib TRANGE): [`tr_at`] at every row; row 0 has no prior close, so
 /// it has no TR (NaN).
@@ -58,10 +61,10 @@ fn atr_fold_with<const BOUNDED: bool>(
     }
     let average = smoothing::Wilder::new(period);
     let step = |value: Atr, reads| {
-        if BOUNDED { Atr(average.plain(value.0, tr_value(reads))) } else { value.step(average, reads) }
+        if BOUNDED { Atr::plain(average.plain(value.stored(), tr_value(reads))) } else { value.step(average, reads) }
     };
     if average.is_identity() {
-        let mut value = Atr(f64::NAN);
+        let mut value = Atr::plain(f64::NAN);
         for i in 1..n {
             value = step(value, [high[i], low[i], close[i - 1]]);
             row(i, value);
@@ -72,17 +75,66 @@ fn atr_fold_with<const BOUNDED: bool>(
     for i in 1..=period {
         value += if BOUNDED { tr_at_complete(high, low, close, i) } else { tr_at_aligned(high, low, close, i) };
     }
-    let mut value = if !BOUNDED && value.is_infinite() {
+    let value = if !BOUNDED && value.is_infinite() {
         atr_seed_wide(high, low, close, period)
+    } else if near_decay(value) {
+        atr_seed_small(value, period)
     } else {
-        Atr(value / period as f64)
+        Atr::plain(value / period as f64)
     };
     row(period, value);
-    for i in period + 1..n {
-        value = step(value, [high[i], low[i], close[i - 1]]);
-        row(i, value);
+    Some(atr_walk::<BOUNDED>([high, low, close], period + 1, average, value, row))
+}
+
+/// A nonnegative Wilder average retains at least half its value each step.
+/// Prove the decay floor stays out of reach for a whole span before running
+/// its original loop. Overflow and missing values still use the raw rules.
+#[inline]
+fn atr_walk<const BOUNDED: bool>(
+    [high, low, close]: [&[f64]; 3], mut start: usize, average: smoothing::Wilder,
+    mut value: Atr, mut read: impl FnMut(usize, Atr),
+) -> Atr {
+    while start < close.len() {
+        let end = close.len().min(start.saturating_add(ScalePower::SPAN));
+        if !average.is_identity() && value.plain_span() {
+            let mut plain = value.stored();
+            let mut next_row = start;
+            let bars = high[start..end].iter().zip(&low[start..end]).zip(&close[start - 1..end - 1]);
+            for (offset, ((&high, &low), &prior)) in bars.enumerate() {
+                let reads = [high, low, prior];
+                let tr = tr_value(reads);
+                let tr = if BOUNDED { tr } else { missing::term(&reads, tr) };
+                let next = average.plain(plain, tr);
+                if !BOUNDED && next.is_infinite() {
+                    break;
+                }
+                plain = next;
+                read(start + offset, Atr::plain(plain));
+                next_row = start + offset + 1;
+            }
+            value = Atr::plain(plain);
+            if next_row < end {
+                value = atr_decay_span([high, low, close], next_row..end, average, value, &mut read);
+            }
+        } else {
+            value = atr_decay_span([high, low, close], start..end, average, value, &mut read);
+        }
+        start = end;
     }
-    Some(value)
+    value
+}
+
+#[cold]
+#[inline(never)]
+fn atr_decay_span(
+    [high, low, close]: [&[f64]; 3], rows: std::ops::Range<usize>,
+    average: smoothing::Wilder, mut value: Atr, read: &mut impl FnMut(usize, Atr),
+) -> Atr {
+    for row in rows {
+        value = value.step(average, [high[row], low[row], close[row - 1]]);
+        read(row, value);
+    }
+    value
 }
 
 /// Average True Range — TA-Lib semantics: SMA-seeded Wilder smoothing of TR (the
@@ -104,7 +156,7 @@ pub fn atr_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded
     if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     // Even a usize-sized sum of differences of bounded prices fits in f64.
     let mut out = vec![f64::NAN; high.len()];
-    atr_fold_with::<true>(high, low, close, period, |i, value| out[i] = value.0);
+    atr_fold_with::<true>(high, low, close, period, |i, value| out[i] = value.value());
     out
 }
 
@@ -123,94 +175,139 @@ fn atr_seed_wide(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Atr
     Atr::from_lowered(sum.mean(period as f64))
 }
 
-/// True range is nonnegative. Negative words carry a range that is larger than
-/// f64::MAX, scaled by 2⁻⁶⁴. Keeping the scale until projection lets NATR and
-/// Keltner read the range and lets a later Wilder step return to ordinary f64.
+/// Lift a small sum before dividing it. The sum's original evaluation order
+/// is unchanged, and a true zero seeds in ordinary units.
+#[cold]
+#[inline(never)]
+fn atr_seed_small(sum: f64, period: usize) -> Atr {
+    let scale = ScalePower::PLAIN.for_step(Magnitude::ZERO, Magnitude::of(sum));
+    Atr(ScaledState::scaled([scale.input(sum) / period as f64], scale))
+}
+
+/// The shared ATR recurrence and its projection-specific reads.
 #[derive(Clone, Copy)]
-pub(crate) struct Atr(pub(crate) f64);
+pub(crate) struct Atr(ScaledState<1>);
+
+pub(crate) const ATR_WORDS: usize = ScaledState::<1>::WORDS;
 
 impl Atr {
-    pub(crate) fn from_state_in<const COMPLETE: bool>(word: f64) -> Option<Self> {
-        if !word.is_finite() {
-            return (!COMPLETE && word.is_nan()).then_some(Self(word));
+    pub(crate) fn from_state_in<const COMPLETE: bool>(state: &[f64]) -> Option<Self> {
+        if state.len() != ATR_WORDS { return None; }
+        let data = ScaledState::<1>::from_nonneg_state_in::<COMPLETE>(state)?;
+        let [word] = data.words();
+        let scale = data.scale();
+        if word.is_infinite()
+            || (scale == ScalePower::LOWERED && !(word <= 2.0 * lower(f64::MAX) && raise(word).is_infinite()))
+            || (scale != ScalePower::LOWERED && !scale.is_decay())
+        {
+            return None;
         }
-        if word < 0.0 {
-            let scaled = -word;
-            if scaled > 2.0 * range::lower(f64::MAX) || range::raise(scaled).is_finite() {
-                return None;
-            }
-        }
-        Some(Self(word))
+        Some(Self(data))
+    }
+
+    #[inline(always)]
+    fn plain(value: f64) -> Self {
+        Self(ScaledState::plain([value]))
     }
 
     #[inline(always)]
     fn from_lowered(lowered: f64) -> Self {
-        let value = range::raise(lowered);
-        Self(if value.is_infinite() { -lowered } else { value })
+        let value = raise(lowered);
+        if value.is_infinite() {
+            Self(ScaledState::scaled([lowered], ScalePower::LOWERED))
+        } else {
+            Self::plain(value)
+        }
+    }
+
+    #[inline(always)]
+    fn scale(self) -> ScalePower {
+        self.0.scale()
+    }
+
+    #[inline(always)]
+    fn stored(self) -> f64 {
+        self.0.words()[0]
     }
 
     #[inline(always)]
     fn value(self) -> f64 {
-        if self.0 < 0.0 { f64::INFINITY } else { self.0 }
+        self.scale().unscale(self.stored())
     }
 
-    /// Read a degree-one expression at the ATR's carried price scale.
-    #[inline(always)]
-    fn read_band(self, basis: f64, read: impl Fn(f64, f64) -> f64) -> f64 {
-        if self.0 < 0.0 {
-            range::raise(read(-self.0, range::lower(basis)))
-        } else {
-            read(self.0, basis)
-        }
+    fn wide(self) -> Wide {
+        self.scale().to_wide(self.stored())
+    }
+
+    pub(crate) fn words(self) -> [f64; ATR_WORDS] {
+        [self.stored(), self.scale().encode()]
     }
 
     /// Read a ratio before the ATR is rounded. If lowering would lose bits of the
     /// divisor, keep its exponent and the factor's power-of-two scale separate.
     #[inline]
     fn read_ratio(self, divisor: f64, factor: [f64; 2], read: impl Fn(f64, f64) -> f64) -> f64 {
-        if self.0 < 0.0 {
+        if self.scale() == ScalePower::LOWERED {
             self.read_ratio_wide(divisor, factor, read)
         } else {
-            read(self.0, divisor)
+            read(self.stored(), divisor)
         }
     }
 
     #[cold]
     #[inline(never)]
     fn read_ratio_wide(self, divisor: f64, [factor, scale]: [f64; 2], read: impl Fn(f64, f64) -> f64) -> f64 {
-        let lowered = range::lower(divisor);
+        let lowered = lower(divisor);
         if divisor == 0.0 || !divisor.is_finite() || !factor.is_finite() || lowered.is_normal() {
-            read(-self.0, lowered)
+            read(self.stored(), lowered)
         } else {
-            volas_numeric::algebra::scaled_ratio_product(-self.0, divisor, factor, 1.0, range::raise(scale))
+            volas_numeric::algebra::scaled_ratio_product(self.stored(), divisor, factor, 1.0, raise(scale))
         }
+    }
+
+    #[inline]
+    fn plain_span(self) -> bool {
+        self.scale().is_plain() && ScalePower::within_span(self.stored())
     }
 
     #[inline(always)]
     fn step(self, average: smoothing::Wilder, reads: [f64; 3]) -> Self {
         let tr = missing::term(&reads, tr_value(reads));
-        let next = average.plain(self.0, tr);
-        if (self.0 < 0.0) | next.is_infinite() {
-            self.step_wide(average, reads, tr)
+        let next = average.plain(self.stored(), tr);
+        if !self.scale().is_plain() || next.is_infinite() || near_decay(next)
+            || (next == 0.0 && near_decay(tr))
+        {
+            self.step_scaled(average, reads, tr)
         } else {
-            Self(next)
+            Self::plain(next)
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn step_wide(self, average: smoothing::Wilder, reads: [f64; 3], tr: f64) -> Self {
+    fn step_scaled(self, average: smoothing::Wilder, reads: [f64; 3], tr: f64) -> Self {
+        let from = self.scale();
+        let retained = if average.is_identity() { Magnitude::ZERO } else { Magnitude::of(self.stored()) };
         if average.is_identity() && !tr.is_infinite() {
-            return Self(tr);
+            let scale = ScalePower::PLAIN.for_step(retained, Magnitude::of(tr));
+            return Self(ScaledState::scaled([scale.input(tr)], scale));
         }
-        let prev = if self.0 < 0.0 { -self.0 } else { range::lower(self.0) };
+        if from != ScalePower::LOWERED && tr.is_finite() {
+            let desired = from.for_step(retained, Magnitude::of(tr));
+            let prev = desired.convert(self.stored(), from);
+            let next = average.plain(prev, desired.input(tr));
+            if !next.is_infinite() {
+                return Self(ScaledState::scaled([next], desired));
+            }
+        }
+        let prev = ScalePower::LOWERED.convert(self.stored(), from);
         Self::from_lowered(average.step(prev, tr_lowered(reads)))
     }
 }
 
 #[inline]
 fn tr_lowered(reads: [f64; 3]) -> f64 {
-    missing::term(&reads, tr_value(reads.map(range::lower)))
+    missing::term(&reads, tr_value(reads.map(lower)))
 }
 
 mod ratios;
@@ -232,13 +329,13 @@ pub fn natr_value(atr: f64, close: f64) -> f64 {
 // --- ATR / NATR state-carry (additive; the full-recompute fallback stays correct) ---
 //
 // ATR is the SMA-seeded Wilder *average* of True Range, and NATR rescales it by price.
-// The carried state is the running ATR's encoded word. `tr` at bar `i` reads the prior
+// The carried state is the running ATR and its scale. `tr` at bar `i` reads the prior
 // close, so a resume reads only `high/low/close[from-1..]`; the steady-state step is the
 // exact Wilder step of [`smoothing::Wilder`]. A resume at `from == 0` (no prior bar)
 // returns `None` and falls back. `*_final_state` returns `None` before ATR seeds (the
 // column is all-NaN), so the caller keeps the correct fallback.
 
-/// Final ATR continuation word after a full [`atr`] compute, or `None` if ATR never seeds:
+/// Final ATR continuation words after a full [`atr`] compute, or `None` if ATR never seeds:
 /// the full kernel's own fixed seed and recurrence ([`atr_fold`]). An arithmetic NaN
 /// is still a seeded state, and period 1 carries the last TR even when it is NaN.
 pub fn atr_final_state(
@@ -248,10 +345,10 @@ pub fn atr_final_state(
     period: usize,
 ) -> Option<Vec<f64>> {
     if high.len() != low.len() || high.len() != close.len() { return None; }
-    Some(vec![atr_fold(high, low, close, period, |_, _| {})?.0])
+    Some(atr_fold(high, low, close, period, |_, _| {})?.words().to_vec())
 }
 
-/// Resume [`atr`] from `state = [atr_{from-1}]` over rows `[from, n)`. `None` at
+/// Resume [`atr`] from `state = [atr_{from-1}, scale]` over rows `[from, n)`. `None` at
 /// `from == 0`. Reads only `high/low/close[from-1..]`.
 /// Appends rows `[from, n)` to `out` and returns the carried state.
 pub fn atr_resume(
@@ -278,23 +375,19 @@ pub(crate) fn atr_resume_project(
     if period == 0 || from == 0 || from > high.len() || high.len() != low.len() || high.len() != close.len() {
         return None;
     }
-    let [word] = *state else { return None };
     let n = high.len();
     let average = smoothing::Wilder::new(period);
-    let mut atr = Atr::from_state_in::<false>(word)?;
+    let atr = Atr::from_state_in::<false>(state)?;
     out.reserve(n.saturating_sub(from));
-    for i in from..n {
-        atr = atr.step(average, [high[i], low[i], close[i - 1]]);
-        out.push(read(i, atr));
-    }
-    Some(vec![atr.0])
+    let atr = atr_walk::<false>([high, low, close], from, average, atr, |row, value| out.push(read(row, value)));
+    Some(atr.words().to_vec())
 }
 
 /// Scalar single-row twin of [`atr_resume`]: the Wilder ATR at `row` continued from
-/// `state = [atr_{row-1}]`, with the state as of `row` (`[atr_row]`) written into `next`
+/// `state = [atr_{row-1}, scale]`, with the state as of `row` (`[atr_row, scale]`) written into `next`
 /// — no allocation. Used by the single-bar append / live forming-row refresh.
 /// Bit-identical to `atr_resume` (the same step). `None` at `row == 0`, empty
-/// `state`, `next` not one value, or `row` out of range.
+/// `state`, `next` not two words, or `row` out of range.
 pub fn atr_resume_one(
     high: &[f64],
     low: &[f64],
@@ -314,9 +407,9 @@ pub(crate) fn atr_resume_at(
     if period == 0 || row == 0 || row >= high.len() || high.len() != low.len() || high.len() != close.len() {
         return None;
     }
-    let ([word], [slot]) = (state, next) else { return None };
-    let atr = Atr::from_state_in::<false>(*word)?.step(smoothing::Wilder::new(period), [high[row], low[row], close[row - 1]]);
-    *slot = atr.0;
+    let next: &mut [f64; ATR_WORDS] = next.try_into().ok()?;
+    let atr = Atr::from_state_in::<false>(state)?.step(smoothing::Wilder::new(period), [high[row], low[row], close[row - 1]]);
+    *next = atr.words();
     Some(atr)
 }
 
@@ -413,20 +506,26 @@ fn kcw_value_wide(ema: f64, atr: f64, mult: f64) -> f64 {
 
 #[inline]
 pub(crate) fn band_value(atr: Atr, ema: f64, multiplier: f64) -> f64 {
-    if multiplier == 0.0 && atr.0 < 0.0 {
+    let scale = atr.scale();
+    if scale.exponent() > 0 {
+        let width = atr.wide() * Wide::of(multiplier);
+        return (Wide::of(ema) + width).value();
+    }
+    if multiplier == 0.0 && scale == ScalePower::LOWERED {
         return ema;
     }
-    atr.read_band(ema, |a, e| {
-        let band = e + multiplier * a;
-        if band.is_finite() {
-            band
-        } else {
-            range::widened([e, a], 1, |[e, a]| e + multiplier * a)
-        }
-    })
+    let a = atr.stored();
+    let e = scale.input(ema);
+    let band = e + multiplier * a;
+    let band = if band.is_finite() {
+        band
+    } else {
+        widened([e, a], 1, |[e, a]| e + multiplier * a)
+    };
+    scale.unscale(band)
 }
 
-/// Keltner band state `[ema, atr word]` after a full compute, or `None` before both seed. The
+/// Keltner band state `[ema, atr, scale]` after a full compute, or `None` before both seed. The
 /// middle line reuses `ema_final_state`. Source: StockCharts ChartSchool — Keltner Channels.
 pub fn keltner_band_final_state(
     close: &[f64],
@@ -435,9 +534,9 @@ pub fn keltner_band_final_state(
     ema_period: usize,
     atr_period: usize,
 ) -> Option<Vec<f64>> {
-    let e = super::ema_final_state(close, ema_period)?;
-    let a = atr_final_state(high, low, close, atr_period)?;
-    Some(vec![e[0], a[0]])
+    let mut state = super::ema_final_state(close, ema_period)?;
+    state.extend(atr_final_state(high, low, close, atr_period)?);
+    Some(state)
 }
 
 /// Resume a Keltner band over `[from, n)` by composing the EMA and ATR resumes — bit-identical
@@ -463,7 +562,7 @@ pub fn keltner_band_resume(
 }
 
 fn read_keltner_state<const COMPLETE: bool>(state: &[f64]) -> Option<(f64, Atr)> {
-    let &[ema, atr] = state else { return None };
+    let (&ema, atr) = state.split_first()?;
     if COMPLETE && !ema.is_finite() {
         return None;
     }
@@ -474,26 +573,27 @@ fn keltner_resume(
     [high, low, close]: [&[f64]; 3], [ema_period, atr_period]: [usize; 2], from: usize,
     state: &[f64], out: &mut Vec<f64>, read: impl Fn(Atr, f64) -> f64,
 ) -> Option<Vec<f64>> {
-    let (ema, atr) = read_keltner_state::<false>(state)?;
+    let (ema, _) = read_keltner_state::<false>(state)?;
     if ema_period == 0 || atr_period == 0 || from == 0 || from > close.len()
         || high.len() != close.len() || low.len() != close.len()
     {
         return None;
     }
     let mut ema_rows = Vec::new();
-    let e_state = super::ema_resume(close, ema_period, from, &[ema], &mut ema_rows)?;
-    let a_state = atr_resume_project([high, low, close], atr_period, from, &[atr.0], out,
+    let mut e_state = super::ema_resume(close, ema_period, from, &[ema], &mut ema_rows)?;
+    let a_state = atr_resume_project([high, low, close], atr_period, from, &state[1..], out,
                                      |row, atr| read(atr, ema_rows[row - from]))?;
-    Some(vec![e_state[0], a_state[0]])
+    e_state.extend(a_state);
+    Some(e_state)
 }
 
 /// Scalar single-row twin of [`keltner_band_resume`]: the Keltner band at `row` =
 /// `EMA(close)_{row} + sign·mult·ATR_{row}`, composed from the EMA and ATR scalar
 /// twins — no allocation. `upper` selects the `+` band, `!upper` the `−` band. State is
-/// `[ema_{row-1}, atr_{row-1}]`; the state as of `row` is written into `next`.
+/// `[ema_{row-1}, atr_{row-1}, atr_scale]`; the state as of `row` is written into `next`.
 /// Bit-identical to `keltner_band_resume` (the same `ema_resume_one` / `atr_resume_one`
 /// steps and the same `ema + sign·mult·atr` combine). `None` at `row == 0` (the ATR twin
-/// declines), a `state` / `next` that is not two values, or out of range.
+/// declines), a `state` / `next` that is not three words, or out of range.
 #[allow(clippy::too_many_arguments)]
 pub fn keltner_band_resume_one(
     close: &[f64],
@@ -516,18 +616,18 @@ fn keltner_resume_at(
     bars: [&[f64]; 3], [ema_period, atr_period]: [usize; 2], row: usize,
     state: &[f64], next: &mut [f64], read: impl Fn(Atr, f64) -> f64,
 ) -> Option<f64> {
-    if ema_period == 0 || read_keltner_state::<false>(state).is_none() || next.len() != 2 {
+    if ema_period == 0 || read_keltner_state::<false>(state).is_none() || next.len() != 1 + ATR_WORDS {
         return None;
     }
     let (ne, na) = next.split_at_mut(1);
-    let atr = atr_resume_at(bars, atr_period, row, &state[1..2], na)?;
+    let atr = atr_resume_at(bars, atr_period, row, &state[1..], na)?;
     let ema = super::ema_resume_one(bars[2], ema_period, row, &state[0..1], ne)?;
     Some(read(atr, ema))
 }
 
 #[doc(hidden)]
 pub fn atr_state_admits(state: &[f64]) -> bool {
-    matches!(*state, [word] if Atr::from_state_in::<true>(word).is_some())
+    Atr::from_state_in::<true>(state).is_some()
 }
 
 #[doc(hidden)]

@@ -191,11 +191,11 @@ fn directional_step_rejects_zero_period() {
 fn atr_rejects_zero_period_in_resume_and_step() {
     let bars = [10.0, 11.0, 12.0];
     let mut out = vec![123.0];
-    let mut next = [123.0];
-    assert!(atr_resume(&bars, &bars, &bars, 0, 2, &[1.0], &mut out).is_none());
-    assert!(atr_resume_one(&bars, &bars, &bars, 0, 2, &[1.0], &mut next).is_none());
+    let mut next = [123.0; 2];
+    assert!(atr_resume(&bars, &bars, &bars, 0, 2, &[1.0, 0.0], &mut out).is_none());
+    assert!(atr_resume_one(&bars, &bars, &bars, 0, 2, &[1.0, 0.0], &mut next).is_none());
     assert_eq!(out, [123.0]);
-    assert_eq!(next, [123.0]);
+    assert_eq!(next, [123.0; 2]);
 }
 
 #[test]

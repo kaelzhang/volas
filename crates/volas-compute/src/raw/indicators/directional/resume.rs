@@ -4,8 +4,8 @@
 
 use super::*;
 
-const DM_WORDS: usize = Scaled::<1>::WORDS;
-const DM_TR_WORDS: usize = Scaled::<3>::WORDS;
+const DM_WORDS: usize = ScaledState::<1>::WORDS;
+const DM_TR_WORDS: usize = ScaledState::<3>::WORDS;
 
 macro_rules! dm_resume {
     ($capture:ident, $capture_with:ident, $resume:ident, $one:ident, $line:literal) => {
@@ -49,7 +49,7 @@ macro_rules! dm_resume {
             dm_step::<$line>(&mut sum, [high, low], row, period, |s, term| {
                 smoothing::wilder_sum(s, period as f64, term)
             });
-            sum.write_state(&[], next);
+            sum.write_state(next);
             Some(sum.value())
         }
     };
@@ -98,7 +98,7 @@ macro_rules! di_resume {
                 return None;
             }
             let sums = resume_sums([high, low, close], period, row, state)?;
-            sums.write_state(&[], next);
+            sums.write_state(next);
             Some(di_read::<$line>(sums, period, high[row]))
         }
     };
@@ -108,9 +108,9 @@ di_resume!(plus_di_final_state, plus_di_final_state_with, plus_di_resume, plus_d
 di_resume!(minus_di_final_state, minus_di_final_state_with, minus_di_resume, minus_di_resume_one, 1);
 
 #[inline(always)]
-fn resume_sums(bars: [&[f64]; 3], period: usize, row: usize, state: &[f64]) -> Option<Scaled<3>> {
+fn resume_sums(bars: [&[f64]; 3], period: usize, row: usize, state: &[f64]) -> Option<ScaledState<3>> {
     if !crate::raw::indicators::same_len(&bars) { return None; }
-    let mut sums = Scaled::from_nonneg_state_in::<false>(state)?;
+    let mut sums = ScaledState::from_nonneg_upper_state_in::<false>(state)?;
     dm_tr_step(&mut sums, bars, row, period, |s, term| smoothing::wilder_sum(s, period as f64, term));
     Some(sums)
 }
@@ -177,7 +177,7 @@ macro_rules! dx_resume {
             let (_, prev) = dx_decode::<false>(state)?;
             let sums = resume_sums([high, low, close], $period, row, state)?;
             let value = ($read)(prev, sums, high[row]);
-            sums.write_state(&[value], next);
+            sums.write_state_with(&[value], next);
             Some(value)
         }
     };
@@ -202,14 +202,14 @@ pub fn adxr_final_state_with(high: &[f64], low: &[f64], close: &[f64], period: u
         return None;
     }
     let mut state = vec![0.0; DM_TR_WORDS + period];
-    let mut last = Scaled::plain([0.0; 3]);
+    let mut last = ScaledState::plain([0.0; 3]);
     adx_fold(high, low, close, period, bounded, |i, sums, adx| {
         last = sums;
         if let Some(slot) = (i + period).checked_sub(n) {
             state[DM_TR_WORDS + slot] = adx;
         }
     });
-    last.write_state(&[], &mut state[..DM_TR_WORDS]);
+    last.write_state(&mut state[..DM_TR_WORDS]);
     Some(state)
 }
 
@@ -249,27 +249,27 @@ pub fn adxr_resume_one(
     let (_, win) = adxr_decode::<false>(period, state)?;
     let sums = resume_sums([high, low, close], period, row, state)?;
     let adx = adx_next(win[period - 1], smoothing::Wilder::new(period), dx_read(sums, high[row]));
-    sums.write_state(&[], &mut next[..DM_TR_WORDS]);
+    sums.write_state(&mut next[..DM_TR_WORDS]);
     next[DM_TR_WORDS..DM_TR_WORDS + period - 1].copy_from_slice(&win[1..]);
     next[DM_TR_WORDS + period - 1] = adx;
     Some((adx + next[DM_TR_WORDS]) / 2.0)
 }
 
-fn dm_decode<const COMPLETE: bool>(state: &[f64]) -> Option<Scaled<1>> {
-    (state.len() == DM_WORDS).then(|| Scaled::<1>::from_nonneg_state_in::<COMPLETE>(state))?
+fn dm_decode<const COMPLETE: bool>(state: &[f64]) -> Option<ScaledState<1>> {
+    (state.len() == DM_WORDS).then(|| ScaledState::<1>::from_nonneg_upper_state_in::<COMPLETE>(state))?
 }
-fn di_decode<const COMPLETE: bool>(state: &[f64]) -> Option<Scaled<3>> {
-    (state.len() == DM_TR_WORDS).then(|| Scaled::<3>::from_nonneg_state_in::<COMPLETE>(state))?
+fn di_decode<const COMPLETE: bool>(state: &[f64]) -> Option<ScaledState<3>> {
+    (state.len() == DM_TR_WORDS).then(|| ScaledState::<3>::from_nonneg_upper_state_in::<COMPLETE>(state))?
 }
-fn dx_decode<const COMPLETE: bool>(state: &[f64]) -> Option<(Scaled<3>, f64)> {
+fn dx_decode<const COMPLETE: bool>(state: &[f64]) -> Option<(ScaledState<3>, f64)> {
     if state.len() != DM_TR_WORDS + 1 { return None; }
-    let sums = Scaled::<3>::from_nonneg_state_in::<COMPLETE>(state)?;
+    let sums = ScaledState::<3>::from_nonneg_upper_state_in::<COMPLETE>(state)?;
     let prev = state[DM_TR_WORDS];
     ((0.0..=100.0).contains(&prev) || (!COMPLETE && prev.is_nan())).then_some((sums, prev))
 }
-fn adxr_decode<const COMPLETE: bool>(period: usize, state: &[f64]) -> Option<(Scaled<3>, &[f64])> {
+fn adxr_decode<const COMPLETE: bool>(period: usize, state: &[f64]) -> Option<(ScaledState<3>, &[f64])> {
     if adxr_state_len(period) != Some(state.len()) { return None; }
-    let sums = Scaled::<3>::from_nonneg_state_in::<COMPLETE>(state)?;
+    let sums = ScaledState::<3>::from_nonneg_upper_state_in::<COMPLETE>(state)?;
     let win = &state[DM_TR_WORDS..];
     win.iter().all(|w| (0.0..=100.0).contains(w) || (!COMPLETE && w.is_nan())).then_some((sums, win))
 }

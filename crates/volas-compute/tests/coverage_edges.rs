@@ -167,17 +167,17 @@ fn atr_resume_one_guards_and_matches_vec_resume() {
     let h = [10.0, 11.0, 12.0];
     let l = [9.0, 9.5, 10.0];
     let c = [9.5, 10.5, 11.5];
-    let mut n = [0.0];
+    let mut n = [0.0; 2];
     // None guards (row 0, empty state, a `next` of the wrong length, row out of range).
-    assert!(ind::atr_resume_one(&h, &l, &c, 14, 0, &[5.0], &mut n).is_none());
+    assert!(ind::atr_resume_one(&h, &l, &c, 14, 0, &[5.0, 0.0], &mut n).is_none());
     assert!(ind::atr_resume_one(&h, &l, &c, 14, 1, &[], &mut n).is_none());
-    assert!(ind::atr_resume_one(&h, &l, &c, 14, 1, &[5.0], &mut []).is_none());
-    assert!(ind::atr_resume_one(&h, &l, &c, 14, 3, &[5.0], &mut n).is_none());
+    assert!(ind::atr_resume_one(&h, &l, &c, 14, 1, &[5.0, 0.0], &mut []).is_none());
+    assert!(ind::atr_resume_one(&h, &l, &c, 14, 3, &[5.0, 0.0], &mut n).is_none());
     // The scalar step is bit-identical to the buffer-appending `atr_resume`'s single step —
     // the value and the advanced state.
     let mut tail = Vec::new();
-    let st = ind::atr_resume(&h, &l, &c, 14, 2, &[5.0], &mut tail).unwrap();
-    let (v, next) = one(&[5.0], |n| ind::atr_resume_one(&h, &l, &c, 14, 2, &[5.0], n));
+    let st = ind::atr_resume(&h, &l, &c, 14, 2, &[5.0, 0.0], &mut tail).unwrap();
+    let (v, next) = one(&[5.0, 0.0], |n| ind::atr_resume_one(&h, &l, &c, 14, 2, &[5.0, 0.0], n));
     assert_eq!(v.unwrap().to_bits(), tail[0].to_bits());
     assert_eq!(next, st);
 }

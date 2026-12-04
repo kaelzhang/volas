@@ -53,10 +53,10 @@ fn repair_regression(out: &mut [f64], delta: &[f64], n: usize, origin: usize, wi
         let first = i + 1 - n;
         window.clear();
         window.extend((first..=i).map(|j| {
-            if delta[j].is_infinite() { wide_delta(j) } else { range::lower(delta[j]) }
+            if delta[j].is_infinite() { wide_delta(j) } else { volas_numeric::scale::lower(delta[j]) }
         }));
         let fit = ind::linreg_pass_with(&window, n, ind::LinregLine::Value, origin + first, false, &mut ());
-        *value = range::raise(fit[n - 1]);
+        *value = volas_numeric::scale::raise(fit[n - 1]);
     }
 }
 

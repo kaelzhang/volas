@@ -3,6 +3,7 @@
 //! DC-phase accumulator, and the per-bar core (`ht_core`) every HT indicator
 //! derives from. Internal to the `hilbert` module (items are `pub(super)`).
 
+use volas_numeric::scale::ScalePower;
 use std::f64::consts::PI;
 use std::sync::OnceLock;
 
@@ -178,7 +179,7 @@ pub(super) struct HtBar {
     /// Quadrature component `Q1`.
     pub(super) q1: f64,
     /// Units of the price-valued fields, and whether this bar changed those units.
-    pub(super) lowered: i32,
+    pub(super) lowered: ScalePower,
     pub(super) scale_change: i32,
 }
 
@@ -219,10 +220,10 @@ pub(super) struct HtCoreState {
     i1_even_prev2: f64,
     /// The power of two `re` / `im` are carried scaled down by, `2^(2·spread)` (see
     /// [`HtCoreState::discriminate`]): `0` while the transform's terms are ordinary.
-    spread: i32,
+    spread: ScalePower,
     /// The power of two the prices this core reads are lowered by — `0`, or
-    /// [`HT_LOWERED`] after the first price above `2^1000`.
-    lowered: i32,
+    /// [`ScalePower::LOWERED`] after the first price above `2^1000`.
+    lowered: ScalePower,
     /// Consecutive bars inside the upper bound in the lowered state.
     quiet: usize,
     /// Whether the discriminator follows its terms' magnitudes
@@ -236,21 +237,10 @@ pub(super) const CORE_STATE_LEN: usize = 3 + 1 + 1 + 40 + 6 + 4 + 4;
 
 /// A price above `2^1000` can overflow the smoother, channels or DFT. Lower the
 /// live state and its subsequent inputs, then raise each price-valued output.
-const HT_LOWERED: i32 = 64;
 const SPREAD_LIMIT: i32 = 1100;
 pub(super) const PRICE_HIGH: f64 = f64::from_bits((1023 + 1000) << 52);
 pub(super) const PRICE_LOW: f64 = f64::from_bits((1023 - 960) << 52);
 const PRICE_HISTORY: usize = SMOOTH_PRICE_SIZE + 4;
-
-#[inline(always)]
-pub(super) fn raise(v: f64, lowered: i32) -> f64 {
-    if lowered == 0 { v } else { crate::range::raise(v) }
-}
-
-#[inline(always)]
-pub(super) fn lower(v: f64, lowered: i32) -> f64 {
-    if lowered == 0 { v } else { crate::range::lower(v) }
-}
 
 impl HtCoreState {
     /// Seed the core from the first `start` bars (the WMA unrolled warm-up: 3 priming
@@ -259,9 +249,9 @@ impl HtCoreState {
     /// TA-Lib function of the family primes it. Requires `price.len() > start`.
     pub(super) fn seed<const CAREFUL: bool>(price: &[f64], start: usize) -> Self {
         let last_high = |rows: &[f64]| rows.iter().rposition(|x| x.abs() > PRICE_HIGH);
-        let mut lowered = if CAREFUL && last_high(&price[..3]).is_some() { HT_LOWERED } else { 0 };
+        let mut lowered = if CAREFUL && last_high(&price[..3]).is_some() { ScalePower::LOWERED } else { ScalePower::PLAIN };
         // WMA price-smoother seed (mirrors TA_WMA's unrolled initialisation).
-        let [x, y, z] = [price[0], price[1], price[2]].map(|x| lower(x, lowered));
+        let [x, y, z] = [price[0], price[1], price[2]].map(|x| lowered.input(x));
         let mut wma = PriceWma {
             sub: (x + y) + z,
             sum: (x + y * 2.0) + z * 3.0,
@@ -269,11 +259,11 @@ impl HtCoreState {
         };
         // The discarded warm-up pushes (bars `3..start`); each loads `price[bar-3]`.
         for bar in 3..start {
-            if CAREFUL && lowered == 0 && price[bar].abs() > PRICE_HIGH {
-                wma.rescale(crate::range::lower);
-                lowered = HT_LOWERED;
+            if CAREFUL && lowered.is_plain() && price[bar].abs() > PRICE_HIGH {
+                wma.rescale(volas_numeric::scale::lower);
+                lowered = ScalePower::LOWERED;
             }
-            let _ = wma.push(lower(price[bar], lowered), lower(price[bar - 3], lowered));
+            let _ = wma.push(lowered.input(price[bar]), lowered.input(price[bar - 3]));
         }
         HtCoreState {
             wma,
@@ -293,17 +283,17 @@ impl HtCoreState {
             i1_even_prev3: 0.0,
             i1_odd_prev2: 0.0,
             i1_even_prev2: 0.0,
-            spread: 0,
+            spread: ScalePower::PLAIN,
             lowered,
-            quiet: if lowered == 0 { 0 } else { start - (last_high(&price[..start]).unwrap_or(0) + 1) },
+            quiet: if lowered.is_plain() { 0 } else { start - (last_high(&price[..start]).unwrap_or(0) + 1) },
             careful: CAREFUL && !crate::range::ordinary(&price[..start]),
         }
     }
 
-    /// Whether `spread` lies inside the admitted range for `lowered` (`0` or [`HT_LOWERED`]).
+    /// Whether `spread` lies inside the admitted range for `lowered` (`0` or [`ScalePower::LOWERED`]).
     #[inline]
-    fn valid_spread(spread: i32, lowered: i32) -> bool {
-        (-SPREAD_LIMIT - lowered..=SPREAD_LIMIT).contains(&spread)
+    fn valid_spread(spread: i32, lowered: ScalePower) -> bool {
+        (-SPREAD_LIMIT..=SPREAD_LIMIT - lowered.exponent()).contains(&spread)
     }
 
     /// Transfer the live, price-valued state to new units. Re-tag the
@@ -313,7 +303,7 @@ impl HtCoreState {
     #[cold]
     #[inline(never)]
     pub(super) fn rescale_units(&mut self, change: i32) -> Option<()> {
-        let next_spread = self.spread.checked_add(change)?;
+        let next_spread = self.spread.exponent().checked_sub(change)?;
         if !Self::valid_spread(next_spread, self.lowered) {
             return None;
         }
@@ -332,11 +322,12 @@ impl HtCoreState {
             &mut self.i1_even_prev3, &mut self.i1_odd_prev2, &mut self.i1_even_prev2] {
             *word = scale(*word);
         }
-        self.spread = next_spread;
+        self.spread = ScalePower::from_exponent(next_spread);
     }
 
     /// Whether every stored price-valued word in the core lies below `limit`.
     pub(super) fn within_magnitude(&self, limit: f64) -> bool {
+        let limit = self.lowered.input(limit);
         [self.wma.sub, self.wma.sum, self.wma.trailing, self.prev_i2, self.prev_q2,
             self.i1_odd_prev3, self.i1_even_prev3, self.i1_odd_prev2, self.i1_even_prev2]
             .into_iter().all(|w| w.abs() < limit)
@@ -345,9 +336,9 @@ impl HtCoreState {
 
     #[cold]
     #[inline(never)]
-    fn change_scale(&mut self, new_scale: i32) -> i32 {
-        let change = self.lowered - new_scale;
-        self.apply_rescale(change, self.spread + change);
+    fn change_scale(&mut self, new_scale: ScalePower) -> i32 {
+        let change = new_scale.exponent() - self.lowered.exponent();
+        self.apply_rescale(change, self.spread.exponent() - change);
         self.lowered = new_scale;
         self.quiet = 0;
         change
@@ -357,11 +348,11 @@ impl HtCoreState {
     fn price_scale(&mut self, price: f64) -> i32 {
         if price.abs() > PRICE_HIGH {
             self.quiet = 0;
-            return if self.lowered == 0 { self.change_scale(HT_LOWERED) } else { 0 };
+            return if self.lowered.is_plain() { self.change_scale(ScalePower::LOWERED) } else { 0 };
         }
-        if self.lowered == 0 { return 0; }
+        if self.lowered.is_plain() { return 0; }
         if self.quiet == PRICE_HISTORY && price != 0.0 && price.abs() < PRICE_LOW {
-            return self.change_scale(0);
+            return self.change_scale(ScalePower::PLAIN);
         }
         self.quiet = (self.quiet + 1).min(PRICE_HISTORY);
         0
@@ -378,7 +369,7 @@ impl HtCoreState {
     #[inline(always)]
     fn discriminate(&mut self, i2: f64, q2: f64) {
         let m = i2.abs().max(q2.abs());
-        if self.spread == 0 && (m == 0.0 || (TERM_LOW..=TERM_HIGH).contains(&m)) {
+        if self.spread.is_plain() && (m == 0.0 || (TERM_LOW..=TERM_HIGH).contains(&m)) {
             self.re = (0.2 * ((i2 * self.prev_i2) + (q2 * self.prev_q2))) + (0.8 * self.re);
             self.im = (0.2 * ((i2 * self.prev_q2) - (q2 * self.prev_i2))) + (0.8 * self.im);
         } else {
@@ -395,25 +386,26 @@ impl HtCoreState {
     #[inline(never)]
     fn discriminate_spread(&mut self, i2: f64, q2: f64, m: f64) {
         let ordinary = |m: f64| m == 0.0 || (TERM_LOW..=TERM_HIGH).contains(&m) || m.is_nan();
+        let prior = -self.spread.exponent();
         let mut spread = if ordinary(m) {
             0
-        } else if ordinary(volas_numeric::ieee::shift(m, -self.spread)) {
-            self.spread
+        } else if ordinary(self.spread.input(m)) {
+            prior
         } else {
             volas_numeric::ieee::unbiased_exponent(m).unwrap_or(0)
         };
         let carried = self.re.abs().max(self.im.abs());
-        if spread < self.spread && carried > 0.0 && carried.is_finite() {
+        if spread < prior && carried > 0.0 && carried.is_finite() {
             // `re` / `im` grow by `2^(2·(old − new))`: keep them below `2⁹⁶⁰`
-            spread = spread.max(self.spread - (960 - volas_numeric::ieee::unbiased_exponent(carried).unwrap_or(-1023)).div_euclid(2));
+            spread = spread.max(prior - (960 - volas_numeric::ieee::unbiased_exponent(carried).unwrap_or(-1023)).div_euclid(2));
         }
-        if spread != self.spread {
-            let by = 2 * (self.spread - spread);
+        if spread != prior {
+            let by = 2 * (prior - spread);
             self.re = volas_numeric::ieee::shift(self.re, by);
             self.im = volas_numeric::ieee::shift(self.im, by);
-            self.spread = spread;
+            self.spread = ScalePower::from_exponent(-spread);
         }
-        let s = |x: f64| volas_numeric::ieee::shift(x, -spread);
+        let s = |x: f64| self.spread.input(x);
         let (i2, q2, pi2, pq2) = (s(i2), s(q2), s(self.prev_i2), s(self.prev_q2));
         self.re = (0.2 * ((i2 * pi2) + (q2 * pq2))) + (0.8 * self.re);
         self.im = (0.2 * ((i2 * pq2) - (q2 * pi2))) + (0.8 * self.im);
@@ -462,8 +454,8 @@ impl HtCoreState {
         // The recurrence starts no earlier than bar 12.
         let trailing = unsafe { *price.get_unchecked(today - 3) };
         let scale_change = if CAREFUL { self.price_scale(today_value) } else { 0 };
-        let lowered = if CAREFUL { self.lowered } else { 0 };
-        let smoothed = self.wma.push(lower(today_value, lowered), lower(trailing, lowered));
+        let lowered = if CAREFUL { self.lowered } else { ScalePower::PLAIN };
+        let smoothed = self.wma.push(lowered.input(today_value), lowered.input(trailing));
         let even = self.even;
         self.even = !even;
 
@@ -572,7 +564,7 @@ impl HtCoreState {
         v[45..CORE_STATE_LEN].copy_from_slice(&[self.period, self.smooth_period,
             self.prev_i2, self.prev_q2, self.re, self.im, self.i1_odd_prev3,
             self.i1_even_prev3, self.i1_odd_prev2, self.i1_even_prev2,
-            self.quiet as f64, u8::from(self.careful) as f64, self.spread as f64, self.lowered as f64]);
+            self.quiet as f64, u8::from(self.careful) as f64, self.spread.encode(), self.lowered.encode()]);
     }
 
     /// Reconstruct the fixed-size core written by [`serialize`](Self::serialize).
@@ -618,7 +610,7 @@ impl HtCoreState {
         let spread = s[off + 12];
         let lowered = s[off + 13];
         let (spread, lowered) = if spread == 0.0 && lowered == 0.0 {
-            (0, 0)
+            (ScalePower::PLAIN, ScalePower::PLAIN)
         } else {
             Self::decode_scale(spread, lowered)?
         };
@@ -650,12 +642,12 @@ impl HtCoreState {
     /// Validate the scale words carried only by extreme-magnitude histories.
     #[cold]
     #[inline(never)]
-    fn decode_scale(spread: f64, lowered: f64) -> Option<(i32, i32)> {
-        if spread.fract() != 0.0 || (lowered != 0.0 && lowered != HT_LOWERED as f64) {
+    fn decode_scale(spread: f64, lowered: f64) -> Option<(ScalePower, ScalePower)> {
+        let (spread, lowered) = (ScalePower::decode(spread)?, ScalePower::decode(lowered)?);
+        if !lowered.is_upper_range() {
             return None;
         }
-        let (spread, lowered) = (spread as i32, lowered as i32);
-        Self::valid_spread(spread, lowered).then_some((spread, lowered))
+        Self::valid_spread(spread.exponent(), lowered).then_some((spread, lowered))
     }
 }
 
@@ -843,7 +835,7 @@ pub(super) fn dcphase_all<const CAREFUL: bool>(core: &[HtBar]) -> Vec<f64> {
 /// from the rescan in the last bits). `DCPeriod <= SMOOTH_PRICE_SIZE`, so the rescan
 /// is bounded.
 #[inline]
-fn trendline_avg(price: &[f64], today: usize, smooth_period: f64, lowered: i32) -> f64 {
+fn trendline_avg(price: &[f64], today: usize, smooth_period: f64, lowered: ScalePower) -> f64 {
     let dc_period_int = (smooth_period + 0.5) as usize;
     if dc_period_int == 0 {
         return 0.0;
@@ -851,10 +843,10 @@ fn trendline_avg(price: &[f64], today: usize, smooth_period: f64, lowered: i32) 
     // Newest to oldest, one add at a time: TA-Lib's order (rows before 0 add nothing).
     let lo = (today + 1).saturating_sub(dc_period_int);
     let rows = price[lo..=today].iter().rev();
-    let sum = if lowered == 0 {
+    let sum = if lowered.is_plain() {
         rows.fold(0.0f64, |s, &x| s + x)
     } else {
-        rows.fold(0.0f64, |s, &x| s + crate::range::lower(x))
+        rows.fold(0.0f64, |s, &x| s + volas_numeric::scale::lower(x))
     };
     sum / dc_period_int as f64
 }
@@ -880,7 +872,7 @@ impl ITrend {
         if CAREFUL && bar.scale_change != 0 {
             [self.it1, self.it2, self.it3] = self.words().map(|x| volas_numeric::ieee::shift(x, bar.scale_change));
         }
-        let avg = trendline_avg(price, today, bar.smooth_period, if CAREFUL { bar.lowered } else { 0 });
+        let avg = trendline_avg(price, today, bar.smooth_period, if CAREFUL { bar.lowered } else { ScalePower::PLAIN });
         let value = (4.0 * avg + 3.0 * self.it1 + 2.0 * self.it2 + self.it3) / 10.0;
         self.it3 = self.it2;
         self.it2 = self.it1;

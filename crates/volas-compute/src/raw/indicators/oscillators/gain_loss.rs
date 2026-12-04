@@ -1,35 +1,30 @@
-use crate::range::{self, Scaled};
+use crate::range;
+use volas_numeric::scale::{ScalePower, ScaledState, lower, widened};
 use crate::raw::smoothing;
 
 /// The Wilder-averaged gain and loss shared by RSI, CMO and their composites.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct GainLoss {
-    values: Scaled<2>,
-    power: i32,
-}
+pub(crate) struct GainLoss(ScaledState<2>);
 
-pub(crate) const RSI_STATE: usize = Scaled::<2>::WORDS;
+pub(crate) const RSI_STATE: usize = ScaledState::<2>::WORDS;
 
 // Below this scale the whole prior pair is negligible beside any nonzero
 // float64 price change, even after division by the longest period.
 const LOWEST_POWER: i32 = -4096;
 const CARRIED_EXPONENT: i32 = 128;
 const CARRIED_LIMIT: f64 = f64::from_bits(((1023 + CARRIED_EXPONENT + 1) as u64) << 52);
-// The two original scale markers remain 0 and 1. Leave -1 invalid.
-const RAISED_TAG_OFFSET: f64 = -1.0;
 
 impl GainLoss {
     pub(crate) fn from_state_in<const COMPLETE: bool>(state: &[f64]) -> Option<Self> {
-        let &[gain, loss, scale] = <&[f64; RSI_STATE]>::try_from(state).ok()?;
-        let power = scale - RAISED_TAG_OFFSET;
-        if (f64::from(LOWEST_POWER)..=-1.0).contains(&power) && power.fract() == 0.0
-            && (0.0..=CARRIED_LIMIT).contains(&gain)
-            && (0.0..=CARRIED_LIMIT).contains(&loss)
+        if state.len() != RSI_STATE { return None; }
+        let values = ScaledState::<2>::from_nonneg_state_in::<COMPLETE>(state)?;
+        if !values.scale().is_upper_range() &&
+            (!(1..=-LOWEST_POWER).contains(&values.scale().exponent()) || values.words().iter().any(|&x| !(0.0..=CARRIED_LIMIT).contains(&x))
+                || !needs_scale(values.values(), values.words()))
         {
-            Some(Self { values: Scaled::plain([gain, loss]), power: power as i32 })
-        } else {
-            Some(Self::unraised(Scaled::from_nonneg_state_in::<COMPLETE>(state)?))
+            return None;
         }
+        Some(Self(values))
     }
 
     pub(super) fn state(self) -> Vec<f64> {
@@ -45,15 +40,7 @@ impl GainLoss {
     }
 
     pub(crate) fn write_state(self, next: &mut [f64]) {
-        self.values.write_state(&[], next);
-        if self.power < 0 {
-            next[RSI_STATE - 1] = f64::from(self.power) + RAISED_TAG_OFFSET;
-        }
-    }
-
-    #[inline(always)]
-    fn unraised(values: Scaled<2>) -> Self {
-        Self { values, power: 0 }
+        self.0.write_state(next);
     }
 
     /// Seed by side, in the same order as Wilder's original recurrence.
@@ -63,57 +50,55 @@ impl GainLoss {
         let averages = sums.map(|x| x / period as f64);
         if !averages.iter().all(|x| x.is_finite()) {
             let (gain, loss) = smoothing::gain_loss_seed(period, change);
-            return if gain.is_finite() && loss.is_finite() { Self::unraised(Scaled::plain([gain, loss])) }
+            return if gain.is_finite() && loss.is_finite() { Self(ScaledState::plain([gain, loss])) }
             else { Self::wide_seed(&close[..=period], period, [gain, loss]) };
         }
         if needs_scale(averages, sums) {
             let power = pair_power(sums, 0, 0.0);
             if power < 0 {
-                return Self {
-                    values: Scaled::plain(sums.map(|x| volas_numeric::ieee::shift(x, -power) / period as f64)),
-                    power,
-                };
+                let scale = ScalePower::from_exponent(-power);
+                return Self(ScaledState::scaled(sums.map(|x| scale.input(x) / period as f64), scale));
             }
         }
-        Self::unraised(Scaled::plain(averages))
+        Self(ScaledState::plain(averages))
     }
 
     #[cold]
     #[inline(never)]
     fn wide_seed(close: &[f64], period: usize, plain: [f64; 2]) -> Self {
         if crate::missing::any_missing(close) {
-            return Self::unraised(Scaled::plain(plain));
+            return Self(ScaledState::plain(plain));
         }
         let (gain, loss) = smoothing::gain_loss_seed(period, |i| {
-            crate::range::lower(close[i]) - crate::range::lower(close[i - 1])
+            lower(close[i]) - lower(close[i - 1])
         });
-        Self::unraised(Scaled::lowered([gain, loss]))
+        Self(ScaledState::scaled([gain, loss], ScalePower::LOWERED))
     }
 
     #[inline(always)]
     pub(crate) fn step<const BOUNDED: bool>(&mut self, avg: smoothing::Wilder, current: f64, prior: f64) {
         let change = current - prior;
-        if self.power < 0 {
+        if self.0.scale().exponent() > 0 {
             self.step_raised(avg, current, prior, change);
             return;
         }
-        let before = self.values;
+        let before = self.0;
         if BOUNDED {
             let [gain, loss] = before.values();
             // Bounded prices and a usize-sized period keep the weighted sum
             // finite even before division by the period.
             let (gain, loss) = avg.gain_loss::<true>(gain, loss, change);
-            self.values = Scaled::plain([gain, loss]);
+            self.0 = ScaledState::plain([gain, loss]);
         } else {
             if avg.is_identity() {
-                self.values = Scaled::plain([0.0; 2]);
+                self.0 = ScaledState::plain([0.0; 2]);
             }
-            self.values.advance(|[gain, loss], scale| {
+            self.0.advance(|[gain, loss], scale| {
                 let (gain, loss) = avg.gain_loss::<false>(gain, loss, current * scale - prior * scale);
                 [gain, loss]
             });
         }
-        let next = self.values.read_scale_free(|values, _| values);
+        let next = self.0.read_scale_free(|values, _| values);
         let [gain, loss] = before.read_scale_free(|values, _| values);
         let contributing = [gain.max(change), loss.max(-change)];
         if !avg.is_identity() && needs_scale(next, contributing) && change.is_finite() {
@@ -134,17 +119,17 @@ impl GainLoss {
         for (block, tail) in close[1..].chunks(ROWS).enumerate() {
             let start = block * ROWS;
             let mut prior = close[start];
-            let ([mut gain, mut loss], lowered) = self.values.read_scale_free(|values, lowered| (values, lowered));
+            let [mut gain, mut loss] = self.0.words();
             let in_band = |x| x == 0.0 || (LOW..=HIGH).contains(&x);
-            if self.power == 0 && !lowered && in_band(gain) && in_band(loss)
+            if self.0.scale().is_plain() && in_band(gain) && in_band(loss)
                 && range::within(&close[start..=start + tail.len()], -400, 400)
             {
                 for (i, &current) in tail.iter().enumerate() {
                     (gain, loss) = avg.gain_loss::<true>(gain, loss, current - prior);
                     prior = current;
-                    emit(start + i, Self::unraised(Scaled::plain([gain, loss])));
+                    emit(start + i, Self(ScaledState::plain([gain, loss])));
                 }
-                self.values = Scaled::plain([gain, loss]);
+                self.0 = ScaledState::plain([gain, loss]);
             } else {
                 for (i, &current) in tail.iter().enumerate() {
                     self.step::<BOUNDED>(avg, current, prior);
@@ -159,32 +144,34 @@ impl GainLoss {
     #[inline(never)]
     fn enter_raised(&mut self, before: [f64; 2], avg: smoothing::Wilder, change: f64) {
         let power = pair_power(before, 0, change);
-        if power < 0 { self.set_raised(avg, before, 0, change, power); }
+        if power < 0 { self.set_raised(avg, before, ScalePower::PLAIN, change, power); }
     }
 
     #[cold]
     #[inline(never)]
     fn step_raised(&mut self, avg: smoothing::Wilder, current: f64, prior: f64, change: f64) {
-        let before = self.values.values();
-        let power = pair_power(before, self.power, change);
+        let before = self.0.words();
+        let scale = self.0.scale();
+        let power = pair_power(before, -scale.exponent(), change);
         if avg.is_identity() || power >= 0 || !change.is_finite() {
-            let values = before.map(|x| volas_numeric::ieee::shift(x, self.power));
-            *self = Self::unraised(Scaled::plain(values));
+            let values = before.map(|x| scale.unscale(x));
+            *self = Self(ScaledState::plain(values));
             self.step::<false>(avg, current, prior);
         } else {
-            self.set_raised(avg, before, self.power, change, power);
+            self.set_raised(avg, before, scale, change, power);
         }
     }
 
-    fn set_raised(&mut self, avg: smoothing::Wilder, before: [f64; 2], old: i32, change: f64, power: i32) {
-        let [gain, loss] = before.map(|x| volas_numeric::ieee::shift(x, old - power));
-        let change = volas_numeric::ieee::shift(change, -power);
+    fn set_raised(&mut self, avg: smoothing::Wilder, before: [f64; 2], old: ScalePower, change: f64, power: i32) {
+        let scale = ScalePower::from_exponent(-power);
+        let [gain, loss] = before.map(|x| scale.convert(x, old));
+        let change = scale.input(change);
         let (gain, loss) = avg.gain_loss::<true>(gain, loss, change);
-        let unraised = [gain, loss].map(|x| volas_numeric::ieee::shift(x, power));
+        let unraised = [gain, loss].map(|x| scale.unscale(x));
         *self = if !needs_scale(unraised, [gain, loss]) {
-            Self::unraised(Scaled::plain(unraised))
+            Self(ScaledState::plain(unraised))
         } else {
-            Self { values: Scaled::plain([gain, loss]), power: power.max(LOWEST_POWER) }
+            Self(ScaledState::scaled([gain, loss], ScalePower::from_exponent(-power.max(LOWEST_POWER))))
         };
     }
 
@@ -192,13 +179,13 @@ impl GainLoss {
     /// nonzero movement keeps its ratio.
     #[inline(always)]
     fn read<const BOUNDED: bool>(self, percent: impl Fn(f64, f64, f64) -> f64) -> f64 {
-        self.values.read_unitless(|[gain, loss]| {
+        self.0.read_unitless(|[gain, loss]| {
             let ratio = |[g, l]: [f64; 2]| {
                 let total = g + l;
                 if total == 0.0 { 0.0 } else { percent(g, l, total) }
             };
             if !BOUNDED && gain + loss == f64::INFINITY {
-                crate::range::widened([gain, loss], 0, ratio)
+                widened([gain, loss], 0, ratio)
             } else {
                 ratio([gain, loss])
             }

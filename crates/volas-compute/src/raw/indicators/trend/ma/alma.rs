@@ -137,7 +137,7 @@ fn alma_shift_weights(weights: &mut [f64], centre: f64, scale: f64) -> f64 {
 #[cold]
 #[inline(never)]
 fn alma_wide(prices: &[f64], weights: &[f64]) -> f64 {
-    use crate::range::{lower, raise};
+    use volas_numeric::scale::{lower, raise};
     if missing::any_missing(prices) { return f64::NAN; }
     let (mut acc, mut low, mut high) = (0.0, f64::INFINITY, f64::NEG_INFINITY);
     for (&price, &weight) in prices.iter().zip(weights) {

@@ -3,7 +3,7 @@
 use volas_numeric::exact::Csum;
 use volas_numeric::ieee::compensated_add;
 use crate::range;
-use crate::range::decay::{DecayScale, Magnitude};
+use volas_numeric::scale::{ScalePower, Magnitude};
 use crate::raw::smoothing;
 
 /// Kaufman Adaptive Moving Average (TA-Lib KAMA). The smoothing constant adapts each
@@ -165,6 +165,48 @@ fn kama_sc_wide_by(len: usize, at: impl Fn(usize) -> f64) -> f64 {
     kama_sc(period_roc, sum.value())
 }
 
+/// Advance a composed KAMA without imposing the average's units on its volatility window.
+pub(super) fn kama_chained_wide(
+    len: usize, at: impl Fn(usize) -> volas_numeric::wide::Wide, value: f64,
+    from: ScalePower, next: &mut [f64],
+) -> (volas_numeric::wide::Wide, ScalePower) {
+    use volas_numeric::wide::{Wide, WideSum};
+
+    let newest = at(len - 1);
+    let raw = newest.value();
+    let mut sum = Csum::default();
+    for i in 1..len {
+        sum.add(price_change(at(i - 1).value(), at(i).value()));
+    }
+    let start = at(0);
+    let sc = kama_sc_for::<false>(raw, start.value(), sum.value(), || {
+        let mut volatility = WideSum::default();
+        for i in 1..len {
+            volatility.add(at(i).combine(at(i - 1), |a, b| a - b).abs());
+        }
+        let change = newest.combine(start, |a, b| a - b).abs();
+        let total = volatility.rounded_wide();
+        kama_sc_ratio(if total <= change { 1.0 } else { (change / total).value() })
+    });
+    let desired = if !raw.is_finite() || !from.unscale(value).is_finite() {
+        ScalePower::LOWERED
+    } else if from == ScalePower::LOWERED {
+        from
+    } else {
+        from.for_step(Magnitude::of(value), Magnitude::of(raw))
+    };
+    let value = smoothing::ema_blend(desired.convert(value, from), newest.at(-i64::from(desired.exponent())), sc);
+    KamaState { kama: value, sum_roc1: sum }.write_state(next);
+    let wide = desired.to_wide(value);
+    let scale = if desired == ScalePower::LOWERED && wide.exponent().is_some_and(|e| e < 1012) {
+        next[0] = wide.value();
+        ScalePower::PLAIN
+    } else {
+        desired
+    };
+    (if value.is_finite() { wide } else { Wide::of(value) }, scale)
+}
+
 /// KAMA's adaptive smoothing constant `SC = (ER·(fast−slow) + slow)²` from the period
 /// ROC and the sliding sum of 1-bar changes, with `ER` clamped to 1 where the sum is no
 /// larger than the absolute ROC (TA-Lib's guard; the exact sum is zero only with the ROC, so its
@@ -173,10 +215,14 @@ fn kama_sc_wide_by(len: usize, at: impl Fn(usize) -> f64) -> f64 {
 /// `sc = (er·diff) + max; sc *= sc`, unfused.
 #[inline]
 fn kama_sc(period_roc: f64, sum_roc1: f64) -> f64 {
+    let change = period_roc.abs();
+    kama_sc_ratio(if sum_roc1 <= change { 1.0 } else { change / sum_roc1 })
+}
+
+#[inline]
+fn kama_sc_ratio(er: f64) -> f64 {
     const CONST_MAX: f64 = 2.0 / (30.0 + 1.0); // slow smoothing constant
     let const_diff = 2.0 / (2.0 + 1.0) - CONST_MAX; // fast − slow
-    let change = period_roc.abs();
-    let er = if sum_roc1 <= change { 1.0 } else { change / sum_roc1 };
     let sc = er * const_diff + CONST_MAX;
     sc * sc
 }
@@ -380,12 +426,12 @@ pub(super) fn kama_append(prior: &[f64], newest: f64, state: &[f64], next: &mut 
     Some(k.kama)
 }
 
-/// Seed KAMA with its volatility window in raw price units and `kama` under `DecayScale`.
+/// Seed KAMA with its volatility window in raw price units and `kama` under `ScalePower`.
 #[cold]
 #[inline(never)]
 pub(super) fn kama_seed_scaled(
     seed_prior: &[f64], newest: f64, kernel: &mut [f64; KAMA_STATE],
-) -> Option<(f64, DecayScale)> {
+) -> Option<(f64, ScalePower)> {
     let (&start, &seed_price) = (seed_prior.first()?, seed_prior.last()?);
     let newest_change = price_change(seed_price, newest);
     let sum_roc1 = Csum::of(
@@ -394,18 +440,18 @@ pub(super) fn kama_seed_scaled(
     let sc = kama_sc_for::<false>(newest, start, sum_roc1.value(), || {
         kama_sc_wide_by(seed_prior.len() + 1, |i| seed_prior.get(i).copied().unwrap_or(newest))
     });
-    let desired = DecayScale::PLAIN.for_step(Magnitude::of(seed_price), Magnitude::of(newest));
+    let desired = ScalePower::PLAIN.for_step(Magnitude::of(seed_price), Magnitude::of(newest));
     let kama = smoothing::ema_blend(desired.input(seed_price), desired.input(newest), sc);
     KamaState { kama, sum_roc1 }.write_state(kernel);
     Some((kama, desired))
 }
 
-/// Step one KAMA row with the volatility window in raw price units and `kama` under `DecayScale`.
+/// Step one KAMA row with the volatility window in raw price units and `kama` under `ScalePower`.
 #[cold]
 #[inline(never)]
 pub(super) fn kama_step_one_scaled(
-    prior: &[f64], newest: f64, state: &[f64], scale: DecayScale, next: &mut [f64],
-) -> Option<(f64, DecayScale)> {
+    prior: &[f64], newest: f64, state: &[f64], scale: ScalePower, next: &mut [f64],
+) -> Option<(f64, ScalePower)> {
     let (mut k, sc) = kama_window_step(prior, newest, state)?;
     let desired = scale.for_step(Magnitude::of(k.kama), Magnitude::of(newest));
     if desired != scale {

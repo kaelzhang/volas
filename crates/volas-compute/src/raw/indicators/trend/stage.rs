@@ -7,6 +7,7 @@ use super::generic::{FiniteKind, MaKind, RecursiveKind};
 use super::ma::{wma_initial, wma_row, WMA_STATE};
 
 mod bank;
+mod chained;
 mod finite_ppo;
 mod ppo;
 pub use finite_ppo::{finite_ppo_in_place, finite_ppo_row};
@@ -345,6 +346,8 @@ impl MaStage {
                     || crate::raw::indicators::hilbert::mama_within_magnitude(&state[1..end], limit);
                 kernel_ok && state[end..].iter().all(|w| w.abs() < limit)
             }
+            RecursiveKind::Kama => state[1..].iter().enumerate()
+                .all(|(i, w)| (i == 2 && w.is_nan()) || w.abs() < limit),
             _ => state[1..].iter().all(|w| w.abs() < limit),
         }
     }
@@ -360,10 +363,9 @@ impl MaStage {
             return None;
         }
         let mut out = state.to_vec();
+        let desired = volas_numeric::scale::ScalePower::from_exponent(shift);
         let scale = |slice: &mut [f64]| {
-            for word in slice {
-                *word = volas_numeric::ieee::shift(*word, shift);
-            }
+            volas_numeric::scale::rescale_slice(slice, volas_numeric::scale::ScalePower::PLAIN, desired);
         };
         let own = self.state_len();
         match kind {
@@ -375,6 +377,12 @@ impl MaStage {
                     crate::raw::indicators::hilbert::mama_scale_state(&mut out[1..end], shift)?;
                 }
                 scale(&mut out[end..own]);
+            }
+            RecursiveKind::Kama => {
+                let sum = volas_numeric::exact::Csum::from_state(&state[2..4])?;
+                out[1] = volas_numeric::ieee::shift(out[1], shift);
+                out[2..4].copy_from_slice(&sum.scaled(shift).state());
+                scale(&mut out[4..own]);
             }
             _ => scale(&mut out[1..own]),
         }

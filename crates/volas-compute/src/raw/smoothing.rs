@@ -20,7 +20,7 @@
 //! `x − prev`, `prev·(period − 1)` or two products near `1.8e308` can leave the range.
 //! Each step keeps its expression and only tests its result: a value that is not
 //! finite is formed again out of line from the operands scaled into range
-//! ([`crate::range::widened`]); a non-finite operand keeps its IEEE value. A batch pass
+//! ([`volas_numeric::scale::widened`]); a non-finite operand keeps its IEEE value. A batch pass
 //! may step the plain expression instead ([`ema_plain`], [`Weighted::plain`],
 //! [`Wilder::plain`]): an overflow in a non-identity recurrence leaves an infinity or
 //! a NaN for good, so the pass's final value tells it, and the pass is run again with the tested
@@ -69,7 +69,7 @@ pub(crate) fn ema_blend_plain(prev: f64, x: f64, k: f64) -> f64 {
 #[cold]
 #[inline(never)]
 fn ema_wide(prev: f64, x: f64, k: f64) -> f64 {
-    crate::range::widened([prev, x], 1, |[prev, x]| (x - prev) * k + prev)
+    volas_numeric::scale::widened([prev, x], 1, |[prev, x]| (x - prev) * k + prev)
 }
 
 /// TA-Lib's weighted EMA form `(k·x) + ((1 − k)·prev)` (`ta_T3.c`, `ta_ADOSC.c`,
@@ -122,7 +122,7 @@ impl Weighted {
     #[cold]
     #[inline(never)]
     fn wide(self, prev: f64, x: f64) -> f64 {
-        crate::range::widened([prev, x], 1, |[prev, x]| self.k * x + self.rest * prev)
+        volas_numeric::scale::widened([prev, x], 1, |[prev, x]| self.k * x + self.rest * prev)
     }
 }
 
@@ -180,7 +180,7 @@ impl Wilder {
     #[cold]
     #[inline(never)]
     fn wide(self, prev: f64, x: f64) -> f64 {
-        crate::range::widened([prev, x], 1, |[prev, x]| (prev * self.prior + x) / self.period)
+        volas_numeric::scale::widened([prev, x], 1, |[prev, x]| (prev * self.prior + x) / self.period)
     }
 
     /// One step of RSI / CMO's average gain and loss over the change `d` (`ta_RSI.c`,

@@ -305,10 +305,9 @@ fn recursive_ppo_declined_step_preserves_caller_next_buffer() {
                     }
                 }
             } else if matype == 7 {
-                // MAMA: invalid MamaState.scale, pre-seed nonzero DecayScale, and dual scale (DecayScale != 0 with MamaState.scale != 0).
+                // Reject invalid scales, scales before seeding, and a second encoded MAMA scale.
                 let valid = ppo.state(&seed, 0).unwrap();
                 let mama_scale_idx = fast_len + ind::MAMA_STATE_LEN;
-                let slow_decay_idx = valid.len() - 1;
                 let mut bad_mama_scale = valid.clone();
                 bad_mama_scale[mama_scale_idx] = 42.0;
                 next.fill(SENTINEL);
@@ -317,7 +316,7 @@ fn recursive_ppo_declined_step_preserves_caller_next_buffer() {
 
                 let mut pre_seed_scaled = valid.clone();
                 pre_seed_scaled[fast_len] = 5.0;
-                pre_seed_scaled[slow_decay_idx] = 512.0;
+                pre_seed_scaled[mama_scale_idx] = 512.0;
                 assert!(!ppo.admits(&pre_seed_scaled));
                 for input in [0.0, f64::NAN] {
                     next.fill(SENTINEL);
@@ -327,7 +326,8 @@ fn recursive_ppo_declined_step_preserves_caller_next_buffer() {
 
                 let mut dual_scale = valid.clone();
                 dual_scale[mama_scale_idx] = -64.0;
-                dual_scale[slow_decay_idx] = 512.0;
+                dual_scale.push(512.0);
+                next.push(SENTINEL);
                 assert!(!ppo.admits(&dual_scale));
                 for input in [0.0, f64::NAN] {
                     next.fill(SENTINEL);

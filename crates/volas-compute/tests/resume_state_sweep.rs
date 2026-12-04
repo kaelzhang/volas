@@ -336,13 +336,13 @@ fn resume_scale_markers_are_validated_before_reading() {
         }
     }
     for bad in [-1.0, -f64::MAX, f64::NEG_INFINITY] {
-        let mut atr_next = [42.0];
-        if raw::atr_resume_one(&h, &l, &c, 5, 40, &[bad], &mut atr_next).is_some()
-            || atr_next != [42.0]
+        let mut atr_next = [42.0; 2];
+        if raw::atr_resume_one(&h, &l, &c, 5, 40, &[bad, 0.0], &mut atr_next).is_some()
+            || atr_next != [42.0; 2]
         {
             accepted.push(("atr", bad));
         }
-        if raw::atr_resume(&h, &l, &c, 5, 60, &[bad], &mut out).is_some() {
+        if raw::atr_resume(&h, &l, &c, 5, 60, &[bad, 0.0], &mut out).is_some() {
             accepted.push(("atr empty tail", bad));
         }
     }
@@ -385,7 +385,8 @@ fn a_lowered_atr_state_from_the_kernel_is_admitted() {
     let low = [-f64::MAX; 4];
     let close = [0.0; 4];
     let state = raw::atr_final_state(&high[..3], &low[..3], &close[..3], 2).unwrap();
-    assert!(state[0].is_finite() && state[0] < 0.0);
+    assert!(state[0].is_finite() && state[0] > 0.0);
+    assert_eq!(state[1], -64.0);
     let mut out = vec![42.0];
     let after = raw::atr_resume(&high, &low, &close, 2, 3, &state, &mut out).unwrap();
     assert_eq!(out, [42.0, f64::INFINITY]);

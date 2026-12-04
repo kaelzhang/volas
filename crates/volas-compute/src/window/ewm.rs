@@ -280,20 +280,14 @@ fn gap_fits_native(weight: f64, observations: usize, w: Weights) -> bool {
     !w.decays_gap(observations) || w.decay.0 == 0.0 || weight * (w.decay.0 * w.decay.0) >= MIN_DECAY
 }
 
-// Test a nonzero magnitude against the floor with one unsigned comparison.
-#[inline(always)]
-fn below_floor(value: f64, floor: f64) -> bool {
-    value.abs().to_bits().wrapping_sub(1) < floor.to_bits() - 1
-}
-
 impl State<f64> {
     #[inline(always)]
     fn near_underflow<const CORRELATION: bool>(&self) -> bool {
         // A nonzero decay is at least 2^-53. Change units while the
         // carried moments still have a full significand before the next step.
         const MOMENT_FLOOR: f64 = f64::from_bits((1023 - 958) << 52);
-        below_floor(self.cov, MOMENT_FLOOR)
-            | (CORRELATION && (below_floor(self.vx, MOMENT_FLOOR) | below_floor(self.vy, MOMENT_FLOOR)))
+        volas_numeric::ieee::below_floor(self.cov, MOMENT_FLOOR)
+            | (CORRELATION && (volas_numeric::ieee::below_floor(self.vx, MOMENT_FLOOR) | volas_numeric::ieee::below_floor(self.vy, MOMENT_FLOOR)))
     }
 }
 
@@ -348,7 +342,7 @@ pub fn ewm_mean(data: &[f64], alpha: f64, adjust: bool, ignore_na: bool, min_per
                     let next = num / (old + new);
                     if !next.is_finite() {
                         // The weighted sum can overflow even when the mean fits.
-                        mean = crate::range::widened([mean, x], 1, |[mean, x]| (old * mean + new * x) / (old + new));
+                        mean = volas_numeric::scale::widened([mean, x], 1, |[mean, x]| (old * mean + new * x) / (old + new));
                     } else if (om.abs() < f64::MIN_POSITIVE && mean != 0.0)
                         || (nx.abs() < f64::MIN_POSITIVE && x != 0.0)
                         || (next.abs() < f64::MIN_POSITIVE && num != 0.0)
@@ -465,7 +459,7 @@ impl Number for f64 {
     fn deviations_fit<const PAIRED: bool>(dx: Self, dy: Self) -> bool {
         // Check before forming products: 2^-100 * (2^-450)^2 is still normal.
         const FLOOR: f64 = f64::from_bits((1023 - 450) << 52);
-        !below_floor(dx, FLOOR) && (!PAIRED || !below_floor(dy, FLOOR))
+        !volas_numeric::ieee::below_floor(dx, FLOOR) && (!PAIRED || !volas_numeric::ieee::below_floor(dy, FLOOR))
     }
 
     #[inline(always)]

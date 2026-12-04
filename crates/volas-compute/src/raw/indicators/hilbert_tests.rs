@@ -268,7 +268,7 @@ fn a_forged_state_is_refused() {
         assert!(ht_dcperiod_resume(&price, 80, &st, &mut Vec::new()).is_none(), "cursor {at}={v}");
         assert!(ht_phasor_resume(&price, true, 80, &st, &mut Vec::new()).is_none());
     }
-    for (at, v) in [(CORE_STATE_LEN - 3, 2.0), (CORE_STATE_LEN - 2, 1101.0), (CORE_STATE_LEN - 2, 0.5),
+    for (at, v) in [(CORE_STATE_LEN - 3, 2.0), (CORE_STATE_LEN - 2, -1101.0), (CORE_STATE_LEN - 2, 0.5),
         (CORE_STATE_LEN - 2, f64::NAN), (CORE_STATE_LEN - 1, 1.0)] {
         let st = forge(core.clone(), at, v);
         assert!(ht_dcperiod_resume(&price, 80, &st, &mut Vec::new()).is_none(), "scale word {at}={v}");
@@ -346,17 +346,17 @@ fn mama_scale_state_rejects_out_of_range_and_overflowing_shifts_without_mutating
     assert!(res.unwrap().is_none(), "-1 + i32::MIN must return None");
     assert_eq!(minus_one, before);
 
-    // Lowered history (`lowered == 64`): spread admits down to -1164 and rejects -1165 / 1101.
+    // Lowered history (`lowered == -64`): spread admits down to -1164 and rejects -1165 / 1101.
     let high_prices = [2.0_f64.powi(1005); 33];
     let lowered_base = mama_state(&high_prices, 0.5, 0.05).unwrap();
     let lowered = lowered_base[CORE_STATE_LEN - 1] as i32;
-    assert_eq!(lowered, 64);
-    let spread = lowered_base[CORE_STATE_LEN - 2] as i32;
+    assert_eq!(lowered, -64);
+    let spread = -(lowered_base[CORE_STATE_LEN - 2] as i32);
     let mut at_lo = lowered_base.clone();
-    assert!(mama_scale_state(&mut at_lo, -1100 - lowered - spread).is_some());
+    assert!(mama_scale_state(&mut at_lo, -1100 + lowered - spread).is_some());
     assert!(mama_state_admits(&at_lo));
     let mut past_lo = lowered_base.clone();
-    assert!(mama_scale_state(&mut past_lo, -1101 - lowered - spread).is_none());
+    assert!(mama_scale_state(&mut past_lo, -1101 + lowered - spread).is_none());
     assert_eq!(past_lo, lowered_base);
     let mut past_hi = lowered_base.clone();
     assert!(mama_scale_state(&mut past_hi, 1101 - spread).is_none());

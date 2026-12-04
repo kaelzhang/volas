@@ -32,7 +32,7 @@ macro_rules! ht_pass {
 /// Serialized MAMA kernel words, owned by the Hilbert family.
 pub const MAMA_STATE_LEN: usize = CORE_STATE_LEN + MamaState::WORDS;
 pub(crate) const MAMA_LOOKBACK: usize = LB_PERIOD;
-use crate::range::decay::{DecayScale, Magnitude};
+use volas_numeric::scale::{ScalePower, Magnitude};
 use crate::raw::smoothing::Weighted;
 
 /// `HT_DCPERIOD`: the smoothed dominant-cycle period.
@@ -72,8 +72,8 @@ fn ht_phasor_as<const CAREFUL: bool>(price: &[f64]) -> (Vec<f64>, Vec<f64>) {
     // pass but skip the full-history HtBar scratch vector.
     core.steps::<CAREFUL>(price, PERIOD_START..n, |_, i, b| {
         if i >= LB_PERIOD {
-            inphase[i] = raise(b.i1, b.lowered);
-            quad[i] = raise(b.q1, b.lowered);
+            inphase[i] = b.lowered.unscale(b.i1);
+            quad[i] = b.lowered.unscale(b.q1);
         }
     });
     (inphase, quad)
@@ -106,7 +106,7 @@ fn ht_phasor_line_as<const CAREFUL: bool>(price: &[f64], quadrature: bool) -> Ve
     core.steps::<CAREFUL>(price, PERIOD_START..n, |_, i, b| {
         if i >= LB_PERIOD {
             // SAFETY: `steps` checked its span against `price`, so `i < n`, the buffer's length.
-            unsafe { out.set(i, raise(if quadrature { b.q1 } else { b.i1 }, b.lowered)) };
+            unsafe { out.set(i, b.lowered.unscale(if quadrature { b.q1 } else { b.i1 })) };
         }
     });
     out.finish()
@@ -163,7 +163,7 @@ fn ht_trendline_as<const CAREFUL: bool>(price: &[f64]) -> Vec<f64> {
         // TA-Lib's iTrend recurrence is per-bar, but only bars >= LB_PHASE are visible.
         let v = itrend.push::<CAREFUL>(price, today, b);
         if today >= LB_PHASE {
-            out[today] = raise(v, b.lowered);
+            out[today] = b.lowered.unscale(v);
         }
     });
     out
@@ -374,7 +374,7 @@ pub fn ht_phasor_resume(
     out.reserve(n.saturating_sub(from));
     for today in from..n {
         let b = core.step(price, today);
-        out.push(masked(today, LB_PERIOD, raise(if quad { b.q1 } else { b.i1 }, b.lowered)));
+        out.push(masked(today, LB_PERIOD, b.lowered.unscale(if quad { b.q1 } else { b.i1 })));
     }
     Some(core.serialize())
 }
@@ -512,7 +512,7 @@ pub fn ht_trendline_resume(
     out.reserve(n.saturating_sub(from));
     for today in from..n {
         let b = core.step(price, today);
-        out.push(masked(today, LB_PHASE, raise(itrend.push::<true>(price, today, b), b.lowered)));
+        out.push(masked(today, LB_PHASE, b.lowered.unscale(itrend.push::<true>(price, today, b))));
     }
     Some(core.serialize_with_tail(&itrend.words()))
 }
@@ -743,56 +743,35 @@ fn mama_step<const CAREFUL: bool, const FOLLOW: bool>(
     if CAREFUL {
         average.rescale(price_today, b.lowered);
     }
-    let price = if CAREFUL { volas_numeric::ieee::shift(price_today, -average.scale) } else { price_today };
+    let price = if CAREFUL { average.scale.input(price_today) } else { price_today };
     average.mama = Weighted::new(alpha).plain(average.mama, price);
     if FOLLOW {
         average.fama = Weighted::new(0.5 * alpha).plain(average.fama, average.mama);
     }
 }
 
-/// Advance `average.mama` under `scale` while keeping the Hilbert core in raw
-/// price units and `fama` in plain units so their slower decays (`0.8^t` and
-/// `0.75^t`) neither overflow nor hold back `mama`'s `DecayScale`.
+/// Keep the faster MAMA decay independent of the Hilbert core and FAMA.
 fn mama_step_scaled(
-    b: &HtBar,
-    price_today: f64,
-    fast_limit: f64,
-    slow_limit: f64,
+    b: &HtBar, price_today: f64, fast_limit: f64, slow_limit: f64,
     average: &mut MamaState,
-    scale: &mut DecayScale,
-) -> f64 {
+) -> (f64, ScalePower) {
     let alpha = mama_alpha(b, fast_limit, slow_limit, &mut average.phase);
-    let carried = if *scale == DecayScale::PLAIN {
-        Magnitude::of(DecayScale::PLAIN.convert_shifted(average.mama, average.scale))
-    } else {
-        Magnitude::of(average.mama)
-    };
-    let desired = scale.for_step(carried, Magnitude::of(price_today));
-    if desired == DecayScale::PLAIN {
-        if *scale != DecayScale::PLAIN {
-            average.mama = DecayScale::PLAIN.convert(average.mama, *scale);
-            *scale = DecayScale::PLAIN;
-        }
+    let from = average.decay_scale();
+    let carried = if from.is_plain() { average.value(false) } else { average.mama };
+    let desired = from.for_step(Magnitude::of(carried), Magnitude::of(price_today));
+    if desired.is_plain() {
         average.rescale(price_today, b.lowered);
-        let price = volas_numeric::ieee::shift(price_today, -average.scale);
+        let price = average.scale.input(price_today);
         average.mama = Weighted::new(alpha).plain(average.mama, price);
         average.fama = Weighted::new(0.5 * alpha).plain(average.fama, average.mama);
-        average.value(false)
+        (average.value(false), desired)
     } else {
-        if *scale != desired {
-            if *scale == DecayScale::PLAIN {
-                average.mama = desired.convert_shifted(average.mama, average.scale);
-                average.fama = DecayScale::PLAIN.convert_shifted(average.fama, average.scale);
-                average.scale = 0;
-            } else {
-                average.mama = desired.convert(average.mama, *scale);
-            }
-            *scale = desired;
-        }
-        let price = desired.input(price_today);
-        average.mama = Weighted::new(alpha).plain(average.mama, price);
-        average.fama = Weighted::new(0.5 * alpha).plain(average.fama, DecayScale::PLAIN.convert(average.mama, desired));
-        average.mama
+        average.mama = desired.convert(average.mama, average.scale);
+        average.fama = average.fama_scale().unscale(average.fama);
+        average.scale = desired;
+        average.mama = Weighted::new(alpha).plain(average.mama, desired.input(price_today));
+        average.fama = Weighted::new(0.5 * alpha).plain(average.fama, desired.unscale(average.mama));
+        (average.mama, desired)
     }
 }
 
@@ -801,41 +780,49 @@ struct MamaState {
     mama: f64,
     fama: f64,
     phase: f64,
-    scale: i32,
+    scale: ScalePower,
 }
 
 impl MamaState {
     const WORDS: usize = 4;
 
     #[cold]
-    fn rescale(&mut self, price: f64, core_scale: i32) {
-        let magnitude = self.mama.abs().max(self.fama.abs());
-        let top = volas_numeric::ieee::shift(magnitude, self.scale).max(price.abs());
-        let scale = if top != 0.0 && top < PRICE_LOW { -64 }
-            else if core_scale > 0 || top > PRICE_HIGH { 64 } else { 0 };
+    fn rescale(&mut self, price: f64, core_scale: ScalePower) {
+        let top = self.value(false).abs().max(self.value(true).abs()).max(price.abs());
+        let scale = if top != 0.0 && top < PRICE_LOW { ScalePower::RAISED }
+            else if !core_scale.is_plain() || top > PRICE_HIGH { ScalePower::LOWERED } else { ScalePower::PLAIN };
         if scale != self.scale {
-            let change = self.scale - scale;
-            self.mama = volas_numeric::ieee::shift(self.mama, change);
-            self.fama = volas_numeric::ieee::shift(self.fama, change);
+            self.mama = scale.convert(self.mama, self.scale);
+            self.fama = scale.convert(self.fama, self.fama_scale());
             self.scale = scale;
         }
     }
 
     #[inline]
     fn value(&self, following: bool) -> f64 {
-        let value = if following { self.fama } else { self.mama };
-        if self.scale == 0 { value } else { volas_numeric::ieee::shift(value, self.scale) }
+        if following { self.fama_scale().unscale(self.fama) } else { self.scale.unscale(self.mama) }
+    }
+
+    #[inline]
+    fn decay_scale(&self) -> ScalePower {
+        if self.scale.is_decay() { self.scale } else { ScalePower::PLAIN }
+    }
+
+    #[inline]
+    fn fama_scale(&self) -> ScalePower {
+        if self.scale.is_decay() { ScalePower::PLAIN } else { self.scale }
     }
 
     fn words(&self) -> [f64; Self::WORDS] {
-        [self.mama, self.fama, self.phase, f64::from(self.scale)]
+        [self.mama, self.fama, self.phase, self.scale.encode()]
     }
 
     fn read_in<const COMPLETE: bool>(tail: &[f64]) -> Option<Self> {
         let &[mama, fama, phase, scale] = tail else { return None; };
         let finite = !COMPLETE || (mama.is_finite() && fama.is_finite() && phase.is_finite());
-        if !finite || !matches!(scale, -64.0 | 0.0 | 64.0) { return None; }
-        Some(Self { mama, fama, phase, scale: scale as i32 })
+        let scale = ScalePower::decode(scale)?;
+        if !finite || !(scale.is_decay() || scale == ScalePower::LOWERED || scale == ScalePower::RAISED) { return None; }
+        Some(Self { mama, fama, phase, scale })
     }
 }
 
@@ -924,10 +911,9 @@ pub fn mama_state_admits(state: &[f64]) -> bool {
         && MamaState::read_in::<true>(&state[CORE_STATE_LEN..]).is_some()
 }
 
-/// A persisted scaled MAMA state must carry `MamaState.scale == 0` whenever
-/// `DecayScale` owns the scaling, preventing conflicting dual scales.
-pub(crate) fn mama_admits_scaled(state: &[f64], scale: DecayScale) -> bool {
-    mama_state_admits(state) && (scale == DecayScale::PLAIN || state[MAMA_STATE_LEN - 1] == 0.0)
+/// The scale of the MAMA value when the adaptive PPO leg projects its result.
+pub(crate) fn mama_decay_scale(state: &[f64]) -> Option<ScalePower> {
+    Some(MamaState::read_in::<true>(state.get(CORE_STATE_LEN..)?)?.decay_scale())
 }
 
 /// Shift every price-valued word in a serialized MAMA kernel by `2^shift`.
@@ -951,46 +937,44 @@ pub(crate) fn mama_scale_state(kernel: &mut [f64], shift: i32) -> Option<()> {
 pub(crate) fn mama_within_magnitude(kernel: &[f64], limit: f64) -> bool {
     let Some(core) = kernel.get(..CORE_STATE_LEN).and_then(|s| s.try_into().ok()).and_then(HtCoreState::deserialize_in::<true>) else { return false };
     let Some(average) = MamaState::read_in::<true>(&kernel[CORE_STATE_LEN..]) else { return false };
-    core.within_magnitude(limit) && average.mama.abs() < limit && average.fama.abs() < limit
+    core.within_magnitude(limit)
+        && average.value(false).abs() < limit
+        && average.value(true).abs() < limit
 }
 
-/// Seed MAMA over its 33-row window with `mama` carried under `DecayScale`.
+/// Seed MAMA over its 33-row window with `mama` carried under `ScalePower`.
 #[cold]
 #[inline(never)]
 pub(crate) fn mama_seed_scaled(
     price: &[f64; MAMA_LOOKBACK + 1], fast_limit: f64, slow_limit: f64,
     kernel: &mut [f64; MAMA_STATE_LEN],
-) -> (f64, DecayScale) {
+) -> (f64, ScalePower) {
     let mut core = HtCoreState::seed::<true>(price, PERIOD_START);
     let mut average = MamaState::default();
-    let mut scale = DecayScale::PLAIN;
-    let mut value = f64::NAN;
+    let mut result = (f64::NAN, ScalePower::PLAIN);
     for today in PERIOD_START..price.len() {
         let bar = core.step(price, today);
-        value = mama_step_scaled(&bar, price[today], fast_limit, slow_limit, &mut average, &mut scale);
+        result = mama_step_scaled(&bar, price[today], fast_limit, slow_limit, &mut average);
     }
     core.write_state(&mut kernel[..CORE_STATE_LEN]);
     kernel[CORE_STATE_LEN..].copy_from_slice(&average.words());
-    (value, scale)
+    result
 }
 
-/// Step one MAMA row with `mama` carried under `DecayScale`, staging into `next`.
+/// Step one MAMA row with `mama` carried under `ScalePower`, staging into `next`.
 #[cold]
 #[inline(never)]
 pub(crate) fn mama_step_one_scaled(
     price: &[f64], fast_limit: f64, slow_limit: f64, row: usize,
-    state: &[f64], mut scale: DecayScale, next: &mut [f64],
-) -> Option<(f64, DecayScale)> {
+    state: &[f64], next: &mut [f64],
+) -> Option<(f64, ScalePower)> {
     let mut core = ht_core_resume_setup::<true>(state, row, price.len(), PERIOD_START, MamaState::WORDS)?;
     let mut average = MamaState::read_in::<true>(&state[CORE_STATE_LEN..])?;
-    if scale != DecayScale::PLAIN && average.scale != 0 {
-        return None;
-    }
     let bar = core.step(price, row);
-    let value = mama_step_scaled(&bar, price[row], fast_limit, slow_limit, &mut average, &mut scale);
+    let result = mama_step_scaled(&bar, price[row], fast_limit, slow_limit, &mut average);
     core.write_state(&mut next[..CORE_STATE_LEN]);
     next[CORE_STATE_LEN..].copy_from_slice(&average.words());
-    Some((value, scale))
+    Some(result)
 }
 
 

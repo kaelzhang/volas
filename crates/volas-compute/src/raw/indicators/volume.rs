@@ -3,7 +3,7 @@
 // ---------------------------------------------------------------------------
 
 use crate::missing;
-use crate::range::{Scaled, Total};
+use volas_numeric::scale::{ScaledState, Total};
 use crate::raw::smoothing;
 
 /// On Balance Volume (TA-Lib OBV): a running total that adds the bar's volume when
@@ -18,9 +18,9 @@ pub fn obv(real: &[f64], volume: &[f64]) -> Vec<f64> {
     obv_totals(real, volume).0
 }
 
-/// OBV's batch pass and its total as of the last row ([`crate::range::totals`]).
+/// OBV's batch pass and its total as of the last row ([`volas_numeric::scale::totals`]).
 fn obv_totals(real: &[f64], volume: &[f64]) -> (Vec<f64>, Total) {
-    crate::range::totals(real.len(), volume[0], false, |i| obv_move(real[i - 1], real[i], volume[i]),
+    volas_numeric::scale::totals(real.len(), volume[0], false, |i| obv_move(real[i - 1], real[i], volume[i]),
         |obv, i| *obv = obv_step(*obv, real[i - 1], real[i], volume[i]))
 }
 
@@ -77,7 +77,7 @@ pub fn ad_final_state(
     Some(ad_totals(high, low, close, volume).1.state_with(&[]))
 }
 
-/// Final ADOSC state `[ad_line, fast_ema, slow_ema, scale]` ([`Scaled`]) after a full [`adosc`]
+/// Final ADOSC state `[ad_line, fast_ema, slow_ema, scale]` ([`ScaledState`]) after a full [`adosc`]
 /// compute. Mirrors [`adosc`]'s exact fused EMA recurrence so an [`adosc_resume`]
 /// continues on identical bits. `None` for an empty series or zero period.
 pub fn adosc_final_state(
@@ -112,7 +112,7 @@ pub fn adosc_final_state(
 /// Appends rows `[from, n)` to `out` and returns the carried state.
 fn obv_decode<const COMPLETE: bool>(state: &[f64]) -> Option<(Total, f64)> {
     if state.len() != Total::WORDS + 1 { return None; }
-    let obv = Total::from_state_in::<COMPLETE>(state)?;
+    let obv = Total::from_upper_state_in::<COMPLETE>(state)?;
     let prev = state[2];
     if COMPLETE && !prev.is_finite() { return None; }
     Some((obv, prev))
@@ -183,7 +183,7 @@ pub fn ad_resume(
 ) -> Option<Vec<f64>> {
     if from > close.len() || [high, low, volume].iter().any(|s| s.len() != close.len()) { return None; }
     let n = close.len();
-    let mut ad = Total::from_state_unbounded(state)?;
+    let mut ad = Total::from_upper_state_in::<false>(state)?;
     out.reserve(n.saturating_sub(from));
     for i in from..n {
         ad.add(money_flow_volume(high[i], low[i], close[i], volume[i]));
@@ -194,7 +194,7 @@ pub fn ad_resume(
 
 /// Resume ADOSC (Chaikin A/D Oscillator) from a carried state over the new rows
 /// `[from, n)`, bit-identical to a full [`adosc`] recompute.
-/// `state = [ad_line, fast_ema, slow_ema, scale]` ([`Scaled`]) as of row `from - 1`. The two EMAs are
+/// `state = [ad_line, fast_ema, slow_ema, scale]` ([`ScaledState`]) as of row `from - 1`. The two EMAs are
 /// advanced with TA-Lib's exact `(price − prev)·k + prev` (fused) recurrence — the
 /// same step ([`Adosc`]) as [`adosc`], so the carried-state continuation lands on
 /// identical bits, and the same warm-up mask (a state captured inside the warm-up
@@ -217,7 +217,7 @@ pub fn adosc_resume(
     if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return None; }
     if fast == 0 || slow == 0 || from == 0 || from > close.len() { return None; }
     let state: &[f64; 4] = state.try_into().ok()?;
-    let mut a = Adosc(Scaled::from_state_unbounded(state)?);
+    let mut a = Adosc(ScaledState::from_upper_state_in::<false>(state)?);
     let weights = adosc_weights(fast, slow);
     out.reserve(close.len().saturating_sub(from));
     out.extend((from..close.len()).map(|i| {
@@ -343,11 +343,11 @@ pub fn ad(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> 
     ad_totals(high, low, close, volume).0
 }
 
-/// AD's batch pass and its line as of the last row ([`crate::range::totals`]); `n >= 1`.
+/// AD's batch pass and its line as of the last row ([`volas_numeric::scale::totals`]); `n >= 1`.
 fn ad_totals(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> (Vec<f64>, Total) {
     let flow = |i: usize| money_flow_volume(high[i], low[i], close[i], volume[i]);
     // the line starts from zero (`0 + flow` — a `-0.0` flow reads `+0.0`, as TA-Lib's)
-    crate::range::totals(close.len(), 0.0 + flow(0), false,
+    volas_numeric::scale::totals(close.len(), 0.0 + flow(0), false,
         |i| money_flow_plain(high[i], low[i], close[i], volume[i]), |ad, i| ad.add(flow(i)))
 }
 
@@ -402,7 +402,7 @@ pub fn adosc(
     adosc_scaled(high, low, close, volume, fast, slow, out)
 }
 
-/// [`adosc`] on its line and averages carried at their scale ([`Scaled`]) — where the
+/// [`adosc`] on its line and averages carried at their scale ([`ScaledState`]) — where the
 /// plain line or its averages left the range.
 #[cold]
 #[inline(never)]
@@ -420,7 +420,7 @@ fn adosc_scaled(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], fast: 
 /// ADOSC's running state — the A/D line and its fast / slow EMAs — and the one owner of
 /// its seed, step and warm-up mask, shared by [`adosc`], [`adosc_final_state`] and
 /// [`adosc_resume`].
-struct Adosc(Scaled<3>);
+struct Adosc(ScaledState<3>);
 
 /// Fixed coefficients for one full pass or continuation.
 #[inline]
@@ -432,7 +432,7 @@ impl Adosc {
     /// The state at bar 0: both EMAs seeded with the first A/D value.
     fn seed(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Self {
         let line = money_flow_volume(high[0], low[0], close[0], volume[0]);
-        Adosc(Scaled::plain([line, line, line]))
+        Adosc(ScaledState::plain([line, line, line]))
     }
 
     /// Advance over bar `i`. The EMAs use `ta_ADOSC.c`'s weighted form
@@ -515,7 +515,7 @@ pub fn obv_resume_one(
     }
     let (obv, prev) = obv_decode::<false>(state)?;
     let obv = obv_step(obv, prev, real[row], volume[row]);
-    obv.write_state(&[real[row]], next);
+    obv.write_state_with(&[real[row]], next);
     Some(obv.value())
 }
 
@@ -537,8 +537,8 @@ pub fn ad_resume_one(
     if state.len() != Total::WORDS || next.len() != state.len() || row >= close.len() {
         return None;
     }
-    let ad = Total::from_state_unbounded(state)?.plus(money_flow_volume(high[row], low[row], close[row], volume[row]));
-    ad.write_state(&[], next);
+    let ad = Total::from_upper_state_in::<false>(state)?.plus(money_flow_volume(high[row], low[row], close[row], volume[row]));
+    ad.write_state(next);
     Some(ad.value())
 }
 
@@ -548,11 +548,11 @@ pub fn obv_state_admits(state: &[f64]) -> bool {
 }
 #[doc(hidden)]
 pub fn ad_state_admits(state: &[f64]) -> bool {
-    state.len() == Total::WORDS && Total::from_state(state).is_some()
+    state.len() == Total::WORDS && Total::from_upper_state_in::<true>(state).is_some()
 }
 #[doc(hidden)]
 pub fn adosc_state_admits(state: &[f64]) -> bool {
-    state.len() == Scaled::<3>::WORDS && Scaled::<3>::from_state(state).is_some()
+    state.len() == ScaledState::<3>::WORDS && ScaledState::<3>::from_upper_state_in::<true>(state).is_some()
 }
 
 

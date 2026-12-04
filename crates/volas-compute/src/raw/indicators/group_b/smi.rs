@@ -1,7 +1,8 @@
 //! Stochastic momentum's two double-EMA cascades and optional signal EMA.
-use crate::range::{self, decay::{DecayScale, Magnitude, near_decay}};
+use volas_numeric::scale::{ScalePower, Magnitude};
 use crate::raw::indicators::MaStage;
 
+use volas_numeric::ieee::near_decay;
 fn initial(d: usize, signal: Option<usize>, rows: usize) -> Option<Vec<f64>> {
     let mut state = Vec::new();
     for p in std::iter::repeat_n(d, 4).chain(signal) { state.extend(MaStage::ema(p).initial(rows, 0)?); }
@@ -69,16 +70,16 @@ fn step_prices(prices: [f64; 3], d: usize, signal: Option<usize>, row: usize, st
     let values = differences(prices);
     let input = Magnitude::peak(&values);
     let small_input = values.iter().copied().any(near_decay);
-    if state[end] == 1.0 {
+    if state[end] == ScalePower::LOWERED.encode() {
         if d == 1 && values.iter().all(|x| x.is_finite()) {
-            let desired = DecayScale::PLAIN.for_channels(Magnitude::ZERO, false, &values);
-            return step_at_scale(prices, values, ema, signal, row, state, next, DecayScale::PLAIN, desired, true);
+            let desired = ScalePower::PLAIN.for_channels(Magnitude::ZERO, false, &values);
+            return step_at_scale(prices, values, ema, signal, row, state, next, ScalePower::PLAIN, desired, true);
         }
         return step_lowered(prices, ema, signal, row, state, next);
     }
-    let scale = DecayScale::decode(state[end])?;
+    let scale = ScalePower::decode(state[end])?;
     let desired = if input.is_ordinary() && !small_input {
-        DecayScale::PLAIN
+        ScalePower::PLAIN
     } else {
         let (stage_peak, small_stage) = if d == 1 { (Magnitude::ZERO, false) } else {
             state[..4 * len].chunks_exact(len).fold((Magnitude::ZERO, false), |(m, small), stage| {
@@ -89,7 +90,7 @@ fn step_prices(prices: [f64; 3], d: usize, signal: Option<usize>, row: usize, st
         };
         scale.for_channels(stage_peak, small_stage, &values)
     };
-    if desired != DecayScale::PLAIN || scale != DecayScale::PLAIN {
+    if desired != ScalePower::PLAIN || scale != ScalePower::PLAIN {
         return step_at_scale(prices, values, ema, signal, row, state, next, scale, desired, d == 1);
     }
     if values.iter().any(|x| x.is_infinite()) && prices.iter().all(|x| x.is_finite()) {
@@ -105,24 +106,24 @@ fn step_prices(prices: [f64; 3], d: usize, signal: Option<usize>, row: usize, st
 #[allow(clippy::too_many_arguments)]
 fn step_at_scale(
     prices: [f64; 3], values: [f64; 2], ema: MaStage, signal: Option<usize>, row: usize,
-    state: &[f64], next: &mut [f64], scale: DecayScale, desired: DecayScale, identity: bool,
+    state: &[f64], next: &mut [f64], scale: ScalePower, desired: ScalePower, identity: bool,
 ) -> Option<f64> {
     let len = ema.state_len();
     let end = state.len() - 1;
     let mut changed;
-    let prev = if scale != desired || state[end] == 1.0 {
+    let prev = if scale != desired || state[end] == ScalePower::LOWERED.encode() {
         changed = state.to_vec();
         if identity {
             changed[..4 * len].fill(0.0);
         } else {
             change_units(&mut changed[..4 * len], len, |x| desired.convert(x, scale));
         }
-        changed[end] = desired.word();
+        changed[end] = desired.encode();
         &changed
     } else {
         state
     };
-    if desired == DecayScale::PLAIN && values.iter().any(|x| x.is_infinite()) && prices.iter().all(|x| x.is_finite()) {
+    if desired == ScalePower::PLAIN && values.iter().any(|x| x.is_infinite()) && prices.iter().all(|x| x.is_finite()) {
         return step_lowered(prices, ema, signal, row, prev, next);
     }
     // Scaling the prices first preserves the half of an odd subnormal width.
@@ -134,7 +135,7 @@ fn step_at_scale(
         differences(prices_at_scale)
     };
     let value = step_cascades(terms, ema, signal, row, &prev[..end], &mut next[..end])?;
-    next[end] = desired.word();
+    next[end] = desired.encode();
     Some(value)
 }
 
@@ -146,20 +147,20 @@ fn step_lowered(prices: [f64; 3], ema: MaStage, signal: Option<usize>, row: usiz
     let mut lowered;
     let state = if state[end] == 0.0 {
         lowered = state[..end].to_vec();
-        change_units(&mut lowered[..4 * len], len, range::lower);
+        change_units(&mut lowered[..4 * len], len, volas_numeric::scale::lower);
         &lowered
     } else {
         &state[..end]
     };
-    let output = step_cascades(differences(prices.map(range::lower)), ema, signal, row, state, &mut next[..end])?;
+    let output = step_cascades(differences(prices.map(volas_numeric::scale::lower)), ema, signal, row, state, &mut next[..end])?;
     let price_words = &mut next[..4 * len];
     let back = price_words.chunks_exact(len).all(|stage| {
-        stage[1..].iter().all(|x| range::raise(*x).abs() < f64::MAX / 4.0)
+        stage[1..].iter().all(|x| volas_numeric::scale::raise(*x).abs() < f64::MAX / 4.0)
     });
     if back {
-        change_units(price_words, len, range::raise);
+        change_units(price_words, len, volas_numeric::scale::raise);
     }
-    next[end] = if back { 0.0 } else { 1.0 };
+    next[end] = if back { 0.0 } else { ScalePower::LOWERED.encode() };
     Some(output)
 }
 
@@ -291,7 +292,7 @@ fn wide_series(hh: &[f64], ll: &[f64], close: &[f64], d: usize, signal: Option<u
 }
 
 fn stoch_momentum_scale_admits(word: f64) -> bool {
-    word == 1.0 || DecayScale::decode(word).is_some()
+    ScalePower::decode(word).is_some_and(|s| s == ScalePower::LOWERED || s.is_decay())
 }
 
 /// Exact word length of a stochastic-momentum checkpoint state.

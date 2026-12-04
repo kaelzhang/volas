@@ -6,7 +6,7 @@ use crate::missing;
 
 /// HMA's blend `2·WMA(n/2) − WMA(n)`, the one owner of it for the full computation and
 /// the step; finite averages whose blend overflows although it is a number are blended
-/// scaled into range ([`crate::range::widened`]).
+/// scaled into range ([`volas_numeric::scale::widened`]).
 #[inline(always)]
 fn hma_blend(half: f64, full: f64) -> f64 {
     let value = hma_blend_of(half, full);
@@ -22,7 +22,7 @@ fn hma_blend_of(half: f64, full: f64) -> f64 {
 #[cold]
 #[inline(never)]
 fn hma_blend_wide(half: f64, full: f64) -> f64 {
-    crate::range::widened([half, full], 1, |[half, full]| hma_blend_of(half, full))
+    volas_numeric::scale::widened([half, full], 1, |[half, full]| hma_blend_of(half, full))
 }
 
 /// [`hma`]'s state parts: `(period / 2, round(√period))`.

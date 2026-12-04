@@ -701,7 +701,7 @@ assert pickle.loads(pickle.dumps(volas.NA)) is volas.NA
 
 **Wire format.** A pickle is the call `volas_rs._unpickle(state)`, where `state` is a
 `dict` of builtins and NumPy arrays. Its `'format'` entry is the wire-format
-**version** — currently `1` — and its `'type'` entry is `'DataFrame'`, `'Series'`,
+**version** — currently `2` — and its `'type'` entry is `'DataFrame'`, `'Series'`,
 `'Row'` or `'Timestamp'`; a reader refuses any other `format` with a `ValueError`
 instead of guessing. A frame's state holds `names`, `columns` (each a
 `(dtype, values, valid)` triple: the dtype name, the stored values, and `None` or a
@@ -731,7 +731,7 @@ bars of other columns, dtypes, periods or zone, a frame without a `DatetimeIndex
 a `window` state that is not the frame's (a margin smaller than a cached column
 reads, a declared column that is not cached, rows at or past the drop bound) raises a
 `ValueError` naming the field, e.g. `"state" of the cached column "ema:5"`. As with
-every pickle, load only data you trust.
+every pickle, load only data you trust. To migrate a format 1 frame, export its data with the original build and recreate the cached directives after import.
 
 ### df.to_numpy(dtype=None, na_value=...) -> np.ndarray
 
