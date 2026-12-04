@@ -4,13 +4,13 @@
 //! invariants and charges one shared host-memory budget before any payload buffer is
 //! copied or allocated, preventing memo-sharing amplification.
 
-use std::collections::HashMap;
-use std::ops::ControlFlow;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 
 use numpy::{
-    PyArray1, PyArrayDescrMethods, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods,
+    PyArray1, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray1, PyUntypedArray,
+    PyUntypedArrayMethods,
 };
-use pyo3::conversion::FromPyObjectOwned;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 use volas_core::{
@@ -20,7 +20,7 @@ use volas_core::{
 
 use crate::coerce::{numpy_bools, numpy_input, parse_dtype, Plain};
 use crate::pickle::{entry, malformed, tz_from_state};
-use crate::sequence::{declared_len, sequence_iter, sequence_with, Held};
+use crate::sequence::{declared_len, sequence_iter};
 use crate::{pyerr, TfState};
 
 /// Cumulative byte budget for one `_unpickle` call, bounded by the host's physical
@@ -51,31 +51,72 @@ impl PickleBudget {
     }
 }
 
-/// Read sequence items through [`sequence_with`], admitting the sequence's declared
-/// length against the shared `budget` on the first valid item and charging every item's
-/// slot and heap bytes into `budget` as it is read.
-pub(crate) fn budgeted_sequence_items<'py, T: FromPyObjectOwned<'py> + Held>(
+/// Read borrowed Python items through [`sequence_iter`], admitting the declared length
+/// on the first valid item and charging each item's Rust slot plus heap bytes into
+/// `budget` without copying string contents during Phase 1.
+fn budgeted_borrowed_items<'py, T>(
+    obj: &Bound<'py, PyAny>,
+    storage: &'static str,
+    slot: u128,
+    budget: &mut PickleBudget,
+    extract: impl Fn(Bound<'py, PyAny>) -> PyResult<(T, usize)>,
+) -> PyResult<Vec<T>> {
+    let mut iter = sequence_iter(obj)?;
+    let Some(first) = iter.next() else {
+        return Ok(Vec::new());
+    };
+    let (first_val, first_bytes) = extract(first?)?;
+    let declared = declared_len(obj)?.unwrap_or(0);
+    if declared > 0 {
+        let bytes = (declared as u128)
+            .saturating_mul(slot)
+            .saturating_add(first_bytes as u128);
+        budget.check_additional(declared, bytes, storage)?;
+    }
+    budget.charge(1, slot.saturating_add(first_bytes as u128), storage)?;
+    let mut out = Vec::new();
+    let initial = declared.clamp(1, 4096);
+    volas_core::reserve_row_storage(initial, storage, |n| out.try_reserve(n)).map_err(pyerr)?;
+    out.push(first_val);
+    for item in iter {
+        let (val, item_bytes) = extract(item?)?;
+        budget.charge(1, slot.saturating_add(item_bytes as u128), storage)?;
+        volas_core::reserve_row_storage(1, storage, |n| out.try_reserve(n)).map_err(pyerr)?;
+        out.push(val);
+    }
+    Ok(out)
+}
+
+/// Read Python `str` items into borrowed handles without copying UTF-8 bytes yet.
+pub(crate) fn budgeted_str_items<'py>(
     obj: &Bound<'py, PyAny>,
     storage: &'static str,
     budget: &mut PickleBudget,
-) -> PyResult<Vec<T>> {
-    let slot = std::mem::size_of::<T>() as u128;
-    let mut checked_declared = false;
-    sequence_with(obj, storage, |item| {
-        let value = item.extract::<T>().map_err(Into::into)?;
-        if !checked_declared {
-            checked_declared = true;
-            if let Some(declared) = declared_len(obj)? {
-                let bytes = (declared as u128)
-                    .saturating_mul(slot)
-                    .saturating_add(value.heap() as u128);
-                budget.check_additional(declared, bytes, storage)?;
-            }
-        }
-        budget.charge(1, slot + value.heap() as u128, storage)?;
-        Ok(ControlFlow::Continue(Some(value)))
+) -> PyResult<Vec<Bound<'py, PyString>>> {
+    budgeted_borrowed_items(obj, storage, std::mem::size_of::<String>() as u128, budget, |item| {
+        let s: Bound<'py, PyString> = item.extract()?;
+        let len = s.to_str()?.len();
+        Ok((s, len))
     })
-    .map(Option::unwrap_or_default)
+}
+
+/// Read Python `(str, str)` pairs into borrowed handles without copying UTF-8 bytes yet.
+pub(crate) fn budgeted_str_pairs<'py>(
+    obj: &Bound<'py, PyAny>,
+    storage: &'static str,
+    budget: &mut PickleBudget,
+) -> PyResult<Vec<(Bound<'py, PyString>, Bound<'py, PyString>)>> {
+    budgeted_borrowed_items(
+        obj,
+        storage,
+        std::mem::size_of::<(String, String)>() as u128,
+        budget,
+        |item| {
+            let (a, b): (Bound<'py, PyString>, Bound<'py, PyString>) = item.extract()?;
+            let len = a.to_str()?.len().saturating_add(b.to_str()?.len());
+            Ok(((a, b), len))
+        },
+    )
 }
 
 /// The bytes of a packed validity bitmap covering `len` cells plus the bool buffer read.
@@ -83,27 +124,93 @@ fn validity_budget_bytes(len: usize) -> u128 {
     (len as u128).div_ceil(64) * 8 + len as u128
 }
 
-/// Inspect a 1-D NumPy array of `T` (native or byte-swapped) without copying. Returns
-/// `Some((len, regular_borrowed))` where `regular_borrowed` is true when `numpy_input`
-/// borrows the array in place without allocating.
-pub(crate) fn inspect_plain<T: Plain>(v: &Bound<'_, PyAny>) -> PyResult<Option<(usize, bool)>> {
-    if let Ok(array) = v.cast::<PyArray1<T>>() {
-        let _reading = array.try_readonly()?;
-        let (len, stride) = (array.len(), array.strides()[0]);
-        let regular = (array.data() as usize).is_multiple_of(std::mem::align_of::<T>())
-            && (len < 2 || stride == std::mem::size_of::<T>() as isize);
-        return Ok(Some((len, regular)));
+#[allow(dead_code)] // Fields keep the NumPy borrow / object alive while `data` is read.
+enum NumpyHold<'py, T: Plain> {
+    Native(PyReadonlyArray1<'py, T>),
+    Swapped(Bound<'py, PyUntypedArray>),
+}
+
+/// Zero-copy read-only view over a 1-D NumPy array of `T` (native regular,
+/// strided, unaligned, or byte-swapped). Safe to read while no Python code runs.
+pub(crate) struct NumpyView<'py, T: Plain> {
+    _hold: NumpyHold<'py, T>,
+    data: *const u8,
+    len: usize,
+    stride: isize,
+    swapped: bool,
+    regular: bool,
+}
+
+impl<'py, T: Plain> NumpyView<'py, T> {
+    pub(crate) fn inspect(v: &Bound<'py, PyAny>) -> PyResult<Option<Self>> {
+        if let Ok(array) = v.cast::<PyArray1<T>>() {
+            let reading = array.try_readonly()?;
+            let (data, len, stride) = (
+                array.data().cast::<u8>().cast_const(),
+                array.len(),
+                array.strides()[0],
+            );
+            let regular = (data as usize).is_multiple_of(std::mem::align_of::<T>())
+                && (len < 2 || stride == std::mem::size_of::<T>() as isize);
+            return Ok(Some(Self {
+                _hold: NumpyHold::Native(reading),
+                data,
+                len,
+                stride,
+                swapped: false,
+                regular,
+            }));
+        }
+        let Ok(array) = v.cast::<PyUntypedArray>() else {
+            return Ok(None);
+        };
+        let dtype = array.dtype();
+        let other_order = if cfg!(target_endian = "little") { b'>' } else { b'<' };
+        let swapped = array.ndim() == 1
+            && dtype.kind() == T::KIND
+            && dtype.itemsize() == std::mem::size_of::<T>()
+            && dtype.byteorder() == other_order;
+        if !swapped {
+            return Ok(None);
+        }
+        // SAFETY: live NumPy array object; its header holds `data`, `len`, and `stride`.
+        let data = unsafe { (*array.as_array_ptr()).fields.data.cast::<u8>().cast_const() };
+        Ok(Some(Self {
+            _hold: NumpyHold::Swapped(array.clone()),
+            data,
+            len: array.len(),
+            stride: array.strides()[0],
+            swapped: true,
+            regular: false,
+        }))
     }
-    let Ok(array) = v.cast::<PyUntypedArray>() else {
-        return Ok(None);
-    };
-    let dtype = array.dtype();
-    let other_order = if cfg!(target_endian = "little") { b'>' } else { b'<' };
-    let swapped = array.ndim() == 1
-        && dtype.kind() == T::KIND
-        && dtype.itemsize() == std::mem::size_of::<T>()
-        && dtype.byteorder() == other_order;
-    Ok(swapped.then(|| (array.len(), false)))
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn as_slice(&self) -> Option<&[T]> {
+        if !self.regular {
+            return None;
+        }
+        if self.len == 0 {
+            return Some(&[]);
+        }
+        // SAFETY: `regular` verified aligned, contiguous native `T` storage borrowed by `_hold`.
+        Some(unsafe { std::slice::from_raw_parts(self.data.cast::<T>(), self.len) })
+    }
+
+    pub(crate) fn get(&self, index: usize) -> T {
+        debug_assert!(index < self.len);
+        // SAFETY: `index < self.len` lies within the live NumPy buffer; `T: Plain`
+        // accepts any bit pattern and is read unaligned while no Python code runs.
+        let value = unsafe { self.data.offset(index as isize * self.stride).cast::<T>().read_unaligned() };
+        if self.swapped { value.swapped() } else { value }
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = T> + '_ {
+        (0..self.len).map(|i| self.get(i))
+    }
 }
 
 /// Inspect a 1-D NumPy bool array without copying.
@@ -122,17 +229,31 @@ fn require_unchanged(actual: usize, expected: usize) -> PyResult<()> {
     Ok(())
 }
 
-/// Materialize a 1-D NumPy array of `T`, verifying its length did not change since inspection.
+/// Materialize a 1-D NumPy array of `T`, checking its length before any gather or copy.
 pub(crate) fn materialize_plain<T: Plain>(
     array: &Bound<'_, PyAny>,
     expected_len: usize,
     what: impl std::fmt::Display,
     storage: &str,
 ) -> PyResult<Vec<T>> {
-    let admitted = numpy_input::<T>(array)?
+    let view = NumpyView::<T>::inspect(array)?
         .ok_or_else(|| malformed(&format!("{what} are not a 1-D {storage} array")))?;
-    require_unchanged(admitted.values().len(), expected_len)?;
+    require_unchanged(view.len(), expected_len)?;
+    drop(view);
+    let admitted = numpy_input::<T>(array)?
+        .expect("inspected as a 1-D NumPy array");
     admitted.into_vec()
+}
+
+/// Materialize a 1-D NumPy bool array, checking its length before any gather or copy.
+fn materialize_bools(
+    array: &Bound<'_, PyAny>,
+    expected_len: usize,
+    err_msg: impl FnOnce() -> String,
+) -> PyResult<Vec<bool>> {
+    let len = inspect_bools(array)?.ok_or_else(|| malformed(&err_msg()))?;
+    require_unchanged(len, expected_len)?;
+    Ok(numpy_bools(array)?.expect("inspected as a 1-D bool array"))
 }
 
 /// `"{dtype} values"`, formatted only on error.
@@ -161,10 +282,37 @@ fn inspect_numeric<T: Plain>(
     storage: &str,
     budget: &mut PickleBudget,
 ) -> PyResult<usize> {
-    let (len, _) = inspect_plain::<T>(values)?
+    let view = NumpyView::<T>::inspect(values)?
         .ok_or_else(|| malformed(&format!("{what} are not a 1-D {storage} array")))?;
+    let len = view.len();
     budget.charge(len, len as u128 * std::mem::size_of::<T>() as u128, "NumPy values")?;
     Ok(len)
+}
+
+/// Ordering fact gathered while scanning labels in Phase 1.
+enum LabelScan {
+    Monotonic,
+    AdjacentDuplicate,
+    Unordered,
+}
+
+fn scan_order<T: Ord>(mut labels: impl Iterator<Item = T>) -> LabelScan {
+    let Some(mut prev) = labels.next() else {
+        return LabelScan::Monotonic;
+    };
+    let (mut inc, mut dec) = (true, true);
+    for cur in labels {
+        match prev.cmp(&cur) {
+            Ordering::Equal => return LabelScan::AdjacentDuplicate,
+            Ordering::Less => dec = false,
+            Ordering::Greater => inc = false,
+        }
+        if !inc && !dec {
+            return LabelScan::Unordered;
+        }
+        prev = cur;
+    }
+    LabelScan::Monotonic
 }
 
 /// Result of zero-copy pass-1 scanning of a Python string sequence.
@@ -177,17 +325,18 @@ struct StrScan<'py> {
 fn scan_str_sequence<'py>(
     obj: Bound<'py, PyAny>,
     storage: &'static str,
+    track_order: bool,
     budget: &mut PickleBudget,
-) -> PyResult<StrScan<'py>> {
+) -> PyResult<(StrScan<'py>, LabelScan)> {
     let mut iter = sequence_iter(&obj)?;
     let declared = declared_len(&obj)?.unwrap_or(0);
     let sentinel = std::mem::size_of::<i64>() as u128;
     let Some(first) = iter.next() else {
         budget.charge(1, sentinel, storage)?;
-        return Ok(StrScan { seq: obj, len: 0, data_bytes: 0 });
+        return Ok((StrScan { seq: obj, len: 0, data_bytes: 0 }, LabelScan::Monotonic));
     };
-    let first = first?;
-    let first_bytes = first.cast::<PyString>()?.to_str()?.len();
+    let first = first?.cast_into::<PyString>()?;
+    let first_bytes = first.to_str()?.len();
     if declared > 0 {
         let declared_bytes = (declared as u128)
             .saturating_mul(sentinel)
@@ -198,14 +347,34 @@ fn scan_str_sequence<'py>(
     budget.charge(1, sentinel.saturating_add(sentinel).saturating_add(first_bytes as u128), storage)?;
     let mut len = 1usize;
     let mut data_bytes = first_bytes;
+    let mut prev = track_order.then_some(first);
+    let (mut inc, mut dec, mut adj_dup) = (true, true, false);
     for item in &mut iter {
-        let item = item?;
-        let cell_bytes = item.cast::<PyString>()?.to_str()?.len();
+        let item = item?.cast_into::<PyString>()?;
+        let text = item.to_str()?;
+        let cell_bytes = text.len();
         budget.charge(len + 1, sentinel + cell_bytes as u128, storage)?;
+        if let Some(p) = &prev {
+            if !adj_dup && (inc || dec) {
+                match p.to_str()?.cmp(text) {
+                    Ordering::Equal => adj_dup = true,
+                    Ordering::Less => dec = false,
+                    Ordering::Greater => inc = false,
+                }
+            }
+            prev = Some(item);
+        }
         data_bytes += cell_bytes;
         len += 1;
     }
-    Ok(StrScan { seq: obj, len, data_bytes })
+    let order = if adj_dup {
+        LabelScan::AdjacentDuplicate
+    } else if inc || dec {
+        LabelScan::Monotonic
+    } else {
+        LabelScan::Unordered
+    };
+    Ok((StrScan { seq: obj, len, data_bytes }, order))
 }
 
 fn materialize_str_buffer(scan: StrScan<'_>) -> PyResult<StrBuffer> {
@@ -252,9 +421,11 @@ impl<'py> ColumnPlan<'py> {
         state: &Bound<'py, PyAny>,
         budget: &mut PickleBudget,
     ) -> PyResult<Self> {
-        let (dtype_name, values, valid): (String, Bound<'py, PyAny>, Option<Bound<'py, PyAny>>) =
+        let (dtype_py, values, valid): (Bound<'py, PyString>, Bound<'py, PyAny>, Option<Bound<'py, PyAny>>) =
             state.extract()?;
-        let dtype = parse_dtype(&dtype_name)?;
+        let dtype_str = dtype_py.to_str()?;
+        let dtype = parse_dtype(dtype_str)?;
+        let dtype_name = dtype_str.to_owned();
         if valid.is_some() && matches!(dtype, DType::F64 | DType::F32 | DType::Datetime) {
             return Err(malformed(&format!("a {dtype_name} column carries no validity")));
         }
@@ -287,7 +458,7 @@ impl<'py> ColumnPlan<'py> {
                 (ColumnPayload::Bool(values, len), len)
             }
             DType::Utf8 => {
-                let scan = scan_str_sequence(values, "str values", budget)?;
+                let (scan, _) = scan_str_sequence(values, "str values", false, budget)?;
                 let len = scan.len;
                 (ColumnPayload::Str(scan), len)
             }
@@ -339,9 +510,7 @@ impl<'py> ColumnPlan<'py> {
         let validity = match self.valid {
             None => Validity::dense(),
             Some(bits) => {
-                let bits = numpy_bools(&bits)?
-                    .ok_or_else(|| malformed("the validity is not a 1-D bool array"))?;
-                require_unchanged(bits.len(), len)?;
+                let bits = materialize_bools(&bits, len, || "the validity is not a 1-D bool array".into())?;
                 Validity::from_valid_iter(len, bits)
             }
         };
@@ -363,9 +532,7 @@ impl<'py> ColumnPlan<'py> {
                 Column::i32_with(materialize_plain(&values, len, &what, "int32")?, validity).map_err(pyerr)
             }
             ColumnPayload::Bool(values, len) => {
-                let v = numpy_bools(&values)?
-                    .ok_or_else(|| malformed(&format!("{what} are not a 1-D bool array")))?;
-                require_unchanged(v.len(), len)?;
+                let v = materialize_bools(&values, len, || format!("{what} are not a 1-D bool array"))?;
                 Column::bool_with(v, validity).map_err(pyerr)
             }
             ColumnPayload::Str(scan) => {
@@ -379,9 +546,13 @@ impl<'py> ColumnPlan<'py> {
 
 enum IndexPlanKind<'py> {
     Ready(Index),
-    Int64 { name: Option<String>, array: Bound<'py, PyAny>, len: usize },
-    Str { name: Option<String>, scan: StrScan<'py> },
-    Datetime { name: Option<String>, array: Bound<'py, PyAny>, len: usize, tz: Tz, last_ns: Option<i64> },
+    Int64 { name: Option<Bound<'py, PyString>>, array: Bound<'py, PyAny>, len: usize },
+    Str { name: Option<Bound<'py, PyString>>, scan: StrScan<'py> },
+    Datetime { name: Option<Bound<'py, PyString>>, array: Bound<'py, PyAny>, len: usize, tz: Tz, last_ns: Option<i64> },
+}
+
+fn owned_opt_str(name: Option<Bound<'_, PyString>>) -> PyResult<Option<String>> {
+    name.map(|s| Ok(s.to_str()?.to_owned())).transpose()
 }
 
 /// A pickled index validated and charged to [`PickleBudget`] before copying its labels.
@@ -390,15 +561,15 @@ pub(crate) struct IndexPlan<'py>(IndexPlanKind<'py>);
 impl<'py> IndexPlan<'py> {
     pub(crate) fn admit(state: &Bound<'py, PyAny>, budget: &mut PickleBudget) -> PyResult<Self> {
         let state = state.cast::<PyDict>()?;
-        let name: Option<String> = entry(state, "name")?.extract()?;
+        let name: Option<Bound<'py, PyString>> = entry(state, "name")?.extract()?;
         if let Some(n) = &name {
-            budget.charge(1, n.capacity() as u128, "index name")?;
+            budget.charge(1, n.to_str()?.len() as u128, "index name")?;
         }
-        let kind: String = entry(state, "kind")?.extract()?;
-        match kind.as_str() {
+        let kind_py: Bound<'py, PyString> = entry(state, "kind")?.extract()?;
+        match kind_py.to_str()? {
             "range" => {
                 let idx = Index::new(
-                    name,
+                    owned_opt_str(name)?,
                     IndexKind::Range {
                         start: entry(state, "start")?.extract()?,
                         len: entry(state, "len")?.extract()?,
@@ -409,7 +580,7 @@ impl<'py> IndexPlan<'py> {
             }
             "integer_range" => {
                 let idx = Index::integer_range(
-                    name,
+                    owned_opt_str(name)?,
                     entry(state, "start")?.extract()?,
                     entry(state, "step")?.extract()?,
                     entry(state, "len")?.extract()?,
@@ -419,39 +590,66 @@ impl<'py> IndexPlan<'py> {
             }
             "int64" => {
                 let array = entry(state, "labels")?;
-                let (len, _) = inspect_plain::<i64>(&array)?
+                let view = NumpyView::<i64>::inspect(&array)?
                     .ok_or_else(|| malformed("the index labels are not a 1-D int64 array"))?;
+                let len = view.len();
                 budget.charge(len, len as u128 * 8, "NumPy values")?;
                 volas_core::admit_rows(len).map_err(pyerr)?;
+                let order = match view.as_slice() {
+                    Some(labels) => scan_order(labels.iter().copied()),
+                    None => scan_order(view.iter()),
+                };
+                match order {
+                    LabelScan::Monotonic => {}
+                    LabelScan::AdjacentDuplicate => {
+                        Index::new(None, IndexKind::Int64(vec![0, 0].into())).map_err(pyerr)?;
+                    }
+                    LabelScan::Unordered => {
+                        budget.check_additional(
+                            len,
+                            volas_core::hashset_table_bytes::<&i64>(len),
+                            "index label uniqueness table",
+                        )?;
+                    }
+                }
                 Ok(IndexPlan(IndexPlanKind::Int64 { name, array, len }))
             }
             "str" => {
-                let scan = scan_str_sequence(entry(state, "labels")?, "index labels", budget)?;
+                let (scan, order) = scan_str_sequence(entry(state, "labels")?, "index labels", true, budget)?;
                 volas_core::admit_rows(scan.len).map_err(pyerr)?;
+                match order {
+                    LabelScan::Monotonic => {}
+                    LabelScan::AdjacentDuplicate => {
+                        Index::new(None, IndexKind::Str(["a", "a"].into_iter().collect())).map_err(pyerr)?;
+                    }
+                    LabelScan::Unordered => {
+                        budget.check_additional(
+                            scan.len,
+                            volas_core::hashset_table_bytes::<&str>(scan.len),
+                            "index label uniqueness table",
+                        )?;
+                    }
+                }
                 Ok(IndexPlan(IndexPlanKind::Str { name, scan }))
             }
             "datetime" => {
                 let array = entry(state, "labels")?;
-                let (len, regular) = inspect_plain::<i64>(&array)?
+                let view = NumpyView::<i64>::inspect(&array)?
                     .ok_or_else(|| malformed("the index labels are not a 1-D int64 array"))?;
+                let len = view.len();
                 budget.charge(len, len as u128 * 8, "NumPy values")?;
                 volas_core::admit_rows(len).map_err(pyerr)?;
                 let tz = tz_from_state(state.py(), &entry(state, "tz")?)?;
-                if regular {
-                    let admitted = numpy_input::<i64>(&array)?
-                        .expect("inspected as regular 1-D int64 array");
-                    let labels = admitted.values();
-                    if let Some(first_bad) = first_invalid_datetime(labels) {
-                        Index::new(None, IndexKind::Datetime(first_bad.into(), tz.clone()))
-                            .map_err(pyerr)?;
-                    }
-                    let last_ns = labels.last().copied();
-                    Ok(IndexPlan(IndexPlanKind::Datetime { name, array, len, tz, last_ns }))
-                } else {
-                    let labels = materialize_plain::<i64>(&array, len, "the index labels", "int64")?;
-                    let idx = Index::new(name, IndexKind::Datetime(labels.into(), tz)).map_err(pyerr)?;
-                    Ok(IndexPlan(IndexPlanKind::Ready(idx)))
+                let bad = match view.as_slice() {
+                    Some(labels) => first_invalid_datetime(labels.iter().copied()),
+                    None => first_invalid_datetime(view.iter()),
+                };
+                if let Some(first_bad) = bad {
+                    Index::new(None, IndexKind::Datetime(first_bad.into(), tz.clone()))
+                        .map_err(pyerr)?;
                 }
+                let last_ns = len.checked_sub(1).map(|last| view.get(last));
+                Ok(IndexPlan(IndexPlanKind::Datetime { name, array, len, tz, last_ns }))
             }
             other => Err(malformed(&format!("index kind {other:?}"))),
         }
@@ -469,10 +667,6 @@ impl<'py> IndexPlan<'py> {
     pub(crate) fn datetime_meta(&self) -> Option<(&Tz, Option<i64>)> {
         match &self.0 {
             IndexPlanKind::Datetime { tz, last_ns, .. } => Some((tz, *last_ns)),
-            IndexPlanKind::Ready(idx) => match (idx.kind(), idx.is_strict_datetime()) {
-                (IndexKind::Datetime(labels, tz), true) => Some((tz, labels.last().copied())),
-                _ => None,
-            },
             _ => None,
         }
     }
@@ -489,24 +683,20 @@ impl<'py> IndexPlan<'py> {
         open_names: &[String],
         open_dtypes: &[DType],
     ) -> PyResult<()> {
-        let check = |open_tz, open_ts| {
-            TfState::admit_restored_open_meta(
-                data_names, data_dtypes, main_tz, time_frame, forming,
-                open_names, open_dtypes, open_tz, open_ts,
-            )
-        };
         match &self.0 {
             IndexPlanKind::Datetime { array, len, tz, .. } => {
-                let admitted = numpy_input::<i64>(array)?
+                let view = NumpyView::<i64>::inspect(array)?
                     .ok_or_else(|| malformed("the index labels are not a 1-D int64 array"))?;
-                require_unchanged(admitted.values().len(), *len)?;
-                check(Some(tz), admitted.values())
+                require_unchanged(view.len(), *len)?;
+                TfState::admit_restored_open_meta(
+                    data_names, data_dtypes, main_tz, time_frame, forming,
+                    open_names, open_dtypes, Some(tz), view.iter(),
+                )
             }
-            IndexPlanKind::Ready(idx) => match (idx.kind(), idx.is_strict_datetime()) {
-                (IndexKind::Datetime(ts, zone), true) => check(Some(zone), ts.as_slice()),
-                _ => check(None, &[]),
-            },
-            _ => check(None, &[]),
+            _ => TfState::admit_restored_open_meta(
+                data_names, data_dtypes, main_tz, time_frame, forming,
+                open_names, open_dtypes, None, std::iter::empty(),
+            ),
         }
     }
 
@@ -515,26 +705,33 @@ impl<'py> IndexPlan<'py> {
             IndexPlanKind::Ready(idx) => Ok(idx),
             IndexPlanKind::Int64 { name, array, len } => {
                 let labels = materialize_plain::<i64>(&array, len, "the index labels", "int64")?;
-                Index::new(name, IndexKind::Int64(labels.into())).map_err(pyerr)
+                Index::new(owned_opt_str(name)?, IndexKind::Int64(labels.into())).map_err(pyerr)
             }
             IndexPlanKind::Str { name, scan } => {
                 let labels = materialize_str_buffer(scan)?;
-                Index::new(name, IndexKind::Str(labels)).map_err(pyerr)
+                Index::new(owned_opt_str(name)?, IndexKind::Str(labels)).map_err(pyerr)
             }
             IndexPlanKind::Datetime { name, array, len, tz, .. } => {
                 let labels = materialize_plain::<i64>(&array, len, "the index labels", "int64")?;
-                Index::new(name, IndexKind::Datetime(labels.into(), tz)).map_err(pyerr)
+                Index::new(owned_opt_str(name)?, IndexKind::Datetime(labels.into(), tz)).map_err(pyerr)
             }
         }
     }
 }
 
 /// A minimal 1- or 2-element witness when `labels` violates strict datetime order or holds `NaT`.
-fn first_invalid_datetime(labels: &[i64]) -> Option<Vec<i64>> {
-    if labels.first() == Some(&NAT) {
+fn first_invalid_datetime(mut labels: impl Iterator<Item = i64>) -> Option<Vec<i64>> {
+    let mut prev = labels.next()?;
+    if prev == NAT {
         return Some(vec![NAT]);
     }
-    labels.windows(2).find_map(|w| (w[1] == NAT || w[0] >= w[1]).then(|| vec![w[0], w[1]]))
+    for cur in labels {
+        if cur == NAT || prev >= cur {
+            return Some(vec![prev, cur]);
+        }
+        prev = cur;
+    }
+    None
 }
 
 // --- Frame plan --------------------------------------------------------------
@@ -550,23 +747,21 @@ pub(crate) struct FramePlan<'py> {
 
 fn admit_frame_columns<'py>(
     state: &Bound<'py, PyDict>,
-    names: &[String],
+    expected_cols: usize,
     budget: &mut PickleBudget,
 ) -> PyResult<Vec<ColumnPlan<'py>>> {
-    let mut columns = Vec::with_capacity(names.len());
+    let mut columns = Vec::with_capacity(expected_cols);
     for column in sequence_iter(&entry(state, "columns")?)? {
-        if columns.len() == names.len() {
+        if columns.len() == expected_cols {
             return Err(pyerr(VolasError::Shape(format!(
-                "column names and columns have different lengths ({} vs more)",
-                names.len()
+                "column names and columns have different lengths ({expected_cols} vs more)"
             ))));
         }
         columns.push(ColumnPlan::inspect(&column?, budget)?);
     }
-    if columns.len() != names.len() {
+    if columns.len() != expected_cols {
         return Err(pyerr(VolasError::Shape(format!(
-            "{} names but {} columns",
-            names.len(),
+            "{expected_cols} names but {} columns",
             columns.len()
         ))));
     }
@@ -579,14 +774,22 @@ impl<'py> FramePlan<'py> {
         require_height: Option<usize>,
         budget: &mut PickleBudget,
     ) -> PyResult<Self> {
-        let names = budgeted_sequence_items::<String>(&entry(state, "names")?, "column labels", budget)?;
+        let names_py = budgeted_str_items(&entry(state, "names")?, "column labels", budget)?;
         let index = IndexPlan::admit(&entry(state, "index")?, budget)?;
-        let columns = admit_frame_columns(state, &names, budget)?;
-        let mut name_to_pos = HashMap::with_capacity(names.len());
-        for (pos, name) in names.iter().enumerate() {
-            if name_to_pos.insert(name.clone(), pos).is_some() {
-                return Err(pyerr(VolasError::Value(format!("duplicate column name \"{name}\""))));
+        let columns = admit_frame_columns(state, names_py.len(), budget)?;
+        let mut seen = HashSet::with_capacity(names_py.len());
+        for name_py in &names_py {
+            let s = name_py.to_str()?;
+            if !seen.insert(s) {
+                return Err(pyerr(VolasError::Value(format!("duplicate column name \"{s}\""))));
             }
+        }
+        let mut names = Vec::with_capacity(names_py.len());
+        let mut name_to_pos = HashMap::with_capacity(names_py.len());
+        for (pos, name_py) in names_py.iter().enumerate() {
+            let owned = name_py.to_str()?.to_owned();
+            name_to_pos.insert(owned.clone(), pos);
+            names.push(owned);
         }
         let height = index.len();
         for (name, col) in names.iter().zip(&columns) {
@@ -659,6 +862,41 @@ impl<'py> FramePlan<'py> {
             columns.push(col.materialize()?);
         }
         DataFrame::new(self.names, columns, Some(index)).map_err(pyerr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pyo3::exceptions::PyMemoryError;
+
+    #[test]
+    fn unordered_int64_index_checks_hashset_budget_while_monotonic_skips_it() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let make_idx = |vals: Vec<i64>| {
+                let d = PyDict::new(py);
+                d.set_item("name", py.None()).unwrap();
+                d.set_item("kind", "int64").unwrap();
+                d.set_item("labels", crate::numpy_array::from_vec(py, vals).unwrap()).unwrap();
+                d
+            };
+            let n = 100usize;
+            let data_bytes = (n * 8) as u128;
+            let host = u128::from(volas_core::host_memory());
+            // Leave room for label storage (800 B) but not for the temporary HashSet (1152 B).
+            let mut budget_unord = PickleBudget { used: host - data_bytes - 100 };
+            let unord_vals: Vec<i64> = (0..n as i64).step_by(2).chain((1..n as i64).step_by(2)).collect();
+            let err = IndexPlan::admit(make_idx(unord_vals).as_any(), &mut budget_unord)
+                .err()
+                .expect("unordered int64 index exceeding hashset budget must fail");
+            assert!(err.is_instance_of::<PyMemoryError>(py));
+
+            // Strictly increasing index needs no HashSet, so the same tight budget admits it.
+            let mut budget_mono = PickleBudget { used: host - data_bytes - 100 };
+            let mono_vals: Vec<i64> = (0..n as i64).collect();
+            assert!(IndexPlan::admit(make_idx(mono_vals).as_any(), &mut budget_mono).is_ok());
+        });
     }
 }
 

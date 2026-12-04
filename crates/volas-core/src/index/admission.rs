@@ -474,10 +474,19 @@ fn has_duplicate_positions(idx: &[usize], domain: usize) -> Result<bool> {
     if idx.windows(2).all(|w| w[0] < w[1]) || idx.windows(2).all(|w| w[0] > w[1]) {
         return Ok(false);
     }
-    crate::admit_storage::<usize>(idx.len(), "index selection positions")?;
+    let total = idx.len();
+    crate::admit_hashset::<usize>(total, "index selection positions")?;
     let mut seen = crate::SeededHashSet::default();
-    crate::reserve_row_storage(idx.len(), "index selection positions", |n| seen.try_reserve(n))?;
-    Ok(idx.iter().any(|&i| !seen.insert(i)))
+    crate::capacity::grow_hashset(&mut seen, total, "index selection positions")?;
+    for &i in idx {
+        if seen.len() == seen.capacity() {
+            crate::capacity::grow_hashset(&mut seen, total, "index selection positions")?;
+        }
+        if !seen.insert(i) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn note_overlap(position: Option<usize>, compact: &mut usize, from: usize, shown: usize, mode: AppendMode, kind: &str, text: impl FnOnce() -> String) -> Result<()> {

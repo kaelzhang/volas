@@ -269,7 +269,10 @@ pub fn dx_state_admits(state: &[f64]) -> bool {
     state.len() == DM_TR_WORDS + 1 && Scaled::<3>::from_state(state).is_some()
 }
 #[doc(hidden)]
+pub fn adxr_state_len(period: usize) -> Option<usize> {
+    (period > 0).then(|| DM_TR_WORDS.checked_add(period))?
+}
+#[doc(hidden)]
 pub fn adxr_state_admits(period: usize, state: &[f64]) -> bool {
-    period > 0 && state.len().checked_sub(DM_TR_WORDS) == Some(period)
-        && Scaled::<3>::from_state(state).is_some()
+    adxr_state_len(period) == Some(state.len()) && Scaled::<3>::from_state(state).is_some()
 }

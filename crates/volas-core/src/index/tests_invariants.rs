@@ -309,3 +309,67 @@ fn completing_partial_rows_admits_missing_column_capacity() {
     assert!(target.equals(&before));
     assert!(std::sync::Arc::ptr_eq(target.index(), before.index()));
 }
+
+#[test]
+fn unordered_index_admits_hashset_bytes_against_host_memory_before_allocating() {
+    struct VirtualUnorderedRun {
+        len: usize,
+        labels: [i64; 3],
+    }
+
+    impl LabelRun for VirtualUnorderedRun {
+        type Label = i64;
+        fn count(&self) -> usize { self.len }
+        fn at(&self, i: usize) -> &i64 {
+            match i {
+                0 => &self.labels[0],
+                1 => &self.labels[1],
+                _ => &self.labels[2],
+            }
+        }
+    }
+
+    // Exceeds both HashSet capacity and host memory; must return VolasError::Memory
+    // before any reservation rather than panicking or aborting in HashSet::with_capacity.
+    let host = crate::host_memory();
+    let just_over_i64 = usize::try_from(host / 9).unwrap_or(usize::MAX).saturating_add(1);
+    for len in [just_over_i64, usize::MAX / 2] {
+        let run = VirtualUnorderedRun { len, labels: [2, 0, 1] };
+        let result = unique_unordered_labels(&run, "int64");
+        assert!(
+            matches!(&result, Err(VolasError::Memory(msg)) if msg.contains("physical memory")),
+            "expected MemoryError before allocating for len={len}, got {result:?}"
+        );
+    }
+}
+
+#[test]
+fn unordered_index_and_selection_grow_progressively_past_initial_chunk() {
+    // 8,000 unique unordered labels cross the initial 4096-slot hash table cap.
+    let n = 8_000usize;
+    let mut labels = Vec::with_capacity(n);
+    for i in (0..n as i64).step_by(2) {
+        labels.push(i);
+    }
+    for i in (1..n as i64).step_by(2) {
+        labels.push(i);
+    }
+    let idx = Index::new(None, IndexKind::Int64(labels.into())).unwrap();
+    assert_eq!(idx.len(), n);
+    assert_eq!(idx.order, LabelOrder::NONE);
+
+    let str_labels: StrBuffer = (0..n)
+        .map(|i| {
+            let v = if i < n / 2 { i * 2 } else { (i - n / 2) * 2 + 1 };
+            format!("k{v:05}")
+        })
+        .collect();
+    let str_idx = Index::new(None, IndexKind::Str(str_labels)).unwrap();
+    assert_eq!(str_idx.len(), n);
+    assert_eq!(str_idx.order, LabelOrder::NONE);
+
+    let positions: Vec<usize> = (0..n).step_by(2).chain((1..n).step_by(2)).collect();
+    let taken = Index::positional(n).unwrap().take(&positions).unwrap();
+    assert_eq!(taken.len(), n);
+    assert_eq!(taken.order, LabelOrder::NONE);
+}

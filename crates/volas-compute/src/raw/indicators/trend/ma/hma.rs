@@ -31,7 +31,8 @@ fn hma_parts(period: usize) -> (usize, usize) {
 }
 
 /// The length of [`hma`]'s state.
-fn hma_state_len(period: usize) -> usize {
+#[doc(hidden)]
+pub fn hma_state_len(period: usize) -> usize {
     3 * WMA_STATE + hma_parts(period).1
 }
 

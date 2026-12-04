@@ -638,16 +638,24 @@ pub fn cog_step(close: &[f64], period: usize, row: usize, state: &[f64], next: &
 pub fn rsi_state_admits(state: &[f64]) -> bool { GainLoss::from_state(state).is_some() }
 
 #[doc(hidden)]
+pub fn stochrsi_state_len(
+    fastk_period: usize, is_d: bool, fastd_period: usize, matype: usize,
+) -> Option<usize> {
+    let c = fastk_period.checked_sub(1)?;
+    let ma = if is_d { super::MaStage::new(fastd_period, matype)?.chained_len() } else { 0 };
+    RSI_STATE.checked_add(c)?.checked_add(ma)
+}
+
+#[doc(hidden)]
 pub fn stochrsi_state_admits(
     fastk_period: usize, is_d: bool, fastd_period: usize, matype: usize, state: &[f64],
 ) -> bool {
-    let Some(c) = fastk_period.checked_sub(1) else { return false };
-    let ma = if is_d {
-        let Some(m) = super::MaStage::new(fastd_period, matype) else { return false };
-        Some(m)
-    } else { None };
-    let Some(input_end) = RSI_STATE.checked_add(c) else { return false };
-    state.len().checked_sub(input_end) == Some(ma.as_ref().map_or(0, super::MaStage::chained_len))
+    let Some(expected) = stochrsi_state_len(fastk_period, is_d, fastd_period, matype) else {
+        return false;
+    };
+    let input_end = RSI_STATE + (fastk_period - 1);
+    let ma = is_d.then(|| super::MaStage::new(fastd_period, matype).expect("checked by stochrsi_state_len"));
+    state.len() == expected
         && GainLoss::from_state(&state[..RSI_STATE]).is_some()
         && ma.is_none_or(|m| m.admits_chained(&state[input_end..]))
 }

@@ -591,6 +591,11 @@ fn stoch_step_with<const COMPLETE: bool>(high: &[f64], low: &[f64], close: &[f64
 }
 
 #[doc(hidden)]
+pub fn stoch_state_len_for(stages: &[(usize, usize)]) -> Option<usize> {
+    stoch_stages(stages).map(stoch_state_len)
+}
+
+#[doc(hidden)]
 pub fn stoch_state_admits(stages: &[(usize, usize)], state: &[f64]) -> bool {
     let Some(ma) = stoch_stages(stages) else { return false };
     let l1 = ma.0.state_len();

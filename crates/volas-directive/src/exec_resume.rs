@@ -101,6 +101,13 @@ pub fn admits_state(node: &Ast, words: &[f64]) -> bool {
     state::admits(node, words)
 }
 
+/// [`admits_state`] over indexed words supplied by `word_at`, without requiring a
+/// contiguous slice: rejects non-regular arrays with invalid framing, tail or length
+/// before any payload buffer is allocated or copied.
+pub fn admits_state_by(node: &Ast, len: usize, word_at: impl Fn(usize) -> f64) -> bool {
+    state::admits_by(node, len, word_at)
+}
+
 /// A continuation needs the raw rows it reads, or the whole history when it has
 /// fewer. A standalone finite window can supply its kernel tail from state as
 /// long as the frame can still evaluate its new operands.

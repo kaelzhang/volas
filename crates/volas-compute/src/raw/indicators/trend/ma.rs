@@ -14,7 +14,7 @@ use crate::raw::smoothing;
 mod alma;
 mod hma;
 pub use alma::alma;
-pub use hma::{hma, hma_pass, hma_state, hma_state_admits, hma_step};
+pub use hma::{hma, hma_pass, hma_state, hma_state_admits, hma_state_len, hma_step};
 
 /// Simple moving average; row 0 is at absolute position `origin` (see
 /// [`crate::accum`]).
