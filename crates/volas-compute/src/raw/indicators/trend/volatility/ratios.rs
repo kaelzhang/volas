@@ -111,6 +111,7 @@ impl RatioEma {
 
     fn read(state: &[f64]) -> Option<Self> {
         let &[value, scale] = state else { return None; };
+        if !value.is_finite() { return None; }
         Some(Self { value, scale: DecayScale::decode(scale)? })
     }
 

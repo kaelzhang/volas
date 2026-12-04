@@ -365,7 +365,7 @@ pub fn relative_vigor_state_admits(n: usize, signal: bool, state: &[f64]) -> boo
     state.len() == rvi_state_len(signal)
         && state[..2 * SMA_STATE]
             .chunks_exact(SMA_STATE)
-            .all(|w| Slide::<1>::admits(w, crate::guard::Order::AddDrop, n))
+            .all(|w| Slide::<1>::from_state_for(crate::guard::Order::AddDrop, n, w).is_some())
 }
 #[doc(hidden)]
 pub fn dkx_state_admits(ma: Option<usize>, state: &[f64]) -> bool {
@@ -375,12 +375,12 @@ pub fn dkx_state_admits(ma: Option<usize>, state: &[f64]) -> bool {
 }
 #[doc(hidden)]
 pub fn wvad_state_admits(n: usize, state: &[f64]) -> bool {
-    Slide::<1>::admits(state, crate::guard::Order::AddReadDrop, n)
+    Slide::<1>::from_state_for(crate::guard::Order::AddReadDrop, n, state).is_some()
 }
 #[doc(hidden)]
 pub fn vr_state_admits(n: usize, state: &[f64]) -> bool {
     state.len() == 3 * SMA_STATE
         && state
             .chunks_exact(SMA_STATE)
-            .all(|w| Slide::<1>::admits(w, crate::guard::Order::AddDrop, n))
+            .all(|w| Slide::<1>::from_state_for(crate::guard::Order::AddDrop, n, w).is_some())
 }

@@ -546,6 +546,11 @@ impl HtCoreState {
     /// The ring cursor indexes the channels' rings unchecked, so validate it
     /// along with the other encoded state fields before returning the core.
     pub(super) fn deserialize(s: &[f64; CORE_STATE_LEN]) -> Option<Self> {
+        const MIN_PERIOD: f64 = 0.2 * 6.0;
+        const MIN_SMOOTH_PERIOD: f64 = 0.33 * MIN_PERIOD;
+        if !s.iter().all(|w| w.is_finite()) {
+            return None;
+        }
         let wma = PriceWma {
             sub: s[0],
             sum: s[1],
@@ -562,11 +567,12 @@ impl HtCoreState {
         let q1v = HilbertVar::from_state(s, &mut off);
         let ji = HilbertVar::from_state(s, &mut off);
         let jq = HilbertVar::from_state(s, &mut off);
-        // The cycle period and its smoothing never pass `SMOOTH_PRICE_SIZE` bars (the
-        // transform clamps the period to 6..=50; a non-finite price leaves them NaN,
-        // which reads as no window): they size the DFT's window and index its table
-        // unchecked, so a state naming a longer cycle is validated away here too.
-        if s[off] > SMOOTH_PRICE_SIZE as f64 || s[off + 1] > SMOOTH_PRICE_SIZE as f64 {
+        // Every serialized core has completed at least one step from the 0.0 seed,
+        // clamping the raw period to 6..=50 before smoothing; the bounds keep the
+        // DFT window and trendline rescan within `SMOOTH_PRICE_SIZE`.
+        if !(MIN_PERIOD..=SMOOTH_PRICE_SIZE as f64).contains(&s[off])
+            || !(MIN_SMOOTH_PERIOD..=SMOOTH_PRICE_SIZE as f64).contains(&s[off + 1])
+        {
             return None;
         }
         let quiet = ring_index(s[off + 10], PRICE_HISTORY + 1)?;
@@ -762,6 +768,9 @@ impl DcPhase {
     pub(super) fn from_state(s: &[f64], off: &mut usize) -> Option<Self> {
         let o = *off;
         let words = s.get(o..o + DCPHASE_STATE_LEN)?;
+        if !words.iter().all(|w| w.is_finite()) {
+            return None;
+        }
         let mut smooth_price = [0.0f64; SMOOTH_PRICE_SIZE];
         smooth_price.copy_from_slice(&words[2..]);
         let idx = ring_index(words[1], SMOOTH_PRICE_SIZE)?;
@@ -857,6 +866,9 @@ impl ITrend {
     /// `None` if `s` is too short. Inverse of [`ITrend::push_state`].
     pub(super) fn from_state(s: &[f64], off: &mut usize) -> Option<Self> {
         let &[it1, it2, it3] = s.get(*off..*off + Self::STATE_LEN)? else { return None };
+        if !it1.is_finite() || !it2.is_finite() || !it3.is_finite() {
+            return None;
+        }
         *off += Self::STATE_LEN;
         Some(ITrend { it1, it2, it3 })
     }

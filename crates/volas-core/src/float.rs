@@ -468,7 +468,7 @@ impl Wide {
 
     /// Whether `[value, power]` is a word pair [`Wide::words`] can write.
     pub fn admits_words([value, power]: [f64; 2]) -> bool {
-        power == 0.0
+        (power == 0.0 && value.is_finite())
             || ((1024.0..=8192.0).contains(&power) && power.fract() == 0.0 && (1.0..2.0).contains(&value.abs()))
     }
 

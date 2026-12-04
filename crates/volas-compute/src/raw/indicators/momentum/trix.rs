@@ -61,6 +61,7 @@ struct Trix {
 impl Trix {
     fn read(state: &[f64]) -> Option<Self> {
         let &[a, b, c, scale] = state else { return None; };
+        if !a.is_finite() || !b.is_finite() || !c.is_finite() { return None; }
         Some(Self { ema: [a, b, c], scale: DecayScale::decode(scale)? })
     }
 

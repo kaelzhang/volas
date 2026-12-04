@@ -62,10 +62,10 @@ fn price_and_signal_words(price_stage: usize, signal: Option<usize>) -> usize {
 }
 
 fn step_prices(prices: [f64; 3], d: usize, signal: Option<usize>, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
+    debug_assert!(stoch_momentum_state_admits(d, signal, state) && next.len() == state.len());
     let ema = MaStage::ema(d);
     let len = ema.state_len();
-    let end = price_and_signal_words(len, signal);
-    if state.len().checked_sub(1) != Some(end) || next.len() != state.len() { return None; }
+    let end = state.len() - 1;
     let values = differences(prices);
     let input = Magnitude::peak(&values);
     let small_input = values.iter().copied().any(near_decay);
@@ -164,12 +164,16 @@ fn step_lowered(prices: [f64; 3], ema: MaStage, signal: Option<usize>, row: usiz
 }
 
 /// Each of the four price EMA stages starts with its complete input count.
-/// The remaining words are its current value and its seed input tail.
+/// The remaining words are its current value and its seed input tail; once seeded
+/// (`stage[0] == d`, where `len = d + 3`), only the EMA value is active.
 fn change_units(stages: &mut [f64], len: usize, map: impl Fn(f64) -> f64) {
+    let seed = (len - 3) as f64;
     for stage in stages.chunks_exact_mut(len) {
-        for value in &mut stage[1..] {
+        let active_end = if stage[0] == seed { 2 } else { len };
+        for value in &mut stage[1..active_end] {
             *value = map(*value);
         }
+        stage[active_end..].fill(0.0);
     }
 }
 
@@ -194,22 +198,12 @@ fn ratio(numerator: f64, width: f64) -> f64 {
 /// Append only the new rows, carrying all EMA stages (including partially seeded ones).
 #[allow(clippy::too_many_arguments)]
 pub fn stoch_momentum_resume(high: &[f64], low: &[f64], close: &[f64], k: usize, d: usize, signal: Option<usize>, from: usize, state: &[f64], out: &mut Vec<f64>) -> Option<Vec<f64>> {
-    let stage = MaStage::ema(d);
-    let len = stage.state_len();
-    let end = price_and_signal_words(len, signal);
-    if k == 0 || d == 0 || signal == Some(0) || from > close.len()
-        || high.len() != close.len() || low.len() != close.len()
-        || state.len().checked_sub(1) != Some(end) || !stoch_momentum_scale_admits(state[end])
+    if k == 0 || from > close.len() || high.len() != close.len() || low.len() != close.len()
+        || !stoch_momentum_state_admits(d, signal, state)
     {
         return None;
     }
     if from == close.len() {
-        for chunk in state[..4 * len].chunks_exact(len) {
-            stage.admit_ema_count(chunk[0])?;
-        }
-        if let Some(p) = signal {
-            MaStage::ema(p).admit_ema_count(state[4 * len])?;
-        }
         return Some(state.to_vec());
     }
     let mut prev = state.to_vec();
@@ -294,7 +288,7 @@ fn stoch_momentum_scale_admits(word: f64) -> bool {
     word == 1.0 || DecayScale::decode(word).is_some()
 }
 
-/// Validate the layout, stage counts and common price scale of a stochastic-momentum checkpoint.
+/// Validate the layout, stage words and common price scale of a stochastic-momentum checkpoint.
 #[doc(hidden)]
 pub fn stoch_momentum_state_admits(d: usize, signal: Option<usize>, state: &[f64]) -> bool {
     let stage = MaStage::ema(d);
@@ -302,8 +296,8 @@ pub fn stoch_momentum_state_admits(d: usize, signal: Option<usize>, state: &[f64
     let end = price_and_signal_words(len, signal);
     d > 0 && signal != Some(0) && state.len().checked_sub(1) == Some(end)
         && stoch_momentum_scale_admits(state[end])
-        && state[..4 * len].chunks_exact(len).all(|chunk| stage.admit_ema_count(chunk[0]).is_some())
-        && signal.is_none_or(|p| MaStage::ema(p).admit_ema_count(state[4 * len]).is_some())
+        && state[..4 * len].chunks_exact(len).all(|chunk| stage.admits_state(chunk))
+        && signal.is_none_or(|p| MaStage::ema(p).admits_state(&state[4 * len..end]))
 }
 
 #[cfg(test)]

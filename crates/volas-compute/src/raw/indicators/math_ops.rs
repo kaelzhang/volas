@@ -239,7 +239,28 @@ fn position(data: &[f64], trailing: usize, today: usize, at: usize) -> f64 {
 /// before a row is read by them.
 fn carried_extreme(state: &[f64], next: usize) -> Option<(usize, f64)> {
     let &[index, value] = state else { return None };
+    if !value.is_finite() {
+        return None;
+    }
     Some((crate::guard::decode_state_count(index).filter(|&index| index < next)?, value))
+}
+
+fn scan_finite_extreme<const MAX: bool>(window: &[f64]) -> (usize, f64) {
+    let mut found: Option<(usize, f64)> = None;
+    for (off, &val) in window.iter().enumerate() {
+        if missing::is_missing(val) {
+            continue;
+        }
+        let takes = match found {
+            None => true,
+            Some((_, cur)) => if MAX { val >= cur } else { val <= cur },
+        };
+        if takes {
+            found = Some((off, val));
+        }
+    }
+    // An all-missing window leaves `(0, 0.0)` at `trailing`, which expires on the very next row.
+    found.unwrap_or((0, 0.0))
 }
 
 /// Absolute index (as a float) of the highest value in each trailing `period`-bar
@@ -370,26 +391,18 @@ pub fn maxindex_final_state(data: &[f64], period: usize, origin: usize) -> Optio
         return Some(state);
     }
     let mut hi_idx = 0usize;
-    let mut hi = f64::NEG_INFINITY;
+    let mut hi = 0.0;
     let mut first = true;
     let mut trailing = 0usize;
     #[allow(clippy::explicit_counter_loop)] // numeric kernel: explicit counter kept for hot-path codegen stability
     for today in (period - 1)..n {
         let tmp = data[today];
         if first || hi_idx < trailing {
-            let win = &data[trailing..=today];
-            let mut h = win[0];
-            let mut hidx = trailing;
-            for (off, &val) in win.iter().enumerate().skip(1) {
-                if val >= h {
-                    h = val;
-                    hidx = trailing + off;
-                }
-            }
-            hi = h;
-            hi_idx = hidx;
+            let (off, val) = scan_finite_extreme::<true>(&data[trailing..=today]);
+            hi_idx = trailing + off;
+            hi = val;
             first = false;
-        } else if tmp >= hi {
+        } else if !missing::is_missing(tmp) && tmp >= hi {
             hi_idx = today;
             hi = tmp;
         }
@@ -430,18 +443,10 @@ pub fn maxindex_resume(
         let tmp = data[today];
         if expired || hi_idx < trailing {
             expired = false;
-            let win = &data[trailing..=today];
-            let mut h = win[0];
-            let mut hidx = trailing;
-            for (off, &val) in win.iter().enumerate().skip(1) {
-                if val >= h {
-                    h = val;
-                    hidx = trailing + off;
-                }
-            }
-            hi = h;
-            hi_idx = hidx;
-        } else if tmp >= hi {
+            let (off, val) = scan_finite_extreme::<true>(&data[trailing..=today]);
+            hi_idx = trailing + off;
+            hi = val;
+        } else if !missing::is_missing(tmp) && tmp >= hi {
             hi_idx = today;
             hi = tmp;
         }
@@ -463,26 +468,18 @@ pub fn minindex_final_state(data: &[f64], period: usize, origin: usize) -> Optio
         return Some(state);
     }
     let mut lo_idx = 0usize;
-    let mut lo = f64::INFINITY;
+    let mut lo = 0.0;
     let mut first = true;
     let mut trailing = 0usize;
     #[allow(clippy::explicit_counter_loop)] // numeric kernel: explicit counter kept for hot-path codegen stability
     for today in (period - 1)..n {
         let tmp = data[today];
         if first || lo_idx < trailing {
-            let win = &data[trailing..=today];
-            let mut l = win[0];
-            let mut lidx = trailing;
-            for (off, &val) in win.iter().enumerate().skip(1) {
-                if val <= l {
-                    l = val;
-                    lidx = trailing + off;
-                }
-            }
-            lo = l;
-            lo_idx = lidx;
+            let (off, val) = scan_finite_extreme::<false>(&data[trailing..=today]);
+            lo_idx = trailing + off;
+            lo = val;
             first = false;
-        } else if tmp <= lo {
+        } else if !missing::is_missing(tmp) && tmp <= lo {
             lo_idx = today;
             lo = tmp;
         }
@@ -529,18 +526,10 @@ pub fn minindex_resume(
         let tmp = data[today];
         if expired || lo_idx < trailing {
             expired = false;
-            let win = &data[trailing..=today];
-            let mut l = win[0];
-            let mut lidx = trailing;
-            for (off, &val) in win.iter().enumerate().skip(1) {
-                if val <= l {
-                    l = val;
-                    lidx = trailing + off;
-                }
-            }
-            lo = l;
-            lo_idx = lidx;
-        } else if tmp <= lo {
+            let (off, val) = scan_finite_extreme::<false>(&data[trailing..=today]);
+            lo_idx = trailing + off;
+            lo = val;
+        } else if !missing::is_missing(tmp) && tmp <= lo {
             lo_idx = today;
             lo = tmp;
         }
@@ -617,24 +606,28 @@ pub fn index_resume_one(data: &[f64], period: usize, row: usize, origin: usize, 
     let (mut index, mut value) = carried_extreme(state, origin.checked_add(row)?)?;
     let better = |a: f64, b: f64| if max { a >= b } else { a <= b };
     if index < origin + trailing {
-        value = data[trailing];
-        index = origin + trailing;
-        let start = trailing + 1;
-        for (offset, &v) in data[start..=row].iter().enumerate() {
-            if better(v, value) { value = v; index = origin + start + offset; }
-        }
-    } else if better(data[row], value) { value = data[row]; index = origin + row; }
+        let (off, val) = if max {
+            scan_finite_extreme::<true>(&data[trailing..=row])
+        } else {
+            scan_finite_extreme::<false>(&data[trailing..=row])
+        };
+        index = origin + trailing + off;
+        value = val;
+    } else if !missing::is_missing(data[row]) && better(data[row], value) {
+        value = data[row];
+        index = origin + row;
+    }
     next.copy_from_slice(&[index as f64, value]);
     Some(position(data, trailing, row, index))
 }
 
 #[doc(hidden)]
 pub fn sum_state_admits(period: usize, state: &[f64]) -> bool {
-    crate::guard::Slide::<1>::admits(state, crate::guard::Order::AddReadDrop, period)
+    crate::guard::Slide::<1>::from_state_for(crate::guard::Order::AddReadDrop, period, state).is_some()
 }
 #[doc(hidden)]
 pub fn index_state_admits(state: &[f64]) -> bool {
-    matches!(*state, [index, _] if crate::guard::decode_state_count(index).is_some())
+    matches!(*state, [index, value] if crate::guard::decode_state_count(index).is_some() && value.is_finite())
 }
 
 #[cfg(test)]

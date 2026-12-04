@@ -149,7 +149,7 @@ pub fn mass_index_resume(
     let mut slide = [0.0; super::super::SUM_STATE];
     slide.copy_from_slice(&state[STAGE_WORDS..MASS_RATIOS]);
     if from == len {
-        crate::guard::Slide::<1>::from_state(&slide)?;
+        crate::guard::Slide::<1>::from_state_for(crate::guard::Order::AddDrop, n, &slide)?;
         return Some(state.to_vec());
     }
     let mut next = slide;
@@ -198,5 +198,5 @@ pub fn mass_index_resume_one(
 pub fn mass_index_state_admits(n: usize, state: &[f64]) -> bool {
     n > 0 && state.len().checked_sub(MASS_RATIOS) == Some(n)
         && RatioState::<2>::from_state(state).is_some()
-        && crate::guard::Slide::<1>::admits(&state[STAGE_WORDS..MASS_RATIOS], crate::guard::Order::AddDrop, n)
+        && crate::guard::Slide::<1>::from_state_for(crate::guard::Order::AddDrop, n, &state[STAGE_WORDS..MASS_RATIOS]).is_some()
 }

@@ -205,6 +205,6 @@ pub fn emv_step(
 }
 
 #[doc(hidden)]
-pub fn emv_state_admits(period: usize, state: &[f64]) -> bool {
-    Slide::<1>::admits(state, crate::guard::Order::AddDrop, period)
+pub fn emv_state_admits(n: usize, state: &[f64]) -> bool {
+    Slide::<1>::from_state_for(crate::guard::Order::AddDrop, n, state).is_some()
 }

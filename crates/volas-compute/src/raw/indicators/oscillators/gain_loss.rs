@@ -32,7 +32,7 @@ impl GainLoss {
         {
             Some(Self { values: Scaled::plain([gain, loss]), power: power as i32 })
         } else {
-            Some(Self::unraised(Scaled::from_state(state)?))
+            Some(Self::unraised(Scaled::from_nonneg_state(state)?))
         }
     }
 

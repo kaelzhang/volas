@@ -381,7 +381,7 @@ pub fn mfi_step(
     if period == 0 || row >= close.len() || next.len() != Slide::<2>::STATE || state.len() != next.len() {
         return None;
     }
-    let slide = Slide::<2>::from_state(state)?;
+    let slide = Slide::<2>::from_state_for(Order::DropAdd, period, state)?;
     if row == 0 {
         next.copy_from_slice(state);
         return Some(f64::NAN);
@@ -400,5 +400,5 @@ pub fn mfi_step(
 
 #[doc(hidden)]
 pub fn mfi_state_admits(period: usize, state: &[f64]) -> bool {
-    Slide::<2>::admits(state, Order::DropAdd, period)
+    Slide::<2>::from_state_for(Order::DropAdd, period, state).is_some()
 }
