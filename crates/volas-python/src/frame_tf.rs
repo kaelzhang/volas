@@ -61,6 +61,15 @@ fn data_columns(frame: &DataFrame) -> Vec<String> {
     frame.names().iter().filter(|n| !frame.is_computed(n)).cloned().collect()
 }
 
+/// The timezone and timestamp slice of a strict (NaT-free, strictly increasing)
+/// `DatetimeIndex`; `None` for any other index kind or order.
+fn datetime_index_slice(index: &volas_core::Index) -> Option<(&volas_core::Tz, &[i64])> {
+    match (index.kind(), index.is_strict_datetime()) {
+        (IndexKind::Datetime(labels, tz), true) => Some((tz, labels.as_slice())),
+        _ => None,
+    }
+}
+
 /// The last (forming) row of `frame` as a bar of its data columns, at its own label
 /// (`None` when the frame has no row).
 fn forming_row(frame: &DataFrame) -> PyResult<Option<DataFrame>> {
@@ -141,7 +150,7 @@ impl TfState {
     /// into it (it must not already hold the finer bars appended after it). Every data
     /// column's aggregator is checked against its dtype first.
     pub(crate) fn seeded(time_frame: TimeFrame, cumulators: AggSpec, frame: &DataFrame) -> PyResult<TfState> {
-        if !frame.index().is_strict_datetime() {
+        if datetime_index_slice(frame.index()).is_none() {
             return Err(PyValueError::new_err(
                 "time_frame requires a DatetimeIndex \
                  (build one with to_datetime(df[col]) then df.set_index(col))",
@@ -182,11 +191,10 @@ impl TfState {
     /// rows ([`reseeded`](Self::reseeded)) when they are still bars — a `DatetimeIndex`
     /// without `NaT`, in time order — else none (a plain frame).
     pub(crate) fn relabelled(&self, frame: &DataFrame) -> PyResult<Option<TfState>> {
-        match frame.index().kind() {
-            IndexKind::Datetime(..) if frame.index().is_strict_datetime() => {
-                self.reseeded(frame).map(Some)
-            }
-            _ => Ok(None),
+        if datetime_index_slice(frame.index()).is_some() {
+            self.reseeded(frame).map(Some)
+        } else {
+            Ok(None)
         }
     }
 
@@ -283,7 +291,8 @@ impl TfState {
     }
 
     /// Validate the open period's schema and timestamps against the frame's data columns
-    /// and forming period before materializing its column buffers.
+    /// and forming period before materializing its column buffers, and again on the
+    /// materialized buffers in [`restored`](Self::restored).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn admit_restored_open_meta(
         data_names: &[String],
@@ -294,7 +303,7 @@ impl TfState {
         open_names: &[String],
         open_dtypes: &[volas_core::DType],
         open_tz: Option<&volas_core::Tz>,
-        open_ts: &[i64],
+        mut open_ts: impl Iterator<Item = i64>,
     ) -> PyResult<()> {
         let refuse = |why: &str| PyValueError::new_err(format!("the time_frame state is not the frame's own: {why}"));
         let Some(zone) = open_tz else {
@@ -302,21 +311,40 @@ impl TfState {
         };
         let same = open_names == data_names && open_dtypes == data_dtypes;
         let period = |ns: i64| time_frame.period_start(ns, main_tz).ok();
-        if !same || zone != main_tz || forming.is_none() || !open_ts.iter().all(|&ns| period(ns) == forming) {
+        if !same || zone != main_tz || forming.is_none() || !open_ts.all(|ns| period(ns) == forming) {
             return Err(refuse("\"open\" holds other bars than the forming period's of its data columns"));
         }
         Ok(())
     }
 
-    /// Build a restored time-frame state from parts already validated by
-    /// [`admit_restored_header`](Self::admit_restored_header) and
-    /// [`admit_restored_open_meta`](Self::admit_restored_open_meta).
-    pub(crate) fn from_admitted(
+    /// Build a restored time-frame state from materialized Rust-owned `frame` and `open`
+    /// buffers, validating header, schema and forming-period timestamps through this
+    /// owner's single rules so no mutation between Phase 1 and Phase 2 can survive.
+    pub(crate) fn restored(
+        frame: &DataFrame,
         time_frame: TimeFrame,
         cumulators: AggSpec,
         open: Option<DataFrame>,
         refold_next: bool,
     ) -> PyResult<TfState> {
+        let main_dt = datetime_index_slice(frame.index());
+        let (main_tz, main_last_ns) = (main_dt.map(|(tz, _)| tz), main_dt.and_then(|(_, l)| l.last().copied()));
+        let names = data_columns(frame);
+        let data = frame.select(&names).map_err(pyerr)?;
+        let forming = Self::admit_restored_header(
+            frame.height() > 0, main_tz, main_last_ns, &data, time_frame, &cumulators, open.is_some(),
+        )?;
+        if let Some(bars) = &open {
+            let tz = main_tz.expect("admit_restored_header required a strict DatetimeIndex");
+            let data_dtypes: Vec<volas_core::DType> = data.columns().iter().map(Column::dtype).collect();
+            let open_dtypes: Vec<volas_core::DType> = bars.columns().iter().map(Column::dtype).collect();
+            let open_dt = datetime_index_slice(bars.index());
+            let (open_tz, open_ts) = (open_dt.map(|(z, _)| z), open_dt.map_or(&[][..], |(_, ts)| ts));
+            Self::admit_restored_open_meta(
+                &names, &data_dtypes, tz, time_frame, forming,
+                bars.names(), &open_dtypes, open_tz, open_ts.iter().copied(),
+            )?;
+        }
         let open = open.map(OpenPeriod::new).transpose().map_err(pyerr)?;
         Ok(TfState { time_frame, cumulators, open, open_key: None, aggregate: None, fold_plan: None, refold_next })
     }
@@ -647,4 +675,25 @@ fn fold_order_error(inner: &DataFrame, state: &TfState, incoming: &[i64], error:
     if incoming.first().zip(previous).is_some_and(|(&first, previous)| first < previous) {
         PyValueError::new_err("cannot append an out-of-order bar to a time_frame DataFrame (its timestamp precedes the forming period's latest bar); handle late / re-ordered feed data before folding so the OHLCV stays monotonic")
     } else { error }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restored_rejects_non_datetime_frame_at_owner() {
+        crate::entry_budget::initialize();
+        Python::attach(|_py| {
+            let plain = DataFrame::new(
+                vec!["close".into()],
+                vec![Column::f64(vec![1.0, 2.0])],
+                None,
+            )
+            .unwrap();
+            let tf = TimeFrame::from_label("1h").unwrap();
+            let spec = AggSpec::from_assignments(volas_time::Agg::Last, Vec::new());
+            assert!(TfState::restored(&plain, tf, spec, None, false).is_err());
+        });
+    }
 }

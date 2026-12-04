@@ -166,6 +166,21 @@ impl Mavp {
             .then_some(layout)
     }
 
+    /// Upper bound on valid kernel word count for this `mavp` directive.
+    pub(super) fn max_state_len(&self) -> usize {
+        let entries = self.hi.saturating_sub(self.lo).saturating_add(1);
+        if self.recursive() {
+            let hi_stage = self.stage(self.hi);
+            let stride = 1usize.saturating_add(Self::own_len(hi_stage));
+            HEADER
+                .saturating_add(hi_stage.carried_inputs())
+                .saturating_add(entries.saturating_mul(stride))
+        } else {
+            let width = MaStage::new(self.hi, self.matype).map_or(0, |s| s.state_len());
+            1usize.saturating_add(entries.saturating_mul(width.saturating_add(2)))
+        }
+    }
+
     /// Whether `words` are a state of this line: its recursive layout
     /// ([`recursive_layout`](Self::recursive_layout)) or, for a finite average,
     /// `[rows seen, (period, cursor, words...)...]` with distinct declared periods in

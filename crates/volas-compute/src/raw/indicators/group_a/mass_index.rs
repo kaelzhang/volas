@@ -193,10 +193,16 @@ pub fn mass_index_resume_one(
     mass_index_step([high[row], low[row]], n, row, state, next)
 }
 
+/// Exact word length of a Mass Index checkpoint state.
+#[doc(hidden)]
+pub fn mass_index_state_len(n: usize) -> Option<usize> {
+    (n > 0).then(|| MASS_RATIOS.checked_add(n))?
+}
+
 /// Validate the EMA scale and rolling-sum layout of a Mass Index checkpoint.
 #[doc(hidden)]
 pub fn mass_index_state_admits(n: usize, state: &[f64]) -> bool {
-    n > 0 && state.len().checked_sub(MASS_RATIOS) == Some(n)
+    mass_index_state_len(n) == Some(state.len())
         && RatioState::<2>::from_state(state).is_some()
         && crate::guard::Slide::<1>::from_state_for(crate::guard::Order::AddDrop, n, &state[STAGE_WORDS..MASS_RATIOS]).is_some()
 }

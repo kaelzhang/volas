@@ -5,7 +5,10 @@
 
 pub mod buffer;
 mod capacity;
-pub use capacity::{admit_bytes, admit_storage, repeat_rows, reserve_row_storage, reserve_rows};
+pub use capacity::{
+    admit_bytes, admit_hashset, admit_storage, hashset_table_bytes, repeat_rows,
+    reserve_row_storage, reserve_rows,
+};
 pub mod column;
 pub mod dataframe;
 pub mod datetime;

@@ -60,6 +60,49 @@ impl FramedPoints {
     }
 }
 
+/// Decoded 6-word framing header shared by slice ([`Node::read`]) and indexed
+/// ([`admits_by`]) admission so the wire-format invariant lives once.
+struct NodeHeader {
+    kernel_len: usize,
+    reach: usize,
+    mask: usize,
+    count: usize,
+    stride: usize,
+    origin: usize,
+}
+
+impl NodeHeader {
+    fn decode(len: usize, word: impl Fn(usize) -> f64) -> Option<Self> {
+        if len < 6 {
+            return None;
+        }
+        // The words are a caller's: every count and length they name is checked, never
+        // trusted — whole numbers, the scratch one row past the tail, the total exact.
+        let header = |i: usize| decode_state_count(word(i));
+        let (kernel_len, reach, mask, count, stride, origin) =
+            (header(0)?, header(1)?, header(2)?, header(3)?, header(4)?, header(5)?);
+        let tails = reach.checked_add(stride)?.checked_mul(mask.count_ones() as usize)?;
+        if mask >= 256
+            || count > reach
+            || Some(stride) != reach.checked_add(1)
+            || Some(len) != kernel_len.checked_add(6)?.checked_add(tails)
+        {
+            return None;
+        }
+        Some(Self { kernel_len, reach, mask, count, stride, origin })
+    }
+
+    fn of(&self, cmd: &BoundCommand, recursive: bool) -> bool {
+        let framed = if recursive && self.kernel_len == 0 {
+            self.reach <= crate::lookback::warm_span(cmd.spec.lookback_of(cmd.args))
+                && self.count < self.reach
+        } else {
+            self.reach == kept_from(cmd, recursive) && self.count == self.reach
+        };
+        framed && self.mask == (1 << cmd.spec.series.len()) - 1
+    }
+}
+
 pub(super) struct Node<'a> {
     words: &'a [f64],
     pub kernel: &'a [f64],
@@ -72,16 +115,16 @@ pub(super) struct Node<'a> {
 
 impl<'a> Node<'a> {
     pub fn read(words: &'a [f64]) -> Option<Self> {
-        // The words are a caller's: every count and length they name is checked, never
-        // trusted — whole numbers, the scratch one row past the tail, the total exact.
-        let header = |i: usize| decode_state_count(*words.get(i)?);
-        let (len, reach, mask, count, stride, origin) = (header(0)?, header(1)?, header(2)?, header(3)?, header(4)?, header(5)?);
-        let tails = reach.checked_add(stride)?.checked_mul(mask.count_ones() as usize)?;
-        if mask >= 256 || count > reach || Some(stride) != reach.checked_add(1)
-            || Some(words.len()) != len.checked_add(6)?.checked_add(tails) {
-            return None;
-        }
-        Some(Self { words, kernel: words.get(6..6 + len)?, reach, mask, count, stride, origin })
+        let h = NodeHeader::decode(words.len(), |i| words[i])?;
+        Some(Self {
+            words,
+            kernel: words.get(6..6 + h.kernel_len)?,
+            reach: h.reach,
+            mask: h.mask,
+            count: h.count,
+            stride: h.stride,
+            origin: h.origin,
+        })
     }
 
     /// Whether this node is a state of `cmd`: it reads every one of the command's input
@@ -89,12 +132,15 @@ impl<'a> Node<'a> {
     /// recursion's warm-up span before its seed — a recursion's counted tail rows are
     /// complete (finite, after any warm-up padding), and its kernel words admit themselves.
     fn header_of(&self, cmd: &BoundCommand, recursive: bool) -> bool {
-        let framed = if recursive && self.kernel.is_empty() {
-            self.reach <= crate::lookback::warm_span(cmd.spec.lookback_of(cmd.args)) && self.count < self.reach
-        } else {
-            self.reach == kept_from(cmd, recursive) && self.count == self.reach
-        };
-        framed && self.mask == (1 << cmd.spec.series.len()) - 1
+        NodeHeader {
+            kernel_len: self.kernel.len(),
+            reach: self.reach,
+            mask: self.mask,
+            count: self.count,
+            stride: self.stride,
+            origin: self.origin,
+        }
+        .of(cmd, recursive)
     }
 
     fn of(&self, cmd: &BoundCommand) -> bool {
@@ -170,6 +216,119 @@ pub(super) fn admits(node: &crate::types::Ast, words: &[f64]) -> bool {
                 && at == words.len()
         }
         Continuation::None => false,
+    }
+}
+
+/// Fixed stack ceiling covering every constant-size kernel state (`ht_trendmode` is 118 words).
+const KERNEL_STACK_CAP: usize = 128;
+
+/// Upper bound on valid kernel words for `cmd`, checked before reading any kernel
+/// payload from a non-regular array.
+fn kernel_max_len(cmd: &BoundCommand) -> usize {
+    use crate::exec::arg_usize;
+    use volas_compute::raw::indicators as ind;
+    let p = |i| arg_usize(cmd.args, i);
+    match (cmd.name, cmd.sub) {
+        ("mavp", _) => super::mavp::Mavp::new(cmd.args).max_state_len(),
+        ("adxr", _) => ind::adxr_state_len(p(0)).unwrap_or(0),
+        ("mass_index", _) => ind::mass_index_state_len(p(0)).unwrap_or(0),
+        ("stoch_momentum", _) => ind::stoch_momentum_state_len(p(1), cmd.sub.map(|_| p(2))).unwrap_or(0),
+        ("stochrsi", Some(line @ ("k" | "d"))) => {
+            ind::stochrsi_state_len(p(1), line == "d", p(2), p(3)).unwrap_or(0)
+        }
+        ("ma", _) => ind::MaStage::new(p(0), p(1)).map_or(0, |s| s.state_len()),
+        ("trima", _) => ind::MaStage::new(p(0), 5).map_or(0, |s| s.state_len()),
+        ("hma", _) => ind::hma_state_len(p(0)),
+        ("dkx", _) => ind::dkx_state_len((cmd.sub == Some("ma")).then(|| p(0))),
+        ("stoch", Some("k" | "d")) | ("stochf", Some("d")) => {
+            let (stages, k) = super::window::stoch_stages(cmd.name, cmd.sub, cmd.args);
+            ind::stoch_state_len_for(&stages[..k]).unwrap_or(0)
+        }
+        ("apo" | "ppo" | "bias" | "dma" | "macdext", _) => {
+            super::window::composite_state_len(cmd.name, cmd.sub, cmd.args).unwrap_or(0)
+        }
+        _ => KERNEL_STACK_CAP,
+    }
+}
+
+/// [`admits`] over indexed words supplied by `word_at`, validating chain framing,
+/// node headers, recursive tail completeness, and kernel length bounds before
+/// reading kernel words.
+pub(super) fn admits_by(node: &crate::types::Ast, len: usize, word_at: impl Fn(usize) -> f64) -> bool {
+    admits_range(node, 0, len, &word_at)
+}
+
+fn admits_range(node: &crate::types::Ast, base: usize, len: usize, word_at: &impl Fn(usize) -> f64) -> bool {
+    use crate::types::Continuation;
+    match node.continuation() {
+        Continuation::Own(cmd) => admits_node_range(&super::bound(cmd), base, len, word_at),
+        Continuation::Chain(plan) => {
+            let Some(span) = (len > 0)
+                .then(|| decode_state_count(word_at(base)))
+                .flatten()
+                .filter(|span| (1..=plan.span).contains(span))
+            else {
+                return false;
+            };
+            let mut at = 1usize;
+            let ok = plan.nodes.iter().all(|own| {
+                let Some(node_len) = (at < len).then(|| decode_state_count(word_at(base + at))).flatten() else {
+                    return false;
+                };
+                let Some(ring_end) = at
+                    .checked_add(1)
+                    .and_then(|s| s.checked_add(node_len))
+                    .and_then(|s| s.checked_add(span))
+                    .filter(|&end| end <= len)
+                else {
+                    return false;
+                };
+                let node_base = base + at + 1;
+                at = ring_end;
+                admits_range(own, node_base, node_len, word_at)
+            });
+            ok && at == len
+        }
+        Continuation::None => false,
+    }
+}
+
+fn admits_node_range(
+    cmd: &BoundCommand,
+    base: usize,
+    len: usize,
+    word_at: &impl Fn(usize) -> f64,
+) -> bool {
+    let Some(h) = NodeHeader::decode(len, |i| word_at(base + i)) else {
+        return false;
+    };
+    let recursive = cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
+    if !h.of(cmd, recursive) || h.kernel_len > kernel_max_len(cmd) {
+        return false;
+    }
+    if recursive {
+        let slots = h.mask.count_ones() as usize;
+        for slot_idx in 0..slots {
+            let start = base + 6 + h.kernel_len + slot_idx * h.reach + (h.reach - h.count);
+            for j in 0..h.count {
+                if !word_at(start + j).is_finite() {
+                    return false;
+                }
+            }
+        }
+    }
+    if h.kernel_len <= KERNEL_STACK_CAP {
+        let mut stack = [0.0f64; KERNEL_STACK_CAP];
+        for (j, slot) in stack[..h.kernel_len].iter_mut().enumerate() {
+            *slot = word_at(base + 6 + j);
+        }
+        kernel_admits(cmd, &stack[..h.kernel_len])
+    } else {
+        let Ok(mut buf) = volas_core::reserve_rows::<f64>(h.kernel_len, "state words") else {
+            return false;
+        };
+        buf.extend((0..h.kernel_len).map(|j| word_at(base + 6 + j)));
+        kernel_admits(cmd, &buf)
     }
 }
 

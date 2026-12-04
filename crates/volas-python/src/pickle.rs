@@ -45,13 +45,15 @@ use std::collections::{HashMap, HashSet};
 use crate::numpy_array::from_vec;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyDict, PyList, PyString};
 use volas_core::{
     Carried, Column, ColumnView, ComputedContinuation, Continuation, DataFrame, Index,
     IndexKind, Series, Tz, Validity, VolasError,
 };
 
-use crate::pickle_admit::{budgeted_sequence_items, ColumnPlan, FramePlan, IndexPlan, PickleBudget};
+use crate::pickle_admit::{
+    budgeted_str_items, budgeted_str_pairs, ColumnPlan, FramePlan, IndexPlan, PickleBudget,
+};
 use crate::pickle_continuation::{admit_origin_range, ComputedPlan, LeadPlan};
 use crate::sequence::sequence_iter;
 #[allow(unused_imports)]
@@ -115,8 +117,8 @@ fn tz_state(tz: &Tz) -> Option<String> {
 }
 
 pub(crate) fn tz_from_state(py: Python<'_>, state: &Bound<'_, PyAny>) -> PyResult<Tz> {
-    match state.extract::<Option<String>>()? {
-        Some(name) => crate::timezone::parse(py, &name),
+    match state.extract::<Option<Bound<'_, PyString>>>()? {
+        Some(name) => crate::timezone::parse(py, name.to_str()?),
         None => Ok(Tz::Naive),
     }
 }
@@ -186,19 +188,55 @@ fn error_state(error: &VolasError) -> (&'static str, String) {
     }
 }
 
-pub(crate) fn error_from_state((kind, message): (String, String)) -> PyResult<VolasError> {
-    match kind.as_str() {
-        "column" => Ok(VolasError::ColumnNotFound(message)),
-        "dtype" => Ok(VolasError::DType(message)),
-        "shape" => Ok(VolasError::Shape(message)),
-        "index" => Ok(VolasError::Index(message)),
-        "key" => Ok(VolasError::Key(message)),
-        "value" => Ok(VolasError::Value(message)),
-        "overflow" => Ok(VolasError::Overflow(message)),
-        "memory" => Ok(VolasError::Memory(message)),
-        "parse" => Ok(VolasError::Parse(message)),
-        other => Err(malformed(&format!("error kind {other:?}"))),
+/// Validated discriminant of a pickled [`VolasError`], parsed in Phase 1 before any
+/// error message text is copied into Rust memory.
+#[derive(Clone, Copy)]
+pub(crate) enum ErrorKind {
+    Column,
+    DType,
+    Shape,
+    Index,
+    Key,
+    Value,
+    Overflow,
+    Memory,
+    Parse,
+}
+
+impl ErrorKind {
+    pub(crate) fn parse(kind: &str) -> PyResult<Self> {
+        match kind {
+            "column" => Ok(Self::Column),
+            "dtype" => Ok(Self::DType),
+            "shape" => Ok(Self::Shape),
+            "index" => Ok(Self::Index),
+            "key" => Ok(Self::Key),
+            "value" => Ok(Self::Value),
+            "overflow" => Ok(Self::Overflow),
+            "memory" => Ok(Self::Memory),
+            "parse" => Ok(Self::Parse),
+            other => Err(malformed(&format!("error kind {other:?}"))),
+        }
     }
+
+    pub(crate) fn into_error(self, message: String) -> VolasError {
+        match self {
+            Self::Column => VolasError::ColumnNotFound(message),
+            Self::DType => VolasError::DType(message),
+            Self::Shape => VolasError::Shape(message),
+            Self::Index => VolasError::Index(message),
+            Self::Key => VolasError::Key(message),
+            Self::Value => VolasError::Value(message),
+            Self::Overflow => VolasError::Overflow(message),
+            Self::Memory => VolasError::Memory(message),
+            Self::Parse => VolasError::Parse(message),
+        }
+    }
+}
+
+#[cfg(test)]
+fn error_from_state((kind, message): (String, String)) -> PyResult<VolasError> {
+    Ok(ErrorKind::parse(&kind)?.into_error(message))
 }
 
 fn computed_state<'py>(py: Python<'py>, column: &ComputedContinuation) -> PyResult<Bound<'py, PyDict>> {
@@ -301,20 +339,24 @@ impl PyDataFrame {
         // Phase 1: admit every structure, invariant and cumulative byte budget before
         // copying or allocating any payload buffer.
         let frame_plan = FramePlan::admit(state, None, budget)?;
-        let written: String = entry(state, "volas")?.extract()?;
+        let written_py: Bound<'_, PyString> = entry(state, "volas")?.extract()?;
+        let written = written_py.to_str()?;
         let mut raw_computed = Vec::new();
         let mut computed_names = HashSet::new();
         for item in sequence_iter(&entry(state, "computed")?)? {
             let dict = item?.cast_into::<PyDict>()?;
-            let name: String = entry(&dict, "name")?.extract()?;
-            if !frame_plan.has_column(&name) || !computed_names.insert(name.clone()) {
+            let name_py: Bound<'_, PyString> = entry(&dict, "name")?.extract()?;
+            let name_str = name_py.to_str()?;
+            if !frame_plan.has_column(name_str) || computed_names.contains(name_str) {
                 return Err(PyValueError::new_err(format!(
-                    "the frame's continuation is not its own: the cached column \"{name}\""
+                    "the frame's continuation is not its own: the cached column \"{name_str}\""
                 )));
             }
+            let name = name_str.to_owned();
             let entry_bytes =
                 std::mem::size_of::<(String, Bound<'_, PyDict>)>() as u128 + name.capacity() as u128;
             budget.charge(1, entry_bytes, "computed columns")?;
+            computed_names.insert(name.clone());
             raw_computed.push((name, dict));
         }
         if !raw_computed.is_empty() && written != VERSION {
@@ -365,30 +407,26 @@ impl PyDataFrame {
             held if held.is_none() => None,
             held => {
                 let held = held.cast::<PyDict>()?;
-                let agg = |name: String| volas_time::Agg::from_name(&name).map_err(pyerr);
-                let by_name = budgeted_sequence_items::<(String, String)>(
-                    &entry(held, "cumulators")?, "cumulators", budget,
-                )?;
-                let mut seen = HashSet::with_capacity(by_name.len());
-                let by_name = by_name
-                    .into_iter()
-                    .map(|(column, name)| {
-                        if !seen.insert(column.clone()) {
-                            return Err(PyValueError::new_err(format!(
-                                "the time_frame state is not the frame's own: duplicate cumulator for {column:?}"
-                            )));
-                        }
-                        Ok((column, agg(name)?))
-                    })
-                    .collect::<PyResult<Vec<_>>>()?;
+                let agg = |name: &str| volas_time::Agg::from_name(name).map_err(pyerr);
+                let raw_pairs = budgeted_str_pairs(&entry(held, "cumulators")?, "cumulators", budget)?;
+                let mut seen = HashSet::with_capacity(raw_pairs.len());
+                let mut by_name = Vec::with_capacity(raw_pairs.len());
+                for (col_py, agg_py) in &raw_pairs {
+                    let col_str = col_py.to_str()?;
+                    if !seen.insert(col_str) {
+                        return Err(PyValueError::new_err(format!(
+                            "the time_frame state is not the frame's own: duplicate cumulator for {col_str:?}"
+                        )));
+                    }
+                    by_name.push((col_str.to_owned(), agg(agg_py.to_str()?)?));
+                }
+                let default_py: Bound<'_, PyString> = entry(held, "default")?.extract()?;
                 let cumulators = volas_time::AggSpec::from_assignments(
-                    agg(entry(held, "default")?.extract()?)?,
+                    agg(default_py.to_str()?)?,
                     by_name,
                 );
-                let tf_frame = volas_time::TimeFrame::from_label(
-                    &entry(held, "label")?.extract::<String>()?,
-                )
-                .map_err(pyerr)?;
+                let label_py: Bound<'_, PyString> = entry(held, "label")?.extract()?;
+                let tf_frame = volas_time::TimeFrame::from_label(label_py.to_str()?).map_err(pyerr)?;
                 let refold_next: bool = entry(held, "refold_next")?.extract()?;
                 let open_obj = entry(held, "open")?;
                 let has_open = !open_obj.is_none();
@@ -420,9 +458,13 @@ impl PyDataFrame {
             held if held.is_none() => None,
             held => {
                 let held = held.cast::<PyDict>()?;
-                let declared = budgeted_sequence_items::<String>(
+                let declared_py = budgeted_str_items(
                     &entry(held, "declared")?, "lookback directives", budget,
                 )?;
+                let declared = declared_py
+                    .iter()
+                    .map(|s| Ok(s.to_str()?.to_owned()))
+                    .collect::<PyResult<Vec<String>>>()?;
                 let w = WindowState::restored(
                     entry(held, "window")?.extract()?,
                     entry(held, "max_lookback")?.extract()?,
@@ -469,7 +511,7 @@ impl PyDataFrame {
             None => None,
             Some((tf_frame, cumulators, open_plan, refold_next)) => {
                 let open = open_plan.map(FramePlan::materialize).transpose()?;
-                Some(Box::new(TfState::from_admitted(tf_frame, cumulators, open, refold_next)?))
+                Some(Box::new(TfState::restored(&inner, tf_frame, cumulators, open, refold_next)?))
             }
         };
         Ok(PyDataFrame { inner, tf, window })
@@ -576,18 +618,19 @@ pub(crate) fn _unpickle(py: Python<'_>, state: &Bound<'_, PyDict>) -> PyResult<P
             "this volas pickle is of format {format}; volas {VERSION} reads format {FORMAT} only"
         )));
     }
-    let kind: String = entry(state, "type")?.extract()?;
+    let kind_py: Bound<'_, PyString> = entry(state, "type")?.extract()?;
     let mut budget = PickleBudget::new();
-    match kind.as_str() {
+    match kind_py.to_str()? {
         "DataFrame" => Ok(Py::new(py, PyDataFrame::from_pickle_state(state, &mut budget)?)?.into_any()),
         "Series" => {
-            let name: Option<String> = entry(state, "name")?.extract()?;
-            if let Some(n) = &name {
-                budget.charge(1, n.capacity() as u128, "series name")?;
+            let name_py: Option<Bound<'_, PyString>> = entry(state, "name")?.extract()?;
+            if let Some(n) = &name_py {
+                budget.charge(1, n.to_str()?.len() as u128, "series name")?;
             }
             let index_plan = IndexPlan::admit(&entry(state, "index")?, &mut budget)?;
             let col_plan = ColumnPlan::inspect(&entry(state, "column")?, &mut budget)?;
             col_plan.check_height(None, index_plan.len())?;
+            let name = name_py.map(|n| n.to_str().map(str::to_owned)).transpose()?;
             let index = std::sync::Arc::new(index_plan.materialize()?);
             let column = col_plan.materialize()?;
             let inner = Series::new(name, column, index).map_err(pyerr)?;

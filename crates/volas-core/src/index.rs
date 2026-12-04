@@ -1,6 +1,6 @@
 //! Index: the row labels shared by a frame and the series drawn from it.
 
-use crate::column::{Column, ColumnView};
+use crate::column::{Column, ColumnData};
 use crate::datetime::NAT;
 use crate::error::{Result, VolasError};
 use crate::strbuf::{StrBuffer, StrCells};
@@ -406,13 +406,13 @@ impl Index {
     /// each NA into its physical placeholder (`0` / `""`) — an ordinary label a
     /// `.loc` lookup can match. Datetime labels cannot contain `NaT`.
     pub fn from_column_tz(col: &Column, tz: Tz) -> Result<Index> {
-        let kind = match col.view() {
-            ColumnView::Datetime(v) => IndexKind::Datetime(v.to_vec().into(), tz),
-            ColumnView::I64(v, _) => {
+        let kind = match &col.data {
+            ColumnData::Datetime(v) => IndexKind::Datetime(v.clone(), tz),
+            ColumnData::I64(v, _) => {
                 require_no_missing_labels(col, "int64")?;
-                IndexKind::Int64(v.to_vec().into())
+                IndexKind::Int64(v.clone())
             }
-            ColumnView::Str(v, _) => {
+            ColumnData::Str(v, _) => {
                 require_no_missing_labels(col, "str")?;
                 IndexKind::Str(v.clone())
             }
@@ -913,25 +913,28 @@ fn require_unique_labels<R: LabelRun + ?Sized>(labels: &R, kind: &str) -> Result
 }
 
 /// Strictly decreasing labels also prove uniqueness without a set. Only
-/// unordered labels need hashing; carry their order in that same pass.
+/// unordered labels need hashing, admitted against host memory and reserved
+/// fallibly in progressive chunks so early duplicates avoid full preallocation.
 #[cold]
 #[inline(never)]
 fn unique_unordered_labels<R: LabelRun + ?Sized>(labels: &R, kind: &str) -> Result<LabelOrder> {
     if labels.strictly(false) {
         return Ok(LabelOrder { increasing: labels.count() <= 1, decreasing: true });
     }
-    let mut seen = std::collections::HashSet::with_capacity(labels.count());
-    let mut order = LabelOrder::EMPTY;
-    let mut previous = None;
-    for i in 0..labels.count() {
+    let total = labels.count();
+    crate::admit_hashset::<&R::Label>(total, "index label uniqueness table")?;
+    let mut seen = crate::SeededHashSet::default();
+    crate::capacity::grow_hashset(&mut seen, total, "index label uniqueness table")?;
+    for i in 0..total {
         let label = labels.at(i);
+        if seen.len() == seen.capacity() {
+            crate::capacity::grow_hashset(&mut seen, total, "index label uniqueness table")?;
+        }
         if !seen.insert(label) {
             return Err(duplicate_label_error(kind));
         }
-        order = order.step(previous, label);
-        previous = Some(label);
     }
-    Ok(order)
+    Ok(LabelOrder::NONE)
 }
 
 /// Convert a checked implicit Range to explicit labels, reserving both its

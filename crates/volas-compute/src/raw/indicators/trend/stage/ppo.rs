@@ -75,6 +75,11 @@ impl RecursivePpo {
         Some(state)
     }
 
+    /// Exact word length of a persisted recursive PPO state.
+    pub fn state_len(self) -> usize {
+        self.fast.state_len().saturating_add(self.slow.state_len()).saturating_add(2)
+    }
+
     /// Admit both stage layouts and the scale words of a persisted PPO state.
     pub fn admits(self, state: &[f64]) -> bool {
         self.parts(state).is_some_and(|(fast, slow, [f, s])| {

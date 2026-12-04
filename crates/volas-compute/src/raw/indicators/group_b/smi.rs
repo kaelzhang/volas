@@ -288,13 +288,21 @@ fn stoch_momentum_scale_admits(word: f64) -> bool {
     word == 1.0 || DecayScale::decode(word).is_some()
 }
 
+/// Exact word length of a stochastic-momentum checkpoint state.
+#[doc(hidden)]
+pub fn stoch_momentum_state_len(d: usize, signal: Option<usize>) -> Option<usize> {
+    (d > 0 && signal != Some(0))
+        .then(|| price_and_signal_words(MaStage::ema(d).state_len(), signal).checked_add(1))?
+}
+
 /// Validate the layout, stage words and common price scale of a stochastic-momentum checkpoint.
 #[doc(hidden)]
 pub fn stoch_momentum_state_admits(d: usize, signal: Option<usize>, state: &[f64]) -> bool {
+    let Some(expected) = stoch_momentum_state_len(d, signal) else { return false; };
     let stage = MaStage::ema(d);
     let len = stage.state_len();
-    let end = price_and_signal_words(len, signal);
-    d > 0 && signal != Some(0) && state.len().checked_sub(1) == Some(end)
+    let end = expected - 1;
+    state.len() == expected
         && stoch_momentum_scale_admits(state[end])
         && state[..4 * len].chunks_exact(len).all(|chunk| stage.admits_state(chunk))
         && signal.is_none_or(|p| MaStage::ema(p).admits_state(&state[4 * len..end]))

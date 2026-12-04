@@ -2,6 +2,51 @@
 //! Byte capacity and allocation errors still belong to Vec::try_reserve.
 use crate::{host_memory, Result, VolasError};
 
+/// Initial slot budget for progressive hash-set reservations so early duplicates
+/// do not materialize a full-size uniqueness table before inspecting the first rows.
+const INITIAL_HASHSET_CAP: usize = 4096;
+
+/// Conservative byte footprint of a `HashSet<K>` holding `count` entries:
+/// hashbrown allocates `next_power_of_two(ceil(count * 8 / 7))` buckets,
+/// each holding a `K` slot plus one control byte.
+#[inline]
+pub fn hashset_table_bytes<K>(count: usize) -> u128 {
+    if count == 0 {
+        return 0;
+    }
+    let min_buckets = (count as u128)
+        .saturating_mul(8)
+        .div_ceil(7)
+        .max(4);
+    min_buckets
+        .next_power_of_two()
+        .saturating_mul(std::mem::size_of::<K>() as u128 + 1)
+}
+
+/// Admit a `HashSet<K>` of up to `count` entries against the host's physical
+/// memory before reserving any buckets.
+#[inline]
+pub fn admit_hashset<K>(count: usize, storage: &str) -> Result<()> {
+    admit_bytes(count, hashset_table_bytes::<K>(count), storage)
+}
+
+/// Fallibly reserve the next chunk of slots in `set` toward `total` entries,
+/// capping the initial reservation at [`INITIAL_HASHSET_CAP`] so early duplicates
+/// do not materialize a full-size table.
+pub(crate) fn grow_hashset<K: Eq + std::hash::Hash>(
+    set: &mut crate::SeededHashSet<K>,
+    total: usize,
+    storage: &'static str,
+) -> Result<()> {
+    let target = if set.capacity() == 0 {
+        total.min(INITIAL_HASHSET_CAP)
+    } else {
+        set.len().saturating_mul(2).min(total)
+    };
+    let additional = target.saturating_sub(set.len());
+    reserve_row_storage(target, storage, |_| set.try_reserve(additional))
+}
+
 /// Prepare storage before walking a row count that may have no buffer behind it:
 /// admitted against the host's memory ([`admit_storage`]), then reserved fallibly.
 /// Use `storage` to name what the caller is about to materialize.
@@ -89,5 +134,29 @@ mod tests {
         assert!(admit_bytes(1, u128::from(host), "names").is_ok());
         let error = admit_bytes(1, u128::from(host) + 1, "names").unwrap_err();
         assert_eq!(error, VolasError::Memory(format!("cannot reserve 1 names: {} bytes exceed the host's physical memory of {host} bytes", u128::from(host) + 1)));
+    }
+
+    #[test]
+    fn hashset_table_bytes_and_progressive_growth_admit_and_reserve() {
+        assert_eq!(hashset_table_bytes::<&i64>(0), 0);
+        assert_eq!(hashset_table_bytes::<&i64>(4096), 8192 * 9);
+        assert_eq!(hashset_table_bytes::<&str>(4096), 8192 * 17);
+        assert!(admit_hashset::<&i64>(4096, "index label uniqueness table").is_ok());
+        let host = host_memory();
+        let over = usize::try_from(host / 9).unwrap_or(usize::MAX).saturating_add(1);
+        assert!(matches!(
+            admit_hashset::<&i64>(over, "index label uniqueness table"),
+            Err(VolasError::Memory(m)) if m.contains("physical memory")
+        ));
+
+        let mut seen = crate::SeededHashSet::<usize>::default();
+        grow_hashset(&mut seen, 10_000, "index label uniqueness table").unwrap();
+        let first_cap = seen.capacity();
+        assert!((INITIAL_HASHSET_CAP..10_000).contains(&first_cap));
+        for i in 0..first_cap {
+            assert!(seen.insert(i));
+        }
+        grow_hashset(&mut seen, 10_000, "index label uniqueness table").unwrap();
+        assert!(seen.capacity() >= 10_000);
     }
 }

@@ -237,7 +237,8 @@ pub fn relative_vigor_step(
 
 /// The length of [`super::dkx`]'s state (its WMA), plus with `ma` (the period of
 /// [`super::dkx_ma`]) its SMA and the last `ma` DKX values that SMA reads.
-fn dkx_state_len(ma: Option<usize>) -> usize {
+#[doc(hidden)]
+pub fn dkx_state_len(ma: Option<usize>) -> usize {
     ma.map_or(WMA_STATE, |m| (WMA_STATE + SMA_STATE).saturating_add(m))
 }
 

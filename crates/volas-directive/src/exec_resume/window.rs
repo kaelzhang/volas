@@ -557,6 +557,13 @@ pub(super) fn recursive_ppo(name: &str, args: &[ArgValue]) -> Option<ind::Recurs
     ind::RecursivePpo::new(arg_usize(args, 0), arg_usize(args, 1), arg_usize(args, 2))
 }
 
+pub(super) fn composite_state_len(name: &str, sub: Option<&str>, args: &[ArgValue]) -> Option<usize> {
+    if let Some(ppo) = recursive_ppo(name, args) {
+        return Some(ppo.state_len());
+    }
+    composite_len(name, sub, args)
+}
+
 pub(super) fn composite_admits(name: &str, sub: Option<&str>, args: &[ArgValue], state: &[f64]) -> bool {
     if let Some(ppo) = recursive_ppo(name, args) {
         return ppo.admits(state);

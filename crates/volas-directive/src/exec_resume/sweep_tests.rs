@@ -232,7 +232,7 @@ fn every_resumable_line_rejects_an_extra_or_short_kernel_word() {
     for (label, node) in nodes {
         let Ok((_, Some(after), _)) = super::execute_with_states(&df, &node) else { continue; };
         checked += 1;
-        if !super::admits_state(&node, &after) {
+        if !super::admits_state(&node, &after) || !super::admits_state_by(&node, after.len(), |i| after[i]) {
             failures.push(format!("{label}: refused its own state"));
             continue;
         }
@@ -248,7 +248,7 @@ fn every_resumable_line_rejects_an_extra_or_short_kernel_word() {
             let mut wide = vec![after[0], wide_node.len() as f64];
             wide.extend_from_slice(&wide_node);
             wide.extend_from_slice(&after[2 + n0..]);
-            if super::admits_state(&node, &wide) {
+            if super::admits_state(&node, &wide) || super::admits_state_by(&node, wide.len(), |i| wide[i]) {
                 failures.push(format!("{label}: admitted +1 kernel word in chain node 0"));
             }
         } else {
@@ -258,7 +258,7 @@ fn every_resumable_line_rejects_an_extra_or_short_kernel_word() {
             wide.extend_from_slice(&after[1..6 + k]);
             wide.push(0.0);
             wide.extend_from_slice(&after[6 + k..]);
-            if super::admits_state(&node, &wide) {
+            if super::admits_state(&node, &wide) || super::admits_state_by(&node, wide.len(), |i| wide[i]) {
                 failures.push(format!("{label}: admitted +1 kernel word (k={k})"));
             }
             if k > 0 {
@@ -266,7 +266,7 @@ fn every_resumable_line_rejects_an_extra_or_short_kernel_word() {
                 short.push((k - 1) as f64);
                 short.extend_from_slice(&after[1..6 + k - 1]);
                 short.extend_from_slice(&after[6 + k..]);
-                if super::admits_state(&node, &short) {
+                if super::admits_state(&node, &short) || super::admits_state_by(&node, short.len(), |i| short[i]) {
                     failures.push(format!("{label}: admitted -1 kernel word (k={k})"));
                 }
             }
@@ -416,4 +416,65 @@ fn mavp_boundary_layout_and_admission_share_one_owner() {
         let bad_seen = volas_core::Checkpoint { at: point.at, state: Some(forged_seen.into()), raw_rows: 0, raw: Vec::new() };
         assert!(super::replay(&longer, &node, &bad_seen, longer.height(), 0).is_none(), "matype={matype}: replay accepted forged outer seen");
     }
+}
+
+#[test]
+fn indexed_state_admission_rejects_oversized_headers_without_reading_payload() {
+    // Forged 25M-word header for ema:2 must fail on kernel_max_len without reading past word 5.
+    let ema2 = crate::parse("ema:2").unwrap();
+    assert!(!super::admits_state_by(&ema2, 25_000_000, |i| match i {
+        0 => 24_999_993.0,
+        2 | 4 => 1.0,
+        1 | 3 | 5 => 0.0,
+        _ => panic!("read payload word {i} past header"),
+    }));
+    assert!(!super::admits_state_by(&ema2, 3, |_| 0.0));
+
+    // Stateless directive never reads a single word.
+    let stateless = crate::parse("close + 1").unwrap();
+    assert!(!super::admits_state_by(&stateless, 10, |_| panic!("stateless read")));
+
+    // Chain edge cases: empty, invalid span, truncated node length, oversized node, trailing word.
+    let chain = crate::parse("ema:3 - ema:5").unwrap();
+    assert!(!super::admits_state_by(&chain, 0, |_| panic!("empty chain read")));
+    assert!(!super::admits_state_by(&chain, 4, |i| if i == 0 { 0.5 } else { 0.0 }));
+    assert!(!super::admits_state_by(&chain, 1, |_| 1.0));
+    assert!(!super::admits_state_by(&chain, 2, |i| if i == 0 { 1.0 } else { f64::NAN }));
+    assert!(!super::admits_state_by(&chain, 4, |i| if i == 0 { 1.0 } else { 100.0 }));
+
+    // Incomplete recursive tail is rejected without copying the kernel.
+    let df = frame(40);
+    let atr = crate::parse("atr:5").unwrap();
+    let (_, Some(mut state), _) = super::execute_with_states(&df, &atr).unwrap() else {
+        panic!("atr state");
+    };
+    let tail_pos = 6 + state[0] as usize;
+    state[tail_pos] = f64::NAN;
+    assert!(!super::admits_state_by(&atr, state.len(), |i| state[i]));
+
+    // Large-period state (> 128 words) exercises the fallible heap path,
+    // and a period exceeding host memory fails fallibly without panicking.
+    let big_df = frame(400);
+    let adxr_big = crate::parse("adxr:130").unwrap();
+    let (_, Some(adxr_state), _) = super::execute_with_states(&big_df, &adxr_big).unwrap() else {
+        panic!("adxr:130 state");
+    };
+    assert!(adxr_state[0] as usize > 128);
+    assert!(super::admits_state_by(&adxr_big, adxr_state.len(), |i| adxr_state[i]));
+
+    let over_host = usize::try_from(volas_core::host_memory() / 8).unwrap_or(usize::MAX).saturating_add(1);
+    let adxr_huge = crate::parse(&format!("adxr:{over_host}")).unwrap();
+    let huge_klen = volas_compute::raw::indicators::adxr_state_len(over_host).unwrap();
+    let (reach, mask, stride) = (adxr_state[1] as usize, adxr_state[2] as usize, adxr_state[4] as usize);
+    let tails = (reach + stride) * mask.count_ones() as usize;
+    let total = 6 + huge_klen + tails;
+    assert!(!super::admits_state_by(&adxr_huge, total, |i| match i {
+        0 => huge_klen as f64,
+        1..=5 => adxr_state[i],
+        _ => 1.0,
+    }));
+
+    // Invalid stochrsi parameters fail state admission before reading kernel words.
+    assert!(!volas_compute::raw::indicators::stochrsi_state_admits(0, false, 3, 0, &[]));
+    assert!(!volas_compute::raw::indicators::stochrsi_state_admits(3, true, 3, 99, &[]));
 }

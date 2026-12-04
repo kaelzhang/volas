@@ -7,12 +7,11 @@ use std::collections::{HashMap, HashSet};
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyString};
 use volas_core::{Checkpoint, Column, ComputedContinuation, DType, StateWords, VolasError};
 
-use crate::coerce::numpy_input;
-use crate::pickle::{entry, error_from_state, malformed};
-use crate::pickle_admit::{inspect_plain, materialize_plain, ColumnPlan, PickleBudget};
+use crate::pickle::{entry, malformed, ErrorKind};
+use crate::pickle_admit::{materialize_plain, ColumnPlan, NumpyView, PickleBudget};
 use crate::sequence::sequence_iter;
 
 /// The largest integer a float64 state word represents without rounding (`2^53`).
@@ -33,14 +32,16 @@ pub(crate) fn admit_origin_range(origin: usize, height: usize, carried: bool) ->
     Ok(end)
 }
 
-enum StateWordsPlan<'py> {
-    Deferred { array: Bound<'py, PyAny>, len: usize },
-    Ready(Vec<f64>),
+/// Admitted state-word array validated in place (regular slice or indexed non-regular
+/// view) and deferred until Phase 2 materialization.
+struct StateWordsPlan<'py> {
+    array: Bound<'py, PyAny>,
+    len: usize,
 }
 
 impl<'py> StateWordsPlan<'py> {
-    /// Admit state words against `node`: regular contiguous arrays are checked in place
-    /// with zero copy; non-regular arrays check the budget before gathering.
+    /// Admit state words against `node` with zero payload copy for both regular and
+    /// non-regular (strided, unaligned, byte-swapped) arrays.
     fn admit(
         array: Bound<'py, PyAny>,
         node: &volas_directive::Ast,
@@ -48,40 +49,58 @@ impl<'py> StateWordsPlan<'py> {
         column: &str,
         budget: &mut PickleBudget,
     ) -> PyResult<Self> {
-        let (len, regular) = inspect_plain::<f64>(&array)?
+        let view = NumpyView::<f64>::inspect(&array)?
             .ok_or_else(|| malformed("the state words are not a 1-D float64 array"))?;
+        let len = view.len();
         let bytes = len as u128 * 8;
         budget.check_additional(len, bytes, "NumPy values")?;
-        let refuse = || {
-            PyValueError::new_err(format!(
-                "the frame's continuation is not its own: \"{field}\" of the cached column \"{column}\""
-            ))
+        let admitted = match view.as_slice() {
+            Some(slice) => volas_directive::exec::admits_state(node, slice),
+            None => volas_directive::exec::admits_state_by(node, len, |i| view.get(i)),
         };
-        if regular {
-            let admitted = numpy_input::<f64>(&array)?
-                .expect("inspected as regular 1-D float64 array");
-            if !volas_directive::exec::admits_state(node, admitted.values()) {
-                return Err(refuse());
-            }
-            budget.charge(len, bytes, "NumPy values")?;
-            Ok(StateWordsPlan::Deferred { array, len })
-        } else {
-            let words = materialize_plain::<f64>(&array, len, "the state words", "float64")?;
-            if !volas_directive::exec::admits_state(node, &words) {
-                return Err(refuse());
-            }
-            budget.charge(len, bytes, "NumPy values")?;
-            Ok(StateWordsPlan::Ready(words))
+        if !admitted {
+            return Err(PyValueError::new_err(format!(
+                "the frame's continuation is not its own: \"{field}\" of the cached column \"{column}\""
+            )));
         }
+        drop(view);
+        budget.charge(len, bytes, "NumPy values")?;
+        Ok(Self { array, len })
     }
 
     fn materialize(self) -> PyResult<Vec<f64>> {
-        match self {
-            StateWordsPlan::Ready(words) => Ok(words),
-            StateWordsPlan::Deferred { array, len } => {
-                materialize_plain::<f64>(&array, len, "the state words", "float64")
-            }
-        }
+        materialize_plain::<f64>(&self.array, self.len, "the state words", "float64")
+    }
+}
+
+/// Admitted `computed.lost` error charged to [`PickleBudget`] in Phase 1 and copied
+/// fallibly into Rust only in Phase 2.
+struct LostPlan<'py> {
+    kind: ErrorKind,
+    message: Bound<'py, PyString>,
+}
+
+impl<'py> LostPlan<'py> {
+    fn admit(raw: &Bound<'py, PyAny>, budget: &mut PickleBudget) -> PyResult<Option<Self>> {
+        let Some((kind_py, message)) =
+            raw.extract::<Option<(Bound<'py, PyString>, Bound<'py, PyString>)>>()?
+        else {
+            return Ok(None);
+        };
+        let kind = ErrorKind::parse(kind_py.to_str()?)?;
+        let msg_bytes = message.to_str()?.len() as u128;
+        let bytes = std::mem::size_of::<VolasError>() as u128 + msg_bytes;
+        budget.charge(1, bytes, "lost error")?;
+        Ok(Some(Self { kind, message }))
+    }
+
+    fn materialize(self) -> PyResult<VolasError> {
+        let text = self.message.to_str()?;
+        let mut owned = String::new();
+        volas_core::reserve_row_storage(text.len(), "lost error", |n| owned.try_reserve_exact(n))
+            .map_err(crate::pyerr)?;
+        owned.push_str(text);
+        Ok(self.kind.into_error(owned))
     }
 }
 
@@ -127,11 +146,12 @@ impl<'py> RawPlan<'py> {
         // Pass A: admit the exact column-name set before unpacking any column tuple.
         let mut pairs = Vec::with_capacity(expected.len());
         for pair in items {
-            let (name, col) = pair?.extract::<(String, Bound<'py, PyAny>)>()?;
-            if !expected.remove(&name) || !history_dtypes.contains_key(name.as_str()) {
+            let (name_py, col) = pair?.extract::<(Bound<'py, PyString>, Bound<'py, PyAny>)>()?;
+            let name_str = name_py.to_str()?;
+            if !expected.remove(name_str) || !history_dtypes.contains_key(name_str) {
                 return Err(refuse());
             }
-            pairs.push((name, col));
+            pairs.push((name_str.to_owned(), col));
         }
         if !expected.is_empty() {
             return Err(refuse());
@@ -177,9 +197,10 @@ impl<'py> LeadPlan<'py> {
             return match items.next() {
                 None => Ok(LeadPlan(Vec::new())),
                 Some(pair) => {
-                    let (name, _) = pair?.extract::<(String, Bound<'py, PyAny>)>()?;
+                    let (name_py, _) = pair?.extract::<(Bound<'py, PyString>, Bound<'py, PyAny>)>()?;
+                    let name_str = name_py.to_str()?;
                     Err(PyValueError::new_err(format!(
-                        "the frame's continuation is not its own: rows of \"{name}\" before row 0"
+                        "the frame's continuation is not its own: rows of \"{name_str}\" before row 0"
                     )))
                 }
             };
@@ -187,12 +208,15 @@ impl<'py> LeadPlan<'py> {
         let mut seen = HashSet::with_capacity(history_dtypes.len());
         let mut planned = Vec::new();
         for pair in items {
-            let (name, col_obj) = pair?.extract::<(String, Bound<'py, PyAny>)>()?;
-            if !history_dtypes.contains_key(name.as_str()) || !seen.insert(name.clone()) {
+            let (name_py, col_obj) = pair?.extract::<(Bound<'py, PyString>, Bound<'py, PyAny>)>()?;
+            let name_str = name_py.to_str()?;
+            if !history_dtypes.contains_key(name_str) || seen.contains(name_str) {
                 return Err(PyValueError::new_err(format!(
-                    "the frame's continuation is not its own: rows of \"{name}\" before row 0"
+                    "the frame's continuation is not its own: rows of \"{name_str}\" before row 0"
                 )));
             }
+            let name = name_str.to_owned();
+            seen.insert(name.clone());
             planned.push((name, ColumnPlan::inspect(&col_obj, budget)?));
         }
         if lead_rows > origin {
@@ -242,7 +266,7 @@ pub(crate) struct ComputedPlan<'py> {
     state: Option<(usize, StateWordsPlan<'py>)>,
     state_before_last: Option<StateWordsPlan<'py>>,
     checkpoint: Option<CheckpointPlan<'py>>,
-    lost: Option<VolasError>,
+    lost: Option<LostPlan<'py>>,
 }
 
 impl<'py> ComputedPlan<'py> {
@@ -265,10 +289,7 @@ impl<'py> ComputedPlan<'py> {
         let valid_rows: usize = entry(state, "valid_rows")?.extract()?;
         let since: usize = entry(state, "since")?.extract()?;
         let first_present: Option<usize> = entry(state, "first_present")?.extract()?;
-        let lost = entry(state, "lost")?
-            .extract::<Option<(String, String)>>()?
-            .map(error_from_state)
-            .transpose()?;
+        let lost = LostPlan::admit(&entry(state, "lost")?, budget)?;
 
         if valid_rows > height || since > origin {
             return Err(refuse(format!("the cached column \"{name}\"")));
@@ -353,6 +374,7 @@ impl<'py> ComputedPlan<'py> {
                 Ok::<_, PyErr>(Checkpoint { at: cp.at, state, raw_rows: cp.raw_rows, raw })
             })
             .transpose()?;
+        let lost = self.lost.map(LostPlan::materialize).transpose()?;
         Ok(ComputedContinuation {
             name: self.name,
             valid_rows: self.valid_rows,
@@ -361,7 +383,7 @@ impl<'py> ComputedPlan<'py> {
             state,
             state_before_last,
             checkpoint,
-            lost: self.lost,
+            lost,
         })
     }
 }
