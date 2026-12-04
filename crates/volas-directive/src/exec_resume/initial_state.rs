@@ -27,11 +27,9 @@ pub(super) fn initial_state_in(df: Frame<'_>, node: &Ast, end: usize) -> Option<
     if super::chain::chained(node) {
         return super::chain::capture(df.data(), node, end);
     }
-    if !matches!(node.continuation(), crate::types::Continuation::Own(_)) {
-        return None;
-    }
     let crate::types::Continuation::Own(cmd) = node.continuation() else { return None; };
     let end = end.min(df.height());
+    super::states::admit_rows(df, node, end, 0).ok()?;
     let recursive = recursive(cmd);
     let cmd = &bound(cmd);
     if recursive {

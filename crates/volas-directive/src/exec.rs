@@ -22,6 +22,7 @@ use volas_time::Span;
 /// Booleans carry presence: a comparison with a
 /// missing operand is missing, and `~ & | ^` use Kleene logic.
 pub fn execute(df: &DataFrame, node: &Ast) -> Result<Column> {
+    crate::exec_resume::admit_execution(df.into(), node, 0)?;
     execute_node(df.into(), node.node())
 }
 

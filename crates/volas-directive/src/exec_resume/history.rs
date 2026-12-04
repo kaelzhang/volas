@@ -176,17 +176,19 @@ pub(crate) fn replay_raw_anchors(
     last_row: usize,
     deferred: bool,
 ) -> Option<(Checkpoint, Vec<Checkpoint>)> {
-    let (joined, _) = join_raw(df, cp, at + 1 - df.origin())?;
+    let end = at.checked_add(1)?.checked_sub(df.origin())?;
+    let (joined, _) = join_raw(df, cp, end)?;
     if deferred {
+        super::states::admit_execution((&joined).into(), node, 0).ok()?;
         let state = super::prefix::seal((&joined).into(), node, joined.height());
         return Some((checkpoint(&joined, node, state, joined.height(), true)?, Vec::new()));
     }
     let spacing = volas_core::dataframe::ANCHOR_SPACING;
-    let first_anchor = ((cp.at + 1) / spacing + 1) * spacing - 1;
-    let marks: Vec<usize> = (first_anchor..last_row.min(at))
-        .step_by(spacing)
-        .map(|row| row + 1 - joined.origin())
-        .collect();
+    let first_anchor = cp.at.checked_add(1)?.checked_div(spacing)?.checked_add(1)?.checked_mul(spacing)? - 1;
+    let anchor_rows = (first_anchor..last_row.min(at)).step_by(spacing);
+    super::states::admit_execution((&joined).into(), node, anchor_rows.len()).ok()?;
+    let mut marks = volas_core::reserve_rows(anchor_rows.len(), "checkpoint marks").ok()?;
+    marks.extend(anchor_rows.map(|row| row + 1 - joined.origin()));
     let (_, after, _, snapshots) = super::states::execute_marked((&joined).into(), node, &marks).ok()?;
     let mut anchors = checkpoints(&joined, node, snapshots);
     for &end in &marks {
@@ -492,5 +494,19 @@ mod tests {
         let bad_cp = Checkpoint::with_raw(4, 5, vec![("close".into(), Column::f64(vec![1.0; 3]))]);
         assert!(replay_raw(&df, &ema, &bad_cp, None).is_none());
         assert!(!admits_checkpoint(&ema, &bad_cp));
+    }
+
+    #[test]
+    fn replay_raw_anchors_refuses_huge_zero_column_frames_before_allocating_marks() {
+        let huge_rows = (1usize << 53) - 10;
+        let tail = DataFrame::from_columns(Vec::new(), Vec::new(), huge_rows - 10)
+            .unwrap()
+            .with_origin(10)
+            .unwrap();
+        let raw_cp = Checkpoint::with_raw(9, 10, Vec::new());
+        let ema = crate::parse("ema:5@(1)").unwrap();
+        assert!(replay_raw_anchors(&tail, &ema, &raw_cp, huge_rows - 2, huge_rows - 1, false).is_none());
+        let mavp = crate::parse("mavp:2,6,1@(1),(2)").unwrap();
+        assert!(replay_raw_anchors(&tail, &mavp, &raw_cp, huge_rows - 2, huge_rows - 1, true).is_none());
     }
 }

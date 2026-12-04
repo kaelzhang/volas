@@ -22,8 +22,14 @@ pub(super) struct FramedPoints {
 }
 
 impl FramedPoints {
-    pub fn with_capacity(count: usize, width: usize) -> Self {
-        Self { rows: Vec::with_capacity(count), words: Default::default(), width }
+    pub fn try_with_capacity(count: usize, width: usize) -> volas_core::Result<Self> {
+        let bytes = (count as u128).saturating_mul(
+            std::mem::size_of::<usize>() as u128
+                + (width as u128).saturating_mul(std::mem::size_of::<f64>() as u128),
+        );
+        volas_core::admit_bytes(count, bytes, "checkpoint snapshots")?;
+        let rows = volas_core::reserve_rows(count, "checkpoint snapshots")?;
+        Ok(Self { rows, words: Default::default(), width })
     }
     pub fn capture(&mut self, encoder: &FrameEncoder, end: usize, kernel: &[f64]) {
         if self.words.write(encoder.size, |words| encoder.write(end, kernel, words).is_some()) {
@@ -36,9 +42,9 @@ impl FramedPoints {
         self.rows.push(end);
     }
     /// Compose a chain while preserving this owner's wire layout.
-    pub fn transform(&mut self, mut write: impl FnMut(usize, &[f64], &mut Vec<f64>) -> bool) {
-        let previous = std::mem::replace(self, Self::with_capacity(0, 0));
-        let mut next = Self::with_capacity(previous.rows.len(), previous.width);
+    pub fn try_transform(&mut self, mut write: impl FnMut(usize, &[f64], &mut Vec<f64>) -> bool) -> volas_core::Result<()> {
+        let previous = std::mem::replace(self, Self { rows: Vec::new(), words: Default::default(), width: 0 });
+        let mut next = Self::try_with_capacity(previous.rows.len(), previous.width)?;
         for (end, state) in previous.rows.into_iter().zip(previous.words.iter()) {
             let mut width = 0;
             if next.words.write(next.width, |words| {
@@ -53,6 +59,7 @@ impl FramedPoints {
             }
         }
         *self = next;
+        Ok(())
     }
     pub fn finish(self) -> Vec<(usize, volas_core::StateWords)> {
         if self.rows.is_empty() { return Vec::new(); }
@@ -416,6 +423,14 @@ fn gathered<'a>(df: Frame<'a>, cmd: &'a BoundCommand, ops: &Operands, prev: &Nod
     Some((Operands::over(df, cmd.series, ops.start(), views).with_origin(origin), rows))
 }
 
+fn resize_nan(out: &mut Vec<f64>, at: usize, added: usize) -> Option<()> {
+    let total = at.checked_add(added)?;
+    volas_core::admit_storage::<f64>(total, "directive output values").ok()?;
+    volas_core::reserve_row_storage(added, "directive output values", |n| out.try_reserve(n)).ok()?;
+    out.resize(total, f64::NAN);
+    Some(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resume(
     df: Frame<'_>, cmd: &BoundCommand, start: usize, words: &[f64], from: usize, end: usize,
@@ -424,9 +439,11 @@ pub(super) fn resume(
     let prev = Node::read(words)?;
     let recursive = cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
     if !prev.header_of(cmd, recursive) { return None; }
+    let added = end - from;
+    let at = out.len();
+    volas_core::admit_storage::<f64>(at.checked_add(added)?, "directive output values").ok()?;
     let ops = Operands::rows(df, cmd.series, start, end);
     let local = from - start;
-    let at = out.len();
     // The state describes the carried tail, not an arbitrary raw frame window.
     // Resolve its recorded inputs before choosing the rows to slide: a speculative
     // run across a missing row can evict a value the kernel never accumulated.
@@ -436,13 +453,13 @@ pub(super) fn resume(
         let (gather, rows) = gathered(df, cmd, &ops, &prev, local)?;
         if rows.is_empty() {
             if !prev.complete_tail() { return None; }
-            out.resize(at + end - from, f64::NAN);
+            resize_nan(out, at, added)?;
             return Some(next);
         }
         let values = crate::complete::into_f64(crate::exec::execute_inputs(&gather, cmd).ok()?).ok()?;
         let kernel = super::initial_state::state_of(&gather, cmd).unwrap_or_default();
         let next = capture_read(&gather, cmd, gather.len(), kernel, true)?;
-        out.resize(at + end - from, f64::NAN);
+        resize_nan(out, at, added)?;
         for (row, value) in rows.into_iter().zip(values.iter().skip(prev.count)) { out[at + row - local] = *value; }
         return Some(next);
     }
@@ -455,12 +472,12 @@ pub(super) fn resume(
             // An empty tail still goes through the command's kernel admission.
             // Keep the original cursor since no complete row was consumed.
             validate_idle_batch(df, cmd, &prev, gather.origin())?;
-            out.resize(at + end - from, f64::NAN);
+            resize_nan(out, at, added)?;
             return Some(next);
         } else {
             run(&gather, prev.kernel, prev.count, &mut values)?
         };
-        out.resize(at + end - from, f64::NAN);
+        resize_nan(out, at, added)?;
         for (row, value) in rows.into_iter().zip(values) { out[at + row - local] = value; }
         kernel
     };
@@ -765,5 +782,16 @@ mod framing_tests {
             assert_eq!(tail[1], 3.0);
             assert!(words[words.len() - node.stride..].iter().all(|&v| v == 0.0));
         }
+    }
+
+    #[test]
+    fn framed_points_and_resize_refuse_over_host_reservations() {
+        assert!(matches!(
+            FramedPoints::try_with_capacity(1usize << 53, 1),
+            Err(volas_core::VolasError::Memory(_))
+        ));
+        let mut out = vec![1.0];
+        assert!(resize_nan(&mut out, 1, 1usize << 53).is_none());
+        assert_eq!(out, vec![1.0]);
     }
 }
