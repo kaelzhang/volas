@@ -15,7 +15,7 @@ pub enum Momentum {
     Mom,
     /// `100·(current / prior − 1)` (TA-Lib ROC).
     Roc,
-    /// `current / prior − 1` (TA-Lib ROCP).
+    /// `(current − prior) / prior` (TA-Lib ROCP).
     Rocp,
     /// `current / prior` (TA-Lib ROCR).
     Rocr,
@@ -51,7 +51,7 @@ impl Momentum {
         let value = match self {
             Momentum::Mom => return current - prior,
             Momentum::Roc => (current / prior - 1.0) * 100.0,
-            Momentum::Rocp => current / prior - 1.0,
+            Momentum::Rocp => return rocp_ieee(current, prior),
             Momentum::Rocr => current / prior,
             Momentum::Rocr100 => crate::range::ratio_product(current, prior, 100.0),
         };
@@ -82,7 +82,13 @@ impl Momentum {
         match self {
             Self::Mom => missing::map_terms(n, period, complete, reads, |_, [c, p]| Self::Mom.ieee_value(c, p)),
             Self::Roc => if complete { roc_with::<false, true>(data, period) } else { roc_with::<false, false>(data, period) },
-            Self::Rocp => missing::map_terms(n, period, complete, reads, |_, [c, p]| Self::Rocp.ieee_value(c, p)),
+            Self::Rocp => {
+                let mut out = missing::map_terms(n, period, complete, reads, |_, [c, p]| rocp_fast(c, p));
+                if missing::holds_missing(&out[period..]) {
+                    crate::range::settle(&mut out, period, |i| Self::Rocp.value(data[i], data[i - period]));
+                }
+                out
+            }
             Self::Rocr => missing::map_terms(n, period, complete, reads, |_, [c, p]| Self::Rocr.ieee_value(c, p)),
             Self::Rocr100 => crate::range::percentages(period, data[period..].iter().copied().zip(data.iter().copied().take(n - period)),
                 |i| self.value(data[i], data[i - period])),
@@ -191,7 +197,27 @@ pub(super) fn add_wide_roc(
     }
 }
 
-/// Rate of change percentage: `data/data[period ago] - 1` (TA-Lib ROCP).
+/// Fast branchless `(current − prior) / prior` (TA-Lib ROCP), normalizing `-0.0`
+/// to `+0.0`. Callers recover overflowed finite differences through [`rocp_ieee`].
+#[inline(always)]
+fn rocp_fast(current: f64, prior: f64) -> f64 {
+    std::hint::select_unpredictable(prior == 0.0, 0.0, (current - prior) / prior + 0.0)
+}
+
+/// Exact `(current − prior) / prior` (TA-Lib ROCP) for admitted finite inputs,
+/// halving both operands when `current − prior` overflows for opposite-sign extremes.
+#[inline(always)]
+fn rocp_ieee(current: f64, prior: f64) -> f64 {
+    let diff = current - prior;
+    let quotient = if diff.is_finite() {
+        diff / prior
+    } else {
+        (current * 0.5 - prior * 0.5) / (prior * 0.5)
+    };
+    std::hint::select_unpredictable(prior == 0.0, 0.0, quotient + 0.0)
+}
+
+/// Rate of change percentage: `(data - data[period ago]) / data[period ago]` (TA-Lib ROCP).
 pub fn rocp(data: &[f64], period: usize) -> Vec<f64> {
     Momentum::Rocp.series(data, period)
 }
@@ -712,6 +738,16 @@ pub use aroon::*;
 pub fn mom_complete(data: &[f64], period: usize) -> Vec<f64> { Momentum::Mom.series_with(data, period, true) }
 /// ROCP over inputs already admitted as finite.
 pub fn rocp_complete(data: &[f64], period: usize) -> Vec<f64> { Momentum::Rocp.series_with(data, period, true) }
+/// ROCP over inputs already admitted as bounded (`|x| <= INPUT_MAGNITUDE_LIMIT`),
+/// so `current - prior` cannot overflow and no post-pass scan is needed.
+#[doc(hidden)]
+pub fn rocp_bounded(data: &[f64], period: usize) -> Vec<f64> {
+    let n = data.len();
+    if period >= n {
+        return vec![f64::NAN; n];
+    }
+    missing::map_terms(n, period, true, |i| [data[i], data[i - period]], |_, [c, p]| rocp_fast(c, p))
+}
 
 #[doc(hidden)]
 pub fn ultosc_state_admits(state: &[f64]) -> bool {

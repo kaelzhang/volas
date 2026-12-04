@@ -218,8 +218,17 @@ pub(super) fn dispatch(
             let family = ind::Momentum::of(name).expect("matched momentum family");
             // The two lagged slices cover the column only while they touch or
             // overlap. Then one reusable proof avoids checking both terms per row.
-            let complete = family != ind::Momentum::Rocr100
-                && if p <= close.len() / 2 { ops.all_finite() } else { ops.clean() };
+            let fact = if family == ind::Momentum::Rocr100 {
+                None
+            } else if p <= close.len() / 2 {
+                ops.input_fact()
+            } else {
+                ops.known_input_fact()
+            };
+            if family == ind::Momentum::Rocp && fact.is_some_and(|f| f.is_bounded()) {
+                return f64col(ind::rocp_bounded(&close, p));
+            }
+            let complete = fact.is_some_and(|f| f != volas_core::missing::InputFact::NonFinite);
             f64col(family.series_with(&close, p, complete))
         },
 

@@ -14,7 +14,7 @@ from volas import DataFrame
 @pytest.fixture(params=["exec", "cache", "append", "pickle", "window", "slice"])
 def values(request):
     def compute(data, directive, cut):
-        size = len(data["close"])
+        size = len(next(iter(data.values())))
         full = DataFrame(data).exec(directive, dtype="float64")
         path = request.param
         if path == "exec":
@@ -106,3 +106,59 @@ def test_chop_recovery_reaches_a_dependent_directive():
     a, b = math.ldexp(1.0, -800), math.ldexp(1.0, 800)
     frame = DataFrame({"high": [b, 2 * a, 2 * a], "low": [b, a, a], "close": [b, a, a]})
     assert frame.exec("chop:2 > 100", dtype="float64")[-1] == 1.0
+
+
+@pytest.mark.parametrize("period,base,step", [
+    pytest.param(14, 100.0, 61.0, id="default-14-int"),
+    pytest.param(14, 0.0, 15.9, id="default-14-decimal"),
+    pytest.param(3, 0.0, 0.21, id="period-3-decimal"),
+    pytest.param(10, 0.0, 0.11, id="period-10-decimal"),
+    pytest.param(49, 100.0, 1.0, id="period-49-unit"),
+])
+def test_chop_rolling_sum_never_goes_negative(period, base, step, values):
+    # A single step bar inside a flat window has sum(TR) == HHV - LLV == step,
+    # so the exact ratio is 1.0 and CHOP is exactly 0.0 (never negative from mean * n).
+    high = [base] * period + [base + step] * period
+    low = [base] * (period + 1) + [base + step] * (period - 1)
+    close = [base] * period + [base + step] * period
+    data = {"high": high, "low": low, "close": close}
+    tr = [0.0] * (period - 1) + [step] + [0.0] * (period - 1)
+    expected = 100.0 * math.log10(math.fsum(tr[-period:]) / (max(high[-period:]) - min(low[-period:]))) / math.log10(period)
+    got = values(data, f"chop:{period}", period + 1)
+    assert got[-1] == expected == 0.0
+
+
+def test_mass_index_rolling_sum_matches_exact_fsum(values):
+    # Varying H - L every 7 bars produces non-power-of-two EMA9 ratios whose
+    # 25-bar window sum differs from (mean) * 25; every path must match math.fsum.
+    high = [10.0 + (2.0 if i % 7 == 0 else 1.0) for i in range(60)]
+    low = [10.0] * 60
+    data = {"high": high, "low": low}
+    ratios = DataFrame(data).exec("mass_index:1", dtype="float64").tolist()
+    got = values(data, "mass_index:25", 42)
+    tail_rows = range(60 - len(got), 60)
+    for out_val, row in zip(got, tail_rows, strict=True):
+        if row >= 40:
+            ref = math.fsum(ratios[row + 1 - 25 : row + 1])
+            assert float(out_val).hex() == ref.hex(), f"row {row}: {out_val!r} != {ref!r}"
+
+
+@pytest.mark.parametrize("prior,current", [
+    pytest.param(float(np.nextafter(2.0, 1.0)), 2.0, id="nextafter-2"),
+    pytest.param(float(np.nextafter(1.0, 0.0)), 1.0, id="nextafter-1"),
+    pytest.param(1.9, float(np.nextafter(1.9, np.inf)), id="nextafter-1.9"),
+    pytest.param(100.0, float(np.nextafter(100.0, np.inf)), id="nextafter-100"),
+    pytest.param(100.0, 100.0001, id="one-bp"),
+    pytest.param(-1.5e308, 1.0e308, id="opposite-extreme"),
+    pytest.param(-float(np.finfo(np.float64).max), float(np.finfo(np.float64).max), id="max-sign-flip"),
+])
+def test_rocp_computes_difference_before_division(prior, current, values):
+    # Exact (current - prior) / prior avoids catastrophic cancellation near 1.0.
+    expected = float((Fraction(current) - Fraction(prior)) / Fraction(prior))
+    data = {"close": [prior, prior, current]}
+    got = values(data, "rocp:1", 2)
+    assert float(got[-1]) == expected
+    if math.isfinite(current - prior):
+        talib = pytest.importorskip("talib")
+        ref = talib.ROCP(np.array(data["close"], dtype=np.float64), timeperiod=1)[-1]
+        assert float(got[-1]) == float(ref)

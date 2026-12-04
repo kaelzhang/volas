@@ -6,8 +6,11 @@ appearance order; sort_values is stable with missing values last in BOTH
 directions (pandas `na_position='last'`); head / tail slice data and index.
 """
 
+import math
+
 import numpy as np
 import pandas as pd
+import pytest
 import volas
 from volas import DataFrame
 
@@ -178,3 +181,64 @@ def test_median_and_quantile_of_extreme_finite_values_do_not_overflow():
 def test_interpolation_between_extreme_finite_values_does_not_overflow():
     got = _s([-1e308, None, None, None, 1e308]).interpolate().to_list()
     assert got == [-1e308, -5e307, 0.0, 5e307, 1e308]
+    rev = _s([1e308, None, None, None, -1e308]).interpolate().to_list()
+    assert rev == [1e308, 5e307, 0.0, -5e307, -1e308]
+
+
+def _exact_linear_interpolate(values):
+    from fractions import Fraction
+
+    out = list(values)
+    last = None
+    for i, val in enumerate(values):
+        if val is not None and not (isinstance(val, float) and math.isnan(val)):
+            if last is not None and i > last + 1:
+                a, b = Fraction(values[last]), Fraction(val)
+                gap = i - last
+                for k in range(last + 1, i):
+                    t = k - last
+                    out[k] = float(((gap - t) * a + t * b) / gap)
+            last = i
+    return out
+
+
+@pytest.mark.parametrize("values", [
+    pytest.param([0.0] + [None] * 7 + [4 * float.fromhex("0x0.0000000000001p-1022")], id="subnormal-forward"),
+    pytest.param([4 * float.fromhex("0x0.0000000000001p-1022")] + [None] * 7 + [0.0], id="subnormal-reverse"),
+    pytest.param([float(-(2**52)), None, float(2**52 + 1)], id="cancelling-midpoint-forward"),
+    pytest.param([float(2**52 + 1), None, float(-(2**52))], id="cancelling-midpoint-reverse"),
+    pytest.param([0.1, None, None, 0.3], id="non-pow2-decimal-forward"),
+    pytest.param([0.3, None, None, 0.1], id="non-pow2-decimal-reverse"),
+    pytest.param([1.0, None, None, None, None, None, None, 2.0], id="gap-7"),
+    pytest.param([1.5, None, None, 1.5], id="equal-endpoints"),
+    pytest.param([-0.0, None, -0.0], id="negative-zero-endpoints"),
+])
+def test_interpolation_finite_endpoints_match_exact_fraction(values):
+    expected = _exact_linear_interpolate(values)
+    df = DataFrame({"x": values})
+    series_got = df["x"].interpolate().to_list()
+    frame_got = df.interpolate()["x"].to_list()
+    for got in (series_got, frame_got):
+        assert len(got) == len(expected)
+        for actual, want in zip(got, expected, strict=True):
+            assert actual.hex() == want.hex(), f"{actual!r} != {want!r}"
+
+
+@pytest.mark.parametrize("left,right,expected", [
+    (float("inf"), 1.0, float("inf")),
+    (1.0, float("inf"), float("inf")),
+    (float("inf"), float("inf"), float("inf")),
+    (float("inf"), float("-inf"), float("nan")),
+    (float("-inf"), 1.0, float("-inf")),
+    (1.0, float("-inf"), float("-inf")),
+    (float("-inf"), float("-inf"), float("-inf")),
+    (float("-inf"), float("inf"), float("nan")),
+])
+def test_interpolation_infinite_endpoints_match_pandas(left, right, expected):
+    df = DataFrame({"x": [left, None, right]})
+    for got in (df["x"].interpolate().to_list(), df.interpolate()["x"].to_list()):
+        mid = got[1]
+        if math.isnan(expected):
+            assert math.isnan(mid)
+        else:
+            assert mid == expected
