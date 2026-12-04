@@ -345,7 +345,7 @@ def test_the_state_states_its_format_and_type():
     assert state['format'] == 1 and state['type'] == 'DataFrame'
     assert state['volas'] == volas.__version__
     assert set(state) == {'format', 'type', 'volas', 'names', 'columns', 'index', 'origin',
-                          'stale_by_write', 'lead', 'computed', 'time_frame', 'window'}
+                          'stale_by_write', 'lead_rows', 'lead', 'computed', 'time_frame', 'window'}
     assert state['window'] == {'window': 20, 'max_lookback': 14,
                                'declared': ['ema:12', 'atr:14', 'ma:5']}
     assert state['time_frame']['label'] == '5m' and state['time_frame']['default'] == 'last'

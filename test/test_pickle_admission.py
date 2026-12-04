@@ -262,7 +262,7 @@ def test_a_frames_own_state_reads_back_bit_for_bit(make):
     back = pickle.loads(pickle.dumps(df))
     again = state_of(back)
     assert words_of(again) == words_of(state)
-    assert again['origin'] == state['origin'] and len(again['lead']) == len(state['lead'])
+    assert again['origin'] == state['origin'] and again['lead_rows'] == state['lead_rows'] and len(again['lead']) == len(state['lead'])
     assert back.equals(df)
 
 
@@ -759,5 +759,34 @@ def test_checkpoint_raw_rows_admission_rejects_invalid_and_mismatched_extents():
     # Missing raw_rows key is refused as malformed format.
     with pytest.raises(ValueError, match='no "raw_rows" entry'):
         volas_rs._unpickle(with_column(st, checkpoint={'at': at, 'state': words, 'raw': []}))
+
+
+def test_lead_rows_admission_rejects_invalid_and_mismatched_extents():
+    df = DataFrame({'close': [1., 2., 3., 4., 5., 6.]})
+    df['ema:3']
+    st = state_of(df.iloc[4:])
+    assert st['origin'] == 4 and st['lead_rows'] == 4 and len(st['lead']) == 1
+
+    # Zero-column lead with positive lead_rows <= origin is admitted and round-trips its extent.
+    zero_cols = volas_rs._unpickle({**st, 'lead_rows': 3, 'lead': []})
+    assert state_of(zero_cols)['lead_rows'] == 3 and state_of(zero_cols)['lead'] == []
+
+    # Oversized lead_rows with empty lead is refused against origin.
+    with pytest.raises(ValueError, match=f'{NOT_OWN}: 5 rows before row 0, at position 4'):
+        volas_rs._unpickle({**st, 'lead_rows': 5, 'lead': []})
+
+    # Zero lead_rows with non-empty lead is refused on the first entry without converting payloads.
+    with pytest.raises(ValueError, match=f'{NOT_OWN}: rows of "close" before row 0'):
+        volas_rs._unpickle({**st, 'lead_rows': 0})
+
+    # Lead column length disagreeing with lead_rows is refused.
+    with pytest.raises(ValueError, match=f'{NOT_OWN}: rows of "close" before row 0'):
+        volas_rs._unpickle({**st, 'lead_rows': 3})
+
+    # Missing lead_rows key is refused as malformed format.
+    without_lead_rows = {k: v for k, v in st.items() if k != 'lead_rows'}
+    with pytest.raises(ValueError, match='no "lead_rows" entry'):
+        volas_rs._unpickle(without_lead_rows)
+
 
 

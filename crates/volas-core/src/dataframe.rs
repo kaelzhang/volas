@@ -188,6 +188,10 @@ pub struct DataFrame {
     /// first rows (see [`lead_rows`](Self::lead_rows)): a contiguous selection that drops
     /// the rows its columns' windows reach into keeps them here. `None` with none.
     lead: Option<lead::Lead>,
+    /// Whether any cached column currently holds a raw warm-up checkpoint
+    /// (`checkpoint.raw_rows > 0`), derived from `computed` (`note_raw_checkpoints`
+    /// keeps it) so writes check retained inputs in O(1) at any origin.
+    has_raw_checkpoints: bool,
 }
 
 impl Clone for DataFrame {
@@ -201,6 +205,7 @@ impl Clone for DataFrame {
             name_to_idx: Arc::clone(&self.name_to_idx), index: Arc::clone(&self.index),
             height: self.height, computed, first_computed: self.first_computed,
             origin: self.origin, stale_by: self.stale_by, lead: self.lead.clone(),
+            has_raw_checkpoints: self.has_raw_checkpoints,
         }
     }
 }
@@ -295,6 +300,7 @@ impl DataFrame {
             origin: 0,
             stale_by: STALE_BY_APPEND,
             lead: None,
+            has_raw_checkpoints: false,
         };
         #[cfg(debug_assertions)]
         df.debug_check();
@@ -318,6 +324,8 @@ impl DataFrame {
         assert_eq!(self.index.len(), self.height, "index length differs from the height");
         let first = self.computed.keys().filter_map(|k| self.name_to_idx.get(k.as_ref()).copied()).min();
         assert_eq!(self.first_computed, first, "first cached column position is stale");
+        let has_raw = self.computed.values().any(|meta| meta.checkpoint.as_ref().is_some_and(|cp| cp.has_raw_rows()));
+        assert_eq!(self.has_raw_checkpoints, has_raw, "raw checkpoint presence memo is stale");
         for (name, meta) in &self.computed {
             assert!(self.name_to_idx.contains_key(name.as_ref()), "computed {name:?} is not a column");
             assert!(meta.since <= self.origin, "computed {name:?} history starts after row 0");
@@ -334,6 +342,7 @@ impl DataFrame {
         }
         if let Some(lead) = &self.lead {
             lead.debug_check();
+            assert!(lead.len() <= self.origin, "lead exceeds frame origin");
         }
     }
 

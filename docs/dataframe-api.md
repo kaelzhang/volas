@@ -971,11 +971,12 @@ its last row is their cumulation. On a tf-aware frame:
   bar still folds into it; a projection and `rename` (each column keeps its aggregator)
   keep it too; `tz_localize` / `tz_convert` keep it while every bar is still a period of
   the grid in the new zone. Any other selection of bars in time order (one ending before
-  the forming row, a mask), `astype`, `set_index` and a new `index=` / `dtype=` give the
-  tf-aware frame of the resulting bars, the last one forming, as
-  `DataFrame(bars, time_frame=...)` builds it. Rows out of time order, a
-  non-datetime index, or bars that are no longer periods of the grid in the new zone (day
-  bars of `Asia/Shanghai` seen in `UTC`) give a plain frame.
+  the forming row, a mask), `astype` and `set_index` give the tf-aware frame of the resulting
+  bars (the last one forming), or a plain frame for out-of-order rows, a non-datetime index,
+  or bars off the new zone's grid (e.g. `Asia/Shanghai` day bars in `UTC`). `DataFrame(df,
+  index=...)` / `DataFrame(df, dtype=...)` re-seed under the source's `time_frame` and
+  `cumulators` (raising on an invalid index or unsupported cast dtype) unless `time_frame=`
+  is passed explicitly to build a new time-frame state from the resulting rows.
 
 ```py
 df = history.cumulate('5m')   # a tf-aware 5m frame (history is finer, e.g. 1m)

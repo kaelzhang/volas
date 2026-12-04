@@ -276,7 +276,7 @@ impl<'a, 'py> Fill<'a, 'py> {
                     require_aligned(s.index(), ser.inner.index())?;
                     return Ok(Fill::Series(ser.inner.data().clone()));
                 }
-                Ok(FillScalar::of(o)?.map_or(Fill::Na, Fill::Scalar))
+                Ok(FillScalar::of_series(o)?.map_or(Fill::Na, Fill::Scalar))
             }
         }
     }
@@ -300,7 +300,13 @@ impl<'a, 'py> Fill<'a, 'py> {
     }
 }
 
-/// What a scalar fill is, decided by the value alone ([`FillScalar::of`]).
+#[derive(Clone, Copy)]
+enum FillTarget {
+    Series,
+    Frame,
+}
+
+/// What a scalar fill is, decided by the value alone ([`FillScalar::of_series`] / [`FillScalar::of_frame`]).
 enum FillKind {
     Text(String),
     /// A `Timestamp`, `datetime` / `date` or `np.datetime64`, parsed for the datetime
@@ -326,10 +332,19 @@ enum FillKind {
 pub(crate) struct FillScalar<'a, 'py> {
     scalar: CellScalar<'a, 'py>,
     kind: FillKind,
+    target: FillTarget,
 }
 
 impl<'a, 'py> FillScalar<'a, 'py> {
-    pub(crate) fn of(value: &'a Bound<'py, PyAny>) -> PyResult<Option<Self>> {
+    pub(crate) fn of_series(value: &'a Bound<'py, PyAny>) -> PyResult<Option<Self>> {
+        Self::admit(value, FillTarget::Series)
+    }
+
+    pub(crate) fn of_frame(value: &'a Bound<'py, PyAny>) -> PyResult<Option<Self>> {
+        Self::admit(value, FillTarget::Frame)
+    }
+
+    fn admit(value: &'a Bound<'py, PyAny>, target: FillTarget) -> PyResult<Option<Self>> {
         let scalar = CellScalar::of(value)?;
         if scalar.is_na()? {
             return Ok(None);
@@ -337,9 +352,11 @@ impl<'a, 'py> FillScalar<'a, 'py> {
         let value = scalar.value();
         let invalid = || -> PyResult<PyErr> {
             let name = value.get_type().name()?;
-            Ok(PyTypeError::new_err(format!(
-                "fill must be a number, a bool, a string, an instant, volas.NA or a Series, not {name}",
-            )))
+            let expected = match target {
+                FillTarget::Series => "a number, a bool, a string, an instant, volas.NA or a Series",
+                FillTarget::Frame => "a number, a bool, a string, an instant or volas.NA",
+            };
+            Ok(PyTypeError::new_err(format!("fill must be {expected}, not {name}")))
         };
         if crate::array_like::is_array(value)? {
             return Err(invalid()?);
@@ -357,7 +374,14 @@ impl<'a, 'py> FillScalar<'a, 'py> {
         } else {
             return Err(invalid()?);
         };
-        Ok(Some(FillScalar { scalar, kind }))
+        Ok(Some(FillScalar { scalar, kind, target }))
+    }
+
+    fn not_numeric_err(&self) -> PyErr {
+        PyTypeError::new_err(match self.target {
+            FillTarget::Series => "fill must be a number, a matching-dtype scalar, or a Series",
+            FillTarget::Frame => "fill must be a number or a matching-dtype scalar",
+        })
     }
 
     /// Apply this scalar fill to `col` wherever `keep[i]` is false. A string
@@ -382,7 +406,6 @@ impl<'a, 'py> FillScalar<'a, 'py> {
     /// Validate that this scalar can fill `dtype` and return the resulting
     /// target dtype when applied to a column of `dtype`.
     pub(crate) fn target_dtype(&self, dtype: DType) -> PyResult<DType> {
-        let not_numeric = || PyTypeError::new_err("fill must be a number, a matching-dtype scalar, or a Series");
         let odt = match (dtype, &self.kind) {
             (DType::Utf8, FillKind::Text(_)) => return Ok(DType::Utf8),
             (DType::Utf8, _) => return Err(PyTypeError::new_err("fill for a str column must be a string")),
@@ -392,7 +415,7 @@ impl<'a, 'py> FillScalar<'a, 'py> {
                 ))??;
                 return Ok(DType::Datetime);
             }
-            (_, FillKind::Text(_) | FillKind::Instant) => return Err(not_numeric()),
+            (_, FillKind::Text(_) | FillKind::Instant) => return Err(self.not_numeric_err()),
             (DType::Bool, FillKind::Bool(_)) => return Ok(DType::Bool),
             (DType::Bool, FillKind::Int(i)) if *i == 0 || *i == 1 => return Ok(DType::Bool),
             (DType::Bool, FillKind::Float(x)) if *x == 0.0 || *x == 1.0 => return Ok(DType::Bool),
@@ -411,7 +434,6 @@ impl<'a, 'py> FillScalar<'a, 'py> {
     /// Broadcast a non-(Utf8, Text) scalar fill to `n` rows for a `dtype` column,
     /// plus the dtype it contributes.
     fn non_text_column(&self, dtype: DType, n: usize) -> PyResult<(Column, DType)> {
-        let not_numeric = || PyTypeError::new_err("fill must be a number, a matching-dtype scalar, or a Series");
         match (dtype, &self.kind) {
             (DType::Utf8, _) => Err(PyTypeError::new_err("fill for a str column must be a string")),
             (DType::Datetime, _) => {
@@ -420,7 +442,7 @@ impl<'a, 'py> FillScalar<'a, 'py> {
                 ))??;
                 Ok((Column::datetime(vec![instant; n]), DType::Datetime))
             }
-            (_, FillKind::Text(_) | FillKind::Instant) => Err(not_numeric()),
+            (_, FillKind::Text(_) | FillKind::Instant) => Err(self.not_numeric_err()),
             // a bool column stays bool — a bool or 0/1 fills it; any
             // other number is an error, never a silent promotion to float.
             (DType::Bool, FillKind::Bool(b)) => Ok((Column::bool(vec![*b; n]), DType::Bool)),

@@ -293,6 +293,7 @@ cases = {
         'names': ['close'],
         'columns': [base_st['columns'][0]],
         'computed': [],
+        'lead_rows': 500_000,
         'lead': [('close', ('float64', big, None))],
     },
 }

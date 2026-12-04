@@ -174,7 +174,7 @@ def test_integer_write_with_exact_integer_history_stays_exact():
     cache, = state['computed']
     history = [('volume', ('int64', np.array([1], dtype=np.int64), None))]
     checkpoint = {'at': 0, 'state': None, 'raw_rows': 1, 'raw': history}
-    live = restore({**state, 'origin': 1, 'lead': history, 'computed': [
+    live = restore({**state, 'origin': 1, 'lead_rows': 1, 'lead': history, 'computed': [
         {**cache, 'checkpoint': checkpoint, 'state': None, 'state_before_last': None},
     ]})
     value = 2**53 + 1

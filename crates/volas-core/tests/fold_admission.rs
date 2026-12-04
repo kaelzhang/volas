@@ -170,6 +170,7 @@ fn projected_frame_with_lead() -> DataFrame {
     let history = volas_core::dataframe::Continuation {
         origin: 2,
         stale_by_write: false,
+        lead_rows: 1,
         lead: vec![("x".into(), Column::f64(vec![2.]))],
         computed: vec![],
     };

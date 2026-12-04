@@ -525,6 +525,14 @@ impl PyDataFrame {
         Ok(result)
     }
 
+    pub(crate) fn project_inner(&mut self, list: &[String]) -> PyResult<DataFrame> {
+        let mut next = self.copy();
+        let data = next.project_staged(list)?;
+        Self::validate_schema(&data)?;
+        self.inner = next.inner;
+        Ok(data)
+    }
+
     fn project_staged(&mut self, list: &[String]) -> PyResult<DataFrame> {
         let resolved = list.iter().map(|n| self.resolve(n)).collect::<PyResult<Vec<_>>>()?;
         let names: Vec<String> = resolved.iter().map(|r| match r {

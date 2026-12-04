@@ -99,6 +99,7 @@ impl DataFrame {
             origin,
             stale_by: STALE_BY_APPEND,
             lead: None,
+            has_raw_checkpoints: false,
         }
     }
 
@@ -194,6 +195,7 @@ impl DataFrame {
         let mut df = self.same_schema(columns, self.index.slice(start, end), self.origin + start);
         df.stale_by = self.stale_by;
         df.computed = computed;
+        df.note_raw_checkpoints();
         df.lead = match copied_lead {
             Some(lead) => Some(lead),
             None => self.lead_before(start, &df.computed)?,
@@ -245,6 +247,7 @@ impl DataFrame {
             None => self.index = Arc::new(index),
         }
         self.computed = computed;
+        self.note_raw_checkpoints();
         self.lead = lead;
         self.height = kept;
         self.origin += start;
@@ -475,6 +478,7 @@ impl DataFrame {
             origin: self.origin,
             stale_by: self.stale_by,
             lead: None,
+            has_raw_checkpoints: false,
         };
         #[cfg(debug_assertions)]
         df.debug_check();
