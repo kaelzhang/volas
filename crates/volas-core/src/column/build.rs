@@ -116,7 +116,7 @@ impl Column {
                 }
             }
         }
-        let validity = Validity::from_valid_iter(valid.len(), valid);
+        let validity = Validity::from_valid_iter(valid.len(), valid).expect("validity bitmap for materialized values");
         Column { data: ColumnData::Str(builder.finish(), validity) }
     }
 
