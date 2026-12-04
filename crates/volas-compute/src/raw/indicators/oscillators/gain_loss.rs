@@ -207,7 +207,7 @@ impl GainLoss {
 
     #[inline(always)]
     pub(crate) fn rsi<const BOUNDED: bool>(self) -> f64 {
-        self.read::<BOUNDED>(|gain, _, total| crate::range::ratio_product(gain, total, 100.0))
+        self.read::<BOUNDED>(|gain, _, total| volas_numeric::algebra::ratio_product(gain, total, 100.0))
     }
 
     #[inline(always)]

@@ -88,7 +88,7 @@ pub(super) fn wvad_plain<const WITHIN_BAND: bool>([o, h, l, c, v]: [f64; 5]) -> 
     if WITHIN_BAND {
         super::super::volume::range_flow_plain(c - o, range, v)
     } else {
-        let flow = crate::range::checked_ratio_product(c - o, range, v);
+        let flow = volas_numeric::algebra::checked_ratio_product(c - o, range, v);
         let flow = std::hint::select_unpredictable(range > 0.0, flow, 0.0);
         std::hint::select_unpredictable(range == f64::INFINITY, f64::NAN, flow)
     }

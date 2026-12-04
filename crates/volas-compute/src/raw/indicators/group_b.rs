@@ -5,6 +5,7 @@
 //! members carry a `*_final_state` / `*_resume` pair like Group A.
 
 use crate::missing;
+use volas_numeric::ieee::ratio_operands_need_tail_recovery;
 use volas_numeric::wide::{wide_mean, Wide};
 use crate::range::Total;
 use crate::raw::kernels;
@@ -29,12 +30,7 @@ use resume::vr_volumes;
 fn sum_ratio<const PERCENT: bool>(a: f64, b: f64, n: usize) -> f64 {
     let n = n as f64 * crate::range::fit(n);
     let (a, b) = (a * n, b * n);
-    if PERCENT { crate::range::ratio_product(a, b, 100.0) } else { a / b }
-}
-
-#[inline(always)]
-fn tiny_ratio(a: f64, b: f64) -> bool {
-    (a.abs() < f64::MIN_POSITIVE) | (b.abs() < f64::MIN_POSITIVE)
+    if PERCENT { volas_numeric::algebra::ratio_product(a, b, 100.0) } else { a / b }
 }
 
 /// A quotient of two normal window means needs neither overflowed terms nor a
@@ -119,7 +115,7 @@ fn vortex_settle(means: Vec<[f64; 2]>, terms: Vec<[f64; 2]>, [high, low, close]:
             f64::NAN
         } else if !(vm.is_finite() && tr.is_finite()) {
             vortex_wide([high, low, close], i + 1 - n..=i, n, plus)
-        } else if tiny_ratio(vm, tr) {
+        } else if ratio_operands_need_tail_recovery(vm, tr) {
             ratio_of_terms(i + 1 - n..=i, 1.0, |j| {
                 [vortex_movement(high, low, j, plus, 1.0), super::tr_scaled([high[j], low[j], close[j - 1]], 1.0)]
                     .map(Wide::of)
@@ -181,7 +177,7 @@ fn brar<const CLAMP: bool>(len: usize, n: usize, origin: usize, prices: impl Fn(
 fn brar_settle<const CLAMP: bool>(means: Vec<[f64; 2]>, n: usize, prices: impl Fn(usize) -> [f64; 3]) -> Vec<f64> {
     let start = usize::from(CLAMP);
     means.into_iter().enumerate().map(|(i, [a, b])| {
-        if a.is_finite() && b.is_finite() && !tiny_ratio(a, b) {
+        if a.is_finite() && b.is_finite() && !ratio_operands_need_tail_recovery(a, b) {
             return sum_ratio::<true>(a, b, n);
         }
         if n == 0 || i + 1 < n || i + 1 - n < start {
@@ -279,10 +275,10 @@ pub(super) fn vr_of(means: [f64; 3], n: usize, row: usize, close: &[f64], volume
 #[inline(always)]
 fn vr_read(means: [f64; 3], scale: f64, n: usize, row: usize, close: &[f64], volume: &[f64]) -> f64 {
     let (num, den) = vr_parts(means, scale);
-    if tiny_ratio(num, den) && n > 0 && row >= n {
+    if ratio_operands_need_tail_recovery(num, den) && n > 0 && row >= n {
         vr_wide(close, volume, n, row)
     } else {
-        crate::range::ratio_product(num, den, 100.0)
+        volas_numeric::algebra::ratio_product(num, den, 100.0)
     }
 }
 
@@ -421,8 +417,8 @@ fn wvad_flows(open: &[f64], high: &[f64], low: &[f64], close: &[f64], volume: &[
     let mut flows = close.iter().zip(&open[..len]).zip(&high[..len]).zip(&low[..len]).zip(&volume[..len])
         .map(|((((&c, &o), &h), &l), &v)| resume::wvad_plain::<true>([o, h, l, c, v]))
         .collect::<Vec<_>>();
-    let bounded = crate::range::repair_ratio_products::<true>(&mut flows, 0, f64::MAX, |i, value| {
-        if crate::range::ratio_product_needs_repair(value, volume[i]) {
+    let bounded = volas_numeric::algebra::repair_ratio_products::<true>(&mut flows, 0, f64::MAX, |i, value| {
+        if volas_numeric::algebra::ratio_product_needs_repair(value, volume[i]) {
             resume::wvad_term(open, high, low, close, volume, i)
         } else {
             value

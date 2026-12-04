@@ -11,6 +11,7 @@
 /// missing otherwise (rows before the series start are missing). `k == 0` has no
 /// window: every row is missing (the directive boundary rejects it).
 use crate::missing;
+use volas_numeric::algebra::{relative_change, relative_change_rounded};
 pub fn all_of_last(truths: &[Option<bool>], k: usize) -> Vec<Option<bool>> {
     (0..truths.len())
         .map(|i| {
@@ -77,23 +78,20 @@ pub fn repeat(data: &[Option<bool>], repeat: usize) -> Vec<Option<bool>> {
     all_of_last(data, repeat)
 }
 
-/// Percentage change over `period` (`data[i] / data[i-(period-1)] - 1`).
+/// Percentage change over `period`, computed as `(current - prior) / prior`.
 pub fn change(data: &[f64], period: usize) -> Vec<f64> {
-    let n = data.len();
-    let mut result = vec![f64::NAN; n];
-    // `period == 0` would underflow `period - 1`; the directive boundary
-    // rejects it — this is the defensive in-kernel guard (all-NaN).
-    if period == 0 {
-        return result;
-    }
-    let shift = period - 1;
-    for i in shift..n {
-        let prev = data[i - shift];
-        // An exact zero test, as TA-Lib's ROCP / ROCR: an absolute threshold would
-        // drop the real changes of a tiny-priced series. A zero base stays NaN.
-        if prev != 0.0 {
-            result[i] = missing::term(&[data[i], prev], data[i] / prev - 1.0);
-        }
+    let Some(shift) = period.checked_sub(1).filter(|&shift| shift < data.len()) else {
+        return vec![f64::NAN; data.len()];
+    };
+    let reads = |i| [data[i], data[i - shift]];
+    let mut result = missing::map_terms(data.len(), shift, false, reads, |_, [current, prior]| {
+        std::hint::select_unpredictable(prior == 0.0, f64::NAN, relative_change_rounded(current, prior) + 0.0)
+    });
+    if missing::holds_missing(&result[shift..]) {
+        crate::range::settle(&mut result, shift, |i| {
+            let [current, prior] = reads(i);
+            if prior == 0.0 { f64::NAN } else { missing::term(&[current, prior], relative_change(current, prior) + 0.0) }
+        });
     }
     result
 }

@@ -275,10 +275,10 @@ fn signed_flow_at(tp: f64, prev_tp: f64, flow: f64, bars: &[&[f64]; 4], i: usize
 #[inline(never)]
 fn compare_typical_at(bars: &[&[f64]; 4], i: usize) -> std::cmp::Ordering {
     let [high, low, close, _] = *bars;
-    crate::range::centered::compare_sum3(
+    volas_numeric::algebra::compare_sum3(
         [high[i], low[i], close[i]],
         [high[i - 1], low[i - 1], close[i - 1]],
-    )
+    ).unwrap_or(std::cmp::Ordering::Equal)
 }
 
 /// A window's MFI `value` (flows `j + 1 - period ..= j`) from its sums, or — where
@@ -307,10 +307,10 @@ fn mfi_wide([high, low, close, volume]: [&[f64]; 4], period: usize, j: usize, va
     for b in flows {
         let cur = [high[b], low[b], close[b]];
         let prev = [high[b - 1], low[b - 1], close[b - 1]];
-        let target = match crate::range::centered::compare_sum3(cur, prev) {
-            Ordering::Greater => &mut pos,
-            Ordering::Less => &mut neg,
-            Ordering::Equal => continue,
+        let target = match volas_numeric::algebra::compare_sum3(cur, prev) {
+            Some(Ordering::Greater) => &mut pos,
+            Some(Ordering::Less) => &mut neg,
+            _ => continue,
         };
         let v = Wide::of(volume[b]);
         for price in cur {

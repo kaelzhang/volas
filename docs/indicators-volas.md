@@ -427,7 +427,8 @@ emv:<period>@<high>,<low>,<volume>
 ```
 
 The `period`-bar SMA of price displacement per unit of volume (StockCharts' 1e8
-volume scale) — how easily price moves.
+volume scale) — how easily price moves. A midpoint difference that would round
+to a subnormal or to zero retains its exponent through division by the box.
 
 - **period** `int` (required)
 - **high? / low? / volume?** `str` the input columns; default to the like-named frame columns.

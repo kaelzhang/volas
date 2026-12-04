@@ -40,9 +40,7 @@ use volas_numeric::wide::{wide_mean, Wide};
 
 pub(crate) mod amortized;
 mod carried;
-pub(crate) mod centered;
 pub(crate) mod decay;
-mod ratio;
 #[cfg(test)]
 pub(crate) mod work;
 #[cfg(test)]
@@ -50,11 +48,6 @@ use volas_numeric::ieee::{shift, unbiased_exponent};
 
 use carried::LOWER;
 pub(crate) use carried::{Scaled, Total, lower, raise, totals, widened};
-pub(crate) use ratio::{
-    checked_ratio_product, percentages, product_ratio, ratio_product,
-    ratio_product_needs_repair, repair_ratio_products, scaled_ratio_product,
-    weighted_ratio_product,
-};
 
 /// Repair only windows that could not be read by the ordinary internal SMA.
 #[cold]

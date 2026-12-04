@@ -61,7 +61,7 @@ fn fastk<const BOUNDED: bool>(close: f64, hh: f64, ll: f64) -> f64 {
 
 #[cold]
 fn fastk_small_width(delta: f64, width: f64) -> f64 {
-    if width == 0.0 { 0.0 } else { crate::range::ratio_product(delta, width, 100.0) }
+    if width == 0.0 { 0.0 } else { volas_numeric::algebra::ratio_product(delta, width, 100.0) }
 }
 
 fn stoch_fastk_small_window<const BOUNDED: bool, const COMPLETE: bool>(

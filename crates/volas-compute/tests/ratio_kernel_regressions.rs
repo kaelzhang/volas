@@ -1,5 +1,5 @@
 use volas_compute::pass::{KernelPass, States};
-use volas_compute::raw::indicators::{boll_lower, boll_upper, bop, bop_value, relative_vigor_pass, stddev, ttm_squeeze_on};
+use volas_compute::raw::indicators::{boll_lower, boll_upper, bop, bop_value, natr, relative_vigor_pass, stddev, ttm_squeeze_on};
 use volas_compute::raw::kernels::sma_pass;
 
 #[test]
@@ -13,6 +13,16 @@ fn bop_repairs_overflowing_differences_without_changing_other_rows() {
     assert_eq!(got[..3], [1.0, 0.0, 1.0]);
     assert!(got[3].is_nan());
     assert_eq!(bop_value(open[0], high[0], low[0], close[0]), 1.0);
+}
+
+#[test]
+fn natr_keeps_the_sign_of_a_subnormal_divisor_with_an_overflowing_range() {
+    let edge = 2.0_f64.powi(1023);
+    let close = [1.0, -f64::from_bits(1)];
+    // The range is 2^1024, and lowering the final close by 2^64 would round it to zero.
+    let got = natr(&[1.0, edge], &[1.0, -edge], &close, 1);
+    assert!(got[0].is_nan());
+    assert_eq!(got[1], f64::NEG_INFINITY);
 }
 
 #[test]

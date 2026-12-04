@@ -90,7 +90,7 @@ pub fn rsv(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> 
     let hhv = kernels::rolling_max(high, period);
     let pairs = close[start..].iter().zip(&hhv[start..n]).zip(&llv[start..n])
         .map(|((&c, &hh), &ll)| (c - ll, hh - ll));
-    crate::range::percentages(start, pairs, |i| rsv_value(close[i], hhv[i], llv[i]))
+    volas_numeric::algebra::percentages(start, pairs, |i| rsv_value(close[i], hhv[i], llv[i]))
 }
 
 /// The raw stochastic value of `close` in a window whose highest high is `hh` and
@@ -110,7 +110,7 @@ pub(super) fn rsv_value(close: f64, hh: f64, ll: f64) -> f64 {
 
 #[inline(always)]
 fn rsv_ratio(delta: f64, width: f64) -> f64 {
-    if width != 0.0 { crate::range::ratio_product(delta, width, 100.0) } else { 0.0 }
+    if width != 0.0 { volas_numeric::algebra::ratio_product(delta, width, 100.0) } else { 0.0 }
 }
 
 #[cold]

@@ -43,7 +43,8 @@ pub fn pvt(close: &[f64], volume: &[f64]) -> Vec<f64> {
 
 /// PVT's batch pass and its total as of the last row ([`crate::range::totals`]).
 fn pvt_totals(close: &[f64], volume: &[f64]) -> (Vec<f64>, Total) {
-    crate::range::totals(close.len(), 0.0, false, |i| (close[i] - close[i - 1]) / close[i - 1] * volume[i],
+    use volas_numeric::algebra::relative_change_rounded;
+    crate::range::totals(close.len(), 0.0, false, |i| relative_change_rounded(close[i], close[i - 1]) * volume[i],
         |acc, i| pvt_add(acc, close[i], close[i - 1], volume[i]))
 }
 
@@ -91,7 +92,7 @@ fn volume_index_pass<const RECOVER: bool>(close: &[f64], volume: &[f64], on_down
         if RECOVER {
             if triggered { index = index_advance(index, c, p); }
         } else {
-            index = std::hint::select_unpredictable(triggered, crate::range::checked_ratio_product(c, p, index), index);
+            index = std::hint::select_unpredictable(triggered, volas_numeric::algebra::checked_ratio_product(c, p, index), index);
         }
         index
     }));
@@ -134,7 +135,7 @@ fn dpo_row(slide: &mut Slide<1>, close: &[f64], n: usize, shift: usize, row: usi
     }) {
         Window::Partial | Window::Bad => f64::NAN,
         Window::Sums([sum]) if row >= shift => {
-            crate::range::centered::value_minus_mean(close[row - shift], &sum, n, &close[row + 1 - n..=row])
+            volas_numeric::algebra::value_minus_window_mean(close[row - shift], &sum, n, &close[row + 1 - n..=row])
         }
         Window::Sums(_) => f64::NAN,
     }

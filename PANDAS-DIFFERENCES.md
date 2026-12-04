@@ -785,8 +785,11 @@ df.exec('change')     # same values as a raw ndarray
 ```
 
 Mapping notes: `change` operates on the `close` column with a 1-bar period
-(`pct_change()`'s default `periods=1`); the warm-up row is missing in both. For
-a different period or column, see the directive syntax in `docs/directives.md`.
+(`pct_change()`'s default `periods=1`). Both leave the warm-up row missing.
+`change` subtracts the two values before dividing to retain small changes.
+pandas rounds the quotient before subtracting one. A zero prior gives NaN in
+`change`. For a different period or column, see the directive syntax in
+`docs/directives.md`.
 
 ## `cumulate` across a DST transition: one local grid for every bar
 

@@ -260,6 +260,13 @@ pub fn is_tiny_ratio(num: f64, den: f64) -> bool {
     (num.abs().to_bits().wrapping_sub(1) < LIMIT) | (den.abs().to_bits().wrapping_sub(1) < LIMIT)
 }
 
+/// Whether a rounded numerator or denominator may have lost its nonzero tail
+/// to subnormal or zero rounding. Inputs at the smallest normal are admitted.
+#[inline(always)]
+pub fn ratio_operands_need_tail_recovery(num: f64, den: f64) -> bool {
+    (num.abs() < f64::MIN_POSITIVE) | (den.abs() < f64::MIN_POSITIVE)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3,6 +3,7 @@
 use volas_numeric::exact::{Anchors, Csum, anchors_at, deviation, shift_row};
 use crate::guard::{Order, Slide, Window, state_after};
 use std::cell::Cell;
+use volas_numeric::algebra::{relative_change, relative_change_rounded};
 use volas_numeric::quotient::{centered_quotient_ratio, Quotient};
 use volas_numeric::wide::Wide;
 
@@ -245,11 +246,11 @@ fn beta_return<const RECOVER: bool>([prev, current]: [f64; 2]) -> f64 {
     if prev == 0.0 {
         return zero_base_return(current);
     }
-    let change = current - prev;
-    if RECOVER && change.is_infinite() {
-        return crate::range::widened([current, prev], 0, |[c, p]| (c - p) / p);
+    if RECOVER {
+        relative_change(current, prev)
+    } else {
+        relative_change_rounded(current, prev)
     }
-    change / prev
 }
 
 #[cold]

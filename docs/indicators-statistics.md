@@ -8,10 +8,10 @@ The full indicator index is [INDICATORS.md](https://github.com/kaelzhang/volas/b
 change:<period>@<on>
 ```
 
-Percentage change between the current and a prior element on a certain series.
-It computes the percentage change from the immediately previous element by
-default, which is useful when comparing percentage change in a time series of
-prices.
+Percentage change between the current and a prior element on a series. The
+formula is `(current - prior) / prior`. By default, the prior value is the
+immediately previous element. When the difference between two finite prices
+overflows, both prices and the divisor are halved before the calculation.
 
 - **period?** `int=2` `2` means the start value and the end value of a two-period
   window are compared. A start value of exactly zero gives NaN; any other start value,
