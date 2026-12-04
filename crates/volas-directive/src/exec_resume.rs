@@ -41,6 +41,7 @@ pub use initial_state::initial_state;
 pub use resume::execute_resume;
 pub use scalar::{execute_resume_step, ResumeScratch};
 pub use states::{capture as capture_states, execute_with_states, execute_with_states_and_anchors, execute_for_cache, WithStates};
+pub(crate) use states::{admit_execution, max_row_bytes};
 pub(crate) use window::composite_causal_pass;
 
 /// The command a continuation of `node` runs: a plain `Node::Command` (borrowed), or a

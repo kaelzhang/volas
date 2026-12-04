@@ -167,7 +167,7 @@ fn lead_before_with_older_lead_and_raw_checkpoint_admits_total_bytes() {
     // Also exercise led with fixed-width numeric join + absent lead column.
     let small_vis = DataFrame::new(
         vec!["close".into(), "added".into()],
-        vec![Column::i64_with(vec![1], Validity::from_valid_iter(1, [false])).unwrap(), Column::i32(vec![7])],
+        vec![Column::i64_with(vec![1], Validity::from_valid_iter(1, [false]).unwrap()).unwrap(), Column::i32(vec![7])],
         None,
     )
     .unwrap()
@@ -190,12 +190,12 @@ fn column_concat_and_admit_data_rows_admit_cumulative_bytes() {
     // String concat admission on shared string columns.
     let big = "s".repeat(4_000_000);
     let str_n = (host_memory() as usize) / big.len() + 2;
-    let shared_str = Column::str_with(vec![big], Validity::from_valid_iter(1, [true])).unwrap();
+    let shared_str = Column::str_with(vec![big], Validity::from_valid_iter(1, [true]).unwrap()).unwrap();
     let str_refs: Vec<&Column> = vec![&shared_str; str_n];
     assert!(matches!(Column::concat(&str_refs), Err(VolasError::Memory(_))));
 
     // Nullable int64 concat admission.
-    let shared_i64 = Column::i64_with(vec![1; nrows], Validity::from_valid_iter(nrows, (0..nrows).map(|i| i != 0))).unwrap();
+    let shared_i64 = Column::i64_with(vec![1; nrows], Validity::from_valid_iter(nrows, (0..nrows).map(|i| i != 0)).unwrap()).unwrap();
     let i64_refs: Vec<&Column> = vec![&shared_i64; ncols];
     assert!(matches!(Column::concat(&i64_refs), Err(VolasError::Memory(_))));
 
@@ -217,7 +217,7 @@ fn column_concat_and_admit_data_rows_admit_cumulative_bytes() {
     let small_target = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1])], None).unwrap();
     let small_in = DataFrame::new(
         vec!["x".into()],
-        vec![Column::i32_with(vec![2, 0], Validity::from_valid_iter(2, [true, false])).unwrap()],
+        vec![Column::i32_with(vec![2, 0], Validity::from_valid_iter(2, [true, false]).unwrap()).unwrap()],
         None,
     )
     .unwrap();

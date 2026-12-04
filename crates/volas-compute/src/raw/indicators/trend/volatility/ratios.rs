@@ -29,9 +29,9 @@ impl RatioAtr {
         Some(Self { atr, scale })
     }
 
-    fn read(state: &[f64]) -> Option<Self> {
+    fn read_in<const COMPLETE: bool>(state: &[f64]) -> Option<Self> {
         let &[word, scale] = state else { return None; };
-        let atr = Atr::from_state(word)?;
+        let atr = Atr::from_state_in::<COMPLETE>(word)?;
         let scale = DecayScale::decode(scale)?;
         if word < 0.0 && scale != DecayScale::PLAIN { return None; }
         Some(Self { atr, scale })
@@ -109,9 +109,9 @@ impl RatioEma {
         Some((end, Self { value, scale }))
     }
 
-    fn read(state: &[f64]) -> Option<Self> {
+    fn read_in<const COMPLETE: bool>(state: &[f64]) -> Option<Self> {
         let &[value, scale] = state else { return None; };
-        if !value.is_finite() { return None; }
+        if COMPLETE && !value.is_finite() { return None; }
         Some(Self { value, scale: DecayScale::decode(scale)? })
     }
 
@@ -215,9 +215,9 @@ fn kcw_words(atr: RatioAtr, ema: RatioEma) -> [f64; 4] {
     [a, scale, ema.value, ema.scale.word()]
 }
 
-fn kcw_read(state: &[f64]) -> Option<(RatioAtr, RatioEma)> {
+fn kcw_read_in<const COMPLETE: bool>(state: &[f64]) -> Option<(RatioAtr, RatioEma)> {
     let (atr, ema) = state.split_at_checked(2)?;
-    Some((RatioAtr::read(atr)?, RatioEma::read(ema)?))
+    Some((RatioAtr::read_in::<COMPLETE>(atr)?, RatioEma::read_in::<COMPLETE>(ema)?))
 }
 
 fn resume_valid(bars: [&[f64]; 3], period: usize, from: usize) -> bool {
@@ -229,7 +229,7 @@ pub fn natr_resume(
     high: &[f64], low: &[f64], close: &[f64], period: usize, from: usize, state: &[f64], out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     if !resume_valid([high, low, close], period, from) { return None; }
-    let mut atr = RatioAtr::read(state)?;
+    let mut atr = RatioAtr::read_in::<false>(state)?;
     let average = smoothing::Wilder::new(period);
     out.reserve(close.len() - from);
     let mut start = from;
@@ -265,7 +265,7 @@ pub fn natr_resume_one(
     high: &[f64], low: &[f64], close: &[f64], period: usize, row: usize, state: &[f64], next: &mut [f64],
 ) -> Option<f64> {
     if !resume_valid([high, low, close], period, row) || row == close.len() { return None; }
-    let mut atr = RatioAtr::read(state)?;
+    let mut atr = RatioAtr::read_in::<false>(state)?;
     let next: &mut [f64; 2] = next.try_into().ok()?;
     atr.step(smoothing::Wilder::new(period), [high[row], low[row], close[row - 1]]);
     *next = atr.words();
@@ -279,7 +279,7 @@ pub fn kcw_resume(
     from: usize, state: &[f64], out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     if ep == 0 || !resume_valid([high, low, close], ap, from) { return None; }
-    let (mut atr, mut ema) = kcw_read(state)?;
+    let (mut atr, mut ema) = kcw_read_in::<false>(state)?;
     let average = smoothing::Wilder::new(ap);
     let k = smoothing::ema_k(ep);
     out.reserve(close.len() - from);
@@ -323,7 +323,7 @@ pub fn kcw_resume_one(
     row: usize, state: &[f64], next: &mut [f64],
 ) -> Option<f64> {
     if ep == 0 || !resume_valid([high, low, close], ap, row) || row == close.len() { return None; }
-    let (mut atr, mut ema) = kcw_read(state)?;
+    let (mut atr, mut ema) = kcw_read_in::<false>(state)?;
     let next: &mut [f64; 4] = next.try_into().ok()?;
     atr.step(smoothing::Wilder::new(ap), [high[row], low[row], close[row - 1]]);
     ema.step(close[row], smoothing::ema_k(ep));
@@ -334,11 +334,11 @@ pub fn kcw_resume_one(
 /// Validate the normalized-range state received from outside the process.
 #[doc(hidden)]
 pub fn natr_state_admits(state: &[f64]) -> bool {
-    RatioAtr::read(state).is_some()
+    RatioAtr::read_in::<true>(state).is_some()
 }
 
 /// Validate the width state received from outside the process.
 #[doc(hidden)]
 pub fn kcw_state_admits(state: &[f64]) -> bool {
-    kcw_read(state).is_some()
+    kcw_read_in::<true>(state).is_some()
 }

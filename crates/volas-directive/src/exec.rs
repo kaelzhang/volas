@@ -17,6 +17,7 @@ use volas_time::Span;
 #[inline]
 fn admit_frame<'a>(df: Frame<'a>, node: &Ast) -> Result<Frame<'a>> {
     volas_core::admit_bytes(df.height(), working_bytes(node, df.height()), "directive working values")?;
+    crate::exec_resume::admit_execution(df, node, 0)?;
     Ok(df)
 }
 

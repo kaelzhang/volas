@@ -78,7 +78,7 @@ impl PyDt {
             if x == datetime::NAT { "" } else { f(&Tz::DATETIME_COLUMN.civil(x)) }
         }))
         .map_err(pyerr)?;
-        let validity = Validity::from_valid_iter(ns.len(), ns.iter().map(|&x| x != datetime::NAT));
+        let validity = Validity::from_valid_iter(ns.len(), ns.iter().map(|&x| x != datetime::NAT)).map_err(pyerr)?;
         let col = Column::from_str_buffer(buf, validity).map_err(pyerr)?;
         self.wrap(col)
     }
@@ -270,7 +270,7 @@ impl PyDt {
                 builder.push(&scratch);
             }
         }
-        let validity = Validity::from_valid_iter(n, ns.iter().map(|&x| x != datetime::NAT));
+        let validity = Validity::from_valid_iter(n, ns.iter().map(|&x| x != datetime::NAT)).map_err(pyerr)?;
         let col = Column::from_str_buffer(builder.finish(), validity).map_err(pyerr)?;
         self.wrap(col)
     }

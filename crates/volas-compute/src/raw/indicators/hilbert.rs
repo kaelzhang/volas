@@ -314,12 +314,12 @@ fn masked(today: usize, mask: usize, v: f64) -> f64 {
 /// Reconstruct [`HtCoreState`] for a resume at `from` (state as of bar `from-1`),
 /// stepping no bars. `None` when `from <= start` (the family's first recurrence bar:
 /// the carried state would predate the warm-up) or the state shape is different.
-fn ht_core_resume_setup(state: &[f64], from: usize, len: usize, start: usize, tail: usize) -> Option<HtCoreState> {
+fn ht_core_resume_setup<const COMPLETE: bool>(state: &[f64], from: usize, len: usize, start: usize, tail: usize) -> Option<HtCoreState> {
     let (core, rest) = state.split_first_chunk::<CORE_STATE_LEN>()?;
     if from <= start || from > len || rest.len() != tail {
         return None;
     }
-    HtCoreState::deserialize(core)
+    HtCoreState::deserialize_in::<COMPLETE>(core)
 }
 
 /// Final state for `HT_DCPERIOD` / `HT_PHASOR` (both read only the core's per-bar
@@ -338,7 +338,7 @@ pub fn ht_dcperiod_resume(
     state: &[f64],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    let mut core = ht_core_resume_setup(state, from, price.len(), PERIOD_START, 0)?;
+    let mut core = ht_core_resume_setup::<false>(state, from, price.len(), PERIOD_START, 0)?;
     let n = price.len();
     out.reserve(n.saturating_sub(from));
     for today in from..n {
@@ -353,7 +353,7 @@ pub fn ht_dcperiod_resume_one(price: &[f64], row: usize, state: &[f64], next: &m
     if row >= price.len() || next.len() != CORE_STATE_LEN {
         return None;
     }
-    let mut core = ht_core_resume_setup(state, row, price.len(), PERIOD_START, 0)?;
+    let mut core = ht_core_resume_setup::<false>(state, row, price.len(), PERIOD_START, 0)?;
     let bar = core.step(price, row);
     core.write_state(next);
     Some(masked(row, LB_PERIOD, bar.smooth_period))
@@ -369,7 +369,7 @@ pub fn ht_phasor_resume(
     state: &[f64],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    let mut core = ht_core_resume_setup(state, from, price.len(), PERIOD_START, 0)?;
+    let mut core = ht_core_resume_setup::<false>(state, from, price.len(), PERIOD_START, 0)?;
     let n = price.len();
     out.reserve(n.saturating_sub(from));
     for today in from..n {
@@ -416,9 +416,9 @@ pub fn ht_dcphase_resume(
     state: &[f64],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    let mut core = ht_core_resume_setup(state, from, price.len(), PHASE_START, DCPHASE_STATE_LEN)?;
+    let mut core = ht_core_resume_setup::<false>(state, from, price.len(), PHASE_START, DCPHASE_STATE_LEN)?;
     let mut off = CORE_STATE_LEN;
-    let mut dc = DcPhase::from_state(state, &mut off)?;
+    let mut dc = DcPhase::from_state_in::<false>(state, &mut off)?;
     let n = price.len();
     out.reserve(n.saturating_sub(from));
     for today in from..n {
@@ -446,9 +446,9 @@ pub fn ht_sine_resume(
     state: &[f64],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    let mut core = ht_core_resume_setup(state, from, price.len(), PHASE_START, DCPHASE_STATE_LEN)?;
+    let mut core = ht_core_resume_setup::<false>(state, from, price.len(), PHASE_START, DCPHASE_STATE_LEN)?;
     let mut off = CORE_STATE_LEN;
-    let mut dc = DcPhase::from_state(state, &mut off)?;
+    let mut dc = DcPhase::from_state_in::<false>(state, &mut off)?;
     let n = price.len();
     out.reserve(n.saturating_sub(from));
     for today in from..n {
@@ -505,9 +505,9 @@ pub fn ht_trendline_resume(
     if from < SMOOTH_PRICE_SIZE {
         return None;
     }
-    let mut core = ht_core_resume_setup(state, from, price.len(), PHASE_START, ITrend::STATE_LEN)?;
+    let mut core = ht_core_resume_setup::<false>(state, from, price.len(), PHASE_START, ITrend::STATE_LEN)?;
     let mut off = CORE_STATE_LEN;
-    let mut itrend = ITrend::from_state(state, &mut off)?;
+    let mut itrend = ITrend::from_state_in::<false>(state, &mut off)?;
     let n = price.len();
     out.reserve(n.saturating_sub(from));
     for today in from..n {
@@ -620,18 +620,18 @@ impl TrendModeRun {
     /// Inverse of [`serialize`](Self::serialize) for a resume at `from`; `None` at or
     /// before the warm-up, or for a state of the wrong length, a forged cursor or a day
     /// count that is not one.
-    fn deserialize(state: &[f64], from: usize, len: usize) -> Option<Self> {
+    fn deserialize_in<const COMPLETE: bool>(state: &[f64], from: usize, len: usize) -> Option<Self> {
         if state.len() != Self::STATE_LEN {
             return None;
         }
-        let core = ht_core_resume_setup(state, from, len, PHASE_START, Self::STATE_LEN - CORE_STATE_LEN)?;
+        let core = ht_core_resume_setup::<COMPLETE>(state, from, len, PHASE_START, Self::STATE_LEN - CORE_STATE_LEN)?;
         let mut off = CORE_STATE_LEN;
-        let dc = DcPhase::from_state(state, &mut off)?;
-        let itrend = ITrend::from_state(state, &mut off)?;
+        let dc = DcPhase::from_state_in::<COMPLETE>(state, &mut off)?;
+        let itrend = ITrend::from_state_in::<COMPLETE>(state, &mut off)?;
         let &[days, prev_phase, sine, lead] = &state[off..] else { return None };
-        // the days since the last crossing: a count the run's counter holds
         let days = crate::guard::decode_state_count(days).and_then(|days| i32::try_from(days).ok())?;
-        if !prev_phase.is_finite() || !(-1.0..=1.0).contains(&sine) || !(-1.0..=1.0).contains(&lead) {
+        let unit = |v: f64| (-1.0..=1.0).contains(&v) || (!COMPLETE && v.is_nan());
+        if (COMPLETE && !prev_phase.is_finite()) || !unit(sine) || !unit(lead) {
             return None;
         }
         let mode = TrendMode { days_in_trend: days, prev_phase, sine, lead };
@@ -668,7 +668,7 @@ pub fn ht_trendmode_resume(
     if from < SMOOTH_PRICE_SIZE {
         return None;
     }
-    let mut run = TrendModeRun::deserialize(state, from, price.len())?;
+    let mut run = TrendModeRun::deserialize_in::<false>(state, from, price.len())?;
     let n = price.len();
     out.reserve(n.saturating_sub(from));
     out.extend((from..n).map(|today| masked(today, LB_PHASE, run.step(price, today))));
@@ -831,11 +831,10 @@ impl MamaState {
         [self.mama, self.fama, self.phase, f64::from(self.scale)]
     }
 
-    fn read(tail: &[f64]) -> Option<Self> {
+    fn read_in<const COMPLETE: bool>(tail: &[f64]) -> Option<Self> {
         let &[mama, fama, phase, scale] = tail else { return None; };
-        if !mama.is_finite() || !fama.is_finite() || !phase.is_finite() || !matches!(scale, -64.0 | 0.0 | 64.0) {
-            return None;
-        }
+        let finite = !COMPLETE || (mama.is_finite() && fama.is_finite() && phase.is_finite());
+        if !finite || !matches!(scale, -64.0 | 0.0 | 64.0) { return None; }
         Some(Self { mama, fama, phase, scale: scale as i32 })
     }
 }
@@ -853,7 +852,7 @@ pub fn mama_resume(
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     out.reserve(price.len().saturating_sub(from));
-    mama_continue(price, fast_limit, slow_limit, from, state, |today, average| {
+    mama_continue::<false>(price, fast_limit, slow_limit, from, state, |today, average| {
         out.push(masked(today, LB_PERIOD, average.value(want_fama)));
     })
 }
@@ -861,15 +860,15 @@ pub fn mama_resume(
 pub(super) fn mama_continue_state(
     price: &[f64], fast: f64, slow: f64, from: usize, state: &[f64],
 ) -> Option<Vec<f64>> {
-    mama_continue(price, fast, slow, from, state, |_, _| {})
+    mama_continue::<true>(price, fast, slow, from, state, |_, _| {})
 }
 
-fn mama_continue(
+fn mama_continue<const COMPLETE: bool>(
     price: &[f64], fast_limit: f64, slow_limit: f64, from: usize, state: &[f64],
     mut emit: impl FnMut(usize, &MamaState),
 ) -> Option<Vec<f64>> {
-    let mut core = ht_core_resume_setup(state, from, price.len(), PERIOD_START, MamaState::WORDS)?;
-    let mut average = MamaState::read(state.get(CORE_STATE_LEN..)?)?;
+    let mut core = ht_core_resume_setup::<COMPLETE>(state, from, price.len(), PERIOD_START, MamaState::WORDS)?;
+    let mut average = MamaState::read_in::<COMPLETE>(state.get(CORE_STATE_LEN..)?)?;
     let n = price.len();
     for today in from..n {
         let b = core.step(price, today);
@@ -889,8 +888,8 @@ fn mama_continue(
 #[allow(clippy::too_many_arguments)]
 pub fn mama_resume_one(price: &[f64], fast: f64, slow: f64, fama_line: bool, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
     if state.len() != MAMA_STATE_LEN || next.len() != MAMA_STATE_LEN || row >= price.len() { return None; }
-    let mut core = ht_core_resume_setup(state, row, price.len(), PERIOD_START, MamaState::WORDS)?;
-    let mut average = MamaState::read(&state[CORE_STATE_LEN..])?;
+    let mut core = ht_core_resume_setup::<false>(state, row, price.len(), PERIOD_START, MamaState::WORDS)?;
+    let mut average = MamaState::read_in::<false>(&state[CORE_STATE_LEN..])?;
     let bar = core.step(price, row);
     mama_step::<true, true>(&bar, price[row], fast, slow, &mut average);
     core.write_state(&mut next[..CORE_STATE_LEN]);
@@ -900,29 +899,29 @@ pub fn mama_resume_one(price: &[f64], fast: f64, slow: f64, fama_line: bool, row
 
 #[doc(hidden)]
 pub fn ht_core_state_admits(state: &[f64]) -> bool {
-    <&[f64; CORE_STATE_LEN]>::try_from(state).ok().and_then(HtCoreState::deserialize).is_some()
+    <&[f64; CORE_STATE_LEN]>::try_from(state).ok().and_then(HtCoreState::deserialize_in::<true>).is_some()
 }
 #[doc(hidden)]
 pub fn ht_dcphase_state_admits(state: &[f64]) -> bool {
     state.len() == CORE_STATE_LEN + DCPHASE_STATE_LEN
         && ht_core_state_admits(&state[..CORE_STATE_LEN])
-        && DcPhase::from_state(state, &mut { CORE_STATE_LEN }).is_some()
+        && DcPhase::from_state_in::<true>(state, &mut { CORE_STATE_LEN }).is_some()
 }
 #[doc(hidden)]
 pub fn ht_trendline_state_admits(state: &[f64]) -> bool {
     state.len() == CORE_STATE_LEN + ITrend::STATE_LEN
         && ht_core_state_admits(&state[..CORE_STATE_LEN])
-        && ITrend::from_state(state, &mut { CORE_STATE_LEN }).is_some()
+        && ITrend::from_state_in::<true>(state, &mut { CORE_STATE_LEN }).is_some()
 }
 #[doc(hidden)]
 pub fn ht_trendmode_state_admits(state: &[f64]) -> bool {
-    TrendModeRun::deserialize(state, PHASE_START + 1, PHASE_START + 1).is_some()
+    TrendModeRun::deserialize_in::<true>(state, PHASE_START + 1, PHASE_START + 1).is_some()
 }
 #[doc(hidden)]
 pub fn mama_state_admits(state: &[f64]) -> bool {
     state.len() == MAMA_STATE_LEN
         && ht_core_state_admits(&state[..CORE_STATE_LEN])
-        && MamaState::read(&state[CORE_STATE_LEN..]).is_some()
+        && MamaState::read_in::<true>(&state[CORE_STATE_LEN..]).is_some()
 }
 
 /// A persisted scaled MAMA state must carry `MamaState.scale == 0` whenever
@@ -936,8 +935,8 @@ pub(crate) fn mama_admits_scaled(state: &[f64], scale: DecayScale) -> bool {
 #[inline(never)]
 pub(crate) fn mama_scale_state(kernel: &mut [f64], shift: i32) -> Option<()> {
     let core_slice: &[f64; CORE_STATE_LEN] = kernel.get(..CORE_STATE_LEN)?.try_into().ok()?;
-    let mut core = HtCoreState::deserialize(core_slice)?;
-    let mut average = MamaState::read(&kernel[CORE_STATE_LEN..])?;
+    let mut core = HtCoreState::deserialize_in::<true>(core_slice)?;
+    let mut average = MamaState::read_in::<true>(&kernel[CORE_STATE_LEN..])?;
     core.rescale_units(shift)?;
     average.mama = volas_core::float::shift(average.mama, shift);
     average.fama = volas_core::float::shift(average.fama, shift);
@@ -950,8 +949,8 @@ pub(crate) fn mama_scale_state(kernel: &mut [f64], shift: i32) -> Option<()> {
 #[cold]
 #[inline(never)]
 pub(crate) fn mama_within_magnitude(kernel: &[f64], limit: f64) -> bool {
-    let Some(core) = kernel.get(..CORE_STATE_LEN).and_then(|s| s.try_into().ok()).and_then(HtCoreState::deserialize) else { return false };
-    let Some(average) = MamaState::read(&kernel[CORE_STATE_LEN..]) else { return false };
+    let Some(core) = kernel.get(..CORE_STATE_LEN).and_then(|s| s.try_into().ok()).and_then(HtCoreState::deserialize_in::<true>) else { return false };
+    let Some(average) = MamaState::read_in::<true>(&kernel[CORE_STATE_LEN..]) else { return false };
     core.within_magnitude(limit) && average.mama.abs() < limit && average.fama.abs() < limit
 }
 
@@ -982,8 +981,8 @@ pub(crate) fn mama_step_one_scaled(
     price: &[f64], fast_limit: f64, slow_limit: f64, row: usize,
     state: &[f64], mut scale: DecayScale, next: &mut [f64],
 ) -> Option<(f64, DecayScale)> {
-    let mut core = ht_core_resume_setup(state, row, price.len(), PERIOD_START, MamaState::WORDS)?;
-    let mut average = MamaState::read(&state[CORE_STATE_LEN..])?;
+    let mut core = ht_core_resume_setup::<true>(state, row, price.len(), PERIOD_START, MamaState::WORDS)?;
+    let mut average = MamaState::read_in::<true>(&state[CORE_STATE_LEN..])?;
     if scale != DecayScale::PLAIN && average.scale != 0 {
         return None;
     }

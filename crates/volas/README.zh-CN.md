@@ -105,9 +105,9 @@ assert_eq!(volume.null_count(), 1);
 assert!(!volume.is_valid(1));
 
 // 显式掩码必须恰好覆盖全部取值，否则是形状错误。
-let checked = Column::i64_with(vec![100, 0, 300], Validity::from_valid_iter(3, [true, false, true]));
+let checked = Column::i64_with(vec![100, 0, 300], Validity::from_valid_iter(3, [true, false, true]).unwrap());
 assert_eq!(checked.unwrap(), volume);
-assert!(Column::i64_with(vec![1], Validity::from_valid_iter(3, [true, false, true])).is_err());
+assert!(Column::i64_with(vec![1], Validity::from_valid_iter(3, [true, false, true]).unwrap()).is_err());
 ```
 
 在所有构建模式下，`Column::is_valid` 和 `volas_core::Bitmap::get` 收到越界下标都会触发 panic。`Validity::is_valid` 会检查实际位图的长度。独立的全有效掩码没有长度，读取对应列时才会检查行下标。

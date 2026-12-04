@@ -32,7 +32,7 @@ fn same_bits(got: &DataFrame, want: &DataFrame) {
 }
 
 fn columns() -> Vec<Column> {
-    let valid = Validity::from_valid_iter(8, [true, true, false, true, true, true, true, true]);
+    let valid = Validity::from_valid_iter(8, [true, true, false, true, true, true, true, true]).unwrap();
     vec![
         Column::f64(vec![1e20, 3., f64::NAN, 4., -0., 0., -1e20, 1.]),
         Column::f32(vec![1e20, 3., f32::NAN, 4., -0., 0., -1e20, 1.]),

@@ -93,7 +93,7 @@ fn the_fold_support_table_is_owned_by_combine_op() {
 #[test]
 fn an_int_fold_reads_presence_never_the_placeholder() {
     use CombineOp::*;
-    let na = |x: i64| Column::i64_masked(vec![x], Validity::from_valid_iter(1, [false]));
+    let na = |x: i64| Column::i64_masked(vec![x], Validity::from_valid_iter(1, [false]).unwrap());
     for op in [Max, Min, Sum] {
         // a missing source makes the aggregate missing, whatever its payload
         let mut c = Column::i64(vec![-5]);
@@ -124,7 +124,7 @@ fn combine_at_i64_replace_copies_validity() {
     assert_eq!(c.get_i64(1), 9);
     assert!(c.is_valid(1));
     // ...and from an NA source marks it missing (validity materialized).
-    let na = Column::i64_masked(vec![0], Validity::from_valid_iter(1, [false]));
+    let na = Column::i64_masked(vec![0], Validity::from_valid_iter(1, [false]).unwrap());
     let mut c = Column::i64(vec![1, 2]);
     c.combine_at(1, CombineOp::Replace, &na, 0).unwrap();
     assert!(!c.is_valid(1));
@@ -164,7 +164,7 @@ fn bool_and_str_fold_their_first_and_last_in_place() {
 #[test]
 fn a_one_pass_reduce_equals_init_then_combine() {
     use CombineOp::*;
-    let na = |n: usize, at: usize| Validity::from_valid_iter(n, (0..n).map(|i| i != at));
+    let na = |n: usize, at: usize| Validity::from_valid_iter(n, (0..n).map(|i| i != at)).unwrap();
     let srcs = [
         Column::f64(vec![3.0, 9.0, 1.0, 4.0]),
         Column::f64(vec![3.0, f64::NAN, 1.0, 4.0]),
@@ -218,7 +218,7 @@ fn first_and_last_are_missing_when_any_input_is() {
         d.combine_at(0, op, &Column::datetime(vec![i64::MIN]), 0).unwrap();
         assert_eq!(d.get_i64(0), i64::MIN, "{op:?}");
         let mut i = Column::i32(vec![1]);
-        i.combine_at(0, op, &Column::i32_masked(vec![9], Validity::from_valid_iter(1, [false])), 0).unwrap();
+        i.combine_at(0, op, &Column::i32_masked(vec![9], Validity::from_valid_iter(1, [false]).unwrap()), 0).unwrap();
         assert!(!i.is_valid(0), "{op:?}");
     }
 }
@@ -248,7 +248,7 @@ fn init_at_is_the_aggregate_of_one_value() {
     }
     // ints: the value with its presence, for every op (a missing first value is a
     // missing aggregate)
-    let na = Column::i64_masked(vec![3], Validity::from_valid_iter(1, [false]));
+    let na = Column::i64_masked(vec![3], Validity::from_valid_iter(1, [false]).unwrap());
     for op in [Keep, Replace, Max, Sum] {
         let mut c = Column::i64(vec![1]);
         c.init_at(0, op, &na, 0).unwrap();
@@ -294,7 +294,7 @@ fn check_fold_agrees_with_the_fold() {
     // exactly when the fold itself does: init_at on the first cell when restarting,
     // combine_at on each one — for every dtype, op, presence and source dtype.
     use CombineOp::*;
-    let na_i64 = Column::i64_masked(vec![0], Validity::from_valid_iter(1, [false]));
+    let na_i64 = Column::i64_masked(vec![0], Validity::from_valid_iter(1, [false]).unwrap());
     let sources = [
         Column::i64(vec![i64::MAX, 1, i64::from(i32::MAX) + 1, -3]),
         na_i64.clone(),

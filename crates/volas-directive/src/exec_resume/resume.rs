@@ -100,9 +100,6 @@ pub(crate) fn resume_into(
     if super::chain::chained(node) {
         return None;
     }
-    if !matches!(node.continuation(), crate::types::Continuation::Own(_)) {
-        return None;
-    }
     let crate::types::Continuation::Own(cmd) = node.continuation() else { return None; };
     let resume = resume_of(cmd);
     let end = end.min(df.height());
@@ -111,6 +108,7 @@ pub(crate) fn resume_into(
     }
     let bc = bound(cmd);
     let start = window_start(node, cmd, from_row);
+    super::states::admit_rows(df, node, end - start, 0).ok()?;
     let recursive = recursive(cmd);
     let raw_tail = recursive || from_row >= node.resume_rows();
     super::state::resume(df, &bc, start, prev_state, from_row, end, out, raw_tail, |ops, kernel, from, out| {
@@ -140,7 +138,8 @@ fn step_window(
 ) -> Option<Vec<f64>> {
     let (mut prev, mut next) = (prev_state.to_vec(), prev_state.to_vec());
     let at = out.len();
-    out.reserve(rows.len());
+    volas_core::admit_storage::<f64>(rows.len(), "directive output values").ok()?;
+    volas_core::reserve_row_storage(rows.len(), "directive output values", |n| out.try_reserve(n)).ok()?;
     for row in rows {
         let Some(value) = step(row, &prev, &mut next) else {
             out.truncate(at);
@@ -748,5 +747,12 @@ mod tests {
         let chained = crate::parse("rsi:3@open > 50").unwrap();
         assert!(resume_into((&df).into(), &chained, &state, 12..df.height(), df.origin(), Preserve, &mut out).is_none());
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn step_window_refuses_over_host_row_ranges_without_modifying_sink() {
+        let mut out = vec![1.0];
+        assert!(step_window(0..(1usize << 53), &[1.0], &mut out, |_, _, _| Some(0.0)).is_none());
+        assert_eq!(out, vec![1.0]);
     }
 }

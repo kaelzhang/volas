@@ -105,7 +105,7 @@ pub fn macd_resume(
     state: &[f64; 2],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if fast == 0 || slow == 0 || from > close.len() || !macd_state_admits(state) { return None; }
+    if fast == 0 || slow == 0 || from > close.len() { return None; }
     let (fast, slow) = oscillator_periods(fast, slow);
     let (kf, ks) = (ema_k(fast), ema_k(slow));
     let n = close.len();
@@ -160,7 +160,7 @@ pub fn macd_signal_resume(
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     if fast == 0 || slow == 0 || signal == 0 || from > close.len() { return None; }
-    let st = Scaled::<3>::from_state(state)?;
+    let st = Scaled::<3>::from_state_unbounded(state)?;
     let (fast, slow) = oscillator_periods(fast, slow);
     let (kf, ks, ksig) = (ema_k(fast), ema_k(slow), ema_k(signal));
     let n = close.len();
@@ -199,7 +199,7 @@ pub fn macd_resume_one(
 ) -> Option<f64> {
     if fast == 0 || slow == 0 { return None; }
     let (fast, slow) = oscillator_periods(fast, slow);
-    if !macd_state_admits(state) || next.len() != 2 || row >= close.len() {
+    if state.len() != 2 || next.len() != 2 || row >= close.len() {
         return None;
     }
     let (kf, ks) = (ema_k(fast), ema_k(slow));
@@ -231,7 +231,7 @@ pub fn macd_signal_resume_one(
     if state.len() != Scaled::<3>::WORDS || next.len() != Scaled::<3>::WORDS || row >= close.len() {
         return None;
     }
-    let mut st = Scaled::<3>::from_state(state)?;
+    let mut st = Scaled::<3>::from_state_unbounded(state)?;
     let (kf, ks, ksig) = (ema_k(fast), ema_k(slow), ema_k(signal));
     let value = macd_signal_step_row(&mut st, close[row], kf, ks, ksig, histogram);
     st.write_state(&[], next);

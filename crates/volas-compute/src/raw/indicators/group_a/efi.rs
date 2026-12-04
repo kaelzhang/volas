@@ -109,6 +109,16 @@ pub fn efi_final_state(close: &[f64], volume: &[f64], n: usize) -> Option<Vec<f6
     Some(vec![ema, exponent, close[close.len() - 1]])
 }
 
+fn efi_decode<const COMPLETE: bool>(state: &[f64]) -> Option<[f64; 3]> {
+    let &[value, power, prev] = state else { return None };
+    let ok = if COMPLETE {
+        Wide::admits_words([value, power]) && prev.is_finite()
+    } else {
+        Wide::from_words([value, power]).is_some()
+    };
+    ok.then_some([value, power, prev])
+}
+
 /// Resume [`efi`] from `[efi_ema_{from-1}, exponent, close_{from-1}]` over `[from, n)`.
 /// Returns `None` without changing `out` if the input extents or periods are invalid.
 pub fn efi_resume(
@@ -119,8 +129,8 @@ pub fn efi_resume(
     state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if n == 0 || from == 0 || from > close.len() || close.len() != volume.len() || !efi_state_admits(state) { return None; }
-    let [previous, exponent, prior] = *state;
+    if n == 0 || from == 0 || from > close.len() || close.len() != volume.len() { return None; }
+    let [previous, exponent, prior] = efi_decode::<false>(state)?;
     let k = smoothing::ema_k(n);
     let tail = &close[from..];
     if tail.is_empty() {
@@ -168,17 +178,17 @@ pub fn efi_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if n == 0 || close.len() != volume.len() { return None; }
-    if row == 0 || !efi_state_admits(state) || next.len() != state.len() || row >= close.len() {
+    if n == 0 || close.len() != volume.len() || row == 0 || next.len() != 3 || row >= close.len() {
         return None;
     }
-    let mut ema = [state[0], state[1]];
-    let value = efi_step(&mut ema, close[row], state[2], volume[row], smoothing::ema_k(n));
+    let [value, power, prev] = efi_decode::<false>(state)?;
+    let mut ema = [value, power];
+    let value = efi_step(&mut ema, close[row], prev, volume[row], smoothing::ema_k(n));
     next.copy_from_slice(&[ema[0], ema[1], close[row]]);
     Some(value)
 }
 
 #[doc(hidden)]
 pub fn efi_state_admits(state: &[f64]) -> bool {
-    matches!(*state, [value, power, prev] if Wide::admits_words([value, power]) && prev.is_finite())
+    efi_decode::<true>(state).is_some()
 }

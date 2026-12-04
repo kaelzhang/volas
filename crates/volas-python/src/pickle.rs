@@ -435,13 +435,24 @@ impl PyDataFrame {
             .zip(&data_dtypes_vec)
             .map(|(n, &dt)| (n.as_str(), dt))
             .collect();
-        let empty = frame_plan.empty_data_frame(&data_names);
+        let empty = frame_plan.empty_data_frame(&data_names)?;
         let height = frame_plan.height();
         let origin: usize = entry(state, "origin")?.extract()?;
         let stale_by_write: bool = entry(state, "stale_by_write")?.extract()?;
         let lead_rows: usize = entry(state, "lead_rows")?.extract()?;
+        let computed_dtypes: Vec<volas_core::DType> = raw_computed
+            .iter()
+            .map(|(n, _)| frame_plan.dtype_of(n).expect("computed column exists"))
+            .collect();
         let mut history_dtypes = data_dtypes;
-        let lead_plan = LeadPlan::admit(&entry(state, "lead")?, origin, lead_rows, &mut history_dtypes, budget)?;
+        let lead_plan = LeadPlan::admit(
+            &entry(state, "lead")?,
+            origin,
+            lead_rows,
+            &mut history_dtypes,
+            &computed_dtypes,
+            budget,
+        )?;
         let held_end = admit_origin_range(origin, height, !raw_computed.is_empty())?;
         let mut bound = HashMap::with_capacity(raw_computed.len());
         let mut computed_plans = Vec::with_capacity(raw_computed.len());

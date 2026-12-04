@@ -170,8 +170,8 @@ pub(crate) struct Operands<'a> {
     input: Cell<Option<InputFact>>,
     /// An input read was a frame column known to hold a missing input.
     missing: Cell<bool>,
-    /// A read failed: the record lacks that input.
-    failed: Cell<bool>,
+    /// The first read error: the record lacks that input and callers can propagate it unchanged.
+    error: OnceCell<VolasError>,
 }
 
 impl<'a> Operands<'a> {
@@ -212,7 +212,7 @@ impl<'a> Operands<'a> {
             probing: Cell::new(false),
             input: Cell::new(Some(InputFact::WithinBand)),
             missing: Cell::new(false),
-            failed: Cell::new(false),
+            error: OnceCell::new(),
         }
     }
 
@@ -319,7 +319,7 @@ impl<'a> Operands<'a> {
             return Err(VolasError::Value(format!("internal error: series argument #{slot} was not read before the rerun")));
         }
         let read = resolve().and_then(|r| self.fit(slot, r.values.len(), self.len).map(|()| r));
-        let read = read.inspect_err(|_| self.failed.set(true))?;
+        let read = read.inspect_err(|err| { let _ = self.error.set(err.clone()); })?;
         Ok(cell.get_or_init(|| read))
     }
 
@@ -477,7 +477,15 @@ impl<'a> Operands<'a> {
     /// Whether a read failed, so the record lacks an input the arm reads: the arm's own
     /// result (that error) is the answer, never a rerun over the complete rows.
     pub(crate) fn failed(&self) -> bool {
-        self.failed.get()
+        self.error.get().is_some()
+    }
+
+    /// Propagate the first read error recorded while probing or resolving operands.
+    pub(crate) fn check_failed(&self) -> Result<()> {
+        match self.error.get() {
+            Some(err) => Err(err.clone()),
+            None => Ok(()),
+        }
     }
 
     /// Hand every further read over empty: rerunning the arm then completes the

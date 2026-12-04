@@ -11,7 +11,9 @@ impl Column {
         if self.is_empty() {
             return Err(VolasError::Index("cannot repeat a cell from an empty column".into()));
         }
-        let validity = || if self.is_valid(0) { Ok(Validity::dense()) } else { Validity::all_missing(count) };
+        if !self.is_valid(0) {
+            return Column::na_of(self.dtype(), count);
+        }
         macro_rules! values {
             ($buf:ident) => { crate::repeat_rows($buf[0], count, "broadcast values")? };
         }
@@ -19,12 +21,12 @@ impl Column {
             ColumnData::F64(v) => Column::f64(values!(v)),
             ColumnData::F32(v) => Column::f32(values!(v)),
             ColumnData::Datetime(v) => Column::datetime(values!(v)),
-            ColumnData::I64(v, _) => Column::i64_masked(values!(v), validity()?),
-            ColumnData::I32(v, _) => Column::i32_masked(values!(v), validity()?),
-            ColumnData::Bool(v, _) => Column::bool_masked(values!(v), validity()?),
+            ColumnData::I64(v, _) => Column::i64(values!(v)),
+            ColumnData::I32(v, _) => Column::i32(values!(v)),
+            ColumnData::Bool(v, _) => Column::bool(values!(v)),
             ColumnData::Str(v, _) => {
                 let values = StrBuffer::repeat(v.get(0), count)?;
-                Column { data: ColumnData::Str(values, validity()?) }
+                Column { data: ColumnData::Str(values, Validity::dense()) }
             }
         })
     }
@@ -126,7 +128,7 @@ impl Column {
     /// out-of-bounds read.
     pub fn with_missing_mask(&self, missing: &[bool]) -> Result<Column> {
         Self::check_missing_mask(self.len(), missing)?;
-        Ok(self.missing_unless(|i| !missing[i]))
+        self.missing_unless(|i| !missing[i])
     }
 
     /// The rule [`Column::with_missing_mask`] holds a mask to — one flag a cell — checked
@@ -189,18 +191,20 @@ impl Column {
 
     /// An all-missing column of `dtype` with `len` rows — the dtype-preserving
     /// default `other` for `where` / `mask` (so a kept value stays in its dtype
-    /// and a replaced one becomes NA, never an f64-funnel NaN).
-    pub fn na_of(dtype: DType, len: usize) -> Column {
-        let all_na = || Validity::from_valid_iter(len, std::iter::repeat_n(false, len));
-        match dtype {
-            DType::F64 => Column::f64(vec![f64::NAN; len]),
-            DType::F32 => Column::f32(vec![f32::NAN; len]),
-            DType::I64 => Column::i64_masked(vec![0; len], all_na()),
-            DType::I32 => Column::i32_masked(vec![0; len], all_na()),
-            DType::Bool => Column::bool_masked(vec![false; len], all_na()),
-            DType::Utf8 => Column { data: ColumnData::Str(StrBuffer::empty_cells(len), all_na()) },
-            DType::Datetime => Column::datetime(vec![i64::MIN; len]),
-        }
+    /// and a replaced one becomes NA, never an f64-funnel NaN). Admitted against
+    /// host physical memory before allocating values or validity.
+    pub fn na_of(dtype: DType, len: usize) -> Result<Column> {
+        crate::admit_bytes(len, crate::na_storage_bytes(dtype, len), "missing column values")?;
+        let all_na = || Validity::all_missing(len);
+        Ok(match dtype {
+            DType::F64 => Column::f64(crate::repeat_rows(f64::NAN, len, "missing column values")?),
+            DType::F32 => Column::f32(crate::repeat_rows(f32::NAN, len, "missing column values")?),
+            DType::I64 => Column::i64_masked(crate::repeat_rows(0, len, "missing column values")?, all_na()?),
+            DType::I32 => Column::i32_masked(crate::repeat_rows(0, len, "missing column values")?, all_na()?),
+            DType::Bool => Column::bool_masked(crate::repeat_rows(false, len, "missing column values")?, all_na()?),
+            DType::Utf8 => Column { data: ColumnData::Str(StrBuffer::empty_cells(len)?, all_na()?) },
+            DType::Datetime => Column::datetime(crate::repeat_rows(i64::MIN, len, "missing column values")?),
+        })
     }
 
 }
@@ -217,6 +221,6 @@ where
         valid.push(cell.is_some());
         values.push(cell.unwrap_or_else(|| placeholder.clone()));
     }
-    let validity = Validity::from_valid_iter(values.len(), valid);
+    let validity = Validity::from_valid_iter(values.len(), valid).expect("validity bitmap for materialized values");
     (values, validity)
 }

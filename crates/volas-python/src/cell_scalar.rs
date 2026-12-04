@@ -143,7 +143,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
     #[inline]
     pub(crate) fn write(&self, target: DType) -> PyResult<Column> {
         if self.is_na()? {
-            return Ok(Column::na_of(target, 1));
+            return Column::na_of(target, 1).map_err(pyerr);
         }
         let v = self.value();
         if self.source == Source::Other && crate::array_like::is_array(v)? {
@@ -231,7 +231,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
     pub(crate) fn arithmetic_operand(&self, series_dtype: DType, n: usize) -> PyResult<Column> {
         if self.is_missing_symbol() {
             // A missing operand propagates with the Series' dtype.
-            return Ok(Column::na_of(series_dtype, n));
+            return Column::na_of(series_dtype, n).map_err(pyerr);
         }
         if let Some(b) = self.bool_value() {
             return Ok(Column::bool(vec![b; n]));

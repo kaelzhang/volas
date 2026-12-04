@@ -74,7 +74,7 @@ impl PySeries {
         let replacement = CellScalar::of(value)?;
         let unchanged = || col_to_series(&self.inner, self.inner.data().clone());
         let old = if operand.is_na()? {
-            Column::na_of(dtype, 1)
+            Column::na_of(dtype, 1).map_err(pyerr)?
         } else if dtype == volas_core::DType::Datetime {
             match operand.datetime_candidate() {
                 None => return unchanged(),

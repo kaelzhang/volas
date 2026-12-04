@@ -395,6 +395,20 @@ pub fn pvt_final_state(close: &[f64], volume: &[f64]) -> Option<Vec<f64>> {
     Some(pvt_totals(close, volume).1.state_with(&[close[n - 1]]))
 }
 
+fn pvt_decode<const COMPLETE: bool>(state: &[f64]) -> Option<(Total, f64)> {
+    if state.len() != Total::WORDS + 1 { return None; }
+    let acc = Total::from_state_unbounded(state)?;
+    let prev = state[2];
+    if COMPLETE && !prev.is_finite() { return None; }
+    Some((acc, prev))
+}
+
+fn volume_index_decode<const COMPLETE: bool>(state: &[f64]) -> Option<[f64; 3]> {
+    let &[val, prev_c, prev_v] = state else { return None };
+    if COMPLETE && (!prev_c.is_finite() || !prev_v.is_finite()) { return None; }
+    Some([val, prev_c, prev_v])
+}
+
 /// Resume [`pvt`] from `[pvt_{from-1}, close_{from-1}]` over `[from, n)`, bit-identical to a
 /// full recompute. Reads only `close[from..]` / `volume[from..]` plus the carried prev close.
 /// Appends rows `[from, n)` to `out` and returns the carried state.
@@ -405,9 +419,8 @@ pub fn pvt_resume(
     state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if from == 0 || from > close.len() || volume.len() != close.len() || !pvt_state_admits(state) { return None; }
-    let mut acc = Total::from_state_unbounded(state)?;
-    let mut prev = state[2];
+    if from == 0 || from > close.len() || volume.len() != close.len() { return None; }
+    let (mut acc, mut prev) = pvt_decode::<false>(state)?;
     out.reserve(close.len().saturating_sub(from));
     for i in from..close.len() {
         pvt_add(&mut acc, close[i], prev, volume[i]);
@@ -445,10 +458,8 @@ fn volume_index_resume<const ON_DOWN: bool>(
     state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if from == 0 || from > close.len() || close.len() != volume.len() || !volume_index_state_admits(state) { return None; }
-    let mut val = state[0];
-    let mut prev_c = state[1];
-    let mut prev_v = state[2];
+    if from == 0 || from > close.len() || close.len() != volume.len() { return None; }
+    let [mut val, mut prev_c, mut prev_v] = volume_index_decode::<false>(state)?;
     out.extend(close[from..].iter().zip(&volume[from..]).map(|(&c, &v)| {
         let triggered = if ON_DOWN { v < prev_v } else { v > prev_v };
         if triggered {
@@ -508,11 +519,10 @@ pub fn pvt_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if row == 0 || !pvt_state_admits(state) || next.len() != state.len() || row >= close.len() || close.len() != volume.len() {
+    if row == 0 || next.len() != Total::WORDS + 1 || row >= close.len() || close.len() != volume.len() {
         return None;
     }
-    let prev = state[2];
-    let mut acc = Total::from_state_unbounded(state)?;
+    let (mut acc, prev) = pvt_decode::<false>(state)?;
     pvt_add(&mut acc, close[row], prev, volume[row]);
     acc.write_state(&[close[row]], next);
     Some(acc.value())
@@ -529,12 +539,10 @@ fn volume_index_resume_one(
     next: &mut [f64],
     on_down: bool,
 ) -> Option<f64> {
-    if row == 0 || !volume_index_state_admits(state) || next.len() != 3 || row >= close.len() || close.len() != volume.len() {
+    if row == 0 || next.len() != 3 || row >= close.len() || close.len() != volume.len() {
         return None;
     }
-    let val = state[0];
-    let prev_c = state[1];
-    let prev_v = state[2];
+    let [val, prev_c, prev_v] = volume_index_decode::<false>(state)?;
     let triggered = if on_down { volume[row] < prev_v } else { volume[row] > prev_v };
     let val = if triggered { index_advance(val, close[row], prev_c) } else { val };
     next.copy_from_slice(&[val, close[row], volume[row]]);
@@ -671,13 +679,9 @@ pub fn kst_step(close: &[f64], row: usize, state: &[f64], next: &mut [f64]) -> O
 }
 
 #[doc(hidden)]
-pub fn pvt_state_admits(state: &[f64]) -> bool {
-    state.len() == Total::WORDS + 1 && Total::from_state_unbounded(state).is_some() && state[2].is_finite()
-}
+pub fn pvt_state_admits(state: &[f64]) -> bool { pvt_decode::<true>(state).is_some() }
 #[doc(hidden)]
-pub fn volume_index_state_admits(state: &[f64]) -> bool {
-    matches!(*state, [_, prev_c, prev_v] if prev_c.is_finite() && prev_v.is_finite())
-}
+pub fn volume_index_state_admits(state: &[f64]) -> bool { volume_index_decode::<true>(state).is_some() }
 #[doc(hidden)]
 pub fn cmf_state_admits(n: usize, state: &[f64]) -> bool {
     state.len() == 2 * super::SUM_STATE

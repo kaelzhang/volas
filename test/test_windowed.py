@@ -587,3 +587,45 @@ def test_unbounded_frame_unchanged():
     assert df.shape == (50, 5)
     # window is None -> the full frame is the logical view
     assert same_exact(df['close'].to_numpy(), data['close'])
+
+
+def test_windowed_new_column_over_host_memory_raises_memory_error():
+    """Adding a column to a large zero-column windowed frame refuses before allocating the hidden margin."""
+    from test.test_pickle_budget import _run_under_rss_cap
+
+    script = """
+import os, resource, sys
+import pandas as pd
+import volas
+
+host = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGESIZE')
+cases = [
+    (1 << 52, 'a', [1.0]),
+    (1 << 52, 's', ['x']),
+    (1 << 52, 'i', [1]),
+    (1 << 52, 'b', [True]),
+    (host // 8 + 3, 'a', [1.0]),
+    (host // 8 + 3, 's', ['x']),
+    (host // 8 + 3, 'i', [1]),
+    (host + 3, 'b', [True]),
+]
+for n_rows, name, vals in cases:
+    base = volas.DataFrame.from_pandas(pd.DataFrame(index=pd.RangeIndex(n_rows)))
+    wdf = volas.DataFrame(base, window=1, max_lookback=n_rows)
+    try:
+        wdf[name] = vals
+    except MemoryError as exc:
+        assert 'physical memory' in str(exc), str(exc)
+    else:
+        raise AssertionError(f'expected MemoryError for {name} at n_rows={n_rows}')
+    assert wdf.columns == []
+    assert wdf.shape == (1, 0)
+ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+peak_mib = ru / (1024.0 * 1024.0) if sys.platform == 'darwin' else ru / 1024.0
+print(f'OK PEAK_MIB={peak_mib:.1f}')
+"""
+    rc, stdout, stderr, peak, killed = _run_under_rss_cap(script, cap_mib=220)
+    assert not killed, f'killed for exceeding RSS cap (peak={peak:.1f} MiB)'
+    assert rc == 0, f'rc={rc}, stdout={stdout!r}, stderr={stderr[-500:]!r}'
+    assert 'OK PEAK_MIB=' in stdout, stdout
+    assert peak < 220.0, f'peak RSS {peak:.1f} MiB exceeded guard'

@@ -147,8 +147,9 @@ pub fn kdj_resume(
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     let n = close.len();
+    let expected = if matches!(line, KdjLine::K) { 1 } else { 2 };
     if period_rsv == 0 || period_k == 0 || period_d == 0 || from == 0 || from > n
-        || from < period_rsv - 1 || !kdj_state_admits(!matches!(line, KdjLine::K), state)
+        || from < period_rsv - 1 || state.len() != expected
         || high.len() != n || low.len() != n
     {
         return None;

@@ -130,9 +130,9 @@ fn atr_seed_wide(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Atr
 pub(crate) struct Atr(pub(crate) f64);
 
 impl Atr {
-    pub(crate) fn from_state(word: f64) -> Option<Self> {
+    pub(crate) fn from_state_in<const COMPLETE: bool>(word: f64) -> Option<Self> {
         if !word.is_finite() {
-            return None;
+            return (!COMPLETE && word.is_nan()).then_some(Self(word));
         }
         if word < 0.0 {
             let scaled = -word;
@@ -281,7 +281,7 @@ pub(crate) fn atr_resume_project(
     let [word] = *state else { return None };
     let n = high.len();
     let average = smoothing::Wilder::new(period);
-    let mut atr = Atr::from_state(word)?;
+    let mut atr = Atr::from_state_in::<false>(word)?;
     out.reserve(n.saturating_sub(from));
     for i in from..n {
         atr = atr.step(average, [high[i], low[i], close[i - 1]]);
@@ -315,7 +315,7 @@ pub(crate) fn atr_resume_at(
         return None;
     }
     let ([word], [slot]) = (state, next) else { return None };
-    let atr = Atr::from_state(*word)?.step(smoothing::Wilder::new(period), [high[row], low[row], close[row - 1]]);
+    let atr = Atr::from_state_in::<false>(*word)?.step(smoothing::Wilder::new(period), [high[row], low[row], close[row - 1]]);
     *slot = atr.0;
     Some(atr)
 }
@@ -462,20 +462,27 @@ pub fn keltner_band_resume(
                    |atr, ema| band_value(atr, ema, multiplier))
 }
 
+fn read_keltner_state<const COMPLETE: bool>(state: &[f64]) -> Option<(f64, Atr)> {
+    let &[ema, atr] = state else { return None };
+    if COMPLETE && !ema.is_finite() {
+        return None;
+    }
+    Some((ema, Atr::from_state_in::<COMPLETE>(atr)?))
+}
+
 fn keltner_resume(
     [high, low, close]: [&[f64]; 3], [ema_period, atr_period]: [usize; 2], from: usize,
     state: &[f64], out: &mut Vec<f64>, read: impl Fn(Atr, f64) -> f64,
 ) -> Option<Vec<f64>> {
-    let [ema, atr] = state else { return None };
+    let (ema, atr) = read_keltner_state::<false>(state)?;
     if ema_period == 0 || atr_period == 0 || from == 0 || from > close.len()
         || high.len() != close.len() || low.len() != close.len()
-        || !keltner_band_state_admits(state)
     {
         return None;
     }
     let mut ema_rows = Vec::new();
-    let e_state = super::ema_resume(close, ema_period, from, std::array::from_ref(ema), &mut ema_rows)?;
-    let a_state = atr_resume_project([high, low, close], atr_period, from, std::array::from_ref(atr), out,
+    let e_state = super::ema_resume(close, ema_period, from, &[ema], &mut ema_rows)?;
+    let a_state = atr_resume_project([high, low, close], atr_period, from, &[atr.0], out,
                                      |row, atr| read(atr, ema_rows[row - from]))?;
     Some(vec![e_state[0], a_state[0]])
 }
@@ -509,7 +516,7 @@ fn keltner_resume_at(
     bars: [&[f64]; 3], [ema_period, atr_period]: [usize; 2], row: usize,
     state: &[f64], next: &mut [f64], read: impl Fn(Atr, f64) -> f64,
 ) -> Option<f64> {
-    if ema_period == 0 || !keltner_band_state_admits(state) || next.len() != 2 {
+    if ema_period == 0 || read_keltner_state::<false>(state).is_none() || next.len() != 2 {
         return None;
     }
     let (ne, na) = next.split_at_mut(1);
@@ -520,10 +527,10 @@ fn keltner_resume_at(
 
 #[doc(hidden)]
 pub fn atr_state_admits(state: &[f64]) -> bool {
-    matches!(*state, [word] if Atr::from_state(word).is_some())
+    matches!(*state, [word] if Atr::from_state_in::<true>(word).is_some())
 }
 
 #[doc(hidden)]
 pub fn keltner_band_state_admits(state: &[f64]) -> bool {
-    matches!(*state, [ema, atr] if ema.is_finite() && Atr::from_state(atr).is_some())
+    read_keltner_state::<true>(state).is_some()
 }

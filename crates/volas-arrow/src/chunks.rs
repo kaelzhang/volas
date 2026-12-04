@@ -108,7 +108,7 @@ fn view_bytes(src: &[ArrayRef]) -> u128 {
 /// Write `src` (planned by [`Owned::plan`]: `len` cells, `text` bytes of string text)
 /// into its owned column.
 fn owned_chunks(src: &[ArrayRef], len: usize, text: u128) -> Result<Column, ArrowError> {
-    let validity = || Validity::try_from_valid_iter(len, src.iter().flat_map(|a| {
+    let validity = || Validity::from_valid_iter(len, src.iter().flat_map(|a| {
         (0..a.len()).map(|i| valid(a, i))
     })).map_err(refused);
     macro_rules! values {
@@ -288,7 +288,7 @@ fn strings<O: OffsetSizeTrait>(src: &[ArrayRef], len: usize, text: u128) -> Resu
     };
     let mut builder = expanded(len, text)?;
     for s in src { for i in 0..s.len() { builder.push(value(s, i)?); } }
-    let validity = Validity::try_from_valid_iter(len, src.iter().flat_map(|a| {
+    let validity = Validity::from_valid_iter(len, src.iter().flat_map(|a| {
         (0..a.len()).map(|i| valid(a, i))
     })).map_err(refused)?;
     Column::from_str_buffer(builder.finish(), validity).map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))
@@ -305,7 +305,7 @@ fn string_views(src: &[ArrayRef], len: usize, text: u128) -> Result<Column, Arro
             });
         }
     }
-    let validity = Validity::try_from_valid_iter(len, src.iter().flat_map(|a| (0..a.len()).map(|i| valid(a, i))))
+    let validity = Validity::from_valid_iter(len, src.iter().flat_map(|a| (0..a.len()).map(|i| valid(a, i))))
         .map_err(refused)?;
     Column::from_str_buffer(builder.finish(), validity).map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))
 }

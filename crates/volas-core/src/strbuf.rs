@@ -51,12 +51,17 @@ impl StrBuffer {
         Ok(builder.finish())
     }
 
-    /// `count` empty string cells with zero payload bytes (used for all-NA columns).
-    pub(crate) fn empty_cells(count: usize) -> Self {
-        StrBuffer {
-            offsets: Buffer::from_vec(vec![0i64; count + 1]),
+    /// `count` empty string cells with zero payload bytes (used for all-NA columns),
+    /// admitted against host physical memory before reserving.
+    pub(crate) fn empty_cells(count: usize) -> Result<Self> {
+        let offsets_len = count
+            .checked_add(1)
+            .ok_or_else(|| crate::capacity::reservation_error(count, "string offsets"))?;
+        let offsets = crate::repeat_rows(0i64, offsets_len, "string offsets")?;
+        Ok(StrBuffer {
+            offsets: Buffer::from_vec(offsets),
             data: Buffer::from_vec(Vec::new()),
-        }
+        })
     }
 
     /// Build from owned `String`s.
@@ -557,7 +562,7 @@ mod tests {
         }
         // a validity mask of the wrong length is rejected too
         let (o, d) = parts(vec![0, 1], b"a");
-        let short = Validity::from_valid_iter(2, [true, false]);
+        let short = Validity::from_valid_iter(2, [true, false]).unwrap();
         let err = StrBuffer::try_from_buffers(o, d, &short).unwrap_err();
         assert!(err.to_string().contains("validity covers 2 cells"), "{err}");
     }
@@ -565,22 +570,32 @@ mod tests {
     #[test]
     fn try_from_buffers_normalizes_non_utf8_missing_cells() {
         // a missing cell's bytes are unspecified: repacked as an empty span
-        let validity = Validity::from_valid_iter(3, [false, true, false]);
+        let validity = Validity::from_valid_iter(3, [false, true, false]).unwrap();
         let (o, d) = parts(vec![0, 2, 3, 3], b"\xff\xfea");
         let sb = StrBuffer::try_from_buffers(o, d, &validity).unwrap();
         assert_eq!(sb.to_vec(), vec![String::new(), "a".into(), String::new()]);
         // a sound buffer with a (UTF-8) missing payload keeps its bytes zero-copy
-        let validity = Validity::from_valid_iter(2, [false, true]);
+        let validity = Validity::from_valid_iter(2, [false, true]).unwrap();
         let (o, d) = parts(vec![0, 1, 3], "xé".as_bytes());
         let ptr = d.as_ptr();
         let sb = StrBuffer::try_from_buffers(o, d, &validity).unwrap();
         assert_eq!(sb.buffers().1.as_ptr(), ptr);
         assert_eq!(sb.get(1), "é");
         // a missing-cell span that splits a char is not UTF-8 alone: normalized
-        let validity = Validity::from_valid_iter(2, [false, true]);
+        let validity = Validity::from_valid_iter(2, [false, true]).unwrap();
         let (o, d) = parts(vec![0, 1, 2], "é".as_bytes());
         let sb = StrBuffer::try_from_buffers(o, d, &validity);
         assert!(sb.is_err(), "the present cell 1 holds half a char");
+    }
+
+    #[test]
+    fn empty_cells_past_host_memory_and_usize_max_are_refused() {
+        let host = crate::host_memory();
+        let over = usize::try_from(host / 8).unwrap();
+        assert!(matches!(StrBuffer::empty_cells(over), Err(VolasError::Memory(m)) if m.contains("physical memory")));
+        assert!(matches!(StrBuffer::empty_cells(usize::MAX), Err(VolasError::Memory(_))));
+        assert!(StrBuffer::empty_cells(0).unwrap().is_empty());
+        assert_eq!(StrBuffer::empty_cells(2).unwrap().to_vec(), vec![String::new(), String::new()]);
     }
 
     #[test]

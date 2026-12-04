@@ -68,6 +68,39 @@ pub struct Continuation {
     pub computed: Vec<ComputedContinuation>,
 }
 
+impl Continuation {
+    /// Implicit byte footprint of `lead_rows` for data columns not held in `lead`
+    /// (materialized as all-missing columns on replay or slicing), or — when the
+    /// frame has no data columns — the row-extent footprint of its cached columns
+    /// (at least one float64 column of `lead_rows`).
+    pub fn unheld_lead_bytes(
+        lead_rows: usize,
+        has_data_columns: bool,
+        unheld_data_dtypes: impl IntoIterator<Item = crate::DType>,
+        computed_dtypes: impl IntoIterator<Item = crate::DType>,
+    ) -> u128 {
+        if lead_rows == 0 {
+            return 0;
+        }
+        if has_data_columns {
+            unheld_data_dtypes.into_iter().fold(0u128, |sum, dt| {
+                sum.saturating_add(crate::na_storage_bytes(dt, lead_rows))
+            })
+        } else {
+            let mut count = 0usize;
+            let sum = computed_dtypes.into_iter().fold(0u128, |sum, dt| {
+                count += 1;
+                sum.saturating_add(crate::na_storage_bytes(dt, lead_rows))
+            });
+            if count > 0 {
+                sum
+            } else {
+                crate::na_storage_bytes(crate::DType::F64, lead_rows)
+            }
+        }
+    }
+}
+
 impl DataFrame {
     /// This frame's continuation, as plain data (see the module docs).
     pub fn continuation(&self) -> Result<Continuation> {
@@ -149,6 +182,20 @@ impl DataFrame {
                 return Err(refuse(format!("rows of \"{name}\" before row 0")));
             };
             held[position] = Some(column);
+        }
+        if lead_rows > 0 {
+            let unheld = Continuation::unheld_lead_bytes(
+                lead_rows,
+                !data.is_empty(),
+                self.names.iter().enumerate()
+                    .filter(|&(i, name)| held[i].is_none() && data.contains(name))
+                    .map(|(i, _)| self.columns[i].dtype()),
+                self.names.iter().enumerate()
+                    .filter(|&(_, name)| !data.contains(name))
+                    .map(|(i, _)| self.columns[i].dtype()),
+            );
+            crate::admit_bytes(lead_rows, unheld, "lead rows")?;
+            crate::admit_rows(lead_rows)?;
         }
         // Admit lead and every raw warm-up checkpoint together against the visible columns
         // through the single history-compatibility owner before installing any state.
@@ -698,5 +745,74 @@ mod tests {
         };
         let err = two.with_continuation(pair, bind, admit).unwrap_err();
         assert!(matches!(&err, VolasError::Memory(msg) if msg.contains("checkpoint raw rows")), "{err}");
+    }
+
+    #[test]
+    fn unheld_lead_rows_past_host_memory_are_refused() {
+        let host = crate::host_memory();
+        let over_f64 = usize::try_from(host / 8).unwrap() + 2;
+        let bind = |_: &str| Ok((directive(), reach(2)));
+
+        // Unheld data column exceeding host physical memory is refused before installing a lead.
+        let df = continued();
+        let mut unheld = df.continuation().unwrap();
+        unheld.origin = over_f64;
+        unheld.lead_rows = over_f64;
+        unheld.lead.clear();
+        unheld.computed[0].valid_rows = 0;
+        unheld.computed[0].state = None;
+        unheld.computed[0].state_before_last = None;
+        unheld.computed[0].first_present = None;
+        let err = rebuilt(&df).with_continuation(unheld, bind, admit).unwrap_err();
+        assert!(matches!(&err, VolasError::Memory(why) if why.contains("physical memory")), "{err}");
+
+        // Zero-data-column frame with over-host lead_rows is also refused.
+        let mut zero_data = DataFrame::new(vec!["m".into()], vec![Column::f64(vec![1.0; 2])], None).unwrap();
+        zero_data.set_computed("m", directive(), reach(2)).unwrap();
+        let mut zero_cont = zero_data.continuation().unwrap();
+        zero_cont.origin = over_f64;
+        zero_cont.lead_rows = over_f64;
+        zero_cont.computed[0].valid_rows = 0;
+        zero_cont.computed[0].state = None;
+        zero_cont.computed[0].state_before_last = None;
+        let err = rebuilt(&zero_data).with_continuation(zero_cont, bind, admit).unwrap_err();
+        assert!(matches!(&err, VolasError::Memory(why) if why.contains("physical memory")), "{err}");
+
+        // Plain frame (no computed columns) with usize::MAX lead_rows is refused without allocating.
+        let plain = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![])], None).unwrap();
+        let huge_plain = Continuation {
+            origin: usize::MAX,
+            stale_by_write: false,
+            lead_rows: usize::MAX,
+            lead: vec![],
+            computed: vec![],
+        };
+        let err = plain.with_continuation(huge_plain, bind, admit).unwrap_err();
+        assert!(matches!(&err, VolasError::Memory(why) if why.contains("physical memory")), "{err}");
+
+        // Two unheld data columns whose combined footprint exceeds host memory are refused together.
+        let half_plus = usize::try_from(host / 16).unwrap() + 2;
+        let two_cols = DataFrame::new(
+            vec!["x".into(), "y".into(), "m".into()],
+            vec![Column::f64(vec![1.0]), Column::f64(vec![2.0]), Column::f64(vec![f64::NAN])],
+            None,
+        )
+        .unwrap();
+        let mut two_cont = df.continuation().unwrap();
+        two_cont.origin = half_plus;
+        two_cont.lead_rows = half_plus;
+        two_cont.lead.clear();
+        two_cont.computed[0].valid_rows = 0;
+        two_cont.computed[0].state = None;
+        two_cont.computed[0].state_before_last = None;
+        two_cont.computed[0].first_present = None;
+        let err = two_cols.with_continuation(two_cont, bind, admit).unwrap_err();
+        assert!(matches!(&err, VolasError::Memory(why) if why.contains("physical memory")), "{err}");
+
+        // Direct unheld_lead_bytes boundary cases: zero rows, held data columns, empty zero-column frame.
+        assert_eq!(Continuation::unheld_lead_bytes(0, true, [crate::DType::F64], []), 0);
+        assert_eq!(Continuation::unheld_lead_bytes(10, true, [], []), 0);
+        assert_eq!(Continuation::unheld_lead_bytes(10, false, [], []), 80);
+        assert_eq!(Continuation::unheld_lead_bytes(10, false, [], [crate::DType::F64, crate::DType::I64]), 168);
     }
 }

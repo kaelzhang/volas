@@ -27,7 +27,7 @@ fn values() -> Vec<Column> {
         out.push(Column::bool_from_options(std::iter::repeat_n(Some(true), 11).chain(std::iter::once(b))));
     }
     for mut col in [Column::i64(vec![1; 11]), Column::i32(vec![1; 11])] {
-        col.append(&Column::na_of(col.dtype(), 1)).unwrap();
+        col.append(&Column::na_of(col.dtype(), 1).unwrap()).unwrap();
         out.push(col);
     }
     out
@@ -95,7 +95,7 @@ fn a_scalar_resume_rejects_nonnumeric_columns_even_at_missing_rows() {
     let data = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![2.0; 12])], None).unwrap();
     let state = initial_state(&data, &node, 11).unwrap();
     for dtype in [DType::Utf8, DType::Datetime] {
-        let frame = DataFrame::new(vec!["x".into()], vec![Column::na_of(dtype, 12)], None).unwrap();
+        let frame = DataFrame::new(vec!["x".into()], vec![Column::na_of(dtype, 12).unwrap()], None).unwrap();
         let got = execute_resume_step(&frame, &node, &state, (11, 0), &mut state.clone(), &mut volas_directive::exec::ResumeScratch::default());
         assert_eq!(got, None, "{dtype}");
     }

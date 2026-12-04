@@ -59,9 +59,9 @@ struct Trix {
 }
 
 impl Trix {
-    fn read(state: &[f64]) -> Option<Self> {
+    fn read_in<const COMPLETE: bool>(state: &[f64]) -> Option<Self> {
         let &[a, b, c, scale] = state else { return None; };
-        if !a.is_finite() || !b.is_finite() || !c.is_finite() { return None; }
+        if COMPLETE && (!a.is_finite() || !b.is_finite() || !c.is_finite()) { return None; }
         Some(Self { ema: [a, b, c], scale: DecayScale::decode(scale)? })
     }
 
@@ -105,7 +105,7 @@ pub fn trix_resume(
 ) -> Option<Vec<f64>> {
     let period = NonZeroUsize::new(period)?;
     let tail = close.get(from..)?;
-    let mut trix = Trix::read(state)?;
+    let mut trix = Trix::read_in::<false>(state)?;
     out.reserve(tail.len());
     if trix.scale == DecayScale::PLAIN
         && (period.get() == 1 || tail.iter().copied().all(DecayScale::ordinary_input))
@@ -126,7 +126,7 @@ pub fn trix_resume(
 /// Scalar continuation with the same state as the batch resume.
 pub fn trix_resume_one(close: &[f64], period: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
     let period = NonZeroUsize::new(period)?;
-    let mut trix = Trix::read(state)?;
+    let mut trix = Trix::read_in::<false>(state)?;
     let next: &mut [f64; WORDS] = next.try_into().ok()?;
     let value = trix.step(*close.get(row)?, period);
     *next = trix.words();
@@ -136,5 +136,5 @@ pub fn trix_resume_one(close: &[f64], period: usize, row: usize, state: &[f64], 
 /// Validate the scale and layout of a persisted TRIX state.
 #[doc(hidden)]
 pub fn trix_state_admits(state: &[f64]) -> bool {
-    Trix::read(state).is_some()
+    Trix::read_in::<true>(state).is_some()
 }

@@ -191,9 +191,9 @@ assert_eq!(volume.null_count(), 1);
 assert!(!volume.is_valid(1));
 
 // An explicit mask must cover exactly the values, else a shape error.
-let checked = Column::i64_with(vec![100, 0, 300], Validity::from_valid_iter(3, [true, false, true]));
+let checked = Column::i64_with(vec![100, 0, 300], Validity::from_valid_iter(3, [true, false, true]).unwrap());
 assert_eq!(checked.unwrap(), volume);
-assert!(Column::i64_with(vec![1], Validity::from_valid_iter(3, [true, false, true])).is_err());
+assert!(Column::i64_with(vec![1], Validity::from_valid_iter(3, [true, false, true]).unwrap()).is_err());
 ```
 
 In every build, out-of-range reads panic in `Column::is_valid` and `volas_core::Bitmap::get`. A

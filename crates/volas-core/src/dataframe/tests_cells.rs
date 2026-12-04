@@ -14,7 +14,7 @@ fn frame() -> DataFrame {
         vec!["x".into(), "n".into(), "c".into()],
         vec![
             Column::f64(vec![1.0, 2.0, 3.0, 4.0]),
-            Column::i64_masked(vec![0, 20, 30, 40], Validity::from_valid_iter(4, [false, true, true, true])),
+            Column::i64_masked(vec![0, 20, 30, 40], Validity::from_valid_iter(4, [false, true, true, true]).unwrap()),
             Column::f64(vec![5.0, 6.0, 7.0, 8.0]),
         ],
         None,

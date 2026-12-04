@@ -76,7 +76,7 @@ fn unknown_and_foreign_nan_facts_are_conservative() {
 fn the_c_schema_is_read_from_the_dtype_alone() {
     use volas_core::{Buffer, StrBuffer, Validity};
     let n = 100_000;
-    let missing_every_other = || Validity::from_valid_iter(n, (0..n).map(|i| i % 2 == 0));
+    let missing_every_other = || Validity::from_valid_iter(n, (0..n).map(|i| i % 2 == 0)).unwrap();
     let columns = [
         Column::f64((0..n).map(|i| if i % 2 == 0 { f64::NAN } else { 1. }).collect()),
         Column::f64(vec![f64::NAN; n]).cast(DType::F32).unwrap(),

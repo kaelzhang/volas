@@ -285,7 +285,7 @@ mod tests {
         let nan = Column::f64(vec![f64::NAN]);
         assert!(Agg::Max.reduce(&nan, &[0]).unwrap().get_f64(0).is_nan(), "all-missing");
         // int / f32 / i32: the same rule, payload-independent, dtype kept
-        let ints = Column::i64_with(vec![-5, 999, 2], Validity::from_valid_iter(3, [true, false, true])).unwrap();
+        let ints = Column::i64_with(vec![-5, 999, 2], Validity::from_valid_iter(3, [true, false, true]).unwrap()).unwrap();
         for agg in [Agg::Max, Agg::Min, Agg::Sum] {
             let out = agg.reduce(&ints, &all).unwrap();
             assert_eq!((out.dtype(), out.is_valid(0)), (volas_core::DType::I64, false), "{agg:?}");
@@ -322,7 +322,7 @@ mod tests {
             Column::f64(vec![2.0, f64::NAN, 7.0, 1.0]),
             Column::f64(vec![2.0, 9.0, 7.0, 1.0]),
             Column::f32(vec![2.0, 9.0, 7.0, 1.0]),
-            Column::i64_with(vec![2, 0, 7, 1], Validity::from_valid_iter(4, [true, false, true, true])).unwrap(),
+            Column::i64_with(vec![2, 0, 7, 1], Validity::from_valid_iter(4, [true, false, true, true]).unwrap()).unwrap(),
             Column::i32(vec![2, 9, 7, 1]),
             Column::datetime(vec![2, 9, i64::MIN, 1]),
         ];

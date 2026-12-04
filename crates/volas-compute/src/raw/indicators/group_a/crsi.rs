@@ -1,6 +1,6 @@
 //! Connors RSI: two Wilder pairs, the signed streak and a finite ROC rank window.
 use volas_core::float::Wide;
-use crate::raw::indicators::{oscillators::RSI_STATE, rsi_final_state, rsi_resume_one};
+use crate::raw::{indicators::{oscillators::{GainLoss, RSI_STATE}, rsi_final_state}, smoothing};
 
 const STREAK: usize = 2 * RSI_STATE;
 
@@ -111,19 +111,49 @@ pub fn crsi_final_state(close: &[f64], rp: usize, sp: usize, rank: usize) -> Opt
     Some(state)
 }
 
+#[derive(Clone, Copy)]
+struct CrsiState {
+    close: GainLoss,
+    streak_rsi: GainLoss,
+    streak: f64,
+}
+
+impl CrsiState {
+    fn from_state_in<const COMPLETE: bool>(state: &[f64]) -> Option<Self> {
+        if state.len() != STREAK + 1 { return None; }
+        let close = GainLoss::from_state_in::<COMPLETE>(&state[..RSI_STATE])?;
+        let streak_rsi = GainLoss::from_state_in::<true>(&state[RSI_STATE..STREAK])?;
+        let streak = state[STREAK];
+        if !streak.is_finite() || streak.fract() != 0.0 { return None; }
+        Some(Self { close, streak_rsi, streak })
+    }
+
+    fn write(self, next: &mut [f64]) {
+        self.close.write_state(&mut next[..RSI_STATE]);
+        self.streak_rsi.write_state(&mut next[RSI_STATE..STREAK]);
+        next[STREAK] = self.streak;
+    }
+
+    #[inline]
+    fn step(&mut self, close: &[f64], rp: smoothing::Wilder, sp: smoothing::Wilder, rank: usize, row: usize) -> f64 {
+        let prior_streak = self.streak;
+        self.streak = streak_next(close[row - 1], close[row], prior_streak);
+        self.close.step::<false>(rp, close[row], close[row - 1]);
+        self.streak_rsi.step::<false>(sp, self.streak, prior_streak);
+        let ratio = |i: usize| close[i] / close[i - 1];
+        let prank = percent_rank(close, row, rank, ratio(row), (row - rank..row).map(ratio));
+        (self.close.rsi::<false>() + self.streak_rsi.rsi::<false>() + prank) / 3.0
+    }
+}
+
 /// One allocation-free row of CRSI. The rank reads the preceding `rank` one-bar
 /// returns; their comparisons and arithmetic order are the full kernel's.
 pub fn crsi_resume_one(close: &[f64], rp: usize, sp: usize, rank: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    if rp == 0 || sp == 0 || rank == 0 || !crsi_state_admits(state) || next.len() != STREAK + 1 || row <= rank || row >= close.len() { return None; }
-    let streak = streak_next(close[row - 1], close[row], state[STREAK]);
-    let mut words = [0.0; STREAK + 1];
-    let price_rsi = rsi_resume_one(close, rp, row, &state[..RSI_STATE], &mut words[..RSI_STATE])?;
-    let streak_rsi = rsi_resume_one(&[state[STREAK], streak], sp, 1, &state[RSI_STATE..STREAK], &mut words[RSI_STATE..STREAK])?;
-    words[STREAK] = streak;
-    next.copy_from_slice(&words);
-    let ratio = |i: usize| close[i] / close[i - 1];
-    let rank = percent_rank(close, row, rank, ratio(row), (row - rank..row).map(ratio));
-    Some((price_rsi + streak_rsi + rank) / 3.0)
+    if rp == 0 || sp == 0 || rank == 0 || next.len() != STREAK + 1 || row <= rank || row >= close.len() { return None; }
+    let mut crsi = CrsiState::from_state_in::<false>(state)?;
+    let value = crsi.step(close, smoothing::Wilder::new(rp), smoothing::Wilder::new(sp), rank, row);
+    crsi.write(next);
+    Some(value)
 }
 
 /// PercentRank depends on the order of the ratios, independently of the ROC
@@ -150,30 +180,23 @@ fn count_wide_ratios(close: &[f64], row: usize, rank: usize, current: f64, histo
 
 /// Append CRSI's new rows and return the same state.
 pub fn crsi_resume(close: &[f64], rp: usize, sp: usize, rank: usize, from: usize, state: &[f64], out: &mut Vec<f64>) -> Option<Vec<f64>> {
-    if rp == 0 || sp == 0 || rank == 0 || from <= rank || from > close.len() || !crsi_state_admits(state) {
+    if rp == 0 || sp == 0 || rank == 0 || from <= rank || from > close.len() {
         return None;
     }
-    if from == close.len() {
-        return Some(state.to_vec());
-    }
-    let mut prev = state.to_vec();
-    let mut next = prev.clone();
-    // A malformed state can fail only on the first step. After that both RSI
-    // states are written by the kernel itself.
+    let mut crsi = CrsiState::from_state_in::<false>(state)?;
+    let (rp_avg, sp_avg) = (smoothing::Wilder::new(rp), smoothing::Wilder::new(sp));
+    out.reserve(close.len() - from);
     for row in from..close.len() {
-        out.push(crsi_resume_one(close, rp, sp, rank, row, &prev, &mut next)?);
-        std::mem::swap(&mut prev, &mut next);
+        out.push(crsi.step(close, rp_avg, sp_avg, rank, row));
     }
-    Some(prev)
+    let mut next = vec![0.0; STREAK + 1];
+    crsi.write(&mut next);
+    Some(next)
 }
 
 #[doc(hidden)]
 pub fn crsi_state_admits(state: &[f64]) -> bool {
-    state.len() == STREAK + 1
-        && crate::raw::indicators::oscillators::admit_rsi_state(&state[..RSI_STATE]).is_some()
-        && crate::raw::indicators::oscillators::admit_rsi_state(&state[RSI_STATE..STREAK]).is_some()
-        && state[STREAK].is_finite()
-        && state[STREAK].fract() == 0.0
+    CrsiState::from_state_in::<true>(state).is_some()
 }
 
 #[cfg(test)]

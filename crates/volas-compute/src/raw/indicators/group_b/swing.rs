@@ -191,6 +191,16 @@ pub fn asi_final_state(
     Some(vec![total, exponent, close[n - 1], open[n - 1]])
 }
 
+fn asi_decode<const COMPLETE: bool>(state: &[f64]) -> Option<[f64; 4]> {
+    let &[value, power, pc, po] = state else { return None };
+    let ok = if COMPLETE {
+        Wide::admits_words([value, power]) && pc.is_finite() && po.is_finite()
+    } else {
+        Wide::from_words([value, power]).is_some()
+    };
+    ok.then_some([value, power, pc, po])
+}
+
 /// Resume [`asi`] from `[asi_{from-1}, exponent, close_{from-1}, open_{from-1}]` over `[from, n)`.
 /// Appends rows `[from, n)` to `out` and returns the carried state.
 /// Returns `None` without changing `out` if the input extents or periods are invalid.
@@ -205,11 +215,11 @@ pub fn asi_resume(
     state: &[f64; 4],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if from == 0 || from > close.len() || !crate::raw::indicators::same_len(&[open, high, low, close]) || !asi_state_admits(state) {
+    if from == 0 || from > close.len() || !crate::raw::indicators::same_len(&[open, high, low, close]) {
         return None;
     }
-    let mut total = [state[0], state[1]];
-    let (mut pc, mut po) = (state[2], state[3]);
+    let [value, power, mut pc, mut po] = asi_decode::<false>(state)?;
+    let mut total = [value, power];
     out.reserve(close.len().saturating_sub(from));
     for i in from..close.len() {
         out.push(asi_add(&mut total, [open[i], high[i], low[i], close[i], po, pc], t));
@@ -231,18 +241,19 @@ pub fn asi_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if row == 0 || !asi_state_admits(state) || next.len() != state.len() || row >= close.len()
+    if row == 0 || next.len() != 4 || row >= close.len()
         || !crate::raw::indicators::same_len(&[open, high, low, close]) {
         return None;
     }
+    let [value, power, pc, po] = asi_decode::<false>(state)?;
     let (o, c) = (open[row], close[row]);
-    let mut total = [state[0], state[1]];
-    let value = asi_add(&mut total, [o, high[row], low[row], c, state[3], state[2]], t);
+    let mut total = [value, power];
+    let value = asi_add(&mut total, [o, high[row], low[row], c, po, pc], t);
     next.copy_from_slice(&[total[0], total[1], c, o]);
     Some(value)
 }
 
 #[doc(hidden)]
 pub fn asi_state_admits(state: &[f64]) -> bool {
-    matches!(*state, [value, power, pc, po] if Wide::admits_words([value, power]) && pc.is_finite() && po.is_finite())
+    asi_decode::<true>(state).is_some()
 }

@@ -126,7 +126,7 @@ impl PyDataFrame {
         for (col, pos) in df.columns().iter().zip(winners) {
             cols.push(match pos {
                 Some(i) => col.take(&[i]).map_err(pyerr)?,
-                None => Column::na_of(col.dtype(), 1),
+                None => Column::na_of(col.dtype(), 1).map_err(pyerr)?,
             });
         }
         PyDataFrame::plain(

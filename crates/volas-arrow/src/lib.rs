@@ -84,7 +84,7 @@ fn null_buffer_of(validity: &Validity, len: usize) -> Option<NullBuffer> {
 fn validity_of(nulls: Option<&NullBuffer>, len: usize) -> Result<Validity, arrow_schema::ArrowError> {
     match nulls {
         None => Ok(Validity::dense()),
-        Some(nb) => Validity::try_from_valid_iter(len, (0..len).map(|i| nb.is_valid(i))).map_err(refused),
+        Some(nb) => Validity::from_valid_iter(len, (0..len).map(|i| nb.is_valid(i))).map_err(refused),
     }
 }
 
@@ -114,7 +114,7 @@ mod tests {
     use volas_core::{Column, Validity};
 
     fn na_at(len: usize, na: &[usize]) -> Validity {
-        Validity::from_valid_iter(len, (0..len).map(|i| !na.contains(&i)))
+        Validity::from_valid_iter(len, (0..len).map(|i| !na.contains(&i))).unwrap()
     }
 
     #[test]

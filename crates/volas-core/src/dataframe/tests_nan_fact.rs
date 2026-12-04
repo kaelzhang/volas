@@ -169,7 +169,7 @@ fn a_write_to_a_shared_copy_leaves_the_other_untouched() {
 fn an_int_column_reads_its_validity() {
     let ints = Column::i64_masked(
         vec![1, 0],
-        crate::Validity::from_valid_iter(2, [true, false]),
+        crate::Validity::from_valid_iter(2, [true, false]).unwrap(),
     );
     assert!(ints.has_nan());
     assert_eq!(ints.known_has_nan(), Some(true));
