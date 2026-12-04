@@ -153,6 +153,19 @@ impl<const K: usize> Slide<K> {
         Slide { sums: [Csum::default(); K], bad: 0, pos: origin }
     }
 
+    /// Construct a `Slide` for a `len`-row unshifted pass: value-only passes
+    /// start at `0`, while state-capturing passes require `origin + len` to
+    /// fit in `usize`.
+    #[inline]
+    pub(crate) fn for_unshifted<S: crate::pass::StateSink>(origin: usize, len: usize) -> Option<Self> {
+        if S::CAPTURE {
+            origin.checked_add(len)?;
+            Some(Self::at(origin))
+        } else {
+            Some(Self::at(0))
+        }
+    }
+
     /// The state of an empty slide whose first row is at absolute position `origin`.
     pub(crate) fn initial(origin: usize) -> Vec<f64> {
         let mut v = vec![0.0; Self::STATE];

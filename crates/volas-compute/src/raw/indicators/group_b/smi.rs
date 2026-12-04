@@ -48,12 +48,12 @@ fn extremum(rows: &[f64], start: f64, reduce: fn(f64, f64) -> f64) -> f64 {
 
 #[inline(always)]
 fn differences([close, high, low]: [f64; 3]) -> [f64; 2] {
-    [range::centered::value_minus_midpoint::<false>(close, high, low), high - low]
+    [range::centered::doubled_value_minus_midpoint::<false>(close, high, low), high - low]
 }
 
 fn midpoint_deltas<const BOUNDED: bool>(close: &[f64], high: &[f64], low: &[f64]) -> Vec<f64> {
     close.iter().zip(high).zip(low)
-        .map(|((&c, &h), &l)| range::centered::value_minus_midpoint::<BOUNDED>(c, h, l))
+        .map(|((&c, &h), &l)| range::centered::doubled_value_minus_midpoint::<BOUNDED>(c, h, l))
         .collect()
 }
 
@@ -68,15 +68,16 @@ fn step_prices(prices: [f64; 3], d: usize, signal: Option<usize>, row: usize, st
     if state.len().checked_sub(1) != Some(end) || next.len() != state.len() { return None; }
     let values = differences(prices);
     let input = Magnitude::peak(&values);
+    let small_input = values.iter().copied().any(near_decay);
     if state[end] == 1.0 {
         if d == 1 && values.iter().all(|x| x.is_finite()) {
-            let desired = DecayScale::PLAIN.for_step(Magnitude::ZERO, input);
+            let desired = DecayScale::PLAIN.for_channels(Magnitude::ZERO, false, &values);
             return step_at_scale(prices, values, ema, signal, row, state, next, DecayScale::PLAIN, desired, true);
         }
         return step_lowered(prices, ema, signal, row, state, next);
     }
     let scale = DecayScale::decode(state[end])?;
-    let desired = if input.is_ordinary() {
+    let desired = if input.is_ordinary() && !small_input {
         DecayScale::PLAIN
     } else {
         let (stage_peak, small_stage) = if d == 1 { (Magnitude::ZERO, false) } else {
@@ -86,7 +87,7 @@ fn step_prices(prices: [f64; 3], d: usize, signal: Option<usize>, row: usize, st
                 (m.max(Magnitude::peak(active)), small || active.iter().copied().any(near_decay))
             })
         };
-        scale.for_group(stage_peak, small_stage, input)
+        scale.for_channels(stage_peak, small_stage, &values)
     };
     if desired != DecayScale::PLAIN || scale != DecayScale::PLAIN {
         return step_at_scale(prices, values, ema, signal, row, state, next, scale, desired, d == 1);
@@ -97,11 +98,6 @@ fn step_prices(prices: [f64; 3], d: usize, signal: Option<usize>, row: usize, st
     let value = step_cascades(values, ema, signal, row, &state[..end], &mut next[..end])?;
     next[end] = 0.0;
     Some(value)
-}
-
-#[inline(always)]
-fn small_difference(width: f64) -> bool {
-    width != 0.0 && width.abs() < 2.0 * f64::MIN_POSITIVE
 }
 
 #[cold]
@@ -192,8 +188,7 @@ fn step_cascades(mut values: [f64; 2], ema: MaStage, signal: Option<usize>, row:
 
 #[inline]
 fn ratio(numerator: f64, width: f64) -> f64 {
-    if small_difference(width) { range::ratio_product(numerator, width, 200.0) }
-    else { range::ratio_product(numerator, width * 0.5, 100.0) }
+    range::ratio_product(numerator, width, 100.0)
 }
 
 /// Append only the new rows, carrying all EMA stages (including partially seeded ones).

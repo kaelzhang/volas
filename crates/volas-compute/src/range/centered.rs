@@ -12,26 +12,30 @@ use volas_core::float::{Center, QuotientSum, Wide, WideSum, two_sum};
 
 use crate::accum::Csum;
 
-/// Exact `value - (a + b) / 2`: keep the low word of `a + b` before subtracting
-/// from `value`, and fall back to a wide expansion when `a + b` leaves `f64`.
+/// Exact `2 * value - (a + b)` without early halving, so a subnormal midpoint
+/// residual (`ulp(0)`) never underflows to zero before scaling or ratio
+/// division. Falls back to a wide expansion when intermediate arithmetic
+/// leaves `f64`.
 #[inline(always)]
-pub(crate) fn value_minus_midpoint<const BOUNDED: bool>(value: f64, a: f64, b: f64) -> f64 {
+pub(crate) fn doubled_value_minus_midpoint<const BOUNDED: bool>(value: f64, a: f64, b: f64) -> f64 {
     let (sum, err) = two_sum(a, b);
-    if !BOUNDED && !sum.is_finite() {
-        return value_minus_midpoint_wide(value, a, b);
+    let doubled = (2.0 * value - sum) - err;
+    if !BOUNDED && !doubled.is_finite() {
+        return doubled_value_minus_midpoint_wide(value, a, b);
     }
-    (value - sum * 0.5) - err * 0.5
+    doubled
 }
 
 #[cold]
 #[inline(never)]
-fn value_minus_midpoint_wide(value: f64, a: f64, b: f64) -> f64 {
+fn doubled_value_minus_midpoint_wide(value: f64, a: f64, b: f64) -> f64 {
     if !value.is_finite() || !a.is_finite() || !b.is_finite() {
-        return value - super::midpoint(a, b);
+        return f64::NAN;
     }
-    let mut sum = WideSum::of(value);
-    sum.add(Wide::new(-a, -1));
-    sum.add(Wide::new(-b, -1));
+    let mut sum = WideSum::default();
+    sum.add(Wide::new(value, 1));
+    sum.add(Wide::of(-a));
+    sum.add(Wide::of(-b));
     sum.divided_by(Wide::of(1.0))
 }
 
@@ -207,6 +211,21 @@ pub(crate) fn typical_price_exact(prices: [f64; 3]) -> f64 {
         sum.add(Wide::of(x));
     }
     sum.divided_by(Wide::of(3.0))
+}
+
+/// Whether CCI's rounded numerator and summed deviation both clear the
+/// `(H + L + C) / 3` rounding-error margin of the window's price level.
+#[inline(always)]
+pub(crate) fn cci_parts_trusted(num: f64, sum_dev: f64, center: Center, period: usize) -> bool {
+    // Each typical price `(H + L + C) / 3` rounds by at most `3u·|tp|`, and
+    // `Σ|tp| ≤ n·|mean| + Σ|tp - mean|`. Requiring both `sum_dev` and `n·|num|`
+    // to exceed `2^-20` of that bound keeps the relative error of both parts
+    // below `~1e-9` and prevents sign flips or false zeros on wide windows
+    // whose last bar lies near the mean.
+    const TRUST_RATIO: f64 = f64::from_bits((1023 - 20) << 52);
+    let n = period as f64;
+    let bound = TRUST_RATIO * (n * center.high().abs() + sum_dev);
+    sum_dev > bound && n * num.abs() > bound
 }
 
 /// Exact CCI over one finite window without rounding `(h + l + c) / 3` or its window mean.
