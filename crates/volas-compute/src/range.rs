@@ -438,6 +438,22 @@ pub(crate) fn recover_weighted_mean<const K: usize>(rows: [f64; K], weights: [f6
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn zero_wide_moment_projects_to_zero_in_native_units() {
+        use super::amortized::variance_from_moment;
+        use volas_numeric::wide::Wide;
+
+        let zero = variance_from_moment(Wide::of(0.0), 2, 1, 1, &|var, _| var.sqrt());
+        assert_eq!(zero.to_bits(), 0.0_f64.to_bits());
+    }
+
+
+    #[test]
+    fn an_all_zero_window_needs_no_binary_shift_for_its_center() {
+        let (power, center) = super::amortized::window_scaled_center([-0.0, 0.0].into_iter(), 2.0);
+        assert_eq!(power, 0);
+        assert_eq!(center.deviation(0.0).to_bits(), 0.0_f64.to_bits());
+    }
     use super::*;
 
     #[test]

@@ -78,7 +78,7 @@ fn emv_term(high: &[f64], low: &[f64], volume: &[f64], i: usize) -> f64 {
     if value.is_finite() && (range == 0.0 || rounded_box(scaled_volume, box_size)) {
         crate::missing::term(&bar, value)
     } else {
-        emv_wide(bar, distance, scaled_volume, box_size, value).value()
+        emv_wide(bar, distance, scaled_volume, box_size).value()
     }
 }
 
@@ -145,13 +145,10 @@ fn emv_window_wide(high: &[f64], low: &[f64], volume: &[f64], row: usize, n: usi
 
 #[cold]
 #[inline(never)]
-fn emv_wide(bar: [f64; 5], distance: f64, scaled_volume: f64, box_size: f64, value: f64) -> Wide {
+fn emv_wide(bar: [f64; 5], distance: f64, scaled_volume: f64, box_size: f64) -> Wide {
     if crate::missing::any_of(&bar) { return Wide::of(f64::NAN); }
     let [high, low, prior_high, prior_low, volume] = bar;
     let use_rounded_box = rounded_box(scaled_volume, box_size);
-    if value.is_finite() && use_rounded_box {
-        return Wide::of(value);
-    }
     // A rounded box in the ordinary range remains the divisor, even when
     // the quotient itself is too large for a single window term.
     let distance = if distance.is_finite() && distance.abs() >= f64::MIN_POSITIVE {

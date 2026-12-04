@@ -260,6 +260,16 @@ impl<const N: usize> RatioState<N> {
 #[cfg(test)]
 mod tests {
     use super::{DecayScale, Magnitude};
+
+    #[test]
+    fn a_new_tiny_input_can_outgrow_the_current_scalar_scale() {
+        let scale = DecayScale::decode(2048.0).unwrap();
+        let price = 2.0_f64.powi(-1000);
+        assert_eq!(scale.input(price), f64::INFINITY);
+        let reset = scale.for_step(Magnitude::ZERO, Magnitude::of(price));
+        assert_eq!(reset.word(), 512.0);
+        assert_eq!(reset.input(price), 2.0_f64.powi(-488));
+    }
     use crate::raw::indicators::{
         RecursivePpo, kcw, kcw_final_state, kcw_resume, natr, natr_final_state, natr_resume,
         trix_final_state, trix_resume,

@@ -206,18 +206,11 @@ pub fn stoch_momentum_resume(high: &[f64], low: &[f64], close: &[f64], k: usize,
     if from == close.len() {
         return Some(state.to_vec());
     }
-    let mut prev = state.to_vec();
-    let mut next = prev.clone();
-    let at = out.len();
-    for row in from..close.len() {
-        let Some(value) = step(high, low, close, k, d, signal, row, &prev, &mut next) else {
-            out.truncate(at);
-            return None;
-        };
-        out.push(value);
-        std::mem::swap(&mut prev, &mut next);
-    }
-    Some(prev)
+    crate::guard::append_state_rows!(
+        state.to_vec(), out, row in from..close.len(),
+        |prev, next| step(high, low, close, k, d, signal, row, &prev, &mut next),
+        Some(prev)
+    )
 }
 
 /// Batch SMI composition; each smoothing kernel publishes its own terminal state.

@@ -180,18 +180,11 @@ pub fn stochrsi_resume(close: &[f64], rsi_period: usize, fastk_period: usize, is
     let fk = stoch_fastk(&buf, &buf, &buf, fastk_period);
     next.extend_from_slice(&buf[buf.len() - c..]);
     if let Some(ma) = ma {
-        let mut prev = state[input_end..].to_vec();
-        let mut new = prev.clone();
-        let at = out.len();
-        for (i, &value) in fk[c..].iter().enumerate() {
-            let Some(value) = ma.step_chained(from + i, value, &prev, &mut new) else {
-                out.truncate(at);
-                return None;
-            };
-            out.push(value);
-            std::mem::swap(&mut prev, &mut new);
-        }
-        next.extend(prev);
+        crate::guard::append_state_rows!(
+            state[input_end..].to_vec(), out, (i, &value) in fk[c..].iter().enumerate(),
+            |prev, new| ma.step_chained(from + i, value, &prev, &mut new),
+            next.extend(prev)
+        );
     } else { out.extend_from_slice(&fk[c..]); }
     Some(next)
 }

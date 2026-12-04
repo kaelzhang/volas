@@ -340,14 +340,15 @@ impl Column {
 
     /// Validate a history join without copying or converting either side.
     pub(crate) fn check_join_lossless(&self, tail: &Column) -> Result<()> {
-        if self.join_dtype(tail)? == DType::F64 {
-            if let Some(value) = self.inexact_i64_for_float(0, self.len())
-                .or_else(|| tail.inexact_i64_for_float(0, tail.len()))
-            {
-                return Err(VolasError::DType(format!("{value} is not exactly representable as F64")));
-            }
+        if self.join_dtype(tail)? != DType::F64 {
+            return Ok(());
         }
-        Ok(())
+        match self.inexact_i64_for_float(0, self.len())
+            .or_else(|| tail.inexact_i64_for_float(0, tail.len()))
+        {
+            Some(value) => Err(VolasError::DType(format!("{value} is not exactly representable as F64"))),
+            None => Ok(()),
+        }
     }
 
     /// The lossless common dtype of two historical segments of one column, if any.

@@ -56,6 +56,7 @@ pub fn var_ddof(v: &[f64], ddof: usize) -> f64 {
     if scale == 1.0 { value } else { restore_product_scale(value, scale, scale) }
 }
 
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
 fn squared_deviations(xs: impl Iterator<Item = f64> + Clone) -> f64 {
     let center = Center::of(xs.clone());
     xs.map(|x| {
@@ -64,6 +65,7 @@ fn squared_deviations(xs: impl Iterator<Item = f64> + Clone) -> f64 {
     }).sum()
 }
 
+crate::fma_dispatch! {
 /// The variance of the sample divided by a power of two, and that power.
 /// The ordinary sum is read at scale 1. Otherwise normalize the same sample
 /// before computing its center or squaring any deviations.
@@ -80,6 +82,7 @@ fn variance_at_scale(v: &[f64], ddof: usize) -> (f64, f64) {
     } else {
         scaled_variance(&xs, dof)
     }
+}
 }
 
 #[cold]
@@ -185,6 +188,7 @@ pub fn skew(v: &[f64]) -> f64 {
     skew_present(&xs)
 }
 
+crate::fma_dispatch! {
 /// Sample skewness of a NaN-free slice (`len >= 3`), shared by whole-column
 /// [`skew`] and direct windows. Finite constants return `0.0`; infinities return `NaN`.
 #[doc(hidden)]
@@ -200,6 +204,7 @@ pub fn skew_present(xs: &[f64]) -> f64 {
         return read_skew_moments(nf, m2, sum3 / nf);
     }
     recover_skew(xs, m2)
+}
 }
 
 #[cold]
@@ -276,6 +281,7 @@ fn read_exact_skew(cube: WideSum, n: f64, m2: f64, scale: Wide) -> f64 {
     cube.divided_by(divisor)
 }
 
+crate::fma_dispatch! {
 /// Bias-corrected excess kurtosis (pandas `kurt`, Fisher's definition). NaN with
 /// fewer than four finite values; 0.0 for a zero-variance sample.
 pub fn kurt(v: &[f64]) -> f64 {
@@ -298,6 +304,7 @@ pub fn kurt(v: &[f64]) -> f64 {
         let (m2, m4) = moments(&normalized);
         if m2 == 0.0 { 0.0 } else { read(m2, m4) }
     })
+}
 }
 
 /// The aligned `(x, y)` pairs with neither value NaN (pandas pairwise NaN drop).
@@ -322,6 +329,7 @@ pub fn cov(x: &[f64], y: &[f64], ddof: usize) -> f64 {
     covariance_from(deviation_products(rows.clone()), n - ddof, false, || recover_covariance(rows, n, n - ddof))
 }
 
+crate::fma_dispatch! {
 /// The ordinary cross sum in source order, or NaN when cancellation needs recovery.
 #[doc(hidden)]
 pub fn deviation_products(pairs: impl Iterator<Item = (f64, f64)> + Clone) -> f64 {
@@ -333,6 +341,7 @@ pub fn deviation_products(pairs: impl Iterator<Item = (f64, f64)> + Clone) -> f6
         magnitude += product.abs();
     }
     cross_or_recover(cross, magnitude)
+}
 }
 
 /// A residual from cancellation may still be a normal number, even though
@@ -412,6 +421,7 @@ pub fn corr(x: &[f64], y: &[f64]) -> f64 {
     correlation_from(deviation_sums(rows.clone()), false, || recover_correlation(rows, n))
 }
 
+crate::fma_dispatch! {
 /// The two squared sums and the cross sum, all formed around the same centers.
 #[doc(hidden)]
 pub fn deviation_sums(pairs: impl Iterator<Item = (f64, f64)> + Clone) -> [f64; 3] {
@@ -425,6 +435,7 @@ pub fn deviation_sums(pairs: impl Iterator<Item = (f64, f64)> + Clone) -> [f64; 
     }
     // Cauchy–Schwarz bounds the sum of the absolute cross products.
     [sxx, syy, cross_or_recover(sxy, (sxx * syy).sqrt())]
+}
 }
 
 #[inline(always)]

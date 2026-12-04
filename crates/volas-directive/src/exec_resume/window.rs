@@ -586,3 +586,23 @@ pub(super) fn composite_admits(name: &str, sub: Option<&str>, args: &[ArgValue],
                 }
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recursive_composite_rejects_an_unknown_price_scale() {
+        let fast = MaStage::ema(1);
+        let slow = MaStage::ema(2);
+        let smooth = MaStage::ema(2);
+        let averages = Averages { fast, slow, smooth: Some(smooth) };
+        let mut state = smooth.chained_initial(2, 0).unwrap();
+        state.push(1.0); // Neither plain nor the composite's lowered units.
+        let mut next = vec![3.0; state.len()];
+        assert_eq!(step_recursive_smooth(
+            &averages, smooth, &[], &[], 1.0, 1.0, false, 0, &state, &mut next,
+        ), None);
+        assert_eq!(next, vec![3.0; state.len()]);
+    }
+}

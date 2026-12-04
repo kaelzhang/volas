@@ -175,31 +175,37 @@ impl AmortizedCorrel {
         y: &[f64],
         k: (f64, f64),
     ) -> f64 {
-        let p = period as f64;
-        if self.next_row == i && i < self.seg_end {
-            self.slide_one(i, period, x, y, k);
-        } else if self.next_row == i && i >= self.seg_end {
-            let next_end = segment_end(i, period, x.len());
-            let rx = |j: usize| x[j];
-            let ry = |j: usize| y[j];
-            match &self.mode {
-                CorrelMode::Scaled { ex, ey, .. }
-                    if fits_scale(*ex, CORREL_SEG_SPAN, i..next_end, &rx)
-                        && fits_scale(*ey, CORREL_SEG_SPAN, i..next_end, &ry) =>
-                {
-                    self.seg_end = next_end;
-                    self.slide_one(i, period, x, y, k);
+        volas_numeric::fma_dispatch! {
+        #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
+        fn step_correlation(this: &mut AmortizedCorrel, i: usize, period: usize, x: &[f64], y: &[f64], k: (f64, f64)) -> f64 {
+            let p = period as f64;
+            if this.next_row == i && i < this.seg_end {
+                this.slide_one(i, period, x, y, k);
+            } else if this.next_row == i && i >= this.seg_end {
+                let next_end = segment_end(i, period, x.len());
+                let rx = |j: usize| x[j];
+                let ry = |j: usize| y[j];
+                match &this.mode {
+                    CorrelMode::Scaled { ex, ey, .. }
+                        if fits_scale(*ex, CORREL_SEG_SPAN, i..next_end, &rx)
+                            && fits_scale(*ey, CORREL_SEG_SPAN, i..next_end, &ry) =>
+                    {
+                        this.seg_end = next_end;
+                        this.slide_one(i, period, x, y, k);
+                    }
+                    CorrelMode::Wide(_) => {
+                        this.seg_end = next_end;
+                        this.slide_one(i, period, x, y, k);
+                    }
+                    _ => this.rebuild(i, period, x, y, k),
                 }
-                CorrelMode::Wide(_) => {
-                    self.seg_end = next_end;
-                    self.slide_one(i, period, x, y, k);
-                }
-                _ => self.rebuild(i, period, x, y, k),
+            } else {
+                this.rebuild(i, period, x, y, k);
             }
-        } else {
-            self.rebuild(i, period, x, y, k);
+            this.read_current(i, period, x, y, p)
         }
-        self.read_current(i, period, x, y, p)
+        }
+        step_correlation(self, i, period, x, y, k)
     }
 
     fn slide_one(&mut self, i: usize, period: usize, x: &[f64], y: &[f64], k: (f64, f64)) {
@@ -312,6 +318,7 @@ impl AmortizedCorrel {
         self.next_row = i + 1;
     }
 
+    #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
     fn read_current(&mut self, i: usize, period: usize, x: &[f64], y: &[f64], p: f64) -> f64 {
         let win_narrow = self.window_is_narrow();
         match &mut self.mode {
@@ -476,6 +483,7 @@ impl AmortizedBeta {
         fits_scale(ex, QUAD_SPAN, range.clone(), &rx) && fits_scale(ey, QUAD_SPAN, range, &ry)
     }
 
+    #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
     fn slide_one(
         &mut self,
         j: usize,
@@ -484,34 +492,40 @@ impl AmortizedBeta {
         plain_return: &impl Fn(usize) -> (f64, f64, bool),
         wide_return: &impl Fn(usize) -> (Quotient, Quotient),
     ) {
-        // Callers invoke `step` only on clean windows (`bad == 0`), so consecutive
-        // calls guarantee both entering return `j` and leaving return `j - period` are complete.
-        let (ax, ay, _) = plain_return(j);
-        let (ox, oy, _) = plain_return(j - period);
-        match &mut self.mode {
-            BetaMode::Scaled { ex, ey, sums } => {
-                charge(1);
-                let (ex_v, ey_v) = (*ex, *ey);
-                for (s, t) in sums.iter_mut().zip(beta_scaled_terms(shift(ax, -ex_v), shift(ay, -ey_v))) {
-                    s.add(t);
+        volas_numeric::fma_dispatch! {
+        #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(never))]
+        fn slide_beta(this: &mut AmortizedBeta, j: usize, period: usize, n_returns: usize, plain_return: &impl Fn(usize) -> (f64, f64, bool), wide_return: &impl Fn(usize) -> (Quotient, Quotient)) {
+            // Callers invoke `step` only on clean windows (`bad == 0`), so consecutive
+            // calls guarantee both entering return `j` and leaving return `j - period` are complete.
+            let (ax, ay, _) = plain_return(j);
+            let (ox, oy, _) = plain_return(j - period);
+            match &mut this.mode {
+                BetaMode::Scaled { ex, ey, sums } => {
+                    charge(1);
+                    let (ex_v, ey_v) = (*ex, *ey);
+                    for (s, t) in sums.iter_mut().zip(beta_scaled_terms(shift(ax, -ex_v), shift(ay, -ey_v))) {
+                        s.add(t);
+                    }
+                    for (s, t) in sums.iter_mut().zip(beta_scaled_terms(shift(ox, -ex_v), shift(oy, -ey_v))) {
+                        s.sub(t);
+                    }
+                    if !sums.iter().all(Csum::is_exact) {
+                        this.promote_wide(j, period, n_returns, plain_return, wide_return);
+                        return;
+                    }
                 }
-                for (s, t) in sums.iter_mut().zip(beta_scaled_terms(shift(ox, -ex_v), shift(oy, -ey_v))) {
-                    s.sub(t);
-                }
-                if !sums.iter().all(Csum::is_exact) {
-                    self.promote_wide(j, period, n_returns, plain_return, wide_return);
-                    return;
+                BetaMode::Wide(wb) => {
+                    charge(1);
+                    let (rx, ry) = wide_return(j);
+                    wb.add(rx, ry);
+                    let (rx, ry) = wide_return(j - period);
+                    wb.sub(rx, ry);
                 }
             }
-            BetaMode::Wide(wb) => {
-                charge(1);
-                let (rx, ry) = wide_return(j);
-                wb.add(rx, ry);
-                let (rx, ry) = wide_return(j - period);
-                wb.sub(rx, ry);
-            }
+            this.next_j = j + 1;
         }
-        self.next_j = j + 1;
+        }
+        slide_beta(self, j, period, n_returns, plain_return, wide_return)
     }
 
     #[cold]

@@ -76,51 +76,58 @@ impl FiniteWideMa {
     }
 
     fn step(&mut self, row: usize, data: &[f64]) -> Wide {
-        match self {
-            Self::Identity => Wide::of(data[row]),
-            Self::Sma { period, sum } => {
-                let at = |j: usize| data[j];
-                sum.advance(row, *period, data.len(), &at);
-                sum.wide_mean(*period as f64)
-            }
-            Self::Wma { period, denom, wma } => {
-                wma.advance(row, *period, data);
-                wma.wide_mean(*denom)
-            }
-            Self::Trima { period, a, b, inner, outer, ring, cursor, next_row } => {
-                let at = |j: usize| data[j];
-                let af = *a as f64;
-                if *next_row <= row && row - *next_row < *period {
-                    for k in *next_row..=row {
-                        inner.step(k, *a, data.len(), &at);
-                        let entered = inner.wide_mean(af);
-                        let leaving = ring[*cursor];
-                        ring[*cursor] = entered;
-                        *cursor += 1;
-                        if *cursor == *b {
-                            *cursor = 0;
-                        }
-                        outer.add_bounded(entered);
-                        outer.add_bounded(-leaving);
-                    }
-                } else {
-                    **outer = WideSum::default();
-                    ring.clear();
-                    for j in row + 1 - *b..=row {
-                        inner.step(j, *a, data.len(), &at);
-                        let m = inner.wide_mean(af);
-                        ring.push(m);
-                        outer.add_bounded(m);
-                    }
-                    *cursor = 0;
+        volas_numeric::fma_dispatch! {
+        #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
+        fn wide_ma_step(this: &mut FiniteWideMa, row: usize, data: &[f64]) -> Wide {
+            match this {
+                FiniteWideMa::Identity => Wide::of(data[row]),
+                FiniteWideMa::Sma { period, sum } => {
+                    let at = |j: usize| data[j];
+                    sum.advance(row, *period, data.len(), &at);
+                    sum.wide_mean(*period as f64)
                 }
-                *next_row = row + 1;
-                outer.mean_by(*b as f64)
+                FiniteWideMa::Wma { period, denom, wma } => {
+                    wma.advance(row, *period, data);
+                    wma.wide_mean(*denom)
+                }
+                FiniteWideMa::Trima { period, a, b, inner, outer, ring, cursor, next_row } => {
+                    let at = |j: usize| data[j];
+                    let af = *a as f64;
+                    if *next_row <= row && row - *next_row < *period {
+                        for k in *next_row..=row {
+                            inner.step(k, *a, data.len(), &at);
+                            let entered = inner.wide_mean(af);
+                            let leaving = ring[*cursor];
+                            ring[*cursor] = entered;
+                            *cursor += 1;
+                            if *cursor == *b {
+                                *cursor = 0;
+                            }
+                            outer.add_bounded(entered);
+                            outer.add_bounded(-leaving);
+                        }
+                    } else {
+                        **outer = WideSum::default();
+                        ring.clear();
+                        for j in row + 1 - *b..=row {
+                            inner.step(j, *a, data.len(), &at);
+                            let m = inner.wide_mean(af);
+                            ring.push(m);
+                            outer.add_bounded(m);
+                        }
+                        *cursor = 0;
+                    }
+                    *next_row = row + 1;
+                    outer.mean_by(*b as f64)
+                }
             }
         }
+        }
+        wide_ma_step(self, row, data)
     }
 }
 
+volas_numeric::fma_dispatch! {
 /// Single-row exact 53-bit `Wide` moving average over `data[..=row]`, O(period).
 fn finite_wide_ma_row(data: &[f64], row: usize, stage: MaStage) -> Option<Wide> {
     let MaKind::Finite(kind) = stage.kind else {
@@ -158,6 +165,7 @@ fn finite_wide_ma_row(data: &[f64], row: usize, stage: MaStage) -> Option<Wide> 
             outer.mean_by(b as f64)
         }
     })
+}
 }
 
 /// Replace `fast` with `100 * (fast - slow) / slow` for two finite MA stages.

@@ -5,9 +5,10 @@ use crate::guard::Slide;
 
 use super::{wma_seed, wma_slide, wma_sums, wma_weight_sum};
 
+volas_numeric::fma_dispatch! {
 #[cold]
 #[inline(never)]
-pub(super) fn wma_careful<S: crate::pass::StateSink>(
+pub(super) fn wma_careful[S: crate::pass::StateSink](
     data: &[f64],
     period: usize,
     states: &mut S,
@@ -128,4 +129,5 @@ pub(super) fn wma_careful<S: crate::pass::StateSink>(
         });
     }
     out.finish()
+}
 }

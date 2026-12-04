@@ -90,6 +90,7 @@ fn cci_slide(bars: [&[f64]; 3], tp: &[f64], period: usize, origin: usize, states
     cci_nonfinite(bars, tp, period, origin, states)
 }
 
+volas_numeric::fma_dispatch! {
 #[cold]
 #[inline(never)]
 fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
@@ -149,6 +150,7 @@ fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, origin: usize, st
         });
     }
     out
+}
 }
 
 /// One row of [`cci`] over the typical prices `tp`, resumed from `slide` (add, read,
@@ -217,7 +219,8 @@ fn cci_value(
 
 /// Careful/amortized companion to [`cci_value`]: applies the exact same per-window
 /// trust and rescaling decision, using `scaled_center(unit)` when rescaling is needed.
-#[inline]
+#[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline)]
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
 fn cci_value_with(
     bars: [&[f64]; 3],
     prices: impl DoubleEndedIterator<Item = f64> + Clone,

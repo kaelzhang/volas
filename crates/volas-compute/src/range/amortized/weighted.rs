@@ -74,45 +74,51 @@ impl AmortizedWma {
     }
 
     fn slide_one(&mut self, i: usize, period: usize, data: &[f64]) {
-        let pf = period as f64;
-        let entering = data[i];
-        let leaving = data[i - period];
-        let has_in = !crate::missing::is_missing(entering);
-        let has_out = !crate::missing::is_missing(leaving);
-        match &mut self.mode {
-            WmaMode::Scaled { exp, sum, wsum } => {
-                charge(1);
-                let e = *exp;
-                if has_in {
-                    wsum.add_prod(pf, shift(entering, -e));
+        volas_numeric::fma_dispatch! {
+        #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
+        fn slide_weighted(this: &mut AmortizedWma, i: usize, period: usize, data: &[f64]) {
+            let pf = period as f64;
+            let entering = data[i];
+            let leaving = data[i - period];
+            let has_in = !crate::missing::is_missing(entering);
+            let has_out = !crate::missing::is_missing(leaving);
+            match &mut this.mode {
+                WmaMode::Scaled { exp, sum, wsum } => {
+                    charge(1);
+                    let e = *exp;
+                    if has_in {
+                        wsum.add_prod(pf, shift(entering, -e));
+                    }
+                    wsum.sub_sum(sum);
+                    if has_in {
+                        sum.add(shift(entering, -e));
+                    }
+                    if has_out {
+                        sum.sub(shift(leaving, -e));
+                    }
+                    if !(sum.is_exact() && wsum.is_exact()) {
+                        this.promote_wide(i, period, data);
+                        return;
+                    }
                 }
-                wsum.sub_sum(sum);
-                if has_in {
-                    sum.add(shift(entering, -e));
-                }
-                if has_out {
-                    sum.sub(shift(leaving, -e));
-                }
-                if !(sum.is_exact() && wsum.is_exact()) {
-                    self.promote_wide(i, period, data);
-                    return;
+                WmaMode::Wide { sum, wsum } => {
+                    charge(1);
+                    if has_in {
+                        wsum.add_float_product_bounded(Wide::of(pf), Wide::of(entering));
+                    }
+                    wsum.add_signed_sum(sum, -1.0);
+                    if has_in {
+                        sum.add_bounded(Wide::of(entering));
+                    }
+                    if has_out {
+                        sum.add_bounded(Wide::of(-leaving));
+                    }
                 }
             }
-            WmaMode::Wide { sum, wsum } => {
-                charge(1);
-                if has_in {
-                    wsum.add_float_product_bounded(Wide::of(pf), Wide::of(entering));
-                }
-                wsum.add_signed_sum(sum, -1.0);
-                if has_in {
-                    sum.add_bounded(Wide::of(entering));
-                }
-                if has_out {
-                    sum.add_bounded(Wide::of(-leaving));
-                }
-            }
+            this.next_row = i + 1;
         }
-        self.next_row = i + 1;
+        }
+        slide_weighted(self, i, period, data)
     }
 
     #[cold]
@@ -169,6 +175,7 @@ impl AmortizedWma {
     }
 
     /// Exact 53-bit `Wide` weighted mean of the current window divided by `denom`.
+    #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
     pub(crate) fn wide_mean(&self, denom: f64) -> Wide {
         match &self.mode {
             WmaMode::Scaled { exp, wsum, .. } => wide_mean_from_csum(*wsum, *exp, denom),
@@ -240,46 +247,52 @@ impl AmortizedLinreg {
     }
 
     fn slide_one(&mut self, i: usize, period: usize, data: &[f64]) {
-        let p = period as f64;
-        let entering = data[i];
-        let leaving = data[i - period];
-        let has_in = !crate::missing::is_missing(entering);
-        let has_out = !crate::missing::is_missing(leaving);
-        self.bounds.advance(i, period, if has_in { entering } else { 0.0 });
-        match &mut self.mode {
-            LinregMode::Scaled { exp, sum_y, sum_xy } => {
-                charge(1);
-                let e = *exp;
-                sum_xy.add_sum(sum_y);
-                if has_out {
-                    sum_xy.sub_prod(p, shift(leaving, -e));
+        volas_numeric::fma_dispatch! {
+        #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
+        fn slide_weighted(this: &mut AmortizedLinreg, i: usize, period: usize, data: &[f64]) {
+            let p = period as f64;
+            let entering = data[i];
+            let leaving = data[i - period];
+            let has_in = !crate::missing::is_missing(entering);
+            let has_out = !crate::missing::is_missing(leaving);
+            this.bounds.advance(i, period, if has_in { entering } else { 0.0 });
+            match &mut this.mode {
+                LinregMode::Scaled { exp, sum_y, sum_xy } => {
+                    charge(1);
+                    let e = *exp;
+                    sum_xy.add_sum(sum_y);
+                    if has_out {
+                        sum_xy.sub_prod(p, shift(leaving, -e));
+                    }
+                    if has_in {
+                        sum_y.add(shift(entering, -e));
+                    }
+                    if has_out {
+                        sum_y.sub(shift(leaving, -e));
+                    }
+                    if !(sum_y.is_exact() && sum_xy.is_exact()) {
+                        this.promote_wide(i, period, data);
+                        return;
+                    }
                 }
-                if has_in {
-                    sum_y.add(shift(entering, -e));
-                }
-                if has_out {
-                    sum_y.sub(shift(leaving, -e));
-                }
-                if !(sum_y.is_exact() && sum_xy.is_exact()) {
-                    self.promote_wide(i, period, data);
-                    return;
+                LinregMode::Wide { sum_y, sum_xy } => {
+                    charge(1);
+                    sum_xy.add_signed_sum(sum_y, 1.0);
+                    if has_out {
+                        sum_xy.add_float_product_bounded(Wide::of(-p), Wide::of(leaving));
+                    }
+                    if has_in {
+                        sum_y.add_bounded(Wide::of(entering));
+                    }
+                    if has_out {
+                        sum_y.add_bounded(Wide::of(-leaving));
+                    }
                 }
             }
-            LinregMode::Wide { sum_y, sum_xy } => {
-                charge(1);
-                sum_xy.add_signed_sum(sum_y, 1.0);
-                if has_out {
-                    sum_xy.add_float_product_bounded(Wide::of(-p), Wide::of(leaving));
-                }
-                if has_in {
-                    sum_y.add_bounded(Wide::of(entering));
-                }
-                if has_out {
-                    sum_y.add_bounded(Wide::of(-leaving));
-                }
-            }
+            this.next_row = i + 1;
         }
-        self.next_row = i + 1;
+        }
+        slide_weighted(self, i, period, data)
     }
 
     #[cold]

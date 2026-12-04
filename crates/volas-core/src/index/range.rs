@@ -251,6 +251,13 @@ fn gcd_coefficient(mut a: i128, mut b: i128) -> (i128, i128) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn consecutive_explicit_positions_form_a_half_open_range() {
+        let selection = super::RowSelection::Positions(&[4, 5]);
+        assert_eq!(selection.contiguous_range(), Some((4, 6)));
+    }
+
     use super::*;
     use crate::{Column, Index, Label, MAX_ROWS};
 
