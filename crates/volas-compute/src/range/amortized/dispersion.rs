@@ -27,7 +27,8 @@ use super::{
 const SHIFTED_WIN_SPAN: i32 = 300;
 const SHIFTED_SEG_SPAN: i32 = QUAD_SPAN;
 
-#[inline]
+#[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline)]
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
 fn read_scaled_var_stat(
     sums: &[Csum; 2],
     ks: f64,
@@ -47,7 +48,8 @@ fn read_scaled_var_stat(
     }
 }
 
-#[inline]
+#[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline)]
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
 fn read_scaled_mean_std(
     sums: &[Csum; 2],
     ks: f64,
@@ -345,31 +347,43 @@ impl AmortizedShiftedVariance {
 
     /// Read population `var` (`None`) or `stddev` (`Some(nbdev)`) for the current window.
     pub(crate) fn read_var_stat(&self, period: usize, stddev: Option<f64>) -> f64 {
-        match &self.mode {
-            ShiftedVarMode::Scaled { exp, k, shifted } => {
-                let sums = shifted.state_sums();
-                read_scaled_var_stat(&sums, shift(*k, -*exp), *exp, period, stddev)
-            }
-            ShiftedVarMode::Wide { sum, sq } => {
-                let moment = sq.comoment_wide_bounded(sum, sum, period as f64);
-                var_stat_from_moment(moment, period, stddev)
+        volas_numeric::fma_dispatch! {
+        #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
+        fn read_var_stat(this: &AmortizedShiftedVariance, period: usize, stddev: Option<f64>) -> f64 {
+            match &this.mode {
+                ShiftedVarMode::Scaled { exp, k, shifted } => {
+                    let sums = shifted.state_sums();
+                    read_scaled_var_stat(&sums, shift(*k, -*exp), *exp, period, stddev)
+                }
+                ShiftedVarMode::Wide { sum, sq } => {
+                    let moment = sq.comoment_wide_bounded(sum, sum, period as f64);
+                    var_stat_from_moment(moment, period, stddev)
+                }
             }
         }
+        }
+        read_var_stat(self, period, stddev)
     }
 
     /// Read `(mean, std)` with `ddof` for the current window.
     pub(crate) fn read_mean_std(&self, period: usize, ddof: usize) -> (f64, f64) {
-        match &self.mode {
-            ShiftedVarMode::Scaled { exp, k, shifted } => {
-                let sums = shifted.state_sums();
-                read_scaled_mean_std(&sums, shift(*k, -*exp), *exp, period, ddof)
-            }
-            ShiftedVarMode::Wide { sum, sq } => {
-                let p = period as f64;
-                let moment = sq.comoment_wide_bounded(sum, sum, p);
-                let std = variance_from_moment(moment, period, ddof, 1, &|v, _| v.sqrt());
-                (sum.divided_by_wide(Wide::of(p)), std)
+        volas_numeric::fma_dispatch! {
+        #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
+        fn read_mean_std(this: &AmortizedShiftedVariance, period: usize, ddof: usize) -> (f64, f64) {
+            match &this.mode {
+                ShiftedVarMode::Scaled { exp, k, shifted } => {
+                    let sums = shifted.state_sums();
+                    read_scaled_mean_std(&sums, shift(*k, -*exp), *exp, period, ddof)
+                }
+                ShiftedVarMode::Wide { sum, sq } => {
+                    let p = period as f64;
+                    let moment = sq.comoment_wide_bounded(sum, sum, p);
+                    let std = variance_from_moment(moment, period, ddof, 1, &|v, _| v.sqrt());
+                    (sum.divided_by_wide(Wide::of(p)), std)
+                }
             }
         }
+        }
+        read_mean_std(self, period, ddof)
     }
 }

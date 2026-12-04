@@ -366,6 +366,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn raw_anchor_replay_declines_when_the_next_grid_point_overflows() {
+        let origin = usize::MAX - 2;
+        let col = Column::f64(vec![1.0, 2.0]);
+        let df = DataFrame::new(vec!["close".into()], vec![col.clone()], None)
+            .unwrap().with_origin(origin).unwrap();
+        let raw = Checkpoint::with_raw(origin, 1, vec![("close".into(), col.slice(0, 1).unwrap())]);
+        let node = crate::parse("ema:2").unwrap();
+        assert!(join_raw(&df, &node, &raw, 2).unwrap().is_some());
+        assert!(replay_raw_anchors(&df, &node, &raw, origin + 1, origin + 1, false).unwrap().is_none());
+    }
+
+    #[test]
     fn checkpoint_rejects_an_end_outside_the_frame_before_offsetting_it() {
         let df = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0])], None)
             .unwrap().with_origin(1).unwrap();

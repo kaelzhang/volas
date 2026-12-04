@@ -166,7 +166,8 @@ pub(crate) fn exact_mean_from_csum(sum: Csum, exp: i32, denom: f64) -> f64 {
 
 /// Exact 53-bit `Wide` mean `(sum * 2^exp) / denom` from an exact scaled `Csum`,
 /// normalized to `[1, 2)` before `mean_of_words` so subnormal remainders never round early.
-#[inline]
+#[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline)]
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
 pub(super) fn wide_mean_from_csum(sum: Csum, exp: i32, denom: f64) -> Wide {
     let (hi, lo) = sum.words();
     if hi == 0.0 {
@@ -502,10 +503,16 @@ impl AmortizedSum {
 
     /// Exact 53-bit `Wide` mean of the current window divided by `denom`.
     pub(crate) fn wide_mean(&self, denom: f64) -> Wide {
-        match &self.mode {
-            SumMode::Scaled { exp, sum } => wide_mean_from_csum(*sum, *exp, denom),
-            SumMode::Wide { sum } => sum.mean_by(denom),
+        volas_numeric::fma_dispatch! {
+        #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
+        fn wide_mean(this: &AmortizedSum, denom: f64) -> Wide {
+            match &this.mode {
+                SumMode::Scaled { exp, sum } => wide_mean_from_csum(*sum, *exp, denom),
+                SumMode::Wide { sum } => sum.mean_by(denom),
+            }
         }
+        }
+        wide_mean(self, denom)
     }
 
     /// Materialize the unscaled `Csum` for continuation-state publication.
@@ -546,15 +553,21 @@ impl AmortizedSum {
     /// Express the current window's center in binary units `2^unit` (where `unit`
     /// is chosen solely from the current window, never from future rows).
     pub(crate) fn scaled_center_at(&self, unit: i32, period: f64) -> Center {
-        let words = match &self.mode {
-            SumMode::Scaled { exp, sum } => {
-                let (h, l) = sum.words();
-                let d = *exp - unit;
-                (shift(h, d), shift(l, d))
-            }
-            SumMode::Wide { sum } => sum.shifted_csum_words(unit),
-        };
-        Center::from_sum(words, period)
+        volas_numeric::fma_dispatch! {
+        #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
+        fn scaled_center_at(this: &AmortizedSum, unit: i32, period: f64) -> Center {
+            let words = match &this.mode {
+                SumMode::Scaled { exp, sum } => {
+                    let (h, l) = sum.words();
+                    let d = *exp - unit;
+                    (shift(h, d), shift(l, d))
+                }
+                SumMode::Wide { sum } => sum.shifted_csum_words(unit),
+            };
+            Center::from_sum(words, period)
+        }
+        }
+        scaled_center_at(self, unit, period)
     }
 }
 
@@ -643,51 +656,57 @@ impl AmortizedVariance {
 
     #[inline]
     fn slide_one(&mut self, i: usize, window: usize, n: usize, rolling: bool, row: &impl Fn(usize) -> f64) {
-        let entering = row(i);
-        let leaving = if rolling && i >= window { row(i - window) } else { f64::NAN };
-        let has_in = !crate::missing::is_missing(entering);
-        let has_out = rolling && i >= window && !crate::missing::is_missing(leaving);
-        if has_out {
-            self.count -= 1;
-        }
-        if has_in {
-            self.count += 1;
-        }
-        match &mut self.mode {
-            VarMode::Scaled { exp, sums } => {
-                charge(1);
-                let e = *exp;
-                if has_in {
-                    for (s, t) in sums.iter_mut().zip(square_terms(shift(entering, -e))) {
-                        s.add(t);
+        volas_numeric::fma_dispatch! {
+        #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
+        fn slide_variance(this: &mut AmortizedVariance, i: usize, window: usize, n: usize, rolling: bool, row: &impl Fn(usize) -> f64) {
+            let entering = row(i);
+            let leaving = if rolling && i >= window { row(i - window) } else { f64::NAN };
+            let has_in = !crate::missing::is_missing(entering);
+            let has_out = rolling && i >= window && !crate::missing::is_missing(leaving);
+            if has_out {
+                this.count -= 1;
+            }
+            if has_in {
+                this.count += 1;
+            }
+            match &mut this.mode {
+                VarMode::Scaled { exp, sums } => {
+                    charge(1);
+                    let e = *exp;
+                    if has_in {
+                        for (s, t) in sums.iter_mut().zip(square_terms(shift(entering, -e))) {
+                            s.add(t);
+                        }
+                    }
+                    if has_out {
+                        for (s, t) in sums.iter_mut().zip(square_terms(shift(leaving, -e))) {
+                            s.sub(t);
+                        }
+                    }
+                    if !sums.iter().all(Csum::is_exact) {
+                        this.promote_wide(i, window, n, row);
+                        return;
                     }
                 }
-                if has_out {
-                    for (s, t) in sums.iter_mut().zip(square_terms(shift(leaving, -e))) {
-                        s.sub(t);
+                VarMode::Wide { sum, sq } => {
+                    charge(1);
+                    if has_in {
+                        let w = Wide::of(entering);
+                        sum.add_bounded(w);
+                        sq.add_float_product_bounded(w, w);
+                    }
+                    if has_out {
+                        let w = Wide::of(leaving);
+                        let neg = Wide::of(-leaving);
+                        sum.add_bounded(neg);
+                        sq.add_float_product_bounded(neg, w);
                     }
                 }
-                if !sums.iter().all(Csum::is_exact) {
-                    self.promote_wide(i, window, n, row);
-                    return;
-                }
             }
-            VarMode::Wide { sum, sq } => {
-                charge(1);
-                if has_in {
-                    let w = Wide::of(entering);
-                    sum.add_bounded(w);
-                    sq.add_float_product_bounded(w, w);
-                }
-                if has_out {
-                    let w = Wide::of(leaving);
-                    let neg = Wide::of(-leaving);
-                    sum.add_bounded(neg);
-                    sq.add_float_product_bounded(neg, w);
-                }
-            }
+            this.next_row = i + 1;
         }
-        self.next_row = i + 1;
+        }
+        slide_variance(self, i, window, n, rolling, row)
     }
 
     #[cold]
@@ -754,14 +773,20 @@ impl AmortizedVariance {
     /// Comoment `count·Σx² − (Σx)²` in O(1), matching `window::variance_moment`
     /// bit for bit on scaled segments.
     pub(crate) fn moment(&self) -> Wide {
-        let n = self.count as f64;
-        match &self.mode {
-            VarMode::Scaled { exp, sums } => {
-                let s = sums[0].words();
-                let m = comoment(n, s, s, &sums[1..]);
-                Wide::new(m, 2 * i64::from(*exp))
+        volas_numeric::fma_dispatch! {
+        #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
+        fn moment(this: &AmortizedVariance) -> Wide {
+            let n = this.count as f64;
+            match &this.mode {
+                VarMode::Scaled { exp, sums } => {
+                    let s = sums[0].words();
+                    let m = comoment(n, s, s, &sums[1..]);
+                    Wide::new(m, 2 * i64::from(*exp))
+                }
+                VarMode::Wide { sum, sq } => sq.comoment_wide_bounded(sum, sum, n),
             }
-            VarMode::Wide { sum, sq } => sq.comoment_wide_bounded(sum, sum, n),
         }
+        }
+        moment(self)
     }
 }
