@@ -182,3 +182,61 @@ def test_raw_warmup_checkpoint_survives_anchor_slice_prefix_slice_and_compaction
     full_win = [*seed, *pre_compact, *post_compact]
     full_win[-10] = 999.0
     assert_exact(win[window_dir].to_numpy(), DataFrame({'close': full_win})[window_dir].to_numpy()[-10:])
+
+
+@pytest.mark.parametrize('matype', [1, 3, 4, 6, 7, 8])
+@pytest.mark.parametrize('template', [
+    'ma:550@(mavp:2,3,{mt}@(1),(2))',
+    'mavp:2,3,{mt}@(ma:550@(1)),(2)',
+])
+@pytest.mark.parametrize('offset', [0, 100])
+def test_zero_column_mavp_chains_continue_across_slice_append_write_window_and_pickle(
+    matype, template, offset,
+):
+    import pickle
+
+    cmd = template.format(mt=matype)
+    total = offset + 590
+    seed_end = offset + 521
+    base = DataFrame({'unused': np.arange(float(total))})
+    full = base.iloc[offset:]
+    want = full[cmd].to_numpy()[520:]
+    assert np.isfinite(want[-1])
+
+    seed = base.iloc[offset:seed_end]
+    seed[cmd]
+    tail = seed.iloc[520:]
+    cp = _state(tail)['computed'][0]['checkpoint']
+    assert cp['at'] == offset + 519
+    assert cp['state'] is None
+    assert cp['raw_rows'] == 520
+    assert cp['raw'] == []
+
+    extra = DataFrame(
+        {'unused': np.arange(float(seed_end), float(total))},
+        index=list(range(seed_end, total)),
+    )
+
+    # 1. Direct slice + append.
+    direct = tail.copy()
+    direct.append(extra)
+    assert_exact(direct[cmd].to_numpy(), want)
+
+    # 2. Pickle round-trip + append.
+    restored = pickle.loads(pickle.dumps(tail))
+    restored.append(extra)
+    assert_exact(restored[cmd].to_numpy(), want)
+
+    # 3. Mutating an unrelated column on the slice, reading, then appending still replays cleanly.
+    mutated = tail.copy()
+    mutated.iloc[0, 0] = -1.0
+    assert_exact(mutated[cmd].to_numpy(), want[:1])
+    mutated.append(extra)
+    assert_exact(mutated[cmd].to_numpy(), want)
+
+    # 4. Wrapping the slice in a windowed frame and appending across compaction.
+    if matype == 1 and offset == 0:
+        win = DataFrame(tail, window=10, max_lookback=[cmd])
+        win.append(extra)
+        assert_exact(win[cmd].to_numpy(), want[-10:])
+

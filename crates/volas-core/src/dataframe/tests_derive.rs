@@ -16,7 +16,7 @@ impl Replay for Replayed {
 
     fn boundary(&self, frame: &DataFrame, _: &str, start: usize) -> Option<Checkpoint> {
         let row = (frame.origin() + start).checked_sub(1)?;
-        Some(Checkpoint { at: row, state: Some(vec![row as f64].into()), raw: vec![] })
+        Some(Checkpoint::with_state(row, vec![row as f64]))
     }
 }
 
@@ -45,7 +45,7 @@ fn meta(df: &DataFrame, name: &str) -> ComputedMeta {
 /// The lead's rows of column `name` (missing where it does not hold it).
 fn lead_of(df: &DataFrame, name: &str) -> Vec<f64> {
     let n = df.lead_rows();
-    df.led(&df.select(&[name.to_string()]).unwrap(), n).column(name).unwrap().to_f64_vec().unwrap()[..n].to_vec()
+    df.led(&df.select(&[name.to_string()]).unwrap(), n).unwrap().column(name).unwrap().to_f64_vec().unwrap()[..n].to_vec()
 }
 
 fn lead(df: &DataFrame) -> Vec<f64> {
@@ -58,7 +58,7 @@ fn a_multi_column_float_lead_keeps_copied_history_after_writes_and_drops() {
     for rows in [0, 5] {
         let mut df = frame(100);
         df.set_column("open", Column::f64((0..100).map(|i| 1000.0 + i as f64).collect())).unwrap();
-        df.set_computed_checkpoint("ema", Ok(Checkpoint { at: 89, state: Some(vec![89.0].into()), raw: vec![] }));
+        df.set_computed_checkpoint("ema", Ok(Checkpoint::with_state(89, vec![89.0])));
         let mut tail = df.rows(90, 90 + rows, &NoReplay).unwrap();
         assert_eq!(tail.height(), rows);
         assert_eq!(tail.lead_rows(), 3);
@@ -181,7 +181,7 @@ fn a_tail_keeps_every_cached_column_with_its_states_and_lead() {
     // is among them
     assert_eq!(lead(&tail), vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     assert_eq!(tail.lead_rows(), 7);
-    assert_eq!(tail.led(&tail, 4).origin(), 3);
+    assert_eq!(tail.led(&tail, 4).unwrap().origin(), 3);
     assert!(lead_of(&tail, "ma").iter().all(|v| v.is_nan())); // data rows only
     // a one-row tail keeps no state before its only row
     let one = df.rows(9, 10, &NoReplay).unwrap();
@@ -203,7 +203,7 @@ fn a_recursion_without_a_state_keeps_its_whole_history() {
     assert_eq!(stale.rows(8, 10, &NoReplay).unwrap().lead_rows(), 8);
     // a recursion replayed from a checkpoint needs only its reach before the rows
     let mut kept = frame(10);
-    kept.set_computed_checkpoint("ema", Ok(Checkpoint { at: 7, state: Some(vec![7.0].into()), raw: vec![] }));
+    kept.set_computed_checkpoint("ema", Ok(Checkpoint::with_state(7, vec![7.0])));
     kept.invalidate_computed_on_write("close");
     assert_eq!(kept.rows(8, 10, &NoReplay).unwrap().lead_rows(), 3);
 }
@@ -219,7 +219,7 @@ fn a_lead_keeps_its_history_whatever_dtype_a_column_takes() {
     for col in [Column::i64(vec![7, 8, 9]), Column::f32(vec![7.5, 8.5, 9.5])] {
         let mut written = tail.clone();
         written.set_column("close", col).unwrap();
-        let led = written.led(&written.select(&["close".to_string()]).unwrap(), 3);
+        let led = written.led(&written.select(&["close".to_string()]).unwrap(), 3).unwrap();
         let close = led.column("close").unwrap();
         assert_eq!((close.dtype(), close.to_f64_vec().unwrap()[0]), (crate::DType::F64, 4.123456789));
     }
@@ -238,7 +238,7 @@ fn a_lead_shrinks_with_the_columns_that_read_it() {
     df.set_column("kcw", Column::f64(vec![0.0; 100])).unwrap();
     df.set_computed("kcw", std::sync::Arc::new(()), Reach { lookback: 1, resume: 0, continuation: 1, history: History::Carried }).unwrap();
     // ema replays from its checkpoint at row 89, which the tail holds the row after
-    df.set_computed_checkpoint("ema", Ok(Checkpoint { at: 89, state: Some(vec![89.0].into()), raw: vec![] }));
+    df.set_computed_checkpoint("ema", Ok(Checkpoint::with_state(89, vec![89.0])));
     let tail = df.rows(90, 100, &NoReplay).unwrap();
     assert_eq!(tail.lead_rows(), 90);
     // a column removal keeps the others cached, its lead trimmed to what they read
@@ -280,7 +280,7 @@ fn anchors_follow_the_rows_and_a_write_drops_them() {
     let mut df = frame(10);
     let anchors = df.computed_anchors("ema").unwrap();
     for at in [2, 5, 8, 5] {
-        anchors.keep(Checkpoint { at, state: Some(vec![at as f64].into()), raw: vec![] });
+        anchors.keep(Checkpoint::with_state(at, vec![at as f64]));
     }
     assert_eq!(anchors.len(), 3);
     assert_eq!(anchors.nearest(6).map(|cp| cp.at), Some(5));
@@ -295,7 +295,7 @@ fn anchors_follow_the_rows_and_a_write_drops_them() {
     // A selection owns its reachable anchors independently; a publication cannot
     // make the other frame retain new history, including future publications.
     for at in [6, 8] {
-        shared.keep(Checkpoint { at, state: None, raw: vec![] });
+        shared.keep(Checkpoint::with_raw(at, 0, vec![]));
     }
     assert_eq!((anchors.len(), shared.len()), (3, 3));
     df.invalidate_computed_on_write("close");
@@ -363,22 +363,22 @@ fn the_led_frame_puts_the_lead_rows_before_row_0() {
     let df = frame(10);
     let tail = df.rows(7, 10, &NoReplay).unwrap();
     let data = tail.select(&["close".to_string()]).unwrap();
-    let led = tail.led(&data, 2);
+    let led = tail.led(&data, 2).unwrap();
     assert_eq!((led.origin(), led.height()), (5, 5));
     assert_eq!(led.column("close").unwrap().to_f64_vec().unwrap(), vec![5.0, 6.0, 7.0, 8.0, 9.0]);
     // more than it holds: all of it; a column it does not hold is missing
-    let led = tail.led(&tail, 9);
+    let led = tail.led(&tail, 9).unwrap();
     assert_eq!(led.height(), 10);
     assert!(led.column("ma").unwrap().to_f64_vec().unwrap()[0].is_nan());
     // a frame without a lead is itself
-    assert!(df.led(&df, 3).equals(&df));
+    assert!(df.led(&df, 3).unwrap().equals(&df));
     assert_eq!(df.lead_rows(), 0);
 }
 
 #[test]
 fn checkpoints_follow_the_rows_they_cover() {
     let mut df = frame(10);
-    let cp = Checkpoint { at: 4, state: Some(vec![4.0].into()), raw: vec![] };
+    let cp = Checkpoint::with_state(4, vec![4.0]);
     df.set_computed_checkpoint("ema", Ok(cp.clone()));
     df.set_computed_pending("ema", Some(Checkpoint { at: 7, ..cp.clone() }));
     let kept = df.rows(5, 10, &NoReplay).unwrap();
@@ -407,13 +407,13 @@ fn a_selection_keeps_the_nearest_point_of_a_history_within_the_anchor_spacing() 
     assert_eq!(df.rows(first, n, &NoReplay).unwrap().computed_checkpoint("ema"), None);
     // an anchor within it is kept, the rows after it in the lead
     let at = ANCHOR_SPACING - 1;
-    df.computed_anchors("ema").unwrap().keep(Checkpoint { at, state: Some(vec![at as f64].into()), raw: vec![] });
+    df.computed_anchors("ema").unwrap().keep(Checkpoint::with_state(at, vec![at as f64]));
     let near = df.rows(first, n, &NoReplay).unwrap();
     assert_eq!(near.computed_checkpoint("ema").map(|cp| cp.at), Some(at));
     assert_eq!(near.lead_rows(), first - at - 1);
     // a checkpoint later than the anchor is the nearer
     let mut own = df.clone();
-    own.set_computed_checkpoint("ema", Ok(Checkpoint { at: first - 3, state: None, raw: vec![] }));
+    own.set_computed_checkpoint("ema", Ok(Checkpoint::with_raw(first - 3, 0, vec![])));
     let nearer = own.rows(first, n, &NoReplay).unwrap();
     assert_eq!(nearer.computed_checkpoint("ema").map(|cp| cp.at), Some(first - 3));
     assert_eq!(nearer.lead_rows(), 3);
@@ -552,7 +552,7 @@ fn a_selection_of_an_anchored_history_replays_no_boundary() {
     let anchors = df.computed_anchors("ema").unwrap();
     for k in 1..3 {
         let at = k * ANCHOR_SPACING - 1;
-        anchors.keep(Checkpoint { at, state: Some(vec![at as f64].into()), raw: vec![] });
+        anchors.keep(Checkpoint::with_state(at, vec![at as f64]));
     }
     let counting = Counting(std::cell::Cell::new(0));
     for (start, end) in [(n - 100, n), (2 * ANCHOR_SPACING, n), (ANCHOR_SPACING + 5, n), (ANCHOR_SPACING + 9, n - 9)] {
@@ -578,7 +578,7 @@ fn an_integer_replacement_must_share_a_lossless_dtype_with_its_float_lead() {
     assert_eq!(tail.computed_resume_state("ema"), before.computed_resume_state("ema"));
     // Sparse exact integers outside the contiguous math domain remain valid storage.
     tail.set_column("close", Column::i64(vec![1 << 60, -(1 << 60)])).unwrap();
-    let joined = tail.led(&tail, tail.lead_rows());
+    let joined = tail.led(&tail, tail.lead_rows()).unwrap();
     assert_eq!(joined.column("close").unwrap().get_f64(joined.height() - 2), (1u64 << 60) as f64);
     // A missing integer payload cannot make a lossless join fail.
     source.set_column("close", Column::f32(vec![0.0, 1.0, 2.0, 3.0])).unwrap();
@@ -586,7 +586,7 @@ fn an_integer_replacement_must_share_a_lossless_dtype_with_its_float_lead() {
     let values = Column { data: ColumnData::I64(crate::buffer::Buffer::from(vec![(1 << 53) + 1, 7]),
         crate::validity::Validity::from_bitmap(crate::validity::Bitmap::from_valid_iter(2, [false, true]))) };
     narrow.set_column("close", values).unwrap();
-    let joined = narrow.led(&narrow, narrow.lead_rows());
+    let joined = narrow.led(&narrow, narrow.lead_rows()).unwrap();
     assert!(joined.column("close").unwrap().get_f64(joined.height() - 2).is_nan());
 }
 
@@ -607,7 +607,7 @@ fn incoming_integer_rows_and_cells_must_remain_lossless_with_the_lead() {
     assert!(tail.equals(&before));
     let exact = DataFrame::new(vec!["close".into()], vec![Column::i64(vec![1 << 60])], None).unwrap();
     tail.append(&exact).unwrap();
-    assert_eq!(tail.led(&tail, tail.lead_rows()).height(), tail.height() + tail.lead_rows());
+    assert_eq!(tail.led(&tail, tail.lead_rows()).unwrap().height(), tail.height() + tail.lead_rows());
 }
 
 #[test]
@@ -711,7 +711,7 @@ fn shared_stale_snapshots_match_owned_snapshots_and_survive_refresh_writes() {
 
 #[test]
 fn a_regular_batch_appends_to_sparse_history_without_replacing_existing_points() {
-    let point = |at, value| Checkpoint { at, state: Some(vec![value].into()), raw: vec![] };
+    let point = |at, value| Checkpoint::with_state(at, vec![value]);
     let anchors = Anchors::default();
     anchors.keep_all(vec![point(10, 1.0), point(20, 2.0)]);
     anchors.keep_all(vec![point(511, 3.0), point(1023, 4.0)]);
@@ -739,7 +739,7 @@ fn interleaved_raw_float_history_preserves_known_clean_facts_and_independent_ran
     assert_eq!(copied.lead_rows(), 20);
     assert_eq!(copied.column("raw_a").unwrap().known_has_nan(), Some(false));
     let input = copied.select(&["raw_a".into(), "raw_b".into()]).unwrap();
-    let led = copied.led(&input, 20);
+    let led = copied.led(&input, 20).unwrap();
     assert_eq!(led.column("raw_a").unwrap().as_f64().unwrap()[10].to_bits(), (-0.0f64).to_bits());
     assert_eq!(led.column("raw_a").unwrap().known_has_nan(), Some(false));
     assert_eq!(led.column("raw_b").unwrap().known_has_nan(), Some(false));
@@ -759,7 +759,7 @@ fn exact_integer_folds_with_float_history_succeed_and_inexact_folds_are_atomic()
     let ops = [(0, 0, crate::CombineOp::Sum)];
     tail.fold_forming_row(0, &bar, 0, &ops, true).unwrap();
     assert_eq!(tail.column("close").unwrap().get_i64(0), 13);
-    assert_eq!(tail.led(&tail, tail.lead_rows()).column("close").unwrap().get_f64(tail.lead_rows()), 13.0);
+    assert_eq!(tail.led(&tail, tail.lead_rows()).unwrap().column("close").unwrap().get_f64(tail.lead_rows()), 13.0);
     let before = tail.clone();
     let bad = DataFrame::new(vec!["close".into()], vec![Column::i64(vec![1 << 53])], None).unwrap();
     assert!(matches!(tail.fold_forming_row(0, &bad, 0, &ops, true), Err(VolasError::DType(_))));
@@ -772,7 +772,7 @@ fn a_checkpoint_lead_keeps_raw_operands_but_does_not_duplicate_carried_tails() {
     source.set_computed("ema", std::sync::Arc::new(()), Reach {
         lookback: 40, resume: 7, continuation: 40, history: History::Carried,
     }).unwrap();
-    source.set_computed_checkpoint("ema", Ok(Checkpoint { at: 79, state: Some(vec![79.0].into()), raw: vec![] }));
+    source.set_computed_checkpoint("ema", Ok(Checkpoint::with_state(79, vec![79.0])));
     let tail = source.rows(90, 100, &NoReplay).unwrap();
     // Raw rows 73..80 feed its stateless operands; 80..90 advance from the checkpoint.
     assert_eq!(lead(&tail), (73..90).map(f64::from).collect::<Vec<_>>());
@@ -782,7 +782,7 @@ fn a_checkpoint_lead_keeps_raw_operands_but_does_not_duplicate_carried_tails() {
 
 #[test]
 fn nearest_anchor_predicts_the_regular_grid_and_checks_sparse_or_irregular_rows() {
-    let checkpoint = |at| Checkpoint { at, state: Some(vec![at as f64].into()), raw: vec![] };
+    let checkpoint = |at| Checkpoint::with_state(at, vec![at as f64]);
     for rows in [vec![511, 1023, 1535], vec![511, 1535], vec![511, 515, 1023]] {
         let anchors = Anchors::default();
         for &at in &rows { anchors.keep(checkpoint(at)); }
@@ -795,7 +795,7 @@ fn nearest_anchor_predicts_the_regular_grid_and_checks_sparse_or_irregular_rows(
 
 #[test]
 fn dense_anchor_bounds_survive_duplicates_batches_and_selection_limits() {
-    let cp = |at, value| Checkpoint { at, state: Some(vec![value].into()), raw: vec![] };
+    let cp = |at, value| Checkpoint::with_state(at, vec![value]);
     let anchors = Anchors::default();
     anchors.keep_all(vec![cp(1023, 1.0), cp(1535, 2.0)]);
     anchors.keep(cp(1535, 9.0)); // old point wins; the grid remains intact
@@ -819,18 +819,18 @@ fn dense_anchor_bounds_survive_duplicates_batches_and_selection_limits() {
 #[test]
 fn a_retained_batch_point_can_seed_another_grid_and_survive_sparse_conversion() {
     let source = Anchors::default();
-    source.keep_all((1..=4).map(|k| Checkpoint { at: k * 512 - 1, state: Some(vec![k as f64].into()), raw: vec![] }).collect());
+    source.keep_all((1..=4).map(|k| Checkpoint::with_state(k * 512 - 1, vec![k as f64])).collect());
     let borrowed = source.nearest(1023).unwrap();
     let target = Anchors::default();
     target.keep(borrowed);
-    target.keep(Checkpoint { at: 1535, state: Some(vec![5.0].into()), raw: vec![] });
-    target.keep_all(vec![Checkpoint { at: 2047, state: Some(vec![6.0].into()), raw: vec![] }]);
+    target.keep(Checkpoint::with_state(1535, vec![5.0]));
+    target.keep_all(vec![Checkpoint::with_state(2047, vec![6.0])]);
     assert_eq!(target.nearest(1023).unwrap().state, Some(vec![2.0].into()));
     let retained = target.nearest(2047).unwrap();
     // Overlap preserves the existing point while an off-grid insertion switches
     // to sparse order. Previously returned points retain their immutable bank.
-    target.keep_all(vec![Checkpoint { at: 1535, state: Some(vec![99.0].into()), raw: vec![] },
-        Checkpoint { at: 1600, state: Some(vec![7.0].into()), raw: vec![] }]);
+    target.keep_all(vec![Checkpoint::with_state(1535, vec![99.0]),
+        Checkpoint::with_state(1600, vec![7.0])]);
     assert_eq!(target.nearest(1535).unwrap().state, Some(vec![5.0].into()));
     assert_eq!(target.nearest(1700).unwrap().at, 1600);
     drop(source);
@@ -840,7 +840,7 @@ fn a_retained_batch_point_can_seed_another_grid_and_survive_sparse_conversion() 
 
 #[test]
 fn shared_checkpoint_row_metadata_matches_its_opaque_payload_across_owners() {
-    let point = |at: usize| Checkpoint { at, state: Some(vec![at as f64].into()), raw: vec![] };
+    let point = |at: usize| Checkpoint::with_state(at, vec![at as f64]);
     let single = CheckpointRef::from(point(17));
     let mut external = Arc::new(point(19));
     let shared = CheckpointRef::from(Arc::clone(&external));
@@ -870,7 +870,7 @@ fn shared_checkpoint_row_metadata_matches_its_opaque_payload_across_owners() {
 
 #[test]
 fn irregular_anchor_batches_append_and_overlapping_grid_batches_keep_existing_values() {
-    let point = |at, value| Checkpoint { at, state: Some(vec![value].into()), raw: vec![] };
+    let point = |at, value| Checkpoint::with_state(at, vec![value]);
     let irregular = Anchors::default();
     irregular.keep_all(vec![point(10, 1.0), point(20, 2.0)]);
     irregular.keep_all(vec![point(30, 3.0), point(40, 4.0)]);
@@ -898,7 +898,7 @@ fn an_integer_history_keeps_native_integer_folds_outside_float_precision() {
     let bar = DataFrame::new(vec!["volume".into()], vec![Column::i64(vec![1 << 53])], None).unwrap();
     tail.fold_forming_row(0, &bar, 0, &[(0, 0, crate::CombineOp::Sum)], true).unwrap();
     assert_eq!(tail.column("volume").unwrap().get_i64(0), (1 << 53) + 3);
-    let joined = tail.led(&tail, tail.lead_rows());
+    let joined = tail.led(&tail, tail.lead_rows()).unwrap();
     assert_eq!(joined.column("volume").unwrap().dtype(), crate::DType::I64);
     assert_eq!(joined.column("volume").unwrap().get_i64(tail.lead_rows()), (1 << 53) + 3);
 }
@@ -918,7 +918,7 @@ fn replacing_a_row_ignores_supplied_cached_values_and_invalidates_their_cursor()
 
 #[test]
 fn batch_anchors_keep_sorted_sparse_and_duplicate_points_with_the_same_owner() {
-    let cp = |at, value| Checkpoint { at, state: Some(vec![value].into()), raw: vec![] };
+    let cp = |at, value| Checkpoint::with_state(at, vec![value]);
     let anchors = Anchors::default();
     anchors.keep_all(vec![cp(511, 1.0), cp(1023, 2.0)]);
     anchors.keep_all(vec![cp(1535, 3.0), cp(2047, 4.0)]);
@@ -943,8 +943,8 @@ fn batch_anchors_keep_sorted_sparse_and_duplicate_points_with_the_same_owner() {
 #[test]
 fn batch_checkpoint_references_share_the_pool_and_keep_it_alive() {
     let anchors = Anchors::default();
-    anchors.keep_all(vec![Checkpoint { at: 511, state: Some(vec![1.0].into()), raw: vec![] },
-        Checkpoint { at: 1023, state: Some(vec![2.0].into()), raw: vec![] }]);
+    anchors.keep_all(vec![Checkpoint::with_state(511, vec![1.0]),
+        Checkpoint::with_state(1023, vec![2.0])]);
     let selected = anchors.nearest(600).unwrap();
     assert_eq!(std::ops::Deref::deref(&selected) as *const Checkpoint,
         std::ops::Deref::deref(&anchors.nearest(600).unwrap()) as *const Checkpoint);
@@ -953,17 +953,17 @@ fn batch_checkpoint_references_share_the_pool_and_keep_it_alive() {
     assert_eq!(selected, clone);
     assert!(format!("{clone:?}").contains("511"));
     assert_eq!(clone.into_owned().state, Some(vec![1.0].into()));
-    let cp = Arc::new(Checkpoint { at: 7, state: None, raw: vec![] });
+    let cp = Arc::new(Checkpoint::with_raw(7, 0, vec![]));
     let borrowed = CheckpointRef::from(Arc::clone(&cp));
     assert_eq!(borrowed.at, cp.at);
     assert_eq!(CheckpointRef::from(cp).into_owned().at, 7);
-    let one = CheckpointRef::from(Checkpoint { at: 8, state: None, raw: vec![] });
+    let one = CheckpointRef::from(Checkpoint::with_raw(8, 0, vec![]));
     let one_alias = one.clone();
     assert_eq!(one.into_owned().at, 8); // shared single-point owner
     assert_eq!(one_alias.into_owned().at, 8); // uniquely owned single point
     let pool = Anchors::default();
-    pool.keep_all(vec![Checkpoint { at: 511, state: Some(vec![3.0].into()), raw: vec![] },
-        Checkpoint { at: 1023, state: Some(vec![4.0].into()), raw: vec![] }]);
+    pool.keep_all(vec![Checkpoint::with_state(511, vec![3.0]),
+        Checkpoint::with_state(1023, vec![4.0])]);
     let sole_point = pool.nearest(1023).unwrap();
     drop(pool);
     assert_eq!(sole_point.into_owned().state, Some(vec![4.0].into())); // unique batch owner
@@ -988,7 +988,7 @@ fn public_projection_owns_coordinates_but_internal_data_view_keeps_them() {
 #[test]
 fn reusing_a_dropped_label_keeps_the_compacted_recursive_checkpoint() {
     let mut target = frame(10);
-    target.set_computed_checkpoint("ema", Ok(Checkpoint { at: 3, state: Some(vec![3.].into()), raw: vec![] }));
+    target.set_computed_checkpoint("ema", Ok(Checkpoint::with_state(3, vec![3.])));
     let rows = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![100., 101.])],
         Some(Index::new(None, crate::IndexKind::Int64(vec![1, 11].into())).unwrap())).unwrap();
     target.append_retaining(&rows, Retained { from: 4, shown: 6 }, &Replayed).unwrap();

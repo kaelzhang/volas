@@ -116,11 +116,12 @@ mod tests {
         let (values, _, _) = super::super::history::replay_live(&df, &node, &points[1], df.height(), df.origin()).unwrap();
         assert_eq!(values.to_f64_vec().unwrap(), column.to_f64_vec().unwrap()[1024..]);
 
-        let raw = volas_core::Checkpoint {
-            at: 1023, state: None,
-            raw: ["close", "p"].into_iter()
+        let raw = volas_core::Checkpoint::with_raw(
+            1023,
+            1024,
+            ["close", "p"].into_iter()
                 .map(|name| (name.into(), df.column(name).unwrap().slice(0, 1024).unwrap())).collect(),
-        };
+        );
         let (_, next) = super::super::history::replay(&df, &node, &raw, 1100, df.origin()).unwrap();
         let (values, _) = super::super::history::replay(&df, &node, &next, df.height(), df.origin()).unwrap();
         assert_eq!(values.to_f64_vec().unwrap(), column.to_f64_vec().unwrap()[1100..]);

@@ -19,6 +19,41 @@ use crate::seeded_hash::SeededHashMap;
 
 use super::{ComputedMeta, DataFrame, History};
 
+/// Incremental lossless-join compatibility across every historical segment of one
+/// data column (visible rows, lead rows, and every retained raw warm-up checkpoint).
+pub(super) struct HistoryCompat<'a> {
+    dtype: crate::DType,
+    unchecked_i64: Vec<&'a Column>,
+}
+
+impl<'a> HistoryCompat<'a> {
+    pub(super) fn of(column: &'a Column) -> Self {
+        let mut unchecked_i64 = Vec::new();
+        if column.dtype() == crate::DType::I64 {
+            unchecked_i64.push(column);
+        }
+        Self { dtype: column.dtype(), unchecked_i64 }
+    }
+
+    pub(super) fn admit(&mut self, column: &'a Column) -> Result<()> {
+        let next = Column::history_join_dtype(self.dtype, column.dtype())?;
+        if next == crate::DType::F64 {
+            for prev in self.unchecked_i64.drain(..) {
+                if let Some(value) = prev.inexact_i64_for_float(0, prev.len()) {
+                    return Err(VolasError::DType(format!("{value} is not exactly representable as F64")));
+                }
+            }
+            if let Some(value) = column.inexact_i64_for_float(0, column.len()) {
+                return Err(VolasError::DType(format!("{value} is not exactly representable as F64")));
+            }
+        } else if column.dtype() == crate::DType::I64 {
+            self.unchecked_i64.push(column);
+        }
+        self.dtype = next;
+        Ok(())
+    }
+}
+
 /// The rows `[from, to)` of the data columns of a frame's schema — the schema of the
 /// frame it was taken for (`name_to_idx`, shared with it), one column per name,
 /// `None` for a cached column's — whose row `to` would be the frame's row 0. A lead that
@@ -84,10 +119,10 @@ impl Lead {
     /// them (in the dtype they had), or `n` missing cells of `dtype` when it does not
     /// hold the column (one added after it: no column whose history starts before the
     /// frame reads it).
-    fn tail(&self, name: &str, n: usize, dtype: crate::DType) -> Column {
+    fn tail(&self, name: &str, n: usize, dtype: crate::DType) -> Result<Column> {
         match self.column(name) {
-            Some(c) => c.slice(self.to - n, self.to).expect("admitted lead column"),
-            None => Column::na_of(dtype, n),
+            Some(c) => c.slice(self.to - n, self.to),
+            None => Ok(Column::na_of(dtype, n)),
         }
     }
 
@@ -275,14 +310,12 @@ impl DataFrame {
                 }
                 let own_rows = col.slice(start - own, start)?;
                 let with_lead = match &self.lead {
-                    Some(lead) if older > 0 => lead.tail(&self.names[i], older, col.dtype()).join_lossless(&own_rows)
-                        .expect("checked when the column was written"),
+                    Some(lead) if older > 0 => lead.tail(&self.names[i], older, col.dtype())?.join_lossless(&own_rows)?,
                     _ => own_rows,
                 };
                 Ok(Some(if raw_older > 0 {
-                    self.raw_checkpoint_prefix(&self.names[i], before_held - raw_older, before_held, with_lead.dtype())
-                        .join_lossless(&with_lead)
-                        .expect("checked when the column was written")
+                    self.raw_checkpoint_prefix(&self.names[i], before_held - raw_older, before_held, with_lead.dtype())?
+                        .join_lossless(&with_lead)?
                 } else {
                     with_lead
                 }))
@@ -362,7 +395,7 @@ impl DataFrame {
             return Ok(());
         }
         self.check_lead_values(name, col, 0, col.len())?;
-        lead.tail(name, lead.len(), col.dtype()).check_join_lossless(col).map_err(|e| {
+        lead.tail(name, lead.len(), col.dtype())?.check_join_lossless(col).map_err(|e| {
             VolasError::DType(format!(
                 "cannot replace column \"{name}\" with {} values: this frame's cached columns read \
                  its rows before the frame's first row, which hold {} values ({e})",
@@ -396,11 +429,8 @@ impl DataFrame {
         self.computed
             .values()
             .filter_map(|m| m.checkpoint.as_ref())
-            .filter(|cp| cp.state.is_none())
             .filter_map(|cp| {
-                let raw_len = cp.raw.first()?.1.len();
-                let raw_end = cp.at + 1;
-                let raw_start = raw_end.checked_sub(raw_len)?;
+                let (raw_start, raw_end) = cp.raw_span()?;
                 (raw_end >= before_held && raw_start < before_held)
                     .then(|| (before_held - raw_start).min(missing))
             })
@@ -409,32 +439,31 @@ impl DataFrame {
     }
 
     #[cold]
-    fn raw_checkpoint_prefix(&self, name: &str, need_from: usize, before_held: usize, dtype: crate::DType) -> Column {
+    fn raw_checkpoint_prefix(&self, name: &str, need_from: usize, before_held: usize, dtype: crate::DType) -> Result<Column> {
         let best = self
             .computed
             .values()
             .filter_map(|m| m.checkpoint.as_ref())
-            .filter(|cp| cp.state.is_none())
             .filter_map(|cp| {
+                let (raw_start, raw_end) = cp.raw_span()?;
                 let (_, held) = cp.raw.iter().find(|(input, _)| input == name)?;
-                let raw_end = cp.at + 1;
-                let raw_start = raw_end.checked_sub(held.len())?;
-                (raw_end >= before_held && raw_start < before_held).then_some((raw_start, held))
+                (raw_end >= before_held && raw_start < before_held && held.len() == cp.raw_rows)
+                    .then_some((raw_start, held))
             })
             .min_by_key(|&(raw_start, _)| raw_start);
         match best {
             Some((raw_start, held)) => {
                 let take_from = need_from.max(raw_start);
-                let tail = held.slice(take_from - raw_start, before_held - raw_start).expect("admitted checkpoint column");
+                let tail = held.slice(take_from - raw_start, before_held - raw_start)?;
                 if take_from > need_from {
                     let mut padded = Column::na_of(tail.dtype(), take_from - need_from);
-                    padded.append(&tail).expect("same dtype");
-                    padded
+                    padded.append(&tail)?;
+                    Ok(padded)
                 } else {
-                    tail
+                    Ok(tail)
                 }
             }
-            None => Column::na_of(dtype, before_held - need_from),
+            None => Ok(Column::na_of(dtype, before_held - need_from)),
         }
     }
 
@@ -449,21 +478,21 @@ impl DataFrame {
     /// over, its row 0 at the absolute position of the first lead row it takes. A column
     /// the lead does not hold is missing on its rows; one whose dtype changed reads in the
     /// lossless common dtype. Its labels are positions (no computation reads labels).
-    pub fn led(&self, frame: &DataFrame, rows: usize) -> DataFrame {
+    pub fn led(&self, frame: &DataFrame, rows: usize) -> Result<DataFrame> {
         let Some(lead) = self.lead.as_ref().filter(|_| rows > 0) else {
-            return frame.clone();
+            return Ok(frame.clone());
         };
         let take = rows.min(lead.len());
+        let origin = frame.origin.checked_sub(take).ok_or_else(|| {
+            VolasError::Shape(format!("lead of {take} rows exceeds origin {}", frame.origin))
+        })?;
         let columns = frame
             .names
             .iter()
             .zip(&frame.columns)
-            .map(|(name, col)| lead.tail(name, take, col.dtype()).join_lossless(col).expect("checked when the column was written"))
-            .collect();
-        DataFrame::new(frame.names.to_vec(), columns, None)
-            .expect("equal-length columns")
-            .with_origin(frame.origin - take)
-            .expect("the lead extends only the start of the frame")
+            .map(|(name, col)| lead.tail(name, take, col.dtype())?.join_lossless(col))
+            .collect::<Result<Vec<_>>>()?;
+        DataFrame::from_columns(frame.names.to_vec(), columns, frame.height + take)?.with_origin(origin)
     }
 }
 

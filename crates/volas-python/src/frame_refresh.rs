@@ -152,7 +152,7 @@ impl PyDataFrame {
             if let Some(rows) = rows {
                 // Other cached columns may retain an older lead. This column's
                 // computation starts at `since`; earlier rows must never warm it up.
-                let led = self.inner.led(&self.inner, rows.min(origin - since));
+                let led = self.inner.led(&self.inner, rows.min(origin - since)).map_err(pyerr)?;
                 return self.refresh_led(
                     name,
                     node,
@@ -525,8 +525,10 @@ impl PyDataFrame {
         // over the frame's lead too, when it keeps one: an operand of the recursion reads
         // the rows before row 0 (a checkpoint at a selection's boundary replays from row 0)
         let base = &self.inner;
-        let led =
-            (self.inner.lead_rows() > 0).then(|| self.inner.led(base, self.inner.lead_rows()));
+        let led = (self.inner.lead_rows() > 0)
+            .then(|| self.inner.led(base, self.inner.lead_rows()))
+            .transpose()
+            .map_err(pyerr)?;
         let df = led.as_ref().unwrap_or(base);
         let off = df.height() - height;
         // an input the directive cannot read (an int64 past 2^53) is its own error — in the

@@ -17,7 +17,7 @@ fn frame(rows: usize) -> DataFrame {
 }
 
 fn checkpoint(at: usize) -> Checkpoint {
-    Checkpoint { at, state: Some(vec![at as f64].into()), raw: vec![("close".into(), Column::f64(vec![1.0, 2.0]))] }
+    Checkpoint { at, state: Some(vec![at as f64].into()), raw_rows: 2, raw: vec![("close".into(), Column::f64(vec![1.0, 2.0]))] }
 }
 
 #[test]
@@ -355,15 +355,16 @@ fn rewriting_a_cached_column_from_row_zero_restarts_its_first_present_position()
     assert_eq!(continuation.computed[0].first_present, Some(3));
 }
 
+struct StateAt;
+impl Replay for StateAt {
+    fn boundary(&self, frame: &DataFrame, _name: &str, start: usize) -> Option<Checkpoint> {
+        Some(Checkpoint::with_state(frame.origin() + start - 1, vec![1.0]))
+    }
+    fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> Option<(Vec<f64>, Option<Vec<f64>>)> { None }
+}
+
 #[test]
 fn advancing_past_a_raw_checkpoint_retains_its_prefix_in_the_new_lead() {
-    struct StateAt;
-    impl Replay for StateAt {
-        fn boundary(&self, frame: &DataFrame, _name: &str, start: usize) -> Option<Checkpoint> {
-            Some(Checkpoint { at: frame.origin() + start - 1, state: Some(vec![1.0].into()), raw: vec![] })
-        }
-        fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> Option<(Vec<f64>, Option<Vec<f64>>)> { None }
-    }
 
     let mut frame = DataFrame::new(
         vec!["close".into(), "short".into(), "extra".into()],
@@ -379,13 +380,13 @@ fn advancing_past_a_raw_checkpoint_retains_its_prefix_in_the_new_lead() {
     frame.set_computed_column("part", Column::f64(vec![0.0; 580]), std::sync::Arc::new(()), reach).unwrap();
     let mut carried = frame.continuation();
     carried.computed[0].since = 0;
-    carried.computed[0].checkpoint = Some(Checkpoint {
-        at: 549, state: None, raw: vec![("close".into(), Column::i64((0..550).collect()))],
-    });
+    carried.computed[0].checkpoint = Some(Checkpoint::with_raw(
+        549, 550, vec![("close".into(), Column::i64((0..550).collect()))],
+    ));
     carried.computed[1].since = 500;
-    carried.computed[1].checkpoint = Some(Checkpoint {
-        at: 549, state: None, raw: vec![("short".into(), Column::i64((500..550).collect()))],
-    });
+    carried.computed[1].checkpoint = Some(Checkpoint::with_raw(
+        549, 50, vec![("short".into(), Column::i64((500..550).collect()))],
+    ));
     let base = DataFrame::new(frame.names().to_vec(), frame.columns().to_vec(), None).unwrap();
     let frame = base.with_continuation(carried, |_| Ok((std::sync::Arc::new(()), reach)), |_, _| true).unwrap();
 
@@ -407,4 +408,55 @@ fn advancing_past_a_raw_checkpoint_retains_its_prefix_in_the_new_lead() {
     let extra_lead = lead_col("extra");
     assert!(extra_lead[..80].iter().all(|v| v.is_nan()));
     assert_eq!(extra_lead[80], 550.0);
+}
+
+#[test]
+fn lead_before_and_led_return_errors_instead_of_panicking_on_mismatched_history() {
+    let inexact = (1_i64 << 53) + 1;
+    let reach = Reach { lookback: 599, resume: 600, continuation: 599, history: History::Carried };
+    let mut frame = DataFrame::new(
+        vec!["close".into()],
+        vec![Column::i64(vec![1; 580])],
+        None,
+    ).unwrap().with_origin(550).unwrap();
+    frame.set_computed_column("full", Column::f64(vec![0.0; 580]), std::sync::Arc::new(()), reach).unwrap();
+    let mut carried = frame.continuation();
+    carried.computed[0].since = 0;
+    carried.lead = vec![("close".into(), Column::i64(vec![inexact; 20]))];
+    let base = DataFrame::new(frame.names().to_vec(), frame.columns().to_vec(), None).unwrap();
+    let mut frame = base.with_continuation(carried, |_| Ok((std::sync::Arc::new(()), reach)), |_, _| true).unwrap();
+    // Inject a mismatched raw checkpoint directly (bypassing with_continuation): lead_before returns Err, never panics.
+    frame.set_computed_checkpoint("full", Ok(Checkpoint::with_raw(
+        529, 530, vec![("close".into(), Column::f64(vec![1.0; 530]))],
+    )));
+    assert!(matches!(frame.rows(520, 580, &StateAt), Err(VolasError::DType(_))));
+
+    // `led` returns Err on insufficient origin or incompatible column, and preserves height on 0-column frames.
+    let zero_origin = DataFrame::new(vec!["close".into()], vec![Column::i64(vec![1])], None).unwrap();
+    assert!(matches!(frame.led(&zero_origin, 5), Err(VolasError::Shape(_))));
+    let str_frame = DataFrame::new(vec!["close".into()], vec![Column::str(vec!["x".into()])], None)
+        .unwrap().with_origin(550).unwrap();
+    assert!(matches!(frame.led(&str_frame, 5), Err(VolasError::DType(_))));
+    let empty_cols = DataFrame::from_columns(vec![], vec![], 3).unwrap().with_origin(550).unwrap();
+    let led_empty = frame.led(&empty_cols, 5).unwrap();
+    assert_eq!((led_empty.origin(), led_empty.height(), led_empty.width()), (545, 8, 0));
+}
+
+#[test]
+fn advancing_past_a_zero_column_raw_checkpoint_retains_its_row_extent() {
+    let reach = Reach { lookback: 599, resume: 600, continuation: 599, history: History::Carried };
+    let mut frame = DataFrame::new(
+        vec!["unused".into()],
+        vec![Column::f64((550..1130).map(|i| i as f64).collect())],
+        None,
+    ).unwrap().with_origin(550).unwrap();
+    frame.set_computed_column("const_chain", Column::f64(vec![0.0; 580]), std::sync::Arc::new(()), reach).unwrap();
+    let mut carried = frame.continuation();
+    carried.computed[0].since = 0;
+    carried.computed[0].checkpoint = Some(Checkpoint::with_raw(549, 550, vec![]));
+    let base = DataFrame::new(frame.names().to_vec(), frame.columns().to_vec(), None).unwrap();
+    let frame = base.with_continuation(carried, |_| Ok((std::sync::Arc::new(()), reach)), |_, _| true).unwrap();
+
+    let sliced = frame.rows(520, 580, &StateAt).unwrap();
+    assert_eq!(sliced.lead_rows(), 600);
 }

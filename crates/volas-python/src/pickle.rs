@@ -33,7 +33,7 @@
 //! - `"origin"`, `"stale_by_write"`, `"lead"` (`[(name, column)]`) and `"computed"` —
 //!   per cached directive column its `name` (the canonical directive, bound again on
 //!   reading), `valid_rows`, `since`, `first_present`, `state` (`(row, words)`),
-//!   `state_before_last`, `checkpoint` (`at`, `state`, `raw`) and `lost`: the core
+//!   `state_before_last`, `checkpoint` (`at`, `state`, `raw_rows`, `raw`) and `lost`: the core
 //!   frame's [`Continuation`];
 //! - `"time_frame"`: `None`, or `label`, `default` / `cumulators` (the aggregators),
 //!   `open` (the open period's fine bars: `names`, `columns`, `index`) and
@@ -217,6 +217,7 @@ fn computed_state<'py>(py: Python<'py>, column: &ComputedContinuation) -> PyResu
             held.set_item("at", point.at)?;
             let point_state = point.state.as_ref().map(|words| from_vec(py, words.to_vec())).transpose()?;
             held.set_item("state", point_state)?;
+            held.set_item("raw_rows", point.raw_rows)?;
             held.set_item("raw", named_columns(py, &point.raw)?)?;
             Some(held)
         }
@@ -344,7 +345,8 @@ impl PyDataFrame {
         let height = frame_plan.height();
         let origin: usize = entry(state, "origin")?.extract()?;
         let stale_by_write: bool = entry(state, "stale_by_write")?.extract()?;
-        let lead_plan = LeadPlan::admit(&entry(state, "lead")?, origin, &data_dtypes, budget)?;
+        let mut history_dtypes = data_dtypes;
+        let lead_plan = LeadPlan::admit(&entry(state, "lead")?, origin, &mut history_dtypes, budget)?;
         let held_end = admit_origin_range(origin, height, !raw_computed.is_empty())?;
         let mut bound = HashMap::with_capacity(raw_computed.len());
         let mut computed_plans = Vec::with_capacity(raw_computed.len());
@@ -352,7 +354,7 @@ impl PyDataFrame {
             let (directive, reach) = rebind(&empty, &name, frame_plan.dtype_of(&name))?;
             let node = directive.downcast_ref::<volas_directive::Ast>().expect("bound by rebind");
             let col = ComputedPlan::admit(
-                &dict, name.clone(), node, height, origin, held_end, &data_dtypes, budget,
+                &dict, name.clone(), node, height, origin, held_end, &mut history_dtypes, budget,
             )?;
             bound.insert(name, (directive, reach));
             computed_plans.push(col);

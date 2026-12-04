@@ -63,7 +63,7 @@ fn a_state_out_of_its_frame_is_declined_never_read_past_its_end() {
                 let run = || {
                     let _ = execute_resume(&frame, &node, &words, CUT, ROWS, 0);
                     let kept = step_keeps_next(&frame, &node, &words);
-                    let cp = volas_core::Checkpoint { at: CUT - 1, state: Some(words.clone().into()), raw: Vec::new() };
+                    let cp = volas_core::Checkpoint::with_state(CUT - 1, words.clone());
                     let _ = replay(&frame, &node, &cp, ROWS, frame.origin());
                     kept
                 };
@@ -139,7 +139,7 @@ fn a_kernel_part_of_another_shape_is_never_read_out_of_bounds() {
                         let run = || {
                             let _ = execute_resume(&data.frame, &node, &words, CUT, ROWS, 0);
                             let kept = step_keeps_next(&data.frame, &node, &words);
-                            let cp = volas_core::Checkpoint { at: CUT - 1, state: Some(words.clone().into()), raw: Vec::new() };
+                            let cp = volas_core::Checkpoint::with_state(CUT - 1, words.clone());
                             let _ = replay(&data.frame, &node, &cp, ROWS, data.frame.origin());
                             kept
                         };

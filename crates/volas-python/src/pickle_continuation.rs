@@ -33,11 +33,6 @@ pub(crate) fn admit_origin_range(origin: usize, height: usize, carried: bool) ->
     Ok(end)
 }
 
-/// Whether two dtypes share a lossless history-join supertype (matches `Column::join_dtype`).
-fn dtypes_joinable(a: DType, b: DType) -> bool {
-    a == b || ((a.is_numeric() || a == DType::Bool) && (b.is_numeric() || b == DType::Bool))
-}
-
 enum StateWordsPlan<'py> {
     Deferred { array: Bound<'py, PyAny>, len: usize },
     Ready(Vec<f64>),
@@ -94,13 +89,15 @@ impl<'py> StateWordsPlan<'py> {
 struct RawPlan<'py>(Vec<(String, ColumnPlan<'py>)>);
 
 impl<'py> RawPlan<'py> {
+    #[allow(clippy::too_many_arguments)]
     fn admit(
         state: &Bound<'py, PyAny>,
         node: &volas_directive::Ast,
         has_state: bool,
+        raw_rows: usize,
         column: &str,
         max_rows: usize,
-        data_dtypes: &HashMap<&str, DType>,
+        history_dtypes: &mut HashMap<&str, DType>,
         budget: &mut PickleBudget,
     ) -> PyResult<Self> {
         let refuse = || {
@@ -110,6 +107,9 @@ impl<'py> RawPlan<'py> {
         };
         let mut items = sequence_iter(state)?;
         if has_state {
+            if raw_rows != 0 {
+                return Err(refuse());
+            }
             return match items.next() {
                 None => Ok(RawPlan(Vec::new())),
                 Some(item) => {
@@ -118,6 +118,9 @@ impl<'py> RawPlan<'py> {
                 }
             };
         }
+        if raw_rows == 0 || raw_rows > max_rows {
+            return Err(refuse());
+        }
         let Some(mut expected) = volas_directive::exec::checkpoint_raw_columns(node) else {
             return Err(refuse());
         };
@@ -125,7 +128,7 @@ impl<'py> RawPlan<'py> {
         let mut pairs = Vec::with_capacity(expected.len());
         for pair in items {
             let (name, col) = pair?.extract::<(String, Bound<'py, PyAny>)>()?;
-            if !expected.remove(&name) || !data_dtypes.contains_key(name.as_str()) {
+            if !expected.remove(&name) || !history_dtypes.contains_key(name.as_str()) {
                 return Err(refuse());
             }
             pairs.push((name, col));
@@ -134,21 +137,21 @@ impl<'py> RawPlan<'py> {
             return Err(refuse());
         }
         // Pass B: admit every column's declared length against the shared budget, then
-        // check row bounds, equal heights and dtype compatibility before copying.
+        // check row bounds, height match with `raw_rows` and dtype compatibility against
+        // the frame and lead before copying.
         let mut planned = Vec::with_capacity(pairs.len());
         for (name, col_obj) in pairs {
             planned.push((name, ColumnPlan::inspect(&col_obj, budget)?));
         }
-        let mut common_len: Option<usize> = None;
         for (name, plan) in &planned {
-            let target_dtype = data_dtypes[name.as_str()];
-            if plan.len() > max_rows
-                || common_len.is_some_and(|n| n != plan.len())
-                || !dtypes_joinable(plan.dtype(), target_dtype)
-            {
+            let target_dtype = history_dtypes[name.as_str()];
+            let Ok(joined) = Column::history_join_dtype(target_dtype, plan.dtype()) else {
+                return Err(refuse());
+            };
+            if plan.len() != raw_rows {
                 return Err(refuse());
             }
-            common_len = Some(plan.len());
+            *history_dtypes.get_mut(name.as_str()).expect("admitted data column") = joined;
         }
         Ok(RawPlan(planned))
     }
@@ -165,14 +168,14 @@ impl<'py> LeadPlan<'py> {
     pub(crate) fn admit(
         state: &Bound<'py, PyAny>,
         origin: usize,
-        data_dtypes: &HashMap<&str, DType>,
+        history_dtypes: &mut HashMap<&str, DType>,
         budget: &mut PickleBudget,
     ) -> PyResult<Self> {
-        let mut seen = HashSet::with_capacity(data_dtypes.len());
+        let mut seen = HashSet::with_capacity(history_dtypes.len());
         let mut planned = Vec::new();
         for pair in sequence_iter(state)? {
             let (name, col_obj) = pair?.extract::<(String, Bound<'py, PyAny>)>()?;
-            if !data_dtypes.contains_key(name.as_str()) || !seen.insert(name.clone()) {
+            if !history_dtypes.contains_key(name.as_str()) || !seen.insert(name.clone()) {
                 return Err(PyValueError::new_err(format!(
                     "the frame's continuation is not its own: rows of \"{name}\" before row 0"
                 )));
@@ -181,7 +184,7 @@ impl<'py> LeadPlan<'py> {
         }
         let mut lead_rows: Option<usize> = None;
         for (name, plan) in &planned {
-            let target_dtype = data_dtypes[name.as_str()];
+            let target_dtype = history_dtypes[name.as_str()];
             match lead_rows {
                 None => {
                     if plan.len() > origin {
@@ -199,12 +202,15 @@ impl<'py> LeadPlan<'py> {
                 }
                 Some(_) => {}
             }
-            if !dtypes_joinable(plan.dtype(), target_dtype) {
-                return Err(PyValueError::new_err(format!(
-                    "the frame's continuation is not its own: \"lead\" rows of \"{name}\": {} and {} values have no common dtype",
-                    plan.dtype(),
-                    target_dtype
-                )));
+            match Column::history_join_dtype(plan.dtype(), target_dtype) {
+                Ok(joined) => {
+                    *history_dtypes.get_mut(name.as_str()).expect("admitted data column") = joined;
+                }
+                Err(error) => {
+                    return Err(PyValueError::new_err(format!(
+                        "the frame's continuation is not its own: \"lead\" rows of \"{name}\": {error}"
+                    )));
+                }
             }
         }
         Ok(LeadPlan(planned))
@@ -218,6 +224,7 @@ impl<'py> LeadPlan<'py> {
 struct CheckpointPlan<'py> {
     at: usize,
     state: Option<StateWordsPlan<'py>>,
+    raw_rows: usize,
     raw: RawPlan<'py>,
 }
 
@@ -242,7 +249,7 @@ impl<'py> ComputedPlan<'py> {
         height: usize,
         origin: usize,
         held_end: usize,
-        data_dtypes: &HashMap<&str, DType>,
+        history_dtypes: &mut HashMap<&str, DType>,
         budget: &mut PickleBudget,
     ) -> PyResult<Self> {
         let refuse = |why: String| {
@@ -297,16 +304,18 @@ impl<'py> ComputedPlan<'py> {
                 let cp_state = (!cp_state_obj.is_none())
                     .then(|| StateWordsPlan::admit(cp_state_obj, node, "checkpoint.state", &name, budget))
                     .transpose()?;
+                let raw_rows: usize = entry(point, "raw_rows")?.extract()?;
                 let raw = RawPlan::admit(
                     &entry(point, "raw")?,
                     node,
                     cp_state.is_some(),
+                    raw_rows,
                     &name,
                     at - since + 1,
-                    data_dtypes,
+                    history_dtypes,
                     budget,
                 )?;
-                Some(CheckpointPlan { at, state: cp_state, raw })
+                Some(CheckpointPlan { at, state: cp_state, raw_rows, raw })
             }
         };
 
@@ -336,7 +345,7 @@ impl<'py> ComputedPlan<'py> {
             .map(|cp| {
                 let state = cp.state.map(StateWordsPlan::materialize).transpose()?.map(StateWords::from);
                 let raw = cp.raw.materialize()?;
-                Ok::<_, PyErr>(Checkpoint { at: cp.at, state, raw })
+                Ok::<_, PyErr>(Checkpoint { at: cp.at, state, raw_rows: cp.raw_rows, raw })
             })
             .transpose()?;
         Ok(ComputedContinuation {

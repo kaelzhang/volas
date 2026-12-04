@@ -163,7 +163,7 @@ impl<'a> History<'a> {
         let kept = self.frame.computed_checkpoint_ref(self.name);
         let rows = match self.frame.lead_rows() {
             0 => std::borrow::Cow::Borrowed(self.df),
-            lead => std::borrow::Cow::Owned(self.frame.led(self.df, lead)),
+            lead => std::borrow::Cow::Owned(self.frame.led(self.df, lead).ok()?),
         };
         if kept.is_none() && self.since < rows.origin() {
             return None;
@@ -345,9 +345,7 @@ mod checkpoint_sharing_tests {
             vec![volas_core::Column::f64(vec![1.0; 1200]); 2], None).unwrap();
         let node = crate::parse("ema:5").unwrap();
         frame.set_computed("ema:5", std::sync::Arc::new((*node).clone()), crate::lookback::reach(&node)).unwrap();
-        frame.set_computed_checkpoint("ema:5", Ok(volas_core::Checkpoint {
-            at: 511, state: Some(vec![123.0].into()), raw: vec![],
-        }));
+        frame.set_computed_checkpoint("ema:5", Ok(volas_core::Checkpoint::with_state(511, vec![123.0])));
         replayed(&frame, "ema:5", |history| {
             let nearest = history.nearest(600).unwrap();
             assert!(std::ptr::eq(&*nearest, frame.computed_checkpoint("ema:5").unwrap()));
@@ -387,11 +385,11 @@ mod checkpoint_sharing_tests {
         frame.set_computed_column(text, volas_core::Column::f64(vec![f64::NAN; 490]), std::sync::Arc::new((*node).clone()), reach).unwrap();
         let mut carried = frame.continuation();
         carried.computed[0].since = 0;
-        carried.computed[0].checkpoint = Some(volas_core::Checkpoint {
-            at: 549,
-            state: None,
-            raw: vec![("close".into(), volas_core::Column::i64((1..=550).collect()))],
-        });
+        carried.computed[0].checkpoint = Some(volas_core::Checkpoint::with_raw(
+            549,
+            550,
+            vec![("close".into(), volas_core::Column::i64((1..=550).collect()))],
+        ));
         let base = DataFrame::new(frame.names().to_vec(), frame.columns().to_vec(), None).unwrap();
         let frame = base.with_continuation(carried, |_| Ok((std::sync::Arc::new((*node).clone()), reach)), |_, _| true).unwrap();
 
@@ -403,7 +401,7 @@ mod checkpoint_sharing_tests {
 
         // An invalid raw checkpoint (empty raw columns) declines cleanly.
         let mut bad = frame.clone();
-        bad.set_computed_checkpoint(text, Ok(volas_core::Checkpoint { at: 549, state: None, raw: vec![] }));
+        bad.set_computed_checkpoint(text, Ok(volas_core::Checkpoint::with_raw(549, 0, vec![])));
         assert!(checkpoint_at(&bad, text, 603).is_none());
     }
 }
