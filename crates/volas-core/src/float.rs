@@ -402,7 +402,7 @@ impl Wide {
         Self { significand: self.significand.abs(), power: self.power }
     }
 
-    pub(super) fn negated(self) -> Self {
+    pub fn negated(self) -> Self {
         Self { significand: -self.significand, power: self.power }
     }
 
@@ -613,9 +613,20 @@ impl WideSum {
     }
 
     pub fn mean(&self, count: usize) -> Wide {
+        self.mean_by(count as f64)
+    }
+
+    /// Exact 53-bit `Wide` mean of this expansion divided by `denom`,
+    /// keeping `mean_of_words` inside the normal range regardless of scale.
+    pub fn mean_by(&self, denom: f64) -> Wide {
+        if self.0.is_empty() {
+            return Wide::of(0.0);
+        }
         let power = expansion_power(&self.0);
-        let (hi, lo) = normalized_words(self.0.iter().map(|word| word.at(power)));
-        Wide::with_power(mean_of_words(two_sum(hi, lo), count as f64), power)
+        let (hi, lo) = normalized_wide_words(&self.0, power);
+        let e = exponent(hi);
+        let m = mean_of_words((shift(hi, -e), shift(lo, -e)), denom);
+        Wide::with_power(m, power.saturating_add(i64::from(e)))
     }
 
     /// The unnormalized central cross moment, Σab − Σa·Σb/count.

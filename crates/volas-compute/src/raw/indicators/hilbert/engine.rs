@@ -231,6 +231,7 @@ pub(super) const CORE_STATE_LEN: usize = 3 + 1 + 1 + 40 + 6 + 4 + 4;
 /// A price above `2^1000` can overflow the smoother, channels or DFT. Lower the
 /// live state and its subsequent inputs, then raise each price-valued output.
 const HT_LOWERED: i32 = 64;
+const SPREAD_LIMIT: i32 = 1100;
 pub(super) const PRICE_HIGH: f64 = f64::from_bits((1023 + 1000) << 52);
 pub(super) const PRICE_LOW: f64 = f64::from_bits((1023 - 960) << 52);
 const PRICE_HISTORY: usize = SMOOTH_PRICE_SIZE + 4;
@@ -293,11 +294,29 @@ impl HtCoreState {
         }
     }
 
+    /// Whether `spread` lies inside the admitted range for `lowered` (`0` or [`HT_LOWERED`]).
+    #[inline]
+    fn valid_spread(spread: i32, lowered: i32) -> bool {
+        (-SPREAD_LIMIT - lowered..=SPREAD_LIMIT).contains(&spread)
+    }
+
     /// Transfer the live, price-valued state to new units. Re-tag the
     /// discriminator's quadratic state so it retains its range and precision.
+    /// Returns `None` without modifying `self` if `spread + change` overflows
+    /// or leaves the admitted range.
     #[cold]
     #[inline(never)]
-    pub(super) fn rescale_units(&mut self, change: i32) {
+    pub(super) fn rescale_units(&mut self, change: i32) -> Option<()> {
+        let next_spread = self.spread.checked_add(change)?;
+        if !Self::valid_spread(next_spread, self.lowered) {
+            return None;
+        }
+        self.apply_rescale(change, next_spread);
+        self.careful |= next_spread != 0;
+        Some(())
+    }
+
+    fn apply_rescale(&mut self, change: i32, next_spread: i32) {
         let scale = |word| volas_core::float::shift(word, change);
         self.wma.rescale(scale);
         for channel in [&mut self.detrender, &mut self.q1v, &mut self.ji, &mut self.jq] {
@@ -307,14 +326,14 @@ impl HtCoreState {
             &mut self.i1_even_prev3, &mut self.i1_odd_prev2, &mut self.i1_even_prev2] {
             *word = scale(*word);
         }
-        self.spread += change;
+        self.spread = next_spread;
     }
 
     #[cold]
     #[inline(never)]
     fn change_scale(&mut self, new_scale: i32) -> i32 {
         let change = self.lowered - new_scale;
-        self.rescale_units(change);
+        self.apply_rescale(change, self.spread + change);
         self.lowered = new_scale;
         self.quiet = 0;
         change
@@ -611,10 +630,11 @@ impl HtCoreState {
     #[cold]
     #[inline(never)]
     fn decode_scale(spread: f64, lowered: f64) -> Option<(i32, i32)> {
-        if spread.fract() != 0.0 || !((-1100.0 - lowered)..=1100.0).contains(&spread) || (lowered != 0.0 && lowered != HT_LOWERED as f64) {
+        if spread.fract() != 0.0 || (lowered != 0.0 && lowered != HT_LOWERED as f64) {
             return None;
         }
-        Some((spread as i32, lowered as i32))
+        let (spread, lowered) = (spread as i32, lowered as i32);
+        Self::valid_spread(spread, lowered).then_some((spread, lowered))
     }
 }
 

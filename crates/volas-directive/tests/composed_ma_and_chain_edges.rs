@@ -210,3 +210,122 @@ fn chain_on_empty_frame_publishes_no_zero_span_state() {
         assert!(after.is_none(), "{expr}: empty frame must publish no chain state");
     }
 }
+
+#[test]
+fn finite_ppo_and_bias_preserve_scaling_invariance_under_subnormal_cancellation_and_min_positive() {
+    let mp = f64::MIN_POSITIVE;
+    let u = f64::from_bits(1); // 2^-1074
+    let scale = 2.0_f64.powi(500);
+
+    // 1. Window cancellation from normal/medium terms into subnormals (both span <= 900 and > 900).
+    let cancel_cases: &[(&str, Vec<f64>)] = &[
+        ("ppo:2,4,0", vec![2.0_f64.powi(-800), -2.0_f64.powi(-800), u, u]),
+        ("bias:4", vec![2.0_f64.powi(-800), -2.0_f64.powi(-800), u, u]),
+        ("ppo:2,4,2", vec![2.0_f64.powi(-799), -2.0_f64.powi(-800), u, u]),
+        ("ppo:2,6,5", vec![2.0_f64.powi(-799), 0.0, 0.0, 2.0_f64.powi(-1071), 0.0, -2.0_f64.powi(-799)]),
+        ("ppo:2,4,0", vec![1.0, -1.0, u, u]),
+        ("bias:4", vec![1.0, -1.0, u, u]),
+        ("ppo:2,4,2", vec![2.0, -1.0, u, u]),
+        ("ppo:2,6,5", vec![2.0, 0.0, 0.0, 2.0_f64.powi(-1071), 0.0, -2.0]),
+        // 2. Round-up to exact MIN_POSITIVE boundary.
+        ("ppo:2,4,0", vec![mp, mp, mp, mp - u]),
+        ("bias:4", vec![mp, mp, mp, mp - u]),
+        ("ppo:2,4,2", vec![mp, mp, mp, mp - u]),
+        ("ppo:2,4,5", vec![mp, mp, mp, mp - u]),
+        // 3. Mean remainder rounding below 2^-968 (base = 2^-1020, period 7).
+        (
+            "ppo:2,7,0",
+            vec![
+                2.0_f64.powi(-1020),
+                2.0_f64.powi(-1020),
+                2.0_f64.powi(-1020),
+                2.0_f64.powi(-1020),
+                2.0_f64.powi(-1020),
+                2.0_f64.powi(-1020),
+                2.0_f64.powi(-1020) + 3.0 * 2.0_f64.powi(-1072),
+            ],
+        ),
+        // 4. Exact cancellation to zero slow MA follows zero-base rule -> 0.0.
+        ("ppo:2,4,0", vec![1.0, -1.0, u, -u]),
+        ("ppo:2,4,2", vec![2.0, -1.0, u, -0.75 * 4.0 * u]),
+        ("ppo:2,6,5", vec![2.0, 0.0, 0.0, 0.0, 0.0, -2.0]),
+    ];
+
+    for (cmd, base) in cancel_cases {
+        let scaled: Vec<f64> = base.iter().map(|&v| v * scale).collect();
+        let last = base.len() - 1;
+        let want = eval_batch(&scaled, cmd)[last];
+        let got_batch = eval_batch(base, cmd)[last];
+        let (got_states, _, _) = exec::execute_with_states(&frame(base.clone()), &parse(cmd).unwrap()).unwrap();
+        let got_cached = got_states.as_f64().unwrap()[last];
+        // Prepend one warm-up row so the head frame reaches full lookback and carries state
+        // before stepping onto the cancellation / MIN_POSITIVE row.
+        let mut with_lead = vec![0.0];
+        with_lead.extend_from_slice(base);
+        let got_inc = eval_incremental(&with_lead, cmd, base.len())[base.len()];
+
+        assert_eq!(got_batch.to_bits(), want.to_bits(), "{cmd} batch on {base:?}: got {got_batch:e} want {want:e}");
+        assert_eq!(got_cached.to_bits(), want.to_bits(), "{cmd} cached on {base:?}: got {got_cached:e} want {want:e}");
+        assert_eq!(got_inc.to_bits(), want.to_bits(), "{cmd} inc on {base:?}: got {got_inc:e} want {want:e}");
+    }
+
+    // 5. Multi-row sequence with contiguous subnormal runs, normal interruptions, NaN gaps,
+    //    and sparse gaps (exercising amortized sliding, gap-advancing, and rebuilding).
+    let mut seq = vec![
+        2.0_f64.powi(-800), -2.0_f64.powi(-800), u, u, 2.0 * u, 3.0 * u,
+        1.0, 1.0, 2.0_f64.powi(-800), -2.0_f64.powi(-800), u, 2.0 * u,
+        f64::NAN,
+        mp, mp, mp, mp - u, mp - 2.0 * u, mp - u, mp,
+        // Wide gap of ordinary values (>= period) then another subnormal run
+        10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0,
+        2.0_f64.powi(-799), 0.0, 0.0, 2.0_f64.powi(-1071), 0.0, -2.0_f64.powi(-799), 0.0, 2.0_f64.powi(-1071),
+    ];
+    // Add an alternating-normal/subnormal tail to stress small-gap advance.
+    seq.extend([u, 2.0 * u, u, 2.0 * u, 3.0 * u, u, 2.0 * u]);
+    let seq_scaled: Vec<f64> = seq.iter().map(|&v| v * scale).collect();
+
+    for cmd in ["ppo:2,4,0", "bias:4", "ppo:2,4,2", "ppo:2,6,5", "ppo:1,1,0"] {
+        let want = eval_batch(&seq_scaled, cmd);
+        let got_b = eval_batch(&seq, cmd);
+        let (got_s, _, _) = exec::execute_with_states(&frame(seq.clone()), &parse(cmd).unwrap()).unwrap();
+        let got_i = eval_incremental(&seq, cmd, 6);
+        for row in 0..seq.len() {
+            let w = want[row];
+            for (label, g) in [("batch", got_b[row]), ("cached", got_s.as_f64().unwrap()[row]), ("inc", got_i[row])] {
+                assert!(
+                    g.to_bits() == w.to_bits() || (g.is_nan() && w.is_nan()),
+                    "{cmd} {label} row {row}: got {g:e} ({:#x}) != want {w:e} ({:#x})",
+                    g.to_bits(),
+                    w.to_bits()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn composite_step_declines_mama_shift_past_admitted_spread() {
+    // Build a valid `macdext.signal:1,0,10,0,2,7` state whose seeded MAMA smoother has
+    // spread = -1095 (admitted since -1095 >= -1100), then feed an overflowing line that
+    // requires shifting MAMA by -10 (to -1105 < -1100): resume must decline cleanly.
+    let node = parse("macdext.signal:1,0,10,0,2,7").unwrap();
+    let mut xs = vec![-1.7e308; 45];
+    xs.push(1.7e308); // row 45: line = 1.7e308 - (-1.7e308) = +inf -> triggers -10 shift
+    let df_head = frame(xs[..45].to_vec());
+    let (_, state, _) = exec::execute_with_states(&df_head, &node).unwrap();
+    let mut state = state.expect("seeded macdext.signal MAMA state");
+    let lf = volas_compute::raw::indicators::MaStage::new(1, 0).unwrap().state_len();
+    let ls = volas_compute::raw::indicators::MaStage::new(10, 0).unwrap().state_len();
+    // MAMA core layout inside smoother: [seen, core(59), mama_tail(4), ...];
+    // core's last two words are [spread, lowered].
+    let spread_idx = lf + ls + 1 + (volas_compute::raw::indicators::MAMA_STATE_LEN - 4) - 2;
+    let lowered_idx = spread_idx + 1;
+    state[spread_idx] = -1095.0;
+    state[lowered_idx] = 0.0;
+    assert!(exec::admits_state(&node, &state), "crafted spread=-1095 must be admitted");
+
+    let mut next = vec![42.0; state.len()];
+    let mut scratch = exec::ResumeScratch::default();
+    let step = exec::execute_resume_step(&frame(xs), &node, &state, (45, 0), &mut next, &mut scratch);
+    assert!(step.is_none(), "shifting spread=-1095 by -10 must be declined");
+}

@@ -146,25 +146,25 @@ pub fn ttm_squeeze_on_with(
             f64::from(u8::from(bb_mult * sd[i] < kc_mult * atr[i]))
         });
     }
+    const TINY_FLOOR: f64 = f64::from_bits((1023 - 960) << 52);
     let sma = ind::ma(close, n, origin);
     let sd = ind::stddev(close, n, 1.0, origin);
+    let mut flat_tr = range::Flat::default();
+    let mut flat_close = range::Flat::default();
     (0..len).map(|i| {
         if sma[i].is_nan() || sd[i].is_nan() || atr[i].is_nan() || bb_mult.is_nan() || kc_mult.is_nan() {
             return f64::NAN;
         }
         let bb = bb_mult * sd[i];
         let kc = kc_mult * atr[i];
-        if bb.is_nan() || kc.is_nan() {
-            return f64::NAN;
-        }
         let needs_wide = atr[i].is_infinite()
             || sd[i].is_infinite()
-            || bb.is_infinite()
-            || kc.is_infinite()
-            || (atr[i] < f64::MIN_POSITIVE && tr[i + 1 - n..=i].iter().any(|&t| t != 0.0))
-            || (sd[i] < f64::MIN_POSITIVE && close[i + 1 - n..=i].iter().any(|&c| c != close[i]))
-            || (bb.abs() < f64::MIN_POSITIVE && bb_mult != 0.0 && sd[i] != 0.0)
-            || (kc.abs() < f64::MIN_POSITIVE && kc_mult != 0.0 && atr[i] != 0.0);
+            || !bb.is_finite()
+            || !kc.is_finite()
+            || (atr[i] < TINY_FLOOR && !flat_tr.equal(i, n, 0.0, |j| tr[j]))
+            || (sd[i] < TINY_FLOOR && !flat_close.equal(i, n, close[i], |j| close[j]))
+            || (bb.abs() <= f64::MIN_POSITIVE && bb_mult != 0.0 && sd[i] != 0.0)
+            || (kc.abs() <= f64::MIN_POSITIVE && kc_mult != 0.0 && atr[i] != 0.0);
         if needs_wide {
             squeeze_on_wide_row([high, low, close], n, i, sd[i], atr[i], [bb_mult, kc_mult])
         } else {
@@ -183,14 +183,15 @@ fn squeeze_on_wide_row(
     atr_plain: f64,
     [bb_mult, kc_mult]: [f64; 2],
 ) -> f64 {
+    const TINY_FLOOR: f64 = f64::from_bits((1023 - 960) << 52);
     let sd = if sd_plain.is_finite()
-        && (sd_plain >= f64::MIN_POSITIVE || close[i + 1 - n..=i].iter().all(|&c| c == close[i]))
+        && (sd_plain >= TINY_FLOOR || close[i + 1 - n..=i].iter().all(|&c| c == close[i]))
     {
         Wide::of(sd_plain)
     } else {
         wide_window_stddev(&close[i + 1 - n..=i])
     };
-    let atr = if atr_plain.is_finite() && atr_plain >= f64::MIN_POSITIVE {
+    let atr = if atr_plain.is_finite() && atr_plain >= TINY_FLOOR {
         Wide::of(atr_plain)
     } else {
         wide_window_atr([high, low, close], i + 1 - n..=i, n)

@@ -288,7 +288,7 @@ fn averages(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Option<Kerne
     fast.before.extend(slow.before);
     if matches!(cmd.name, "ppo" | "bias") {
         let within_band = ops.input_fact_with_floor() == Some(InputFact::WithinBand);
-        crate::exec::overlap::finite_ppo_in_place(
+        ind::finite_ppo_in_place(
             &data,
             &mut fast.values,
             &slow.values,

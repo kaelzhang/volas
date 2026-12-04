@@ -176,7 +176,7 @@ pub(super) fn dispatch(
             let within_band = ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand);
             let fs = ind::MaStage::new(fp, fm).expect("validated fast MA stage");
             let ss = ind::MaStage::new(sp, sm).expect("validated slow MA stage");
-            finite_ppo_in_place(&data, &mut f, &s, fs, ss, ops.all_bounded(), within_band);
+            ind::finite_ppo_in_place(&data, &mut f, &s, fs, ss, ops.all_bounded(), within_band);
             f64col(f)
         }
 
@@ -190,7 +190,7 @@ pub(super) fn dispatch(
             let within_band = ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand);
             let fs = ind::MaStage::new(1, 0).expect("validated fast SMA stage");
             let ss = ind::MaStage::new(sp, 0).expect("validated slow SMA stage");
-            finite_ppo_in_place(&data, &mut f, &s, fs, ss, ops.all_bounded(), within_band);
+            ind::finite_ppo_in_place(&data, &mut f, &s, fs, ss, ops.all_bounded(), within_band);
             f64col(f)
         }
         // dma's DDD line = SMA(fast) − SMA(slow), positional as 通达信 (≡ apo:fast,slow,0 for
@@ -475,79 +475,6 @@ fn scaled_dma_ama(data: &[f64], p0: usize, p1: usize, p2: usize, origin: usize) 
         .into_iter()
         .map(|v| v * COMPOSITE_UP)
         .collect()
-}
-
-pub(crate) fn finite_ppo_in_place(
-    data: &[f64],
-    fast: &mut [f64],
-    slow: &[f64],
-    fast_stage: ind::MaStage,
-    slow_stage: ind::MaStage,
-    bounded: bool,
-    within_band: bool,
-) {
-    if within_band {
-        ind::percent_oscillator_in_place(fast, slow, bounded);
-        return;
-    }
-    let tiny = fast
-        .iter()
-        .zip(slow)
-        .any(|(&f, &s)| !f.is_nan() && !s.is_nan() && (f.abs() < f64::MIN_POSITIVE || s.abs() < f64::MIN_POSITIVE));
-    if !tiny {
-        ind::percent_oscillator_in_place(fast, slow, bounded);
-        return;
-    }
-    finite_ppo_repair(data, fast, slow, fast_stage, slow_stage);
-}
-
-#[cold]
-#[inline(never)]
-fn finite_ppo_repair(
-    data: &[f64],
-    fast: &mut [f64],
-    slow: &[f64],
-    fast_stage: ind::MaStage,
-    slow_stage: ind::MaStage,
-) {
-    for (row, (f, &s)) in fast.iter_mut().zip(slow).enumerate() {
-        let fv = *f;
-        *f = if !fv.is_nan() && !s.is_nan() && (fv.abs() < f64::MIN_POSITIVE || s.abs() < f64::MIN_POSITIVE) {
-            finite_ppo_tiny_row(data, row, fast_stage, slow_stage, fv, s)
-        } else {
-            ind::percent_oscillator::<false>(fv, s)
-        };
-    }
-}
-
-#[cold]
-#[inline(never)]
-pub(crate) fn finite_ppo_tiny_row(
-    data: &[f64],
-    row: usize,
-    fast: ind::MaStage,
-    slow: ind::MaStage,
-    f: f64,
-    s: f64,
-) -> f64 {
-    let span = slow.lookback() + 1;
-    let win = &data[row + 1 - span..=row];
-    let Some(max_exp) = win
-        .iter()
-        .copied()
-        .filter(|&x| x != 0.0 && x.is_finite())
-        .map(volas_core::float::exponent)
-        .max()
-    else {
-        return ind::percent_oscillator::<false>(f, s);
-    };
-    if max_exp >= -900 {
-        return ind::percent_oscillator::<false>(f, s);
-    }
-    let shifted: Vec<f64> = win.iter().map(|&x| volas_core::float::shift(x, -max_exp)).collect();
-    let fu = fast.pass(&shifted, 0, &mut ()).and_then(|v| v.last().copied()).unwrap_or(f64::NAN);
-    let su = slow.pass(&shifted, 0, &mut ()).and_then(|v| v.last().copied()).unwrap_or(f64::NAN);
-    ind::percent_oscillator::<false>(fu, su)
 }
 
 #[cfg(test)]
