@@ -244,7 +244,8 @@ fn advance_as<const BOUNDED: bool>(
         }
     }
     for (i, state) in states.chunks_exact_mut(KAMA_STATE).enumerate() {
-        state.copy_from_slice(&[averages[i], sums[i], comps[i]]);
+        let sum_roc1 = Csum::from_parts(sums[i], comps[i], !comps[i].is_nan());
+        KamaState { kama: averages[i], sum_roc1 }.write_state(state);
     }
 }
 
