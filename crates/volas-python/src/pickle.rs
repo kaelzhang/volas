@@ -276,7 +276,9 @@ fn computed_state<'py>(py: Python<'py>, column: &ComputedContinuation) -> PyResu
 fn rebind(empty: &DataFrame, name: &str, held: Option<volas_core::DType>) -> PyResult<(volas_core::Directive, volas_core::Reach)> {
     let parsed = volas_directive::parse(name).map_err(directive_err)?;
     let bound = PyDataFrame::bind(empty, &parsed, name)?;
-    if volas_directive::stringify(&bound) != name {
+    if matches!(bound.node(), volas_directive::types::Node::Data(_))
+        || volas_directive::stringify(&bound) != name
+    {
         return Err(malformed(&format!("the cached column {name:?} is not the directive of that name")));
     }
     let computes = volas_directive::exec::execute(empty, &bound).map_err(value_err)?.dtype();
@@ -425,7 +427,14 @@ impl PyDataFrame {
             .filter(|n| !computed_names.contains(n.as_str()))
             .cloned()
             .collect();
-        PyDataFrame::validate_data_names(data_names.iter().map(String::as_str))?;
+        PyDataFrame::validate_column_names(frame_plan.names().iter().map(|n| {
+            let role = if computed_names.contains(n.as_str()) {
+                crate::frame_identity::ColumnRole::Computed
+            } else {
+                crate::frame_identity::ColumnRole::Data
+            };
+            (n.as_str(), role)
+        }))?;
         let data_dtypes_vec: Vec<volas_core::DType> = data_names
             .iter()
             .map(|n| frame_plan.dtype_of(n).expect("data column exists"))
@@ -739,5 +748,20 @@ mod tests {
         let (kind, message) = error_state(&io);
         assert_eq!(error_from_state((kind.to_string(), message)).unwrap(), VolasError::Value(io.to_string()));
         assert!(error_from_state(("bogus".into(), "nope".into())).is_err());
+    }
+
+    #[test]
+    fn rebind_refuses_cached_column_resolving_to_bare_data_node() {
+        crate::entry_budget::initialize();
+        Python::attach(|_py| {
+            let empty = DataFrame::new(
+                vec!["close".into(), "MA:02".into()],
+                vec![Column::f64(Vec::new()), Column::f64(Vec::new())],
+                None,
+            )
+            .unwrap();
+            let err = rebind(&empty, "ma:2", Some(volas_core::DType::F64)).unwrap_err();
+            assert!(err.to_string().contains("the cached column \"ma:2\" is not the directive of that name"));
+        });
     }
 }

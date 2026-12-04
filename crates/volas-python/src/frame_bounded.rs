@@ -264,16 +264,23 @@ impl PyDataFrame {
     }
 
     /// A declaration is kept as a cached column under its canonical name: a data column
-    /// of that name leaves no place for it, so the declaration is refused (never accepted
-    /// and then left uncomputed).
+    /// owning that directive identity leaves no place for it, so the declaration is
+    /// refused (never accepted and then left uncomputed).
     fn check_declarable(&self, canonical: &str, text: &str) -> PyResult<()> {
-        if !self.inner.has_column(canonical) || self.inner.is_computed(canonical) {
+        let Some(actual) = Self::data_column_name(&self.inner, canonical, true) else {
             return Ok(());
+        };
+        if actual == canonical {
+            return Err(PyValueError::new_err(format!(
+                "cannot declare '{text}': its column name '{canonical}' is a data column of this \
+                 DataFrame. Rename the data column — df.rename(columns={{'{canonical}': \
+                 '{canonical}_data'}}) — or declare another directive."
+            )));
         }
         Err(PyValueError::new_err(format!(
-            "cannot declare '{text}': its column name '{canonical}' is a data column of this \
-             DataFrame. Rename the data column — df.rename(columns={{'{canonical}': \
-             '{canonical}_data'}}) — or declare another directive."
+            "cannot declare '{text}': its column name '{canonical}' shares directive identity \
+             with data column '{actual}' of this DataFrame. Rename the data column — \
+             df.rename(columns={{'{actual}': '{actual}_data'}}) — or declare another directive."
         )))
     }
 
