@@ -16,6 +16,26 @@ use volas_core::missing::INPUT_MAGNITUDE_LIMIT;
 // stop and has magnitude <= 2*|stop|, so the step cannot increase its magnitude.
 const STOP_LIMIT: f64 = 4.0 * INPUT_MAGNITUDE_LIMIT * INPUT_MAGNITUDE_LIMIT;
 
+fn non_negative_finite(value: f64) -> bool {
+    value.is_finite() && value >= 0.0
+}
+
+/// SAR's admitted acceleration parameters, with the step capped by the maximum.
+#[derive(Clone, Copy)]
+struct SarParams {
+    af_init: f64,
+    maximum: f64,
+}
+
+impl SarParams {
+    fn admit(acceleration: f64, maximum: f64) -> Option<Self> {
+        if !non_negative_finite(acceleration) || !non_negative_finite(maximum) {
+            return None;
+        }
+        Some(Self { af_init: acceleration.min(maximum), maximum })
+    }
+}
+
 fn bounded_nonunit_acceleration(af: f64) -> bool {
     (0.0..1.0).contains(&af)
 }
@@ -34,7 +54,8 @@ fn project_stop<const PROVEN: bool>(stop: f64, ep: f64, af: f64) -> f64 {
 /// chosen from the first bar's −DM1; each step trails the stop by `af·(ep − sar)`,
 /// `af` ramping by `acceleration` (capped at `maximum`) on every new extreme, resetting
 /// on a reversal; the SAR is clamped within the prior two bars' range. Default
-/// acceleration 0.02, maximum 0.2; lookback 1. (TA-Lib applies no rounding.)
+/// acceleration 0.02, maximum 0.2; lookback 1. Both parameters must be finite and
+/// non-negative, otherwise every output row is NaN. (TA-Lib applies no rounding.)
 pub fn sar(high: &[f64], low: &[f64], acceleration: f64, maximum: f64) -> Vec<f64> {
     sar_with(high, low, acceleration, maximum, false)
 }
@@ -44,12 +65,14 @@ pub fn sar(high: &[f64], low: &[f64], acceleration: f64, maximum: f64) -> Vec<f6
 pub fn sar_with(high: &[f64], low: &[f64], acceleration: f64, maximum: f64, bounded: bool) -> Vec<f64> {
     if high.len() != low.len() { return Vec::new(); }
     let n = high.len();
+    let Some(p) = SarParams::admit(acceleration, maximum) else {
+        return vec![f64::NAN; n];
+    };
     let mut out = crate::buf::OutBuf::warmup(n, 1);
     if n >= 2 {
-        let af_init = acceleration.min(maximum); // TA-Lib clamps the step to the cap
-        let mut st = sar_seed(high, low, af_init);
+        let mut st = sar_seed(high, low, p.af_init);
         // SAFETY: `sar_rows` emits only rows of `high`, whose length is the buffer's.
-        sar_rows([high, low], 1, &mut st, [af_init, maximum], bounded, |i, value| unsafe { out.set(i, value) });
+        sar_rows([high, low], 1, &mut st, p, bounded, |i, value| unsafe { out.set(i, value) });
     }
     out.finish()
 }
@@ -83,13 +106,12 @@ pub fn sar_final_state_with(
     maximum: f64,
     bounded: bool,
 ) -> Option<Vec<f64>> {
-    if high.len() != low.len() { return None; }
-    if high.len() < 2 {
+    if high.len() != low.len() || high.len() < 2 {
         return None;
     }
-    let af_init = acceleration.min(maximum);
-    let mut st = sar_seed(high, low, af_init);
-    sar_rows([high, low], 1, &mut st, [af_init, maximum], bounded, |_, _| {});
+    let p = SarParams::admit(acceleration, maximum)?;
+    let mut st = sar_seed(high, low, p.af_init);
+    sar_rows([high, low], 1, &mut st, p, bounded, |_, _| {});
     Some(st.to_vec())
 }
 
@@ -126,10 +148,10 @@ pub fn sar_resume_with(
     if high.len() != low.len() || from < 2 || from > high.len() {
         return None;
     }
+    let p = SarParams::admit(acceleration, maximum)?;
     let mut st = read_sar_state(state)?;
-    let af_init = acceleration.min(maximum);
     out.reserve(high.len().saturating_sub(from));
-    sar_rows([high, low], from, &mut st, [af_init, maximum], bounded, |_, value| out.push(value));
+    sar_rows([high, low], from, &mut st, p, bounded, |_, value| out.push(value));
     Some(st.to_vec())
 }
 
@@ -138,20 +160,20 @@ fn sar_rows(
     [high, low]: [&[f64]; 2],
     from: usize,
     state: &mut [f64; 6],
-    [af_init, maximum]: [f64; 2],
+    p: SarParams,
     bounded: bool,
     mut emit: impl FnMut(usize, f64),
 ) {
     let [_, af, ep, stop, previous_high, previous_low] = *state;
-    if bounded && bounded_nonunit_acceleration(maximum) && af_init >= 0.0
+    if bounded && bounded_nonunit_acceleration(p.maximum)
         && bounded_nonunit_acceleration(af) && bounded_prices_in_state(ep, stop, previous_high, previous_low)
     {
         proven_rows([high, low], from, state, |state, prices, bar| {
-            sar_advance::<true>(state, prices, bar, af_init, maximum)
+            sar_advance::<true>(state, prices, bar, p.af_init, p.maximum)
         }, emit);
     } else {
         for i in from..high.len() {
-            emit(i, sar_step(state, high[i], low[i], af_init, maximum));
+            emit(i, sar_step(state, high[i], low[i], p.af_init, p.maximum));
         }
     }
 }
@@ -327,6 +349,8 @@ fn sar_advance<const PROVEN: bool>(
 /// that level, `<0` an initial short at `|start|`, `0` = SAR's directional bootstrap), an
 /// `offset_on_reverse` that nudges the stop on each reversal, and a **signed** output —
 /// negative while short, positive while long — so reversals are visible. Lookback 1.
+/// `start_value` must be finite; `offset_on_reverse` and all acceleration parameters must
+/// be finite and non-negative, otherwise every output row is NaN.
 #[allow(clippy::too_many_arguments)]
 pub fn sarext(
     high: &[f64],
@@ -387,18 +411,23 @@ pub fn sarext_pass_with<S: crate::pass::StateSink>(
 ) -> Vec<f64> {
     if high.len() != low.len() { return Vec::new(); }
     let n = high.len();
+    let Some(p) = SarextParams::admit_with_start(
+        start_value, offset_on_reverse, accel_init_long, accel_long, accel_max_long,
+        accel_init_short, accel_short, accel_max_short,
+    ) else {
+        return vec![f64::NAN; n];
+    };
     let mut out = crate::buf::OutBuf::warmup(n, 1);
     if n >= 2 {
-        let p = SarextParams::new(
-            offset_on_reverse, accel_init_long, accel_long, accel_max_long, accel_init_short,
-            accel_short, accel_max_short,
-        );
         let mut st = sarext_seed(high, low, start_value, &p);
         let mut from = 1;
         while from < n {
             let end = states.next_end(from + 1, n);
             // SAFETY: `sarext_rows` emits only rows of `high[..end]`, a prefix of the buffer's `n` rows.
-            sarext_rows([&high[..end], &low[..end]], from, &mut st, &p, bounded, |i, value| unsafe { out.set(i, value) });
+            if sarext_rows([&high[..end], &low[..end]], from, &mut st, &p, bounded, |i, value| unsafe { out.set(i, value) }).is_none() {
+                states.restart();
+                return vec![f64::NAN; n];
+            }
             states.record(end - 1, n, |words| words.extend_from_slice(&st));
             from = end;
         }
@@ -452,16 +481,15 @@ pub fn sarext_final_state_with(
     accel_max_short: f64,
     bounded: bool,
 ) -> Option<Vec<f64>> {
-    if high.len() != low.len() { return None; }
-    if high.len() < 2 {
+    if high.len() != low.len() || high.len() < 2 {
         return None;
     }
-    let p = SarextParams::new(
-        offset_on_reverse, accel_init_long, accel_long, accel_max_long, accel_init_short,
-        accel_short, accel_max_short,
-    );
+    let p = SarextParams::admit_with_start(
+        start_value, offset_on_reverse, accel_init_long, accel_long, accel_max_long,
+        accel_init_short, accel_short, accel_max_short,
+    )?;
     let mut st = sarext_seed(high, low, start_value, &p);
-    sarext_rows([high, low], 1, &mut st, &p, bounded, |_, _| {});
+    sarext_rows([high, low], 1, &mut st, &p, bounded, |_, _| {})?;
     Some(st.to_vec())
 }
 
@@ -512,13 +540,17 @@ pub fn sarext_resume_with(
     if high.len() != low.len() || from < 2 || from > high.len() {
         return None;
     }
-    let mut st = read_sarext_state(state)?;
-    let p = SarextParams::new(
+    let p = SarextParams::admit(
         offset_on_reverse, accel_init_long, accel_long, accel_max_long, accel_init_short,
         accel_short, accel_max_short,
-    );
+    )?;
+    let mut st = read_sarext_state(state)?;
+    let at = out.len();
     out.reserve(high.len().saturating_sub(from));
-    sarext_rows([high, low], from, &mut st, &p, bounded, |_, value| out.push(value));
+    if sarext_rows([high, low], from, &mut st, &p, bounded, |_, value| out.push(value)).is_none() {
+        out.truncate(at);
+        return None;
+    }
     Some(st.to_vec())
 }
 
@@ -530,23 +562,24 @@ fn sarext_rows(
     params: &SarextParams,
     bounded: bool,
     mut emit: impl FnMut(usize, f64),
-) {
+) -> Option<()> {
     let [direction, af_long, af_short, ep, stop, previous_high, previous_low] = *state;
     if bounded && params.proves_projection() && (0.0..=1.0).contains(&direction)
         && bounded_nonunit_acceleration(af_long) && bounded_nonunit_acceleration(af_short)
         && bounded_prices_in_state(ep, stop, previous_high, previous_low)
     {
         proven_rows([high, low], from, state, |state, prices, bar| {
-            sarext_advance::<true>(state, prices, bar, 0.0, params)
+            sarext_advance_proven(state, prices, bar, params)
         }, emit);
     } else {
         for i in from..high.len() {
-            emit(i, sarext_step(state, high[i], low[i], params));
+            emit(i, sarext_step(state, high[i], low[i], params)?);
         }
     }
+    Some(())
 }
 
-/// SAREXT's resume parameters, with each acceleration capped by its maximum.
+/// SAREXT's admitted parameters, with each acceleration capped by its maximum.
 struct SarextParams {
     offset_on_reverse: f64,
     af_long_init: f64,
@@ -559,7 +592,7 @@ struct SarextParams {
 
 impl SarextParams {
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    fn admit(
         offset_on_reverse: f64,
         accel_init_long: f64,
         accel_long: f64,
@@ -567,8 +600,22 @@ impl SarextParams {
         accel_init_short: f64,
         accel_short: f64,
         accel_max_short: f64,
-    ) -> Self {
-        SarextParams {
+    ) -> Option<Self> {
+        if ![
+            offset_on_reverse,
+            accel_init_long,
+            accel_long,
+            accel_max_long,
+            accel_init_short,
+            accel_short,
+            accel_max_short,
+        ]
+        .into_iter()
+        .all(non_negative_finite)
+        {
+            return None;
+        }
+        Some(SarextParams {
             offset_on_reverse,
             af_long_init: accel_init_long.min(accel_max_long),
             accel_long: accel_long.min(accel_max_long),
@@ -576,14 +623,33 @@ impl SarextParams {
             af_short_init: accel_init_short.min(accel_max_short),
             accel_short: accel_short.min(accel_max_short),
             accel_max_short,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_with_start(
+        start_value: f64,
+        offset_on_reverse: f64,
+        accel_init_long: f64,
+        accel_long: f64,
+        accel_max_long: f64,
+        accel_init_short: f64,
+        accel_short: f64,
+        accel_max_short: f64,
+    ) -> Option<Self> {
+        if !start_value.is_finite() {
+            return None;
         }
+        Self::admit(
+            offset_on_reverse, accel_init_long, accel_long, accel_max_long, accel_init_short,
+            accel_short, accel_max_short,
+        )
     }
 
     fn proves_projection(&self) -> bool {
-        self.offset_on_reverse.abs() <= INPUT_MAGNITUDE_LIMIT
-            && bounded_nonunit_acceleration(self.accel_max_long) && bounded_nonunit_acceleration(self.accel_max_short)
-            && [self.af_long_init, self.accel_long, self.af_short_init, self.accel_short]
-                .into_iter().all(|af| af >= 0.0)
+        self.offset_on_reverse <= INPUT_MAGNITUDE_LIMIT
+            && bounded_nonunit_acceleration(self.accel_max_long)
+            && bounded_nonunit_acceleration(self.accel_max_short)
     }
 }
 
@@ -604,19 +670,19 @@ fn sarext_seed(high: &[f64], low: &[f64], start_value: f64, p: &SarextParams) ->
 
 /// One SAREXT bar for compute, final-state capture and all resumes.
 #[inline(always)]
-fn sarext_step(st: &mut [f64; 7], new_high: f64, new_low: f64, p: &SarextParams) -> f64 {
+fn sarext_step(st: &mut [f64; 7], new_high: f64, new_low: f64, p: &SarextParams) -> Option<f64> {
     let [direction, _, _, _, sar, prev_high, prev_low] = *st;
     // Ordinary direction words are 0 and 1. A wide stop stores its exponent here.
     let power = if (0.0..=1.0).contains(&direction) { 0.0 } else { direction.abs() - 2.0 };
-    let value = if power == 0.0 { sar } else { sarext_wide_value([sar, power]) };
+    let value = if power == 0.0 { sar } else { sarext_wide_value([sar, power])? };
     let bar = Trail::at(direction > 0.0, value, [prev_high, prev_low], [new_high, new_low]);
-    sarext_advance::<false>(st, [new_high, new_low], bar, power, p)
+    sarext_advance(st, [new_high, new_low], bar, power, p)
 }
 
 #[inline(always)]
-fn sarext_advance<const PROVEN: bool>(
-    st: &mut [f64; 7], [new_high, new_low]: [f64; 2], bar: Trail, power: f64, p: &SarextParams,
-) -> f64 {
+fn sarext_update<const PROVEN: bool>(
+    st: &[f64; 7], bar: &Trail, power: f64, p: &SarextParams,
+) -> ([f64; 2], f64, f64, f64, f64) {
     let [_, mut af_long, mut af_short, mut ep, sar, ..] = *st;
     let mut af = if bar.long { af_long } else { af_short };
     let words = if bar.reverses {
@@ -640,9 +706,28 @@ fn sarext_advance<const PROVEN: bool>(
     } else {
         af_short = af;
     }
-    let (out, direction, next) = sarext_finish::<PROVEN>(words, ep, af, bar);
+    (words, af_long, af_short, ep, af)
+}
+
+#[inline(always)]
+fn sarext_advance_proven(
+    st: &mut [f64; 7], [new_high, new_low]: [f64; 2], bar: Trail, p: &SarextParams,
+) -> f64 {
+    let (words, af_long, af_short, ep, af) = sarext_update::<true>(st, &bar, 0.0, p);
+    let value = words[0];
+    let next = bar.limit::<true>(project_stop::<true>(value, ep, af));
+    *st = [f64::from(bar.long), af_long, af_short, ep, next, new_high, new_low];
+    if bar.long { value } else { -value }
+}
+
+#[inline(always)]
+fn sarext_advance(
+    st: &mut [f64; 7], [new_high, new_low]: [f64; 2], bar: Trail, power: f64, p: &SarextParams,
+) -> Option<f64> {
+    let (words, af_long, af_short, ep, af) = sarext_update::<false>(st, &bar, power, p);
+    let (out, direction, next) = sarext_finish(words, ep, af, bar)?;
     *st = [direction, af_long, af_short, ep, next, new_high, new_low];
-    out
+    Some(out)
 }
 
 #[inline(always)]
@@ -656,24 +741,23 @@ fn sarext_shift<const PROVEN: bool>(stop: f64, offset: f64, long: bool) -> [f64;
 }
 
 #[inline(always)]
-fn sarext_finish<const PROVEN: bool>(
+fn sarext_finish(
     words: [f64; 2], ep: f64, af: f64, bar: Trail,
-) -> (f64, f64, f64) {
-    let (value, direction, next) = if PROVEN || words[1] == 0.0 {
+) -> Option<(f64, f64, f64)> {
+    let (value, direction, next) = if words[1] == 0.0 {
         let value = words[0];
-        let next = bar.limit::<PROVEN>(project_stop::<PROVEN>(value, ep, af));
+        let next = bar.limit::<false>(project_stop::<false>(value, ep, af));
         (value, f64::from(bar.long), next)
     } else {
-        let (direction, next) = sarext_project_wide(words, ep, af, bar.previous, bar.current, bar.long);
-        (sarext_wide_value(words), direction, next)
+        sarext_project_wide(words, ep, af, bar.previous, bar.current, bar.long)?
     };
-    (if bar.long { value } else { -value }, direction, next)
+    Some((if bar.long { value } else { -value }, direction, next))
 }
 
 #[cold]
 #[inline(never)]
-fn sarext_wide_value(words: [f64; 2]) -> f64 {
-    Wide::from_words(words).expect("admitted wide stop").value()
+fn sarext_wide_value(words: [f64; 2]) -> Option<f64> {
+    Some(Wide::from_words(words)?.value())
 }
 
 #[cold]
@@ -686,22 +770,31 @@ fn sarext_offset_wide(stop: f64, offset: f64, long: bool) -> [f64; 2] {
 
 #[cold]
 #[inline(never)]
-fn sarext_project_wide(words: [f64; 2], ep: f64, af: f64, previous: f64, current: f64, long: bool) -> (f64, f64) {
+fn sarext_project_wide(
+    words: [f64; 2], ep: f64, af: f64, previous: f64, current: f64, long: bool,
+) -> Option<(f64, f64, f64)> {
+    let stop = Wide::from_words(words)?;
     let extreme = Wide::of(ep);
-    let projected = if af == 1.0 { extreme } else {
-        let stop = Wide::from_words(words).expect("admitted wide stop");
+    let projected = if af == 1.0 {
+        extreme
+    } else {
         let distance = extreme.combine(stop, |a, b| a - b);
         stop.add(distance.mul(Wide::of(af)))
     };
-    let value = projected.value();
-    let limited = sar_limit(value, previous, current, long);
-    if limited.is_finite() {
+    let limited = sar_limit(projected.value(), previous, current, long);
+    let (direction, next) = if limited.is_finite() {
         (f64::from(long), limited)
     } else {
         let [word, power] = projected.words();
-        let direction = if power == 0.0 { f64::from(long) } else if long { power + 2.0 } else { -power - 2.0 };
-        (direction, word)
-    }
+        if power == 0.0 {
+            (f64::from(long), word)
+        } else if Wide::admits_words([word, power]) {
+            (if long { power + 2.0 } else { -power - 2.0 }, word)
+        } else {
+            return None;
+        }
+    };
+    Some((stop.value(), direction, next))
 }
 
 /// Scalar single-row twin of [`sar_resume`]: the SAR value at `row` from `state`
@@ -720,12 +813,13 @@ pub fn sar_resume_one(
     if high.len() != low.len() || row < 2 || row >= high.len() {
         return None;
     }
+    let p = SarParams::admit(acceleration, maximum)?;
     let st = read_sar_state(state)?;
     let Ok(out) = <&mut [f64; 6]>::try_from(next) else {
         return None;
     };
     *out = st;
-    Some(sar_step(out, high[row], low[row], acceleration.min(maximum), maximum))
+    Some(sar_step(out, high[row], low[row], p.af_init, p.maximum))
 }
 
 /// Scalar single-row twin of [`sarext_resume`]: the signed SAREXT value at `row` from
@@ -750,16 +844,17 @@ pub fn sarext_resume_one(
     if high.len() != low.len() || row < 2 || row >= high.len() {
         return None;
     }
-    let st = read_sarext_state(state)?;
+    let p = SarextParams::admit(
+        offset_on_reverse, accel_init_long, accel_long, accel_max_long, accel_init_short,
+        accel_short, accel_max_short,
+    )?;
+    let mut st = read_sarext_state(state)?;
     let Ok(out) = <&mut [f64; 7]>::try_from(next) else {
         return None;
     };
-    let p = SarextParams::new(
-        offset_on_reverse, accel_init_long, accel_long, accel_max_long, accel_init_short,
-        accel_short, accel_max_short,
-    );
+    let value = sarext_step(&mut st, high[row], low[row], &p)?;
     *out = st;
-    Some(sarext_step(out, high[row], low[row], &p))
+    Some(value)
 }
 
 fn read_sar_state(state: &[f64]) -> Option<[f64; 6]> {

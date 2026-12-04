@@ -368,3 +368,310 @@ fn mavp_period_keeps_unsigned_bounds() {
     assert_eq!(ind::mavp_period(f64::NEG_INFINITY, 2, 10), None);
     assert_eq!(ind::mavp_period(5.0, p, p - 1), None);
 }
+
+fn bad_sarext_param_sets() -> Vec<(&'static str, [f64; 8])> {
+    let ok = [0.0, 0.0, 0.02, 0.02, 0.2, 0.02, 0.02, 0.2];
+    let mut sets = vec![(
+        "negative long accel with large offset",
+        [-1e308, 1e308, -1e308, 0.0, -1e308, 0.02, 0.02, 0.2],
+    )];
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut p = ok;
+        p[0] = bad;
+        sets.push(("non-finite start_value", p));
+    }
+    let labels = [
+        "offset_on_reverse",
+        "accel_init_long",
+        "accel_long",
+        "accel_max_long",
+        "accel_init_short",
+        "accel_short",
+        "accel_max_short",
+    ];
+    for (idx, label) in labels.into_iter().enumerate() {
+        for bad in [-0.02, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut p = ok;
+            p[idx + 1] = bad;
+            sets.push((label, p));
+        }
+    }
+    sets
+}
+
+fn bad_sarext_resume_param_sets() -> Vec<(&'static str, [f64; 7])> {
+    let ok = [0.0, 0.02, 0.02, 0.2, 0.02, 0.02, 0.2];
+    let mut sets = vec![(
+        "negative long accel with large offset",
+        [1e308, -1e308, 0.0, -1e308, 0.02, 0.02, 0.2],
+    )];
+    let labels = [
+        "offset_on_reverse",
+        "accel_init_long",
+        "accel_long",
+        "accel_max_long",
+        "accel_init_short",
+        "accel_short",
+        "accel_max_short",
+    ];
+    for (idx, label) in labels.into_iter().enumerate() {
+        for bad in [-0.02, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut p = ok;
+            p[idx] = bad;
+            sets.push((label, p));
+        }
+    }
+    sets
+}
+
+#[test]
+fn sarext_raw_series_entries_decline_invalid_parameters_without_panicking() {
+    use volas_compute::pass::States;
+
+    let high = [1e308; 12];
+    let low = [1e308; 12];
+    for (label, p) in bad_sarext_param_sets() {
+        assert!(
+            all_missing(&ind::sarext(&high, &low, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]), high.len()),
+            "raw::sarext accepted {label}: {p:?}"
+        );
+        for bounded in [false, true] {
+            assert!(
+                all_missing(
+                    &ind::sarext_with(&high, &low, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], bounded),
+                    high.len()
+                ),
+                "raw::sarext_with(bounded={bounded}) accepted {label}: {p:?}"
+            );
+            let mut sink = States::with_marks(vec![4]);
+            let values = ind::sarext_pass_with(
+                &high, &low, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], bounded, &mut sink,
+            );
+            assert!(all_missing(&values, high.len()), "raw::sarext_pass_with accepted {label}: {p:?}");
+            assert!(
+                sink.after.is_none() && sink.before.is_none() && sink.points.at(4).is_none(),
+                "raw::sarext_pass_with published state for {label}: {p:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sarext_raw_state_and_resume_entries_decline_invalid_parameters() {
+    let high = [1e308; 12];
+    let low = [1e308; 12];
+    for (label, p) in bad_sarext_param_sets() {
+        assert!(
+            ind::sarext_final_state(&high, &low, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]).is_none(),
+            "raw::sarext_final_state accepted {label}: {p:?}"
+        );
+        for bounded in [false, true] {
+            assert!(
+                ind::sarext_final_state_with(
+                    &high, &low, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], bounded,
+                )
+                .is_none(),
+                "raw::sarext_final_state_with(bounded={bounded}) accepted {label}: {p:?}"
+            );
+        }
+    }
+
+    // Valid admitted wide stop state after a single reversal bar with positive params.
+    let valid = ind::sarext_final_state(&high[..2], &low[..2], -1e308, 1e308, 0.0, 0.0, 0.0, 0.02, 0.02, 0.2).unwrap();
+    assert!(ind::sarext_state_admits(&valid));
+    for (label, p) in bad_sarext_resume_param_sets() {
+        for from in [2, high.len()] {
+            let mut out = vec![42.0];
+            assert!(
+                ind::sarext_resume(&high, &low, p[0], p[1], p[2], p[3], p[4], p[5], p[6], from, &valid, &mut out)
+                    .is_none(),
+                "raw::sarext_resume(from={from}) accepted {label}: {p:?}"
+            );
+            assert_eq!(out, [42.0]);
+            for bounded in [false, true] {
+                let mut out_w = vec![42.0];
+                assert!(
+                    ind::sarext_resume_with(
+                        &high, &low, p[0], p[1], p[2], p[3], p[4], p[5], p[6], from, &valid, &mut out_w, bounded,
+                    )
+                    .is_none(),
+                    "raw::sarext_resume_with(from={from}, bounded={bounded}) accepted {label}: {p:?}"
+                );
+                assert_eq!(out_w, [42.0]);
+            }
+        }
+        let mut next = [42.0; 7];
+        assert!(
+            ind::sarext_resume_one(&high, &low, p[0], p[1], p[2], p[3], p[4], p[5], p[6], 2, &valid, &mut next)
+                .is_none(),
+            "raw::sarext_resume_one accepted {label}: {p:?}"
+        );
+        assert_eq!(next, [42.0; 7]);
+    }
+}
+
+#[test]
+fn sarext_complete_entries_decline_invalid_parameters() {
+    use volas_compute::indicators as pubd;
+
+    let clean = [1e308; 12];
+    let mut gapped = clean;
+    gapped[2] = f64::NAN;
+    let valid = pubd::sarext_final_state(&clean[..2], &clean[..2], -1e308, 1e308, 0.0, 0.0, 0.0, 0.02, 0.02, 0.2).unwrap();
+
+    for (label, p) in bad_sarext_param_sets() {
+        for low in [&clean[..], &gapped[..]] {
+            assert!(
+                all_missing(&pubd::sarext(&clean, low, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]), clean.len()),
+                "indicators::sarext accepted {label}: {p:?}"
+            );
+            assert!(
+                pubd::sarext_final_state(&clean, low, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]).is_none(),
+                "indicators::sarext_final_state accepted {label}: {p:?}"
+            );
+        }
+    }
+
+    for (label, p) in bad_sarext_resume_param_sets() {
+        for low in [&clean[..], &gapped[..]] {
+            let mut out = vec![42.0];
+            assert!(
+                pubd::sarext_resume(&clean, low, p[0], p[1], p[2], p[3], p[4], p[5], p[6], 2, &valid, &mut out)
+                    .is_none(),
+                "indicators::sarext_resume accepted {label}: {p:?}"
+            );
+            assert_eq!(out, [42.0]);
+            let mut next = [42.0; 7];
+            assert!(
+                pubd::sarext_resume_one(&clean, low, p[0], p[1], p[2], p[3], p[4], p[5], p[6], 2, &valid, &mut next)
+                    .is_none(),
+                "indicators::sarext_resume_one accepted {label}: {p:?}"
+            );
+            assert_eq!(next, [42.0; 7]);
+        }
+    }
+}
+
+#[test]
+fn sarext_wide_exponent_overflow_on_raw_missing_prices_propagates_instead_of_panicking() {
+    use volas_compute::pass::States;
+
+    // All parameters are valid (finite, non-negative). Bar 1 reverses to long with wide
+    // stop ~-1e616; bars 2..12 have NaN low so sar_limit does not clamp, bar 3 ramps af to
+    // 1e308, and each subsequent bar adds ~1024 to the binary exponent past Wide's 8192 cap.
+    let high = [1e308, 1e308, 1e308, 1.5e308, 1.5e308, 1.5e308, 1.5e308, 1.5e308, 1.5e308, 1.5e308, 1.5e308, 1.5e308];
+    let low = [1e308, 1e308, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN];
+
+    assert!(all_missing(&ind::sarext(&high, &low, -1e308, 1e308, 0.0, 1e308, 1e308, 0.02, 0.02, 0.2), high.len()));
+    let mut sink = States::with_marks(vec![3]);
+    let pass_vals = ind::sarext_pass_with(&high, &low, -1e308, 1e308, 0.0, 1e308, 1e308, 0.02, 0.02, 0.2, false, &mut sink);
+    assert!(all_missing(&pass_vals, high.len()));
+    assert!(sink.after.is_none() && sink.before.is_none() && sink.points.at(3).is_none());
+    assert!(ind::sarext_final_state(&high, &low, -1e308, 1e308, 0.0, 1e308, 1e308, 0.02, 0.02, 0.2).is_none());
+
+    // Prefix up to bar 2 produces a valid wide state; resuming through bar 11 must roll back `out`.
+    let seed = ind::sarext_final_state(&high[..2], &low[..2], -1e308, 1e308, 0.0, 1e308, 1e308, 0.02, 0.02, 0.2).unwrap();
+    assert!(ind::sarext_state_admits(&seed));
+    let mut out = vec![42.0];
+    assert!(ind::sarext_resume(&high, &low, 1e308, 0.0, 1e308, 1e308, 0.02, 0.02, 0.2, 2, &seed, &mut out).is_none());
+    assert_eq!(out, [42.0]);
+
+    // Single-step from an admitted 8192-exponent state whose next projection exceeds 8192 leaves `next` untouched.
+    // Positive wide stop (+1.5 * 2^8192) in long mode with NaN low does not reverse (`NaN <= +inf` is false);
+    // projecting with af = 1e308 flips to ~-1.5 * 2^9216 (-inf), which sar_limit does not clamp in long mode.
+    let at_cap = [8194.0, 1e308, 0.02, 1.5e308, 1.5, 1.5e308, 1e308];
+    assert!(ind::sarext_state_admits(&at_cap));
+    let step_h = [1e308, 1e308, 1.5e308];
+    let step_l = [1e308, f64::NAN, f64::NAN];
+    let mut next = [42.0; 7];
+    assert!(ind::sarext_resume_one(&step_h, &step_l, 1e308, 0.0, 1e308, 1e308, 0.02, 0.02, 0.2, 2, &at_cap, &mut next).is_none());
+    assert_eq!(next, [42.0; 7]);
+
+    // Raw infinite extreme while reversing into a wide stop with zero acceleration yields
+    // a NaN projection (power == 0.0) without panicking.
+    let inf_ep_h = [1e308, 1e308, 1e308];
+    let inf_ep_l = [1e308, f64::NEG_INFINITY, 1e308];
+    let inf_ep = ind::sarext(&inf_ep_h, &inf_ep_l, 1e308, 1e308, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    assert_eq!(inf_ep.len(), 3);
+    assert!(inf_ep[0].is_nan() && inf_ep[1] == f64::NEG_INFINITY && inf_ep[2].is_nan());
+
+    // Valid unit acceleration on a wide reversal stop projects to the finite extreme and clamps.
+    let unit_h = [1e300, 1e300 + 1e295, 1e300 + 2e295];
+    let unit_l = [1e300, 1e300, 1e300 + 1e295];
+    let unit = ind::sarext(&unit_h, &unit_l, -1e300, 1e100, 1.0, 0.0, 1.0, 0.02, 0.02, 0.2);
+    assert_eq!(unit[2], 1e300);
+
+    // Bounded fast path for sarext matches the general path bit-for-bit across long and short runs.
+    let bh = [10.0, 12.0, 14.0, 9.0, 8.0, 15.0];
+    let bl = [8.0, 9.0, 11.0, 7.0, 6.0, 12.0];
+    let general = ind::sarext_with(&bh, &bl, 0.0, 0.05, 0.02, 0.02, 0.2, 0.02, 0.02, 0.2, false);
+    let proven = ind::sarext_with(&bh, &bl, 0.0, 0.05, 0.02, 0.02, 0.2, 0.02, 0.02, 0.2, true);
+    assert_eq!(
+        proven.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        general.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+    );
+
+    // Short `next` slice is declined before stepping for both sar_resume_one and sarext_resume_one.
+    let sar_valid = ind::sar_final_state(&bh[..2], &bl[..2], 0.02, 0.2).unwrap();
+    let ext_valid = ind::sarext_final_state(&bh[..2], &bl[..2], 0.0, 0.0, 0.02, 0.02, 0.2, 0.02, 0.02, 0.2).unwrap();
+    let mut short = [42.0; 5];
+    assert!(ind::sar_resume_one(&bh, &bl, 0.02, 0.2, 2, &sar_valid, &mut short).is_none());
+    assert!(ind::sarext_resume_one(&bh, &bl, 0.0, 0.02, 0.02, 0.2, 0.02, 0.02, 0.2, 2, &ext_valid, &mut short).is_none());
+    assert_eq!(short, [42.0; 5]);
+}
+
+#[test]
+fn sar_raw_and_complete_entries_decline_invalid_parameters() {
+    use volas_compute::indicators as pubd;
+
+    let high = [10.0, 12.0, 14.0, 13.0, 15.0];
+    let low = [8.0, 9.0, 11.0, 10.0, 12.0];
+    let mut gapped_low = low;
+    gapped_low[2] = f64::NAN;
+    let valid = ind::sar_final_state(&high[..2], &low[..2], 0.02, 0.2).unwrap();
+    assert!(ind::sar_state_admits(&valid));
+
+    let bad_pairs = [
+        (-0.02, 0.2),
+        (0.02, -0.2),
+        (f64::NAN, 0.2),
+        (0.02, f64::NAN),
+        (f64::INFINITY, 0.2),
+        (0.02, f64::INFINITY),
+        (f64::NEG_INFINITY, 0.2),
+        (0.02, f64::NEG_INFINITY),
+    ];
+
+    for (acc, max) in bad_pairs {
+        assert!(all_missing(&ind::sar(&high, &low, acc, max), high.len()), "raw::sar({acc}, {max})");
+        assert!(ind::sar_final_state(&high, &low, acc, max).is_none(), "raw::sar_final_state({acc}, {max})");
+        for bounded in [false, true] {
+            assert!(all_missing(&ind::sar_with(&high, &low, acc, max, bounded), high.len()));
+            assert!(ind::sar_final_state_with(&high, &low, acc, max, bounded).is_none());
+            for from in [2, high.len()] {
+                let mut out_w = vec![42.0];
+                assert!(ind::sar_resume_with(&high, &low, acc, max, from, &valid, &mut out_w, bounded).is_none());
+                assert_eq!(out_w, [42.0]);
+            }
+        }
+        for from in [2, high.len()] {
+            let mut out = vec![42.0];
+            assert!(ind::sar_resume(&high, &low, acc, max, from, &valid, &mut out).is_none());
+            assert_eq!(out, [42.0]);
+        }
+        let mut next = [42.0; 6];
+        assert!(ind::sar_resume_one(&high, &low, acc, max, 2, &valid, &mut next).is_none());
+        assert_eq!(next, [42.0; 6]);
+
+        for l in [&low[..], &gapped_low[..]] {
+            assert!(all_missing(&pubd::sar(&high, l, acc, max), high.len()));
+            assert!(pubd::sar_final_state(&high, l, acc, max).is_none());
+            let mut out = vec![42.0];
+            assert!(pubd::sar_resume(&high, l, acc, max, 2, &valid, &mut out).is_none());
+            assert_eq!(out, [42.0]);
+            let mut next = [42.0; 6];
+            assert!(pubd::sar_resume_one(&high, l, acc, max, 2, &valid, &mut next).is_none());
+            assert_eq!(next, [42.0; 6]);
+        }
+    }
+}
