@@ -26,29 +26,41 @@ fn candle_wide_mean_retains_subnormal_ranges_when_overflowing_bars_cancel() {
 
 #[test]
 fn sarext_wide_stop_above_exponent_8192_does_not_panic_and_resumes() {
-    // Start short with sar=1.5e308 and ep=low[1]=1e308. Bar 2 reverses to long with
-    // stop=0.5e308 - 0.5e308 * 1e308 ~ -0.5e616 (power ~2046); each subsequent long
-    // bar multiplies the negative stop by ~(1 + 1e308), crossing exponent 8192 on bar 9.
     let mut high = [1.6e308; 12];
     high[0] = 1.2e308;
     high[1] = 1.2e308;
     let mut low = [0.5e308; 12];
     low[0] = 1.0e308;
     low[1] = 1.0e308;
+
+    // Row 2 reverses to long with a negative wide stop and zero acceleration.
+    // Row 3 raises the high, ramping acceleration to 1e308. Missing lows leave
+    // the alternating projections unclamped as their exponent passes 8192.
+    let mut batch_high = high;
+    batch_high[2] = 1.5e308;
+    let mut batch_low = low;
+    batch_low[2..].fill(f64::NAN);
     let full = ind::sarext(
-        &high, &low, -1.5e308, 1.0e308, -1.0e308, 0.0, -1.0e308, 0.02, 0.02, 0.2,
+        &batch_high, &batch_low, -1.5e308, 1.0e308, 0.0, 1.0e308, 1.0e308, 0.02, 0.02, 0.2,
     );
     assert_eq!(full.len(), high.len());
-    assert!(full[10].is_infinite() && full[10].is_sign_negative());
 
     let split = 10;
+    assert_eq!(full[split..], [f64::INFINITY, f64::NEG_INFINITY]);
     let state = ind::sarext_final_state(
-        &high[..split], &low[..split], -1.5e308, 1.0e308,
-        -1.0e308, 0.0, -1.0e308, 0.02, 0.02, 0.2,
+        &batch_high[..split], &batch_low[..split], -1.5e308, 1.0e308,
+        0.0, 1.0e308, 1.0e308, 0.02, 0.02, 0.2,
     )
     .expect("wide stop state");
     assert!(state[0].abs() > 8194.0, "expected exponent > 8192, got dir={}", state[0]);
     assert!(Wide::admits_words([state[4], state[0].abs() - 2.0]));
+    let mut batch_resumed = Vec::new();
+    ind::sarext_resume(
+        &batch_high, &batch_low, 1.0e308, 0.0, 1.0e308, 1.0e308, 0.02, 0.02, 0.2,
+        split, &state, &mut batch_resumed,
+    )
+    .expect("resume from the captured wide stop");
+    assert_eq!(batch_resumed, full[split..]);
 
     // Valid non-negative acceleration state carrying an exponent above 8192 admits and resumes.
     let valid_wide = [10_002.0, 0.02, 0.02, 1.6e308, -1.5, 1.6e308, 0.5e308];
