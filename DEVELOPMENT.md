@@ -364,13 +364,13 @@ The repository configures no target features: every build, a published wheel or 
 build from the sdist, targets its platform's baseline CPU. The exact-arithmetic
 helpers call `f64::mul_add`, which is correctly rounded whether a CPU instruction or
 the platform's `fma` function computes it. aarch64 has FMA in its baseline; on x86 a
-kernel whose loop uses those helpers is declared through `volas_core::fma_dispatch!`,
+kernel whose loop uses those helpers is declared through `volas_numeric::fma_dispatch!`,
 which compiles it for the baseline CPU and for FMA and picks the FMA build at run time
-where `volas_core::isa::fma` reports the CPU supports it (on other targets the macro
+where `volas_numeric::isa::fma` reports the CPU supports it (on other targets the macro
 expands to the function as written). A new kernel loop that reaches `mul_add` is
-declared the same way. `volas_core::isa::baseline` runs code on the baseline builds;
-the `fma_paths` tests of volas-core, volas-compute and volas-directive compare the two
-builds of every kernel bit for bit.
+declared the same way. `volas_numeric::isa::baseline` runs code on the baseline builds.
+The decimal rounding tests in `volas-numeric` and the `fma_paths` tests in
+`volas-compute` and `volas-directive` compare results bit for bit.
 
 Training covers the public indicator inventory and the existing live, first-cache,
 range and interop factories. Its versioned operation budget is independent of
