@@ -1,14 +1,14 @@
 """Series floor division (`//`) — pandas parity.
 
-`int // int` stays integer and floors toward -inf; a present zero divisor promotes
-the whole result to float (`inf` / `-inf` / `nan`), exactly as pandas; any float
-operand is float; NA propagates; `bool // bool` errors (like true division).
+`int // int` stays integer and floors toward -inf; a present dividend paired with
+a present zero divisor promotes the whole result to float (`inf` / `-inf` / `nan`).
+Any float operand yields float, NA propagates, and `bool // bool` errors.
 """
 
 import numpy as np
 import pandas as pd
 import pytest
-from volas import DataFrame
+from volas import NA, DataFrame
 
 
 def _s(data, dtype=None):
@@ -61,6 +61,59 @@ def test_floordiv_na_propagates_keeping_int():
     r = _s([10, None, 30]) // _s([3, 3, None])
     assert r.dtype == 'int64' and r.isna().to_list() == [False, True, True]
     assert r.to_list()[0] == 3
+
+
+@pytest.mark.parametrize(
+    'dividends, dividend_dtype, divisors, divisor_dtype, dtype, quotient',
+    [
+        pytest.param([0, 10], None, [0, 3], None, 'int64', 3, id='int64'),
+        pytest.param([0, 4], np.int32, [0, 2], np.int32, 'int32', 2, id='int32'),
+        pytest.param([0, 4], np.int32, [False, True], None, 'int32', 4, id='int32-bool'),
+        pytest.param([False, True], None, [0, 1], None, 'int64', 1, id='bool-int64'),
+    ],
+)
+def test_floordiv_zero_with_missing_dividend_keeps_dtype(dividends, dividend_dtype, divisors, divisor_dtype, dtype, quotient):
+    dividend = _s(dividends, dividend_dtype)
+    dividend[0] = None
+    result = dividend // _s(divisors, divisor_dtype)
+    assert result.dtype == dtype
+    assert result.to_list() == [NA, quotient]
+
+
+@pytest.mark.parametrize(
+    'dtype, zero, expected_dtype',
+    [
+        pytest.param(np.int64, 0, 'int64', id='int64-python-int'),
+        pytest.param(np.int32, 0, 'int64', id='int32-python-int'),
+        pytest.param(np.int32, np.int32(0), 'int32', id='int32-numpy-int32'),
+    ],
+)
+def test_floordiv_all_missing_slice_by_scalar_zero_keeps_integer_supertype(dtype, zero, expected_dtype):
+    dividend = _s([1, 0], dtype)
+    dividend[1] = None
+    result = dividend.iloc[1:2] // zero
+    assert result.dtype == expected_dtype
+    assert result.to_list() == [NA]
+
+
+@pytest.mark.parametrize(
+    'dividends, divisors, expected',
+    [
+        pytest.param([None, 2**53 + 1], [0, 2], [NA, 2**52], id='missing-first'),
+        pytest.param([2**53 + 1, None], [2, 0], [2**52, NA], id='missing-last'),
+    ],
+)
+def test_floordiv_keeps_large_dividend_exact_beside_missing_zero_pair(dividends, divisors, expected):
+    result = _s(dividends) // _s(divisors)
+    pandas_result = pd.Series(dividends, dtype='Int64') // pd.Series(divisors, dtype='Int64')
+    assert result.dtype == 'int64' and pandas_result.dtype == pd.Int64Dtype()
+    assert result.to_list() == [NA if value is pd.NA else value for value in pandas_result] == expected
+
+
+def test_reflected_floordiv_missing_scalar_ignores_zero_and_large_divisors():
+    result = NA // _s([0, 2**53 + 1])
+    assert result.dtype == 'int64'
+    assert result.to_list() == [NA, NA]
 
 
 def test_floordiv_bool_bool_errors():

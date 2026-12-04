@@ -833,6 +833,19 @@ fn get_i64_reads_every_integer_like_dtype() {
 }
 
 #[test]
+fn floordiv_ignores_zero_divisor_when_dividend_is_missing() {
+    let present = Validity::from_valid_iter(2, [false, true]).unwrap();
+    // A float64 conversion cannot represent the second dividend exactly.
+    let dividend = Column::i64_masked(vec![0, (1 << 53) + 1], present.clone());
+    let result = dividend.floordiv(&Column::i64(vec![0, 2])).unwrap();
+    assert_eq!(result, Column::i64_masked(vec![0, 1 << 52], present.clone()));
+
+    let dividend = Column::i32_masked(vec![0, 4], present.clone());
+    let result = dividend.floordiv(&Column::bool(vec![false, true])).unwrap();
+    assert_eq!(result, Column::i32_masked(vec![0, 4], present));
+}
+
+#[test]
 fn binary_ops_reject_unequal_lengths() {
     // Every two-column operation owns one equal-length check: a mismatch is a
     // `Shape` error — never a truncated result, a panic, or an unchecked read.
