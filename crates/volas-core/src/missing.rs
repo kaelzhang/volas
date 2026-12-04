@@ -7,10 +7,10 @@ pub fn is_missing(x: f64) -> bool {
 }
 
 /// Inclusive magnitude limit of an admitted column.
-pub const INPUT_MAGNITUDE_LIMIT: f64 = f64::from_bits((1023 + 400) << 52);
+pub const INPUT_MAGNITUDE_LIMIT: f64 = volas_numeric::ieee::BAND_LIMIT;
 
 /// Inclusive lower magnitude of nonzero cells in an admitted band.
-pub const INPUT_MAGNITUDE_FLOOR: f64 = f64::from_bits((1023 - 400) << 52);
+pub const INPUT_MAGNITUDE_FLOOR: f64 = volas_numeric::ieee::BAND_FLOOR;
 
 /// What is known about the f64 values read from a numeric column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

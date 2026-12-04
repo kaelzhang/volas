@@ -1,11 +1,11 @@
 //! The baseline and FMA builds of the pandas-style window kernels compute the same bits
 //! (the directive kernels are compared over the whole inventory in volas-directive's
 //! `fma_paths` test). Each statistic is computed on the build this CPU selects and again
-//! inside `volas_core::isa::baseline`; where the baseline instruction set has FMA there
+//! inside `volas_numeric::isa::baseline`; where the baseline instruction set has FMA there
 //! is one build and the two runs coincide.
 
 use volas_compute::{raw::indicators as ind, window};
-use volas_core::isa;
+use volas_numeric::isa;
 
 /// Series whose exact sums, products and remainders exercise every `mul_add`: a level
 /// that dwarfs its spread, ties, huge and tiny magnitudes, missing and infinite rows.

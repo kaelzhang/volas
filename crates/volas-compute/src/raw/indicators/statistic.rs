@@ -106,7 +106,7 @@ fn linreg_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut imp
     out.finish()
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// A guarded regression slide. A non-finite window is fitted directly on its rows.
 /// The exact running sums are `Σy` and `Σ age·y` (newest age zero, products
 /// from [`Csum::add_prod`]). Updating the weighted sum adds the old `Σy` and
@@ -190,7 +190,7 @@ fn linreg_sums(rows: &[f64], admit: impl Fn(f64) -> bool) -> (Csum, Csum) {
 #[cold]
 #[inline(never)]
 fn linreg_sums_shifted(rows: &[f64], scale_exp: i32) -> (Csum, Csum) {
-    linreg_sums_by(rows, |y| Some(volas_core::float::shift(y, -scale_exp)))
+    linreg_sums_by(rows, |y| Some(volas_numeric::ieee::shift(y, -scale_exp)))
 }
 
 fn linreg_sums_by(rows: &[f64], term: impl Fn(f64) -> Option<f64>) -> (Csum, Csum) {
@@ -198,7 +198,7 @@ fn linreg_sums_by(rows: &[f64], term: impl Fn(f64) -> Option<f64>) -> (Csum, Csu
     (sum_y, sum_xy)
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// [`linreg_sums`] over an [`Accumulator`].
 fn linreg_sums_in[A: Accumulator]::[A](rows: &[f64], term: &impl Fn(f64) -> Option<f64>) -> [A; 2] {
     #[cfg(test)]
@@ -412,7 +412,7 @@ fn var_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl c
     out.finish()
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// A guarded variance slide over `[Σx, Σ(x − K)²]`, with an exactness report.
 /// Rebuild the sums at each absolute period boundary (where `K` changes) or
 /// when a sum goes inexact. See [`shift_row`] and [`var_read`].
@@ -559,7 +559,7 @@ pub fn correl(x: &[f64], y: &[f64], period: usize, origin: usize) -> Vec<f64> {
     correl_pass(x, y, period, origin, &mut ())
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// Batch computation with terminal-state publication.
 pub fn correl_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
     if !super::same_len(&[x, y]) {
@@ -740,7 +740,7 @@ fn correl_doubted(x: &[f64], y: &[f64], i: usize, period: usize, (kx, ky): (f64,
     crate::range::amortized::correl_window_recover(&x[i + 1 - period..=i], &y[i + 1 - period..=i], (kx, ky))
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// One row of [`correl`] at `i`, resumed from `slide` (drop, then add) — the careful
 /// slide, which the fast loop follows on clean windows. A window holding a missing
 /// row is missing: its zero-variance result (0) is a value of complete windows only.
@@ -806,7 +806,7 @@ pub(crate) fn read_linreg_state(period: usize, state: &[f64]) -> Option<(Csum, C
     Some((sum_d, sum_ad, bad, seen, pos))
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// One row of the linear-regression `line` at `row` — the careful [`linreg_fit_with`]
 /// loop's row — from `state` into `next`.
 pub fn linreg_step(
@@ -874,7 +874,7 @@ pub fn var_state(data: &[f64], period: usize, origin: usize) -> Option<Vec<f64>>
     })
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// One row of [`var`] (or, with `Some(nbdev)`, [`stddev`]) at `row`, from `state` into
 /// `next` — the careful [`rolling_var_with`] loop's row.
 pub fn var_step(

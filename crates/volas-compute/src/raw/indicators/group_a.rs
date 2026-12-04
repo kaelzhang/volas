@@ -207,7 +207,8 @@ fn cmf_settled(bars: [&[f64]; 4], n: usize, i: usize, flow: f64, volume: f64) ->
 #[cold]
 #[inline(never)]
 fn cmf_wide([high, low, close, volume]: [&[f64]; 4], n: usize, i: usize, value: f64) -> f64 {
-    use volas_core::float::{QuotientSum, Wide, WideSum};
+    use volas_numeric::quotient::QuotientSum;
+    use volas_numeric::wide::{Wide, WideSum};
 
     let rows = i + 1 - n..=i;
     if rows.clone().any(|j| missing::any_of(&[high[j], low[j], close[j], volume[j]])) {
@@ -289,15 +290,15 @@ fn chop_finish_wide(bars: [&[f64]; 3], tr: &[f64], [hh, ll]: [&[f64]; 2], n: usi
 
 #[cold]
 fn chop_log_wide(bars: [&[f64]; 3], tr: &[f64], rows: std::ops::RangeInclusive<usize>, [hh, ll]: [f64; 2]) -> f64 {
-    use volas_core::float::{wide_average, Wide};
+    use volas_numeric::wide::{wide_mean, Wide};
     let ranges = &tr[rows.clone()];
     let total = if ranges.iter().any(|x| x.is_infinite()) {
         let (sum, scale) = super::tr_window_sum(bars, rows);
-        Wide::of(sum.value()).div(Wide::of(scale))
+        Wide::of(sum.value()) / Wide::of(scale)
     } else {
-        wide_average(ranges.iter().copied().map(Wide::of), 1)
+        wide_mean(ranges.iter().copied().map(Wide::of), 1)
     };
-    total.div(Wide::difference(hh, ll)).log10()
+    (total / Wide::difference(hh, ll)).log10()
 }
 
 /// KST Know Sure Thing (Pring): `1*RCMA1 + 2*RCMA2 + 3*RCMA3 + 4*RCMA4`, where
@@ -347,7 +348,8 @@ fn kst_value_wide(close: &[f64], row: usize, legs: [f64; 4]) -> f64 {
     if legs.iter().all(|v| v.is_finite()) {
         return crate::range::widened(legs, 1, kst_weighted_sum);
     }
-    use volas_core::float::{QuotientSum, Wide};
+    use volas_numeric::quotient::QuotientSum;
+    use volas_numeric::wide::Wide;
     let mut sum = QuotientSum::default();
     // A common denominator keeps the weighted legs together until rounding.
     const DIVISOR: usize = 30;
@@ -659,7 +661,7 @@ pub fn kst_state(close: &[f64], origin: usize) -> Option<Vec<f64>> {
     })
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// One row of [`kst`] at `row`, from `state` into `next`.
 pub fn kst_step(close: &[f64], row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
     const S: usize = kernels::SMA_STATE;

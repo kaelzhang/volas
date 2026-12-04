@@ -1,9 +1,11 @@
+//! Error-free two-word primitives (`Compensated`) and compensated sample centers.
+
 use std::ops::{Add, Mul, Neg, Sub};
 
-use super::{compensated_add, mean_of_words, two_sum, Exact};
+use super::Exact;
+use crate::ieee::{compensated_add, mean_of_words, two_diff, two_prod, two_sum};
 
 /// Error-free two-word primitives shared by native `f64` and wide-exponent numbers.
-#[doc(hidden)]
 pub trait Compensated:
     Copy
     + Default
@@ -26,15 +28,12 @@ impl Compensated for f64 {
 
     #[inline(always)]
     fn two_diff(a: Self, b: Self) -> (Self, Self) {
-        let s = a - b;
-        let bv = s - a;
-        (s, (a - (s - bv)) - (b + bv))
+        two_diff(a, b)
     }
 
     #[inline(always)]
     fn two_prod(a: Self, b: Self) -> (Self, Self) {
-        let p = a * b;
-        (p, a.mul_add(b, -p))
+        two_prod(a, b)
     }
 
     #[inline(always)]
@@ -52,7 +51,6 @@ fn fast_two_sum<T: Compensated>(a: T, b: T) -> (T, T) {
 
 /// Unrounded difference `value - center.high == diff + err` alongside the
 /// rounded deviation `value - (center.high + center.low)` for moment updates.
-#[doc(hidden)]
 #[derive(Clone, Copy)]
 pub struct ExactDeviation<T> {
     diff: T,
@@ -69,7 +67,6 @@ impl<T: Copy> ExactDeviation<T> {
 
 /// Two-word normalized step ratio computed once per observation and shared
 /// across paired columns in [`Center::weighted_step`].
-#[doc(hidden)]
 #[derive(Clone, Copy)]
 pub struct StepWeights<T> {
     anchor_value: bool,
@@ -122,7 +119,6 @@ impl<T: Compensated> StepWeights<T> {
 /// A sample or weighted mean with its rounding residual. Use it in the same
 /// binary units as the sample. The caller can retry in normalized units if the
 /// sum or deviation powers leave their usable range.
-#[doc(hidden)]
 #[derive(Clone, Copy, Default)]
 pub struct Center<T = f64> {
     high: T,
@@ -297,5 +293,24 @@ mod tests {
             let d2 = c1.exact_deviation(alpha * jump);
             assert_eq!(d2.value(), expected_dx2);
         }
+    }
+
+    #[test]
+    fn center_of_rows_powers_and_map_preserve_exact_residuals() {
+        let [cx, cy] = Center::of_rows([[1.0, 10.0], [2.0, 20.0], [3.0, 30.0]].into_iter());
+        assert_eq!((cx.high(), cx.low()), (2.0, 0.0));
+        assert_eq!(cy.deviation(30.0), 10.0);
+        let mapped = cx.map(|v| v * 2.0);
+        assert_eq!((mapped.high(), mapped.low()), (4.0, 0.0));
+
+        // Force exact expansion fallback (`sum_words`) when compensated_add loses exactness.
+        let wide_gap = [1e40, 1e20, 1.0, -1e40, -1e20, 0.0, 0.0, 0.0];
+        let c = Center::of(wide_gap.iter().copied());
+        assert_eq!(c.high(), 0.125);
+        assert_eq!(c.low(), 0.0);
+        let (s2, s3, m3) = Center::of([1.0, 2.0, 6.0].into_iter()).third_powers(&[1.0, 2.0, 6.0]);
+        assert!((s2 - 14.0).abs() < 1e-12 && (s3 - 18.0).abs() < 1e-12 && m3 >= s3.abs());
+        let (f2, f4) = Center::of([1.0, 2.0, 3.0].into_iter()).fourth_powers(&[1.0, 2.0, 3.0]);
+        assert!((f2 - 2.0).abs() < 1e-12 && (f4 - 2.0).abs() < 1e-12);
     }
 }

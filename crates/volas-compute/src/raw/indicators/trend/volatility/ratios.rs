@@ -1,7 +1,7 @@
 //! The normalized true-range projections keep decaying ATR and EMA terms live.
 
 use crate::range::decay::{DecayScale, Magnitude, near_decay};
-use volas_core::float::Wide;
+use volas_numeric::wide::Wide;
 use super::{Atr, atr_final_state, atr_project, kcw_value, natr_value, smoothing, tr_at_aligned, tr_value};
 use super::super::{ema, ema_final_state};
 
@@ -74,7 +74,7 @@ impl RatioAtr {
             return self.atr.read_ratio(close, [100.0, 1.0], natr_value);
         }
         if close == 0.0 && !self.atr.0.is_nan() { return 0.0; }
-        self.wide().div(Wide::of(close)).mul(Wide::of(100.0)).value()
+        ((self.wide() / Wide::of(close)) * Wide::of(100.0)).value()
     }
 
     #[inline]
@@ -83,7 +83,7 @@ impl RatioAtr {
             return self.atr.read_ratio(ema.value, [mult, 2.0], |a, e| kcw_value(e, a, mult));
         }
         if ema.value == 0.0 { return f64::NAN; }
-        self.wide().mul(Wide::new(mult, 1)).div(ema.scale.wide(ema.value)).value()
+        ((self.wide() * Wide::new(mult, 1)) / ema.scale.wide(ema.value)).value()
     }
 }
 

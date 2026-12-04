@@ -111,7 +111,7 @@ pub fn mass_index_final_state_with(high: &[f64], low: &[f64], n: usize, origin: 
     Some(state)
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// One row of [`mass_index`] from the carried `state` (see [`mass_index_final_state`]):
 /// advance the EMA9 cascade by the row's range, form its ratio, and slide the guarded
 /// `n`-sum over the window of carried ratios plus the new one; the state as of the row is

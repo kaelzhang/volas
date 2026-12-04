@@ -7,20 +7,15 @@ use super::{
     segment_end, value_exponent,
 };
 use crate::accum::{Csum, centred, two_prod};
-use volas_core::float::{CenteredQuotientSums, Quotient, Wide, WideSum, shift};
+use volas_numeric::ieee::shift;
+use volas_numeric::quotient::{CenteredQuotientSums, Quotient};
+use volas_numeric::wide::{Wide, WideSum};
 
 /// Window exponent span below which `correl` preserves the ordinary shifted-sum
 /// rounding; segments allow up to `CORREL_SEG_SPAN` (100 bits of headroom) so
 /// gradual ramps still amortize.
 const CORREL_WIN_SPAN: i32 = 300;
 const CORREL_SEG_SPAN: i32 = 400;
-
-#[inline(always)]
-fn wide_sqrt(w: Wide) -> Wide {
-    let (sig, exp) = w.parts();
-    let norm = if exp & 1 == 0 { sig } else { sig * 2.0 };
-    Wide::new(norm.sqrt(), exp.div_euclid(2) as i32)
-}
 
 #[inline(always)]
 fn correl_terms(x: f64, y: f64, (kx, ky): (f64, f64)) -> [f64; 5] {
@@ -89,7 +84,7 @@ impl WideCorrel {
         if xx.parts().0 <= 0.0 || yy.parts().0 <= 0.0 {
             return 0.0;
         }
-        let divisor = wide_sqrt(xx).mul(wide_sqrt(yy));
+        let divisor = xx.sqrt() * yy.sqrt();
         self.sxy.comoment_divided_by_wide(&self.sx, &self.sy, p, divisor).clamp(-1.0, 1.0)
     }
 }
@@ -396,10 +391,10 @@ fn csum_pair_to_wide(s: Csum, exp: i32) -> WideSum {
     let mut w = WideSum::default();
     let (hi, lo) = s.words();
     if hi != 0.0 {
-        w.add(Wide::new(hi, exp));
+        w.add(Wide::new(hi, i64::from(exp)));
     }
     if lo != 0.0 {
-        w.add(Wide::new(lo, exp));
+        w.add(Wide::new(lo, i64::from(exp)));
     }
     w
 }
@@ -614,18 +609,18 @@ impl AmortizedBeta {
                 let mut sxx = csum_pair_to_wide(sums[2], 2 * *ex);
                 let (l_hi, l_lo) = sums[3].words();
                 if l_hi != 0.0 {
-                    sxx.add(Wide::new(l_hi, 2 * *ex));
+                    sxx.add(Wide::new(l_hi, 2 * i64::from(*ex)));
                 }
                 if l_lo != 0.0 {
-                    sxx.add(Wide::new(l_lo, 2 * *ex));
+                    sxx.add(Wide::new(l_lo, 2 * i64::from(*ex)));
                 }
                 let mut sxy = csum_pair_to_wide(sums[4], *ex + *ey);
                 let (c_hi, c_lo) = sums[5].words();
                 if c_hi != 0.0 {
-                    sxy.add(Wide::new(c_hi, *ex + *ey));
+                    sxy.add(Wide::new(c_hi, i64::from(*ex + *ey)));
                 }
                 if c_lo != 0.0 {
-                    sxy.add(Wide::new(c_lo, *ex + *ey));
+                    sxy.add(Wide::new(c_lo, i64::from(*ex + *ey)));
                 }
                 let variance = sxx.comoment_numerator(&sx, &sx, p);
                 let cross = sxy.comoment_numerator(&sx, &sy, p);

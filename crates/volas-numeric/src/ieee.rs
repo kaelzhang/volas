@@ -1,0 +1,439 @@
+//! Binary exponents, power-of-two scaling, error-free transformations (EFT),
+//! and shared IEEE-754 magnitude band guards.
+
+use crate::wide::Wide;
+
+/// Inclusive upper magnitude limit (`2^400`) of the admitted input band.
+pub const BAND_LIMIT: f64 = f64::from_bits((1023 + 400) << 52);
+
+/// Inclusive lower nonzero magnitude floor (`2^-400`) of the admitted input band.
+pub const BAND_FLOOR: f64 = f64::from_bits((1023 - 400) << 52);
+
+/// Lower bound (`2^-380`) of the unscaled recursive/window ordinary band.
+pub const ORDINARY_LOW: f64 = f64::from_bits((1023 - 380) << 52);
+
+/// Upper bound (`2^480`) of the unscaled recursive/window ordinary band.
+pub const ORDINARY_HIGH: f64 = f64::from_bits((1023 + 480) << 52);
+
+/// Lowest trusted second moment (`2^-960`) before subnormal / tail loss.
+pub const MOMENT_LOWEST: f64 = f64::from_bits((1023 - 960) << 52);
+
+/// Lower bound (`2^-240`) of the scale-free second-to-fourth moment band.
+pub const MOMENT_LOW: f64 = f64::from_bits((1023 - 240) << 52);
+
+/// Upper bound (`2^240`) of the scale-free second-to-fourth moment band.
+pub const MOMENT_HIGH: f64 = f64::from_bits((1023 + 240) << 52);
+
+/// Threshold (`2^-900`) below which recursive decay approaches subnormal underflow.
+const DECAY_EDGE: f64 = f64::from_bits((1023 - 900) << 52);
+
+/// `a + b` as its rounded value and its exact rounding error (Knuth's TwoSum).
+#[inline(always)]
+pub fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let bv = s - a;
+    (s, (a - (s - bv)) + (b - bv))
+}
+
+/// Dekker's error-free addition when `|a| >= |b|`.
+#[inline(always)]
+pub fn fast_two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    (s, b - (s - a))
+}
+
+/// `a - b` as its rounded value and its exact rounding error (Knuth's TwoDiff).
+#[inline(always)]
+pub fn two_diff(a: f64, b: f64) -> (f64, f64) {
+    let s = a - b;
+    let bv = s - a;
+    (s, (a - (s - bv)) - (b + bv))
+}
+
+/// FMA-based error-free product `a * b == p + e` when no overflow or underflow occurs.
+/// Callers on hot paths must execute inside [`crate::fma_dispatch!`].
+#[inline(always)]
+pub fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b;
+    (p, a.mul_add(b, -p))
+}
+
+/// Add a term to two sum words and report whether they still hold the exact sum.
+#[inline(always)]
+pub fn compensated_add(high: f64, low: f64, term: f64) -> (f64, f64, bool) {
+    let (sum, error) = two_sum(high, term);
+    let correction = low + error;
+    (sum, correction, (correction - low == error) & (correction - error == low))
+}
+
+/// The quotient of a sum's canonical words `(hi, lo)` by `divisor`: the
+/// quotient of `hi`, corrected by the exact remainder (FMA) and the low word.
+#[inline(always)]
+pub fn mean_of_words((hi, lo): (f64, f64), divisor: f64) -> f64 {
+    let inv = 1.0 / divisor;
+    let q = hi * inv;
+    let r = (-q).mul_add(divisor, hi) + lo;
+    q + r * inv
+}
+
+/// `x·2^exp`, exact for every IEEE-754 `f64` and `exp` in O(1) work (including
+/// subnormal rounding and saturation to signed zero / signed infinity).
+#[inline]
+pub fn shift(x: f64, exp: i32) -> f64 {
+    if (-1022..=1023).contains(&exp) {
+        x * pow2(exp)
+    } else {
+        shift_wide(x, exp)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn shift_wide(x: f64, exp: i32) -> f64 {
+    // Beyond [-2099, 2098], every finite nonzero f64 already rounds to
+    // signed zero (f64::MAX * 2^-2099 < 2^-1075) or signed infinity
+    // (2^-1074 * 2^2098 = 2^1024), while ±0, ±inf and NaN are unchanged.
+    // Three steps of ~exp/3 keep the first two products normal whenever the
+    // result can be nonzero, avoiding double rounding in the subnormal range.
+    let exp = exp.clamp(-2099, 2098);
+    let third = exp / 3;
+    let step = pow2(third);
+    ((x * step) * step) * pow2(exp - 2 * third)
+}
+
+#[inline(always)]
+fn pow2(e: i32) -> f64 {
+    #[cfg(test)]
+    tests::count_step();
+    f64::from_bits(((1023 + e) as u64) << 52)
+}
+
+/// `x·2^exp` for an `i64` exponent, saturating finite nonzeros past `[-2099, 2098]`
+/// to signed zero or signed infinity.
+#[inline(always)]
+pub fn shift_wide_exp(x: f64, exp: i64) -> f64 {
+    if (-1022..=1023).contains(&exp) {
+        x * pow2(exp as i32)
+    } else {
+        shift_wide(x, exp.clamp(-2099, 2098) as i32)
+    }
+}
+
+/// True unbiased binary exponent `floor(log2 |x|) ∈ [-1074, 1023]` for any finite
+/// nonzero `x` (exact for subnormals as well as normals); `None` for zero or non-finite.
+#[inline(always)]
+pub fn unbiased_exponent(x: f64) -> Option<i32> {
+    if x == 0.0 || !x.is_finite() {
+        return None;
+    }
+    let bits = x.to_bits();
+    let biased = ((bits >> 52) & 0x7ff) as i32;
+    if biased == 0 {
+        let frac = bits & ((1u64 << 52) - 1);
+        Some(-1074 + (63 - frac.leading_zeros() as i32))
+    } else {
+        Some(biased - 1023)
+    }
+}
+
+/// `(lsb_exp, msb_exp)` of a finite nonzero `f64` (each in `-1074..=1023`),
+/// or `None` for zero and non-finite values.
+#[inline(always)]
+pub fn lsb_msb_exponent(x: f64) -> Option<(i32, i32)> {
+    if x == 0.0 || !x.is_finite() {
+        return None;
+    }
+    let bits = x.to_bits();
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    if exp == 0 {
+        let lsb = -1074 + frac.trailing_zeros() as i32;
+        let msb = -1074 + (63 - frac.leading_zeros() as i32);
+        Some((lsb, msb))
+    } else {
+        let sig = (1u64 << 52) | frac;
+        let lsb = exp - 1075 + sig.trailing_zeros() as i32;
+        Some((lsb, exp - 1023))
+    }
+}
+
+/// Greatest power of two not exceeding `|magnitude|`, clamped below at
+/// `f64::MIN_POSITIVE`; non-finite magnitudes pass through as `inf` / `NaN`,
+/// and zero returns `f64::MIN_POSITIVE`.
+#[inline(always)]
+pub fn binade(magnitude: f64) -> f64 {
+    let abs = magnitude.abs();
+    if !abs.is_finite() {
+        return abs;
+    }
+    let power = f64::from_bits(abs.to_bits() & 0x7ff0_0000_0000_0000);
+    if power > 0.0 {
+        power
+    } else {
+        f64::MIN_POSITIVE
+    }
+}
+
+/// Lossless power-of-two scaling unit chosen from a peak magnitude.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BinaryScale(i32);
+
+impl BinaryScale {
+    /// Choose the binary unit from a single peak magnitude (`0` for zero or non-finite).
+    pub fn from_peak(peak: f64) -> Self {
+        let abs = peak.abs();
+        Self(unbiased_exponent(abs).map_or(0, |e| e.max(-1022)))
+    }
+
+    /// Choose the binary unit from the largest finite observation in `values`.
+    pub fn of(values: impl Iterator<Item = f64>) -> Self {
+        let max = values.filter(|x| x.is_finite()).fold(0.0_f64, |max, x| max.max(x.abs()));
+        Self::from_peak(max)
+    }
+
+    /// Express `x` in this binary unit (`x * 2^-exp`).
+    #[inline(always)]
+    pub fn down(self, x: f64) -> f64 {
+        shift(x, -self.0)
+    }
+
+    /// Restore `x` from this binary unit (`x * 2^exp`).
+    #[inline(always)]
+    pub fn up(self, x: f64) -> f64 {
+        shift(x, self.0)
+    }
+
+    /// Binary exponent of this scale unit.
+    #[inline(always)]
+    pub fn exp(self) -> i32 {
+        self.0
+    }
+
+    /// Restore a degree-`degree` statistic computed in these units (`value * 2^(exp * degree)`).
+    pub fn restore(self, value: f64, degree: i32) -> f64 {
+        Wide::new(value, i64::from(self.0) * i64::from(degree)).value()
+    }
+
+    /// Combined scale of a product of two independently scaled variables.
+    pub fn product(self, other: Self) -> Self {
+        Self(self.0 + other.0)
+    }
+}
+
+/// Whether `x` is zero or has magnitude in `[ORDINARY_LOW, ORDINARY_HIGH]`.
+/// Non-finite values return `false`.
+#[inline(always)]
+pub fn is_ordinary(x: f64) -> bool {
+    const LOW: u64 = ORDINARY_LOW.to_bits();
+    const HIGH: u64 = ORDINARY_HIGH.to_bits();
+    let mag = x.abs().to_bits();
+    (mag == 0) | (mag.wrapping_sub(LOW) <= HIGH - LOW)
+}
+
+/// Whether every value in `xs` satisfies [`is_ordinary`].
+#[inline]
+pub fn slice_is_ordinary(xs: &[f64]) -> bool {
+    xs.chunks(64)
+        .all(|block| block.iter().fold(true, |all, &x| all & is_ordinary(x)))
+}
+
+/// Single integer-range check for `MOMENT_LOW <= m2 <= MOMENT_HIGH`.
+/// Returns `false` for zero, negative values, infinities, and `NaN`.
+#[inline(always)]
+pub fn is_moment_safe(m2: f64) -> bool {
+    const LOW: u64 = MOMENT_LOW.to_bits();
+    const HIGH: u64 = MOMENT_HIGH.to_bits();
+    m2.to_bits().wrapping_sub(LOW) <= HIGH - LOW
+}
+
+/// Whether finite nonzero `|x|` has fallen below the recursive decay floor (`2^-900`).
+#[inline(always)]
+pub fn near_decay(x: f64) -> bool {
+    x.abs().to_bits().wrapping_sub(1) < DECAY_EDGE.to_bits() - 1
+}
+
+/// Whether a finite ratio numerator or denominator lies in the low-tail risk zone
+/// (`0 < |v| < MOMENT_LOWEST`).
+#[inline(always)]
+pub fn is_tiny_ratio(num: f64, den: f64) -> bool {
+    const LIMIT: u64 = MOMENT_LOWEST.to_bits() - 1;
+    (num.abs().to_bits().wrapping_sub(1) < LIMIT) | (den.abs().to_bits().wrapping_sub(1) < LIMIT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    thread_local! {
+        static SHIFT_STEPS: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn count_step() {
+        SHIFT_STEPS.with(|steps| {
+            if let Some((used, limit)) = steps.get() {
+                let used = used + 1;
+                assert!(used <= limit, "{used} shift steps exceed limit {limit}");
+                steps.set(Some((used, limit)));
+            }
+        });
+    }
+
+    #[test]
+    fn shift_work_is_constant_for_every_exponent() {
+        for (e, expected_steps) in [
+            (0, 1),
+            (-1022, 1),
+            (1023, 1),
+            (-1023, 2),
+            (1024, 2),
+            (-2099, 2),
+            (2098, 2),
+            (-2_147_483_136, 2),
+            (2_147_483_136, 2),
+            (i32::MIN, 2),
+            (i32::MAX, 2),
+        ] {
+            SHIFT_STEPS.set(Some((0, expected_steps)));
+            let _ = shift(1.5, e);
+            let (used, _) = SHIFT_STEPS.replace(None).unwrap();
+            assert_eq!(used, expected_steps, "e={e}");
+        }
+    }
+
+    #[test]
+    fn shift_matches_extremes_and_saturates_bit_identically() {
+        let min_sub = f64::from_bits(1);
+        let max_sub = f64::from_bits((1u64 << 52) - 1);
+        let values = [
+            min_sub, -min_sub, max_sub, -max_sub,
+            f64::MIN_POSITIVE, -f64::MIN_POSITIVE,
+            1.0, -1.0, 1.5, -1.5,
+            f64::MAX, -f64::MAX,
+            0.0, -0.0,
+            f64::INFINITY, f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for x in values {
+            let id = shift(x, 0);
+            if x.is_nan() {
+                assert!(id.is_nan());
+            } else {
+                assert_eq!(id.to_bits(), x.to_bits());
+            }
+        }
+
+        // Exact saturation boundaries for finite nonzero f64:
+        // -2098 still leaves f64::MAX nonzero (2^-1074); -2099 underflows every finite f64 to ±0.0.
+        assert_eq!(shift(f64::MAX, -2098).to_bits(), min_sub.to_bits());
+        assert_eq!(shift(-f64::MAX, -2098).to_bits(), (-min_sub).to_bits());
+        assert_eq!(shift(f64::MAX, -2099).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(shift(-f64::MAX, -2099).to_bits(), (-0.0_f64).to_bits());
+        // +2097 still leaves 2^-1074 finite (2^1023); +2098 overflows every finite nonzero f64 to ±inf.
+        assert_eq!(shift(min_sub, 2097).to_bits(), 2.0_f64.powi(1023).to_bits());
+        assert_eq!(shift(-min_sub, 2097).to_bits(), (-2.0_f64.powi(1023)).to_bits());
+        assert_eq!(shift(min_sub, 2098).to_bits(), f64::INFINITY.to_bits());
+        assert_eq!(shift(-min_sub, 2098).to_bits(), f64::NEG_INFINITY.to_bits());
+
+        for x in values {
+            let neg_ref = shift(x, -2099);
+            for e in [-2101, -2100, -2099, -10_000, i32::MIN + 1, i32::MIN] {
+                let got = shift(x, e);
+                if x.is_nan() {
+                    assert!(got.is_nan());
+                } else {
+                    assert_eq!(got.to_bits(), neg_ref.to_bits(), "x={x:?} e={e}");
+                }
+            }
+            let pos_ref = shift(x, 2098);
+            for e in [2098, 2099, 2100, 10_000, i32::MAX - 1, i32::MAX] {
+                let got = shift(x, e);
+                if x.is_nan() {
+                    assert!(got.is_nan());
+                } else {
+                    assert_eq!(got.to_bits(), pos_ref.to_bits(), "x={x:?} e={e}");
+                }
+            }
+        }
+
+        // Single-rounding exactness at the subnormal boundary (no double rounding across -1000 / -1022).
+        let expected_sub = (1u64 << 49) + 1;
+        let x = (1.0 + 11.0 * 2.0_f64.powi(-52)) * 2.0_f64.powi(-24);
+        assert_eq!(shift(x, -1001).to_bits(), expected_sub);
+        let y = (1.0 + 11.0 * 2.0_f64.powi(-52)) * 2.0_f64.powi(999);
+        assert_eq!(shift(y, -2024).to_bits(), expected_sub);
+    }
+
+    #[test]
+    fn unbiased_and_lsb_msb_exponents_cover_subnormals_normals_and_specials() {
+        let min_sub = f64::from_bits(1);
+        let max_sub = f64::from_bits((1u64 << 52) - 1);
+        assert_eq!(unbiased_exponent(min_sub), Some(-1074));
+        assert_eq!(unbiased_exponent(-2.0 * min_sub), Some(-1073));
+        assert_eq!(unbiased_exponent(max_sub), Some(-1023));
+        assert_eq!(unbiased_exponent(f64::MIN_POSITIVE), Some(-1022));
+        assert_eq!(unbiased_exponent(1.0), Some(0));
+        assert_eq!(unbiased_exponent(-3.0), Some(1));
+        assert_eq!(unbiased_exponent(f64::MAX), Some(1023));
+        for special in [0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert_eq!(unbiased_exponent(special), None);
+            assert_eq!(lsb_msb_exponent(special), None);
+        }
+
+        assert_eq!(lsb_msb_exponent(min_sub), Some((-1074, -1074)));
+        assert_eq!(lsb_msb_exponent(max_sub), Some((-1074, -1023)));
+        assert_eq!(lsb_msb_exponent(1.0), Some((0, 0)));
+        assert_eq!(lsb_msb_exponent(1.5), Some((-1, 0)));
+        assert_eq!(lsb_msb_exponent(f64::MAX), Some((971, 1023)));
+    }
+
+    #[test]
+    fn binade_binary_scale_eft_and_band_guards_match_contracts() {
+        assert_eq!(binade(0.0), f64::MIN_POSITIVE);
+        assert_eq!(binade(-0.0), f64::MIN_POSITIVE);
+        assert_eq!(binade(f64::from_bits(1)), f64::MIN_POSITIVE);
+        assert_eq!(binade(-3.5), 2.0);
+        assert_eq!(binade(f64::MAX), 2.0_f64.powi(1023));
+        assert_eq!(binade(f64::NEG_INFINITY), f64::INFINITY);
+        assert!(binade(f64::NAN).is_nan());
+
+        let s = BinaryScale::of([0.0, -3.0, f64::NAN, 1.5].into_iter());
+        assert_eq!(s.exp(), 1);
+        assert_eq!(s.down(3.0), 1.5);
+        assert_eq!(s.up(1.5), 3.0);
+        assert_eq!(s.product(BinaryScale::from_peak(4.0)).exp(), 3);
+        assert_eq!(s.restore(1.5, 2), 6.0);
+        assert_eq!(BinaryScale::from_peak(0.0).exp(), 0);
+        assert_eq!(BinaryScale::from_peak(f64::from_bits(1)).exp(), -1022);
+
+        let (s_fast, e_fast) = fast_two_sum(1.0, 2.0_f64.powi(-53));
+        assert_eq!((s_fast, e_fast), (1.0, 2.0_f64.powi(-53)));
+        let (d, de) = two_diff(1.0, 2.0_f64.powi(-54));
+        assert_eq!((d, de), (1.0, -2.0_f64.powi(-54)));
+        let (p, pe) = two_prod(1.0 + 2.0_f64.powi(-52), 1.0 + 2.0_f64.powi(-52));
+        assert_eq!(p, 1.0 + 2.0_f64.powi(-51));
+        assert_eq!(pe, 2.0_f64.powi(-104));
+        assert_eq!(compensated_add(1.0, 0.0, 2.0_f64.powi(-53)), (1.0, 2.0_f64.powi(-53), true));
+        assert_eq!(mean_of_words((3.0, 0.0), 3.0), 1.0);
+        assert_eq!(shift_wide_exp(1.0, 1000), 2.0_f64.powi(1000));
+        assert_eq!(shift_wide_exp(1.0, 5000), f64::INFINITY);
+
+        assert!(is_ordinary(0.0) && is_ordinary(-0.0));
+        assert!(is_ordinary(ORDINARY_LOW) && is_ordinary(ORDINARY_HIGH));
+        assert!(!is_ordinary(ORDINARY_LOW * 0.5) && !is_ordinary(ORDINARY_HIGH * 2.0));
+        assert!(!is_ordinary(f64::NAN) && !is_ordinary(f64::INFINITY));
+        assert!(slice_is_ordinary(&[0.0, 1.0, -ORDINARY_HIGH]));
+        assert!(!slice_is_ordinary(&[1.0, ORDINARY_LOW * 0.5]));
+
+        assert!(is_moment_safe(MOMENT_LOW) && is_moment_safe(MOMENT_HIGH));
+        assert!(!is_moment_safe(0.0) && !is_moment_safe(-1.0) && !is_moment_safe(f64::NAN));
+        assert!(!is_moment_safe(f64::INFINITY) && !is_moment_safe(MOMENT_LOW * 0.5));
+
+        assert!(near_decay(DECAY_EDGE * 0.5) && near_decay(-f64::from_bits(1)));
+        assert!(!near_decay(0.0) && !near_decay(DECAY_EDGE) && !near_decay(f64::NAN));
+
+        assert!(is_tiny_ratio(MOMENT_LOWEST * 0.5, 1.0));
+        assert!(is_tiny_ratio(1.0, -f64::from_bits(1)));
+        assert!(!is_tiny_ratio(0.0, 0.0) && !is_tiny_ratio(MOMENT_LOWEST, 1.0));
+        assert!(!is_tiny_ratio(f64::NAN, f64::INFINITY));
+    }
+}

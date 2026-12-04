@@ -477,7 +477,7 @@ pub fn cog_pass<S: crate::pass::StateSink>(close: &[f64], period: usize, _origin
 /// window.
 const COG_STATE: usize = 2 * Csum::STATE + 3;
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// One row of [`cog`] at `i`, advancing `st` (bars `0..i` already seen).
 ///
 /// The first full window is seeded newest-first, then each bar slides it: dropping the
@@ -563,7 +563,8 @@ fn cog_sums(price: impl Fn(usize) -> f64, i: usize, period: usize) -> [Csum; 2] 
 #[cold]
 #[inline(never)]
 fn cog_recover(close: &[f64], i: usize, period: usize) -> f64 {
-    use volas_core::float::{Wide, exponent, shift, wide_average};
+    use volas_numeric::ieee::{shift, unbiased_exponent};
+    use volas_numeric::wide::{wide_mean, Wide};
 
     let scale = fit(period) * fit(period);
     let inverse = 1.0 / scale;
@@ -575,17 +576,17 @@ fn cog_recover(close: &[f64], i: usize, period: usize) -> f64 {
 
     // An input lost on lowering can survive cancellation. Lower each product
     // at its own scale and keep both words until the wide sums are rounded.
-    let den = wide_average(prices.clone().map(Wide::of), 1);
+    let den = wide_mean(prices.clone().map(Wide::of), 1);
     if den.is_zero() { return f64::NAN; }
-    let num = wide_average(prices.enumerate().flat_map(|(age, price)| {
-        let power = exponent(price);
+    let num = wide_mean(prices.enumerate().flat_map(|(age, price)| {
+        let power = unbiased_exponent(price).unwrap_or(0);
         let (hi, lo) = crate::accum::two_prod((age + 1) as f64, shift(price, -power));
-        [Wide::new(hi, power), Wide::new(lo, power)]
+        [Wide::new(hi, i64::from(power)), Wide::new(lo, i64::from(power))]
     }), 1);
-    -num.div(den).value()
+    -(num / den).value()
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// [`cog_sums`] over an [`Accumulator`], of the prices `price(j)`.
 fn cog_seed[A: Accumulator, P: Fn(usize) -> f64]::[A, P](price: P, i: usize, period: usize) -> [A; 2] {
     let (mut num, mut den) = (A::default(), A::default());

@@ -205,11 +205,11 @@ fn zero_cross_moment_needs_recovery() {
 fn scaled_adjacent_values_keep_the_exact_comoment() {
     let x = [1.0, 1.0 + f64::EPSILON];
     let size = 520;
-    let scaled = x.map(|v| volas_core::float::shift(v, size));
+    let scaled = x.map(|v| volas_numeric::ieee::shift(v, size));
     let ordinary = var(&x, 2, 2, 1).unwrap()[1];
     assert_eq!(
         var(&scaled, 2, 2, 1).unwrap()[1],
-        volas_core::float::shift(ordinary, 2 * size),
+        volas_numeric::ieee::shift(ordinary, 2 * size),
     );
 }
 
@@ -226,11 +226,11 @@ fn ewm_recovers_decayed_mean_before_cross_product() {
 #[test]
 fn scaled_ewm_uses_the_native_rounding() {
     let x = [1.0, 2.8, -4.3, 4.1, 3.3, -1.4];
-    let scaled = x.map(|v| volas_core::float::shift(v, 600));
+    let scaled = x.map(|v| volas_numeric::ieee::shift(v, 600));
     let ordinary = ewm_std(&x, 1.0 / 3.0, true, false, false, 2).unwrap();
     let actual = ewm_std(&scaled, 1.0 / 3.0, true, false, false, 2).unwrap();
     for (&v, &expected) in actual[1..].iter().zip(&ordinary[1..]) {
-        assert_eq!(v.to_bits(), volas_core::float::shift(expected, 600).to_bits());
+        assert_eq!(v.to_bits(), volas_numeric::ieee::shift(expected, 600).to_bits());
     }
 }
 
@@ -262,8 +262,8 @@ fn ewm_mixed_magnitude_center_step_keeps_small_term_in_native_and_wide_states() 
         assert!((ewm_cov(&x, &y, alpha, false, false, false, 1).unwrap()[2] - unbiased).abs() < 1e-14);
         assert!(ewm_corr(&x, &y, alpha, false, false, 1).unwrap()[2] < 0.0);
         // Scaling into wide-exponent space preserves exact covariance and correlation.
-        let xs = x.map(|v| volas_core::float::shift(v, 600));
-        let ys = y.map(|v| volas_core::float::shift(v, -600));
+        let xs = x.map(|v| volas_numeric::ieee::shift(v, 600));
+        let ys = y.map(|v| volas_numeric::ieee::shift(v, -600));
         assert!((ewm_cov(&xs, &ys, alpha, false, false, true, 1).unwrap()[2] - biased).abs() < 1e-14);
         assert!((ewm_cov(&xs, &ys, alpha, false, false, false, 1).unwrap()[2] - unbiased).abs() < 1e-14);
     }
@@ -326,13 +326,13 @@ fn long_higher_moments_match_the_window_reference_after_outliers_leave() {
 fn long_pairwise_windows_recover_the_scale_and_remove_missing_pairs() {
     let x: Vec<_> = (0..561).map(|i| if i == 399 { f64::NAN } else { (i % 61) as f64 / 64.0 }).collect();
     let y: Vec<_> = (0..561).map(|i| if i == 255 { f64::INFINITY } else { (i % 61) as f64 / 32.0 }).collect();
-    let scaled: Vec<_> = x.iter().map(|x| volas_core::float::shift(*x, 610)).collect();
+    let scaled: Vec<_> = x.iter().map(|x| volas_numeric::ieee::shift(*x, 610)).collect();
     let windows = [280, usize::MAX];
     for window in windows {
         let original = cov(&x, &y, window, 4, 1).unwrap();
         let got = cov(&scaled, &y, window, 4, 1).unwrap();
         for (&got, &original) in got[3..].iter().zip(&original[3..]) {
-            assert_eq!(got.to_bits(), volas_core::float::shift(original, 610).to_bits());
+            assert_eq!(got.to_bits(), volas_numeric::ieee::shift(original, 610).to_bits());
         }
         let got = corr(&scaled, &y, window, 4).unwrap();
         for &got in &got[3..] {
@@ -346,7 +346,7 @@ fn long_pairwise_windows_recover_the_scale_and_remove_missing_pairs() {
     assert!(counts_and_sum[279].is_nan());
     let ordinary = cov(&x, &y, 280, 4, 1).unwrap();
     let after = cov(&outlier, &y, 280, 4, 1).unwrap();
-    assert_eq!(after[560], volas_core::float::shift(ordinary[560], 610));
+    assert_eq!(after[560], volas_numeric::ieee::shift(ordinary[560], 610));
 
     let zero_cross = [1.0, -1.0, 1.0, -1.0].repeat(80);
     let orthogonal = [1.0, 1.0, -1.0, -1.0].repeat(80);
@@ -414,8 +414,8 @@ fn long_higher_moments_are_scale_invariant_across_exponent_range() {
         let ref_corr = corr(&base, &other, window, 4).unwrap()[309];
         assert!(ref_kurt.is_finite() && ref_skew.is_finite() && ref_corr.is_finite());
         for k in [200, -200, 300, -300, 400, -400, 500, -500, 560, -560] {
-            let xs: Vec<f64> = base.iter().map(|&v| volas_core::float::shift(v, k)).collect();
-            let ys: Vec<f64> = other.iter().map(|&v| volas_core::float::shift(v, -k)).collect();
+            let xs: Vec<f64> = base.iter().map(|&v| volas_numeric::ieee::shift(v, k)).collect();
+            let ys: Vec<f64> = other.iter().map(|&v| volas_numeric::ieee::shift(v, -k)).collect();
             let got_kurt = kurt(&xs, window, 4).unwrap()[309];
             let got_skew = skew(&xs, window, 4).unwrap()[309];
             let got_corr = corr(&xs, &ys, window, 4).unwrap()[309];
@@ -428,7 +428,7 @@ fn long_higher_moments_are_scale_invariant_across_exponent_range() {
     // Window 256 (direct path) vs sliding path on the exact same 256 present rows.
     let sample = &base[..256];
     for k in [0, 300, -300, 500, -500] {
-        let direct_rows: Vec<f64> = sample.iter().map(|&v| volas_core::float::shift(v, k)).collect();
+        let direct_rows: Vec<f64> = sample.iter().map(|&v| volas_numeric::ieee::shift(v, k)).collect();
         let mut padded = vec![f64::NAN; 44];
         padded.extend_from_slice(&direct_rows);
         for kurtosis in [false, true] {
@@ -458,14 +458,14 @@ fn wide_span_sliding_moments_stay_within_linear_window_work() {
         .map(|i| {
             let sign = if i.is_multiple_of(2) { 1.0 } else { -1.0 };
             let exp = ((i * 73) % 2001) as i32 - 1000;
-            volas_core::float::shift(sign * (1.0 + ((i * 37) % 64) as f64 / 64.0), exp)
+            volas_numeric::ieee::shift(sign * (1.0 + ((i * 37) % 64) as f64 / 64.0), exp)
         })
         .collect();
     let y: Vec<f64> = (0..N)
         .map(|i| {
             let sign = if i.is_multiple_of(3) { -1.0 } else { 1.0 };
             let exp = ((i * 97 + 13) % 2001) as i32 - 1000;
-            volas_core::float::shift(sign * (1.0 + ((i * 41) % 64) as f64 / 64.0), exp)
+            volas_numeric::ieee::shift(sign * (1.0 + ((i * 41) % 64) as f64 / 64.0), exp)
         })
         .collect();
     let limit = N * (4 * W);
@@ -513,7 +513,7 @@ fn sliding_and_direct_paths_agree_across_the_inline_word_boundary() {
                 let level = (i % levels) as i32;
                 let sign = if (i / levels).is_multiple_of(2) { 1.0 } else { -1.0 };
                 let mantissa = 1.0 + ((i * 29) % 32) as f64 / 32.0;
-                volas_core::float::shift(sign * mantissa, offset + level * 60)
+                volas_numeric::ieee::shift(sign * mantissa, offset + level * 60)
             })
             .collect()
     };
@@ -525,9 +525,9 @@ fn sliding_and_direct_paths_agree_across_the_inline_word_boundary() {
     ] {
         let xs = build(levels, -200);
         let ys = build(levels, -180);
-        let mut p1 = volas_core::float::WideSum::default();
+        let mut p1 = volas_numeric::wide::WideSum::default();
         for &v in &xs {
-            p1.add(volas_core::float::Wide::of(v));
+            p1.add(volas_numeric::wide::Wide::of(v));
         }
         assert_eq!(p1.word_count() <= 3, expect_slide_moments, "{label}: p1={}", p1.word_count());
         assert_eq!(p1.word_count() <= 4, expect_slide_pairs, "{label}: x={}", p1.word_count());
@@ -567,18 +567,18 @@ fn sliding_and_direct_paths_agree_across_the_inline_word_boundary() {
         .map(|i| {
             let pair = (i / 2) % 20;
             let sign = if i.is_multiple_of(2) { 1.0 } else { -1.0 };
-            volas_core::float::shift(sign, -900 + pair as i32 * 90)
+            volas_numeric::ieee::shift(sign, -900 + pair as i32 * 90)
         })
         .collect();
     symmetric[W - 1] = 1.0;
-    let mut p1 = volas_core::float::WideSum::default();
-    let mut p2 = volas_core::float::WideSum::default();
+    let mut p1 = volas_numeric::wide::WideSum::default();
+    let mut p2 = volas_numeric::wide::WideSum::default();
     for &v in &symmetric {
-        let w = volas_core::float::Wide::of(v);
+        let w = volas_numeric::wide::Wide::of(v);
         p1.add(w);
         p2.add_float_product(w, w);
     }
-    assert!(p1.word_count() <= 3 && p2.word_count() > volas_core::float::WideSum::INLINE_WORDS);
+    assert!(p1.word_count() <= 3 && p2.word_count() > volas_numeric::wide::WideSum::INLINE_WORDS);
     let ref_kurt = direct_moment(&symmetric, W, W, true)[W - 1];
     assert!((kurt(&symmetric, W, W).unwrap()[W - 1] - ref_kurt).abs() <= 1e-11 * ref_kurt.abs().max(1.0));
     let ref_skew = direct_moment(&symmetric, W, W, false)[W - 1];

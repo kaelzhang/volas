@@ -93,7 +93,7 @@ impl Trix {
         if prior == 0.0 {
             roc_internal_value(self.ema[2], 0.0)
         } else {
-            let quotient = self.scale.wide(self.ema[2]).div(old_scale.wide(prior)).value();
+            let quotient = (self.scale.wide(self.ema[2]) / old_scale.wide(prior)).value();
             roc_internal_value(quotient, 1.0)
         }
     }

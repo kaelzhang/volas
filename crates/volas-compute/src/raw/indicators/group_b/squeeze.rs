@@ -1,5 +1,6 @@
 //! TTM Squeeze momentum and channel containment.
-use volas_core::float::Wide;
+use volas_numeric::ieee::{shift, unbiased_exponent};
+use volas_numeric::wide::{Wide, WideSum};
 use crate::range;
 use crate::raw::{indicators as ind, kernels};
 
@@ -197,29 +198,44 @@ fn squeeze_on_wide_row(
         wide_window_atr([high, low, close], i + 1 - n..=i, n)
     };
     // Both bands share a basis: compare unrounded half-widths directly.
-    let bb = Wide::of(bb_mult).mul(sd);
-    let kc = Wide::of(kc_mult).mul(atr);
-    if bb.is_nan() || kc.is_nan() { f64::NAN } else { f64::from(u8::from(bb.less_than(kc))) }
+    let bb = Wide::of(bb_mult) * sd;
+    let kc = Wide::of(kc_mult) * atr;
+    if bb.is_nan() || kc.is_nan() { f64::NAN } else { f64::from(u8::from(bb < kc)) }
+}
+
+fn window_max_exponent(win: &[f64]) -> i32 {
+    win.iter()
+        .copied()
+        .filter_map(unbiased_exponent)
+        .max()
+        .unwrap_or(0)
 }
 
 fn wide_window_stddev(win: &[f64]) -> Wide {
-    let max_exp = win
-        .iter()
-        .copied()
-        .filter(|&x| x != 0.0 && x.is_finite())
-        .map(volas_core::float::exponent)
-        .max()
-        .unwrap_or(0);
-    let scaled: Vec<f64> = win.iter().map(|&x| volas_core::float::shift(x, -max_exp)).collect();
+    let max_exp = window_max_exponent(win);
+    let scaled: Vec<f64> = win.iter().map(|&x| shift(x, -max_exp)).collect();
     let sd = ind::stddev(&scaled, win.len(), 1.0, 0)[win.len() - 1];
-    Wide::new(sd, max_exp)
+    Wide::new(sd, i64::from(max_exp))
 }
 
 fn wide_window_atr([high, low, close]: [&[f64]; 3], rows: std::ops::RangeInclusive<usize>, n: usize) -> Wide {
-    let mut sum = volas_core::float::WideSum::default();
+    let mut sum = WideSum::default();
     for j in rows {
         sum.add(ind::tr_wide([high[j], low[j], close[j - 1]]));
     }
     sum.mean(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subnormal_window_max_exponent_reaches_true_unbiased_exponent() {
+        let min_sub = f64::from_bits(1);
+        assert_eq!(window_max_exponent(&[min_sub, 2.0 * min_sub]), -1073);
+        let sd = wide_window_stddev(&[min_sub, 3.0 * min_sub]);
+        assert_eq!(sd.value(), min_sub);
+    }
 }
 

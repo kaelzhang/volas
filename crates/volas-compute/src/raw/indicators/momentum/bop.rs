@@ -1,5 +1,5 @@
 use crate::missing::{self, Finiteness};
-use volas_core::float::Wide;
+use volas_numeric::wide::Wide;
 use crate::range;
 use crate::raw::indicators::volume::range_flow_plain;
 
@@ -45,5 +45,5 @@ fn repair(out: &mut [f64], prices: impl Fn(usize) -> [f64; 4]) {
 fn recover([o, h, l, c]: [f64; 4]) -> f64 {
     if missing::any_of(&[o, h, l, c]) { f64::NAN }
     else if h <= l { 0.0 }
-    else { Wide::difference(c, o).div(Wide::difference(h, l)).value() }
+    else { (Wide::difference(c, o) / Wide::difference(h, l)).value() }
 }

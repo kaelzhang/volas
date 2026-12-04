@@ -1,7 +1,7 @@
 //! ASI, Wilder's Accumulative Swing Index: the swing increment and its running total.
 
 use crate::pass::StateSink;
-use volas_core::float::Wide;
+use volas_numeric::wide::{Wide, WideSum};
 
 /// One Wilder Swing Index increment: `SI = 50·(N/R)·(K/T)`, or zero where R is zero.
 /// An overflowing divisor can hide the problem by producing a finite zero.
@@ -43,30 +43,28 @@ fn asi_si_wide(bars @ [o, h, l, c, op, cp]: [f64; 6], t: f64) -> Wide {
         return Wide::of(f64::NAN);
     }
     let abs_diff = |a: f64, b: f64| Wide::difference(a.max(b), a.min(b));
-    let mut n_sum = volas_core::float::WideSum::default();
+    let mut n_sum = WideSum::default();
     n_sum.add(Wide::difference(c, cp));
-    n_sum.add(Wide::difference(c, o).mul(Wide::of(0.5)));
-    n_sum.add(Wide::difference(cp, op).mul(Wide::of(0.25)));
+    n_sum.add(Wide::difference(c, o) * 0.5);
+    n_sum.add(Wide::difference(cp, op) * 0.25);
     let n = n_sum.mean(1);
 
     let (tr1, tr2, tr3) = (abs_diff(h, cp), abs_diff(l, cp), abs_diff(h, l));
-    let move_term = abs_diff(cp, op).mul(Wide::of(0.25));
-    let (gap, small) = if tr2.less_than(tr1) { (tr1, tr2) } else { (tr2, tr1) };
-    let r = if !gap.less_than(tr3) {
-        let mut r_sum = volas_core::float::WideSum::default();
+    let move_term = abs_diff(cp, op) * 0.25;
+    let (gap, small) = if tr2 < tr1 { (tr1, tr2) } else { (tr2, tr1) };
+    let r = if gap >= tr3 {
+        let mut r_sum = WideSum::default();
         r_sum.add(gap);
-        r_sum.add(small.mul(Wide::of(-0.5)));
+        r_sum.add(small * -0.5);
         r_sum.add(move_term);
         r_sum.mean(1)
     } else {
-        tr3.add(move_term)
+        tr3 + move_term
     };
     if r.is_zero() {
         return Wide::of(0.0);
     }
-    Wide::of(50.0)
-        .mul(n.div(r))
-        .mul(gap.div(Wide::of(t)))
+    Wide::of(50.0) * (n / r) * (gap / Wide::of(t))
 }
 
 /// The numerator, divisor and limit move in the original operation order.
@@ -169,8 +167,8 @@ fn asi_add(state: &mut [f64; 2], bars: [f64; 6], t: f64) -> f64 {
 #[inline(never)]
 fn asi_add_wide(state: &mut [f64; 2], bars: [f64; 6], t: f64, increment: f64) -> f64 {
     let term = if increment.is_finite() { Wide::of(increment) } else { asi_si_wide(bars, t) };
-    let sum = Wide::from_words(*state).expect("admitted wide state").add(term);
-    *state = sum.words();
+    let sum = Wide::from_words(*state).unwrap_or(Wide::NAN) + term;
+    *state = sum.try_words().unwrap_or([sum.value(), 0.0]);
     sum.value()
 }
 

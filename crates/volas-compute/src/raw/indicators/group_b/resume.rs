@@ -104,9 +104,9 @@ pub(super) fn wvad_term(open: &[f64], high: &[f64], low: &[f64], close: &[f64], 
 #[cold]
 #[inline(never)]
 pub(super) fn wvad_wide([o, h, l, c, v]: [f64; 5]) -> f64 {
-    use volas_core::float::Wide;
+    use volas_numeric::wide::Wide;
     if missing::any_of(&[o, h, l, c, v]) { return f64::NAN; }
-    Wide::difference(c, o).div(Wide::difference(h, l)).mul(Wide::of(v)).value()
+    ((Wide::difference(c, o) / Wide::difference(h, l)) * Wide::of(v)).value()
 }
 
 /// VR's per-bar `(up, down, flat)` volumes at `i` (NaN at the first bar). They read the
@@ -189,7 +189,7 @@ pub fn relative_vigor_state(
     })
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// One row of [`super::relative_vigor`] (or its `signal`) at `row`, from `state` into
 /// `next`.
 #[allow(clippy::too_many_arguments)]
@@ -307,7 +307,7 @@ pub fn wvad_state(
     })
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// One row of [`super::wvad`] at `row`, from `state` into `next`.
 #[allow(clippy::too_many_arguments)]
 pub fn wvad_step(
@@ -338,7 +338,7 @@ pub fn vr_state(close: &[f64], volume: &[f64], n: usize, origin: usize) -> Optio
     })
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// One row of [`super::vr`] at `row`, from `state` into `next`.
 pub fn vr_step(close: &[f64], volume: &[f64], n: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
     if close.len() != volume.len() { return None; }

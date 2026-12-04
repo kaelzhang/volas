@@ -1,6 +1,7 @@
 //! EFI (Elder Force Index): the EMA of each bar's force, with continuation state.
-use volas_core::float::Wide;
 use crate::raw::{kernels, smoothing};
+use volas_numeric::ieee::shift_wide_exp;
+use volas_numeric::wide::Wide;
 
 /// EFI Elder Force Index: `EMA_n((C - prev C) * volume)`.
 /// Source: StockCharts / Investopedia — Force Index.
@@ -27,7 +28,7 @@ fn efi_scaled(close: &[f64], volume: &[f64], forces: &[f64], n: usize) -> Vec<f6
 fn efi_run(close: &[f64], volume: &[f64], forces: &[f64], n: usize, mut each: impl FnMut(usize, f64)) -> Option<[f64; 2]> {
     let (si, mean) = kernels::sma_seed(forces, n)?;
     let mut state = if mean.is_finite() { [mean, 0.0] } else { efi_wide_seed(close, volume, forces, si, n) };
-    each(si, volas_core::float::shift(state[0], state[1] as i32));
+    each(si, shift_wide_exp(state[0], state[1] as i64));
     let k = smoothing::ema_k(n);
     for i in si + 1..close.len() {
         each(i, efi_step(&mut state, close[i], close[i - 1], volume[i], k));
@@ -42,10 +43,11 @@ fn efi_wide_seed(close: &[f64], volume: &[f64], forces: &[f64], last: usize, n: 
     for i in 1..=last {
         if !forces[i].is_nan() {
             let term = efi_wide_force(close[i], close[i - 1], volume[i], forces[i]);
-            sum = sum.add(term);
+            sum = sum + term;
         }
     }
-    sum.div(Wide::of(n as f64)).words()
+    let avg = sum / Wide::of(n as f64);
+    avg.try_words().unwrap_or([avg.value(), 0.0])
 }
 
 fn efi_forces(close: &[f64], volume: &[f64]) -> Vec<f64> {
@@ -69,7 +71,7 @@ fn efi_wide_force(close: f64, prev: f64, volume: f64, force: f64) -> Wide {
     if force.is_finite() || ![close, prev, volume].iter().all(|x| x.is_finite()) {
         Wide::of(force)
     } else {
-        Wide::difference(close, prev).mul(Wide::of(volume))
+        Wide::difference(close, prev) * Wide::of(volume)
     }
 }
 
@@ -90,15 +92,15 @@ fn efi_step(state: &mut [f64; 2], close: f64, prev: f64, volume: f64, k: f64) ->
 fn efi_step_wide(state: &mut [f64; 2], close: f64, prev: f64, volume: f64, k: f64, force: f64) -> f64 {
     let force = efi_wide_force(close, prev, volume, force);
     if k == 1.0 {
-        let [value, power] = force.words();
+        let [value, power] = force.try_words().unwrap_or([force.value(), 0.0]);
         let value = smoothing::ema_identity(value);
         *state = [value, power];
-        return volas_core::float::shift(value, power as i32);
+        return shift_wide_exp(value, power as i64);
     }
     let value = Wide::from_words(*state)
-        .expect("admitted wide state")
+        .unwrap_or(Wide::NAN)
         .combine(force, |previous, current| smoothing::ema_blend_plain(previous, current, k));
-    *state = value.words();
+    *state = value.try_words().unwrap_or([value.value(), 0.0]);
     value.value()
 }
 

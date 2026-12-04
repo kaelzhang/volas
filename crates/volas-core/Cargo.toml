@@ -10,8 +10,8 @@ homepage.workspace = true
 repository.workspace = true
 
 [dependencies]
+volas-numeric = { workspace = true }
 foldhash = "0.2.0"
-num-bigint = "0.4.6"
 
 # The materialization budget: the host's physical memory (`sysconf`).
 [target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]

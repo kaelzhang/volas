@@ -53,7 +53,8 @@
 //! state holds its next row's position, so a resume anchors where a full computation
 //! does — every path of a kernel does the same arithmetic on the same rows.
 
-use volas_core::float::{compensated_add, Exact, mean_of_words, two_sum};
+use volas_numeric::exact::Exact;
+use volas_numeric::ieee::{compensated_add, mean_of_words, two_sum};
 
 /// Something terms can be summed into: the fast checked [`Csum`] or the exact
 /// [`Exact`] expansion. A kernel's re-summing helper is written once, generic over it,

@@ -336,7 +336,7 @@ fn macd_signal_scaled(
     for &x in &close[sf + 1..=ss] {
         pf = smoothing::ema(pf, x, kf);
     }
-    let mut sig_sum = volas_core::float::WideSum::default();
+    let mut sig_sum = volas_numeric::wide::WideSum::default();
     let mut sig_cnt = 0usize;
     let mut seed_overflow = false;
     let mut seed_idx = None;
@@ -350,7 +350,7 @@ fn macd_signal_scaled(
             if diff.is_infinite() && pf.is_finite() && ps.is_finite() {
                 seed_overflow = true;
             }
-            sig_sum.add(volas_core::float::Wide::difference(pf, ps));
+            sig_sum.add(volas_numeric::wide::Wide::difference(pf, ps));
             sig_cnt += 1;
             if sig_cnt == signal {
                 seed_idx = Some(i);

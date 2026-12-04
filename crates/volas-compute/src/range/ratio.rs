@@ -1,7 +1,8 @@
 //! Ratio-product and percentage arithmetic whose intermediate quotient or product
 //! leaves the normal `f64` range.
 
-use volas_core::float::{Wide, shift, wide_average};
+use volas_numeric::ieee::shift;
+use volas_numeric::wide::{wide_mean, Wide};
 
 use super::INFINITE;
 
@@ -50,8 +51,8 @@ pub(crate) fn weighted_ratio_product(terms: [(f64, f64, f64); 3], divisor: f64, 
 #[inline(never)]
 fn wide_weighted_ratio_product(terms: [(f64, f64, f64); 3], divisor: f64, factor: f64) -> f64 {
     let weighted = terms.into_iter().filter(|&(_, b, _)| b != 0.0)
-        .map(|(a, b, weight)| Wide::of(a).div(Wide::of(b)).mul(Wide::of(weight)));
-    wide_average(weighted, 1).div(Wide::of(divisor)).mul(Wide::of(factor)).value()
+        .map(|(a, b, weight)| (Wide::of(a) / Wide::of(b)) * Wide::of(weight));
+    ((wide_mean(weighted, 1) / Wide::of(divisor)) * Wide::of(factor)).value()
 }
 
 /// Mark a quotient that may have lost precision before multiplication. The
@@ -154,7 +155,7 @@ fn ratio_product_wide(a: f64, b: f64, c: f64, ratio: f64) -> f64 {
         return ratio * c;
     }
     if !ratio.is_infinite() {
-        return Wide::of(a).div(Wide::of(b)).mul(Wide::of(c)).value();
+        return ((Wide::of(a) / Wide::of(b)) * Wide::of(c)).value();
     }
     let scaled = c / b;
     if scaled.is_finite() { a * scaled } else { (a * c) / b }

@@ -8,7 +8,8 @@ use arrow_schema::{ArrowError, DataType, TimeUnit};
 use crate::budget::mask_bytes;
 use crate::refused;
 use crate::rows::{cell, dtype, valid};
-use volas_core::{datetime, decimal, Buffer, Column, StrBufferBuilder, Validity};
+use volas_core::{datetime, Buffer, Column, StrBufferBuilder, Validity};
+use volas_numeric::decimal;
 
 /// A column to be written into owned storage from its chunks (one per batch), planned
 /// before anything is allocated: its cells and, for a string column, the bytes of text

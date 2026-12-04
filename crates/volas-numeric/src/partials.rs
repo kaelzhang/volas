@@ -1,14 +1,15 @@
 //! Expansion storage: common sums stay inline; precision is never capacity-bound.
 use std::ops::{Deref, DerefMut};
 
-pub(super) const INLINE: usize = 16;
+pub(crate) const INLINE: usize = 16;
 
 #[derive(Clone, Debug)]
-pub(super) struct Partials<T = f64> {
+pub(crate) struct Partials<T = f64> {
     inline: [T; INLINE],
     len: usize,
     spill: Option<Vec<T>>,
 }
+
 impl<T: Copy + Default> Default for Partials<T> {
     fn default() -> Self {
         Self {
@@ -18,6 +19,7 @@ impl<T: Copy + Default> Default for Partials<T> {
         }
     }
 }
+
 impl<T> Deref for Partials<T> {
     type Target = [T];
     #[inline]
@@ -28,6 +30,7 @@ impl<T> Deref for Partials<T> {
         }
     }
 }
+
 impl<T> DerefMut for Partials<T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut [T] {
@@ -37,9 +40,10 @@ impl<T> DerefMut for Partials<T> {
         }
     }
 }
+
 impl<T: Copy> Partials<T> {
     #[inline]
-    pub(super) fn push(&mut self, x: T) {
+    pub(crate) fn push(&mut self, x: T) {
         if let Some(v) = &mut self.spill {
             v.push(x);
         } else if self.len < INLINE {
@@ -52,19 +56,22 @@ impl<T: Copy> Partials<T> {
         }
         self.len += 1;
     }
+
     #[inline]
-    pub(super) fn truncate(&mut self, len: usize) {
+    pub(crate) fn truncate(&mut self, len: usize) {
         if let Some(v) = &mut self.spill {
             v.truncate(len);
         }
         self.len = self.len.min(len);
     }
+
     #[inline]
-    pub(super) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.truncate(0);
     }
+
     #[inline(always)]
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.len
     }
 }
@@ -72,6 +79,7 @@ impl<T: Copy> Partials<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn spill_preserves_every_word_and_reuses_its_capacity() {
         let mut p = Partials::<f64>::default();
@@ -97,19 +105,20 @@ mod tests {
         assert_eq!(p.len(), 2);
         assert!(p.spill.is_some());
     }
+
     #[test]
     fn exact_expansions_can_exceed_the_inline_capacity() {
         let words: Vec<_> = (0..2 * INLINE)
             .map(|i| 2.0_f64.powi(-1000 + 60 * i as i32))
             .collect();
-        let mut exact = super::super::Exact::default();
+        let mut exact = crate::exact::Exact::default();
         for &w in &words {
             exact.add(w);
         }
-        assert!(exact.partials.spill.is_some());
-        assert_eq!(exact.partials.len(), words.len());
+        assert!(exact.partials_spilled());
+        assert_eq!(exact.partials_len(), words.len());
         let a = exact.words();
-        let mut reverse = super::super::Exact::default();
+        let mut reverse = crate::exact::Exact::default();
         for &w in words.iter().rev() {
             reverse.add(w);
         }

@@ -3,12 +3,14 @@
 //! before tiny weights, out-of-band observations or decay can erase a moment.
 
 use std::mem::MaybeUninit;
-use std::ops::{Add, Div, Mul, Neg, Sub};
+use std::ops::Div;
 
 use super::{validate_alpha, validate_pair, WindowError};
 use crate::buf::build_f64;
 use crate::missing::is_missing;
-use volas_core::float::{Center, Compensated, StepWeights};
+use volas_numeric::exact::{Center, Compensated, StepWeights};
+use volas_numeric::ieee::two_sum;
+use volas_numeric::wide::Wide;
 
 // The mean can carry another weight before it enters the moment update.
 const MIN_MOMENT_WEIGHT: f64 = f64::from_bits((1023 - 100) << 52);
@@ -29,7 +31,7 @@ struct Weights {
 
 impl Weights {
     fn new(alpha: f64, adjust: bool, ignore_na: bool, min_periods: usize) -> Self {
-        Self { decay: volas_core::float::two_sum(1.0, -alpha), new: if adjust { 1.0 } else { alpha },
+        Self { decay: two_sum(1.0, -alpha), new: if adjust { 1.0 } else { alpha },
             adjust, ignore_na, minimum: min_periods.max(1) }
     }
 
@@ -194,7 +196,7 @@ fn ordinary(value: f64) -> bool {
     (magnitude == 0) | (magnitude.wrapping_sub(LOW) <= HIGH - LOW)
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
     #[inline(never)]
     fn run[const PAIRED: bool, const CORRELATION: bool, const ADJUST: bool]::[PAIRED, CORRELATION, ADJUST](
         x: &[f64], y: &[f64], w: Weights, moment: Moment,
@@ -474,142 +476,12 @@ impl Number for f64 {
     fn to_float(self) -> f64 { self }
 }
 
-/// One f64 significand and a separate binary exponent. The recurrence's two
-/// means and three moments can differ by thousands of binades, so each carries
-/// its own scale and can follow decay even after its public value overflows.
-#[derive(Clone, Copy, Default, PartialEq)]
-struct Wide {
-    mantissa: f64,
-    exponent: i64,
-}
-
-impl Wide {
-    fn new(mantissa: f64, exponent: i64) -> Self {
-        if mantissa == 0.0 {
-            return Self { mantissa, exponent: 0 };
-        }
-        let mut shift = volas_core::float::exponent(mantissa);
-        if shift == -1023 {
-            shift = volas_core::float::exponent(volas_core::float::shift(mantissa, 54)) - 54;
-        }
-        Self { mantissa: volas_core::float::shift(mantissa, -shift), exponent: exponent.saturating_add(i64::from(shift)) }
-    }
-}
-
-impl From<f64> for Wide {
-    fn from(value: f64) -> Self { Self::new(value, 0) }
-}
-
-impl Neg for Wide {
-    type Output = Self;
-    fn neg(self) -> Self {
-        Self { mantissa: -self.mantissa, exponent: self.exponent }
-    }
-}
-
-impl Add for Wide {
-    type Output = Self;
-    fn add(self, other: Self) -> Self {
-        if self.mantissa == 0.0 {
-            return Self { mantissa: self.mantissa + other.mantissa, exponent: other.exponent };
-        }
-        if other.mantissa == 0.0 { return self; }
-        let exponent = self.exponent.max(other.exponent);
-        let align = |x: Self| volas_core::float::shift(x.mantissa, x.exponent.saturating_sub(exponent).max(-64) as i32);
-        // A significand more than 64 binades away cannot affect a rounded sum.
-        Self::new(align(self) + align(other), exponent)
-    }
-}
-
-impl Sub for Wide {
-    type Output = Self;
-    fn sub(self, other: Self) -> Self {
-        self + (-other)
-    }
-}
-
-impl Mul for Wide {
-    type Output = Self;
-    fn mul(self, other: Self) -> Self {
-        Self::new(self.mantissa * other.mantissa, self.exponent.saturating_add(other.exponent))
-    }
-}
-
-impl Div for Wide {
-    type Output = Self;
-    fn div(self, other: Self) -> Self {
-        Self::new(self.mantissa / other.mantissa, self.exponent.saturating_sub(other.exponent))
-    }
-}
-
-impl Compensated for Wide {
-    fn two_sum(a: Self, b: Self) -> (Self, Self) {
-        if a.mantissa == 0.0 {
-            return (Self { mantissa: a.mantissa + b.mantissa, exponent: b.exponent }, Self::default());
-        }
-        if b.mantissa == 0.0 {
-            return (a, Self::default());
-        }
-        let (big, small) = if a.exponent >= b.exponent { (a, b) } else { (b, a) };
-        let diff = big.exponent.saturating_sub(small.exponent);
-        if diff > 54 {
-            return (big, small);
-        }
-        let aligned = volas_core::float::shift(small.mantissa, -(diff as i32));
-        let (sum, error) = volas_core::float::two_sum(big.mantissa, aligned);
-        (Self::new(sum, big.exponent), Self::new(error, big.exponent))
-    }
-
-    fn two_diff(a: Self, b: Self) -> (Self, Self) {
-        Self::two_sum(a, -b)
-    }
-
-    #[cold]
-    fn two_prod(a: Self, b: Self) -> (Self, Self) {
-        let p = a.mantissa * b.mantissa;
-        let e = a.mantissa.mul_add(b.mantissa, -p);
-        let exp = a.exponent.saturating_add(b.exponent);
-        (Self::new(p, exp), Self::new(e, exp))
-    }
-
-    #[cold]
-    fn mul_add(a: Self, b: Self, c: Self) -> Self {
-        if a.mantissa == 0.0 || b.mantissa == 0.0 {
-            return Self { mantissa: a.mantissa * b.mantissa, exponent: 0 } + c;
-        }
-        if c.mantissa == 0.0 {
-            return a * b;
-        }
-        let exp = a.exponent.saturating_add(b.exponent);
-        let diff = c.exponent.saturating_sub(exp);
-        if diff > 108 {
-            return c;
-        }
-        let aligned = volas_core::float::shift(c.mantissa, diff.max(-900) as i32);
-        Self::new(a.mantissa.mul_add(b.mantissa, aligned), exp)
-    }
-}
-
 impl Number for Wide {
     #[inline(always)]
     fn deviations_fit<const PAIRED: bool>(_: Self, _: Self) -> bool { true }
 
-    fn le_nonneg(self, other: Self) -> bool {
-        self.mantissa == 0.0 || (self.exponent, self.mantissa) <= (other.exponent, other.mantissa)
-    }
-
-    fn sqrt(self) -> Self {
-        let mantissa = if self.exponent % 2 == 0 { self.mantissa } else { self.mantissa * 2.0 };
-        Self::new(mantissa.sqrt(), self.exponent.div_euclid(2))
-    }
-    fn positive(self) -> bool { self.mantissa > 0.0 }
-    fn to_float(self) -> f64 {
-        // A normalized mantissa below this binade is strictly less than
-        // half the smallest subnormal. At the boundary, shift rounds ties.
-        if self.exponent < -1075 {
-            0.0_f64.copysign(self.mantissa)
-        } else {
-            volas_core::float::shift(self.mantissa, self.exponent.min(1024) as i32)
-        }
-    }
+    fn le_nonneg(self, other: Self) -> bool { self <= other }
+    fn sqrt(self) -> Self { Wide::sqrt(self) }
+    fn positive(self) -> bool { self.parts().0 > 0.0 }
+    fn to_float(self) -> f64 { self.value() }
 }

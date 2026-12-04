@@ -324,7 +324,7 @@ cargo-publish:
 		exec $(BUILD_ENV) cargo publish --workspace --locked --dry-run; \
 	fi; \
 	case "$$GITHUB_WORKFLOW_REF" in */.github/workflows/release.yml@refs/tags/*) ;; *) echo $(PUBLISH_REFUSAL) >&2; exit 1;; esac; \
-	for c in volas-core volas-arrow volas-compute volas-time volas-directive volas-io volas; do \
+	for c in volas-numeric volas-core volas-arrow volas-compute volas-time volas-directive volas-io volas; do \
 		echo "\033[1m>> cargo publish $$c --locked <<\033[0m"; \
 		$(BUILD_ENV) cargo publish -p $$c --locked || exit 1; \
 	done
