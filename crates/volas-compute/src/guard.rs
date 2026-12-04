@@ -278,9 +278,19 @@ impl<const K: usize> Slide<K> {
         self.sums.iter().all(Csum::is_exact)
     }
 
-    /// The sums of the window slid last, or `None` while it holds a non-finite row.
-    pub(crate) fn window(&self) -> Option<[Csum; K]> {
-        (self.bad == 0).then_some(self.sums)
+    /// The sums of the full window `rows` slid last, or `None` while it holds a
+    /// non-finite row. Re-sums from `rows` if a carried sum is inexact (e.g.
+    /// deserialized with `comp = NaN`), matching [`Self::row`].
+    #[inline]
+    pub(crate) fn window(
+        &self,
+        rows: std::ops::RangeInclusive<usize>,
+        term: impl Fn(usize) -> [f64; K],
+    ) -> Option<[Csum; K]> {
+        if self.bad != 0 {
+            return None;
+        }
+        Some(if self.exact() { self.sums } else { Csum::of_rows(rows.map(&term)) })
     }
 
     fn read(&self) -> Window<K> {
@@ -590,5 +600,37 @@ mod tests {
     fn window_sums_emit_nothing_for_an_impossible_window() {
         assert!(sums(&[1.0, 2.0], 3).is_empty());
         assert!(sums(&[1.0, 2.0], 0).is_empty());
+    }
+
+    #[test]
+    fn slide_window_resums_deserialized_inexact_sum_and_returns_none_when_bad() {
+        let win5 = [
+            f64::from_bits(0x4358_0000_0000_0000),
+            f64::from_bits(0x3ff0_0000_0000_0001),
+            f64::from_bits(0xbc30_0000_0000_0000),
+            -1.5,
+            -3.0,
+        ];
+        // Clean exact slide returns carried sum directly.
+        let mut exact_slide = Slide::<1>::at(0);
+        for x in [1.0, 2.0] {
+            exact_slide.enter(([x], true));
+        }
+        assert_eq!(exact_slide.window(0..=1, |_| [f64::NAN]).unwrap()[0].value(), 3.0);
+
+        // Deserialized inexact sum (comp = NaN) re-sums from the window's rows.
+        let expected = Csum::of(win5);
+        assert!(!expected.is_exact());
+        let mut raw = [0.0; Slide::<1>::STATE];
+        Slide { sums: [expected], bad: 0, pos: 5 }.write_state(&mut raw);
+        assert!(raw[1].is_nan());
+        let restored = Slide::<1>::from_state(&raw).unwrap();
+        let [got] = restored.window(0..=4, |k| [win5[k]]).unwrap();
+        assert_eq!(got.mean(5.0).to_bits(), expected.mean(5.0).to_bits());
+
+        // Slide holding a non-finite row returns None.
+        let mut bad_slide = Slide::<1>::at(0);
+        bad_slide.enter(([0.0], false));
+        assert!(bad_slide.window(0..=0, |_| [0.0]).is_none());
     }
 }

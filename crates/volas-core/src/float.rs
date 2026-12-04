@@ -622,7 +622,7 @@ impl WideSum {
         self.comoment_numerator(a, b, count as f64).mean(count)
     }
 
-    pub(super) fn comoment_numerator(&self, a: &Self, b: &Self, count: f64) -> Self {
+    pub fn comoment_numerator(&self, a: &Self, b: &Self, count: f64) -> Self {
         let mut numerator = self.scaled(count);
         numerator.add_product(a, b, -1.0);
         numerator

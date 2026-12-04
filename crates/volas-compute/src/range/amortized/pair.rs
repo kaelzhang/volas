@@ -89,9 +89,8 @@ impl WideCorrel {
         if xx.parts().0 <= 0.0 || yy.parts().0 <= 0.0 {
             return 0.0;
         }
-        let xy = self.sxy.comoment_numerator_bounded(&self.sx, &self.sy, p);
         let divisor = wide_sqrt(xx).mul(wide_sqrt(yy));
-        xy.divided_by_wide(divisor).clamp(-1.0, 1.0)
+        self.sxy.comoment_divided_by_wide(&self.sx, &self.sy, p, divisor).clamp(-1.0, 1.0)
     }
 }
 
@@ -617,8 +616,8 @@ impl AmortizedBeta {
                 if c_lo != 0.0 {
                     sxy.add(Wide::new(c_lo, *ex + *ey));
                 }
-                let variance = sxx.comoment_numerator_bounded(&sx, &sx, p);
-                let cross = sxy.comoment_numerator_bounded(&sx, &sy, p);
+                let variance = sxx.comoment_numerator(&sx, &sx, p);
+                let cross = sxy.comoment_numerator(&sx, &sy, p);
                 cross.divided_by_exact_ref(&variance).unwrap_or(0.0)
             }
             BetaMode::Wide(wb) => wb.try_ratio(period).unwrap_or_else(|| {

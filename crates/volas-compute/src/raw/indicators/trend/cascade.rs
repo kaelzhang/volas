@@ -689,7 +689,7 @@ pub(crate) fn trima_row(
     // ([`Slide::counting`]) before a clean window is read by its start.
     let ahead = Slide::<1>::from_state(s_lag)?;
     kernels::sma_step(a, row, |j| trima_delayed(j, b - 1, term), s_lag, n_lag)?;
-    let leaving = if row >= b { trima_window_mean(ahead, a, row - b, term) } else { f64::NAN };
+    let leaving = if row >= period { trima_window_mean(ahead, a, row - b, term) } else { f64::NAN };
     let means = |j: usize| if j == row { inner } else if j + b == row { leaving } else { trima_inner_mean(a, j, term) };
     let finite = |j: usize| !crate::missing::is_missing(means(j));
     let mut slide = Slide::<1>::from_state(s_out)?.counting(Order::AddDrop, b, row, finite)?;
@@ -707,11 +707,13 @@ pub(crate) fn trima_row(
 }
 
 /// The inner mean of the window ending at row `j` read from a slide over it: missing for a
-/// window holding a missing row, else the mean of its exact sum (see [`trima_row`]).
+/// window holding a missing row, else the mean of its exact sum (re-summed by the slide if
+/// carried inexact; see [`trima_row`]).
 #[inline]
 fn trima_window_mean(slide: Slide<1>, a: usize, j: usize, term: &impl Fn(usize) -> f64) -> f64 {
-    match slide.window() {
-        Some([sum]) => crate::range::mean(&sum, a as f64, || (j + 1 - a..=j).map(|k| (1.0, term(k)))),
+    let rows = j + 1 - a..=j;
+    match slide.window(rows.clone(), |k| [term(k)]) {
+        Some([sum]) => crate::range::mean(&sum, a as f64, || rows.map(|k| (1.0, term(k)))),
         None => f64::NAN,
     }
 }
@@ -827,6 +829,47 @@ mod publication_tests {
                 assert_eq!(trima_step(&data, period, row, &forged, &mut next), None, "period {period} row {row}");
                 assert!(trima_step(&data, period, row, &own, &mut next).is_some(), "period {period} row {row}");
             }
+        }
+    }
+
+    /// When an inner SMA window needs 3+ non-overlapping words, its serialized lag slide
+    /// carries `comp = NaN`. Stepping past the row where that inner window leaves the outer
+    /// window must re-sum it with the same rule as when it entered, leaving zero residual.
+    #[test]
+    fn trima_step_resumes_inexact_three_word_inner_window_without_residual() {
+        let win5 = [
+            f64::from_bits(0x4358_0000_0000_0000), // 1.5 * 2^54
+            f64::from_bits(0x3ff0_0000_0000_0001), // 1.0 + 2^-52
+            f64::from_bits(0xbc30_0000_0000_0000), // -2^-60
+            -1.5,
+            -3.0,
+        ];
+        let mut data = vec![0.0; 5];
+        data.extend_from_slice(&win5);
+        data.extend(std::iter::repeat_n(0.0, 25));
+
+        let batch = trima(&data, 10, 0);
+        assert_eq!(batch[34].to_bits(), 0.0_f64.to_bits());
+
+        // Resume from k=11 (before win5 leaves outer window) and k=15 (right when s_lag holds win5).
+        for split in [11usize, 15] {
+            let mut state = trima_state(&data[..split], 10, 0).unwrap();
+            let mut next = state.clone();
+            for (row, &want) in batch.iter().enumerate().skip(split) {
+                let got = trima_step(&data, 10, row, &state, &mut next).unwrap();
+                assert_eq!(got.to_bits(), want.to_bits(), "split={split} row={row}: got={got:?} want={want:?}");
+                std::mem::swap(&mut state, &mut next);
+            }
+        }
+
+        // Also check KernelPass::run_marked at len=16 (captures terminal state via trima_row).
+        let pass = KernelPass::run_marked(&[], |states| trima_pass(&data[..16], 10, 0, states)).unwrap();
+        let mut state = pass.after;
+        let mut next = state.clone();
+        for (row, &want) in batch.iter().enumerate().skip(16) {
+            let got = trima_step(&data, 10, row, &state, &mut next).unwrap();
+            assert_eq!(got.to_bits(), want.to_bits(), "pass.after row={row}: got={got:?} want={want:?}");
+            std::mem::swap(&mut state, &mut next);
         }
     }
 }
