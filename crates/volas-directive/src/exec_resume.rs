@@ -19,6 +19,7 @@ use crate::lookback::lookback;
 use crate::spec::{command_spec, History, Resume};
 use crate::types::{Ast, Bound, BoundNode, Command, Node};
 
+pub(crate) mod anchor_plan;
 mod chain;
 pub(crate) use chain::plan;
 pub(crate) mod history;
@@ -41,6 +42,7 @@ pub use initial_state::initial_state;
 pub use resume::execute_resume;
 pub use scalar::{execute_resume_step, ResumeScratch};
 pub use states::{capture as capture_states, execute_with_states, execute_with_states_and_anchors, execute_for_cache, WithStates};
+pub(crate) use anchor_plan::max_anchor_bytes;
 pub(crate) use states::{admit_execution, max_row_bytes};
 pub(crate) use window::composite_causal_pass;
 

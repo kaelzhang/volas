@@ -130,7 +130,7 @@ pub(crate) fn admit_execution(df: Frame<'_>, node: &Ast, mark_count: usize) -> R
 pub(super) fn admit_rows(df: Frame<'_>, node: &Ast, rows: usize, mark_count: usize) -> Result<()> {
     let max_bytes = (rows as u128)
         .saturating_mul(node.max_row_bytes() as u128)
-        .saturating_add((mark_count as u128).saturating_mul(std::mem::size_of::<usize>() as u128));
+        .saturating_add((mark_count as u128).saturating_mul(node.max_anchor_bytes() as u128));
     if max_bytes <= u128::from(volas_core::host_memory()) {
         return Ok(());
     }
@@ -141,10 +141,34 @@ pub(super) fn admit_rows(df: Frame<'_>, node: &Ast, rows: usize, mark_count: usi
 #[inline(never)]
 fn admit_rows_slow(df: Frame<'_>, node: &Ast, rows: usize, mark_count: usize) -> Result<()> {
     let row_bytes = continuation_row_bytes(Some(df), node.node(), node.continuation());
-    let total = (rows as u128)
-        .saturating_mul(row_bytes)
-        .saturating_add((mark_count as u128).saturating_mul(std::mem::size_of::<usize>() as u128));
+    let exec_bytes = (rows as u128).saturating_mul(row_bytes);
+    let explicit_prefix = mark_count > 0 && super::prefix::requires_prefix_checkpoint(node);
+    let plan = super::anchor_plan::AnchorPlan::for_regular_marks(node, df.origin(), mark_count, explicit_prefix);
+    let total = exec_bytes.saturating_add(plan.peak_bytes);
     volas_core::admit_bytes(rows.max(mark_count), total, "directive output values")
+}
+
+#[inline]
+pub(super) fn admit_marked(df: Frame<'_>, node: &Ast, marks: &[usize]) -> Result<()> {
+    let rows = df.height();
+    let max_bytes = (rows as u128)
+        .saturating_mul(node.max_row_bytes() as u128)
+        .saturating_add((marks.len() as u128).saturating_mul(node.max_anchor_bytes() as u128));
+    if max_bytes <= u128::from(volas_core::host_memory()) {
+        return Ok(());
+    }
+    admit_marked_slow(df, node, marks)
+}
+
+#[cold]
+#[inline(never)]
+fn admit_marked_slow(df: Frame<'_>, node: &Ast, marks: &[usize]) -> Result<()> {
+    let rows = df.height();
+    let row_bytes = continuation_row_bytes(Some(df), node.node(), node.continuation());
+    let exec_bytes = (rows as u128).saturating_mul(row_bytes);
+    let plan = super::anchor_plan::AnchorPlan::for_marks(node, marks);
+    let total = exec_bytes.saturating_add(plan.peak_bytes);
+    volas_core::admit_bytes(rows.max(marks.len()), total, "directive output values")
 }
 
 pub(super) fn mark_count(origin: usize, height: usize) -> usize {
@@ -170,11 +194,7 @@ pub(super) fn admit_and_marks(df: &DataFrame, node: &Ast, want_anchors: bool) ->
 /// The full computation of `node` over `df` and its carried states: the state as of the
 /// last row and the one before (`None` for a directive with no resume).
 pub fn execute_with_states(df: &DataFrame, node: &Ast) -> Result<WithStates> {
-    let (column, state, before, _) = if super::prefix::requires_prefix_checkpoint(node) {
-        execute_marked(df.into(), node, &[])?
-    } else {
-        execute_anchored(df, node)?
-    };
+    let (column, state, before, _) = execute_marked(df.into(), node, &[])?;
     Ok((column, state, before))
 }
 
@@ -208,7 +228,7 @@ pub(super) fn execute_anchored(df: &DataFrame, node: &Ast) -> Result<WithAnchors
 
 pub(super) fn execute_marked(df: Frame<'_>, node: &Ast, requested: &[usize]) -> Result<WithAnchors> {
     volas_core::admit_bytes(df.height(), super::working_bytes(node, df.height()), "directive working values")?;
-    admit_execution(df, node, requested.len())?;
+    admit_marked(df, node, requested)?;
     if super::chain::chained(node) {
         return super::chain::with_marked(df.data(), node, requested);
     }
@@ -252,21 +272,26 @@ fn one_pass(df: Frame<'_>, node: &Ast, marks: &[usize]) -> Result<Option<WithAnc
     let short = h < head.saturating_add(2);
     if short && !super::prefix::requires_prefix_checkpoint(node) { return Ok(None); }
     let bc = super::bound(cmd);
-    if bc.spec.history(bc.args) == crate::spec::History::Recursive {
+    let recursive = bc.spec.history(bc.args) == crate::spec::History::Recursive;
+    if recursive {
         if let Some(pass) = super::batch::recursive_pass(df, &bc, marks)? { return Ok(Some(pass)); }
     } else {
+        let plan = super::anchor_plan::AnchorPlan::for_command_rows(&bc, false, marks, None);
+        plan.admit(super::working_bytes(node, h), h)?;
         let ops = crate::operands::Operands::new(df, bc.series);
-        if let Some(pass) = super::batch::compute(&ops, &bc, marks)? {
+        if let Some(pass) = super::batch::compute(&ops, &bc, marks, plan.kernel_reserve(&bc))? {
             let encoder = super::state::FrameEncoder::new(&ops, &bc, false, None).with_kernel(&pass.after);
-            let (Some(after), Some(before)) = (encoder.capture(h, &pass.after), encoder.capture(h - 1, &pass.before)) else { return Ok(None); };
-            let mut points = super::state::FramedPoints::try_with_capacity(marks.len(), after.len())?;
-            for (end, kernel) in pass.points.iter() { points.capture(&encoder, end, kernel); }
-            if marks.contains(&(h - 1)) { points.push(h - 1, &before); }
-            let points = points.finish();
+            let (Some(after), Some(before)) = (encoder.try_capture(h, &pass.after)?, encoder.try_capture(h - 1, &pass.before)?) else { return Ok(None); };
+            let mut points = super::state::FramedPoints::try_with_capacity(marks.len(), plan.framed_reserve(), after.len())?;
+            for (end, kernel) in pass.points.iter() { points.capture(&encoder, end, kernel)?; }
+            if marks.contains(&(h - 1)) { points.push(h - 1, &before)?; }
+            let points = points.finish()?;
             return Ok(Some((Column::f64(pass.values), Some(after), Some(before), points)));
         }
     }
     if short { return Ok(None); }
+    let plan = super::anchor_plan::AnchorPlan::for_command_rows(&bc, recursive, marks, None);
+    plan.admit(super::working_bytes(node, h), h)?;
     let head = marks.first().copied().filter(|&mark| mark < head).unwrap_or(head);
     let Some(mut state) = super::initial_state::initial_state_in(df, node, head) else { return Ok(None); };
     use super::prefix::Use::Preserve;
@@ -276,18 +301,18 @@ fn one_pass(df: Frame<'_>, node: &Ast, marks: &[usize]) -> Result<Option<WithAnc
     let mut values = volas_core::reserve_rows(h, "directive output values")?;
     values.extend(into_f64(head_values)?);
     let mut from = head;
-    let mut points = super::state::FramedPoints::try_with_capacity(marks.len(), state.len())?;
-    if marks.contains(&head) { points.push(head, &state); }
+    let mut points = super::state::FramedPoints::try_with_capacity(marks.len(), plan.framed_reserve(), state.len())?;
+    if marks.contains(&head) { points.push(head, &state)?; }
     for end in marks.iter().copied().filter(|&end| end > head && end < h - 1) {
         let Some(next) = super::resume::resume_into(df, node, &state, from..end, df.origin(), Preserve, &mut values) else { return Ok(None); };
         state = next;
-        points.push(end, &state);
+        points.push(end, &state)?;
         from = end;
     }
     let Some(before) = super::resume::resume_into(df, node, &state, from..h - 1, df.origin(), Preserve, &mut values) else { return Ok(None); };
-    if marks.contains(&(h - 1)) { points.push(h - 1, &before); }
+    if marks.contains(&(h - 1)) { points.push(h - 1, &before)?; }
     let Some(after) = super::resume::resume_into(df, node, &before, h - 1..h, df.origin(), Preserve, &mut values) else { return Ok(None); };
-    Ok(Some((Column::f64(values), Some(after), Some(before), points.finish())))
+    Ok(Some((Column::f64(values), Some(after), Some(before), points.finish()?)))
 }
 
 #[cfg(test)]

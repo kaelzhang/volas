@@ -74,6 +74,7 @@ pub(crate) fn seal(df: Frame<'_>, node: &Ast, end: usize) -> Option<Vec<f64>> {
 /// Carry one seed bank through their boundaries instead of recreating it.
 pub(super) fn anchors(df: &DataFrame, node: &Ast, marks: &[usize]) -> volas_core::Result<Vec<volas_core::Checkpoint>> {
     let mut points: Vec<volas_core::Checkpoint> = volas_core::reserve_rows(marks.len(), "checkpoint anchors")?;
+    let mut held_words = 0u128;
     for &end in marks {
         let state = points.last().and_then(|point| {
             let from = point.at + 1 - df.origin();
@@ -81,6 +82,8 @@ pub(super) fn anchors(df: &DataFrame, node: &Ast, marks: &[usize]) -> volas_core
                 .map(|(_, state)| state)
         }).or_else(|| seal(df.into(), node, end));
         if let Some(point) = super::history::checkpoint(df, node, state, end, true) {
+            held_words = held_words.saturating_add(point.state.as_deref().map_or(0, <[f64]>::len) as u128);
+            volas_core::admit_bytes(points.len().saturating_add(1), held_words.saturating_mul(8), "checkpoint anchors")?;
             points.push(point);
         }
     }

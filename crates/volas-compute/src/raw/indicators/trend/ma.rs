@@ -603,7 +603,7 @@ pub fn bbi_pass<S: crate::pass::StateSink>(close: &[f64], a: usize, b: usize, c:
     let ma_b = kernels::sma_pass(data, b, origin, &mut sb);
     let ma_c = kernels::sma_pass(data, c, origin, &mut sc);
     let ma_d = kernels::sma_pass(data, d, origin, &mut sd);
-    states.compose(close.len(), &[&sa, &sb, &sc, &sd], |_, _| {});
+    states.compose(close.len(), &[&sa, &sb, &sc, &sd], 0, |_, _| {});
     if volas_core::missing::input_fact(data).is_bounded() {
         bbi_rows::<true>(ma_a, ma_b, ma_c, ma_d)
     } else {

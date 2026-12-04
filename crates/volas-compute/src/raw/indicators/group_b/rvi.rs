@@ -90,7 +90,7 @@ pub fn relative_vigor_batch(prices: [&[f64]; 4], n: usize, origin: usize, band: 
     let mut stage = states.child();
     let (rvi, bounded) = rvi_line(prices, n, origin, band, &mut stage);
     let len = rvi.len();
-    states.compose(len, &[&stage], |end, out| crate::guard::append_ring(out, &rvi, end, 3));
+    states.compose(len, &[&stage], 3, |end, out| crate::guard::append_ring(out, &rvi, end, 3));
     // In-band prices are multiples of 2^-452. A four-bar mean lies
     // on a grid of 2^-507 and the SMA divides by at most 2^64.
     // A finite quotient fits below 2^980 even with six units of

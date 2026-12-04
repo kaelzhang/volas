@@ -270,6 +270,8 @@ pub(crate) fn replay_raw_anchors(
     let Some((joined, _)) = join_raw(df, node, cp, end)? else { return Ok(None); };
     if deferred {
         super::states::admit_execution((&joined).into(), node, 0)?;
+        let plan = super::anchor_plan::AnchorPlan::for_grid(node, joined.height(), volas_core::dataframe::ANCHOR_SPACING, 1, true);
+        plan.admit(working_bytes(node, joined.height()), joined.height())?;
         let state = super::prefix::seal((&joined).into(), node, joined.height());
         return Ok(checkpoint(&joined, node, state, joined.height(), true).map(|pt| (pt, Vec::new())));
     }
@@ -281,6 +283,13 @@ pub(crate) fn replay_raw_anchors(
         .map(|n| n - 1)
     else { return Ok(None); };
     let anchor_rows = (first_anchor..last_row.min(at)).step_by(spacing);
+    let extra_at = usize::from((at + 1).is_multiple_of(spacing) && at < last_row);
+    let total_anchors = anchor_rows.len().saturating_add(extra_at);
+    if total_anchors > 0 {
+        let first_end = if anchor_rows.len() > 0 { first_anchor + 1 - joined.origin() } else { at + 1 - joined.origin() };
+        let plan = super::anchor_plan::AnchorPlan::for_grid(node, first_end, spacing, total_anchors, false);
+        plan.admit(working_bytes(node, joined.height()), joined.height())?;
+    }
     super::states::admit_execution((&joined).into(), node, anchor_rows.len())?;
     let mut marks = volas_core::reserve_rows(anchor_rows.len(), "checkpoint marks")?;
     marks.extend(anchor_rows.map(|row| row + 1 - joined.origin()));

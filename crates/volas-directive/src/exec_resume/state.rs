@@ -22,37 +22,65 @@ pub(super) struct FramedPoints {
 }
 
 impl FramedPoints {
-    pub fn try_with_capacity(count: usize, width: usize) -> volas_core::Result<Self> {
-        let bytes = (count as u128).saturating_mul(
-            std::mem::size_of::<usize>() as u128
-                + (width as u128).saturating_mul(std::mem::size_of::<f64>() as u128),
-        );
-        volas_core::admit_bytes(count, bytes, "checkpoint snapshots")?;
+    pub fn try_with_capacity(count: usize, planned_words: usize, width: usize) -> volas_core::Result<Self> {
+        let bytes = (count as u128)
+            .saturating_mul(std::mem::size_of::<usize>() as u128)
+            .saturating_add((planned_words as u128).saturating_mul(std::mem::size_of::<f64>() as u128));
+        volas_core::admit_bytes(planned_words.max(count), bytes, "checkpoint snapshots")?;
         let rows = volas_core::reserve_rows(count, "checkpoint snapshots")?;
-        Ok(Self { rows, words: Default::default(), width })
+        let words = volas_core::dataframe::StateWordArena::try_with_capacity(count)?;
+        Ok(Self { rows, words, width })
     }
-    pub fn capture(&mut self, encoder: &FrameEncoder, end: usize, kernel: &[f64]) {
-        if self.words.write(encoder.size, |words| encoder.write(end, kernel, words).is_some()) {
+    pub fn iter(&self) -> impl Iterator<Item = (usize, &[f64])> {
+        self.rows.iter().copied().zip(self.words.iter())
+    }
+    pub fn capture(&mut self, encoder: &FrameEncoder, end: usize, kernel: &[f64]) -> volas_core::Result<()> {
+        let Some(width) = encoder.encoded_size(end, kernel) else { return Ok(()); };
+        if self.words.write(width, |words| encoder.write(end, kernel, words))? {
+            volas_core::reserve_row_storage(self.rows.len().saturating_add(1), "checkpoint snapshots", |_| {
+                self.rows.try_reserve(1)
+            })?;
             self.rows.push(end);
         }
+        Ok(())
     }
     /// Append a chain already formed through this owner's chain framing helpers.
-    pub fn push(&mut self, end: usize, state: &[f64]) {
-        self.words.write(state.len(), |words| { words.extend_from_slice(state); true });
+    pub fn push(&mut self, end: usize, state: &[f64]) -> volas_core::Result<()> {
+        self.words.write(state.len(), |words| {
+            words.extend_from_slice(state);
+            Ok(true)
+        })?;
+        volas_core::reserve_row_storage(self.rows.len().saturating_add(1), "checkpoint snapshots", |_| {
+            self.rows.try_reserve(1)
+        })?;
         self.rows.push(end);
+        Ok(())
     }
     /// Compose a chain while preserving this owner's wire layout.
-    pub fn try_transform(&mut self, mut write: impl FnMut(usize, &[f64], &mut Vec<f64>) -> bool) -> volas_core::Result<()> {
+    pub fn try_transform(
+        &mut self,
+        planned_words: usize,
+        mut write: impl FnMut(usize, &[f64], &mut Vec<f64>) -> volas_core::Result<bool>,
+    ) -> volas_core::Result<()> {
+        let prev_bytes = (self.words.allocated_words() as u128).saturating_mul(8);
+        let next_bytes = (planned_words as u128).saturating_mul(8).saturating_add(
+            (self.rows.len() as u128).saturating_mul(std::mem::size_of::<usize>() as u128),
+        );
+        volas_core::admit_bytes(
+            planned_words.max(self.rows.len()),
+            prev_bytes.saturating_add(next_bytes),
+            "checkpoint snapshots",
+        )?;
         let previous = std::mem::replace(self, Self { rows: Vec::new(), words: Default::default(), width: 0 });
-        let mut next = Self::try_with_capacity(previous.rows.len(), previous.width)?;
+        let mut next = Self::try_with_capacity(previous.rows.len(), planned_words, previous.width)?;
         for (end, state) in previous.rows.into_iter().zip(previous.words.iter()) {
             let mut width = 0;
             if next.words.write(next.width, |words| {
                 let start = words.len();
-                let ok = write(end, state, words);
+                let ok = write(end, state, words)?;
                 width = words.len() - start;
-                ok
-            }) {
+                Ok(ok)
+            })? {
                 next.rows.push(end);
                 // Width is stable once the chain has seeded; warm states may vary.
                 next.width = width;
@@ -61,9 +89,12 @@ impl FramedPoints {
         *self = next;
         Ok(())
     }
-    pub fn finish(self) -> Vec<(usize, volas_core::StateWords)> {
-        if self.rows.is_empty() { return Vec::new(); }
-        self.rows.into_iter().zip(self.words.finish()).collect()
+    pub fn finish(self) -> volas_core::Result<Vec<(usize, volas_core::StateWords)>> {
+        if self.rows.is_empty() { return Ok(Vec::new()); }
+        let states = self.words.finish()?;
+        let mut out = volas_core::reserve_rows(self.rows.len(), "checkpoint snapshots")?;
+        out.extend(self.rows.into_iter().zip(states));
+        Ok(out)
     }
 }
 
@@ -226,36 +257,8 @@ pub(super) fn admits(node: &crate::types::Ast, words: &[f64]) -> bool {
     }
 }
 
-/// Fixed stack ceiling covering every constant-size kernel state (`ht_trendmode` is 118 words).
-const KERNEL_STACK_CAP: usize = 128;
-
-/// Upper bound on valid kernel words for `cmd`, checked before reading any kernel
-/// payload from a non-regular array.
 fn kernel_max_len(cmd: &BoundCommand) -> usize {
-    use crate::exec::arg_usize;
-    use volas_compute::raw::indicators as ind;
-    let p = |i| arg_usize(cmd.args, i);
-    match (cmd.name, cmd.sub) {
-        ("mavp", _) => super::mavp::Mavp::new(cmd.args).max_state_len(),
-        ("adxr", _) => ind::adxr_state_len(p(0)).unwrap_or(0),
-        ("mass_index", _) => ind::mass_index_state_len(p(0)).unwrap_or(0),
-        ("stoch_momentum", _) => ind::stoch_momentum_state_len(p(1), cmd.sub.map(|_| p(2))).unwrap_or(0),
-        ("stochrsi", Some(line @ ("k" | "d"))) => {
-            ind::stochrsi_state_len(p(1), line == "d", p(2), p(3)).unwrap_or(0)
-        }
-        ("ma", _) => ind::MaStage::new(p(0), p(1)).map_or(0, |s| s.state_len()),
-        ("trima", _) => ind::MaStage::new(p(0), 5).map_or(0, |s| s.state_len()),
-        ("hma", _) => ind::hma_state_len(p(0)),
-        ("dkx", _) => ind::dkx_state_len((cmd.sub == Some("ma")).then(|| p(0))),
-        ("stoch", Some("k" | "d")) | ("stochf", Some("d")) => {
-            let (stages, k) = super::window::stoch_stages(cmd.name, cmd.sub, cmd.args);
-            ind::stoch_state_len_for(&stages[..k]).unwrap_or(0)
-        }
-        ("apo" | "ppo" | "bias" | "dma" | "macdext", _) => {
-            super::window::composite_state_len(cmd.name, cmd.sub, cmd.args).unwrap_or(0)
-        }
-        _ => KERNEL_STACK_CAP,
-    }
+    super::anchor_plan::kernel_max_len(cmd).unwrap_or(0)
 }
 
 /// [`admits`] over indexed words supplied by `word_at`, validating chain framing,
@@ -324,8 +327,8 @@ fn admits_node_range(
             }
         }
     }
-    if h.kernel_len <= KERNEL_STACK_CAP {
-        let mut stack = [0.0f64; KERNEL_STACK_CAP];
+    if h.kernel_len <= super::anchor_plan::KERNEL_STACK_CAP {
+        let mut stack = [0.0f64; super::anchor_plan::KERNEL_STACK_CAP];
         for (j, slot) in stack[..h.kernel_len].iter_mut().enumerate() {
             *slot = word_at(base + 6 + j);
         }
@@ -467,6 +470,8 @@ pub(super) fn capture_read(ops: &Operands, cmd: &BoundCommand, end: usize, kerne
     FrameEncoder::new(ops, cmd, recursive, None).with_kernel(kernel.as_ref()).capture(end, kernel.as_ref())
 }
 
+type FrameLayout<'k> = (usize, usize, usize, [f64; 6], &'k [f64]);
+
 /// A producing pass's input layout and complete-row proof. Foreign columns keep
 /// their unknown NaN metadata; this proof lives only as long as the current pass.
 pub(super) struct FrameEncoder<'a> {
@@ -515,43 +520,55 @@ impl<'a> FrameEncoder<'a> {
         (self.rows.is_some() && self.count_at(end) < self.warm_limit / 2).then_some(&[])
     }
 
-    pub fn capture(&self, end: usize, kernel: &[f64]) -> Option<Vec<f64>> {
-        let mut words = Vec::new();
-        self.write(end, kernel, &mut words)?;
-        Some(words)
-    }
-
-    fn write(&self, end: usize, kernel: &[f64], words: &mut Vec<f64>) -> Option<()> {
+    fn layout<'k>(&self, end: usize, kernel: &'k [f64]) -> Option<FrameLayout<'k>> {
         let recursive = self.rows.is_some();
         let available = self.count_at(end);
         let kernel = if recursive && available < self.reach { &[][..] } else { kernel };
-        let warm = recursive && kernel.is_empty();
-        let header_storage;
-        let (reach, count, size, header) = if !warm {
+        if !(recursive && kernel.is_empty()) {
             if available < self.reach { return None; }
-            if kernel.len() == self.kernel_len {
-                (self.reach, self.reach, self.size, &self.header)
+            let mut header = self.header;
+            let size = if kernel.len() == self.kernel_len {
+                self.size
             } else {
-                let mut adjusted = self.header;
-                adjusted[0] = kernel.len() as f64;
-                header_storage = adjusted;
-                (self.reach, self.reach, self.size - self.kernel_len + kernel.len(), &header_storage)
-            }
+                header[0] = kernel.len() as f64;
+                self.size - self.kernel_len + kernel.len()
+            };
+            Some((self.reach, self.reach, size, header, kernel))
         } else {
             let reach = (available + 1).min(self.warm_limit);
             let count = available.min(reach);
             if count == reach { return None; }
             let stride = reach + 1;
-            header_storage = [0.0, reach as f64, self.header[2], count as f64, stride as f64, self.header[5]];
-            (reach, count, 6 + (reach + stride) * self.slots, &header_storage)
-        };
+            let header = [0.0, reach as f64, self.header[2], count as f64, stride as f64, self.header[5]];
+            Some((reach, count, 6 + (reach + stride) * self.slots, header, kernel))
+        }
+    }
+
+    pub fn encoded_size(&self, end: usize, kernel: &[f64]) -> Option<usize> {
+        self.layout(end, kernel).map(|(_, _, size, _, _)| size)
+    }
+
+    pub fn try_capture(&self, end: usize, kernel: &[f64]) -> volas_core::Result<Option<Vec<f64>>> {
+        let mut words = Vec::new();
+        Ok(self.write(end, kernel, &mut words)?.then_some(words))
+    }
+
+    pub fn capture(&self, end: usize, kernel: &[f64]) -> Option<Vec<f64>> {
+        self.try_capture(end, kernel).ok().flatten()
+    }
+
+    fn write(&self, end: usize, kernel: &[f64], words: &mut Vec<f64>) -> volas_core::Result<bool> {
+        let Some((reach, count, size, header, kernel)) = self.layout(end, kernel) else { return Ok(false); };
+        let available = self.count_at(end);
         let rows = match self.rows.as_deref() {
             Some(volas_compute::missing::CompleteRows::Kept(rows)) => Some(&rows[available - count..available]),
             _ => None,
         };
         let start = words.len();
-        words.reserve(size);
-        words.extend_from_slice(header);
+        let total = start.saturating_add(size);
+        volas_core::admit_storage::<f64>(total, "checkpoint snapshots")?;
+        volas_core::reserve_row_storage(total, "checkpoint snapshots", |_| words.try_reserve(size))?;
+        words.extend_from_slice(&header);
         words.extend_from_slice(kernel);
         for read in &self.reads[..self.slots] {
             if count < reach { words.extend(std::iter::repeat_n(f64::NAN, reach - count)); }
@@ -560,7 +577,7 @@ impl<'a> FrameEncoder<'a> {
         }
         // The fixed layout already includes every slot's zeroed scratch span.
         words.resize(start + size, 0.0);
-        Some(())
+        Ok(true)
     }
 
 }
@@ -652,10 +669,20 @@ pub(super) fn resume(
     Some(next)
 }
 
-pub(super) fn push_chain(chain: &mut Vec<f64>, state: &[f64], ring: impl Iterator<Item=f64>) {
+pub(super) fn try_push_chain(
+    chain: &mut Vec<f64>,
+    state: &[f64],
+    ring_len: usize,
+    ring: impl Iterator<Item = f64>,
+) -> volas_core::Result<()> {
+    let extra = 1usize.saturating_add(state.len()).saturating_add(ring_len);
+    let total = chain.len().saturating_add(extra);
+    volas_core::admit_storage::<f64>(total, "checkpoint snapshots")?;
+    volas_core::reserve_row_storage(total, "checkpoint snapshots", |_| chain.try_reserve(extra))?;
     chain.push(state.len() as f64);
     chain.extend_from_slice(state);
     chain.extend(ring);
+    Ok(())
 }
 
 pub(super) fn map_kernel(mut words: Vec<f64>, map: impl FnOnce(&[f64]) -> Option<Vec<f64>>) -> Option<Vec<f64>> {
@@ -951,10 +978,13 @@ mod framing_tests {
 
     #[test]
     fn framed_points_and_resize_refuse_over_host_reservations() {
-        assert!(matches!(
-            FramedPoints::try_with_capacity(1usize << 53, 1),
-            Err(volas_core::VolasError::Memory(_))
-        ));
+        let over_words = usize::try_from(volas_core::host_memory() / 8).unwrap() + 1;
+        assert!(matches!(FramedPoints::try_with_capacity(1usize << 53, 1, 1), Err(volas_core::VolasError::Memory(_))));
+        let mut pts = FramedPoints::try_with_capacity(1, 2, 1).unwrap();
+        pts.push(1, &[1.0]).unwrap();
+        assert!(matches!(pts.try_transform(over_words, |_, _, _| Ok(true)), Err(volas_core::VolasError::Memory(_))));
+        let mut chain = vec![1.0];
+        assert!(matches!(try_push_chain(&mut chain, &[1.0], over_words, std::iter::empty()), Err(volas_core::VolasError::Memory(_))));
         let mut out = vec![1.0];
         assert!(resize_nan(&mut out, 1, 1usize << 53).is_none());
         assert_eq!(out, vec![1.0]);

@@ -371,7 +371,7 @@ pub(crate) fn composite_causal_pass<S: volas_compute::pass::StateSink>(
     for row in 0..rows {
         let value = composite_step(ops, name, sub, args, &prev, row, &mut next).unwrap_or(f64::NAN);
         out.push(value);
-        states.record(row, rows, |dst| dst.extend_from_slice(&next));
+        states.record_sized(row, rows, next.len(), |dst| dst.extend_from_slice(&next));
         std::mem::swap(&mut prev, &mut next);
     }
     out

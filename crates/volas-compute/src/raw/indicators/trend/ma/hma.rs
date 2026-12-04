@@ -106,7 +106,7 @@ pub fn hma_pass<S: crate::pass::StateSink>(
     if raw[period - 1..].iter().any(|x| x.is_infinite()) {
         hma_repair(close, period, sq, &raw, &mut values);
     }
-    states.compose(n, &[&a, &b, &c], |end, out| crate::guard::append_ring(out, &raw, end, sq));
+    states.compose(n, &[&a, &b, &c], sq, |end, out| crate::guard::append_ring(out, &raw, end, sq));
     values
 }
 

@@ -19,7 +19,7 @@ fn rsi_pairs<S: crate::pass::StateSink>(close: &[f64], streak: &[f64], rsi_len: 
     let rsi_close = crate::raw::indicators::rsi_pass_with(close, rsi_len, bounded, &mut a);
     let rsi_streak = crate::raw::indicators::rsi_pass_with(streak, streak_len, true, &mut b);
     if rank_len > 0 && close.len() > rsi_len.max(streak_len).max(rank_len.saturating_add(1)) {
-        states.compose(close.len(), &[&a, &b], |end, s| append_streak(streak, end, s));
+        states.compose(close.len(), &[&a, &b], 1, |end, s| append_streak(streak, end, s));
     }
     (rsi_close, rsi_streak)
 }

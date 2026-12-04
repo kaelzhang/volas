@@ -248,9 +248,10 @@ pub fn stoch_momentum_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[
         }
         return wide_series(&hh, &ll, close, d, signal, states);
     }
-    (|| {
+    let (mut a, mut b, mut c, mut e) = (states.child(), states.child(), states.child(), states.child());
+    let mut s = signal.map(|_| states.child());
+    let out = (|| {
         let ema = MaStage::ema(d);
-        let (mut a, mut b, mut c, mut e) = (states.child(), states.child(), states.child(), states.child());
         let a_values = ema.pass(&rdiff, 0, &mut a)?;
         let mut values = ema.pass(&a_values, 0, &mut b)?;
         let c_values = ema.pass(&diff, 0, &mut c)?;
@@ -261,13 +262,18 @@ pub fn stoch_momentum_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[
         for (numerator, width) in values.iter_mut().zip(denominator) {
             *numerator = ratio(*numerator, width);
         }
-        if let Some(p) = signal {
-            let mut s = states.child();
-            values = MaStage::ema(p).pass(&values, 0, &mut s)?;
-            states.compose(n, &[&a, &b, &c, &e, &s], |_, out| out.push(0.0));
-        } else { states.compose(n, &[&a, &b, &c, &e], |_, out| out.push(0.0)); }
+        if let (Some(p), Some(sig)) = (signal, s.as_mut()) {
+            values = MaStage::ema(p).pass(&values, 0, sig)?;
+            states.compose(n, &[&a, &b, &c, &e, sig], 1, |_, out| out.push(0.0));
+        } else { states.compose(n, &[&a, &b, &c, &e], 1, |_, out| out.push(0.0)); }
         Some(values)
-    })().unwrap_or_else(|| vec![f64::NAN; n])
+    })();
+    out.unwrap_or_else(|| {
+        let mut failed = vec![&a, &b, &c, &e];
+        if let Some(sig) = s.as_ref() { failed.push(sig); }
+        states.adopt_errors(&failed);
+        vec![f64::NAN; n]
+    })
 }
 
 #[cold]
@@ -278,7 +284,7 @@ fn wide_series(hh: &[f64], ll: &[f64], close: &[f64], d: usize, signal: Option<u
     (0..close.len()).map(|row| {
         let prices = [close[row], hh[row], ll[row]];
         let result = step_prices(prices, d, signal, row, &state, &mut next).expect("SMI stage");
-        states.record(row, close.len(), |out| out.extend_from_slice(&next));
+        states.record_sized(row, close.len(), next.len(), |out| out.extend_from_slice(&next));
         std::mem::swap(&mut state, &mut next);
         result
     }).collect()

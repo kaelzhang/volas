@@ -608,12 +608,18 @@ impl RecursiveKind {
             }
             return Some(rows.scatter(data.len(), self.compute(&rows.gather(data), p, 0)));
         }
+        let terminal = data.len().saturating_sub(1);
+        let state_len = self.state_len(p);
+        let requested_count = states.marks().iter().filter(|&&end| end > 0 && end < terminal).count();
+        if !states.reserve_points(requested_count, requested_count.saturating_mul(state_len)) {
+            return None;
+        }
         let input = rows.gather(data);
         let input = &*input;
-        let terminal = data.len().saturating_sub(1);
-        let marks: Vec<_> = states.marks().iter().copied()
+        let requested: Vec<_> = states.marks().iter().copied()
             .filter(|&end| end > 0 && end < terminal)
-            .map(|end| rows.before(end)).collect();
+            .collect();
+        let marks: Vec<_> = requested.iter().map(|&end| rows.before(end)).collect();
         let mut raw = States::with_marks(marks);
         let result = match self {
             Self::Ema if identity => input.to_vec(),
@@ -626,30 +632,37 @@ impl RecursiveKind {
         };
         let seed = self.seed_len(p);
         let mut kernels = raw.points.cursor();
-        for end in states.marks().to_vec().into_iter().filter(|&end| end > 0 && end < terminal).chain(data.len().saturating_sub(1).max(1)..=data.len()) {
+        for end in requested.into_iter().chain(data.len().saturating_sub(1).max(1)..=data.len()) {
             let count = rows.before(end);
-            let state = if count >= seed {
-                let kernel = if identity { &input[count - 1..count] }
-                    else if count == input.len() { raw.after.as_deref()? }
-                    else if count + 1 == input.len() { raw.before.as_deref()? }
-                    else { kernels.seek(count)? };
-                let mut state = vec![seed as f64];
-                state.extend_from_slice(kernel);
-                state.extend(std::iter::repeat_n(0.0, (seed + 1).saturating_sub(count)));
-                state.extend_from_slice(&input[count.saturating_sub(seed + 1)..count]);
-                state
+            let kernel = if count < seed {
+                None
+            } else if identity {
+                Some(&input[count - 1..count])
+            } else if count == input.len() {
+                Some(raw.after.as_deref()?)
+            } else if count + 1 == input.len() {
+                Some(raw.before.as_deref()?)
             } else {
-                // Not seeded yet. `step` leaves, after `count` complete rows short of the
-                // seed, their count, a zero kernel and those rows at the end of the
-                // zeroed tail: formed here directly, in the state's own length — not by
-                // stepping `count` times through a state of that length.
-                let mut state = vec![0.0; self.state_len(p)];
-                state[0] = count as f64;
-                let at = state.len() - count;
-                state[at..].copy_from_slice(&input[..count]);
-                state
+                Some(kernels.seek(count)?)
             };
-            states.record(end - 1, data.len(), |out| out.extend_from_slice(&state));
+            states.record_sized(end - 1, data.len(), state_len, |out| {
+                if let Some(kernel) = kernel {
+                    out.push(seed as f64);
+                    out.extend_from_slice(kernel);
+                    out.extend(std::iter::repeat_n(0.0, (seed + 1).saturating_sub(count)));
+                    out.extend_from_slice(&input[count.saturating_sub(seed + 1)..count]);
+                } else {
+                    // Not seeded yet. `step` leaves, after `count` complete rows short of the
+                    // seed, their count, a zero kernel and those rows at the end of the
+                    // zeroed tail: formed here directly, in the state's own length — not by
+                    // stepping `count` times through a state of that length.
+                    let base = out.len();
+                    out.resize(base + state_len, 0.0);
+                    out[base] = count as f64;
+                    let at = base + state_len - count;
+                    out[at..base + state_len].copy_from_slice(&input[..count]);
+                }
+            });
         }
         Some(rows.scatter(data.len(), result))
     }
