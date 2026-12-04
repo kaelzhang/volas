@@ -471,22 +471,22 @@ impl DataFrame {
     /// keeps them and their labels). Replacing a column invalidates the
     /// directive cache (see `invalidate_computed_on_write`); adding one leaves it.
     pub fn set_column(&mut self, name: &str, col: Column) -> Result<()> {
-        self.install_column(name, col, false)
+        self.install_column(name, col, None)
     }
 
     /// Install values and computed identity in one schema transaction.
+    /// When replacing data, discard its raw lead. A raw checkpoint, pending
+    /// checkpoint or anchor that reads the column prevents the change.
     pub fn set_computed_column(&mut self, name: &str, col: Column, directive: Directive, reach: Reach) -> Result<()> {
-        self.install_column(name, col, true)?;
-        self.record_computed(name, directive, reach);
-        Ok(())
+        self.install_column(name, col, Some((directive, reach)))
     }
 
-    fn install_column(&mut self, name: &str, col: Column, computed: bool) -> Result<()> {
+    fn install_column(&mut self, name: &str, col: Column, computed: Option<(Directive, Reach)>) -> Result<()> {
         admit_layout(name, &col)?;
         let first_rows = self.columns.is_empty() && self.height == 0;
-        if computed || first_rows {
+        if computed.is_some() || first_rows {
             let height = if first_rows { col.len() } else { self.height };
-            crate::index::admit_origin(self.origin, height, computed)?;
+            crate::index::admit_origin(self.origin, height, computed.is_some())?;
         }
         if first_rows {
             self.height = col.len();
@@ -501,45 +501,14 @@ impl DataFrame {
                 self.height
             )));
         }
-        match self.column_pos(name) {
-            Some(i) => {
-                // The rows before row 0 keep their values: a dtype that cannot hold them
-                // exactly is refused here, before anything is written.
-                self.check_lead_dtype(name, &col)?;
-                self.check_checkpoint_dtype(name, &col)?;
-                let next_lead = if self.computed.contains_key(name) {
-                    self.prepared_trimmed_lead(|k| k == name)?
-                } else {
-                    None
-                };
-                // A replaced column may feed any cached directive: `name` loses its own
-                // computed status and every other cache goes stale (one rule for every
-                // writer — `df[name] = …`, `astype`, …).
-                // Retire any reusable schema proof before changing the dtype or
-                // turning a cached column into data.
-                if self.columns[i].dtype() != col.dtype() || self.computed.contains_key(name) != computed {
-                    Arc::make_mut(&mut self.names);
-                }
-                self.columns[i] = col;
-                if let Some(lead) = next_lead {
-                    self.lead = lead;
-                }
-                if computed {
-                    // The same computed role survives. Other dependencies still
-                    // become stale when its installed values are replaced.
-                    self.stale_every_computed();
-                } else {
-                    if let Some(old) = self.computed.remove(name) {
-                        self.on_computed_removed(old);
-                    }
-                    self.stale_every_computed();
-                }
-            }
-            None => {
-                Arc::make_mut(&mut self.name_to_idx).insert(name.to_string(), self.columns.len());
-                Arc::make_mut(&mut self.names).push(name.to_string());
-                self.columns.push(col);
-            }
+        if let Some(pos) = self.column_pos(name) {
+            return self.replace_column_role(pos, name, Some(col), computed);
+        }
+        Arc::make_mut(&mut self.name_to_idx).insert(name.to_string(), self.columns.len());
+        Arc::make_mut(&mut self.names).push(name.to_string());
+        self.columns.push(col);
+        if let Some((directive, reach)) = computed {
+            self.record_computed(name, directive, reach);
         }
         #[cfg(debug_assertions)]
         self.debug_check();

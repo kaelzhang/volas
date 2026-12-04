@@ -489,6 +489,16 @@ impl DataFrame {
         Ok(())
     }
 
+    /// A column promoted to a cache no longer provides raw rows before row 0.
+    /// Keep the lead's row extent and the history held for other columns.
+    pub(super) fn discard_raw_lead_column(&mut self, name: &str) {
+        if let Some(lead) = &mut self.lead {
+            if let Some(&pos) = lead.name_to_idx.get(name) {
+                lead.columns[pos] = None;
+            }
+        }
+    }
+
     /// Whether a write may need to check historical inputs (a retained lead or a
     /// raw warm-up checkpoint, at any origin).
     #[inline]

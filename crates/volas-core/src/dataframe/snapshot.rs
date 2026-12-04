@@ -362,6 +362,165 @@ mod tests {
         DataFrame::new(df.names().to_vec(), df.columns().to_vec(), Some((**df.index()).clone())).unwrap()
     }
 
+    fn round_trip_role_change(df: &DataFrame) -> Continuation {
+        let carried = df.continuation().unwrap();
+        let bind = |name: &str| {
+            let meta = &df.computed[name];
+            Ok((Arc::clone(&meta.directive), meta.reach))
+        };
+        let back = rebuilt(df).with_continuation(carried.clone(), bind, admit).unwrap();
+        assert!(back.equals(df));
+        assert_eq!(back.continuation().unwrap(), carried);
+        carried
+    }
+
+    fn mark_role_change(df: &mut DataFrame, install: bool) -> Result<()> {
+        if install {
+            df.set_computed_column("x", Column::f64(vec![10.0, 11.0, 12.0, 13.0]), directive(), reach(2))
+        } else {
+            df.set_computed("x", directive(), reach(2))
+        }
+    }
+
+    fn releases_only_its_raw_lead(install: bool) {
+        let mut source = rebuilt(&continued());
+        source.set_column("peer", Column::f64(vec![20.0, 21.0, 22.0, 23.0])).unwrap();
+        let mut carried = continued().continuation().unwrap();
+        // The three retained rows for each input distinguish which column is released.
+        let peer = Column::f64(vec![17.0, 18.0, 19.0]);
+        carried.lead.push(("peer".into(), peer.clone()));
+        let checkpoint = Checkpoint::with_raw(3, 2, vec![("peer".into(), Column::f64(vec![18.0, 19.0]))]);
+        carried.computed[0].checkpoint = Some(checkpoint.clone());
+        let mut df = source.with_continuation(carried, |_| Ok((directive(), reach(2))), admit).unwrap();
+        mark_role_change(&mut df, install).unwrap();
+        let saved = round_trip_role_change(&df);
+        assert!(df.is_computed("x") && df.is_computed("m"));
+        assert_eq!(saved.lead, [("peer".into(), peer.clone())]);
+        assert_eq!(df.computed_checkpoint("m"), Some(&checkpoint));
+
+        df.set_column("x", Column::f64(vec![30.0, 31.0, 32.0, 33.0])).unwrap();
+        let saved = round_trip_role_change(&df);
+        assert!(!df.is_computed("x") && df.is_computed("m"));
+        assert_eq!(saved.lead, [("peer".into(), peer)]);
+        assert_eq!(df.computed_checkpoint("m"), Some(&checkpoint));
+    }
+
+    #[test]
+    fn marking_a_computed_role_releases_only_its_raw_lead() {
+        releases_only_its_raw_lead(false);
+    }
+
+    #[test]
+    fn installing_a_computed_role_releases_only_its_raw_lead() {
+        releases_only_its_raw_lead(true);
+    }
+
+    fn refuses_a_retained_raw_operand_atomically(install: bool) {
+        let mut carried = with_checkpoint(3, vec![("x".into(), Column::f64(vec![2.0, 3.0]))]);
+        // No lead can mask a failure caused by the checkpoint itself.
+        carried.lead_rows = 0;
+        carried.lead.clear();
+        let source = rebuilt(&continued()).with_continuation(carried.clone(), |_| Ok((directive(), reach(2))), admit).unwrap();
+        let mut df = source.clone();
+        let names = Arc::clone(df.names_arc());
+        let rejected = mark_role_change(&mut df, install);
+        let saved = round_trip_role_change(&df);
+        assert!(matches!(rejected, Err(VolasError::Value(_))));
+        assert!(df.equals(&source) && Arc::ptr_eq(df.names_arc(), &names));
+        assert_eq!(saved, carried);
+    }
+
+    #[test]
+    fn marking_a_computed_role_refuses_a_retained_raw_operand_atomically() {
+        refuses_a_retained_raw_operand_atomically(false);
+    }
+
+    #[test]
+    fn installing_a_computed_role_refuses_a_retained_raw_operand_atomically() {
+        refuses_a_retained_raw_operand_atomically(true);
+    }
+
+    #[test]
+    fn a_pending_raw_operand_cannot_become_computed_before_its_checkpoint_is_published() {
+        let mut df = continued();
+        let point = Checkpoint::with_raw(3, 2, vec![("x".into(), Column::f64(vec![2.0, 3.0]))]);
+        df.set_computed_pending("m", Some(point.clone()));
+        let rejected = df.set_computed("x", directive(), reach(2));
+        assert_eq!(df.take_computed_pending("m", 3), Some(point));
+        assert!(matches!(rejected, Err(VolasError::Value(_))));
+        round_trip_role_change(&df);
+    }
+
+    fn anchored_role_frame() -> DataFrame {
+        let mut df = rebuilt(&continued());
+        df.set_computed("m", directive(), Reach { history: History::Carried, ..reach(2) }).unwrap();
+        df
+    }
+
+    #[test]
+    fn a_raw_anchor_cannot_become_an_invalid_boundary_after_a_role_change() {
+        let mut df = anchored_role_frame();
+        let point = Checkpoint::with_raw(1, 2, vec![("x".into(), Column::f64(vec![4.0, 5.0]))]);
+        let anchors = df.computed_anchors("m").unwrap();
+        anchors.keep(Checkpoint::with_state(0, vec![4.0]));
+        let first_bank = anchors.nearest(0).unwrap();
+        anchors.keep(point.clone());
+        assert_eq!(first_bank.at, 0);
+        let rejected = df.set_computed("x", directive(), reach(2));
+        let slice = df.rows(2, 4, &NoReplay).unwrap();
+        round_trip_role_change(&slice);
+        assert_eq!(slice.computed_checkpoint("m"), Some(&point));
+        assert!(matches!(rejected, Err(VolasError::Value(_))));
+    }
+
+    #[test]
+    fn marking_a_computed_role_keeps_existing_anchors_and_detaches_later_publications() {
+        let mut df = anchored_role_frame();
+        let publisher = df.computed_anchors("m").unwrap();
+        let state = Checkpoint::with_state(0, vec![4.0]);
+        publisher.keep(state.clone());
+        df.set_computed("x", directive(), reach(2)).unwrap();
+        // A different owner of the old history can still publish a raw checkpoint.
+        publisher.keep(Checkpoint::with_raw(1, 2, vec![("x".into(), Column::f64(vec![4.0, 5.0]))]));
+        let slice = df.rows(2, 4, &NoReplay).unwrap();
+        round_trip_role_change(&slice);
+        assert_eq!(slice.computed_checkpoint("m"), Some(&state));
+    }
+
+    #[test]
+    fn a_computed_column_made_data_has_no_raw_rows_from_its_computed_lifetime() {
+        for write_cells in [false, true] {
+            let mut df = continued();
+            if write_cells {
+                df.check_writes(vec![crate::dataframe::CellWrite {
+                    col: 1, rows: vec![0], values: Column::f64(vec![9.0]),
+                }]).unwrap().land();
+            } else {
+                df.set_column("m", Column::f64(vec![9.0; 4])).unwrap();
+            }
+            let saved = round_trip_role_change(&df);
+            assert!(!df.is_computed("m"));
+            assert_eq!(df.column("m").unwrap().as_f64().unwrap()[0], 9.0);
+            assert_eq!(saved.lead_rows, 0);
+            assert!(saved.computed.is_empty());
+        }
+    }
+
+    #[test]
+    fn dropping_a_directive_or_renaming_its_raw_input_restores_the_resulting_series() {
+        let df = continued();
+        let dropped = df.drop_columns(&["m".into()]).unwrap();
+        let saved = round_trip_role_change(&dropped);
+        assert_eq!((dropped.names(), saved.origin, saved.lead_rows), (&["x".to_string()][..], 4, 0));
+        assert!(saved.computed.is_empty());
+
+        let renamed = df.rename(&[("x".into(), "m".into())].into_iter().collect()).unwrap();
+        let saved = round_trip_role_change(&renamed);
+        assert_eq!((renamed.names(), saved.origin, saved.lead_rows), (&["m".to_string()][..], 0, 0));
+        assert!(saved.computed.is_empty());
+        assert_eq!(renamed.column("m").unwrap(), df.column("x").unwrap());
+    }
+
     #[test]
     fn a_continuation_restores_the_origin_lead_cursor_and_states() {
         let df = continued();

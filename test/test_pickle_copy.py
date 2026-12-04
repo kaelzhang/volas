@@ -381,6 +381,48 @@ def test_a_write_stale_frame_keeps_its_cause():
     assert_same(loaded, df)
 
 
+@pytest.mark.parametrize('write_cells', [False, True], ids=['column', 'cells'])
+def test_pickle_after_assigning_a_cached_column_as_data(write_cells):
+    source = DataFrame({'close': [2.0, 4.0, 6.0]})
+    source['ma:2']
+    sliced = source.iloc[1:]
+    if write_cells:
+        sliced.iloc[:, 1] = [20.0, 30.0]
+    else:
+        sliced['ma:2'] = [20.0, 30.0]
+
+    loaded = pickle.loads(pickle.dumps(sliced))
+    assert loaded.columns == ['close', 'ma:2']
+    assert not loaded.is_computed('ma:2')
+    assert loaded['ma:2'].to_list() == [20.0, 30.0]
+    assert state_of(loaded)['lead_rows'] == 0
+
+
+def test_pickle_after_dropping_a_directive_and_reusing_its_name_as_data():
+    source = DataFrame({'close': [2.0, 4.0, 6.0]})
+    source['ma:2']
+    sliced = source.iloc[1:].drop(['ma:2'], axis=1)
+    sliced['ma:2'] = [20.0, 30.0]
+
+    loaded = pickle.loads(pickle.dumps(sliced))
+    assert loaded.columns == ['close', 'ma:2']
+    assert not loaded.is_computed('ma:2')
+    assert loaded['close'].to_list() == [4.0, 6.0]
+    assert loaded['ma:2'].to_list() == [20.0, 30.0]
+
+
+def test_pickle_after_renaming_data_to_a_retired_directive_name():
+    source = DataFrame({'close': [2.0, 4.0, 6.0]})
+    source['ma:2']
+    renamed = source.iloc[1:].rename(columns={'close': 'ma:2'})
+
+    loaded = pickle.loads(pickle.dumps(renamed))
+    assert loaded.columns == ['ma:2']
+    assert not loaded.is_computed('ma:2')
+    assert loaded['ma:2'].to_list() == [4.0, 6.0]
+    assert state_of(loaded)['origin'] == 0
+
+
 def altered(value, **changes):
     state = dict(state_of(value))
     state.update(changes)

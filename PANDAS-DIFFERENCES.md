@@ -915,6 +915,7 @@ covers these differences in detail.
 ## Assignment to cached directives
 
 Writing to a cached directive turns it into a data column and removes any window declaration for it.
+The assigned values retain that data-column role across pickle.
 The write raises `ValueError` if a surviving cached directive uses the newly shadowed command.
 See [writing and assignment](docs/pandas-compatibility.md#writing--assignment).
 
