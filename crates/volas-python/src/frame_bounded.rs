@@ -40,7 +40,7 @@ impl<'py> FromPyObject<'_, 'py> for LookbackBound {
     fn extract(ob: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
         match crate::convert::index_integer(&ob)? {
             Some(integer) => Ok(Self::Count(integer.extract()?)),
-            None => Ok(Self::Directives(crate::sequence::sequence_items(&ob, "lookback directives")?)),
+            None => Ok(Self::Directives(crate::sequence::string_items(&ob, "lookback directives")?)),
         }
     }
 }

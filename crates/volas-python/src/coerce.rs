@@ -636,6 +636,14 @@ fn plain_ndarray_to_column(array: &Bound<'_, PyUntypedArray>, depth: CoerceDepth
         b'm' => Err(no_timedelta_dtype()),
         b'O' => {
             admit_cells(Some(array.len()), LIST_SLOT, "NumPy values")?;
+            if array.len() > 1 && array.strides()[0] == 0 {
+                let idx = 0usize.into_pyobject(v.py())?.into_any();
+                let first = ndarray_method(v, "item", &[idx], None)?;
+                let cell = normalize_list_cell(&first)?.unwrap_or(first);
+                if let Ok(s) = cell.cast::<pyo3::types::PyString>() {
+                    return crate::sequence::repeated_str_column(s, array.len());
+                }
+            }
             let raw = ndarray_method(v, "tolist", &[], None)?;
             list_to_column_at(expect_list(&raw, "tolist()")?, depth.descend()?)
         }
@@ -694,8 +702,8 @@ fn infer_list_column(list: &Bound<'_, PyList>) -> PyResult<Option<Column>> {
         check_float_inference()?;
         return Ok(Some(Column::f64(vv)));
     }
-    if let Some(vv) = applies(sequence_items::<String>(v, "str values"))? {
-        return Ok(Some(Column::str(vv)));
+    if let Some(col) = crate::sequence::str_column_from_list(list)? {
+        return Ok(Some(col));
     }
     // A list containing `None` carries missing values: infer the present values'
     // dtype (bool -> int -> float, like the dense case) and mark each `None` cell
@@ -715,8 +723,8 @@ fn infer_list_column(list: &Bound<'_, PyList>) -> PyResult<Option<Column>> {
         // a float carries missing in-band as NaN (also the all-`None` fallback).
         return Ok(Some(Column::f64(vv.iter().map(|x| x.unwrap_or(f64::NAN)).collect())));
     }
-    if let Some(vv) = applies(sequence_items::<Option<String>>(v, "str values"))? {
-        return Ok(Some(Column::str_from_options(vv)));
+    if let Some(col) = crate::sequence::optional_str_column_from_list(list)? {
+        return Ok(Some(col));
     }
     Ok(None)
 }
@@ -755,7 +763,7 @@ fn normalize_list_scalars<'py>(list: &Bound<'py, PyList>) -> PyResult<Option<Bou
     Ok(None)
 }
 
-fn normalize_list_cell<'py>(item: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+pub(crate) fn normalize_list_cell<'py>(item: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
     let Ok(array) = item.cast::<PyUntypedArray>() else { return Ok(None) };
     if array.ndim() != 0 {
         return Err(PyTypeError::new_err("column list elements must be scalars"));

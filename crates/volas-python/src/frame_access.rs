@@ -184,7 +184,7 @@ impl PyDataFrame {
         }
         // list of names / directives — each entry auto-refreshes exactly like the
         // single-name form, so `df[['ma:3']]` and `df['ma:3']` stay consistent.
-        if let Some(list) = applies(crate::sequence::sequence_items::<String>(key, "column labels"))? {
+        if let Some(list) = applies(crate::sequence::string_items(key, "column labels"))? {
             let df = this.project(&list)?;
             return Ok(Py::new(py, df)?.into_any());
         }

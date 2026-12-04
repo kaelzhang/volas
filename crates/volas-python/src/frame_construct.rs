@@ -27,7 +27,7 @@ impl PyDataFrame {
         #[pyo3(from_py_with = crate::convert::extract_optional_integer)] window: Option<i128>,
         max_lookback: Option<LookbackBound>,
     ) -> PyResult<Self> {
-        let columns = crate::sequence::optional_argument_items::<String>(columns, "columns", "column labels")?;
+        let columns = crate::sequence::optional_argument_strings(columns, "columns", "column labels")?;
         // The windowing arguments are checked before any data is read.
         let bounds = crate::frame_bounded::bounds(window, max_lookback)?;
         // `data` is polymorphic over volas's own inputs: another volas DataFrame (copied —

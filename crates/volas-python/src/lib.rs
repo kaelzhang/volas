@@ -268,7 +268,7 @@ fn _directive_facts<'py>(
     columns: Option<&Bound<'py, PyAny>>,
     shadow: Option<&str>,
 ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
-    let columns = crate::sequence::optional_argument_items::<String>(columns, "columns", "column labels")?;
+    let columns = crate::sequence::optional_argument_strings(columns, "columns", "column labels")?;
     use volas_directive::spec::{History, Resume};
     use volas_directive::types::Node;
     let node = parse(directive).map_err(directive_err)?;

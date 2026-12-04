@@ -211,7 +211,7 @@ impl PyDataFrame {
             // Python object is kept per label.
             if axis == 1 {
                 // a column may be named by exact label or any equivalent directive spelling
-                let labels = crate::sequence::argument_items::<String>(labels, "labels", "labels")?;
+                let labels = crate::sequence::argument_strings(labels, "labels", "labels")?;
                 let mut drop_names = Vec::with_capacity(labels.len());
                 for n in labels {
                     match Self::column_position(df, &n) {
