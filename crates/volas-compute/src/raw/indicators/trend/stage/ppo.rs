@@ -291,12 +291,12 @@ fn read_overshoot(
     if fast.is_nan() || slow.is_nan() {
         return Some(f64::NAN);
     }
-    let wf = fast_stage.read_wide(n_fast, fast)?.mul(f.wide(1.0));
-    let ws = slow_stage.read_wide(n_slow, slow)?.mul(s.wide(1.0));
+    let wf = fast_stage.read_wide(n_fast, fast)? * f.wide(1.0);
+    let ws = slow_stage.read_wide(n_slow, slow)? * s.wide(1.0);
     if ws.is_zero() {
         return Some(0.0);
     }
-    Some(wf.combine(ws, |a, b| a - b).div(ws).mul(volas_core::float::Wide::of(100.0)).value())
+    Some(((wf.combine(ws, |a, b| a - b) / ws) * volas_numeric::wide::Wide::of(100.0)).value())
 }
 
 #[inline]
@@ -310,7 +310,7 @@ fn read(fast: f64, slow: f64, f: DecayScale, s: DecayScale) -> f64 {
     if numerator.is_finite() && base.is_finite() {
         percent_oscillator::<false>(numerator, base)
     } else {
-        (f.wide(fast).div(s.wide(slow)).value() - 1.0) * 100.0
+        ((f.wide(fast) / s.wide(slow)).value() - 1.0) * 100.0
     }
 }
 

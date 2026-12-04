@@ -1,17 +1,17 @@
 //! The baseline and FMA builds of every kernel compute the same bits.
 //!
-//! On x86 a kernel declared through `volas_core::fma_dispatch!` is compiled for the
+//! On x86 a kernel declared through `volas_numeric::fma_dispatch!` is compiled for the
 //! baseline CPU (its `mul_add` is the platform's `fma`) and for FMA (one instruction),
 //! and each call takes the FMA build where the CPU supports it. For every output line
 //! of the language, every data class and both a short and a long frame, the full
 //! computation, the computation with its carried states, and a resume from a carried
 //! state are computed on the build this CPU selects and again inside
-//! `volas_core::isa::baseline`, and must agree bit for bit. Where the baseline
+//! `volas_numeric::isa::baseline`, and must agree bit for bit. Where the baseline
 //! instruction set has FMA (aarch64) there is one build and the two runs coincide.
 
 mod matrix;
 
-use volas_core::isa;
+use volas_numeric::isa;
 use volas_core::{Column, DataFrame};
 use volas_directive::exec::{execute, execute_resume, execute_resume_step, execute_with_states, initial_state};
 use volas_directive::parse;

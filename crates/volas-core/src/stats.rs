@@ -14,8 +14,10 @@
 use std::cmp::Ordering;
 
 use crate::error::Result;
-use crate::float::{BinaryScale, Center, Wide, WideSum};
 use crate::numeric::{overflow, Numeric};
+use volas_numeric::exact::Center;
+use volas_numeric::ieee::BinaryScale;
+use volas_numeric::wide::{Wide, WideSum};
 
 /// Cumulative sum (pandas `cumsum`, skipna=True), dtype-preserving; an integer
 /// overflow is an error.
@@ -367,7 +369,7 @@ fn recover_skew(xs: &[f64], m2: f64) -> f64 {
     }
     if !moment_in_range(m2) {
         let scale = BinaryScale::of(xs.iter().copied());
-        let scaled: Vec<_> = xs.iter().map(|&x| scale.scale(x)).collect();
+        let scaled: Vec<_> = xs.iter().map(|&x| scale.down(x)).collect();
         let nf = scaled.len() as f64;
         let (sum2, sum3, magnitude) = Center::of(scaled.iter().copied()).third_powers(&scaled);
         if trusted_third_moment(sum3, magnitude) {
@@ -396,7 +398,7 @@ fn wide_skew(xs: &[f64]) -> f64 {
     let second = p2.scaled(nf);
     let mut centered = second.clone();
     centered.add_scaled(&sum_squared, -1.0);
-    let variance = centered.mean(n).div(Wide::of(nf));
+    let variance = centered.mean(n) / Wide::of(nf);
     let cube = p3.centered_cube(&p1, &second, &sum_squared, nf);
     read_wide_skew(variance, cube, n)
 }
@@ -407,14 +409,14 @@ fn wide_skew(xs: &[f64]) -> f64 {
 pub fn read_wide_skew(variance: Wide, cube: WideSum, n: usize) -> f64 {
     let nf = n as f64;
     let count = Wide::of(nf);
-    let higher = cube.mean(n).div(count).div(count);
+    let higher = cube.mean(n) / count / count;
     let (v, exponent) = variance.parts();
     let scale = exponent.div_euclid(2);
     let m2 = if exponent & 1 == 0 { v } else { v * 2.0 };
     let scaled_higher = higher.at(scale * 3);
     let value = read_skew_moments(nf, m2, scaled_higher);
     if (!scaled_higher.is_normal() || !value.is_normal()) && !higher.is_zero() {
-        return read_exact_skew(cube, nf, m2, Wide::new(1.0, scale as i32));
+        return read_exact_skew(cube, nf, m2, Wide::new(1.0, scale));
     }
     value
 }
@@ -424,9 +426,9 @@ pub fn read_wide_skew(variance: Wide, cube: WideSum, n: usize) -> f64 {
 #[inline(never)]
 fn read_exact_skew(cube: WideSum, n: f64, m2: f64, scale: Wide) -> f64 {
     let divisor = Wide::of(m2.powf(1.5) * n * n * n / skew_correction(n))
-        .mul(scale)
-        .mul(scale)
-        .mul(scale);
+        * scale
+        * scale
+        * scale;
     cube.divided_by(divisor)
 }
 
@@ -518,12 +520,12 @@ pub fn covariance_from(sum: f64, dof: usize, exact_zero: bool, recover: impl FnO
 pub fn recover_covariance(pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize, dof: usize) -> f64 {
     let x = BinaryScale::of(pairs.clone().map(|(x, _)| x));
     let y = BinaryScale::of(pairs.clone().map(|(_, y)| y));
-    let rows: Vec<_> = pairs.clone().map(|(a, b)| (x.scale(a), y.scale(b))).collect();
+    let rows: Vec<_> = pairs.clone().map(|(a, b)| (x.down(a), y.down(b))).collect();
     let sum = deviation_products(rows.iter().copied());
     if trusted_cross(sum) {
         return x.product(y).restore(sum / dof as f64, 1);
     }
-    wide_comoments::<false>(pairs, n)[2].div(Wide::of(dof as f64)).value()
+    (wide_comoments::<false>(pairs, n)[2] / Wide::of(dof as f64)).value()
 }
 
 /// Center exact product sums before rounding any moment. Independent exponents
@@ -608,7 +610,7 @@ pub fn correlation_from(sums: [f64; 3], exact_zero: bool, recover: impl FnOnce()
 pub fn recover_correlation(pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize) -> f64 {
     let x = BinaryScale::of(pairs.clone().map(|(x, _)| x));
     let y = BinaryScale::of(pairs.clone().map(|(_, y)| y));
-    let rows: Vec<_> = pairs.clone().map(|(a, b)| (x.scale(a), y.scale(b))).collect();
+    let rows: Vec<_> = pairs.clone().map(|(a, b)| (x.down(a), y.down(b))).collect();
     if let Some(result) = read_correlation(deviation_sums(rows.iter().copied()), false) {
         return result;
     }
@@ -631,7 +633,7 @@ pub fn binade(magnitude: f64) -> f64 {
 /// Read an already recovered set of centered moments.
 #[doc(hidden)]
 pub fn correlation_wide([sxx, syy, sxy]: [Wide; 3]) -> f64 {
-    sxy.div(sxx.mul(syy).sqrt()).value().clamp(-1.0, 1.0)
+    (sxy / (sxx * syy).sqrt()).value().clamp(-1.0, 1.0)
 }
 
 /// How tied values share ranks (pandas `rank(method=)`).
@@ -928,10 +930,10 @@ mod tests {
         assert_eq!(skew(&[1.0, -1.0, 0.0]), 0.0);
         assert!(skew(&[1.0, 2.0, f64::INFINITY]).is_nan());
         let base = [2.0, 4.0, 5.0];
-        let scaled = base.map(|x| crate::float::shift(x, 600));
+        let scaled = base.map(|x| volas_numeric::ieee::shift(x, 600));
         assert_eq!(skew(&scaled).to_bits(), skew(&base).to_bits());
         let cancelled = [1.0, -1.0, 1e-16];
-        let cancelled_scaled = cancelled.map(|x| crate::float::shift(x, 600));
+        let cancelled_scaled = cancelled.map(|x| volas_numeric::ieee::shift(x, 600));
         assert_eq!(skew(&cancelled_scaled).to_bits(), skew(&cancelled).to_bits());
     }
 }

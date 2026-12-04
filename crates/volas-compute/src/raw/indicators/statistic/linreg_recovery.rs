@@ -2,7 +2,7 @@ use super::LinregLine;
 use crate::range::amortized::{
     LinregExactLine, linreg_recover_read, lossless_scale_exp, window_lsb_exp_bounds,
 };
-use volas_core::float::{Wide, WideSum};
+use volas_numeric::wide::{Wide, WideSum};
 
 /// Reuse ordinary rounding when power-of-two scaling retains every input bit and
 /// the projection resolves at the window's scale. Otherwise read the exact linear form.

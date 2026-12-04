@@ -6,7 +6,7 @@ use super::{FiniteKind, MaKind, MaStage};
 use super::super::cascade::trima_windows;
 use super::super::ma::wma_weight_sum;
 use super::super::{percent_oscillator, percent_oscillator_in_place};
-use volas_core::float::{Wide, WideSum};
+use volas_numeric::wide::{Wide, WideSum};
 
 /// Below `2^-960`, a finite moving average or its `mean_of_words` remainder can
 /// enter subnormal arithmetic and lose precision or round to zero / `MIN_POSITIVE`.
@@ -24,10 +24,7 @@ fn percent_oscillator_wide(fast: Wide, slow: Wide) -> f64 {
     if slow.is_zero() {
         return 0.0;
     }
-    fast.combine(slow, |a, b| a - b)
-        .div(slow)
-        .mul(Wide::of(100.0))
-        .value()
+    ((fast.combine(slow, |a, b| a - b) / slow) * Wide::of(100.0)).value()
 }
 
 /// Amortized O(n) exact 53-bit `Wide` moving-average evaluator for batch repair.
@@ -104,7 +101,7 @@ impl FiniteWideMa {
                             *cursor = 0;
                         }
                         outer.add_bounded(entered);
-                        outer.add_bounded(leaving.negated());
+                        outer.add_bounded(-leaving);
                     }
                 } else {
                     **outer = WideSum::default();

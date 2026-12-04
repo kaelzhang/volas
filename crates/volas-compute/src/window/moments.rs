@@ -4,7 +4,7 @@
 
 use super::{is_constant, range, win_start, window_center};
 use crate::missing::is_missing;
-use volas_core::float::{Wide, WideSum};
+use volas_numeric::wide::{Wide, WideSum};
 
 /// Two passes over a bounded sample keep the reference rounding and avoid
 /// building expansions for small windows. This also bounds warm-up work.
@@ -49,7 +49,7 @@ impl PowerSums {
         let second = self.p2.scaled(n);
         let mut centered = second.clone();
         centered.add_scaled(&mean_squared, -1.0);
-        let variance = centered.mean(self.n).div(Wide::of(n));
+        let variance = centered.mean(self.n) / Wide::of(n);
         if variance.is_zero() {
             return if KURTOSIS { -3.0 } else { 0.0 };
         }
@@ -82,7 +82,7 @@ impl PowerSums {
             self.p1.word_count() * middle.word_count() * fourth.word_count().max(1),
         );
         let count = Wide::of(n);
-        let higher = fourth.mean(self.n).div(count).div(count).div(count);
+        let higher = fourth.mean(self.n) / count / count / count;
 
         // Evaluate the usual statistic in units chosen by the variance.
         // Every window uses its own scale, independent of outside rows.

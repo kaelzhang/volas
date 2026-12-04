@@ -1,7 +1,7 @@
 use crate::accum::Csum;
 use crate::missing;
 use crate::range;
-use volas_core::float::Wide;
+use volas_numeric::wide::Wide;
 
 /// Arnaud Legoux Moving Average (TradingView `ta.alma`): a Gaussian-weighted
 /// window MA. `m = offset·(period-1)` (NOT floored — matching Pine's standard
@@ -106,7 +106,7 @@ fn weighted_window(prices: &[f64], weights: impl Iterator<Item = Wide>) -> f64 {
     let sum = prices.iter().zip(weights).fold(Wide::of(0.0), |sum, (&price, weight)| {
         low = low.min(price);
         high = high.max(price);
-        sum.add(Wide::of(price).mul(weight))
+        sum + Wide::of(price) * weight
     });
     sum.value().clamp(low, high)
 }

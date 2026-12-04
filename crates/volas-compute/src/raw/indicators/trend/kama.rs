@@ -1,7 +1,7 @@
 //! Kaufman Adaptive Moving Average (KAMA) and its adaptive smoothing constant.
 
 use crate::accum::Csum;
-use volas_core::float::compensated_add;
+use volas_numeric::ieee::compensated_add;
 use crate::range;
 use crate::range::decay::{DecayScale, Magnitude};
 use crate::raw::smoothing;

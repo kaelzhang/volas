@@ -18,7 +18,7 @@ fn detect<const CLEAN: bool>(
     origin: usize,
     penetration: f64,
     plain: impl Fn(Bars<'_, f64>, usize) -> Vec<f64>,
-    wide: impl Fn(Bars<'_, WidePrice>, usize) -> Vec<f64>,
+    wide: impl Fn(Bars<'_, Wide>, usize) -> Vec<f64>,
 ) -> Vec<f64> {
     if !super::super::same_len(&bars) { return Vec::new(); }
     let factor = if penetration.is_finite() { penetration.abs().max(1.0) } else { 1.0 };
@@ -42,7 +42,7 @@ fn check_range(
     origin: usize,
     band: std::ops::RangeInclusive<f64>,
     plain: &dyn Fn(Bars<'_, f64>, usize) -> Vec<f64>,
-    wide: &dyn Fn(Bars<'_, WidePrice>, usize) -> Vec<f64>,
+    wide: &dyn Fn(Bars<'_, Wide>, usize) -> Vec<f64>,
 ) -> Vec<f64> {
     let n = bars[3].len();
     if origin.checked_add(n).is_none() { return vec![f64::NAN; n]; }
@@ -71,7 +71,7 @@ fn check_range(
         }
         let start_of_slice = start - reach;
         let extended = slice(start_of_slice, end)
-            .map(|x| x.iter().copied().map(WidePrice::from_price).collect::<Vec<_>>());
+            .map(|x| x.iter().copied().map(Wide::of).collect::<Vec<_>>());
         let recovered = wide(extended.each_ref().map(Vec::as_slice), origin + start_of_slice);
         out.extend_from_slice(&recovered[reach..]);
         next = end;

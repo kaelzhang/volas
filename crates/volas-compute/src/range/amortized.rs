@@ -14,7 +14,9 @@ use std::collections::VecDeque;
 use std::ops::Range;
 
 use crate::accum::{Csum, comoment, square_terms};
-use volas_core::float::{Center, Wide, WideSum, exponent, shift};
+use volas_numeric::exact::Center;
+use volas_numeric::ieee::{lsb_msb_exponent, mean_of_words, shift, unbiased_exponent};
+use volas_numeric::wide::{Wide, WideSum};
 
 pub(crate) mod dispersion;
 pub(crate) mod pair;
@@ -37,35 +39,14 @@ pub(super) const QUAD_SPAN: i32 = 400;
 /// True binary exponent of a finite nonzero `f64` (including subnormals down to `-1074`).
 #[inline(always)]
 pub(super) fn value_exponent(x: f64) -> Option<i32> {
-    if x == 0.0 || !x.is_finite() {
-        return None;
-    }
-    if x.is_subnormal() {
-        Some(exponent(shift(x, 54)) - 54)
-    } else {
-        Some(exponent(x))
-    }
+    unbiased_exponent(x)
 }
 
 /// `(lsb_exp, msb_exp)` of a finite nonzero `f64` (each in `-1074..=1023`),
 /// or `None` for zero and non-finite values.
 #[inline(always)]
 pub(super) fn value_lsb_exp(x: f64) -> Option<(i32, i32)> {
-    if x == 0.0 || !x.is_finite() {
-        return None;
-    }
-    let bits = x.to_bits();
-    let exp = ((bits >> 52) & 0x7ff) as i32;
-    let frac = bits & ((1u64 << 52) - 1);
-    if exp == 0 {
-        let lsb = -1074 + frac.trailing_zeros() as i32;
-        let msb = -1023 - (frac.leading_zeros() as i32 - 12);
-        Some((lsb, msb))
-    } else {
-        let sig = (1u64 << 52) | frac;
-        let lsb = exp - 1075 + sig.trailing_zeros() as i32;
-        Some((lsb, exp - 1023))
-    }
+    lsb_msb_exponent(x)
 }
 
 /// Largest binary exponent among finite nonzero values in `rows`, or `0` if none.
@@ -175,10 +156,10 @@ pub(crate) fn exact_mean_from_csum(sum: Csum, exp: i32, denom: f64) -> f64 {
     let (hi, lo) = sum.words();
     let mut wide = WideSum::default();
     if hi != 0.0 {
-        wide.add(Wide::new(hi, exp));
+        wide.add(Wide::new(hi, i64::from(exp)));
     }
     if lo != 0.0 {
-        wide.add(Wide::new(lo, exp));
+        wide.add(Wide::new(lo, i64::from(exp)));
     }
     wide.divided_by_wide(Wide::of(denom))
 }
@@ -191,9 +172,9 @@ pub(super) fn wide_mean_from_csum(sum: Csum, exp: i32, denom: f64) -> Wide {
     if hi == 0.0 {
         return Wide::of(0.0);
     }
-    let e = exponent(hi);
-    let m = volas_core::float::mean_of_words((shift(hi, -e), shift(lo, -e)), denom);
-    Wide::new(m, exp + e)
+    let e = unbiased_exponent(hi).unwrap_or(0);
+    let m = mean_of_words((shift(hi, -e), shift(lo, -e)), denom);
+    Wide::new(m, i64::from(exp) + i64::from(e))
 }
 
 /// Convert a scaled exact `Csum` at `2^exp` into an unscaled `Csum` (for sum output
@@ -236,7 +217,7 @@ pub(crate) fn variance_from_moment(
     }
     let norm = if exp & 1 == 0 { sig } else { sig * 2.0 };
     let variance = norm / (n as f64 * (n - ddof) as f64);
-    Wide::new(read(variance, n), exp.div_euclid(2) as i32 * i32::from(degree)).value()
+    Wide::new(read(variance, n), exp.div_euclid(2) * i64::from(degree)).value()
 }
 
 // --- Monotonic exponent tracker (O(1) amortized exact window min/max exp) -------
@@ -546,10 +527,10 @@ impl AmortizedSum {
                 let mut wide = WideSum::default();
                 let (h, l) = sum.words();
                 if h != 0.0 {
-                    wide.add_bounded(Wide::new(h, *exp));
+                    wide.add_bounded(Wide::new(h, i64::from(*exp)));
                 }
                 if l != 0.0 {
-                    wide.add_bounded(Wide::new(l, *exp));
+                    wide.add_bounded(Wide::new(l, i64::from(*exp)));
                 }
                 wide.add_bounded(Wide::of(-leaving));
                 csum_from_wide(&wide)
@@ -778,7 +759,7 @@ impl AmortizedVariance {
             VarMode::Scaled { exp, sums } => {
                 let s = sums[0].words();
                 let m = comoment(n, s, s, &sums[1..]);
-                Wide::new(m, 2 * *exp)
+                Wide::new(m, 2 * i64::from(*exp))
             }
             VarMode::Wide { sum, sq } => sq.comoment_wide_bounded(sum, sum, n),
         }

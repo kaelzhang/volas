@@ -8,7 +8,10 @@
 //! that keep the aggregate's residual through the difference before rounding once.
 
 use std::cmp::Ordering;
-use volas_core::float::{Center, QuotientSum, Wide, WideSum, two_sum};
+use volas_numeric::exact::Center;
+use volas_numeric::ieee::two_sum;
+use volas_numeric::quotient::QuotientSum;
+use volas_numeric::wide::{Wide, WideSum};
 
 use crate::accum::Csum;
 
@@ -178,7 +181,7 @@ pub(crate) fn value_minus_midpoint_mean_wide(
     for &x in window {
         num.add(Wide::new(-x, 1));
     }
-    num.divided_by(Wide::new(nf, 2 - shift_pow2))
+    num.divided_by(Wide::new(nf, i64::from(2 - shift_pow2)))
 }
 
 /// Exact comparison of `cur[0] + cur[1] + cur[2]` against `prev[0] + prev[1] + prev[2]`

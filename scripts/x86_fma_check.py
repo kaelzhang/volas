@@ -15,7 +15,7 @@ else:
     from build_config import child_output, run_child
     from toolchain import ROOT, RUST
 
-CRATES = ("volas-core", "volas-compute", "volas-directive")
+CRATES = ("volas-numeric", "volas-compute", "volas-directive")
 
 
 def build_assembly():

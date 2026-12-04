@@ -249,10 +249,10 @@ fn money_flow_location_plain(high: f64, low: f64, close: f64) -> f64 {
 /// expose a close that rounded away in both distances.
 #[cold]
 #[inline(never)]
-fn money_flow_location_wide(high: f64, low: f64, close: f64) -> volas_core::float::Wide {
-    use volas_core::float::{Wide, wide_average};
+fn money_flow_location_wide(high: f64, low: f64, close: f64) -> volas_numeric::wide::Wide {
+    use volas_numeric::wide::{wide_mean, Wide};
     let twice_close = Wide::new(close, 1);
-    wide_average([twice_close, Wide::of(-high), Wide::of(-low)].into_iter(), 1)
+    wide_mean([twice_close, Wide::of(-high), Wide::of(-low)], 1)
 }
 
 /// Money flow before recovery, and the close location used as a witness for
@@ -298,13 +298,13 @@ pub(super) fn money_flow_volume(high: f64, low: f64, close: f64, volume: f64) ->
 /// exponents through division and volume scaling.
 #[cold]
 #[inline(never)]
-pub(super) fn money_flow_wide(high: f64, low: f64, close: f64, volume: f64) -> volas_core::float::Wide {
-    use volas_core::float::Wide;
+pub(super) fn money_flow_wide(high: f64, low: f64, close: f64, volume: f64) -> volas_numeric::wide::Wide {
+    use volas_numeric::wide::Wide;
 
     if missing::any_of(&[high, low, close, volume]) { return Wide::of(f64::NAN); }
     if high <= low { return Wide::of(0.0); }
     let range = Wide::difference(high, low);
-    money_flow_location_wide(high, low, close).div(range).mul(Wide::of(volume))
+    (money_flow_location_wide(high, low, close) / range) * Wide::of(volume)
 }
 
 /// Accumulate one bar's exact money-flow quotient `((2C − H − L) · V) / (H − L)`
@@ -312,13 +312,13 @@ pub(super) fn money_flow_wide(high: f64, low: f64, close: f64, volume: f64) -> v
 #[cold]
 #[inline(never)]
 pub(super) fn add_money_flow_quotient(
-    sum: &mut volas_core::float::QuotientSum,
+    sum: &mut volas_numeric::quotient::QuotientSum,
     high: f64,
     low: f64,
     close: f64,
     volume: f64,
 ) {
-    use volas_core::float::{Wide, WideSum};
+    use volas_numeric::wide::{Wide, WideSum};
     if high <= low || volume == 0.0 {
         return;
     }

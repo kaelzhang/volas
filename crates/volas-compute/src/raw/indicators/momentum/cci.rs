@@ -1,6 +1,6 @@
 use crate::accum::Csum;
 use crate::guard::{all_finite, state_after, Order, Slide, Window};
-use volas_core::float::Center;
+use volas_numeric::exact::Center;
 
 #[inline(always)]
 fn cci_low_limit(period: usize) -> f64 {
@@ -27,7 +27,7 @@ pub fn cci_pass(high: &[f64], low: &[f64], close: &[f64], period: usize, origin:
     cci_pass_with(high, low, close, period, origin, false, states)
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// CCI batch pass. `bounded` requires all three inputs to be finite and within
 /// the input magnitude limit.
 pub fn cci_pass_with(high: &[f64], low: &[f64], close: &[f64], period: usize, origin: usize, bounded: bool, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
@@ -270,7 +270,7 @@ fn cci_read_scaled(
     unit: i32,
     center: Center,
 ) -> f64 {
-    let (num, sum_dev) = cci_parts(prices.map(|p| volas_core::float::shift(p, -unit)), center);
+    let (num, sum_dev) = cci_parts(prices.map(|p| volas_numeric::ieee::shift(p, -unit)), center);
     cci_finish_scaled(bars, period, row, center, num, sum_dev)
 }
 
@@ -309,7 +309,7 @@ pub fn cci_state(high: &[f64], low: &[f64], close: &[f64], period: usize, origin
     })
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// One row of [`cci`] at `row` (add, read, drop), from `state` into `next`.
 pub fn cci_step(
     high: &[f64],

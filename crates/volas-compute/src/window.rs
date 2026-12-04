@@ -20,7 +20,7 @@ pub use ewm::{ewm_corr, ewm_cov, ewm_mean, ewm_std, ewm_var};
 pub use params::{validate_alpha, validate_window, WindowError};
 use params::{validate_pair, validate_quantile, validate_rank};
 
-use volas_core::float::Center;
+use volas_numeric::exact::Center;
 use crate::accum::{comoment, square_terms, Csum};
 use std::collections::HashMap;
 
@@ -164,7 +164,7 @@ pub fn sum(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, 
     ))
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// Rolling / expanding mean of the present values (pandas `mean`): the exact sum over
 /// the count ([`Csum::mean`] — a flat window has its value as mean).
 pub fn mean(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
@@ -254,7 +254,7 @@ fn variance_moment(sums: &[Csum; 3], n: usize) -> f64 {
     comoment(n as f64, sum, sum, &sums[1..])
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// The variance with `ddof` degrees of freedom of each window's present values, from
 /// their exact sums `[Σx, Σx²]` ([`square_terms`]): `(n·Σx² − (Σx)²) / (n·(n − ddof))`
 /// by [`comoment`] — within an ulp or two of the exact variance however the window's
@@ -314,7 +314,7 @@ pub fn sem(data: &[f64], window: usize, min_periods: usize, ddof: usize) -> Resu
     Ok(present_var(data, window, min_periods, ddof, 1, |v, n| (v / n as f64).sqrt()))
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// Mean absolute deviation about the window mean (TradingView `ta.dev`):
 /// `mean(|x - mean(x)|)` over the present values — the dispersion measure CCI
 /// is built on, and the one statistic missing from var/std/sem.
@@ -590,7 +590,7 @@ pub fn ewm_sum(data: &[f64], alpha: f64, ignore_na: bool, min_periods: usize) ->
 #[cold]
 #[inline(never)]
 fn ewm_sum_recover(data: &[f64], decay: f64, ignore_na: bool, minimum: usize, out: &mut [f64]) {
-    use volas_core::float::Wide;
+    use volas_numeric::wide::Wide;
 
     let wide_decay = Wide::of(decay);
     let mut wide = Wide::of(0.0);
@@ -601,9 +601,9 @@ fn ewm_sum_recover(data: &[f64], decay: f64, ignore_na: bool, minimum: usize, ou
         nobs += is_obs as usize;
         if is_obs || !ignore_na {
             if sum.is_infinite() {
-                wide = wide.mul(wide_decay);
+                wide = wide * wide_decay;
                 if is_obs {
-                    wide = wide.add(Wide::of(x));
+                    wide = wide + Wide::of(x);
                 }
                 sum = wide.value();
             } else if !sum.is_nan() {
@@ -611,7 +611,7 @@ fn ewm_sum_recover(data: &[f64], decay: f64, ignore_na: bool, minimum: usize, ou
                 if is_obs {
                     let next = sum + x;
                     if next.is_infinite() {
-                        wide = Wide::of(sum).add(Wide::of(x));
+                        wide = Wide::of(sum) + Wide::of(x);
                     }
                     sum = next;
                 }

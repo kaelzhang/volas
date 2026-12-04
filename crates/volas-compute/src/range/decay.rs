@@ -5,7 +5,8 @@
 //! and their consumer combines them before rounding to float64.
 
 use super::{Scaled, LOWER};
-use volas_core::float::{shift, Wide};
+use volas_numeric::ieee::shift;
+use volas_numeric::wide::Wide;
 
 const EDGE: f64 = f64::from_bits((1023 - 900) << 52);
 const BLOCK: i32 = 512;
@@ -55,7 +56,7 @@ impl Magnitude {
 /// long flat/zero runs because self-ratios (TRIX, TSI, SMI, Mass Index) and
 /// paired-scale ratios (KCW, PPO) cancel their common decay to stay finite.
 /// Admission and growth therefore share the `i32` block ceiling (`0..=i32::MAX`
-/// multiples of `BLOCK`); `volas_core::float::shift` owns the O(1) saturation
+/// multiples of `BLOCK`); `volas_numeric::ieee::shift` owns the O(1) saturation
 /// bound when projecting back to `f64`, and `Wide` carries an `i64` exponent.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct DecayScale(i32);
@@ -171,7 +172,7 @@ impl DecayScale {
     }
 
     pub(crate) fn wide(self, value: f64) -> Wide {
-        Wide::new(value, -self.0)
+        Wide::new(value, -i64::from(self.0))
     }
 }
 
@@ -296,7 +297,7 @@ mod tests {
     fn wide_at_max_decay_scale_keeps_relative_ratios_exact() {
         let max = DecayScale::decode(2_147_483_136.0).unwrap();
         assert_eq!(
-            max.wide(2.0_f64.powi(-800)).div(max.wide(2.0_f64.powi(-600))).value(),
+            (max.wide(2.0_f64.powi(-800)) / max.wide(2.0_f64.powi(-600))).value(),
             2.0_f64.powi(-200),
         );
         assert!(max.for_group(Magnitude::of(2.0_f64.powi(-950)), false, Magnitude::ZERO) == max);

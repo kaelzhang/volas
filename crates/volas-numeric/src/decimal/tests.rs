@@ -191,4 +191,6 @@ fn slice_rounding_is_the_same_on_the_baseline_and_the_fma_build() {
         let baseline = crate::isa::baseline(|| round_slice(&narrow, k)).map(|r| r.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
         assert_eq!(selected, baseline, "f32 at {k} places");
     }
+    assert_eq!(round_slice(&[12.0_f64, 15.0, 25.0], -1), Some(vec![10.0, 20.0, 20.0]));
+    assert_eq!(round_slice(&[12.0_f32, 15.0, 25.0], -1), Some(vec![10.0, 20.0, 20.0]));
 }

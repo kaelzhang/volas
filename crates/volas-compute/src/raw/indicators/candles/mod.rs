@@ -24,7 +24,8 @@
 mod entry;
 pub use entry::*;
 mod precision;
-use precision::{Price, WidePrice};
+use precision::Price;
+use volas_numeric::wide::Wide;
 mod multi_bar;
 mod one_bar;
 mod three_bar;
@@ -236,7 +237,7 @@ fn range_at_for<const R: u8>(o: &[f64], h: &[f64], l: &[f64], c: &[f64], i: usiz
     range_at(match R { 0 => RangeType::RealBody, 1 => RangeType::HighLow, _ => RangeType::Shadows }, o, h, l, c, i)
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 fn range_mean_for[const R: u8]::[R](p: usize, o: &[f64], h: &[f64], l: &[f64], c: &[f64], origin: usize) -> Vec<f64> {
     let n = c.len();
     let r = |i: usize| range_at_for::<R>(o, h, l, c, i);

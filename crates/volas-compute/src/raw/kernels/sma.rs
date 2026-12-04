@@ -39,7 +39,7 @@ pub(crate) fn sma_internal_admitted_pass<S: crate::pass::StateSink>(
     sma_pass_with::<true, S>(data, period, origin, bounded, states)
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 #[inline]
 fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S](data: &[f64], period: usize, origin: usize, bounded: bool, states: &mut S) -> Vec<f64> {
     let n = data.len();
@@ -162,7 +162,7 @@ pub(crate) fn sma_append_zero_state(out: &mut Vec<f64>, period: usize, origin: u
     append_clean_state(out, Csum::default(), period, origin, end, start);
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// Project two internal SMAs with the same known leading NaN prefix.
 #[inline(never)]
 pub(crate) fn sma_internal_pair[S: crate::pass::StateSink, T: Copy, P: Fn([f64; 2]) -> T]::[S, T, P](
@@ -361,7 +361,7 @@ pub(crate) fn sma_row(
     sma_row_with::<false>(slide, period, i, term)
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 #[inline]
 fn sma_row_with[const INTERNAL: bool]::[INTERNAL](slide: &mut Slide<1>, period: usize, i: usize, term: impl Fn(usize) -> f64) -> f64 {
     match slide.row(Order::AddDrop, period, i, |j| {

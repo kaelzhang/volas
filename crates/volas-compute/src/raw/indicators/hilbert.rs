@@ -743,7 +743,7 @@ fn mama_step<const CAREFUL: bool, const FOLLOW: bool>(
     if CAREFUL {
         average.rescale(price_today, b.lowered);
     }
-    let price = if CAREFUL { volas_core::float::shift(price_today, -average.scale) } else { price_today };
+    let price = if CAREFUL { volas_numeric::ieee::shift(price_today, -average.scale) } else { price_today };
     average.mama = Weighted::new(alpha).plain(average.mama, price);
     if FOLLOW {
         average.fama = Weighted::new(0.5 * alpha).plain(average.fama, average.mama);
@@ -774,7 +774,7 @@ fn mama_step_scaled(
             *scale = DecayScale::PLAIN;
         }
         average.rescale(price_today, b.lowered);
-        let price = volas_core::float::shift(price_today, -average.scale);
+        let price = volas_numeric::ieee::shift(price_today, -average.scale);
         average.mama = Weighted::new(alpha).plain(average.mama, price);
         average.fama = Weighted::new(0.5 * alpha).plain(average.fama, average.mama);
         average.value(false)
@@ -810,13 +810,13 @@ impl MamaState {
     #[cold]
     fn rescale(&mut self, price: f64, core_scale: i32) {
         let magnitude = self.mama.abs().max(self.fama.abs());
-        let top = volas_core::float::shift(magnitude, self.scale).max(price.abs());
+        let top = volas_numeric::ieee::shift(magnitude, self.scale).max(price.abs());
         let scale = if top != 0.0 && top < PRICE_LOW { -64 }
             else if core_scale > 0 || top > PRICE_HIGH { 64 } else { 0 };
         if scale != self.scale {
             let change = self.scale - scale;
-            self.mama = volas_core::float::shift(self.mama, change);
-            self.fama = volas_core::float::shift(self.fama, change);
+            self.mama = volas_numeric::ieee::shift(self.mama, change);
+            self.fama = volas_numeric::ieee::shift(self.fama, change);
             self.scale = scale;
         }
     }
@@ -824,7 +824,7 @@ impl MamaState {
     #[inline]
     fn value(&self, following: bool) -> f64 {
         let value = if following { self.fama } else { self.mama };
-        if self.scale == 0 { value } else { volas_core::float::shift(value, self.scale) }
+        if self.scale == 0 { value } else { volas_numeric::ieee::shift(value, self.scale) }
     }
 
     fn words(&self) -> [f64; Self::WORDS] {
@@ -938,8 +938,8 @@ pub(crate) fn mama_scale_state(kernel: &mut [f64], shift: i32) -> Option<()> {
     let mut core = HtCoreState::deserialize_in::<true>(core_slice)?;
     let mut average = MamaState::read_in::<true>(&kernel[CORE_STATE_LEN..])?;
     core.rescale_units(shift)?;
-    average.mama = volas_core::float::shift(average.mama, shift);
-    average.fama = volas_core::float::shift(average.fama, shift);
+    average.mama = volas_numeric::ieee::shift(average.mama, shift);
+    average.fama = volas_numeric::ieee::shift(average.fama, shift);
     core.write_state(&mut kernel[..CORE_STATE_LEN]);
     kernel[CORE_STATE_LEN..].copy_from_slice(&average.words());
     Some(())

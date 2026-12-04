@@ -566,36 +566,61 @@ fn sarext_complete_entries_decline_invalid_parameters() {
 #[test]
 fn sarext_wide_exponent_overflow_on_raw_missing_prices_propagates_instead_of_panicking() {
     use volas_compute::pass::States;
+    use volas_numeric::wide::{MAX_WORD_POWER, Wide};
 
-    // All parameters are valid (finite, non-negative). Bar 1 reverses to long with wide
-    // stop ~-1e616; bars 2..12 have NaN low so sar_limit does not clamp, bar 3 ramps af to
-    // 1e308, and each subsequent bar adds ~1024 to the binary exponent past Wide's 8192 cap.
+    // Missing lows leave the wide stop unclamped. This batch crosses the old 8192 cap,
+    // and its state is still encodable with the numeric crate's 2^40 cap.
     let high = [1e308, 1e308, 1e308, 1.5e308, 1.5e308, 1.5e308, 1.5e308, 1.5e308, 1.5e308, 1.5e308, 1.5e308, 1.5e308];
     let low = [1e308, 1e308, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN];
 
-    assert!(all_missing(&ind::sarext(&high, &low, -1e308, 1e308, 0.0, 1e308, 1e308, 0.02, 0.02, 0.2), high.len()));
+    let full = ind::sarext(&high, &low, -1e308, 1e308, 0.0, 1e308, 1e308, 0.02, 0.02, 0.2);
+    assert_eq!(full.len(), high.len());
+    assert!(full[0].is_nan());
+    let (neg, pos) = (f64::NEG_INFINITY, f64::INFINITY);
+    // The large acceleration begins projecting to the opposite sign on row 3.
+    assert_eq!(full[1..], [neg, neg, neg, pos, neg, pos, neg, pos, neg, pos, neg]);
     let mut sink = States::with_marks(vec![3]);
     let pass_vals = ind::sarext_pass_with(&high, &low, -1e308, 1e308, 0.0, 1e308, 1e308, 0.02, 0.02, 0.2, false, &mut sink);
-    assert!(all_missing(&pass_vals, high.len()));
-    assert!(sink.after.is_none() && sink.before.is_none() && sink.points.at(3).is_none());
-    assert!(ind::sarext_final_state(&high, &low, -1e308, 1e308, 0.0, 1e308, 1e308, 0.02, 0.02, 0.2).is_none());
+    assert!(pass_vals[0].is_nan());
+    assert_eq!(pass_vals[1..], full[1..]);
+    assert!(sink.before.is_some() && sink.points.at(3).is_some());
+    let state = ind::sarext_final_state(&high, &low, -1e308, 1e308, 0.0, 1e308, 1e308, 0.02, 0.02, 0.2).unwrap();
+    let power = state[0] - 2.0;
+    assert!(power > 8192.0 && Wide::admits_words([state[4], power]));
+    let after = sink.after.unwrap();
+    assert_eq!(after[..6], state[..6]);
+    assert!(after[6].is_nan() && state[6].is_nan());
 
-    // Prefix up to bar 2 produces a valid wide state; resuming through bar 11 must roll back `out`.
     let seed = ind::sarext_final_state(&high[..2], &low[..2], -1e308, 1e308, 0.0, 1e308, 1e308, 0.02, 0.02, 0.2).unwrap();
     assert!(ind::sarext_state_admits(&seed));
     let mut out = vec![42.0];
-    assert!(ind::sarext_resume(&high, &low, 1e308, 0.0, 1e308, 1e308, 0.02, 0.02, 0.2, 2, &seed, &mut out).is_none());
-    assert_eq!(out, [42.0]);
+    let resumed = ind::sarext_resume(
+        &high, &low, 1e308, 0.0, 1e308, 1e308, 0.02, 0.02, 0.2, 2, &seed, &mut out,
+    ).unwrap();
+    assert_eq!(out[0], 42.0);
+    assert_eq!(out[1..], full[2..]);
+    assert_eq!(resumed[..6], state[..6]);
+    assert!(resumed[6].is_nan());
 
-    // Single-step from an admitted 8192-exponent state whose next projection exceeds 8192 leaves `next` untouched.
-    // Positive wide stop (+1.5 * 2^8192) in long mode with NaN low does not reverse (`NaN <= +inf` is false);
-    // projecting with af = 1e308 flips to ~-1.5 * 2^9216 (-inf), which sar_limit does not clamp in long mode.
-    let at_cap = [8194.0, 1e308, 0.02, 1.5e308, 1.5, 1.5e308, 1e308];
+    // At the current cap, row 2 leaves the negative stop unchanged (af = 0).
+    // Row 3 raises the extreme and af. The positive projection exceeds the cap,
+    // and the missing lows on both rows prevent it from being clamped.
+    let direction = MAX_WORD_POWER as f64 + 2.0;
+    let at_cap = [direction, 0.0, 0.02, 1e308, -1.5, 1e308, 1e308];
     assert!(ind::sarext_state_admits(&at_cap));
-    let step_h = [1e308, 1e308, 1.5e308];
-    let step_l = [1e308, f64::NAN, f64::NAN];
+    let (step_h, step_l) = (&high[..4], &low[..4]);
+    let mut after_row_two = [0.0; 7];
+    assert_eq!(
+        ind::sarext_resume_one(step_h, step_l, 1e308, 0.0, 1e308, 1e308, 0.02, 0.02, 0.2, 2, &at_cap, &mut after_row_two),
+        Some(f64::NEG_INFINITY),
+    );
+    assert_eq!(after_row_two[..6], at_cap[..6]);
+    assert!(after_row_two[6].is_nan());
+    let mut out = vec![42.0];
+    assert!(ind::sarext_resume(step_h, step_l, 1e308, 0.0, 1e308, 1e308, 0.02, 0.02, 0.2, 2, &at_cap, &mut out).is_none());
+    assert_eq!(out, [42.0]);
     let mut next = [42.0; 7];
-    assert!(ind::sarext_resume_one(&step_h, &step_l, 1e308, 0.0, 1e308, 1e308, 0.02, 0.02, 0.2, 2, &at_cap, &mut next).is_none());
+    assert!(ind::sarext_resume_one(step_h, step_l, 1e308, 0.0, 1e308, 1e308, 0.02, 0.02, 0.2, 3, &after_row_two, &mut next).is_none());
     assert_eq!(next, [42.0; 7]);
 
     // Raw infinite extreme while reversing into a wide stop with zero acceleration yields

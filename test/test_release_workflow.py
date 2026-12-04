@@ -301,7 +301,7 @@ def test_crates_upload_only_inside_the_release_workflow(fake_cargo):
     release = dict(env, GITHUB_WORKFLOW_REF=RELEASE_REF)
     assert run_release_recipe("cargo-publish", env=release).returncode == 0
     calls = record.read_text().splitlines()
-    assert len(calls) == 7 and all(c.startswith("publish -p ") and c.endswith("--locked") for c in calls)
+    assert len(calls) == 8 and all(c.startswith("publish -p ") and c.endswith("--locked") for c in calls)
     assert calls[-1] == "publish -p volas --locked"
 
 

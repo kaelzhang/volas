@@ -15,6 +15,7 @@ name = "volas_rs"
 crate-type = ["cdylib"]
 
 [dependencies]
+volas-numeric = { workspace = true }
 volas-core = { workspace = true }
 volas-compute = { workspace = true }
 volas-directive = { workspace = true }

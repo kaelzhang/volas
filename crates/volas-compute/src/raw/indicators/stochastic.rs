@@ -182,7 +182,7 @@ fn stoch_d_sma<const STAGES: usize>(high: &[f64], low: &[f64], close: &[f64], bo
     }
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// The fused default stochastic smoothing: each
 /// 3-bar SMA is `kernels::sma`'s fast path over the line it smooths ([`StreamMean`]).
 fn stoch_d_sma_fused[const STAGES: usize, const BOUNDED: bool]::[STAGES, BOUNDED](
@@ -401,7 +401,7 @@ pub fn stochrsi_d_default_sma(close: &[f64], _origin: usize) -> Option<Vec<f64>>
     stochrsi_d_default_sma_with(close, false)
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// Fused default StochRSI with a recorded bound for the underlying RSI pass.
 #[doc(hidden)]
 pub fn stochrsi_d_default_sma_with(close: &[f64], bounded: bool) -> Option<Vec<f64>> {

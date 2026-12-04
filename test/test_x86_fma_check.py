@@ -11,7 +11,7 @@ FUSED = "_ZN5probe6kernel5fused17h0000000000000000E"
 DISPATCH = "_ZN5probe6kernel17h0000000000000000E"
 BASELINE = "_ZN5probe8baseline17h0000000000000000E"
 UNWRAPPED = "_ZN5probe5fused17h0000000000000000E"
-COUNTER = "_ZN10volas_core3isa8BASELINE17h0000000000000000E"
+COUNTER = "_ZN13volas_numeric3isa8BASELINE17h0000000000000000E"
 
 
 @pytest.mark.parametrize("extra", ["", "outside_fallback", "exported", "hardware", "baseline_name", "fused_name"])

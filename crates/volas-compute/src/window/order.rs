@@ -6,7 +6,7 @@
 use super::{abs_dev, range, win_start};
 use crate::accum::Csum;
 use crate::missing::is_missing;
-use volas_core::float::{Wide, WideSum};
+use volas_numeric::wide::{Wide, WideSum};
 
 pub(super) struct Order {
     values: Vec<f64>,

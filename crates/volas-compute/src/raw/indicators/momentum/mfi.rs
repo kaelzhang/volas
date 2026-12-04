@@ -293,7 +293,8 @@ fn mfi_settled(bars: [&[f64]; 4], period: usize, j: usize, value: f64) -> f64 {
 #[inline(never)]
 fn mfi_wide([high, low, close, volume]: [&[f64]; 4], period: usize, j: usize, value: f64) -> f64 {
     use std::cmp::Ordering;
-    use volas_core::float::{QuotientSum, Wide, WideSum};
+    use volas_numeric::quotient::QuotientSum;
+    use volas_numeric::wide::{Wide, WideSum};
 
     let bars = j + 1 - period..=j + 1;
     let flows = bars.start() + 1..=*bars.end();

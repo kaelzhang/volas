@@ -3,7 +3,8 @@
 use crate::accum::{Anchors, Csum, anchors_at, deviation, shift_row};
 use crate::guard::{Order, Slide, Window, state_after};
 use std::cell::Cell;
-use volas_core::float::{Quotient, Wide, centered_quotient_ratio};
+use volas_numeric::quotient::{centered_quotient_ratio, Quotient};
+use volas_numeric::wide::Wide;
 
 /// Rolling beta of `x` against `y` over `period` (TA-Lib BETA): the slope
 /// `Σ(rx−r̄x)(ry−r̄y) / Σ(rx−r̄x)²` of the two series' one-bar **returns**
@@ -68,7 +69,7 @@ impl BetaPass {
     }
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// One numerical loop for both capturing and value-only passes. Add, read,
 /// then retire the stored return that the next window loses.
 #[inline(never)]
@@ -339,7 +340,7 @@ fn beta_recover(x: &[f64], y: &[f64], j: usize, period: usize) -> f64 {
     centered_quotient_ratio(rows.map(|i| (returns(x, i), returns(y, i))))
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// One row of [`beta`] over return `j`, resumed from `slide` (add, read, drop).
 fn beta_row(slide: &mut Slide<4>, y_peak: &mut f64, x: &[f64], y: &[f64], period: usize, j: usize) -> f64 {
     let pos = slide.pos();

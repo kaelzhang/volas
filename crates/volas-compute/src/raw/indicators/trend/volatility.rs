@@ -348,15 +348,15 @@ pub(crate) fn tr_value([h, l, prev_close]: [f64; 3]) -> f64 {
 /// only when `|prev_close − high|` or `|prev_close − low|` is strictly greater.
 #[cold]
 #[inline(never)]
-pub(crate) fn tr_wide([h, l, prev_close]: [f64; 3]) -> volas_core::float::Wide {
-    use volas_core::float::Wide;
+pub(crate) fn tr_wide([h, l, prev_close]: [f64; 3]) -> volas_numeric::wide::Wide {
+    use volas_numeric::wide::Wide;
     let mut range = Wide::difference(h, l);
     let high_gap = Wide::difference(prev_close.max(h), prev_close.min(h));
-    if range.less_than(high_gap) {
+    if range < high_gap {
         range = high_gap;
     }
     let low_gap = Wide::difference(prev_close.max(l), prev_close.min(l));
-    if range.less_than(low_gap) {
+    if range < low_gap {
         range = low_gap;
     }
     range
@@ -407,8 +407,8 @@ pub fn kcw_value(ema: f64, atr: f64, mult: f64) -> f64 {
 #[cold]
 #[inline(never)]
 fn kcw_value_wide(ema: f64, atr: f64, mult: f64) -> f64 {
-    use volas_core::float::Wide;
-    Wide::of(atr).mul(Wide::new(mult, 1)).div(Wide::of(ema)).value()
+    use volas_numeric::wide::Wide;
+    ((Wide::of(atr) * Wide::new(mult, 1)) / Wide::of(ema)).value()
 }
 
 #[inline]

@@ -112,11 +112,11 @@ fn accband_edge<const BOUNDED: bool>(high: f64, low: f64, upper: bool) -> f64 {
     base * factor
 }
 
-fn accband_wide(high: f64, low: f64, upper: bool) -> volas_core::float::Wide {
-    use volas_core::float::Wide;
+fn accband_wide(high: f64, low: f64, upper: bool) -> volas_numeric::wide::Wide {
+    use volas_numeric::wide::Wide;
     let (base, factor) = accband_base_factor::<false>(high, low, upper);
     let value = base * factor;
-    if value.is_finite() { Wide::of(value) } else { Wide::of(base).mul(Wide::of(factor)) }
+    if value.is_finite() { Wide::of(value) } else { Wide::of(base) * Wide::of(factor) }
 }
 
 /// Batch pass for either outer edge. Use a proven input magnitude band
@@ -270,7 +270,7 @@ pub fn accbands_band_state(
     })
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// One row of the upper (`upper`) or lower acceleration band at `row`, from `state` into
 /// `next`.
 pub fn accbands_band_step(
@@ -288,7 +288,7 @@ pub fn accbands_band_step(
     }
     let value = kernels::sma_internal_step(period, row, |j| accband_edge::<false>(high[j], low[j], upper), state, next)?;
     Some(if value.is_finite() || row + 1 < period { value } else {
-        volas_core::float::wide_mean((row + 1 - period..=row).map(|i| accband_wide(high[i], low[i], upper)), period)
+        volas_numeric::wide::wide_mean((row + 1 - period..=row).map(|i| accband_wide(high[i], low[i], upper)), period).value()
     })
 }
 }

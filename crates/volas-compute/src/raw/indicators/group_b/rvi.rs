@@ -2,7 +2,8 @@
 
 use super::{resume, tiny_ratio};
 use crate::missing;
-use volas_core::float::{QuotientSum, Wide, WideSum};
+use volas_numeric::quotient::QuotientSum;
+use volas_numeric::wide::{Wide, WideSum};
 use crate::raw::kernels;
 
 /// 4-bar symmetric weighted MA, weights `[1, 2, 2, 1] / 6` (newest first); NaN until 3 prior
@@ -238,7 +239,7 @@ fn rvi_wide_parts([open, high, low, close]: [&[f64]; 4], n: usize, row: usize) -
         let mut total = WideSum::default();
         for i in row + 1 - n..=row {
             for (lag, weight) in weights.into_iter().enumerate() {
-                total.add(Wide::difference(left[i - lag], right[i - lag]).mul(Wide::of(weight)));
+                total.add(Wide::difference(left[i - lag], right[i - lag]) * Wide::of(weight));
             }
         }
         total

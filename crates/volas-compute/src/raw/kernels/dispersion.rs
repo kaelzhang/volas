@@ -118,7 +118,7 @@ pub fn rolling_dispersion_pass(data: &[f64], period: usize, ddof: usize, origin:
     out
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 fn rolling_mean_std_each(data: &[f64], period: usize, ddof: usize, origin: usize, states: &mut impl crate::pass::StateSink, emit: impl FnMut(usize, f64, f64)) {
     let mut emit = emit;
     let n = data.len();

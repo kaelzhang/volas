@@ -79,7 +79,7 @@ fn recursive_ppo_step_rejects_malformed_state_on_missing_row() {
 
 #[test]
 fn wide_and_sar_direction_and_wide_exponent_admission() {
-    use volas_core::float::Wide;
+    use volas_numeric::wide::Wide;
     assert!(Wide::admits_words([1.5, 0.0]));
     assert!(Wide::admits_words([1.5, 2048.0]));
     assert!(!Wide::admits_words([f64::NAN, 0.0]));
