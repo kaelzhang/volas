@@ -683,7 +683,7 @@ directive columns, and it continues like the copy: appending the same bars to bo
 gives the same values, bit for bit. A `Series`, a `Row` and a `Timestamp` pickle with
 their index, label and zone. `volas.NA` and a `TimeFrame` come back as the very same
 object from `pickle`, `copy.copy` and `copy.deepcopy` alike, so a list of cells that
-holds `NA` can be copied and pickled.
+holds `NA` can be copied and pickled. After a write to a cached directive, pickle restores the assigned values as a data column.
 
 A prefix selected with `df.head(k)` or `df.iloc[:k]` can round-trip through `pickle`
 while its cached directives are still warming up. As you append the remaining bars,

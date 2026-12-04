@@ -22,6 +22,8 @@ use crate::error::{Result, VolasError};
 
 use super::{ComputedMeta, DataFrame, StateWords};
 
+mod role;
+
 /// How a cached column's values depend on the rows before them: its history class and,
 /// for class 3, how a frame keeps it (see the module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

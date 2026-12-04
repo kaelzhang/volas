@@ -180,23 +180,88 @@ impl DataFrame {
     /// current rows), its history starting at this frame's row 0, reading `reach` rows
     /// around its own. An absent column name leaves the frame unchanged. Positions
     /// outside the float64-exact range are rejected before marking a column.
+    /// A data column's raw lead is released. If a raw checkpoint, pending
+    /// checkpoint or anchor reads the column, the call returns `VolasError::Value`.
     pub fn set_computed(&mut self, name: &str, directive: Directive, reach: Reach) -> Result<()> {
-        if !self.has_column(name) { return Ok(()); }
+        let Some(pos) = self.column_pos(name) else { return Ok(()) };
         self.check_computed_positions()?;
-        let next_lead = if self.computed.contains_key(name) {
+        self.replace_column_role(pos, name, None, Some((directive, reach)))
+    }
+
+    /// Prepare history before publishing a whole-column write or marking existing
+    /// values as computed. Replacing a cache starts its history at the current origin.
+    pub(super) fn replace_column_role(
+        &mut self, pos: usize, name: &str, values: Option<Column>, computed: Option<(Directive, Reach)>,
+    ) -> Result<()> {
+        let was_computed = self.is_computed(name);
+        let promoting = !was_computed && computed.is_some();
+        let anchors = if promoting {
+            self.prepare_raw_history_for_promotion(name, values.is_none())?
+        } else {
+            if let Some(col) = &values {
+                // A data write must still join the historical rows the frame keeps.
+                self.check_lead_dtype(name, col)?;
+                self.check_checkpoint_dtype(name, col)?;
+            }
+            Vec::new()
+        };
+        let next_lead = if was_computed {
             self.prepared_trimmed_lead(|k| k == name)?
         } else {
             None
         };
-        if !self.computed.contains_key(name) { Arc::make_mut(&mut self.names); }
-        self.record_computed(name, directive, reach);
+        if promoting {
+            Arc::make_mut(&mut self.names); // cached fold layouts may no longer write this column
+            self.discard_raw_lead_column(name);
+            for (cached, anchors) in anchors {
+                self.computed.get_mut(cached.as_ref()).expect("prepared cache").anchors = anchors;
+            }
+        }
         if let Some(lead) = next_lead {
             self.lead = lead;
         }
+        if let Some(col) = values {
+            if self.columns[pos].dtype() != col.dtype() {
+                Arc::make_mut(&mut self.names);
+            }
+            self.columns[pos] = col;
+            if computed.is_none() {
+                self.remove_computed_role(pos);
+            }
+            self.stale_every_computed();
+        }
+        if let Some((directive, reach)) = computed {
+            self.record_computed(name, directive, reach);
+        }
+        #[cfg(debug_assertions)]
+        self.debug_check();
         Ok(())
     }
 
-    /// The schema installer already decided and published the final column role.
+    #[cold]
+    #[inline(never)]
+    fn prepare_raw_history_for_promotion(&self, name: &str, keep_anchors: bool) -> Result<Vec<(Arc<str>, Anchors)>> {
+        // A raw checkpoint needs all of its operands when replayed. Dropping just
+        // one operand would leave a structurally valid but unusable checkpoint.
+        let mut frozen = Vec::new();
+        for (cached, meta) in &self.computed {
+            let refuse = || {
+                VolasError::Value(format!(
+                    "cannot mark column \"{name}\" as computed: a raw checkpoint of \"{cached}\" reads it"
+                ))
+            };
+            if meta.checkpoint.iter().chain(&meta.pending).any(|point| point.reads_raw_column(name)) {
+                return Err(refuse());
+            }
+            let anchors = meta.anchors.frozen_without_raw_column(name).ok_or_else(refuse)?;
+            if keep_anchors {
+                frozen.push((Arc::clone(cached), anchors));
+            }
+        }
+        Ok(frozen)
+    }
+
+    /// Install metadata after the column and its retained raw history are prepared.
     pub(super) fn record_computed(&mut self, name: &str, directive: Directive, reach: Reach) {
         if let Some(old) = self.computed.insert(
             Arc::from(name),
@@ -223,8 +288,6 @@ impl DataFrame {
             meta.note_written(&self.columns[*pos], origin, 0, height);
         }
         self.refresh_first_computed();
-        #[cfg(debug_assertions)]
-        self.debug_check();
     }
 
     /// Attach (or replace) both carried states of a cached column: `state` as of its
@@ -553,19 +616,22 @@ impl DataFrame {
         // Only CellWrites::land calls this: its opaque plan has already
         // checked every column position, prepared any trimmed lead, and cannot
         // change the schema's width.
+        self.remove_computed_role(col);
+        self.stale_every_computed();
+    }
+
+    fn remove_computed_role(&mut self, col: usize) {
         if let Some(old) = self.computed.remove(self.names[col].as_str()) {
             Arc::make_mut(&mut self.names);
             self.on_computed_removed(old);
         }
-        self.stale_every_computed();
     }
 
     /// Name-based variant for the `df[name] = value` whole-column replace path.
     pub fn invalidate_computed_on_write(&mut self, written_name: &str) -> Result<()> {
         let next_lead = self.prepared_trimmed_lead(|k| k == written_name)?;
-        if let Some(old) = self.computed.remove(written_name) {
-            Arc::make_mut(&mut self.names);
-            self.on_computed_removed(old);
+        if let Some(pos) = self.column_pos(written_name) {
+            self.remove_computed_role(pos);
         }
         if let Some(lead) = next_lead {
             self.lead = lead;
