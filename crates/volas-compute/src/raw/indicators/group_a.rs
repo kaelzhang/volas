@@ -238,33 +238,31 @@ pub fn chop_with(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usi
 pub fn chop_with_fact(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize, fact: Option<InputFact>) -> Vec<f64> {
     if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     let tr = super::tr_with(high, low, close, fact.is_some_and(|fact| fact != InputFact::NonFinite));
-    let mut ratios = kernels::sma_internal(&tr, n, origin);
+    let mut ratios = super::sum_internal(&tr, n, origin);
     let (hh, ll) = kernels::rolling_max_min(&high[..close.len()], &low[..close.len()], n);
-    let period = n as f64;
-    let denom = period.log10();
+    let denom = (n as f64).log10();
     let first = n.min(ratios.len());
     let ready = &mut ratios[first..];
     let extents = hh[first..].iter().zip(&ll[first..]);
-    // In-band prices lie on a 2^-452 grid. A nonzero TR mean is at
-    // least 2^-516, the total is at most 2^465, and a nonzero width is
-    // between 2^-452 and 2^401. All nonzero finite quotients are normal.
+    // In-band prices lie on a 2^-452 grid. A nonzero TR sum is between
+    // 2^-452 and 2^465, and a nonzero width is between 2^-452 and 2^401.
+    // All nonzero finite quotients are normal.
     if fact == Some(InputFact::WithinBand) {
-        for (mean, (&high, &low)) in ready.iter_mut().zip(extents) {
-            *mean = 100.0 * ((*mean * period) / (high - low)).log10() / denom;
+        for (total, (&high, &low)) in ready.iter_mut().zip(extents) {
+            *total = 100.0 * (*total / (high - low)).log10() / denom;
         }
         return ratios;
     }
     // TR starts at row 1. Form and mark quotients in a separate arithmetic
     // pass so the division can vectorize and the ordinary log loop stays plain.
-    for (mean, (&high, &low)) in ready.iter_mut().zip(extents) {
-        let total = *mean * period;
-        let ratio = total / (high - low);
+    for (total, (&high, &low)) in ready.iter_mut().zip(extents) {
+        let ratio = *total / (high - low);
         // An overflowing width gives a zero quotient (or NaN if the total also
-        // overflowed). A subnormal mean can lose precision even for a normal ratio.
+        // overflowed). A subnormal sum can lose precision even for a normal ratio.
         let recover = total.is_infinite()
-            | (mean.abs() < f64::MIN_POSITIVE)
+            | (total.abs() < f64::MIN_POSITIVE)
             | (ratio.abs() < f64::MIN_POSITIVE);
-        *mean = std::hint::select_unpredictable(recover, f64::INFINITY, ratio);
+        *total = std::hint::select_unpredictable(recover, f64::INFINITY, ratio);
     }
     if missing::holds_missing(ready) {
         chop_finish_wide([high, low, close], &tr, [&hh, &ll], n, denom, ready);

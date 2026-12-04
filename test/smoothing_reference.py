@@ -451,12 +451,24 @@ def adx(high, low, close, period):
     return _complete(run, high, low, close)
 
 
+def _sum_rows(x, period):
+    """The rolling sum of a series that warms up with NaN: from the first present value,
+    a window holding a missing value is missing."""
+    n = len(x)
+    out = [NAN] * n
+    start = next((i for i, v in enumerate(x) if not math.isnan(v)), n)
+    for i in range(start + period - 1, n):
+        w = x[i + 1 - period:i + 1]
+        if not any(math.isnan(v) for v in w):
+            out[i] = F(math.fsum(w)) if all(math.isfinite(v) for v in w) else F(sum(w, F(0.0)))
+    return out
+
+
 def mass_index(high, low, period):
-    """Mass Index: the `period`-row sum (`mean·period`, the exact mean) of `EMA9(H − L) /
-    EMA9(EMA9(H − L))`."""
+    """Mass Index: the exact `period`-row rolling sum of `EMA9(H − L) / EMA9(EMA9(H − L))`."""
     def run(h, l):
         single = _ema_list([a - b for a, b in zip(h, l)], 9)
         double = _ema_list(single, 9)
         ratio = [a / b for a, b in zip(single, double)]
-        return [m * F(period) for m in _sma_rows(ratio, period)]
+        return _sum_rows(ratio, period)
     return _complete(run, high, low)

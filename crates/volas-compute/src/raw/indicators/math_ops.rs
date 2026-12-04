@@ -22,6 +22,41 @@ pub fn sum_pass(data: &[f64], period: usize, origin: usize, states: &mut impl cr
     sum_pass_with::<false>(data, period, origin, states)
 }
 
+/// Rolling sum of internal arithmetic terms that may carry leading warm-up NaNs:
+/// skips the leading NaNs on the fast path while preserving generated infinities
+/// on the window-local careful fallback, matching [`sum_internal_row`] bit for bit.
+pub(crate) fn sum_internal(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
+    let n = data.len();
+    let start = data.iter().position(|x| !x.is_nan()).unwrap_or(n);
+    if period == 0 || period > n.saturating_sub(start) {
+        return vec![f64::NAN; n];
+    }
+    let first = start + period - 1;
+    let mut out = crate::buf::OutBuf::warmup(n, first);
+    let mut total = Csum::default();
+    let mut finite = true;
+    for &x in &data[start..first] {
+        total.add(x);
+    }
+    for i in first..n {
+        total.add(data[i]);
+        if !total.is_exact() {
+            finite &= total.value().is_finite();
+            if finite {
+                total = Csum::of(data[i + 1 - period..=i].iter().copied());
+                finite &= total.is_exact();
+            }
+        }
+        // SAFETY: `i < n`, the buffer's length.
+        unsafe { out.set(i, total.value()) };
+        total.sub(data[i + 1 - period]);
+    }
+    if finite && total.value().is_finite() {
+        return out.finish();
+    }
+    sum_nonfinite::<true>(data, period, origin, &mut ())
+}
+
 /// SUM of internal arithmetic terms, preserving generated infinities, and whether
 /// every window's sum is finite (as [`sum_source_pass_with_finiteness`]).
 pub(crate) fn sum_internal_pass_with_finiteness(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> (Vec<f64>, bool) {
@@ -678,5 +713,34 @@ mod tests {
         assert!(maxindex_resume(&data, 10, 5, 0, &st, &mut Vec::new()).is_none()); // math_ops.rs:179
         let st = minindex_final_state(&data, 10, 0).unwrap();
         assert!(minindex_resume(&data, 10, 5, 0, &st, &mut Vec::new()).is_none()); // math_ops.rs:256
+    }
+
+    #[test]
+    fn sum_internal_skips_leading_nans_and_resums_inexact_windows() {
+        // Leading warm-up NaN followed by a three-scale cancellation window
+        // (1e35, 1e20, 1.3) whose running Csum loses exactness and re-sums inside
+        // the fast loop, plus a non-finite window that falls back to sum_nonfinite.
+        let clean = [f64::NAN, 1e35, 1e20, 1.3, -1e35, 2.0];
+        let got = sum_internal(&clean, 3, 0);
+        assert!(got[..3].iter().all(|x| x.is_nan()));
+        assert_eq!(got[3], 1e35 + 1e20 + 1.3);
+        assert_eq!(got[4], 1e20 + 1.3 - 1e35);
+        assert_eq!(got[5], 3.3 - 1e35);
+        // Three scales entering and leaving a 2-row window: exact re-sum recovers
+        // exactness once the spike leaves without leaving the fast loop.
+        let spike = [f64::NAN, 1e35, 1e20, 1.3, 2.5];
+        let got_spike = sum_internal(&spike, 2, 0);
+        assert!(got_spike[..2].iter().all(|x| x.is_nan()));
+        assert_eq!(got_spike[2], 1e35 + 1e20);
+        assert_eq!(got_spike[3], 1e20 + 1.3);
+        assert_eq!(got_spike[4], 3.8);
+        assert!(sum_internal(&clean, 0, 0).iter().all(|x| x.is_nan()));
+        assert!(sum_internal(&clean, 6, 0).iter().all(|x| x.is_nan()));
+        let with_inf = [f64::NAN, 1.0, f64::INFINITY, 2.0, 3.0];
+        let got_inf = sum_internal(&with_inf, 2, 0);
+        assert!(got_inf[..2].iter().all(|x| x.is_nan()));
+        assert_eq!(got_inf[2], f64::INFINITY);
+        assert_eq!(got_inf[3], f64::INFINITY);
+        assert_eq!(got_inf[4], 5.0);
     }
 }

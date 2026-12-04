@@ -274,6 +274,45 @@ pub(super) fn centered_ratio_exact(xs: &[Rational], ys: &[Rational]) -> f64 {
     round_rational_to_f64(&num, &den, ec - ev)
 }
 
+/// Fill `out` (`gap - 1` interior slots between `a` and `b`, where
+/// `gap = out.len() + 1`) with the exact linear interpolation
+/// `((gap - t) * a + t * b) / gap` rounded once to IEEE-754 `f64`
+/// (round-to-nearest-even). Non-finite endpoints follow pandas/IEEE
+/// endpoint blending (`a + b`).
+pub fn interpolate_linear_gap(a: f64, b: f64, out: &mut [f64]) {
+    if out.is_empty() {
+        return;
+    }
+    if !a.is_finite() || !b.is_finite() {
+        out.fill(a + b);
+        return;
+    }
+    if a == b {
+        out.fill(a + 0.0);
+        return;
+    }
+    let gap = (out.len() + 1) as u64;
+    let tz = gap.trailing_zeros();
+    let odd_gap = BigUint::from(gap >> tz);
+    let (ma, ea) = wide_to_dyadic(Wide::of(a));
+    let (mb, eb) = wide_to_dyadic(Wide::of(b));
+    let (base_a, base_b, min_e) = if ma.sign() == Sign::NoSign {
+        (BigInt::ZERO, mb, eb)
+    } else if mb.sign() == Sign::NoSign {
+        (ma, BigInt::ZERO, ea)
+    } else {
+        let min_e = ea.min(eb);
+        (ma << ((ea - min_e) as usize), mb << ((eb - min_e) as usize), min_e)
+    };
+    let delta = base_b - &base_a;
+    let mut num = mul_int_u64(&base_a, gap);
+    let exp = min_e - i64::from(tz);
+    for slot in out.iter_mut() {
+        num += &delta;
+        *slot = round_rational_to_f64(&num, &odd_gap, exp);
+    }
+}
+
 /// Exact IEEE-754 round-to-nearest-even of `(num / den) · 2^exp`, with `den > 0`.
 pub(super) fn round_rational_to_f64(num: &BigInt, den: &BigUint, exp: i64) -> f64 {
     let neg = match num.sign() {
@@ -535,5 +574,42 @@ mod tests {
             cp64 * 10 <= cp32 * 45,
             "centered_ratio_exact limb-pair work grew super-quadratically: cp32={cp32}, cp64={cp64}"
         );
+    }
+
+    #[test]
+    fn interpolate_linear_gap_rounds_exact_rational_once() {
+        let q = f64::from_bits(1);
+        let mut empty = [];
+        interpolate_linear_gap(1.0, 2.0, &mut empty);
+
+        let mut same = [0.0; 2];
+        interpolate_linear_gap(-0.0, -0.0, &mut same);
+        assert!(same.iter().all(|v| v.to_bits() == 0.0_f64.to_bits()));
+
+        let mut fwd = [0.0; 7];
+        interpolate_linear_gap(0.0, 4.0 * q, &mut fwd);
+        assert_eq!(fwd, [0.0, q, 2.0 * q, 2.0 * q, 2.0 * q, 3.0 * q, 4.0 * q]);
+
+        let mut rev = [0.0; 7];
+        interpolate_linear_gap(4.0 * q, 0.0, &mut rev);
+        assert_eq!(rev, [4.0 * q, 3.0 * q, 2.0 * q, 2.0 * q, 2.0 * q, q, 0.0]);
+
+        let lo = -((1u64 << 52) as f64);
+        let hi = ((1u64 << 52) + 1) as f64;
+        let mut mid = [0.0; 1];
+        interpolate_linear_gap(lo, hi, &mut mid);
+        assert_eq!(mid[0], 0.5);
+        interpolate_linear_gap(hi, lo, &mut mid);
+        assert_eq!(mid[0], 0.5);
+
+        let mut wide = [0.0; 3];
+        interpolate_linear_gap(-1e308, 1e308, &mut wide);
+        assert_eq!(wide, [-5e307, 0.0, 5e307]);
+
+        let mut inf_gap = [0.0; 1];
+        interpolate_linear_gap(f64::INFINITY, 1.0, &mut inf_gap);
+        assert_eq!(inf_gap[0], f64::INFINITY);
+        interpolate_linear_gap(f64::INFINITY, f64::NEG_INFINITY, &mut inf_gap);
+        assert!(inf_gap[0].is_nan());
     }
 }

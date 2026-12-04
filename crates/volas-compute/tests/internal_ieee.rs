@@ -403,3 +403,29 @@ fn swma_normalizes_missing_nan_payloads_before_publishing_its_output() {
     }
     assert_eq!(ind::swma(&[f64::MAX; 4])[3], f64::MAX);
 }
+
+#[test]
+fn rocp_computes_difference_first_and_scales_overflowed_differences() {
+    let small = [2.0_f64.next_down(), 2.0, 1.0_f64.next_down(), 1.0];
+    let got = ind::rocp(&small, 1);
+    let exact_a = (2.0 - 2.0_f64.next_down()) / 2.0_f64.next_down();
+    let exact_b = (1.0 - 1.0_f64.next_down()) / 1.0_f64.next_down();
+    assert_eq!(got[1].to_bits(), exact_a.to_bits());
+    assert_eq!(got[3].to_bits(), exact_b.to_bits());
+    assert_eq!(ind::Momentum::Rocp.at(&small, 1, 1).to_bits(), exact_a.to_bits());
+    assert_eq!(ind::rocp_complete(&small, 1)[1].to_bits(), exact_a.to_bits());
+    assert_eq!(ind::rocp_bounded(&small, 1)[1].to_bits(), exact_a.to_bits());
+    assert!(ind::rocp_bounded(&small, 10).iter().all(|v| v.is_nan()));
+
+    // Opposite-sign extreme difference overflows before division; halving matches a 2^-10 scale.
+    let extreme = [-1.5e308, 1.0e308];
+    let scaled = [extreme[0] * 2.0_f64.powi(-10), extreme[1] * 2.0_f64.powi(-10)];
+    assert_eq!(ind::rocp(&extreme, 1)[1].to_bits(), ind::rocp(&scaled, 1)[1].to_bits());
+    assert_eq!(ind::rocp_complete(&extreme, 1)[1].to_bits(), ind::rocp(&scaled, 1)[1].to_bits());
+    assert_eq!(ind::Momentum::Rocp.at(&extreme, 1, 1).to_bits(), ind::rocp(&scaled, 1)[1].to_bits());
+
+    // Equal negative inputs normalize to +0.0, zero prior stays +0.0, non-finite inputs stay NaN.
+    assert_eq!(ind::rocp(&[-1.0, -1.0], 1)[1].to_bits(), 0.0_f64.to_bits());
+    assert_eq!(ind::rocp(&[0.0, 1.0], 1)[1].to_bits(), 0.0_f64.to_bits());
+    assert!(ind::rocp(&[f64::INFINITY, 1.0], 1)[1].is_nan());
+}
