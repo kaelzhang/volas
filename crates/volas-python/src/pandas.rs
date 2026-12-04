@@ -167,12 +167,6 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>) -> PyRes
     }
     let idx = pdf.getattr("index")?;
     let is_range = idx.is_instance(&pd.getattr("RangeIndex")?)?;
-    let (idx_rows, idx_bytes) = if is_range {
-        (0, 0)
-    } else {
-        let (rows, bytes, _) = crate::frame_input::inspect_pandas_series(&types, &idx)?;
-        (rows, bytes)
-    };
     let mut names = Vec::with_capacity(labels.len());
     let mut series_list = Vec::with_capacity(labels.len());
     for (c, name) in labels {
@@ -181,8 +175,7 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>) -> PyRes
     }
     let cols = crate::frame_input::materialize_columns(
         &series_list,
-        idx_rows,
-        idx_bytes,
+        (!is_range).then_some(&idx),
         |s| crate::frame_input::inspect_pandas_series(&types, s),
         |s| pandas_series_to_column(&types, s),
     )?;

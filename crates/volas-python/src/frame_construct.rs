@@ -43,10 +43,6 @@ impl PyDataFrame {
                      (for a pandas DataFrame use DataFrame.from_pandas)",
                 ));
             };
-            let (idx_rows, idx_bytes, _) = match index {
-                Some(ix) => crate::frame_input::inspect_pyany_column(ix)?,
-                None => (0, 0, false),
-            };
             let (names, raw_values) = match &columns {
                 None => {
                     let items = crate::sequence::dict_items(dict);
@@ -85,8 +81,7 @@ impl PyDataFrame {
             };
             let vcols = crate::frame_input::materialize_columns(
                 &raw_values,
-                idx_rows,
-                idx_bytes,
+                index,
                 |v| crate::frame_input::inspect_pyany_column(v),
                 |v| pyany_to_column(v),
             )?;
