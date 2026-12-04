@@ -301,29 +301,36 @@ fn averages(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> Option<Kerne
         if !ops.all_bounded()
             && (fast.values.iter().any(|x| x.is_infinite()) || slow.values.iter().any(|x| x.is_infinite()))
         {
-            return None;
+            return KernelPass::run_marked(marks, |s| {
+                super::window::composite_causal_pass(ops, data.len(), cmd.name, cmd.sub, cmd.args, s)
+            });
         }
         for (f, s) in fast.values.iter_mut().zip(slow.values) { *f -= s; }
     }
     if let Some(smooth) = a.smooth {
         if !ops.all_bounded() && fast.values.iter().any(|x| x.is_infinite()) {
-            return None;
+            return KernelPass::run_marked(marks, |s| {
+                super::window::composite_causal_pass(ops, data.len(), cmd.name, cmd.sub, cmd.args, s)
+            });
         }
         let mut signal = stage(smooth, &fast.values, ops.origin(), marks)?;
         if !ops.all_bounded() && cmd.sub == Some("histogram") && signal.values.iter().any(|x| x.is_infinite()) {
-            return None;
+            return KernelPass::run_marked(marks, |s| {
+                super::window::composite_causal_pass(ops, data.len(), cmd.name, cmd.sub, cmd.args, s)
+            });
         }
         append_tails(&mut signal, &fast.values, smooth.reach())?;
         merge_points(&mut fast.points, &signal.points, 0);
+        let extra = super::window::composite_smooth_extra(smooth);
         fast.points.transform(|_, state, out| {
             out.extend_from_slice(state);
-            out.push(0.0);
+            out.extend(std::iter::repeat_n(0.0, extra));
             true
         });
         fast.after.extend(signal.after);
-        fast.after.push(0.0);
+        fast.after.extend(std::iter::repeat_n(0.0, extra));
         fast.before.extend(signal.before);
-        fast.before.push(0.0);
+        fast.before.extend(std::iter::repeat_n(0.0, extra));
         if cmd.sub == Some("histogram") {
             for (f, s) in fast.values.iter_mut().zip(signal.values) { *f -= s; }
         } else { fast.values = signal.values; }

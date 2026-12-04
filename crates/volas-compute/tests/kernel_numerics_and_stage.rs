@@ -682,3 +682,133 @@ fn kcw_and_asi_preserve_special_values() {
     assert!(raw::asi(&h_flat, &h_flat, &l_flat, &c_nan, 3.0)[1].is_nan());
     assert!(raw::asi(&h_flat, &h_flat, &l_flat, &c_flat, 0.0)[1].is_nan());
 }
+
+#[test]
+fn macd_signal_and_histogram_prefix_invariant_before_later_overflow() {
+    let head: Vec<f64> = (1..=4).map(|i| i as f64 * 2.0_f64.powi(-1020)).collect();
+    let mut full = head.clone();
+    full.extend([-1.7e308; 4]);
+    full.push(1.7e308);
+
+    let head_sig = raw::macd_signal(&head, 1, 4, 1);
+    let full_sig = raw::macd_signal(&full, 1, 4, 1);
+    assert_eq!(head_sig[3].to_bits(), (1.5 * 2.0_f64.powi(-1020)).to_bits());
+    assert_eq!(full_sig[3].to_bits(), head_sig[3].to_bits(), "macd_signal prefix changed by future overflow");
+
+    let head_hist = raw::macd_histogram(&head, 1, 4, 1);
+    let full_hist = raw::macd_histogram(&full, 1, 4, 1);
+    assert_eq!(full_hist[3].to_bits(), head_hist[3].to_bits(), "macd_histogram prefix changed by future overflow");
+
+    // Multi-bar signal seed before a later overflow
+    let mut head_long: Vec<f64> = (1..=14).map(|i| i as f64 * 2.0_f64.powi(-1020)).collect();
+    let mut full_long = head_long.clone();
+    full_long.extend([-1.7e308; 10]);
+    full_long.push(1.7e308);
+    let hs = raw::macd_signal(&head_long, 1, 10, 4);
+    let fs = raw::macd_signal(&full_long, 1, 10, 4);
+    let hh = raw::macd_histogram(&head_long, 1, 10, 4);
+    let fh = raw::macd_histogram(&full_long, 1, 10, 4);
+    for i in 12..14 {
+        assert_eq!(fs[i].to_bits(), hs[i].to_bits(), "macd_signal:1,10,4 row {i}");
+        assert_eq!(fh[i].to_bits(), hh[i].to_bits(), "macd_histogram:1,10,4 row {i}");
+    }
+    let st_head: [f64; 4] = raw::macd_signal_final_state(&head_long, 1, 10, 4).unwrap().try_into().unwrap();
+    let mut out_sig = Vec::new();
+    let st_res = raw::macd_signal_resume(&full_long, 1, 10, 4, false, head_long.len(), &st_head, &mut out_sig).unwrap();
+    let st_full = raw::macd_signal_final_state(&full_long, 1, 10, 4).unwrap();
+    assert_eq!(st_res, st_full, "macd_signal final state matches resumed state");
+    for (i, (&got, &want)) in out_sig.iter().zip(&fs[head_long.len()..]).enumerate() {
+        assert_eq!(got.to_bits(), want.to_bits(), "macd_signal resume row {i}");
+    }
+    // Single-row resume agrees bit-for-bit across the overflow transition
+    let mut cur = st_head.to_vec();
+    let mut nxt = [0.0; 4];
+    for (row, &want) in fs.iter().enumerate().skip(head_long.len()) {
+        let v = raw::macd_signal_resume_one(&full_long, 1, 10, 4, false, row, &cur, &mut nxt).unwrap();
+        assert_eq!(v.to_bits(), want.to_bits(), "macd_signal_resume_one row {row}");
+        cur.copy_from_slice(&nxt);
+    }
+    assert_eq!(cur, st_full);
+
+    // Overflow inside a multi-bar signal seed that averages back to a finite plain state at `si`
+    let seed_back = [-1.7e308, -1.7e308, -1.7e308, 1.7e308, -1.0e308, 100.0];
+    let sb_sig = raw::macd_signal(&seed_back, 1, 4, 2);
+    let sb_st = raw::macd_signal_final_state(&seed_back[..5], 1, 4, 2).unwrap();
+    assert!(sb_sig[4].is_finite() && sb_sig[5].is_finite());
+    assert_eq!(sb_st[3], 0.0, "finite seed with finite current line starts at unit scale");
+    head_long.clear();
+}
+
+#[test]
+fn ttm_squeeze_on_wide_tr_uses_signed_high_minus_low() {
+    for power in [0_i32, 1023, -1070] {
+        let s = volas_core::float::shift(1.0, power);
+        assert!(s > 0.0 && s.is_finite(), "power={power}: s={s:e}");
+        // Inverted high < low: signed high - low = -3*s, gaps = 0.75*s and 2.25*s,
+        // so true range is 2.25*s (not |high - low| = 3*s).
+        // Bollinger half-width = 20 * 0.125*s = 2.5*s; 2.5*s < 2.25*s is false (0.0).
+        let high = [-1.5 * s; 3];
+        let low = [1.5 * s; 3];
+        let close = [-0.75 * s, 0.75 * s, 1.0 * s];
+        let got = raw::ttm_squeeze_on(&high, &low, &close, 2, 20.0, 1.0, 0);
+        assert!(got[0].is_nan() && got[1].is_nan(), "power={power} warmup");
+        assert_eq!(got[2], 0.0, "power={power} inverted high/low must give 0.0");
+
+        // Normal high >= low: signed high - low = 3*s, so true range is 3*s,
+        // and 2.5*s < 3.0*s is true (1.0).
+        let got_norm = raw::ttm_squeeze_on(&low, &high, &close, 2, 20.0, 1.0, 0);
+        assert!(got_norm[0].is_nan() && got_norm[1].is_nan(), "power={power} normal warmup");
+        assert_eq!(got_norm[2], 1.0, "power={power} normal high/low must give 1.0");
+    }
+}
+
+#[test]
+fn ma_stage_read_wide_refuses_malformed_states() {
+    for kind in [3_usize, 4, 8] {
+        let stage = raw::MaStage::new(2, kind).unwrap();
+        let full_len = stage.state_len();
+        // Empty, truncated, and oversized states are declined with None (no panic).
+        assert!(stage.read_wide(&[], f64::INFINITY).is_none(), "matype={kind} empty");
+        assert!(stage.read_wide(&vec![0.0; full_len - 1], f64::INFINITY).is_none(), "matype={kind} short");
+        assert!(stage.read_wide(&vec![0.0; full_len + 1], f64::INFINITY).is_none(), "matype={kind} long");
+        // Invalid count words (negative, fractional, NaN, out-of-range) are declined.
+        for bad_count in [-1.0, 0.5, f64::NAN, f64::INFINITY, (stage.lookback() + 2) as f64] {
+            let mut st = vec![0.0; full_len];
+            st[0] = bad_count;
+            assert!(stage.read_wide(&st, f64::INFINITY).is_none(), "matype={kind} count={bad_count}");
+        }
+        // Valid unseeded state returns Wide::of(plain) instead of reading zero kernel words.
+        let unseeded = stage.initial(20, 0).unwrap();
+        let w_unseeded = stage.read_wide(&unseeded, f64::INFINITY).unwrap();
+        assert_eq!(w_unseeded.value(), f64::INFINITY, "matype={kind} unseeded");
+        assert!(stage.read_wide(&unseeded, f64::NAN).unwrap().is_nan(), "matype={kind} unseeded nan");
+
+        // Valid seeded state recovers the exact overshooting Wide value.
+        let mut xs = vec![-1.75e308; 20];
+        xs.extend([1.75e308; 4]);
+        let st = stage.state(xs.len(), 0, |i| xs[i]).unwrap();
+        let scaled: Vec<f64> = xs.iter().map(|&x| x * 0.0625).collect();
+        let want = raw::generic_ma(&scaled, 2, kind, 0).last().copied().unwrap();
+        let got_wide = stage.read_wide(&st, f64::INFINITY).unwrap();
+        assert_close(got_wide.at(4), want, 1e-12, &format!("matype={kind} wide recovery"));
+        // Finite plain value passes through directly.
+        assert_eq!(stage.read_wide(&st, 42.0).unwrap().value(), 42.0, "matype={kind} finite plain");
+    }
+    // Non-overshooting finite and recursive stages also admit state shape.
+    let sma = raw::MaStage::new(3, 0).unwrap();
+    assert!(sma.read_wide(&[], f64::INFINITY).is_none());
+    let sma_st = sma.state(3, 0, |i| i as f64).unwrap();
+    assert_eq!(sma.read_wide(&sma_st, f64::INFINITY).unwrap().value(), f64::INFINITY);
+    let ema = raw::MaStage::new(2, 1).unwrap();
+    let ema_st = ema.state(3, 0, |i| i as f64).unwrap();
+    assert_eq!(ema.read_wide(&ema_st, f64::INFINITY).unwrap().value(), f64::INFINITY);
+
+    // wide_finite_mean and recursive_within_magnitude reject mismatched kinds and shapes.
+    assert!(ema.wide_finite_mean(&[1.0, 2.0], &[0.0, 0.0], 16).is_none());
+    assert!(sma.wide_finite_mean(&[1.0], &[0.0, 0.0, 0.0], 16).is_none());
+    assert!(sma.wide_finite_mean(&[f64::INFINITY, f64::NAN, 1.0], &[1.0, 0.0, 0.0], 16).is_none());
+    assert!(sma.wide_finite_mean(&[f64::INFINITY, 1.0, 2.0], &[0.0, 0.0, 0.0], 16).is_none());
+    assert!(sma.wide_finite_mean(&[f64::INFINITY, 1.0, 2.0], &[f64::NAN, 0.0, 0.0], 16).is_none());
+    assert!(!sma.recursive_within_magnitude(&sma_st, 1e100));
+    assert!(!ema.recursive_within_magnitude(&[], 1e100));
+}

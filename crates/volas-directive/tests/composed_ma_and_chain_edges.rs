@@ -210,3 +210,218 @@ fn chain_on_empty_frame_publishes_no_zero_span_state() {
         assert!(after.is_none(), "{expr}: empty frame must publish no chain state");
     }
 }
+
+#[test]
+fn composed_mas_preserve_tiny_prefix_before_later_extreme() {
+    // Exact minimal fixture: linear tiny ramp for macd.signal:1,4,1 (row 3 = 1.5 * 2^-1020)
+    let head4: Vec<f64> = (1..=4).map(|i| i as f64 * 2.0_f64.powi(-1020)).collect();
+    let mut full4 = head4.clone();
+    full4.extend([-1.7e308; 4]);
+    full4.push(1.7e308);
+    assert_eq!(eval_batch(&full4, "macd.signal:1,4,1")[3].to_bits(), (1.5 * 2.0_f64.powi(-1020)).to_bits());
+
+    // Curved tiny prefix so histogram and higher-order MAs are strictly nonzero at row 13
+    let head: Vec<f64> = (1..=14).map(|i| (i * i) as f64 * 2.0_f64.powi(-1020)).collect();
+    let mut full = head.clone();
+    full.extend([-1.7e308; 10]);
+    full.push(1.7e308);
+
+    let cases: &[(&str, usize)] = &[
+        ("macd.signal:1,4,1", 3),
+        ("macd.signal:1,10,4", 13),
+        ("macd.histogram:1,10,4", 13),
+        ("apo:2,3,3", 13),
+        ("apo:2,3,4", 13),
+        ("apo:2,3,8", 13),
+        ("macdext:2,3,3,3", 13),
+        ("macdext.signal:1,0,3,0,2,0", 13),
+        ("macdext.histogram:1,0,3,0,2,0", 13),
+        ("macdext.signal:1,0,3,0,2,1", 13),
+        ("dma.ama:1,3,2", 13),
+        ("dma.ama:1,3,1", 13),
+    ];
+    for &(cmd, row) in cases {
+        let want = eval_batch(&head, cmd)[row];
+        assert!(want.is_finite() && want != 0.0, "{cmd}: fixture prefix row {row} must be finite nonzero, got {want:e}");
+        let got_b = eval_batch(&full, cmd);
+        let (got_s, _, _) = exec::execute_with_states(&frame(full.clone()), &parse(cmd).unwrap()).unwrap();
+        let got_s = got_s.to_f64_vec().unwrap();
+        let got_i = eval_incremental(&full, cmd, head.len());
+        assert_eq!(got_b[row].to_bits(), want.to_bits(), "{cmd}: batch prefix row {row}");
+        assert_eq!(got_s[row].to_bits(), want.to_bits(), "{cmd}: cached prefix row {row}");
+        assert_eq!(got_i[row].to_bits(), want.to_bits(), "{cmd}: incremental prefix row {row}");
+        for i in 0..full.len() {
+            assert!(
+                got_b[i].to_bits() == got_s[i].to_bits() || (got_b[i].is_nan() && got_s[i].is_nan()),
+                "{cmd}: batch vs states mismatch at row {i}: {:e} vs {:e}",
+                got_b[i], got_s[i],
+            );
+            assert!(
+                got_b[i].to_bits() == got_i[i].to_bits() || (got_b[i].is_nan() && got_i[i].is_nan()),
+                "{cmd}: batch vs incremental mismatch at row {i}: {:e} vs {:e}",
+                got_b[i], got_i[i],
+            );
+        }
+    }
+}
+
+#[test]
+fn composed_mas_recover_tiny_values_after_extreme_leaves_window() {
+    let m = 2.0_f64.powi(-1022);
+    let q = f64::from_bits(1);
+    let small = [m, m + 2.0 * q, m + 4.0 * q];
+    let mut data = vec![-1.7e308; 4];
+    data.push(1.7e308);
+    for _ in 0..4 {
+        data.extend_from_slice(&small);
+    }
+
+    for cmd in [
+        "dma.ama:1,3,1",
+        "dma.ama:1,3,2",
+        "macdext.signal:1,0,3,0,1,0",
+        "macdext.signal:1,0,3,0,2,0",
+        "macdext.signal:1,0,3,0,2,2",
+        "macdext.histogram:1,0,3,0,2,0",
+    ] {
+        let mut tail_only = Vec::new();
+        for _ in 0..4 {
+            tail_only.extend_from_slice(&small);
+        }
+        let want_last = *eval_batch(&tail_only, cmd).last().unwrap();
+        if matches!(cmd, "dma.ama:1,3,1" | "macdext.signal:1,0,3,0,1,0") {
+            assert_eq!(want_last.to_bits(), (2.0 * q).to_bits(), "{cmd}: exact 2*q");
+        }
+        assert!(want_last.is_finite() && want_last != 0.0, "{cmd}: expected nonzero small tail, got {want_last:e}");
+
+        let got_b = eval_batch(&data, cmd);
+        let (got_s, _, _) = exec::execute_with_states(&frame(data.clone()), &parse(cmd).unwrap()).unwrap();
+        let got_s = got_s.to_f64_vec().unwrap();
+        let got_i = eval_incremental(&data, cmd, 5);
+        assert_eq!(got_b.last().unwrap().to_bits(), want_last.to_bits(), "{cmd}: batch recovery");
+        assert_eq!(got_s.last().unwrap().to_bits(), want_last.to_bits(), "{cmd}: states recovery");
+        assert_eq!(got_i.last().unwrap().to_bits(), want_last.to_bits(), "{cmd}: incremental recovery");
+        for i in 0..data.len() {
+            assert!(
+                got_b[i].to_bits() == got_i[i].to_bits() || (got_b[i].is_nan() && got_i[i].is_nan()),
+                "{cmd}: batch vs incremental row {i}: {:e} vs {:e}",
+                got_b[i], got_i[i],
+            );
+        }
+    }
+
+    // TRIMA(3) smoother with asymmetric small cycle (a 3-step sawtooth sums to 0 under [1,2,1])
+    let small4 = [m, m + 2.0 * q, m + 4.0 * q, m + 8.0 * q];
+    let mut data_trima = vec![-1.7e308; 4];
+    data_trima.push(1.7e308);
+    let mut tail4 = Vec::new();
+    for _ in 0..4 {
+        data_trima.extend_from_slice(&small4);
+        tail4.extend_from_slice(&small4);
+    }
+    let trima_cmd = "macdext.signal:1,0,3,0,3,5";
+    let want_trima = *eval_batch(&tail4, trima_cmd).last().unwrap();
+    assert!(want_trima.is_finite() && want_trima != 0.0);
+    assert_eq!(eval_batch(&data_trima, trima_cmd).last().unwrap().to_bits(), want_trima.to_bits());
+    assert_eq!(eval_incremental(&data_trima, trima_cmd, 5).last().unwrap().to_bits(), want_trima.to_bits());
+
+    // Recursive smoothers (EMA and MAMA) also return to unit scale once their state decays
+    // below the safe threshold, and remain bit-identical across batch, states, and resume.
+    let mut rec_data = vec![-1.7e308; 4];
+    rec_data.push(1.7e308);
+    for _ in 0..12 {
+        rec_data.extend_from_slice(&small);
+    }
+    for cmd in ["macdext.signal:1,0,3,0,2,1", "macdext.histogram:1,0,3,0,2,1"] {
+        let node = parse(cmd).unwrap();
+        let got_b = eval_batch(&rec_data, cmd);
+        let (got_s, state_after, _) = exec::execute_with_states(&frame(rec_data.clone()), &node).unwrap();
+        let got_s = got_s.to_f64_vec().unwrap();
+        let got_i = eval_incremental(&rec_data, cmd, 5);
+        for i in 0..rec_data.len() {
+            assert!(
+                got_b[i].to_bits() == got_s[i].to_bits() || (got_b[i].is_nan() && got_s[i].is_nan()),
+                "{cmd}: batch vs states row {i}",
+            );
+            assert!(
+                got_b[i].to_bits() == got_i[i].to_bits() || (got_b[i].is_nan() && got_i[i].is_nan()),
+                "{cmd}: batch vs inc row {i}",
+            );
+        }
+        // State scale word returned to 0.0 (unit scale) after decay.
+        let st = state_after.unwrap();
+        assert!(exec::admits_state(&node, &st));
+        // Append one more tiny bar at unit scale and confirm bit-exactness vs batch.
+        let mut ext = rec_data.clone();
+        ext.push(m + 2.0 * q);
+        let (res, _) = exec::execute_resume(&frame(ext.clone()), &node, &st, rec_data.len(), ext.len(), 0).unwrap();
+        assert_eq!(res.as_f64().unwrap()[0].to_bits(), eval_batch(&ext, cmd).last().unwrap().to_bits());
+    }
+
+    // MAMA smoother returning from lowered mode to unit scale after calm tiny variation.
+    let mut mama_rec = vec![-1.7e308; 45];
+    mama_rec.extend([1.7e308, -1.7e308]);
+    for _ in 0..30 {
+        mama_rec.extend_from_slice(&small);
+    }
+    let mama_cmd = "macdext.signal:1,0,10,0,2,7";
+    let mama_node = parse(mama_cmd).unwrap();
+    let mama_b = eval_batch(&mama_rec, mama_cmd);
+    let (_, mama_st, _) = exec::execute_with_states(&frame(mama_rec.clone()), &mama_node).unwrap();
+    let mama_i = eval_incremental(&mama_rec, mama_cmd, 45);
+    assert!(mama_b.last().unwrap().is_finite());
+    let mama_st = mama_st.unwrap();
+    assert!(exec::admits_state(&mama_node, &mama_st));
+    let mklen = mama_st[0] as usize;
+    assert_eq!(mama_st[6 + mklen - 1], 0.0, "MAMA composite must return to unit scale");
+    for i in 0..mama_rec.len() {
+        assert!(
+            mama_b[i].to_bits() == mama_i[i].to_bits() || (mama_b[i].is_nan() && mama_i[i].is_nan()),
+            "MAMA recovery mismatch at row {i}",
+        );
+    }
+
+    // Missing row right after an infinite line inside a finite smoother's window stays NaN.
+    let nan_after_inf = [-1.7e308, -1.7e308, -1.7e308, 1.7e308, f64::NAN, m, m + 2.0 * q];
+    assert!(eval_batch(&nan_after_inf, "dma.ama:1,3,2")[4].is_nan());
+    assert!(eval_incremental(&nan_after_inf, "dma.ama:1,3,2", 4)[4].is_nan());
+
+    // Anchor capture on a long clean series exercises the smoothed-composite anchor transform.
+    let clean_long: Vec<f64> = (0..volas_core::dataframe::ANCHOR_SPACING + 20)
+        .map(|i| 100.0 + (i % 7) as f64)
+        .collect();
+    let (_, _, _, anchors) = exec::execute_with_states_and_anchors(
+        &frame(clean_long),
+        &parse("macdext.signal:1,0,3,0,2,0").unwrap(),
+    )
+    .unwrap();
+    assert!(!anchors.is_empty());
+
+    // Short frame with infinite line but rows < smooth.reach() stays all-NaN cleanly.
+    let short_inf = [-1.7e308, -1.7e308, -1.7e308, 1.7e308];
+    assert!(eval_batch(&short_inf, "dma.ama:1,3,10").iter().all(|v| v.is_nan()));
+    assert!(eval_batch(&short_inf, "macdext.signal:1,0,3,0,10,0").iter().all(|v| v.is_nan()));
+
+    // State admission rejects tampered wide_ring words for finite smoothers and bad scale words for recursive ones.
+    let dma_node = parse("dma.ama:1,3,2").unwrap();
+    let (_, dma_state, _) = exec::execute_with_states(&frame(data.clone()), &dma_node).unwrap();
+    let dma_state = dma_state.unwrap();
+    assert!(exec::admits_state(&dma_node, &dma_state));
+    let klen = dma_state[0] as usize;
+    let mut bad_wide = dma_state.clone();
+    bad_wide[6 + klen - 1] = 1.0; // non-zero wide word while ring slot is finite
+    assert!(!exec::admits_state(&dma_node, &bad_wide));
+    let mut ext_data = data.clone();
+    ext_data.push(m);
+    assert!(exec::execute_resume(&frame(ext_data), &dma_node, &bad_wide, data.len(), data.len() + 1, 0).is_none());
+
+    let rec_node = parse("macdext.signal:1,0,3,0,2,1").unwrap();
+    let (_, rec_state, _) = exec::execute_with_states(&frame(rec_data.clone()), &rec_node).unwrap();
+    let mut bad_scale = rec_state.unwrap();
+    let rklen = bad_scale[0] as usize;
+    bad_scale[6 + rklen - 1] = 99.0;
+    assert!(!exec::admits_state(&rec_node, &bad_scale));
+    let mut ext_rec = rec_data.clone();
+    ext_rec.push(m);
+    assert!(exec::execute_resume(&frame(ext_rec), &rec_node, &bad_scale, rec_data.len(), rec_data.len() + 1, 0).is_none());
+}

@@ -344,6 +344,24 @@ pub(crate) fn tr_value([h, l, prev_close]: [f64; 3]) -> f64 {
     range
 }
 
+/// Wide-exponent twin of [`tr_value`]: start with signed `high − low`, then replace
+/// only when `|prev_close − high|` or `|prev_close − low|` is strictly greater.
+#[cold]
+#[inline(never)]
+pub(crate) fn tr_wide([h, l, prev_close]: [f64; 3]) -> volas_core::float::Wide {
+    use volas_core::float::Wide;
+    let mut range = Wide::difference(h, l);
+    let high_gap = Wide::difference(prev_close.max(h), prev_close.min(h));
+    if range.less_than(high_gap) {
+        range = high_gap;
+    }
+    let low_gap = Wide::difference(prev_close.max(l), prev_close.min(l));
+    if range.less_than(low_gap) {
+        range = low_gap;
+    }
+    range
+}
+
 /// Form the true range in the caller's scale after admitting the original prices.
 #[inline(always)]
 pub(crate) fn tr_scaled(reads: [f64; 3], scale: f64) -> f64 {

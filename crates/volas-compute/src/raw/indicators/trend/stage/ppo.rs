@@ -104,7 +104,7 @@ impl RecursivePpo {
         };
         let (fast_val, slow_val, f, s) = advance(self.fast, row, input, fast, f, n_fast, Some(&mut run_slow))?;
         let value = if fast_val.is_infinite() || slow_val.is_infinite() {
-            read_overshoot(self.fast, n_fast, fast_val, f, self.slow, n_slow, slow_val, s)
+            read_overshoot(self.fast, n_fast, fast_val, f, self.slow, n_slow, slow_val, s)?
         } else {
             read(fast_val, slow_val, f, s)
         };
@@ -280,16 +280,16 @@ fn advance_mama(
 fn read_overshoot(
     fast_stage: MaStage, n_fast: &[f64], fast: f64, f: DecayScale,
     slow_stage: MaStage, n_slow: &[f64], slow: f64, s: DecayScale,
-) -> f64 {
+) -> Option<f64> {
     if fast.is_nan() || slow.is_nan() {
-        return f64::NAN;
+        return Some(f64::NAN);
     }
-    let wf = fast_stage.read_wide(n_fast, fast).mul(f.wide(1.0));
-    let ws = slow_stage.read_wide(n_slow, slow).mul(s.wide(1.0));
+    let wf = fast_stage.read_wide(n_fast, fast)?.mul(f.wide(1.0));
+    let ws = slow_stage.read_wide(n_slow, slow)?.mul(s.wide(1.0));
     if ws.is_zero() {
-        return 0.0;
+        return Some(0.0);
     }
-    wf.combine(ws, |a, b| a - b).div(ws).mul(volas_core::float::Wide::of(100.0)).value()
+    Some(wf.combine(ws, |a, b| a - b).div(ws).mul(volas_core::float::Wide::of(100.0)).value())
 }
 
 #[inline]

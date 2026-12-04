@@ -231,31 +231,131 @@ impl MaStage {
 
     /// Evaluate this stage's current output as a `Wide` value from its carried state,
     /// avoiding spurious `±inf` when an overshooting MA (DEMA/TEMA/T3) exceeds `f64::MAX`.
+    /// Returns `None` if `state` does not have this stage's admitted shape and domain.
     #[doc(hidden)]
     #[cold]
     #[inline(never)]
-    pub fn read_wide(&self, state: &[f64], plain: f64) -> volas_core::float::Wide {
+    pub fn read_wide(&self, state: &[f64], plain: f64) -> Option<volas_core::float::Wide> {
+        if !self.admits_state(state) {
+            return None;
+        }
+        Some(self.read_wide_admitted(state, plain))
+    }
+
+    fn read_wide_admitted(&self, state: &[f64], plain: f64) -> volas_core::float::Wide {
         use volas_core::float::Wide;
-        match self.kind {
-            MaKind::Recursive(RecursiveKind::Dema) if plain.is_infinite() => {
-                super::cascade::dema_wide_value(state[1], state[2])
-            }
-            MaKind::Recursive(RecursiveKind::Tema) if plain.is_infinite() => {
-                super::cascade::tema_wide_value(state[1], state[2], state[3])
-            }
-            MaKind::Recursive(RecursiveKind::T3) if plain.is_infinite() => {
-                super::cascade::t3_wide_value(self.period, 0.7, state[1..7].try_into().unwrap())
+        if !plain.is_infinite() {
+            return Wide::of(plain);
+        }
+        let MaKind::Recursive(kind) = self.kind else {
+            return Wide::of(plain);
+        };
+        if state[0] != kind.seed_len(self.period) as f64 {
+            return Wide::of(plain);
+        }
+        match (kind, state) {
+            (RecursiveKind::Dema, [_, e1, e2, ..]) => super::cascade::dema_wide_value(*e1, *e2),
+            (RecursiveKind::Tema, [_, e1, e2, e3, ..]) => super::cascade::tema_wide_value(*e1, *e2, *e3),
+            (RecursiveKind::T3, [_, e0, e1, e2, e3, e4, e5, ..]) => {
+                super::cascade::t3_wide_value(self.period, 0.7, &[*e0, *e1, *e2, *e3, *e4, *e5])
             }
             _ => Wide::of(plain),
         }
     }
 
-    /// Shift every price-valued word in a chained state by `2^shift`, keeping counts,
+    /// Evaluate a finite stage's current window average in `Wide` precision from its unit-scale
+    /// `ring` and the `2^shift`-lowered values stored in `wide_ring` for slots where `ring` holds `±inf`.
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn wide_finite_mean(
+        &self,
+        ring: &[f64],
+        wide_ring: &[f64],
+        shift: i32,
+    ) -> Option<volas_core::float::Wide> {
+        use volas_core::float::{Wide, WideSum};
+        let MaKind::Finite(kind) = self.kind else { return None; };
+        if ring.len() != self.period || wide_ring.len() != self.period {
+            return None;
+        }
+        let term = |k: usize| -> Option<Wide> {
+            let r = ring[k];
+            if r.is_nan() {
+                return None;
+            }
+            if r.is_infinite() {
+                let w = wide_ring[k];
+                if !w.is_finite() || w == 0.0 {
+                    return None;
+                }
+                Some(Wide::new(w, shift))
+            } else {
+                Some(Wide::of(r))
+            }
+        };
+        match kind {
+            FiniteKind::Sma => {
+                let mut sum = WideSum::default();
+                for k in 0..self.period {
+                    sum.add(term(k)?);
+                }
+                Some(sum.mean(self.period))
+            }
+            FiniteKind::Wma => {
+                let mut sum = WideSum::default();
+                for k in 0..self.period {
+                    sum.add_float_product(term(k)?, Wide::of((k + 1) as f64));
+                }
+                let denom = Wide::of(self.period as f64)
+                    .mul(Wide::of((self.period + 1) as f64))
+                    .mul(Wide::of(0.5));
+                Some(sum.mean(1).div(denom))
+            }
+            FiniteKind::Trima => {
+                let (a, b) = super::cascade::trima_windows(self.period);
+                let mut outer = WideSum::default();
+                for j in 0..b {
+                    let mut inner = WideSum::default();
+                    for k in 0..a {
+                        inner.add(term(j + k)?);
+                    }
+                    outer.add(inner.mean(a));
+                }
+                Some(outer.mean(b))
+            }
+        }
+    }
+
+    /// Whether every price-valued word in an admitted recursive stage's state lies strictly
+    /// below `limit`, so it can safely return to unit scale.
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn recursive_within_magnitude(&self, state: &[f64], limit: f64) -> bool {
+        let MaKind::Recursive(kind) = self.kind else { return false; };
+        if !self.admits_state(state) {
+            return false;
+        }
+        match kind {
+            RecursiveKind::Mama => {
+                let seed = RecursiveKind::Mama.seed_len(self.period);
+                let end = 1 + crate::raw::indicators::MAMA_STATE_LEN;
+                let kernel_ok = state[0] != seed as f64
+                    || crate::raw::indicators::hilbert::mama_within_magnitude(&state[1..end], limit);
+                kernel_ok && state[end..].iter().all(|w| w.abs() < limit)
+            }
+            _ => state[1..].iter().all(|w| w.abs() < limit),
+        }
+    }
+
+    /// Shift every price-valued word in a recursive stage's state by `2^shift`, keeping counts,
     /// positions, and dimensionless filter parameters unchanged.
     #[doc(hidden)]
     #[cold]
     #[inline(never)]
     pub fn scale_chained_state(&self, state: &[f64], shift: i32) -> Option<Vec<f64>> {
+        let MaKind::Recursive(kind) = self.kind else { return None; };
         if !self.admits_chained(state) {
             return None;
         }
@@ -266,17 +366,8 @@ impl MaStage {
             }
         };
         let own = self.state_len();
-        scale(&mut out[own..]);
-        match self.kind {
-            MaKind::Finite(FiniteKind::Sma) => scale(&mut out[..2]),
-            MaKind::Finite(FiniteKind::Wma) => scale(&mut out[..4]),
-            MaKind::Finite(FiniteKind::Trima) => {
-                let s = kernels::SMA_STATE;
-                scale(&mut out[..2]);
-                scale(&mut out[s..s + 2]);
-                scale(&mut out[2 * s..2 * s + 2]);
-            }
-            MaKind::Recursive(RecursiveKind::Mama) => {
+        match kind {
+            RecursiveKind::Mama => {
                 let seed = RecursiveKind::Mama.seed_len(self.period);
                 let seen = RecursiveKind::Mama.seen(self.period, out[0])?;
                 let end = 1 + crate::raw::indicators::MAMA_STATE_LEN;
@@ -285,7 +376,7 @@ impl MaStage {
                 }
                 scale(&mut out[end..own]);
             }
-            MaKind::Recursive(_) => scale(&mut out[1..own]),
+            _ => scale(&mut out[1..own]),
         }
         Some(out)
     }

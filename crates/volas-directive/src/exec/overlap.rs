@@ -123,7 +123,7 @@ pub(super) fn dispatch(
             let (fast, slow) = ((arg_usize(args, 0), mt), (arg_usize(args, 1), mt));
             let (f, s) = oscillator_mas(&data, fast, slow, ops.origin());
             if !ops.all_bounded() && (f.iter().any(|x| x.is_infinite()) || s.iter().any(|x| x.is_infinite())) {
-                return f64col(scaled_oscillator_diff(&data, fast, slow, ops.origin()));
+                return f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), name, sub, args, &mut ()));
             }
             f64col((0..data.len()).map(|i| f[i] - s[i]).collect())
         }
@@ -141,7 +141,7 @@ pub(super) fn dispatch(
             match sub {
                 None => {
                     if inf_leg {
-                        return f64col(scaled_oscillator_diff(&data, fast, slow, ops.origin()));
+                        return f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), name, sub, args, &mut ()));
                     }
                     f64col(line)
                 }
@@ -149,12 +149,12 @@ pub(super) fn dispatch(
                     let sig_spec = (arg_usize(args, 4), arg_usize(args, 5));
                     let hist = sub != Some("signal");
                     if inf_leg || (!ops.all_bounded() && line.iter().any(|x| x.is_infinite())) {
-                        return f64col(scaled_macdext(&data, fast, slow, sig_spec, hist, ops.origin()));
+                        return f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), name, sub, args, &mut ()));
                     }
                     // the MACD line warms up with NaN: not known complete
                     let signal = ma_typed(&line, sig_spec.0, sig_spec.1, false, ops.origin());
                     if !ops.all_bounded() && hist && signal.iter().any(|x| x.is_infinite()) {
-                        return f64col(scaled_macdext(&data, fast, slow, sig_spec, true, ops.origin()));
+                        return f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), name, sub, args, &mut ()));
                     }
                     if !hist {
                         f64col(signal)
@@ -206,7 +206,7 @@ pub(super) fn dispatch(
                 _ => {
                     let p2 = arg_usize(args, 2);
                     if !ops.all_bounded() && line.iter().any(|x| x.is_infinite()) {
-                        return f64col(scaled_dma_ama(&data, p0, p1, p2, ops.origin()));
+                        return f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), name, sub, args, &mut ()));
                     }
                     f64col(ma_typed(&line, p2, 0, false, ops.origin()))
                 }
@@ -421,60 +421,6 @@ pub(super) fn dispatch(
 fn oscillator_mas(data: &[f64], fast: (usize, usize), slow: (usize, usize), origin: usize) -> (Vec<f64>, Vec<f64>) {
     let ((fp, fm), (sp, sm)) = ind::oscillator_order(fast, slow);
     (ma_typed(data, fp, fm, true, origin), ma_typed(data, sp, sm, true, origin))
-}
-
-const COMPOSITE_DOWN: f64 = 1.0 / 1024.0;
-const COMPOSITE_UP: f64 = 1024.0;
-
-fn scale_finite(data: &[f64]) -> Vec<f64> {
-    data.iter().map(|&x| if x.is_finite() { x * COMPOSITE_DOWN } else { f64::NAN }).collect()
-}
-
-#[cold]
-#[inline(never)]
-fn scaled_oscillator_diff(
-    data: &[f64],
-    fast: (usize, usize),
-    slow: (usize, usize),
-    origin: usize,
-) -> Vec<f64> {
-    let scaled = scale_finite(data);
-    let (f, s) = oscillator_mas(&scaled, fast, slow, origin);
-    (0..data.len()).map(|i| (f[i] - s[i]) * COMPOSITE_UP).collect()
-}
-
-#[cold]
-#[inline(never)]
-fn scaled_macdext(
-    data: &[f64],
-    fast: (usize, usize),
-    slow: (usize, usize),
-    signal: (usize, usize),
-    histogram: bool,
-    origin: usize,
-) -> Vec<f64> {
-    let scaled = scale_finite(data);
-    let (f, s) = oscillator_mas(&scaled, fast, slow, origin);
-    let line: Vec<f64> = (0..data.len()).map(|i| f[i] - s[i]).collect();
-    let sig = ma_typed(&line, signal.0, signal.1, false, origin);
-    if histogram {
-        (0..line.len()).map(|i| (line[i] - sig[i]) * COMPOSITE_UP).collect()
-    } else {
-        sig.into_iter().map(|v| v * COMPOSITE_UP).collect()
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn scaled_dma_ama(data: &[f64], p0: usize, p1: usize, p2: usize, origin: usize) -> Vec<f64> {
-    let scaled = scale_finite(data);
-    let f = ma_typed(&scaled, p0, 0, true, origin);
-    let s = ma_typed(&scaled, p1, 0, true, origin);
-    let line: Vec<f64> = (0..data.len()).map(|i| f[i] - s[i]).collect();
-    ma_typed(&line, p2, 0, false, origin)
-        .into_iter()
-        .map(|v| v * COMPOSITE_UP)
-        .collect()
 }
 
 pub(crate) fn finite_ppo_in_place(

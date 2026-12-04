@@ -57,6 +57,12 @@ impl HilbertVar {
         self.prev_in_even = shift(self.prev_in_even);
     }
 
+    fn within(&self, limit: f64) -> bool {
+        self.odd.into_iter().chain(self.even)
+            .chain([self.prev_odd, self.prev_even, self.prev_in_odd, self.prev_in_even])
+            .all(|w| w.abs() < limit)
+    }
+
     /// Transform `input` for the current bar, updating this channel's state in
     /// place and returning its output (scaled by `adj_period`).
     #[inline]
@@ -308,6 +314,19 @@ impl HtCoreState {
             *word = scale(*word);
         }
         self.spread += change;
+    }
+
+    /// Whether every stored price-valued word in the core lies below `limit`.
+    pub(super) fn within_magnitude(&self, limit: f64) -> bool {
+        [self.wma.sub, self.wma.sum, self.wma.trailing, self.prev_i2, self.prev_q2,
+            self.i1_odd_prev3, self.i1_even_prev3, self.i1_odd_prev2, self.i1_even_prev2]
+            .into_iter().all(|w| w.abs() < limit)
+            && [&self.detrender, &self.q1v, &self.ji, &self.jq].into_iter().all(|c| c.within(limit))
+    }
+
+    /// Whether `self.spread + change` stays within the serialized scale domain.
+    pub(super) fn can_rescale_units(&self, change: i32) -> bool {
+        Self::decode_scale((self.spread + change) as f64, self.lowered as f64).is_some()
     }
 
     #[cold]
