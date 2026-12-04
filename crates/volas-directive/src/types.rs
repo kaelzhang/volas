@@ -346,6 +346,7 @@ pub struct Ast {
     resume_inputs: usize,
     working_buffers: usize,
     max_row_bytes: usize,
+    max_anchor_bytes: usize,
 }
 
 impl Ast {
@@ -355,7 +356,8 @@ impl Ast {
         let (resume_rows, resume_inputs) = crate::lookback::resume_rows(&continuation);
         let working_buffers = crate::exec_resume::working_buffers(&root, &continuation);
         let max_row_bytes = crate::exec_resume::max_row_bytes(&root, &continuation);
-        Self { root, continuation, resume_rows, resume_inputs, working_buffers, max_row_bytes }
+        let max_anchor_bytes = crate::exec_resume::max_anchor_bytes(&continuation);
+        Self { root, continuation, resume_rows, resume_inputs, working_buffers, max_row_bytes, max_anchor_bytes }
     }
 
     /// Read the validated root. A detached clone is not an executable directive.
@@ -375,6 +377,10 @@ impl Ast {
     /// Worst-case newly materialized bytes per row, precomputed at binding so
     /// admission avoids walking the AST on ordinary frames.
     pub(crate) fn max_row_bytes(&self) -> usize { self.max_row_bytes }
+
+    /// Worst-case bytes per periodic anchor (including warm-up tails and composition peaks),
+    /// precomputed at binding so admission stays O(1) on ordinary frames.
+    pub(crate) fn max_anchor_bytes(&self) -> usize { self.max_anchor_bytes }
 }
 
 impl PartialEq for Ast {

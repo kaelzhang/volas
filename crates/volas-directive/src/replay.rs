@@ -220,6 +220,21 @@ impl Replayed<'_> {
             }
             return Ok(Some(point));
         }
+        let done = from.as_ref().map_or(h.since, |cp| cp.at + 1);
+        let span_rows = at + 1 - done;
+        if deferred {
+            let plan = crate::exec_resume::anchor_plan::AnchorPlan::for_grid(h.node, at + 1 - h.since, spacing, 1, true);
+            plan.admit(crate::exec::working_bytes(h.node, span_rows), span_rows)?;
+        } else {
+            let first_anchor = (done / spacing + 1) * spacing - 1;
+            let stop_limit = at.min(last_row.saturating_sub(1));
+            if first_anchor <= stop_limit {
+                let count = (stop_limit - first_anchor) / spacing + 1;
+                let first_end = first_anchor + 1 - h.since;
+                let plan = crate::exec_resume::anchor_plan::AnchorPlan::for_grid(h.node, first_end, spacing, count, false);
+                plan.admit(crate::exec::working_bytes(h.node, span_rows), span_rows)?;
+            }
+        }
         loop {
             let done = from.as_ref().map_or(h.since, |cp| cp.at + 1); // the next row to replay
             let stop = if deferred { at } else { ((done / spacing + 1) * spacing - 1).min(at) };

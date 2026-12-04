@@ -11,7 +11,7 @@ fn short_passes(text: &str) {
         let df = DataFrame::new(names.iter().map(|s| s.to_string()).collect(), cols, None).unwrap();
         let ops = Operands::new(&df, cmd.series);
         let marks: Vec<_> = (1..n).collect();
-        if let Some(pass) = compute(&ops, &cmd, &marks).unwrap() {
+        if let Some(pass) = compute(&ops, &cmd, &marks, marks.len().saturating_mul(4)).unwrap() {
             let want = crate::exec::execute(&df, &node).unwrap().to_f64_vec().unwrap();
             assert_eq!(pass.values.len(), want.len());
             assert!(pass.values.iter().zip(want).all(|(a, b)| *a == b || a.is_nan() && b.is_nan()), "{text} n={n}");
@@ -54,8 +54,8 @@ fn marked_tail_publications_keep_only_complete_input_rings() {
     for reach in 0..=8 {
         let values = vec![3.0; 10];
         let mut points = volas_compute::pass::KernelPoints::default();
-        for end in 1..=10 { points.capture(end, |out| out.push(end as f64)); }
-        append_tail(&mut points, &values, reach);
+        for end in 1..=10 { points.try_capture(end, 1, |out| out.push(end as f64)).unwrap(); }
+        append_tail(&mut points, &values, reach).unwrap();
         for end in 1..=10 {
             let state = points.at(end);
             assert_eq!(state.is_some(), end >= reach);
@@ -105,7 +105,7 @@ fn batch_compute_and_recursive_pass_propagate_operand_memory_errors() {
         let bc = super::super::bound(cmd);
         let ops = Operands::new(&huge, bc.series);
         assert!(
-            matches!(compute(&ops, &bc, &[]), Err(volas_core::VolasError::Memory(_))),
+            matches!(compute(&ops, &bc, &[], 0), Err(volas_core::VolasError::Memory(_))),
             "{expr}: compute must propagate VolasError::Memory"
         );
     }

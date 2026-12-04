@@ -224,7 +224,7 @@ fn sma_pair_checked<S: crate::pass::StateSink, T>(terms: &[[f64; 2]], period: us
     let (left, right): (Vec<_>, Vec<_>) = terms.iter().map(|&[a, b]| (a, b)).unzip();
     let left = sma_internal_pass(&left, period, origin, &mut a);
     let right = sma_internal_pass(&right, period, origin, &mut b);
-    states.compose(left.len(), &[&a, &b], |_, _| {});
+    states.compose(left.len(), &[&a, &b], 0, |_, _| {});
     left.into_iter().zip(right).map(|(a, b)| project([a, b])).collect()
 }
 

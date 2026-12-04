@@ -35,16 +35,22 @@ impl RecursivePpo {
             return vec![f64::NAN; data.len()];
         }
         let (mut f, mut s) = (states.child(), states.child());
-        let Some(mut fast) = self.fast.pass(data, origin, &mut f) else { return vec![f64::NAN; data.len()]; };
-        let Some(slow) = self.slow.pass(data, origin, &mut s) else { return vec![f64::NAN; data.len()]; };
-        if data.iter().copied().any(near_decay)
-            || fast.iter().chain(&slow).copied().any(|x| near_decay(x) || x.is_infinite())
-        {
-            return self.wide_pass(data, origin, states);
-        }
-        states.compose(data.len(), &[&f, &s], |_, out| out.extend([0.0, 0.0]));
-        percent_oscillator_in_place(&mut fast, &slow, bounded);
-        fast
+        let out = (|| {
+            let mut fast = self.fast.pass(data, origin, &mut f)?;
+            let slow = self.slow.pass(data, origin, &mut s)?;
+            if data.iter().copied().any(near_decay)
+                || fast.iter().chain(&slow).copied().any(|x| near_decay(x) || x.is_infinite())
+            {
+                return Some(self.wide_pass(data, origin, states));
+            }
+            states.compose(data.len(), &[&f, &s], 2, |_, out| out.extend([0.0, 0.0]));
+            percent_oscillator_in_place(&mut fast, &slow, bounded);
+            Some(fast)
+        })();
+        out.unwrap_or_else(|| {
+            states.adopt_errors(&[&f, &s]);
+            vec![f64::NAN; data.len()]
+        })
     }
 
     #[cold]
@@ -54,7 +60,7 @@ impl RecursivePpo {
         let mut next = state.clone();
         data.iter().enumerate().map(|(row, &x)| {
             let value = self.step(x, origin + row, &state, &mut next).unwrap_or(f64::NAN);
-            states.record(row, data.len(), |out| out.extend_from_slice(&next));
+            states.record_sized(row, data.len(), next.len(), |out| out.extend_from_slice(&next));
             std::mem::swap(&mut state, &mut next);
             value
         }).collect()

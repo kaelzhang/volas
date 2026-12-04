@@ -154,21 +154,8 @@ fn tail(values: &[f64], end: usize, l: usize) -> impl Iterator<Item = f64> + '_ 
 }
 
 /// Append one node's state and its last `l` values (of rows before `end`) to `chain`.
-fn keep(chain: &mut Vec<f64>, state: &[f64], values: &[f64], end: usize, l: usize) {
-    super::state::push_chain(chain, state, tail(values, end, l));
-}
-
-/// The full computation of the chained `node` over `df`, with its chain as of the last
-/// row and the one before (see the module docs): each `None` while a node has no state
-/// as of that row (still in its warm-up), independently of the other.
-pub(super) fn with_states(df: &DataFrame, node: &Ast) -> volas_core::Result<super::states::WithStates> {
-    let (column, state, before, _) = with_anchors(df, node)?;
-    Ok((column, state, before))
-}
-
-pub(super) fn with_anchors(df: &DataFrame, node: &Ast) -> volas_core::Result<super::states::WithAnchors> {
-    let marks = super::states::admit_and_marks(df, node, !super::prefix::requires_prefix_checkpoint(node))?;
-    with_marked(df, node, &marks)
+fn keep(chain: &mut Vec<f64>, state: &[f64], values: &[f64], end: usize, l: usize) -> volas_core::Result<()> {
+    super::state::try_push_chain(chain, state, l, tail(values, end, l))
 }
 
 pub(super) fn with_marked(df: &DataFrame, node: &Ast, marks: &[usize]) -> volas_core::Result<super::states::WithAnchors> {
@@ -176,7 +163,7 @@ pub(super) fn with_marked(df: &DataFrame, node: &Ast, marks: &[usize]) -> volas_
 }
 
 fn evaluate(df: &DataFrame, node: &Ast, marks: &[usize], seal: bool) -> volas_core::Result<super::states::WithAnchors> {
-    super::states::admit_execution(df.into(), node, marks.len())?;
+    super::states::admit_marked(df.into(), node, marks)?;
     let plan = chain_plan(node);
     let h = df.height();
     let l = h.min(plan.span);
@@ -184,8 +171,8 @@ fn evaluate(df: &DataFrame, node: &Ast, marks: &[usize], seal: bool) -> volas_co
     let mut slots = Vec::with_capacity(plan.nodes.len());
     let mut after = Some(vec![l as f64]);
     let mut before = (prior_l != 0).then(|| vec![prior_l as f64]);
-    let mut points = super::state::FramedPoints::try_with_capacity(marks.len(), 1)?;
-    for &end in marks { points.push(end, &[end.min(plan.span) as f64]); }
+    let mut points = super::state::FramedPoints::try_with_capacity(marks.len(), marks.len(), 1)?;
+    for &end in marks { points.push(end, &[end.min(plan.span) as f64])?; }
     for own in &plan.nodes {
         let frame = Frame::with_slots(df, &slots);
         let (col, mut a, b, snapshots) = super::states::execute_marked(frame, own, marks)?;
@@ -193,36 +180,55 @@ fn evaluate(df: &DataFrame, node: &Ast, marks: &[usize], seal: bool) -> volas_co
             a = super::prefix::seal(frame, own, h);
         }
         let values = into_f64(col)?;
-        after = after.zip(a.clone()).map(|(mut chain, a)| {
-            keep(&mut chain, &a, &values, h, l);
-            chain
-        });
-        before = before.zip(b.clone()).map(|(mut chain, b)| {
-            keep(&mut chain, &b, &values, h.saturating_sub(1), prior_l);
-            chain
-        });
+        after = match after.zip(a.clone()) {
+            Some((mut chain, a)) => { keep(&mut chain, &a, &values, h, l)?; Some(chain) }
+            None => None,
+        };
+        before = match before.zip(b.clone()) {
+            Some((mut chain, b)) => { keep(&mut chain, &b, &values, h.saturating_sub(1), prior_l)?; Some(chain) }
+            None => None,
+        };
+        let mut planned_words = 0usize;
         let mut snapshot_at = 0;
-        points.try_transform(|end, chain, words| {
+        for (end, chain) in points.iter() {
             let state = if end == h - 1 { b.as_deref() }
                 else {
                     while snapshots.get(snapshot_at).is_some_and(|(at, _)| *at < end) { snapshot_at += 1; }
                     snapshots.get(snapshot_at).filter(|(at, _)| *at == end).map(|(_, state)| &**state)
                 };
             if let Some(state) = state {
+                planned_words = planned_words
+                    .saturating_add(chain.len())
+                    .saturating_add(1)
+                    .saturating_add(state.len())
+                    .saturating_add(end.min(plan.span));
+            }
+        }
+        let mut snapshot_at = 0;
+        points.try_transform(planned_words, |end, chain, words| {
+            let state = if end == h - 1 { b.as_deref() }
+                else {
+                    while snapshots.get(snapshot_at).is_some_and(|(at, _)| *at < end) { snapshot_at += 1; }
+                    snapshots.get(snapshot_at).filter(|(at, _)| *at == end).map(|(_, state)| &**state)
+                };
+            if let Some(state) = state {
+                let total = words.len().saturating_add(chain.len());
+                volas_core::admit_storage::<f64>(total, "checkpoint snapshots")?;
+                volas_core::reserve_row_storage(total, "checkpoint snapshots", |_| words.try_reserve(chain.len()))?;
                 words.extend_from_slice(chain);
-                keep(words, state, &values, end, end.min(plan.span));
-                true
-            } else { false }
+                keep(words, state, &values, end, end.min(plan.span))?;
+                Ok(true)
+            } else { Ok(false) }
         })?;
         slots.push(Column::f64(values));
     }
     let top = crate::exec::execute_node(Frame::with_slots(df, &slots), &plan.top)?;
-    Ok((top, after, before, points.finish()))
+    Ok((top, after, before, points.finish()?))
 }
 
 /// The chain of `node` as of `df`'s row `end - 1`.
 pub(super) fn capture(df: &DataFrame, node: &Ast, end: usize) -> Option<Vec<f64>> {
-    with_states(&df.slice_data(0, end.min(df.height())).ok()?, node).ok()?.1
+    with_marked(&df.slice_data(0, end.min(df.height())).ok()?, node, &[]).ok()?.1
 }
 
 pub(super) fn seal(df: &DataFrame, node: &Ast, end: usize) -> Option<Vec<f64>> {
@@ -237,7 +243,7 @@ pub(super) fn live(node: &Ast, words: &[f64]) -> Option<Vec<f64>> {
     for own in &plan.nodes {
         let (state, ring) = super::state::chain_node(words, &mut at, span)?;
         let state = super::prefix::live(own, state.to_vec())?;
-        super::state::push_chain(&mut live, &state, ring.iter().copied());
+        super::state::try_push_chain(&mut live, &state, ring.len(), ring.iter().copied()).ok()?;
     }
     (at == words.len()).then_some(live)
 }
@@ -278,7 +284,7 @@ pub(super) fn resume(
         let mut values = volas_core::reserve_rows(total, "chain resume values").ok()?;
         values.extend_from_slice(&ring[l - held..]);
         values.extend(into_f64(col).ok()?);
-        super::state::push_chain(&mut next, &state, ring.iter().copied().chain(values[held..].iter().copied()).skip(l + new - next_l));
+        super::state::try_push_chain(&mut next, &state, next_l, ring.iter().copied().chain(values[held..].iter().copied()).skip(l + new - next_l)).ok()?;
         slots.push(Column::f64(values));
     }
     if at != chain.len() {

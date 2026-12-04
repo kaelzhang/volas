@@ -170,7 +170,7 @@ pub fn cmf_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close
     let (sum_mfv, flow_finite) = if flow_finite { (sum_mfv, flow_finite) } else {
         cmf_recover_flows([high, low, close, volume], n, origin, &mut mfv, &mut a)
     };
-    states.compose(close.len(), &[&a, &b], |_, _| {});
+    states.compose(close.len(), &[&a, &b], 0, |_, _| {});
     // Both sum passes know whether every window's sum stayed finite: only where one
     // did not can a window of finite rows have carried its sum past the range.
     if volume_finite && flow_finite {
@@ -324,7 +324,7 @@ pub fn kst_pass_with<S: crate::pass::StateSink>(close: &[f64], origin: usize, co
         values
     };
     let [r1, r2, r3, r4] = KST_LEGS.map(leg);
-    states.compose(close.len(), &stages.iter().collect::<Vec<_>>(), |_, _| {});
+    states.compose(close.len(), &stages.iter().collect::<Vec<_>>(), 0, |_, _| {});
     let first = close.len().min(KST_FIRST);
     let mut out = Vec::with_capacity(close.len());
     out.resize(first, f64::NAN);

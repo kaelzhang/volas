@@ -274,9 +274,9 @@ impl Mavp {
     /// The state after every row of `real` (row 0 at absolute position `origin`).
     pub(super) fn state(&self, real: &[f64], periods: &[f64], origin: usize) -> Option<Vec<f64>> {
         if !self.recursive() {
-            return Some(self.finite_pass(real, periods, origin, &[])?.after);
+            return Some(self.finite_pass(real, periods, origin, &[]).ok()??.after);
         }
-        Some(self.recursive_pass(real, periods, origin, &[])?.after)
+        Some(self.recursive_pass(real, periods, origin, &[]).ok()??.after)
     }
 
     pub(super) fn seal(&self, real: &[f64], periods: &[f64]) -> Option<Vec<f64>> {
@@ -328,7 +328,7 @@ impl Mavp {
         let mut requests = Vec::with_capacity(seen);
         requests.resize(history.len(), 0.0);
         requests.extend_from_slice(periods);
-        let pass = self.recursive_pass(&real, &requests, 0, &[])?;
+        let pass = self.recursive_pass(&real, &requests, 0, &[]).ok()??;
         let next = match mode {
             super::prefix::Use::Preserve => self.advance_boundary(&real, &requests, None)?,
             super::prefix::Use::Values => pass.after,
@@ -358,7 +358,7 @@ impl Mavp {
         let old = prior.map_or(&[][..], |layout| layout.entries);
         let mut selected = vec![false; lanes];
         for p in self.requested(prior_seen, periods) { selected[p - range.start()] = true; }
-        let mut kernels = vec![0.0; width * lanes];
+        let mut kernels = volas_core::repeat_rows(0.0, width.checked_mul(lanes)?, "mavp boundary").ok()?;
         if seen > self.lookback {
             let seeded = prior_seen > self.lookback;
             if seeded {
@@ -379,7 +379,8 @@ impl Mavp {
             stage.advance_periods(*range.start(), input, seeded.then_some(held), &mut kernels)?;
         }
 
-        let mut out = Vec::with_capacity(HEADER + tail + stride * lanes);
+        let out_cap = HEADER.checked_add(tail)?.checked_add(stride.checked_mul(lanes)?)?;
+        let mut out = volas_core::reserve_rows(out_cap, "mavp boundary").ok()?;
         out.extend([seen as f64, tail as f64]);
         let left = tail.saturating_sub(real.len());
         if prior.is_some() { out.extend_from_slice(&history[tail - left..]); }
@@ -422,17 +423,18 @@ impl Mavp {
     }
 
     /// The batch kernel publishes compact snapshots for the requested live stages.
-    fn recursive_pass(&self, real: &[f64], periods: &[f64], origin: usize, marks: &[usize]) -> Option<KernelPass> {
+    fn recursive_pass(&self, real: &[f64], periods: &[f64], origin: usize, marks: &[usize]) -> volas_core::Result<Option<KernelPass>> {
         let n = real.len();
         let mut selected = self.selection(periods);
-        let mut values = vec![f64::NAN; n];
+        let mut values = volas_core::repeat_rows(f64::NAN, n, "directive output values")?;
         if let Some(rows) = selected.remove(&1) {
             for row in rows { values[row] = real[row] + 0.0; }
         }
         let tail = selected.last_key_value().map_or(0, |(&period, _)| self.stage(period).carried_inputs());
         let head = |end, words: &mut Vec<f64>| Self::header(real, end, tail, words);
-        let mut points = KernelPoints::with_capacity(marks.len());
-        for &end in marks { points.capture(end, |words| head(end, words)); }
+        let head_width = HEADER.saturating_add(tail);
+        let mut points = KernelPoints::try_with_capacity(marks.len(), marks.len().saturating_mul(head_width))?;
+        for &end in marks { points.try_capture(end, head_width, |words| head(end, words))?; }
         let (mut after, mut before) = (Vec::new(), Vec::new());
         head(n, &mut after);
         head(n.saturating_sub(1), &mut before);
@@ -441,9 +443,11 @@ impl Mavp {
             let stage = self.stage(period);
             let start = self.start(stage);
             let own = Self::own_len(stage);
-            let own_marks = marks.iter().filter_map(|&end| end.checked_sub(start).filter(|&end| end > 0)).collect();
-            let mut states = States::with_marks(own_marks);
-            let values = stage.pass(real.get(start..).unwrap_or_default(), origin + start, &mut states)?;
+            let own_marks: Vec<_> = marks.iter().filter_map(|&end| end.checked_sub(start).filter(|&end| end > 0)).collect();
+            let mut states = States::try_with_marks(own_marks, marks.len().saturating_mul(stage.state_len()))?;
+            let values = stage.pass(real.get(start..).unwrap_or_default(), origin + start, &mut states);
+            states.take_error()?;
+            let Some(values) = values else { return Ok(None); };
             let zero = vec![0.0; own];
             let first = rows.first().copied().unwrap_or(usize::MAX);
             let push = |end, words: Option<&[f64]>, out: &mut Vec<f64>| {
@@ -455,27 +459,29 @@ impl Mavp {
             push(n, states.after.as_deref(), &mut result.after);
             push(n.saturating_sub(1), states.before.as_deref(), &mut result.before);
             let mut cursor = states.points.cursor();
-            result.points.transform(|end, state, out| {
+            let planned = result.points.words_len().saturating_add(result.points.len().saturating_mul(1 + own));
+            result.points.try_transform(planned, |end, state, out| {
                 out.extend_from_slice(state);
                 let words = if end == n { states.after.as_deref() }
                     else if end + 1 == n { states.before.as_deref() }
                     else { end.checked_sub(start).and_then(|k| cursor.seek(k)) };
                 push(end, words, out);
                 true
-            });
+            })?;
             for row in rows { result.values[row] = values[row - start]; }
         }
         self.trim_tail(&mut result.after, tail);
         self.trim_tail(&mut result.before, tail);
-        result.points.transform(|_, state, out| {
+        let trim_words = result.points.words_len();
+        result.points.try_transform(trim_words, |_, state, out| {
             let stride = 1 + Self::own_len(self.stage(self.hi));
             let keep = state[HEADER + tail..].chunks_exact(stride).last()
                 .map_or(0, |entry| self.stage(entry[0].abs() as usize).carried_inputs());
             out.extend([state[0], keep as f64]);
             out.extend_from_slice(&state[HEADER + tail - keep..]);
             true
-        });
-        Some(result)
+        })?;
+        Ok(Some(result))
     }
 
     fn trim_tail(&self, words: &mut Vec<f64>, old_tail: usize) {
@@ -529,7 +535,7 @@ impl Mavp {
         })
     }
 
-    pub(super) fn pass(&self, real: &[f64], periods: &[f64], origin: usize, marks: &[usize]) -> Option<KernelPass> {
+    pub(super) fn pass(&self, real: &[f64], periods: &[f64], origin: usize, marks: &[usize]) -> volas_core::Result<Option<KernelPass>> {
         if self.recursive() {
             self.recursive_pass(real, periods, origin, marks)
         } else {
@@ -537,28 +543,33 @@ impl Mavp {
         }
     }
 
-    fn finite_pass(&self, real: &[f64], periods: &[f64], origin: usize, marks: &[usize]) -> Option<KernelPass> {
+    fn finite_pass(&self, real: &[f64], periods: &[f64], origin: usize, marks: &[usize]) -> volas_core::Result<Option<KernelPass>> {
         let n = real.len();
-        let width = MaStage::new(self.hi, self.matype)?.state_len();
-        let mut points = KernelPoints::with_capacity(marks.len());
+        let Some(width) = MaStage::new(self.hi, self.matype).map(|s| s.state_len()) else { return Ok(None); };
+        let Some(before_row) = n.checked_sub(1) else { return Ok(None); };
+        let mut points = KernelPoints::try_with_capacity(marks.len(), marks.len())?;
         for &end in marks {
-            points.capture(end, |words| words.push(end as f64));
+            points.try_capture(end, 1, |words| words.push(end as f64))?;
         }
         let mut result = KernelPass {
-            values: vec![f64::NAN; n], after: vec![n as f64],
-            before: vec![n.checked_sub(1)? as f64], points,
+            values: volas_core::repeat_rows(f64::NAN, n, "directive output values")?,
+            after: vec![n as f64],
+            before: vec![before_row as f64],
+            points,
         };
         for (period, rows) in self.selection(periods) {
-            let stage = MaStage::new(period, self.matype)?;
-            let start = self.lookback.checked_sub(stage.lookback())?;
+            let Some(stage) = MaStage::new(period, self.matype) else { return Ok(None); };
+            let Some(start) = self.lookback.checked_sub(stage.lookback()) else { return Ok(None); };
             let selected_end = |end| {
                 rows.partition_point(|&row| row < end).checked_sub(1).map(|i| rows[i] + 1)
             };
-            let mut own_marks: Vec<_> = marks.iter().copied().chain([n - 1, n])
+            let mut own_marks: Vec<_> = marks.iter().copied().chain([before_row, n])
                 .filter_map(selected_end).map(|end| end - start).collect();
             own_marks.dedup();
-            let mut states = States::with_marks(own_marks);
-            let values = stage.pass(real.get(start..)?, origin + start, &mut states)?;
+            let mut states = States::try_with_marks(own_marks, marks.len().saturating_mul(width))?;
+            let values = real.get(start..).and_then(|slice| stage.pass(slice, origin + start, &mut states));
+            states.take_error()?;
+            let Some(values) = values else { return Ok(None); };
             let publish = |end, out: &mut Vec<f64>| {
                 let Some(end) = selected_end(end) else { return Some(()); };
                 let words = if end == n { states.after.as_deref() }
@@ -567,17 +578,17 @@ impl Mavp {
                 Self::push_finite(out, period, end, width, words);
                 Some(())
             };
-            publish(n, &mut result.after)?;
-            publish(n - 1, &mut result.before)?;
-            result.points.transform(|end, state, out| {
+            if publish(n, &mut result.after).is_none() || publish(before_row, &mut result.before).is_none() { return Ok(None); }
+            let planned = result.points.words_len().saturating_add(result.points.len().saturating_mul(width + 2));
+            result.points.try_transform(planned, |end, state, out| {
                 out.extend_from_slice(state);
                 publish(end, out).is_some()
-            });
+            })?;
             for row in rows {
                 result.values[row] = values[row - start];
             }
         }
-        Some(result)
+        Ok(Some(result))
     }
 
     fn push_finite(out: &mut Vec<f64>, period: usize, end: usize, width: usize, words: &[f64]) {
@@ -687,7 +698,7 @@ mod tests {
         let mut periods = vec![2.0; real.len()];
         let from = real.len() - 2;
         periods[from + 1] = 3.0;
-        let state = mavp.pass(&real[..from], &periods[..from], 0, &[]).unwrap().after;
+        let state = mavp.pass(&real[..from], &periods[..from], 0, &[]).unwrap().unwrap().after;
         let mut out = vec![-0.0, 42.0];
         assert!(mavp.resume(&real, &periods, (0, 0), &state, from, &mut out).is_none());
         assert_eq!(out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), [(-0.0_f64).to_bits(), 42.0_f64.to_bits()]);
@@ -701,7 +712,7 @@ mod tests {
         periods[5] = 3.0;
         let from = real.len() - 2;
         periods[from + 1] = 3.0;
-        let mut state = mavp.pass(&real[..from], &periods[..from], 0, &[]).unwrap().after;
+        let mut state = mavp.pass(&real[..from], &periods[..from], 0, &[]).unwrap().unwrap().after;
         let stride = 2 + mavp.stage(3).state_len();
         state[2 + stride] = real.len() as f64;
         let mut out = vec![-0.0, 42.0];
@@ -717,7 +728,7 @@ mod tests {
         let mut periods = vec![2.0; real.len()];
         periods[16] = 7.0;
         periods[23] = 5.0;
-        let pass = mavp.pass(&real, &periods, 10, &[12, 17]).unwrap();
+        let pass = mavp.pass(&real, &periods, 10, &[12, 17]).unwrap().unwrap();
         let stage = mavp.stage(10);
         assert_eq!(stage.carried_inputs(), 0);
         let width = 2 + stage.state_len();
@@ -743,7 +754,7 @@ mod tests {
             let real: Vec<_> = (0..180).map(f64::from).collect();
             let mut periods = vec![2.0; real.len()];
             periods[160] = 7.0;
-            let pass = mavp.pass(&real, &periods, 0, &[150, 161]).unwrap();
+            let pass = mavp.pass(&real, &periods, 0, &[150, 161]).unwrap().unwrap();
             let stride = mavp.recursive_layout(&pass.after).unwrap().stride;
             let early = pass.points.at(150).unwrap();
             assert_eq!(early.len(), HEADER + mavp.stage(2).carried_inputs() + stride);
@@ -838,7 +849,7 @@ mod tests {
         let mavp = Mavp::new(&[2, 10, 0].map(ArgValue::Usize));
         let real: Vec<_> = (1..=24).map(f64::from).collect();
         let periods = vec![2.0; real.len()];
-        let pass = mavp.pass(&real, &periods, 0, &[12]).unwrap();
+        let pass = mavp.pass(&real, &periods, 0, &[12]).unwrap().unwrap();
         let own = pass.points.at(12).unwrap();
         assert!(mavp.admits(own) && mavp.resume(&real, &periods, (0, 0), own, 12, &mut Vec::new()).is_some());
         for (at, word) in [(1, f64::NAN), (1, -5.0), (1, 1.5), (1, 11.0), (2, f64::NAN), (2, -1.0)] {
@@ -858,7 +869,7 @@ mod tests {
         let mavp = Mavp::new(&[2, 6, 5].map(ArgValue::Usize));
         let real: Vec<f64> = (10..22).map(f64::from).collect();
         let periods = vec![5.0; real.len()];
-        let own = mavp.pass(&real[..11], &periods[..11], 0, &[]).unwrap().after;
+        let own = mavp.pass(&real[..11], &periods[..11], 0, &[]).unwrap().unwrap().after;
         assert_eq!(own[1], 5.0);
 
         // `lookback = 5`, `stage.lookback() = 4`, so `start(stage) = 1`.
@@ -922,7 +933,7 @@ mod tests {
             for (lo, hi) in [(1, 1), (1, 30), (2, 30), (7, 7), (3, 2)] {
                 let mavp = Mavp::new(&[lo, hi, matype].map(ArgValue::Usize));
                 let periods: Vec<_> = real.iter().map(|&x| x % 30.0 + 1.0).collect();
-                let pass = mavp.pass(&real, &periods, 0, &[]).unwrap();
+                let pass = mavp.pass(&real, &periods, 0, &[]).unwrap().unwrap();
                 let requested = mavp.selection(&periods).len();
                 let width = if mavp.recursive() {
                     let stage = mavp.stage(hi);

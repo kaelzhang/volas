@@ -304,7 +304,7 @@ fn trima_composed<S: crate::pass::StateSink>(data: &[f64], period: usize, origin
         let mut lag_state = states.child();
         let delayed: Vec<f64> = (0..data.len()).map(|j| trima_delayed(j, b - 1, |k| data[k])).collect();
         let _ = kernels::sma_slid_pass(&delayed, a, origin, &mut lag_state);
-        states.compose(data.len(), &[&inner_state, &outer_state, &lag_state], |_, _| {});
+        states.compose(data.len(), &[&inner_state, &outer_state, &lag_state], 0, |_, _| {});
     }
     out
 }

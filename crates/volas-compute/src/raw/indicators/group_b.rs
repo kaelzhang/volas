@@ -240,13 +240,13 @@ pub fn vr_pass_with<S: crate::pass::StateSink>(close: &[f64], volume: &[f64], n:
     }) {
         // No flat-close flow: the third sum is exactly zero, including at the
         // published checkpoints. The other two means supply the warm-up NaNs.
-        states.compose(len, &[&a, &b], |end, out| kernels::sma_append_zero_state(out, n, origin, end, 1));
+        states.compose(len, &[&a, &b], kernels::SMA_STATE, |end, out| kernels::sma_append_zero_state(out, n, origin, end, 1));
         for (i, (u, d)) in muv.iter_mut().zip(mdv).enumerate() {
             *u = vr_read([*u, d, 0.0], scale, n, i, close, volume);
         }
     } else {
         let mpv = kernels::sma_internal_pass(&pv, n, origin, &mut c);
-        states.compose(len, &[&a, &b, &c], |_, _| {});
+        states.compose(len, &[&a, &b, &c], 0, |_, _| {});
         for (i, ((u, d), p)) in muv.iter_mut().zip(mdv).zip(mpv).enumerate() {
             *u = vr_read([*u, d, p], scale, n, i, close, volume);
         }
@@ -362,7 +362,7 @@ pub fn dkx_ma_pass<S: crate::pass::StateSink>(open: &[f64], high: &[f64], low: &
     let (mut a, mut b) = (states.child(), states.child());
     let line = dkx_pass(open, high, low, close, origin, &mut a);
     let values = kernels::sma_pass(&line, m, origin, &mut b);
-    states.compose(close.len(), &[&a, &b], |end, out| crate::guard::append_ring(out, &line, end, m));
+    states.compose(close.len(), &[&a, &b], m, |end, out| crate::guard::append_ring(out, &line, end, m));
     values
 }
 
