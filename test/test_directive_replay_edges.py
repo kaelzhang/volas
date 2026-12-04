@@ -421,3 +421,47 @@ def test_zero_origin_raw_warmup_checkpoint_guards_inexact_int64_writes():
     assert pickle.loads(pickle.dumps(tfr_batch)).equals(tfr_batch)
 
 
+def test_windowed_compaction_many_recursive_columns_and_mixed_raw_guard():
+    import pickle
+
+    # Many warmed pure-state recursive indicators compact across multiple cycles identically to unbounded.
+    directives = [f'ema:2@(close+{i})' for i in range(32)]
+    seed = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    appends = [9.0 + i for i in range(12)]
+    win = DataFrame({'close': seed}, window=1, max_lookback=directives)
+    unbounded = DataFrame({'close': seed})
+    for d in directives:
+        unbounded[d]
+    origin_before = _state(win)['origin']
+    for val in appends:
+        win.append({'close': val})
+        win.fulfill()
+        unbounded.append({'close': val})
+        unbounded.fulfill()
+    snap = _state(win)
+    assert snap['origin'] > origin_before
+    assert len(snap['computed']) == 32
+    assert all(c['checkpoint'] is not None and c['checkpoint']['raw_rows'] == 0 for c in snap['computed'])
+    for d in directives:
+        assert_exact(win[d].to_numpy(), unbounded[d].to_numpy()[-1:])
+
+    # Mixed raw warm-up + pure-state checkpoints: removing the pure-state column keeps the raw guard,
+    # while dropping the last raw-checkpointed column releases it (also across copy and pickle).
+    inexact = (1 << 53) + 1
+    src = DataFrame({'close': list(range(1, 581))})
+    src['ema:3+wma:600']
+    src['ema:2']
+    mixed = src.iloc[550:].copy()
+    restored = pickle.loads(pickle.dumps(mixed))
+    for frame in (mixed, restored):
+        no_ema = frame.drop(['ema:2'], axis=1)
+        with pytest.raises(TypeError, match='checkpoint'):
+            no_ema['close'] = ['bad'] * 30
+        # Clearing the remaining raw-checkpointed column releases the raw-checkpoint guard,
+        # while the frame keeps its lead for non-raw columns (drop all cached columns to clear both).
+        plain = no_ema.drop(['ema:3+wma:600'], axis=1)
+        plain.append(DataFrame({'close': [inexact]}, index=[580]))
+        assert plain['close'].to_list()[-1] == inexact
+
+
+

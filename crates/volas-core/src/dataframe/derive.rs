@@ -99,7 +99,7 @@ impl DataFrame {
             origin,
             stale_by: STALE_BY_APPEND,
             lead: None,
-            has_raw_checkpoints: false,
+            raw_checkpoints: 0,
         }
     }
 
@@ -194,8 +194,7 @@ impl DataFrame {
         };
         let mut df = self.same_schema(columns, self.index.slice(start, end), self.origin + start);
         df.stale_by = self.stale_by;
-        df.computed = computed;
-        df.note_raw_checkpoints();
+        df.replace_computed(computed);
         df.lead = match copied_lead {
             Some(lead) => Some(lead),
             None => self.lead_before(start, &df.computed)?,
@@ -246,8 +245,7 @@ impl DataFrame {
             Some(current) => *current = index,
             None => self.index = Arc::new(index),
         }
-        self.computed = computed;
-        self.note_raw_checkpoints();
+        self.replace_computed(computed);
         self.lead = lead;
         self.height = kept;
         self.origin += start;
@@ -478,7 +476,7 @@ impl DataFrame {
             origin: self.origin,
             stale_by: self.stale_by,
             lead: None,
-            has_raw_checkpoints: false,
+            raw_checkpoints: 0,
         };
         #[cfg(debug_assertions)]
         df.debug_check();
@@ -527,7 +525,8 @@ impl DataFrame {
             .map(|(_, n)| n.clone())
             .collect();
         let mut df = self.select(&keep)?;
-        df.computed = keep.iter().filter_map(|n| self.computed.get_key_value(n.as_str()).map(|(key, m)| (Arc::clone(key), m.forked(self.origin)))).collect();
+        let computed = keep.iter().filter_map(|n| self.computed.get_key_value(n.as_str()).map(|(key, m)| (Arc::clone(key), m.forked(self.origin)))).collect();
+        df.replace_computed(computed);
         df.note_computed();
         if !df.computed.is_empty() {
             df.lead = self.lead.as_ref().map(|l| l.over(&df));

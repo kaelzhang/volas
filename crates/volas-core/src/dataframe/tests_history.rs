@@ -537,3 +537,262 @@ fn zero_origin_raw_checkpoint_guards_cell_append_replace_and_fold_writes() {
     shifted.update_computed_tail("ema", 0, &Column::f64(vec![1.0, 2.0, 3.0])).unwrap();
     assert!(shifted.append(&incoming).is_ok());
 }
+
+#[test]
+fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
+    let reach = Reach { lookback: 2, resume: 0, continuation: 2, history: History::Carried };
+    let build_cached = |count: usize, origin: usize, height: usize| {
+        let mut names = Vec::with_capacity(count + 1);
+        let mut cols = Vec::with_capacity(count + 1);
+        names.push("x".into());
+        cols.push(Column::i64((0..height as i64).collect()));
+        for i in 0..count {
+            names.push(format!("c{i}"));
+            cols.push(Column::f64(vec![1.0; height]));
+        }
+        let mut df = DataFrame::new(names, cols, None).unwrap().with_origin(origin).unwrap();
+        for i in 0..count {
+            df.set_computed(&format!("c{i}"), std::sync::Arc::new(()), reach).unwrap();
+        }
+        df
+    };
+    let take_checks = || super::history::RAW_CHECKPOINT_CHECKS.with(|c| c.replace(0));
+
+    for count in [8usize, 16, 32] {
+        let (loop_limit, compact_limit) = (2 * count, 3 * count);
+        // 1. Compaction promoting pending state checkpoints (live EMA path).
+        let mut df = build_cached(count, 0, 6);
+        for i in 0..count {
+            let name = format!("c{i}");
+            df.set_computed_checkpoint(&name, Ok(Checkpoint::with_state(1, vec![1.0])));
+            df.set_computed_pending(&name, Some(Checkpoint::with_state(2, vec![2.0])));
+        }
+        take_checks();
+        for i in 0..count {
+            assert!(df.promote_computed_pending(&format!("c{i}"), 2));
+        }
+        let promote_checks = take_checks();
+        assert!(
+            promote_checks <= loop_limit,
+            "promote loop for {count} columns evaluated has_raw_rows {promote_checks} times (limit {loop_limit})",
+        );
+        df.compact_tail(3, &NoReplay).unwrap();
+        let compact_checks = promote_checks + take_checks();
+        assert!(
+            compact_checks <= compact_limit,
+            "compaction with pending promotion for {count} columns evaluated has_raw_rows {compact_checks} times (limit {compact_limit})",
+        );
+
+        // 2. Compaction replacing existing state checkpoints via set_computed_checkpoint.
+        let mut df_set = build_cached(count, 0, 6);
+        for i in 0..count {
+            df_set.set_computed_checkpoint(&format!("c{i}"), Ok(Checkpoint::with_state(1, vec![1.0])));
+        }
+        take_checks();
+        for i in 0..count {
+            df_set.set_computed_checkpoint(&format!("c{i}"), Ok(Checkpoint::with_state(2, vec![2.0])));
+        }
+        let replace_checks = take_checks();
+        assert!(
+            replace_checks <= loop_limit,
+            "set_computed_checkpoint replacement loop for {count} columns evaluated has_raw_rows {replace_checks} times (limit {loop_limit})",
+        );
+        df_set.compact_tail(3, &NoReplay).unwrap();
+        let set_compact_checks = replace_checks + take_checks();
+        assert!(
+            set_compact_checks <= compact_limit,
+            "compaction with set_computed_checkpoint for {count} columns evaluated has_raw_rows {set_compact_checks} times (limit {compact_limit})",
+        );
+
+        // 3. Initial checkpointing from None across all carried columns (checkpoint_carried_states path).
+        let mut df_init = build_cached(count, 0, 6);
+        take_checks();
+        for i in 0..count {
+            df_init.set_computed_checkpoint(&format!("c{i}"), Ok(Checkpoint::with_state(2, vec![2.0])));
+        }
+        let init_checks = take_checks();
+        assert!(
+            init_checks <= count,
+            "initial checkpoint loop for {count} columns evaluated has_raw_rows {init_checks} times (limit {count})",
+        );
+
+        // 4. Restarting one column's history from row 0 on a non-zero-origin frame clears its raw
+        // checkpoint in O(1) without rescanning the other state-checkpointed columns.
+        let shifted_seed = build_cached(count + 1, 2, 3);
+        let mut carried = shifted_seed.continuation();
+        for meta in &mut carried.computed {
+            meta.since = 0;
+            meta.checkpoint = Some(Checkpoint::with_state(1, vec![1.0]));
+        }
+        carried.computed[count].checkpoint = Some(Checkpoint::with_raw(
+            1,
+            2,
+            vec![("x".into(), Column::f64(vec![1.0, 2.0]))],
+        ));
+        let raw_name = format!("c{count}");
+        let mut shifted = DataFrame::new(shifted_seed.names().to_vec(), shifted_seed.columns().to_vec(), None)
+            .unwrap()
+            .with_continuation(carried, |_| Ok((std::sync::Arc::new(()), reach)), |_, _| true)
+            .unwrap();
+        take_checks();
+        shifted.update_computed_tail(&raw_name, 0, &Column::f64(vec![1.0, 2.0, 3.0])).unwrap();
+        let restart_checks = take_checks();
+        assert!(
+            restart_checks <= 1,
+            "restarting one column alongside {count} state checkpoints evaluated has_raw_rows {restart_checks} times (limit 1)",
+        );
+
+        // 5. Removing or overwriting one cached column adjusts raw count in O(1) without rescanning.
+        let mut df_inv = build_cached(count + 1, 0, 3);
+        for i in 0..count {
+            df_inv.set_computed_checkpoint(&format!("c{i}"), Ok(Checkpoint::with_state(1, vec![1.0])));
+        }
+        df_inv.set_computed_checkpoint(&raw_name, Ok(Checkpoint::with_raw(
+            1,
+            2,
+            vec![("x".into(), Column::f64(vec![1.0, 2.0]))],
+        )));
+        let mut df_col = df_inv.clone();
+        let mut df_rec = df_inv.clone();
+
+        take_checks();
+        df_inv.invalidate_computed_on_write(&raw_name);
+        let inv_checks = take_checks();
+        assert!(
+            inv_checks <= 1,
+            "invalidate_computed_on_write alongside {count} state checkpoints evaluated has_raw_rows {inv_checks} times (limit 1)",
+        );
+
+        take_checks();
+        df_col.set_column(&raw_name, Column::f64(vec![9.0; 3])).unwrap();
+        let col_checks = take_checks();
+        assert!(
+            col_checks <= 1,
+            "set_column alongside {count} state checkpoints evaluated has_raw_rows {col_checks} times (limit 1)",
+        );
+
+        take_checks();
+        df_rec.set_computed(&raw_name, std::sync::Arc::new(()), reach).unwrap();
+        let rec_checks = take_checks();
+        assert!(
+            rec_checks <= 1,
+            "set_computed overwrite alongside {count} state checkpoints evaluated has_raw_rows {rec_checks} times (limit 1)",
+        );
+    }
+}
+
+#[test]
+fn raw_checkpoint_count_tracks_every_transition_removal_copy_and_restore() {
+    let inexact = (1_i64 << 53) + 1;
+    let incoming = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![inexact])], None).unwrap();
+    let reach = Reach { lookback: 9, resume: 10, continuation: 9, history: History::Carried };
+    let raw_cp = || Checkpoint::with_raw(1, 2, vec![("x".into(), Column::f64(vec![1.0, 2.0]))]);
+    let state_cp = || Checkpoint::with_state(1, vec![1.0]);
+    let guarded = |frame: &DataFrame| matches!(frame.clone().append(&incoming), Err(VolasError::DType(_)));
+
+    let mut df = DataFrame::new(
+        vec!["x".into(), "a".into(), "b".into(), "s".into()],
+        vec![Column::i64(vec![1, 2, 3]), Column::f64(vec![0.0; 3]), Column::f64(vec![0.0; 3]), Column::f64(vec![0.0; 3])],
+        None,
+    ).unwrap();
+    for name in ["a", "b", "s"] {
+        df.set_computed(name, std::sync::Arc::new(()), reach).unwrap();
+    }
+    df.set_computed_checkpoint("s", Ok(state_cp()));
+    assert!(!guarded(&df));
+
+    // State -> raw (0 -> 1), pending state -> raw (1 -> 2), raw -> raw (2 -> 2).
+    df.set_computed_checkpoint("a", Ok(raw_cp()));
+    assert!(guarded(&df));
+    df.set_computed_pending("b", Some(raw_cp()));
+    assert!(df.promote_computed_pending("b", 1));
+    assert!(guarded(&df));
+    df.set_computed_checkpoint("a", Ok(raw_cp()));
+    assert!(guarded(&df));
+
+    // Raw -> state on one column leaves the second raw checkpoint active (2 -> 1).
+    df.set_computed_checkpoint("a", Ok(state_cp()));
+    assert!(guarded(&df));
+    // Clearing the last raw checkpoint via Err(None) or Err(Some) lifts the guard (1 -> 0).
+    let mut cleared_none = df.clone();
+    cleared_none.set_computed_checkpoint("b", Err(None));
+    assert!(!guarded(&cleared_none));
+    let mut cleared_err = df.clone();
+    cleared_err.set_computed_checkpoint("b", Err(Some(VolasError::Value("lost".into()))));
+    assert!(!guarded(&cleared_err));
+    // Original frame is unaffected by clearing the clones.
+    assert!(guarded(&df));
+
+    // Re-enable raw on "a" (now count = 2 across "a" and "b").
+    df.set_computed_checkpoint("a", Ok(raw_cp()));
+
+    // Clone, forming_fold_probe, and continuation round-trip all preserve the exact count.
+    let delta = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![(1_i64 << 53) - 2])], None).unwrap();
+    let mut probe = df.forming_fold_probe().unwrap();
+    assert!(matches!(
+        probe.check_forming_fold(0, &delta, 0, &[(0, 0, crate::CombineOp::Sum)]).unwrap().land(),
+        Err(VolasError::DType(_)),
+    ));
+    let carried = df.continuation();
+    let restored = DataFrame::new(df.names().to_vec(), df.columns().to_vec(), None)
+        .unwrap()
+        .with_continuation(carried, |_| Ok((std::sync::Arc::new(()), reach)), |_, _| true)
+        .unwrap();
+    assert!(guarded(&restored));
+
+    // drop_columns: dropping state column or one of two raw columns keeps guard; dropping the last lifts it.
+    let drop_s = df.drop_columns(&["s".into()]).unwrap();
+    assert!(guarded(&drop_s));
+    let drop_a = drop_s.drop_columns(&["a".into()]).unwrap();
+    assert!(guarded(&drop_a));
+    let drop_b = drop_a.drop_columns(&["b".into()]).unwrap();
+    assert!(!guarded(&drop_b));
+
+    // Removing raw columns via invalidate_computed_on_write, set_column, cell write, and set_computed overwrite.
+    let mut f_inv = df.clone();
+    f_inv.invalidate_computed_on_write("a");
+    assert!(guarded(&f_inv));
+    f_inv.invalidate_computed_on_write("b");
+    assert!(!guarded(&f_inv));
+
+    let mut f_col = df.clone();
+    f_col.set_column("a", Column::f64(vec![1.0; 3])).unwrap();
+    assert!(guarded(&f_col));
+    f_col.set_column("b", Column::f64(vec![1.0; 3])).unwrap();
+    assert!(!guarded(&f_col));
+
+    let mut f_cell = df.clone();
+    f_cell.write_one(1, &[0], &Column::f64(vec![5.0])).unwrap();
+    assert!(guarded(&f_cell));
+    f_cell.write_one(2, &[0], &Column::f64(vec![5.0])).unwrap();
+    assert!(!guarded(&f_cell));
+
+    let mut f_rec = df.clone();
+    f_rec.set_computed("a", std::sync::Arc::new(()), reach).unwrap();
+    assert!(guarded(&f_rec));
+    f_rec.set_computed("b", std::sync::Arc::new(()), reach).unwrap();
+    assert!(!guarded(&f_rec));
+
+    // Restarting history from row 0 on two raw columns lifts guard only after the second restarts.
+    let mut shifted_seed = DataFrame::new(
+        vec!["x".into(), "a".into(), "b".into()],
+        vec![Column::i64(vec![1, 2, 3]), Column::f64(vec![0.0; 3]), Column::f64(vec![0.0; 3])],
+        None,
+    ).unwrap().with_origin(2).unwrap();
+    shifted_seed.set_computed("a", std::sync::Arc::new(()), reach).unwrap();
+    shifted_seed.set_computed("b", std::sync::Arc::new(()), reach).unwrap();
+    let mut sc = shifted_seed.continuation();
+    for meta in &mut sc.computed {
+        meta.since = 0;
+        meta.checkpoint = Some(raw_cp());
+    }
+    let mut shifted = DataFrame::new(shifted_seed.names().to_vec(), shifted_seed.columns().to_vec(), None)
+        .unwrap()
+        .with_continuation(sc, |_| Ok((std::sync::Arc::new(()), reach)), |_, _| true)
+        .unwrap();
+    assert!(guarded(&shifted));
+    shifted.update_computed_tail("a", 0, &Column::f64(vec![1.0, 2.0, 3.0])).unwrap();
+    assert!(guarded(&shifted));
+    shifted.update_computed_tail("b", 0, &Column::f64(vec![1.0, 2.0, 3.0])).unwrap();
+    assert!(!guarded(&shifted));
+}

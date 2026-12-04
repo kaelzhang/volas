@@ -136,7 +136,7 @@ impl DataFrame {
             names: self.names.clone(), name_to_idx: self.name_to_idx.clone(),
             columns: self.columns.clone(), index: self.index.clone(), height: self.height,
             computed: Default::default(), first_computed: None, origin: 0,
-            stale_by: super::STALE_BY_APPEND, lead: None, has_raw_checkpoints: false,
+            stale_by: super::STALE_BY_APPEND, lead: None, raw_checkpoints: 0,
         }
     }
 
@@ -556,7 +556,7 @@ impl DataFrame {
         for (name, meta) in &mut probe.computed {
             meta.checkpoint.clone_from(&self.computed[name].checkpoint);
         }
-        probe.has_raw_checkpoints = self.has_raw_checkpoints;
+        probe.raw_checkpoints = self.raw_checkpoints;
         Ok(probe)
     }
 

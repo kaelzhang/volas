@@ -52,6 +52,11 @@ impl ComputedMeta {
         self.state.is_some() && self.last_valid(origin) == Some(self.state_at)
     }
 
+    #[inline]
+    pub(super) fn has_raw_checkpoint(&self) -> bool {
+        self.checkpoint.as_ref().is_some_and(|cp| cp.has_raw_rows())
+    }
+
     #[cold]
     #[inline(never)]
     fn restart_history(&mut self, origin: usize) {
@@ -107,7 +112,7 @@ fn write_cached_at(
     if let Some(meta) = meta {
         let valid = meta.valid_rows.max(end);
         if from == 0 && meta.since != origin {
-            cleared_raw_checkpoint = meta.checkpoint.as_ref().is_some_and(|cp| cp.has_raw_rows());
+            cleared_raw_checkpoint = meta.has_raw_checkpoint();
             meta.restart_history(origin);
             meta.note_written(column, origin, 0, valid);
         } else {
@@ -137,19 +142,39 @@ fn write_scalar_value(name: &str, col: &mut Column, row: usize, value: f64) -> R
 }
 
 impl DataFrame {
-    /// Re-derive `has_raw_checkpoints` from every cached column's checkpoint extent (`raw_rows`).
-    pub(super) fn note_raw_checkpoints(&mut self) {
-        self.has_raw_checkpoints = self
-            .computed
-            .values()
-            .any(|meta| meta.checkpoint.as_ref().is_some_and(|cp| cp.has_raw_rows()));
+    /// Adjust `raw_checkpoints` in O(1) when one cached column's checkpoint changes
+    /// between holding raw warm-up rows (`was_raw`) and not (`is_raw`).
+    #[inline]
+    pub(super) fn adjust_raw_checkpoints(&mut self, was_raw: bool, is_raw: bool) {
+        if was_raw != is_raw {
+            if is_raw {
+                self.raw_checkpoints += 1;
+            } else {
+                self.raw_checkpoints -= 1;
+            }
+        }
     }
 
-    /// Re-derive `first_computed` and `has_raw_checkpoints` after the set of cached columns changed.
+    /// Install a freshly built `computed` map and count its raw warm-up checkpoints
+    /// in one linear pass.
+    pub(super) fn replace_computed(
+        &mut self,
+        computed: crate::seeded_hash::SeededHashMap<Arc<str>, ComputedMeta>,
+    ) {
+        self.raw_checkpoints = computed.values().filter(|meta| meta.has_raw_checkpoint()).count();
+        self.computed = computed;
+    }
+
+    /// Re-derive `first_computed` and trim `lead` after the set of cached columns changed.
     pub(super) fn note_computed(&mut self) {
         self.first_computed = self.computed.keys().filter_map(|k| self.name_to_idx.get(k.as_ref()).copied()).min();
-        self.note_raw_checkpoints();
         self.retrim_lead();
+    }
+
+    /// Maintain derived cache metadata after removing one entry from `computed`.
+    pub(super) fn on_computed_removed(&mut self, removed: ComputedMeta) {
+        self.adjust_raw_checkpoints(removed.has_raw_checkpoint(), false);
+        self.note_computed();
     }
 
     /// Record that column `name` is a materialized result of `directive` (valid for all
@@ -166,7 +191,7 @@ impl DataFrame {
 
     /// The schema installer already decided and published the final column role.
     pub(super) fn record_computed(&mut self, name: &str, directive: Directive, reach: Reach) {
-        self.computed.insert(
+        if let Some(old) = self.computed.insert(
             Arc::from(name),
             ComputedMeta {
                 directive,
@@ -183,7 +208,9 @@ impl DataFrame {
                 lost: None,
                 first_present: None,
             },
-        );
+        ) {
+            self.adjust_raw_checkpoints(old.has_raw_checkpoint(), false);
+        }
         let (origin, height) = (self.origin, self.height);
         if let (Some(pos), Some(meta)) = (self.name_to_idx.get(name), self.computed.get_mut(name)) {
             meta.note_written(&self.columns[*pos], origin, 0, height);
@@ -440,7 +467,7 @@ impl DataFrame {
         WRITE_CURSOR_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
         let meta = self.computed.get_mut(name);
         if write_cached_at(name, meta, &mut self.columns[pos], (self.origin, self.height), (from, len), write)? {
-            self.note_raw_checkpoints();
+            self.adjust_raw_checkpoints(true, false);
         }
         #[cfg(debug_assertions)]
         self.debug_check();
@@ -504,16 +531,19 @@ impl DataFrame {
     pub(super) fn invalidate_computed_on_write_at(&mut self, col: usize) {
         // Only CellWrites::land calls this: its opaque plan has already
         // checked every column position and cannot change the schema's width.
-        let name = &self.names[col];
-        if self.computed.remove(name.as_str()).is_some() { Arc::make_mut(&mut self.names); }
-        self.note_computed();
+        if let Some(old) = self.computed.remove(self.names[col].as_str()) {
+            Arc::make_mut(&mut self.names);
+            self.on_computed_removed(old);
+        }
         self.stale_every_computed();
     }
 
     /// Name-based variant for the `df[name] = value` whole-column replace path.
     pub fn invalidate_computed_on_write(&mut self, written_name: &str) {
-        if self.computed.remove(written_name).is_some() { Arc::make_mut(&mut self.names); }
-        self.note_computed();
+        if let Some(old) = self.computed.remove(written_name) {
+            Arc::make_mut(&mut self.names);
+            self.on_computed_removed(old);
+        }
         self.stale_every_computed();
     }
 

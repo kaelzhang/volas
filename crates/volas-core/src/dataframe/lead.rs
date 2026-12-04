@@ -250,7 +250,7 @@ impl DataFrame {
         let own = wanted.min(start);
         let held = self.lead.as_ref().map_or(0, Lead::len);
         let older = (wanted - own).min(held);
-        let raw_older = if own + older < wanted {
+        let raw_older = if own + older < wanted && self.raw_checkpoints != 0 {
             self.raw_checkpoint_lead_rows(self.origin - held, wanted - own - older)
         } else {
             0
@@ -341,7 +341,7 @@ impl DataFrame {
     /// raw warm-up checkpoint, at any origin).
     #[inline]
     pub(super) fn has_retained_inputs(&self) -> bool {
-        self.lead.is_some() || self.has_raw_checkpoints
+        self.lead.is_some() || self.raw_checkpoints != 0
     }
 
     /// Validate incoming cells against the dtype they will share with the retained
@@ -408,6 +408,9 @@ impl DataFrame {
 
     /// A whole-column replacement must still join every retained raw checkpoint.
     pub(super) fn check_checkpoint_dtype(&self, name: &str, col: &Column) -> Result<()> {
+        if self.raw_checkpoints == 0 {
+            return Ok(());
+        }
         for (cached, held) in self.raw_checkpoint_inputs(name) {
             held.check_join_lossless(col).map_err(|error| checkpoint_dtype_error(name, cached, col.dtype(), error))?;
         }

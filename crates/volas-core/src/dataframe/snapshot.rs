@@ -231,13 +231,14 @@ impl DataFrame {
         }
         // A restored cache changes which columns a fold layout may write.
         if !computed.is_empty() { Arc::make_mut(&mut self.names); }
+        let mut restored = crate::seeded_hash::SeededHashMap::with_capacity_and_hasher(computed.len(), Default::default());
         for (column, (directive, reach)) in computed.into_iter().zip(bound) {
             let ComputedContinuation { name, valid_rows, since, first_present, state, state_before_last, checkpoint, lost } = column;
             let (state_at, state) = match state {
                 Some((at, words)) => (at, Some(Arc::from(words))),
                 None => (0, None),
             };
-            self.computed.insert(
+            restored.insert(
                 Arc::from(name.as_str()),
                 ComputedMeta {
                     directive,
@@ -256,10 +257,10 @@ impl DataFrame {
                 },
             );
         }
+        self.replace_computed(restored);
         self.origin = origin;
         self.stale_by = if stale_by_write { STALE_BY_WRITE } else { STALE_BY_APPEND };
         self.first_computed = self.computed.keys().filter_map(|k| self.name_to_idx.get(k.as_ref()).copied()).min();
-        self.note_raw_checkpoints();
         if lead_rows > 0 {
             self.lead = Some(Lead::holding(Arc::clone(&self.name_to_idx), held, lead_rows));
         }

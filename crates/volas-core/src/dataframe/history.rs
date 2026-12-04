@@ -108,6 +108,8 @@ impl Checkpoint {
     /// Whether this checkpoint retains raw warm-up rows (`raw_rows > 0`).
     #[inline]
     pub fn has_raw_rows(&self) -> bool {
+        #[cfg(test)]
+        RAW_CHECKPOINT_CHECKS.with(|checks| checks.set(checks.get() + 1));
         self.raw_rows > 0
     }
 
@@ -171,7 +173,10 @@ impl From<Arc<Checkpoint>> for CheckpointRef {
 }
 
 #[cfg(test)]
-thread_local! { static BANK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+thread_local! {
+    static BANK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static RAW_CHECKPOINT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 impl std::ops::Deref for CheckpointRef {
     type Target = Checkpoint;
@@ -703,10 +708,12 @@ impl PartialEq for Anchors {
 }
 
 impl ComputedMeta {
-    fn record_checkpoint(&mut self, checkpoint: std::result::Result<CheckpointRef, Option<VolasError>>) {
+    fn record_checkpoint(&mut self, checkpoint: std::result::Result<CheckpointRef, Option<VolasError>>) -> bool {
+        let was_raw = self.has_raw_checkpoint();
         (self.checkpoint, self.lost) = match checkpoint {
             Ok(cp) => (Some(cp), None), Err(why) => (None, why),
         };
+        was_raw
     }
 
     fn with_anchors(&self, anchors: Anchors) -> Self {
@@ -769,8 +776,9 @@ impl DataFrame {
     /// untracked column.
     pub fn set_computed_checkpoint(&mut self, name: &str, checkpoint: std::result::Result<Checkpoint, Option<VolasError>>) {
         if let Some(meta) = self.computed.get_mut(name) {
-            meta.record_checkpoint(checkpoint.map(CheckpointRef::from));
-            self.note_raw_checkpoints();
+            let is_raw = checkpoint.as_ref().is_ok_and(Checkpoint::has_raw_rows);
+            let was_raw = meta.record_checkpoint(checkpoint.map(CheckpointRef::from));
+            self.adjust_raw_checkpoints(was_raw, is_raw);
         }
     }
 
@@ -801,8 +809,9 @@ impl DataFrame {
     pub fn promote_computed_pending(&mut self, name: &str, at: usize) -> bool {
         let Some(meta) = self.computed.get_mut(name) else { return false; };
         let Some(cp) = meta.pending.take_if(|p| p.position() == at) else { return false; };
-        meta.record_checkpoint(Ok(cp));
-        self.note_raw_checkpoints();
+        let is_raw = cp.has_raw_rows();
+        let was_raw = meta.record_checkpoint(Ok(cp));
+        self.adjust_raw_checkpoints(was_raw, is_raw);
         true
     }
 
