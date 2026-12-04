@@ -342,7 +342,7 @@ impl<'py> ColumnPlan<'py> {
                 let bits = numpy_bools(&bits)?
                     .ok_or_else(|| malformed("the validity is not a 1-D bool array"))?;
                 require_unchanged(bits.len(), len)?;
-                Validity::from_valid_iter(len, bits)
+                Validity::from_valid_iter(len, bits).map_err(pyerr)?
             }
         };
         let what = ValuesOf(&self.dtype_name);
@@ -643,12 +643,12 @@ impl<'py> FramePlan<'py> {
 
     /// A zero-row frame carrying only `data_names` and their dtypes: lets directive
     /// rebinding and aggregator checks run before any column buffer is materialized.
-    pub(crate) fn empty_data_frame(&self, data_names: &[String]) -> DataFrame {
+    pub(crate) fn empty_data_frame(&self, data_names: &[String]) -> PyResult<DataFrame> {
         let cols: Vec<Column> = data_names
             .iter()
-            .map(|n| Column::na_of(self.dtype_of(n).expect("data column exists"), 0))
-            .collect();
-        DataFrame::new(data_names.to_vec(), cols, None).expect("empty schema frame is valid")
+            .map(|n| Column::na_of(self.dtype_of(n).expect("data column exists"), 0).map_err(pyerr))
+            .collect::<PyResult<_>>()?;
+        DataFrame::new(data_names.to_vec(), cols, None).map_err(pyerr)
     }
 
     pub(crate) fn materialize(self) -> PyResult<DataFrame> {

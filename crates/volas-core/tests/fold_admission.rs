@@ -368,7 +368,7 @@ fn standalone_last_cell_admission_keeps_prefix_and_na_bits() {
     assert!(target.set_last_from(&source, 1).is_err());
     assert_eq!(target, before);
     assert!(Column::i64(vec![]).set_last_from(&source, 0).is_err());
-    let missing = Column::na_of(volas_core::DType::I64, 1);
+    let missing = Column::na_of(volas_core::DType::I64, 1).unwrap();
     target.set_last_from(&missing, 0).unwrap();
     assert!(target.is_valid(0));
     assert!(!target.is_valid(1));

@@ -5,7 +5,7 @@
 use super::*;
 
 fn na(len: usize, missing: &[usize]) -> Validity {
-    Validity::from_valid_iter(len, (0..len).map(|i| !missing.contains(&i)))
+    Validity::from_valid_iter(len, (0..len).map(|i| !missing.contains(&i))).unwrap()
 }
 
 #[test]

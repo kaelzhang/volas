@@ -39,7 +39,7 @@ pub mod time {
 ///
 /// ```compile_fail
 /// use volas::{Column, Validity};
-/// let _ = Column::I64(vec![1].into(), Validity::from_valid_iter(2, [true, false]));
+/// let _ = Column::I64(vec![1].into(), Validity::from_valid_iter(2, [true, false]).unwrap());
 /// ```
 ///
 /// Series structure is private, so a caller cannot bypass its length check.

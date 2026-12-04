@@ -33,7 +33,7 @@ impl Column {
 
     /// Combined validity of `self` and `other` (present only where both are) —
     /// the missing-value rule for a dtype-preserving binary op.
-    fn combined_nulls(&self, other: &Column) -> Validity {
+    fn combined_nulls(&self, other: &Column) -> Result<Validity> {
         let a = self.validity().cloned().unwrap_or_default();
         let b = other.validity().cloned().unwrap_or_default();
         a.and(&b)
@@ -71,7 +71,7 @@ impl Column {
             _ => {}
         }
         if let (Column { data: ColumnData::Bool(a, av) }, Column { data: ColumnData::Bool(b, bv) }) = (self, other) {
-            let nulls = av.and(bv);
+            let nulls = av.and(bv)?;
             return match op {
                 BinOp::Add => Ok(Column::bool_masked(
                     a.iter().zip(b.iter()).map(|(&x, &y)| x || y).collect(),
@@ -88,12 +88,12 @@ impl Column {
         }
         match binary_supertype(self.dtype(), other.dtype()) {
             DType::I64 => {
-                let nulls = self.combined_nulls(other);
+                let nulls = self.combined_nulls(other)?;
                 let out = binary_kernel(&self.as_i64_vec()?, &other.as_i64_vec()?, op, &nulls)?;
                 Ok(Column::i64_masked(out, nulls))
             }
             DType::I32 => {
-                let nulls = self.combined_nulls(other);
+                let nulls = self.combined_nulls(other)?;
                 let out = binary_kernel(&self.as_i32_vec()?, &other.as_i32_vec()?, op, &nulls)?;
                 Ok(Column::i32_masked(out, nulls))
             }
@@ -161,7 +161,7 @@ impl Column {
             let out: Vec<i64> = (0..n)
                 .map(|i| if present(i) { ifloordiv(a[i], b[i]).ok_or_else(fail) } else { Ok(0) })
                 .collect::<Result<_>>()?;
-            let val = Validity::from_valid_iter(n, (0..n).map(present));
+            let val = Validity::from_valid_iter(n, (0..n).map(present))?;
             // i32 // i32 stays i32; any i64 operand widens to i64.
             Ok(if st == DType::I32 {
                 let narrow = out.iter().map(|&x| i32::try_from(x).map_err(|_| fail()));
@@ -285,10 +285,10 @@ impl Column {
         } else {
             parts.iter().map(|p| p.0).reduce(binary_supertype).unwrap_or(DType::F64)
         };
-        let mut out = Column::na_of(target, 0);
+        let mut out = Column::na_of(target, 0)?;
         for &(_, s) in parts {
             let cell = match s {
-                Scalar::F64(x) if x.is_nan() => Column::na_of(target, 1),
+                Scalar::F64(x) if x.is_nan() => Column::na_of(target, 1)?,
                 Scalar::F64(x) => Column::f64(vec![x]),
                 Scalar::F32(x) => Column::f32(vec![x]),
                 Scalar::I64(x) => Column::i64(vec![x]),
@@ -310,7 +310,7 @@ impl Column {
             Some((first, rest)) if rest.iter().all(|p| p.dtype() == first.dtype()) => first.dtype(),
             Some(_) => parts.iter().map(|p| p.dtype()).reduce(binary_supertype).unwrap_or(DType::F64),
         };
-        let mut out = Column::na_of(target, 0);
+        let mut out = Column::na_of(target, 0)?;
         for part in parts {
             if part.dtype() == target {
                 out.append(part)?;

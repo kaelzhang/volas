@@ -431,7 +431,7 @@ impl TfState {
             }
             let Ok(bars) = held.column(name) else {
                 self.refold_next = true;
-                columns.push(Column::na_of(dtype, n));
+                columns.push(Column::na_of(dtype, n).map_err(pyerr)?);
                 continue;
             };
             let kept = bars.convert_lossless(dtype).ok().filter(|_| {

@@ -15,14 +15,14 @@ fn flags(validity: &Validity, len: usize) -> Vec<bool> {
 /// Append one row of presence `valid` the way a column transaction does.
 fn append(live: &mut Validity, len: usize, valid: bool) {
     live.prepare_growth(len, 1, !valid).unwrap();
-    live.append_from(len, &Validity::from_valid_iter(1, [valid]), 0..1);
+    live.append_from(len, &Validity::from_valid_iter(1, [valid]).unwrap(), 0..1);
 }
 
 /// A mask of `rows + 1` rows whose last growth left spare for the next appends:
 /// its appended rows outgrew the words it was built with.
 fn roomy(rows: usize) -> Validity {
     let built = rows - 128;
-    let mut live = Validity::from_valid_iter(built, (0..built).map(present));
+    let mut live = Validity::from_valid_iter(built, (0..built).map(present)).unwrap();
     for len in built..=rows {
         append(&mut live, len, present(len));
     }
@@ -42,9 +42,9 @@ fn appends_stay_in_place_while_snapshots_of_every_bar_are_held() {
     }
     assert_eq!(live.bitmap().unwrap().words_ptr(), at, "a held snapshot forced a mask copy");
     let total = rows + 200;
-    assert_eq!(live, Validity::from_valid_iter(total, (0..total).map(present)));
+    assert_eq!(live, Validity::from_valid_iter(total, (0..total).map(present)).unwrap());
     for (len, snapshot) in &held {
-        assert_eq!(*snapshot, Validity::from_valid_iter(*len, (0..*len).map(present)), "a snapshot of {len} rows changed");
+        assert_eq!(*snapshot, Validity::from_valid_iter(*len, (0..*len).map(present)).unwrap(), "a snapshot of {len} rows changed");
     }
 }
 
@@ -94,7 +94,7 @@ fn a_cell_write_copies_only_when_a_snapshot_can_read_its_word() {
 fn mask_snapshots_stay_fixed_under_a_concurrent_writer() {
     const ROWS: usize = 20_000;
     let expect = |validity: &Validity, len: usize| (0..len).all(|i| validity.is_valid(i) == present(i));
-    let mut live = Validity::from_valid_iter(1, [present(0)]);
+    let mut live = Validity::from_valid_iter(1, [present(0)]).unwrap();
     live.prepare_growth(1, ROWS, true).unwrap();
     live.finish_growth();
     let readers: Vec<_> = (0..4).map(|_| {
@@ -128,5 +128,5 @@ fn mask_snapshots_stay_fixed_under_a_concurrent_writer() {
 #[test]
 #[should_panic(expected = "validity index 133 out of bounds for length 70")]
 fn a_bit_past_the_last_word_is_out_of_bounds() {
-    Bitmap::all_valid(70).get(128 + 5);
+    Bitmap::all_valid(70).unwrap().get(128 + 5);
 }

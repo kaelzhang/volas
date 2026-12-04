@@ -538,7 +538,7 @@ impl PyDataFrame {
                 let kd = keep_col.dtype();
                 match &fill {
                     Some(fill) => fill.apply(keep_col, &c),
-                    None => keep_col.select(&c, &Column::na_of(kd, keep_col.len()), kd).map_err(pyerr),
+                    None => keep_col.select(&c, &Column::na_of(kd, keep_col.len()).map_err(pyerr)?, kd).map_err(pyerr),
                 }
             })
             .collect::<PyResult<Vec<_>>>()?;

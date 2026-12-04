@@ -8,7 +8,7 @@ use super::*;
 fn na_i64(vals: &[i64], present: &[bool]) -> Column {
     Column::i64_masked(
         vals.to_vec(),
-        Validity::from_valid_iter(present.len(), present.iter().copied()),
+        Validity::from_valid_iter(present.len(), present.iter().copied()).unwrap(),
     )
 }
 
@@ -55,19 +55,19 @@ fn na_reductions_skip_missing() {
     // i32 / bool skip NA, promote to i64
     let i = Column::i32_masked(
         vec![5, 0, 7],
-        Validity::from_valid_iter(3, [true, false, true]),
+        Validity::from_valid_iter(3, [true, false, true]).unwrap(),
     );
     assert_eq!(i.sum().unwrap(), Scalar::I64(12));
     assert_eq!(i.extreme(false), Scalar::I32(5));
     let b = Column::bool_masked(
         vec![true, false, false],
-        Validity::from_valid_iter(3, [true, false, true]),
+        Validity::from_valid_iter(3, [true, false, true]).unwrap(),
     );
     assert_eq!(b.sum().unwrap(), Scalar::I64(1)); // present trues: pos0
     assert_eq!(b.extreme(true), Scalar::Bool(true)); // any present
     assert_eq!(b.extreme(false), Scalar::Bool(false)); // all present (true && false)
     assert!(matches!(
-        Column::bool_masked(vec![false], Validity::from_valid_iter(1, [false])).extreme(true),
+        Column::bool_masked(vec![false], Validity::from_valid_iter(1, [false]).unwrap()).extreme(true),
         Scalar::F64(x) if x.is_nan()
     ));
     // the f64-funnel (mean / std / …) skips NA because to_f64_vec maps it to
@@ -97,7 +97,7 @@ fn na_cumulatives_propagate() {
     // i32
     let i = Column::i32_masked(
         vec![1, 0, 3],
-        Validity::from_valid_iter(3, [true, false, true]),
+        Validity::from_valid_iter(3, [true, false, true]).unwrap(),
     );
     assert_na(&i.cumsum().unwrap(), &[1.0, f64::NAN, 4.0]);
     assert_na(&i.cummax().unwrap(), &[1.0, f64::NAN, 3.0]);
@@ -106,7 +106,7 @@ fn na_cumulatives_propagate() {
     // bool: cumsum/cumprod -> i64; cummax = running OR, cummin = running AND
     let b = Column::bool_masked(
         vec![true, false, false],
-        Validity::from_valid_iter(3, [true, false, true]),
+        Validity::from_valid_iter(3, [true, false, true]).unwrap(),
     );
     assert_eq!(b.cumsum().unwrap().dtype(), DType::I64);
     assert_na(&b.cumsum().unwrap(), &[1.0, f64::NAN, 1.0]);
@@ -142,7 +142,7 @@ fn na_elementwise_propagate() {
     // i32 round keeps i32 + validity
     let r = Column::i32_masked(
         vec![28, 0, 12],
-        Validity::from_valid_iter(3, [true, false, true]),
+        Validity::from_valid_iter(3, [true, false, true]).unwrap(),
     )
     .round(-1)
     .unwrap();
@@ -162,11 +162,11 @@ fn na_binary_and_select_propagate() {
     // bool ∘ bool keeps bool, combined validity
     let bt = Column::bool_masked(
         vec![true, false, true],
-        Validity::from_valid_iter(3, [true, false, true]),
+        Validity::from_valid_iter(3, [true, false, true]).unwrap(),
     );
     let bf = Column::bool_masked(
         vec![false, true, true],
-        Validity::from_valid_iter(3, [true, true, false]),
+        Validity::from_valid_iter(3, [true, true, false]).unwrap(),
     );
     assert_na(
         &bt.binary(&bf, BinOp::Add).unwrap(),
@@ -315,7 +315,7 @@ fn na_fillna() {
     assert_na(&c.fillna(2.5).unwrap(), &[1.0, 2.5, 3.0]);
     let i32c = Column::i32_masked(
         vec![1, 0, 3],
-        Validity::from_valid_iter(3, [true, false, true]),
+        Validity::from_valid_iter(3, [true, false, true]).unwrap(),
     );
     assert_eq!(i32c.fillna(9.0).unwrap().dtype(), DType::I32);
     assert_na(&i32c.fillna(9.0).unwrap(), &[1.0, 9.0, 3.0]);
@@ -323,7 +323,7 @@ fn na_fillna() {
     // bool: a 0/1 fill keeps bool, else promote to float
     let bc = Column::bool_masked(
         vec![true, false, false],
-        Validity::from_valid_iter(3, [true, false, true]),
+        Validity::from_valid_iter(3, [true, false, true]).unwrap(),
     );
     assert_eq!(bc.fillna(1.0).unwrap().dtype(), DType::Bool);
     assert_na(&bc.fillna(1.0).unwrap(), &[1.0, 1.0, 0.0]);
@@ -346,7 +346,7 @@ fn na_fillna() {
     assert!(Column::datetime(vec![i64::MIN, 20]).fillna(9.0).is_err());
     assert!(Column::str_masked(
         vec!["a".into(), String::new()],
-        Validity::from_valid_iter(2, [true, false])
+        Validity::from_valid_iter(2, [true, false]).unwrap()
     )
     .fillna(0.0)
     .is_err());
@@ -367,7 +367,7 @@ fn scatter_preserves_validity() {
     // bool keeps its validity too
     let b = Column::bool_masked(
         vec![true, false, false],
-        Validity::from_valid_iter(3, [true, false, true]),
+        Validity::from_valid_iter(3, [true, false, true]).unwrap(),
     );
     let rb = b.scattered(&[0], &Column::bool(vec![false])).unwrap();
     assert!(rb.dtype() == DType::Bool && rb.is_valid(0) && !rb.is_valid(1) && rb.is_valid(2));
@@ -385,7 +385,7 @@ fn scatter_preserves_validity() {
     // a typed-NA source (what the binding builds for None / NaN into bool) marks
     // the cell NA, keeping bool
     let bn = Column::bool(vec![true, false])
-        .scattered(&[0], &Column::na_of(DType::Bool, 1))
+        .scattered(&[0], &Column::na_of(DType::Bool, 1).unwrap())
         .unwrap();
     assert!(bn.dtype() == DType::Bool && !bn.is_valid(0) && bn.is_valid(1));
 }
@@ -393,10 +393,10 @@ fn scatter_preserves_validity() {
 #[test]
 fn na_of_and_select_edge_arms() {
     // `na_of` (the where/mask default `other`) for the remaining dtypes
-    assert!(matches!(Column::na_of(DType::F32, 2), Column { data: ColumnData::F32(_) }));
-    let i32na = Column::na_of(DType::I32, 2);
+    assert!(matches!(Column::na_of(DType::F32, 2).unwrap(), Column { data: ColumnData::F32(_) }));
+    let i32na = Column::na_of(DType::I32, 2).unwrap();
     assert!(i32na.dtype() == DType::I32 && !i32na.is_valid(0) && !i32na.is_valid(1));
-    let bna = Column::na_of(DType::Bool, 2);
+    let bna = Column::na_of(DType::Bool, 2).unwrap();
     assert!(bna.dtype() == DType::Bool && !bna.is_valid(0));
     // `select` errors when the str / datetime arm gets a mismatched `other`
     let cond = vec![true, false];
@@ -415,12 +415,12 @@ fn na_fill_dir() {
     assert_na(&c.fill_dir(false).unwrap(), &[2.0, 2.0, 5.0, 5.0, 5.0]); // bfill: trailing filled
     let i32c = Column::i32_masked(
         vec![7, 0, 0],
-        Validity::from_valid_iter(3, [true, false, false]),
+        Validity::from_valid_iter(3, [true, false, false]).unwrap(),
     );
     assert_na(&i32c.fill_dir(true).unwrap(), &[7.0, 7.0, 7.0]);
     let bc = Column::bool_masked(
         vec![true, false, false],
-        Validity::from_valid_iter(3, [true, false, false]),
+        Validity::from_valid_iter(3, [true, false, false]).unwrap(),
     );
     assert_na(&bc.fill_dir(true).unwrap(), &[1.0, 1.0, 1.0]);
     assert_na(
@@ -447,7 +447,7 @@ fn na_fill_dir() {
     // the Str arm used to `unreachable!()` and panic on a missing cell).
     let sc = Column::str_masked(
         vec!["x".into(), String::new(), String::new(), "z".into()],
-        Validity::from_valid_iter(4, [true, false, false, true]),
+        Validity::from_valid_iter(4, [true, false, false, true]).unwrap(),
     ); // "x", NA, NA, "z"
     assert_eq!(
         sc.fill_dir(true).unwrap(), // ffill -> x, x, x, z (no holes left -> dense)
@@ -460,7 +460,7 @@ fn na_fill_dir() {
     // a leading gap stays NA on ffill (nothing to carry in)
     let ff = Column::str_masked(
         vec![String::new(), "a".into()],
-        Validity::from_valid_iter(2, [false, true]),
+        Validity::from_valid_iter(2, [false, true]).unwrap(),
     )
     .fill_dir(true)
     .unwrap();
@@ -468,7 +468,7 @@ fn na_fill_dir() {
                                                 // a fully-missing str column ffills to itself (all still NA)
     let allna = Column::str_masked(
         vec![String::new(), String::new()],
-        Validity::from_valid_iter(2, [false, false]),
+        Validity::from_valid_iter(2, [false, false]).unwrap(),
     );
     assert_eq!(allna.fill_dir(true).unwrap().null_count(), 2);
 }
@@ -499,7 +499,7 @@ fn append_na_pads_dtype_preserving() {
     f32c.append_na(1);
     assert!(f32c.is_valid(0) && !f32c.is_valid(1)); // f32 NaN in-band
                                                     // an existing hole is preserved, the appended rows are added as NA
-    let mut i2 = Column::i64_masked(vec![1, 0], Validity::from_valid_iter(2, [true, false]));
+    let mut i2 = Column::i64_masked(vec![1, 0], Validity::from_valid_iter(2, [true, false]).unwrap());
     i2.append_na(1);
     assert!(i2.is_valid(0) && !i2.is_valid(1) && !i2.is_valid(2) && i2.null_count() == 2);
 }
@@ -508,7 +508,7 @@ fn append_na_pads_dtype_preserving() {
 fn na_logical_kleene_and_not() {
     let b = Column::bool_masked(
         vec![true, false, false],
-        Validity::from_valid_iter(3, [true, true, false]),
+        Validity::from_valid_iter(3, [true, true, false]).unwrap(),
     ); // T,F,NA
     let t = Column::bool(vec![true, true, true]);
     let f = Column::bool(vec![false, false, false]);
@@ -537,26 +537,28 @@ fn na_cast_int_bool_carries_validity() {
     assert_na(&i.cast(DType::F64).unwrap(), &[1.0, f64::NAN, 3.0]); // int+NA -> float (NaN)
     let i32c = Column::i32_masked(
         vec![1, 0, 5],
-        Validity::from_valid_iter(3, [true, false, true]),
+        Validity::from_valid_iter(3, [true, false, true]).unwrap(),
     );
     assert_eq!(i32c.cast(DType::I64).unwrap().dtype(), DType::I64);
     assert_na(&i32c.cast(DType::I64).unwrap(), &[1.0, f64::NAN, 5.0]);
     assert_na(&i32c.cast(DType::Bool).unwrap(), &[1.0, f64::NAN, 1.0]);
     let b = Column::bool_masked(
         vec![true, false, false],
-        Validity::from_valid_iter(3, [true, false, true]),
+        Validity::from_valid_iter(3, [true, false, true]).unwrap(),
     );
     assert_na(&b.cast(DType::I64).unwrap(), &[1.0, f64::NAN, 0.0]);
     assert_na(&b.cast(DType::I32).unwrap(), &[1.0, f64::NAN, 0.0]);
     // a present out-of-range i64 -> i32 errors (a missing one never does)
     assert!(Column::i64(vec![3_000_000_000]).cast(DType::I32).is_err());
+    // f32 -> bool carries NaN as missing rather than truthy
+    assert_na(&Column::f32(vec![1.0, 0.0, f32::NAN]).cast(DType::Bool).unwrap(), &[1.0, 0.0, f64::NAN]);
 }
 
 #[test]
 fn na_str_carries_validity() {
     let s = Column::str_masked(
         vec!["a".into(), String::new(), "c".into()],
-        Validity::from_valid_iter(3, [true, false, true]),
+        Validity::from_valid_iter(3, [true, false, true]).unwrap(),
     ); // a, NA, c
     assert!(s.is_valid(0) && !s.is_valid(1) && s.is_valid(2) && s.null_count() == 1);
     // shift keeps str with an NA gap: [NA, a, NA] (the trailing NA was already missing)
@@ -570,7 +572,7 @@ fn na_str_carries_validity() {
     // append concatenates validity
     let mut a = Column::str_masked(
         vec!["x".into(), String::new()],
-        Validity::from_valid_iter(2, [true, false]),
+        Validity::from_valid_iter(2, [true, false]).unwrap(),
     );
     a.append(&Column::str(vec!["y".into()])).unwrap();
     assert!(a.len() == 3 && a.is_valid(0) && !a.is_valid(1) && a.is_valid(2));
@@ -587,8 +589,8 @@ fn truth_values_carry_validity() {
     // validity-aware truth rule: a NaN / NA is never a present truth value, whatever its payload
     let f = Column::f64(vec![f64::NAN, 0.0, 2.0]);
     assert_eq!((0..3).map(|i| f.truth_at(i)).collect::<Vec<_>>(), [None, Some(false), Some(true)]);
-    let i = Column::i64_masked(vec![7, 0], Validity::from_valid_iter(2, [false, true]));
-    assert_eq!(i.not(), Column::bool_masked(vec![false, true], Validity::from_valid_iter(2, [false, true])));
+    let i = Column::i64_masked(vec![7, 0], Validity::from_valid_iter(2, [false, true]).unwrap());
+    assert_eq!(i.not(), Column::bool_masked(vec![false, true], Validity::from_valid_iter(2, [false, true]).unwrap()));
     let s = Column::str(vec![String::new(), "x".into()]);
     assert_eq!((s.truth_at(0), s.truth_at(1)), (Some(false), Some(true)));
     assert_eq!(Column::datetime(vec![i64::MIN, 5]).truth_at(0), None);
@@ -598,4 +600,41 @@ fn truth_values_carry_validity() {
     let or = Column::bool(vec![false, true, false]).logical(&f, BoolOp::Or).unwrap();
     assert!(!or.is_valid(0) && or.as_bool().unwrap()[1] && or.as_bool().unwrap()[2]);
     assert!(!t.logical(&f, BoolOp::Xor).unwrap().is_valid(0));
+}
+
+#[test]
+fn na_of_and_repeat_first_admit_combined_bytes_across_all_dtypes() {
+    let host = crate::host_memory();
+    let over_u8 = usize::try_from(host).unwrap_or(usize::MAX).saturating_add(1);
+    let exact_i64 = usize::try_from(host / 8).unwrap();
+    for dtype in [
+        DType::F64,
+        DType::F32,
+        DType::I64,
+        DType::I32,
+        DType::Bool,
+        DType::Utf8,
+        DType::Datetime,
+    ] {
+        // Every dtype builds cleanly at 0 and 2 rows, and refuses over-host and usize::MAX without allocating.
+        let zero = Column::na_of(dtype, 0).unwrap();
+        assert_eq!((zero.dtype(), zero.len(), zero.null_count()), (dtype, 0, 0));
+        let two = Column::na_of(dtype, 2).unwrap();
+        assert_eq!((two.dtype(), two.len(), two.null_count()), (dtype, 2, 2));
+        for huge in [over_u8, usize::MAX] {
+            assert!(matches!(Column::na_of(dtype, huge), Err(VolasError::Memory(m)) if m.contains("physical memory")), "{dtype} {huge}");
+        }
+    }
+    // Nullable value + validity combined bytes: values alone fit host_memory(), validity pushes past it.
+    assert!(matches!(Column::na_of(DType::I64, exact_i64), Err(VolasError::Memory(m)) if m.contains("physical memory")));
+    assert!(matches!(Column::na_of(DType::Utf8, exact_i64), Err(VolasError::Memory(m)) if m.contains("physical memory")));
+    // Broadcasting a missing cell goes through the same na_of owner and admission rule.
+    let one_na_i64 = Column::na_of(DType::I64, 1).unwrap();
+    assert_eq!(one_na_i64.repeat_first(3).unwrap(), Column::na_of(DType::I64, 3).unwrap());
+    assert!(matches!(one_na_i64.repeat_first(exact_i64), Err(VolasError::Memory(m)) if m.contains("physical memory")));
+    let one_na_str = Column::na_of(DType::Utf8, 1).unwrap();
+    assert_eq!(one_na_str.repeat_first(2).unwrap(), Column::na_of(DType::Utf8, 2).unwrap());
+    // Valid-scalar broadcast still retains dtype and value across numeric arms.
+    assert_eq!(Column::i64(vec![9]).repeat_first(2).unwrap(), Column::i64(vec![9, 9]));
+    assert_eq!(Column::f64(vec![1.5]).repeat_first(2).unwrap(), Column::f64(vec![1.5, 1.5]));
 }

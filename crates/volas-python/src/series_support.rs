@@ -289,7 +289,7 @@ impl<'a, 'py> Fill<'a, 'py> {
             // the default fill is a dtype-preserving all-NA column (str -> NA str,
             // datetime -> NaT, int/bool -> their NA), so a str/datetime `where` keeps
             // its kept values instead of funneling them to NaN.
-            Fill::Na => col.select(keep, &Column::na_of(kd, col.len()), kd).map_err(pyerr),
+            Fill::Na => col.select(keep, &Column::na_of(kd, col.len()).map_err(pyerr)?, kd).map_err(pyerr),
             Fill::Series(other) => {
                 let odt = other.dtype();
                 let target = if kd.is_float() || kd == odt { kd } else { volas_core::binary_supertype(kd, odt) };
@@ -527,7 +527,7 @@ pub(crate) fn series_logical(s: &Series, other: &Bound<'_, PyAny>, op: BoolOp) -
         let scalar = CellScalar::of(other)?;
         if scalar.is_na()? {
             // A missing scalar supplies the unknown truth value in Kleene logic.
-            Column::na_of(DType::Bool, n)
+            Column::na_of(DType::Bool, n).map_err(pyerr)?
         } else if let Some(b) = scalar.bool_value() {
             Column::bool(vec![b; n])
         } else {

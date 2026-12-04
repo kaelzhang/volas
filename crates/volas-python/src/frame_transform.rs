@@ -43,7 +43,7 @@ fn replace_column_bytes(
     let n = col.len();
     let dtype = col.dtype();
     let old = if operand.is_na()? {
-        Column::na_of(dtype, 1)
+        Column::na_of(dtype, 1).map_err(pyerr)?
     } else if dtype == DType::Datetime {
         match operand.datetime_candidate() {
             None => return Ok(0),
@@ -312,7 +312,7 @@ impl PyDataFrame {
                     .collect();
                 match &fill {
                     Some(fill) => fill.apply(c, &keep),
-                    None => c.select(&keep, &Column::na_of(kd, n), kd).map_err(pyerr),
+                    None => c.select(&keep, &Column::na_of(kd, n).map_err(pyerr)?, kd).map_err(pyerr),
                 }
             })
             .collect::<PyResult<Vec<_>>>()?;

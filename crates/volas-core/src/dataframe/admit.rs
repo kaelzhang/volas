@@ -115,7 +115,7 @@ impl DataFrame {
             columns.push(match rows.column_pos(name) {
                 Some(j) => rows.columns[j].clone(),
                 None => {
-                    let mut missing = Column::na_of(col.dtype(), 0);
+                    let mut missing = Column::na_of(col.dtype(), 0)?;
                     missing.prepare_growth(rows.height, None, None, false)?;
                     missing.append_na(rows.height);
                     // close the growth it opened: zero rows write no hole, and a

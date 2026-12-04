@@ -122,7 +122,7 @@ impl Lead {
     fn tail(&self, name: &str, n: usize, dtype: crate::DType) -> Result<Column> {
         match self.column(name) {
             Some(c) => c.slice(self.to - n, self.to),
-            None => Ok(Column::na_of(dtype, n)),
+            None => Column::na_of(dtype, n),
         }
     }
 
@@ -300,6 +300,20 @@ impl DataFrame {
             return Ok(Some(Lead { name_to_idx, columns, height: own, from: 0, to: own }));
         }
         let before_held = self.origin - held;
+        let total_bytes = (0..self.columns.len()).filter(|&i| data(i)).fold(0u128, |sum, i| {
+            let col = &self.columns[i];
+            let own_bytes = col.slice_bytes(start - own, start);
+            let older_bytes = match &self.lead {
+                Some(lead) if older > 0 => match lead.column(&self.names[i]) {
+                    Some(c) => c.slice_bytes(lead.to - older, lead.to),
+                    None => crate::na_storage_bytes(col.dtype(), older),
+                },
+                _ => 0,
+            };
+            let raw_bytes = if raw_older > 0 { crate::na_storage_bytes(col.dtype(), raw_older) } else { 0 };
+            sum.saturating_add(own_bytes).saturating_add(older_bytes).saturating_add(raw_bytes)
+        });
+        crate::admit_bytes(own + older + raw_older, total_bytes, "lead bytes")?;
         let columns = self
             .columns
             .iter()
@@ -457,14 +471,17 @@ impl DataFrame {
                 let take_from = need_from.max(raw_start);
                 let tail = held.slice(take_from - raw_start, before_held - raw_start)?;
                 if take_from > need_from {
-                    let mut padded = Column::na_of(tail.dtype(), take_from - need_from);
+                    let pad = take_from - need_from;
+                    let total = crate::na_storage_bytes(tail.dtype(), pad).saturating_add(tail.storage_bytes());
+                    crate::admit_bytes(before_held - need_from, total, "checkpoint prefix bytes")?;
+                    let mut padded = Column::na_of(tail.dtype(), pad)?;
                     padded.append(&tail)?;
                     Ok(padded)
                 } else {
                     Ok(tail)
                 }
             }
-            None => Ok(Column::na_of(dtype, before_held - need_from)),
+            None => Column::na_of(dtype, before_held - need_from),
         }
     }
 
@@ -487,6 +504,14 @@ impl DataFrame {
         let origin = frame.origin.checked_sub(take).ok_or_else(|| {
             VolasError::Shape(format!("lead of {take} rows exceeds origin {}", frame.origin))
         })?;
+        let total_bytes = frame.names.iter().zip(&frame.columns).fold(0u128, |sum, (name, col)| {
+            let lead_bytes = match lead.column(name) {
+                Some(c) => c.slice_bytes(lead.to - take, lead.to),
+                None => crate::na_storage_bytes(col.dtype(), take),
+            };
+            sum.saturating_add(lead_bytes).saturating_add(col.storage_bytes())
+        });
+        crate::admit_bytes(frame.height + take, total_bytes, "lead frame bytes")?;
         let columns = frame
             .names
             .iter()

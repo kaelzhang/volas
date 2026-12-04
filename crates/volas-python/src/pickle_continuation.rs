@@ -170,6 +170,7 @@ impl<'py> LeadPlan<'py> {
         origin: usize,
         lead_rows: usize,
         history_dtypes: &mut HashMap<&str, DType>,
+        computed_dtypes: &[DType],
         budget: &mut PickleBudget,
     ) -> PyResult<Self> {
         let mut items = sequence_iter(state)?;
@@ -195,6 +196,19 @@ impl<'py> LeadPlan<'py> {
             }
             planned.push((name, ColumnPlan::inspect(&col_obj, budget)?));
         }
+        let unheld_bytes = volas_core::Continuation::unheld_lead_bytes(
+            lead_rows,
+            !history_dtypes.is_empty(),
+            history_dtypes
+                .iter()
+                .filter(|&(name, _)| !seen.contains(*name))
+                .map(|(_, &dt)| dt),
+            computed_dtypes.iter().copied(),
+        );
+        if unheld_bytes > 0 {
+            budget.charge(lead_rows, unheld_bytes, "lead rows")?;
+        }
+        volas_core::admit_rows(lead_rows).map_err(crate::pyerr)?;
         if lead_rows > origin {
             return Err(PyValueError::new_err(format!(
                 "the frame's continuation is not its own: {lead_rows} rows before row 0, at position {origin}"

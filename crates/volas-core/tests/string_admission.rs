@@ -72,7 +72,7 @@ fn column_string_gather_optional_fill_and_scatter_admit_total_bytes() {
     let mut vals = Vec::with_capacity(rows);
     vals.push(big.clone());
     vals.resize(rows, String::new());
-    let valid = Validity::from_valid_iter(rows, (0..rows).map(|i| i == 0));
+    let valid = Validity::from_valid_iter(rows, (0..rows).map(|i| i == 0)).unwrap();
     let holey = Column::str_with(vals, valid).unwrap();
     assert!(matches!(holey.fill_dir(true), Err(VolasError::Memory(_))));
 
@@ -283,8 +283,8 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
     }
 
     // ColumnIdentity distinguishes inline Bitmap bits for <= 64 rows.
-    let m1 = Column::i64_with(vec![1, 2], Validity::from_valid_iter(2, [true, false])).unwrap();
-    let m2 = Column::i64_with(vec![1, 2], Validity::from_valid_iter(2, [false, true])).unwrap();
+    let m1 = Column::i64_with(vec![1, 2], Validity::from_valid_iter(2, [true, false]).unwrap()).unwrap();
+    let m2 = Column::i64_with(vec![1, 2], Validity::from_valid_iter(2, [false, true]).unwrap()).unwrap();
     assert_ne!(m1.storage_identity(), m2.storage_identity());
     assert_eq!(m1.storage_identity(), m1.clone().storage_identity());
 
@@ -313,7 +313,7 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
     let i_cast = m1.cast(DType::Utf8).unwrap();
     assert!(i_cast.is_valid(0) && !i_cast.is_valid(1));
     assert_eq!(i_cast.str_at(0).unwrap(), "1");
-    let b_cast = Column::bool_with(vec![true, false], Validity::from_valid_iter(2, [true, false]))
+    let b_cast = Column::bool_with(vec![true, false], Validity::from_valid_iter(2, [true, false]).unwrap())
         .unwrap()
         .cast(DType::Utf8)
         .unwrap();
