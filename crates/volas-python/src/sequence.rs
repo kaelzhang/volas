@@ -343,7 +343,7 @@ pub(crate) fn optional_str_column_from_list(list: &Bound<'_, PyList>) -> PyResul
             builder.push(item.cast::<PyString>()?.to_str()?);
         }
     }
-    let validity = Validity::try_from_valid_iter(len, list.iter().map(|item| !item.is_none()))
+    let validity = Validity::from_valid_iter(len, list.iter().map(|item| !item.is_none()))
         .map_err(crate::pyerr)?;
     Column::from_str_buffer(builder.finish(), validity)
         .map(Some)
@@ -376,7 +376,7 @@ pub(crate) fn masked_str_column_from_list(
         }
     }
     let validity = if has_nulls {
-        Validity::try_from_valid_iter(len, masked.iter().map(|&m| !m)).map_err(crate::pyerr)?
+        Validity::from_valid_iter(len, masked.iter().map(|&m| !m)).map_err(crate::pyerr)?
     } else {
         Validity::dense()
     };
