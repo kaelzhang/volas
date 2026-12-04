@@ -608,10 +608,10 @@ A frame derived from another either **continues its series** or **starts a new o
 
 - A **contiguous row selection** — the rows `[a, b)` in order, however it is written:
   `df.iloc[a:b]`, `df[a:b]`, `df.loc[lo:hi]` (a partial date string too), `df.loc['2024-01']`
-  on an increasing index, `head` / `tail`, `iloc[a:b, :]` / `loc[lo:hi, cols]`, a boolean
-  mask or position list that selects consecutive rows, `drop` of the rows around them,
-  `dropna` removing a warm-up — continues the series. Every cached directive column stays
-  cached with its values, and an `append`, a re-sent last row or a `fulfill` continues it
+  on an increasing index, `head` / `tail`, or any mask, list or row method that selects a run — continues the series.
+  An empty selection continues at the resolved slice start or, without a slice boundary, at the first visible row.
+  With columns `:` or `::1`, a two-axis read is the same as a row-only read, including for rows with gaps.
+  A continuation keeps cached directive values. An `append`, a re-sent last row or a `fulfill` continues them
   bit for bit as the source would have — and so does a selection of a selection. For a
   recursion carried by its state (EMA, Wilder smoothing, SAR, a cumulative line, …) the
   selection keeps the nearest checkpoint of its history before its first row and the
@@ -631,9 +631,9 @@ A frame derived from another either **continues its series** or **starts a new o
   selection computes a checkpoint at its boundary. Cached recursive `mavp` and
   expressions containing it omit periodic anchors, so replay can cover more than
   512 rows. See [directive refresh costs](directives.md#refresh-cost).
-- A **column projection** — `df[[...]]`, `DataFrame(df, columns=[...])`, `df.loc[:, [...]]`
-  — keeps the rows and only the columns it lists, each a **data column**: a
-  listed cached directive column keeps its values exactly as the source shows them (under
+- A **column projection** keeps the rows and the named columns as **data columns**.
+  This includes `df[[...]]`, `DataFrame(df, columns=[...])`, `df.loc[:, [...]]`, and bounded or non-unit-step column slices, even when a slice covers every column.
+  A projected cached directive column keeps its values exactly as the source shows them (under
   its canonical name: `df[['close', 'ma:05']]` gives `['close', 'ma:5']`) and is never
   continued afterwards — even when the projection also holds the directive's inputs. An
   `append` treats it like any data column: a bar without it leaves it missing, a bar with

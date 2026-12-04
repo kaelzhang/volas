@@ -54,6 +54,28 @@ impl RowStride {
     }
 }
 
+/// A selection of rows in traversal order.
+#[derive(Clone, Copy)]
+pub enum RowSelection<'a> {
+    Stride(RowStride),
+    Positions(&'a [usize]),
+}
+
+impl RowSelection<'_> {
+    /// The half-open bounds of a consecutive, forward selection. An empty
+    /// stride keeps its start, and an empty position list starts at row zero.
+    pub fn contiguous_range(self) -> Option<(usize, usize)> {
+        let (first, len) = match self {
+            Self::Stride(s) if s.step != 0 && (s.step == 1 || s.len <= 1) => (s.first, s.len),
+            Self::Positions(p) if p.windows(2).all(|w| w[1] == w[0].wrapping_add(1)) => {
+                (p.first().copied().unwrap_or(0), p.len())
+            }
+            _ => return None,
+        };
+        Some((first, first.checked_add(len)?))
+    }
+}
+
 /// A validated finite arithmetic progression of distinct int64 labels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RangeLabels {

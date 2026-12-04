@@ -204,15 +204,14 @@ pub(crate) fn loc_positions<'py>(
     }
 }
 
-/// One axis of a 2-D `iloc` / `loc` get: a single scalar position (the axis is
-/// reduced away, pandas-style) or a list of positions (the axis is kept).
-pub(crate) enum AxisSel {
+/// Columns targeted by a 2-D `iloc` / `loc` assignment.
+enum AssignmentColumns {
     One(usize),
     Many(Vec<usize>),
 }
 
-/// Resolve an `iloc` row axis: a bare int reduces the axis (`AxisSel::One`); a
-/// slice / int-list / boolean mask keeps it (`AxisSel::Many`).
+/// Resolve an `iloc` row axis: a bare int reduces the axis; a slice, list or
+/// boolean mask keeps it.
 pub(crate) fn iloc_row_axis(sel: &Bound<'_, PyAny>, index: &Index) -> PyResult<RowAxis> {
     let height = index.len();
 
@@ -242,22 +241,46 @@ pub(crate) enum RowAxis {
     Rows(RowSel),
 }
 
+/// A scalar column reduces the axis. A projection names specific columns.
+/// A whole-frame slice leaves the row derivation's columns intact.
+enum ColumnAxis {
+    One(usize),
+    Projection(Vec<usize>),
+    WholeFrame,
+}
+
+impl ColumnAxis {
+    fn slice<'py>(
+        slice: &Bound<'py, PySlice>,
+        step: isize,
+        positions: impl FnOnce(Bound<'py, PyAny>, Bound<'py, PyAny>) -> PyResult<Vec<usize>>,
+    ) -> PyResult<Self> {
+        let start = slice.getattr("start")?;
+        let stop = slice.getattr("stop")?;
+        if step == 1 && start.is_none() && stop.is_none() {
+            Ok(Self::WholeFrame)
+        } else {
+            Ok(Self::Projection(positions(start, stop)?))
+        }
+    }
+}
+
 /// Resolve an `iloc` column axis, including the same bool masks as the row axis.
-pub(crate) fn iloc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<AxisSel> {
+fn iloc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<ColumnAxis> {
     let width = df.width();
 
     if let Ok(slice) = sel.cast::<PySlice>() {
         let info = slice_indices(slice, width)?;
-        return Ok(AxisSel::Many(positional_slice(&info).positions()?));
+        return ColumnAxis::slice(slice, info.step, |_, _| positional_slice(&info).positions());
     }
     if let Some(positions) = as_bool_mask(sel, width, || Index::new(None, volas_core::IndexKind::Str(df.names().to_vec().into())).map(std::borrow::Cow::Owned).map_err(pyerr))? {
-        return Ok(AxisSel::Many(positions));
+        return Ok(ColumnAxis::Projection(positions));
     }
     if let Some(j) = position_key(sel)? {
-        return Ok(AxisSel::One(norm_idx(j, width)?));
+        return Ok(ColumnAxis::One(norm_idx(j, width)?));
     }
     if let Some(idxs) = position_list(sel)? {
-        return Ok(AxisSel::Many(
+        return Ok(ColumnAxis::Projection(
             idxs.into_iter()
                 .map(|j| norm_idx(j, width))
                 .collect::<PyResult<_>>()?,
@@ -311,16 +334,16 @@ pub(crate) fn period_rows(key: &Bound<'_, PyAny>, labels: &Labels<'_>) -> PyResu
 
 /// Resolve a `loc` column axis (name / name-list / inclusive name-slice) to
 /// column positions.
-pub(crate) fn loc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<AxisSel> {
+fn loc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<ColumnAxis> {
     if let Some(positions) = as_bool_mask(sel, df.width(), || Index::new(None, volas_core::IndexKind::Str(df.names().to_vec().into())).map(std::borrow::Cow::Owned).map_err(pyerr))? {
-        return Ok(AxisSel::Many(positions));
+        return Ok(ColumnAxis::Projection(positions));
     }
     let pos_of = |name: &str| PyDataFrame::column_position(df, name);
     if let Ok(name) = sel.extract::<String>() {
-        return Ok(AxisSel::One(pos_of(&name)?));
+        return Ok(ColumnAxis::One(pos_of(&name)?));
     }
     if let Some(names) = applies(crate::sequence::string_items(sel, "column labels"))? {
-        return Ok(AxisSel::Many(
+        return Ok(ColumnAxis::Projection(
             names.iter().map(|n| pos_of(n)).collect::<PyResult<_>>()?,
         ));
     }
@@ -328,22 +351,12 @@ pub(crate) fn loc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<A
         // inclusive name bounds, then the step over the columns between them; a
         // negative step reads the bounds from the far end (`'c':'a':-1`)
         let step = slice_step(slice)?;
-        let (start, stop) = match step < 0 {
-            true => (slice.getattr("stop")?, slice.getattr("start")?),
-            false => (slice.getattr("start")?, slice.getattr("stop")?),
-        };
-        let lo = if start.is_none() {
-            0
-        } else {
-            pos_of(&start.extract::<String>()?)?
-        };
-        // exclusive end: an open stop takes every column (none of a frame without any)
-        let end = if stop.is_none() {
-            df.width()
-        } else {
-            pos_of(&stop.extract::<String>()?)? + 1
-        };
-        return Ok(AxisSel::Many(stepped(lo, end, step).positions().map_err(pyerr)?));
+        return ColumnAxis::slice(slice, step, |start, stop| {
+            let (start, stop) = if step < 0 { (stop, start) } else { (start, stop) };
+            let lo = if start.is_none() { 0 } else { pos_of(&start.extract::<String>()?)? };
+            let end = if stop.is_none() { df.width() } else { pos_of(&stop.extract::<String>()?)? + 1 };
+            stepped(lo, end, step).positions().map_err(pyerr)
+        });
     }
     Err(PyKeyError::new_err(
         "loc column selector must be a name, name list, or name slice",
@@ -363,29 +376,31 @@ pub(crate) fn project_cols(df: &DataFrame, cols: &[usize]) -> PyResult<DataFrame
 /// positions of the visible rows of `pf` (`view`), reproducing pandas's shape rules:
 /// scalar×scalar -> cell, rows×col -> a column Series, row×cols -> the row (volas's
 /// 1-row frame) — reads of values — and rows×cols -> a sub-frame: the derived frame of
-/// those rows ([`PyDataFrame::derive_rows`]) projected onto those columns. Rows that are
-/// not contiguous are a new series, which carries no cached column: naming one raises.
-pub(crate) fn select_2d(
+/// those rows ([`PyDataFrame::derive_rows`]), with an explicit projection if requested.
+/// A non-contiguous row selection starts a new series and rejects explicitly projected
+/// cached columns.
+fn select_2d(
     py: Python<'_>,
     pf: &PyDataFrame,
     view: &Fresh<'_>,
     rows: RowAxis,
-    cols: AxisSel,
-    explicit_projection: bool,
+    cols: ColumnAxis,
 ) -> PyResult<Py<PyAny>> {
     let df: &DataFrame = view;
     match (rows, cols) {
-        (RowAxis::One(i), AxisSel::One(j)) => np_scalar_to_py(py, &df.columns()[j], i),
-        (RowAxis::Rows(r), AxisSel::One(j)) => {
+        (RowAxis::One(i), ColumnAxis::One(j)) => np_scalar_to_py(py, &df.columns()[j], i),
+        (RowAxis::Rows(r), ColumnAxis::One(j)) => {
             let sub = project_cols(df, &[j])?.take(&r.positions()?).map_err(pyerr)?;
             let series = PySeries { inner: sub.series_at(0) };
             Ok(Py::new(py, series)?.into_any())
         }
-        (RowAxis::One(i), AxisSel::Many(c)) => {
+        (RowAxis::One(i), ColumnAxis::WholeFrame) => Ok(Py::new(py, row_at(df, i)?)?.into_any()),
+        (RowAxis::Rows(sel), ColumnAxis::WholeFrame) => Ok(Py::new(py, pf.derive_rows(view, &sel)?)?.into_any()),
+        (RowAxis::One(i), ColumnAxis::Projection(c)) => {
             let sub = project_cols(df, &c)?.take(&[i]).map_err(pyerr)?;
             Ok(Py::new(py, PyRow { inner: sub })?.into_any())
         }
-        (RowAxis::Rows(sel), AxisSel::Many(c)) => {
+        (RowAxis::Rows(sel), ColumnAxis::Projection(c)) => {
             let names: Vec<String> = c.iter().map(|&j| df.names()[j].clone()).collect();
             let rows = pf.derive_rows(view, &sel)?;
             if let Some(cached) = names
@@ -393,9 +408,6 @@ pub(crate) fn select_2d(
                 .find(|n| df.is_computed(n) && !rows.inner.has_column(n))
             {
                 return Err(uncarried_cached(cached));
-            }
-            if !explicit_projection && names.as_slice() == rows.inner.names() {
-                return Ok(Py::new(py, rows)?.into_any());
             }
             let inner = rows.inner.project(&names, 0, rows.inner.height()).map_err(pyerr)?;
             Ok(Py::new(py, rows.derive_frame(inner, volas_core::Derivation::NewSeries, TfDerivation::Project)?)?.into_any())
@@ -440,7 +452,7 @@ impl DataFrameILoc {
             if tup.len() == 2 {
                 let rows = iloc_row_axis(&tup.get_item(0)?, df.index())?;
                 let cols = iloc_col_axis(&tup.get_item(1)?, df)?;
-                return select_2d(py, &pf, &view, rows, cols, tup.get_item(1)?.cast::<PySlice>().is_err());
+                return select_2d(py, &pf, &view, rows, cols);
             }
         }
         match iloc_row_axis(key, df.index())? {
@@ -462,8 +474,8 @@ impl DataFrameILoc {
         let (rows, col) = split_row_col(key, "iloc")?;
         // Positions of the visible rows; the write path maps them onto the frame.
         let columns = match as_bool_mask(&col, pf.inner.width(), || Index::new(None, volas_core::IndexKind::Str(pf.inner.names().to_vec().into())).map(std::borrow::Cow::Owned).map_err(pyerr))? {
-            Some(selected) => AxisSel::Many(selected),
-            None => AxisSel::One(norm_idx(match position_key(&col)? {
+            Some(selected) => AssignmentColumns::Many(selected),
+            None => AssignmentColumns::One(norm_idx(match position_key(&col)? {
                 Some(j) => j,
                 None => return Err(PyTypeError::new_err(format!(
                     "'{}' object cannot be interpreted as an integer", col.get_type().name()?,
@@ -505,13 +517,13 @@ impl CachedScalar {
 
 impl PyDataFrame {
     /// Resolve every target value before the existing atomic cell-write owner runs.
-    fn assign_columns(&mut self, columns: AxisSel, positions: Vec<usize>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn assign_columns(&mut self, columns: AssignmentColumns, positions: Vec<usize>, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let columns = match columns {
-            AxisSel::One(j) => {
+            AssignmentColumns::One(j) => {
                 let values = resolve_assignment(value, self.inner.columns()[j].dtype(), positions.len())?;
                 return self.write_cells(vec![(j, positions, values)]);
             }
-            AxisSel::Many(cols) => cols,
+            AssignmentColumns::Many(cols) => cols,
         };
         if columns.len() > 1 && crate::array_like::is_array(value)? {
             return Err(PyTypeError::new_err("array assignment requires a single selected column"));
@@ -554,14 +566,9 @@ pub(crate) fn row_at(df: &DataFrame, i: usize) -> PyResult<PyRow> {
     })
 }
 
-/// A positional slice of the visible rows: a contiguous `step == 1` slice is a range;
-/// a strided one the individual positions.
+/// A positional slice of the visible rows, without allocating positions.
 pub(crate) fn positional_slice(info: &PySliceIndices) -> RowSel {
-    if info.step == 1 {
-        RowSel::Range(info.start.max(0) as usize, info.stop.max(0) as usize)
-    } else {
-        RowSel::Stride(RowStride::new(info.start.max(0) as usize, info.slicelength, info.step))
-    }
+    RowSel::Stride(RowStride::new(info.start.max(0) as usize, info.slicelength, info.step))
 }
 
 /// The rows a Python slice selects — label-based when either bound is a string
@@ -618,10 +625,7 @@ pub(crate) fn label_rows<'py>(
             index.label_slice(lo.as_ref(), hi.as_ref()).map_err(pyerr)?
         }
     };
-    Ok(match step {
-        1 => RowSel::Range(a, b),
-        step => RowSel::Stride(stepped(a, b, step)),
-    })
+    Ok(RowSel::Stride(stepped(a, b, step)))
 }
 
 /// Resolve a label slice on an integer index (`Range`, `IntRange`, `Int64`) using exact
@@ -766,7 +770,7 @@ impl DataFrameLoc {
                 if tup.len() == 2 {
                     let rows = loc_row_axis(&tup.get_item(0)?, index, df.height())?;
                     let cols = loc_col_axis(&tup.get_item(1)?, df)?;
-                    return Ok(select_2d(py, &pf, &view, rows, cols, tup.get_item(1)?.cast::<PySlice>().is_err())?);
+                    return Ok(select_2d(py, &pf, &view, rows, cols)?);
                 }
             }
             match loc_row_axis(key, index, df.height())? {
@@ -791,10 +795,10 @@ impl DataFrameLoc {
             let mut pf = pf;
             let (rows, col) = split_row_col(key, "loc")?;
             let columns = match as_bool_mask(&col, pf.inner.width(), || Index::new(None, volas_core::IndexKind::Str(pf.inner.names().to_vec().into())).map(std::borrow::Cow::Owned).map_err(pyerr))? {
-                Some(selected) => AxisSel::Many(selected),
+                Some(selected) => AssignmentColumns::Many(selected),
                 None => {
                     let name = col.extract::<String>().map_err(|_| PyTypeError::new_err("loc assignment column must be a single column name or boolean mask"))?;
-                    AxisSel::One(PyDataFrame::column_position(&pf.inner, &name)?)
+                    AssignmentColumns::One(PyDataFrame::column_position(&pf.inner, &name)?)
                 }
             };
             let len = pf.meta().range().1;

@@ -560,6 +560,15 @@ gains cross-column arithmetic or reductions (those would force the `object`/`flo
 collapse that `iterrows` suffers) — the computation surface is always the column.
 Row iteration is an anti-pattern; vectorise over columns instead.
 
+### DataFrame selections with cached directives
+
+An unbounded column slice (`:` or `::1`) uses the same derivation as selecting
+rows alone. Empty selections continue cached directives. Non-contiguous row
+selections keep only data columns, and a projection that explicitly includes an
+uncarried cached directive raises `KeyError`. A column projection on contiguous
+rows preserves the selected values as data, including when a bounded column
+slice covers every column. See [derived frames](docs/dataframe-api.md#derived-frames).
+
 ### Datetime is `i64` UTC epoch-nanoseconds
 
 Datetimes are stored as true `i64` UTC epoch-ns and **never** pushed through an `f64`

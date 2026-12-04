@@ -423,7 +423,7 @@ fn rows_by_position_continue_only_when_contiguous_in_order() {
     let df = frame(10);
     let run = df.select_rows(&[4, 5, 6], &NoReplay).unwrap();
     assert_eq!((run.origin(), run.is_computed("ema")), (4, true));
-    for positions in [&[4usize, 6][..], &[5, 4], &[]] {
+    for positions in [&[4usize, 6][..], &[5, 4]] {
         let new = df.select_rows(positions, &NoReplay).unwrap();
         assert_eq!(new.origin(), 0);
         assert_eq!(new.names(), &["close".to_string()]);

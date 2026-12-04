@@ -632,7 +632,11 @@ class DataFrame:
 
 @final
 class DataFrameILoc:
-    """Positional indexing; either tuple axis accepts a one-dimensional bool mask."""
+    """Positional indexing. Either tuple axis accepts a one-dimensional bool mask.
+
+    An empty row selection is contiguous. Column slices ``:`` and ``::1`` follow
+    row-only derivation. Bounded column slices project columns as data.
+    """
     @overload
     def __getitem__(self, key: int, /) -> Row: ...
     @overload
@@ -645,6 +649,8 @@ class DataFrameILoc:
 class DataFrameLoc:
     """Label indexing. Either tuple axis accepts a one-dimensional bool mask.
 
+    An empty row selection is contiguous. Column slices ``:`` and ``::1`` follow
+    row-only derivation. Bounded column slices project columns as data.
     Partial-date periods with an out-of-range endpoint raise OverflowError before assignment.
     """
     @overload

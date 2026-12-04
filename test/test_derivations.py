@@ -405,6 +405,113 @@ def test_an_empty_range_is_the_same_selection_in_every_form():
         assert sub.shape == (0, len(DATA) + 1) and sub.is_computed('ema:3')
 
 
+@pytest.fixture(params=['plain', 'time-frame', 'window'])
+def selection_frame(request):
+    # Three visible rows distinguish a run from a selection with a gap. The
+    # window has one extra hidden row so visible and physical offsets differ.
+    if request.param == 'plain':
+        df = DataFrame({'close': [2., 4., 8.]}, index=[10, 20, 40])
+    elif request.param == 'time-frame':
+        df = DataFrame({'close': [2., 4., 8.]}, index=T0 + np.arange(3) * MIN,
+                       time_frame='1m')
+    else:
+        df = DataFrame({'close': [0., 2., 4., 8.]}, window=3, max_lookback=['ma:2'],
+                       index=T0 + np.arange(4) * MIN)
+    df['ma:2']
+    return df
+
+
+@pytest.mark.parametrize('route', ['iloc-list', 'iloc-stride', 'loc-list', 'loc-mask', 'loc-stride'])
+@pytest.mark.parametrize('columns', [slice(None), slice(None, None, 1)], ids=['colon', 'unit-step'])
+def test_a_whole_column_slice_derives_the_same_gapped_rows(selection_frame, route, columns):
+    df = selection_frame
+    index = df.index
+    accessor = df.iloc if route.startswith('iloc') else df.loc
+    key = {'iloc-list': [0, 2], 'iloc-stride': slice(None, None, 2),
+           'loc-list': [index[0], index[2]], 'loc-mask': [True, False, True],
+           'loc-stride': slice(None, None, 2)}[route]
+    got = accessor[key, columns]
+    assert got.equals(accessor[key])
+    assert got.columns == ['close'] and got['close'].to_list() == [2., 8.]
+
+
+@pytest.mark.parametrize('accessor', ['iloc', 'loc'])
+def test_a_whole_column_slice_derives_reversed_rows(accessor):
+    df = DataFrame({'close': [2., 4.]}, index=[10, 20])
+    df['ma:2']
+    got = getattr(df, accessor)[::-1, :]
+    assert got.columns == ['close'] and got['close'].to_list() == [4., 2.]
+    assert list(got.index) == [20, 10]
+
+
+@pytest.mark.parametrize('accessor', ['iloc', 'loc'])
+def test_a_bounded_column_slice_projects_even_when_it_covers_every_column(selection_frame, accessor):
+    df = selection_frame
+    rows, cols = ((slice(1, 3), slice(0, 2)) if accessor == 'iloc'
+                  else (slice(df.index[1], df.index[2]), slice('close', 'ma:2')))
+    got = getattr(df, accessor)[rows, cols]
+    assert got.columns == ['close', 'ma:2']
+    assert got['close'].to_list() == [4., 8.] and got['ma:2'].to_list() == [3., 6.]
+    assert not got.is_computed('ma:2')
+
+
+@pytest.mark.parametrize('accessor', ['iloc', 'loc'])
+def test_naming_a_cached_column_still_requires_contiguous_frame_rows(selection_frame, accessor):
+    df = selection_frame
+    rows, column = ([0, 2], 1) if accessor == 'iloc' else ([df.index[0], df.index[2]], 'ma:2')
+    indexer = getattr(df, accessor)
+    with pytest.raises(KeyError, match="'ma:2' is a cached directive column"):
+        indexer[rows, [column]]
+    assert indexer[rows, column].to_list()[-1] == 6.
+
+
+@pytest.mark.parametrize('route', ['iloc-list', 'loc-list', 'iloc-mask', 'loc-mask',
+                                   'iloc-forward', 'iloc-reverse', 'loc-forward', 'loc-reverse'])
+@pytest.mark.parametrize('form', ['one-axis', 'whole-frame', 'projection'])
+def test_zero_selected_rows_are_contiguous(selection_frame, route, form):
+    df = selection_frame
+    pos = route.startswith('iloc')
+    indexer = df.iloc if pos else df.loc
+    beyond = 41 if isinstance(df.index[-1], (int, np.integer)) else T0 + 4 * MIN
+    key = {'iloc-list': [], 'loc-list': [], 'iloc-mask': [False, False, False],
+           'loc-mask': df['close'] > 8., 'iloc-forward': slice(0, 0, 2),
+           'iloc-reverse': slice(0, 0, -1), 'loc-forward': slice(beyond, None, 2),
+           'loc-reverse': slice(df.index[0], df.index[-1], -1)}[route]
+    if form == 'one-axis':
+        got = indexer[key]
+    elif form == 'whole-frame':
+        got = indexer[key, :]
+    else:
+        got = indexer[key, [0, 1] if pos else ['close', 'ma:2']]
+    assert got.shape == (0, 2) and got.columns == ['close', 'ma:2']
+    assert got.is_computed('ma:2') == (form != 'projection')
+
+
+def test_an_empty_bracket_mask_keeps_cached_columns(selection_frame):
+    got = selection_frame[selection_frame['close'] > 8.]
+    assert got.shape == (0, 2) and got.is_computed('ma:2')
+
+
+@pytest.mark.parametrize('index', [None, [10, 30], ['a', 'b'], T0 + np.arange(2) * MIN],
+                         ids=['range-index', 'int-index', 'string-index', 'datetime-index'])
+@pytest.mark.parametrize('method', ['sort_index', 'dropna', 'drop_duplicates'])
+def test_empty_frame_row_methods_keep_cached_columns(index, method):
+    df = DataFrame({'close': [2., 4.]}, index=index)
+    df['ma:2']
+    got = getattr(df.iloc[1:1], method)()
+    assert got.shape == (0, 2) and got.is_computed('ma:2')
+
+
+@pytest.mark.parametrize('method', ['drop', 'nlargest', 'nsmallest', 'dropna'])
+def test_row_methods_selecting_zero_rows_keep_cached_columns(method):
+    values = [float('nan'), float('nan')] if method == 'dropna' else [2., 4.]
+    df = DataFrame({'close': values})
+    df['ma:2']
+    args = {'drop': ([0, 1],), 'nlargest': (0, 'close'), 'nsmallest': (0, 'close'), 'dropna': ()}
+    got = getattr(df, method)(*args[method])
+    assert got.shape == (0, 2) and got.is_computed('ma:2')
+
+
 def test_cumulators_without_a_time_frame_raise_on_a_copy_too():
     with pytest.raises(ValueError, match='cumulators requires time_frame'):
         DataFrame(cached(['ema:3']), cumulators={'close': 'sum'})
