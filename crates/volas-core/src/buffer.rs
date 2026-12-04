@@ -265,50 +265,6 @@ impl<T: Element + Clone> Buffer<T> {
             None => self.as_slice().to_vec(),
         }
     }
-
-    /// The rows `[start, end)` as a fresh owned buffer. A slice of a buffer known to
-    /// hold no NaN holds none either.
-    pub fn slice(&self, start: usize, end: usize) -> Buffer<T> {
-        self.slice_with_spare(start, end, 0)
-    }
-
-    /// Copy a range into its own mutable owner with room for the next appends.
-    pub(crate) fn slice_with_spare(&self, start: usize, end: usize, spare: usize) -> Buffer<T> {
-        let source = &self.as_slice()[start..end];
-        let mut values = Vec::with_capacity(source.len().saturating_add(spare));
-        values.extend_from_slice(source);
-        let nan = if self.nan_state() == NO_NAN {
-            NO_NAN
-        } else {
-            UNKNOWN
-        };
-        let out = Buffer::from_vec(values);
-        out.set_nan_state(nan);
-        out.input.set(self.subrange_input_state());
-        out
-    }
-
-    /// Compact a bounded live owner without reallocating its next append cycle.
-    pub(crate) fn compact_range(&mut self, start: usize, end: usize, spare: usize)
-    where T: Copy {
-        let nan = self.nan_state();
-        let input = self.subrange_input_state();
-        // A unique seed may still be enormous. Keep only bounded capacity,
-        // just as for borrowed or shared sources, rather than pin that seed.
-        if self.capacity() <= (end - start).saturating_add(spare) {
-            let compacted = self.with_sole_vec(|values| {
-                values.copy_within(start..end, 0);
-                values.truncate(end - start);
-                values.reserve_exact(spare);
-            });
-            if compacted.is_some() {
-                self.nan.set(if nan == NO_NAN { NO_NAN } else { UNKNOWN });
-                self.input.set(input);
-                return;
-            }
-        }
-        *self = self.slice_with_spare(start, end, spare);
-    }
 }
 
 /// A float element: one that can be NaN.
@@ -616,7 +572,7 @@ mod tests {
         clean.set(0, f64::NEG_INFINITY);
         assert_eq!(clean.known_has_nonfinite(), Some(true));
         assert_eq!(owner[2], 3.0);
-        let selected = structural.slice(2, 3);
+        let selected = structural.slice(2, 3).unwrap();
         assert_eq!(selected.known_has_nonfinite(), None);
         assert!(!selected.has_nonfinite());
         assert!(Buffer::from_shared_known_range(owner, 0..4, false, None).is_none());
@@ -638,7 +594,7 @@ mod tests {
         let dirty = Buffer::from_shared_range(owner, 0..3).unwrap();
         assert!(dirty.has_nonfinite());
         assert_eq!(dirty.known_has_nonfinite(), Some(true));
-        assert_eq!(dirty.slice(2, 3).known_has_nonfinite(), None);
+        assert_eq!(dirty.slice(2, 3).unwrap().known_has_nonfinite(), None);
         assert!(!dirty.has_nan());
     }
 
@@ -660,7 +616,7 @@ mod tests {
         b.append_repeated(f64::NEG_INFINITY, 2);
         assert!(b.has_nonfinite());
         assert_eq!(clean.known_has_nonfinite(), Some(false));
-        assert_eq!(clean.slice(0, 2).known_has_nonfinite(), Some(false));
+        assert_eq!(clean.slice(0, 2).unwrap().known_has_nonfinite(), Some(false));
         b.truncate(4);
         assert_eq!(b.known_has_nonfinite(), None);
         assert!(!b.has_nonfinite());
@@ -817,7 +773,7 @@ mod tests {
         assert_eq!(b.known_has_nan(), None);
         assert!(b.has_nan());
         assert_eq!(b.clone().known_has_nan(), None);
-        assert_eq!(b.slice(1, 2).known_has_nan(), None);
+        assert_eq!(b.slice(1, 2).unwrap().known_has_nan(), None);
         let mut owned = b.clone();
         owned.append(&[3.0]); // copied in: owned now, its fact taken from the copy
         assert!(!owned.is_borrowed());
@@ -976,14 +932,14 @@ mod tests {
     #[test]
     fn a_slice_of_a_nan_free_buffer_is_nan_free() {
         let b = Buffer::from_vec(vec![1.0, 2.0, 3.0]);
-        assert_eq!(b.slice(0, 2).known_has_nan(), None);
+        assert_eq!(b.slice(0, 2).unwrap().known_has_nan(), None);
         assert!(!b.has_nan());
-        let s = b.slice(1, 3);
+        let s = b.slice(1, 3).unwrap();
         assert_eq!(s.as_slice(), &[2.0, 3.0]);
         assert_eq!(s.known_has_nan(), Some(false));
         let n = Buffer::from_vec(vec![NAN, 1.0]);
         assert!(n.has_nan());
-        let t = n.slice(1, 2); // the NaN may be outside the slice
+        let t = n.slice(1, 2).unwrap(); // the NaN may be outside the slice
         assert_eq!(t.known_has_nan(), None);
         assert!(!t.has_nan());
     }

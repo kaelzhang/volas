@@ -172,6 +172,16 @@ impl<T: Element> Buffer<T> {
         }
     }
 
+    /// Whether this view is the sole owner of its growable allocation (no clone or export).
+    #[inline]
+    pub(crate) fn is_sole_owner(&self) -> bool {
+        matches!(
+            &self.owner,
+            Owner::Shared(shared)
+                if Arc::strong_count(shared) == 1 && Arc::weak_count(shared) == 0
+        )
+    }
+
     /// Whether this view sits at the end of its allocation with room for
     /// `additional` rows, so they would be appended in place.
     #[inline]
@@ -244,20 +254,37 @@ impl<T: Element> Buffer<T> {
         if self.input.get() == IMMUTABLE_UNKNOWN { self.input.set(UNKNOWN); }
     }
 
+    /// Capacity of this view's allocation when it is the sole owner (`None` if
+    /// shared with another view/export or backed by foreign storage).
+    #[inline]
+    pub(super) fn sole_capacity(&self) -> Option<usize> {
+        match &self.owner {
+            Owner::Shared(alloc) if Arc::strong_count(alloc) == 1 => Some(alloc.cap),
+            _ => None,
+        }
+    }
+
     /// Give this view room for `additional` more rows at the end of an allocation
     /// no other view can append to or read: in place when it is the only owner, else
     /// in a copy with the spare a grown `Vec` would keep. Values and facts are unchanged.
     #[cold]
     #[inline(never)]
     pub(super) fn reserve_slow(&mut self, additional: usize) -> crate::Result<()> {
-        if let Some(reserved) = self.with_sole_vec(|values| values.try_reserve(additional)) {
-            return reserved.map_err(crate::column::capacity::allocation_error);
-        }
         let len = self.len;
         let needed = len.checked_add(additional).ok_or_else(crate::column::capacity::capacity_error)?;
+        if let Some(reserved) = self.with_sole_vec(|values| {
+            let cap = values.capacity();
+            if cap < needed {
+                crate::admit_storage::<T>(crate::capacity::growth_capacity(cap, needed), "column growth")?;
+            }
+            values.try_reserve(additional).map_err(crate::column::capacity::allocation_error)
+        }) {
+            return reserved;
+        }
+        let target = crate::capacity::growth_capacity(len, needed);
+        crate::admit_storage::<T>(target, "column growth")?;
         let mut values = Vec::new();
-        values.try_reserve(crate::capacity::growth_capacity(len, needed))
-            .map_err(crate::column::capacity::allocation_error)?;
+        values.try_reserve(target).map_err(crate::column::capacity::allocation_error)?;
         values.extend_from_slice(self.as_slice());
         self.replace_storage(values);
         Ok(())
@@ -395,22 +422,19 @@ impl<T: Element> Buffer<T> {
         self.push_repeated(value, len);
     }
 
-    /// Claim the entire output before generating it, so the loop only writes values.
-    /// The generator is an internal arithmetic progression and cannot panic.
+    /// Append `count` generated values into claimed tail storage. After
+    /// [`try_reserve`](Self::try_reserve), `spare` wins the tail without allocating.
     #[inline]
-    pub(crate) fn try_extend_generated(&mut self, count: usize, value: impl Fn(usize) -> T) -> crate::Result<()> {
-        if count == 0 { return Ok(()); }
-        if !self.claim(count) { self.try_claim_slow(count)?; }
+    pub(crate) fn extend_generated(&mut self, count: usize, value: impl Fn(usize) -> T) {
+        if count == 0 { return; }
         self.set_nan_state(UNKNOWN);
         self.input.set(UNKNOWN);
-        // SAFETY: the claim wins exactly these unwritten slots for this view.
-        let at = unsafe { self.ptr.as_ptr().add(self.len) };
+        let at = self.spare(count);
         for i in 0..count {
-            // SAFETY: each position in the claimed tail is initialized once.
+            // SAFETY: `spare` won `[len, len + count)` for this view.
             unsafe { at.add(i).write(value(i)) };
         }
         self.len += count;
-        Ok(())
     }
 
     /// Append each of `values` in turn, as [`extend_from_slice`](Self::extend_from_slice).

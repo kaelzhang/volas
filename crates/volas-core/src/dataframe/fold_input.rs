@@ -222,8 +222,8 @@ impl AdmittedBar<'_, '_> {
             for (name, col) in frame.names.iter().zip(self.rows.columns()) { frame.check_lead_values(name, col, 0, 1)?; }
         }
         let plan = frame.index.admit_input(&self.rows.index)?.row_plan(0, 0)?;
-        frame.prepare_columns(&self.rows, true, plan.appended(), plan.replaces(), None)?;
-        Ok(AdmittedAppend { frame, rows: &self.rows, plan: Some(plan) })
+        let prepared = frame.prepare_row_append(&self.rows, true, &plan)?;
+        Ok(AdmittedAppend { frame, rows: &self.rows, prepared: Some((plan, prepared)) })
     }
 }
 
@@ -231,26 +231,27 @@ impl AdmittedBar<'_, '_> {
 fn schema_error() -> VolasError { VolasError::Shape("fold admission schema no longer matches its target".into()) }
 fn last(frame: &DataFrame) -> Result<usize> { frame.height.checked_sub(1).ok_or_else(schema_error) }
 
-/// An append whose schema and labels have already been admitted. The mutable
-/// destination cannot change while a downstream aggregate checks its arithmetic.
+/// An append whose schema, columns, and index labels have already been admitted
+/// and reserved. The mutable destination cannot change while a downstream
+/// aggregate checks its arithmetic.
 pub struct AdmittedAppend<'f, 'r> {
     frame: &'f mut DataFrame,
     rows: &'r DataFrame,
-    plan: Option<crate::index::RowPlan<'r>>,
+    prepared: Option<(crate::index::RowPlan<'r>, super::admit_prepare::PreparedFrameIndex)>,
 }
 impl AdmittedAppend<'_, '_> {
     /// Whether this bar replaces the destination's latest row.
-    pub fn replaces(&self) -> bool { self.plan.as_ref().unwrap().replaces() }
-    /// Publish the single admitted index plan and its bar.
+    pub fn replaces(&self) -> bool { self.prepared.as_ref().unwrap().0.replaces() }
+    /// Publish the single admitted index plan and its bar without allocating.
     pub fn land(mut self) -> Result<()> {
-        let result = self.frame.commit_prepared_rows(self.rows, true, self.plan.take().unwrap());
-        if result.is_err() { for col in &mut self.frame.columns { col.finish_growth(); } }
-        result
+        let (plan, prepared) = self.prepared.take().unwrap();
+        self.frame.commit_prepared_rows(self.rows, true, plan, prepared);
+        Ok(())
     }
 }
 
 impl Drop for AdmittedAppend<'_, '_> {
-    fn drop(&mut self) { if self.plan.is_some() { for col in &mut self.frame.columns { col.finish_growth(); } } }
+    fn drop(&mut self) { if self.prepared.is_some() { for col in &mut self.frame.columns { col.finish_growth(); } } }
 }
 
 mod bound;

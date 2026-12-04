@@ -49,12 +49,12 @@ fn bounded_input_fact_follows_tracked_appends_and_copy_on_write() {
     assert_eq!(values.known_input_fact(), Some(Finite));
     values.append_repeated(f64::NEG_INFINITY, 1);
     assert_eq!(values.known_input_fact(), Some(NonFinite));
-    assert_eq!(values.slice(0, 4).known_input_fact(), None);
+    assert_eq!(values.slice(0, 4).unwrap().known_input_fact(), None);
     values.set(6, 4.0);
     assert_eq!(values.known_input_fact(), None);
     assert_eq!(values.input_fact(), Finite);
     assert_eq!(snapshot.known_input_fact(), Some(Bounded));
-    assert_eq!(snapshot.slice(1, 3).known_input_fact(), Some(Bounded));
+    assert_eq!(snapshot.slice(1, 3).unwrap().known_input_fact(), Some(Bounded));
 
     let mut copy = snapshot.clone();
     copy.scatter(&[0, 0, 1], |k| [f64::INFINITY, 1.0, 2.0][k]);

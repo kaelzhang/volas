@@ -136,8 +136,8 @@ impl Column {
             return self.endpoint_columns(op, groups, spare_rows, spare_bytes, finite).map_err(|e| (0, e));
         }
         Ok(match self {
-            Column { data: ColumnData::F64(s) } => Column::f64(collect_with_spare(groups.map(|r| float_reduce(op, s, r[0], r[1..].iter().copied(), finite)), spare_rows)),
-            Column { data: ColumnData::F32(s) } => Column::f32(collect_with_spare(groups.map(|r| float_reduce(op, s, r[0], r[1..].iter().copied(), finite)), spare_rows)),
+            Column { data: ColumnData::F64(s) } => Column::f64(collect_with_spare(groups.map(|r| float_reduce(op, s, r[0], r[1..].iter().copied(), finite)), spare_rows).map_err(|e| (0, e))?),
+            Column { data: ColumnData::F32(s) } => Column::f32(collect_with_spare(groups.map(|r| float_reduce(op, s, r[0], r[1..].iter().copied(), finite)), spare_rows).map_err(|e| (0, e))?),
             Column { data: ColumnData::I64(s, sv) } => {
                 let (values, valid) = int_groups(op, s, sv, groups, DType::I64, spare_rows)?;
                 Column::i64_masked(values, valid)
@@ -146,7 +146,7 @@ impl Column {
                 let (values, valid) = int_groups(op, s, sv, groups, DType::I32, spare_rows)?;
                 Column::i32_masked(values, valid)
             }
-            Column { data: ColumnData::Datetime(s) } => Column::datetime(collect_with_spare(groups.map(|r| instant_reduce(op, s, r[0], r[1..].iter().copied())), spare_rows)),
+            Column { data: ColumnData::Datetime(s) } => Column::datetime(collect_with_spare(groups.map(|r| instant_reduce(op, s, r[0], r[1..].iter().copied())), spare_rows).map_err(|e| (0, e))?),
             _ => unreachable!("the support table admits no other pair"), // LCOV_EXCL_LINE
         })
     }
@@ -159,32 +159,32 @@ impl Column {
     ) -> Result<Column> {
         Ok(match self {
             Column { data: ColumnData::F64(s) } => {
-                let (values, _, missing) = float_endpoint_values(op, groups, s, spare, finite);
+                let (values, _, missing) = float_endpoint_values(op, groups, s, spare, finite)?;
                 let mut out = Column::f64(values);
                 // Match the original builder's learned NaN fact as well as its bits.
                 if let (Some(row), Column { data: ColumnData::F64(v) }) = (missing, &mut out) { v.set(row, f64::NAN); }
                 out
             }
             Column { data: ColumnData::F32(s) } => {
-                let (values, _, missing) = float_endpoint_values(op, groups, s, spare, finite);
+                let (values, _, missing) = float_endpoint_values(op, groups, s, spare, finite)?;
                 let mut out = Column::f32(values);
                 if let (Some(row), Column { data: ColumnData::F32(v) }) = (missing, &mut out) { v.set(row, f32::NAN); }
                 out
             }
             Column { data: ColumnData::Datetime(s) } => {
-                let (values, _, _) = endpoint_values(op, groups, s, |r| s[r] != i64::MIN, |_| i64::MIN, spare);
+                let (values, _, _) = endpoint_values(op, groups, s, |r| s[r] != i64::MIN, |_| i64::MIN, spare)?;
                 Column::datetime(values)
             }
             Column { data: ColumnData::I64(s, v) } => {
-                let (values, valid, _) = endpoint_values(op, groups, s, |r| v.is_valid(r), |x| x, spare);
+                let (values, valid, _) = endpoint_values(op, groups, s, |r| v.is_valid(r), |x| x, spare)?;
                 Column::i64_masked(values, valid)
             }
             Column { data: ColumnData::I32(s, v) } => {
-                let (values, valid, _) = endpoint_values(op, groups, s, |r| v.is_valid(r), |x| x, spare);
+                let (values, valid, _) = endpoint_values(op, groups, s, |r| v.is_valid(r), |x| x, spare)?;
                 Column::i32_masked(values, valid)
             }
             Column { data: ColumnData::Bool(s, v) } => {
-                let (values, valid, _) = endpoint_values(op, groups, s, |r| v.is_valid(r), |x| x, spare);
+                let (values, valid, _) = endpoint_values(op, groups, s, |r| v.is_valid(r), |x| x, spare)?;
                 Column::bool_masked(values, valid)
             }
             Column { data: ColumnData::Str(_, v) } => {
@@ -513,7 +513,7 @@ fn int_groups<'a, T: crate::buffer::Element + Copy + Into<i64> + TryFrom<i64>>(
 ) -> std::result::Result<(Vec<T>, Validity), (usize, VolasError)> {
     let n = groups.len();
     let mut valid = Validity::default();
-    let mut values = Vec::with_capacity(reserved_capacity::<T>(n, spare));
+    let mut values = reserve_with_spare(n, spare, "column values").map_err(|e| (0, e))?;
     for (i, rows) in groups.enumerate() {
         let value = int_reduce(op, s, sv, rows[0], rows[1..].iter().copied(), dtype).map_err(|e| (i, e))?;
         valid.set_in_bounds(i, n, value.is_some());
@@ -593,14 +593,14 @@ fn float_endpoint_scan<T: Float>(s: &Buffer<T>, first: usize, rest: impl Iterato
 fn float_endpoint_values<'a, T: FloatInput>(
     op: CombineOp, groups: impl ExactSizeIterator<Item = &'a [usize]>,
     s: &Buffer<T>, spare: usize, finite: bool,
-) -> (Vec<T>, Validity, Option<usize>) {
+) -> Result<(Vec<T>, Validity, Option<usize>)> {
     if finite {
         let values = collect_with_spare(groups.map(|rows| {
             let first = rows[0];
             let last = rows[rows.len() - 1];
             s[endpoint_position(op, first, last, true)]
-        }), spare);
-        (values, Validity::default(), None)
+        }), spare)?;
+        Ok((values, Validity::default(), None))
     } else {
         endpoint_values(op, groups, s, |r| !s[r].is_missing_value(), |_| T::NAN, spare)
     }
@@ -813,25 +813,33 @@ fn fold_overflow(dtype: DType) -> VolasError {
     crate::numeric::overflow(dtype, "a time-frame fold")
 }
 
-/// Materialize an exact-length iterator once, retaining spare append capacity.
-pub(super) fn collect_with_spare<T>(values: impl ExactSizeIterator<Item = T>, spare: usize) -> Vec<T> {
-    let mut out = Vec::with_capacity(reserved_capacity::<T>(values.len(), spare));
-    out.extend(values);
-    out
+/// Reserve exact capacity for `len + spare` elements (keeping the normal Vec growth
+/// minimum when `spare > 0`), admitting host physical memory and failing cleanly.
+fn reserve_with_spare<T>(len: usize, spare: usize, storage: &'static str) -> Result<Vec<T>> {
+    let capacity = len
+        .checked_add(spare)
+        .ok_or_else(|| crate::capacity::reservation_error(len, storage))?;
+    let capacity = if spare == 0 {
+        capacity
+    } else {
+        capacity.max(if std::mem::size_of::<T>() == 1 { 8 } else { 4 })
+    };
+    crate::reserve_rows(capacity, storage)
 }
 
-/// Keep the normal Vec growth minimum for a buffer that will continue appending.
-fn reserved_capacity<T>(len: usize, spare: usize) -> usize {
-    let capacity = len + spare;
-    if spare == 0 { capacity } else { capacity.max(if std::mem::size_of::<T>() == 1 { 8 } else { 4 }) }
+/// Materialize an exact-length iterator once, retaining spare append capacity.
+pub(super) fn collect_with_spare<T>(values: impl ExactSizeIterator<Item = T>, spare: usize) -> Result<Vec<T>> {
+    let mut out = reserve_with_spare(values.len(), spare, "column values")?;
+    out.extend(values);
+    Ok(out)
 }
 
 fn endpoint_values<'a, T: Copy>(
     op: CombineOp, groups: impl ExactSizeIterator<Item = &'a [usize]>, source: &[T],
     present: impl Fn(usize) -> bool, absent: impl Fn(T) -> T, spare: usize,
-) -> (Vec<T>, Validity, Option<usize>) {
+) -> Result<(Vec<T>, Validity, Option<usize>)> {
     let n = groups.len();
-    let mut values = Vec::with_capacity(reserved_capacity::<T>(n, spare));
+    let mut values = reserve_with_spare(n, spare, "column values")?;
     let mut valid = Validity::default();
     let mut missing = None;
     for (i, rows) in groups.enumerate() {
@@ -841,7 +849,7 @@ fn endpoint_values<'a, T: Copy>(
         valid.set_in_bounds(i, n, present);
         values.push(if present { source[row] } else { missing.get_or_insert(i); absent(source[row]) });
     }
-    (values, valid, missing)
+    Ok((values, valid, missing))
 }
 
 #[cfg(test)]

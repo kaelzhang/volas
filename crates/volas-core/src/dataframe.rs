@@ -636,12 +636,15 @@ impl crate::column::F64Export for RowMajorF64<'_> {
 mod fold_input;
 pub use fold_input::{AdmittedAppend, AdmittedBar, AdmittedBars, CheckpointFold, FoldLayout};
 mod admit;
+mod admit_prepare;
 pub use admit::{FoldedRow, FormingFold};
 pub use admit::Retained;
 mod cells;
 pub use cells::{CellWrite, CellWrites};
 mod derive;
 pub use derive::{CarriedStates, Replay};
+#[doc(hidden)]
+pub use derive::CompactionCheckpoint;
 mod lead;
 mod computed;
 pub use computed::StaleComputed;

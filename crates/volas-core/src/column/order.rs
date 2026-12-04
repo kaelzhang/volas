@@ -5,18 +5,24 @@ use super::*;
 use super::fold::collect_with_spare;
 
 impl Column {
-    /// A contiguous `[start, end)` slice (a fresh buffer, admitting string bytes).
+    /// A contiguous `[start, end)` slice (a fresh buffer, admitting and reserving fallibly).
     pub fn slice(&self, start: usize, end: usize) -> Result<Column> {
         Ok(match self {
-            Column { data: ColumnData::F64(v) } => Column { data: ColumnData::F64(v.slice(start, end)) },
-            Column { data: ColumnData::F32(v) } => Column { data: ColumnData::F32(v.slice(start, end)) },
+            Column { data: ColumnData::F64(v) } => Column { data: ColumnData::F64(v.slice(start, end)?) },
+            Column { data: ColumnData::F32(v) } => Column { data: ColumnData::F32(v.slice(start, end)?) },
             Column { data: ColumnData::Bool(v, val) } => {
-                Column::bool_masked(v[start..end].to_vec(), val.slice(start, end)?)
+                Column { data: ColumnData::Bool(v.slice(start, end)?, val.slice(start, end)?) }
             }
-            Column { data: ColumnData::I64(v, val) } => Column::i64_masked(v[start..end].to_vec(), val.slice(start, end)?),
-            Column { data: ColumnData::I32(v, val) } => Column::i32_masked(v[start..end].to_vec(), val.slice(start, end)?),
-            Column { data: ColumnData::Str(v, val) } => Column { data: ColumnData::Str(v.slice(start, end)?, val.slice(start, end)?) },
-            Column { data: ColumnData::Datetime(v) } => Column::datetime(v[start..end].to_vec()),
+            Column { data: ColumnData::I64(v, val) } => {
+                Column { data: ColumnData::I64(v.slice(start, end)?, val.slice(start, end)?) }
+            }
+            Column { data: ColumnData::I32(v, val) } => {
+                Column { data: ColumnData::I32(v.slice(start, end)?, val.slice(start, end)?) }
+            }
+            Column { data: ColumnData::Str(v, val) } => {
+                Column { data: ColumnData::Str(v.slice(start, end)?, val.slice(start, end)?) }
+            }
+            Column { data: ColumnData::Datetime(v) } => Column { data: ColumnData::Datetime(v.slice(start, end)?) },
         })
     }
 
@@ -24,21 +30,32 @@ impl Column {
     /// the next append cycle. Other dtypes already have ordinary owned slices.
     pub(crate) fn slice_with_spare(&self, start: usize, end: usize, spare: usize) -> Result<Column> {
         match self {
-            Column { data: ColumnData::F64(v) } => Ok(Column { data: ColumnData::F64(v.slice_with_spare(start, end, spare)) }),
-            Column { data: ColumnData::F32(v) } => Ok(Column { data: ColumnData::F32(v.slice_with_spare(start, end, spare)) }),
+            Column { data: ColumnData::F64(v) } => Ok(Column { data: ColumnData::F64(v.slice_with_spare(start, end, spare)?) }),
+            Column { data: ColumnData::F32(v) } => Ok(Column { data: ColumnData::F32(v.slice_with_spare(start, end, spare)?) }),
             _ => self.slice(start, end),
         }
     }
 
-    /// Live compaction reuses unique bounded float allocations; other dtypes
-    /// retain their ordinary independent slicing semantics.
-    pub(crate) fn compact_range(&mut self, start: usize, end: usize, spare: usize) -> Result<()> {
-        match self {
-            Column { data: ColumnData::F64(v) } => v.compact_range(start, end, spare),
-            Column { data: ColumnData::F32(v) } => v.compact_range(start, end, spare),
-            _ => *self = self.slice(start, end)?,
+    /// Prepare the fallible half of compacting `[start, end)` with `spare` live float
+    /// capacity: `Ok(None)` when the column can shift in place without allocating
+    /// (committed by [`compact_in_place`](Self::compact_in_place)), or `Ok(Some(col))`
+    /// holding a freshly allocated replacement. Never mutates `self`.
+    pub(crate) fn prepare_compact(&self, start: usize, end: usize, spare: usize) -> Result<Option<Column>> {
+        if self.can_compact_in_place(start, end, spare) {
+            Ok(None)
+        } else {
+            self.slice_with_spare(start, end, spare).map(Some)
         }
-        Ok(())
+    }
+
+    /// Commit the allocation-free in-place half of compaction for a column where
+    /// [`prepare_compact`](Self::prepare_compact) returned `Ok(None)`.
+    pub(crate) fn compact_in_place(&mut self, start: usize, end: usize) {
+        match self {
+            Column { data: ColumnData::F64(v) } => v.compact_in_place(start, end),
+            Column { data: ColumnData::F32(v) } => v.compact_in_place(start, end),
+            _ => unreachable!("only float columns compact in place"), // LCOV_EXCL_LINE
+        }
     }
 
     /// Gather the given positions into a new column (fancy indexing).
@@ -54,19 +71,19 @@ impl Column {
     pub(crate) fn gather(&self, rows: impl ExactSizeIterator<Item = usize> + Clone, spare: usize, bytes: usize) -> Result<Column> {
         let validity = |val: &Validity| val.take_indices(rows.clone());
         Ok(match self {
-            Column { data: ColumnData::F64(v) } => Column::f64(collect_with_spare(rows.map(|i| v[i]), spare)),
-            Column { data: ColumnData::F32(v) } => Column::f32(collect_with_spare(rows.map(|i| v[i]), spare)),
+            Column { data: ColumnData::F64(v) } => Column::f64(collect_with_spare(rows.map(|i| v[i]), spare)?),
+            Column { data: ColumnData::F32(v) } => Column::f32(collect_with_spare(rows.map(|i| v[i]), spare)?),
             Column { data: ColumnData::Bool(v, val) } => {
                 let valid = validity(val)?;
-                Column::bool_masked(collect_with_spare(rows.map(|i| v[i]), spare), valid)
+                Column::bool_masked(collect_with_spare(rows.map(|i| v[i]), spare)?, valid)
             }
             Column { data: ColumnData::I64(v, val) } => {
                 let valid = validity(val)?;
-                Column::i64_masked(collect_with_spare(rows.map(|i| v[i]), spare), valid)
+                Column::i64_masked(collect_with_spare(rows.map(|i| v[i]), spare)?, valid)
             }
             Column { data: ColumnData::I32(v, val) } => {
                 let valid = validity(val)?;
-                Column::i32_masked(collect_with_spare(rows.map(|i| v[i]), spare), valid)
+                Column::i32_masked(collect_with_spare(rows.map(|i| v[i]), spare)?, valid)
             }
             // Gather straight into one contiguous `StrBuffer` (no intermediate
             // `Vec<String>`, so no per-cell allocation), admitting total bytes first.
@@ -110,7 +127,7 @@ impl Column {
                 for i in rows { builder.push(v.get(i)); }
                 Column { data: ColumnData::Str(builder.finish(), valid) }
             }
-            Column { data: ColumnData::Datetime(v) } => Column::datetime(collect_with_spare(rows.map(|i| v[i]), spare)),
+            Column { data: ColumnData::Datetime(v) } => Column::datetime(collect_with_spare(rows.map(|i| v[i]), spare)?),
         })
     }
 
@@ -383,53 +400,42 @@ impl Column {
             return self.append(&converted);
         }
         self.prepare_growth(other.len(), Some(other), None, false)?;
-        let result = self.append_whole(other.whole());
+        self.append_whole(other.whole());
         self.finish_growth();
-        result
+        Ok(())
     }
 
     /// Commit the already admitted suffix without materializing columns or labels.
     pub(crate) fn whole(&self) -> WholeColumn<'_> { WholeColumn(self) }
 
-    pub(crate) fn append_whole(&mut self, source: WholeColumn<'_>) -> Result<()> {
+    pub(crate) fn append_whole(&mut self, source: WholeColumn<'_>) {
         self.append_from::<0>(source.0)
     }
 
     #[inline]
-    pub(crate) fn append_from<const START: usize>(&mut self, other: &Column) -> Result<()> {
+    pub(crate) fn append_from<const START: usize>(&mut self, other: &Column) {
         let start = START;
         match (self, other) {
-            (Column { data: ColumnData::F64(a) }, Column { data: ColumnData::F64(b) }) => {
-                a.append(&b[start..]);
-                Ok(())
-            }
-            (Column { data: ColumnData::F32(a) }, Column { data: ColumnData::F32(b) }) => {
-                a.append(&b[start..]);
-                Ok(())
-            }
+            (Column { data: ColumnData::F64(a) }, Column { data: ColumnData::F64(b) }) => a.append(&b[start..]),
+            (Column { data: ColumnData::F32(a) }, Column { data: ColumnData::F32(b) }) => a.append(&b[start..]),
             (Column { data: ColumnData::Bool(a, av) }, Column { data: ColumnData::Bool(b, bv) }) => {
                 append_validity(av, a.len(), bv, start..b.len());
                 a.extend_from_slice(&b[start..]);
-                Ok(())
             }
             (Column { data: ColumnData::I64(a, av) }, Column { data: ColumnData::I64(b, bv) }) => {
                 append_validity(av, a.len(), bv, start..b.len());
                 a.extend_from_slice(&b[start..]);
-                Ok(())
             }
             (Column { data: ColumnData::I32(a, av) }, Column { data: ColumnData::I32(b, bv) }) => {
                 append_validity(av, a.len(), bv, start..b.len());
                 a.extend_from_slice(&b[start..]);
-                Ok(())
             }
             (Column { data: ColumnData::Str(a, av) }, Column { data: ColumnData::Str(b, bv) }) => {
                 append_validity(av, a.len(), bv, start..b.len());
                 a.extend(b.iter().skip(start));
-                Ok(())
             }
             (Column { data: ColumnData::Datetime(a) }, Column { data: ColumnData::Datetime(b) }) => {
                 a.extend_from_slice(&b[start..]);
-                Ok(())
             }
             _ => unreachable!("dtypes matched above"), // LCOV_EXCL_LINE
         }
@@ -461,10 +467,14 @@ impl Column {
         if self.dtype() != src.dtype() {
             let cell = src.slice(src_row, src_row + 1)?;
             let converted = cell.convert_lossless(self.dtype()).map_err(|e| self.append_error(src, e))?;
+            self.prepare_growth(0, Some(&converted), Some(0), true)?;
             self.set_last_from_admitted(last, &converted, 0);
+            self.finish_growth();
             return Ok(());
         }
+        self.prepare_growth(0, Some(src), Some(src_row), true)?;
         self.set_last_from_admitted(last, src, src_row);
+        self.finish_growth();
         Ok(())
     }
 
@@ -557,12 +567,37 @@ impl Column {
     pub fn write_rows(&mut self, from: usize, src: &Column) -> Result<()> {
         let n = self.len();
         if from > n { return Err(VolasError::Shape("column write start out of bounds".into())); }
+        if self.dtype() != src.dtype() {
+            return Err(VolasError::DType(format!(
+                "cannot write {} rows into a {} column",
+                src.dtype(),
+                self.dtype()
+            )));
+        }
         let k = src.len().min(n - from);
+        if k == 0 {
+            return Ok(());
+        }
         let presence = |val: &mut Validity, sv: &Validity| {
             for i in 0..k {
                 val.set_in_bounds(from + i, n, sv.is_valid(i));
             }
         };
+        if let (Column { data: ColumnData::Str(a, av) }, Column { data: ColumnData::Str(b, bv) }) = (&mut *self, src) {
+            let rebuilt = StrBuffer::try_from_slices((0..n).map(|i| {
+                if i >= from && i < from + k {
+                    b.get(i - from)
+                } else {
+                    a.get(i)
+                }
+            }))?;
+            av.prepare_scatter(n, from, bv.has_nulls())?;
+            *a = rebuilt;
+            presence(av, bv);
+            av.finish_growth();
+            return Ok(());
+        }
+        self.prepare_scatter(from, src.has_missing())?;
         match (self, src) {
             (Column { data: ColumnData::F64(a) }, Column { data: ColumnData::F64(b) }) => a.tail_mut(from)[..k].copy_from_slice(&b[..k]),
             (Column { data: ColumnData::F32(a) }, Column { data: ColumnData::F32(b) }) => a.tail_mut(from)[..k].copy_from_slice(&b[..k]),
@@ -570,33 +605,19 @@ impl Column {
             (Column { data: ColumnData::I64(a, av) }, Column { data: ColumnData::I64(b, bv) }) => {
                 a.tail_mut(from)[..k].copy_from_slice(&b[..k]);
                 presence(av, bv);
+                av.finish_growth();
             }
             (Column { data: ColumnData::I32(a, av) }, Column { data: ColumnData::I32(b, bv) }) => {
                 a.tail_mut(from)[..k].copy_from_slice(&b[..k]);
                 presence(av, bv);
+                av.finish_growth();
             }
             (Column { data: ColumnData::Bool(a, av) }, Column { data: ColumnData::Bool(b, bv) }) => {
                 a.tail_mut(from)[..k].copy_from_slice(&b[..k]);
                 presence(av, bv);
+                av.finish_growth();
             }
-            (Column { data: ColumnData::Str(a, av) }, Column { data: ColumnData::Str(b, bv) }) => {
-                let rebuilt = StrBuffer::try_from_slices((0..n).map(|i| {
-                    if i >= from && i < from + k {
-                        b.get(i - from)
-                    } else {
-                        a.get(i)
-                    }
-                }))?;
-                *a = rebuilt;
-                presence(av, bv);
-            }
-            (dst, src) => {
-                return Err(VolasError::DType(format!(
-                    "cannot write {} rows into a {} column",
-                    src.dtype(),
-                    dst.dtype()
-                )))
-            }
+            _ => unreachable!("dtypes matched above"), // LCOV_EXCL_LINE
         }
         Ok(())
     }
@@ -683,7 +704,11 @@ impl Column {
             *self = Column { data: ColumnData::Str(rebuilt, next_val) };
             return Ok(());
         }
-        self.scatter_fixed(positions, src);
+        if let Some(from) = positions.iter().copied().min() {
+            self.prepare_scatter(from, src.has_missing())?;
+            self.scatter_fixed(positions, src);
+            self.finish_growth();
+        }
         Ok(())
     }
 

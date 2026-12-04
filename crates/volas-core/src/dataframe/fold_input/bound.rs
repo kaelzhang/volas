@@ -69,7 +69,11 @@ impl CheckpointFold<'_, '_, '_, '_> {
         let prefix = if !self.replace { Some((&*self.current, &self.layouts.0)) }
             else if has_before { Some((&*self.before, &self.layouts.1)) } else { None };
         self.bar.check_prefix_bound(target, row, prefix)?;
-        self.commit(has_before)?;
+        target.prepare_refold_target(prefix.map(|(p, _)| p), &self.bar.rows, &self.bar.layout.ops)?;
+        if let Err(error) = self.commit(has_before) {
+            target.finish_fold_targets(&self.bar.layout.ops);
+            return Err(error);
+        }
         // The joint preflight already checked the reduced value against the
         // displayed target (including its historical lead).
         target.write_folded_row(self.current, &self.bar.layout.ops)

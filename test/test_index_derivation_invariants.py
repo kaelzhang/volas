@@ -102,13 +102,13 @@ def test_readme_grouped_reductions_describe_rowgroups():
 
 
 @pytest.mark.parametrize(
-    "cached, message",
+    "cached, exc, message",
     [
-        pytest.param(True, r"exceed the float64-exact absolute row limit \(2\^53\)", id="cached"),
-        pytest.param(False, "cannot reserve column growth", id="cache-free"),
+        pytest.param(True, OverflowError, r"exceed the float64-exact absolute row limit \(2\^53\)", id="cached"),
+        pytest.param(False, MemoryError, r"cannot reserve .* column growth: .* physical memory", id="cache-free"),
     ],
 )
-def test_range_append_refusal_keeps_index_columns_and_cache(cached, message):
+def test_range_append_refusal_keeps_index_columns_and_cache(cached, exc, message):
     import pandas as pd
 
     # With the target's row, this reaches the frame row limit (2**60 - 1).
@@ -119,7 +119,7 @@ def test_range_append_refusal_keeps_index_columns_and_cache(cached, message):
     if cached:
         target[directive]
     before = target.copy()
-    with pytest.raises(OverflowError, match=message):
+    with pytest.raises(exc, match=message):
         target.append(source)
     assert target.shape == before.shape == (1, 2 if cached else 1)
     assert target.equals(before)

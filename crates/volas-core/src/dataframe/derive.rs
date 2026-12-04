@@ -38,6 +38,15 @@ use super::{Checkpoint, CheckpointRef, ComputedMeta, DataFrame, Reach, ANCHOR_SP
 /// The continuation states as of a row and the row before it (`(after, before)`).
 pub type CarriedStates = (Vec<f64>, Option<Vec<f64>>);
 
+/// Staged checkpoint update applied atomically during [`DataFrame::compact_tail_with_checkpoints`].
+#[doc(hidden)]
+pub enum CompactionCheckpoint {
+    /// Promote the pending checkpoint captured at `at` into retained history without re-boxing.
+    PromotePending { at: usize },
+    /// Record a freshly computed checkpoint (or the error that prevented forming one).
+    Set(std::result::Result<Checkpoint, Option<VolasError>>),
+}
+
 /// The directive layer's half of a contiguous selection: the history of a recursive
 /// cached column carried by its state at a row the source frame keeps no point of it
 /// near. The core knows where a column's history is; only the directive layer can replay
@@ -124,11 +133,17 @@ impl DataFrame {
         (names, columns)
     }
 
-    /// Cumulative byte footprint of materializing rows `[start, end)` across all
-    /// columns and the index.
-    fn slice_bytes(&self, start: usize, end: usize) -> u128 {
-        crate::sum_column_bytes(&self.columns, |c| c.slice_bytes(start, end))
-            .saturating_add(self.index.slice_bytes(start, end))
+    /// Cumulative byte footprint of materializing `[start, end)` across all columns
+    /// and the index, accounting for live float `spare` capacity and in-place reuse.
+    fn slice_footprint(&self, start: usize, end: usize, spare: usize, in_place: bool) -> u128 {
+        let col_bytes = if in_place {
+            crate::sum_column_bytes(&self.columns, |c| c.compact_range_bytes(start, end, spare))
+        } else if spare > 0 {
+            crate::sum_column_bytes(&self.columns, |c| c.slice_with_spare_bytes(start, end, spare))
+        } else {
+            crate::sum_column_bytes(&self.columns, |c| c.slice_bytes(start, end))
+        };
+        col_bytes.saturating_add(self.index.slice_bytes(start, end))
     }
 
     /// Admit the cumulative byte footprint of materializing rows `[start, end)`
@@ -136,7 +151,20 @@ impl DataFrame {
     pub fn admit_slice_bytes(&self, start: usize, end: usize) -> Result<()> {
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
-        crate::admit_bytes(end - start, self.slice_bytes(start, end), "frame slice bytes")
+        crate::admit_bytes(end - start, self.slice_footprint(start, end, 0, false), "frame slice bytes")
+    }
+
+    /// Admit the column and index footprint of compacting to the last `rows` rows
+    /// before staging boundary checkpoints.
+    #[doc(hidden)]
+    pub fn admit_compact_tail_bytes(&self, rows: usize) -> Result<()> {
+        let end = self.height;
+        let start = end.saturating_sub(rows);
+        if start == 0 {
+            return Ok(());
+        }
+        let kept = end - start;
+        crate::admit_bytes(kept, self.slice_footprint(start, end, kept, true), "frame slice bytes")
     }
 
     // --- contiguous row selections ----------------------------------------------------
@@ -159,16 +187,17 @@ impl DataFrame {
     fn copied_rows(&self, start: usize, end: usize, replay: &dyn Replay, live: bool) -> Result<DataFrame> {
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
-        let slice_bytes = self.slice_bytes(start, end);
-        crate::admit_bytes(end - start, slice_bytes, "frame slice bytes")?;
+        let kept = end - start;
+        let col_index_bytes = self.slice_footprint(start, end, if live { kept } else { 0 }, false);
+        crate::admit_bytes(kept, col_index_bytes, "frame slice bytes")?;
         let computed = self.continued_columns(start, end, replay, live)?;
         let lead_bytes = self.lead_before_bytes(start, &computed);
         if lead_bytes > 0 {
-            crate::admit_bytes(end - start, slice_bytes.saturating_add(lead_bytes), "frame slice bytes")?;
+            crate::admit_bytes(kept, col_index_bytes.saturating_add(lead_bytes), "frame slice bytes")?;
         }
         let mut copied_lead = None;
         let columns: Vec<Column> = if live {
-            self.columns.iter().map(|c| c.slice_with_spare(start, end, end - start)).collect::<Result<Vec<_>>>()?
+            self.columns.iter().map(|c| c.slice_with_spare(start, end, kept)).collect::<Result<Vec<_>>>()?
         } else if end > start
             && self.width() > 1 && self.columns.iter().all(|c| matches!(c, Column { data: ColumnData::F64(_) }))
         {
@@ -205,7 +234,7 @@ impl DataFrame {
         } else {
             self.columns.iter().map(|c| c.slice(start, end)).collect::<Result<Vec<_>>>()?
         };
-        let mut df = self.same_schema(columns, self.index.slice(start, end), self.origin + start);
+        let mut df = self.same_schema(columns, self.index.try_slice(start, end)?, self.origin + start);
         df.stale_by = self.stale_by;
         df.replace_computed(computed);
         df.lead = match copied_lead {
@@ -223,9 +252,34 @@ impl DataFrame {
     fn continued_columns(&self, start: usize, end: usize, replay: &dyn Replay, live: bool)
         -> Result<SeededHashMap<Arc<str>, ComputedMeta>>
     {
-        let mut computed = SeededHashMap::with_capacity_and_hasher(self.computed.len(), Default::default());
+        self.continued_columns_with(start, end, replay, live, Vec::new())
+    }
+
+    fn continued_columns_with(
+        &self,
+        start: usize,
+        end: usize,
+        replay: &dyn Replay,
+        live: bool,
+        checkpoints: Vec<(String, CompactionCheckpoint)>,
+    ) -> Result<SeededHashMap<Arc<str>, ComputedMeta>> {
+        let mut staged = if checkpoints.is_empty() {
+            None
+        } else {
+            let mut map = SeededHashMap::default();
+            crate::reserve_row_storage(checkpoints.len(), "compaction checkpoints", |n| map.try_reserve(n))?;
+            for (name, update) in checkpoints {
+                map.insert(name, update);
+            }
+            Some(map)
+        };
+        let mut computed = SeededHashMap::default();
+        if !self.computed.is_empty() {
+            crate::reserve_row_storage(self.computed.len(), "computed metadata", |n| computed.try_reserve(n))?;
+        }
         for (name, meta) in &self.computed {
-            let mut continued = self.continued(name, meta, start, end, replay)?;
+            let update = staged.as_mut().and_then(|map| map.remove(name.as_ref()));
+            let mut continued = self.continued_with(name, meta, start, end, replay, update)?;
             // Compaction replaces its source immediately. Preserve the recycled
             // buffer, which becomes unique when that source is dropped, rather
             // than allocate it again at the first resumed row of every cycle.
@@ -245,20 +299,48 @@ impl DataFrame {
     /// Drop older live rows, reusing uniquely owned column capacity.
     #[doc(hidden)]
     pub fn compact_tail(&mut self, rows: usize, replay: &dyn Replay) -> Result<()> {
+        self.compact_tail_with_checkpoints(rows, replay, Vec::new())
+    }
+
+    /// Drop older live rows while atomically applying staged checkpoint updates.
+    /// Every admission check and allocation completes before any column or frame
+    /// metadata is mutated, so an error leaves the frame unchanged.
+    #[doc(hidden)]
+    pub fn compact_tail_with_checkpoints(
+        &mut self,
+        rows: usize,
+        replay: &dyn Replay,
+        checkpoints: Vec<(String, CompactionCheckpoint)>,
+    ) -> Result<()> {
         let end = self.height;
         let start = end.saturating_sub(rows);
         if start == 0 { return Ok(()); }
-        let slice_bytes = self.slice_bytes(start, end);
-        crate::admit_bytes(end - start, slice_bytes, "frame slice bytes")?;
         let kept = end - start;
-        let computed = self.continued_columns(start, end, replay, true)?;
+        let col_index_bytes = self.slice_footprint(start, end, kept, true);
+        crate::admit_bytes(kept, col_index_bytes, "frame slice bytes")?;
+        let computed = self.continued_columns_with(start, end, replay, true, checkpoints)?;
         let lead_bytes = self.lead_before_bytes(start, &computed);
         if lead_bytes > 0 {
-            crate::admit_bytes(kept, slice_bytes.saturating_add(lead_bytes), "frame slice bytes")?;
+            crate::admit_bytes(kept, col_index_bytes.saturating_add(lead_bytes), "frame slice bytes")?;
         }
         let lead = self.lead_before(start, &computed)?;
-        let index = self.index.slice(start, end);
-        for column in &mut self.columns { column.compact_range(start, end, kept)?; }
+        let index = self.index.try_slice(start, end)?;
+        let mut replacements: Vec<(usize, Column)> = Vec::new();
+        for (pos, column) in self.columns.iter().enumerate() {
+            if let Some(replacement) = column.prepare_compact(start, end, kept)? {
+                crate::reserve_row_storage(1, "compacted columns", |n| replacements.try_reserve(n))?;
+                replacements.push((pos, replacement));
+            }
+        }
+        // Commit phase: every fallible allocation has succeeded; nothing below can fail.
+        let mut next_replacement = replacements.into_iter().peekable();
+        for (pos, column) in self.columns.iter_mut().enumerate() {
+            if let Some((_, replacement)) = next_replacement.next_if(|&(idx, _)| idx == pos) {
+                *column = replacement;
+            } else {
+                column.compact_in_place(start, end);
+            }
+        }
         match Arc::get_mut(&mut self.index) {
             Some(current) => *current = index,
             None => self.index = Arc::new(index),
@@ -275,7 +357,30 @@ impl DataFrame {
     /// Cached column `name` (`meta`) as the selection `[start, end)` of this frame keeps
     /// it: its valid rows, its states as of its last valid row there (this frame's, when
     /// it is the same row), and the nearest point of its history before the rows it holds.
-    fn continued(&self, name: &str, meta: &ComputedMeta, start: usize, end: usize, replay: &dyn Replay) -> Result<ComputedMeta> {
+    fn continued_with(
+        &self,
+        name: &str,
+        meta: &ComputedMeta,
+        start: usize,
+        end: usize,
+        replay: &dyn Replay,
+        update: Option<CompactionCheckpoint>,
+    ) -> Result<ComputedMeta> {
+        let (override_cp, clear_pending, override_lost) = match update {
+            None => (None, false, None),
+            Some(CompactionCheckpoint::PromotePending { at }) => {
+                match meta.pending.as_ref().filter(|p| p.position() == at) {
+                    Some(promoted) => (Some(Some(promoted.clone())), true, Some(None)),
+                    None => (None, false, None),
+                }
+            }
+            Some(CompactionCheckpoint::Set(Ok(cp))) => (Some(Some(CheckpointRef::from(cp))), false, Some(None)),
+            Some(CompactionCheckpoint::Set(Err(why))) => (Some(None), false, Some(why)),
+        };
+        let effective_cp: Option<&CheckpointRef> = match &override_cp {
+            Some(cp) => cp.as_ref(),
+            None => meta.checkpoint.as_ref(),
+        };
         let first = self.origin + start;
         let held_end = self.origin + end;
         let valid = meta.valid_rows.saturating_sub(start).min(end - start);
@@ -286,7 +391,7 @@ impl DataFrame {
         // a checkpoint is replayed from over the rows after it: kept when the selection
         // holds them (its rows, whatever its output cursor says)
         let covers = |at: usize| (first..=held_end).contains(&(at + 1));
-        let kept = meta.checkpoint.as_ref().filter(|cp| covers(cp.position())).cloned();
+        let kept = effective_cp.filter(|cp| covers(cp.position())).cloned();
         // a recursion carried by its state whose history starts before the selection: what
         // every recompute of its rows replays from — the nearest point of its history
         // before the selection (a checkpoint of this frame's, one of its anchors, or the
@@ -297,7 +402,7 @@ impl DataFrame {
         let boundary_needed = carried && kept.is_none();
         let (mut anchors, nearest) = meta.anchors.selection(first, last.saturating_sub(1), boundary_needed.then(|| first - 1));
         let lazy = match carried && kept.is_none() {
-            true => self.nearest_history(meta, first, nearest),
+            true => self.nearest_history(meta, effective_cp, first, nearest),
             false => None,
         };
         let boundary = match boundary_needed && lazy.is_none() {
@@ -330,8 +435,15 @@ impl DataFrame {
             checkpoint: kept.or(lazy.flatten()).or(boundary),
             // the anchors of its history before its last row, where it agrees with this frame's
             anchors,
-            pending: meta.pending.as_ref().filter(|cp| covers(cp.position())).cloned(),
-            lost: meta.lost.clone(),
+            pending: if clear_pending {
+                None
+            } else {
+                meta.pending.as_ref().filter(|cp| covers(cp.position())).cloned()
+            },
+            lost: match override_lost {
+                Some(lost) => lost,
+                None => meta.lost.clone(),
+            },
             first_present: meta.first_present_before(held_end),
         })
     }
@@ -342,10 +454,16 @@ impl DataFrame {
     /// checkpoint or the nearest of its anchors, the later — or `Some(None)`, the
     /// history's start, when it has no checkpoint before `first`. `None` when the
     /// nearest is farther (or not held).
-    fn nearest_history(&self, meta: &ComputedMeta, first: usize, anchor: Option<CheckpointRef>) -> Option<Option<CheckpointRef>> {
+    fn nearest_history(
+        &self,
+        meta: &ComputedMeta,
+        checkpoint: Option<&CheckpointRef>,
+        first: usize,
+        anchor: Option<CheckpointRef>,
+    ) -> Option<Option<CheckpointRef>> {
         let held = self.origin - self.lead_rows(); // the first row this frame holds
         let near = |from: usize| from >= held && first - from <= ANCHOR_SPACING;
-        let own = meta.checkpoint.clone().filter(|cp| cp.position() < first);
+        let own = checkpoint.filter(|cp| cp.position() < first).cloned();
         let nearest = match (own, anchor) {
             (Some(a), Some(b)) => Some(if a.position() >= b.position() { a } else { b }),
             (a, b) => a.or(b),
@@ -367,7 +485,7 @@ impl DataFrame {
         self.admit_slice_bytes(start, end)?;
         let held_end = self.origin + end;
         let columns: Vec<Column> = self.columns.iter().map(|c| c.slice(start, end)).collect::<Result<Vec<_>>>()?;
-        let mut df = self.same_schema(columns, self.index.slice(start, end), self.origin + start);
+        let mut df = self.same_schema(columns, self.index.try_slice(start, end)?, self.origin + start);
         df.stale_by = self.stale_by;
         df.computed.reserve(self.computed.len());
         for (name, meta) in &self.computed {
@@ -390,7 +508,7 @@ impl DataFrame {
         let end = end.max(start).min(self.height);
         self.admit_slice_bytes(start, end)?;
         let columns: Vec<Column> = self.columns.iter().map(|c| c.slice(start, end)).collect::<Result<Vec<_>>>()?;
-        Ok(self.same_schema(columns, self.index.slice(start, end), self.origin + start))
+        Ok(self.same_schema(columns, self.index.try_slice(start, end)?, self.origin + start))
     }
 
     // --- selections of rows by position --------------------------------------------------
@@ -513,7 +631,7 @@ impl DataFrame {
                 .saturating_add(self.index.slice_bytes(start, end));
             crate::admit_bytes(end - start, total, "frame slice bytes")?;
             projected.columns = projected.columns.iter().map(|c| c.slice(start, end)).collect::<Result<Vec<_>>>()?;
-            projected.index = Arc::new(self.index.slice(start, end));
+            projected.index = Arc::new(self.index.try_slice(start, end)?);
             projected.height = end - start;
         }
         projected.origin = 0;

@@ -19,8 +19,9 @@ use crate::column::Column;
 use crate::column::CombineOp;
 use crate::dtype::DType;
 use crate::error::{Result, VolasError};
-use crate::index::{AppendMode, AppendPlan, AppendTail, IndexInput, RowPlan};
+use crate::index::{AppendMode, AppendPlan, IndexInput, RowPlan};
 
+use super::admit_prepare::PreparedFrameIndex;
 use super::{DataFrame, Replay};
 
 /// The rows a frame keeps (see [`DataFrame::append_retaining`]): those from `from` on
@@ -126,7 +127,7 @@ impl DataFrame {
                 .saturating_add(crate::dtype_storage_bytes(dtype, rows.height))
                 .saturating_add(val_bytes);
         }
-        if pad_count > 1 {
+        if pad_count > 0 && rows.height > 0 {
             crate::admit_bytes(rows.height, pad_bytes, "padded frame bytes")?;
         }
         let (mut names, mut columns) = (Vec::new(), Vec::new());
@@ -298,42 +299,37 @@ impl DataFrame {
     }
 
     pub(super) fn commit_rows(&mut self, rows: &DataFrame, leads: bool, plan: RowPlan<'_>) -> Result<()> {
-        self.prepare_columns(rows, leads, plan.appended(), plan.replaces(), None)?;
-        let result = self.commit_prepared_rows(rows, leads, plan);
-        if result.is_err() { for col in &mut self.columns { col.finish_growth(); } }
-        result
+        let prepared = self.prepare_row_append(rows, leads, &plan)?;
+        self.commit_prepared_rows(rows, leads, plan, prepared);
+        Ok(())
     }
 
-    /// Consume the Column owners' capacity preparation exactly once.
-    pub(super) fn commit_prepared_rows(&mut self, rows: &DataFrame, leads: bool, plan: RowPlan<'_>) -> Result<()> {
+    /// Consume the Column and Index owners' capacity preparation without allocating.
+    pub(super) fn commit_prepared_rows(&mut self, rows: &DataFrame, leads: bool, plan: RowPlan<'_>, prepared: PreparedFrameIndex) {
         let added = plan.appended();
         match plan {
             RowPlan::Range(step) => {
-                Arc::make_mut(&mut self.index).apply_range_step(step);
-                self.push_columns::<0>(rows, leads, added)
+                if let PreparedFrameIndex::Range(staged) = prepared {
+                    if let Some(staged) = staged { self.index = staged; }
+                    Arc::get_mut(&mut self.index).expect("prepared index is unique").apply_range_step(step);
+                }
+                self.push_columns::<0>(rows, leads, added);
             }
             RowPlan::Replacement(_) => {
-                self.write_last_row(rows, 0, leads)?;
+                self.write_last_row(rows, 0, leads);
                 for col in &mut self.columns { col.finish_growth(); }
                 #[cfg(debug_assertions)]
                 self.debug_check();
-                Ok(())
-            },
-            RowPlan::Append(plan) => self.commit_plan(rows, leads, plan),
-        }
-    }
-
-    fn commit_plan(&mut self, rows: &DataFrame, leads: bool, tail: AppendTail<'_>) -> Result<()> {
-        let plan = tail.into_plan();
-        let replaces = plan.replaces();
-        if replaces {
-            // All label checks precede the replacement. Resource preparation also
-            // precedes it, so a representability/capacity error cannot publish it.
-            Arc::make_mut(&mut self.index).prepare_replacement(&plan)?;
-            self.write_last_row(rows, 0, leads)?;
-            self.push_prepared_rows::<1>(rows, leads, plan)
-        } else {
-            self.push_prepared_rows::<0>(rows, leads, plan)
+            }
+            RowPlan::Append(tail) => {
+                let plan = tail.into_plan();
+                if plan.replaces() {
+                    self.write_last_row(rows, 0, leads);
+                    self.commit_prepared_plan::<1>(rows, leads, plan, prepared);
+                } else {
+                    self.commit_prepared_plan::<0>(rows, leads, plan, prepared);
+                }
+            }
         }
     }
 
@@ -348,60 +344,47 @@ impl DataFrame {
         self.push_rows(rows, admitted.leads, plan)
     }
 
-    /// Append admitted rows (see `admit_rows`) at the end — the commit step:
-    /// the validated index plan is consumed first, then every
-    /// column grows. Columns `rows` lacks are padded; computed metadata is retained,
-    /// leaving the new rows stale.
+    /// Append admitted rows (see `admit_rows`) at the end — prepare columns and
+    /// index labels together, then commit without allocating.
     pub(super) fn push_rows(&mut self, rows: &DataFrame, leads: bool, plan: AppendPlan<'_>) -> Result<()> {
-        self.prepare_columns(rows, leads, plan.appended(), false, None)?;
-        let result = self.push_prepared_rows::<0>(rows, leads, plan);
-        if result.is_err() { for col in &mut self.columns { col.finish_growth(); } }
-        result
-    }
-
-    fn push_prepared_rows<const START: usize>(&mut self, rows: &DataFrame, leads: bool, plan: AppendPlan<'_>) -> Result<()> {
-        let added = plan.appended();
-        Arc::make_mut(&mut self.index).apply_append(plan)?;
-        self.push_columns::<START>(rows, leads, added)
-    }
-
-    /// Column owns storage bounds, COW, payload and bitmap reservation. Every
-    /// fallible reservation precedes index, replacement values, height and cache writes.
-    pub(super) fn prepare_columns(&mut self, rows: &DataFrame, leads: bool, added: usize, replaces: bool, cell: Option<usize>) -> Result<()> {
-        if added == 0 && !replaces { return Ok(()); }
-        // The index plan already proved the new height fits MAX_ROWS.
-        crate::index::admit_origin(self.origin, self.height + added, self.first_computed.is_some())?;
-        // The live bar: every column already owns the rows it is about to take,
-        // so there is no reservation left that could fail.
-        if self.columns.iter().all(|col| col.growth_is_prepared(added, replaces)) { return Ok(()); }
-        for pos in 0..self.columns.len() {
-            if added == 0 && self.computed.contains_key(self.names[pos].as_str()) { continue; }
-            let source = Self::source_of(&self.names[pos], pos, rows, leads).map(|j| &rows.columns[j]);
-            if let Err(error) = self.columns[pos].prepare_growth(added, source, cell, replaces) {
-                for col in &mut self.columns { col.finish_growth(); }
-                return Err(error);
-            }
-        }
+        let prepared = self.prepare_plan_append(rows, leads, &plan)?;
+        self.commit_prepared_plan::<0>(rows, leads, plan, prepared);
         Ok(())
     }
 
-    fn push_columns<const START: usize>(&mut self, rows: &DataFrame, leads: bool, oh: usize) -> Result<()> {
+    fn commit_prepared_plan<const START: usize>(&mut self, rows: &DataFrame, leads: bool, plan: AppendPlan<'_>, prepared: PreparedFrameIndex) {
+        let added = plan.appended();
+        match prepared {
+            PreparedFrameIndex::Unchanged => {}
+            PreparedFrameIndex::InPlace(prepared) => {
+                Arc::get_mut(&mut self.index).expect("prepared index is unique").commit_append(plan, prepared);
+            }
+            PreparedFrameIndex::Staged(staged, prepared) => {
+                self.index = staged;
+                Arc::get_mut(&mut self.index).expect("staged index is unique").commit_append(plan, prepared);
+            }
+            PreparedFrameIndex::Range(_) => unreachable!("range step commits through RowPlan::Range"), // LCOV_EXCL_LINE
+        }
+        self.push_columns::<START>(rows, leads, added);
+    }
+
+    fn push_columns<const START: usize>(&mut self, rows: &DataFrame, leads: bool, oh: usize) {
         if leads {
             // The rows carry the leading columns in order (the live-streaming case):
             // append them positionally and pad the rest.
             let w = rows.width();
             for (dst, src) in self.columns.iter_mut().zip(&rows.columns) {
-                if START == 0 { dst.append_whole(src.whole())?; } else { dst.append_from::<START>(src)?; }
+                if START == 0 { dst.append_whole(src.whole()); } else { dst.append_from::<START>(src); }
             }
             for pos in w..self.names.len() {
-                self.pad_rows(pos, oh)?;
+                self.pad_rows(pos, oh);
             }
         } else {
             for pos in 0..self.names.len() {
                 let n = &self.names[pos];
                 match rows.column_pos(n) {
-                    Some(j) => if START == 0 { self.columns[pos].append_whole(rows.columns[j].whole())?; } else { self.columns[pos].append_from::<START>(&rows.columns[j])?; },
-                    None => self.pad_rows(pos, oh)?,
+                    Some(j) => if START == 0 { self.columns[pos].append_whole(rows.columns[j].whole()); } else { self.columns[pos].append_from::<START>(&rows.columns[j]); },
+                    None => self.pad_rows(pos, oh),
                 }
             }
         }
@@ -409,7 +392,6 @@ impl DataFrame {
         self.stale_by = super::STALE_BY_APPEND;
         #[cfg(debug_assertions)]
         self.debug_check();
-        Ok(())
     }
 
     /// Whether `rows` carries this frame's leading columns, in order.
@@ -420,9 +402,8 @@ impl DataFrame {
     /// Grow the column at `pos` by `n` rows the appended rows did not carry: a cached
     /// directive (F64 indicator / Bool mask) by a cheap stale placeholder its refresh
     /// overwrites, a data column by a dtype-preserving missing value.
-    fn pad_rows(&mut self, pos: usize, n: usize) -> Result<()> {
+    fn pad_rows(&mut self, pos: usize, n: usize) {
         self.columns[pos].append_na(n);
-        Ok(())
     }
 
     /// Replace the last row whole with `src`'s row `src_row`, in place: each data column
@@ -456,7 +437,7 @@ impl DataFrame {
             }
         }
         self.prepare_columns(src, leads, 0, true, Some(src_row))?;
-        let result = match converted {
+        match converted {
             None => self.write_last_row(src, src_row, leads),
             Some(cells) => self.write_last_row_with(|pos, name| {
                 Self::source_of(name, pos, src, leads).map(|j| match cells.get(&j) {
@@ -464,16 +445,16 @@ impl DataFrame {
                     None => (&src.columns[j], src_row),
                 })
             }),
-        };
+        }
         for col in &mut self.columns { col.finish_growth(); }
         #[cfg(debug_assertions)]
         self.debug_check();
-        result
+        Ok(())
     }
 
     /// `src`'s column for this frame's column `pos` (named `name`): positional when
     /// `src` carries this frame's leading columns (`leads`), else looked up by name.
-    fn source_of(name: &str, pos: usize, src: &DataFrame, leads: bool) -> Option<usize> {
+    pub(super) fn source_of(name: &str, pos: usize, src: &DataFrame, leads: bool) -> Option<usize> {
         match leads {
             true => (pos < src.width()).then_some(pos),
             false => src.column_pos(name),
@@ -483,11 +464,11 @@ impl DataFrame {
     /// The write step of [`replace_last_row`](Self::replace_last_row) for a row of
     /// `src` whose columns already have this frame's dtypes (admitted rows): each data
     /// column takes its value, or a missing one; a cached column is left to its refresh.
-    fn write_last_row(&mut self, src: &DataFrame, src_row: usize, leads: bool) -> Result<()> {
-        self.write_last_row_with(|pos, name| Self::source_of(name, pos, src, leads).map(|j| (&src.columns[j], src_row)))
+    fn write_last_row(&mut self, src: &DataFrame, src_row: usize, leads: bool) {
+        self.write_last_row_with(|pos, name| Self::source_of(name, pos, src, leads).map(|j| (&src.columns[j], src_row)));
     }
 
-    fn write_last_row_with<'a>(&mut self, mut source: impl FnMut(usize, &str) -> Option<(&'a Column, usize)>) -> Result<()> {
+    fn write_last_row_with<'a>(&mut self, mut source: impl FnMut(usize, &str) -> Option<(&'a Column, usize)>) {
         let last = self.height - 1;
         for pos in 0..self.columns.len() {
             if !self.computed.is_empty() && self.computed.contains_key(self.names[pos].as_str()) {
@@ -499,7 +480,6 @@ impl DataFrame {
             }
         }
         self.invalidate_computed_forming_row(last);
-        Ok(())
     }
 
     /// Admit the complete position plan for folding this frame's last row.
@@ -527,9 +507,11 @@ impl DataFrame {
         arithmetic: bool,
     ) -> Result<()> {
         if arithmetic { self.check_forming_arithmetic(row, src, src_row, ops)?; }
+        let prepared = self.prepare_fold_targets(src, Some(src_row), ops, true)?;
         for &(dst_col, src_col, op) in ops {
             self.columns[dst_col].combine_at(row, op, &src.columns[src_col], src_row)?;
         }
+        if prepared { self.finish_fold_targets(ops); }
         self.invalidate_computed_forming_row(row);
         #[cfg(debug_assertions)]
         self.debug_check();
@@ -573,6 +555,14 @@ impl DataFrame {
                 if !cannot_fail(dst, from) { self.check_fold_with_lead(dst_col, dst, (0, op, false), [(from, 0)])?; }
             }
         }
+        let prep_before = if !replace { before.prepare_fold_targets(self, Some(0), ops, false)? } else { false };
+        let prep_self = match self.prepare_refold_target(replace.then_some(&*before), src, ops) {
+            Ok(()) => true,
+            Err(error) => {
+                if prep_before { before.finish_fold_targets(ops); }
+                return Err(error);
+            }
+        };
         for &(dst_col, src_col, op) in ops {
             if replace {
                 self.columns[dst_col].set_last_from_admitted(0, &before.columns[dst_col], 0);
@@ -581,6 +571,8 @@ impl DataFrame {
             }
             self.columns[dst_col].combine_reduced_at(0, op, &src.columns[src_col], 0, missing[src_col])?;
         }
+        if prep_before { before.finish_fold_targets(ops); }
+        if prep_self { self.finish_fold_targets(ops); }
         self.invalidate_computed_forming_row(0);
         Ok(())
     }
@@ -636,6 +628,7 @@ impl DataFrame {
     /// repeated. Missing integer / bool / string cells retain the destination's
     /// unused payload, as `refold_forming_row` does; floats keep the reduced NaN bits.
     pub(crate) fn write_folded_row(&mut self, src: &DataFrame, ops: &[(usize, usize, CombineOp)]) -> Result<()> {
+        let prepared = self.prepare_fold_targets(src, Some(0), ops, false)?;
         let last = self.height - 1;
         for &(dst_col, src_col, _) in ops {
             let from = &src.columns[src_col];
@@ -645,6 +638,7 @@ impl DataFrame {
                 self.columns[dst_col].set_last_na_admitted(last);
             }
         }
+        if prepared { self.finish_fold_targets(ops); }
         self.invalidate_computed_forming_row(last);
         Ok(())
     }
@@ -706,9 +700,11 @@ impl DataFrame {
                 }
             }
         }
+        let prepared = self.prepare_fold_targets(src, None, ops, false)?;
         for &(dst_col, src_col, op) in ops {
             self.columns[dst_col].reduce_into(row, op, &src.columns[src_col], 0..src.height)?;
         }
+        if prepared { self.finish_fold_targets(ops); }
         self.invalidate_computed_forming_row(row);
         #[cfg(debug_assertions)]
         self.debug_check();

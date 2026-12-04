@@ -84,3 +84,28 @@ fn shared_and_borrowed_growth_keeps_amortized_spare() {
     }
     assert_eq!(snapshot.as_slice(), &[7; 128]);
 }
+
+#[test]
+fn slice_with_spare_and_in_place_compaction_reject_overflow_and_shared_views() {
+    let buffer = Buffer::from_vec(vec![1.0_f64, 2.0, 3.0, 4.0]);
+    assert!(matches!(
+        buffer.slice_with_spare(0, 2, usize::MAX),
+        Err(crate::VolasError::Memory(_))
+    ));
+    let over_host = (crate::host_memory() / 8 + 2) as usize;
+    assert!(matches!(
+        buffer.slice_with_spare(0, 2, over_host),
+        Err(crate::VolasError::Memory(m)) if m.contains("physical memory")
+    ));
+    assert!(!buffer.can_compact_in_place(0, 2, usize::MAX));
+    assert!(buffer.can_compact_in_place(2, 4, 2));
+    assert!(!buffer.can_compact_in_place(2, 4, 1));
+    assert!(!buffer.can_compact_in_place(2, 4, 3));
+
+    // A weak owner blocks in-place compaction just like a strong clone.
+    let exported = buffer.keepalive().downcast::<Allocation<f64>>().unwrap();
+    let _weak = Arc::downgrade(&exported);
+    drop(exported);
+    assert!(!buffer.is_sole_owner());
+    assert!(!buffer.can_compact_in_place(2, 4, 2));
+}
