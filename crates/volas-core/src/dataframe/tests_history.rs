@@ -422,6 +422,7 @@ fn lead_before_and_led_return_errors_instead_of_panicking_on_mismatched_history(
     frame.set_computed_column("full", Column::f64(vec![0.0; 580]), std::sync::Arc::new(()), reach).unwrap();
     let mut carried = frame.continuation();
     carried.computed[0].since = 0;
+    carried.lead_rows = 20;
     carried.lead = vec![("close".into(), Column::i64(vec![inexact; 20]))];
     let base = DataFrame::new(frame.names().to_vec(), frame.columns().to_vec(), None).unwrap();
     let mut frame = base.with_continuation(carried, |_| Ok((std::sync::Arc::new(()), reach)), |_, _| true).unwrap();
@@ -459,4 +460,80 @@ fn advancing_past_a_zero_column_raw_checkpoint_retains_its_row_extent() {
 
     let sliced = frame.rows(520, 580, &StateAt).unwrap();
     assert_eq!(sliced.lead_rows(), 600);
+}
+
+#[test]
+fn zero_origin_raw_checkpoint_guards_cell_append_replace_and_fold_writes() {
+    let inexact = (1_i64 << 53) + 1;
+    let reach = Reach { lookback: 9, resume: 10, continuation: 9, history: History::Carried };
+    let mut seed = DataFrame::new(
+        vec!["x".into()],
+        vec![Column::i64(vec![1, 2, 3])],
+        None,
+    ).unwrap();
+    seed.set_computed_column("ema", Column::f64(vec![f64::NAN; 3]), std::sync::Arc::new(()), reach).unwrap();
+    let mut carried = seed.continuation();
+    carried.computed[0].checkpoint = Some(Checkpoint::with_raw(
+        1,
+        2,
+        vec![("x".into(), Column::f64(vec![1.0, 2.0]))],
+    ));
+    let base = DataFrame::new(seed.names().to_vec(), seed.columns().to_vec(), None).unwrap();
+    let frame = base
+        .with_continuation(carried, |_| Ok((std::sync::Arc::new(()), reach)), |_, _| true)
+        .unwrap();
+    assert_eq!((frame.origin(), frame.lead_rows()), (0, 0));
+
+    // Cell write, append, replace_last_row, fold check, and forming_fold_probe all refuse inexact i64.
+    let mut f_cell = frame.clone();
+    assert!(matches!(
+        f_cell.check_writes(vec![crate::CellWrite { col: 0, rows: vec![0], values: Column::i64(vec![inexact]) }]),
+        Err(VolasError::DType(_)),
+    ));
+    let mut f_append = frame.clone();
+    let incoming = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![inexact])], None).unwrap();
+    assert!(matches!(f_append.append(&incoming), Err(VolasError::DType(_))));
+    let mut f_replace = frame.clone();
+    assert!(matches!(f_replace.replace_last_row(&incoming, 0), Err(VolasError::DType(_))));
+    let mut f_fold = frame.clone();
+    let delta = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![(1_i64 << 53) - 2])], None).unwrap();
+    assert!(matches!(
+        f_fold.check_forming_fold(2, &delta, 0, &[(0, 0, crate::CombineOp::Sum)]).unwrap().land(),
+        Err(VolasError::DType(_)),
+    ));
+    let mut probe = frame.forming_fold_probe().unwrap();
+    assert!(matches!(
+        probe.check_forming_fold(0, &delta, 0, &[(0, 0, crate::CombineOp::Sum)]).unwrap().land(),
+        Err(VolasError::DType(_)),
+    ));
+
+    // Promoting a state pending checkpoint clears the raw-checkpoint guard; promoting a raw pending enables it.
+    let mut f_promote = frame.clone();
+    f_promote.set_computed_pending("ema", Some(Checkpoint::with_state(1, vec![1.0])));
+    assert!(f_promote.promote_computed_pending("ema", 1));
+    assert!(f_promote.append(&incoming).is_ok());
+    f_promote.set_computed_pending("ema", Some(Checkpoint::with_raw(
+        1,
+        2,
+        vec![("x".into(), Column::f64(vec![1.0, 2.0]))],
+    )));
+    assert!(f_promote.promote_computed_pending("ema", 1));
+    assert!(matches!(f_promote.append(&incoming), Err(VolasError::DType(_))));
+
+    // Restarting history from row 0 on a non-zero-origin frame clears its raw checkpoint guard.
+    let mut shifted_seed = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1, 2, 3])], None)
+        .unwrap()
+        .with_origin(2)
+        .unwrap();
+    shifted_seed.set_computed_column("ema", Column::f64(vec![f64::NAN; 3]), std::sync::Arc::new(()), reach).unwrap();
+    let mut sc = shifted_seed.continuation();
+    sc.computed[0].since = 0;
+    sc.computed[0].checkpoint = Some(Checkpoint::with_raw(1, 2, vec![("x".into(), Column::f64(vec![1.0, 2.0]))]));
+    let mut shifted = DataFrame::new(shifted_seed.names().to_vec(), shifted_seed.columns().to_vec(), None)
+        .unwrap()
+        .with_continuation(sc, |_| Ok((std::sync::Arc::new(()), reach)), |_, _| true)
+        .unwrap();
+    assert!(matches!(shifted.append(&incoming), Err(VolasError::DType(_))));
+    shifted.update_computed_tail("ema", 0, &Column::f64(vec![1.0, 2.0, 3.0])).unwrap();
+    assert!(shifted.append(&incoming).is_ok());
 }

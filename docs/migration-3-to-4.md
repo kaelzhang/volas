@@ -430,8 +430,9 @@ and missing-input rules.
   `fillna`, `where` and `mask` validate the fill object and Series alignment even
   on a no-op fill. Dtype compatibility is checked where cells actually need filling.
 - To do: handle the original exception and pass a supported fill value (a number,
-  bool, string, instant, `volas.NA` or aligned Series). An unsupported fill now
-  raises a `TypeError` that lists those categories and names the received type.
+  bool, string, instant, `volas.NA`, or — for `Series.fillna` / `where` / `mask` — an
+  aligned `Series`). An unsupported fill now raises a `TypeError` that lists the
+  categories accepted by that method and names the received type.
   A number in a datetime fill raises `fill for a datetime column must be a Timestamp,
   a datetime or a datetime string, not a number`. A one-dimensional array is no
   longer interpreted as an NA scalar, and single-cell writes reject arrays.

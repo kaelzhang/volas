@@ -233,6 +233,7 @@ run_expect(st, ValueError, 'a Row of other than one row')
         """
 st = dict(volas.DataFrame({f'c{i}': [1.0] for i in range(160)}).__reduce__()[1][0])
 bad = np.ones(500_000, dtype=np.float64)
+st['lead_rows'] = 500_000
 st['lead'] = [(f'c{i}', ('float64', bad, None)) for i in range(160)]
 run_expect(st, ValueError, '500000 rows before row 0, at position 0')
 """,
@@ -345,6 +346,7 @@ st = dict(volas.DataFrame({'c0': [1.0]}).__reduce__()[1][0])
 st['names'] = [f'c{i}' for i in range(n)]
 st['columns'] = [('float64', one, None)] * n
 st['origin'] = len(arr)
+st['lead_rows'] = len(arr)
 st['lead'] = [(f'c{i}', ('float64', arr, None)) for i in range(n)]
 run_expect(st, MemoryError, 'physical memory')
 """,
@@ -396,6 +398,7 @@ st['names'] = [f'c{i}' for i in range(n)]
 st['columns'] = [('float64', arr, None)] * n
 st['index'] = {'kind': 'range', 'name': None, 'start': 0, 'len': len(arr)}
 st['origin'] = len(arr)
+st['lead_rows'] = len(arr)
 st['lead'] = [(f'c{i}', ('float64', arr, None)) for i in range(n)]
 run_expect(st, MemoryError, 'physical memory')
 """,
@@ -567,10 +570,11 @@ def test_unpickle_malformed_and_mutated_edge_cases():
     st_ab = dict(df_ab.__reduce__()[1][0])
     st_ab['origin'] = 2
     with pytest.raises(ValueError, match='rows of "bogus" before row 0'):
-        volas_rs._unpickle({**st_ab, 'lead': [('bogus', ('float64', np.array([1.0]), None))]})
+        volas_rs._unpickle({**st_ab, 'lead_rows': 1, 'lead': [('bogus', ('float64', np.array([1.0]), None))]})
     with pytest.raises(ValueError, match='rows of "b" before row 0'):
         volas_rs._unpickle({
             **st_ab,
+            'lead_rows': 2,
             'lead': [
                 ('a', ('float64', np.array([1.0, 2.0]), None)),
                 ('b', ('float64', np.array([3.0]), None)),
@@ -579,6 +583,7 @@ def test_unpickle_malformed_and_mutated_edge_cases():
     # Equal-length two-column lead is admitted cleanly.
     ok_lead = volas_rs._unpickle({
         **st_ab,
+        'lead_rows': 2,
         'lead': [
             ('a', ('float64', np.array([1.0, 2.0]), None)),
             ('b', ('float64', np.array([3.0, 4.0]), None)),
@@ -708,6 +713,7 @@ run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=Fa
         'lead_second_column_over_host_before_origin_check',
         """
 st = dict(volas.DataFrame({'a': [1.0, 2.0], 'b': [3.0, 4.0]}).__reduce__()[1][0])
+st['lead_rows'] = 1
 st['lead'] = [('a', ('float64', np.array([1.0]), None)), ('b', ('float64', F, None))]
 run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
 """,

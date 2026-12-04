@@ -30,7 +30,7 @@
 //!
 //! - `"volas"`: the version that wrote it. The states below are a version's own, so a
 //!   frame that carries cached columns is read only by the version that wrote it;
-//! - `"origin"`, `"stale_by_write"`, `"lead"` (`[(name, column)]`) and `"computed"` —
+//! - `"origin"`, `"stale_by_write"`, `"lead_rows"`, `"lead"` (`[(name, column)]`) and `"computed"` —
 //!   per cached directive column its `name` (the canonical directive, bound again on
 //!   reading), `valid_rows`, `since`, `first_present`, `state` (`(row, words)`),
 //!   `state_before_last`, `checkpoint` (`at`, `state`, `raw_rows`, `raw`) and `lost`: the core
@@ -254,9 +254,10 @@ impl PyDataFrame {
         let state = state_of(py, "DataFrame")?;
         state.set_item("volas", VERSION)?;
         frame_state(&state, &self.inner)?;
-        let Continuation { origin, stale_by_write, lead, computed } = self.inner.continuation();
+        let Continuation { origin, stale_by_write, lead_rows, lead, computed } = self.inner.continuation();
         state.set_item("origin", origin)?;
         state.set_item("stale_by_write", stale_by_write)?;
+        state.set_item("lead_rows", lead_rows)?;
         state.set_item("lead", named_columns(py, &lead)?)?;
         state.set_item("computed", computed.iter().map(|c| computed_state(py, c)).collect::<PyResult<Vec<_>>>()?)?;
         let time_frame = match &self.tf {
@@ -345,8 +346,9 @@ impl PyDataFrame {
         let height = frame_plan.height();
         let origin: usize = entry(state, "origin")?.extract()?;
         let stale_by_write: bool = entry(state, "stale_by_write")?.extract()?;
+        let lead_rows: usize = entry(state, "lead_rows")?.extract()?;
         let mut history_dtypes = data_dtypes;
-        let lead_plan = LeadPlan::admit(&entry(state, "lead")?, origin, &mut history_dtypes, budget)?;
+        let lead_plan = LeadPlan::admit(&entry(state, "lead")?, origin, lead_rows, &mut history_dtypes, budget)?;
         let held_end = admit_origin_range(origin, height, !raw_computed.is_empty())?;
         let mut bound = HashMap::with_capacity(raw_computed.len());
         let mut computed_plans = Vec::with_capacity(raw_computed.len());
@@ -445,7 +447,7 @@ impl PyDataFrame {
             .into_iter()
             .map(ComputedPlan::materialize)
             .collect::<PyResult<Vec<_>>>()?;
-        let continuation = Continuation { origin, stale_by_write, lead, computed };
+        let continuation = Continuation { origin, stale_by_write, lead_rows, lead, computed };
         let inner = frame
             .with_continuation(
                 continuation,

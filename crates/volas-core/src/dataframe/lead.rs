@@ -337,10 +337,11 @@ impl DataFrame {
         }
     }
 
-    /// Whether a write may need to check historical inputs older than row zero.
+    /// Whether a write may need to check historical inputs (a retained lead or a
+    /// raw warm-up checkpoint, at any origin).
     #[inline]
     pub(super) fn has_retained_inputs(&self) -> bool {
-        self.lead.is_some() || (self.origin != 0 && self.first_computed.is_some())
+        self.lead.is_some() || self.has_raw_checkpoints
     }
 
     /// Validate incoming cells against the dtype they will share with the retained

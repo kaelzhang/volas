@@ -240,3 +240,184 @@ def test_zero_column_mavp_chains_continue_across_slice_append_write_window_and_p
         win.append(extra)
         assert_exact(win[cmd].to_numpy(), want[-10:])
 
+
+@pytest.mark.parametrize(('directive', 'expected_val'), [
+    ('hhv:3@(1)', 1.0),
+    ('median:3@(1)', 1.0),
+    ('rsv:3@(2),(0),(1)', 50.0),
+    ('ema:2@(hhv:3@(1))', 1.0),
+    ('mavp:2,3,1@(hhv:3@(1)),(2)', 1.0),
+])
+def test_zero_data_column_sliced_constant_directives_preserve_lead_across_pickle(directive, expected_val):
+    import pickle
+
+    # 8 rows of constant-only directives: slicing to tail or middle, dropping the last
+    # raw column, or adding a data column after slicing leaves zero lead columns while
+    # still requiring the lead row extent to continue windows and recursive chains.
+    source = DataFrame({}, index=list(range(8)))
+    source[directive]
+
+    # 1. Tail slice -> pickle round-trip -> append.
+    tail = source.iloc[-1:]
+    direct_tail = tail.copy()
+    restored_tail = pickle.loads(pickle.dumps(tail))
+    for frame in (direct_tail, restored_tail):
+        frame.append(DataFrame({}, index=[8]))
+    expected_two = np.array([expected_val, expected_val], dtype=np.float64)
+    assert_exact(direct_tail[directive].to_numpy(), expected_two)
+    assert_exact(restored_tail[directive].to_numpy(), expected_two)
+
+    # 2. Middle slice -> pickle round-trip -> append.
+    mid = source.iloc[5:7]
+    direct_mid = mid.copy()
+    restored_mid = pickle.loads(pickle.dumps(mid))
+    for frame in (direct_mid, restored_mid):
+        frame.append(DataFrame({}, index=[7]))
+    expected_three = np.array([expected_val, expected_val, expected_val], dtype=np.float64)
+    assert_exact(direct_mid[directive].to_numpy(), expected_three)
+    assert_exact(restored_mid[directive].to_numpy(), expected_three)
+
+    # 3. Drop the last raw data column after slicing -> pickle round-trip -> append.
+    with_raw = DataFrame({'x': [10.0] * 8})
+    with_raw[directive]
+    dropped = with_raw.iloc[-1:].drop(['x'], axis=1)
+    restored_dropped = pickle.loads(pickle.dumps(dropped))
+    restored_dropped.append(DataFrame({}, index=[8]))
+    assert_exact(restored_dropped[directive].to_numpy(), expected_two)
+
+    # 4. Data column added after slicing still has an empty lead column list with non-zero extent.
+    grown = tail.copy()
+    grown['added'] = [42.0]
+    restored_grown = pickle.loads(pickle.dumps(grown))
+    restored_grown.append(DataFrame({'added': [43.0]}, index=[8]))
+    assert_exact(restored_grown[directive].to_numpy(), expected_two)
+
+
+def test_zero_origin_raw_warmup_checkpoint_guards_inexact_int64_writes():
+    import copy
+    import pickle
+    from volas import Timestamp
+
+    inexact = (1 << 53) + 1
+    exact_limit = 1 << 53
+
+    # Origin-zero int64 frame carrying a float64 raw warm-up checkpoint on column 'x'.
+    base = DataFrame({'x': [1, 2, 3]})
+    base['ema:10@x']
+    rec, (state,) = base.__reduce_ex__(4)
+    state_cp = copy.deepcopy(state)
+    state_cp['computed'][0]['checkpoint'] = {
+        'at': 1,
+        'state': None,
+        'raw_rows': 2,
+        'raw': [('x', ('float64', np.array([1.0, 2.0], dtype=np.float64), None))],
+    }
+    restored = rec(state_cp)
+
+    # Whole-column replace, cell writes (iat/at/iloc/loc/mask), and new-row append all refuse inexact i64.
+    def _set_col(f):
+        f['x'] = [inexact, 2, 3]
+
+    def _set_iat(f):
+        f.iat[0, 0] = inexact
+
+    def _set_at(f):
+        f.at[0, 'x'] = inexact
+
+    def _set_iloc(f):
+        f.iloc[0, 0] = inexact
+
+    def _set_loc(f):
+        f.loc[0, 'x'] = inexact
+
+    def _set_rowmask(f):
+        f.loc[f['x'] == 1, 'x'] = inexact
+
+    def _set_cellmask(f):
+        f[f == 1] = inexact
+
+    def _append_new(f):
+        f.append(DataFrame({'x': [inexact]}))
+
+    for op in (_set_col, _set_iat, _set_at, _set_iloc, _set_loc, _set_rowmask, _set_cellmask, _append_new):
+        frame = restored.copy()
+        with pytest.raises(TypeError, match='checkpoint'):
+            op(frame)
+        assert frame['x'].to_list() == [1, 2, 3]
+        assert pickle.loads(pickle.dumps(frame)).equals(restored)
+
+    # Exact int64 at 2^53 is still admitted and survives pickle round-trip.
+    exact_frame = restored.copy()
+    exact_frame.iat[0, 0] = exact_limit
+    exact_frame.append(DataFrame({'x': [exact_limit]}))
+    assert exact_frame['x'].to_list() == [exact_limit, 2, 3, exact_limit]
+    exact_back = pickle.loads(pickle.dumps(exact_frame))
+    exact_frame.fulfill()
+    exact_back.fulfill()
+    assert exact_back.equals(exact_frame)
+
+    # Conversion-path append (second column converted while 'x' stays int64) also guards inexact i64.
+    mixed = DataFrame({'x': [1, 2, 3], 'y': [1.0, 2.0, 3.0]})
+    mixed['ema:10@x']
+    rec_m, (st_m,) = mixed.__reduce_ex__(4)
+    st_m = copy.deepcopy(st_m)
+    st_m['computed'][0]['checkpoint'] = {
+        'at': 1,
+        'state': None,
+        'raw_rows': 2,
+        'raw': [('x', ('float64', np.array([1.0, 2.0], dtype=np.float64), None))],
+    }
+    rm = rec_m(st_m)
+    with pytest.raises(TypeError, match='checkpoint'):
+        rm.append(DataFrame({'x': [inexact], 'y': [4]}))
+    assert rm['x'].to_list() == [1, 2, 3]
+
+    # Same-label last-row replacement refuses inexact i64.
+    labelled = DataFrame({'x': [1, 2, 3]}, index=[10, 20, 30])
+    labelled['ema:10@x']
+    rec_i, (st_i,) = labelled.__reduce_ex__(4)
+    st_i = copy.deepcopy(st_i)
+    st_i['computed'][0]['checkpoint'] = {
+        'at': 1,
+        'state': None,
+        'raw_rows': 2,
+        'raw': [('x', ('float64', np.array([1.0, 2.0], dtype=np.float64), None))],
+    }
+    ri = rec_i(st_i)
+    with pytest.raises(TypeError, match='checkpoint'):
+        ri.append(DataFrame({'x': [inexact]}, index=[30]))
+    assert ri['x'].to_list() == [1, 2, 3]
+    assert pickle.loads(pickle.dumps(ri)).equals(ri)
+
+    # time_frame single-bar fold and multi-bar bulk fold both refuse sums crossing 2^53.
+    tf = DataFrame(
+        {'x': [1, 2]},
+        index=[Timestamp('2024-01-01 09:30:00'), Timestamp('2024-01-01 09:35:00')],
+        time_frame='5m',
+        cumulators={'x': 'sum'},
+    )
+    tf['ema:10@x']
+    rec_tf, (st_tf,) = tf.__reduce_ex__(4)
+    st_tf = copy.deepcopy(st_tf)
+    st_tf['computed'][0]['checkpoint'] = {
+        'at': 0,
+        'state': None,
+        'raw_rows': 1,
+        'raw': [('x', ('float64', np.array([1.0], dtype=np.float64), None))],
+    }
+    tfr_single = rec_tf(st_tf)
+    with pytest.raises(TypeError, match='checkpoint'):
+        tfr_single.append(DataFrame({'x': [(1 << 53) - 1]}, index=[Timestamp('2024-01-01 09:36:00')]))
+    assert tfr_single['x'].to_list() == [1, 2]
+    assert pickle.loads(pickle.dumps(tfr_single)).equals(tfr_single)
+
+    tfr_batch = rec_tf(st_tf)
+    with pytest.raises(TypeError, match='checkpoint'):
+        tfr_batch.append(DataFrame(
+            {'x': [(1 << 53) - 2, 1]},
+            index=[Timestamp('2024-01-01 09:36:00'), Timestamp('2024-01-01 09:37:00')],
+        ))
+    assert tfr_batch['x'].to_list() == [1, 2]
+    assert pickle.loads(pickle.dumps(tfr_batch)).equals(tfr_batch)
+
+

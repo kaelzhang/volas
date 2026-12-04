@@ -483,7 +483,7 @@ impl PyDataFrame {
         // bool) path runs per column otherwise, mirroring the Series surface.
         // The fill is read once, whatever the data: a value that is no fill raises even
         // where every cell is kept.
-        let fill = other.map(FillScalar::of).transpose()?.flatten();
+        let fill = other.map(FillScalar::of_frame).transpose()?.flatten();
         // Admit cumulative output bytes across all modified columns before any
         // column allocates, deduplicating Arc-shared (data, cond) pairs.
         let mut cache: [Option<((volas_core::ColumnIdentity, volas_core::ColumnIdentity), u128)>; 4] =

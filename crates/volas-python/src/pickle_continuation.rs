@@ -168,12 +168,25 @@ impl<'py> LeadPlan<'py> {
     pub(crate) fn admit(
         state: &Bound<'py, PyAny>,
         origin: usize,
+        lead_rows: usize,
         history_dtypes: &mut HashMap<&str, DType>,
         budget: &mut PickleBudget,
     ) -> PyResult<Self> {
+        let mut items = sequence_iter(state)?;
+        if lead_rows == 0 {
+            return match items.next() {
+                None => Ok(LeadPlan(Vec::new())),
+                Some(pair) => {
+                    let (name, _) = pair?.extract::<(String, Bound<'py, PyAny>)>()?;
+                    Err(PyValueError::new_err(format!(
+                        "the frame's continuation is not its own: rows of \"{name}\" before row 0"
+                    )))
+                }
+            };
+        }
         let mut seen = HashSet::with_capacity(history_dtypes.len());
         let mut planned = Vec::new();
-        for pair in sequence_iter(state)? {
+        for pair in items {
             let (name, col_obj) = pair?.extract::<(String, Bound<'py, PyAny>)>()?;
             if !history_dtypes.contains_key(name.as_str()) || !seen.insert(name.clone()) {
                 return Err(PyValueError::new_err(format!(
@@ -182,26 +195,18 @@ impl<'py> LeadPlan<'py> {
             }
             planned.push((name, ColumnPlan::inspect(&col_obj, budget)?));
         }
-        let mut lead_rows: Option<usize> = None;
+        if lead_rows > origin {
+            return Err(PyValueError::new_err(format!(
+                "the frame's continuation is not its own: {lead_rows} rows before row 0, at position {origin}"
+            )));
+        }
         for (name, plan) in &planned {
-            let target_dtype = history_dtypes[name.as_str()];
-            match lead_rows {
-                None => {
-                    if plan.len() > origin {
-                        return Err(PyValueError::new_err(format!(
-                            "the frame's continuation is not its own: {} rows before row 0, at position {origin}",
-                            plan.len()
-                        )));
-                    }
-                    lead_rows = Some(plan.len());
-                }
-                Some(rows) if plan.len() != rows => {
-                    return Err(PyValueError::new_err(format!(
-                        "the frame's continuation is not its own: rows of \"{name}\" before row 0"
-                    )));
-                }
-                Some(_) => {}
+            if plan.len() != lead_rows {
+                return Err(PyValueError::new_err(format!(
+                    "the frame's continuation is not its own: rows of \"{name}\" before row 0"
+                )));
             }
+            let target_dtype = history_dtypes[name.as_str()];
             match Column::history_join_dtype(plan.dtype(), target_dtype) {
                 Ok(joined) => {
                     *history_dtypes.get_mut(name.as_str()).expect("admitted data column") = joined;

@@ -85,7 +85,7 @@ fn write_cached_at(
     (origin, height): (usize, usize),
     (from, len): (usize, usize),
     write: impl FnOnce(&mut Column) -> Result<()>,
-) -> Result<()> {
+) -> Result<bool> {
     let end = from.checked_add(len).filter(|&end| end <= height).ok_or_else(|| {
         VolasError::Shape(format!(
             "cannot write {len} computed rows of \"{name}\" from row {from}: the frame \
@@ -103,9 +103,11 @@ fn write_cached_at(
         }
     }
     write(column)?;
+    let mut cleared_raw_checkpoint = false;
     if let Some(meta) = meta {
         let valid = meta.valid_rows.max(end);
         if from == 0 && meta.since != origin {
+            cleared_raw_checkpoint = meta.checkpoint.as_ref().is_some_and(|cp| cp.has_raw_rows());
             meta.restart_history(origin);
             meta.note_written(column, origin, 0, valid);
         } else {
@@ -113,7 +115,7 @@ fn write_cached_at(
         }
         meta.valid_rows = valid;
     }
-    Ok(())
+    Ok(cleared_raw_checkpoint)
 }
 
 fn write_scalar_value(name: &str, col: &mut Column, row: usize, value: f64) -> Result<()> {
@@ -135,9 +137,18 @@ fn write_scalar_value(name: &str, col: &mut Column, row: usize, value: f64) -> R
 }
 
 impl DataFrame {
-    /// Re-derive `first_computed` after the set of cached columns changed.
+    /// Re-derive `has_raw_checkpoints` from every cached column's checkpoint extent (`raw_rows`).
+    pub(super) fn note_raw_checkpoints(&mut self) {
+        self.has_raw_checkpoints = self
+            .computed
+            .values()
+            .any(|meta| meta.checkpoint.as_ref().is_some_and(|cp| cp.has_raw_rows()));
+    }
+
+    /// Re-derive `first_computed` and `has_raw_checkpoints` after the set of cached columns changed.
     pub(super) fn note_computed(&mut self) {
         self.first_computed = self.computed.keys().filter_map(|k| self.name_to_idx.get(k.as_ref()).copied()).min();
+        self.note_raw_checkpoints();
         self.retrim_lead();
     }
 
@@ -428,7 +439,9 @@ impl DataFrame {
         #[cfg(test)]
         WRITE_CURSOR_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
         let meta = self.computed.get_mut(name);
-        write_cached_at(name, meta, &mut self.columns[pos], (self.origin, self.height), (from, len), write)?;
+        if write_cached_at(name, meta, &mut self.columns[pos], (self.origin, self.height), (from, len), write)? {
+            self.note_raw_checkpoints();
+        }
         #[cfg(debug_assertions)]
         self.debug_check();
         Ok(())

@@ -268,7 +268,7 @@ impl PyDataFrame {
         let limit = limit.map(|l| non_negative("limit", l)).transpose()?;
         // the fill is read once, whatever the data: a value that is no fill raises even
         // on a frame without holes
-        let fill = FillScalar::of(value)?;
+        let fill = FillScalar::of_frame(value)?;
         let total_bytes = sum_column_bytes_checked(view.columns(), |c| {
             if !c.has_missing() {
                 return Ok(0);

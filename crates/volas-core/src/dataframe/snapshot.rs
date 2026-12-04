@@ -57,8 +57,12 @@ pub struct Continuation {
     pub origin: usize,
     /// Whether a column write (rather than an append) last left cached columns stale.
     pub stale_by_write: bool,
+    /// Number of lead rows before row 0 (`0` when no lead is held), independent of
+    /// whether any data column is held in [`lead`](Self::lead). Every column in
+    /// [`lead`](Self::lead) has length `lead_rows`.
+    pub lead_rows: usize,
     /// The data rows just before row 0 that the cached columns read, per data column
-    /// the lead holds (equal lengths); empty with none.
+    /// the lead holds (each of length `lead_rows`); empty when none are held.
     pub lead: Vec<(String, Column)>,
     /// Every cached column's continuation.
     pub computed: Vec<ComputedContinuation>,
@@ -67,13 +71,15 @@ pub struct Continuation {
 impl DataFrame {
     /// This frame's continuation, as plain data (see the module docs).
     pub fn continuation(&self) -> Continuation {
-        let lead = match &self.lead {
-            Some(lead) if lead.len() > 0 => self
-                .names
-                .iter()
-                .filter_map(|name| Some((name.clone(), lead.rows_of(name)?)))
-                .collect(),
-            _ => Vec::new(),
+        let (lead_rows, lead) = match &self.lead {
+            Some(lead) if lead.len() > 0 => (
+                lead.len(),
+                self.names
+                    .iter()
+                    .filter_map(|name| Some((name.clone(), lead.rows_of(name)?)))
+                    .collect(),
+            ),
+            _ => (0, Vec::new()),
         };
         // in column order, so the same frame always gives the same continuation
         let computed = self
@@ -91,7 +97,7 @@ impl DataFrame {
                 lost: meta.lost.clone(),
             })
             .collect();
-        Continuation { origin: self.origin, stale_by_write: self.stale_by == STALE_BY_WRITE, lead, computed }
+        Continuation { origin: self.origin, stale_by_write: self.stale_by == STALE_BY_WRITE, lead_rows, lead, computed }
     }
 
     /// This frame — its columns and index as a serializer rebuilt them, no column cached
@@ -114,13 +120,15 @@ impl DataFrame {
         admits: impl Fn(&Directive, Carried<'_>) -> bool,
     ) -> Result<DataFrame> {
         let refuse = |why: String| VolasError::Value(format!("the frame's continuation is not its own: {why}"));
-        let Continuation { origin, stale_by_write, lead, computed } = continuation;
+        let Continuation { origin, stale_by_write, lead_rows, lead, computed } = continuation;
         if !self.computed.is_empty() || self.origin != 0 || self.lead.is_some() {
             return Err(refuse("the frame already continues a series".into()));
         }
-        let rows = lead.first().map_or(0, |(_, column)| column.len());
-        if rows > origin {
-            return Err(refuse(format!("{rows} rows before row 0, at position {origin}")));
+        if lead_rows > origin {
+            return Err(refuse(format!("{lead_rows} rows before row 0, at position {origin}")));
+        }
+        if lead_rows == 0 && !lead.is_empty() {
+            return Err(refuse(format!("rows of \"{}\" before row 0", lead[0].0)));
         }
         // Cached state words must also carry every position exactly (at most 2^53).
         // Data-only frames use integer positions throughout.
@@ -133,7 +141,7 @@ impl DataFrame {
         };
         let mut held: Vec<Option<Column>> = vec![None; self.names.len()];
         for (name, column) in lead {
-            let position = self.column_pos(&name).filter(|&at| column.len() == rows && data.contains(&name) && held[at].is_none());
+            let position = self.column_pos(&name).filter(|&at| column.len() == lead_rows && data.contains(&name) && held[at].is_none());
             let Some(position) = position else {
                 return Err(refuse(format!("rows of \"{name}\" before row 0")));
             };
@@ -144,7 +152,7 @@ impl DataFrame {
         let mut bound = Vec::with_capacity(computed.len());
         {
             let mut history: Vec<HistoryCompat<'_>> = self.columns.iter().map(HistoryCompat::of).collect();
-            if rows > 0 {
+            if lead_rows > 0 {
                 for (pos, lead_col) in held.iter().enumerate() {
                     if let Some(column) = lead_col {
                         let name = &self.names[pos];
@@ -251,8 +259,9 @@ impl DataFrame {
         self.origin = origin;
         self.stale_by = if stale_by_write { STALE_BY_WRITE } else { STALE_BY_APPEND };
         self.first_computed = self.computed.keys().filter_map(|k| self.name_to_idx.get(k.as_ref()).copied()).min();
-        if rows > 0 {
-            self.lead = Some(Lead::holding(Arc::clone(&self.name_to_idx), held, rows));
+        self.note_raw_checkpoints();
+        if lead_rows > 0 {
+            self.lead = Some(Lead::holding(Arc::clone(&self.name_to_idx), held, lead_rows));
         }
         #[cfg(debug_assertions)]
         self.debug_check();
@@ -300,7 +309,7 @@ mod tests {
     fn a_continuation_restores_the_origin_lead_cursor_and_states() {
         let df = continued();
         let carried = df.continuation();
-        assert_eq!((carried.origin, carried.lead.len(), carried.computed.len()), (4, 1, 1));
+        assert_eq!((carried.origin, carried.lead_rows, carried.lead.len(), carried.computed.len()), (4, df.lead_rows(), 1, 1));
         assert_eq!(carried.lead[0].1.len(), df.lead_rows());
         let back = rebuilt(&df).with_continuation(carried.clone(), |_| Ok((directive(), reach(2))), admit).unwrap();
         assert_eq!(back.continuation(), carried);
@@ -414,6 +423,7 @@ mod tests {
             let mut frame = rebuilt(&df);
             frame.set_column("x", visible).unwrap();
             let mut carried = with_checkpoint(3, vec![("x".into(), raw)]);
+            carried.lead_rows = 0;
             carried.lead.clear();
             let result = frame.with_continuation(carried, bind, admit);
             if accepted {
@@ -511,6 +521,7 @@ mod tests {
             (Column::f32(vec![1.0; 2]), Column::i64(vec![inexact; 2])),
         ] {
             let mut bad = template.clone();
+            bad.lead_rows = 2;
             bad.lead = vec![("x".into(), lead_col)];
             bad.computed[0].checkpoint = Some(Checkpoint::with_raw(3, 2, vec![("x".into(), raw_col)]));
             let error = base_frame().with_continuation(bad, bind, admit).unwrap_err();
@@ -523,6 +534,7 @@ mod tests {
             (Column::f64(vec![1.0; 2]), Column::i64(vec![inexact; 2])),
         ] {
             let mut bad = template.clone();
+            bad.lead_rows = 0;
             bad.lead.clear();
             bad.computed[0].checkpoint = Some(Checkpoint::with_raw(3, 2, vec![("x".into(), raw0)]));
             bad.computed[1].checkpoint = Some(Checkpoint::with_raw(3, 2, vec![("x".into(), raw1)]));
@@ -538,6 +550,7 @@ mod tests {
             let mut frame = base_frame();
             frame.set_column("x", vis).unwrap();
             let mut bad = template.clone();
+            bad.lead_rows = 2;
             bad.lead = vec![("x".into(), lead_col)];
             let error = frame.with_continuation(bad, bind, admit).unwrap_err();
             assert!(matches!(&error, VolasError::Value(why) if why.contains("\"lead\" rows of \"x\"")), "{error}");
@@ -549,6 +562,7 @@ mod tests {
             (Column::i64(vec![1, 2]), Column::f64(vec![1.0; 2])),
         ] {
             let mut ok = template.clone();
+            ok.lead_rows = 2;
             ok.lead = vec![("x".into(), lead_col)];
             ok.computed[0].checkpoint = Some(Checkpoint::with_raw(3, 2, vec![("x".into(), raw_col)]));
             assert!(base_frame().with_continuation(ok, bind, admit).is_ok());
@@ -582,5 +596,39 @@ mod tests {
             let error = read(bad).unwrap_err();
             assert!(matches!(&error, VolasError::Value(why) if why.contains("\"checkpoint.raw\" of")), "{error}");
         }
+    }
+
+    #[test]
+    fn zero_data_column_continuation_preserves_lead_row_extent() {
+        let mut df = DataFrame::new(vec!["m".into()], vec![Column::f64(vec![1.0; 8])], None).unwrap();
+        df.set_computed("m", directive(), reach(2)).unwrap();
+        let sliced = df.rows(5, 8, &NoReplay).unwrap();
+        assert_eq!((sliced.origin(), sliced.lead_rows()), (5, 3));
+        let carried = sliced.continuation();
+        assert_eq!(carried.lead_rows, 3);
+        assert!(carried.lead.is_empty());
+        let restored = rebuilt(&sliced)
+            .with_continuation(carried.clone(), |_| Ok((directive(), reach(2))), admit)
+            .unwrap();
+        assert_eq!((restored.origin(), restored.lead_rows()), (5, 3));
+        assert_eq!(restored.continuation(), carried);
+
+        // Oversized lead_rows with no columns, zero lead_rows with non-empty lead, and
+        // column-length mismatch against lead_rows are all refused.
+        let mut over = carried;
+        over.lead_rows = 6;
+        let err = rebuilt(&sliced).with_continuation(over, |_| Ok((directive(), reach(2))), admit).unwrap_err();
+        assert!(matches!(&err, VolasError::Value(why) if why.contains("6 rows before row 0, at position 5")), "{err}");
+
+        let with_x = continued();
+        let mut zero_with_col = with_x.continuation();
+        zero_with_col.lead_rows = 0;
+        let err = rebuilt(&with_x).with_continuation(zero_with_col, |_| Ok((directive(), reach(2))), admit).unwrap_err();
+        assert!(matches!(&err, VolasError::Value(why) if why.contains("rows of \"x\" before row 0")), "{err}");
+
+        let mut mismatch = with_x.continuation();
+        mismatch.lead_rows = 2;
+        let err = rebuilt(&with_x).with_continuation(mismatch, |_| Ok((directive(), reach(2))), admit).unwrap_err();
+        assert!(matches!(&err, VolasError::Value(why) if why.contains("rows of \"x\" before row 0")), "{err}");
     }
 }

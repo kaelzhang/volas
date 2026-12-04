@@ -96,9 +96,16 @@ impl PyDataFrame {
                 }
                 (source.inner.clone(), source.copy())
             };
-            let projected = staged.project(&cols)?;
+            let (projected_inner, projected_tf) = if time_frame.is_some() || index.is_some() || dtype.is_some() {
+                let inner = staged.project_inner(&cols)?;
+                let tf = if time_frame.is_some() { None } else { staged.tf.clone() };
+                (inner, tf)
+            } else {
+                let projected = staged.project(&cols)?;
+                (projected.inner, projected.tf)
+            };
             let cache_changed = staged.inner.width() != before.width() || before.has_stale_computed();
-            let result = Self::assemble(projected.inner, projected.tf, index, dtype, time_frame, cumulators, bounds)?;
+            let result = Self::assemble(projected_inner, projected_tf, index, dtype, time_frame, cumulators, bounds)?;
             if cache_changed {
                 let callbacks = index.is_some() || time_frame.is_some() || cumulators.is_some();
                 let mut source = cell.try_borrow_mut()?;
@@ -139,7 +146,7 @@ impl PyDataFrame {
                 }
                 source.inner.clone()
             };
-            (df, source.tf.clone())
+            (df, if time_frame.is_some() { None } else { source.tf.clone() })
         };
         Self::assemble(df, tf, index, dtype, time_frame, cumulators, bounds)
     }
@@ -396,17 +403,6 @@ impl PyDataFrame {
                 out
             }
         };
-        // Re-labelled or re-typed rows of a time-frame frame are bars that the open
-        // period's fine bars no longer describe: the frame is the time-frame frame of its
-        // new rows, the last one the forming bar, checked as the `time_frame` argument
-        // checks its seed.
-        let tf = match tf {
-            Some(mut t) if index.is_some() || dtype.is_some() => {
-                *t = t.reseeded(&df)?;
-                Some(t)
-            }
-            tf => tf,
-        };
         // A `time_frame` makes this a cumulating frame: the given rows are bars at that
         // frame (not re-aggregated), each labelled with its period start; the last one is
         // the forming bar — the first entry of the open period — so a later finer bar in
@@ -420,6 +416,17 @@ impl PyDataFrame {
         if cumulators.is_some() {
             return Err(PyValueError::new_err("cumulators requires time_frame"));
         }
+        // Re-labelled or re-typed rows of a time-frame frame are bars that the open
+        // period's fine bars no longer describe: the frame is the time-frame frame of its
+        // new rows, the last one the forming bar, checked as the `time_frame` argument
+        // checks its seed.
+        let tf = match tf {
+            Some(mut t) if index.is_some() || dtype.is_some() => {
+                *t = t.reseeded(&df)?;
+                Some(t)
+            }
+            tf => tf,
+        };
         PyDataFrame { inner: df, tf, window: None }.bounded(bounds)
     }
 }

@@ -105,6 +105,12 @@ impl Checkpoint {
         Self { at, state: None, raw_rows, raw }
     }
 
+    /// Whether this checkpoint retains raw warm-up rows (`raw_rows > 0`).
+    #[inline]
+    pub fn has_raw_rows(&self) -> bool {
+        self.raw_rows > 0
+    }
+
     /// The `[start, end)` absolute row span of a raw warm-up checkpoint, independent of
     /// whether the directive reads any input column.
     pub fn raw_span(&self) -> Option<(usize, usize)> {
@@ -764,6 +770,7 @@ impl DataFrame {
     pub fn set_computed_checkpoint(&mut self, name: &str, checkpoint: std::result::Result<Checkpoint, Option<VolasError>>) {
         if let Some(meta) = self.computed.get_mut(name) {
             meta.record_checkpoint(checkpoint.map(CheckpointRef::from));
+            self.note_raw_checkpoints();
         }
     }
 
@@ -795,6 +802,7 @@ impl DataFrame {
         let Some(meta) = self.computed.get_mut(name) else { return false; };
         let Some(cp) = meta.pending.take_if(|p| p.position() == at) else { return false; };
         meta.record_checkpoint(Ok(cp));
+        self.note_raw_checkpoints();
         true
     }
 

@@ -252,6 +252,46 @@ def test_a_misaligned_series_fill_raises_even_when_no_cell_is_filled():
         s.fillna(other)
 
 
+def test_frame_fill_errors_exclude_series_while_series_fill_errors_keep_it():
+    from volas import Timestamp
+
+    df = DataFrame({'a': [1.0, float('nan')]})
+    ser = DataFrame({'a': [9.0, 9.0]})['a']
+
+    frame_ops = [
+        lambda v: df.fillna(v),
+        lambda v: df.where(df.notna(), v),
+        lambda v: df.mask(df.isna(), v),
+    ]
+    for fn in frame_ops:
+        with pytest.raises(TypeError) as exc:
+            fn(ser)
+        assert str(exc.value) == 'fill must be a number, a bool, a string, an instant or volas.NA, not Series'
+
+        with pytest.raises(TypeError) as exc_obj:
+            fn(object())
+        assert str(exc_obj.value) == 'fill must be a number, a bool, a string, an instant or volas.NA, not object'
+
+        for bad_scalar in ('bad', Timestamp('2024-01-01')):
+            with pytest.raises(TypeError) as exc_sc:
+                fn(bad_scalar)
+            assert str(exc_sc.value) == 'fill must be a number or a matching-dtype scalar'
+
+    series_ops = [
+        lambda v: df['a'].fillna(v),
+        lambda v: df['a'].where(df['a'].notna(), v),
+        lambda v: df['a'].mask(df['a'].isna(), v),
+    ]
+    for fn in series_ops:
+        with pytest.raises(TypeError) as exc_obj:
+            fn(object())
+        assert str(exc_obj.value) == 'fill must be a number, a bool, a string, an instant, volas.NA or a Series, not object'
+
+        with pytest.raises(TypeError) as exc_sc:
+            fn('bad')
+        assert str(exc_sc.value) == 'fill must be a number, a matching-dtype scalar, or a Series'
+
+
 def test_a_reentrant_write_inside_a_conversion_surfaces_as_its_runtime_error():
     df = DataFrame({'a': [1.0, 2.0]})
 

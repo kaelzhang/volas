@@ -412,3 +412,70 @@ def test_a_windowed_closed_write_leaves_the_open_period_like_an_unbounded_one():
         df.append(frame([47], close=[21.5], volume=[2.5]))  # a re-send replaces exactly
     assert rows(win) == rows(unb)[-4:]
     assert rows(win)[-2:] == [[9.0, 77.0], [21.5, 5.5]]
+
+
+def test_constructor_explicit_time_frame_overrides_source_tf_state_without_old_validation():
+    idx = np.array(
+        ["2024-01-01T09:30", "2024-01-01T09:35", "2024-01-01T09:40"],
+        dtype="datetime64[ns]",
+    )
+    tf_df = DataFrame({"close": [1.0, 2.0, 3.0], "volume": [10, 20, 30]}, index=idx, time_frame="5m")
+
+    # Overriding time_frame and cumulators alongside dtype='str' / 'bool' and columns=... succeeds.
+    as_str = DataFrame(
+        tf_df,
+        dtype="str",
+        time_frame="5m",
+        cumulators={"close": "last", "volume": "last"},
+    )
+    assert as_str.dtypes == {"close": "str", "volume": "str"}
+    as_str.append(DataFrame(
+        {"close": ["3.5"], "volume": ["99"]},
+        index=np.array(["2024-01-01T09:41"], dtype="datetime64[ns]"),
+    ))
+    assert rows(as_str)[-1] == ["3.5", "99"]
+
+    projected_hourly = DataFrame(
+        tf_df,
+        columns=["close", "volume"],
+        dtype="str",
+        time_frame="1h",
+        cumulators={"close": "last", "volume": "last"},
+    )
+    assert projected_hourly.dtypes == {"close": "str", "volume": "str"}
+    projected_hourly.append(DataFrame(
+        {"close": ["4.0"], "volume": ["100"]},
+        index=np.array(["2024-01-01T09:55"], dtype="datetime64[ns]"),
+    ))
+    assert len(projected_hourly) == 3 and rows(projected_hourly)[-1] == ["4.0", "100"]
+
+    as_bool = DataFrame(
+        tf_df,
+        dtype="bool",
+        time_frame="1m",
+        cumulators={"close": "last", "volume": "last"},
+    )
+    assert as_bool.dtypes == {"close": "bool", "volume": "bool"}
+
+    # Projecting a cached bool column whose source cumulator was 'sum' works when overridden or cast.
+    cached_src = DataFrame({"close": [1.0, 2.0, 3.0]}, index=idx)
+    cached_src["close>1"]
+    tf_cached = DataFrame(cached_src, time_frame="5m", cumulators={"close>1": "sum"})
+    overridden_proj = DataFrame(
+        tf_cached,
+        columns=["close", "close>1"],
+        time_frame="5m",
+        cumulators={"close": "last", "close>1": "last"},
+    )
+    assert overridden_proj.dtypes == {"close": "float64", "close>1": "bool"}
+    cast_proj = DataFrame(tf_cached, columns=["close", "close>1"], dtype="float64")
+    assert cast_proj.dtypes == {"close": "float64", "close>1": "float64"}
+
+    # Without an explicit time_frame, inherited validation and cumulators-requires-time_frame remain enforced.
+    with pytest.raises(ValueError, match="requires a DatetimeIndex"):
+        DataFrame(tf_df, index=[1, 2, 3])
+    with pytest.raises(TypeError, match="cannot sum the str column"):
+        DataFrame(tf_df, dtype="str")
+    with pytest.raises(ValueError, match="cumulators requires time_frame"):
+        DataFrame(tf_df, dtype="str", cumulators={"close": "last", "volume": "last"})
+
