@@ -17,6 +17,7 @@ use volas_time::Span;
 #[inline]
 fn admit_frame<'a>(df: Frame<'a>, node: &Ast) -> Result<Frame<'a>> {
     volas_core::admit_bytes(df.height(), working_bytes(node, df.height()), "directive working values")?;
+    crate::exec_resume::admit_execution(df, node, 0)?;
     Ok(df)
 }
 
@@ -28,9 +29,7 @@ fn admit_frame<'a>(df: Frame<'a>, node: &Ast) -> Result<Frame<'a>> {
 /// Booleans carry presence: a comparison with a
 /// missing operand is missing, and `~ & | ^` use Kleene logic.
 pub fn execute(df: &DataFrame, node: &Ast) -> Result<Column> {
-    let df = admit_frame(df.into(), node)?;
-    crate::exec_resume::admit_execution(df, node, 0)?;
-    execute_node(df, node.node())
+    execute_node(admit_frame(df.into(), node)?, node.node())
 }
 
 pub(crate) fn execute_node(df: Frame<'_>, node: &BoundNode) -> Result<Column> {
