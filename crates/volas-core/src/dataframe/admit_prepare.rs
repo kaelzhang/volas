@@ -199,8 +199,14 @@ impl DataFrame {
         ops: &[(usize, usize, CombineOp)],
         respect_keep: bool,
     ) -> Result<()> {
+        let last = self.height.saturating_sub(1);
         let mut total = 0u128;
         for &(dst_col, src_col, op) in ops {
+            if respect_keep
+                && fold_writes_nothing(&self.columns[dst_col], last, &src.columns[src_col], src_row, op)
+            {
+                continue;
+            }
             let (str_bytes, has_missing) = fold_source_shape(&src.columns[src_col], src_row, op, respect_keep);
             total = total.saturating_add(
                 self.columns[dst_col].growth_bytes_with(0, str_bytes, has_missing, true)?,
@@ -210,6 +216,11 @@ impl DataFrame {
             crate::admit_bytes(self.height, total, "column write bytes")?;
         }
         for &(dst_col, src_col, op) in ops {
+            if respect_keep
+                && fold_writes_nothing(&self.columns[dst_col], last, &src.columns[src_col], src_row, op)
+            {
+                continue;
+            }
             let (str_bytes, has_missing) = fold_source_shape(&src.columns[src_col], src_row, op, respect_keep);
             if let Err(error) = self.columns[dst_col].prepare_growth_with(0, str_bytes, has_missing, true) {
                 self.finish_fold_targets(ops);
@@ -277,6 +288,22 @@ fn str_cell_len(col: &Column, row: usize) -> usize {
         ColumnData::Str(s, _) if row < s.len() => s.get(row).len(),
         _ => 0,
     }
+}
+
+fn fold_writes_nothing(
+    dst: &Column,
+    row: usize,
+    from: &Column,
+    src_row: Option<usize>,
+    op: CombineOp,
+) -> bool {
+    if row >= dst.len() {
+        return false;
+    }
+    if !dst.is_valid_in_bounds(row) {
+        return true;
+    }
+    op == CombineOp::Keep && src_row.is_some_and(|r| r < from.len() && !from.is_missing_input(r))
 }
 
 fn fold_source_shape(from: &Column, src_row: Option<usize>, op: CombineOp, respect_keep: bool) -> (usize, bool) {
