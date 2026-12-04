@@ -155,7 +155,7 @@ impl PyDataFrame {
             },
             TfDerivation::Replace(t) => Some(t),
         };
-        Ok(PyDataFrame { inner, tf, window: None })
+        Ok(Self::from_parts(inner, tf, None))
     }
 
     /// The visible rows `sel` selects as a derived frame (see the module docs): a

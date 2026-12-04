@@ -180,7 +180,9 @@ impl<'a> Meta<'a> {
 ///         values — refreshed if stale, never continued —, a windowed source gives its
 ///         visible rows). On a DataFrame source, valid directives are computed on
 ///         first request and all entries are validated before the source changes;
-///         invalid directives raise the same error as ``df[[...]]``. Dict sources
+///         invalid directives raise the same error as ``df[[...]]``. The constructor
+///         publishes its cache only on success and only if the source has not been
+///         modified while evaluating other arguments such as ``index=``. Dict sources
 ///         require existing keys. Duplicate identities raise, an empty list keeps no
 ///         column, and absent columns are never NaN-filled.
 ///     index (Sequence, optional): row labels (int64, str or datetime), one per row,
@@ -209,6 +211,9 @@ impl<'a> Meta<'a> {
 #[pyclass(name = "DataFrame", module = "volas_rs")]
 pub struct PyDataFrame {
     pub(crate) inner: DataFrame,
+    /// Changes when this frame writes data, column roles, or continuation state.
+    /// Projection snapshots use it across Python callbacks, which can re-enter the frame.
+    revision: u64,
     /// Cumulation state when this is a tf-aware frame; `None` for a plain frame.
     /// Only cumulating frames allocate storage for their open period and checkpoints.
     pub(crate) tf: Option<Box<TfState>>,
@@ -222,7 +227,20 @@ impl PyDataFrame {
     /// so no entry point can return a frame with conflicting column identities.
     pub(crate) fn plain(inner: DataFrame) -> PyResult<Self> {
         Self::validate_schema(&inner)?;
-        Ok(PyDataFrame { inner, tf: None, window: None })
+        Ok(Self::from_parts(inner, None, None))
+    }
+
+    /// Wrap already validated parts as a new frame with its own write history.
+    pub(crate) fn from_parts(inner: DataFrame, tf: Option<Box<TfState>>, window: Option<WindowState>) -> Self {
+        Self { inner, revision: 0, tf, window }
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(crate) fn record_write(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// The logical `[start, len)` row range a windowed frame exposes (the last
@@ -565,10 +583,12 @@ impl PyDataFrame {
         self.require_fresh()?;
         let start = self.logical_range().0;
         let mut introduced = Vec::new();
+        let mut has_rows = false;
         let writes = writes
             .into_iter()
             .map(|(col, rows, values)| {
                 if !rows.is_empty() {
+                    has_rows = true;
                     let name = self.inner.names()[col].as_str();
                     if self.inner.is_computed(name) {
                         introduced.push(name);
@@ -583,6 +603,9 @@ impl PyDataFrame {
         match self.tf.as_mut() {
             Some(tfs) => tfs.write(TfWrite::Cells(writes))?,
             None => writes.land(),
+        }
+        if has_rows {
+            self.record_write();
         }
         if converts_cached_columns {
             self.prune_window_declarations();

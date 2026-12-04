@@ -225,7 +225,7 @@ df['ma:2']
 
   构造函数**不接受** `pandas.DataFrame` 或 Arrow 对象——请改用专门的 [`DataFrame.from_pandas`](docs/zh-CN/interop.md#dataframefrom_pandaspdf---dataframe) / [`DataFrame.from_arrow`](docs/zh-CN/interop.md#dataframefrom_arrow) 桥接。如果要附加 [`DatetimeIndex`](https://pandas.pydata.org/docs/reference/api/pandas.DatetimeIndex.html)，用 `to_datetime` 解析某一列，用 `set_index` 把它提升为索引，再用 `tz_localize` / `tz_convert` 打上时区标记。参见[时区](#时区)。
 - **index** `Optional[list | np.ndarray] = None` 每行一个标签；datetime 标签必须严格递增且不含 NaT，整数和字符串标签必须唯一但不限制顺序。无效标签在构造、`set_index`、`read_csv(index_col=...)` 或 `from_pandas` 的最早入口抛出 `ValueError`。
-- **columns** `Optional[list[str]] = None` 选择并排列要保留的列。DataFrame 源与 `df[[...]]` 共用投影事务：有效指令在首次请求时计算，结果保留为普通数据列；任一条目无效时源不变，异常也与投影相同。dict 源只接受已存在的键，缺失键抛 `KeyError`。空 list 保留零列；重复身份会被拒绝，缺失列绝不会被静默填充。
+- **columns** `Optional[list[str]] = None` 选择并排列要保留的列。DataFrame 源与 `df[[...]]` 共用投影事务：有效指令在首次请求时计算，结果保留为普通数据列；任一条目无效时源不变，异常也与投影相同。构造器在成功且源帧自投影后未被修改时才回写缓存；`index=` 回调的写入会保留。dict 源只接受已存在的键，缺失键抛 `KeyError`。空 list 保留零列；重复身份会被拒绝，缺失列绝不会被静默填充。
 - **time_frame** `Optional[str | TimeFrame] = None` 若设置，则把它变成一个在该 bar 间隔上**支持 tf 累积**的 DataFrame：给定的各行是该 frame 下的 bar，每行以所在周期的**起点**为标签，最后一行是**正在形成**的 bar——之后 `append` 进来、落在它所在周期内的更细 bar 会折叠进这一行（这一行不能已经包含那根 bar）。需要一个 `DatetimeIndex`。参见[实时累积](#实时累积一个-tf-aware-dataframe)。
 - **cumulators** `Optional[dict[str, str]] = None` 折叠时使用的逐列聚合器覆盖（例如 `{'amount': 'sum'}`），仅在与 `time_frame` 同时使用时才有意义。默认采用 OHLCV 语义（`open`=first、`high`=max、`low`=min、`close`=last、`volume`=sum；其他列默认 `last`）。字典的每个**值**为以下之一：
   - `'first'`——桶内第一个值

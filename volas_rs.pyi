@@ -389,7 +389,9 @@ class DataFrame:
         index: Any | None = ..., time_frame: str | TimeFrame | None = ...,
         cumulators: dict[str, Any] | None = ..., dtype: str | None = ...,
         window: SupportsIndex | None = ..., max_lookback: SupportsIndex | list[str] | None = ...,
-    ) -> DataFrame: ...
+    ) -> DataFrame:
+        """Publish projection caches only after success and only to an unmodified source."""
+        ...
     @staticmethod
     def from_pandas(pdf: Any) -> DataFrame: ...
     @staticmethod

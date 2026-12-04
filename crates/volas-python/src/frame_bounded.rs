@@ -422,7 +422,9 @@ impl PyDataFrame {
         }
         self.inner
             .compact_tail_with_checkpoints(keep, &Replayer, updates)
-            .map_err(pyerr)
+            .map_err(pyerr)?;
+        self.record_write();
+        Ok(())
     }
 
     /// A recursion the frame carries in a state whose history started before the frame's

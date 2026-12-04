@@ -5,6 +5,7 @@ or refused with an ordinary exception — never a wrong value, a panic or a cras
 
 from __future__ import annotations
 
+import math
 import subprocess
 import sys
 
@@ -466,6 +467,7 @@ def test_dataframe_columns_projection_with_self_index_or_reading_index_never_lea
     df_stale.append({'close': 30.0})
     proj_stale = DataFrame(df_stale, columns=['ma:2'])
     assert proj_stale['ma:2'].to_list()[1:] == [15.0, 25.0]
+    assert df_stale.to_numpy().tolist()[1:] == [[20.0, 15.0], [30.0, 25.0]]
     assert df_stale['ma:2'].to_list()[1:] == [15.0, 25.0]
 
     # A failed assembly must not publish the staged directive cache onto source.
@@ -475,3 +477,91 @@ def test_dataframe_columns_projection_with_self_index_or_reading_index_never_lea
     assert 'ma:2' not in df_fail.columns
     with pytest.raises(ValueError, match='cumulators requires time_frame'):
         DataFrame(df_fail, cumulators={'close': 'last'})
+
+
+class _ProjectionIndex:
+    def __init__(self, on_first_label):
+        self.on_first_label = on_first_label
+
+    def __len__(self):
+        return 3
+
+    def __getitem__(self, i):
+        if i == 0:
+            self.on_first_label()
+        return [10, 20, 30][i]
+
+
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+def test_dataframe_projection_preserves_signed_zero_written_by_index_callback(dtype):
+    # The source's numeric values still compare equal after the sign bit changes.
+    source = DataFrame({'close': np.array([0, 2, 4], dtype=dtype)})
+
+    def write_negative_zero():
+        source.iloc[0, 0] = -0.0
+
+    projection = DataFrame(source, columns=['ma:2'], index=_ProjectionIndex(write_negative_zero))
+
+    assert projection.index.tolist() == [10, 20, 30]
+    assert projection['ma:2'].to_list()[1:] == [1.0, 3.0]
+    assert math.copysign(1.0, source['close'].to_list()[0]) == -1.0
+    assert source.columns == ['close']
+
+
+def test_dataframe_projection_preserves_cached_column_replaced_by_equal_data_in_index_callback():
+    source = DataFrame({'close': [1.0, 2.0, 3.0]})
+    cached_values = source['ema:2'].to_list()
+    assert source.is_computed('ema:2')
+
+    def replace_cached_column():
+        # Assignment changes the column's role without changing any of its values.
+        source['ema:2'] = cached_values
+
+    projection = DataFrame(source, columns=['ma:2'], index=_ProjectionIndex(replace_cached_column))
+
+    assert projection['ma:2'].to_list()[1:] == [1.5, 2.5]
+    assert not source.is_computed('ema:2')
+    assert source.columns == ['close', 'ema:2']
+    source['close'] = [10.0, 20.0, 30.0]
+    values = source['ema:2'].to_list()
+    assert math.isnan(values[0])
+    assert values[1:] == [1.5, 2.5]
+
+
+def test_dataframe_projection_does_not_publish_after_equal_row_replacement_in_index_callback():
+    source = DataFrame({'close': [0.0, 2.0, 4.0]}, index=[0, 1, 2])
+    replacement = DataFrame({'close': [4.0]}, index=[2])
+
+    # Appending the last label is a row replacement, even when its values match.
+    projection = DataFrame(source, columns=['ma:2'],
+                           index=_ProjectionIndex(lambda: source.append(replacement)))
+
+    assert projection['ma:2'].to_list()[1:] == [1.0, 3.0]
+    assert source.columns == ['close']
+    assert source['close'].to_list() == [0.0, 2.0, 4.0]
+
+
+def test_dataframe_projection_publishes_if_index_callback_only_projects_data():
+    source = DataFrame({'close': [0.0, 2.0, 4.0]})
+
+    def project_data():
+        assert source[['close']]['close'].to_list() == [0.0, 2.0, 4.0]
+
+    projection = DataFrame(source, columns=['ma:2'], index=_ProjectionIndex(project_data))
+
+    assert projection['ma:2'].to_list()[1:] == [1.0, 3.0]
+    assert source.is_computed('ma:2')
+
+
+def test_dataframe_projection_keeps_cache_published_by_nested_projection():
+    source = DataFrame({'close': [0.0, 2.0, 4.0]})
+
+    def project_ema():
+        nested = source[['ema:2']]
+        assert nested['ema:2'].to_list()[1:] == [1.0, 3.0]
+
+    projection = DataFrame(source, columns=['ma:2'], index=_ProjectionIndex(project_ema))
+
+    assert projection['ma:2'].to_list()[1:] == [1.0, 3.0]
+    assert source.columns == ['close', 'ema:2']
+    assert source.is_computed('ema:2')

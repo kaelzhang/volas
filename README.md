@@ -302,8 +302,10 @@ instant, even beyond the datetime64[ns] storage range. A NaT scalar (`pd.NaT`,
 `np.datetime64('NaT')`) is a missing cell value.
 For equality and hashing, a whole-microsecond aware `Timestamp` uses its UTC `datetime` equivalent. Both folds of an ambiguous local datetime compare unequal. [Timestamp comparison](https://github.com/kaelzhang/volas/blob/main/PANDAS-DIFFERENCES.md#datetime-is-i64-utc-epoch-nanoseconds)
 Equality compares labels and rejects naive / aware datetime pairs. Constructor
-`columns=` shares directive projection with `df[[...]]`; explicit NumPy `na_value`
-fills use the requested dtype, with each source column retaining its time unit
+`columns=` shares directive projection with `df[[...]]`. If an `index=` callback
+writes to the source, the constructor preserves those writes. [Constructor arguments](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#usage)
+
+Explicit NumPy `na_value` fills use the requested dtype, with each source column retaining its time unit
 and native representation until the common target is resolved. See [selection](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#indexing--selection)
 and [interop](https://github.com/kaelzhang/volas/blob/main/docs/interop.md).
 

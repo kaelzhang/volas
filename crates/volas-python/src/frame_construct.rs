@@ -107,30 +107,30 @@ impl PyDataFrame {
         if let Some(cols) = columns {
             // Only projection can write to the source cache. Take a shared-buffer
             // snapshot and release the source borrow before running Python assembly
-            // callbacks (such as `index=`), then publish any cache change only if
-            // the source was not mutated in the meantime.
-            let (before, mut staged) = {
+            // callbacks (such as `index=`). A callback can write equal values,
+            // so only an unchanged source revision permits cache publication.
+            let (revision, mut staged) = {
                 let source = cell.try_borrow()?;
                 if index.is_some() || dtype.is_some() || window.is_some() || time_frame.is_some() {
                     source.read()?;
                 }
-                (source.inner.clone(), source.copy())
+                (source.revision(), source.copy())
             };
+            let inner = staged.project_staged(&cols)?;
             let (projected_inner, projected_tf) = if time_frame.is_some() || index.is_some() || dtype.is_some() {
-                let inner = staged.project_inner(&cols)?;
+                Self::validate_schema(&inner)?;
                 let tf = if time_frame.is_some() { None } else { staged.tf.clone() };
                 (inner, tf)
             } else {
-                let projected = staged.project(&cols)?;
+                let projected = staged.derive_frame(inner, Derivation::NewSeries, TfDerivation::Project)?;
                 (projected.inner, projected.tf)
             };
-            let cache_changed = staged.inner.width() != before.width() || before.has_stale_computed();
+            let cache = staged.into_projection_cache();
             let result = Self::assemble(projected_inner, projected_tf, index, dtype, time_frame, cumulators, bounds)?;
-            if cache_changed {
-                let callbacks = index.is_some() || time_frame.is_some() || cumulators.is_some();
+            if let Some(cache) = cache {
                 let mut source = cell.try_borrow_mut()?;
-                if !callbacks || source.inner.equals(&before) {
-                    source.inner = staged.inner;
+                if source.revision() == revision {
+                    source.install_projection_cache(cache);
                 }
             }
             return Ok(result);
@@ -460,7 +460,7 @@ impl PyDataFrame {
             let frame = resolve_time_frame(tf_obj)?;
             let spec = build_agg_spec_for(cumulators, &df)?;
             let tf = TfState::seeded(frame, spec, &df)?;
-            return PyDataFrame { inner: df, tf: Some(Box::new(tf)), window: None }.bounded(bounds);
+            return Self::from_parts(df, Some(Box::new(tf)), None).bounded(bounds);
         }
         if cumulators.is_some() {
             return Err(PyValueError::new_err("cumulators requires time_frame"));
@@ -476,6 +476,6 @@ impl PyDataFrame {
             }
             tf => tf,
         };
-        PyDataFrame { inner: df, tf, window: None }.bounded(bounds)
+        Self::from_parts(df, tf, None).bounded(bounds)
     }
 }

@@ -548,11 +548,7 @@ impl PyDataFrame {
     #[cold]
     #[inline(never)]
     fn fold_batch(&mut self, bars: &volas_core::AdmittedBars<'_, '_>) -> PyResult<()> {
-        let mut staged = Self {
-            inner: self.inner.forming_fold_probe().map_err(pyerr)?,
-            tf: self.tf.clone(),
-            window: None,
-        };
+        let mut staged = Self::from_parts(self.inner.forming_fold_probe().map_err(pyerr)?, self.tf.clone(), None);
         let first = staged.inner.height();
         let replaced = staged.fold_bars::<true>(bars)?;
         let suffix = staged
@@ -571,7 +567,7 @@ impl PyDataFrame {
     #[inline(never)]
     fn fold_bars<const TRACK_REPLACEMENT: bool>(&mut self, admitted: &volas_core::AdmittedBars<'_, '_>) -> PyResult<bool> {
         let bars = admitted.rows();
-        let PyDataFrame { inner, tf, window: _ } = self;
+        let PyDataFrame { inner, tf, .. } = self;
         let tfs = tf.as_deref_mut().expect("fold_append on a plain frame");
         let frame = tfs.time_frame;
         // Borrow the bars' timestamps (they outlive this fn) — no per-bar Vec clone.
