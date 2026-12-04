@@ -383,53 +383,42 @@ impl Column {
             return self.append(&converted);
         }
         self.prepare_growth(other.len(), Some(other), None, false)?;
-        let result = self.append_whole(other.whole());
+        self.append_whole(other.whole());
         self.finish_growth();
-        result
+        Ok(())
     }
 
     /// Commit the already admitted suffix without materializing columns or labels.
     pub(crate) fn whole(&self) -> WholeColumn<'_> { WholeColumn(self) }
 
-    pub(crate) fn append_whole(&mut self, source: WholeColumn<'_>) -> Result<()> {
+    pub(crate) fn append_whole(&mut self, source: WholeColumn<'_>) {
         self.append_from::<0>(source.0)
     }
 
     #[inline]
-    pub(crate) fn append_from<const START: usize>(&mut self, other: &Column) -> Result<()> {
+    pub(crate) fn append_from<const START: usize>(&mut self, other: &Column) {
         let start = START;
         match (self, other) {
-            (Column { data: ColumnData::F64(a) }, Column { data: ColumnData::F64(b) }) => {
-                a.append(&b[start..]);
-                Ok(())
-            }
-            (Column { data: ColumnData::F32(a) }, Column { data: ColumnData::F32(b) }) => {
-                a.append(&b[start..]);
-                Ok(())
-            }
+            (Column { data: ColumnData::F64(a) }, Column { data: ColumnData::F64(b) }) => a.append(&b[start..]),
+            (Column { data: ColumnData::F32(a) }, Column { data: ColumnData::F32(b) }) => a.append(&b[start..]),
             (Column { data: ColumnData::Bool(a, av) }, Column { data: ColumnData::Bool(b, bv) }) => {
                 append_validity(av, a.len(), bv, start..b.len());
                 a.extend_from_slice(&b[start..]);
-                Ok(())
             }
             (Column { data: ColumnData::I64(a, av) }, Column { data: ColumnData::I64(b, bv) }) => {
                 append_validity(av, a.len(), bv, start..b.len());
                 a.extend_from_slice(&b[start..]);
-                Ok(())
             }
             (Column { data: ColumnData::I32(a, av) }, Column { data: ColumnData::I32(b, bv) }) => {
                 append_validity(av, a.len(), bv, start..b.len());
                 a.extend_from_slice(&b[start..]);
-                Ok(())
             }
             (Column { data: ColumnData::Str(a, av) }, Column { data: ColumnData::Str(b, bv) }) => {
                 append_validity(av, a.len(), bv, start..b.len());
                 a.extend(b.iter().skip(start));
-                Ok(())
             }
             (Column { data: ColumnData::Datetime(a) }, Column { data: ColumnData::Datetime(b) }) => {
                 a.extend_from_slice(&b[start..]);
-                Ok(())
             }
             _ => unreachable!("dtypes matched above"), // LCOV_EXCL_LINE
         }
@@ -461,10 +450,14 @@ impl Column {
         if self.dtype() != src.dtype() {
             let cell = src.slice(src_row, src_row + 1)?;
             let converted = cell.convert_lossless(self.dtype()).map_err(|e| self.append_error(src, e))?;
+            self.prepare_growth(0, Some(&converted), Some(0), true)?;
             self.set_last_from_admitted(last, &converted, 0);
+            self.finish_growth();
             return Ok(());
         }
+        self.prepare_growth(0, Some(src), Some(src_row), true)?;
         self.set_last_from_admitted(last, src, src_row);
+        self.finish_growth();
         Ok(())
     }
 
@@ -557,12 +550,37 @@ impl Column {
     pub fn write_rows(&mut self, from: usize, src: &Column) -> Result<()> {
         let n = self.len();
         if from > n { return Err(VolasError::Shape("column write start out of bounds".into())); }
+        if self.dtype() != src.dtype() {
+            return Err(VolasError::DType(format!(
+                "cannot write {} rows into a {} column",
+                src.dtype(),
+                self.dtype()
+            )));
+        }
         let k = src.len().min(n - from);
+        if k == 0 {
+            return Ok(());
+        }
         let presence = |val: &mut Validity, sv: &Validity| {
             for i in 0..k {
                 val.set_in_bounds(from + i, n, sv.is_valid(i));
             }
         };
+        if let (Column { data: ColumnData::Str(a, av) }, Column { data: ColumnData::Str(b, bv) }) = (&mut *self, src) {
+            let rebuilt = StrBuffer::try_from_slices((0..n).map(|i| {
+                if i >= from && i < from + k {
+                    b.get(i - from)
+                } else {
+                    a.get(i)
+                }
+            }))?;
+            av.prepare_scatter(n, from, bv.has_nulls())?;
+            *a = rebuilt;
+            presence(av, bv);
+            av.finish_growth();
+            return Ok(());
+        }
+        self.prepare_scatter(from, src.has_missing())?;
         match (self, src) {
             (Column { data: ColumnData::F64(a) }, Column { data: ColumnData::F64(b) }) => a.tail_mut(from)[..k].copy_from_slice(&b[..k]),
             (Column { data: ColumnData::F32(a) }, Column { data: ColumnData::F32(b) }) => a.tail_mut(from)[..k].copy_from_slice(&b[..k]),
@@ -570,33 +588,19 @@ impl Column {
             (Column { data: ColumnData::I64(a, av) }, Column { data: ColumnData::I64(b, bv) }) => {
                 a.tail_mut(from)[..k].copy_from_slice(&b[..k]);
                 presence(av, bv);
+                av.finish_growth();
             }
             (Column { data: ColumnData::I32(a, av) }, Column { data: ColumnData::I32(b, bv) }) => {
                 a.tail_mut(from)[..k].copy_from_slice(&b[..k]);
                 presence(av, bv);
+                av.finish_growth();
             }
             (Column { data: ColumnData::Bool(a, av) }, Column { data: ColumnData::Bool(b, bv) }) => {
                 a.tail_mut(from)[..k].copy_from_slice(&b[..k]);
                 presence(av, bv);
+                av.finish_growth();
             }
-            (Column { data: ColumnData::Str(a, av) }, Column { data: ColumnData::Str(b, bv) }) => {
-                let rebuilt = StrBuffer::try_from_slices((0..n).map(|i| {
-                    if i >= from && i < from + k {
-                        b.get(i - from)
-                    } else {
-                        a.get(i)
-                    }
-                }))?;
-                *a = rebuilt;
-                presence(av, bv);
-            }
-            (dst, src) => {
-                return Err(VolasError::DType(format!(
-                    "cannot write {} rows into a {} column",
-                    src.dtype(),
-                    dst.dtype()
-                )))
-            }
+            _ => unreachable!("dtypes matched above"), // LCOV_EXCL_LINE
         }
         Ok(())
     }
@@ -683,7 +687,11 @@ impl Column {
             *self = Column { data: ColumnData::Str(rebuilt, next_val) };
             return Ok(());
         }
-        self.scatter_fixed(positions, src);
+        if let Some(from) = positions.iter().copied().min() {
+            self.prepare_scatter(from, src.has_missing())?;
+            self.scatter_fixed(positions, src);
+            self.finish_growth();
+        }
         Ok(())
     }
 

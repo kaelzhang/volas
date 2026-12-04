@@ -99,7 +99,16 @@ pub(crate) enum RowPlan<'a> {
 pub(crate) struct AppendTail<'a> { plan: AppendPlan<'a> }
 impl<'a> AppendTail<'a> {
     #[inline]
+    pub(crate) fn as_plan(&self) -> &AppendPlan<'a> { &self.plan }
+    #[inline]
     pub(crate) fn into_plan(self) -> AppendPlan<'a> { self.plan }
+}
+
+/// Prepared index storage held between prepare and commit so a failed or dropped
+/// append never converts a `Range`/`IntRange` in place.
+pub(crate) enum PreparedIndex {
+    InPlace,
+    Materialized(Vec<i64>),
 }
 
 impl RowPlan<'_> {
@@ -346,21 +355,115 @@ impl Index {
         Ok(())
     }
 
-    /// Prepare a replacement-plus-append before the frame writes values. Its
-    /// first row repeats the last, so its checked tail has explicit labels.
-    /// Changing Range storage here preserves exactly the same validated labels.
-    pub(crate) fn prepare_replacement(&mut self, plan: &AppendPlan<'_>) -> Result<()> {
-        if let Some(labels) = self.range_labels() {
-            self.kind = IndexKind::Int64(materialize_range(labels, plan.appended())?.into());
-        } else if let IndexKind::Int64(values) = &mut self.kind {
-            reserve_integer_labels(values, plan.appended())?;
-        }
-        Ok(())
+    #[inline]
+    fn materializes_range(&self, plan: &AppendPlan<'_>) -> bool {
+        matches!(
+            (&self.kind, &plan.labels.labels),
+            (IndexKind::Range { .. }, Labels::Int64(_) | Labels::Range { unlabelled: false, .. })
+                | (IndexKind::IntRange(_), _)
+        )
     }
 
-    /// Consume the proof without a second per-label lookup. The frame owner may
-    /// first compact the proved-dropped prefix; all remaining labels are disjoint.
-    pub(crate) fn apply_append(&mut self, plan: AppendPlan<'_>) -> Result<()> {
+    #[inline]
+    pub(crate) fn append_mutates(&self, plan: &AppendPlan<'_>) -> bool {
+        plan.appended() > 0 || self.materializes_range(plan)
+    }
+
+    #[inline]
+    pub(crate) fn is_growth_prepared(&self, plan: &AppendPlan<'_>) -> bool {
+        let added = plan.appended();
+        match (&self.kind, &plan.labels.labels) {
+            (IndexKind::Range { .. }, Labels::Range { unlabelled: true, .. }) => true,
+            (IndexKind::Datetime(a, _), Labels::Datetime(_, _))
+            | (IndexKind::Int64(a), Labels::Int64(_))
+            | (IndexKind::Int64(a), Labels::Range { .. }) => added == 0 || a.is_reserved_from(a.len(), added),
+            (IndexKind::Str(a), Labels::Str(b)) => added == 0 || a.is_growth_prepared(added, b.byte_len(), false),
+            (IndexKind::Range { .. } | IndexKind::IntRange(_), _) => false,
+            _ => unreachable!("kind admitted"), // LCOV_EXCL_LINE
+        }
+    }
+
+    pub(crate) fn growth_role(&self) -> &'static str {
+        match &self.kind {
+            IndexKind::Datetime(_, _) => "datetime index labels",
+            IndexKind::Str(_) => "string index labels",
+            IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) => "integer index labels",
+        }
+    }
+
+    pub(crate) fn growth_count(&self, plan: &AppendPlan<'_>) -> usize {
+        let added = plan.appended();
+        if self.materializes_range(plan) {
+            let held = self.len();
+            crate::capacity::growth_capacity(held, held + added)
+        } else {
+            self.len().saturating_add(added)
+        }
+    }
+
+    pub(crate) fn growth_bytes(&self, plan: &AppendPlan<'_>) -> Result<u128> {
+        let added = plan.appended();
+        match (&self.kind, &plan.labels.labels) {
+            (IndexKind::Range { .. }, Labels::Range { unlabelled: true, .. }) => Ok(0),
+            (IndexKind::Datetime(a, _), Labels::Datetime(_, _))
+            | (IndexKind::Int64(a), Labels::Int64(_))
+            | (IndexKind::Int64(a), Labels::Range { .. }) => {
+                if added == 0 { Ok(0) } else { a.growth_bytes(a.len(), added) }
+            }
+            (IndexKind::Str(a), Labels::Str(b)) => {
+                if added == 0 { Ok(0) } else { a.growth_bytes(added, b.byte_len(), false) }
+            }
+            (IndexKind::Range { .. } | IndexKind::IntRange(_), _) => {
+                let held = self.len();
+                let cap = crate::capacity::growth_capacity(held, held + added);
+                Ok((cap as u128).saturating_mul(std::mem::size_of::<i64>() as u128))
+            }
+            _ => unreachable!("kind admitted"), // LCOV_EXCL_LINE
+        }
+    }
+
+    /// Fallibly admit and reserve every buffer [`commit_append`](Self::commit_append)
+    /// will grow, without mutating labels, kind or order.
+    pub(crate) fn prepare_append(&mut self, plan: &AppendPlan<'_>) -> Result<PreparedIndex> {
+        let bytes = self.growth_bytes(plan)?;
+        if bytes > 0 {
+            crate::admit_bytes(self.growth_count(plan), bytes, self.growth_role())?;
+        }
+        let added = plan.appended();
+        match (&mut self.kind, &plan.labels.labels) {
+            (IndexKind::Range { .. }, Labels::Range { unlabelled: true, .. }) => Ok(PreparedIndex::InPlace),
+            (IndexKind::Datetime(a, _), Labels::Datetime(_, _)) => {
+                if added > 0 {
+                    a.try_reserve(added)
+                        .map_err(|_| crate::capacity::reservation_error(added, "datetime index labels"))?;
+                }
+                Ok(PreparedIndex::InPlace)
+            }
+            (IndexKind::Int64(a), Labels::Int64(_))
+            | (IndexKind::Int64(a), Labels::Range { .. }) => {
+                if added > 0 {
+                    a.try_reserve(added)
+                        .map_err(|_| crate::capacity::reservation_error(added, "integer index labels"))?;
+                }
+                Ok(PreparedIndex::InPlace)
+            }
+            (IndexKind::Str(a), Labels::Str(b)) => {
+                if added > 0 {
+                    a.prepare_growth(added, b.byte_len(), false)
+                        .map_err(|_| crate::capacity::reservation_error(added, "string index labels"))?;
+                }
+                Ok(PreparedIndex::InPlace)
+            }
+            (IndexKind::Range { .. } | IndexKind::IntRange(_), _) => {
+                let held = self.range_labels().unwrap();
+                Ok(PreparedIndex::Materialized(materialize_range(held, added)?))
+            }
+            _ => unreachable!("kind admitted"), // LCOV_EXCL_LINE
+        }
+    }
+
+    /// Consume the proof and prepared storage without allocating or failing.
+    pub(crate) fn commit_append(&mut self, plan: AppendPlan<'_>, prepared: PreparedIndex) {
         let added = plan.appended();
         let order = self.order;
         match (&mut self.kind, plan.labels.labels) {
@@ -370,41 +473,53 @@ impl Index {
                 self.order = LabelOrder { increasing: true, decreasing: *len <= 1 };
             }
             (IndexKind::Datetime(a, _), Labels::Datetime(b, _)) => {
-                a.extend_from_slice(b);
-                self.order = LabelOrder { increasing: true, decreasing: a.len() <= 1 };
+                if !b.is_empty() {
+                    a.extend_from_slice(b);
+                    self.order = LabelOrder { increasing: true, decreasing: a.len() <= 1 };
+                }
             }
             (IndexKind::Int64(a), Labels::Int64(b)) => {
-                self.order = joined_order(order, a.last(), plan.labels.order, b.first(), a.is_empty(), b.is_empty());
-                a.extend_from_slice(b);
+                if !b.is_empty() {
+                    let next_order = joined_order(order, a.last(), plan.labels.order, b.first(), a.is_empty(), false);
+                    a.extend_from_slice(b);
+                    self.order = next_order;
+                }
             }
             (IndexKind::Str(a), Labels::Str(b)) => {
-                self.order = joined_order(order, a.cells().last(), plan.labels.order, b.first(), a.is_empty(), b.is_empty());
-                a.extend(b.iter());
+                if !b.is_empty() {
+                    let next_order = joined_order(order, a.cells().last(), plan.labels.order, b.first(), a.is_empty(), false);
+                    a.extend(b.iter());
+                    self.order = next_order;
+                }
             }
             (IndexKind::Int64(a), Labels::Range { labels, .. }) => {
-                let labels = plan.next.map_or(labels, |next| RangeLabels::unit(next, added));
-                let order = joined_order(order, a.last(), labels.order(), (added > 0).then(|| labels.at(0)).as_ref(), a.is_empty(), added == 0);
-                labels.append_to(a)?;
-                self.order = order;
+                if added > 0 {
+                    let labels = plan.next.map_or(labels, |next| RangeLabels::unit(next, added));
+                    let next_order = joined_order(order, a.last(), labels.order(), Some(&labels.at(0)), a.is_empty(), false);
+                    labels.append_prepared(a);
+                    self.order = next_order;
+                }
             }
             (kind @ (IndexKind::Range { .. } | IndexKind::IntRange(_)), labels) => {
                 let held = kind.range_labels().unwrap();
-                let mut values = materialize_range(held, added)?;
-                let first = match labels {
-                    Labels::Int64(v) => { values.extend_from_slice(v); v.first().copied() }
+                let mut values = match prepared {
+                    PreparedIndex::Materialized(values) => values,
+                    PreparedIndex::InPlace => unreachable!("range materialization prepares a buffer"), // LCOV_EXCL_LINE
+                };
+                let (tail_order, first) = match labels {
+                    Labels::Int64(v) => { values.extend_from_slice(v); (plan.labels.order, v.first().copied()) }
                     Labels::Range { labels, .. } => {
                         let labels = plan.next.map_or(labels, |next| RangeLabels::unit(next, added));
                         labels.extend_at(&mut values, 0..labels.len());
-                        (added > 0).then(|| labels.at(0))
+                        (labels.order(), (added > 0).then(|| labels.at(0)))
                     }
                     _ => unreachable!("kind admitted"), // LCOV_EXCL_LINE
                 };
-                self.order = joined_order(order, held.last().as_ref(), plan.labels.order, first.as_ref(), held.len() == 0, added == 0);
+                self.order = joined_order(order, held.last().as_ref(), tail_order, first.as_ref(), held.len() == 0, added == 0);
                 *kind = IndexKind::Int64(values.into());
             }
             _ => unreachable!("kind admitted"), // LCOV_EXCL_LINE
         }
-        Ok(())
     }
 
     pub(super) fn take_validated(&self, idx: &[usize]) -> Result<Index> {

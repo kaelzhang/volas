@@ -636,6 +636,7 @@ impl crate::column::F64Export for RowMajorF64<'_> {
 mod fold_input;
 pub use fold_input::{AdmittedAppend, AdmittedBar, AdmittedBars, CheckpointFold, FoldLayout};
 mod admit;
+mod admit_prepare;
 pub use admit::{FoldedRow, FormingFold};
 pub use admit::Retained;
 mod cells;

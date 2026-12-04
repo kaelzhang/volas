@@ -167,13 +167,13 @@ impl RangeLabels {
         Ok(labels)
     }
 
-    pub(super) fn append_to(self, out: &mut crate::buffer::Buffer<i64>) -> Result<()> {
-        let result = if self.step == 1 {
-            out.try_extend_generated(self.len, |i| self.first.wrapping_add(i as i64))
+    /// Append into already-prepared tail storage without allocating.
+    pub(super) fn append_prepared(self, out: &mut crate::buffer::Buffer<i64>) {
+        if self.step == 1 {
+            out.extend_generated(self.len, |i| self.first.wrapping_add(i as i64));
         } else {
-            out.try_extend_generated(self.len, |i| self.at(i))
-        };
-        result.map_err(|_| crate::capacity::reservation_error(self.len, "integer index labels"))
+            out.extend_generated(self.len, |i| self.at(i));
+        }
     }
 
     /// Append the labels at `positions` to `out`. A unit step (every positional

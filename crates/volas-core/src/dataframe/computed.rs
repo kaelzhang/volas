@@ -489,11 +489,12 @@ impl DataFrame {
     pub fn update_computed_tail(&mut self, name: &str, from: usize, tail: &Column) -> Result<()> {
         self.write_computed(name, from, tail.len(), |col| {
             let dtype = col.dtype();
-            col.write_rows(from, tail).map_err(|_| {
-                VolasError::DType(format!(
+            col.write_rows(from, tail).map_err(|err| match err {
+                VolasError::DType(_) => VolasError::DType(format!(
                     "computed tail dtype {} does not match column \"{name}\" dtype {dtype}",
                     tail.dtype()
-                ))
+                )),
+                other => other,
             })
         })
     }

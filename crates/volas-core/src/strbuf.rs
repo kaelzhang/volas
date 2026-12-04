@@ -252,9 +252,33 @@ impl StrBuffer {
         Ok(builder.finish())
     }
 
+    /// Whether [`prepare_growth`](Self::prepare_growth) has nothing to reserve.
+    #[inline]
+    pub(crate) fn is_growth_prepared(&self, rows: usize, bytes: usize, replaces: bool) -> bool {
+        let cells = self.len();
+        let last = if replaces && cells > 0 { cells - 1 } else { cells };
+        let start = self.offsets.get(last).map_or(self.data.len(), |&offset| offset as usize);
+        self.offsets.is_reserved_from(last + 1, rows) && self.data.is_reserved_from(start, bytes)
+    }
+
+    /// Bytes [`prepare_growth`](Self::prepare_growth) will require across offsets
+    /// and UTF-8 data (`0` when both buffers are already prepared).
+    pub(crate) fn growth_bytes(&self, rows: usize, bytes: usize, replaces: bool) -> Result<u128> {
+        let cells = self.len();
+        let last = if replaces && cells > 0 { cells - 1 } else { cells };
+        let offsets = self.offsets.growth_bytes(last + 1, rows)?;
+        let start = self.offsets.get(last).map_or(self.data.len(), |&offset| offset as usize);
+        let data = self.data.growth_bytes(start, bytes)?;
+        Ok(offsets.saturating_add(data))
+    }
+
     /// Reserve `rows` more cells of `bytes` more payload; with `replaces`, the last
     /// cell (its end offset and its bytes) is prepared for an in-place rewrite too.
     pub(crate) fn prepare_growth(&mut self, rows: usize, bytes: usize, replaces: bool) -> Result<()> {
+        let needed = self.growth_bytes(rows, bytes, replaces)?;
+        if needed > 0 {
+            crate::admit_bytes(self.len().saturating_add(rows), needed, "column growth")?;
+        }
         let cells = self.len();
         let last = if replaces && cells > 0 { cells - 1 } else { cells };
         self.offsets.try_reserve_from(last + 1, rows)?;
@@ -351,6 +375,12 @@ impl<'a> StrCells<'a> {
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Total UTF-8 payload byte length across all cells in this run (O(1)).
+    #[inline]
+    pub(crate) fn byte_len(&self) -> usize {
+        (self.offsets[self.len()] - self.offsets[0]) as usize
     }
 
     /// Cell `i`. Bounds-checked.

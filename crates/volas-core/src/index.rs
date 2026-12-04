@@ -10,7 +10,7 @@ mod numeric;
 mod range;
 pub use numeric::{IntBound, NumericSlice};
 pub use range::{RangeLabels, RowStride};
-pub(crate) use admission::{AppendMode, AppendPlan, AppendTail, IndexInput, RowPlan};
+pub(crate) use admission::{AppendMode, AppendPlan, IndexInput, PreparedIndex, RowPlan};
 use admission::ValidatedLabels;
 
 /// The most rows a frame (and the index it shares with its series) holds: every row of
@@ -658,7 +658,9 @@ impl Index {
     /// the index is unchanged.
     pub fn extend(&mut self, other: &Index) -> Result<()> {
         let plan = self.plan_append(other, AppendMode::Extend)?;
-        self.apply_append(plan)
+        let prepared = self.prepare_append(&plan)?;
+        self.commit_append(plan, prepared);
+        Ok(())
     }
 
     /// The first label among the positions `rows` (a window's retained rows) that `k`
@@ -942,12 +944,6 @@ fn unique_unordered_labels<R: LabelRun + ?Sized>(labels: &R, kind: &str) -> Resu
 fn materialize_range(labels: RangeLabels, tail: usize) -> Result<Vec<i64>> {
     let len = labels.len();
     labels.materialize(crate::capacity::growth_capacity(len, len + tail))
-}
-
-/// Reserve before writing labels or order. A valid nominal Range can be wider
-/// than an explicit Vec can represent; capacity overflow is a normal error.
-fn reserve_integer_labels(labels: &mut crate::buffer::Buffer<i64>, count: usize) -> Result<()> {
-    labels.try_reserve(count).map_err(|_| crate::capacity::reservation_error(count, "integer index labels"))
 }
 
 /// The first label `k` unlabelled rows take after the integer labels `labels`

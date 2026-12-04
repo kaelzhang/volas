@@ -27,4 +27,22 @@ impl<T: Element + Clone> Buffer<T> {
     pub(crate) fn is_reserved_from(&self, from: usize, additional: usize) -> bool {
         self.has_tail(additional) && self.exclusive_from(from)
     }
+
+    /// Bytes [`try_reserve_from`](Self::try_reserve_from) will require for its new
+    /// backing capacity (`0` when this view already owns the tail and range).
+    pub(crate) fn growth_bytes(&self, from: usize, additional: usize) -> crate::Result<u128> {
+        if self.is_reserved_from(from, additional) {
+            return Ok(0);
+        }
+        let needed = self
+            .len
+            .checked_add(additional)
+            .ok_or_else(crate::column::capacity::capacity_error)?;
+        let cap = match self.sole_capacity() {
+            Some(cap) if cap >= needed => return Ok(0),
+            Some(cap) => crate::capacity::growth_capacity(cap, needed),
+            None => crate::capacity::growth_capacity(self.len, needed),
+        };
+        Ok((cap as u128).saturating_mul(std::mem::size_of::<T>() as u128))
+    }
 }
