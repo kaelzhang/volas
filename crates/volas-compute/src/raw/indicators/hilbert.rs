@@ -935,15 +935,23 @@ pub(crate) fn mama_admits_scaled(state: &[f64], scale: DecayScale) -> bool {
 #[cold]
 #[inline(never)]
 pub(crate) fn mama_scale_state(kernel: &mut [f64], shift: i32) -> Option<()> {
-    let core_slice: &[f64; CORE_STATE_LEN] = kernel.get(..CORE_STATE_LEN)?.try_into().ok()?;
-    let mut core = HtCoreState::deserialize(core_slice)?;
-    let mut average = MamaState::read(&kernel[CORE_STATE_LEN..])?;
+    let mut core = HtCoreState::deserialize(kernel.get(..CORE_STATE_LEN)?.try_into().ok()?)?;
+    let mut average = core.can_rescale_units(shift).then(|| MamaState::read(&kernel[CORE_STATE_LEN..]))??;
     core.rescale_units(shift);
     average.mama = volas_core::float::shift(average.mama, shift);
     average.fama = volas_core::float::shift(average.fama, shift);
     core.write_state(&mut kernel[..CORE_STATE_LEN]);
     kernel[CORE_STATE_LEN..].copy_from_slice(&average.words());
     Some(())
+}
+
+/// Whether every stored price-valued word in a serialized MAMA kernel lies below `limit`.
+#[cold]
+#[inline(never)]
+pub(crate) fn mama_within_magnitude(kernel: &[f64], limit: f64) -> bool {
+    let Some(core) = kernel.get(..CORE_STATE_LEN).and_then(|s| s.try_into().ok()).and_then(HtCoreState::deserialize) else { return false };
+    let Some(average) = MamaState::read(&kernel[CORE_STATE_LEN..]) else { return false };
+    core.within_magnitude(limit) && average.mama.abs() < limit && average.fama.abs() < limit
 }
 
 /// Seed MAMA over its 33-row window with `mama` carried under `DecayScale`.

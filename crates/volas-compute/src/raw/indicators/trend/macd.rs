@@ -40,7 +40,7 @@ pub fn macd_signal(close: &[f64], fast: usize, slow: usize, signal: usize) -> Ve
     let (fast, slow) = oscillator_periods(fast, slow);
     let line = macd_line(close, fast, slow);
     if line.iter().any(|x| x.is_infinite()) {
-        return macd_signal_scaled(close, fast, slow, signal, false).0;
+        return macd_signal_scaled(close, &line, fast, slow, signal, false).0;
     }
     macd_signal_line(line, signal)
 }
@@ -50,7 +50,7 @@ pub fn macd_histogram(close: &[f64], fast: usize, slow: usize, signal: usize) ->
     let (fast, slow) = oscillator_periods(fast, slow);
     let mut line = macd_line(close, fast, slow);
     if line.iter().any(|x| x.is_infinite()) {
-        return macd_signal_scaled(close, fast, slow, signal, true).0;
+        return macd_signal_scaled(close, &line, fast, slow, signal, true).0;
     }
     let sig = kernels::ema_seeded(&line, signal);
     for (x, s) in line.iter_mut().zip(sig) { *x -= s; }
@@ -134,7 +134,7 @@ pub fn macd_signal_final_state(
     // The line over full history (its NaN warm-up is what the signal SMA-seeds past).
     let line = macd_line(close, fast, slow);
     if line.iter().any(|x| x.is_infinite()) {
-        return macd_signal_scaled(close, fast, slow, signal, false).1;
+        return macd_signal_scaled(close, &line, fast, slow, signal, false).1;
     }
     let (pf, ps) = macd_emas_final(close, fast, slow)?;
     let sig = kernels::sma_seeded_last(&line, signal, kernels::ema_step(signal))?;
@@ -233,25 +233,44 @@ pub fn macd_signal_resume_one(
     }
     let mut st = Scaled::<3>::from_state(state)?;
     let (kf, ks, ksig) = (ema_k(fast), ema_k(slow), ema_k(signal));
-    let x = close[row];
-    if state[3] == 0.0 {
-        let (pf, ps, sig) = (state[0], state[1], state[2]);
+    let value = macd_signal_step_row(&mut st, close[row], kf, ks, ksig, histogram);
+    st.write_state(&[], next);
+    Some(value)
+}
+
+#[inline(always)]
+fn macd_signal_step_row(
+    st: &mut Scaled<3>,
+    x: f64,
+    kf: f64,
+    ks: f64,
+    ksig: f64,
+    histogram: bool,
+) -> f64 {
+    if !st.is_lowered() {
+        let [pf, ps, sig] = st.values();
         let npf = smoothing::ema(pf, x, kf);
         let nps = smoothing::ema(ps, x, ks);
         let line = npf - nps;
         let nsig = smoothing::ema(sig, line, ksig);
         if nsig.is_finite() || !x.is_finite() || !(pf.is_finite() && ps.is_finite() && sig.is_finite()) {
-            next.copy_from_slice(&[npf, nps, nsig, 0.0]);
-            return Some(if histogram { line - nsig } else { nsig });
+            *st = Scaled::plain([npf, nps, nsig]);
+            return if histogram { line - nsig } else { nsig };
         }
     }
-    macd_signal_step_scaled(&mut st, x, kf, ks, ksig);
-    st.write_state(&[], next);
-    Some(macd_signal_output(&st, histogram))
+    macd_signal_step_scaled(st, x, kf, ks, ksig, histogram)
 }
 
-#[inline(always)]
-fn macd_signal_step_scaled(st: &mut Scaled<3>, x: f64, kf: f64, ks: f64, ksig: f64) {
+#[cold]
+#[inline(never)]
+fn macd_signal_step_scaled(
+    st: &mut Scaled<3>,
+    x: f64,
+    kf: f64,
+    ks: f64,
+    ksig: f64,
+    histogram: bool,
+) -> f64 {
     st.advance(|[pf, ps, sig], scale| {
         let x = x * scale;
         let pf = smoothing::ema(pf, x, kf);
@@ -259,6 +278,7 @@ fn macd_signal_step_scaled(st: &mut Scaled<3>, x: f64, kf: f64, ks: f64, ksig: f
         let line = pf - ps;
         [pf, ps, smoothing::ema(sig, line, ksig)]
     });
+    macd_signal_output(st, histogram)
 }
 
 #[inline(always)]
@@ -284,8 +304,7 @@ fn macd_signal_resume_scaled(
     out: &mut Vec<f64>,
 ) -> Vec<f64> {
     for &x in &close[from..] {
-        macd_signal_step_scaled(&mut st, x, kf, ks, ksig);
-        out.push(macd_signal_output(&st, histogram));
+        out.push(macd_signal_step_row(&mut st, x, kf, ks, ksig, histogram));
     }
     let mut state = Vec::with_capacity(Scaled::<3>::WORDS);
     st.state(&mut state);
@@ -293,12 +312,14 @@ fn macd_signal_resume_scaled(
 }
 
 /// Cold path when the MACD line `fast EMA − slow EMA` exceeds `f64::MAX` on finite
-/// inputs: seeds the signal EMA in `2^-64` lowered units and carries `[pf, ps, sig]`
-/// via [`Scaled<3>`] so intermediate line overflow never poisons signal or histogram.
+/// inputs: keeps the signal seed and every prior row at unit scale until an overflow
+/// actually occurs, then carries `[pf, ps, sig]` via [`Scaled<3>`] so intermediate line
+/// overflow never poisons signal or histogram and unit scale resumes after decay.
 #[cold]
 #[inline(never)]
 fn macd_signal_scaled(
     close: &[f64],
+    line: &[f64],
     fast: usize,
     slow: usize,
     signal: usize,
@@ -315,17 +336,21 @@ fn macd_signal_scaled(
     for &x in &close[sf + 1..=ss] {
         pf = smoothing::ema(pf, x, kf);
     }
-    let mut sig_sum = 0.0;
+    let mut sig_sum = volas_core::float::WideSum::default();
     let mut sig_cnt = 0usize;
+    let mut seed_overflow = false;
     let mut seed_idx = None;
     for (i, &x) in close.iter().enumerate().skip(ss) {
         if i > ss {
             pf = smoothing::ema(pf, x, kf);
             ps = smoothing::ema(ps, x, ks);
         }
-        let line_l = range::lower(pf) - range::lower(ps);
-        if !line_l.is_nan() {
-            sig_sum += line_l;
+        let diff = pf - ps;
+        if !diff.is_nan() {
+            if diff.is_infinite() && pf.is_finite() && ps.is_finite() {
+                seed_overflow = true;
+            }
+            sig_sum.add(volas_core::float::Wide::difference(pf, ps));
             sig_cnt += 1;
             if sig_cnt == signal {
                 seed_idx = Some(i);
@@ -336,17 +361,22 @@ fn macd_signal_scaled(
     let Some(si) = seed_idx else {
         return (out, None);
     };
-    let sig_l = sig_sum / signal as f64;
-    let raised = range::raise(sig_l);
-    let mut st = if raised.is_finite() && pf.is_finite() && ps.is_finite() && (pf - ps).is_finite() {
-        Scaled::plain([pf, ps, raised])
+    let mut st = if !seed_overflow {
+        let (_, sig_plain) = kernels::sma_seed(&line[..=si], signal)
+            .expect("counted signal non-NaN rows");
+        Scaled::plain([pf, ps, sig_plain])
     } else {
-        Scaled::lowered([range::lower(pf), range::lower(ps), sig_l])
+        let sig_wide = sig_sum.mean(signal);
+        let sig_val = sig_wide.value();
+        if sig_val.is_finite() && pf.is_finite() && ps.is_finite() && (pf - ps).is_finite() {
+            Scaled::plain([pf, ps, sig_val])
+        } else {
+            Scaled::lowered([range::lower(pf), range::lower(ps), sig_wide.at(64)])
+        }
     };
     out[si] = macd_signal_output(&st, histogram);
     for (dst, &x) in out[si + 1..].iter_mut().zip(&close[si + 1..]) {
-        macd_signal_step_scaled(&mut st, x, kf, ks, ksig);
-        *dst = macd_signal_output(&st, histogram);
+        *dst = macd_signal_step_row(&mut st, x, kf, ks, ksig, histogram);
     }
     let mut state = Vec::with_capacity(Scaled::<3>::WORDS);
     st.state(&mut state);

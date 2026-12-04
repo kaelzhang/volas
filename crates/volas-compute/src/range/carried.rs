@@ -53,6 +53,12 @@ impl<const N: usize> Scaled<N> {
         Scaled { words: lowered, lowered: true }
     }
 
+    /// Whether the carried words are currently lowered by `2⁶⁴`.
+    #[inline(always)]
+    pub(crate) fn is_lowered(&self) -> bool {
+        self.lowered
+    }
+
     /// One step: the next values `next(prev, scale)` from the values as carried and the
     /// scale (`1` or `2⁻⁶⁴`) the step forms its new operands at. A plain step whose
     /// values are not all numbers, from values that are, is taken again lowered.

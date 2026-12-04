@@ -217,13 +217,7 @@ fn wide_window_stddev(win: &[f64]) -> Wide {
 fn wide_window_atr([high, low, close]: [&[f64]; 3], rows: std::ops::RangeInclusive<usize>, n: usize) -> Wide {
     let mut sum = volas_core::float::WideSum::default();
     for j in rows {
-        let (h, l, pc) = (high[j], low[j], close[j - 1]);
-        let d1 = Wide::difference(h.max(l), h.min(l));
-        let d2 = Wide::difference(h.max(pc), h.min(pc));
-        let d3 = Wide::difference(l.max(pc), l.min(pc));
-        let tr = if d2.less_than(d1) { d1 } else { d2 };
-        let tr = if d3.less_than(tr) { tr } else { d3 };
-        sum.add(tr);
+        sum.add(ind::tr_wide([high[j], low[j], close[j - 1]]));
     }
     sum.mean(n)
 }
