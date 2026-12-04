@@ -3,7 +3,7 @@ use crate::raw::smoothing;
 
 /// The Wilder-averaged gain and loss shared by RSI, CMO and their composites.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct GainLoss {
+pub(crate) struct GainLoss {
     values: Scaled<2>,
     power: i32,
 }
@@ -18,12 +18,8 @@ const CARRIED_LIMIT: f64 = f64::from_bits(((1023 + CARRIED_EXPONENT + 1) as u64)
 // The two original scale markers remain 0 and 1. Leave -1 invalid.
 const RAISED_TAG_OFFSET: f64 = -1.0;
 
-pub(crate) fn admit_rsi_state(state: &[f64]) -> Option<()> {
-    GainLoss::from_state(state).map(|_| ())
-}
-
 impl GainLoss {
-    pub(super) fn from_state(state: &[f64]) -> Option<Self> {
+    pub(crate) fn from_state_in<const COMPLETE: bool>(state: &[f64]) -> Option<Self> {
         let &[gain, loss, scale] = <&[f64; RSI_STATE]>::try_from(state).ok()?;
         let power = scale - RAISED_TAG_OFFSET;
         if (f64::from(LOWEST_POWER)..=-1.0).contains(&power) && power.fract() == 0.0
@@ -32,7 +28,7 @@ impl GainLoss {
         {
             Some(Self { values: Scaled::plain([gain, loss]), power: power as i32 })
         } else {
-            Some(Self::unraised(Scaled::from_nonneg_state(state)?))
+            Some(Self::unraised(Scaled::from_nonneg_state_in::<COMPLETE>(state)?))
         }
     }
 
@@ -48,7 +44,7 @@ impl GainLoss {
         state.extend(words);
     }
 
-    pub(super) fn write_state(self, next: &mut [f64]) {
+    pub(crate) fn write_state(self, next: &mut [f64]) {
         self.values.write_state(&[], next);
         if self.power < 0 {
             next[RSI_STATE - 1] = f64::from(self.power) + RAISED_TAG_OFFSET;
@@ -95,7 +91,7 @@ impl GainLoss {
     }
 
     #[inline(always)]
-    pub(super) fn step<const BOUNDED: bool>(&mut self, avg: smoothing::Wilder, current: f64, prior: f64) {
+    pub(crate) fn step<const BOUNDED: bool>(&mut self, avg: smoothing::Wilder, current: f64, prior: f64) {
         let change = current - prior;
         if self.power < 0 {
             self.step_raised(avg, current, prior, change);
@@ -210,7 +206,7 @@ impl GainLoss {
     }
 
     #[inline(always)]
-    pub(super) fn rsi<const BOUNDED: bool>(self) -> f64 {
+    pub(crate) fn rsi<const BOUNDED: bool>(self) -> f64 {
         self.read::<BOUNDED>(|gain, _, total| crate::range::ratio_product(gain, total, 100.0))
     }
 

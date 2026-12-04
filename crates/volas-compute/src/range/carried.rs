@@ -148,9 +148,10 @@ impl<const N: usize> Scaled<N> {
 
     /// The values a state written by [`Scaled::state`] carries, from its first
     /// [`Scaled::WORDS`] words, with scale 0 for plain words or 1 for lowered words.
-    pub(crate) fn from_state(state: &[f64]) -> Option<Self> {
+    /// `COMPLETE = true` requires finite words; `COMPLETE = false` admits raw IEEE words.
+    pub(crate) fn from_state_in<const COMPLETE: bool>(state: &[f64]) -> Option<Self> {
         let words = *state.first_chunk::<N>()?;
-        if words.iter().any(|w| !w.is_finite()) {
+        if COMPLETE && words.iter().any(|w| !w.is_finite()) {
             return None;
         }
         match *state.get(N)? {
@@ -160,23 +161,23 @@ impl<const N: usize> Scaled<N> {
         }
     }
 
-    /// [`from_state`](Self::from_state) for non-negative carried quantities (Wilder DM/TR,
-    /// RSI gains/losses).
-    pub(crate) fn from_nonneg_state(state: &[f64]) -> Option<Self> {
-        let scaled = Self::from_state(state)?;
-        scaled.words.iter().all(|&w| w >= 0.0).then_some(scaled)
+    /// Complete-domain [`from_state_in`](Self::from_state_in): every carried word is finite.
+    pub(crate) fn from_state(state: &[f64]) -> Option<Self> {
+        Self::from_state_in::<true>(state)
     }
 
-    /// [`from_state`](Self::from_state) for cumulative lines whose per-bar ratio can
-    /// legitimately divide by zero (PVT at `prev_close == 0.0`), leaving IEEE `NaN`/`±inf`
-    /// in the running total while the scale flag remains `0.0` or `1.0`.
+    /// [`from_state_in`](Self::from_state_in) for non-negative carried quantities (Wilder DM/TR,
+    /// RSI gains/losses). Raw mode (`COMPLETE = false`) admits `+inf` and `NaN` while rejecting
+    /// negative values including `-inf`.
+    pub(crate) fn from_nonneg_state_in<const COMPLETE: bool>(state: &[f64]) -> Option<Self> {
+        let scaled = Self::from_state_in::<COMPLETE>(state)?;
+        scaled.words.iter().all(|&w| w >= 0.0 || (!COMPLETE && w.is_nan())).then_some(scaled)
+    }
+
+    /// [`from_state_in`](Self::from_state_in) allowing raw/unbounded IEEE words while still
+    /// validating the scale flag (`0.0` or `1.0`).
     pub(crate) fn from_state_unbounded(state: &[f64]) -> Option<Self> {
-        let words = *state.first_chunk::<N>()?;
-        match *state.get(N)? {
-            0.0 => Some(Scaled::plain(words)),
-            1.0 => Some(Scaled::lowered(words)),
-            _ => None,
-        }
+        Self::from_state_in::<false>(state)
     }
 }
 

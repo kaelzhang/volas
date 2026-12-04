@@ -163,7 +163,7 @@ pub fn tsi_resume_with(
 
     if long == 0 || short == 0 || from == 0 { return None; }
     let tail = close.get(from..)?;
-    let _ = read_tsi_state(state)?;
+    let _ = read_tsi_state_in::<false>(state)?;
     let [inner, outer, abs_inner, abs_outer, scale, prior] = *state;
     let factors = [smoothing::ema_k(long), smoothing::ema_k(short)];
     if tail.len() > 1 {
@@ -263,7 +263,7 @@ fn ordinary_span(tail: &[f64], prior: f64, words: [f64; 4]) -> bool {
 #[cold]
 #[inline(never)]
 fn resume_scaled(tail: &[f64], factors: [f64; 2], state: &[f64; STATE], out: &mut Vec<f64>) -> Option<Vec<f64>> {
-    let (mut averages, mut prior) = read_tsi_state(state)?;
+    let (mut averages, mut prior) = read_tsi_state_in::<false>(state)?;
     out.reserve(tail.len());
     for &current in tail {
         out.push(advance(&mut averages, factors, current, prior));
@@ -272,12 +272,12 @@ fn resume_scaled(tail: &[f64], factors: [f64; 2], state: &[f64; STATE], out: &mu
     Some(averages.state_with(&[prior]))
 }
 
-fn read_tsi_state(state: &[f64]) -> Option<(Averages, f64)> {
+fn read_tsi_state_in<const COMPLETE: bool>(state: &[f64]) -> Option<(Averages, f64)> {
     if state.len() != STATE { return None; }
-    let averages = Averages::from_state(state)?;
+    let averages = Averages::from_state_in::<COMPLETE>(state)?;
     let [_, _, abs_inner, abs_outer] = averages.words();
     let prior = state[Averages::WORDS];
-    if abs_inner < 0.0 || abs_outer < 0.0 || !prior.is_finite() {
+    if abs_inner < 0.0 || abs_outer < 0.0 || (COMPLETE && !prior.is_finite()) {
         return None;
     }
     Some((averages, prior))
@@ -290,7 +290,7 @@ pub fn tsi_resume_one(close: &[f64], long: usize, short: usize, row: usize, stat
         return None;
     }
     let factors = [smoothing::ema_k(long), smoothing::ema_k(short)];
-    let (mut averages, prior) = read_tsi_state(state)?;
+    let (mut averages, prior) = read_tsi_state_in::<false>(state)?;
     let current = close[row];
     let value = advance(&mut averages, factors, current, prior);
     averages.write_state(&[current], next);
@@ -300,5 +300,5 @@ pub fn tsi_resume_one(close: &[f64], long: usize, short: usize, row: usize, stat
 /// Validate the momentum-cascade scale and layout before admitting a checkpoint.
 #[doc(hidden)]
 pub fn tsi_state_admits(state: &[f64]) -> bool {
-    read_tsi_state(state).is_some()
+    read_tsi_state_in::<true>(state).is_some()
 }

@@ -492,6 +492,14 @@ pub fn wad_final_state(high: &[f64], low: &[f64], close: &[f64]) -> Option<Vec<f
     Some(wad_totals(high, low, close, false).1.state_with(&[close[n - 1]]))
 }
 
+fn wad_decode<const COMPLETE: bool>(state: &[f64]) -> Option<(Total, f64)> {
+    if state.len() != Total::WORDS + 1 { return None; }
+    let acc = Total::from_state_in::<COMPLETE>(state)?;
+    let prev = state[2];
+    if COMPLETE && !prev.is_finite() { return None; }
+    Some((acc, prev))
+}
+
 /// Resume [`wad`] from `[wad_{from-1}, close_{from-1}]` over `[from, n)`, bit-identical to a
 /// full recompute.
 /// Appends rows `[from, n)` to `out` and returns the carried state.
@@ -503,9 +511,8 @@ pub fn wad_resume(
     state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if from == 0 || from > close.len() || high.len() != close.len() || low.len() != close.len() || !wad_state_admits(state) { return None; }
-    let mut acc = Total::from_state(state)?;
-    let mut prev = state[2];
+    if from == 0 || from > close.len() || high.len() != close.len() || low.len() != close.len() { return None; }
+    let (mut acc, mut prev) = wad_decode::<false>(state)?;
     out.reserve(close.len().saturating_sub(from));
     for i in from..close.len() {
         wad_add(&mut acc, high[i], low[i], close[i], prev);
@@ -736,13 +743,11 @@ impl Supertrend {
         [self.trend, self.upper, self.lower, self.close]
     }
 
-    fn from_state(state: &[f64]) -> Option<(Self, f64)> {
+    fn from_state_in<const COMPLETE: bool>(state: &[f64]) -> Option<(Self, f64)> {
         let &[trend, upper, lower, close, atr] = state else { return None };
         let valid = matches!(trend, -1.0 | 1.0)
-            && upper.is_finite()
-            && lower.is_finite()
-            && close.is_finite()
-            && super::atr_state_admits(&[atr]);
+            && (!COMPLETE || (!upper.is_nan() && !lower.is_nan() && close.is_finite()))
+            && super::Atr::from_state_in::<COMPLETE>(atr).is_some();
         valid.then_some((Self { trend, upper, lower, close }, atr))
     }
 }
@@ -791,7 +796,7 @@ pub fn supertrend_resume(
     high: &[f64], low: &[f64], close: &[f64], period: usize, mult: f64,
     want_direction: bool, from: usize, state: &[f64], out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    let (mut line, atr) = Supertrend::from_state(state)?;
+    let (mut line, atr) = Supertrend::from_state_in::<false>(state)?;
     let atr = super::atr_resume_project([high, low, close], period, from, &[atr], out, |row, atr| {
         let mid = crate::range::midpoint(high[row], low[row]);
         line = line.step(mid, atr, mult, close[row]);
@@ -816,11 +821,11 @@ pub fn wad_resume_one(
     next: &mut [f64],
 ) -> Option<f64> {
     if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
-    if row == 0 || !wad_state_admits(state) || next.len() != state.len() || row >= close.len() {
+    if row == 0 || next.len() != Total::WORDS + 1 || row >= close.len() {
         return None;
     }
-    let mut acc = Total::from_state(state)?;
-    wad_add(&mut acc, high[row], low[row], close[row], state[2]);
+    let (mut acc, prev) = wad_decode::<false>(state)?;
+    wad_add(&mut acc, high[row], low[row], close[row], prev);
     acc.write_state(&[close[row]], next);
     Some(acc.value())
 }
@@ -831,7 +836,7 @@ pub fn supertrend_resume_one(
     high: &[f64], low: &[f64], close: &[f64], period: usize, mult: f64,
     want_direction: bool, row: usize, state: &[f64], next: &mut [f64],
 ) -> Option<f64> {
-    let (line, _) = Supertrend::from_state(state)?;
+    let (line, _) = Supertrend::from_state_in::<false>(state)?;
     if next.len() != 5 {
         return None;
     }
@@ -844,11 +849,11 @@ pub fn supertrend_resume_one(
 
 #[doc(hidden)]
 pub fn wad_state_admits(state: &[f64]) -> bool {
-    state.len() == Total::WORDS + 1 && Total::from_state(state).is_some() && state[2].is_finite()
+    wad_decode::<true>(state).is_some()
 }
 #[doc(hidden)]
 pub fn supertrend_state_admits(state: &[f64]) -> bool {
-    Supertrend::from_state(state).is_some()
+    Supertrend::from_state_in::<true>(state).is_some()
 }
 
 

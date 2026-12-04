@@ -582,7 +582,9 @@ pub(super) fn resume(
 ) -> Option<Vec<f64>> {
     let prev = Node::read(words)?;
     let recursive = cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
-    if !prev.header_of(cmd, recursive) { return None; }
+    if !prev.header_of(cmd, recursive) || (recursive && !prev.kernel.is_empty() && !kernel_admits(cmd, prev.kernel)) {
+        return None;
+    }
     let ops = Operands::rows(df, cmd.series, start, end);
     let local = from - start;
     let at = out.len();
@@ -672,7 +674,11 @@ pub(super) fn planned_step(
 ) -> Option<f64> {
     let prev = Node::read(words)?;
     let recursive = cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
-    if next.len() != words.len() || !prev.header_of(cmd, recursive) { return None; }
+    if next.len() != words.len() || !prev.header_of(cmd, recursive)
+        || (recursive && !prev.kernel.is_empty() && !kernel_admits(cmd, prev.kernel))
+    {
+        return None;
+    }
     let count = prev.count;
     let origin = df.origin().checked_add(row)?.checked_sub(count)?;
     let scratch_at = 6 + prev.kernel.len() + prev.reach * prev.mask.count_ones() as usize;

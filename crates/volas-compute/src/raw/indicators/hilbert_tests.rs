@@ -365,7 +365,7 @@ fn mama_scale_state_rejects_out_of_range_and_overflowing_shifts_without_mutating
     // Direct owner check on `HtCoreState::rescale_units`: out-of-range and overflowing
     // shifts return None without mutating serialized core words.
     let raw_core: &[f64; CORE_STATE_LEN] = base[..CORE_STATE_LEN].try_into().unwrap();
-    let mut core = HtCoreState::deserialize(raw_core).unwrap();
+    let mut core = HtCoreState::deserialize_in::<true>(raw_core).unwrap();
     let snapshot = core.serialize();
     assert!(core.rescale_units(1101).is_none());
     assert_eq!(core.serialize(), snapshot);

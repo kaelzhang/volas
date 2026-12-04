@@ -110,6 +110,14 @@ pub fn adosc_final_state(
 /// `prev_real`, so it never reaches before `from` — sound after a head-dropping
 /// slice that retained none of the pre-`from` rows.
 /// Appends rows `[from, n)` to `out` and returns the carried state.
+fn obv_decode<const COMPLETE: bool>(state: &[f64]) -> Option<(Total, f64)> {
+    if state.len() != Total::WORDS + 1 { return None; }
+    let obv = Total::from_state_in::<COMPLETE>(state)?;
+    let prev = state[2];
+    if COMPLETE && !prev.is_finite() { return None; }
+    Some((obv, prev))
+}
+
 pub fn obv_resume(
     real: &[f64],
     volume: &[f64],
@@ -117,10 +125,12 @@ pub fn obv_resume(
     state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if from == 0 || from > real.len() || volume.len() != real.len() || !obv_state_admits(state) { return None; }
-    if state[1] == 0.0 {
+    if from == 0 || from > real.len() || volume.len() != real.len() { return None; }
+    let (obv, prev) = obv_decode::<false>(state)?;
+    if !obv.is_lowered() {
         let start = out.len();
-        let [mut total, _, mut prev] = *state;
+        let mut total = obv.value();
+        let mut prev = prev;
         out.extend((from..real.len()).map(|i| {
             total += obv_move(prev, real[i], volume[i]);
             prev = real[i];
@@ -133,7 +143,7 @@ pub fn obv_resume(
         }
         out.truncate(start);
     }
-    obv_resume_scaled(real, volume, from, state, out)
+    Some(obv_resume_scaled(real, volume, from, obv, prev, out))
 }
 
 #[cold]
@@ -142,19 +152,18 @@ fn obv_resume_scaled(
     real: &[f64],
     volume: &[f64],
     from: usize,
-    state: &[f64; 3],
+    mut obv: Total,
+    mut prev: f64,
     out: &mut Vec<f64>,
-) -> Option<Vec<f64>> {
+) -> Vec<f64> {
     let n = real.len();
-    let mut obv = Total::from_state(state)?;
-    let mut prev = state[2];
     out.reserve(n.saturating_sub(from));
     for i in from..n {
         obv = obv_step(obv, prev, real[i], volume[i]);
         out.push(obv.value());
         prev = real[i];
     }
-    Some(obv.state_with(&[prev]))
+    obv.state_with(&[prev])
 }
 
 /// Resume AD (Chaikin A/D line) from a carried state over the new rows `[from, n)`,
@@ -174,7 +183,7 @@ pub fn ad_resume(
 ) -> Option<Vec<f64>> {
     if from > close.len() || [high, low, volume].iter().any(|s| s.len() != close.len()) { return None; }
     let n = close.len();
-    let mut ad = Total::from_state(state)?;
+    let mut ad = Total::from_state_unbounded(state)?;
     out.reserve(n.saturating_sub(from));
     for i in from..n {
         ad.add(money_flow_volume(high[i], low[i], close[i], volume[i]));
@@ -208,7 +217,7 @@ pub fn adosc_resume(
     if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return None; }
     if fast == 0 || slow == 0 || from == 0 || from > close.len() { return None; }
     let state: &[f64; 4] = state.try_into().ok()?;
-    let mut a = Adosc(Scaled::from_state(state)?);
+    let mut a = Adosc(Scaled::from_state_unbounded(state)?);
     let weights = adosc_weights(fast, slow);
     out.reserve(close.len().saturating_sub(from));
     out.extend((from..close.len()).map(|i| {
@@ -501,11 +510,11 @@ pub fn obv_resume_one(
     next: &mut [f64],
 ) -> Option<f64> {
     if real.len() != volume.len() { return None; }
-    if row == 0 || !obv_state_admits(state) || next.len() != state.len() || row >= real.len() {
+    if row == 0 || next.len() != Total::WORDS + 1 || row >= real.len() {
         return None;
     }
-    let prev = state[2];
-    let obv = obv_step(Total::from_state(state)?, prev, real[row], volume[row]);
+    let (obv, prev) = obv_decode::<false>(state)?;
+    let obv = obv_step(obv, prev, real[row], volume[row]);
     obv.write_state(&[real[row]], next);
     Some(obv.value())
 }
@@ -528,14 +537,14 @@ pub fn ad_resume_one(
     if state.len() != Total::WORDS || next.len() != state.len() || row >= close.len() {
         return None;
     }
-    let ad = Total::from_state(state)?.plus(money_flow_volume(high[row], low[row], close[row], volume[row]));
+    let ad = Total::from_state_unbounded(state)?.plus(money_flow_volume(high[row], low[row], close[row], volume[row]));
     ad.write_state(&[], next);
     Some(ad.value())
 }
 
 #[doc(hidden)]
 pub fn obv_state_admits(state: &[f64]) -> bool {
-    state.len() == Total::WORDS + 1 && Total::from_state(state).is_some() && state[2].is_finite()
+    obv_decode::<true>(state).is_some()
 }
 #[doc(hidden)]
 pub fn ad_state_admits(state: &[f64]) -> bool {
