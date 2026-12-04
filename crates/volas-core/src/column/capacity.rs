@@ -146,6 +146,37 @@ impl Column {
         }
     }
 
+    /// Exact byte footprint of materializing `[start, end)` with `spare` live float capacity.
+    #[inline]
+    pub fn slice_with_spare_bytes(&self, start: usize, end: usize, spare: usize) -> u128 {
+        let count = end - start;
+        match &self.data {
+            ColumnData::F64(_) => ((count as u128).saturating_add(spare as u128)).saturating_mul(8),
+            ColumnData::F32(_) => ((count as u128).saturating_add(spare as u128)).saturating_mul(4),
+            _ => self.slice_bytes(start, end),
+        }
+    }
+
+    /// Whether live compaction can shift `[start, end)` in place without allocating.
+    #[inline]
+    pub(crate) fn can_compact_in_place(&self, start: usize, end: usize, spare: usize) -> bool {
+        match &self.data {
+            ColumnData::F64(v) => v.can_compact_in_place(start, end, spare),
+            ColumnData::F32(v) => v.can_compact_in_place(start, end, spare),
+            _ => false,
+        }
+    }
+
+    /// Exact new bytes allocated by compacting `[start, end)` with `spare` live float capacity.
+    #[inline]
+    pub(crate) fn compact_range_bytes(&self, start: usize, end: usize, spare: usize) -> u128 {
+        if self.can_compact_in_place(start, end, spare) {
+            0
+        } else {
+            self.slice_with_spare_bytes(start, end, spare)
+        }
+    }
+
     /// Exact byte footprint of materializing [`Column::shift`].
     #[inline]
     pub fn shift_bytes(&self, n: isize) -> u128 {

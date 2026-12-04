@@ -60,8 +60,16 @@ impl ValidatedSlice<'_> {
                 IndexKind::Range { start, len }
             }
             Labels::Range { labels, positional: false, .. } => IndexKind::IntRange(*labels),
-            Labels::Int64(v) => IndexKind::Int64(v.to_vec().into()),
-            Labels::Datetime(v, tz) => IndexKind::Datetime(v.to_vec().into(), (*tz).clone()),
+            Labels::Int64(v) => {
+                let mut out = crate::reserve_rows(v.len(), "integer index labels")?;
+                out.extend_from_slice(v);
+                IndexKind::Int64(out.into())
+            }
+            Labels::Datetime(v, tz) => {
+                let mut out = crate::reserve_rows(v.len(), "datetime index labels")?;
+                out.extend_from_slice(v);
+                IndexKind::Datetime(out.into(), (*tz).clone())
+            }
             Labels::Str(v) => IndexKind::Str(StrBuffer::try_from_slices(v.iter())?),
         };
         Ok(Index::from_validated(name, ValidatedLabels { kind, order: self.order }))
@@ -158,6 +166,11 @@ impl Index {
         let IndexKind::Range { len, .. } = &mut self.kind else { unreachable!("range admission binds the target kind") }; // LCOV_EXCL_LINE
         *len = step.len;
         self.order = LabelOrder::ascending(step.len);
+    }
+
+    /// Fallible `[start, end)` slice, preserving name and timezone.
+    pub(crate) fn try_slice(&self, start: usize, end: usize) -> Result<Index> {
+        self.validated_slice(start, end).to_index(self.name.clone())
     }
 
     pub(super) fn validated_slice(&self, start: usize, end: usize) -> ValidatedSlice<'_> {

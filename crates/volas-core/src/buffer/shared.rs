@@ -172,6 +172,16 @@ impl<T: Element> Buffer<T> {
         }
     }
 
+    /// Whether this view is the sole owner of its growable allocation (no clone or export).
+    #[inline]
+    pub(crate) fn is_sole_owner(&self) -> bool {
+        matches!(
+            &self.owner,
+            Owner::Shared(shared)
+                if Arc::strong_count(shared) == 1 && Arc::weak_count(shared) == 0
+        )
+    }
+
     /// Whether this view sits at the end of its allocation with room for
     /// `additional` rows, so they would be appended in place.
     #[inline]

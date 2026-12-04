@@ -467,6 +467,7 @@ mod tests {
 
     #[test]
     fn take_gathers_mask_bits_in_the_requested_order() {
+        assert_eq!(Validity::dense().take(&[0, 1]).unwrap(), Validity::dense());
         let mask = Validity::from_valid_iter(3, [true, false, true]).unwrap();
         let taken = mask.take(&[2, 1, 0, 1]).unwrap();
         assert_eq!(taken.null_count(), 2);
