@@ -19,12 +19,31 @@ use std::collections::HashMap;
 
 use pyo3::exceptions::PyKeyError;
 use pyo3::prelude::*;
-use volas_core::DataFrame;
 use volas_core::index::RowStride;
+use volas_core::{DataFrame, Derivation};
 use volas_directive::Replayer;
 
 #[allow(unused_imports)]
 use crate::*;
+
+/// How a derived frame keeps or updates a time-frame source's [`TfState`].
+pub(crate) enum TfDerivation<'a> {
+    /// Drop any time-frame state (plain frame result).
+    Drop,
+    /// Keep the source's time-frame state unchanged (same bars, same open period).
+    Keep,
+    /// Project the open period onto the derived frame's data columns.
+    Project,
+    /// Re-seed from the derived rows when they still form a strict `DatetimeIndex`,
+    /// else drop.
+    Relabel,
+    /// Rename the open period's columns and cumulators.
+    Rename(&'a HashMap<String, String>),
+    /// Re-zone the open period's bars if every bar stays on the target grid.
+    Rezone(&'a dyn Fn(&DataFrame) -> volas_core::Result<DataFrame>),
+    /// Install a freshly built time-frame state (coarser `cumulate`).
+    Replace(Box<TfState>),
+}
 
 /// A selection of the visible rows, by position.
 pub(crate) enum RowSel {
@@ -69,45 +88,104 @@ impl RowSel {
 
 impl Fresh<'_> {
     /// The visible rows `[a, b)` as the contiguous selection of the physical frame (its
-    /// hidden margin, if any, serving as the lead).
+    /// hidden margin, if any, serving as the lead — always [`Derivation::Continue`]).
     pub(crate) fn contiguous(&self, a: usize, b: usize) -> PyResult<DataFrame> {
         let (start, len) = self.range();
         let (a, b) = (a.min(len), b.max(a).min(len));
         self.physical().rows(start + a, start + b, &Replayer).map_err(pyerr)
     }
+
+    /// Derive the visible rows from this fresh view under `mode`:
+    /// - [`Derivation::Continue`]: contiguous continuation of the visible rows (retains
+    ///   source origin, cached columns, checkpoints, and lead from the physical frame).
+    /// - [`Derivation::NewSeries`]: data columns only of the visible rows starting a new
+    ///   series (`origin = 0`, fresh stale cause, no cached columns, no lead).
+    pub(crate) fn derive_data(&self, mode: Derivation) -> PyResult<DataFrame> {
+        let (start, len) = self.range();
+        match mode {
+            Derivation::Continue => self.physical().rows(start, start + len, &Replayer).map_err(pyerr),
+            Derivation::NewSeries => {
+                self.physical().derive_data(start, start + len, Derivation::NewSeries).map_err(pyerr)
+            }
+        }
+    }
 }
 
 impl PyDataFrame {
+    /// THE single binding owner that finalizes a derived `PyDataFrame`:
+    /// every derivation declares `mode` ([`Derivation::Continue`] vs
+    /// [`Derivation::NewSeries`]) and how `TfState` transitions (`tf_rule`). A
+    /// `NewSeries` derivation never leaks a non-zero `origin`, cached directives, lead
+    /// history, or `stale_by_write`; schema directive-identity uniqueness is enforced
+    /// once here and any bounded window wrapper is dropped.
+    pub(crate) fn derive_frame(
+        &self,
+        inner: DataFrame,
+        mode: Derivation,
+        tf_rule: TfDerivation<'_>,
+    ) -> PyResult<PyDataFrame> {
+        if mode == Derivation::NewSeries {
+            debug_assert!(
+                inner.origin() == 0
+                    && !inner.has_computed()
+                    && inner.lead_rows() == 0
+                    && !inner.is_stale_by_write(),
+                "NewSeries derivation must start from origin 0 without continuation",
+            );
+        }
+        Self::validate_schema(&inner)?;
+        let tf = match tf_rule {
+            TfDerivation::Drop => None,
+            TfDerivation::Keep => self.tf.clone(),
+            TfDerivation::Project => match &self.tf {
+                Some(t) => Some(Box::new(t.projected(&inner)?)),
+                None => None,
+            },
+            TfDerivation::Relabel => match &self.tf {
+                Some(t) => t.relabelled(&inner)?.map(Box::new),
+                None => None,
+            },
+            TfDerivation::Rename(mapping) => match &self.tf {
+                Some(t) => Some(Box::new(t.renamed(mapping)?)),
+                None => None,
+            },
+            TfDerivation::Rezone(rezone) => match &self.tf {
+                Some(t) => t.rezoned(&inner, rezone)?.map(Box::new),
+                None => None,
+            },
+            TfDerivation::Replace(t) => Some(t),
+        };
+        Ok(PyDataFrame { inner, tf, window: None })
+    }
+
     /// The visible rows `sel` selects as a derived frame (see the module docs): a
-    /// contiguous selection continues the cached columns, any other is a new series; a
-    /// time-frame frame's model is kept where the result is still one of its bars.
+    /// contiguous selection continues the cached columns ([`Derivation::Continue`]), any
+    /// other starts a new series ([`Derivation::NewSeries`]); a time-frame frame's model
+    /// is kept where the result is still one of its bars.
     pub(crate) fn derive_rows(&self, view: &Fresh, sel: &RowSel) -> PyResult<PyDataFrame> {
         let range = sel.range();
-        let inner = match (range, sel) {
-            (Some((a, b)), _) => view.contiguous(a, b)?,
+        let (inner, mode) = match (range, sel) {
+            (Some((a, b)), _) => (view.contiguous(a, b)?, Derivation::Continue),
             (None, RowSel::Stride(stride)) => {
                 let (first, len, step) = stride.parts();
                 let physical = RowStride::new(view.range().0 + first, len, step);
-                view.physical().take_data_stride(physical).map_err(pyerr)?
+                (view.physical().take_data_stride(physical).map_err(pyerr)?, Derivation::NewSeries)
             }
             (None, RowSel::Positions(p)) => {
                 let start = view.range().0;
-                if start == 0 {
+                let df = if start == 0 {
                     view.physical().take_data(p)
                 } else {
                     let physical: Vec<usize> = p.iter().map(|&i| start + i).collect();
                     view.physical().take_data(&physical)
-                }.map_err(pyerr)?
+                }.map_err(pyerr)?;
+                (df, Derivation::NewSeries)
             }
             (None, RowSel::Range(..)) => unreachable!("a range is contiguous"), // LCOV_EXCL_LINE
         };
         let ends_forming = range.is_some_and(|(a, b)| b > a && b == view.rows());
-        let tf = match &self.tf {
-            Some(t) if ends_forming => Some(t.clone()),
-            Some(t) => t.relabelled(&inner)?.map(Box::new),
-            None => None,
-        };
-        Ok(PyDataFrame { inner, tf, window: None })
+        let tf_rule = if ends_forming { TfDerivation::Keep } else { TfDerivation::Relabel };
+        self.derive_frame(inner, mode, tf_rule)
     }
 
     /// The visible rows a boolean `mask` over them selects ([`derive_rows`](Self::derive_rows)).
@@ -121,54 +199,6 @@ impl PyDataFrame {
             )));
         }
         self.derive_rows(&view, &RowSel::mask(mask))
-    }
-
-    /// `inner`, a column projection of this frame's visible rows: the time-frame model
-    /// follows the projection.
-    pub(crate) fn derive_projection(&self, inner: DataFrame) -> PyResult<PyDataFrame> {
-        Self::validate_schema(&inner)?;
-        let tf = match &self.tf {
-            Some(t) => Some(Box::new(t.projected(&inner)?)),
-            None => None,
-        };
-        Ok(PyDataFrame { inner, tf, window: None })
-    }
-
-    /// `inner`, a new series of this frame's visible rows re-labelled or re-typed (a new
-    /// index, a cast): the time-frame frame of its rows when they are still bars in time
-    /// order, else a plain frame.
-    pub(crate) fn derive_relabelled(&self, inner: DataFrame) -> PyResult<PyDataFrame> {
-        Self::validate_schema(&inner)?;
-        let tf = match &self.tf {
-            Some(t) => t.relabelled(&inner)?.map(Box::new),
-            None => None,
-        };
-        Ok(PyDataFrame { inner, tf, window: None })
-    }
-
-    /// `inner`, this frame's visible rows renamed by `mapping`: the time-frame model keeps
-    /// the open period under the new names.
-    pub(crate) fn derive_renamed(&self, inner: DataFrame, mapping: &HashMap<String, String>) -> PyResult<PyDataFrame> {
-        let tf = match &self.tf {
-            Some(t) => Some(Box::new(t.renamed(mapping)?)),
-            None => None,
-        };
-        Ok(PyDataFrame { inner, tf, window: None })
-    }
-
-    /// `inner`, this frame's visible rows in another zone, `rezone` moving a frame of
-    /// bars there too: the time-frame model is kept when every row is still a period of
-    /// the grid in that zone and the open period's bars fall in the last one.
-    pub(crate) fn derive_rezoned(
-        &self,
-        inner: DataFrame,
-        rezone: impl Fn(&DataFrame) -> volas_core::Result<DataFrame>,
-    ) -> PyResult<PyDataFrame> {
-        let tf = match &self.tf {
-            Some(t) => t.rezoned(&inner, rezone)?.map(Box::new),
-            None => None,
-        };
-        Ok(PyDataFrame { inner, tf, window: None })
     }
 }
 

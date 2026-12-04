@@ -8,7 +8,7 @@ use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use volas_core::index::RowStride;
-use volas_core::{reserve_rows, Column, DataFrame, Series};
+use volas_core::{reserve_rows, Column, DataFrame, Derivation, Series};
 use volas_time::Cumulator;
 
 use crate::timeframe::{build_agg_spec_for, resolve_time_frame};
@@ -175,7 +175,7 @@ impl PyDataFrame {
         // index falls back to "index". A new series of the data columns.
         let label = (!drop).then(|| view.index().name().unwrap_or("index").to_string());
         let inner = view.reset_index(label.as_deref()).map_err(pyerr)?;
-        self.derive_relabelled(inner)
+        self.derive_frame(inner, Derivation::NewSeries, TfDerivation::Relabel)
     }
 
     /// Drop rows by index label (`axis=0`) or columns by name (`axis=1`) —
@@ -220,8 +220,9 @@ impl PyDataFrame {
                         Err(_) => return Err(PyKeyError::new_err(format!("[{n:?}] not found in axis")).into()),
                     }
                 }
-                // a column removal: every other column as it is, cached ones continuing
-                return Ok(pf.derive_projection(view.contiguous(0, view.rows())?.drop_columns(&drop_names).map_err(pyerr)?)?);
+                // a column removal: continues the source series, remaining cached ones continuing
+                let inner = view.derive_data(Derivation::Continue)?.drop_columns(&drop_names).map_err(pyerr)?;
+                return Ok(pf.derive_frame(inner, Derivation::Continue, TfDerivation::Project)?);
             }
             let index = df.index();
             // every label must exist in the index, else KeyError — unless errors='ignore'.
@@ -321,11 +322,9 @@ impl PyDataFrame {
                 )));
             }
         }
-        // The data columns only: a cached directive column is not data of the coarse
-        // frame — requested there, it is computed over the coarse bars.
-        let data: Vec<String> =
-            view.names().iter().filter(|n| !view.is_computed(n)).cloned().collect();
-        let base = view.select(&data).map_err(pyerr)?;
+        // The data columns only, starting a new series: a cached directive column is not
+        // data of the coarse frame — requested there, it is computed over the coarse bars.
+        let base = view.derive_data(Derivation::NewSeries)?;
         let spec = build_agg_spec_for(cumulators, &base)?;
         if let Some(tfs) = &self.tf {
             if tfs.time_frame() == target {
@@ -334,18 +333,15 @@ impl PyDataFrame {
                         "cannot cumulate to the same time frame with different cumulators",
                     ));
                 }
-                return Ok(PyDataFrame { inner: base, tf: Some(tfs.clone()), window: None });
+                return self.derive_frame(base, Derivation::NewSeries, TfDerivation::Keep);
             }
         }
         let cum = Cumulator::from_frame(&base, target, spec.clone()).map_err(pyerr)?;
         let (frame, open, aggregate) = cum.into_parts().map_err(pyerr)?;
         // The result is a fresh frame (no cached directive columns -> cursor 0)
         // that carries the open period's fine bars so further appends fold in.
-        Ok(PyDataFrame {
-            inner: frame,
-            tf: Some(Box::new(TfState::from_cumulated(target, spec, open, aggregate))),
-            window: None,
-        })
+        let tf = Box::new(TfState::from_cumulated(target, spec, open, aggregate));
+        self.derive_frame(frame, Derivation::NewSeries, TfDerivation::Replace(tf))
     }
 
     /// Rename columns (pandas `rename(columns={old: new})`), returning a new
@@ -392,7 +388,7 @@ impl PyDataFrame {
         }
         Self::validate_data_names(result.iter().map(String::as_str))?;
         let inner = df.rename(&mapping).map_err(pyerr)?;
-        self.derive_renamed(inner, &mapping)
+        self.derive_frame(inner, Derivation::NewSeries, TfDerivation::Rename(&mapping))
     }
 
     /// Move a column into the row index (pandas `set_index(col)`), returning a
@@ -406,7 +402,7 @@ impl PyDataFrame {
             return Err(pyerr(VolasError::ColumnNotFound(keys.to_string())));
         }
         let inner = view.set_index(name).map_err(pyerr)?;
-        self.derive_relabelled(inner)
+        self.derive_frame(inner, Derivation::NewSeries, TfDerivation::Relabel)
     }
 
     /// Cast columns to new dtypes (pandas `astype({col: dtype})`), returning a
@@ -414,7 +410,7 @@ impl PyDataFrame {
     /// recomputed from the cast columns when it is asked for again.
     pub(crate) fn astype(&self, dtypes: &Bound<'_, PyDict>) -> PyResult<PyDataFrame> {
         let view = self.read()?;
-        let mut df = view.select(&view.data_names()).map_err(pyerr)?;
+        let base = view.derive_data(Derivation::NewSeries)?;
         let items = crate::sequence::dict_items(dtypes);
         let mut targets = Vec::with_capacity(items.len());
         let mut seen: volas_core::SeededHashMap<usize, String> =
@@ -423,8 +419,8 @@ impl PyDataFrame {
             let (k, v) = entry?;
             let name = k.extract::<String>()?;
             let dt = v.extract::<String>()?;
-            let pos = Self::column_position(&df, &name)?;
-            let actual = df.names()[pos].clone();
+            let pos = Self::column_position(&base, &name)?;
+            let actual = base.names()[pos].clone();
             if let Some(prev) = seen.insert(pos, name.clone()) {
                 return Err(PyValueError::new_err(format!(
                     "astype: conflicting keys {prev:?} and {name:?} both name column {actual:?}"
@@ -432,23 +428,24 @@ impl PyDataFrame {
             }
             targets.push((pos, CastTarget::parse(&dt)?));
         }
-        Self::cast_columns(&mut df, &targets)?;
-        self.derive_relabelled(df)
+        let inner = Self::cast_columns(&base, &targets)?;
+        self.derive_frame(inner, Derivation::NewSeries, TfDerivation::Relabel)
     }
 }
 
 impl PyDataFrame {
     /// Admit cumulative materialized cast bytes across all targeted columns of `df`
-    /// and apply each cast in place (shared by `DataFrame.astype` and `DataFrame(..., dtype=...)`).
-    pub(crate) fn cast_columns(df: &mut DataFrame, targets: &[(usize, CastTarget)]) -> PyResult<()> {
+    /// and build a fresh new-series `DataFrame` holding the cast columns (shared by
+    /// `DataFrame.astype` and `DataFrame(..., dtype=...)`).
+    pub(crate) fn cast_columns(df: &DataFrame, targets: &[(usize, CastTarget)]) -> PyResult<DataFrame> {
         Self::cast_columns_with_used(df, targets, 0)
     }
 
     pub(crate) fn cast_columns_with_used(
-        df: &mut DataFrame,
+        df: &DataFrame,
         targets: &[(usize, CastTarget)],
         base_used: u128,
-    ) -> PyResult<()> {
+    ) -> PyResult<DataFrame> {
         let h = df.height();
         let mut live = base_used;
         let mut peak = base_used;
@@ -462,12 +459,14 @@ impl PyDataFrame {
             }
         }
         volas_core::admit_bytes(h, peak, "cast frame bytes").map_err(pyerr)?;
-        let names = df.names().to_vec();
-        for &(pos, target) in targets {
-            let converted = target.cast(&df.columns()[pos])?;
-            df.set_column(&names[pos], converted).map_err(pyerr)?;
+        if targets.is_empty() {
+            return df.derive_data(0, h, Derivation::NewSeries).map_err(pyerr);
         }
-        Ok(())
+        let mut columns = df.columns().to_vec();
+        for &(pos, target) in targets {
+            columns[pos] = target.cast(&columns[pos])?;
+        }
+        df.derive_new_series_columns(columns).map_err(pyerr)
     }
 
     /// The `n` extreme rows by `column` (ascending for nsmallest).

@@ -10,7 +10,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use volas_core::{
-    CellWrite, CmpOp, Column, DataFrame, DType, Index,
+    CellWrite, CmpOp, Column, DataFrame, Derivation, DType, Index,
     IndexKind, Series,
 };
 
@@ -30,7 +30,7 @@ pub(crate) fn reduces(col: &Column) -> bool {
 /// The new series of the transformed `cols` of `df` (a [`PyDataFrame::data_view`]): its
 /// names and index, its row 0 at position 0.
 pub(crate) fn cells(df: &DataFrame, cols: Vec<Column>) -> PyResult<PyDataFrame> {
-    let inner = DataFrame::new(df.names().to_vec(), cols, Some((**df.index()).clone())).map_err(pyerr)?;
+    let inner = df.derive_new_series_columns(cols).map_err(pyerr)?;
     PyDataFrame::plain(inner)
 }
 
@@ -332,7 +332,10 @@ impl PyDataFrame {
     /// reaches it.
     pub(crate) fn data_view(&self) -> PyResult<DataFrame> {
         let view = self.read()?;
-        view.select(view.names()).map_err(pyerr)
+        let (start, len) = view.range();
+        view.physical()
+            .derive_slice(start, start + len, Derivation::NewSeries)
+            .map_err(pyerr)
     }
 
     /// Apply a Series transform to every column -> a new frame (pandas column-wise
@@ -460,7 +463,7 @@ impl PyDataFrame {
                     "where/mask: `cond` columns must match the frame's columns by name",
                 ));
             }
-            cond_df.select(base.names()).map_err(pyerr)?
+            cond_df.project(base.names(), 0, cond_df.height()).map_err(pyerr)?
         };
         // and the row labels must agree (the one alignment rule) — a cond built on a
         // different index would silently filter the wrong rows.
@@ -645,7 +648,7 @@ impl PyDataFrame {
                     "df[mask] = v: `mask` columns must match the frame's columns by name",
                 ));
             }
-            cview.select(self.inner.names()).map_err(pyerr)?
+            cview.project(self.inner.names(), 0, cview.height()).map_err(pyerr)?
         };
         self.meta().labels().index().require_aligned(cond_df.index()).map_err(pyerr)?;
         if let Some(cc) = cond_df.columns().iter().find(|c| !matches!(c.view(), ColumnView::Bool(..))) {

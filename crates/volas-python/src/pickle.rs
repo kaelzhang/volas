@@ -612,9 +612,7 @@ impl PyDataFrame {
         // a cached column that would not bind again must fail here, not on reading
         let empty = self
             .inner
-            .select(&self.inner.data_names())
-            .map_err(pyerr)?
-            .slice_data(0, 0)
+            .derive_data(0, 0, volas_core::Derivation::NewSeries)
             .map_err(pyerr)?;
         for name in self.inner.names().iter().filter(|n| self.inner.is_computed(n)) {
             rebind(&empty, name, self.inner.column(name).ok().map(|column| column.dtype()))?;

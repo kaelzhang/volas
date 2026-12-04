@@ -6,7 +6,7 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use volas_core::{CellWrites, Column, DataFrame, IndexKind};
+use volas_core::{CellWrites, Column, DataFrame, Derivation, IndexKind};
 use volas_time::{AggSpec, OpenPeriod, PeriodAggregate, TimeFrame};
 
 #[allow(unused_imports)]
@@ -54,11 +54,6 @@ pub(crate) struct TfState {
     /// seed, a single-bar write, or a column added as missing). Publish the owner
     /// reduction on the next fold; never classify the displayed accumulator as input.
     refold_next: bool,
-}
-
-/// `frame`'s data columns — every column but the cached directive ones — in order.
-fn data_columns(frame: &DataFrame) -> Vec<String> {
-    frame.names().iter().filter(|n| !frame.is_computed(n)).cloned().collect()
 }
 
 /// The timezone and timestamp slice of a strict (NaT-free, strictly increasing)
@@ -156,7 +151,7 @@ impl TfState {
                  (build one with to_datetime(df[col]) then df.set_index(col))",
             ));
         }
-        let data = frame.select(&data_columns(frame)).map_err(pyerr)?;
+        let data = frame.derive_data(0, frame.height(), Derivation::NewSeries).map_err(pyerr)?;
         cumulators.check(&data).map_err(pyerr)?; // dtype x aggregator, before the state exists
         let open = match frame.height() {
             0 => None,
@@ -329,8 +324,7 @@ impl TfState {
     ) -> PyResult<TfState> {
         let main_dt = datetime_index_slice(frame.index());
         let (main_tz, main_last_ns) = (main_dt.map(|(tz, _)| tz), main_dt.and_then(|(_, l)| l.last().copied()));
-        let names = data_columns(frame);
-        let data = frame.select(&names).map_err(pyerr)?;
+        let data = frame.derive_data(0, frame.height(), Derivation::NewSeries).map_err(pyerr)?;
         let forming = Self::admit_restored_header(
             frame.height() > 0, main_tz, main_last_ns, &data, time_frame, &cumulators, open.is_some(),
         )?;
@@ -341,7 +335,7 @@ impl TfState {
             let open_dt = datetime_index_slice(bars.index());
             let (open_tz, open_ts) = (open_dt.map(|(z, _)| z), open_dt.map_or(&[][..], |(_, ts)| ts));
             Self::admit_restored_open_meta(
-                &names, &data_dtypes, tz, time_frame, forming,
+                data.names(), &data_dtypes, tz, time_frame, forming,
                 bars.names(), &open_dtypes, open_tz, open_ts.iter().copied(),
             )?;
         }
@@ -374,7 +368,7 @@ impl TfState {
         // There is no forming row whose dtype the follow can check on an empty frame.
         if let TfWrite::Frame { next, .. } = &change {
             if next.height() == 0 {
-                let data = next.select(&data_columns(next)).map_err(pyerr)?;
+                let data = next.derive_data(0, 0, Derivation::NewSeries).map_err(pyerr)?;
                 self.cumulators.check(&data).map_err(pyerr)?;
             }
         }
@@ -402,7 +396,7 @@ impl TfState {
         let raw = if matches!(source.kind(), IndexKind::Datetime(_, zone) if zone == tz)
             && source.name() == name
         {
-            bar.clone()
+            bar.derive_slice(0, bar.height(), Derivation::NewSeries).map_err(pyerr)?
         } else {
             let index = source.clone().with_tz(tz.clone()).with_name(name.map(str::to_owned));
             DataFrame::new(bar.names().to_vec(), bar.columns().to_vec(), Some(index)).map_err(pyerr)?

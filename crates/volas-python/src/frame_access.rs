@@ -4,7 +4,7 @@
 use pyo3::exceptions::{PyIndexError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PySlice;
-use volas_core::{Column, DataFrame};
+use volas_core::{Column, DataFrame, Derivation};
 use volas_directive::{execute, parse};
 
 #[allow(unused_imports)]
@@ -526,7 +526,7 @@ impl PyDataFrame {
         // bound storage name, selection and schema invariant has succeeded.
         let mut next = self.copy();
         let data = next.project_staged(list)?;
-        let result = next.derive_projection(data)?;
+        let result = next.derive_frame(data, Derivation::NewSeries, TfDerivation::Project)?;
         self.inner = next.inner;
         Ok(result)
     }
