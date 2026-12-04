@@ -43,6 +43,9 @@ impl RawFineInput {
         let (columns, timestamps) = if kept.len() == timestamps.len() {
             (raw.columns().to_vec(), timestamps)
         } else {
+            let total_bytes = volas_core::sum_column_bytes(raw.columns(), |c| c.gather_bytes(kept.iter().copied()))
+                .saturating_add((kept.len() as u128).saturating_mul(8));
+            volas_core::admit_bytes(kept.len(), total_bytes, "cumulated frame bytes")?;
             (
                 raw.columns().iter().map(|c| c.take(&kept)).collect::<Result<Vec<_>>>()?,
                 kept.iter().map(|&i| timestamps[i]).collect(),

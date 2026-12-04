@@ -75,6 +75,38 @@ pub(crate) fn column_to_pandas<'py>(
     }
 }
 
+/// Materialized byte footprint of exporting one column to pandas.
+fn pandas_export_column_bytes(col: &Column, nullable: bool) -> u128 {
+    let h = col.len();
+    match col.view() {
+        ColumnView::F64(_) | ColumnView::F32(_) | ColumnView::Datetime(_) => {
+            volas_core::dtype_storage_bytes(col.dtype(), h)
+        }
+        ColumnView::I64(_, val) | ColumnView::I32(_, val) => {
+            if nullable {
+                volas_core::dtype_storage_bytes(col.dtype(), h).saturating_add(h as u128)
+            } else if val.has_nulls() {
+                volas_core::dtype_storage_bytes(volas_core::DType::F64, h)
+            } else {
+                volas_core::dtype_storage_bytes(col.dtype(), h)
+            }
+        }
+        ColumnView::Bool(_, val) => {
+            let mask = if nullable || val.has_nulls() { h as u128 } else { 0 };
+            (h as u128).saturating_add(mask)
+        }
+        ColumnView::Str(_, _) => col.storage_bytes().max((h as u128).saturating_mul(LIST_SLOT as u128)),
+    }
+}
+
+/// Admit cumulative bytes of exporting every column and index of `df` to pandas.
+pub(crate) fn admit_to_pandas(df: &DataFrame, nullable: bool) -> PyResult<()> {
+    let h = df.height();
+    let col_bytes = volas_core::sum_column_bytes(df.columns(), |c| pandas_export_column_bytes(c, nullable));
+    let idx_bytes = if df.index().range_parameters().is_some() { 0 } else { df.index().slice_bytes(0, h) };
+    volas_core::admit_bytes(h, col_bytes.saturating_add(idx_bytes), "pandas export bytes").map_err(pyerr)
+}
+
 /// Whether a `to_pandas` `dtype_backend` asks for pandas' nullable arrays: `'numpy'`
 /// (an int column with NA exports as float64 + NaN; a bool one with NA stays masked
 /// `boolean` + `pd.NA`) or `'numpy_nullable'` (a faithful, lossless masked `Int64` /
@@ -133,15 +165,27 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>) -> PyRes
         }
         labels.push((c, name));
     }
+    let idx = pdf.getattr("index")?;
+    let is_range = idx.is_instance(&pd.getattr("RangeIndex")?)?;
+    let (idx_rows, idx_bytes) = if is_range {
+        (0, 0)
+    } else {
+        let (rows, bytes, _) = crate::frame_input::inspect_pandas_series(&types, &idx)?;
+        (rows, bytes)
+    };
     let mut names = Vec::with_capacity(labels.len());
-    let mut cols = Vec::with_capacity(labels.len());
+    let mut series_list = Vec::with_capacity(labels.len());
     for (c, name) in labels {
-        let series = pdf.get_item(&c)?;
-        cols.push(pandas_series_to_column(&types, &series)?);
+        series_list.push(pdf.get_item(&c)?);
         names.push(name);
     }
-
-    let idx = pdf.getattr("index")?;
+    let cols = crate::frame_input::materialize_columns(
+        &series_list,
+        idx_rows,
+        idx_bytes,
+        |s| crate::frame_input::inspect_pandas_series(&types, s),
+        |s| pandas_series_to_column(&types, s),
+    )?;
 
     // The index is built as an index directly — never routed through the column
     // namespace, where it would collide with (and replace) a same-named column. An
@@ -153,7 +197,7 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>) -> PyRes
     let datetime_index = types
         .call_method1("is_datetime64_any_dtype", (idx.getattr("dtype")?,))?
         .extract::<bool>()?;
-    let index = if idx.is_instance(&pd.getattr("RangeIndex")?)? {
+    let index = if is_range {
         let len = idx.len()?;
         let first = idx.getattr("start")?.extract::<i64>()?;
         let step = idx.getattr("step")?.extract::<i128>()?;

@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use crate::column::Column;
 use crate::column::CombineOp;
+use crate::dtype::DType;
 use crate::error::{Result, VolasError};
 use crate::index::{AppendMode, AppendPlan, AppendTail, IndexInput, RowPlan};
 
@@ -107,6 +108,27 @@ impl DataFrame {
                 else { Cow::Owned(admitted.rows.admitted_values()) });
         }
         let rows = admitted.rows.as_ref();
+        let (mut pad_count, mut pad_bytes) = (0usize, 0u128);
+        for (name, col) in self.names.iter().zip(&self.columns) {
+            if self.computed.contains_key(name.as_str()) || rows.column_pos(name).is_some() {
+                continue;
+            }
+            pad_count += 1;
+            let dtype = col.dtype();
+            let val_bytes = if matches!(dtype, DType::I64 | DType::I32 | DType::Bool | DType::Utf8)
+                && rows.height > 0
+            {
+                rows.height.div_ceil(8) as u128
+            } else {
+                0
+            };
+            pad_bytes = pad_bytes
+                .saturating_add(crate::dtype_storage_bytes(dtype, rows.height))
+                .saturating_add(val_bytes);
+        }
+        if pad_count > 1 {
+            crate::admit_bytes(rows.height, pad_bytes, "padded frame bytes")?;
+        }
         let (mut names, mut columns) = (Vec::new(), Vec::new());
         for (name, col) in self.names.iter().zip(&self.columns) {
             if self.computed.contains_key(name.as_str()) {
@@ -198,6 +220,23 @@ impl DataFrame {
             }
             return Ok(Admitted { rows: Cow::Borrowed(rows), leads: prefix, index });
         }
+        let convert_bytes = rows.names.iter().zip(&rows.columns).fold(0u128, |sum, (name, col)| {
+            let dtype = self.columns[self.name_to_idx[name]].dtype();
+            if col.dtype() == dtype {
+                sum
+            } else {
+                let val_bytes = if matches!(dtype, DType::I64 | DType::I32 | DType::Bool | DType::Utf8)
+                    && col.has_missing()
+                {
+                    rows.height.div_ceil(8) as u128
+                } else {
+                    0
+                };
+                sum.saturating_add(crate::dtype_storage_bytes(dtype, rows.height))
+                    .saturating_add(val_bytes)
+            }
+        });
+        crate::admit_bytes(rows.height, convert_bytes, "converted frame bytes")?;
         let mut columns = rows.columns.clone();
         for (k, name) in rows.names.iter().enumerate() {
             let dtype = self.columns[self.name_to_idx[name]].dtype();

@@ -249,12 +249,63 @@ fn rebind(empty: &DataFrame, name: &str, held: Option<volas_core::DType>) -> PyR
     Ok((std::sync::Arc::new(bound), reach))
 }
 
+fn pickle_column_bytes(column: &Column) -> u128 {
+    let valid = if column.has_missing() { column.len() as u128 } else { 0 };
+    column.storage_bytes().saturating_add(valid)
+}
+
+fn pickle_frame_bytes(frame: &DataFrame) -> u128 {
+    let cols = volas_core::sum_column_bytes(frame.columns(), pickle_column_bytes);
+    let idx = if frame.index().range_parameters().is_some() {
+        0
+    } else {
+        frame.index().slice_bytes(0, frame.height())
+    };
+    cols.saturating_add(idx)
+}
+
+fn admit_pickle_state(
+    frame: &DataFrame,
+    continuation: &Continuation,
+    open: Option<&DataFrame>,
+) -> PyResult<()> {
+    let mut total = pickle_frame_bytes(frame);
+    total = total.saturating_add(volas_core::sum_column_bytes(
+        continuation.lead.iter().map(|(_, c)| c),
+        pickle_column_bytes,
+    ));
+    for c in &continuation.computed {
+        if let Some((_, words)) = &c.state {
+            total = total.saturating_add((words.len() as u128).saturating_mul(8));
+        }
+        if let Some(words) = &c.state_before_last {
+            total = total.saturating_add((words.len() as u128).saturating_mul(8));
+        }
+        if let Some(cp) = &c.checkpoint {
+            if let Some(words) = &cp.state {
+                total = total.saturating_add((words.len() as u128).saturating_mul(8));
+            }
+            total = total.saturating_add(volas_core::sum_column_bytes(
+                cp.raw.iter().map(|(_, col)| col),
+                pickle_column_bytes,
+            ));
+        }
+    }
+    if let Some(bars) = open {
+        total = total.saturating_add(pickle_frame_bytes(bars));
+    }
+    volas_core::admit_bytes(frame.height(), total, "pickle state bytes").map_err(pyerr)
+}
+
 impl PyDataFrame {
     fn pickle_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let continuation = self.inner.continuation().map_err(pyerr)?;
+        let open_bars = self.tf.as_ref().and_then(|tf| tf.carried().2);
+        admit_pickle_state(&self.inner, &continuation, open_bars)?;
+        let Continuation { origin, stale_by_write, lead, computed } = continuation;
         let state = state_of(py, "DataFrame")?;
         state.set_item("volas", VERSION)?;
         frame_state(&state, &self.inner)?;
-        let Continuation { origin, stale_by_write, lead, computed } = self.inner.continuation();
         state.set_item("origin", origin)?;
         state.set_item("stale_by_write", stale_by_write)?;
         state.set_item("lead", named_columns(py, &lead)?)?;

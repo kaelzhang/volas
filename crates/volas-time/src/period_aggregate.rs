@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use volas_core::{AdmittedBar, FoldLayout,CombineOp, DataFrame, IndexKind, Result, Tz, VolasError};
 
 use crate::{aggregate_period, AggSpec, OpenPeriod, TimeFrame};
-use crate::cumulate::aggregate_period_named;
+use crate::cumulate::{aggregate_period_named, single_period_bytes};
 
 /// The aggregate of an open period, plus the aggregate excluding its latest bar.
 /// Kept separately from the raw [`OpenPeriod`] value: writes or schema changes
@@ -27,8 +27,13 @@ impl PeriodAggregate {
     /// Build the checkpoints once from the period's distinct, ordered fine bars.
     pub fn new(open: &OpenPeriod, spec: &AggSpec, tf: TimeFrame, tz: &Tz) -> Result<Self> {
         let bars = open.bars();
-        let current = aggregate_period(bars, spec, tf, tz)?;
         let has_before = bars.height() > 1;
+        if has_before {
+            let total = single_period_bytes(bars, spec, 0, bars.height() - 1)
+                .saturating_add(single_period_bytes(bars, spec, 0, bars.height() - 2));
+            volas_core::admit_bytes(2, total, "cumulated frame bytes")?;
+        }
+        let current = aggregate_period(bars, spec, tf, tz)?;
         let before_last = if has_before {
             let kept: Vec<_> = (0..bars.height() - 1).collect();
             let columns = bars.names().iter().zip(bars.columns())

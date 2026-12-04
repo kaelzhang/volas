@@ -71,11 +71,10 @@ pub(super) struct Lead {
     to: usize,
 }
 
-/// How many rows before absolute row `first` the cached columns `computed` read (see the
+/// How many rows before absolute row `first` the cached columns in `metas` read (see the
 /// module docs).
-fn wanted(computed: &SeededHashMap<Arc<str>, ComputedMeta>, first: usize) -> usize {
-    computed
-        .values()
+fn wanted_of<'a>(metas: impl Iterator<Item = &'a ComputedMeta>, first: usize) -> usize {
+    metas
         .filter(|m| m.since < first)
         .map(|m| match m.reach.history {
             History::Carried => {
@@ -93,6 +92,44 @@ fn wanted(computed: &SeededHashMap<Arc<str>, ComputedMeta>, first: usize) -> usi
         .unwrap_or(0)
 }
 
+/// How many rows before absolute row `first` the cached columns `computed` read (see the
+/// module docs).
+fn wanted(computed: &SeededHashMap<Arc<str>, ComputedMeta>, first: usize) -> usize {
+    wanted_of(computed.values(), first)
+}
+
+/// Materialized byte footprint of joining `lead_col[lead_range]` (or missing cells when
+/// absent) ahead of `col[col_range]` in their lossless common dtype.
+fn joined_lead_bytes(
+    lead_col: Option<&Column>,
+    lead_range: std::ops::Range<usize>,
+    col: &Column,
+    col_range: std::ops::Range<usize>,
+) -> u128 {
+    let lead_len = lead_range.end - lead_range.start;
+    let col_len = col_range.end - col_range.start;
+    if lead_len == 0 {
+        return col.slice_bytes(col_range.start, col_range.end);
+    }
+    let total = lead_len.saturating_add(col_len);
+    if col.dtype() == crate::DType::Utf8 {
+        let lead_bytes = match lead_col {
+            Some(lc) if lc.dtype() == crate::DType::Utf8 => lc.slice_bytes(lead_range.start, lead_range.end),
+            _ => (lead_len as u128).saturating_add(1).saturating_mul(8),
+        };
+        let col_bytes = col.slice_bytes(col_range.start, col_range.end);
+        return lead_bytes.saturating_add(col_bytes).saturating_sub(8);
+    }
+    let dt = match lead_col {
+        Some(lc) => Column::history_join_dtype(lc.dtype(), col.dtype()).unwrap_or(col.dtype()),
+        None => col.dtype(),
+    };
+    let nullable = matches!(dt, crate::DType::I64 | crate::DType::I32 | crate::DType::Bool);
+    let has_nulls = nullable && (lead_col.is_none_or(Column::has_missing) || col.has_missing());
+    crate::dtype_storage_bytes(dt, total)
+        .saturating_add(if has_nulls { total.div_ceil(8) as u128 } else { 0 })
+}
+
 impl Lead {
     /// A lead of `rows` rows over a frame's schema (`name_to_idx`): `columns` holds, per
     /// column of the frame, its `rows` rows before row 0 (`None` where none is held).
@@ -100,9 +137,30 @@ impl Lead {
         Lead { name_to_idx, columns, height: rows, from: 0, to: rows }
     }
 
+    /// Admit the cumulative byte footprint of exporting every held lead column slice.
+    pub(super) fn admit_export(&self, names: &[String]) -> Result<()> {
+        if self.from == 0 && self.to == self.height {
+            return Ok(());
+        }
+        crate::admit_column_bytes(
+            self.len(),
+            names.iter().filter_map(|name| self.column(name)),
+            "lead history bytes",
+            |c| c.slice_bytes(self.from, self.to),
+        )
+    }
+
     /// The rows the lead keeps of column `name`, if it holds the column.
-    pub(super) fn rows_of(&self, name: &str) -> Option<Column> {
-        self.column(name).map(|column| column.slice(self.from, self.to).expect("admitted lead column"))
+    pub(super) fn rows_of(&self, name: &str) -> Result<Option<Column>> {
+        self.column(name)
+            .map(|column| {
+                if self.from == 0 && self.to == self.height {
+                    Ok(column.clone())
+                } else {
+                    column.slice(self.from, self.to)
+                }
+            })
+            .transpose()
     }
 
     /// How many rows the lead keeps.
@@ -134,23 +192,34 @@ impl Lead {
         Lead { name_to_idx: Arc::clone(&frame.name_to_idx), columns, ..*self }
     }
 
+    /// Cumulative byte footprint of trimming this lead to its last `rows` rows.
+    pub(super) fn trimmed_bytes(&self, rows: usize) -> u128 {
+        let rows = rows.min(self.len());
+        if rows == 0 || 2 * rows >= self.height {
+            return 0;
+        }
+        let from = self.to - rows;
+        crate::sum_column_bytes(self.columns.iter().flatten(), |c| c.slice_bytes(from, self.to))
+    }
+
     /// This lead keeping its last `rows` rows only, copied out of the buffers they would
     /// no longer be most of; `None` for none.
-    fn trimmed(&self, rows: usize) -> Option<Lead> {
+    fn trimmed(&self, rows: usize) -> Result<Option<Lead>> {
         let rows = rows.min(self.len());
         if rows == 0 {
-            return None;
+            return Ok(None);
         }
         let from = self.to - rows;
         if 2 * rows >= self.height {
-            return Some(Lead { from, ..self.clone() });
+            return Ok(Some(Lead { from, ..self.clone() }));
         }
+        crate::admit_bytes(rows, self.trimmed_bytes(rows), "lead history bytes")?;
         let columns = self
             .columns
             .iter()
-            .map(|c| c.as_ref().map(|c| c.slice(from, self.to).expect("admitted lead column")))
-            .collect();
-        Some(Lead { columns, height: rows, from: 0, to: rows, ..self.clone() })
+            .map(|c| c.as_ref().map(|c| c.slice(from, self.to)).transpose())
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(Lead { columns, height: rows, from: 0, to: rows, ..self.clone() }))
     }
 
     #[cfg(debug_assertions)]
@@ -240,11 +309,9 @@ impl DataFrame {
         (owner, Some(lead))
     }
 
-    /// The lead of the selection starting at row `start` whose cached columns are
-    /// `computed`: the rows they read before it (see the module docs), taken from this
-    /// frame's rows before `start`, then its own lead. `None` when no column reads
-    /// before it.
-    pub(super) fn lead_before(&self, start: usize, computed: &SeededHashMap<Arc<str>, ComputedMeta>) -> Result<Option<Lead>> {
+    /// Split the lead needed before local row `start` across this frame's rows (`own`),
+    /// its existing lead (`older`), and retained raw checkpoints (`raw_older`).
+    fn lead_before_counts(&self, start: usize, computed: &SeededHashMap<Arc<str>, ComputedMeta>) -> (usize, usize, usize) {
         let first = self.origin + start;
         let wanted = wanted(computed, first);
         let own = wanted.min(start);
@@ -255,9 +322,62 @@ impl DataFrame {
         } else {
             0
         };
+        (own, older, raw_older)
+    }
+
+    /// Cumulative byte footprint that [`lead_before`](Self::lead_before) will allocate.
+    pub(super) fn lead_before_bytes(&self, start: usize, computed: &SeededHashMap<Arc<str>, ComputedMeta>) -> u128 {
+        let (own, older, raw_older) = self.lead_before_counts(start, computed);
+        if own + older + raw_older == 0 {
+            return 0;
+        }
+        if older == 0 && raw_older == 0 && 2 * own >= self.height {
+            return 0;
+        }
+        let data_count = self.width().saturating_sub(computed.len());
+        let raw_prefix = self.first_computed == Some(data_count);
+        let is_data = |i: usize| if raw_prefix { i < data_count } else {
+            self.first_computed.is_none_or(|first| i < first)
+                || !computed.contains_key(self.names[i].as_str())
+        };
+        if older == 0 && raw_older == 0 {
+            return crate::sum_column_bytes(
+                self.columns.iter().enumerate().filter(|&(i, _)| is_data(i)).map(|(_, c)| c),
+                |c| c.slice_bytes(start - own, start),
+            );
+        }
+        let held = self.lead.as_ref().map_or(0, Lead::len);
+        let before_held = self.origin - held;
+        let lead_range = self.lead.as_ref().map_or(0..0, |l| (l.to - older)..l.to);
+        self.columns
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| is_data(i))
+            .fold(0u128, |sum, (i, col)| {
+                let lead_col = self.lead.as_ref().and_then(|l| l.column(&self.names[i]));
+                let mut bytes = joined_lead_bytes(lead_col, lead_range.clone(), col, (start - own)..start);
+                if raw_older > 0 {
+                    bytes = bytes.saturating_add(self.raw_checkpoint_prefix_bytes(
+                        &self.names[i],
+                        before_held - raw_older,
+                        before_held,
+                        col.dtype(),
+                    ));
+                }
+                sum.saturating_add(bytes)
+            })
+    }
+
+    /// The lead of the selection starting at row `start` whose cached columns are
+    /// `computed`: the rows they read before it (see the module docs), taken from this
+    /// frame's rows before `start`, then its own lead. `None` when no column reads
+    /// before it.
+    pub(super) fn lead_before(&self, start: usize, computed: &SeededHashMap<Arc<str>, ComputedMeta>) -> Result<Option<Lead>> {
+        let (own, older, raw_older) = self.lead_before_counts(start, computed);
         if own + older + raw_older == 0 {
             return Ok(None);
         }
+        let held = self.lead.as_ref().map_or(0, Lead::len);
         let data_count = self.width().saturating_sub(computed.len());
         // When every raw column precedes the cached suffix, its count and the
         // memoized first cached position agree. No per-column key lookup is needed.
@@ -299,6 +419,8 @@ impl DataFrame {
             }).collect();
             return Ok(Some(Lead { name_to_idx, columns, height: own, from: 0, to: own }));
         }
+        let len = own + older + raw_older;
+        crate::admit_bytes(len, self.lead_before_bytes(start, computed), "lead history bytes")?;
         let before_held = self.origin - held;
         let columns = self
             .columns
@@ -321,20 +443,50 @@ impl DataFrame {
                 }))
             })
             .collect::<Result<Vec<_>>>()?;
-        let len = own + older + raw_older;
         Ok(Some(Lead { name_to_idx, columns, height: len, from: 0, to: len }))
+    }
+
+    /// Bytes required to trim the current lead after excluding computed columns matching
+    /// `excluded`. Returns 0 when no lead trim allocates.
+    pub(super) fn lead_trim_bytes_without(&self, excluded: impl Fn(&str) -> bool) -> u128 {
+        let Some(lead) = &self.lead else {
+            return 0;
+        };
+        let remaining = wanted_of(
+            self.computed.iter().filter(|(k, _)| !excluded(k.as_ref())).map(|(_, m)| m),
+            self.origin,
+        );
+        if remaining < lead.len() { lead.trimmed_bytes(remaining) } else { 0 }
+    }
+
+    /// Prepare the trimmed lead after excluding computed columns matching `excluded`,
+    /// before mutating `self`. Returns `Ok(None)` when `self.lead` needs no change.
+    pub(super) fn prepared_trimmed_lead(&self, excluded: impl Fn(&str) -> bool) -> Result<Option<Option<Lead>>> {
+        let Some(lead) = &self.lead else {
+            return Ok(None);
+        };
+        let remaining = wanted_of(
+            self.computed.iter().filter(|(k, _)| !excluded(k.as_ref())).map(|(_, m)| m),
+            self.origin,
+        );
+        if remaining < lead.len() {
+            Ok(Some(lead.trimmed(remaining)?))
+        } else {
+            Ok(None)
+        }
     }
 
     /// The lead trimmed to what the cached columns read now — after the set of cached
     /// columns, or what they carry, changed (a column dropped, a checkpoint formed): the
     /// rows no column reads any longer are released.
-    pub(super) fn retrim_lead(&mut self) {
+    pub(super) fn retrim_lead(&mut self) -> Result<()> {
         if let Some(lead) = &self.lead {
             let wanted = wanted(&self.computed, self.origin);
             if wanted < lead.len() {
-                self.lead = lead.trimmed(wanted);
+                self.lead = lead.trimmed(wanted)?;
             }
         }
+        Ok(())
     }
 
     /// Whether a write may need to check historical inputs older than row zero.
@@ -439,9 +591,8 @@ impl DataFrame {
     }
 
     #[cold]
-    fn raw_checkpoint_prefix(&self, name: &str, need_from: usize, before_held: usize, dtype: crate::DType) -> Result<Column> {
-        let best = self
-            .computed
+    fn find_raw_checkpoint(&self, name: &str, before_held: usize) -> Option<(usize, &Column)> {
+        self.computed
             .values()
             .filter_map(|m| m.checkpoint.as_ref())
             .filter_map(|cp| {
@@ -450,8 +601,25 @@ impl DataFrame {
                 (raw_end >= before_held && raw_start < before_held && held.len() == cp.raw_rows)
                     .then_some((raw_start, held))
             })
-            .min_by_key(|&(raw_start, _)| raw_start);
-        match best {
+            .min_by_key(|&(raw_start, _)| raw_start)
+    }
+
+    #[cold]
+    fn raw_checkpoint_prefix_bytes(&self, name: &str, need_from: usize, before_held: usize, dtype: crate::DType) -> u128 {
+        match self.find_raw_checkpoint(name, before_held) {
+            Some((raw_start, held)) => {
+                let take_from = need_from.max(raw_start);
+                let tail_bytes = held.slice_bytes(take_from - raw_start, before_held - raw_start);
+                let pad = take_from - need_from;
+                tail_bytes.saturating_add(crate::dtype_storage_bytes(held.dtype(), pad))
+            }
+            None => crate::dtype_storage_bytes(dtype, before_held - need_from),
+        }
+    }
+
+    #[cold]
+    fn raw_checkpoint_prefix(&self, name: &str, need_from: usize, before_held: usize, dtype: crate::DType) -> Result<Column> {
+        match self.find_raw_checkpoint(name, before_held) {
             Some((raw_start, held)) => {
                 let take_from = need_from.max(raw_start);
                 let tail = held.slice(take_from - raw_start, before_held - raw_start)?;
@@ -486,6 +654,11 @@ impl DataFrame {
         let origin = frame.origin.checked_sub(take).ok_or_else(|| {
             VolasError::Shape(format!("lead of {take} rows exceeds origin {}", frame.origin))
         })?;
+        let lead_range = (lead.to - take)..lead.to;
+        let total_bytes = frame.names.iter().zip(&frame.columns).fold(0u128, |sum, (name, col)| {
+            sum.saturating_add(joined_lead_bytes(lead.column(name), lead_range.clone(), col, 0..col.len()))
+        });
+        crate::admit_bytes(frame.height.saturating_add(take), total_bytes, "lead history bytes")?;
         let columns = frame
             .names
             .iter()

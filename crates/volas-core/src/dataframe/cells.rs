@@ -53,6 +53,7 @@ enum WriteAction {
 pub struct CellWrites<'a> {
     frame: &'a mut DataFrame,
     writes: Vec<CheckedWrite>,
+    next_lead: Option<Option<super::lead::Lead>>,
 }
 
 impl CellWrites<'_> {
@@ -122,6 +123,9 @@ impl CellWrites<'_> {
             }
             frame.invalidate_computed_on_write_at(w.col);
         }
+        if let Some(lead) = self.next_lead {
+            frame.lead = lead;
+        }
         #[cfg(debug_assertions)]
         frame.debug_check();
     }
@@ -165,18 +169,34 @@ impl DataFrame {
         }
 
         // Phase 2: admit cumulative materialized bytes across the whole batch
-        // before allocating any rebuilt string buffer or COW-copied column.
+        // (including any lead trim triggered by invalidating a cached column)
+        // before allocating any rebuilt string buffer, trimmed lead, or COW copy.
         let mut total_bytes = 0u128;
         let mut seen_fixed = crate::SeededHashSet::default();
+        let mut written_computed = crate::SeededHashSet::default();
         for (col, rows, values) in &validated {
             let column = &self.columns[*col];
+            if self.is_computed(&self.names[*col]) {
+                written_computed.insert(self.names[*col].as_str());
+            }
             if column.dtype() == DType::Utf8 {
                 total_bytes = total_bytes.saturating_add(scatter_str_bytes(column, rows, values));
             } else if seen_fixed.insert(*col) {
                 total_bytes = total_bytes.saturating_add(column.storage_bytes());
             }
         }
+        let lead_trim_bytes = if written_computed.is_empty() {
+            0
+        } else {
+            self.lead_trim_bytes_without(|name| written_computed.contains(name))
+        };
+        total_bytes = total_bytes.saturating_add(lead_trim_bytes);
         crate::admit_bytes(validated.len(), total_bytes, "cell write bytes")?;
+        let next_lead = if written_computed.is_empty() {
+            None
+        } else {
+            self.prepared_trimmed_lead(|name| written_computed.contains(name))?
+        };
 
         // Phase 3: rebuild admitted string columns.
         let mut checked: Vec<CheckedWrite> = Vec::with_capacity(validated.len());
@@ -198,7 +218,7 @@ impl DataFrame {
             };
             checked.push(CheckedWrite { col, rows, action });
         }
-        Ok(CellWrites { frame: self, writes: checked })
+        Ok(CellWrites { frame: self, writes: checked, next_lead })
     }
 
     /// Rows `[start, end)` as bars of this frame's data columns (every column but the

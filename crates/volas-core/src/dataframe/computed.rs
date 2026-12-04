@@ -136,9 +136,8 @@ fn write_scalar_value(name: &str, col: &mut Column, row: usize, value: f64) -> R
 
 impl DataFrame {
     /// Re-derive `first_computed` after the set of cached columns changed.
-    pub(super) fn note_computed(&mut self) {
+    pub(super) fn refresh_first_computed(&mut self) {
         self.first_computed = self.computed.keys().filter_map(|k| self.name_to_idx.get(k.as_ref()).copied()).min();
-        self.retrim_lead();
     }
 
     /// Record that column `name` is a materialized result of `directive` (valid for all
@@ -148,8 +147,16 @@ impl DataFrame {
     pub fn set_computed(&mut self, name: &str, directive: Directive, reach: Reach) -> Result<()> {
         if !self.has_column(name) { return Ok(()); }
         self.check_computed_positions()?;
+        let next_lead = if self.computed.contains_key(name) {
+            self.prepared_trimmed_lead(|k| k == name)?
+        } else {
+            None
+        };
         if !self.computed.contains_key(name) { Arc::make_mut(&mut self.names); }
         self.record_computed(name, directive, reach);
+        if let Some(lead) = next_lead {
+            self.lead = lead;
+        }
         Ok(())
     }
 
@@ -177,7 +184,7 @@ impl DataFrame {
         if let (Some(pos), Some(meta)) = (self.name_to_idx.get(name), self.computed.get_mut(name)) {
             meta.note_written(&self.columns[*pos], origin, 0, height);
         }
-        self.note_computed();
+        self.refresh_first_computed();
         #[cfg(debug_assertions)]
         self.debug_check();
     }
@@ -490,18 +497,24 @@ impl DataFrame {
     /// dependency tracking), but writes are rare relative to reads.
     pub(super) fn invalidate_computed_on_write_at(&mut self, col: usize) {
         // Only CellWrites::land calls this: its opaque plan has already
-        // checked every column position and cannot change the schema's width.
+        // checked every column position, prepared any trimmed lead, and cannot
+        // change the schema's width.
         let name = &self.names[col];
         if self.computed.remove(name.as_str()).is_some() { Arc::make_mut(&mut self.names); }
-        self.note_computed();
+        self.refresh_first_computed();
         self.stale_every_computed();
     }
 
     /// Name-based variant for the `df[name] = value` whole-column replace path.
-    pub fn invalidate_computed_on_write(&mut self, written_name: &str) {
+    pub fn invalidate_computed_on_write(&mut self, written_name: &str) -> Result<()> {
+        let next_lead = self.prepared_trimmed_lead(|k| k == written_name)?;
         if self.computed.remove(written_name).is_some() { Arc::make_mut(&mut self.names); }
-        self.note_computed();
+        self.refresh_first_computed();
+        if let Some(lead) = next_lead {
+            self.lead = lead;
+        }
         self.stale_every_computed();
+        Ok(())
     }
 
     /// Every cached column is stale from row 0, carrying nothing.

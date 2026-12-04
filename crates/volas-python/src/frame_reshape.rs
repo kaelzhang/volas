@@ -430,26 +430,34 @@ impl PyDataFrame {
                     "astype: conflicting keys {prev:?} and {name:?} both name column {actual:?}"
                 )));
             }
-            targets.push((pos, actual, CastTarget::parse(&dt)?));
+            targets.push((pos, CastTarget::parse(&dt)?));
         }
-        let cast_bytes = targets.iter().fold(0u128, |sum, (pos, _, target)| {
-            let to = target.target_dtype();
-            if df.columns()[*pos].dtype() == to {
-                sum
-            } else {
-                sum.saturating_add(volas_core::dtype_storage_bytes(to, df.height()))
-            }
-        });
-        volas_core::admit_bytes(df.height(), cast_bytes, "cast frame bytes").map_err(pyerr)?;
-        for (pos, actual, target) in targets {
-            let converted = target.cast(&df.columns()[pos])?;
-            df.set_column(&actual, converted).map_err(pyerr)?;
-        }
+        Self::cast_columns(&mut df, &targets)?;
         self.derive_relabelled(df)
     }
 }
 
 impl PyDataFrame {
+    /// Admit cumulative materialized cast bytes across all targeted columns of `df`
+    /// and apply each cast in place (shared by `DataFrame.astype` and `DataFrame(..., dtype=...)`).
+    pub(crate) fn cast_columns(df: &mut DataFrame, targets: &[(usize, CastTarget)]) -> PyResult<()> {
+        let h = df.height();
+        let cast_bytes = targets.iter().fold(0u128, |sum, &(pos, target)| {
+            let to = target.target_dtype();
+            if df.columns()[pos].dtype() == to {
+                sum
+            } else {
+                sum.saturating_add(volas_core::dtype_storage_bytes(to, h))
+            }
+        });
+        volas_core::admit_bytes(h, cast_bytes, "cast frame bytes").map_err(pyerr)?;
+        let names = df.names().to_vec();
+        for &(pos, target) in targets {
+            let converted = target.cast(&df.columns()[pos])?;
+            df.set_column(&names[pos], converted).map_err(pyerr)?;
+        }
+        Ok(())
+    }
 
     /// The `n` extreme rows by `column` (ascending for nsmallest).
     fn extreme_rows(&self, df: &Fresh<'_>, n: usize, column: &str, ascending: bool) -> PyResult<PyDataFrame> {

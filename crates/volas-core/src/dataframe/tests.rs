@@ -392,7 +392,7 @@
         assert_eq!(meta(&df3).state_before_last.as_ref().map(|words| words.to_vec()), None);
         df3.set_computed_states("missing", None, None); // no-op
         // a column with no valid row carries no state
-        df3.invalidate_computed_on_write("x");
+        df3.invalidate_computed_on_write("x").unwrap();
         df3.set_computed_states("close", Some(vec![1.0]), Some(vec![0.0]));
         assert_eq!((meta(&df3).state.as_ref().map(|words| words.to_vec()), meta(&df3).state_before_last.as_ref().map(|words| words.to_vec())), (None, None));
     }
@@ -438,7 +438,7 @@
         assert_eq!(meta(&df).state.as_ref().map(|words| words.to_vec()), None);
         df.set_column("x", Column::f64(vec![0.0; 10])).unwrap();
         df.set_computed("x", std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
-        df.invalidate_computed_on_write("x");
+        df.invalidate_computed_on_write("x").unwrap();
         assert_eq!((meta(&df).state.as_ref().map(|words| words.to_vec()), meta(&df).state_before_last.as_ref().map(|words| words.to_vec())), (None, None));
     }
 
@@ -493,7 +493,7 @@
         assert!(df.update_computed_tail("close", 9, &Column::f64(vec![1.0, 2.0])).is_err());
         assert!(df.update_computed_value("close", 10, 1.0).is_err());
         assert!(df.update_computed_tail("close", usize::MAX, &Column::f64(vec![1.0])).is_err());
-        df.invalidate_computed_on_write("x"); // valid_rows 0
+        df.invalidate_computed_on_write("x").unwrap(); // valid_rows 0
         assert!(df.update_computed_value("close", 5, 1.0).is_err());
         assert!(df.column("close").unwrap().equals(&before));
         assert_eq!(meta(&df).valid_rows, 0);
@@ -805,7 +805,7 @@
         let len = crate::MAX_ROWS;
         let index = Index::new(None, IndexKind::Range { start: i64::MAX - (len as i64 - 1), len }).unwrap();
         let mut target = DataFrame::new(vec![], vec![], Some(index)).unwrap();
-        target.invalidate_computed_on_write("close");
+        target.invalidate_computed_on_write("close").unwrap();
         let before_stale = target.stale_by;
         let before_index = Arc::clone(target.index());
         let rows = DataFrame::new(vec![], vec![],

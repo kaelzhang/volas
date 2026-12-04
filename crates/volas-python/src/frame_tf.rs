@@ -419,7 +419,7 @@ impl TfState {
         let held = open.bars();
         let n = held.height();
         let (names, mut columns) = (after.names().to_vec(), Vec::new());
-        for name in &names {
+        let alloc_bytes = names.iter().try_fold(0u128, |sum, name| -> PyResult<u128> {
             let cell = after.column(name).map_err(pyerr)?;
             let dtype = cell.dtype();
             let op = self.cumulators.agg_for(name).as_combine_op();
@@ -429,6 +429,16 @@ impl TfState {
                     op.name()
                 ))));
             }
+            let bytes = match held.column(name) {
+                Ok(bars) if bars.dtype() == dtype => 0,
+                _ => volas_core::dtype_storage_bytes(dtype, n),
+            };
+            Ok(sum.saturating_add(bytes))
+        })?;
+        volas_core::admit_bytes(n, alloc_bytes, "open period bytes").map_err(pyerr)?;
+        for name in &names {
+            let cell = after.column(name).map_err(pyerr)?;
+            let dtype = cell.dtype();
             let Ok(bars) = held.column(name) else {
                 self.refold_next = true;
                 columns.push(Column::na_of(dtype, n));

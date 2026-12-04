@@ -59,7 +59,7 @@ fn append_of_a_nan_row() {
 #[test]
 fn append_by_name_pads_a_missing_column_with_nan() {
     let mut df = known_clean();
-    df.invalidate_computed_on_write("c"); // `c` becomes a data column
+    df.invalidate_computed_on_write("c").unwrap(); // `c` becomes a data column
     let only_c = DataFrame::new(vec!["c".into()], vec![Column::f64(vec![7.0])], None).unwrap();
     df.append(&only_c).unwrap(); // `x` is a plain column: padded with NA
     assert!(x(&df).has_nan());

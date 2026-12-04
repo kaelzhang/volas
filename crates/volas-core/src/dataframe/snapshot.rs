@@ -66,13 +66,18 @@ pub struct Continuation {
 
 impl DataFrame {
     /// This frame's continuation, as plain data (see the module docs).
-    pub fn continuation(&self) -> Continuation {
+    pub fn continuation(&self) -> Result<Continuation> {
         let lead = match &self.lead {
-            Some(lead) if lead.len() > 0 => self
-                .names
-                .iter()
-                .filter_map(|name| Some((name.clone(), lead.rows_of(name)?)))
-                .collect(),
+            Some(lead) if lead.len() > 0 => {
+                lead.admit_export(&self.names)?;
+                let mut out = Vec::new();
+                for name in self.names.iter() {
+                    if let Some(col) = lead.rows_of(name)? {
+                        out.push((name.clone(), col));
+                    }
+                }
+                out
+            }
             _ => Vec::new(),
         };
         // in column order, so the same frame always gives the same continuation
@@ -91,7 +96,7 @@ impl DataFrame {
                 lost: meta.lost.clone(),
             })
             .collect();
-        Continuation { origin: self.origin, stale_by_write: self.stale_by == STALE_BY_WRITE, lead, computed }
+        Ok(Continuation { origin: self.origin, stale_by_write: self.stale_by == STALE_BY_WRITE, lead, computed })
     }
 
     /// This frame — its columns and index as a serializer rebuilt them, no column cached
@@ -299,11 +304,11 @@ mod tests {
     #[test]
     fn a_continuation_restores_the_origin_lead_cursor_and_states() {
         let df = continued();
-        let carried = df.continuation();
+        let carried = df.continuation().unwrap();
         assert_eq!((carried.origin, carried.lead.len(), carried.computed.len()), (4, 1, 1));
         assert_eq!(carried.lead[0].1.len(), df.lead_rows());
         let back = rebuilt(&df).with_continuation(carried.clone(), |_| Ok((directive(), reach(2))), admit).unwrap();
-        assert_eq!(back.continuation(), carried);
+        assert_eq!(back.continuation().unwrap(), carried);
         assert_eq!((back.origin(), back.lead_rows()), (df.origin(), df.lead_rows()));
         assert!(back.is_computed("m") && !back.is_computed("x"));
         assert_eq!(back.computed_resume_state("m"), df.computed_resume_state("m"));
@@ -314,22 +319,22 @@ mod tests {
     fn a_stale_cursor_and_its_cause_are_carried() {
         let mut df = continued();
         df.set_column("x", Column::f64(vec![9.0; 4])).unwrap();
-        let carried = df.continuation();
+        let carried = df.continuation().unwrap();
         assert!(carried.stale_by_write);
         let back = rebuilt(&df).with_continuation(carried, |_| Ok((directive(), reach(2))), admit).unwrap();
         assert_eq!(back.stale_cause(), df.stale_cause());
         assert!(back.stale_cause().is_some());
         // a column that carries no state continues without one
-        let mut stateless = df.continuation();
+        let mut stateless = df.continuation().unwrap();
         (stateless.computed[0].state, stateless.computed[0].state_before_last) = (None, None);
         let back = rebuilt(&df).with_continuation(stateless.clone(), |_| Ok((directive(), reach(2))), admit).unwrap();
-        assert_eq!((back.continuation(), back.computed_resume_state("m")), (stateless, None));
+        assert_eq!((back.continuation().unwrap(), back.computed_resume_state("m")), (stateless, None));
     }
 
     #[test]
     fn a_continuation_of_another_frame_is_refused() {
         let df = continued();
-        let good = df.continuation();
+        let good = df.continuation().unwrap();
         let bind = |_: &str| Ok((directive(), reach(2)));
         let refused = |change: &dyn Fn(&mut Continuation)| {
             let mut bad = good.clone();
@@ -370,7 +375,7 @@ mod tests {
     /// `continued` with a checkpoint of its history up to `at` holding `raw` rows.
     fn with_checkpoint(at: usize, raw: Vec<(String, Column)>) -> Continuation {
         let raw_rows = raw.first().map_or(0, |(_, column)| column.len());
-        let mut carried = continued().continuation();
+        let mut carried = continued().continuation().unwrap();
         carried.computed[0].checkpoint = Some(Checkpoint::with_raw(at, raw_rows, raw));
         carried
     }
@@ -429,7 +434,7 @@ mod tests {
     #[test]
     fn a_lookback_past_every_row_is_never_warm() {
         let df = continued();
-        let mut carried = df.continuation();
+        let mut carried = df.continuation().unwrap();
         carried.computed[0].since = 3;
         let back = rebuilt(&df).with_continuation(carried, |_| Ok((directive(), reach(usize::MAX))), admit).unwrap();
         let (_, meta) = &back.computed_columns()[0];
@@ -440,7 +445,7 @@ mod tests {
     fn state_words_the_directive_does_not_admit_name_their_field() {
         let df = continued();
         let bind = |_: &str| Ok((directive(), reach(2)));
-        let mut carried = df.continuation();
+        let mut carried = df.continuation().unwrap();
         carried.computed[0].checkpoint = Some(Checkpoint::with_state(5, vec![3.0]));
         // the directive layer refuses words holding a 3, here
         let admits = |_: &Directive, carried: Carried<'_>| !matches!(carried, Carried::State(words) if words.contains(&3.0));
@@ -462,7 +467,7 @@ mod tests {
     fn lead_rows_their_column_cannot_follow_are_refused() {
         let df = continued();
         let bind = |_: &str| Ok((directive(), reach(2)));
-        let mut carried = df.continuation();
+        let mut carried = df.continuation().unwrap();
         let rows = carried.lead[0].1.len();
         carried.lead[0].1 = Column::str_with(vec!["a".to_string(); rows], crate::Validity::dense()).unwrap();
         let error = rebuilt(&df).with_continuation(carried.clone(), bind, admit).unwrap_err();
@@ -476,7 +481,7 @@ mod tests {
     fn checkpoint_and_lost_are_mutually_exclusive_and_checkpoint_admits_runs() {
         let df = continued();
         let bind = |_: &str| Ok((directive(), reach(2)));
-        let mut carried = df.continuation();
+        let mut carried = df.continuation().unwrap();
         carried.computed[0].checkpoint = Some(Checkpoint::with_state(5, vec![1.0]));
         carried.computed[0].lost = Some(VolasError::Value("gone".into()));
         let error = rebuilt(&df).with_continuation(carried.clone(), bind, admit).unwrap_err();
@@ -499,7 +504,7 @@ mod tests {
                 None,
             ).unwrap()
         };
-        let mut template = continued().continuation();
+        let mut template = continued().continuation().unwrap();
         let mut second = template.computed[0].clone();
         second.name = "n".into();
         template.computed.push(second);
@@ -560,7 +565,7 @@ mod tests {
         let df = continued();
         let bind = |_: &str| Ok((directive(), reach(2)));
         let read = |cp: Checkpoint| {
-            let mut carried = df.continuation();
+            let mut carried = df.continuation().unwrap();
             carried.computed[0].checkpoint = Some(cp);
             rebuilt(&df).with_continuation(carried, bind, admit)
         };

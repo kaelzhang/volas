@@ -43,17 +43,21 @@ impl PyDataFrame {
                      (for a pandas DataFrame use DataFrame.from_pandas)",
                 ));
             };
-            let (names, vcols) = match &columns {
+            let (idx_rows, idx_bytes, _) = match index {
+                Some(ix) => crate::frame_input::inspect_pyany_column(ix)?,
+                None => (0, 0, false),
+            };
+            let (names, raw_values) = match &columns {
                 None => {
                     let items = crate::sequence::dict_items(dict);
                     let mut names = Vec::with_capacity(items.len());
-                    let mut vcols = Vec::with_capacity(items.len());
+                    let mut values = Vec::with_capacity(items.len());
                     for entry in items {
                         let (k, v) = entry?;
                         names.push(k.extract::<String>()?);
-                        vcols.push(pyany_to_column(&v)?);
+                        values.push(v);
                     }
-                    (names, vcols)
+                    (names, values)
                 }
                 Some(cols) => {
                     // Snapshot the whole dict once in C before any lookup or conversion
@@ -69,16 +73,23 @@ impl PyDataFrame {
                             entries.entry(key).or_insert(v);
                         }
                     }
-                    let mut vcols = Vec::with_capacity(cols.len());
+                    let mut values = Vec::with_capacity(cols.len());
                     for name in cols {
                         let v = entries.get(name).ok_or_else(|| {
                             PyKeyError::new_err(format!("column \"{name}\" not found"))
                         })?;
-                        vcols.push(pyany_to_column(v)?);
+                        values.push(v.clone());
                     }
-                    (cols.clone(), vcols)
+                    (cols.clone(), values)
                 }
             };
+            let vcols = crate::frame_input::materialize_columns(
+                &raw_values,
+                idx_rows,
+                idx_bytes,
+                |v| crate::frame_input::inspect_pyany_column(v),
+                |v| pyany_to_column(v),
+            )?;
             // Fresh columns have no source to stage: the frame is built once, in
             // the place it is returned in.
             let df = DataFrame::new(names, vcols, None).map_err(pyerr)?;
@@ -382,17 +393,15 @@ impl PyDataFrame {
                 }
             }
         };
-        // `dtype=` casts every column through the same dtype owner as `astype`.
+        // `dtype=` casts every column through the same dtype and admission owner as `astype`.
         let df = match dtype {
             None => df,
             Some(dt_str) => {
                 let target = CastTarget::parse(dt_str)?;
                 // a new series: its data columns cast (a cached one is not carried)
                 let mut out = df.select(&df.data_names()).map_err(pyerr)?;
-                for name in out.names().to_vec() {
-                    let converted = target.cast(out.column(&name).map_err(pyerr)?)?;
-                    out.set_column(&name, converted).map_err(pyerr)?;
-                }
+                let targets: Vec<(usize, CastTarget)> = (0..out.width()).map(|pos| (pos, target)).collect();
+                Self::cast_columns(&mut out, &targets)?;
                 out
             }
         };
