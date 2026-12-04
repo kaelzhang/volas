@@ -170,9 +170,9 @@ impl<'a, 'py> CellScalar<'a, 'py> {
             },
             DType::Utf8 => {
                 let s = v
-                    .extract::<String>()
+                    .cast::<PyString>()
                     .map_err(|_| PyTypeError::new_err("expected a string"))?;
-                Ok(Column::str(vec![s]))
+                crate::sequence::repeated_str_column(s, 1)
             }
             DType::Datetime => Ok(Column::datetime(vec![self.datetime()?])),
         }
@@ -214,9 +214,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
                         "cannot compare a str column with a non-string scalar",
                     ));
                 }
-                Column::str(vec![self.value.extract::<String>()?])
-                    .repeat_first(n)
-                    .map_err(pyerr)
+                crate::sequence::repeated_str_column(self.value.cast::<PyString>()?, n)
             }
             DType::Datetime => Ok(Column::datetime(vec![self.datetime()?; n])),
             _ => {
@@ -289,7 +287,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         match scalar.source {
             Source::Float(x) => Ok(Some(Column::f64(vec![x]))),
             Source::Bool(b) => Ok(Some(Column::bool(vec![b]))),
-            Source::Text => Ok(Some(Column::str(vec![v.extract::<String>()?]))),
+            Source::Text => crate::sequence::repeated_str_column(v.cast::<PyString>()?, 1).map(Some),
             Source::Instant => Ok(Some(Column::datetime(vec![parse_ts(v)?]))),
             Source::MissingInstant => Ok(Some(Column::datetime(vec![NAT]))),
             Source::Missing => Ok(Some(Column::f64(vec![f64::NAN]))),
@@ -436,10 +434,9 @@ fn numpy_numeric_column(
 /// An integer element read during list-column inference: classifies Python `bool`
 /// and `np.bool_` as booleans before integer extraction so NumPy 2.x never emits
 /// a `DeprecationWarning` from `np.bool_.__index__`.
+#[derive(Clone, Copy)]
 #[repr(transparent)]
 pub(crate) struct ListInt(pub(crate) i64);
-
-impl crate::sequence::Held for ListInt {}
 
 impl<'py> FromPyObject<'_, 'py> for ListInt {
     type Error = PyErr;

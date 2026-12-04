@@ -319,7 +319,7 @@ pub(crate) fn loc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<A
     if let Ok(name) = sel.extract::<String>() {
         return Ok(AxisSel::One(pos_of(&name)?));
     }
-    if let Some(names) = applies(crate::sequence::sequence_items::<String>(sel, "column labels"))? {
+    if let Some(names) = applies(crate::sequence::string_items(sel, "column labels"))? {
         return Ok(AxisSel::Many(
             names.iter().map(|n| pos_of(n)).collect::<PyResult<_>>()?,
         ));

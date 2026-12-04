@@ -1,56 +1,23 @@
 //! Python sequences and dicts read into Rust: the one way this crate turns a sequence
-//! into a `Vec` (PyO3's own `Vec<T>` extraction is not used — see [`sequence_with`]),
-//! the one place a declared length meets memory ([`admit_cells`]), and the one snapshot
-//! reader for Python dicts ([`dict_items`]).
+//! into a `Vec` (PyO3's own `Vec<T>` extraction is not used — see [`sequence_with`]
+//! and [`string_items`]), the one place a declared length or aliased string sequence
+//! meets host physical memory ([`admit_cells`], [`string_items`],
+//! [`str_column_from_list`]), and the one snapshot reader for Python dicts
+//! ([`dict_items`]).
 
 use std::ops::ControlFlow;
 
 use pyo3::conversion::FromPyObjectOwned;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyBytes, PyDict, PySequence, PyString};
+use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PySequence, PyString, PyTuple};
 use pyo3::PyTypeInfo;
+use volas_core::{Column, StrBufferBuilder, Validity};
 
 /// The most items reserved before any is read past the first. A sequence's length is
 /// its own claim — a `range`, a lazy view or a class's `__len__` can declare far more
 /// items than any memory holds — so room past this grows with the items actually read.
 const INITIAL_ITEMS: usize = 1 << 12;
-
-/// What an item read out of a sequence holds past its slot in the vector: the text of
-/// a `String`, nothing for a number or a flag. Admission charges it with the slot, so
-/// the bytes admitted are the bytes held. A Python object is no such item: a sequence's
-/// items are converted as they are read, never kept as objects ([`sequence_with`]).
-pub(crate) trait Held {
-    /// The bytes held past the slot.
-    fn heap(&self) -> usize {
-        0
-    }
-}
-
-impl Held for bool {}
-impl Held for i64 {}
-impl Held for i32 {}
-impl Held for f64 {}
-impl Held for isize {}
-impl Held for usize {}
-
-impl Held for String {
-    fn heap(&self) -> usize {
-        self.capacity()
-    }
-}
-
-impl<T: Held> Held for Option<T> {
-    fn heap(&self) -> usize {
-        self.as_ref().map_or(0, Held::heap)
-    }
-}
-
-impl<A: Held, B: Held> Held for (A, B) {
-    fn heap(&self) -> usize {
-        self.0.heap() + self.1.heap()
-    }
-}
 
 /// The length `obj` declares, read as `operator.length_hint` reads it: a `len()`
 /// raising `TypeError` declares none (`None`); any other error (`range(2**64)`
@@ -85,15 +52,21 @@ pub(crate) fn admit_cells(count: Option<usize>, size: usize, storage: &'static s
 
 /// The cells of the sequence `v` as a Python list, their declared count admitted first
 /// ([`admit_cells`], a list slot each).
-pub(crate) fn listed<'py>(v: &Bound<'py, PyAny>) -> PyResult<Bound<'py, pyo3::types::PyList>> {
+pub(crate) fn listed<'py>(v: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyList>> {
     let storage = if v.is_instance_of::<numpy::PyUntypedArray>() { "NumPy values" } else { "column values" };
     admit_cells(declared_cells(v)?, LIST_SLOT, storage)?;
-    Ok(v.py().get_type::<pyo3::types::PyList>().call1((v,))?.cast_into()?)
+    Ok(v.py().get_type::<PyList>().call1((v,))?.cast_into()?)
 }
 
-/// The items of the Python sequence `obj`, each read as a `T` (`storage` names them in
-/// a refusal) — [`sequence_with`] converting each item by its own extraction.
-pub(crate) fn sequence_items<'py, T: FromPyObjectOwned<'py> + Held>(obj: &Bound<'py, PyAny>, storage: &'static str) -> PyResult<Vec<T>> {
+/// The items of the Python sequence `obj`, each read as a fixed-size `Copy` value `T`
+/// (`storage` names them in a refusal) — [`sequence_with`] converting each item by its
+/// own extraction. Heap-owning strings never go through single-pass extraction; use
+/// [`string_items`] or the `StrBuffer` column builders below so aliased UTF-8 bytes are
+/// summed and admitted before any copy.
+pub(crate) fn sequence_items<'py, T: FromPyObjectOwned<'py> + Copy>(
+    obj: &Bound<'py, PyAny>,
+    storage: &'static str,
+) -> PyResult<Vec<T>> {
     let read = |item: Bound<'py, PyAny>| Ok(ControlFlow::Continue(Some(item.extract::<T>().map_err(Into::into)?)));
     sequence_with(obj, storage, read).map(Option::unwrap_or_default)
 }
@@ -159,22 +132,20 @@ pub(crate) fn sequence_iter<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py,
     obj.try_iter()
 }
 
-/// The items of the Python sequence `obj` as `read` converts them, one at a time — no
-/// item is kept as a Python object — `storage` naming them in a refusal. `read` keeps
-/// an item (`Continue(Some)`), skips it (`Continue(None)`), or finds `obj` no sequence
-/// of what is read (`Break`: the result is `None`); its error propagates. Read like
-/// PyO3's `Vec<T>` extraction — a `str` is no sequence of characters, an object failing
-/// `PySequence_Check` is no sequence — but never trusting the declared length with
-/// memory:
+/// The items of the Python sequence `obj` as `read` converts them into fixed-size `Copy`
+/// values, one at a time — no item is kept as a Python object — `storage` naming them in
+/// a refusal. `read` keeps an item (`Continue(Some)`), skips it (`Continue(None)`), or
+/// finds `obj` no sequence of what is read (`Break`: the result is `None`); its error
+/// propagates. Read like PyO3's `Vec<T>` extraction — a `str` is no sequence of
+/// characters, an object failing `PySequence_Check` is no sequence — but never trusting
+/// the declared length with memory:
 /// - the first item is read before anything is reserved, so an object holding other
 ///   items than `T` is refused as no such sequence whatever length it declares;
-/// - a declared length ([`declared_len`]) whose items would exceed the host's physical
-///   memory — their slots, and what the first item holds ([`Held`]) — is refused with
-///   `MemoryError` before anything is reserved ([`volas_core::admit_bytes`]);
+/// - a declared length ([`declared_len`]) whose slots would exceed the host's physical
+///   memory is refused with `MemoryError` before anything is reserved;
 /// - room is reserved fallibly (`MemoryError`), at most [`INITIAL_ITEMS`] up front, and
-///   grows only with the items read; each growth, and each item holding memory, is
-///   admitted against the host again with everything the items read hold.
-pub(crate) fn sequence_with<'py, T: Held>(
+///   grows only with the items read, re-admitting on every growth.
+pub(crate) fn sequence_with<'py, T: Copy>(
     obj: &Bound<'py, PyAny>,
     storage: &'static str,
     mut read: impl FnMut(Bound<'py, PyAny>) -> PyResult<ControlFlow<(), Option<T>>>,
@@ -184,26 +155,244 @@ pub(crate) fn sequence_with<'py, T: Held>(
     let mut items = obj.try_iter()?;
     let Some(first) = items.next() else { return Ok(Some(Vec::new())) };
     let ControlFlow::Continue(first) = read(first?)? else { return Ok(None) };
-    let mut held = first.as_ref().map_or(0, Held::heap) as u128;
-    admit::<T>(declared, held, storage)?;
+    admit::<T>(declared, 0, storage)?;
     let mut values = Vec::new();
     grow(&mut values, declared.clamp(1, INITIAL_ITEMS), storage)?;
     values.extend(first);
     for item in items {
         let ControlFlow::Continue(item) = read(item?)? else { return Ok(None) };
         let Some(item) = item else { continue };
-        let heap = item.heap();
-        held += heap as u128;
-        let full = values.len() == values.capacity();
-        if full || heap != 0 {
-            admit::<T>(values.len() + 1, held, storage)?;
-        }
-        if full {
+        if values.len() == values.capacity() {
+            admit::<T>(values.len() + 1, 0, storage)?;
             grow(&mut values, 1, storage)?;
         }
         values.push(item);
     }
     Ok(Some(values))
+}
+
+/// Two-phase string sequence intake into `Vec<String>`: sums total UTF-8 bytes
+/// (counting aliased Python `str` objects per occurrence) and admits slots plus text
+/// against host physical memory before allocating or copying any string bytes.
+pub(crate) fn string_items(obj: &Bound<'_, PyAny>, storage: &'static str) -> PyResult<Vec<String>> {
+    if let Ok(list) = obj.cast_exact::<PyList>() {
+        return two_pass_strings(list.len(), storage, || list.iter());
+    }
+    if let Ok(tuple) = obj.cast_exact::<PyTuple>() {
+        return two_pass_strings(tuple.len(), storage, || tuple.iter());
+    }
+    sequence_check(obj)?;
+    let declared = declared_len(obj)?.unwrap_or(0);
+    let mut items = obj.try_iter()?;
+    let Some(first) = items.next() else {
+        return Ok(Vec::new());
+    };
+    let first = first?.cast_into::<PyString>()?;
+    let first_bytes = first.to_str()?.len() as u128;
+    admit::<String>(declared, first_bytes, storage)?;
+    if let Ok(array) = obj.cast::<numpy::PyUntypedArray>() {
+        use numpy::PyUntypedArrayMethods;
+        if array.len() > 1 && array.strides()[0] == 0 {
+            let total_text = first_bytes.saturating_mul(array.len() as u128);
+            admit::<String>(array.len(), total_text, storage)?;
+        }
+    }
+    let mut handles = Vec::new();
+    grow(&mut handles, declared.clamp(1, INITIAL_ITEMS), storage)?;
+    handles.push(first);
+    let mut held = first_bytes;
+    let slot_plus_handle = (std::mem::size_of::<String>() + std::mem::size_of::<Bound<'_, PyString>>()) as u128;
+    for item in items {
+        let s = item?.cast_into::<PyString>()?;
+        held = held.saturating_add(s.to_str()?.len() as u128);
+        let next = handles.len() + 1;
+        let bytes = (next as u128).saturating_mul(slot_plus_handle).saturating_add(held);
+        volas_core::admit_bytes(next, bytes, storage).map_err(crate::pyerr)?;
+        if handles.len() == handles.capacity() {
+            grow(&mut handles, 1, storage)?;
+        }
+        handles.push(s);
+    }
+    let mut out = Vec::new();
+    volas_core::reserve_row_storage(handles.len(), storage, |n| out.try_reserve_exact(n))
+        .map_err(crate::pyerr)?;
+    for s in handles {
+        out.push(try_owned_str(s.to_str()?, storage)?);
+    }
+    Ok(out)
+}
+
+/// Zero-handle two-pass string extraction over an exact `PyList` or `PyTuple`.
+fn two_pass_strings<'py, I: Iterator<Item = Bound<'py, PyAny>>>(
+    len: usize,
+    storage: &'static str,
+    iter: impl Fn() -> I,
+) -> PyResult<Vec<String>> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut held = 0u128;
+    for item in iter() {
+        let s = item.cast::<PyString>()?;
+        held = held.saturating_add(s.to_str()?.len() as u128);
+    }
+    admit::<String>(len, held, storage)?;
+    let mut out = Vec::new();
+    volas_core::reserve_row_storage(len, storage, |n| out.try_reserve_exact(n))
+        .map_err(crate::pyerr)?;
+    for item in iter() {
+        out.push(try_owned_str(item.cast::<PyString>()?.to_str()?, storage)?);
+    }
+    Ok(out)
+}
+
+/// Allocate an owned `String` fallibly for `text`.
+fn try_owned_str(text: &str, storage: &'static str) -> PyResult<String> {
+    let mut out = String::new();
+    volas_core::reserve_row_storage(text.len(), storage, |n| out.try_reserve_exact(n))
+        .map_err(crate::pyerr)?;
+    out.push_str(text);
+    Ok(out)
+}
+
+/// Exact physical byte footprint of a `len`-cell string column holding `data_bytes`
+/// of UTF-8 text and an optional validity bitmap.
+pub(crate) fn str_column_bytes(len: usize, data_bytes: u128, has_nulls: bool) -> u128 {
+    let offsets = ((len as u128) + 1) * std::mem::size_of::<i64>() as u128;
+    let validity = if has_nulls { (len as u128).div_ceil(64) * 8 } else { 0 };
+    offsets.saturating_add(data_bytes).saturating_add(validity)
+}
+
+/// Zero-copy scan of a Python `list` / `tuple` to compute its exact string-column
+/// footprint when every item is `str` or `None` (and at least one is `str`), counting
+/// aliased `str` objects per occurrence; returns `None` for any other element kind.
+pub(crate) fn inspect_str_iter_bytes<'py>(
+    len: usize,
+    items: impl Iterator<Item = Bound<'py, PyAny>>,
+) -> PyResult<Option<u128>> {
+    let mut data_bytes = 0u128;
+    let mut saw_str = false;
+    let mut has_nulls = false;
+    for item in items {
+        if item.is_none() {
+            has_nulls = true;
+            continue;
+        }
+        let Ok(s) = item.cast::<PyString>() else {
+            return Ok(None);
+        };
+        saw_str = true;
+        data_bytes = data_bytes.saturating_add(s.to_str()?.len() as u128);
+    }
+    Ok(saw_str.then(|| str_column_bytes(len, data_bytes, has_nulls)))
+}
+
+/// Admit a string column's total offset, UTF-8 payload and optional validity bytes
+/// against host physical memory, then reserve its [`StrBufferBuilder`] fallibly so the
+/// column's text is copied once.
+fn admit_str_column_builder(
+    len: usize,
+    data_bytes: u128,
+    has_nulls: bool,
+) -> PyResult<StrBufferBuilder> {
+    let total = str_column_bytes(len, data_bytes, has_nulls);
+    volas_core::admit_bytes(len, total, "str values").map_err(crate::pyerr)?;
+    StrBufferBuilder::try_with_total(len, data_bytes).map_err(crate::pyerr)
+}
+
+/// Build a dense UTF-8 [`Column`] from an exact `PyList` of `str` in one fallible
+/// `StrBuffer` copy after summing and admitting total UTF-8 bytes; returns `None` if
+/// any element is not a `str`.
+pub(crate) fn str_column_from_list(list: &Bound<'_, PyList>) -> PyResult<Option<Column>> {
+    let mut data_bytes = 0u128;
+    for item in list.iter() {
+        let Ok(s) = item.cast::<PyString>() else {
+            return Ok(None);
+        };
+        data_bytes = data_bytes.saturating_add(s.to_str()?.len() as u128);
+    }
+    let mut builder = admit_str_column_builder(list.len(), data_bytes, false)?;
+    for item in list.iter() {
+        builder.push(item.cast::<PyString>()?.to_str()?);
+    }
+    Column::from_str_buffer(builder.finish(), Validity::dense())
+        .map(Some)
+        .map_err(crate::pyerr)
+}
+
+/// Build a nullable UTF-8 [`Column`] from an exact `PyList` of `str | None` in one
+/// fallible `StrBuffer` copy after summing and admitting total UTF-8 + validity bytes;
+/// returns `None` if any non-`None` element is not a `str`.
+pub(crate) fn optional_str_column_from_list(list: &Bound<'_, PyList>) -> PyResult<Option<Column>> {
+    let mut data_bytes = 0u128;
+    for item in list.iter() {
+        if item.is_none() {
+            continue;
+        }
+        let Ok(s) = item.cast::<PyString>() else {
+            return Ok(None);
+        };
+        data_bytes = data_bytes.saturating_add(s.to_str()?.len() as u128);
+    }
+    let len = list.len();
+    let mut builder = admit_str_column_builder(len, data_bytes, true)?;
+    for item in list.iter() {
+        if item.is_none() {
+            builder.push("");
+        } else {
+            builder.push(item.cast::<PyString>()?.to_str()?);
+        }
+    }
+    let validity = Validity::try_from_valid_iter(len, list.iter().map(|item| !item.is_none()))
+        .map_err(crate::pyerr)?;
+    Column::from_str_buffer(builder.finish(), validity)
+        .map(Some)
+        .map_err(crate::pyerr)
+}
+
+/// Build a UTF-8 [`Column`] from a `PyList` and an equal-length missing mask (`masked[i]`
+/// true means missing), summing only unmasked UTF-8 bytes and building `StrBuffer` once.
+pub(crate) fn masked_str_column_from_list(
+    list: &Bound<'_, PyList>,
+    masked: &[bool],
+) -> PyResult<Column> {
+    let mut data_bytes = 0u128;
+    let mut has_nulls = false;
+    for (cell, &m) in list.iter().zip(masked) {
+        if m {
+            has_nulls = true;
+        } else {
+            let s = cell.cast::<PyString>()?;
+            data_bytes = data_bytes.saturating_add(s.to_str()?.len() as u128);
+        }
+    }
+    let len = list.len();
+    let mut builder = admit_str_column_builder(len, data_bytes, has_nulls)?;
+    for (cell, &m) in list.iter().zip(masked) {
+        if m {
+            builder.push("");
+        } else {
+            builder.push(cell.cast::<PyString>()?.to_str()?);
+        }
+    }
+    let validity = if has_nulls {
+        Validity::try_from_valid_iter(len, masked.iter().map(|&m| !m)).map_err(crate::pyerr)?
+    } else {
+        Validity::dense()
+    };
+    Column::from_str_buffer(builder.finish(), validity).map_err(crate::pyerr)
+}
+
+/// Build a dense `count`-row UTF-8 [`Column`] repeating `s`, admitting total offset +
+/// UTF-8 bytes before copying once into a fallibly reserved `StrBuffer`.
+pub(crate) fn repeated_str_column(s: &Bound<'_, PyString>, count: usize) -> PyResult<Column> {
+    let text = s.to_str()?;
+    let data_bytes = (text.len() as u128).saturating_mul(count as u128);
+    let mut builder = admit_str_column_builder(count, data_bytes, false)?;
+    for _ in 0..count {
+        builder.push(text);
+    }
+    Column::from_str_buffer(builder.finish(), Validity::dense()).map_err(crate::pyerr)
 }
 
 /// Admit `count` slots of `T` and the `held` bytes the items read hold past them.
@@ -217,15 +406,15 @@ fn grow<T>(values: &mut Vec<T>, additional: usize, storage: &'static str) -> PyR
     volas_core::reserve_row_storage(additional, storage, |n| values.try_reserve(n)).map_err(crate::pyerr)
 }
 
-/// [`sequence_items`] of the method argument `argument`, its error noted the way PyO3
+/// [`string_items`] of the method argument `argument`, its error noted the way PyO3
 /// notes an argument it could not extract (`while processing 'columns'`).
-pub(crate) fn argument_items<'py, T: FromPyObjectOwned<'py> + Held>(obj: &Bound<'py, PyAny>, argument: &str, storage: &'static str) -> PyResult<Vec<T>> {
-    noted(sequence_items(obj, storage), obj, argument)
+pub(crate) fn argument_strings(obj: &Bound<'_, PyAny>, argument: &str, storage: &'static str) -> PyResult<Vec<String>> {
+    noted(string_items(obj, storage), obj, argument)
 }
 
-/// [`sequence_with`] of the method argument `argument`, noted as [`argument_items`] notes
-/// it; `read` keeps or skips each item (it never finds the argument no such sequence).
-pub(crate) fn argument_with<'py, T: Held>(
+/// [`sequence_with`] of the method argument `argument`, noted as [`argument_strings`]
+/// notes it; `read` keeps or skips each item (it never finds the argument no such sequence).
+pub(crate) fn argument_with<'py, T: Copy>(
     obj: &Bound<'py, PyAny>,
     argument: &str,
     storage: &'static str,
@@ -240,9 +429,13 @@ fn noted<T>(read: PyResult<T>, obj: &Bound<'_, PyAny>, argument: &str) -> PyResu
     })
 }
 
-/// [`argument_items`] of an optional argument: `None` stays `None`.
-pub(crate) fn optional_argument_items<'py, T: FromPyObjectOwned<'py> + Held>(obj: Option<&Bound<'py, PyAny>>, argument: &str, storage: &'static str) -> PyResult<Option<Vec<T>>> {
-    obj.map(|obj| argument_items(obj, argument, storage)).transpose()
+/// [`argument_strings`] of an optional argument: `None` stays `None`.
+pub(crate) fn optional_argument_strings(
+    obj: Option<&Bound<'_, PyAny>>,
+    argument: &str,
+    storage: &'static str,
+) -> PyResult<Option<Vec<String>>> {
+    obj.map(|obj| argument_strings(obj, argument, storage)).transpose()
 }
 
 /// Iterate a single-instant snapshot of a Python `dict` as `(key, value)` pairs.

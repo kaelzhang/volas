@@ -9,7 +9,7 @@ use pyo3::types::{PyDict, PyList};
 use volas_core::{Column, ColumnView, DataFrame, Index, Tz, Validity};
 
 use crate::coerce::{expect_list, list_to_column, missing_flags};
-use crate::sequence::{admit_cells, declared_cells, Held, LIST_SLOT};
+use crate::sequence::{admit_cells, declared_cells, masked_str_column_from_list, LIST_SLOT};
 #[allow(unused_imports)]
 use crate::*;
 
@@ -224,23 +224,15 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>) -> PyRes
 
 /// Extract present items from a pandas `tolist()` `PyList`, writing `filler` at masked
 /// positions so missing cells are never converted, admitting storage against host memory.
-fn masked_list_items<'py, T: FromPyObjectOwned<'py> + Held>(
+fn masked_list_items<'py, T: FromPyObjectOwned<'py> + Copy>(
     list: &Bound<'py, PyList>,
     masked: &[bool],
     filler: impl Fn() -> T,
     storage: &'static str,
 ) -> PyResult<Vec<T>> {
     let mut out = volas_core::reserve_rows::<T>(list.len(), storage).map_err(pyerr)?;
-    let mut held = 0u128;
     for (cell, &m) in list.iter().zip(masked) {
-        let value = if m { filler() } else { cell.extract::<T>().map_err(Into::into)? };
-        let heap = value.heap();
-        if heap != 0 {
-            held += heap as u128;
-            let bytes = list.len() as u128 * std::mem::size_of::<T>() as u128 + held;
-            volas_core::admit_bytes(list.len(), bytes, storage).map_err(pyerr)?;
-        }
-        out.push(value);
+        out.push(if m { filler() } else { cell.extract::<T>().map_err(Into::into)? });
     }
     Ok(out)
 }
@@ -272,7 +264,7 @@ fn masked_pandas_column(
     } else if is_bool {
         Column::bool(masked_list_items(list, &masked, || false, "bool values")?)
     } else {
-        Column::str(masked_list_items(list, &masked, String::new, "str values")?)
+        return masked_str_column_from_list(list, &masked);
     };
     dense.with_missing_mask(&masked).map_err(pyerr)
 }

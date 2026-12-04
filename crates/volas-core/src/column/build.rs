@@ -99,8 +99,23 @@ impl Column {
 
     /// Build a `Str` column from optional cells (`None` is `volas.NA`).
     pub fn str_from_options(cells: impl IntoIterator<Item = Option<String>>) -> Column {
-        let (values, validity) = split_options(cells, String::new());
-        Column::str_masked(values, validity)
+        let cells = cells.into_iter();
+        let mut builder = crate::StrBufferBuilder::with_capacity(cells.size_hint().0);
+        let mut valid = Vec::with_capacity(cells.size_hint().0);
+        for cell in cells {
+            match cell {
+                Some(s) => {
+                    valid.push(true);
+                    builder.push(&s);
+                }
+                None => {
+                    valid.push(false);
+                    builder.push("");
+                }
+            }
+        }
+        let validity = Validity::from_valid_iter(valid.len(), valid);
+        Column { data: ColumnData::Str(builder.finish(), validity) }
     }
 
     /// This column with every cell where `missing[i]` holds made missing, in the

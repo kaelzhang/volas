@@ -11,8 +11,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyFloat, PyInt, PyList, PyRange, PyString, PyTuple};
 use volas_core::Column;
 
-use crate::coerce::{ndarray_method, numpy_ma};
-use crate::sequence::{declared_cells, declared_len, is_sequence};
+use crate::coerce::{ndarray_method, normalize_list_cell, numpy_ma};
+use crate::sequence::{declared_cells, declared_len, inspect_str_iter_bytes, is_sequence, str_column_bytes};
 use crate::{borrowed, pyerr, PySeries};
 
 /// Inspected input footprint before allocating column buffers.
@@ -64,6 +64,21 @@ fn sequence_min_bytes(len: usize, first: Option<&Bound<'_, PyAny>>) -> u128 {
     }
 }
 
+/// Exact footprint for a `PyList` / `PyTuple`, summing aliased string bytes when the
+/// elements are `str` / `None` and falling back to [`sequence_min_bytes`] otherwise.
+fn sequence_footprint<'py>(
+    len: usize,
+    first: Option<Bound<'py, PyAny>>,
+    items: impl Iterator<Item = Bound<'py, PyAny>>,
+) -> PyResult<InputFootprint> {
+    let bytes = if first.as_ref().is_some_and(|x| x.is_none() || x.is_instance_of::<PyString>()) {
+        inspect_str_iter_bytes(len, items)?.unwrap_or_else(|| sequence_min_bytes(len, first.as_ref()))
+    } else {
+        sequence_min_bytes(len, first.as_ref())
+    };
+    Ok(InputFootprint::owned(len, bytes))
+}
+
 /// Inspect an exact 1-D NumPy object array's first element via NumPy's own C `ndarray.item`.
 fn object_array_min_bytes(array: &Bound<'_, PyUntypedArray>, len: usize) -> PyResult<u128> {
     if len == 0 || !array.as_any().is_exact_instance_of::<PyUntypedArray>() {
@@ -71,6 +86,14 @@ fn object_array_min_bytes(array: &Bound<'_, PyUntypedArray>, len: usize) -> PyRe
     }
     let idx = 0usize.into_pyobject(array.py())?.into_any();
     let first = ndarray_method(array.as_any(), "item", &[idx], None)?;
+    if len > 1 && array.strides()[0] == 0 {
+        let cell = normalize_list_cell(&first)?.unwrap_or(first);
+        if let Ok(s) = cell.cast::<PyString>() {
+            let data_bytes = (s.to_str()?.len() as u128).saturating_mul(len as u128);
+            return Ok(str_column_bytes(len, data_bytes, false));
+        }
+        return Ok(sequence_min_bytes(len, Some(&cell)));
+    }
     Ok(sequence_min_bytes(len, Some(&first)))
 }
 
@@ -105,14 +128,10 @@ pub(crate) fn inspect_pyany_column(v: &Bound<'_, PyAny>) -> PyResult<InputFootpr
         });
     }
     if let Ok(list) = v.cast_exact::<PyList>() {
-        let len = list.len();
-        let first = list.get_item(0).ok();
-        return Ok(InputFootprint::owned(len, sequence_min_bytes(len, first.as_ref())));
+        return sequence_footprint(list.len(), list.get_item(0).ok(), list.iter());
     }
     if let Ok(tuple) = v.cast_exact::<PyTuple>() {
-        let len = tuple.len();
-        let first = tuple.get_item(0).ok();
-        return Ok(InputFootprint::owned(len, sequence_min_bytes(len, first.as_ref())));
+        return sequence_footprint(tuple.len(), tuple.get_item(0).ok(), tuple.iter());
     }
     if v.is_instance_of::<PyRange>() {
         let len = declared_len(v)?.unwrap_or(0);
