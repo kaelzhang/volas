@@ -28,6 +28,7 @@ fn admit_frame<'a>(df: Frame<'a>, node: &Ast) -> Result<Frame<'a>> {
 /// Booleans carry presence: a comparison with a
 /// missing operand is missing, and `~ & | ^` use Kleene logic.
 pub fn execute(df: &DataFrame, node: &Ast) -> Result<Column> {
+    crate::exec_resume::admit_execution(df.into(), node, 0)?;
     execute_node(admit_frame(df.into(), node)?, node.node())
 }
 

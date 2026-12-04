@@ -72,8 +72,8 @@ pub(crate) fn seal(df: Frame<'_>, node: &Ast, end: usize) -> Option<Vec<f64>> {
 
 /// Explicit anchor requests ask for checkpoints that can replace the prefix.
 /// Carry one seed bank through their boundaries instead of recreating it.
-pub(super) fn anchors(df: &DataFrame, node: &Ast, marks: &[usize]) -> Vec<volas_core::Checkpoint> {
-    let mut points: Vec<volas_core::Checkpoint> = Vec::with_capacity(marks.len());
+pub(super) fn anchors(df: &DataFrame, node: &Ast, marks: &[usize]) -> volas_core::Result<Vec<volas_core::Checkpoint>> {
+    let mut points: Vec<volas_core::Checkpoint> = volas_core::reserve_rows(marks.len(), "checkpoint anchors")?;
     for &end in marks {
         let state = points.last().and_then(|point| {
             let from = point.at + 1 - df.origin();
@@ -84,7 +84,7 @@ pub(super) fn anchors(df: &DataFrame, node: &Ast, marks: &[usize]) -> Vec<volas_
             points.push(point);
         }
     }
-    points
+    Ok(points)
 }
 
 /// A replay from a sealed boundary can shed its dormant stage seeds once the

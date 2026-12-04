@@ -266,17 +266,24 @@ pub(crate) fn replay_raw_anchors(
     last_row: usize,
     deferred: bool,
 ) -> Result<Option<(Checkpoint, Vec<Checkpoint>)>> {
-    let Some((joined, _)) = join_raw(df, node, cp, at + 1 - df.origin())? else { return Ok(None); };
+    let Some(end) = at.checked_add(1).and_then(|n| n.checked_sub(df.origin())) else { return Ok(None); };
+    let Some((joined, _)) = join_raw(df, node, cp, end)? else { return Ok(None); };
     if deferred {
+        super::states::admit_execution((&joined).into(), node, 0)?;
         let state = super::prefix::seal((&joined).into(), node, joined.height());
         return Ok(checkpoint(&joined, node, state, joined.height(), true).map(|pt| (pt, Vec::new())));
     }
     let spacing = volas_core::dataframe::ANCHOR_SPACING;
-    let first_anchor = ((cp.at + 1) / spacing + 1) * spacing - 1;
-    let marks: Vec<usize> = (first_anchor..last_row.min(at))
-        .step_by(spacing)
-        .map(|row| row + 1 - joined.origin())
-        .collect();
+    let Some(first_anchor) = cp.at.checked_add(1)
+        .and_then(|n| n.checked_div(spacing))
+        .and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_mul(spacing))
+        .map(|n| n - 1)
+    else { return Ok(None); };
+    let anchor_rows = (first_anchor..last_row.min(at)).step_by(spacing);
+    super::states::admit_execution((&joined).into(), node, anchor_rows.len())?;
+    let mut marks = volas_core::reserve_rows(anchor_rows.len(), "checkpoint marks")?;
+    marks.extend(anchor_rows.map(|row| row + 1 - joined.origin()));
     let Some((_, after, _, snapshots)) =
         propagate_memory(super::states::execute_marked((&joined).into(), node, &marks))?
     else { return Ok(None); };
@@ -678,5 +685,25 @@ mod tests {
         assert!(replay_raw_states(&empty_df, &ema_close, &no_col_cp, 4, true).unwrap().is_none());
         assert!(replay(&empty_df, &ema_close, &no_col_cp, 3, 0).unwrap().is_none());
         assert!(replay(&empty_df, &ema_close, &no_col_cp, 0, 0).unwrap().is_none());
+    }
+
+    #[test]
+    fn replay_raw_anchors_refuses_huge_zero_column_frames_before_allocating_marks() {
+        let huge_rows = (1usize << 53) - 10;
+        let tail = DataFrame::from_columns(Vec::new(), Vec::new(), huge_rows - 10)
+            .unwrap()
+            .with_origin(10)
+            .unwrap();
+        let raw_cp = Checkpoint::with_raw(9, 10, Vec::new());
+        let ema = crate::parse("ema:5@(1)").unwrap();
+        assert!(matches!(
+            replay_raw_anchors(&tail, &ema, &raw_cp, huge_rows - 2, huge_rows - 1, false),
+            Err(VolasError::Memory(_))
+        ));
+        let mavp = crate::parse("mavp:2,6,1@(1),(2)").unwrap();
+        assert!(matches!(
+            replay_raw_anchors(&tail, &mavp, &raw_cp, huge_rows - 2, huge_rows - 1, true),
+            Err(VolasError::Memory(_))
+        ));
     }
 }
