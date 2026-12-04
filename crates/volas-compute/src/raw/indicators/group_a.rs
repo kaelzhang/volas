@@ -7,7 +7,7 @@
 //! bit-exactly past a head-dropping slice (verified by `test/test_group_a_mutation.py`).
 
 use crate::missing;
-use crate::range::Total;
+use volas_numeric::scale::Total;
 use crate::guard::Slide;
 use crate::guard::state_after;
 use crate::raw::kernels;
@@ -41,10 +41,10 @@ pub fn pvt(close: &[f64], volume: &[f64]) -> Vec<f64> {
     pvt_totals(close, volume).0
 }
 
-/// PVT's batch pass and its total as of the last row ([`crate::range::totals`]).
+/// PVT's batch pass and its total as of the last row ([`volas_numeric::scale::totals`]).
 fn pvt_totals(close: &[f64], volume: &[f64]) -> (Vec<f64>, Total) {
     use volas_numeric::algebra::relative_change_rounded;
-    crate::range::totals(close.len(), 0.0, false, |i| relative_change_rounded(close[i], close[i - 1]) * volume[i],
+    volas_numeric::scale::totals(close.len(), 0.0, false, |i| relative_change_rounded(close[i], close[i - 1]) * volume[i],
         |acc, i| pvt_add(acc, close[i], close[i - 1], volume[i]))
 }
 
@@ -347,7 +347,7 @@ fn kst_weighted_sum([a, b, c, d]: [f64; 4]) -> f64 {
 #[inline(never)]
 fn kst_value_wide(close: &[f64], row: usize, legs: [f64; 4]) -> f64 {
     if legs.iter().all(|v| v.is_finite()) {
-        return crate::range::widened(legs, 1, kst_weighted_sum);
+        return volas_numeric::scale::widened(legs, 1, kst_weighted_sum);
     }
     use volas_numeric::quotient::QuotientSum;
     use volas_numeric::wide::Wide;
@@ -400,7 +400,7 @@ pub fn pvt_final_state(close: &[f64], volume: &[f64]) -> Option<Vec<f64>> {
 
 fn pvt_decode<const COMPLETE: bool>(state: &[f64]) -> Option<(Total, f64)> {
     if state.len() != Total::WORDS + 1 { return None; }
-    let acc = Total::from_state_unbounded(state)?;
+    let acc = Total::from_upper_state_in::<false>(state)?;
     let prev = state[2];
     if COMPLETE && !prev.is_finite() { return None; }
     Some((acc, prev))
@@ -527,7 +527,7 @@ pub fn pvt_resume_one(
     }
     let (mut acc, prev) = pvt_decode::<false>(state)?;
     pvt_add(&mut acc, close[row], prev, volume[row]);
-    acc.write_state(&[close[row]], next);
+    acc.write_state_with(&[close[row]], next);
     Some(acc.value())
 }
 
@@ -735,7 +735,7 @@ mod tests {
         assert!(mass_index_resume(&high, &low, 25, 10, &st, &mut Vec::new()).is_none());
         assert!(mass_index_resume(&high, &low, 0, 80, &st, &mut Vec::new()).is_none());
         let mut bad = st.clone();
-        bad[crate::range::Scaled::<2>::WORDS + 2] = 0.5; // the slide's count of non-finite rows is not a whole number
+        bad[volas_numeric::scale::ScaledState::<2>::WORDS + 2] = 0.5; // the slide's count of non-finite rows is not a whole number
         assert!(mass_index_resume(&high, &low, 25, 80, &bad, &mut Vec::new()).is_none());
     }
 

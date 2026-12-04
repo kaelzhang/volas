@@ -201,7 +201,7 @@ def _flat_run_bars(flat_rows):
 
 @pytest.mark.parametrize('directive', ['natr:2', 'kcw:2,2,1'])
 def test_long_flat_run_natr_and_kcw_match_across_batch_and_resume(directive):
-    """A 4000-bar zero-range run pushes ATR's DecayScale past 3584 bits; batch and resume stay bit-exact."""
+    """A 4000-bar zero-range run pushes ATR's binary scale past 3584 bits; batch and resume stay bit-exact."""
     data = _flat_run_bars(4000)
     assert_ratio(data, directive, {4003: 0.0})
 
@@ -291,7 +291,7 @@ def _exact_trix3(close):
 
 
 def test_kcw_signed_ema_and_cross_scale_paths():
-    # A negative EMA state must pass |ema| to DecayScale selection.
+    # A negative EMA state must pass |ema| to scale selection.
     neg = [-2.0**600] * 3 + [2.0**-1000, 1.0]
     neg_data = {'high': neg, 'low': neg, 'close': neg}
     assert_all_paths(neg_data, 'kcw:3,1,2', _exact_kcw(neg, neg, neg, 3, 1, 2), splits=(3, 4), exact_bits=True)

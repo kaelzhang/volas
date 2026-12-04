@@ -84,7 +84,7 @@ pub fn kdj_j(
 fn j_value(k: f64, d: f64) -> f64 {
     let project = |[k, d]: [f64; 2]| 3.0 * k - 2.0 * d;
     let value = project([k, d]);
-    if value.is_finite() { value } else { crate::range::widened([k, d], 1, project) }
+    if value.is_finite() { value } else { volas_numeric::scale::widened([k, d], 1, project) }
 }
 
 /// The KDJ line a resume emits: %K, %D, or %J (`3K - 2D`).

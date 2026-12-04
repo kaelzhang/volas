@@ -15,7 +15,7 @@
 // ADX averages DX with Wilder's average ([`smoothing::Wilder`]) — TA-Lib's arithmetic,
 // owned there.
 
-use crate::range::{self, Scaled};
+use volas_numeric::scale::ScaledState;
 use crate::raw::smoothing;
 
 /// The larger positive move wins. A tie admits neither move.
@@ -71,16 +71,16 @@ macro_rules! with_wilder_step {
 
 /// Wilder's running sum from its row-ordered seed through the steady recurrence.
 fn dm_fold<const LINE: usize>(
-    bars: [&[f64]; 2], period: usize, bounded: bool, row: impl FnMut(usize, Scaled<1>),
-) -> Option<Scaled<1>> {
+    bars: [&[f64]; 2], period: usize, bounded: bool, row: impl FnMut(usize, ScaledState<1>),
+) -> Option<ScaledState<1>> {
     if !crate::raw::indicators::same_len(&bars) { return None; }
     if bounded { dm_walk::<LINE, true>(bars, period, row) }
     else { dm_walk::<LINE, false>(bars, period, row) }
 }
 
 fn dm_walk<const LINE: usize, const BOUNDED: bool>(
-    bars: [&[f64]; 2], period: usize, mut row: impl FnMut(usize, Scaled<1>),
-) -> Option<Scaled<1>> {
+    bars: [&[f64]; 2], period: usize, mut row: impl FnMut(usize, ScaledState<1>),
+) -> Option<ScaledState<1>> {
     let n = bars[0].len();
     let seed = wilder_seed_bar(period).filter(|&s| s < n)?;
     if BOUNDED {
@@ -88,16 +88,16 @@ fn dm_walk<const LINE: usize, const BOUNDED: bool>(
         for i in 1..=seed {
             sum += dm_at::<true>(bars, i, 1.0)[LINE];
         }
-        row(seed, Scaled::plain([sum]));
+        row(seed, ScaledState::plain([sum]));
         with_wilder_step!(period, |step| {
             for i in seed + 1..n {
                 sum = step(sum, dm_at::<true>(bars, i, 1.0)[LINE]);
-                row(i, Scaled::plain([sum]));
+                row(i, ScaledState::plain([sum]));
             }
         });
-        return Some(Scaled::plain([sum]));
+        return Some(ScaledState::plain([sum]));
     }
-    let mut sum = Scaled::plain([0.0]);
+    let mut sum = ScaledState::plain([0.0]);
     for i in 1..=seed {
         sum.advance(|[s], scale| [s + dm_at::<false>(bars, i, scale)[LINE]]);
     }
@@ -113,11 +113,11 @@ fn dm_walk<const LINE: usize, const BOUNDED: bool>(
 
 #[inline(always)]
 fn dm_step<const LINE: usize>(
-    sum: &mut Scaled<1>, bars: [&[f64]; 2], i: usize, period: usize, step: impl Fn(f64, f64) -> f64,
+    sum: &mut ScaledState<1>, bars: [&[f64]; 2], i: usize, period: usize, step: impl Fn(f64, f64) -> f64,
 ) {
     if period == 1 {
         // The identity step reads only the current term, down to subnormal precision.
-        *sum = Scaled::plain([0.0]);
+        *sum = ScaledState::plain([0.0]);
     }
     sum.advance(|[prev], scale| [step(prev, dm_at::<false>(bars, i, scale)[LINE])]);
 }
@@ -185,22 +185,22 @@ pub(super) fn dx_val(sp: f64, sm: f64, st: f64, level: f64) -> Option<f64> {
 /// Keep the price guard in the same units as the carried TR, including its cap at 1.
 #[inline(always)]
 fn guard_level(level: f64, lowered: bool) -> f64 {
-    if lowered { range::lower(level.abs().min(1.0)) } else { level }
+    if lowered { volas_numeric::scale::lower(level.abs().min(1.0)) } else { level }
 }
 
 #[inline(always)]
-fn di_read<const LINE: usize>(sums: Scaled<3>, period: usize, level: f64) -> f64 {
+fn di_read<const LINE: usize>(sums: ScaledState<3>, period: usize, level: f64) -> f64 {
     sums.read_scale_free(|s, lowered| di_val(s[LINE], s[2], period, guard_level(level, lowered)))
 }
 
 #[inline(always)]
-fn dx_read(sums: Scaled<3>, level: f64) -> Option<f64> {
+fn dx_read(sums: ScaledState<3>, level: f64) -> Option<f64> {
     sums.read_scale_free(|[sp, sm, st], lowered| dx_val(sp, sm, st, guard_level(level, lowered)))
 }
 
 /// A guarded bar keeps the previous DX (zero on the first row).
 #[inline]
-fn dx_out(prev: f64, sums: Scaled<3>, level: f64) -> f64 {
+fn dx_out(prev: f64, sums: ScaledState<3>, level: f64) -> f64 {
     dx_read(sums, level).unwrap_or(prev)
 }
 
@@ -220,8 +220,8 @@ pub(super) fn adx_next(adx: f64, avg: smoothing::Wilder, dx: Option<f64>) -> f64
 /// the ordered sum of the first `period - 1` terms.
 fn dm_tr_fold(
     high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool,
-    row: impl FnMut(usize, Scaled<3>),
-) -> Option<Scaled<3>> {
+    row: impl FnMut(usize, ScaledState<3>),
+) -> Option<ScaledState<3>> {
     if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
     let bars = [high, low, close];
     if bounded { dm_tr_walk::<true>(bars, period, row) }
@@ -229,8 +229,8 @@ fn dm_tr_fold(
 }
 
 fn dm_tr_walk<const BOUNDED: bool>(
-    [high, low, close]: [&[f64]; 3], period: usize, mut row: impl FnMut(usize, Scaled<3>),
-) -> Option<Scaled<3>> {
+    [high, low, close]: [&[f64]; 3], period: usize, mut row: impl FnMut(usize, ScaledState<3>),
+) -> Option<ScaledState<3>> {
     let n = high.len();
     if period == 0 || period >= n {
         return None;
@@ -250,12 +250,12 @@ fn dm_tr_walk<const BOUNDED: bool>(
                 p = step(p, dp);
                 m = step(m, dm);
                 t = step(t, tr);
-                row(i, Scaled::plain([p, m, t]));
+                row(i, ScaledState::plain([p, m, t]));
             }
         });
-        return Some(Scaled::plain([p, m, t]));
+        return Some(ScaledState::plain([p, m, t]));
     }
-    let mut sums = Scaled::plain([0.0; 3]);
+    let mut sums = ScaledState::plain([0.0; 3]);
     for i in 1..period {
         sums.advance(|[p, m, t], scale| {
             let [dp, dm, tr] = dm_tr_at::<false>(bars, i, scale);
@@ -273,11 +273,11 @@ fn dm_tr_walk<const BOUNDED: bool>(
 
 #[inline(always)]
 fn dm_tr_step(
-    sums: &mut Scaled<3>, bars: [&[f64]; 3], i: usize, period: usize,
+    sums: &mut ScaledState<3>, bars: [&[f64]; 3], i: usize, period: usize,
     step: impl Fn(f64, f64) -> f64,
 ) {
     if period == 1 {
-        *sums = Scaled::plain([0.0; 3]);
+        *sums = ScaledState::plain([0.0; 3]);
     }
     sums.advance(|[p, m, t], scale| {
         let [dp, dm, tr] = dm_tr_at::<false>(bars, i, scale);
@@ -340,7 +340,7 @@ fn adx_fold(
     close: &[f64],
     period: usize,
     bounded: bool,
-    row: impl FnMut(usize, Scaled<3>, f64),
+    row: impl FnMut(usize, ScaledState<3>, f64),
 ) {
     if bounded {
         adx_walk::<true>([high, low, close], period, row);
@@ -352,7 +352,7 @@ fn adx_fold(
 fn adx_walk<const BOUNDED: bool>(
     bars: [&[f64]; 3],
     period: usize,
-    mut row: impl FnMut(usize, Scaled<3>, f64),
+    mut row: impl FnMut(usize, ScaledState<3>, f64),
 ) {
     // saturating: a first row past `usize` is one no series reaches
     let (pf, first) = (period as f64, period.saturating_mul(2).saturating_sub(1));

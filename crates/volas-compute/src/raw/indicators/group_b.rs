@@ -7,7 +7,7 @@
 use crate::missing;
 use volas_numeric::ieee::ratio_operands_need_tail_recovery;
 use volas_numeric::wide::{wide_mean, Wide};
-use crate::range::Total;
+use volas_numeric::scale::Total;
 use crate::raw::kernels;
 
 mod resume;
@@ -440,12 +440,12 @@ pub fn wad_with(high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> Vec<
     wad_totals(high, low, close, bounded).0
 }
 
-/// WAD's batch pass and its total as of the last row ([`crate::range::totals`]).
+/// WAD's batch pass and its total as of the last row ([`volas_numeric::scale::totals`]).
 fn wad_totals(high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> (Vec<f64>, Total) {
     let n = close.len();
     let (high, low) = (&high[..n], &low[..n]);
     let step = |i: usize| wad_step(high[i], low[i], close[i], close[i - 1]);
-    crate::range::totals(n, 0.0, bounded, step, |acc, i| {
+    volas_numeric::scale::totals(n, 0.0, bounded, step, |acc, i| {
         wad_add(acc, high[i], low[i], close[i], close[i - 1]);
     })
 }
@@ -491,7 +491,7 @@ pub fn wad_final_state(high: &[f64], low: &[f64], close: &[f64]) -> Option<Vec<f
 
 fn wad_decode<const COMPLETE: bool>(state: &[f64]) -> Option<(Total, f64)> {
     if state.len() != Total::WORDS + 1 { return None; }
-    let acc = Total::from_state_in::<COMPLETE>(state)?;
+    let acc = Total::from_upper_state_in::<COMPLETE>(state)?;
     let prev = state[2];
     if COMPLETE && !prev.is_finite() { return None; }
     Some((acc, prev))
@@ -740,8 +740,8 @@ impl Supertrend {
         [self.trend, self.upper, self.lower, self.close]
     }
 
-    fn from_state_in<const COMPLETE: bool>(state: &[f64]) -> Option<(Self, f64)> {
-        let &[trend, upper, lower, close, atr] = state else { return None };
+    fn from_state_in<const COMPLETE: bool>(state: &[f64]) -> Option<(Self, &[f64])> {
+        let (&[trend, upper, lower, close], atr) = state.split_first_chunk::<4>()?;
         let valid = matches!(trend, -1.0 | 1.0)
             && (!COMPLETE || (!upper.is_nan() && !lower.is_nan() && close.is_finite()))
             && super::Atr::from_state_in::<COMPLETE>(atr).is_some();
@@ -783,7 +783,7 @@ pub fn supertrend_final_state(
     if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
     let (line, atr) = supertrend_fold([high, low, close], period, mult, |_, _| {})?;
     let mut state = line.state().to_vec();
-    state.push(atr.0);
+    state.extend(atr.words());
     Some(state)
 }
 
@@ -794,13 +794,13 @@ pub fn supertrend_resume(
     want_direction: bool, from: usize, state: &[f64], out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     let (mut line, atr) = Supertrend::from_state_in::<false>(state)?;
-    let atr = super::atr_resume_project([high, low, close], period, from, &[atr], out, |row, atr| {
+    let atr = super::atr_resume_project([high, low, close], period, from, atr, out, |row, atr| {
         let mid = crate::range::midpoint(high[row], low[row]);
         line = line.step(mid, atr, mult, close[row]);
         line.value(want_direction)
     })?;
     let mut state = line.state().to_vec();
-    state.push(atr[0]);
+    state.extend(atr);
     Some(state)
 }
 
@@ -823,7 +823,7 @@ pub fn wad_resume_one(
     }
     let (mut acc, prev) = wad_decode::<false>(state)?;
     wad_add(&mut acc, high[row], low[row], close[row], prev);
-    acc.write_state(&[close[row]], next);
+    acc.write_state_with(&[close[row]], next);
     Some(acc.value())
 }
 
@@ -834,7 +834,7 @@ pub fn supertrend_resume_one(
     want_direction: bool, row: usize, state: &[f64], next: &mut [f64],
 ) -> Option<f64> {
     let (line, _) = Supertrend::from_state_in::<false>(state)?;
-    if next.len() != 5 {
+    if next.len() != 4 + super::ATR_WORDS {
         return None;
     }
     let atr = super::atr_resume_at([high, low, close], period, row, &state[4..], &mut next[4..])?;

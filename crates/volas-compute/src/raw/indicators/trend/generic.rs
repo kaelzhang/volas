@@ -121,7 +121,7 @@ pub fn percent_oscillator<const BOUNDED: bool>(fast: f64, slow: f64) -> f64 {
     }
     let difference = fast - slow;
     if !BOUNDED && difference.is_infinite() {
-        return crate::range::widened([fast, slow], 0, |[f, s]| (f - s) / s * 100.0);
+        return volas_numeric::scale::widened([fast, slow], 0, |[f, s]| (f - s) / s * 100.0);
     }
     difference / slow * 100.0
 }

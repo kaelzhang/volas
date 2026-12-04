@@ -55,7 +55,7 @@ fn supertrend_finite_infinite_bands_resume_in_both_domains() {
     let c = [1.0, 1.0, 1.0];
 
     let state = raw::supertrend_final_state(&h[..2], &l[..2], &c[..2], 1, 3.0).unwrap();
-    assert_eq!(state, vec![-1.0, f64::INFINITY, f64::NEG_INFINITY, 1.0, 1e308]);
+    assert_eq!(state, vec![-1.0, f64::INFINITY, f64::NEG_INFINITY, 1.0, 1e308, 0.0]);
     assert!(raw::supertrend_state_admits(&state));
 
     for want_direction in [false, true] {
@@ -76,7 +76,7 @@ fn supertrend_finite_infinite_bands_resume_in_both_domains() {
         assert_out_untouched(&empty, "raw supertrend empty");
         assert_bits(&same, &state, "raw supertrend empty state");
 
-        let mut step_next = vec![SENTINEL; 5];
+        let mut step_next = vec![SENTINEL; 6];
         let val = raw::supertrend_resume_one(&h, &l, &c, 1, 3.0, want_direction, 2, &state, &mut step_next)
             .expect("raw supertrend_resume_one");
         assert_bits_scalar(val, expected_bar2, "raw supertrend_resume_one");
@@ -89,7 +89,7 @@ fn supertrend_finite_infinite_bands_resume_in_both_domains() {
         assert_bits(&comp_out[1..], &full[2..], "complete supertrend_resume");
         assert_bits(&next_comp, &next_raw, "complete supertrend_resume next");
 
-        let mut comp_step_next = vec![SENTINEL; 5];
+        let mut comp_step_next = vec![SENTINEL; 6];
         let comp_val = complete::supertrend_resume_one(&h, &l, &c, 1, 3.0, want_direction, 2, &state, &mut comp_step_next)
             .expect("complete supertrend_resume_one");
         assert_bits_scalar(comp_val, expected_bar2, "complete supertrend_resume_one");
@@ -98,30 +98,30 @@ fn supertrend_finite_infinite_bands_resume_in_both_domains() {
 
     // Complete domain still refuses NaN bands and non-finite close; both domains refuse invalid trend/ATR.
     for bad_complete in [
-        [-1.0, f64::NAN, -1.0, 1.0, 1.0],
-        [-1.0, 2.0, f64::NAN, 1.0, 1.0],
-        [-1.0, 2.0, 1.0, f64::INFINITY, 1.0],
-        [-1.0, 2.0, 1.0, 1.0, f64::NAN],
+        [-1.0, f64::NAN, -1.0, 1.0, 1.0, 0.0],
+        [-1.0, 2.0, f64::NAN, 1.0, 1.0, 0.0],
+        [-1.0, 2.0, 1.0, f64::INFINITY, 1.0, 0.0],
+        [-1.0, 2.0, 1.0, 1.0, f64::NAN, 0.0],
     ] {
         assert!(!raw::supertrend_state_admits(&bad_complete));
         let mut out = vec![SENTINEL];
         assert!(complete::supertrend_resume(&h, &l, &c, 1, 3.0, false, 2, &bad_complete, &mut out).is_none());
         assert_out_untouched(&out, "complete supertrend refusal");
-        let mut next = vec![SENTINEL; 5];
+        let mut next = vec![SENTINEL; 6];
         assert!(complete::supertrend_resume_one(&h, &l, &c, 1, 3.0, false, 2, &bad_complete, &mut next).is_none());
         assert_next_untouched(&next, "complete supertrend step refusal");
     }
     for bad_both in [
-        [0.0, 2.0, 1.0, 1.0, 1.0],
-        [f64::NAN, 2.0, 1.0, 1.0, 1.0],
-        [-1.0, 2.0, 1.0, 1.0, -1.0],
-        [-1.0, 2.0, 1.0, 1.0, f64::INFINITY],
+        [0.0, 2.0, 1.0, 1.0, 1.0, 0.0],
+        [f64::NAN, 2.0, 1.0, 1.0, 1.0, 0.0],
+        [-1.0, 2.0, 1.0, 1.0, -1.0, 0.0],
+        [-1.0, 2.0, 1.0, 1.0, f64::INFINITY, 0.0],
     ] {
         assert!(!raw::supertrend_state_admits(&bad_both));
         let mut out = vec![SENTINEL];
         assert!(raw::supertrend_resume(&h, &l, &c, 1, 3.0, false, 2, &bad_both, &mut out).is_none());
         assert_out_untouched(&out, "raw supertrend refusal");
-        let mut next = vec![SENTINEL; 5];
+        let mut next = vec![SENTINEL; 6];
         assert!(raw::supertrend_resume_one(&h, &l, &c, 1, 3.0, false, 2, &bad_both, &mut next).is_none());
         assert_next_untouched(&next, "raw supertrend step refusal");
     }
@@ -136,7 +136,7 @@ fn supertrend_finite_infinite_bands_resume_in_both_domains() {
     let mut out = vec![SENTINEL];
     assert!(raw::supertrend_resume(&h_raw, &l_raw, &c_raw, 1, 3.0, false, 2, &raw_st, &mut out).is_some());
     assert_bits(&out[1..], &full_raw[2..], "raw supertrend NaN recovery");
-    let mut step_next = vec![SENTINEL; 5];
+    let mut step_next = vec![SENTINEL; 6];
     let v = raw::supertrend_resume_one(&h_raw, &l_raw, &c_raw, 1, 3.0, false, 2, &raw_st, &mut step_next).unwrap();
     assert_bits_scalar(v, full_raw[2], "raw supertrend_resume_one NaN recovery");
 }
@@ -380,15 +380,15 @@ fn volatility_family_raw_ieee_states_resume() {
         let mut out = vec![SENTINEL];
         let ns = raw::atr_resume(&h, &l, &c, period, from, &s, &mut out).unwrap();
         assert_bits(&out[1..], &full[from..], "raw atr_resume");
-        let mut next = [SENTINEL; 1];
+        let mut next = [SENTINEL; 2];
         assert_bits_scalar(raw::atr_resume_one(&h, &l, &c, period, from, &s, &mut next).unwrap(), full[from], "raw atr_resume_one");
         assert_bits(&next, &ns, "raw atr_resume_one next");
         assert!(complete::atr_resume(&h, &l, &c, period, from, &s, &mut vec![SENTINEL]).is_none());
-        assert!(complete::atr_resume_one(&h, &l, &c, period, from, &s, &mut [SENTINEL; 1]).is_none());
+        assert!(complete::atr_resume_one(&h, &l, &c, period, from, &s, &mut [SENTINEL; 2]).is_none());
         // Forged ±inf and unlowered negative ATR are refused even in raw mode.
         for forged in [f64::INFINITY, f64::NEG_INFINITY, -1.0] {
             let mut out = vec![SENTINEL];
-            assert!(raw::atr_resume(&h, &l, &c, period, from, &[forged], &mut out).is_none());
+            assert!(raw::atr_resume(&h, &l, &c, period, from, &[forged, 0.0], &mut out).is_none());
             assert_out_untouched(&out, "raw atr forged refusal");
         }
     }
@@ -429,7 +429,7 @@ fn volatility_family_raw_ieee_states_resume() {
     let mut out = vec![SENTINEL];
     let ns = raw::keltner_band_resume(&c, &h, &l, 1, 1, 2.0, true, from, &s, &mut out).unwrap();
     assert_bits(&out[1..], &full[from..], "raw keltner_band_resume");
-    let mut next = [SENTINEL; 2];
+    let mut next = [SENTINEL; 3];
     assert_bits_scalar(
         raw::keltner_band_resume_one(&c, &h, &l, 1, 1, 2.0, true, from, &s, &mut next).unwrap(),
         full[from],
@@ -437,7 +437,7 @@ fn volatility_family_raw_ieee_states_resume() {
     );
     assert_bits(&next, &ns, "raw keltner_band_resume_one next");
     assert!(complete::keltner_band_resume(&c, &h, &l, 1, 1, 2.0, true, from, &s, &mut vec![SENTINEL]).is_none());
-    assert!(raw::keltner_band_resume(&c, &h, &l, 1, 1, 2.0, true, from, &[1.0, f64::INFINITY], &mut vec![SENTINEL]).is_none());
+    assert!(raw::keltner_band_resume(&c, &h, &l, 1, 1, 2.0, true, from, &[1.0, f64::INFINITY, 0.0], &mut vec![SENTINEL]).is_none());
 }
 
 /// RSI, CMO, and StochRSI raw IEEE states resume bit-identically while still

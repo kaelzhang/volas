@@ -39,15 +39,14 @@ use volas_numeric::exact::Exact;
 use volas_numeric::wide::{wide_mean, Wide};
 
 pub(crate) mod amortized;
-mod carried;
-pub(crate) mod decay;
+#[cfg(test)]
+mod scale_tests;
 #[cfg(test)]
 pub(crate) mod work;
 #[cfg(test)]
 use volas_numeric::ieee::{shift, unbiased_exponent};
 
-use carried::LOWER;
-pub(crate) use carried::{Scaled, Total, lower, raise, totals, widened};
+use volas_numeric::scale::widened;
 
 /// Repair only windows that could not be read by the ordinary internal SMA.
 #[cold]

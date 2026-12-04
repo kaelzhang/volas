@@ -1,15 +1,15 @@
 //! True Strength Index: the signed and absolute momentum EMA cascades.
-use crate::range::{self, decay::{DecayScale, Magnitude, RatioState, near_decay}};
+use volas_numeric::scale::{ScalePower, Magnitude, ScaledState};
 use crate::raw::smoothing;
 
-type Averages = RatioState<4>;
-const STATE: usize = Averages::WORDS + 1;
+use volas_numeric::ieee::near_decay;
+const STATE: usize = ScaledState::<4>::WORDS + 1;
 
 fn momentum<const LOWERED: bool>(close: &[f64]) -> Vec<f64> {
     let mut out = Vec::with_capacity(close.len());
     if !close.is_empty() {
         out.push(f64::NAN);
-        let price = |x| if LOWERED { range::lower(x) } else { x };
+        let price = |x| if LOWERED { volas_numeric::scale::lower(x) } else { x };
         out.extend(close.windows(2).map(|p| price(p[1]) - price(p[0])));
     }
     out
@@ -34,7 +34,7 @@ fn cascades(momentum: &[f64], long: usize, short: usize) -> [Vec<f64>; 4] {
 fn percent(num: f64, den: f64) -> f64 {
     let product = 100.0 * num;
     if product.is_infinite() {
-        range::widened([num, den], 0, |[n, d]| 100.0 * n / d)
+        volas_numeric::scale::widened([num, den], 0, |[n, d]| 100.0 * n / d)
     } else {
         product / den
     }
@@ -81,7 +81,7 @@ pub fn tsi_final_state_with(close: &[f64], long: usize, short: usize, bounded: b
     }
     cascade_seed_end(&m, long, short)?;
     let words = stages.map(|line| line[m.len() - 1]);
-    Some(Averages::plain(words).state_with(&[*close.last()?]))
+    Some(ScaledState::<4>::plain(words).state_with(&[*close.last()?]))
 }
 
 fn cascade_seed_end(input: &[f64], first_period: usize, second_period: usize) -> Option<usize> {
@@ -107,12 +107,12 @@ fn wide_series(close: &[f64], long: usize, short: usize, plain: Vec<f64>) -> (Ve
     let warmup = &close[..seed];
     let mut averages = if has_overflow(warmup, &plain[..seed]) {
         let m = momentum::<true>(warmup);
-        Averages::lowered(cascades(&m, long, short).map(|stage| stage[seed - 1]))
+        ScaledState::<4>::scaled(cascades(&m, long, short).map(|stage| stage[seed - 1]), ScalePower::LOWERED)
     } else {
         let input = &plain[..seed];
-        let scale = DecayScale::PLAIN.for_step(Magnitude::ZERO, Magnitude::peak(input));
+        let scale = ScalePower::PLAIN.for_step(Magnitude::ZERO, Magnitude::peak(input));
         let momentum: Vec<_> = input.iter().map(|&x| scale.input(x)).collect();
-        Averages::scaled(cascades(&momentum, long, short).map(|stage| stage[seed - 1]), scale)
+        ScaledState::<4>::scaled(cascades(&momentum, long, short).map(|stage| stage[seed - 1]), scale)
     };
     let [_, n, _, d] = averages.words();
     out[seed - 1] = percent(n, d);
@@ -124,11 +124,11 @@ fn wide_series(close: &[f64], long: usize, short: usize, plain: Vec<f64>) -> (Ve
 }
 
 #[inline(always)]
-fn advance(averages: &mut Averages, [kl, ks]: [f64; 2], current: f64, prior: f64) -> f64 {
+fn advance(averages: &mut ScaledState<4>, [kl, ks]: [f64; 2], current: f64, prior: f64) -> f64 {
     if kl == 1.0 && ks == 1.0 {
-        *averages = Averages::plain([0.0; 4]);
+        *averages = ScaledState::<4>::plain([0.0; 4]);
     }
-    averages.advance(current - prior, || range::lower(current) - range::lower(prior), |words, change| {
+    averages.advance_decay(current - prior, || volas_numeric::scale::lower(current) - volas_numeric::scale::lower(prior), |words, change| {
         cascade_step(words, [kl, ks], change, smoothing::ema, smoothing::ema)
     });
     let [_, n, _, d] = averages.words();
@@ -172,7 +172,7 @@ pub fn tsi_resume_with(
             // row cannot witness it. Prove the differences and percent products
             // in range before using the independent-row loop.
             if prior.abs() <= INPUT_MAGNITUDE_LIMIT
-                && matches!(scale, 0.0 | 1.0)
+                && (scale == 0.0 || scale == ScalePower::LOWERED.encode())
                 && (bounded || volas_core::missing::input_fact(tail).is_bounded())
             {
                 return Some(resume_identity(tail, prior, out));
@@ -213,7 +213,7 @@ fn resume_identity(tail: &[f64], mut prior: f64, out: &mut Vec<f64>) -> Vec<f64>
         prior = current;
         100.0 * change / change.abs()
     }));
-    Averages::plain([change, change, change.abs(), change.abs()]).state_with(&[prior])
+    ScaledState::<4>::plain([change, change, change.abs(), change.abs()]).state_with(&[prior])
 }
 
 fn resume_plain<const BOUNDED: bool>(
@@ -223,7 +223,7 @@ fn resume_plain<const BOUNDED: bool>(
 ) -> Option<Vec<f64>> {
     let start = out.len();
     let mut peak = 0.0_f64;
-    for span in tail.chunks(DecayScale::SPAN) {
+    for span in tail.chunks(ScalePower::SPAN) {
         if !ordinary_span(span, prior, words) {
             out.truncate(start);
             return None;
@@ -239,7 +239,7 @@ fn resume_plain<const BOUNDED: bool>(
     // A non-finite value in a plain EMA cannot disappear. A percent product
     // can overflow and recover independently, so witness its peak separately.
     if BOUNDED || (peak.is_finite() && words.into_iter().all(f64::is_finite)) {
-        Some(Averages::plain(words).state_with(&[prior]))
+        Some(ScaledState::<4>::plain(words).state_with(&[prior]))
     } else {
         out.truncate(start);
         None
@@ -251,12 +251,12 @@ fn resume_plain<const BOUNDED: bool>(
 /// agree on sign, so the cascade cannot cancel one of those carried values.
 fn ordinary_span(tail: &[f64], prior: f64, words: [f64; 4]) -> bool {
     let mut changes = std::iter::once(&prior).chain(tail).zip(tail).map(|(&a, &b)| b - a);
-    if changes.clone().all(DecayScale::ordinary_input) {
+    if changes.clone().all(ScalePower::ordinary_input) {
         return true;
     }
     let same_sign = words[0] == 0.0 || words[1] == 0.0
         || words[0].is_sign_positive() == words[1].is_sign_positive();
-    same_sign && words.into_iter().all(|x| x == 0.0 || DecayScale::within_span(x.abs()))
+    same_sign && words.into_iter().all(|x| x == 0.0 || ScalePower::within_span(x.abs()))
         && changes.all(|x| x == 0.0)
 }
 
@@ -272,11 +272,11 @@ fn resume_scaled(tail: &[f64], factors: [f64; 2], state: &[f64; STATE], out: &mu
     Some(averages.state_with(&[prior]))
 }
 
-fn read_tsi_state_in<const COMPLETE: bool>(state: &[f64]) -> Option<(Averages, f64)> {
+fn read_tsi_state_in<const COMPLETE: bool>(state: &[f64]) -> Option<(ScaledState<4>, f64)> {
     if state.len() != STATE { return None; }
-    let averages = Averages::from_state_in::<COMPLETE>(state)?;
+    let averages = ScaledState::<4>::from_decay_state_in::<COMPLETE>(state)?;
     let [_, _, abs_inner, abs_outer] = averages.words();
-    let prior = state[Averages::WORDS];
+    let prior = state[ScaledState::<4>::WORDS];
     if abs_inner < 0.0 || abs_outer < 0.0 || (COMPLETE && !prior.is_finite()) {
         return None;
     }
@@ -293,7 +293,7 @@ pub fn tsi_resume_one(close: &[f64], long: usize, short: usize, row: usize, stat
     let (mut averages, prior) = read_tsi_state_in::<false>(state)?;
     let current = close[row];
     let value = advance(&mut averages, factors, current, prior);
-    averages.write_state(&[current], next);
+    averages.write_state_with(&[current], next);
     Some(value)
 }
 

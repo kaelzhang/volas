@@ -328,7 +328,7 @@ fn willr_value<const BANDED: bool>(highest: f64, lowest: f64, close: f64) -> f64
     } else {
         let distance = highest - close;
         if range.abs().max(distance.abs()) == f64::INFINITY {
-            crate::range::widened([highest, lowest, close], 0, |[h, l, c]| {
+            volas_numeric::scale::widened([highest, lowest, close], 0, |[h, l, c]| {
                 volas_numeric::algebra::ratio_product(-100.0, h - l, h - c)
             })
         } else {

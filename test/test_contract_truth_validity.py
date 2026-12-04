@@ -37,7 +37,7 @@ def test_logical_with_missing_numeric_cells_is_kleene():
     import volas_rs
 
     masked = volas_rs._unpickle({
-        "format": 1,
+        "format": 2,
         "type": "Series",
         "name": "a",
         "column": ("int64", np.array([7, 0], dtype=np.int64), np.array([False, True])),

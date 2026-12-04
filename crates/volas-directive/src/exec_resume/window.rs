@@ -316,18 +316,10 @@ pub(super) fn averages(name: &str, sub: Option<&str>, args: &[ArgValue]) -> Opti
     })
 }
 
-const COMPOSITE_SHIFT: i32 = 16;
-const COMPOSITE_SHIFT_WORD: f64 = COMPOSITE_SHIFT as f64;
-/// Lowered magnitude below which a recursive smoother safely returns to unit scale
-/// (`2^996` lowered = `2^1012` plain, 4096x below `f64::MAX`).
-const BACK_COMPOSITE: f64 = f64::from_bits((1023 + 996) << 52);
-
-/// Trailing wide-recovery words carried after a composite's smoother state:
-/// a finite smoother keeps one lowered word per window slot alongside its unit-scale ring;
-/// a recursive smoother keeps one scale word (`0` unit scale, `COMPOSITE_SHIFT` lowered).
+/// Trailing recovery words for a composite's finite window or recursive state.
 pub(super) fn composite_smooth_extra(smooth: MaStage) -> usize {
     let reach = smooth.reach();
-    if reach > 0 { reach } else { 1 }
+    if reach > 0 { reach } else { smooth.recursive_scale_words() }
 }
 
 /// The length of a composite command's state.
@@ -438,7 +430,14 @@ fn composite_step(
             if smooth.reach() > 0 {
                 step_finite_smooth(&a, smooth, n_fast, n_slow, f, s, hist, row, prev_rest, n_rest)?
             } else {
-                step_recursive_smooth(&a, smooth, n_fast, n_slow, f, s, hist, row, prev_rest, n_rest)?
+                let len = smooth.chained_len();
+                let (prev_smooth, prev_scale) = prev_rest.split_at(len);
+                let (n_smooth, n_scale) = n_rest.split_at_mut(len);
+                let line = ((f.is_nan() || s.is_nan()) || (f.is_finite() && s.is_finite())).then_some(f - s);
+                return smooth.step_recursive_line(
+                    row, line, || composite_wide_diff(a.fast, a.slow, n_fast, n_slow, f, s),
+                    hist, prev_smooth, prev_scale, n_smooth, n_scale,
+                );
             }
         }
     })
@@ -470,7 +469,7 @@ fn step_finite_smooth(
     {
         let w = composite_wide_diff(a.fast, a.slow, n_fast, n_slow, f, s)?;
         let val = w.value();
-        let ww = if val.is_infinite() { w.at(COMPOSITE_SHIFT as i64) } else { 0.0 };
+        let ww = if val.is_infinite() { w.at(-i64::from(volas_numeric::scale::ScalePower::LOWERED.exponent())) } else { 0.0 };
         (val, ww, Some(w))
     } else {
         (f - s, 0.0, None)
@@ -482,7 +481,7 @@ fn step_finite_smooth(
     n_wide[reach - 1] = wide_word;
     let n_ring = &n_smooth[smooth.state_len()..];
     if signal.is_nan() && row + 1 >= reach && n_ring.iter().any(|x| x.is_infinite()) {
-        if let Some(sig_wide) = smooth.wide_finite_mean(n_ring, n_wide, COMPOSITE_SHIFT) {
+        if let Some(sig_wide) = smooth.wide_finite_mean(n_ring, n_wide, -volas_numeric::scale::ScalePower::LOWERED.exponent()) {
             return Some(if hist {
                 let lw = line_wide.unwrap_or_else(|| volas_numeric::wide::Wide::of(line));
                 lw.combine(sig_wide, |l, sig| l - sig).value()
@@ -492,64 +491,6 @@ fn step_finite_smooth(
         }
     }
     Some(if hist { line - signal } else { signal })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn step_recursive_smooth(
-    a: &Averages,
-    smooth: MaStage,
-    n_fast: &[f64],
-    n_slow: &[f64],
-    f: f64,
-    s: f64,
-    hist: bool,
-    row: usize,
-    prev_rest: &[f64],
-    n_rest: &mut [f64],
-) -> Option<f64> {
-    let lsmooth = smooth.chained_len();
-    let (prev_smooth, prev_scale) = prev_rest.split_at(lsmooth);
-    let lowered = match prev_scale[0] {
-        0.0 => false,
-        COMPOSITE_SHIFT_WORD => true,
-        _ => return None,
-    };
-    let (n_smooth, n_scale) = n_rest.split_at_mut(lsmooth);
-    if !lowered {
-        let line = f - s;
-        if (f.is_nan() || s.is_nan()) || (!f.is_infinite() && !s.is_infinite() && line.is_finite()) {
-            let signal = smooth.step_chained(row, line, prev_smooth, n_smooth)?;
-            if !(hist && signal.is_infinite() && line.is_finite()) {
-                n_scale[0] = 0.0;
-                return Some(if hist { line - signal } else { signal });
-            }
-        }
-        let scaled_prev = smooth.scale_chained_state(prev_smooth, -COMPOSITE_SHIFT)?;
-        let line_s = composite_wide_diff(a.fast, a.slow, n_fast, n_slow, f, s)?
-            .at(COMPOSITE_SHIFT as i64);
-        let sig_s = smooth.step_chained(row, line_s, &scaled_prev, n_smooth)?;
-        finish_lowered_recursive(smooth, n_smooth, n_scale);
-        Some(volas_numeric::ieee::shift(if hist { line_s - sig_s } else { sig_s }, COMPOSITE_SHIFT))
-    } else {
-        let line_s = composite_wide_diff(a.fast, a.slow, n_fast, n_slow, f, s)?
-            .at(COMPOSITE_SHIFT as i64);
-        let sig_s = smooth.step_chained(row, line_s, prev_smooth, n_smooth)?;
-        finish_lowered_recursive(smooth, n_smooth, n_scale);
-        Some(volas_numeric::ieee::shift(if hist { line_s - sig_s } else { sig_s }, COMPOSITE_SHIFT))
-    }
-}
-
-fn finish_lowered_recursive(smooth: MaStage, n_smooth: &mut [f64], n_scale: &mut [f64]) {
-    if let Some(raised) = smooth
-        .recursive_within_magnitude(n_smooth, BACK_COMPOSITE)
-        .then(|| smooth.scale_chained_state(n_smooth, COMPOSITE_SHIFT))
-        .flatten()
-    {
-        n_smooth.copy_from_slice(&raised);
-        n_scale[0] = 0.0;
-    } else {
-        n_scale[0] = COMPOSITE_SHIFT_WORD;
-    }
 }
 
 pub(super) fn recursive_ppo(name: &str, args: &[ArgValue]) -> Option<ind::RecursivePpo> {
@@ -582,7 +523,7 @@ pub(super) fn composite_admits(name: &str, sub: Option<&str>, args: &[ArgValue],
                 && if s.reach() > 0 {
                     admits_wide_ring(&smooth_state[s.state_len()..], tail)
                 } else {
-                    matches!(tail[0], 0.0 | COMPOSITE_SHIFT_WORD)
+                    s.admits_recursive_scale(smooth_state, tail)
                 }
         })
 }

@@ -67,7 +67,7 @@ fn dema_pass_with<const TESTED: bool, const IDENTITY: bool, S: crate::pass::Stat
 /// DEMA's combine `2·e1 − e2` of its two stages, the one owner of it for the full
 /// computation and the resumes; a combine of finite stages that overflows although the
 /// result is a number is formed from the stages scaled into range
-/// ([`crate::range::widened`]).
+/// ([`volas_numeric::scale::widened`]).
 #[inline(always)]
 fn dema_of(e1: f64, e2: f64) -> f64 {
     let value = 2.0 * e1 - e2;
@@ -77,7 +77,7 @@ fn dema_of(e1: f64, e2: f64) -> f64 {
 #[cold]
 #[inline(never)]
 fn dema_wide(e1: f64, e2: f64) -> f64 {
-    crate::range::widened([e1, e2], 1, |[e1, e2]| 2.0 * e1 - e2)
+    volas_numeric::scale::widened([e1, e2], 1, |[e1, e2]| 2.0 * e1 - e2)
 }
 
 /// TEMA's combine `3·e1 − 3·e2 + e3` of its three stages (see [`dema_of`]).
@@ -90,7 +90,7 @@ fn tema_of(e1: f64, e2: f64, e3: f64) -> f64 {
 #[cold]
 #[inline(never)]
 fn tema_wide(e1: f64, e2: f64, e3: f64) -> f64 {
-    crate::range::widened([e1, e2, e3], 1, |[e1, e2, e3]| 3.0 * e1 - 3.0 * e2 + e3)
+    volas_numeric::scale::widened([e1, e2, e3], 1, |[e1, e2, e3]| 3.0 * e1 - 3.0 * e2 + e3)
 }
 
 #[cold]
@@ -358,7 +358,7 @@ impl T3 {
     #[inline(never)]
     fn wide(&self, stages: [f64; 4]) -> f64 {
         let [c1, c2, c3, c4] = self.c;
-        crate::range::widened(stages, 1, |[e3, e4, e5, e6]| c1 * e6 + c2 * e5 + c3 * e4 + c4 * e3)
+        volas_numeric::scale::widened(stages, 1, |[e3, e4, e5, e6]| c1 * e6 + c2 * e5 + c3 * e4 + c4 * e3)
     }
 }
 

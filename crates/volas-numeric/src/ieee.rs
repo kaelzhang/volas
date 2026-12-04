@@ -25,7 +25,7 @@ pub const MOMENT_LOW: f64 = f64::from_bits((1023 - 240) << 52);
 pub const MOMENT_HIGH: f64 = f64::from_bits((1023 + 240) << 52);
 
 /// Threshold (`2^-900`) below which recursive decay approaches subnormal underflow.
-const DECAY_EDGE: f64 = f64::from_bits((1023 - 900) << 52);
+pub(crate) const DECAY_EDGE: f64 = f64::from_bits((1023 - 900) << 52);
 
 /// `a + b` as its rounded value and its exact rounding error (Knuth's TwoSum).
 #[inline(always)]
@@ -249,7 +249,13 @@ pub fn is_moment_safe(m2: f64) -> bool {
 /// Whether finite nonzero `|x|` has fallen below the recursive decay floor (`2^-900`).
 #[inline(always)]
 pub fn near_decay(x: f64) -> bool {
-    x.abs().to_bits().wrapping_sub(1) < DECAY_EDGE.to_bits() - 1
+    below_floor(x, DECAY_EDGE)
+}
+
+/// Test a nonzero magnitude against a finite positive floor.
+#[inline(always)]
+pub fn below_floor(x: f64, floor: f64) -> bool {
+    x.abs().to_bits().wrapping_sub(1) < floor.to_bits() - 1
 }
 
 /// Whether a finite ratio numerator or denominator lies in the low-tail risk zone

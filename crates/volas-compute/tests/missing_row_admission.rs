@@ -219,10 +219,10 @@ fn step_over_and_window_count_bounds_reject_malformed_states() {
     assert!(comp::efi_resume_one(&data, &data, 3, 3, &[f64::NAN, 0.0, 10.0], &mut [0.0; 3]).is_none());
     assert!(comp::asi_resume(&data, &data, &data, &data, 3.0, 3, &[10.0, 0.0, f64::INFINITY, 10.0], &mut Vec::new()).is_none());
     assert!(comp::asi_resume_one(&data, &data, &data, &data, 3.0, 3, &[10.0, 0.0, 10.0, f64::NAN], &mut [0.0; 4]).is_none());
-    assert!(comp::keltner_band_resume(&data, &data, &data, 3, 3, 2.0, true, 3, &[f64::NAN, 1.0], &mut Vec::new()).is_none());
-    assert!(comp::keltner_band_resume_one(&data, &data, &data, 3, 3, 2.0, true, 3, &[f64::INFINITY, 1.0], &mut [0.0; 2]).is_none());
-    assert!(ind::supertrend_resume(&data, &data, &data, 3, 2.0, true, 3, &[0.0, 12.0, 8.0, 10.0, 1.0], &mut Vec::new()).is_none());
-    assert!(comp::supertrend_resume_one(&data, &data, &data, 3, 2.0, false, 3, &[1.0, f64::NAN, 8.0, 10.0, 1.0], &mut [0.0; 5]).is_none());
+    assert!(comp::keltner_band_resume(&data, &data, &data, 3, 3, 2.0, true, 3, &[f64::NAN, 1.0, 0.0], &mut Vec::new()).is_none());
+    assert!(comp::keltner_band_resume_one(&data, &data, &data, 3, 3, 2.0, true, 3, &[f64::INFINITY, 1.0, 0.0], &mut [0.0; 3]).is_none());
+    assert!(ind::supertrend_resume(&data, &data, &data, 3, 2.0, true, 3, &[0.0, 12.0, 8.0, 10.0, 1.0, 0.0], &mut Vec::new()).is_none());
+    assert!(comp::supertrend_resume_one(&data, &data, &data, 3, 2.0, false, 3, &[1.0, f64::NAN, 8.0, 10.0, 1.0, 0.0], &mut [0.0; 6]).is_none());
     assert!(ind::tsi_resume(&data, 3, 2, 3, &[1.0, 1.0, -1.0, 1.0, 0.0, 10.0], &mut Vec::new()).is_none());
     assert!(comp::tsi_resume_one(&data, 3, 2, 3, &[1.0, 1.0, 1.0, 1.0, 0.0, f64::INFINITY], &mut [0.0; 6]).is_none());
     assert!(comp::trix_resume(&data, 3, 3, &[1.0, f64::NAN, 1.0, 0.0], &mut Vec::new()).is_none());

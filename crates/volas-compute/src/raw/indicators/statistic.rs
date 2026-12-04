@@ -945,7 +945,7 @@ fn linreg_point(m: f64, b: f64, x: f64) -> f64 {
 #[cold]
 #[inline(never)]
 fn linreg_point_wide(m: f64, b: f64, x: f64) -> f64 {
-    crate::range::widened([m, b], 1, |[m, b]| b + m * x)
+    volas_numeric::scale::widened([m, b], 1, |[m, b]| b + m * x)
 }
 
 /// Linear-regression batch pass with the same fit and terminal-state publication.

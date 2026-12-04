@@ -1,7 +1,8 @@
 //! TRIX keeps the three EMA stages in the units of their rate of change.
 
+use volas_numeric::ieee::near_decay;
 use std::num::NonZeroUsize;
-use crate::range::decay::{DecayScale, Magnitude, near_decay};
+use volas_numeric::scale::{ScalePower, Magnitude};
 use crate::raw::kernels;
 use super::{roc_internal_value, roc_with};
 
@@ -32,7 +33,7 @@ pub fn trix_final_state(close: &[f64], period: usize) -> Option<Vec<f64>> {
         }
         state?
     };
-    Some(Trix { ema: e, scale: DecayScale::PLAIN }.words().to_vec())
+    Some(Trix { ema: e, scale: ScalePower::PLAIN }.words().to_vec())
 }
 
 #[cold]
@@ -43,7 +44,7 @@ fn wide_series(close: &[f64], period: usize) -> (Vec<f64>, Option<Vec<f64>>) {
     let lead = close.iter().take_while(|x| x.is_nan()).count();
     let end = lead.saturating_add(3_usize.saturating_mul(period.get() - 1)).saturating_add(1);
     let Some(seed) = close.get(..end) else { return (out, None); };
-    let scale = DecayScale::PLAIN.for_step(Magnitude::ZERO, Magnitude::peak(seed));
+    let scale = ScalePower::PLAIN.for_step(Magnitude::ZERO, Magnitude::peak(seed));
     let scaled: Vec<_> = seed.iter().map(|&x| scale.input(x)).collect();
     let Some(ema) = kernels::ema_cascade_final(&scaled, period.get()) else { return (out, None); };
     let mut trix = Trix { ema, scale };
@@ -55,19 +56,20 @@ fn wide_series(close: &[f64], period: usize) -> (Vec<f64>, Option<Vec<f64>>) {
 
 struct Trix {
     ema: [f64; 3],
-    scale: DecayScale,
+    scale: ScalePower,
 }
 
 impl Trix {
     fn read_in<const COMPLETE: bool>(state: &[f64]) -> Option<Self> {
         let &[a, b, c, scale] = state else { return None; };
         if COMPLETE && (!a.is_finite() || !b.is_finite() || !c.is_finite()) { return None; }
-        Some(Self { ema: [a, b, c], scale: DecayScale::decode(scale)? })
+        let scale = ScalePower::decode(scale)?;
+        scale.is_decay().then_some(Self { ema: [a, b, c], scale })
     }
 
     fn words(&self) -> [f64; WORDS] {
         let [a, b, c] = self.ema;
-        [a, b, c, self.scale.word()]
+        [a, b, c, self.scale.encode()]
     }
 
     #[inline]
@@ -87,13 +89,13 @@ impl Trix {
 
     #[cold]
     #[inline(never)]
-    fn step_rescaled(&mut self, old_scale: DecayScale, prior: f64, input: f64, period: NonZeroUsize) -> f64 {
+    fn step_rescaled(&mut self, old_scale: ScalePower, prior: f64, input: f64, period: NonZeroUsize) -> f64 {
         self.ema = self.ema.map(|value| self.scale.convert(value, old_scale));
         kernels::ema_cascade_step(&mut self.ema, self.scale.input(input), period);
         if prior == 0.0 {
             roc_internal_value(self.ema[2], 0.0)
         } else {
-            let quotient = (self.scale.wide(self.ema[2]) / old_scale.wide(prior)).value();
+            let quotient = (self.scale.to_wide(self.ema[2]) / old_scale.to_wide(prior)).value();
             roc_internal_value(quotient, 1.0)
         }
     }
@@ -107,8 +109,8 @@ pub fn trix_resume(
     let tail = close.get(from..)?;
     let mut trix = Trix::read_in::<false>(state)?;
     out.reserve(tail.len());
-    if trix.scale == DecayScale::PLAIN
-        && (period.get() == 1 || tail.iter().copied().all(DecayScale::ordinary_input))
+    if trix.scale == ScalePower::PLAIN
+        && (period.get() == 1 || tail.iter().copied().all(ScalePower::ordinary_input))
     {
         for &input in tail {
             let prior = trix.ema[2];

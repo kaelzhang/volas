@@ -1,11 +1,12 @@
 //! The Mass Index EMA9 cascade and its rolling ratio, including live state.
 
+use volas_numeric::ieee::near_decay;
 use crate::guard::{Slide, state_after};
-use crate::range::{self, decay::{DecayScale, Magnitude, RatioState, near_decay}};
+use volas_numeric::scale::{ScalePower, Magnitude, ScaledState};
 use crate::raw::{kernels, smoothing};
 
 const EMA_PERIOD: usize = 9;
-const STAGE_WORDS: usize = RatioState::<2>::WORDS;
+const STAGE_WORDS: usize = ScaledState::<2>::WORDS;
 const MASS_RATIOS: usize = STAGE_WORDS + super::super::SUM_STATE;
 
 /// Mass Index: `sum_n( EMA9(H-L) / EMA9(EMA9(H-L)) )`.
@@ -21,7 +22,7 @@ pub fn mass_index_with(high: &[f64], low: &[f64], n: usize, origin: usize, bound
     super::super::sum_internal(&ratio, n, origin)
 }
 
-fn mass_index_ratios(high: &[f64], low: &[f64], bounded: bool) -> (Vec<f64>, RatioState<2>) {
+fn mass_index_ratios(high: &[f64], low: &[f64], bounded: bool) -> (Vec<f64>, ScaledState<2>) {
     let ranges: Vec<_> = high.iter().enumerate().map(|(i, &h)| h - low[i]).collect();
     let first_overflow = if bounded { None } else { ranges.iter().position(|x| x.is_infinite()) };
     if first_overflow.is_some() || ranges.iter().copied().any(near_decay) {
@@ -31,7 +32,7 @@ fn mass_index_ratios(high: &[f64], low: &[f64], bounded: bool) -> (Vec<f64>, Rat
     if single.iter().chain(&double).copied().any(near_decay) {
         return mass_index_wide(high, low, &ranges, None);
     }
-    ratios_from_cascades(&single, &double, DecayScale::PLAIN)
+    ratios_from_cascades(&single, &double, ScalePower::PLAIN)
 }
 
 fn cascades(ranges: &[f64]) -> (Vec<f64>, Vec<f64>) {
@@ -40,27 +41,27 @@ fn cascades(ranges: &[f64]) -> (Vec<f64>, Vec<f64>) {
     (single, double)
 }
 
-fn ratios_from_cascades(single: &[f64], double: &[f64], scale: DecayScale) -> (Vec<f64>, RatioState<2>) {
+fn ratios_from_cascades(single: &[f64], double: &[f64], scale: ScalePower) -> (Vec<f64>, ScaledState<2>) {
     let ratio = single.iter().zip(double).map(|(a, b)| a / b).collect();
     let last = |line: &[f64]| line.last().copied().unwrap_or(f64::NAN);
-    (ratio, RatioState::scaled([last(single), last(double)], scale))
+    (ratio, ScaledState::scaled([last(single), last(double)], scale))
 }
 
 #[cold]
 #[inline(never)]
 fn mass_index_wide(
     high: &[f64], low: &[f64], ranges: &[f64], overflow: Option<usize>,
-) -> (Vec<f64>, RatioState<2>) {
+) -> (Vec<f64>, ScaledState<2>) {
     let first = ranges.iter().enumerate().filter(|(_, x)| !x.is_nan()).nth(EMA_PERIOD - 1).map(|(i, _)| i);
     let seed_end = first.map_or(ranges.len(), |i| i.saturating_add(EMA_PERIOD).min(ranges.len()));
     let (mut ratio, mut stages) = if overflow.is_some_and(|row| row < seed_end) {
-        let seed: Vec<_> = high[..seed_end].iter().zip(low).map(|(&h, &l)| range::lower(h) - range::lower(l)).collect();
+        let seed: Vec<_> = high[..seed_end].iter().zip(low).map(|(&h, &l)| volas_numeric::scale::lower(h) - volas_numeric::scale::lower(l)).collect();
         let (single, double) = cascades(&seed);
-        let (ratio, plain) = ratios_from_cascades(&single, &double, DecayScale::PLAIN);
-        (ratio, RatioState::lowered(plain.words()))
+        let (ratio, plain) = ratios_from_cascades(&single, &double, ScalePower::PLAIN);
+        (ratio, ScaledState::scaled(plain.words(), ScalePower::LOWERED))
     } else {
         let seed = &ranges[..seed_end];
-        let scale = DecayScale::PLAIN.for_step(Magnitude::ZERO, Magnitude::peak(seed));
+        let scale = ScalePower::PLAIN.for_step(Magnitude::ZERO, Magnitude::peak(seed));
         let scaled: Vec<_> = seed.iter().map(|&x| scale.input(x)).collect();
         let (single, double) = cascades(&scaled);
         ratios_from_cascades(&single, &double, scale)
@@ -73,8 +74,8 @@ fn mass_index_wide(
 }
 
 #[inline(always)]
-fn advance_emas(stages: &mut RatioState<2>, [high, low]: [f64; 2]) -> f64 {
-    stages.advance(high - low, || range::lower(high) - range::lower(low), |[single, double], input| {
+fn advance_emas(stages: &mut ScaledState<2>, [high, low]: [f64; 2]) -> f64 {
+    stages.advance_decay(high - low, || volas_numeric::scale::lower(high) - volas_numeric::scale::lower(low), |[single, double], input| {
         let k = smoothing::ema_k(EMA_PERIOD);
         let single = smoothing::ema(single, input, k);
         [single, smoothing::ema(double, single, k)]
@@ -117,23 +118,23 @@ volas_numeric::fma_dispatch! {
 /// `n`-sum over the window of carried ratios plus the new one; the state as of the row is
 /// written into `next`. Returns the exact window sum. The one step of the Vec and scalar resumes.
 fn mass_index_step(prices: [f64; 2], n: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    let mut stages = RatioState::from_state_in::<false>(state)?;
+    let mut stages = ScaledState::from_decay_state_in::<false>(state)?;
     let ratio = advance_emas(&mut stages, prices);
     let ring = &state[MASS_RATIOS..MASS_RATIOS + n]; // the ratios of rows `row-n .. row-1`
     let term = |j: usize| if j == row { ratio } else { ring[j + n - row] };
     let total = super::super::sum_internal_row(n, row, term, &state[STAGE_WORDS..MASS_RATIOS], &mut next[STAGE_WORDS..MASS_RATIOS])?;
-    stages.write_state(&[], &mut next[..STAGE_WORDS]);
+    stages.write_state(&mut next[..STAGE_WORDS]);
     next[MASS_RATIOS..MASS_RATIOS + n - 1].copy_from_slice(&ring[1..]);
     next[MASS_RATIOS + n - 1] = ratio;
     Some(total)
 }
 }
 
-fn read_mass_index_state<const COMPLETE: bool>(n: usize, state: &[f64]) -> Option<RatioState<2>> {
+fn read_mass_index_state<const COMPLETE: bool>(n: usize, state: &[f64]) -> Option<ScaledState<2>> {
     if mass_index_state_len(n) != Some(state.len()) {
         return None;
     }
-    let stages = RatioState::<2>::from_state_in::<COMPLETE>(state)?;
+    let stages = ScaledState::<2>::from_decay_state_in::<COMPLETE>(state)?;
     crate::guard::Slide::<1>::from_state_for(
         crate::guard::Order::AddReadDrop,
         n,

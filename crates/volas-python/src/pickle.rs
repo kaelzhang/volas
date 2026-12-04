@@ -3,7 +3,7 @@
 //! reference to the object the module holds (see their classes), so both survive
 //! `pickle`, `copy.copy` and `copy.deepcopy` as the very same object.
 //!
-//! # Wire format (version 1)
+//! # Wire format (version 2)
 //!
 //! Every object reduces to `(volas_rs._unpickle, (state,))`, `state` a `dict` of
 //! builtins and NumPy arrays that always has:
@@ -60,7 +60,7 @@ use crate::sequence::sequence_iter;
 use crate::*;
 
 /// The wire-format version this build writes and reads (see the module docs).
-pub(crate) const FORMAT: u32 = 1;
+pub(crate) const FORMAT: u32 = 2;
 
 /// The version of volas that writes a pickle.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
