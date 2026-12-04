@@ -7,7 +7,7 @@
 mod cascade;
 mod generic;
 mod stage;
-pub use stage::{MaStage, RecursivePpo};
+pub use stage::{MaStage, RecursivePpo, finite_ppo_in_place, finite_ppo_row};
 mod kama;
 mod ma;
 mod macd;

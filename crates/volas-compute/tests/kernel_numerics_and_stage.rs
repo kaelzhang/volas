@@ -812,3 +812,118 @@ fn ma_stage_read_wide_refuses_malformed_states() {
     assert!(!sma.recursive_within_magnitude(&sma_st, 1e100));
     assert!(!ema.recursive_within_magnitude(&[], 1e100));
 }
+
+#[test]
+fn mama_scale_chained_state_validates_exponent_range_and_resumes_accurately() {
+    let stage = raw::MaStage::new(2, 7).unwrap();
+    let state = stage.state(33, 0, |_| 0.0).unwrap();
+    assert!(stage.admits_chained(&state));
+
+    // Out-of-range shifts must be declined rather than returning an inadmissible state.
+    for shift in [-1101, 1101, i32::MIN, i32::MAX] {
+        assert!(
+            stage.scale_chained_state(&state, shift).is_none(),
+            "shift={shift} must be declined"
+        );
+    }
+
+    // Boundary shifts +/-1100 remain admissible; a further shift of +/-1 must be declined.
+    let hi = stage.scale_chained_state(&state, 600).unwrap();
+    let hi = stage.scale_chained_state(&hi, 500).unwrap();
+    assert!(stage.admits_chained(&hi));
+    assert!(stage.scale_chained_state(&hi, 1).is_none());
+
+    let lo = stage.scale_chained_state(&state, -600).unwrap();
+    let lo = stage.scale_chained_state(&lo, -500).unwrap();
+    assert!(stage.admits_chained(&lo));
+    assert!(stage.scale_chained_state(&lo, -1).is_none());
+
+    // Overflowing `spread + shift` in either direction must return None without panicking.
+    let shifted_pos = stage.scale_chained_state(&state, 1).unwrap();
+    let res = std::panic::catch_unwind(|| stage.scale_chained_state(&shifted_pos, i32::MAX));
+    assert!(res.is_ok(), "1 + i32::MAX must not panic");
+    assert!(res.unwrap().is_none(), "1 + i32::MAX must return None");
+
+    let shifted_neg = stage.scale_chained_state(&state, -1).unwrap();
+    let res = std::panic::catch_unwind(|| stage.scale_chained_state(&shifted_neg, i32::MIN));
+    assert!(res.is_ok(), "-1 + i32::MIN must not panic");
+    assert!(res.unwrap().is_none(), "-1 + i32::MIN must return None");
+
+    // Valid scaling of an ordinary non-constant MAMA history followed by stepping on scaled
+    // ordinary inputs must match direct MAMA evaluation on the scaled series.
+    let prices: Vec<f64> = (0..50)
+        .map(|i| 100.0 + 4.0 * (i as f64 * 0.37).sin() + 1.5 * (i as f64 * 0.13).cos())
+        .collect();
+    let scaled_prices: Vec<f64> = prices.iter().map(|&x| x * 2.0_f64.powi(-10)).collect();
+    let want = stage.pass(&scaled_prices, 0, &mut ()).unwrap();
+
+    let mut st = stage.state(36, 0, |i| prices[i]).unwrap();
+    st = stage.scale_chained_state(&st, -10).unwrap();
+    assert!(stage.admits_chained(&st));
+    let mut next = vec![0.0; st.len()];
+    for (row, &price) in scaled_prices.iter().enumerate().skip(36) {
+        let got = stage.step_chained(row, price, &st, &mut next).unwrap();
+        assert_close(got, want[row], 1e-12, &format!("scaled mama step row {row}"));
+        std::mem::swap(&mut st, &mut next);
+    }
+}
+
+#[test]
+fn ttm_squeeze_on_handles_zero_multiplier_with_overflowed_atr_and_min_positive_edges() {
+    // 1. kc_mult == 0.0 (and both 0.0) with finite OHLC whose TR overflows to +inf must stay
+    //    invariant under power-of-two scaling (0.0, never NaN from 0.0 * inf).
+    for exp in [0, 1022, 1023] {
+        let s = 2.0_f64.powi(exp);
+        let h = [1.5 * s; 4];
+        let l = [-1.5 * s; 4];
+        let c = [0.0; 4];
+        for (bb_m, kc_m) in [(2.0, 0.0), (0.0, 0.0)] {
+            let out = raw::ttm_squeeze_on(&h, &l, &c, 2, bb_m, kc_m, 0);
+            assert!(out[0].is_nan() && out[1].is_nan());
+            assert_eq!(out[2], 0.0, "exp={exp} bb={bb_m} kc={kc_m} row 2");
+            assert_eq!(out[3], 0.0, "exp={exp} bb={bb_m} kc={kc_m} row 3");
+        }
+        // bb_mult == 0.0 with positive kc_mult and non-flat closes still detects containment.
+        let c_var = [-s, s, -s, s];
+        let out_bb0 = raw::ttm_squeeze_on(&h, &l, &c_var, 2, 0.0, 1.5, 0);
+        assert_eq!(out_bb0[2], 1.0, "exp={exp} bb=0 kc=1.5 row 2");
+        assert_eq!(out_bb0[3], 1.0, "exp={exp} bb=0 kc=1.5 row 3");
+    }
+
+    // 2. Subnormal stddev rounding up to MIN_POSITIVE (true sd = mp - 0.5*u < mp = atr) must
+    //    match its power-of-two scaled twin (1.0, not 0.0).
+    let mp = NORMAL_MIN;
+    let u = SUBNORMAL_UNIT;
+    let s = 2.0_f64.powi(500);
+    let c_edge = [0.0, 0.0, 2.0 * mp - u];
+    let h_edge = [0.0, mp, mp];
+    let l_edge = [0.0, 0.0, 0.0];
+    let got_edge = raw::ttm_squeeze_on(&h_edge, &l_edge, &c_edge, 2, 1.0, 1.0, 0)[2];
+    let want_edge = raw::ttm_squeeze_on(
+        &h_edge.map(|v| v * s),
+        &l_edge.map(|v| v * s),
+        &c_edge.map(|v| v * s),
+        2,
+        1.0,
+        1.0,
+        0,
+    )[2];
+    assert_eq!(want_edge, 1.0);
+    assert_eq!(got_edge, want_edge, "sd rounding up to MIN_POSITIVE");
+
+    // 3. Subnormal product bb_mult * sd rounding up to MIN_POSITIVE (true bb = mp - 0.5*u < mp = kc).
+    let bb_m = 2.0_f64.powi(-500);
+    let c_prod = [0.0, 0.0, (2.0 * mp - u) * s];
+    let h_prod = [0.0, mp * s, mp * s];
+    let got_prod = raw::ttm_squeeze_on(&h_prod, &l_edge, &c_prod, 2, bb_m, bb_m, 0)[2];
+    let want_prod = raw::ttm_squeeze_on(&h_prod, &l_edge, &c_prod, 2, 1.0, 1.0, 0)[2];
+    assert_eq!(want_prod, 1.0);
+    assert_eq!(got_prod, want_prod, "bb product rounding up to MIN_POSITIVE");
+
+    // 4. Infinite kc_mult with subnormal TR underflowing plain atr to 0.0 is +inf * (positive) = +inf -> 1.0,
+    //    whereas truly zero TR keeps IEEE +inf * 0.0 = NaN.
+    let h_tiny = [0.0, 0.0, u];
+    let z = [0.0; 3];
+    assert_eq!(raw::ttm_squeeze_on(&h_tiny, &z, &z, 2, 2.0, f64::INFINITY, 0)[2], 1.0);
+    assert!(raw::ttm_squeeze_on(&z, &z, &z, 2, 2.0, f64::INFINITY, 0)[2].is_nan());
+}

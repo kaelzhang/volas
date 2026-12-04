@@ -359,7 +359,7 @@ fn wma_sums_in[A: Accumulator]::[A](rows: impl Iterator<Item = f64>, admit: &imp
 
 /// The sum of the WMA weights `1..=period`, `period·(period+1)/2`, formed in `u128` —
 /// exact for every `period` — and rounded to `f64` once.
-fn wma_weight_sum(period: usize) -> f64 {
+pub(super) fn wma_weight_sum(period: usize) -> f64 {
     let q = period as u128;
     (q * (q + 1) / 2) as f64
 }

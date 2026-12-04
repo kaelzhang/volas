@@ -935,9 +935,10 @@ pub(crate) fn mama_admits_scaled(state: &[f64], scale: DecayScale) -> bool {
 #[cold]
 #[inline(never)]
 pub(crate) fn mama_scale_state(kernel: &mut [f64], shift: i32) -> Option<()> {
-    let mut core = HtCoreState::deserialize(kernel.get(..CORE_STATE_LEN)?.try_into().ok()?)?;
-    let mut average = core.can_rescale_units(shift).then(|| MamaState::read(&kernel[CORE_STATE_LEN..]))??;
-    core.rescale_units(shift);
+    let core_slice: &[f64; CORE_STATE_LEN] = kernel.get(..CORE_STATE_LEN)?.try_into().ok()?;
+    let mut core = HtCoreState::deserialize(core_slice)?;
+    let mut average = MamaState::read(&kernel[CORE_STATE_LEN..])?;
+    core.rescale_units(shift)?;
     average.mama = volas_core::float::shift(average.mama, shift);
     average.fama = volas_core::float::shift(average.fama, shift);
     core.write_state(&mut kernel[..CORE_STATE_LEN]);

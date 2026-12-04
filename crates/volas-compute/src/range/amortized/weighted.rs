@@ -6,6 +6,7 @@ use volas_core::float::{Wide, WideSum, shift};
 use super::{
     LINEAR_SPAN, LsbExpWindow, ScaleChoice, charge, csum_from_scaled, csum_from_wide,
     exact_mean_from_csum, fits_scale, lossless_scale_exp, pick_scale, segment_end,
+    wide_mean_from_csum,
 };
 
 // --- AmortizedWma (raw::indicators::trend::ma::wma) ---------------------------
@@ -33,6 +34,17 @@ impl Default for AmortizedWma {
 }
 
 impl AmortizedWma {
+    /// Advance to row `i`, sliding across gaps smaller than `period` so arbitrary
+    /// sparse triggers remain amortized O(n).
+    pub(crate) fn advance(&mut self, i: usize, period: usize, data: &[f64]) {
+        if self.next_row < i && i - self.next_row < period {
+            for k in self.next_row..i {
+                self.step(k, period, data);
+            }
+        }
+        self.step(i, period, data);
+    }
+
     /// Ensure the sliding WMA sums cover `[i + 1 - period ..= i]` (clean window).
     pub(crate) fn step(&mut self, i: usize, period: usize, data: &[f64]) {
         let n = data.len();
@@ -152,6 +164,14 @@ impl AmortizedWma {
         match &self.mode {
             WmaMode::Scaled { exp, wsum, .. } => exact_mean_from_csum(*wsum, *exp, denom),
             WmaMode::Wide { wsum, .. } => wsum.divided_by_wide(Wide::of(denom)),
+        }
+    }
+
+    /// Exact 53-bit `Wide` weighted mean of the current window divided by `denom`.
+    pub(crate) fn wide_mean(&self, denom: f64) -> Wide {
+        match &self.mode {
+            WmaMode::Scaled { exp, wsum, .. } => wide_mean_from_csum(*wsum, *exp, denom),
+            WmaMode::Wide { wsum, .. } => wsum.mean_by(denom),
         }
     }
 
