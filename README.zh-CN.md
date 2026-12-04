@@ -672,7 +672,7 @@ s.ewm(com=|span=|halflife=|alpha=, min_periods=0, adjust=True, ignore_na=False) 
 
 少数 API **有意**偏离 pandas，因为 volas 原生存储缺失值为 [`volas.NA`](#缺失值volasna)（没有 `object` dtype，也不会静默提升到 float）：
 
-- **`shift` / `diff` / `fillna` 及同类方法**保持列的 dtype——缺失值是 `volas.NA`，而不是把一个 int/bool/str 列提升到 float/object。
+- **`shift` / `diff` / `fillna` 及同类方法**保持列的 dtype——缺失值是 `volas.NA`，而不是把一个 int/bool/str 列提升到 float/object。Series 的 `//` 在两侧均为整数类型时保留运算的整数超类型，仅在同一行被除数有效且除数为有效的零时将整列提升为 `float64`。缺失的被除数与零配对时仍为缺失值。
 - **直接比较 Series 或 DataFrame**（`==` `!=` `<` `<=` `>` `>=`）遵循 IEEE / NumPy 规则，缺失值比较为 `False`，其中 `!=` 为 `True`。指令字符串中的比较可以产生 `volas.NA`，详见[指令运算符](#运算符)。
 - **存储保留 dtype。** pandas 会把带缺失值的 int/bool 列上转为 `float64` / `object`，volas 把它保持为 `int64` / `boolean`，用 `volas.NA` 表示缺失，因此 `to_list()` 返回精确的 int 与 `volas.NA`。NumPy 导出中，缺失单元格通常变为 `NaN` / `NaT`，整型 `dtype=` 遇缺失值会抛错，`na_value=` 可填充。布尔列及其他细节见 [`df.to_numpy`](docs/zh-CN/interop.md#dfto_numpydtypenone-na_value---npndarray) 和 [`series.to_numpy`](docs/zh-CN/interop.md#seriesto_numpydtypenone-na_value---npndarray)。
 

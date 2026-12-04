@@ -73,6 +73,11 @@ value to a column **never** upcasts it. The pandas-3.0 "missing → widen the dt
 behaviour exists in volas only at the export boundary (`to_numpy`, `to_pandas`),
 never as an internal semantic.
 
+With integer operands, Series floor division (`//`) retains the integer supertype
+unless a row has a present dividend and a present zero divisor. That row promotes
+the result to `float64`. A missing dividend paired with zero stays missing, and
+integer quotients on other rows stay exact when no row requires promotion.
+
 Whole-column assignment preserves the mask and dtype of a zero-dimensional NumPy
 `MaskedArray`. A masked scalar in a list of cells is treated like `None`, so its
 hidden value cannot produce a match in `isin`; every other sequence of cells (a

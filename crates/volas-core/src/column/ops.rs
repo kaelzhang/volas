@@ -134,9 +134,9 @@ impl Column {
 
     /// Floor division `self // other` (pandas `//`), dtype-preserving like pandas:
     /// `int // int` stays integer (the supertype, exact even past 2^53) **unless** a
-    /// present divisor is `0`, in which case the whole result is float64 (`inf` /
-    /// `-inf` / `nan`) — exactly how pandas computes it; anything involving a float
-    /// is float64. NA in either operand propagates. `bool // bool` is an error, like
+    /// present dividend has a present zero divisor. That pair promotes the whole
+    /// result to float64 (`inf` / `-inf` / `nan`). Anything involving a float is
+    /// float64. NA in either operand propagates. `bool // bool` is an error, like
     /// true division.
     pub fn floordiv(&self, other: &Column) -> Result<Column> {
         let n = self.require_same_len(other)?;
@@ -148,9 +148,10 @@ impl Column {
             ));
         }
         let st = binary_supertype(self.dtype(), other.dtype());
-        // A present divisor of 0 forces pandas' float path (`inf` / `-inf` / `nan`).
-        let int_path = matches!(st, DType::I64 | DType::I32)
-            && !(0..n).any(|i| other.is_valid(i) && other.get_f64(i) == 0.0);
+        let int_path = matches!(st, DType::I64 | DType::I32) && !(0..n).any(|i| {
+            // A zero divisor only promotes the result where the dividend is present.
+            other.is_valid_in_bounds(i) && other.get_i64(i) == 0 && self.is_valid_in_bounds(i)
+        });
         if int_path {
             let (a, b) = (self.as_i64_vec()?, other.as_i64_vec()?);
             let present = |i: usize| self.is_valid(i) && other.is_valid(i);

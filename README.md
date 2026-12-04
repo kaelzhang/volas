@@ -290,6 +290,9 @@ Whole-column assignment broadcasts a zero-dimensional NumPy masked array with
 its dtype and mask intact. Masked cells and arithmetic operands are missing
 values. A masked scalar raises when used in a comparison, as a position or
 as a timestamp.
+With integer operands, Series floor division (`//`) keeps the integer supertype
+unless a present dividend has a present zero divisor. That pair promotes the
+result to `float64`. A missing dividend paired with zero stays missing.
 Integer counts, sizes and axes use Python's `__index__` protocol. Python and NumPy
 bools and masked NumPy scalars raise `TypeError`. [Integer arguments](https://github.com/kaelzhang/volas/blob/main/PANDAS-DIFFERENCES.md#integer-arguments)
 An empty time-frame frame needs indexed rows via `append`. A first column that

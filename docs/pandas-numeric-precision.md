@@ -56,7 +56,11 @@ value. volas decides per operation by the kind of result it produces:
 | a DataFrame `sum` / `min` / … over int **and** float columns | float64 result; each integer converts exactly or raises `TypeError` |
 | `mean`, `var`, `std`, `median`, `quantile`, `sem`, `skew`, `kurt`, `describe`, `corr` / `cov`, the math transforms (`sqrt`, `floor`, `exp`, …), `/`, `//` by zero, `+ - *` with a float operand, `clip` with a fractional bound, `interpolate`, every `rolling` / `expanding` / `ewm` aggregation except `count` / `first` / `last`, directive arithmetic (`+ - * /`, unary `-`) and every indicator input | **float64 math** — a present int64 with `|x| > 2⁵³` raises `OverflowError` (its float64 image is not the value); within `±2⁵³` every integer and its neighbours are exact, so the result is the float64 result of the true input |
 
-pandas returns a float computed from the rounded input in the last row.
+For integer `//`, the float64 rule applies when a present dividend has a present
+zero divisor. For example, `[NA, 2**53 + 1] // [0, 2]` produces the integer result
+`[NA, 2**52]`. A present dividend divided by zero still promotes the whole result.
+
+pandas returns a float computed from the rounded input in the last row of the table.
 
 ## Conversions are lossless or raise
 
