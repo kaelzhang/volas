@@ -624,7 +624,7 @@ impl PyDataFrame {
             if TRACK_REPLACEMENT && i == 0 { replaced = true; }
             let open = tfs.open.as_mut().unwrap();
             let rebuilt = if tfs.aggregate.is_none() {
-                PeriodAggregate::new(open, &tfs.cumulators, frame, &tz).ok()
+                defer_non_memory(PeriodAggregate::new(open, &tfs.cumulators, frame, &tz))?
             } else { None };
             // Exceptional re-reduction retains its independent checked entry.
             let push = open.check_timed(&timed).map_err(pyerr)?;
@@ -648,7 +648,7 @@ impl PyDataFrame {
                     let ops: Vec<_> = bar.names().iter().enumerate().map(|(i, name)| (inner.column_pos(name).unwrap(), i, tfs.cumulators.agg_for(name).as_combine_op())).collect();
                     inner.refold_forming_row(inner.height() - 1, next.bars(), &ops).map_err(pyerr)?;
                     *open = next;
-                    tfs.aggregate = PeriodAggregate::new(open, &tfs.cumulators, frame, &tz).ok();
+                    tfs.aggregate = defer_non_memory(PeriodAggregate::new(open, &tfs.cumulators, frame, &tz))?;
                     tfs.open_key = Some(key);
                     tfs.refold_next = false;
                     continue;
@@ -658,10 +658,12 @@ impl PyDataFrame {
                 // their NaN payloads (and rounding after a dtype write) can differ.
                 proof.fold(inner).map_err(pyerr)?;
                 if tfs.aggregate.is_none() { tfs.aggregate = rebuilt; }
-                if tfs.aggregate.as_mut().is_some_and(|a| a.push_bar(&push).is_err()) {
-                    // A dtype write can make the raw reduction overflow while the
-                    // displayed incremental fold still fits. Its error stays deferred.
-                    tfs.aggregate = None;
+                if let Some(a) = tfs.aggregate.as_mut() {
+                    if defer_non_memory(a.push_bar(&push))?.is_none() {
+                        // A dtype write can make the raw reduction overflow while the
+                        // displayed incremental fold still fits. Its error stays deferred.
+                        tfs.aggregate = None;
+                    }
                 }
             }
             // Timestamp order, schema and dtypes were admitted before any fold;
@@ -671,6 +673,16 @@ impl PyDataFrame {
             tfs.refold_next = false;
         }
         Ok(replaced)
+    }
+}
+
+/// Defer semantic open-period errors (e.g. a lossless dtype write whose raw
+/// reduction overflows), while propagating host-memory admission errors.
+fn defer_non_memory<T>(result: volas_core::Result<T>) -> PyResult<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error @ volas_core::VolasError::Memory(_)) => Err(pyerr(error)),
+        Err(_) => Ok(None),
     }
 }
 
@@ -704,6 +716,18 @@ mod tests {
             let tf = TimeFrame::from_label("1h").unwrap();
             let spec = AggSpec::from_assignments(volas_time::Agg::Last, Vec::new());
             assert!(TfState::restored(&plain, tf, spec, None, false).is_err());
+        });
+    }
+
+    #[test]
+    fn defer_non_memory_propagates_memory_and_defers_other_errors() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let mem = defer_non_memory::<usize>(Err(volas_core::VolasError::Memory("oom".into())));
+            assert!(mem.unwrap_err().is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
+            let ovf = defer_non_memory::<usize>(Err(volas_core::VolasError::Overflow("ovf".into())));
+            assert_eq!(ovf.unwrap(), None);
+            assert_eq!(defer_non_memory::<usize>(Ok(7)).unwrap(), Some(7));
         });
     }
 }

@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use volas_core::{Column, ColumnIdentity, ColumnView, CombineOp, DType, DataFrame, Index, IndexKind, Result, RowGroups, Tz, VolasError};
+use volas_core::{Column, ColumnIdentity, ColumnView, CombineOp, DataFrame, Index, IndexKind, Result, RowGroups, Tz, VolasError};
 
 use crate::agg::AggSpec;
 use crate::open_period::OpenPeriod;
@@ -124,23 +124,30 @@ impl Cumulator {
         let runs = PeriodRuns::new(ts, self.tf, tz)?;
         let last = runs.keys.len() - 1;
 
-        // Admit closing and open output bytes together before allocating either.
+        // Admit closing, open raw slice, and PeriodAggregate checkpoints together before allocating.
         let a = runs.starts[last];
-        if last > 0 {
-            let closing_bytes = runs.aggregate_bytes(&raw, &self.spec, last, materializing);
-            let open_bytes = volas_core::sum_column_bytes(raw.columns(), |c| c.slice_bytes(a, raw.height()))
-                .saturating_add(raw.index().slice_bytes(a, raw.height()));
-            volas_core::admit_bytes(
-                last.saturating_add(raw.height() - a),
-                closing_bytes.saturating_add(open_bytes),
-                "cumulated frame bytes",
-            )?;
-        }
+        let closing_groups = if last > 0 { Some(runs.groups(last, raw.height())?) } else { None };
+        let closing_bytes = closing_groups
+            .as_ref()
+            .map_or(0, |g| runs.aggregate_bytes(g, &raw, &self.spec, last, materializing));
+        let open_bytes = volas_core::sum_column_bytes(raw.columns(), |c| c.slice_bytes(a, raw.height()))
+            .saturating_add(raw.index().slice_bytes(a, raw.height()));
+        let agg_bytes = PeriodAggregate::planned_bytes_range(&raw, &self.spec, a, raw.height());
+        volas_core::admit_bytes(
+            last.saturating_add(raw.height() - a),
+            closing_bytes.saturating_add(open_bytes).saturating_add(agg_bytes),
+            "cumulated frame bytes",
+        )?;
 
         // Every run except the last closes: its coarse rows, gathered aside.
-        let closing = if last == 0 { None } else { Some(runs.aggregate(&raw, &self.spec, last, tz, materializing)?) };
+        let closing = match closing_groups {
+            Some(g) => Some(runs.aggregate(&g, &raw, &self.spec, last, tz, materializing)?),
+            None => None,
+        };
         // The last run remains open (re-sent bars collapsed to the last one).
         let open = OpenPeriod::new(raw.slice_data(a, raw.height())?)?;
+        // Closing, open raw slice, and PeriodAggregate checkpoints were admitted above, so
+        // only deferred open-period arithmetic overflow can fail here.
         let aggregate = PeriodAggregate::new(&open, &self.spec, self.tf, tz).ok();
 
         // Commit: one atomic append of the closed rows, then the open period.
@@ -176,10 +183,13 @@ impl Cumulator {
             // Release the unused target-bound plan after its boundary check.
             drop(push);
             let index = Index::new(None, IndexKind::Datetime(ts.to_vec().into(), tz.clone()))?.with_name(open.bars().index().name().map(String::from));
-            volas_core::admit_column_bytes(1, bars.columns(), "cumulated frame bytes", |c| c.slice_bytes(0, 1))?;
+            let slice_bytes = volas_core::sum_column_bytes(bars.columns(), |c| c.slice_bytes(0, 1))
+                .saturating_add(8);
+            volas_core::admit_bytes(2, slice_bytes.saturating_add(timed.reduced_bytes()), "cumulated frame bytes")?;
             let columns = bars.columns().iter().map(|c| c.slice(0, 1)).collect::<Result<Vec<_>>>()?;
             let next = OpenPeriod::new(DataFrame::new(bars.names().to_vec(), columns, Some(index))?)?;
-            let next_aggregate = PeriodAggregate::from_bar(&timed, open.bars().index().name().map(String::from)).ok();
+            let idx_name = open.bars().index().name().map(String::from);
+            let next_aggregate = Some(PeriodAggregate::from_bar(&timed, idx_name)?);
             match &mut self.closed {
                 Some(closed) => closed.append(aggregate.current())?,
                 None => self.closed = Some(aggregate.current().clone()),
@@ -187,7 +197,7 @@ impl Cumulator {
             self.open = Some(next);
             self.aggregate = next_aggregate;
         } else {
-            // append has always deferred errors in the still-open aggregate.
+            // append has always deferred arithmetic errors in the still-open aggregate.
             let failed = aggregate.push_bar(&push).is_err();
             push.land()?;
             if failed { self.aggregate = None; }
@@ -292,56 +302,29 @@ impl PeriodRuns {
         Ok(runs)
     }
 
-    fn column_bytes(
-        &self,
-        col: &Column,
-        op: CombineOp,
-        count: usize,
-        raw_height: usize,
-        materializing: bool,
-    ) -> u128 {
-        let spare = if materializing { count } else { 0 };
+    fn groups(&self, count: usize, raw_height: usize) -> Result<RowGroups<'_>> {
+        RowGroups::from_offsets(&self.kept[..self.offsets[count]], &self.offsets[..=count], raw_height)
+            .map_err(|(_, error)| error)
+    }
+
+    fn open_max_str_bytes(&self, col: &Column, count: usize, raw_height: usize, materializing: bool) -> usize {
         match col.view() {
-            ColumnView::Str(v, val) => {
-                let mut size = 0u128;
-                for g in 0..count {
-                    let row = if op == CombineOp::Keep {
-                        self.kept[self.offsets[g]]
-                    } else {
-                        self.kept[self.offsets[g + 1] - 1]
-                    };
-                    size = size.saturating_add(v.get(row).len() as u128);
-                }
-                let (row_cap, data_cap) = if materializing {
-                    let extra = (self.starts[count]..raw_height)
-                        .map(|i| v.get(i).len() as u128)
-                        .max()
-                        .unwrap_or(0);
-                    (
-                        count.saturating_add(spare).saturating_add(1),
-                        size.saturating_mul(2).max(size.saturating_add(extra)),
-                    )
-                } else {
-                    (count, size)
-                };
-                let offsets = (row_cap as u128).saturating_add(1).saturating_mul(8);
-                let valid = if val.has_nulls() { count.div_ceil(8) as u128 } else { 0 };
-                offsets.saturating_add(data_cap).saturating_add(valid)
+            ColumnView::Str(v, _) if materializing => {
+                (self.starts[count]..raw_height).map(|i| v.get(i).len()).max().unwrap_or(0)
             }
-            _ => {
-                let reserved = if spare == 0 {
-                    count
-                } else {
-                    count.saturating_add(spare).max(if col.dtype() == DType::Bool { 8 } else { 4 })
-                };
-                let nullable = matches!(col.dtype(), DType::I64 | DType::I32 | DType::Bool);
-                let valid = if nullable && col.has_missing() { count.div_ceil(8) as u128 } else { 0 };
-                volas_core::dtype_storage_bytes(col.dtype(), reserved).saturating_add(valid)
-            }
+            _ => 0,
         }
     }
 
-    fn aggregate_bytes(&self, raw: &DataFrame, spec: &AggSpec, count: usize, materializing: bool) -> u128 {
+    fn aggregate_bytes(
+        &self,
+        groups: &RowGroups<'_>,
+        raw: &DataFrame,
+        spec: &AggSpec,
+        count: usize,
+        materializing: bool,
+    ) -> u128 {
+        let spare = if materializing { count } else { 0 };
         let mut cache: [Option<((ColumnIdentity, CombineOp), u128)>; 4] = [None; 4];
         let mut next_slot = 0usize;
         let mut total = 0u128;
@@ -351,7 +334,8 @@ impl PeriodRuns {
             let bytes = if let Some((_, cached)) = cache.iter().flatten().find(|&&(k, _)| k == key) {
                 *cached
             } else {
-                let computed = self.column_bytes(col, op, count, raw.height(), materializing);
+                let extra = self.open_max_str_bytes(col, count, raw.height(), materializing);
+                let computed = groups.reduce_bytes(col, op, spare, extra);
                 cache[next_slot] = Some((key, computed));
                 next_slot = (next_slot + 1) & 3;
                 computed
@@ -362,9 +346,15 @@ impl PeriodRuns {
         total.saturating_add((key_cap as u128).saturating_mul(8))
     }
 
-    fn aggregate(&self, raw: &DataFrame, spec: &AggSpec, count: usize, tz: &Tz, materializing: bool) -> Result<DataFrame> {
-        let groups = RowGroups::from_offsets(&self.kept[..self.offsets[count]], &self.offsets[..=count], raw.height()).map_err(|(_, error)| error)?;
-        volas_core::admit_bytes(count, self.aggregate_bytes(raw, spec, count, materializing), "cumulated frame bytes")?;
+    fn aggregate(
+        &self,
+        groups: &RowGroups<'_>,
+        raw: &DataFrame,
+        spec: &AggSpec,
+        count: usize,
+        tz: &Tz,
+        materializing: bool,
+    ) -> Result<DataFrame> {
         let mut columns = Vec::with_capacity(raw.width());
         let mut error: Option<(usize, VolasError)> = None;
         for (name, col) in raw.names().iter().zip(raw.columns()) {
@@ -376,10 +366,7 @@ impl PeriodRuns {
             // growth capacity. Ordinary incremental builders keep their old budget.
             // The maximum open string cell bounds the forming endpoint's bytes.
             let spare = if materializing { count } else { 0 };
-            let bytes = match col.view() {
-                volas_core::ColumnView::Str(v, _) if materializing => (self.starts[count]..raw.height()).map(|i| v.get(i).len()).max().unwrap_or(0),
-                _ => 0,
-            };
+            let bytes = self.open_max_str_bytes(col, count, raw.height(), materializing);
             match selected.reduce_with_spare(col, spec.agg_for(name).as_combine_op(), spare, bytes) {
                 Ok(col) => columns.push(col),
                 Err(e) if error.as_ref().is_none_or(|(row, _)| e.0 < *row) => error = Some(e),
@@ -452,20 +439,7 @@ pub(crate) fn single_period_bytes(period: &DataFrame, spec: &AggSpec, first: usi
         let bytes = if let Some((_, cached)) = cache.iter().flatten().find(|&&(k, _)| k == key) {
             *cached
         } else {
-            let computed = match col.view() {
-                ColumnView::Str(v, val) => {
-                    let data = match op {
-                        CombineOp::Keep => v.get(first).len(),
-                        _ => v.get(first).len().max(v.get(last).len()),
-                    } as u128;
-                    16u128.saturating_add(data).saturating_add(u128::from(val.has_nulls()))
-                }
-                _ => {
-                    let nullable = matches!(col.dtype(), DType::I64 | DType::I32 | DType::Bool);
-                    volas_core::dtype_storage_bytes(col.dtype(), 1)
-                        .saturating_add(u128::from(nullable && col.has_missing()))
-                }
-            };
+            let computed = col.reduce_range_bytes(op, first, last);
             cache[next_slot] = Some((key, computed));
             next_slot = (next_slot + 1) & 3;
             computed

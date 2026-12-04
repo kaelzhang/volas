@@ -24,15 +24,26 @@ pub struct PeriodAggregate {
 }
 
 impl PeriodAggregate {
+    /// Exact reserved bytes for building this period's `current` (and `before_last`
+    /// when `end - start > 1`) from `bars[start..end]`.
+    pub(crate) fn planned_bytes_range(bars: &DataFrame, spec: &AggSpec, start: usize, end: usize) -> u128 {
+        let current = single_period_bytes(bars, spec, start, end - 1);
+        if end - start > 1 {
+            current.saturating_add(single_period_bytes(bars, spec, start, end - 2))
+        } else {
+            current
+        }
+    }
+
     /// Build the checkpoints once from the period's distinct, ordered fine bars.
     pub fn new(open: &OpenPeriod, spec: &AggSpec, tf: TimeFrame, tz: &Tz) -> Result<Self> {
         let bars = open.bars();
         let has_before = bars.height() > 1;
-        if has_before {
-            let total = single_period_bytes(bars, spec, 0, bars.height() - 1)
-                .saturating_add(single_period_bytes(bars, spec, 0, bars.height() - 2));
-            volas_core::admit_bytes(2, total, "cumulated frame bytes")?;
-        }
+        volas_core::admit_bytes(
+            1 + usize::from(has_before),
+            Self::planned_bytes_range(bars, spec, 0, bars.height()),
+            "cumulated frame bytes",
+        )?;
         let current = aggregate_period(bars, spec, tf, tz)?;
         let before_last = if has_before {
             let kept: Vec<_> = (0..bars.height() - 1).collect();

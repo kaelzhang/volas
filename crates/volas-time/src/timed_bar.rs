@@ -29,10 +29,14 @@ impl<'b, 'a, 'p, 'z> TimedBar<'b, 'a, 'p, 'z> {
     }
 
     pub(crate) fn start_named(&self, target: &mut volas_core::DataFrame, name: Option<String>) -> Result<volas_core::DataFrame> {
+        // Holds both the reduced period checkpoint row and target's appended copy.
+        volas_core::admit_bytes(2, self.reduced_bytes().saturating_mul(2), "cumulated frame bytes")?;
         let row = self.reduced_named(name)?;
         row.append_new(target)?;
         Ok(row.into_frame())
     }
+
+    pub(crate) fn reduced_bytes(&self) -> u128 { self.bar.reduced_bytes() }
 
     pub(crate) fn reduced_named(&self, name: Option<String>) -> Result<AdmittedBar<'static, '_>> {
         let index = volas_core::Index::new(name, IndexKind::Datetime(vec![self.key].into(), self.tz.clone()))?;

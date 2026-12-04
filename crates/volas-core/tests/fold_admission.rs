@@ -516,3 +516,64 @@ fn operation_admission_is_cached_only_after_its_owner_accepts_it() {
     assert_eq!(checks.get(), 2);
     assert_eq!(current.column("x").unwrap().get_f64(0), 8.);
 }
+
+#[test]
+fn missing_string_endpoint_writes_empty_payload_not_first_cell() {
+    use volas_core::{ColumnView, RowGroups};
+
+    let col = Column::str_from_options([Some("TOP_SECRET_PAYLOAD".into()), None, Some("ok".into())]);
+
+    // Single-selection endpoint reduction (first & last)
+    for op in [CombineOp::Keep, CombineOp::Replace] {
+        let reduced = col.reduce_selection(op, &[0, 1]).unwrap();
+        assert!(!reduced.is_valid(0));
+        let ColumnView::Str(buf, _) = reduced.view() else { unreachable!() };
+        assert_eq!(buf.buffers().1.as_slice(), b"");
+    }
+
+    // Grouped endpoint reduction with spare capacity (flat and nested group proofs)
+    let groups = RowGroups::from_offsets(&[0, 1, 2], &[0, 2, 3], 3).unwrap();
+    let nested_vecs = vec![vec![0, 1], vec![2]];
+    let nested = RowGroups::new(&nested_vecs, 3).unwrap();
+    for op in [CombineOp::Keep, CombineOp::Replace] {
+        let reduced = groups.reduce_with_spare(&col, op, 2, 4).unwrap();
+        assert!(!reduced.is_valid(0));
+        assert!(reduced.is_valid(1));
+        let ColumnView::Str(buf, _) = reduced.view() else { unreachable!() };
+        assert_eq!(buf.buffers().1.as_slice(), b"ok");
+        assert_eq!(nested.reduce_bytes(&col, op, 2, 4), groups.reduce_bytes(&col, op, 2, 4));
+    }
+    assert_eq!(nested.reduce_bytes(&col, CombineOp::Keep, usize::MAX, 0), u128::MAX);
+
+    // Live forming-row fold marking a string cell missing clears its stored payload
+    let mut target = DataFrame::new(
+        vec!["s".into()],
+        vec![Column::str(vec!["TOP_SECRET_PAYLOAD".into()])],
+        None,
+    ).unwrap();
+    let incoming = DataFrame::new(
+        vec!["s".into()],
+        vec![Column::str_from_options([None::<String>])],
+        None,
+    ).unwrap();
+    let layout = FoldLayout::new(&target, |_| CombineOp::Replace).unwrap();
+    let bars = layout.admit(&target, &incoming).unwrap();
+    bars.bar(0).unwrap().fold(&mut target).unwrap();
+    assert!(!target.columns()[0].is_valid(0));
+    let ColumnView::Str(buf, _) = target.columns()[0].view() else { unreachable!() };
+    assert_eq!(buf.buffers().1.as_slice(), b"");
+}
+
+#[test]
+fn admitted_bar_reduced_admits_shared_wide_strings_before_allocating() {
+    let cell_len = 16_000_000;
+    let over_cols = (volas_core::host_memory() as usize) / cell_len + 2;
+    let col = Column::str(vec!["x".repeat(cell_len)]);
+    let names: Vec<String> = (0..over_cols).map(|i| format!("c_{i}")).collect();
+    let idx = Index::new(None, IndexKind::Datetime(vec![0].into(), Tz::Utc)).unwrap();
+    let bar_df = DataFrame::new(names, vec![col; over_cols], Some(idx.clone())).unwrap();
+    let layout = FoldLayout::new(&bar_df, |_| CombineOp::Replace).unwrap();
+    let batch = layout.admit(&bar_df, &bar_df).unwrap();
+    let bar = batch.bar(0).unwrap();
+    assert!(matches!(bar.reduced(idx), Err(volas_core::VolasError::Memory(_))));
+}

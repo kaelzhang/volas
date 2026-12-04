@@ -73,45 +73,31 @@ impl Column {
             Column { data: ColumnData::Str(v, val) } => {
                 let valid = validity(val);
                 let size: u128 = rows.clone().map(|i| v.get(i).len() as u128).sum();
-                let (row_cap, data_cap) = if spare == 0 && bytes == 0 {
-                    let exact_rows = rows.len();
-                    let next_rows = exact_rows
-                        .checked_add(1)
-                        .and_then(usize::checked_next_power_of_two)
-                        .unwrap_or(exact_rows);
-                    let next_data = usize::try_from(size)
-                        .ok()
-                        .and_then(|s| s.max(8).checked_next_power_of_two())
-                        .map_or(size, |s| s as u128);
-                    let hint_total = (next_rows as u128 + 1)
-                        .saturating_mul(std::mem::size_of::<i64>() as u128)
-                        .saturating_add(next_data);
-                    if exact_rows > 0 && hint_total <= u128::from(crate::host_memory()) {
-                        (next_rows, next_data)
-                    } else {
-                        (exact_rows, size)
-                    }
-                } else {
-                    let extra = bytes as u128;
-                    let capacity = if spare == 0 {
-                        size.saturating_add(extra)
-                    } else {
-                        size.saturating_mul(2).max(size.saturating_add(extra))
-                    };
-                    let capacity = if capacity == 0 || spare == 0 { capacity } else { capacity.max(8) };
-                    let row_capacity = rows
-                        .len()
-                        .checked_add(spare)
-                        .and_then(|n| n.checked_add(usize::from(spare != 0)))
-                        .ok_or_else(|| crate::capacity::reservation_error(rows.len(), "string offsets"))?;
-                    (row_capacity, capacity)
-                };
+                let (row_cap, data_cap) = str_gather_capacities(rows.len(), size, spare, bytes)?;
                 let mut builder = crate::strbuf::StrBufferBuilder::try_with_total(row_cap, data_cap)?;
                 for i in rows { builder.push(v.get(i)); }
                 Column { data: ColumnData::Str(builder.finish(), valid) }
             }
             Column { data: ColumnData::Datetime(v) } => Column::datetime(collect_with_spare(rows.map(|i| v[i]), spare)),
         })
+    }
+
+    /// Gather optional string positions with spare capacity: `Some(i)` copies `src.get(i)`,
+    /// `None` writes an empty placeholder `""` so missing cells never copy or leak payloads.
+    pub(crate) fn str_gather_optional(
+        src: &crate::StrBuffer,
+        positions: &[Option<usize>],
+        valid: Validity,
+        data_size: u128,
+        spare: usize,
+        bytes: usize,
+    ) -> Result<Column> {
+        let (row_cap, data_cap) = str_gather_capacities(positions.len(), data_size, spare, bytes)?;
+        let mut builder = crate::strbuf::StrBufferBuilder::try_with_total(row_cap, data_cap)?;
+        for &pos in positions {
+            builder.push(pos.map_or("", |i| src.get(i)));
+        }
+        Ok(Column { data: ColumnData::Str(builder.finish(), valid) })
     }
 
     /// Gather optional positions into a new column of the SAME dtype: `Some(i)`
@@ -490,8 +476,9 @@ impl Column {
                 av.set_in_bounds(last, n, bv.is_valid(src_row));
             }
             (Column { data: ColumnData::Str(a, av) }, Column { data: ColumnData::Str(b, bv) }) => {
-                a.set_last(b.get(src_row));
-                av.set_in_bounds(last, n, bv.is_valid(src_row));
+                let valid = bv.is_valid(src_row);
+                a.set_last(if valid { b.get(src_row) } else { "" });
+                av.set_in_bounds(last, n, valid);
             }
             _ => unreachable!("dtypes matched at admission"), // LCOV_EXCL_LINE
         }
@@ -513,7 +500,11 @@ impl Column {
             Column { data: ColumnData::F64(a) } => a.set(last, f64::NAN),
             Column { data: ColumnData::F32(a) } => a.set(last, f32::NAN),
             Column { data: ColumnData::Datetime(a) } => a.put(last, i64::MIN),
-            Column { data: ColumnData::Bool(_, v) } | Column { data: ColumnData::I64(_, v) } | Column { data: ColumnData::I32(_, v) } | Column { data: ColumnData::Str(_, v) } => {
+            Column { data: ColumnData::Str(a, v) } => {
+                a.set_last("");
+                v.set_in_bounds(last, n, false);
+            }
+            Column { data: ColumnData::Bool(_, v) } | Column { data: ColumnData::I64(_, v) } | Column { data: ColumnData::I32(_, v) } => {
                 v.set_in_bounds(last, n, false)
             }
         }
@@ -788,4 +779,61 @@ fn scatter_str(
         next_val.set_in_bounds(p, len, sv.is_valid(pick(k)));
     }
     Ok((rebuilt, next_val))
+}
+
+/// Single owner of the `(row_cap, data_cap)` reservation plan shared by string
+/// gather, endpoint reduction, and pre-allocation byte admission.
+pub(crate) fn str_gather_capacities(
+    rows_len: usize,
+    size: u128,
+    spare: usize,
+    bytes: usize,
+) -> Result<(usize, u128)> {
+    if spare == 0 && bytes == 0 {
+        let next_rows = rows_len
+            .checked_add(1)
+            .and_then(usize::checked_next_power_of_two)
+            .unwrap_or(rows_len);
+        let next_data = usize::try_from(size)
+            .ok()
+            .and_then(|s| s.max(8).checked_next_power_of_two())
+            .map_or(size, |s| s as u128);
+        let hint_total = (next_rows as u128 + 1)
+            .saturating_mul(std::mem::size_of::<i64>() as u128)
+            .saturating_add(next_data);
+        if rows_len > 0 && hint_total <= u128::from(crate::host_memory()) {
+            Ok((next_rows, next_data))
+        } else {
+            Ok((rows_len, size))
+        }
+    } else {
+        let extra = bytes as u128;
+        let capacity = if spare == 0 {
+            size.saturating_add(extra)
+        } else {
+            size.saturating_mul(2).max(size.saturating_add(extra))
+        };
+        let capacity = if capacity == 0 || spare == 0 { capacity } else { capacity.max(8) };
+        let row_capacity = rows_len
+            .checked_add(spare)
+            .and_then(|n| n.checked_add(usize::from(spare != 0)))
+            .ok_or_else(|| crate::capacity::reservation_error(rows_len, "string offsets"))?;
+        Ok((row_capacity, capacity))
+    }
+}
+
+/// Exact reserved byte footprint of a string gather planned by [`str_gather_capacities`].
+pub(crate) fn str_gather_reserved_bytes(
+    rows_len: usize,
+    size: u128,
+    spare: usize,
+    bytes: usize,
+    has_nulls: bool,
+) -> u128 {
+    let Ok((row_cap, data_cap)) = str_gather_capacities(rows_len, size, spare, bytes) else {
+        return u128::MAX;
+    };
+    let offsets = (row_cap as u128).saturating_add(1).saturating_mul(std::mem::size_of::<i64>() as u128);
+    let valid = if has_nulls { rows_len.div_ceil(8) as u128 } else { 0 };
+    offsets.saturating_add(data_cap).saturating_add(valid)
 }

@@ -500,12 +500,12 @@ pub(crate) const MAX_COERCE_DEPTH: u8 = 4;
 
 /// Bounded depth token for internal coercion stages.
 #[derive(Clone, Copy)]
-struct CoerceDepth(u8);
+pub(crate) struct CoerceDepth(u8);
 
 impl CoerceDepth {
-    const ROOT: Self = Self(0);
+    pub(crate) const ROOT: Self = Self(0);
 
-    fn descend(self) -> PyResult<Self> {
+    pub(crate) fn descend(self) -> PyResult<Self> {
         let next = self.0.saturating_add(1);
         if next > MAX_COERCE_DEPTH {
             return Err(PyValueError::new_err(format!("column conversion exceeded maximum nesting depth ({MAX_COERCE_DEPTH})")));
@@ -533,27 +533,10 @@ pub(crate) fn masked_array_column(v: &Bound<'_, PyAny>) -> PyResult<Option<Colum
 }
 
 fn masked_array_column_at(v: &Bound<'_, PyAny>, depth: CoerceDepth) -> PyResult<Option<Column>> {
-    let Some(ma) = numpy_ma(v)? else { return Ok(None) };
-    let py = v.py();
-    let array = v.cast::<PyUntypedArray>()?;
-    admit_cells(Some(array.len()), array.dtype().itemsize() + 1, "NumPy values")?;
-    let mask = ma.call_method1("getmaskarray", (v,))?;
-    let missing = numpy_bools(&mask)?.ok_or_else(|| PyTypeError::new_err("a masked array's mask must be a 1-D bool array"))?;
-    Column::check_missing_mask(array.len(), &missing).map_err(pyerr)?;
-    // the data as a plain ndarray (what `.data` is, without a subclass's say in it)
-    let mut data = base_ndarray(v)?;
-    if missing.contains(&true) {
-        data = ndarray_method(&data, "copy", &[], None)?;
-        let dtype = data.cast::<PyUntypedArray>()?.dtype();
-        let hole = match dtype.kind() {
-            b'O' => py.None().into_bound(py),
-            _ => py.import("numpy")?.call_method1("zeros", ((), dtype))?,
-        };
-        data.set_item(&mask, hole)?;
+    match crate::masked_array::MaskedArrayPlan::inspect(v)? {
+        Some(plan) => plan.build(depth).map(Some),
+        None => Ok(None),
     }
-    let data = data.cast::<PyUntypedArray>()?;
-    let col = plain_ndarray_to_column(data, depth.descend()?)?;
-    Ok(Some(col.with_missing_mask(&missing).map_err(pyerr)?))
 }
 
 /// A converter's outcome for a value: `Some` what it converted to, `None` when the
@@ -626,7 +609,7 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
 }
 
 /// Stage 1: convert a 1-D NumPy ndarray (never a MaskedArray) into a [`Column`].
-fn plain_ndarray_to_column(array: &Bound<'_, PyUntypedArray>, depth: CoerceDepth) -> PyResult<Column> {
+pub(crate) fn plain_ndarray_to_column(array: &Bound<'_, PyUntypedArray>, depth: CoerceDepth) -> PyResult<Column> {
     let v = array.as_any();
     if let Some(col) = native_numeric_column(v)? { return Ok(col); }
     if let Some(bits) = numpy_bools(v)? { return Ok(Column::bool(bits)); }

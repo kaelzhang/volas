@@ -441,16 +441,27 @@ impl PyDataFrame {
     /// Admit cumulative materialized cast bytes across all targeted columns of `df`
     /// and apply each cast in place (shared by `DataFrame.astype` and `DataFrame(..., dtype=...)`).
     pub(crate) fn cast_columns(df: &mut DataFrame, targets: &[(usize, CastTarget)]) -> PyResult<()> {
+        Self::cast_columns_with_used(df, targets, 0)
+    }
+
+    pub(crate) fn cast_columns_with_used(
+        df: &mut DataFrame,
+        targets: &[(usize, CastTarget)],
+        base_used: u128,
+    ) -> PyResult<()> {
         let h = df.height();
-        let cast_bytes = targets.iter().fold(0u128, |sum, &(pos, target)| {
+        let mut live = base_used;
+        let mut peak = base_used;
+        for &(pos, target) in targets {
             let to = target.target_dtype();
-            if df.columns()[pos].dtype() == to {
-                sum
-            } else {
-                sum.saturating_add(volas_core::dtype_storage_bytes(to, h))
+            let col = &df.columns()[pos];
+            if col.dtype() != to {
+                let target_bytes = volas_core::dtype_storage_bytes(to, h);
+                peak = peak.max(live.saturating_add(target_bytes));
+                live = live.saturating_add(target_bytes);
             }
-        });
-        volas_core::admit_bytes(h, cast_bytes, "cast frame bytes").map_err(pyerr)?;
+        }
+        volas_core::admit_bytes(h, peak, "cast frame bytes").map_err(pyerr)?;
         let names = df.names().to_vec();
         for &(pos, target) in targets {
             let converted = target.cast(&df.columns()[pos])?;

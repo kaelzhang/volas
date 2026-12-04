@@ -104,13 +104,35 @@ impl AdmittedBar<'_, '_> {
     /// Immutable admitted values and labels.
     pub fn rows(&self) -> &DataFrame { &self.rows }
 
+    /// Exact reserved bytes for [`Self::reduced`], deduplicating `Arc`-shared columns.
+    pub fn reduced_bytes(&self) -> u128 {
+        let mut cache: [Option<((crate::ColumnIdentity, CombineOp), u128)>; 4] = [None; 4];
+        let mut next_slot = 0usize;
+        let mut total = 8u128;
+        for &(_, from, op) in &self.layout.ops {
+            let col = &self.rows.columns[from];
+            let key = (col.storage_identity(), op);
+            let bytes = if let Some((_, cached)) = cache.iter().flatten().find(|&&(k, _)| k == key) {
+                *cached
+            } else {
+                let computed = col.reduce_range_bytes(op, 0, 0);
+                cache[next_slot] = Some((key, computed));
+                next_slot = (next_slot + 1) & 3;
+                computed
+            };
+            total = total.saturating_add(bytes);
+        }
+        total
+    }
+
     /// Reduce a first bar on an already checked one-row index. Column operations
     /// and source positions come from the layout, rather than a fresh admission.
     pub fn reduced(&self, index: crate::Index) -> Result<AdmittedBar<'static, '_>> {
         if index.len() != 1 { return Err(schema_error()); }
+        crate::admit_bytes(1, self.reduced_bytes(), "cumulated frame bytes")?;
         let mut columns = self.rows.columns.clone();
         for &(_, from, op) in &self.layout.ops {
-            columns[from].reduce_into(0, op, &self.rows.columns[from], 0..1)?;
+            columns[from] = self.rows.columns[from].reduce_selection(op, &[0])?;
         }
         Ok(AdmittedBar { rows: Cow::Owned(self.rows.same_schema(columns, index, 0)), layout: self.layout })
     }

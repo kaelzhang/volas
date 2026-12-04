@@ -81,6 +81,7 @@ impl PySeries {
     #[pyo3(signature = (dtype_backend = "numpy"))]
     pub(crate) fn to_pandas<'py>(&self, py: Python<'py>, dtype_backend: &str) -> PyResult<Bound<'py, PyAny>> {
         let nullable = crate::pandas::nullable_backend(dtype_backend)?;
+        crate::pandas::admit_series_to_pandas(&self.inner, nullable)?;
         let pd = py.import("pandas")?;
         let kwargs = PyDict::new(py);
         kwargs.set_item("index", crate::pandas::index_to_pandas(py, &pd, self.inner.index())?)?;
