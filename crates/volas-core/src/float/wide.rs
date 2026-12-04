@@ -17,59 +17,8 @@ impl WideSum {
     /// Compress overlapping words into strictly increasing, non-overlapping
     /// order without changing the exact sum.
     pub fn compress(&mut self) {
-        if self.0.len() <= 1 {
-            return;
-        }
-        let mut sorted: Vec<Wide> = self.0.iter().copied().collect();
-        sorted.sort_unstable_by(|a, b| {
-            a.power
-                .cmp(&b.power)
-                .then_with(|| a.significand.abs().total_cmp(&b.significand.abs()))
-        });
-        // Top-down pass: merge overlapping neighbours from largest to smallest.
-        let mut down: Vec<Wide> = Vec::with_capacity(sorted.len());
-        let mut q = sorted[sorted.len() - 1];
-        for &w in sorted[..sorted.len() - 1].iter().rev() {
-            if q.is_zero() {
-                q = w;
-                continue;
-            }
-            if q.power.saturating_sub(w.power) > 54 {
-                down.push(q);
-                q = w;
-            } else {
-                let (hi, lo) = two_sum(q.significand, w.at(q.power));
-                if lo != 0.0 {
-                    down.push(Wide::with_power(hi, q.power));
-                    q = Wide::with_power(lo, q.power);
-                } else {
-                    q = Wide::with_power(hi, q.power);
-                }
-            }
-        }
-        if !q.is_zero() {
-            down.push(q);
-        }
-        // Bottom-up pass: rebuild ascending non-overlapping words.
-        self.0.clear();
-        if down.is_empty() {
-            return;
-        }
-        let mut q = down[down.len() - 1];
-        for &w in down[..down.len() - 1].iter().rev() {
-            if w.power.saturating_sub(q.power) > 54 {
-                self.0.push(q);
-                q = w;
-            } else {
-                let (hi, lo) = two_sum(w.significand, q.at(w.power));
-                if lo != 0.0 {
-                    self.0.push(Wide::with_power(lo, w.power));
-                }
-                q = Wide::with_power(hi, w.power);
-            }
-        }
-        if !q.is_zero() {
-            self.0.push(q);
+        while !is_strictly_nonoverlapping(&self.0) {
+            compress_pass(&mut self.0);
         }
     }
 
@@ -216,40 +165,78 @@ impl WideSum {
         Some(divide_slices(num_terms, div_terms))
     }
 
-    /// Compute the exact comoment numerator `count * self - a * b`.
-    /// When all inputs have at most 4 words (the common spike / multi-scale case),
-    /// computes directly in O(1) (at most 16 products). When an input has more than
-    /// 4 non-overlapping words, combines only the top 4 words first and falls back
-    /// to the full compressed expansion only when cancellation exceeds the tail margin.
-    pub fn comoment_numerator_bounded(&self, a: &Self, b: &Self, count: f64) -> Self {
-        let len_max = self.0.len().max(a.0.len()).max(b.0.len());
-        if len_max <= TOP_WORDS {
-            return self.comoment_numerator(a, b, count);
+    /// Compute `count * self - a * b` and return its exact rounded top `Wide`,
+    /// or `Wide::of(0.0)` when the exact numerator is zero.
+    pub fn comoment_wide_bounded(&self, a: &Self, b: &Self, count: f64) -> Wide {
+        self.certify_bounded_comoment(
+            a,
+            b,
+            count,
+            Self::rounded_wide,
+            |x, y| x.parts().0.to_bits() == y.parts().0.to_bits() && x.parts().1 == y.parts().1,
+        )
+    }
+
+    /// Compute the exact correctly-rounded `f64` quotient `(count * self - a * b) / divisor`.
+    /// When inputs exceed 4 non-overlapping words, certifies the rounding from the top 4 words
+    /// via monotone error-interval endpoints and falls back to the full exact comoment on any
+    /// tie or cancellation.
+    pub fn comoment_divided_by_wide(&self, a: &Self, b: &Self, count: f64, divisor: Wide) -> f64 {
+        if !divisor.significand.is_finite() || divisor.significand <= 0.0 {
+            return f64::NAN;
         }
-        if is_strictly_nonoverlapping(&self.0)
+        self.certify_bounded_comoment(
+            a,
+            b,
+            count,
+            |sum| sum.divided_by_wide(divisor),
+            |x, y| x.to_bits() == y.to_bits(),
+        )
+    }
+
+    fn certify_bounded_comoment<T: Copy>(
+        &self,
+        a: &Self,
+        b: &Self,
+        count: f64,
+        read: impl Fn(&Self) -> T,
+        same: impl Fn(T, T) -> bool,
+    ) -> T {
+        let len_max = self.0.len().max(a.0.len()).max(b.0.len());
+        if len_max > TOP_WORDS
+            && is_strictly_nonoverlapping(&self.0)
             && is_strictly_nonoverlapping(&a.0)
             && is_strictly_nonoverlapping(&b.0)
         {
-            if let Some(fast) = try_bounded_comoment(&self.0, &a.0, &b.0, count) {
-                return fast;
+            if let Some((est, err_power)) = bounded_comoment_interval(&self.0, &a.0, &b.0, count) {
+                let Some(ep) = err_power else {
+                    return read(&est);
+                };
+                let top_power = est.0[est.0.len() - 1].power;
+                if top_power.saturating_sub(ep) >= 56 {
+                    let err = Wide::with_power(1.0, ep);
+                    let mut lo = est.clone();
+                    lo.add(err.negated());
+                    lo.compress();
+                    let mut hi = est;
+                    hi.add(err);
+                    hi.compress();
+                    let r_lo = read(&lo);
+                    let r_hi = read(&hi);
+                    if same(r_lo, r_hi) {
+                        return r_lo;
+                    }
+                }
             }
         }
-        self.comoment_numerator(a, b, count)
-    }
-
-    /// Compute `self.comoment_numerator_bounded` and return its rounded top `Wide`,
-    /// or `Wide::of(0.0)` when the exact numerator is zero.
-    pub fn comoment_wide_bounded(&self, a: &Self, b: &Self, count: f64) -> Wide {
-        let mut num = self.comoment_numerator_bounded(a, b, count);
-        num.ensure_nonoverlapping();
-        num.rounded_wide()
+        let mut exact = self.comoment_numerator(a, b, count);
+        exact.compress();
+        read(&exact)
     }
 
     /// Compress into strictly non-overlapping ascending order when needed.
     pub(super) fn ensure_nonoverlapping(&mut self) {
-        if self.0.len() > 1 && !is_strictly_nonoverlapping(&self.0) {
-            self.compress();
-        }
+        self.compress();
     }
 
     /// Rigorous upper bound `w >= exact_sum(self)` for a non-negative `WideSum`,
@@ -270,16 +257,84 @@ impl WideSum {
     }
 }
 
+fn compress_pass(words: &mut Partials<Wide>) {
+    let mut sorted: Vec<Wide> = words.iter().copied().filter(|w| !w.is_zero()).collect();
+    if sorted.len() <= 1 {
+        words.clear();
+        for w in sorted {
+            words.push(w);
+        }
+        return;
+    }
+    sorted.sort_unstable_by(|a, b| {
+        a.power
+            .cmp(&b.power)
+            .then_with(|| a.significand.abs().total_cmp(&b.significand.abs()))
+    });
+    // Top-down pass: merge overlapping neighbours from largest to smallest.
+    let mut down: Vec<Wide> = Vec::with_capacity(sorted.len());
+    let mut q = sorted[sorted.len() - 1];
+    for &w in sorted[..sorted.len() - 1].iter().rev() {
+        if q.is_zero() {
+            q = w;
+            continue;
+        }
+        let (big, small) = if q.power >= w.power { (q, w) } else { (w, q) };
+        if big.power.saturating_sub(small.power) > 54 {
+            down.push(big);
+            q = small;
+        } else {
+            let (hi, lo) = two_sum(big.significand, small.at(big.power));
+            if lo != 0.0 {
+                down.push(Wide::with_power(hi, big.power));
+                q = Wide::with_power(lo, big.power);
+            } else {
+                q = Wide::with_power(hi, big.power);
+            }
+        }
+    }
+    if !q.is_zero() {
+        down.push(q);
+    }
+    // Bottom-up pass: rebuild ascending non-overlapping words.
+    words.clear();
+    if down.is_empty() {
+        return;
+    }
+    let mut q = down[down.len() - 1];
+    for &w in down[..down.len() - 1].iter().rev() {
+        if q.is_zero() {
+            q = w;
+            continue;
+        }
+        let (big, small) = if w.power >= q.power { (w, q) } else { (q, w) };
+        if big.power.saturating_sub(small.power) > 54 {
+            words.push(small);
+            q = big;
+        } else {
+            let (hi, lo) = two_sum(big.significand, small.at(big.power));
+            if lo != 0.0 {
+                words.push(Wide::with_power(lo, big.power));
+            }
+            q = Wide::with_power(hi, big.power);
+        }
+    }
+    if !q.is_zero() {
+        words.push(q);
+    }
+}
+
 fn compressed_copy(src: &WideSum) -> WideSum {
     let mut copy = src.clone();
     copy.compress();
     copy
 }
 
-/// Check whether `terms` is in strictly increasing non-overlapping order
-/// (`terms[k].power - terms[k-1].power >= 53`).
+/// Check whether every word is nonzero and `terms` is in strictly increasing
+/// non-overlapping order (`terms[k].power - terms[k-1].power >= 53`).
 fn is_strictly_nonoverlapping(terms: &[Wide]) -> bool {
-    terms.windows(2).all(|w| w[1].power.saturating_sub(w[0].power) >= 53)
+    terms.iter().all(|w| !w.is_zero())
+        && terms.windows(2).all(|w| w[1].power.saturating_sub(w[0].power) >= 53)
 }
 
 fn divide_slices(terms: &[Wide], divisor: &[Wide]) -> f64 {
@@ -298,7 +353,15 @@ fn top_slice(terms: &[Wide]) -> (&[Wide], Option<i64>) {
     }
 }
 
-fn try_bounded_comoment(s: &[Wide], a: &[Wide], b: &[Wide], count: f64) -> Option<WideSum> {
+/// Compute the top-`TOP_WORDS` comoment estimate and a strict power-of-two upper
+/// bound `2^ep > |exact - est|` on all omitted tail terms (`None` when all omitted
+/// contributions are identically zero). Returns `None` if `est` cancels to zero.
+fn bounded_comoment_interval(
+    s: &[Wide],
+    a: &[Wide],
+    b: &[Wide],
+    count: f64,
+) -> Option<(WideSum, Option<i64>)> {
     let (st, s_tail) = top_slice(s);
     let (at, a_tail) = top_slice(a);
     let (bt, b_tail) = top_slice(b);
@@ -315,31 +378,28 @@ fn try_bounded_comoment(s: &[Wide], a: &[Wide], b: &[Wide], count: f64) -> Optio
     }
     let mut est = WideSum(partials);
     est.compress();
-    let top_power = est.0.last()?.power;
-    // Upper bound on the magnitude of every omitted tail contribution.
-    let mut err_power = i64::MIN;
+    est.0.last()?;
+    // Each strictly non-overlapping omitted tail satisfies |rem| < 2^(tail_power + 1),
+    // each top sum satisfies |top| < 2^(top_power + 1), and |c| < 2^(c.power + 1).
+    // Each of the at most 4 omitted products is therefore < 2^(p1 + p2 + 2), so their
+    // sum is strictly < 4 * 2^(max_term + 2) = 2^(max_term + 4).
+    let mut max_term: Option<i64> = None;
+    let mut include = |p: i64| {
+        max_term = Some(max_term.map_or(p, |cur| cur.max(p)));
+    };
     if let Some(p) = s_tail {
-        err_power = err_power.max(p.saturating_add(c.power).saturating_add(2));
+        include(p.saturating_add(c.power));
     }
     if let (Some(ap), Some(b_top)) = (a_tail, bt.last()) {
-        err_power = err_power.max(ap.saturating_add(b_top.power).saturating_add(2));
+        include(ap.saturating_add(b_top.power));
     }
     if let (Some(bp), Some(a_top)) = (b_tail, at.last()) {
-        err_power = err_power.max(bp.saturating_add(a_top.power).saturating_add(2));
+        include(bp.saturating_add(a_top.power));
     }
     if let (Some(ap), Some(bp)) = (a_tail, b_tail) {
-        err_power = err_power.max(ap.saturating_add(bp).saturating_add(2));
+        include(ap.saturating_add(bp));
     }
-    // Require > 120 bits of margin between top_power and any omitted tail term so
-    // the top two words (106 bits) are unaffected; if a tie could still sit in the
-    // lower bits, fall back to the exact full compressed expansion.
-    if top_power.saturating_sub(err_power) >= 120
-        && est.0.len() >= 2
-        && est.0[est.0.len() - 2].power.saturating_sub(err_power) >= 8
-    {
-        return Some(est);
-    }
-    None
+    Some((est, max_term.map(|m| m.saturating_add(4))))
 }
 
 #[cfg(test)]
@@ -524,5 +584,220 @@ mod tests {
         assert_eq!(ub.upper_bound_wide().parts(), (1.5, 400));
         ub.add(Wide::new(1.0, 200));
         assert_eq!(ub.upper_bound_wide().parts(), (1.5_f64.next_up(), 400));
+    }
+
+    #[test]
+    fn compress_skips_zero_accumulator_in_bottom_up_pass_preserving_ascending_order() {
+        // Bottom-up pass cancels to zero before a higher word: without skipping a zero
+        // accumulator, Wide(0.0, 0) is pushed after (1.0, 20), breaking ascending order.
+        let mut asc_case = WideSum::default();
+        for (sig, pow) in [
+            (1.0, 20),
+            (-1.0, 47),
+            (-1.5, 98),
+            (-1.5, 98),
+            (-1.5, 98),
+            (-1.5, 98),
+            (1.0 + f64::EPSILON, 99),
+            (1.0, 100),
+            (1.0, 1023),
+        ] {
+            asc_case.0.push(Wide::new(sig, pow));
+        }
+        asc_case.compress();
+        assert!(is_strictly_nonoverlapping(&asc_case.0), "bottom-up zero cancel broke postcondition: {:?}", &*asc_case.0);
+        assert_eq!(asc_case.word_count(), 2);
+        assert_eq!(asc_case.0[0].parts(), (1.0, 20));
+        assert_eq!(asc_case.0[1].parts(), (1.0, 1023));
+    }
+
+    #[test]
+    fn compress_does_not_inject_zero_word_that_flips_divided_by_wide_sticky_sign() {
+        // Bottom-up zero between a negative lower word (-60) and 3 upper words equal to
+        // q_mid * divisor where q_mid = 2 - 2^-53 and divisor = (2 - 2^-52) * 2^300:
+        // a stray Wide(0.0, 0) fools a power-only non-overlap check and flips
+        // divided_by_wide's sticky sign from -1 to +1, flipping the rounded quotient.
+        let mut sticky_case = WideSum::default();
+        for (sig, pow) in [
+            (-1.0, -60),
+            (-1.0, 47),
+            (-1.5, 98),
+            (-1.5, 98),
+            (-1.5, 98),
+            (-1.5, 98),
+            (1.0 + f64::EPSILON, 99),
+            (1.0, 100),
+            (1.0, 195),
+            (-1.5, 249),
+            (1.0, 302),
+        ] {
+            sticky_case.0.push(Wide::new(sig, pow));
+        }
+        let divisor = Wide::new(2.0 - f64::EPSILON, 300);
+        let mut exact_sticky = WideSum::default();
+        for (sig, pow) in [(-1.0, -60), (1.0, 195), (-1.5, 249), (1.0, 302)] {
+            exact_sticky.add(Wide::new(sig, pow));
+        }
+        sticky_case.compress();
+        assert!(is_strictly_nonoverlapping(&sticky_case.0), "bottom-up zero slipped into non-overlap check: {:?}", &*sticky_case.0);
+        assert_eq!(sticky_case.divided_by_wide(divisor).to_bits(), exact_sticky.divided_by(divisor).to_bits());
+        assert_eq!(
+            sticky_case.divided_by_wide(divisor).to_bits(),
+            (2.0 - f64::EPSILON).to_bits()
+        );
+    }
+
+    #[test]
+    fn compress_eliminates_residual_overlap_after_first_pass() {
+        // Single-pass compression leaves a 52-bit overlap (53 - 1 = 52 < 53).
+        let overlap_words = [
+            (1.0, 1),
+            (-1.0000000000000036, 51),
+            (-1.0, 54),
+            (1.1249999999999996, 107),
+            (-1.6249999999999998, 161),
+            (1.5, 1199),
+        ];
+        let mut overlap = WideSum::default();
+        for (sig, pow) in overlap_words {
+            overlap.0.push(Wide::new(sig, pow));
+        }
+        let expected_before = overlap.clone().divided_by(Wide::new(1.0, 1199));
+        overlap.compress();
+        assert!(is_strictly_nonoverlapping(&overlap.0), "single-pass overlap remained after compress: {:?}", &*overlap.0);
+        assert_eq!(overlap.divided_by_wide(Wide::new(1.0, 1199)).to_bits(), expected_before.to_bits());
+    }
+
+    #[test]
+    fn bounded_comoment_resolves_exact_half_ulp_tie_from_omitted_tail() {
+        // 5-word sxy whose top-4 comoment lands on an exact half-ULP tie (2^605 + 2^552)
+        // for divisor 2^606, with the 5th word (+2^104 or -2^104) breaking the tie.
+        let big_a = 2.0_f64.powi(600);
+        let big_b = 2.0_f64.powi(548);
+        let band_hi = 2.0_f64.powi(400);
+        let band_mid = 2.0_f64.powi(300);
+        let band_lo = 2.0_f64.powi(100);
+        let xs = [1.0; 8].into_iter().chain([0.0; 8]).collect::<Vec<_>>();
+        let ys_pos = [
+            big_a, big_a, big_b, band_hi, band_mid, band_lo, 0.0, 0.0,
+            -big_a, -big_a, -big_b, band_hi, band_mid, -band_lo, 0.0, 0.0,
+        ];
+        let ys_neg = [
+            big_a, big_a, big_b, band_hi, band_mid, -band_lo, 0.0, 0.0,
+            -big_a, -big_a, -big_b, band_hi, band_mid, band_lo, 0.0, 0.0,
+        ];
+
+        for (ys, expected_hex_bits) in [
+            (&ys_pos, (0.5_f64.next_up()).to_bits()),
+            (&ys_neg, 0.5_f64.to_bits()),
+        ] {
+            let (mut sx, mut sy, mut sxy) = (WideSum::default(), WideSum::default(), WideSum::default());
+            for (&x, &y) in xs.iter().zip(ys.iter()) {
+                let (wx, wy) = (Wide::of(x), Wide::of(y));
+                sx.add_bounded(wx);
+                sy.add_bounded(wy);
+                sxy.add_float_product_bounded(wx, wy);
+            }
+            sx.compress();
+            sy.compress();
+            sxy.compress();
+            assert_eq!(sxy.word_count(), 5);
+            let divisor = Wide::new(1.0, 606);
+            let exact = sxy.comoment_numerator(&sx, &sy, 16.0).divided_by_wide(divisor);
+            let bounded = sxy.comoment_divided_by_wide(&sx, &sy, 16.0, divisor);
+            assert_eq!(exact.to_bits(), expected_hex_bits);
+            assert_eq!(bounded.to_bits(), exact.to_bits(), "bounded comoment dropped tie-breaker");
+
+            // Same exact half-ULP tie for comoment_wide_bounded (53-bit rounding of 2^605 + 2^552 ± 2^104).
+            let exact_wide = sxy.comoment_numerator(&sx, &sy, 16.0).rounded_wide();
+            let bounded_wide = sxy.comoment_wide_bounded(&sx, &sy, 16.0);
+            assert_eq!(bounded_wide.parts(), exact_wide.parts());
+        }
+
+        // Cover zero-error bounded path (empty operand), invalid divisor, bottom-up carry
+        // swap, and zero-word filtering in compress.
+        let mut five = WideSum::default();
+        for exp in [-400, -300, -200, -100, 0] {
+            five.add(Wide::new(1.0, exp));
+        }
+        five.compress();
+        let single = WideSum::of(3.0);
+        let empty = WideSum::default();
+        assert_eq!(
+            single.comoment_divided_by_wide(&empty, &five, 2.0, Wide::of(3.0)),
+            2.0
+        );
+        assert!(single.comoment_divided_by_wide(&empty, &five, 2.0, Wide::of(0.0)).is_nan());
+        assert_eq!(single.comoment_wide_bounded(&empty, &five, 2.0).parts(), (1.5, 2));
+        // Non-tie 5-word division certifies directly on the fast path.
+        assert_eq!(
+            five.comoment_divided_by_wide(&empty, &empty, 2.0, Wide::of(2.0)).to_bits(),
+            five.clone().divided_by(Wide::of(1.0)).to_bits()
+        );
+        // Zero-word filtering (all zeros and single nonzero alongside zero).
+        let mut only_zero = WideSum::default();
+        only_zero.0.push(Wide::of(0.0));
+        only_zero.compress();
+        assert!(only_zero.is_empty());
+        let mut zero_and_one = WideSum::default();
+        zero_and_one.0.push(Wide::of(0.0));
+        zero_and_one.0.push(Wide::of(1.0));
+        zero_and_one.compress();
+        assert!(is_strictly_nonoverlapping(&zero_and_one.0));
+        assert_eq!(zero_and_one.word_count(), 1);
+        // Exact top-4 cancellation (s_top == a_top * b_top) returns None from
+        // bounded_comoment_interval and falls back to expose the 5th word (2^-100).
+        let (mut zero_a, mut zero_b, mut zero_s) = (WideSum::default(), WideSum::default(), WideSum::default());
+        zero_a.add(Wide::new(1.0, 200));
+        zero_a.add(Wide::new(1.0, 0));
+        zero_b.add(Wide::new(1.0, 200));
+        zero_b.add(Wide::new(1.0, 100));
+        zero_s.add_product(&zero_a, &zero_b, 1.0);
+        zero_s.add(Wide::new(1.0, -100));
+        zero_s.compress();
+        assert_eq!(zero_s.word_count(), 5);
+        assert_eq!(zero_s.comoment_wide_bounded(&zero_a, &zero_b, 1.0).parts(), (1.0, -100));
+        assert_eq!(
+            zero_s.comoment_divided_by_wide(&zero_a, &zero_b, 1.0, Wide::new(1.0, -100)).to_bits(),
+            1.0_f64.to_bits()
+        );
+        // Partial top-word cancellation leaving top_power - err_power < 56 falls back to exact.
+        let mut cancel_a = WideSum::default();
+        for exp in [-200, -100, 0, 100, 200] {
+            cancel_a.add(Wide::new(1.0, exp));
+        }
+        cancel_a.compress();
+        // s = a^2 with a small perturbation at 2^30 (within 56 bits of err_power ~= 2^4)
+        // so top 4 words cancel down to 2^30 while err_power is ~2^4 -> falls back cleanly.
+        let mut cancel_s = WideSum::default();
+        cancel_s.add_product(&cancel_a, &cancel_a, 1.0);
+        cancel_s.add(Wide::new(1.0, 30));
+        cancel_s.compress();
+        let exact_cancel = cancel_s.comoment_numerator(&cancel_a, &cancel_a, 1.0);
+        assert_eq!(
+            cancel_s.comoment_wide_bounded(&cancel_a, &cancel_a, 1.0).parts(),
+            exact_cancel.rounded_wide().parts()
+        );
+        assert_eq!(
+            cancel_s.comoment_divided_by_wide(&cancel_a, &cancel_a, 1.0, Wide::new(1.0, 30)).to_bits(),
+            exact_cancel.divided_by_wide(Wide::new(1.0, 30)).to_bits()
+        );
+        // Bottom-up carry where q grows past the next w.power in `down`.
+        let mut carry_swap = WideSum::default();
+        for (sig, pow) in [
+            (1.5, 98),
+            (1.5, 98),
+            (1.5, 98),
+            (1.5, 98),
+            (1.5, 98),
+            (1.0 + f64::EPSILON, 99),
+            (1.0, 100),
+        ] {
+            carry_swap.0.push(Wide::new(sig, pow));
+        }
+        let carry_exact = carry_swap.clone().divided_by(Wide::new(1.0, 100));
+        carry_swap.compress();
+        assert!(is_strictly_nonoverlapping(&carry_swap.0));
+        assert_eq!(carry_swap.divided_by_wide(Wide::new(1.0, 100)).to_bits(), carry_exact.to_bits());
     }
 }
