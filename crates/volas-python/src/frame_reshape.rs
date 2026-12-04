@@ -24,7 +24,7 @@ impl PyDataFrame {
     pub(crate) fn head(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PyDataFrame> {
         let view = self.read()?;
         let (a, b) = head_tail_window(n, view.height(), true);
-        self.derive_rows(&view, &RowSel::Range(a, b))
+        self.derive_rows(&view, &RowSel::range(a, b))
     }
 
     /// Last `n` rows (pandas `tail` = `iloc[-n:]`, so a negative `n` drops the
@@ -33,7 +33,7 @@ impl PyDataFrame {
     pub(crate) fn tail(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PyDataFrame> {
         let view = self.read()?;
         let (a, b) = head_tail_window(n, view.height(), false);
-        self.derive_rows(&view, &RowSel::Range(a, b))
+        self.derive_rows(&view, &RowSel::range(a, b))
     }
     /// The `n` rows with the largest values in `column` (pandas `nlargest`).
     pub(crate) fn nlargest(
@@ -63,7 +63,7 @@ impl PyDataFrame {
         let last = keep_last(keep)?;
         if df.width() == 0 {
             let i = if last { df.height().saturating_sub(1) } else { 0 };
-            return self.derive_rows(&df, &RowSel::Range(i, (i + 1).min(df.height())));
+            return self.derive_rows(&df, &RowSel::range(i, (i + 1).min(df.height())));
         }
         let dup = Self::row_duplicated(&df, last)?;
         let positions: Vec<usize> = (0..df.height()).filter(|&i| !dup[i]).collect();
@@ -156,7 +156,7 @@ impl PyDataFrame {
         let df = view.as_ref();
         if let Some((_, step, len)) = df.index().range_parameters() {
             let rows = if len <= 1 || (step > 0) == ascending {
-                RowSel::Range(0, len)
+                RowSel::range(0, len)
             } else {
                 RowSel::Stride(RowStride::new(len - 1, len, -1))
             };
@@ -266,7 +266,7 @@ impl PyDataFrame {
                 middle = rest;
             }
             if middle.is_empty() {
-                return Ok(pf.derive_rows(&view, &RowSel::Range(first, end))?);
+                return Ok(pf.derive_rows(&view, &RowSel::range(first, end))?);
             }
             let mut positions = reserve_rows(remaining, "remaining row positions").map_err(pyerr)?;
             for &i in middle {

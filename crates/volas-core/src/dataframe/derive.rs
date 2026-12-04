@@ -580,18 +580,16 @@ impl DataFrame {
     // --- selections of rows by position --------------------------------------------------
 
     /// The rows at `positions`, decided structurally on the positions alone: rows that are
-    /// contiguous and in order are the contiguous selection ([`rows`](Self::rows)); any
-    /// other selection — rows out of order, repeated or with gaps, or none — is a new
-    /// series of the data columns ([`take_data`](Self::take_data)).
+    /// contiguous and in order (including an empty selection at row zero) continue
+    /// via [`rows`](Self::rows). Rows out of order, repeated or with gaps start a new
+    /// series of the data columns via [`take_data`](Self::take_data).
     pub fn select_rows(&self, positions: &[usize], replay: &dyn Replay) -> Result<DataFrame> {
         if positions.iter().any(|&i| i >= self.height) {
             return Err(VolasError::Shape("index selection position out of bounds".into()));
         }
-        match positions {
-            [first, ..] if positions.windows(2).all(|w| w[1] == w[0] + 1) => {
-                self.rows(*first, first + positions.len(), replay)
-            }
-            _ => self.take_data(positions),
+        match crate::index::RowSelection::Positions(positions).contiguous_range() {
+            Some((first, end)) => self.rows(first, end, replay),
+            None => self.take_data(positions),
         }
     }
 

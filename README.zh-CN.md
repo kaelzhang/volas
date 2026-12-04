@@ -766,7 +766,7 @@ left operator right
 
 ## 索引与选择
 
-volas 提供 pandas 兼容的标签 / 位置访问子集。行索引可以是 range、`DatetimeIndex`、整数索引，或**字符串索引**。
+volas 提供 pandas 兼容的标签 / 位置访问子集。行索引可以是 range、`DatetimeIndex`、整数索引，或**字符串索引**。二维索引的全列切片 `:` 和 `::1` 沿用选行结果，空选行视为连续并保留缓存指令列。显式列投影将选中的缓存列转为数据列。详见[派生帧](docs/dataframe-api.md#derived-frames)。
 
 <!-- doc-example: setup
 df = sample_bars()

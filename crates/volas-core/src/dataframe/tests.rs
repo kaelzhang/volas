@@ -86,6 +86,24 @@
     }
 
     #[test]
+    fn empty_positions_and_masks_continue_from_the_first_row() {
+        let mut df = DataFrame::new(
+            vec!["close".into(), "cached".into()],
+            vec![Column::f64(vec![2.0]), Column::f64(vec![2.0])],
+            None,
+        ).unwrap().with_origin(3).unwrap();
+        df.set_computed("cached", Arc::new(()), Reach {
+            lookback: 0, resume: 0, continuation: 0, history: History::Window,
+        }).unwrap();
+        let positions = df.select_rows(&[], &NoReplay).unwrap();
+        let mask = df.filter_mask(&[false], &NoReplay).unwrap();
+        for empty in [positions, mask] {
+            assert_eq!((empty.origin(), empty.height(), empty.width()), (3, 0, 2));
+            assert!(empty.is_computed("cached"));
+        }
+    }
+
+    #[test]
     fn append_extends() {
         let mut df = sample();
         let other = sample();

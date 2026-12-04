@@ -9,7 +9,7 @@ mod admission;
 mod numeric;
 mod range;
 pub use numeric::{IntBound, NumericSlice};
-pub use range::{RangeLabels, RowStride};
+pub use range::{RangeLabels, RowSelection, RowStride};
 pub(crate) use admission::{AppendMode, AppendPlan, IndexInput, PreparedIndex, RowPlan};
 use admission::ValidatedLabels;
 

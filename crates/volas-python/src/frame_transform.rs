@@ -231,7 +231,7 @@ impl PyDataFrame {
             !cols.iter().any(Column::has_missing)
         });
         let rows = if keep_every_row {
-            RowSel::Range(0, df.height())
+            RowSel::range(0, df.height())
         } else {
             RowSel::Positions((0..df.height())
                 .filter(|&i| if all { cols.iter().any(|c| c.is_valid(i)) }

@@ -19,7 +19,7 @@ use std::collections::HashMap;
 
 use pyo3::exceptions::PyKeyError;
 use pyo3::prelude::*;
-use volas_core::index::RowStride;
+use volas_core::index::{RowSelection, RowStride};
 use volas_core::{DataFrame, Derivation};
 use volas_directive::Replayer;
 
@@ -47,8 +47,6 @@ pub(crate) enum TfDerivation<'a> {
 
 /// A selection of the visible rows, by position.
 pub(crate) enum RowSel {
-    /// The rows `[start, end)`.
-    Range(usize, usize),
     /// A regularly spaced selection in traversal order.
     Stride(RowStride),
     /// The rows at these positions, in this order.
@@ -56,6 +54,11 @@ pub(crate) enum RowSel {
 }
 
 impl RowSel {
+    /// The rows `[start, end)`.
+    pub(crate) fn range(start: usize, end: usize) -> Self {
+        Self::Stride(RowStride::new(start, end.saturating_sub(start), 1))
+    }
+
     /// The rows a boolean `mask` over the visible rows selects.
     pub(crate) fn mask(mask: &[bool]) -> RowSel {
         RowSel::Positions(mask.iter().enumerate().filter_map(|(i, &b)| b.then_some(i)).collect())
@@ -64,24 +67,15 @@ impl RowSel {
     /// The positions these rows are, in order.
     pub(crate) fn positions(&self) -> PyResult<Vec<usize>> {
         match self {
-            RowSel::Range(a, b) => RowStride::new(*a, b.saturating_sub(*a), 1).positions().map_err(pyerr),
             RowSel::Stride(stride) => stride.positions().map_err(pyerr),
             RowSel::Positions(p) => Ok(p.clone()),
         }
     }
 
-    /// The contiguous range these rows are, if they are one (in order, at least one row).
-    fn range(&self) -> Option<(usize, usize)> {
+    fn selection(&self) -> RowSelection<'_> {
         match self {
-            RowSel::Range(a, b) => Some((*a, (*b).max(*a))),
-            RowSel::Stride(stride) => {
-                let (first, len, _) = stride.parts();
-                (len == 1).then_some((first, first + 1))
-            }
-            RowSel::Positions(p) => match p.as_slice() {
-                [first, ..] if p.windows(2).all(|w| w[1] == w[0] + 1) => Some((*first, first + p.len())),
-                _ => None,
-            },
+            RowSel::Stride(stride) => RowSelection::Stride(*stride),
+            RowSel::Positions(p) => RowSelection::Positions(p),
         }
     }
 }
@@ -163,15 +157,16 @@ impl PyDataFrame {
     /// other starts a new series ([`Derivation::NewSeries`]); a time-frame frame's model
     /// is kept where the result is still one of its bars.
     pub(crate) fn derive_rows(&self, view: &Fresh, sel: &RowSel) -> PyResult<PyDataFrame> {
-        let range = sel.range();
-        let (inner, mode) = match (range, sel) {
+        let selection = sel.selection();
+        let range = selection.contiguous_range();
+        let (inner, mode) = match (range, selection) {
             (Some((a, b)), _) => (view.contiguous(a, b)?, Derivation::Continue),
-            (None, RowSel::Stride(stride)) => {
+            (None, RowSelection::Stride(stride)) => {
                 let (first, len, step) = stride.parts();
                 let physical = RowStride::new(view.range().0 + first, len, step);
                 (view.physical().take_data_stride(physical).map_err(pyerr)?, Derivation::NewSeries)
             }
-            (None, RowSel::Positions(p)) => {
+            (None, RowSelection::Positions(p)) => {
                 let start = view.range().0;
                 let df = if start == 0 {
                     view.physical().take_data(p)
@@ -181,7 +176,6 @@ impl PyDataFrame {
                 }.map_err(pyerr)?;
                 (df, Derivation::NewSeries)
             }
-            (None, RowSel::Range(..)) => unreachable!("a range is contiguous"), // LCOV_EXCL_LINE
         };
         let ends_forming = range.is_some_and(|(a, b)| b > a && b == view.rows());
         let tf_rule = if ends_forming { TfDerivation::Keep } else { TfDerivation::Relabel };
