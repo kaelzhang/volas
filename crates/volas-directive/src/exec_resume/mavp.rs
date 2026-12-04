@@ -169,7 +169,7 @@ impl Mavp {
     /// Whether `words` are a state of this line: its recursive layout
     /// ([`recursive_layout`](Self::recursive_layout)) or, for a finite average,
     /// `[rows seen, (period, cursor, words...)...]` with distinct declared periods in
-    /// ascending order and cursors in `(lookback, seen]`.
+    /// ascending order and cursors in `[start(stage), seen]`.
     pub(super) fn admits(&self, words: &[f64]) -> bool {
         if self.recursive() { return self.recursive_layout(words).is_some(); }
         let Some(width) = MaStage::new(self.hi, self.matype).map(|stage| stage.state_len()) else { return false; };
@@ -183,8 +183,9 @@ impl Mavp {
             period.inspect(|&p| last = p).is_some_and(|p| {
                 MaStage::new(p, self.matype).is_some_and(|stage| {
                     let len = stage.state_len();
+                    let first = self.start(stage);
                     decode_state_count(entry[1])
-                        .is_some_and(|cursor| cursor > self.lookback && cursor <= seen)
+                        .is_some_and(|cursor| cursor >= first && cursor <= seen)
                         && stage.admits_state(&entry[2..2 + len])
                         && entry[2 + len..].iter().all(|&w| w == 0.0)
                 })
@@ -830,6 +831,46 @@ mod tests {
             bad[at] = word;
             assert!(!mavp.admits(&bad), "word {at} = {word}");
             assert!(mavp.resume(&real, &periods, (0, 0), &bad, 12, &mut Vec::new()).is_none(), "word {at} = {word}");
+        }
+    }
+
+    /// A finite stage whose cursor is a valid count in `[start(stage), seen]` that has not
+    /// yet filled its window (such as a TRIMA stage at `seen = 5, cursor = 4` for `hi = 6`)
+    /// is admitted by its words alone and declined when `step` meets the rows; a cursor
+    /// outside `[start(stage), seen]` or an invalid stage slide word is refused outright.
+    #[test]
+    fn finite_trima_stage_distinguishes_unfilled_cursor_from_invalid_words() {
+        let mavp = Mavp::new(&[2, 6, 5].map(ArgValue::Usize));
+        let real: Vec<f64> = (10..22).map(f64::from).collect();
+        let periods = vec![5.0; real.len()];
+        let own = mavp.pass(&real[..11], &periods[..11], 0, &[]).unwrap().after;
+        assert_eq!(own[1], 5.0);
+
+        // `lookback = 5`, `stage.lookback() = 4`, so `start(stage) = 1`.
+        // `seen = 5`, `cursor = 4` puts the stage at `seed = 3` (delayed window still unfilled).
+        let mut unfilled = own.clone();
+        unfilled[0] = 5.0;
+        unfilled[2] = 4.0;
+        unfilled[3 + 8..3 + 12].copy_from_slice(&[f64::INFINITY, 0.0, 0.0, 4.0]);
+        assert!(mavp.admits(&unfilled), "unfilled stage cursor with valid counts must be admitted");
+        let mut out = vec![99.0];
+        assert!(mavp.resume(&real, &periods, (0, 0), &unfilled, 11, &mut out).is_none());
+        assert_eq!(out, vec![99.0]);
+
+        // Cursors before `start(stage) = 1`, past `seen = 5`, or non-counts are refused.
+        for bad_cursor in [0.0, 6.0, -1.0, 1.5, f64::NAN, f64::INFINITY] {
+            let mut bad = unfilled.clone();
+            bad[2] = bad_cursor;
+            assert!(!mavp.admits(&bad), "cursor={bad_cursor} must be refused");
+            assert!(mavp.resume(&real, &periods, (0, 0), &bad, 11, &mut Vec::new()).is_none());
+        }
+
+        // Invalid delayed-slide counts (`bad > a = 3` or `bad > pos`) stay refused.
+        for bad_slide in [[0.0, 0.0, 4.0, 4.0], [0.0, 0.0, 3.0, 2.0]] {
+            let mut bad = unfilled.clone();
+            bad[3 + 8..3 + 12].copy_from_slice(&bad_slide);
+            assert!(!mavp.admits(&bad), "slide={bad_slide:?} must be refused");
+            assert!(mavp.resume(&real, &periods, (0, 0), &bad, 11, &mut Vec::new()).is_none());
         }
     }
 
