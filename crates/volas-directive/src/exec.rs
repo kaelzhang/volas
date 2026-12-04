@@ -14,6 +14,12 @@ use volas_core::DataFrame;
 use volas_core::{Result, VolasError};
 use volas_time::Span;
 
+#[inline]
+fn admit_frame<'a>(df: Frame<'a>, node: &Ast) -> Result<Frame<'a>> {
+    volas_core::admit_bytes(df.height(), working_bytes(node, df.height()), "directive working values")?;
+    Ok(df)
+}
+
 /// Execute a directive node against `df`.
 ///
 /// Numbers keep their exactness: an integer literal is an int64 column, a
@@ -22,7 +28,7 @@ use volas_time::Span;
 /// Booleans carry presence: a comparison with a
 /// missing operand is missing, and `~ & | ^` use Kleene logic.
 pub fn execute(df: &DataFrame, node: &Ast) -> Result<Column> {
-    execute_node(df.into(), node.node())
+    execute_node(admit_frame(df.into(), node)?, node.node())
 }
 
 pub(crate) fn execute_node(df: Frame<'_>, node: &BoundNode) -> Result<Column> {
@@ -155,7 +161,7 @@ pub(crate) fn execute_inputs(ops: &Operands, cmd: &crate::complete::BoundCommand
 
 pub use crate::exec_resume::{
     admits_checkpoint, admits_state, capture, capture_states, checkpoint, checkpoint_raw_columns, checkpoints, execute_resume, execute_resume_step, execute_with_states, execute_with_states_and_anchors, execute_for_cache, initial_state, replay,
-    replay_live, replay_raw, ResumeScratch, WithStates,
+    replay_live, replay_raw, working_bytes, ResumeScratch, WithStates,
 };
 pub use crate::exec_resume::prefix::requires_prefix_checkpoint;
 

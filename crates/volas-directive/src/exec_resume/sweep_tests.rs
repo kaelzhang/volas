@@ -407,13 +407,13 @@ fn mavp_boundary_layout_and_admission_share_one_owner() {
         }
         assert!(!super::admits_state(&node, &forged_first), "matype={matype}: forged stage_seen=0 admitted");
         let bad_point = volas_core::Checkpoint { at: point.at, state: Some(forged_first.into()), raw_rows: 0, raw: Vec::new() };
-        assert!(super::replay(&longer, &node, &bad_point, longer.height(), 0).is_none(), "matype={matype}: replay accepted forged boundary");
+        assert!(super::replay(&longer, &node, &bad_point, longer.height(), 0).unwrap().is_none(), "matype={matype}: replay accepted forged boundary");
 
         // 2. Forge outer seen = 1 while keeping seeded stage entries.
         let mut forged_seen = cp.clone();
         forged_seen[6] = 1.0;
         assert!(!super::admits_state(&node, &forged_seen), "matype={matype}: forged outer seen=1 admitted");
         let bad_seen = volas_core::Checkpoint { at: point.at, state: Some(forged_seen.into()), raw_rows: 0, raw: Vec::new() };
-        assert!(super::replay(&longer, &node, &bad_seen, longer.height(), 0).is_none(), "matype={matype}: replay accepted forged outer seen");
+        assert!(super::replay(&longer, &node, &bad_seen, longer.height(), 0).unwrap().is_none(), "matype={matype}: replay accepted forged outer seen");
     }
 }

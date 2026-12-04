@@ -155,6 +155,7 @@ impl DataFrame {
                 }
             }
             let mut seen_computed: HashSet<&str> = HashSet::with_capacity(computed.len());
+            let mut unbacked_raw_bytes = 0u128;
             for column in &computed {
                 let name = column.name.as_str();
                 if column.valid_rows > self.height
@@ -216,6 +217,11 @@ impl DataFrame {
                     };
                     if !structural || !admits(&directive, Carried::Checkpoint(point)) {
                         return Err(field("checkpoint.raw"));
+                    }
+                    if point.state.is_none() && point.raw.is_empty() {
+                        unbacked_raw_bytes = unbacked_raw_bytes
+                            .saturating_add(Checkpoint::unbacked_raw_bytes(point.raw_rows));
+                        crate::admit_bytes(point.raw_rows, unbacked_raw_bytes, "checkpoint raw rows")?;
                     }
                 }
                 bound.push((directive, reach));
@@ -582,5 +588,61 @@ mod tests {
             let error = read(bad).unwrap_err();
             assert!(matches!(&error, VolasError::Value(why) if why.contains("\"checkpoint.raw\" of")), "{error}");
         }
+    }
+
+    #[test]
+    fn zero_column_raw_checkpoint_exceeding_host_memory_is_refused() {
+        let bind = |_: &str| Ok((directive(), reach(2)));
+        let host = crate::host_memory() as usize;
+        let over = host / std::mem::size_of::<f64>() + 1;
+        let half = host / (2 * std::mem::size_of::<f64>()) + 1;
+
+        // Single zero-column raw warm-up checkpoint past physical memory.
+        let one = DataFrame::new(
+            vec!["x".into(), "m".into()],
+            vec![Column::f64(vec![1.0]), Column::f64(vec![1.0])],
+            None,
+        ).unwrap();
+        let single = Continuation {
+            origin: over,
+            stale_by_write: false,
+            lead: vec![],
+            computed: vec![ComputedContinuation {
+                name: "m".into(),
+                valid_rows: 1,
+                since: 0,
+                first_present: None,
+                state: None,
+                state_before_last: None,
+                checkpoint: Some(Checkpoint::with_raw(over - 1, over, vec![])),
+                lost: None,
+            }],
+        };
+        let err = one.with_continuation(single, bind, admit).unwrap_err();
+        assert!(matches!(&err, VolasError::Memory(msg) if msg.contains("checkpoint raw rows")), "{err}");
+
+        // Two zero-column raw checkpoints that each fit alone but cumulatively exceed host memory.
+        let two = DataFrame::new(
+            vec!["x".into(), "m1".into(), "m2".into()],
+            vec![Column::f64(vec![1.0]); 3],
+            None,
+        ).unwrap();
+        let pair = Continuation {
+            origin: half,
+            stale_by_write: false,
+            lead: vec![],
+            computed: ["m1", "m2"].into_iter().map(|name| ComputedContinuation {
+                name: name.into(),
+                valid_rows: 1,
+                since: 0,
+                first_present: None,
+                state: None,
+                state_before_last: None,
+                checkpoint: Some(Checkpoint::with_raw(half - 1, half, vec![])),
+                lost: None,
+            }).collect(),
+        };
+        let err = two.with_continuation(pair, bind, admit).unwrap_err();
+        assert!(matches!(&err, VolasError::Memory(msg) if msg.contains("checkpoint raw rows")), "{err}");
     }
 }

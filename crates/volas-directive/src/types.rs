@@ -344,6 +344,7 @@ pub struct Ast {
     continuation: Continuation,
     resume_rows: usize,
     resume_inputs: usize,
+    working_buffers: usize,
 }
 
 impl Ast {
@@ -351,7 +352,8 @@ impl Ast {
     pub(crate) fn bound(root: BoundNode) -> Self {
         let continuation = crate::exec_resume::plan(&root);
         let (resume_rows, resume_inputs) = crate::lookback::resume_rows(&continuation);
-        Self { root, continuation, resume_rows, resume_inputs }
+        let working_buffers = crate::exec_resume::working_buffers(&root, &continuation);
+        Self { root, continuation, resume_rows, resume_inputs, working_buffers }
     }
 
     /// Read the validated root. A detached clone is not an executable directive.
@@ -364,6 +366,9 @@ impl Ast {
     /// The minimum raw frame rows a continuation needs before its first new row
     /// when finite-window nodes read their carried tails from state.
     pub fn resume_inputs(&self) -> usize { self.resume_inputs }
+
+    /// Simultaneous 8-byte row buffers required to evaluate or replay this directive.
+    pub(crate) fn working_buffers(&self) -> usize { self.working_buffers }
 }
 
 impl PartialEq for Ast {

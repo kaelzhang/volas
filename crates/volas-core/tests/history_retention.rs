@@ -21,8 +21,8 @@ unsafe impl GlobalAlloc for Counting {
 static ALLOCATOR: Counting = Counting;
 struct NoReplay;
 impl Replay for NoReplay {
-    fn boundary(&self, _: &DataFrame, _: &str, _: usize) -> Option<Checkpoint> { None }
-    fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> Option<(Vec<f64>, Option<Vec<f64>>)> { None }
+    fn boundary(&self, _: &DataFrame, _: &str, _: usize) -> volas_core::Result<Option<Checkpoint>> { Ok(None) }
+    fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> volas_core::Result<Option<volas_core::CarriedStates>> { Ok(None) }
 }
 
 fn retained(rows: usize, middle: bool, chunked: bool) -> isize {

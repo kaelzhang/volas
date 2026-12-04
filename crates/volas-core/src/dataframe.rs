@@ -618,7 +618,7 @@ pub use admit::Retained;
 mod cells;
 pub use cells::{CellWrite, CellWrites};
 mod derive;
-pub use derive::Replay;
+pub use derive::{CarriedStates, Replay};
 mod lead;
 mod computed;
 pub use computed::StaleComputed;

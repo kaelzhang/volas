@@ -138,7 +138,18 @@ impl<'py> RawPlan<'py> {
         }
         // Pass B: admit every column's declared length against the shared budget, then
         // check row bounds, height match with `raw_rows` and dtype compatibility against
-        // the frame and lead before copying.
+        // the frame and lead before copying. A zero-column raw warm-up checkpoint carries
+        // no column buffers, so charge its replay working set against the shared budget
+        // directly; a backed one additionally checks its replay working set fits alongside
+        // the admitted frame before materializing any raw buffer.
+        if pairs.is_empty() {
+            budget.charge(
+                raw_rows,
+                volas_directive::exec::working_bytes(node, raw_rows),
+                "checkpoint raw rows",
+            )?;
+            return Ok(RawPlan(Vec::new()));
+        }
         let mut planned = Vec::with_capacity(pairs.len());
         for (name, col_obj) in pairs {
             planned.push((name, ColumnPlan::inspect(&col_obj, budget)?));
@@ -153,6 +164,11 @@ impl<'py> RawPlan<'py> {
             }
             *history_dtypes.get_mut(name.as_str()).expect("admitted data column") = joined;
         }
+        budget.check_additional(
+            raw_rows,
+            volas_directive::exec::working_bytes(node, raw_rows),
+            "checkpoint raw rows",
+        )?;
         Ok(RawPlan(planned))
     }
 

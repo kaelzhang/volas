@@ -116,6 +116,13 @@ impl Checkpoint {
         Some((start, end))
     }
 
+    /// Minimum byte footprint of an unbacked raw warm-up checkpoint span (`raw.is_empty()`):
+    /// one 8-byte `f64` slot per declared warm-up row.
+    #[inline]
+    pub fn unbacked_raw_bytes(raw_rows: usize) -> u128 {
+        (raw_rows as u128).saturating_mul(std::mem::size_of::<f64>() as u128)
+    }
+
     fn words(&self) -> usize {
         self.raw.iter().fold(self.state.as_ref().map_or(0, |state| state.len()),
             |words, (_, column)| words.saturating_add(column.len()))

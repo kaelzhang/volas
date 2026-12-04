@@ -12,11 +12,10 @@ use crate::tz::Tz;
 struct Replayed;
 
 impl Replay for Replayed {
-    fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> Option<(Vec<f64>, Option<Vec<f64>>)> { None }
+    fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> Result<Option<crate::CarriedStates>> { Ok(None) }
 
-    fn boundary(&self, frame: &DataFrame, _: &str, start: usize) -> Option<Checkpoint> {
-        let row = (frame.origin() + start).checked_sub(1)?;
-        Some(Checkpoint::with_state(row, vec![row as f64]))
+    fn boundary(&self, frame: &DataFrame, _: &str, start: usize) -> Result<Option<Checkpoint>> {
+        Ok((frame.origin() + start).checked_sub(1).map(|row| Checkpoint::with_state(row, vec![row as f64])))
     }
 }
 
@@ -324,10 +323,10 @@ fn a_middle_selection_carries_no_states_and_replays_nothing() {
     assert_eq!(mid.lead_rows(), 3); // ema's whole history before it
     // The lazy interface is invoked only when continuation is requested; a replay
     // without an executable history declines rather than fabricate end states.
-    assert_eq!(counting.continuation(&mid, "ema", mid.height()), None);
+    assert_eq!(counting.continuation(&mid, "ema", mid.height()), Ok(None));
     assert_eq!(counting.0.get(), 1);
-    assert_eq!(NoReplay.continuation(&mid, "ema", mid.height()), None);
-    assert_eq!(Replayed.continuation(&mid, "ema", mid.height()), None);
+    assert_eq!(NoReplay.continuation(&mid, "ema", mid.height()), Ok(None));
+    assert_eq!(Replayed.continuation(&mid, "ema", mid.height()), Ok(None));
 }
 
 #[test]
@@ -534,9 +533,9 @@ fn a_frame_is_labelled_by_unique_labels() {
 struct Counting(std::cell::Cell<usize>);
 
 impl Replay for Counting {
-    fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> Option<(Vec<f64>, Option<Vec<f64>>)> { self.0.set(self.0.get() + 1); None }
+    fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> Result<Option<crate::CarriedStates>> { self.0.set(self.0.get() + 1); Ok(None) }
 
-    fn boundary(&self, frame: &DataFrame, name: &str, start: usize) -> Option<Checkpoint> {
+    fn boundary(&self, frame: &DataFrame, name: &str, start: usize) -> Result<Option<Checkpoint>> {
         self.0.set(self.0.get() + 1);
         Replayed.boundary(frame, name, start)
     }

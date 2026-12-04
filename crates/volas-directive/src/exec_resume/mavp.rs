@@ -941,7 +941,7 @@ mod live_replay_cost_tests {
         let slice = frame.rows(start, 700, &crate::Replayer).unwrap();
         let work = BOUNDARY_ADVANCES.replace(0);
         assert_eq!(work, 39 * start, "slice starting at {start}");
-        let states = crate::replay::states_at(&slice, text, slice.height()).unwrap();
+        let states = crate::replay::states_at(&slice, text, slice.height()).unwrap().unwrap();
         assert_eq!(BOUNDARY_ADVANCES.get(), 0, "terminal replay starting at {start}");
         let expected = crate::exec::execute_with_states(&frame.slice_data(0, 700).unwrap(), &node).unwrap();
         assert_eq!(Some(states.0), expected.1);

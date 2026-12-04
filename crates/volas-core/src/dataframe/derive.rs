@@ -35,6 +35,9 @@ use crate::index::{Index, IndexKind};
 
 use super::{Checkpoint, CheckpointRef, ComputedMeta, DataFrame, Reach, ANCHOR_SPACING, STALE_BY_APPEND};
 
+/// The continuation states as of a row and the row before it (`(after, before)`).
+pub type CarriedStates = (Vec<f64>, Option<Vec<f64>>);
+
 /// The directive layer's half of a contiguous selection: the history of a recursive
 /// cached column carried by its state at a row the source frame keeps no point of it
 /// near. The core knows where a column's history is; only the directive layer can replay
@@ -43,13 +46,13 @@ pub trait Replay {
     /// For the recursive cached column `name` of `frame` (carried by its state): the
     /// checkpoint of its history as of the row before `frame`'s row `start` — replayed
     /// from the history `frame` holds of the column (the nearest anchor, its checkpoint
-    /// or the history's start), reading the rows in place. `None` when it cannot be
-    /// replayed.
-    fn boundary(&self, frame: &DataFrame, name: &str, start: usize) -> Option<Checkpoint>;
+    /// or the history's start), reading the rows in place. `Ok(None)` when it cannot be
+    /// replayed; `Err(VolasError::Memory(_))` when replay exceeds host memory.
+    fn boundary(&self, frame: &DataFrame, name: &str, start: usize) -> Result<Option<Checkpoint>>;
 
     /// The continuation states as of rows `end - 1` and `end - 2`, lazily recovered
     /// from this cached column's history. The directive layer owns their format.
-    fn continuation(&self, frame: &DataFrame, name: &str, end: usize) -> Option<(Vec<f64>, Option<Vec<f64>>)>;
+    fn continuation(&self, frame: &DataFrame, name: &str, end: usize) -> Result<Option<CarriedStates>>;
 }
 
 /// A replay that never has the history (core tests: a selection that needs it keeps the
@@ -59,12 +62,12 @@ pub(crate) struct NoReplay;
 
 #[cfg(test)]
 impl Replay for NoReplay {
-    fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> Option<(Vec<f64>, Option<Vec<f64>>)> {
-        None
+    fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> Result<Option<CarriedStates>> {
+        Ok(None)
     }
 
-    fn boundary(&self, _: &DataFrame, _: &str, _: usize) -> Option<Checkpoint> {
-        None
+    fn boundary(&self, _: &DataFrame, _: &str, _: usize) -> Result<Option<Checkpoint>> {
+        Ok(None)
     }
 }
 
@@ -151,7 +154,7 @@ impl DataFrame {
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
         self.admit_slice_bytes(start, end)?;
-        let computed = self.continued_columns(start, end, replay, live);
+        let computed = self.continued_columns(start, end, replay, live)?;
         let mut copied_lead = None;
         let columns: Vec<Column> = if live {
             self.columns.iter().map(|c| c.slice_with_spare(start, end, end - start)).collect::<Result<Vec<_>>>()?
@@ -207,18 +210,18 @@ impl DataFrame {
     }
 
     fn continued_columns(&self, start: usize, end: usize, replay: &dyn Replay, live: bool)
-        -> SeededHashMap<Arc<str>, ComputedMeta>
+        -> Result<SeededHashMap<Arc<str>, ComputedMeta>>
     {
         let mut computed = SeededHashMap::with_capacity_and_hasher(self.computed.len(), Default::default());
         for (name, meta) in &self.computed {
-            let mut continued = self.continued(name, meta, start, end, replay);
+            let mut continued = self.continued(name, meta, start, end, replay)?;
             // Compaction replaces its source immediately. Preserve the recycled
             // buffer, which becomes unique when that source is dropped, rather
             // than allocate it again at the first resumed row of every cycle.
             if live { continued.scratch = meta.scratch.clone(); }
             computed.insert(name.clone(), continued);
         }
-        computed
+        Ok(computed)
     }
 
     /// The last `rows` rows, as a bounded window keeps them when it drops its older ones:
@@ -236,7 +239,7 @@ impl DataFrame {
         if start == 0 { return Ok(()); }
         self.admit_slice_bytes(start, end)?;
         let kept = end - start;
-        let computed = self.continued_columns(start, end, replay, true);
+        let computed = self.continued_columns(start, end, replay, true)?;
         let lead = self.lead_before(start, &computed)?;
         let index = self.index.slice(start, end);
         for column in &mut self.columns { column.compact_range(start, end, kept)?; }
@@ -256,7 +259,7 @@ impl DataFrame {
     /// Cached column `name` (`meta`) as the selection `[start, end)` of this frame keeps
     /// it: its valid rows, its states as of its last valid row there (this frame's, when
     /// it is the same row), and the nearest point of its history before the rows it holds.
-    fn continued(&self, name: &str, meta: &ComputedMeta, start: usize, end: usize, replay: &dyn Replay) -> ComputedMeta {
+    fn continued(&self, name: &str, meta: &ComputedMeta, start: usize, end: usize, replay: &dyn Replay) -> Result<ComputedMeta> {
         let first = self.origin + start;
         let held_end = self.origin + end;
         let valid = meta.valid_rows.saturating_sub(start).min(end - start);
@@ -283,7 +286,7 @@ impl DataFrame {
         };
         let boundary = match boundary_needed && lazy.is_none() {
             true => {
-                let boundary = replay.boundary(self, name, start).map(CheckpointRef::from);
+                let boundary = replay.boundary(self, name, start)?.map(CheckpointRef::from);
                 // A distant replay may publish new anchors on the selected rows.
                 anchors = meta.anchors.bounded(first, last.saturating_sub(1));
                 boundary
@@ -299,7 +302,7 @@ impl DataFrame {
         // the state before describes the row before the last, which must be held (the
         // boundary checkpoint stands for the row before the first)
         let before = before.filter(|_| state.is_some() && last - 1 > first);
-        ComputedMeta {
+        Ok(ComputedMeta {
             directive: Arc::clone(&meta.directive),
             reach: meta.reach,
             valid_rows: valid,
@@ -314,7 +317,7 @@ impl DataFrame {
             pending: meta.pending.as_ref().filter(|cp| covers(cp.position())).cloned(),
             lost: meta.lost.clone(),
             first_present: meta.first_present_before(held_end),
-        }
+        })
     }
 
     /// The nearest point of recursion `meta`'s history before absolute row `first` that a

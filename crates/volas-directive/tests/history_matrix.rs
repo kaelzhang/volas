@@ -55,7 +55,7 @@ fn check(df: &DataFrame, node: &Ast, operands: usize) -> Vec<String> {
             let part = df.slice_data(cut / 2, n).unwrap();
             if let Some(kept) = checkpoint(&part, node, Some(state.to_vec()), cut - cut / 2, false) {
                 FROM_STATE.with(|c| c.set(c.get() + 1));
-                match replay(&part, node, &kept, part.height(), df.origin()) {
+                match replay(&part, node, &kept, part.height(), df.origin()).unwrap() {
                     Some((got, _)) => {
                         if let Some(why) = first_diff(&got.to_f64_vec().unwrap(), &whole[cut..]) {
                             fails.push(format!("replay from a carried state at {cut}: {why}"));
@@ -68,7 +68,7 @@ fn check(df: &DataFrame, node: &Ast, operands: usize) -> Vec<String> {
         // the frame a bounded window keeps: from the rows its operands read before the cut
         let frame = df.slice_data(cut - operands, n).unwrap();
         let end = frame.height();
-        match replay(&frame, node, &cp, end, df.origin()) {
+        match replay(&frame, node, &cp, end, df.origin()).unwrap() {
             Some((got, next)) => {
                 if let Some(why) = first_diff(&got.to_f64_vec().unwrap(), &whole[cut..]) {
                     fails.push(format!("replay from {cut}: {why}"));
@@ -79,11 +79,11 @@ fn check(df: &DataFrame, node: &Ast, operands: usize) -> Vec<String> {
         }
         // chained: up to the middle of the rest, then on from there
         let mid = cut + (n - cut) / 2;
-        let Some((a, cp2)) = replay(&frame, node, &cp, mid - (cut - operands), df.origin()) else {
+        let Some((a, cp2)) = replay(&frame, node, &cp, mid - (cut - operands), df.origin()).unwrap() else {
             fails.push(format!("replay {cut}..{mid} declined"));
             continue;
         };
-        let Some((b, _)) = replay(&frame, node, &cp2, end, df.origin()) else {
+        let Some((b, _)) = replay(&frame, node, &cp2, end, df.origin()).unwrap() else {
             fails.push(format!("replay {mid}.. declined"));
             continue;
         };
@@ -266,12 +266,12 @@ fn a_warm_up_checkpoint_keeps_bounded_seed_state() {
     let cp = capture(&df, &node, 4).unwrap();
     assert!(cp.state.is_some());
     assert!(cp.raw.is_empty());
-    let (got, next) = replay(&df.slice_data(4, 40).unwrap(), &node, &cp, 36, df.origin()).unwrap();
+    let (got, next) = replay(&df.slice_data(4, 40).unwrap(), &node, &cp, 36, df.origin()).unwrap().unwrap();
     let want = execute(&df, &node).unwrap().to_f64_vec().unwrap();
     assert!(first_diff(&got.to_f64_vec().unwrap(), &want[4..]).is_none());
     assert!(next.state.is_some());
     // a replay with nothing after the checkpoint keeps it
-    let (none, same_cp) = replay(&df.slice_data(4, 40).unwrap(), &node, &cp, 0, df.origin()).unwrap();
+    let (none, same_cp) = replay(&df.slice_data(4, 40).unwrap(), &node, &cp, 0, df.origin()).unwrap().unwrap();
     assert_eq!(none.len(), 0);
     assert_eq!(same_cp.at, cp.at);
     assert_eq!(same_cp.state.unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -288,17 +288,17 @@ fn a_replay_that_cannot_run_declines() {
     assert!(capture(&df, &parse("llv:5").unwrap(), 10).is_none()); // no continuation
     assert!(capture(&df, &ema, 0).is_none());
     assert!(capture(&df, &ema, 41).is_none());
-    assert!(replay(&df, &parse("llv:5").unwrap(), &cp, 40, df.origin()).is_none());
-    assert!(replay(&df.slice_data(11, 40).unwrap(), &ema, &cp, 29, df.origin()).is_none()); // starts after the row
-    assert!(replay(&df, &ema, &cp, 41, df.origin()).is_none()); // past the frame
-    assert!(replay(&df, &ema, &cp, 5, df.origin()).is_none()); // ends before the checkpoint
+    assert!(replay(&df, &parse("llv:5").unwrap(), &cp, 40, df.origin()).unwrap().is_none());
+    assert!(replay(&df.slice_data(11, 40).unwrap(), &ema, &cp, 29, df.origin()).unwrap().is_none()); // starts after the row
+    assert!(replay(&df, &ema, &cp, 41, df.origin()).unwrap().is_none()); // past the frame
+    assert!(replay(&df, &ema, &cp, 5, df.origin()).unwrap().is_none()); // ends before the checkpoint
     let atr = parse("atr:5").unwrap();
-    assert!(replay(&df, &atr, &cp, 40, df.origin()).is_none()); // reads high / low: no column
+    assert!(replay(&df, &atr, &cp, 40, df.origin()).unwrap().is_none()); // reads high / low: no column
     let mut other = cp.clone();
     let mut malformed = other.state.take().unwrap().to_vec();
     malformed.push(0.0);
     other.state = Some(malformed.into());
-    assert!(replay(&df, &ema, &other, 40, df.origin()).is_none()); // malformed serialized state
+    assert!(replay(&df, &ema, &other, 40, df.origin()).unwrap().is_none()); // malformed serialized state
     assert!(capture(&df, &atr, 10).is_none());
     // A carried state includes its input tail; without a state, only whole history
     // can supply a warm-up checkpoint's raw rows.
@@ -309,7 +309,7 @@ fn a_replay_that_cannot_run_declines() {
     assert!(checkpoint(&df, &ema, state.clone(), 0, true).is_none());
     assert!(checkpoint(&df, &ema, state.clone(), 41, true).is_none());
     assert!(checkpoint(&df, &parse("llv:5").unwrap(), state.clone(), 10, true).is_none());
-    assert!(replay(&df, &atr, &checkpoint(&df, &atr, state, 10, true).unwrap(), 40, df.origin()).is_none());
+    assert!(replay(&df, &atr, &checkpoint(&df, &atr, state, 10, true).unwrap(), 40, df.origin()).unwrap().is_none());
 }
 
 /// A line without a recursion depends on its lookback's rows alone: computed over just
@@ -384,7 +384,7 @@ fn macdext_wma_tema_checkpoint_replays_the_complete_window() {
     let kept = df.slice_data(40, 160).unwrap();
     let mut from = 82;
     for end in [83, 90, 160] {
-        let (got, next) = replay(&kept, &node, &cp, end - 40, df.origin()).unwrap();
+        let (got, next) = replay(&kept, &node, &cp, end - 40, df.origin()).unwrap().unwrap();
         assert_eq!(got.to_f64_vec().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             full[from..end].iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "rows {from}..{end}");
         let fresh = capture(&df, &node, end).unwrap();

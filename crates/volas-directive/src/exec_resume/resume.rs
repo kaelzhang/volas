@@ -57,7 +57,10 @@ pub(super) fn resume_carried(
     df: Frame<'_>, node: &Ast, prev_state: &[f64], rows: std::ops::Range<usize>, since: usize,
     prefix: super::prefix::Use,
 ) -> Option<(Column, Vec<f64>)> {
-    if !super::holds_operands(df.data(), node, rows.start, since) {
+    let count = rows.end.min(df.height()).saturating_sub(rows.start);
+    if !super::holds_operands(df.data(), node, rows.start, since)
+        || volas_core::admit_bytes(count, super::working_bytes(node, count), "directive working values").is_err()
+    {
         return None;
     }
     if super::chain::chained(node) {

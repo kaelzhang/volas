@@ -274,11 +274,11 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
     };
     struct NoReplay;
     impl Replay for NoReplay {
-        fn boundary(&self, _: &DataFrame, _: &str, _: usize) -> Option<volas_core::Checkpoint> {
-            None
+        fn boundary(&self, _: &DataFrame, _: &str, _: usize) -> volas_core::Result<Option<volas_core::Checkpoint>> {
+            Ok(None)
         }
-        fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> Option<(Vec<f64>, Option<Vec<f64>>)> {
-            None
+        fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> volas_core::Result<Option<volas_core::CarriedStates>> {
+            Ok(None)
         }
     }
 
