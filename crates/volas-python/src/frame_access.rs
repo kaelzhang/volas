@@ -495,10 +495,10 @@ impl PyDataFrame {
     }
 
     /// Cache a computed directive and return its publication identity or detached values. A
-    /// data column already holding that name keeps it: the directive's values are
-    /// returned, not cached over the data.
+    /// column already owning that canonical identity keeps it: the directive's values are
+    /// returned detached, never installed alongside a colliding owner.
     fn cache(&mut self, new: Computed) -> PyResult<CachedColumn> {
-        if self.inner.has_column(&new.canonical) {
+        if Self::identity_owner(&self.inner, &new.canonical).is_some() {
             return Ok(CachedColumn::Detached(new.canonical, new.col));
         }
         let Computed {
@@ -586,5 +586,28 @@ impl PyDataFrame {
     ) -> PyResult<volas_directive::Ast> {
         volas_directive::bind_frame_resolved(node, &|n| Self::data_column_name(frame, n, true), directive)
             .map_err(value_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_keeps_colliding_data_alias_detached() {
+        crate::entry_budget::initialize();
+        Python::attach(|_py| {
+            let inner = DataFrame::new(
+                vec!["close".into(), "1.0".into()],
+                vec![Column::f64(vec![1.0, 2.0]), Column::f64(vec![10.0, 20.0])],
+                None,
+            )
+            .unwrap();
+            let mut df = PyDataFrame::plain(inner).unwrap();
+            let node = std::sync::Arc::new((*parse("1").unwrap()).clone());
+            let cached = df.cache_new("1", &node).unwrap();
+            assert!(matches!(cached, CachedColumn::Detached(ref name, _) if name == "1"));
+            assert_eq!(df.inner.names(), &["close", "1.0"]);
+        });
     }
 }

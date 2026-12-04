@@ -193,10 +193,11 @@ This also applies to bare command names: with a data column `change`, both
 `close * change` and `close * change:` read that column. Rename or drop the data
 column to compute the built-in command on that frame.
 
-Each canonical identity has exactly one physical data label. Construction, column
-addition and renaming reject equivalent labels such as `ema:2` and `EMA:02` with
-an error naming both owners. Equivalent spellings in getters, expressions and
-nested operands always resolve to that same label.
+Each canonical identity has at most one column, whether physical data or cached
+directive. Construction, window declarations, column addition, renaming, and
+unpickling reject equivalent labels such as `ema:2` and `EMA:02`, or `1` and
+`1.0`, with an error naming both owners. Equivalent spellings in getters,
+expressions and nested operands always resolve to that same label.
 
 A cached directive retains the data/command bindings chosen when it was cached.
 Adding a data column under any equivalent spelling of a computation it uses raises:
