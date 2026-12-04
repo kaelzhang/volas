@@ -286,11 +286,7 @@ fn rolling_mean_std_careful(
         };
         emit(i, m, d);
         states.record(i, n, |out| {
-            let sums = shifted.publish_sums(start..=i, None, |j| {
-                let v = data[j];
-                (!crate::missing::is_missing(v)).then(|| shifted_terms(v, k))
-            });
-            Slide::append_components(out, sums, bad, origin + i + 1);
+            Slide::append_components(out, shifted.state_sums(), bad, origin + i + 1);
         });
     }
 }

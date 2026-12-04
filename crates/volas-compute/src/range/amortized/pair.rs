@@ -3,8 +3,8 @@
 use std::collections::VecDeque;
 
 use super::{
-    ExpWindow, QUAD_SPAN, ScaleChoice, charge, fits_scale, pick_scale, segment_end,
-    value_exponent,
+    AmortizedShiftedSums, ExpWindow, QUAD_SPAN, ScaleChoice, charge, fits_scale, pick_scale,
+    segment_end, value_exponent,
 };
 use crate::accum::{Csum, centred, two_prod};
 use volas_core::float::{CenteredQuotientSums, Quotient, Wide, WideSum, shift};
@@ -138,7 +138,8 @@ enum CorrelMode {
         ex: i32,
         ey: i32,
         k: (f64, f64),
-        sums: [Csum; 5],
+        shifted: Box<AmortizedShiftedSums<5>>,
+        wide: Option<Box<WideCorrel>>,
     },
     Wide(Box<WideCorrel>),
 }
@@ -155,7 +156,13 @@ pub(crate) struct AmortizedCorrel {
 impl Default for AmortizedCorrel {
     fn default() -> Self {
         Self {
-            mode: CorrelMode::Scaled { ex: 0, ey: 0, k: (0.0, 0.0), sums: [Csum::default(); 5] },
+            mode: CorrelMode::Scaled {
+                ex: 0,
+                ey: 0,
+                k: (0.0, 0.0),
+                shifted: Box::default(),
+                wide: None,
+            },
             exps_x: ExpWindow::default(),
             exps_y: ExpWindow::default(),
             next_row: usize::MAX,
@@ -176,6 +183,24 @@ impl AmortizedCorrel {
         let p = period as f64;
         if self.next_row == i && i < self.seg_end {
             self.slide_one(i, period, x, y, k);
+        } else if self.next_row == i && i >= self.seg_end {
+            let next_end = segment_end(i, period, x.len());
+            let rx = |j: usize| x[j];
+            let ry = |j: usize| y[j];
+            match &self.mode {
+                CorrelMode::Scaled { ex, ey, .. }
+                    if fits_scale(*ex, CORREL_SEG_SPAN, i..next_end, &rx)
+                        && fits_scale(*ey, CORREL_SEG_SPAN, i..next_end, &ry) =>
+                {
+                    self.seg_end = next_end;
+                    self.slide_one(i, period, x, y, k);
+                }
+                CorrelMode::Wide(_) => {
+                    self.seg_end = next_end;
+                    self.slide_one(i, period, x, y, k);
+                }
+                _ => self.rebuild(i, period, x, y, k),
+            }
         } else {
             self.rebuild(i, period, x, y, k);
         }
@@ -190,34 +215,23 @@ impl AmortizedCorrel {
 
         let win_narrow = self.window_is_narrow();
         match &mut self.mode {
-            CorrelMode::Scaled { ex, ey, k: cur_k, sums } => {
+            CorrelMode::Scaled { ex, ey, k: cur_k, shifted, wide } => {
                 charge(1);
                 let (ex_v, ey_v) = (*ex, *ey);
-                if cur_k.0.to_bits() != k.0.to_bits() || cur_k.1.to_bits() != k.1.to_bits() {
-                    // Anchor changed (once per period rows): rebuild shifted scaled sums.
+                let anchor = cur_k.0.to_bits() != k.0.to_bits() || cur_k.1.to_bits() != k.1.to_bits();
+                if anchor {
                     *cur_k = k;
-                    let ks = (shift(k.0, -ex_v), shift(k.1, -ey_v));
-                    let start = i + 1 - period;
-                    charge(period);
-                    let mut next = [Csum::default(); 5];
-                    for j in start..=i {
-                        for (a, t) in next.iter_mut().zip(correl_terms(shift(x[j], -ex_v), shift(y[j], -ey_v), ks)) {
-                            a.add(t);
-                        }
-                    }
-                    *sums = next;
-                } else {
-                    let ks = (shift(k.0, -ex_v), shift(k.1, -ey_v));
-                    for (a, t) in sums.iter_mut().zip(correl_terms(shift(x[i - period], -ex_v), shift(y[i - period], -ey_v), ks)) {
-                        a.sub(t);
-                    }
-                    for (a, t) in sums.iter_mut().zip(correl_terms(shift(x[i], -ex_v), shift(y[i], -ey_v), ks)) {
-                        a.add(t);
-                    }
                 }
-                if !sums.iter().all(Csum::is_exact) {
-                    self.promote_wide(i, period, x, y);
-                    return;
+                let ks = (shift(k.0, -ex_v), shift(k.1, -ey_v));
+                let start = i + 1 - period;
+                let leaving = Some(correl_terms(shift(x[i - period], -ex_v), shift(y[i - period], -ey_v), ks));
+                let entering = Some(correl_terms(shift(x[i], -ex_v), shift(y[i], -ey_v), ks));
+                shifted.step(anchor, true, start..=i, leaving, entering, |j| {
+                    Some(correl_terms(shift(x[j], -ex_v), shift(y[j], -ey_v), ks))
+                });
+                if let Some(wc) = wide {
+                    wc.add_pair(x[i - period], y[i - period], false);
+                    wc.add_pair(x[i], y[i], true);
                 }
             }
             CorrelMode::Wide(wc) => {
@@ -281,20 +295,13 @@ impl AmortizedCorrel {
             let ex = if xlo <= xhi { xhi } else { 0 };
             let ey = if ylo <= yhi { yhi } else { 0 };
             let ks = (shift(k.0, -ex), shift(k.1, -ey));
-            let mut sums = [Csum::default(); 5];
-            charge(period);
-            for j in start..=i {
-                for (a, t) in sums.iter_mut().zip(correl_terms(shift(x[j], -ex), shift(y[j], -ey), ks)) {
-                    a.add(t);
-                }
-            }
-            if sums.iter().all(Csum::is_exact) {
-                self.mode = CorrelMode::Scaled { ex, ey, k, sums };
-                self.seg_end = seg_end;
-                self.next_row = i + 1;
-            } else {
-                self.promote_wide(i, period, x, y);
-            }
+            let mut shifted = Box::<AmortizedShiftedSums<5>>::default();
+            shifted.step(true, true, start..=i, None, None, |j| {
+                Some(correl_terms(shift(x[j], -ex), shift(y[j], -ey), ks))
+            });
+            self.mode = CorrelMode::Scaled { ex, ey, k, shifted, wide: None };
+            self.seg_end = seg_end;
+            self.next_row = i + 1;
         } else {
             self.promote_wide(i, period, x, y);
         }
@@ -302,27 +309,31 @@ impl AmortizedCorrel {
 
     #[cold]
     #[inline(never)]
-    fn promote_wide(&mut self, i: usize, period: usize, x: &[f64], y: &[f64]) -> &WideCorrel {
+    fn promote_wide(&mut self, i: usize, period: usize, x: &[f64], y: &[f64]) {
         let start = i + 1 - period;
         let wc = WideCorrel::from_window(x, y, start, i);
         self.mode = CorrelMode::Wide(Box::new(wc));
         self.seg_end = segment_end(i, period, x.len());
         self.next_row = i + 1;
-        let CorrelMode::Wide(ref wc) = self.mode else { unreachable!() };
-        wc
     }
 
     fn read_current(&mut self, i: usize, period: usize, x: &[f64], y: &[f64], p: f64) -> f64 {
         let win_narrow = self.window_is_narrow();
-        match &self.mode {
-            CorrelMode::Scaled { ex, ey, k, sums } => {
+        match &mut self.mode {
+            CorrelMode::Scaled { ex, ey, k, shifted, wide } => {
                 if win_narrow {
-                    let ks = (shift(k.0, -*ex), shift(k.1, -*ey));
-                    if let Some(value) = correl_read_shifted(sums, ks, p) {
-                        return value;
+                    let sums = shifted.state_sums();
+                    if sums.iter().all(Csum::is_exact) {
+                        let ks = (shift(k.0, -*ex), shift(k.1, -*ey));
+                        if let Some(value) = correl_read_shifted(&sums, ks, p) {
+                            return value;
+                        }
                     }
                 }
-                self.promote_wide(i, period, x, y).read(p)
+                let wc = wide.get_or_insert_with(|| {
+                    Box::new(WideCorrel::from_window(x, y, i + 1 - period, i))
+                });
+                wc.read(p)
             }
             CorrelMode::Wide(wc) => wc.read(p),
         }

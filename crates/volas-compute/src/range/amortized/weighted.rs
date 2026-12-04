@@ -4,8 +4,8 @@ use crate::accum::Csum;
 use volas_core::float::{Wide, WideSum, shift};
 
 use super::{
-    ExpWindow, LINEAR_SPAN, ScaleChoice, charge, csum_from_scaled, csum_from_wide,
-    exact_mean_from_csum, fits_scale, pick_scale, segment_end,
+    LINEAR_SPAN, LsbExpWindow, ScaleChoice, charge, csum_from_scaled, csum_from_wide,
+    exact_mean_from_csum, fits_scale, lossless_scale_exp, pick_scale, segment_end,
 };
 
 // --- AmortizedWma (raw::indicators::trend::ma::wma) ---------------------------
@@ -175,7 +175,7 @@ enum LinregMode {
 /// Amortized O(n) sliding exact `(Σy, Σ age·y)` for the linear-regression family.
 pub(crate) struct AmortizedLinreg {
     mode: LinregMode,
-    exps: ExpWindow,
+    bounds: LsbExpWindow,
     next_row: usize,
     seg_end: usize,
 }
@@ -184,7 +184,7 @@ impl Default for AmortizedLinreg {
     fn default() -> Self {
         Self {
             mode: LinregMode::Scaled { exp: 0, sum_y: Csum::default(), sum_xy: Csum::default() },
-            exps: ExpWindow::default(),
+            bounds: LsbExpWindow::default(),
             next_row: usize::MAX,
             seg_end: 0,
         }
@@ -224,7 +224,7 @@ impl AmortizedLinreg {
         let leaving = data[i - period];
         let has_in = !crate::missing::is_missing(entering);
         let has_out = !crate::missing::is_missing(leaving);
-        self.exps.advance(i, period, if has_in { entering } else { 0.0 });
+        self.bounds.advance(i, period, if has_in { entering } else { 0.0 });
         match &mut self.mode {
             LinregMode::Scaled { exp, sum_y, sum_xy } => {
                 charge(1);
@@ -267,7 +267,7 @@ impl AmortizedLinreg {
         let start = i + 1 - period;
         let seg_end = segment_end(i, period, data.len());
         let row = |j: usize| data[j];
-        self.exps.rebuild(start, i, &row);
+        self.bounds.rebuild(start, i, &row);
         if let ScaleChoice::Common(exp) = pick_scale(start..seg_end, LINEAR_SPAN, &row) {
             let (mut sum_y, mut sum_xy) = (Csum::default(), Csum::default());
             charge(period);
@@ -308,40 +308,27 @@ impl AmortizedLinreg {
         self.next_row = i + 1;
     }
 
-    /// Read the recovered regression projection in O(1), matching
-    /// `linreg_recovery::read` bit-for-bit on both scaled and mixed windows.
+    /// Read the recovered regression projection in O(1), sharing the single
+    /// lossless-scaling recovery criterion [`linreg_recover_read`] with `linreg_step`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read(
         &self,
         period: usize,
         k: f64,
-        sum_x: f64,
-        divisor: f64,
         is_angle: bool,
-        fit: impl Fn(f64, &Csum, &Csum) -> (f64, f64),
-        project: impl Fn(f64, f64) -> f64,
+        fit: impl FnOnce(f64, &Csum, &Csum) -> (f64, f64),
+        project: impl FnOnce(f64, f64) -> f64,
         exact_line: LinregExactLine,
     ) -> f64 {
-        // When the window's own rows fit cleanly inside a power-of-two scale
-        // without subnormal loss, preserve the ordinary scaled fit rounding
-        // unless the projection cancels below EPSILON.
-        let (lo, hi) = self.exps.bounds().unwrap_or((0, 0));
-        if hi - lo <= 1022 {
-            let (sy, sxy) = self.scaled_sums_at(hi);
-            let (m, b) = fit(shift(k, -hi), &sy, &sxy);
-            if is_angle {
-                if m.abs() > f64::EPSILON {
-                    return project(shift(m, hi), shift(b, hi));
-                }
-            } else {
-                let value = project(m, b);
-                if value.abs() > f64::EPSILON {
-                    return shift(value, hi);
-                }
-            }
-        }
-        let _ = (sum_x, divisor);
-        self.exact_projection(period, exact_line)
+        linreg_recover_read(
+            lossless_scale_exp(self.bounds.bounds()),
+            k,
+            is_angle,
+            |s| self.scaled_sums_at(s),
+            fit,
+            project,
+            || self.exact_projection(period, exact_line),
+        )
     }
 
     /// Re-express `(sum_y, sum_xy)` as `Csum`s at `2^win_exp` in O(1).
@@ -400,6 +387,36 @@ impl AmortizedLinreg {
             LinregMode::Wide { sum_y, sum_xy } => (csum_from_wide(sum_y), csum_from_wide(sum_xy)),
         }
     }
+}
+
+/// Single recovery rule shared by batch [`AmortizedLinreg::read`] and single-window
+/// `linreg_recovery::read`: reuse ordinary scaled fit rounding when dividing every
+/// window row by `2^s` loses no input bits and the projection resolves above `EPSILON`;
+/// otherwise read the exact linear projection.
+pub(crate) fn linreg_recover_read(
+    scale_exp: Option<i32>,
+    k: f64,
+    is_angle: bool,
+    scaled_sums: impl FnOnce(i32) -> (Csum, Csum),
+    fit: impl FnOnce(f64, &Csum, &Csum) -> (f64, f64),
+    project: impl FnOnce(f64, f64) -> f64,
+    exact: impl FnOnce() -> f64,
+) -> f64 {
+    if let Some(s) = scale_exp {
+        let (sy, sxy) = scaled_sums(s);
+        let (m, b) = fit(shift(k, -s), &sy, &sxy);
+        if is_angle {
+            if m.abs() > f64::EPSILON {
+                return project(shift(m, s), shift(b, s));
+            }
+        } else {
+            let value = project(m, b);
+            if value.abs() > f64::EPSILON {
+                return shift(value, s);
+            }
+        }
+    }
+    exact()
 }
 
 /// Which linear-regression projection [`linreg_exact_from_wide`] computes.

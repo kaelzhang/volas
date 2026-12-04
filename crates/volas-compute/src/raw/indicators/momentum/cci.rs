@@ -125,29 +125,15 @@ fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, origin: usize, st
         if full {
             if bad == 0 {
                 let prices = tp[i + 1 - period..=i].iter().copied();
-                let read_amort = |a: &mut Option<crate::range::amortized::AmortizedSum>| {
-                    let a = a.get_or_insert_with(|| {
+                let cur_sum = amort.as_ref().map_or(sum, crate::range::amortized::AmortizedSum::csum_state);
+                out[i] = cci_value_with(bars, prices, period, i, &cur_sum, |unit| {
+                    let a = amort.get_or_insert_with(|| {
                         let mut fresh = crate::range::amortized::AmortizedSum::default();
                         fresh.step(i, period, n, &row);
                         fresh
                     });
-                    let (unit, center) = a.scaled_center(pf);
-                    let (num, sum_dev) = cci_parts(prices.clone().map(|p| volas_core::float::shift(p, -unit)), center);
-                    cci_finish_scaled(bars, period, i, center, num, sum_dev)
-                };
-                out[i] = if amort.is_some() {
-                    read_amort(&mut amort)
-                } else {
-                    let center = Center::from_sum(sum.words(), pf);
-                    let (num, sum_dev) = cci_parts(prices.clone(), center);
-                    if cci_needs_rescale(center, sum_dev, period) {
-                        read_amort(&mut amort)
-                    } else if !crate::range::centered::cci_parts_trusted(num, sum_dev, center, period) {
-                        crate::range::centered::cci_exact_window(bars[0], bars[1], bars[2], i + 1 - period..=i)
-                    } else {
-                        num / (0.015 * (sum_dev / pf))
-                    }
-                };
+                    a.scaled_center_at(unit, pf)
+                });
             }
             if !crate::missing::is_missing(leaving) {
                 if amort.is_none() {
@@ -229,6 +215,35 @@ fn cci_value(
     num / (0.015 * (sum_dev / period as f64))
 }
 
+/// Careful/amortized companion to [`cci_value`]: applies the exact same per-window
+/// trust and rescaling decision, using `scaled_center(unit)` when rescaling is needed.
+#[inline]
+fn cci_value_with(
+    bars: [&[f64]; 3],
+    prices: impl DoubleEndedIterator<Item = f64> + Clone,
+    period: usize,
+    row: usize,
+    sum: &Csum,
+    scaled_center: impl FnOnce(i32) -> Center,
+) -> f64 {
+    let center = Center::from_sum(sum.words(), period as f64);
+    if !center.high().is_finite() {
+        let unit = crate::range::amortized::window_max_exp(prices.clone());
+        return cci_read_scaled(bars, prices, period, row, unit, scaled_center(unit));
+    }
+    let (num, sum_dev) = cci_parts(prices.clone(), center);
+    if !crate::range::centered::cci_parts_trusted(num, sum_dev, center, period)
+        || sum_dev < cci_low_limit(period)
+    {
+        if !cci_needs_rescale(center, sum_dev, period) {
+            return crate::range::centered::cci_exact_window(bars[0], bars[1], bars[2], row + 1 - period..=row);
+        }
+        let unit = crate::range::amortized::window_max_exp(prices.clone());
+        return cci_read_scaled(bars, prices, period, row, unit, scaled_center(unit));
+    }
+    num / (0.015 * (sum_dev / period as f64))
+}
+
 #[cold]
 #[inline(never)]
 fn cci_cold(
@@ -243,6 +258,18 @@ fn cci_cold(
         return crate::range::centered::cci_exact_window(bars[0], bars[1], bars[2], row + 1 - period..=row);
     }
     let (unit, center) = crate::range::amortized::window_scaled_center(prices.clone(), period as f64);
+    cci_read_scaled(bars, prices, period, row, unit, center)
+}
+
+#[inline]
+fn cci_read_scaled(
+    bars: [&[f64]; 3],
+    prices: impl DoubleEndedIterator<Item = f64> + Clone,
+    period: usize,
+    row: usize,
+    unit: i32,
+    center: Center,
+) -> f64 {
     let (num, sum_dev) = cci_parts(prices.map(|p| volas_core::float::shift(p, -unit)), center);
     cci_finish_scaled(bars, period, row, center, num, sum_dev)
 }

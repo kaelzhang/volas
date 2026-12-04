@@ -63,7 +63,6 @@ impl NonFinite {
 
 pub(crate) struct AmortizedShiftedSums<const K: usize> {
     active: bool,
-    reanchored: bool,
     sums: [Csum; K],
     wide: [WideSum; K],
     nonfinite: [NonFinite; K],
@@ -73,7 +72,6 @@ impl<const K: usize> Default for AmortizedShiftedSums<K> {
     fn default() -> Self {
         Self {
             active: false,
-            reanchored: false,
             sums: [Csum::default(); K],
             wide: std::array::from_fn(|_| WideSum::default()),
             nonfinite: [NonFinite::default(); K],
@@ -121,7 +119,6 @@ impl<const K: usize> AmortizedShiftedSums<K> {
         entering: Option<[f64; K]>,
         row_terms: impl Fn(usize) -> Option<[f64; K]>,
     ) -> Option<[Csum; K]> {
-        self.reanchored = false;
         if anchor {
             return self.reanchor(range, row_terms);
         }
@@ -157,19 +154,14 @@ impl<const K: usize> AmortizedShiftedSums<K> {
                 self.add_wide(new_t);
             }
             if full && !self.sums.iter().all(Csum::is_exact) {
-                self.reanchored = true;
                 for k in 0..K {
-                    if !self.sums[k].is_exact()
-                        || (!self.nonfinite[k].any() && self.wide[k].word_count() == 0)
-                    {
-                        self.sums[k] = self.wide_csum(k);
-                    }
+                    self.sums[k] = self.wide_csum(k);
                 }
             }
             return self.read_wide();
         }
         if full && !self.sums.iter().all(Csum::is_exact) {
-            return self.rebuild_wide(range, row_terms, None);
+            return self.rebuild_wide(range, row_terms);
         }
         Some(self.sums)
     }
@@ -185,43 +177,10 @@ impl<const K: usize> AmortizedShiftedSums<K> {
         }
     }
 
-    /// Current per-component sums (used for warmup / initial states where no
-    /// non-anchor re-summation occurred).
+    /// Current per-component sums for O(1) checkpoint and terminal state publication.
     #[inline]
     pub(crate) fn state_sums(&self) -> [Csum; K] {
         self.sums
-    }
-
-    /// Publication sums matching `Slide::write_state` bit-for-bit at terminal
-    /// and checkpoint rows (invoked only inside `states.record`, never on bulk rows).
-    #[inline]
-    pub(crate) fn publish_sums(
-        &self,
-        range: RangeInclusive<usize>,
-        retired: Option<[f64; K]>,
-        row_terms: impl Fn(usize) -> Option<[f64; K]>,
-    ) -> [Csum; K] {
-        if !self.reanchored {
-            return self.sums;
-        }
-        self.publish_reanchored(range, retired, row_terms)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn publish_reanchored(
-        &self,
-        range: RangeInclusive<usize>,
-        retired: Option<[f64; K]>,
-        row_terms: impl Fn(usize) -> Option<[f64; K]>,
-    ) -> [Csum; K] {
-        let mut sums = Csum::of_rows(range.filter_map(&row_terms));
-        if let Some(old_t) = retired {
-            for (s, t) in sums.iter_mut().zip(old_t) {
-                s.sub(t);
-            }
-        }
-        sums
     }
 
     #[inline]
@@ -250,12 +209,13 @@ impl<const K: usize> AmortizedShiftedSums<K> {
             }
         }
         charge(visited);
+        let sums = sums.map(Csum::canonical);
         if sums.iter().all(Csum::is_exact) {
             self.active = false;
             self.sums = sums;
             return Some(sums);
         }
-        self.rebuild_wide(range, row_terms, Some(sums))
+        self.rebuild_wide(range, row_terms)
     }
 
     #[cold]
@@ -264,23 +224,15 @@ impl<const K: usize> AmortizedShiftedSums<K> {
         &mut self,
         range: RangeInclusive<usize>,
         row_terms: impl Fn(usize) -> Option<[f64; K]>,
-        fast_sums: Option<[Csum; K]>,
     ) -> Option<[Csum; K]> {
         for w in &mut self.wide {
             *w = WideSum::default();
         }
         self.nonfinite = [NonFinite::default(); K];
-        let mut fast = fast_sums.unwrap_or([Csum::default(); K]);
-        let need_fast = fast_sums.is_none();
         let mut visited = 0usize;
         for j in range {
             visited += 1;
             if let Some(t) = row_terms(j) {
-                if need_fast {
-                    for (s, x) in fast.iter_mut().zip(t) {
-                        s.add(x);
-                    }
-                }
                 self.add_wide(t);
             }
         }
@@ -289,9 +241,7 @@ impl<const K: usize> AmortizedShiftedSums<K> {
             w.compress();
         }
         self.active = true;
-        self.sums = std::array::from_fn(|k| {
-            if fast[k].is_exact() { fast[k] } else { self.wide_csum(k) }
-        });
+        self.sums = std::array::from_fn(|k| self.wide_csum(k));
         self.read_wide()
     }
 

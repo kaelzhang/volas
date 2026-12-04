@@ -93,8 +93,6 @@ fn linreg_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut imp
                 a.read(
                     period,
                     k,
-                    sum_x,
-                    divisor,
                     is_angle,
                     |ks, sy, sxy| linreg_fit_of::<false>(p, sum_x, divisor, ks, sy, sxy),
                     project,
@@ -185,20 +183,31 @@ fn linreg_fit_with[G: RowGuard, const BOUNDED: bool]::[G, BOUNDED](data: &[f64],
 #[cold]
 #[inline(never)]
 fn linreg_sums(rows: &[f64], admit: impl Fn(f64) -> bool) -> (Csum, Csum) {
-    let [sum_y, sum_xy] = Csum::settle(linreg_sums_in(rows, &admit), || linreg_sums_in(rows, &admit));
+    linreg_sums_by(rows, |y| admit(y).then_some(y))
+}
+
+/// [`linreg_sums`] over all rows scaled by `2^-scale_exp` (no intermediate allocation).
+#[cold]
+#[inline(never)]
+fn linreg_sums_shifted(rows: &[f64], scale_exp: i32) -> (Csum, Csum) {
+    linreg_sums_by(rows, |y| Some(volas_core::float::shift(y, -scale_exp)))
+}
+
+fn linreg_sums_by(rows: &[f64], term: impl Fn(f64) -> Option<f64>) -> (Csum, Csum) {
+    let [sum_y, sum_xy] = Csum::settle(linreg_sums_in(rows, &term), || linreg_sums_in(rows, &term));
     (sum_y, sum_xy)
 }
 
 volas_core::fma_dispatch! {
 /// [`linreg_sums`] over an [`Accumulator`].
-fn linreg_sums_in[A: Accumulator]::[A](rows: &[f64], admit: &impl Fn(f64) -> bool) -> [A; 2] {
+fn linreg_sums_in[A: Accumulator]::[A](rows: &[f64], term: &impl Fn(f64) -> Option<f64>) -> [A; 2] {
     #[cfg(test)]
     crate::range::work::count_work(rows.len());
     let (mut sum_y, mut sum_xy) = (A::default(), A::default());
     for (j, &y) in rows.iter().enumerate() {
-        if admit(y) {
-            sum_y.add(y);
-            sum_xy.add_prod((rows.len() - 1 - j) as f64, y);
+        if let Some(v) = term(y) {
+            sum_y.add(v);
+            sum_xy.add_prod((rows.len() - 1 - j) as f64, v);
         }
     }
     [sum_y, sum_xy]
@@ -391,16 +400,11 @@ fn var_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl c
             recover()
         };
         let old = data[i + 1 - period];
-        let retired = guard.leave(!crate::missing::is_missing(old)).then(|| shifted_terms(old, k));
-        if let Some(old_t) = retired {
-            shifted.retire(old_t);
+        if guard.leave(!crate::missing::is_missing(old)) {
+            shifted.retire(shifted_terms(old, k));
         }
         states.record(i, n, |buf| {
-            let sums = shifted.publish_sums(start..=i, retired, |j| {
-                let v = data[j];
-                (!crate::missing::is_missing(v)).then(|| shifted_terms(v, k))
-            });
-            Slide::append_components(buf, sums, guard.bad(), origin + i + 1);
+            Slide::append_components(buf, shifted.state_sums(), guard.bad(), origin + i + 1);
         });
         // SAFETY: `i < n`, the buffer's length.
         unsafe { out.set(i, value) };
@@ -672,10 +676,7 @@ fn correl_nonfinite(x: &[f64], y: &[f64], period: usize, origin: usize, states: 
             };
         }
         states.record(i, n, |buf| {
-            let sums = shifted.publish_sums(start..=i, None, |j| {
-                is_ok(j).then(|| correl_terms(x[j], y[j], k))
-            });
-            Slide::append_components(buf, sums, guard.bad(), origin + i + 1);
+            Slide::append_components(buf, shifted.state_sums(), guard.bad(), origin + i + 1);
         });
     }
     out

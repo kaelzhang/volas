@@ -126,25 +126,13 @@ impl WideSum {
 
     /// Canonical `(hi, lo, exact)` words matching [`super::Exact::words`] without cloning.
     pub fn csum_words(&self) -> (f64, f64, bool) {
-        if self.0.is_empty() {
-            return (0.0, 0.0, true);
-        }
-        let power = expansion_power(&self.0);
-        let (hi, lo, narrow_exact) = super::normalized_wide_words_exact(&self.0, power);
-        let hi_val = shift_i64(hi, power);
-        if !hi_val.is_finite() {
-            return (hi_val, 0.0, false);
-        }
-        let lo_val = shift_i64(lo, power);
-        let exact = narrow_exact
-            && (hi_val == 0.0 || shift_i64(hi_val, -power) == hi)
-            && (lo_val == 0.0 || shift_i64(lo_val, -power) == lo)
-            && hi_val + lo_val == hi_val;
-        (hi_val, lo_val, exact)
+        super::wide_csum_words(&self.0)
     }
 
     /// Canonical `(hi, lo)` words expressed in binary units `2^shift_exp`,
-    /// preserving both words even when the unscaled sum exceeds `f64::MAX`.
+    /// preserving both words even when the unscaled sum exceeds `f64::MAX` or
+    /// when a residual sits more than 1022 bits below the top word yet fits as a
+    /// subnormal at `shift_exp`.
     pub fn shifted_csum_words(&self, shift_exp: i32) -> (f64, f64) {
         if self.0.is_empty() {
             return (0.0, 0.0);
@@ -153,7 +141,26 @@ impl WideSum {
         let (hi, lo) = normalized_wide_words(&self.0, power);
         let delta = power.saturating_sub(i64::from(shift_exp));
         let hi_val = shift_i64(hi, delta);
-        (hi_val, if hi_val.is_finite() { shift_i64(lo, delta) } else { 0.0 })
+        if !hi_val.is_finite() {
+            return (hi_val, 0.0);
+        }
+        if self.0.first().is_some_and(|w| power.saturating_sub(w.power) > 1022) {
+            return self.shifted_residual_words(hi_val, shift_exp);
+        }
+        (hi_val, shift_i64(lo, delta))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn shifted_residual_words(&self, hi_val: f64, shift_exp: i32) -> (f64, f64) {
+        let mut rem = self.clone();
+        rem.add_bounded(Wide::new(-hi_val, shift_exp));
+        let (rem_hi, rem_power) = rem.rounded_wide().parts();
+        let mut lo_val = shift_i64(rem_hi, rem_power.saturating_sub(i64::from(shift_exp)));
+        if hi_val + lo_val != hi_val {
+            lo_val = f64::from_bits(lo_val.to_bits() - 1);
+        }
+        (hi_val, lo_val)
     }
 
     /// Exact correctly-rounded quotient `self / divisor` without cloning `self`.
@@ -426,6 +433,7 @@ mod tests {
             &[1.0, f64::EPSILON * 0.5, f64::EPSILON * 0.25],
             &[f64::MIN_POSITIVE * 0.25, f64::MIN_POSITIVE * 0.5],
             &[f64::MAX, f64::MAX],
+            &[1e308, 1e308, -1e308],
         ];
         for rows in cases {
             let mut ex = Exact::default();
@@ -441,6 +449,27 @@ mod tests {
             assert_eq!(wl.to_bits(), el.to_bits(), "lo mismatch for {rows:?}");
             assert_eq!(w_exact, e_exact, "exact mismatch for {rows:?}");
         }
+        // Underflowing wide word rounds to zero and reports exact=false.
+        let mut tiny = WideSum::default();
+        tiny.add(Wide::new(1.0, -2000));
+        assert_eq!(tiny.csum_words(), (0.0, 0.0, false));
+        // Residual more than 1022 bits below top word is preserved in shifted_csum_words,
+        // and a high+low tie nudges one ulp toward zero.
+        let mut wide_res = WideSum::default();
+        wide_res.add(Wide::new(1.5, 1023));
+        wide_res.add(Wide::of(1.0));
+        assert_eq!(wide_res.shifted_csum_words(1022), (3.0, f64::MIN_POSITIVE));
+        assert_eq!(wide_res.shifted_csum_words(-1022), (f64::INFINITY, 0.0));
+        // Odd hi with remainder between midpoint and half-ulp plus a deep tail triggers the 1-ulp nudge.
+        let mut nudge = WideSum::default();
+        nudge.add(Wide::new(1.0_f64.next_up(), 1023));
+        nudge.add(Wide::new(1.0, 970));
+        nudge.add(Wide::new(-1.0, 915));
+        nudge.add(Wide::new(-1.0, 0));
+        let (nh, nl) = nudge.shifted_csum_words(1023);
+        assert_eq!(nh, 1.0_f64.next_up());
+        assert_eq!(nh + nl, nh);
+        assert_eq!(nl, (0.5 * f64::EPSILON).next_down());
     }
 
     #[test]

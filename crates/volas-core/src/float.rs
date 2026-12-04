@@ -320,10 +320,7 @@ impl Exact {
             return (self.special, 0.0, false);
         }
         if let Some(partials) = &self.wide {
-            let power = expansion_power(partials);
-            let (hi, lo) = normalized_wide_words(partials, power);
-            let hi = shift_i64(hi, power);
-            return (hi, if hi.is_finite() { shift_i64(lo, power) } else { 0.0 }, false);
+            return wide_csum_words(partials);
         }
         self.narrow_words()
     }
@@ -759,6 +756,24 @@ fn grow_wide_prefix(partials: &mut [Wide], mut term: Wide) -> (usize, Wide) {
 
 fn expansion_power(partials: &[Wide]) -> i64 {
     partials.last().map_or(0, |word| word.power)
+}
+
+fn wide_csum_words(partials: &[Wide]) -> (f64, f64, bool) {
+    if partials.is_empty() {
+        return (0.0, 0.0, true);
+    }
+    let power = expansion_power(partials);
+    let (hi, lo, narrow_exact) = normalized_wide_words_exact(partials, power);
+    let hi_val = shift_i64(hi, power);
+    if !hi_val.is_finite() {
+        return (hi_val, 0.0, false);
+    }
+    let lo_val = shift_i64(lo, power);
+    let exact = narrow_exact
+        && (hi == 0.0 || shift_i64(hi_val, -power) == hi)
+        && (lo == 0.0 || shift_i64(lo_val, -power) == lo)
+        && hi_val + lo_val == hi_val;
+    (hi_val, lo_val, exact)
 }
 
 fn normalized_wide_words(partials: &[Wide], power: i64) -> (f64, f64) {

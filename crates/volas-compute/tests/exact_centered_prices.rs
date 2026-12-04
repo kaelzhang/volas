@@ -491,3 +491,124 @@ fn cci_wide_window_near_zero_last_deviation_avoids_sign_flip_and_zeroing() {
         wide_ref.to_bits()
     );
 }
+
+#[test]
+fn cci_recovery_is_prefix_invariant_and_matches_incremental_step() {
+    let base_neg = [1e308, 1e308, -1e308, -1e308];
+    let base_pos = [-1e308, -1e308, 1e308, 1e308];
+    for base in [base_neg, base_pos] {
+        let short = ind::cci(&base, &base, &base, 4, 0);
+        let st = ind::cci_state(&base[..3], &base[..3], &base[..3], 4, 0).unwrap();
+        let mut nx = st.clone();
+        let step = ind::cci_step(&base, &base, &base, 4, 3, &st, &mut nx).unwrap();
+        assert_eq!(step.to_bits(), short[3].to_bits(), "short batch vs step");
+
+        for suffix in [1.0, 1e-300, f64::NAN] {
+            let mut ext = base.to_vec();
+            ext.push(suffix);
+            let long = ind::cci(&ext, &ext, &ext, 4, 0);
+            assert_eq!(
+                long[3].to_bits(),
+                short[3].to_bits(),
+                "suffix {suffix} changed historical CCI at row 3: short={} long={}",
+                short[3],
+                long[3]
+            );
+            let mut st_ext = ind::cci_state(&ext[..3], &ext[..3], &ext[..3], 4, 0).unwrap();
+            let mut nx_ext = st_ext.clone();
+            for (r, &want) in long.iter().enumerate().skip(3) {
+                let got = ind::cci_step(&ext, &ext, &ext, 4, r, &st_ext, &mut nx_ext).unwrap();
+                if want.is_nan() {
+                    assert!(got.is_nan(), "suffix {suffix} row {r}");
+                } else {
+                    assert_eq!(got.to_bits(), want.to_bits(), "suffix {suffix} row {r}");
+                }
+                std::mem::swap(&mut st_ext, &mut nx_ext);
+            }
+        }
+    }
+
+    // Returning to small sub-normal-residual windows after an extreme spike must match
+    // the standalone window and incremental step bit-for-bit.
+    let tiny = 2.0_f64.powi(-990);
+    let tail = [tiny, tiny, 1.5 * tiny];
+    let standalone = ind::cci(&tail, &tail, &tail, 3, 0)[2];
+    let after_spike = [1e308, 1e308, 1e308, tail[0], tail[1], tail[2]];
+    let full = ind::cci(&after_spike, &after_spike, &after_spike, 3, 0);
+    assert_eq!(full[5].to_bits(), standalone.to_bits(), "post-spike tiny window");
+    let mut st = ind::cci_state(&after_spike[..2], &after_spike[..2], &after_spike[..2], 3, 0).unwrap();
+    let mut nx = st.clone();
+    for (r, &want) in full.iter().enumerate().skip(2) {
+        let got = ind::cci_step(&after_spike, &after_spike, &after_spike, 3, r, &st, &mut nx).unwrap();
+        assert_eq!(got.to_bits(), want.to_bits(), "post-spike step row {r}");
+        std::mem::swap(&mut st, &mut nx);
+    }
+
+    // Wide-span 5-row windows (last bar tiny or huge) must agree across batch, prefix, and step.
+    for win in [
+        [1e308, 1e308, -1e308, -1e308, 1.0],
+        [1.0, 1e308, 1e308, -1e308, -1e308],
+    ] {
+        let mut ext = win.to_vec();
+        ext.push(1e-300);
+        let short = ind::cci(&win, &win, &win, 5, 0);
+        let long = ind::cci(&ext, &ext, &ext, 5, 0);
+        assert_eq!(short[4].to_bits(), long[4].to_bits());
+        let st = ind::cci_state(&win[..4], &win[..4], &win[..4], 5, 0).unwrap();
+        let mut nx = st.clone();
+        let step = ind::cci_step(&win, &win, &win, 5, 4, &st, &mut nx).unwrap();
+        assert_eq!(step.to_bits(), short[4].to_bits());
+    }
+}
+
+#[test]
+fn linreg_batch_and_step_share_lossless_scaling_criterion() {
+    let a = 2.0_f64.powi(1023);
+    let lines = [
+        ind::LinregLine::Value,
+        ind::LinregLine::Slope,
+        ind::LinregLine::Intercept,
+        ind::LinregLine::Angle,
+        ind::LinregLine::Forecast,
+    ];
+    let check_series = |label: &str, data: &[f64], period: usize| {
+        for line in lines {
+            let full = ind::linreg_pass(data, period, line, 0, &mut ());
+            let mut st = ind::linreg_state(&data[..period - 1], period, 0).unwrap();
+            let mut nx = st.clone();
+            for (r, &want) in full.iter().enumerate().skip(period - 1) {
+                let got = ind::linreg_step(data, period, line, r, &st, &mut nx).unwrap();
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "{label} {line:?} row {r}: step={got:e} ({:#018x}) batch={want:e} ({:#018x})",
+                    got.to_bits(),
+                    want.to_bits()
+                );
+                std::mem::swap(&mut st, &mut nx);
+            }
+        }
+    };
+
+    // Lossless subnormal scaling at spans 1022, 1023, 1043, 1074 and lossy at 1075 / 1+eps.
+    check_series("span_1022", &[a, a, 2.0, a], 3);
+    check_series("span_1023", &[a, a, 1.0, a], 3);
+    check_series("span_1043", &[a, a, 2.0_f64.powi(-20), a], 3);
+    check_series("span_1074_lossless", &[a, a, 2.0_f64.powi(-51), a], 3);
+    check_series("span_1075_lossy", &[a, a, 2.0_f64.powi(-52), a], 3);
+    check_series("span_1023_lossy_mantissa", &[a, a, 1.0 + f64::EPSILON, a], 3);
+
+    // Slope period 4 case with non-dyadic multiples of 2^1023 and 1.0.
+    let slope_case = [a, 1.0, 0.7 * a, 0.2 * a].repeat(3);
+    check_series("slope_period_4", &slope_case, 4);
+
+    // Exact cancellation of the high word exposes a subnormal-shifted low residual.
+    let b = 2.0_f64.powi(1022);
+    check_series("high_cancel_low_residual", &[0.75 * b, 1.5 * b, 0.75 * b, 1.0, 0.75 * b], 4);
+
+    // All-subnormal window (scale clamped to MIN_POSITIVE = 2^-1022) and subnormal+huge recovery.
+    let sub_hi = 2.0_f64.powi(-1050);
+    let sub_lo = f64::from_bits(1);
+    check_series("all_subnormal", &[sub_hi, sub_lo, sub_hi, 3.0 * sub_lo], 3);
+    check_series("huge_and_subnormal", &[a, a, sub_lo, a], 3);
+}
