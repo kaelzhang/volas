@@ -89,6 +89,8 @@ impl PyDataFrame {
                 warm,
                 state_ready,
             } = stale;
+            // A refresh can update continuation state before a later step fails.
+            self.record_write();
             self.refresh_column(
                 &name,
                 bound_directive(&directive),

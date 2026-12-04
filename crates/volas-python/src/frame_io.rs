@@ -309,11 +309,7 @@ impl PyDataFrame {
     /// A copy of the frame — preserving the cached directive columns / cursor and
     /// (for a tf-aware frame) the cumulation state, so the copy keeps folding.
     pub(crate) fn copy(&self) -> PyDataFrame {
-        PyDataFrame {
-            inner: self.inner.clone(),
-            tf: self.tf.clone(),
-            window: self.window.clone(),
-        }
+        Self::from_parts(self.inner.clone(), self.tf.clone(), self.window.clone())
     }
 
     /// Convert to a `pandas.DataFrame`. pandas is imported lazily (only here), so

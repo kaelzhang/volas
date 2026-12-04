@@ -928,6 +928,9 @@ covers these differences in detail.
 
 ## Assignment to cached directives
 
+When projecting from a DataFrame with `columns=`, the constructor skips cache publication
+if an `index=` callback writes to the source. See [constructor arguments](docs/dataframe-api.md#usage).
+
 Writing to a cached directive turns it into a data column and removes any window declaration for it.
 The assigned values retain that data-column role across pickle.
 The write raises `ValueError` if a surviving cached directive uses the newly shadowed command.

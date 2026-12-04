@@ -586,7 +586,7 @@ impl PyDataFrame {
                 Some(Box::new(TfState::restored(&inner, tf_frame, cumulators, open, refold_next)?))
             }
         };
-        Ok(PyDataFrame { inner, tf, window })
+        Ok(Self::from_parts(inner, tf, window))
     }
 }
 

@@ -130,6 +130,7 @@ impl PyDataFrame {
             }
             None => this.inner.set_column(&name, col).map_err(pyerr)?,
         }
+        this.record_write();
         if adds_rows {
             this.maybe_compact()?;
         }
@@ -396,6 +397,9 @@ impl PyDataFrame {
             let retained = volas_core::Retained { from, shown };
             self.inner.append_retaining(rows, retained, &volas_directive::Replayer).map_err(pyerr)?;
         }
+        if rows.height() != 0 {
+            self.record_write();
+        }
         self.maybe_compact()?;
         Ok(())
     }
@@ -514,6 +518,7 @@ impl PyDataFrame {
         self.inner.set_computed_states(&canonical, state, before);
         // computed over the binding frame from its row 0: the anchors its history passed
         self.inner.keep_computed_anchors(&canonical, anchors);
+        self.record_write();
         Ok(CachedColumn::Frame(canonical))
     }
 
@@ -527,19 +532,24 @@ impl PyDataFrame {
         let mut next = self.copy();
         let data = next.project_staged(list)?;
         let result = next.derive_frame(data, Derivation::NewSeries, TfDerivation::Project)?;
-        self.inner = next.inner;
+        if let Some(cache) = next.into_projection_cache() {
+            self.install_projection_cache(cache);
+        }
         Ok(result)
     }
 
-    pub(crate) fn project_inner(&mut self, list: &[String]) -> PyResult<DataFrame> {
-        let mut next = self.copy();
-        let data = next.project_staged(list)?;
-        Self::validate_schema(&data)?;
-        self.inner = next.inner;
-        Ok(data)
+    /// The staged source starts with no writes. Only return a cache to install
+    /// when the projection materialized or refreshed a column.
+    pub(crate) fn into_projection_cache(self) -> Option<DataFrame> {
+        (self.revision() != 0).then_some(self.inner)
     }
 
-    fn project_staged(&mut self, list: &[String]) -> PyResult<DataFrame> {
+    pub(crate) fn install_projection_cache(&mut self, cache: DataFrame) {
+        self.inner = cache;
+        self.record_write();
+    }
+
+    pub(crate) fn project_staged(&mut self, list: &[String]) -> PyResult<DataFrame> {
         let resolved = list.iter().map(|n| self.resolve(n)).collect::<PyResult<Vec<_>>>()?;
         let names: Vec<String> = resolved.iter().map(|r| match r {
             Resolved::Column(name) | Resolved::New(_, _, name) => name.clone(),
