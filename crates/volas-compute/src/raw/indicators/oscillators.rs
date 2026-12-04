@@ -170,16 +170,12 @@ pub fn stochrsi_final_state(close: &[f64], rsi_period: usize, fastk_period: usiz
 /// Append StochRSI rows, continuing RSI and every generic MA type from their own states.
 #[allow(clippy::too_many_arguments)]
 pub fn stochrsi_resume(close: &[f64], rsi_period: usize, fastk_period: usize, is_d: bool, fastd_period: usize, matype: usize, from: usize, state: &[f64], out: &mut Vec<f64>) -> Option<Vec<f64>> {
-    if is_d && fastd_period == 0 { return None; }
-    let c = fastk_period.checked_sub(1)?;
-    let ma = if is_d { Some(super::MaStage::new(fastd_period, matype)?) } else { None };
-    let input_end = RSI_STATE.checked_add(c)?;
-    if state.len().checked_sub(input_end) != Some(ma.as_ref().map_or(0, super::MaStage::chained_len))
-        || from == 0 || from > close.len()
-    {
+    if from == 0 || from > close.len() || !stochrsi_state_admits(fastk_period, is_d, fastd_period, matype, state) {
         return None;
     }
-    if from == close.len() && ma.is_some_and(|ma| !ma.admits_chained(&state[input_end..])) { return None; }
+    let c = fastk_period - 1;
+    let ma = if is_d { Some(super::MaStage::new(fastd_period, matype)?) } else { None };
+    let input_end = RSI_STATE + c;
     let mut buf = state[RSI_STATE..input_end].to_vec();
     let mut next = rsi_resume(close, rsi_period, from, &state[..RSI_STATE], &mut buf)?;
     let fk = stoch_fastk(&buf, &buf, &buf, fastk_period);
@@ -612,16 +608,24 @@ pub fn cog_state(close: &[f64], period: usize, _origin: usize) -> Option<Vec<f64
     })
 }
 
+fn read_cog_state(period: usize, state: &[f64]) -> Option<([f64; COG_STATE], usize, usize)> {
+    if period == 0 { return None; }
+    let st = <[f64; COG_STATE]>::try_from(state).ok()?;
+    let (bad, seen) = (crate::guard::decode_state_count(st[4])?, crate::guard::decode_state_count(st[5])?);
+    let valid = matches!(st[6], 0.0 | 1.0)
+        && !(st[6] == 1.0 && (seen < period || bad != 0))
+        && bad <= seen.min(period)
+        && seen <= period.saturating_add(1);
+    valid.then_some((st, bad, seen))
+}
+
 /// One row of [`cog`] at `row`, from `state` into `next`.
 pub fn cog_step(close: &[f64], period: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    if period == 0 || row >= close.len() || next.len() != COG_STATE {
+    if row >= close.len() || next.len() != COG_STATE {
         return None;
     }
-    let mut st = <[f64; COG_STATE]>::try_from(state).ok()?;
-    let (bad, seen) = (crate::guard::decode_state_count(st[4])?, crate::guard::decode_state_count(st[5])?);
-    if !matches!(st[6], 0.0 | 1.0) || (st[6] == 1.0 && (seen < period || bad != 0))
-        || bad > seen.min(period) || !crate::guard::holds_window(row, seen, period)
-    {
+    let (mut st, bad, seen) = read_cog_state(period, state)?;
+    if !crate::guard::holds_window(row, seen, period) {
         return None;
     }
     // a state counting no non-finite row against one leaving is not this window's
@@ -649,17 +653,13 @@ pub fn stochrsi_state_admits(
     let Some(input_end) = RSI_STATE.checked_add(c) else { return false };
     state.len().checked_sub(input_end) == Some(ma.as_ref().map_or(0, super::MaStage::chained_len))
         && GainLoss::from_state(&state[..RSI_STATE]).is_some()
+        && state[RSI_STATE..input_end].iter().all(|w| (0.0..=100.0).contains(w))
         && ma.is_none_or(|m| m.admits_chained(&state[input_end..]))
 }
 
 #[doc(hidden)]
 pub fn cog_state_admits(period: usize, state: &[f64]) -> bool {
-    let Ok(st) = <[f64; COG_STATE]>::try_from(state) else { return false };
-    let (Some(bad), Some(seen)) = (crate::guard::decode_state_count(st[4]), crate::guard::decode_state_count(st[5])) else {
-        return false;
-    };
-    period > 0 && matches!(st[6], 0.0 | 1.0) && !(st[6] == 1.0 && (seen < period || bad != 0))
-        && bad <= seen.min(period) && seen <= period.saturating_add(1)
+    read_cog_state(period, state).is_some()
 }
 
 

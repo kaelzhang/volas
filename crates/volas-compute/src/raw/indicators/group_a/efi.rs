@@ -119,9 +119,8 @@ pub fn efi_resume(
     state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if n == 0 || from == 0 || from > close.len() || close.len() != volume.len() { return None; }
+    if n == 0 || from == 0 || from > close.len() || close.len() != volume.len() || !efi_state_admits(state) { return None; }
     let [previous, exponent, prior] = *state;
-    if !Wide::admits_words([previous, exponent]) { return None; }
     let k = smoothing::ema_k(n);
     let tail = &close[from..];
     if tail.is_empty() {
@@ -170,9 +169,7 @@ pub fn efi_resume_one(
     next: &mut [f64],
 ) -> Option<f64> {
     if n == 0 || close.len() != volume.len() { return None; }
-    if row == 0 || state.len() != 3 || next.len() != state.len() || row >= close.len()
-        || !Wide::admits_words([state[0], state[1]])
-    {
+    if row == 0 || !efi_state_admits(state) || next.len() != state.len() || row >= close.len() {
         return None;
     }
     let mut ema = [state[0], state[1]];
@@ -183,5 +180,5 @@ pub fn efi_resume_one(
 
 #[doc(hidden)]
 pub fn efi_state_admits(state: &[f64]) -> bool {
-    matches!(*state, [value, power, _] if Wide::admits_words([value, power]))
+    matches!(*state, [value, power, prev] if Wide::admits_words([value, power]) && prev.is_finite())
 }

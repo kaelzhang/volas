@@ -205,9 +205,7 @@ pub fn asi_resume(
     state: &[f64; 4],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if from == 0 || from > close.len() || !crate::raw::indicators::same_len(&[open, high, low, close])
-        || !Wide::admits_words([state[0], state[1]])
-    {
+    if from == 0 || from > close.len() || !crate::raw::indicators::same_len(&[open, high, low, close]) || !asi_state_admits(state) {
         return None;
     }
     let mut total = [state[0], state[1]];
@@ -233,10 +231,8 @@ pub fn asi_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if row == 0 || state.len() != 4 || next.len() != state.len() || row >= close.len()
-        || !crate::raw::indicators::same_len(&[open, high, low, close])
-        || !Wide::admits_words([state[0], state[1]])
-    {
+    if row == 0 || !asi_state_admits(state) || next.len() != state.len() || row >= close.len()
+        || !crate::raw::indicators::same_len(&[open, high, low, close]) {
         return None;
     }
     let (o, c) = (open[row], close[row]);
@@ -248,5 +244,5 @@ pub fn asi_resume_one(
 
 #[doc(hidden)]
 pub fn asi_state_admits(state: &[f64]) -> bool {
-    matches!(*state, [value, power, _, _] if Wide::admits_words([value, power]))
+    matches!(*state, [value, power, pc, po] if Wide::admits_words([value, power]) && pc.is_finite() && po.is_finite())
 }

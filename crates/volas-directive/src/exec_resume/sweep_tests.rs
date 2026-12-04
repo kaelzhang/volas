@@ -275,3 +275,145 @@ fn every_resumable_line_rejects_an_extra_or_short_kernel_word() {
     assert!(checked > 150, "checked {checked} resumable lines");
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
+
+/// Mechanical sweep across every resumable command and MA-type variant:
+/// mutate every state word to out-of-domain values and verify that:
+/// 1. Every state rejected by `admits_state` is also rejected by `execute_resume` and
+///    `execute_resume_step` (leaving `next` untouched) — catching any drift between
+///    admission and the kernel's own resume decoder.
+/// 2. No admitted mutation panics, and bounded-domain indicators never emit out-of-domain
+///    outputs on clean appended data.
+#[test]
+fn mechanical_state_word_sweep_matches_admission_and_never_poisons() {
+    let (df, longer) = (frame(128), frame(129));
+    let mut nodes: Vec<(String, Ast)> = every_line()
+        .into_iter()
+        .map(|(name, sub, spec)| (format!("{name}.{sub:?}"), directive(name, &sub, spec.clone(), defaults(&spec))))
+        .collect();
+    for expr in [
+        "ma:4,0", "ma:4,1", "ma:4,2", "ma:4,3", "ma:4,4", "ma:4,5", "ma:4,6", "ma:4,7", "ma:4,8",
+        "apo:2,4,1", "apo:2,4,3", "apo:2,4,4", "apo:2,4,6", "apo:2,4,7", "apo:2,4,8",
+        "ppo:2,4,1", "ppo:2,4,3", "ppo:2,4,4", "ppo:2,4,6", "ppo:2,4,7", "ppo:2,4,8",
+        "bias:4", "dma:2,4", "dma.ama:2,4,3",
+        "macdext.signal:2,6,4,6,3,6", "macdext.histogram:2,7,4,7,3,7",
+        "stoch.k:4,2,6", "stoch.d:4,2,6,2,6", "stochf.d:4,2,6",
+        "stochrsi.k:4,4,2,0", "stochrsi.d:4,4,2,6", "stochrsi.d:4,4,2,7",
+        "stoch_momentum:2,3", "stoch_momentum.signal:2,3,2",
+        "mavp:2,5,0@close,volume", "mavp:2,5,1@close,volume", "mavp:2,5,2@close,volume",
+        "mavp:2,5,3@close,volume", "mavp:2,5,4@close,volume", "mavp:2,5,5@close,volume",
+        "mavp:2,5,6@close,volume", "mavp:2,5,7@close,volume", "mavp:2,5,8@close,volume",
+        "sar:0.02,0.2", "sarext:0,0,0.02,0.02,0.2,0.02,0.02,0.2",
+        "linearreg:5", "wma:5", "hma:6", "supertrend:5,3.0", "supertrend.direction:5,3.0",
+        "ht_dcperiod", "ht_dcphase", "ht_trendline", "ht_sine", "ht_trendmode", "mama", "mama.fama",
+    ] {
+        let parsed = crate::parse(expr).unwrap();
+        let bound = crate::bind_frame_resolved(&parsed, &|n| df.has_column(n).then(|| n.to_string()), expr).unwrap();
+        nodes.push((expr.to_string(), bound));
+    }
+
+    let probes = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -999.0, 999.0, 0.5, -1.0, 2.0, 1e300];
+    let sentinel = f64::from_bits(0x7ff8_0000_0000_0042);
+    let mut scratch = crate::exec::ResumeScratch::default();
+    let mut failures = Vec::new();
+    let mut checked_lines = 0usize;
+    let mut checked_mutations = 0usize;
+
+    for (label, node) in nodes {
+        let Ok((_, Some(after), _)) = super::execute_with_states(&df, &node) else { continue; };
+        checked_lines += 1;
+        let sealed = super::capture(&df, &node, df.height()).and_then(|point| point.state).map(|w| w.to_vec());
+        let mut states = vec![("live", after)];
+        if let Some(cp) = sealed {
+            if cp != states[0].1 {
+                states.push(("checkpoint", cp));
+            }
+        }
+        let cmd_name = match node.node() {
+            Node::Command(c) => (c.name.as_str(), c.sub.as_deref()),
+            _ => ("", None),
+        };
+        for (kind, base) in states {
+            assert!(super::admits_state(&node, &base), "{label} ({kind}): own state rejected");
+            let kernel_len = base[0] as usize;
+            let kernel_end = 6 + kernel_len;
+            for at in 6..kernel_end {
+                for &probe in &probes {
+                    if base[at].to_bits() == probe.to_bits() { continue; }
+                    checked_mutations += 1;
+                    let mut words = base.clone();
+                    words[at] = probe;
+                    let admitted = super::admits_state(&node, &words);
+                    let batch = super::execute_resume(&longer, &node, &words, 128, 129, 0);
+                    let mut next = vec![sentinel; words.len()];
+                    let stepped = super::execute_resume_step(&longer, &node, &words, (128, 0), &mut next, &mut scratch);
+                    if !admitted {
+                        if batch.is_some() {
+                            failures.push(format!("{label} ({kind}) word {at}={probe}: rejected by admits_state but accepted by execute_resume"));
+                        }
+                        if stepped.is_some() {
+                            failures.push(format!("{label} ({kind}) word {at}={probe}: rejected by admits_state but accepted by execute_resume_step"));
+                        }
+                        if !next.iter().all(|x| x.to_bits() == sentinel.to_bits()) {
+                            failures.push(format!("{label} ({kind}) word {at}={probe}: rejected step mutated next"));
+                        }
+                        continue;
+                    }
+                    if let Some((col, _)) = batch {
+                        let v = col.as_f64().unwrap()[0];
+                        let domain_bad = match cmd_name {
+                            ("ht_dcperiod", _) => !(0.0 < v && v <= 50.0),
+                            ("rsi" | "dx" | "adx" | "adxr", _) => !(0.0..=100.0).contains(&v),
+                            ("supertrend", Some("direction")) => !matches!(v, -1.0 | 1.0),
+                            ("ht_trendmode", _) => !matches!(v, 0.0 | 1.0),
+                            ("ht_sine", _) => !(-1.0..=1.0).contains(&v),
+                            _ => false,
+                        };
+                        if domain_bad {
+                            failures.push(format!("{label} ({kind}) word {at}={probe}: admitted mutation produced out-of-domain value {v}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked_lines > 150 && checked_mutations > 20_000, "{checked_lines} lines, {checked_mutations} mutations");
+    assert!(failures.is_empty(), "{} sweep failure(s):\n{}", failures.len(), failures.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
+}
+
+/// Purpose-built regression for MAVP boundary / layout drift: forging `seen` or `stage_seen`
+/// or zeroing a seeded kernel must be rejected by both `admits_state` and `replay`
+/// (`advance_boundary`) across all recursive MA types, including MAMA.
+#[test]
+fn mavp_boundary_layout_and_admission_share_one_owner() {
+    let df = frame(80);
+    let longer = frame(85);
+    for matype in [1usize, 3, 4, 6, 7, 8] {
+        let expr = format!("mavp:2,5,{matype}@close,volume");
+        let parsed = crate::parse(&expr).unwrap();
+        let node = crate::bind_frame_resolved(&parsed, &|n| df.has_column(n).then(|| n.to_string()), &expr).unwrap();
+        let point = super::capture(&df, &node, df.height()).unwrap();
+        let cp = point.state.as_deref().unwrap().to_vec();
+        assert!(super::admits_state(&node, &cp), "matype={matype}: own checkpoint rejected");
+
+        let tail_len = cp[6 + 1] as usize;
+        let first_entry = 6 + 2 + tail_len;
+        let hi_stage = volas_compute::raw::indicators::MaStage::new(5, matype).unwrap();
+        let stride = 1 + (hi_stage.state_len() - hi_stage.carried_inputs());
+        // 1. Forge stage_seen = 0 while outer seen > lookback and zero out first entry's kernel words.
+        let mut forged_first = cp.clone();
+        forged_first[first_entry + 1] = 0.0;
+        for slot in &mut forged_first[first_entry + 2..first_entry + stride] {
+            *slot = 0.0;
+        }
+        assert!(!super::admits_state(&node, &forged_first), "matype={matype}: forged stage_seen=0 admitted");
+        let bad_point = volas_core::Checkpoint { at: point.at, state: Some(forged_first.into()), raw: Vec::new() };
+        assert!(super::replay(&longer, &node, &bad_point, longer.height(), 0).is_none(), "matype={matype}: replay accepted forged boundary");
+
+        // 2. Forge outer seen = 1 while keeping seeded stage entries.
+        let mut forged_seen = cp.clone();
+        forged_seen[6] = 1.0;
+        assert!(!super::admits_state(&node, &forged_seen), "matype={matype}: forged outer seen=1 admitted");
+        let bad_seen = volas_core::Checkpoint { at: point.at, state: Some(forged_seen.into()), raw: Vec::new() };
+        assert!(super::replay(&longer, &node, &bad_seen, longer.height(), 0).is_none(), "matype={matype}: replay accepted forged outer seen");
+    }
+}

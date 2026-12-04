@@ -35,15 +35,25 @@
 //! ([`Total`], [`totals`]), and TA-Lib's absolute zero read at the price's scale
 //! ([`negligible`]).
 
-use volas_core::float::{Exact, Wide, shift, wide_average, wide_mean};
+use volas_core::float::{Exact, Wide, wide_mean};
 
 pub(crate) mod amortized;
+mod carried;
 pub(crate) mod centered;
 pub(crate) mod decay;
+mod ratio;
 #[cfg(test)]
 pub(crate) mod work;
 #[cfg(test)]
-use volas_core::float::exponent;
+use volas_core::float::{exponent, shift};
+
+use carried::LOWER;
+pub(crate) use carried::{Scaled, Total, lower, raise, totals, widened};
+pub(crate) use ratio::{
+    checked_ratio_product, percentages, product_ratio, ratio_product,
+    ratio_product_needs_repair, repair_ratio_products, scaled_ratio_product,
+    weighted_ratio_product,
+};
 
 /// Repair only windows that could not be read by the ordinary internal SMA.
 #[cold]
@@ -83,7 +93,7 @@ pub(crate) fn scale_of(rows: impl Iterator<Item = f64>) -> f64 {
 
 /// The bits of `2⁻⁹⁶⁰`, the lowest trusted moment, and of `+inf`.
 const LOWEST: u64 = (1023 - 960) << 52;
-const INFINITE: u64 = 0x7ff << 52;
+pub(super) const INFINITE: u64 = 0x7ff << 52;
 
 /// Whether every value of `data` is zero or of a magnitude in `[2^low, 2^high]`. Within
 /// `[2⁻³⁸⁰, 2⁴⁸⁰]` ([`ordinary`]) no square, product or sum of a window leaves the range
@@ -315,13 +325,6 @@ pub(crate) fn wide_ordered_mean(rows: impl Iterator<Item = f64>, n: f64) -> f64 
     rows.map(Wide::of).fold(Wide::of(0.0), Wide::add).div(Wide::of(n)).value()
 }
 
-/// `x` lowered by `2⁶⁴` — exactly, unless it is below `2⁻⁹⁵⁸` — for a value formed
-/// from rows whose plain sums left the range; [`raise`] scales a result back.
-#[inline(always)]
-pub(crate) fn lower(x: f64) -> f64 {
-    x * LOWER
-}
-
 /// The exact scale `2⁻ᵏ` (`2ᵏ >= terms`) that fits a sum of `terms` finite values into
 /// the range: scaled by it, no such sum overflows. The scaling is exact wherever a
 /// scaled value is a normal number — every value of magnitude at least `2^(k−1022)`
@@ -444,408 +447,6 @@ pub(crate) fn recover_weighted_mean<const K: usize>(rows: [f64; K], weights: [f6
     }
 }
 
-/// `factor · value / divisor`, keeping that order unless the product overflows.
-#[inline(always)]
-pub(crate) fn product_ratio(value: f64, factor: f64, divisor: f64) -> f64 {
-    let product = factor * value;
-    if product.is_infinite() && value.is_finite() && factor.is_finite() {
-        ratio_product(value, divisor, factor)
-    } else {
-        product / divisor
-    }
-}
-
-/// The product `(a / b) * c`, retaining the ordinary rounding unless the
-/// quotient is outside the normal range. A zero divisor or a non-finite input
-/// keeps its IEEE value.
-#[inline(always)]
-pub(crate) fn ratio_product(a: f64, b: f64, c: f64) -> f64 {
-    let ratio = a / b;
-    if ratio.abs() < f64::MIN_POSITIVE || (ratio.is_infinite() && c.abs() < 1.0) {
-        ratio_product_wide(a, b, c, ratio)
-    } else {
-        ratio * c
-    }
-}
-
-/// Apply a factor to a weighted average of ratios, omitting zero divisors.
-/// Keep the ordinary weighting order until a nonzero quotient loses precision.
-#[inline]
-pub(crate) fn weighted_ratio_product(terms: [(f64, f64, f64); 3], divisor: f64, factor: f64) -> f64 {
-    let mut sum = 0.0;
-    let mut tiny = false;
-    for (a, b, weight) in terms {
-        if b != 0.0 {
-            let ratio = a / b;
-            tiny |= (ratio.abs() < f64::MIN_POSITIVE) & (a != 0.0);
-            sum += weight * ratio;
-        }
-    }
-    if tiny { wide_weighted_ratio_product(terms, divisor, factor) }
-    else { ratio_product(sum, divisor, factor) }
-}
-
-#[cold]
-#[inline(never)]
-fn wide_weighted_ratio_product(terms: [(f64, f64, f64); 3], divisor: f64, factor: f64) -> f64 {
-    let weighted = terms.into_iter().filter(|&(_, b, _)| b != 0.0)
-        .map(|(a, b, weight)| Wide::of(a).div(Wide::of(b)).mul(Wide::of(weight)));
-    wide_average(weighted, 1).div(Wide::of(divisor)).mul(Wide::of(factor)).value()
-}
-
-/// Mark a quotient that may have lost precision before multiplication. The
-/// batch caller repairs marked and nonfinite products from the original row.
-#[inline(always)]
-pub(crate) fn checked_ratio_product(a: f64, b: f64, c: f64) -> f64 {
-    let ratio = a / b;
-    let lost_precision = (ratio.abs() < f64::MIN_POSITIVE) & (a != 0.0);
-    std::hint::select_unpredictable(lost_precision, f64::NAN, ratio * c)
-}
-
-/// A percentage with the zero-denominator convention used by RSV and ROCR100.
-#[inline(always)]
-fn plain_percentage(a: f64, b: f64) -> f64 {
-    std::hint::select_unpredictable(b != 0.0, a / b * 100.0, 0.0)
-}
-
-/// Write percentages in IEEE order and recover the exceptional rows.
-pub(crate) fn percentages(
-    start: usize,
-    pairs: impl ExactSizeIterator<Item = (f64, f64)>,
-    recover: impl Fn(usize) -> f64,
-) -> Vec<f64> {
-    let mut out = Vec::with_capacity(start + pairs.len());
-    out.resize(start, f64::NAN);
-    out.extend(pairs.map(|(a, b)| plain_percentage(a, b)));
-    repair_ratio_products::<false>(&mut out, start, 100.0, |i, _| recover(i));
-    out
-}
-
-/// A product strictly larger in magnitude than MIN_POSITIVE times the
-/// factor bound cannot have come from a subnormal quotient. Round the bound
-/// in the same arithmetic as the product, keeping ties eligible for recovery.
-/// Also revisit nonfinite products and zeros that could hide a nonfinite input
-/// or an overflowed divisor. Inspect the original operands only in flagged blocks.
-/// When requested, prove the repaired outputs satisfy the standard input bound
-/// in this same scan.
-pub(crate) fn repair_ratio_products<const TRACK_BOUND: bool>(
-    out: &mut [f64], start: usize, factor_bound: f64, recover: impl Fn(usize, f64) -> f64,
-) -> bool {
-    const BLOCK: usize = 32;
-    let lower = ratio_product_bound(factor_bound);
-    let upper = if TRACK_BOUND { volas_core::missing::INPUT_MAGNITUDE_LIMIT.to_bits() + 1 } else { INFINITE };
-    let (blocks, tail) = out[start..].as_chunks_mut::<BLOCK>();
-    let mut bounded = TRACK_BOUND;
-    for (block, rows) in blocks.iter_mut().enumerate() {
-        if ratio_product_block_needs_repair(rows, lower, upper) {
-            bounded &= repair_ratio_product_block::<TRACK_BOUND>(rows, start + block * BLOCK, lower, upper, &recover);
-        }
-    }
-    if ratio_product_block_needs_repair(tail, lower, upper) {
-        bounded &= repair_ratio_product_block::<TRACK_BOUND>(tail, start + blocks.len() * BLOCK, lower, upper, &recover);
-    }
-    bounded
-}
-
-#[inline(always)]
-fn ratio_product_bound(factor_bound: f64) -> u64 {
-    (f64::MIN_POSITIVE * factor_bound.abs()).min(4.0).to_bits() + 1
-}
-
-#[inline(always)]
-fn ratio_product_outside(value: f64, lower: u64, upper: u64) -> bool {
-    value.abs().to_bits().wrapping_sub(lower) >= upper - lower
-}
-
-/// Refine a conservative batch verdict with the row's own factor.
-#[inline(always)]
-pub(crate) fn ratio_product_needs_repair(value: f64, factor: f64) -> bool {
-    ratio_product_outside(value, ratio_product_bound(factor), INFINITE)
-}
-
-#[inline(always)]
-fn ratio_product_block_needs_repair(rows: &[f64], lower: u64, upper: u64) -> bool {
-    rows.iter().fold(false, |found, &value| found | ratio_product_outside(value, lower, upper))
-}
-
-#[cold]
-#[inline(never)]
-fn repair_ratio_product_block<const TRACK_BOUND: bool>(
-    out: &mut [f64], start: usize, lower: u64, upper: u64, recover: &impl Fn(usize, f64) -> f64,
-) -> bool {
-    let mut bounded = TRACK_BOUND;
-    for (i, value) in out.iter_mut().enumerate() {
-        if ratio_product_outside(*value, lower, INFINITE) {
-            *value = recover(start + i, *value);
-        }
-        if TRACK_BOUND { bounded &= value.abs().to_bits() < upper; }
-    }
-    bounded
-}
-
-/// Carry a tiny quotient's exponent until after multiplication. For an
-/// overflowing quotient |b| < 1, so dividing c first cannot underflow. If
-/// both quotients overflow, multiplying first cannot underflow either.
-#[cold]
-#[inline(never)]
-fn ratio_product_wide(a: f64, b: f64, c: f64, ratio: f64) -> f64 {
-    if a == 0.0 || b == 0.0 || !a.is_finite() || !b.is_finite() || !c.is_finite() {
-        return ratio * c;
-    }
-    if !ratio.is_infinite() {
-        return Wide::of(a).div(Wide::of(b)).mul(Wide::of(c)).value();
-    }
-    let scaled = c / b;
-    if scaled.is_finite() { a * scaled } else { (a * c) / b }
-}
-
-/// Recover `factor · (a / b) · (c / d)` when quotient arithmetic left the
-/// range. All operands are finite, the divisors are nonzero, and the factor
-/// is ordinary. Each nonzero scaled operand is at least 2⁻⁵² and below 2.
-/// The new quotients and their product are normal before restoring the scale.
-pub(crate) fn scaled_ratio_product(a: f64, b: f64, c: f64, d: f64, factor: f64) -> f64 {
-    let parts = |x: f64| {
-        let scale = volas_core::stats::binade(x.abs());
-        (x / scale, (scale.to_bits() >> 52) as i32 - 1023)
-    };
-    let (a, ae) = parts(a);
-    let (b, be) = parts(b);
-    let (c, ce) = parts(c);
-    let (d, de) = parts(d);
-    shift(factor * (a / b) * (c / d), ae - be + ce - de)
-}
-
-/// `x` raised by `2⁶⁴`, the inverse of [`lower`].
-#[inline(always)]
-pub(crate) fn raise(x: f64) -> f64 {
-    x * RAISE
-}
-
-/// Values of the price or volume scale carried through a recursion — a running total,
-/// a line and the averages of it — whose operands are finite but whose values may pass
-/// `1.8e308` and come back. They are carried plainly while every one is a number; from a
-/// step whose plain values left the range they are carried lowered by `2⁶⁴` together
-/// ([`lower`]), and raised again once every lowered value is below `2⁹⁵⁸` (its plain
-/// value below `2¹⁰²²`). Each step rounds as unbounded arithmetic would (a lowered
-/// operand below `2⁻⁹⁵⁸` aside, negligible beside values that passed the range), so a
-/// plain value is the plain recursion's, bit for bit, wherever that held — at every
-/// magnitude down to the subnormals — and a value is infinite only where it is itself
-/// past the range. The carried state is the `N` words and the scale ([`Scaled::state`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Scaled<const N: usize> {
-    words: [f64; N],
-    lowered: bool,
-}
-
-/// The lowered magnitude below which [`Scaled`] values are carried plainly again.
-const BACK: f64 = f64::from_bits((1023 + 958) << 52);
-
-impl<const N: usize> Scaled<N> {
-    /// The number of state words: the `N` values and the scale.
-    pub(crate) const WORDS: usize = N + 1;
-
-    /// Values carried plainly.
-    #[inline(always)]
-    pub(crate) fn plain(values: [f64; N]) -> Self {
-        Scaled { words: values, lowered: false }
-    }
-
-    /// Values carried lowered by `2⁶⁴`: `lowered` is already formed in that scale.
-    pub(crate) fn lowered(lowered: [f64; N]) -> Self {
-        Scaled { words: lowered, lowered: true }
-    }
-
-    /// One step: the next values `next(prev, scale)` from the values as carried and the
-    /// scale (`1` or `2⁻⁶⁴`) the step forms its new operands at. A plain step whose
-    /// values are not all numbers, from values that are, is taken again lowered.
-    #[inline(always)]
-    pub(crate) fn advance(&mut self, next: impl Fn([f64; N], f64) -> [f64; N]) {
-        if self.lowered {
-            return self.advance_lowered(&next);
-        }
-        let values = next(self.words, 1.0);
-        if values.iter().all(|v| v.is_finite()) {
-            self.words = values;
-        } else {
-            self.leave(values, &next);
-        }
-    }
-
-    /// A plain step whose values `values` are not all numbers.
-    #[cold]
-    #[inline(never)]
-    fn leave(&mut self, values: [f64; N], next: &impl Fn([f64; N], f64) -> [f64; N]) {
-        if self.words.iter().all(|w| w.is_finite()) {
-            self.words = next(self.words.map(lower), LOWER);
-            self.lowered = true;
-        } else {
-            self.words = values;
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn advance_lowered(&mut self, next: &impl Fn([f64; N], f64) -> [f64; N]) {
-        self.words = next(self.words, LOWER);
-        if self.words.iter().all(|w| w.abs() < BACK) {
-            self.words = self.words.map(raise);
-            self.lowered = false;
-        }
-    }
-
-    /// The values (infinite where one is past the range).
-    #[inline(always)]
-    pub(crate) fn values(&self) -> [f64; N] {
-        if self.lowered { self.words.map(raise) } else { self.words }
-    }
-
-    /// A function `f` of degree 1 of the values (a difference of two), read at their
-    /// scale: the lowered values' `f` raised, so only a result itself past the range is
-    /// infinite.
-    #[inline(always)]
-    pub(crate) fn read(&self, f: impl Fn([f64; N]) -> f64) -> f64 {
-        if self.lowered { raise(f(self.words)) } else { f(self.words) }
-    }
-
-    /// Read a scale-free expression directly from the carried values. The second
-    /// argument tells a reader whether a threshold must use the lowered scale.
-    #[inline(always)]
-    pub(crate) fn read_scale_free<T>(&self, read: impl FnOnce([f64; N], bool) -> T) -> T {
-        read(self.words, self.lowered)
-    }
-
-    /// Read a scale-invariant function directly from the carried values.
-    #[inline(always)]
-    pub(crate) fn read_unitless(&self, f: impl Fn([f64; N]) -> f64) -> f64 {
-        f(self.words)
-    }
-
-    /// Append the state words: the values as carried, then the scale (`0` plain, `1`
-    /// lowered).
-    pub(crate) fn state(&self, out: &mut Vec<f64>) {
-        out.extend_from_slice(&self.words);
-        out.push(if self.lowered { 1.0 } else { 0.0 });
-    }
-
-    /// The state words followed by `rest` — a kernel's carried state.
-    pub(crate) fn state_with(&self, rest: &[f64]) -> Vec<f64> {
-        let mut out = Vec::with_capacity(Self::WORDS + rest.len());
-        self.state(&mut out);
-        out.extend_from_slice(rest);
-        out
-    }
-
-    /// Write the state words followed by `rest` into `next` (exactly that long).
-    pub(crate) fn write_state(&self, rest: &[f64], next: &mut [f64]) {
-        next[..N].copy_from_slice(&self.words);
-        next[N] = if self.lowered { 1.0 } else { 0.0 };
-        next[N + 1..].copy_from_slice(rest);
-    }
-
-    /// The values a state written by [`Scaled::state`] carries, from its first
-    /// [`Scaled::WORDS`] words, with scale 0 for plain words or 1 for lowered words.
-    pub(crate) fn from_state(state: &[f64]) -> Option<Self> {
-        let words = *state.first_chunk::<N>()?;
-        match *state.get(N)? {
-            0.0 => Some(Scaled::plain(words)),
-            1.0 => Some(Scaled::lowered(words)),
-            _ => None,
-        }
-    }
-}
-
-/// A running total of the price or volume scale (OBV, AD, PVT, WAD, ASI): finite terms
-/// whose total may pass `1.8e308` and come back ([`Scaled`]).
-pub(crate) type Total = Scaled<1>;
-
-impl Scaled<1> {
-    /// The total of one term.
-    #[inline(always)]
-    pub(crate) fn of(term: f64) -> Self {
-        Scaled::plain([term])
-    }
-
-    /// Add a term.
-    #[inline(always)]
-    pub(crate) fn add(&mut self, term: f64) {
-        self.advance(|[total], scale| [total + term * scale]);
-    }
-
-    /// The total plus a term.
-    #[inline(always)]
-    pub(crate) fn plus(mut self, term: f64) -> Self {
-        self.add(term);
-        self
-    }
-
-    /// The total.
-    #[inline(always)]
-    pub(crate) fn value(&self) -> f64 {
-        self.values()[0]
-    }
-}
-
-/// A running total's batch pass over rows `0..n`: `out[0]` is `first`, `out[i]`
-/// that plus the terms of rows `1..=i`, and the [`Total`] as of the last row. The pass
-/// sums the `plain` terms as they are; an overflow on the way leaves an infinity or a
-/// NaN in the sum for good, so only where the last total is not a number is it run again
-/// on a [`Total`], each row adding its term by `tested` — the same values and state
-/// wherever the plain sum held.
-#[inline(always)]
-pub(crate) fn totals(n: usize, first: f64, bounded: bool, plain: impl Fn(usize) -> f64, tested: impl Fn(&mut Total, usize)) -> (Vec<f64>, Total) {
-    if n == 0 {
-        return (Vec::new(), Total::of(first));
-    }
-    let mut out = Vec::with_capacity(n);
-    let mut acc = first;
-    out.push(acc);
-    out.extend((1..n).map(|i| {
-        acc += plain(i);
-        acc
-    }));
-    if bounded || acc.is_finite() {
-        return (out, Total::of(acc));
-    }
-    totals_tested(out, first, tested)
-}
-
-#[cold]
-#[inline(never)]
-fn totals_tested(mut out: Vec<f64>, first: f64, tested: impl Fn(&mut Total, usize)) -> (Vec<f64>, Total) {
-    let mut acc = Total::of(first);
-    for (i, o) in out.iter_mut().enumerate().skip(1) {
-        tested(&mut acc, i);
-        *o = acc.value();
-    }
-    (out, acc)
-}
-
-/// `2⁻⁶⁴` and `2⁶⁴`, the powers used by [`rescaled`].
-const LOWER: f64 = f64::from_bits((1023 - 64) << 52);
-const RAISE: f64 = f64::from_bits((1023 + 64) << 52);
-
-/// The value of a homogeneous composition `f` (of `degree` in its `reads`) whose plain
-/// arithmetic was not finite: where every read is finite the arithmetic left the range
-/// although the result need not — it is computed from the reads scaled into range
-/// ([`rescaled`]); a non-finite read keeps its IEEE value `f(reads)` (the missing rule
-/// of the caller decides what it means). Out of line: called only where the plain
-/// value is not finite.
-#[cold]
-#[inline(never)]
-pub(crate) fn widened<const K: usize>(reads: [f64; K], degree: i32, f: impl Fn([f64; K]) -> f64) -> f64 {
-    if reads.iter().all(|x| x.is_finite()) { rescaled(reads, degree, f) } else { f(reads) }
-}
-
-/// The value of a homogeneous composition `f` of finite `reads` whose arithmetic left
-/// the range although its result need not: `f` of the reads scaled by `2⁻⁶⁴` (an exact
-/// scaling, every finite read stays finite and far from overflow), scaled back by its
-/// `degree`. A read below `2⁻⁹⁵⁸` loses bits there, but it is negligible beside a read
-/// large enough to overflow. Only a result that itself exceeds the range is infinite.
-pub(crate) fn rescaled<const K: usize>(reads: [f64; K], degree: i32, f: impl Fn([f64; K]) -> f64) -> f64 {
-    let back = if degree < 0 { LOWER } else { RAISE };
-    (0..degree.unsigned_abs()).fold(f(reads.map(|x| x * LOWER)), |v, _| v * back)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -869,30 +470,6 @@ mod tests {
             assert!(!ordinary(&rows), "{odd}");
         }
         assert!(within(&[1e-50, 0.0], -200, 200) && !within(&[1e-70], -200, 200));
-    }
-
-    #[test]
-    fn overflowing_ratio_products_keep_ieee_zero_divisors_and_nonfinite_inputs() {
-        assert_eq!(ratio_product(1.0, 0.0, 1.0), f64::INFINITY);
-        assert!(ratio_product(1.0, -0.0, 0.0).is_nan());
-        assert!(ratio_product(f64::INFINITY, 1.0, 0.0).is_nan());
-        assert!(ratio_product(1.0, f64::from_bits(1), f64::NAN).is_nan());
-        assert_eq!(ratio_product(4.0, -f64::MIN_POSITIVE, 0.25), -2f64.powi(1022));
-    }
-
-    #[test]
-    fn ratio_products_restore_precision_after_quotient_underflow() {
-        let large = 2f64.powi(700);
-        for a in [2f64.powi(-700), -2f64.powi(-376), f64::from_bits(1)] {
-            assert_eq!(ratio_product(a, large, large), a);
-        }
-        let a = 3.0 * 2f64.powi(-375);
-        assert_eq!(ratio_product(a, large, large), a);
-        assert_eq!(ratio_product(0.0, -large, large).to_bits(), (-0.0f64).to_bits());
-        assert_eq!(ratio_product(-2f64.powi(-700), large, 0.0).to_bits(), (-0.0f64).to_bits());
-        assert!(ratio_product(1.0, f64::INFINITY, f64::INFINITY).is_nan());
-        assert_eq!(ratio_product(1.0, f64::INFINITY, large), 0.0);
-        assert!(ratio_product(2f64.powi(-700), large, f64::INFINITY).is_nan());
     }
 
     #[test]
@@ -921,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn shifts_exponents_and_totals_scale_exactly() {
+    fn shifts_and_exponents_scale_exactly() {
         assert_eq!(shift(3.0, 2), 12.0);
         assert_eq!(shift(1.0, 2000), f64::INFINITY);
         assert_eq!(shift(2f64.powi(1000), -2000), 2f64.powi(-1000));
@@ -931,23 +508,6 @@ mod tests {
         assert_eq!(shift(1.0, i32::MIN).to_bits(), 0.0_f64.to_bits());
         assert_eq!(shift(-1.0, i32::MIN).to_bits(), (-0.0_f64).to_bits());
         assert_eq!((exponent(1.0), exponent(-3.0), exponent(f64::MAX), exponent(5e-324)), (0, 1, 1023, -1023));
-        let mut total = Total::of(f64::MAX);
-        total.add(f64::MAX);
-        assert_eq!(total.value(), f64::INFINITY);
-        let mut state = Vec::new();
-        total.state(&mut state);
-        assert_eq!(state[1], 1.0);
-        let total = Total::from_state(&state).unwrap().plus(-f64::MAX);
-        assert_eq!(total.value(), f64::MAX);
-        // back below the range's top it is carried plainly again, its tiny terms exact
-        let total = total.plus(-f64::MAX).plus(5e-324);
-        assert_eq!((total.value(), total.values()), (5e-324, [5e-324]));
-        let mut state = Vec::new();
-        total.state(&mut state);
-        assert_eq!(state, [5e-324, 0.0]);
-        assert_eq!(Total::of(-0.0).value().to_bits(), (-0.0f64).to_bits());
-        // a missing term stays missing at either scale
-        assert!(Total::of(1.0).plus(f64::NAN).value().is_nan());
     }
 
     #[test]
@@ -958,19 +518,7 @@ mod tests {
         assert_eq!((a - b) / a, 2.0);
         assert_eq!(fitted_value::<3, 2>([f64::MAX, f64::MAX], |[a, b]| 2.0 * a - b), f64::MAX);
         assert_eq!(fitted_value::<3, 2>([f64::MAX, -f64::MAX], |[a, b]| 2.0 * a - b), f64::INFINITY);
-    }
-
-    #[test]
-    fn a_composition_past_the_range_is_formed_scaled_into_it() {
-        let mean = |[a, b]: [f64; 2]| (a + b) / 2.0;
-        assert_eq!(widened([f64::MAX, f64::MAX], 1, mean), f64::MAX);
-        assert!(widened([f64::INFINITY, 1.0], 1, mean).is_infinite());
-        assert!(widened([f64::NAN, 1.0], 1, mean).is_nan());
-        assert_eq!(widened([f64::MAX, f64::MAX], 0, |[a, b]| (a + b) / (a + b)), 1.0);
-        // a degree below zero scales back down
-        assert_eq!(rescaled([2.0, 6.0], -1, |[a, b]| 1.0 / (a + b)), 0.125);
         assert_eq!(wide_ordered_mean([f64::MAX, f64::MAX].into_iter(), 2.0), f64::MAX);
-        assert_eq!(raise(lower(3.0)), 3.0);
     }
 
     #[test]

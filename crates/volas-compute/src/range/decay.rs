@@ -200,6 +200,9 @@ impl<const N: usize> RatioState<N> {
 
     pub(crate) fn from_state(state: &[f64]) -> Option<Self> {
         let words = *state.first_chunk::<N>()?;
+        if words.iter().any(|w| !w.is_finite()) {
+            return None;
+        }
         let scale = *state.get(N)?;
         if scale == 1.0 {
             Some(Self::lowered(words))

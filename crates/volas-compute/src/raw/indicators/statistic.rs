@@ -790,6 +790,21 @@ pub fn linreg_state(data: &[f64], period: usize, origin: usize) -> Option<Vec<f6
     })
 }
 
+pub(crate) fn read_linreg_state(period: usize, state: &[f64]) -> Option<(Csum, Csum, usize, usize, usize)> {
+    if period == 0 || state.len() != LINREG_STATE {
+        return None;
+    }
+    let sum_d = Csum::from_state(&state[..2])?;
+    let sum_ad = Csum::from_state(&state[2..4])?;
+    let bad = crate::guard::decode_state_count(state[4])?;
+    let seen = crate::guard::decode_state_count(state[5])?;
+    let pos = crate::guard::decode_state_count(state[6])?;
+    if seen > period || bad > seen || seen > pos {
+        return None;
+    }
+    Some((sum_d, sum_ad, bad, seen, pos))
+}
+
 volas_core::fma_dispatch! {
 /// One row of the linear-regression `line` at `row` — the careful [`linreg_fit_with`]
 /// loop's row — from `state` into `next`.
@@ -801,24 +816,11 @@ pub fn linreg_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if period == 0 || row >= data.len() || next.len() != LINREG_STATE {
+    if row >= data.len() || next.len() != LINREG_STATE {
         return None;
     }
-    if state.len() != LINREG_STATE {
-        return None;
-    }
-    let mut sum_d = Csum::from_state(&state[..2])?;
-    let mut sum_ad = Csum::from_state(&state[2..4])?;
-    let (mut bad, seen, pos) = (
-        crate::guard::decode_state_count(state[4])?,
-        crate::guard::decode_state_count(state[5])?,
-        crate::guard::decode_state_count(state[6])?,
-    );
-    if pos >= crate::guard::EXACT_POS_LIMIT
-        || seen > period
-        || bad > seen
-        || !crate::guard::holds_window(row, seen, period)
-    {
+    let (mut sum_d, mut sum_ad, mut bad, seen, pos) = read_linreg_state(period, state)?;
+    if pos >= crate::guard::EXACT_POS_LIMIT || !crate::guard::holds_window(row, seen, period) {
         return None;
     }
     let p = period as f64;

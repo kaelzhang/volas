@@ -35,6 +35,16 @@ pub(super) struct Mavp {
 
 const HEADER: usize = 2;
 
+/// Decoded and validated recursive `mavp` state layout, shared by admission,
+/// live/value retention, and boundary advancement so they cannot drift.
+struct RecursiveLayout<'a> {
+    seen: usize,
+    at: usize,
+    stride: usize,
+    tail: &'a [f64],
+    entries: &'a [f64],
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static BOUNDARY_ADVANCES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -85,48 +95,97 @@ impl Mavp {
         for (slot, &x) in words[at..].iter_mut().rev().zip(present) { *slot = x; }
     }
 
-    /// The recursive layout of `words`: where its entries start and their stride. Every
-    /// word that sizes or selects something is checked here, before anything reads it:
-    /// the rows seen and the tail length are counts, the shared tail holds complete
-    /// inputs (finite: every stage seeds from it) and at least those its widest stage
-    /// reads, and the entries are distinct stages of this line in ascending order (a
-    /// sealed one negated), each with its complete count, so no caller ever sizes a stage
-    /// or a tail by a period the directive does not declare, nor reads the header as inputs.
-    fn layout(&self, words: &[f64]) -> Option<(usize, usize)> {
-        decode_state_count(*words.first()?)?;
-        let tail = decode_state_count(*words.get(1)?)?;
-        let at = HEADER.checked_add(tail)?;
-        if !words.get(HEADER..at)?.iter().all(|x| x.is_finite()) { return None; }
+    fn stage_seen(&self, seen: usize, stage: MaStage) -> usize {
+        seen.saturating_sub(self.start(stage)).min(stage.carried_inputs() - 1)
+    }
+
+    /// Decode and validate a recursive `mavp` state (`[rows seen, tail length, tail...,
+    /// (period, stage_seen, kernel...)...]`). Every path — admission, live/value slicing,
+    /// boundary advancement, and warm/live resume — validates through this single owner:
+    /// `seen` and `tail_len` are counts, leading warm-up padding in `tail` is zero and
+    /// filled inputs are finite, empty entries appear only as an empty live cursor or a
+    /// pre-warmup checkpoint, and every entry is a distinct declared period `> 1` in
+    /// ascending order whose `stage_seen` agrees with `seen` and whose own words are
+    /// admitted by that stage.
+    fn recursive_layout<'a>(&self, words: &'a [f64]) -> Option<RecursiveLayout<'a>> {
+        let seen = decode_state_count(*words.first()?)?;
+        let tail_len = decode_state_count(*words.get(1)?)?;
+        let at = HEADER.checked_add(tail_len)?;
+        let tail = words.get(HEADER..at)?;
+        let leading = tail_len.saturating_sub(seen);
+        if !tail[..leading].iter().all(|&x| x == 0.0) || !tail[leading..].iter().all(|x| x.is_finite()) {
+            return None;
+        }
         let stride = 1 + Self::own_len(self.stage(self.hi));
-        let entries = words.get(at..)?.chunks_exact(stride);
-        if !entries.remainder().is_empty() || tail > self.stage(self.hi).carried_inputs() { return None; }
+        let entries_slice = words.get(at..)?;
+        let entries = entries_slice.chunks_exact(stride);
+        if !entries.remainder().is_empty() || tail_len > self.stage(self.hi).carried_inputs() {
+            return None;
+        }
+        if entries.len() == 0 {
+            let empty_ok = tail_len == 0 || (tail_len == seen && seen < self.lookback);
+            return empty_ok.then_some(RecursiveLayout {
+                seen,
+                at,
+                stride,
+                tail,
+                entries: entries_slice,
+            });
+        }
         let mut last = 1;
         for entry in entries {
             let period = decode_state_count(entry[0].abs())
                 .filter(|&p| p > last && self.period(p as f64) == Some(p))?;
-            if !self.stage(period).admits_own(&entry[1..]) { return None; }
+            let stage = self.stage(period);
+            if entry[1] != self.stage_seen(seen, stage) as f64 || !stage.admits_own(&entry[1..]) {
+                return None;
+            }
             last = period;
         }
         // stages read ever more inputs as their periods grow: the last reads the most
-        (last == 1 || tail >= self.stage(last).carried_inputs()).then_some((at, stride))
+        (tail_len >= self.stage(last).carried_inputs()).then_some(RecursiveLayout {
+            seen,
+            at,
+            stride,
+            tail,
+            entries: entries_slice,
+        })
     }
 
-    /// Whether `words` are a state of this line: its recursive layout ([`layout`](Self::layout))
-    /// or, for a finite average, `[rows seen, (period, cursor, words...)...]` with distinct
-    /// declared periods in ascending order and counted cursors.
+    /// Validate that `words` is a full recursive boundary checkpoint covering every
+    /// period in [`boundary_periods`](Self::boundary_periods).
+    fn boundary_layout<'a>(&self, words: &'a [f64]) -> Option<RecursiveLayout<'a>> {
+        let layout = self.recursive_layout(words)?;
+        let range = self.boundary_periods();
+        let lanes = range.end().checked_sub(*range.start())?.checked_add(1)?;
+        let expected_tail = self.stage(*range.end()).carried_inputs();
+        let entries = layout.entries.chunks_exact(layout.stride);
+        (layout.tail.len() == expected_tail
+            && entries.len() == lanes
+            && entries.zip(range).all(|(entry, p)| entry[0].abs() == p as f64))
+            .then_some(layout)
+    }
+
+    /// Whether `words` are a state of this line: its recursive layout
+    /// ([`recursive_layout`](Self::recursive_layout)) or, for a finite average,
+    /// `[rows seen, (period, cursor, words...)...]` with distinct declared periods in
+    /// ascending order and cursors in `[start(stage), seen]`.
     pub(super) fn admits(&self, words: &[f64]) -> bool {
-        if self.recursive() { return self.layout(words).is_some(); }
+        if self.recursive() { return self.recursive_layout(words).is_some(); }
         let Some(width) = MaStage::new(self.hi, self.matype).map(|stage| stage.state_len()) else { return false; };
-        let Some(&seen) = words.first() else { return false; };
+        let Some(&seen_word) = words.first() else { return false; };
+        let Some(seen) = decode_state_count(seen_word) else { return false; };
         let entries = words[1..].chunks_exact(width + 2);
         let mut last = 0;
-        decode_state_count(seen).is_some() && entries.remainder().is_empty() && entries.into_iter().all(|entry| {
+        entries.remainder().is_empty() && entries.into_iter().all(|entry| {
             let period = decode_state_count(entry[0])
                 .filter(|&p| p > last && ind::mavp_period(p as f64, self.lo, self.hi) == Some(p));
             period.inspect(|&p| last = p).is_some_and(|p| {
                 MaStage::new(p, self.matype).is_some_and(|stage| {
                     let len = stage.state_len();
-                    decode_state_count(entry[1]).is_some()
+                    let first = self.start(stage);
+                    decode_state_count(entry[1])
+                        .is_some_and(|cursor| cursor >= first && cursor <= seen)
                         && stage.admits_state(&entry[2..2 + len])
                         && entry[2 + len..].iter().all(|&w| w == 0.0)
                 })
@@ -135,11 +194,11 @@ impl Mavp {
     }
 
     fn retain(&self, words: &[f64], keep: impl Fn(f64) -> bool) -> Option<Vec<f64>> {
-        let (at, stride) = self.layout(words)?;
-        let entries = words[at..].chunks_exact(stride).filter(|entry| keep(entry[0]));
+        let layout = self.recursive_layout(words)?;
+        let entries = layout.entries.chunks_exact(layout.stride).filter(|entry| keep(entry[0]));
         let tail = entries.clone().last().map_or(0, |entry| self.stage(entry[0].abs() as usize).carried_inputs());
         let mut live = vec![words[0], tail as f64];
-        live.extend_from_slice(words.get(at.checked_sub(tail)?..at)?);
+        live.extend_from_slice(words.get(layout.at.checked_sub(tail)?..layout.at)?);
         live.extend(entries.flatten().copied());
         Some(live)
     }
@@ -166,11 +225,11 @@ impl Mavp {
     /// already present keep their cursor and do not reprocess the prefix.
     pub(super) fn admit(&self, words: &[f64], prior: &[f64], periods: &[f64], origin: usize) -> Option<Vec<f64>> {
         use std::collections::btree_map::Entry;
-        let (at, stride) = self.layout(words)?;
-        let seen = decode_state_count(words[0])?;
+        let layout = self.recursive_layout(words)?;
+        let seen = layout.seen;
         if prior.len() != seen { return None; }
         // the layout checked every period: each a declared stage, at most `hi`
-        let mut existing: BTreeMap<_, _> = words[at..].chunks_exact(stride)
+        let mut existing: BTreeMap<_, _> = layout.entries.chunks_exact(layout.stride)
             .map(|entry| (entry[0].abs() as usize, std::borrow::Cow::Borrowed(entry))).collect();
         for period in self.requested(seen, periods) {
             let Entry::Vacant(entry) = existing.entry(period) else { continue; };
@@ -191,7 +250,7 @@ impl Mavp {
             entry.insert(std::borrow::Cow::Owned(record));
         }
         let tail = existing.last_key_value().map_or(0, |(&period, _)| self.stage(period).carried_inputs());
-        let mut out = Vec::with_capacity(HEADER + tail + existing.len() * stride);
+        let mut out = Vec::with_capacity(HEADER + tail + existing.len() * layout.stride);
         Self::header(prior, seen, tail, &mut out);
         for entry in existing.into_values() { out.extend_from_slice(&entry); }
         Some(out)
@@ -237,8 +296,8 @@ impl Mavp {
         &self, real: &[f64], periods: &[f64], state: &[f64], from: usize,
         mode: super::prefix::Use, out: &mut Vec<f64>,
     ) -> Option<Vec<f64>> {
-        let (at, _) = self.layout(state)?;
-        let history = &state[HEADER..at];
+        let layout = self.recursive_layout(state)?;
+        let history = layout.tail;
         let periods = periods.get(from..real.len())?;
         let real = real.get(from..)?;
         let seen = history.len() + real.len();
@@ -271,17 +330,17 @@ impl Mavp {
     /// Publish one shared input tail and the terminal words for every period.
     /// All recursions first seed at the same complete row. Until then the
     /// shared tail still holds every input the seed bank could need.
-    fn advance_boundary(&self, real: &[f64], periods: &[f64], prior: Option<&[f64]>) -> Option<Vec<f64>> {
+    fn advance_boundary(&self, real: &[f64], periods: &[f64], prior: Option<&RecursiveLayout<'_>>) -> Option<Vec<f64>> {
         let range = self.boundary_periods();
         let lanes = range.end() - range.start() + 1;
         let stage = self.stage(*range.end());
         let tail = stage.carried_inputs();
         let width = Self::own_len(stage) - 1;
         let stride = width + 2;
-        let prior_seen = prior.map_or(Some(0), |words| decode_state_count(words[0]))?;
+        let prior_seen = prior.map_or(0, |layout| layout.seen);
         let seen = prior_seen + real.len();
-        let history = prior.map_or(&[][..], |words| &words[HEADER..HEADER + tail]);
-        let old = prior.map_or(&[][..], |words| &words[HEADER + tail..]);
+        let history = prior.map_or(&[][..], |layout| layout.tail);
+        let old = prior.map_or(&[][..], |layout| layout.entries);
         let mut selected = vec![false; lanes];
         for p in self.requested(prior_seen, periods) { selected[p - range.start()] = true; }
         let mut kernels = vec![0.0; width * lanes];
@@ -314,7 +373,7 @@ impl Mavp {
         for (i, (p, kernel)) in range.zip(kernels.chunks_exact(width)).enumerate() {
             let active = selected[i] || old.get(i * stride).is_some_and(|&tag| tag > 0.0);
             let stage = self.stage(p);
-            let complete = seen.saturating_sub(self.start(stage)).min(stage.carried_inputs() - 1);
+            let complete = self.stage_seen(seen, stage);
             out.extend([if active { p as f64 } else { -(p as f64) }, complete as f64]);
             out.extend_from_slice(kernel);
         }
@@ -327,20 +386,14 @@ impl Mavp {
         if self.is_warm_checkpoint(state) {
             return self.resume_warm(real, periods, state, from, super::prefix::Use::Preserve, out);
         }
-        let (at, stride) = self.layout(state)?;
-        let entries = state[at..].chunks_exact(stride);
-        let range = self.boundary_periods();
-        if entries.len() != range.end() - range.start() + 1 || at != HEADER + self.stage(*range.end()).carried_inputs()
-            || !entries.zip(range).all(|(entry, p)| entry[0].abs() == p as f64)
-        {
+        let Some(layout) = self.boundary_layout(state) else {
             return self.recursive_resume(real, periods, state, from, out);
-        }
+        };
         let real = real.get(from..)?;
         let periods = periods.get(from..from + real.len())?;
-        let seen = decode_state_count(state[0])?;
-        let wanted: std::collections::BTreeSet<_> = self.requested(seen, periods).collect();
+        let wanted: std::collections::BTreeSet<_> = self.requested(layout.seen, periods).collect();
         let selected = self.retain(state, |p| wanted.contains(&(p.abs() as usize)))?;
-        let next = self.advance_boundary(real, periods, Some(state))?;
+        let next = self.advance_boundary(real, periods, Some(&layout))?;
         self.recursive_resume(real, periods, &selected, 0, out)?;
         Some(next)
     }
@@ -397,20 +450,33 @@ impl Mavp {
             });
             for row in rows { result.values[row] = values[row - start]; }
         }
-        result.after = self.live(&result.after)?;
-        result.before = self.live(&result.before)?;
+        self.trim_tail(&mut result.after, tail);
+        self.trim_tail(&mut result.before, tail);
         result.points.transform(|_, state, out| {
-            let Some(live) = self.live(state) else { return false; };
-            out.extend(live);
+            let stride = 1 + Self::own_len(self.stage(self.hi));
+            let keep = state[HEADER + tail..].chunks_exact(stride).last()
+                .map_or(0, |entry| self.stage(entry[0].abs() as usize).carried_inputs());
+            out.extend([state[0], keep as f64]);
+            out.extend_from_slice(&state[HEADER + tail - keep..]);
             true
         });
         Some(result)
     }
 
+    fn trim_tail(&self, words: &mut Vec<f64>, old_tail: usize) {
+        let stride = 1 + Self::own_len(self.stage(self.hi));
+        let keep = words[HEADER + old_tail..].chunks_exact(stride).last()
+            .map_or(0, |entry| self.stage(entry[0].abs() as usize).carried_inputs());
+        if keep < old_tail {
+            words.drain(HEADER..HEADER + (old_tail - keep));
+            words[1] = keep as f64;
+        }
+    }
+
     // Framing supplies only complete rows to a recursive resume.
     fn recursive_resume(&self, real: &[f64], periods: &[f64], state: &[f64], from: usize, out: &mut Vec<f64>) -> Option<Vec<f64>> {
-        let (at, stride) = self.layout(state)?;
-        let mut seen = decode_state_count(state[0])?;
+        let layout = self.recursive_layout(state)?;
+        let (at, stride, mut seen) = (layout.at, layout.stride, layout.seen);
         let mut words = state.to_vec();
         let mut scratch = vec![0.0; stride - 1];
         append_atomically(out, |out| {
@@ -663,7 +729,7 @@ mod tests {
             let mut periods = vec![2.0; real.len()];
             periods[160] = 7.0;
             let pass = mavp.pass(&real, &periods, 0, &[150, 161]).unwrap();
-            let (_, stride) = mavp.layout(&pass.after).unwrap();
+            let stride = mavp.recursive_layout(&pass.after).unwrap().stride;
             let early = pass.points.at(150).unwrap();
             assert_eq!(early.len(), HEADER + mavp.stage(2).carried_inputs() + stride);
             let sealed = mavp.seal(&real[..150], &periods[..150]).unwrap();
@@ -706,8 +772,8 @@ mod tests {
                     assert_eq!(checkpoint.len(), full.len());
                     assert!(checkpoint.iter().zip(&full).all(|(&a, &b)| same(a, b)),
                         "MA type {matype}, scale {scale}, boundary {end}");
-                    let (at, stride) = mavp.layout(&full).unwrap();
-                    let entries = full[at..].chunks_exact(stride);
+                    let layout = mavp.recursive_layout(&full).unwrap();
+                    let entries = layout.entries.chunks_exact(layout.stride);
                     let periods = mavp.boundary_periods();
                     assert_eq!(entries.len(), periods.clone().count());
                     for (p, entry) in periods.zip(entries) {
@@ -717,7 +783,7 @@ mod tests {
                         // warm-up rows, so even an unseeded stage publishes state.
                         stage.pass(&real[mavp.start(stage)..end], 0, &mut states).unwrap();
                         let words = states.after.unwrap();
-                        assert!(entry[1..].iter().zip(&words[..stride - 1]).all(|(&a, &b)| same(a, b)),
+                        assert!(entry[1..].iter().zip(&words[..layout.stride - 1]).all(|(&a, &b)| same(a, b)),
                             "MA type {matype}, scale {scale}, period {p}, boundary {end}");
                     }
                     from = end;
@@ -765,6 +831,46 @@ mod tests {
             bad[at] = word;
             assert!(!mavp.admits(&bad), "word {at} = {word}");
             assert!(mavp.resume(&real, &periods, (0, 0), &bad, 12, &mut Vec::new()).is_none(), "word {at} = {word}");
+        }
+    }
+
+    /// A finite stage whose cursor is a valid count in `[start(stage), seen]` that has not
+    /// yet filled its window (such as a TRIMA stage at `seen = 5, cursor = 4` for `hi = 6`)
+    /// is admitted by its words alone and declined when `step` meets the rows; a cursor
+    /// outside `[start(stage), seen]` or an invalid stage slide word is refused outright.
+    #[test]
+    fn finite_trima_stage_distinguishes_unfilled_cursor_from_invalid_words() {
+        let mavp = Mavp::new(&[2, 6, 5].map(ArgValue::Usize));
+        let real: Vec<f64> = (10..22).map(f64::from).collect();
+        let periods = vec![5.0; real.len()];
+        let own = mavp.pass(&real[..11], &periods[..11], 0, &[]).unwrap().after;
+        assert_eq!(own[1], 5.0);
+
+        // `lookback = 5`, `stage.lookback() = 4`, so `start(stage) = 1`.
+        // `seen = 5`, `cursor = 4` puts the stage at `seed = 3` (delayed window still unfilled).
+        let mut unfilled = own.clone();
+        unfilled[0] = 5.0;
+        unfilled[2] = 4.0;
+        unfilled[3 + 8..3 + 12].copy_from_slice(&[f64::INFINITY, 0.0, 0.0, 4.0]);
+        assert!(mavp.admits(&unfilled), "unfilled stage cursor with valid counts must be admitted");
+        let mut out = vec![99.0];
+        assert!(mavp.resume(&real, &periods, (0, 0), &unfilled, 11, &mut out).is_none());
+        assert_eq!(out, vec![99.0]);
+
+        // Cursors before `start(stage) = 1`, past `seen = 5`, or non-counts are refused.
+        for bad_cursor in [0.0, 6.0, -1.0, 1.5, f64::NAN, f64::INFINITY] {
+            let mut bad = unfilled.clone();
+            bad[2] = bad_cursor;
+            assert!(!mavp.admits(&bad), "cursor={bad_cursor} must be refused");
+            assert!(mavp.resume(&real, &periods, (0, 0), &bad, 11, &mut Vec::new()).is_none());
+        }
+
+        // Invalid delayed-slide counts (`bad > a = 3` or `bad > pos`) stay refused.
+        for bad_slide in [[0.0, 0.0, 4.0, 4.0], [0.0, 0.0, 3.0, 2.0]] {
+            let mut bad = unfilled.clone();
+            bad[3 + 8..3 + 12].copy_from_slice(&bad_slide);
+            assert!(!mavp.admits(&bad), "slide={bad_slide:?} must be refused");
+            assert!(mavp.resume(&real, &periods, (0, 0), &bad, 11, &mut Vec::new()).is_none());
         }
     }
 

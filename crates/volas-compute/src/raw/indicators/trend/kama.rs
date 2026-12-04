@@ -70,7 +70,11 @@ impl KamaState {
 
     fn from_state(state: &[f64]) -> Option<Self> {
         let [kama, sum, comp] = *state else { return None };
-        Some(KamaState { kama, sum_roc1: Csum::from_state(&[sum, comp])? })
+        let sum_roc1 = Csum::from_state(&[sum, comp])?;
+        if !kama.is_finite() || (sum_roc1.is_exact() && sum_roc1.value() < 0.0) {
+            return None;
+        }
+        Some(KamaState { kama, sum_roc1 })
     }
 
     fn write_state(&self, out: &mut [f64]) {
@@ -384,9 +388,6 @@ pub(super) fn kama_seed_scaled(
     seed_prior: &[f64], newest: f64, kernel: &mut [f64; KAMA_STATE],
 ) -> Option<(f64, DecayScale)> {
     let (&start, &seed_price) = (seed_prior.first()?, seed_prior.last()?);
-    if start.is_nan() {
-        return None;
-    }
     let newest_change = price_change(seed_price, newest);
     let sum_roc1 = Csum::of(
         seed_prior.windows(2).map(|pair| price_change(pair[0], pair[1])).chain(std::iter::once(newest_change)),

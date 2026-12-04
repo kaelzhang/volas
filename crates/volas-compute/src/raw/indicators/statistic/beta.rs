@@ -403,9 +403,9 @@ pub fn beta_state(x: &[f64], y: &[f64], period: usize, origin: usize) -> Option<
 #[doc(hidden)]
 pub fn beta_state_admits(period: usize, state: &[f64]) -> bool {
     state.len() == BETA_STATE
-        && state.split_last().is_some_and(|(&peak, words)| {
-            peak >= 0.0 && Slide::<4>::admits(words, Order::AddReadDrop, period)
-        })
+        && state
+            .split_last()
+            .is_some_and(|(&peak, words)| peak >= 0.0 && Slide::<4>::from_state_for(Order::AddReadDrop, period, words).is_some())
 }
 
 /// One row of [`beta`] at `row`, from `state` into `next`.
@@ -424,7 +424,7 @@ pub fn beta_step(
     if peak.is_nan() || peak < 0.0 {
         return None;
     }
-    let slide = Slide::<4>::from_state(words)?;
+    let slide = Slide::<4>::from_state_for(Order::AddReadDrop, period, words)?;
     if row == 0 {
         next.copy_from_slice(state);
         return Some(f64::NAN);

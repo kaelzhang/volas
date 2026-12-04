@@ -64,7 +64,7 @@ pub fn ema_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
 /// Appends rows `[from, n)` to `out` and returns the carried state.
 /// Returns `None` without changing `out` if the input extents or periods are invalid.
 pub fn ema_resume(data: &[f64], period: usize, from: usize, state: &[f64; 1], out: &mut Vec<f64>) -> Option<Vec<f64>> {
-    if period == 0 { return None; }
+    if period == 0 || !ema_state_admits(state) { return None; }
     let k = smoothing::ema_k(period);
     let tail = data.get(from..)?;
     let first = out.len();
@@ -104,6 +104,7 @@ pub fn ema_resume_one(
 ) -> Option<f64> {
     if period == 0 { return None; }
     let &[e] = state else { return None };
+    if !e.is_finite() { return None; }
     let x = *data.get(row)?;
     let [slot] = next else { return None };
     *slot = smoothing::ema(e, x, smoothing::ema_k(period));
@@ -127,7 +128,7 @@ pub fn smma_resume(
     state: &[f64; 1],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if period == 0 || from > data.len() { return None; }
+    if period == 0 || from > data.len() || !smma_state_admits(state) { return None; }
     let wilder = smoothing::Wilder::new(period);
     let n = data.len();
     let mut w = state[0];
@@ -152,6 +153,7 @@ pub fn smma_resume_one(
 ) -> Option<f64> {
     if period == 0 { return None; }
     let &[w] = state else { return None };
+    if !w.is_finite() { return None; }
     let x = *data.get(row)?;
     let [slot] = next else { return None };
     *slot = smoothing::Wilder::new(period).step(w, x);
@@ -635,10 +637,11 @@ pub(crate) fn wma_initial() -> Vec<f64> {
 }
 
 pub(crate) fn read_wma_state(period: usize, state: &[f64]) -> Option<(Csum, Csum, usize, usize)> {
+    if period == 0 { return None; }
     let [sum, sum_error, weighted, weighted_error, bad, seen] = *<&[f64; WMA_STATE]>::try_from(state).ok()?;
     let bad = crate::guard::decode_state_count(bad)?;
     let seen = crate::guard::decode_state_count(seen)?;
-    if period == 0 || seen > period || bad > seen { return None; }
+    if seen > period || bad > seen { return None; }
     Some((
         Csum::from_state(&[sum, sum_error])?,
         Csum::from_state(&[weighted, weighted_error])?,
@@ -653,7 +656,6 @@ volas_core::fma_dispatch! {
 pub(crate) fn wma_row(period: usize, row: usize, term: &impl Fn(usize) -> f64, state: &[f64], next: &mut [f64]) -> Option<f64> {
     // Every caller (`MaStage::step`, the HMA / DKX / Coppock steps) checks both lengths.
     debug_assert!(state.len() == WMA_STATE && next.len() == WMA_STATE);
-    if period == 0 { return None; }
     let (mut sum, mut wsum, mut bad, seen) = read_wma_state(period, state)?;
     if !crate::guard::holds_window(row, seen, period) {
         return None;
@@ -809,16 +811,16 @@ pub fn bbi_step(
 }
 
 #[doc(hidden)]
-pub fn ema_state_admits(state: &[f64]) -> bool { state.len() == 1 }
+pub fn ema_state_admits(state: &[f64]) -> bool { matches!(state, &[e] if e.is_finite()) }
 #[doc(hidden)]
-pub fn smma_state_admits(state: &[f64]) -> bool { state.len() == 1 }
+pub fn smma_state_admits(state: &[f64]) -> bool { matches!(state, &[w] if w.is_finite()) }
 #[doc(hidden)]
 pub fn ma_state_admits(period: usize, matype: usize, state: &[f64]) -> bool {
     super::MaStage::new(period, matype).is_some_and(|stage| stage.admits_state(state))
 }
 #[doc(hidden)]
 pub fn vwma_state_admits(period: usize, state: &[f64]) -> bool {
-    Slide::<2>::admits(state, Order::AddDrop, period)
+    Slide::<2>::from_state_for(Order::AddDrop, period, state).is_some()
 }
 #[doc(hidden)]
 pub fn bbi_state_admits(periods: [usize; 4], state: &[f64]) -> bool {
@@ -826,7 +828,7 @@ pub fn bbi_state_admits(periods: [usize; 4], state: &[f64]) -> bool {
         && state
             .chunks_exact(kernels::SMA_STATE)
             .zip(periods)
-            .all(|(w, p)| Slide::<1>::admits(w, Order::AddDrop, p))
+            .all(|(w, p)| Slide::<1>::from_state_for(Order::AddDrop, p, w).is_some())
 }
 
 #[cfg(test)]

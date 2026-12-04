@@ -174,18 +174,38 @@ impl<const K: usize> Slide<K> {
     }
 
     /// A slide from its state (`[sum, comp, …, count, position]`); `None` for a
-    /// malformed one: another length, or a count or position rejected by [`decode_state_count`].
+    /// malformed one: another length, a count above the position, or a count or position
+    /// rejected by [`decode_state_count`].
     pub(crate) fn from_state(state: &[f64]) -> Option<Self> {
         if state.len() != Self::STATE {
             return None;
         }
         let bad = decode_state_count(state[K * Csum::STATE])?;
         let pos = decode_state_count(state[K * Csum::STATE + 1])?;
+        if bad > pos {
+            return None;
+        }
         let mut sums = [Csum::default(); K];
         for (k, s) in sums.iter_mut().enumerate() {
             *s = Csum::from_state(&state[k * Csum::STATE..(k + 1) * Csum::STATE])?;
         }
         Some(Slide { sums, bad, pos })
+    }
+
+    /// A slide admitted for a `period`-row window under `order`: `bad` cannot exceed the
+    /// rows held by the slide between steps (`period` for `AddDrop`/`DropAdd`, `period - 1`
+    /// for `AddReadDrop`).
+    pub(crate) fn from_state_for(order: Order, period: usize, state: &[f64]) -> Option<Self> {
+        let slide = Self::from_state(state)?;
+        (period > 0 && slide.bad <= Self::max_bad(order, period)).then_some(slide)
+    }
+
+    #[inline(always)]
+    fn max_bad(order: Order, period: usize) -> usize {
+        match order {
+            Order::AddDrop | Order::DropAdd => period,
+            Order::AddReadDrop => period.saturating_sub(1),
+        }
     }
 
     /// Write the state into `out` (`[sum, comp, …, count, position]`).
@@ -209,27 +229,18 @@ impl<const K: usize> Slide<K> {
         Self { sums, bad, pos }.append_state(out);
     }
 
-    /// Admit a carried slide state for a window of `period` rows in `order`: valid
-    /// layout and `bad` within the maximum number of rows the slide can hold between steps.
-    pub(crate) fn admits(state: &[f64], order: Order, period: usize) -> bool {
-        let limit = match order {
-            Order::AddDrop | Order::DropAdd => period,
-            Order::AddReadDrop => period.saturating_sub(1),
-        };
-        period > 0 && Self::from_state(state).is_some_and(|s| s.bad <= limit)
-    }
-
     /// This carried slide, if its count of non-finite rows agrees with the window
     /// capacity and the row its next step retires — the step over row `i` of
     /// `period`-row windows in `order`, `finite` the kernel's own test of a row.
     pub(crate) fn counting(self, order: Order, period: usize, i: usize, finite: impl Fn(usize) -> bool) -> Option<Self> {
-        if self.pos >= EXACT_POS_LIMIT {
+        if period == 0 || self.pos >= EXACT_POS_LIMIT {
             return None;
         }
-        let (leaving, held) = match order {
-            Order::AddDrop | Order::DropAdd => (i.checked_sub(period), i.min(period)),
-            Order::AddReadDrop => ((i + 1).checked_sub(period), i.min(period - 1)),
+        let leaving = match order {
+            Order::AddDrop | Order::DropAdd => i.checked_sub(period),
+            Order::AddReadDrop => (i + 1).checked_sub(period),
         };
+        let held = i.min(Self::max_bad(order, period));
         // a one-row window retires the row it has just admitted (and counted)
         (self.bad <= held && (self.bad > 0 || leaving.is_none_or(|j| j == i || finite(j)))).then_some(self)
     }
