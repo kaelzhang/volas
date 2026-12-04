@@ -2,7 +2,7 @@
 //! shift/diff, fillna/ffill, and the conditional `select`.
 
 use super::*;
-use crate::decimal;
+use volas_numeric::decimal;
 
 impl Column {
     /// Cumulative sum (pandas `cumsum`, skipna), dtype-preserving (`bool` -> int64

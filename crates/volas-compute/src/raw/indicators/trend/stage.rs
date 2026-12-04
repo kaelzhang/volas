@@ -235,15 +235,15 @@ impl MaStage {
     #[doc(hidden)]
     #[cold]
     #[inline(never)]
-    pub fn read_wide(&self, state: &[f64], plain: f64) -> Option<volas_core::float::Wide> {
+    pub fn read_wide(&self, state: &[f64], plain: f64) -> Option<volas_numeric::wide::Wide> {
         if !self.admits_state(state) {
             return None;
         }
         Some(self.read_wide_admitted(state, plain))
     }
 
-    fn read_wide_admitted(&self, state: &[f64], plain: f64) -> volas_core::float::Wide {
-        use volas_core::float::Wide;
+    fn read_wide_admitted(&self, state: &[f64], plain: f64) -> volas_numeric::wide::Wide {
+        use volas_numeric::wide::Wide;
         if !plain.is_infinite() {
             return Wide::of(plain);
         }
@@ -273,8 +273,8 @@ impl MaStage {
         ring: &[f64],
         wide_ring: &[f64],
         shift: i32,
-    ) -> Option<volas_core::float::Wide> {
-        use volas_core::float::{Wide, WideSum};
+    ) -> Option<volas_numeric::wide::Wide> {
+        use volas_numeric::wide::{Wide, WideSum};
         let MaKind::Finite(kind) = self.kind else { return None; };
         if ring.len() != self.period || wide_ring.len() != self.period {
             return None;
@@ -289,7 +289,7 @@ impl MaStage {
                 if !w.is_finite() || w == 0.0 {
                     return None;
                 }
-                Some(Wide::new(w, shift))
+                Some(Wide::new(w, i64::from(shift)))
             } else {
                 Some(Wide::of(r))
             }
@@ -308,9 +308,9 @@ impl MaStage {
                     sum.add_float_product(term(k)?, Wide::of((k + 1) as f64));
                 }
                 let denom = Wide::of(self.period as f64)
-                    .mul(Wide::of((self.period + 1) as f64))
-                    .mul(Wide::of(0.5));
-                Some(sum.mean(1).div(denom))
+                    * Wide::of((self.period + 1) as f64)
+                    * Wide::of(0.5);
+                Some(sum.mean(1) / denom)
             }
             FiniteKind::Trima => {
                 let (a, b) = super::cascade::trima_windows(self.period);
@@ -362,7 +362,7 @@ impl MaStage {
         let mut out = state.to_vec();
         let scale = |slice: &mut [f64]| {
             for word in slice {
-                *word = volas_core::float::shift(*word, shift);
+                *word = volas_numeric::ieee::shift(*word, shift);
             }
         };
         let own = self.state_len();

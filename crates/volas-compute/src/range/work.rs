@@ -168,7 +168,7 @@ mod tests {
     /// families and window statistics, plus a spike window that forces WideSum.
     #[test]
     fn small_hand_built_windows_match_exact_references() {
-        use volas_core::float::shift;
+        use volas_numeric::ieee::shift;
         let base_x = [2.0, 4.0, 6.0, 8.0, 4.0, 2.0];
         let base_y = [1.0, 3.0, 2.0, 5.0, 4.0, 2.0];
         let p = 4usize;
@@ -317,7 +317,7 @@ mod tests {
     fn recovery_edge_cases_and_state_capture() {
         use crate::pass::KernelPass;
         use crate::raw::kernels;
-        use volas_core::float::shift;
+        use volas_numeric::ieee::shift;
 
         // 1. State capture across all careful passes on a mixed extreme/NaN/-Inf series,
         //    plus a warmup capture for wma_pass when row 1 is infinite.
@@ -436,7 +436,7 @@ mod tests {
         assert_eq!(ind::linearreg_slope(&sym, 4, 0)[3], 0.0);
         assert_eq!(ind::linearreg_angle(&sym, 4, 0)[3], 0.0);
         // Large period (2^28) exercises i128 hi+lo split in linreg_exact_from_wide in O(1).
-        let one_ws = volas_core::float::WideSum::of(1.0);
+        let one_ws = volas_numeric::wide::WideSum::of(1.0);
         let large_p = crate::range::amortized::linreg_exact_from_wide(
             &one_ws,
             &one_ws,
@@ -553,7 +553,7 @@ mod tests {
     #[test]
     fn shifted_dispersion_and_window_var_scale_bitwise_and_match_steps() {
         use crate::raw::kernels;
-        use volas_core::float::shift;
+        use volas_numeric::ieee::shift;
 
         // Small deterministic series with non-dyadic mantissas so shifted `spread`
         // rounding and fast `comoment` rounding both differ from `comoment_exact`.
@@ -666,7 +666,7 @@ mod tests {
 
     #[test]
     fn correl_persistent_wide_recovery_stays_linear_and_matches_step() {
-        use volas_core::float::shift;
+        use volas_numeric::ieee::shift;
         let s = shift(1.0, 600);
 
         // Persistent zero correlation with overflowing squares: must stay linear.
@@ -718,7 +718,7 @@ mod tests {
     #[test]
     fn wide_accumulator_checkpoint_publication_stays_linear_and_matches_step() {
         use crate::pass::KernelPass;
-        use volas_core::float::shift;
+        use volas_numeric::ieee::shift;
 
         let s = shift(1.0, 600);
         let alt: Vec<f64> = (0..N).map(|i| if i % 2 == 0 { s } else { -s }).collect();
@@ -846,7 +846,7 @@ mod tests {
 
     #[test]
     fn window_var_recovery_is_prefix_invariant() {
-        use volas_core::float::shift;
+        use volas_numeric::ieee::shift;
         let base: Vec<f64> = (0..24)
             .map(|i| {
                 let t = i as f64;

@@ -1,0 +1,13 @@
+[package]
+name = "volas-numeric"
+description = "Exact and extended-exponent floating-point arithmetic, decimal rounding, and FMA dispatch for volas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[dependencies]
+num-bigint = "0.4.6"

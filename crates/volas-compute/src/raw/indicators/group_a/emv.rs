@@ -1,6 +1,6 @@
 //! Ease of Movement, from each bar's movement through its sliding mean.
 use crate::guard::{Slide, state_after};
-use volas_core::float::Wide;
+use volas_numeric::wide::Wide;
 use crate::raw::kernels;
 use volas_core::missing::InputFact;
 
@@ -38,7 +38,7 @@ const VOLUME_SCALE: f64 = 100_000_000.0;
 #[inline(never)]
 fn emv_bounded_terms(high: &[f64], low: &[f64], volume: &[f64]) -> (Vec<f64>, bool) {
     use crate::range::centered::midpoint_pair_difference;
-    use volas_core::float::two_sum;
+    use volas_numeric::ieee::two_sum;
     let len = high.len();
     if len < 2 { return (vec![f64::NAN; len], true); }
     let low = &low[..len];
@@ -100,7 +100,8 @@ fn rounded_box(scaled_volume: f64, box_size: f64) -> bool {
 #[cold]
 #[inline(never)]
 fn emv_window_wide(high: &[f64], low: &[f64], volume: &[f64], row: usize, n: usize) -> f64 {
-    use volas_core::float::{QuotientSum, WideSum};
+    use volas_numeric::quotient::QuotientSum;
+    use volas_numeric::wide::WideSum;
     let mut sum = QuotientSum::default();
     for i in row + 1 - n..=row {
         if i == 0 {
@@ -130,9 +131,7 @@ fn emv_window_wide(high: &[f64], low: &[f64], volume: &[f64], row: usize, n: usi
             if scaled_volume.is_normal() {
                 sum.add_weighted_ratio(distance, Wide::of(scaled_volume), range);
             } else if vol == 0.0 {
-                let ieee = distance
-                    .div(Wide::of(vol).div(Wide::of(VOLUME_SCALE)).div(range))
-                    .value();
+                let ieee = (distance / (Wide::of(vol) / Wide::of(VOLUME_SCALE) / range)).value();
                 sum.add_wide(Wide::of(ieee));
             } else {
                 let mut num = WideSum::default();
@@ -161,16 +160,16 @@ fn emv_wide(bar: [f64; 5], distance: f64, scaled_volume: f64, box_size: f64, val
         crate::range::centered::midpoint_difference_sum(high, low, prior_high, prior_low).mean(1)
     };
     if use_rounded_box {
-        return distance.div(Wide::of(box_size));
+        return distance / Wide::of(box_size);
     }
     let volume = if scaled_volume.is_normal() {
         Wide::of(scaled_volume)
     } else {
-        Wide::of(volume).div(Wide::of(VOLUME_SCALE))
+        Wide::of(volume) / Wide::of(VOLUME_SCALE)
     };
     // On a flat bar the box has infinite magnitude when volume is nonzero.
     // Reconstruct it after scaling so neither 0/0 nor inf/inf masks zero movement.
-    distance.div(volume.div(Wide::difference(high, low)))
+    distance / (volume / Wide::difference(high, low))
 }
 
 /// [`emv`]'s state after the rows: its SMA's.
@@ -182,7 +181,7 @@ pub fn emv_state(high: &[f64], low: &[f64], volume: &[f64], n: usize, origin: us
     })
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// One row of [`emv`] at `row`, from `state` into `next`.
 pub fn emv_step(
     high: &[f64],

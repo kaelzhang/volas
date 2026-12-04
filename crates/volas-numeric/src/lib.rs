@@ -1,0 +1,13 @@
+//! Exact and extended-exponent floating-point arithmetic, decimal rounding,
+//! and runtime FMA dispatch for `volas`.
+//!
+//! This crate has no internal `volas-*` dependencies.
+
+pub mod decimal;
+pub mod exact;
+pub mod ieee;
+pub mod isa;
+pub mod quotient;
+pub mod wide;
+
+mod partials;

@@ -1,5 +1,5 @@
 //! Connors RSI: two Wilder pairs, the signed streak and a finite ROC rank window.
-use volas_core::float::Wide;
+use volas_numeric::wide::Wide;
 use crate::raw::{indicators::{oscillators::{GainLoss, RSI_STATE}, rsi_final_state}, smoothing};
 
 const STREAK: usize = 2 * RSI_STATE;
@@ -171,10 +171,10 @@ fn percent_rank(close: &[f64], row: usize, rank: usize, current: f64, history: i
 #[cold]
 #[inline(never)]
 fn count_wide_ratios(close: &[f64], row: usize, rank: usize, current: f64, history: impl Iterator<Item = f64>) -> usize {
-    let quotient = |previous, value| Wide::of(value).div(Wide::of(previous));
+    let quotient = |previous, value| Wide::of(value) / Wide::of(previous);
     let wide = quotient(close[row - 1], close[row]);
     history.zip(close[row - rank - 1..row].array_windows())
-        .filter(|&(prior, &[p, x])| prior < current || prior == current && quotient(p, x).less_than(wide))
+        .filter(|&(prior, &[p, x])| prior < current || prior == current && quotient(p, x) < wide)
         .count()
 }
 

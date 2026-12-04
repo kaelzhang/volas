@@ -68,14 +68,14 @@ pub fn baseline<R>(f: impl FnOnce() -> R) -> R {
 /// through this macro too.
 ///
 /// ```
-/// volas_core::fma_dispatch! {
+/// volas_numeric::fma_dispatch! {
 ///     /// `x·y + z`, rounded once.
 ///     pub fn fused_sum[T: Copy + Into<f64>](x: T, y: f64, z: f64) -> f64 {
 ///         x.into().mul_add(y, z)
 ///     }
 /// }
 /// assert_eq!(fused_sum(0.1f64, 10.0, -1.0), 0.1f64.mul_add(10.0, -1.0));
-/// assert_eq!(volas_core::isa::baseline(|| fused_sum(0.1f64, 10.0, -1.0)), fused_sum(0.1f64, 10.0, -1.0));
+/// assert_eq!(volas_numeric::isa::baseline(|| fused_sum(0.1f64, 10.0, -1.0)), fused_sum(0.1f64, 10.0, -1.0));
 /// ```
 #[macro_export]
 macro_rules! fma_dispatch {

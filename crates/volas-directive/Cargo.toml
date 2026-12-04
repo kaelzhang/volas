@@ -10,6 +10,7 @@ homepage.workspace = true
 repository.workspace = true
 
 [dependencies]
+volas-numeric = { workspace = true }
 volas-core = { workspace = true }
 volas-compute = { workspace = true }
 volas-time = { workspace = true }

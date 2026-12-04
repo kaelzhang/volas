@@ -194,7 +194,7 @@ def test_a_maximum_scale_recursive_ratio_appends_exact_values(directive, scale_s
     """A crafted checkpoint carrying the maximum DecayScale (2147483136) appends exact values.
 
     Deterministic O(1) shift/conversion work bounds are enforced in Rust
-    (`volas_core::float::shift_tests` and `volas_compute::range::decay::tests`).
+    (`volas_numeric::ieee` and `volas_compute::range::decay::tests`).
     """
     df = frame(directive)
     words = words_of(df)

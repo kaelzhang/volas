@@ -386,7 +386,7 @@ fn composite_wide_diff(
     n_slow: &[f64],
     f: f64,
     s: f64,
-) -> Option<volas_core::float::Wide> {
+) -> Option<volas_numeric::wide::Wide> {
     Some(fast.read_wide(n_fast, f)?.combine(slow.read_wide(n_slow, s)?, |x, y| x - y))
 }
 
@@ -484,7 +484,7 @@ fn step_finite_smooth(
     if signal.is_nan() && row + 1 >= reach && n_ring.iter().any(|x| x.is_infinite()) {
         if let Some(sig_wide) = smooth.wide_finite_mean(n_ring, n_wide, COMPOSITE_SHIFT) {
             return Some(if hist {
-                let lw = line_wide.unwrap_or_else(|| volas_core::float::Wide::of(line));
+                let lw = line_wide.unwrap_or_else(|| volas_numeric::wide::Wide::of(line));
                 lw.combine(sig_wide, |l, sig| l - sig).value()
             } else {
                 sig_wide.value()
@@ -529,13 +529,13 @@ fn step_recursive_smooth(
             .at(COMPOSITE_SHIFT as i64);
         let sig_s = smooth.step_chained(row, line_s, &scaled_prev, n_smooth)?;
         finish_lowered_recursive(smooth, n_smooth, n_scale);
-        Some(volas_core::float::shift(if hist { line_s - sig_s } else { sig_s }, COMPOSITE_SHIFT))
+        Some(volas_numeric::ieee::shift(if hist { line_s - sig_s } else { sig_s }, COMPOSITE_SHIFT))
     } else {
         let line_s = composite_wide_diff(a.fast, a.slow, n_fast, n_slow, f, s)?
             .at(COMPOSITE_SHIFT as i64);
         let sig_s = smooth.step_chained(row, line_s, prev_smooth, n_smooth)?;
         finish_lowered_recursive(smooth, n_smooth, n_scale);
-        Some(volas_core::float::shift(if hist { line_s - sig_s } else { sig_s }, COMPOSITE_SHIFT))
+        Some(volas_numeric::ieee::shift(if hist { line_s - sig_s } else { sig_s }, COMPOSITE_SHIFT))
     }
 }
 

@@ -112,7 +112,7 @@ impl PySeries {
             if valid[i] {
                 if let Some(l) = last {
                     if i > l + 1 {
-                        volas_core::float::interpolate_linear_gap(v[l], v[i], &mut out[l + 1..i]);
+                        volas_numeric::quotient::interpolate_linear_gap(v[l], v[i], &mut out[l + 1..i]);
                     }
                 }
                 last = Some(i);

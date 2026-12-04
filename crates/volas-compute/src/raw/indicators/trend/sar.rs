@@ -5,7 +5,7 @@
 // flip the NaN case to short. The negated form is deliberate, not a style slip.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
-use volas_core::float::Wide;
+use volas_numeric::wide::Wide;
 use crate::raw::smoothing::{ema, ema_blend_plain};
 use volas_core::missing::INPUT_MAGNITUDE_LIMIT;
 
@@ -673,15 +673,16 @@ fn sarext_finish<const PROVEN: bool>(
 #[cold]
 #[inline(never)]
 fn sarext_wide_value(words: [f64; 2]) -> f64 {
-    Wide::from_words(words).expect("admitted wide stop").value()
+    Wide::from_words(words).unwrap_or(Wide::NAN).value()
 }
 
 #[cold]
 #[inline(never)]
 fn sarext_offset_wide(stop: f64, offset: f64, long: bool) -> [f64; 2] {
     let stop = Wide::of(stop);
-    let adjustment = stop.mul(Wide::of(if long { -offset } else { offset }));
-    stop.add(adjustment).words()
+    let adjustment = stop * Wide::of(if long { -offset } else { offset });
+    let shifted = stop + adjustment;
+    shifted.try_words().unwrap_or([shifted.value(), 0.0])
 }
 
 #[cold]
@@ -689,16 +690,16 @@ fn sarext_offset_wide(stop: f64, offset: f64, long: bool) -> [f64; 2] {
 fn sarext_project_wide(words: [f64; 2], ep: f64, af: f64, previous: f64, current: f64, long: bool) -> (f64, f64) {
     let extreme = Wide::of(ep);
     let projected = if af == 1.0 { extreme } else {
-        let stop = Wide::from_words(words).expect("admitted wide stop");
+        let stop = Wide::from_words(words).unwrap_or(Wide::NAN);
         let distance = extreme.combine(stop, |a, b| a - b);
-        stop.add(distance.mul(Wide::of(af)))
+        stop + distance * Wide::of(af)
     };
     let value = projected.value();
     let limited = sar_limit(value, previous, current, long);
     if limited.is_finite() {
         (f64::from(long), limited)
     } else {
-        let [word, power] = projected.words();
+        let [word, power] = projected.try_words().unwrap_or([value, 0.0]);
         let direction = if power == 0.0 { f64::from(long) } else if long { power + 2.0 } else { -power - 2.0 };
         (direction, word)
     }

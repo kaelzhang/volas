@@ -683,6 +683,7 @@ dependencies = [
  "arrow-data",
  "arrow-schema",
  "volas-core",
+ "volas-numeric",
 ]
 
 [[package]]
@@ -690,6 +691,7 @@ name = "volas-compute"
 version = "3.0.4"
 dependencies = [
  "volas-core",
+ "volas-numeric",
 ]
 
 [[package]]
@@ -698,7 +700,7 @@ version = "3.0.4"
 dependencies = [
  "foldhash",
  "libc",
- "num-bigint",
+ "volas-numeric",
 ]
 
 [[package]]
@@ -707,6 +709,7 @@ version = "3.0.4"
 dependencies = [
  "volas-compute",
  "volas-core",
+ "volas-numeric",
  "volas-time",
 ]
 
@@ -716,6 +719,13 @@ version = "3.0.4"
 dependencies = [
  "csv",
  "volas-core",
+]
+
+[[package]]
+name = "volas-numeric"
+version = "3.0.4"
+dependencies = [
+ "num-bigint",
 ]
 
 [[package]]
@@ -730,6 +740,7 @@ dependencies = [
  "volas-core",
  "volas-directive",
  "volas-io",
+ "volas-numeric",
  "volas-time",
 ]
 

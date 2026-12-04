@@ -2,7 +2,7 @@
 
 - Every build targets the baseline CPU of its platform: no Cargo configuration adds
   target features (the FMA kernels choose their instructions at run time, see
-  `volas_core::isa`), so a wheel and a build from the sdist compile the same code.
+  `volas_numeric::isa`), so a wheel and a build from the sdist compile the same code.
 - The package metadata names the platforms the extension is built for, the
   development dependencies are dependency groups (not published extras), the sdist
   carries the toolchain pin, the stub ships once, and the notices of the linked
@@ -129,7 +129,7 @@ def test_the_third_party_notices_are_current_and_shipped():
     text = (ROOT / "THIRD-PARTY-LICENSES.txt").read_text()
     for crate in ("arrow-array", "pyo3", "numpy", "ndarray"):
         assert f"\n{crate} " in text, crate
-    assert "\nvolas-core " not in text and "\npyo3-macros " not in text
+    assert "\nvolas-numeric " not in text and "\nvolas-core " not in text and "\npyo3-macros " not in text
 
 
 def test_notices_include_spdx_license_filenames_with_underscores(tmp_path):

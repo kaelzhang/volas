@@ -35,7 +35,8 @@
 //! ([`Total`], [`totals`]), and TA-Lib's absolute zero read at the price's scale
 //! ([`negligible`]).
 
-use volas_core::float::{Exact, Wide, wide_mean};
+use volas_numeric::exact::Exact;
+use volas_numeric::wide::{wide_mean, Wide};
 
 pub(crate) mod amortized;
 mod carried;
@@ -45,7 +46,7 @@ mod ratio;
 #[cfg(test)]
 pub(crate) mod work;
 #[cfg(test)]
-use volas_core::float::{exponent, shift};
+use volas_numeric::ieee::{shift, unbiased_exponent};
 
 use carried::LOWER;
 pub(crate) use carried::{Scaled, Total, lower, raise, totals, widened};
@@ -64,7 +65,7 @@ pub(crate) fn repair_wide_means(out: &mut [f64], period: usize, term: impl Fn(us
     }
     for (i, value) in out.iter_mut().enumerate().skip(period - 1) {
         if !value.is_finite() {
-            *value = wide_mean((i + 1 - period..=i).map(&term), period);
+            *value = wide_mean((i + 1 - period..=i).map(&term), period).value();
         }
     }
 }
@@ -317,7 +318,7 @@ fn midpoint_halves(a: f64, b: f64) -> f64 {
 #[cold]
 #[inline(never)]
 pub(crate) fn wide_ordered_mean(rows: impl Iterator<Item = f64>, n: f64) -> f64 {
-    rows.map(Wide::of).fold(Wide::of(0.0), Wide::add).div(Wide::of(n)).value()
+    (rows.map(Wide::of).fold(Wide::of(0.0), |a, b| a + b) / Wide::of(n)).value()
 }
 
 /// The exact scale `2⁻ᵏ` (`2ᵏ >= terms`) that fits a sum of `terms` finite values into
@@ -382,7 +383,7 @@ pub(crate) const WEIGHTED_FLOOR: f64 = f64::from_bits((1023 - 968) << 52);
 #[inline(never)]
 pub(crate) fn wide_dot(terms: impl IntoIterator<Item = (f64, f64)>) -> f64 {
     terms.into_iter()
-        .fold(Wide::of(0.0), |sum, (weight, value)| sum.add(Wide::of(weight).mul(Wide::of(value))))
+        .fold(Wide::of(0.0), |sum, (weight, value)| sum + Wide::of(weight) * Wide::of(value))
         .value()
 }
 
@@ -502,7 +503,15 @@ mod tests {
         assert_eq!(shift(-1.0, i32::MAX), f64::NEG_INFINITY);
         assert_eq!(shift(1.0, i32::MIN).to_bits(), 0.0_f64.to_bits());
         assert_eq!(shift(-1.0, i32::MIN).to_bits(), (-0.0_f64).to_bits());
-        assert_eq!((exponent(1.0), exponent(-3.0), exponent(f64::MAX), exponent(5e-324)), (0, 1, 1023, -1023));
+        assert_eq!(
+            (
+                unbiased_exponent(1.0),
+                unbiased_exponent(-3.0),
+                unbiased_exponent(f64::MAX),
+                unbiased_exponent(5e-324),
+            ),
+            (Some(0), Some(1), Some(1023), Some(-1074)),
+        );
     }
 
     #[test]

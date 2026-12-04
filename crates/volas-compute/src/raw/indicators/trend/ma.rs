@@ -234,7 +234,7 @@ fn wma_publish_prefix<S: crate::pass::StateSink>(states: &mut S, start: usize, l
     }
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// The sliding WMA under a row guard (`period <= data.len()`); also returns whether
 /// the running sums stayed finite. A window holding a non-finite row is weighted
 /// directly on its own rows.
@@ -334,7 +334,7 @@ fn wma_sums(rows: impl Iterator<Item = f64> + Clone, admit: impl Fn(f64) -> bool
     (sum, wsum)
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// [`wma_sums`] over an [`Accumulator`].
 fn wma_sums_in[A: Accumulator]::[A](rows: impl Iterator<Item = f64>, admit: &impl Fn(f64) -> bool) -> [A; 2] {
     let (mut sum, mut wsum) = (A::default(), A::default());
@@ -517,16 +517,16 @@ fn vwma_recover_value(close: &[f64], volume: &[f64], period: usize, i: usize, vv
 #[cold]
 #[inline(never)]
 fn vwma_wide(close: &[f64], volume: &[f64], period: usize, i: usize) -> f64 {
-    use volas_core::float::{wide_average, Wide};
+    use volas_numeric::wide::{wide_mean, Wide};
 
     let rows = i + 1 - period..=i;
     if rows.clone().any(|j| crate::missing::any_of(&[close[j], volume[j]])) {
         return f64::NAN;
     }
     let volume_at = |j: usize| Wide::of(volume[j]);
-    let pv = wide_average(rows.clone().map(|j| Wide::of(close[j]).mul(volume_at(j))), 1);
-    let vv = wide_average(rows.map(volume_at), 1);
-    if vv.is_zero() { f64::NAN } else { pv.div(vv).value() }
+    let pv = wide_mean(rows.clone().map(|j| Wide::of(close[j]) * volume_at(j)), 1);
+    let vv = wide_mean(rows.map(volume_at), 1);
+    if vv.is_zero() { f64::NAN } else { (pv / vv).value() }
 }
 
 /// Symmetrically-Weighted Moving Average (TradingView `ta.swma`): fixed 4-bar
@@ -569,9 +569,9 @@ fn swma_mean<const SMALL: bool>(rows: [f64; 4]) -> f64 {
 #[cold]
 #[inline(never)]
 fn swma_small(rows: [f64; 4]) -> f64 {
-    use volas_core::float::Wide;
+    use volas_numeric::wide::Wide;
     rows.into_iter().zip([1.0, 2.0, 2.0, 1.0]).fold(Wide::of(0.0), |sum, (price, weight)| {
-        sum.add(Wide::of(price).mul(Wide::of(weight)).div(Wide::of(6.0)))
+        sum + (Wide::of(price) * Wide::of(weight)) / Wide::of(6.0)
     }).value()
 }
 
@@ -648,7 +648,7 @@ pub(crate) fn read_wma_state(period: usize, state: &[f64]) -> Option<(Csum, Csum
     ))
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// One row of [`wma`] over the series `term` (the careful [`wma_with`] loop, its
 /// leading-NaN skip included), from `state` into `next`.
 pub(crate) fn wma_row(period: usize, row: usize, term: &impl Fn(usize) -> f64, state: &[f64], next: &mut [f64]) -> Option<f64> {
@@ -780,7 +780,7 @@ pub fn bbi_state(close: &[f64], a: usize, b: usize, c: usize, d: usize, origin: 
     })
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// One row of [`bbi`] at `row`, from `state` into `next`.
 #[allow(clippy::too_many_arguments)]
 pub fn bbi_step(

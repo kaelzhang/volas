@@ -13,7 +13,8 @@
 
 use crate::accum::{Csum, spread};
 use crate::raw::kernels::shifted_terms;
-use volas_core::float::{Wide, WideSum, shift};
+use volas_numeric::ieee::shift;
+use volas_numeric::wide::{Wide, WideSum};
 
 use super::{
     AmortizedShiftedSums, ExpWindow, QUAD_SPAN, charge, fits_scale, segment_end, value_exponent,
@@ -38,9 +39,9 @@ fn read_scaled_var_stat(
     let c = spread(p, &sums[0], ks, &sums[1]).1;
     let variance = c / p;
     match stddev {
-        None => Wide::new(variance, 2 * exp).value(),
+        None => Wide::new(variance, 2 * i64::from(exp)).value(),
         Some(nbdev) if variance > 0.0 => {
-            Wide::new(variance.sqrt(), exp).mul(Wide::of(nbdev)).value()
+            (Wide::new(variance.sqrt(), i64::from(exp)) * Wide::of(nbdev)).value()
         }
         Some(_) => 0.0,
     }
@@ -57,9 +58,9 @@ fn read_scaled_mean_std(
     let p = period as f64;
     let denom = (period - ddof) as f64;
     let (mean_s, c) = spread(p, &sums[0], ks, &sums[1]);
-    let mean = Wide::new(mean_s, exp).value();
+    let mean = Wide::new(mean_s, i64::from(exp)).value();
     let std = if c > 0.0 {
-        Wide::new((c / denom).sqrt(), exp).value()
+        Wide::new((c / denom).sqrt(), i64::from(exp)).value()
     } else {
         0.0
     };
@@ -73,10 +74,8 @@ fn var_stat_from_moment(moment: Wide, period: usize, stddev: Option<f64>) -> f64
     let p = period as f64;
     let variance = norm / (p * p);
     match stddev {
-        None => Wide::new(variance, exp.div_euclid(2) as i32 * 2).value(),
-        Some(nbdev) => Wide::new(variance.sqrt(), exp.div_euclid(2) as i32)
-            .mul(Wide::of(nbdev))
-            .value(),
+        None => Wide::new(variance, exp.div_euclid(2) * 2).value(),
+        Some(nbdev) => (Wide::new(variance.sqrt(), exp.div_euclid(2)) * Wide::of(nbdev)).value(),
     }
 }
 

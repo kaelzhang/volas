@@ -4,7 +4,7 @@
 
 use super::{moments::DIRECT_ROWS, win_start};
 use crate::missing::is_missing;
-use volas_core::float::{Wide, WideSum};
+use volas_numeric::wide::{Wide, WideSum};
 use volas_core::stats;
 
 #[derive(Clone, Copy)]
@@ -106,7 +106,7 @@ impl Pairs {
             Statistic::Covariance(ddof) => {
                 let dof = self.n - ddof;
                 stats::covariance_from(xy.value(), dof, xy.is_zero(), || {
-                    xy.div(Wide::of(dof as f64)).value()
+                    (xy / Wide::of(dof as f64)).value()
                 })
             }
             Statistic::Correlation => {

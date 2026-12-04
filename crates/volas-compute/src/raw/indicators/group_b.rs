@@ -5,7 +5,7 @@
 //! members carry a `*_final_state` / `*_resume` pair like Group A.
 
 use crate::missing;
-use volas_core::float::{Wide, wide_average};
+use volas_numeric::wide::{wide_mean, Wide};
 use crate::range::Total;
 use crate::raw::kernels;
 
@@ -57,9 +57,9 @@ fn normal_ratio_operands<const PERCENT: bool>(values: &[[f64; 2]], first: usize)
 
 #[cold]
 fn ratio_of_terms(rows: std::ops::RangeInclusive<usize>, scale: f64, terms: impl Fn(usize) -> [Wide; 2]) -> f64 {
-    let a = wide_average(rows.clone().map(|i| terms(i)[0]), 1);
-    let b = wide_average(rows.map(|i| terms(i)[1]), 1);
-    a.div(b).mul(Wide::of(scale)).value()
+    let a = wide_mean(rows.clone().map(|i| terms(i)[0]), 1);
+    let b = wide_mean(rows.map(|i| terms(i)[1]), 1);
+    ((a / b) * Wide::of(scale)).value()
 }
 
 /// Vortex Indicator (+VI / −VI): `+VM = |high − prev low|`, `−VM = |low − prev high|`;
@@ -288,11 +288,11 @@ fn vr_read(means: [f64; 3], scale: f64, n: usize, row: usize, close: &[f64], vol
 
 #[cold]
 fn vr_wide(close: &[f64], volume: &[f64], n: usize, row: usize) -> f64 {
-    let total = |side| wide_average((row + 1 - n..=row).map(|i| {
+    let total = |side| wide_mean((row + 1 - n..=row).map(|i| {
         let v = vr_volumes::<false>(close, volume, i);
-        Wide::of(v[side]).add(Wide::new(v[2], -1))
+        Wide::of(v[side]) + Wide::new(v[2], -1)
     }), 1);
-    total(0).div(total(1)).mul(Wide::of(100.0)).value()
+    ((total(0) / total(1)) * Wide::of(100.0)).value()
 }
 
 /// Coppock Curve = `WMA_w(ROC_long + ROC_short)`, `ROC_p = (C / C₋ₚ − 1) × 100`.
@@ -324,7 +324,8 @@ pub fn coppock_pass_with<S: crate::pass::StateSink>(close: &[f64], w: usize, roc
 #[cold]
 #[inline(never)]
 fn coppock_recover(close: &[f64], w: usize, lags: [usize; 2], row: usize) -> f64 {
-    use volas_core::float::{QuotientSum, Wide};
+    use volas_numeric::quotient::QuotientSum;
+    use volas_numeric::wide::Wide;
     let mut sum = QuotientSum::default();
     for (i, bar) in (row + 1 - w..=row).enumerate() {
         for lag in lags {

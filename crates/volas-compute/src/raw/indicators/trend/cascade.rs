@@ -95,14 +95,14 @@ fn tema_wide(e1: f64, e2: f64, e3: f64) -> f64 {
 
 #[cold]
 #[inline(never)]
-pub(super) fn dema_wide_value(e1: f64, e2: f64) -> volas_core::float::Wide {
-    volas_core::float::Wide::new(2.0 * (e1 * 0.0625) - (e2 * 0.0625), 4)
+pub(super) fn dema_wide_value(e1: f64, e2: f64) -> volas_numeric::wide::Wide {
+    volas_numeric::wide::Wide::new(2.0 * (e1 * 0.0625) - (e2 * 0.0625), 4)
 }
 
 #[cold]
 #[inline(never)]
-pub(super) fn tema_wide_value(e1: f64, e2: f64, e3: f64) -> volas_core::float::Wide {
-    volas_core::float::Wide::new(3.0 * (e1 * 0.0625) - 3.0 * (e2 * 0.0625) + (e3 * 0.0625), 4)
+pub(super) fn tema_wide_value(e1: f64, e2: f64, e3: f64) -> volas_numeric::wide::Wide {
+    volas_numeric::wide::Wide::new(3.0 * (e1 * 0.0625) - 3.0 * (e2 * 0.0625) + (e3 * 0.0625), 4)
 }
 
 /// Triple EMA: `3*EMA - 3*EMA(EMA) + EMA(EMA(EMA))` (TA-Lib TEMA). Lookback
@@ -171,7 +171,7 @@ pub fn trima(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
     trima_pass(data, period, origin, &mut ())
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// Fused TRIMA batch pass with terminal-state publication.
 pub fn trima_pass[S: crate::pass::StateSink](data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
     let n = data.len();
@@ -364,10 +364,10 @@ impl T3 {
 
 #[cold]
 #[inline(never)]
-pub(super) fn t3_wide_value(period: usize, vfactor: f64, e: &[f64; 6]) -> volas_core::float::Wide {
+pub(super) fn t3_wide_value(period: usize, vfactor: f64, e: &[f64; 6]) -> volas_numeric::wide::Wide {
     let [c1, c2, c3, c4] = T3::new(period, vfactor).c;
     let s = 0.0625;
-    volas_core::float::Wide::new(c1 * (e[5] * s) + c2 * (e[4] * s) + c3 * (e[3] * s) + c4 * (e[2] * s), 4)
+    volas_numeric::wide::Wide::new(c1 * (e[5] * s) + c2 * (e[4] * s) + c3 * (e[3] * s) + c4 * (e[2] * s), 4)
 }
 
 impl T3 {
@@ -651,7 +651,7 @@ pub(crate) fn trima_initial(_period: usize, origin: usize) -> Vec<f64> {
     Slide::<1>::initial(origin).repeat(3)
 }
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// One row of [`trima`] over the series `term` at `row` — `sma(sma(term, a), b)`, which
 /// the fused pass is bit-identical to — from `state` into `next`.
 ///

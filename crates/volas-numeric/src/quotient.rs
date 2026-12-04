@@ -8,11 +8,15 @@
 //! the rounding undetermined, the exact rational value is computed from the
 //! original finite binary inputs and rounded once to `f64`.
 
-use super::rational::{
+mod rational;
+pub use rational::interpolate_linear_gap;
+
+use rational::{
     BigUint, Rational, Sign, centered_ratio_exact, combine_shifted, mul_int_uint,
     round_rational_to_f64, sum_rationals, wide_sum_to_dyadic, wide_to_dyadic,
 };
-use super::{Wide, WideSum, shift};
+use crate::ieee::shift;
+use crate::wide::{Wide, WideSum};
 
 /// An exact finite binary value or quotient `num / den + offset` of finite binary values.
 #[derive(Clone, Copy, Debug)]
@@ -34,6 +38,7 @@ impl Quotient {
         Self { num, den, offset, is_ratio: true }
     }
 
+    #[cold]
     fn expand(self) -> ([Wide; 4], Wide, Wide) {
         let zero = Wide::of(0.0);
         if !self.is_ratio {
@@ -142,6 +147,7 @@ impl QuotientSum {
     }
 
     /// Add `a * b` without rounding the product.
+    #[cold]
     pub fn add_product(&mut self, a: Wide, b: Wide) {
         if !a.is_finite() || !b.is_finite() {
             self.special += a.parts().0 * b.parts().0;
@@ -155,6 +161,7 @@ impl QuotientSum {
     }
 
     /// Add `weight * (num / den)` with exact remainder tracking.
+    #[cold]
     pub fn add_weighted_ratio(&mut self, num: Wide, den: Wide, weight: Wide) {
         if !num.is_finite() || !den.is_finite() || !weight.is_finite() || den.is_zero() {
             self.special += (num.parts().0 / den.parts().0) * weight.parts().0;
@@ -174,6 +181,7 @@ impl QuotientSum {
     }
 
     /// Add `weight * (num / den)` where `num` and `den` are exact finite `WideSum`s.
+    #[cold]
     pub fn add_weighted_sum_ratio(&mut self, num: WideSum, den: WideSum, weight: Wide) {
         if den.is_empty() {
             self.special += (num.sign_f64() / 0.0) * weight.parts().0;
@@ -246,7 +254,7 @@ impl QuotientSum {
             return self.approx.clone().into_exact().divided_by_exact(div_exact);
         }
         let mut low = self.approx.clone();
-        low.add(self.error.negated());
+        low.add(-self.error);
         let mut high = self.approx.clone();
         high.add(self.error);
         let q_lo = low.into_exact().divided_by_exact(div_exact.clone())?;
@@ -257,7 +265,7 @@ impl QuotientSum {
     fn exact_sign(&self) -> f64 {
         if !self.needs_exact {
             let mut low = self.approx.clone();
-            low.add(self.error.negated());
+            low.add(-self.error);
             let mut high = self.approx.clone();
             high.add(self.error);
             if low.is_positive() {
@@ -302,19 +310,22 @@ pub struct CenteredQuotientSums {
 
 impl CenteredQuotientSums {
     /// Add `(x, y)` to the window.
+    #[cold]
     #[inline]
     pub fn add(&mut self, x: Quotient, y: Quotient) {
         self.update(x, y, 1.0);
     }
 
     /// Remove a previously added `(x, y)` from the window.
+    #[cold]
     #[inline]
     pub fn sub(&mut self, x: Quotient, y: Quotient) {
         self.update(x, y, -1.0);
     }
 
+    #[cold]
     fn update(&mut self, x: Quotient, y: Quotient, sign: f64) {
-        let signed = |w: Wide| Wide::with_power(w.parts().0 * sign, w.parts().1);
+        let signed = |w: Wide| Wide::new(w.parts().0 * sign, w.parts().1);
         let (xw, xe, xa) = x.expand();
         let (yw, ye, ya) = y.expand();
         for w in xw {
@@ -371,11 +382,6 @@ impl CenteredQuotientSums {
 
     /// Attempt to prove the exact IEEE-754 `f64` centred ratio over `count` pairs
     /// from the accumulated error-bounded expansions without rescanning the window.
-    ///
-    /// Returns `Some(value)` only when the rounding is proven identical to the
-    /// exact rational ratio (`0.0` when exact variance is zero and error bounds
-    /// are zero); returns `None` when cancellation or a near-tie requires
-    /// [`Self::exact_ratio`].
     #[cold]
     #[inline(never)]
     pub fn try_ratio(&mut self, count: usize) -> Option<f64> {
@@ -420,6 +426,7 @@ pub fn centered_quotient_ratio(pairs: impl Iterator<Item = (Quotient, Quotient)>
         .unwrap_or_else(|| CenteredQuotientSums::exact_ratio(pairs.into_iter()))
 }
 
+#[cold]
 fn try_beta_tier1(
     variance: &WideSum,
     cross: &WideSum,
@@ -442,7 +449,7 @@ fn try_beta_tier1(
         ),
     );
     let mut v_lo = variance.clone();
-    v_lo.add(ev.negated());
+    v_lo.add(-ev);
     v_lo.ensure_nonoverlapping();
     if !v_lo.is_positive() {
         return None;
@@ -451,7 +458,7 @@ fn try_beta_tier1(
     v_hi.add(ev);
     v_hi.ensure_nonoverlapping();
     let mut c_lo = cross.clone();
-    c_lo.add(ec.negated());
+    c_lo.add(-ec);
     c_lo.ensure_nonoverlapping();
     let mut c_hi = cross.clone();
     c_hi.add(ec);
@@ -473,6 +480,7 @@ fn try_beta_tier1(
 }
 
 /// Three quotient words plus a rigorous upper bound `|r3| · 2^power >= |num/den - sum(words)|`.
+#[cold]
 fn div_words_bounded(num: Wide, den: Wide) -> ([Wide; 3], Wide) {
     let (ns, np) = num.parts();
     let (ds, dp) = den.parts();
@@ -483,12 +491,12 @@ fn div_words_bounded(num: Wide, den: Wide) -> ([Wide; 3], Wide) {
     let r2 = (-mid).mul_add(ds, r1);
     let low = r2 / ds;
     let r3 = (-low).mul_add(ds, r2);
-    let bound = Wide::with_power(r3.abs(), power);
+    let bound = Wide::new(r3.abs(), power);
     (
         [
-            Wide::with_power(high, power),
-            Wide::with_power(mid, power),
-            Wide::with_power(low, power),
+            Wide::new(high, power),
+            Wide::new(mid, power),
+            Wide::new(low, power),
         ],
         bound,
     )
@@ -513,7 +521,7 @@ fn wide_add_up(mut a: Wide, mut b: Wide) -> Wide {
     } else {
         (asig + shift(bsig, -(diff as i32))).next_up()
     };
-    Wide::with_power(sum, apow)
+    Wide::new(sum, apow)
 }
 
 /// Rigorous upper bound on `a * b` for non-negative finite `Wide` values.
@@ -523,7 +531,7 @@ fn wide_mul_up(a: Wide, b: Wide) -> Wide {
     }
     let (asig, apow) = a.parts();
     let (bsig, bpow) = b.parts();
-    Wide::with_power((asig * bsig).next_up(), apow + bpow)
+    Wide::new((asig * bsig).next_up(), apow + bpow)
 }
 
 #[cfg(test)]
@@ -546,7 +554,6 @@ mod tests {
         let big = 2.0_f64.powi(600);
         let tiny = 2.0_f64.powi(-600);
 
-        // Tier 1 exact (no error) and negative divisor
         let mut exact = QuotientSum::default();
         exact.add_wide(Wide::of(0.0));
         exact.add_wide(Wide::of(6.0));
@@ -555,14 +562,12 @@ mod tests {
         assert_eq!(exact.clone().divided_by(Wide::of(3.0)), 4.0);
         assert_eq!(exact.divided_by(Wide::of(-3.0)), -4.0);
 
-        // Tier 1 bounded ratio (resolves without Tier 2), single-word WideSum fast path, and zero num/weight
         let mut bounded = QuotientSum::default();
         bounded.add_weighted_ratio(Wide::of(0.0), Wide::of(3.0), Wide::of(1.0));
         bounded.add_weighted_ratio(Wide::of(1.0), Wide::of(3.0), Wide::of(0.0));
         bounded.add_weighted_sum_ratio(WideSum::of(1.0), WideSum::of(3.0), Wide::of(1.0));
         assert_eq!(bounded.divided_by(Wide::of(1.0)), 1.0 / 3.0);
 
-        // Tier 2 with wide, product, weighted ratio, multi-word WideSum ratio, and negative den
         let mut multi = QuotientSum::default();
         multi.add_wide(Wide::of(5.0));
         multi.add_product(Wide::of(2.0), Wide::of(-2.5));
@@ -575,10 +580,8 @@ mod tests {
         den_ws.add(Wide::of(-2.0 * tiny));
         multi.add_weighted_sum_ratio(num_ws, den_ws, Wide::of(1.0));
         multi.add_weighted_sum_ratio(WideSum::default(), WideSum::of(1.0), Wide::of(1.0));
-        // B/(3d) + B/(6d) + (B+1)/(-2d) = -1/(2d) = -2^599
         assert_eq!(multi.divided_by(Wide::of(1.0)), -2.0_f64.powi(599));
 
-        // Multi-word WideSum denominator with negative sign & Tier 2 exact_sign branches
         let mut pos_ws = WideSum::default();
         pos_ws.add(Wide::of(big));
         pos_ws.add(Wide::of(1.0));
@@ -589,7 +592,6 @@ mod tests {
         assert!(QuotientSum::ratio_of_sums(WideSum::default(), WideSum::default()).is_nan());
         assert_eq!(QuotientSum::ratio_of_sums(WideSum::of(1.0), WideSum::default()), f64::INFINITY);
 
-        // Zero divisor sign detection: Tier 1 pos/neg/zero and Tier 2 pos/neg/zero
         let mut t1_pos = QuotientSum::default();
         t1_pos.add_wide(Wide::of(1.0));
         assert_eq!(t1_pos.divided_by_sum(WideSum::default()), f64::INFINITY);
@@ -609,12 +611,10 @@ mod tests {
         assert!(zero_cancel(0.0).is_nan());
         assert_eq!(zero_cancel(1.0), f64::INFINITY);
         assert_eq!(zero_cancel(-1.0), f64::NEG_INFINITY);
-        // needs_exact == true with zero divisor
         let mut exact_zero_div = QuotientSum::default();
         exact_zero_div.add_weighted_sum_ratio(pos_ws, WideSum::of(1.0), Wide::of(1.0));
         assert_eq!(exact_zero_div.divided_by_sum(WideSum::default()), f64::INFINITY);
 
-        // Specials propagation (non-finite wide, product, ratio, sum-ratio, zero/signed divisor)
         let mut s_inf = QuotientSum::default();
         s_inf.add_wide(Wide::of(f64::INFINITY));
         assert_eq!(s_inf.clone().divided_by(Wide::of(-2.0)), f64::NEG_INFINITY);
@@ -638,7 +638,6 @@ mod tests {
         let big = 2.0_f64.powi(600);
         let tiny = 2.0_f64.powi(-600);
 
-        // Tier 1 non-cancelling positive and negative slopes
         let pos = [
             (Quotient::of(0.0), Quotient::of(0.0)),
             (Quotient::ratio_offset(Wide::of(big), Wide::of(3.0 * tiny), -1.0),
@@ -652,22 +651,18 @@ mod tests {
         ];
         assert_eq!(centered_quotient_ratio(neg.into_iter()), -1.0);
 
-        // Tier 2 exact zero variance from equal overflowing quotients
         let flat = [
             (Quotient::ratio_offset(Wide::of(big), Wide::of(3.0 * tiny), -1.0), Quotient::of(1.0)),
             (Quotient::ratio_offset(Wide::of(2.0 * big), Wide::of(6.0 * tiny), -1.0), Quotient::of(2.0)),
         ];
         assert_eq!(centered_quotient_ratio(flat.into_iter()), 0.0);
 
-        // Tier 2 all-zero y series (xs variance cancels to near-zero so v_lo <= 0 forces Tier 2)
-        // and zero-offset ratio in Tier 2
         let zero_y = [
             (Quotient::ratio_offset(Wide::of(big), Wide::of(3.0 * tiny), 0.0), Quotient::of(0.0)),
             (Quotient::ratio_offset(Wide::of(big), Wide::of(3.0 * tiny), 1.0), Quotient::of(0.0)),
         ];
         assert_eq!(centered_quotient_ratio(zero_y.into_iter()), 0.0);
 
-        // Tier 2 exact cancellation with non-zero variance and negative den zero-offset
         let cancel = [
             (Quotient::of(1.0), Quotient::ratio_offset(Wide::of(big), Wide::of(3.0 * tiny), 0.0)),
             (Quotient::of(0.0), Quotient::of(0.0)),
@@ -678,12 +673,10 @@ mod tests {
         ];
         assert_eq!(centered_quotient_ratio(cancel.into_iter()), 0.0);
 
-        // Wide add_up power-gap branch (> 54 bits) and swap branch
         let huge = Wide::new(1.0, 200);
         let small = Wide::new(1.0, 100);
         assert_eq!(wide_add_up(small, huge).parts(), (1.0_f64.next_up(), 200));
 
-        // CenteredQuotientSums sliding: add, compress, slide through cancellation and back to exact.
         let stream = [
             (Quotient::of(1.0), Quotient::ratio_offset(Wide::of(big), Wide::of(3.0 * tiny), 0.0)),
             (Quotient::of(0.0), Quotient::of(0.0)),
@@ -704,7 +697,6 @@ mod tests {
             sliding.add(qx, qy);
         }
         sliding.compress();
-        // Window 0..6: exact cancellation leaves Tier 1 undetermined, Tier 2 returns +0.0.
         assert_eq!(sliding.try_ratio(w), None);
         assert_eq!(CenteredQuotientSums::exact_ratio(stream[..w].iter().copied()).to_bits(), 0.0_f64.to_bits());
         for i in w..stream.len() {
@@ -715,7 +707,6 @@ mod tests {
             let want = centered_quotient_ratio(win.iter().copied());
             assert_eq!(got.to_bits(), want.to_bits(), "slide step {i}");
         }
-        // Final window has only finite terms: error sums cancelled to exact zero, Tier 1 resolves 2.0.
         assert_eq!(sliding.try_ratio(w), Some(2.0));
     }
 }

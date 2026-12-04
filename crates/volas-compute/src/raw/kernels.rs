@@ -15,7 +15,7 @@ use std::num::NonZeroUsize;
 use crate::accum::shift_row;
 use crate::guard::{Order, Slide, Window};
 use crate::missing;
-use volas_core::float::Wide;
+use volas_numeric::wide::Wide;
 use crate::raw::smoothing;
 
 mod sma;
@@ -325,18 +325,18 @@ pub(crate) fn cascade_warmup<const S: usize>(
                 x = e[s];
             } else if !x.is_nan() {
                 if let Some(sum) = wide[s] {
-                    wide[s] = Some(sum.add(Wide::of(x)));
+                    wide[s] = Some(sum + Wide::of(x));
                 } else {
                     let next = acc[s] + x;
                     if !bounded && !next.is_finite() {
-                        wide[s] = Some(Wide::of(acc[s]).add(Wide::of(x)));
+                        wide[s] = Some(Wide::of(acc[s]) + Wide::of(x));
                     }
                     acc[s] = next;
                 }
                 cnt[s] += 1;
                 if cnt[s] == period {
                     let divisor = period as f64;
-                    e[s] = wide[s].map_or(acc[s] / divisor, |sum| sum.div(Wide::of(divisor)).value());
+                    e[s] = wide[s].map_or(acc[s] / divisor, |sum| (sum / Wide::of(divisor)).value());
                     seeded[s] = true;
                     x = e[s];
                 } else {
@@ -600,7 +600,7 @@ pub fn rolling_max(data: &[f64], period: usize) -> Vec<f64> {
 /// The length of [`mean_std_row`]'s resumable state: the [`Slide`] of `[Σx, Σ(x − K)²]`.
 pub(crate) const MEAN_STD_STATE: usize = Slide::<2>::STATE;
 
-volas_core::fma_dispatch! {
+volas_numeric::fma_dispatch! {
 /// The window statistics of [`rolling_mean_std`] at row `i` of `data`, resumed from
 /// `slide` (`[Σx, Σ(x − K)²]` over the window's finite rows, `K` the value at the
 /// window's anchor row — [`shift_row`]): `(mean, std)`.

@@ -4,28 +4,13 @@
 //! power of two separate from the odd denominator keeps exact sums and centred
 //! moments compact even across extreme float64 exponent spans, and rounds once
 //! to IEEE-754 `f64` (round-to-nearest-even) at the end.
-//!
-//! # Worst-case per-row cost bound
-//!
-//! Over a window of `W` terms with `m <= W` distinct odd denominators of at most
-//! `B` bits (for single-word `f64`, `B <= 53`) and total binary exponent span `E`
-//! (for `f64` quotients, `E <= 6300`), distinct-denominator groups are sorted by
-//! exponent and reduced via a balanced binary tree:
-//!
-//! - `sum_rationals`: at most `3 * (m - 1)` `BigInt`/`BigUint` multiplications,
-//!   `O(M(m) + E * m)` bit-multiplication work (where `M(m)` is `num-bigint`'s
-//!   balanced `m`-limb multiplication cost — `O(m^2)` schoolbook at small `m`,
-//!   `O(m^1.585)` Karatsuba / `O(m^1.465)` Toom-3 at larger `m`), and `O(m + E)`
-//!   peak limbs.
-//! - `centered_ratio_exact`: at most `16 * W` `BigInt`/`BigUint` multiplications,
-//!   `O(M(W) + E * W)` bit-multiplication work, and `O(W + E)` peak limbs.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 pub(super) use num_bigint::{BigInt, BigUint, Sign};
 
-use super::{Wide, WideSum};
+use crate::wide::{Wide, WideSum};
 
 /// Exact rational term `(num / den) · 2^exp` with `den > 0` odd.
 pub(super) type Rational = (BigInt, BigUint, i64);
@@ -428,14 +413,12 @@ mod tests {
         cancel_ws.add(Wide::new(-1.0, 100));
         assert_eq!(wide_sum_to_dyadic(&cancel_ws).0.sign(), Sign::NoSign);
 
-        // Zero, overflow, and deep underflow (including -0.0)
         assert_eq!(round_rational_to_f64(&big_i(false, 0), &big_u(3), 0).to_bits(), 0.0_f64.to_bits());
         assert_eq!(round_rational_to_f64(&big_i(false, 1), &big_u(1), 1024), f64::INFINITY);
         assert_eq!(round_rational_to_f64(&big_i(true, 1), &big_u(1), 1024), f64::NEG_INFINITY);
         assert_eq!(round_rational_to_f64(&big_i(false, 1), &big_u(1), -1076).to_bits(), 0.0_f64.to_bits());
         assert_eq!(round_rational_to_f64(&big_i(true, 1), &big_u(1), -1076).to_bits(), (-0.0_f64).to_bits());
 
-        // Subnormal half-to-even ties and carry into MIN_POSITIVE
         assert_eq!(round_rational_to_f64(&big_i(false, 1), &big_u(1), -1075).to_bits(), 0.0_f64.to_bits());
         assert_eq!(round_rational_to_f64(&big_i(false, 3), &big_u(2), -1075).to_bits(), u.to_bits());
         assert_eq!(round_rational_to_f64(&big_i(false, 3), &big_u(1), -1075).to_bits(), (2.0 * u).to_bits());
@@ -445,24 +428,20 @@ mod tests {
             f64::MIN_POSITIVE.to_bits()
         );
 
-        // Normal ties, power-of-two carry, and MAX -> INF overflow tie
         assert_eq!(round_rational_to_f64(&big_i(false, (1u64 << 53) + 1), &big_u(1), -53), 1.0);
         assert_eq!(round_rational_to_f64(&big_i(false, (1u64 << 53) + 3), &big_u(1), -53), 1.0_f64.next_up().next_up());
         assert_eq!(round_rational_to_f64(&big_i(false, (1u64 << 54) - 1), &big_u(1), -53), 2.0);
         assert_eq!(round_rational_to_f64(&big_i(false, (1u64 << 54) - 1), &big_u(1), 970), f64::INFINITY);
         assert_eq!(round_rational_to_f64(&big_i(true, (1u64 << 54) - 1), &big_u(1), 970), f64::NEG_INFINITY);
 
-        // Multi-limb denominator and word-aligned boundary
         let den = (big_u(1) << 65usize) + big_u(1);
         let num = BigInt::from_biguint(Sign::Plus, big_u(1) << 117usize);
         assert_eq!(round_rational_to_f64(&num, &den, -52), 1.0);
         let den_word = (big_u(1) << 128usize) + big_u(1);
         let num_word = BigInt::from_biguint(Sign::Plus, big_u(1) << 128usize);
         assert_eq!(round_rational_to_f64(&num_word, &den_word, 0), 1.0);
-        // diff < 0 branch (a.bits() < b.bits())
         assert_eq!(round_rational_to_f64(&big_i(false, 1), &big_u(3), 0), 1.0 / 3.0);
 
-        // Odd count of distinct odd denominators (exercises the odd-carry branch of reduce_tree)
         let odd_terms = [
             (big_i(false, 1), big_u(3), 0),
             (big_i(false, 1), big_u(5), 0),
@@ -471,12 +450,10 @@ mod tests {
         let (odd_num, odd_den, odd_exp) = sum_rationals(&odd_terms);
         assert_eq!(round_rational_to_f64(&odd_num, &odd_den, odd_exp), 71.0 / 105.0);
 
-        // Centered ratio edge cases: all-zero xs, and cancelling denominator groups on both sides of merge
         let all_zero_x = [(BigInt::ZERO, big_u(1), 0), (BigInt::ZERO, big_u(1), 0)];
         let nonzero_y = [(big_i(false, 1), big_u(3), 0), (big_i(false, 1), big_u(5), 0)];
         assert_eq!(centered_ratio_exact(&all_zero_x, &nonzero_y), 0.0);
 
-        // Odd count of distinct x denominators in centered_ratio_exact (slope = 2.0)
         let odd_y = [
             (big_i(false, 2), big_u(3), 0),
             (big_i(false, 2), big_u(5), 0),
@@ -484,7 +461,6 @@ mod tests {
         ];
         assert_eq!(centered_ratio_exact(&odd_terms, &odd_y), 2.0);
 
-        // Group d=3 cancels to 0 in Σx while remaining nonzero in Σx² (exercises both sides of combine_shifted)
         let cancel_left_x = [
             (big_i(false, 1), big_u(3), 0),
             (big_i(true, 1), big_u(3), 0),
@@ -522,9 +498,6 @@ mod tests {
                 .collect()
         };
 
-        // 1. Uniform exponents, W distinct 53-bit odd denominators:
-        //    sum_rationals does <= 3(W - 1) multiplications and O(W^2) schoolbook limb-pairs
-        //    (<= 4.5x per doubling, ruling out the old O(W^3) prefix-suffix cofactor blowup).
         let (_, m32, p32) = measure_muls(|| sum_rationals(&make_terms(32, 0, 0)));
         let (_, m64, p64) = measure_muls(|| sum_rationals(&make_terms(64, 0, 0)));
         let (_, m128, p128) = measure_muls(|| sum_rationals(&make_terms(128, 0, 0)));
@@ -541,8 +514,6 @@ mod tests {
             "sum_rationals limb-pair work exceeded 3*W^2: p128={p128}"
         );
 
-        // 2. Hostile alternating extreme exponent span (0 vs +4000 bits) with distinct denominators:
-        //    exponent sorting telescopes the span so the extra cost stays O(E * W).
         let (_, em64, ep64) = measure_muls(|| sum_rationals(&make_terms(64, 0, 4000)));
         let (_, em128, ep128) = measure_muls(|| sum_rationals(&make_terms(128, 0, 4000)));
         assert!(em64 <= 3 * 63 && em128 <= 3 * 127, "alt-exp muls: em64={em64}, em128={em128}");
@@ -551,15 +522,12 @@ mod tests {
             "alt-exp limb-pair work grew beyond tree bound: ep64={ep64}, ep128={ep128}"
         );
 
-        // 3. Duplicate denominators collapse before the tree (0 tree multiplications).
         let same_den: Vec<Rational> = (0..64)
             .map(|i| (big_i(false, i as u64 + 1), big_u(3), 0))
             .collect();
         let (_, dup_muls, _) = measure_muls(|| sum_rationals(&same_den));
         assert_eq!(dup_muls, 0);
 
-        // 4. centered_ratio_exact over W distinct denominators in both x and y:
-        //    <= 16W multiplications and <= 4.5x limb-pair growth per doubling (vs old ~7.3x).
         let (_, cm32, cp32) = measure_muls(|| {
             centered_ratio_exact(&make_terms(32, 0, 0), &make_terms(32, 1000, 0))
         });

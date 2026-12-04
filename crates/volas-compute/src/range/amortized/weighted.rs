@@ -1,7 +1,8 @@
 //! Amortized weighted sliding sums: [`AmortizedWma`] and [`AmortizedLinreg`].
 
 use crate::accum::Csum;
-use volas_core::float::{Wide, WideSum, shift};
+use volas_numeric::ieee::shift;
+use volas_numeric::wide::{Wide, WideSum};
 
 use super::{
     LINEAR_SPAN, LsbExpWindow, ScaleChoice, charge, csum_from_scaled, csum_from_wide,
@@ -382,14 +383,14 @@ impl AmortizedLinreg {
             LinregMode::Scaled { exp, sum_y, sum_xy } => {
                 let (mut sy, mut sxy) = (WideSum::default(), WideSum::default());
                 let (yh, yl) = sum_y.words();
-                sy.add(Wide::new(yh, *exp));
+                sy.add(Wide::new(yh, i64::from(*exp)));
                 if yl != 0.0 {
-                    sy.add(Wide::new(yl, *exp));
+                    sy.add(Wide::new(yl, i64::from(*exp)));
                 }
                 let (xyh, xyl) = sum_xy.words();
-                sxy.add(Wide::new(xyh, *exp));
+                sxy.add(Wide::new(xyh, i64::from(*exp)));
                 if xyl != 0.0 {
-                    sxy.add(Wide::new(xyl, *exp));
+                    sxy.add(Wide::new(xyl, i64::from(*exp)));
                 }
                 linreg_exact_from_wide(&sy, &sxy, period, line)
             }

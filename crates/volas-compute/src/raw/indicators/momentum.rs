@@ -177,13 +177,13 @@ pub(super) fn unguarded_roc_value(current: f64, prior: f64) -> f64 {
 /// `(current / prior - 1) * 100` overflows float64. Returns `false` on missing
 /// inputs or zero prior.
 pub(super) fn add_wide_roc(
-    sum: &mut volas_core::float::QuotientSum,
+    sum: &mut volas_numeric::quotient::QuotientSum,
     close: &[f64],
     lag: usize,
     row: usize,
     weight: f64,
 ) -> bool {
-    use volas_core::float::Wide;
+    use volas_numeric::wide::Wide;
     let (current, prior) = (close[row], close[row - lag]);
     let value = missing::term(&[current, prior], unguarded_roc_value(current, prior));
     if value.is_infinite() && prior != 0.0 {

@@ -742,7 +742,7 @@ fn macd_signal_and_histogram_prefix_invariant_before_later_overflow() {
 #[test]
 fn ttm_squeeze_on_wide_tr_uses_signed_high_minus_low() {
     for power in [0_i32, 1023, -1070] {
-        let s = volas_core::float::shift(1.0, power);
+        let s = volas_numeric::ieee::shift(1.0, power);
         assert!(s > 0.0 && s.is_finite(), "power={power}: s={s:e}");
         // Inverted high < low: signed high - low = -3*s, gaps = 0.75*s and 2.25*s,
         // so true range is 2.25*s (not |high - low| = 3*s).
