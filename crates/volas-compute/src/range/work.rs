@@ -663,4 +663,207 @@ mod tests {
             std::mem::swap(&mut bst, &mut bnx);
         }
     }
+
+    #[test]
+    fn correl_persistent_wide_recovery_stays_linear_and_matches_step() {
+        use volas_core::float::shift;
+        let s = shift(1.0, 600);
+
+        // Persistent zero correlation with overflowing squares: must stay linear.
+        let zx: Vec<f64> = (0..N).map(|i| if i % 2 == 0 { s } else { -s }).collect();
+        let zy: Vec<f64> = (0..N).map(|i| if (i / 2) % 2 == 0 { s } else { -s }).collect();
+        let (out, used) = measure_work(BUDGET, || ind::correl(&zx, &zy, W, 0));
+        assert!(out[W - 1..].iter().all(|&v| v.to_bits() == 0.0_f64.to_bits()), "zero correl used={used}");
+
+        // Persistent 3-word inexact shifted sums inside narrow (<= 300-bit) span: must stay linear.
+        let trio = [shift(1.0, 600), shift(1.0, 500), shift(1.0, 400)];
+        let tx: Vec<f64> = (0..N).map(|i| trio[i % 3]).collect();
+        let ty: Vec<f64> = (0..N).map(|i| trio[(i + 1) % 3]).collect();
+        let (out, used) = measure_work(BUDGET, || ind::correl(&tx, &ty, W, 0));
+        assert!(out[W - 1..].iter().all(|v| v.is_finite()), "three-word correl used={used}");
+
+        // Bit-identical batch vs step on zero-correl, three-word narrow span, and alternating windows.
+        let small_cases: [(&str, Vec<f64>, Vec<f64>, usize); 3] = [
+            (
+                "zero",
+                [s, -s, s, -s, s, -s, s, -s].to_vec(),
+                [s, s, -s, -s, s, s, -s, -s].to_vec(),
+                4,
+            ),
+            (
+                "three_word",
+                (0..10).map(|i| trio[i % 3]).collect(),
+                (0..10).map(|i| trio[(i + 1) % 3]).collect(),
+                4,
+            ),
+            (
+                "alternating_zero_and_nonzero",
+                vec![s, -s, s, -s, 2.0 * s, -s, s, -s, 2.0 * s],
+                vec![s, s, -s, -s, 2.0 * s, s, -s, -s, 2.0 * s],
+                4,
+            ),
+        ];
+        for (label, xs, ys, p) in small_cases {
+            let batch = ind::correl(&xs, &ys, p, 0);
+            let mut st = ind::correl_state(&xs[..p - 1], &ys[..p - 1], p, 0).unwrap();
+            let mut nx = st.clone();
+            for (r, &want) in batch.iter().enumerate().skip(p - 1) {
+                let got = ind::correl_step(&xs, &ys, p, r, &st, &mut nx).unwrap();
+                assert_eq!(got.to_bits(), want.to_bits(), "{label} row {r}");
+                std::mem::swap(&mut st, &mut nx);
+            }
+        }
+    }
+
+    #[test]
+    fn wide_accumulator_checkpoint_publication_stays_linear_and_matches_step() {
+        use crate::pass::KernelPass;
+        use volas_core::float::shift;
+
+        let s = shift(1.0, 600);
+        let alt: Vec<f64> = (0..N).map(|i| if i % 2 == 0 { s } else { -s }).collect();
+        let alt_y: Vec<f64> = (0..N).map(|i| if (i / 2) % 2 == 0 { s } else { -s }).collect();
+        let all_marks: Vec<usize> = (1..=N).collect();
+        let periodic_marks: Vec<usize> = (512..=N).step_by(512).collect();
+
+        for marks in [&all_marks, &periodic_marks] {
+            let (pass, used) = measure_work(BUDGET, || {
+                KernelPass::run_marked(marks, |st| ind::stddev_pass(&alt, W, 1.0, 0, st)).unwrap()
+            });
+            assert_eq!(pass.values[N - 1], s, "stddev marks={} used={used}", marks.len());
+
+            let (pass, used) = measure_work(BUDGET, || {
+                KernelPass::run_marked(marks, |st| ind::var_pass(&alt, W, 0, st)).unwrap()
+            });
+            assert_eq!(pass.values[N - 1], f64::INFINITY, "var marks={} used={used}", marks.len());
+
+            let (pass, used) = measure_work(BUDGET, || {
+                KernelPass::run_marked(marks, |st| {
+                    ind::boll_band_pass(&alt, W, 2.0, ind::BollLine::Upper, 0, st)
+                })
+                .unwrap()
+            });
+            assert!(pass.values[N - 1].is_finite(), "boll marks={} used={used}", marks.len());
+
+            let (pass, used) = measure_work(BUDGET, || {
+                KernelPass::run_marked(marks, |st| ind::correl_pass(&alt, &alt_y, W, 0, st)).unwrap()
+            });
+            assert_eq!(pass.values[N - 1], 0.0, "correl marks={} used={used}", marks.len());
+        }
+
+        // Beta with overflowing shifted return squares and every-row checkpoint marks.
+        let bx: Vec<f64> = (0..N)
+            .map(|i| if i % 2 == 0 { 1e-100 } else { (1.0 + (i % 7) as f64 * 0.25) * 1e100 })
+            .collect();
+        let by = base_series(N, 1);
+        let (pass, used) = measure_work(BUDGET, || {
+            KernelPass::run_marked(&all_marks, |st| ind::beta_pass(&bx, &by, W, 0, st)).unwrap()
+        });
+        assert!(pass.values[N - 1].is_finite(), "beta marks used={used}");
+
+        // Bit-for-bit checkpoint states and resumed values across all three slide orders,
+        // covering overflowing squares, 3-word finite sums, and overflow-then-cancel sums.
+        let bits = |v: &[f64]| -> Vec<u64> {
+            v.iter().map(|x| if x.is_nan() { f64::NAN.to_bits() } else { x.to_bits() }).collect()
+        };
+        let p = 4usize;
+        let small_x = [s, -s, s, -s, s, 1e35, 1e20, 1.3, 1e308, 1e308, -1e308, 2.0];
+        let small_y = [s, s, -s, -s, s, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let small_marks: Vec<usize> = (1..small_x.len()).collect();
+
+        let vp = KernelPass::run_marked(&small_marks, |st| ind::var_pass(&small_x, p, 0, st)).unwrap();
+        for m in 1..=small_x.len() {
+            let got = if m == small_x.len() {
+                vp.after.as_slice()
+            } else if m + 1 == small_x.len() {
+                vp.before.as_slice()
+            } else {
+                vp.points.at(m).unwrap()
+            };
+            let want = ind::var_state(&small_x[..m], p, 0).unwrap();
+            assert_eq!(bits(got), bits(&want), "var checkpoint state at {m}");
+        }
+
+        let bp = KernelPass::run_marked(&small_marks, |st| {
+            ind::boll_band_pass(&small_x, p, 2.0, ind::BollLine::Upper, 0, st)
+        })
+        .unwrap();
+        for m in 1..=small_x.len() {
+            let got = if m == small_x.len() {
+                bp.after.as_slice()
+            } else if m + 1 == small_x.len() {
+                bp.before.as_slice()
+            } else {
+                bp.points.at(m).unwrap()
+            };
+            let want = ind::boll_band_state(&small_x[..m], p, 0).unwrap();
+            assert_eq!(bits(got), bits(&want), "boll checkpoint state at {m}");
+        }
+
+        let cp = KernelPass::run_marked(&small_marks, |st| {
+            ind::correl_pass(&small_x, &small_y, p, 0, st)
+        })
+        .unwrap();
+        for m in 1..=small_x.len() {
+            let got = if m == small_x.len() {
+                cp.after.as_slice()
+            } else if m + 1 == small_x.len() {
+                cp.before.as_slice()
+            } else {
+                cp.points.at(m).unwrap()
+            };
+            let want = ind::correl_state(&small_x[..m], &small_y[..m], p, 0).unwrap();
+            assert_eq!(bits(got), bits(&want), "correl checkpoint state at {m}");
+        }
+
+        let b_small_x = [1e-100, 1e100, 1e-100, 2e100, 1e-100, 3e100, 1e-100, 4e100, 1.0, 2.0];
+        let b_small_y = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
+        let b_marks: Vec<usize> = (1..b_small_x.len()).collect();
+        let betap = KernelPass::run_marked(&b_marks, |st| {
+            ind::beta_pass(&b_small_x, &b_small_y, p, 0, st)
+        })
+        .unwrap();
+        for m in 1..=b_small_x.len() {
+            let got = if m == b_small_x.len() {
+                betap.after.as_slice()
+            } else if m + 1 == b_small_x.len() {
+                betap.before.as_slice()
+            } else {
+                betap.points.at(m).unwrap()
+            };
+            let want = ind::beta_state(&b_small_x[..m], &b_small_y[..m], p, 0).unwrap();
+            assert_eq!(bits(got), bits(&want), "beta checkpoint state at {m}");
+        }
+    }
+
+    #[test]
+    fn linreg_lossless_subnormal_scaling_stays_linear() {
+        let a = 2.0_f64.powi(1023);
+        let data: Vec<f64> = (0..N).map(|i| if i % 4 == 2 { 1.0 } else { a }).collect();
+        let (out, used) = measure_work(BUDGET, || ind::linearreg(&data, W, 0));
+        assert!(out[W - 1..].iter().all(|v| v.is_finite()), "linreg subnormal-scaled used={used}");
+    }
+
+    #[test]
+    fn window_var_recovery_is_prefix_invariant() {
+        use volas_core::float::shift;
+        let base: Vec<f64> = (0..24)
+            .map(|i| {
+                let t = i as f64;
+                shift(64.1 + (t * 0.73).sin() * 4.3 + (t * 0.29).cos() * 2.7, 600)
+            })
+            .collect();
+        for end in 5..=base.len() {
+            let prefix = &base[..end];
+            let mut ext = prefix.to_vec();
+            ext.push(1.0);
+            let short = window::var(prefix, 5, 2, 1).unwrap();
+            let long = window::var(&ext, 5, 2, 1).unwrap();
+            assert_eq!(
+                short[end - 1].to_bits(),
+                long[end - 1].to_bits(),
+                "window::var prefix invariance at end={end}"
+            );
+        }
+    }
 }

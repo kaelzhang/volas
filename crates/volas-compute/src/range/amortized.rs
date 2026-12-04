@@ -25,7 +25,9 @@ pub(crate) use dispersion::{
 };
 pub(crate) use pair::{AmortizedBeta, AmortizedCorrel, correl_window_recover};
 pub(crate) use shifted::AmortizedShiftedSums;
-pub(crate) use weighted::{AmortizedLinreg, AmortizedWma, LinregExactLine, linreg_exact_from_wide};
+pub(crate) use weighted::{
+    AmortizedLinreg, AmortizedWma, LinregExactLine, linreg_exact_from_wide, linreg_recover_read,
+};
 
 /// Max binary exponent span for linear sums (`x * 2^-e` in `[2^-900, 2)`).
 pub(super) const LINEAR_SPAN: i32 = 900;
@@ -43,6 +45,64 @@ pub(super) fn value_exponent(x: f64) -> Option<i32> {
     } else {
         Some(exponent(x))
     }
+}
+
+/// `(lsb_exp, msb_exp)` of a finite nonzero `f64` (each in `-1074..=1023`),
+/// or `None` for zero and non-finite values.
+#[inline(always)]
+pub(super) fn value_lsb_exp(x: f64) -> Option<(i32, i32)> {
+    if x == 0.0 || !x.is_finite() {
+        return None;
+    }
+    let bits = x.to_bits();
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    if exp == 0 {
+        let lsb = -1074 + frac.trailing_zeros() as i32;
+        let msb = -1023 - (frac.leading_zeros() as i32 - 12);
+        Some((lsb, msb))
+    } else {
+        let sig = (1u64 << 52) | frac;
+        let lsb = exp - 1075 + sig.trailing_zeros() as i32;
+        Some((lsb, exp - 1023))
+    }
+}
+
+/// Largest binary exponent among finite nonzero values in `rows`, or `0` if none.
+#[inline]
+pub(crate) fn window_max_exp(rows: impl Iterator<Item = f64>) -> i32 {
+    let mut hi = i32::MIN;
+    for x in rows {
+        if let Some(e) = value_exponent(x) {
+            hi = hi.max(e);
+        }
+    }
+    if hi == i32::MIN { 0 } else { hi }
+}
+
+/// Binary scale exponent `s = max_exp.max(-1022)` when dividing every nonzero
+/// window row by `2^s` preserves every input bit (including exact subnormals),
+/// or `None` when scaling would drop low-order bits or all rows are zero.
+#[inline]
+pub(crate) fn lossless_scale_exp(bounds: Option<(i32, i32)>) -> Option<i32> {
+    bounds.and_then(|(min_lsb, max_exp)| {
+        let s = max_exp.max(-1022);
+        (s - min_lsb <= 1074).then_some(s)
+    })
+}
+
+/// Scan `(min_lsb, max_exp)` across finite nonzero rows of a single window.
+pub(crate) fn window_lsb_exp_bounds(rows: &[f64]) -> Option<(i32, i32)> {
+    charge(rows.len());
+    let mut min_lsb = i32::MAX;
+    let mut max_exp = i32::MIN;
+    for &x in rows {
+        if let Some((lsb, msb)) = value_lsb_exp(x) {
+            min_lsb = min_lsb.min(lsb);
+            max_exp = max_exp.max(msb);
+        }
+    }
+    (min_lsb <= max_exp).then_some((min_lsb, max_exp))
 }
 
 /// Exclusive end of the amortized segment starting at row `i`.
@@ -216,6 +276,56 @@ impl ExpWindow {
     #[inline]
     pub(super) fn bounds(&self) -> Option<(i32, i32)> {
         Some((self.min_q.front()?.1, self.max_q.front()?.1))
+    }
+}
+
+/// Tracks exact `(min_lsb, max_exp)` of finite nonzero values in a trailing
+/// `period`-row window in O(1) amortized per row for lossless power-of-two scaling.
+#[derive(Default)]
+pub(super) struct LsbExpWindow {
+    min_lsb_q: VecDeque<(usize, i32)>,
+    max_exp_q: VecDeque<(usize, i32)>,
+}
+
+impl LsbExpWindow {
+    pub(super) fn rebuild(&mut self, start: usize, end_inclusive: usize, row: &impl Fn(usize) -> f64) {
+        self.min_lsb_q.clear();
+        self.max_exp_q.clear();
+        charge(end_inclusive + 1 - start);
+        for j in start..=end_inclusive {
+            self.push(j, row(j));
+        }
+    }
+
+    #[inline]
+    pub(super) fn advance(&mut self, i: usize, period: usize, val: f64) {
+        let start = win_start(i, period);
+        while self.min_lsb_q.front().is_some_and(|&(idx, _)| idx < start) {
+            self.min_lsb_q.pop_front();
+        }
+        while self.max_exp_q.front().is_some_and(|&(idx, _)| idx < start) {
+            self.max_exp_q.pop_front();
+        }
+        self.push(i, val);
+    }
+
+    #[inline]
+    fn push(&mut self, idx: usize, val: f64) {
+        if let Some((lsb, e)) = value_lsb_exp(val) {
+            while self.min_lsb_q.back().is_some_and(|&(_, back)| back >= lsb) {
+                self.min_lsb_q.pop_back();
+            }
+            self.min_lsb_q.push_back((idx, lsb));
+            while self.max_exp_q.back().is_some_and(|&(_, back)| back <= e) {
+                self.max_exp_q.pop_back();
+            }
+            self.max_exp_q.push_back((idx, e));
+        }
+    }
+
+    #[inline]
+    pub(super) fn bounds(&self) -> Option<(i32, i32)> {
+        Some((self.min_lsb_q.front()?.1, self.max_exp_q.front()?.1))
     }
 }
 
@@ -420,24 +530,22 @@ impl AmortizedSum {
         }
     }
 
-    /// Return `(scale_exp, Center)` in binary units `2^scale_exp` for CCI deviations.
-    pub(crate) fn scaled_center(&self, period: f64) -> (i32, Center) {
-        match &self.mode {
-            SumMode::Scaled { exp, sum } => (*exp, Center::from_sum(sum.words(), period)),
-            SumMode::Wide { sum } => wide_scaled_center(sum, period),
-        }
+    /// Express the current window's center in binary units `2^unit` (where `unit`
+    /// is chosen solely from the current window, never from future rows).
+    pub(crate) fn scaled_center_at(&self, unit: i32, period: f64) -> Center {
+        let words = match &self.mode {
+            SumMode::Scaled { exp, sum } => {
+                let (h, l) = sum.words();
+                let d = *exp - unit;
+                (shift(h, d), shift(l, d))
+            }
+            SumMode::Wide { sum } => sum.shifted_csum_words(unit),
+        };
+        Center::from_sum(words, period)
     }
 }
 
-#[inline]
-fn wide_scaled_center(sum: &WideSum, period: f64) -> (i32, Center) {
-    let top = sum.rounded_wide();
-    let unit = top.parts().1.clamp(-1022, 1022) as i32;
-    let (hi, lo) = sum.shifted_csum_words(unit);
-    (unit, Center::from_sum((hi, lo), period))
-}
-
-/// Single-window companion to [`AmortizedSum::scaled_center`] for step recovery.
+/// Single-window companion to [`AmortizedSum::scaled_center_at`] for step recovery.
 #[cold]
 #[inline(never)]
 pub(crate) fn window_scaled_center(rows: impl Iterator<Item = f64> + Clone, period: f64) -> (i32, Center) {
@@ -452,20 +560,19 @@ pub(crate) fn window_scaled_center(rows: impl Iterator<Item = f64> + Clone, peri
     if lo > hi {
         return (0, Center::from_sum((0.0, 0.0), period));
     }
-    if hi - lo <= LINEAR_SPAN {
-        let sum = Csum::of(rows.clone().map(|x| shift(x, -hi)));
-        if sum.is_exact() {
-            return (hi, Center::from_sum(sum.words(), period));
+    let words = if hi - lo <= LINEAR_SPAN {
+        Csum::of(rows.map(|x| shift(x, -hi))).words()
+    } else {
+        let mut wide = WideSum::default();
+        for x in rows {
+            if !crate::missing::is_missing(x) {
+                wide.add_bounded(Wide::of(x));
+            }
         }
-    }
-    let mut wide = WideSum::default();
-    for x in rows {
-        if !crate::missing::is_missing(x) {
-            wide.add_bounded(Wide::of(x));
-        }
-    }
-    wide.compress();
-    wide_scaled_center(&wide, period)
+        wide.compress();
+        wide.shifted_csum_words(hi)
+    };
+    (hi, Center::from_sum(words, period))
 }
 
 // --- 2. AmortizedVariance (window::var/std/sem, dispersion, statistic::var) ---

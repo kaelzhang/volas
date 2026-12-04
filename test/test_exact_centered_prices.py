@@ -313,3 +313,108 @@ def test_cci_wide_window_near_zero_last_deviation_all_paths() -> None:
         )[-1]
         assert got_t > 0.0
         assert math.isclose(got_t, want_t, rel_tol=1e-9)
+
+
+def test_cci_prefix_invariance_signals_pickle_and_chaining():
+    """CCI recovery decisions depend only on the current window (never future rows)."""
+    import pickle
+
+    def make_frame(values, *, with_period=False):
+        data = {k: list(values) for k in ("high", "low", "close")}
+        if with_period:
+            data["p"] = [1.0] * len(values)
+        return DataFrame(data)
+
+    for sign, signal in ((1.0, "cci:4 < -66.66666666666666"), (-1.0, "cci:4 > 66.66666666666666")):
+        base = [sign * 1e308, sign * 1e308, -sign * 1e308, -sign * 1e308]
+        short = make_frame(base, with_period=True)
+        short_exec = float(short.exec("cci:4")[3])
+        short_cached = float(short["cci:4"].to_numpy()[3])
+        assert short_exec.hex() == short_cached.hex()
+        short_sig = short[signal].to_list()[3]
+
+        for suffix in (1.0, 1e-300, float("nan")):
+            ext = make_frame(base + [suffix], with_period=True)
+            ext_exec = float(ext.exec("cci:4")[3])
+            ext_cached = float(ext["cci:4"].to_numpy()[3])
+            assert ext_exec.hex() == short_exec.hex(), f"suffix={suffix}: {ext_exec.hex()} != {short_exec.hex()}"
+            assert ext_cached.hex() == short_cached.hex()
+            assert ext[signal].to_list()[3] == short_sig
+
+            # Pickle round-trip after 3 rows + append 4th row must match batch bit-for-bit.
+            live = make_frame(base[:3], with_period=True)
+            _ = live["cci:4"]
+            live = pickle.loads(pickle.dumps(live, protocol=5))
+            live.append({"high": base[3], "low": base[3], "close": base[3], "p": 1.0})
+            assert float(live["cci:4"].to_numpy()[3]).hex() == ext_cached.hex()
+
+            # Chained indicators must also agree at row 3 across prefix and extended batch.
+            for chain in ("ma:1@(cci:4)", "mavp:1,1,0@(cci:4),p"):
+                assert float(ext[chain].to_numpy()[3]).hex() == float(short[chain].to_numpy()[3]).hex()
+                assert float(live[chain].to_numpy()[3]).hex() == float(ext[chain].to_numpy()[3]).hex()
+
+
+def test_linreg_batch_cache_slice_pickle_resume_and_signals_match():
+    """Linear-regression recovery shares one lossless-scaling criterion across all paths."""
+    import pickle
+
+    big = 2.0**1023
+    cases = [
+        ("linearreg:3", [big, big, 1.0, big]),
+        ("linearreg_intercept:3", [big, big, 1.0, big]),
+        ("tsf:3", [big, big, 1.0, big]),
+        ("linearreg_angle:3", [big, big, 1.0, big]),
+        ("linearreg_slope:4", [big, 1.0, 0.7 * big, 0.2 * big] * 3),
+        # Exponent span boundaries: 1022, 1023, 1043, 1074 (lossless) and 1075 (lossy).
+        ("linearreg:3", [big, big, 2.0, big]),
+        ("linearreg:3", [big, big, 2.0**-20, big]),
+        ("linearreg:3", [big, big, 2.0**-51, big]),
+        ("linearreg:3", [big, big, 2.0**-52, big]),
+    ]
+    for directive, values in cases:
+        full = DataFrame({"close": values})
+        batch = float(full.exec(directive, dtype="float64")[-1])
+        cached = float(full[directive].to_numpy()[-1])
+        assert batch.hex() == cached.hex(), f"{directive}: exec vs cached"
+
+        # Cache + append without pickle
+        live = DataFrame({"close": values[:-1]})
+        _ = live[directive]
+        live.append({"close": values[-1]})
+        assert float(live[directive].to_numpy()[-1]).hex() == batch.hex(), f"{directive}: live append"
+
+        # Cache + pickle + append
+        pickled = DataFrame({"close": values[:-1]})
+        _ = pickled[directive]
+        pickled = pickle.loads(pickle.dumps(pickled, protocol=5))
+        pickled.append({"close": values[-1]})
+        assert float(pickled[directive].to_numpy()[-1]).hex() == batch.hex(), f"{directive}: pickle append"
+
+        # Contiguous slice + pickle + append
+        sliced = DataFrame({"close": values[:-1]})
+        _ = sliced[directive]
+        tail = pickle.loads(pickle.dumps(sliced.iloc[1:], protocol=5))
+        tail.append({"close": values[-1]})
+        assert float(tail[directive].to_numpy()[-1]).hex() == batch.hex(), f"{directive}: slice pickle append"
+
+    # Comparison signal and chained propagation must agree across batch, cache+append, and pickle+append.
+    x = [big, big, 1.0, big]
+    level = float(DataFrame({"close": x}).exec("linearreg:3", dtype="float64")[-1])
+    full_sig = DataFrame({"close": x, "level": [level] * len(x), "p": [1.0] * len(x)})
+    want_cmp = full_sig["linearreg:3 > level"].to_list()[-1]
+    want_ma = float(full_sig["ma:1@(linearreg:3)"].to_numpy()[-1])
+    want_mavp = float(full_sig["mavp:1,1,0@(linearreg:3),p"].to_numpy()[-1])
+    assert want_cmp is False
+
+    for use_pickle in (False, True):
+        live = DataFrame({"close": x[:-1], "level": [level] * (len(x) - 1), "p": [1.0] * (len(x) - 1)})
+        _ = live["linearreg:3"]
+        _ = live["linearreg:3 > level"]
+        _ = live["ma:1@(linearreg:3)"]
+        _ = live["mavp:1,1,0@(linearreg:3),p"]
+        if use_pickle:
+            live = pickle.loads(pickle.dumps(live, protocol=5))
+        live.append({"close": x[-1], "level": level, "p": 1.0})
+        assert live["linearreg:3 > level"].to_list()[-1] == want_cmp
+        assert float(live["ma:1@(linearreg:3)"].to_numpy()[-1]).hex() == want_ma.hex()
+        assert float(live["mavp:1,1,0@(linearreg:3),p"].to_numpy()[-1]).hex() == want_mavp.hex()

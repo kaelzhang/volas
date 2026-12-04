@@ -143,6 +143,11 @@ impl Csum {
         }
         #[cfg(test)]
         crate::range::work::count_work(visited);
+        for s in &mut sums {
+            if s.exact {
+                *s = s.canonical();
+            }
+        }
         if !sums.iter().all(Csum::is_exact) {
             resum_exactly(&mut sums, rows);
         }
@@ -273,10 +278,29 @@ impl Csum {
         Some(Csum { sum, comp, exact: sum.is_finite() && comp.is_finite() })
     }
 
-    /// Write the state `[sum, comp]` into `out[..2]` — `[sum, NaN]` for an inexact sum.
+    /// Canonicalize an exact sum to `(hi, lo)` (normalizing signed zero to `+0.0`),
+    /// or mark an overflowing exact sum inexact as `(hi, 0.0, false)`.
+    #[inline]
+    pub(crate) fn canonical(self) -> Self {
+        if !self.exact {
+            return self;
+        }
+        let (hi, lo) = self.words();
+        if !hi.is_finite() {
+            Self { sum: hi, comp: 0.0, exact: false }
+        } else if hi == 0.0 {
+            Self::default()
+        } else {
+            Self { sum: hi, comp: lo, exact: true }
+        }
+    }
+
+    /// Write the state `[sum, comp]` into `out[..2]` — canonical `(hi, lo)` for an
+    /// exact finite sum, or `[sum, NaN]` for an inexact or overflowing sum.
     pub(crate) fn write_state(&self, out: &mut [f64]) {
-        out[0] = self.sum;
-        out[1] = if self.exact { self.comp } else { f64::NAN };
+        let s = self.canonical();
+        out[0] = s.sum;
+        out[1] = if s.exact { s.comp } else { f64::NAN };
     }
 }
 

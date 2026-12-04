@@ -10,8 +10,20 @@ fn a_compensated_sum_forgets_a_spike() {
     assert!(s.is_exact());
     let mut st = [0.0; 2];
     s.write_state(&mut st);
-    assert_eq!(Csum::from_state(&st), Some(s));
+    assert_eq!(st, [0.1, 0.0]);
+    assert_eq!(Csum::from_state(&st), Some(s.canonical()));
     assert_eq!(Csum::from_state(&[1.0]), None);
+    // Exact finite words whose sum overflows f64::MAX canonicalize as overflowing/inexact.
+    let mut over = Csum::default();
+    over.add(f64::MAX);
+    over.add(2.0_f64.powi(969));
+    over.add(2.0_f64.powi(969));
+    assert!(over.is_exact());
+    let mut ost = [0.0; 2];
+    over.write_state(&mut ost);
+    assert_eq!(ost[0], f64::INFINITY);
+    assert!(ost[1].is_nan());
+    assert!(!over.canonical().is_exact());
     s.add(f64::INFINITY);
     assert!(s.value().is_nan());
     assert!(!s.is_exact());
@@ -233,14 +245,22 @@ fn an_overflowing_window_is_summed_at_a_scale() {
     assert_eq!(c.value(), f64::INFINITY);
     assert!(!c.is_exact());
     assert_eq!(Csum::of([-big, -big]).value(), f64::NEG_INFINITY);
-    // a huge term entering an expansion already scaled, and the scaled pair
+    // a huge term entering an expansion already scaled: exact iff the sum fits in two words
     let mut e = Exact::default();
     for x in [big, big, -big, 1.0, -big / 2.0] {
         e.add(x);
     }
     let c = Csum::from_exact(&e);
-    assert!(!c.is_exact());
+    assert!(c.is_exact());
     assert_eq!(c.value(), big / 2.0);
+    assert_eq!(c.words(), (big / 2.0, 1.0));
+    let mut e3 = Exact::default();
+    for x in [big, big, -big, 2.0_f64.powi(500), 1.0, -big / 2.0] {
+        e3.add(x);
+    }
+    let c3 = Csum::from_exact(&e3);
+    assert!(!c3.is_exact());
+    assert_eq!(c3.value(), big / 2.0);
     // words already held are scaled with it when an add overflows
     let mut e = Exact::default();
     for x in [1.0, big, big, -big] {
