@@ -25,14 +25,13 @@ pub(crate) fn slice_series(s: &Series, slice: &Bound<'_, PySlice>) -> PyResult<P
     })
 }
 
-/// The RHS of a Series binary op as an `f64` vector — another Series (aligned by
-/// position) or a broadcast scalar. Two Series must share an index (see
-/// [`require_aligned`]); volas never silently aligns by label.
 /// The right-hand operand of a Series arithmetic op as a length-aligned column.
 /// A Series must share the index; a scalar broadcasts with a *type-based* dtype
-/// (Python `bool` / `np.bool_` -> bool, `int` -> i64, `float` -> f64) so
-/// `bool_series + True -> bool` and `int_series + 2 -> int64` but `+ 2.0 -> float64`,
-/// matching pandas. Anything else is unsupported.
+/// (Python `bool` / `np.bool_` -> bool, `np.int32` -> i32, `int` / other NumPy
+/// ints -> i64, `np.float32` -> f32, `float` / other NumPy floats -> f64) so
+/// `bool_series + True -> bool`, `int32_series + np.int32(1) -> int32`,
+/// `float32_series + np.float32(1) -> float32`, `int_series + 2 -> int64` and
+/// `+ 2.0 -> float64`, matching pandas / NumPy promotion. Anything else raises.
 pub(crate) fn series_rhs_col(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<Column> {
     if let Some(o) = borrowed::<PySeries>(other)? {
         require_aligned(s.index(), o.inner.index())?;
@@ -41,29 +40,7 @@ pub(crate) fn series_rhs_col(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<C
     if let Some(values) = array_operand(s, other)? {
         return Ok(values);
     }
-    let scalar = CellScalar::of(other)?;
-    if scalar.is_missing_symbol() {
-        // A missing operand propagates with the Series' dtype.
-        return Ok(Column::na_of(s.data().dtype(), s.len()));
-    }
-    if let Some(b) = scalar.bool_value() {
-        return Ok(Column::bool(vec![b; s.len()]));
-    }
-    let other = scalar.numeric_operand()?;
-    if let Some(i) = applies(other.extract::<i64>())? {
-        Ok(Column::i64(vec![i; s.len()]))
-    } else if let Some(x) = applies(other.extract::<f64>())? {
-        if other.is_exact_instance_of::<pyo3::types::PyFloat>() {
-            return Ok(Column::f64(vec![x; s.len()]));
-        }
-        // an integer past int64 that float64 holds exactly (else a TypeError:
-        // arithmetic on a rounded operand would be silently wrong), as a comparison
-        broadcast(&scalar.write(DType::F64)?, s.len())
-    } else {
-        Err(PyTypeError::new_err(
-            "unsupported operand for a Series operation",
-        ))
-    }
+    CellScalar::of(other)?.arithmetic_operand(s.data().dtype(), s.len())
 }
 
 /// An array operand of a Series binary operator (arithmetic, comparison, logic) — a

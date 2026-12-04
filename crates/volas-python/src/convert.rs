@@ -157,27 +157,70 @@ pub(crate) fn position_list(key: &Bound<'_, PyAny>) -> PyResult<Option<Vec<isize
     refused.map_or(Ok(positions), Err)
 }
 
-/// A positional slice resolved over `len` items, its bounds read as positions: a
-/// masked NumPy scalar bound raises ([`position_key`]) before Python's own slice
-/// resolution could read its hidden value.
-pub(crate) fn slice_indices(slice: &Bound<'_, PySlice>, len: usize) -> PyResult<pyo3::types::slice::PySliceIndices> {
-    for (part, what) in [("start", "bound"), ("stop", "bound"), ("step", "step")] {
-        slice_part(&slice.getattr(part)?, what)?;
-    }
-    slice.indices(len as isize)
+/// A positional slice resolved over `len` items, its bounds read through
+/// [`slice_part`] (which shares [`index_integer`] / zero-dimensional NumPy
+/// normalization): an `ndarray` subclass's `__index__` never overrides its
+/// stored element, and bool / masked / non-integer bounds raise before resolving.
+pub(crate) fn slice_indices(
+    slice: &Bound<'_, PySlice>,
+    len: usize,
+) -> PyResult<pyo3::types::slice::PySliceIndices> {
+    let start = slice_part(&slice.getattr("start")?, "bound")?;
+    let stop = slice_part(&slice.getattr("stop")?, "bound")?;
+    let step = match slice_part(&slice.getattr("step")?, "step")? {
+        None => 1,
+        Some(0) => return Err(PyValueError::new_err("slice step cannot be zero")),
+        Some(step) => step.max(-isize::MAX),
+    };
+    let length = len as isize;
+    let adjust = |bound: Option<isize>, default: isize| match bound {
+        None => default,
+        Some(mut i) => {
+            if i < 0 {
+                i += length;
+                if i < 0 {
+                    i = if step < 0 { -1 } else { 0 };
+                }
+            } else if i >= length {
+                i = if step < 0 { length - 1 } else { length };
+            }
+            i
+        }
+    };
+    let start = adjust(start, if step < 0 { length - 1 } else { 0 });
+    let stop = adjust(stop, if step < 0 { -1 } else { length });
+    let slicelength = if step < 0 {
+        if stop < start { ((start - stop - 1) / (-step) + 1) as usize } else { 0 }
+    } else if start < stop {
+        ((stop - start - 1) / step + 1) as usize
+    } else {
+        0
+    };
+    Ok(pyo3::types::slice::PySliceIndices {
+        start,
+        stop,
+        step,
+        slicelength,
+    })
 }
 
-/// Refuse a slice `what` (its "bound" or "step") that names no position before Python
-/// resolves it: a bool ([`is_bool_scalar`] — `True` is never "1") and a masked NumPy
-/// scalar (Python would read its hidden value).
-pub(crate) fn slice_part(part: &Bound<'_, PyAny>, what: &str) -> PyResult<()> {
+/// Read one slice `what` ("bound" or "step") through the shared integer admission
+/// owner ([`saturated_integer`] / [`index_integer`]), returning `None` when omitted.
+/// Refuses booleans ([`is_bool_scalar`] — `True` is never "1") and masked NumPy
+/// scalars before resolving.
+pub(crate) fn slice_part(part: &Bound<'_, PyAny>, what: &str) -> PyResult<Option<isize>> {
+    if part.is_none() {
+        return Ok(None);
+    }
     if is_bool_scalar(part) {
         return Err(PyTypeError::new_err(format!("slice {what} must be an integer, not a boolean")));
     }
     if crate::coerce::is_masked_numpy_scalar(part)? {
         return Err(masked_position());
     }
-    Ok(())
+    let integer = saturated_integer(part)?
+        .ok_or_else(|| PyTypeError::new_err(format!("slice {what} must be an integer")))?;
+    Ok(Some(integer))
 }
 
 /// One position of a scalar accessor (`df.iat[i, j]`): an integer, never a bool.

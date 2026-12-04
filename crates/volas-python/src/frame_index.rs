@@ -536,14 +536,10 @@ pub(crate) fn slice_rows<'py>(
 /// non-integer step a `TypeError`, as for a Python sequence; a step past `isize`
 /// saturates, as Python's own slice resolution does.
 pub(crate) fn slice_step(slice: &Bound<'_, PySlice>) -> PyResult<isize> {
-    let step = slice.getattr("step")?;
-    if step.is_none() {
-        return Ok(1);
-    }
-    crate::convert::slice_part(&step, "step")?;
-    match crate::convert::saturated_integer(&step)?.ok_or_else(|| PyTypeError::new_err("slice step must be an integer"))? {
-        0 => Err(PyValueError::new_err("slice step cannot be zero")),
-        step => Ok(step),
+    match crate::convert::slice_part(&slice.getattr("step")?, "step")? {
+        None => Ok(1),
+        Some(0) => Err(PyValueError::new_err("slice step cannot be zero")),
+        Some(step) => Ok(step),
     }
 }
 
