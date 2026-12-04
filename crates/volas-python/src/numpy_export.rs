@@ -3,12 +3,12 @@
 
 use std::cell::LazyCell;
 
-use numpy::{IntoPyArray, PyArray1, PyArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PySlice, PyTuple};
 use volas_core::{Buffer, Column, ColumnExport, ColumnView, StrBuffer, Validity};
 
+use crate::numpy_array::{from_vec, object_1d};
 use crate::{is_bool_scalar, pyerr, scalar_to_py, ExportTarget};
 
 /// Like [`column_to_numpy`] but **consumes** the column, moving its backing buffer
@@ -22,14 +22,14 @@ pub(crate) fn column_into_numpy<'py>(py: Python<'py>, col: Column, name: &str) -
 
 pub(crate) fn column_to_numpy<'py>(py: Python<'py>, col: &Column, name: Option<&str>) -> PyResult<Bound<'py, PyAny>> {
     Ok(match col.view() {
-        ColumnView::F64(v) => v.to_vec().into_pyarray(py).into_any(),
-        ColumnView::F32(v) => v.to_vec().into_pyarray(py).into_any(),
+        ColumnView::F64(v) => from_vec(py, v.to_vec())?.into_any(),
+        ColumnView::F32(v) => from_vec(py, v.to_vec())?.into_any(),
         // numpy int/bool cannot hold a missing value, so an int column with any NA
         // exports as float64 with NaN (pandas `Int64.to_numpy()` semantics); a
         // dense column keeps its native dtype.
-        ColumnView::Bool(v, val) if !val.has_nulls() => v.to_vec().into_pyarray(py).into_any(),
-        ColumnView::I64(v, val) if !val.has_nulls() => v.to_vec().into_pyarray(py).into_any(),
-        ColumnView::I32(v, val) if !val.has_nulls() => v.to_vec().into_pyarray(py).into_any(),
+        ColumnView::Bool(v, val) if !val.has_nulls() => from_vec(py, v.to_vec())?.into_any(),
+        ColumnView::I64(v, val) if !val.has_nulls() => from_vec(py, v.to_vec())?.into_any(),
+        ColumnView::I32(v, val) if !val.has_nulls() => from_vec(py, v.to_vec())?.into_any(),
         // A bool column with a missing cell has no NumPy form: any placeholder would
         // be read as a truth value (a `nan` is truthy, `None` falsy) — an unknown
         // signal must not act like a decided one (the rule that rejects NA masks).
@@ -38,15 +38,15 @@ pub(crate) fn column_to_numpy<'py>(py: Python<'py>, col: &Column, name: Option<&
         // numpy int cannot hold a missing value -> float64 with NaN (pandas
         // Int64.to_numpy() semantics); a dense column keeps its native dtype.
         ColumnView::I64(v, val) => {
-            Column::export_i64_as_f64(v, val, name).map_err(pyerr)?.into_pyarray(py).into_any()
+            from_vec(py, Column::export_i64_as_f64(v, val, name).map_err(pyerr)?)?.into_any()
         }
         ColumnView::I32(..) => {
-            col.to_f64_vec().map_err(pyerr)?.into_pyarray(py).into_any()
+            from_vec(py, col.to_f64_vec().map_err(pyerr)?)?.into_any()
         }
         // String columns become NumPy object arrays (pandas `object` dtype).
         ColumnView::Str(v, val) => string_array(py, v, val)?,
         // Datetime columns become NumPy datetime64[ns] arrays.
-        ColumnView::Datetime(v) => v.to_vec().into_pyarray(py).call_method1("astype", ("datetime64[ns]",))?,
+        ColumnView::Datetime(v) => from_vec(py, v.to_vec())?.call_method1("astype", ("datetime64[ns]",))?,
     })
 }
 
@@ -62,8 +62,8 @@ fn bool_na_err() -> PyErr {
 }
 
 /// The boolean NA mask of a column (`True` exactly at the missing cells).
-fn na_mask<'py>(py: Python<'py>, col: &Column) -> Bound<'py, PyAny> {
-    col.validity_mask(false).into_pyarray(py).into_any()
+fn na_mask<'py>(py: Python<'py>, col: &Column) -> PyResult<Bound<'py, PyAny>> {
+    Ok(from_vec(py, col.validity_mask(false))?.into_any())
 }
 
 /// The error for an NA-holding export into a dtype that cannot represent NA.
@@ -96,17 +96,10 @@ fn object_cells<'py>(
     mut rows: impl ExactSizeIterator<Item = usize>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let len = rows.len();
-    // SAFETY: NumPy initializes object slots to null, so it can drop a partial
-    // array on error. We don't expose the array before every slot is initialized.
-    let array = unsafe { PyArray1::<Py<PyAny>>::new(py, [len], false) };
-    let data = array.data();
-    for slot in 0..len {
+    let array = object_1d(py, len, |_| {
         let row = rows.next().expect("object export row count");
-        let cell = scalar_to_py(py, col, row)?;
-        // SAFETY: this is a distinct in-bounds, uninitialized slot. Writing
-        // transfers the owned reference to NumPy for eventual release.
-        unsafe { data.add(slot).write(cell) };
-    }
+        scalar_to_py(py, col, row)
+    })?;
     Ok(array.into_any())
 }
 
@@ -115,11 +108,11 @@ fn object_cells<'py>(
 /// payloads are unspecified; the owner separates them when representation changes.
 fn column_values_native<'py>(py: Python<'py>, col: &Column) -> PyResult<Bound<'py, PyAny>> {
     Ok(match col.view() {
-        ColumnView::F64(v) => v.to_vec().into_pyarray(py).into_any(),
-        ColumnView::F32(v) => v.to_vec().into_pyarray(py).into_any(),
-        ColumnView::I64(v, _) => v.to_vec().into_pyarray(py).into_any(),
-        ColumnView::I32(v, _) => v.to_vec().into_pyarray(py).into_any(),
-        ColumnView::Bool(v, _) => v.to_vec().into_pyarray(py).into_any(),
+        ColumnView::F64(v) => from_vec(py, v.to_vec())?.into_any(),
+        ColumnView::F32(v) => from_vec(py, v.to_vec())?.into_any(),
+        ColumnView::I64(v, _) => from_vec(py, v.to_vec())?.into_any(),
+        ColumnView::I32(v, _) => from_vec(py, v.to_vec())?.into_any(),
+        ColumnView::Bool(v, _) => from_vec(py, v.to_vec())?.into_any(),
         // Variable-width string storage has an object representation; validity
         // is kept separately, so missing payloads never influence a conversion.
         ColumnView::Str(v, _) => {
@@ -129,7 +122,7 @@ fn column_values_native<'py>(py: Python<'py>, col: &Column) -> PyResult<Bound<'p
             py.import("numpy")?.call_method("array", (values,), Some(&kwargs))?
         }
         ColumnView::Datetime(v) => {
-            v.to_vec().into_pyarray(py).call_method1("astype", ("datetime64[ns]",))?
+            from_vec(py, v.to_vec())?.call_method1("astype", ("datetime64[ns]",))?
         }
     })
 }
@@ -166,7 +159,7 @@ pub(crate) fn column_to_numpy_with<'py>(
         };
     }
     let base = column_to_numpy(py, col, name)?;
-    base.set_item(na_mask(py, col), nv)?;
+    base.set_item(na_mask(py, col)?, nv)?;
     Ok(base)
 }
 
@@ -239,7 +232,7 @@ pub(crate) fn columns_to_numpy_with<'py>(
         if let Some(fill) = na_value {
             for (j, col) in cols.iter().enumerate().filter(|(_, col)| col.has_missing()) {
                 let destination = if frame { output.get_item((PySlice::full(py), j))? } else { output.clone() };
-                destination.set_item(na_mask(py, col), fill)?;
+                destination.set_item(na_mask(py, col)?, fill)?;
             }
         }
         return Ok(output);
@@ -253,7 +246,7 @@ pub(crate) fn columns_to_numpy_with<'py>(
         let separate_missing = na_value.is_some()
             || (target != ExportTarget::Object && (matches!(col.view(), ColumnView::I64(..) | ColumnView::I32(..) | ColumnView::Bool(..) | ColumnView::Str(..))
                 || (target == ExportTarget::Float && matches!(col.view(), ColumnView::Datetime(_)))));
-        let mask = (separate_missing && *missing).then(|| na_mask(py, col));
+        let mask = (separate_missing && *missing).then(|| na_mask(py, col)).transpose()?;
         // Object cells are Python objects: build only the slots that survive. A
         // masked slot receives the fill, so its cell is never created.
         let selected = target == ExportTarget::Object && mask.is_some();
@@ -287,7 +280,7 @@ pub(crate) fn columns_to_numpy_with<'py>(
                 kwargs.set_item("dtype", "object")?;
                 np.call_method("array", (PyList::new(py, [py.None()])?,), Some(&kwargs))?
             } else {
-                vec![f64::NAN].into_pyarray(py).into_any()
+                from_vec(py, vec![f64::NAN])?.into_any()
             })
         } else {
             None
@@ -387,40 +380,29 @@ pub(crate) fn array_dtype<'py>(py: Python<'py>, dtype: Option<Py<PyAny>>, copy: 
     dtype.map(|dt| py.import("numpy")?.call_method1("dtype", (dt,))?.getattr("base")).transpose()
 }
 
-/// NumPy makes an array only when the bytes of its non-empty dimensions fit an
-/// `npy_intp`, and rust-numpy does not check the array NumPy hands back: a shape past
-/// that bound is refused here, before any array is made. Only a dimension no memory
-/// backs reaches it — the rows of a zero-column frame, at most [`volas_core::MAX_ROWS`].
-pub(crate) fn admit_shape(shape: &[usize], itemsize: usize) -> PyResult<()> {
-    let bytes = shape.iter().filter(|&&d| d != 0).try_fold(itemsize, |bytes, &d| bytes.checked_mul(d));
-    if bytes.is_some_and(|bytes| bytes <= isize::MAX as usize) {
-        return Ok(());
-    }
-    Err(PyValueError::new_err(format!("a {shape:?} array of {itemsize}-byte cells is more than NumPy can hold")))
-}
-
 pub(crate) struct NumpyExport<'py, 'a>(pub(crate) Python<'py>, pub(crate) &'a str);
 impl<'py> ColumnExport for NumpyExport<'py, '_> {
     type Output = PyResult<Bound<'py, PyAny>>;
-    fn f64(self, v: Buffer<f64>) -> Self::Output { Ok(v.into_vec().into_pyarray(self.0).into_any()) }
-    fn f32(self, v: Buffer<f32>) -> Self::Output { Ok(v.into_vec().into_pyarray(self.0).into_any()) }
+    fn f64(self, v: Buffer<f64>) -> Self::Output { Ok(from_vec(self.0, v.into_vec())?.into_any()) }
+    fn f32(self, v: Buffer<f32>) -> Self::Output { Ok(from_vec(self.0, v.into_vec())?.into_any()) }
     fn i64(self, v: Buffer<i64>, valid: &Validity) -> Self::Output {
         Ok(if valid.has_nulls() {
-            Column::export_i64_as_f64(&v, valid, Some(self.1)).map_err(crate::pyerr)?.into_pyarray(self.0).into_any()
-        } else { v.into_vec().into_pyarray(self.0).into_any() })
+            from_vec(self.0, Column::export_i64_as_f64(&v, valid, Some(self.1)).map_err(crate::pyerr)?)?.into_any()
+        } else { from_vec(self.0, v.into_vec())?.into_any() })
     }
     fn i32(self, v: Buffer<i32>, valid: &Validity) -> Self::Output {
         Ok(if valid.has_nulls() {
-            v.iter().enumerate().map(|(i, &x)| if valid.is_valid(i) { x as f64 } else { f64::NAN }).collect::<Vec<_>>().into_pyarray(self.0).into_any()
-        } else { v.into_vec().into_pyarray(self.0).into_any() })
+            let values: Vec<f64> = v.iter().enumerate().map(|(i, &x)| if valid.is_valid(i) { x as f64 } else { f64::NAN }).collect();
+            from_vec(self.0, values)?.into_any()
+        } else { from_vec(self.0, v.into_vec())?.into_any() })
     }
     fn bool(self, v: Buffer<bool>, valid: &Validity) -> Self::Output {
         if valid.has_nulls() { return Err(bool_na_err()); }
-        Ok(v.into_vec().into_pyarray(self.0).into_any())
+        Ok(from_vec(self.0, v.into_vec())?.into_any())
     }
     fn str(self, v: &StrBuffer, valid: &Validity) -> Self::Output { string_array(self.0, v, valid) }
     fn datetime(self, v: Buffer<i64>) -> Self::Output {
-        v.into_vec().into_pyarray(self.0).call_method1("astype", ("datetime64[ns]",))
+        from_vec(self.0, v.into_vec())?.call_method1("astype", ("datetime64[ns]",))
     }
 }
 
@@ -433,20 +415,4 @@ pub(crate) fn string_array<'py>(py: Python<'py>, v: &StrBuffer, valid: &Validity
     let kwargs = PyDict::new(py);
     kwargs.set_item("dtype", "object")?;
     py.import("numpy")?.call_method("array", (list,), Some(&kwargs))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::admit_shape;
-    use volas_core::MAX_ROWS;
-
-    #[test]
-    fn a_shape_is_admitted_while_its_bytes_fit_numpy() {
-        for (shape, itemsize) in [(&[MAX_ROWS, 0][..], 8), (&[0, MAX_ROWS][..], 8), (&[0, 0][..], 16), (&[MAX_ROWS][..], 8)] {
-            assert!(admit_shape(shape, itemsize).is_ok(), "{shape:?}");
-        }
-        for (shape, itemsize) in [(&[MAX_ROWS + 1, 0][..], 8), (&[MAX_ROWS, 0][..], 16), (&[1 << 62, 4][..], 8), (&[0, usize::MAX][..], 1)] {
-            assert!(admit_shape(shape, itemsize).is_err(), "{shape:?}");
-        }
-    }
 }

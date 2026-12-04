@@ -1,7 +1,7 @@
 //! `volas.Row` — a single DataFrame row (the result of `df.iloc[i]` /
 //! `df.loc[label]`), a faithful 1-row frame carrying its typed cells + index label.
 
-use numpy::{IntoPyArray, PyArray1};
+use numpy::PyArray1;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use volas_core::DataFrame;
@@ -57,7 +57,7 @@ impl PyRow {
         // a Row is a single 1-D record -> shape (n,), like pandas
         // df.iloc[0].to_numpy() (was a 2-D (1, n) frame export).
         let (data, _h, _w) = self.inner.to_row_major_f64().map_err(pyerr)?;
-        Ok(data.into_pyarray(py))
+        crate::numpy_array::from_vec(py, data)
     }
 
     /// The row as a typed `{column: value}` dict (pandas `Series.to_dict`).

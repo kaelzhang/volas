@@ -2,6 +2,20 @@ disallowed-methods = [
     { path = "pyo3::types::PyDictMethods::iter", reason = "panics (PanicException) if Python code or another thread mutates the dict mid-iteration; snapshot via crate::sequence::dict_items instead" },
     { path = "pyo3::types::PyDictMethods::locked_for_each", reason = "calls PyDictMethods::iter and panics (PanicException) on mid-iteration mutation; snapshot via crate::sequence::dict_items instead" },
     { path = "pyo3::types::PySetMethods::iter", reason = "panics (PanicException) if the set is mutated mid-iteration; snapshot or iterate via try_iter instead" },
+    { path = "numpy::convert::IntoPyArray::into_pyarray", reason = "does not check NULL from PyArray_NewFromDescr before PyArray_SetBaseObject (SIGSEGV) and panics on container OOM; construct arrays via crate::numpy_array instead" },
+    { path = "numpy::convert::ToPyArray::to_pyarray", reason = "does not check NULL from PyArray_NewFromDescr (PanicException); construct arrays via crate::numpy_array instead" },
+    { path = "numpy::array::PyArray::zeros", reason = "does not check NULL from PyArray_Zeros (PanicException); use crate::numpy_array::zeros instead" },
+    { path = "numpy::array::PyArray::new", reason = "does not check NULL from PyArray_NewFromDescr (PanicException); use crate::numpy_array instead" },
+    { path = "numpy::array::PyArray::from_vec", reason = "delegates to unchecked IntoPyArray::into_pyarray; use crate::numpy_array::from_vec instead" },
+    { path = "numpy::array::PyArray::from_slice", reason = "does not check NULL from PyArray_NewFromDescr (PanicException); use crate::numpy_array instead" },
+    { path = "numpy::array::PyArray::from_iter", reason = "delegates to unchecked IntoPyArray::into_pyarray; use crate::numpy_array::from_vec instead" },
+    { path = "numpy::array::PyArray::from_array", reason = "delegates to unchecked ToPyArray::to_pyarray; use crate::numpy_array instead" },
+    { path = "numpy::array::PyArray::from_owned_array", reason = "does not check NULL from PyArray_NewFromDescr before PyArray_SetBaseObject (SIGSEGV); use crate::numpy_array instead" },
+    { path = "numpy::array::PyArray::from_owned_object_array", reason = "does not check NULL from PyArray_NewFromDescr before PyArray_SetBaseObject (SIGSEGV); use crate::numpy_array instead" },
+    { path = "numpy::array::PyArray::borrow_from_array", reason = "does not check NULL from PyArray_NewFromDescr before PyArray_SetBaseObject (SIGSEGV); use crate::numpy_array instead" },
+    { path = "numpy::array::PyArray::from_vec2", reason = "does not check NULL from PyArray_NewFromDescr (PanicException); use crate::numpy_array::matrix_from_vec instead" },
+    { path = "numpy::array::PyArray::from_vec3", reason = "does not check NULL from PyArray_NewFromDescr (PanicException); use crate::numpy_array instead" },
+    { path = "numpy::array::PyArray::arange", reason = "does not check NULL from PyArray_Arange (PanicException); use crate::numpy_array instead" },
 ]
 
 disallowed-types = [

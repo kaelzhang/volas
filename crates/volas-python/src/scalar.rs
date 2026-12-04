@@ -942,7 +942,6 @@ impl PyTimestamp {
                 _ => Err(PyTypeError::new_err("Cannot compare tz-naive and tz-aware timestamps")),
             },
             b'M' => {
-                use numpy::IntoPyArray;
                 let (unit, count) = crate::coerce::numpy_time_dtype(array.dtype().as_any())?;
                 if (unit == "ns" && count == 1) || unit == "generic" {
                     return Ok(operator.call_method1(name, (self.to_numpy(py)?, &base))?.unbind());
@@ -954,7 +953,7 @@ impl PyTimestamp {
                 let raw = crate::coerce::numpy_input::<i64>(&flat)?
                     .ok_or_else(|| PyTypeError::new_err("datetime64 counts must read as a flat int64 array"))?;
                 let cells = grid.compare_values(raw.values(), cmp);
-                Ok(cells.into_pyarray(py).call_method1("reshape", (&shape,))?.unbind())
+                Ok(crate::numpy_array::from_vec(py, cells)?.call_method1("reshape", (&shape,))?.unbind())
             }
             b'O' => {
                 let me = Py::new(py, PyTimestamp { ns: self.ns, tz: self.tz.clone() })?;
@@ -964,7 +963,7 @@ impl PyTimestamp {
                     .try_iter()?
                     .map(|x| operator.call_method1(name, (&me, x?))?.is_truthy())
                     .collect::<PyResult<Vec<bool>>>()?;
-                Ok(numpy::IntoPyArray::into_pyarray(cells, py).call_method1("reshape", (&shape,))?.unbind())
+                Ok(crate::numpy_array::from_vec(py, cells)?.call_method1("reshape", (&shape,))?.unbind())
             }
             _ => match op {
                 Eq => fill(false),

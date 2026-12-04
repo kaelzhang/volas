@@ -2,7 +2,6 @@
 
 
 use volas_core::ColumnView;
-use numpy::IntoPyArray;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyDict, PyList, PyString, PyTuple};
@@ -23,6 +22,7 @@ use crate::*;
 /// index for an `na_value` fill into an exported NumPy matrix.
 fn frame_na_mask<'py>(py: Python<'py>, df: &DataFrame) -> PyResult<Bound<'py, PyAny>> {
     let (h, w) = (df.height(), df.width());
+    crate::numpy_array::admit_shape(&[h, w], std::mem::size_of::<bool>())?;
     let cols = df.columns();
     let mut data = Vec::with_capacity(h * w);
     for i in 0..h {
@@ -30,10 +30,7 @@ fn frame_na_mask<'py>(py: Python<'py>, df: &DataFrame) -> PyResult<Bound<'py, Py
             data.push(!c.is_valid(i));
         }
     }
-    Ok(ndarray::Array2::from_shape_vec((h, w), data)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?
-        .into_pyarray(py)
-        .into_any())
+    Ok(crate::numpy_array::matrix_from_vec(py, data, h, w)?.into_any())
 }
 
 /// Guard a `fill_into` destination's shape against the expected `(h, w)`.
@@ -598,12 +595,9 @@ impl PyDataFrame {
             )
         });
         if all_numeric {
-            crate::numpy_export::admit_shape(&[df.height(), cols.len()], std::mem::size_of::<f64>())?;
+            crate::numpy_array::admit_shape(&[df.height(), cols.len()], std::mem::size_of::<f64>())?;
             let (data, h, w) = df.to_row_major_f64().map_err(pyerr)?;
-            let arr = ndarray::Array2::from_shape_vec((h, w), data)
-                .map_err(|e| PyValueError::new_err(e.to_string()))?
-                .into_pyarray(py)
-                .into_any();
+            let arr = crate::numpy_array::matrix_from_vec(py, data, h, w)?.into_any();
             return fill_na_2d(arr, mask, nv);
         }
         // A datetime-only frame -> a 2-D `datetime64[ns]` built DIRECTLY from the
@@ -611,11 +605,9 @@ impl PyDataFrame {
         // each cell into a Python `Timestamp` then let NumPy re-coerce it, which
         // truncated ns and failed outright on a NaT cell.
         if cols.iter().all(|c| matches!(c.view(), ColumnView::Datetime(_))) {
-            crate::numpy_export::admit_shape(&[df.height(), cols.len()], std::mem::size_of::<i64>())?;
+            crate::numpy_array::admit_shape(&[df.height(), cols.len()], std::mem::size_of::<i64>())?;
             let (data, h, w) = df.to_row_major_i64();
-            let arr = ndarray::Array2::from_shape_vec((h, w), data)
-                .map_err(|e| PyValueError::new_err(e.to_string()))?
-                .into_pyarray(py)
+            let arr = crate::numpy_array::matrix_from_vec(py, data, h, w)?
                 .call_method1("astype", ("datetime64[ns]",))?;
             return fill_na_2d(arr, mask, nv);
         }
