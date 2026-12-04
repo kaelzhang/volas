@@ -79,16 +79,30 @@ impl PyDataFrame {
                     (cols.clone(), values)
                 }
             };
-            let vcols = crate::frame_input::materialize_columns(
-                &raw_values,
-                index,
-                |v| crate::frame_input::inspect_pyany_column(v),
-                |v| pyany_to_column(v),
+            let cast_target = dtype.map(CastTarget::parse).transpose()?;
+            let col_plans = raw_values
+                .iter()
+                .map(crate::frame_input::PyColumnPlan::inspect)
+                .collect::<PyResult<Vec<_>>>()?;
+            let index_plan = index.map(crate::frame_input::PyColumnPlan::inspect).transpose()?;
+            let (vcols, used) = crate::frame_input::materialize_plans(
+                col_plans,
+                index_plan.as_ref(),
+                cast_target.map(CastTarget::target_dtype),
             )?;
             // Fresh columns have no source to stage: the frame is built once, in
             // the place it is returned in.
             let df = DataFrame::new(names, vcols, None).map_err(pyerr)?;
-            return Self::assemble(df, None, index, dtype, time_frame, cumulators, bounds);
+            return Self::assemble_planned(
+                df,
+                None,
+                index.zip(index_plan),
+                cast_target,
+                used,
+                time_frame,
+                cumulators,
+                bounds,
+            );
         };
         if let Some(cols) = columns {
             // Only projection can write to the source cache. Take a shared-buffer
@@ -375,6 +389,33 @@ impl PyDataFrame {
         cumulators: Option<&Bound<'_, PyDict>>,
         bounds: Option<crate::frame_bounded::Bounds>,
     ) -> PyResult<Self> {
+        let index_plan = index.map(crate::frame_input::PyColumnPlan::inspect).transpose()?;
+        let cast_target = dtype.map(CastTarget::parse).transpose()?;
+        Self::assemble_planned(
+            df,
+            tf,
+            index.zip(index_plan),
+            cast_target,
+            0,
+            time_frame,
+            cumulators,
+            bounds,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble_planned(
+        df: DataFrame,
+        tf: Option<Box<TfState>>,
+        index: Option<(&Bound<'_, PyAny>, crate::frame_input::PyColumnPlan<'_>)>,
+        cast_target: Option<CastTarget>,
+        mut used_bytes: u128,
+        time_frame: Option<&Bound<'_, PyAny>>,
+        cumulators: Option<&Bound<'_, PyDict>>,
+        bounds: Option<crate::frame_bounded::Bounds>,
+    ) -> PyResult<Self> {
+        use crate::frame_input::ColumnPlan;
+        let has_index = index.is_some();
         // an explicit `index=` attaches row labels at construction (pandas
         // `DataFrame(data, index=...)`): a list / array of int64, str or datetime labels,
         // keyed like set_index keys them (a re-sent row replaces the one before; any
@@ -382,8 +423,14 @@ impl PyDataFrame {
         // zone.
         let df = match index {
             None => df,
-            Some(ix) => {
-                let col = pyany_to_column(ix)?;
+            Some((ix, plan)) => {
+                let eb = plan.budget();
+                volas_core::admit_bytes(eb.rows, used_bytes.saturating_add(eb.peak), "frame input bytes")
+                    .map_err(pyerr)?;
+                let col = plan.build()?;
+                if !eb.borrowed {
+                    used_bytes = used_bytes.saturating_add(col.storage_bytes());
+                }
                 let tz = crate::convert::labels_zone(ix)?.unwrap_or(Tz::Naive);
                 if df.width() == 0 && df.height() == 0 {
                     // a frame of no columns is as tall as its index (pandas
@@ -396,14 +443,13 @@ impl PyDataFrame {
             }
         };
         // `dtype=` casts every column through the same dtype and admission owner as `astype`.
-        let df = match dtype {
+        let df = match cast_target {
             None => df,
-            Some(dt_str) => {
-                let target = CastTarget::parse(dt_str)?;
+            Some(target) => {
                 // a new series: its data columns cast (a cached one is not carried)
                 let mut out = df.select(&df.data_names()).map_err(pyerr)?;
                 let targets: Vec<(usize, CastTarget)> = (0..out.width()).map(|pos| (pos, target)).collect();
-                Self::cast_columns(&mut out, &targets)?;
+                Self::cast_columns_with_used(&mut out, &targets, used_bytes)?;
                 out
             }
         };
@@ -425,7 +471,7 @@ impl PyDataFrame {
         // new rows, the last one the forming bar, checked as the `time_frame` argument
         // checks its seed.
         let tf = match tf {
-            Some(mut t) if index.is_some() || dtype.is_some() => {
+            Some(mut t) if has_index || cast_target.is_some() => {
                 *t = t.reseeded(&df)?;
                 Some(t)
             }

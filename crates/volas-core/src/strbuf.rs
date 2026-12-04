@@ -341,24 +341,29 @@ impl StrBuffer {
     /// The data is shortened last, so the end it gives back to other views is never
     /// one this rewrite still has to win.
     pub fn set_last(&mut self, s: &str) {
+        if let Err(error) = self.try_set_last(s) {
+            panic!("{error}");
+        }
+    }
+
+    /// Fallible form of [`Self::set_last`]: returns an error instead of panicking if
+    /// reserving copy-on-write or payload growth fails.
+    pub fn try_set_last(&mut self, s: &str) -> Result<()> {
         let n = self.len();
         if n == 0 {
-            return;
+            return Ok(());
         }
         let start = self.offsets.as_slice()[n - 1] as usize;
         let (kept, grown) = s.as_bytes().split_at(s.len().min(self.data.len() - start));
-        if let Err(error) = self.offsets.try_reserve_from(n, 0) {
-            panic!("{error}");
-        }
-        if let Err(error) = self.data.try_reserve_from(start, grown.len()) {
-            panic!("{error}");
-        }
+        self.offsets.try_reserve_from(n, 0)?;
+        self.data.try_reserve_from(start, grown.len())?;
         if !grown.is_empty() {
             self.data.extend_from_slice(grown);
         }
         self.data.tail_mut(start)[..kept.len()].copy_from_slice(kept);
         self.data.truncate(start + s.len());
         self.offsets.put(n, (start + s.len()) as i64);
+        Ok(())
     }
 }
 

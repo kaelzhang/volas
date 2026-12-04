@@ -86,6 +86,9 @@ impl Column {
         if kept.iter().any(|&i| i >= self.len()) {
             return Err(VolasError::Value("aggregation row is outside the column".into()));
         }
+        if matches!(self.data, ColumnData::Str(..)) {
+            return self.endpoint_columns(op, std::iter::once(kept), 0, 0, false);
+        }
         let mut out = self.take(&[*first])?;
         out.reduce_into(0, op, self, kept.iter().copied())?;
         Ok(out)
@@ -187,11 +190,24 @@ impl Column {
                 let (values, valid, _) = endpoint_values(op, groups, s, |r| v.is_valid(r), |x| x, spare)?;
                 Column::bool_masked(values, valid)
             }
-            Column { data: ColumnData::Str(_, v) } => {
-                let (positions, valid) = endpoint_groups(op, groups, |r| v.is_valid(r));
-                let mut out = self.take_with_spare(&positions, spare, bytes)?;
-                if let Column { data: ColumnData::Str(_, v) } = &mut out { *v = valid; }
-                out
+            Column { data: ColumnData::Str(b, v) } => {
+                let n = groups.len();
+                let mut valid = Validity::default();
+                let mut positions = Vec::with_capacity(n);
+                let mut data_size = 0u128;
+                for (i, rows) in groups.enumerate() {
+                    let first = rows[0];
+                    let (present, last) = endpoint_scan(first, rows[1..].iter().copied(), |r| v.is_valid(r));
+                    valid.set_in_bounds(i, n, present);
+                    if present {
+                        let pos = if op == CombineOp::Replace { last } else { first };
+                        data_size = data_size.saturating_add(b.get(pos).len() as u128);
+                        positions.push(Some(pos));
+                    } else {
+                        positions.push(None);
+                    }
+                }
+                Column::str_gather_optional(b, &positions, valid, data_size, spare, bytes)?
             }
         })
     }
@@ -462,8 +478,12 @@ impl Column {
             Column { data: ColumnData::F64(a) } => a.set(row, f64::NAN),
             Column { data: ColumnData::F32(a) } => a.set(row, f32::NAN),
             Column { data: ColumnData::Datetime(a) } => a.put(row, i64::MIN),
-            Column { data: ColumnData::Str(_, _) } if row + 1 != n => return Err(str_not_last(row, n)),
-            Column { data: ColumnData::Bool(_, v) } | Column { data: ColumnData::I64(_, v) } | Column { data: ColumnData::I32(_, v) } | Column { data: ColumnData::Str(_, v) } => {
+            Column { data: ColumnData::Str(buf, v) } => {
+                if row + 1 != n { return Err(str_not_last(row, n)); }
+                buf.try_set_last("")?;
+                v.set_in_bounds(row, n, false);
+            }
+            Column { data: ColumnData::Bool(_, v) } | Column { data: ColumnData::I64(_, v) } | Column { data: ColumnData::I32(_, v) } => {
                 v.set_in_bounds(row, n, false)
             }
         }
@@ -489,18 +509,6 @@ impl Column {
             self.combine_at(row, op, &cell, 0)
         }
     }
-}
-
-fn endpoint_groups<'a>(op: CombineOp, groups: impl ExactSizeIterator<Item = &'a [usize]>, present: impl Fn(usize) -> bool) -> (Vec<usize>, Validity) {
-    let n = groups.len();
-    let mut valid = Validity::default();
-    let positions = groups.enumerate().map(|(i, rows)| {
-        let first = rows[0];
-        let (present, last) = endpoint_scan(first, rows[1..].iter().copied(), &present);
-        valid.set_in_bounds(i, n, present);
-        endpoint_position(op, first, last, present)
-    }).collect();
-    (positions, valid)
 }
 
 fn int_groups<'a, T: crate::buffer::Element + Copy + Into<i64> + TryFrom<i64>>(
@@ -547,7 +555,7 @@ fn endpoint_position(op: CombineOp, first: usize, last: usize, present: bool) ->
 
 /// Whether every row (`first` then `rest`) is present, and the last row.
 #[inline]
-fn endpoint_scan(first: usize, rest: impl Iterator<Item = usize>, valid: impl Fn(usize) -> bool) -> (bool, usize) {
+pub(super) fn endpoint_scan(first: usize, rest: impl Iterator<Item = usize>, valid: impl Fn(usize) -> bool) -> (bool, usize) {
     let mut present = valid(first);
     let mut last = first;
     for r in rest {
@@ -813,18 +821,19 @@ fn fold_overflow(dtype: DType) -> VolasError {
     crate::numeric::overflow(dtype, "a time-frame fold")
 }
 
+/// Keep the normal Vec growth minimum for a buffer that will continue appending.
+pub(super) fn reserved_capacity<T>(len: usize, spare: usize) -> usize {
+    let capacity = len.saturating_add(spare);
+    if spare == 0 { capacity } else { capacity.max(if std::mem::size_of::<T>() == 1 { 8 } else { 4 }) }
+}
+
 /// Reserve exact capacity for `len + spare` elements (keeping the normal Vec growth
 /// minimum when `spare > 0`), admitting host physical memory and failing cleanly.
 fn reserve_with_spare<T>(len: usize, spare: usize, storage: &'static str) -> Result<Vec<T>> {
-    let capacity = len
+    let _ = len
         .checked_add(spare)
         .ok_or_else(|| crate::capacity::reservation_error(len, storage))?;
-    let capacity = if spare == 0 {
-        capacity
-    } else {
-        capacity.max(if std::mem::size_of::<T>() == 1 { 8 } else { 4 })
-    };
-    crate::reserve_rows(capacity, storage)
+    crate::reserve_rows(reserved_capacity::<T>(len, spare), storage)
 }
 
 /// Materialize an exact-length iterator once, retaining spare append capacity.

@@ -55,9 +55,20 @@ fn single_period_aggregate_and_period_aggregate_admit_total_bytes() {
     let over_cols = (host_memory() as usize) / cell_len + 2;
     let spec = AggSpec::from_assignments(Agg::Last, [("txt_0".to_string(), Agg::First)]);
 
-    // Direct aggregate_period on shared wide string columns refuses before reducing.
-    let single = shared_str_dt_frame(vec![0, 500_000_000], cell_len, over_cols, true);
+    // Direct aggregate_period on present shared wide string columns refuses before reducing.
+    let single = shared_str_dt_frame(vec![0, 500_000_000], cell_len, over_cols, false);
     assert!(matches!(aggregate_period(&single, &spec, TimeFrame::Sec1, &Tz::Utc), Err(VolasError::Memory(_))));
+
+    // When a period contains a missing cell, endpoint reduction writes empty "" placeholders
+    // rather than copying hidden backing payloads, so it succeeds with zero leaked bytes.
+    let single_missing = shared_str_dt_frame(vec![0, 500_000_000], cell_len, over_cols, true);
+    let out_missing = aggregate_period(&single_missing, &spec, TimeFrame::Sec1, &Tz::Utc).unwrap();
+    assert!(!out_missing.columns()[0].is_valid(0));
+    if let volas_core::ColumnView::Str(buf, _) = out_missing.columns()[0].view() {
+        assert_eq!(buf.buffers().1.as_slice(), b"");
+    } else {
+        panic!("expected string column");
+    }
 
     // PeriodAggregate::new materializes both current and before_last (2x 1-row):
     // 1x (~0.65x RAM) fits alone, 2x (~1.30x RAM) exceeds physical memory.
@@ -91,4 +102,48 @@ fn append_one_rollover_and_raw_fine_input_dedup_admit_total_bytes() {
     let next_idx = Index::new(None, IndexKind::Datetime(vec![SEC].into(), Tz::Utc)).unwrap();
     let next = DataFrame::new(names, vec![next_col; over_cols], Some(next_idx)).unwrap();
     assert!(matches!(cum.append(&next), Err(VolasError::Memory(_))));
+
+    // Rollover where slice(0, 1) (~0.60x RAM) fits alone, but slice + PeriodAggregate::from_bar (~1.20x RAM) exceeds RAM.
+    let half_cols = ((host_memory() as f64 * 0.60) as usize) / cell_len;
+    let half_names: Vec<String> = (0..half_cols).map(|i| format!("txt_{i}")).collect();
+    let seed_half = DataFrame::new(
+        half_names.clone(),
+        vec![Column::str(vec![String::new()]); half_cols],
+        Some(Index::new(None, IndexKind::Datetime(vec![0].into(), Tz::Utc)).unwrap()),
+    ).unwrap();
+    let mut cum_half = Cumulator::from_frame(&seed_half, TimeFrame::Sec1, AggSpec::from_assignments(Agg::Last, [])).unwrap();
+    let next_half = DataFrame::new(
+        half_names,
+        vec![Column::str(vec!["n".repeat(cell_len)]); half_cols],
+        Some(Index::new(None, IndexKind::Datetime(vec![SEC].into(), Tz::Utc)).unwrap()),
+    ).unwrap();
+    assert!(matches!(cum_half.append(&next_half), Err(VolasError::Memory(_))));
+}
+
+#[test]
+fn append_inner_jointly_admits_open_slice_and_period_aggregate_and_propagates_memory() {
+    let cell_len = 16_000_000;
+    let spec = AggSpec::from_assignments(Agg::Last, []);
+
+    // Single period [16M, "b"] across ~0.60x RAM columns: open slice (~0.60x) + before_last (~0.63x) > RAM.
+    let cols60 = ((host_memory() as f64 * 0.60) as usize) / cell_len;
+    let col = Column::str(vec!["a".repeat(cell_len), "b".into()]);
+    let names: Vec<String> = (0..cols60).map(|i| format!("txt_{i}")).collect();
+    let single_period = DataFrame::new(
+        names,
+        vec![col; cols60],
+        Some(Index::new(None, IndexKind::Datetime(vec![0, 500_000_000].into(), Tz::Utc)).unwrap()),
+    ).unwrap();
+    assert!(matches!(Cumulator::from_frame(&single_period, TimeFrame::Sec1, spec.clone()), Err(VolasError::Memory(_))));
+
+    // Multi-period ["x", 16M, 16M] across ~0.30x RAM columns: closing+open (~0.90x) fits, + PeriodAggregate (~0.63x) > RAM.
+    let cols30 = ((host_memory() as f64 * 0.30) as usize) / cell_len;
+    let col3 = Column::str(vec!["x".into(), "a".repeat(cell_len), "a".repeat(cell_len)]);
+    let names3: Vec<String> = (0..cols30).map(|i| format!("txt_{i}")).collect();
+    let multi_period = DataFrame::new(
+        names3,
+        vec![col3; cols30],
+        Some(Index::new(None, IndexKind::Datetime(vec![0, SEC, SEC + 500_000_000].into(), Tz::Utc)).unwrap()),
+    ).unwrap();
+    assert!(matches!(cumulate(&multi_period, TimeFrame::Sec1, &spec), Err(VolasError::Memory(_))));
 }

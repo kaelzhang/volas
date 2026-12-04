@@ -294,14 +294,15 @@ fn pickle_column_bytes(column: &Column) -> u128 {
     column.storage_bytes().saturating_add(valid)
 }
 
+fn pickle_index_bytes(index: &Index, height: usize) -> u128 {
+    if index.range_parameters().is_some() { 0 } else { index.slice_bytes(0, height) }
+}
+
 fn pickle_frame_bytes(frame: &DataFrame) -> u128 {
     let cols = volas_core::sum_column_bytes(frame.columns(), pickle_column_bytes);
-    let idx = if frame.index().range_parameters().is_some() {
-        0
-    } else {
-        frame.index().slice_bytes(0, frame.height())
-    };
-    cols.saturating_add(idx)
+    let idx = pickle_index_bytes(frame.index(), frame.height());
+    let names: u128 = frame.names().iter().map(|n| n.len() as u128).sum();
+    cols.saturating_add(idx).saturating_add(names)
 }
 
 fn admit_pickle_state(
@@ -639,6 +640,9 @@ impl PySeries {
 
     /// `pickle` support: the name, the values in their dtype and the index.
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyDict>,))> {
+        let bytes = pickle_column_bytes(self.inner.data())
+            .saturating_add(pickle_index_bytes(self.inner.index(), self.inner.len()));
+        volas_core::admit_bytes(self.inner.len(), bytes, "pickle state bytes").map_err(pyerr)?;
         let state = state_of(py, "Series")?;
         state.set_item("name", self.inner.name())?;
         state.set_item("column", column_state(py, self.inner.data())?)?;
@@ -662,6 +666,8 @@ impl PyRow {
 
     /// `pickle` support: the row's label and its typed cells.
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyDict>,))> {
+        volas_core::admit_bytes(self.inner.height(), pickle_frame_bytes(&self.inner), "pickle state bytes")
+            .map_err(pyerr)?;
         let state = state_of(py, "Row")?;
         frame_state(&state, &self.inner)?;
         reduced(state)

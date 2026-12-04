@@ -2,13 +2,19 @@
 //! (`to_pandas`), and a `pandas.DataFrame` as a volas frame (`from_pandas`). pandas is
 //! imported lazily by the callers, so volas stays pandas-free at import.
 
+use numpy::{PyArrayDescr, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::conversion::FromPyObjectOwned;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
-use volas_core::{Column, ColumnView, DataFrame, Index, Tz, Validity};
+use volas_core::{Column, ColumnView, DType, DataFrame, Index, Series, Tz, Validity};
 
 use crate::coerce::{expect_list, list_to_column, missing_flags};
+use crate::frame_input::{
+    materialize_plans, numpy_kind_bytes, numpy_kind_dtype, object_array_min_bytes, ColumnBudget,
+    ColumnPlan,
+};
+use crate::masked_array::{read_masked_arrays, MaskedLayout};
 use crate::sequence::{admit_cells, declared_cells, masked_str_column_from_list, LIST_SLOT};
 #[allow(unused_imports)]
 use crate::*;
@@ -99,11 +105,23 @@ fn pandas_export_column_bytes(col: &Column, nullable: bool) -> u128 {
     }
 }
 
+fn pandas_export_index_bytes(index: &Index, height: usize) -> u128 {
+    if index.range_parameters().is_some() { 0 } else { index.slice_bytes(0, height) }
+}
+
 /// Admit cumulative bytes of exporting every column and index of `df` to pandas.
 pub(crate) fn admit_to_pandas(df: &DataFrame, nullable: bool) -> PyResult<()> {
     let h = df.height();
     let col_bytes = volas_core::sum_column_bytes(df.columns(), |c| pandas_export_column_bytes(c, nullable));
-    let idx_bytes = if df.index().range_parameters().is_some() { 0 } else { df.index().slice_bytes(0, h) };
+    let idx_bytes = pandas_export_index_bytes(df.index(), h);
+    volas_core::admit_bytes(h, col_bytes.saturating_add(idx_bytes), "pandas export bytes").map_err(pyerr)
+}
+
+/// Admit cumulative bytes of exporting a `Series` and its index to pandas.
+pub(crate) fn admit_series_to_pandas(series: &Series, nullable: bool) -> PyResult<()> {
+    let h = series.len();
+    let col_bytes = pandas_export_column_bytes(series.data(), nullable);
+    let idx_bytes = pandas_export_index_bytes(series.index(), h);
     volas_core::admit_bytes(h, col_bytes.saturating_add(idx_bytes), "pandas export bytes").map_err(pyerr)
 }
 
@@ -151,7 +169,7 @@ pub(crate) fn index_to_pandas<'py>(
 /// pandas is imported lazily here, so volas stays pandas-free at import.
 pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
     let pd = py.import("pandas")?;
-    let types = pd.getattr("api")?.getattr("types")?;
+    let ctx = PandasInspectCtx::new(&pd)?;
 
     let mut seen = std::collections::HashSet::new();
     let mut labels = Vec::new();
@@ -168,17 +186,15 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>) -> PyRes
     let idx = pdf.getattr("index")?;
     let is_range = idx.is_instance(&pd.getattr("RangeIndex")?)?;
     let mut names = Vec::with_capacity(labels.len());
-    let mut series_list = Vec::with_capacity(labels.len());
+    let mut col_plans = Vec::with_capacity(labels.len());
     for (c, name) in labels {
-        series_list.push(pdf.get_item(&c)?);
+        let series = pdf.get_item(&c)?;
+        col_plans.push(PandasColumnPlan::inspect(&ctx, &series)?);
         names.push(name);
     }
-    let cols = crate::frame_input::materialize_columns(
-        &series_list,
-        (!is_range).then_some(&idx),
-        |s| crate::frame_input::inspect_pandas_series(&types, s),
-        |s| pandas_series_to_column(&types, s),
-    )?;
+    let index_plan = if is_range { None } else { Some(PandasColumnPlan::inspect(&ctx, &idx)?) };
+    let datetime_index = matches!(index_plan, Some(PandasColumnPlan::Datetime { .. }));
+    let (cols, used) = materialize_plans(col_plans, index_plan.as_ref(), None)?;
 
     // The index is built as an index directly — never routed through the column
     // namespace, where it would collide with (and replace) a same-named column. An
@@ -187,26 +203,24 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>) -> PyRes
         let n = idx.getattr("name")?;
         if n.is_none() { None } else { Some(n.str()?.to_string()) }
     };
-    let datetime_index = types
-        .call_method1("is_datetime64_any_dtype", (idx.getattr("dtype")?,))?
-        .extract::<bool>()?;
-    let index = if is_range {
-        let len = idx.len()?;
-        let first = idx.getattr("start")?.extract::<i64>()?;
-        let step = idx.getattr("step")?.extract::<i128>()?;
-        if (first, step) == (0, 1) {
-            Index::positional(len).map_err(pyerr)?.with_name(idx_name)
-        } else {
-            Index::integer_range(idx_name, first, step, len).map_err(pyerr)?
+    let index = match index_plan {
+        None => {
+            let len = idx.len()?;
+            let first = idx.getattr("start")?.extract::<i64>()?;
+            let step = idx.getattr("step")?.extract::<i128>()?;
+            if (first, step) == (0, 1) {
+                Index::positional(len).map_err(pyerr)?.with_name(idx_name)
+            } else {
+                Index::integer_range(idx_name, first, step, len).map_err(pyerr)?
+            }
         }
-    } else {
-        let instants = if datetime_index {
-            // Read UTC instants in their native unit; coercion scales to ns, checked.
-            idx.getattr("values")?
-        } else {
-            idx.call_method0("to_numpy")?
-        };
-        Index::from_column(&pyany_to_column(&instants)?).map_err(pyerr)?.with_name(idx_name)
+        Some(plan) => {
+            let eb = plan.budget();
+            volas_core::admit_bytes(eb.rows, used.saturating_add(eb.peak), "frame input bytes")
+                .map_err(pyerr)?;
+            let col = plan.build()?;
+            Index::from_column(&col).map_err(pyerr)?.with_name(idx_name)
+        }
     };
     // Index construction validates labels; keep the named default RangeIndex too.
     let mut inner = DataFrame::new(names, cols, Some(index)).map_err(pyerr)?;
@@ -220,6 +234,259 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>) -> PyRes
         }
     }
     PyDataFrame::plain(inner)
+}
+
+/// Lazily resolved pandas type-inspection handles, borrowed across all columns of one
+/// `from_pandas` call.
+struct PandasInspectCtx<'py> {
+    types: Bound<'py, PyAny>,
+    base_masked_cls: Bound<'py, PyAny>,
+    sparse_dtype_cls: Bound<'py, PyAny>,
+}
+
+impl<'py> PandasInspectCtx<'py> {
+    fn new(pd: &Bound<'py, PyModule>) -> PyResult<Self> {
+        let types = pd.getattr("api")?.getattr("types")?;
+        let base_masked_cls = pd
+            .getattr("core")?
+            .getattr("arrays")?
+            .getattr("masked")?
+            .getattr("BaseMaskedArray")?;
+        let sparse_dtype_cls = pd.getattr("SparseDtype")?;
+        Ok(Self { types, base_masked_cls, sparse_dtype_cls })
+    }
+}
+
+/// Resolve the underlying NumPy `dtype` descriptor of an extension pandas dtype
+/// without assuming `.numpy_dtype` exists (handles `SparseDtype.subtype` and
+/// `CategoricalDtype.categories.dtype` as well).
+fn resolve_numpy_descr<'py>(dtype: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyArrayDescr>>> {
+    for attr in ["numpy_dtype", "subtype"] {
+        if let Some(d) = dtype.getattr_opt(attr)?.and_then(|d| d.cast_into::<PyArrayDescr>().ok()) {
+            return Ok(Some(d));
+        }
+    }
+    Ok(dtype
+        .getattr_opt("categories")?
+        .and_then(|c| c.getattr_opt("dtype").ok().flatten())
+        .and_then(|d| d.cast_into::<PyArrayDescr>().ok()))
+}
+
+#[derive(Clone, Copy)]
+enum MaskedListKind {
+    I32,
+    I64,
+    Bool,
+    Str,
+}
+
+impl MaskedListKind {
+    fn dtype(self) -> DType {
+        match self {
+            Self::I32 => DType::I32,
+            Self::I64 => DType::I64,
+            Self::Bool => DType::Bool,
+            Self::Str => DType::Utf8,
+        }
+    }
+
+    fn retained_bytes(self, len: usize) -> u128 {
+        let n = len as u128;
+        let valid = len.div_ceil(8) as u128;
+        match self {
+            Self::I32 => n.saturating_mul(4).saturating_add(valid),
+            Self::I64 => n.saturating_mul(8).saturating_add(valid),
+            Self::Bool => n.saturating_add(valid),
+            Self::Str => n.saturating_add(1).saturating_mul(8).saturating_add(valid),
+        }
+    }
+}
+
+/// Single plan for one `pandas.Series` or non-Range `pandas.Index`: inspected once,
+/// admitted before any expansion (`isna()`, `to_numpy()`, `tolist()`), and materialized
+/// directly along the planned branch.
+enum PandasColumnPlan<'py> {
+    Datetime {
+        obj: Bound<'py, PyAny>,
+        budget: ColumnBudget,
+    },
+    BaseMasked {
+        data: Bound<'py, PyUntypedArray>,
+        mask: Bound<'py, PyUntypedArray>,
+        layout: MaskedLayout,
+        budget: ColumnBudget,
+    },
+    MaskedList {
+        obj: Bound<'py, PyAny>,
+        declared: Option<usize>,
+        kind: MaskedListKind,
+        budget: ColumnBudget,
+    },
+    ObjectList {
+        obj: Bound<'py, PyAny>,
+        declared: Option<usize>,
+        budget: ColumnBudget,
+    },
+    ToNumpy {
+        obj: Bound<'py, PyAny>,
+        budget: ColumnBudget,
+    },
+}
+
+impl<'py> PandasColumnPlan<'py> {
+    fn inspect(ctx: &PandasInspectCtx<'py>, obj: &Bound<'py, PyAny>) -> PyResult<Self> {
+        let declared = declared_cells(obj)?;
+        let len = declared.unwrap_or(0);
+        let n = len as u128;
+        let dtype = obj.getattr("dtype")?;
+
+        // 1. datetime (naive or tz-aware) -> UTC instants via `.values`.
+        if ctx.types.call_method1("is_datetime64_any_dtype", (&dtype,))?.extract::<bool>()? {
+            let bytes = n.saturating_mul(8);
+            let budget = ColumnBudget::owned(len, bytes, bytes, Some(DType::Datetime));
+            return Ok(Self::Datetime { obj: obj.clone(), budget });
+        }
+
+        // 2. Extension dtypes (`Int*`, `UInt*`, `Float*`, `boolean`, `string`, `Sparse`,
+        //    `Categorical`, `ArrowDtype`, or nullable test doubles).
+        if ctx.types.call_method1("is_extension_array_dtype", (&dtype,))?.extract::<bool>()? {
+            if let Some(arr) = obj.getattr_opt("array")? {
+                if arr.is_instance(&ctx.base_masked_cls)? {
+                    let data = arr.getattr("_data")?.cast_into::<PyUntypedArray>()?;
+                    let mask = arr.getattr("_mask")?.cast_into::<PyUntypedArray>()?;
+                    let d = data.dtype();
+                    let layout = MaskedLayout::from_dtype(d.kind(), d.itemsize());
+                    let dlen = data.len();
+                    let retained = layout.retained_bytes(dlen);
+                    let budget = ColumnBudget::owned(dlen, retained, retained, layout.output_dtype());
+                    return Ok(Self::BaseMasked { data, mask, layout, budget });
+                }
+            }
+
+            let is_sparse = dtype.is_instance(&ctx.sparse_dtype_cls)?;
+            if !is_sparse {
+                let is_int = ctx.types.call_method1("is_integer_dtype", (&dtype,))?.extract::<bool>()?;
+                let is_bool = ctx.types.call_method1("is_bool_dtype", (&dtype,))?.extract::<bool>()?;
+                let is_str = ctx.types.call_method1("is_string_dtype", (&dtype,))?.extract::<bool>()?;
+                if is_int || is_bool || is_str {
+                    let kind = if is_int {
+                        let is_i32 = resolve_numpy_descr(&dtype)?
+                            .is_some_and(|d| d.kind() == b'i' && d.itemsize() == 4);
+                        if is_i32 { MaskedListKind::I32 } else { MaskedListKind::I64 }
+                    } else if is_bool {
+                        MaskedListKind::Bool
+                    } else {
+                        MaskedListKind::Str
+                    };
+                    let retained = kind.retained_bytes(len);
+                    // isna().to_numpy() (n) + missing_flags Vec<bool> (n) + tolist() (LIST_SLOT*n) + column
+                    let peak = n
+                        .saturating_mul(2u128.saturating_add(LIST_SLOT as u128))
+                        .saturating_add(retained);
+                    let budget = ColumnBudget::owned(len, peak, retained, Some(kind.dtype()));
+                    return Ok(Self::MaskedList { obj: obj.clone(), declared, kind, budget });
+                }
+            }
+
+            // Sparse, Categorical, ArrowDtype(float), or any other extension dtype ->
+            // `to_numpy()` allocates a dense NumPy array alongside the output column.
+            // Note: pandas `SparseArray.to_numpy()` widens narrow/i32 integer subtypes
+            // to `int64`, so integer subtypes allocate 8 B/elem in both buffers.
+            let (src_bytes, retained, out_dt) = match resolve_numpy_descr(&dtype)? {
+                Some(descr) => {
+                    let widen_sparse_int = is_sparse && matches!(descr.kind(), b'i' | b'u');
+                    let src_width = if widen_sparse_int { 8 } else { descr.itemsize().max(1) };
+                    let src = n.saturating_mul(src_width as u128);
+                    let (ret, out_dt) = if widen_sparse_int {
+                        (n.saturating_mul(8), Some(DType::I64))
+                    } else if descr.kind() == b'O' {
+                        (n.saturating_mul(LIST_SLOT as u128), None)
+                    } else {
+                        (
+                            numpy_kind_bytes(descr.kind(), descr.itemsize(), len),
+                            numpy_kind_dtype(descr.kind(), descr.itemsize()),
+                        )
+                    };
+                    (src, ret, out_dt)
+                }
+                None => (n.saturating_mul(8), n.saturating_mul(8), None),
+            };
+            let peak = src_bytes.saturating_add(retained);
+            let budget = ColumnBudget::owned(len, peak, retained, out_dt);
+            return Ok(Self::ToNumpy { obj: obj.clone(), budget });
+        }
+
+        // 3. Plain `object` dtype -> `tolist()` + `list_to_column`.
+        let descr = dtype.cast::<PyArrayDescr>()?;
+        if descr.kind() == b'O' {
+            let retained = if len > 0 {
+                match obj.getattr_opt("values")?.and_then(|v| v.cast_into::<PyUntypedArray>().ok()) {
+                    Some(array) => object_array_min_bytes(&array, len)?,
+                    None => n,
+                }
+            } else {
+                0
+            };
+            let peak = n.saturating_mul(LIST_SLOT as u128).saturating_add(retained);
+            let budget = ColumnBudget::owned(len, peak, retained, None);
+            return Ok(Self::ObjectList { obj: obj.clone(), declared, budget });
+        }
+
+        // 4. Native NumPy dtype -> zero-copy `to_numpy()` + typed column conversion.
+        let retained = numpy_kind_bytes(descr.kind(), descr.itemsize(), len);
+        let budget = ColumnBudget::owned(
+            len,
+            retained,
+            retained,
+            numpy_kind_dtype(descr.kind(), descr.itemsize()),
+        );
+        Ok(Self::ToNumpy { obj: obj.clone(), budget })
+    }
+}
+
+impl ColumnPlan for PandasColumnPlan<'_> {
+    fn budget(&self) -> ColumnBudget {
+        match self {
+            Self::Datetime { budget, .. }
+            | Self::BaseMasked { budget, .. }
+            | Self::MaskedList { budget, .. }
+            | Self::ObjectList { budget, .. }
+            | Self::ToNumpy { budget, .. } => *budget,
+        }
+    }
+
+    fn admit_single(&self) -> PyResult<()> {
+        match self {
+            Self::Datetime { budget, .. } | Self::ToNumpy { budget, .. } => {
+                volas_core::admit_bytes(budget.rows, budget.peak, "NumPy values").map_err(pyerr)
+            }
+            Self::BaseMasked { budget, .. } => {
+                volas_core::admit_bytes(budget.rows, budget.peak, "column values").map_err(pyerr)
+            }
+            Self::MaskedList { declared, budget, .. } | Self::ObjectList { declared, budget, .. } => {
+                admit_cells(*declared, LIST_SLOT, "column values")?;
+                if let Some(n) = *declared {
+                    volas_core::admit_bytes(n, budget.peak, "column values").map_err(pyerr)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn build(self) -> PyResult<Column> {
+        self.admit_single()?;
+        match self {
+            Self::Datetime { obj, .. } => pyany_to_column(&obj.getattr("values")?),
+            Self::BaseMasked { data, mask, layout, .. } => read_masked_arrays(&data, &mask, layout),
+            Self::MaskedList { obj, kind, .. } => masked_pandas_column(&obj, kind),
+            Self::ObjectList { obj, .. } => {
+                let raw = obj.call_method0("tolist")?;
+                let list = expect_list(&raw, "pandas object column tolist()")?;
+                list_to_column(list)
+            }
+            Self::ToNumpy { obj, .. } => pyany_to_column(&obj.call_method0("to_numpy")?),
+        }
+    }
 }
 
 /// Extract present items from a pandas `tolist()` `PyList`, writing `filler` at masked
@@ -238,69 +505,25 @@ fn masked_list_items<'py, T: FromPyObjectOwned<'py> + Copy>(
 }
 
 /// Internal helper for `from_pandas` nullable `Int64` / `Int32` / `boolean` / `string`
-/// columns: builds the typed [`Column`] with its validity bitmap directly, keeping the
-/// declared dtype + `volas.NA` (even when all-NA or empty) without any public tuple channel.
-fn masked_pandas_column(
-    s: &Bound<'_, PyAny>,
-    dtype: &Bound<'_, PyAny>,
-    is_int: bool,
-    is_bool: bool,
-) -> PyResult<Column> {
-    let mask = s.call_method0("isna")?.call_method0("to_numpy")?;
+/// columns that do not expose a `BaseMaskedArray` (e.g. `StringDtype`, `ArrowDtype`, or
+/// test doubles). Callers admit declared length and peak bytes via `PandasColumnPlan`
+/// before entering here.
+fn masked_pandas_column(s: &Bound<'_, PyAny>, kind: MaskedListKind) -> PyResult<Column> {
+    let raw_mask = s.call_method0("isna")?;
+    let mask = if raw_mask.is_instance_of::<PyUntypedArray>() {
+        raw_mask
+    } else {
+        raw_mask.call_method0("to_numpy")?
+    };
     let masked = missing_flags(&mask)?;
-    admit_cells(declared_cells(s)?, LIST_SLOT, "column values")?;
     let raw = s.call_method0("tolist")?;
     let list = expect_list(&raw, "pandas column tolist()")?;
     Column::check_missing_mask(list.len(), &masked).map_err(pyerr)?;
-    let dense = if is_int {
-        let numpy_dtype = dtype.getattr("numpy_dtype")?;
-        let is_i32 = numpy_dtype.getattr("kind")?.extract::<String>()? == "i"
-            && numpy_dtype.getattr("itemsize")?.extract::<usize>()? == 4;
-        if is_i32 {
-            Column::i32(masked_list_items(list, &masked, || 0i32, "int32 values")?)
-        } else {
-            Column::i64(masked_list_items(list, &masked, || 0i64, "int64 values")?)
-        }
-    } else if is_bool {
-        Column::bool(masked_list_items(list, &masked, || false, "bool values")?)
-    } else {
-        return masked_str_column_from_list(list, &masked);
+    let dense = match kind {
+        MaskedListKind::I32 => Column::i32(masked_list_items(list, &masked, || 0i32, "int32 values")?),
+        MaskedListKind::I64 => Column::i64(masked_list_items(list, &masked, || 0i64, "int64 values")?),
+        MaskedListKind::Bool => Column::bool(masked_list_items(list, &masked, || false, "bool values")?),
+        MaskedListKind::Str => return masked_str_column_from_list(list, &masked),
     };
     dense.with_missing_mask(&masked).map_err(pyerr)
-}
-
-/// One pandas column -> a volas [`Column`]: UTC instants for datetimes; direct typed
-/// masked construction for nullable `Int64` / `Int32` / `boolean` / `string` columns;
-/// exact list lowering for `object` columns; otherwise NumPy array coercion.
-fn pandas_series_to_column(
-    types: &Bound<'_, PyAny>,
-    s: &Bound<'_, PyAny>,
-) -> PyResult<Column> {
-    let dtype = s.getattr("dtype")?;
-    // datetime (naive or tz-aware) -> its UTC instants as a NumPy datetime64 array in
-    // the native unit; column coercion scales them to ns, checked (NumPy's own
-    // `datetime64[ns]` cast would wrap an out-of-range coarse value).
-    if types.call_method1("is_datetime64_any_dtype", (&dtype,))?.extract::<bool>()? {
-        return pyany_to_column(&s.getattr("values")?);
-    }
-    // A nullable masked int / boolean / string column -> direct typed masked Column,
-    // inverse of `to_pandas(dtype_backend='numpy_nullable')`.
-    if types.call_method1("is_extension_array_dtype", (&dtype,))?.extract::<bool>()? {
-        let is_int = types.call_method1("is_integer_dtype", (&dtype,))?.extract::<bool>()?;
-        let is_bool = types.call_method1("is_bool_dtype", (&dtype,))?.extract::<bool>()?;
-        let is_str = types.call_method1("is_string_dtype", (&dtype,))?.extract::<bool>()?;
-        if is_int || is_bool || is_str {
-            return masked_pandas_column(s, &dtype, is_int, is_bool);
-        }
-    }
-    // A pandas `object` column of plain strings -> a `str` column (list inference rejects
-    // an object column mixing strings with other values; volas has no `object` dtype).
-    if dtype.getattr("kind")?.extract::<String>()? == "O" {
-        admit_cells(declared_cells(s)?, LIST_SLOT, "column values")?;
-        let raw = s.call_method0("tolist")?;
-        let list = expect_list(&raw, "pandas object column tolist()")?;
-        return list_to_column(list);
-    }
-    // numeric / bool / other native -> a numpy array.
-    pyany_to_column(&s.call_method0("to_numpy")?)
 }

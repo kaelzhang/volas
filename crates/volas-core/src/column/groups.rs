@@ -59,6 +59,14 @@ impl<'a> RowGroups<'a> {
             Groups::Flat(rows, offsets) => source.reduce_groups_with_spare(op, offsets.windows(2).map(|w| &rows[w[0]..w[1]]), spare_rows, spare_bytes),
         }
     }
+
+    /// Exact reserved bytes for [`Self::reduce_with_spare`] on `source`.
+    pub fn reduce_bytes(&self, source: &Column, op: CombineOp, spare_rows: usize, spare_bytes: usize) -> u128 {
+        match self.rows {
+            Groups::Nested(rows) => source.reduce_groups_bytes(op, rows.iter().map(Vec::as_slice), spare_rows, spare_bytes),
+            Groups::Flat(rows, offsets) => source.reduce_groups_bytes(op, offsets.windows(2).map(|w| &rows[w[0]..w[1]]), spare_rows, spare_bytes),
+        }
+    }
 }
 fn validate<'a>(groups: impl Iterator<Item = &'a [usize]>, source_len: usize) -> GroupResult<()> {
     for (i, rows) in groups.enumerate() {
@@ -69,4 +77,61 @@ fn validate<'a>(groups: impl Iterator<Item = &'a [usize]>, source_len: usize) ->
 #[cold]
 fn group_error(i: usize) -> (usize, VolasError) {
     (i, VolasError::Shape("invalid aggregation group or source height".into()))
+}
+
+impl Column {
+    /// Exact reserved bytes for [`Self::reduce_groups_with_spare`] over `groups`.
+    pub(crate) fn reduce_groups_bytes<'a>(
+        &self,
+        op: CombineOp,
+        groups: impl ExactSizeIterator<Item = &'a [usize]>,
+        spare_rows: usize,
+        spare_bytes: usize,
+    ) -> u128 {
+        let count = groups.len();
+        match &self.data {
+            ColumnData::Str(b, v) => {
+                let (mut data_size, mut has_nulls) = (0u128, false);
+                for rows in groups {
+                    let first = rows[0];
+                    let (present, last) = super::fold::endpoint_scan(first, rows[1..].iter().copied(), |r| v.is_valid(r));
+                    if present {
+                        let pos = if op == CombineOp::Replace { last } else { first };
+                        data_size = data_size.saturating_add(b.get(pos).len() as u128);
+                    } else {
+                        has_nulls = true;
+                    }
+                }
+                super::order::str_gather_reserved_bytes(count, data_size, spare_rows, spare_bytes, has_nulls)
+            }
+            _ => self.fixed_reduce_bytes(count, spare_rows),
+        }
+    }
+
+    /// Exact reserved bytes for reducing the contiguous row range `first..=last` into one row.
+    pub fn reduce_range_bytes(&self, op: CombineOp, first: usize, last: usize) -> u128 {
+        match &self.data {
+            ColumnData::Str(b, v) => {
+                let present = (first..=last).all(|r| v.is_valid(r));
+                let data_size = if present {
+                    let pos = if op == CombineOp::Replace { last } else { first };
+                    b.get(pos).len() as u128
+                } else {
+                    0
+                };
+                super::order::str_gather_reserved_bytes(1, data_size, 0, 0, !present)
+            }
+            _ => self.fixed_reduce_bytes(1, 0),
+        }
+    }
+
+    fn fixed_reduce_bytes(&self, count: usize, spare: usize) -> u128 {
+        let reserved = match self.dtype() {
+            DType::Bool => super::fold::reserved_capacity::<bool>(count, spare),
+            _ => super::fold::reserved_capacity::<u64>(count, spare),
+        };
+        let nullable = matches!(self.dtype(), DType::I64 | DType::I32 | DType::Bool);
+        let valid = if nullable && self.has_missing() { count.div_ceil(8) as u128 } else { 0 };
+        crate::dtype_storage_bytes(self.dtype(), reserved).saturating_add(valid)
+    }
 }
