@@ -1,5 +1,6 @@
 from pathlib import Path
 import re
+import subprocess
 
 import numpy as np
 import pytest
@@ -8,6 +9,26 @@ import volas
 
 
 DOCS = Path(__file__).resolve().parents[1] / "docs"
+
+
+def test_shipped_docs_use_current_numeric_paths():
+    root = DOCS.parent
+    # Rust source also carries rustdoc comments and doc attributes.
+    paths = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
+         "*.md", "*.rst", "crates/*.rs"],
+        cwd=root,
+    ).decode().split("\0")
+    removed = re.compile(r"\bvolas_core::(?:float|isa|decimal|fma_dispatch)\b")
+    findings = []
+    for name in sorted(set(paths) - {""}):
+        path = root / name
+        if path.is_file():
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if removed.search(line):
+                    findings.append(f"{name}:{number}: {line.strip()}")
+
+    assert not findings, "Removed numeric API paths:\n" + "\n".join(findings)
 
 
 def test_mode_directive_documents_the_full_window_missing_rule():
