@@ -206,15 +206,15 @@ impl Column {
         Ok(match self {
             Column { data: ColumnData::F64(v) } => Column::f64(shift_fill(v, n, f64::NAN)),
             Column { data: ColumnData::F32(v) } => Column::f32(shift_fill(v, n, f32::NAN)),
-            Column { data: ColumnData::I64(v, _) } => Column::i64_masked(shift_fill(v, n, 0), nulls()),
-            Column { data: ColumnData::I32(v, _) } => Column::i32_masked(shift_fill(v, n, 0), nulls()),
-            Column { data: ColumnData::Bool(v, _) } => Column::bool_masked(shift_fill(v, n, false), nulls()),
+            Column { data: ColumnData::I64(v, _) } => Column::i64_masked(shift_fill(v, n, 0), nulls()?),
+            Column { data: ColumnData::I32(v, _) } => Column::i32_masked(shift_fill(v, n, 0), nulls()?),
+            Column { data: ColumnData::Bool(v, _) } => Column::bool_masked(shift_fill(v, n, false), nulls()?),
             Column { data: ColumnData::Datetime(v) } => Column::datetime(shift_fill(v, n, i64::MIN)),
             Column { data: ColumnData::Str(v, _) } => {
                 // a gap cell holds an empty placeholder, masked by the gap validity
                 let cells = (0..len).map(|i| super::shift_source(i, n, len).map_or("", |s| v.get(s)));
                 let shifted = StrBuffer::try_from_slices(cells)?;
-                Column { data: ColumnData::Str(shifted, nulls()) }
+                Column { data: ColumnData::Str(shifted, nulls()?) }
             }
         })
     }
@@ -323,7 +323,7 @@ impl Column {
             }
             src[i] = last;
         }
-        let validity = Validity::from_valid_iter(len, src.iter().map(|s| s.is_some()));
+        let validity = Validity::from_valid_iter(len, src.iter().map(|s| s.is_some()))?;
         Ok(match self {
             Column { data: ColumnData::F64(v) } => {
                 Column::f64(src.iter().map(|s| s.map_or(f64::NAN, |j| v[j])).collect())
@@ -385,11 +385,11 @@ impl Column {
         match target {
             DType::I64 => Ok(Column::i64_masked(
                 stats::select(cond, &self.as_i64_vec()?, &other.as_i64_vec()?),
-                self.select_nulls(cond, other),
+                self.select_nulls(cond, other)?,
             )),
             DType::I32 => Ok(Column::i32_masked(
                 stats::select(cond, &self.as_i32_vec()?, &other.as_i32_vec()?),
-                self.select_nulls(cond, other),
+                self.select_nulls(cond, other)?,
             )),
             // float targets: each PICKED cell converts losslessly —
             // an int past the float's exact range raises, never rounds; a cell
@@ -407,7 +407,7 @@ impl Column {
                     (0..cond.len())
                         .map(|i| if cond[i] { a[i] } else { b[i] })
                         .collect(),
-                    self.select_nulls(cond, other),
+                    self.select_nulls(cond, other)?,
                 ))
             }
             // str / datetime stay in their dtype (a default `other` of NA keeps the
@@ -415,7 +415,7 @@ impl Column {
             // turned every kept string into NaN.
             DType::Utf8 => {
                 let (a, b) = (self.as_str_buf()?, other.as_str_buf()?);
-                let valid = self.select_nulls(cond, other);
+                let valid = self.select_nulls(cond, other)?;
                 let picked = StrBuffer::try_from_slices((0..cond.len()).map(|i| {
                     if !valid.is_valid(i) {
                         ""
@@ -459,7 +459,7 @@ impl Column {
                 self.dtype()
             )));
         };
-        let valid = Validity::from_valid_iter(n, (0..n).map(|i| !cond[i] || av.is_valid(i)));
+        let valid = Validity::from_valid_iter(n, (0..n).map(|i| !cond[i] || av.is_valid(i)))?;
         let picked = StrBuffer::try_from_slices((0..n).map(|i| {
             if !cond[i] {
                 fill
@@ -477,32 +477,32 @@ impl Column {
     /// masked missing first (so only a value that lands in the result can raise).
     fn picked_as(&self, cond: &[bool], other: &Column, target: DType) -> Result<(Column, Column)> {
         Ok((
-            self.missing_unless(|i| cond[i]).convert_lossless(target)?,
-            other.missing_unless(|i| !cond[i]).convert_lossless(target)?,
+            self.missing_unless(|i| cond[i])?.convert_lossless(target)?,
+            other.missing_unless(|i| !cond[i])?.convert_lossless(target)?,
         ))
     }
 
     /// The column with every cell where `keep(i)` is false made missing, in the
     /// dtype's own representation (`NaN` / `NaT` in-band, else a validity hole).
-    pub(super) fn missing_unless(&self, keep: impl Fn(usize) -> bool) -> Column {
+    pub(super) fn missing_unless(&self, keep: impl Fn(usize) -> bool) -> Result<Column> {
         let n = self.len();
         let and = |val: &Validity| Validity::from_valid_iter(n, (0..n).map(|i| keep(i) && val.is_valid(i)));
-        match self {
+        Ok(match self {
             Column { data: ColumnData::F64(v) } => Column::f64((0..n).map(|i| if keep(i) { v[i] } else { f64::NAN }).collect()),
             Column { data: ColumnData::F32(v) } => Column::f32((0..n).map(|i| if keep(i) { v[i] } else { f32::NAN }).collect()),
-            Column { data: ColumnData::I64(v, val) } => Column { data: ColumnData::I64(v.clone(), and(val)) },
-            Column { data: ColumnData::I32(v, val) } => Column { data: ColumnData::I32(v.clone(), and(val)) },
-            Column { data: ColumnData::Bool(v, val) } => Column { data: ColumnData::Bool(v.clone(), and(val)) },
-            Column { data: ColumnData::Str(v, val) } => Column { data: ColumnData::Str(v.clone(), and(val)) },
+            Column { data: ColumnData::I64(v, val) } => Column { data: ColumnData::I64(v.clone(), and(val)?) },
+            Column { data: ColumnData::I32(v, val) } => Column { data: ColumnData::I32(v.clone(), and(val)?) },
+            Column { data: ColumnData::Bool(v, val) } => Column { data: ColumnData::Bool(v.clone(), and(val)?) },
+            Column { data: ColumnData::Str(v, val) } => Column { data: ColumnData::Str(v.clone(), and(val)?) },
             Column { data: ColumnData::Datetime(v) } => {
                 Column::datetime((0..n).map(|i| if keep(i) { v[i] } else { i64::MIN }).collect())
             }
-        }
+        })
     }
 
     /// Picked validity for `select`: position `i` is present when the *chosen*
     /// side (`self` where `cond`, else `other`) is present there.
-    fn select_nulls(&self, cond: &[bool], other: &Column) -> Validity {
+    fn select_nulls(&self, cond: &[bool], other: &Column) -> Result<Validity> {
         Validity::from_valid_iter(
             cond.len(),
             (0..cond.len()).map(|i| {

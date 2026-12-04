@@ -55,6 +55,22 @@ pub fn dtype_storage_bytes(dtype: DType, len: usize) -> u128 {
     }
 }
 
+/// Exact byte footprint of an all-missing column of `dtype` with `len` rows
+/// (values or string offsets plus validity words for nullable dtypes).
+#[inline]
+pub fn na_storage_bytes(dtype: DType, len: usize) -> u128 {
+    let n = len as u128;
+    let mask = if len > 0 { n.div_ceil(64).saturating_mul(8) } else { 0 };
+    match dtype {
+        DType::F64 | DType::Datetime => n.saturating_mul(8),
+        DType::F32 => n.saturating_mul(4),
+        DType::I64 => n.saturating_mul(8).saturating_add(mask),
+        DType::I32 => n.saturating_mul(4).saturating_add(mask),
+        DType::Bool => n.saturating_add(mask),
+        DType::Utf8 => n.saturating_add(1).saturating_mul(8).saturating_add(mask),
+    }
+}
+
 /// Sum materialized bytes across `cols`, deduplicating repeated `Arc`-shared
 /// columns with a tiny stack cache so wide shared frames run in O(unique columns).
 pub fn sum_column_bytes<'a>(

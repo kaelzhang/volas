@@ -34,7 +34,7 @@ pub mod validity;
 
 pub use buffer::{Buffer, Element, Float, NanFact};
 pub use strbuf::{StrBuffer, StrBufferBuilder};
-pub use column::{admit_column_bytes, dtype_storage_bytes, sum_column_bytes, BinOp, BoolOp, CmpOp, Column, ColumnBorrowExport, ColumnExport, ColumnIdentity, ColumnView, CombineOp, RowGroups, Scalar};
+pub use column::{admit_column_bytes, dtype_storage_bytes, na_storage_bytes, sum_column_bytes, BinOp, BoolOp, CmpOp, Column, ColumnBorrowExport, ColumnExport, ColumnIdentity, ColumnView, CombineOp, RowGroups, Scalar};
 pub use numeric::{binary_supertype, fits, Numeric};
 pub use validity::{Bitmap, Validity};
 pub use dataframe::{

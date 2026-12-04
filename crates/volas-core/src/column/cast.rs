@@ -145,10 +145,7 @@ impl Column {
                 // int64 validity instead of surfacing the i64::MIN sentinel
                 // as a value (pandas raises here; volas's native-NA int carries it).
                 Column { data: ColumnData::Datetime(v) } => {
-                    let validity = Validity::from_valid_iter(
-                        v.len(),
-                        (0..v.len()).map(|i| self.is_valid(i)),
-                    );
+                    let validity = Validity::from_valid_iter(v.len(), (0..v.len()).map(|i| self.is_valid(i)))?;
                     Ok(Column::i64_masked(v.to_vec(), validity))
                 }
                 // unreachable: int/bool go through cast_int_bool, str through
@@ -162,11 +159,11 @@ impl Column {
             DType::Bool => match self {
                 Column { data: ColumnData::F64(v) } => Ok(Column::bool_masked(
                     v.iter().map(|&x| x != 0.0).collect(),
-                    Validity::from_valid_iter(v.len(), v.iter().map(|x| !x.is_nan())),
+                    Validity::from_valid_iter(v.len(), v.iter().map(|x| !x.is_nan()))?,
                 )),
                 Column { data: ColumnData::F32(v) } => Ok(Column::bool_masked(
                     v.iter().map(|&x| x != 0.0).collect(),
-                    Validity::from_valid_iter(v.len(), v.iter().map(|x| !x.is_nan())),
+                    Validity::from_valid_iter(v.len(), v.iter().map(|x| !x.is_nan()))?,
                 )),
                 // str -> bool has no parse policy (owner ruling: error), and a
                 // datetime has no truthiness.
@@ -193,10 +190,7 @@ impl Column {
             // sentinel as a literal 'NaN'/'NaT' value as a present string. The unified is_valid covers all three NA forms.
             DType::Utf8 => {
                 let n = self.len();
-                let validity = crate::column::Validity::from_valid_iter(
-                    n,
-                    (0..n).map(|i| self.is_valid(i)),
-                );
+                let validity = crate::column::Validity::from_valid_iter(n, (0..n).map(|i| self.is_valid(i)))?;
                 let mut builder = crate::strbuf::StrBufferBuilder::try_with_total(n, n as u128)?;
                 let mut scratch = String::new();
                 use std::fmt::Write as _;
@@ -328,7 +322,7 @@ impl Column {
             }
             _ => {
                 // I64 / I32 (the remaining numeric targets)
-                let valid = Validity::from_valid_iter(n, (0..n).map(|i| self.is_valid(i)));
+                let valid = Validity::from_valid_iter(n, (0..n).map(|i| self.is_valid(i)))?;
                 let ints = (0..n)
                     .map(|i| match cell(i) {
                         None => Ok(0), // placeholder under the carried validity
@@ -443,7 +437,7 @@ impl Column {
             // int targets: parse an integer literal (no funnel, so "1.5" raises
             // rather than truncating), carrying the blank/missing cells as NA.
             _ => {
-                let validity = Validity::from_valid_iter(v.len(), parse_me.iter().copied());
+                let validity = Validity::from_valid_iter(v.len(), parse_me.iter().copied())?;
                 let mut out = vec![0i64; v.len()];
                 for (i, slot) in out.iter_mut().enumerate() {
                     if parse_me[i] {

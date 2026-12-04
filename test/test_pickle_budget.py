@@ -951,5 +951,3 @@ print(f'PEAK_MIB={peak_mib():.1f}')
     assert rc == 0, f'rc={rc}, stdout={stdout!r}, stderr={stderr[-400:]!r}'
     assert peak < 220.0, f'peak RSS {peak:.1f} MiB exceeded guard'
 
-
-

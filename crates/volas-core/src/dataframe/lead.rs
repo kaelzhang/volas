@@ -115,7 +115,7 @@ fn joined_lead_bytes(
     if col.dtype() == crate::DType::Utf8 {
         let lead_bytes = match lead_col {
             Some(lc) if lc.dtype() == crate::DType::Utf8 => lc.slice_bytes(lead_range.start, lead_range.end),
-            _ => (lead_len as u128).saturating_add(1).saturating_mul(8),
+            _ => crate::na_storage_bytes(crate::DType::Utf8, lead_len),
         };
         let col_bytes = col.slice_bytes(col_range.start, col_range.end);
         return lead_bytes.saturating_add(col_bytes).saturating_sub(8);
@@ -180,7 +180,7 @@ impl Lead {
     fn tail(&self, name: &str, n: usize, dtype: crate::DType) -> Result<Column> {
         match self.column(name) {
             Some(c) => c.slice(self.to - n, self.to),
-            None => Ok(Column::na_of(dtype, n)),
+            None => Column::na_of(dtype, n),
         }
     }
 
@@ -615,9 +615,10 @@ impl DataFrame {
                 let take_from = need_from.max(raw_start);
                 let tail_bytes = held.slice_bytes(take_from - raw_start, before_held - raw_start);
                 let pad = take_from - need_from;
-                tail_bytes.saturating_add(crate::dtype_storage_bytes(held.dtype(), pad))
+                let pad_bytes = if pad > 0 { crate::na_storage_bytes(held.dtype(), pad) } else { 0 };
+                tail_bytes.saturating_add(pad_bytes)
             }
-            None => crate::dtype_storage_bytes(dtype, before_held - need_from),
+            None => crate::na_storage_bytes(dtype, before_held - need_from),
         }
     }
 
@@ -628,14 +629,17 @@ impl DataFrame {
                 let take_from = need_from.max(raw_start);
                 let tail = held.slice(take_from - raw_start, before_held - raw_start)?;
                 if take_from > need_from {
-                    let mut padded = Column::na_of(tail.dtype(), take_from - need_from);
+                    let pad = take_from - need_from;
+                    let total = crate::na_storage_bytes(tail.dtype(), pad).saturating_add(tail.storage_bytes());
+                    crate::admit_bytes(before_held - need_from, total, "checkpoint prefix bytes")?;
+                    let mut padded = Column::na_of(tail.dtype(), pad)?;
                     padded.append(&tail)?;
                     Ok(padded)
                 } else {
                     Ok(tail)
                 }
             }
-            None => Ok(Column::na_of(dtype, before_held - need_from)),
+            None => Column::na_of(dtype, before_held - need_from),
         }
     }
 

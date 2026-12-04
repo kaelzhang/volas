@@ -270,11 +270,11 @@ fn epoch_to_datetime_and_to_string_vec() {
         .epoch_to_datetime_rounded("s")
         .unwrap();
     assert!(!fnan_r.is_valid(0) && fnan_r.is_valid(1));
-    let ina = Column::i64_masked(vec![0, 100], Validity::from_valid_iter(2, [false, true]))
+    let ina = Column::i64_masked(vec![0, 100], Validity::from_valid_iter(2, [false, true]).unwrap())
         .epoch_to_datetime("s")
         .unwrap();
     assert!(!ina.is_valid(0) && ina.is_valid(1)); // NA-bit -> NaT, not epoch 0 -> 1970
-    let ina_r = Column::i64_masked(vec![5, 0], Validity::from_valid_iter(2, [true, false]))
+    let ina_r = Column::i64_masked(vec![5, 0], Validity::from_valid_iter(2, [true, false]).unwrap())
         .epoch_to_datetime_rounded("s")
         .unwrap();
     assert!(ina_r.is_valid(0) && !ina_r.is_valid(1));
@@ -788,7 +788,7 @@ fn take_optional_every_dtype() {
     let d = Column::datetime(vec![100, 200]).take_optional(&idx).unwrap();
     assert!(d.is_valid(0) && !d.is_valid(1));
     // a Some(i) pointing at a missing source cell stays missing
-    let holey = Column::i64_masked(vec![0, 7], crate::validity::Validity::from_valid_iter(2, [false, true]));
+    let holey = Column::i64_masked(vec![0, 7], crate::validity::Validity::from_valid_iter(2, [false, true]).unwrap());
     let g = holey.take_optional(&[Some(0), Some(1)]).unwrap();
     assert!(!g.is_valid(0) && g.is_valid(1));
 }

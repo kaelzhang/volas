@@ -11,11 +11,11 @@ impl Column {
             Column { data: ColumnData::F64(v) } => Column { data: ColumnData::F64(v.slice(start, end)) },
             Column { data: ColumnData::F32(v) } => Column { data: ColumnData::F32(v.slice(start, end)) },
             Column { data: ColumnData::Bool(v, val) } => {
-                Column::bool_masked(v[start..end].to_vec(), val.slice(start, end))
+                Column::bool_masked(v[start..end].to_vec(), val.slice(start, end)?)
             }
-            Column { data: ColumnData::I64(v, val) } => Column::i64_masked(v[start..end].to_vec(), val.slice(start, end)),
-            Column { data: ColumnData::I32(v, val) } => Column::i32_masked(v[start..end].to_vec(), val.slice(start, end)),
-            Column { data: ColumnData::Str(v, val) } => Column { data: ColumnData::Str(v.slice(start, end)?, val.slice(start, end)) },
+            Column { data: ColumnData::I64(v, val) } => Column::i64_masked(v[start..end].to_vec(), val.slice(start, end)?),
+            Column { data: ColumnData::I32(v, val) } => Column::i32_masked(v[start..end].to_vec(), val.slice(start, end)?),
+            Column { data: ColumnData::Str(v, val) } => Column { data: ColumnData::Str(v.slice(start, end)?, val.slice(start, end)?) },
             Column { data: ColumnData::Datetime(v) } => Column::datetime(v[start..end].to_vec()),
         })
     }
@@ -57,21 +57,21 @@ impl Column {
             Column { data: ColumnData::F64(v) } => Column::f64(collect_with_spare(rows.map(|i| v[i]), spare)),
             Column { data: ColumnData::F32(v) } => Column::f32(collect_with_spare(rows.map(|i| v[i]), spare)),
             Column { data: ColumnData::Bool(v, val) } => {
-                let valid = validity(val);
+                let valid = validity(val)?;
                 Column::bool_masked(collect_with_spare(rows.map(|i| v[i]), spare), valid)
             }
             Column { data: ColumnData::I64(v, val) } => {
-                let valid = validity(val);
+                let valid = validity(val)?;
                 Column::i64_masked(collect_with_spare(rows.map(|i| v[i]), spare), valid)
             }
             Column { data: ColumnData::I32(v, val) } => {
-                let valid = validity(val);
+                let valid = validity(val)?;
                 Column::i32_masked(collect_with_spare(rows.map(|i| v[i]), spare), valid)
             }
             // Gather straight into one contiguous `StrBuffer` (no intermediate
             // `Vec<String>`, so no per-cell allocation), admitting total bytes first.
             Column { data: ColumnData::Str(v, val) } => {
-                let valid = validity(val);
+                let valid = validity(val)?;
                 let size: u128 = rows.clone().map(|i| v.get(i).len() as u128).sum();
                 let (row_cap, data_cap) = if spare == 0 && bytes == 0 {
                     let exact_rows = rows.len();
@@ -134,22 +134,22 @@ impl Column {
             }
             Column { data: ColumnData::Bool(v, _) } => Column::bool_masked(
                 idx.iter().map(|p| p.is_some_and(|i| v[i])).collect(),
-                validity(),
+                validity()?,
             ),
             Column { data: ColumnData::I64(v, _) } => Column::i64_masked(
                 idx.iter().map(|p| p.map_or(0, |i| v[i])).collect(),
-                validity(),
+                validity()?,
             ),
             Column { data: ColumnData::I32(v, _) } => Column::i32_masked(
                 idx.iter().map(|p| p.map_or(0, |i| v[i])).collect(),
-                validity(),
+                validity()?,
             ),
             // `None` → empty placeholder (the validity marks it NA); gather builds the
             // `StrBuffer` in one pass after admitting total bytes.
             Column { data: ColumnData::Str(v, _) } => Column {
                 data: ColumnData::Str(
                     StrBuffer::try_from_slices(idx.iter().map(|p| p.map_or("", |i| v.get(i))))?,
-                    validity(),
+                    validity()?,
                 ),
             },
             Column { data: ColumnData::Datetime(v) } => Column::datetime(

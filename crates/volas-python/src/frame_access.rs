@@ -366,7 +366,13 @@ impl PyDataFrame {
                 }
                 kept
             }
-            Err(_) => Column::na_of(dtype, start),
+            Err(_) => {
+                let total_rows = start.saturating_add(values.len());
+                let total_bytes = volas_core::na_storage_bytes(dtype, start)
+                    .saturating_add(values.storage_bytes());
+                volas_core::admit_bytes(total_rows, total_bytes, "window column values").map_err(pyerr)?;
+                Column::na_of(dtype, start).map_err(pyerr)?
+            }
         };
         col.append(&values).map_err(pyerr)?;
         Ok(col)

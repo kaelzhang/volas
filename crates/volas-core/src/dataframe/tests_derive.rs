@@ -583,7 +583,7 @@ fn an_integer_replacement_must_share_a_lossless_dtype_with_its_float_lead() {
     source.set_column("close", Column::f32(vec![0.0, 1.0, 2.0, 3.0])).unwrap();
     let mut narrow = source.rows(2, 4, &NoReplay).unwrap();
     let values = Column { data: ColumnData::I64(crate::buffer::Buffer::from(vec![(1 << 53) + 1, 7]),
-        crate::validity::Validity::from_bitmap(crate::validity::Bitmap::from_valid_iter(2, [false, true]))) };
+        crate::validity::Validity::from_bitmap(crate::validity::Bitmap::from_valid_iter(2, [false, true]).unwrap())) };
     narrow.set_column("close", values).unwrap();
     let joined = narrow.led(&narrow, narrow.lead_rows()).unwrap();
     assert!(joined.column("close").unwrap().get_f64(joined.height() - 2).is_nan());

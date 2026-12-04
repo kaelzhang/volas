@@ -531,6 +531,6 @@ fn zero_rows_pad_the_columns_they_lack_with_canonical_empty_columns() {
     for (name, col) in admitted.names().iter().zip(admitted.columns()) {
         assert_eq!(col.len(), 0, "{name}");
         assert!(!col.has_missing(), "{name}: an empty column has no missing value");
-        assert_eq!(col, &Column::na_of(col.dtype(), 0), "{name}");
+        assert_eq!(col, &Column::na_of(col.dtype(), 0).unwrap(), "{name}");
     }
 }

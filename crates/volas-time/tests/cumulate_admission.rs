@@ -9,7 +9,7 @@ fn shared_str_dt_frame(timestamps: Vec<i64>, cell_len: usize, ncols: usize, null
     let rows = timestamps.len();
     let big = "x".repeat(cell_len);
     let col = if nullable {
-        Column::str_with(vec![big; rows], Validity::from_valid_iter(rows, (0..rows).map(|i| i != 0))).unwrap()
+        Column::str_with(vec![big; rows], Validity::from_valid_iter(rows, (0..rows).map(|i| i != 0)).unwrap()).unwrap()
     } else {
         Column::str(vec![big; rows])
     };

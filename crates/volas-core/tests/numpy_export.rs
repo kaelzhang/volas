@@ -38,7 +38,7 @@ fn row_major_and_column_exports_reject_out_of_domain_int64() {
 
 #[test]
 fn row_major_export_ignores_out_of_range_missing_payload() {
-    let validity = Validity::from_valid_iter(2, [false, true]);
+    let validity = Validity::from_valid_iter(2, [false, true]).unwrap();
     let column = Column::from_i64_buffer(vec![i64::MAX, 1 << 53].into(), validity).unwrap();
     let df = DataFrame::new(vec!["trade_id".into()], vec![column], None).unwrap();
     let (values, _, _) = df.to_row_major_f64().unwrap();
