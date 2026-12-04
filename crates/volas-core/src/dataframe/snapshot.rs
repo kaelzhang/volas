@@ -16,7 +16,7 @@ use std::sync::Arc;
 use crate::column::Column;
 use crate::error::{Result, VolasError};
 
-use super::lead::Lead;
+use super::lead::{HistoryCompat, Lead};
 use super::{Anchors, Checkpoint, CheckpointRef, ComputedMeta, DataFrame, Directive, Reach, STALE_BY_APPEND, STALE_BY_WRITE};
 
 /// What the directive layer admits of a restored continuation: either carried state
@@ -139,61 +139,92 @@ impl DataFrame {
             };
             held[position] = Some(column);
         }
+        // Admit lead and every raw warm-up checkpoint together against the visible columns
+        // through the single history-compatibility owner before installing any state.
+        let mut bound = Vec::with_capacity(computed.len());
+        {
+            let mut history: Vec<HistoryCompat<'_>> = self.columns.iter().map(HistoryCompat::of).collect();
+            if rows > 0 {
+                for (pos, lead_col) in held.iter().enumerate() {
+                    if let Some(column) = lead_col {
+                        let name = &self.names[pos];
+                        history[pos]
+                            .admit(column)
+                            .map_err(|e| refuse(format!("\"lead\" rows of \"{name}\": {e}")))?;
+                    }
+                }
+            }
+            let mut seen_computed: HashSet<&str> = HashSet::with_capacity(computed.len());
+            for column in &computed {
+                let name = column.name.as_str();
+                if column.valid_rows > self.height
+                    || column.since > origin
+                    || !self.has_column(name)
+                    || !seen_computed.insert(name)
+                {
+                    return Err(refuse(format!("the cached column \"{name}\"")));
+                }
+                let end = origin + column.valid_rows;
+                // a carried state describes a valid row of this frame, and the one before
+                // it a row the frame holds too
+                let described = column.state.as_ref().is_none_or(|(at, _)| (origin..end).contains(at));
+                let earlier = column.state_before_last.is_none() || column.state.as_ref().is_some_and(|(at, _)| *at > origin);
+                if !(described && earlier) {
+                    return Err(refuse(format!("the carried state of \"{name}\"")));
+                }
+                let (directive, reach) = bind(name)?;
+                let field = |field: &str| refuse(format!("\"{field}\" of the cached column \"{name}\""));
+                // the first present value: a row of the column's history the frame holds
+                if column.first_present.is_some_and(|at| at < column.since || at >= held_end) {
+                    return Err(field("first_present"));
+                }
+                if column.state.as_ref().is_some_and(|(_, words)| !admits(&directive, Carried::State(words))) {
+                    return Err(field("state"));
+                }
+                if column.state_before_last.as_deref().is_some_and(|words| !admits(&directive, Carried::State(words))) {
+                    return Err(field("state_before_last"));
+                }
+                if column.checkpoint.is_some() && column.lost.is_some() {
+                    return Err(field("lost"));
+                }
+                if let Some(point) = &column.checkpoint {
+                    // the last row of the history it covers: in the history, at most the
+                    // frame's last row (a replay continues from the row after it)
+                    if point.at < column.since || point.at >= held_end {
+                        return Err(field("checkpoint.at"));
+                    }
+                    if point.state.as_deref().is_some_and(|words| !admits(&directive, Carried::State(words))) {
+                        return Err(field("checkpoint.state"));
+                    }
+                    // structural checks on raw rows: alike, no more than the history up to
+                    // `point.at`, of distinct data columns, compatible with the visible column,
+                    // the lead, and every other retained raw checkpoint; semantic admission
+                    // (state vs raw, exact columns read) lives in `admits`
+                    let structural = match point.state {
+                        Some(_) => point.raw_rows == 0 && point.raw.is_empty(),
+                        None => {
+                            let mut seen = HashSet::with_capacity(point.raw.len());
+                            point.raw_rows > 0
+                                && point.raw_rows <= point.at - column.since + 1
+                                && point.raw.iter().all(|(col_name, col)| {
+                                    col.len() == point.raw_rows
+                                        && data.contains(col_name)
+                                        && seen.insert(col_name.as_str())
+                                        && self.column_pos(col_name).is_some_and(|pos| history[pos].admit(col).is_ok())
+                                })
+                        }
+                    };
+                    if !structural || !admits(&directive, Carried::Checkpoint(point)) {
+                        return Err(field("checkpoint.raw"));
+                    }
+                }
+                bound.push((directive, reach));
+            }
+        }
         // A restored cache changes which columns a fold layout may write.
         if !computed.is_empty() { Arc::make_mut(&mut self.names); }
-        for column in computed {
+        for (column, (directive, reach)) in computed.into_iter().zip(bound) {
             let ComputedContinuation { name, valid_rows, since, first_present, state, state_before_last, checkpoint, lost } = column;
-            if valid_rows > self.height || since > origin || !self.has_column(&name) || self.computed.contains_key(name.as_str()) {
-                return Err(refuse(format!("the cached column \"{name}\"")));
-            }
-            let end = origin + valid_rows;
-            // a carried state describes a valid row of this frame, and the one before
-            // it a row the frame holds too
-            let described = state.as_ref().is_none_or(|(at, _)| (origin..end).contains(at));
-            let earlier = state_before_last.is_none() || state.as_ref().is_some_and(|(at, _)| *at > origin);
-            if !(described && earlier) {
-                return Err(refuse(format!("the carried state of \"{name}\"")));
-            }
-            let (directive, reach) = bind(&name)?;
-            let field = |field: &str| refuse(format!("\"{field}\" of the cached column \"{name}\""));
-            // the first present value: a row of the column's history the frame holds
-            if first_present.is_some_and(|at| at < since || at >= held_end) {
-                return Err(field("first_present"));
-            }
-            if state.as_ref().is_some_and(|(_, words)| !admits(&directive, Carried::State(words))) {
-                return Err(field("state"));
-            }
-            if state_before_last.as_deref().is_some_and(|words| !admits(&directive, Carried::State(words))) {
-                return Err(field("state_before_last"));
-            }
-            if checkpoint.is_some() && lost.is_some() {
-                return Err(field("lost"));
-            }
-            if let Some(point) = &checkpoint {
-                // the last row of the history it covers: in the history, at most the
-                // frame's last row (a replay continues from the row after it)
-                if point.at < since || point.at >= held_end {
-                    return Err(field("checkpoint.at"));
-                }
-                if point.state.as_deref().is_some_and(|words| !admits(&directive, Carried::State(words))) {
-                    return Err(field("checkpoint.state"));
-                }
-                // structural checks on raw rows: alike, no more than the history up to
-                // `point.at`, of distinct data columns, in a dtype the column continues;
-                // semantic admission (state vs raw, exact columns read) lives in `admits`
-                let raw = point.raw.first().map_or(0, |(_, column)| column.len());
-                let mut seen = HashSet::with_capacity(point.raw.len());
-                let structural = raw <= point.at - since + 1
-                    && point.raw.iter().all(|(col_name, column)| {
-                        column.len() == raw
-                            && data.contains(col_name)
-                            && seen.insert(col_name.as_str())
-                            && self.column(col_name).is_ok_and(|rows| column.check_join_lossless(rows).is_ok())
-                    });
-                if !structural || !admits(&directive, Carried::Checkpoint(point)) {
-                    return Err(field("checkpoint.raw"));
-                }
-            }
             let (state_at, state) = match state {
                 Some((at, words)) => (at, Some(Arc::from(words))),
                 None => (0, None),
@@ -222,10 +253,6 @@ impl DataFrame {
         self.first_computed = self.computed.keys().filter_map(|k| self.name_to_idx.get(k.as_ref()).copied()).min();
         if rows > 0 {
             self.lead = Some(Lead::holding(Arc::clone(&self.name_to_idx), held, rows));
-            // each column reads after its rows before row 0, as every write keeps it
-            for (name, column) in self.names.iter().zip(&self.columns) {
-                self.check_lead_dtype(name, column).map_err(|e| refuse(format!("\"lead\" rows of \"{name}\": {e}")))?;
-            }
         }
         #[cfg(debug_assertions)]
         self.debug_check();
@@ -342,8 +369,9 @@ mod tests {
 
     /// `continued` with a checkpoint of its history up to `at` holding `raw` rows.
     fn with_checkpoint(at: usize, raw: Vec<(String, Column)>) -> Continuation {
+        let raw_rows = raw.first().map_or(0, |(_, column)| column.len());
         let mut carried = continued().continuation();
-        carried.computed[0].checkpoint = Some(Checkpoint { at, state: None, raw });
+        carried.computed[0].checkpoint = Some(Checkpoint::with_raw(at, raw_rows, raw));
         carried
     }
 
@@ -413,7 +441,7 @@ mod tests {
         let df = continued();
         let bind = |_: &str| Ok((directive(), reach(2)));
         let mut carried = df.continuation();
-        carried.computed[0].checkpoint = Some(Checkpoint { at: 5, state: Some(vec![3.0].into()), raw: Vec::new() });
+        carried.computed[0].checkpoint = Some(Checkpoint::with_state(5, vec![3.0]));
         // the directive layer refuses words holding a 3, here
         let admits = |_: &Directive, carried: Carried<'_>| !matches!(carried, Carried::State(words) if words.contains(&3.0));
         assert!(rebuilt(&df).with_continuation(carried.clone(), bind, admit).is_ok());
@@ -449,7 +477,7 @@ mod tests {
         let df = continued();
         let bind = |_: &str| Ok((directive(), reach(2)));
         let mut carried = df.continuation();
-        carried.computed[0].checkpoint = Some(Checkpoint { at: 5, state: Some(vec![1.0].into()), raw: Vec::new() });
+        carried.computed[0].checkpoint = Some(Checkpoint::with_state(5, vec![1.0]));
         carried.computed[0].lost = Some(VolasError::Value("gone".into()));
         let error = rebuilt(&df).with_continuation(carried.clone(), bind, admit).unwrap_err();
         assert!(matches!(&error, VolasError::Value(why) if why.contains("\"lost\" of")), "{error}");
@@ -458,5 +486,101 @@ mod tests {
         let reject_cp = |_: &Directive, c: Carried<'_>| matches!(c, Carried::State(_));
         let error = rebuilt(&df).with_continuation(carried, bind, reject_cp).unwrap_err();
         assert!(matches!(&error, VolasError::Value(why) if why.contains("\"checkpoint.raw\" of")), "{error}");
+    }
+
+    #[test]
+    fn raw_checkpoint_and_lead_are_admitted_together_before_installing_state() {
+        let inexact = (1_i64 << 53) + 1;
+        let bind = |_: &str| Ok((directive(), reach(2)));
+        let base_frame = || {
+            DataFrame::new(
+                vec!["x".into(), "m".into(), "n".into()],
+                vec![Column::i64(vec![1, 2, 3, 4]), Column::f64(vec![f64::NAN; 4]), Column::f64(vec![f64::NAN; 4])],
+                None,
+            ).unwrap()
+        };
+        let mut template = continued().continuation();
+        let mut second = template.computed[0].clone();
+        second.name = "n".into();
+        template.computed.push(second);
+
+        // Both cross-conflict directions between lead and checkpoint.raw (f64 and f32) are refused.
+        for (lead_col, raw_col) in [
+            (Column::i64(vec![inexact; 2]), Column::f64(vec![1.0; 2])),
+            (Column::f64(vec![1.0; 2]), Column::i64(vec![inexact; 2])),
+            (Column::f32(vec![1.0; 2]), Column::i64(vec![inexact; 2])),
+        ] {
+            let mut bad = template.clone();
+            bad.lead = vec![("x".into(), lead_col)];
+            bad.computed[0].checkpoint = Some(Checkpoint::with_raw(3, 2, vec![("x".into(), raw_col)]));
+            let error = base_frame().with_continuation(bad, bind, admit).unwrap_err();
+            assert!(matches!(&error, VolasError::Value(why) if why.contains("\"checkpoint.raw\" of")), "{error}");
+        }
+
+        // Cross-conflict between two raw checkpoints on the same column (with empty lead) is refused.
+        for (raw0, raw1) in [
+            (Column::i64(vec![inexact; 2]), Column::f64(vec![1.0; 2])),
+            (Column::f64(vec![1.0; 2]), Column::i64(vec![inexact; 2])),
+        ] {
+            let mut bad = template.clone();
+            bad.lead.clear();
+            bad.computed[0].checkpoint = Some(Checkpoint::with_raw(3, 2, vec![("x".into(), raw0)]));
+            bad.computed[1].checkpoint = Some(Checkpoint::with_raw(3, 2, vec![("x".into(), raw1)]));
+            let error = base_frame().with_continuation(bad, bind, admit).unwrap_err();
+            assert!(matches!(&error, VolasError::Value(why) if why.contains("\"checkpoint.raw\" of")), "{error}");
+        }
+
+        // Visible vs lead inexact conflicts in both directions report the lead field.
+        for (vis, lead_col) in [
+            (Column::i64(vec![inexact; 4]), Column::f64(vec![1.0; 2])),
+            (Column::f64(vec![1.0; 4]), Column::i64(vec![inexact; 2])),
+        ] {
+            let mut frame = base_frame();
+            frame.set_column("x", vis).unwrap();
+            let mut bad = template.clone();
+            bad.lead = vec![("x".into(), lead_col)];
+            let error = frame.with_continuation(bad, bind, admit).unwrap_err();
+            assert!(matches!(&error, VolasError::Value(why) if why.contains("\"lead\" rows of \"x\"")), "{error}");
+        }
+
+        // All-integer (with inexact i64) and exact-i64 + float combinations remain admitted.
+        for (lead_col, raw_col) in [
+            (Column::i64(vec![inexact; 2]), Column::i64(vec![inexact; 2])),
+            (Column::i64(vec![1, 2]), Column::f64(vec![1.0; 2])),
+        ] {
+            let mut ok = template.clone();
+            ok.lead = vec![("x".into(), lead_col)];
+            ok.computed[0].checkpoint = Some(Checkpoint::with_raw(3, 2, vec![("x".into(), raw_col)]));
+            assert!(base_frame().with_continuation(ok, bind, admit).is_ok());
+        }
+    }
+
+    #[test]
+    fn zero_column_raw_checkpoint_preserves_and_validates_row_extent() {
+        let df = continued();
+        let bind = |_: &str| Ok((directive(), reach(2)));
+        let read = |cp: Checkpoint| {
+            let mut carried = df.continuation();
+            carried.computed[0].checkpoint = Some(cp);
+            rebuilt(&df).with_continuation(carried, bind, admit)
+        };
+        // Legal zero-column raw checkpoint preserves its row count independently of raw columns.
+        let restored = read(Checkpoint::with_raw(3, 4, vec![])).unwrap();
+        let cp = restored.computed_checkpoint("m").unwrap();
+        assert_eq!((cp.at, cp.raw_rows, cp.raw.len()), (3, 4, 0));
+        assert_eq!(cp.raw_span(), Some((0, 4)));
+        assert!(Checkpoint::with_state(3, vec![1.0]).raw_span().is_none());
+        assert!(Checkpoint::with_raw(3, 0, vec![]).raw_span().is_none());
+
+        // Zero extent, oversized extent, state+raw_rows, and column length mismatch are all refused.
+        for bad in [
+            Checkpoint::with_raw(3, 0, vec![]),
+            Checkpoint::with_raw(3, 5, vec![]),
+            Checkpoint { at: 3, state: Some(vec![1.0].into()), raw_rows: 1, raw: vec![] },
+            Checkpoint::with_raw(3, 3, vec![("x".into(), Column::f64(vec![1.0; 2]))]),
+        ] {
+            let error = read(bad).unwrap_err();
+            assert!(matches!(&error, VolasError::Value(why) if why.contains("\"checkpoint.raw\" of")), "{error}");
+        }
     }
 }

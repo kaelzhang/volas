@@ -127,7 +127,7 @@ for p in range(2, 182):
 st = dict(df.__reduce__()[1][0])
 bad = np.ones(500_000, dtype=np.float64)
 st['computed'] = [
-    dict(c, checkpoint={'at': 5, 'state': bad, 'raw': []})
+    dict(c, checkpoint={'at': 5, 'state': bad, 'raw_rows': 0, 'raw': []})
     for c in st['computed']
 ]
 run_expect(st, ValueError, '"checkpoint.state" of the cached column "ema:2"')
@@ -144,7 +144,7 @@ st = dict(df.__reduce__()[1][0])
 bad = np.ones(500_000, dtype=np.float64)
 raw_col = ('float64', bad, None)
 st['computed'] = [
-    dict(c, checkpoint={'at': 5, 'state': None, 'raw': [('close', raw_col)]},
+    dict(c, checkpoint={'at': 5, 'state': None, 'raw_rows': 500_000, 'raw': [('close', raw_col)]},
          lost=('value', 'mutually exclusive'))
     for c in st['computed']
 ]
@@ -162,7 +162,7 @@ st = dict(df.__reduce__()[1][0])
 bad = np.ones(500_000, dtype=np.float64)
 raw_col = ('float64', bad, None)
 st['computed'] = [
-    dict(c, checkpoint={'at': 99, 'state': None, 'raw': [('close', raw_col)]})
+    dict(c, checkpoint={'at': 99, 'state': None, 'raw_rows': 500_000, 'raw': [('close', raw_col)]})
     for c in st['computed']
 ]
 run_expect(st, ValueError, '"checkpoint.at" of the cached column "ema:2"')
@@ -179,7 +179,7 @@ st = dict(df.__reduce__()[1][0])
 bad = np.ones(500_000, dtype=np.float64)
 raw_col = ('float64', bad, None)
 st['computed'] = [
-    dict(c, checkpoint={'at': 5, 'state': None, 'raw': [('close', raw_col)]})
+    dict(c, checkpoint={'at': 5, 'state': None, 'raw_rows': 500_000, 'raw': [('close', raw_col)]})
     for c in st['computed']
 ]
 run_expect(st, ValueError, '"checkpoint.raw" of the cached column "ema:2"')
@@ -198,7 +198,7 @@ raw_col = ('datetime64[ns]', bad_dt, None)
 st['origin'] = 500_000
 st['computed'] = [
     dict(c, since=0, valid_rows=10, first_present=None, state=None, state_before_last=None,
-         checkpoint={'at': 499_999, 'state': None, 'raw': [('close', raw_col)]})
+         checkpoint={'at': 499_999, 'state': None, 'raw_rows': 500_000, 'raw': [('close', raw_col)]})
     for c in st['computed']
 ]
 run_expect(st, ValueError, '"checkpoint.raw" of the cached column "ema:2"')
@@ -363,7 +363,7 @@ st['columns'] = [('float64', one, None)] * len(st['names'])
 st['origin'] = len(arr)
 st['computed'] = [
     dict(c0, name=nm, valid_rows=1, since=0, first_present=None, state=None,
-         state_before_last=None, checkpoint={'at': len(arr) - 1, 'state': None, 'raw': raw}, lost=None)
+         state_before_last=None, checkpoint={'at': len(arr) - 1, 'state': None, 'raw_rows': len(arr), 'raw': raw}, lost=None)
     for nm in cached_names
 ]
 run_expect(st, MemoryError, 'physical memory')
@@ -724,7 +724,7 @@ raw = [
     ('low', ('float64', F, None)),
     ('close', ('float64', np.zeros(1), None)),
 ]
-st['computed'] = [dict(c0, checkpoint={'at': 0, 'state': None, 'raw': raw})]
+st['computed'] = [dict(c0, checkpoint={'at': 0, 'state': None, 'raw_rows': 1, 'raw': raw})]
 run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
 """,
     ),

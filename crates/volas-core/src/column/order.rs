@@ -347,8 +347,8 @@ impl Column {
         Ok(())
     }
 
-    fn join_dtype(&self, tail: &Column) -> Result<DType> {
-        let (a, b) = (self.dtype(), tail.dtype());
+    /// The lossless common dtype of two historical segments of one column, if any.
+    pub fn history_join_dtype(a: DType, b: DType) -> Result<DType> {
         if a == b {
             return Ok(a);
         }
@@ -357,6 +357,10 @@ impl Column {
             return Err(VolasError::DType(format!("{a} and {b} values have no common dtype")));
         }
         Ok(binary_supertype(a, b))
+    }
+
+    fn join_dtype(&self, tail: &Column) -> Result<DType> {
+        Self::history_join_dtype(self.dtype(), tail.dtype())
     }
 
     pub(crate) fn inexact_i64_for_float(&self, from: usize, end: usize) -> Option<i64> {

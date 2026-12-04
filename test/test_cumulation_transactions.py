@@ -132,7 +132,7 @@ def test_multibar_fold_checks_each_intermediate_value_against_raw_history():
     live['ema:2']
     restore, (state,) = live.__reduce__()
     cache, = state['computed']
-    checkpoint = {'at': 0, 'state': None, 'raw': [
+    checkpoint = {'at': 0, 'state': None, 'raw_rows': 1, 'raw': [
         ('close', ('float64', np.array([1.0]), None)),
     ]}
     live = restore({**state, 'origin': 1, 'computed': [
@@ -173,7 +173,7 @@ def test_integer_write_with_exact_integer_history_stays_exact():
     restore, (state,) = live.__reduce__()
     cache, = state['computed']
     history = [('volume', ('int64', np.array([1], dtype=np.int64), None))]
-    checkpoint = {'at': 0, 'state': None, 'raw': history}
+    checkpoint = {'at': 0, 'state': None, 'raw_rows': 1, 'raw': history}
     live = restore({**state, 'origin': 1, 'lead': history, 'computed': [
         {**cache, 'checkpoint': checkpoint, 'state': None, 'state_before_last': None},
     ]})

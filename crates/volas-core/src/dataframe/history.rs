@@ -66,8 +66,13 @@ pub struct Checkpoint {
     pub at: usize,
     /// The column's carried state as of that row (as of its last complete row up to
     /// it); `None` while the history up to it is too short to define one (inside the
-    /// warm-up), when [`raw`](Self::raw) holds every raw row of it instead.
+    /// warm-up), when [`raw_rows`](Self::raw_rows) and [`raw`](Self::raw) hold the
+    /// warm-up prefix instead.
     pub state: Option<StateWords>,
+    /// Number of warm-up rows covered up through [`at`](Self::at), independent of
+    /// whether the directive reads any real input column (`0` when [`state`](Self::state)
+    /// is present). Every column in [`raw`](Self::raw) has length `raw_rows`.
+    pub raw_rows: usize,
     /// Raw frame columns from the history's start while the continuation is warming
     /// up. The directive owns their meaning; core only stores them.
     pub raw: Vec<(String, Column)>,
@@ -90,6 +95,27 @@ enum CheckpointBank {
 }
 
 impl Checkpoint {
+    /// A seeded state checkpoint as of absolute row `at`.
+    pub fn with_state(at: usize, state: impl Into<StateWords>) -> Self {
+        Self { at, state: Some(state.into()), raw_rows: 0, raw: Vec::new() }
+    }
+
+    /// A raw warm-up checkpoint covering `raw_rows` rows through absolute row `at`.
+    pub fn with_raw(at: usize, raw_rows: usize, raw: Vec<(String, Column)>) -> Self {
+        Self { at, state: None, raw_rows, raw }
+    }
+
+    /// The `[start, end)` absolute row span of a raw warm-up checkpoint, independent of
+    /// whether the directive reads any input column.
+    pub fn raw_span(&self) -> Option<(usize, usize)> {
+        if self.state.is_some() || self.raw_rows == 0 {
+            return None;
+        }
+        let end = self.at.checked_add(1)?;
+        let start = end.checked_sub(self.raw_rows)?;
+        Some((start, end))
+    }
+
     fn words(&self) -> usize {
         self.raw.iter().fold(self.state.as_ref().map_or(0, |state| state.len()),
             |words, (_, column)| words.saturating_add(column.len()))
@@ -831,7 +857,7 @@ impl DataFrame {
 mod chunk_index_tests {
     use super::*;
     fn point(i: usize, width: usize) -> Checkpoint {
-        Checkpoint { at: (i + 1) * ANCHOR_SPACING - 1, state: Some(vec![i as f64; width].into()), raw: vec![] }
+        Checkpoint::with_state((i + 1) * ANCHOR_SPACING - 1, vec![i as f64; width])
     }
 
     #[test]
@@ -880,8 +906,8 @@ mod storage_edge_tests {
     use super::*;
 
     fn point(i: usize, width: usize, sparse: bool) -> Checkpoint {
-        Checkpoint { at: if sparse { i * 513 + 11 } else { (i + 1) * ANCHOR_SPACING - 1 },
-            state: Some(vec![i as f64; width].into()), raw: vec![] }
+        Checkpoint::with_state(if sparse { i * 513 + 11 } else { (i + 1) * ANCHOR_SPACING - 1 },
+            vec![i as f64; width])
     }
 
     #[test]
@@ -921,7 +947,7 @@ mod pending_read_cost_tests {
         frame.set_computed("ema", Arc::new(()), super::super::Reach {
             lookback: 2, resume: 0, continuation: 2, history: History::Carried,
         }).unwrap();
-        frame.set_computed_pending("ema", Some(Checkpoint { at: 2, state: Some(vec![42.0].into()), raw: vec![] }));
+        frame.set_computed_pending("ema", Some(Checkpoint::with_state(2, vec![42.0])));
         BANK_READS.with(|reads| reads.set(0));
         assert!(frame.has_computed_pending("ema", 2));
         assert!(!frame.has_computed_pending("ema", 3));

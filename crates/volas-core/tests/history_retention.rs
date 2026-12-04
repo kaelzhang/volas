@@ -39,16 +39,15 @@ fn retained(rows: usize, middle: bool, chunked: bool) -> isize {
         for _ in 0..count {
             arena.write(width, |words| { words.resize(words.len() + width, 1.0); true });
         }
-        parent.keep_computed_anchors("ema", arena.finish().into_iter().enumerate().map(|(k, state)| Checkpoint {
-            at: (k + 1) * 512 - 1, state: Some(state), raw: vec![],
+        parent.keep_computed_anchors("ema", arena.finish().into_iter().enumerate().map(|(k, state)| {
+            Checkpoint::with_state((k + 1) * 512 - 1, state)
         }).collect());
     } else {
         let words = Arc::new(vec![1.0; count * width]);
-        parent.keep_computed_anchors("ema", (0..count).map(|k| Checkpoint {
-            at: (k + 1) * 512 - 1,
-            state: Some(StateWords::from_shared(Arc::clone(&words), k * width..(k + 1) * width).unwrap()),
-            raw: vec![],
-        }).collect());
+        parent.keep_computed_anchors("ema", (0..count).map(|k| Checkpoint::with_state(
+            (k + 1) * 512 - 1,
+            StateWords::from_shared(Arc::clone(&words), k * width..(k + 1) * width).unwrap(),
+        )).collect());
         drop(words);
     }
     let end = if middle { rows / 2 + 100 } else { rows };
