@@ -318,6 +318,74 @@ impl Validity {
         self.materialize_missing(i, len).expect("column length fits validity bitmap");
     }
 
+    /// Bytes [`prepare_growth`](Self::prepare_growth) will require for its full-word
+    /// storage (`0` when no bitmap allocation or growth is needed).
+    pub(crate) fn growth_bytes(&self, len: usize, added: usize, missing: bool) -> Result<u128> {
+        if self.0.is_none() && !missing {
+            return Ok(0);
+        }
+        let total = len.checked_add(added).ok_or_else(crate::column::capacity::capacity_error)?;
+        let full = words_for(total).saturating_sub(1);
+        if let Some(arc) = &self.0 {
+            return arc.full.growth_bytes(arc.full.len(), full.saturating_sub(arc.full.len()));
+        }
+        let target = crate::capacity::growth_capacity(words_for(len), full + 1);
+        Ok((target as u128).saturating_mul(std::mem::size_of::<u64>() as u128))
+    }
+
+    /// Bytes [`prepare_scatter`](Self::prepare_scatter) will require to make bits
+    /// from `from` on exclusively writable (`0` when already writable).
+    pub(crate) fn scatter_growth_bytes(&self, len: usize, from: usize, missing: bool) -> Result<u128> {
+        if self.0.is_none() && !missing {
+            return Ok(0);
+        }
+        if let Some(arc) = &self.0 {
+            let word = (from / 64).min(arc.full.len());
+            return arc.full.growth_bytes(word, 0);
+        }
+        Ok((words_for(len) as u128).saturating_mul(std::mem::size_of::<u64>() as u128))
+    }
+
+    /// Fallibly make bits from `from` on exclusively writable without publishing
+    /// a 0-null bitmap on `self`: when `self` is already masked its full words
+    /// are made exclusive in place; when dense and `missing` is true, returns a
+    /// staged all-valid `Arc<Bitmap>` ready to install in O(1) at commit.
+    pub(crate) fn stage_scatter(&mut self, len: usize, from: usize, missing: bool) -> Result<Option<Arc<Bitmap>>> {
+        if self.0.is_none() && !missing {
+            return Ok(None);
+        }
+        if let Some(arc) = &mut self.0 {
+            let word = (from / 64).min(arc.full.len());
+            let bitmap = Arc::make_mut(arc);
+            bitmap.full.try_reserve_from(word, 0)?;
+            return Ok(None);
+        }
+        let target = words_for(len);
+        crate::admit_storage::<u64>(target, "validity words")?;
+        let mut words = Vec::new();
+        words.try_reserve_exact(target).map_err(crate::column::capacity::allocation_error)?;
+        fill_present(&mut words, len);
+        let mut bitmap = Bitmap::from_words(words, len, 0);
+        bitmap.prepared = true;
+        Ok(Some(Arc::new(bitmap)))
+    }
+
+    /// Install a bitmap staged by [`stage_scatter`](Self::stage_scatter) or mark
+    /// an already-exclusive bitmap prepared for a multi-write commit without allocating.
+    pub(crate) fn install_staged(&mut self, staged: Option<Arc<Bitmap>>) {
+        if let Some(arc) = staged {
+            self.0 = Some(arc);
+        } else if let Some(bm) = self.0.as_mut().and_then(Arc::get_mut) {
+            bm.prepared = true;
+        }
+    }
+
+    /// Fallibly prepare bits from `from` on in place (for immediate single-call writes).
+    pub(crate) fn prepare_scatter(&mut self, len: usize, from: usize, missing: bool) -> Result<()> {
+        let staged = self.stage_scatter(len, from, missing)?;
+        self.install_staged(staged);
+        Ok(())
+    }
     /// Reserve a possible first missing bit, keeping all existing bits intact: room
     /// for the full words `added` more bits make, past every snapshot of the mask.
     /// An all-present prepared bitmap is private to the column transaction.
@@ -327,13 +395,14 @@ impl Validity {
         let full = words_for(total).saturating_sub(1);
         if let Some(arc) = &mut self.0 {
             let bitmap = Arc::make_mut(arc);
-            bitmap.full.try_reserve(full - bitmap.full.len())?;
+            bitmap.full.try_reserve(full.saturating_sub(bitmap.full.len()))?;
             bitmap.prepared = true;
             return Ok(());
         }
+        let target = crate::capacity::growth_capacity(words_for(len), full + 1);
+        crate::admit_storage::<u64>(target, "validity words")?;
         let mut words = Vec::new();
-        words.try_reserve(crate::capacity::growth_capacity(words_for(len), full + 1))
-            .map_err(crate::column::capacity::allocation_error)?;
+        words.try_reserve(target).map_err(crate::column::capacity::allocation_error)?;
         fill_present(&mut words, len);
         let mut bitmap = Bitmap::from_words(words, len, 0);
         bitmap.prepared = true;

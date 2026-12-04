@@ -1,9 +1,10 @@
 //! Storage growth belongs to Column. Frame commits only after every column has
 //! admitted value, offset, payload and validity capacity, including missing pads.
+use std::sync::Arc;
 use super::*;
 
 #[cold]
-pub(crate) fn capacity_error() -> VolasError { VolasError::Overflow("column growth capacity overflow".into()) }
+pub(crate) fn capacity_error() -> VolasError { VolasError::Overflow("cannot reserve column growth: capacity overflow".into()) }
 #[cold]
 pub(crate) fn allocation_error(error: std::collections::TryReserveError) -> VolasError {
     VolasError::Overflow(format!("cannot reserve column growth: {error}"))
@@ -15,9 +16,20 @@ fn missing(source: Option<&Column>, cell: Option<usize>) -> bool {
     source.is_none_or(|s| cell.map_or_else(|| s.validity().is_some_and(Validity::has_nulls), |row| !s.is_valid(row)))
 }
 
-fn reserve_nullable<T: crate::buffer::Element + Clone>(buffer: &mut Buffer<T>, validity: &mut Validity, added: usize, source: Option<&Column>, cell: Option<usize>, replaces: bool) -> Result<()> {
-    buffer.try_reserve_from(written_from(buffer.len(), replaces), added)?;
-    validity.prepare_growth(buffer.len(), added, missing(source, cell))
+#[inline]
+fn str_net_growth(dst: &StrBuffer, bytes: usize, replaces: bool) -> usize {
+    let removed = if replaces && !dst.is_empty() { dst.get(dst.len() - 1).len() } else { 0 };
+    bytes.saturating_sub(removed)
+}
+
+#[inline]
+fn source_str_bytes(source: Option<&Column>, cell: Option<usize>) -> usize {
+    match source {
+        Some(Column { data: ColumnData::Str(s, _) }) => {
+            cell.map_or_else(|| s.buffers().1.len(), |row| s.get(row).len())
+        }
+        _ => 0,
+    }
 }
 
 /// The first row an admitted commit writes: the last row when it is replaced,
@@ -297,29 +309,140 @@ impl Column {
         }
     }
 
+    /// Bytes [`prepare_growth`](Self::prepare_growth) will require across value,
+    /// offset, payload and validity storage (`0` when already prepared).
+    pub(crate) fn growth_bytes(
+        &self,
+        added: usize,
+        source: Option<&Column>,
+        cell: Option<usize>,
+        replaces: bool,
+    ) -> Result<u128> {
+        self.growth_bytes_with(added, source_str_bytes(source, cell), missing(source, cell), replaces)
+    }
+
+    pub(crate) fn growth_bytes_with(
+        &self,
+        added: usize,
+        str_bytes: usize,
+        has_missing: bool,
+        replaces: bool,
+    ) -> Result<u128> {
+        match &self.data {
+            ColumnData::F64(b) => b.growth_bytes(written_from(b.len(), replaces), added),
+            ColumnData::F32(b) => b.growth_bytes(written_from(b.len(), replaces), added),
+            ColumnData::Datetime(b) => b.growth_bytes(written_from(b.len(), replaces), added),
+            ColumnData::Bool(b, v) => Ok(b
+                .growth_bytes(written_from(b.len(), replaces), added)?
+                .saturating_add(v.growth_bytes(b.len(), added, has_missing)?)),
+            ColumnData::I64(b, v) => Ok(b
+                .growth_bytes(written_from(b.len(), replaces), added)?
+                .saturating_add(v.growth_bytes(b.len(), added, has_missing)?)),
+            ColumnData::I32(b, v) => Ok(b
+                .growth_bytes(written_from(b.len(), replaces), added)?
+                .saturating_add(v.growth_bytes(b.len(), added, has_missing)?)),
+            ColumnData::Str(b, v) => Ok(b
+                .growth_bytes(added, str_net_growth(b, str_bytes, replaces), replaces)?
+                .saturating_add(v.growth_bytes(b.len(), added, has_missing)?)),
+        }
+    }
+
     /// Prepare COW and allocation before index/replacement/cache publication.
     /// Values and input facts stay unchanged, including on a reservation error.
     pub(crate) fn prepare_growth(&mut self, added: usize, source: Option<&Column>, cell: Option<usize>, replaces: bool) -> Result<()> {
+        self.prepare_growth_with(added, source_str_bytes(source, cell), missing(source, cell), replaces)
+    }
+
+    pub(crate) fn prepare_growth_with(&mut self, added: usize, str_bytes: usize, has_missing: bool, replaces: bool) -> Result<()> {
+        let bytes = self.growth_bytes_with(added, str_bytes, has_missing, replaces)?;
+        if bytes > 0 {
+            crate::admit_bytes(self.len().saturating_add(added), bytes, "column growth")?;
+        }
         match &mut self.data {
             ColumnData::F64(b) => b.try_reserve_from(written_from(b.len(), replaces), added)?,
             ColumnData::F32(b) => b.try_reserve_from(written_from(b.len(), replaces), added)?,
             ColumnData::Datetime(b) => b.try_reserve_from(written_from(b.len(), replaces), added)?,
-            ColumnData::Bool(b, v) => reserve_nullable(b, v, added, source, cell, replaces)?,
-            ColumnData::I64(b, v) => reserve_nullable(b, v, added, source, cell, replaces)?,
-            ColumnData::I32(b, v) => reserve_nullable(b, v, added, source, cell, replaces)?,
+            ColumnData::Bool(b, v) => {
+                b.try_reserve_from(written_from(b.len(), replaces), added)?;
+                v.prepare_growth(b.len(), added, has_missing)?;
+            }
+            ColumnData::I64(b, v) => {
+                b.try_reserve_from(written_from(b.len(), replaces), added)?;
+                v.prepare_growth(b.len(), added, has_missing)?;
+            }
+            ColumnData::I32(b, v) => {
+                b.try_reserve_from(written_from(b.len(), replaces), added)?;
+                v.prepare_growth(b.len(), added, has_missing)?;
+            }
             ColumnData::Str(b, v) => {
-                // A replacement can change payload size as well as its suffix.
-                let bytes = match source {
-                    Some(Column { data: ColumnData::Str(s, _) }) => cell.map_or_else(|| s.buffers().1.len(), |row| s.get(row).len()),
-                    _ => 0,
-                };
-                // The frame's admitted replacement removes its previous tail.
-                // Reserve net payload growth, not bytes that will be truncated.
-                let removed = if replaces { b.get(b.len() - 1).len() } else { 0 };
-                b.prepare_growth(added, bytes.saturating_sub(removed), replaces)?;
-                v.prepare_growth(b.len(), added, missing(source, cell))?;
+                b.prepare_growth(added, str_net_growth(b, str_bytes, replaces), replaces)?;
+                v.prepare_growth(b.len(), added, has_missing)?;
             }
         }
+        Ok(())
+    }
+
+    /// Bytes [`prepare_scatter`](Self::prepare_scatter) will require to make rows
+    /// from `from` on (and their validity mask) exclusively writable.
+    pub(crate) fn scatter_growth_bytes(&self, from: usize, has_missing: bool) -> Result<u128> {
+        match &self.data {
+            ColumnData::F64(b) => b.growth_bytes(from, 0),
+            ColumnData::F32(b) => b.growth_bytes(from, 0),
+            ColumnData::Datetime(b) => b.growth_bytes(from, 0),
+            ColumnData::Bool(b, v) => {
+                Ok(b.growth_bytes(from, 0)?.saturating_add(v.scatter_growth_bytes(b.len(), from, has_missing)?))
+            }
+            ColumnData::I64(b, v) => {
+                Ok(b.growth_bytes(from, 0)?.saturating_add(v.scatter_growth_bytes(b.len(), from, has_missing)?))
+            }
+            ColumnData::I32(b, v) => {
+                Ok(b.growth_bytes(from, 0)?.saturating_add(v.scatter_growth_bytes(b.len(), from, has_missing)?))
+            }
+            ColumnData::Str(_, _) => unreachable!("strings rebuild rather than scatter in place"), // LCOV_EXCL_LINE
+        }
+    }
+
+    /// Fallibly make rows `[from, len)` exclusively writable without publishing
+    /// an all-valid bitmap on `self`, returning any staged bitmap for commit.
+    pub(crate) fn stage_scatter(&mut self, from: usize, has_missing: bool) -> Result<Option<Arc<crate::Bitmap>>> {
+        let bytes = self.scatter_growth_bytes(from, has_missing)?;
+        if bytes > 0 {
+            crate::admit_bytes(self.len(), bytes, "column write bytes")?;
+        }
+        match &mut self.data {
+            ColumnData::F64(b) => { b.try_reserve_from(from, 0)?; Ok(None) }
+            ColumnData::F32(b) => { b.try_reserve_from(from, 0)?; Ok(None) }
+            ColumnData::Datetime(b) => { b.try_reserve_from(from, 0)?; Ok(None) }
+            ColumnData::Bool(b, v) => {
+                b.try_reserve_from(from, 0)?;
+                v.stage_scatter(b.len(), from, has_missing)
+            }
+            ColumnData::I64(b, v) => {
+                b.try_reserve_from(from, 0)?;
+                v.stage_scatter(b.len(), from, has_missing)
+            }
+            ColumnData::I32(b, v) => {
+                b.try_reserve_from(from, 0)?;
+                v.stage_scatter(b.len(), from, has_missing)
+            }
+            ColumnData::Str(_, _) => unreachable!("strings rebuild rather than scatter in place"), // LCOV_EXCL_LINE
+        }
+    }
+
+    pub(crate) fn install_staged_validity(&mut self, staged: Option<Arc<crate::Bitmap>>) {
+        match &mut self.data {
+            ColumnData::Bool(_, v) | ColumnData::I64(_, v) | ColumnData::I32(_, v) => {
+                v.install_staged(staged);
+            }
+            _ => {}
+        }
+    }
+
+    /// Fallibly make rows `[from, len)` and their validity writable before an
+    /// immediate in-place scatter or tail write.
+    pub(crate) fn prepare_scatter(&mut self, from: usize, has_missing: bool) -> Result<()> {
+        let staged = self.stage_scatter(from, has_missing)?;
+        self.install_staged_validity(staged);
         Ok(())
     }
 

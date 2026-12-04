@@ -53,7 +53,9 @@ enum WriteAction {
 pub struct CellWrites<'a> {
     frame: &'a mut DataFrame,
     writes: Vec<CheckedWrite>,
+    staged_validity: Vec<(usize, Option<std::sync::Arc<crate::Bitmap>>)>,
     next_lead: Option<Option<super::lead::Lead>>,
+    next_names: Option<std::sync::Arc<Vec<String>>>,
 }
 
 impl CellWrites<'_> {
@@ -116,12 +118,21 @@ impl CellWrites<'_> {
     /// stale.
     pub fn land(self) {
         let frame = self.frame;
-        for w in self.writes {
-            match w.action {
-                WriteAction::InPlace(values) => frame.columns[w.col].scatter_fixed(&w.rows, &values),
-                WriteAction::Replace(column) => frame.columns[w.col] = column,
+        if let Some(names) = self.next_names {
+            frame.names = names;
+        }
+        for (col, staged) in self.staged_validity {
+            frame.columns[col].install_staged_validity(staged);
+        }
+        for w in &self.writes {
+            match &w.action {
+                WriteAction::InPlace(values) => frame.columns[w.col].scatter_fixed(&w.rows, values),
+                WriteAction::Replace(column) => frame.columns[w.col] = column.clone(),
             }
             frame.invalidate_computed_on_write_at(w.col);
+        }
+        for w in &self.writes {
+            frame.columns[w.col].finish_growth();
         }
         if let Some(lead) = self.next_lead {
             frame.lead = lead;
@@ -169,10 +180,11 @@ impl DataFrame {
         }
 
         // Phase 2: admit cumulative materialized bytes across the whole batch
-        // (including any lead trim triggered by invalidating a cached column)
-        // before allocating any rebuilt string buffer, trimmed lead, or COW copy.
+        // (including any lead trim triggered by invalidating a cached column,
+        // rebuilt strings, fixed-width COW, and newly materialized validity masks)
+        // before allocating any buffer.
         let mut total_bytes = 0u128;
-        let mut seen_fixed = crate::SeededHashSet::default();
+        let mut fixed_prep: crate::SeededHashMap<usize, (usize, bool)> = Default::default();
         let mut written_computed = crate::SeededHashSet::default();
         for (col, rows, values) in &validated {
             let column = &self.columns[*col];
@@ -180,10 +192,28 @@ impl DataFrame {
                 written_computed.insert(self.names[*col].as_str());
             }
             if column.dtype() == DType::Utf8 {
-                total_bytes = total_bytes.saturating_add(scatter_str_bytes(column, rows, values));
-            } else if seen_fixed.insert(*col) {
-                total_bytes = total_bytes.saturating_add(column.storage_bytes());
+                let extra_val = if !column.has_missing() && values.has_missing() {
+                    column.len().div_ceil(8) as u128
+                } else {
+                    0
+                };
+                total_bytes = total_bytes
+                    .saturating_add(scatter_str_bytes(column, rows, values))
+                    .saturating_add(extra_val);
+            } else {
+                let min_row = rows.iter().copied().min().unwrap();
+                let missing = values.has_missing();
+                fixed_prep
+                    .entry(*col)
+                    .and_modify(|(from, has_missing)| {
+                        *from = (*from).min(min_row);
+                        *has_missing |= missing;
+                    })
+                    .or_insert((min_row, missing));
             }
+        }
+        for (&col, &(from, has_missing)) in &fixed_prep {
+            total_bytes = total_bytes.saturating_add(self.columns[col].scatter_growth_bytes(from, has_missing)?);
         }
         let lead_trim_bytes = if written_computed.is_empty() {
             0
@@ -197,8 +227,11 @@ impl DataFrame {
         } else {
             self.prepared_trimmed_lead(|name| written_computed.contains(name))?
         };
+        let next_names = (!written_computed.is_empty() && std::sync::Arc::strong_count(&self.names) > 1)
+            .then(|| std::sync::Arc::new((*self.names).clone()));
 
-        // Phase 3: rebuild admitted string columns.
+        // Phase 3: rebuild admitted string columns and prepare fixed-width COW +
+        // validity masks fallibly so `CellWrites::land` cannot allocate or fail.
         let mut checked: Vec<CheckedWrite> = Vec::with_capacity(validated.len());
         for (col, rows, values) in validated {
             let column = &self.columns[col];
@@ -218,7 +251,12 @@ impl DataFrame {
             };
             checked.push(CheckedWrite { col, rows, action });
         }
-        Ok(CellWrites { frame: self, writes: checked, next_lead })
+        let mut staged_validity = Vec::with_capacity(fixed_prep.len());
+        for (col, (from, has_missing)) in fixed_prep {
+            let staged = self.columns[col].stage_scatter(from, has_missing)?;
+            staged_validity.push((col, staged));
+        }
+        Ok(CellWrites { frame: self, writes: checked, staged_validity, next_lead, next_names })
     }
 
     /// Rows `[start, end)` as bars of this frame's data columns (every column but the

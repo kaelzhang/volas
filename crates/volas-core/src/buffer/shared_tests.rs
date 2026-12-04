@@ -6,9 +6,12 @@ use super::*;
 fn generated_appends_claim_capacity_before_writing() {
     let mut labels = Buffer::from(vec![1_i64, 2]);
     let before = labels.clone();
-    labels.try_extend_generated(8, |i| 3 + i as i64).unwrap();
-    labels.try_extend_generated(1, |_| 11).unwrap();
-    assert!(labels.try_extend_generated(usize::MAX, |_| 0).is_err());
+    labels.try_reserve(8).unwrap();
+    labels.extend_generated(8, |i| 3 + i as i64);
+    labels.try_reserve(1).unwrap();
+    labels.extend_generated(1, |_| 11);
+    labels.extend_generated(0, |_| 0);
+    assert!(labels.try_reserve(usize::MAX).is_err());
     assert_eq!(before.as_slice(), &[1, 2]);
     assert_eq!(labels.as_slice(), &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 }
