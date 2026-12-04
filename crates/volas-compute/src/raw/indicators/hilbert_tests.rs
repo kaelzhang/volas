@@ -306,3 +306,74 @@ fn a_core_span_outside_the_input_is_refused_before_a_bar_is_read() {
     core.steps::<false>(&price, PERIOD_START..price.len(), |_, _, _| seen += 1);
     assert_eq!(seen, price.len() - PERIOD_START);
 }
+
+#[test]
+fn mama_scale_state_rejects_out_of_range_and_overflowing_shifts_without_mutating() {
+    let zeros = [0.0; 33];
+    let base = mama_state(&zeros, 0.5, 0.05).unwrap();
+    assert!(mama_state_admits(&base));
+
+    // Boundary shifts for lowered == 0: +/-1100 succeed and remain admissible; +/-1101 fail untouched.
+    for shift in [-1100, 1100] {
+        let mut buf = base.clone();
+        assert!(mama_scale_state(&mut buf, shift).is_some(), "shift={shift}");
+        assert!(mama_state_admits(&buf), "admit shift={shift}");
+    }
+    for shift in [-1101, 1101, i32::MIN, i32::MAX] {
+        let mut buf = base.clone();
+        assert!(mama_scale_state(&mut buf, shift).is_none(), "reject shift={shift}");
+        assert_eq!(buf, base, "kernel buffer must remain untouched on shift={shift}");
+    }
+
+    // Sequential shifts that overflow i32 (`1 + i32::MAX`, `-1 + i32::MIN`) must not panic or mutate.
+    let mut plus_one = base.clone();
+    assert!(mama_scale_state(&mut plus_one, 1).is_some());
+    let before = plus_one.clone();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        mama_scale_state(&mut plus_one, i32::MAX)
+    }));
+    assert!(res.is_ok(), "1 + i32::MAX must not panic");
+    assert!(res.unwrap().is_none(), "1 + i32::MAX must return None");
+    assert_eq!(plus_one, before);
+
+    let mut minus_one = base.clone();
+    assert!(mama_scale_state(&mut minus_one, -1).is_some());
+    let before = minus_one.clone();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        mama_scale_state(&mut minus_one, i32::MIN)
+    }));
+    assert!(res.is_ok(), "-1 + i32::MIN must not panic");
+    assert!(res.unwrap().is_none(), "-1 + i32::MIN must return None");
+    assert_eq!(minus_one, before);
+
+    // Lowered history (`lowered == 64`): spread admits down to -1164 and rejects -1165 / 1101.
+    let high_prices = [2.0_f64.powi(1005); 33];
+    let lowered_base = mama_state(&high_prices, 0.5, 0.05).unwrap();
+    let lowered = lowered_base[CORE_STATE_LEN - 1] as i32;
+    assert_eq!(lowered, 64);
+    let spread = lowered_base[CORE_STATE_LEN - 2] as i32;
+    let mut at_lo = lowered_base.clone();
+    assert!(mama_scale_state(&mut at_lo, -1100 - lowered - spread).is_some());
+    assert!(mama_state_admits(&at_lo));
+    let mut past_lo = lowered_base.clone();
+    assert!(mama_scale_state(&mut past_lo, -1101 - lowered - spread).is_none());
+    assert_eq!(past_lo, lowered_base);
+    let mut past_hi = lowered_base.clone();
+    assert!(mama_scale_state(&mut past_hi, 1101 - spread).is_none());
+    assert_eq!(past_hi, lowered_base);
+
+    // Direct owner check on `HtCoreState::rescale_units`: out-of-range and overflowing
+    // shifts return None without mutating serialized core words.
+    let raw_core: &[f64; CORE_STATE_LEN] = base[..CORE_STATE_LEN].try_into().unwrap();
+    let mut core = HtCoreState::deserialize(raw_core).unwrap();
+    let snapshot = core.serialize();
+    assert!(core.rescale_units(1101).is_none());
+    assert_eq!(core.serialize(), snapshot);
+    assert!(core.rescale_units(-1101).is_none());
+    assert_eq!(core.serialize(), snapshot);
+    assert!(core.rescale_units(1).is_some());
+    let after_one = core.serialize();
+    assert_eq!(after_one[CORE_STATE_LEN - 3], 1.0, "non-zero spread activates careful discriminator");
+    assert!(core.rescale_units(i32::MAX).is_none());
+    assert_eq!(core.serialize(), after_one);
+}

@@ -7,7 +7,9 @@ use super::generic::{FiniteKind, MaKind, RecursiveKind};
 use super::ma::{wma_initial, wma_row, WMA_STATE};
 
 mod bank;
+mod finite_ppo;
 mod ppo;
+pub use finite_ppo::{finite_ppo_in_place, finite_ppo_row};
 pub use ppo::RecursivePpo;
 
 /// A moving average of any TA-Lib MA type (0 through 8) as a resumable stage over any series, for the commands composed of them

@@ -183,6 +183,19 @@ pub(crate) fn exact_mean_from_csum(sum: Csum, exp: i32, denom: f64) -> f64 {
     wide.divided_by_wide(Wide::of(denom))
 }
 
+/// Exact 53-bit `Wide` mean `(sum * 2^exp) / denom` from an exact scaled `Csum`,
+/// normalized to `[1, 2)` before `mean_of_words` so subnormal remainders never round early.
+#[inline]
+pub(super) fn wide_mean_from_csum(sum: Csum, exp: i32, denom: f64) -> Wide {
+    let (hi, lo) = sum.words();
+    if hi == 0.0 {
+        return Wide::of(0.0);
+    }
+    let e = exponent(hi);
+    let m = volas_core::float::mean_of_words((shift(hi, -e), shift(lo, -e)), denom);
+    Wide::new(m, exp + e)
+}
+
 /// Convert a scaled exact `Csum` at `2^exp` into an unscaled `Csum` (for sum output
 /// and continuation state publication).
 pub(crate) fn csum_from_scaled(sum: Csum, exp: i32) -> Csum {
@@ -356,6 +369,17 @@ impl Default for AmortizedSum {
 }
 
 impl AmortizedSum {
+    /// Ensure the sliding sum covers `[win_start(i, window)..=i]` (skipping missing rows),
+    /// sliding across gaps smaller than `window` so arbitrary sparse triggers stay amortized O(n).
+    pub(crate) fn advance(&mut self, i: usize, window: usize, n: usize, row: &impl Fn(usize) -> f64) {
+        if self.next_row < i && i - self.next_row < window {
+            for k in self.next_row..i {
+                self.step(k, window, n, row);
+            }
+        }
+        self.step(i, window, n, row);
+    }
+
     /// Ensure the sliding sum covers `[win_start(i, window)..=i]` (skipping missing rows).
     pub(crate) fn step(&mut self, i: usize, window: usize, n: usize, row: &impl Fn(usize) -> f64) {
         let rolling = window != usize::MAX;
@@ -492,6 +516,14 @@ impl AmortizedSum {
         match &self.mode {
             SumMode::Scaled { exp, sum } => exact_mean_from_csum(*sum, *exp, denom),
             SumMode::Wide { sum } => sum.divided_by_wide(Wide::of(denom)),
+        }
+    }
+
+    /// Exact 53-bit `Wide` mean of the current window divided by `denom`.
+    pub(crate) fn wide_mean(&self, denom: f64) -> Wide {
+        match &self.mode {
+            SumMode::Scaled { exp, sum } => wide_mean_from_csum(*sum, *exp, denom),
+            SumMode::Wide { sum } => sum.mean_by(denom),
         }
     }
 
