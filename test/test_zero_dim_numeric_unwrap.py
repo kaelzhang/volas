@@ -432,3 +432,212 @@ def test_non_ndarray_numeric_objects_keep_python_protocol():
         df.iat[0, 0] = FailingIndex()
     with pytest.raises(RuntimeError, match="custom index error"):
         operator.getitem(df.iloc, FailingIndex())
+
+
+# --- Positional slices unwrap 0-d integer arrays via the NumPy base class ---
+
+
+class _ZeroIndex(np.ndarray):
+    """Subclass whose __index__ returns 0 regardless of the stored element."""
+
+    def __index__(self):
+        return 0
+
+    def __getitem__(self, key):
+        raise AssertionError("subclass __getitem__ must not be called")
+
+    def item(self, *args):
+        raise AssertionError("subclass item() must not be called")
+
+
+class _OneIndex(np.ndarray):
+    """Subclass whose __index__ returns 1 regardless of dtype, rank, or element."""
+
+    def __index__(self):
+        return 1
+
+    def __getitem__(self, key):
+        raise AssertionError("subclass __getitem__ must not be called")
+
+    def item(self, *args):
+        raise AssertionError("subclass item() must not be called")
+
+
+@pytest.mark.parametrize("cls", [_ZeroIndex, _DifferentValue, _RaisingOverride],
+                         ids=["zero-index", "different-value", "raising-override"])
+@pytest.mark.parametrize("dtype", [">i4", "i4", ">i8", ">u4", ">u8"])
+def test_zero_dim_integer_subclass_in_positional_slice_reads(cls, dtype):
+    k = _make_zero_dim(2, dtype, cls)
+    df = DataFrame({
+        "a": [10, 20, 30, 40],
+        "b": [1, 2, 3, 4],
+        "c": [5, 6, 7, 8],
+    })
+    s = df["a"]
+
+    # DataFrame.iloc row slices: start, stop, step
+    assert df.iloc[k:]["a"].to_list() == [30, 40]
+    assert df.iloc[:k]["a"].to_list() == [10, 20]
+    assert df.iloc[::k]["a"].to_list() == [10, 30]
+
+    # DataFrame.iloc 2-D row + column slices
+    assert df.iloc[:k, k:].columns == ["c"]
+    assert df.iloc[:k, k:]["c"].to_list() == [5, 6]
+    assert df.iloc[k:, :k].columns == ["a", "b"]
+    assert df.iloc[k:, :k]["b"].to_list() == [3, 4]
+    assert df.iloc[::k, ::k].columns == ["a", "c"]
+    assert df.iloc[::k, ::k]["c"].to_list() == [5, 7]
+
+    # DataFrame bracket positional slice, Series bracket slice, Series.iloc slice
+    assert df[k:]["a"].to_list() == [30, 40]
+    assert df[:k]["a"].to_list() == [10, 20]
+    assert df[::k]["a"].to_list() == [10, 30]
+    assert s[k:].to_list() == [30, 40]
+    assert s[:k].to_list() == [10, 20]
+    assert s[::k].to_list() == [10, 30]
+    assert s.iloc[k:].to_list() == [30, 40]
+    assert s.iloc[:k].to_list() == [10, 20]
+    assert s.iloc[::k].to_list() == [10, 30]
+
+    # Label-slice step uses the same integer admission
+    assert df.loc[::k, "a"].to_list() == [10, 30]
+    assert df.loc[:, ::k].columns == ["a", "c"]
+    assert s.loc[::k].to_list() == [10, 30]
+
+
+@pytest.mark.parametrize("cls", [_ZeroIndex, _DifferentValue, _RaisingOverride],
+                         ids=["zero-index", "different-value", "raising-override"])
+def test_zero_dim_integer_subclass_in_positional_slice_writes_plain_and_cached(cls):
+    k = _make_zero_dim(2, ">i4", cls)
+
+    # Plain column writes for start, stop, and step
+    df = DataFrame({"a": [10, 20, 30, 40], "b": [1, 2, 3, 4]})
+    df.iloc[k:, 0] = 99
+    assert df["a"].to_list() == [10, 20, 99, 99]
+
+    df = DataFrame({"a": [10, 20, 30, 40], "b": [1, 2, 3, 4]})
+    df.iloc[:k, 0] = 77
+    assert df["a"].to_list() == [77, 77, 30, 40]
+
+    df = DataFrame({"a": [10, 20, 30, 40], "b": [1, 2, 3, 4]})
+    df.iloc[::k, 0] = 55
+    assert df["a"].to_list() == [55, 20, 55, 40]
+
+    # Cached directive column write must overwrite only the selected rows
+    df_cached = DataFrame({"close": [10.0, 20.0, 30.0, 40.0]})
+    _ = df_cached["ma:2"]  # [nan, 15.0, 25.0, 35.0]
+    df_cached.iloc[k:, 1] = 99.0
+    ma_vals = df_cached["ma:2"].to_list()
+    assert np.isnan(ma_vals[0]) and ma_vals[1:] == [15.0, 99.0, 99.0]
+
+    # Source-column slice write invalidates and recomputes the cached directive on the true range
+    df_src = DataFrame({"close": [10.0, 20.0, 30.0, 40.0]})
+    _ = df_src["ma:2"]
+    df_src.iloc[k:, 0] = 100.0
+    recomputed = df_src["ma:2"].to_list()
+    assert np.isnan(recomputed[0]) and recomputed[1:] == [15.0, 60.0, 100.0]
+
+
+def test_positional_slice_negative_clamped_zero_and_empty_edges():
+    df = DataFrame({"a": [10, 20, 30, 40]})
+    neg1 = _make_zero_dim(-1, ">i4", _ZeroIndex)
+    neg2 = _make_zero_dim(-2, ">i4", _ZeroIndex)
+    zero = _make_zero_dim(0, ">i4", _OneIndex)
+    huge_u64 = _make_zero_dim(2**63, ">u8", _ZeroIndex)
+
+    # Negative bounds and steps read the real signed value
+    assert df.iloc[neg1:]["a"].to_list() == [40]
+    assert df.iloc[:neg1]["a"].to_list() == [10, 20, 30]
+    assert df.iloc[::neg2]["a"].to_list() == [40, 20]
+    assert df.iloc[2:0:neg2]["a"].to_list() == [30]
+    assert df.iloc[neg2:neg1]["a"].to_list() == [30]
+
+    # Zero stored value raises even when subclass __index__ returns 1
+    for op in (lambda: df.iloc[::zero], lambda: df[::zero], lambda: df["a"][::zero], lambda: df["a"].iloc[::zero]):
+        with pytest.raises(ValueError, match="slice step cannot be zero"):
+            op()
+
+    # Out-of-range bounds and steps clamp identically to Python slicing (incl. negative steps & isize::MIN)
+    assert df.iloc[:huge_u64]["a"].to_list() == [10, 20, 30, 40]
+    assert df.iloc[-(10**30):10**30]["a"].to_list() == [10, 20, 30, 40]
+    assert df.iloc[10**30:-(10**30):-1]["a"].to_list() == [40, 30, 20, 10]
+    assert df.iloc[-(10**30):-(10**30):-1]["a"].to_list() == []
+    assert df.iloc[10**30:10**30:1]["a"].to_list() == []
+    assert df.iloc[::-(10**30)]["a"].to_list() == [40]
+    assert df.iloc[::10**30]["a"].to_list() == [10]
+    assert df.iloc[3:1:1]["a"].to_list() == []
+    assert df.iloc[1:3:-1]["a"].to_list() == []
+
+    # Empty frame with positive and negative steps
+    empty = DataFrame({"a": np.array([], dtype=np.int64)})
+    assert empty.iloc[:]["a"].to_list() == []
+    assert empty.iloc[::-1]["a"].to_list() == []
+    assert empty.iloc[-1:5:1]["a"].to_list() == []
+    assert empty.iloc[0:-5:-1]["a"].to_list() == []
+
+    # Unmasked 0-d MaskedArray works as a positional slice bound/step
+    unmasked = np.ma.array(np.array(2, dtype=">i4"), mask=False)
+    assert df.iloc[:unmasked]["a"].to_list() == [10, 20]
+    assert df.iloc[::unmasked]["a"].to_list() == [10, 30]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        np.array(1.0, dtype="f8").view(_OneIndex),
+        np.array(True, dtype="?").view(_OneIndex),
+        np.array([1], dtype="i4").view(_OneIndex),
+        np.array(1.0, dtype="f8"),
+        np.array(True, dtype="?"),
+        1.5,
+    ],
+    ids=["0d-float-sub", "0d-bool-sub", "1d-int-sub", "0d-float", "0d-bool", "py-float"],
+)
+def test_positional_slice_rejects_non_integer_and_non_scalar_ndarrays(bad):
+    df = DataFrame({"a": [10, 20, 30, 40], "b": [1, 2, 3, 4]})
+    s = df["a"]
+
+    for select in (
+        lambda: df.iloc[bad:],
+        lambda: df.iloc[:bad],
+        lambda: df.iloc[::bad],
+        lambda: df.iloc[:, bad:],
+        lambda: df[bad:],
+        lambda: s[bad:],
+        lambda: s.iloc[:bad],
+    ):
+        with pytest.raises(TypeError, match="slice (bound|step) must be an integer"):
+            select()
+
+    with pytest.raises(TypeError, match="slice bound must be an integer"):
+        df.iloc[bad:, 0] = 99
+    assert df["a"].to_list() == [10, 20, 30, 40]
+
+
+def test_positional_slice_non_ndarray_index_protocol_and_error_propagation():
+    class IntLike:
+        def __index__(self):
+            return 2
+
+    class FailingIndex:
+        def __index__(self):
+            raise RuntimeError("slice index boom")
+
+    df = DataFrame({"a": [10, 20, 30, 40]})
+    s = df["a"]
+    idx = IntLike()
+    assert df.iloc[:idx]["a"].to_list() == [10, 20]
+    assert df.iloc[idx:]["a"].to_list() == [30, 40]
+    assert df.iloc[::idx]["a"].to_list() == [10, 30]
+    assert s[:idx].to_list() == [10, 20]
+    assert s.iloc[::idx].to_list() == [10, 30]
+
+    fail = FailingIndex()
+    for select in (
+        lambda: df.iloc[fail:],
+        lambda: df.iloc[:fail],
+        lambda: df.iloc[::fail],
+        lambda: s[:fail],
+    ):
+        with pytest.raises(RuntimeError, match="slice index boom"):
+            select()

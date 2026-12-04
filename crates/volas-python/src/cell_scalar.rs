@@ -223,15 +223,48 @@ impl<'a, 'py> CellScalar<'a, 'py> {
                 if let Some(b) = self.bool_value() {
                     return Ok(Column::bool(vec![b; n]));
                 }
-                let v = self.numeric_operand()?;
-                if let Some(i) = applies(v.extract::<i64>())? {
-                    Ok(Column::i64(vec![i; n]))
-                } else if applies(v.extract::<f64>())?.is_some() {
-                    broadcast(&self.write(DType::F64)?, n)
-                } else {
-                    Err(PyTypeError::new_err("unsupported operand for a comparison"))
-                }
+                self.numeric_broadcast(n, "unsupported operand for a comparison")
             }
+        }
+    }
+
+    /// Broadcast a scalar operand for Series arithmetic (`+ - * / //`), preserving
+    /// NumPy `int32` / `float32` width and rejecting inexact integers past `i64`.
+    pub(crate) fn arithmetic_operand(&self, series_dtype: DType, n: usize) -> PyResult<Column> {
+        if self.is_missing_symbol() {
+            // A missing operand propagates with the Series' dtype.
+            return Ok(Column::na_of(series_dtype, n));
+        }
+        if let Some(b) = self.bool_value() {
+            return Ok(Column::bool(vec![b; n]));
+        }
+        self.numeric_broadcast(n, "unsupported operand for a Series operation")
+    }
+
+    /// Broadcast a non-missing, non-bool numeric scalar to `n` rows, preserving
+    /// NumPy `int32` / `float32` width and rejecting inexact integers past `i64`.
+    /// Shared by Series arithmetic and numeric comparisons.
+    fn numeric_broadcast(&self, n: usize, unsupported: &'static str) -> PyResult<Column> {
+        if let Source::Float(x) = self.source {
+            return Ok(Column::f64(vec![x; n]));
+        }
+        let v = self.numeric_operand()?;
+        if v.is_exact_instance_of::<PyInt>() {
+            return match v.extract::<i64>() {
+                Ok(i) => Ok(Column::i64(vec![i; n])),
+                Err(_) => broadcast(&self.write(DType::F64)?, n),
+            };
+        }
+        if let Some(dtype) = crate::array_like::numpy_dtype(v)? {
+            return numpy_numeric_column(self, &dtype, n, true)?
+                .ok_or_else(|| PyTypeError::new_err(unsupported));
+        }
+        if let Some(i) = applies(v.extract::<i64>())? {
+            Ok(Column::i64(vec![i; n]))
+        } else if applies(v.extract::<f64>())?.is_some() {
+            broadcast(&self.write(DType::F64)?, n)
+        } else {
+            Err(PyTypeError::new_err(unsupported))
         }
     }
 
@@ -274,7 +307,9 @@ impl<'a, 'py> CellScalar<'a, 'py> {
                     ));
                 }
                 if let Some(dtype) = crate::array_like::numpy_dtype(v)? {
-                    return numpy_numeric_broadcast(v, &dtype).map(Some);
+                    return numpy_numeric_column(&scalar, &dtype, 1, false)?
+                        .ok_or_else(crate::coerce::column_value_error)
+                        .map(Some);
                 }
                 if matches!(scalar.value, Cow::Owned(_)) {
                     return Err(crate::coerce::column_value_error());
@@ -377,20 +412,24 @@ fn source_type(item: &Bound<'_, PyAny>) -> PyResult<Source> {
     Ok(Source::Other)
 }
 
-fn numpy_numeric_broadcast(
-    item: &Bound<'_, PyAny>,
+fn numpy_numeric_column(
+    scalar: &CellScalar<'_, '_>,
     dtype: &Bound<'_, numpy::PyArrayDescr>,
-) -> PyResult<Column> {
+    n: usize,
+    exact_f64_fallback: bool,
+) -> PyResult<Option<Column>> {
+    let item = scalar.value();
     match (dtype.kind(), dtype.itemsize()) {
-        (b'i', 4) => Ok(Column::i32(vec![item.extract::<i32>()?])),
-        (b'i', _) => Ok(Column::i64(vec![item.extract::<i64>()?])),
-        (b'u', _) => {
-            let i = item.extract::<i64>().map_err(|_| crate::coerce::int64_overflow())?;
-            Ok(Column::i64(vec![i]))
-        }
-        (b'f', 4) => Ok(Column::f32(vec![item.extract::<f32>()?])),
-        (b'f', _) => Ok(Column::f64(vec![item.extract::<f64>()?])),
-        _ => Err(crate::coerce::column_value_error()),
+        (b'i', 4) => Ok(Some(Column::i32(vec![item.extract::<i32>()?; n]))),
+        (b'i', _) => Ok(Some(Column::i64(vec![item.extract::<i64>()?; n]))),
+        (b'u', _) => match item.extract::<i64>() {
+            Ok(i) => Ok(Some(Column::i64(vec![i; n]))),
+            Err(_) if exact_f64_fallback => broadcast(&scalar.write(DType::F64)?, n).map(Some),
+            Err(_) => Err(crate::coerce::int64_overflow()),
+        },
+        (b'f', 4) => Ok(Some(Column::f32(vec![item.extract::<f32>()?; n]))),
+        (b'f', _) => Ok(Some(Column::f64(vec![item.extract::<f64>()?; n]))),
+        _ => Ok(None),
     }
 }
 
