@@ -383,7 +383,7 @@ mod checkpoint_sharing_tests {
         ).unwrap().with_origin(550).unwrap();
         let reach = crate::lookback::reach(&node);
         frame.set_computed_column(text, volas_core::Column::f64(vec![f64::NAN; 490]), std::sync::Arc::new((*node).clone()), reach).unwrap();
-        let mut carried = frame.continuation();
+        let mut carried = frame.continuation().unwrap();
         carried.computed[0].since = 0;
         carried.computed[0].checkpoint = Some(volas_core::Checkpoint::with_raw(
             549,

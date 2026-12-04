@@ -199,12 +199,12 @@ fn a_recursion_without_a_state_keeps_its_whole_history() {
     let again = tail.rows(3, 4, &NoReplay).unwrap();
     assert_eq!(lead(&again), (0..9).map(f64::from).collect::<Vec<_>>());
     let mut stale = df.clone();
-    stale.invalidate_computed_on_write("close"); // every state dropped
+    stale.invalidate_computed_on_write("close").unwrap(); // every state dropped
     assert_eq!(stale.rows(8, 10, &NoReplay).unwrap().lead_rows(), 8);
     // a recursion replayed from a checkpoint needs only its reach before the rows
     let mut kept = frame(10);
     kept.set_computed_checkpoint("ema", Ok(Checkpoint::with_state(7, vec![7.0])));
-    kept.invalidate_computed_on_write("close");
+    kept.invalidate_computed_on_write("close").unwrap();
     assert_eq!(kept.rows(8, 10, &NoReplay).unwrap().lead_rows(), 3);
 }
 
@@ -248,24 +248,24 @@ fn a_lead_shrinks_with_the_columns_that_read_it() {
     assert_eq!(dropped.computed_checkpoint("ema").map(|cp| cp.at), Some(89));
     // a column that stops being cached stops reading before row 0
     let mut written = tail.clone();
-    written.invalidate_computed_on_write("kcw");
+    written.invalidate_computed_on_write("kcw").unwrap();
     assert_eq!(written.lead_rows(), 3);
     assert_eq!(lead(&written), vec![87.0, 88.0, 89.0]);
     // a copied lead shrinks in place while it stays most of its rows; none is left once no
     // cached column reads before row 0
     // Only the rows after ema's checkpoint (90..95); its kernel tails are in state
     let mut short = df.rows(95, 100, &NoReplay).unwrap();
-    short.invalidate_computed_on_write("kcw");
+    short.invalidate_computed_on_write("kcw").unwrap();
     assert_eq!(short.lead_rows(), 5);
     let mut ma = short.clone();
-    ma.invalidate_computed_on_write("ema");
+    ma.invalidate_computed_on_write("ema").unwrap();
     assert_eq!(lead(&ma), vec![92.0, 93.0, 94.0]);
     // a copied one that stays most of its rows keeps sharing them
     let mut window = frame(10).rows(4, 10, &NoReplay).unwrap();
-    window.invalidate_computed_on_write("ema");
+    window.invalidate_computed_on_write("ema").unwrap();
     assert_eq!(lead(&window), vec![1.0, 2.0, 3.0]);
     let mut bare = ma.clone();
-    bare.invalidate_computed_on_write("ma");
+    bare.invalidate_computed_on_write("ma").unwrap();
     assert_eq!(bare.lead_rows(), 0);
     // a data column the lead does not hold takes any dtype
     let mut added = ma.clone();
@@ -298,7 +298,7 @@ fn anchors_follow_the_rows_and_a_write_drops_them() {
         shared.keep(Checkpoint::with_raw(at, 0, vec![]));
     }
     assert_eq!((anchors.len(), shared.len()), (3, 3));
-    df.invalidate_computed_on_write("close");
+    df.invalidate_computed_on_write("close").unwrap();
     assert_eq!(df.computed_anchors("ema").unwrap().len(), 0);
     assert!(df.computed_anchors("close").is_none());
 }
@@ -688,7 +688,7 @@ fn state_scratch_reuse_handles_unique_shared_and_weak_owners() {
 fn shared_stale_snapshots_match_owned_snapshots_and_survive_refresh_writes() {
     let mut df = frame(4).rows(2, 4, &NoReplay).unwrap();
     for invalidated in [false, true] {
-        if invalidated { df.invalidate_computed_on_write("close"); }
+        if invalidated { df.invalidate_computed_on_write("close").unwrap(); }
         for only in [None, Some("ma"), Some("ema"), Some("close"), Some("absent")] {
             let owned = df.stale_computed_columns(only);
             let shared: Vec<_> = df.shared_stale_computed_columns(only).collect();

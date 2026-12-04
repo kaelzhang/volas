@@ -324,6 +324,7 @@ impl PyDataFrame {
         let view = self.read()?;
         let df = view.as_ref();
         let nullable = crate::pandas::nullable_backend(dtype_backend)?;
+        crate::pandas::admit_to_pandas(df, nullable)?;
         let pd = py.import("pandas")?;
         let data = PyDict::new(py);
         for (name, col) in df.names().iter().zip(df.columns()) {

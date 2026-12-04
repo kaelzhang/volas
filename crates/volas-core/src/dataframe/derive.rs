@@ -121,14 +121,19 @@ impl DataFrame {
         (names, columns)
     }
 
+    /// Cumulative byte footprint of materializing rows `[start, end)` across all
+    /// columns and the index.
+    fn slice_bytes(&self, start: usize, end: usize) -> u128 {
+        crate::sum_column_bytes(&self.columns, |c| c.slice_bytes(start, end))
+            .saturating_add(self.index.slice_bytes(start, end))
+    }
+
     /// Admit the cumulative byte footprint of materializing rows `[start, end)`
     /// across all columns and the index before any slice allocates.
     pub fn admit_slice_bytes(&self, start: usize, end: usize) -> Result<()> {
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
-        let col_bytes = crate::sum_column_bytes(&self.columns, |c| c.slice_bytes(start, end));
-        let total = col_bytes.saturating_add(self.index.slice_bytes(start, end));
-        crate::admit_bytes(end - start, total, "frame slice bytes")
+        crate::admit_bytes(end - start, self.slice_bytes(start, end), "frame slice bytes")
     }
 
     // --- contiguous row selections ----------------------------------------------------
@@ -151,8 +156,13 @@ impl DataFrame {
     fn copied_rows(&self, start: usize, end: usize, replay: &dyn Replay, live: bool) -> Result<DataFrame> {
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
-        self.admit_slice_bytes(start, end)?;
+        let slice_bytes = self.slice_bytes(start, end);
+        crate::admit_bytes(end - start, slice_bytes, "frame slice bytes")?;
         let computed = self.continued_columns(start, end, replay, live);
+        let lead_bytes = self.lead_before_bytes(start, &computed);
+        if lead_bytes > 0 {
+            crate::admit_bytes(end - start, slice_bytes.saturating_add(lead_bytes), "frame slice bytes")?;
+        }
         let mut copied_lead = None;
         let columns: Vec<Column> = if live {
             self.columns.iter().map(|c| c.slice_with_spare(start, end, end - start)).collect::<Result<Vec<_>>>()?
@@ -235,9 +245,14 @@ impl DataFrame {
         let end = self.height;
         let start = end.saturating_sub(rows);
         if start == 0 { return Ok(()); }
-        self.admit_slice_bytes(start, end)?;
+        let slice_bytes = self.slice_bytes(start, end);
+        crate::admit_bytes(end - start, slice_bytes, "frame slice bytes")?;
         let kept = end - start;
         let computed = self.continued_columns(start, end, replay, true);
+        let lead_bytes = self.lead_before_bytes(start, &computed);
+        if lead_bytes > 0 {
+            crate::admit_bytes(kept, slice_bytes.saturating_add(lead_bytes), "frame slice bytes")?;
+        }
         let lead = self.lead_before(start, &computed)?;
         let index = self.index.slice(start, end);
         for column in &mut self.columns { column.compact_range(start, end, kept)?; }
@@ -527,10 +542,10 @@ impl DataFrame {
         let mut df = self.select(&keep)?;
         let computed = keep.iter().filter_map(|n| self.computed.get_key_value(n.as_str()).map(|(key, m)| (Arc::clone(key), m.forked(self.origin)))).collect();
         df.replace_computed(computed);
-        df.note_computed();
+        df.refresh_first_computed();
         if !df.computed.is_empty() {
             df.lead = self.lead.as_ref().map(|l| l.over(&df));
-            df.retrim_lead();
+            df.retrim_lead()?;
         }
         #[cfg(debug_assertions)]
         df.debug_check();

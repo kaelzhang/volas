@@ -507,6 +507,11 @@ impl DataFrame {
                 // exactly is refused here, before anything is written.
                 self.check_lead_dtype(name, &col)?;
                 self.check_checkpoint_dtype(name, &col)?;
+                let next_lead = if self.computed.contains_key(name) {
+                    self.prepared_trimmed_lead(|k| k == name)?
+                } else {
+                    None
+                };
                 // A replaced column may feed any cached directive: `name` loses its own
                 // computed status and every other cache goes stale (one rule for every
                 // writer — `df[name] = …`, `astype`, …).
@@ -516,6 +521,9 @@ impl DataFrame {
                     Arc::make_mut(&mut self.names);
                 }
                 self.columns[i] = col;
+                if let Some(lead) = next_lead {
+                    self.lead = lead;
+                }
                 if computed {
                     // The same computed role survives. Other dependencies still
                     // become stale when its installed values are replaced.

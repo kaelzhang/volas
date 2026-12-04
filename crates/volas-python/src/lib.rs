@@ -439,6 +439,7 @@ fn volas_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
+mod frame_input;
 mod numpy_array;
 mod numpy_export;
 mod pandas;

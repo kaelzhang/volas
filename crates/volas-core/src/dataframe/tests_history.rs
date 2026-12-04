@@ -47,7 +47,7 @@ fn a_checkpoint_moves_with_the_window_drop_only() {
     assert_eq!(later.lead_rows(), 1); // row 6; the checkpoint owns its kernel tails
     assert_eq!(df.clone().computed_checkpoint("ema"), Some(&checkpoint(5)));
     // a write stales the column but keeps its history's checkpoint
-    df.invalidate_computed_on_write("close");
+    df.invalidate_computed_on_write("close").unwrap();
     assert_eq!(df.computed_checkpoint("ema"), Some(&checkpoint(5)));
     df.set_computed_checkpoint("ema", Err(None));
     assert_eq!((df.computed_checkpoint("ema"), df.computed_history_lost("ema")), (None, None));
@@ -64,7 +64,7 @@ fn a_checkpoint_moves_with_the_window_drop_only() {
 #[test]
 fn a_replay_continues_the_column() {
     let mut df = frame(10).retain_tail(6, &NoReplay).unwrap(); // rows 4..10, origin 4
-    df.invalidate_computed_on_write("close"); // stale from row 0, no state
+    df.invalidate_computed_on_write("close").unwrap(); // stale from row 0, no state
     let since = df.computed_columns()[0].1.since;
     df.continue_computed("ema", 2, &Column::f64(vec![7.0, 8.0, 9.0, 10.0]), Some(vec![10.0]), Some(vec![9.0]))
         .unwrap();
@@ -106,7 +106,7 @@ fn computed_boolean_scalars_preserve_nulls_and_copy_on_write() {
     df.set_computed("signal", std::sync::Arc::new(()), Reach {
         lookback: 0, resume: 0, continuation: 0, history: History::Window,
     }).unwrap();
-    df.invalidate_computed_on_write("close");
+    df.invalidate_computed_on_write("close").unwrap();
     let old = df.clone();
     for (row, value) in [0.0, 1.0, f64::NAN].into_iter().enumerate() {
         df.update_computed_value("signal", row, value).unwrap();
@@ -127,7 +127,7 @@ fn computed_scalar_rejects_an_integer_column_without_writing_or_advancing() {
     df.set_computed("integer", std::sync::Arc::new(()), Reach {
         lookback: 0, resume: 0, continuation: 0, history: History::Window,
     }).unwrap();
-    df.invalidate_computed_on_write("close");
+    df.invalidate_computed_on_write("close").unwrap();
     let err = df.update_computed_value("integer", 0, 1.5).unwrap_err();
     assert!(matches!(err, VolasError::DType(_)));
     assert!(err.to_string().contains("computed scalar dtype F64 does not match"));
@@ -293,7 +293,7 @@ fn stale_snapshots_vouch_for_the_exact_carried_cursor_without_owning_its_state()
         assert_eq!(snapshot.state_ready, rows > 0, "a snapshot survives subsequent writes");
         df.set_computed_states("ema", None, None);
         assert!(!df.shared_stale_computed_columns(Some("ema")).next().unwrap().state_ready);
-        df.invalidate_computed_on_write("close");
+        df.invalidate_computed_on_write("close").unwrap();
         assert!(!df.shared_stale_computed_columns(Some("ema")).next().unwrap().state_ready);
     }
 }
@@ -348,9 +348,9 @@ fn rewriting_a_cached_column_from_row_zero_restarts_its_first_present_position()
     let mut source = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1., 2., 3., 4.])], None).unwrap();
     source.set_computed_column("signal", Column::f64(vec![2.; 4]), std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
     let mut frame = source.rows(2, 4, &NoReplay).unwrap();
-    assert_eq!(frame.continuation().computed[0].first_present, Some(0));
+    assert_eq!(frame.continuation().unwrap().computed[0].first_present, Some(0));
     frame.update_computed_tail("signal", 0, &Column::f64(vec![f64::NAN, 7.])).unwrap();
-    let continuation = frame.continuation();
+    let continuation = frame.continuation().unwrap();
     assert_eq!(continuation.computed[0].since, 2);
     assert_eq!(continuation.computed[0].first_present, Some(3));
 }
@@ -378,7 +378,7 @@ fn advancing_past_a_raw_checkpoint_retains_its_prefix_in_the_new_lead() {
     let reach = Reach { lookback: 599, resume: 600, continuation: 599, history: History::Carried };
     frame.set_computed_column("full", Column::f64(vec![0.0; 580]), std::sync::Arc::new(()), reach).unwrap();
     frame.set_computed_column("part", Column::f64(vec![0.0; 580]), std::sync::Arc::new(()), reach).unwrap();
-    let mut carried = frame.continuation();
+    let mut carried = frame.continuation().unwrap();
     carried.computed[0].since = 0;
     carried.computed[0].checkpoint = Some(Checkpoint::with_raw(
         549, 550, vec![("close".into(), Column::i64((0..550).collect()))],
@@ -395,7 +395,7 @@ fn advancing_past_a_raw_checkpoint_retains_its_prefix_in_the_new_lead() {
     assert!(StateAt.continuation(&frame, "full", 1).is_none());
     let sliced = frame.rows(520, 580, &StateAt).unwrap();
     assert_eq!(sliced.lead_rows(), 600);
-    let cont = sliced.continuation();
+    let cont = sliced.continuation().unwrap();
     let lead_col = |name: &str| cont.lead.iter().find(|(n, _)| n == name).unwrap().1.to_f64_vec().unwrap();
     let close_lead = lead_col("close");
     assert_eq!(close_lead[0], 470.0);
@@ -420,7 +420,7 @@ fn lead_before_and_led_return_errors_instead_of_panicking_on_mismatched_history(
         None,
     ).unwrap().with_origin(550).unwrap();
     frame.set_computed_column("full", Column::f64(vec![0.0; 580]), std::sync::Arc::new(()), reach).unwrap();
-    let mut carried = frame.continuation();
+    let mut carried = frame.continuation().unwrap();
     carried.computed[0].since = 0;
     carried.lead_rows = 20;
     carried.lead = vec![("close".into(), Column::i64(vec![inexact; 20]))];
@@ -452,7 +452,7 @@ fn advancing_past_a_zero_column_raw_checkpoint_retains_its_row_extent() {
         None,
     ).unwrap().with_origin(550).unwrap();
     frame.set_computed_column("const_chain", Column::f64(vec![0.0; 580]), std::sync::Arc::new(()), reach).unwrap();
-    let mut carried = frame.continuation();
+    let mut carried = frame.continuation().unwrap();
     carried.computed[0].since = 0;
     carried.computed[0].checkpoint = Some(Checkpoint::with_raw(549, 550, vec![]));
     let base = DataFrame::new(frame.names().to_vec(), frame.columns().to_vec(), None).unwrap();
@@ -472,7 +472,7 @@ fn zero_origin_raw_checkpoint_guards_cell_append_replace_and_fold_writes() {
         None,
     ).unwrap();
     seed.set_computed_column("ema", Column::f64(vec![f64::NAN; 3]), std::sync::Arc::new(()), reach).unwrap();
-    let mut carried = seed.continuation();
+    let mut carried = seed.continuation().unwrap();
     carried.computed[0].checkpoint = Some(Checkpoint::with_raw(
         1,
         2,
@@ -526,7 +526,7 @@ fn zero_origin_raw_checkpoint_guards_cell_append_replace_and_fold_writes() {
         .with_origin(2)
         .unwrap();
     shifted_seed.set_computed_column("ema", Column::f64(vec![f64::NAN; 3]), std::sync::Arc::new(()), reach).unwrap();
-    let mut sc = shifted_seed.continuation();
+    let mut sc = shifted_seed.continuation().unwrap();
     sc.computed[0].since = 0;
     sc.computed[0].checkpoint = Some(Checkpoint::with_raw(1, 2, vec![("x".into(), Column::f64(vec![1.0, 2.0]))]));
     let mut shifted = DataFrame::new(shifted_seed.names().to_vec(), shifted_seed.columns().to_vec(), None)
@@ -619,7 +619,7 @@ fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
         // 4. Restarting one column's history from row 0 on a non-zero-origin frame clears its raw
         // checkpoint in O(1) without rescanning the other state-checkpointed columns.
         let shifted_seed = build_cached(count + 1, 2, 3);
-        let mut carried = shifted_seed.continuation();
+        let mut carried = shifted_seed.continuation().unwrap();
         for meta in &mut carried.computed {
             meta.since = 0;
             meta.checkpoint = Some(Checkpoint::with_state(1, vec![1.0]));
@@ -656,7 +656,7 @@ fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
         let mut df_rec = df_inv.clone();
 
         take_checks();
-        df_inv.invalidate_computed_on_write(&raw_name);
+        df_inv.invalidate_computed_on_write(&raw_name).unwrap();
         let inv_checks = take_checks();
         assert!(
             inv_checks <= 1,
@@ -733,7 +733,7 @@ fn raw_checkpoint_count_tracks_every_transition_removal_copy_and_restore() {
         probe.check_forming_fold(0, &delta, 0, &[(0, 0, crate::CombineOp::Sum)]).unwrap().land(),
         Err(VolasError::DType(_)),
     ));
-    let carried = df.continuation();
+    let carried = df.continuation().unwrap();
     let restored = DataFrame::new(df.names().to_vec(), df.columns().to_vec(), None)
         .unwrap()
         .with_continuation(carried, |_| Ok((std::sync::Arc::new(()), reach)), |_, _| true)
@@ -750,9 +750,9 @@ fn raw_checkpoint_count_tracks_every_transition_removal_copy_and_restore() {
 
     // Removing raw columns via invalidate_computed_on_write, set_column, cell write, and set_computed overwrite.
     let mut f_inv = df.clone();
-    f_inv.invalidate_computed_on_write("a");
+    f_inv.invalidate_computed_on_write("a").unwrap();
     assert!(guarded(&f_inv));
-    f_inv.invalidate_computed_on_write("b");
+    f_inv.invalidate_computed_on_write("b").unwrap();
     assert!(!guarded(&f_inv));
 
     let mut f_col = df.clone();
@@ -781,7 +781,7 @@ fn raw_checkpoint_count_tracks_every_transition_removal_copy_and_restore() {
     ).unwrap().with_origin(2).unwrap();
     shifted_seed.set_computed("a", std::sync::Arc::new(()), reach).unwrap();
     shifted_seed.set_computed("b", std::sync::Arc::new(()), reach).unwrap();
-    let mut sc = shifted_seed.continuation();
+    let mut sc = shifted_seed.continuation().unwrap();
     for meta in &mut sc.computed {
         meta.since = 0;
         meta.checkpoint = Some(raw_cp());

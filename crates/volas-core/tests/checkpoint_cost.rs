@@ -58,7 +58,7 @@ fn a_single_shared_stale_snapshot_allocates_nothing() {
     let mut frame = DataFrame::new(vec!["x".into(), "ema".into()],
         vec![Column::f64(vec![1.0; 4]), Column::f64(vec![2.0; 4])], None).unwrap();
     frame.set_computed("ema", std::sync::Arc::new(()), Reach { lookback: 2, resume: 0, continuation: 2, history: History::Carried }).unwrap();
-    frame.invalidate_computed_on_write("x");
+    frame.invalidate_computed_on_write("x").unwrap();
     let (old, calls, _) = measure(|| frame.stale_computed_columns(None));
     assert_eq!(old.len(), 1);
     assert!(calls >= 2, "the compatibility API owns its name and Vec");

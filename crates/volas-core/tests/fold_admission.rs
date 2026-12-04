@@ -20,7 +20,7 @@ fn schema_changes_retire_proofs_but_value_writes_keep_them() {
     assert!(!plan.matches(&target));
     let plan = FoldLayout::new(&target, |_| CombineOp::Sum).unwrap();
     assert!(!plan.matches(&target.take(&[0]).unwrap()));
-    target.invalidate_computed_on_write("x");
+    target.invalidate_computed_on_write("x").unwrap();
     assert!(!plan.matches(&target));
 }
 
@@ -35,7 +35,7 @@ fn restoring_different_computed_roles_retires_fold_proofs() {
     let restore = |name| {
         let mut cached = plain.clone();
         cached.set_computed(name, Arc::new(()), reach).unwrap();
-        plain.clone().with_continuation(cached.continuation(), |_| Ok((Arc::new(()), reach)), |_, _| true).unwrap()
+        plain.clone().with_continuation(cached.continuation().unwrap(), |_| Ok((Arc::new(()), reach)), |_, _| true).unwrap()
     };
     let left = restore("y");
     let mut right = restore("x");
@@ -58,29 +58,29 @@ fn forming_fold_with_state() -> (DataFrame, DataFrame) {
 #[test]
 fn refold_rejects_an_interior_row_without_disturbing_computed_state() {
     let (mut target, src) = forming_fold_with_state();
-    let before = target.continuation();
+    let before = target.continuation().unwrap();
     assert!(target.refold_forming_row(0, &src, &[(0, 0, CombineOp::Replace)]).is_err());
     assert_eq!(target.column("x").unwrap().as_f64().unwrap(), &[1., 2., 3.]);
-    assert_eq!(target.continuation(), before);
+    assert_eq!(target.continuation().unwrap(), before);
 }
 
 #[test]
 fn checked_forming_fold_rejects_an_interior_row_before_landing() {
     let (mut target, src) = forming_fold_with_state();
-    let before = target.continuation();
+    let before = target.continuation().unwrap();
     assert!(target.check_forming_fold(0, &src, 0, &[(0, 0, CombineOp::Replace)]).is_err());
     assert_eq!(target.column("x").unwrap().as_f64().unwrap(), &[1., 2., 3.]);
-    assert_eq!(target.continuation(), before);
+    assert_eq!(target.continuation().unwrap(), before);
 }
 
 #[test]
 fn marking_an_unknown_column_computed_preserves_schema_and_metadata() {
     let mut target = frame(vec![1.]);
     let layout = FoldLayout::new(&target, |_| CombineOp::Sum).unwrap();
-    let before = target.continuation();
+    let before = target.continuation().unwrap();
     target.set_computed("absent", Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
     assert!(!target.is_computed("absent"));
-    assert_eq!(target.continuation(), before);
+    assert_eq!(target.continuation().unwrap(), before);
     assert!(layout.matches(&target));
 }
 

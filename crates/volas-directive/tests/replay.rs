@@ -388,7 +388,7 @@ fn recomputing_from_row_zero_retires_the_previous_historys_checkpoint() {
     let text = "ema:3+wma:600";
     assert!(frame.computed_checkpoint(text).is_some());
     frame.update_computed_tail(text, 0, &Column::f64(vec![f64::NAN; frame.height()])).unwrap();
-    let continuation = frame.continuation();
+    let continuation = frame.continuation().unwrap();
     assert_eq!(continuation.computed[0].since, frame.origin());
     assert!(continuation.computed[0].checkpoint.is_none());
 }
