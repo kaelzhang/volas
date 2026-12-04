@@ -162,8 +162,8 @@ pub(super) fn marks(df: &DataFrame) -> Result<Vec<usize>> {
 
 pub(super) fn admit_and_marks(df: &DataFrame, node: &Ast, want_anchors: bool) -> Result<Vec<usize>> {
     let count = if want_anchors { mark_count(df.origin(), df.height()) } else { 0 };
-    admit_execution(df.into(), node, count)?;
     volas_core::admit_bytes(df.height(), super::working_bytes(node, df.height()), "directive working values")?;
+    admit_execution(df.into(), node, count)?;
     if want_anchors { marks(df) } else { Ok(Vec::new()) }
 }
 
@@ -171,7 +171,6 @@ pub(super) fn admit_and_marks(df: &DataFrame, node: &Ast, want_anchors: bool) ->
 /// last row and the one before (`None` for a directive with no resume).
 pub fn execute_with_states(df: &DataFrame, node: &Ast) -> Result<WithStates> {
     let (column, state, before, _) = if super::prefix::requires_prefix_checkpoint(node) {
-        admit_execution(df.into(), node, 0)?;
         execute_marked(df.into(), node, &[])?
     } else {
         execute_anchored(df, node)?
@@ -208,8 +207,8 @@ pub(super) fn execute_anchored(df: &DataFrame, node: &Ast) -> Result<WithAnchors
 }
 
 pub(super) fn execute_marked(df: Frame<'_>, node: &Ast, requested: &[usize]) -> Result<WithAnchors> {
-    admit_execution(df, node, requested.len())?;
     volas_core::admit_bytes(df.height(), super::working_bytes(node, df.height()), "directive working values")?;
+    admit_execution(df, node, requested.len())?;
     if super::chain::chained(node) {
         return super::chain::with_marked(df.data(), node, requested);
     }
