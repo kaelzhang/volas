@@ -3,6 +3,7 @@
 //!
 //! This crate has no internal `volas-*` dependencies.
 
+pub mod algebra;
 pub mod decimal;
 pub mod exact;
 pub mod ieee;

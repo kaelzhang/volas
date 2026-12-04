@@ -54,7 +54,7 @@ pub fn boll_band_pass(close: &[f64], period: usize, times: f64, line: BollLine, 
 /// Bollinger Band Width from a window's mean and standard deviation.
 #[inline]
 pub fn bbw_value(mean: f64, std: f64) -> f64 {
-    crate::range::product_ratio(std, 4.0, mean)
+    volas_numeric::algebra::product_ratio(std, 4.0, mean)
 }
 
 /// Historical Volatility: the sample (ddof = 1) standard deviation of the one-bar log
@@ -94,7 +94,7 @@ fn accband_base_factor<const BOUNDED: bool>(high: f64, low: f64, upper: bool) ->
     } else if sum == 0.0 || sum.is_subnormal() {
         accband_small_sum(high, low)
     } else {
-        crate::range::product_ratio(h - l, 4.0, sum)
+        volas_numeric::algebra::product_ratio(h - l, 4.0, sum)
     };
     if upper { (high, 1.0 + factor) } else { (low, 1.0 - factor) }
 }
@@ -103,7 +103,7 @@ fn accband_base_factor<const BOUNDED: bool>(high: f64, low: f64, upper: bool) ->
 #[inline(never)]
 fn accband_small_sum(high: f64, low: f64) -> f64 {
     let sum = high + low;
-    if sum == 0.0 { 0.0 } else { crate::range::product_ratio(high - low, 4.0, sum) }
+    if sum == 0.0 { 0.0 } else { volas_numeric::algebra::product_ratio(high - low, 4.0, sum) }
 }
 
 #[inline]

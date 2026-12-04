@@ -261,7 +261,7 @@ fn money_flow_location_wide(high: f64, low: f64, close: f64) -> volas_numeric::w
 pub(super) fn money_flow_volume_parts(high: f64, low: f64, close: f64, volume: f64) -> (f64, f64) {
     let location = money_flow_location(high, low, close);
     let range = high - low;
-    let flow = crate::range::checked_ratio_product(location, range, volume);
+    let flow = volas_numeric::algebra::checked_ratio_product(location, range, volume);
     let flow = std::hint::select_unpredictable(range > 0.0, flow, 0.0);
     // An overflowing range can also hide a recoverable flow by rounding it to zero.
     (std::hint::select_unpredictable(range == f64::INFINITY, f64::NAN, flow), location)
@@ -275,7 +275,7 @@ fn money_flow_plain(high: f64, low: f64, close: f64, volume: f64) -> f64 {
     // A positive finite result has a bit pattern in 1..INFINITY. A single
     // unsigned comparison excludes both signed zeros and non-finite ranges.
     if range.to_bits().wrapping_sub(1) < f64::INFINITY.to_bits() - 1 {
-        crate::range::ratio_product(money_flow_location(high, low, close), range, volume)
+        volas_numeric::algebra::ratio_product(money_flow_location(high, low, close), range, volume)
     } else {
         money_flow_exception(high, low, close, volume, range)
     }
@@ -491,7 +491,7 @@ fn iii_bounded(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<
     let mut out: Vec<_> = high[..n].iter().zip(&low[..n]).zip(close).zip(&volume[..n])
         .map(|(((&h, &l), &c), &v)| range_flow_plain(money_flow_location_plain(h, l, c), h - l, v))
         .collect();
-    crate::range::repair_ratio_products::<false>(&mut out, 0, volas_core::missing::INPUT_MAGNITUDE_LIMIT,
+    volas_numeric::algebra::repair_ratio_products::<false>(&mut out, 0, volas_core::missing::INPUT_MAGNITUDE_LIMIT,
         |i, _| money_flow_volume(high[i], low[i], close[i], volume[i]));
     out
 }

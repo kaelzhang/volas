@@ -1,6 +1,7 @@
 //! Relative Vigor Index and its signal, with batch continuation states.
 
-use super::{resume, tiny_ratio};
+use super::resume;
+use volas_numeric::ieee::ratio_operands_need_tail_recovery;
 use crate::missing;
 use volas_numeric::quotient::QuotientSum;
 use volas_numeric::wide::{Wide, WideSum};
@@ -216,7 +217,7 @@ pub(super) fn rvi_ratio([num, den]: [f64; 2], prices: [&[f64]; 4], n: usize, row
 
 #[inline(always)]
 fn rvi_finite_ratio([num, den]: [f64; 2], has_window: bool, recover: impl FnOnce() -> f64) -> f64 {
-    if tiny_ratio(num, den) && has_window { recover() } else { num / den }
+    if ratio_operands_need_tail_recovery(num, den) && has_window { recover() } else { num / den }
 }
 
 #[cold]

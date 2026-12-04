@@ -1,6 +1,7 @@
-use volas_numeric::exact::Csum;
 use crate::guard::{all_finite, state_after, Order, Slide, Window};
-use volas_numeric::exact::Center;
+use volas_numeric::exact::{Center, Csum};
+use volas_numeric::quotient::QuotientSum;
+use volas_numeric::wide::{Wide, WideSum};
 
 #[inline(always)]
 fn cci_low_limit(period: usize) -> f64 {
@@ -40,7 +41,7 @@ pub fn cci_pass_with(high: &[f64], low: &[f64], close: &[f64], period: usize, or
     let prices = |i: usize| [high[i], low[i], close[i]];
     let plain = |i| typical_of(prices(i));
     let mut tp = crate::range::compose(n, 0, bounded, plain, |i| {
-        crate::range::centered::typical_price_exact(prices(i))
+        typical_price_exact(prices(i))
     });
     if high.iter().chain(low).chain(close).any(|&x| x < 0.0) {
         settle_mixed_typical(&mut tp, bars);
@@ -177,7 +178,7 @@ fn typical_of([h, l, c]: [f64; 3]) -> f64 {
 pub(super) fn typical_checked(prices @ [h, l, c]: [f64; 3]) -> f64 {
     let value = typical_of(prices);
     if !value.is_finite() || ((h.min(l).min(c) < 0.0) & (h.max(l).max(c) > 0.0)) {
-        crate::range::centered::typical_price_exact(prices)
+        typical_price_exact(prices)
     } else {
         value
     }
@@ -191,7 +192,7 @@ fn settle_mixed_typical(tp: &mut [f64], [high, low, close]: [&[f64]; 3]) {
     for (i, slot) in tp.iter_mut().enumerate() {
         let prices @ [h, l, c] = [high[i], low[i], close[i]];
         if (h.min(l).min(c) < 0.0) & (h.max(l).max(c) > 0.0) {
-            *slot = crate::range::centered::typical_price_exact(prices);
+            *slot = typical_price_exact(prices);
         }
     }
 }
@@ -207,7 +208,7 @@ fn cci_value(
 ) -> f64 {
     let center = Center::from_sum(sum.words(), period as f64);
     let (num, sum_dev) = cci_parts(prices.clone(), center);
-    if !crate::range::centered::cci_parts_trusted(num, sum_dev, center, period)
+    if !cci_parts_trusted(num, sum_dev, center, period)
         || sum_dev < cci_low_limit(period)
     {
         return cci_cold(bars, prices, period, row, center, sum_dev);
@@ -232,11 +233,11 @@ fn cci_value_with(
         return cci_read_scaled(bars, prices, period, row, unit, scaled_center(unit));
     }
     let (num, sum_dev) = cci_parts(prices.clone(), center);
-    if !crate::range::centered::cci_parts_trusted(num, sum_dev, center, period)
+    if !cci_parts_trusted(num, sum_dev, center, period)
         || sum_dev < cci_low_limit(period)
     {
         if !cci_needs_rescale(center, sum_dev, period) {
-            return crate::range::centered::cci_exact_window(bars[0], bars[1], bars[2], row + 1 - period..=row);
+            return cci_exact_window(bars[0], bars[1], bars[2], row + 1 - period..=row);
         }
         let unit = crate::range::amortized::window_max_exp(prices.clone());
         return cci_read_scaled(bars, prices, period, row, unit, scaled_center(unit));
@@ -255,7 +256,7 @@ fn cci_cold(
     sum_dev: f64,
 ) -> f64 {
     if !cci_needs_rescale(center, sum_dev, period) {
-        return crate::range::centered::cci_exact_window(bars[0], bars[1], bars[2], row + 1 - period..=row);
+        return cci_exact_window(bars[0], bars[1], bars[2], row + 1 - period..=row);
     }
     let (unit, center) = crate::range::amortized::window_scaled_center(prices.clone(), period as f64);
     cci_read_scaled(bars, prices, period, row, unit, center)
@@ -283,10 +284,10 @@ fn cci_finish_scaled(
     num: f64,
     sum_dev: f64,
 ) -> f64 {
-    if !crate::range::centered::cci_parts_trusted(num, sum_dev, center, period)
+    if !cci_parts_trusted(num, sum_dev, center, period)
         || sum_dev < cci_low_limit(period)
     {
-        crate::range::centered::cci_exact_window(bars[0], bars[1], bars[2], row + 1 - period..=row)
+        cci_exact_window(bars[0], bars[1], bars[2], row + 1 - period..=row)
     } else {
         num / (0.015 * (sum_dev / period as f64))
     }
@@ -335,4 +336,81 @@ pub fn cci_step(
 #[doc(hidden)]
 pub fn cci_state_admits(period: usize, state: &[f64]) -> bool {
     Slide::<1>::from_state_for(Order::AddReadDrop, period, state).is_some()
+}
+
+/// Exact `(h + l + c) / 3` when plain summation overflows or mixed-sign terms cancel.
+#[cold]
+#[inline(never)]
+fn typical_price_exact(prices: [f64; 3]) -> f64 {
+    if prices.iter().any(|x| !x.is_finite()) {
+        return (prices[0] + prices[1] + prices[2]) / 3.0;
+    }
+    let mut sum = WideSum::default();
+    for x in prices {
+        sum.add(Wide::of(x));
+    }
+    sum.divided_by(Wide::of(3.0))
+}
+
+/// Whether CCI's rounded numerator and summed deviation both clear the
+/// `(H + L + C) / 3` rounding-error margin of the window's price level.
+#[inline(always)]
+fn cci_parts_trusted(num: f64, sum_dev: f64, center: Center, period: usize) -> bool {
+    // Each typical price `(H + L + C) / 3` rounds by at most `3u·|tp|`, and
+    // `Σ|tp| ≤ n·|mean| + Σ|tp - mean|`. Requiring both `sum_dev` and `n·|num|`
+    // to exceed `2^-20` of that bound keeps the relative error of both parts
+    // below `~1e-9` and prevents sign flips or false zeros on wide windows
+    // whose last bar lies near the mean.
+    const TRUST_RATIO: f64 = f64::from_bits((1023 - 20) << 52);
+    let n = period as f64;
+    let bound = TRUST_RATIO * (n * center.high().abs() + sum_dev);
+    sum_dev > bound && n * num.abs() > bound
+}
+
+/// Exact CCI over one finite window without rounding `(h + l + c) / 3` or its window mean.
+/// Uses `Δ_j = n·(H_j + L_j + C_j) - Σ_k (H_k + L_k + C_k)` and evaluates
+/// `(n · Δ_last) / (0.015 · Σ_j |Δ_j|)` in exact expansions.
+#[cold]
+#[inline(never)]
+fn cci_exact_window(
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    rows: std::ops::RangeInclusive<usize>,
+) -> f64 {
+    if rows.clone().any(|j| crate::missing::any_of(&[high[j], low[j], close[j]])) {
+        return f64::NAN;
+    }
+    let last = *rows.end();
+    let (lh, ll, lc) = (high[last], low[last], close[last]);
+    if rows.clone().all(|j| high[j] == lh && low[j] == ll && close[j] == lc) {
+        return 0.0;
+    }
+    let period = rows.clone().count();
+    let pf = period as f64;
+    let mut total = WideSum::default();
+    for j in rows.clone() {
+        total.add(Wide::of(high[j]));
+        total.add(Wide::of(low[j]));
+        total.add(Wide::of(close[j]));
+    }
+    let neg_total = total.negated();
+    let mut sum_dev = WideSum::default();
+    let mut num = WideSum::default();
+    let p_wide = Wide::of(pf);
+    for j in rows {
+        let mut dev = neg_total.clone();
+        dev.add_float_product(p_wide, Wide::of(high[j]));
+        dev.add_float_product(p_wide, Wide::of(low[j]));
+        dev.add_float_product(p_wide, Wide::of(close[j]));
+        sum_dev.add_abs(&dev);
+        if j == last {
+            num = dev;
+        }
+    }
+    if num.is_empty() || sum_dev.is_empty() {
+        0.0
+    } else {
+        QuotientSum::ratio_of_sums(num.scaled(pf), sum_dev.scaled(0.015))
+    }
 }

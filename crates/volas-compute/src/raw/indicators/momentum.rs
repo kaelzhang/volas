@@ -1,4 +1,5 @@
 use volas_numeric::exact::Csum;
+use volas_numeric::algebra::{relative_change, relative_change_rounded};
 use crate::guard::{all_finite, own_sums, state_after, Order, Slide, Window};
 use crate::missing;
 use crate::raw::kernels;
@@ -51,9 +52,9 @@ impl Momentum {
         let value = match self {
             Momentum::Mom => return current - prior,
             Momentum::Roc => (current / prior - 1.0) * 100.0,
-            Momentum::Rocp => return rocp_ieee(current, prior),
+            Momentum::Rocp => relative_change(current, prior) + 0.0,
             Momentum::Rocr => current / prior,
-            Momentum::Rocr100 => crate::range::ratio_product(current, prior, 100.0),
+            Momentum::Rocr100 => volas_numeric::algebra::ratio_product(current, prior, 100.0),
         };
         std::hint::select_unpredictable(prior == 0.0, 0.0, value)
     }
@@ -90,7 +91,7 @@ impl Momentum {
                 out
             }
             Self::Rocr => missing::map_terms(n, period, complete, reads, |_, [c, p]| Self::Rocr.ieee_value(c, p)),
-            Self::Rocr100 => crate::range::percentages(period, data[period..].iter().copied().zip(data.iter().copied().take(n - period)),
+            Self::Rocr100 => volas_numeric::algebra::percentages(period, data[period..].iter().copied().zip(data.iter().copied().take(n - period)),
                 |i| self.value(data[i], data[i - period])),
         }
     }
@@ -197,24 +198,10 @@ pub(super) fn add_wide_roc(
     }
 }
 
-/// Fast branchless `(current − prior) / prior` (TA-Lib ROCP), normalizing `-0.0`
-/// to `+0.0`. Callers recover overflowed finite differences through [`rocp_ieee`].
+/// Branchless bounded or first-pass ROCP, with TA-Lib's zero-base convention.
 #[inline(always)]
 fn rocp_fast(current: f64, prior: f64) -> f64 {
-    std::hint::select_unpredictable(prior == 0.0, 0.0, (current - prior) / prior + 0.0)
-}
-
-/// Exact `(current − prior) / prior` (TA-Lib ROCP) for admitted finite inputs,
-/// halving both operands when `current − prior` overflows for opposite-sign extremes.
-#[inline(always)]
-fn rocp_ieee(current: f64, prior: f64) -> f64 {
-    let diff = current - prior;
-    let quotient = if diff.is_finite() {
-        diff / prior
-    } else {
-        (current * 0.5 - prior * 0.5) / (prior * 0.5)
-    };
-    std::hint::select_unpredictable(prior == 0.0, 0.0, quotient + 0.0)
+    std::hint::select_unpredictable(prior == 0.0, 0.0, relative_change_rounded(current, prior) + 0.0)
 }
 
 /// Rate of change percentage: `(data - data[period ago]) / data[period ago]` (TA-Lib ROCP).
@@ -342,10 +329,10 @@ fn willr_value<const BANDED: bool>(highest: f64, lowest: f64, close: f64) -> f64
         let distance = highest - close;
         if range.abs().max(distance.abs()) == f64::INFINITY {
             crate::range::widened([highest, lowest, close], 0, |[h, l, c]| {
-                crate::range::ratio_product(-100.0, h - l, h - c)
+                volas_numeric::algebra::ratio_product(-100.0, h - l, h - c)
             })
         } else {
-            crate::range::ratio_product(-100.0, range, distance)
+            volas_numeric::algebra::ratio_product(-100.0, range, distance)
         }
     }
 }
@@ -698,7 +685,7 @@ fn imi_term(o: f64, c: f64) -> [f64; 2] {
 /// IMI from a window's up / down sums: `100·up/(up+down)`.
 #[inline]
 fn imi_value(up: f64, down: f64) -> f64 {
-    crate::range::ratio_product(up, up + down, 100.0)
+    volas_numeric::algebra::ratio_product(up, up + down, 100.0)
 }
 
 #[inline(always)]
@@ -723,7 +710,7 @@ fn imi_wide(open: &[f64], close: &[f64], rows: std::ops::RangeInclusive<usize>) 
 /// bad bar is NaN rather than silently losing a term.
 #[inline]
 fn ultosc_value([a1, b1, a2, b2, a3, b3]: [f64; 6]) -> f64 {
-    crate::range::weighted_ratio_product([(a1, b1, 4.0), (a2, b2, 2.0), (a3, b3, 1.0)], 7.0, 100.0)
+    volas_numeric::algebra::weighted_average_ratio_product([(a1, b1, 4.0), (a2, b2, 2.0), (a3, b3, 1.0)], 7.0, 100.0)
 }
 
 

@@ -32,7 +32,7 @@ pub fn ttm_squeeze_momentum_with(high: &[f64], low: &[f64], close: &[f64], n: us
         if !bounded && rows.iter().any(|x| x.is_infinite()) {
             repair_regression(&mut sub, rows, n, origin + start, |j| {
                 let i = start + j;
-                range::centered::value_minus_midpoint_mean_wide(
+                volas_numeric::algebra::value_minus_window_midpoint_mean_wide(
                     close[i], hh[i], ll[i], n, &close[i + 1 - n..=i], -64,
                 )
             });
@@ -76,7 +76,7 @@ fn squeeze_delta_bounded(close: &[f64], hh: &[f64], ll: &[f64], n: usize) -> Vec
         if !sum.is_exact() {
             sum = Csum::of(close[i + 1 - n..=i].iter().copied());
         }
-        range::centered::value_minus_midpoint_mean(close[i], hh[i], ll[i], &sum, n, &close[i + 1 - n..=i])
+        volas_numeric::algebra::value_minus_window_midpoint_mean(close[i], hh[i], ll[i], &sum, n, &close[i + 1 - n..=i])
     })
 }
 
@@ -94,7 +94,7 @@ fn squeeze_delta_checked(close: &[f64], hh: &[f64], ll: &[f64], n: usize, origin
         }) {
             Window::Partial | Window::Bad => f64::NAN,
             Window::Sums([sum]) => {
-                let value = range::centered::value_minus_midpoint_mean(
+                let value = volas_numeric::algebra::value_minus_window_midpoint_mean(
                     close[i], hh[i], ll[i], &sum, n, &close[i + 1 - n..=i],
                 );
                 maximum = maximum.max(value.abs().to_bits());

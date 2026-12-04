@@ -389,6 +389,7 @@ every magnitude a float holds, on every path:
   - The product of two ratios in ASI and EMV's division by the box ratio also
     recover their intermediates. EMV keeps the scale of `volume / 1e8`
     separately if it would enter the subnormal range before forming the box.
+    It also retains midpoint displacements below the normal range through box division.
     A zero-range bar with positive volume contributes zero, including after
     an oversized midpoint change;
   - the Acceleration Bands fit the range ratio before reading each edge.

@@ -182,7 +182,7 @@ impl Atr {
         if divisor == 0.0 || !divisor.is_finite() || !factor.is_finite() || lowered.is_normal() {
             read(-self.0, lowered)
         } else {
-            range::scaled_ratio_product(-self.0, divisor, factor, 1.0, range::raise(scale))
+            volas_numeric::algebra::scaled_ratio_product(-self.0, divisor, factor, 1.0, range::raise(scale))
         }
     }
 
@@ -225,7 +225,7 @@ pub fn natr_value(atr: f64, close: f64) -> f64 {
     if close == 0.0 && !atr.is_nan() {
         0.0
     } else {
-        range::ratio_product(atr, close, 100.0)
+        volas_numeric::algebra::ratio_product(atr, close, 100.0)
     }
 }
 

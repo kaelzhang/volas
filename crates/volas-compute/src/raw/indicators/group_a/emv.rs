@@ -1,5 +1,6 @@
 //! Ease of Movement, from each bar's movement through its sliding mean.
 use crate::guard::{Slide, state_after};
+use volas_numeric::algebra::{midpoint_diff_for_ratio, midpoint_diff_from_pairs, midpoint_diff_wide};
 use volas_numeric::wide::Wide;
 use crate::raw::kernels;
 use volas_core::missing::InputFact;
@@ -37,7 +38,6 @@ const VOLUME_SCALE: f64 = 100_000_000.0;
 /// With a range proof the midpoint difference, range and nonzero box fit.
 #[inline(never)]
 fn emv_bounded_terms(high: &[f64], low: &[f64], volume: &[f64]) -> (Vec<f64>, bool) {
-    use crate::range::centered::midpoint_pair_difference;
     use volas_numeric::ieee::two_sum;
     let len = high.len();
     if len < 2 { return (vec![f64::NAN; len], true); }
@@ -47,7 +47,7 @@ fn emv_bounded_terms(high: &[f64], low: &[f64], volume: &[f64]) -> (Vec<f64>, bo
     let mut witness = crate::missing::Finiteness::default();
     let out = crate::range::compose_rows(len, 1, |i| {
         let current = two_sum(high[i], low[i]);
-        let distance = midpoint_pair_difference::<true>(current, previous, high[i], low[i], high[i - 1], low[i - 1]);
+        let distance = midpoint_diff_from_pairs::<true>(current, previous, high[i], low[i], high[i - 1], low[i - 1]);
         let ratio = (volume[i] / VOLUME_SCALE) / (high[i] - low[i]);
         let value = distance / ratio;
         witness.record(value);
@@ -73,21 +73,21 @@ fn emv_terms_with_recovery(high: &[f64], low: &[f64], volume: &[f64]) -> (Vec<f6
 fn emv_term(high: &[f64], low: &[f64], volume: &[f64], i: usize) -> f64 {
     if i == 0 { return f64::NAN; }
     let bar = [high[i], low[i], high[i - 1], low[i - 1], volume[i]];
-    let (distance, range, scaled_volume, box_size) = emv_parts(bar);
+    let (distance, resolved, range, scaled_volume, box_size) = emv_parts(bar);
     let value = distance / box_size;
-    if value.is_finite() && (range == 0.0 || rounded_box(scaled_volume, box_size)) {
+    if value.is_finite() && (range == 0.0 || (resolved && rounded_box(scaled_volume, box_size))) {
         crate::missing::term(&bar, value)
     } else {
-        emv_wide(bar, distance, scaled_volume, box_size, value).value()
+        emv_wide(bar, distance, resolved, scaled_volume, box_size).value()
     }
 }
 
 #[inline(always)]
-fn emv_parts([high, low, prior_high, prior_low, volume]: [f64; 5]) -> (f64, f64, f64, f64) {
-    let distance = crate::range::centered::midpoint_difference::<false>(high, low, prior_high, prior_low);
+fn emv_parts([high, low, prior_high, prior_low, volume]: [f64; 5]) -> (f64, bool, f64, f64, f64) {
+    let (distance, resolved) = midpoint_diff_for_ratio(high, low, prior_high, prior_low);
     let range = high - low;
     let scaled_volume = volume / VOLUME_SCALE;
-    (distance, range, scaled_volume, scaled_volume / range)
+    (distance, resolved, range, scaled_volume, scaled_volume / range)
 }
 
 /// A normal box proves its operands finite and nonzero. The scaled volume must
@@ -95,6 +95,15 @@ fn emv_parts([high, low, prior_high, prior_low, volume]: [f64; 5]) -> (f64, f64,
 #[inline(always)]
 fn rounded_box(scaled_volume: f64, box_size: f64) -> bool {
     scaled_volume.abs() >= f64::MIN_POSITIVE && box_size.is_normal()
+}
+
+#[inline]
+fn wide_distance(distance: f64, resolved: bool, high: f64, low: f64, prior_high: f64, prior_low: f64) -> Wide {
+    if resolved {
+        Wide::of(distance)
+    } else {
+        midpoint_diff_wide(high, low, prior_high, prior_low).mean(1)
+    }
 }
 
 #[cold]
@@ -112,18 +121,14 @@ fn emv_window_wide(high: &[f64], low: &[f64], volume: &[f64], row: usize, n: usi
             return f64::NAN;
         }
         let [h, l, prior_h, prior_l, vol] = bar;
-        let (distance, _, scaled_volume, box_size) = emv_parts(bar);
+        let (distance, resolved, _, scaled_volume, box_size) = emv_parts(bar);
         let value = distance / box_size;
         let use_rounded_box = rounded_box(scaled_volume, box_size);
-        if value.is_finite() && use_rounded_box {
+        if value.is_finite() && use_rounded_box && resolved {
             sum.add_wide(Wide::of(value));
             continue;
         }
-        let distance = if distance.is_finite() && distance.abs() >= f64::MIN_POSITIVE {
-            Wide::of(distance)
-        } else {
-            crate::range::centered::midpoint_difference_sum(h, l, prior_h, prior_l).mean(1)
-        };
+        let distance = wide_distance(distance, resolved, h, l, prior_h, prior_l);
         if use_rounded_box {
             sum.add_weighted_ratio(distance, Wide::of(box_size), Wide::of(1.0));
         } else {
@@ -145,21 +150,13 @@ fn emv_window_wide(high: &[f64], low: &[f64], volume: &[f64], row: usize, n: usi
 
 #[cold]
 #[inline(never)]
-fn emv_wide(bar: [f64; 5], distance: f64, scaled_volume: f64, box_size: f64, value: f64) -> Wide {
+fn emv_wide(bar: [f64; 5], distance: f64, resolved: bool, scaled_volume: f64, box_size: f64) -> Wide {
     if crate::missing::any_of(&bar) { return Wide::of(f64::NAN); }
     let [high, low, prior_high, prior_low, volume] = bar;
-    let use_rounded_box = rounded_box(scaled_volume, box_size);
-    if value.is_finite() && use_rounded_box {
-        return Wide::of(value);
-    }
     // A rounded box in the ordinary range remains the divisor, even when
     // the quotient itself is too large for a single window term.
-    let distance = if distance.is_finite() && distance.abs() >= f64::MIN_POSITIVE {
-        Wide::of(distance)
-    } else {
-        crate::range::centered::midpoint_difference_sum(high, low, prior_high, prior_low).mean(1)
-    };
-    if use_rounded_box {
+    let distance = wide_distance(distance, resolved, high, low, prior_high, prior_low);
+    if rounded_box(scaled_volume, box_size) {
         return distance / Wide::of(box_size);
     }
     let volume = if scaled_volume.is_normal() {

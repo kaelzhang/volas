@@ -60,6 +60,74 @@ def _assert_bits(actual, expected):
     )
 
 
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize(('ulps', 'expected'), [(1, -2.0**-53), (3, -3 * 2.0**-53)])
+def test_emv_recovers_half_subnormal_distance_with_normal_box(path, ulps, expected):
+    normal = 2.0**-1022
+    ulp = math.ulp(0.0)
+    # The prior midpoint is ulps * ulp / 2, and the current box is normal.
+    cols = {'high': [normal + ulps * ulp, 1.0], 'low': [-normal, -1.0],
+            'volume': [1.0, 2e8 * normal]}
+    _assert_bits(_eval_last(cols, 'emv:1', 1, path), expected)
+
+
+@pytest.mark.parametrize('path', PATHS)
+def test_emv_recovers_distance_that_rounds_up_to_minimum_normal(path):
+    normal = 2.0**-1022
+    # Half of (2 * normal - ulp(0)) rounds to normal, losing half an ULP.
+    cols = {'high': [normal, 1.0], 'low': [math.nextafter(normal, 0.0), -1.0],
+            'volume': [1.0, 2e8 * normal]}
+    _assert_bits(_eval_last(cols, 'emv:1', 1, path), math.nextafter(-1.0, 0.0))
+
+
+@pytest.mark.parametrize('path', PATHS)
+def test_emv_preserves_half_subnormal_distance_when_overflowing_terms_cancel(path):
+    normal = 2.0**-1022
+    ulp = math.ulp(0.0)
+    # The last two terms have equal boxes and opposite movements of 2**50.
+    cols = {'high': [normal + ulp, 1.0, 2.0**50 + 1.0, 1.0],
+            'low': [-normal, -1.0, 2.0**50 - 1.0, -1.0],
+            'volume': [1.0, 2e8 * normal, 2e8 * normal, 2e8 * normal]}
+    _assert_bits(_eval_last(cols, 'emv:3', 3, path), -(2.0**-53) / 3)
+
+
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize(('prior', 'current', 'expected'), [
+    (math.nextafter(1.0, 0.0), 1.0, float.fromhex('0x1.0000000000001p-53')),
+    (-1.5e308, 1e308, -1.6666666666666667),
+])
+def test_change_subtracts_prices_before_dividing(path, prior, current, expected):
+    cols = {'close': [prior, current]}
+    _assert_bits(_eval_last(cols, 'change:2', 1, path), expected)
+    _assert_bits(_eval_last(cols, 'rocp:1', 1, path), expected)
+
+
+@pytest.mark.parametrize(('prior', 'current', 'expected'), [
+    (2.0, 3.0, 0.5),
+    (-2.0, -2.0, 0.0),
+    (math.ulp(0.0), 2 * math.ulp(0.0), 1.0),
+    (1e-320, 1e308, math.inf),
+    (math.inf, 1.0, math.nan),
+    (1.0, -math.inf, math.nan),
+    (1.0, math.nan, math.nan),
+])
+def test_change_and_rocp_agree_for_nonzero_bases(prior, current, expected):
+    frame = DataFrame({'close': [prior, current]})
+    for command in ('change:2', 'rocp:1'):
+        actual = frame.exec(command)[-1]
+        if math.isnan(expected):
+            assert math.isnan(actual)
+        else:
+            _assert_bits(actual, expected)
+
+
+@pytest.mark.parametrize('prior', [0.0, -0.0])
+def test_change_and_rocp_keep_their_own_zero_base_results(prior):
+    frame = DataFrame({'close': [prior, 1.0]})
+    assert math.isnan(frame.exec('change:2')[-1])
+    _assert_bits(frame.exec('rocp:1')[-1], 0.0)
+
+
 def _exact_roc(current, prior):
     value = (current / prior - 1.0) * 100.0
     if math.isfinite(value):

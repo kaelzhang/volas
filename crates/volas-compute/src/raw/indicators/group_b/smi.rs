@@ -48,12 +48,12 @@ fn extremum(rows: &[f64], start: f64, reduce: fn(f64, f64) -> f64) -> f64 {
 
 #[inline(always)]
 fn differences([close, high, low]: [f64; 3]) -> [f64; 2] {
-    [range::centered::doubled_value_minus_midpoint::<false>(close, high, low), high - low]
+    [volas_numeric::algebra::doubled_minus_midpoint(close, high, low), high - low]
 }
 
 fn midpoint_deltas<const BOUNDED: bool>(close: &[f64], high: &[f64], low: &[f64]) -> Vec<f64> {
     close.iter().zip(high).zip(low)
-        .map(|((&c, &h), &l)| range::centered::doubled_value_minus_midpoint::<BOUNDED>(c, h, l))
+        .map(|((&c, &h), &l)| volas_numeric::algebra::doubled_minus_midpoint_with::<BOUNDED>(c, h, l))
         .collect()
 }
 
@@ -192,7 +192,7 @@ fn step_cascades(mut values: [f64; 2], ema: MaStage, signal: Option<usize>, row:
 
 #[inline]
 fn ratio(numerator: f64, width: f64) -> f64 {
-    range::ratio_product(numerator, width, 100.0)
+    volas_numeric::algebra::ratio_product(numerator, width, 100.0)
 }
 
 /// Append only the new rows, carrying all EMA stages (including partially seeded ones).

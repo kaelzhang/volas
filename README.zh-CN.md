@@ -973,7 +973,7 @@ Python 选择会检查布尔 Series 的索引对齐，并读取 NumPy MaskedArra
 
 `relative_vigor` 在批量计算和追加续算中都会恢复一侧或两侧加权均值因抵消而舍入为零的比值。`iii` 在中间商下溢时仍保留可表示的资金流，BRAR 保留溢出价差抵消后的次正规余项。Rust 原始 TSI 与 Mass Index 的价差溢出时，双层 EMA 仍从前导 NaN 之后开始预热。[指标数值运算](docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)
 
-有限输入处于极端量级时，通道中点、加权价格、资金流比值、基于 ATR 的通道宽度及方向与波幅类指标仍返回可表示的结果。EFI、EMV、ASI、WAD、加速带、SAR 和 SAREXT 的中间项超出范围时，仍可恢复可表示的结果。EMV 保留缩放进入次正规范围的成交量精度，Keltner 通道宽度支持翻倍时会溢出的有限倍数。WVAD 和使用 AD 收盘位置的指标保留次正规价差。WVAD 的商下溢时会保留指数，直到乘上成交量后再读出结果。详见[指标数值运算](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)。
+有限输入处于极端量级时，通道中点、加权价格、资金流比值、基于 ATR 的通道宽度及方向与波幅类指标仍返回可表示的结果。EFI、EMV、ASI、WAD、加速带、SAR 和 SAREXT 的中间项超出范围时，仍可恢复可表示的结果。EMV 在计算箱体比率时保留次正规成交量的精度，在除以箱体比率时保留次正规中点差的精度。`change` 先求价差再相除，以保留微小的涨跌幅。Keltner 通道宽度支持翻倍时会溢出的有限倍数。WVAD 和使用 AD 收盘位置的指标保留次正规价差。WVAD 的商下溢时会保留指数，直到乘上成交量后再读出结果。详见[指标数值运算](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)。
 BOP、CHOP、MIKE 和 BBI 保留次正规价格贡献。CHOP 可对超出 float64 范围的比值取对数，KST 在平滑超量程的单根变化率时保留其指数。VR、Vortex、BRAR 和 Relative Vigor 在比值一侧舍入为零时也会恢复可表示的结果。RSI、IMI、±DI 和 ULTOSC 保留可表示的微小百分比。窗口求和、CMF、Relative Vigor、SWMA 和 DKX 可恢复溢出中间项抵消后显露的小量。WMA（含 MA 与 MAVP 类型 2）、窗口均值、布林带均值、线性回归指令、CORREL、BETA 和窗口偏度在恢复中间溢出时保留可表示的小项。AD 收盘位置资金流和 EMA 种子也保留抵消后显露的小项。布林带、ALMA 和带倍率的标准差同样支持极端量级。
 
 有限输入的中间量超出范围时，整列方差和协方差仍可恢复可表示的结果。协方差和相关系数保留大项抵消后显露的小交叉乘积。整列和窗口中心矩、`dev` 及 `cci` 保留均值的低位信息，适用于相差一个 float64 间距的输入。二次幂无损缩放且缩放后的算式能在工作精度内分辨结果时，线性回归指令和 CORREL 保留普通算式的舍入。参见[中心矩](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#centred-moments)。

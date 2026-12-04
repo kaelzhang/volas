@@ -502,6 +502,7 @@ class DataFrame:
     # RSI, IMI, ±DI and ULTOSC keep representable percentages from tiny quotients.
     # Recursive dimensionless indicators retain their ratios during long decays.
     # AD close-location flows and EMA seeds retain small terms exposed by cancellation.
+    # EMV keeps subnormal midpoint displacements through box division. Change subtracts prices before dividing.
     def exec(self, directive: str, dtype: str | None = ..., na_value: Any = ...) -> npt.NDArray[Any]:
         """Evaluate a directive. Weighted mean recovery retains small terms through cancellation."""
         ...
