@@ -122,7 +122,7 @@ fn a_resume_declines_a_state_of_another_length() {
         ("efi", 3, Box::new(|s, o| pubd::efi_resume(c, v, 5, from, s, o))),
         ("ema", 1, Box::new(|s, o| pubd::ema_resume(c, 5, from, s, o))),
         ("macd", 2, Box::new(|s, o| pubd::macd_resume(c, 3, 6, from, s, o))),
-        ("macd_signal", 3, Box::new(|s, o| pubd::macd_signal_resume(c, 3, 6, 4, true, from, s, o))),
+        ("macd_signal", 4, Box::new(|s, o| pubd::macd_signal_resume(c, 3, 6, 4, true, from, s, o))),
         ("nvi", 3, Box::new(|s, o| pubd::nvi_resume(c, v, from, s, o))),
         ("obv", 3, Box::new(|s, o| pubd::obv_resume(c, v, from, s, o))),
         ("pvi", 3, Box::new(|s, o| pubd::pvi_resume(c, v, from, s, o))),
@@ -152,8 +152,12 @@ fn a_resume_declines_a_state_of_another_length() {
         for len in 0..=10 {
             let mut out = vec![7.0];
             let mut state = vec![1.0; len];
-            if *name == "trix" && len == *own {
-                state[3] = 0.0;
+            if len == *own {
+                match *name {
+                    "trix" => state[3] = 0.0,
+                    "asi" | "efi" => state[1] = 0.0,
+                    _ => {}
+                }
             }
             let next = resume(&state, &mut out);
             if len == *own {

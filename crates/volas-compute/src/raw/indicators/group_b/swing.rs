@@ -11,7 +11,21 @@ fn asi_si<const WITHIN_BAND: bool>(bars: [f64; 6], t: f64) -> f64 {
     if WITHIN_BAND {
         return std::hint::select_unpredictable(r == 0.0, 0.0, 50.0 * (n / r) * (k / t));
     }
-    if r == 0.0 { return 0.0; }
+    const TINY: f64 = 4.0 * f64::MIN_POSITIVE;
+    if bars.iter().any(|&x| x != 0.0 && x.abs() < TINY)
+        || (n != 0.0 && n.abs() < TINY)
+        || (r != 0.0 && r.abs() < TINY)
+        || (k != 0.0 && k.abs() < TINY)
+    {
+        return f64::NAN;
+    }
+    if r == 0.0 {
+        return if bars.iter().all(|x| x.is_finite()) && t.is_finite() && t != 0.0 && bars[4] == bars[5] {
+            0.0
+        } else {
+            f64::NAN
+        };
+    }
     let (nr, kt) = (n / r, k / t);
     if !r.is_finite() || (nr.abs() < f64::MIN_POSITIVE && n != 0.0)
         || (kt.abs() < f64::MIN_POSITIVE && k != 0.0)
@@ -24,19 +38,35 @@ fn asi_si<const WITHIN_BAND: bool>(bars: [f64; 6], t: f64) -> f64 {
 
 #[cold]
 #[inline(never)]
-fn asi_si_wide(bars: [f64; 6], t: f64) -> Wide {
-    let (n, r, k) = asi_parts::<false>(bars);
+fn asi_si_wide(bars @ [o, h, l, c, op, cp]: [f64; 6], t: f64) -> Wide {
     if !bars.iter().all(|x| x.is_finite()) || !t.is_finite() || t == 0.0 {
-        return Wide::of(if r == 0.0 { 0.0 } else { 50.0 * (n / r) * (k / t) });
+        return Wide::of(f64::NAN);
     }
-    let (n, r, k) = if n.is_finite() && r.is_finite() && k.is_finite() {
-        (Wide::of(n), Wide::of(r), Wide::of(k))
+    let abs_diff = |a: f64, b: f64| Wide::difference(a.max(b), a.min(b));
+    let mut n_sum = volas_core::float::WideSum::default();
+    n_sum.add(Wide::difference(c, cp));
+    n_sum.add(Wide::difference(c, o).mul(Wide::of(0.5)));
+    n_sum.add(Wide::difference(cp, op).mul(Wide::of(0.25)));
+    let n = n_sum.mean(1);
+
+    let (tr1, tr2, tr3) = (abs_diff(h, cp), abs_diff(l, cp), abs_diff(h, l));
+    let move_term = abs_diff(cp, op).mul(Wide::of(0.25));
+    let (gap, small) = if tr2.less_than(tr1) { (tr1, tr2) } else { (tr2, tr1) };
+    let r = if !gap.less_than(tr3) {
+        let mut r_sum = volas_core::float::WideSum::default();
+        r_sum.add(gap);
+        r_sum.add(small.mul(Wide::of(-0.5)));
+        r_sum.add(move_term);
+        r_sum.mean(1)
     } else {
-        let (sn, sr, sk) = asi_parts::<false>(crate::range::fitted::<4, _>(bars));
-        let part = |plain: f64, fitted| if plain.is_finite() { Wide::of(plain) } else { Wide::new(fitted, 2) };
-        (part(n, sn), part(r, sr), part(k, sk))
+        tr3.add(move_term)
     };
-    n.div(r).mul(Wide::of(50.0)).mul(k.div(Wide::of(t)))
+    if r.is_zero() {
+        return Wide::of(0.0);
+    }
+    Wide::of(50.0)
+        .mul(n.div(r))
+        .mul(gap.div(Wide::of(t)))
 }
 
 /// The numerator, divisor and limit move in the original operation order.
@@ -139,7 +169,7 @@ fn asi_add(state: &mut [f64; 2], bars: [f64; 6], t: f64) -> f64 {
 #[inline(never)]
 fn asi_add_wide(state: &mut [f64; 2], bars: [f64; 6], t: f64, increment: f64) -> f64 {
     let term = if increment.is_finite() { Wide::of(increment) } else { asi_si_wide(bars, t) };
-    let sum = Wide::from_words(*state).add(term);
+    let sum = Wide::from_words(*state).expect("admitted wide state").add(term);
     *state = sum.words();
     sum.value()
 }
@@ -175,7 +205,11 @@ pub fn asi_resume(
     state: &[f64; 4],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if from > close.len() || !crate::raw::indicators::same_len(&[open, high, low, close]) { return None; }
+    if from == 0 || from > close.len() || !crate::raw::indicators::same_len(&[open, high, low, close])
+        || !Wide::admits_words([state[0], state[1]])
+    {
+        return None;
+    }
     let mut total = [state[0], state[1]];
     let (mut pc, mut po) = (state[2], state[3]);
     out.reserve(close.len().saturating_sub(from));
@@ -199,8 +233,10 @@ pub fn asi_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if state.len() != 4 || next.len() != state.len() || row >= close.len()
-        || !crate::raw::indicators::same_len(&[open, high, low, close]) {
+    if row == 0 || state.len() != 4 || next.len() != state.len() || row >= close.len()
+        || !crate::raw::indicators::same_len(&[open, high, low, close])
+        || !Wide::admits_words([state[0], state[1]])
+    {
         return None;
     }
     let (o, c) = (open[row], close[row]);

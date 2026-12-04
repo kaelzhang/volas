@@ -68,7 +68,12 @@ fn mfi_pass_rows<const BANDED: bool, S: crate::pass::StateSink>(high: &[f64], lo
     // This proves the plain outputs without a separate scan of four columns.
     let flow_limit = crate::range::fit(period) * (f64::MAX / 128.0);
     let flow_span = flow_limit.to_bits() - f64::MIN_POSITIVE.to_bits();
-    let mut clean = (BANDED || prev_tp.is_finite()) && (h0 >= 0.0) && (l0 >= 0.0) && (c0 >= 0.0);
+    let mut clean = (BANDED
+        || (prev_tp.is_finite()
+            && (prev_tp >= f64::MIN_POSITIVE || (h0 == 0.0 && l0 == 0.0 && c0 == 0.0))))
+        && (h0 >= 0.0)
+        && (l0 >= 0.0)
+        && (c0 >= 0.0);
     let bars = [high, low, close, volume];
     // Warm up in spans ending at requested snapshots, including the first bar,
     // which has no flow. The value-only path warms the entire first window at once.
@@ -84,7 +89,7 @@ fn mfi_pass_rows<const BANDED: bool, S: crate::pass::StateSink>(high: &[f64], lo
             // Match TA-Lib's signed-flow branch shape; on real price series adjacent
             // typical-price direction is predictable enough to beat boolean-to-float masks.
             let volume = unsafe { *volume.get_unchecked(i) };
-            let flow = observed_flow::<BANDED>(tp, volume, flow_span, clean);
+            let flow = observed_flow::<BANDED>(h, l, c, tp, volume, flow_span, clean);
             let signed = signed_flow_at(tp, *prev_tp, flow, &bars, i);
             ring[i - 1] = signed;
             for (sum, value) in sums.iter_mut().zip(signed) {
@@ -186,7 +191,7 @@ fn mfi_span<const BANDED: bool>(running: MfiLoop, bars @ [high, low, close, volu
         clean &= (h >= 0.0) & (l >= 0.0) & (c >= 0.0);
         let tp = (h + l + c) / 3.0;
         let volume = unsafe { *volume.get_unchecked(i) };
-        let flow = observed_flow::<BANDED>(tp, volume, flow_span, &mut clean);
+        let flow = observed_flow::<BANDED>(h, l, c, tp, volume, flow_span, &mut clean);
         let signed = signed_flow_at(tp, prev_tp, flow, &bars, i);
         let departing = std::mem::replace(&mut ring[slot], signed);
         for ((sum, leaving), entering) in sums.iter_mut().zip(departing).zip(signed) {
@@ -217,7 +222,11 @@ fn mfi_flow(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], j: usize) 
     }
     let now = typical_checked(cur);
     let prev_tp = typical_checked(prev);
-    let flow = crate::range::checked_product(now, vol);
+    let flow = if now.abs() < f64::MIN_POSITIVE && cur.iter().any(|&x| x != 0.0) {
+        if vol == 0.0 { 0.0 } else { f64::NAN }
+    } else {
+        crate::range::checked_product(now, vol)
+    };
     let bars = [high, low, close, volume];
     signed_flow_at(now, prev_tp, flow, &bars, j + 1)
 }
@@ -225,12 +234,19 @@ fn mfi_flow(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], j: usize) 
 // The sliding loop witnesses the range of all products, even flat bars whose
 // zero terms would hide a non-finite typical price or volume.
 #[inline(always)]
-fn observed_flow<const BANDED: bool>(tp: f64, volume: f64, flow_span: u64, clean: &mut bool) -> f64 {
+fn observed_flow<const BANDED: bool>(h: f64, l: f64, c: f64, tp: f64, volume: f64, flow_span: u64, clean: &mut bool) -> f64 {
     let flow = tp * volume;
-    if !BANDED && flow.abs().to_bits().wrapping_sub(f64::MIN_POSITIVE.to_bits()) > flow_span {
-        // Only an exact zero can pass outside the normal band. A nonzero
-        // subnormal, an underflowed zero and an overflowing flow all recover.
-        *clean &= flow == 0.0 && (tp == 0.0 || volume == 0.0);
+    if !BANDED {
+        let min = f64::MIN_POSITIVE.to_bits();
+        if (flow.abs().to_bits().wrapping_sub(min) > flow_span) | (tp.to_bits() < min) {
+            // Only an exact zero can pass outside the normal band. A nonzero
+            // subnormal, an underflowed typical price or product, and an
+            // overflowing flow all recover.
+            let true_zero_tp = tp == 0.0 && h == 0.0 && l == 0.0 && c == 0.0;
+            *clean &= (tp.to_bits() >= min || true_zero_tp || volume == 0.0)
+                && (flow.abs().to_bits().wrapping_sub(min) <= flow_span
+                    || (flow == 0.0 && (true_zero_tp || volume == 0.0)));
+        }
     }
     flow
 }
@@ -383,4 +399,6 @@ pub fn mfi_step(
 }
 
 #[doc(hidden)]
-pub fn mfi_state_admits(state: &[f64]) -> bool { Slide::<2>::from_state(state).is_some() }
+pub fn mfi_state_admits(period: usize, state: &[f64]) -> bool {
+    Slide::<2>::admits(state, Order::DropAdd, period)
+}

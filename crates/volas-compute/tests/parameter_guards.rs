@@ -119,9 +119,9 @@ fn zero_period_resumes_decline_before_writing() {
     decline!(trix_resume_one(&data, 0, 3); 4);
     decline!(macd_resume_one(&data, 0, 2, 3); 2);
     decline!(macd_resume_one(&data, 2, 0, 3); 2);
-    decline!(macd_signal_resume_one(&data, 0, 2, 1, true, 3); 3);
-    decline!(macd_signal_resume_one(&data, 2, 0, 1, true, 3); 3);
-    decline!(macd_signal_resume_one(&data, 2, 2, 0, true, 3); 3);
+    decline!(macd_signal_resume_one(&data, 0, 2, 1, true, 3); 4);
+    decline!(macd_signal_resume_one(&data, 2, 0, 1, true, 3); 4);
+    decline!(macd_signal_resume_one(&data, 2, 2, 0, true, 3); 4);
     decline!(efi_resume_one(&data, &data, 0, 3); 3);
     decline!(tsi_resume_one(&data, 0, 2, 3); 6);
     decline!(tsi_resume_one(&data, 2, 0, 3); 6);

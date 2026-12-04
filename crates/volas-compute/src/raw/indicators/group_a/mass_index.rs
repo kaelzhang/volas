@@ -55,8 +55,8 @@ fn ratios_from_cascades(single: &[f64], double: &[f64], scale: DecayScale) -> (V
 fn mass_index_wide(
     high: &[f64], low: &[f64], ranges: &[f64], overflow: Option<usize>,
 ) -> (Vec<f64>, RatioState<2>) {
-    let lead = ranges.iter().take_while(|x| x.is_nan()).count();
-    let seed_end = lead.saturating_add(2 * (EMA_PERIOD - 1) + 1).min(ranges.len());
+    let first = ranges.iter().enumerate().filter(|(_, x)| !x.is_nan()).nth(EMA_PERIOD - 1).map(|(i, _)| i);
+    let seed_end = first.map_or(ranges.len(), |i| i.saturating_add(EMA_PERIOD).min(ranges.len()));
     let (mut ratio, mut stages) = if overflow.is_some_and(|row| row < seed_end) {
         let seed: Vec<_> = high[..seed_end].iter().zip(low).map(|(&h, &l)| range::lower(h) - range::lower(l)).collect();
         let (single, double) = cascades(&seed);
@@ -202,5 +202,5 @@ pub fn mass_index_resume_one(
 pub fn mass_index_state_admits(n: usize, state: &[f64]) -> bool {
     n > 0 && state.len().checked_sub(MASS_RATIOS) == Some(n)
         && RatioState::<2>::from_state(state).is_some()
-        && crate::guard::Slide::<1>::from_state(&state[STAGE_WORDS..MASS_RATIOS]).is_some()
+        && crate::guard::Slide::<1>::admits(&state[STAGE_WORDS..MASS_RATIOS], crate::guard::Order::AddDrop, n)
 }

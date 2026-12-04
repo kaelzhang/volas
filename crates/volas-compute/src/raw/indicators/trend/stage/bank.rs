@@ -30,6 +30,13 @@ impl MaStage {
         {
             return None;
         }
+        let bound = f64::MAX / (4.0 * hi as f64);
+        let in_range = data.iter().chain(states.iter()).all(|x| x.abs() <= bound);
+        // `data` is complete rows: a missing one is input outside the bank's domain (a
+        // seed could not complete over it), declined here for every recursive kind.
+        if !in_range && crate::missing::holds_missing(data) {
+            return None;
+        }
         let advance = match kind {
             RecursiveKind::Ema => cascade::<1, false> as fn(_, _, &[_], _, _, &mut [_]),
             RecursiveKind::Dema => cascade::<2, false>,
@@ -46,17 +53,10 @@ impl MaStage {
                 return Some(());
             }
         };
-        let bound = f64::MAX / (4.0 * hi as f64);
-        let in_range = data.iter().chain(states.iter()).all(|x| x.abs() <= bound);
         let bounded = in_range && (kind != RecursiveKind::T3 || {
             let seeds = states.iter().copied().filter(|_| cursor.is_some());
             smoothing::weighted_prices_in_range(data.iter().copied().chain(seeds))
         });
-        // `data` is complete rows: a missing one is input outside the bank's domain (a
-        // seed could not complete over it), declined here
-        if !in_range && crate::missing::holds_missing(data) {
-            return None;
-        }
         let advance = |lo, states| advance(lo, lookback, data, cursor, bounded, states);
         // Give each scoped worker a contiguous bank; below the work threshold
         // run on the calling thread. The caller works on one bank as well.

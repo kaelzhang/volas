@@ -96,6 +96,7 @@ fn efi_step_wide(state: &mut [f64; 2], close: f64, prev: f64, volume: f64, k: f6
         return volas_core::float::shift(value, power as i32);
     }
     let value = Wide::from_words(*state)
+        .expect("admitted wide state")
         .combine(force, |previous, current| smoothing::ema_blend_plain(previous, current, k));
     *state = value.words();
     value.value()
@@ -118,9 +119,10 @@ pub fn efi_resume(
     state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if n == 0 || from > close.len() || close.len() != volume.len() { return None; }
-    let k = smoothing::ema_k(n);
+    if n == 0 || from == 0 || from > close.len() || close.len() != volume.len() { return None; }
     let [previous, exponent, prior] = *state;
+    if !Wide::admits_words([previous, exponent]) { return None; }
+    let k = smoothing::ema_k(n);
     let tail = &close[from..];
     if tail.is_empty() {
         return Some(state.to_vec());
@@ -168,7 +170,9 @@ pub fn efi_resume_one(
     next: &mut [f64],
 ) -> Option<f64> {
     if n == 0 || close.len() != volume.len() { return None; }
-    if row == 0 || state.len() != 3 || next.len() != state.len() || row >= close.len() {
+    if row == 0 || state.len() != 3 || next.len() != state.len() || row >= close.len()
+        || !Wide::admits_words([state[0], state[1]])
+    {
         return None;
     }
     let mut ema = [state[0], state[1]];

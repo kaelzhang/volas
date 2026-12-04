@@ -1,8 +1,9 @@
 //! MACD line / signal / histogram and their state-carry resume.
 
 
-use crate::raw::smoothing::{self, ema_k};
+use crate::range::{self, Scaled};
 use crate::raw::kernels;
+use crate::raw::smoothing::{self, ema_k};
 
 /// TA-Lib's price-oscillator rule (`APO`, `PPO`, `MACD`, `MACDEXT`): the slow average is
 /// the one with the longer period — when `slow < fast` the two averages, each with what
@@ -37,13 +38,20 @@ pub fn macd(close: &[f64], fast: usize, slow: usize) -> Vec<f64> {
 /// MACD signal line (DEA) — SMA-seeded EMA of the MACD line.
 pub fn macd_signal(close: &[f64], fast: usize, slow: usize, signal: usize) -> Vec<f64> {
     let (fast, slow) = oscillator_periods(fast, slow);
-    macd_signal_line(macd_line(close, fast, slow), signal)
+    let line = macd_line(close, fast, slow);
+    if line.iter().any(|x| x.is_infinite()) {
+        return macd_signal_scaled(close, fast, slow, signal, false).0;
+    }
+    macd_signal_line(line, signal)
 }
 
 /// MACD histogram — TA-Lib convention `MACD - signal` (not the stock-pandas `2x`).
 pub fn macd_histogram(close: &[f64], fast: usize, slow: usize, signal: usize) -> Vec<f64> {
     let (fast, slow) = oscillator_periods(fast, slow);
     let mut line = macd_line(close, fast, slow);
+    if line.iter().any(|x| x.is_infinite()) {
+        return macd_signal_scaled(close, fast, slow, signal, true).0;
+    }
     let sig = kernels::ema_seeded(&line, signal);
     for (x, s) in line.iter_mut().zip(sig) { *x -= s; }
     line
@@ -111,10 +119,11 @@ pub fn macd_resume(
     Some(vec![pf, ps])
 }
 
-/// Final MACD signal/histogram state `[pf, ps, sig]`: the line's fast/slow EMAs plus the
-/// signal EMA (an SMA-seeded EMA of the line), all as of the last row. `None` if the
-/// signal never seeds. Shared by macd.signal and macd.histogram (their per-row outputs
-/// differ — `sig` vs `line − sig` — but the carried recursion is identical).
+/// Final MACD signal/histogram state `[pf, ps, sig, scale]` ([`Scaled`]): the line's
+/// fast/slow EMAs plus the signal EMA (an SMA-seeded EMA of the line) and scale flag
+/// (`0` plain, `1` lowered by `2^64`), all as of the last row. `None` if the signal never
+/// seeds. Shared by macd.signal and macd.histogram (their per-row outputs differ — `sig`
+/// vs `line − sig` — but the carried recursion is identical).
 pub fn macd_signal_final_state(
     close: &[f64],
     fast: usize,
@@ -124,18 +133,21 @@ pub fn macd_signal_final_state(
     let (fast, slow) = oscillator_periods(fast, slow);
     // The line over full history (its NaN warm-up is what the signal SMA-seeds past).
     let line = macd_line(close, fast, slow);
-    let line = &line;
+    if line.iter().any(|x| x.is_infinite()) {
+        return macd_signal_scaled(close, fast, slow, signal, false).1;
+    }
     let (pf, ps) = macd_emas_final(close, fast, slow)?;
-    let sig = kernels::sma_seeded_last(line, signal, kernels::ema_step(signal))?;
-    Some(vec![pf, ps, sig])
+    let sig = kernels::sma_seeded_last(&line, signal, kernels::ema_step(signal))?;
+    Some(vec![pf, ps, sig, 0.0])
 }
 
-/// Resume MACD signal/histogram from `state = [pf, ps, sig]` over rows `[from, n)`. The
-/// `histogram` flag selects the per-row output (`line − sig` vs `sig`); both advance the
-/// same fast/slow/signal recursion, bit-identical to the full recompute. Reads only
-/// `close[from..]`.
+/// Resume MACD signal/histogram from `state = [pf, ps, sig, scale]` ([`Scaled`]) over
+/// rows `[from, n)`. The `histogram` flag selects the per-row output (`line − sig` vs
+/// `sig`); both advance the same fast/slow/signal recursion, bit-identical to the full
+/// recompute. Reads only `close[from..]`.
 /// Appends rows `[from, n)` to `out` and returns the carried state.
-/// Returns `None` without changing `out` if the input extents or periods are invalid.
+/// Returns `None` without changing `out` if the input extents, periods, or state scale
+/// are invalid.
 #[allow(clippy::too_many_arguments)] // one parameter per input, state and output sink
 pub fn macd_signal_resume(
     close: &[f64],
@@ -144,23 +156,33 @@ pub fn macd_signal_resume(
     signal: usize,
     histogram: bool,
     from: usize,
-    state: &[f64; 3],
+    state: &[f64; 4],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     if fast == 0 || slow == 0 || signal == 0 || from > close.len() { return None; }
+    let st = Scaled::<3>::from_state(state)?;
     let (fast, slow) = oscillator_periods(fast, slow);
     let (kf, ks, ksig) = (ema_k(fast), ema_k(slow), ema_k(signal));
     let n = close.len();
-    let (mut pf, mut ps, mut sig) = (state[0], state[1], state[2]);
     out.reserve(n.saturating_sub(from));
-    for &x in &close[from..n] {
-        pf = smoothing::ema(pf, x, kf);
-        ps = smoothing::ema(ps, x, ks);
-        let line = pf - ps;
-        sig = smoothing::ema(sig, line, ksig);
+    if state[3] != 0.0 {
+        return Some(macd_signal_resume_scaled(close, kf, ks, ksig, histogram, from, st, out));
+    }
+    let (mut pf, mut ps, mut sig) = (state[0], state[1], state[2]);
+    for (offset, &x) in close[from..n].iter().enumerate() {
+        let npf = smoothing::ema(pf, x, kf);
+        let nps = smoothing::ema(ps, x, ks);
+        let line = npf - nps;
+        let nsig = smoothing::ema(sig, line, ksig);
+        if !nsig.is_finite() && x.is_finite() && pf.is_finite() && ps.is_finite() && sig.is_finite() {
+            return Some(macd_signal_resume_scaled(
+                close, kf, ks, ksig, histogram, from + offset, Scaled::plain([pf, ps, sig]), out,
+            ));
+        }
+        (pf, ps, sig) = (npf, nps, nsig);
         out.push(if histogram { line - sig } else { sig });
     }
-    Some(vec![pf, ps, sig])
+    Some(vec![pf, ps, sig, 0.0])
 }
 
 
@@ -190,9 +212,9 @@ pub fn macd_resume_one(
 }
 
 /// Scalar single-row twin of [`macd_signal_resume`]: the MACD signal (`histogram ==
-/// false`) or histogram (`true`) at `row` from `state = [pf, ps, sig]` (as of `row-1`),
-/// the state as of `row` written into `next`, zero-alloc, bit-identical to one Vec-kernel
-/// iteration. Reads only `close[row]`.
+/// false`) or histogram (`true`) at `row` from `state = [pf, ps, sig, scale]` (as of
+/// `row-1`), the state as of `row` written into `next`, zero-alloc, bit-identical to one
+/// Vec-kernel iteration. Reads only `close[row]`.
 #[allow(clippy::too_many_arguments)]
 pub fn macd_signal_resume_one(
     close: &[f64],
@@ -206,22 +228,135 @@ pub fn macd_signal_resume_one(
 ) -> Option<f64> {
     if fast == 0 || slow == 0 || signal == 0 { return None; }
     let (fast, slow) = oscillator_periods(fast, slow);
-    if state.len() != 3 || next.len() != 3 || row >= close.len() {
+    if state.len() != Scaled::<3>::WORDS || next.len() != Scaled::<3>::WORDS || row >= close.len() {
         return None;
     }
+    let mut st = Scaled::<3>::from_state(state)?;
     let (kf, ks, ksig) = (ema_k(fast), ema_k(slow), ema_k(signal));
-    let (pf, ps, sig) = (state[0], state[1], state[2]);
     let x = close[row];
-    let pf = smoothing::ema(pf, x, kf);
-    let ps = smoothing::ema(ps, x, ks);
-    let line = pf - ps;
-    let sig = smoothing::ema(sig, line, ksig);
-    next.copy_from_slice(&[pf, ps, sig]);
-    Some(if histogram { line - sig } else { sig })
+    if state[3] == 0.0 {
+        let (pf, ps, sig) = (state[0], state[1], state[2]);
+        let npf = smoothing::ema(pf, x, kf);
+        let nps = smoothing::ema(ps, x, ks);
+        let line = npf - nps;
+        let nsig = smoothing::ema(sig, line, ksig);
+        if nsig.is_finite() || !x.is_finite() || !(pf.is_finite() && ps.is_finite() && sig.is_finite()) {
+            next.copy_from_slice(&[npf, nps, nsig, 0.0]);
+            return Some(if histogram { line - nsig } else { nsig });
+        }
+    }
+    macd_signal_step_scaled(&mut st, x, kf, ks, ksig);
+    st.write_state(&[], next);
+    Some(macd_signal_output(&st, histogram))
+}
+
+#[inline(always)]
+fn macd_signal_step_scaled(st: &mut Scaled<3>, x: f64, kf: f64, ks: f64, ksig: f64) {
+    st.advance(|[pf, ps, sig], scale| {
+        let x = x * scale;
+        let pf = smoothing::ema(pf, x, kf);
+        let ps = smoothing::ema(ps, x, ks);
+        let line = pf - ps;
+        [pf, ps, smoothing::ema(sig, line, ksig)]
+    });
+}
+
+#[inline(always)]
+fn macd_signal_output(st: &Scaled<3>, histogram: bool) -> f64 {
+    if histogram {
+        st.read(|[pf, ps, sig]| (pf - ps) - sig)
+    } else {
+        st.read(|[_, _, sig]| sig)
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn macd_signal_resume_scaled(
+    close: &[f64],
+    kf: f64,
+    ks: f64,
+    ksig: f64,
+    histogram: bool,
+    from: usize,
+    mut st: Scaled<3>,
+    out: &mut Vec<f64>,
+) -> Vec<f64> {
+    for &x in &close[from..] {
+        macd_signal_step_scaled(&mut st, x, kf, ks, ksig);
+        out.push(macd_signal_output(&st, histogram));
+    }
+    let mut state = Vec::with_capacity(Scaled::<3>::WORDS);
+    st.state(&mut state);
+    state
+}
+
+/// Cold path when the MACD line `fast EMA − slow EMA` exceeds `f64::MAX` on finite
+/// inputs: seeds the signal EMA in `2^-64` lowered units and carries `[pf, ps, sig]`
+/// via [`Scaled<3>`] so intermediate line overflow never poisons signal or histogram.
+#[cold]
+#[inline(never)]
+fn macd_signal_scaled(
+    close: &[f64],
+    fast: usize,
+    slow: usize,
+    signal: usize,
+    histogram: bool,
+) -> (Vec<f64>, Option<Vec<f64>>) {
+    let n = close.len();
+    let mut out = vec![f64::NAN; n];
+    if signal == 0 {
+        return (out, None);
+    }
+    let (sf, mut pf) = kernels::sma_seed(close, fast).expect("infinite line implies seeded fast EMA");
+    let (ss, mut ps) = kernels::sma_seed(close, slow).expect("infinite line implies seeded slow EMA");
+    let (kf, ks, ksig) = (ema_k(fast), ema_k(slow), ema_k(signal));
+    for &x in &close[sf + 1..=ss] {
+        pf = smoothing::ema(pf, x, kf);
+    }
+    let mut sig_sum = 0.0;
+    let mut sig_cnt = 0usize;
+    let mut seed_idx = None;
+    for (i, &x) in close.iter().enumerate().skip(ss) {
+        if i > ss {
+            pf = smoothing::ema(pf, x, kf);
+            ps = smoothing::ema(ps, x, ks);
+        }
+        let line_l = range::lower(pf) - range::lower(ps);
+        if !line_l.is_nan() {
+            sig_sum += line_l;
+            sig_cnt += 1;
+            if sig_cnt == signal {
+                seed_idx = Some(i);
+                break;
+            }
+        }
+    }
+    let Some(si) = seed_idx else {
+        return (out, None);
+    };
+    let sig_l = sig_sum / signal as f64;
+    let raised = range::raise(sig_l);
+    let mut st = if raised.is_finite() && pf.is_finite() && ps.is_finite() && (pf - ps).is_finite() {
+        Scaled::plain([pf, ps, raised])
+    } else {
+        Scaled::lowered([range::lower(pf), range::lower(ps), sig_l])
+    };
+    out[si] = macd_signal_output(&st, histogram);
+    for (dst, &x) in out[si + 1..].iter_mut().zip(&close[si + 1..]) {
+        macd_signal_step_scaled(&mut st, x, kf, ks, ksig);
+        *dst = macd_signal_output(&st, histogram);
+    }
+    let mut state = Vec::with_capacity(Scaled::<3>::WORDS);
+    st.state(&mut state);
+    (out, Some(state))
 }
 
 #[doc(hidden)]
 pub fn macd_state_admits(state: &[f64]) -> bool { state.len() == 2 }
 #[doc(hidden)]
-pub fn macd_signal_state_admits(state: &[f64]) -> bool { state.len() == 3 }
+pub fn macd_signal_state_admits(state: &[f64]) -> bool {
+    state.len() == Scaled::<3>::WORDS && Scaled::<3>::from_state(state).is_some()
+}
 

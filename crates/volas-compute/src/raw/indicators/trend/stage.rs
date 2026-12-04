@@ -160,9 +160,15 @@ impl MaStage {
     pub fn initial(&self, rows: usize, origin: usize) -> Option<Vec<f64>> {
         if !self.can_capture(rows) { return None; }
         Some(match self.kind {
-            MaKind::Finite(FiniteKind::Sma) => Slide::<1>::initial(origin),
+            MaKind::Finite(FiniteKind::Sma) => {
+                if !crate::guard::origin_in_range(origin, rows) { return None; }
+                Slide::<1>::initial(origin)
+            }
             MaKind::Finite(FiniteKind::Wma) => wma_initial(),
-            MaKind::Finite(FiniteKind::Trima) => super::trima_initial(self.period, origin),
+            MaKind::Finite(FiniteKind::Trima) => {
+                if !crate::guard::origin_in_range(origin, rows) { return None; }
+                super::trima_initial(self.period, origin)
+            }
             MaKind::Recursive(kind) => vec![0.0; kind.state_len(self.period)],
         })
     }
@@ -202,10 +208,15 @@ impl MaStage {
     pub fn admits_state(&self, state: &[f64]) -> bool {
         if self.period == 0 || state.len() != self.state_len() { return false; }
         match self.kind {
-            MaKind::Finite(FiniteKind::Sma) => Slide::<1>::from_state(state).is_some(),
-            MaKind::Finite(FiniteKind::Wma) => super::ma::read_wma_state(state).is_some(),
-            MaKind::Finite(FiniteKind::Trima) => state.chunks_exact(kernels::SMA_STATE)
-                .all(|words| Slide::<1>::from_state(words).is_some()),
+            MaKind::Finite(FiniteKind::Sma) => Slide::<1>::admits(state, crate::guard::Order::AddDrop, self.period),
+            MaKind::Finite(FiniteKind::Wma) => super::ma::read_wma_state(self.period, state).is_some(),
+            MaKind::Finite(FiniteKind::Trima) => {
+                let (a, b) = super::cascade::trima_windows(self.period);
+                let s = kernels::SMA_STATE;
+                Slide::<1>::admits(&state[..s], crate::guard::Order::AddDrop, a)
+                    && Slide::<1>::admits(&state[s..2 * s], crate::guard::Order::AddDrop, b)
+                    && Slide::<1>::admits(&state[2 * s..], crate::guard::Order::AddDrop, a)
+            }
             MaKind::Recursive(kind) => self.admits_own(&state[..1 + kind.kernel_len()]),
         }
     }
@@ -216,6 +227,67 @@ impl MaStage {
     #[inline(never)]
     pub fn admits_chained(&self, state: &[f64]) -> bool {
         state.len() == self.chained_len() && self.admits_state(&state[..self.state_len()])
+    }
+
+    /// Evaluate this stage's current output as a `Wide` value from its carried state,
+    /// avoiding spurious `±inf` when an overshooting MA (DEMA/TEMA/T3) exceeds `f64::MAX`.
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn read_wide(&self, state: &[f64], plain: f64) -> volas_core::float::Wide {
+        use volas_core::float::Wide;
+        match self.kind {
+            MaKind::Recursive(RecursiveKind::Dema) if plain.is_infinite() => {
+                super::cascade::dema_wide_value(state[1], state[2])
+            }
+            MaKind::Recursive(RecursiveKind::Tema) if plain.is_infinite() => {
+                super::cascade::tema_wide_value(state[1], state[2], state[3])
+            }
+            MaKind::Recursive(RecursiveKind::T3) if plain.is_infinite() => {
+                super::cascade::t3_wide_value(self.period, 0.7, state[1..7].try_into().unwrap())
+            }
+            _ => Wide::of(plain),
+        }
+    }
+
+    /// Shift every price-valued word in a chained state by `2^shift`, keeping counts,
+    /// positions, and dimensionless filter parameters unchanged.
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn scale_chained_state(&self, state: &[f64], shift: i32) -> Option<Vec<f64>> {
+        if !self.admits_chained(state) {
+            return None;
+        }
+        let mut out = state.to_vec();
+        let scale = |slice: &mut [f64]| {
+            for word in slice {
+                *word = volas_core::float::shift(*word, shift);
+            }
+        };
+        let own = self.state_len();
+        scale(&mut out[own..]);
+        match self.kind {
+            MaKind::Finite(FiniteKind::Sma) => scale(&mut out[..2]),
+            MaKind::Finite(FiniteKind::Wma) => scale(&mut out[..4]),
+            MaKind::Finite(FiniteKind::Trima) => {
+                let s = kernels::SMA_STATE;
+                scale(&mut out[..2]);
+                scale(&mut out[s..s + 2]);
+                scale(&mut out[2 * s..2 * s + 2]);
+            }
+            MaKind::Recursive(RecursiveKind::Mama) => {
+                let seed = RecursiveKind::Mama.seed_len(self.period);
+                let seen = RecursiveKind::Mama.seen(self.period, out[0])?;
+                let end = 1 + crate::raw::indicators::MAMA_STATE_LEN;
+                if seen == seed {
+                    crate::raw::indicators::hilbert::mama_scale_state(&mut out[1..end], shift)?;
+                }
+                scale(&mut out[end..own]);
+            }
+            MaKind::Recursive(_) => scale(&mut out[1..own]),
+        }
+        Some(out)
     }
 
     /// One row of the average of a series produced one row at a time — `newest` is its

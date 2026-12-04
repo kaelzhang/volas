@@ -714,9 +714,15 @@ pub fn mom_complete(data: &[f64], period: usize) -> Vec<f64> { Momentum::Mom.ser
 pub fn rocp_complete(data: &[f64], period: usize) -> Vec<f64> { Momentum::Rocp.series_with(data, period, true) }
 
 #[doc(hidden)]
-pub fn ultosc_state_admits(state: &[f64]) -> bool {
+pub fn ultosc_state_admits(periods: [usize; 3], state: &[f64]) -> bool {
     const S: usize = Slide::<2>::STATE;
-    state.len() == 3 * S && state.chunks_exact(S).all(|w| Slide::<2>::from_state(w).is_some())
+    state.len() == 3 * S
+        && state
+            .chunks_exact(S)
+            .zip(periods)
+            .all(|(w, p)| Slide::<2>::admits(w, Order::AddReadDrop, p))
 }
 #[doc(hidden)]
-pub fn imi_state_admits(state: &[f64]) -> bool { Slide::<2>::from_state(state).is_some() }
+pub fn imi_state_admits(period: usize, state: &[f64]) -> bool {
+    Slide::<2>::admits(state, Order::AddReadDrop, period)
+}

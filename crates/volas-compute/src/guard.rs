@@ -120,6 +120,19 @@ pub(crate) enum Window<const K: usize> {
     Bad,
 }
 
+/// Largest absolute position representable without rounding in an `f64` state word (`2^53`).
+pub(crate) const EXACT_POS_LIMIT: usize = if (volas_core::numeric::F64_EXACT_INT as u128) > (usize::MAX as u128) {
+    usize::MAX
+} else {
+    volas_core::numeric::F64_EXACT_INT as usize
+};
+
+/// Whether every position `origin..=origin+len` fits in exact `f64` state words.
+#[inline]
+pub(crate) fn origin_in_range(origin: usize, len: usize) -> bool {
+    origin.checked_add(len).is_some_and(|end| end <= EXACT_POS_LIMIT)
+}
+
 /// The careful slide of `K` running sums of per-row terms (see the module docs): the
 /// sums — exact, [`Csum`] — hold finite rows only, and the window's non-finite rows are
 /// counted. Its state — the sums, that count and the absolute position of the next row
@@ -183,18 +196,29 @@ impl<const K: usize> Slide<K> {
         Self { sums, bad, pos }.append_state(out);
     }
 
-    /// This carried slide, if its count of non-finite rows agrees with the row its next
-    /// step retires — the step over row `i` of `period`-row windows in `order`, `finite`
-    /// the kernel's own test of a row. A count of none against a non-finite leaving row
-    /// contradicts the rows the state claims to have slid over: declined here, where the
-    /// state's words meet the rows, so a count never goes below zero.
+    /// Admit a carried slide state for a window of `period` rows in `order`: valid
+    /// layout and `bad` within the maximum number of rows the slide can hold between steps.
+    pub(crate) fn admits(state: &[f64], order: Order, period: usize) -> bool {
+        let limit = match order {
+            Order::AddDrop | Order::DropAdd => period,
+            Order::AddReadDrop => period.saturating_sub(1),
+        };
+        period > 0 && Self::from_state(state).is_some_and(|s| s.bad <= limit)
+    }
+
+    /// This carried slide, if its count of non-finite rows agrees with the window
+    /// capacity and the row its next step retires — the step over row `i` of
+    /// `period`-row windows in `order`, `finite` the kernel's own test of a row.
     pub(crate) fn counting(self, order: Order, period: usize, i: usize, finite: impl Fn(usize) -> bool) -> Option<Self> {
-        let leaving = match order {
-            Order::AddDrop | Order::DropAdd => i.checked_sub(period),
-            Order::AddReadDrop => (i + 1).checked_sub(period),
+        if self.pos >= EXACT_POS_LIMIT {
+            return None;
+        }
+        let (leaving, held) = match order {
+            Order::AddDrop | Order::DropAdd => (i.checked_sub(period), i.min(period)),
+            Order::AddReadDrop => ((i + 1).checked_sub(period), i.min(period - 1)),
         };
         // a one-row window retires the row it has just admitted (and counted)
-        (self.bad > 0 || leaving.is_none_or(|j| j == i || finite(j))).then_some(self)
+        (self.bad <= held && (self.bad > 0 || leaving.is_none_or(|j| j == i || finite(j)))).then_some(self)
     }
 
     /// The absolute position of the next row to slide.

@@ -230,7 +230,7 @@ fn log_return_wide(now: f64, prior: f64) -> f64 {
 /// [`hv`]'s state after the rows of `close`: the deviation's [`Slide`] of `[Σr, Σr²]`
 /// (shifted, see [`kernels::mean_std_row`]).
 pub fn hv_state(close: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
-    if period == 0 { return None; }
+    if period <= 1 { return None; }
     state_after(Slide::<2>::initial(origin), close.len(), |row, prev, next| {
         hv_step(close, period, 1.0, row, prev, next)
     })
@@ -294,10 +294,14 @@ pub fn accbands_band_step(
 }
 
 #[doc(hidden)]
-pub fn boll_band_state_admits(state: &[f64]) -> bool { Slide::<2>::from_state(state).is_some() }
-#[doc(hidden)]
-pub fn hv_state_admits(period: usize, state: &[f64]) -> bool {
-    period > 1 && Slide::<2>::from_state(state).is_some()
+pub fn boll_band_state_admits(period: usize, state: &[f64]) -> bool {
+    Slide::<2>::admits(state, Order::AddDrop, period)
 }
 #[doc(hidden)]
-pub fn accbands_band_state_admits(state: &[f64]) -> bool { Slide::<1>::from_state(state).is_some() }
+pub fn hv_state_admits(period: usize, state: &[f64]) -> bool {
+    period > 1 && Slide::<2>::admits(state, Order::AddDrop, period)
+}
+#[doc(hidden)]
+pub fn accbands_band_state_admits(period: usize, state: &[f64]) -> bool {
+    Slide::<1>::admits(state, Order::AddDrop, period)
+}

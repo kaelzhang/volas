@@ -404,15 +404,13 @@ pub fn wvad_pass_with<S: crate::pass::StateSink>(open: &[f64],
     if !crate::raw::indicators::same_len(&[open, high, low, close, volume]) { return Vec::new(); }
     use volas_core::missing::InputFact;
     let len = close.len();
-    let (w, bounded) = if fact == Some(InputFact::WithinBand) {
-        (missing::map_terms(len, 0, true, |i| [open[i], high[i], low[i], close[i], volume[i]],
-            |_, rows| resume::wvad_plain::<true>(rows)), false)
+    let w = if fact == Some(InputFact::WithinBand) {
+        missing::map_terms(len, 0, true, |i| [open[i], high[i], low[i], close[i], volume[i]],
+            |_, rows| resume::wvad_plain::<true>(rows))
     } else {
-        wvad_flows(open, high, low, close, volume)
+        wvad_flows(open, high, low, close, volume).0
     };
-    let mut out = kernels::sma_internal_admitted_pass(&w, n, origin, bounded, states);
-    for x in &mut out { *x *= n as f64; }
-    out
+    super::math_ops::sum_internal_pass_with_finiteness(&w, n, origin, states).0
 }
 
 /// Write the ordinary flows, then check suspicious outputs against their volume.
@@ -505,7 +503,7 @@ pub fn wad_resume(
     state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if from > close.len() || high.len() != close.len() || low.len() != close.len() { return None; }
+    if from == 0 || from > close.len() || high.len() != close.len() || low.len() != close.len() { return None; }
     let mut acc = Total::from_state(state)?;
     let mut prev = state[2];
     out.reserve(close.len().saturating_sub(from));

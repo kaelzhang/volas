@@ -131,6 +131,9 @@ pub(crate) struct Atr(pub(crate) f64);
 
 impl Atr {
     fn from_state(word: f64) -> Option<Self> {
+        if word.is_infinite() {
+            return None;
+        }
         if word < 0.0 {
             let scaled = -word;
             if scaled > 2.0 * range::lower(f64::MAX) || range::raise(scaled).is_finite() {
@@ -176,7 +179,7 @@ impl Atr {
     #[inline(never)]
     fn read_ratio_wide(self, divisor: f64, [factor, scale]: [f64; 2], read: impl Fn(f64, f64) -> f64) -> f64 {
         let lowered = range::lower(divisor);
-        if divisor == 0.0 || !divisor.is_finite() || lowered.is_normal() {
+        if divisor == 0.0 || !divisor.is_finite() || !factor.is_finite() || lowered.is_normal() {
             read(-self.0, lowered)
         } else {
             range::scaled_ratio_product(-self.0, divisor, factor, 1.0, range::raise(scale))

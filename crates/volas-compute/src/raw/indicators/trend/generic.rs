@@ -28,6 +28,9 @@ pub(super) enum RecursiveKind { Ema, Dema, Tema, Kama, Mama, T3 }
 
 impl MaKind {
     pub(super) fn new(period: usize, matype: usize) -> Option<Self> {
+        if period == 0 {
+            return None;
+        }
         Some(match generic_ma_type(period, matype) {
             0 => Self::Finite(FiniteKind::Sma),
             1 => Self::Recursive(RecursiveKind::Ema),
@@ -175,7 +178,7 @@ mod tests {
         let mut states = crate::pass::States::default();
         assert!(MaStage::new(2, 6).unwrap().pass(&[3.0, 1.5, 4.25], 0, &mut states).is_some());
         assert!(states.after.is_some() && states.before.is_some());
-        assert!(MaStage::new(0, 1).unwrap().state(1, 0, |_| 1.0).is_none());
+        assert!(MaStage::new(0, 1).is_none());
         let x = [3.0, 1.5, 4.25];
         let state = ma_state(&x[..2], 1, 7, 0).expect("period 1 resumes for every type");
         let mut next = state.clone();

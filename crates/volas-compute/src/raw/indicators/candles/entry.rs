@@ -122,6 +122,7 @@ macro_rules! candle_resolve {
         }
         fn bounded(o: &[f64], h: &[f64], l: &[f64], c: &[f64], origin: usize) -> Vec<f64> {
             if !super::super::same_len(&[o, h, l, c]) { return Vec::new(); }
+            if origin.checked_add(c.len()).is_none() { return vec![f64::NAN; c.len()]; }
             $kernel(o, h, l, c, origin)
         }
         CandlePattern::Plain(match $fact {
@@ -136,6 +137,7 @@ macro_rules! candle_resolve {
         }
         fn bounded(o: &[f64], h: &[f64], l: &[f64], c: &[f64], pen: f64, origin: usize) -> Vec<f64> {
             if !super::super::same_len(&[o, h, l, c]) { return Vec::new(); }
+            if origin.checked_add(c.len()).is_none() { return vec![f64::NAN; c.len()]; }
             if pen == 0.0 || (INPUT_MAGNITUDE_FLOOR..=INPUT_MAGNITUDE_LIMIT).contains(&pen.abs()) {
                 $kernel(o, h, l, c, pen, origin)
             } else {

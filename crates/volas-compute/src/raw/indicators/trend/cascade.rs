@@ -93,6 +93,18 @@ fn tema_wide(e1: f64, e2: f64, e3: f64) -> f64 {
     crate::range::widened([e1, e2, e3], 1, |[e1, e2, e3]| 3.0 * e1 - 3.0 * e2 + e3)
 }
 
+#[cold]
+#[inline(never)]
+pub(super) fn dema_wide_value(e1: f64, e2: f64) -> volas_core::float::Wide {
+    volas_core::float::Wide::new(2.0 * (e1 * 0.0625) - (e2 * 0.0625), 4)
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn tema_wide_value(e1: f64, e2: f64, e3: f64) -> volas_core::float::Wide {
+    volas_core::float::Wide::new(3.0 * (e1 * 0.0625) - 3.0 * (e2 * 0.0625) + (e3 * 0.0625), 4)
+}
+
 /// Triple EMA: `3*EMA - 3*EMA(EMA) + EMA(EMA(EMA))` (TA-Lib TEMA). Lookback
 /// `3*(period-1)`. Single-pass lattice over the three cascaded EMAs; bit-identical to
 /// TA-Lib's `e3 + ((3·e1) − (3·e2))` (the sum commutes).
@@ -166,6 +178,9 @@ pub fn trima_pass[S: crate::pass::StateSink](data: &[f64], period: usize, origin
     let mut out = vec![f64::NAN; n];
     if period == 0 || period > n || origin.checked_add(n).is_none() {
         return out;
+    }
+    if period == 1 {
+        return kernels::sma_pass(data, 1, origin, states);
     }
     // Skip a leading-NaN warm-up prefix (see `wma`).
     let start = data.iter().position(|x| !x.is_nan()).unwrap_or(n);
@@ -345,6 +360,17 @@ impl T3 {
         let [c1, c2, c3, c4] = self.c;
         crate::range::widened(stages, 1, |[e3, e4, e5, e6]| c1 * e6 + c2 * e5 + c3 * e4 + c4 * e3)
     }
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn t3_wide_value(period: usize, vfactor: f64, e: &[f64; 6]) -> volas_core::float::Wide {
+    let [c1, c2, c3, c4] = T3::new(period, vfactor).c;
+    let s = 0.0625;
+    volas_core::float::Wide::new(c1 * (e[5] * s) + c2 * (e[4] * s) + c3 * (e[3] * s) + c4 * (e[2] * s), 4)
+}
+
+impl T3 {
 
     /// Advance the six stages by `x` and combine them.
     #[inline(always)]
@@ -597,7 +623,7 @@ pub fn t3_resume_one(
 
 
 /// TRIMA's two SMA windows `(a, b)` for `period` (see [`trima`]).
-fn trima_windows(period: usize) -> (usize, usize) {
+pub(super) fn trima_windows(period: usize) -> (usize, usize) {
     if period % 2 == 1 {
         let m = period.div_ceil(2);
         (m, m)

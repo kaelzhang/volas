@@ -327,7 +327,7 @@ fn scan_extreme<const MAX: bool>(window: &[f64]) -> (usize, f64) {
 /// incremental tracker exactly (the latest of equal highs); `hi_idx_abs` is the absolute position (`origin` + the position in `data`).
 pub fn maxindex_final_state(data: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
     let n = data.len();
-    origin.checked_add(n.saturating_sub(1))?;
+    origin.checked_add(n.saturating_sub(1)).filter(|&last| last <= crate::guard::EXACT_POS_LIMIT)?;
     if period == 0 || period > n {
         return None;
     }
@@ -383,7 +383,7 @@ pub fn maxindex_resume(
     }
     // The carried extreme index is original-absolute; map it to this frame's coordinates.
     // One before the frame's row 0 has left every window here: it is rebuilt at once.
-    origin.checked_add(n.saturating_sub(1))?;
+    origin.checked_add(n.saturating_sub(1)).filter(|&last| last <= crate::guard::EXACT_POS_LIMIT)?;
     let (index, mut hi) = carried_extreme(state, origin.checked_add(from)?)?;
     if from == n { return Some(state.to_vec()); }
     let carried = index.checked_sub(origin);
@@ -420,7 +420,7 @@ pub fn maxindex_resume(
 /// of equal lows).
 pub fn minindex_final_state(data: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
     let n = data.len();
-    origin.checked_add(n.saturating_sub(1))?;
+    origin.checked_add(n.saturating_sub(1)).filter(|&last| last <= crate::guard::EXACT_POS_LIMIT)?;
     if period == 0 || period > n {
         return None;
     }
@@ -482,7 +482,7 @@ pub fn minindex_resume(
     if period == 0 || from < period - 1 || from > n {
         return None;
     }
-    origin.checked_add(n.saturating_sub(1))?;
+    origin.checked_add(n.saturating_sub(1)).filter(|&last| last <= crate::guard::EXACT_POS_LIMIT)?;
     let (index, mut lo) = carried_extreme(state, origin.checked_add(from)?)?;
     if from == n { return Some(state.to_vec()); }
     let carried = index.checked_sub(origin);
@@ -557,7 +557,7 @@ fn sum_row_with<const INTERNAL: bool>(period: usize, row: usize, term: impl Fn(u
 
 /// [`sum`]'s state after the rows of `data` (row 0 at absolute position `origin`).
 pub fn sum_state(data: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
-    if period == 0 { return None; }
+    if period == 0 || !crate::guard::origin_in_range(origin, data.len()) { return None; }
     let init = crate::guard::Slide::<1>::initial(origin);
     crate::guard::state_after(init, data.len(), |row, prev, next| {
         sum_step(data, period, row, prev, next)
@@ -577,6 +577,7 @@ pub fn sum_step(data: &[f64], period: usize, row: usize, state: &[f64], next: &m
 /// An invalid row leaves `next` untouched and returns `None`.
 pub fn index_resume_one(data: &[f64], period: usize, row: usize, origin: usize, max: bool, state: &[f64], next: &mut [f64]) -> Option<f64> {
     if row >= data.len() || period == 0 || row < period - 1 || next.len() != 2 { return None; }
+    origin.checked_add(row).filter(|&pos| pos <= crate::guard::EXACT_POS_LIMIT)?;
     let trailing = row - (period - 1);
     let (mut index, mut value) = carried_extreme(state, origin.checked_add(row)?)?;
     let better = |a: f64, b: f64| if max { a >= b } else { a <= b };
@@ -593,7 +594,9 @@ pub fn index_resume_one(data: &[f64], period: usize, row: usize, origin: usize, 
 }
 
 #[doc(hidden)]
-pub fn sum_state_admits(state: &[f64]) -> bool { crate::guard::Slide::<1>::from_state(state).is_some() }
+pub fn sum_state_admits(period: usize, state: &[f64]) -> bool {
+    crate::guard::Slide::<1>::admits(state, crate::guard::Order::AddReadDrop, period)
+}
 #[doc(hidden)]
 pub fn index_state_admits(state: &[f64]) -> bool {
     matches!(*state, [index, _] if crate::guard::decode_state_count(index).is_some())

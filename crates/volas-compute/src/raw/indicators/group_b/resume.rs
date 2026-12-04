@@ -129,12 +129,6 @@ pub(super) fn vr_volumes<const COMPLETE: bool>(close: &[f64], volume: &[f64], i:
     if COMPLETE { split } else { missing::terms(&[c, prev, v], split) }
 }
 
-/// One row of the `n`-bar rolling sum (`SMA · n`) of `term`, from `state` into `next`.
-#[inline]
-fn rolling_sum_row(n: usize, row: usize, term: impl Fn(usize) -> f64, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    Some(kernels::sma_internal_step(n, row, term, state, next)? * n as f64)
-}
-
 /// [`super::coppock`]'s state after the rows of `close`: its WMA's.
 pub fn coppock_state(
     close: &[f64],
@@ -330,7 +324,7 @@ pub fn wvad_step(
     if row >= close.len() {
         return None;
     }
-    rolling_sum_row(n, row, |j| wvad_term(open, high, low, close, volume, j), state, next)
+    super::super::math_ops::sum_internal_row(n, row, |j| wvad_term(open, high, low, close, volume, j), state, next)
 }
 }
 
@@ -363,23 +357,30 @@ pub fn vr_step(close: &[f64], volume: &[f64], n: usize, row: usize, state: &[f64
 }
 
 #[doc(hidden)]
-pub fn coppock_state_admits(state: &[f64]) -> bool {
-    read_wma_state(state).is_some()
+pub fn coppock_state_admits(w: usize, state: &[f64]) -> bool {
+    read_wma_state(w, state).is_some()
 }
 #[doc(hidden)]
-pub fn relative_vigor_state_admits(signal: bool, state: &[f64]) -> bool {
+pub fn relative_vigor_state_admits(n: usize, signal: bool, state: &[f64]) -> bool {
     state.len() == rvi_state_len(signal)
-        && state[..2 * SMA_STATE].chunks_exact(SMA_STATE).all(|w| Slide::<1>::from_state(w).is_some())
+        && state[..2 * SMA_STATE]
+            .chunks_exact(SMA_STATE)
+            .all(|w| Slide::<1>::admits(w, crate::guard::Order::AddDrop, n))
 }
 #[doc(hidden)]
 pub fn dkx_state_admits(ma: Option<usize>, state: &[f64]) -> bool {
     state.len() == dkx_state_len(ma)
-        && read_wma_state(&state[..WMA_STATE]).is_some()
+        && read_wma_state(20, &state[..WMA_STATE]).is_some()
         && ma.is_none_or(|m| MaStage::new(m, 0).is_some_and(|s| s.admits_chained(&state[WMA_STATE..])))
 }
 #[doc(hidden)]
-pub fn wvad_state_admits(state: &[f64]) -> bool { Slide::<1>::from_state(state).is_some() }
+pub fn wvad_state_admits(n: usize, state: &[f64]) -> bool {
+    Slide::<1>::admits(state, crate::guard::Order::AddReadDrop, n)
+}
 #[doc(hidden)]
-pub fn vr_state_admits(state: &[f64]) -> bool {
-    state.len() == 3 * SMA_STATE && state.chunks_exact(SMA_STATE).all(|w| Slide::<1>::from_state(w).is_some())
+pub fn vr_state_admits(n: usize, state: &[f64]) -> bool {
+    state.len() == 3 * SMA_STATE
+        && state
+            .chunks_exact(SMA_STATE)
+            .all(|w| Slide::<1>::admits(w, crate::guard::Order::AddDrop, n))
 }

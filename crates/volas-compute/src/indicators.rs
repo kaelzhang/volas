@@ -277,7 +277,7 @@ on_complete_rows! { step:
     ad_resume_one => ad_resume(high, low, close, volume;)
     adx_resume_one => adx_resume(high, low, close; period: usize)
     adxr_resume_one => adxr_resume(high, low, close; period: usize)
-    asi_resume_one => asi_resume(open, high, low, close; t: f64)
+    asi_resume_one => asi_resume @ 1 (open, high, low, close; t: f64)
     atr_resume_one => atr_resume(high, low, close; period: usize)
     natr_resume_one => natr_resume(high, low, close; period: usize)
     cmo_resume_one => cmo_resume(close; period: usize)

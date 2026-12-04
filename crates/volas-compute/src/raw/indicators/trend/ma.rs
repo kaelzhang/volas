@@ -4,7 +4,7 @@
 mod wma;
 
 use crate::accum::{Accumulator, Csum};
-use crate::guard::{all_finite, own_sums, ring_push, state_after, Order, Slide, Window};
+use crate::guard::{all_finite, own_sums, state_after, Order, Slide, Window};
 use crate::guard::{RowGuard, Unguarded};
 use crate::missing;
 use super::MaStage;
@@ -12,7 +12,9 @@ use crate::raw::kernels;
 use crate::raw::smoothing;
 
 mod alma;
+mod hma;
 pub use alma::alma;
+pub use hma::{hma, hma_pass, hma_state, hma_state_admits, hma_step};
 
 /// Simple moving average; row 0 is at absolute position `origin` (see
 /// [`crate::accum`]).
@@ -527,35 +529,6 @@ fn vwma_wide(close: &[f64], volume: &[f64], period: usize, i: usize) -> f64 {
     if vv.is_zero() { f64::NAN } else { pv.div(vv).value() }
 }
 
-/// Hull Moving Average (TradingView `ta.hma`): `WMA(2·WMA(close, n/2) −
-/// WMA(close, n), round(√n))`, with `n/2` floored. Lower lag than a plain WMA.
-/// Row 0 is at absolute position `origin`. Lookback `n + round(√n) − 2`.
-pub fn hma(close: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    hma_pass(close, period, origin, &mut ())
-}
-
-/// Batch computation with terminal-state publication.
-pub fn hma_pass<S: crate::pass::StateSink>(close: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
-    let n = close.len();
-    if period == 0 || period > n {
-        return vec![f64::NAN; n];
-    }
-    // period 1 is degenerate (half = 0 → `wma(close, 0)` is all-NaN); like the rest of
-    // the MA family at period 1, keep finite inputs and publish missing otherwise.
-    if period == 1 {
-        return close.iter().map(|&v| missing::term(&[v], v)).collect();
-    }
-    let half = period / 2;
-    let sq = (period as f64).sqrt().round() as usize;
-    let (mut a, mut b, mut c) = (states.child(), states.child(), states.child());
-    let wma_half = wma_pass(close, half, origin, &mut a);
-    let wma_full = wma_pass(close, period, origin, &mut b);
-    let raw = crate::range::compose(n, period - 1, false, |i| hma_blend_of(wma_half[i], wma_full[i]), |i| hma_blend(wma_half[i], wma_full[i]));
-    let values = wma_pass(&raw, sq, origin, &mut c);
-    states.compose(n, &[&a, &b, &c], |end, out| crate::guard::append_ring(out, &raw, end, sq));
-    values
-}
-
 /// Symmetrically-Weighted Moving Average (TradingView `ta.swma`): fixed 4-bar
 /// window, weights `[1/6, 2/6, 2/6, 1/6]` (oldest→newest). Lookback 3.
 pub fn swma(close: &[f64]) -> Vec<f64> {
@@ -600,27 +573,6 @@ fn swma_small(rows: [f64; 4]) -> f64 {
     rows.into_iter().zip([1.0, 2.0, 2.0, 1.0]).fold(Wide::of(0.0), |sum, (price, weight)| {
         sum.add(Wide::of(price).mul(Wide::of(weight)).div(Wide::of(6.0)))
     }).value()
-}
-
-/// HMA's blend `2·WMA(n/2) − WMA(n)`, the one owner of it for the full computation and
-/// the step; finite averages whose blend overflows although it is a number are blended
-/// scaled into range ([`crate::range::widened`]).
-#[inline(always)]
-fn hma_blend(half: f64, full: f64) -> f64 {
-    let value = hma_blend_of(half, full);
-    if value.is_finite() { value } else { hma_blend_wide(half, full) }
-}
-
-/// [`hma_blend`] in plain arithmetic.
-#[inline(always)]
-fn hma_blend_of(half: f64, full: f64) -> f64 {
-    2.0 * half - full
-}
-
-#[cold]
-#[inline(never)]
-fn hma_blend_wide(half: f64, full: f64) -> f64 {
-    crate::range::widened([half, full], 1, |[half, full]| hma_blend_of(half, full))
 }
 
 /// BBI's mean of its four averages, shared by batch and step.
@@ -682,13 +634,16 @@ pub(crate) fn wma_initial() -> Vec<f64> {
     WMA_INITIAL.to_vec()
 }
 
-pub(crate) fn read_wma_state(state: &[f64]) -> Option<(Csum, Csum, usize, usize)> {
+pub(crate) fn read_wma_state(period: usize, state: &[f64]) -> Option<(Csum, Csum, usize, usize)> {
     let [sum, sum_error, weighted, weighted_error, bad, seen] = *<&[f64; WMA_STATE]>::try_from(state).ok()?;
+    let bad = crate::guard::decode_state_count(bad)?;
+    let seen = crate::guard::decode_state_count(seen)?;
+    if period == 0 || seen > period || bad > seen { return None; }
     Some((
         Csum::from_state(&[sum, sum_error])?,
         Csum::from_state(&[weighted, weighted_error])?,
-        crate::guard::decode_state_count(bad)?,
-        crate::guard::decode_state_count(seen)?,
+        bad,
+        seen,
     ))
 }
 
@@ -699,7 +654,7 @@ pub(crate) fn wma_row(period: usize, row: usize, term: &impl Fn(usize) -> f64, s
     // Every caller (`MaStage::step`, the HMA / DKX / Coppock steps) checks both lengths.
     debug_assert!(state.len() == WMA_STATE && next.len() == WMA_STATE);
     if period == 0 { return None; }
-    let (mut sum, mut wsum, mut bad, seen) = read_wma_state(state)?;
+    let (mut sum, mut wsum, mut bad, seen) = read_wma_state(period, state)?;
     if !crate::guard::holds_window(row, seen, period) {
         return None;
     }
@@ -817,60 +772,6 @@ pub fn vwma_step(
     Some(value)
 }
 
-/// [`hma`]'s state: its two WMAs of close, its WMA of their blend, and the last
-/// `round(√period)` blended values that last WMA reads.
-fn hma_parts(period: usize) -> (usize, usize) {
-    (period / 2, (period as f64).sqrt().round() as usize)
-}
-
-/// The length of [`hma`]'s state.
-fn hma_state_len(period: usize) -> usize {
-    3 * WMA_STATE + hma_parts(period).1
-}
-
-/// [`hma`]'s state after the rows of `close` (row 0 at absolute position `origin`).
-pub fn hma_state(close: &[f64], period: usize, _origin: usize) -> Option<Vec<f64>> {
-    if period < 2 || hma_parts(period).1 > close.len() {
-        return None;
-    }
-    let mut init = [wma_initial(), wma_initial(), wma_initial()].concat();
-    init.resize(hma_state_len(period), 0.0);
-    state_after(init, close.len(), |row, prev, next| {
-        hma_step(close, period, row, prev, next)
-    })
-}
-
-/// One row of [`hma`] at `row`, from `state` into `next`.
-pub fn hma_step(
-    close: &[f64],
-    period: usize,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    if period < 2 || row >= close.len() || state.len() != hma_state_len(period) || next.len() != state.len() {
-        return None;
-    }
-    let (half, sq) = hma_parts(period);
-    let c = |j: usize| close[j];
-    let (s_half, rest) = state.split_at(WMA_STATE);
-    let (s_full, rest) = rest.split_at(WMA_STATE);
-    let (s_out, ring) = rest.split_at(WMA_STATE);
-    let mut staged = [0.0; 3 * WMA_STATE];
-    let (n_half, nrest) = staged.split_at_mut(WMA_STATE);
-    let (n_full, nrest) = nrest.split_at_mut(WMA_STATE);
-    let n_out = nrest;
-    let wh = wma_row(half, row, &c, s_half, n_half)?;
-    let wf = wma_row(period, row, &c, s_full, n_full)?;
-    let raw = hma_blend(wh, wf);
-    // the blend at row j: `ring` holds rows `row-sq .. row-1`, oldest first
-    let blend = |j: usize| if j == row { raw } else { ring[sq - (row - j)] };
-    let value = wma_row(sq, row, &blend, s_out, n_out)?;
-    next[..3 * WMA_STATE].copy_from_slice(&staged);
-    ring_push(ring, raw, &mut next[3 * WMA_STATE..]);
-    Some(value)
-}
-
 /// [`bbi`]'s state: the four SMAs of close (row 0 at absolute position `origin`).
 pub fn bbi_state(close: &[f64], a: usize, b: usize, c: usize, d: usize, origin: usize) -> Option<Vec<f64>> {
     if [a, b, c, d].contains(&0) { return None; }
@@ -916,16 +817,16 @@ pub fn ma_state_admits(period: usize, matype: usize, state: &[f64]) -> bool {
     super::MaStage::new(period, matype).is_some_and(|stage| stage.admits_state(state))
 }
 #[doc(hidden)]
-pub fn vwma_state_admits(state: &[f64]) -> bool { Slide::<2>::from_state(state).is_some() }
-#[doc(hidden)]
-pub fn hma_state_admits(period: usize, state: &[f64]) -> bool {
-    period >= 2 && state.len() == hma_state_len(period)
-        && state[..3 * WMA_STATE].chunks_exact(WMA_STATE).all(|w| read_wma_state(w).is_some())
+pub fn vwma_state_admits(period: usize, state: &[f64]) -> bool {
+    Slide::<2>::admits(state, Order::AddDrop, period)
 }
 #[doc(hidden)]
-pub fn bbi_state_admits(state: &[f64]) -> bool {
+pub fn bbi_state_admits(periods: [usize; 4], state: &[f64]) -> bool {
     state.len() == 4 * kernels::SMA_STATE
-        && state.chunks_exact(kernels::SMA_STATE).all(|w| Slide::<1>::from_state(w).is_some())
+        && state
+            .chunks_exact(kernels::SMA_STATE)
+            .zip(periods)
+            .all(|(w, p)| Slide::<1>::admits(w, Order::AddDrop, p))
 }
 
 #[cfg(test)]

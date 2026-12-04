@@ -117,7 +117,7 @@ pub fn obv_resume(
     state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if from > real.len() || volume.len() != real.len() { return None; }
+    if from == 0 || from > real.len() || volume.len() != real.len() { return None; }
     if state[1] == 0.0 {
         let start = out.len();
         let [mut total, _, mut prev] = *state;

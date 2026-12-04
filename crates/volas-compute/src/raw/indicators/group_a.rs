@@ -405,7 +405,7 @@ pub fn pvt_resume(
     state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if from > close.len() || volume.len() != close.len() { return None; }
+    if from == 0 || from > close.len() || volume.len() != close.len() { return None; }
     let mut acc = Total::from_state(state)?;
     let mut prev = state[2];
     out.reserve(close.len().saturating_sub(from));
@@ -445,7 +445,7 @@ fn volume_index_resume<const ON_DOWN: bool>(
     state: &[f64; 3],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if from > close.len() || close.len() != volume.len() { return None; }
+    if from == 0 || from > close.len() || close.len() != volume.len() { return None; }
     let mut val = state[0];
     let mut prev_c = state[1];
     let mut prev_v = state[2];
@@ -677,16 +677,23 @@ pub fn pvt_state_admits(state: &[f64]) -> bool {
 #[doc(hidden)]
 pub fn volume_index_state_admits(state: &[f64]) -> bool { state.len() == 3 }
 #[doc(hidden)]
-pub fn cmf_state_admits(state: &[f64]) -> bool {
+pub fn cmf_state_admits(period: usize, state: &[f64]) -> bool {
     state.len() == 2 * super::SUM_STATE
-        && state.chunks_exact(super::SUM_STATE).all(|w| Slide::<1>::from_state(w).is_some())
+        && state
+            .chunks_exact(super::SUM_STATE)
+            .all(|w| Slide::<1>::admits(w, crate::guard::Order::AddReadDrop, period))
 }
 #[doc(hidden)]
-pub fn dpo_state_admits(state: &[f64]) -> bool { Slide::<1>::from_state(state).is_some() }
+pub fn dpo_state_admits(period: usize, state: &[f64]) -> bool {
+    Slide::<1>::admits(state, crate::guard::Order::AddDrop, period)
+}
 #[doc(hidden)]
 pub fn kst_state_admits(state: &[f64]) -> bool {
     state.len() == 4 * kernels::SMA_STATE
-        && state.chunks_exact(kernels::SMA_STATE).all(|w| Slide::<1>::from_state(w).is_some())
+        && state
+            .chunks_exact(kernels::SMA_STATE)
+            .zip(KST_LEGS)
+            .all(|(w, (_, sma))| Slide::<1>::admits(w, crate::guard::Order::AddDrop, sma))
 }
 
 
