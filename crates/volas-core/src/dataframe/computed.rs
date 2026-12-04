@@ -352,6 +352,19 @@ impl DataFrame {
         }
     }
 
+    /// Whether this frame carries any cached directive column.
+    #[inline]
+    pub fn has_computed(&self) -> bool {
+        !self.computed.is_empty()
+    }
+
+    /// Whether the recorded stale cause is a column write rather than an append.
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_stale_by_write(&self) -> bool {
+        self.stale_by == STALE_BY_WRITE
+    }
+
     /// Whether any materialized directive column is stale (its `valid_rows` lags
     /// `height` after an `append`), i.e. a bulk read would see NaN until `fulfill`.
     pub fn has_stale_computed(&self) -> bool {

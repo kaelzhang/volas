@@ -33,7 +33,43 @@ use crate::error::{Result, VolasError};
 use crate::seeded_hash::SeededHashMap;
 use crate::index::{Index, IndexKind};
 
-use super::{Checkpoint, CheckpointRef, ComputedMeta, DataFrame, Reach, ANCHOR_SPACING, STALE_BY_APPEND};
+use super::{admit_layout, Checkpoint, CheckpointRef, ComputedMeta, DataFrame, Reach, ANCHOR_SPACING, STALE_BY_APPEND};
+
+/// Whether a derived frame continues the source series or starts a new one.
+///
+/// The single owner deciding computation coordinates (`origin`, `stale_by`) and
+/// continuation metadata (`computed`, `lead`) across frame derivations:
+///
+/// - [`Derivation::Continue`] keeps the source series's absolute position
+///   (`origin + start`) and stale cause (and, for row selections / column
+///   removals, its cached directives and lead history).
+/// - [`Derivation::NewSeries`] starts a new series at position `0` with a fresh
+///   stale cause (`STALE_BY_APPEND`), no cached directives, and no lead history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Derivation {
+    /// Continue the source series's computation coordinates (and continuation, where carried).
+    Continue,
+    /// Start a new series at position 0 with no cached directives or lead.
+    NewSeries,
+}
+
+impl Derivation {
+    #[inline]
+    fn origin(self, source: &DataFrame, start: usize) -> usize {
+        match self {
+            Derivation::Continue => source.origin + start,
+            Derivation::NewSeries => 0,
+        }
+    }
+
+    #[inline]
+    fn stale_by(self, source: &DataFrame) -> &'static str {
+        match self {
+            Derivation::Continue => source.stale_by,
+            Derivation::NewSeries => STALE_BY_APPEND,
+        }
+    }
+}
 
 /// The continuation states as of a row and the row before it (`(after, before)`).
 pub type CarriedStates = (Vec<f64>, Option<Vec<f64>>);
@@ -498,17 +534,47 @@ impl DataFrame {
         Ok(df)
     }
 
-    /// A `[start, end)` row slice that does **not** carry the cached-directive metadata —
-    /// for a READ-ONLY derivation that is never appended to (a refresh probe, a
-    /// row-select feeding a computation). The result's computed columns are plain data —
-    /// correct values, but it MUST NOT be appended to (use [`rows`](Self::rows) for
-    /// anything that continues).
-    pub fn slice_data(&self, start: usize, end: usize) -> Result<DataFrame> {
+    /// Derive rows `[start, end)` keeping this frame's schema (all columns as plain
+    /// data, no cached directives, no lead), with computation coordinates decided by
+    /// `mode`: [`Derivation::Continue`] keeps `self.origin + start` (internal same-series
+    /// view); [`Derivation::NewSeries`] resets row 0 to position `0` with a fresh stale
+    /// cause. Full-height derivations share column and index storage without copying.
+    pub fn derive_slice(&self, start: usize, end: usize, mode: Derivation) -> Result<DataFrame> {
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
-        self.admit_slice_bytes(start, end)?;
-        let columns: Vec<Column> = self.columns.iter().map(|c| c.slice(start, end)).collect::<Result<Vec<_>>>()?;
-        Ok(self.same_schema(columns, self.index.try_slice(start, end)?, self.origin + start))
+        let (columns, index) = if start == 0 && end == self.height {
+            (self.columns.clone(), Arc::clone(&self.index))
+        } else {
+            self.admit_slice_bytes(start, end)?;
+            let columns = self.columns.iter().map(|c| c.slice(start, end)).collect::<Result<Vec<_>>>()?;
+            (columns, Arc::new(self.index.try_slice(start, end)?))
+        };
+        let df = DataFrame {
+            names: Arc::clone(&self.names),
+            name_to_idx: Arc::clone(&self.name_to_idx),
+            columns,
+            index,
+            height: end - start,
+            computed: SeededHashMap::default(),
+            first_computed: None,
+            origin: mode.origin(self, start),
+            stale_by: mode.stale_by(self),
+            lead: None,
+            raw_checkpoints: 0,
+        };
+        #[cfg(debug_assertions)]
+        df.debug_check();
+        Ok(df)
+    }
+
+    /// A `[start, end)` row slice that does **not** carry the cached-directive metadata —
+    /// for a READ-ONLY same-series derivation that is never appended to (a refresh probe,
+    /// a row-select feeding a computation). Retains `origin + start` through
+    /// [`Derivation::Continue`]; use [`derive_slice`](Self::derive_slice) with
+    /// [`Derivation::NewSeries`] for a new series, or [`rows`](Self::rows) to continue
+    /// cached directives.
+    pub fn slice_data(&self, start: usize, end: usize) -> Result<DataFrame> {
+        self.derive_slice(start, end, Derivation::Continue)
     }
 
     // --- selections of rows by position --------------------------------------------------
@@ -586,12 +652,19 @@ impl DataFrame {
 
     // --- column projections ----------------------------------------------------------------
 
-    /// The columns `names`, in that order, over the same rows, each a data column: a
-    /// listed cached column keeps its values as this frame shows them and is plain data
-    /// from then on — never continued, even with its inputs alongside; an unlisted
-    /// one is dropped. This internal same-series data view retains computation
-    /// coordinates; use `project` for a public new-series projection.
-    pub fn select(&self, names: &[String]) -> Result<DataFrame> {
+    /// Derive columns `names` over rows `[start, end)` as plain data (no cached
+    /// directives, no lead), with coordinates and stale cause decided by `mode`:
+    /// - [`Derivation::Continue`]: internal same-series view (`origin = self.origin + start`).
+    /// - [`Derivation::NewSeries`]: public new-series projection (`origin = 0`, fresh stale cause).
+    pub fn derive_columns(
+        &self,
+        names: &[String],
+        start: usize,
+        end: usize,
+        mode: Derivation,
+    ) -> Result<DataFrame> {
+        let start = start.min(self.height);
+        let end = end.max(start).min(self.height);
         let mut columns = Vec::with_capacity(names.len());
         let mut name_to_idx = SeededHashMap::with_capacity_and_hasher(names.len(), Default::default());
         for (i, n) in names.iter().enumerate() {
@@ -600,17 +673,25 @@ impl DataFrame {
                 return Err(VolasError::Value(format!("duplicate column name \"{n}\"")));
             }
         }
-        // the rows are the same: the index is shared, not copied
+        let (columns, index) = if start == 0 && end == self.height {
+            (columns, Arc::clone(&self.index))
+        } else {
+            let total = crate::sum_column_bytes(&columns, |c| c.slice_bytes(start, end))
+                .saturating_add(self.index.slice_bytes(start, end));
+            crate::admit_bytes(end - start, total, "frame slice bytes")?;
+            let sliced = columns.iter().map(|c| c.slice(start, end)).collect::<Result<Vec<_>>>()?;
+            (sliced, Arc::new(self.index.try_slice(start, end)?))
+        };
         let df = DataFrame {
             names: Arc::new(names.to_vec()),
             columns,
             name_to_idx: Arc::new(name_to_idx),
-            index: Arc::clone(&self.index),
-            height: self.height,
+            index,
+            height: end - start,
             computed: SeededHashMap::default(),
             first_computed: None,
-            origin: self.origin,
-            stale_by: self.stale_by,
+            origin: mode.origin(self, start),
+            stale_by: mode.stale_by(self),
             lead: None,
             raw_checkpoints: 0,
         };
@@ -619,33 +700,80 @@ impl DataFrame {
         Ok(df)
     }
 
-    /// A public column projection of rows `[start, end)`: the listed values are
-    /// ordinary data in a new series, with their own computation coordinates.
-    /// Internal same-series data views use `select` and keep their origin.
-    pub fn project(&self, names: &[String], start: usize, end: usize) -> Result<DataFrame> {
-        let start = start.min(self.height);
-        let end = end.max(start).min(self.height);
-        let mut projected = self.select(names)?;
-        if start != 0 || end != self.height {
-            let total = crate::sum_column_bytes(&projected.columns, |c| c.slice_bytes(start, end))
-                .saturating_add(self.index.slice_bytes(start, end));
-            crate::admit_bytes(end - start, total, "frame slice bytes")?;
-            projected.columns = projected.columns.iter().map(|c| c.slice(start, end)).collect::<Result<Vec<_>>>()?;
-            projected.index = Arc::new(self.index.try_slice(start, end)?);
-            projected.height = end - start;
+    /// Derive this frame's data columns (excluding cached directive columns) over rows
+    /// `[start, end)` under `mode`. Shares schema storage directly when no column is
+    /// cached.
+    pub fn derive_data(&self, start: usize, end: usize, mode: Derivation) -> Result<DataFrame> {
+        if self.computed.is_empty() {
+            self.derive_slice(start, end, mode)
+        } else {
+            self.derive_columns(&self.data_names(), start, end, mode)
         }
-        projected.origin = 0;
-        projected.stale_by = STALE_BY_APPEND;
+    }
+
+    /// Build a new series over this frame's column names and index holding freshly
+    /// transformed or cast `columns` (`origin = 0`, fresh stale cause, no cached
+    /// directives, no lead). Retires the shared `names` schema identity because column
+    /// dtypes may differ from `self`.
+    pub fn derive_new_series_columns(&self, columns: Vec<Column>) -> Result<DataFrame> {
+        if columns.len() != self.names.len() {
+            return Err(VolasError::Shape(format!(
+                "{} names but {} columns",
+                self.names.len(),
+                columns.len()
+            )));
+        }
+        for (n, c) in self.names.iter().zip(&columns) {
+            if c.len() != self.height {
+                return Err(VolasError::Shape(format!(
+                    "column \"{n}\" has length {} but frame height is {}",
+                    c.len(),
+                    self.height
+                )));
+            }
+            admit_layout(n, c)?;
+        }
+        let df = DataFrame {
+            names: Arc::new((*self.names).clone()),
+            name_to_idx: Arc::clone(&self.name_to_idx),
+            columns,
+            index: Arc::clone(&self.index),
+            height: self.height,
+            computed: SeededHashMap::default(),
+            first_computed: None,
+            origin: 0,
+            stale_by: STALE_BY_APPEND,
+            lead: None,
+            raw_checkpoints: 0,
+        };
         #[cfg(debug_assertions)]
-        projected.debug_check();
-        Ok(projected)
+        df.debug_check();
+        Ok(df)
+    }
+
+    /// The columns `names`, in that order, over the same rows, each a data column: a
+    /// listed cached column keeps its values as this frame shows them and is plain data
+    /// from then on — never continued, even with its inputs alongside; an unlisted
+    /// one is dropped. This internal same-series data view retains computation
+    /// coordinates via [`Derivation::Continue`]; use [`project`](Self::project) for a
+    /// public new-series projection.
+    pub fn select(&self, names: &[String]) -> Result<DataFrame> {
+        self.derive_columns(names, 0, self.height, Derivation::Continue)
+    }
+
+    /// A public column projection of rows `[start, end)`: the listed values are
+    /// ordinary data in a new series, with their own computation coordinates
+    /// ([`Derivation::NewSeries`]). Internal same-series data views use
+    /// [`select`](Self::select) and keep their origin.
+    pub fn project(&self, names: &[String], start: usize, end: usize) -> Result<DataFrame> {
+        self.derive_columns(names, start, end, Derivation::NewSeries)
     }
 
     /// This frame without the columns `names` (a name that is not a column is ignored):
     /// every other column as it is, over the same rows — a cached one still cached and
     /// continuing, with its states, checkpoint and anchors — and the lead trimmed to what
-    /// the cached columns left read (a column removal, not a projection: see
-    /// [`select`](Self::select)).
+    /// the cached columns left read (a column removal, not a projection: continues via
+    /// [`Derivation::Continue`]).
     pub fn drop_columns(&self, names: &[String]) -> Result<DataFrame> {
         let mut dropped = vec![false; self.names.len()];
         for name in names {
@@ -660,7 +788,7 @@ impl DataFrame {
             .filter(|&(i, _)| !dropped[i])
             .map(|(_, n)| n.clone())
             .collect();
-        let mut df = self.select(&keep)?;
+        let mut df = self.derive_columns(&keep, 0, self.height, Derivation::Continue)?;
         let computed = keep.iter().filter_map(|n| self.computed.get_key_value(n.as_str()).map(|(key, m)| (Arc::clone(key), m.forked(self.origin)))).collect();
         df.replace_computed(computed);
         df.refresh_first_computed();
@@ -738,7 +866,8 @@ impl DataFrame {
         if rest.len() == self.data_names().len() {
             return Err(VolasError::ColumnNotFound(name.to_string())); // a cached column
         }
-        self.select(&rest)?.with_labels(&labels, crate::tz::Tz::Naive, Some(name.to_string()))
+        self.derive_columns(&rest, 0, self.height, Derivation::NewSeries)?
+            .with_labels(&labels, crate::tz::Tz::Naive, Some(name.to_string()))
     }
 
     /// The data columns re-labelled by `labels` (one per row; a datetime column's labels in

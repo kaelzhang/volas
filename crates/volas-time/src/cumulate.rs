@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use volas_core::{Column, ColumnIdentity, ColumnView, CombineOp, DataFrame, Index, IndexKind, Result, RowGroups, Tz, VolasError};
+use volas_core::{Column, ColumnIdentity, ColumnView, CombineOp, DataFrame, Derivation, Index, IndexKind, Result, RowGroups, Tz, VolasError};
 
 use crate::agg::AggSpec;
 use crate::open_period::OpenPeriod;
@@ -52,7 +52,7 @@ impl Cumulator {
             if !matches!(fine.index().kind(), IndexKind::Datetime(..)) {
                 return Err(VolasError::Value("cumulation target must have a DatetimeIndex".into()));
             }
-            cumulator.closed = Some(fine.slice_data(0, 0)?);
+            cumulator.closed = Some(fine.derive_slice(0, 0, Derivation::NewSeries)?);
         } else {
             cumulator.append_inner(fine, true)?;
         }
@@ -145,7 +145,7 @@ impl Cumulator {
             None => None,
         };
         // The last run remains open (re-sent bars collapsed to the last one).
-        let open = OpenPeriod::new(raw.slice_data(a, raw.height())?)?;
+        let open = OpenPeriod::new(raw.derive_slice(a, raw.height(), Derivation::NewSeries)?)?;
         // Closing, open raw slice, and PeriodAggregate checkpoints were admitted above, so
         // only deferred open-period arithmetic overflow can fail here.
         let aggregate = PeriodAggregate::new(&open, &self.spec, self.tf, tz).ok();
@@ -865,5 +865,38 @@ mod tests {
                 datetime::parse_ns("2024-01-02 09:10:00").unwrap(),
             ]
         );
+    }
+
+    #[test]
+    fn empty_nonzero_origin_slice_cumulates_as_new_series_at_origin_zero() {
+        let base = sample();
+        let empty = base.slice_data(3, 3).unwrap();
+        assert_eq!((empty.origin(), empty.height()), (3, 0));
+
+        let mut cum = Cumulator::from_frame(&empty, TimeFrame::Min5, AggSpec::ohlcv()).unwrap();
+        assert_eq!(cum.frame().unwrap().origin(), 0);
+
+        let bars = frame(
+            &["2020-01-01 00:00:00", "2020-01-01 00:05:00", "2020-01-01 00:10:00"],
+            &[10.0, 20.0, 30.0],
+            &[15.0, 25.0, 35.0],
+            &[5.0, 15.0, 25.0],
+            &[10.0, 20.0, 30.0],
+            &[1.0, 2.0, 3.0],
+        );
+        cum.append(&bars).unwrap();
+        assert_eq!(cum.frame().unwrap().origin(), 0);
+        assert_eq!(cum.open_period().unwrap().bars().origin(), 0);
+        assert_eq!(cum.into_frame().unwrap().origin(), 0);
+    }
+
+    #[test]
+    fn multi_period_cumulation_open_period_starts_at_origin_zero() {
+        let df = sample();
+        let cum = Cumulator::from_frame(&df, TimeFrame::Min5, AggSpec::ohlcv()).unwrap();
+        let open = cum.open_period().unwrap();
+        assert_eq!(open.bars().origin(), 0);
+        assert_eq!(open.select(&["close".to_string()]).unwrap().bars().origin(), 0);
+        assert_eq!(cum.into_frame().unwrap().origin(), 0);
     }
 }

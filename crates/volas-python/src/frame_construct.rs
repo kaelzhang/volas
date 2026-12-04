@@ -4,7 +4,7 @@
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
-use volas_core::{CmpOp, DataFrame, Tz};
+use volas_core::{CmpOp, DataFrame, Derivation, Tz};
 
 use crate::timeframe::{build_agg_spec_for, resolve_time_frame};
 #[allow(unused_imports)]
@@ -152,13 +152,13 @@ impl PyDataFrame {
             let df = if index.is_some() || dtype.is_some() {
                 // Re-labelled or re-typed: a new series of the visible rows' data columns.
                 let view = source.read()?;
-                view.select(&view.data_names()).map_err(pyerr)?
+                view.derive_data(Derivation::NewSeries)?
             } else if source.window.is_some() {
                 // A windowed source exposes only its visible rows (never its hidden margin or
                 // uncompacted prefix); contiguous derivation preserves any cached columns' lead
                 // and checkpoints through volas-core.
                 let view = source.read()?;
-                view.contiguous(0, view.rows())?
+                view.derive_data(Derivation::Continue)?
             } else {
                 if window.is_some() || time_frame.is_some() {
                     // Re-windowing or re-framing an unbounded source reads its rows.
@@ -189,7 +189,7 @@ impl PyDataFrame {
     pub(crate) fn tz_localize(&self, tz: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
         let tzv = tz_from_py(tz)?;
         let inner = self.read()?.tz_localize(tzv.clone()).map_err(pyerr)?;
-        self.derive_rezoned(inner, |bars| bars.tz_localize(tzv.clone()))
+        self.derive_frame(inner, Derivation::NewSeries, TfDerivation::Rezone(&|bars| bars.tz_localize(tzv.clone())))
     }
 
     /// Change the index display / matching tz without moving any instant (pandas
@@ -199,13 +199,13 @@ impl PyDataFrame {
     /// attached without the naive-guard that protects user-facing `tz_convert`.
     pub(crate) fn _set_index_tz(&self, py: Python<'_>, tz: &str) -> PyResult<PyDataFrame> {
         let tzv = crate::timezone::parse(py, tz)?;
-        PyDataFrame::plain(self.read()?.set_index_tz(tzv).map_err(pyerr)?)
+        self.derive_frame(self.read()?.set_index_tz(tzv).map_err(pyerr)?, Derivation::NewSeries, TfDerivation::Drop)
     }
 
     pub(crate) fn tz_convert(&self, tz: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
         let tzv = tz_from_py(tz)?;
         let inner = self.read()?.tz_convert(tzv.clone()).map_err(pyerr)?;
-        self.derive_rezoned(inner, |bars| bars.tz_convert(tzv.clone()))
+        self.derive_frame(inner, Derivation::NewSeries, TfDerivation::Rezone(&|bars| bars.tz_convert(tzv.clone())))
     }
 
     /// The column names, in order.
@@ -447,10 +447,9 @@ impl PyDataFrame {
             None => df,
             Some(target) => {
                 // a new series: its data columns cast (a cached one is not carried)
-                let mut out = df.select(&df.data_names()).map_err(pyerr)?;
-                let targets: Vec<(usize, CastTarget)> = (0..out.width()).map(|pos| (pos, target)).collect();
-                Self::cast_columns_with_used(&mut out, &targets, used_bytes)?;
-                out
+                let base = df.derive_data(0, df.height(), Derivation::NewSeries).map_err(pyerr)?;
+                let targets: Vec<(usize, CastTarget)> = (0..base.width()).map(|pos| (pos, target)).collect();
+                Self::cast_columns_with_used(&base, &targets, used_bytes)?
             }
         };
         // A `time_frame` makes this a cumulating frame: the given rows are bars at that

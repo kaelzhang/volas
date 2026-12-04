@@ -1,7 +1,7 @@
 //! The open (forming) period of a cumulation: the small frame of fine bars whose
 //! cumulation is the forming coarse bar.
 
-use volas_core::{AdmittedAppend, AdmittedBar, FoldLayout,DataFrame, IndexKind, Result, VolasError};
+use volas_core::{AdmittedAppend, AdmittedBar, DataFrame, Derivation, FoldLayout, IndexKind, Result, VolasError};
 
 /// The fine bars of the period still forming — the small frame a time-frame
 /// frame (and a [`crate::Cumulator`]) keeps, whose cumulation is the forming coarse
@@ -75,7 +75,10 @@ impl OpenPeriod {
 
     /// The period with only the columns `names` (a projection keeps every bar).
     pub fn select(&self, names: &[String]) -> Result<OpenPeriod> {
-        Ok(OpenPeriod { bars: self.bars.select(names)?, layout: None })
+        Ok(OpenPeriod {
+            bars: self.bars.derive_columns(names, 0, self.bars.height(), Derivation::NewSeries)?,
+            layout: None,
+        })
     }
 }
 

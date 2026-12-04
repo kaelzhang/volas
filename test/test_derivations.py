@@ -561,3 +561,204 @@ def test_projected_directive_data_shadows_every_expression_operand(spelling):
     np.testing.assert_array_equal(projected[spelling + ' + 0'], values)
     oracle = DataFrame({'x': values}).exec('ema:2@x')
     np.testing.assert_array_equal(projected['ema:2@(' + spelling + ')'], oracle)
+
+
+# --- non-zero origin sources: new series start at origin 0, continuations keep origin ---
+
+_HOURLY = volas.to_datetime([
+    '2024-01-01 00:00', '2024-01-01 01:00', '2024-01-01 02:00',
+    '2024-01-01 03:00', '2024-01-01 04:00', '2024-01-01 05:00',
+])
+# Strictly increasing closes so maxindex:2@close at local row i >= 1 is exact float(i)
+# and minindex:2@close is exact float(i - 1); any leaked +origin shifts every position.
+_RISING = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]
+_POSITION_DIRECTIVES = (
+    'maxindex:2@close',
+    'minindex:2@close',
+    'minmaxindex.max:2@close',
+    'minmaxindex.min:2@close',
+)
+
+
+def _assert_new_series_origin_zero(got, fresh, label):
+    import pickle
+
+    roundtrip = pickle.loads(pickle.dumps(got))
+    for directive in _POSITION_DIRECTIVES:
+        expected = fresh.exec(directive)
+        assert same(got.exec(directive), expected), (label, directive, 'exec', got.exec(directive), expected)
+        assert same(got.copy()[directive].to_numpy(), expected), (label, directive, 'cache')
+        assert same(roundtrip.exec(directive), expected), (label, directive, 'pickle')
+    state = got.__reduce__()[1][0]
+    assert state['origin'] == 0, (label, state['origin'])
+    assert state['stale_by_write'] is False, (label, state['stale_by_write'])
+    assert not any(got.is_computed(c) for c in got.columns), label
+
+
+def _nonzero_origin_sources():
+    # Sliced numeric frame (origin=2, 4 rows) with a cached directive column.
+    base_num = DataFrame({'close': _RISING, 'aux': [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]})
+    base_num['ma:2@close']
+    sliced_num = base_num.iloc[2:]
+    # Windowed numeric frame (visible origin=3, 3 visible rows) with a declared directive.
+    windowed_num = DataFrame(
+        {'close': _RISING, 'aux': [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]},
+        window=3,
+        max_lookback=['ma:2@close'],
+    )
+    # Sliced and windowed datetime / time_frame frames.
+    base_dt = DataFrame({'close': _RISING}, index=_HOURLY)
+    base_dt['ma:2@close']
+    sliced_dt = base_dt.iloc[2:]
+    base_tf = DataFrame({'close': _RISING}, index=_HOURLY, time_frame='1h')
+    base_tf['ma:2@close']
+    sliced_tf = base_tf.iloc[2:]
+    windowed_tf = DataFrame(
+        {'close': _RISING},
+        index=_HOURLY,
+        time_frame='1h',
+        window=3,
+        max_lookback=['ma:2@close'],
+    )
+    return {
+        'sliced_num': (sliced_num, DataFrame({'close': _RISING[2:], 'aux': [3.0, 4.0, 5.0, 6.0]})),
+        'windowed_num': (windowed_num, DataFrame({'close': _RISING[3:], 'aux': [4.0, 5.0, 6.0]})),
+        'sliced_dt': (sliced_dt, DataFrame({'close': _RISING[2:]}, index=_HOURLY[2:])),
+        'sliced_tf': (sliced_tf, DataFrame({'close': _RISING[2:]}, index=_HOURLY[2:])),
+        'windowed_tf': (windowed_tf, DataFrame({'close': _RISING[3:]}, index=_HOURLY[3:])),
+    }
+
+
+@pytest.mark.parametrize('source_kind', ['sliced_num', 'windowed_num', 'sliced_tf', 'windowed_tf'])
+@pytest.mark.parametrize('mapping', [{'close': 'float32'}, {'close': 'float64'}, {}])
+def test_astype_on_nonzero_origin_source_starts_new_series_at_origin_zero(source_kind, mapping):
+    src, fresh = _nonzero_origin_sources()[source_kind]
+    got = src.astype(mapping)
+    expected = fresh.astype(mapping)
+    _assert_new_series_origin_zero(got, expected, (source_kind, 'astype', mapping))
+
+
+@pytest.mark.parametrize('source_kind', ['sliced_num', 'windowed_num', 'sliced_tf', 'windowed_tf'])
+@pytest.mark.parametrize('target_dtype', ['float32', 'float64'])
+def test_constructor_dtype_on_nonzero_origin_source_starts_new_series_at_origin_zero(
+    source_kind, target_dtype
+):
+    src, fresh = _nonzero_origin_sources()[source_kind]
+    got = DataFrame(src, dtype=target_dtype)
+    expected = DataFrame(fresh, dtype=target_dtype)
+    _assert_new_series_origin_zero(got, expected, (source_kind, 'dtype', target_dtype))
+
+
+def test_constructor_columns_and_dtype_on_nonzero_origin_source_clears_origin_and_stale_flag():
+    sources = _nonzero_origin_sources()
+    for kind in ('sliced_num', 'windowed_num'):
+        src, fresh = sources[kind]
+        got = DataFrame(src, columns=['close'], dtype='float32')
+        expected = DataFrame(fresh, columns=['close'], dtype='float32')
+        _assert_new_series_origin_zero(got, expected, (kind, 'columns+dtype'))
+
+
+@pytest.mark.parametrize('source_kind', ['sliced_tf', 'windowed_tf'])
+def test_same_period_cumulate_on_nonzero_origin_tf_source_starts_new_series_at_origin_zero(
+    source_kind,
+):
+    src, fresh = _nonzero_origin_sources()[source_kind]
+    got = src.cumulate('1h')
+    _assert_new_series_origin_zero(got, fresh, (source_kind, 'same_tf_cumulate'))
+
+
+def test_empty_nonzero_origin_slice_cumulate_starts_new_series_at_origin_zero():
+    base_dt = DataFrame({'close': _RISING}, index=_HOURLY)
+    base_tf = DataFrame({'close': _RISING}, index=_HOURLY, time_frame='1h')
+    bars = DataFrame(
+        {'close': [10.0, 20.0, 30.0]},
+        index=volas.to_datetime(['2024-01-01 00:00', '2024-01-01 02:00', '2024-01-01 04:00']),
+    )
+    fresh = DataFrame({'close': [10.0, 20.0, 30.0]})
+    for label, empty in (
+        ('empty_dt_coarser', base_dt.iloc[3:3].cumulate('2h')),
+        ('empty_tf_coarser', base_tf.iloc[3:3].cumulate('2h')),
+        ('empty_tf_same', base_tf.iloc[3:3].cumulate('1h')),
+    ):
+        state = empty.__reduce__()[1][0]
+        assert state['origin'] == 0, (label, state['origin'])
+        assert state['stale_by_write'] is False, (label, state['stale_by_write'])
+        empty.append(bars)
+        _assert_new_series_origin_zero(empty, fresh, label)
+    # Coarser cumulation of a non-empty sliced frame and rollover from a sliced bar also keep origin 0.
+    coarser = base_dt.iloc[2:].cumulate('2h')
+    fresh_coarser = DataFrame({'close': _RISING[2:]}, index=_HOURLY[2:]).cumulate('2h')
+    _assert_new_series_origin_zero(coarser, fresh_coarser, 'coarser_dt_cumulate')
+    later = DataFrame(
+        {'close': [70.0, 80.0, 90.0]},
+        index=volas.to_datetime(['2024-01-01 06:00', '2024-01-01 08:00', '2024-01-01 10:00']),
+    )
+    coarser.append(later.iloc[1:2])  # 1-row sliced bar with origin = 1 rolls over into a new open period
+    fresh_coarser.append(DataFrame({'close': [80.0]}, index=volas.to_datetime(['2024-01-01 08:00'])))
+    _assert_new_series_origin_zero(coarser, fresh_coarser, 'rollover_from_sliced_bar')
+
+
+@pytest.mark.parametrize('form', [
+    'mask_gap', 'iloc_list_gap', 'reversed', 'rename', 'reset_index',
+    'reset_index_drop', 'set_index', 'relabel', 'project_getitem',
+    'project_constructor', 'project_loc', 'fillna', 'round', 'abs', 'rolling_mean',
+])
+def test_every_new_series_derivation_from_sliced_frame_resets_origin_to_zero(form):
+    base = DataFrame({'close': _RISING, 'aux': [1, 2, 3, 4, 5, 6]})
+    base['ma:2@close']
+    sliced = base.iloc[2:]  # origin = 2, 4 rows
+    fresh = DataFrame({'close': _RISING[2:], 'aux': [3, 4, 5, 6]})
+    ops = {
+        'mask_gap': lambda f: f[[True, False, True, False]],
+        'iloc_list_gap': lambda f: f.iloc[[0, 2, 3]],
+        'reversed': lambda f: f.sort_index(ascending=False),
+        'rename': lambda f: f.rename({'aux': 'extra'}),
+        'reset_index': lambda f: f.reset_index(),
+        'reset_index_drop': lambda f: f.reset_index(drop=True),
+        'set_index': lambda f: f.set_index('aux'),
+        'relabel': lambda f: DataFrame(f, index=[100, 101, 102, 103]),
+        'project_getitem': lambda f: f[['close']],
+        'project_constructor': lambda f: DataFrame(f, columns=['close']),
+        'project_loc': lambda f: f.loc[:, ['close']],
+        'fillna': lambda f: f.fillna(0.0),
+        'round': lambda f: f.round(1),
+        'abs': lambda f: f.abs(),
+        'rolling_mean': lambda f: f.rolling(2).mean(),
+    }
+    got = ops[form](sliced)
+    expected = ops[form](fresh)
+    _assert_new_series_origin_zero(got, expected, form)
+
+
+def test_timezone_and_continuing_derivations_keep_their_origin_contract():
+    base_dt = DataFrame({'close': _RISING}, index=_HOURLY)
+    base_dt['ma:2@close']
+    sliced_dt = base_dt.iloc[2:]  # origin = 2
+    fresh_dt = DataFrame({'close': _RISING[2:]}, index=_HOURLY[2:])
+    localized = sliced_dt.tz_localize('UTC')
+    _assert_new_series_origin_zero(localized, fresh_dt.tz_localize('UTC'), 'tz_localize')
+    tagged = sliced_dt._set_index_tz('UTC')
+    _assert_new_series_origin_zero(tagged, fresh_dt._set_index_tz('UTC'), '_set_index_tz')
+    converted = localized.iloc[1:].tz_convert('Asia/Shanghai')
+    _assert_new_series_origin_zero(
+        converted, fresh_dt.iloc[1:].tz_localize('UTC').tz_convert('Asia/Shanghai'), 'tz_convert'
+    )
+    # Continuing derivations retain source coordinates (origin = 2, or 2 + 1 = 3).
+    assert sliced_dt.copy().__reduce__()[1][0]['origin'] == 2
+    assert DataFrame(sliced_dt).__reduce__()[1][0]['origin'] == 2
+    assert sliced_dt.iloc[1:].__reduce__()[1][0]['origin'] == 3
+    assert sliced_dt.drop(['ma:2@close'], axis=1).__reduce__()[1][0]['origin'] == 2
+    assert same(sliced_dt.drop(['ma:2@close'], axis=1).exec('maxindex:2@close'), [np.nan, 3.0, 4.0, 5.0])
+    # Reordered-column boolean mask in where() (new series) and df[mask] = v (in-place).
+    base_two = DataFrame({'close': _RISING, 'aux': [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]})
+    sliced_two = base_two.iloc[2:]
+    reordered = DataFrame(
+        {'aux': [True, False, True, True], 'close': [True, True, False, True]},
+        index=sliced_two.index,
+    )
+    fresh_two = DataFrame({'close': _RISING[2:], 'aux': [3.0, 4.0, 5.0, 6.0]}, index=sliced_two.index)
+    _assert_new_series_origin_zero(
+        sliced_two.where(reordered, 0.0), fresh_two.where(reordered, 0.0), 'where_reordered'
+    )
+    sliced_two[reordered] = 0.0
+    assert sliced_two.__reduce__()[1][0]['origin'] == 2

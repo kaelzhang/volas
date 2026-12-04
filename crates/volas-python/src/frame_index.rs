@@ -398,7 +398,7 @@ pub(crate) fn select_2d(
                 return Ok(Py::new(py, rows)?.into_any());
             }
             let inner = rows.inner.project(&names, 0, rows.inner.height()).map_err(pyerr)?;
-            Ok(Py::new(py, rows.derive_projection(inner)?)?.into_any())
+            Ok(Py::new(py, rows.derive_frame(inner, volas_core::Derivation::NewSeries, TfDerivation::Project)?)?.into_any())
         }
     }
 }

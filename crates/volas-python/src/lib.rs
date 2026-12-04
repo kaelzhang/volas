@@ -146,7 +146,7 @@ pub(crate) use numpy_export::{
 };
 pub(crate) use frame::*;
 pub(crate) use frame_bounded::{LookbackBound, WindowState};
-pub(crate) use frame_derive::{uncarried_cached, RowSel};
+pub(crate) use frame_derive::{uncarried_cached, RowSel, TfDerivation};
 pub(crate) use frame_index::*;
 pub(crate) use frame_row::*;
 pub(crate) use frame_tf::{TfState, TfWrite};

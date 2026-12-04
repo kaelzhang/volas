@@ -173,9 +173,11 @@ pub struct DataFrame {
     first_computed: Option<usize>,
     /// The absolute position of row 0 in the series this frame continues: `0` for a
     /// new frame; a contiguous slice (a bounded frame dropping its head included) adds
-    /// its start, so every row keeps the position it has in the full series. A
-    /// derivation over the same rows (columns, names, dtypes, index) keeps it; one
-    /// that selects rows otherwise (`take`, a mask) starts a new series at `0`.
+    /// its start, so every row keeps the position it has in the full series. Contiguous
+    /// row selections and column removals (`drop_columns`) keep the series and its
+    /// origin; column projections, casts, renames, relabellings, time-zone changes,
+    /// cumulations, and non-contiguous row selections start a new series at `0` (see
+    /// [`Derivation`]).
     /// Sliding-window computations re-anchor their running sums at absolute positions
     /// (see `volas_compute`), so a value depends only on the rows near it, the same in
     /// the frame and in the full series; the index family (maxindex / minindex /
@@ -642,7 +644,7 @@ pub use admit::Retained;
 mod cells;
 pub use cells::{CellWrite, CellWrites};
 mod derive;
-pub use derive::{CarriedStates, Replay};
+pub use derive::{CarriedStates, Derivation, Replay};
 #[doc(hidden)]
 pub use derive::CompactionCheckpoint;
 mod lead;
