@@ -116,6 +116,31 @@ impl DecayScale {
         }
     }
 
+    /// Scale decision for a multi-channel group sharing one binary unit: even
+    /// when the peak channel is ordinary, a smaller nonzero channel below the
+    /// decay edge lifts the group whenever the peak has headroom.
+    #[inline]
+    pub(crate) fn for_channels(self, carried: Magnitude, small_stage: bool, values: &[f64]) -> Self {
+        let input = Magnitude::peak(values);
+        let small_raw = values.iter().copied().any(near_decay);
+        if input.is_ordinary() && !small_raw {
+            return Self::PLAIN;
+        }
+        let input_at_scale = self.input(input.0);
+        if input_at_scale >= HEADROOM {
+            return if input.0 < GROUP_LIMIT { Self(BLOCK) } else { Self::PLAIN };
+        }
+        let small_input = values.iter().any(|&v| near_decay(self.input(v)));
+        let admitted = carried.0.max(input_at_scale);
+        if (near_decay(admitted) || (small_stage || small_input) && admitted < GROUP_LIMIT)
+            && self.0 <= i32::MAX - BLOCK
+        {
+            Self(self.0 + BLOCK)
+        } else {
+            self
+        }
+    }
+
     #[inline]
     pub(crate) fn input(self, value: f64) -> f64 {
         self.convert(value, Self::PLAIN)
@@ -278,6 +303,17 @@ mod tests {
     fn negative_carried_magnitude_prevents_spurious_scale_lift() {
         let scale = DecayScale::PLAIN.for_step(Magnitude::of(-2.0_f64.powi(600)), Magnitude::of(2.0_f64.powi(-1000)));
         assert!(scale == DecayScale::PLAIN);
+    }
+
+    #[test]
+    fn channel_scale_lifts_tiny_residual_when_peak_has_headroom_and_drops_when_not() {
+        let q = f64::from_bits(1);
+        let lifted = DecayScale::PLAIN.for_channels(Magnitude::ZERO, false, &[-q, 2.0_f64.powi(-800)]);
+        assert!(lifted == DecayScale::decode(512.0).unwrap());
+        let high = DecayScale::decode(2048.0).unwrap();
+        assert!(high.for_channels(Magnitude::ZERO, false, &[-q, 2.0_f64.powi(-800)]) == lifted);
+        assert!(lifted.for_channels(Magnitude::ZERO, false, &[-q, 2.0_f64.powi(500)]) == DecayScale::PLAIN);
+        assert!(lifted.for_channels(Magnitude::ZERO, false, &[1.0, 2.0]) == DecayScale::PLAIN);
     }
 
     #[test]

@@ -68,7 +68,14 @@ def _check_all_paths(
     sliced.append(DataFrame(tail))
     _assert_series_bits(f"{directive} slice-append", sliced[directive].to_list(), batch)
 
-    # Bounded window frame compaction + append
+    # Contiguous slice -> pickle -> append
+    src_df2 = DataFrame(data)
+    _ = src_df2[directive]
+    sliced_pickled = pickle.loads(pickle.dumps(src_df2.iloc[:split]))
+    sliced_pickled.append(DataFrame(tail))
+    _assert_series_bits(f"{directive} slice-pickle-append", sliced_pickled[directive].to_list(), batch)
+
+    # Bounded window frame compaction + append (and pickle after compaction + append)
     if window is not None:
         win_df = DataFrame(head, window=window, max_lookback=[directive])
         _ = win_df[directive]
@@ -76,6 +83,14 @@ def _check_all_paths(
             win_df.append({k: v[i] for k, v in data.items()})
         got_win = win_df[directive].to_list()
         _assert_series_bits(f"{directive} window-append", got_win, batch[-len(got_win):])
+
+        win_p = DataFrame(head, window=window, max_lookback=[directive])
+        _ = win_p[directive]
+        win_p = pickle.loads(pickle.dumps(win_p))
+        for i in range(split, len(batch)):
+            win_p.append({k: v[i] for k, v in data.items()})
+        got_win_p = win_p[directive].to_list()
+        _assert_series_bits(f"{directive} window-pickle-append", got_win_p, batch[-len(got_win_p):])
 
     return batch
 
@@ -185,3 +200,116 @@ def test_dpo_narrow_sma_residual_all_paths() -> None:
     assert math.isclose(out[2], -u / 3.0, rel_tol=1e-14)
     assert math.isclose(out[3], -u / 3.0, rel_tol=1e-14)
     assert math.isclose(out[4], 2.0 * u / 3.0, rel_tol=1e-14)
+
+
+@pytest.mark.parametrize("directive", ["dkx", "dkx.ma:3"])
+@pytest.mark.parametrize("k", [1, 2, 3])
+def test_dkx_overflow_recovery_exact_zero_and_scaled_control_all_paths(
+    directive: str, k: int
+) -> None:
+    d = -(1.5 + k * 2.0**-52) * 2.0**1022
+    assert (3 * Fraction(d) + Fraction(d) + 2 * Fraction(-2.0 * d)) / 6 == 0
+    bars = {
+        "open": [-2.0 * d] * 25,
+        "high": [-2.0 * d] * 25,
+        "low": [d] * 25,
+        "close": [d] * 25,
+    }
+    small = {name: [math.ldexp(x, -64) for x in col] for name, col in bars.items()}
+    control = math.ldexp(DataFrame(small).exec(directive)[-1], 64)
+    assert control == 0.0
+
+    out = _check_all_paths(bars, directive, split=22, window=23)
+    assert out[-1] == 0.0
+    assert out[-1] == control
+
+
+@pytest.mark.parametrize(
+    "directive",
+    ["stoch_momentum:1,1", "stoch_momentum:1,3", "stoch_momentum.signal:1,1,3"],
+)
+def test_smi_subnormal_midpoint_residual_all_paths(directive: str) -> None:
+    q = math.ulp(0.0)
+    h = math.ldexp(1.0, -800)
+    c = h / 2.0
+    expected = float(100 * (2 * Fraction(c) - Fraction(h) - Fraction(q)) / (Fraction(h) - Fraction(q)))
+    assert expected != 0.0
+
+    bars = {"high": [h] * 8, "low": [q] * 8, "close": [c] * 8}
+    scaled = {name: [math.ldexp(x, 500) for x in col] for name, col in bars.items()}
+    control = DataFrame(scaled).exec(directive)[-1]
+    assert control == expected
+
+    out = _check_all_paths(bars, directive, split=5, window=4)
+    assert out[-1] == expected
+    assert out[-1] == control
+
+
+def _exact_cci3(high: list[float], low: list[float], close: list[float]) -> float:
+    tp = [(Fraction(h) + Fraction(lo) + Fraction(c)) / 3 for h, lo, c in zip(high, low, close)]
+    mean = sum(tp) / 3
+    mad = sum(abs(t - mean) for t in tp) / 3
+    return float((tp[-1] - mean) / (Fraction(0.015) * mad))
+
+
+def test_cci_wide_window_near_zero_last_deviation_all_paths() -> None:
+    u = math.ulp(1.0)
+    s = 2.0**-18
+
+    # Sign-flip case: wide window whose last-row deviation is near zero.
+    close3 = [1.0 - s, 1.0 + s, 1.0]
+    high3 = [close3[0], close3[1] + 5.0 * u, 1.0 + 2.0 * u]
+    low3 = list(close3)
+    expected = _exact_cci3(high3, low3, close3)
+    assert expected < 0.0
+
+    bars = {"high": high3 * 3, "low": low3 * 3, "close": close3 * 3}
+    scaled = {name: [math.ldexp(x, -1000) for x in col] for name, col in bars.items()}
+    control = DataFrame(scaled).exec("cci:3")[-1]
+    assert control == expected
+
+    out = _check_all_paths(bars, "cci:3", split=5, window=4)
+    assert out[2] == expected
+    assert out[-1] == expected
+    assert out[-1] == control
+    assert DataFrame({"high": high3, "low": low3, "close": close3})["cci:3 > 0"].to_list()[-1] is False
+
+    # False-zeroing case: rounded typical prices give zero numerator while exact value is negative.
+    high_zero = [close3[0], close3[1] + u, 1.0]
+    expected_zero = _exact_cci3(high_zero, low3, close3)
+    assert expected_zero < 0.0
+    out_zero = _check_all_paths(
+        {"high": high_zero * 2, "low": low3 * 2, "close": close3 * 2},
+        "cci:3",
+        split=3,
+        window=3,
+    )
+    assert out_zero[-1] == expected_zero
+
+    # Opposite-sign bars cancelling center to zero while window spread is large.
+    opp_h = [1.0 + u, -1.0, 0.0]
+    opp_l = [1.0, -1.0, 0.0]
+    opp_c = [1.0, -1.0, 0.0]
+    expected_opp = _exact_cci3(opp_h, opp_l, opp_c)
+    assert expected_opp < 0.0
+    out_opp = _check_all_paths(
+        {"high": opp_h * 2, "low": opp_l * 2, "close": opp_c * 2},
+        "cci:3",
+        split=3,
+        window=3,
+    )
+    assert math.isclose(out_opp[-1], expected_opp, rel_tol=1e-12)
+
+    # Both sides of the recovery threshold stay accurate with the right sign.
+    for offset in (2.0**-21, 2.0**-19):
+        c_t = [1.0 - s, 1.0 + s, 1.0 + offset]
+        h_t = [c_t[0], c_t[1] + 5.0 * u, c_t[2] + 2.0 * u]
+        want_t = _exact_cci3(h_t, c_t, c_t)
+        got_t = _check_all_paths(
+            {"high": h_t * 2, "low": c_t * 2, "close": c_t * 2},
+            "cci:3",
+            split=3,
+            window=3,
+        )[-1]
+        assert got_t > 0.0
+        assert math.isclose(got_t, want_t, rel_tol=1e-9)

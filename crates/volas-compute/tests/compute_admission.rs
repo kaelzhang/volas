@@ -411,3 +411,30 @@ fn sma_values_need_no_absolute_position() {
         );
     }
 }
+
+#[test]
+fn dpo_values_need_no_absolute_position() {
+    let single = ind::dpo(&[1.0], 1, usize::MAX);
+    assert_eq!(bits(&single), bits(&ind::dpo(&[1.0], 1, 0)));
+
+    let value_only_origin = usize::MAX - 1;
+    for data in [[2.0, 4.0, 6.0, 8.0], [2.0, f64::NAN, 6.0, 8.0]] {
+        assert_eq!(
+            bits(&ind::dpo(&data, 2, value_only_origin)),
+            bits(&ind::dpo(&data, 2, 0))
+        );
+        assert_eq!(
+            bits(&ind::dpo_pass(&data, 2, value_only_origin, &mut ())),
+            bits(&ind::dpo(&data, 2, 0))
+        );
+        let mut sink = volas_compute::pass::States::default();
+        let captured = ind::dpo_pass(&data, 2, value_only_origin, &mut sink);
+        assert!(captured.iter().all(|x| x.is_nan()));
+        assert!(sink.after.is_none() && sink.before.is_none());
+
+        let mut valid_sink = volas_compute::pass::States::default();
+        let valid_captured = ind::dpo_pass(&data, 2, 17, &mut valid_sink);
+        assert_eq!(bits(&valid_captured), bits(&ind::dpo(&data, 2, 0)));
+        assert_eq!(valid_sink.after, ind::dpo_state(&data, 2, 17));
+    }
+}
