@@ -11,6 +11,27 @@ import volas
 DOCS = Path(__file__).resolve().parents[1] / "docs"
 
 
+def _removed_numeric_references(text):
+    removed_stats = (
+        r"binade|corr|correlation_from|correlation_wide|cov|covariance_from|"
+        r"deviation_products|deviation_sums|kurt|mean|read_wide_skew|"
+        r"recover_correlation|recover_covariance|sem|skew|skew_present|"
+        r"sorted_median|sorted_quantile|std_ddof|var|var_ddof"
+    )
+    # Paths can appear in prose or in grouped Rust imports that span lines.
+    group_start = r"(?:\{(?:[^,{}]*,)*?\s*)?"
+    removed = re.compile(
+        rf"\bvolas_core\s*::\s*{group_start}(?:"
+        rf"(?:float|isa|decimal|fma_dispatch)\b|"
+        rf"stats\s*::\s*{group_start}(?:{removed_stats})\b)"
+    )
+    references = []
+    for match in removed.finditer(text):
+        number = text.count("\n", 0, match.start()) + 1
+        references.append((number, " ".join(match[0].split())))
+    return references
+
+
 def test_shipped_docs_use_current_numeric_paths():
     root = DOCS.parent
     # Rust source also carries rustdoc comments and doc attributes.
@@ -19,16 +40,26 @@ def test_shipped_docs_use_current_numeric_paths():
          "*.md", "*.rst", "crates/*.rs"],
         cwd=root,
     ).decode().split("\0")
-    removed = re.compile(r"\bvolas_core::(?:float|isa|decimal|fma_dispatch)\b")
     findings = []
     for name in sorted(set(paths) - {""}):
         path = root / name
         if path.is_file():
-            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                if removed.search(line):
-                    findings.append(f"{name}:{number}: {line.strip()}")
+            text = path.read_text(encoding="utf-8")
+            findings.extend(f"{name}:{number}: {reference}"
+                            for number, reference in _removed_numeric_references(text))
 
     assert not findings, "Removed numeric API paths:\n" + "\n".join(findings)
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("Call `volas_core::stats::std_ddof`.", [(1, "volas_core::stats::std_ddof")]),
+    ("\nuse volas_core::stats::{\n    sum,\n    var_ddof,\n};", [(2, "volas_core::stats::{ sum, var_ddof")]),
+    ("use volas_core::{Column, stats::{mean}};", [(1, "volas_core::{Column, stats::{mean")]),
+    ("use volas_core::stats::{sum, rank};", []),
+    ("use volas_numeric::moments::{std_ddof, var_ddof};", []),
+], ids=["qualified-call", "multiline-import", "nested-import", "retained-stats", "current-moments"])
+def test_numeric_path_check_recognizes_removed_statistics_members(text, expected):
+    assert _removed_numeric_references(text) == expected
 
 
 def test_mode_directive_documents_the_full_window_missing_rule():
