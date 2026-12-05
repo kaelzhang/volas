@@ -259,10 +259,12 @@ def build(root, artifacts, mode, target, ident, profile=None):
         raise ValueError("expected exactly one wheel")
     wheel = wheels[0]
     release_artifacts.check_wheel_typing(wheel, root)
-    if mode != "generate":
-        # A deliverable wheel carries no build-machine path. The instrumented training
-        # build is never delivered: it records profiles under its own stage directory.
-        release_artifacts.normalize(wheel, root)
+    if mode == "generate":
+        wheel_identity = {"wheel": str(wheel), "wheel_sha256": digest(wheel)}
+    else:
+        wheel_identity = release_artifacts.finalize_wheel(
+            wheel, root, stage / "debug", target, stage / "target",
+        )
         release_artifacts.check([wheel], root, release_artifacts.cargo_home())
     lib = install(wheel, stage / "site", root, stage / "install.log")
     manifest = {
@@ -273,8 +275,7 @@ def build(root, artifacts, mode, target, ident, profile=None):
         "profile_warnings": warnings,
         "mode": mode,
         "identity": ident,
-        "wheel": str(wheel),
-        "wheel_sha256": digest(wheel),
+        **wheel_identity,
         "native": str(lib),
         "native_sha256": digest(lib),
     }

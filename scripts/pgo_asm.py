@@ -6,7 +6,7 @@ import json
 import re
 from pathlib import Path
 
-from build_config import source_hash
+from build_config import sha, source_hash
 from build_pair import manifest
 from build_release import output
 
@@ -121,6 +121,10 @@ def main():
     build = manifest(args.site)
     if args.source and source_hash(args.source) != build["identity"]["source"]:
         raise ValueError("inline report source provenance mismatch")
+    debug = build["native_debug"]
+    lib = Path(debug["path"])
+    if sha(lib) != debug["sha256"]:
+        raise ValueError("unstripped native library hash mismatch")
     host = next(
         line.split(": ")[1]
         for line in output(["rustc", "-Vv"]).splitlines()
@@ -132,7 +136,6 @@ def main():
         / host
         / "bin/llvm-objdump"
     )
-    lib = next(args.site.rglob("volas_rs*.so"))
     text = disassemble(objdump, lib, output)
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "final-library.asm").write_text(text + "\n")

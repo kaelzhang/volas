@@ -41,7 +41,8 @@ def test_final_report_distinguishes_addresses_branches_and_calls(
 
     site = tmp_path / "site"
     site.mkdir()
-    (site / "volas_rs.so").touch()
+    native = tmp_path / "unstripped-volas_rs.so"
+    native.touch()
     report = tmp_path / "report"
     assembly = """00001000 <volas_core::frame::execute>:
 1000: adr x0, 0x100c
@@ -59,7 +60,9 @@ def test_final_report_distinguishes_addresses_branches_and_calls(
         return assembly
 
     monkeypatch.setattr(pgo_asm, "output", output)
-    monkeypatch.setattr(pgo_asm, "manifest", lambda _: {"mode": "use"})
+    monkeypatch.setattr(pgo_asm, "manifest", lambda _: {
+        "mode": "use", "native_debug": {"path": str(native), "sha256": pgo_asm.sha(native)},
+    })
     monkeypatch.setattr(
         sys, "argv", ["pgo_asm", "--site", str(site), "--output", str(report)]
     )
@@ -93,7 +96,8 @@ def test_opcode_target_uses_address_operand(tmp_path, monkeypatch, opcode, opera
 
     site = tmp_path / "site"
     site.mkdir()
-    (site / "volas_rs.so").touch()
+    native = tmp_path / "unstripped-volas_rs.so"
+    native.touch()
     asm = f"00001000 <volas_core::frame::execute>:\n1000: {opcode} {operands}\n1010: ret\n"
 
     def output(cmd):
@@ -104,7 +108,9 @@ def test_opcode_target_uses_address_operand(tmp_path, monkeypatch, opcode, opera
         return asm
 
     monkeypatch.setattr(pgo_asm, "output", output)
-    monkeypatch.setattr(pgo_asm, "manifest", lambda _: {"mode": "use"})
+    monkeypatch.setattr(pgo_asm, "manifest", lambda _: {
+        "mode": "use", "native_debug": {"path": str(native), "sha256": pgo_asm.sha(native)},
+    })
     monkeypatch.setattr(
         sys, "argv", ["pgo_asm", "--site", str(site), "--output", str(tmp_path / "out")]
     )

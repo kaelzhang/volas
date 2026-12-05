@@ -132,9 +132,9 @@ def test_ci_lint_enforces_handwritten_file_line_limits():
 
 def test_every_artifact_is_checked_for_build_machine_paths_before_it_ships():
     wheels = runs("build-wheels")
-    normalize = wheels.index("scripts/release_artifacts.py normalize")
+    finalize = wheels.index("scripts/release_artifacts.py finalize-wheel")
     check = wheels.index("scripts/release_artifacts.py check")
-    assert normalize < check
+    assert finalize < check
     upload = [i for i, step in enumerate(steps("build-wheels")) if step.get("uses", "").startswith("actions/upload-artifact")]
     checked = next(i for i, step in enumerate(steps("build-wheels")) if "release_artifacts.py check" in step.get("run", ""))
     assert upload and checked < upload[0]
@@ -348,3 +348,18 @@ def test_crates_are_published_after_their_workspace_dependencies(fake_cargo):
                 assert dependency in positions and positions[dependency] < positions[name], (
                     f"{dependency} must be published before {name}: {order}"
                 )
+
+
+def test_every_release_wheel_is_finalized_before_smoke_and_keeps_separate_audit_artifacts():
+    wheel_steps = steps("build-wheels")
+    finalize = [i for i, step in enumerate(wheel_steps) if "release_artifacts.py finalize-wheel" in step.get("run", "")]
+    assert len(finalize) == 1, "release wheel builds bypass native-symbol finalization"
+    toolchain = next(step for step in wheel_steps if step.get("name") == "Set up Rust")
+    assert toolchain["with"]["components"] == "${{ steps.toolchain.outputs.components }}"
+    smoke = next(i for i, step in enumerate(wheel_steps) if step.get("name") == "Smoke-test the wheel")
+    assert finalize[0] < smoke and "if" not in wheel_steps[finalize[0]]
+    uploads = [step["with"] for step in wheel_steps if step.get("uses", "").startswith("actions/upload-artifact")]
+    assert [upload["path"] for upload in uploads] == ["dist/*.whl", "wheel-audit/"]
+    assert uploads[1]["name"].startswith("wheel-audit-")
+    download = next(step["with"] for step in steps("publish") if step.get("uses", "").startswith("actions/download-artifact"))
+    assert download["pattern"] == "wheels-*"

@@ -8,6 +8,7 @@ file of a wheel or an sdist is checked for a build-machine path before it ships.
 import base64
 import hashlib
 import io
+import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import subprocess
@@ -18,6 +19,7 @@ import zipfile
 import pytest
 
 from scripts import build_release
+from test.pgo_toolchain import HOST, LLVM
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -209,3 +211,114 @@ def test_the_command_line_runs_each_step(tmp_path):
     failed = subprocess.run([*script, "check", "--workspace", WORKSPACE, "--cargo-home", CARGO_HOME, str(bad)], capture_output=True, text=True)
     assert failed.returncode == 1 and "x.so" in failed.stderr
     assert subprocess.run([*script, "check"], capture_output=True).returncode == 2
+
+
+@pytest.mark.parametrize("target", ["aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc"])
+def test_cross_built_wheel_strips_local_symbols_and_preserves_exports(tmp_path, monkeypatch, target):
+    # A single private callee makes removal observable in both ELF and PE.
+    source = tmp_path / "native.ll"
+    source.write_text(
+        "define internal i32 @local_helper() { ret i32 42 }\n"
+        "define i32 @PyInit_volas_rs() { %value = call i32 @local_helper()\n"
+        "ret i32 %value }\n"
+    )
+    exe = ".exe" if "windows" in HOST else ""
+    obj = tmp_path / "native.o"
+    subprocess.run([LLVM / ("llc" + exe), f"-mtriple={target}", "-filetype=obj", source, "-o", obj], check=True)
+    coff = "windows" in target
+    native = tmp_path / ("volas_rs.pyd" if coff else "volas_rs.so")
+    link = ["/dll", "/noentry", "/debug:symtab", "/export:PyInit_volas_rs", f"/out:{native}"] if coff else [
+        "-shared", "--build-id", "-o", native,
+    ]
+    subprocess.run([LLVM / ("rust-lld" + exe), "-flavor", "link" if coff else "gnu", *link, obj], check=True)
+    nm = LLVM / ("llvm-nm" + exe)
+    linked = native.read_bytes()
+    assert " t local_helper" in subprocess.check_output([nm, native], text=True)
+
+    member = f"volas_rs/{native.name}"
+    sbom = "volas-1.dist-info/sboms/volas-python.cyclonedx.json"
+    retained_members = {
+        "volas_rs/__init__.pyi": b"def example() -> int: ...",
+        "volas/py.typed": b"",
+        "volas-1.dist-info/licenses/LICENSE": b"MIT",
+        "volas-1.dist-info/METADATA": b"License-Expression: MIT\n",
+    }
+    whl = wheel(tmp_path / "volas-1-py3-none-any.whl", {member: linked, sbom: SBOM, **retained_members})
+    audit_dir = tmp_path / "audit"
+    monkeypatch.setattr(sys, "argv", [
+        "release_artifacts", "finalize-wheel", "--workspace", WORKSPACE, "--audit-dir",
+        str(audit_dir), "--target", target, "--revision", "release-source", str(whl),
+    ])
+    assert R.main() == 0
+    manifest = json.loads((audit_dir / "build.json").read_text())
+    assert manifest["revision"] == "release-source" and manifest["target"] == target
+    assert manifest["wheel_sha256"] == hashlib.sha256(whl.read_bytes()).hexdigest()
+    assert Path(manifest["native_debug"]["path"]).read_bytes() == linked
+    assert manifest["native_debug"]["sha256"] == hashlib.sha256(linked).hexdigest()
+    with zipfile.ZipFile(whl) as archive:
+        stripped = archive.read(member)
+        assert manifest["native_member"] == member
+        assert manifest["native_sha256"] == hashlib.sha256(stripped).hexdigest()
+        record = archive.read("volas-1.dist-info/RECORD").decode().splitlines()
+        assert record_line(member, stripped) in record
+        assert record_line(sbom, archive.read(sbom)) in record
+        assert b"file:///volas/" in archive.read(sbom)
+        assert {name: archive.read(name) for name in retained_members} == retained_members
+    native.write_bytes(stripped)
+    assert "local_helper" not in subprocess.check_output([nm, native], text=True)
+    exports = [LLVM / ("llvm-readobj" + exe), "--coff-exports"] if coff else [nm, "--dynamic"]
+    assert "PyInit_volas_rs" in subprocess.check_output([*exports, native], text=True)
+
+
+def test_finalization_requires_exactly_one_native_member(tmp_path):
+    whl = wheel(tmp_path / "volas-1-py3-none-any.whl", {"volas/__init__.py": b""})
+    with pytest.raises(ValueError, match="expected one volas_rs native extension, got 0"):
+        R.finalize_wheel(whl, ROOT, tmp_path / "audit", HOST, tmp_path)
+
+
+def test_finalization_refuses_an_unknown_native_target(tmp_path):
+    whl = wheel(tmp_path / "volas-1-py3-none-any.whl", {"volas_rs/volas_rs.so": b"linked"})
+    with pytest.raises(ValueError, match="unsupported wheel target for native symbol stripping"):
+        R.finalize_wheel(whl, ROOT, tmp_path / "audit", "other-target", tmp_path)
+
+
+def test_finalization_cli_requires_the_target_and_audit_identity(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["release_artifacts", "finalize-wheel", str(tmp_path / "volas.whl")])
+    with pytest.raises(SystemExit, match="2"):
+        R.main()
+    assert "requires one wheel, --audit-dir, --target and --revision" in capsys.readouterr().err
+
+
+if sys.platform == "darwin":
+    def test_mac_wheel_retains_the_generated_dsym_with_the_same_uuid(tmp_path):
+        release = tmp_path / HOST / "release"
+        release.mkdir(parents=True)
+        source = tmp_path / "native.c"
+        source.write_text("int PyInit_volas_rs(void) { return 42; }\n")
+        library = release / "libvolas_rs.dylib"
+        subprocess.run(["/usr/bin/clang", "-g", "-dynamiclib", source, "-o", library], check=True)
+        dsym = release / "libvolas_rs.dylib.dSYM"
+        subprocess.run(["/usr/bin/dsymutil", library, "-o", dsym], check=True)
+        native = "volas_rs/volas_rs.so"
+        whl = wheel(tmp_path / "volas-1-py3-none-any.whl", {native: library.read_bytes()})
+        audit = tmp_path / "audit"
+        build = R.finalize_wheel(whl, ROOT, audit, HOST, tmp_path)
+        with zipfile.ZipFile(whl) as archive:
+            shipped = tmp_path / "volas_rs.so"
+            shipped.write_bytes(archive.read(native))
+        debug = build["native_debug"]["dsym"]
+        copied = Path(debug["path"])
+        assert copied.parent == audit
+        assert debug["files"] == {
+            path.relative_to(dsym).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in dsym.rglob("*") if path.is_file()
+        }
+        assert {p.relative_to(copied).as_posix(): p.read_bytes() for p in copied.rglob("*") if p.is_file()} == {
+            p.relative_to(dsym).as_posix(): p.read_bytes() for p in dsym.rglob("*") if p.is_file()
+        }
+        uuids = [
+            subprocess.check_output(["/usr/bin/dwarfdump", "--uuid", path], text=True).split()[1]
+            for path in (shipped, Path(build["native_debug"]["path"]), copied)
+        ]
+        assert len(set(uuids)) == 1
+        subprocess.run(["/usr/bin/codesign", "--verify", "--strict", shipped], check=True)
