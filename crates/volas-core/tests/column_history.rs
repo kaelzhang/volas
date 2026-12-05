@@ -1,0 +1,59 @@
+//! Small history segments isolate lossless promotions and inserted holes.
+use volas_core::{Column, DType, Validity};
+
+#[test]
+fn f64_history_promotes_nullable_narrow_columns_losslessly() {
+    let float = Column::f64(vec![0.5]);
+    for (narrow, present) in [
+        (
+            Column::i32_with(
+                vec![-7, 0],
+                Validity::from_valid_iter(2, [true, false]).unwrap(),
+            )
+            .unwrap(),
+            -7.0,
+        ),
+        (Column::bool_from_options([Some(true), None]), 1.0),
+    ] {
+        let output = narrow.join_lossless(&float).unwrap();
+        let data = output.as_f64().unwrap();
+        assert_eq!(data[0], present);
+        assert!(data[1].is_nan());
+        assert_eq!(data[2], 0.5);
+    }
+    let output = Column::f32(vec![0.25]).join_lossless(&float).unwrap();
+    assert_eq!(output.as_f64().unwrap(), &[0.25, 0.5]);
+}
+
+#[test]
+fn integer_history_promotes_bool_and_preserves_its_hole() {
+    let flags = Column::bool_from_options([Some(true), None]);
+    let wide = flags
+        .clone()
+        .join_lossless(&Column::i64(vec![1i64 << 54]))
+        .unwrap();
+    assert!(wide.equals(&Column::i64_from_options([Some(1), None, Some(1i64 << 54)])));
+    let narrow = flags.join_lossless(&Column::i32(vec![-3])).unwrap();
+    assert_eq!(narrow.dtype(), DType::I32);
+    assert_eq!((narrow.get_f64(0), narrow.get_f64(2)), (1.0, -3.0));
+    assert!(!narrow.is_valid(1));
+}
+
+#[test]
+fn a_dense_f32_join_preserves_the_known_dense_fact() {
+    let left = Column::f32(vec![0.25]);
+    let right = Column::f32(vec![-0.5]);
+    assert!(!left.has_nan() && !right.has_nan());
+    let out = left.join_lossless(&right).unwrap();
+    assert_eq!(out.known_has_nan(), Some(false));
+    assert!(out.equals(&Column::f32(vec![0.25, -0.5])));
+}
+
+#[test]
+fn i32_history_widens_to_i64_without_rounding_the_wide_value() {
+    let wide = (1i64 << 54) + 1;
+    let out = Column::i32(vec![-7])
+        .join_lossless(&Column::i64(vec![wide]))
+        .unwrap();
+    assert_eq!(out.as_i64().unwrap(), &[-7, wide]);
+}

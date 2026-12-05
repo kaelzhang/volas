@@ -620,3 +620,89 @@ fn admitted_bar_reduced_admits_shared_wide_strings_before_allocating() {
     let bar = batch.bar(0).unwrap();
     assert!(matches!(bar.reduced(idx), Err(volas_core::VolasError::Memory(_))));
 }
+
+#[test]
+fn incremental_string_fold_refuses_a_checkpoint_reservation_before_publication() {
+    let frame = |s: &str| {
+        DataFrame::new(vec!["text".into()], vec![Column::str(vec![s.into()])], None).unwrap()
+    };
+    let mut target = frame("view!");
+    let mut current = frame("checkpoints");
+    let mut before = frame("prev");
+    let saved = (target.clone(), current.clone(), before.clone());
+    let row = frame("bar");
+    let layout = FoldLayout::new(&target, |_| CombineOp::Replace).unwrap();
+    let batch = layout.admit(&target, &row).unwrap();
+    let bar = batch.bar(0).unwrap();
+    let mut cache = None;
+
+    // A byte-aligned payload reservation isolates one checkpoint from the other
+    // buffers, whose offset words are eight-byte aligned.
+    let (result, fired) = allocation::refuse_next_layout(11, 1, || {
+        bar.prepare_checkpoint(&mut current, &mut before, &mut cache, &[false], false, || Ok(()))
+            .unwrap()
+            .fold(&mut target, true)
+    });
+    assert!(fired);
+    assert!(matches!(result, Err(volas_core::VolasError::Memory(message)) if message.starts_with("cannot reserve column growth")));
+    assert!(target.equals(&saved.0));
+    assert!(current.equals(&saved.1));
+    assert!(before.equals(&saved.2));
+
+    assert!(bar.prepare_checkpoint(&mut current, &mut before, &mut cache, &[false], false, || Ok(()))
+        .unwrap()
+        .fold(&mut target, true)
+        .unwrap());
+    assert_eq!(target.columns()[0].str_at(0), Some("bar"));
+    assert_eq!(current.columns()[0].str_at(0), Some("bar"));
+    assert_eq!(before.columns()[0].str_at(0), Some("checkpoints"));
+}
+
+#[test]
+fn a_shared_timed_append_admits_index_and_values_against_one_budget() {
+    let make = |ts, v| {
+        let index = Index::new(None, IndexKind::Datetime(vec![ts].into(), Tz::Utc)).unwrap();
+        DataFrame::new(vec!["x".into()], vec![Column::f64(vec![v])], Some(index)).unwrap()
+    };
+    let mut target = make(10, 3.0);
+    let snapshot = target.clone();
+    let incoming = make(20, 5.0);
+    // Each shared buffer copies to a capacity of four eight-byte words.
+    let mut tight = volas_core::MemoryBudget::with_cap(Some(63));
+    let rejected = target.append_new_with_budget(&incoming, Some(&mut tight));
+    assert_eq!(
+        rejected.unwrap_err(),
+        volas_core::VolasError::Memory("cannot reserve 2 column growth: 64 bytes exceed the memory budget of 63 bytes".into())
+    );
+    assert!(target.equals(&snapshot));
+    assert_eq!(tight.committed(), 0);
+
+    let mut exact = volas_core::MemoryBudget::with_cap(Some(64));
+    target.append_new_with_budget(&incoming, Some(&mut exact)).unwrap();
+    assert_eq!(exact.committed(), 64);
+    assert_eq!(target.column("x").unwrap().as_f64().unwrap(), &[3.0, 5.0]);
+    assert_eq!(target.index().label_at(1), volas_core::Label::I64(20));
+    assert_eq!(snapshot.column("x").unwrap().as_f64().unwrap(), &[3.0]);
+    assert_eq!(snapshot.index().len(), 1);
+}
+
+#[test]
+fn timed_append_releases_its_budget_when_column_growth_is_refused() {
+    let make = |ts, v| {
+        let index = Index::new(None, IndexKind::Datetime(vec![ts].into(), Tz::Utc)).unwrap();
+        DataFrame::new(vec!["x".into()], vec![Column::f64(vec![v])], Some(index)).unwrap()
+    };
+    let mut target = make(10, 3.0);
+    let snapshot = target.clone();
+    let incoming = make(20, 5.0);
+    let mut budget = volas_core::MemoryBudget::with_cap(Some(64));
+    // The first four-word reservation belongs to the shared value column.
+    let (result, fired) = allocation::refuse_next_layout(32, 8, || {
+        target.append_new_with_budget(&incoming, Some(&mut budget))
+    });
+    assert!(fired);
+    assert!(matches!(result, Err(volas_core::VolasError::Overflow(message)) if message.starts_with("cannot reserve column growth")));
+    assert_eq!(budget.committed(), 0);
+    assert!(target.equals(&snapshot));
+    assert!(Arc::ptr_eq(target.index(), snapshot.index()));
+}

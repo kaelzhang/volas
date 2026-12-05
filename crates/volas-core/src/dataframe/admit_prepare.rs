@@ -63,9 +63,9 @@ impl FoldTargetPlan {
         ops: &[(usize, usize, CombineOp)],
         replace: bool,
         mat: &mut MaterializationPlan,
-    ) -> Result<Self> {
+    ) -> Self {
         if ops.iter().all(|&(dst, _, _)| frame.columns[dst].growth_is_prepared(0, true)) {
-            return Ok(Self::empty());
+            return Self::empty();
         }
         let mut slots = Vec::with_capacity(ops.len());
         for &(dst_col, src_col, op) in ops {
@@ -73,7 +73,11 @@ impl FoldTargetPlan {
             let bar_col = &bar.columns[src_col];
             let pre_col = prefix.map(|p| p.column(dst_col, src_col));
             let (str_bytes, has_missing) = refold_cell_shape(pre_col, bar_col, dst, op, replace);
-            let bytes = dst.growth_bytes_with(0, str_bytes, has_missing, true)?;
+            // The row count is fixed. The old and new text each have at most
+            // isize::MAX bytes, so their combined length fits usize.
+            let bytes = dst
+                .growth_bytes_with(0, str_bytes, has_missing, true)
+                .expect("replacing one cell fits the addressable storage length");
             let slot = mat.push(
                 BufferKind::Overhead { bytes },
                 SharingMode::Owned,
@@ -81,7 +85,7 @@ impl FoldTargetPlan {
             );
             slots.push(Some((dst_col, str_bytes, has_missing, slot)));
         }
-        Ok(Self { active: true, slots })
+        Self { active: true, slots }
     }
 
     fn plan_copy_same_layout(
@@ -264,11 +268,10 @@ impl DataFrame {
         let index = staged_index.as_ref().unwrap_or(&self.index);
         let index_bytes = index.growth_bytes(plan)?;
         let mut col_bytes = 0u128;
+        // A replacement with no tail goes through prepare_columns. The only
+        // zero-row general plans materialize an index and have ready columns.
         if !cols_ready {
             for pos in 0..self.columns.len() {
-                if added == 0 && self.computed.contains_key(self.names[pos].as_str()) {
-                    continue;
-                }
                 let source = Self::source_of(&self.names[pos], pos, rows, leads).map(|j| &rows.columns[j]);
                 col_bytes = col_bytes.saturating_add(self.columns[pos].growth_bytes(added, source, None, replaces)?);
             }
@@ -282,14 +285,6 @@ impl DataFrame {
         let first_col_slot = mat.next_slot();
         if !cols_ready {
             for pos in 0..self.columns.len() {
-                if added == 0 && self.computed.contains_key(self.names[pos].as_str()) {
-                    mat.push(
-                        BufferKind::Overhead { bytes: 0 },
-                        SharingMode::ZeroCopy,
-                        Lifetime::Persistent,
-                    );
-                    continue;
-                }
                 let source = Self::source_of(&self.names[pos], pos, rows, leads).map(|j| &rows.columns[j]);
                 let bytes = self.columns[pos].growth_bytes(added, source, None, replaces)?;
                 mat.push(
@@ -316,9 +311,6 @@ impl DataFrame {
         let mut admitted = mat.admit(&mut scope)?;
         if !cols_ready {
             for pos in 0..self.columns.len() {
-                if added == 0 && self.computed.contains_key(self.names[pos].as_str()) {
-                    continue;
-                }
                 let source = Self::source_of(&self.names[pos], pos, rows, leads).map(|j| &rows.columns[j]);
                 if let Err(error) = self.columns[pos].prepare_growth_admitted(
                     added,
@@ -494,7 +486,7 @@ impl DataFrame {
             ops,
             replace,
             &mut mat,
-        )?;
+        );
         let mut budget = MemoryBudget::host_default();
         let mut admitted = mat.admit(&mut budget)?;
         let prep_before = before_plan.reserve(before, ops, &mut admitted)?;
@@ -542,7 +534,7 @@ impl DataFrame {
             } else {
                 None
             };
-            FoldTargetPlan::plan_refold(target, prefix, bar, target_ops, true, &mut mat)?
+            FoldTargetPlan::plan_refold(target, prefix, bar, target_ops, true, &mut mat)
         };
         let before_plan = if !replace {
             FoldTargetPlan::plan_copy_same_layout(before, current, current_ops, &mut mat)?
@@ -559,7 +551,7 @@ impl DataFrame {
                 current_ops,
                 replace,
                 &mut mat,
-            )?
+            )
         };
         let mut budget = MemoryBudget::host_default();
         let mut admitted = mat.admit(&mut budget)?;

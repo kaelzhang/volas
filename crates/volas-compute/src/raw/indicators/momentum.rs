@@ -791,3 +791,20 @@ pub fn ultosc_state_admits(periods: [usize; 3], state: &[f64]) -> bool {
 pub fn imi_state_admits(period: usize, state: &[f64]) -> bool {
     Slide::<2>::from_state_for(Order::AddReadDrop, period, state).is_some()
 }
+
+#[cfg(test)]
+mod imi_tests {
+    use super::imi;
+
+    #[test]
+    fn imi_reads_an_all_up_window_with_an_overflowing_rounded_sum() {
+        // The two small gains sum to half an ulp of MAX; the leading flat
+        // bar leaves after reading and does not reduce the accumulated sum.
+        let half_of_half_ulp = f64::from_bits(1992u64 << 52);
+        let close = [0.0, f64::MAX, half_of_half_ulp, half_of_half_ulp];
+        let out = imi(&[0.0; 4], &close, 4, 0);
+        assert!(out[..3].iter().all(|value| value.is_nan()));
+        assert_eq!(out[3], 100.0);
+    }
+
+}

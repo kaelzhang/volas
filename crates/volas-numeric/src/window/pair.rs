@@ -763,4 +763,11 @@ mod tests {
         assert!(shifted_csum(&WideSum::of(1.0), -2048).is_none());
     }
 
+    #[test]
+    fn correlation_recovery_excludes_a_nonfinite_pair_from_shifted_products() {
+        let x = [f64::NAN, 1.0, 2.0];
+        let y = [f64::NAN, -1.0, -2.0];
+        let recovered = SlidingCorrel::default().step(2, 3, &x, &y, (1.0, -1.0));
+        assert_eq!(recovered, -1.0);
+    }
 }

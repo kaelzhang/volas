@@ -521,3 +521,67 @@ fn progressive_rehash_admits_both_tables_before_reserving() {
     grow_hashset_in_budget(&set_allowed, &mut set, 6, "rehashing set").unwrap();
     grow_hashmap_in_budget(&map_allowed, &mut map, 6, "rehashing map").unwrap();
 }
+
+#[test]
+fn a_request_past_physical_memory_reports_the_host_even_under_an_explicit_cap() {
+    let mut budget = MemoryBudget::with_cap(Some(1));
+    let host = u128::from(volas_core::host_memory());
+    let request = host + 1;
+    let err = budget.charge_persistent(1, request, "payload").unwrap_err();
+    assert_eq!(
+        err,
+        VolasError::Memory(format!(
+            "cannot reserve 1 payload: {request} bytes exceed the host's physical memory of {host} bytes"
+        ))
+    );
+    assert_eq!(budget.committed(), 0);
+}
+
+#[test]
+fn a_full_sharing_table_reuses_its_existing_key_without_growing() {
+    let mut plan = MaterializationPlan::new("shared output", 1);
+    let key = |ptr| SharingMode::Shared(ShareKey::ExternalPtr { tag: 1, ptr, len: 1 });
+    let kind = BufferKind::Overhead { bytes: 3 };
+    // The first four keys are inline. The next three fill the first heap table.
+    let slots: Vec<_> = (0..7).map(|i| plan.push(kind, key(i), Lifetime::Persistent)).collect();
+    plan.push(kind, key(4), Lifetime::Persistent);
+    assert_eq!(plan.peak_bytes(), 21);
+    let mut budget = MemoryBudget::with_cap(Some(21));
+    let mut admitted = plan.admit(&mut budget).unwrap();
+    for slot in slots {
+        admitted.claim_external(slot, 3);
+    }
+    admitted.finish();
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "invalid PlanSlot(1) (len=1)")]
+fn the_debug_audit_rejects_a_slot_past_the_end_of_an_inline_plan() {
+    let mut budget = MemoryBudget::with_cap(Some(0));
+    let (plan, slot) = MaterializationPlan::single("slot ownership", 0, BufferKind::Overhead { bytes: 0 });
+    let mut admitted = plan.admit(&mut budget).unwrap();
+    admitted.claim_external(slot.offset(1), 0);
+}
+
+#[test]
+fn hash_table_bytes_rounds_the_largest_entry_count_in_u128() {
+    let minimum = (usize::MAX as u128 * 8).div_ceil(7);
+    assert_eq!(minimum.next_power_of_two(), 1u128 << (usize::BITS + 1));
+    assert_eq!(volas_core::hashset_table_bytes::<u8>(usize::MAX), 1u128 << (usize::BITS + 2));
+}
+
+#[test]
+fn reserve_existing_reuses_a_vector_that_already_holds_the_spare() {
+    let mut budget = MemoryBudget::with_cap(Some(0));
+    let (plan, slot) = MaterializationPlan::single("held values", 1, BufferKind::Overhead { bytes: 0 });
+    let mut admitted = plan.admit(&mut budget).unwrap();
+    let mut held = Vec::with_capacity(3);
+    held.push(7i64);
+    let address = held.as_ptr();
+    admitted.reserve_existing(slot, &mut held, 2).unwrap();
+    admitted.finish();
+    assert_eq!(held, [7]);
+    assert_eq!(held.as_ptr(), address);
+    assert_eq!(budget.committed(), 0);
+}
