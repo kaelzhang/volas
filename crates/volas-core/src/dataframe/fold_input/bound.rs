@@ -61,6 +61,27 @@ impl CheckpointFold<'_, '_, '_, '_> {
     /// Validate and publish this aggregate's single push or first-bar correction.
     pub fn land(mut self, has_before: bool) -> Result<()> { self.commit(has_before) }
 
+    /// Continue the displayed row with its own single-cell fold and the
+    /// checkpoints with the batch reduction. A re-send publishes the full
+    /// reduction. On an unrepresentable checkpoint, publish the checked
+    /// incremental row and return `false` so the caller can defer the reduction.
+    /// A reservation failure leaves the displayed values and checkpoints intact.
+    pub fn fold(self, target: &mut DataFrame, has_before: bool) -> Result<bool> {
+        if self.replace {
+            self.refold(target, has_before)?;
+            return Ok(true);
+        }
+        let row = self.bar.check_fold_target(target)?;
+        // This check only reads the snapshots and can reject their arithmetic.
+        if self.check_commit(has_before).is_err() {
+            target.fold_forming_row(row, &self.bar.rows, 0, &self.bar.layout.ops, false)
+                .map_err(checkpoint_reservation_error)?;
+            return Ok(false);
+        }
+        self.publish::<true>(target, row, has_before)?;
+        Ok(true)
+    }
+
     /// Bind the displayed row once, check its full proposed reduction, jointly
     /// prepare `target` and both checkpoint snapshots in one materialization plan,
     /// then commit snapshots and publish to `target` without re-admitting or allocating.
@@ -71,9 +92,13 @@ impl CheckpointFold<'_, '_, '_, '_> {
             else if has_before { Some((&*self.before, &self.layouts.1)) } else { None };
         self.bar.check_prefix_bound(target, row, prefix)?;
         self.check_commit(has_before)?;
+        self.publish::<false>(target, row, has_before)
+    }
+
+    fn publish<const INCREMENTAL: bool>(self, target: &mut DataFrame, row: usize, has_before: bool) -> Result<()> {
         let target_ops = &self.bar.layout.ops;
         let current_ops = &self.layouts.0.ops;
-        let (prep_target, prep_before, prep_current) = DataFrame::prepare_refold_transaction(
+        let prepared = DataFrame::prepare_fold_transaction::<INCREMENTAL>(
             target,
             self.current,
             self.before,
@@ -82,7 +107,12 @@ impl CheckpointFold<'_, '_, '_, '_> {
             current_ops,
             self.replace,
             has_before,
-        )?;
+        );
+        let (prep_target, prep_before, prep_current) = if INCREMENTAL {
+            prepared.map_err(checkpoint_reservation_error)?
+        } else {
+            prepared?
+        };
         let mut target_guard = super::super::admit_prepare::FoldCleanup::new(target, target_ops, prep_target);
         let mut before_guard = super::super::admit_prepare::FoldCleanup::new(self.before, current_ops, prep_before);
         let mut current_guard = super::super::admit_prepare::FoldCleanup::new(self.current, current_ops, prep_current);
@@ -97,7 +127,11 @@ impl CheckpointFold<'_, '_, '_, '_> {
                 self.replace,
             )?;
         }
-        target_guard.frame().write_folded_row_prepared(current_guard.frame(), target_ops);
+        if INCREMENTAL {
+            target_guard.frame().fold_forming_row_prepared(row, &self.bar.rows, 0, target_ops, false)?;
+        } else {
+            target_guard.frame().write_folded_row_prepared(current_guard.frame(), target_ops);
+        }
         Ok(())
     }
 
@@ -120,9 +154,20 @@ impl CheckpointFold<'_, '_, '_, '_> {
         self.check_commit(has_before)?;
         let bar = self.bar;
         let (current_layout, _) = self.layouts;
-        if self.replace && !has_before {
-            return self.current.refold_admitted(0, &bar.rows, &current_layout.ops, false);
-        }
-        self.current.fold_checkpoint_admitted(self.before, &bar.rows, &current_layout.ops, self.missing, self.replace, false)
+        let result = if self.replace && !has_before {
+            self.current.refold_admitted(0, &bar.rows, &current_layout.ops, false)
+        } else {
+            self.current.fold_checkpoint_admitted(self.before, &bar.rows, &current_layout.ops, self.missing, self.replace, false)
+        };
+        result.map_err(checkpoint_reservation_error)
+    }
+}
+
+// Arithmetic is already checked. The buffer owner's Overflow here describes a
+// failed capacity reservation, which must propagate instead of deferring reduction.
+fn checkpoint_reservation_error(error: VolasError) -> VolasError {
+    match error {
+        VolasError::Overflow(message) => VolasError::Memory(message),
+        other => other,
     }
 }

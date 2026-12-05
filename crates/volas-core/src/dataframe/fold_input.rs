@@ -188,10 +188,15 @@ impl AdmittedBar<'_, '_> {
 
     /// Continue the displayed forming row. Only arithmetic remains to check.
     pub fn fold(&self, frame: &mut DataFrame) -> Result<()> {
+        let row = self.check_fold_target(frame)?;
+        frame.fold_forming_row(row, &self.rows, 0, &self.layout.ops, false)
+    }
+
+    fn check_fold_target(&self, frame: &DataFrame) -> Result<usize> {
         self.bind(frame, self.layout)?;
         let row = last(frame)?;
         self.check_into(frame, frame, self.layout, row, false)?;
-        frame.fold_forming_row(row, &self.rows, 0, &self.layout.ops, false)
+        Ok(row)
     }
 
     /// Validate the complete proposed reduction before changing checkpoints.

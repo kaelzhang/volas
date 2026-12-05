@@ -515,10 +515,19 @@ impl DataFrame {
     ) -> Result<()> {
         if arithmetic { self.check_forming_arithmetic(row, src, src_row, ops)?; }
         let prepared = self.prepare_fold_targets(src, Some(src_row), ops, true)?;
+        self.fold_forming_row_prepared(row, src, src_row, ops, prepared)
+    }
+
+    /// Commit the checked single-cell folds after their reservations are complete.
+    #[inline]
+    pub(super) fn fold_forming_row_prepared(
+        &mut self, row: usize, src: &DataFrame, src_row: usize,
+        ops: &[(usize, usize, CombineOp)], finish_targets: bool,
+    ) -> Result<()> {
         for &(dst_col, src_col, op) in ops {
             self.columns[dst_col].combine_at(row, op, &src.columns[src_col], src_row)?;
         }
-        if prepared { self.finish_fold_targets(ops); }
+        if finish_targets { self.finish_fold_targets(ops); }
         self.invalidate_computed_forming_row(row);
         #[cfg(debug_assertions)]
         self.debug_check();

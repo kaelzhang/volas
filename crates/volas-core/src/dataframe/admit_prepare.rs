@@ -511,12 +511,11 @@ impl DataFrame {
         Ok((prep_before, prep_self))
     }
 
-    /// Jointly admit and prepare `target`, `before` (when `!replace`), and
-    /// `current` for [`CheckpointFold::refold`] in a single [`MaterializationPlan`].
-    /// Target is reserved first, then snapshots, so every reservation finishes
-    /// before any snapshot mutates and `target` commits with zero allocations.
+    /// Reserve the displayed fold and both checkpoint writes in one plan, using
+    /// the payload shape of the selected display operation. All three targets
+    /// finish reserving before any values or cache state change.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn prepare_refold_transaction(
+    pub(super) fn prepare_fold_transaction<const INCREMENTAL: bool>(
         target: &mut DataFrame,
         current: &mut DataFrame,
         before: &mut DataFrame,
@@ -533,15 +532,18 @@ impl DataFrame {
             return Ok((false, false, false));
         }
         let mut mat = MaterializationPlan::new("column write bytes", target.height);
-        let target_prefix = if !replace {
-            Some(FoldPrefix::Source(&*current))
-        } else if has_before {
-            Some(FoldPrefix::Source(&*before))
+        let target_plan = if INCREMENTAL {
+            FoldTargetPlan::plan_fold(target, bar, Some(0), target_ops, true, &mut mat)?
         } else {
-            None
+            let prefix = if !replace {
+                Some(FoldPrefix::Source(&*current))
+            } else if has_before {
+                Some(FoldPrefix::Source(&*before))
+            } else {
+                None
+            };
+            FoldTargetPlan::plan_refold(target, prefix, bar, target_ops, true, &mut mat)?
         };
-        let target_plan =
-            FoldTargetPlan::plan_refold(target, target_prefix, bar, target_ops, true, &mut mat)?;
         let before_plan = if !replace {
             FoldTargetPlan::plan_copy_same_layout(before, current, current_ops, &mut mat)?
         } else {
