@@ -174,13 +174,24 @@ Commits `d671412` and `7d944b3` (`fix(window)!`).
 
 ### Depend on volas-numeric for numeric helpers
 
-Floating-point helpers, decimal rounding, and CPU dispatch moved out of
-`volas-core`. If your Rust code uses these helpers, add `volas-numeric`
-as a direct dependency in `Cargo.toml`. Import floating-point helpers from
+Floating-point helpers, decimal rounding, CPU dispatch, and whole-sample
+statistics moved out of `volas-core`. If your Rust code uses these helpers,
+add `volas-numeric` as a direct dependency in `Cargo.toml`. Import floating-point helpers from
 `volas_numeric::ieee`, `volas_numeric::exact`, `volas_numeric::wide`, or
 `volas_numeric::quotient` according to the helper you use. Import decimal
 rounding from `volas_numeric::decimal` and CPU dispatch helpers from
 `volas_numeric::isa`. The dispatch macro is `volas_numeric::fma_dispatch!`.
+
+Import whole-sample statistics from `volas_numeric::moments`. Pass `ddof = 1`
+for sample variance and sample standard deviation.
+
+```rust
+use volas_numeric::moments::{std_ddof, var_ddof};
+
+let values = &[1.0, 3.0, 5.0];
+assert_eq!(var_ddof(values, 1), 4.0);
+assert_eq!(std_ddof(values, 1), 2.0);
+```
 
 ### Column storage is opaque and Series construction is checked
 
@@ -554,7 +565,7 @@ and missing-input rules.
 | Invalid public Rust resume inputs | Missing rows and empty tails could bypass state validation, and several entries accepted zero periods or incorrectly sized states. | The affected entries decline with `None`. A valid empty tail keeps its state. StochRSI K uses its own smoothing parameters, and a failed raw StochRSI D resume rolls back any partially appended output. |
 | Raw input extents and continuation outputs | Raw kernels could index past a shorter column. A failed continuation could have written part of its output. | Pass equal-length columns and valid row bounds. The affected multi-column batch kernels return empty output for unequal input lengths. Single-row lookups `tr_at` and `stoch_fastk_at` return `NaN` when the row is unavailable. An invalid state or extent can make a continuation return `None`, leaving `out` and `next` untouched. |
 | Missing extrema in raw `stoch_momentum_resume` | Raw SMI could emit a finite result at a row where the same high/low window gave NaN in batch. | Resume propagates the window's missing extrema as batch does. Rebuild affected raw SMI outputs from the source inputs. |
-| Numeric helper APIs | Price functions exposed variants for complete inputs, and the new dispersion helpers were unavailable. | Call `avgprice`, `medprice`, `typprice`, `wclprice`, `pivot_points` and `cdp` directly in place of their removed `_with` / `_complete` variants where applicable. Use `iii_with(..., Some(InputFact::Finite))` for the former `iii_complete` call. Raw III, EMV and WVAD batch helpers accept the numeric fact established for their input columns. For `wvad_pass_with`, replace `true` with `Some(InputFact::Finite)` and `false` with `None`. Use `InputFact::is_bounded()` to test the upper bound and account for `InputFact::WithinBand` in exhaustive matches. New helpers include `stddev_pass`, `MaStage::step_over`, `window::ewm_std` and `volas_core::stats::{std_ddof, var_ddof}`. For sample deviation, call `volas_core::stats::std_ddof(values, 1)`. |
+| Numeric helper APIs | Price functions exposed variants for complete inputs, and the new dispersion helpers were unavailable. | Call `avgprice`, `medprice`, `typprice`, `wclprice`, `pivot_points` and `cdp` directly in place of their removed `_with` / `_complete` variants where applicable. Use `iii_with(..., Some(InputFact::Finite))` for the former `iii_complete` call. Raw III, EMV and WVAD batch helpers accept the numeric fact established for their input columns. For `wvad_pass_with`, replace `true` with `Some(InputFact::Finite)` and `false` with `None`. Use `InputFact::is_bounded()` to test the upper bound and account for `InputFact::WithinBand` in exhaustive matches. New helpers include `stddev_pass`, `MaStage::step_over`, `window::ewm_std` and `volas_numeric::moments::{std_ddof, var_ddof}`. For sample standard deviation, call `volas_numeric::moments::std_ddof(values, 1)`. |
 | Candlestick pattern lookup | `candle_pattern_complete(name)` resolved patterns for already finite OHLC data. | Use `candle_pattern_with_input_fact(name, Some(InputFact::Finite))`. Use `candle_pattern(name)` for unclassified inputs. |
 | Command and subcommand spelling | Command names folded case but uppercase subcommands could fail to bind. | Commands and subcommands use the same ASCII case folding. For example, `MACD.SIGNAL` and `macd.signal` share a cached identity. Column names remain case-sensitive. |
 | `volas_directive` lookbacks | `spec::Lookback` returned `usize` and oversized arithmetic could wrap. | Return `spec::Rows` from lookback functions. Use `spec::MAX_LOOKBACK` and `lookback::warm_span` for bounds and warm-up calculations. Use `Ast::resume_rows()` or the cached `Reach.resume` for the raw rows a continuation needs. `History::Carried` is a unit variant. `DataFrame::carried_histories` reports the resume reach and history start of each carried column. |
