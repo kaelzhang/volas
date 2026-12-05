@@ -11,10 +11,14 @@ use crate::pyerr;
 
 /// ``volas.TimeFrame`` — an OHLCV sampling period.
 ///
-/// Use the predefined class constants as the ``time_frame`` argument to
-/// ``df.cumulate`` / ``Cumulator``: ``s1``, ``m1``, ``m3``, ``m5``, ``m15``,
+/// Pass a predefined class constant as the ``time_frame`` argument to
+/// ``volas.DataFrame(..., time_frame=...)`` or ``df.cumulate(...)``:
+/// ``s1``, ``m1``, ``m3``, ``m5``, ``m15``,
 /// ``m30``, ``H1``, ``H2``, ``H4``, ``H6``, ``H8``, ``H12``, ``D1``, ``D3``,
 /// ``W1``, ``M1``, ``Y1`` (label strings like ``'5m'`` / ``'1d'`` also work).
+///
+/// For streaming updates, feed new fine-grained bars to the resulting frame
+/// with ``df.append(...)``.
 ///
 /// Usage::
 ///
@@ -226,7 +230,3 @@ pub(crate) fn build_agg_spec_for(
     }
     Ok(spec)
 }
-
-// `volas.Cumulator` was merged into the tf-aware DataFrame: build one with
-// `DataFrame(..., time_frame=...)` or `df.cumulate(tf)`, then `append` fine bars
-// (the forming period is `df.iloc[-1]`). See `PyDataFrame`.
