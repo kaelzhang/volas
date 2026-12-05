@@ -24,7 +24,8 @@ use super::{
 /// ordinary `spread` rounding bit for bit.
 const SHIFTED_WIN_SPAN: i32 = 300;
 
-#[inline]
+#[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline)]
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
 fn read_scaled_var_stat(
     sums: &[Csum; 2],
     ks: f64,
@@ -44,7 +45,8 @@ fn read_scaled_var_stat(
     }
 }
 
-#[inline]
+#[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline)]
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
 fn read_scaled_mean_std(
     sums: &[Csum; 2],
     ks: f64,
@@ -228,24 +230,36 @@ impl SlidingShiftedVariance {
 
     /// Read population variance or a multiple of its standard deviation.
     pub fn read_var_stat(&self, period: usize, stddev: Option<f64>) -> f64 {
-        if let Some((exp, sums)) = self.scaled() {
-            read_scaled_var_stat(&sums, shift(self.anchor, -exp), exp, period, stddev)
-        } else {
-            let moment = self.squares.comoment_wide_bounded(&self.sum, &self.sum, period as f64);
-            var_stat_from_moment(moment, period, stddev)
+        crate::fma_dispatch! {
+        #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
+        fn read_var_stat(this: &SlidingShiftedVariance, period: usize, stddev: Option<f64>) -> f64 {
+            if let Some((exp, sums)) = this.scaled() {
+                read_scaled_var_stat(&sums, shift(this.anchor, -exp), exp, period, stddev)
+            } else {
+                let moment = this.squares.comoment_wide_bounded(&this.sum, &this.sum, period as f64);
+                var_stat_from_moment(moment, period, stddev)
+            }
         }
+        }
+        read_var_stat(self, period, stddev)
     }
 
     /// Read the mean and standard deviation with the given degrees of freedom.
     pub fn read_mean_std(&self, period: usize, ddof: usize) -> (f64, f64) {
-        if let Some((exp, sums)) = self.scaled() {
-            read_scaled_mean_std(&sums, shift(self.anchor, -exp), exp, period, ddof)
-        } else {
-            let p = period as f64;
-            let moment = self.squares.comoment_wide_bounded(&self.sum, &self.sum, p);
-            let std = variance_from_moment(moment, period, ddof, 1, &|v, _| v.sqrt());
-            (self.sum.divided_by_wide(Wide::of(p)), std)
+        crate::fma_dispatch! {
+        #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
+        fn read_mean_std(this: &SlidingShiftedVariance, period: usize, ddof: usize) -> (f64, f64) {
+            if let Some((exp, sums)) = this.scaled() {
+                read_scaled_mean_std(&sums, shift(this.anchor, -exp), exp, period, ddof)
+            } else {
+                let p = period as f64;
+                let moment = this.squares.comoment_wide_bounded(&this.sum, &this.sum, p);
+                let std = variance_from_moment(moment, period, ddof, 1, &|v, _| v.sqrt());
+                (this.sum.divided_by_wide(Wide::of(p)), std)
+            }
         }
+        }
+        read_mean_std(self, period, ddof)
     }
 }
 
@@ -302,51 +316,57 @@ impl SlidingVariance {
 
     #[inline]
     fn slide_one(&mut self, i: usize, window: usize, n: usize, rolling: bool, row: &impl Fn(usize) -> f64) {
-        let entering = row(i);
-        let leaving = if rolling && i >= window { row(i - window) } else { f64::NAN };
-        let has_in = entering.is_finite();
-        let has_out = rolling && i >= window && leaving.is_finite();
-        if has_out {
-            self.count -= 1;
-        }
-        if has_in {
-            self.count += 1;
-        }
-        match &mut self.mode {
-            VarMode::Scaled { exp, sums } => {
-                charge(1);
-                let e = *exp;
-                if has_in {
-                    for (s, t) in sums.iter_mut().zip(square_terms(shift(entering, -e))) {
-                        s.add(t);
+        crate::fma_dispatch! {
+        #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
+        fn slide_variance(this: &mut SlidingVariance, i: usize, window: usize, n: usize, rolling: bool, row: &impl Fn(usize) -> f64) {
+            let entering = row(i);
+            let leaving = if rolling && i >= window { row(i - window) } else { f64::NAN };
+            let has_in = entering.is_finite();
+            let has_out = rolling && i >= window && leaving.is_finite();
+            if has_out {
+                this.count -= 1;
+            }
+            if has_in {
+                this.count += 1;
+            }
+            match &mut this.mode {
+                VarMode::Scaled { exp, sums } => {
+                    charge(1);
+                    let e = *exp;
+                    if has_in {
+                        for (s, t) in sums.iter_mut().zip(square_terms(shift(entering, -e))) {
+                            s.add(t);
+                        }
+                    }
+                    if has_out {
+                        for (s, t) in sums.iter_mut().zip(square_terms(shift(leaving, -e))) {
+                            s.sub(t);
+                        }
+                    }
+                    if !sums.iter().all(Csum::is_exact) {
+                        this.promote_wide(i, window, n, row);
+                        return;
                     }
                 }
-                if has_out {
-                    for (s, t) in sums.iter_mut().zip(square_terms(shift(leaving, -e))) {
-                        s.sub(t);
+                VarMode::Wide { sum, sq } => {
+                    charge(1);
+                    if has_in {
+                        let w = Wide::of(entering);
+                        sum.add_bounded(w);
+                        sq.add_float_product_bounded(w, w);
+                    }
+                    if has_out {
+                        let w = Wide::of(leaving);
+                        let neg = Wide::of(-leaving);
+                        sum.add_bounded(neg);
+                        sq.add_float_product_bounded(neg, w);
                     }
                 }
-                if !sums.iter().all(Csum::is_exact) {
-                    self.promote_wide(i, window, n, row);
-                    return;
-                }
             }
-            VarMode::Wide { sum, sq } => {
-                charge(1);
-                if has_in {
-                    let w = Wide::of(entering);
-                    sum.add_bounded(w);
-                    sq.add_float_product_bounded(w, w);
-                }
-                if has_out {
-                    let w = Wide::of(leaving);
-                    let neg = Wide::of(-leaving);
-                    sum.add_bounded(neg);
-                    sq.add_float_product_bounded(neg, w);
-                }
-            }
+            this.next_row = i + 1;
         }
-        self.next_row = i + 1;
+        }
+        slide_variance(self, i, window, n, rolling, row)
     }
 
     #[cold]
@@ -413,14 +433,20 @@ impl SlidingVariance {
     /// Comoment `count·Σx² − (Σx)²` in O(1), matching `window::variance_moment`
     /// bit for bit on scaled segments.
     pub fn moment(&self) -> Wide {
-        let n = self.count as f64;
-        match &self.mode {
-            VarMode::Scaled { exp, sums } => {
-                let s = sums[0].words();
-                let m = comoment(n, s, s, &sums[1..]);
-                Wide::new(m, 2 * i64::from(*exp))
+        crate::fma_dispatch! {
+        #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
+        fn moment(this: &SlidingVariance) -> Wide {
+            let n = this.count as f64;
+            match &this.mode {
+                VarMode::Scaled { exp, sums } => {
+                    let s = sums[0].words();
+                    let m = comoment(n, s, s, &sums[1..]);
+                    Wide::new(m, 2 * i64::from(*exp))
+                }
+                VarMode::Wide { sum, sq } => sq.comoment_wide_bounded(sum, sum, n),
             }
-            VarMode::Wide { sum, sq } => sq.comoment_wide_bounded(sum, sum, n),
         }
+        }
+        moment(self)
     }
 }

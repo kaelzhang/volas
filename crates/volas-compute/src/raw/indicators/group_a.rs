@@ -128,6 +128,7 @@ pub fn dpo_pass<S: crate::pass::StateSink>(close: &[f64], n: usize, origin: usiz
     out
 }
 
+volas_numeric::fma_dispatch! {
 /// One row of [`dpo`]: the displaced price less the unrounded window mean.
 fn dpo_row(
     slide: &mut Slide<1>, close: &[f64], n: usize, shift: usize, row: usize,
@@ -152,6 +153,7 @@ fn dpo_row(
         }
         Window::Sums(_) => f64::NAN,
     }
+}
 }
 
 /// CMF Chaikin Money Flow: `sum_n(MFV) / sum_n(volume)`, `MFV = ((C-L)-(H-C))/(H-L) * V`

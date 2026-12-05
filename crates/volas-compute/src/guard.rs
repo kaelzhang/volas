@@ -473,6 +473,25 @@ pub(crate) fn state_after(
     Some(prev)
 }
 
+/// Walk a carried state over new rows. A refused step rolls back the entire append.
+macro_rules! append_state_rows {
+    ($state:expr, $out:ident, $item:pat in $rows:expr, |$prev:ident, $next:ident| $step:expr, $finish:expr) => {{
+        let mut $prev = $state;
+        let mut $next = $prev.clone();
+        let at = $out.len();
+        for $item in $rows {
+            let Some(value) = $step else {
+                $out.truncate(at);
+                return None;
+            };
+            $out.push(value);
+            std::mem::swap(&mut $prev, &mut $next);
+        }
+        $finish
+    }};
+}
+pub(crate) use append_state_rows;
+
 /// Append the last `width` values as of `end`, zero padding unseen rows.
 pub(crate) fn append_ring(out: &mut Vec<f64>, data: &[f64], end: usize, width: usize) {
     out.extend(std::iter::repeat_n(0.0, width.saturating_sub(end)));

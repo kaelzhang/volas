@@ -377,3 +377,20 @@ fn mama_scale_state_rejects_out_of_range_and_overflowing_shifts_without_mutating
     assert!(core.rescale_units(i32::MAX).is_none());
     assert_eq!(core.serialize(), after_one);
 }
+
+#[test]
+fn scaled_mama_refuses_a_second_price_scale_before_advancing() {
+    let prices = [2.0; MAMA_LOOKBACK + 2];
+    let from = prices.len() - 1;
+    let mut state = mama_state(&prices[..from], 0.5, 0.05).unwrap();
+    state[MAMA_STATE_LEN - 1] = ScalePower::RAISED.encode();
+    assert!(mama_state_admits(&state));
+
+    // The single scale word rejects a raised price scale stacked with a
+    // decay block before the step can write any destination words.
+    state[MAMA_STATE_LEN - 1] += f64::from(ScalePower::BLOCK);
+    assert!(!mama_state_admits(&state));
+    let mut next = [3.0; MAMA_STATE_LEN];
+    assert!(mama_step_one_scaled(&prices, 0.5, 0.05, from, &state, &mut next).is_none());
+    assert_eq!(next, [3.0; MAMA_STATE_LEN]);
+}

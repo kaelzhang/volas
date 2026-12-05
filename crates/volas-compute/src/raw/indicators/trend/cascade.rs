@@ -418,26 +418,20 @@ pub fn t3_admitted_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, 
     // stay normal when the stages stay in the signed input band.
     if !t3_factor_in_range(vfactor) || !smoothing::weighted_prices_in_range(data.iter().copied())
     {
-        return t3_pass_with::<true, false, S>(data, period, vfactor, states).0;
+        return t3_pass_with::<true, false, S>(data, period, vfactor, states);
     }
     if bounded && (0.0..=1.0).contains(&vfactor) {
-        return t3_pass_with::<false, true, S>(data, period, vfactor, states).0;
+        return t3_pass_with::<false, true, S>(data, period, vfactor, states);
     }
-    let (out, finite) = t3_pass_with::<false, false, S>(data, period, vfactor, states);
-    // an overflow of a stage stays in the cascade for good, one of the combine shows in
-    // its value: a pass whose values were all finite holds neither
-    if finite {
-        return out;
-    }
-    states.restart();
-    t3_pass_with::<true, false, S>(data, period, vfactor, states).0
+    // The same-sign input band bounds all six weighted stages. With vfactor
+    // in [0, 1], the absolute coefficient sum is at most 27, so the combine
+    // cannot overflow either.
+    t3_pass_with::<false, false, S>(data, period, vfactor, states)
 }
 
-/// [`t3_pass`] with plain or tested stage steps and combines ([`Weighted::plain`]), and
-/// whether every value it wrote is finite (followed beside the recurrence, off its
-/// dependency chain).
+/// [`t3_pass`] with plain or checked stage steps and combines.
 #[inline(always)]
-fn t3_pass_with<const TESTED: bool, const BOUNDED: bool, S: crate::pass::StateSink>(data: &[f64], period: usize, vfactor: f64, states: &mut S) -> (Vec<f64>, bool) {
+fn t3_pass_with<const TESTED: bool, const BOUNDED: bool, S: crate::pass::StateSink>(data: &[f64], period: usize, vfactor: f64, states: &mut S) -> Vec<f64> {
     let n = data.len();
     let mut out = vec![f64::NAN; n];
     let t3 = T3::new(period, vfactor);
@@ -448,18 +442,16 @@ fn t3_pass_with<const TESTED: bool, const BOUNDED: bool, S: crate::pass::StateSi
     // advances the six-deep chain per bar (TA-Lib's lattice) and emits the combine in
     // place.
     let Some((lookback, mut e)) = kernels::cascade_warmup::<6>(data, period, BOUNDED, |p, x| if BOUNDED { stage.plain(p, x) } else { stage.step(p, x) }) else {
-        return (out, true);
+        return out;
     };
     out[lookback] = t3.combine(&e);
     states.record(lookback, n, |out| out.extend_from_slice(&e));
-    let mut maximum = if BOUNDED { 0 } else { out[lookback].abs().to_bits() };
     for i in (lookback + 1)..n {
         let value = if TESTED { t3.advance(&mut e, data[i]) } else { t3.advance_plain(&mut e, data[i]) };
-        if !BOUNDED { maximum = maximum.max(value.abs().to_bits()); }
         out[i] = value;
         states.record(i, n, |out| out.extend_from_slice(&e));
     }
-    (out, maximum < f64::INFINITY.to_bits())
+    out
 }
 
 /// Final DEMA state `[e0, e1]` (the two cascaded EMAs as of the last row), or `None` if

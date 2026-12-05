@@ -1,7 +1,7 @@
 use volas_numeric::exact::{centred, deviation, shift_row, spread, Accumulator, Anchors, Csum};
 use volas_numeric::exact::shifted_terms;
 use crate::guard::{state_after, Order, Slide, Window};
-use crate::guard::{RowGuard, Unguarded};
+use crate::guard::RowGuard;
 use volas_numeric::window::FlatRun;
 
 mod admits;
@@ -17,7 +17,7 @@ pub use beta::{beta, beta_pass, beta_state, beta_state_admits, beta_step};
 
 /// Compute only the requested regression line, using the shared exact sliding fit.
 fn linreg_fit_pass<const BOUNDED: bool>(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, line: LinregLine, project: impl Fn(f64, f64) -> f64) -> Vec<f64> {
-    let (out, finite) = linreg_fit_with::<Unguarded, BOUNDED>(data, period, origin, states, line, &project);
+    let (out, finite) = linreg_fit_with::<BOUNDED>(data, period, origin, states, &project);
     if BOUNDED || finite { out } else {
         linreg_nonfinite(data, period, origin, states, line, &project)
     }
@@ -98,13 +98,13 @@ fn linreg_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut imp
 }
 
 volas_numeric::fma_dispatch! {
-/// A guarded regression slide. A non-finite window is fitted directly on its rows.
+/// Speculatively slide the regression fit, reporting any non-finite intermediate.
 /// The exact running sums are `Σy` and `Σ age·y` (newest age zero, products
 /// from [`Csum::add_prod`]). Updating the weighted sum adds the old `Σy` and
 /// removes `period·leaving` before updating `Σy`. The fit shifts both at the
 /// window anchor ([`linreg_fit_of`]) to preserve the trend through cancellation.
 /// The pass also reports whether its running sums and fits stayed finite.
-fn linreg_fit_with[G: RowGuard, const BOUNDED: bool]::[G, BOUNDED](data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, line: LinregLine, project: &impl Fn(f64, f64) -> f64) -> (Vec<f64>, bool) {
+fn linreg_fit_with[const BOUNDED: bool]::[BOUNDED](data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, project: &impl Fn(f64, f64) -> f64) -> (Vec<f64>, bool) {
     let n = data.len();
     if period == 0 || period > n || origin.checked_add(n).is_none() {
         return (vec![project(f64::NAN, f64::NAN); n], true);
@@ -113,7 +113,6 @@ fn linreg_fit_with[G: RowGuard, const BOUNDED: bool]::[G, BOUNDED](data: &[f64],
     let (sum_x, divisor) = linreg_x_sums(period);
     // Single-write: NaN warm-up `[0, period-1)`, each valid row written once.
     let mut out = crate::buf::OutBuf::warmup(n, period - 1);
-    let mut guard = G::default();
     let mut anchors = Anchors::from(origin, period);
     let mut k = data[0];
     let mut finite = true;
@@ -123,23 +122,21 @@ fn linreg_fit_with[G: RowGuard, const BOUNDED: bool]::[G, BOUNDED](data: &[f64],
             k = data[i];
         }
         let entering = data[i];
-        let came_in = guard.enter(!crate::missing::is_missing(entering));
         let leaving = (i >= period).then(|| data[i - period]);
-        let went_out = leaving.is_some_and(|l| guard.leave(!crate::missing::is_missing(l)));
-        linreg_slide(&mut sum_d, &mut sum_ad, p, came_in.then_some(entering), leaving.filter(|_| went_out));
+        linreg_slide(&mut sum_d, &mut sum_ad, p, Some(entering), leaving);
         let full = i + 1 >= period;
         let rows = &data[(i + 1).saturating_sub(period)..=i];
         if full && !(sum_d.is_exact() && sum_ad.is_exact()) {
             // The fast pass stops once a non-finite row has poisoned it (the careful
             // pass recomputes every row); the careful pass always re-sums.
             if !BOUNDED { finite &= sum_d.value().is_finite() && sum_ad.value().is_finite(); }
-            if finite || !guard.counts(false) {
-                (sum_d, sum_ad) = linreg_sums(rows, |y| guard.counts(!crate::missing::is_missing(y)));
+            if finite {
+                (sum_d, sum_ad) = linreg_sums(rows, |_| true);
                 if !BOUNDED { finite &= sum_d.is_exact() && sum_ad.is_exact(); }
             }
         }
         states.record(i, n, |out| {
-            Slide::append_components(out, [sum_d, sum_ad], guard.bad(), (i + 1).min(period));
+            Slide::append_components(out, [sum_d, sum_ad], 0, (i + 1).min(period));
             out.push((origin + i + 1) as f64);
         });
         if !full {
@@ -148,18 +145,10 @@ fn linreg_fit_with[G: RowGuard, const BOUNDED: bool]::[G, BOUNDED](data: &[f64],
         let value = if BOUNDED {
             let (m, b) = linreg_fit_of::<true>(p, sum_x, divisor, k, &sum_d, &sum_ad);
             project(m, b)
-        } else if guard.clean() {
-            let fit = linreg_fit_of::<false>(p, sum_x, divisor, k, &sum_d, &sum_ad);
-            let fitted = fit_is_finite(fit);
-            if guard.counts(false) {
-                finite &= fitted;
-            } else if !fitted {
-                unsafe { out.set(i, linreg_recovery::read(rows, line, k, sum_x, divisor, project)) }; // SAFETY: `i < n`, the buffer's length.
-                continue;
-            }
-            project(fit.0, fit.1)
         } else {
-            project(f64::NAN, f64::NAN)
+            let fit = linreg_fit_of::<false>(p, sum_x, divisor, k, &sum_d, &sum_ad);
+            finite &= fit_is_finite(fit);
+            project(fit.0, fit.1)
         };
         unsafe { out.set(i, value) }; // SAFETY: `i < n`, the buffer's length.
     }
@@ -310,7 +299,7 @@ pub fn tsf(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
 /// window holding one is NaN — see [`crate::guard`]).
 fn rolling_var(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, stddev: Option<f64>) -> Vec<f64> {
     // the fast pass reads variances; a deviation is read from each afterwards
-    let (mut out, finite) = rolling_var_with::<Unguarded>(data, period, origin, states, None);
+    let (mut out, finite) = rolling_var_with(data, period, origin, states);
     if !finite {
         return var_nonfinite(data, period, origin, states, stddev);
     }
@@ -404,22 +393,20 @@ fn var_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl c
 }
 
 volas_numeric::fma_dispatch! {
-/// A guarded variance slide over `[Σx, Σ(x − K)²]`, with an exactness report.
+/// A speculative variance slide over `[Σx, Σ(x − K)²]`, with an exactness report.
 /// Rebuild the sums at each absolute period boundary (where `K` changes) or
 /// when a sum goes inexact. See [`shift_row`] and [`var_read`].
-fn rolling_var_with[G: RowGuard]::[G](data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, stddev: Option<f64>) -> (Vec<f64>, bool) {
+fn rolling_var_with(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> (Vec<f64>, bool) {
     let n = data.len();
     if period == 0 || period > n || origin.checked_add(n).is_none() {
         return (vec![f64::NAN; n], true);
     }
     let p = period as f64;
-    let mut guard = G::default();
     let mut sums = [Csum::default(); 2];
     let mut anchors = Anchors::from(origin, period);
     let mut k = data[0];
     let mut finite = true;
-    // the careful pass's constant-window run; whether every shift was at an ordinary level
-    let (mut run, mut level) = (FlatRun::default(), true);
+    let mut level = true;
     let mut out = crate::buf::OutBuf::warmup(n, period - 1);
     for i in 0..n {
         let x = data[i];
@@ -427,10 +414,8 @@ fn rolling_var_with[G: RowGuard]::[G](data: &[f64], period: usize, origin: usize
         if anchor {
             k = x;
         }
-        if guard.enter(!crate::missing::is_missing(x)) {
-            for (s, t) in sums.iter_mut().zip(shifted_terms(x, k)) {
-                s.add(t);
-            }
+        for (s, t) in sums.iter_mut().zip(shifted_terms(x, k)) {
+            s.add(t);
         }
         let full = i + 1 >= period;
         let rows = &data[(i + 1).saturating_sub(period)..=i];
@@ -438,33 +423,23 @@ fn rolling_var_with[G: RowGuard]::[G](data: &[f64], period: usize, origin: usize
             level &= volas_numeric::ieee::level(k);
             // the fast pass stops re-summing once poisoned (see `linreg_fit_with`)
             finite &= sums.iter().all(|s| s.value().is_finite());
-            if finite || !guard.counts(false) {
-                let window = rows.iter().filter(|&&x| guard.counts(!crate::missing::is_missing(x)));
-                sums = Csum::of_rows(window.map(|&x| shifted_terms(x, k)));
+            if finite {
+                sums = Csum::of_rows(rows.iter().map(|&x| shifted_terms(x, k)));
                 finite &= sums.iter().all(Csum::is_exact);
             }
         }
         if !full {
-            states.record(i, n, |out| Slide::append_components(out, sums, guard.bad(), origin + i + 1));
+            states.record(i, n, |out| Slide::append_components(out, sums, 0, origin + i + 1));
             continue;
         }
-        let value = if !guard.clean() {
-            var_read(var_of_window(rows, k, p), stddev)
-        } else if guard.counts(false) {
-            // the fast pass reads every window's variance as it is (see `volas_numeric::window`)
-            let (_, c) = spread(p, &sums[0], k, &sums[1]);
-            finite &= c.is_finite();
-            c / p
-        } else {
-            var_of_sums(&sums, k, p, stddev, |c| var_doubted(data, i, period, k, c, stddev, &mut run))
-        };
+        let (_, c) = spread(p, &sums[0], k, &sums[1]);
+        finite &= c.is_finite();
+        let value = c / p;
         let old = data[i + 1 - period];
-        if guard.leave(!crate::missing::is_missing(old)) {
-            for (s, t) in sums.iter_mut().zip(shifted_terms(old, k)) {
-                s.sub(t);
-            }
+        for (s, t) in sums.iter_mut().zip(shifted_terms(old, k)) {
+            s.sub(t);
         }
-        states.record(i, n, |out| Slide::append_components(out, sums, guard.bad(), origin + i + 1));
+        states.record(i, n, |out| Slide::append_components(out, sums, 0, origin + i + 1));
         unsafe { out.set(i, value) }; // SAFETY: `i < n`, the buffer's length.
     }
     let finite = finite && sums.iter().all(|s| s.value().is_finite());
@@ -799,7 +774,7 @@ pub(crate) fn read_linreg_state(period: usize, state: &[f64]) -> Option<(Csum, C
 }
 
 volas_numeric::fma_dispatch! {
-/// One row of the linear-regression `line` at `row` — the careful [`linreg_fit_with`]
+/// One row of the linear-regression `line` at `row` — the careful [`linreg_nonfinite`]
 /// loop's row — from `state` into `next`.
 pub fn linreg_step(
     data: &[f64],
@@ -868,7 +843,7 @@ pub fn var_state(data: &[f64], period: usize, origin: usize) -> Option<Vec<f64>>
 
 volas_numeric::fma_dispatch! {
 /// One row of [`var`] (or, with `Some(nbdev)`, [`stddev`]) at `row`, from `state` into
-/// `next` — the careful [`rolling_var_with`] loop's row.
+/// `next` — the careful [`var_nonfinite`] loop's row.
 pub fn var_step(
     data: &[f64],
     period: usize,

@@ -734,6 +734,16 @@ mod conversion_tests {
     use super::*;
 
     #[test]
+    fn a_new_tiny_input_can_outgrow_the_current_scalar_scale() {
+        let scale = ScalePower::decode(2048.0).unwrap();
+        let price = 2.0_f64.powi(-1000);
+        assert_eq!(scale.input(price), f64::INFINITY);
+        let reset = scale.for_step(Magnitude::ZERO, Magnitude::of(price));
+        assert_eq!(reset.encode(), 512.0);
+        assert_eq!(reset.input(price), 2.0_f64.powi(-488));
+    }
+
+    #[test]
     fn decay_rebases_when_an_input_would_overflow_its_current_units() {
         let scale = ScalePower::from_exponent(2048);
         let input = Magnitude::of(f64::from_bits(1));

@@ -12,6 +12,7 @@ fn present((x, y): (f64, f64)) -> bool {
     !is_missing(x) && !is_missing(y)
 }
 
+volas_numeric::fma_dispatch! {
 fn direct_at(
     x: &[f64],
     y: &[f64],
@@ -48,6 +49,7 @@ fn direct_at(
             moments::correlation_from(sums, false, || moments::recover_correlation(rows, n))
         }
     }
+}
 }
 
 pub(super) fn slide(

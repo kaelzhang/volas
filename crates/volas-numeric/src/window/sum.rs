@@ -184,10 +184,16 @@ impl SlidingSum {
 
     /// Exact 53-bit `Wide` mean of the current window divided by `denom`.
     pub fn wide_mean(&self, denom: f64) -> Wide {
-        match &self.mode {
-            SumMode::Scaled { exp, sum } => wide_mean_from_csum(*sum, *exp, denom),
-            SumMode::Wide { sum } => sum.mean_by(denom),
+        crate::fma_dispatch! {
+        #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
+        fn wide_mean(this: &SlidingSum, denom: f64) -> Wide {
+            match &this.mode {
+                SumMode::Scaled { exp, sum } => wide_mean_from_csum(*sum, *exp, denom),
+                SumMode::Wide { sum } => sum.mean_by(denom),
+            }
         }
+        }
+        wide_mean(self, denom)
     }
 
     /// Materialize the unscaled `Csum` for continuation-state publication.
@@ -228,15 +234,21 @@ impl SlidingSum {
     /// Express the current window's center in binary units `2^unit` (where `unit`
     /// is chosen solely from the current window, never from future rows).
     pub fn scaled_center_at(&self, unit: i32, period: f64) -> Center {
-        let words = match &self.mode {
-            SumMode::Scaled { exp, sum } => {
-                let (h, l) = sum.words();
-                let d = *exp - unit;
-                (shift(h, d), shift(l, d))
-            }
-            SumMode::Wide { sum } => sum.shifted_csum_words(unit),
-        };
-        Center::from_sum(words, period)
+        crate::fma_dispatch! {
+        #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
+        fn scaled_center_at(this: &SlidingSum, unit: i32, period: f64) -> Center {
+            let words = match &this.mode {
+                SumMode::Scaled { exp, sum } => {
+                    let (h, l) = sum.words();
+                    let d = *exp - unit;
+                    (shift(h, d), shift(l, d))
+                }
+                SumMode::Wide { sum } => sum.shifted_csum_words(unit),
+            };
+            Center::from_sum(words, period)
+        }
+        }
+        scaled_center_at(self, unit, period)
     }
 }
 

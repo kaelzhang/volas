@@ -623,3 +623,18 @@ pub fn atr_state_admits(state: &[f64]) -> bool {
 pub fn keltner_band_state_admits(state: &[f64]) -> bool {
     read_keltner_state::<true>(state).is_some()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Atr;
+
+    #[test]
+    fn lowered_atr_ratio_keeps_a_subnormal_divisors_bits() {
+        // The physical ATR is 2^1025. Lowering a 2^-1000 divisor would lose
+        // precision, but the factor 2^-1074 brings the final ratio into range.
+        let atr = Atr::from_lowered(2.0_f64.powi(961));
+        let factor = f64::from_bits(1);
+        let value = atr.read_ratio(2.0_f64.powi(-1000), [factor, 1.0], |a, d| (a / d) * factor);
+        assert_eq!(value.to_bits(), 2.0_f64.powi(951).to_bits());
+    }
+}

@@ -438,3 +438,48 @@ fn dpo_values_need_no_absolute_position() {
         assert_eq!(valid_sink.after, ind::dpo_state(&data, 2, 17));
     }
 }
+
+#[test]
+fn shifting_a_value_only_sink_keeps_publication_disabled() {
+    ().shifted(4);
+    ().restore_offset(4);
+    assert!(().marks().is_empty());
+    assert_eq!(().next_end(5, 8), 8);
+}
+
+#[test]
+fn accbands_zero_period_stays_missing_after_an_overflowing_edge() {
+    // High = 2·low, so the upper edge is 7/3 times high and overflows.
+    let out = ind::accbands_band_pass(&[f64::MAX], &[f64::MAX / 2.0], 0, 0, true, false, &mut ());
+    assert_eq!(bits(&out), [f64::NAN.to_bits()]);
+}
+
+#[test]
+fn trima_rebuilds_the_outer_sum_of_three_separated_inner_means() {
+    // The inner means round to 2^119, 2^59 and 1. Their sum needs three words.
+    let hi = 2.0_f64.powi(120);
+    let values = ind::trima(&[hi, 2.0_f64.powi(60), 1.0, 1.0], 4, 0);
+    assert_eq!(bits(&values[..3]), [f64::NAN.to_bits(); 3]);
+    assert_eq!(values[3].to_bits(), (hi / 6.0).to_bits());
+}
+
+#[test]
+fn rsi_seed_does_not_raise_the_large_gain_to_retain_a_tiny_loss() {
+    let tiny = f64::from_bits(1);
+    // The loss (one subnormal bit) rounds to zero after division by three.
+    // The gain is already too large to raise.
+    let values = ind::rsi(&[0.0, tiny, 0.0, 2.0_f64.powi(900)], 3);
+    assert_eq!(bits(&values), [f64::NAN.to_bits(), f64::NAN.to_bits(), f64::NAN.to_bits(), 100.0_f64.to_bits()]);
+}
+
+#[test]
+fn trima_repairs_an_outer_sum_that_overflows_before_the_old_mean_leaves() {
+    // Two inner observations and even the temporary sum of three fit.
+    // The fourth outer term takes the temporary sum to 2^1024.
+    let quarter = 2.0_f64.powi(1022);
+    let values = ind::trima(&[quarter; 5], 4, 0);
+    assert_eq!(bits(&values), [
+        f64::NAN.to_bits(), f64::NAN.to_bits(), f64::NAN.to_bits(),
+        quarter.to_bits(), quarter.to_bits(),
+    ]);
+}

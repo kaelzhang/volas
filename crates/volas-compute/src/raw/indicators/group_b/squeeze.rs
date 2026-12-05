@@ -10,6 +10,7 @@ pub fn ttm_squeeze_momentum(high: &[f64], low: &[f64], close: &[f64], n: usize, 
     ttm_squeeze_momentum_with(high, low, close, n, origin, false)
 }
 
+volas_numeric::fma_dispatch! {
 /// TTM momentum with a proof that the inputs are finite and within the input magnitude limit.
 pub fn ttm_squeeze_momentum_with(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize, bounded: bool) -> Vec<f64> {
     if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
@@ -39,6 +40,7 @@ pub fn ttm_squeeze_momentum_with(high: &[f64], low: &[f64], close: &[f64], n: us
         delta[start..].copy_from_slice(&sub);
     }
     delta
+}
 }
 
 #[cold]
@@ -87,6 +89,7 @@ fn squeeze_wide_delta(
     volas_numeric::algebra::value_minus_window_midpoint_mean_wide(close[i], hh[i], ll[i], n, sums.sum(), shift)
 }
 
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
 fn squeeze_delta_bounded(close: &[f64], hh: &[f64], ll: &[f64], n: usize) -> Vec<f64> {
     use volas_numeric::exact::Csum;
     let len = close.len();
@@ -96,18 +99,33 @@ fn squeeze_delta_bounded(close: &[f64], hh: &[f64], ll: &[f64], n: usize) -> Vec
     for &x in &close[..n - 1] {
         sum.add(x);
     }
-    volas_numeric::algebra::compose_rows(len, n - 1, |i| {
-        sum.add(close[i]);
-        if i >= n {
-            sum.sub(close[i - n]);
+    macro_rules! value_at {
+        ($i:ident) => {{
+            sum.add(close[$i]);
+            if $i >= n {
+                sum.sub(close[$i - n]);
+            }
+            if !sum.is_exact() {
+                sum = Csum::of(close[$i + 1 - n..=$i].iter().copied());
+            }
+            volas_numeric::algebra::value_minus_window_midpoint_mean(
+                close[$i], hh[$i], ll[$i], &sum, n,
+                || squeeze_wide_delta(close, [hh, ll], n, $i, 0, &mut wide),
+            )
+        }};
+    }
+    // On x86 Vec::extend can outline the value closure as baseline ISA code.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        let mut delta = Vec::with_capacity(len);
+        delta.resize(n - 1, f64::NAN);
+        for i in n - 1..len {
+            delta.push(value_at!(i));
         }
-        if !sum.is_exact() {
-            sum = Csum::of(close[i + 1 - n..=i].iter().copied());
-        }
-        volas_numeric::algebra::value_minus_window_midpoint_mean(close[i], hh[i], ll[i], &sum, n, || {
-            squeeze_wide_delta(close, [hh, ll], n, i, 0, &mut wide)
-        })
-    })
+        delta
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    volas_numeric::algebra::compose_rows(len, n - 1, |i| value_at!(i))
 }
 
 #[cold]
