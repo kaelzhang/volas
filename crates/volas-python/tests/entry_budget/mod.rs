@@ -1,6 +1,7 @@
 //! Observe entry-point work through buffer facts and the allocator, without hooks.
 #[path = "../../../volas-core/tests/support/allocation.rs"]
 mod allocation;
+pub(crate) use allocation::refuse_next_layout;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyModule};

@@ -657,44 +657,37 @@ impl PyDataFrame {
                 defer_non_memory(PeriodAggregate::new(open, &tfs.cumulators, frame, &tz))?
             } else { None };
             let push = open.check_timed(&timed).map_err(pyerr)?;
-            let resent = push.replaces();
-            if resent || tfs.refold_next {
-                if tfs.aggregate.is_some() || rebuilt.is_some() {
-                    // Validate each column's reduction AND historical dtype in one
-                    // pass, against the destination, before changing a checkpoint.
-
-                    let aggregate = tfs.aggregate.as_mut().or(rebuilt.as_mut()).unwrap();
+            if let Some(aggregate) = tfs.aggregate.as_mut().or(rebuilt.as_mut()) {
+                let keep = if tfs.refold_next {
                     aggregate.refold_bar(inner, &push).map_err(pyerr)?;
-                    if tfs.aggregate.is_none() { tfs.aggregate = rebuilt; }
+                    true
                 } else {
-                    // A lossless dtype write can leave the displayed coarse value
-                    // valid while reducing the converted fine bars overflows. Keep
-                    // the original error timing and let a correction repair the
-                    // last bar before trying to reduce that exceptional period.
-                    drop(push);
-                    let mut next = open.clone();
-                    next.push(bar).map_err(pyerr)?;
-                    let ops: Vec<_> = bar.names().iter().enumerate().map(|(i, name)| (inner.column_pos(name).unwrap(), i, tfs.cumulators.agg_for(name).as_combine_op())).collect();
-                    let aggregate = defer_non_memory(PeriodAggregate::new(&next, &tfs.cumulators, frame, &tz))?;
-                    inner.refold_forming_row(inner.height() - 1, next.bars(), &ops).map_err(pyerr)?;
-                    *open = next;
-                    tfs.aggregate = aggregate;
-                    tfs.open_key = Some(key);
-                    tfs.refold_next = false;
-                    continue;
+                    aggregate.fold_bar(inner, &push).map_err(pyerr)?
+                };
+                if !keep {
+                    tfs.aggregate = None;
+                } else if tfs.aggregate.is_none() {
+                    tfs.aggregate = rebuilt;
                 }
+            } else if push.replaces() || tfs.refold_next {
+                // A lossless dtype write can leave the displayed coarse value
+                // valid while reducing the converted fine bars overflows. Keep
+                // the original error timing and let a correction repair the
+                // last bar before trying to reduce that exceptional period.
+                drop(push);
+                let mut next = open.clone();
+                next.push(bar).map_err(pyerr)?;
+                let ops: Vec<_> = bar.names().iter().enumerate().map(|(i, name)| (inner.column_pos(name).unwrap(), i, tfs.cumulators.agg_for(name).as_combine_op())).collect();
+                let aggregate = defer_non_memory(PeriodAggregate::new(&next, &tfs.cumulators, frame, &tz))?;
+                inner.refold_forming_row(inner.height() - 1, next.bars(), &ops).map_err(pyerr)?;
+                *open = next;
+                tfs.aggregate = aggregate;
+                tfs.open_key = Some(key);
+                tfs.refold_next = false;
+                continue;
             } else {
-                // Preserve the single-cell fold as well as the batch reduction:
-                // their NaN payloads (and rounding after a dtype write) can differ.
+                // The raw reduction already overflowed during the rebuild.
                 proof.fold(inner).map_err(pyerr)?;
-                if tfs.aggregate.is_none() { tfs.aggregate = rebuilt; }
-                if let Some(a) = tfs.aggregate.as_mut() {
-                    if defer_non_memory(a.push_bar(&push))?.is_none() {
-                        // A dtype write can make the raw reduction overflow while the
-                        // displayed incremental fold still fits. Its error stays deferred.
-                        tfs.aggregate = None;
-                    }
-                }
             }
             // Timestamp order, schema and dtypes were admitted before any fold;
             // this open-period append has no remaining rejection to discover.
@@ -732,6 +725,107 @@ fn fold_order_error(inner: &DataFrame, state: &TfState, incoming: &[i64], error:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TAG_BYTES: usize = 137;
+
+    fn bar(timestamp: i64, volume: f64, tag: &str) -> DataFrame {
+        DataFrame::new(
+            ["volume", "tag", "open", "high", "low"].map(str::to_owned).into(),
+            vec![Column::f64(vec![volume]), Column::str(vec![tag.into()]),
+                Column::f64(vec![4.]), Column::f64(vec![5.]), Column::f64(vec![3.])],
+            Some(volas_core::Index::new(None, IndexKind::Datetime(vec![timestamp].into(), volas_core::Tz::Utc)).unwrap()),
+        ).unwrap()
+    }
+
+    fn forming_frame() -> PyDataFrame {
+        let tag = "x".repeat(TAG_BYTES);
+        let mut displayed = bar(0, 10., &tag);
+        displayed.set_computed_column("cached", Column::f64(vec![10.]), std::sync::Arc::new(()),
+            volas_core::Reach { lookback: 0, resume: 0, continuation: 0, history: volas_core::History::Window }).unwrap();
+        displayed.set_computed_states("cached", Some(vec![10.]), None);
+        let open = OpenPeriod::new(bar(0, 10., &tag)).unwrap();
+        let frame = TimeFrame::from_label("1h").unwrap();
+        let mut spec = AggSpec::ohlcv();
+        spec.set("tag", volas_time::Agg::First);
+        let aggregate = PeriodAggregate::new(&open, &spec, frame, &volas_core::Tz::Utc).unwrap();
+        let tf = TfState::from_cumulated(frame, spec, Some(open), Some(aggregate));
+        PyDataFrame::from_parts(displayed, Some(Box::new(tf)), None)
+    }
+
+    fn assert_checkpoint_refusal_is_atomic(size: usize, align: usize) {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let mut frame = forming_frame();
+            let mut reference = forming_frame();
+            // The tag is kept in the displayed row; the raw append adds zero payload bytes.
+            let incoming = bar(1, 2., "");
+            let (result, fired) = crate::entry_budget::refuse_next_layout(size, align, || frame.append_rows(&incoming));
+            assert!(fired, "checkpoint allocation was not attempted");
+            assert_eq!(frame.inner.column("volume").unwrap().get_f64(0), 10., "refused append changed displayed volume (append result: {result:?})");
+            assert!(result.unwrap_err().is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
+            assert!(frame.inner.equals(&reference.inner));
+            assert_eq!(frame.inner.computed_resume_state("cached"), Some((&[10.][..], 0)));
+            assert!(!frame.inner.has_stale_computed());
+            assert_eq!(frame.revision(), 0);
+
+            let state = frame.tf.as_ref().unwrap();
+            let open = state.open.as_ref().unwrap();
+            let aggregate = state.aggregate.as_ref().unwrap();
+            assert!(open.bars().equals(reference.tf.as_ref().unwrap().open.as_ref().unwrap().bars()));
+            assert_eq!(open.last_ts(), 0);
+            assert_eq!(state.open_key, None);
+            assert!(aggregate.current().equals(open.bars()));
+            assert!(aggregate.prefix(true).is_none());
+
+            frame.append_rows(&incoming).unwrap();
+            reference.append_rows(&incoming).unwrap();
+            assert_eq!(frame.inner.column("volume").unwrap().get_f64(0), 12.);
+            assert!(frame.inner.equals(&reference.inner));
+            assert!(frame.inner.has_stale_computed());
+            let state = frame.tf.as_ref().unwrap();
+            let expected = reference.tf.as_ref().unwrap();
+            assert!(state.open.as_ref().unwrap().bars().equals(expected.open.as_ref().unwrap().bars()));
+            assert_eq!(state.open.as_ref().unwrap().last_ts(), 1);
+            let aggregate = state.aggregate.as_ref().unwrap();
+            assert!(aggregate.current().equals(expected.aggregate.as_ref().unwrap().current()));
+            assert_eq!(aggregate.prefix(true).unwrap().column("volume").unwrap().get_f64(0), 10.);
+        });
+    }
+
+    #[test]
+    fn same_period_append_reservation_failure_leaves_frame_unchanged() {
+        // The shared checkpoint must copy the exact first tag before it can overwrite it.
+        assert_checkpoint_refusal_is_atomic(TAG_BYTES, 1);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn same_period_append_admission_failure_leaves_frame_unchanged() {
+        // Five columns need ten snapshot slots. The ninth debug audit slot grows
+        // its vector out of the eight inline entries (two u128s plus flags/padding).
+        assert_checkpoint_refusal_is_atomic(9 * 3 * size_of::<u128>(), align_of::<u128>());
+    }
+
+    #[test]
+    fn rust_cumulator_propagates_same_period_checkpoint_reservation_failure() {
+        let tag = "x".repeat(TAG_BYTES);
+        let seed = bar(0, 10., &tag);
+        let incoming = bar(1, 2., "");
+        let frame = TimeFrame::from_label("1h").unwrap();
+        let mut spec = AggSpec::ohlcv();
+        spec.set("tag", volas_time::Agg::First);
+        let mut cum = volas_time::Cumulator::new(frame, spec);
+        cum.append(&seed).unwrap();
+
+        let (result, fired) = crate::entry_budget::refuse_next_layout(TAG_BYTES, 1, || cum.append(&incoming));
+        assert!(fired, "checkpoint allocation was not attempted");
+        assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
+        assert!(cum.last().unwrap().unwrap().equals(&seed));
+        cum.append(&incoming).unwrap();
+        let (output, open, _) = cum.into_parts().unwrap();
+        assert_eq!(output.column("volume").unwrap().get_f64(0), 12.);
+        assert_eq!(open.unwrap().last_ts(), 1);
+    }
 
     #[test]
     fn restored_rejects_non_datetime_frame_at_owner() {

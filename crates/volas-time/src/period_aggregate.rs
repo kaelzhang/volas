@@ -27,6 +27,12 @@ pub struct PeriodAggregate {
     layouts: Option<(FoldLayout, FoldLayout)>,
 }
 
+enum Publication<'a> {
+    Checkpoint,
+    Fold(&'a mut DataFrame),
+    Refold(&'a mut DataFrame),
+}
+
 /// All buffers for the current aggregate and the before-last checkpoint.
 pub(crate) struct PeriodPlan<'g, 's> {
     bars: &'s DataFrame,
@@ -189,8 +195,7 @@ impl PeriodAggregate {
     /// Consume a schema-admitted bar. The period key was computed by the time
     /// owner once; cached projected layouts inherit the same source proof.
     pub fn push_bar(&mut self, timed: &crate::OpenBar<'_, '_, '_, '_, '_>) -> Result<()> {
-        self.check_open_bar(timed)?;
-        self.push_prepared_bar(timed, None)
+        self.publish_bar(timed, Publication::Checkpoint).map(|_| ())
     }
 
     fn check_open_bar(&self, timed: &crate::OpenBar<'_, '_, '_, '_, '_>) -> Result<()> {
@@ -200,17 +205,20 @@ impl PeriodAggregate {
         Ok(())
     }
 
-    // Both public entries have checked time; this binds the snapshots once.
-    fn push_prepared_bar(&mut self, timed: &crate::OpenBar<'_, '_, '_, '_, '_>, target: Option<&mut DataFrame>) -> Result<()> {
+    fn publish_bar(&mut self, timed: &crate::OpenBar<'_, '_, '_, '_, '_>, publication: Publication<'_>) -> Result<bool> {
+        self.check_open_bar(timed)?;
         let bar = timed.bar();
         let timestamp = timed.timestamp();
         let resent = timed.replaces();
         let missing = if resent { &self.before_missing } else { &self.missing };
         let ops = &self.ops;
         let plan = bar.prepare_checkpoint(&mut self.current, &mut self.before_last, &mut self.layouts, missing, resent, || Self::check_operations(ops, bar))?;
-        match target {
-            Some(target) => plan.refold(target, self.has_before)?,
-            None => plan.land(self.has_before)?,
+        match publication {
+            Publication::Checkpoint => plan.land(self.has_before)?,
+            Publication::Refold(target) => plan.refold(target, self.has_before)?,
+            Publication::Fold(target) => {
+                if !plan.fold(target, self.has_before)? { return Ok(false); }
+            }
         }
         if resent && !self.has_before {
             for (missing, col) in self.missing.iter_mut().zip(bar.rows().columns()) { *missing = col.is_missing_input(0); }
@@ -220,14 +228,20 @@ impl PeriodAggregate {
             for (missing, col) in self.missing.iter_mut().zip(bar.rows().columns()) { *missing |= col.is_missing_input(0); }
         }
         self.last_ts = timestamp;
-        Ok(())
+        Ok(true)
+    }
+
+    /// Commit an incremental displayed fold and its checkpoints together. A
+    /// re-send uses the full reduction. `false` means the display committed but
+    /// the raw reduction was deferred, so the aggregate must be discarded.
+    pub fn fold_bar(&mut self, target: &mut DataFrame, timed: &crate::OpenBar<'_, '_, '_, '_, '_>) -> Result<bool> {
+        self.publish_bar(timed, Publication::Fold(target))
     }
 
     /// Validate a proposed aggregate against its displayed destination before
     /// any checkpoint changes, then publish without repeating position checks.
     pub fn refold_bar(&mut self, target: &mut DataFrame, timed: &crate::OpenBar<'_, '_, '_, '_, '_>) -> Result<()> {
-        self.check_open_bar(timed)?;
-        self.push_prepared_bar(timed, Some(target))
+        self.publish_bar(timed, Publication::Refold(target)).map(|_| ())
     }
 
     fn check_operations(ops: &[(usize, usize, CombineOp)], bar: &AdmittedBar<'_, '_>) -> Result<()> {
