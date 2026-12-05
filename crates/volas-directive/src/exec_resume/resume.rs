@@ -114,9 +114,9 @@ pub(crate) fn resume_into(
     let recursive = recursive(cmd);
     let raw_tail = recursive || from_row >= node.resume_rows();
     let at = out.len();
-    let resumed = super::state::resume(df, &bc, start, prev_state, from_row, end, out, raw_tail, |ops, kernel, from, out| {
+    let resumed = super::state::resume(df, &bc, start, prev_state, from_row, end, out, raw_tail, |ops, kernel, from, out, resident| {
         if !recursive && resume == Resume::Step { step_rows(ops, &bc, kernel, from, out) }
-        else { resume_rows(ops, &bc, kernel, from, out, since, prefix) }
+        else { resume_rows(ops, &bc, kernel, from, out, since, prefix, resident) }
     });
     if !matches!(resumed, Ok(Some(_))) {
         out.truncate(at);
@@ -164,6 +164,7 @@ fn step_window(
 }
 
 /// Appends the bound command's rows `[from_row, ops.len())` to `out` and returns its state.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn resume_rows(
     ops: &Operands,
     cmd: &BoundCommand,
@@ -172,8 +173,12 @@ pub(super) fn resume_rows(
     out: &mut Vec<f64>,
     since: usize,
     prefix: super::prefix::Use,
+    resident: u128,
 ) -> Result<Option<Vec<f64>>> {
     let (name, sub, args) = (cmd.name, cmd.sub, cmd.args);
+    if let Some(codec) = super::smoothing::codec(name, sub, args) {
+        return super::smoothing::resume(codec, ops, from_row, prev_state, out, resident);
+    }
     let close = || ops.f64(0, "close");
     Ok(match (name, sub) {
         ("mavp", _) => {
@@ -242,7 +247,9 @@ pub(super) fn resume_rows(
         ("efi", _) => {
             let close = continued!(super::propagate_memory(ops.f64(0, "close"))?);
             let volume = continued!(super::propagate_memory(ops.f64(1, "volume"))?);
-            ind::efi_resume(&close, &volume, arg_usize(args, 0), from_row, continued!(shape(prev_state)), out)
+            return ind::try_efi_resume(
+                &close, &volume, arg_usize(args, 0), from_row, continued!(shape(prev_state)), out, ops.frame().with_resident(resident).storage(),
+            );
         }
         ("tsi", _) => {
             ind::tsi_resume_with(
@@ -270,16 +277,6 @@ pub(super) fn resume_rows(
             let close = continued!(super::propagate_memory(ops.f64(2, "close"))?);
             ind::kcw_resume(&close, &high, &low, arg_usize(args, 0), arg_usize(args, 1),
                             arg_f64(args, 2), from_row, prev_state, out)
-        }
-        // Keltner Channels (Group B): middle resumes the EMA; bands resume the EMA + ATR pair.
-        ("keltner", None) => {
-            ind::ema_resume(
-                &continued!(super::propagate_memory(ops.f64(0, "close"))?),
-                arg_usize(args, 0),
-                from_row,
-                continued!(shape(prev_state)),
-                out,
-            )
         }
         ("keltner", Some(sub)) => {
             let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
@@ -376,26 +373,6 @@ pub(super) fn resume_rows(
             )
         }
 
-        // EMA-recursion family — resume each carried sub-EMA from its last value (skipping
-        // the SMA seed), bit-identical to the full kernel's steady-state recurrence.
-        ("ema", _) => {
-            ind::ema_resume(
-                &continued!(super::propagate_memory(close())?),
-                arg_usize(args, 0),
-                from_row,
-                continued!(shape(prev_state)),
-                out,
-            )
-        }
-        ("smma", _) => {
-            ind::smma_resume(
-                &continued!(super::propagate_memory(close())?),
-                arg_usize(args, 0),
-                from_row,
-                continued!(shape(prev_state)),
-                out,
-            )
-        }
         ("dema", _) => {
             ind::dema_resume(
                 &continued!(super::propagate_memory(close())?),
@@ -797,7 +774,7 @@ mod tests {
         let storage = super::super::plan::test_workspace(5 * size_of::<f64>());
         let ops = Operands::new(Frame::from(&df).with_storage(Some(storage)), cmd.series);
         let mut out = vec![-0.0_f64];
-        let result = resume_rows(&ops, &cmd, &state, 7, &mut out, 0, super::super::prefix::Use::Preserve);
+        let result = resume_rows(&ops, &cmd, &state, 7, &mut out, 0, super::super::prefix::Use::Preserve, 0);
         assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].to_bits(), (-0.0_f64).to_bits());

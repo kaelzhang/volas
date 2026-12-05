@@ -661,11 +661,11 @@ fn state_scratch_reuse_handles_unique_shared_and_weak_owners() {
     for sharing in 0..3 {
         for success in [false, true] {
             let mut df = frame(4);
-            let scratch = Arc::new(vec![71.0]);
+            let scratch = StateBuffer::from(vec![71.0]);
             let original = scratch.as_ptr();
-            let held = (sharing == 1).then(|| Arc::clone(&scratch));
-            let weak = (sharing == 2).then(|| Arc::downgrade(&scratch));
-            df.computed.get_mut("ema").unwrap().scratch = Some(scratch.into());
+            let held = (sharing == 1).then(|| scratch.clone());
+            let weak = (sharing == 2).then(|| scratch.is_released());
+            df.computed.get_mut("ema").unwrap().scratch = Some(scratch);
             let output = df.step_computed_state("ema", |_, prior, _, next| {
                 assert_eq!(prior, &[3.0]);
                 if sharing == 0 { assert_eq!(next.as_ptr(), original); }
@@ -678,7 +678,7 @@ fn state_scratch_reuse_handles_unique_shared_and_weak_owners() {
             assert_eq!(metadata.state_before_last.as_deref(), Some(if success { &[3.0][..] } else { &[2.0][..] }));
             assert_eq!(metadata.state_at, if success { 4 } else { 3 });
             if let Some(held) = held { assert_eq!(&*held, &[71.0]); }
-            if let Some(weak) = weak { assert!(weak.upgrade().is_none()); }
+            if let Some(weak) = weak { assert!(weak()); }
         }
     }
 }

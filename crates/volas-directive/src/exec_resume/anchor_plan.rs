@@ -32,6 +32,9 @@ pub(crate) struct AnchorPlan {
 /// Upper bound on valid kernel words for `cmd`, shared by external state admission
 /// (`state::admits_by`) and anchor memory planning.
 pub(super) fn kernel_max_len(cmd: &BoundCommand) -> Option<usize> {
+    if let Some(codec) = super::smoothing::codec(cmd.name, cmd.sub, cmd.args) {
+        return Some(codec.layout().snapshot_words);
+    }
     let p = |i| arg_usize(cmd.args, i);
     match (cmd.name, cmd.sub) {
         ("mavp", _) => Some(super::mavp::Mavp::new(cmd.args).max_state_len()),

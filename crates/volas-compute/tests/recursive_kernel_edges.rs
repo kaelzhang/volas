@@ -1,13 +1,13 @@
 use volas_compute::indicators::*;
 
 #[test]
-fn ema_and_smma_single_rows_require_one_carried_word() {
+fn ema_and_smma_single_rows_require_the_full_checkpoint() {
     let observed = [ema_resume_one, smma_resume_one].map(|step| {
-        let mut next = [123.0];
+        let mut next = [123.0; SmoothingCodec::WORDS];
         let value = step(&[6.0, 7.0, 8.0], 2, 2, &[6.5, 0.0], &mut next);
         (value, next)
     });
-    assert_eq!(observed, [(None, [123.0]); 2]);
+    assert_eq!(observed, [(None, [123.0; SmoothingCodec::WORDS]); 2]);
 }
 
 #[test]

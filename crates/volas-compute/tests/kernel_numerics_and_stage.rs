@@ -103,15 +103,15 @@ fn efi_and_asi_reject_malformed_wide_exponents_on_all_paths() {
 
     for bad_exp in [99999.0, 0.5, -1.0, f64::NAN, 1024.0] {
         // Note: 1024.0 with value=116.5 (not in [1,2)) is also invalid.
-        let efi_bad = [116.5, bad_exp, 14.0];
+        let efi_bad = [116.5, bad_exp, 0.0, 14.0];
         let mut out = Vec::new();
         assert!(raw::efi_resume(&close, &vol, 3, 4, &efi_bad, &mut out).is_none());
         assert!(raw::efi_resume(&close[..4], &vol[..4], 3, 4, &efi_bad, &mut out).is_none());
         assert!(raw::efi_resume(&close, &vol, 1, 4, &efi_bad, &mut out).is_none());
-        let mut next3 = [42.0; 3];
-        assert!(raw::efi_resume_one(&close, &vol, 3, 4, &efi_bad, &mut next3).is_none());
-        assert!(raw::efi_resume_one(&close, &vol, 1, 4, &efi_bad, &mut next3).is_none());
-        assert_eq!(next3, [42.0; 3]);
+        let mut next4 = [42.0; 4];
+        assert!(raw::efi_resume_one(&close, &vol, 3, 4, &efi_bad, &mut next4).is_none());
+        assert!(raw::efi_resume_one(&close, &vol, 1, 4, &efi_bad, &mut next4).is_none());
+        assert_eq!(next4, [42.0; 4]);
 
         let asi_bad = [80.0, bad_exp, 14.0, 13.0];
         assert!(raw::asi_resume(&open, &high, &low, &close, 3.0, 4, &asi_bad, &mut out).is_none());
@@ -590,7 +590,7 @@ fn paired_entry_guards_match_across_raw_and_complete_wrappers() {
     let mut next4 = [42.0; 4];
     let mut next7 = [42.0; 7];
     let mut out = Vec::new();
-    assert!(raw::efi_resume(&xs, &xs, 2, 0, &[1.0, 0.0, 10.0], &mut out).is_none());
+    assert!(raw::efi_resume(&xs, &xs, 2, 0, &[1.0, 0.0, 0.0, 10.0], &mut out).is_none());
     assert!(raw::nvi_resume(&xs, &xs, 0, &[1000.0, 10.0, 10.0], &mut out).is_none());
     assert!(raw::obv_resume(&xs, &xs, 0, &[0.0, 0.0, 0.0, 10.0], &mut out).is_none());
     assert!(raw::pvi_resume(&xs, &xs, 0, &[1000.0, 10.0, 10.0], &mut out).is_none());
@@ -600,7 +600,7 @@ fn paired_entry_guards_match_across_raw_and_complete_wrappers() {
     assert!(raw::asi_resume(&xs, &xs, &xs, &xs, 3.0, 0, &[0.0, 0.0, 10.0, 10.0], &mut out).is_none());
     assert!(raw::asi_resume_one(&xs, &xs, &xs, &xs, 3.0, 0, &[0.0, 0.0, 10.0, 10.0], &mut next4).is_none());
 
-    assert!(complete::efi_resume_one(&missing2, &vol2, 2, 1, &[1.0, 0.0, 10.0], &mut next3).is_none());
+    assert!(complete::efi_resume_one(&missing2, &vol2, 2, 1, &[1.0, 0.0, 0.0, 10.0], &mut next4).is_none());
     assert!(complete::nvi_resume_one(&missing2, &vol2, 1, &[1000.0, 10.0, 10.0], &mut next3).is_none());
     assert!(complete::obv_resume_one(&missing2, &vol2, 1, &[0.0, 0.0, 0.0, 10.0], &mut next4).is_none());
     assert!(complete::pvi_resume_one(&missing2, &vol2, 1, &[1000.0, 10.0, 10.0], &mut next3).is_none());

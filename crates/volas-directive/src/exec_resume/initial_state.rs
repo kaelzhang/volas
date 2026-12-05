@@ -57,6 +57,14 @@ pub(super) fn initial_state_in(df: Frame<'_>, node: &Ast, end: usize) -> volas_c
 /// ([`super::state::kept`]) — after the arm has read its inputs, which a recursion's
 /// frame records.
 pub(super) fn state_of(ops: &Operands, cmd: &BoundCommand) -> volas_core::Result<Option<Vec<f64>>> {
+    if let Some(codec) = super::smoothing::codec(cmd.name, cmd.sub, cmd.args) {
+        return super::smoothing::capture(codec, ops);
+    }
+    if cmd.name == "efi" {
+        let close = continued!(super::propagate_memory(ops.f64(0, "close"))?);
+        let volume = continued!(super::propagate_memory(ops.f64(1, "volume"))?);
+        return ind::try_efi_final_state(&close, &volume, arg_usize(cmd.args, 0), ops.frame().storage());
+    }
     if cmd.name == "mavp" {
         let real = continued!(super::propagate_memory(ops.f64(0, "close"))?);
         let periods = continued!(super::propagate_memory(ops.f64_required(1))?);
@@ -128,11 +136,6 @@ fn kernel_state(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
             let volume = ops.f64(1, "volume").ok()?;
             ind::pvi_final_state(&close, &volume)
         }
-        ("efi", _) => {
-            let close = ops.f64(0, "close").ok()?;
-            let volume = ops.f64(1, "volume").ok()?;
-            ind::efi_final_state(&close, &volume, arg_usize(args, 0))
-        }
         ("tsi", _) => ind::tsi_final_state_with(
             &ops.f64(0, "close").ok()?,
             arg_usize(args, 0),
@@ -145,12 +148,6 @@ fn kernel_state(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
             ind::mass_index_final_state_with(&high, &low, arg_usize(args, 0), ops.origin(), ops.known_input_fact().is_some_and(|fact| fact.is_bounded()))
         }
 
-        // Keltner Channels (Group B): the middle line reuses the EMA state; the bands carry
-        // the EMA + ATR pair.
-        ("keltner", None) => ind::ema_final_state(
-            &ops.f64(0, "close").ok()?,
-            arg_usize(args, 0),
-        ),
         ("keltner", Some(_)) | ("kcw", _) => {
             let high = ops.f64(0, "high").ok()?;
             let low = ops.f64(1, "low").ok()?;
@@ -224,14 +221,6 @@ fn kernel_state(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
         }
 
         // EMA-recursion family — carry the sub-EMA stage states (see exec's resume block).
-        ("ema", _) => ind::ema_final_state(
-            &ops.f64(0, "close").ok()?,
-            arg_usize(args, 0),
-        ),
-        ("smma", _) => ind::smma_final_state(
-            &ops.f64(0, "close").ok()?,
-            arg_usize(args, 0),
-        ),
         ("dema", _) => ind::dema_final_state(
             &ops.f64(0, "close").ok()?,
             arg_usize(args, 0),

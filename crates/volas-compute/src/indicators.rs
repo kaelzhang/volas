@@ -229,7 +229,7 @@ on_complete_rows! { resume:
     dema_resume(data; period: usize; from, state) -> Option<Vec<f64>> = checked => raw::dema_state_admits(state);
     dx_resume(high, low, close; period: usize; from, state) -> Option<Vec<f64>> => raw::dx_state_admits(state);
     efi_resume(close, volume; n: usize; from, state) -> Option<Vec<f64>> = checked => raw::efi_state_admits(state);
-    ema_resume(data; period: usize; from, state) -> Option<Vec<f64>> = checked => raw::ema_state_admits(state);
+    ema_resume(data; period: usize; from, state) -> Option<Vec<f64>> => raw::ema_state_admits(state);
     ht_dcperiod_resume(price; ; from, state) -> Option<Vec<f64>> => raw::ht_core_state_admits(state);
     ht_dcphase_resume(price; ; from, state) -> Option<Vec<f64>> => raw::ht_dcphase_state_admits(state);
     ht_phasor_resume(price; quad: bool; from, state) -> Option<Vec<f64>> => raw::ht_core_state_admits(state);
@@ -262,7 +262,7 @@ on_complete_rows! { resume:
     sarext_resume(high, low; offset_on_reverse: f64, accel_init_long: f64, accel_long: f64,
         accel_max_long: f64, accel_init_short: f64, accel_short: f64, accel_max_short: f64;
         from, state) -> Option<Vec<f64>> => raw::sarext_state_admits(state);
-    smma_resume(data; period: usize; from, state) -> Option<Vec<f64>> = checked => raw::smma_state_admits(state);
+    smma_resume(data; period: usize; from, state) -> Option<Vec<f64>> => raw::smma_state_admits(state);
     stochrsi_resume(close; rsi_period: usize, fastk_period: usize, is_d: bool, fastd_period:
         usize, matype: usize; from, state) -> Option<Vec<f64>> => raw::stochrsi_state_admits(fastk_period, is_d, fastd_period, matype, state);
     supertrend_resume(high, low, close; period: usize, mult: f64, want_direction: bool; from,

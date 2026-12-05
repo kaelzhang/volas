@@ -198,8 +198,13 @@ fn advance(
         next.copy_from_slice(state);
         return Some(result);
     }
-    let relevant = if count == kind.seed_len(stage.period) { &state[1..1 + kind.kernel_len()] } else { &state[1..] };
-    let desired = scale.for_step(Magnitude::peak(relevant), Magnitude::of(input));
+    let carried = if kind == RecursiveKind::Ema && count == kind.seed_len(stage.period) {
+        Magnitude::of(stage.ema_activity(state)?.value())
+    } else {
+        let end = if count == kind.seed_len(stage.period) { 1 + kind.kernel_len() } else { state.len() };
+        Magnitude::peak(&state[1..end])
+    };
+    let desired = scale.for_step(carried, Magnitude::of(input));
     if desired == scale {
         return stage.step_then(row, |_| scale.input(input), state, next, |value| finish(value, scale, after));
     }
@@ -217,10 +222,14 @@ fn advance_scaled(
     let MaKind::Recursive(kind) = stage.kind else { return None; };
     let mut converted = state.to_vec();
     let active_end = if count == kind.seed_len(stage.period) { 1 + kind.kernel_len() } else { converted.len() };
-    for value in &mut converted[1..active_end] {
-        *value = desired.convert(*value, scale);
-    }
     converted[active_end..].fill(0.0);
+    if kind == RecursiveKind::Ema {
+        stage.rebase_ema(&mut converted, scale, desired)?;
+    } else {
+        for value in &mut converted[1..active_end] {
+            *value = desired.convert(*value, scale);
+        }
+    }
     stage.step_then(row, |_| desired.input(input), &converted, next, |value| finish(value, desired, after))
 }
 

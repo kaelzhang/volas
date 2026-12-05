@@ -26,6 +26,10 @@
 //! a NaN for good, so the pass's final value tells it, and the pass is run again with the tested
 //! steps — the same bits wherever the plain arithmetic held.
 
+mod state;
+pub(crate) use state::ema_values;
+pub use state::{SmoothingCodec, SmoothingLayout, SmoothingState};
+
 /// TA-Lib's EMA factor `PER_TO_K(period) = 2 / (period + 1)`.
 #[inline(always)]
 pub(crate) fn ema_k(period: usize) -> f64 {
@@ -167,6 +171,11 @@ impl Wilder {
         }
         let value = (prev * self.prior + x) / self.period;
         if value.is_finite() { value } else { self.wide(prev, x) }
+    }
+
+    /// Extend the exponent of each operation in the source expression.
+    pub(crate) fn step_wide(self, prev: volas_numeric::wide::Wide, x: volas_numeric::wide::Wide) -> volas_numeric::wide::Wide {
+        (prev * self.prior + x) / self.period
     }
 
     /// [`Wilder::step`] in plain arithmetic (see [`ema_plain`]) — an average of values

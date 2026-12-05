@@ -84,13 +84,13 @@ fn sarext_wide_stop_above_exponent_8192_does_not_panic_and_resumes() {
     assert!(ind::sarext_state_admits(&step_state));
 
     // Sibling wide states in EFI and ASI also admit and step cleanly past exponent 8192.
-    let efi_wide = [1.5, -10_000.0, 10.0];
+    let efi_wide = [1.5 * 2.0_f64.powi(-784), 9216.0, 0.0, 10.0];
     assert!(ind::efi_state_admits(&efi_wide));
     let mut efi_out = Vec::new();
     let efi_next = ind::efi_resume(&[10.0, 10.0, 10.0], &[1.0, 0.0, 0.0], 3, 1, &efi_wide, &mut efi_out)
         .expect("efi wide resume");
     assert!(ind::efi_state_admits(&efi_next));
-    let mut efi_one = [0.0; 3];
+    let mut efi_one = [0.0; 4];
     assert_eq!(
         ind::efi_resume_one(&[10.0, 10.0, 10.0], &[1.0, 0.0, 0.0], 3, 1, &efi_wide, &mut efi_one),
         Some(efi_out[0]),

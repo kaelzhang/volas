@@ -701,7 +701,7 @@ assert pickle.loads(pickle.dumps(volas.NA)) is volas.NA
 
 **Wire format.** A pickle is the call `volas_rs._unpickle(state)`, where `state` is a
 `dict` of builtins and NumPy arrays. Its `'format'` entry is the wire-format
-**version** — currently `3` — and its `'type'` entry is `'DataFrame'`, `'Series'`,
+**version** — currently `4` — and its `'type'` entry is `'DataFrame'`, `'Series'`,
 `'Row'` or `'Timestamp'`; a reader refuses any other `format` with a `ValueError`
 instead of guessing. A frame's state holds `names`, `columns` (each a
 `(dtype, values, valid)` triple: the dtype name, the stored values, and `None` or a

@@ -113,7 +113,9 @@ pub(super) fn dispatch(
         ("efi", _) => {
             let close = ops.f64(0, "close")?;
             let volume = ops.f64(1, "volume")?;
-            f64col(ind::efi(&close, &volume, arg_usize(args, 0)))
+            volas_compute::pass::ValueSink::run(ops.frame().storage(), |sink| {
+                f64col(ind::efi_pass(&close, &volume, arg_usize(args, 0), sink))
+            })
         }
         ("tsi", _) => f64col(ind::tsi_with(
             &close(0)?,

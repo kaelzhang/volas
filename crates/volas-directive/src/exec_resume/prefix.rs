@@ -45,7 +45,7 @@ pub(super) fn admit(df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Ra
         Ok(Some(prior))
     })?);
     let mut values = Vec::new();
-    let next = continued!(super::state::resume(df, &cmd, 0, state, rows.start, rows.end, &mut values, true, |ops, words, from, out| {
+    let next = continued!(super::state::resume(df, &cmd, 0, state, rows.start, rows.end, &mut values, true, |ops, words, from, out, _| {
         let (real, periods) = (ops.f64(0, "close")?, ops.f64_required(1)?);
         let state = continued!(mavp.admit(words, &prior, continued!(periods.get(from..)), df.origin())?);
         let result = continued!(mavp.resume(&real, &periods, (ops.origin(), 0), &state, from, out)?);

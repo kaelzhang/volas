@@ -23,8 +23,14 @@ pub(super) fn dispatch(
             true,
             ops.origin(),
         )),
-        ("ema", _) => f64col(ind::ema(&close(0)?, arg_usize(args, 0))),
-        ("smma", _) => f64col(ind::smma(&close(0)?, arg_usize(args, 0))),
+        ("ema" | "smma", _) => {
+            let prices = close(0)?;
+            let period = arg_usize(args, 0);
+            volas_compute::pass::ValueSink::run(ops.frame().storage(), |states| {
+                f64col(if name == "ema" { ind::ema_pass(&prices, period, states) }
+                    else { ind::SmoothingCodec::wilder(period).pass(&prices, states) })
+            })
+        }
         ("wma", _) => f64col(ind::wma(&close(0)?, arg_usize(args, 0), ops.origin())),
         ("vwma", _) => {
             let close = close(0)?;
@@ -285,7 +291,12 @@ pub(super) fn dispatch(
         ("keltner", sub) => {
             let ema_period = arg_usize(args, 0);
             match sub {
-                None => f64col(ind::ema(&ops.f64(0, "close")?, ema_period)),
+                None => {
+                    let prices = close(0)?;
+                    volas_compute::pass::ValueSink::run(ops.frame().storage(), |states| {
+                        f64col(ind::ema_pass(&prices, ema_period, states))
+                    })
+                }
                 _ => {
                     let high = ops.f64(0, "high")?;
                     let low = ops.f64(1, "low")?;

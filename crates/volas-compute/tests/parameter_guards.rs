@@ -111,8 +111,8 @@ fn zero_period_resumes_decline_before_writing() {
     decline!(cmo_resume_one(&data, 0, 3); 3);
     decline!(kcw_resume_one(&data, &data, &data, 0, 2, 2., 3); 4);
     decline!(keltner_band_resume_one(&data, &data, &data, 2, 0, 2., true, 3); 2);
-    decline!(ema_resume_one(&data, 0, 3); 1);
-    decline!(smma_resume_one(&data, 0, 3); 1);
+    decline!(ema_resume_one(&data, 0, 3); volas_compute::raw::indicators::SmoothingCodec::WORDS);
+    decline!(smma_resume_one(&data, 0, 3); volas_compute::raw::indicators::SmoothingCodec::WORDS);
     decline!(dema_resume_one(&data, 0, 3); 2);
     decline!(tema_resume_one(&data, 0, 3); 3);
     decline!(t3_resume_one(&data, 0, 0.7, 3); 6);

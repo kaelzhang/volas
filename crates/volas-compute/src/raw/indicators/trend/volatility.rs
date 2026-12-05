@@ -515,8 +515,8 @@ pub(crate) fn band_value(atr: Atr, ema: f64, multiplier: f64) -> f64 {
     scale.unscale(band)
 }
 
-/// Keltner band state `[ema, atr, scale_lo, scale_hi]` after a full compute, or `None` before both seed. The
-/// middle line reuses `ema_final_state`. Source: StockCharts ChartSchool — Keltner Channels.
+/// Keltner band state after a full compute, or `None` before both recurrences seed.
+/// The EMA and ATR each contribute their significand and binary exponent.
 pub fn keltner_band_final_state(
     close: &[f64],
     high: &[f64],
@@ -551,11 +551,12 @@ pub fn keltner_band_resume(
                    |atr, ema| band_value(atr, ema, multiplier))
 }
 
-fn read_keltner_state<const COMPLETE: bool>(state: &[f64]) -> Option<(f64, Atr)> {
-    let (&ema, atr) = state.split_first()?;
-    if COMPLETE && !ema.is_finite() {
-        return None;
-    }
+/// Width of a checkpoint containing both scaled Keltner recurrences.
+pub const KELTNER_BAND_WORDS: usize = super::SmoothingCodec::WORDS + ATR_WORDS;
+
+fn read_keltner_state<const COMPLETE: bool>(state: &[f64]) -> Option<(super::SmoothingState, Atr)> {
+    let (ema, atr) = state.split_at_checked(super::SmoothingCodec::WORDS)?;
+    let ema = super::SmoothingCodec::ema(1).restore::<COMPLETE>(ema)?;
     Some((ema, Atr::from_state_in::<COMPLETE>(atr)?))
 }
 
@@ -563,15 +564,16 @@ fn keltner_resume(
     [high, low, close]: [&[f64]; 3], [ema_period, atr_period]: [usize; 2], from: usize,
     state: &[f64], out: &mut Vec<f64>, read: impl Fn(Atr, f64) -> f64,
 ) -> Option<Vec<f64>> {
-    let (ema, _) = read_keltner_state::<false>(state)?;
+    read_keltner_state::<false>(state)?;
     if ema_period == 0 || atr_period == 0 || from == 0 || from > close.len()
         || high.len() != close.len() || low.len() != close.len()
     {
         return None;
     }
     let mut ema_rows = Vec::new();
-    let mut e_state = super::ema_resume(close, ema_period, from, &[ema], &mut ema_rows)?;
-    let a_state = atr_resume_project([high, low, close], atr_period, from, &state[1..], out,
+    let (ema, atr) = state.split_at(super::SmoothingCodec::WORDS);
+    let mut e_state = super::ema_resume(close, ema_period, from, ema, &mut ema_rows)?;
+    let a_state = atr_resume_project([high, low, close], atr_period, from, atr, out,
                                      |row, atr| read(atr, ema_rows[row - from]))?;
     e_state.extend(a_state);
     Some(e_state)
@@ -579,11 +581,8 @@ fn keltner_resume(
 
 /// Scalar single-row twin of [`keltner_band_resume`]: the Keltner band at `row` =
 /// `EMA(close)_{row} + sign·mult·ATR_{row}`, composed from the EMA and ATR scalar
-/// twins — no allocation. `upper` selects the `+` band, `!upper` the `−` band. State is
-/// `[ema_{row-1}, atr_{row-1}, scale_lo, scale_hi]`; the state as of `row` is written into `next`.
-/// Bit-identical to `keltner_band_resume` (the same `ema_resume_one` / `atr_resume_one`
-/// steps and the same `ema + sign·mult·atr` combine). `None` at `row == 0` (the ATR twin
-/// declines), a `state` / `next` with a length other than four words, or out of range.
+/// twins without allocation. `upper` selects the `+` band, `!upper` the `−` band.
+/// The state as of `row` is written into `next`. Declines an invalid row or checkpoint.
 #[allow(clippy::too_many_arguments)]
 pub fn keltner_band_resume_one(
     close: &[f64],
@@ -606,12 +605,13 @@ fn keltner_resume_at(
     bars: [&[f64]; 3], [ema_period, atr_period]: [usize; 2], row: usize,
     state: &[f64], next: &mut [f64], read: impl Fn(Atr, f64) -> f64,
 ) -> Option<f64> {
-    if ema_period == 0 || read_keltner_state::<false>(state).is_none() || next.len() != 1 + ATR_WORDS {
+    if ema_period == 0 || read_keltner_state::<false>(state).is_none() || next.len() != KELTNER_BAND_WORDS {
         return None;
     }
-    let (ne, na) = next.split_at_mut(1);
-    let atr = atr_resume_at(bars, atr_period, row, &state[1..], na)?;
-    let ema = super::ema_resume_one(bars[2], ema_period, row, &state[0..1], ne)?;
+    let (ne, na) = next.split_at_mut(super::SmoothingCodec::WORDS);
+    let (ema, atr) = state.split_at(super::SmoothingCodec::WORDS);
+    let atr = atr_resume_at(bars, atr_period, row, atr, na)?;
+    let ema = super::ema_resume_one(bars[2], ema_period, row, ema, ne)?;
     Some(read(atr, ema))
 }
 

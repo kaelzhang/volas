@@ -140,9 +140,9 @@ fn declined_raw_continuations_preserve_outputs() {
     check_step("trima_step", &data, |state, next, row| ind::trima_step(&data, 3, row, state, next), &mut faults);
     check_resume("kama_resume", &data, |state, out, from| ind::kama_resume(&data, 3, from, state, out), &mut faults);
     check_step("kama_resume_one", &data, |state, next, row| ind::kama_resume_one(&data, 3, row, state, next), &mut faults);
-    check_resume("ema_resume", &data, |state, out, from| ind::ema_resume(&data, 3, from, state.try_into().ok()?, out), &mut faults);
+    check_resume("ema_resume", &data, |state, out, from| ind::ema_resume(&data, 3, from, state, out), &mut faults);
     check_step("ema_resume_one", &data, |state, next, row| ind::ema_resume_one(&data, 3, row, state, next), &mut faults);
-    check_resume("smma_resume", &data, |state, out, from| ind::smma_resume(&data, 3, from, state.try_into().ok()?, out), &mut faults);
+    check_resume("smma_resume", &data, |state, out, from| ind::smma_resume(&data, 3, from, state, out), &mut faults);
     check_step("smma_resume_one", &data, |state, next, row| ind::smma_resume_one(&data, 3, row, state, next), &mut faults);
     check_step("ma_step", &data, |state, next, row| ind::ma_step(&data, 3, 0, row, state, next), &mut faults);
     check_step("vwma_step", &data, |state, next, row| ind::vwma_step(&data, &data, 3, row, state, next), &mut faults);
@@ -249,9 +249,10 @@ fn a_declined_mama_stage_preserves_both_ordinary_and_shared_tail_outputs() {
 #[test]
 fn bank_resume_at_the_largest_single_period_preserves_an_empty_tail() {
     let stage = ind::MaStage::ema(usize::MAX);
-    let mut state = [42.0];
+    let words = [42.0, 0.0, 0.0];
+    let mut state = words;
     assert!(stage.advance_periods(usize::MAX, &[], Some(0), &mut state).is_some());
-    assert_eq!(state, [42.0]);
+    assert_eq!(state, words);
 }
 
 #[test]

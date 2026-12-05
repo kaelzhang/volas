@@ -71,18 +71,22 @@ fn inputs<'v>(recorded: &'v [Recorded], end: usize) -> Vec<Input<'v>> {
 
 /// Operands that read, for each slot `ops` recorded, `gather(values)`.
 fn over<'v>(
-    ops: &Operands<'v>,
+    start: usize,
     df: Frame<'v>,
     series: &'v [BoundNode],
     recorded: &'v [Recorded<'v>],
-    gather: impl Fn(&'v [f64]) -> Result<Cow<'v, [f64]>>,
+    rows: &CompleteRows,
 ) -> Result<Operands<'v>> {
-    let slots = recorded.iter().map(|r| r.slot + 1).max().unwrap_or(0);
-    let mut views = (0..slots).map(|_| None).collect::<Vec<_>>();
+    let mut views: [Option<Read<'_>>; 8] = std::array::from_fn(|_| None);
+    let mut gathered = 0;
     for r in recorded {
-        views[r.slot] = Some(Read::prepared(gather(&r.values)?, Some(r.fact.and_then(InputFact::subrange).unwrap_or(InputFact::Finite))));
+        let values = df.with_resident(gathered).gather(rows, &r.values)?;
+        if let Cow::Owned(values) = &values {
+            gathered += values.capacity() as u128 * 8;
+        }
+        views[r.slot] = Some(Read::prepared(values, Some(r.fact.and_then(InputFact::subrange).unwrap_or(InputFact::Finite))));
     }
-    Ok(Operands::over(df, series, ops.start(), views))
+    Ok(Operands::over(df.with_resident(rows.allocated_bytes()), series, start, views))
 }
 
 /// A result column's values as `f64`, taken over without a copy when they are.
@@ -115,7 +119,7 @@ fn on_complete_rows<T>(
         }
     }
     let recorded = recorded(&ops, true);
-    let rows = df.complete_rows(&inputs(&recorded, end))?;
+    let rows = ops.frame().complete_rows(&inputs(&recorded, end))?;
     if rows == CompleteRows::All {
         // The inputs turned out complete: the in-place run stands — unless it stopped at
         // a column whose remembered fact claimed a NaN the values no longer hold. Then
@@ -123,8 +127,11 @@ fn on_complete_rows<T>(
         return if ops.missing() { run(&Operands::rows(df, series, 0, end)) } else { first };
     }
     drop(first);
-    let out = run(&over(&ops, df, series, &recorded, |v| df.gather(&rows, v))?);
-    finish(out, &rows, ops.len())
+    let out = run(&over(ops.start(), ops.frame(), series, &recorded, &rows)?);
+    let len = ops.len();
+    drop(recorded);
+    drop(ops);
+    finish(out, &rows, len)
 }
 
 /// Compute a recursive command over the complete rows of its inputs: `run` is its
@@ -135,7 +142,7 @@ pub(crate) fn compute(
     run: impl Fn(&Operands) -> Result<Column>,
 ) -> Result<Column> {
     on_complete_rows(df, series, df.height(), run, |out, rows, n| {
-        Ok(Column::f64(df.scatter(rows, n, into_f64(out?)?)?))
+        Ok(Column::f64(df.with_resident(rows.allocated_bytes()).scatter(rows, n, into_f64(out?)?)?))
     })
 }
 

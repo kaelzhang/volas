@@ -1,6 +1,6 @@
 //! Stochastic momentum's two double-EMA cascades and optional signal EMA.
 use volas_numeric::scale::{ScalePower, Magnitude};
-use crate::raw::indicators::MaStage;
+use crate::raw::indicators::{MaStage, SmoothingCodec};
 
 use volas_numeric::ieee::near_decay;
 fn initial(d: usize, signal: Option<usize>, rows: usize) -> Option<Vec<f64>> {
@@ -82,11 +82,17 @@ fn step_prices(prices: [f64; 3], d: usize, signal: Option<usize>, row: usize, st
         ScalePower::PLAIN
     } else {
         let (stage_peak, small_stage) = if d == 1 { (Magnitude::ZERO, false) } else {
-            state[..4 * len].chunks_exact(len).fold((Magnitude::ZERO, false), |(m, small), stage| {
+            state[..4 * len].chunks_exact(len).try_fold((Magnitude::ZERO, false), |(m, small), stage| {
                 // After the seed, the input tail no longer affects the update.
-                let active = if stage[0] == d as f64 { &stage[1..2] } else { &stage[1..] };
-                (m.max(Magnitude::peak(active)), small || active.iter().copied().any(near_decay))
-            })
+                let seeded;
+                let active = if stage[0] == d as f64 {
+                    seeded = [ema.ema_activity(stage)?.value()];
+                    &seeded
+                } else {
+                    &stage[1 + SmoothingCodec::WORDS..]
+                };
+                Some((m.max(Magnitude::peak(active)), small || active.iter().copied().any(near_decay)))
+            })?
         };
         scale.for_channels(stage_peak, small_stage, &values)
     };
@@ -116,7 +122,7 @@ fn step_at_scale(
         if identity {
             changed[..4 * len].fill(0.0);
         } else {
-            change_units(&mut changed[..4 * len], len, |x| desired.convert(x, scale));
+            change_units(&mut changed[..4 * len], ema, scale, desired)?;
         }
         changed[end..].copy_from_slice(&desired.encode());
         &changed
@@ -147,36 +153,32 @@ fn step_lowered(prices: [f64; 3], ema: MaStage, signal: Option<usize>, row: usiz
     let mut lowered;
     let state = if state[end..] == ScalePower::PLAIN.encode() {
         lowered = state[..end].to_vec();
-        change_units(&mut lowered[..4 * len], len, volas_numeric::scale::lower);
+        change_units(&mut lowered[..4 * len], ema, ScalePower::PLAIN, ScalePower::LOWERED)?;
         &lowered
     } else {
         &state[..end]
     };
     let output = step_cascades(differences(prices.map(volas_numeric::scale::lower)), ema, signal, row, state, &mut next[..end])?;
     let price_words = &mut next[..4 * len];
-    let back = price_words.chunks_exact(len).all(|stage| {
-        stage[1..].iter().all(|x| volas_numeric::scale::raise(*x).abs() < f64::MAX / 4.0)
-    });
+    let limit = volas_numeric::scale::lower(f64::MAX / 4.0);
+    let back = price_words.chunks_exact(len).all(|stage| ema.recursive_within_magnitude(stage, limit));
     if back {
-        change_units(price_words, len, volas_numeric::scale::raise);
+        change_units(price_words, ema, ScalePower::LOWERED, ScalePower::PLAIN)?;
     }
     let scale = if back { ScalePower::PLAIN } else { ScalePower::LOWERED };
     next[end..].copy_from_slice(&scale.encode());
     Some(output)
 }
 
-/// Each of the four price EMA stages starts with its complete input count.
-/// The remaining words are its current value and its seed input tail; once seeded
-/// (`stage[0] == d`, where `len = d + 3`), only the EMA value is active.
-fn change_units(stages: &mut [f64], len: usize, map: impl Fn(f64) -> f64) {
-    let seed = (len - 3) as f64;
-    for stage in stages.chunks_exact_mut(len) {
-        let active_end = if stage[0] == seed { 2 } else { len };
-        for value in &mut stage[1..active_end] {
-            *value = map(*value);
+/// Only the EMA activity remains live after the seed.
+fn change_units(stages: &mut [f64], ema: MaStage, from: ScalePower, to: ScalePower) -> Option<()> {
+    for stage in stages.chunks_exact_mut(ema.state_len()) {
+        if ema.ema_activity(stage).is_some() {
+            stage[1 + SmoothingCodec::WORDS..].fill(0.0);
         }
-        stage[active_end..].fill(0.0);
+        ema.rebase_ema(stage, from, to)?;
     }
+    Some(())
 }
 
 fn step_cascades(mut values: [f64; 2], ema: MaStage, signal: Option<usize>, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {

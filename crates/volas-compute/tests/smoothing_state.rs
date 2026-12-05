@@ -1,0 +1,120 @@
+use volas_compute::raw::indicators::{SmoothingCodec, SmoothingState};
+
+#[test]
+fn deep_decay_preserves_activity_past_the_binary64_projection() {
+    for (codec, period) in [(SmoothingCodec::ema(3), 3), (SmoothingCodec::wilder(2), 2)] {
+        // Every complete step after an exact seed halves the live value.
+        let seed = 2_f64.powi(-600);
+        let mut prices = vec![0.0; 2101];
+        prices[..period].fill(seed);
+        let live = codec.capture(&prices).unwrap();
+        assert_eq!(live.value().to_bits(), 0);
+        let mut words = Vec::new();
+        live.snapshot_into(&mut words);
+        let (significand, exponent) = (
+            words[0],
+            volas_numeric::scale::ScalePower::decode(&words[1..]).unwrap(),
+        );
+        assert_ne!(significand, 0.0);
+        assert_eq!(
+            exponent.to_wide(significand).parts(),
+            (1.0, -600 - (prices.len() - period) as i64),
+        );
+        let mut restored = codec.restore::<true>(&words).unwrap();
+        codec.advance(&mut restored, 0.0);
+        let mut next = [0.0; SmoothingCodec::WORDS];
+        assert!(restored.write_snapshot(&mut next));
+        assert_eq!(
+            volas_numeric::scale::ScalePower::decode(&next[1..])
+                .unwrap()
+                .to_wide(next[0])
+                .parts(),
+            (1.0, -601 - (prices.len() - period) as i64),
+        );
+    }
+}
+
+#[test]
+fn bound_checkpoint_requires_the_same_smoother_and_period() {
+    let codec = SmoothingCodec::ema(2);
+    let live: SmoothingState = codec.capture(&[1.0, 3.0]).unwrap();
+    let mut snapshot = vec![];
+    codec.snapshot_bound(live, &mut snapshot);
+    assert_eq!(codec.layout().snapshot_words, snapshot.len());
+    assert_eq!(codec.restore_bound(&snapshot).unwrap().value(), 2.0);
+    for other in [
+        SmoothingCodec::ema(3),
+        SmoothingCodec::wilder(2),
+        SmoothingCodec::keltner_middle(2),
+    ] {
+        assert!(other.restore_bound(&snapshot).is_none());
+    }
+    snapshot[1] = 0.5;
+    assert!(codec.restore_bound(&snapshot).is_none());
+}
+
+#[test]
+fn bound_checkpoint_refuses_wrong_output_width_without_writing() {
+    let codec = SmoothingCodec::ema(2);
+    let state = codec.capture(&[1.0, 3.0]).unwrap();
+    for len in [SmoothingCodec::WORDS - 1, SmoothingCodec::BOUND_WORDS - 1] {
+        let mut out = vec![42.0; len];
+        assert!(!codec.write_bound(state, &mut out));
+        assert_eq!(out, vec![42.0; len]);
+    }
+}
+
+#[test]
+fn zero_period_ema_has_no_values_and_missing_identity_has_no_checkpoint() {
+    use volas_compute::pass::KernelPass;
+    use volas_compute::raw::indicators::{ema, ema_pass};
+
+    let result = ema(&[1.0, 3.0], 0);
+    assert_eq!(result.len(), 2);
+    assert!(result.into_iter().all(f64::is_nan));
+    let data = [f64::NAN; 2];
+    assert!(KernelPass::run(|states| ema_pass(&data, 1, states)).is_none());
+}
+
+#[test]
+fn efi_keeps_the_same_subnormal_prefix_before_an_overflowing_force() {
+    use volas_compute::raw::indicators::{efi, efi_final_state, efi_resume, efi_resume_one};
+
+    // Three seed forces are [3q, 0, 0], where q is the smallest subnormal.
+    // The next zero force halves q. Its projection rounds to even zero.
+    let small = f64::from_bits(3);
+    let close = [0.0, small, small, small, small, f64::MAX];
+    let volume = [1.0, 1.0, 1.0, 1.0, 1.0, 2.0];
+    let prefix = efi(&close[..5], &volume[..5], 3);
+    let full = efi(&close, &volume, 3);
+    assert_eq!(prefix[3].to_bits(), 1);
+    assert_eq!(prefix[4].to_bits(), 0);
+    assert_eq!(full[4].to_bits(), 0);
+
+    let seed = efi_final_state(&close[..4], &volume[..4], 3).unwrap();
+    let mut tail = Vec::new();
+    let end = efi_resume(&close, &volume, 3, 4, seed.as_slice().try_into().unwrap(), &mut tail).unwrap();
+    let mut next = vec![0.0; seed.len()];
+    assert_eq!(efi_resume_one(&close, &volume, 3, 4, &seed, &mut next).unwrap().to_bits(), 0);
+    assert_eq!(tail.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), full[4..].iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+    assert_eq!(end, efi_final_state(&close, &volume, 3).unwrap());
+}
+
+#[test]
+fn efi_restores_a_force_wider_than_one_lowered_block() {
+    use volas_compute::raw::indicators::{efi, efi_final_state, efi_resume, efi_state_admits};
+
+    // Opposite finite endpoints make a force with exponent 2048. The next
+    // observation has zero volume so period-one EFI immediately returns zero.
+    let close = [0.0, f64::MAX, -f64::MAX, -f64::MAX];
+    let volume = [1.0, 0.0, f64::MAX, 0.0];
+    let prior = efi_final_state(&close[..3], &volume[..3], 1).unwrap();
+    assert!(efi_state_admits(&prior));
+    let full = efi(&close, &volume, 1);
+    assert_eq!(full[2], f64::NEG_INFINITY);
+    let mut tail = Vec::new();
+    let end = efi_resume(&close, &volume, 1, 3, prior.as_slice().try_into().unwrap(), &mut tail).unwrap();
+    assert_eq!(tail[0].to_bits(), 0);
+    assert_eq!(tail[0].to_bits(), full[3].to_bits());
+    assert_eq!(end, efi_final_state(&close, &volume, 1).unwrap());
+}

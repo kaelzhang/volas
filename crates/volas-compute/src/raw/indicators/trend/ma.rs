@@ -9,7 +9,6 @@ use crate::guard::{RowGuard, Unguarded};
 use crate::missing;
 use super::MaStage;
 use crate::raw::kernels;
-use crate::raw::smoothing;
 
 mod alma;
 mod hma;
@@ -23,139 +22,87 @@ pub fn ma(close: &[f64], period: usize, origin: usize) -> Vec<f64> {
     kernels::sma(close, period, origin)
 }
 
+pub use crate::raw::smoothing::{SmoothingCodec, SmoothingLayout, SmoothingState};
+
 /// Exponential moving average (TA-Lib: SMA-seeded, `k = 2/(period+1)`).
 pub fn ema(close: &[f64], period: usize) -> Vec<f64> {
     ema_pass(close, period, &mut ())
 }
 
 /// EMA batch values and the terminal recurrence states from the same pass.
-pub fn ema_pass(close: &[f64], period: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
-    kernels::sma_seeded_pass(close, period, kernels::ema_step(period), states)
+pub fn ema_pass<S: crate::pass::StateSink>(close: &[f64], period: usize, states: &mut S) -> Vec<f64> {
+    if !S::CAPTURE {
+        return crate::raw::smoothing::ema_values(close, period, states);
+    }
+    SmoothingCodec::ema(period).pass(close, states)
 }
 
 /// Smoothed moving average (Wilder's RMA: SMA-seeded, `alpha = 1/period`).
 pub fn smma(close: &[f64], period: usize) -> Vec<f64> {
-    kernels::wilder(close, period)
+    SmoothingCodec::wilder(period).pass(close, &mut ())
 }
 
-// --- EMA-family state-carry (additive; the full-recompute fallback stays correct) ---
-//
-// A recursive EMA-style indicator compresses its whole history into a small fixed
-// state: the single carried EMA (ema), the Wilder running value (smma), or the vector
-// of cascaded sub-EMA stage values (dema/tema/t3/trix/macd). `*_final_state` captures
-// that state after a full compute (returning `None` before the indicator has seeded, so
-// the caller keeps the correct fallback); `*_resume` continues the recursion over only
-// the new rows `[from, n)`, reading nothing before `from`, with the kernel's own step
-// ([`smoothing`]), so a resume is bit-identical to the full computation. `from` is the
-// cache's `valid_rows`; the carried state is the internal state as of row `from - 1`,
-// which the plumbing guarantees is at or past the seed (a fresh full compute captured it
-// on a non-empty column, and a slice only carries it when its end reaches `valid_rows`).
-// The resume never reads `data[< from]`, so it continues correctly across a head-dropping
-// slice.
-
-/// Final single-EMA state `[ema]` after a full [`ema`] compute, or `None` if `data`
-/// never seeded (the column is all-NaN → nothing to carry, keep the fallback).
+/// Freeze the final seeded EMA activity for a later Rust continuation.
 pub fn ema_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
-    Some(vec![kernels::sma_seeded_last(data, period, kernels::ema_step(period))?])
+    capture_smoothing(SmoothingCodec::ema(period), data)
 }
 
-/// Resume [`ema`] from `state = [ema_{from-1}]` over rows `[from, n)`, bit-identical to a
-/// full recompute. Reads only `data[from..]`.
-/// Appends rows `[from, n)` to `out` and returns the carried state.
-/// Returns `None` without changing `out` if the input extents or periods are invalid.
-pub fn ema_resume(data: &[f64], period: usize, from: usize, state: &[f64; 1], out: &mut Vec<f64>) -> Option<Vec<f64>> {
-    if period == 0 { return None; }
-    let k = smoothing::ema_k(period);
-    let tail = data.get(from..)?;
-    let first = out.len();
-    let mut e = state[0];
-    out.reserve(tail.len());
-    for &x in tail {
-        e = smoothing::ema_plain(e, x, k);
-        out.push(e);
-    }
-    // As in the batch EMA, a nonfinite intermediate cannot become finite again.
-    if !e.is_finite() {
-        e = repair_ema_tail(tail, k, state[0], &mut out[first..]);
-    }
-    Some(vec![e])
-}
-
-#[cold]
-#[inline(never)]
-fn repair_ema_tail(tail: &[f64], k: f64, mut e: f64, out: &mut [f64]) -> f64 {
-    for (&x, slot) in tail.iter().zip(out) {
-        e = smoothing::ema(e, x, k);
-        *slot = e;
-    }
-    e
-}
-
-/// Single new-row EMA resume: the value at `row`, with the carried state as of `row`
-/// (`[e]`, the value itself) written into `next` — no allocation (the live single-bar
-/// fast path, bit-identical to [`ema_resume`] from the same state). `None` if the state
-/// or `next` does not have exactly one word, or `row` is out of range.
-pub fn ema_resume_one(
-    data: &[f64],
-    period: usize,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    if period == 0 { return None; }
-    let &[e] = state else { return None };
-    let x = *data.get(row)?;
-    let [slot] = next else { return None };
-    *slot = smoothing::ema(e, x, smoothing::ema_k(period));
-    Some(*slot)
-}
-
-/// Final Wilder/SMMA state `[rma]` after a full [`smma`] compute, or `None` if `data`
-/// never seeded.
+/// Freeze the final seeded Wilder activity for a later Rust continuation.
 pub fn smma_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
-    Some(vec![kernels::wilder_last(data, period)?])
+    capture_smoothing(SmoothingCodec::wilder(period), data)
 }
 
-/// Resume [`smma`] from `state = [rma_{from-1}]` over rows `[from, n)`. Reads only
-/// `data[from..]`.
-/// Appends rows `[from, n)` to `out` and returns the carried state.
-/// Returns `None` without changing `out` if the input extents or periods are invalid.
-pub fn smma_resume(
-    data: &[f64],
-    period: usize,
-    from: usize,
-    state: &[f64; 1],
-    out: &mut Vec<f64>,
-) -> Option<Vec<f64>> {
-    if period == 0 || from > data.len() { return None; }
-    let wilder = smoothing::Wilder::new(period);
-    let n = data.len();
-    let mut w = state[0];
-    out.reserve(n.saturating_sub(from));
-    for &x in &data[from..n] {
-        w = wilder.step(w, x);
-        out.push(w);
-    }
-    Some(vec![w])
+fn capture_smoothing(codec: SmoothingCodec, data: &[f64]) -> Option<Vec<f64>> {
+    let live = codec.capture(data)?;
+    let mut snapshot = Vec::with_capacity(SmoothingCodec::WORDS);
+    live.snapshot_into(&mut snapshot);
+    Some(snapshot)
 }
 
-/// Single new-row SMMA resume: the value at `row`, with the state as of `row` (`[w]`,
-/// the value itself) written into `next` — no allocation (bit-identical to
-/// [`smma_resume`]). `None` if the state or `next` does not have exactly one word,
-/// or `row` is out of range.
-pub fn smma_resume_one(
-    data: &[f64],
-    period: usize,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    if period == 0 { return None; }
-    let &[w] = state else { return None };
-    let x = *data.get(row)?;
-    let [slot] = next else { return None };
-    *slot = smoothing::Wilder::new(period).step(w, x);
-    Some(*slot)
+/// Restore an EMA snapshot, append the requested suffix and freeze the final activity.
+pub fn ema_resume(data: &[f64], period: usize, from: usize, state: &[f64], out: &mut Vec<f64>) -> Option<Vec<f64>> {
+    continue_smoothing(SmoothingCodec::ema(period), data.get(from..)?, state, out)
+}
+
+/// Restore a Wilder snapshot, append the requested suffix and freeze the final activity.
+pub fn smma_resume(data: &[f64], period: usize, from: usize, state: &[f64], out: &mut Vec<f64>) -> Option<Vec<f64>> {
+    continue_smoothing(SmoothingCodec::wilder(period), data.get(from..)?, state, out)
+}
+
+fn continue_smoothing(codec: SmoothingCodec, data: &[f64], state: &[f64], out: &mut Vec<f64>) -> Option<Vec<f64>> {
+    let mut live = codec.restore::<false>(state)?;
+    let start = out.len();
+    out.resize(start + data.len(), 0.0);
+    codec.advance_block(&mut live, data, &mut out[start..]);
+    let mut snapshot = Vec::with_capacity(SmoothingCodec::WORDS);
+    live.snapshot_into(&mut snapshot);
+    Some(snapshot)
+}
+
+/// Restore, advance and freeze an EMA at an explicit one-row snapshot boundary.
+pub fn ema_resume_one(data: &[f64], period: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
+    step_smoothing(SmoothingCodec::ema(period), *data.get(row)?, state, next)
+}
+
+/// Restore, advance and freeze a Wilder average at an explicit one-row snapshot boundary.
+pub fn smma_resume_one(data: &[f64], period: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
+    step_smoothing(SmoothingCodec::wilder(period), *data.get(row)?, state, next)
+}
+
+fn step_smoothing(codec: SmoothingCodec, price: f64, state: &[f64], next: &mut [f64]) -> Option<f64> {
+    let mut live = codec.restore::<false>(state)?;
+    let value = codec.advance(&mut live, price);
+    live.write_snapshot(next).then_some(value)
+}
+
+#[doc(hidden)]
+pub fn ema_state_admits(state: &[f64]) -> bool {
+    SmoothingCodec::ema(1).restore::<true>(state).is_some()
+}
+
+#[doc(hidden)]
+pub fn smma_state_admits(state: &[f64]) -> bool {
+    SmoothingCodec::wilder(1).restore::<true>(state).is_some()
 }
 
 /// Weighted moving average — linearly increasing weights `1..=period`, the newest
@@ -808,10 +755,6 @@ pub fn bbi_step(
 }
 }
 
-#[doc(hidden)]
-pub fn ema_state_admits(state: &[f64]) -> bool { matches!(state, &[e] if e.is_finite()) }
-#[doc(hidden)]
-pub fn smma_state_admits(state: &[f64]) -> bool { matches!(state, &[w] if w.is_finite()) }
 #[doc(hidden)]
 pub fn ma_state_admits(period: usize, matype: usize, state: &[f64]) -> bool {
     super::MaStage::new(period, matype).is_some_and(|stage| stage.admits_state(state))

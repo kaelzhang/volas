@@ -55,7 +55,7 @@ fn raw_entries_do_not_index_past_an_input() {
     probe!("adxr_with", 3, |input, _state| ind::adxr_with(input[0], input[1], input[2], 3, false));
     probe!("efi", 2, |input, _state| ind::efi(input[0], input[1], 3));
     probe!("efi_final_state", 2, |input, _state| ind::efi_final_state(input[0], input[1], 3));
-    probe!("efi_resume", 2, |input, _state| ind::efi_resume(input[0], input[1], 3, 20, &[0.0; 3], &mut Vec::new()));
+    probe!("efi_resume", 2, |input, _state| ind::efi_resume(input[0], input[1], 3, 20, &[0.0; 4], &mut Vec::new()));
     probe!("efi_resume_one", 2, |input, state| ind::efi_resume_one(input[0], input[1], 3, 20, &state, &mut state.clone()));
     probe!("emv", 3, |input, _state| ind::emv(input[0], input[1], input[2], 3, 0));
     probe!("emv_pass", 3, |input, _state| ind::emv_pass(input[0], input[1], input[2], 3, 0, &mut ()));

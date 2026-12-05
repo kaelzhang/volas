@@ -625,7 +625,7 @@ mod tests {
 
         // Cross the first adaptive boundary and stop both on and after it.
         let anchor = AnchorSchedule::new(&node).spacing - 1;
-        assert_eq!(anchor, 3872);
+        assert_eq!(anchor, 3749);
         let last = anchor + 226;
         let tail_long = DataFrame::new(
             vec!["close".into()],

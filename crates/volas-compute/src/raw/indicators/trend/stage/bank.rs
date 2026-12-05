@@ -1,6 +1,7 @@
 //! State-only capture of a bank of recursive moving averages over one series.
 
 use super::{MaKind, MaStage, RecursiveKind};
+use crate::raw::indicators::{SmoothingCodec, SmoothingState};
 use crate::raw::kernels;
 use crate::raw::smoothing::{self, Weighted};
 
@@ -38,7 +39,7 @@ impl MaStage {
             return None;
         }
         let advance = match kind {
-            RecursiveKind::Ema => cascade::<1, false> as fn(_, _, &[_], _, _, &mut [_]),
+            RecursiveKind::Ema => ema_bank as fn(_, _, &[_], _, _, &mut [_]),
             RecursiveKind::Dema => cascade::<2, false>,
             RecursiveKind::Tema => cascade::<3, false>,
             RecursiveKind::T3 => cascade::<6, true>,
@@ -78,6 +79,41 @@ impl MaStage {
             });
         }
         Some(())
+    }
+}
+
+fn ema_bank(
+    lo: usize, lookback: usize, data: &[f64], cursor: Option<usize>, bounded: bool, states: &mut [f64],
+) {
+    let lanes = || states.chunks_exact(SmoothingCodec::WORDS);
+    if bounded && (cursor.is_none() || lanes().all(|snapshot| snapshot[1..] == [0.0, 0.0]))
+        && smoothing::weighted_prices_in_range(
+        data.iter().copied().chain(lanes().filter_map(|snapshot| {
+            cursor.and_then(|_| SmoothingCodec::ema(lo).restore::<true>(snapshot).map(SmoothingState::value))
+        })),
+    ) {
+        let mut values: Vec<_> = lanes().map(|state| state[0]).collect();
+        cascade::<1, false>(lo, lookback, data, cursor, true, &mut values);
+        for (snapshot, value) in states.chunks_exact_mut(SmoothingCodec::WORDS).zip(values) {
+            SmoothingState::plain(value).write_snapshot(snapshot);
+        }
+        return;
+    }
+    for (offset, snapshot) in states.chunks_exact_mut(SmoothingCodec::WORDS).enumerate() {
+        let period = lo + offset;
+        let codec = SmoothingCodec::ema(period);
+        let live = if let Some(from) = cursor {
+            let Some(mut live) = codec.restore::<true>(snapshot) else { continue; };
+            for &price in &data[from..] {
+                codec.advance(&mut live, price);
+            }
+            Some(live)
+        } else {
+            codec.capture(&data[lookback + 1 - period..])
+        };
+        if let Some(live) = live {
+            live.write_snapshot(snapshot);
+        }
     }
 }
 

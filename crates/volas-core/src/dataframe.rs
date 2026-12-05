@@ -621,7 +621,7 @@ mod lead;
 mod computed;
 pub use computed::StaleComputed;
 mod state_words;
-pub use state_words::{StateBuffer, StateWords};
+pub use state_words::{LiveState, StateBuffer, StateWords};
 #[doc(hidden)]
 pub use state_words::StateWordArena;
 mod history;

@@ -469,7 +469,7 @@ fn a_resume_continues_over_the_complete_rows() {
         &|x, from, st, out| raw::efi_resume(x[0], x[1], 5, from, st.try_into().unwrap(), out).into_option());
     resume("ema_resume", &[&d.close[..]], &|x| raw::ema_final_state(x[0], 5), &|x, from, st, out|
         ind::ema_resume(x[0], 5, from, st, out).into_option(), &|x, from, st, out|
-        raw::ema_resume(x[0], 5, from, st.try_into().unwrap(), out).into_option());
+        raw::ema_resume(x[0], 5, from, st, out).into_option());
     resume("ht_dcperiod_resume", &[&d.close[..]], &|x| raw::ht_core_state(x[0]), &|x, from, st, out| ind::ht_dcperiod_resume(x[0], from, st, out).into_option(), &|x, from, st, out|
         raw::ht_dcperiod_resume(x[0], from, st, out).into_option());
     resume("ht_dcphase_resume", &[&d.close[..]], &|x| raw::ht_dcphase_state(x[0]), &|x, from, st, out| ind::ht_dcphase_resume(x[0], from, st, out).into_option(), &|x, from, st, out|
@@ -546,7 +546,7 @@ fn a_resume_continues_over_the_complete_rows() {
         st, out).into_option(), &|x, from, st, out| raw::sarext_resume(x[0], x[1], 0.0, 0.02, 0.02,
         0.2, 0.02, 0.02, 0.2, from, st, out).into_option());
     resume("smma_resume", &[&d.close[..]], &|x| raw::smma_final_state(x[0], 5), &|x, from, st, out| ind::smma_resume(x[0], 5, from, st, out).into_option(), &|x, from, st, out|
-        raw::smma_resume(x[0], 5, from, st.try_into().unwrap(), out).into_option());
+        raw::smma_resume(x[0], 5, from, st, out).into_option());
     resume("stochrsi_resume", &[&d.close[..]], &|x| raw::stochrsi_final_state(x[0], 5, 3, true, 3, 0, 0), &|x, from, st, out| ind::stochrsi_resume(x[0], 5, 3, true, 3, 0, from,
         st, out).into_option(), &|x, from, st, out| raw::stochrsi_resume(x[0], 5, 3, true, 3, 0, from,
         st, out).into_option());

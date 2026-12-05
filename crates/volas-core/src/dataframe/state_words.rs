@@ -2,24 +2,153 @@
 //! A batch may store many states in one allocation; core only owns their checked
 //! ranges and shared lifetime, never the meaning of any word.
 
+use std::any::Any;
 use std::fmt;
 use std::ops::{Deref, Range};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use crate::materialization::AdmittedWorkspace;
 
 /// A whole carried state, shared on frame slices and reusable as step scratch.
 #[derive(Clone, Debug)]
-pub struct StateBuffer(Arc<Vec<f64>>);
+pub struct StateBuffer(Arc<StateStorage>);
+
+enum StateStorage {
+    Words(Vec<f64>),
+    Live(Box<dyn ErasedState>),
+}
+
+impl fmt::Debug for StateStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Words(words) => words.fmt(f),
+            Self::Live(_) => f.write_str("live continuation state"),
+        }
+    }
+}
+
+/// A directive-owned activity with a stable representation for cold readers.
+#[doc(hidden)]
+pub trait LiveState: Send + Sync + 'static {
+    type Snapshot: AsRef<[f64]> + Send + Sync;
+
+    fn snapshot(&self) -> Self::Snapshot;
+}
+
+trait ErasedState: Any + Send + Sync {
+    fn words(&self) -> &[f64];
+}
+
+struct LiveBuffer<T: LiveState> {
+    state: T,
+    frozen: OnceLock<T::Snapshot>,
+}
+
+impl<T: LiveState> ErasedState for LiveBuffer<T> {
+    fn words(&self) -> &[f64] {
+        self.frozen.get_or_init(|| self.state.snapshot()).as_ref()
+    }
+}
 
 impl StateBuffer {
+    pub(super) fn scratch_words(slot: &mut Option<Self>, len: usize) -> &mut [f64] {
+        if slot.as_ref().is_none_or(|next| next.len() != len) {
+            // A successful step publishes every word, so recycled buffers need no clearing.
+            *slot = Some(Self::from(vec![0.0; len]));
+        }
+        slot.as_mut().expect("step scratch allocated").make_mut()
+    }
+
     pub(super) fn make_mut(&mut self) -> &mut [f64] {
-        Arc::make_mut(&mut self.0).as_mut_slice()
+        if !matches!(Arc::get_mut(&mut self.0), Some(StateStorage::Words(_))) {
+            *self = Self::from(self.to_vec());
+        }
+        let Some(StateStorage::Words(words)) = Arc::get_mut(&mut self.0) else { unreachable!() };
+        words.as_mut_slice()
+    }
+
+    #[doc(hidden)]
+    pub fn live<T: LiveState>(&self) -> Option<&T> {
+        let StateStorage::Live(live) = self.0.as_ref() else { return None; };
+        let buffer = (live.as_ref() as &dyn Any).downcast_ref::<LiveBuffer<T>>()?;
+        Some(&buffer.state)
+    }
+
+    /// Heap capacity for a resident activity and its lazily initialized snapshot.
+    #[doc(hidden)]
+    pub const fn live_bytes<T: LiveState>() -> usize {
+        std::mem::size_of::<LiveBuffer<T>>() + std::mem::size_of::<StateStorage>()
+            + 2 * std::mem::size_of::<usize>()
+    }
+
+    /// Heap capacity of a continuation without freezing it.
+    #[doc(hidden)]
+    pub fn allocated_bytes(&self) -> u128 {
+        let payload = match self.0.as_ref() {
+            StateStorage::Words(words) => words.capacity() * size_of::<f64>(),
+            StateStorage::Live(live) => size_of_val(live.as_ref()),
+        };
+        (payload + size_of::<StateStorage>() + 2 * size_of::<usize>()) as u128
+    }
+
+    #[doc(hidden)]
+    pub fn can_reuse_live<T: LiveState>(slot: &mut Option<Self>) -> bool {
+        slot.as_mut().and_then(Self::live_mut::<T>).is_some()
+    }
+
+    /// Stage or reuse an exclusively owned slot. A shared slot keeps its frozen
+    /// state for the frame that holds it.
+    #[doc(hidden)]
+    pub fn stage_live<T: LiveState>(slot: &mut Option<Self>, state: T) -> crate::Result<&mut T> {
+        Self::stage_live_in(slot, state, None, 0)
+    }
+
+    /// Stage an activity from the caller's workspace alongside its live buffers.
+    #[doc(hidden)]
+    pub fn stage_live_in<T: LiveState>(
+        slot: &mut Option<Self>, state: T, workspace: Option<AdmittedWorkspace>, resident: u128,
+    ) -> crate::Result<&mut T> {
+        if !Self::can_reuse_live::<T>(slot) {
+            return Self::open_live(slot, state, workspace, resident);
+        }
+        let buffer = slot.as_mut().and_then(Self::live_mut::<T>).expect("reusable live slot");
+        buffer.state = state;
+        buffer.frozen.take();
+        Ok(&mut buffer.state)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn open_live<T: LiveState>(
+        slot: &mut Option<Self>, state: T, workspace: Option<AdmittedWorkspace>, resident: u128,
+    ) -> crate::Result<&mut T> {
+        let bytes = resident + Self::live_bytes::<T>() as u128
+            + slot.as_ref().map_or(0, Self::allocated_bytes);
+        match workspace {
+            Some(workspace) => workspace.check(1, bytes)?,
+            None => crate::admit_bytes(1, bytes, "live continuation state")?,
+        }
+        let live = Box::new(LiveBuffer { state, frozen: OnceLock::new() });
+        let buffer = slot.insert(Self(Arc::new(StateStorage::Live(live))));
+        Ok(&mut buffer.live_mut::<T>().expect("new live slot").state)
+    }
+
+    fn live_mut<T: LiveState>(&mut self) -> Option<&mut LiveBuffer<T>> {
+        let StateStorage::Live(live) = Arc::get_mut(&mut self.0)? else {
+            return None;
+        };
+        (live.as_mut() as &mut dyn Any).downcast_mut()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_released(&self) -> impl Fn() -> bool + use<> {
+        let weak = Arc::downgrade(&self.0);
+        move || weak.upgrade().is_none()
     }
 }
 
 impl From<Vec<f64>> for StateBuffer {
     fn from(words: Vec<f64>) -> Self {
-        Self(Arc::new(words))
+        Self(Arc::new(StateStorage::Words(words)))
     }
 }
 
@@ -27,14 +156,10 @@ impl Deref for StateBuffer {
     type Target = [f64];
 
     fn deref(&self) -> &[f64] {
-        self.0.as_slice()
-    }
-}
-
-#[cfg(test)]
-impl From<Arc<Vec<f64>>> for StateBuffer {
-    fn from(words: Arc<Vec<f64>>) -> Self {
-        Self(words)
+        match self.0.as_ref() {
+            StateStorage::Words(words) => words.as_slice(),
+            StateStorage::Live(live) => live.words(),
+        }
     }
 }
 
@@ -95,6 +220,50 @@ impl PartialEq for StateWords {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Activity(f64, Arc<std::sync::atomic::AtomicUsize>);
+
+    impl LiveState for Activity {
+        type Snapshot = [f64; 1];
+
+        fn snapshot(&self) -> Self::Snapshot {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            [self.0]
+        }
+    }
+
+    #[test]
+    fn live_slots_freeze_on_read_and_reuse_only_unique_storage() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        let encodes = Arc::new(AtomicUsize::new(0));
+        let activity = |value| Activity(value, Arc::clone(&encodes));
+        let mut slot = Some(StateBuffer::from(vec![5.0]));
+        let stage = StateBuffer::stage_live(&mut slot, activity(1.0)).unwrap();
+        let address = stage as *mut Activity;
+        stage.0 = 2.0;
+        assert_eq!(encodes.load(Relaxed), 0);
+        assert_eq!(slot.as_ref().unwrap().live::<Activity>().unwrap().0, 2.0);
+        let frozen = slot.as_ref().unwrap().clone();
+        assert_eq!(format!("{frozen:?}"), "StateBuffer(live continuation state)");
+        assert_eq!(format!("{:?}", StateBuffer::from(vec![5.0])), "StateBuffer([5.0])");
+        assert_eq!(encodes.load(Relaxed), 0);
+        assert_eq!(&*frozen, &[2.0]);
+        assert_eq!(&*frozen, &[2.0]);
+        assert_eq!(encodes.load(Relaxed), 1);
+
+        let separate = StateBuffer::stage_live(&mut slot, activity(3.0)).unwrap();
+        let separate = separate as *mut Activity;
+        assert_ne!(address, separate);
+        assert_eq!(&*frozen, &[2.0]);
+        assert_eq!(encodes.load(Relaxed), 1);
+        assert_eq!(slot.as_ref().unwrap()[0], 3.0);
+        let reused = StateBuffer::stage_live(&mut slot, activity(4.0)).unwrap();
+        assert_eq!(separate, reused as *mut Activity);
+        assert_eq!(encodes.load(Relaxed), 2);
+        assert_eq!(slot.as_ref().unwrap()[0], 4.0);
+        assert_eq!(encodes.load(Relaxed), 3);
+    }
 
     #[test]
     fn shared_words_preserve_ranges_values_and_lifetime() {

@@ -142,7 +142,7 @@ entry below links into its guide.
 - [Quick start](https://github.com/kaelzhang/volas#quick-start)
 - [Usage](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#usage)
 - [Bounded rolling window](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#bounded-rolling-window)
-- [Copying and pickling with wire format 3](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#copying-and-pickling)
+- [Copying and pickling with wire format 4](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#copying-and-pickling)
 - [Top-level functions (`read_csv`, `to_datetime`, `tz_database`, …)](https://github.com/kaelzhang/volas/blob/main/docs/functions.md)
 - [Cumulation and DatetimeIndex](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#cumulation-and-datetimeindex)
 - [TimeFrame](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#timeframe)

@@ -123,7 +123,11 @@ impl DirectiveExecPlan {
         let gathered = gather_slots(df, node.node(), mode) as u128 * gather_rows as u128 * 8;
         let terminal_scratch = carried / 3;
         let retained = output.saturating_add(capture_bytes).saturating_add(carried - terminal_scratch);
-        let transient = operands.saturating_add(chain_slots).saturating_add(gathered).saturating_add(operator_validity).saturating_add(rolling_scratch).saturating_add(capture_scratch).saturating_add(marks_bytes).saturating_add(terminal_scratch);
+        let recurrence = smoothing_working_bytes(node.continuation(), mode);
+        let transient = operands.saturating_add(chain_slots).saturating_add(gathered)
+            .saturating_add(operator_validity).saturating_add(rolling_scratch)
+            .saturating_add(capture_scratch).saturating_add(marks_bytes)
+            .saturating_add(terminal_scratch).saturating_add(recurrence);
         let workspace = layout.push_workspace(retained, transient);
         Self { layout, workspace, mark_count: count, capture }
     }
@@ -229,6 +233,28 @@ fn indicator_scratch(node: &BoundNode, rows: usize, origin: usize) -> u128 {
         Node::Name(name) if matches!(name.as_str(), "apo" | "ppo" | "bias" | "dma" | "macdext") => super::as_command(node)
             .map_or(0, |cmd| super::window::composite_scratch(&cmd.name, cmd.sub.as_deref(), &cmd.args.values, rows, origin)),
         _ => 0,
+    }
+}
+
+fn smoothing_working_bytes(continuation: &Continuation, mode: ExecMode) -> u128 {
+    match continuation {
+        Continuation::None => 0,
+        Continuation::Own(cmd) => {
+            let cmd = super::bound(cmd);
+            super::smoothing::codec(cmd.name, cmd.sub, cmd.args).map_or(0, |codec| {
+                let layout = codec.layout();
+                let undo = if matches!(mode, ExecMode::Stateless) { 0 } else { layout.undo_bytes };
+                let cache = if matches!(mode, ExecMode::ForCache { .. } | ExecMode::WithStates) {
+                    3 * super::smoothing::CACHE_SLOT_BYTES
+                } else {
+                    0
+                };
+                layout.live_bytes as u128 + (undo + cache) as u128
+            })
+        }
+        Continuation::Chain(chain) => chain.nodes.iter().fold(0u128, |bytes, node| {
+            bytes.saturating_add(smoothing_working_bytes(node.continuation(), mode))
+        }),
     }
 }
 
