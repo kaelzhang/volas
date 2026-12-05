@@ -132,6 +132,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_ordinary_checkpoint_copies_its_words_into_the_live_cursor() {
+        let df = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0, 2.0])], None).unwrap();
+        let node = crate::parse("ema:2").unwrap();
+        let words = crate::exec::initial_state(&df, &node, df.height()).unwrap().unwrap();
+        let frame = Frame::from(&df);
+        let workspace = super::super::plan::test_workspace(2 * size_of_val(words.as_slice()));
+        let mut live_words = live(frame.with_storage(Some(workspace)), &node, &words).unwrap().unwrap();
+        assert_eq!(live_words, words);
+        live_words[0] = -1.0;
+        assert_ne!(live_words[0], words[0]);
+    }
+
+    #[test]
+    fn an_anchor_that_fits_alone_is_refused_when_its_point_table_is_live() {
+        use crate::exec_resume::{anchor_plan::AnchorPlan, plan::{AdmittedDirective, test_workspace}};
+        use volas_core::{Checkpoint, VolasError};
+
+        let df = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0, 2.0])], None).unwrap();
+        let node = crate::parse("ema:2").unwrap();
+        let frame = Frame::from(&df);
+        let marks = vec![df.height()];
+        let words = seal(frame, &node, marks[0]).unwrap().unwrap();
+        let word_bytes = size_of_val(words.as_slice());
+        let bytes = (word_bytes + size_of::<f64>()).max(size_of::<Checkpoint>() + size_of::<usize>());
+        assert!(bytes < size_of::<Checkpoint>() + word_bytes);
+        let storage = test_workspace(bytes);
+        assert_eq!(seal(frame.with_storage(Some(storage)), &node, marks[0]).unwrap().unwrap(), words);
+        assert!(storage.alloc_vec::<Checkpoint>(1, size_of::<usize>() as u128).is_ok());
+        let request = AdmittedDirective { marks, capture: AnchorPlan::default(), storage };
+        assert!(matches!(anchors(frame, &node, &request), Err(VolasError::Memory(message))
+            if message == "cannot reserve 1 test directive workspace"));
+    }
+
+    #[test]
     fn an_empty_zero_origin_prefix_does_not_publish_an_anchor() {
         use crate::exec_resume::{anchor_plan::AnchorPlan, plan::{DirectiveExecPlan, ExecMode}};
         let df = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0])], None).unwrap();

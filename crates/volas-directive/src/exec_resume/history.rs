@@ -410,15 +410,12 @@ fn replay_for(
         let input = retained.as_ref().map_or(df, |retained| df.sliced(retained));
         let working_rows = if input.origin() == since && super::prefix::requires_prefix_checkpoint(node) {
             rows.end  // A deferred stage can recover a seed from the prefix.
+        } else if let crate::types::Continuation::Own(cmd) = node.continuation() {
+            rows.end - super::window_start(node, cmd, rows.start)
         } else {
-            match node.continuation() {
-                crate::types::Continuation::Own(cmd) => rows.end - super::window_start(node, cmd, rows.start),
-                crate::types::Continuation::Chain(_) => {
-                    let span = continued!(super::state::chain_span(state));
-                    rows.len() + rows.start.min(span)
-                }
-                crate::types::Continuation::None => return Ok(None),
-            }
+            // The supported check has already rejected directives without a continuation.
+            let span = continued!(super::state::chain_span(state));
+            rows.len() + rows.start.min(span)
         };
         let workspace = for_copy(input, working_rows, state)?;
         let input = input.with_storage(workspace).with_resident(live_bytes);

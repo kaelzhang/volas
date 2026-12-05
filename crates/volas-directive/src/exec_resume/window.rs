@@ -357,13 +357,10 @@ pub(super) fn composite_scratch(name: &str, sub: Option<&str>, args: &[ArgValue]
 fn composite_initial_width(a: &Averages, rows: usize, origin: usize) -> Option<usize> {
     let fast = a.fast.initial_width(rows, origin)?;
     let slow = a.slow.initial_width(rows, origin)?;
-    let smooth = match a.smooth {
-        Some(stage) if stage.reach() <= rows => {
-            stage.initial_width(rows, origin)?.checked_add(stage.reach())?.checked_add(composite_smooth_extra(stage))?
-        }
-        Some(_) => return None,
-        None => 0,
-    };
+    // Both callers handle smoothers with a retained input window separately.
+    let smooth = a.smooth.map_or(Some(0), |stage| {
+        stage.initial_width(rows, origin)?.checked_add(composite_smooth_extra(stage))
+    })?;
     fast.checked_add(slow)?.checked_add(smooth)
 }
 
@@ -429,10 +426,7 @@ fn try_composite_pass<S: volas_compute::pass::StateSink>(
     }
     let Some(width) = composite_initial_width(&a, rows, ops.origin()) else { return nan(); };
     let mut prev = df.repeat(0.0, width, "composite state", 0)?;
-    if write_composite_initial(a, rows, ops.origin(), &mut prev).is_none() {
-        drop(prev);
-        return nan();
-    }
+    write_composite_initial(a, rows, ops.origin(), &mut prev).expect("admitted composite state layout");
     let mut next = df.repeat(0.0, width, "composite state", prev.capacity() as u128 * 8)?;
     let scratch = (prev.capacity() as u128 + next.capacity() as u128) * 8;
     let mut out = df.alloc::<f64>(rows, "composite values", scratch)?;

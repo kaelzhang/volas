@@ -457,3 +457,20 @@ impl MaterializationPlan {
         )
     }
 }
+
+#[cfg(test)]
+#[test]
+fn a_child_plan_with_failed_metadata_cannot_redeem_the_workspace() {
+    let mut parent = MaterializationPlan::new("parent", 1);
+    let slot = parent.push_workspace(0, 8);
+    let mut admitted = parent.admit(&mut MemoryBudget::with_cap(Some(8))).unwrap();
+    let workspace = admitted.workspace(slot);
+    admitted.finish();
+
+    let mut child = MaterializationPlan::new("child plan", 1);
+    // A failed sharing-table or audit-slot reservation invalidates the plan
+    // even when the sum of its successfully registered slots is zero.
+    child.allocation_failed = true;
+    assert!(matches!(child.admit_in_workspace(workspace, 0),
+        Err(crate::VolasError::Memory(message)) if message == "cannot reserve 1 child plan"));
+}

@@ -123,3 +123,25 @@ fn recovery_error(error: WideWindowError) -> VolasError {
         WideWindowError::Invalid => VolasError::Value("invalid composite recovery window".into()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_refuses_a_window_whose_storage_cannot_be_represented() {
+        let stage = MaStage::new(usize::MAX, 0).unwrap();
+        assert!(matches!(FiniteMeanRecovery::try_new_in(stage, None, 0),
+            Err(VolasError::Memory(message)) if message == "cannot reserve composite recovery storage"));
+    }
+
+    #[test]
+    fn recovery_keeps_numeric_window_storage_and_shape_errors_distinct() {
+        let refused = SlidingWideSum::try_new(1, 0).err().unwrap();
+        assert!(matches!(recovery_error(refused), VolasError::Memory(message)
+            if message == "cannot reserve composite recovery storage"));
+        let invalid = SlidingWideSum::try_new(0, 0).err().unwrap();
+        assert!(matches!(recovery_error(invalid), VolasError::Value(message)
+            if message == "invalid composite recovery window"));
+    }
+}

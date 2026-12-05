@@ -100,13 +100,14 @@ echo ">> cargo test coverage..."
     --ignore-filename-regex 'volas-python'
 
 # --- 2. pytest / .so side --------------------------------------------------
-# Instrument the cdylib too (RUSTFLAGS, since the wrapper alone does not reach
-# maturin's build), run the suite, then export LCOV for the exact .so that ran.
+# Instrument the optimized cdylib. Unoptimized native code and link metadata
+# add resident pages to the Python process and can exhaust the RSS tests'
+# budget with the same live kernel buffers. Export LCOV for the exact .so tested.
 echo ">> building instrumented extension..."
 "$PYTHON" scripts/build_env.py --set MallocPreScribble=1 --set MALLOC_PERTURB_=170 \
     --rust-checks coverage \
     --set LLVM_PROFILE_FILE="$PWD/$PROF_DIR/build-%m-%p.profraw" \
-    -- "$PYTHON" -m maturin develop --quiet
+    -- "$PYTHON" -m maturin develop --release --quiet
 # maturin may install volas_rs as a package shim (`from .volas_rs import *`), so
 # the native object lives inside the package dir, not at `.origin`.
 SO="$("$PYTHON" - <<'PY'

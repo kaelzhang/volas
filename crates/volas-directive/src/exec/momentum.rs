@@ -375,3 +375,60 @@ pub(super) fn dispatch(
         _ => super::cycle::dispatch(ops, name, sub, args),
     }
 }
+
+#[cfg(test)]
+#[test]
+fn stochastic_lines_can_evaluate_with_a_standalone_operand_frame() {
+    let frame = DataFrame::new(
+        vec!["high".into(), "low".into(), "close".into()],
+        vec![Column::f64(vec![3.0; 9]), Column::f64(vec![1.0; 9]), Column::f64(vec![2.0; 9])],
+        None,
+    ).unwrap();
+    for (expression, warmup) in [("stoch.d", 8), ("stochf.d", 6), ("stoch.k:2,1", 1), ("stochf.k:2", 1)] {
+        // Constant centered prices yield 50 through default fused smoothing or raw K.
+        let ast = crate::parse(expression).unwrap();
+        let values = evaluate_node((&frame).into(), ast.node()).unwrap();
+        let values = values.as_f64().unwrap();
+        assert!(values[..warmup].iter().all(|value| value.is_nan()), "{expression}");
+        assert!(values[warmup..].iter().all(|&value| value == 50.0), "{expression}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stochastic_rsi_can_evaluate_with_a_standalone_operand_frame() {
+    let frame = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0, 3.0, 2.0])], None).unwrap();
+    let ast = crate::parse("stochrsi.k:1,2").unwrap();
+    let values = evaluate_node((&frame).into(), ast.node()).unwrap();
+    let values = values.as_f64().unwrap();
+    assert!(values[..2].iter().all(|value| value.is_nan()));
+    // Period-one RSI runs from 100 on the rise to 0 on the fall.
+    assert_eq!(values[2], 0.0);
+}
+
+#[cfg(test)]
+#[test]
+fn default_stochastic_rsi_d_refuses_output_when_only_rsi_fits() {
+    use crate::exec_resume::plan::test_workspace;
+
+    let data = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0])], None).unwrap();
+    let ast = crate::parse("stochrsi.d").unwrap();
+    let frame = crate::operands::Frame::from(&data);
+    let short = frame.with_storage(Some(test_workspace(size_of::<f64>())));
+    assert!(matches!(evaluate_node(short, ast.node()), Err(VolasError::Memory(message))
+        if message == "cannot reserve 1 test directive workspace"));
+    let exact = frame.with_storage(Some(test_workspace(2 * size_of::<f64>())));
+    let values = evaluate_node(exact, ast.node()).unwrap();
+    assert_eq!(values.len(), 1);
+    assert!(values.as_f64().unwrap()[0].is_nan());
+}
+
+#[cfg(test)]
+#[test]
+fn default_stochastic_rsi_d_warms_up_in_a_standalone_frame() {
+    let data = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0])], None).unwrap();
+    let ast = crate::parse("stochrsi.d").unwrap();
+    let values = evaluate_node((&data).into(), ast.node()).unwrap();
+    assert_eq!(values.len(), 1);
+    assert!(values.as_f64().unwrap()[0].is_nan());
+}

@@ -660,6 +660,30 @@ mod growing_tests {
     use super::*;
 
     #[test]
+    fn a_narrow_state_grows_the_workspace_tail_after_a_wide_state() {
+        use crate::materialization::{MaterializationPlan, MemoryBudget};
+
+        let width = StateWordArena::WORDS / 2 + 1;
+        let bytes = (StateWordArena::WORDS * 16) as u64;
+        let mut plan = MaterializationPlan::new("state word arena", 2);
+        let slot = plan.push_workspace(0, u128::from(bytes));
+        let mut admitted = plan.admit(&mut MemoryBudget::with_cap(Some(bytes))).unwrap();
+        let workspace = admitted.workspace(slot);
+        admitted.finish();
+
+        let mut arena = StateWordArena::try_with_workspace(2, width + 1, Some(workspace)).unwrap();
+        assert!(arena.try_write(width, |words| { words.resize(width, 7.0); Ok(true) }).unwrap());
+        assert_eq!(arena.allocated_words(), width);
+        assert!(arena.try_write(1, |words| { words.push(-0.0); Ok(true) }).unwrap());
+        assert_eq!(arena.allocated_words(), width + 1);
+        let states = arena.finish().unwrap();
+        assert!(Arc::ptr_eq(&states[0].words, &states[1].words));
+        assert_eq!(states[0].len(), width);
+        assert!(states[0].iter().all(|&word| word == 7.0));
+        assert_eq!(states[1][0].to_bits(), (-0.0_f64).to_bits());
+    }
+
+    #[test]
     fn growing_warm_frames_never_overfill_a_shared_chunk() {
         let mut arena = StateWordArena::default();
         let scale = StateWordArena::WORDS / 4096;
