@@ -117,7 +117,7 @@ computed = [
     for i in range(2, 2 + n_cols)
 ]
 st = {
-    'format': 4, 'volas': volas.__version__, 'type': 'DataFrame',
+    'format': 5, 'volas': volas.__version__, 'type': 'DataFrame',
     'names': names,
     'index': {'kind': 'range', 'name': None, 'start': 0, 'len': 0},
     'columns': cols, 'origin': 0, 'stale_by_write': False,
@@ -149,7 +149,7 @@ computed = [
 ]
 computed[-1]['valid_rows'] = 1  # exceeds height 0 on the final column
 st = {
-    'format': 4, 'volas': volas.__version__, 'type': 'DataFrame',
+    'format': 5, 'volas': volas.__version__, 'type': 'DataFrame',
     'names': names,
     'index': {'kind': 'range', 'name': None, 'start': 0, 'len': 0},
     'columns': cols, 'origin': 0, 'stale_by_write': False,
@@ -174,7 +174,7 @@ def test_strided_state_words_rejected_without_materializing(field):
 z_f = np.broadcast_to(np.array([1.0], dtype=np.float64), (25_000_000,))
 data_f = np.array([1.0, 2.0, 3.0], dtype=np.float64)
 st = {
-    'format': 4, 'volas': volas.__version__, 'type': 'DataFrame',
+    'format': 5, 'volas': volas.__version__, 'type': 'DataFrame',
     'names': ['close', 'ema:2'],
     'index': {'kind': 'range', 'name': None, 'start': 0, 'len': 3},
     'columns': [('float64', data_f, None), ('float64', data_f, None)],
@@ -221,7 +221,7 @@ def test_strided_datetime_index_rejected_without_materializing(case, val, needle
     script = f"""
 z_i = np.broadcast_to(np.array([{val}], dtype=np.int64), (25_000_000,))
 st = {{
-    'format': 4, 'volas': volas.__version__, 'type': 'DataFrame',
+    'format': 5, 'volas': volas.__version__, 'type': 'DataFrame',
     'names': [],
     'index': {{'kind': 'datetime', 'name': None, 'labels': z_i, 'tz': None}},
     'columns': [], 'origin': 0, 'stale_by_write': False,
@@ -257,7 +257,7 @@ class MutatingStrSeq(collections.abc.Sequence):
         return ('a', 'b')[i]
 
 st = {
-    'format': 4, 'volas': volas.__version__, 'type': 'DataFrame',
+    'format': 5, 'volas': volas.__version__, 'type': 'DataFrame',
     'names': ['s', 'x'],
     'index': {'kind': 'range', 'name': None, 'start': 0, 'len': 2},
     'columns': [('str', MutatingStrSeq(), None), ('float64', arr, None)],
@@ -294,7 +294,7 @@ class MutatingStrSeq(collections.abc.Sequence):
         return ('a', 'b')[i]
 
 st = {
-    'format': 4, 'volas': volas.__version__, 'type': 'DataFrame',
+    'format': 5, 'volas': volas.__version__, 'type': 'DataFrame',
     'names': ['s', 'b'],
     'index': {'kind': 'range', 'name': None, 'start': 0, 'len': 2},
     'columns': [('str', MutatingStrSeq(), None), ('bool', arr, None)],
@@ -331,7 +331,7 @@ class MutatingStrSeq(collections.abc.Sequence):
         return ('a', 'b')[i]
 
 st = {
-    'format': 4, 'volas': volas.__version__, 'type': 'DataFrame',
+    'format': 5, 'volas': volas.__version__, 'type': 'DataFrame',
     'names': ['s', 'x'],
     'index': {'kind': 'range', 'name': None, 'start': 0, 'len': 2},
     'columns': [
@@ -394,7 +394,7 @@ def test_time_frame_toctou_str_column_pass2_mutation_rejected():
         open_ts[1] = DAY_NS
 
     state = {
-        'format': 4, 'volas': volas.__version__, 'type': 'DataFrame',
+        'format': 5, 'volas': volas.__version__, 'type': 'DataFrame',
         'names': ['s', 'close'],
         'index': {'kind': 'datetime', 'name': None, 'labels': main_ts, 'tz': 'UTC'},
         'columns': [
@@ -464,7 +464,7 @@ def test_time_frame_toctou_open_str_column_mutation_rejected():
         open_ts[1] = 2 * DAY_NS + 1
 
     state = {
-        'format': 4, 'volas': volas.__version__, 'type': 'DataFrame',
+        'format': 5, 'volas': volas.__version__, 'type': 'DataFrame',
         'names': ['s', 'close'],
         'index': {'kind': 'datetime', 'name': None, 'labels': main_ts, 'tz': 'UTC'},
         'columns': [
@@ -563,7 +563,7 @@ else:
 arr = np.ones(15_000_000, dtype=np.int64)
 arr[0] = 2
 st = {
-    'format': 4, 'volas': volas.__version__, 'type': 'DataFrame', 'names': [],
+    'format': 5, 'volas': volas.__version__, 'type': 'DataFrame', 'names': [],
     'index': {'kind': 'int64', 'name': None, 'labels': arr},
     'columns': [], 'origin': 0, 'stale_by_write': False,
     'lead_rows': 0, 'lead': [], 'computed': [], 'time_frame': None, 'window': None,
@@ -573,7 +573,7 @@ run_expect(st, ValueError, 'duplicate labels')
         'unpickle_strided_int64_index': """
 arr = np.broadcast_to(np.array([1], dtype=np.int64), (25_000_000,))
 st = {
-    'format': 4, 'volas': volas.__version__, 'type': 'DataFrame', 'names': [],
+    'format': 5, 'volas': volas.__version__, 'type': 'DataFrame', 'names': [],
     'index': {'kind': 'int64', 'name': None, 'labels': arr},
     'columns': [], 'origin': 0, 'stale_by_write': False,
     'lead_rows': 0, 'lead': [], 'computed': [], 'time_frame': None, 'window': None,
@@ -610,7 +610,7 @@ class RepeatingStrSeq(collections.abc.Sequence):
         return tokens[i % 3]
 
 st = {
-    'format': 4, 'volas': volas.__version__, 'type': 'DataFrame', 'names': [],
+    'format': 5, 'volas': volas.__version__, 'type': 'DataFrame', 'names': [],
     'index': {'kind': 'str', 'name': None, 'labels': RepeatingStrSeq()},
     'columns': [], 'origin': 0, 'stale_by_write': False,
     'lead_rows': 0, 'lead': [], 'computed': [], 'time_frame': None, 'window': None,

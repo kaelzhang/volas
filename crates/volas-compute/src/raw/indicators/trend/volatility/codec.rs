@@ -1,0 +1,467 @@
+//! Live ATR and its observers, shared by batch evaluation and continuation.
+
+use super::{ATR_WORDS, Atr, atr_fold_with, atr_walk, band_value};
+use crate::pass::StateSink;
+use crate::raw::smoothing::{SmoothingCodec, SmoothingState, Wilder};
+use volas_numeric::algebra::midpoint;
+
+#[derive(Clone, Copy)]
+enum Projection {
+    Atr,
+    Natr,
+    Band(f64, bool),
+    Width(f64),
+    Trend(f64, bool),
+}
+
+#[derive(Clone, Copy)]
+pub struct VolatilityCodec {
+    atr_period: usize,
+    ema_period: usize,
+    projection: Projection,
+}
+
+#[derive(Clone, Copy)]
+enum Observer {
+    Range,
+    Channel(SmoothingState),
+    Trend(TrailingBands),
+}
+
+#[derive(Clone, Copy)]
+pub struct VolatilityState {
+    atr: Atr,
+    prior: f64,
+    observer: Observer,
+}
+
+#[derive(Clone, Copy)]
+struct TrailingBands {
+    direction: f64,
+    upper: f64,
+    lower: f64,
+}
+
+impl TrailingBands {
+    fn new(atr: Atr, mid: f64, mult: f64) -> Self {
+        Self {
+            direction: -1.0,
+            upper: band_value(atr, mid, mult),
+            lower: band_value(atr, mid, -mult),
+        }
+    }
+
+    fn advance(self, atr: Atr, mid: f64, mult: f64, prior: f64, close: f64) -> Self {
+        let upper = band_value(atr, mid, mult);
+        let lower = band_value(atr, mid, -mult);
+        let upper = if upper < self.upper || prior > self.upper { upper } else { self.upper };
+        let lower = if lower > self.lower || prior < self.lower { lower } else { self.lower };
+        let direction = if self.direction < 0.0 {
+            if close > upper { 1.0 } else { -1.0 }
+        } else if close < lower {
+            -1.0
+        } else {
+            1.0
+        };
+        Self { direction, upper, lower }
+    }
+
+    #[inline]
+    fn value(self, direction: bool) -> f64 {
+        if direction { self.direction } else if self.direction > 0.0 { self.lower } else { self.upper }
+    }
+}
+
+impl VolatilityCodec {
+    pub const MAX_BOUND_WORDS: usize = ATR_WORDS + 4 + 4;
+
+    pub fn atr(period: usize) -> Self {
+        Self { atr_period: period, ema_period: 0, projection: Projection::Atr }
+    }
+
+    pub fn natr(period: usize) -> Self {
+        Self { projection: Projection::Natr, ..Self::atr(period) }
+    }
+
+    pub fn keltner(ema_period: usize, atr_period: usize, mult: f64, upper: bool) -> Self {
+        Self { atr_period, ema_period, projection: Projection::Band(mult, upper) }
+    }
+
+    pub fn width(ema_period: usize, atr_period: usize, mult: f64) -> Self {
+        Self { atr_period, ema_period, projection: Projection::Width(mult) }
+    }
+
+    pub fn supertrend(period: usize, mult: f64, direction: bool) -> Self {
+        Self { projection: Projection::Trend(mult, direction), ..Self::atr(period) }
+    }
+
+    pub fn seed_rows(self) -> usize {
+        self.atr_period.saturating_add(1).max(self.ema_period)
+    }
+
+    fn channel(self) -> bool {
+        matches!(self.projection, Projection::Band(..) | Projection::Width(_))
+    }
+
+    fn valid(self) -> bool {
+        self.atr_period > 0 && (!self.channel() || self.ema_period > 0)
+    }
+
+    fn ema(self) -> SmoothingCodec {
+        SmoothingCodec::ema(self.ema_period)
+    }
+
+    fn word_len(self) -> usize {
+        ATR_WORDS + match self.projection {
+            Projection::Atr | Projection::Natr => 0,
+            Projection::Band(..) | Projection::Width(_) => SmoothingCodec::WORDS,
+            Projection::Trend(..) => 4,
+        }
+    }
+
+    fn needs_prior(self) -> bool {
+        !matches!(self.projection, Projection::Trend(..))
+    }
+
+    pub fn bound_words(self) -> usize {
+        self.word_len() + usize::from(self.needs_prior()) + self.binding().len()
+    }
+
+    fn binding(self) -> [f64; 4] {
+        let (tag, mult) = match self.projection {
+            Projection::Atr => (1.0, 0.0),
+            Projection::Natr => (2.0, 0.0),
+            Projection::Band(mult, true) => (3.0, mult),
+            Projection::Band(mult, false) => (4.0, mult),
+            Projection::Width(mult) => (5.0, mult),
+            Projection::Trend(mult, false) => (6.0, mult),
+            Projection::Trend(mult, true) => (7.0, mult),
+        };
+        [tag, self.atr_period as f64, self.ema_period as f64, mult]
+    }
+
+    pub fn same_binding(self, other: Self) -> bool {
+        self.binding().map(f64::to_bits) == other.binding().map(f64::to_bits)
+    }
+
+    pub fn pass<S: StateSink>(self, bars: [&[f64]; 3], bounded: bool, sink: &mut S) -> Vec<f64> {
+        if !aligned(bars) { return Vec::new(); }
+        let n = bars[2].len();
+        let Some(mut values) = sink.output(n, f64::NAN) else { return Vec::new(); };
+        let mut next = sink.next_end(self.seed_rows(), n);
+        let width = self.bound_words();
+        self.fold::<true>(bars, bounded, |i, state, value| {
+            values[i] = value;
+            if S::CAPTURE && i + 1 == next {
+                sink.record_sized(i, n, width, |words| self.snapshot_bound(state, words));
+                next = sink.next_end(i + 2, n);
+            }
+        });
+        values
+    }
+
+    pub fn capture(self, bars: [&[f64]; 3]) -> Option<VolatilityState> {
+        self.fold::<false>(bars, false, |_, _, _| {})
+    }
+
+    fn fold<const PROJECT: bool>(
+        self, bars @ [high, low, close]: [&[f64]; 3], bounded: bool,
+        mut emit: impl FnMut(usize, VolatilityState, f64),
+    ) -> Option<VolatilityState> {
+        if !aligned(bars) || !self.valid() || close.len() < self.seed_rows() { return None; }
+        let mut live = None;
+        let mut record = |i, atr, observer, value| {
+            let state = VolatilityState { atr, prior: close[i], observer };
+            live = Some(state);
+            emit(i, state, value);
+        };
+        match self.projection {
+            Projection::Atr => {
+                self.fold_atr(bars, bounded, |i, atr| {
+                    record(i, atr, Observer::Range, if PROJECT { atr.value() } else { 0.0 });
+                });
+            }
+            Projection::Natr => {
+                self.fold_atr(bars, bounded, |i, atr| {
+                    record(i, atr, Observer::Range, if PROJECT { atr.natr(close[i]) } else { 0.0 });
+                });
+            }
+            Projection::Band(mult, upper) => {
+                let mult = if upper { mult } else { -mult };
+                self.fold_channel(bars, bounded, |i, atr, ema| {
+                    record(i, atr, Observer::Channel(ema), if PROJECT { channel_band(atr, ema, mult) } else { 0.0 });
+                })?;
+            }
+            Projection::Width(mult) => {
+                self.fold_channel(bars, bounded, |i, atr, ema| {
+                    record(i, atr, Observer::Channel(ema), if PROJECT { atr.kcw(ema.scaled(), mult) } else { 0.0 });
+                })?;
+            }
+            Projection::Trend(mult, direction) => {
+                let mut trailing: Option<(TrailingBands, f64)> = None;
+                self.fold_atr(bars, bounded, |i, atr| {
+                    let mid = midpoint(high[i], low[i]);
+                    let bands = match trailing {
+                        Some((previous, prior)) => previous.advance(atr, mid, mult, prior, close[i]),
+                        None => TrailingBands::new(atr, mid, mult),
+                    };
+                    trailing = Some((bands, close[i]));
+                    record(i, atr, Observer::Trend(bands), if PROJECT { bands.value(direction) } else { 0.0 });
+                });
+            }
+        }
+        live
+    }
+
+    #[inline]
+    fn fold_atr(
+        self, [high, low, close]: [&[f64]; 3], bounded: bool, emit: impl FnMut(usize, Atr),
+    ) {
+        if bounded {
+            atr_fold_with::<true>(high, low, close, self.atr_period, emit);
+        } else {
+            atr_fold_with::<false>(high, low, close, self.atr_period, emit);
+        }
+    }
+
+    #[inline]
+    fn fold_channel(
+        self, bars @ [_, _, close]: [&[f64]; 3], bounded: bool,
+        mut emit: impl FnMut(usize, Atr, SmoothingState),
+    ) -> Option<()> {
+        let codec = self.ema();
+        let (mut end, mut ema) = codec.start(close)?;
+        self.fold_atr(bars, bounded, |i, atr| {
+            if i < end { return; }
+            for &price in &close[end + 1..=i] {
+                codec.advance(&mut ema, price);
+            }
+            end = i;
+            emit(i, atr, ema);
+        });
+        Some(())
+    }
+
+    fn observe(self, state: &mut VolatilityState, atr: Atr, [high, low, close]: [f64; 3]) -> f64 {
+        let value = match (self.projection, &mut state.observer) {
+            (Projection::Atr, Observer::Range) => atr.value(),
+            (Projection::Natr, Observer::Range) => atr.natr(close),
+            (Projection::Band(mult, upper), Observer::Channel(ema)) => {
+                self.ema().advance(ema, close);
+                channel_band(atr, *ema, if upper { mult } else { -mult })
+            }
+            (Projection::Width(mult), Observer::Channel(ema)) => {
+                self.ema().advance(ema, close);
+                atr.kcw(ema.scaled(), mult)
+            }
+            (Projection::Trend(mult, direction), Observer::Trend(bands)) => {
+                *bands = bands.advance(atr, midpoint(high, low), mult, state.prior, close);
+                bands.value(direction)
+            }
+            _ => unreachable!("the codec owns the observer"),
+        };
+        state.atr = atr;
+        state.prior = close;
+        value
+    }
+
+    pub fn advance(self, state: &mut VolatilityState, row: [f64; 3]) -> f64 {
+        let atr = state.atr.step(Wilder::new(self.atr_period), [row[0], row[1], state.prior]);
+        self.observe(state, atr, row)
+    }
+
+    pub fn advance_block(self, state: &mut VolatilityState, bars: [&[f64]; 3], sink: &mut [f64]) {
+        let prior = state.prior;
+        self.advance_rows(state, bars, prior, |i, value| sink[i] = value);
+    }
+
+    fn advance_rows(
+        self, state: &mut VolatilityState, bars @ [high, low, close]: [&[f64]; 3], prior: f64,
+        mut emit: impl FnMut(usize, f64),
+    ) {
+        let Some(&last) = close.last() else { return; };
+        state.atr = match (self.projection, &mut state.observer) {
+            (Projection::Atr, Observer::Range) => {
+                self.walk_atr(bars, prior, state.atr, |i, atr| emit(i, atr.value()))
+            }
+            (Projection::Natr, Observer::Range) => {
+                self.walk_atr(bars, prior, state.atr, |i, atr| emit(i, atr.natr(close[i])))
+            }
+            (Projection::Band(mult, upper), Observer::Channel(ema)) => {
+                let codec = self.ema();
+                let mult = if upper { mult } else { -mult };
+                self.walk_atr(bars, prior, state.atr, |i, atr| {
+                    codec.advance(ema, close[i]);
+                    emit(i, channel_band(atr, *ema, mult));
+                })
+            }
+            (Projection::Width(mult), Observer::Channel(ema)) => {
+                let codec = self.ema();
+                self.walk_atr(bars, prior, state.atr, |i, atr| {
+                    codec.advance(ema, close[i]);
+                    emit(i, atr.kcw(ema.scaled(), mult));
+                })
+            }
+            (Projection::Trend(mult, direction), Observer::Trend(bands)) => {
+                let mut before = state.prior;
+                self.walk_atr(bars, prior, state.atr, |i, atr| {
+                    *bands = bands.advance(atr, midpoint(high[i], low[i]), mult, before, close[i]);
+                    before = close[i];
+                    emit(i, bands.value(direction));
+                })
+            }
+            _ => unreachable!("the codec owns the observer"),
+        };
+        state.prior = last;
+    }
+
+    #[inline]
+    fn walk_atr(
+        self, bars @ [high, low, _]: [&[f64]; 3], prior: f64, initial: Atr,
+        mut emit: impl FnMut(usize, Atr),
+    ) -> Atr {
+        let average = Wilder::new(self.atr_period);
+        let atr = initial.step(average, [high[0], low[0], prior]);
+        emit(0, atr);
+        atr_walk::<false>(bars, 1, average, atr, emit)
+    }
+
+    pub fn restore_bound(self, words: &[f64]) -> Option<VolatilityState> {
+        let (activity, binding) = words.split_at_checked(self.bound_words() - self.binding().len())?;
+        if binding.len() != self.binding().len()
+            || !binding.iter().zip(self.binding()).all(|(a, b)| a.to_bits() == b.to_bits())
+            || !self.valid()
+        {
+            return None;
+        }
+        let (payload, prior) = activity.split_at(self.word_len());
+        let prior = prior.first().copied().unwrap_or(0.0);
+        prior.is_finite().then(|| self.decode::<true>(payload, prior)).flatten()
+    }
+
+    pub fn snapshot_bound(self, state: VolatilityState, words: &mut Vec<f64>) {
+        let start = words.len();
+        words.resize(start + self.bound_words(), 0.0);
+        self.write_bound(state, &mut words[start..]);
+    }
+
+    pub fn write_bound(self, state: VolatilityState, words: &mut [f64]) -> bool {
+        if words.len() != self.bound_words() { return false; }
+        let (payload, tail) = words.split_at_mut(self.word_len());
+        self.encode(state, payload);
+        let binding = if self.needs_prior() {
+            tail[0] = state.prior;
+            &mut tail[1..]
+        } else {
+            tail
+        };
+        binding.copy_from_slice(&self.binding());
+        true
+    }
+
+    pub(in crate::raw::indicators) fn decode<const COMPLETE: bool>(self, words: &[f64], prior: f64) -> Option<VolatilityState> {
+        if words.len() != self.word_len() { return None; }
+        let (atr, observer, prior) = match self.projection {
+            Projection::Atr | Projection::Natr => (words, Observer::Range, prior),
+            Projection::Band(..) | Projection::Width(_) => {
+                let (atr, ema) = if matches!(self.projection, Projection::Band(..)) {
+                    let (ema, atr) = words.split_at(SmoothingCodec::WORDS);
+                    (atr, ema)
+                } else {
+                    words.split_at(ATR_WORDS)
+                };
+                let ema = self.ema().restore::<COMPLETE>(ema)?;
+                (atr, Observer::Channel(ema), prior)
+            }
+            Projection::Trend(..) => {
+                let [direction, upper, lower, close, ..] = *words else { return None; };
+                if !matches!(direction, -1.0 | 1.0)
+                    || (COMPLETE && (upper.is_nan() || lower.is_nan() || !close.is_finite()))
+                {
+                    return None;
+                }
+                (&words[4..], Observer::Trend(TrailingBands { direction, upper, lower }), close)
+            }
+        };
+        Some(VolatilityState { atr: Atr::from_state_in::<COMPLETE>(atr)?, prior, observer })
+    }
+
+    fn encode(self, state: VolatilityState, words: &mut [f64]) {
+        let atr = match state.observer {
+            Observer::Range => words,
+            Observer::Channel(ema) => {
+                let (atr, ema_words) = if matches!(self.projection, Projection::Band(..)) {
+                    let (ema_words, atr) = words.split_at_mut(SmoothingCodec::WORDS);
+                    (atr, ema_words)
+                } else {
+                    words.split_at_mut(ATR_WORDS)
+                };
+                ema.write_snapshot(ema_words);
+                atr
+            }
+            Observer::Trend(bands) => {
+                words[..4].copy_from_slice(&[bands.direction, bands.upper, bands.lower, state.prior]);
+                &mut words[4..]
+            }
+        };
+        atr.copy_from_slice(&state.atr.words());
+    }
+
+    pub(in crate::raw::indicators) fn raw_state(self, bars: [&[f64]; 3]) -> Option<Vec<f64>> {
+        let live = self.capture(bars)?;
+        Some(self.raw_snapshot(live))
+    }
+
+    fn raw_snapshot(self, state: VolatilityState) -> Vec<f64> {
+        let mut words = vec![0.0; self.word_len()];
+        self.encode(state, &mut words);
+        words
+    }
+
+    pub(in crate::raw::indicators) fn raw_resume(
+        self, bars: [&[f64]; 3], from: usize, words: &[f64], out: &mut Vec<f64>,
+    ) -> Option<Vec<f64>> {
+        if !aligned(bars) || !self.valid() || from == 0 || from > bars[2].len() { return None; }
+        let prior = bars[2][from - 1];
+        let mut live = self.decode::<false>(words, prior)?;
+        out.reserve(bars[2].len() - from);
+        self.advance_rows(&mut live, bars.map(|values| &values[from..]), prior, |_, value| out.push(value));
+        Some(self.raw_snapshot(live))
+    }
+
+    pub(in crate::raw::indicators) fn raw_step(
+        self, [high, low, close]: [&[f64]; 3], row: usize, words: &[f64], next: &mut [f64],
+    ) -> Option<f64> {
+        if !self.valid() || row == 0 || row >= close.len() || !aligned([high, low, close])
+            || next.len() != self.word_len()
+        {
+            return None;
+        }
+        let prior = close[row - 1];
+        let mut live = self.decode::<false>(words, prior)?;
+        let atr = live.atr.step(Wilder::new(self.atr_period), [high[row], low[row], prior]);
+        let value = self.observe(&mut live, atr, [high[row], low[row], close[row]]);
+        self.encode(live, next);
+        Some(value)
+    }
+}
+
+#[inline]
+fn channel_band(atr: Atr, ema: SmoothingState, multiplier: f64) -> f64 {
+    if ema.scaled().scale().is_plain() {
+        band_value(atr, ema.value(), multiplier)
+    } else {
+        channel_band_scaled(atr, ema, multiplier)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn channel_band_scaled(atr: Atr, ema: SmoothingState, multiplier: f64) -> f64 {
+    let [mid] = ema.scaled().wide_values();
+    (mid + atr.wide() * volas_numeric::wide::Wide::of(multiplier)).value()
+}
+
+fn aligned([high, low, close]: [&[f64]; 3]) -> bool {
+    high.len() == close.len() && low.len() == close.len()
+}

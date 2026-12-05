@@ -106,6 +106,11 @@ pub(crate) fn resume_into(
         return Ok(None);
     }
     let bc = bound(cmd);
+    if let Some(super::recurrence::Codec::Volatility(codec)) = super::recurrence::codec(bc.name, bc.sub, bc.args) {
+        let state = continued!(super::state::Node::read(prev_state));
+        let required = state.unseeded_rows().unwrap_or(codec.seed_rows());
+        if !super::recurrence::enough_rows(df.origin(), from_row, since, required) { return Ok(None); }
+    }
     let start = window_start(node, cmd, from_row);
     let storage = df.storage().is_none().then(|| {
         super::plan::DirectiveExecPlan::resume_storage_for(df, node, end - start, prev_state, 0)
@@ -176,8 +181,8 @@ pub(super) fn resume_rows(
     resident: u128,
 ) -> Result<Option<Vec<f64>>> {
     let (name, sub, args) = (cmd.name, cmd.sub, cmd.args);
-    if let Some(codec) = super::smoothing::codec(name, sub, args) {
-        return super::smoothing::resume(codec, ops, from_row, prev_state, out, resident);
+    if let Some(codec) = super::recurrence::codec(name, sub, args) {
+        return codec.resume(ops, from_row, prev_state, out, resident);
     }
     let close = || ops.f64(0, "close");
     Ok(match (name, sub) {
@@ -270,31 +275,6 @@ pub(super) fn resume_rows(
             Some(st)
         }
 
-        // Width continues both stages before rounding them to price units.
-        ("kcw", _) => {
-            let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
-            let low = continued!(super::propagate_memory(ops.f64(1, "low"))?);
-            let close = continued!(super::propagate_memory(ops.f64(2, "close"))?);
-            ind::kcw_resume(&close, &high, &low, arg_usize(args, 0), arg_usize(args, 1),
-                            arg_f64(args, 2), from_row, prev_state, out)
-        }
-        ("keltner", Some(sub)) => {
-            let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
-            let low = continued!(super::propagate_memory(ops.f64(1, "low"))?);
-            let close = continued!(super::propagate_memory(ops.f64(2, "close"))?);
-            ind::keltner_band_resume(
-                &close,
-                &high,
-                &low,
-                arg_usize(args, 0),
-                arg_usize(args, 1),
-                arg_f64(args, 2),
-                sub == "upper",
-                from_row,
-                prev_state,
-                out,
-            )
-        }
 
         // Group B cumulative family (volas-exclusive): resume the running line.
         ("wad", _) => {
@@ -316,22 +296,6 @@ pub(super) fn resume_rows(
                 arg_f64(args, 0),
                 from_row,
                 continued!(shape(prev_state)),
-                out,
-            )
-        }
-        ("supertrend", sub) => {
-            let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
-            let low = continued!(super::propagate_memory(ops.f64(1, "low"))?);
-            let close = continued!(super::propagate_memory(ops.f64(2, "close"))?);
-            ind::supertrend_resume(
-                &high,
-                &low,
-                &close,
-                arg_usize(args, 0),
-                arg_f64(args, 1),
-                sub == Some("direction"),
-                from_row,
-                prev_state,
                 out,
             )
         }
@@ -475,34 +439,6 @@ pub(super) fn resume_rows(
         ("cmo", _) => {
             ind::cmo_resume(
                 &continued!(super::propagate_memory(close())?),
-                arg_usize(args, 0),
-                from_row,
-                prev_state,
-                out,
-            )
-        }
-        ("atr", _) => {
-            let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
-            let low = continued!(super::propagate_memory(ops.f64(1, "low"))?);
-            let close = continued!(super::propagate_memory(ops.f64(2, "close"))?);
-            ind::atr_resume(
-                &high,
-                &low,
-                &close,
-                arg_usize(args, 0),
-                from_row,
-                prev_state,
-                out,
-            )
-        }
-        ("natr", _) => {
-            let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
-            let low = continued!(super::propagate_memory(ops.f64(1, "low"))?);
-            let close = continued!(super::propagate_memory(ops.f64(2, "close"))?);
-            ind::natr_resume(
-                &high,
-                &low,
-                &close,
                 arg_usize(args, 0),
                 from_row,
                 prev_state,

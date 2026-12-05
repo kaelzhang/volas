@@ -418,9 +418,11 @@ every magnitude a float holds, on every path:
     exceeds float64, Wilder smoothing keeps the scaled value until it fits again.
     ATR keeps decaying values in binary units through subnormal seed and update
     arithmetic. NATR, Keltner bands, Keltner width and Supertrend read the
-    carried ATR before rounding.
-    Keltner width also defers overflow of twice its finite multiplier until
-    after the ratio is formed;
+    carried ATR before rounding. The Keltner rails and width use the same
+    active EMA as the middle line. Each rail rounds after combining its EMA
+    and scaled ATR. A width can stay finite after both activity values round
+    to zero in their own output columns. Keltner width also defers overflow
+    of twice its finite multiplier until after the ratio is formed;
   - the directional family (`plus_dm`, `minus_dm`, `plus_di`, `minus_di`, DX,
     ADX and ADXR) carries overflowing directional movements and true-range sums
     through Wilder smoothing. Mass Index keeps both EMA stages in a common

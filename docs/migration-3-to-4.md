@@ -496,17 +496,19 @@ and missing-input rules.
   naming both versions, the cached columns and the `df.drop([...], axis=1)` remedy.
   Keep the original history if you need to rebuild the same indicators.
   See [Copying and pickling](dataframe-api.md#copying-and-pickling).
-- Pickle wire format 4 stores the live EMA and SMMA significands and their
+- Pickle wire format 5 stores the live EMA and SMMA significands and their
   binary scales, including the EMA choice of `ma`, the Keltner middle line
   and EFI's force average.
-  The binary scale occupies two 32-bit words.
+  The binary scale occupies two 32-bit words. ATR, NATR, Keltner rails and
+  width, and Supertrend snapshots also record their exact indicator parameters
+  and the prior close used by true range.
   Load older pickles with the version that wrote them and export the source
   columns before upgrading. The new reader raises `ValueError` for older formats.
 - A pickled state is read like any other NumPy input: its arrays may arrive at any
   alignment or stride (protocol 5 buffers delivered at an odd offset by a transport)
   and bool bytes count by value. An array of the wrong dtype, a validity array whose
   length differs from the values, or a validity array on a float64, float32 or
-  datetime column raises `ValueError` ("not a volas pickle of format 4: …").
+  datetime column raises `ValueError` ("not a volas pickle of format 5: …").
 - Before: a pickled continuation was trusted when read back, so an altered state
   could abort the process (a stage period sized an allocation), panic later
   (`PanicException`) or be kept. Now: each carried state, checkpoint, the rows before
@@ -526,7 +528,7 @@ and missing-input rules.
   its margin is smaller than a cached column needs, it declares an uncached column
   or it holds rows at or past its drop bound (`the window state is not the frame's
   own: …`). For a cached dtype mismatch, the error is
-  `not a volas pickle of format 4: the cached column "…" holds X values, not the Y values its directive computes`.
+  `not a volas pickle of format 5: the cached column "…" holds X values, not the Y values its directive computes`.
   `pickle.dumps()` also raises this `ValueError` if a cached column has an
   inconsistent dtype. Rebuild from the original rows and re-pickle.
 

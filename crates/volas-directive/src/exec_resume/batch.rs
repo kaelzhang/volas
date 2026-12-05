@@ -28,9 +28,9 @@ pub(super) fn recursive_pass(df: Frame<'_>, cmd: &BoundCommand, marks: &[usize],
     }
     let complete = Operands::over(operand_frame.with_resident(rows.allocated_bytes()), cmd.series, 0, views);
     if complete.len() < 2 { return Ok(None); }
-    let seed = super::smoothing::codec(cmd.name, cmd.sub, cmd.args).map_or_else(
+    let seed = super::recurrence::codec(cmd.name, cmd.sub, cmd.args).map_or_else(
         || crate::lookback::warm_span(cmd.spec.lookback_of(cmd.args)) / 2,
-        |codec| codec.layout().seed_rows,
+        |codec| codec.seed_rows(),
     );
     let first = if periodic { marks.partition_point(|&end| rows.before(end) < seed) } else { 0 };
     let marks = &marks[first..];
@@ -81,11 +81,22 @@ pub(super) fn compute(
     let p = |i| arg_usize(cmd.args, i);
     let close = || ops.f64(0, "close");
     let origin = ops.origin();
-    if let Some(codec) = super::smoothing::codec(cmd.name, cmd.sub, cmd.args) {
-        let prices = close()?;
-        return KernelPass::try_run_in(marks, planned_words, ops.frame().with_resident(size_of_val(marks) as u128).storage(), |s| {
-            codec.bound_pass(&prices, s)
-        });
+    if let Some(codec) = super::recurrence::codec(cmd.name, cmd.sub, cmd.args) {
+        use super::recurrence::Codec;
+        let storage = ops.frame().with_resident(size_of_val(marks) as u128).storage();
+        return match codec {
+            Codec::Smoothing(codec) => {
+                let prices = close()?;
+                KernelPass::try_run_in(marks, planned_words, storage, |s| codec.bound_pass(&prices, s))
+            }
+            Codec::Volatility(codec) => {
+                let bars = super::recurrence::bars(ops)?;
+                let bounded = cmd.name == "atr" && ops.all_bounded();
+                KernelPass::try_run_in(marks, planned_words, storage, |s| {
+                    codec.pass(bars.each_ref().map(std::borrow::Cow::as_ref), bounded, s)
+                })
+            }
+        };
     }
     match (cmd.name, cmd.sub) {
         ("rocr100", _) => {

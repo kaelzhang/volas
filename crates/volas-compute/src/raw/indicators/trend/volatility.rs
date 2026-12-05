@@ -40,17 +40,6 @@ pub(crate) fn tr_at_aligned(high: &[f64], low: &[f64], close: &[f64], i: usize) 
 /// ATR's fixed seed and recurrence, shared by the full output and state capture.
 /// Input missing rows are removed by the public wrapper; a NaN *computed* by TR is
 /// part of the seed, not a missing price bar. Period 1 is TR itself (`ta_ATR.c`).
-pub(crate) fn atr_fold(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    period: usize,
-    row: impl FnMut(usize, Atr),
-) -> Option<Atr> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
-    atr_fold_with::<false>(high, low, close, period, row)
-}
-
 fn atr_fold_with<const BOUNDED: bool>(
     high: &[f64], low: &[f64], close: &[f64], period: usize, mut row: impl FnMut(usize, Atr),
 ) -> Option<Atr> {
@@ -142,29 +131,14 @@ fn atr_decay_span(
 /// the directive's dispatch arm it compiles to a slower loop.
 #[inline(never)]
 pub fn atr(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
-    atr_project(high, low, close, period, |_, value| value.value())
+    VolatilityCodec::atr(period).pass([high, low, close], false, &mut ())
 }
 
 /// ATR with a caller's proof that every price is inside the input magnitude limit.
 #[doc(hidden)]
 #[inline(never)]
 pub fn atr_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool) -> Vec<f64> {
-    if !bounded {
-        return atr(high, low, close, period);
-    }
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
-    // Even a usize-sized sum of differences of bounded prices fits in f64.
-    let mut out = vec![f64::NAN; high.len()];
-    atr_fold_with::<true>(high, low, close, period, |i, value| out[i] = value.value());
-    out
-}
-
-/// Publish an ATR-derived line before the ATR itself is rounded to infinity.
-fn atr_project(high: &[f64], low: &[f64], close: &[f64], period: usize, read: impl Fn(usize, Atr) -> f64) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
-    let mut out = vec![f64::NAN; high.len()];
-    atr_fold(high, low, close, period, |i, value| out[i] = read(i, value));
-    out
+    VolatilityCodec::atr(period).pass([high, low, close], bounded, &mut ())
 }
 
 #[cold]
@@ -310,7 +284,9 @@ fn tr_lowered(reads: [f64; 3]) -> f64 {
     missing::term(&reads, tr_value(reads.map(lower)))
 }
 
+mod codec;
 mod ratios;
+pub use codec::{VolatilityCodec, VolatilityState};
 pub use ratios::*;
 
 /// One row's NATR from its ATR and close: `ATR/close · 100`, and 0 where the close is
@@ -326,91 +302,25 @@ pub fn natr_value(atr: f64, close: f64) -> f64 {
     }
 }
 
-// --- ATR / NATR state-carry (additive; the full-recompute fallback stays correct) ---
-//
-// ATR is the SMA-seeded Wilder *average* of True Range, and NATR rescales it by price.
-// The carried state is the running ATR and its scale. `tr` at bar `i` reads the prior
-// close, so a resume reads only `high/low/close[from-1..]`; the steady-state step is the
-// exact Wilder step of [`smoothing::Wilder`]. A resume at `from == 0` (no prior bar)
-// returns `None` and falls back. `*_final_state` returns `None` before ATR seeds (the
-// column is all-NaN), so the caller keeps the correct fallback.
-
-/// Final ATR continuation words after a full [`atr`] compute, or `None` if ATR never seeds:
-/// the full kernel's own fixed seed and recurrence ([`atr_fold`]). An arithmetic NaN
-/// is still a seeded state, and period 1 carries the last TR even when it is NaN.
-pub fn atr_final_state(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    period: usize,
-) -> Option<Vec<f64>> {
-    if high.len() != low.len() || high.len() != close.len() { return None; }
-    Some(atr_fold(high, low, close, period, |_, _| {})?.words().to_vec())
+/// Capture ATR after it has seeded.
+pub fn atr_final_state(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Option<Vec<f64>> {
+    VolatilityCodec::atr(period).raw_state([high, low, close])
 }
 
-/// Resume [`atr`] from `state = [atr_{from-1}, scale_lo, scale_hi]` over rows `[from, n)`. `None` at
-/// `from == 0`. Reads only `high/low/close[from-1..]`.
-/// Appends rows `[from, n)` to `out` and returns the carried state.
+/// Restore the ATR snapshot and append its values over `[from, n)`.
 pub fn atr_resume(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    period: usize,
-    from: usize,
-    state: &[f64],
-    out: &mut Vec<f64>,
+    high: &[f64], low: &[f64], close: &[f64], period: usize,
+    from: usize, state: &[f64], out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    atr_resume_project([high, low, close], period, from, state, out, |_, atr| atr.value())
+    VolatilityCodec::atr(period).raw_resume([high, low, close], from, state, out)
 }
 
-/// Continue the underlying ATR and project each new row before rounding it.
-pub(crate) fn atr_resume_project(
-    [high, low, close]: [&[f64]; 3],
-    period: usize,
-    from: usize,
-    state: &[f64],
-    out: &mut Vec<f64>,
-    mut read: impl FnMut(usize, Atr) -> f64,
-) -> Option<Vec<f64>> {
-    if period == 0 || from == 0 || from > high.len() || high.len() != low.len() || high.len() != close.len() {
-        return None;
-    }
-    let n = high.len();
-    let average = smoothing::Wilder::new(period);
-    let atr = Atr::from_state_in::<false>(state)?;
-    out.reserve(n.saturating_sub(from));
-    let atr = atr_walk::<false>([high, low, close], from, average, atr, |row, value| out.push(read(row, value)));
-    Some(atr.words().to_vec())
-}
-
-/// Scalar single-row twin of [`atr_resume`]: the Wilder ATR at `row` continued from
-/// `state = [atr_{row-1}, scale_lo, scale_hi]`, with the state as of `row` (`[atr_row, scale_lo, scale_hi]`) written into `next`
-/// — no allocation. Used by the single-bar append / live forming-row refresh.
-/// Bit-identical to `atr_resume` (the same step). `None` at `row == 0`, empty
-/// `state`, `next` with a length other than three words, or `row` out of range.
+/// Restore the ATR snapshot, advance one row, and write the next snapshot.
 pub fn atr_resume_one(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    period: usize,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
+    high: &[f64], low: &[f64], close: &[f64], period: usize,
+    row: usize, state: &[f64], next: &mut [f64],
 ) -> Option<f64> {
-    Some(atr_resume_at([high, low, close], period, row, state, next)?.value())
-}
-
-/// Scalar continuation for projections that need the ATR's carried scale.
-pub(crate) fn atr_resume_at(
-    [high, low, close]: [&[f64]; 3], period: usize, row: usize, state: &[f64], next: &mut [f64],
-) -> Option<Atr> {
-    if period == 0 || row == 0 || row >= high.len() || high.len() != low.len() || high.len() != close.len() {
-        return None;
-    }
-    let next: &mut [f64; ATR_WORDS] = next.try_into().ok()?;
-    let atr = Atr::from_state_in::<false>(state)?.step(smoothing::Wilder::new(period), [high[row], low[row], close[row - 1]]);
-    *next = atr.words();
-    Some(atr)
+    VolatilityCodec::atr(period).raw_step([high, low, close], row, state, next)
 }
 
 /// TR over prices already admitted as finite, retaining the original comparison loop.
@@ -473,9 +383,7 @@ pub fn keltner_band(
     mult: f64,
     upper: bool,
 ) -> Vec<f64> {
-    let ema = super::ema(close, ema_period);
-    let multiplier = if upper { mult } else { -mult };
-    atr_project(high, low, close, atr_period, |i, atr| band_value(atr, ema[i], multiplier))
+    VolatilityCodec::keltner(ema_period, atr_period, mult, upper).pass([high, low, close], false, &mut ())
 }
 
 /// Keltner Channel Width from the row's EMA and ATR.
@@ -495,7 +403,19 @@ fn kcw_value_wide(ema: f64, atr: f64, mult: f64) -> f64 {
 }
 
 #[inline]
-pub(crate) fn band_value(atr: Atr, ema: f64, multiplier: f64) -> f64 {
+fn band_value(atr: Atr, ema: f64, multiplier: f64) -> f64 {
+    if atr.scale().is_plain() {
+        let band = ema + multiplier * atr.stored();
+        if band.is_finite() {
+            return band;
+        }
+    }
+    band_value_scaled(atr, ema, multiplier)
+}
+
+#[cold]
+#[inline(never)]
+fn band_value_scaled(atr: Atr, ema: f64, multiplier: f64) -> f64 {
     let scale = atr.scale();
     if scale.exponent() > 0 {
         let width = atr.wide() * Wide::of(multiplier);
@@ -524,9 +444,7 @@ pub fn keltner_band_final_state(
     ema_period: usize,
     atr_period: usize,
 ) -> Option<Vec<f64>> {
-    let mut state = super::ema_final_state(close, ema_period)?;
-    state.extend(atr_final_state(high, low, close, atr_period)?);
-    Some(state)
+    VolatilityCodec::keltner(ema_period, atr_period, 0.0, true).raw_state([high, low, close])
 }
 
 /// Resume a Keltner band over `[from, n)` by composing the EMA and ATR resumes — bit-identical
@@ -546,38 +464,12 @@ pub fn keltner_band_resume(
     state: &[f64],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    let multiplier = if upper { mult } else { -mult };
-    keltner_resume([high, low, close], [ema_period, atr_period], from, state, out,
-                   |atr, ema| band_value(atr, ema, multiplier))
+    VolatilityCodec::keltner(ema_period, atr_period, mult, upper)
+        .raw_resume([high, low, close], from, state, out)
 }
 
 /// Width of a checkpoint containing both scaled Keltner recurrences.
 pub const KELTNER_BAND_WORDS: usize = super::SmoothingCodec::WORDS + ATR_WORDS;
-
-fn read_keltner_state<const COMPLETE: bool>(state: &[f64]) -> Option<(super::SmoothingState, Atr)> {
-    let (ema, atr) = state.split_at_checked(super::SmoothingCodec::WORDS)?;
-    let ema = super::SmoothingCodec::ema(1).restore::<COMPLETE>(ema)?;
-    Some((ema, Atr::from_state_in::<COMPLETE>(atr)?))
-}
-
-fn keltner_resume(
-    [high, low, close]: [&[f64]; 3], [ema_period, atr_period]: [usize; 2], from: usize,
-    state: &[f64], out: &mut Vec<f64>, read: impl Fn(Atr, f64) -> f64,
-) -> Option<Vec<f64>> {
-    read_keltner_state::<false>(state)?;
-    if ema_period == 0 || atr_period == 0 || from == 0 || from > close.len()
-        || high.len() != close.len() || low.len() != close.len()
-    {
-        return None;
-    }
-    let mut ema_rows = Vec::new();
-    let (ema, atr) = state.split_at(super::SmoothingCodec::WORDS);
-    let mut e_state = super::ema_resume(close, ema_period, from, ema, &mut ema_rows)?;
-    let a_state = atr_resume_project([high, low, close], atr_period, from, atr, out,
-                                     |row, atr| read(atr, ema_rows[row - from]))?;
-    e_state.extend(a_state);
-    Some(e_state)
-}
 
 /// Scalar single-row twin of [`keltner_band_resume`]: the Keltner band at `row` =
 /// `EMA(close)_{row} + sign·mult·ATR_{row}`, composed from the EMA and ATR scalar
@@ -596,33 +488,18 @@ pub fn keltner_band_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    let multiplier = if upper { mult } else { -mult };
-    keltner_resume_at([high, low, close], [ema_period, atr_period], row, state, next,
-                      |atr, ema| band_value(atr, ema, multiplier))
-}
-
-fn keltner_resume_at(
-    bars: [&[f64]; 3], [ema_period, atr_period]: [usize; 2], row: usize,
-    state: &[f64], next: &mut [f64], read: impl Fn(Atr, f64) -> f64,
-) -> Option<f64> {
-    if ema_period == 0 || read_keltner_state::<false>(state).is_none() || next.len() != KELTNER_BAND_WORDS {
-        return None;
-    }
-    let (ne, na) = next.split_at_mut(super::SmoothingCodec::WORDS);
-    let (ema, atr) = state.split_at(super::SmoothingCodec::WORDS);
-    let atr = atr_resume_at(bars, atr_period, row, atr, na)?;
-    let ema = super::ema_resume_one(bars[2], ema_period, row, ema, ne)?;
-    Some(read(atr, ema))
+    VolatilityCodec::keltner(ema_period, atr_period, mult, upper)
+        .raw_step([high, low, close], row, state, next)
 }
 
 #[doc(hidden)]
 pub fn atr_state_admits(state: &[f64]) -> bool {
-    Atr::from_state_in::<true>(state).is_some()
+    VolatilityCodec::atr(1).decode::<true>(state, 0.0).is_some()
 }
 
 #[doc(hidden)]
 pub fn keltner_band_state_admits(state: &[f64]) -> bool {
-    read_keltner_state::<true>(state).is_some()
+    VolatilityCodec::keltner(1, 1, 0.0, true).decode::<true>(state, 0.0).is_some()
 }
 
 #[cfg(test)]

@@ -185,21 +185,21 @@ impl PyDataFrame {
             // the state as of it; the last two states are kept. Passing the row the next
             // drop of a bounded frame's head keeps, it leaves the checkpoint there.
             let pending = self.pending_row(name, node, reach, vr);
-            let smoothing = volas_directive::exec::uses_smoothing_cache(node);
-            if smoothing && height - vr > 1
-                && self.resume_smoothing(name, node, (vr, height, since, held), pending)?
+            let live_recurrence = volas_directive::exec::uses_resume_cache(node);
+            if live_recurrence && height - vr > 1
+                && self.resume_cached(name, node, (vr, height, since, held), pending)?
             {
                 return Ok(());
             }
             let mut row = vr;
             while row < height {
-                if smoothing && pending == Some(origin + row)
-                    && self.resume_smoothing(name, node, (row, row + 1, since, held), pending)?
+                if live_recurrence && pending == Some(origin + row)
+                    && self.resume_cached(name, node, (row, row + 1, since, held), pending)?
                 {
                     row += 1;
                     continue;
                 }
-                let value = self.resume_smoothing_or_step(name, node, (row, since), None, smoothing)?;
+                let value = self.resume_cached_or_step(name, node, (row, since), None, live_recurrence)?;
                 let Some(_) = value else { break };
                 if pending == Some(self.inner.origin() + row) {
                     self.keep_pending(name, node, row + 1, held)?;
@@ -316,9 +316,9 @@ impl PyDataFrame {
         let off = led.height() - height;
         let mut row = vr;
         if warm && vr + off >= node.resume_inputs() && self.inner.computed_resume_buffer(name).is_some() {
-            let smoothing = volas_directive::exec::uses_smoothing_cache(node);
+            let live_recurrence = volas_directive::exec::uses_resume_cache(node);
             while row < height {
-                let value = self.resume_smoothing_or_step(name, node, (row + off, since), Some(led), smoothing)?;
+                let value = self.resume_cached_or_step(name, node, (row + off, since), Some(led), live_recurrence)?;
                 let Some(_) = value else { break };
                 row += 1;
             }
@@ -383,17 +383,17 @@ impl PyDataFrame {
             .map_err(pyerr)
     }
 
-    fn resume_smoothing_or_step(
+    fn resume_cached_or_step(
         &mut self,
         name: &str,
         node: &Ast,
         position: (usize, usize),
         led: Option<&DataFrame>,
-        smoothing: bool,
+        live_recurrence: bool,
     ) -> PyResult<Option<f64>> {
-        if smoothing {
+        if live_recurrence {
             let value = self.inner.resume_computed(name, |live, prev, next, undo| {
-                volas_directive::exec::step_smoothing_cache(led.unwrap_or(live), node, position, prev, next, undo)
+                volas_directive::exec::step_resume_cache(led.unwrap_or(live), node, position, prev, next, undo)
             }).map_err(pyerr)?;
             if value.is_some() {
                 return Ok(value);
@@ -437,20 +437,20 @@ impl PyDataFrame {
         Ok(())
     }
 
-    /// Advance a block using one live recursive average, then publish its pre-admitted endpoints.
-    fn resume_smoothing(
+    /// Advance a block using one live recurrence, then publish its pre-admitted endpoints.
+    fn resume_cached(
         &mut self,
         name: &str,
         node: &Ast,
         (from, height, since, whole): (usize, usize, usize, bool),
         pending: Option<usize>,
     ) -> PyResult<bool> {
-        use volas_directive::exec::{checkpoint, resume_smoothing_cache};
+        use volas_directive::exec::{checkpoint, resume_cache};
         let origin = self.inner.origin();
         let Some(prior) = self.inner.computed_resume_buffer(name) else { return Ok(false); };
         let mark = pending.and_then(|row| row.checked_sub(origin))
             .map(|row| row + 1).filter(|&end| end > from && end <= height);
-        let Some(resumed) = resume_smoothing_cache(
+        let Some(resumed) = resume_cache(
             &self.inner, node, prior, from..height, since, mark, self.inner.computed_resume_resident(name),
         )
             .map_err(pyerr)? else { return Ok(false); };

@@ -443,13 +443,14 @@ fn indexed_state_admission_rejects_oversized_headers_without_reading_payload() {
     assert!(!super::admits_state_by(&chain, 4, |i| if i == 0 { 1.0 } else { 100.0 }));
 
     // Incomplete recursive tail is rejected without copying the kernel.
-    let df = frame(40);
+    let df = frame(2);
     let atr = crate::parse("atr:5").unwrap();
     let (_, Some(mut state), _) = super::execute_with_states(&df, &atr).unwrap() else {
         panic!("atr state");
     };
-    let tail_pos = 6 + state[0] as usize;
-    state[tail_pos] = f64::NAN;
+    assert_eq!(state[0], 0.0);
+    let last_high = 6 + state[1] as usize - 1;
+    state[last_high] = f64::NAN;
     assert!(!super::admits_state_by(&atr, state.len(), |i| state[i]));
 
     // Large-period state (> 128 words) exercises the fallible heap path,

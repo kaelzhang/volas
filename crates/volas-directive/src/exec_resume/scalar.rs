@@ -59,10 +59,17 @@ pub fn execute_resume_step(
     }
     if let crate::types::Continuation::Own(cmd) = node.continuation() {
         let bc = bound(cmd);
-        if let Some(codec) = super::smoothing::codec(bc.name, bc.sub, bc.args) {
-            return super::state::smoothing_step(&bc, codec, prev_state, next, || {
-                super::row::operand(df, cmd, 0, "close", row, &|_, _| None)
-            });
+        if let Some(codec) = super::recurrence::codec(bc.name, bc.sub, bc.args) {
+            if let super::recurrence::Codec::Volatility(codec) = codec {
+                let state = super::state::Node::read(prev_state)?;
+                let required = state.unseeded_rows().unwrap_or(codec.seed_rows());
+                if !super::recurrence::enough_rows(df.origin(), row, since, required) { return None; }
+            }
+            let mut values = [0.0; 3];
+            for (slot, &name) in bc.spec.series.iter().enumerate() {
+                values[slot] = super::row::operand(df, cmd, slot, name, row, &|_, _| None)?;
+            }
+            return super::state::recurrence_step(&bc, codec, prev_state, next, values);
         }
     }
     let staged = scratch.staged(prev_state.len());
@@ -98,14 +105,6 @@ pub(super) fn step_of(
     match (name, sub) {
         ("rsi", _) => ind::rsi_resume_one(close()?, p(0), row, prev, next),
         ("cmo", _) => ind::cmo_resume_one(close()?, p(0), row, prev, next),
-        ("atr" | "natr", _) => {
-            let (h, l, c) = hlc()?;
-            if name == "natr" {
-                ind::natr_resume_one(h, l, c, p(0), row, prev, next)
-            } else {
-                ind::atr_resume_one(h, l, c, p(0), row, prev, next)
-            }
-        }
         ("obv", _) => {
             let (c, v) = pair()?;
             ind::obv_resume_one(c, v, row, prev, next)
@@ -196,23 +195,7 @@ pub(super) fn step_of(
             ind::wad_resume_one(h, l, c, row, prev, next)
         }
         // Width continues both stages before rounding them to price units.
-        ("kcw", _) => {
-            let (h, l, c) = hlc()?;
-            ind::kcw_resume_one(c, h, l, p(0), p(1), arg_f64(args, 2), row, prev, next)
-        }
         // the middle line is the EMA of close
-        ("keltner", Some(band)) => {
-            let (h, l, c) = hlc()?;
-            let upper = band == "upper";
-            let m = arg_f64(args, 2);
-            ind::keltner_band_resume_one(c, h, l, p(0), p(1), m, upper, row, prev, next)
-        }
-        ("supertrend", sub) => {
-            let (h, l, c) = hlc()?;
-            let dir = sub == Some("direction");
-            let m = arg_f64(args, 1);
-            ind::supertrend_resume_one(h, l, c, p(0), m, dir, row, prev, next)
-        }
         ("trix", _) => ind::trix_resume_one(close()?, p(0), row, prev, next),
         ("plus_dm", _) => {
             let (h, l) = pair()?;

@@ -57,8 +57,8 @@ pub(super) fn initial_state_in(df: Frame<'_>, node: &Ast, end: usize) -> volas_c
 /// ([`super::state::kept`]) — after the arm has read its inputs, which a recursion's
 /// frame records.
 pub(super) fn state_of(ops: &Operands, cmd: &BoundCommand) -> volas_core::Result<Option<Vec<f64>>> {
-    if let Some(codec) = super::smoothing::codec(cmd.name, cmd.sub, cmd.args) {
-        return super::smoothing::capture(codec, ops);
+    if let Some(codec) = super::recurrence::codec(cmd.name, cmd.sub, cmd.args) {
+        return codec.capture(ops);
     }
     if cmd.name == "efi" {
         let close = continued!(super::propagate_memory(ops.f64(0, "close"))?);
@@ -148,19 +148,6 @@ fn kernel_state(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
             ind::mass_index_final_state_with(&high, &low, arg_usize(args, 0), ops.origin(), ops.known_input_fact().is_some_and(|fact| fact.is_bounded()))
         }
 
-        ("keltner", Some(_)) | ("kcw", _) => {
-            let high = ops.f64(0, "high").ok()?;
-            let low = ops.f64(1, "low").ok()?;
-            let close = ops.f64(2, "close").ok()?;
-            let state = if cmd.name == "kcw" { ind::kcw_final_state } else { ind::keltner_band_final_state };
-            state(
-                &close,
-                &high,
-                &low,
-                arg_usize(args, 0),
-                arg_usize(args, 1),
-            )
-        }
 
         // Group B cumulative family (volas-exclusive): carry the running line + prior bar.
         ("wad", _) => {
@@ -175,18 +162,6 @@ fn kernel_state(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
             let low = ops.f64(2, "low").ok()?;
             let close = ops.f64(3, "close").ok()?;
             ind::asi_final_state(&open, &high, &low, &close, arg_f64(args, 0))
-        }
-        ("supertrend", _) => {
-            let high = ops.f64(0, "high").ok()?;
-            let low = ops.f64(1, "low").ok()?;
-            let close = ops.f64(2, "close").ok()?;
-            ind::supertrend_final_state(
-                &high,
-                &low,
-                &close,
-                arg_usize(args, 0),
-                arg_f64(args, 1),
-            )
         }
 
         // SAR family — carry the recurrence's loop state (trend, accel factor(s),
@@ -276,18 +251,6 @@ fn kernel_state(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
         ),
         ("cmo", _) => ind::cmo_final_state(
             &ops.f64(0, "close").ok()?,
-            arg_usize(args, 0),
-        ),
-        ("atr", _) => ind::atr_final_state(
-            &ops.f64(0, "high").ok()?,
-            &ops.f64(1, "low").ok()?,
-            &ops.f64(2, "close").ok()?,
-            arg_usize(args, 0),
-        ),
-        ("natr", _) => ind::natr_final_state(
-            &ops.f64(0, "high").ok()?,
-            &ops.f64(1, "low").ok()?,
-            &ops.f64(2, "close").ok()?,
             arg_usize(args, 0),
         ),
         ("plus_dm", _) => ind::plus_dm_final_state_with(
