@@ -254,11 +254,11 @@ impl<const K: usize> Slide<K> {
 
     /// Recompute the sums from the window's own rows `rows`, oldest first (the
     /// re-anchoring of [`volas_numeric::exact`]); the count of bad rows is unchanged.
-    fn reanchor(&mut self, rows: std::ops::RangeInclusive<usize>, term: &impl Fn(usize) -> ([f64; K], bool)) {
-        self.sums = Csum::of_rows(rows.filter_map(|j| {
+    fn reanchor(rows: std::ops::RangeInclusive<usize>, term: &impl Fn(usize) -> ([f64; K], bool)) -> [Csum; K] {
+        Csum::of_rows(rows.filter_map(|j| {
             let (t, finite) = term(j);
             finite.then_some(t)
-        }));
+        }))
     }
 
     /// Admit a row: its terms join the sums when `finite`, else it is counted.
@@ -327,7 +327,20 @@ impl<const K: usize> Slide<K> {
         i: usize,
         term: impl Fn(usize) -> ([f64; K], bool),
     ) -> Window<K> {
-        self.slide(order, period, i, false, term)
+        self.slide(order, period, i, false, &term, |rows| Self::reanchor(rows, &term))
+    }
+
+    /// Slide unshifted terms with an external bounded recovery for inexact sums.
+    #[inline]
+    pub(crate) fn row_with_recovery(
+        &mut self,
+        order: Order,
+        period: usize,
+        i: usize,
+        term: impl Fn(usize) -> ([f64; K], bool),
+        recover: impl FnOnce(std::ops::RangeInclusive<usize>) -> [Csum; K],
+    ) -> Window<K> {
+        self.slide(order, period, i, false, &term, recover)
     }
 
     /// [`row`](Self::row) for a shifted second moment: its window is also re-summed at
@@ -341,7 +354,7 @@ impl<const K: usize> Slide<K> {
         i: usize,
         term: impl Fn(usize) -> ([f64; K], bool),
     ) -> Window<K> {
-        self.slide(order, period, i, true, term)
+        self.slide(order, period, i, true, &term, |rows| Self::reanchor(rows, &term))
     }
 
     #[inline(always)]
@@ -351,7 +364,8 @@ impl<const K: usize> Slide<K> {
         period: usize,
         i: usize,
         shifted: bool,
-        term: impl Fn(usize) -> ([f64; K], bool),
+        term: &impl Fn(usize) -> ([f64; K], bool),
+        recover: impl FnOnce(std::ops::RangeInclusive<usize>) -> [Csum; K],
     ) -> Window<K> {
         let full = i + 1 >= period;
         let anchor = shifted && anchors_at(self.pos, period);
@@ -367,14 +381,14 @@ impl<const K: usize> Slide<K> {
                     self.leave(term(i - period));
                 }
                 if anchor || (full && !self.exact()) {
-                    self.reanchor(rows, &term);
+                    self.sums = recover(rows);
                 }
                 if full { self.read() } else { Window::Partial }
             }
             Order::AddReadDrop => {
                 self.enter(term(i));
                 if anchor || (full && !self.exact()) {
-                    self.reanchor(rows, &term);
+                    self.sums = recover(rows);
                 }
                 if !full {
                     return Window::Partial;
@@ -412,6 +426,22 @@ pub(crate) fn holds_window(row: usize, seen: usize, period: usize) -> bool {
 #[inline]
 pub(crate) fn all_finite<const K: usize>(t: [f64; K]) -> ([f64; K], bool) {
     (t, !crate::missing::any_of(&t))
+}
+
+/// Rebuild the first moment using a removable window after the fast sum
+/// loses exactness. Rows excluded by the slide guard contribute zero.
+#[cold]
+#[inline(never)]
+pub(crate) fn recover_slide_sums<const K: usize>(
+    wide: &mut Option<volas_numeric::window::SlidingWideSums<K>>, period: usize, row: usize,
+    term: impl Fn(usize) -> ([f64; K], bool),
+) -> [Csum; K] {
+    let wide = wide.get_or_insert_with(|| volas_numeric::window::SlidingWideSums::new(period));
+    wide.step_values(row, |i| {
+        let (terms, admitted) = term(i);
+        if admitted { terms } else { [0.0; K] }
+    });
+    wide.csum_states()
 }
 
 /// The careful path of a kernel built on trailing sums of `K` per-row terms (row 0 at

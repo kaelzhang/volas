@@ -344,8 +344,7 @@ fn var_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl c
     let mut k = data[0];
     let mut guard = crate::guard::NonFiniteRows::default();
     let mut run = FlatRun::default();
-    let mut amort = volas_numeric::window::SlidingShiftedVariance::default();
-    let mut amort_active = false;
+    let mut amort = volas_numeric::window::SlidingVariance::anchored(origin);
     let mut out = crate::buf::OutBuf::warmup(n, period - 1);
     let row = |j: usize| data[j];
     for i in 0..n {
@@ -367,15 +366,12 @@ fn var_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl c
             });
             continue;
         }
-        if amort_active && guard.clean() {
-            amort.step(i, period, k, &row);
+        if guard.clean() {
+            amort.advance_passthrough(i, period, &row);
         }
         let mut recover = || {
-            if !amort_active {
-                amort.step(i, period, k, &row);
-                amort_active = true;
-            }
-            amort.read_var_stat(period, stddev)
+            amort.step(i, period, &row);
+            amort.read_var_stat(stddev)
         };
         let value = if !guard.clean() {
             f64::NAN

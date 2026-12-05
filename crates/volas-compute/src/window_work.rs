@@ -833,3 +833,6 @@ mod tests {
 
 #[path = "window_regressions.rs"]
 mod window_regressions;
+
+#[cfg(test)]
+mod remainder;

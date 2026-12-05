@@ -92,7 +92,7 @@ pub(super) fn finish_var(
     let n = data.len();
     let row = |j: usize| data[j];
     let mut run = volas_numeric::window::FlatRun::default();
-    let mut amort = SlidingVariance::default();
+    let mut amort = SlidingVariance::new(n);
     let mut last_present = f64::NAN;
     for i in start_i..n {
         if !crate::missing::is_missing(data[i]) {
@@ -100,7 +100,7 @@ pub(super) fn finish_var(
         } else if last_present.is_nan() {
             last_present = present(data, window, i).next_back().unwrap_or(f64::NAN);
         }
-        amort.step(i, window, n, &row);
+        amort.step(i, window, &row);
         let count = amort.count();
         if count < min_periods || count <= ddof {
             out.push(f64::NAN);

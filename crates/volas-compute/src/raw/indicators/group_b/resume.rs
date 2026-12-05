@@ -160,7 +160,7 @@ pub fn coppock_step(
     let value = wma_row(w, row, &sum, state, next)?;
     let first = roc_long.max(roc_short).saturating_add(w - 1);
     Some(if value.is_finite() || row < first { value } else {
-        super::coppock_recover(close, w, [roc_long, roc_short], row)
+        super::coppock_recover(close, w, [roc_long, roc_short], row, &mut volas_numeric::window::SlidingQuotientSum::new(w))
     })
 }
 

@@ -1,6 +1,7 @@
 //! Money flow: the batch loop, row terms, and continuation state.
 use super::*;
 use volas_core::missing::InputFact;
+use volas_numeric::window::SlidingWideSums;
 
 /// Money Flow Index (TA-Lib MFI): `100·posMF/(posMF+negMF)` over `period`, where each
 /// bar's money flow `tp·volume` (tp = (h+l+c)/3) is signed by `tp`'s direction vs the
@@ -140,16 +141,21 @@ fn mfi_nonfinite<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[
     let flow = |j: usize| mfi_flow(high, low, close, volume, j);
     let mut out = crate::buf::OutBuf::warmup(n, period);
     let mut slide = Slide::<2>::at(origin);
+    let mut wide = None;
+    let mut slide_recovery = None;
+    let terms = |j| all_finite(flow(j));
     states.record(0, n, |out| slide.append_state(out));
     for j in 0..n - 1 {
-        let sums = match slide.row(Order::DropAdd, period, j, |i| all_finite(flow(i))) {
+        let sums = match slide.row_with_recovery(Order::DropAdd, period, j, terms, |_| {
+            crate::guard::recover_slide_sums(&mut slide_recovery, period, j, terms)
+        }) {
             Window::Partial => None,
-            Window::Sums(sums) => Some(sums.map(|sum| sum.value())),
-            Window::Bad => Some(own_sums(j + 1 - period..=j, flow)),
+            Window::Sums(sums) => Some(mfi_value::<false>(sums.map(|sum| sum.value()))),
+            Window::Bad => Some(f64::NAN),
         };
-        if let Some(sums) = sums {
+        if let Some(value) = sums {
             // SAFETY: `j < n - 1`, so `j + 1 < n`, the buffer's length.
-            unsafe { out.set(j + 1, mfi_settled([high, low, close, volume], period, j, mfi_value::<false>(sums))) };
+            unsafe { out.set(j + 1, mfi_settled([high, low, close, volume], period, j, value, &mut wide)) };
         }
         states.record(j + 1, n, |out| slide.append_state(out));
     }
@@ -157,12 +163,16 @@ fn mfi_nonfinite<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[
 }
 
 /// Re-anchor the window from its ring in the original subtract-then-add order.
-#[inline]
+#[cold]
+#[inline(never)]
 fn mfi_reanchor(clean: &mut bool, sums: &mut [Csum; 2], ring: &[[f64; 2]], oldest: usize) {
     *clean &= sums.iter().all(|sum| sum.value().is_finite());
     if *clean {
         let (before, after) = ring.split_at(oldest);
         *sums = Csum::of_rows(after.iter().chain(before).copied());
+        // A sum that still needs more than two words belongs to the
+        // removable expansion used by the careful pass.
+        *clean = sums.iter().all(Csum::is_exact);
     }
 }
 
@@ -285,40 +295,46 @@ fn compare_typical_at(bars: &[&[f64]; 4], i: usize) -> std::cmp::Ordering {
 /// finite prices and volumes carried a flow or subtotal outside float64 — from
 /// the original bars. A window reading a missing input keeps its value.
 #[inline]
-fn mfi_settled(bars: [&[f64]; 4], period: usize, j: usize, value: f64) -> f64 {
-    if value.is_finite() { value } else { mfi_wide(bars, period, j, value) }
+fn mfi_settled(
+    bars: [&[f64]; 4], period: usize, j: usize, value: f64, wide: &mut Option<SlidingWideSums<2>>,
+) -> f64 {
+    if value.is_finite() { value } else { mfi_wide(bars, period, j, value, wide) }
 }
 
 #[cold]
 #[inline(never)]
-fn mfi_wide([high, low, close, volume]: [&[f64]; 4], period: usize, j: usize, value: f64) -> f64 {
+fn mfi_wide(
+    [high, low, close, volume]: [&[f64]; 4], period: usize, j: usize, value: f64,
+    wide: &mut Option<SlidingWideSums<2>>,
+) -> f64 {
     use std::cmp::Ordering;
     use volas_numeric::quotient::QuotientSum;
     use volas_numeric::wide::{Wide, WideSum};
 
-    let bars = j + 1 - period..=j + 1;
-    let flows = bars.start() + 1..=*bars.end();
-    if bars.clone().any(|b| missing::any_of(&[high[b], low[b], close[b]]))
-        || flows.clone().any(|b| missing::is_missing(volume[b]))
-    {
-        return value;
-    }
-    let (mut pos, mut neg) = (WideSum::default(), WideSum::default());
-    for b in flows {
+    let sums = wide.get_or_insert_with(|| SlidingWideSums::new(period));
+    sums.step(j, |i| {
+        let b = i + 1;
         let cur = [high[b], low[b], close[b]];
-        let prev = [high[b - 1], low[b - 1], close[b - 1]];
-        let target = match volas_numeric::algebra::compare_sum3(cur, prev) {
-            Some(Ordering::Greater) => &mut pos,
-            Some(Ordering::Less) => &mut neg,
-            _ => continue,
-        };
-        let v = Wide::of(volume[b]);
-        for price in cur {
-            target.add_float_product(Wide::of(price), v);
+        let prev = [high[i], low[i], close[i]];
+        if missing::any_of(&cur) || missing::any_of(&prev) || missing::is_missing(volume[b]) {
+            return [None, None];
         }
-    }
+        let mut terms = [WideSum::default(), WideSum::default()];
+        let direction = volas_numeric::algebra::compare_sum3(cur, prev).unwrap();
+        if direction != Ordering::Equal {
+            let target = &mut terms[usize::from(direction == Ordering::Less)];
+            let v = Wide::of(volume[b]);
+            for price in cur {
+                target.add_float_product(Wide::of(price), v);
+            }
+        }
+        terms.map(Some)
+    });
+    let (Some(pos), Some(neg)) = (sums.sum(0), sums.sum(1)) else {
+        return value;
+    };
     let mut total = pos.clone();
-    total.add_scaled(&neg, 1.0);
+    total.add_scaled(neg, 1.0);
     if total.is_empty() { 0.0 } else { QuotientSum::ratio_of_sums(pos.scaled(100.0), total) }
 }
 
@@ -392,8 +408,8 @@ pub fn mfi_step(
     let mut slide = slide.counting(Order::DropAdd, period, j, |k| all_finite(flow(k)).1)?;
     let out = match slide.row(Order::DropAdd, period, j, |k| all_finite(flow(k))) {
         Window::Partial => f64::NAN,
-        Window::Sums(s) => mfi_settled([high, low, close, volume], period, j, mfi_value::<false>(s.map(|c| c.value()))),
-        Window::Bad => mfi_settled([high, low, close, volume], period, j, mfi_value::<false>(own_sums(j + 1 - period..=j, flow))),
+        Window::Sums(s) => mfi_settled([high, low, close, volume], period, j, mfi_value::<false>(s.map(|c| c.value())), &mut None),
+        Window::Bad => mfi_settled([high, low, close, volume], period, j, f64::NAN, &mut None),
     };
     slide.write_state(next);
     Some(out)

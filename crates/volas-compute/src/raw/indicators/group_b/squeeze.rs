@@ -1,7 +1,6 @@
 //! TTM Squeeze momentum and channel containment.
-use volas_numeric::ieee::{shift, unbiased_exponent};
-use volas_numeric::wide::{Wide, WideSum};
-use volas_numeric::window::SlidingWideSum;
+use volas_numeric::wide::Wide;
+use volas_numeric::window::{FlatRun, SlidingVariance, SlidingWideSum};
 use crate::raw::{indicators as ind, kernels};
 
 /// TTM Squeeze momentum = `linregₙ( C − ((HHₙ + LLₙ)/2 + SMAₙ(C)) / 2 )` (John Carter /
@@ -169,12 +168,13 @@ pub fn ttm_squeeze_on_with(
 ) -> Vec<f64> {
     if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     let len = high.len();
+    if n == 0 || n >= len { return vec![f64::NAN; len]; }
     let tr = ind::tr_with(high, low, close, within_band);
     let atr = kernels::sma_internal(&tr, n, origin); // SMA of TR (skips the leading-NaN tr[0])
     let floor = volas_core::missing::INPUT_MAGNITUDE_FLOOR;
     let limit = volas_core::missing::INPUT_MAGNITUDE_LIMIT;
     let mult_in_band = |m: f64| m == 0.0 || (floor..=limit).contains(&m.abs());
-    if within_band && n > 0 && mult_in_band(bb_mult) && mult_in_band(kc_mult) {
+    if within_band && mult_in_band(bb_mult) && mult_in_band(kc_mult) {
         let (_, sd) = kernels::rolling_mean_std(close, n, 0, origin);
         // Both bands share the same center `sma[i]`, so containment holds iff
         // `bb_mult * sd[i] < kc_mult * atr[i]`. Within the band both half-widths
@@ -183,83 +183,89 @@ pub fn ttm_squeeze_on_with(
             f64::from(u8::from(bb_mult * sd[i] < kc_mult * atr[i]))
         });
     }
-    const TINY_FLOOR: f64 = f64::from_bits((1023 - 960) << 52);
     let sma = ind::ma(close, n, origin);
     let sd = ind::stddev(close, n, 1.0, origin);
-    let mut flat_tr = volas_numeric::window::FlatRun::default();
-    let mut flat_close = volas_numeric::window::FlatRun::default();
+    let mut flat_tr = FlatRun::default();
+    let mut flat_close = FlatRun::default();
+    let mut wide = None;
     (0..len).map(|i| {
         if sma[i].is_nan() || sd[i].is_nan() || atr[i].is_nan() || bb_mult.is_nan() || kc_mult.is_nan() {
             return f64::NAN;
         }
         let bb = bb_mult * sd[i];
         let kc = kc_mult * atr[i];
+        let recover_sd = sd[i].is_infinite()
+            || (sd[i] < TINY_FLOOR && !flat_close.equal(i, n, close[i] + 0.0, |j| close[j]));
         let needs_wide = atr[i].is_infinite()
-            || sd[i].is_infinite()
+            || recover_sd
             || !bb.is_finite()
             || !kc.is_finite()
             || (atr[i] < TINY_FLOOR && !flat_tr.equal(i, n, 0.0, |j| tr[j]))
-            || (sd[i] < TINY_FLOOR && !flat_close.equal(i, n, close[i], |j| close[j]))
             || (bb.abs() <= f64::MIN_POSITIVE && bb_mult != 0.0 && sd[i] != 0.0)
             || (kc.abs() <= f64::MIN_POSITIVE && kc_mult != 0.0 && atr[i] != 0.0);
         if needs_wide {
-            squeeze_on_wide_row([high, low, close], n, i, sd[i], atr[i], [bb_mult, kc_mult])
+            let wide = wide.get_or_insert_with(|| SqueezeWidths {
+                deviation: SlidingVariance::new(len),
+                range: SlidingWideSum::new(n),
+            });
+            wide.compare([high, low, close], n, i, [sd[i], atr[i]], [bb_mult, kc_mult], recover_sd)
         } else {
             f64::from(u8::from(bb < kc))
         }
     }).collect()
 }
 
+const TINY_FLOOR: f64 = f64::from_bits((1023 - 960) << 52);
+
+struct SqueezeWidths {
+    deviation: SlidingVariance,
+    range: SlidingWideSum,
+}
+
+impl SqueezeWidths {
+    #[cold]
+    #[inline(never)]
+    fn compare(
+        &mut self, [high, low, close]: [&[f64]; 3], n: usize, i: usize, [sd, atr]: [f64; 2],
+        [bb_mult, kc_mult]: [f64; 2], recover_sd: bool,
+    ) -> f64 {
+        let sd = if recover_sd {
+            self.deviation.step(i, n, &|j| close[j]);
+            self.deviation.population_std_wide()
+        } else {
+            Wide::of(sd)
+        };
+        let atr = if atr.is_finite() && atr >= TINY_FLOOR {
+            Wide::of(atr)
+        } else {
+            self.range.step(i, |j| ind::tr_wide([high[j], low[j], close[j - 1]]));
+            self.range.mean()
+        };
+        // Both bands share a basis: compare unrounded half-widths directly.
+        let mut bb = Wide::of(bb_mult) * sd;
+        let kc = Wide::of(kc_mult) * atr;
+        // The shifted statistic used at the band boundary has its own
+        // rounding. Keep that read when its error bound can straddle the
+        // comparison, including the rounding of both widths.
+        if recover_sd && bb.is_finite() && kc.is_finite() && !bb.is_zero() && !kc.is_zero() {
+            let bound = Wide::of((64.0 * n as f64 + 128.0) * f64::EPSILON);
+            if (bb - kc).abs() <= bb.abs().max(kc.abs()) * bound {
+                bb = Wide::of(bb_mult) * scaled_deviation_at_boundary(&close[i + 1 - n..=i]);
+            }
+        }
+        if bb.is_nan() || kc.is_nan() { f64::NAN } else { f64::from(u8::from(bb < kc)) }
+    }
+}
+
 #[cold]
 #[inline(never)]
-fn squeeze_on_wide_row(
-    [high, low, close]: [&[f64]; 3],
-    n: usize,
-    i: usize,
-    sd_plain: f64,
-    atr_plain: f64,
-    [bb_mult, kc_mult]: [f64; 2],
-) -> f64 {
-    const TINY_FLOOR: f64 = f64::from_bits((1023 - 960) << 52);
-    let sd = if sd_plain.is_finite()
-        && (sd_plain >= TINY_FLOOR || close[i + 1 - n..=i].iter().all(|&c| c == close[i]))
-    {
-        Wide::of(sd_plain)
-    } else {
-        wide_window_stddev(&close[i + 1 - n..=i])
-    };
-    let atr = if atr_plain.is_finite() && atr_plain >= TINY_FLOOR {
-        Wide::of(atr_plain)
-    } else {
-        wide_window_atr([high, low, close], i + 1 - n..=i, n)
-    };
-    // Both bands share a basis: compare unrounded half-widths directly.
-    let bb = Wide::of(bb_mult) * sd;
-    let kc = Wide::of(kc_mult) * atr;
-    if bb.is_nan() || kc.is_nan() { f64::NAN } else { f64::from(u8::from(bb < kc)) }
-}
-
-fn window_max_exponent(win: &[f64]) -> i32 {
-    win.iter()
-        .copied()
-        .filter_map(unbiased_exponent)
-        .max()
-        .unwrap_or(0)
-}
-
-fn wide_window_stddev(win: &[f64]) -> Wide {
-    let max_exp = window_max_exponent(win);
-    let scaled: Vec<f64> = win.iter().map(|&x| shift(x, -max_exp)).collect();
-    let sd = ind::stddev(&scaled, win.len(), 1.0, 0)[win.len() - 1];
-    Wide::new(sd, i64::from(max_exp))
-}
-
-fn wide_window_atr([high, low, close]: [&[f64]; 3], rows: std::ops::RangeInclusive<usize>, n: usize) -> Wide {
-    let mut sum = WideSum::default();
-    for j in rows {
-        sum.add(ind::tr_wide([high[j], low[j], close[j - 1]]));
-    }
-    sum.mean(n)
+fn scaled_deviation_at_boundary(window: &[f64]) -> Wide {
+    #[cfg(test)]
+    volas_numeric::exact::work::count_work(window.len());
+    let power = volas_numeric::window::window_max_exp(window.iter().copied());
+    let scaled: Vec<_> = window.iter().map(|&x| volas_numeric::ieee::shift(x, -power)).collect();
+    let period = window.len();
+    Wide::new(ind::stddev(&scaled, period, 1.0, 0)[period - 1], i64::from(power))
 }
 
 #[cfg(test)]
@@ -269,8 +275,11 @@ mod tests {
     #[test]
     fn subnormal_window_max_exponent_reaches_true_unbiased_exponent() {
         let min_sub = f64::from_bits(1);
-        assert_eq!(window_max_exponent(&[min_sub, 2.0 * min_sub]), -1073);
-        let sd = wide_window_stddev(&[min_sub, 3.0 * min_sub]);
+        assert_eq!(volas_numeric::window::window_max_exp([min_sub, 2.0 * min_sub].into_iter()), -1073);
+        let data = [min_sub, 3.0 * min_sub];
+        let mut variance = SlidingVariance::new(data.len());
+        variance.step(1, 2, &|i| data[i]);
+        let sd = variance.population_std_wide();
         assert_eq!(sd.value(), min_sub);
     }
 }

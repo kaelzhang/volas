@@ -10,10 +10,11 @@
 
 mod rational;
 pub use rational::interpolate_linear_gap;
+pub(crate) use rational::{Rational, RollingRationals, rational_comoment, rational_product, rational_ratio, wide_sum_to_dyadic};
 
 use rational::{
-    BigUint, Rational, Sign, centered_ratio_exact, combine_shifted, mul_int_uint,
-    round_rational_to_f64, sum_rationals, wide_sum_to_dyadic, wide_to_dyadic,
+    BigUint, Sign, centered_ratio_exact, combine_shifted, mul_int_uint,
+    round_rational_to_f64, sum_rationals, wide_to_dyadic,
 };
 use crate::ieee::shift;
 use crate::wide::{Wide, WideSum};
@@ -53,7 +54,7 @@ impl Quotient {
         ([words[0], words[1], words[2], offset], bound, mag)
     }
 
-    fn to_rational(self) -> Rational {
+    pub(crate) fn to_rational(self) -> Rational {
         if !self.is_ratio {
             let (m, e) = wide_to_dyadic(self.num);
             return (m, BigUint::from(1u64), e);
@@ -133,6 +134,11 @@ pub struct QuotientSum {
 }
 
 impl QuotientSum {
+    pub(crate) fn into_rational(self) -> Rational {
+        debug_assert_eq!(self.special, 0.0);
+        sum_rationals(&self.terms.iter().map(ExactTerm::to_rational).collect::<Vec<_>>())
+    }
+
     /// Add a single `Wide` term (finite or IEEE non-finite).
     pub fn add_wide(&mut self, value: Wide) {
         if !value.is_finite() {

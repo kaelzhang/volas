@@ -7,7 +7,7 @@
 use crate::missing;
 use volas_numeric::ieee::ratio_operands_need_tail_recovery;
 use volas_numeric::wide::Wide;
-use volas_numeric::window::SlidingWideSum;
+use volas_numeric::window::{SlidingQuotientSum, SlidingWideSum};
 use volas_numeric::scale::Total;
 use crate::raw::kernels;
 
@@ -335,26 +335,37 @@ pub fn coppock_pass_with<S: crate::pass::StateSink>(close: &[f64], w: usize, roc
     let mut out = super::wma_pass(&sum, w, origin, states);
     let first = roc_long.max(roc_short).saturating_add(w.saturating_sub(1));
     if w != 0 && missing::holds_missing(&out[first.min(len)..]) {
-        volas_numeric::algebra::settle(&mut out, first, |row| coppock_recover(close, w, [roc_long, roc_short], row));
+        coppock_repair(&mut out, close, w, [roc_long, roc_short], first);
     }
     out
 }
 
 #[cold]
 #[inline(never)]
-fn coppock_recover(close: &[f64], w: usize, lags: [usize; 2], row: usize) -> f64 {
-    use volas_numeric::quotient::QuotientSum;
-    use volas_numeric::wide::Wide;
-    let mut sum = QuotientSum::default();
-    for (i, bar) in (row + 1 - w..=row).enumerate() {
-        for lag in lags {
-            if !super::momentum::add_wide_roc(&mut sum, close, lag, bar, (i + 1) as f64) {
-                return f64::NAN;
-            }
+fn coppock_repair(out: &mut [f64], close: &[f64], w: usize, lags: [usize; 2], first: usize) {
+    let mut recovery = SlidingQuotientSum::new(w);
+    for (row, value) in out.iter_mut().enumerate().skip(first) {
+        if !value.is_finite() {
+            *value = coppock_recover(close, w, lags, row, &mut recovery);
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn coppock_recover(
+    close: &[f64], w: usize, lags: [usize; 2], row: usize, sum: &mut SlidingQuotientSum<true>,
+) -> f64 {
+    use volas_numeric::quotient::QuotientSum;
+    use volas_numeric::wide::WideSum;
+
+    sum.step(row, |bar| {
+        let mut terms = QuotientSum::default();
+        lags.into_iter().all(|lag| super::momentum::add_wide_roc(&mut terms, close, lag, bar, 1.0))
+            .then_some(terms)
+    });
     let w = w as f64;
-    sum.divided_by(Wide::of(w * (w + 1.0) * 0.5))
+    sum.divided_by(&WideSum::of(w * (w + 1.0) * 0.5)).unwrap_or(f64::NAN)
 }
 
 /// DKX 多空线 = `WMA(MID, 20)`, `MID = (3·C + L + O + H) / 6`. The fixed 20-period linear

@@ -667,21 +667,6 @@ pub const fn fit(terms: usize) -> f64 {
     f64::from_bits((1023 - k) << 52)
 }
 
-/// Recover a window of differences from its original operands. Each component
-/// contains at most two price terms per row. Return the exact sums and the common
-/// power-of-two factor, so a caller can read a ratio without rounding either
-/// sum back to infinity.
-#[cold]
-#[inline(never)]
-pub fn difference_sums<const K: usize>(
-    rows: std::ops::RangeInclusive<usize>,
-    term: impl Fn(usize, f64) -> [f64; K],
-) -> ([crate::exact::Csum; K], f64) {
-    let scale = fit(rows.clone().count().saturating_mul(2));
-    let sums = crate::exact::Csum::of_rows(rows.map(|i| term(i, scale)));
-    (sums, scale)
-}
-
 /// `reads` scaled by [`fit`]`(TERMS)`.
 #[inline(always)]
 pub fn fitted<const TERMS: usize, const K: usize>(reads: [f64; K]) -> [f64; K] {

@@ -10,14 +10,14 @@
 //! [`SHIFTED_WIN_SPAN`], both batch and single-window recovery switch to exact
 //! unscaled `WideSum` comoments.
 
-use crate::exact::{Csum, spread};
+use crate::exact::{Csum, shift_row, spread};
 use crate::exact::{comoment, shifted_terms, square_terms};
 use crate::ieee::shift;
 use crate::wide::{Wide, WideSum};
 
 use super::{
     ExpWindow, QUAD_SPAN, charge, fits_scale, segment_end, unbiased_exponent,
-    variance_from_moment, pick_scale, win_start, ScaleChoice,
+    variance_from_moment, pick_scale, wide_mean_from_csum, win_start, ScaleChoice,
 };
 
 /// Window exponent span within which anchor-shifted scaled recovery preserves
@@ -118,7 +118,7 @@ fn wide_window_sums(rows: impl Iterator<Item = f64>) -> (WideSum, WideSum) {
 }
 
 /// Single-window `var` / `stddev` recovery using the exact same span rule as
-/// [`SlidingShiftedVariance`], so single-row `var_step` resumes match batch bit for bit.
+/// [`SlidingVariance`], so single-row `var_step` resumes match batch bit for bit.
 #[cold]
 #[inline(never)]
 pub fn window_shifted_var_stat(
@@ -136,7 +136,7 @@ pub fn window_shifted_var_stat(
 }
 
 /// Single-window `(mean, std)` recovery using the exact same span rule as
-/// [`SlidingShiftedVariance`], so `mean_std_row` resumes match batch bit for bit.
+/// [`SlidingVariance`], so `mean_std_row` resumes match batch bit for bit.
 #[cold]
 #[inline(never)]
 pub fn window_shifted_mean_std(
@@ -160,7 +160,7 @@ pub fn window_shifted_mean_std(
 /// window reads the same rounded shifted-square terms as a scaled scan; a
 /// wide window reads the second moment from exact unshifted products.
 #[derive(Default)]
-pub struct SlidingShiftedVariance {
+struct AnchoredVariance {
     sum: WideSum,
     squares: WideSum,
     shifted: WideSum,
@@ -169,9 +169,9 @@ pub struct SlidingShiftedVariance {
     next: Option<usize>,
 }
 
-impl SlidingShiftedVariance {
+impl AnchoredVariance {
     /// Advance to a full window. The anchor may change at each period boundary.
-    pub fn step(&mut self, i: usize, period: usize, k: f64, row: &impl Fn(usize) -> f64) {
+    fn step(&mut self, i: usize, period: usize, k: f64, row: &impl Fn(usize) -> f64) {
         let start = i + 1 - period;
         let anchor = Wide::of(k);
         let consecutive = self.next == Some(i);
@@ -227,7 +227,7 @@ impl SlidingShiftedVariance {
     }
 
     /// Read population variance or a multiple of its standard deviation.
-    pub fn read_var_stat(&self, period: usize, stddev: Option<f64>) -> f64 {
+    fn read_var_stat(&self, period: usize, stddev: Option<f64>) -> f64 {
         if let Some((exp, sums)) = self.scaled() {
             read_scaled_var_stat(&sums, shift(self.anchor, -exp), exp, period, stddev)
         } else {
@@ -237,7 +237,7 @@ impl SlidingShiftedVariance {
     }
 
     /// Read the mean and standard deviation with the given degrees of freedom.
-    pub fn read_mean_std(&self, period: usize, ddof: usize) -> (f64, f64) {
+    fn read_mean_std(&self, period: usize, ddof: usize) -> (f64, f64) {
         if let Some((exp, sums)) = self.scaled() {
             read_scaled_mean_std(&sums, shift(self.anchor, -exp), exp, period, ddof)
         } else {
@@ -255,14 +255,14 @@ enum VarMode {
 }
 
 /// Amortized O(n) sliding exact `(Σx, Σx²)` for variance, std, sem and mean+std.
-pub struct SlidingVariance {
+struct UnanchoredVariance {
     mode: VarMode,
     next_row: usize,
     seg_end: usize,
     count: usize,
 }
 
-impl Default for SlidingVariance {
+impl Default for UnanchoredVariance {
     fn default() -> Self {
         Self {
             mode: VarMode::Scaled { exp: 0, sums: [Csum::default(); 3] },
@@ -273,9 +273,9 @@ impl Default for SlidingVariance {
     }
 }
 
-impl SlidingVariance {
+impl UnanchoredVariance {
     /// Ensure the sliding second-moment state covers `[win_start(i, window)..=i]`.
-    pub fn step(&mut self, i: usize, window: usize, n: usize, row: &impl Fn(usize) -> f64) {
+    fn step(&mut self, i: usize, window: usize, n: usize, row: &impl Fn(usize) -> f64) {
         let rolling = window != usize::MAX;
         if self.next_row == i && i < self.seg_end {
             self.slide_one(i, window, n, rolling, row);
@@ -300,7 +300,8 @@ impl SlidingVariance {
         self.rebuild(i, window, n, row);
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn slide_one(&mut self, i: usize, window: usize, n: usize, rolling: bool, row: &impl Fn(usize) -> f64) {
         let entering = row(i);
         let leaving = if rolling && i >= window { row(i - window) } else { f64::NAN };
@@ -405,14 +406,9 @@ impl SlidingVariance {
         self.next_row = i + 1;
     }
 
-    #[inline]
-    pub fn count(&self) -> usize {
-        self.count
-    }
-
     /// Comoment `count·Σx² − (Σx)²` in O(1), matching `window::variance_moment`
     /// bit for bit on scaled segments.
-    pub fn moment(&self) -> Wide {
+    fn moment(&self) -> Wide {
         let n = self.count as f64;
         match &self.mode {
             VarMode::Scaled { exp, sums } => {
@@ -421,6 +417,127 @@ impl SlidingVariance {
                 Wide::new(m, 2 * i64::from(*exp))
             }
             VarMode::Wide { sum, sq } => sq.comoment_wide_bounded(sum, sum, n),
+        }
+    }
+}
+
+enum VarianceState {
+    Unanchored { len: usize, window: UnanchoredVariance },
+    Anchored { origin: usize, window: Box<AnchoredVariance> },
+}
+
+/// Sliding second moments with optional absolute-position anchors.
+pub struct SlidingVariance {
+    state: VarianceState,
+    count: usize,
+}
+
+impl SlidingVariance {
+    /// Variance over finite samples in rolling or expanding windows.
+    pub fn new(len: usize) -> Self {
+        Self { state: VarianceState::Unanchored { len, window: UnanchoredVariance::default() }, count: 0 }
+    }
+
+    /// Fixed full-window variance with the same anchors as the ordinary
+    /// rolling dispersion kernels.
+    pub fn anchored(origin: usize) -> Self {
+        Self { state: VarianceState::Anchored { origin, window: Box::default() }, count: 0 }
+    }
+
+    /// Advance the current window to `i`. An unanchored window can start
+    /// partway through its warm-up and skips missing terms. Anchored callers
+    /// provide full finite windows.
+    pub fn step(&mut self, i: usize, period: usize, row: &impl Fn(usize) -> f64) {
+        match &mut self.state {
+            VarianceState::Unanchored { len, window } => {
+                if window.next_row <= i && i - window.next_row < period {
+                    for j in window.next_row..i {
+                        window.step(j, period, *len, row);
+                    }
+                }
+                if window.next_row != i + 1 {
+                    window.step(i, period, *len, row);
+                }
+                self.count = window.count;
+            }
+            VarianceState::Anchored { origin, window } => {
+                if window.next != Some(i + 1) {
+                    let anchor = row(shift_row(i, *origin + i, period));
+                    window.step(i, period, anchor, row);
+                }
+                self.count = period;
+            }
+        }
+    }
+
+    /// Keep an activated recovery in sync while the ordinary kernel supplies
+    /// the row's output.
+    pub fn advance_passthrough(&mut self, i: usize, period: usize, row: &impl Fn(usize) -> f64) {
+        if self.count != 0 {
+            self.step(i, period, row);
+        }
+    }
+
+    /// Number of finite samples in the current window.
+    #[inline]
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Comoment `count·Σx² − (Σx)²` in extended exponent units.
+    #[cold]
+    #[inline(never)]
+    pub fn moment(&self) -> Wide {
+        match &self.state {
+            VarianceState::Unanchored { window, .. } => window.moment(),
+            VarianceState::Anchored { window, .. } => {
+                window.squares.comoment_wide_bounded(&window.sum, &window.sum, self.count as f64)
+            }
+        }
+    }
+
+    /// Return the mean and comoment without narrowing their exponents.
+    pub fn mean_and_moment(&self) -> (Wide, Wide) {
+        let mean = match &self.state {
+            VarianceState::Unanchored { window, .. } => match &window.mode {
+                VarMode::Scaled { exp, sums } => wide_mean_from_csum(sums[0], *exp, self.count as f64),
+                VarMode::Wide { sum, .. } => sum.mean(self.count),
+            },
+            VarianceState::Anchored { window, .. } => window.sum.mean(self.count),
+        };
+        (mean, self.moment())
+    }
+
+    /// Read the population standard deviation without narrowing its exponent.
+    pub fn population_std_wide(&self) -> Wide {
+        let (sig, exp) = self.moment().parts();
+        let norm = if exp & 1 == 0 { sig } else { sig * 2.0 };
+        let p = self.count as f64;
+        Wide::new((norm / (p * p)).sqrt(), exp.div_euclid(2))
+    }
+
+    /// Read population variance or a multiple of its standard deviation with
+    /// the rounding of the anchored dispersion kernel when using anchors.
+    #[cold]
+    #[inline(never)]
+    pub fn read_var_stat(&self, stddev: Option<f64>) -> f64 {
+        match &self.state {
+            VarianceState::Anchored { window, .. } => window.read_var_stat(self.count, stddev),
+            VarianceState::Unanchored { .. } => var_stat_from_moment(self.moment(), self.count, stddev),
+        }
+    }
+
+    /// Read the mean and standard deviation with the given degrees of freedom.
+    #[cold]
+    #[inline(never)]
+    pub fn read_mean_std(&self, ddof: usize) -> (f64, f64) {
+        match &self.state {
+            VarianceState::Anchored { window, .. } => window.read_mean_std(self.count, ddof),
+            VarianceState::Unanchored { .. } => {
+                let (mean, moment) = self.mean_and_moment();
+                let std = variance_from_moment(moment, self.count, ddof, 1, &|v, _| v.sqrt());
+                (mean.value(), std)
+            }
         }
     }
 }
