@@ -74,6 +74,8 @@ DataFrame({'a': [1, None]}).to_numpy(dtype='int64', na_value=0)   # -> [[1], [0]
 
 **volas 独有**——把 DataFrame 导出为 `pyarrow.Table`，在 dtype 匹配处**零拷贝**：数值 / 字符串 / datetime 列缓冲区与 Arrow 共享，`bool` 与空值位图按需重打包。需要`pyarrow`（仅在此处惰性 import）。它是 volas Arrow **C-Stream** 桥接的便捷写法：任何Arrow 消费方都能经标准 `__arrow_c_stream__` PyCapsule 协议直接读取本 frame，无需调用`to_arrow()`，也无需让 volas 依赖 pyarrow。含 NUL 字节的列名无法跨越 Arrow C 接口，会抛出 `ValueError`。
 
+共享同一存储的列只重打包一次布尔值位图和空值位图。导出所需的新缓冲区和流元数据超过宿主机物理内存时抛出 `MemoryError`。
+
 ```py
 import pyarrow as pa
 tbl = df.to_arrow()        # -> pyarrow.Table（共享列缓冲区）
@@ -367,7 +369,9 @@ Arrow C-Data 与 C-Stream 接口交过来的是裸指针，以及生产方为它
 使用任何值前，校验其余的布局与对齐、每个字符串 offset（在范围内且单调）、每个字符串视图（按声明的大小落在它所指的数据缓冲区之内），以及每个非空字符串的 UTF-8。
 格式错误的字段抛出 `ValueError`。volas 不读取 schema 的 metadata，只导入名字、类型与可空性。
 
-**内存预算。**有些布局声明的单元格不由任何内存支撑：`null` 列根本没有缓冲区，字典编码列则把取值复制进其键指向的每个单元格。几 KB 的合法 Arrow 就能这样声明出数 TB，而允许内存超额分配（overcommit）的操作系统会批准这样的分配，等到写入时再杀死进程。因此导入在分配任何内存之前，先统计它将物化的字节数，覆盖所有批次的所有列：每个单元格 8 字节（`int32` 与 `float32` 为 4 字节，`bool` 为 1 字节）；`str` 列另计其文本，以及每个单元格一个、再加一个的 8 字节 offset；整数、bool 与 `str` 列还有每个单元格 1 位、按 8 字节字取整的缺失值掩码（float 与 datetime 在带内表示缺失值）。借用导入的列只计它构建的掩码。超出预算时导入抛出 `ValueError` 并给出该大小（`the Arrow import would materialize N bytes, over …`）。预算是宿主机的物理内存，`from_arrow(..., max_bytes=n)` 可将其降到 `n` 字节；更大的 `n` 不会抬高预算。预算之内的分配若仍被宿主机拒绝，同样抛出 `ValueError`。
+**内存预算。**有些布局声明的单元格不由任何内存支撑：`null` 列根本没有缓冲区，字典编码列则把取值复制进其键指向的每个单元格。几 KB 的合法 Arrow 就能这样声明出数 TB，而允许内存超额分配（overcommit）的操作系统会批准这样的分配，等到写入时再杀死进程。因此导入在分配列存储之前，先统计它将物化的字节数，覆盖所有批次的所有列：每个单元格 8 字节（`int32` 与 `float32` 为 4 字节，`bool` 为 1 字节）；`str` 列另计其文本，以及每个单元格一个、再加一个的 8 字节 offset；整数、bool 与 `str` 列还有每个单元格 1 位、按 8 字节字取整的缺失值掩码（float 与 datetime 在带内表示缺失值）。借用导入的列只计它构建的掩码。超出预算时导入抛出 `ValueError` 并给出该大小（`the Arrow import would materialize N bytes, over …`）。预算是宿主机的物理内存，`from_arrow(..., max_bytes=n)` 可将其降到 `n` 字节；更大的 `n` 不会抬高预算。预算之内的分配若仍被宿主机拒绝，同样抛出 `ValueError`。
+
+多批次导入在统计总量时保留生产方的缓冲区。通过预算检查后，将每批直接复制到最终列中，并随即释放该批的生产方缓冲区。
 
 **生产方保证什么。**每个缓冲区实际持有数组的 `length` 与 `offset`、字符串 offsets 和字符串视图大小所声明的字节。若数组声明的多于生产方实际分配的——例如一个本身合法的数组带着超大的 `offset`，或字符串视图大小超过其缓冲区——导入就会读取不属于该数组的内存，可能读到别处的字节，也可能使进程崩溃。pyarrow、polars 等 Arrow 库导出的数组都满足这一保证。
 

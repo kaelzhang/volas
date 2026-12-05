@@ -5,17 +5,21 @@
 //! crosses what it holds; the inputs are built before it is armed.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::Arc;
+use std::ptr::NonNull;
+use std::sync::{Arc, Mutex};
 
 use arrow_array::types::Int8Type;
 use arrow_array::{
     ArrayRef, BooleanArray, Decimal128Array, DictionaryArray, Float32Array, Float64Array, Int16Array, Int32Array,
-    Int64Array, Int8Array, StringArray, StringViewArray, TimestampMicrosecondArray, UInt64Array,
+    Int64Array, Int8Array, RecordBatch, RecordBatchIterator, StringArray, StringViewArray, TimestampMicrosecondArray, UInt64Array,
 };
-use volas_arrow::ImportOptions;
+use arrow_array::ffi_stream::FFI_ArrowArrayStream;
+use arrow_buffer::{Buffer, ScalarBuffer};
+use volas_arrow::{frame_from_c_stream_with, ImportOptions};
 
 thread_local! {
     static REFUSED: Cell<usize> = const { Cell::new(0) };
+    static DESTINATION: Cell<Option<(usize, bool)>> = const { Cell::new(None) };
 }
 
 fn refuses(size: usize) -> bool {
@@ -26,7 +30,18 @@ struct Refusing;
 // SAFETY: forwards to the system allocator, refusing (null) only the armed size.
 unsafe impl GlobalAlloc for Refusing {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if refuses(layout.size()) { std::ptr::null_mut() } else { System.alloc(layout) }
+        if refuses(layout.size()) {
+            return std::ptr::null_mut();
+        }
+        let pointer = System.alloc(layout);
+        if layout.size() == STREAM_VALUES_BYTES {
+            let _ = DESTINATION.try_with(|destination| {
+                if destination.get().is_some() {
+                    destination.set(Some((pointer as usize, true)));
+                }
+            });
+        }
+        pointer
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if refuses(layout.size()) { std::ptr::null_mut() } else { System.alloc_zeroed(layout) }
@@ -35,6 +50,13 @@ unsafe impl GlobalAlloc for Refusing {
         if refuses(size) { std::ptr::null_mut() } else { System.realloc(ptr, layout, size) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if layout.size() == STREAM_VALUES_BYTES {
+            let _ = DESTINATION.try_with(|destination| {
+                if destination.get() == Some((ptr as usize, true)) {
+                    destination.set(Some((ptr as usize, false)));
+                }
+            });
+        }
         System.dealloc(ptr, layout)
     }
 }
@@ -122,4 +144,99 @@ fn refused_string_masks() {
     let cells = || (0..LEN).map(|i| present(i).then_some("ab"));
     refused_import(Arc::new(cells().collect::<StringArray>()), false, MASK);
     refused_import(Arc::new(cells().collect::<StringViewArray>()), false, MASK);
+}
+
+
+// Two small batches, deliberately using unequal sizes. The float destination
+// needs 268 bytes, a different size from either producer buffer or the mask.
+const FIRST_ROWS: usize = 2;
+const SECOND_ROWS: usize = 65;
+const STREAM_VALUES_BYTES: usize = (FIRST_ROWS + SECOND_ROWS) * size_of::<f32>();
+
+struct ProducerValues {
+    values: [f32; FIRST_ROWS],
+    release: Arc<Mutex<Option<(usize, bool)>>>,
+}
+
+impl Drop for ProducerValues {
+    fn drop(&mut self) {
+        *self.release.lock().unwrap() = DESTINATION.with(Cell::get);
+    }
+}
+
+fn import_two_batches(max_bytes: u64) -> (String, (usize, bool)) {
+    let release = Arc::new(Mutex::new(None));
+    let owner = Arc::new(ProducerValues { values: [3.0, 5.0], release: release.clone() });
+    let pointer = NonNull::from(&owner.values[0]).cast();
+    // SAFETY: the owner keeps the complete, immutable array alive until Arrow releases it.
+    let data = unsafe { Buffer::from_custom_allocation(pointer, size_of::<[f32; FIRST_ROWS]>(), owner) };
+    let first = RecordBatch::try_from_iter([
+        ("price", Arc::new(Float32Array::new(ScalarBuffer::new(data, 0, FIRST_ROWS), None)) as ArrayRef),
+        ("volume", Arc::new(UInt64Array::from(vec![1; FIRST_ROWS])) as ArrayRef),
+    ]).unwrap();
+    let second = RecordBatch::try_from_iter([
+        ("price", Arc::new(Float32Array::from(vec![7.0; SECOND_ROWS])) as ArrayRef),
+        // This is valid Arrow data. Only copying it to volas's signed column fails.
+        ("volume", Arc::new(UInt64Array::from(vec![u64::MAX; SECOND_ROWS])) as ArrayRef),
+    ]).unwrap();
+    let schema = first.schema();
+    let reader = RecordBatchIterator::new([Ok(first), Ok(second)], schema);
+    let mut stream = FFI_ArrowArrayStream::new(Box::new(reader));
+
+    DESTINATION.set(Some((0, false)));
+    // SAFETY: this test owns the fresh stream and its producer buffers are immutable.
+    let imported = unsafe {
+        frame_from_c_stream_with((&mut stream as *mut FFI_ArrowArrayStream).cast(), ImportOptions {
+            copy: true,
+            max_bytes: Some(max_bytes),
+        })
+    };
+    DESTINATION.set(None);
+    let state_at_release = release.lock().unwrap().expect("first producer batch was released");
+    (imported.unwrap_err().to_string(), state_at_release)
+}
+
+#[test]
+fn stream_refusal_reports_the_whole_total_before_allocating_values() {
+    // A 268-byte float destination, a 536-byte integer destination and its 16-byte bitmap.
+    let (error, state_at_release) = import_two_batches(819);
+    assert!(error.contains("would materialize 820 bytes, over max_bytes=819"), "{error}");
+    assert_eq!(state_at_release, (0, false));
+}
+
+#[test]
+fn stream_releases_the_first_batch_before_copying_the_second() {
+    let (error, (address, live)) = import_two_batches(820);
+    assert!(error.contains("exceeds i64::MAX"), "{error}");
+    assert_ne!(address, 0, "the admitted value buffers were reserved");
+    assert!(live, "the first producer batch was held until the later conversion failed");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn refused_plan_bookkeeping_is_a_memory_error_within_budget() {
+    // The ninth slot is the first outside the core plan's inline audit storage.
+    // Each debug audit entry holds two u128 byte counts and two flags, aligned
+    // to u128, including the Option discriminant.
+    let align = std::mem::align_of::<u128>();
+    let audit_entry_bytes = (2 * size_of::<u128>() + 2).next_multiple_of(align);
+    let columns: Vec<_> = (0..10).map(|i| {
+        (format!("v{i}"), Arc::new(Float64Array::from(vec![1.0])) as ArrayRef)
+    }).collect();
+    let batch = RecordBatch::try_from_iter(columns).unwrap();
+    let schema = batch.schema();
+    let reader = RecordBatchIterator::new([Ok(batch)], schema);
+    let mut stream = FFI_ArrowArrayStream::new(Box::new(reader));
+
+    REFUSED.set(9 * audit_entry_bytes);
+    // SAFETY: a fresh stream over valid, immutable arrays.
+    let imported = unsafe {
+        frame_from_c_stream_with((&mut stream as *mut FFI_ArrowArrayStream).cast(), ImportOptions {
+            copy: true,
+            max_bytes: Some(80),
+        })
+    };
+    REFUSED.set(0);
+    let error = imported.unwrap_err().to_string();
+    assert!(error.contains("cannot reserve 0 Arrow import"), "{error}");
 }

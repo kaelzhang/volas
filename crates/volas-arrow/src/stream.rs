@@ -3,16 +3,16 @@
 //! protocol so a whole DataFrame crosses the boundary in one handshake.
 
 use std::ffi::{c_int, c_void, CStr};
-use std::sync::Arc;
 
 use arrow_array::ffi::{from_ffi_and_data_type, FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
-use arrow_array::{new_empty_array, ArrayRef, RecordBatch, RecordBatchIterator, RecordBatchOptions, StructArray};
-use arrow_schema::{ArrowError, DataType, Field, Schema};
+use arrow_array::{new_empty_array, ArrayRef, StructArray};
+use arrow_schema::{ArrowError, DataType};
 use volas_core::Column;
 
-use crate::budget::ImportOptions;
-use crate::column_to_arrow;
+use crate::ImportOptions;
+use crate::export::export_stream;
+use crate::import::{import_batch, import_batches};
 use crate::ffi::{aligned_struct, check_array, check_schema, stream_fields, validate_imported, SchemaKind};
 
 /// Named columns as a one-batch Arrow C-Stream (the DataFrame export). Every column's
@@ -39,18 +39,7 @@ pub fn frame_to_c_stream(
             "column name {bad:?} contains a NUL byte, which the Arrow C interface cannot carry"
         )));
     }
-    let arrays: Vec<ArrayRef> = cols.iter().map(column_to_arrow).collect();
-    let fields: Vec<Field> = names
-        .iter()
-        .zip(&arrays)
-        .map(|(n, a)| Field::new(n, a.data_type().clone(), true))
-        .collect();
-    let schema = Arc::new(Schema::new(fields));
-    let batch = RecordBatch::try_new_with_options(
-        schema.clone(), arrays, &RecordBatchOptions::new().with_row_count(Some(height)),
-    )?;
-    let reader = RecordBatchIterator::new(std::iter::once(Ok(batch)), schema);
-    Ok(FFI_ArrowArrayStream::new(Box::new(reader)))
+    export_stream(names, cols, height)
 }
 
 /// A frame's columns as an export (or an export request) reads them: one name each.
@@ -98,7 +87,8 @@ pub unsafe fn frame_from_c_stream(
 
 /// Consume a stream with explicit options. Conversion layouts and multi-batch imports
 /// copy (many batches share no buffer to borrow). What every column of every batch
-/// would materialize is admitted against the budget, together, before any is built.
+/// would materialize is admitted together, before allocating column storage.
+/// A copied batch is released when its data has been written to the final columns.
 ///
 /// # Safety
 /// `stream` must be live and valid. For `copy=false`, the producer and every alias
@@ -163,19 +153,21 @@ pub unsafe fn frame_from_c_stream_with(
                 "a stream batch cannot hold null rows (a top-level struct with nulls is not a record batch)".into(),
             ));
         }
-        batches.push(RecordBatch::from(StructArray::from(data)));
+        if !fields.is_empty() {
+            batches.try_reserve(1).map_err(|err| ArrowError::MemoryError(err.to_string()))?;
+            let (_, columns, _) = StructArray::from(data).into_parts();
+            batches.push(columns);
+        }
     }
     let names: Vec<String> = fields.iter().map(|f| f.name().clone()).collect();
-    // Each column's chunks, one per batch. One batch is borrowed where layouts match (or
-    // copied, on request). Many batches share no buffer: each column is written once
-    // into its owned snapshot, every batch read through its own buffers and dictionary
-    // — never concatenated first (which would re-key merged dictionaries and decode
-    // their unchecked string values).
-    let columns: Vec<Vec<ArrayRef>> = match batches.as_slice() {
-        [] => fields.iter().map(|f| vec![new_empty_array(f.data_type())]).collect(),
-        _ => (0..names.len()).map(|i| batches.iter().map(|b| b.column(i).clone()).collect()).collect(),
+    let cols = match batches.as_slice() {
+        [] => {
+            let columns: Vec<ArrayRef> = fields.iter().map(|f| new_empty_array(f.data_type())).collect();
+            import_batch(&columns, options)?
+        }
+        [batch] => import_batch(batch, options)?,
+        _ => import_batches(batches, height, options)?,
     };
-    let cols = crate::import::import_columns(&columns, options)?;
     Ok((names, cols, height))
 }
 
@@ -192,6 +184,9 @@ unsafe fn stream_error(stream: &mut FFI_ArrowArrayStream, rc: c_int) -> ArrowErr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchOptions};
+    use arrow_schema::{Field, Schema};
 
     /// Every batch of a stream is read through its own dictionary: two batches whose
     /// 64-entry dictionaries merge past an `int8` key import, whether borrowing or copying.

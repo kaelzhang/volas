@@ -291,6 +291,20 @@ def test_empty_frame_accepts_empty_arrow_requested_schema():
     assert pa.table(df, schema=pa.schema([])).num_rows == 2
 
 
+@pytest.mark.parametrize("values,dtype,expected", [
+    ([True, volas.NA], "bool", [True, None]),
+    ([1.0, float("nan")], "float64", [1.0, None]),
+])
+def test_arrow_stream_aliases_share_the_exported_buffers(values, dtype, expected):
+    series = s(values, dtype=dtype)
+    frame = volas.DataFrame({"price": series, "alias": series})
+
+    table = frame.to_arrow()
+    first, second = table["price"].chunk(0), table["alias"].chunk(0)
+    assert first.to_pylist() == second.to_pylist() == expected
+    assert [buffer.address for buffer in first.buffers()] == [buffer.address for buffer in second.buffers()]
+
+
 def test_frame_from_multi_chunk_table():
     chunked = pa.table({"v": pa.chunked_array([[1, 2], [3, 4]])})
     assert volas.DataFrame.from_arrow(chunked)["v"].to_list() == [1, 2, 3, 4]

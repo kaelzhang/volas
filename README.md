@@ -273,6 +273,8 @@ conversion are copied. Keep borrowed Arrow data and all its aliases immutable
 while imported objects or views survive. Use `copy=True` for an owned snapshot.
 An import that would materialize more than `max_bytes` (at most, and by default, the
 host's physical memory) raises `ValueError` before it allocates.
+Arrow exports share repacked bitmaps for aliased columns and raise `MemoryError`
+if the export's new storage exceeds the host's physical memory.
 
 <!-- doc-example: setup
 import pyarrow as pa

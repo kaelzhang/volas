@@ -41,7 +41,7 @@ pub use column::{
     ColumnView, CombineOp, FoldPlan, LosslessCast, RowGroups, Scalar, WindowOutputKind,
 };
 pub use numeric::{binary_supertype, fits, Numeric};
-pub use validity::{Bitmap, Validity};
+pub use validity::{Bitmap, Validity, ValidityBuilder};
 pub use dataframe::{
     AdmittedAppend, AdmittedBar, AdmittedBars, BarReduction, Carried, CarriedStates, CheckpointFold, CompactionCheckpoint, Derivation, FoldLayout, FrameSlicePlan, Anchors, CellWrite, CellWrites, Checkpoint, CheckpointRef, ComputedContinuation, Continuation, DataFrame, Directive, History, Reach, Replay, Retained, StaleComputed, StateWords,
 };

@@ -4,12 +4,12 @@
 
 use std::ffi::{c_void, CStr};
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods, PyTuple};
 use volas_arrow::{
     check_column_request, check_frame_request, column_from_c_capsules_with, column_to_c_data, column_to_c_schema, frame_from_c_stream_with,
-    frame_to_c_stream, ImportOptions,
+    frame_to_c_stream, ArrowError, ImportOptions,
 };
 use volas_core::Column;
 
@@ -44,6 +44,13 @@ fn arrow_err(e: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(format!("Arrow C-Data interface error: {e}"))
 }
 
+fn export_err(error: ArrowError) -> PyErr {
+    match error {
+        ArrowError::MemoryError(message) => PyMemoryError::new_err(message),
+        other => arrow_err(other),
+    }
+}
+
 /// `__arrow_c_schema__`: a lone `arrow_schema` capsule describing the column's dtype.
 pub(crate) fn column_c_schema<'py>(
     py: Python<'py>,
@@ -66,7 +73,7 @@ pub(crate) fn column_c_array<'py>(
         // the check only reads it.
         unsafe { check_column_request(requested_schema(requested)?, col.dtype()) }.map_err(arrow_err)?;
     }
-    let (array, schema) = column_to_c_data(col).map_err(arrow_err)?;
+    let (array, schema) = column_to_c_data(col).map_err(export_err)?;
     let schema_cap = PyCapsule::new_with_value(py, schema, SCHEMA_NAME)?;
     let array_cap = PyCapsule::new_with_value(py, array, ARRAY_NAME)?;
     PyTuple::new(py, [schema_cap.into_any(), array_cap.into_any()])
@@ -102,7 +109,7 @@ pub(crate) fn frame_c_stream<'py>(
         // the check only reads it.
         unsafe { check_frame_request(requested_schema(requested)?, names, cols) }.map_err(arrow_err)?;
     }
-    PyCapsule::new_with_value(py, frame_to_c_stream(names, cols, height).map_err(arrow_err)?, STREAM_NAME)
+    PyCapsule::new_with_value(py, frame_to_c_stream(names, cols, height).map_err(export_err)?, STREAM_NAME)
 }
 
 /// `(names, columns, height)` from any object exposing `__arrow_c_stream__` (a pyarrow
