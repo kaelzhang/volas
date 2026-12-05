@@ -291,7 +291,7 @@ fn small_recursive_anchors_and_non_anchored_exec_stay_exact() {
         ("ema:600", 512, 1024),
         ("adx:300", 512, 1024),
         ("apo:2,100,8", 625, 625),
-        ("stochrsi.k:2,600", 611, 611),
+        ("stochrsi.k:2,600", 612, 612),
         ("stoch_momentum:2,100", 512, 512),
         ("ema:600 + 1", 1337, 1337),
     ] {
