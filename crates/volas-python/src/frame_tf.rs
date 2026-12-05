@@ -6,11 +6,22 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use volas_core::{CellWrites, Column, DataFrame, Derivation, IndexKind};
+use volas_core::{
+    BufferKind, CellWrites, Column, DataFrame, Derivation, IndexKind, Lifetime, LosslessCast,
+    MaterializationPlan, MemoryBudget, PlanSlot, SharingMode,
+};
 use volas_time::{AggSpec, OpenPeriod, PeriodAggregate, TimeFrame};
 
 #[allow(unused_imports)]
 use crate::*;
+
+enum FollowColumn<'a> {
+    Missing(volas_core::DType, PlanSlot),
+    Retain {
+        casts: Option<(LosslessCast<'a>, LosslessCast<'a>)>,
+        cell: &'a Column,
+    },
+}
 
 /// Live cumulation state carried by a tf-aware DataFrame (set via the `time_frame`
 /// constructor arg or `cumulate`): the target frame, the per-column aggregators, and
@@ -440,9 +451,13 @@ impl TfState {
         };
         let held = open.bars();
         let n = held.height();
-        let (names, mut columns) = (after.names().to_vec(), Vec::new());
-        let alloc_bytes = names.iter().try_fold(0u128, |sum, name| -> PyResult<u128> {
-            let cell = after.column(name).map_err(pyerr)?;
+        let mut mat = MaterializationPlan::new("open period bytes", n);
+        let output = mat.push(
+            BufferKind::RawWords { count: after.width(), elem_bytes: std::mem::size_of::<Column>() },
+            SharingMode::Owned, Lifetime::Persistent,
+        );
+        let mut changes = volas_core::reserve_rows(after.width(), "open period column plans").map_err(pyerr)?;
+        for (name, cell) in after.names().iter().zip(after.columns()) {
             let dtype = cell.dtype();
             let op = self.cumulators.agg_for(name).as_combine_op();
             if !op.supports(dtype) {
@@ -451,42 +466,66 @@ impl TfState {
                     op.name()
                 ))));
             }
-            let bytes = match held.column(name) {
-                Ok(bars) if bars.dtype() == dtype => 0,
-                Ok(bars) => volas_core::plan_column_op(bars, volas_core::ColumnOp::Astype(dtype)).persistent_bytes(),
-                Err(_) => Column::na_buffer_kind(dtype, n).bytes(),
-            };
-            Ok(sum.saturating_add(bytes))
-        })?;
-        volas_core::admit_bytes(n, alloc_bytes, "open period bytes").map_err(pyerr)?;
-        for name in &names {
-            let cell = after.column(name).map_err(pyerr)?;
-            let dtype = cell.dtype();
-            let Ok(bars) = held.column(name) else {
-                self.refold_next = true;
-                columns.push(Column::na_of(dtype, n).map_err(pyerr)?);
-                continue;
-            };
-            let kept = bars.convert_lossless(dtype).ok().filter(|_| {
-                let was = before.column(name);
-                was.ok().and_then(|w| w.convert_lossless(dtype).ok()).is_some_and(|w| w.equals_exact(cell))
-            });
-            columns.push(match kept {
-                Some(bars) => bars,
-                None if n == 1 => {
-                    self.refold_next = true;
-                    cell.clone()
-                },
-                None => {
-                    return Err(PyValueError::new_err(format!(
-                        "cannot overwrite column {name:?} of the forming row: it is the cumulation \
-                         of the {n} fine bars folded into the open period, so no single value \
-                         replaces it exactly. Write to closed rows, or re-send the latest fine bar \
-                         with corrected values."
-                    )))
+            let action = match held.column(name) {
+                Ok(bars) => {
+                    let planned = bars.plan_lossless_cast(dtype, &mut mat, Lifetime::Persistent, 0);
+                    let casts = if let Some(bars) = defer_non_memory(planned)? {
+                        // The old forming row has the same data schema as the held bars.
+                        let was = before.column(name).map_err(pyerr)?;
+                        let before = was.plan_lossless_cast(
+                            dtype, &mut mat, Lifetime::Transient { stage: 1 }, 1,
+                        ).map_err(pyerr)?;
+                        Some((bars, before))
+                    } else {
+                        None
+                    };
+                    FollowColumn::Retain { casts, cell }
                 }
-            });
+                Err(_) => FollowColumn::Missing(dtype, mat.push(
+                    Column::na_buffer_kind(dtype, n), SharingMode::Owned, Lifetime::Persistent,
+                )),
+            };
+            changes.push(action);
         }
+        let mut admitted = mat.admit(&mut MemoryBudget::host_default()).map_err(pyerr)?;
+        let mut columns = admitted.alloc_vec(output, changes.len()).map_err(pyerr)?;
+        for (name, action) in after.names().iter().zip(changes) {
+            let next = match action {
+                FollowColumn::Missing(dtype, slot) => {
+                    self.refold_next = true;
+                    Column::na_of_admitted(dtype, n, &mut admitted, slot).map_err(pyerr)?
+                }
+                FollowColumn::Retain { casts, cell } => {
+                    let kept = if let Some((bars, before)) = casts {
+                        if let Some(bars) = defer_non_memory(bars.execute(&mut admitted))? {
+                            defer_non_memory(before.execute(&mut admitted))?
+                                .filter(|was| was.equals_exact(cell)).map(|_| bars)
+                        } else {
+                            before.discard(&mut admitted);
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    match kept {
+                        Some(bars) => bars,
+                        None if n == 1 => {
+                            self.refold_next = true;
+                            cell.clone()
+                        }
+                        None => return Err(PyValueError::new_err(format!(
+                            "cannot overwrite column {name:?} of the forming row: it is the cumulation \
+                             of the {n} fine bars folded into the open period, so no single value \
+                             replaces it exactly. Write to closed rows, or re-send the latest fine bar \
+                             with corrected values."
+                        ))),
+                    }
+                }
+            };
+            columns.push(next);
+        }
+        admitted.finish();
+        let names = after.names().to_vec();
         let bars = DataFrame::new(names, columns, Some((**held.index()).clone())).map_err(pyerr)?;
         self.open = Some(OpenPeriod::new(bars).map_err(pyerr)?);
         Ok(())
@@ -614,10 +653,9 @@ impl PyDataFrame {
             }
             if TRACK_REPLACEMENT && i == 0 { replaced = true; }
             let open = tfs.open.as_mut().unwrap();
-            let rebuilt = if tfs.aggregate.is_none() {
+            let mut rebuilt = if tfs.aggregate.is_none() {
                 defer_non_memory(PeriodAggregate::new(open, &tfs.cumulators, frame, &tz))?
             } else { None };
-            // Exceptional re-reduction retains its independent checked entry.
             let push = open.check_timed(&timed).map_err(pyerr)?;
             let resent = push.replaces();
             if resent || tfs.refold_next {
@@ -625,9 +663,9 @@ impl PyDataFrame {
                     // Validate each column's reduction AND historical dtype in one
                     // pass, against the destination, before changing a checkpoint.
 
-                    if tfs.aggregate.is_none() { tfs.aggregate = rebuilt; }
-                    let aggregate = tfs.aggregate.as_mut().unwrap();
+                    let aggregate = tfs.aggregate.as_mut().or(rebuilt.as_mut()).unwrap();
                     aggregate.refold_bar(inner, &push).map_err(pyerr)?;
+                    if tfs.aggregate.is_none() { tfs.aggregate = rebuilt; }
                 } else {
                     // A lossless dtype write can leave the displayed coarse value
                     // valid while reducing the converted fine bars overflows. Keep
@@ -637,9 +675,10 @@ impl PyDataFrame {
                     let mut next = open.clone();
                     next.push(bar).map_err(pyerr)?;
                     let ops: Vec<_> = bar.names().iter().enumerate().map(|(i, name)| (inner.column_pos(name).unwrap(), i, tfs.cumulators.agg_for(name).as_combine_op())).collect();
+                    let aggregate = defer_non_memory(PeriodAggregate::new(&next, &tfs.cumulators, frame, &tz))?;
                     inner.refold_forming_row(inner.height() - 1, next.bars(), &ops).map_err(pyerr)?;
                     *open = next;
-                    tfs.aggregate = defer_non_memory(PeriodAggregate::new(open, &tfs.cumulators, frame, &tz))?;
+                    tfs.aggregate = aggregate;
                     tfs.open_key = Some(key);
                     tfs.refold_next = false;
                     continue;

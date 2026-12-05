@@ -38,12 +38,12 @@ pub use column::{
     admit_column_bytes, astype_str_payload_bytes, clip_output_dtype, na_storage_bytes,
     plan_column_op, sum_column_bytes, AdmittedColumnOps, BinOp, BoolOp, CmpOp, Column,
     ColumnBorrowExport, ColumnExport, ColumnIdentity, ColumnOp, ColumnOpAction, ColumnOpPlan,
-    ColumnView, CombineOp, RowGroups, Scalar, WindowOutputKind,
+    ColumnView, CombineOp, FoldPlan, LosslessCast, RowGroups, Scalar, WindowOutputKind,
 };
 pub use numeric::{binary_supertype, fits, Numeric};
 pub use validity::{Bitmap, Validity};
 pub use dataframe::{
-    AdmittedAppend, AdmittedBar, AdmittedBars, Carried, CarriedStates, CheckpointFold, CompactionCheckpoint, Derivation, FoldLayout, Anchors, CellWrite, CellWrites, Checkpoint, CheckpointRef, ComputedContinuation, Continuation, DataFrame, Directive, History, Reach, Replay, Retained, StaleComputed, StateWords,
+    AdmittedAppend, AdmittedBar, AdmittedBars, BarReduction, Carried, CarriedStates, CheckpointFold, CompactionCheckpoint, Derivation, FoldLayout, FrameSlicePlan, Anchors, CellWrite, CellWrites, Checkpoint, CheckpointRef, ComputedContinuation, Continuation, DataFrame, Directive, History, Reach, Replay, Retained, StaleComputed, StateWords,
 };
 pub use dtype::DType;
 pub use error::{IoFailure, Result, VolasError};

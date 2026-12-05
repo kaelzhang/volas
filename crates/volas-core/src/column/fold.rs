@@ -18,6 +18,8 @@
 
 use super::*;
 use crate::buffer::Float;
+use crate::{AdmittedPlan, PlanSlot, ValiditySpec};
+use super::groups::FoldStorage;
 
 /// An aggregation as an in-place single-cell fold ([`Column::combine_at`]): fold one
 /// incoming value into a forming aggregate without re-reducing the period or
@@ -82,16 +84,13 @@ impl Column {
     /// a separate preflight: arithmetic may fail on the unpublished candidate.
     pub fn reduce_selection(&self, op: CombineOp, kept: &[usize]) -> Result<Column> {
         if !op.supports(self.dtype()) { return Err(op.unsupported(self.dtype())); }
-        let first = kept.first().ok_or_else(|| VolasError::Value("aggregation requires at least one row".into()))?;
-        if kept.iter().any(|&i| i >= self.len()) {
-            return Err(VolasError::Value("aggregation row is outside the column".into()));
+        if kept.is_empty() {
+            return Err(VolasError::Value("aggregation requires at least one row".into()));
         }
-        if matches!(self.data, ColumnData::Str(..)) {
-            return self.endpoint_columns(op, std::iter::once(kept), 0, 0, false, false);
-        }
-        let mut out = self.take(&[*first])?;
-        out.reduce_into(0, op, self, kept.iter().copied())?;
-        Ok(out)
+        let groups = super::RowGroups::single(kept, self.len()).map_err(|_| {
+            VolasError::Value("aggregation row is outside the column".into())
+        })?;
+        groups.reduce_with_spare(self, op, 0, 0).map_err(|(_, error)| error)
     }
 
     /// Whether this cell is a missing aggregation input. Raw storage validity is
@@ -118,99 +117,87 @@ impl Column {
         }
     }
 
-    /// The grouped fold with capacity for a following append. `spare_bytes` is
-    /// the additional UTF-8 payload size; fixed-width columns only use `spare_rows`.
-    pub(crate) fn reduce_groups_with_spare<'a>(
+    pub(super) fn reduce_groups_admitted<'a>(
         &self,
         op: CombineOp,
         groups: impl ExactSizeIterator<Item = &'a [usize]> + Clone,
-        spare_rows: usize,
-        spare_bytes: usize,
-        first_append_headroom: bool,
+        capacity: FoldStorage,
+        admitted: &mut AdmittedPlan,
+        slot: PlanSlot,
     ) -> std::result::Result<Column, (usize, VolasError)> {
-        if !op.supports(self.dtype()) {
-            return Err((0, op.unsupported(self.dtype())));
-        }
-        let finite = match self {
-            Column { data: ColumnData::F64(s) } => finite_group_inputs(s, &groups),
-            Column { data: ColumnData::F32(s) } => finite_group_inputs(s, &groups),
+        let output = FoldOutput { capacity, admitted, slot };
+        let finite = match &self.data {
+            ColumnData::F64(s) => finite_group_inputs(s, &groups),
+            ColumnData::F32(s) => finite_group_inputs(s, &groups),
             _ => false,
         };
         if op.is_endpoint() {
-            return self
-                .endpoint_columns(op, groups, spare_rows, spare_bytes, finite, first_append_headroom)
-                .map_err(|e| (0, e));
+            return self.endpoint_columns(op, groups, finite, output).map_err(|e| (0, e));
         }
-        Ok(match self {
-            Column { data: ColumnData::F64(s) } => Column::f64(collect_with_spare(groups.map(|r| float_reduce(op, s, r[0], r[1..].iter().copied(), finite)), spare_rows).map_err(|e| (0, e))?),
-            Column { data: ColumnData::F32(s) } => Column::f32(collect_with_spare(groups.map(|r| float_reduce(op, s, r[0], r[1..].iter().copied(), finite)), spare_rows).map_err(|e| (0, e))?),
-            Column { data: ColumnData::I64(s, sv) } => {
-                let (values, valid) = int_groups(op, s, sv, groups, DType::I64, spare_rows)?;
+        Ok(match &self.data {
+            ColumnData::F64(s) => Column::f64(output.collect(groups.map(|r| float_reduce(op, s, r[0], r[1..].iter().copied(), finite))).map_err(|e| (0, e))?),
+            ColumnData::F32(s) => Column::f32(output.collect(groups.map(|r| float_reduce(op, s, r[0], r[1..].iter().copied(), finite))).map_err(|e| (0, e))?),
+            ColumnData::I64(s, sv) => {
+                let (values, valid) = int_groups(op, s, sv, groups, DType::I64, output)?;
                 Column::i64_masked(values, valid)
             }
-            Column { data: ColumnData::I32(s, sv) } => {
-                let (values, valid) = int_groups(op, s, sv, groups, DType::I32, spare_rows)?;
+            ColumnData::I32(s, sv) => {
+                let (values, valid) = int_groups(op, s, sv, groups, DType::I32, output)?;
                 Column::i32_masked(values, valid)
             }
-            Column { data: ColumnData::Datetime(s) } => Column::datetime(collect_with_spare(groups.map(|r| instant_reduce(op, s, r[0], r[1..].iter().copied())), spare_rows).map_err(|e| (0, e))?),
+            ColumnData::Datetime(s) => Column::datetime(output.collect(groups.map(|r| instant_reduce(op, s, r[0], r[1..].iter().copied()))).map_err(|e| (0, e))?),
             _ => unreachable!("the support table admits no other pair"), // LCOV_EXCL_LINE
         })
     }
 
-    /// Endpoints write directly to the final typed values. Only strings need a
-    /// position pass to learn the exact UTF-8 byte capacity before gathering.
     fn endpoint_columns<'a>(
-        &self, op: CombineOp, groups: impl ExactSizeIterator<Item = &'a [usize]>,
-        spare: usize, bytes: usize, finite: bool, first_append_headroom: bool,
+        &self, op: CombineOp, groups: impl ExactSizeIterator<Item = &'a [usize]> + Clone,
+        finite: bool, mut output: FoldOutput<'_>,
     ) -> Result<Column> {
-        Ok(match self {
-            Column { data: ColumnData::F64(s) } => {
-                let (values, _, missing) = float_endpoint_values(op, groups, s, spare, finite)?;
+        Ok(match &self.data {
+            ColumnData::F64(s) => {
+                let (values, missing) = float_endpoint_values(op, groups, s, finite, output)?;
                 let mut out = Column::f64(values);
-                // Match the original builder's learned NaN fact as well as its bits.
                 if let (Some(row), Column { data: ColumnData::F64(v) }) = (missing, &mut out) { v.set(row, f64::NAN); }
                 out
             }
-            Column { data: ColumnData::F32(s) } => {
-                let (values, _, missing) = float_endpoint_values(op, groups, s, spare, finite)?;
+            ColumnData::F32(s) => {
+                let (values, missing) = float_endpoint_values(op, groups, s, finite, output)?;
                 let mut out = Column::f32(values);
                 if let (Some(row), Column { data: ColumnData::F32(v) }) = (missing, &mut out) { v.set(row, f32::NAN); }
                 out
             }
-            Column { data: ColumnData::Datetime(s) } => {
-                let (values, _, _) = endpoint_values(op, groups, s, |r| s[r] != i64::MIN, |_| i64::MIN, spare)?;
+            ColumnData::Datetime(s) => {
+                let (values, _, _) = endpoint_values(op, groups, s, |r| s[r] != i64::MIN, |_| i64::MIN, output)?;
                 Column::datetime(values)
             }
-            Column { data: ColumnData::I64(s, v) } => {
-                let (values, valid, _) = endpoint_values(op, groups, s, |r| v.is_valid(r), |x| x, spare)?;
+            ColumnData::I64(s, v) => {
+                let (values, valid, _) = endpoint_values(op, groups, s, |r| v.is_valid(r), |x| x, output)?;
                 Column::i64_masked(values, valid)
             }
-            Column { data: ColumnData::I32(s, v) } => {
-                let (values, valid, _) = endpoint_values(op, groups, s, |r| v.is_valid(r), |x| x, spare)?;
+            ColumnData::I32(s, v) => {
+                let (values, valid, _) = endpoint_values(op, groups, s, |r| v.is_valid(r), |x| x, output)?;
                 Column::i32_masked(values, valid)
             }
-            Column { data: ColumnData::Bool(s, v) } => {
-                let (values, valid, _) = endpoint_values(op, groups, s, |r| v.is_valid(r), |x| x, spare)?;
+            ColumnData::Bool(s, v) => {
+                let (values, valid, _) = endpoint_values(op, groups, s, |r| v.is_valid(r), |x| x, output)?;
                 Column::bool_masked(values, valid)
             }
-            Column { data: ColumnData::Str(b, v) } => {
-                let n = groups.len();
-                let mut valid = Validity::default();
-                let mut positions = Vec::with_capacity(n);
-                let mut data_size = 0u128;
-                for (i, rows) in groups.enumerate() {
-                    let first = rows[0];
-                    let (present, last) = endpoint_scan(first, rows[1..].iter().copied(), |r| v.is_valid(r));
-                    valid.set_in_bounds(i, n, present);
-                    if present {
-                        let pos = if op == CombineOp::Replace { last } else { first };
-                        data_size = data_size.saturating_add(b.get(pos).len() as u128);
-                        positions.push(Some(pos));
-                    } else {
-                        positions.push(None);
-                    }
+            ColumnData::Str(buffer, valid) => {
+                let FoldStorage { rows, spare_rows, payload_bytes, spare_bytes, validity } = output.capacity;
+                let capacity_error = |_| crate::materialization::reservation_error(rows, "string bytes");
+                let mut builder = output.admitted.alloc_str_builder(
+                    output.slot, rows, spare_rows,
+                    usize::try_from(payload_bytes).map_err(capacity_error)?,
+                    usize::try_from(spare_bytes).map_err(capacity_error)?,
+                )?;
+                let mut mask = output.validity(validity)?;
+                for (i, rows_in_group) in groups.enumerate() {
+                    let value = string_endpoint(buffer, valid, op, rows_in_group);
+                    builder.push(value.unwrap_or(""));
+                    mask.set_in_bounds(i, rows, value.is_some());
                 }
-                Column::str_gather_optional(b, &positions, valid, data_size, spare, bytes, first_append_headroom)?
+                Column { data: ColumnData::Str(builder.finish(), mask) }
             }
         })
     }
@@ -514,23 +501,58 @@ impl Column {
     }
 }
 
+struct FoldOutput<'a> {
+    capacity: FoldStorage,
+    admitted: &'a mut AdmittedPlan,
+    slot: PlanSlot,
+}
+
+impl FoldOutput<'_> {
+    fn validity(&mut self, validity: ValiditySpec) -> Result<Validity> {
+        if let ValiditySpec::Bitmap { rows } = validity {
+            return self.admitted.alloc_validity_all_missing(self.slot, rows);
+        }
+        Ok(Validity::dense())
+    }
+
+    fn fixed<T>(&mut self) -> Result<(Vec<T>, Validity)> {
+        let FoldStorage { rows, validity, .. } = self.capacity;
+        let values = self.admitted.alloc_vec(self.slot, rows)?;
+        Ok((values, self.validity(validity)?))
+    }
+
+    fn collect<T>(mut self, values: impl ExactSizeIterator<Item = T>) -> Result<Vec<T>> {
+        let (mut output, _) = self.fixed()?;
+        output.extend(values);
+        Ok(output)
+    }
+}
+
 fn int_groups<'a, T: crate::buffer::Element + Copy + Into<i64> + TryFrom<i64>>(
     op: CombineOp,
     s: &[T],
     sv: &Validity,
     groups: impl ExactSizeIterator<Item = &'a [usize]>,
     dtype: DType,
-    spare: usize,
+    mut output: FoldOutput<'_>,
 ) -> std::result::Result<(Vec<T>, Validity), (usize, VolasError)> {
     let n = groups.len();
-    let mut valid = Validity::default();
-    let mut values = reserve_with_spare(n, spare, "column values").map_err(|e| (0, e))?;
+    let (mut values, mut valid) = output.fixed().map_err(|e| (0, e))?;
     for (i, rows) in groups.enumerate() {
         let value = int_reduce(op, s, sv, rows[0], rows[1..].iter().copied(), dtype).map_err(|e| (i, e))?;
         valid.set_in_bounds(i, n, value.is_some());
         values.push(value.unwrap_or(s[rows[0]]));
     }
     Ok((values, valid))
+}
+
+pub(super) fn string_endpoint<'a>(
+    buffer: &'a crate::StrBuffer, valid: &Validity, op: CombineOp, rows: &[usize],
+) -> Option<&'a str> {
+    let first = rows[0];
+    let last = rows[rows.len() - 1];
+    (!valid.has_nulls() || rows.iter().all(|&row| valid.is_valid(row)))
+        .then(|| buffer.get(endpoint_position(op, first, last, true)))
 }
 
 fn instant_reduce(op: CombineOp, s: &[i64], first: usize, rest: impl Iterator<Item = usize>) -> i64 {
@@ -603,17 +625,18 @@ fn float_endpoint_scan<T: Float>(s: &Buffer<T>, first: usize, rest: impl Iterato
 
 fn float_endpoint_values<'a, T: FloatInput>(
     op: CombineOp, groups: impl ExactSizeIterator<Item = &'a [usize]>,
-    s: &Buffer<T>, spare: usize, finite: bool,
-) -> Result<(Vec<T>, Validity, Option<usize>)> {
+    s: &Buffer<T>, finite: bool, output: FoldOutput<'_>,
+) -> Result<(Vec<T>, Option<usize>)> {
     if finite {
-        let values = collect_with_spare(groups.map(|rows| {
+        let values = output.collect(groups.map(|rows| {
             let first = rows[0];
             let last = rows[rows.len() - 1];
             s[endpoint_position(op, first, last, true)]
-        }), spare)?;
-        Ok((values, Validity::default(), None))
+        }))?;
+        Ok((values, None))
     } else {
-        endpoint_values(op, groups, s, |r| !s[r].is_missing_value(), |_| T::NAN, spare)
+        let (values, _, missing) = endpoint_values(op, groups, s, |r| !s[r].is_missing_value(), |_| T::NAN, output)?;
+        Ok((values, missing))
     }
 }
 
@@ -830,35 +853,18 @@ pub(super) fn reserved_capacity<T>(len: usize, spare: usize) -> usize {
     if spare == 0 { capacity } else { capacity.max(if std::mem::size_of::<T>() == 1 { 8 } else { 4 }) }
 }
 
-/// Reserve exact capacity for `len + spare` elements (keeping the normal Vec growth
-/// minimum when `spare > 0`), admitting host physical memory and failing cleanly.
-fn reserve_with_spare<T>(len: usize, spare: usize, storage: &'static str) -> Result<Vec<T>> {
-    let _ = len
-        .checked_add(spare)
-        .ok_or_else(|| crate::materialization::reservation_error(len, storage))?;
-    crate::reserve_rows(reserved_capacity::<T>(len, spare), storage)
-}
-
-/// Materialize an exact-length iterator once, retaining spare append capacity.
-pub(super) fn collect_with_spare<T>(values: impl ExactSizeIterator<Item = T>, spare: usize) -> Result<Vec<T>> {
-    let mut out = reserve_with_spare(values.len(), spare, "column values")?;
-    out.extend(values);
-    Ok(out)
-}
-
 fn endpoint_values<'a, T: Copy>(
     op: CombineOp, groups: impl ExactSizeIterator<Item = &'a [usize]>, source: &[T],
-    present: impl Fn(usize) -> bool, absent: impl Fn(T) -> T, spare: usize,
+    present: impl Fn(usize) -> bool, absent: impl Fn(T) -> T, mut output: FoldOutput<'_>,
 ) -> Result<(Vec<T>, Validity, Option<usize>)> {
     let n = groups.len();
-    let mut values = reserve_with_spare(n, spare, "column values")?;
-    let mut valid = Validity::default();
+    let (mut values, mut valid) = output.fixed()?;
     let mut missing = None;
     for (i, rows) in groups.enumerate() {
         let first = rows[0];
         let (present, last) = endpoint_scan(first, rows[1..].iter().copied(), &present);
         let row = endpoint_position(op, first, last, present);
-        valid.set_in_bounds(i, n, present);
+        if valid.has_nulls() { valid.set_in_bounds(i, n, present); }
         values.push(if present { source[row] } else { missing.get_or_insert(i); absent(source[row]) });
     }
     Ok((values, valid, missing))

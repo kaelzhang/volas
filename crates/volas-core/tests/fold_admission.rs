@@ -518,6 +518,41 @@ fn operation_admission_is_cached_only_after_its_owner_accepts_it() {
 }
 
 #[test]
+fn single_selection_keeps_its_empty_and_out_of_bounds_errors() {
+    let column = Column::i64(vec![1]);
+    for (rows, message) in [
+        (&[][..], "aggregation requires at least one row"),
+        (&[1][..], "aggregation row is outside the column"),
+    ] {
+        assert!(matches!(
+            column.reduce_selection(CombineOp::Keep, rows),
+            Err(volas_core::VolasError::Value(error)) if error == message
+        ));
+    }
+}
+
+#[test]
+fn missing_string_fold_fits_only_offsets_and_validity() {
+    use volas_core::{ColumnView, RowGroups};
+    // The "last" endpoint is missing whenever any input is absent. Its two
+    // offsets and one bitmap word are the entire allocation.
+    let col = Column::str_from_options([Some("masked payload".into()), None]);
+    let groups = RowGroups::single(&[0, 1], 2).unwrap();
+    assert!(groups.prefix(0).reduce(&col, CombineOp::Keep).unwrap().is_empty());
+    let groups = groups.prefix(1);
+    let mut mat = volas_core::MaterializationPlan::new("fold", 1);
+    let fold = groups.plan_fold(&mut mat, &col, CombineOp::Replace, 0, 0).unwrap();
+    assert_eq!(mat.peak_bytes(), 24);
+    let mut budget = volas_core::MemoryBudget::with_cap(Some(24));
+    let mut admitted = mat.admit(&mut budget).unwrap();
+    let output = fold.execute(&mut admitted).unwrap();
+    admitted.finish();
+    let ColumnView::Str(buf, _) = output.view() else { unreachable!() };
+    assert!(buf.buffers().1.as_slice().is_empty());
+    assert!(!output.is_valid(0));
+}
+
+#[test]
 fn missing_string_endpoint_writes_empty_payload_not_first_cell() {
     use volas_core::{ColumnView, RowGroups};
 
@@ -541,9 +576,17 @@ fn missing_string_endpoint_writes_empty_payload_not_first_cell() {
         assert!(reduced.is_valid(1));
         let ColumnView::Str(buf, _) = reduced.view() else { unreachable!() };
         assert_eq!(buf.buffers().1.as_slice(), b"ok");
-        assert_eq!(nested.reduce_bytes(&col, op, 2, 4), groups.reduce_bytes(&col, op, 2, 4));
+        let mut nested_plan = volas_core::MaterializationPlan::new("fold", 2);
+        nested.plan_fold(&mut nested_plan, &col, op, 2, 4).unwrap();
+        let mut flat_plan = volas_core::MaterializationPlan::new("fold", 2);
+        groups.plan_fold(&mut flat_plan, &col, op, 2, 4).unwrap();
+        assert_eq!(nested_plan.peak_bytes(), flat_plan.peak_bytes());
     }
-    assert_eq!(nested.reduce_bytes(&col, CombineOp::Keep, usize::MAX, 0), u128::MAX);
+    let mut overflow_plan = volas_core::MaterializationPlan::new("fold", 2);
+    assert!(matches!(
+        nested.plan_fold(&mut overflow_plan, &col, CombineOp::Keep, usize::MAX, 0),
+        Err((0, volas_core::VolasError::Memory(_)))
+    ));
 
     // Live forming-row fold marking a string cell missing clears its stored payload
     let mut target = DataFrame::new(

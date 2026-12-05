@@ -1,7 +1,7 @@
 //! Reusable schema proofs and admitted bars for composed live aggregation.
 //! A plan owns schema identities; changing names or dtypes retires an identity.
 use super::*;
-use crate::{CombineOp, DType};
+use crate::{AdmittedPlan, BufferKind, CombineOp, DType, FoldPlan, Lifetime, MaterializationPlan, MemoryBudget, PlanSlot, RowGroups, SharingMode};
 use std::borrow::Cow;
 
 /// A checked mapping from complete data bars to a destination schema.
@@ -46,6 +46,29 @@ impl AdmittedBars<'_, '_> {
 pub struct AdmittedBar<'a, 'p> {
     rows: Cow<'a, DataFrame>,
     layout: &'p FoldLayout,
+}
+
+/// Single-bar reductions tied to an admitted schema and a materialization plan.
+pub struct BarReduction<'a, 'p> {
+    rows: &'a DataFrame,
+    layout: &'p FoldLayout,
+    folds: Vec<FoldPlan<'static, 'a>>,
+    columns: PlanSlot,
+}
+
+impl<'p> BarReduction<'_, 'p> {
+    /// Redeem the planned reductions and attach their checked one-row index.
+    pub fn execute(self, index: Index, admitted: &mut AdmittedPlan) -> Result<AdmittedBar<'static, 'p>> {
+        if index.len() != 1 { return Err(schema_error()); }
+        let mut columns = admitted.alloc_vec(self.columns, self.rows.width())?;
+        for fold in self.folds {
+            columns.push(fold.execute(admitted).map_err(|(_, e)| e)?);
+        }
+        Ok(AdmittedBar {
+            rows: Cow::Owned(self.rows.same_schema(columns, index, 0)),
+            layout: self.layout,
+        })
+    }
 }
 
 impl FoldLayout {
@@ -104,37 +127,31 @@ impl AdmittedBar<'_, '_> {
     /// Immutable admitted values and labels.
     pub fn rows(&self) -> &DataFrame { &self.rows }
 
-    /// Exact reserved bytes for [`Self::reduced`], deduplicating `Arc`-shared columns.
-    pub fn reduced_bytes(&self) -> u128 {
-        let mut cache: [Option<((crate::ColumnIdentity, CombineOp), u128)>; 4] = [None; 4];
-        let mut next_slot = 0usize;
-        let mut total = 8u128;
+    /// Include all columns of this bar in a larger materialization plan.
+    pub fn plan_reduction(&self, mat: &mut MaterializationPlan) -> Result<BarReduction<'_, '_>> {
+        let rows = self.rows.as_ref();
+        let groups = RowGroups::single(&[0], 1).map_err(|(_, e)| e)?;
+        let columns = mat.push(
+            BufferKind::RawWords { count: rows.width(), elem_bytes: std::mem::size_of::<Column>() },
+            SharingMode::Owned, Lifetime::Persistent,
+        );
+        let mut folds = crate::reserve_rows(rows.width(), "bar fold plans")?;
         for &(_, from, op) in &self.layout.ops {
-            let col = &self.rows.columns[from];
-            let key = (col.storage_identity(), op);
-            let bytes = if let Some((_, cached)) = cache.iter().flatten().find(|&&(k, _)| k == key) {
-                *cached
-            } else {
-                let computed = col.reduce_range_bytes(op, 0, 0);
-                cache[next_slot] = Some((key, computed));
-                next_slot = (next_slot + 1) & 3;
-                computed
-            };
-            total = total.saturating_add(bytes);
+            folds.push(groups.plan_fold(mat, &rows.columns[from], op, 0, 0).map_err(|(_, e)| e)?);
         }
-        total
+        Ok(BarReduction { rows, layout: self.layout, folds, columns })
     }
 
     /// Reduce a first bar on an already checked one-row index. Column operations
     /// and source positions come from the layout, rather than a fresh admission.
     pub fn reduced(&self, index: crate::Index) -> Result<AdmittedBar<'static, '_>> {
         if index.len() != 1 { return Err(schema_error()); }
-        crate::admit_bytes(1, self.reduced_bytes(), "cumulated frame bytes")?;
-        let mut columns = self.rows.columns.clone();
-        for &(_, from, op) in &self.layout.ops {
-            columns[from] = self.rows.columns[from].reduce_selection(op, &[0])?;
-        }
-        Ok(AdmittedBar { rows: Cow::Owned(self.rows.same_schema(columns, index, 0)), layout: self.layout })
+        let mut mat = MaterializationPlan::new("cumulated frame bytes", 1);
+        let plan = self.plan_reduction(&mut mat)?;
+        let mut admitted = mat.admit(&mut MemoryBudget::host_default())?;
+        let bar = plan.execute(index, &mut admitted)?;
+        admitted.finish();
+        Ok(bar)
     }
 
     /// Take the admitted immutable row as a standalone frame.
@@ -143,12 +160,17 @@ impl AdmittedBar<'_, '_> {
     /// Append a reduced first bar to its original destination schema. Only the
     /// new label boundary remains; it cannot replace a closed row.
     pub fn append_new(&self, frame: &mut DataFrame) -> Result<()> {
+        self.append_new_with_budget(frame, None)
+    }
+
+    /// Append a reduced bar while accounting for other live allocations.
+    pub fn append_new_with_budget(&self, frame: &mut DataFrame, budget: Option<&mut MemoryBudget>) -> Result<()> {
         self.bind(frame, self.layout)?;
         if frame.has_retained_inputs() {
             for &(dst, from, _) in &self.layout.ops { frame.check_lead_values(&frame.names[dst], &self.rows.columns[from], 0, 1)?; }
         }
         let plan = frame.index.plan_append(&self.rows.index, crate::index::AppendMode::NewRows)?;
-        frame.push_rows(&self.rows, self.layout.leads, plan)
+        frame.push_rows_with_budget(&self.rows, self.layout.leads, plan, budget)
     }
 
     /// The admitted operation for a source column (not a mutable plan).

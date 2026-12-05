@@ -166,6 +166,8 @@ API 概览见[实时累积](../../README.zh-CN.md#实时累积一个-tf-aware-da
 
 所有聚合器（`first`、`last`、`max`、`min`、`sum`）都把 `NaN` 与 `±inf` 输入视为缺失，桶内任一输入缺失就会使该列的聚合结果缺失；原始存储不变，有限输入相加溢出的 IEEE 中间结果仍可为 `±inf`。
 
+批量累积会在分配缓冲区前，一并检查已收口结果、未收口的细 bar 和两份聚合检查点所需的内存。无法预留时抛出 `MemoryError`。实时翻期若无法预留新周期行，也会在改变正在形成的周期前抛出 `MemoryError`。
+
 ## TimeFrame
 
 `TimeFrame` 表示一个 bar 间隔。凡是 volas 需要重采样的地方都接受它：`df.cumulate` 和 `DataFrame` 的 `time_frame` 参数。它既可以写成 `TimeFrame` 常量，也可以写成等价的**字符串标签**。没有 `TimeFrame(...)` 构造函数；请使用下面的常量或标签字符串。`hv` 指标在 directive 中使用标签；各时间框如何年化，见它的[参考条目](https://github.com/kaelzhang/volas/blob/main/docs/indicators-volas.md#user-content-indicator-hv)。

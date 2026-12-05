@@ -233,35 +233,6 @@ impl Column {
         })
     }
 
-    /// Gather optional string positions with spare capacity: `Some(i)` copies `src.get(i)`,
-    /// `None` writes an empty placeholder `""` so missing cells never copy or leak payloads.
-    pub(crate) fn str_gather_optional(
-        src: &crate::StrBuffer,
-        positions: &[Option<usize>],
-        valid: Validity,
-        data_size: u128,
-        spare: usize,
-        bytes: usize,
-        first_append_headroom: bool,
-    ) -> Result<Column> {
-        let (row_cap, data_cap) = if first_append_headroom && spare == 0 && bytes == 0 && !positions.is_empty() {
-            (
-                positions
-                    .len()
-                    .checked_add(1)
-                    .ok_or_else(|| crate::materialization::reservation_error(positions.len(), "string offsets"))?,
-                data_size.saturating_add(8),
-            )
-        } else {
-            str_gather_capacities(positions.len(), data_size, spare, bytes)?
-        };
-        let mut builder = crate::strbuf::StrBufferBuilder::try_with_total(row_cap, data_cap)?;
-        for &pos in positions {
-            builder.push(pos.map_or("", |i| src.get(i)));
-        }
-        Ok(Column { data: ColumnData::Str(builder.finish(), valid) })
-    }
-
     /// Gather optional positions into a new column of the SAME dtype: `Some(i)`
     /// reads row `i`, `None` is a missing cell (dtype-preserving NA — int/bool/str
     /// grow a validity hole, float `NaN`, datetime `NaT`). Backs the window
@@ -407,26 +378,4 @@ pub(crate) fn str_gather_capacities(
         .and_then(|n| n.checked_add(usize::from(spare != 0)))
         .ok_or_else(|| crate::materialization::reservation_error(rows_len, "string offsets"))?;
     Ok((row_capacity, capacity))
-}
-
-/// Exact reserved byte footprint of a string gather planned by [`str_gather_capacities`].
-pub(crate) fn str_gather_reserved_bytes(
-    rows_len: usize,
-    size: u128,
-    spare: usize,
-    bytes: usize,
-    has_nulls: bool,
-) -> u128 {
-    let Ok((row_cap, data_cap)) = str_gather_capacities(rows_len, size, spare, bytes) else {
-        return u128::MAX;
-    };
-    let offsets = (row_cap as u128)
-        .saturating_add(1)
-        .saturating_mul(std::mem::size_of::<i64>() as u128);
-    let valid = if has_nulls {
-        crate::ValiditySpec::Bitmap { rows: rows_len }.bytes()
-    } else {
-        0
-    };
-    offsets.saturating_add(data_cap).saturating_add(valid)
 }

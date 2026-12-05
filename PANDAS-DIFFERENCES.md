@@ -832,6 +832,8 @@ sign that data was missing is the failure this avoids; the indicators then treat
 bar as a missing row. The supported aggregations per dtype are tabled in
 [Cumulation](docs/cumulation.md) (a datetime has no `sum`; `bool` / `str` only
 `first` / `last`), and an unsupported pair is rejected when the frame is built.
+Cumulation or a live rollover raises `MemoryError` if its required buffers
+cannot be reserved. See [live cumulation](docs/dataframe-api.md#live-cumulation--a-tf-aware-dataframe).
 
 ## Bounded DataFrame retention
 

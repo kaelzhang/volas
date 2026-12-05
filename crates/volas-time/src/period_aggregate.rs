@@ -2,10 +2,14 @@
 //! bar can be revised, so even min/max need just this checkpoint, not a tree.
 
 use std::borrow::Cow;
-use volas_core::{AdmittedBar, FoldLayout,CombineOp, DataFrame, IndexKind, Result, Tz, VolasError};
+use volas_core::{
+    AdmittedBar, AdmittedPlan, CombineOp, DataFrame, FoldLayout, IndexKind,
+    MaterializationPlan, MemoryBudget, PlanSlot, Result, RowGroups, Tz, VolasError,
+};
 
-use crate::{aggregate_period, AggSpec, OpenPeriod, TimeFrame};
-use crate::cumulate::{aggregate_period_named, single_period_bytes};
+use crate::{AggSpec, OpenPeriod, TimeFrame};
+use crate::cumulate::{aggregate_period_named, period_key};
+use crate::fold_plan::{row_positions, words, FrameFold, GridLabels, ROLE};
 
 /// The aggregate of an open period, plus the aggregate excluding its latest bar.
 /// Kept separately from the raw [`OpenPeriod`] value: writes or schema changes
@@ -23,40 +27,82 @@ pub struct PeriodAggregate {
     layouts: Option<(FoldLayout, FoldLayout)>,
 }
 
-impl PeriodAggregate {
-    /// Exact reserved bytes for building this period's `current` (and `before_last`
-    /// when `end - start > 1`) from `bars[start..end]`.
-    pub(crate) fn planned_bytes_range(bars: &DataFrame, spec: &AggSpec, start: usize, end: usize) -> u128 {
-        let current = single_period_bytes(bars, spec, start, end - 1);
-        if end - start > 1 {
-            current.saturating_add(single_period_bytes(bars, spec, start, end - 2))
+/// All buffers for the current aggregate and the before-last checkpoint.
+pub(crate) struct PeriodPlan<'g, 's> {
+    bars: &'s DataFrame,
+    positions: &'g [usize],
+    current: FrameFold<'g, 's>,
+    before: Option<FrameFold<'g, 's>>,
+    index: GridLabels<'g>,
+    ops: PlanSlot,
+    missing: PlanSlot,
+    before_missing: PlanSlot,
+}
+
+impl<'g, 's> PeriodPlan<'g, 's> {
+    pub(crate) fn new(
+        mat: &mut MaterializationPlan,
+        bars: &'s DataFrame,
+        positions: &'g [usize],
+        key: &'g [i64; 1],
+        spec: &AggSpec,
+    ) -> Result<Self> {
+        let groups = RowGroups::single(positions, bars.height()).map_err(|(_, e)| e)?;
+        let current = FrameFold::new(mat, bars, groups, spec, 0, 0..0)?;
+        let before = if positions.len() > 1 {
+            let groups = RowGroups::single(&positions[..positions.len() - 1], bars.height()).map_err(|(_, e)| e)?;
+            Some(FrameFold::new(mat, bars, groups, spec, 0, 0..0)?)
         } else {
-            current
-        }
+            None
+        };
+        Ok(Self {
+            bars, positions, current, before,
+            index: GridLabels::new(mat, key, 1),
+            ops: words::<(usize, usize, CombineOp)>(mat, bars.width()),
+            missing: words::<bool>(mat, bars.width()),
+            before_missing: words::<bool>(mat, bars.width()),
+        })
     }
 
+    pub(crate) fn execute(
+        self, admitted: &mut AdmittedPlan, spec: &AggSpec, tf: TimeFrame, tz: &Tz,
+        last_ts: i64,
+    ) -> Result<PeriodAggregate> {
+        let width = self.bars.width();
+        let index = self.index.execute(self.bars.index().name(), tz, admitted)?;
+        let current = self.current.execute(index, admitted)?;
+        let has_before = self.before.is_some();
+        let before_last = match self.before {
+            Some(plan) => plan.execute((**current.index()).clone(), admitted)?,
+            None => current.clone(),
+        };
+        let mut ops = admitted.alloc_vec(self.ops, width)?;
+        ops.extend(self.bars.names().iter().enumerate().map(|(i, name)| (i, i, spec.agg_for(name).as_combine_op())));
+        let mut before_missing = admitted.alloc_vec(self.before_missing, width)?;
+        let mut missing = admitted.alloc_vec(self.missing, width)?;
+        let (&last, prefix) = self.positions.split_last().expect("a period has a fine bar");
+        for col in self.bars.columns() {
+            let before = prefix.iter().any(|&i| col.is_missing_input(i));
+            before_missing.push(before);
+            missing.push(before || col.is_missing_input(last));
+        }
+        Ok(PeriodAggregate { current, before_last, has_before, ops, missing, before_missing, tf, last_ts, layouts: None })
+    }
+}
+
+impl PeriodAggregate {
     /// Build the checkpoints once from the period's distinct, ordered fine bars.
     pub fn new(open: &OpenPeriod, spec: &AggSpec, tf: TimeFrame, tz: &Tz) -> Result<Self> {
         let bars = open.bars();
-        let has_before = bars.height() > 1;
-        volas_core::admit_bytes(
-            1 + usize::from(has_before),
-            Self::planned_bytes_range(bars, spec, 0, bars.height()),
-            "cumulated frame bytes",
-        )?;
-        let current = aggregate_period(bars, spec, tf, tz)?;
-        let before_last = if has_before {
-            let kept: Vec<_> = (0..bars.height() - 1).collect();
-            let columns = bars.names().iter().zip(bars.columns())
-                .map(|(name, col)| spec.agg_for(name).reduce(col, &kept)).collect::<Result<_>>()?;
-            DataFrame::new(bars.names().to_vec(), columns, Some((**current.index()).clone()))?
-        } else {
-            current.clone()
-        };
-        let ops = bars.names().iter().enumerate().map(|(i, name)| (i, i, spec.agg_for(name).as_combine_op())).collect();
-        let before_missing: Vec<_> = bars.columns().iter().map(|c| (0..bars.height() - 1).any(|i| c.is_missing_input(i))).collect();
-        let missing = bars.columns().iter().zip(&before_missing).map(|(c, &before)| before || c.is_missing_input(bars.height() - 1)).collect();
-        Ok(Self { current, before_last, has_before, ops, missing, before_missing, tf, last_ts: open.last_ts(), layouts: None })
+        let key = [period_key(bars, tf, tz)?];
+        let mut budget = MemoryBudget::host_default();
+        let positions = row_positions(bars.height(), &mut budget)?;
+        let mut mat = MaterializationPlan::new(ROLE, 1 + usize::from(bars.height() > 1));
+        let plan = PeriodPlan::new(&mut mat, bars, &positions, &key, spec)?;
+        let mut admitted = mat.admit(&mut budget)?;
+        let aggregate = plan.execute(&mut admitted, spec, tf, tz, open.last_ts())?;
+        admitted.finish();
+        Ok(aggregate)
     }
 
     /// Publish a first period row and retain its aggregate without admitting or
@@ -66,11 +112,7 @@ impl PeriodAggregate {
         Ok(Self::from_current(current, timed))
     }
 
-    pub(crate) fn from_bar(timed: &crate::TimedBar<'_, '_, '_, '_>, name: Option<String>) -> Result<Self> {
-        Ok(Self::from_current(timed.reduced_named(name)?.into_frame(), timed))
-    }
-
-    fn from_current(current: DataFrame, timed: &crate::TimedBar<'_, '_, '_, '_>) -> Self {
+    pub(crate) fn from_current(current: DataFrame, timed: &crate::TimedBar<'_, '_, '_, '_>) -> Self {
         let bar = timed.bar();
         let before_last = current.clone();
         let ops = (0..bar.rows().width()).map(|i| (i, i, bar.operation(i).expect("an admitted bar covers its complete schema"))).collect();

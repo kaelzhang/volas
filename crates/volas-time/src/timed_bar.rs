@@ -1,5 +1,6 @@
 //! One time-grid admission shared by the downstream period operations.
-use volas_core::{AdmittedBar, IndexKind, Result, Tz, VolasError};
+use volas_core::{AdmittedBar, IndexKind, MaterializationPlan, MemoryBudget, Result, Tz, VolasError};
+use crate::fold_plan::{GridLabels, ROLE};
 use crate::TimeFrame;
 
 /// A schema-admitted bar whose instant and period key were computed once by the
@@ -29,18 +30,17 @@ impl<'b, 'a, 'p, 'z> TimedBar<'b, 'a, 'p, 'z> {
     }
 
     pub(crate) fn start_named(&self, target: &mut volas_core::DataFrame, name: Option<String>) -> Result<volas_core::DataFrame> {
-        // Holds both the reduced period checkpoint row and target's appended copy.
-        volas_core::admit_bytes(2, self.reduced_bytes().saturating_mul(2), "cumulated frame bytes")?;
-        let row = self.reduced_named(name)?;
-        row.append_new(target)?;
+        let key = [self.key];
+        let mut mat = MaterializationPlan::new(ROLE, 1);
+        let labels = GridLabels::new(&mut mat, &key, 1);
+        let reduction = self.bar.plan_reduction(&mut mat)?;
+        let mut budget = MemoryBudget::host_default();
+        let mut admitted = mat.admit(&mut budget)?;
+        let index = labels.execute(name.as_deref(), self.tz, &mut admitted)?;
+        let row = reduction.execute(index, &mut admitted)?;
+        admitted.finish();
+        row.append_new_with_budget(target, Some(&mut budget))?;
         Ok(row.into_frame())
-    }
-
-    pub(crate) fn reduced_bytes(&self) -> u128 { self.bar.reduced_bytes() }
-
-    pub(crate) fn reduced_named(&self, name: Option<String>) -> Result<AdmittedBar<'static, '_>> {
-        let index = volas_core::Index::new(name, IndexKind::Datetime(vec![self.key].into(), self.tz.clone()))?;
-        self.bar.reduced(index)
     }
 
     /// The one computed period key.

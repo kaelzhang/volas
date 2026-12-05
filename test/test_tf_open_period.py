@@ -137,6 +137,32 @@ def test_the_dict_form_pads_a_left_out_column_like_every_other_form(tf):
 # --- writes reaching the forming row ---------------------------------------------------
 
 
+def test_single_open_bar_can_be_rewritten_to_an_incompatible_dtype():
+    tf = frame([0], volume=np.array([0.5], dtype=np.float64)).cumulate("5m")
+    tf["volume"] = np.array([1], dtype=np.int32)
+    tf.append(frame([1], volume=np.array([2], dtype=np.int32)))
+    assert tf["volume"].to_list() == [3]
+
+
+def test_resend_repairs_an_integer_overflow_in_a_retyped_open_period():
+    # Each 50 is below half a float32 ULP at this magnitude. The displayed
+    # float32 sum stays at start, while the exact int32 sum would overflow
+    # only upon adding the third 50.
+    start = (1 << 31) - 128
+    tf = frame([0, 1, 2, 3], volume=np.array([start, 50, 50, 50], dtype=np.float32)).cumulate("5m")
+    tf["volume"] = np.array([start], dtype=np.int32)
+    tf.append(frame([3], volume=np.array([0], dtype=np.int32)))
+    assert tf["volume"].to_list() == [start + 100]
+
+
+def test_single_open_bar_can_be_rewritten_to_a_non_numeric_dtype():
+    tf = frame([0], label=[1]).cumulate("5m")
+    tf["label"] = ["x"]
+    tf.append(frame([1], label=["y"]))
+    assert tf["label"].to_list() == ["y"]
+
+
+
 def _live():
     """A 5m frame whose open period holds the three fine bars 09:05, 09:06, 09:07."""
     df = DataFrame(frame([0], close=[1.0], volume=[10.0]), time_frame="5m")

@@ -3,17 +3,18 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ptr;
 
-use volas_core::{Column, DataFrame, Index, IndexKind, Tz, VolasError};
-use volas_time::{AggSpec, Cumulator, TimeFrame};
+use volas_core::{Column, ColumnView, DataFrame, Index, IndexKind, Tz, VolasError};
+use volas_time::{Agg, AggSpec, Cumulator, TimeFrame};
 
 thread_local! {
     static FAIL_LARGE: Cell<usize> = const { Cell::new(0) };
+    static FAIL_SIZE: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 struct FailReservation;
 
 fn should_fail(size: usize) -> bool {
-    if size < 65536 {
+    if size < 65536 || FAIL_SIZE.try_with(Cell::get).ok().flatten().is_some_and(|expected| size != expected) {
         return false;
     }
     FAIL_LARGE
@@ -50,6 +51,37 @@ unsafe impl GlobalAlloc for FailReservation {
 
 #[global_allocator]
 static ALLOCATOR: FailReservation = FailReservation;
+
+#[test]
+fn checkpoint_allocation_failure_is_returned_by_append() {
+    // The raw period holds both strings, but the before-last checkpoint holds
+    // only the 64 KiB first bar. Reject that checkpoint's exact reservation.
+    let fine = DataFrame::new(
+        vec!["label".into()],
+        vec![Column::str(vec!["x".repeat(65_536), "last".into()])],
+        Some(Index::new(None, IndexKind::Datetime(vec![0, 1].into(), Tz::Utc)).unwrap()),
+    )
+    .unwrap();
+    let mut cum = Cumulator::new(TimeFrame::Sec1, AggSpec::from_assignments(Agg::Last, []));
+    FAIL_SIZE.with(|n| n.set(Some(65_536)));
+    FAIL_LARGE.with(|n| n.set(1));
+    let result = cum.append(&fine);
+    let remaining = FAIL_LARGE.with(|n| n.replace(0));
+    FAIL_SIZE.with(|n| n.set(None));
+    assert_eq!(remaining, 0, "the checkpoint reservation must hit the allocator");
+    assert!(matches!(result, Err(VolasError::Memory(_))), "{result:?}");
+    assert!(cum.open_period().is_none());
+    assert!(cum.period_aggregate().is_none());
+    assert_eq!(cum.frame().unwrap().height(), 0);
+
+    cum.append(&fine).unwrap();
+    assert_eq!(cum.open_period().unwrap().bars().height(), 2);
+    let last = cum.last().unwrap().unwrap();
+    let ColumnView::Str(values, _) = last.column("label").unwrap().view() else {
+        panic!("expected string label");
+    };
+    assert_eq!(values.get(0), "last");
+}
 
 #[test]
 fn open_period_index_reservation_failure_does_not_mutate_aggregate_or_double_count() {
