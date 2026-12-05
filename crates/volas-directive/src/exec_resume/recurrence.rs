@@ -172,7 +172,10 @@ pub(crate) fn volatility_values(
 ) -> Option<Result<Column>> {
     let Codec::Volatility(codec) = codec(name, sub, args)? else { return None; };
     Some(bars(ops).and_then(|bars| {
-        let bounded = name == "atr" && ops.all_bounded();
+        // A multi-row normalized range can use the same bounded Wilder walk
+        // as ATR. The period-one projection still reads its lifted activity.
+        let bounded = (name == "atr" || (name == "natr" && arg_usize(args, 0) > 1))
+            && ops.all_bounded();
         volas_compute::pass::ValueSink::run(ops.frame().storage(), |sink| {
             Ok(Column::f64(codec.pass(bars.each_ref().map(Cow::as_ref), bounded, sink)))
         })
