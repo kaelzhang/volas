@@ -24,6 +24,16 @@ pub struct MaStage {
     kind: MaKind,
 }
 
+#[cfg(test)]
+#[test]
+fn finite_stage_initial_width_refuses_overflowing_absolute_positions() {
+    for kind in [0, 5] {
+        let stage = MaStage::new(2, kind).unwrap();
+        assert_eq!(stage.initial_width(2, 0), Some(stage.state_len()));
+        assert_eq!(stage.initial_width(2, usize::MAX), None);
+    }
+}
+
 impl MaStage {
     /// The stage of `matype` over `period` — the type `TA_MA` runs there
     /// ([`super::generic_ma_type`]: any type at period 1 is the identity) — or `None` for

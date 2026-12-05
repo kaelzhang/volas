@@ -62,6 +62,32 @@ pub fn crsi(close: &[f64], rsi_len: usize, streak_len: usize, rank_len: usize) -
     crsi_pass(close, rsi_len, streak_len, rank_len, &mut ())
 }
 
+#[cfg(test)]
+#[test]
+fn crsi_reports_when_only_one_rsi_line_fits() {
+    use crate::pass::ValueSink;
+    use volas_core::{VolasError, materialization::{MaterializationPlan, MemoryBudget}};
+
+    let close = [1.0, 2.0, 3.0];
+    // The three rank buffers fit. After dropping ratios, the streak and rank
+    // leave space for one RSI output, so the second child's error must reach the root.
+    let bytes = 3 * size_of_val(&close) as u64;
+    let mut plan = MaterializationPlan::new("CRSI working lines", close.len());
+    let slot = plan.push_workspace(0, u128::from(bytes));
+    let mut admitted = plan.admit(&mut MemoryBudget::with_cap(Some(bytes))).unwrap();
+    let workspace = admitted.workspace(slot);
+    admitted.finish();
+
+    let result = ValueSink::run(Some(workspace), |sink| {
+        let values = crsi_pass(&close, 1, 1, 1, sink);
+        assert!(values.is_empty());
+        Ok(values)
+    });
+    assert!(matches!(result, Err(VolasError::Memory(message))
+        if message == "cannot reserve 3 CRSI working lines"));
+    assert_eq!(crsi(&close, 1, 1, 1)[2], 200.0 / 3.0);
+}
+
 /// CRSI batch composition publishes its two Wilder pairs and terminal streak.
 pub fn crsi_pass<S: crate::pass::StateSink>(close: &[f64], rsi_len: usize, streak_len: usize, rank_len: usize, states: &mut S) -> Vec<f64> {
     crsi_pass_with(close, rsi_len, streak_len, rank_len, false, states)

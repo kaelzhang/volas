@@ -328,6 +328,43 @@ pub fn stoch_momentum_state_admits(d: usize, signal: Option<usize>, state: &[f64
 mod tests {
     use super::*;
 
+    // At this magnitude the input itself stays on the ordinary path. A
+    // smoothing average can still move a nonzero value below the decay floor.
+    const FLOOR: f64 = f64::from_bits((1023 - 900) << 52);
+
+    #[test]
+    fn smi_recovers_when_only_the_second_midpoint_ema_enters_decay() {
+        let high = [8.0 * FLOOR; 3];
+        let low = [-8.0 * FLOOR; 3];
+        let close = [0.5 * FLOOR, 0.5 * FLOOR, -1.5 * FLOOR];
+        // Midpoint differences [1, 1, -3] give first-EMA values [1, -5/3]
+        // and second-EMA seed -1/3, in units of FLOOR. The range is 16 FLOOR.
+        let values = stoch_momentum_pass(&high, &low, &close, 1, 2, None, &mut ());
+        assert!(values[..2].iter().all(|value| value.is_nan()));
+        assert!((values[2] - (-100.0 / 48.0)).abs() < 1e-14);
+    }
+
+    #[test]
+    fn smi_recovers_when_the_first_width_ema_averages_a_flat_bar() {
+        // A width of FLOOR averaged with a flat bar seeds below the floor.
+        let high = [0.5 * FLOOR, 0.0, 0.5 * FLOOR];
+        let low = high.map(|value| -value);
+        let values = stoch_momentum_pass(&high, &low, &[0.0; 3], 1, 2, None, &mut ());
+        assert!(values[..2].iter().all(|value| value.is_nan()));
+        assert_eq!(values[2], 0.0);
+    }
+
+    #[test]
+    fn smi_recovers_when_only_the_second_width_ema_enters_decay() {
+        // Widths [0, 0, 2] FLOOR give [0, 4/3] outside decay in the first
+        // EMA. The second seeds at 2/3 FLOOR.
+        let high = [0.0, 0.0, FLOOR];
+        let low = high.map(|value| -value);
+        let values = stoch_momentum_pass(&high, &low, &[0.0; 3], 1, 2, None, &mut ());
+        assert!(values[..2].iter().all(|value| value.is_nan()));
+        assert_eq!(values[2], 0.0);
+    }
+
     #[test]
     fn identity_exit_from_lowered_state_lifts_subnormal_bar() {
         let sub = f64::from_bits(1);
