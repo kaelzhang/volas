@@ -87,7 +87,10 @@ pub(super) fn dispatch(
             let (fast, slow) = ((arg_usize(args, 0), mt), (arg_usize(args, 1), mt));
             let (mut f, s) = oscillator_mas(&data, fast, slow, ops.origin());
             if !ops.all_bounded() && (f.iter().any(|x| x.is_infinite()) || s.iter().any(|x| x.is_infinite())) {
-                return f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), name, sub, args, &mut ()));
+                drop((f, s));
+                return volas_compute::pass::ValueSink::run(ops.frame().storage(), |states| {
+                            f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), name, sub, args, states))
+                        });
             }
             for (fast, slow) in f.iter_mut().zip(s) { *fast -= slow; }
             f64col(f)
@@ -106,7 +109,10 @@ pub(super) fn dispatch(
             match sub {
                 None => {
                     if inf_leg {
-                        return f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), name, sub, args, &mut ()));
+                        drop(line);
+                        return volas_compute::pass::ValueSink::run(ops.frame().storage(), |states| {
+                            f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), name, sub, args, states))
+                        });
                     }
                     f64col(line)
                 }
@@ -114,12 +120,18 @@ pub(super) fn dispatch(
                     let sig_spec = (arg_usize(args, 4), arg_usize(args, 5));
                     let hist = sub != Some("signal");
                     if inf_leg || (!ops.all_bounded() && line.iter().any(|x| x.is_infinite())) {
-                        return f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), name, sub, args, &mut ()));
+                        drop(line);
+                        return volas_compute::pass::ValueSink::run(ops.frame().storage(), |states| {
+                            f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), name, sub, args, states))
+                        });
                     }
                     // the MACD line warms up with NaN: not known complete
                     let signal = ma_typed(&line, sig_spec.0, sig_spec.1, false, ops.origin());
                     if !ops.all_bounded() && hist && signal.iter().any(|x| x.is_infinite()) {
-                        return f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), name, sub, args, &mut ()));
+                        drop((line, signal));
+                        return volas_compute::pass::ValueSink::run(ops.frame().storage(), |states| {
+                            f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), name, sub, args, states))
+                        });
                     }
                     if !hist {
                         f64col(signal)
@@ -166,13 +178,16 @@ pub(super) fn dispatch(
             let (p0, p1) = (arg_usize(args, 0), arg_usize(args, 1));
             let f = ma_typed(&data, p0, 0, true, ops.origin());
             let s = ma_typed(&data, p1, 0, true, ops.origin());
-            let line: Vec<f64> = (0..data.len()).map(|i| f[i] - s[i]).collect();
+            let line: Vec<f64> = f.into_iter().zip(s).map(|(fast, slow)| fast - slow).collect();
             match sub {
                 None => f64col(line),
                 _ => {
                     let p2 = arg_usize(args, 2);
                     if !ops.all_bounded() && line.iter().any(|x| x.is_infinite()) {
-                        return f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), name, sub, args, &mut ()));
+                        drop(line);
+                        return volas_compute::pass::ValueSink::run(ops.frame().storage(), |states| {
+                            f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), name, sub, args, states))
+                        });
                     }
                     f64col(ma_typed(&line, p2, 0, false, ops.origin()))
                 }

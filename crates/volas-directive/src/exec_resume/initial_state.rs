@@ -28,7 +28,7 @@ pub(super) fn initial_state_in(df: Frame<'_>, node: &Ast, end: usize) -> volas_c
     let storage = df.storage().is_none().then(|| {
         super::plan::DirectiveExecPlan::execution(df, node, end, super::plan::ExecMode::WithStates)
     }).transpose()?;
-    let df = df.with_storage(df.storage().or(storage.as_ref()));
+    let df = df.with_storage(df.storage().or(storage));
     if super::chain::chained(node) {
         return super::chain::capture(df, node, end, false);
     }
@@ -43,7 +43,7 @@ pub(super) fn initial_state_in(df: Frame<'_>, node: &Ast, end: usize) -> volas_c
     if !super::state::kept(&ops, cmd) {
         return Ok(None); // a window line frames no state before its reach
     }
-    let kernel = match super::window::state(&ops, cmd) {
+    let kernel = match super::window::state(&ops, cmd)? {
         Some(kernel) => Some(kernel),
         None => state_of(&ops, cmd)?,
     };
@@ -61,14 +61,23 @@ pub(super) fn state_of(ops: &Operands, cmd: &BoundCommand) -> volas_core::Result
         let real = continued!(super::propagate_memory(ops.f64(0, "close"))?);
         let periods = continued!(super::propagate_memory(ops.f64_required(1))?);
         if !super::state::kept(ops, cmd) { return Ok(None); }
-        return super::mavp::Mavp::new(cmd.args).with_storage(ops.frame().storage().copied()).state(&real, &periods, ops.origin());
+        return super::mavp::Mavp::new(cmd.args).with_storage(ops.frame().storage()).state(&real, &periods, ops.origin());
+    }
+    if cmd.name == "crsi" {
+        let real = continued!(super::propagate_memory(ops.f64(0, "close"))?);
+        return ind::try_crsi_final_state(
+            &real, arg_usize(cmd.args, 0), arg_usize(cmd.args, 1), arg_usize(cmd.args, 2), ops.frame().storage(), 0,
+        );
     }
     if matches!((cmd.name, cmd.sub), ("apo" | "ppo" | "macdext", None)) && !ops.probing() {
         if let Some(pass) = super::propagate_memory(super::batch::compute(ops, cmd, &[], 0))?.flatten() {
             return Ok(Some(pass.after));
         }
     }
-    Ok(kernel_state(ops, cmd))
+    match kernel_state(ops, cmd) {
+        Some(kernel) => Ok(Some(kernel)),
+        None => super::window::state(ops, cmd),
+    }
 }
 
 fn kernel_state(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
@@ -97,7 +106,6 @@ fn kernel_state(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
             ind::adosc_final_state(&high, &low, &close, &volume, fast, slow)
         }
 
-        ("crsi", _) => ind::crsi_final_state(&ops.f64(0, "close").ok()?, arg_usize(args, 0), arg_usize(args, 1), arg_usize(args, 2)),
         ("stoch_momentum", sub) => {
             let (high, low, close) = (ops.f64(0, "high").ok()?, ops.f64(1, "low").ok()?, ops.f64(2, "close").ok()?);
             if !kept { return None; }
@@ -410,6 +418,6 @@ fn kernel_state(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
             )
         }
 
-        _ => super::window::state(ops, cmd),
+        _ => None,
     }
 }

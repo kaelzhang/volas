@@ -41,13 +41,15 @@ const HEADER: usize = 2;
 pub(crate) fn values(ops: &crate::operands::Operands, args: &[ArgValue]) -> Result<Vec<f64>> {
     let real = ops.f64(0, "close")?;
     let periods = ops.f64_required(1)?;
-    let mavp = Mavp::new(args).with_storage(ops.frame().storage().copied());
-    let mut out = mavp.repeat(f64::NAN, real.len(), "directive output values")?;
-    let selected = mavp.selection(&periods)?;
+    let mavp = Mavp::new(args).with_storage(ops.frame().storage());
+    let mut out = mavp.repeat(f64::NAN, real.len(), "directive output values", 0)?;
+    let selected = mavp.selection(&periods, buffer_bytes(&out))?;
     for rows in selected.chunk_by(|left, right| left.0 == right.0) {
         let period = rows[0].0;
         let start = mavp.start(mavp.stage(period));
-        let values = crate::exec::ma_typed(&real[start..], period, mavp.matype, true, ops.origin() + start);
+        let input = &real[start..];
+        let frame = ops.frame().with_resident(buffer_bytes(&out) + buffer_bytes(&selected));
+        let values = crate::exec::ma_complete(frame, input, period, mavp.matype, ops.origin() + start)?;
         for &(_, row) in rows {
             out[row] = values[row - start];
         }
@@ -81,17 +83,24 @@ impl Mavp {
         self
     }
 
-    fn alloc<T>(&self, count: usize, role: &'static str) -> Result<Vec<T>> {
+    fn alloc<T>(&self, count: usize, role: &'static str, live: u128) -> Result<Vec<T>> {
         match self.storage {
-            Some(storage) => storage.alloc_vec(count),
+            Some(storage) => storage.alloc_vec(count, live),
             None => reserve_rows(count, role),
         }
     }
 
-    fn repeat<T: Copy>(&self, value: T, count: usize, role: &'static str) -> Result<Vec<T>> {
-        let mut values = self.alloc(count, role)?;
+    fn repeat<T: Copy>(&self, value: T, count: usize, role: &'static str, live: u128) -> Result<Vec<T>> {
+        let mut values = self.alloc(count, role, live)?;
         values.resize(count, value);
         Ok(values)
+    }
+
+    fn reserve(&self, words: &mut Vec<f64>, additional: usize, role: &'static str, live: u128) -> Result<()> {
+        match self.storage {
+            Some(storage) => storage.reserve(words, additional, live),
+            None => volas_core::reserve_row_storage(words.len().saturating_add(additional), role, |_| words.try_reserve_exact(additional)),
+        }
     }
 
     pub(super) fn recursive(&self) -> bool {
@@ -115,9 +124,9 @@ impl Mavp {
         self.lookback - stage.lookback()
     }
 
-    fn selection(&self, periods: &[f64]) -> Result<Vec<(usize, usize)>> {
+    fn selection(&self, periods: &[f64], live: u128) -> Result<Vec<(usize, usize)>> {
         let count = periods.len().saturating_sub(self.lookback);
-        let mut selected = self.alloc(count, "mavp stage selection")?;
+        let mut selected = self.alloc(count, "mavp stage selection", live)?;
         for (row, &request) in periods.iter().enumerate().skip(self.lookback) {
             if let Some(period) = self.period(request) {
                 selected.push((period, row));
@@ -248,7 +257,7 @@ impl Mavp {
         })
     }
 
-    fn retain(&self, words: &[f64], keep: impl Fn(f64) -> bool) -> Result<Option<Vec<f64>>> {
+    fn retain(&self, words: &[f64], live: u128, keep: impl Fn(f64) -> bool) -> Result<Option<Vec<f64>>> {
         let layout = continued!(self.recursive_layout(words));
         let entries = layout.entries.chunks_exact(layout.stride).filter(|entry| keep(entry[0]));
         let (count, last) = entries.clone().fold((0usize, None), |(count, _), entry| (count + 1, Some(entry[0].abs() as usize)));
@@ -256,7 +265,7 @@ impl Mavp {
         let start = continued!(layout.at.checked_sub(tail));
         let input = continued!(words.get(start..layout.at));
         let width = HEADER.saturating_add(tail).saturating_add(count.saturating_mul(layout.stride));
-        let mut live = self.alloc(width, "mavp live stages")?;
+        let mut live = self.alloc(width, "mavp live stages", live + size_of_val(words) as u128)?;
         live.extend([words[0], tail as f64]);
         live.extend_from_slice(input);
         live.extend(entries.flatten().copied());
@@ -265,15 +274,15 @@ impl Mavp {
 
     /// A live cursor is independent of the checkpoint's dormant periods.
     pub(super) fn live(&self, words: &[f64]) -> Result<Option<Vec<f64>>> {
-        self.retain(words, |period| period > 0.0)
+        self.retain(words, 0, |period| period > 0.0)
     }
 
     /// A value replay only advances stages that it will use. The boundary
     /// keeps its untouched dormant seeds for future replays or compactions.
     fn for_values(&self, words: &[f64], periods: &[f64]) -> Result<Option<Vec<f64>>> {
         let seen = continued!(words.first().and_then(|word| decode_state_count(*word)));
-        let requested = self.requested_periods(seen, periods)?;
-        self.retain(words, |period| period > 0.0 || requested.binary_search(&(-period as usize)).is_ok())
+        let requested = self.requested_periods(seen, periods, size_of_val(words) as u128)?;
+        self.retain(words, buffer_bytes(&requested), |period| period > 0.0 || requested.binary_search(&(-period as usize)).is_ok())
     }
 
     fn requested<'a>(&'a self, seen: usize, periods: &'a [f64]) -> impl Iterator<Item = usize> + 'a {
@@ -281,9 +290,9 @@ impl Mavp {
             .filter_map(|&request| self.period(request)).filter(|&p| p > 1)
     }
 
-    fn requested_periods(&self, seen: usize, periods: &[f64]) -> Result<Vec<usize>> {
+    fn requested_periods(&self, seen: usize, periods: &[f64], live: u128) -> Result<Vec<usize>> {
         let skip = self.lookback.saturating_sub(seen);
-        let mut requested = self.alloc(periods.len().saturating_sub(skip), "mavp requested stages")?;
+        let mut requested = self.alloc(periods.len().saturating_sub(skip), "mavp requested stages", live)?;
         requested.extend(self.requested(seen, periods));
         requested.sort_unstable();
         requested.dedup();
@@ -296,7 +305,7 @@ impl Mavp {
         let layout = continued!(self.recursive_layout(words));
         let seen = layout.seen;
         if prior.len() != seen { return Ok(None); }
-        let mut requested = self.requested_periods(seen, periods)?;
+        let mut requested = self.requested_periods(seen, periods, size_of_val(words) as u128)?;
         let mut entries = layout.entries.chunks_exact(layout.stride).peekable();
         let mut existing = entries.clone().map(|entry| entry[0].abs() as usize).peekable();
         requested.retain(|period| {
@@ -307,7 +316,7 @@ impl Mavp {
             .max(requested.last().copied().unwrap_or(0));
         let tail = if max_period == 0 { 0 } else { self.stage(max_period).carried_inputs() };
         let count = entries.len().saturating_add(requested.len());
-        let mut out = self.alloc(HEADER.saturating_add(tail).saturating_add(count.saturating_mul(layout.stride)), "mavp state")?;
+        let mut out = self.alloc(HEADER.saturating_add(tail).saturating_add(count.saturating_mul(layout.stride)), "mavp state", size_of_val(words) as u128 + buffer_bytes(&requested))?;
         Self::header(prior, seen, tail, &mut out);
         for period in requested {
             while entries.peek().is_some_and(|entry| (entry[0].abs() as usize) < period) {
@@ -349,7 +358,7 @@ impl Mavp {
 
     fn warm_checkpoint(&self, history: &[f64], real: &[f64]) -> Result<Vec<f64>> {
         let seen = history.len() + real.len();
-        let mut words = self.alloc(HEADER + seen, "mavp checkpoint")?;
+        let mut words = self.alloc(HEADER + seen, "mavp checkpoint", size_of_val(history) as u128)?;
         words.extend([seen as f64, Self::warm_tail_word(seen)]);
         words.extend_from_slice(history);
         words.extend_from_slice(real);
@@ -377,25 +386,37 @@ impl Mavp {
         let periods = continued!(periods.get(from..real.len()));
         let real = continued!(real.get(from..));
         let seen = history.len() + real.len();
-        volas_core::reserve_row_storage(real.len(), "directive output values", |n| out.try_reserve_exact(n))?;
+        self.reserve(out, real.len(), "directive output values", state.len() as u128 * 8)?;
+        let resumed = self.with_storage(self.storage.map(|storage| storage.with_resident(buffer_bytes(out))));
         if seen < self.lookback {
             let next = match mode {
-                super::prefix::Use::Preserve => self.warm_checkpoint(history, real)?,
-                super::prefix::Use::Values => vec![seen as f64, 0.0],
+                super::prefix::Use::Preserve => resumed.warm_checkpoint(history, real)?,
+                super::prefix::Use::Values => {
+                    let mut words = resumed.alloc(HEADER, "mavp checkpoint", state.len() as u128 * 8)?;
+                    words.extend([seen as f64, 0.0]);
+                    words
+                }
             };
             out.resize(out.len() + real.len(), f64::NAN);
             return Ok(Some(next));
         }
-        let mut joined = self.alloc(seen, "mavp checkpoint inputs")?;
+        let mut joined = resumed.alloc(seen, "mavp checkpoint inputs", state.len() as u128 * 8)?;
         joined.extend_from_slice(history);
         joined.extend_from_slice(real);
         // Period requests before the common seed row never select a stage.
-        let mut requests = self.alloc(seen, "mavp checkpoint periods")?;
+        let mut requests = resumed.alloc(seen, "mavp checkpoint periods", state.len() as u128 * 8 + buffer_bytes(&joined))?;
         requests.resize(history.len(), 0.0);
         requests.extend_from_slice(periods);
-        let pass = continued!(self.recursive_pass(&joined, &requests, 0, &[])?);
+        let resumed = resumed.with_storage(resumed.storage.map(|storage| storage.with_resident(
+            state.len() as u128 * 8 + buffer_bytes(&joined) + buffer_bytes(&requests),
+        )));
+        let pass = continued!(resumed.recursive_pass(&joined, &requests, 0, &[])?);
         let next = match mode {
-            super::prefix::Use::Preserve => continued!(self.advance_boundary(&joined, &requests, None)?),
+            super::prefix::Use::Preserve => {
+                let live = buffer_bytes(&pass.values) + buffer_bytes(&pass.after) + buffer_bytes(&pass.before) + pass.points.allocated_bytes();
+                let boundary = resumed.with_storage(resumed.storage.map(|storage| storage.with_resident(live)));
+                continued!(boundary.advance_boundary(&joined, &requests, None)?)
+            }
             super::prefix::Use::Values => pass.after,
         };
         out.extend_from_slice(&pass.values[history.len()..]);
@@ -421,9 +442,11 @@ impl Mavp {
         let seen = prior_seen + real.len();
         let history = prior.map_or(&[][..], |layout| layout.tail);
         let old = prior.map_or(&[][..], |layout| layout.entries);
-        let mut selected = self.repeat(false, lanes, "mavp boundary")?;
+        let mut selected = self.repeat(false, lanes, "mavp boundary", size_of_val(history) as u128 + size_of_val(old) as u128)?;
         for p in self.requested(prior_seen, periods) { selected[p - range.start()] = true; }
-        let mut kernels = self.repeat(0.0, width.saturating_mul(lanes), "mavp boundary")?;
+        let resident = size_of_val(history) as u128 + size_of_val(old) as u128 + buffer_bytes(&selected);
+        let mut kernels = self.repeat(0.0, width.saturating_mul(lanes), "mavp boundary", resident)?;
+        let resident = resident + buffer_bytes(&kernels);
         if seen > self.lookback {
             let seeded = prior_seen > self.lookback;
             if seeded {
@@ -436,7 +459,7 @@ impl Mavp {
                 else { 0 };
             let mut joined;
             let input = if held == 0 { real } else {
-                joined = self.alloc(held + real.len(), "mavp checkpoint inputs")?;
+                joined = self.alloc(held + real.len(), "mavp checkpoint inputs", resident)?;
                 joined.extend_from_slice(&history[history.len() - held..]);
                 joined.extend_from_slice(real);
                 &joined
@@ -447,7 +470,7 @@ impl Mavp {
         }
 
         let out_cap = HEADER.saturating_add(tail).saturating_add(stride.saturating_mul(lanes));
-        let mut out = self.alloc(out_cap, "mavp boundary")?;
+        let mut out = self.alloc(out_cap, "mavp boundary", resident)?;
         out.extend([seen as f64, tail as f64]);
         let left = tail.saturating_sub(real.len());
         if prior.is_some() { out.extend_from_slice(&history[tail - left..]); }
@@ -474,8 +497,8 @@ impl Mavp {
         };
         let real = continued!(real.get(from..));
         let periods = continued!(periods.get(from..from + real.len()));
-        let wanted = self.requested_periods(layout.seen, periods)?;
-        let selected = continued!(self.retain(state, |p| wanted.binary_search(&(p.abs() as usize)).is_ok())?);
+        let wanted = self.requested_periods(layout.seen, periods, size_of_val(state) as u128 + buffer_bytes(out))?;
+        let selected = continued!(self.retain(state, buffer_bytes(&wanted) + buffer_bytes(out), |p| wanted.binary_search(&(p.abs() as usize)).is_ok())?);
         let next = continued!(self.advance_boundary(real, periods, Some(&layout))?);
         continued!(self.recursive_resume(real, periods, &selected, 0, out)?);
         Ok(Some(next))
@@ -492,8 +515,10 @@ impl Mavp {
     /// The batch kernel publishes compact snapshots for the requested live stages.
     fn recursive_pass(&self, real: &[f64], periods: &[f64], origin: usize, marks: &[usize]) -> Result<Option<KernelPass>> {
         let n = real.len();
-        let selected = self.selection(periods)?;
-        let values = self.repeat(f64::NAN, n, "directive output values")?;
+        let selected = self.selection(periods, size_of_val(marks) as u128)?;
+        let live = size_of_val(marks) as u128 + buffer_bytes(&selected);
+        let values = self.repeat(f64::NAN, n, "directive output values", live)?;
+        let live = live + buffer_bytes(&values);
         let tail = selected.last().filter(|&&(period, _)| period != 1)
             .map_or(0, |&(period, _)| self.stage(period).carried_inputs());
         let head = |end, words: &mut Vec<f64>| Self::header(real, end, tail, words);
@@ -502,10 +527,11 @@ impl Mavp {
         let terminal_width = stages.clone().filter(|rows| rows[0].0 != 1).fold(head_width, |words, rows| {
             words.saturating_add(1 + Self::own_len(self.stage(rows[0].0)))
         });
-        let mut points = KernelPoints::try_with_workspace(marks.len(), marks.len().saturating_mul(head_width), self.storage)?;
+        let mut points = KernelPoints::try_with_workspace(marks.len(), marks.len().saturating_mul(head_width), self.storage.map(|storage| storage.with_resident(live)))?;
         for &end in marks { points.try_capture(end, head_width, |words| head(end, words))?; }
-        let mut after = self.alloc(terminal_width, "mavp terminal state")?;
-        let mut before = self.alloc(terminal_width, "mavp terminal state")?;
+        let live = live + points.allocated_bytes();
+        let mut after = self.alloc(terminal_width, "mavp terminal state", live)?;
+        let mut before = self.alloc(terminal_width, "mavp terminal state", live + buffer_bytes(&after))?;
         head(n, &mut after);
         head(n.saturating_sub(1), &mut before);
         let mut result = KernelPass { values, after, before, points };
@@ -518,9 +544,11 @@ impl Mavp {
             let stage = self.stage(period);
             let start = self.start(stage);
             let own = Self::own_len(stage);
-            let mut own_marks = self.alloc(marks.len(), "mavp stage marks")?;
+            let live = result.points.allocated_bytes() + buffer_bytes(&result.values) + buffer_bytes(&result.after)
+                + buffer_bytes(&result.before) + buffer_bytes(&selected) + size_of_val(marks) as u128;
+            let mut own_marks = self.alloc(marks.len(), "mavp stage marks", live)?;
             own_marks.extend(marks.iter().filter_map(|&end| end.checked_sub(start).filter(|&end| end > 0)));
-            let mut states = States::try_with_workspace(own_marks, marks.len().saturating_mul(stage.state_len()), self.storage)?;
+            let mut states = States::try_with_workspace(own_marks, marks.len().saturating_mul(stage.state_len()), self.storage.map(|storage| storage.with_resident(live)))?;
             let values = stage.pass(real.get(start..).unwrap_or_default(), origin + start, &mut states);
             states.take_error()?;
             let Some(values) = values else { return Ok(None); };
@@ -580,17 +608,25 @@ impl Mavp {
         } else {
             #[cfg(test)]
             volas_numeric::exact::work::count_work(tail_len + appended.len());
-            let mut values = self.alloc(tail_len.saturating_add(appended.len()), "mavp checkpoint inputs")?;
+            let mut values = self.alloc(tail_len.saturating_add(appended.len()), "mavp checkpoint inputs", size_of_val(state) as u128 + buffer_bytes(out))?;
             values.extend_from_slice(layout.tail);
             values.extend_from_slice(appended);
             std::borrow::Cow::Owned(values)
         };
-        let mut words = self.alloc(state.len(), "mavp stage state")?;
+        let joined_bytes = match &joined { std::borrow::Cow::Owned(values) => buffer_bytes(values), _ => 0 };
+        let live = joined_bytes;
+        let mut words = self.alloc(state.len(), "mavp stage state", live)?;
         words.extend_from_slice(state);
         let scratch_len = if layout.entries.is_empty() { 0 } else { stride - 1 };
-        let mut scratch = self.repeat(0.0, scratch_len, "mavp stage scratch")?;
+        let requests = continued!(periods.get(from..real.len()));
+        if requests.len() > out.capacity() - out.len() {
+            self.reserve(out, requests.len(), "directive output values", live + buffer_bytes(&words))?;
+        }
+        let mut scratch = if scratch_len == 0 { Vec::new() } else {
+            self.repeat(0.0, scratch_len, "mavp stage scratch", live + buffer_bytes(&words) + buffer_bytes(out))?
+        };
         Ok(append_atomically(out, |out| {
-            for (offset, &request) in periods.get(from..real.len())?.iter().enumerate() {
+            for (offset, &request) in requests.iter().enumerate() {
                 let x = appended[offset];
                 let want = (seen >= self.lookback).then(|| self.period(request)).flatten();
                 let mut value = if want == Some(1) { x + 0.0 } else { f64::NAN };
@@ -640,15 +676,17 @@ impl Mavp {
         for &end in marks {
             points.try_capture(end, 1, |words| words.push(end as f64))?;
         }
-        let selected = self.selection(periods)?;
+        let selected = self.selection(periods, points.allocated_bytes() + size_of_val(marks) as u128)?;
+        let live = size_of_val(marks) as u128 + buffer_bytes(&selected);
         let stages = selected.chunk_by(|left, right| left.0 == right.0);
         let terminal_width = 1usize.saturating_add(stages.clone().count().saturating_mul(width + 2));
-        let mut after = self.alloc(terminal_width, "mavp terminal state")?;
-        let mut before = self.alloc(terminal_width, "mavp terminal state")?;
+        let live = live + points.allocated_bytes();
+        let mut after = self.alloc(terminal_width, "mavp terminal state", live)?;
+        let mut before = self.alloc(terminal_width, "mavp terminal state", live + buffer_bytes(&after))?;
         after.push(n as f64);
         before.push(before_row as f64);
         let mut result = KernelPass {
-            values: self.repeat(f64::NAN, n, "directive output values")?,
+            values: self.repeat(f64::NAN, n, "directive output values", live + buffer_bytes(&after) + buffer_bytes(&before))?,
             after,
             before,
             points,
@@ -660,12 +698,14 @@ impl Mavp {
             let selected_end = |end| {
                 rows.partition_point(|&(_, row)| row < end).checked_sub(1).map(|i| rows[i].1 + 1)
             };
-            let mut own_marks = self.alloc(marks.len().saturating_add(2), "mavp stage marks")?;
+            let live = result.points.allocated_bytes() + buffer_bytes(&result.values) + buffer_bytes(&result.after)
+                + buffer_bytes(&result.before) + buffer_bytes(&selected) + size_of_val(marks) as u128;
+            let mut own_marks = self.alloc(marks.len().saturating_add(2), "mavp stage marks", live)?;
             own_marks.extend(marks.iter().copied().chain([before_row, n])
                 .filter_map(selected_end).map(|end| end - start));
             own_marks.dedup();
             let own_words = own_marks.len().saturating_mul(width);
-            let mut states = States::try_with_workspace(own_marks, own_words, self.storage)?;
+            let mut states = States::try_with_workspace(own_marks, own_words, self.storage.map(|storage| storage.with_resident(live)))?;
             let values = real.get(start..).and_then(|slice| stage.pass(slice, origin + start, &mut states));
             states.take_error()?;
             let Some(values) = values else { return Ok(None); };
@@ -711,53 +751,62 @@ impl Mavp {
         if !self.admits(state) { return Ok(None); }
         let mut seen = state[0] as usize; // admitted: a count
         let width = continued!(MaStage::new(self.hi, self.matype)).state_len();
-        let mut next = self.alloc(state.len(), "mavp stage state")?;
+        let mut next = self.alloc(state.len(), "mavp stage state", buffer_bytes(out))?;
         next.extend_from_slice(state);
-        Ok(append_atomically(out, |out| {
-            for (row, &requested) in (from..).zip(periods.get(from..real.len())?) {
+        let requests = continued!(periods.get(from..real.len()));
+        self.reserve(out, requests.len(), "directive output values", buffer_bytes(&next))?;
+        let at = out.len();
+        let result = (|| {
+            for (row, &requested) in (from..).zip(requests) {
                 let want = if seen >= self.lookback { ind::mavp_period(requested, self.lo, self.hi) } else { None };
                 let value = if let Some(period) = want {
-                    self.finite_value(real, origin, (row, seen), period, width, &mut next)?
+                    continued!(self.finite_value(real, origin, (row, seen), period, &mut next, (width, buffer_bytes(out)))?)
                 } else { f64::NAN };
                 out.push(value);
                 seen += 1;
             }
             next[0] = seen as f64;
-            Some(next)
-        }))
+            Ok(Some(next))
+        })();
+        if !matches!(result, Ok(Some(_))) { out.truncate(at); }
+        result
     }
 
     /// Only the requested stage advances. A dormant finite stage can restart
     /// on its own retained window once catching up would need older rows.
-    fn finite_value(&self, real: &[f64], origin: usize, (row, seen): (usize, usize), period: usize, width: usize, words: &mut Vec<f64>) -> Option<f64> {
+    fn finite_value(&self, real: &[f64], origin: usize, (row, seen): (usize, usize), period: usize, words: &mut Vec<f64>, (width, live): (usize, u128)) -> Result<Option<f64>> {
         let stride = width + 2;
         let before = words[1..].chunks_exact(stride).take_while(|s| s[0] < period as f64).count();
         let at = 1 + before * stride;
-        let stage = MaStage::new(period, self.matype)?;
-        let first = self.lookback.checked_sub(stage.lookback())?;
-        let offset = seen.checked_sub(first)?;
+        let stage = continued!(MaStage::new(period, self.matype));
+        let first = continued!(self.lookback.checked_sub(stage.lookback()));
+        let offset = continued!(seen.checked_sub(first));
         let len = stage.state_len();
         let present = words.get(at) == Some(&(period as f64));
         if present {
-            let cursor = decode_state_count(words[at + 1])?;
-            let gap = seen.checked_sub(cursor)?;
-            let seed = cursor.checked_sub(first)?;
+            let cursor = continued!(decode_state_count(words[at + 1]));
+            let gap = continued!(seen.checked_sub(cursor));
+            let seed = continued!(cursor.checked_sub(first));
             if gap + seed.min(stage.reach()) <= row {
                 let visible = row.saturating_sub(offset);
                 let dropped = offset.saturating_sub(row);
                 let read = |j: usize| j.checked_sub(dropped).and_then(|i| real.get(visible + i)).copied().unwrap_or(f64::NAN);
+                let mut scratch = self.repeat(0.0, len, "mavp stage scratch", live + buffer_bytes(words))?;
                 let state = &mut words[at + 2..at + 2 + len];
-                let mut scratch = vec![0.0; len];
                 let mut value = f64::NAN;
                 for i in seed..=offset {
-                    value = stage.step(i, read, state, &mut scratch)?;
+                    value = continued!(stage.step(i, read, state, &mut scratch));
                     state.copy_from_slice(&scratch);
                 }
                 words[at + 1] = (seen + 1) as f64;
-                return Some(value);
+                return Ok(Some(value));
             }
         }
-        let (value, state) = restart_finite(stage, real, origin, row, offset)?;
+        if !present {
+            self.reserve(words, stride, "mavp stage state", live)?;
+        }
+        let storage = self.storage.map(|storage| storage.with_resident(live + buffer_bytes(words)));
+        let (value, state) = continued!(restart_finite(stage, real, origin, row, offset, storage)?);
         if present {
             words[at + 1] = (seen + 1) as f64;
             words[at + 2..at + 2 + len].copy_from_slice(&state);
@@ -765,17 +814,26 @@ impl Mavp {
             Self::push_finite(words, period, seen + 1, width, &state);
             words[at..].rotate_right(stride);
         }
-        Some(value)
+        Ok(Some(value))
     }
 }
 
 #[cold]
 #[inline(never)]
-fn restart_finite(stage: MaStage, real: &[f64], origin: usize, row: usize, offset: usize) -> Option<(f64, Vec<f64>)> {
-    let start = if offset <= row { row - offset } else { row.checked_sub(stage.reach())? };
-    let mut state = States::default();
-    let values = stage.pass(&real[start..=row], origin + start, &mut state)?;
-    Some((*values.last()?, state.after?))
+fn restart_finite(stage: MaStage, real: &[f64], origin: usize, row: usize, offset: usize, storage: Option<AdmittedWorkspace>) -> Result<Option<(f64, Vec<f64>)>> {
+    let start = if offset <= row { row - offset } else { continued!(row.checked_sub(stage.reach())) };
+    let input = &real[start..=row];
+    if let Some(storage) = storage {
+        storage.check(input.len(), (input.len() as u128 + 2 * stage.state_len() as u128) * 8)?;
+    }
+    let mut state = States::try_with_workspace(Vec::new(), 0, storage)?;
+    let values = stage.pass(input, origin + start, &mut state);
+    state.take_error()?;
+    Ok(values.and_then(|values| Some((*values.last()?, state.after?))))
+}
+
+fn buffer_bytes<T>(values: &Vec<T>) -> u128 {
+    values.capacity() as u128 * size_of::<T>() as u128
 }
 
 // Each row can decline after earlier rows have appended values. The kernel owns

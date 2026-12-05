@@ -290,11 +290,20 @@ pub(super) fn dispatch(
                 && slowd_period == 3
                 && slowd_matype == 0
             {
-                if let Some(out) = ind::stoch_d_default_sma(&high, &low, &close, ops.all_bounded()) {
+                let out = match ops.frame().storage() {
+                    Some(workspace) => ind::try_stoch_d_default_sma::<2>(
+                        &high, &low, &close, ops.all_bounded(), workspace, 0,
+                    )?,
+                    None => ind::stoch_d_default_sma(&high, &low, &close, ops.all_bounded()),
+                };
+                if let Some(out) = out {
                     return f64col(out);
                 }
             }
-            let fastk = ind::stoch_fastk_with(&high, &low, &close, fastk_period, ops.all_bounded());
+            let fastk = match ops.frame().storage() {
+                Some(workspace) => ind::try_stoch_fastk_with(&high, &low, &close, fastk_period, ops.all_bounded(), workspace, 0)?,
+                None => ind::stoch_fastk_with(&high, &low, &close, fastk_period, ops.all_bounded()),
+            };
             let slowk = ma_typed(&fastk, slowk_period, slowk_matype, false, ops.origin());
             if line == "k" {
                 f64col(slowk)
@@ -310,11 +319,20 @@ pub(super) fn dispatch(
             let fastd_period = arg_usize(args, 1);
             let fastd_matype = arg_usize(args, 2);
             if line == "d" && fastk_period == 5 && fastd_period == 3 && fastd_matype == 0 {
-                if let Some(out) = ind::stochf_d_default_sma(&high, &low, &close, ops.all_bounded()) {
+                let out = match ops.frame().storage() {
+                    Some(workspace) => ind::try_stoch_d_default_sma::<1>(
+                        &high, &low, &close, ops.all_bounded(), workspace, 0,
+                    )?,
+                    None => ind::stochf_d_default_sma(&high, &low, &close, ops.all_bounded()),
+                };
+                if let Some(out) = out {
                     return f64col(out);
                 }
             }
-            let fastk = ind::stoch_fastk_with(&high, &low, &close, fastk_period, ops.all_bounded());
+            let fastk = match ops.frame().storage() {
+                Some(workspace) => ind::try_stoch_fastk_with(&high, &low, &close, fastk_period, ops.all_bounded(), workspace, 0)?,
+                None => ind::stoch_fastk_with(&high, &low, &close, fastk_period, ops.all_bounded()),
+            };
             if line == "k" {
                 f64col(fastk)
             } else {
@@ -329,22 +347,24 @@ pub(super) fn dispatch(
             let fastd_period = arg_usize(args, 2);
             // the type the generic MA runs (the identity at period 1 runs as the SMA)
             let fastd_matype = ind::generic_ma_type(fastd_period, arg_usize(args, 3));
-            if line == "d"
-                && rsi_period == 14
-                && fastk_period == 5
-                && fastd_period == 3
-                && fastd_matype == 0
-            {
-                if let Some(out) = ind::stochrsi_d_default_sma_with(&close, bounded) {
+            let workspace = ops.frame().storage();
+            let rsi = volas_compute::pass::ValueSink::run(workspace, |sink| {
+                Ok(ind::rsi_pass_with(&close, rsi_period, bounded, sink))
+            })?;
+            let resident = rsi.capacity() as u128 * 8;
+            if line == "d" && rsi_period == 14 && fastk_period == 5 && fastd_period == 3 && fastd_matype == 0 {
+                if let Some(workspace) = workspace {
+                    workspace.check(rsi.len(), resident + rsi.len() as u128 * 8)?;
+                }
+                if let Some(out) = ind::stochrsi_d_default_from_rsi(&rsi) {
                     return f64col(out);
                 }
             }
-            if line == "d" && fastd_matype == 0 {
-                // the SMA `.d` resumes from StochRSI's own state, over its complete rows
-                let d = ind::stochrsi_d_sma_with(&close, rsi_period, fastk_period, fastd_period, ops.origin(), bounded);
-                return f64col(d);
-            }
-            let fastk = ind::stochrsi_fastk_with(&close, rsi_period, fastk_period, bounded);
+            let fastk = match workspace {
+                Some(workspace) => ind::try_stochrsi_from_rsi(&rsi, fastk_period, workspace, resident)?,
+                None => ind::stochrsi_from_rsi(&rsi, fastk_period),
+            };
+            drop(rsi);
             if line == "k" {
                 f64col(fastk)
             } else {

@@ -1,5 +1,82 @@
 use super::*;
 
+fn limited_workspace(bytes: usize) -> AdmittedWorkspace {
+    use volas_core::materialization::{MaterializationPlan, MemoryBudget};
+
+    let mut plan = MaterializationPlan::new("mavp test workspace", 1);
+    let slot = plan.push_workspace(0, bytes as u128);
+    let mut budget = MemoryBudget::with_cap(Some(bytes as u64));
+    let mut admitted = plan.admit(&mut budget).unwrap();
+    let workspace = admitted.workspace(slot);
+    admitted.finish();
+    workspace
+}
+
+#[test]
+fn finite_mavp_refuses_stage_scratch_without_appending_values() {
+    let mavp = Mavp::new(&[2, 3, 0].map(ArgValue::Usize));
+    let real = [10.0, 20.0, 30.0, 40.0];
+    let periods = [2.0; 4];
+    let state = mavp.pass(&real[..3], &periods[..3], 0, &[]).unwrap().unwrap().after;
+    let mut out = Vec::with_capacity(2);
+    out.push(-0.0_f64);
+    // The current stage table and both output words fit, but the stage scratch does not.
+    let storage = limited_workspace((state.len() + out.capacity()) * size_of::<f64>());
+    let result = mavp.with_storage(Some(storage)).resume(&real, &periods, (0, 0), &state, 3, &mut out);
+    assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].to_bits(), (-0.0_f64).to_bits());
+}
+
+#[test]
+fn finite_mavp_refuses_first_stage_table_growth_without_appending_values() {
+    let mavp = Mavp::new(&[2, 3, 0].map(ArgValue::Usize));
+    let real = [10.0, 20.0, 30.0, 40.0];
+    let periods = [2.0, 2.0, f64::NAN, 2.0];
+    let state = mavp.pass(&real[..3], &periods[..3], 0, &[]).unwrap().unwrap().after;
+    assert_eq!(state, [3.0]);
+    let mut out = Vec::with_capacity(2);
+    out.push(-0.0_f64);
+    // This workspace fits the original empty table and output, with no room for a stage.
+    let storage = limited_workspace((state.len() + out.capacity()) * size_of::<f64>());
+    let result = mavp.with_storage(Some(storage)).resume(&real, &periods, (0, 0), &state, 3, &mut out);
+    assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].to_bits(), (-0.0_f64).to_bits());
+}
+
+#[test]
+fn finite_mavp_refuses_restarting_a_dormant_stage_without_appending_values() {
+    let mavp = Mavp::new(&[2, 3, 0].map(ArgValue::Usize));
+    let prior = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
+    // Period two was last selected at row two. Its missed rows are gone, but
+    // the last two retained prices suffice to restart its finite window.
+    let periods = [2.0, 2.0, 2.0, 3.0, 3.0, 3.0];
+    let state = mavp.pass(&prior, &periods, 0, &[]).unwrap().unwrap().after;
+    let mut out = Vec::with_capacity(2);
+    out.push(-0.0_f64);
+    let storage = limited_workspace((state.len() + out.capacity()) * size_of::<f64>());
+    let result = mavp.with_storage(Some(storage)).resume(&[50.0, 60.0, 70.0], &[2.0; 3], (4, 0), &state, 2, &mut out);
+    assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].to_bits(), (-0.0_f64).to_bits());
+}
+
+#[test]
+fn warm_mavp_refuses_output_reservation_without_appending_values() {
+    let mavp = Mavp::new(&[2, 8, 1].map(ArgValue::Usize));
+    let real = [10.0, 20.0, 30.0];
+    let periods = [2.0; 3];
+    let state = mavp.seal(&real[..1], &periods[..1]).unwrap().unwrap();
+    let mut out = vec![-0.0_f64];
+    // The warm cursor fits, but the existing output word and both new words do not.
+    let storage = limited_workspace(2 * size_of::<f64>());
+    let result = mavp.with_storage(Some(storage)).resume_values(&real, &periods, &state, 1, &mut out);
+    assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].to_bits(), (-0.0_f64).to_bits());
+}
+
 #[test]
 fn cached_mavp_carries_only_complete_input_rows_during_warmup() {
     let df = volas_core::DataFrame::new(vec!["close".into(), "periods".into()], vec![
@@ -274,7 +351,7 @@ fn mavp_state_length_matches_the_actual_stage_layout() {
             let mavp = Mavp::new(&[lo, hi, matype].map(ArgValue::Usize));
             let periods: Vec<_> = real.iter().map(|&x| x % 30.0 + 1.0).collect();
             let pass = mavp.pass(&real, &periods, 0, &[]).unwrap().unwrap();
-            let selected = mavp.selection(&periods).unwrap();
+            let selected = mavp.selection(&periods, 0).unwrap();
             let requested = selected.chunk_by(|left, right| left.0 == right.0).count();
             let width = if mavp.recursive() {
                 let stage = mavp.stage(hi);
@@ -287,4 +364,24 @@ fn mavp_state_length_matches_the_actual_stage_layout() {
             assert_eq!(mavp.state(&real, &periods, 0).unwrap(), Some(pass.after));
         }
     }
+}
+
+#[test]
+fn mavp_with_missing_operands_fits_the_execution_plan() {
+    let n = 2_404;
+    let close = (0..n).map(|i| if i % 29 == 0 { f64::NAN } else { 100.0 + (i % 19) as f64 / 8.0 }).collect();
+    let periods = (0..n).map(|i| if i % 31 == 0 { f64::NAN } else { [5.0, 10.0, 20.0, 50.0][i % 4] }).collect();
+    let df = volas_core::DataFrame::new(
+        vec!["close".into(), "p".into()],
+        vec![volas_core::Column::f64(close), volas_core::Column::f64(periods)],
+        None,
+    ).unwrap();
+    let text = "mavp:1,128,1@close,p";
+    let parsed = crate::parse(text).unwrap();
+    let node = crate::bind_frame_resolved(&parsed, &|name| df.has_column(name).then(|| name.to_string()), text).unwrap();
+    let expected = crate::exec::execute(&df, &node).unwrap();
+    let (cached, _, _, _) = crate::exec::execute_for_cache(&df, &node).unwrap();
+    assert_eq!(cached.len(), n);
+    assert!(cached.as_f64().unwrap().iter().zip(expected.as_f64().unwrap())
+        .all(|(cached, expected)| cached.to_bits() == expected.to_bits()));
 }

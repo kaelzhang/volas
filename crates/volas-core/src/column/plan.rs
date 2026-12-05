@@ -11,7 +11,7 @@ use crate::datetime;
 use crate::dtype::DType;
 use crate::error::Result;
 use crate::materialization::{
-    AdmittedPlan, BufferKind, Lifetime, MaterializationPlan, MemoryBudget, PlanSlot, SharingMode,
+    AdmittedPlan, AdmittedWorkspace, BufferKind, Lifetime, MaterializationPlan, MemoryBudget, PlanSlot, SharingMode,
     ValiditySpec,
 };
 use crate::numeric::{f64_to_f32_in_range, fits};
@@ -448,6 +448,12 @@ pub struct AdmittedColumnOps {
 }
 
 impl ColumnOpPlan {
+    /// Plan a fixed-width operation that creates one column from row values.
+    pub fn for_fixed_output(dtype: DType, rows: usize, nullable: bool, role: &'static str) -> Self {
+        let (plan, first_col_slot) = MaterializationPlan::single(role, rows, fixed_maybe_masked(dtype, rows, nullable));
+        Self { plan, first_col_slot, base_bytes: 0, max_col_transient: 0 }
+    }
+
     /// Plan applying one uniform [`ColumnOp`] across every column in `cols`.
     pub fn for_columns(cols: &[Column], op: ColumnOp, role: &'static str) -> Self {
         let rows = cols.first().map_or(0, Column::len);
@@ -525,7 +531,16 @@ impl ColumnOpPlan {
     }
 
     /// Admit this plan against `budget`, returning an [`AdmittedColumnOps`] token.
-    pub fn admit(mut self, budget: &mut MemoryBudget) -> Result<AdmittedColumnOps> {
+    pub fn admit(self, budget: &mut MemoryBudget) -> Result<AdmittedColumnOps> {
+        self.admit_with(|plan| plan.admit(budget))
+    }
+
+    /// Execute a column operation using storage admitted by its enclosing operation.
+    pub fn admit_in_workspace(self, workspace: AdmittedWorkspace, live_bytes: u128) -> Result<AdmittedColumnOps> {
+        self.admit_with(|plan| plan.admit_in_workspace(workspace, live_bytes))
+    }
+
+    fn admit_with(mut self, admit: impl FnOnce(MaterializationPlan) -> Result<AdmittedPlan>) -> Result<AdmittedColumnOps> {
         let base_slot = if self.base_bytes > 0 {
             let slot = self.plan.push(
                 BufferKind::Overhead {
@@ -550,7 +565,7 @@ impl ColumnOpPlan {
         } else {
             None
         };
-        let inner = self.plan.admit(budget)?;
+        let inner = admit(self.plan)?;
         Ok(AdmittedColumnOps {
             inner,
             first_col_slot: self.first_col_slot,

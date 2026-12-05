@@ -163,10 +163,13 @@ pub(super) fn evaluate(df: Frame<'_>, node: &Ast, marks: &[usize], seal: bool, p
     let h = df.height();
     let l = h.min(plan.span);
     let prior_l = h.saturating_sub(1).min(plan.span);
-    let mut slots = Vec::with_capacity(plan.nodes.len());
-    let mut after = Some(vec![l as f64]);
-    let mut before = (prior_l != 0).then(|| vec![prior_l as f64]);
-    let mut points = super::state::FramedPoints::try_with_plan(marks.len(), marks.len(), df.storage().copied())?;
+    let mut slots = df.alloc(plan.nodes.len(), "chain slots", 0)?;
+    let df = df.with_resident(slots.capacity() as u128 * size_of::<Column>() as u128);
+    let mut after = Some(df.repeat(l as f64, 1, "continuation state", 0)?);
+    let mut before = if prior_l != 0 {
+        Some(df.repeat(prior_l as f64, 1, "continuation state", 8)?)
+    } else { None };
+    let mut points = super::state::FramedPoints::try_with_plan(marks.len(), marks.len(), df.storage())?;
     for &end in marks { points.push(end, &[end.min(plan.span) as f64])?; }
     for own in &plan.nodes {
         let frame = Frame::with_slots(df.data(), &slots).with_storage(df.storage());
@@ -189,7 +192,7 @@ pub(super) fn evaluate(df: Frame<'_>, node: &Ast, marks: &[usize], seal: bool, p
             Some((mut chain, b)) => { keep(df, &mut chain, b, &values, h.saturating_sub(1), prior_l)?; Some(chain) }
             None => None,
         };
-        let mut widths = df.alloc(marks.len(), "checkpoint snapshots")?;
+        let mut widths = df.alloc(marks.len(), "checkpoint snapshots", size_of_val(marks) as u128)?;
         let mut snapshot_at = 0;
         for (end, chain) in points.iter() {
             let state = if end == h - 1 { b.as_deref() }
@@ -209,9 +212,11 @@ pub(super) fn evaluate(df: Frame<'_>, node: &Ast, marks: &[usize], seal: bool, p
                     snapshots.get(snapshot_at).filter(|(at, _)| *at == end).map(|(_, state)| &**state)
                 };
             if let Some(state) = state {
-                df.reserve(words, chain.len(), "checkpoint snapshots")?;
+                let span = end.min(plan.span);
                 words.extend_from_slice(chain);
-                keep(df, words, state, &values, end, end.min(plan.span))?;
+                words.push(state.len() as f64);
+                words.extend_from_slice(state);
+                words.extend(tail(&values, end, span));
                 Ok(true)
             } else { Ok(false) }
         })?;
@@ -227,15 +232,23 @@ pub(super) fn capture(df: Frame<'_>, node: &Ast, end: usize, seal: bool) -> vola
     Ok(continued!(super::propagate_memory(evaluate(df.sliced(&frame), node, &[], seal, false))?).1)
 }
 
-pub(super) fn live(node: &Ast, words: &[f64]) -> volas_core::Result<Option<Vec<f64>>> {
+pub(super) fn live(df: Frame<'_>, node: &Ast, words: &[f64]) -> volas_core::Result<Option<Vec<f64>>> {
     let plan = chain_plan(node);
     let span = continued!(super::state::chain_span(words).filter(|span| (1..=plan.span).contains(span)));
-    let mut live = vec![words[0]];
+    let resident = size_of_val(words) as u128;
+    let mut live = df.repeat(words[0], 1, "live chain words", resident)?;
     let mut at = 1;
     for own in &plan.nodes {
         let (state, ring) = continued!(super::state::chain_node(words, &mut at, span));
-        let state = continued!(super::prefix::live(own, state.to_vec())?);
-        super::state::try_push_chain(&mut live, &state, ring.len(), ring.iter().copied(), None)?;
+        if super::prefix::requires_prefix_checkpoint(own) {
+            let frame = df.with_resident(resident - size_of_val(state) as u128 + live.capacity() as u128 * 8);
+            let state = continued!(super::prefix::live(frame, own, state)?);
+            let frame = df.with_resident(resident + (state.capacity() - state.len()) as u128 * 8);
+            super::state::try_push_chain(&mut live, &state, ring.len(), ring.iter().copied(), frame.storage())?;
+        } else {
+            let frame = df.with_resident(resident - size_of_val(state) as u128);
+            super::state::try_push_chain(&mut live, state, ring.len(), ring.iter().copied(), frame.storage())?;
+        }
     }
     Ok((at == words.len()).then_some(live))
 }
@@ -266,20 +279,23 @@ pub(super) fn resume(
     let storage = df.storage().is_none().then(|| {
         super::plan::DirectiveExecPlan::resume_storage(df, node, total, chain.len())
     }).transpose()?;
-    let df = df.with_storage(df.storage().or(storage.as_ref()));
+    let df = df.with_storage(df.storage().or(storage));
     let win = continued!(super::propagate_memory(df.slice_data(from - held, end))?);
-    let mut slots = Vec::with_capacity(plan.nodes.len());
+    let mut slots = df.alloc(plan.nodes.len(), "chain slots", 0)?;
+    let df = df.with_resident(slots.capacity() as u128 * size_of::<Column>() as u128);
     let next_l = (l + new).min(plan.span);
-    let mut next = vec![next_l as f64];
+    let mut next = df.repeat(next_l as f64, 1, "continuation state", 0)?;
     let mut at = 1;
     for own in &plan.nodes {
         let (state, ring) = continued!(super::state::chain_node(chain, &mut at, l));
         let frame = Frame::with_slots(&win, &slots).with_storage(df.storage());
         let (col, state) = continued!(super::resume::resume_for(frame, own, state, held..total, since, prefix)?);
         // the node's values over the window: those remembered, then the new rows'
-        let mut values = df.alloc(total, "chain resume values")?;
+        let appended = continued!(super::propagate_memory(into_f64(col))?);
+        let resident = (next.capacity() as u128 + appended.capacity() as u128 + state.capacity() as u128) * 8;
+        let mut values = df.alloc(total, "chain resume values", resident)?;
         values.extend_from_slice(&ring[l - held..]);
-        values.extend(continued!(super::propagate_memory(into_f64(col))?));
+        values.extend(appended);
         let ring = ring.iter().copied().chain(values[held..].iter().copied()).skip(l + new - next_l);
         super::state::try_push_chain(&mut next, &state, next_l, ring, df.storage())?;
         slots.push(Column::f64(values));

@@ -180,7 +180,7 @@ fn framed_points_and_resize_refuse_over_host_reservations() {
     assert!(matches!(try_push_chain(&mut chain, &[1.0], over_words, std::iter::empty(), None), Err(volas_core::VolasError::Memory(_))));
     let mut out = vec![1.0];
     let df = DataFrame::from_columns(Vec::new(), Vec::new(), 1).unwrap();
-    assert!(resize_nan((&df).into(), &mut out, 1, 1usize << 53).is_err());
+    assert!(resize_nan((&df).into(), &mut out, 1, 1usize << 53, 0).is_err());
     assert_eq!(out, vec![1.0]);
 }
 

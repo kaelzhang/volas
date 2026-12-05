@@ -16,6 +16,16 @@ pub(super) const COMPRESS_THRESHOLD: usize = 96;
 pub(super) const TOP_WORDS: usize = 4;
 
 impl WideSum {
+    /// Pre-reserve the expansion used by a bounded weighted window update.
+    pub fn try_weighted_window_sum() -> Result<Self, std::collections::TryReserveError> {
+        let mut sum = Self::default();
+        sum.try_reserve(Self::WEIGHTED_WINDOW_TERMS)?;
+        Ok(sum)
+    }
+
+    /// Include one full compact input expansion before compression runs.
+    pub const WEIGHTED_WINDOW_TERMS: usize = COMPRESS_THRESHOLD + 64 + 2;
+
     /// Round a bounded finite expansion divided by an exact positive count.
     #[cold]
     pub(crate) fn compact_mean<const TERMS: usize>(&self, count: usize) -> Wide {

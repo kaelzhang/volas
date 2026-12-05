@@ -31,7 +31,7 @@ pub fn dema_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, states:
 #[inline(always)]
 fn dema_pass_with<const TESTED: bool, const IDENTITY: bool, S: crate::pass::StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f64> {
     let n = data.len();
-    let mut out = if S::CAPTURE { Vec::with_capacity(n) } else { vec![f64::NAN; n] };
+    let Some(mut out) = states.output(n, f64::NAN) else { return Vec::new(); };
     let k = ema_k(period);
     let step = |prev: f64, x: f64| {
         if IDENTITY { smoothing::ema_identity(x) }
@@ -39,12 +39,12 @@ fn dema_pass_with<const TESTED: bool, const IDENTITY: bool, S: crate::pass::Stat
         else { smoothing::ema_blend_plain(prev, x, k) }
     };
     let Some((lookback, e)) = kernels::cascade_warmup::<2>(data, period, false, step) else {
-        return if S::CAPTURE { vec![f64::NAN; n] } else { out };
+        return out;
     };
-    if S::CAPTURE { out.resize(lookback, f64::NAN); out.push(dema_of(e[0], e[1])); }
+    if S::CAPTURE { out.truncate(lookback); out.push(dema_of(e[0], e[1])); }
     else { out[lookback] = dema_of(e[0], e[1]); }
     let (mut e0, mut e1) = (e[0], e[1]);
-    states.record(lookback, n, |out| out.extend_from_slice(&e));
+    states.record_sized(lookback, n, e.len(), |out| out.extend_from_slice(&e));
     macro_rules! cascade_value { ($input:expr) => {{ e0 = step(e0, $input); e1 = step(e1, e0); dema_of(e0, e1) }}; }
     if !S::CAPTURE {
         for i in (lookback + 1)..n {
@@ -57,7 +57,7 @@ fn dema_pass_with<const TESTED: bool, const IDENTITY: bool, S: crate::pass::Stat
         while start < n {
             let end = states.next_end(start + 1, n);
             out.extend(data[start..end].iter().map(|&input| cascade_value!(input)));
-            states.record(end - 1, n, |out| out.extend_from_slice(&[e0, e1]));
+            states.record_sized(end - 1, n, 2, |out| out.extend_from_slice(&[e0, e1]));
             start = end;
         }
     }
@@ -130,7 +130,7 @@ pub fn tema_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, states:
 #[inline(always)]
 fn tema_pass_with<const TESTED: bool, const IDENTITY: bool, S: crate::pass::StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f64> {
     let n = data.len();
-    let mut out = if S::CAPTURE { Vec::with_capacity(n) } else { vec![f64::NAN; n] };
+    let Some(mut out) = states.output(n, f64::NAN) else { return Vec::new(); };
     let k = ema_k(period);
     let step = |prev: f64, x: f64| {
         if IDENTITY { smoothing::ema_identity(x) }
@@ -138,12 +138,12 @@ fn tema_pass_with<const TESTED: bool, const IDENTITY: bool, S: crate::pass::Stat
         else { smoothing::ema_blend_plain(prev, x, k) }
     };
     let Some((lookback, e)) = kernels::cascade_warmup::<3>(data, period, false, step) else {
-        return if S::CAPTURE { vec![f64::NAN; n] } else { out };
+        return out;
     };
-    if S::CAPTURE { out.resize(lookback, f64::NAN); out.push(tema_of(e[0], e[1], e[2])); }
+    if S::CAPTURE { out.truncate(lookback); out.push(tema_of(e[0], e[1], e[2])); }
     else { out[lookback] = tema_of(e[0], e[1], e[2]); }
     let (mut e0, mut e1, mut e2) = (e[0], e[1], e[2]);
-    states.record(lookback, n, |out| out.extend_from_slice(&e));
+    states.record_sized(lookback, n, e.len(), |out| out.extend_from_slice(&e));
     macro_rules! cascade_value { ($input:expr) => {{ e0 = step(e0, $input); e1 = step(e1, e0); e2 = step(e2, e1); tema_of(e0, e1, e2) }}; }
     if !S::CAPTURE {
         for i in (lookback + 1)..n {
@@ -156,7 +156,7 @@ fn tema_pass_with<const TESTED: bool, const IDENTITY: bool, S: crate::pass::Stat
         while start < n {
             let end = states.next_end(start + 1, n);
             out.extend(data[start..end].iter().map(|&input| cascade_value!(input)));
-            states.record(end - 1, n, |out| out.extend_from_slice(&[e0, e1, e2]));
+            states.record_sized(end - 1, n, 3, |out| out.extend_from_slice(&[e0, e1, e2]));
             start = end;
         }
     }
@@ -175,9 +175,8 @@ volas_numeric::fma_dispatch! {
 /// Fused TRIMA batch pass with terminal-state publication.
 pub fn trima_pass[S: crate::pass::StateSink](data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
     let n = data.len();
-    let mut out = vec![f64::NAN; n];
     if period == 0 || period > n || origin.checked_add(n).is_none() {
-        return out;
+        return states.output(n, f64::NAN).unwrap_or_default();
     }
     if period == 1 {
         return kernels::sma_pass(data, 1, origin, states);
@@ -187,9 +186,13 @@ pub fn trima_pass[S: crate::pass::StateSink](data: &[f64], period: usize, origin
     if start > 0 {
         if S::CAPTURE { return trima_composed(data, period, origin, states); }
         let sub = trima_pass(&data[start..], period, origin + start, states);
-        out[start..].copy_from_slice(&sub);
+        if sub.len() != n - start { return Vec::new(); }
+        let Some(mut out) = crate::pass::scratch(states, n, sub.capacity() as u128 * 8) else { return Vec::new(); };
+        out.resize(start, f64::NAN);
+        out.extend(sub);
         return out;
     }
+    let Some(mut out) = states.output(n, f64::NAN) else { return Vec::new(); };
     let (a, b) = trima_windows(period);
     // Fuse the two SMA convolutions into one pass (no intermediate `inner` array): a
     // running `sum1` slides the inner a-window, each inner mean feeds `sum2` — the
@@ -202,7 +205,8 @@ pub fn trima_pass[S: crate::pass::StateSink](data: &[f64], period: usize, origin
     let mut sum1 = Csum::default();
     let mut sum2 = Csum::default();
     let mut clean = true;
-    let mut ring = vec![0.0; b];
+    let Some(mut ring) = crate::pass::scratch(states, b, out.capacity() as u128 * 8) else { return Vec::new(); };
+    ring.resize(b, 0.0);
     let mut slot = 0usize;
     let mut inner_cnt = 0usize;
     // A pass publishing its states also follows the third slide of the step's state
@@ -273,7 +277,7 @@ pub fn trima_pass[S: crate::pass::StateSink](data: &[f64], period: usize, origin
                 out[i] = sum2.mean(bf);
             }
         }
-        states.record(i, n, |out| {
+        states.record_sized(i, n, 3 * kernels::SMA_STATE, |out| {
             Slide::append_components(out, [sum1], 0, origin + i + 1);
             Slide::append_components(out, [sum2], b.min(i + 1).saturating_sub(inner_cnt), origin + i + 1);
             Slide::append_components(out, [ahead], ahead_bad, origin + i + 1);
@@ -282,6 +286,8 @@ pub fn trima_pass[S: crate::pass::StateSink](data: &[f64], period: usize, origin
     if clean && sum1.value().is_finite() && crate::guard::finite_means(&out, period - 1) {
         return out;
     }
+    drop(ring);
+    drop(out);
     states.restart();
     // Re-run the reference composition with guarded mean read-outs. Both SMAs
     // are window-local, so a missing row only reaches windows that hold it.
@@ -302,7 +308,9 @@ fn trima_composed<S: crate::pass::StateSink>(data: &[f64], period: usize, origin
     {
         // the inner slide `b − 1` rows behind: the inner SMA of the series delayed so
         let mut lag_state = states.child();
-        let delayed: Vec<f64> = (0..data.len()).map(|j| trima_delayed(j, b - 1, |k| data[k])).collect();
+        let live = (inner.capacity() as u128 + out.capacity() as u128) * 8;
+        let Some(mut delayed) = crate::pass::scratch(states, data.len(), live) else { return Vec::new(); };
+        delayed.extend((0..data.len()).map(|j| trima_delayed(j, b - 1, |k| data[k])));
         let _ = kernels::sma_slid_pass(&delayed, a, origin, &mut lag_state);
         states.compose(data.len(), &[&inner_state, &outer_state, &lag_state], 0, |_, _| {});
     }
@@ -445,11 +453,11 @@ fn t3_pass_with<const TESTED: bool, const BOUNDED: bool, S: crate::pass::StateSi
         return out;
     };
     out[lookback] = t3.combine(&e);
-    states.record(lookback, n, |out| out.extend_from_slice(&e));
+    states.record_sized(lookback, n, e.len(), |out| out.extend_from_slice(&e));
     for i in (lookback + 1)..n {
         let value = if TESTED { t3.advance(&mut e, data[i]) } else { t3.advance_plain(&mut e, data[i]) };
         out[i] = value;
-        states.record(i, n, |out| out.extend_from_slice(&e));
+        states.record_sized(i, n, e.len(), |out| out.extend_from_slice(&e));
     }
     out
 }

@@ -156,7 +156,7 @@ fn record_smoothing_states(out: &[f64], mut from: usize, states: &mut impl crate
     let n = out.len();
     while from < n {
         let end = states.next_end(from + 1, n);
-        states.record(end - 1, n, |words| words.push(out[end - 1]));
+        states.record_sized(end - 1, n, 1, |words| words.push(out[end - 1]));
         from = end;
     }
 }
@@ -525,12 +525,19 @@ pub fn rolling_max_min(high: &[f64], low: &[f64], period: usize) -> (Vec<f64>, V
     if period == 0 || period > n {
         return (hh, ll);
     }
+    let mut suffix = vec![(f64::NEG_INFINITY, f64::INFINITY); period];
+    rolling_max_min_into(high, low, period, &mut hh, &mut ll, &mut suffix);
+    (hh, ll)
+}
+
+pub(super) fn rolling_max_min_into(
+    high: &[f64], low: &[f64], period: usize, hh: &mut [f64], ll: &mut [f64],
+    suffix: &mut [(f64, f64)],
+) {
     let identity = (f64::NEG_INFINITY, f64::INFINITY);
     let merge = |(max, min): (f64, f64), (h, l)| (max.max(h), min.min(l));
     // At a block's last row the window lies entirely in that block.
     // The final suffix slot stays at the identity to cover that case.
-    let mut suffix = vec![identity; period];
-    let low = &low[..n];
     let mut previous = (&high[..period], &low[..period]);
     let (max, min) = previous.0.iter().copied().zip(previous.1.iter().copied()).fold(identity, merge);
     hh[period - 1] = canonical_zero(max);
@@ -546,7 +553,7 @@ pub fn rolling_max_min(high: &[f64], low: &[f64], period: usize) -> (Vec<f64>, V
         }
         let mut prefix = identity;
         let prices = high.iter().copied().zip(low.iter().copied());
-        for (((h, l), &suffix), prices) in hh.iter_mut().zip(ll).zip(&suffix).zip(prices) {
+        for (((h, l), &suffix), prices) in hh.iter_mut().zip(ll).zip(suffix.iter()).zip(prices) {
             prefix = merge(prefix, prices);
             let (max, min) = merge(prefix, suffix);
             *h = canonical_zero(max);
@@ -554,9 +561,8 @@ pub fn rolling_max_min(high: &[f64], low: &[f64], period: usize) -> (Vec<f64>, V
         }
         previous = (high, low);
     }
-    missing::blank_windows(&mut hh, high, period);
-    missing::blank_windows(&mut ll, low, period);
-    (hh, ll)
+    missing::blank_windows(hh, high, period);
+    missing::blank_windows(ll, low, period);
 }
 
 /// A rolling extremum (`reduce` / its identity `ident`) over `period`: the O(n) van Herk

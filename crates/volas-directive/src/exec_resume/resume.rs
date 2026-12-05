@@ -77,7 +77,7 @@ fn restart_deferred(df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Ra
     let storage = df.storage().is_none().then(|| {
         super::plan::DirectiveExecPlan::resume_storage(df, node, end, state.len())
     }).transpose()?;
-    let df = df.with_storage(df.storage().or(storage.as_ref()));
+    let df = df.with_storage(df.storage().or(storage));
     if let Some(result) = super::prefix::admit(df, node, state, rows.start..end)? {
         return Ok(Some(result));
     }
@@ -110,7 +110,7 @@ pub(crate) fn resume_into(
     let storage = df.storage().is_none().then(|| {
         super::plan::DirectiveExecPlan::resume_storage(df, node, end - start, prev_state.len())
     }).transpose()?;
-    let df = df.with_storage(df.storage().or(storage.as_ref()));
+    let df = df.with_storage(df.storage().or(storage));
     let recursive = recursive(cmd);
     let raw_tail = recursive || from_row >= node.resume_rows();
     let at = out.len();
@@ -130,11 +130,11 @@ fn step_rows(ops: &Operands, cmd: &BoundCommand, prev_state: &[f64], from: usize
     if cmd.name == "ma" && !rows.is_empty() {
         let values = continued!(super::propagate_memory(ops.f64(0, "close"))?);
         let (period, matype) = (arg_usize(cmd.args, 0), arg_usize(cmd.args, 1));
-        return step_window(rows, prev_state, out, |row, prev, next| {
+        return step_window(ops.frame(), rows, prev_state, out, |row, prev, next| {
             ind::ma_step(&values, period, matype, row, prev, next)
         });
     }
-    let state = step_window(rows, prev_state, out, |row, prev, next| {
+    let state = step_window(ops.frame(), rows, prev_state, out, |row, prev, next| {
         super::window::step(ops, cmd.name, cmd.sub, cmd.args, prev, row, next)
     })?;
     continued!(super::propagate_memory(ops.check_failed())?);
@@ -142,16 +142,16 @@ fn step_rows(ops: &Operands, cmd: &BoundCommand, prev_state: &[f64], from: usize
 }
 
 fn step_window(
-    rows: std::ops::Range<usize>, prev_state: &[f64], out: &mut Vec<f64>,
+    df: Frame<'_>, rows: std::ops::Range<usize>, prev_state: &[f64], out: &mut Vec<f64>,
     mut step: impl FnMut(usize, &[f64], &mut [f64]) -> Option<f64>,
 ) -> Result<Option<Vec<f64>>> {
-    let mut prev = volas_core::reserve_rows(prev_state.len(), "continuation state")?;
-    let mut next = volas_core::reserve_rows(prev_state.len(), "continuation state")?;
+    let held = size_of_val(prev_state) as u128 + out.capacity() as u128 * 8;
+    let mut prev = df.alloc(prev_state.len(), "continuation state", held)?;
+    let mut next = df.alloc(prev_state.len(), "continuation state", held + prev.capacity() as u128 * 8)?;
     prev.extend_from_slice(prev_state);
     next.extend_from_slice(prev_state);
     let at = out.len();
-    volas_core::admit_storage::<f64>(at.saturating_add(rows.len()), "directive output values")?;
-    volas_core::reserve_row_storage(rows.len(), "directive output values", |n| out.try_reserve_exact(n))?;
+    df.reserve(out, rows.len(), "directive output values", size_of_val(prev_state) as u128 + (prev.capacity() as u128 + next.capacity() as u128) * 8)?;
     for row in rows {
         let Some(value) = step(row, &prev, &mut next) else {
             out.truncate(at);
@@ -177,7 +177,7 @@ pub(super) fn resume_rows(
     let close = || ops.f64(0, "close");
     Ok(match (name, sub) {
         ("mavp", _) => {
-            let mavp = super::mavp::Mavp::new(args).with_storage(ops.frame().storage().copied());
+            let mavp = super::mavp::Mavp::new(args).with_storage(ops.frame().storage());
             let (real, periods) = (continued!(super::propagate_memory(close())?), continued!(super::propagate_memory(ops.f64_required(1))?));
             if !mavp.recursive() {
                 let first_real = ops.first_real_row(0, since);
@@ -188,7 +188,13 @@ pub(super) fn resume_rows(
             }
             return mavp.resume_values(&real, &periods, prev_state, from_row, out);
         }
-        ("crsi", _) => ind::crsi_resume(&continued!(super::propagate_memory(close())?), arg_usize(args, 0), arg_usize(args, 1), arg_usize(args, 2), from_row, prev_state, out),
+        ("crsi", _) => {
+            let real = continued!(super::propagate_memory(close())?);
+            return ind::try_crsi_resume(
+                &real, arg_usize(args, 0), arg_usize(args, 1), arg_usize(args, 2), from_row, prev_state, out,
+                ops.frame().storage(), 0,
+            );
+        }
         ("stoch_momentum", sub) => ind::stoch_momentum_resume(
             &continued!(super::propagate_memory(ops.f64(0, "high"))?), &continued!(super::propagate_memory(ops.f64(1, "low"))?), &continued!(super::propagate_memory(ops.f64(2, "close"))?),
             arg_usize(args, 0), arg_usize(args, 1), sub.map(|_| arg_usize(args, 2)), from_row, prev_state, out),
@@ -670,7 +676,7 @@ pub(super) fn resume_rows(
         // StochRSI carries its Wilder pair, recent RSI values and generic D stage.
         ("stochrsi", Some(line @ ("k" | "d"))) => {
             let is_d = line == "d";
-            ind::stochrsi_resume(
+            ind::stochrsi_resume_in(
                 &continued!(super::propagate_memory(close())?),
                 arg_usize(args, 0),
                 arg_usize(args, 1),
@@ -680,7 +686,8 @@ pub(super) fn resume_rows(
                 from_row,
                 prev_state,
                 out,
-            )
+                ops.frame().storage(),
+            )?
         }
 
         // KDJ — resume the recursive %K (+ %D for `.d`/`.j`) from the carried state; RSV is
@@ -762,9 +769,45 @@ mod tests {
     }
 
     #[test]
+    fn step_rows_checks_its_output_against_live_state_and_preserves_the_prefix() {
+        let node = crate::parse("ma:2@open").unwrap();
+        let crate::types::Continuation::Own(cmd) = node.continuation() else { panic!("expected a command"); };
+        let cmd = bound(cmd);
+        let df = frame(vec![1.0, 2.0, 3.0]);
+        let storage = super::super::plan::test_workspace(9 * size_of::<f64>());
+        let ops = Operands::new(Frame::from(&df).with_storage(Some(storage)), cmd.series);
+        let pass = volas_compute::pass::KernelPass::run(|states| {
+            volas_compute::raw::kernels::sma_pass(&[1.0, 2.0], 2, 0, states)
+        }).unwrap();
+        let mut out = vec![-0.0_f64];
+        let result = step_rows(&ops, &cmd, &pass.after, 2, &mut out);
+        assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to_bits(), (-0.0_f64).to_bits());
+    }
+
+    #[test]
+    fn stochrsi_resume_refuses_the_rsi_window_without_publishing_values() {
+        let node = crate::parse("stochrsi.k:2,5,3,0@open").unwrap();
+        let crate::types::Continuation::Own(cmd) = node.continuation() else { panic!("expected a command"); };
+        let cmd = bound(cmd);
+        let close = [2.0, 3.0, 1.0, 4.0, 4.5, 3.5, 4.0, 5.0];
+        let state = ind::stochrsi_final_state(&close[..7], 2, 5, false, 3, 0, 0).unwrap();
+        let df = frame(close.to_vec());
+        let storage = super::super::plan::test_workspace(5 * size_of::<f64>());
+        let ops = Operands::new(Frame::from(&df).with_storage(Some(storage)), cmd.series);
+        let mut out = vec![-0.0_f64];
+        let result = resume_rows(&ops, &cmd, &state, 7, &mut out, 0, super::super::prefix::Use::Preserve);
+        assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to_bits(), (-0.0_f64).to_bits());
+    }
+
+    #[test]
     fn step_window_refuses_over_host_row_ranges_without_modifying_sink() {
         let mut out = vec![1.0];
-        assert!(step_window(0..(1usize << 53), &[1.0], &mut out, |_, _, _| Some(0.0)).is_err());
+        let df = frame(Vec::new());
+        assert!(step_window(Frame::from(&df), 0..(1usize << 53), &[1.0], &mut out, |_, _, _| Some(0.0)).is_err());
         assert_eq!(out, vec![1.0]);
     }
 }

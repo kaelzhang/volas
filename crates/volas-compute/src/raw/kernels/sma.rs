@@ -105,7 +105,7 @@ fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S]
                         unsafe { out.set(i, sum.mean(pf)) };
                     }
                 }
-                states.record(end - 1, n, |out| append_clean_state(out, sum, period, origin, end, start));
+                states.record_sized(end - 1, n, SMA_STATE, |out| append_clean_state(out, sum, period, origin, end, start));
                 from = end;
             }
         } else {
@@ -146,7 +146,7 @@ fn append_clean_state(out: &mut Vec<f64>, sum: Csum, period: usize, origin: usiz
 fn record_missing_prefix<const K: usize>(states: &mut impl crate::pass::StateSink, len: usize, first: usize, period: usize, origin: usize) {
     let mut end = states.next_end(1, len);
     while end <= first {
-        states.record(end - 1, len, |out| {
+        states.record_sized(end - 1, len, K * SMA_STATE, |out| {
             for _ in 0..K {
                 Slide::append_components(out, [Csum::default()], period.min(end), origin + end);
             }
@@ -199,7 +199,7 @@ pub(crate) fn sma_internal_pair[S: crate::pass::StateSink, T: Copy, P: Fn([f64; 
                 project(sum.mean(divisor))
             }));
         }
-        states.record(end - 1, len, |out| {
+        states.record_sized(end - 1, len, 2 * SMA_STATE, |out| {
             for component in sum.components() {
                 append_clean_state(out, component, period, origin, end, first);
             }
@@ -336,7 +336,7 @@ fn sma_careful<const INTERNAL: bool, S: crate::pass::StateSink>(data: &[f64], pe
                 };
             }
         }
-        states.record(end - 1, n, |buf| {
+        states.record_sized(end - 1, n, SMA_STATE, |buf| {
             let state_sum = match &amort {
                 Some(a) => a.csum_state(),
                 None => sum,

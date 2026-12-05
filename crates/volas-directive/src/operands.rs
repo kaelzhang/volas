@@ -112,7 +112,7 @@ pub(crate) struct Frame<'a> {
     data: &'a DataFrame,
     slots: &'a [Column],
     offset: usize,
-    storage: Option<&'a AdmittedWorkspace>,
+    storage: Option<AdmittedWorkspace>,
 }
 
 impl<'a> From<&'a DataFrame> for Frame<'a> {
@@ -134,33 +134,44 @@ impl<'a> Frame<'a> {
         Self { data, slots, offset: 0, storage: None }
     }
 
-    pub(crate) fn with_storage(mut self, storage: Option<&'a AdmittedWorkspace>) -> Self {
+    pub(crate) fn with_storage(mut self, storage: Option<AdmittedWorkspace>) -> Self {
         self.storage = storage;
         self
     }
 
-    pub(crate) fn storage(self) -> Option<&'a AdmittedWorkspace> {
+    pub(crate) fn storage(self) -> Option<AdmittedWorkspace> {
         self.storage
     }
 
-    pub(crate) fn alloc<T>(self, count: usize, role: &'static str) -> Result<Vec<T>> {
+    pub(crate) fn with_resident(self, bytes: u128) -> Self {
+        self.with_storage(self.storage.map(|storage| storage.with_resident(bytes)))
+    }
+
+    pub(crate) fn alloc<T>(self, count: usize, role: &'static str, live_bytes: u128) -> Result<Vec<T>> {
         match self.storage {
-            Some(workspace) => workspace.alloc_vec(count),
-            None => volas_core::reserve_rows(count, role),
+            Some(workspace) => workspace.alloc_vec(count, live_bytes),
+            None => {
+                if live_bytes != 0 {
+                    volas_core::admit_bytes(count, live_bytes.saturating_add(count as u128 * size_of::<T>() as u128), role)?;
+                }
+                volas_core::reserve_rows(count, role)
+            }
         }
     }
 
-    pub(crate) fn repeat<T: Copy>(self, value: T, count: usize, role: &'static str) -> Result<Vec<T>> {
-        let mut values = self.alloc(count, role)?;
+    pub(crate) fn repeat<T: Copy>(self, value: T, count: usize, role: &'static str, live_bytes: u128) -> Result<Vec<T>> {
+        let mut values = self.alloc(count, role, live_bytes)?;
         values.resize(count, value);
         Ok(values)
     }
 
-    pub(crate) fn reserve<T>(self, values: &mut Vec<T>, additional: usize, role: &'static str) -> Result<()> {
+    pub(crate) fn reserve<T>(self, values: &mut Vec<T>, additional: usize, role: &'static str, live_bytes: u128) -> Result<()> {
         match self.storage {
-            Some(workspace) => workspace.reserve(values, additional, 0),
+            Some(workspace) => workspace.reserve(values, additional, live_bytes),
             None => {
-                volas_core::admit_storage::<T>(values.len().saturating_add(additional), role)?;
+                let count = values.len().saturating_add(additional);
+                let bytes = count.max(values.capacity()) as u128 * size_of::<T>() as u128;
+                volas_core::admit_bytes(count, live_bytes.saturating_add(bytes), role)?;
                 volas_core::reserve_row_storage(additional, role, |n| values.try_reserve_exact(n))
             }
         }
@@ -168,21 +179,21 @@ impl<'a> Frame<'a> {
 
     pub(crate) fn complete_rows(self, inputs: &[Input]) -> Result<CompleteRows> {
         match self.storage {
-            Some(workspace) => CompleteRows::try_of(inputs, *workspace),
+            Some(workspace) => CompleteRows::try_of(inputs, workspace),
             None => Ok(CompleteRows::of(inputs)),
         }
     }
 
     pub(crate) fn gather<'b>(self, rows: &CompleteRows, values: &'b [f64]) -> Result<Cow<'b, [f64]>> {
         match self.storage {
-            Some(workspace) => rows.try_gather(values, *workspace),
+            Some(workspace) => rows.try_gather(values, workspace),
             None => Ok(rows.gather(values)),
         }
     }
 
     pub(crate) fn scatter(self, rows: &CompleteRows, n: usize, values: Vec<f64>) -> Result<Vec<f64>> {
         match self.storage {
-            Some(workspace) => rows.try_scatter(n, values, *workspace),
+            Some(workspace) => rows.try_scatter(n, values, workspace),
             None => Ok(rows.scatter(n, values)),
         }
     }
@@ -289,14 +300,13 @@ impl<'a> Operands<'a> {
         df: impl Into<Frame<'a>>,
         series: &'a [BoundNode],
         start: usize,
-        inputs: Vec<Option<Read<'a>>>,
+        inputs: impl IntoIterator<Item = Option<Read<'a>>>,
     ) -> Self {
-        let mut ops = Operands { len: inputs.iter().flatten().next().map_or(0, |r| r.view().len()),
-            over: true, ..Operands::window(df, series, start) };
-        for (slot, read) in inputs.into_iter().enumerate() {
-            if let Some(read) = read {
-                ops.reads[slot] = OnceCell::from(read);
-            }
+        let mut inputs = inputs.into_iter().enumerate().filter_map(|(slot, read)| read.map(|read| (slot, read))).peekable();
+        let len = inputs.peek().map_or(0, |(_, read)| read.view().len());
+        let mut ops = Operands { len, over: true, ..Operands::window(df, series, start) };
+        for (slot, read) in inputs {
+            ops.reads[slot] = OnceCell::from(read);
         }
         ops
     }
@@ -322,7 +332,19 @@ impl<'a> Operands<'a> {
     }
 
     pub(crate) fn frame(&self) -> Frame<'a> {
-        self.df
+        let mut resident = 0;
+        for (slot, read) in self.reads() {
+            if let Cow::Owned(values) = &read.values {
+                resident += values.capacity() as u128 * 8;
+            } else if let Some((bits, values)) = &read.literal {
+                if !self.reads().take_while(|(index, _)| *index < slot)
+                    .any(|(_, previous)| previous.literal.as_ref().is_some_and(|(key, _)| key == bits))
+                {
+                    resident += values.capacity() as u128 * 8;
+                }
+            }
+        }
+        self.df.with_resident(resident)
     }
 
     /// The first frame row this reads (`0` unless it reads a trailing window).
@@ -409,18 +431,18 @@ impl<'a> Operands<'a> {
                     .map(|(_, values)| Rc::clone(values)));
                 let values = match existing {
                     Some(values) => values,
-                    None => Rc::new(self.df.repeat(value, self.end - self.start, "literal operand values")?),
+                    None => Rc::new(self.frame().repeat(value, self.end - self.start, "literal operand values", 0)?),
                 };
                 let literal = Some((key, values));
                 Ok(Read { literal, ..Read::prepared(Cow::Borrowed(&[]), None) })
             }
             Some(node) => {
-                let col = evaluate_node(self.operand_frame()?, node)?;
+                let col = evaluate_node(self.operand_frame()?.with_storage(self.frame().storage()), node)?;
                 let fact = col.known_input_fact();
                 let values = if col.as_f64().is_some() {
                     col.into_f64_vec()?
                 } else {
-                    indicator_f64_values(self.df, &col)?
+                    indicator_f64_values(self.frame(), &col)?
                 };
                 Ok(Read::prepared(Cow::Owned(values), fact))
             }
@@ -437,7 +459,7 @@ impl<'a> Operands<'a> {
     }
 
     fn read_column(&self, col: &'a Column, start: usize, end: usize) -> Result<Read<'a>> {
-        let values = convert(self.df, col, start, end)?;
+        let values = convert(self.frame(), col, start, end)?;
         Ok(match (start, end) == (0, col.len()) {
             true => Read { values, literal: None, column: Some(col), known_input: Cell::new(None) },
             false => Read::prepared(values, col.known_input_fact().and_then(InputFact::subrange)),
@@ -489,7 +511,7 @@ impl<'a> Operands<'a> {
                 let read = self.read(slot, || {
                     let node = operand(self.series, slot)
                         .ok_or_else(|| VolasError::Value("a boolean series argument is required".into()))?;
-                    let col = evaluate_node(self.operand_frame()?, node)?;
+                    let col = evaluate_node(self.operand_frame()?.with_storage(self.frame().storage()), node)?;
                     require_numeric(&col)?;
                     // Truth only distinguishes zero from nonzero, so even an int64
                     // outside the arithmetic f64 domain converts without losing truth.

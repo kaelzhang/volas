@@ -30,14 +30,16 @@ impl FramedPoints {
         let rows = match workspace {
             Some(workspace) => {
                 workspace.check(planned_words.max(count), bytes)?;
-                workspace.alloc_vec(count)?
+                workspace.alloc_vec(count, 0)?
             }
             None => {
                 volas_core::admit_bytes(planned_words.max(count), bytes, "checkpoint snapshots")?;
                 volas_core::reserve_rows(count, "checkpoint snapshots")?
             }
         };
-        let words = volas_core::dataframe::StateWordArena::try_with_workspace(count, planned_words, workspace)?;
+        let words = volas_core::dataframe::StateWordArena::try_with_workspace(count, planned_words, workspace.map(|space| {
+            space.with_resident(rows.capacity() as u128 * size_of::<usize>() as u128)
+        }))?;
         Ok(Self { rows, words, workspace })
     }
     pub fn iter(&self) -> impl Iterator<Item = (usize, &[f64])> {
@@ -46,11 +48,8 @@ impl FramedPoints {
     pub fn capture(&mut self, encoder: &FrameEncoder, end: usize, kernel: &[f64]) -> volas_core::Result<()> {
         let Some(layout) = encoder.layout(end, kernel) else { return Ok(()); };
         self.words.try_write(layout.2, |words| {
-            encoder.try_write(end, layout, words)?;
+            encoder.write(end, layout, words);
             Ok(true)
-        })?;
-        volas_core::reserve_row_storage(self.rows.len().saturating_add(1), "checkpoint snapshots", |_| {
-            self.rows.try_reserve(1)
         })?;
         self.rows.push(end);
         Ok(())
@@ -60,9 +59,6 @@ impl FramedPoints {
         self.words.try_write(state.len(), |words| {
             words.extend_from_slice(state);
             Ok(true)
-        })?;
-        volas_core::reserve_row_storage(self.rows.len().saturating_add(1), "checkpoint snapshots", |_| {
-            self.rows.try_reserve(1)
         })?;
         self.rows.push(end);
         Ok(())
@@ -98,7 +94,9 @@ impl FramedPoints {
         if self.rows.is_empty() { return Ok(Vec::new()); }
         let states = self.words.finish()?;
         let mut out = match self.workspace {
-            Some(workspace) => workspace.alloc_vec(self.rows.len())?,
+            Some(workspace) => workspace.alloc_vec(self.rows.len(), self.rows.capacity() as u128 * size_of::<usize>() as u128
+                + states.capacity() as u128 * size_of::<volas_core::StateWords>() as u128
+                + states.iter().map(|state| size_of_val(state.as_ref()) as u128).sum::<u128>())?,
             None => volas_core::reserve_rows(self.rows.len(), "checkpoint snapshots")?,
         };
         out.extend(self.rows.into_iter().zip(states));
@@ -537,7 +535,7 @@ impl<'a> FrameEncoder<'a> {
         Ok(Self { reads, slots, header: [0.0, reach as f64, mask as f64, reach as f64, reach.saturating_add(1) as f64, ops.origin() as f64],
             size: reach.saturating_mul(2).saturating_add(1).saturating_mul(slots).saturating_add(6), kernel_len: 0, reach,
             warm_limit: crate::lookback::warm_span(cmd.spec.lookback_of(cmd.args)), rows,
-            workspace: ops.frame().storage().copied() })
+            workspace: ops.frame().storage() })
     }
 
     /// All seeded publications use the producing kernel's fixed wire width.
@@ -586,7 +584,8 @@ impl<'a> FrameEncoder<'a> {
     pub fn try_capture(&self, end: usize, kernel: &[f64]) -> volas_core::Result<Option<Vec<f64>>> {
         let Some(layout) = self.layout(end, kernel) else { return Ok(None); };
         let mut words = Vec::new();
-        self.try_write(end, layout, &mut words)?;
+        self.reserve_words(&mut words, layout.2, size_of_val(kernel) as u128)?;
+        self.write(end, layout, &mut words);
         Ok(Some(words))
     }
 
@@ -595,7 +594,7 @@ impl<'a> FrameEncoder<'a> {
         let Some((reach, count, size, header, used)) = self.layout(end, &kernel) else { return Ok(None); };
         let width = used.len();
         kernel.truncate(width);
-        self.reserve_words(&mut kernel, size - width)?;
+        self.reserve_words(&mut kernel, size - width, 0)?;
         kernel.resize(header.len() + width, 0.0);
         kernel.copy_within(..width, header.len());
         kernel[..header.len()].copy_from_slice(&header);
@@ -603,9 +602,9 @@ impl<'a> FrameEncoder<'a> {
         Ok(Some(kernel))
     }
 
-    fn reserve_words(&self, words: &mut Vec<f64>, size: usize) -> volas_core::Result<()> {
+    fn reserve_words(&self, words: &mut Vec<f64>, size: usize, live: u128) -> volas_core::Result<()> {
         match self.workspace {
-            Some(workspace) => workspace.reserve(words, size, 0),
+            Some(workspace) => workspace.reserve(words, size, live),
             None => {
                 let total = words.len().saturating_add(size);
                 volas_core::admit_storage::<f64>(total, "checkpoint snapshots")?;
@@ -614,13 +613,11 @@ impl<'a> FrameEncoder<'a> {
         }
     }
 
-    fn try_write(&self, end: usize, (reach, count, size, header, kernel): FrameLayout<'_>, words: &mut Vec<f64>) -> volas_core::Result<()> {
+    fn write(&self, end: usize, (reach, count, size, header, kernel): FrameLayout<'_>, words: &mut Vec<f64>) {
         let total = words.len().saturating_add(size);
-        self.reserve_words(words, size)?;
         words.extend_from_slice(&header);
         words.extend_from_slice(kernel);
         self.write_tails(end, reach, count, total, words);
-        Ok(())
     }
 
     fn write_tails(&self, end: usize, reach: usize, count: usize, total: usize, words: &mut Vec<f64>) {
@@ -648,12 +645,12 @@ fn gathered<'a>(
     let recursive = cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
     let keep = |&i: &usize| !recursive || ops.reads().all(|(_, r)| !volas_compute::missing::is_missing(r.view()[i]));
     let retained = (from..ops.len()).filter(keep).count();
-    let mut rows = df.alloc(retained, "directive complete rows")?;
+    let mut rows = df.alloc(retained, "directive complete rows", 0)?;
     rows.extend((from..ops.len()).filter(keep));
-    let mut views = (0..8).map(|_| None).collect::<Vec<_>>();
+    let mut views: [Option<Read<'_>>; 8] = std::array::from_fn(|_| None);
     for (slot, r) in ops.reads() {
         let tail = continued!(prev.tail(slot));
-        let mut values = df.alloc(tail.len().saturating_add(retained), "directive operand values")?;
+        let mut values = df.alloc(tail.len().saturating_add(retained), "directive operand values", rows.capacity() as u128 * size_of::<usize>() as u128)?;
         values.extend_from_slice(tail);
         values.extend(rows.iter().map(|&i| r.view()[i]));
         views[slot] = Some(Read::prepared(Cow::Owned(values), None));
@@ -663,9 +660,9 @@ fn gathered<'a>(
     Ok(Some((Operands::over(df, cmd.series, ops.start(), views).with_origin(origin), rows)))
 }
 
-fn resize_nan(df: Frame<'_>, out: &mut Vec<f64>, at: usize, added: usize) -> volas_core::Result<()> {
+fn resize_nan(df: Frame<'_>, out: &mut Vec<f64>, at: usize, added: usize, live_bytes: u128) -> volas_core::Result<()> {
     let total = at.saturating_add(added);
-    df.reserve(out, added, "directive output values")?;
+    df.reserve(out, added, "directive output values", live_bytes)?;
     out.resize(total, f64::NAN);
     Ok(())
 }
@@ -696,13 +693,14 @@ pub(super) fn resume(
     {
         return Ok(None);
     }
-    let mut next = df.alloc(words.len(), "continuation state")?;
+    let mut next = ops.frame().alloc(words.len(), "continuation state", out.capacity() as u128 * 8 + size_of_val(words) as u128)?;
     next.extend_from_slice(words);
+    let frame = ops.frame().with_resident(next.capacity() as u128 * 8);
     if recursive && prev.kernel.is_empty() {
         let (gather, rows) = continued!(gathered(df, cmd, &ops, &prev, local)?);
         if rows.is_empty() {
             if !prev.complete_tail() { return Ok(None); }
-            resize_nan(df, out, at, added)?;
+            resize_nan(frame, out, at, added, size_of_val(words) as u128)?;
             return Ok(Some(next));
         }
         let column = continued!(super::propagate_memory(crate::exec::execute_inputs(&gather, cmd))?);
@@ -712,11 +710,12 @@ pub(super) fn resume(
         let next = continued!(FrameEncoder::new(&gather, cmd, true, None)?
             .with_kernel(&kernel)
             .try_capture(gather.len(), &kernel)?);
-        resize_nan(df, out, at, added)?;
+        resize_nan(frame, out, at, added, size_of_val(words) as u128)?;
         for (row, value) in rows.into_iter().zip(values.iter().skip(prev.count)) { out[at + row - local] = *value; }
         return Ok(Some(next));
     }
     let kernel = if raw_tail && prev.in_place(&ops, local, ops.len(), recursive) {
+        frame.reserve(out, added, "directive output values", size_of_val(words) as u128)?;
         continued!(run(&ops, prev.kernel, local, out)?)
     } else {
         let (gather, rows) = continued!(gathered(df, cmd, &ops, &prev, local)?);
@@ -724,12 +723,13 @@ pub(super) fn resume(
         let kernel = if rows.is_empty() {
             // An empty tail must still admit the kernel before keeping its cursor.
             continued!(validate_idle_batch(df, cmd, &prev, gather.origin())?);
-            resize_nan(df, out, at, added)?;
+            resize_nan(frame, out, at, added, size_of_val(words) as u128)?;
             return Ok(Some(next));
         } else {
+            gather.frame().reserve(&mut values, rows.len(), "directive output values", (next.capacity() as u128 + out.capacity() as u128) * 8)?;
             continued!(run(&gather, prev.kernel, prev.count, &mut values)?)
         };
-        resize_nan(df, out, at, added)?;
+        resize_nan(frame, out, at, added, size_of_val(words) as u128)?;
         for (row, value) in rows.into_iter().zip(values) { out[at + row - local] = value; }
         kernel
     };
@@ -738,9 +738,7 @@ pub(super) fn resume(
         prev.kernel_mut(&mut next).copy_from_slice(&kernel);
     } else {
         let extra = kernel.len().saturating_sub(prev.kernel.len());
-        volas_core::reserve_row_storage(next.len().saturating_add(extra), "continuation state", |_| {
-            next.try_reserve_exact(extra)
-        })?;
+        ops.frame().reserve(&mut next, extra, "continuation state", (out.capacity() as u128 + kernel.capacity() as u128) * 8)?;
         next[0] = kernel.len() as f64;
         next.splice(6..6 + prev.kernel.len(), kernel);
     }
@@ -752,11 +750,11 @@ pub(super) fn try_push_chain(
     state: &[f64],
     ring_len: usize,
     ring: impl Iterator<Item = f64>,
-    storage: Option<&AdmittedWorkspace>,
+    storage: Option<AdmittedWorkspace>,
 ) -> volas_core::Result<()> {
     let extra = 1usize.saturating_add(state.len()).saturating_add(ring_len);
     if let Some(storage) = storage {
-        storage.reserve(chain, extra, 0)?;
+        storage.reserve(chain, extra, size_of_val(state) as u128)?;
     } else {
         let total = chain.len().saturating_add(extra);
         volas_core::admit_storage::<f64>(total, "checkpoint snapshots")?;
@@ -769,14 +767,22 @@ pub(super) fn try_push_chain(
 }
 
 pub(super) fn map_kernel(
-    mut words: Vec<f64>, map: impl FnOnce(&[f64]) -> volas_core::Result<Option<Vec<f64>>>,
+    frame: Frame<'_>, words: &[f64],
+    map: impl FnOnce(Frame<'_>, &[f64]) -> volas_core::Result<Option<Vec<f64>>>,
 ) -> volas_core::Result<Option<Vec<f64>>> {
-    let node = continued!(Node::read(&words));
+    let node = continued!(Node::read(words));
     let end = 6 + node.kernel.len();
-    let kernel = continued!(map(node.kernel)?);
-    words[0] = kernel.len() as f64;
-    words.splice(6..end, kernel);
-    Ok(Some(words))
+    let other = words.len() - node.kernel.len();
+    let kernel = continued!(map(frame.with_resident(other as u128 * 8), node.kernel)?);
+    let mut live = frame.alloc(
+        other.saturating_add(kernel.len()), "live continuation words",
+        size_of_val(words) as u128 + kernel.capacity() as u128 * 8,
+    )?;
+    live.push(kernel.len() as f64);
+    live.extend_from_slice(&words[1..6]);
+    live.extend(kernel);
+    live.extend_from_slice(&words[end..]);
+    Ok(Some(live))
 }
 
 /// The span of output rows a chain's rings retain: its first word, a count.

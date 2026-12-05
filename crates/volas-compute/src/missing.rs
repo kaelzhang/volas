@@ -187,6 +187,14 @@ pub enum CompleteRows {
 }
 
 impl CompleteRows {
+    /// Storage of the row map retained by a complete-row pass.
+    pub fn allocated_bytes(&self) -> u128 {
+        match self {
+            Self::All | Self::After(_) => 0,
+            Self::Kept(rows) => rows.capacity() as u128 * size_of::<usize>() as u128,
+        }
+    }
+
     /// Classify the rows of `inputs`: no scan at all when every input is known to be
     /// complete, else one pass over each input not known to be.
     pub fn of(inputs: &[Input]) -> CompleteRows {
@@ -199,7 +207,7 @@ impl CompleteRows {
     pub fn try_of(inputs: &[Input], workspace: AdmittedWorkspace) -> volas_core::Result<Self> {
         Self::classify(inputs, |range, inputs| {
             let keep = |&i: &usize| complete(inputs, i);
-            let mut rows = workspace.alloc_vec(range.clone().filter(keep).count())?;
+            let mut rows = workspace.alloc_vec(range.clone().filter(keep).count(), 0)?;
             rows.extend(range.filter(keep));
             Ok(rows)
         })
@@ -237,7 +245,7 @@ impl CompleteRows {
     /// Borrow complete slices and gather sparse inputs into admitted storage.
     pub fn try_gather<'a>(&self, x: &'a [f64], workspace: AdmittedWorkspace) -> volas_core::Result<Cow<'a, [f64]>> {
         if let CompleteRows::Kept(rows) = self {
-            let mut values = workspace.alloc_vec(rows.len())?;
+            let mut values = workspace.alloc_vec(rows.len(), rows.capacity() as u128 * size_of::<usize>() as u128)?;
             values.extend(rows.iter().map(|&i| x[i]));
             Ok(Cow::Owned(values))
         } else {

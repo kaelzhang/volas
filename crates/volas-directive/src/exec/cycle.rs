@@ -121,14 +121,14 @@ pub(super) fn dispatch(
             arg_usize(args, 1),
             ops.all_bounded(),
         )),
-        ("crsi", _) => f64col(ind::crsi_pass_with(
-            &close(0)?,
-            arg_usize(args, 0),
-            arg_usize(args, 1),
-            arg_usize(args, 2),
-            ops.all_bounded(),
-            &mut (),
-        )),
+        ("crsi", _) => {
+            let data = close(0)?;
+            volas_compute::pass::ValueSink::run(ops.frame().storage(), |states| {
+                f64col(ind::crsi_pass_with(
+                    &data, arg_usize(args, 0), arg_usize(args, 1), arg_usize(args, 2), ops.all_bounded(), states,
+                ))
+            })
+        }
         ("trix", _) => f64col(ind::trix(&close(0)?, arg_usize(args, 0))),
         ("aroon", Some(dir @ ("up" | "down"))) => {
             let high = ops.f64(0, "high")?;

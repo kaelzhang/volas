@@ -171,23 +171,69 @@ pub fn stochrsi_final_state(close: &[f64], rsi_period: usize, fastk_period: usiz
 /// Append StochRSI rows, continuing RSI and every generic MA type from their own states.
 #[allow(clippy::too_many_arguments)]
 pub fn stochrsi_resume(close: &[f64], rsi_period: usize, fastk_period: usize, is_d: bool, fastd_period: usize, matype: usize, from: usize, state: &[f64], out: &mut Vec<f64>) -> Option<Vec<f64>> {
-    if from == 0 || from > close.len() {
-        return None;
-    }
-    let (c, ma) = stochrsi_admits_in::<false>(fastk_period, is_d, fastd_period, matype, state)?;
+    stochrsi_resume_in(close, rsi_period, fastk_period, is_d, fastd_period, matype, from, state, out, None)
+        .ok().flatten()
+}
+
+/// Continue StochRSI with all input-dependent buffers in the caller's workspace.
+#[allow(clippy::too_many_arguments)]
+pub fn stochrsi_resume_in(
+    close: &[f64], rsi_period: usize, fastk_period: usize, is_d: bool, fastd_period: usize, matype: usize,
+    from: usize, state: &[f64], out: &mut Vec<f64>, workspace: Option<volas_core::materialization::AdmittedWorkspace>,
+) -> volas_core::Result<Option<Vec<f64>>> {
+    if from == 0 || from > close.len() || rsi_period == 0 { return Ok(None); }
+    let Some((c, ma)) = stochrsi_admits_in::<false>(fastk_period, is_d, fastd_period, matype, state) else {
+        return Ok(None);
+    };
     let input_end = RSI_STATE + c;
-    let mut buf = state[RSI_STATE..input_end].to_vec();
-    let mut next = rsi_resume(close, rsi_period, from, &state[..RSI_STATE], &mut buf)?;
-    let fk = stoch_fastk(&buf, &buf, &buf, fastk_period);
+    let Some(mut pair) = GainLoss::from_state_in::<false>(&state[..RSI_STATE]) else { return Ok(None); };
+    let appended = close.len() - from;
+    let allocate = |count, resident| match workspace {
+        Some(workspace) => workspace.alloc_vec(count, resident),
+        None => volas_core::reserve_rows(count, "stochrsi continuation"),
+    };
+    let out_bytes = out.capacity() as u128 * 8;
+    let mut buf = allocate(c.saturating_add(appended), out_bytes)?;
+    buf.extend_from_slice(&state[RSI_STATE..input_end]);
+    pair.walk::<false>(smoothing::Wilder::new(rsi_period), &close[from - 1..],
+        |_, pair| buf.push(pair.rsi::<false>()));
+    let mut next = allocate(state.len(), out_bytes + buf.capacity() as u128 * 8)?;
+    next.resize(RSI_STATE, 0.0);
+    pair.write_state(&mut next);
     next.extend_from_slice(&buf[buf.len() - c..]);
+    let resident = out_bytes + (buf.capacity() as u128 + next.capacity() as u128) * 8;
+    let fk = match workspace {
+        Some(workspace) => super::try_stoch_fastk_with(&buf, &buf, &buf, fastk_period, false, workspace, resident)?,
+        None => stoch_fastk(&buf, &buf, &buf, fastk_period),
+    };
+    drop(buf);
+    let resident = (fk.capacity() as u128 + next.capacity() as u128) * 8;
+    let at = out.len();
+    if let Some(workspace) = workspace {
+        workspace.reserve(out, appended, resident)?;
+    } else {
+        volas_core::reserve_row_storage(at.saturating_add(appended), "stochrsi continuation values", |_| out.try_reserve_exact(appended))?;
+    }
     if let Some(ma) = ma {
-        crate::guard::append_state_rows!(
-            state[input_end..].to_vec(), out, (i, &value) in fk[c..].iter().enumerate(),
-            |prev, new| ma.step_chained(from + i, value, &prev, &mut new),
-            next.extend(prev)
-        );
-    } else { out.extend_from_slice(&fk[c..]); }
-    Some(next)
+        let state = &state[input_end..];
+        let resident = resident + out.capacity() as u128 * 8;
+        let mut current = allocate(state.len(), resident)?;
+        current.extend_from_slice(state);
+        let mut scratch = allocate(state.len(), resident + current.capacity() as u128 * 8)?;
+        scratch.extend_from_slice(state);
+        for (i, &value) in fk[c..].iter().enumerate() {
+            let Some(value) = ma.step_chained(from + i, value, &current, &mut scratch) else {
+                out.truncate(at);
+                return Ok(None);
+            };
+            out.push(value);
+            std::mem::swap(&mut current, &mut scratch);
+        }
+        next.extend(current);
+    } else {
+        out.extend_from_slice(&fk[c..]);
+    }
+    Ok(Some(next))
 }
 
 /// Relative Strength Index (TA-Lib RSI): `100·(avgGain/(avgGain+avgLoss))` over the
@@ -255,20 +301,20 @@ pub(crate) use gain_loss::{GainLoss, RSI_STATE};
 /// The full RSI / CMO series: NaN before index `period`, then `value` of the averages.
 fn gain_loss_series<const BOUNDED: bool, S: crate::pass::StateSink>(close: &[f64], period: usize, value: impl Fn(GainLoss) -> f64, states: &mut S) -> Vec<f64> {
     let n = close.len();
-    let mut out = vec![f64::NAN; n];
+    let Some(mut out) = states.output(n, f64::NAN) else { return Vec::new(); };
     if period == 0 || n <= period {
         return out;
     }
     let mut w = GainLoss::seed(close, period);
     out[period] = value(w);
-    states.record(period, n, |out| w.append_state(out));
+    states.record_sized(period, n, RSI_STATE, |out| w.append_state(out));
     let avg = smoothing::Wilder::new(period);
     if S::CAPTURE {
         let mut from = period + 1;
         while from < n {
             let end = states.next_end(from + 1, n);
             w.walk::<BOUNDED>(avg, &close[from - 1..end], |i, w| out[from + i] = value(w));
-            states.record(end - 1, n, |out| w.append_state(out));
+            states.record_sized(end - 1, n, RSI_STATE, |out| w.append_state(out));
             from = end;
         }
     } else {
@@ -280,13 +326,17 @@ fn gain_loss_series<const BOUNDED: bool, S: crate::pass::StateSink>(close: &[f64
 /// The averages `[avg_gain, avg_loss, scale]` after a full RSI / CMO compute, or `None` if they
 /// never seed (`period == 0 || n <= period`).
 fn gain_loss_final_state(close: &[f64], period: usize) -> Option<Vec<f64>> {
+    Some(gain_loss_final_pair(close, period)?.state())
+}
+
+pub(crate) fn gain_loss_final_pair(close: &[f64], period: usize) -> Option<GainLoss> {
     let n = close.len();
     if period == 0 || n <= period {
         return None;
     }
     let mut w = GainLoss::seed(close, period);
     w.walk::<false>(smoothing::Wilder::new(period), &close[period..], |_, _| {});
-    Some(w.state())
+    Some(w)
 }
 
 /// Resume RSI / CMO (`value`) from `state = [avg_gain, avg_loss, scale]` over rows `[from, n)`.

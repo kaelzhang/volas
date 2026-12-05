@@ -34,13 +34,13 @@ pub fn requires_prefix_checkpoint(node: &Ast) -> bool {
 
 /// Recover a newly selected stage while its input still lives in the frame.
 pub(super) fn admit(df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Range<usize>) -> volas_core::Result<Option<(Column, Vec<f64>)>> {
-    let mavp = continued!(own(node)).with_storage(df.storage().copied());
+    let mavp = continued!(own(node)).with_storage(df.storage());
     let Continuation::Own(cmd) = node.continuation() else { return Ok(None); };
     let cmd = bound(cmd);
     let prior = continued!(crate::complete::state(df, cmd.series, rows.start, |ops| {
         let real = continued!(super::propagate_memory(ops.f64(0, "close"))?);
         continued!(super::propagate_memory(ops.f64_required(1))?);
-        let mut prior = df.alloc(real.len(), "mavp prefix")?;
+        let mut prior = ops.frame().alloc(real.len(), "mavp prefix", size_of_val(state) as u128)?;
         prior.extend_from_slice(&real);
         Ok(Some(prior))
     })?);
@@ -59,7 +59,7 @@ pub(crate) fn seal(df: Frame<'_>, node: &Ast, end: usize) -> volas_core::Result<
     let storage = df.storage().is_none().then(|| {
         super::plan::DirectiveExecPlan::execution(df, node, end, super::plan::ExecMode::WithStates)
     }).transpose()?;
-    let df = df.with_storage(df.storage().or(storage.as_ref()));
+    let df = df.with_storage(df.storage().or(storage));
     if let Some(mavp) = own(node) {
         let Continuation::Own(cmd) = node.continuation() else { unreachable!() };
         let cmd = bound(cmd);
@@ -69,7 +69,7 @@ pub(crate) fn seal(df: Frame<'_>, node: &Ast, end: usize) -> volas_core::Result<
             if !ops.clean() && [real.as_ref(), periods.as_ref()].into_iter().any(volas_compute::missing::holds_missing) {
                 return Ok(None); // the complete-row owner will call back after gathering
             }
-            mavp.with_storage(ops.frame().storage().copied()).seal(&real, &periods)
+            mavp.with_storage(ops.frame().storage()).seal(&real, &periods)
         })?);
         return super::state::capture(df, &cmd, end, kernel, true);
     }
@@ -85,8 +85,8 @@ pub(crate) fn seal(df: Frame<'_>, node: &Ast, end: usize) -> volas_core::Result<
 pub(super) fn anchors(
     df: Frame<'_>, node: &Ast, request: &super::plan::AdmittedDirective,
 ) -> volas_core::Result<Vec<volas_core::Checkpoint>> {
-    let df = df.with_storage(Some(&request.storage));
-    let mut points: Vec<volas_core::Checkpoint> = request.storage.alloc_vec(request.marks.len())?;
+    let df = df.with_storage(Some(request.storage));
+    let mut points: Vec<volas_core::Checkpoint> = request.storage.alloc_vec(request.marks.len(), request.marks.capacity() as u128 * size_of::<usize>() as u128)?;
     let mut held_words = 0u128;
     for &end in &request.marks {
         let state = match points.last().and_then(|point| point.state.as_ref().map(|words| (point, words))) {
@@ -113,15 +113,18 @@ pub(super) fn anchors(
 
 /// A replay from a sealed boundary can shed its dormant stage seeds once the
 /// caller publishes the new terminal cursor. The boundary keeps them.
-pub fn live(node: &Ast, words: Vec<f64>) -> volas_core::Result<Option<Vec<f64>>> {
+pub(super) fn live(df: Frame<'_>, node: &Ast, words: &[f64]) -> volas_core::Result<Option<Vec<f64>>> {
     if let Some(mavp) = own(node) {
-        return super::state::map_kernel(words, |kernel| mavp.live(kernel));
+        return super::state::map_kernel(df, words, |frame, kernel| {
+            mavp.with_storage(frame.storage()).live(kernel)
+        });
     }
     if requires_prefix_checkpoint(node) {
-        super::chain::live(node, &words)
-    } else {
-        Ok(Some(words))
+        return super::chain::live(df, node, words);
     }
+    let mut live = df.alloc(words.len(), "live continuation words", size_of_val(words) as u128)?;
+    live.extend_from_slice(words);
+    Ok(Some(live))
 }
 
 #[cfg(test)]

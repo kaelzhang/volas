@@ -177,6 +177,31 @@ impl MaStage {
         })
     }
 
+    /// Width of the initial state if it can seed within these rows.
+    pub fn initial_width(&self, rows: usize, origin: usize) -> Option<usize> {
+        if !self.can_capture(rows) { return None; }
+        if matches!(self.kind, MaKind::Finite(FiniteKind::Sma | FiniteKind::Trima))
+            && !crate::guard::origin_in_range(origin, rows)
+        {
+            return None;
+        }
+        Some(self.state_len())
+    }
+
+    /// Initialize an already reserved state of exactly this stage's width.
+    pub fn write_initial(&self, rows: usize, origin: usize, state: &mut [f64]) -> Option<()> {
+        if state.len() != self.initial_width(rows, origin)? { return None; }
+        match self.kind {
+            MaKind::Finite(FiniteKind::Sma | FiniteKind::Trima) => {
+                for slide in state.chunks_exact_mut(kernels::SMA_STATE) {
+                    Slide::<1>::at(origin).write_state(slide);
+                }
+            }
+            _ => state.fill(0.0),
+        }
+        Some(())
+    }
+
     /// Its state as a stage over a series produced one row at a time, before its first
     /// row (at absolute position `origin`): [`initial`](Self::initial), then the
     /// series' previous values, initially zero. The ring must fit in `rows`.

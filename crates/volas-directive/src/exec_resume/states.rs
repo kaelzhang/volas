@@ -58,7 +58,7 @@ pub fn execute_with_states_and_anchors(df: &DataFrame, node: &Ast) -> Result<Wit
 pub fn execute_with_states_and_anchors_in(df: &DataFrame, node: &Ast, budget: &mut MemoryBudget) -> Result<WithCheckpoints> {
     let mut scope = budget.scope();
     let requested = scheduled_marks(df, node, true, &mut scope)?;
-    let frame = Frame::from(df).with_storage(Some(&requested.storage));
+    let frame = Frame::from(df).with_storage(Some(requested.storage));
     let result = if super::prefix::requires_prefix_checkpoint(node) {
         let (column, state, before, _) = execute_marked(frame, node, &[])?;
         let anchors = super::prefix::anchors(df.into(), node, &requested)?;
@@ -78,7 +78,7 @@ pub fn execute_for_cache(df: &DataFrame, node: &Ast) -> Result<WithCheckpoints> 
     let want_anchors = crate::lookback::history(node).recursive()
         && !super::prefix::requires_prefix_checkpoint(node);
     let requested = scheduled_marks(df, node, want_anchors, &mut MemoryBudget::host_default())?;
-    let frame = Frame::from(df).with_storage(Some(&requested.storage));
+    let frame = Frame::from(df).with_storage(Some(requested.storage));
     let (column, state, before, points) = execute_planned(frame, node, &requested.marks, requested.capture, true)?;
     Ok((column, state, before, super::history::publish_checkpoints(frame, node, points)?))
 }
@@ -90,7 +90,7 @@ pub(super) fn execute_marked(df: Frame<'_>, node: &Ast, requested: &[usize]) -> 
     }
     let plan = DirectiveExecPlan::prepare(Some(df), node, df.height(), ExecMode::WithStates, capture, 0)
         .admit(&mut MemoryBudget::host_default(), None::<std::iter::Empty<usize>>)?;
-    execute_planned(df.with_storage(Some(&plan.storage)), node, requested, capture, false)
+    execute_planned(df.with_storage(Some(plan.storage)), node, requested, capture, false)
 }
 
 pub(super) fn execute_planned(df: Frame<'_>, node: &Ast, requested: &[usize], capture: AnchorPlan, periodic: bool) -> Result<WithAnchors> {
@@ -110,7 +110,7 @@ pub(super) fn execute_planned(df: Frame<'_>, node: &Ast, requested: &[usize], ca
 pub fn capture(df: &DataFrame, node: &Ast) -> Result<TerminalStates> {
     let frame = Frame::from(df);
     let storage = DirectiveExecPlan::execution(frame, node, df.height(), ExecMode::WithStates)?;
-    capture_in(frame.with_storage(Some(&storage)), node)
+    capture_in(frame.with_storage(Some(storage)), node)
 }
 
 fn capture_in(df: Frame<'_>, node: &Ast) -> Result<TerminalStates> {
@@ -150,7 +150,7 @@ fn one_pass(df: Frame<'_>, node: &Ast, marks: &[usize], capture: AnchorPlan, per
         if let Some(pass) = super::batch::compute(&ops, &bc, marks, capture.kernel_reserve(&bc))? {
             let encoder = super::state::FrameEncoder::new(&ops, &bc, false, None)?.with_kernel(&pass.after);
             let (Some(after), Some(before)) = (encoder.try_capture(h, &pass.after)?, encoder.try_capture(h - 1, &pass.before)?) else { return Ok(None); };
-            let mut points = super::state::FramedPoints::try_with_plan(marks.len(), capture.framed_reserve(), df.storage().copied())?;
+            let mut points = super::state::FramedPoints::try_with_plan(marks.len(), capture.framed_reserve(), df.storage())?;
             for (end, kernel) in pass.points.iter() { points.capture(&encoder, end, kernel)?; }
             if marks.contains(&(h - 1)) { points.push(h - 1, &before)?; }
             let points = points.finish()?;
@@ -165,9 +165,9 @@ fn one_pass(df: Frame<'_>, node: &Ast, marks: &[usize], capture: AnchorPlan, per
     let head_frame = df.slice_data(0, head)?;
     let head_values = crate::exec::evaluate_node(df.sliced(&head_frame), node.node())?;
     let mut values = into_f64(head_values)?;
-    df.reserve(&mut values, h - head, "directive output values")?;
+    df.reserve(&mut values, h - head, "directive output values", size_of_val(marks) as u128)?;
     let mut from = head;
-    let mut points = super::state::FramedPoints::try_with_plan(marks.len(), capture.framed_reserve(), df.storage().copied())?;
+    let mut points = super::state::FramedPoints::try_with_plan(marks.len(), capture.framed_reserve(), df.storage())?;
     if marks.contains(&head) && (!periodic || super::state::seeded(node, &state)) { points.push(head, &state)?; }
     for end in marks.iter().copied().filter(|&end| end > head && end < h - 1) {
         let Some(next) = super::resume::resume_into(df, node, &state, from..end, df.origin(), Preserve, &mut values)? else { return Ok(None); };

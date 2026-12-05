@@ -24,13 +24,21 @@ impl WorkspaceSlot {
 #[derive(Clone, Copy)]
 pub struct AdmittedWorkspace {
     role: &'static str,
-    bytes: u128,
+    remaining: Option<u64>,
 }
 
 impl AdmittedWorkspace {
+    /// Pass the remaining workspace to an operation while these bytes are live.
+    pub fn with_resident(self, live_bytes: u128) -> Self {
+        let remaining = self.remaining.and_then(|remaining| {
+            u128::from(remaining).checked_sub(live_bytes).map(|bytes| bytes as u64)
+        });
+        Self { remaining, ..self }
+    }
+
     /// Check a concurrent allocation against this workspace's admitted capacity.
     pub fn check(self, count: usize, bytes: u128) -> Result<()> {
-        if bytes > self.bytes {
+        if self.remaining.is_none_or(|remaining| bytes > u128::from(remaining)) {
             return Err(reservation_error(count, self.role));
         }
         Ok(())
@@ -45,9 +53,9 @@ impl AdmittedWorkspace {
     }
 
     /// Allocate a vector with a fallible exact reservation.
-    pub fn alloc_vec<T>(self, capacity: usize) -> Result<Vec<T>> {
+    pub fn alloc_vec<T>(self, capacity: usize, live_bytes: u128) -> Result<Vec<T>> {
         let mut values = Vec::new();
-        self.reserve(&mut values, capacity, 0)?;
+        self.reserve(&mut values, capacity, live_bytes)?;
         Ok(values)
     }
 }
@@ -174,7 +182,10 @@ impl AdmittedPlan {
         let ((persistent_slot, persistent), (transient_slot, transient)) = (slot.persistent, slot.transient);
         self.charge_slot(persistent_slot, persistent);
         self.charge_slot(transient_slot, transient);
-        AdmittedWorkspace { role: self.role, bytes: persistent.saturating_add(transient) }
+        AdmittedWorkspace {
+            role: self.role,
+            remaining: Some(u64::try_from(persistent.saturating_add(transient)).expect("admitted within host memory")),
+        }
     }
 
     #[inline]

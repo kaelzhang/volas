@@ -30,7 +30,7 @@ pub fn kama_pass(data: &[f64], period: usize, _origin: usize, states: &mut impl 
 
 fn kama_pass_rows<const BOUNDED: bool, S: crate::pass::StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f64> {
     let n = data.len();
-    let mut out = vec![f64::NAN; n];
+    let Some(mut out) = states.output(n, f64::NAN) else { return Vec::new(); };
     let start = if BOUNDED { 0 } else { data.iter().position(|x| !x.is_nan()).unwrap_or(n) };
     let tail = &data[start..];
     if period == 0 || period >= tail.len() {
@@ -40,7 +40,7 @@ fn kama_pass_rows<const BOUNDED: bool, S: crate::pass::StateSink>(data: &[f64], 
     let mut k = KamaState::seed(tail, period);
     for today in period..tail.len() {
         out[start + today] = kama_bar::<BOUNDED>(tail, period, today, &mut k);
-        states.record(start + today, n, |out| {
+        states.record_sized(start + today, n, KAMA_STATE, |out| {
             let at = out.len();
             out.resize(at + KAMA_STATE, 0.0);
             k.write_state(&mut out[at..]);

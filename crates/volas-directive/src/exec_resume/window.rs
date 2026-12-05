@@ -24,7 +24,35 @@ use volas_numeric::wide::Wide;
 /// The lines of generic averages are recursions at a recursive MA type; their states —
 /// sized by the averages' periods — are built only when the rows keep them
 /// ([`super::state::kept`]), after the arm has read its inputs.
-pub(crate) fn state(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
+pub(crate) fn state(ops: &Operands, cmd: &BoundCommand) -> volas_core::Result<Option<Vec<f64>>> {
+    if recursive_ppo(cmd.name, cmd.args).is_none()
+        && matches!(cmd.name, "apo" | "ppo" | "bias" | "dma" | "macdext")
+    {
+        let data = continued!(super::propagate_memory(ops.f64(0, "close"))?);
+        if !super::state::kept(ops, cmd) { return Ok(None); }
+        let a = continued!(averages(cmd.name, cmd.sub, cmd.args));
+        let rows = data.len();
+        let df = ops.frame();
+        if let Some(smooth) = a.smooth.filter(|stage| stage.reach() > 0) {
+            let mut states = volas_compute::pass::States::try_with_workspace(Vec::new(), 0, df.storage())?;
+            continued!(composite_finite_pass(ops, rows, a, smooth, false, &mut states)?);
+            states.take_error()?;
+            return Ok(states.after);
+        }
+        let width = continued!(composite_initial_width(&a, rows, ops.origin()));
+        let mut prev = df.repeat(0.0, width, "composite state", 0)?;
+        continued!(write_composite_initial(a, rows, ops.origin(), &mut prev));
+        let mut next = df.repeat(0.0, width, "composite state", prev.capacity() as u128 * 8)?;
+        for row in 0..rows {
+            continued!(composite_step(ops, cmd.name, cmd.sub, cmd.args, &prev, row, &mut next));
+            std::mem::swap(&mut prev, &mut next);
+        }
+        return Ok(Some(prev));
+    }
+    Ok(kernel_state(ops, cmd))
+}
+
+fn kernel_state(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
     let (name, sub, args) = (cmd.name, cmd.sub, cmd.args);
     let kept = super::state::kept(ops, cmd);
     let p = |i| arg_usize(args, i);
@@ -112,23 +140,6 @@ pub(crate) fn state(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
             if !kept { return None; }
             let (stages, k) = stoch_stages(name, sub, args);
             ind::stoch_state(&h, &l, &c, p(0), &stages[..k], ops.origin())
-        }
-        ("apo" | "ppo" | "bias" | "dma" | "macdext", _) => {
-            let rows = close()?.len();
-            if !kept { return None; }
-            let a = averages(name, sub, args)?;
-            if let Some(smooth) = a.smooth.filter(|stage| stage.reach() > 0) {
-                let mut states = volas_compute::pass::States::default();
-                composite_finite_pass(ops, rows, a, smooth, false, &mut states)?;
-                return states.after;
-            }
-            let mut prev = composite_initial(name, sub, args, rows, ops.origin())?;
-            let mut next = prev.clone();
-            for row in 0..rows {
-                composite_step(ops, name, sub, args, &prev, row, &mut next)?;
-                std::mem::swap(&mut prev, &mut next);
-            }
-            Some(prev)
         }
         _ => None,
     }
@@ -330,17 +341,54 @@ fn composite_len(name: &str, sub: Option<&str>, args: &[ArgValue]) -> Option<usi
     a.fast.state_len().checked_add(a.slow.state_len())?.checked_add(smooth)
 }
 
+pub(super) fn composite_scratch(name: &str, sub: Option<&str>, args: &[ArgValue], rows: usize, origin: usize) -> u128 {
+    if !matches!(name, "apo" | "ppo" | "bias" | "dma" | "macdext") { return 0; }
+    let Some(a) = averages(name, sub, args) else { return 0; };
+    let (Some(fast), Some(slow)) = (a.fast.initial_width(rows, origin), a.slow.initial_width(rows, origin)) else { return 0; };
+    if let Some(smooth) = a.smooth.filter(|stage| stage.reach() > 0) {
+        if smooth.reach() > rows { return 0; }
+        return ((fast as u128 + slow as u128) * 16)
+            .saturating_add(ind::FiniteMeanRecovery::storage_bytes(smooth).unwrap_or(u128::MAX));
+    }
+    let Some(width) = composite_initial_width(&a, rows, origin) else { return 0; };
+    width as u128 * 16
+}
+
+fn composite_initial_width(a: &Averages, rows: usize, origin: usize) -> Option<usize> {
+    let fast = a.fast.initial_width(rows, origin)?;
+    let slow = a.slow.initial_width(rows, origin)?;
+    let smooth = match a.smooth {
+        Some(stage) if stage.reach() <= rows => {
+            stage.initial_width(rows, origin)?.checked_add(stage.reach())?.checked_add(composite_smooth_extra(stage))?
+        }
+        Some(_) => return None,
+        None => 0,
+    };
+    fast.checked_add(slow)?.checked_add(smooth)
+}
+
 /// A composite command's state before its first row, at absolute position `origin`:
 /// each average's own.
+#[cfg(test)]
 fn composite_initial(name: &str, sub: Option<&str>, args: &[ArgValue], rows: usize, origin: usize) -> Option<Vec<f64>> {
     let a = averages(name, sub, args)?;
-    let mut v = a.fast.initial(rows, origin)?;
-    v.extend(a.slow.initial(rows, origin)?);
-    if let Some(smooth) = a.smooth {
-        v.extend(smooth.chained_initial(rows, origin)?);
-        v.resize(v.len().checked_add(composite_smooth_extra(smooth))?, 0.0);
+    let width = composite_len(name, sub, args)?;
+    let mut state = volas_core::reserve_rows(width, "composite state").ok()?;
+    state.resize(width, 0.0);
+    write_composite_initial(a, rows, origin, &mut state)?;
+    Some(state)
+}
+
+fn write_composite_initial(a: Averages, rows: usize, origin: usize, state: &mut [f64]) -> Option<()> {
+    let (fast, rest) = state.split_at_mut(a.fast.state_len());
+    let (slow, rest) = rest.split_at_mut(a.slow.state_len());
+    a.fast.write_initial(rows, origin, fast)?;
+    a.slow.write_initial(rows, origin, slow)?;
+    if let Some(stage) = a.smooth {
+        if stage.reach() > rows { return None; }
+        stage.write_initial(rows, origin, &mut rest[..stage.state_len()])?;
     }
-    Some(v)
+    Some(())
 }
 
 /// Causal row-by-row pass for a composite whose batch path encountered an overflowing
@@ -356,50 +404,80 @@ pub(crate) fn composite_causal_pass<S: volas_compute::pass::StateSink>(
     args: &[ArgValue],
     states: &mut S,
 ) -> Vec<f64> {
-    if let Some(a) = averages(name, sub, args) {
-        if let Some(smooth) = a.smooth.filter(|stage| stage.reach() > 0) {
-            let hist = matches!((name, sub), ("macdext", Some("histogram")));
-            return composite_finite_pass(ops, rows, a, smooth, hist, states)
-                .unwrap_or_else(|| vec![f64::NAN; rows]);
+    let result = try_composite_pass(ops, rows, name, sub, args, states);
+    match result {
+        Ok(values) => values,
+        Err(error) => {
+            states.allocation_failed(error);
+            Vec::new()
         }
     }
-    let Some(mut prev) = composite_initial(name, sub, args, rows, ops.origin()) else {
-        return vec![f64::NAN; rows];
-    };
-    let mut next = prev.clone();
-    let mut out = Vec::with_capacity(rows);
-    for row in 0..rows {
-        let value = composite_step(ops, name, sub, args, &prev, row, &mut next).unwrap_or(f64::NAN);
-        out.push(value);
-        states.record_sized(row, rows, next.len(), |dst| dst.extend_from_slice(&next));
-        std::mem::swap(&mut prev, &mut next);
+}
+
+fn try_composite_pass<S: volas_compute::pass::StateSink>(
+    ops: &Operands, rows: usize, name: &str, sub: Option<&str>, args: &[ArgValue], states: &mut S,
+) -> volas_core::Result<Vec<f64>> {
+    let df = ops.frame().with_resident(states.resident_bytes());
+    let nan = || df.repeat(f64::NAN, rows, "composite values", 0);
+    let Some(a) = averages(name, sub, args) else { return nan(); };
+    if let Some(smooth) = a.smooth.filter(|stage| stage.reach() > 0) {
+        let hist = matches!((name, sub), ("macdext", Some("histogram")));
+        return match composite_finite_pass(ops, rows, a, smooth, hist, states)? {
+            Some(values) => Ok(values),
+            None => nan(),
+        };
     }
-    out
+    let Some(width) = composite_initial_width(&a, rows, ops.origin()) else { return nan(); };
+    let mut prev = df.repeat(0.0, width, "composite state", 0)?;
+    if write_composite_initial(a, rows, ops.origin(), &mut prev).is_none() {
+        drop(prev);
+        return nan();
+    }
+    let mut next = df.repeat(0.0, width, "composite state", prev.capacity() as u128 * 8)?;
+    let scratch = (prev.capacity() as u128 + next.capacity() as u128) * 8;
+    let mut out = df.alloc::<f64>(rows, "composite values", scratch)?;
+    states.with_resident(scratch + out.capacity() as u128 * 8, |states| {
+        for row in 0..rows {
+            let value = composite_step(ops, name, sub, args, &prev, row, &mut next).unwrap_or(f64::NAN);
+            out.push(value);
+            states.record_sized(row, rows, next.len(), |dst| dst.extend_from_slice(&next));
+            std::mem::swap(&mut prev, &mut next);
+        }
+    });
+    Ok(out)
 }
 
 fn composite_finite_pass<S: volas_compute::pass::StateSink>(
     ops: &Operands, rows: usize, a: Averages, smooth: MaStage, hist: bool, states: &mut S,
-) -> Option<Vec<f64>> {
+) -> volas_core::Result<Option<Vec<f64>>> {
     let reach = smooth.reach();
     if reach > rows {
-        return None;
+        return Ok(None);
     }
     let origin = ops.origin();
-    let data = ops.f64(0, "close").ok()?;
-    let (lf, ls) = (a.fast.state_len(), a.slow.state_len());
-    let mut prev = a.fast.initial(rows, origin)?;
-    prev.extend(a.slow.initial(rows, origin)?);
-    let mut next = prev.clone();
-    let mut legs = states.child();
-    let mut line = Vec::with_capacity(rows);
-    let mut wide_words = Vec::with_capacity(rows);
-    let mut hist_lines = if hist { Vec::with_capacity(rows) } else { Vec::new() };
+    let data = continued!(super::propagate_memory(ops.f64(0, "close"))?);
+    let df = ops.frame().with_resident(states.resident_bytes());
+    let lf = continued!(a.fast.initial_width(rows, origin));
+    let ls = continued!(a.slow.initial_width(rows, origin));
+    let width = lf.saturating_add(ls);
+    let mut prev = df.repeat(0.0, width, "composite leg states", 0)?;
+    continued!(a.fast.write_initial(rows, origin, &mut prev[..lf]));
+    continued!(a.slow.write_initial(rows, origin, &mut prev[lf..]));
+    let mut next = df.repeat(0.0, width, "composite leg states", prev.capacity() as u128 * 8)?;
+    let scratch = (prev.capacity() as u128 + next.capacity() as u128) * 8;
+    let mut line: Vec<f64> = df.alloc(rows, "composite line", scratch)?;
+    let live = scratch + line.capacity() as u128 * 8;
+    let mut wide_words: Vec<f64> = df.alloc(rows, "composite wide words", live)?;
+    let live = live + wide_words.capacity() as u128 * 8;
+    let mut hist_lines = if hist { df.alloc(rows, "composite histogram lines", live)? } else { Vec::<Wide>::new() };
+    let live = live + hist_lines.capacity() as u128 * size_of::<Wide>() as u128;
+    let mut legs = states.with_resident(live + states.resident_bytes(), |states| states.child());
     for row in 0..rows {
         let term = |i| data[i];
         let (n_fast, n_slow) = next.split_at_mut(lf);
-        let f = a.fast.step(row, term, &prev[..lf], n_fast)?;
-        let s = a.slow.step(row, term, &prev[lf..], n_slow)?;
-        let (plain, word, wide) = composite_line(&a, n_fast, n_slow, f, s)?;
+        let f = continued!(a.fast.step(row, term, &prev[..lf], n_fast));
+        let s = continued!(a.slow.step(row, term, &prev[lf..], n_slow));
+        let (plain, word, wide) = continued!(composite_line(&a, n_fast, n_slow, f, s));
         line.push(plain);
         wide_words.push(word);
         if hist {
@@ -408,23 +486,29 @@ fn composite_finite_pass<S: volas_compute::pass::StateSink>(
         legs.record_sized(row, rows, lf + ls, |dst| dst.extend_from_slice(&next));
         std::mem::swap(&mut prev, &mut next);
     }
-    let mut stage = states.child();
-    let mut values = smooth.pass(&line, origin, &mut stage)?;
-    states.compose(rows, &[&legs, &stage], 2 * reach, |end, out| {
+    drop((prev, next));
+    let live = live - scratch;
+    let mut stage = states.with_resident(live + states.resident_bytes() + legs.resident_bytes(), |states| states.child());
+    let values = smooth.pass(&line, origin, &mut stage);
+    states.adopt_errors(&[&legs, &stage]);
+    let mut values = continued!(values);
+    states.with_resident(live + values.capacity() as u128 * 8, |states| states.compose(rows, &[&legs, &stage], 2 * reach, |end, out| {
         let first = end.saturating_sub(reach);
         for input in [&line, &wide_words] {
             out.resize(out.len() + reach.saturating_sub(end), 0.0);
             out.extend_from_slice(&input[first..end]);
         }
-    });
-    let mut recovery = ind::FiniteMeanRecovery::new(smooth)?;
+    }));
+    drop((legs, stage));
+    let resident = live + values.capacity() as u128 * 8 + states.resident_bytes();
+    let mut recovery = continued!(ind::FiniteMeanRecovery::try_new_in(smooth, ops.frame().storage(), resident)?);
     let mut last_overflow = None;
     for (row, value) in values.iter_mut().enumerate() {
         let plain = line[row];
         if plain.is_infinite() {
             last_overflow = Some(row);
         }
-        let signal = recovery.push(plain, wide_words[row], COMPOSITE_LOWER_BITS);
+        let signal = recovery.try_push(plain, wide_words[row], COMPOSITE_LOWER_BITS)?;
         if value.is_nan() && last_overflow.is_some_and(|i| row - i < reach) {
             if let Some(signal) = signal {
                 *value = if hist { (hist_lines[row] - signal).value() } else { signal.value() };
@@ -435,7 +519,7 @@ fn composite_finite_pass<S: volas_compute::pass::StateSink>(
             *value = plain - *value;
         }
     }
-    Some(values)
+    Ok(Some(values))
 }
 
 const COMPOSITE_LOWER_BITS: i32 = -volas_numeric::scale::ScalePower::LOWER_BITS;

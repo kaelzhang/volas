@@ -155,7 +155,7 @@ impl StateWordArena {
 
     fn alloc<T>(&self, count: usize) -> crate::Result<Vec<T>> {
         match self.workspace {
-            Some(workspace) => workspace.alloc_vec(count),
+            Some(workspace) => workspace.alloc_vec(count, self.allocated_bytes()),
             None => crate::reserve_rows(count, "checkpoint snapshots"),
         }
     }
@@ -165,14 +165,15 @@ impl StateWordArena {
         self.allocated_words
     }
 
+    pub fn allocated_bytes(&self) -> u128 {
+        self.allocated_words as u128 * 8
+            + self.ranges.capacity() as u128 * size_of::<(usize, Range<usize>)>() as u128
+            + self.chunks.capacity() as u128 * size_of::<Vec<f64>>() as u128
+    }
+
     fn admit_words(&self, extra_words: usize) -> crate::Result<()> {
         let total = self.allocated_words.saturating_add(extra_words);
-        let bytes = (total as u128)
-            .saturating_mul(std::mem::size_of::<f64>() as u128)
-            .saturating_add(
-                (self.ranges.capacity() as u128)
-                    .saturating_mul(std::mem::size_of::<(usize, Range<usize>)>() as u128),
-            );
+        let bytes = self.allocated_bytes().saturating_add(extra_words as u128 * 8);
         match self.workspace {
             Some(workspace) => workspace.check(total, bytes)?,
             None => crate::admit_bytes(total, bytes, "checkpoint snapshots")?,
@@ -181,6 +182,15 @@ impl StateWordArena {
             return Err(crate::VolasError::Memory(format!("cannot reserve {total} checkpoint words in a plan for {}", self.max_words)));
         }
         Ok(())
+    }
+
+    fn reserve_chunk_slot(&mut self) -> crate::Result<()> {
+        if let Some(workspace) = self.workspace {
+            let live = self.allocated_bytes() - self.chunks.capacity() as u128 * size_of::<Vec<f64>>() as u128;
+            workspace.reserve(&mut self.chunks, 1, live)
+        } else {
+            crate::reserve_row_storage(self.chunks.len().saturating_add(1), "checkpoint snapshots", |_| self.chunks.try_reserve(1))
+        }
     }
 
     /// Append one state into the open tail. `width` is admitted and reserved
@@ -194,7 +204,12 @@ impl StateWordArena {
         if self.ranges.len() == self.max_states {
             return Err(crate::VolasError::Memory("checkpoint rows exceed the directive plan".into()));
         }
-        crate::reserve_row_storage(self.ranges.len().saturating_add(1), "checkpoint snapshots", |_| self.ranges.try_reserve(1))?;
+        if let Some(workspace) = self.workspace {
+            let live = self.allocated_bytes() - self.ranges.capacity() as u128 * size_of::<(usize, Range<usize>)>() as u128;
+            workspace.reserve(&mut self.ranges, 1, live)?;
+        } else {
+            crate::reserve_row_storage(self.ranges.len().saturating_add(1), "checkpoint snapshots", |_| self.ranges.try_reserve(1))?;
+        }
         if self.chunks.last().is_none_or(|tail| !tail.is_empty() && tail.len().saturating_add(width) > Self::WORDS) {
             // Reserve whole frames, not padding that no complete state can use.
             // A wide state owns one chunk; ordinary chunks stay within WORDS.
@@ -212,7 +227,7 @@ impl StateWordArena {
             let capacity = slot_width.saturating_mul((Self::WORDS / slot_width).max(1))
                 .min(available).max(slot_width);
             self.admit_words(capacity)?;
-            crate::reserve_row_storage(self.chunks.len().saturating_add(1), "checkpoint snapshots", |_| self.chunks.try_reserve(1))?;
+            self.reserve_chunk_slot()?;
             let chunk = self.alloc::<f64>(capacity)?;
             self.allocated_words = self.allocated_words.saturating_add(chunk.capacity());
             self.chunks.push(chunk);
@@ -224,10 +239,15 @@ impl StateWordArena {
         if start.saturating_add(width) > cap_before {
             let extra = start.saturating_add(width) - cap_before;
             self.admit_words(extra)?;
+            let resident = self.allocated_bytes() - cap_before as u128 * 8;
             let tail = &mut self.chunks[slot];
-            crate::reserve_row_storage(start.saturating_add(width), "checkpoint snapshots", |_| {
-                tail.try_reserve_exact(width)
-            })?;
+            if let Some(workspace) = self.workspace {
+                workspace.reserve(tail, width, resident)?;
+            } else {
+                crate::reserve_row_storage(start.saturating_add(width), "checkpoint snapshots", |_| {
+                    tail.try_reserve_exact(width)
+                })?;
+            }
             let new_cap = tail.capacity();
             self.allocated_words = self.allocated_words.saturating_sub(cap_before).saturating_add(new_cap);
         }
@@ -285,7 +305,7 @@ impl StateWordArena {
         if start > 0 && end > Self::WORDS {
             let written = end - start;
             self.admit_words(written)?;
-            crate::reserve_row_storage(self.chunks.len().saturating_add(1), "checkpoint snapshots", |_| self.chunks.try_reserve(1))?;
+            self.reserve_chunk_slot()?;
             let mut words = self.alloc::<f64>(written)?;
             let tail = &mut self.chunks[slot];
             let old_cap = tail.capacity();
@@ -323,7 +343,11 @@ impl StateWordArena {
     /// Seal the pass's chunks without copying any words.
     pub fn finish(self) -> crate::Result<Vec<StateWords>> {
         let mut chunks = self.alloc::<Arc<Vec<f64>>>(self.chunks.len())?;
-        let mut out = self.alloc::<StateWords>(self.ranges.len())?;
+        let mut out = match self.workspace {
+            Some(workspace) => workspace.alloc_vec(self.ranges.len(),
+                self.allocated_bytes() + chunks.capacity() as u128 * size_of::<Arc<Vec<f64>>>() as u128)?,
+            None => crate::reserve_rows(self.ranges.len(), "checkpoint snapshots")?,
+        };
         chunks.extend(self.chunks.into_iter().map(Arc::new));
         out.extend(self.ranges.into_iter().map(|(slot, range)| StateWords {
             words: Arc::clone(&chunks[slot]),

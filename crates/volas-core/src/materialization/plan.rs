@@ -437,10 +437,23 @@ impl MaterializationPlan {
         if peak > 0 {
             budget.admit_peak_and_commit(self.row_count, peak, persistent, self.role)?;
         }
-        Ok(AdmittedPlan::new(
+        Ok(self.into_admitted())
+    }
+
+    /// Redeem the complete peak of a child plan from a previously admitted workspace.
+    pub fn admit_in_workspace(self, workspace: super::AdmittedWorkspace, live_bytes: u128) -> Result<AdmittedPlan> {
+        if self.allocation_failed {
+            return Err(super::reservation_error(self.row_count, self.role));
+        }
+        workspace.check(self.row_count, live_bytes.saturating_add(self.peak_bytes()))?;
+        Ok(self.into_admitted())
+    }
+
+    fn into_admitted(self) -> AdmittedPlan {
+        AdmittedPlan::new(
             self.role,
             #[cfg(debug_assertions)]
             self.slots,
-        ))
+        )
     }
 }

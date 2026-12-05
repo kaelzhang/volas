@@ -32,13 +32,13 @@ fn execute_node(df: &DataFrame, node: &Ast) -> Result<Column> {
     use crate::exec_resume::plan::ExecMode;
     let frame = Frame::from(df);
     let storage = DirectiveExecPlan::execution(frame, node, df.height(), ExecMode::Stateless)?;
-    evaluate_node(frame.with_storage(Some(&storage)), node.node())
+    evaluate_node(frame.with_storage(Some(storage)), node.node())
 }
 
 pub(crate) fn evaluate_node(df: Frame<'_>, node: &BoundNode) -> Result<Column> {
     match node {
-        Node::Scalar(Number::Int(v)) => Ok(Column::i64(df.repeat(*v, df.height(), "literal values")?)),
-        Node::Scalar(Number::Float(v)) => Ok(Column::f64(df.repeat(*v, df.height(), "literal values")?)),
+        Node::Scalar(Number::Int(v)) => Ok(Column::i64(df.repeat(*v, df.height(), "literal values", 0)?)),
+        Node::Scalar(Number::Float(v)) => Ok(Column::f64(df.repeat(*v, df.height(), "literal values", 0)?)),
         Node::Data(name) => Ok(df.column(name)?.clone()),
         Node::Name(name) => {
             if name.is_empty() {
@@ -62,15 +62,27 @@ pub(crate) fn evaluate_node(df: Frame<'_>, node: &BoundNode) -> Result<Column> {
         Node::Unary { op, operand } => {
             let c = evaluate_node(df, operand)?;
             require_numeric(&c)?; // a str/datetime operand can't go through the f64 funnel
-            crate::element::unary_column(*op, &c)
+            crate::element::unary_column(*op, &c, df.with_resident(evaluated_bytes(df, operand, &c)).storage())
         }
         Node::Binary { left, op, right } => {
             let l = evaluate_node(df, left)?;
+            let df = df.with_resident(evaluated_bytes(df, left, &l));
             let r = evaluate_node(df, right)?;
             require_numeric(&l)?; // both operands must be numeric (or bool); no
             require_numeric(&r)?; // silent str -> NaN arithmetic / comparison
-            crate::element::binary_column(*op, &l, &r)
+            crate::element::binary_column(*op, &l, &r, df.with_resident(evaluated_bytes(df, right, &r)).storage())
         }
+    }
+}
+
+// Data references and chain slots borrow their backing storage. Expression
+// results own new buffers that remain live while the next item is evaluated.
+fn evaluated_bytes(df: Frame<'_>, node: &BoundNode, result: &Column) -> u128 {
+    match node {
+        Node::Data(_) => 0,
+        Node::Name(name) if df.has_column(name) => 0,
+        Node::Command(cmd) if cmd.args.slot.is_some() => 0,
+        _ => result.storage_bytes(),
     }
 }
 
@@ -138,7 +150,7 @@ pub(crate) fn indicator_f64_values(frame: Frame<'_>, col: &Column) -> Result<Vec
 
     require_numeric(col)?;
     col.check_f64_domain("an indicator input")?;
-    let values = frame.alloc(col.len(), "directive operand values")?;
+    let values = frame.alloc(col.len(), "directive operand values", 0)?;
     col.export_f64(0..col.len(), None, Fill(values))
 }
 
@@ -153,6 +165,35 @@ pub(crate) fn ma_typed(data: &[f64], period: usize, matype: usize, complete: boo
         return on_complete_rows(&[input], |x| ind::generic_ma(x[0], period, matype, origin));
     }
     ind::generic_ma(data, period, matype, origin)
+}
+
+/// A single average over complete inputs, including a stage of MAVP.
+pub(crate) fn ma_complete(frame: Frame<'_>, data: &[f64], period: usize, matype: usize, origin: usize) -> Result<Vec<f64>> {
+    let workspace = frame.storage();
+    let len = data.len();
+    let values = volas_compute::pass::ValueSink::run(workspace, |states| {
+        use volas_compute::pass::StateSink;
+
+        // Some primitives write their own output, whose size is proved here.
+        if let Some(workspace) = workspace {
+            workspace.check(len, len as u128 * 8)?;
+        }
+        Ok(match ind::generic_ma_type(period, matype) {
+            0 => volas_compute::raw::kernels::sma_pass(data, period, origin, states),
+            1 => ind::ema_pass(data, period, states),
+            2 => ind::wma_pass(data, period, origin, states),
+            3 => ind::dema_pass(data, period, states),
+            4 => ind::tema_pass(data, period, states),
+            5 => ind::trima_pass(data, period, origin, states),
+            6 => ind::kama_pass(data, period, origin, states),
+            7 => ind::mama_pass(data, 0.5, 0.05, false, states),
+            8 => ind::t3_pass(data, period, 0.7, states),
+            _ => states.output(len, f64::NAN).unwrap_or_default(),
+        })
+    })?;
+    debug_assert_eq!(values.len(), len);
+    // The generic MA's single-stage route already includes the identity.
+    Ok(values)
 }
 
 // --- command dispatch -------------------------------------------------------
@@ -292,6 +333,22 @@ mod tests {
     /// A 30-row OHLCV frame so every indicator produces a full-length result.
     fn ohlcv() -> DataFrame {
         ohlcv_n(30)
+    }
+
+    #[test]
+    fn candle_comparison_keeps_the_float_result_and_literal_live() {
+        let df = ohlcv_n(23);
+        let text = "cdl.doji != 0";
+        let parsed = parse(text).unwrap();
+        let node = crate::bind_frame_resolved(&parsed, &|name| df.has_column(name).then(|| name.to_string()), text).unwrap();
+        let values = execute(&df, &node).unwrap();
+        let candle = execute(&df, &parse("cdl.doji").unwrap()).unwrap();
+        for (row, value) in candle.as_f64().unwrap().iter().copied().enumerate() {
+            assert_eq!(values.is_valid(row), value.is_finite());
+            if value.is_finite() {
+                assert_eq!(values.as_bool().unwrap()[row], value != 0.0);
+            }
+        }
     }
 
     /// A period far larger than the frame is a LEGAL configuration (pure
@@ -733,5 +790,41 @@ mod tests {
         let apo = initial_state(&df, &p("apo"), usize::MAX).unwrap().unwrap();
         let mut n = apo.clone();
         assert!(execute_resume_step(&df, &p("apo"), &apo, (df.height(), 0), &mut n, &mut crate::exec::ResumeScratch::default()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+
+    #[test]
+    fn complete_average_checks_the_output_budget_and_preserves_generic_fallback() {
+        let values = [1.0, 2.0, 4.0];
+        let df = DataFrame::new(vec!["close".into()], vec![Column::f64(values.to_vec())], None).unwrap();
+        let frame = Frame::from(&df);
+        let short = crate::exec_resume::plan::test_workspace(16);
+        assert!(matches!(ma_complete(frame.with_storage(Some(short)), &values, 2, 99, 0), Err(VolasError::Memory(_))));
+
+        let expected = ind::generic_ma(&values, 2, 99, 0);
+        let plain = ma_complete(frame, &values, 2, 99, 0).unwrap();
+        let workspace = crate::exec_resume::plan::test_workspace(24);
+        let admitted = ma_complete(frame.with_storage(Some(workspace)), &values, 2, 99, 0).unwrap();
+        assert_eq!(plain.len(), expected.len());
+        assert_eq!(admitted.len(), expected.len());
+        assert!(plain.into_iter().zip(admitted).zip(expected).all(|((plain, admitted), expected)| {
+            plain.to_bits() == expected.to_bits() && admitted.to_bits() == expected.to_bits()
+        }));
+    }
+
+    #[test]
+    fn directive_operators_refuse_output_when_the_root_has_no_room() {
+        let df = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0, f64::NAN])], None).unwrap();
+        let storage = crate::exec_resume::plan::test_workspace(0);
+        let frame = Frame::from(&df).with_storage(Some(storage));
+        for text in ["-close", "~close", "close + close", "close == close"] {
+            let node = crate::parse(text).unwrap();
+            assert!(matches!(evaluate_node(frame, node.node()), Err(VolasError::Memory(_))), "{text}");
+        }
+        assert!(df.column("close").unwrap().as_f64().unwrap()[1].is_nan());
     }
 }

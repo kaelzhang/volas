@@ -248,7 +248,7 @@ impl Replayed<'_> {
             .map_or(0, |state| (state.len() as u128).saturating_mul(24));
         let admitted = DirectiveExecPlan::prepare(Some((&*self.rows).into()), h.node, input_rows, ExecMode::WithStates, plan, carried_bytes)
             .admit(&mut MemoryBudget::host_default(), None::<std::iter::Empty<usize>>)?;
-        let frame = Frame::from(&*self.rows).with_storage(Some(&admitted.storage));
+        let frame = Frame::from(&*self.rows).with_storage(Some(admitted.storage));
         loop {
             let done = from.as_ref().map_or(h.since, |cp| cp.at + 1); // the next row to replay
             let stop = if deferred { at } else { schedule.next_end(h.since, done).map_or(at, |end| (end - 1).min(at)) };
@@ -262,7 +262,7 @@ impl Replayed<'_> {
                     } else {
                         std::borrow::Cow::Owned(self.rows.slice_data(skip, skip + k)?)
                     };
-                    let input = Frame::from(df.as_ref()).with_storage(Some(&admitted.storage));
+                    let input = Frame::from(df.as_ref()).with_storage(Some(admitted.storage));
                     let state = crate::exec_resume::prefix::seal(input, h.node, k)?;
                     let Some(cp) = crate::exec::checkpoint(&df, h.node, state, k, true)? else { return Ok(None); };
                     cp

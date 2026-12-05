@@ -238,18 +238,33 @@ impl Column {
     /// Join historical rows with their continuation in a lossless common dtype,
     /// allocating exact 1x capacity in one pass.
     pub fn join_lossless(self, tail: &Column) -> Result<Column> {
+        self.join_lossless_planned(tail, None, 0)
+    }
+
+    /// Materialize the join within the workspace of the replay that needs it.
+    pub fn join_lossless_in(
+        self, tail: &Column, workspace: crate::materialization::AdmittedWorkspace, live_bytes: u128,
+    ) -> Result<Column> {
+        self.join_lossless_planned(tail, Some(workspace), live_bytes)
+    }
+
+    fn join_lossless_planned(
+        self, tail: &Column, workspace: Option<crate::materialization::AdmittedWorkspace>, live_bytes: u128,
+    ) -> Result<Column> {
         let segments = [
             super::join::ColumnSegment::Slice(&self, 0..self.len()),
             super::join::ColumnSegment::Slice(tail, 0..tail.len()),
         ];
         let join_plan = Column::plan_join_segments(&segments, self.dtype())?;
-        let mut budget = crate::MemoryBudget::host_default();
         let (plan, slot) = crate::MaterializationPlan::single(
             "joined column bytes",
             join_plan.total_len,
             join_plan.buffer_kind(),
         );
-        let mut admitted = plan.admit(&mut budget)?;
+        let mut admitted = match workspace {
+            Some(workspace) => plan.admit_in_workspace(workspace, live_bytes)?,
+            None => plan.admit(&mut crate::MemoryBudget::host_default())?,
+        };
         let out = Column::join_segments_admitted(&segments, join_plan, &mut admitted, slot)?;
         admitted.finish();
         Ok(out)

@@ -3,7 +3,8 @@
 //! represented independently as `Value::Bool(None)`.
 use volas_core::ColumnView;
 use std::cmp::Ordering;
-use volas_core::{Column, Result, VolasError};
+use volas_core::{Column, ColumnOpPlan, DType, Result, VolasError};
+use volas_core::materialization::{AdmittedWorkspace, MemoryBudget};
 use volas_core::missing::is_missing;
 use crate::types::{Op, UnaryOp};
 
@@ -100,20 +101,48 @@ pub(crate) fn at(col: &Column, row: usize) -> Option<Value> {
     })
 }
 
-pub(crate) fn unary_column(op: UnaryOp, c: &Column) -> Result<Column> {
-    let values = (0..c.len()).map(|i| unary(op, at(c, i).expect("numeric operand"))
-        .ok_or_else(|| volas_core::numeric::overflow(volas_core::DType::I64, "unary -")));
-    if op == UnaryOp::Not {
-        Ok(Column::bool_from_options(values.map(|v| v.map(Value::truth)).collect::<Result<Vec<_>>>()?))
-    } else if c.dtype().is_float() {
-        Ok(Column::f64(values.map(|v| v.map(|v| v.float().expect("float"))).collect::<Result<_>>()?))
+fn collect_fixed<T: Copy>(
+    rows: usize, dtype: DType, nullable: bool, default: T, workspace: Option<AdmittedWorkspace>,
+    values: impl Iterator<Item = Result<Option<T>>>,
+    column: impl FnOnce(Vec<T>, volas_core::Validity) -> Result<Column>,
+) -> Result<Column> {
+    let plan = ColumnOpPlan::for_fixed_output(dtype, rows, nullable, "directive column operation");
+    let mut admitted = match workspace {
+        Some(workspace) => plan.admit_in_workspace(workspace, 0)?,
+        None => plan.admit(&mut MemoryBudget::host_default())?,
+    };
+    let slot = admitted.slot(0);
+    let mut out = admitted.plan_mut().alloc_vec(slot, rows)?;
+    let validity = if nullable {
+        let mut mask = admitted.plan_mut().alloc_validity_builder(slot, rows)?;
+        for value in values {
+            let value = value?;
+            out.push(value.unwrap_or(default));
+            mask.extend(std::iter::once(value.is_some()));
+        }
+        mask.finish()
     } else {
-        let values = values.map(|v| v.map(|v| match v { Value::Int(i) => Some(i), _ => None })).collect::<Result<Vec<_>>>()?;
-        Ok(Column::i64_from_options(values))
+        for value in values { out.push(value?.unwrap_or(default)); }
+        volas_core::Validity::dense()
+    };
+    admitted.finish();
+    column(out, validity)
+}
+
+pub(crate) fn unary_column(op: UnaryOp, c: &Column, workspace: Option<AdmittedWorkspace>) -> Result<Column> {
+    let values = (0..c.len()).map(|i| unary(op, at(c, i).expect("numeric operand"))
+        .ok_or_else(|| volas_core::numeric::overflow(DType::I64, "unary -")));
+    if op == UnaryOp::Not {
+        collect_fixed(c.len(), DType::Bool, true, false, workspace, values.map(|v| v.map(Value::truth)), Column::bool_with)
+    } else if c.dtype().is_float() {
+        collect_fixed(c.len(), DType::F64, false, f64::NAN, workspace, values.map(|v| v.map(Value::float)), |v, _| Ok(Column::f64(v)))
+    } else {
+        let values = values.map(|v| v.map(|v| match v { Value::Int(i) => Some(i), _ => None }));
+        collect_fixed(c.len(), DType::I64, true, 0, workspace, values, Column::i64_with)
     }
 }
 
-pub(crate) fn binary_column(op: Op, l: &Column, r: &Column) -> Result<Column> {
+pub(crate) fn binary_column(op: Op, l: &Column, r: &Column, workspace: Option<AdmittedWorkspace>) -> Result<Column> {
     let arithmetic = op.is_arithmetic();
     // Validate the entire input domain, including a value paired with NA.
     if arithmetic {
@@ -129,19 +158,19 @@ pub(crate) fn binary_column(op: Op, l: &Column, r: &Column) -> Result<Column> {
         // Reuse the storage owner's learned fact: clean arithmetic retains its
         // original per-row loop; only the cold path normalizes missing inputs.
         if l.has_nonfinite() || r.has_nonfinite() {
-            return binary_missing_column(op, l, r);
+            return binary_missing_column(op, l, r, workspace);
         }
     }
-    binary_elements::<true>(op, l, r)
+    binary_elements::<true>(op, l, r, workspace)
 }
 
 #[cold]
 #[inline(never)]
-fn binary_missing_column(op: Op, l: &Column, r: &Column) -> Result<Column> {
-    binary_elements::<false>(op, l, r)
+fn binary_missing_column(op: Op, l: &Column, r: &Column, workspace: Option<AdmittedWorkspace>) -> Result<Column> {
+    binary_elements::<false>(op, l, r, workspace)
 }
 
-fn binary_elements<const COMPLETE: bool>(op: Op, l: &Column, r: &Column) -> Result<Column> {
+fn binary_elements<const COMPLETE: bool>(op: Op, l: &Column, r: &Column, workspace: Option<AdmittedWorkspace>) -> Result<Column> {
     let arithmetic = op.is_arithmetic();
     let crossing = matches!(op, Op::Cross | Op::CrossUp | Op::CrossDown);
     let values = (0..l.len()).map(|i| {
@@ -151,9 +180,9 @@ fn binary_elements<const COMPLETE: bool>(op: Op, l: &Column, r: &Column) -> Resu
         binary_with::<COMPLETE>(op, a, b, previous).ok_or_else(|| VolasError::Value("invalid numeric operation".into()))
     });
     if arithmetic {
-        Ok(Column::f64(values.map(|v| v.map(|v| v.float().expect("float"))).collect::<Result<_>>()?))
+        collect_fixed(l.len(), DType::F64, false, f64::NAN, workspace, values.map(|v| v.map(Value::float)), |v, _| Ok(Column::f64(v)))
     } else {
-        Ok(Column::bool_from_options(values.map(|v| v.map(Value::truth)).collect::<Result<Vec<_>>>()?))
+        collect_fixed(l.len(), DType::Bool, true, false, workspace, values.map(|v| v.map(Value::truth)), Column::bool_with)
     }
 }
 
@@ -212,7 +241,7 @@ mod traversal_tests {
                             let previous = i.checked_sub(1).and_then(|p| Some((at(&l, p)?, at(&r, p)?)));
                             binary(op, at(&l, i).unwrap(), at(&r, i).unwrap(), previous)
                         }).collect();
-                        let actual = binary_column(op, &l, &r);
+                        let actual = binary_column(op, &l, &r, None);
                         if expected.iter().any(Option::is_none) { assert!(actual.is_err()); continue; }
                         let actual = actual.unwrap();
                         for (i, expected) in expected.into_iter().enumerate() {
@@ -236,18 +265,18 @@ mod traversal_tests {
         let l = Column::i64(vec![0, 9_007_199_254_740_993, 0]);
         let r = Column::f64(vec![9_007_199_254_740_992.0; 3]);
         for (op, middle, last) in [(Op::Cross, true, true), (Op::CrossUp, true, false), (Op::CrossDown, false, true)] {
-            let result = binary_column(op, &l, &r).unwrap();
+            let result = binary_column(op, &l, &r, None).unwrap();
             assert_eq!(result.is_valid(0), op == Op::CrossUp);
             if op == Op::CrossUp { assert_eq!(result.get_f64(0), 0.0); }
             assert_eq!(result.get_f64(1), f64::from(u8::from(middle)));
             assert_eq!(result.get_f64(2), f64::from(u8::from(last)));
-            let slice = binary_column(op, &l.slice(1, 3).unwrap(), &r.slice(1, 3).unwrap()).unwrap();
+            let slice = binary_column(op, &l.slice(1, 3).unwrap(), &r.slice(1, 3).unwrap(), None).unwrap();
             // A slice starts a new traversal and must not read outside its boundary.
             if op != Op::CrossDown { assert!(!slice.is_valid(0)); }
         }
         let missing = Column::f64(vec![f64::NAN; 3]);
         for op in [Op::Add, Op::Sub, Op::Mul, Op::Div] {
-            assert!(binary_column(op, &l, &missing).is_err());
+            assert!(binary_column(op, &l, &missing, None).is_err());
         }
     }
 }

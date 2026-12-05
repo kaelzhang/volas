@@ -55,7 +55,8 @@ fn marked_tail_publications_keep_only_complete_input_rings() {
         let values = vec![3.0; 10];
         let mut points = volas_compute::pass::KernelPoints::default();
         for end in 1..=10 { points.try_capture(end, 1, |out| out.push(end as f64)).unwrap(); }
-        append_tail(&mut points, &values, reach).unwrap();
+        let df = DataFrame::from_columns(Vec::new(), Vec::new(), values.len()).unwrap();
+        append_tail(Frame::from(&df), &mut points, &values, reach).unwrap();
         for end in 1..=10 {
             let state = points.at(end);
             assert_eq!(state.is_some(), end >= reach);

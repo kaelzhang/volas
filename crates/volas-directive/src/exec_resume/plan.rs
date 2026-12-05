@@ -83,7 +83,10 @@ impl DirectiveExecPlan {
     ) -> Self {
         let (peak, output) = row_storage(df, node.node(), node.continuation());
         let height = rows as u128;
-        let validity = if matches!(output, 1 | 4) { height.div_ceil(64) * 8 } else { 0 };
+        let direct_bitmap = u128::from(output == 1);
+        let validity = direct_bitmap * height.div_ceil(64) * 8;
+        let operator_validity = nullable_operators(node.node()) * height.div_ceil(64) * 8;
+        let rolling_scratch = indicator_scratch(node.node(), rows, df.map_or(0, |frame| frame.origin()));
         let carried = match mode {
             ExecMode::Stateless => 0,
             ExecMode::WithStates | ExecMode::ForCache { .. } | ExecMode::RawReplay { .. } => {
@@ -108,9 +111,19 @@ impl DirectiveExecPlan {
             },
             rows.max(count),
         );
+        let chain_slots = match (mode, node.continuation()) {
+            (ExecMode::Stateless, _) => 0,
+            (_, Continuation::Chain(chain)) => chain.nodes.len() as u128 * size_of::<volas_core::Column>() as u128,
+            _ => 0,
+        };
+        let gather_rows = match mode {
+            ExecMode::RawReplay { .. } => rows,
+            _ => df.map_or(rows, |frame| rows.min(frame.height())),
+        };
+        let gathered = gather_slots(df, node.node(), mode) as u128 * gather_rows as u128 * 8;
         let terminal_scratch = carried / 3;
         let retained = output.saturating_add(capture_bytes).saturating_add(carried - terminal_scratch);
-        let transient = operands.saturating_add(capture_scratch).saturating_add(marks_bytes).saturating_add(terminal_scratch);
+        let transient = operands.saturating_add(chain_slots).saturating_add(gathered).saturating_add(operator_validity).saturating_add(rolling_scratch).saturating_add(capture_scratch).saturating_add(marks_bytes).saturating_add(terminal_scratch);
         let workspace = layout.push_workspace(retained, transient);
         Self { layout, workspace, mark_count: count, capture }
     }
@@ -135,7 +148,7 @@ impl DirectiveExecPlan {
         let storage = admitted.workspace(self.workspace);
         let mut rows = Vec::new();
         if let Some(marks) = marks {
-            rows = storage.alloc_vec(self.mark_count)?;
+            rows = storage.alloc_vec(self.mark_count, 0)?;
             rows.extend(marks);
         }
         admitted.finish();
@@ -149,12 +162,73 @@ impl DirectiveExecPlan {
     }
 
     pub(super) fn resume_storage(df: Frame<'_>, node: &Ast, rows: usize, carried_words: usize) -> Result<AdmittedWorkspace> {
+        Self::resume_storage_in(df, node, rows, carried_words, 0)
+    }
+
+    pub(super) fn resume_storage_in(df: Frame<'_>, node: &Ast, rows: usize, carried_words: usize, live_bytes: u128) -> Result<AdmittedWorkspace> {
         // A sliced frame can retain a longer ring than the rows it can read.
         // Account for the retained state and the buffers that advance it.
-        let retained = (carried_words as u128).saturating_mul(24);
+        let retained = (carried_words as u128).saturating_mul(24).saturating_add(live_bytes);
         Self::prepare(Some(df), node, rows, ExecMode::WithStates, AnchorPlan::default(), retained)
             .admit(&mut MemoryBudget::host_default(), None::<std::iter::Empty<usize>>)
             .map(|plan| plan.storage)
+    }
+
+}
+
+// Gathering holds a position map and one input copy per read. Nested commands
+// gather sequentially while the other live expression buffers are in row_storage.
+fn gather_slots(df: Option<Frame<'_>>, node: &BoundNode, mode: ExecMode) -> usize {
+    let own = |cmd: &Command<Bound>| {
+        if matches!(mode, ExecMode::Stateless)
+            && cmd.args.spec.history(&cmd.args) != crate::spec::History::Recursive
+        {
+            0
+        } else {
+            cmd.args.spec.series.len() + 1
+        }
+    };
+    match node {
+        Node::Command(cmd) if cmd.args.slot.is_none() => {
+            own(cmd).max(cmd.series.iter().map(|child| gather_slots(df, child, mode)).max().unwrap_or(0))
+        }
+        Node::Name(name) if df.is_none_or(|df| !df.has_column(name)) => {
+            super::as_command(node).as_deref().map_or(0, own)
+        }
+        Node::Unary { operand, .. } => gather_slots(df, operand, mode),
+        Node::Binary { left, right, .. } => gather_slots(df, left, mode).max(gather_slots(df, right, mode)),
+        _ => 0,
+    }
+}
+
+fn nullable_operators(node: &BoundNode) -> u128 {
+    match node {
+        Node::Unary { operand, .. } => 1 + nullable_operators(operand),
+        Node::Binary { left, op, right } => {
+            u128::from(!op.is_arithmetic()) + nullable_operators(left) + nullable_operators(right)
+        }
+        Node::Command(cmd) => cmd.series.iter().map(nullable_operators).sum(),
+        _ => 0,
+    }
+}
+
+fn indicator_scratch(node: &BoundNode, rows: usize, origin: usize) -> u128 {
+    match node {
+        Node::Unary { operand, .. } => indicator_scratch(operand, rows, origin),
+        Node::Binary { left, right, .. } => indicator_scratch(left, rows, origin).max(indicator_scratch(right, rows, origin)),
+        Node::Command(cmd) if cmd.args.slot.is_none() => {
+            let period_slot = match cmd.name.as_str() {
+                "stoch" | "stochf" => Some(0),
+                "stochrsi" => Some(1),
+                _ => None,
+            };
+            let own = period_slot.map_or(0, |slot| cmd.args.values[slot].as_usize().min(rows) as u128 * 16);
+            let composite = super::window::composite_scratch(&cmd.name, cmd.sub.as_deref(), &cmd.args.values, rows, origin);
+            own.max(composite).max(cmd.series.iter().map(|child| indicator_scratch(child, rows, origin)).max().unwrap_or(0))
+        }
+        Node::Name(name) if matches!(name.as_str(), "apo" | "ppo" | "bias" | "dma" | "macdext") => super::as_command(node)
+            .map_or(0, |cmd| super::window::composite_scratch(&cmd.name, cmd.sub.as_deref(), &cmd.args.values, rows, origin)),
+        _ => 0,
     }
 }
 
@@ -214,15 +288,35 @@ fn command_bytes(df: Option<Frame<'_>>, cmd: &Command<Bound>) -> (u128, u128) {
     let out = command_output_bytes(cmd);
     let recursive = cmd.args.spec.history(&cmd.args) == crate::spec::History::Recursive;
     let extra = match cmd.name.as_str() {
-        // The selected row table and one temporary stage output coexist.
+        // The selection table and one stage output coexist with the final values.
         "mavp" => 24,
         "stoch_momentum" => 5 * 8,
-        "stoch" | "stochf" | "stochrsi" | "macdext" => 16,
-        "apo" | "ppo" => 8,
+        "crsi" => 4 * 8,
+        "macdext" if cmd.sub.as_deref() == Some("histogram") => 16 + size_of::<volas_numeric::wide::Wide>() as u128,
+        "stoch" | "stochf" | "macdext" => 16,
+        "stochrsi" => 24,
+        "dma" if cmd.sub.is_some() => 16,
+        "apo" | "ppo" | "bias" | "dma" => 8,
         _ if recursive => 8,
         _ => 0,
     };
-    (peak.max(kept.saturating_add(out).saturating_add(extra)), out)
+    let trima_slots: &[usize] = match cmd.name.as_str() {
+        "ma" => &[1],
+        "mavp" | "apo" | "ppo" => &[2],
+        "macdext" => &[1, 3, 5],
+        "stoch" => &[2, 4],
+        "stochf" => &[2],
+        "stochrsi" => &[3],
+        _ => &[],
+    };
+    // A TRIMA capture over missing rows can keep its inner/outer SMA values
+    // and the delayed input and output of its lagging SMA at the same time.
+    let trima_scratch = if cmd.name == "trima"
+        || trima_slots.iter().any(|&slot| cmd.args.values.get(slot).is_some_and(|arg| arg.as_usize() == 5))
+    {
+        3 * 8
+    } else { 0 };
+    (peak.max(kept.saturating_add(out).saturating_add(extra).saturating_add(trima_scratch)), out)
 }
 
 fn operand_bytes(df: Option<Frame<'_>>, op: &BoundNode) -> (u128, u128) {
@@ -253,11 +347,20 @@ fn column_copy_bytes(df: Option<Frame<'_>>, name: &str) -> u128 {
 fn command_output_bytes(cmd: &Command<Bound>) -> u128 {
     match (cmd.name.as_str(), cmd.sub.as_deref()) {
         ("increase" | "repeat", _) | ("style", Some("bullish" | "bearish")) => 1,
-        ("style", _) => 4,
         _ => 8,
     }
 }
 
+
+#[cfg(test)]
+pub(crate) fn test_workspace(bytes: usize) -> AdmittedWorkspace {
+    let mut plan = MaterializationPlan::new("test directive workspace", 1);
+    let slot = plan.push_workspace(0, bytes as u128);
+    let mut admitted = plan.admit(&mut MemoryBudget::with_cap(Some(bytes as u64))).unwrap();
+    let workspace = admitted.workspace(slot);
+    admitted.finish();
+    workspace
+}
 
 #[cfg(test)]
 mod tests {
@@ -306,7 +409,7 @@ mod tests {
         assert_eq!(row_storage(Some((&df).into()), ema_i64.node(), ema_i64.continuation()).0, 24);
         assert!(matches!(DirectiveExecPlan::execution((&df).into(), &ema_i64, half_host, ExecMode::WithStates), Err(VolasError::Memory(_))));
 
-        // Passthrough Data / Name, bare command, bool/i32 commands, unary, binary, and chain shapes.
+        // Passthrough Data / Name, bare command, boolean and candle outputs, operators, and chains.
         assert_eq!(row_storage(Some((&df).into()), bind("close").node(), bind("close").continuation()).0, 0);
         let bare_col = crate::parse("close").unwrap();
         assert_eq!(row_storage(Some((&df).into()), bare_col.node(), bare_col.continuation()).0, 0);
@@ -314,8 +417,9 @@ mod tests {
         assert_eq!(row_storage(Some((&df).into()), bare_cmd.node(), bare_cmd.continuation()).0, 8);
         let style_bool = crate::parse("style.bullish@(1),(1)").unwrap();
         assert_eq!(row_storage(Some((&df).into()), style_bool.node(), style_bool.continuation()).0, 17);
-        let style_i32 = crate::parse("style.doji@(1),(1),(1),(1)").unwrap();
-        assert_eq!(row_storage(Some((&df).into()), style_i32.node(), style_i32.continuation()).0, 36);
+        let style_f64 = crate::parse("style.doji@(1),(1),(1),(1)").unwrap();
+        assert_eq!(row_storage(Some((&df).into()), style_f64.node(), style_f64.continuation()), (40, 8));
+        assert_eq!(crate::exec::execute(&df, &style_f64).unwrap().dtype(), volas_core::DType::F64);
         let unary_not = crate::parse("~(1 == 1)").unwrap();
         assert_eq!(row_storage(Some((&df).into()), unary_not.node(), unary_not.continuation()).0, 17);
         let unary_neg = crate::parse("-(1)").unwrap();
