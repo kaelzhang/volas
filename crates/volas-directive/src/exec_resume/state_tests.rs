@@ -11,6 +11,62 @@ fn standalone_framed_points_publish_their_exact_words() {
 }
 
 #[test]
+fn standalone_chain_encoding_keeps_the_kernel_and_ring_in_order() {
+    let mut chain = vec![1.0];
+    try_push_chain(&mut chain, &[4.0, 5.0], 1, [-0.0].into_iter(), None).unwrap();
+    assert_eq!(chain.len(), 5);
+    assert_eq!(chain[..4], [1.0, 2.0, 4.0, 5.0]);
+    assert_eq!(chain[4].to_bits(), (-0.0_f64).to_bits());
+}
+
+#[test]
+fn reframing_refuses_a_new_state_when_the_old_frame_and_kernel_are_live() {
+    let df = DataFrame::new(vec!["close".into()], vec![volas_core::Column::f64(vec![1.0, 2.0, 3.0])], None).unwrap();
+    let ast = crate::parse("ema:2").unwrap();
+    let words = crate::exec::initial_state(&df, &ast, df.height()).unwrap().unwrap();
+    let old = words.clone();
+    let kernel = Node::read(&words).unwrap().kernel;
+    let bytes = (2 * words.len() + kernel.len()) * size_of::<f64>();
+    let map = |_: Frame<'_>, kernel: &[f64]| Ok(Some(kernel.to_vec()));
+    let short = super::super::plan::test_workspace(bytes - 1);
+    let frame = Frame::from(&df);
+    assert!(matches!(map_kernel(frame.with_storage(Some(short)), &words, map),
+        Err(volas_core::VolasError::Memory(message))
+        if message == format!("cannot reserve {} test directive workspace", words.len())));
+    let exact = super::super::plan::test_workspace(bytes);
+    assert_eq!(map_kernel(frame.with_storage(Some(exact)), &words, map).unwrap().unwrap(), old);
+    assert_eq!(words, old);
+}
+
+#[test]
+fn adx_checkpoint_without_a_tail_declines_a_missing_predecessor() {
+    use volas_core::Column;
+
+    let frame = |high| DataFrame::new(vec!["high".into(), "low".into(), "close".into()], vec![
+        Column::f64(high), Column::f64(vec![1.0, 2.0, 3.0, 4.0, 5.0]),
+        Column::f64(vec![2.0, 3.0, 4.0, 5.0, 6.0]),
+    ], None).unwrap();
+    let clean = frame(vec![3.0, 4.0, 5.0, 6.0, 7.0]);
+    let ast = crate::parse("adx:2").unwrap();
+    let state = crate::exec::initial_state(&clean, &ast, 4).unwrap().unwrap();
+    let kernel = Node::read(&state).unwrap().kernel;
+    assert!(!kernel.is_empty());
+    let mut words = vec![kernel.len() as f64, 0.0, 7.0, 0.0, 1.0, 0.0];
+    words.extend_from_slice(kernel);
+    words.extend_from_slice(&[0.0; 3]);
+    assert!(admits(&ast, &words));
+    let incomplete = frame(vec![3.0, 4.0, 5.0, f64::NAN, 7.0]);
+    let mut out = vec![-0.0];
+    let crate::types::Continuation::Own(command) = ast.continuation() else { panic!("ADX owns its state") };
+    let cmd = super::super::bound(command);
+    let result = resume((&incomplete).into(), &cmd, 0, &words, 4, 5, &mut out, true,
+        |_, _, _, _| panic!("a checkpoint without its predecessor cannot run"));
+    assert!(result.unwrap().is_none());
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].to_bits(), (-0.0_f64).to_bits());
+}
+
+#[test]
 fn a_stateless_expression_has_no_seeded_checkpoint() {
     let node = crate::parse("1").unwrap();
     assert!(!seeded(&node, &[1.0]));

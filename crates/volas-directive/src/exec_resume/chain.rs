@@ -193,32 +193,29 @@ pub(super) fn evaluate(df: Frame<'_>, node: &Ast, marks: &[usize], seal: bool, p
             None => None,
         };
         let mut widths = df.alloc(marks.len(), "checkpoint snapshots", size_of_val(marks) as u128)?;
+        let state_at = |end, at: &mut usize| {
+            if end == h - 1 { b.as_deref() }
+            else {
+                while snapshots.get(*at).is_some_and(|(row, _)| *row < end) { *at += 1; }
+                snapshots.get(*at).filter(|(row, _)| *row == end).map(|(_, state)| &**state)
+            }
+        };
         let mut snapshot_at = 0;
         for (end, chain) in points.iter() {
-            let state = if end == h - 1 { b.as_deref() }
-                else {
-                    while snapshots.get(snapshot_at).is_some_and(|(at, _)| *at < end) { snapshot_at += 1; }
-                    snapshots.get(snapshot_at).filter(|(at, _)| *at == end).map(|(_, state)| &**state)
-                };
-            widths.push(state.map_or(0, |state| {
+            widths.push(state_at(end, &mut snapshot_at).map_or(0, |state| {
                 chain.len().saturating_add(1).saturating_add(state.len()).saturating_add(end.min(plan.span))
             }));
         }
         let mut snapshot_at = 0;
         points.try_transform(widths, |end, chain, words| {
-            let state = if end == h - 1 { b.as_deref() }
-                else {
-                    while snapshots.get(snapshot_at).is_some_and(|(at, _)| *at < end) { snapshot_at += 1; }
-                    snapshots.get(snapshot_at).filter(|(at, _)| *at == end).map(|(_, state)| &**state)
-                };
-            if let Some(state) = state {
-                let span = end.min(plan.span);
-                words.extend_from_slice(chain);
-                words.push(state.len() as f64);
-                words.extend_from_slice(state);
-                words.extend(tail(&values, end, span));
-                Ok(true)
-            } else { Ok(false) }
+            // The transform visits only the nonzero widths planned by state_at.
+            let state = state_at(end, &mut snapshot_at).expect("planned checkpoint state");
+            let span = end.min(plan.span);
+            words.extend_from_slice(chain);
+            words.push(state.len() as f64);
+            words.extend_from_slice(state);
+            words.extend(tail(&values, end, span));
+            Ok(true)
         })?;
         slots.push(Column::f64(values));
     }
