@@ -60,7 +60,7 @@ fn adx_checkpoint_without_a_tail_declines_a_missing_predecessor() {
     let crate::types::Continuation::Own(command) = ast.continuation() else { panic!("ADX owns its state") };
     let cmd = super::super::bound(command);
     let result = resume((&incomplete).into(), &cmd, 0, &words, 4, 5, &mut out, true,
-        |_, _, _, _| panic!("a checkpoint without its predecessor cannot run"));
+        |_, _, _, _, _| panic!("a checkpoint without its predecessor cannot run"));
     assert!(result.unwrap().is_none());
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].to_bits(), (-0.0_f64).to_bits());
