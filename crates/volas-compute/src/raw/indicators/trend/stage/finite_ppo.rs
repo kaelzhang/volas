@@ -1,7 +1,7 @@
 //! Finite moving-average PPO and BIAS recovery for cancellation into
 //! subnormals and near-`MIN_POSITIVE` boundaries, amortized O(n) in batch.
 
-use crate::range::amortized::{AmortizedSum, AmortizedWma};
+use volas_numeric::window::{SlidingSum, SlidingWideSum, SlidingWma};
 use super::{FiniteKind, MaKind, MaStage};
 use super::super::cascade::trima_windows;
 use super::super::ma::wma_weight_sum;
@@ -30,16 +30,13 @@ fn percent_oscillator_wide(fast: Wide, slow: Wide) -> f64 {
 /// Amortized O(n) exact 53-bit `Wide` moving-average evaluator for batch repair.
 enum FiniteWideMa {
     Identity,
-    Sma { period: usize, sum: AmortizedSum },
-    Wma { period: usize, denom: f64, wma: AmortizedWma },
+    Sma { period: usize, sum: SlidingSum },
+    Wma { period: usize, denom: f64, wma: SlidingWma },
     Trima {
         period: usize,
         a: usize,
-        b: usize,
-        inner: AmortizedSum,
-        outer: Box<WideSum>,
-        ring: Vec<Wide>,
-        cursor: usize,
+        inner: SlidingSum,
+        outer: Box<SlidingWideSum>,
         next_row: usize,
     },
 }
@@ -53,22 +50,19 @@ impl FiniteWideMa {
             return Some(Self::Identity);
         }
         Some(match kind {
-            FiniteKind::Sma => Self::Sma { period: stage.period, sum: AmortizedSum::default() },
+            FiniteKind::Sma => Self::Sma { period: stage.period, sum: SlidingSum::default() },
             FiniteKind::Wma => Self::Wma {
                 period: stage.period,
                 denom: wma_weight_sum(stage.period),
-                wma: AmortizedWma::default(),
+                wma: SlidingWma::default(),
             },
             FiniteKind::Trima => {
                 let (a, b) = trima_windows(stage.period);
                 Self::Trima {
                     period: stage.period,
                     a,
-                    b,
-                    inner: AmortizedSum::default(),
-                    outer: Box::default(),
-                    ring: Vec::with_capacity(b),
-                    cursor: 0,
+                    inner: SlidingSum::default(),
+                    outer: Box::new(SlidingWideSum::new(b)),
                     next_row: usize::MAX,
                 }
             }
@@ -87,35 +81,21 @@ impl FiniteWideMa {
                 wma.advance(row, *period, data);
                 wma.wide_mean(*denom)
             }
-            Self::Trima { period, a, b, inner, outer, ring, cursor, next_row } => {
+            Self::Trima { period, a, inner, outer, next_row } => {
                 let at = |j: usize| data[j];
                 let af = *a as f64;
-                if *next_row <= row && row - *next_row < *period {
-                    for k in *next_row..=row {
-                        inner.step(k, *a, data.len(), &at);
-                        let entered = inner.wide_mean(af);
-                        let leaving = ring[*cursor];
-                        ring[*cursor] = entered;
-                        *cursor += 1;
-                        if *cursor == *b {
-                            *cursor = 0;
-                        }
-                        outer.add_bounded(entered);
-                        outer.add_bounded(-leaving);
-                    }
+                let from = if *next_row <= row && row - *next_row < *period {
+                    *next_row
                 } else {
-                    **outer = WideSum::default();
-                    ring.clear();
-                    for j in row + 1 - *b..=row {
-                        inner.step(j, *a, data.len(), &at);
-                        let m = inner.wide_mean(af);
-                        ring.push(m);
-                        outer.add_bounded(m);
-                    }
-                    *cursor = 0;
+                    outer.reset();
+                    row + 1 - (*period + 1 - *a)
+                };
+                for j in from..=row {
+                    inner.step(j, *a, data.len(), &at);
+                    outer.push(inner.wide_mean(af));
                 }
                 *next_row = row + 1;
-                outer.mean_by(*b as f64)
+                outer.mean()
             }
         }
     }
@@ -149,13 +129,13 @@ fn finite_wide_ma_row(data: &[f64], row: usize, stage: MaStage) -> Option<Wide> 
             let (a, b) = trima_windows(period);
             let af = a as f64;
             let at = |j: usize| data[j];
-            let mut inner = AmortizedSum::default();
-            let mut outer = WideSum::default();
+            let mut inner = SlidingSum::default();
+            let mut outer = SlidingWideSum::new(b);
             for j in row + 1 - b..=row {
                 inner.step(j, a, data.len(), &at);
-                outer.add_bounded(inner.wide_mean(af));
+                outer.push(inner.wide_mean(af));
             }
-            outer.mean_by(b as f64)
+            outer.mean()
         }
     })
 }

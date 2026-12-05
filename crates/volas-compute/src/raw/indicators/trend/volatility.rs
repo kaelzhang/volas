@@ -1,7 +1,6 @@
 //! True-range volatility: TR / ATR / NATR and the ATR state-carry resume.
 
 use crate::missing;
-use crate::range;
 use crate::raw::smoothing;
 use volas_numeric::ieee::near_decay;
 use volas_numeric::scale::{Magnitude, ScalePower, ScaledState, lower, raise, widened};
@@ -461,16 +460,6 @@ pub(crate) fn tr_scaled(reads: [f64; 3], scale: f64) -> f64 {
     missing::term(&reads, tr_value(reads.map(|x| x * scale)))
 }
 
-/// Recover a window sum of true ranges before it is rounded back to the price scale.
-#[cold]
-#[inline(never)]
-pub(crate) fn tr_window_sum(
-    [h, l, c]: [&[f64]; 3], rows: std::ops::RangeInclusive<usize>,
-) -> (volas_numeric::exact::Csum, f64) {
-    let ([tr], scale) = range::difference_sums(rows, |i, scale| [tr_scaled([h[i], l[i], c[i - 1]], scale)]);
-    (tr, scale)
-}
-
 /// Keltner Channel band (modern convention): `EMA(close, ema_period) ± mult · ATR(atr_period)`.
 /// `upper` selects the `+` band. The middle line is just `EMA(close)`, so callers emit that
 /// via `ema` directly. Source: StockCharts ChartSchool — Keltner Channels.
@@ -493,7 +482,7 @@ pub fn keltner_band(
 pub fn kcw_value(ema: f64, atr: f64, mult: f64) -> f64 {
     if ema == 0.0 { return f64::NAN; }
     let factor = 2.0 * mult;
-    let product = range::checked_product(atr, factor);
+    let product = volas_numeric::algebra::checked_product(atr, factor);
     if product.is_finite() { product / ema } else { kcw_value_wide(ema, atr, mult) }
 }
 

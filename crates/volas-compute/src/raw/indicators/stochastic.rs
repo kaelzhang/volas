@@ -56,7 +56,7 @@ fn fastk<const BOUNDED: bool>(close: f64, hh: f64, ll: f64) -> f64 {
     };
     let (delta, width) = (close - ll, hh - ll);
     if BOUNDED { read(delta, width) }
-    else { crate::range::read_span([close, hh, ll], delta, width, read) }
+    else { volas_numeric::algebra::read_span([close, hh, ll], delta, width, read) }
 }
 
 #[cold]
@@ -290,7 +290,7 @@ fn stoch_d_sma_fused[const STAGES: usize, const BOUNDED: bool]::[STAGES, BOUNDED
         today += 1;
     }
     // The generic path also recovers a subtotal that overflows only on read.
-    if !(k_mean.finite() && d_mean.finite() && crate::range::finite_means(&out, 4 + 2 * STAGES)) {
+    if !(k_mean.finite() && d_mean.finite() && crate::guard::finite_means(&out, 4 + 2 * STAGES)) {
         return None;
     }
     Some(out)

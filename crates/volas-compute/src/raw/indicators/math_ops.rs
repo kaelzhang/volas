@@ -97,7 +97,7 @@ fn sum_nonfinite<const INTERNAL: bool>(data: &[f64], period: usize, origin: usiz
     let mut bad = 0usize;
     let (mut nan_cnt, mut pos_inf, mut neg_inf) = (0usize, 0usize, 0usize);
     let mut total = Csum::default();
-    let mut amort: Option<crate::range::amortized::AmortizedSum> = None;
+    let mut amort: Option<volas_numeric::window::SlidingSum> = None;
     let row = |j: usize| data[j];
     let track_bad = |x: f64, delta: isize, bad: &mut usize, nans: &mut usize, pi: &mut usize, ni: &mut usize| {
         *bad = bad.wrapping_add_signed(delta);
@@ -135,7 +135,7 @@ fn sum_nonfinite<const INTERNAL: bool>(data: &[f64], period: usize, origin: usiz
             // >2 words, switch to amortized O(n) recovery (never rescan per row).
             total = Csum::of(data[i + 1 - period..=i].iter().copied().filter(|&v| !crate::missing::is_missing(v)));
             if !total.is_exact() {
-                let mut a = crate::range::amortized::AmortizedSum::default();
+                let mut a = volas_numeric::window::SlidingSum::default();
                 a.step(i, period, n, &row);
                 amort = Some(a);
             }

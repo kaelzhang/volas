@@ -6,6 +6,7 @@
 //! directive engine refreshes them on `append` in O(new rows) and continues them
 //! bit-exactly past a head-dropping slice (verified by `test/test_group_a_mutation.py`).
 
+use volas_numeric::window::SlidingWideSum;
 use crate::missing;
 use volas_numeric::scale::Total;
 use crate::guard::Slide;
@@ -116,10 +117,11 @@ pub fn dpo_pass<S: crate::pass::StateSink>(close: &[f64], n: usize, origin: usiz
     };
     let shift = n / 2 + 1;
     let mut out = Vec::with_capacity(len);
+    let mut wide = None;
     let mut from = 0;
     while from < len {
         let end = states.next_end(from + 1, len);
-        out.extend((from..end).map(|i| dpo_row(&mut slide, close, n, shift, i)));
+        out.extend((from..end).map(|i| dpo_row(&mut slide, close, n, shift, i, &mut wide)));
         states.record(end - 1, len, |out| slide.append_state(out));
         from = end;
     }
@@ -127,7 +129,10 @@ pub fn dpo_pass<S: crate::pass::StateSink>(close: &[f64], n: usize, origin: usiz
 }
 
 /// One row of [`dpo`]: the displaced price less the unrounded window mean.
-fn dpo_row(slide: &mut Slide<1>, close: &[f64], n: usize, shift: usize, row: usize) -> f64 {
+fn dpo_row(
+    slide: &mut Slide<1>, close: &[f64], n: usize, shift: usize, row: usize,
+    wide: &mut Option<SlidingWideSum>,
+) -> f64 {
     use crate::guard::{Order, Window};
     match slide.row(Order::AddDrop, n, row, |j| {
         let x = close[j];
@@ -135,7 +140,15 @@ fn dpo_row(slide: &mut Slide<1>, close: &[f64], n: usize, shift: usize, row: usi
     }) {
         Window::Partial | Window::Bad => f64::NAN,
         Window::Sums([sum]) if row >= shift => {
-            volas_numeric::algebra::value_minus_window_mean(close[row - shift], &sum, n, &close[row + 1 - n..=row])
+            let value = close[row - shift];
+            volas_numeric::algebra::value_minus_window_mean(value, &sum, n, || {
+                if !value.is_finite() {
+                    return f64::NAN;
+                }
+                let wide = wide.get_or_insert_with(|| SlidingWideSum::new(n));
+                wide.step(row, |i| volas_numeric::wide::Wide::of(close[i]));
+                volas_numeric::algebra::value_minus_mean(value, wide.sum(), n)
+            })
         }
         Window::Sums(_) => f64::NAN,
     }
@@ -185,7 +198,7 @@ pub fn cmf_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close
 #[cold]
 #[inline(never)]
 fn cmf_recover_flows([high, low, close, volume]: [&[f64]; 4], n: usize, origin: usize, mfv: &mut [f64], states: &mut impl crate::pass::StateSink) -> (Vec<f64>, bool) {
-    crate::range::settle(mfv, 0, |i| super::volume::money_flow_volume(high[i], low[i], close[i], volume[i]));
+    volas_numeric::algebra::settle(mfv, 0, |i| super::volume::money_flow_volume(high[i], low[i], close[i], volume[i]));
     states.restart();
     super::sum_internal_pass_with_finiteness(mfv, n, origin, states)
 }
@@ -278,28 +291,28 @@ pub fn chop_with_fact(high: &[f64], low: &[f64], close: &[f64], n: usize, origin
 
 #[cold]
 #[inline(never)]
-fn chop_finish_wide(bars: [&[f64]; 3], tr: &[f64], [hh, ll]: [&[f64]; 2], n: usize, denom: f64, ratios: &mut [f64]) {
+fn chop_finish_wide([high, low, close]: [&[f64]; 3], tr: &[f64], [hh, ll]: [&[f64]; 2], n: usize, denom: f64, ratios: &mut [f64]) {
+    use volas_numeric::wide::Wide;
+
+    let mut ranges = SlidingWideSum::new(n.max(1));
+    let mut fitted = SlidingWideSum::new(n.max(1));
+    let scale = volas_numeric::algebra::fit(n.saturating_mul(2));
     for (i, ratio) in (n..).zip(ratios) {
         let log = if ratio.is_infinite() {
-            chop_log_wide(bars, tr, i + 1 - n..=i, [hh[i], ll[i]])
+            ranges.step(i, |j| Wide::of(tr[j]));
+            let plain = ranges.total();
+            let total = if plain.is_finite() || plain.value().is_nan() {
+                plain
+            } else {
+                fitted.step(i, |j| Wide::of(super::tr_scaled([high[j], low[j], close[j - 1]], scale)));
+                Wide::of(fitted.total().value()) / Wide::of(scale)
+            };
+            (total / Wide::difference(hh[i], ll[i])).log10()
         } else {
             ratio.log10()
         };
         *ratio = 100.0 * log / denom;
     }
-}
-
-#[cold]
-fn chop_log_wide(bars: [&[f64]; 3], tr: &[f64], rows: std::ops::RangeInclusive<usize>, [hh, ll]: [f64; 2]) -> f64 {
-    use volas_numeric::wide::{wide_mean, Wide};
-    let ranges = &tr[rows.clone()];
-    let total = if ranges.iter().any(|x| x.is_infinite()) {
-        let (sum, scale) = super::tr_window_sum(bars, rows);
-        Wide::of(sum.value()) / Wide::of(scale)
-    } else {
-        wide_mean(ranges.iter().copied().map(Wide::of), 1)
-    };
-    (total / Wide::difference(hh, ll)).log10()
 }
 
 /// KST Know Sure Thing (Pring): `1*RCMA1 + 2*RCMA2 + 3*RCMA3 + 4*RCMA4`, where
@@ -333,7 +346,7 @@ pub fn kst_pass_with<S: crate::pass::StateSink>(close: &[f64], origin: usize, co
     out.extend(r1[first..].iter().zip(&r2[first..]).zip(&r3[first..]).zip(&r4[first..])
         .map(|(((&a, &b), &c), &d)| kst_weighted_sum([a, b, c, d])));
     if missing::holds_missing(&out[first..]) {
-        crate::range::settle(&mut out, first, |i| kst_value_wide(close, i, [r1[i], r2[i], r3[i], r4[i]]));
+        volas_numeric::algebra::settle(&mut out, first, |i| kst_value_wide(close, i, [r1[i], r2[i], r3[i], r4[i]]));
     }
     out
 }
@@ -640,7 +653,7 @@ pub fn dpo_step(close: &[f64], n: usize, row: usize, state: &[f64], next: &mut [
     }
     let mut slide = Slide::<1>::from_state(state)?
         .counting(crate::guard::Order::AddDrop, n, row, |j| !missing::is_missing(close[j]))?;
-    let value = dpo_row(&mut slide, close, n, n / 2 + 1, row);
+    let value = dpo_row(&mut slide, close, n, n / 2 + 1, row, &mut None);
     slide.write_state(next);
     Some(value)
 }

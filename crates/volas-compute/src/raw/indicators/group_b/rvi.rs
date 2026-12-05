@@ -16,10 +16,10 @@ fn swma4_signal(
 ) -> Vec<f64> {
     if !bounded {
         let rows = |i: usize| resume::swma4_rows(|j| line[j], i);
-        let mut out = crate::range::compose_rows(line.len(), 3, |i| resume::swma4_mean(rows(i), f64::is_finite));
+        let mut out = volas_numeric::algebra::compose_rows(line.len(), 3, |i| resume::swma4_mean(rows(i), f64::is_finite));
         let first = first_ready.min(out.len());
         if volas_core::missing::any_missing(&out[first..]) {
-            crate::range::settle(&mut out, first, |i| recover(rows(i), i));
+            volas_numeric::algebra::settle(&mut out, first, |i| recover(rows(i), i));
         }
         return out;
     }

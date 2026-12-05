@@ -66,7 +66,7 @@ pub fn pivot_points_with(high: &[f64], low: &[f64], close: &[f64], line: PivotLi
 
 /// One level per bar from the PRIOR bar's prices: `value(base, h, l)` of its `base`
 /// price — a linear form of the prices, non-finite wherever one is missing, followed
-/// by its own values ([`crate::range::compose`]); a bar of finite prices whose
+/// by its own values ([`volas_numeric::algebra::compose`]); a bar of finite prices whose
 /// arithmetic overflows is formed from them scaled into range
 /// ([`volas_numeric::scale::widened`]).
 fn prior_levels(
@@ -95,7 +95,7 @@ fn prior_levels(
         return out[..n].to_vec();
     }
     if bounded {
-        crate::range::compose_rows(n, 1, |i| level(reads(i)))
+        volas_numeric::algebra::compose_rows(n, 1, |i| level(reads(i)))
     } else {
         prior_levels_checked(n, reads, level)
     }
@@ -109,7 +109,7 @@ fn prior_levels_checked(
     reads: impl Fn(usize) -> [f64; 3],
     level: impl Fn([f64; 3]) -> f64,
 ) -> Vec<f64> {
-    crate::range::compose(len, 1, false, |i| level(reads(i)), |i| {
+    volas_numeric::algebra::compose(len, 1, false, |i| level(reads(i)), |i| {
         let prices = reads(i);
         missing::term(&prices, volas_numeric::scale::widened(prices, 1, &level))
     })

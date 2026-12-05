@@ -3,7 +3,8 @@ pub(crate) use rsi_pair::rsi_pair_pass;
 
 use super::stochastic::{stoch_fastk, stochrsi_fastk, stochrsi_fastk_with};
 use volas_numeric::exact::{Accumulator, Csum};
-use crate::{missing, range::fit};
+use crate::missing;
+use volas_numeric::algebra::fit;
 use crate::raw::kernels::{self, canonical_zero};
 use crate::raw::smoothing;
 
@@ -116,7 +117,7 @@ fn rsv_ratio(delta: f64, width: f64) -> f64 {
 #[cold]
 #[inline(never)]
 fn rsv_wide(reads: [f64; 3], delta: f64, width: f64) -> f64 {
-    missing::term(&reads, crate::range::read_span(reads, delta, width, rsv_ratio))
+    missing::term(&reads, volas_numeric::algebra::read_span(reads, delta, width, rsv_ratio))
 }
 
 /// StochRSI `.d` with an SMA `fastd_period` smoothing: `sma(stochrsi_fastk(..))`, row 0
@@ -430,11 +431,11 @@ pub fn midprice_with(high: &[f64], low: &[f64], period: usize, bounded: bool) ->
     let (mut out, ll) = kernels::rolling_max_min(high, low, period);
     if bounded {
         for (h, l) in out.iter_mut().zip(ll) {
-            *h = crate::range::midpoint_with::<true>(*h, l);
+            *h = volas_numeric::algebra::midpoint_with::<true>(*h, l);
         }
     } else {
         for (h, l) in out.iter_mut().zip(ll) {
-            *h = crate::range::midpoint(*h, l);
+            *h = volas_numeric::algebra::midpoint(*h, l);
         }
     }
     out
@@ -929,7 +930,7 @@ mod tests {
         let _ = rsi_resume(&up, p, 20, &st, &mut tail).unwrap();
         assert!(tail.iter().all(|&x| x == 100.0), "rsi flat-loss -> 100");
 
-        // Flat close: gain + loss == 0, so CMO's resume returns 0 (oscillators.rs:453).
+        // FlatRun close: gain + loss == 0, so CMO's resume returns 0 (oscillators.rs:453).
         let flat = vec![7.0; 40];
         let st = cmo_final_state(&flat[..20], p).unwrap();
         let mut tail = Vec::new();

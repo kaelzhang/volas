@@ -54,7 +54,7 @@
 mod center;
 pub use center::{Center, Compensated, ExactDeviation, StepWeights};
 
-#[cfg(feature = "test-work")]
+#[cfg(any(test, feature = "test-work"))]
 #[doc(hidden)]
 pub mod work;
 
@@ -411,10 +411,10 @@ impl Csum {
     {
         let rows = rows.into_iter();
         let mut sums = [Csum::default(); K];
-        #[cfg(feature = "test-work")]
+        #[cfg(any(test, feature = "test-work"))]
         let mut visited = 0usize;
         for t in rows.clone() {
-            #[cfg(feature = "test-work")]
+            #[cfg(any(test, feature = "test-work"))]
             {
                 visited += 1;
             }
@@ -422,7 +422,7 @@ impl Csum {
                 s.add(x);
             }
         }
-        #[cfg(feature = "test-work")]
+        #[cfg(any(test, feature = "test-work"))]
         work::count_work(visited);
         for s in &mut sums {
             if s.exact {
@@ -692,16 +692,16 @@ fn resum_exactly<const K: usize>(sums: &mut [Csum; K], rows: impl Iterator<Item 
     for (k, s) in sums.iter_mut().enumerate() {
         if !s.exact {
             let mut e = Exact::default();
-            #[cfg(feature = "test-work")]
+            #[cfg(any(test, feature = "test-work"))]
             let mut visited = 0usize;
             for t in rows.clone() {
-                #[cfg(feature = "test-work")]
+                #[cfg(any(test, feature = "test-work"))]
                 {
                     visited += 1;
                 }
                 e.add(t[k]);
             }
-            #[cfg(feature = "test-work")]
+            #[cfg(any(test, feature = "test-work"))]
             work::count_work(visited);
             *s = Csum::from_exact(&e);
         }
@@ -951,6 +951,13 @@ impl<const W: usize> StreamMean<W> {
 
 #[cfg(test)]
 mod running_tests;
+
+/// The terms of a window's `[Σx, Σ(x − k)²]` for the row value `x` under the shift `k`.
+#[inline(always)]
+pub fn shifted_terms(x: f64, k: f64) -> [f64; 2] {
+    let d = x - k;
+    [x, d * d]
+}
 
 #[cfg(test)]
 mod tests;

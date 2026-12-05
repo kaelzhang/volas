@@ -345,7 +345,7 @@ mod tests {
         assert!(ind::beta(&bx_3word, &by_dyadic, 3, 0)[3..].iter().all(|v| v.is_finite()));
         assert!(ind::beta(&bx_3word, &by_dyadic, 4, 0)[4..].iter().all(|v| v.is_finite()));
 
-        // AmortizedBeta sliding through exact-cancellation overflowing quotients (Tier 2),
+        // SlidingBeta sliding through exact-cancellation overflowing quotients (Tier 2),
         // non-cancelling overflowing quotients (Tier 1), and back to finite returns: batch
         // must match row-by-row beta_step bit-for-bit at every row.
         let big_q = shift(1.0, 600);
@@ -400,11 +400,11 @@ mod tests {
         assert_eq!(ind::linearreg_angle(&sym, 4, 0)[3], 0.0);
         // Large period (2^28) exercises i128 hi+lo split in linreg_exact_from_wide in O(1).
         let one_ws = volas_numeric::wide::WideSum::of(1.0);
-        let large_p = crate::range::amortized::linreg_exact_from_wide(
+        let large_p = crate::raw::indicators::statistic::linreg_recovery::linreg_exact_from_wide(
             &one_ws,
             &one_ws,
             1 << 28,
-            crate::range::amortized::LinregExactLine::Value,
+            crate::raw::indicators::LinregLine::Value,
         );
         assert!(large_p.is_finite());
 
@@ -412,7 +412,7 @@ mod tests {
         let alt = [f64::NAN, -1e308, 1e308, -1e308, 1e308, -1e308];
         let cci_alt = ind::cci(&alt, &alt, &alt, 4, 0);
         assert!(cci_alt[4..].iter().all(|v| v.is_finite()));
-        // Exact cancelling mean == 0 in AmortizedSum::Scaled + all-zero window.
+        // Exact cancelling mean == 0 in SlidingSum::Scaled + all-zero window.
         let cancel_sum = [1e308, 1e308, -1e308, -1e308, 0.0, 0.0, 0.0, 0.0];
         assert_eq!(window::mean(&cancel_sum, 4, 2).unwrap()[3], 0.0);
         assert_eq!(window::mean(&cancel_sum, 4, 2).unwrap()[7], 0.0);
@@ -437,9 +437,9 @@ mod tests {
         let r_hi = shift(1.0, 520) + shift(1.0, 468);
         let three_band = [r_lo, r_mid, r_hi];
         assert!(window::std(&three_band, 3, 3, 1).unwrap()[2].is_finite());
-        assert!(crate::range::amortized::window_shifted_var_stat(three_band.into_iter(), r_lo, 3, None) > 0.0);
-        assert!(crate::range::amortized::window_shifted_mean_std(three_band.into_iter(), r_lo, 3, 0).1 > 0.0);
-        assert!(crate::range::amortized::correl_window_recover(&three_band, &[r_mid, r_lo, r_hi], (r_lo, r_mid)).is_finite());
+        assert!(volas_numeric::window::window_shifted_var_stat(three_band.into_iter(), r_lo, 3, None) > 0.0);
+        assert!(volas_numeric::window::window_shifted_mean_std(three_band.into_iter(), r_lo, 3, 0).1 > 0.0);
+        assert!(volas_numeric::window::correl_window_recover(&three_band, &[r_mid, r_lo, r_hi], (r_lo, r_mid)).is_finite());
         assert!(ind::correl(&three_band, &[r_mid, r_lo, r_hi], 3, 0)[2].is_finite());
 
         // 8. Correl Wide -> Scaled transition BEFORE seg_end, narrow lookahead skipping NaN then
@@ -455,7 +455,7 @@ mod tests {
         let ox = [1e200, 2e200, 1e200, 2e200];
         let oy = [1e200, 1e200, 2e200, 2e200];
         assert_eq!(ind::correl(&ox, &oy, 4, 0)[3], 0.0);
-        assert_eq!(crate::range::amortized::correl_window_recover(&ox, &oy, (1e200, 1e200)), 0.0);
+        assert_eq!(volas_numeric::window::correl_window_recover(&ox, &oy, (1e200, 1e200)), 0.0);
 
         // 9. TRIMA with S::CAPTURE hitting delayed `ahead` inexact re-sum and overflow break.
         let tr = [1e20, 1.0, 1e-20, 1.0, 1.0, 1.0, 1.0, 1.0];
@@ -477,35 +477,35 @@ mod tests {
 
         // 11. Direct unit checks for amortized helpers on all-zero and constant windows (Scaled & Wide).
         assert_eq!(
-            crate::range::amortized::window_shifted_var_stat([0.0, 0.0, 0.0].into_iter(), 0.0, 3, None),
+            volas_numeric::window::window_shifted_var_stat([0.0, 0.0, 0.0].into_iter(), 0.0, 3, None),
             0.0
         );
         assert_eq!(
-            crate::range::amortized::window_shifted_var_stat([0.0, 0.0, 0.0].into_iter(), 0.0, 3, Some(1.0)),
+            volas_numeric::window::window_shifted_var_stat([0.0, 0.0, 0.0].into_iter(), 0.0, 3, Some(1.0)),
             0.0
         );
         assert_eq!(
-            crate::range::amortized::window_shifted_mean_std([0.0, 0.0, 0.0].into_iter(), 0.0, 3, 0),
+            volas_numeric::window::window_shifted_mean_std([0.0, 0.0, 0.0].into_iter(), 0.0, 3, 0),
             (0.0, 0.0)
         );
         assert_eq!(
-            crate::range::amortized::window_shifted_var_stat([1.0, 1.0, 2.0_f64.powi(600)].into_iter(), 1.0, 3, Some(1.0)),
+            volas_numeric::window::window_shifted_var_stat([1.0, 1.0, 2.0_f64.powi(600)].into_iter(), 1.0, 3, Some(1.0)),
             ind::stddev(&[1.0, 1.0, 2.0_f64.powi(600)], 3, 1.0, 0)[2]
         );
         assert_eq!(
-            crate::range::amortized::window_shifted_mean_std([1.0, 1.0, 2.0_f64.powi(600)].into_iter(), 1.0, 3, 0).1,
+            volas_numeric::window::window_shifted_mean_std([1.0, 1.0, 2.0_f64.powi(600)].into_iter(), 1.0, 3, 0).1,
             crate::raw::kernels::rolling_std(&[1.0, 1.0, 2.0_f64.powi(600)], 3, 0, 0)[2]
         );
         assert_eq!(
-            crate::range::amortized::correl_window_recover(&[0.0, 0.0, 0.0], &[1.0, 2.0, 3.0], (0.0, 1.0)),
+            volas_numeric::window::correl_window_recover(&[0.0, 0.0, 0.0], &[1.0, 2.0, 3.0], (0.0, 1.0)),
             0.0
         );
         assert_eq!(
-            crate::range::amortized::correl_window_recover(&[1e200, 1e200, 1e200], &[1e200, 2e200, 3e200], (1e200, 1e200)),
+            volas_numeric::window::correl_window_recover(&[1e200, 1e200, 1e200], &[1e200, 2e200, 3e200], (1e200, 1e200)),
             0.0
         );
         assert_eq!(
-            crate::range::amortized::correl_window_recover(&[1e200, 1e200, 1e200], &[1e-200, 1e200, 2e200], (1e200, 1e-200)),
+            volas_numeric::window::correl_window_recover(&[1e200, 1e200, 1e200], &[1e-200, 1e200, 2e200], (1e200, 1e-200)),
             0.0
         );
     }
@@ -830,3 +830,6 @@ mod tests {
         }
     }
 }
+
+#[path = "window_regressions.rs"]
+mod window_regressions;

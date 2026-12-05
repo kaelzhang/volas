@@ -9,7 +9,7 @@
 // evaluation order — sums, ratios and the ADX average alike — so finite values agree to
 // the last bit at ordinary magnitudes. Finite-input overflow is carried in a wider scale.
 // TA-Lib's zero guards (`TA_IS_ZERO`, |x| < 1e-14) hold too — on the TR sum relative to
-// the bar's price level below 1 ([`crate::range::negligible`]): ±DI is 0 on a ~0 TR sum;
+// the bar's price level below 1 ([`volas_numeric::algebra::negligible`]): ±DI is 0 on a ~0 TR sum;
 // DX keeps its previous value on a ~0 TR sum or a ~0 DI sum, and ADX leaves its average
 // untouched there. Every sum steps with Wilder's running sum ([`smoothing::wilder_sum`]);
 // ADX averages DX with Wilder's average ([`smoothing::Wilder`]) — TA-Lib's arithmetic,
@@ -152,13 +152,13 @@ pub fn minus_dm_with(high: &[f64], low: &[f64], period: usize, bounded: bool) ->
 
 /// `100·(dm_sm/tr_sm)` (TA-Lib's order) with its ~0-TR guard, TA-Lib's own at the bar's
 /// `level` (its high) of magnitude 1 or more and scaled with it below
-/// ([`crate::range::negligible`]) — one row's ±DI, the one owner of that
+/// ([`volas_numeric::algebra::negligible`]) — one row's ±DI, the one owner of that
 /// rule for the full computation and the resumes. At period 1, TA-Lib publishes zero
 /// without reading TR when there is no directional movement. Keep that branch before
 /// division too: an arithmetic NaN TR must not turn an absent movement into NaN.
 #[inline]
 pub(super) fn di_val(dm_sm: f64, tr_sm: f64, period: usize, level: f64) -> f64 {
-    if (period == 1 && dm_sm == 0.0) || crate::range::negligible(tr_sm, level) {
+    if (period == 1 && dm_sm == 0.0) || volas_numeric::algebra::negligible(tr_sm, level) {
         0.0
     } else {
         volas_numeric::algebra::ratio_product(dm_sm, tr_sm, 100.0)
@@ -172,7 +172,7 @@ pub(super) fn di_val(dm_sm: f64, tr_sm: f64, period: usize, level: f64) -> f64 {
 /// resumes.
 #[inline]
 pub(super) fn dx_val(sp: f64, sm: f64, st: f64, level: f64) -> Option<f64> {
-    if crate::range::negligible(st, level) {
+    if volas_numeric::algebra::negligible(st, level) {
         return None;
     }
     let minus_di = 100.0 * (sm / st);
@@ -522,7 +522,7 @@ mod tests {
     fn di_dx_zero_divisor_guards() {
         let p = 14usize;
 
-        // Flat series (constant high == low == close): smoothed TR ~ 0, so di_val (:355)
+        // FlatRun series (constant high == low == close): smoothed TR ~ 0, so di_val (:355)
         // and dx_val's outer guard (:427) both return 0 on resume.
         let flat = vec![50.0; 40];
         let from = 20usize;

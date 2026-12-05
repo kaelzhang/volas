@@ -28,7 +28,7 @@ pub fn emv_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[f64], volum
     };
     let mut out = kernels::sma_internal_pass(&terms, n, origin, states);
     if !finite && n != 0 {
-        crate::range::settle(&mut out, n - 1, |row| emv_window_wide(high, low, volume, row, n));
+        volas_numeric::algebra::settle(&mut out, n - 1, |row| emv_window_wide(high, low, volume, row, n));
     }
     out
 }
@@ -45,7 +45,7 @@ fn emv_bounded_terms(high: &[f64], low: &[f64], volume: &[f64]) -> (Vec<f64>, bo
     let volume = &volume[..len];
     let mut previous = two_sum(high[0], low[0]);
     let mut witness = crate::missing::Finiteness::default();
-    let out = crate::range::compose_rows(len, 1, |i| {
+    let out = volas_numeric::algebra::compose_rows(len, 1, |i| {
         let current = two_sum(high[i], low[i]);
         let distance = midpoint_diff_from_pairs::<true>(current, previous, high[i], low[i], high[i - 1], low[i - 1]);
         let ratio = (volume[i] / VOLUME_SCALE) / (high[i] - low[i]);
@@ -61,7 +61,7 @@ fn emv_bounded_terms(high: &[f64], low: &[f64], volume: &[f64]) -> (Vec<f64>, bo
 #[inline(never)]
 fn emv_terms_with_recovery(high: &[f64], low: &[f64], volume: &[f64]) -> (Vec<f64>, bool) {
     let mut witness = crate::missing::Finiteness::default();
-    let terms = crate::range::compose_rows(high.len(), 1, |i| {
+    let terms = volas_numeric::algebra::compose_rows(high.len(), 1, |i| {
         let value = emv_term(high, low, volume, i);
         witness.record(value);
         value

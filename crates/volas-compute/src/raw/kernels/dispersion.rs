@@ -1,9 +1,9 @@
 //! Rolling dispersion: sliding standard deviation, alone and fused with the mean
 //! (Bollinger bands / bandwidth need both).
 
-use volas_numeric::exact::{spread, Anchors, Csum};
+use volas_numeric::exact::{shifted_terms, spread, Anchors, Csum};
 use crate::guard::Slide;
-use crate::range::Flat;
+use volas_numeric::window::FlatRun;
 
 /// Rolling standard deviation with `ddof` degrees of freedom; row 0 is at absolute
 /// position `origin` (see [`volas_numeric::exact`]).
@@ -18,21 +18,14 @@ pub fn rolling_std(data: &[f64], period: usize, ddof: usize, origin: usize) -> V
     rolling_dispersion_pass(data, period, ddof, origin, &mut (), |_, std| std)
 }
 
-/// The terms of a window's `[Σx, Σ(x − k)²]` for the row value `x` under the shift `k`.
-#[inline(always)]
-pub(crate) fn shifted_terms(x: f64, k: f64) -> [f64; 2] {
-    let d = x - k;
-    [x, d * d]
-}
-
 /// The mean and standard deviation of a window of `p` rows from its exact sums
 /// `[Σx, Σ(x − k)²]` ([`shifted_terms`]) where the centred sum of squares is in the
-/// trusted range ([`crate::range`] — the sums are then finite, and so is the mean), else
+/// trusted range ([`volas_numeric::window`] — the sums are then finite, and so is the mean), else
 /// whatever `doubt` settles `(mean, centred sum)` as.
 #[inline(always)]
 pub(crate) fn mean_std_of_sums([sum, sq]: &[Csum; 2], k: f64, p: f64, denom: f64, doubt: impl FnOnce(f64, f64) -> (f64, f64)) -> (f64, f64) {
     let (mean, c) = spread(p, sum, k, sq);
-    if crate::range::trusted(c) { (mean, (c / denom).sqrt()) } else { doubt(mean, c) }
+    if volas_numeric::ieee::trusted(c) { (mean, (c / denom).sqrt()) } else { doubt(mean, c) }
 }
 
 /// The IEEE reading of sums outside the trusted range: a flat window's zero deviation;
@@ -67,7 +60,7 @@ pub(crate) struct Doubted<'a, F> {
     pub(crate) period: usize,
     pub(crate) k: f64,
     pub(crate) denom: f64,
-    pub(crate) run: &'a mut Flat,
+    pub(crate) run: &'a mut FlatRun,
 }
 
 impl<F: Fn(usize) -> f64> Doubted<'_, F> {
@@ -78,12 +71,12 @@ impl<F: Fn(usize) -> f64> Doubted<'_, F> {
     pub(crate) fn mean_std(self, sum: &Csum, mean: f64, c: f64) -> (f64, f64) {
         let Doubted { term, i, period, k, denom, run } = self;
         let p = period as f64;
-        if c.is_finite() && crate::range::constant(k, || run.equal(i, period, k, &term)) {
+        if c.is_finite() && volas_numeric::window::constant(k, || run.equal(i, period, k, &term)) {
             return mean_std_as_read(sum, mean, c, p, denom);
         }
         let ddof = period - denom as usize;
         let rows = (i + 1 - period..=i).map(&term);
-        crate::range::amortized::window_shifted_mean_std(rows, k, period, ddof)
+        volas_numeric::window::window_shifted_mean_std(rows, k, period, ddof)
     }
 }
 
@@ -139,7 +132,7 @@ fn rolling_mean_std_each(data: &[f64], period: usize, ddof: usize, origin: usize
         let mut anchors = Anchors::from(origin, period);
         let mut k = src[0];
         let mut clean = true;
-        // whether every shift so far was at an ordinary level (see `crate::range`)
+        // whether every shift so far was at an ordinary level (see `volas_numeric::window`)
         let mut level = true;
         {
             for i in 0..n {
@@ -156,7 +149,7 @@ fn rolling_mean_std_each(data: &[f64], period: usize, ddof: usize, origin: usize
                     }
                 }
                 if anchor || (i + 1 >= period && !sums.iter().all(Csum::is_exact)) {
-                    level &= crate::range::level(k);
+                    level &= volas_numeric::ieee::level(k);
                     clean &= sums.iter().all(|s| s.value().is_finite());
                     if clean {
                         let rows = &src[(i + 1).saturating_sub(period)..=i];
@@ -177,7 +170,7 @@ fn rolling_mean_std_each(data: &[f64], period: usize, ddof: usize, origin: usize
                 states.record(i, n, |out| Slide::append_components(out, sums, 0, origin + i + 1));
             }
         }
-        if clean && sums.iter().all(|s| s.value().is_finite()) && (level || crate::range::ordinary(src)) {
+        if clean && sums.iter().all(|s| s.value().is_finite()) && (level || volas_numeric::ieee::slice_is_ordinary(src)) {
             return;
         }
     }
@@ -199,13 +192,13 @@ fn rolling_mean_std_careful(
     let n = data.len();
     let p = period as f64;
     let denom = (period - ddof) as f64;
-    let mut shifted = crate::range::amortized::AmortizedShiftedSums::<2>::default();
+    let mut shifted = volas_numeric::window::SlidingShiftedSums::<2>::default();
     let mut anchors = Anchors::from(origin, period);
     let mut k = data[0];
     let mut bad = 0usize;
     let (mut nan_cnt, mut pos_inf, mut neg_inf) = (0usize, 0usize, 0usize);
-    let mut run = Flat::default();
-    let mut amort = crate::range::amortized::AmortizedShiftedVariance::default();
+    let mut run = FlatRun::default();
+    let mut amort = volas_numeric::window::SlidingShiftedVariance::default();
     let mut amort_active = false;
     let row = |j: usize| data[j];
     for i in 0..n {
@@ -252,11 +245,11 @@ fn rolling_mean_std_careful(
             (!crate::missing::is_missing(v)).then(|| shifted_terms(v, k))
         });
         if amort_active && full && bad == 0 {
-            amort.step(i, period, n, k, &row);
+            amort.step(i, period, k, &row);
         }
         let mut recover = || {
             if !amort_active {
-                amort.step(i, period, n, k, &row);
+                amort.step(i, period, k, &row);
                 amort_active = true;
             }
             amort.read_mean_std(period, ddof)
@@ -274,9 +267,9 @@ fn rolling_mean_std_careful(
             (bad_mean, f64::NAN)
         } else if let Some(sums) = cur_sums {
             let (mean, c) = spread(p, &sums[0], k, &sums[1]);
-            if crate::range::trusted(c) {
+            if volas_numeric::ieee::trusted(c) {
                 (mean, (c / denom).sqrt())
-            } else if c.is_finite() && crate::range::constant(k, || run.equal(i, period, k, row)) {
+            } else if c.is_finite() && volas_numeric::window::constant(k, || run.equal(i, period, k, row)) {
                 mean_std_as_read(&sums[0], mean, c, p, denom)
             } else {
                 recover()

@@ -12,5 +12,6 @@ pub mod moments;
 pub mod quotient;
 pub mod scale;
 pub mod wide;
+pub mod window;
 
 mod partials;

@@ -1,16 +1,16 @@
 //! Amortized segment recovery for two-series rolling statistics (`correl`, `beta`).
 
-use std::collections::VecDeque;
 
 use super::{
-    AmortizedShiftedSums, ExpWindow, QUAD_SPAN, ScaleChoice, charge, fits_scale, pick_scale,
-    segment_end, value_exponent,
+    SlidingShiftedSums, ExpWindow, QUAD_SPAN, ScaleChoice, charge, charge_statistic, fits_scale, pick_scale,
+    segment_end, unbiased_exponent,
 };
-use volas_numeric::exact::{Csum, centred};
-use volas_numeric::ieee::two_prod;
-use volas_numeric::ieee::shift;
-use volas_numeric::quotient::{CenteredQuotientSums, Quotient};
-use volas_numeric::wide::{Wide, WideSum};
+use crate::exact::{Csum, centred};
+use crate::moments;
+use crate::ieee::two_prod;
+use crate::ieee::shift;
+use crate::quotient::{CenteredQuotientSums, Quotient};
+use crate::wide::{Wide, WideSum};
 
 /// Window exponent span below which `correl` preserves the ordinary shifted-sum
 /// rounding; segments allow up to `CORREL_SEG_SPAN` (100 bits of headroom) so
@@ -36,8 +36,25 @@ fn correl_read_shifted(s: &[Csum; 5], (kx, ky): (f64, f64), p: f64) -> Option<f6
     (value.abs() > f64::EPSILON).then_some(value)
 }
 
+#[derive(Clone, Copy)]
+pub enum PairStatistic {
+    Covariance(usize),
+    Correlation,
+}
+
+impl PairStatistic {
+    pub fn minimum(self, minimum: usize) -> usize {
+        match self {
+            Self::Covariance(ddof) => minimum.max(ddof.saturating_add(1)),
+            Self::Correlation => minimum.max(2),
+        }
+    }
+}
+
+/// Removable, compressed sums and products for finite pairs.
 #[derive(Default)]
-struct WideCorrel {
+pub struct SlidingPairSums {
+    n: usize,
     sx: WideSum,
     sy: WideSum,
     sxx: WideSum,
@@ -45,31 +62,91 @@ struct WideCorrel {
     sxy: WideSum,
 }
 
-impl WideCorrel {
+impl SlidingPairSums {
     fn from_window(x: &[f64], y: &[f64], start: usize, end_inclusive: usize) -> Self {
         let mut wc = Self::default();
         charge(end_inclusive + 1 - start);
         for j in start..=end_inclusive {
-            if !crate::missing::is_missing(x[j]) && !crate::missing::is_missing(y[j]) {
-                wc.add_pair(x[j], y[j], true);
-            }
+            wc.update((x[j], y[j]), true, true);
         }
         wc.compress();
         wc
     }
 
     #[inline]
-    fn add_pair(&mut self, xv: f64, yv: f64, enter: bool) {
-        let sx = Wide::of(if enter { xv } else { -xv });
-        let sy = Wide::of(if enter { yv } else { -yv });
-        let wx = Wide::of(xv);
-        let wy = Wide::of(yv);
-        self.sx.add_bounded(sx);
-        self.sy.add_bounded(sy);
-        self.sxx.add_float_product_bounded(sx, wx);
-        self.syy.add_float_product_bounded(sy, wy);
-        self.sxy.add_float_product_bounded(sx, wy);
+    pub fn update(&mut self, row: (f64, f64), enter: bool, correlation: bool) {
+        charge_statistic(1);
+        if !row.0.is_finite() || !row.1.is_finite() {
+            return;
+        }
+        let (x, y) = row;
+        self.n = if enter { self.n + 1 } else { self.n - 1 };
+        let signed_x = Wide::of(if enter { x } else { -x });
+        let signed_y = Wide::of(if enter { y } else { -y });
+        self.sx.add_bounded(signed_x);
+        self.sy.add_bounded(signed_y);
+        self.sxy.add_float_product_bounded(signed_x, Wide::of(y));
+        if correlation {
+            self.sxx.add_float_product_bounded(signed_x, Wide::of(x));
+            self.syy.add_float_product_bounded(signed_y, Wide::of(y));
+        }
     }
+
+    pub fn read(&self, statistic: PairStatistic) -> f64 {
+        charge_statistic(
+            self.sx.word_count() * self.sy.word_count() * self.sxy.word_count().max(1),
+        );
+        let xy = self.sxy.comoment(&self.sx, &self.sy, self.n);
+        match statistic {
+            PairStatistic::Covariance(ddof) => {
+                let dof = self.n - ddof;
+                moments::covariance_from(xy.value(), dof, xy.is_zero(), || {
+                    (xy / Wide::of(dof as f64)).value()
+                })
+            }
+            PairStatistic::Correlation => {
+                        charge_statistic(
+                    self.sx.word_count() * self.sx.word_count() * self.sxx.word_count().max(1)
+                        + self.sy.word_count() * self.sy.word_count() * self.syy.word_count().max(1),
+                );
+                let xx = self.sxx.comoment(&self.sx, &self.sx, self.n);
+                let yy = self.syy.comoment(&self.sy, &self.sy, self.n);
+                if xx.is_zero() || yy.is_zero() {
+                    return f64::NAN;
+                }
+                // Use the same native formula at independent binary units
+                // for x and y, before resorting to the retained exponents.
+                let (x, x_exp) = xx.parts();
+                let (y, y_exp) = yy.parts();
+                let (x_scale, y_scale) = (x_exp.div_euclid(2), y_exp.div_euclid(2));
+                let sums = [
+                    if x_exp & 1 == 0 { x } else { x * 2.0 },
+                    if y_exp & 1 == 0 { y } else { y * 2.0 },
+                    xy.at(x_scale + y_scale),
+                ];
+                moments::correlation_from(sums, xy.is_zero(), || {
+                    moments::correlation_wide([xx, yy, xy])
+                })
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn can_slide(&self) -> bool {
+        // Degree-2 centering forms x·y: with |x|, |y| <= 4, every product
+        // expansion stays within 4·4 = 16 = INLINE_WORDS terms.
+        const FIRST_WORD_LIMIT: usize = 4;
+        self.sx.word_count().max(self.sy.word_count()) <= FIRST_WORD_LIMIT
+            && self
+                .sxy
+                .word_count()
+                .max(self.sxx.word_count())
+                .max(self.syy.word_count())
+                <= WideSum::INLINE_WORDS
+    }
+
+    /// Number of finite pairs in the current window.
+    pub fn count(&self) -> usize { self.n }
 
     fn compress(&mut self) {
         self.sx.compress();
@@ -79,7 +156,7 @@ impl WideCorrel {
         self.sxy.compress();
     }
 
-    fn read(&self, p: f64) -> f64 {
+    fn correlation_with_divisor(&self, p: f64) -> f64 {
         let xx = self.sxx.comoment_wide_bounded(&self.sx, &self.sx, p);
         let yy = self.syy.comoment_wide_bounded(&self.sy, &self.sy, p);
         if xx.parts().0 <= 0.0 || yy.parts().0 <= 0.0 {
@@ -91,15 +168,15 @@ impl WideCorrel {
 }
 
 /// Single-window `correl` recovery using the exact same `CORREL_WIN_SPAN` rule as
-/// [`AmortizedCorrel`], so `correl_step` and batch `correl` agree bit for bit.
+/// [`SlidingCorrel`], so `correl_step` and batch `correl` agree bit for bit.
 #[cold]
 #[inline(never)]
-pub(crate) fn correl_window_recover(x: &[f64], y: &[f64], k: (f64, f64)) -> f64 {
+pub fn correl_window_recover(x: &[f64], y: &[f64], k: (f64, f64)) -> f64 {
     let n = x.len();
     let span = |rows: &[f64]| -> Option<(i32, i32)> {
         let (mut lo, mut hi) = (i32::MAX, i32::MIN);
         for &v in rows {
-            if let Some(e) = value_exponent(v) {
+            if let Some(e) = unbiased_exponent(v) {
                 lo = lo.min(e);
                 hi = hi.max(e);
             }
@@ -125,7 +202,7 @@ pub(crate) fn correl_window_recover(x: &[f64], y: &[f64], k: (f64, f64)) -> f64 
             }
         }
     }
-    WideCorrel::from_window(x, y, 0, n - 1).read(p)
+    SlidingPairSums::from_window(x, y, 0, n - 1).correlation_with_divisor(p)
 }
 
 enum CorrelMode {
@@ -133,14 +210,14 @@ enum CorrelMode {
         ex: i32,
         ey: i32,
         k: (f64, f64),
-        shifted: Box<AmortizedShiftedSums<5>>,
-        wide: Option<Box<WideCorrel>>,
+        shifted: Box<SlidingShiftedSums<5>>,
+        wide: Option<Box<SlidingPairSums>>,
     },
-    Wide(Box<WideCorrel>),
+    Wide(Box<SlidingPairSums>),
 }
 
 /// Amortized O(n) recovery for rolling Pearson correlation (`correl`).
-pub(crate) struct AmortizedCorrel {
+pub struct SlidingCorrel {
     mode: CorrelMode,
     exps_x: ExpWindow,
     exps_y: ExpWindow,
@@ -148,7 +225,7 @@ pub(crate) struct AmortizedCorrel {
     seg_end: usize,
 }
 
-impl Default for AmortizedCorrel {
+impl Default for SlidingCorrel {
     fn default() -> Self {
         Self {
             mode: CorrelMode::Scaled {
@@ -166,8 +243,8 @@ impl Default for AmortizedCorrel {
     }
 }
 
-impl AmortizedCorrel {
-    pub(crate) fn step(
+impl SlidingCorrel {
+    pub fn step(
         &mut self,
         i: usize,
         period: usize,
@@ -175,7 +252,25 @@ impl AmortizedCorrel {
         y: &[f64],
         k: (f64, f64),
     ) -> f64 {
-        let p = period as f64;
+        if self.next_row < i && i - self.next_row < period {
+            for row in self.next_row..i {
+                self.advance(row, period, x, y, k);
+            }
+        }
+        if self.next_row != i + 1 {
+            self.advance(i, period, x, y, k);
+        }
+        self.read_current(i, period, x, y, period as f64)
+    }
+
+    /// Maintain a previously activated recovery through an ordinary clean row.
+    pub fn advance_passthrough(&mut self, i: usize, period: usize, x: &[f64], y: &[f64], k: (f64, f64)) {
+        if self.next_row == i {
+            self.advance(i, period, x, y, k);
+        }
+    }
+
+    fn advance(&mut self, i: usize, period: usize, x: &[f64], y: &[f64], k: (f64, f64)) {
         if self.next_row == i && i < self.seg_end {
             self.slide_one(i, period, x, y, k);
         } else if self.next_row == i && i >= self.seg_end {
@@ -199,7 +294,6 @@ impl AmortizedCorrel {
         } else {
             self.rebuild(i, period, x, y, k);
         }
-        self.read_current(i, period, x, y, p)
     }
 
     fn slide_one(&mut self, i: usize, period: usize, x: &[f64], y: &[f64], k: (f64, f64)) {
@@ -225,8 +319,8 @@ impl AmortizedCorrel {
                     Some(correl_terms(shift(x[j], -ex_v), shift(y[j], -ey_v), ks))
                 });
                 if let Some(wc) = wide {
-                    wc.add_pair(x[i - period], y[i - period], false);
-                    wc.add_pair(x[i], y[i], true);
+                    wc.update((x[i - period], y[i - period]), false, true);
+                    wc.update((x[i], y[i]), true, true);
                 }
             }
             CorrelMode::Wide(wc) => {
@@ -237,8 +331,8 @@ impl AmortizedCorrel {
                     return;
                 }
                 charge(1);
-                wc.add_pair(x[i - period], y[i - period], false);
-                wc.add_pair(x[i], y[i], true);
+                wc.update((x[i - period], y[i - period]), false, true);
+                wc.update((x[i], y[i]), true, true);
             }
         }
         self.next_row = i + 1;
@@ -269,12 +363,12 @@ impl AmortizedCorrel {
                 let mut n_xhi = xhi;
                 let mut n_ylo = ylo;
                 let mut n_yhi = yhi;
-                if !crate::missing::is_missing(x[j]) && !crate::missing::is_missing(y[j]) {
-                    if let Some(e) = value_exponent(x[j]) {
+                if x[j].is_finite() && y[j].is_finite() {
+                    if let Some(e) = unbiased_exponent(x[j]) {
                         n_xlo = n_xlo.min(e);
                         n_xhi = n_xhi.max(e);
                     }
-                    if let Some(e) = value_exponent(y[j]) {
+                    if let Some(e) = unbiased_exponent(y[j]) {
                         n_ylo = n_ylo.min(e);
                         n_yhi = n_yhi.max(e);
                     }
@@ -290,7 +384,7 @@ impl AmortizedCorrel {
             let ex = if xlo <= xhi { xhi } else { 0 };
             let ey = if ylo <= yhi { yhi } else { 0 };
             let ks = (shift(k.0, -ex), shift(k.1, -ey));
-            let mut shifted = Box::<AmortizedShiftedSums<5>>::default();
+            let mut shifted = Box::<SlidingShiftedSums<5>>::default();
             shifted.step(true, true, start..=i, None, None, |j| {
                 Some(correl_terms(shift(x[j], -ex), shift(y[j], -ey), ks))
             });
@@ -306,7 +400,7 @@ impl AmortizedCorrel {
     #[inline(never)]
     fn promote_wide(&mut self, i: usize, period: usize, x: &[f64], y: &[f64]) {
         let start = i + 1 - period;
-        let wc = WideCorrel::from_window(x, y, start, i);
+        let wc = SlidingPairSums::from_window(x, y, start, i);
         self.mode = CorrelMode::Wide(Box::new(wc));
         self.seg_end = segment_end(i, period, x.len());
         self.next_row = i + 1;
@@ -326,56 +420,18 @@ impl AmortizedCorrel {
                     }
                 }
                 let wc = wide.get_or_insert_with(|| {
-                    Box::new(WideCorrel::from_window(x, y, i + 1 - period, i))
+                    Box::new(SlidingPairSums::from_window(x, y, i + 1 - period, i))
                 });
-                wc.read(p)
+                wc.correlation_with_divisor(p)
             }
-            CorrelMode::Wide(wc) => wc.read(p),
+            CorrelMode::Wide(wc) => wc.correlation_with_divisor(p),
         }
     }
 }
 
-// --- AmortizedBeta + O(1) monotonic y_peak tracker ----------------------------
+// --- SlidingBeta + O(1) monotonic y_peak tracker ----------------------------
 
 /// O(1) amortized sliding maximum of `(ry - ky)^2` over the current anchor's window.
-#[derive(Default)]
-pub(crate) struct PeakWindow {
-    deque: VecDeque<(usize, f64)>,
-}
-
-impl PeakWindow {
-    pub(crate) fn rebuild(&mut self, start: usize, end_inclusive: usize, sq: impl Fn(usize) -> f64) {
-        self.deque.clear();
-        charge(end_inclusive + 1 - start);
-        for j in start..=end_inclusive {
-            self.push(j, sq(j));
-        }
-    }
-
-    #[inline]
-    pub(crate) fn advance(&mut self, j: usize, period: usize, sq: f64) {
-        let start = (j + 1).saturating_sub(period);
-        while self.deque.front().is_some_and(|&(idx, _)| idx < start) {
-            self.deque.pop_front();
-        }
-        self.push(j, sq);
-    }
-
-    #[inline]
-    fn push(&mut self, j: usize, sq: f64) {
-        let sq = if sq.is_nan() { f64::INFINITY } else { sq };
-        while self.deque.back().is_some_and(|&(_, back)| back <= sq) {
-            self.deque.pop_back();
-        }
-        self.deque.push_back((j, sq));
-    }
-
-    #[inline]
-    pub(crate) fn peak(&self) -> f64 {
-        self.deque.front().map_or(0.0, |&(_, v)| v)
-    }
-}
-
 enum BetaMode {
     Scaled { ex: i32, ey: i32, sums: [Csum; 6] },
     Wide(Box<CenteredQuotientSums>),
@@ -401,13 +457,13 @@ fn csum_pair_to_wide(s: Csum, exp: i32) -> WideSum {
 }
 
 /// Amortized O(n) recovery for rolling `beta` over return indices `j`.
-pub(crate) struct AmortizedBeta {
+pub struct SlidingBeta {
     mode: BetaMode,
     next_j: usize,
     seg_end: usize,
 }
 
-impl Default for AmortizedBeta {
+impl Default for SlidingBeta {
     fn default() -> Self {
         Self {
             mode: BetaMode::Scaled { ex: 0, ey: 0, sums: [Csum::default(); 6] },
@@ -417,10 +473,10 @@ impl Default for AmortizedBeta {
     }
 }
 
-impl AmortizedBeta {
+impl SlidingBeta {
     /// Ensure recovery state covers return window `[j + 1 - period ..= j]`
     /// and return `beta = cross / variance` (bit-identical to `beta_recover`).
-    pub(crate) fn step(
+    pub fn step(
         &mut self,
         j: usize,
         period: usize,
@@ -428,6 +484,39 @@ impl AmortizedBeta {
         plain_return: &impl Fn(usize) -> (f64, f64, bool),
         wide_return: &impl Fn(usize) -> (Quotient, Quotient),
     ) -> f64 {
+        if self.next_j < j && j - self.next_j < period {
+            for row in self.next_j..j {
+                self.advance(row, period, n_returns, plain_return, wide_return);
+            }
+        }
+        if self.next_j != j + 1 {
+            self.advance(j, period, n_returns, plain_return, wide_return);
+        }
+        self.read(j, period, wide_return)
+    }
+
+    /// Maintain a previously activated recovery through an ordinary clean row.
+    pub fn advance_passthrough(
+        &mut self,
+        j: usize,
+        period: usize,
+        n_returns: usize,
+        plain_return: &impl Fn(usize) -> (f64, f64, bool),
+        wide_return: &impl Fn(usize) -> (Quotient, Quotient),
+    ) {
+        if self.next_j == j {
+            self.advance(j, period, n_returns, plain_return, wide_return);
+        }
+    }
+
+    fn advance(
+        &mut self,
+        j: usize,
+        period: usize,
+        n_returns: usize,
+        plain_return: &impl Fn(usize) -> (f64, f64, bool),
+        wide_return: &impl Fn(usize) -> (Quotient, Quotient),
+    ) {
         if self.next_j == j && j < self.seg_end {
             self.slide_one(j, period, n_returns, plain_return, wide_return);
         } else if self.next_j == j && j >= self.seg_end {
@@ -448,7 +537,6 @@ impl AmortizedBeta {
         } else {
             self.rebuild(j, period, n_returns, plain_return, wide_return);
         }
-        self.read(j, period, wide_return)
     }
 
     fn fits_returns(

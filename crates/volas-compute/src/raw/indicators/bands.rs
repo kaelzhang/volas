@@ -87,7 +87,7 @@ fn accbands_raw<const BOUNDED: bool>(high: &[f64], low: &[f64], upper: bool) -> 
 
 #[inline(always)]
 fn accband_base_factor<const BOUNDED: bool>(high: f64, low: f64, upper: bool) -> (f64, f64) {
-    let [h, l] = if BOUNDED { [high, low] } else { crate::range::fitted::<2, _>([high, low]) };
+    let [h, l] = if BOUNDED { [high, low] } else { volas_numeric::algebra::fitted::<2, _>([high, low]) };
     let sum = h + l;
     let factor = if BOUNDED {
         if sum == 0.0 { 0.0 } else { 4.0 * (h - l) / sum }
@@ -131,7 +131,7 @@ pub fn accbands_band_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], 
     };
     let mut out = kernels::sma_internal_pass(&raw, period, origin, states);
     if !finite {
-        crate::range::repair_wide_means(&mut out, period, |i| accband_wide(high[i], low[i], upper));
+        volas_numeric::window::repair_wide_means(&mut out, period, |i| accband_wide(high[i], low[i], upper));
     }
     out
 }

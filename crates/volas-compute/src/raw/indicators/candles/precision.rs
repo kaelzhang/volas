@@ -24,7 +24,7 @@ fn plain_candle_mean(s: Setting, bars: [&[f64]; 4], i: usize) -> f64 {
     let count = s.avg_period as f64;
     if terms.clone().all(f64::is_finite) {
         let sum = Csum::of(terms.clone());
-        crate::range::mean(&sum, count, || terms.map(|x| (1.0, x)))
+        volas_numeric::algebra::mean(&sum, count, || terms.map(|x| (1.0, x)))
     } else {
         terms.sum::<f64>() / count
     }

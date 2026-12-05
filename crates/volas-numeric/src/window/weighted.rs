@@ -1,8 +1,8 @@
-//! Amortized weighted sliding sums: [`AmortizedWma`] and [`AmortizedLinreg`].
+//! Amortized weighted sliding sums: [`SlidingWma`] and [`SlidingLinear`].
 
-use volas_numeric::exact::Csum;
-use volas_numeric::ieee::shift;
-use volas_numeric::wide::{Wide, WideSum};
+use crate::exact::Csum;
+use crate::ieee::shift;
+use crate::wide::{Wide, WideSum};
 
 use super::{
     LINEAR_SPAN, LsbExpWindow, ScaleChoice, charge, csum_from_scaled, csum_from_wide,
@@ -10,7 +10,7 @@ use super::{
     wide_mean_from_csum,
 };
 
-// --- AmortizedWma (raw::indicators::trend::ma::wma) ---------------------------
+// --- SlidingWma (raw::indicators::trend::ma::wma) ---------------------------
 
 enum WmaMode {
     Scaled { exp: i32, sum: Csum, wsum: Csum },
@@ -18,13 +18,13 @@ enum WmaMode {
 }
 
 /// Amortized O(n) sliding exact `(Σx, Σ(j+1)·x)` for WMA.
-pub(crate) struct AmortizedWma {
+pub struct SlidingWma {
     mode: WmaMode,
     next_row: usize,
     seg_end: usize,
 }
 
-impl Default for AmortizedWma {
+impl Default for SlidingWma {
     fn default() -> Self {
         Self {
             mode: WmaMode::Scaled { exp: 0, sum: Csum::default(), wsum: Csum::default() },
@@ -34,10 +34,10 @@ impl Default for AmortizedWma {
     }
 }
 
-impl AmortizedWma {
+impl SlidingWma {
     /// Advance to row `i`, sliding across gaps smaller than `period` so arbitrary
     /// sparse triggers remain amortized O(n).
-    pub(crate) fn advance(&mut self, i: usize, period: usize, data: &[f64]) {
+    pub fn advance(&mut self, i: usize, period: usize, data: &[f64]) {
         if self.next_row < i && i - self.next_row < period {
             for k in self.next_row..i {
                 self.step(k, period, data);
@@ -47,7 +47,7 @@ impl AmortizedWma {
     }
 
     /// Ensure the sliding WMA sums cover `[i + 1 - period ..= i]` (clean window).
-    pub(crate) fn step(&mut self, i: usize, period: usize, data: &[f64]) {
+    pub fn step(&mut self, i: usize, period: usize, data: &[f64]) {
         let n = data.len();
         let row = |j: usize| data[j];
         if self.next_row == i && i < self.seg_end {
@@ -77,8 +77,8 @@ impl AmortizedWma {
         let pf = period as f64;
         let entering = data[i];
         let leaving = data[i - period];
-        let has_in = !crate::missing::is_missing(entering);
-        let has_out = !crate::missing::is_missing(leaving);
+        let has_in = entering.is_finite();
+        let has_out = leaving.is_finite();
         match &mut self.mode {
             WmaMode::Scaled { exp, sum, wsum } => {
                 charge(1);
@@ -125,7 +125,7 @@ impl AmortizedWma {
             let (mut sum, mut wsum) = (Csum::default(), Csum::default());
             charge(period);
             for (offset, &x) in data[start..=i].iter().enumerate() {
-                if !crate::missing::is_missing(x) {
+                if x.is_finite() {
                     let s = shift(x, -exp);
                     sum.add(s);
                     wsum.add_prod(s, (offset + 1) as f64);
@@ -148,7 +148,7 @@ impl AmortizedWma {
         let (mut sum, mut wsum) = (WideSum::default(), WideSum::default());
         charge(period);
         for (offset, &x) in data[start..=i].iter().enumerate() {
-            if !crate::missing::is_missing(x) {
+            if x.is_finite() {
                 let w = Wide::of(x);
                 sum.add_bounded(w);
                 wsum.add_float_product_bounded(w, Wide::of((offset + 1) as f64));
@@ -161,7 +161,7 @@ impl AmortizedWma {
         self.next_row = i + 1;
     }
 
-    pub(crate) fn mean(&self, denom: f64) -> f64 {
+    pub fn mean(&self, denom: f64) -> f64 {
         match &self.mode {
             WmaMode::Scaled { exp, wsum, .. } => exact_mean_from_csum(*wsum, *exp, denom),
             WmaMode::Wide { wsum, .. } => wsum.divided_by_wide(Wide::of(denom)),
@@ -169,14 +169,14 @@ impl AmortizedWma {
     }
 
     /// Exact 53-bit `Wide` weighted mean of the current window divided by `denom`.
-    pub(crate) fn wide_mean(&self, denom: f64) -> Wide {
+    pub fn wide_mean(&self, denom: f64) -> Wide {
         match &self.mode {
             WmaMode::Scaled { exp, wsum, .. } => wide_mean_from_csum(*wsum, *exp, denom),
             WmaMode::Wide { wsum, .. } => wsum.mean_by(denom),
         }
     }
 
-    pub(crate) fn csum_states(&self) -> (Csum, Csum) {
+    pub fn csum_states(&self) -> (Csum, Csum) {
         match &self.mode {
             WmaMode::Scaled { exp, sum, wsum } => {
                 (csum_from_scaled(*sum, *exp), csum_from_scaled(*wsum, *exp))
@@ -186,7 +186,7 @@ impl AmortizedWma {
     }
 }
 
-// --- AmortizedLinreg (raw::indicators::statistic::linreg) ---------------------
+// --- SlidingLinear (raw::indicators::statistic::linreg) ---------------------
 
 enum LinregMode {
     Scaled { exp: i32, sum_y: Csum, sum_xy: Csum },
@@ -194,14 +194,14 @@ enum LinregMode {
 }
 
 /// Amortized O(n) sliding exact `(Σy, Σ age·y)` for the linear-regression family.
-pub(crate) struct AmortizedLinreg {
+pub struct SlidingLinear {
     mode: LinregMode,
     bounds: LsbExpWindow,
     next_row: usize,
     seg_end: usize,
 }
 
-impl Default for AmortizedLinreg {
+impl Default for SlidingLinear {
     fn default() -> Self {
         Self {
             mode: LinregMode::Scaled { exp: 0, sum_y: Csum::default(), sum_xy: Csum::default() },
@@ -212,8 +212,8 @@ impl Default for AmortizedLinreg {
     }
 }
 
-impl AmortizedLinreg {
-    pub(crate) fn step(&mut self, i: usize, period: usize, data: &[f64]) {
+impl SlidingLinear {
+    pub fn step(&mut self, i: usize, period: usize, data: &[f64]) {
         let n = data.len();
         let row = |j: usize| data[j];
         if self.next_row == i && i < self.seg_end {
@@ -243,8 +243,8 @@ impl AmortizedLinreg {
         let p = period as f64;
         let entering = data[i];
         let leaving = data[i - period];
-        let has_in = !crate::missing::is_missing(entering);
-        let has_out = !crate::missing::is_missing(leaving);
+        let has_in = entering.is_finite();
+        let has_out = leaving.is_finite();
         self.bounds.advance(i, period, if has_in { entering } else { 0.0 });
         match &mut self.mode {
             LinregMode::Scaled { exp, sum_y, sum_xy } => {
@@ -293,7 +293,7 @@ impl AmortizedLinreg {
             let (mut sum_y, mut sum_xy) = (Csum::default(), Csum::default());
             charge(period);
             for (j, &y) in data[start..=i].iter().enumerate() {
-                if !crate::missing::is_missing(y) {
+                if y.is_finite() {
                     let s = shift(y, -exp);
                     sum_y.add(s);
                     sum_xy.add_prod((period - 1 - j) as f64, s);
@@ -316,7 +316,7 @@ impl AmortizedLinreg {
         let (mut sum_y, mut sum_xy) = (WideSum::default(), WideSum::default());
         charge(period);
         for (j, &y) in data[start..=i].iter().enumerate() {
-            if !crate::missing::is_missing(y) {
+            if y.is_finite() {
                 let w = Wide::of(y);
                 sum_y.add_bounded(w);
                 sum_xy.add_float_product_bounded(Wide::of((period - 1 - j) as f64), w);
@@ -329,31 +329,13 @@ impl AmortizedLinreg {
         self.next_row = i + 1;
     }
 
-    /// Read the recovered regression projection in O(1), sharing the single
-    /// lossless-scaling recovery criterion [`linreg_recover_read`] with `linreg_step`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn read(
-        &self,
-        period: usize,
-        k: f64,
-        is_angle: bool,
-        fit: impl FnOnce(f64, &Csum, &Csum) -> (f64, f64),
-        project: impl FnOnce(f64, f64) -> f64,
-        exact_line: LinregExactLine,
-    ) -> f64 {
-        linreg_recover_read(
-            lossless_scale_exp(self.bounds.bounds()),
-            k,
-            is_angle,
-            |s| self.scaled_sums_at(s),
-            fit,
-            project,
-            || self.exact_projection(period, exact_line),
-        )
+    /// Current lossless units for an ordinary linear projection.
+    pub fn scale_exponent(&self) -> Option<i32> {
+        lossless_scale_exp(self.bounds.bounds())
     }
 
     /// Re-express `(sum_y, sum_xy)` as `Csum`s at `2^win_exp` in O(1).
-    fn scaled_sums_at(&self, win_exp: i32) -> (Csum, Csum) {
+    pub fn scaled_sums_at(&self, win_exp: i32) -> (Csum, Csum) {
         match &self.mode {
             LinregMode::Scaled { exp, sum_y, sum_xy } => {
                 let d = *exp - win_exp;
@@ -376,9 +358,8 @@ impl AmortizedLinreg {
         }
     }
 
-    /// Exact O(1) projection from `(Σy, Σ age·y)` via the algebraic identity
-    /// `Σ (a + b·age)·y = a·Σy + b·Σ(age·y)`.
-    fn exact_projection(&self, period: usize, line: LinregExactLine) -> f64 {
+    /// Read the exact sums in their original units, borrowing existing expansions.
+    pub fn with_sums<T>(&self, read: impl FnOnce(&WideSum, &WideSum) -> T) -> T {
         match &self.mode {
             LinregMode::Scaled { exp, sum_y, sum_xy } => {
                 let (mut sy, mut sxy) = (WideSum::default(), WideSum::default());
@@ -392,15 +373,15 @@ impl AmortizedLinreg {
                 if xyl != 0.0 {
                     sxy.add(Wide::new(xyl, i64::from(*exp)));
                 }
-                linreg_exact_from_wide(&sy, &sxy, period, line)
+                read(&sy, &sxy)
             }
             LinregMode::Wide { sum_y, sum_xy } => {
-                linreg_exact_from_wide(sum_y, sum_xy, period, line)
+                read(sum_y, sum_xy)
             }
         }
     }
 
-    pub(crate) fn csum_states(&self) -> (Csum, Csum) {
+    pub fn csum_states(&self) -> (Csum, Csum) {
         match &self.mode {
             LinregMode::Scaled { exp, sum_y, sum_xy } => {
                 (csum_from_scaled(*sum_y, *exp), csum_from_scaled(*sum_xy, *exp))
@@ -410,104 +391,3 @@ impl AmortizedLinreg {
     }
 }
 
-/// Single recovery rule shared by batch [`AmortizedLinreg::read`] and single-window
-/// `linreg_recovery::read`: reuse ordinary scaled fit rounding when dividing every
-/// window row by `2^s` loses no input bits and the projection resolves above `EPSILON`;
-/// otherwise read the exact linear projection.
-pub(crate) fn linreg_recover_read(
-    scale_exp: Option<i32>,
-    k: f64,
-    is_angle: bool,
-    scaled_sums: impl FnOnce(i32) -> (Csum, Csum),
-    fit: impl FnOnce(f64, &Csum, &Csum) -> (f64, f64),
-    project: impl FnOnce(f64, f64) -> f64,
-    exact: impl FnOnce() -> f64,
-) -> f64 {
-    if let Some(s) = scale_exp {
-        let (sy, sxy) = scaled_sums(s);
-        let (m, b) = fit(shift(k, -s), &sy, &sxy);
-        if is_angle {
-            if m.abs() > f64::EPSILON {
-                return project(shift(m, s), shift(b, s));
-            }
-        } else {
-            let value = project(m, b);
-            if value.abs() > f64::EPSILON {
-                return shift(value, s);
-            }
-        }
-    }
-    exact()
-}
-
-/// Which linear-regression projection [`linreg_exact_from_wide`] computes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LinregExactLine {
-    Value,
-    Slope,
-    Intercept,
-    Angle,
-    Forecast,
-}
-
-/// Exact O(1) linear-regression projection from exact `(Σy, Σ age·y)` sums.
-/// Uses `u128`/`i128` split into `(hi, lo)` `f64`s for exact integer weights at any period.
-pub(crate) fn linreg_exact_from_wide(
-    sum_y: &WideSum,
-    sum_xy: &WideSum,
-    period: usize,
-    line: LinregExactLine,
-) -> f64 {
-    let n = period as f64;
-    let span = n - 1.0;
-    let square = span * (n + 1.0);
-    let denom = n * square;
-    let add_i128_scaled = |acc: &mut WideSum, src: &WideSum, coeff: i128| {
-        let hi = coeff as f64;
-        let lo = (coeff - hi as i128) as f64;
-        if hi != 0.0 {
-            acc.add_scaled_bounded(src, hi);
-        }
-        if lo != 0.0 {
-            acc.add_scaled_bounded(src, lo);
-        }
-    };
-    let q = period as i128;
-    let sp = q - 1;
-    let sq = sp * (q + 1);
-    match line {
-        LinregExactLine::Slope | LinregExactLine::Angle => {
-            // Σ 6·(2j - span)·y_j = 6·span·Σy - 12·Σ(age·y)
-            let mut num = WideSum::default();
-            add_i128_scaled(&mut num, sum_y, 6 * sp);
-            add_i128_scaled(&mut num, sum_xy, -12);
-            let slope = num.divided_by_wide(Wide::of(denom));
-            if line == LinregExactLine::Slope {
-                return slope;
-            }
-            let degrees = 180.0 / std::f64::consts::PI;
-            if slope.abs() < f64::MIN_POSITIVE {
-                num.divided_by_wide(Wide::of(denom / degrees))
-            } else {
-                slope.atan() * degrees
-            }
-        }
-        LinregExactLine::Value | LinregExactLine::Intercept | LinregExactLine::Forecast => {
-            let two_pos_minus_span: i128 = if line == LinregExactLine::Value {
-                sp
-            } else if line == LinregExactLine::Intercept {
-                -sp
-            } else {
-                q + 1
-            };
-            // weight(age) = square + 3·(2·pos - span)·(span - 2·age)
-            //             = (square + 3·(2·pos - span)·span) - 6·(2·pos - span)·age
-            let a = sq + 3 * two_pos_minus_span * sp;
-            let b = -6 * two_pos_minus_span;
-            let mut num = WideSum::default();
-            add_i128_scaled(&mut num, sum_y, a);
-            add_i128_scaled(&mut num, sum_xy, b);
-            num.divided_by_wide(Wide::of(denom))
-        }
-    }
-}

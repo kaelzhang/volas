@@ -307,21 +307,21 @@ fn wma_with[G: RowGuard, S: crate::pass::StateSink]::[G, S](data: &[f64], period
         return (Vec::new(), false);
     }
     let out = out.finish();
-    let finite = !unguarded || crate::range::finite_means(&out, period - 1);
+    let finite = !unguarded || crate::guard::finite_means(&out, period - 1);
     (out, finite)
 }
 }
 
 /// The weighted mean `Σw·x / denom` of a clean window from its exact weighted sum — or,
 /// where finite rows carried that sum past the `f64` range, from the window's own `rows`
-/// (oldest first, weight `1..`) scaled into it ([`crate::range::mean`]). The `fast` pass
+/// (oldest first, weight `1..`) scaled into it ([`volas_numeric::algebra::mean`]). The `fast` pass
 /// reads its sum as it is: a poisoned one is left to the careful pass.
 #[inline(always)]
 fn wma_mean(wsum: &Csum, denom: f64, fast: bool, rows: impl Iterator<Item = f64>) -> f64 {
     if fast {
         return wsum.mean(denom);
     }
-    crate::range::mean(wsum, denom, || rows.enumerate().map(|(j, x)| ((j + 1) as f64, x)))
+    volas_numeric::algebra::mean(wsum, denom, || rows.enumerate().map(|(j, x)| ((j + 1) as f64, x)))
 }
 
 /// The WMA sums `(Σx, Σw·x)` of one window, its rows oldest first (weight `1..`),
@@ -421,7 +421,7 @@ fn vwma_rows<const BANDED: bool>(close: &[f64], volume: &[f64], period: usize, o
     };
     for (i, (&c, &v)) in close[..period].iter().zip(&volume[..period]).enumerate() {
         let entering = c * v;
-        if !BANDED && crate::range::product_needs_recovery(entering, c, v) {
+        if !BANDED && volas_numeric::algebra::product_needs_recovery(entering, c, v) {
             return vwma_nonfinite(close, volume, period, origin, out, states);
         }
         pv.add(entering);
@@ -448,7 +448,7 @@ fn vwma_rows<const BANDED: bool>(close: &[f64], volume: &[f64], period: usize, o
             let entering = c * v;
             // Each term is admitted when it enters. Departures and re-anchoring
             // can form the same product without checking its lower bound again.
-            if !BANDED && crate::range::product_needs_recovery(entering, c, v) {
+            if !BANDED && volas_numeric::algebra::product_needs_recovery(entering, c, v) {
                 return vwma_nonfinite(close, volume, period, origin, out, states);
             }
             pv.add(entering);
@@ -472,7 +472,7 @@ fn vwma_rows<const BANDED: bool>(close: &[f64], volume: &[f64], period: usize, o
 
 #[inline(always)]
 fn vwma_terms(close: f64, volume: f64) -> [f64; 2] {
-    [crate::range::checked_product(close, volume), volume]
+    [volas_numeric::algebra::checked_product(close, volume), volume]
 }
 
 // Keep admission and window-local IEEE recovery out of the numerical loop's body.
@@ -546,10 +546,10 @@ pub fn swma_with(close: &[f64], bounded: bool) -> Vec<f64> {
 
 fn swma_series<const SMALL: bool>(close: &[f64], bounded: bool) -> Vec<f64> {
     let rows = |i: usize| [close[i - 3], close[i - 2], close[i - 1], close[i]];
-    crate::range::compose(close.len(), 3, bounded, |i| swma_mean::<SMALL>(rows(i)), |i| {
+    volas_numeric::algebra::compose(close.len(), 3, bounded, |i| swma_mean::<SMALL>(rows(i)), |i| {
         let window = rows(i);
         if window.iter().all(|x| x.is_finite()) {
-            crate::range::symmetric_four_mean_wide(window, swma_mean::<false>)
+            volas_numeric::algebra::symmetric_four_mean_wide(window, swma_mean::<false>)
         } else {
             f64::NAN
         }
@@ -558,9 +558,9 @@ fn swma_series<const SMALL: bool>(close: &[f64], bounded: bool) -> Vec<f64> {
 
 #[inline(always)]
 fn swma_mean<const SMALL: bool>(rows: [f64; 4]) -> f64 {
-    crate::range::symmetric_four_mean(rows, |[a, b, c, d]| {
+    volas_numeric::algebra::symmetric_four_mean(rows, |[a, b, c, d]| {
         let value = a / 6.0 + b * 2.0 / 6.0 + c * 2.0 / 6.0 + d / 6.0;
-        if SMALL && value.abs() < crate::range::WEIGHTED_FLOOR && rows.iter().any(|x| x.abs() < 6.0 * f64::MIN_POSITIVE && *x != 0.0) {
+        if SMALL && value.abs() < volas_numeric::algebra::WEIGHTED_FLOOR && rows.iter().any(|x| x.abs() < 6.0 * f64::MIN_POSITIVE && *x != 0.0) {
             swma_small(rows)
         } else { value }
     }, f64::is_finite)
@@ -586,7 +586,7 @@ fn bbi_of<const BOUNDED: bool>(m: [f64; 4]) -> f64 {
 #[cold]
 #[inline(never)]
 fn bbi_wide(means: [f64; 4], plain: impl Fn([f64; 4]) -> f64) -> f64 {
-    crate::range::fitted_value::<4, 4>(means, plain)
+    volas_numeric::algebra::fitted_value::<4, 4>(means, plain)
 }
 
 /// Bull and Bear Index (`mean of ma:a, ma:b, ma:c, ma:d`); row 0 at absolute position

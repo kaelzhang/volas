@@ -21,7 +21,7 @@ use engine::*;
 macro_rules! ht_pass {
     ($price:expr, $pass:ident($($arg:expr),*)) => {{
         let price: &[f64] = $price;
-        if crate::range::ordinary(price) {
+        if volas_numeric::ieee::slice_is_ordinary(price) {
             $pass::<false>(price $(, $arg)*)
         } else {
             $pass::<true>(price $(, $arg)*)
@@ -86,7 +86,7 @@ pub fn ht_phasor_line(price: &[f64], quadrature: bool) -> Vec<f64> {
     if price.len() <= LB_PERIOD {
         return vec![f64::NAN; price.len()];
     }
-    if crate::range::ordinary(price) {
+    if volas_numeric::ieee::slice_is_ordinary(price) {
         ht_phasor_line_as::<false>(price, quadrature)
     } else {
         ht_phasor_line_wide(price, quadrature)
@@ -233,7 +233,7 @@ pub fn mama_line(price: &[f64], fast_limit: f64, slow_limit: f64, want_fama: boo
 
 /// MAMA batch values and the same terminal state used by row continuation.
 pub fn mama_pass(price: &[f64], fast_limit: f64, slow_limit: f64, want_fama: bool, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
-    match (crate::range::ordinary(price), want_fama) {
+    match (volas_numeric::ieee::slice_is_ordinary(price), want_fama) {
         (true, false) => mama_pass_as::<false, false, _>(price, fast_limit, slow_limit, states),
         (true, true) => mama_pass_as::<false, true, _>(price, fast_limit, slow_limit, states),
         (false, false) => mama_pass_as::<true, false, _>(price, fast_limit, slow_limit, states),

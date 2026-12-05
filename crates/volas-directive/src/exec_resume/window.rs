@@ -17,6 +17,7 @@ use crate::complete::BoundCommand;
 use crate::types::ArgValue;
 use super::mavp::Mavp;
 use volas_compute::raw::indicators::{self as ind, BollLine, MaStage, LinregLine};
+use volas_numeric::wide::Wide;
 
 /// The resumable state of the window or composite command `name` / `sub` over the rows `ops`
 /// reads, or `None` when it carries none (a pure per-window command).
@@ -121,6 +122,12 @@ pub(crate) fn state(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
         ("apo" | "ppo" | "bias" | "dma" | "macdext", _) => {
             let rows = close()?.len();
             if !kept { return None; }
+            let a = averages(name, sub, args)?;
+            if let Some(smooth) = a.smooth.filter(|stage| stage.reach() > 0) {
+                let mut states = volas_compute::pass::States::default();
+                composite_finite_pass(ops, rows, a, smooth, false, &mut states)?;
+                return states.after;
+            }
             let mut prev = composite_initial(name, sub, args, rows, ops.origin())?;
             let mut next = prev.clone();
             for row in 0..rows {
@@ -355,6 +362,13 @@ pub(crate) fn composite_causal_pass<S: volas_compute::pass::StateSink>(
     args: &[ArgValue],
     states: &mut S,
 ) -> Vec<f64> {
+    if let Some(a) = averages(name, sub, args) {
+        if let Some(smooth) = a.smooth.filter(|stage| stage.reach() > 0) {
+            let hist = matches!((name, sub), ("macdext", Some("histogram")));
+            return composite_finite_pass(ops, rows, a, smooth, hist, states)
+                .unwrap_or_else(|| vec![f64::NAN; rows]);
+        }
+    }
     let Some(mut prev) = composite_initial(name, sub, args, rows, ops.origin()) else {
         return vec![f64::NAN; rows];
     };
@@ -367,6 +381,83 @@ pub(crate) fn composite_causal_pass<S: volas_compute::pass::StateSink>(
         std::mem::swap(&mut prev, &mut next);
     }
     out
+}
+
+fn composite_finite_pass<S: volas_compute::pass::StateSink>(
+    ops: &Operands, rows: usize, a: Averages, smooth: MaStage, hist: bool, states: &mut S,
+) -> Option<Vec<f64>> {
+    let reach = smooth.reach();
+    if reach > rows {
+        return None;
+    }
+    let origin = ops.origin();
+    let data = ops.f64(0, "close").ok()?;
+    let (lf, ls) = (a.fast.state_len(), a.slow.state_len());
+    let mut prev = a.fast.initial(rows, origin)?;
+    prev.extend(a.slow.initial(rows, origin)?);
+    let mut next = prev.clone();
+    let mut legs = states.child();
+    let mut line = Vec::with_capacity(rows);
+    let mut wide_words = Vec::with_capacity(rows);
+    let mut hist_lines = if hist { Vec::with_capacity(rows) } else { Vec::new() };
+    for row in 0..rows {
+        let term = |i| data[i];
+        let (n_fast, n_slow) = next.split_at_mut(lf);
+        let f = a.fast.step(row, term, &prev[..lf], n_fast)?;
+        let s = a.slow.step(row, term, &prev[lf..], n_slow)?;
+        let (plain, word, wide) = composite_line(&a, n_fast, n_slow, f, s)?;
+        line.push(plain);
+        wide_words.push(word);
+        if hist {
+            hist_lines.push(wide.unwrap_or_else(|| Wide::of(plain)));
+        }
+        legs.record_sized(row, rows, lf + ls, |dst| dst.extend_from_slice(&next));
+        std::mem::swap(&mut prev, &mut next);
+    }
+    let mut stage = states.child();
+    let mut values = smooth.pass(&line, origin, &mut stage)?;
+    states.compose(rows, &[&legs, &stage], 2 * reach, |end, out| {
+        let first = end.saturating_sub(reach);
+        for input in [&line, &wide_words] {
+            out.resize(out.len() + reach.saturating_sub(end), 0.0);
+            out.extend_from_slice(&input[first..end]);
+        }
+    });
+    let mut recovery = ind::FiniteMeanRecovery::new(smooth)?;
+    let mut last_overflow = None;
+    for (row, value) in values.iter_mut().enumerate() {
+        let plain = line[row];
+        if plain.is_infinite() {
+            last_overflow = Some(row);
+        }
+        let signal = recovery.push(plain, wide_words[row], COMPOSITE_LOWER_BITS);
+        if value.is_nan() && last_overflow.is_some_and(|i| row - i < reach) {
+            if let Some(signal) = signal {
+                *value = if hist { (hist_lines[row] - signal).value() } else { signal.value() };
+                continue;
+            }
+        }
+        if hist {
+            *value = plain - *value;
+        }
+    }
+    Some(values)
+}
+
+const COMPOSITE_LOWER_BITS: i32 = -volas_numeric::scale::ScalePower::LOWERED.exponent();
+
+fn composite_line(
+    a: &Averages, n_fast: &[f64], n_slow: &[f64], f: f64, s: f64,
+) -> Option<(f64, f64, Option<Wide>)> {
+    let plain = f - s;
+    if !f.is_nan() && !s.is_nan() && (f.is_infinite() || s.is_infinite() || plain.is_infinite()) {
+        let wide = composite_wide_diff(a.fast, a.slow, n_fast, n_slow, f, s)?;
+        let value = wide.value();
+        let word = if value.is_infinite() { wide.at(i64::from(COMPOSITE_LOWER_BITS)) } else { 0.0 };
+        Some((value, word, Some(wide)))
+    } else {
+        Some((plain, 0.0, None))
+    }
 }
 
 #[cold]
@@ -463,17 +554,7 @@ fn step_finite_smooth(
         return None;
     }
     let (n_smooth, n_wide) = n_rest.split_at_mut(lsmooth);
-    let (line, wide_word, line_wide) = if !f.is_nan()
-        && !s.is_nan()
-        && (f.is_infinite() || s.is_infinite() || (f - s).is_infinite())
-    {
-        let w = composite_wide_diff(a.fast, a.slow, n_fast, n_slow, f, s)?;
-        let val = w.value();
-        let ww = if val.is_infinite() { w.at(-i64::from(volas_numeric::scale::ScalePower::LOWERED.exponent())) } else { 0.0 };
-        (val, ww, Some(w))
-    } else {
-        (f - s, 0.0, None)
-    };
+    let (line, wide_word, line_wide) = composite_line(a, n_fast, n_slow, f, s)?;
     let signal = smooth.step_chained(row, line, prev_smooth, n_smooth)?;
     if reach > 1 {
         n_wide[..reach - 1].copy_from_slice(&prev_wide[1..reach]);
@@ -481,7 +562,7 @@ fn step_finite_smooth(
     n_wide[reach - 1] = wide_word;
     let n_ring = &n_smooth[smooth.state_len()..];
     if signal.is_nan() && row + 1 >= reach && n_ring.iter().any(|x| x.is_infinite()) {
-        if let Some(sig_wide) = smooth.wide_finite_mean(n_ring, n_wide, -volas_numeric::scale::ScalePower::LOWERED.exponent()) {
+        if let Some(sig_wide) = smooth.wide_finite_mean(n_ring, n_wide, COMPOSITE_LOWER_BITS) {
             return Some(if hist {
                 let lw = line_wide.unwrap_or_else(|| volas_numeric::wide::Wide::of(line));
                 lw.combine(sig_wide, |l, sig| l - sig).value()
@@ -527,3 +608,7 @@ pub(super) fn composite_admits(name: &str, sub: Option<&str>, args: &[ArgValue],
                 }
         })
 }
+
+#[cfg(test)]
+#[path = "composite_work_tests.rs"]
+mod composite_work_tests;

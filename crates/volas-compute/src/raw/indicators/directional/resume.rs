@@ -222,7 +222,9 @@ pub fn adxr_resume(
         return None;
     }
     let (mut sums, win) = adxr_decode::<false>(period, state)?;
-    let mut win = win.to_vec();
+    let mut win = std::collections::VecDeque::from(win.to_vec());
+    #[cfg(test)]
+    volas_numeric::exact::work::count_work(win.len());
     let average = smoothing::Wilder::new(period);
     let mut adx = win[period - 1];
     out.reserve(high.len().saturating_sub(from));
@@ -230,12 +232,14 @@ pub fn adxr_resume(
         for i in from..high.len() {
             dm_tr_step(&mut sums, [high, low, close], i, period, step);
             adx = adx_next(adx, average, dx_read(sums, high[i]));
-            win.remove(0);
-            win.push(adx);
+            #[cfg(test)]
+            volas_numeric::exact::work::count_work(1);
+            win.pop_front();
+            win.push_back(adx);
             out.push((adx + win[0]) / 2.0);
         }
     });
-    Some(sums.state_with(&win))
+    Some(sums.state_with(win.make_contiguous()))
 }
 
 /// Extend ADXR by one row, with the same Wilder recurrence as the batch path.

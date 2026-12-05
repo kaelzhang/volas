@@ -1,7 +1,7 @@
 //! TTM Squeeze momentum and channel containment.
 use volas_numeric::ieee::{shift, unbiased_exponent};
 use volas_numeric::wide::{Wide, WideSum};
-use crate::range;
+use volas_numeric::window::SlidingWideSum;
 use crate::raw::{indicators as ind, kernels};
 
 /// TTM Squeeze momentum = `linregₙ( C − ((HHₙ + LLₙ)/2 + SMAₙ(C)) / 2 )` (John Carter /
@@ -24,19 +24,18 @@ pub fn ttm_squeeze_momentum_with(high: &[f64], low: &[f64], close: &[f64], n: us
         // even its cubic-in-period numerator stays below 2^600 on 64-bit hosts.
         (squeeze_delta_bounded(close, &hh, &ll, n), warmup, true)
     } else {
-        squeeze_delta_checked(close, &hh, &ll, n, origin)
+        squeeze_delta_checked(close, &hh, &ll, n)
     };
     if start < len {
         let rows = &delta[start..];
-        let mut sub = ind::linreg_pass_with(rows, n, ind::LinregLine::Value, origin + start, bounded, &mut ());
-        if !bounded && rows.iter().any(|x| x.is_infinite()) {
-            repair_regression(&mut sub, rows, n, origin + start, |j| {
+        let sub = if !bounded && rows.iter().any(|x| x.is_infinite()) {
+            repair_regression(rows, n, origin + start, |j, sums| {
                 let i = start + j;
-                volas_numeric::algebra::value_minus_window_midpoint_mean_wide(
-                    close[i], hh[i], ll[i], n, &close[i + 1 - n..=i], -64,
-                )
-            });
-        }
+                squeeze_wide_delta(close, [&hh, &ll], n, i, -64, sums)
+            })
+        } else {
+            ind::linreg_pass_with(rows, n, ind::LinregLine::Value, origin + start, bounded, &mut ())
+        };
         delta[start..].copy_from_slice(&sub);
     }
     delta
@@ -44,20 +43,48 @@ pub fn ttm_squeeze_momentum_with(high: &[f64], low: &[f64], close: &[f64], n: us
 
 #[cold]
 #[inline(never)]
-fn repair_regression(out: &mut [f64], delta: &[f64], n: usize, origin: usize, wide_delta: impl Fn(usize) -> f64) {
-    let mut window = Vec::with_capacity(n.min(out.len()));
+fn repair_regression(
+    delta: &[f64], n: usize, origin: usize,
+    mut wide_delta: impl FnMut(usize, &mut SlidingWideSum) -> f64,
+) -> Vec<f64> {
+    let mut out = vec![f64::NAN; delta.len()];
+    let mut from = 0;
+    // A full window outside the affected region is wholly in one of these slices.
+    // Pass the absolute origin through so its fitting anchor is unchanged.
+    for end in (0..delta.len()).filter(|&i| delta[i].is_infinite()).chain(std::iter::once(delta.len())) {
+        if end - from >= n {
+            let plain = ind::linreg_pass_with(&delta[from..end], n, ind::LinregLine::Value, origin + from, false, &mut ());
+            out[from..end].copy_from_slice(&plain);
+        }
+        from = end + 1;
+    }
+    let mut sums = SlidingWideSum::new(n);
+    let lowered: Vec<_> = delta.iter().enumerate().map(|(i, &value)| {
+        if value.is_infinite() { wide_delta(i, &mut sums) } else { volas_numeric::scale::lower(value) }
+    }).collect();
+    let fit = ind::linreg_pass_with(&lowered, n, ind::LinregLine::Value, origin, false, &mut ());
     let mut last_wide = None;
     for (i, value) in out.iter_mut().enumerate() {
-        if delta[i].is_infinite() { last_wide = Some(i); }
-        if i + 1 < n || last_wide.is_none_or(|j| i - j >= n) { continue; }
-        let first = i + 1 - n;
-        window.clear();
-        window.extend((first..=i).map(|j| {
-            if delta[j].is_infinite() { wide_delta(j) } else { volas_numeric::scale::lower(delta[j]) }
-        }));
-        let fit = ind::linreg_pass_with(&window, n, ind::LinregLine::Value, origin + first, false, &mut ());
-        *value = volas_numeric::scale::raise(fit[n - 1]);
+        if delta[i].is_infinite() {
+            last_wide = Some(i);
+        }
+        if i + 1 >= n && last_wide.is_some_and(|j| i - j < n) {
+            *value = volas_numeric::scale::raise(fit[i]);
+        }
     }
+    out
+}
+
+#[cold]
+#[inline(never)]
+fn squeeze_wide_delta(
+    close: &[f64], [hh, ll]: [&[f64]; 2], n: usize, i: usize, shift: i32, sums: &mut SlidingWideSum,
+) -> f64 {
+    sums.step(i, |j| Wide::of(close[j]));
+    // The input witness admits only complete finite windows. Lowered
+    // recovery is requested only for differences that overflowed in those
+    // same windows.
+    volas_numeric::algebra::value_minus_window_midpoint_mean_wide(close[i], hh[i], ll[i], n, sums.sum(), shift)
 }
 
 fn squeeze_delta_bounded(close: &[f64], hh: &[f64], ll: &[f64], n: usize) -> Vec<f64> {
@@ -65,10 +92,11 @@ fn squeeze_delta_bounded(close: &[f64], hh: &[f64], ll: &[f64], n: usize) -> Vec
     let len = close.len();
     let (hh, ll) = (&hh[..len], &ll[..len]);
     let mut sum = Csum::default();
+    let mut wide = SlidingWideSum::new(n);
     for &x in &close[..n - 1] {
         sum.add(x);
     }
-    range::compose_rows(len, n - 1, |i| {
+    volas_numeric::algebra::compose_rows(len, n - 1, |i| {
         sum.add(close[i]);
         if i >= n {
             sum.sub(close[i - n]);
@@ -76,31 +104,39 @@ fn squeeze_delta_bounded(close: &[f64], hh: &[f64], ll: &[f64], n: usize) -> Vec
         if !sum.is_exact() {
             sum = Csum::of(close[i + 1 - n..=i].iter().copied());
         }
-        volas_numeric::algebra::value_minus_window_midpoint_mean(close[i], hh[i], ll[i], &sum, n, &close[i + 1 - n..=i])
+        volas_numeric::algebra::value_minus_window_midpoint_mean(close[i], hh[i], ll[i], &sum, n, || {
+            squeeze_wide_delta(close, [hh, ll], n, i, 0, &mut wide)
+        })
     })
 }
 
 #[cold]
 #[inline(never)]
-fn squeeze_delta_checked(close: &[f64], hh: &[f64], ll: &[f64], n: usize, origin: usize) -> (Vec<f64>, usize, bool) {
-    use crate::guard::{Order, Slide, Window};
+fn squeeze_delta_checked(close: &[f64], hh: &[f64], ll: &[f64], n: usize) -> (Vec<f64>, usize, bool) {
+    use crate::guard::{NonFiniteRows, RowGuard};
+    use volas_numeric::window::SlidingShiftedSums;
+
     let len = close.len();
-    let mut slide = Slide::<1>::at(origin);
+    let mut slide = SlidingShiftedSums::<1>::default();
+    let mut guard = NonFiniteRows::default();
     let mut maximum = 0_u64;
+    let mut wide = SlidingWideSum::new(n);
+    let term = |i: usize| close[i].is_finite().then_some([close[i]]);
     let delta: Vec<f64> = (0..len).map(|i| {
-        match slide.row(Order::AddDrop, n, i, |j| {
-            let x = close[j];
-            ([x], !crate::missing::is_missing(x))
-        }) {
-            Window::Partial | Window::Bad => f64::NAN,
-            Window::Sums([sum]) => {
-                let value = volas_numeric::algebra::value_minus_window_midpoint_mean(
-                    close[i], hh[i], ll[i], &sum, n, &close[i + 1 - n..=i],
-                );
-                maximum = maximum.max(value.abs().to_bits());
-                value
-            }
+        let entering = guard.enter(close[i].is_finite()).then_some([close[i]]);
+        let leaving = if i >= n && guard.leave(close[i - n].is_finite()) { Some([close[i - n]]) } else { None };
+        let full = i + 1 >= n;
+        slide.step_add_drop(false, full, (i + 1).saturating_sub(n)..=i, leaving, entering, term);
+        if !full || !guard.clean() {
+            return f64::NAN;
         }
+        // Only finite input values are accumulated, so these are the
+        // completed window's sum words even after wide promotion.
+        let [sum] = slide.state_sums();
+        let value = volas_numeric::algebra::value_minus_window_midpoint_mean(
+            close[i], hh[i], ll[i], &sum, n, || squeeze_wide_delta(close, [hh, ll], n, i, 0, &mut wide));
+        maximum = maximum.max(value.abs().to_bits());
+        value
     }).collect();
     // Missing inputs can extend the leading NaN run. Linear regression starts
     // at the first available difference, at its original absolute position.
@@ -143,15 +179,15 @@ pub fn ttm_squeeze_on_with(
         // Both bands share the same center `sma[i]`, so containment holds iff
         // `bb_mult * sd[i] < kc_mult * atr[i]`. Within the band both half-widths
         // stay normal (or exact zero) with no basis-cancellation loss.
-        return range::compose_rows(len, n, |i| {
+        return volas_numeric::algebra::compose_rows(len, n, |i| {
             f64::from(u8::from(bb_mult * sd[i] < kc_mult * atr[i]))
         });
     }
     const TINY_FLOOR: f64 = f64::from_bits((1023 - 960) << 52);
     let sma = ind::ma(close, n, origin);
     let sd = ind::stddev(close, n, 1.0, origin);
-    let mut flat_tr = range::Flat::default();
-    let mut flat_close = range::Flat::default();
+    let mut flat_tr = volas_numeric::window::FlatRun::default();
+    let mut flat_close = volas_numeric::window::FlatRun::default();
     (0..len).map(|i| {
         if sma[i].is_nan() || sd[i].is_nan() || atr[i].is_nan() || bb_mult.is_nan() || kc_mult.is_nan() {
             return f64::NAN;

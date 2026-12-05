@@ -465,6 +465,16 @@ pub fn correlation_wide([sxx, syy, sxy]: [Wide; 3]) -> f64 {
     (sxy / (sxx * syy).sqrt()).value().clamp(-1.0, 1.0)
 }
 
+/// `rows` divided by the binade of their largest magnitude (which lands in `[1, 2)`),
+/// and that power of two.
+pub fn scaled(rows: impl Iterator<Item = f64>) -> (Vec<f64>, f64) {
+    let rows: Vec<f64> = rows.collect();
+    #[cfg(any(test, feature = "test-work"))]
+    crate::exact::work::count_work(rows.len());
+    let scale = crate::moments::sample_scale(rows.iter().copied());
+    (rows.iter().map(|x| x / scale).collect(), scale)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

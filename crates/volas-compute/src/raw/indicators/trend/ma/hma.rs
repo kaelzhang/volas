@@ -95,7 +95,7 @@ pub fn hma_pass<S: crate::pass::StateSink>(
     let (mut a, mut b, mut c) = (states.child(), states.child(), states.child());
     let wma_half = wma_pass(close, half, origin, &mut a);
     let wma_full = wma_pass(close, period, origin, &mut b);
-    let raw = crate::range::compose(
+    let raw = volas_numeric::algebra::compose(
         n,
         period - 1,
         false,

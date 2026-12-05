@@ -6,7 +6,8 @@
 
 use crate::missing;
 use volas_numeric::ieee::ratio_operands_need_tail_recovery;
-use volas_numeric::wide::{wide_mean, Wide};
+use volas_numeric::wide::Wide;
+use volas_numeric::window::SlidingWideSum;
 use volas_numeric::scale::Total;
 use crate::raw::kernels;
 
@@ -24,11 +25,11 @@ use resume::vr_volumes;
 
 /// The ratio `Σa / Σb` of two `n`-bar window sums read as their means `a`, `b` times
 /// `n` (the SMA's sum), with the sums fitted into
-/// range (the means times `n·`[`crate::range::fit`]`(n)`): no window sum of finite
+/// range (the means times `n·`[`volas_numeric::algebra::fit`]`(n)`): no window sum of finite
 /// terms overflows there, and the ratio does not see the exact scaling.
 #[inline(always)]
 fn sum_ratio<const PERCENT: bool>(a: f64, b: f64, n: usize) -> f64 {
-    let n = n as f64 * crate::range::fit(n);
+    let n = n as f64 * volas_numeric::algebra::fit(n);
     let (a, b) = (a * n, b * n);
     if PERCENT { volas_numeric::algebra::ratio_product(a, b, 100.0) } else { a / b }
 }
@@ -52,10 +53,17 @@ fn normal_ratio_operands<const PERCENT: bool>(values: &[[f64; 2]], first: usize)
 }
 
 #[cold]
-fn ratio_of_terms(rows: std::ops::RangeInclusive<usize>, scale: f64, terms: impl Fn(usize) -> [Wide; 2]) -> f64 {
-    let a = wide_mean(rows.clone().map(|i| terms(i)[0]), 1);
-    let b = wide_mean(rows.map(|i| terms(i)[1]), 1);
-    ((a / b) * Wide::of(scale)).value()
+fn ratio_of_terms(
+    sums: &mut Option<[SlidingWideSum; 2]>,
+    period: usize,
+    row: usize,
+    scale: f64,
+    terms: impl Fn(usize) -> [Wide; 2],
+) -> f64 {
+    let [a, b] = sums.get_or_insert_with(|| std::array::from_fn(|_| SlidingWideSum::new(period)));
+    a.step(row, |i| terms(i)[0]);
+    b.step(row, |i| terms(i)[1]);
+    ((a.total() / b.total()) * Wide::of(scale)).value()
 }
 
 /// Vortex Indicator (+VI / −VI): `+VM = |high − prev low|`, `−VM = |low − prev high|`;
@@ -98,7 +106,7 @@ fn vortex_terms_in_range(terms: &[[f64; 2]]) -> bool {
     // Both terms are nonnegative. If all nonzero terms are in this band, a
     // usize-sized window cannot overflow its sum or round a positive mean
     // to a subnormal. Two zero means then describe a genuinely flat window.
-    crate::range::within(terms[1..].as_flattened(), -900, 900)
+    volas_numeric::ieee::within(terms[1..].as_flattened(), -900, 900)
 }
 
 #[cold]
@@ -107,6 +115,8 @@ fn vortex_settle(means: Vec<[f64; 2]>, terms: Vec<[f64; 2]>, [high, low, close]:
     // A missing term makes its whole window missing. In a complete window
     // the same NaN can come from normalizing finite sum words past MAX.
     let mut last_missing = 0;
+    let mut sums = None;
+    let mut fitted = None;
     means.into_iter().zip(terms).enumerate().map(|(i, ([vm, tr], [movement, range]))| {
         if movement.is_nan() || range.is_nan() {
             last_missing = i;
@@ -114,9 +124,9 @@ fn vortex_settle(means: Vec<[f64; 2]>, terms: Vec<[f64; 2]>, [high, low, close]:
         if n == 0 || i < n || i - n < last_missing {
             f64::NAN
         } else if !(vm.is_finite() && tr.is_finite()) {
-            vortex_wide([high, low, close], i + 1 - n..=i, n, plus)
+            vortex_wide([high, low, close], i, n, plus, &mut fitted)
         } else if ratio_operands_need_tail_recovery(vm, tr) {
-            ratio_of_terms(i + 1 - n..=i, 1.0, |j| {
+            ratio_of_terms(&mut sums, n, i, 1.0, |j| {
                 [vortex_movement(high, low, j, plus, 1.0), super::tr_scaled([high[j], low[j], close[j - 1]], 1.0)]
                     .map(Wide::of)
             })
@@ -134,12 +144,23 @@ fn vortex_movement(high: &[f64], low: &[f64], i: usize, plus: bool, scale: f64) 
 
 #[cold]
 #[inline(never)]
-fn vortex_wide([high, low, close]: [&[f64]; 3], rows: std::ops::RangeInclusive<usize>, n: usize, plus: bool) -> f64 {
-    let ([vm, tr], _) = crate::range::difference_sums(rows, |i, scale| {
-        [vortex_movement(high, low, i, plus, scale),
-         super::tr_scaled([high[i], low[i], close[i - 1]], scale)]
-    });
-    sum_ratio::<false>(vm.mean(n as f64), tr.mean(n as f64), n)
+fn vortex_wide(
+    [high, low, close]: [&[f64]; 3],
+    row: usize,
+    n: usize,
+    plus: bool,
+    sums: &mut Option<[SlidingWideSum; 2]>,
+) -> f64 {
+    use volas_numeric::algebra::fit;
+    let scale = fit(n.saturating_mul(2));
+    let [vm, tr] = sums.get_or_insert_with(|| std::array::from_fn(|_| SlidingWideSum::new(n)));
+    vm.step(row, |i| Wide::of(vortex_movement(high, low, i, plus, scale)));
+    tr.step(row, |i| Wide::of(super::tr_scaled([high[i], low[i], close[i - 1]], scale)));
+    let mean = |sum: &SlidingWideSum| {
+        let (hi, lo, exact) = sum.sum().csum_words();
+        volas_numeric::exact::Csum::from_parts(hi, lo, exact).mean(n as f64)
+    };
+    sum_ratio::<false>(mean(vm), mean(tr), n)
 }
 
 /// BRAR — AR (人气指标) = `Σₙ(H − O) / Σₙ(O − L) × 100`. `H − O` and `O − L` are always ≥ 0.
@@ -176,6 +197,7 @@ fn brar<const CLAMP: bool>(len: usize, n: usize, origin: usize, prices: impl Fn(
 #[inline(never)]
 fn brar_settle<const CLAMP: bool>(means: Vec<[f64; 2]>, n: usize, prices: impl Fn(usize) -> [f64; 3]) -> Vec<f64> {
     let start = usize::from(CLAMP);
+    let mut sums = None;
     means.into_iter().enumerate().map(|(i, [a, b])| {
         if a.is_finite() && b.is_finite() && !ratio_operands_need_tail_recovery(a, b) {
             return sum_ratio::<true>(a, b, n);
@@ -185,7 +207,7 @@ fn brar_settle<const CLAMP: bool>(means: Vec<[f64; 2]>, n: usize, prices: impl F
         }
         // Form the differences before any fitting can erase their tiny
         // remainder, and retain their exponents through the two sums.
-        ratio_of_terms(i + 1 - n..=i, 100.0, |j| {
+        ratio_of_terms(&mut sums, n, i, 100.0, |j| {
             let [high, low, base] = prices(j);
             let delta = |a, b| {
                 if missing::is_missing(a) || missing::is_missing(b) {
@@ -231,6 +253,7 @@ pub fn vr_pass_with<S: crate::pass::StateSink>(close: &[f64], volume: &[f64], n:
     let mut muv = kernels::sma_internal_pass(&uv, n, origin, &mut a);
     let mdv = kernels::sma_internal_pass(&dv, n, origin, &mut b);
     let scale = vr_scale(n);
+    let mut wide = None;
     if len > n && n > 0 && len >= 3 && pv[1..].chunks(16).all(|block| {
         block.iter().fold(true, |zero, value| zero & (value.to_bits() == 0))
     }) {
@@ -238,24 +261,24 @@ pub fn vr_pass_with<S: crate::pass::StateSink>(close: &[f64], volume: &[f64], n:
         // published checkpoints. The other two means supply the warm-up NaNs.
         states.compose(len, &[&a, &b], kernels::SMA_STATE, |end, out| kernels::sma_append_zero_state(out, n, origin, end, 1));
         for (i, (u, d)) in muv.iter_mut().zip(mdv).enumerate() {
-            *u = vr_read([*u, d, 0.0], scale, n, i, close, volume);
+            *u = vr_read([*u, d, 0.0], scale, n, i, || vr_wide(close, volume, n, i, &mut wide));
         }
     } else {
         let mpv = kernels::sma_internal_pass(&pv, n, origin, &mut c);
         states.compose(len, &[&a, &b, &c], 0, |_, _| {});
         for (i, ((u, d), p)) in muv.iter_mut().zip(mdv).zip(mpv).enumerate() {
-            *u = vr_read([*u, d, p], scale, n, i, close, volume);
+            *u = vr_read([*u, d, p], scale, n, i, || vr_wide(close, volume, n, i, &mut wide));
         }
     }
     muv
 }
 
 /// VR's numerator and denominator from the window means, the sums fitted into range
-/// (the means times `n·`[`crate::range::fit`]`(2n)`: a sum and half another): no window
+/// (the means times `n·`[`volas_numeric::algebra::fit`]`(2n)`: a sum and half another): no window
 /// sum of finite volumes overflows there, and the ratio does not see the exact scaling.
 #[inline(always)]
 fn vr_scale(n: usize) -> f64 {
-    n as f64 * crate::range::fit(n.saturating_mul(2))
+    n as f64 * volas_numeric::algebra::fit(n.saturating_mul(2))
 }
 
 #[inline(always)]
@@ -269,26 +292,26 @@ fn vr_parts([u, d, p]: [f64; 3], scale: f64) -> (f64, f64) {
 /// computation and the step.
 #[inline]
 pub(super) fn vr_of(means: [f64; 3], n: usize, row: usize, close: &[f64], volume: &[f64]) -> f64 {
-    vr_read(means, vr_scale(n), n, row, close, volume)
+    vr_read(means, vr_scale(n), n, row, || vr_wide(close, volume, n, row, &mut None))
 }
 
 #[inline(always)]
-fn vr_read(means: [f64; 3], scale: f64, n: usize, row: usize, close: &[f64], volume: &[f64]) -> f64 {
+fn vr_read(means: [f64; 3], scale: f64, n: usize, row: usize, recover: impl FnOnce() -> f64) -> f64 {
     let (num, den) = vr_parts(means, scale);
     if ratio_operands_need_tail_recovery(num, den) && n > 0 && row >= n {
-        vr_wide(close, volume, n, row)
+        recover()
     } else {
         volas_numeric::algebra::ratio_product(num, den, 100.0)
     }
 }
 
 #[cold]
-fn vr_wide(close: &[f64], volume: &[f64], n: usize, row: usize) -> f64 {
-    let total = |side| wide_mean((row + 1 - n..=row).map(|i| {
-        let v = vr_volumes::<false>(close, volume, i);
-        Wide::of(v[side]) + Wide::new(v[2], -1)
-    }), 1);
-    ((total(0) / total(1)) * Wide::of(100.0)).value()
+fn vr_wide(close: &[f64], volume: &[f64], n: usize, row: usize, sums: &mut Option<[SlidingWideSum; 2]>) -> f64 {
+    ratio_of_terms(sums, n, row, 100.0, |i| {
+        let [up, down, flat] = vr_volumes::<false>(close, volume, i);
+        let half = Wide::new(flat, -1);
+        [Wide::of(up) + half, Wide::of(down) + half]
+    })
 }
 
 /// Coppock Curve = `WMA_w(ROC_long + ROC_short)`, `ROC_p = (C / C₋ₚ − 1) × 100`.
@@ -312,7 +335,7 @@ pub fn coppock_pass_with<S: crate::pass::StateSink>(close: &[f64], w: usize, roc
     let mut out = super::wma_pass(&sum, w, origin, states);
     let first = roc_long.max(roc_short).saturating_add(w.saturating_sub(1));
     if w != 0 && missing::holds_missing(&out[first.min(len)..]) {
-        crate::range::settle(&mut out, first, |row| coppock_recover(close, w, [roc_long, roc_short], row));
+        volas_numeric::algebra::settle(&mut out, first, |row| coppock_recover(close, w, [roc_long, roc_short], row));
     }
     out
 }
@@ -344,7 +367,7 @@ pub fn dkx(open: &[f64], high: &[f64], low: &[f64], close: &[f64], origin: usize
 pub fn dkx_pass<S: crate::pass::StateSink>(open: &[f64], high: &[f64], low: &[f64], close: &[f64], origin: usize, states: &mut S) -> Vec<f64> {
     if !crate::raw::indicators::same_len(&[open, high, low, close]) { return Vec::new(); }
     let prices = |i: usize| resume::dkx_prices(open, high, low, close, i);
-    let mid = crate::range::compose(close.len(), 0, false, |i| resume::dkx_mean(prices(i)), |i| resume::dkx_mid_wide(prices(i)));
+    let mid = volas_numeric::algebra::compose(close.len(), 0, false, |i| resume::dkx_mean(prices(i)), |i| resume::dkx_mid_wide(prices(i)));
     super::wma_pass(&mid, 20, origin, states)
 }
 
@@ -572,10 +595,10 @@ fn mike_rows<const COMPLETE: bool>([high, low, close]: [&[f64]; 3], start: usize
         value((h + l + c) / 3.0, hi, lo)
     });
     if missing::any_missing(&out[start..]) {
-        crate::range::settle(&mut out, start, |i| {
+        volas_numeric::algebra::settle(&mut out, start, |i| {
             let [h, l, c] = prices(i);
             let (hi, lo) = extremes(i);
-            missing::term(&[h, l, c], crate::range::fitted_value::<4, 5>(
+            missing::term(&[h, l, c], volas_numeric::algebra::fitted_value::<4, 5>(
                 [h, l, c, hi, lo], |[h, l, c, hi, lo]| value((h + l + c) / 3.0, hi, lo)))
         });
     }
@@ -597,7 +620,7 @@ fn mike_strong(first: &[f64], second: &[f64], period: usize) -> Vec<f64> {
         value
     }));
     if !finite.all_finite() {
-        crate::range::settle(&mut out, start, |i| crate::range::fitted_value::<3, 2>(
+        volas_numeric::algebra::settle(&mut out, start, |i| volas_numeric::algebra::fitted_value::<3, 2>(
             [first[i], second[i]], |[a, b]| mike_strong_value(a, b)));
     }
     out
@@ -692,7 +715,7 @@ pub fn ichimoku_with(
         IchimokuLine::Kijun => midpoint(kijun),
         IchimokuLine::SenkouA => {
             let (t, k) = (midpoint(tenkan), midpoint(kijun));
-            let raw: Vec<f64> = (0..high.len()).map(|i| crate::range::midpoint(t[i], k[i])).collect();
+            let raw: Vec<f64> = (0..high.len()).map(|i| volas_numeric::algebra::midpoint(t[i], k[i])).collect();
             shift_forward(&raw, kijun)
         }
         IchimokuLine::SenkouB => shift_forward(&midpoint(senkou_b), kijun),
@@ -755,7 +778,7 @@ fn supertrend_fold(
 ) -> Option<(Supertrend, super::Atr)> {
     let mut prev: Option<Supertrend> = None;
     let atr = super::atr_fold(h, l, c, period, |i, atr| {
-        let mid = crate::range::midpoint(h[i], l[i]);
+        let mid = volas_numeric::algebra::midpoint(h[i], l[i]);
         let close = c[i];
         let line = if let Some(state) = prev { state.step(mid, atr, mult, close) }
                    else { Supertrend::seed(mid, atr, mult, close) };
@@ -795,7 +818,7 @@ pub fn supertrend_resume(
 ) -> Option<Vec<f64>> {
     let (mut line, atr) = Supertrend::from_state_in::<false>(state)?;
     let atr = super::atr_resume_project([high, low, close], period, from, atr, out, |row, atr| {
-        let mid = crate::range::midpoint(high[row], low[row]);
+        let mid = volas_numeric::algebra::midpoint(high[row], low[row]);
         line = line.step(mid, atr, mult, close[row]);
         line.value(want_direction)
     })?;
@@ -838,7 +861,7 @@ pub fn supertrend_resume_one(
         return None;
     }
     let atr = super::atr_resume_at([high, low, close], period, row, &state[4..], &mut next[4..])?;
-    let mid = crate::range::midpoint(high[row], low[row]);
+    let mid = volas_numeric::algebra::midpoint(high[row], low[row]);
     let line = line.step(mid, atr, mult, close[row]);
     next[..4].copy_from_slice(&line.state());
     Some(line.value(want_direction))

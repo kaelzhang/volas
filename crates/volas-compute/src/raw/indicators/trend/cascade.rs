@@ -279,7 +279,7 @@ pub fn trima_pass[S: crate::pass::StateSink](data: &[f64], period: usize, origin
             Slide::append_components(out, [ahead], ahead_bad, origin + i + 1);
         });
     }
-    if clean && sum1.value().is_finite() && crate::range::finite_means(&out, period - 1) {
+    if clean && sum1.value().is_finite() && crate::guard::finite_means(&out, period - 1) {
         return out;
     }
     states.restart();
@@ -345,8 +345,8 @@ impl T3 {
         let value = c1 * e[5] + c2 * e[4] + c3 * e[3] + c4 * e[2];
         // a combine of finite stages past the range is formed from them scaled into it
         // (the stages by value: the hot loop keeps them in registers)
-        if value.abs() < crate::range::WEIGHTED_FLOOR {
-            crate::range::wide_dot([(c1, e[5]), (c2, e[4]), (c3, e[3]), (c4, e[2])])
+        if value.abs() < volas_numeric::algebra::WEIGHTED_FLOOR {
+            volas_numeric::algebra::wide_dot([(c1, e[5]), (c2, e[4]), (c3, e[3]), (c4, e[2])])
         } else if value.is_finite() {
             value
         } else {
@@ -695,7 +695,7 @@ pub(crate) fn trima_row(
     let mut slide = Slide::<1>::from_state(s_out)?.counting(Order::AddDrop, b, row, finite)?;
     let value = match slide.row(Order::AddDrop, b, row, |j| { let x = means(j); ([x], !crate::missing::is_missing(x)) }) {
         Window::Partial => f64::NAN,
-        Window::Sums([sum]) => crate::range::mean(&sum, b as f64, || (row + 1 - b..=row).map(|j| (1.0, means(j)))),
+        Window::Sums([sum]) => volas_numeric::algebra::mean(&sum, b as f64, || (row + 1 - b..=row).map(|j| (1.0, means(j)))),
         // A missing inner mean is NaN (the mean of finite rows is a number): the IEEE
         // sum of the window `sma_internal` forms is NaN.
         Window::Bad => f64::NAN,
@@ -713,7 +713,7 @@ pub(crate) fn trima_row(
 fn trima_window_mean(slide: Slide<1>, a: usize, j: usize, term: &impl Fn(usize) -> f64) -> f64 {
     let rows = j + 1 - a..=j;
     match slide.window(rows.clone(), |k| [term(k)]) {
-        Some([sum]) => crate::range::mean(&sum, a as f64, || rows.map(|k| (1.0, term(k)))),
+        Some([sum]) => volas_numeric::algebra::mean(&sum, a as f64, || rows.map(|k| (1.0, term(k)))),
         None => f64::NAN,
     }
 }
@@ -727,7 +727,7 @@ fn trima_inner_mean(a: usize, j: usize, term: &impl Fn(usize) -> f64) -> f64 {
         return f64::NAN;
     }
     let sum = Csum::of((j + 1 - a..=j).map(term));
-    crate::range::mean(&sum, a as f64, || (j + 1 - a..=j).map(|k| (1.0, term(k))))
+    volas_numeric::algebra::mean(&sum, a as f64, || (j + 1 - a..=j).map(|k| (1.0, term(k))))
 }
 
 /// [`trima`]'s state after the rows of `data` (row 0 at absolute position `origin`).

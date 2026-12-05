@@ -533,6 +533,17 @@ impl WideSum {
     }
 }
 
+impl WideSum {
+    /// Read a mean with the rounding order used by a fresh wide expansion.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn ordered_mean(&self, count: usize) -> Wide {
+        let power = expansion_power(&self.0);
+        let (hi, lo) = normalized_words(self.0.iter().map(|word| word.at(power)));
+        Wide::new(mean_of_words(two_sum(hi, lo), count as f64), power)
+    }
+}
+
 /// Exact extended-exponent mean of `terms` divided by `count`, retaining the
 /// full expansion so opposite overflowing terms cancel without truncating small terms.
 #[cold]
@@ -550,9 +561,7 @@ pub fn wide_mean(terms: impl IntoIterator<Item = Wide>, count: usize) -> Wide {
     if !special.is_finite() {
         return Wide::of(special);
     }
-    let power = expansion_power(&partials);
-    let (hi, lo) = normalized_words(partials.iter().map(|word| word.at(power)));
-    Wide::new(mean_of_words(two_sum(hi, lo), count as f64), power)
+    WideSum(partials).ordered_mean(count)
 }
 
 #[cold]

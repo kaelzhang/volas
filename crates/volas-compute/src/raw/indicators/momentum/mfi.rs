@@ -66,7 +66,7 @@ fn mfi_pass_rows<const BANDED: bool, S: crate::pass::StateSink>(high: &[f64], lo
     // Observe the flow already computed by the loop. If every flow fits this
     // limit, both subtotals, their sum and the percentage numerator fit too.
     // This proves the plain outputs without a separate scan of four columns.
-    let flow_limit = crate::range::fit(period) * (f64::MAX / 128.0);
+    let flow_limit = volas_numeric::algebra::fit(period) * (f64::MAX / 128.0);
     let flow_span = flow_limit.to_bits() - f64::MIN_POSITIVE.to_bits();
     let mut clean = (BANDED
         || (prev_tp.is_finite()
@@ -225,7 +225,7 @@ fn mfi_flow(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], j: usize) 
     let flow = if now.abs() < f64::MIN_POSITIVE && cur.iter().any(|&x| x != 0.0) {
         if vol == 0.0 { 0.0 } else { f64::NAN }
     } else {
-        crate::range::checked_product(now, vol)
+        volas_numeric::algebra::checked_product(now, vol)
     };
     let bars = [high, low, close, volume];
     signed_flow_at(now, prev_tp, flow, &bars, j + 1)
@@ -345,7 +345,7 @@ fn mfi_ratio_wide(pos: f64, neg: f64) -> f64 {
         // The subtotals themselves overflowed. Recover from the original rows.
         return f64::NAN;
     }
-    let [pos, neg] = crate::range::fitted::<100, 2>([pos, neg]);
+    let [pos, neg] = volas_numeric::algebra::fitted::<100, 2>([pos, neg]);
     100.0 * pos / (pos + neg)
 }
 

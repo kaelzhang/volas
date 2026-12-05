@@ -36,7 +36,7 @@ pub(super) fn swma4_rows(x: impl Fn(usize) -> f64, i: usize) -> [f64; 4] {
 /// [`swma4_at`] of its rows in plain arithmetic.
 #[inline(always)]
 pub(super) fn swma4_mean(rows: [f64; 4], can_cancel: impl Fn(f64) -> bool) -> f64 {
-    crate::range::symmetric_four_mean(rows, |[a, b, c, d]| (a + 2.0 * b + 2.0 * c + d) / 6.0, can_cancel)
+    volas_numeric::algebra::symmetric_four_mean(rows, |[a, b, c, d]| (a + 2.0 * b + 2.0 * c + d) / 6.0, can_cancel)
 }
 
 /// [`swma4_at`] of rows whose plain value is not finite.
@@ -45,7 +45,7 @@ pub(super) fn swma4_mean(rows: [f64; 4], can_cancel: impl Fn(f64) -> bool) -> f6
 pub(super) fn swma4_wide(rows: [f64; 4]) -> f64 {
     // The source of this window may already have produced infinity.
     if rows.iter().all(|x| x.is_finite()) {
-        crate::range::symmetric_four_mean_wide(rows, |rows| swma4_mean(rows, |_| true))
+        volas_numeric::algebra::symmetric_four_mean_wide(rows, |rows| swma4_mean(rows, |_| true))
     } else {
         swma4_mean(rows, f64::is_finite)
     }
@@ -76,7 +76,7 @@ pub(super) fn dkx_mean([c, l, o, h]: [f64; 4]) -> f64 {
 #[cold]
 #[inline(never)]
 pub(super) fn dkx_mid_wide(prices: [f64; 4]) -> f64 {
-    crate::range::recover_weighted_mean(prices, [3., 1., 1., 1.], 6, |rows| volas_numeric::scale::widened(rows, 1, dkx_mean))
+    volas_numeric::algebra::recover_weighted_mean(prices, [3., 1., 1., 1.], 6, |rows| volas_numeric::scale::widened(rows, 1, dkx_mean))
 }
 
 /// WVAD's per-bar term `(C − O) / (H − L) · V`, with a no-flow bar at
