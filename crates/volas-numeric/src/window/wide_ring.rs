@@ -13,7 +13,7 @@ use std::mem::size_of;
 use crate::wide::{Wide, WideSum};
 
 use super::{charge, shifted::NonFinite};
-use sparse::{EXPONENT_MARGIN, SparseSum};
+use sparse::{EXPONENT_MARGIN, SparseCursor, SparseSum, SparseUndo, node_limit};
 
 const COMPACT_TERMS: usize = 64;
 const WORK_TERMS: usize = COMPACT_TERMS + 1;
@@ -73,35 +73,68 @@ fn admitted(value: Wide) -> bool {
     value.parts().1.unsigned_abs() <= (i64::MAX - EXPONENT_MARGIN) as u64
 }
 
+#[derive(Clone, Copy, Default)]
+struct Cursor {
+    len: usize,
+    head: usize,
+    counts: Counts,
+    next: Option<usize>,
+}
+
 /// Exact finite expansion of a rolling window and its removable IEEE values.
 /// The queue stores wide values directly, including NaN payloads and signed zeros.
 pub struct SlidingWideSum {
     window: usize,
-    storage: usize,
     values: Vec<Wide>,
-    head: usize,
+    cursor: Cursor,
     sum: WideSum,
-    sparse: Option<SparseSum>,
-    counts: Counts,
-    next: Option<usize>,
+    sparse: SparseSum,
+    growth_limit: Option<usize>,
 }
 
-/// A single reversible advance. Apply to its originating window in reverse
-/// advance order, before resetting the window.
+struct CompactUndo {
+    terms: [Wide; COMPACT_TERMS],
+    len: usize,
+}
+
+impl CompactUndo {
+    fn capture(sum: &WideSum) -> Self {
+        let words = sum.words_slice();
+        let mut terms = [Wide::default(); COMPACT_TERMS];
+        terms[..words.len()].copy_from_slice(words);
+        Self { terms, len: words.len() }
+    }
+
+    fn swap(&mut self, sum: &mut WideSum) {
+        let current = Self::capture(sum);
+        sum.restore_words(&self.terms[..self.len]);
+        *self = current;
+    }
+}
+
+/// A single reversible advance. Exchange only with the originating window
+/// when it is at one of the two adjacent endpoints. Undo a trial advance before
+/// redoing the original one.
 pub struct WideWindowUndo {
-    old: Option<Wide>,
-    head: usize,
-    counts: Counts,
-    compact: [Wide; COMPACT_TERMS],
-    compact_len: Option<usize>,
-    next: Option<usize>,
+    cursor: Cursor,
+    slot: usize,
+    value: Wide,
+    compact: Option<CompactUndo>,
+    sparse: Option<SparseUndo>,
 }
 
-/// A pending reset. The old queue and node arena remain available until
-/// commit. Dropping the reset restores them without copying.
+/// A reversible logical reset. Any intervening trial advances must be
+/// recorded and reversed before exchanging the reset back.
+pub struct WideWindowResetUndo {
+    cursor: Cursor,
+    compact: CompactUndo,
+    sparse: SparseCursor,
+}
+
+/// A pending reset. Dropping it restores the previous logical state.
 pub struct WideWindowReset<'a> {
     window: &'a mut SlidingWideSum,
-    previous: Option<SlidingWideSum>,
+    previous: Option<WideWindowResetUndo>,
 }
 
 impl WideWindowReset<'_> {
@@ -110,55 +143,63 @@ impl WideWindowReset<'_> {
         self.window
     }
 
-    /// Finish the reset and keep the old buffers for subsequent advances.
+    /// Finish the reset and keep the buffers for subsequent advances.
     pub fn commit(mut self) {
-        let mut previous = self.previous.take().unwrap();
-        previous.reset();
-        *self.window = previous;
+        self.previous = None;
     }
 }
 
 impl Drop for WideWindowReset<'_> {
     fn drop(&mut self) {
-        if let Some(previous) = self.previous.take() {
-            *self.window = previous;
+        if let Some(mut previous) = self.previous.take() {
+            self.window.swap_reset(&mut previous);
         }
     }
 }
 
 impl SlidingWideSum {
-    /// Create an empty window for numerically bounded inputs.
+    /// Create a window for unbudgeted numeric consumers. The compact domain
+    /// needs no sparse allocation. First use of a wider value may grow the slab.
     pub fn new(window: usize) -> Self {
-        Self::try_new(window, usize::MAX).expect("wide window storage")
+        let compact = Self::compact_storage(window).expect("wide window capacity");
+        let mut ring = Self::try_new(window, compact).expect("wide window storage");
+        ring.growth_limit = node_limit(window);
+        ring
     }
 
-    /// Maximum additional heap storage, including the compact expansion retained
-    /// through promotion and the sparse update's temporary nodes.
+    /// Maximum additional heap storage, including a sparse update's temporary
+    /// nodes. Undo records have fixed inline size and are priced separately.
     pub fn max_storage(window: usize) -> Option<usize> {
         Self::compact_storage(window)?.checked_add(SparseSum::max_bytes(window)?)
     }
 
-    fn compact_storage(window: usize) -> Option<usize> {
+    /// Heap bytes for a domain proved to remain compact.
+    pub fn compact_storage(window: usize) -> Option<usize> {
         if window == 0 || window as u64 > MAX_COUNT {
             return None;
         }
         window.checked_mul(size_of::<Wide>())?.checked_add(COMPACT_BYTES)
     }
 
-    /// Reserve an empty FIFO under a caller-supplied heap-byte limit.
+    /// Reserve storage under a caller-supplied heap-byte limit. A limit of
+    /// `max_storage(window)` covers every admitted input. Smaller reservations
+    /// can refuse wide advances before updating the FIFO or its active sum.
     pub fn try_new(window: usize, storage: usize) -> Result<Self, WideWindowError> {
-        let required = Self::compact_storage(window).ok_or(WideWindowError::Invalid)?;
-        Self::max_storage(window).ok_or(WideWindowError::Invalid)?;
-        if required > storage {
-            return Err(WideWindowError::Memory);
-        }
+        let compact = Self::compact_storage(window).ok_or(WideWindowError::Invalid)?;
+        let maximum = Self::max_storage(window).ok_or(WideWindowError::Invalid)?;
+        let sparse_bytes = storage.min(maximum).checked_sub(compact).ok_or(WideWindowError::Memory)?;
         let mut values = Vec::new();
         values.try_reserve_exact(window).map_err(|_| WideWindowError::Memory)?;
         let mut sum = WideSum::default();
         sum.try_reserve(WORK_TERMS).map_err(|_| WideWindowError::Memory)?;
-        Ok(Self {
-            window, storage, values, sum, head: 0, sparse: None, counts: Counts::default(), next: None,
-        })
+        let mut sparse = SparseSum::default();
+        sparse.try_reserve_bytes(sparse_bytes).map_err(|_| WideWindowError::Memory)?;
+        Ok(Self { window, values, sum, sparse, cursor: Cursor::default(), growth_limit: None })
+    }
+
+    /// Heap bytes retained by the FIFO, expansion and sparse slab.
+    pub fn storage_bytes(&self) -> usize {
+        self.values.capacity() * size_of::<Wide>() + COMPACT_BYTES + self.sparse.capacity_bytes()
     }
 
     /// Add one value and discard the oldest when full.
@@ -171,80 +212,96 @@ impl SlidingWideSum {
         self.push(Wide::of(value));
     }
 
-    /// Add one value under the storage limit, leaving the window unchanged on error.
+    /// Add one value under the storage limit, leaving the active state unchanged on error.
     pub fn try_push(&mut self, value: Wide) -> Result<(), WideWindowError> {
-        if !admitted(value) {
-            return Err(WideWindowError::Invalid);
-        }
-        let old = self.oldest_if_full();
         self.prepare(value)?;
-        self.update(old, value);
-        if old.is_some() {
-            self.values[self.head] = value;
-            self.head = (self.head + 1) % self.window;
-        } else {
-            self.values.push(value);
-        }
-        charge(1);
+        self.advance(value, None);
         Ok(())
     }
 
-    /// Advance and retain the old slot, counters, and compact rounding order.
+    /// Advance and retain the overwritten slot, expansion order and sparse
+    /// node edits. With reserved storage, both advance and exchange allocate nothing.
     pub fn push_with_undo(&mut self, value: Wide) -> Result<WideWindowUndo, WideWindowError> {
-        let mut compact = [Wide::default(); COMPACT_TERMS];
-        let compact_len = self.sparse.is_none().then(|| {
-            let words = self.sum.words_slice();
-            compact[..words.len()].copy_from_slice(words);
-            words.len()
-        });
-        let undo = WideWindowUndo {
-            old: self.oldest_if_full(), head: self.head, counts: self.counts,
-            compact, compact_len, next: self.next,
-        };
-        self.try_push(value)?;
-        Ok(undo)
-    }
-
-    /// Undo one successful advance in place.
-    pub fn undo(&mut self, undo: WideWindowUndo) {
-        let incoming = if let Some(old) = undo.old {
-            std::mem::replace(&mut self.values[undo.head], old)
-        } else {
-            self.values.pop().expect("advance to undo")
-        };
-        let outgoing = undo.old;
-        if let Some(len) = undo.compact_len {
-            self.sparse = None;
-            self.sum.restore_words(&undo.compact[..len]);
-        } else {
-            self.update(Some(incoming), outgoing.unwrap_or_default());
+        let was_sparse = self.sparse.is_active();
+        self.prepare(value)?;
+        let cursor = self.cursor;
+        let slot = self.write_index();
+        let old = self.values.get(slot).copied().unwrap_or_default();
+        let compact = (!self.sparse.is_active()).then(|| CompactUndo::capture(&self.sum));
+        let mut sparse = was_sparse.then(|| self.sparse.begin_edit());
+        self.advance(value, sparse.as_mut());
+        if !was_sparse && self.sparse.is_active() {
+            sparse = Some(self.sparse.promotion_edit());
         }
-        self.counts = undo.counts;
-        self.head = undo.head;
-        self.next = undo.next;
+        Ok(WideWindowUndo { cursor, slot, value: old, compact, sparse })
     }
 
-    fn oldest_if_full(&self) -> Option<Wide> {
-        (self.len() == self.window).then(|| self.values[self.head])
+    /// Undo one successful advance in place and retire the record.
+    pub fn undo(&mut self, mut undo: WideWindowUndo) {
+        self.swap_advance(&mut undo);
+    }
+
+    /// Exchange the FIFO and exact accumulator with the adjacent endpoint.
+    /// A second exchange restores the original endpoint without replaying the input.
+    pub fn swap_advance(&mut self, undo: &mut WideWindowUndo) {
+        std::mem::swap(&mut self.values[undo.slot], &mut undo.value);
+        std::mem::swap(&mut self.cursor, &mut undo.cursor);
+        if let Some(compact) = &mut undo.compact {
+            compact.swap(&mut self.sum);
+        }
+        if let Some(sparse) = &mut undo.sparse {
+            self.sparse.swap_edit(sparse);
+        }
+        charge(1);
+    }
+
+    fn write_index(&self) -> usize {
+        if self.len() == self.window { self.cursor.head } else { self.len() }
+    }
+
+    fn advance(&mut self, value: Wide, mut undo: Option<&mut SparseUndo>) {
+        let slot = self.write_index();
+        if self.len() == self.window {
+            let outgoing = std::mem::replace(&mut self.values[slot], value);
+            self.cursor.counts.remove(outgoing);
+            self.add_finite(-outgoing, undo.as_deref_mut());
+            self.cursor.head = (slot + 1) % self.window;
+        } else {
+            if let Some(entry) = self.values.get_mut(slot) {
+                *entry = value;
+            } else {
+                self.values.push(value);
+            }
+            self.cursor.len += 1;
+        }
+        self.cursor.counts.add(value);
+        self.add_finite(value, undo);
+        charge(1);
     }
 
     #[cold]
     fn promote(&mut self) -> Result<(), WideWindowError> {
-        let mut sparse = SparseSum::default();
-        let storage = self.storage - Self::compact_storage(self.window).unwrap();
         for &term in self.sum.words_slice() {
-            reserve_sparse(&mut sparse, self.window, storage)?;
-            sparse.add(term);
+            if let Err(error) = prepare_sparse(&mut self.sparse, self.growth_limit) {
+                self.sparse.discard_promotion();
+                return Err(error);
+            }
+            self.sparse.add(term, None);
         }
-        reserve_sparse(&mut sparse, self.window, storage)?;
-        self.sparse = Some(sparse);
+        if let Err(error) = prepare_sparse(&mut self.sparse, self.growth_limit) {
+            self.sparse.discard_promotion();
+            return Err(error);
+        }
+        self.sparse.activate();
         Ok(())
     }
 
     fn prepare(&mut self, value: Wide) -> Result<(), WideWindowError> {
-        if let Some(sparse) = &mut self.sparse {
-            let storage = self.storage - Self::compact_storage(self.window).unwrap();
-            reserve_sparse(sparse, self.window, storage)
+        if !admitted(value) {
+            return Err(WideWindowError::Invalid);
+        }
+        if self.sparse.is_active() {
+            prepare_sparse(&mut self.sparse, self.growth_limit)
         } else if !fits_compact(value) {
             self.promote()
         } else {
@@ -252,21 +309,12 @@ impl SlidingWideSum {
         }
     }
 
-    fn update(&mut self, outgoing: Option<Wide>, incoming: Wide) {
-        if let Some(value) = outgoing {
-            self.counts.remove(value);
-            self.add_finite(-value);
-        }
-        self.counts.add(incoming);
-        self.add_finite(incoming);
-    }
-
-    fn add_finite(&mut self, value: Wide) {
+    fn add_finite(&mut self, value: Wide, undo: Option<&mut SparseUndo>) {
         if !finite_term(value) {
             return;
         }
-        if let Some(sparse) = &mut self.sparse {
-            sparse.add(value);
+        if self.sparse.is_active() {
+            self.sparse.add(value, undo);
         } else {
             if self.sum.word_count() == COMPACT_TERMS {
                 self.sum.compress();
@@ -279,11 +327,11 @@ impl SlidingWideSum {
     /// Bring the window to an indexed row, replaying only new rows or restarting
     /// at the tail after a gap at least as long as the window.
     pub fn step(&mut self, row: usize, at: impl FnMut(usize) -> Wide) {
-        if self.next == Some(row + 1) {
+        if self.cursor.next == Some(row + 1) {
             return;
         }
         let start = (row + 1).saturating_sub(self.window);
-        let from = match self.next {
+        let from = match self.cursor.next {
             Some(next) if (start..=row).contains(&next) => next,
             _ => {
                 self.reset();
@@ -293,12 +341,12 @@ impl SlidingWideSum {
         for value in (from..=row).map(at) {
             self.push(value);
         }
-        self.next = Some(row + 1);
+        self.cursor.next = Some(row + 1);
     }
 
     /// The finite expansion when the window's input domain fits compact storage.
     pub fn finite_expansion(&self) -> Option<&WideSum> {
-        self.sparse.is_none().then_some(&self.sum)
+        (!self.sparse.is_active()).then_some(&self.sum)
     }
 
     /// Read the mean using the current window length and IEEE special values.
@@ -316,14 +364,14 @@ impl SlidingWideSum {
     }
 
     fn read(&self, count: usize, ordered: bool) -> Wide {
-        if self.counts.special.any() {
-            Wide::of(self.counts.special.special())
+        if self.cursor.counts.special.any() {
+            Wide::of(self.cursor.counts.special.special())
         } else if self.is_empty() {
             Wide::of(0.0)
-        } else if self.counts.negative_zero == self.len() {
+        } else if self.cursor.counts.negative_zero == self.len() {
             Wide::of(-0.0)
-        } else if let Some(sparse) = &self.sparse {
-            sparse.mean(count)
+        } else if self.sparse.is_active() {
+            self.sparse.mean(count)
         } else if ordered {
             self.sum.ordered_mean(count)
         } else {
@@ -333,46 +381,54 @@ impl SlidingWideSum {
 
     /// Whether the retained window has any infinite or NaN values.
     pub fn has_nonfinite(&self) -> bool {
-        self.counts.special.any()
+        self.cursor.counts.special.any()
     }
 
     /// Number of values currently retained.
     pub fn len(&self) -> usize {
-        self.values.len()
+        self.cursor.len
     }
 
     /// Whether the window has received any values.
     pub fn is_empty(&self) -> bool {
-        self.values.is_empty()
+        self.len() == 0
     }
 
     /// Discard the window and reuse its FIFO and expansion storage.
     pub fn reset(&mut self) {
-        self.values.clear();
-        self.head = 0;
+        self.cursor = Cursor::default();
         self.sum.restore_words(&[]);
-        if let Some(sparse) = &mut self.sparse {
-            sparse.clear();
-        }
-        self.counts = Counts::default();
-        self.next = None;
+        self.sparse.clear();
     }
 
-    /// Stage a reset while retaining the existing FIFO slots and exact sum.
+    /// Reset logically and retain the metadata needed to exchange the reset.
+    /// Queue and node slots are untouched. Record intervening trial advances
+    /// with `push_with_undo` so their writes can be undone before the exchange.
+    pub fn reset_record(&mut self) -> WideWindowResetUndo {
+        let cursor = std::mem::take(&mut self.cursor);
+        let compact = CompactUndo::capture(&self.sum);
+        self.sum.restore_words(&[]);
+        let sparse = self.sparse.clear();
+        WideWindowResetUndo { cursor, compact, sparse }
+    }
+
+    /// Exchange with the adjacent reset endpoint. Subsequent recorded advances
+    /// must have been reversed and the record must belong to this window.
+    pub fn swap_reset(&mut self, undo: &mut WideWindowResetUndo) {
+        std::mem::swap(&mut self.cursor, &mut undo.cursor);
+        undo.compact.swap(&mut self.sum);
+        self.sparse.swap_cursor(&mut undo.sparse);
+    }
+
+    /// Stage a reset and automatically undo it unless it is committed.
     pub fn reset_with_undo(&mut self) -> WideWindowReset<'_> {
-        let empty = Self {
-            window: self.window, storage: self.storage, values: Vec::new(),
-            head: 0, sum: WideSum::default(),
-            sparse: self.sparse.as_ref().map(|_| SparseSum::default()),
-            counts: Counts::default(), next: None,
-        };
-        let previous = std::mem::replace(self, empty);
-        WideWindowReset { window: self, previous: Some(previous) }
+        let previous = Some(self.reset_record());
+        WideWindowReset { window: self, previous }
     }
 }
 
-fn reserve_sparse(sparse: &mut SparseSum, window: usize, storage: usize) -> Result<(), WideWindowError> {
-    if !sparse.reserve(window, storage).map_err(|_| WideWindowError::Memory)? {
+fn prepare_sparse(sparse: &mut SparseSum, growth_limit: Option<usize>) -> Result<(), WideWindowError> {
+    if !sparse.prepare(growth_limit).map_err(|_| WideWindowError::Memory)? {
         return Err(WideWindowError::Memory);
     }
     Ok(())

@@ -50,9 +50,9 @@ impl SlidingWideSum {
     }
 
     fn expansion_count(&self) -> usize {
-        if let Some(sparse) = &self.sparse {
+        if self.sparse.is_active() {
             let mut count = 0;
-            sparse.records(|_| count += 1);
+            self.sparse.records(|_| count += 1);
             count
         } else {
             self.sum.word_count()
@@ -61,31 +61,31 @@ impl SlidingWideSum {
 
     /// The current frame length without padding the unused FIFO or expansion capacity.
     pub fn encoded_len(&self) -> usize {
-        checked_len(self.len(), self.expansion_count(), self.sparse.is_some()).unwrap()
+        checked_len(self.len(), self.expansion_count(), self.sparse.is_active()).unwrap()
     }
 
     /// Write the entire frame in caller-owned storage. A wrong-size buffer
     /// is rejected before any word is written.
     pub fn encode_into(&self, words: &mut [f64]) -> Result<(), WideWindowError> {
         let records = self.expansion_count();
-        let sparse_mode = self.sparse.is_some();
+        let sparse_mode = self.sparse.is_active();
         if checked_len(self.len(), records, sparse_mode) != Some(words.len()) {
             return Err(WideWindowError::Invalid);
         }
-        let [nan, positive_inf, negative_inf] = self.counts.special.counts();
+        let [nan, positive_inf, negative_inf] = self.cursor.counts.special.counts();
         let [lo, hi] = encode_u64(records as u64);
         words[..HEADER].copy_from_slice(&[
-            f64::from(sparse_mode), self.len() as f64, self.head as f64,
+            f64::from(sparse_mode), self.len() as f64, self.cursor.head as f64,
             nan as f64, positive_inf as f64, negative_inf as f64,
-            self.counts.negative_zero as f64, lo, hi,
+            self.cursor.counts.negative_zero as f64, lo, hi,
         ]);
         let (queue, expansion) = words[HEADER..].split_at_mut(VALUE_WORDS * self.len());
-        for (&term, slot) in self.values.iter().zip(queue.chunks_exact_mut(VALUE_WORDS)) {
+        for (&term, slot) in self.values[..self.len()].iter().zip(queue.chunks_exact_mut(VALUE_WORDS)) {
             slot.copy_from_slice(&term.state_words());
         }
-        if let Some(sparse) = &self.sparse {
+        if self.sparse.is_active() {
             let mut chunks = expansion.chunks_exact_mut(RECORD_WORDS);
-            sparse.records(|record| chunks.next().unwrap().copy_from_slice(&record_words(record)));
+            self.sparse.records(|record| chunks.next().unwrap().copy_from_slice(&record_words(record)));
         } else {
             for (&term, slot) in self.sum.words_slice().iter().zip(expansion.chunks_exact_mut(VALUE_WORDS)) {
                 slot.copy_from_slice(&term.state_words());
@@ -122,21 +122,25 @@ impl SlidingWideSum {
             }
             state.try_push(term)?;
         }
-        let [nan, positive_inf, negative_inf] = state.counts.special.counts();
-        if expected != [nan, positive_inf, negative_inf, state.counts.negative_zero] {
+        let [nan, positive_inf, negative_inf] = state.cursor.counts.special.counts();
+        if expected != [nan, positive_inf, negative_inf, state.cursor.counts.negative_zero] {
             return Err(WideWindowError::Invalid);
         }
-        if let Some(sparse) = &state.sparse {
+        if state.sparse.is_active() {
             let mut chunks = expansion.chunks_exact(RECORD_WORDS);
             let mut exact = true;
-            sparse.records(|record| exact &= chunks.next() == Some(&record_words(record)));
+            state.sparse.records(|record| {
+                exact &= chunks.next().is_some_and(|chunk| {
+                    chunk.iter().map(|word| word.to_bits()).eq(record_words(record).map(f64::to_bits))
+                });
+            });
             if !exact || chunks.next().is_some() {
                 return Err(WideWindowError::Invalid);
             }
         } else {
             state.restore_compact(expansion)?;
         }
-        state.head = head;
+        state.cursor.head = head;
         Ok(state)
     }
 
@@ -155,7 +159,7 @@ impl SlidingWideSum {
             }
             terms[index] = term;
             previous_power = power;
-            self.add_finite(-term);
+            self.add_finite(-term, None);
             charge(1);
         }
         if !self.sum.is_empty() {

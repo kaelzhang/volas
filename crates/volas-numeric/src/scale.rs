@@ -282,14 +282,29 @@ impl<const N: usize> ScaledState<N> {
 
     /// Change units only when every carried float can make the round trip exactly.
     pub fn try_rescale_to(&mut self, desired: ScalePower) -> bool {
+        self.try_rescale_with_undo(desired).is_some()
+    }
+
+    /// Rescale all channels exactly and return the former state for exchange.
+    /// An unrepresentable channel leaves every carried word and the scale intact.
+    pub fn try_rescale_with_undo(&mut self, desired: ScalePower) -> Option<Self> {
         let words = self.words.map(|word| desired.convert(word, self.scale));
         if words.iter().zip(self.words).any(|(&scaled, original)| {
             self.scale.convert(scaled, desired).to_bits() != original.to_bits()
         }) {
-            return false;
+            return None;
         }
-        *self = Self::scaled(words, desired);
-        true
+        Some(std::mem::replace(self, Self::scaled(words, desired)))
+    }
+
+    /// Reset to plain positive zero and return the state at the previous endpoint.
+    pub fn reset_with_undo(&mut self) -> Self {
+        std::mem::replace(self, Self::plain([0.0; N]))
+    }
+
+    /// Exchange the carried bits and units with a saved endpoint.
+    pub fn swap(&mut self, saved: &mut Self) {
+        std::mem::swap(self, saved);
     }
 
     /// Read every activity in physical units without a binary64 projection.
@@ -745,6 +760,40 @@ mod state_tests {
         assert_eq!(restored.words().map(f64::to_bits), initial.words().map(f64::to_bits));
         assert!(restored.try_rescale_to(ScalePower::from_exponent(scale.exponent() + 512)));
         assert_eq!(restored.wide_values()[0].parts(), initial.wide_values()[0].parts());
+    }
+
+    #[test]
+    fn lifting_and_resetting_can_be_exchanged_without_projecting_carried_bits() {
+        let nan = f64::from_bits(0x7ff8_0000_0000_0017);
+        let initial = ScaledState::plain([f64::from_bits(1), -0.0, nan]);
+        let bits = |state: ScaledState<3>| {
+            let mut words = [0.0; ScaledState::<3>::WORDS];
+            assert!(state.encode_into(&mut words));
+            words.map(f64::to_bits)
+        };
+        let mut state = initial;
+        let lifted = ScalePower::from_exponent(512);
+        let mut prior = state.try_rescale_with_undo(lifted).unwrap();
+        assert_eq!(state.words().map(f64::to_bits), [2.0_f64.powi(-562).to_bits(), (-0.0_f64).to_bits(), nan.to_bits()]);
+        let after_lift = bits(state);
+        state.swap(&mut prior);
+        assert_eq!(bits(state), bits(initial));
+        state.swap(&mut prior);
+        assert_eq!(bits(state), after_lift);
+        let mut reset = state.reset_with_undo();
+        assert_eq!(bits(state), [0; ScaledState::<3>::WORDS]);
+        state.swap(&mut reset);
+        assert_eq!(bits(state), after_lift);
+        state.swap(&mut reset);
+        assert_eq!(bits(state), [0; ScaledState::<3>::WORDS]);
+    }
+
+    #[test]
+    fn a_lifting_overflow_leaves_the_other_channels_untouched() {
+        let mut state = ScaledState::plain([f64::from_bits(1), f64::MAX]);
+        assert!(state.try_rescale_with_undo(ScalePower::from_exponent(512)).is_none());
+        assert!(state.scale().is_plain());
+        assert_eq!(state.words().map(f64::to_bits), [1, f64::MAX.to_bits()]);
     }
 
     #[test]

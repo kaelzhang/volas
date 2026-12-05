@@ -217,7 +217,7 @@ fn sparse_restoration_keeps_node_records_and_advance_work_bounded() {
                 restored.mean();
             }
         });
-        let (live, reserved) = restored.sparse.as_ref().unwrap().node_usage();
+        let (live, reserved) = restored.sparse.node_usage();
         assert!(live <= reserved && reserved <= node_limit(window).unwrap());
         println!("sparse window={window} rows=128 work={work} words={} nodes={live}/{reserved}", saved.len());
     }
@@ -285,4 +285,192 @@ fn a_full_compact_expansion_compacts_before_adding_one_more_term() {
     ring.sum.compress();
     ring.push_f64(0.5);
     assert_eq!(restored.total(), ring.total());
+}
+
+#[test]
+fn a_native_compact_expansion_round_trips_at_an_even_midpoint() {
+    let mut ring = SlidingWideSum::new(3);
+    // The low bit moves 1 + half an ulp across the rounding boundary.
+    ring.push_f64(1.0);
+    ring.push_f64(2.0_f64.powi(-53));
+    ring.push_f64(f64::from_bits(1));
+    let frame = snapshot(&ring);
+    let opened = SlidingWideSum::decode(3, &frame, usize::MAX).unwrap();
+    assert_eq!(bits(&snapshot(&opened)), bits(&frame));
+    assert_eq!(opened.total(), Wide::of(1.0_f64.next_up()));
+}
+
+#[test]
+fn exchanging_full_ring_replacements_restores_both_ieee_endpoints() {
+    let mut ring = SlidingWideSum::new(3);
+    let tiny = f64::from_bits(1);
+    let nan = f64::from_bits(0xfff8_0000_0000_0007);
+    for value in [2.0, tiny, -0.0, 0.0, -0.0] {
+        ring.push_f64(value);
+    }
+    let prefix = bits(&snapshot(&ring));
+    let mut original = ring.push_with_undo(Wide::of(nan)).unwrap();
+    let published = bits(&snapshot(&ring));
+    assert_eq!(published[2], 0.0_f64.to_bits());
+    assert_eq!(published[15], nan.to_bits());
+    assert!(ring.mean().value().is_nan());
+    assert!(ring.has_nonfinite());
+
+    for value in [f64::INFINITY, -0.0] {
+        ring.swap_advance(&mut original);
+        assert_eq!(bits(&snapshot(&ring)), prefix);
+        assert!(!ring.has_nonfinite());
+        let mut trial = ring.push_with_undo(Wide::of(value)).unwrap();
+        let replacement = bits(&snapshot(&ring));
+        assert_eq!(replacement[15], value.to_bits());
+        ring.swap_advance(&mut trial);
+        assert_eq!(bits(&snapshot(&ring)), prefix);
+        ring.swap_advance(&mut original);
+        assert_eq!(bits(&snapshot(&ring)), published);
+    }
+}
+
+#[test]
+fn undo_of_unfilled_slots_keeps_earlier_records_reusable() {
+    let mut ring = SlidingWideSum::new(2);
+    let mut first = ring.push_with_undo(Wide::of(-0.0)).unwrap();
+    let mut second = ring.push_with_undo(Wide::of(f64::from_bits(1))).unwrap();
+    let end = bits(&snapshot(&ring));
+    ring.swap_advance(&mut second);
+    assert_eq!(ring.total().value().to_bits(), (-0.0_f64).to_bits());
+    ring.swap_advance(&mut first);
+    assert!(ring.is_empty());
+    ring.swap_advance(&mut first);
+    ring.swap_advance(&mut second);
+    assert_eq!(bits(&snapshot(&ring)), end);
+}
+
+#[test]
+fn failed_second_replacement_preserves_the_original_promoted_nodes() {
+    let mut ring = SlidingWideSum::new(2);
+    ring.push_f64(3.0);
+    ring.push_f64(-0.0);
+    let prefix = bits(&snapshot(&ring));
+    let mut old = ring.push_with_undo(Wide::new(1.0, 4000)).unwrap();
+    let promoted = bits(&snapshot(&ring));
+
+    ring.swap_advance(&mut old);
+    assert_eq!(bits(&snapshot(&ring)), prefix);
+    let mut trial = ring.push_with_undo(Wide::new(-1.5, -4000)).unwrap();
+    assert_eq!(ring.total(), Wide::new(-1.5, -4000));
+    ring.swap_advance(&mut trial);
+    assert_eq!(bits(&snapshot(&ring)), prefix);
+    assert!(matches!(ring.push_with_undo(Wide::new(1.0, i64::MAX)), Err(WideWindowError::Invalid)));
+    assert_eq!(bits(&snapshot(&ring)), prefix);
+    ring.swap_advance(&mut old);
+    assert_eq!(bits(&snapshot(&ring)), promoted);
+
+    ring.push_f64(8.0);
+    ring.push_f64(9.0);
+    assert_eq!(ring.total(), Wide::of(17.0));
+}
+
+#[test]
+fn reset_exchanges_metadata_while_trial_writes_are_reversed() {
+    let mut ring = SlidingWideSum::new(2);
+    let high = Wide::new(1.0, 2000);
+    ring.push(-high);
+    ring.push_f64(1.0);
+    let first = bits(&snapshot(&ring));
+    let mut last = ring.push_with_undo(high).unwrap();
+    let before = bits(&snapshot(&ring));
+    let mut reset = ring.reset_record();
+    let empty = bits(&snapshot(&ring));
+    assert!(ring.is_empty());
+    assert_eq!(ring.total().value().to_bits(), 0);
+
+    let trial_a = ring.push_with_undo(Wide::new(1.5, -2222)).unwrap();
+    let trial_b = ring.push_with_undo(Wide::new(-1.0, -2800)).unwrap();
+    ring.undo(trial_b);
+    ring.undo(trial_a);
+    assert_eq!(bits(&snapshot(&ring)), empty);
+    ring.swap_reset(&mut reset);
+    assert_eq!(bits(&snapshot(&ring)), before);
+    ring.swap_advance(&mut last);
+    assert_eq!(bits(&snapshot(&ring)), first);
+    ring.swap_advance(&mut last);
+    ring.swap_reset(&mut reset);
+    assert_eq!(bits(&snapshot(&ring)), empty);
+}
+
+#[test]
+fn a_sparse_reservation_failure_during_promotion_leaves_compact_state_retryable() {
+    use super::sparse::{SparseSum, UPDATE_NODES, node_limit};
+
+    let compact = SlidingWideSum::compact_storage(2).unwrap();
+    let per_node = SparseSum::max_bytes(2).unwrap() / node_limit(2).unwrap();
+    let capacity = compact + UPDATE_NODES * per_node;
+    let mut ring = SlidingWideSum::try_new(2, capacity).unwrap();
+    assert_eq!(ring.storage_bytes(), capacity);
+    ring.push_f64(3.0);
+    let before = bits(&snapshot(&ring));
+    assert!(matches!(ring.push_with_undo(Wide::new(1.0, 4000)), Err(WideWindowError::Memory)));
+    assert_eq!(bits(&snapshot(&ring)), before);
+    ring.push_f64(5.0);
+    assert_eq!(ring.total(), Wide::of(8.0));
+}
+
+#[test]
+fn sparse_exchange_matches_an_integer_oracle_across_binades_and_carries() {
+    use crate::exact::work::measure_work;
+    use num_bigint::{BigInt, BigUint, Sign};
+
+    // All inputs are signed integral multiples of 2^-2081. Compute the
+    // exact sum as an integer, then divide and round a 53-bit quotient.
+    fn oracle(input: &[(i32, usize)], count: usize) -> Wide {
+        let exact: BigInt = input.iter().map(|&(n, shift)| BigInt::from(n) << shift).sum();
+        if exact == BigInt::ZERO {
+            return Wide::of(0.0);
+        }
+        let den = BigUint::from(count);
+        let magnitude = exact.magnitude();
+        let top = i64::try_from(magnitude.bits()).unwrap() - 1;
+        let mut bit = top - i64::from(count.ilog2()) - 52;
+        let divide = |bit: i64| {
+            if bit < 0 {
+                (magnitude << ((-bit) as usize), den.clone())
+            } else {
+                (magnitude.clone(), &den << bit as usize)
+            }
+        };
+        let (mut num, mut den) = divide(bit);
+        let mut q = &num / &den;
+        if q.bits() < 53 {
+            bit -= 1;
+            (num, den) = divide(bit);
+            q = &num / &den;
+        }
+        let q = q.iter_u64_digits().next().unwrap();
+        let twice = (num % &den) << 1_usize;
+        let rounded = (q + u64::from(twice > den || (twice == den && q & 1 != 0))) as f64;
+        Wide::new(if exact.sign() == Sign::Minus { -rounded } else { rounded }, bit - 2081)
+    }
+
+    // A distant negative high bit borrows through all intervening empty
+    // limbs. The nearby signed digits cross limb and binary64 binade edges.
+    let terms = [(-1, 4160), (-1, 0), (1, 4160), (3, 63), (-1, 64), (1, 127), (-1, 127)];
+    let wide = |(n, s): (i32, usize)| Wide::new(f64::from(n), s as i64 - 2081);
+    let mut ring = SlidingWideSum::try_new(3, SlidingWideSum::max_storage(3).unwrap()).unwrap();
+    let mut last = [0, 0];
+    for (index, &term) in terms.iter().enumerate() {
+        let before = bits(&snapshot(&ring));
+        let (mut undo, advance) = measure_work(16 * 4 * 59 + 1, || ring.push_with_undo(wide(term)).unwrap());
+        let retained = &terms[(index + 1).saturating_sub(3)..=index];
+        assert_eq!(ring.total(), oracle(retained, 1));
+        assert_eq!(ring.mean(), oracle(retained, retained.len()));
+        let after = bits(&snapshot(&ring));
+
+        let (_, reverse) = measure_work(super::sparse::UPDATE_NODES + 1, || ring.swap_advance(&mut undo));
+        assert_eq!(bits(&snapshot(&ring)), before);
+        ring.swap_advance(&mut undo);
+        assert_eq!(bits(&snapshot(&ring)), after);
+        last[0] = last[0].max(advance);
+        last[1] = last[1].max(reverse);
+    }
+    println!("wide sparse advance visits={} swap visits={}", last[0], last[1]);
 }

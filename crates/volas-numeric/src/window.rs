@@ -25,7 +25,7 @@ mod sum;
 mod variance;
 mod weighted;
 mod wide_ring;
-pub use wide_ring::{SlidingWideSum, SlidingWideSums, WideWindowError, WideWindowReset, WideWindowUndo};
+pub use wide_ring::{SlidingWideSum, SlidingWideSums, WideWindowError, WideWindowReset, WideWindowResetUndo, WideWindowUndo};
 pub use exp::{ExpWindow, LsbExpWindow, PeakWindow};
 pub use pair::{PairStatistic, SlidingBeta, SlidingCorrel, SlidingPairSums, correl_window_recover};
 pub use quotient::SlidingQuotientSum;
