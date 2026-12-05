@@ -355,12 +355,7 @@ impl Validity {
             if Arc::strong_count(arc) > 1 {
                 // `Arc::make_mut` will clone `arc.full`, so the allocation will no longer
                 // be uniquely owned even if `arc.full` currently has a single owner.
-                if arc.full.has_tail(add) {
-                    return Ok(0);
-                }
-                let needed = cur.checked_add(add).ok_or_else(crate::column::capacity::capacity_error)?;
-                let cap = crate::materialization::growth_capacity(cur, needed);
-                return Ok((cap as u128).saturating_mul(std::mem::size_of::<u64>() as u128));
+                return arc.full.growth_bytes_after_clone(cur, add);
             }
             return arc.full.growth_bytes(cur, add);
         }
@@ -378,11 +373,7 @@ impl Validity {
             let cur = arc.full.len();
             let word = (from / 64).min(cur);
             if Arc::strong_count(arc) > 1 {
-                if word >= cur && arc.full.has_tail(0) {
-                    return Ok(0);
-                }
-                let cap = crate::materialization::growth_capacity(cur, cur);
-                return Ok((cap as u128).saturating_mul(std::mem::size_of::<u64>() as u128));
+                return arc.full.growth_bytes_after_clone(word, 0);
             }
             return arc.full.growth_bytes(word, 0);
         }
@@ -859,6 +850,24 @@ mod tests_views;
 #[cfg(test)]
 mod growth_spare_tests {
     use super::*;
+    #[test]
+    fn append_reserves_a_shared_bitmap_copy_for_another_full_word() {
+        let len = 64;
+        let added = 65;
+        let snapshot = Validity::from_valid_iter(len, (0..len).map(|i| i != 0)).unwrap();
+        let mut mask = snapshot.clone();
+        // The append requires two full words, past the original allocation's tail room.
+        mask.prepare_growth(len, added, true).unwrap();
+        mask.extend_missing(len, added);
+
+        assert_eq!(mask.bitmap().unwrap().len(), len + added);
+        assert_eq!(mask.null_count(), 1 + added);
+        assert!(mask.is_valid(len - 1));
+        assert!(!mask.is_valid(len));
+        assert_eq!(snapshot.bitmap().unwrap().len(), len);
+        assert_eq!(snapshot.null_count(), 1);
+    }
+
     #[test]
     fn shared_and_first_masks_keep_the_next_words_spare() {
         let sparse = Validity::from_valid_iter(512, (0..512).map(|i| i != 0)).unwrap();

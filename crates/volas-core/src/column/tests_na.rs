@@ -391,6 +391,21 @@ fn scatter_preserves_validity() {
 }
 
 #[test]
+fn write_rows_copies_a_shared_full_bitmap_word() {
+    // The 65th cell puts the first 64 validity bits in shared storage.
+    let present = std::array::from_fn::<_, 65, _>(|row| row != 0);
+    let snapshot = na_i64(&[7; 65], &present);
+    let mut column = snapshot.clone();
+    column.write_rows(0, &Column::i64(vec![9])).unwrap();
+
+    let mut expected = [7.0; 65];
+    expected[0] = 9.0;
+    assert_na(&column, &expected);
+    expected[0] = f64::NAN;
+    assert_na(&snapshot, &expected);
+}
+
+#[test]
 fn na_of_and_select_edge_arms() {
     // `na_of` (the where/mask default `other`) for the remaining dtypes
     assert!(matches!(Column::na_of(DType::F32, 2).unwrap(), Column { data: ColumnData::F32(_) }));

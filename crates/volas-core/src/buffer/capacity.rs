@@ -145,7 +145,20 @@ impl<T: Element + Clone> Buffer<T> {
         Ok(self.plan_growth(additional)?.bytes::<T>())
     }
 
+    /// Bytes a reservation would require after cloning this view. The clone
+    /// publishes every visible row, even if this view is currently the sole owner.
+    pub(crate) fn growth_bytes_after_clone(&self, from: usize, additional: usize) -> crate::Result<u128> {
+        if from >= self.len && self.has_tail(additional) {
+            return Ok(0);
+        }
+        Ok(self.plan_growth_for_owner(additional, false)?.bytes::<T>())
+    }
+
     fn plan_growth(&self, additional: usize) -> crate::Result<BufferGrowth> {
+        self.plan_growth_for_owner(additional, self.is_sole_owner())
+    }
+
+    fn plan_growth_for_owner(&self, additional: usize, sole_owner: bool) -> crate::Result<BufferGrowth> {
         let needed = self
             .len
             .checked_add(additional)
@@ -156,7 +169,7 @@ impl<T: Element + Clone> Buffer<T> {
             let initial = if std::mem::size_of::<T>() == 1 { 8 } else { 4 };
             crate::materialization::growth_capacity(capacity, needed).max(initial)
         };
-        Ok(if self.is_sole_owner() {
+        Ok(if sole_owner {
             let capacity = self.capacity();
             if capacity >= needed {
                 BufferGrowth::Reset
