@@ -251,7 +251,11 @@ impl DataFrame {
     ) -> Result<PreparedFrameIndex> {
         let added = plan.appended();
         let replaces = plan.replaces();
-        let index_bytes = self.index.growth_bytes(plan)?;
+        // Staging shares the label buffers, which can change the growth action.
+        // Price the same index that will redeem the slot.
+        let staged_index = (Arc::strong_count(&self.index) != 1).then(|| (*self.index).clone());
+        let index = staged_index.as_ref().unwrap_or(&self.index);
+        let index_bytes = index.growth_bytes(plan)?;
         let mut col_bytes = 0u128;
         if !cols_ready {
             for pos in 0..self.columns.len() {
@@ -263,7 +267,7 @@ impl DataFrame {
             }
         }
         let (count, role) = if col_bytes == 0 {
-            (self.index.growth_count(plan), self.index.growth_role())
+            (index.growth_count(plan), index.growth_role())
         } else {
             (self.height.saturating_add(added), "column growth")
         };
@@ -316,16 +320,15 @@ impl DataFrame {
                 }
             }
         }
-        let prepared = if Arc::strong_count(&self.index) == 1 {
+        let prepared = if let Some(mut candidate) = staged_index {
+            candidate
+                .prepare_append_admitted(plan, &mut admitted, index_slot)
+                .map(|p| PreparedFrameIndex::Staged(Arc::new(candidate), p))
+        } else {
             Arc::get_mut(&mut self.index)
                 .expect("sole index owner")
                 .prepare_append_admitted(plan, &mut admitted, index_slot)
                 .map(PreparedFrameIndex::InPlace)
-        } else {
-            let mut candidate = (*self.index).clone();
-            candidate
-                .prepare_append_admitted(plan, &mut admitted, index_slot)
-                .map(|p| PreparedFrameIndex::Staged(Arc::new(candidate), p))
         };
         match prepared {
             Ok(prepared) => {
