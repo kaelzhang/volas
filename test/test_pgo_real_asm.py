@@ -105,7 +105,6 @@ def test_real_llvm_tabs_targets_and_relocation(tmp_path, monkeypatch, arch):
         assert "\t" in text
         site = tmp_path / "site"
         site.mkdir(exist_ok=True)
-        shutil.copy2(obj, site / "volas_rs.so")
         report = tmp_path / f"report{padding}"
         real_output = pgo_asm.output
 
@@ -114,7 +113,9 @@ def test_real_llvm_tabs_targets_and_relocation(tmp_path, monkeypatch, arch):
 
         with monkeypatch.context() as patch:
             patch.setattr(pgo_asm, "output", output)
-            patch.setattr(pgo_asm, "manifest", lambda _: {"mode": "normal"})
+            patch.setattr(pgo_asm, "manifest", lambda _: {
+                "mode": "normal", "native_debug": {"path": str(obj), "sha256": pgo_asm.sha(obj)},
+            })
             patch.setattr(
                 sys, "argv", ["pgo_asm", "--site", str(site), "--output", str(report)]
             )

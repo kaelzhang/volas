@@ -95,15 +95,24 @@ def linked_release(tmp_path_factory):
     )
     assert (generated / "build.json").is_file()
     templates = {}
-    for mode in ("normal", "use"):
-        templates[mode] = B.build(
-            root,
-            root / "templates",
-            mode,
-            HOST,
-            ident,
-            profile if mode == "use" else None,
-        )[0]
+    original_run = B.run
+
+    def save_compiler_wheel(cmd, log, *args, **kwargs):
+        original_run(cmd, log, *args, **kwargs)
+        if log.name == "build.log":
+            shutil.copytree(log.parent / "wheels", log.parent / "compiler-wheels")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(B, "run", save_compiler_wheel)
+        for mode in ("normal", "use"):
+            templates[mode] = B.build(
+                root,
+                root / "templates",
+                mode,
+                HOST,
+                ident,
+                profile if mode == "use" else None,
+            )[0]
     for stage in templates.values():
         assert (stage / "build.json").exists()
         assert not (stage / "site/volas-build.json").exists()
@@ -141,7 +150,7 @@ def test_final_identity_after_checks(
             template, stage = templates[mode], Path(log).parent
             shutil.copy2(template / "build.log", log)
             shutil.copy2(template / "rustc-argv.jsonl", stage / "rustc-argv.jsonl")
-            shutil.copytree(template / "wheels", stage / "wheels")
+            shutil.copytree(template / "compiler-wheels", stage / "wheels")
         elif Path(log).name == "smoke.log":
             if failure == "smoke":
                 raise subprocess.CalledProcessError(1, cmd)
@@ -253,3 +262,31 @@ def test_release_flags_reject_coverage(mode, flag, tmp_path):
     flags = [flag] + ([f"-Cprofile-{mode}={feedback}"] if feedback else [])
     with pytest.raises(ValueError, match="coverage instrumentation"):
         B.validate_flags(flags, mode, feedback)
+
+
+def test_release_wheel_discards_local_symbols_but_keeps_the_initializer(linked_release):
+    _, _, llvm, _, _, templates = linked_release
+    for stage in templates.values():
+        native, = (stage / "site" / "volas_rs").glob("volas_rs*.so")
+        symbols = subprocess.check_output(
+            [str(llvm.with_name("llvm-nm")), "--defined-only", str(native)], text=True,
+        )
+        assert " T " in symbols and "PyInit_volas_rs" in symbols
+        assert not any(" t " in line and "volas_rs" in line for line in symbols.splitlines())
+
+
+def test_release_identity_retains_the_unstripped_native(linked_release):
+    import json
+
+    _, _, llvm, _, _, templates = linked_release
+    for stage in templates.values():
+        manifest = json.loads((stage / "build.json").read_text())
+        debug = manifest.get("native_debug")
+        assert debug, "release build identity has no unstripped native artifact"
+        path = Path(debug["path"])
+        assert path.is_relative_to(stage)
+        assert B.digest(path) == debug["sha256"] != manifest["native_sha256"]
+        symbols = subprocess.check_output(
+            [str(llvm.with_name("llvm-nm")), "--defined-only", str(path)], text=True,
+        )
+        assert any(" t " in line and "volas_rs" in line for line in symbols.splitlines())

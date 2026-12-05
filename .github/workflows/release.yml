@@ -99,6 +99,7 @@ jobs:
         with:
           toolchain: ${{ steps.toolchain.outputs.rust }}
           targets: ${{ matrix.platform.target }}
+          components: ${{ steps.toolchain.outputs.components }}
 
       # rustc writes the source paths of the workspace and of the Cargo registry into
       # the library; they are remapped to fixed names so no build-machine path ships.
@@ -131,16 +132,13 @@ jobs:
           maturin-version: v${{ steps.toolchain.outputs.maturin }}
           rust-toolchain: ${{ steps.toolchain.outputs.rust }}
           target: ${{ matrix.platform.target }}
-          args: --release --locked --out dist --interpreter python
+          args: --release --locked --target-dir target --out dist --interpreter python
 
-      # The SBOM maturin writes names the workspace crates by their absolute source
-      # path; they are renamed to the remapped workspace, then every file of the wheel
-      # is checked for a build-machine path before the wheel can ship. Check the
-      # typing files in the archive, including in wheels built for another CPU.
+      # Finish the native image and SBOM before validating and installing this wheel.
       - name: Check wheel contents
         shell: bash
         run: |
-          python scripts/release_artifacts.py normalize --workspace "$GITHUB_WORKSPACE" dist/*.whl
+          python scripts/release_artifacts.py finalize-wheel --workspace "$GITHUB_WORKSPACE" --audit-dir wheel-audit --target ${{ matrix.platform.target }} --revision "$GITHUB_SHA" dist/*.whl
           python scripts/release_artifacts.py check --workspace "$GITHUB_WORKSPACE" dist/*.whl
           python scripts/release_artifacts.py check-wheel-typing dist/*.whl
 
@@ -166,6 +164,13 @@ jobs:
         with:
           name: wheels-${{ matrix.platform.label }}-py${{ matrix.python-version }}
           path: dist/*.whl
+          if-no-files-found: error
+
+      - name: Retain native symbols for audit
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: wheel-audit-${{ matrix.platform.label }}-py${{ matrix.python-version }}
+          path: wheel-audit/
           if-no-files-found: error
 
   build-sdist:

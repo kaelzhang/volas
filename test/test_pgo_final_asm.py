@@ -9,6 +9,7 @@ import sys
 
 import pytest
 
+from scripts.build_config import sha
 from test.pgo_toolchain import ROOT, HOST, LLVM
 
 FIXTURES = Path(__file__).with_name("fixtures") / "pgo-asm"
@@ -32,8 +33,10 @@ def final_report(
     site = tmp_path / "site"
     site.mkdir(parents=True, exist_ok=True)
     (site / "volas_rs.so").touch()
+    native = tmp_path / "unstripped-volas_rs.so"
+    native.touch()
     if library:
-        shutil.copyfile(library, site / "volas_rs.so")
+        shutil.copyfile(library, native)
     report = tmp_path / "report"
     real_output = pgo_asm.output
 
@@ -46,7 +49,9 @@ def final_report(
     with monkeypatch.context() as patch:
         if text is not None:
             patch.setattr(pgo_asm, "output", output)
-        patch.setattr(pgo_asm, "manifest", lambda _: {"mode": "normal"})
+        patch.setattr(pgo_asm, "manifest", lambda _: {
+            "mode": "normal", "native_debug": {"path": str(native), "sha256": sha(native)},
+        })
         (tmp_path / "hot_asm_inventory.txt").write_text(
             "".join(f"core|{name}|max|test\n" for name in inventory)
         )

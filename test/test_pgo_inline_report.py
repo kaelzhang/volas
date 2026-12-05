@@ -9,12 +9,20 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import pgo_asm  # noqa: E402
-from build_config import source_hash  # noqa: E402
+from build_config import sha, source_hash  # noqa: E402
 
 FOLD_CONTAINER = (
     "volas_rs::frame_tf::_$LT$impl$u20$volas_rs..frame..PyDataFrame$GT$::fold_bars"
 )
 EXECUTE_CONTAINER = "volas_directive::exec::execute_node"
+
+
+def build_with_symbols(tmp_path, source):
+    native = tmp_path / "unstripped-volas_rs.so"
+    native.write_bytes(b"unstripped native image")
+    return {"identity": {"source": source}, "native_debug": {
+        "path": str(native), "sha256": sha(native),
+    }}
 
 
 @pytest.mark.parametrize("suffix", ["", "::h0123456789abcdef"])
@@ -25,7 +33,8 @@ def test_final_report_covers_inlined_inventory_without_zero_counts(tmp_path, mon
     site.mkdir()
     (site / "volas_rs.so").touch()
     source = source_hash(ROOT)
-    monkeypatch.setattr(pgo_asm, "manifest", lambda _: {"identity": {"source": source}})
+    build = build_with_symbols(tmp_path, source)
+    monkeypatch.setattr(pgo_asm, "manifest", lambda _: build)
     monkeypatch.setattr(pgo_asm, "disassemble", lambda *a: f"""00001000 <{prefix}{fold}{suffix}>:
 1000: bl 0x2000
 1004: ret
@@ -55,6 +64,16 @@ def test_inline_source_mismatch_fails_before_reporting(tmp_path, monkeypatch):
         pgo_asm.main()
 
 
+def test_report_rejects_a_modified_unstripped_binary(tmp_path, monkeypatch):
+    build = build_with_symbols(tmp_path, "")
+    Path(build["native_debug"]["path"]).write_bytes(b"different linked image")
+    monkeypatch.setattr(pgo_asm, "manifest", lambda _: build)
+    monkeypatch.setattr(sys, "argv", ["pgo_asm", "--site", str(tmp_path), "--output", str(tmp_path / "out")])
+    with pytest.raises(ValueError, match="unstripped native library hash mismatch"):
+        pgo_asm.main()
+    assert not (tmp_path / "out").exists()
+
+
 def test_inline_mapping_rejects_unrelated_or_similarly_named_containers():
     evidence = pgo_asm.inline_carriers(ROOT, {
         "volas_core::dataframe::refold_forming_row": {},
@@ -68,7 +87,8 @@ def test_unknown_missing_symbol_cannot_claim_complete_comparison(tmp_path, monke
     site = tmp_path / "site"
     site.mkdir()
     (site / "volas_rs.so").touch()
-    monkeypatch.setattr(pgo_asm, "manifest", lambda _: {"identity": {"source": source_hash(ROOT)}})
+    build = build_with_symbols(tmp_path, source_hash(ROOT))
+    monkeypatch.setattr(pgo_asm, "manifest", lambda _: build)
     monkeypatch.setattr(pgo_asm, "disassemble", lambda *a: "00001000 <other::function>:\n1000: ret\n")
     (tmp_path / "hot_asm_inventory.txt").write_text("core|execute|-|eval\n")
     monkeypatch.setattr(pgo_asm, "__file__", str(tmp_path / "pgo_asm.py"))
@@ -84,7 +104,8 @@ def test_incomplete_base_report_cannot_claim_complete_comparison(tmp_path, monke
     site = tmp_path / "site"
     site.mkdir()
     (site / "volas_rs.so").touch()
-    monkeypatch.setattr(pgo_asm, "manifest", lambda _: {"identity": {"source": source_hash(ROOT)}})
+    build = build_with_symbols(tmp_path, source_hash(ROOT))
+    monkeypatch.setattr(pgo_asm, "manifest", lambda _: build)
     monkeypatch.setattr(pgo_asm, "disassemble", lambda *a: f"""00001000 <{FOLD_CONTAINER}>:
 1000: ret
 00002000 <volas_directive::exec::execute_node>:
@@ -113,7 +134,8 @@ def inline_report_entry(tmp_path, monkeypatch):
     site = tmp_path / "site"
     site.mkdir()
     (site / "volas_rs.so").touch()
-    monkeypatch.setattr(pgo_asm, "manifest", lambda _: {"identity": {"source": source_hash(ROOT)}})
+    build = build_with_symbols(tmp_path, source_hash(ROOT))
+    monkeypatch.setattr(pgo_asm, "manifest", lambda _: build)
     monkeypatch.setattr(pgo_asm, "output", lambda cmd: (
         "host: aarch64-apple-darwin" if "-Vv" in cmd else "/toolchain"
     ))

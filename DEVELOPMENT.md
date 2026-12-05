@@ -141,6 +141,15 @@ anything is uploaded. Locally, `make publish` and `make upload` refuse, and
 the publishable workspace crates together, so dependencies between them can use the
 packages from the same run before the new version reaches crates.io.
 
+The release job and `make build` finalize each delivery wheel with the same
+packaging script. It retains the linked extension for audit, strips local symbols
+from the wheel copy, then records the final payload in the wheel's `RECORD`.
+On macOS it applies `strip -x` and signs the stripped Mach-O ad hoc.
+The local `build.json` and `final.json` identify the retained binary by path
+and SHA-256 under `native_debug`. A linker-produced dSYM is retained there too
+when available. The release job stores the corresponding binary and manifest in
+its per-wheel audit artifact.
+
 ```sh
 make cargo-publish DRY=1    # package and verify the workspace without uploading
 ```
