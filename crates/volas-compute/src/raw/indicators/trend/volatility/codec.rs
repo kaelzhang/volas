@@ -148,11 +148,13 @@ impl VolatilityCodec {
         if !aligned(bars) { return Vec::new(); }
         let n = bars[2].len();
         let Some(mut values) = sink.output(n, f64::NAN) else { return Vec::new(); };
-        let mut next = sink.next_end(self.seed_rows(), n);
+        let mut next = if S::CAPTURE { sink.next_end(self.seed_rows(), n) } else { usize::MAX };
         let width = self.bound_words();
-        self.fold::<true>(bars, bounded, |i, state, value| {
-            values[i] = value;
+        let output = values.as_mut_slice();
+        self.fold::<true>(bars, bounded, move |i, atr, observer, value| {
+            output[i] = value;
             if S::CAPTURE && i + 1 == next {
+                let state = VolatilityState { atr, prior: bars[2][i], observer };
                 sink.record_sized(i, n, width, |words| self.snapshot_bound(state, words));
                 next = sink.next_end(i + 2, n);
             }
@@ -161,41 +163,39 @@ impl VolatilityCodec {
     }
 
     pub fn capture(self, bars: [&[f64]; 3]) -> Option<VolatilityState> {
-        self.fold::<false>(bars, false, |_, _, _| {})
+        let mut live = None;
+        self.fold::<false>(bars, false, |i, atr, observer, _| {
+            live = Some(VolatilityState { atr, prior: bars[2][i], observer });
+        });
+        live
     }
 
     fn fold<const PROJECT: bool>(
         self, bars @ [high, low, close]: [&[f64]; 3], bounded: bool,
-        mut emit: impl FnMut(usize, VolatilityState, f64),
-    ) -> Option<VolatilityState> {
-        if !aligned(bars) || !self.valid() || close.len() < self.seed_rows() { return None; }
-        let mut live = None;
-        let mut record = |i, atr, observer, value| {
-            let state = VolatilityState { atr, prior: close[i], observer };
-            live = Some(state);
-            emit(i, state, value);
-        };
+        mut emit: impl FnMut(usize, Atr, Observer, f64),
+    ) {
+        if !aligned(bars) || !self.valid() || close.len() < self.seed_rows() { return; }
         match self.projection {
             Projection::Atr => {
                 self.fold_atr(bars, bounded, |i, atr| {
-                    record(i, atr, Observer::Range, if PROJECT { atr.value() } else { 0.0 });
+                    emit(i, atr, Observer::Range, if PROJECT { atr.value() } else { 0.0 });
                 });
             }
             Projection::Natr => {
                 self.fold_atr(bars, bounded, |i, atr| {
-                    record(i, atr, Observer::Range, if PROJECT { atr.natr(close[i]) } else { 0.0 });
+                    emit(i, atr, Observer::Range, if PROJECT { atr.natr(close[i]) } else { 0.0 });
                 });
             }
             Projection::Band(mult, upper) => {
                 let mult = if upper { mult } else { -mult };
                 self.fold_channel(bars, bounded, |i, atr, ema| {
-                    record(i, atr, Observer::Channel(ema), if PROJECT { channel_band(atr, ema, mult) } else { 0.0 });
-                })?;
+                    emit(i, atr, Observer::Channel(ema), if PROJECT { channel_band(atr, ema, mult) } else { 0.0 });
+                });
             }
             Projection::Width(mult) => {
                 self.fold_channel(bars, bounded, |i, atr, ema| {
-                    record(i, atr, Observer::Channel(ema), if PROJECT { atr.kcw(ema.scaled(), mult) } else { 0.0 });
-                })?;
+                    emit(i, atr, Observer::Channel(ema), if PROJECT { atr.kcw(ema.scaled(), mult) } else { 0.0 });
+                });
             }
             Projection::Trend(mult, direction) => {
                 let mut trailing: Option<(TrailingBands, f64)> = None;
@@ -206,11 +206,10 @@ impl VolatilityCodec {
                         None => TrailingBands::new(atr, mid, mult),
                     };
                     trailing = Some((bands, close[i]));
-                    record(i, atr, Observer::Trend(bands), if PROJECT { bands.value(direction) } else { 0.0 });
+                    emit(i, atr, Observer::Trend(bands), if PROJECT { bands.value(direction) } else { 0.0 });
                 });
             }
         }
-        live
     }
 
     #[inline]
@@ -228,9 +227,9 @@ impl VolatilityCodec {
     fn fold_channel(
         self, bars @ [_, _, close]: [&[f64]; 3], bounded: bool,
         mut emit: impl FnMut(usize, Atr, SmoothingState),
-    ) -> Option<()> {
+    ) {
         let codec = self.ema();
-        let (mut end, mut ema) = codec.start(close)?;
+        let Some((mut end, mut ema)) = codec.start(close) else { return; };
         self.fold_atr(bars, bounded, |i, atr| {
             if i < end { return; }
             for &price in &close[end + 1..=i] {
@@ -239,7 +238,6 @@ impl VolatilityCodec {
             end = i;
             emit(i, atr, ema);
         });
-        Some(())
     }
 
     fn observe(self, state: &mut VolatilityState, atr: Atr, [high, low, close]: [f64; 3]) -> f64 {
