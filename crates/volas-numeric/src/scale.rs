@@ -1,6 +1,7 @@
 //! Causal binary scales for recursive state and homogeneous calculations.
 
 use crate::ieee::{DECAY_EDGE, near_decay, shift_wide_exp};
+use crate::state_words::{HALF_WORDS, decode_u64, encode_u64};
 use crate::wide::Wide;
 
 const BLOCK: i32 = 512;
@@ -46,22 +47,24 @@ impl Magnitude {
 /// Scales legitimately exceed the single-`f64` exponent range (~2099 bits) on
 /// long runs of zero inputs. Ratios of values with a common decay remain
 /// representable because the common scaling cancels.
-/// Admission and growth therefore share the `i32` block ceiling (`0..=i32::MAX`
-/// multiples of `BLOCK`); `volas_numeric::ieee::shift` owns the O(1) saturation
-/// bound when projecting back to `f64`, and `Wide` carries an `i64` exponent.
+/// The exponent ceiling reserves headroom above 512 bits of growth per
+/// exactly representable row position, including the seed and arithmetic.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ScalePower(i32);
+pub struct ScalePower(i64);
 
 impl ScalePower {
     pub const PLAIN: Self = Self(0);
     pub const BLOCK: i32 = BLOCK;
     pub const LOWER_BITS: i32 = -64;
-    pub const LOWERED: Self = Self(Self::LOWER_BITS);
+    pub const LOWERED: Self = Self(Self::LOWER_BITS as i64);
     pub const RAISED: Self = Self(64);
+    pub const WORDS: usize = HALF_WORDS;
+    pub const MAX_EXPONENT: i64 = (1_i64 << 62) + 4096;
 
-    /// Construct the binary units for a known exponent.
+    /// Construct the binary units for an exponent within the arithmetic bound.
     #[inline(always)]
-    pub const fn from_exponent(power: i32) -> Self {
+    pub const fn from_exponent(power: i64) -> Self {
+        assert!(power.unsigned_abs() <= Self::MAX_EXPONENT as u64);
         Self(power)
     }
 
@@ -77,11 +80,11 @@ impl ScalePower {
 
     #[inline(always)]
     pub fn is_decay(self) -> bool {
-        self.0 >= 0 && self.0 % BLOCK == 0
+        self.0 >= 0 && self.0 % i64::from(BLOCK) == 0
     }
 
     #[inline(always)]
-    pub const fn exponent(self) -> i32 {
+    pub const fn exponent(self) -> i64 {
         self.0
     }
 
@@ -97,14 +100,15 @@ impl ScalePower {
     }
 
 
+    /// Decode the low and high 32-bit halves of a signed exponent.
     #[inline]
-    pub fn decode(word: f64) -> Option<Self> {
-        let power = word as i32;
-        (word == f64::from(power)).then_some(Self(power))
+    pub fn decode(words: &[f64]) -> Option<Self> {
+        let power = decode_u64(<[f64; HALF_WORDS]>::try_from(words).ok()?)? as i64;
+        (power.unsigned_abs() <= Self::MAX_EXPONENT as u64).then_some(Self(power))
     }
 
-    pub fn encode(self) -> f64 {
-        f64::from(self.0)
+    pub fn encode(self) -> [f64; Self::WORDS] {
+        encode_u64(self.0 as u64)
     }
 
     /// Called before the step with the peak of the live recurrence in its
@@ -132,11 +136,11 @@ impl ScalePower {
         }
         let input_at_scale = self.input(input.0);
         if input_at_scale >= HEADROOM {
-            return Self(BLOCK);
+            return Self(i64::from(BLOCK));
         }
         let admitted = carried.0.max(input_at_scale);
-        if (near_decay(admitted) || small_stage && admitted < GROUP_LIMIT) && self.0 <= i32::MAX - BLOCK {
-            Self(self.0 + BLOCK)
+        if (near_decay(admitted) || small_stage && admitted < GROUP_LIMIT) && self.0 <= Self::MAX_EXPONENT - i64::from(BLOCK) {
+            Self(self.0 + i64::from(BLOCK))
         } else {
             self
         }
@@ -154,14 +158,14 @@ impl ScalePower {
         }
         let input_at_scale = self.input(input.0);
         if input_at_scale >= HEADROOM {
-            return if input.0 < GROUP_LIMIT { Self(BLOCK) } else { Self::PLAIN };
+            return if input.0 < GROUP_LIMIT { Self(i64::from(BLOCK)) } else { Self::PLAIN };
         }
         let small_input = values.iter().any(|&v| near_decay(self.input(v)));
         let admitted = carried.0.max(input_at_scale);
         if (near_decay(admitted) || (small_stage || small_input) && admitted < GROUP_LIMIT)
-            && self.0 <= i32::MAX - BLOCK
+            && self.0 <= Self::MAX_EXPONENT - i64::from(BLOCK)
         {
-            Self(self.0 + BLOCK)
+            Self(self.0 + i64::from(BLOCK))
         } else {
             self
         }
@@ -179,7 +183,7 @@ impl ScalePower {
         } else {
             #[cfg(any(test, feature = "test-work"))]
             work::count(1);
-            let delta = i64::from(self.0) - i64::from(from.0);
+            let delta = self.0.saturating_sub(from.0);
             match delta {
                 -64 => lower(value),
                 64 => raise(value),
@@ -194,7 +198,7 @@ impl ScalePower {
     }
 
     pub fn to_wide(self, value: f64) -> Wide {
-        Wide::new(value, -i64::from(self.0))
+        Wide::new(value, -self.0)
     }
 
     pub fn ratio(num: f64, num_scale: Self, den: f64, den_scale: Self) -> Wide {
@@ -248,7 +252,7 @@ pub struct ScaledState<const N: usize> {
 
 impl<const N: usize> ScaledState<N> {
     /// The number of state words: the `N` values and the scale.
-    pub const WORDS: usize = N + 1;
+    pub const WORDS: usize = N + ScalePower::WORDS;
 
     /// Values carried plainly.
     #[inline(always)]
@@ -274,6 +278,40 @@ impl<const N: usize> ScaledState<N> {
     pub fn rescale_to(&mut self, desired: ScalePower) {
         rescale_slice(&mut self.words, self.scale, desired);
         self.scale = desired;
+    }
+
+    /// Change units only when every carried float can make the round trip exactly.
+    pub fn try_rescale_to(&mut self, desired: ScalePower) -> bool {
+        let words = self.words.map(|word| desired.convert(word, self.scale));
+        if words.iter().zip(self.words).any(|(&scaled, original)| {
+            self.scale.convert(scaled, desired).to_bits() != original.to_bits()
+        }) {
+            return false;
+        }
+        *self = Self::scaled(words, desired);
+        true
+    }
+
+    /// Read every activity in physical units without a binary64 projection.
+    pub fn wide_values(&self) -> [Wide; N] {
+        self.words.map(|word| self.scale.to_wide(word))
+    }
+
+    /// Write exactly one state frame without allocating or modifying a wrong-size output.
+    pub fn encode_into(&self, out: &mut [f64]) -> bool {
+        if out.len() != Self::WORDS {
+            return false;
+        }
+        self.write_state(out);
+        true
+    }
+
+    /// Restore exactly one state frame, including raw IEEE words and their bits.
+    pub fn decode(words: &[f64]) -> Option<Self> {
+        if words.len() != Self::WORDS {
+            return None;
+        }
+        Self::from_state_in::<false>(words)
     }
 
     pub fn to_vec(&self) -> Vec<f64> {
@@ -384,7 +422,7 @@ impl<const N: usize> ScaledState<N> {
     /// Append the state words: the values as carried, then their binary scale.
     pub fn state(&self, out: &mut Vec<f64>) {
         out.extend_from_slice(&self.words);
-        out.push(self.scale.encode());
+        out.extend_from_slice(&self.scale.encode());
     }
 
     /// The state words followed by `rest` — a kernel's carried state.
@@ -399,7 +437,7 @@ impl<const N: usize> ScaledState<N> {
     pub fn write_state(&self, next: &mut [f64]) {
         let (words, scale) = next.split_at_mut(N);
         words.copy_from_slice(&self.words);
-        scale.copy_from_slice(&[self.scale.encode()]);
+        scale.copy_from_slice(&self.scale.encode());
     }
 
     /// Encode this scaled group followed by another part of the caller's state.
@@ -417,7 +455,7 @@ impl<const N: usize> ScaledState<N> {
         if COMPLETE && words.iter().any(|w| !w.is_finite()) {
             return None;
         }
-        Some(Self::scaled(words, ScalePower::decode(*state.get(N)?)?))
+        Some(Self::scaled(words, ScalePower::decode(state.get(N..Self::WORDS)?)?))
     }
 
     /// Complete-domain [`from_state_in`](Self::from_state_in): every carried word is finite.
@@ -549,7 +587,7 @@ mod tests {
         assert_eq!(total.value(), f64::INFINITY);
         let mut state = Vec::new();
         total.state(&mut state);
-        assert_eq!(state[1], -64.0);
+        assert_eq!(&state[1..], &ScalePower::LOWERED.encode());
         let total = Total::from_state(&state).unwrap().plus(-f64::MAX);
         assert_eq!(total.value(), f64::MAX);
         // back below the range's top it is carried plainly again, its tiny terms exact
@@ -557,7 +595,7 @@ mod tests {
         assert_eq!((total.value(), total.values()), (5e-324, [5e-324]));
         let mut state = Vec::new();
         total.state(&mut state);
-        assert_eq!(state, [5e-324, 0.0]);
+        assert_eq!(state, [5e-324, 0.0, 0.0]);
         assert_eq!(Total::of(-0.0).value().to_bits(), (-0.0f64).to_bits());
         // a missing term stays missing at either scale
         assert!(Total::of(1.0).plus(f64::NAN).value().is_nan());
@@ -581,15 +619,23 @@ mod power_tests {
     use super::{Magnitude, ScalePower};
 
     #[test]
+    fn long_decay_lifts_past_the_former_exponent_limit() {
+        let last = ScalePower::from_exponent(2_147_483_136);
+        let next = last.for_group(Magnitude::of(2.0_f64.powi(-950)), false, Magnitude::ZERO);
+        assert_ne!(next, last);
+        assert_eq!(next.convert(2.0_f64.powi(-950), last), 2.0_f64.powi(-438));
+    }
+
+    #[test]
     fn convert_saturates_f64_max_to_signed_zero_past_2098_bits() {
-        let scale = ScalePower::decode(2560.0).unwrap();
+        let scale = ScalePower::from_exponent(2560);
         assert_eq!(ScalePower::PLAIN.convert(f64::MAX, scale).to_bits(), 0.0_f64.to_bits());
         assert_eq!(ScalePower::PLAIN.convert(-f64::MAX, scale).to_bits(), (-0.0_f64).to_bits());
     }
 
     #[test]
     fn wide_at_max_decay_scale_keeps_relative_ratios_exact() {
-        let max = ScalePower::decode(2_147_483_136.0).unwrap();
+        let max = ScalePower::from_exponent(ScalePower::MAX_EXPONENT);
         assert_eq!(
             (max.to_wide(2.0_f64.powi(-800)) / max.to_wide(2.0_f64.powi(-600))).value(),
             2.0_f64.powi(-200),
@@ -607,8 +653,8 @@ mod power_tests {
     fn channel_scale_lifts_tiny_residual_when_peak_has_headroom_and_drops_when_not() {
         let q = f64::from_bits(1);
         let lifted = ScalePower::PLAIN.for_channels(Magnitude::ZERO, false, &[-q, 2.0_f64.powi(-800)]);
-        assert!(lifted == ScalePower::decode(512.0).unwrap());
-        let high = ScalePower::decode(2048.0).unwrap();
+        assert!(lifted == ScalePower::from_exponent(512));
+        let high = ScalePower::from_exponent(2048);
         assert!(high.for_channels(Magnitude::ZERO, false, &[-q, 2.0_f64.powi(-800)]) == lifted);
         assert!(lifted.for_channels(Magnitude::ZERO, false, &[-q, 2.0_f64.powi(500)]) == ScalePower::PLAIN);
         assert!(lifted.for_channels(Magnitude::ZERO, false, &[1.0, 2.0]) == ScalePower::PLAIN);
@@ -648,42 +694,68 @@ mod state_tests {
 
     #[test]
     fn binary_codec_rejects_nonintegral_and_out_of_range_words() {
-        for word in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.5, 2147483648.0, -2147483649.0] {
-            assert_eq!(ScalePower::decode(word), None);
+        for word in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0, 0.5, 4294967296.0, -1.0] {
+            assert_eq!(ScalePower::decode(&[word, 0.0]), None);
+            assert_eq!(ScalePower::decode(&[0.0, word]), None);
         }
-        for exp in [i32::MIN, -64, 0, 512, i32::MAX] {
+        for exp in [i64::MIN, -ScalePower::MAX_EXPONENT - 1, ScalePower::MAX_EXPONENT + 1, i64::MAX] {
+            assert_eq!(ScalePower::decode(&encode_u64(exp as u64)), None);
+        }
+        for exp in [-ScalePower::MAX_EXPONENT, i64::from(i32::MIN), -64, 0, 512,
+            i64::from(i32::MAX), ScalePower::MAX_EXPONENT] {
             let scale = ScalePower::from_exponent(exp);
-            assert_eq!(ScalePower::decode(scale.encode()), Some(scale));
+            assert_eq!(ScalePower::decode(&scale.encode()), Some(scale));
         }
     }
 
     #[test]
     fn state_round_trip_preserves_exponent_and_subnormal_sign() {
         let state = ScaledState::scaled([1.0, -0.0], ScalePower::RAISED);
-        let mut words = [0.0; 4];
+        let mut words = [0.0; ScaledState::<2>::WORDS + 1];
         state.write_state_with(&[9.0], &mut words);
-        assert_eq!(words[3], 9.0);
-        let saved = ScaledState::<2>::from_nonneg_state(&words[..3]).unwrap();
+        assert_eq!(words[ScaledState::<2>::WORDS], 9.0);
+        let saved = ScaledState::<2>::from_nonneg_state(&words[..ScaledState::<2>::WORDS]).unwrap();
         assert_eq!(state, saved);
         assert_eq!(saved.words()[1].to_bits(), (-0.0_f64).to_bits());
-        assert!(ScaledState::<2>::from_upper_state_in::<true>(&words[..3]).is_none());
-        assert!(ScaledState::<2>::from_nonneg_upper_state_in::<true>(&words[..3]).is_none());
-        assert!(ScaledState::<2>::from_decay_state_in::<true>(&words[..3]).is_none());
+        assert!(ScaledState::<2>::from_upper_state_in::<true>(&words[..ScaledState::<2>::WORDS]).is_none());
+        assert!(ScaledState::<2>::from_nonneg_upper_state_in::<true>(&words[..ScaledState::<2>::WORDS]).is_none());
+        assert!(ScaledState::<2>::from_decay_state_in::<true>(&words[..ScaledState::<2>::WORDS]).is_none());
         assert_eq!(saved.read(|[a, b]| a + b), 2.0_f64.powi(-64));
         assert_eq!(saved.read_unitless(|[a, _]| a), 1.0);
         assert_eq!(saved.read_scale_free(|words, lowered| (words, lowered)), ([1.0, -0.0], false));
-        assert_eq!(saved.to_vec(), words[..3]);
+        assert_eq!(saved.to_vec(), words[..ScaledState::<2>::WORDS]);
+    }
+
+    #[test]
+    fn a_snapshot_preserves_deep_decay_and_raw_ieee_bits() {
+        let scale = ScalePower::from_exponent((1_i64 << 62) - 512);
+        let nan = f64::from_bits(0xfff8_0000_0000_0042);
+        let initial = ScaledState::scaled([f64::from_bits(1), -0.0, nan], scale);
+        let mut saved = [0.0; ScaledState::<3>::WORDS];
+        assert!(!initial.encode_into(&mut saved[1..]));
+        assert_eq!(saved, [0.0; ScaledState::<3>::WORDS]);
+        assert!(initial.encode_into(&mut saved));
+        assert!(ScaledState::<3>::decode(&saved[1..]).is_none());
+        let mut restored = ScaledState::<3>::decode(&saved).unwrap();
+        assert_eq!(restored.words().map(f64::to_bits), initial.words().map(f64::to_bits));
+        assert_eq!(restored.wide_values()[0].parts(), (1.0, -scale.exponent() - 1074));
+        assert_eq!(restored.values()[0].to_bits(), 0);
+        assert!(!restored.try_rescale_to(ScalePower::PLAIN));
+        assert_eq!(restored.scale(), scale);
+        assert_eq!(restored.words().map(f64::to_bits), initial.words().map(f64::to_bits));
+        assert!(restored.try_rescale_to(ScalePower::from_exponent(scale.exponent() + 512)));
+        assert_eq!(restored.wide_values()[0].parts(), initial.wide_values()[0].parts());
     }
 
     #[test]
     fn complete_state_rejects_ieee_words_that_raw_state_can_carry() {
-        let words = [f64::NAN, f64::INFINITY, 0.0];
+        let words = [f64::NAN, f64::INFINITY, 0.0, 0.0];
         assert!(ScaledState::<2>::from_state(&words).is_none());
         assert!(ScaledState::<2>::from_nonneg_state_in::<false>(&words).is_some());
-        assert!(ScaledState::<2>::from_nonneg_state_in::<false>(&[0.0, -1.0, 0.0]).is_none());
+        assert!(ScaledState::<2>::from_nonneg_state_in::<false>(&[0.0, -1.0, 0.0, 0.0]).is_none());
         assert!(ScaledState::<2>::from_state_in::<false>(&words[..2]).is_none());
         assert!(ScaledState::<2>::from_state_in::<false>(&words[..1]).is_none());
-        assert!(ScaledState::<1>::from_state(&[1.0, f64::NAN]).is_none());
+        assert!(ScaledState::<1>::from_state(&[1.0, f64::NAN, 0.0]).is_none());
     }
 
     #[test]
@@ -700,7 +772,7 @@ mod state_tests {
         let mut state = ScaledState::plain([tiny]);
         let step = |[prior]: [f64; 1], input| [(prior + input) * 0.5];
         state.advance_decay(0.0, || unreachable!(), step);
-        assert_eq!(state.scale().encode(), 512.0);
+        assert_eq!(state.scale().encode(), [512.0, 0.0]);
         assert_eq!(state.value().to_bits(), 1);
         let mut copy = ScaledState::<1>::from_decay_state_in::<true>(&state.to_vec()).unwrap();
         copy.advance_decay(2.0, || unreachable!(), step);
@@ -735,11 +807,11 @@ mod conversion_tests {
 
     #[test]
     fn a_new_tiny_input_can_outgrow_the_current_scalar_scale() {
-        let scale = ScalePower::decode(2048.0).unwrap();
+        let scale = ScalePower::from_exponent(2048);
         let price = 2.0_f64.powi(-1000);
         assert_eq!(scale.input(price), f64::INFINITY);
         let reset = scale.for_step(Magnitude::ZERO, Magnitude::of(price));
-        assert_eq!(reset.encode(), 512.0);
+        assert_eq!(reset.encode(), [512.0, 0.0]);
         assert_eq!(reset.input(price), 2.0_f64.powi(-488));
     }
 

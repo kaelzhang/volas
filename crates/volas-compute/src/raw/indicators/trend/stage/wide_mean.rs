@@ -44,7 +44,7 @@ impl FiniteMeanRecovery {
         if let Some(weighted) = &mut self.weighted {
             let len = self.input.len();
             if len == self.period {
-                weighted.add_signed_sum(self.input.sum(), -1.0);
+                weighted.add_signed_sum(self.input.finite_expansion().expect("compact input domain"), -1.0);
             }
             let weight = (len + 1).min(self.period) as f64;
             if value.is_finite() {

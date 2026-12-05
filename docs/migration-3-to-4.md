@@ -496,11 +496,14 @@ and missing-input rules.
   naming both versions, the cached columns and the `df.drop([...], axis=1)` remedy.
   Keep the original history if you need to rebuild the same indicators.
   See [Copying and pickling](dataframe-api.md#copying-and-pickling).
+- Pickle wire format 3 stores a carried binary scale in two 32-bit words.
+  Load older pickles with the version that wrote them and export the source
+  columns before upgrading. The new reader raises `ValueError` for older formats.
 - A pickled state is read like any other NumPy input: its arrays may arrive at any
   alignment or stride (protocol 5 buffers delivered at an odd offset by a transport)
   and bool bytes count by value. An array of the wrong dtype, a validity array whose
   length differs from the values, or a validity array on a float64, float32 or
-  datetime column raises `ValueError` ("not a volas pickle of format 1: …").
+  datetime column raises `ValueError` ("not a volas pickle of format 3: …").
 - Before: a pickled continuation was trusted when read back, so an altered state
   could abort the process (a stage period sized an allocation), panic later
   (`PanicException`) or be kept. Now: each carried state, checkpoint, the rows before
@@ -520,7 +523,7 @@ and missing-input rules.
   its margin is smaller than a cached column needs, it declares an uncached column
   or it holds rows at or past its drop bound (`the window state is not the frame's
   own: …`). For a cached dtype mismatch, the error is
-  `not a volas pickle of format 1: the cached column "…" holds X values, not the Y values its directive computes`.
+  `not a volas pickle of format 3: the cached column "…" holds X values, not the Y values its directive computes`.
   `pickle.dumps()` also raises this `ValueError` if a cached column has an
   inconsistent dtype. Rebuild from the original rows and re-pickle.
 

@@ -537,7 +537,7 @@ def test_memo_shared_raw_across_many_cached_columns_refuses_in_bounded_work():
     ('atr:2', 0, -1.0),                 # invalid negative Atr word
     ('rsi:2', 2, 2.0),                  # invalid GainLoss scale tag
     ('obv', 1, 2.0),                    # invalid Total scale tag
-    ('mass_index:2', 5, np.nan),        # invalid Slide<1> bad-count inside mass_index
+    ('mass_index:2', 6, np.nan),        # invalid Slide<1> bad-count inside mass_index
     ('stoch_momentum:2,2', 0, 99.0),    # invalid EMA seen count inside stoch_momentum
     ('ma:2', 2, -1.0),                  # invalid Slide<1> count
     ('efi:2', 1, 5.0),                  # invalid Wide exponent

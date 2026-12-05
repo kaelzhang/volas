@@ -228,12 +228,12 @@ fn macd_signal_and_histogram_survive_intermediate_line_overflow() {
     let got_p = raw::macd_signal(&xs_plain, 1, 10, 4);
     assert_close(got_p[14], exp_p[14], 1e-12, "macd.signal plain seed then overflow");
     let st_plain = raw::macd_signal_final_state(&xs_plain[..14], 1, 10, 4).unwrap();
-    assert_eq!(st_plain[3], 0.0);
+    assert_eq!(&st_plain[3..], &[0.0, 0.0]);
     let mut out_p = Vec::new();
     raw::macd_signal_resume(&xs_plain, 1, 10, 4, false, 14, st_plain.as_slice().try_into().unwrap(), &mut out_p)
         .unwrap();
     assert_close(out_p[0], exp_p[14], 1e-12, "macd.signal resume plain->lowered");
-    let mut next_p = [0.0; 4];
+    let mut next_p = [0.0; 5];
     let one_p = raw::macd_signal_resume_one(&xs_plain, 1, 10, 4, false, 14, &st_plain, &mut next_p).unwrap();
     assert_close(one_p, exp_p[14], 1e-12, "macd.signal resume_one plain->lowered");
 
@@ -588,25 +588,25 @@ fn paired_entry_guards_match_across_raw_and_complete_wrappers() {
     let vol2 = [100.0, 100.0];
     let mut next3 = [42.0; 3];
     let mut next4 = [42.0; 4];
-    let mut next6 = [42.0; 6];
+    let mut next7 = [42.0; 7];
     let mut out = Vec::new();
     assert!(raw::efi_resume(&xs, &xs, 2, 0, &[1.0, 0.0, 10.0], &mut out).is_none());
     assert!(raw::nvi_resume(&xs, &xs, 0, &[1000.0, 10.0, 10.0], &mut out).is_none());
-    assert!(raw::obv_resume(&xs, &xs, 0, &[0.0, 0.0, 10.0], &mut out).is_none());
+    assert!(raw::obv_resume(&xs, &xs, 0, &[0.0, 0.0, 0.0, 10.0], &mut out).is_none());
     assert!(raw::pvi_resume(&xs, &xs, 0, &[1000.0, 10.0, 10.0], &mut out).is_none());
-    assert!(raw::pvt_resume(&xs, &xs, 0, &[0.0, 0.0, 10.0], &mut out).is_none());
-    assert!(raw::tsi_resume(&xs, 2, 2, 0, &[0.0, 0.0, 0.0, 0.0, 0.0, 10.0], &mut out).is_none());
-    assert!(raw::wad_resume(&xs, &xs, &xs, 0, &[0.0, 0.0, 10.0], &mut out).is_none());
+    assert!(raw::pvt_resume(&xs, &xs, 0, &[0.0, 0.0, 0.0, 10.0], &mut out).is_none());
+    assert!(raw::tsi_resume(&xs, 2, 2, 0, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0], &mut out).is_none());
+    assert!(raw::wad_resume(&xs, &xs, &xs, 0, &[0.0, 0.0, 0.0, 10.0], &mut out).is_none());
     assert!(raw::asi_resume(&xs, &xs, &xs, &xs, 3.0, 0, &[0.0, 0.0, 10.0, 10.0], &mut out).is_none());
     assert!(raw::asi_resume_one(&xs, &xs, &xs, &xs, 3.0, 0, &[0.0, 0.0, 10.0, 10.0], &mut next4).is_none());
 
     assert!(complete::efi_resume_one(&missing2, &vol2, 2, 1, &[1.0, 0.0, 10.0], &mut next3).is_none());
     assert!(complete::nvi_resume_one(&missing2, &vol2, 1, &[1000.0, 10.0, 10.0], &mut next3).is_none());
-    assert!(complete::obv_resume_one(&missing2, &vol2, 1, &[0.0, 0.0, 10.0], &mut next3).is_none());
+    assert!(complete::obv_resume_one(&missing2, &vol2, 1, &[0.0, 0.0, 0.0, 10.0], &mut next4).is_none());
     assert!(complete::pvi_resume_one(&missing2, &vol2, 1, &[1000.0, 10.0, 10.0], &mut next3).is_none());
-    assert!(complete::pvt_resume_one(&missing2, &vol2, 1, &[0.0, 0.0, 10.0], &mut next3).is_none());
-    assert!(complete::tsi_resume_one(&missing2, 2, 2, 1, &[0.0, 0.0, 0.0, 0.0, 0.0, 10.0], &mut next6).is_none());
-    assert!(complete::wad_resume_one(&missing2, &missing2, &missing2, 1, &[0.0, 0.0, 10.0], &mut next3).is_none());
+    assert!(complete::pvt_resume_one(&missing2, &vol2, 1, &[0.0, 0.0, 0.0, 10.0], &mut next4).is_none());
+    assert!(complete::tsi_resume_one(&missing2, 2, 2, 1, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0], &mut next7).is_none());
+    assert!(complete::wad_resume_one(&missing2, &missing2, &missing2, 1, &[0.0, 0.0, 0.0, 10.0], &mut next4).is_none());
     assert!(complete::asi_resume_one(&missing2, &missing2, &missing2, &missing2, 3.0, 1, &[0.0, 0.0, 10.0, 10.0], &mut next4).is_none());
 }
 
@@ -667,7 +667,7 @@ fn kcw_and_asi_preserve_special_values() {
     let c_kcw = [2.0_f64.powi(-899), 2.0_f64.powi(-899), -2.0_f64.powi(-898) + 2.0_f64.powi(-910)];
     let h_kcw = [1.75e308; 3];
     let l_kcw = [-1.75e308; 3];
-    let st_kcw = [1.0, 0.0, 2.0_f64.powi(-950), 0.0];
+    let st_kcw = [1.0, 0.0, 0.0, 2.0_f64.powi(-950), 0.0, 0.0];
     let mut out_kcw = Vec::new();
     raw::kcw_resume(&c_kcw, &h_kcw, &l_kcw, ep, 2, f64::INFINITY, 1, &st_kcw, &mut out_kcw).unwrap();
     assert_eq!(out_kcw[1], f64::INFINITY, "kcw_resume infinite mult with lowered ATR and subnormal lowered EMA");
@@ -712,7 +712,7 @@ fn macd_signal_and_histogram_prefix_invariant_before_later_overflow() {
         assert_eq!(fs[i].to_bits(), hs[i].to_bits(), "macd_signal:1,10,4 row {i}");
         assert_eq!(fh[i].to_bits(), hh[i].to_bits(), "macd_histogram:1,10,4 row {i}");
     }
-    let st_head: [f64; 4] = raw::macd_signal_final_state(&head_long, 1, 10, 4).unwrap().try_into().unwrap();
+    let st_head: [f64; 5] = raw::macd_signal_final_state(&head_long, 1, 10, 4).unwrap().try_into().unwrap();
     let mut out_sig = Vec::new();
     let st_res = raw::macd_signal_resume(&full_long, 1, 10, 4, false, head_long.len(), &st_head, &mut out_sig).unwrap();
     let st_full = raw::macd_signal_final_state(&full_long, 1, 10, 4).unwrap();
@@ -722,7 +722,7 @@ fn macd_signal_and_histogram_prefix_invariant_before_later_overflow() {
     }
     // Single-row resume agrees bit-for-bit across the overflow transition
     let mut cur = st_head.to_vec();
-    let mut nxt = [0.0; 4];
+    let mut nxt = [0.0; 5];
     for (row, &want) in fs.iter().enumerate().skip(head_long.len()) {
         let v = raw::macd_signal_resume_one(&full_long, 1, 10, 4, false, row, &cur, &mut nxt).unwrap();
         assert_eq!(v.to_bits(), want.to_bits(), "macd_signal_resume_one row {row}");
@@ -735,7 +735,7 @@ fn macd_signal_and_histogram_prefix_invariant_before_later_overflow() {
     let sb_sig = raw::macd_signal(&seed_back, 1, 4, 2);
     let sb_st = raw::macd_signal_final_state(&seed_back[..5], 1, 4, 2).unwrap();
     assert!(sb_sig[4].is_finite() && sb_sig[5].is_finite());
-    assert_eq!(sb_st[3], 0.0, "finite seed with finite current line starts at unit scale");
+    assert_eq!(&sb_st[3..], &[0.0, 0.0], "finite seed with finite current line starts at unit scale");
     head_long.clear();
 }
 

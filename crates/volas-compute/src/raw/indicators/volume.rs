@@ -48,7 +48,7 @@ fn obv_move(prev: f64, real: f64, volume: f64) -> f64 {
     select_unpredictable(ordered_move, moved, -0.0)
 }
 
-/// Final OBV state `[running_obv, scale, prev_real]` after a full [`obv`] compute over
+/// Final OBV state `[running_obv, scale_lo, scale_hi, prev_real]` after a full [`obv`] compute over
 /// `real`/`volume` — the seed an [`obv_resume`] needs to continue at row `n`.
 /// Mirrors [`obv`]'s recurrence exactly (seed `obv = volume[0]`, `prev = real[0]`).
 /// `None` for an empty series (no state to carry).
@@ -77,7 +77,7 @@ pub fn ad_final_state(
     Some(ad_totals(high, low, close, volume).1.state_with(&[]))
 }
 
-/// Final ADOSC state `[ad_line, fast_ema, slow_ema, scale]` ([`ScaledState`]) after a full [`adosc`]
+/// Final ADOSC state `[ad_line, fast_ema, slow_ema, scale_lo, scale_hi]` ([`ScaledState`]) after a full [`adosc`]
 /// compute. Mirrors [`adosc`]'s exact fused EMA recurrence so an [`adosc_resume`]
 /// continues on identical bits. `None` for an empty series or zero period.
 pub fn adosc_final_state(
@@ -101,7 +101,7 @@ pub fn adosc_final_state(
 }
 
 /// Resume OBV from a carried state over the new rows `[from, n)`, bit-identical to
-/// a full [`obv`] recompute. `state = [running_obv, scale, prev_real]` is the internal
+/// a full [`obv`] recompute. `state = [running_obv, scale_lo, scale_hi, prev_real]` is the internal
 /// state as of row `from - 1` (the last valid row). Appends rows `[from, n)` to
 /// `out` and returns the updated state as of row `n - 1`.
 ///
@@ -113,7 +113,7 @@ pub fn adosc_final_state(
 fn obv_decode<const COMPLETE: bool>(state: &[f64]) -> Option<(Total, f64)> {
     if state.len() != Total::WORDS + 1 { return None; }
     let obv = Total::from_upper_state_in::<COMPLETE>(state)?;
-    let prev = state[2];
+    let prev = state[Total::WORDS];
     if COMPLETE && !prev.is_finite() { return None; }
     Some((obv, prev))
 }
@@ -122,7 +122,7 @@ pub fn obv_resume(
     real: &[f64],
     volume: &[f64],
     from: usize,
-    state: &[f64; 3],
+    state: &[f64; Total::WORDS + 1],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     if from == 0 || from > real.len() || volume.len() != real.len() { return None; }
@@ -167,7 +167,7 @@ fn obv_resume_scaled(
 }
 
 /// Resume AD (Chaikin A/D line) from a carried state over the new rows `[from, n)`,
-/// bit-identical to a full [`ad`] recompute. `state = [running_ad]` as of row
+/// bit-identical to a full [`ad`] recompute. `state = [running_ad, scale_lo, scale_hi]` as of row
 /// `from - 1`. AD's per-bar money-flow term is independent of prior bars, so only
 /// the running total is carried. Appends rows `[from, n)` to `out` and returns
 /// the updated `[running_ad]`.
@@ -178,7 +178,7 @@ pub fn ad_resume(
     close: &[f64],
     volume: &[f64],
     from: usize,
-    state: &[f64; 2],
+    state: &[f64; Total::WORDS],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     if from > close.len() || [high, low, volume].iter().any(|s| s.len() != close.len()) { return None; }
@@ -194,7 +194,7 @@ pub fn ad_resume(
 
 /// Resume ADOSC (Chaikin A/D Oscillator) from a carried state over the new rows
 /// `[from, n)`, bit-identical to a full [`adosc`] recompute.
-/// `state = [ad_line, fast_ema, slow_ema, scale]` ([`ScaledState`]) as of row `from - 1`. The two EMAs are
+/// `state = [ad_line, fast_ema, slow_ema, scale_lo, scale_hi]` ([`ScaledState`]) as of row `from - 1`. The two EMAs are
 /// advanced with TA-Lib's exact `(price − prev)·k + prev` (fused) recurrence — the
 /// same step ([`Adosc`]) as [`adosc`], so the carried-state continuation lands on
 /// identical bits, and the same warm-up mask (a state captured inside the warm-up
@@ -216,7 +216,7 @@ pub fn adosc_resume(
 ) -> Option<Vec<f64>> {
     if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return None; }
     if fast == 0 || slow == 0 || from == 0 || from > close.len() { return None; }
-    let state: &[f64; 4] = state.try_into().ok()?;
+    let state = <&[f64; ScaledState::<3>::WORDS]>::try_from(state).ok()?;
     let mut a = Adosc(ScaledState::from_upper_state_in::<false>(state)?);
     let weights = adosc_weights(fast, slow);
     out.reserve(close.len().saturating_sub(from));
@@ -497,11 +497,11 @@ fn iii_bounded(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<
 }
 
 /// Single-row OBV resume: the value at `row` from `state = [running_obv,
-/// prev_real]` (as of `row - 1`), bit-identical to one [`obv_resume`] loop
+/// scale_lo, scale_hi, prev_real]` (as of `row - 1`), bit-identical to one [`obv_resume`] loop
 /// iteration, with NO allocation (the live tf-fold forming-row fast path).
 /// `from >= 1` on every resume, so `row == 0` declines; the carried `prev_real`
 /// is the direction reference (never `real[row - 1]`), matching the Vec kernel. The
-/// state as of `row` (`[running_obv, real[row]]`) is written into `next`.
+/// state as of `row` (`[running_obv, scale_lo, scale_hi, real[row]]`) is written into `next`.
 pub fn obv_resume_one(
     real: &[f64],
     volume: &[f64],
@@ -520,7 +520,7 @@ pub fn obv_resume_one(
 }
 
 /// Single-row AD (Chaikin A/D line) resume: the value at `row` from
-/// `state = [running_ad]` (as of `row - 1`), bit-identical to one [`ad_resume`]
+/// `state = [running_ad, scale_lo, scale_hi]` (as of `row - 1`), bit-identical to one [`ad_resume`]
 /// loop iteration, with NO allocation. AD's per-bar money-flow term is
 /// independent of prior bars, so the running total plus this bar's money flow is
 /// the whole step. The state as of `row` (`[running_ad]`) is written into `next`.

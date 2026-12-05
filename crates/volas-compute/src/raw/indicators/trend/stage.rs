@@ -326,7 +326,7 @@ impl MaStage {
             return None;
         }
         let mut out = state.to_vec();
-        let desired = volas_numeric::scale::ScalePower::from_exponent(shift);
+        let desired = volas_numeric::scale::ScalePower::from_exponent(i64::from(shift));
         let scale = |slice: &mut [f64]| {
             volas_numeric::scale::rescale_slice(slice, volas_numeric::scale::ScalePower::PLAIN, desired);
         };

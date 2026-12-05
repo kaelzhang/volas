@@ -194,7 +194,7 @@ pub(super) fn kama_chained_wide(
     } else {
         from.for_step(Magnitude::of(value), Magnitude::of(raw))
     };
-    let value = smoothing::ema_blend(desired.convert(value, from), newest.at(-i64::from(desired.exponent())), sc);
+    let value = smoothing::ema_blend(desired.convert(value, from), newest.at(-desired.exponent()), sc);
     KamaState { kama: value, sum_roc1: sum }.write_state(next);
     let wide = desired.to_wide(value);
     let scale = if desired == ScalePower::LOWERED && wide.exponent().is_some_and(|e| e < 1012) {

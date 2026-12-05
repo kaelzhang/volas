@@ -6,7 +6,7 @@ use volas_numeric::scale::{ScalePower, Magnitude};
 use crate::raw::kernels;
 use super::{roc_internal_value, roc_with};
 
-const WORDS: usize = 4;
+const WORDS: usize = 3 + ScalePower::WORDS;
 
 /// TRIX (TA-Lib): the one-row percent change of a triple SMA-seeded EMA.
 /// Lookback is `3·(period-1) + 1`.
@@ -61,15 +61,16 @@ struct Trix {
 
 impl Trix {
     fn read_in<const COMPLETE: bool>(state: &[f64]) -> Option<Self> {
-        let &[a, b, c, scale] = state else { return None; };
+        let &[a, b, c, lo, hi] = state else { return None; };
         if COMPLETE && (!a.is_finite() || !b.is_finite() || !c.is_finite()) { return None; }
-        let scale = ScalePower::decode(scale)?;
+        let scale = ScalePower::decode(&[lo, hi])?;
         scale.is_decay().then_some(Self { ema: [a, b, c], scale })
     }
 
     fn words(&self) -> [f64; WORDS] {
         let [a, b, c] = self.ema;
-        [a, b, c, self.scale.encode()]
+        let [lo, hi] = self.scale.encode();
+        [a, b, c, lo, hi]
     }
 
     #[inline]

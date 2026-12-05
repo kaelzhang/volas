@@ -120,51 +120,51 @@ fn a_resume_declines_a_state_of_another_length() {
     let (h, l, c, v) = (&h[..], &l[..], &c[..], &v[..]);
     let from = 40;
     let entries: Vec<(&str, usize, Resume)> = vec![
-        ("ad", 2, Box::new(|s, o| pubd::ad_resume(h, l, c, v, from, s, o))),
-        ("adosc", 4, Box::new(|s, o| pubd::adosc_resume(h, l, c, v, 3, 10, from, s, o))),
+        ("ad", 3, Box::new(|s, o| pubd::ad_resume(h, l, c, v, from, s, o))),
+        ("adosc", 5, Box::new(|s, o| pubd::adosc_resume(h, l, c, v, 3, 10, from, s, o))),
         ("asi", 4, Box::new(|s, o| pubd::asi_resume(c, h, l, c, 3.0, from, s, o))),
         ("dema", 2, Box::new(|s, o| pubd::dema_resume(c, 5, from, s, o))),
         ("efi", 3, Box::new(|s, o| pubd::efi_resume(c, v, 5, from, s, o))),
         ("ema", 1, Box::new(|s, o| pubd::ema_resume(c, 5, from, s, o))),
         ("macd", 2, Box::new(|s, o| pubd::macd_resume(c, 3, 6, from, s, o))),
-        ("macd_signal", 4, Box::new(|s, o| pubd::macd_signal_resume(c, 3, 6, 4, true, from, s, o))),
+        ("macd_signal", 5, Box::new(|s, o| pubd::macd_signal_resume(c, 3, 6, 4, true, from, s, o))),
         ("nvi", 3, Box::new(|s, o| pubd::nvi_resume(c, v, from, s, o))),
-        ("obv", 3, Box::new(|s, o| pubd::obv_resume(c, v, from, s, o))),
+        ("obv", 4, Box::new(|s, o| pubd::obv_resume(c, v, from, s, o))),
         ("pvi", 3, Box::new(|s, o| pubd::pvi_resume(c, v, from, s, o))),
-        ("pvt", 3, Box::new(|s, o| pubd::pvt_resume(c, v, from, s, o))),
+        ("pvt", 4, Box::new(|s, o| pubd::pvt_resume(c, v, from, s, o))),
         ("smma", 1, Box::new(|s, o| pubd::smma_resume(c, 5, from, s, o))),
         ("t3", 6, Box::new(|s, o| pubd::t3_resume(c, 5, 0.7, from, s, o))),
         ("tema", 3, Box::new(|s, o| pubd::tema_resume(c, 5, from, s, o))),
-        ("trix", 4, Box::new(|s, o| pubd::trix_resume(c, 5, from, s, o))),
-        ("tsi", 6, Box::new(|s, o| pubd::tsi_resume(c, 6, 3, from, s, o))),
-        ("wad", 3, Box::new(|s, o| pubd::wad_resume(h, l, c, from, s, o))),
-        ("plus_dm", 2, Box::new(|s, o| pubd::plus_dm_resume(h, l, 5, from, s, o))),
-        ("minus_dm", 2, Box::new(|s, o| pubd::minus_dm_resume(h, l, 5, from, s, o))),
-        ("plus_di", 4, Box::new(|s, o| pubd::plus_di_resume(h, l, c, 5, from, s, o))),
-        ("minus_di", 4, Box::new(|s, o| pubd::minus_di_resume(h, l, c, 5, from, s, o))),
-        ("dx", 5, Box::new(|s, o| pubd::dx_resume(h, l, c, 5, from, s, o))),
-        ("adx", 5, Box::new(|s, o| pubd::adx_resume(h, l, c, 5, from, s, o))),
-        ("adxr", 9, Box::new(|s, o| pubd::adxr_resume(h, l, c, 5, from, s, o))),
+        ("trix", 5, Box::new(|s, o| pubd::trix_resume(c, 5, from, s, o))),
+        ("tsi", 7, Box::new(|s, o| pubd::tsi_resume(c, 6, 3, from, s, o))),
+        ("wad", 4, Box::new(|s, o| pubd::wad_resume(h, l, c, from, s, o))),
+        ("plus_dm", 3, Box::new(|s, o| pubd::plus_dm_resume(h, l, 5, from, s, o))),
+        ("minus_dm", 3, Box::new(|s, o| pubd::minus_dm_resume(h, l, 5, from, s, o))),
+        ("plus_di", 5, Box::new(|s, o| pubd::plus_di_resume(h, l, c, 5, from, s, o))),
+        ("minus_di", 5, Box::new(|s, o| pubd::minus_di_resume(h, l, c, 5, from, s, o))),
+        ("dx", 6, Box::new(|s, o| pubd::dx_resume(h, l, c, 5, from, s, o))),
+        ("adx", 6, Box::new(|s, o| pubd::adx_resume(h, l, c, 5, from, s, o))),
+        ("adxr", 10, Box::new(|s, o| pubd::adxr_resume(h, l, c, 5, from, s, o))),
         ("sar", 6, Box::new(|s, o| pubd::sar_resume(h, l, 0.02, 0.2, from, s, o))),
         ("sarext", 7, Box::new(|s, o| pubd::sarext_resume(h, l, 0.0, 0.02, 0.02, 0.2, 0.02, 0.02, 0.2, from, s, o))),
-        ("supertrend", 6, Box::new(|s, o| pubd::supertrend_resume(h, l, c, 5, 3.0, false, from, s, o))),
+        ("supertrend", 7, Box::new(|s, o| pubd::supertrend_resume(h, l, c, 5, 3.0, false, from, s, o))),
     ];
     // a state of the kernel's own length is still declined where a resume has no prior bar
     let mut out = Vec::new();
-    assert!(pubd::plus_dm_resume(h, l, 5, 0, &[1.0, 0.0], &mut out).is_none() && out.is_empty());
-    assert!(pubd::minus_dm_resume(h, l, 5, 0, &[1.0, 0.0], &mut out).is_none() && out.is_empty());
+    assert!(pubd::plus_dm_resume(h, l, 5, 0, &[1.0, 0.0, 0.0], &mut out).is_none() && out.is_empty());
+    assert!(pubd::minus_dm_resume(h, l, 5, 0, &[1.0, 0.0, 0.0], &mut out).is_none() && out.is_empty());
     for (name, own, resume) in &entries {
-        for len in 0..=10 {
+        for len in 0..=11 {
             let mut out = vec![7.0];
             let mut state = vec![1.0; len];
             if len == *own {
                 match *name {
-                    "trix" => state[3] = 0.0,
+                    "trix" => state[3..5].fill(0.0),
                     "asi" | "efi" => state[1] = 0.0,
-                    "ad" | "obv" | "pvt" | "wad" | "plus_dm" | "minus_dm" => state[1] = -64.0,
-                    "adosc" | "macd_signal" | "plus_di" | "minus_di" | "dx" | "adx" | "adxr" => state[3] = -64.0,
-                    "tsi" => state[4] = -64.0,
-                    "supertrend" => state[5] = 0.0,
+                    "ad" | "obv" | "pvt" | "wad" | "plus_dm" | "minus_dm" => state[1..3].copy_from_slice(&volas_numeric::scale::ScalePower::LOWERED.encode()),
+                    "adosc" | "macd_signal" | "plus_di" | "minus_di" | "dx" | "adx" | "adxr" => state[3..5].copy_from_slice(&volas_numeric::scale::ScalePower::LOWERED.encode()),
+                    "tsi" => state[4..6].copy_from_slice(&volas_numeric::scale::ScalePower::LOWERED.encode()),
+                    "supertrend" => state[5..7].fill(0.0),
                     _ => {}
                 }
             }

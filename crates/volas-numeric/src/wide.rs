@@ -185,6 +185,22 @@ impl Wide {
         }
     }
 
+    /// Encode all bits of the normalized significand and the signed exponent.
+    pub(crate) fn state_words(self) -> [f64; 3] {
+        let [lo, hi] = crate::state_words::encode_u64(self.power as u64);
+        [self.significand, lo, hi]
+    }
+
+    pub(crate) fn from_state_words([significand, lo, hi]: [f64; 3]) -> Option<Self> {
+        let power = crate::state_words::decode_u64([lo, hi])? as i64;
+        let canonical = if significand == 0.0 || !significand.is_finite() {
+            power == 0
+        } else {
+            (1.0..2.0).contains(&significand.abs())
+        };
+        canonical.then_some(Self { significand, power })
+    }
+
     /// Whether `[value, power]` is a canonical word pair [`Wide::try_words`] can produce
     /// for a finite value (`power == 0` plain finite, or `|power| ∈ [1024..=2^40]` /
     /// `[-2^40..=-1075]` integer with `|value| ∈ [1, 2)`).
@@ -363,6 +379,17 @@ impl WideSum {
 
     pub(crate) fn words_slice(&self) -> &[Wide] {
         &self.0
+    }
+
+    pub(crate) fn try_reserve(&mut self, terms: usize) -> Result<(), std::collections::TryReserveError> {
+        self.0.try_reserve(terms)
+    }
+
+    pub(crate) fn restore_words(&mut self, words: &[Wide]) {
+        self.0.clear();
+        for &word in words {
+            self.0.push(word);
+        }
     }
 
     pub fn from_wide(value: Wide) -> Self {

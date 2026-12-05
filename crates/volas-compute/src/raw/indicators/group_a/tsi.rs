@@ -163,8 +163,8 @@ pub fn tsi_resume_with(
 
     if long == 0 || short == 0 || from == 0 { return None; }
     let tail = close.get(from..)?;
-    let _ = read_tsi_state_in::<false>(state)?;
-    let [inner, outer, abs_inner, abs_outer, scale, prior] = *state;
+    let (averages, prior) = read_tsi_state_in::<false>(state)?;
+    let scale = averages.scale();
     let factors = [smoothing::ema_k(long), smoothing::ema_k(short)];
     if tail.len() > 1 {
         if long == 1 && short == 1 {
@@ -172,13 +172,13 @@ pub fn tsi_resume_with(
             // row cannot witness it. Prove the differences and percent products
             // in range before using the independent-row loop.
             if prior.abs() <= INPUT_MAGNITUDE_LIMIT
-                && (scale == 0.0 || scale == ScalePower::LOWERED.encode())
+                && scale.is_upper_range()
                 && (bounded || volas_core::missing::input_fact(tail).is_bounded())
             {
                 return Some(resume_identity(tail, prior, out));
             }
-        } else if scale == 0.0 {
-            let words = [inner, outer, abs_inner, abs_outer];
+        } else if scale.is_plain() {
+            let words = averages.words();
             let identity = |_, x, _| smoothing::ema_identity(x);
             let blend = smoothing::ema_blend_plain;
             let plain = if long == 1 {

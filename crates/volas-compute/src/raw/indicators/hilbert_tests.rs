@@ -349,9 +349,10 @@ fn mama_scale_state_rejects_out_of_range_and_overflowing_shifts_without_mutating
     // Lowered history (`lowered == -64`): spread admits down to -1164 and rejects -1165 / 1101.
     let high_prices = [2.0_f64.powi(1005); 33];
     let lowered_base = mama_state(&high_prices, 0.5, 0.05).unwrap();
-    let lowered = lowered_base[CORE_STATE_LEN - 1] as i32;
+    let (spread, lowered) = lowered_base[CORE_STATE_LEN - 2 * ScalePower::WORDS..CORE_STATE_LEN].split_at(ScalePower::WORDS);
+    let lowered = ScalePower::decode(lowered).unwrap().exponent() as i32;
     assert_eq!(lowered, -64);
-    let spread = -(lowered_base[CORE_STATE_LEN - 2] as i32);
+    let spread = -ScalePower::decode(spread).unwrap().exponent() as i32;
     let mut at_lo = lowered_base.clone();
     assert!(mama_scale_state(&mut at_lo, -1100 + lowered - spread).is_some());
     assert!(mama_state_admits(&at_lo));
@@ -373,7 +374,7 @@ fn mama_scale_state_rejects_out_of_range_and_overflowing_shifts_without_mutating
     assert_eq!(core.serialize(), snapshot);
     assert!(core.rescale_units(1).is_some());
     let after_one = core.serialize();
-    assert_eq!(after_one[CORE_STATE_LEN - 3], 1.0, "non-zero spread activates careful discriminator");
+    assert_eq!(after_one[CORE_STATE_LEN - 2 * ScalePower::WORDS - 1], 1.0, "non-zero spread activates careful discriminator");
     assert!(core.rescale_units(i32::MAX).is_none());
     assert_eq!(core.serialize(), after_one);
 }
@@ -383,12 +384,12 @@ fn scaled_mama_refuses_a_second_price_scale_before_advancing() {
     let prices = [2.0; MAMA_LOOKBACK + 2];
     let from = prices.len() - 1;
     let mut state = mama_state(&prices[..from], 0.5, 0.05).unwrap();
-    state[MAMA_STATE_LEN - 1] = ScalePower::RAISED.encode();
+    state[MAMA_STATE_LEN - ScalePower::WORDS..].copy_from_slice(&ScalePower::RAISED.encode());
     assert!(mama_state_admits(&state));
 
-    // The single scale word rejects a raised price scale stacked with a
+    // The common scale rejects a raised price scale stacked with a
     // decay block before the step can write any destination words.
-    state[MAMA_STATE_LEN - 1] += f64::from(ScalePower::BLOCK);
+    state[MAMA_STATE_LEN - ScalePower::WORDS] += f64::from(ScalePower::BLOCK);
     assert!(!mama_state_admits(&state));
     let mut next = [3.0; MAMA_STATE_LEN];
     assert!(mama_step_one_scaled(&prices, 0.5, 0.05, from, &state, &mut next).is_none());

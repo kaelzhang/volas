@@ -317,7 +317,7 @@ fn cmf_wide(
         Some(term)
     });
     total_volume.step(i, |j| Wide::of(volume[j]));
-    flow.divided_by(total_volume.sum()).unwrap_or(value)
+    flow.divided_by(total_volume.finite_expansion().expect("compact input domain")).unwrap_or(value)
 }
 
 /// CHOP Choppiness Index: `100 * log10( sum_n(TR) / (HHV_n(high) - LLV_n(low)) ) / log10(n)`.
@@ -497,7 +497,7 @@ pub fn pvt_final_state(close: &[f64], volume: &[f64]) -> Option<Vec<f64>> {
 fn pvt_decode<const COMPLETE: bool>(state: &[f64]) -> Option<(Total, f64)> {
     if state.len() != Total::WORDS + 1 { return None; }
     let acc = Total::from_upper_state_in::<false>(state)?;
-    let prev = state[2];
+    let prev = state[Total::WORDS];
     if COMPLETE && !prev.is_finite() { return None; }
     Some((acc, prev))
 }
@@ -515,7 +515,7 @@ pub fn pvt_resume(
     close: &[f64],
     volume: &[f64],
     from: usize,
-    state: &[f64; 3],
+    state: &[f64; Total::WORDS + 1],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     if from == 0 || from > close.len() || volume.len() != close.len() { return None; }
@@ -609,7 +609,7 @@ pub fn pvi_resume(
 
 
 /// Scalar single-row twin of [`pvt_resume`]: PVT at `row` from
-/// `[acc_{row-1}, close_{row-1}]`, the state as of `row` written into `next` (same
+/// `[acc_{row-1}, scale_lo, scale_hi, close_{row-1}]`, the state as of `row` written into `next` (same
 /// length), zero-alloc, bit-identical to one loop iteration.
 pub fn pvt_resume_one(
     close: &[f64],

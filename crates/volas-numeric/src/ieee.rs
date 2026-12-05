@@ -331,6 +331,12 @@ pub fn level(k: f64) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn integer_parts_include_the_hidden_bit_only_for_normal_values() {
+        assert_eq!(finite_parts(f64::from_bits(3)), (3, -1074));
+        assert_eq!(finite_parts(-1.5), (3_u64 << 51, -52));
+    }
+
     thread_local! {
         static SHIFT_STEPS: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
     }

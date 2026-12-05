@@ -107,7 +107,7 @@ fn wide_kama_releases_its_scale_when_the_average_returns_below_headroom() {
     let mut state = stage.state(3, 0, |_| 0.0).unwrap();
     state[1] = 2.0_f64.powi(948); // 2^1012 in -64 units.
     let mut extra = vec![0.0; stage.recursive_scale_words()];
-    extra[0] = -64.0;
+    extra[..2].copy_from_slice(&volas_numeric::scale::ScalePower::LOWERED.encode());
     assert!(stage.admits_recursive_scale(&state, &extra));
     assert!(!stage.admits_recursive_scale(&state, &extra[1..]));
     let mut next = state.clone();
@@ -121,7 +121,7 @@ fn wide_kama_releases_its_scale_when_the_average_returns_below_headroom() {
     let fast = (2.0_f64 / 3.0 - slow) + slow;
     assert_eq!(got, prior + (0.0 - prior) * (fast * fast));
     assert_eq!(next[1], got);
-    assert_eq!(next_extra[0], 0.0);
+    assert_eq!(&next_extra[..2], &[0.0, 0.0]);
 }
 
 #[test]
@@ -157,7 +157,7 @@ fn wide_kama_can_seed_from_a_finite_prior_after_an_overflowing_window_start() {
             // Both the previous average and the current line are zero.
             assert_eq!(value, 0.0);
             assert_eq!(next[1], 0.0);
-            assert_eq!(next_extra[0], 0.0);
+            assert_eq!(&next_extra[..2], &[0.0, 0.0]);
         }
         std::mem::swap(&mut state, &mut next);
         std::mem::swap(&mut extra, &mut next_extra);
@@ -173,7 +173,7 @@ fn gain_and_loss_return_to_price_units_once_both_averages_fit() {
     let close = [0.0, q, 0.0, move_, -move_];
     assert!(rsi_final_state(&close[..4], 2).unwrap()[2] > 0.0);
     let state = rsi_final_state(&close, 2).unwrap();
-    assert_eq!(state, [move_ * 0.25, move_, 0.0]);
+    assert_eq!(state, [move_ * 0.25, move_, 0.0, 0.0]);
     assert_eq!(rsi(&close, 2)[4], 20.0);
 }
 
@@ -187,8 +187,8 @@ fn stoch_momentum_returns_to_price_units_after_the_oversized_range_decays() {
     high[0] = f64::MAX;
     low[0] = -f64::MAX;
     let capture = |end| stoch_momentum_final_state(&high[..end], &low[..end], &close[..end], 1, 2, None).unwrap();
-    assert_eq!(capture(2).last(), Some(&-64.0));
-    assert_eq!(capture(14).last(), Some(&0.0));
+    assert_eq!(capture(2).last_chunk::<2>(), Some(&volas_numeric::scale::ScalePower::LOWERED.encode()));
+    assert_eq!(capture(14).last_chunk::<2>(), Some(&[0.0, 0.0]));
 }
 
 #[test]

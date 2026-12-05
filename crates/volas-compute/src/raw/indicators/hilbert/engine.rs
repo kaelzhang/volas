@@ -190,7 +190,7 @@ pub(super) struct HtBar {
 /// Layout for [`HtCoreState::serialize`] / [`HtCoreState::deserialize`]
 /// (`CORE_STATE_LEN` words): `sub sum trailing | hilbert_idx even | detrender(10)
 /// q1v(10) ji(10) jq(10) | period smooth_period prev_i2 prev_q2 re im |
-/// i1_odd_prev3 i1_even_prev3 i1_odd_prev2 i1_even_prev2 | quiet careful spread lowered`. The WMA's price index is
+/// i1_odd_prev3 i1_even_prev3 i1_odd_prev2 i1_even_prev2 | quiet careful spread(2) lowered(2)`. The WMA's price index is
 /// reconstructed from `today` (`price[today-3]`), never stored, so it stays correct
 /// after a head-dropping slice rebases the price array. The even/odd alternation is
 /// carried (`even`), not read off `today`: it counts the series' own bars, so the
@@ -229,7 +229,8 @@ pub(super) struct HtCoreState {
 }
 
 /// Number of words in a serialized core (see the layout on [`HtCoreState`]).
-pub(super) const CORE_STATE_LEN: usize = 3 + 1 + 1 + 40 + 6 + 4 + 4;
+const CORE_SCALE_OFFSET: usize = 3 + 1 + 1 + 40 + 6 + 4 + 2;
+pub(super) const CORE_STATE_LEN: usize = CORE_SCALE_OFFSET + 2 * ScalePower::WORDS;
 
 /// A price above `2^1000` can overflow the smoother, channels or DFT. Lower the
 /// live state and its subsequent inputs, then raise each price-valued output.
@@ -287,8 +288,8 @@ impl HtCoreState {
 
     /// Whether `spread` lies inside the admitted range for `lowered` (`0` or [`ScalePower::LOWERED`]).
     #[inline]
-    fn valid_spread(spread: i32, lowered: ScalePower) -> bool {
-        (-SPREAD_LIMIT..=SPREAD_LIMIT - lowered.exponent()).contains(&spread)
+    fn valid_spread(spread: i64, lowered: ScalePower) -> bool {
+        (-i64::from(SPREAD_LIMIT)..=i64::from(SPREAD_LIMIT) - lowered.exponent()).contains(&spread)
     }
 
     /// Transfer the live, price-valued state to new units. Re-tag the
@@ -298,7 +299,7 @@ impl HtCoreState {
     #[cold]
     #[inline(never)]
     pub(super) fn rescale_units(&mut self, change: i32) -> Option<()> {
-        let next_spread = self.spread.exponent().checked_sub(change)?;
+        let next_spread = self.spread.exponent().checked_sub(i64::from(change))?;
         if !Self::valid_spread(next_spread, self.lowered) {
             return None;
         }
@@ -307,7 +308,7 @@ impl HtCoreState {
         Some(())
     }
 
-    fn apply_rescale(&mut self, change: i32, next_spread: i32) {
+    fn apply_rescale(&mut self, change: i32, next_spread: i64) {
         let scale = |word| volas_numeric::ieee::shift(word, change);
         self.wma.rescale(scale);
         for channel in [&mut self.detrender, &mut self.q1v, &mut self.ji, &mut self.jq] {
@@ -333,10 +334,10 @@ impl HtCoreState {
     #[inline(never)]
     fn change_scale(&mut self, new_scale: ScalePower) -> i32 {
         let change = new_scale.exponent() - self.lowered.exponent();
-        self.apply_rescale(change, self.spread.exponent() - change);
+        self.apply_rescale(change as i32, self.spread.exponent() - change);
         self.lowered = new_scale;
         self.quiet = 0;
-        change
+        change as i32
     }
 
     #[inline]
@@ -381,7 +382,7 @@ impl HtCoreState {
     #[inline(never)]
     fn discriminate_spread(&mut self, i2: f64, q2: f64, m: f64) {
         let ordinary = |m: f64| m == 0.0 || (ORDINARY_LOW..=ORDINARY_HIGH).contains(&m) || m.is_nan();
-        let prior = -self.spread.exponent();
+        let prior = -self.spread.exponent() as i32;
         let mut spread = if ordinary(m) {
             0
         } else if ordinary(self.spread.input(m)) {
@@ -398,7 +399,7 @@ impl HtCoreState {
             let by = 2 * (prior - spread);
             self.re = volas_numeric::ieee::shift(self.re, by);
             self.im = volas_numeric::ieee::shift(self.im, by);
-            self.spread = ScalePower::from_exponent(-spread);
+            self.spread = ScalePower::from_exponent(-i64::from(spread));
         }
         let s = |x: f64| self.spread.input(x);
         let (i2, q2, pi2, pq2) = (s(i2), s(q2), s(self.prev_i2), s(self.prev_q2));
@@ -556,10 +557,13 @@ impl HtCoreState {
         for (i, channel) in [&self.detrender, &self.q1v, &self.ji, &self.jq].iter().enumerate() {
             channel.write_state(&mut v[5 + i * 10..15 + i * 10]);
         }
-        v[45..CORE_STATE_LEN].copy_from_slice(&[self.period, self.smooth_period,
+        v[45..CORE_SCALE_OFFSET].copy_from_slice(&[self.period, self.smooth_period,
             self.prev_i2, self.prev_q2, self.re, self.im, self.i1_odd_prev3,
             self.i1_even_prev3, self.i1_odd_prev2, self.i1_even_prev2,
-            self.quiet as f64, u8::from(self.careful) as f64, self.spread.encode(), self.lowered.encode()]);
+            self.quiet as f64, u8::from(self.careful) as f64]);
+        let (spread, lowered) = v[CORE_SCALE_OFFSET..].split_at_mut(ScalePower::WORDS);
+        spread.copy_from_slice(&self.spread.encode());
+        lowered.copy_from_slice(&self.lowered.encode());
     }
 
     /// Reconstruct the fixed-size core written by [`serialize`](Self::serialize).
@@ -602,9 +606,8 @@ impl HtCoreState {
             1.0 => true,
             _ => return None,
         };
-        let spread = s[off + 12];
-        let lowered = s[off + 13];
-        let (spread, lowered) = if spread == 0.0 && lowered == 0.0 {
+        let (spread, lowered) = s[CORE_SCALE_OFFSET..].split_at(ScalePower::WORDS);
+        let (spread, lowered) = if spread.iter().chain(lowered).all(|word| word.to_bits() == 0) {
             (ScalePower::PLAIN, ScalePower::PLAIN)
         } else {
             Self::decode_scale(spread, lowered)?
@@ -637,7 +640,7 @@ impl HtCoreState {
     /// Validate the scale words carried only by extreme-magnitude histories.
     #[cold]
     #[inline(never)]
-    fn decode_scale(spread: f64, lowered: f64) -> Option<(ScalePower, ScalePower)> {
+    fn decode_scale(spread: &[f64], lowered: &[f64]) -> Option<(ScalePower, ScalePower)> {
         let (spread, lowered) = (ScalePower::decode(spread)?, ScalePower::decode(lowered)?);
         if !lowered.is_upper_range() {
             return None;

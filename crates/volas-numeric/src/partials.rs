@@ -42,6 +42,18 @@ impl<T> DerefMut for Partials<T> {
 }
 
 impl<T: Copy> Partials<T> {
+    pub(crate) fn try_reserve(&mut self, capacity: usize) -> Result<(), std::collections::TryReserveError> {
+        if let Some(words) = &mut self.spill {
+            words.try_reserve_exact(capacity.saturating_sub(words.len()))?;
+        } else if capacity > INLINE {
+            let mut words = Vec::new();
+            words.try_reserve_exact(capacity)?;
+            words.extend_from_slice(&self.inline[..self.len]);
+            self.spill = Some(words);
+        }
+        Ok(())
+    }
+
     #[inline]
     pub(crate) fn push(&mut self, x: T) {
         if let Some(v) = &mut self.spill {
@@ -127,5 +139,17 @@ mod tests {
             exact.add(-w);
         }
         assert_eq!(exact.csum_words().0.to_bits(), 0.0f64.to_bits());
+    }
+
+    #[test]
+    fn reserving_partials_preserves_inline_and_spilled_terms() {
+        let mut words = Partials::default();
+        words.push(-0.0_f64);
+        words.try_reserve(INLINE).unwrap();
+        assert!(words.spill.is_none());
+        words.try_reserve(INLINE + 1).unwrap();
+        words.try_reserve(INLINE * 3).unwrap();
+        assert!(words.spill.as_ref().unwrap().capacity() >= INLINE * 3);
+        assert_eq!(words[0].to_bits(), (-0.0_f64).to_bits());
     }
 }

@@ -318,32 +318,40 @@ fn smi_failure_preserves_an_existing_output_prefix() {
 #[test]
 fn resume_scale_markers_are_validated_before_reading() {
     use volas_compute::raw::indicators as raw;
+    use volas_numeric::scale::ScalePower;
     let [h, l, c, v] = bars(60);
     let mut out = vec![42.0];
     let mut accepted = Vec::new();
-    for bad in [-1.0, 42.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        let mut rsi_next = [42.0; 3];
-        if raw::rsi_resume_one(&c, 5, 40, &[1.0, 1.0, bad], &mut rsi_next).is_some()
-            || rsi_next != [42.0; 3]
+    for [lo, hi] in [
+        ScalePower::from_exponent(-1).encode(),
+        [-1.0, 0.0],
+        [42.0, 0.0],
+        [f64::NAN, 0.0],
+        [f64::INFINITY, 0.0],
+        [f64::NEG_INFINITY, 0.0],
+    ] {
+        let mut rsi_next = [42.0; 4];
+        if raw::rsi_resume_one(&c, 5, 40, &[1.0, 1.0, lo, hi], &mut rsi_next).is_some()
+            || rsi_next != [42.0; 4]
         {
-            accepted.push(("rsi", bad));
+            accepted.push(("rsi", [lo, hi]));
         }
-        if raw::adx_resume(&h, &l, &c, 5, 40, &[1.0, 1.0, 1.0, bad, 1.0], &mut out).is_some() {
-            accepted.push(("adx", bad));
+        if raw::adx_resume(&h, &l, &c, 5, 40, &[1.0, 1.0, 1.0, lo, hi, 1.0], &mut out).is_some() {
+            accepted.push(("adx", [lo, hi]));
         }
-        if raw::adosc_resume(&h, &l, &c, &v, 3, 5, 40, &[1.0, 1.0, 1.0, bad], &mut out).is_some() {
-            accepted.push(("adosc", bad));
+        if raw::adosc_resume(&h, &l, &c, &v, 3, 5, 40, &[1.0, 1.0, 1.0, lo, hi], &mut out).is_some() {
+            accepted.push(("adosc", [lo, hi]));
         }
     }
     for bad in [-1.0, -f64::MAX, f64::NEG_INFINITY] {
-        let mut atr_next = [42.0; 2];
-        if raw::atr_resume_one(&h, &l, &c, 5, 40, &[bad, 0.0], &mut atr_next).is_some()
-            || atr_next != [42.0; 2]
+        let mut atr_next = [42.0; 3];
+        if raw::atr_resume_one(&h, &l, &c, 5, 40, &[bad, 0.0, 0.0], &mut atr_next).is_some()
+            || atr_next != [42.0; 3]
         {
-            accepted.push(("atr", bad));
+            accepted.push(("atr", [bad, 0.0]));
         }
-        if raw::atr_resume(&h, &l, &c, 5, 60, &[bad, 0.0], &mut out).is_some() {
-            accepted.push(("atr empty tail", bad));
+        if raw::atr_resume(&h, &l, &c, 5, 60, &[bad, 0.0, 0.0], &mut out).is_some() {
+            accepted.push(("atr empty tail", [bad, 0.0]));
         }
     }
     assert!(accepted.is_empty(), "invalid scale markers accepted: {accepted:?}");
@@ -386,7 +394,7 @@ fn a_lowered_atr_state_from_the_kernel_is_admitted() {
     let close = [0.0; 4];
     let state = raw::atr_final_state(&high[..3], &low[..3], &close[..3], 2).unwrap();
     assert!(state[0].is_finite() && state[0] > 0.0);
-    assert_eq!(state[1], -64.0);
+    assert_eq!(&state[1..], &volas_numeric::scale::ScalePower::LOWERED.encode());
     let mut out = vec![42.0];
     let after = raw::atr_resume(&high, &low, &close, 2, 3, &state, &mut out).unwrap();
     assert_eq!(out, [42.0, f64::INFINITY]);
@@ -416,8 +424,8 @@ fn raw_batch_resumes_with_invalid_extents_do_not_panic_or_append() {
     declines!("tema", |out| raw::tema_resume(&data, 0, 1, &[3.0; 3], &mut out));
     declines!("t3", |out| raw::t3_resume(&data, 0, 0.7, 1, &[3.0; 6], &mut out));
     declines!("macd", |out| raw::macd_resume(&data, 2, 0, 1, &[3.0; 2], &mut out));
-    declines!("macd_signal", |out| raw::macd_signal_resume(&data, 2, 3, 0, true, 1, &[3.0, 3.0, 3.0, 0.0], &mut out));
-    declines!("trix", |out| raw::trix_resume(&data, 0, 1, &[3.0; 4], &mut out));
+    declines!("macd_signal", |out| raw::macd_signal_resume(&data, 2, 3, 0, true, 1, &[3.0, 3.0, 3.0, 0.0, 0.0], &mut out));
+    declines!("trix", |out| raw::trix_resume(&data, 0, 1, &[3.0; 5], &mut out));
     declines!("nvi", |out| raw::nvi_resume(&data, &short, 1, &[3.0; 3], &mut out));
     declines!("pvi", |out| raw::pvi_resume(&data, &short, 1, &[3.0; 3], &mut out));
     declines!("efi", |out| raw::efi_resume(&data, &short, 2, 1, &[3.0; 3], &mut out));
