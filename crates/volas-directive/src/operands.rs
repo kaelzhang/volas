@@ -331,6 +331,10 @@ impl<'a> Operands<'a> {
         self.len
     }
 
+    pub(crate) fn account_resident(&mut self, bytes: u128) {
+        self.df = self.df.with_resident(bytes);
+    }
+
     pub(crate) fn frame(&self) -> Frame<'a> {
         let mut resident = 0;
         for (slot, read) in self.reads() {

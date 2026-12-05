@@ -384,17 +384,17 @@ fn replay_for(
     let Some(next) = cp.at.checked_add(1) else { return Ok(None); };
     let Some(first) = next.checked_sub(df.origin()) else { return Ok(None); };
     if first > end || end > df.height() { return Ok(None); }
-    let for_copy = |input: Frame<'_>, rows, words| {
+    let for_copy = |input: Frame<'_>, rows, state: &[f64]| {
         if input.storage().is_some() || prefix == super::prefix::Use::Preserve {
             return Ok(input.storage());
         }
-        DirectiveExecPlan::resume_storage_in(input, node, rows, words, live_bytes).map(Some)
+        DirectiveExecPlan::resume_storage_for(input, node, rows, state, live_bytes).map(Some)
     };
     if first == end {
         // no rows: no values, of the dtype the directive's own rows have
         let empty = df.slice_data(first, first)?;
         let frame = df.sliced(&empty);
-        let workspace = for_copy(frame, 0, cp.state.as_deref().map_or(0, <[f64]>::len))?;
+        let workspace = for_copy(frame, 0, cp.state.as_deref().unwrap_or_default())?;
         let frame = frame.with_storage(workspace).with_resident(live_bytes);
         let values = continued!(propagate_memory(crate::exec::evaluate_node(frame, node.node()))?);
         let copy_workspace = frame.with_resident(values.storage_bytes()).storage();
@@ -420,7 +420,7 @@ fn replay_for(
                 crate::types::Continuation::None => return Ok(None),
             }
         };
-        let workspace = for_copy(input, working_rows, state.len())?;
+        let workspace = for_copy(input, working_rows, state)?;
         let input = input.with_storage(workspace).with_resident(live_bytes);
         let Some((values, state)) = super::resume::resume_for(input, node, state, rows, since, prefix)? else {
             return Ok(None);

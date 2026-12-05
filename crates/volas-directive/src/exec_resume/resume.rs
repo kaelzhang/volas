@@ -108,7 +108,7 @@ pub(crate) fn resume_into(
     let bc = bound(cmd);
     let start = window_start(node, cmd, from_row);
     let storage = df.storage().is_none().then(|| {
-        super::plan::DirectiveExecPlan::resume_storage(df, node, end - start, prev_state.len())
+        super::plan::DirectiveExecPlan::resume_storage_for(df, node, end - start, prev_state, 0)
     }).transpose()?;
     let df = df.with_storage(df.storage().or(storage));
     let recursive = recursive(cmd);
@@ -726,6 +726,22 @@ mod tests {
             assert!(out[2..].iter().zip(&full[20..]).all(|(a, b)| a.to_bits() == b.to_bits()));
             assert_eq!(end, last);
         }
+    }
+
+    #[test]
+    fn sparse_smoothing_resume_counts_converted_and_gathered_inputs_together() {
+        let node = crate::parse("ema:2@open").unwrap();
+        let cells = [Some(2), Some(4), Some(8), Some(16)].into_iter()
+            .chain((0..32).map(|i| (i % 2 == 0).then_some(i + 32)));
+        let df = DataFrame::new(vec!["open".into()], vec![Column::i64_from_options(cells)], None).unwrap();
+        let state = super::super::initial_state(&df, &node, 4).unwrap().unwrap();
+        let storage = super::super::plan::test_workspace(100 * size_of::<f64>());
+        let frame = Frame::from(&df).with_storage(Some(storage));
+        let mut out = vec![-0.0_f64];
+        let result = resume_into(frame, &node, &state, 4..36, 0, super::super::prefix::Use::Preserve, &mut out);
+        assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to_bits(), (-0.0_f64).to_bits());
     }
 
     #[test]

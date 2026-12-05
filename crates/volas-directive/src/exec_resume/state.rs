@@ -199,6 +199,10 @@ impl<'a> Node<'a> {
         self.header_of(cmd, recursive) && kernel_admits(cmd, self.kernel)
             && (!recursive || self.complete_tail())
     }
+    pub(super) fn unseeded_rows(&self) -> Option<usize> {
+        self.kernel.is_empty().then_some(self.count)
+    }
+
     fn complete_tail(&self) -> bool {
         (0..8).filter_map(|slot| self.tail(slot)).flatten().all(|x| x.is_finite())
     }
@@ -476,7 +480,7 @@ pub(super) fn capture(df: Frame<'_>, cmd: &BoundCommand, end: usize, kernel: Vec
         for (slot, default) in cmd.spec.series.iter().enumerate() { continued!(super::propagate_memory(ops.f64(slot, default))?); }
     }
     continued!(super::propagate_memory(ops.check_failed())?);
-    capture_read(&ops, cmd, end, kernel, recursive)
+    FrameEncoder::new(&ops, cmd, recursive, None)?.with_kernel(&kernel).try_capture_owned(end, kernel)
 }
 
 /// The complete rows a line must have read for its kernel state to be framed: a
@@ -494,11 +498,6 @@ pub(super) fn kept_from(cmd: &BoundCommand, recursive: bool) -> usize {
 pub(super) fn kept(ops: &Operands, cmd: &BoundCommand) -> bool {
     let recursive = cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
     ops.len() >= kept_from(cmd, recursive)
-}
-
-/// Frame the states published by a kernel using its already-resolved input reads.
-pub(super) fn capture_read(ops: &Operands, cmd: &BoundCommand, end: usize, kernel: impl AsRef<[f64]>, recursive: bool) -> volas_core::Result<Option<Vec<f64>>> {
-    FrameEncoder::new(ops, cmd, recursive, None)?.with_kernel(kernel.as_ref()).try_capture(end, kernel.as_ref())
 }
 
 type FrameLayout<'k> = (usize, usize, usize, [f64; 6], &'k [f64]);
@@ -646,14 +645,18 @@ fn gathered<'a>(
     let recursive = cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
     let keep = |&i: &usize| !recursive || ops.reads().all(|(_, r)| !volas_compute::missing::is_missing(r.view()[i]));
     let retained = (from..ops.len()).filter(keep).count();
-    let mut rows = df.alloc(retained, "directive complete rows", 0)?;
+    let kernel_bytes = size_of_val(prev.kernel) as u128;
+    let mut rows = df.alloc(retained, "directive complete rows", kernel_bytes)?;
     rows.extend((from..ops.len()).filter(keep));
+    let df = df.with_resident(rows.capacity() as u128 * size_of::<usize>() as u128);
     let mut views: [Option<Read<'_>>; 8] = std::array::from_fn(|_| None);
+    let mut resident = kernel_bytes;
     for (slot, r) in ops.reads() {
         let tail = continued!(prev.tail(slot));
-        let mut values = df.alloc(tail.len().saturating_add(retained), "directive operand values", rows.capacity() as u128 * size_of::<usize>() as u128)?;
+        let mut values = df.alloc(tail.len().saturating_add(retained), "directive operand values", resident)?;
         values.extend_from_slice(tail);
         values.extend(rows.iter().map(|&i| r.view()[i]));
+        resident += values.capacity() as u128 * 8;
         views[slot] = Some(Read::prepared(Cow::Owned(values), None));
     }
     let origin = if prev.kernel.is_empty() { prev.origin }
@@ -694,53 +697,70 @@ pub(super) fn resume(
     {
         return Ok(None);
     }
-    let mut next = ops.frame().alloc(words.len(), "continuation state", out.capacity() as u128 * 8 + size_of_val(words) as u128)?;
-    next.extend_from_slice(words);
-    let frame = ops.frame().with_resident(next.capacity() as u128 * 8);
-    let framed = (next.capacity() + words.len() - prev.kernel.len()) as u128 * 8;
     if recursive && prev.kernel.is_empty() {
-        let (gather, rows) = continued!(gathered(df, cmd, &ops, &prev, local)?);
+        let saved_bytes = size_of_val(words) as u128;
+        let output_bytes = out.capacity() as u128 * 8;
+        let frame = ops.frame();
+        let gather_frame = frame.with_resident(saved_bytes + output_bytes);
+        let (mut gather, rows) = continued!(gathered(gather_frame, cmd, &ops, &prev, local)?);
         if rows.is_empty() {
             if !prev.complete_tail() { return Ok(None); }
-            resize_nan(frame, out, at, added, size_of_val(words) as u128)?;
+            drop(gather);
+            let mut next = frame.alloc(words.len(), "continuation state", saved_bytes + output_bytes)?;
+            next.extend_from_slice(words);
+            resize_nan(frame, out, at, added, saved_bytes + next.capacity() as u128 * 8)?;
             return Ok(Some(next));
         }
         let column = continued!(super::propagate_memory(crate::exec::execute_inputs(&gather, cmd))?);
         let values = continued!(super::propagate_memory(crate::complete::into_f64(column))?);
+        gather.account_resident(values.capacity() as u128 * 8);
         let kernel = super::initial_state::state_of(&gather, cmd)?.unwrap_or_default();
         continued!(super::propagate_memory(gather.check_failed())?);
         let next = continued!(FrameEncoder::new(&gather, cmd, true, None)?
             .with_kernel(&kernel)
-            .try_capture(gather.len(), &kernel)?);
-        resize_nan(frame, out, at, added, size_of_val(words) as u128)?;
+            .try_capture_owned(gather.len(), kernel)?);
+        drop(gather);
+        let resident = saved_bytes + (rows.capacity() + values.capacity() + next.capacity()) as u128 * 8;
+        resize_nan(frame, out, at, added, resident)?;
         for (row, value) in rows.into_iter().zip(values.iter().skip(prev.count)) { out[at + row - local] = *value; }
         return Ok(Some(next));
     }
+    let frame = ops.frame();
+    let saved_bytes = size_of_val(words) as u128;
+    let framed = saved_bytes - size_of_val(prev.kernel) as u128;
+    let gather_frame = frame.with_resident(framed + out.capacity() as u128 * 8);
     let kernel = if raw_tail && prev.in_place(&ops, local, ops.len(), recursive) {
-        frame.reserve(out, added, "directive output values", size_of_val(words) as u128)?;
+        frame.reserve(out, added, "directive output values", saved_bytes)?;
         continued!(run(&ops, prev.kernel, local, out, framed)?)
     } else {
-        let (gather, rows) = continued!(gathered(df, cmd, &ops, &prev, local)?);
-        let mut values = Vec::new();
-        let kernel = if rows.is_empty() {
+        let (gather, rows) = continued!(gathered(gather_frame, cmd, &ops, &prev, local)?);
+        if rows.is_empty() {
             // An empty tail must still admit the kernel before keeping its cursor.
             continued!(validate_idle_batch(df, cmd, &prev, gather.origin())?);
-            resize_nan(frame, out, at, added, size_of_val(words) as u128)?;
+            drop(gather);
+            let mut next = frame.alloc(words.len(), "continuation state", saved_bytes + out.capacity() as u128 * 8)?;
+            next.extend_from_slice(words);
+            resize_nan(frame, out, at, added, saved_bytes + next.capacity() as u128 * 8)?;
             return Ok(Some(next));
-        } else {
-            gather.frame().reserve(&mut values, rows.len(), "directive output values", (next.capacity() as u128 + out.capacity() as u128) * 8)?;
-            continued!(run(&gather, prev.kernel, prev.count, &mut values, framed + (out.capacity() + rows.capacity()) as u128 * 8)?)
-        };
-        resize_nan(frame, out, at, added, size_of_val(words) as u128)?;
+        }
+        let mut values = Vec::new();
+        gather.frame().reserve(&mut values, rows.len(), "directive output values", size_of_val(prev.kernel) as u128)?;
+        let kernel = continued!(run(&gather, prev.kernel, prev.count, &mut values, 0)?);
+        drop(gather);
+        let resident = saved_bytes + (rows.capacity() + values.capacity() + kernel.capacity()) as u128 * 8;
+        resize_nan(frame, out, at, added, resident)?;
         for (row, value) in rows.into_iter().zip(values) { out[at + row - local] = value; }
         kernel
     };
+    // Frame the new kernel only once the stepping buffers have been released.
+    let extra = kernel.len().saturating_sub(prev.kernel.len());
+    let resident = saved_bytes + (out.capacity() + kernel.capacity()) as u128 * 8;
+    let mut next = frame.alloc(words.len().saturating_add(extra), "continuation state", resident)?;
+    next.extend_from_slice(words);
     continued!(prev.advance(&ops, local, ops.len(), recursive, &mut next));
     if kernel.len() == prev.kernel.len() {
         prev.kernel_mut(&mut next).copy_from_slice(&kernel);
     } else {
-        let extra = kernel.len().saturating_sub(prev.kernel.len());
-        ops.frame().reserve(&mut next, extra, "continuation state", (out.capacity() as u128 + kernel.capacity() as u128) * 8)?;
         next[0] = kernel.len() as f64;
         next.splice(6..6 + prev.kernel.len(), kernel);
     }

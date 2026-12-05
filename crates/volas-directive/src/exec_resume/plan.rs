@@ -169,6 +169,28 @@ impl DirectiveExecPlan {
         Self::resume_storage_in(df, node, rows, carried_words, 0)
     }
 
+    pub(super) fn resume_storage_for(
+        df: Frame<'_>, node: &Ast, rows: usize, state: &[f64], live_bytes: u128,
+    ) -> Result<AdmittedWorkspace> {
+        let frame = super::state::Node::read(state);
+        let (working, scratch) = match (node.continuation(), frame.as_ref()) {
+            (Continuation::Own(cmd), Some(frame)) if cmd.name == "mavp" && !frame.kernel.is_empty() => {
+                super::mavp::Mavp::new(&cmd.args.values).warm_replay_rows(frame.kernel, rows).map_or((rows, 0), |joined| {
+                    // Seeding a MAVP bank keeps joined prices and requests beside the output tail.
+                    (joined, (2 * joined as u128 + rows as u128) * 8)
+                })
+            }
+            (Continuation::Own(_), Some(frame)) => frame.unseeded_rows().map_or((rows, 0), |retained| {
+                // The complete-input pass can see retained seed rows outside the frame.
+                // Its output stays live while the terminal kernel is captured.
+                let working = rows.saturating_add(retained);
+                (working, working as u128 * 8)
+            }),
+            _ => (rows, 0),
+        };
+        Self::resume_storage_in(df, node, working, state.len(), live_bytes.saturating_add(scratch))
+    }
+
     pub(super) fn resume_storage_in(df: Frame<'_>, node: &Ast, rows: usize, carried_words: usize, live_bytes: u128) -> Result<AdmittedWorkspace> {
         // A sliced frame can retain a longer ring than the rows it can read.
         // Account for the retained state and the buffers that advance it.

@@ -375,6 +375,13 @@ impl Mavp {
             && tail.to_bits() == Self::warm_tail_word(prices.len()).to_bits()
     }
 
+    pub(super) fn warm_replay_rows(&self, state: &[f64], rows: usize) -> Option<usize> {
+        if !self.is_warm_checkpoint(state) { return None; }
+        let history = state.len() - HEADER;
+        let joined = history.saturating_add(rows);
+        (joined >= self.lookback).then_some(joined)
+    }
+
     #[cold]
     #[inline(never)]
     fn resume_warm(

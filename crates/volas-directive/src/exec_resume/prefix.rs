@@ -158,8 +158,9 @@ mod tests {
         let storage = admitted.workspace(slot);
         admitted.finish();
         let request = AdmittedDirective { marks: vec![df.height()], capture: AnchorPlan::default(), storage };
-        assert!(matches!(anchors((&df).into(), &node, &request), Err(volas_core::VolasError::Memory(message))
-            if message == "cannot reserve 1 prefix checkpoint test"));
+        let actual = anchors((&df).into(), &node, &request);
+        assert!(matches!(&actual, Err(volas_core::VolasError::Memory(message))
+            if message == "cannot reserve 1 prefix checkpoint test"), "{actual:?}");
     }
 
     #[test]
