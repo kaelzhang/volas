@@ -144,7 +144,6 @@ impl Column {
         };
         let all_clean = matches!(plan.dtype, DType::F64 | DType::F32)
             && segments.iter().all(|seg| match seg {
-                ColumnSegment::Missing(0) => true,
                 ColumnSegment::Missing(_) => false,
                 ColumnSegment::Slice(col, r) => {
                     r.is_empty()

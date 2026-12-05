@@ -155,10 +155,8 @@ pub const fn hashtable_bytes(entries: usize, slot_bytes: usize) -> u128 {
     }
     let min_buckets = (entries as u128).saturating_mul(8).div_ceil(7);
     let min_buckets = if min_buckets < 4 { 4 } else { min_buckets };
-    let buckets = match min_buckets.checked_next_power_of_two() {
-        Some(p) => p,
-        None => u128::MAX,
-    };
+    // A usize holds at most 64 bits, so rounding ceil(entries * 8 / 7) uses at most 2^65.
+    let buckets = min_buckets.next_power_of_two();
     buckets.saturating_mul((slot_bytes as u128).saturating_add(1))
 }
 

@@ -229,17 +229,6 @@ impl Lead {
         self.columns[*self.name_to_idx.get(name)?].as_ref()
     }
 
-    /// The last `n` (at most [`len`](Self::len)) rows of column `name` as the lead holds
-    /// them (in the dtype they had), or `n` missing cells of `dtype` when it does not
-    /// hold the column (one added after it: no column whose history starts before the
-    /// frame reads it).
-    fn tail(&self, name: &str, n: usize, dtype: crate::DType) -> Result<Column> {
-        match self.column(name) {
-            Some(c) => c.slice(self.to - n, self.to),
-            None => Column::na_of(dtype, n),
-        }
-    }
-
     /// This lead over the data columns of `frame` (the frame it was taken for, less some
     /// columns): those it holds, in `frame`'s schema.
     pub(super) fn over(&self, frame: &DataFrame) -> Lead {
@@ -758,16 +747,16 @@ impl DataFrame {
     /// values in a lossless common dtype — else the write is refused before it is made.
     pub(super) fn check_lead_dtype(&self, name: &str, col: &Column) -> Result<()> {
         let Some(lead) = &self.lead else { return Ok(()) };
-        if lead.column(name).is_none() || lead.len() == 0 {
+        let Some(held) = lead.column(name).filter(|_| lead.len() > 0) else {
             return Ok(());
-        }
+        };
         self.check_lead_values(name, col, 0, col.len())?;
-        lead.tail(name, lead.len(), col.dtype())?.check_join_lossless(col).map_err(|e| {
+        held.slice(lead.from, lead.to)?.check_join_lossless(col).map_err(|e| {
             VolasError::DType(format!(
                 "cannot replace column \"{name}\" with {} values: this frame's cached columns read \
                  its rows before the frame's first row, which hold {} values ({e})",
                 col.dtype(),
-                lead.column(name).map(|c| c.dtype().to_string()).unwrap_or_default()
+                held.dtype()
             ))
         })
     }

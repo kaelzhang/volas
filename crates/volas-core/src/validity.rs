@@ -929,3 +929,24 @@ mod growth_spare_tests {
         assert_eq!(snapshot.null_count(), 1);
     }
 }
+
+#[cfg(test)]
+mod slice_tests {
+    use super::Validity;
+
+    #[test]
+    fn an_all_missing_validity_marks_every_requested_cell() {
+        let mask = Validity::all_missing(2).unwrap();
+        assert_eq!(mask.null_count(), 2);
+        assert!(!mask.is_valid(0) && !mask.is_valid(1));
+    }
+
+    #[test]
+    fn slicing_validity_preserves_holes_and_shifts_their_positions() {
+        let mask = Validity::from_valid_iter(3, [true, false, true]).unwrap();
+        let selected = mask.slice(1, 3).unwrap();
+        assert_eq!(selected.null_count(), 1);
+        assert!(!selected.is_valid(0) && selected.is_valid(1));
+        assert_eq!(Validity::dense().slice(1, 3).unwrap(), Validity::dense());
+    }
+}

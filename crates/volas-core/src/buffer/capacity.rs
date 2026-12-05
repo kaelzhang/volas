@@ -201,26 +201,22 @@ impl<T: Element + Clone> Buffer<T> {
     fn reserve_growth(&mut self, growth: BufferGrowth) -> crate::Result<()> {
         use crate::column::capacity::allocation_error;
 
-        let capacity = match growth {
+        match growth {
             BufferGrowth::Reset => {
-                return self.with_sole_vec(|_| ()).ok_or_else(|| {
-                    crate::materialization::reservation_error(self.len, "exclusive column values")
-                });
+                self.with_sole_vec(|_| ()).expect("reset requires the sole buffer owner");
             }
             BufferGrowth::Grow(capacity) => {
-                if let Some(reserved) =
-                    self.with_sole_vec(|values| values.try_reserve_exact(capacity - values.len()))
-                {
-                    return reserved.map_err(allocation_error);
-                }
-                capacity
+                self.with_sole_vec(|values| values.try_reserve_exact(capacity - values.len()))
+                    .expect("in-place growth requires the sole buffer owner")
+                    .map_err(allocation_error)?;
             }
-            BufferGrowth::Copy(capacity) => capacity,
-        };
-        let mut values = Vec::new();
-        values.try_reserve_exact(capacity).map_err(allocation_error)?;
-        values.extend_from_slice(self.as_slice());
-        self.replace_storage(values);
+            BufferGrowth::Copy(capacity) => {
+                let mut values = Vec::new();
+                values.try_reserve_exact(capacity).map_err(allocation_error)?;
+                values.extend_from_slice(self.as_slice());
+                self.replace_storage(values);
+            }
+        }
         Ok(())
     }
 }

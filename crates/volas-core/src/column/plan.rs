@@ -380,8 +380,8 @@ fn plan_astype(col: &Column, target: DType) -> ColumnOpAction {
     if dtype == target {
         return ColumnOpAction::ZeroCopy;
     }
-    match target {
-        DType::Utf8 => ColumnOpAction::Materialize {
+    match (target, dtype) {
+        (DType::Utf8, _) => ColumnOpAction::Materialize {
             persistent: BufferKind::StrColumn {
                 rows: n,
                 spare_rows: 0,
@@ -395,67 +395,33 @@ fn plan_astype(col: &Column, target: DType) -> ColumnOpAction {
             },
             transient: 0,
         },
-        DType::F64 | DType::F32 => match dtype {
-            DType::Datetime => ColumnOpAction::ZeroCopy,
-            _ => ColumnOpAction::Materialize {
-                persistent: fixed_dense(target, n),
-                transient: 0,
-            },
+        (DType::F32 | DType::F64, DType::Datetime) => ColumnOpAction::ZeroCopy,
+        (DType::F32 | DType::F64, _) => ColumnOpAction::Materialize {
+            persistent: fixed_dense(target, n),
+            transient: 0,
         },
-        DType::I64 => match dtype {
-            DType::Datetime => ColumnOpAction::Materialize {
-                persistent: fixed_maybe_masked(DType::I64, n, col.has_missing()),
-                transient: 0,
-            },
-            DType::F64 | DType::F32 => ColumnOpAction::Materialize {
-                persistent: fixed_dense(DType::I64, n),
-                transient: (n as u128).saturating_mul(std::mem::size_of::<f64>() as u128),
-            },
-            DType::I32 | DType::Bool => ColumnOpAction::Materialize {
-                persistent: fixed_dense(DType::I64, n),
-                transient: 0,
-            },
-            DType::Utf8 => ColumnOpAction::Materialize {
-                persistent: fixed_maybe_masked(DType::I64, n, true),
-                transient: 0,
-            },
-            DType::I64 => ColumnOpAction::ZeroCopy,
+        (DType::I64, DType::Datetime) => ColumnOpAction::Materialize {
+            persistent: fixed_maybe_masked(DType::I64, n, col.has_missing()),
+            transient: 0,
         },
-        DType::I32 => match dtype {
-            DType::Datetime => ColumnOpAction::ZeroCopy,
-            DType::I64 | DType::Bool => ColumnOpAction::Materialize {
-                persistent: fixed_dense(DType::I32, n),
-                transient: 0,
-            },
-            DType::F64 | DType::F32 => ColumnOpAction::Materialize {
-                persistent: fixed_dense(DType::I32, n),
-                transient: (n as u128).saturating_mul(std::mem::size_of::<f64>() as u128),
-            },
-            DType::Utf8 => ColumnOpAction::Materialize {
-                persistent: fixed_maybe_masked(DType::I32, n, true),
-                transient: 0,
-            },
-            DType::I32 => ColumnOpAction::ZeroCopy,
+        (DType::I64 | DType::I32, DType::F32 | DType::F64) => ColumnOpAction::Materialize {
+            persistent: fixed_dense(target, n),
+            transient: (n as u128).saturating_mul(std::mem::size_of::<f64>() as u128),
         },
-        DType::Bool => match dtype {
-            DType::I64 | DType::I32 => ColumnOpAction::Materialize {
-                persistent: fixed_dense(DType::Bool, n),
-                transient: 0,
-            },
-            DType::F64 | DType::F32 => ColumnOpAction::Materialize {
-                persistent: fixed_maybe_masked(DType::Bool, n, col.has_missing()),
-                transient: 0,
-            },
-            DType::Utf8 | DType::Datetime => ColumnOpAction::ZeroCopy,
-            DType::Bool => ColumnOpAction::ZeroCopy,
+        (DType::I64 | DType::I32, DType::Utf8) => ColumnOpAction::Materialize {
+            persistent: fixed_maybe_masked(target, n, true),
+            transient: 0,
         },
-        DType::Datetime => match dtype {
-            DType::Utf8 | DType::I64 | DType::F64 => ColumnOpAction::Materialize {
-                persistent: fixed_dense(DType::Datetime, n),
-                transient: 0,
-            },
-            _ => ColumnOpAction::ZeroCopy,
+        (DType::I64 | DType::I32 | DType::Bool, DType::I64 | DType::I32 | DType::Bool)
+        | (DType::Datetime, DType::Utf8 | DType::I64 | DType::F64) => ColumnOpAction::Materialize {
+            persistent: fixed_dense(target, n),
+            transient: 0,
         },
+        (DType::Bool, DType::F32 | DType::F64) => ColumnOpAction::Materialize {
+            persistent: fixed_maybe_masked(DType::Bool, n, col.has_missing()),
+            transient: 0,
+        },
+        _ => ColumnOpAction::ZeroCopy,
     }
 }
 

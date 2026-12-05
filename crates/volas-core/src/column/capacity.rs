@@ -49,15 +49,6 @@ fn validity_id(v: &Validity) -> Option<(usize, u64)> {
     v.bitmap().map(crate::Bitmap::identity)
 }
 
-#[inline]
-fn validity_bytes(len: usize, has_nulls: bool) -> u128 {
-    if has_nulls {
-        crate::ValiditySpec::Bitmap { rows: len }.bytes()
-    } else {
-        0
-    }
-}
-
 /// Exact byte footprint of an all-missing column of `dtype` with `len` rows
 /// (values or string offsets plus validity words for nullable dtypes).
 #[inline]
@@ -131,7 +122,7 @@ impl Column {
         }
         let total = output.storage_bytes();
         if in_id.3.is_some() && in_id.3 == out_id.3 {
-            total.saturating_sub(validity_bytes(output.len(), true))
+            total.saturating_sub(crate::ValiditySpec::Bitmap { rows: output.len() }.bytes())
         } else {
             total
         }

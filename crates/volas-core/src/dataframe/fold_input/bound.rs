@@ -119,13 +119,18 @@ impl CheckpointFold<'_, '_, '_, '_> {
         if self.replace && !has_before {
             current_guard.frame().refold_prepared(0, &self.bar.rows, current_ops)?;
         } else {
-            current_guard.frame().fold_checkpoint_prepared(
-                before_guard.frame(),
-                &self.bar.rows,
-                current_ops,
-                self.missing,
-                self.replace,
-            )?;
+            // The layouts bind matching dtypes. check_commit checks arithmetic
+            // and the transaction reserves every write before it reaches here.
+            current_guard
+                .frame()
+                .fold_checkpoint_prepared(
+                    before_guard.frame(),
+                    &self.bar.rows,
+                    current_ops,
+                    self.missing,
+                    self.replace,
+                )
+                .expect("checkpoint inputs and writes were admitted");
         }
         if INCREMENTAL {
             target_guard.frame().fold_forming_row_prepared(row, &self.bar.rows, 0, target_ops, false)?;
@@ -169,5 +174,17 @@ fn checkpoint_reservation_error(error: VolasError) -> VolasError {
     match error {
         VolasError::Overflow(message) => VolasError::Memory(message),
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::checkpoint_reservation_error;
+    use crate::VolasError;
+
+    #[test]
+    fn a_checkpoint_admission_memory_error_keeps_its_diagnostic() {
+        let error = VolasError::Memory("cannot reserve 1 column write bytes".into());
+        assert_eq!(checkpoint_reservation_error(error.clone()), error);
     }
 }
