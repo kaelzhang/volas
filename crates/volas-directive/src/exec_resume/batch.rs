@@ -3,6 +3,9 @@ use crate::{complete::BoundCommand, exec::{arg_f64, arg_usize}, operands::{Frame
 use volas_compute::{pass::{KernelPass, StateSink}, raw::{indicators as ind, kernels}};
 use volas_core::missing::InputFact;
 
+mod average_pair;
+use average_pair::{deferred_average_pair, frame_average_pair};
+
 /// Run recursive batch kernels once, over exactly the recorded complete inputs.
 pub(super) fn recursive_pass(df: Frame<'_>, cmd: &BoundCommand, marks: &[usize], capture: super::anchor_plan::AnchorPlan, periodic: bool) -> volas_core::Result<Option<super::states::WithAnchors>> {
     use volas_compute::missing::Input;
@@ -40,6 +43,13 @@ pub(super) fn recursive_pass(df: Frame<'_>, cmd: &BoundCommand, marks: &[usize],
     let mut counts = complete.frame().alloc(marks.len(), "checkpoint marks", 0)?;
     counts.extend(marks.iter().copied().map(|end| rows.before(end)));
     counts.sort_unstable(); counts.dedup();
+    let pair = deferred_average_pair(&complete, cmd, &counts)?
+        .map(|pass| frame_average_pair(&ops, &rows, cmd, marks, plan, pass)).transpose()?.flatten();
+    if let Some((values, after, before, points)) = pair {
+        drop(complete);
+        drop(ops);
+        return Ok(Some((volas_core::Column::f64(df.scatter(&rows, df.height(), values)?), after, before, points)));
+    }
     let Some(pass) = compute(&complete, cmd, &counts, plan.kernel_reserve(cmd))? else { return Ok(None); };
     let encoder = super::state::FrameEncoder::new(&ops, cmd, true, Some(&rows))?.with_kernel(&pass.after);
     let n = df.height();

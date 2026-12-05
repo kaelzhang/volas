@@ -45,10 +45,18 @@ impl FramedPoints {
     pub fn iter(&self) -> impl Iterator<Item = (usize, &[f64])> {
         self.rows.iter().copied().zip(self.words.iter())
     }
+    pub(super) fn allocated_bytes(&self) -> u128 {
+        self.words.allocated_bytes() + self.rows.capacity() as u128 * size_of::<usize>() as u128
+    }
     pub fn capture(&mut self, encoder: &FrameEncoder, end: usize, kernel: &[f64]) -> volas_core::Result<()> {
-        let Some(layout) = encoder.layout(end, kernel) else { return Ok(()); };
+        self.capture_with(encoder, end, kernel.len(), |words| words.extend_from_slice(kernel))
+    }
+    pub(super) fn capture_with(
+        &mut self, encoder: &FrameEncoder, end: usize, width: usize, write: impl FnOnce(&mut Vec<f64>),
+    ) -> volas_core::Result<()> {
+        let Some(layout) = encoder.layout(end, width) else { return Ok(()); };
         self.words.try_write(layout.2, |words| {
-            encoder.write(end, layout, words);
+            encoder.write(end, layout, words, write);
             Ok(true)
         })?;
         self.rows.push(end);
@@ -500,7 +508,7 @@ pub(super) fn kept(ops: &Operands, cmd: &BoundCommand) -> bool {
     ops.len() >= kept_from(cmd, recursive)
 }
 
-type FrameLayout<'k> = (usize, usize, usize, [f64; 6], &'k [f64]);
+type FrameLayout = (usize, usize, usize, [f64; 6], usize);
 
 /// A producing pass's input layout and complete-row proof. Foreign columns keep
 /// their unknown NaN metadata; this proof lives only as long as the current pass.
@@ -539,10 +547,14 @@ impl<'a> FrameEncoder<'a> {
     }
 
     /// All seeded publications use the producing kernel's fixed wire width.
-    pub fn with_kernel(mut self, kernel: &[f64]) -> Self {
-        self.kernel_len = kernel.len();
-        self.header[0] = kernel.len() as f64;
-        self.size = self.size.saturating_add(kernel.len());
+    pub fn with_kernel(self, kernel: &[f64]) -> Self {
+        self.with_kernel_width(kernel.len())
+    }
+
+    pub(super) fn with_kernel_width(mut self, width: usize) -> Self {
+        self.kernel_len = width;
+        self.header[0] = width as f64;
+        self.size = self.size.saturating_add(width);
         self
     }
 
@@ -557,42 +569,47 @@ impl<'a> FrameEncoder<'a> {
         (self.rows.is_some() && self.count_at(end) < self.warm_limit / 2).then_some(&[])
     }
 
-    fn layout<'k>(&self, end: usize, kernel: &'k [f64]) -> Option<FrameLayout<'k>> {
+    fn layout(&self, end: usize, width: usize) -> Option<FrameLayout> {
         let recursive = self.rows.is_some();
         let available = self.count_at(end);
-        let kernel = if recursive && available < self.reach { &[][..] } else { kernel };
-        if !(recursive && kernel.is_empty()) {
+        let width = if recursive && available < self.reach { 0 } else { width };
+        if !(recursive && width == 0) {
             if available < self.reach { return None; }
             let mut header = self.header;
-            let size = if kernel.len() == self.kernel_len {
+            let size = if width == self.kernel_len {
                 self.size
             } else {
-                header[0] = kernel.len() as f64;
-                self.size - self.kernel_len + kernel.len()
+                header[0] = width as f64;
+                self.size - self.kernel_len + width
             };
-            Some((self.reach, self.reach, size, header, kernel))
+            Some((self.reach, self.reach, size, header, width))
         } else {
             let reach = (available + 1).min(self.warm_limit);
             let count = available.min(reach);
             if count == reach { return None; }
             let stride = reach + 1;
             let header = [0.0, reach as f64, self.header[2], count as f64, stride as f64, self.header[5]];
-            Some((reach, count, 6 + (reach + stride) * self.slots, header, kernel))
+            Some((reach, count, 6 + (reach + stride) * self.slots, header, width))
         }
     }
 
     pub fn try_capture(&self, end: usize, kernel: &[f64]) -> volas_core::Result<Option<Vec<f64>>> {
-        let Some(layout) = self.layout(end, kernel) else { return Ok(None); };
+        self.try_capture_with(end, kernel.len(), size_of_val(kernel) as u128, |words| words.extend_from_slice(kernel))
+    }
+
+    pub(super) fn try_capture_with(
+        &self, end: usize, width: usize, live: u128, write: impl FnOnce(&mut Vec<f64>),
+    ) -> volas_core::Result<Option<Vec<f64>>> {
+        let Some(layout) = self.layout(end, width) else { return Ok(None); };
         let mut words = Vec::new();
-        self.reserve_words(&mut words, layout.2, size_of_val(kernel) as u128)?;
-        self.write(end, layout, &mut words);
+        self.reserve_words(&mut words, layout.2, live)?;
+        self.write(end, layout, &mut words, write);
         Ok(Some(words))
     }
 
     /// Put the framing around an owned terminal kernel without a second snapshot.
     pub fn try_capture_owned(&self, end: usize, mut kernel: Vec<f64>) -> volas_core::Result<Option<Vec<f64>>> {
-        let Some((reach, count, size, header, used)) = self.layout(end, &kernel) else { return Ok(None); };
-        let width = used.len();
+        let Some((reach, count, size, header, width)) = self.layout(end, kernel.len()) else { return Ok(None); };
         kernel.truncate(width);
         self.reserve_words(&mut kernel, size - width, 0)?;
         kernel.resize(header.len() + width, 0.0);
@@ -613,10 +630,13 @@ impl<'a> FrameEncoder<'a> {
         }
     }
 
-    fn write(&self, end: usize, (reach, count, size, header, kernel): FrameLayout<'_>, words: &mut Vec<f64>) {
+    fn write(
+        &self, end: usize, (reach, count, size, header, width): FrameLayout, words: &mut Vec<f64>,
+        write: impl FnOnce(&mut Vec<f64>),
+    ) {
         let total = words.len().saturating_add(size);
         words.extend_from_slice(&header);
-        words.extend_from_slice(kernel);
+        if width > 0 { write(words); }
         self.write_tails(end, reach, count, total, words);
     }
 

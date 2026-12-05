@@ -10,10 +10,25 @@ import textwrap
 import time
 
 import numpy as np
+import pytest
 
 import volas
 
 RSS_LIMIT_BYTES = 384 * 1024 * 1024
+
+
+@pytest.fixture(scope="module")
+def watchdog_environment(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
+    # The watchdog includes interpreter startup. Build private bytecode once so
+    # compiling pandas and NumPy source is outside the cache measurement even
+    # when the caller selects an empty PYTHONPYCACHEPREFIX.
+    env = {**os.environ, "PYTHONPYCACHEPREFIX": str(tmp_path_factory.mktemp("anchor-bytecode"))}
+    warm = {key: value for key, value in env.items() if key != "PYTHONDONTWRITEBYTECODE"}
+    subprocess.run(
+        [sys.executable, "-c", "import numpy.testing, pandas, volas"],
+        env=warm, check=True, timeout=30,
+    )
+    return env
 
 
 def _host_memory_bytes() -> int:
@@ -34,7 +49,9 @@ def _child_rss_bytes(pid: int) -> int:
     return int(text) * 1024 if text.isdigit() else 0
 
 
-def _run_guarded(body: str, expected: str, reference: bool) -> tuple[int, str, str, int, bool]:
+def _run_guarded(
+    body: str, expected: str, reference: bool, env: dict[str, str],
+) -> tuple[int, str, str, int, bool]:
     """Run ``body`` in an isolated child with a strict RSS ceiling and no core dump."""
     host = _host_memory_bytes()
     script = (
@@ -68,13 +85,16 @@ def _run_guarded(body: str, expected: str, reference: bool) -> tuple[int, str, s
                     assert list(frame.columns) == columns
                     return
 
-                got = result.to_numpy().view(np.uint64)
-                assert got.shape == (shape[0],), expr
+                assert len(result) == shape[0], expr
                 with open(EXPECTED, "rb") as source:
+                    # Keep the copying NumPy export out of the measured cache's
+                    # working set except for the block being compared.
                     for first in range(0, shape[0], 65536):
                         stop = min(first + 65536, shape[0])
+                        got = result.iloc[first:stop].to_numpy().view(np.uint64)
+                        assert got.shape == (stop - first,), expr
                         np.testing.assert_array_equal(
-                            got[first:stop], np.fromfile(source, dtype=np.uint64, count=stop-first),
+                            got, np.fromfile(source, dtype=np.uint64, count=stop-first),
                             err_msg=expr,
                         )
                     assert source.read(1) == b""
@@ -97,6 +117,7 @@ def _run_guarded(body: str, expected: str, reference: bool) -> tuple[int, str, s
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        env=env,
     )
     killed_for_rss = False
     max_observed = 0
@@ -120,22 +141,33 @@ def _run_guarded(body: str, expected: str, reference: bool) -> tuple[int, str, s
     return proc.returncode, stdout, stderr, max_observed, killed_for_rss
 
 
-def _assert_guarded(body: str, case: str) -> None:
+def _assert_guarded(
+    env: dict[str, str], body: str, case: str, *, max_cache_extra: int | None = None,
+) -> None:
     # Give recompute and cache execution the same RSS limit in fresh processes.
     # Compare every cell without keeping both results and the cached states live.
     with tempfile.TemporaryDirectory() as directory:
+        recompute_peak = 0
         for reference in (True, False):
             mode = "full recompute" if reference else "cache"
             rc, stdout, stderr, peak, killed = _run_guarded(
-                body, os.path.join(directory, "values.u64"), reference
+                body, os.path.join(directory, "values.u64"), reference, env
             )
             assert not killed, f"{case} {mode} exceeded RSS ceiling ({peak} bytes): {stderr}"
             assert rc == 0, f"{case} {mode} failed (rc={rc}): stdout={stdout!r} stderr={stderr!r}"
             assert peak < RSS_LIMIT_BYTES, f"{case} {mode}: peak RSS {peak} >= {RSS_LIMIT_BYTES}"
             print(f"{case} {mode} peak RSS={peak} bytes")
+            if reference:
+                recompute_peak = peak
+            elif max_cache_extra is not None:
+                assert peak <= recompute_peak + max_cache_extra, (
+                    f"{case}: cache peak {peak} > recompute peak {recompute_peak} + {max_cache_extra}"
+                )
 
 
-def test_cached_wide_kernel_recursive_directives_raise_memory_error() -> None:
+def test_cached_wide_kernel_recursive_directives_raise_memory_error(
+    watchdog_environment: dict[str, str],
+) -> None:
     setup = """
         rows = 5_000_000
         marks = rows // 512
@@ -150,13 +182,13 @@ def test_cached_wide_kernel_recursive_directives_raise_memory_error() -> None:
         "stochrsi.k:2,{ema_p}@(1)",
         "stoch.k:2,{t3_p},8,2,0@(1),(1),(1)",
     ):
-        _assert_guarded(setup + f"""
+        _assert_guarded(watchdog_environment, setup + f"""
         cached_matches_recompute(
             volas.DataFrame.from_pandas(pd.DataFrame(index=pd.RangeIndex(rows))),
             f"{expr}",
         )
         """, expr)
-    _assert_guarded("""
+    _assert_guarded(watchdog_environment, """
         rows = 3_000_000
         marks = rows // 512
         smi_p = max(700_000, HOST_BYTES // (32 * marks) + 50_000)
@@ -167,22 +199,24 @@ def test_cached_wide_kernel_recursive_directives_raise_memory_error() -> None:
     """, "stochastic momentum")
 
 
-def test_cached_unseeded_warmup_fallback_and_chain_anchors_raise_memory_error() -> None:
-    _assert_guarded("""
+def test_cached_unseeded_warmup_fallback_and_chain_anchors_raise_memory_error(
+    watchdog_environment: dict[str, str],
+) -> None:
+    _assert_guarded(watchdog_environment, """
         p = max(3_000_000, math.ceil(math.sqrt(HOST_BYTES * 64)) + 50_000)
         cached_matches_recompute(
             volas.DataFrame.from_pandas(pd.DataFrame(index=pd.RangeIndex(2 * p + 5))),
             f"ema:{p}@(1)",
         )
     """, "long EMA warm-up")
-    _assert_guarded("""
+    _assert_guarded(watchdog_environment, """
         p = max(1_000_000, math.ceil(math.sqrt(HOST_BYTES * 64 / 12)) + 50_000)
         cached_matches_recompute(
             volas.DataFrame.from_pandas(pd.DataFrame(index=pd.RangeIndex(4 * p + 5))),
             f"adx:{p}@(1),(1),(1)",
         )
     """, "ADX fallback")
-    _assert_guarded("""
+    _assert_guarded(watchdog_environment, """
         rows = 5_000_000
         marks = rows // 512
         p = max(1_000_000, HOST_BYTES // (16 * marks) + 100_000)
@@ -191,7 +225,7 @@ def test_cached_unseeded_warmup_fallback_and_chain_anchors_raise_memory_error() 
             f"ema:{p}@(1) + 1",
         )
     """, "recursive chain")
-    _assert_guarded("""
+    _assert_guarded(watchdog_environment, """
         rows = 10_000_000
         marks = rows // 512
         p = min(rows // 4, max(1_000_000, HOST_BYTES // (16 * marks) + 100_000))
@@ -202,11 +236,13 @@ def test_cached_unseeded_warmup_fallback_and_chain_anchors_raise_memory_error() 
             return volas.DataFrame({"close": close})
 
         cached_matches_recompute(stalled(), f"ema:{p}")
-    """, "EMA stalled by missing rows")
+    """, "EMA stalled by missing rows", max_cache_extra=32 * 1024 * 1024)
 
 
-def test_real_column_exec_control_and_small_recursive_cache_stay_exact() -> None:
-    _assert_guarded("""
+def test_real_column_exec_control_and_small_recursive_cache_stay_exact(
+    watchdog_environment: dict[str, str],
+) -> None:
+    _assert_guarded(watchdog_environment, """
         rows = 5_000_000
         marks = rows // 512
         t3_p = max(410_000, HOST_BYTES // (48 * marks) + 50_000)

@@ -39,9 +39,7 @@ impl RecursivePpo {
         let out = (|| {
             let mut fast = self.fast.pass(data, origin, &mut f)?;
             let slow = self.slow.pass(data, origin, &mut s)?;
-            if data.iter().copied().any(near_decay)
-                || fast.iter().chain(&slow).copied().any(|x| near_decay(x) || x.is_infinite())
-            {
+            if self.needs_wide(data, &fast, &slow) {
                 drop((fast, slow));
                 return Some(self.wide_pass(data, origin, states));
             }
@@ -55,6 +53,17 @@ impl RecursivePpo {
             states.adopt_errors(&[&f, &s]);
             vec![f64::NAN; data.len()]
         })
+    }
+
+    #[doc(hidden)]
+    pub fn stages(self) -> ([MaStage; 2], usize) {
+        ([self.fast, self.slow], self.scale_words())
+    }
+
+    #[doc(hidden)]
+    pub fn needs_wide(self, data: &[f64], fast: &[f64], slow: &[f64]) -> bool {
+        data.iter().copied().any(near_decay)
+            || fast.iter().chain(slow).copied().any(|x| near_decay(x) || x.is_infinite())
     }
 
     #[cold]

@@ -329,6 +329,16 @@ pub struct States {
 }
 
 impl States {
+    pub(crate) fn snapshot(&self, end: usize, len: usize) -> Option<&[f64]> {
+        if end == len { self.after.as_deref() }
+        else if end + 1 == len { self.before.as_deref() }
+        else { self.points.at(end) }
+    }
+
+    pub(crate) fn snapshot_bytes(&self) -> u128 {
+        self.resident_bytes() - self.output_bytes
+    }
+
     /// Request snapshots at positive row counts, pre-admitting and reserving
     /// `planned_words` of snapshot storage.
     pub fn try_with_marks(marks: Vec<usize>, planned_words: usize) -> volas_core::Result<Self> {

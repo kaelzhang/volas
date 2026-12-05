@@ -1,0 +1,82 @@
+//! Single-line recursive oscillators publish the pair directly to the final
+//! continuation arena, after the two intermediate value buffers are combined.
+
+use std::borrow::Cow;
+
+use volas_compute::{missing::CompleteRows, raw::indicators as ind};
+use volas_core::{Result, StateWords};
+
+use crate::{complete::BoundCommand, operands::Operands};
+use super::super::{anchor_plan::AnchorPlan, state::{FrameEncoder, FramedPoints}, window};
+
+pub(super) struct AveragePair<'a> {
+    values: Vec<f64>,
+    states: [ind::MaSnapshots<'a>; 2],
+    width: usize,
+    scale_words: usize,
+}
+
+pub(super) fn deferred_average_pair<'a>(
+    ops: &'a Operands<'_>, cmd: &BoundCommand, marks: &[usize],
+) -> Result<Option<AveragePair<'a>>> {
+    if cmd.sub.is_some() || !matches!(cmd.name, "apo" | "ppo" | "macdext") { return Ok(None); }
+    let Cow::Borrowed(data) = ops.f64(0, "close")? else { unreachable!("prepared complete input") };
+    let ppo = window::recursive_ppo(cmd.name, cmd.args);
+    let Some(averages) = window::averages(cmd.name, cmd.sub, cmd.args) else { return Ok(None); };
+    let ([fast, slow], scale_words) = ppo.map_or(([averages.fast, averages.slow], 0), ind::RecursivePpo::stages);
+    let width = fast.state_len().saturating_add(slow.state_len()).saturating_add(scale_words);
+    let df = ops.frame().with_resident(size_of_val(marks) as u128);
+    let Some((mut fast_values, fast_states)) = fast.capture_pass(data, ops.origin(), marks, df.storage())? else {
+        return Ok(None);
+    };
+    let slow_space = df.with_resident(fast_values.capacity() as u128 * 8 + fast_states.allocated_bytes()).storage();
+    let Some((slow_values, slow_states)) = slow.capture_pass(data, ops.origin(), marks, slow_space)? else {
+        return Ok(None);
+    };
+    if let Some(ppo) = ppo {
+        if ppo.needs_wide(data, &fast_values, &slow_values) { return Ok(None); }
+        ind::percent_oscillator_in_place(&mut fast_values, &slow_values, ops.all_bounded());
+    } else {
+        if !ops.all_bounded() && fast_values.iter().chain(&slow_values).any(|x| x.is_infinite()) {
+            return Ok(None);
+        }
+        for (fast, slow) in fast_values.iter_mut().zip(slow_values) { *fast -= slow; }
+    }
+    Ok(Some(AveragePair { values: fast_values, states: [fast_states, slow_states], width, scale_words }))
+}
+
+type FramedAverage = (Vec<f64>, Option<Vec<f64>>, Option<Vec<f64>>, Vec<(usize, StateWords)>);
+
+pub(super) fn frame_average_pair(
+    ops: &Operands<'_>, rows: &CompleteRows, cmd: &BoundCommand, marks: &[usize], plan: AnchorPlan,
+    pass: AveragePair<'_>,
+) -> Result<Option<FramedAverage>> {
+    let encoder = FrameEncoder::new(ops, cmd, true, Some(rows))?.with_kernel_width(pass.width);
+    let live = pass.values.capacity() as u128 * 8 + rows.allocated_bytes() + size_of_val(marks) as u128
+        + pass.states.iter().map(ind::MaSnapshots::allocated_bytes).sum::<u128>();
+    let mut points = FramedPoints::try_with_plan(marks.len(), plan.framed_reserve(), ops.frame().with_resident(live).storage())?;
+    let width_at = |end| {
+        let count = encoder.count_at(end);
+        if pass.states.iter().all(|stage| stage.has(count)) {
+            Some(pass.width)
+        } else {
+            encoder.unseeded_kernel(end).map(<[f64]>::len)
+        }
+    };
+    let write = |end, words: &mut Vec<f64>| {
+        for stage in &pass.states { stage.write(encoder.count_at(end), words); }
+        words.extend(std::iter::repeat_n(0.0, pass.scale_words));
+    };
+    for &end in marks {
+        let Some(width) = width_at(end) else { return Ok(None); };
+        points.capture_with(&encoder, end, width, |words| write(end, words))?;
+    }
+    let last = ops.len();
+    let (Some(after_width), Some(before_width)) = (width_at(last), width_at(last - 1)) else { return Ok(None); };
+    let resident = live + points.allocated_bytes();
+    let after = encoder.try_capture_with(last, after_width, resident, |words| write(last, words))?;
+    let resident = resident + after.as_ref().map_or(0, Vec::capacity) as u128 * 8;
+    let before = encoder.try_capture_with(last - 1, before_width, resident, |words| write(last - 1, words))?;
+    let (Some(after), Some(before)) = (after, before) else { return Ok(None); };
+    Ok(Some((pass.values, Some(after), Some(before), points.finish()?)))
+}

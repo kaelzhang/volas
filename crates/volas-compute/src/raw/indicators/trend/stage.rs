@@ -10,10 +10,12 @@ mod bank;
 mod chained;
 mod finite_ppo;
 mod ppo;
+mod snapshots;
 mod wide_mean;
 pub use wide_mean::FiniteMeanRecovery;
 pub use finite_ppo::{finite_ppo_in_place, finite_ppo_row};
 pub use ppo::RecursivePpo;
+pub use snapshots::MaSnapshots;
 
 /// A moving average of any TA-Lib MA type (0 through 8) as a resumable stage over any series, for the commands composed of them
 /// (`ma`, `apo`, `ppo`, `macdext`, `bias`, `dma`, `mavp`, the stochastics). Its step is
@@ -626,14 +628,13 @@ impl RecursiveKind {
 
 impl RecursiveKind {
     fn pass<S: crate::pass::StateSink>(self, data: &[f64], p: usize, states: &mut S) -> Option<Vec<f64>> {
-        use crate::pass::States;
         use crate::missing::{CompleteRows, Input};
         if S::CAPTURE && !self.can_capture(p, data.len()) {
             return states.output(data.len(), f64::NAN);
         }
-        let rows = CompleteRows::of(&[Input::new(data)]);
         let identity = self.is_ema_identity(p);
         if !S::CAPTURE {
+            let rows = CompleteRows::of(&[Input::new(data)]);
             if identity { return Some(rows.scatter(data.len(), rows.gather(data).into_owned())); }
             // A value-only pass needs no terminal-state publications. Preserve the
             // raw kernel's NaN warm-up prefix without a second output allocation — for
@@ -646,76 +647,29 @@ impl RecursiveKind {
             }
             return Some(rows.scatter(data.len(), self.compute(&rows.gather(data), p, 0)));
         }
+        let marks = states.marks();
         let terminal = data.len().saturating_sub(1);
-        let state_len = self.state_len(p);
-        let requested_count = states.marks().iter().filter(|&&end| end > 0 && end < terminal).count();
-        if !states.reserve_points(requested_count, requested_count.saturating_mul(state_len)) {
+        let requested_count = marks.iter().filter(|&&end| end > 0 && end < terminal).count();
+        let width = self.state_len(p);
+        if !states.reserve_points(requested_count, requested_count.saturating_mul(width)) {
             return None;
         }
-        let input = rows.gather(data);
-        let input = &*input;
-        let requested: Vec<_> = states.marks().iter().copied()
-            .filter(|&end| end > 0 && end < terminal)
-            .collect();
-        let marks: Vec<_> = requested.iter().map(|&end| rows.before(end)).collect();
-        let planned = marks.len().saturating_mul(self.kernel_len().max(128));
-        let mut raw = match States::try_with_workspace(marks, planned, states.workspace()) {
-            Ok(raw) => raw,
-            Err(error) => {
-                states.allocation_failed(error);
+        let (values, snapshots) = match self.capture_pass(data, p, states.marks(), states.workspace()) {
+            Ok(pass) => pass,
+            Err(err) => {
+                states.allocation_failed(err);
                 return None;
             }
         };
-        let result = match self {
-            Self::Ema if identity => input.to_vec(),
-            Self::Ema => SmoothingCodec::ema(p).pass(input, &mut raw),
-            Self::Dema => super::dema_pass(input, p, &mut raw),
-            Self::Tema => super::tema_pass(input, p, &mut raw),
-            Self::Kama => super::kama_pass(input, p, 0, &mut raw),
-            Self::Mama => crate::raw::indicators::mama_pass(input, 0.5, 0.05, false, &mut raw),
-            Self::T3 => super::t3_pass(input, p, 0.7, &mut raw),
-        };
-        if let Err(error) = raw.take_error() {
-            states.allocation_failed(error);
-            return None;
-        }
-        let seed = self.seed_len(p);
-        let mut kernels = raw.points.cursor();
-        let mut identity_words = [0.0; SmoothingCodec::WORDS];
-        for end in requested.into_iter().chain(data.len().saturating_sub(1).max(1)..=data.len()) {
-            let count = rows.before(end);
-            let kernel = if count < seed {
-                None
-            } else if identity {
-                SmoothingState::plain(input[count - 1]).write_snapshot(&mut identity_words);
-                Some(identity_words.as_slice())
-            } else if count == input.len() {
-                Some(raw.after.as_deref()?)
-            } else if count + 1 == input.len() {
-                Some(raw.before.as_deref()?)
-            } else {
-                Some(kernels.seek(count)?)
-            };
-            states.record_sized(end - 1, data.len(), state_len, |out| {
-                if let Some(kernel) = kernel {
-                    out.push(seed as f64);
-                    out.extend_from_slice(kernel);
-                    out.extend(std::iter::repeat_n(0.0, (seed + 1).saturating_sub(count)));
-                    out.extend_from_slice(&input[count.saturating_sub(seed + 1)..count]);
-                } else {
-                    // Not seeded yet. `step` leaves, after `count` complete rows short of the
-                    // seed, their count, a zero kernel and those rows at the end of the
-                    // zeroed tail: formed here directly, in the state's own length — not by
-                    // stepping `count` times through a state of that length.
-                    let base = out.len();
-                    out.resize(base + state_len, 0.0);
-                    out[base] = count as f64;
-                    let at = base + state_len - count;
-                    out[at..base + state_len].copy_from_slice(&input[..count]);
-                }
+        let requested = snapshots.requested.iter().copied();
+        for end in requested.chain(terminal.max(1)..=data.len()) {
+            if !snapshots.has(end) { return None; }
+            states.with_resident(values.capacity() as u128 * 8 + snapshots.allocated_bytes(), |states| {
+                states.record_sized(end - 1, data.len(), width, |out| snapshots.write(end, out));
             });
         }
-        Some(rows.scatter(data.len(), result))
+        // The freshly scattered output is already in original row coordinates.
+        Some(values)
     }
 }
 
