@@ -1,10 +1,28 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+enum BufferGrowth {
+    Reset,
+    Grow(usize),
+    Copy(usize),
+}
+
+impl BufferGrowth {
+    fn bytes<T>(self) -> u128 {
+        let capacity = match self {
+            Self::Reset => 0,
+            Self::Grow(capacity) | Self::Copy(capacity) => capacity,
+        };
+        capacity as u128 * std::mem::size_of::<T>() as u128
+    }
+}
+
 impl<T: Element + Clone> Buffer<T> {
     /// Prepare capacity for `additional` appended rows without changing values or
     /// remembered input facts: nothing to do when this view sits at the end of its
     /// allocation with room — other views of shorter length do not matter — else it
     /// grows in place (sole owner) or moves onto a copy with spare.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn try_reserve(&mut self, additional: usize) -> crate::Result<()> {
         self.try_reserve_from(self.len(), additional)
@@ -28,20 +46,58 @@ impl<T: Element + Clone> Buffer<T> {
         self.has_tail(additional) && self.exclusive_from(from)
     }
 
+    /// Reserve via an [`crate::AdmittedPlan`] slot, auditing exact growth bytes in debug builds.
+    #[inline]
+    pub(crate) fn try_reserve_from_admitted(
+        &mut self,
+        from: usize,
+        additional: usize,
+        admitted: &mut crate::AdmittedPlan,
+        slot: crate::PlanSlot,
+    ) -> crate::Result<()> {
+        if self.is_reserved_from(from, additional) {
+            return Ok(());
+        }
+        let growth = self.plan_growth(additional)?;
+        admitted.claim_external(slot, growth.bytes::<T>());
+        self.reserve_growth(growth)
+    }
+
     /// The rows `[start, end)` as a fresh owned buffer. A slice of a buffer known to
     /// hold no NaN holds none either.
     pub fn slice(&self, start: usize, end: usize) -> crate::Result<Buffer<T>> {
-        self.slice_with_spare(start, end, 0)
+        let count = end - start;
+        let mut budget = crate::MemoryBudget::host_default();
+        let (plan, slot) = crate::MaterializationPlan::single(
+            "buffer slice values",
+            count,
+            crate::BufferKind::RawWords {
+                count,
+                elem_bytes: std::mem::size_of::<T>(),
+            },
+        );
+        let mut admitted = plan.admit(&mut budget)?;
+        let out = self.try_slice_with_spare(start, end, 0, &mut admitted, slot)?;
+        admitted.finish();
+        Ok(out)
     }
 
-    /// Copy a range into its own mutable owner with room for the next appends.
-    pub(crate) fn slice_with_spare(&self, start: usize, end: usize, spare: usize) -> crate::Result<Buffer<T>> {
+    /// Copy `[start, end)` into its own mutable owner with room for `spare` future
+    /// appends, redeeming capacity from `admitted` under `slot`.
+    pub(crate) fn try_slice_with_spare(
+        &self,
+        start: usize,
+        end: usize,
+        spare: usize,
+        admitted: &mut crate::AdmittedPlan,
+        slot: crate::PlanSlot,
+    ) -> crate::Result<Buffer<T>> {
         let source = &self.as_slice()[start..end];
         let total = source
             .len()
             .checked_add(spare)
-            .ok_or_else(|| crate::capacity::reservation_error(source.len(), "buffer slice values"))?;
-        let mut values = crate::reserve_rows::<T>(total, "buffer slice values")?;
+            .ok_or_else(|| crate::materialization::reservation_error(source.len(), "buffer slice values"))?;
+        let mut values = admitted.alloc_vec::<T>(slot, total)?;
         values.extend_from_slice(source);
         let nan = if self.nan_state() == NO_NAN {
             NO_NAN
@@ -86,15 +142,72 @@ impl<T: Element + Clone> Buffer<T> {
         if self.is_reserved_from(from, additional) {
             return Ok(0);
         }
+        Ok(self.plan_growth(additional)?.bytes::<T>())
+    }
+
+    fn plan_growth(&self, additional: usize) -> crate::Result<BufferGrowth> {
         let needed = self
             .len
             .checked_add(additional)
             .ok_or_else(crate::column::capacity::capacity_error)?;
-        let cap = match self.sole_capacity() {
-            Some(cap) if cap >= needed => return Ok(0),
-            Some(cap) => crate::capacity::growth_capacity(cap, needed),
-            None => crate::capacity::growth_capacity(self.len, needed),
+        // Preserve the spare of the amortized Vec growth policy while making the
+        // requested allocation size explicit, including its initial capacity.
+        let grow = |capacity, needed| {
+            let initial = if std::mem::size_of::<T>() == 1 { 8 } else { 4 };
+            crate::materialization::growth_capacity(capacity, needed).max(initial)
         };
-        Ok((cap as u128).saturating_mul(std::mem::size_of::<T>() as u128))
+        Ok(if self.is_sole_owner() {
+            let capacity = self.capacity();
+            if capacity >= needed {
+                BufferGrowth::Reset
+            } else {
+                BufferGrowth::Grow(grow(capacity, needed))
+            }
+        } else {
+            BufferGrowth::Copy(if needed == 0 { 0 } else { grow(self.len, needed) })
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn reserve_slow(&mut self, additional: usize) -> crate::Result<()> {
+        let growth = self.plan_growth(additional)?;
+        let mut budget = crate::MemoryBudget::host_default();
+        let (plan, slot) = crate::MaterializationPlan::single(
+            "column growth",
+            self.len + additional,
+            crate::BufferKind::Overhead { bytes: growth.bytes::<T>() },
+        );
+        let mut admitted = plan.admit(&mut budget)?;
+        admitted.claim_external(slot, growth.bytes::<T>());
+        self.reserve_growth(growth)?;
+        admitted.finish();
+        Ok(())
+    }
+
+    fn reserve_growth(&mut self, growth: BufferGrowth) -> crate::Result<()> {
+        use crate::column::capacity::allocation_error;
+
+        let capacity = match growth {
+            BufferGrowth::Reset => {
+                return self.with_sole_vec(|_| ()).ok_or_else(|| {
+                    crate::materialization::reservation_error(self.len, "exclusive column values")
+                });
+            }
+            BufferGrowth::Grow(capacity) => {
+                if let Some(reserved) =
+                    self.with_sole_vec(|values| values.try_reserve_exact(capacity - values.len()))
+                {
+                    return reserved.map_err(allocation_error);
+                }
+                capacity
+            }
+            BufferGrowth::Copy(capacity) => capacity,
+        };
+        let mut values = Vec::new();
+        values.try_reserve_exact(capacity).map_err(allocation_error)?;
+        values.extend_from_slice(self.as_slice());
+        self.replace_storage(values);
+        Ok(())
     }
 }

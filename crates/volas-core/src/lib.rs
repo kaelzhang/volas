@@ -4,10 +4,14 @@
 //! it builds and unit-tests with plain `cargo test` and is reusable as a library.
 
 pub mod buffer;
-mod capacity;
-pub use capacity::{
-    admit_bytes, admit_hashset, admit_storage, hashset_table_bytes, repeat_rows,
-    reserve_row_storage, reserve_rows,
+pub mod materialization;
+pub use materialization::{
+    admit_bytes, admit_hashmap, admit_hashset, admit_storage, grow_hashmap,
+    grow_hashmap_in_budget, grow_hashmap_with_base, grow_hashset, grow_hashset_in_budget,
+    grow_hashset_with_base, grow_vec_with_base, hashmap_table_bytes, hashset_table_bytes,
+    repeat_rows, reserve_row_storage, reserve_rows, AdmittedPlan, BudgetScope, BufferKind,
+    Lifetime, MaterializationPlan, MemoryBudget, PlanSlot, PyObjectFootprint, ShareKey,
+    SharingMode, ValiditySpec,
 };
 pub mod column;
 pub mod dataframe;
@@ -30,7 +34,12 @@ pub mod validity;
 
 pub use buffer::{Buffer, Element, Float, NanFact};
 pub use strbuf::{StrBuffer, StrBufferBuilder};
-pub use column::{admit_column_bytes, dtype_storage_bytes, na_storage_bytes, sum_column_bytes, BinOp, BoolOp, CmpOp, Column, ColumnBorrowExport, ColumnExport, ColumnIdentity, ColumnView, CombineOp, RowGroups, Scalar};
+pub use column::{
+    admit_column_bytes, astype_str_payload_bytes, clip_output_dtype, na_storage_bytes,
+    plan_column_op, sum_column_bytes, AdmittedColumnOps, BinOp, BoolOp, CmpOp, Column,
+    ColumnBorrowExport, ColumnExport, ColumnIdentity, ColumnOp, ColumnOpAction, ColumnOpPlan,
+    ColumnView, CombineOp, RowGroups, Scalar, WindowOutputKind,
+};
 pub use numeric::{binary_supertype, fits, Numeric};
 pub use validity::{Bitmap, Validity};
 pub use dataframe::{

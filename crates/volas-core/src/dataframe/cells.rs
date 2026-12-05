@@ -179,27 +179,32 @@ impl DataFrame {
             validated.push((col, rows, values));
         }
 
-        // Phase 2: admit cumulative materialized bytes across the whole batch
+        // Phase 2: build one MaterializationPlan across the whole batch
         // (including any lead trim triggered by invalidating a cached column,
         // rebuilt strings, fixed-width COW, and newly materialized validity masks)
         // before allocating any buffer.
-        let mut total_bytes = 0u128;
+        let mut mat = crate::MaterializationPlan::new("cell write bytes", validated.len());
+        let mut str_slots = Vec::new();
         let mut fixed_prep: crate::SeededHashMap<usize, (usize, bool)> = Default::default();
         let mut written_computed = crate::SeededHashSet::default();
-        for (col, rows, values) in &validated {
+        for (idx, (col, rows, values)) in validated.iter().enumerate() {
             let column = &self.columns[*col];
             if self.is_computed(&self.names[*col]) {
                 written_computed.insert(self.names[*col].as_str());
             }
             if column.dtype() == DType::Utf8 {
                 let extra_val = if !column.has_missing() && values.has_missing() {
-                    column.len().div_ceil(8) as u128
+                    crate::ValiditySpec::Bitmap { rows: column.len() }.bytes()
                 } else {
                     0
                 };
-                total_bytes = total_bytes
-                    .saturating_add(scatter_str_bytes(column, rows, values))
-                    .saturating_add(extra_val);
+                let bytes = scatter_str_bytes(column, rows, values).saturating_add(extra_val);
+                let slot = mat.push(
+                    crate::BufferKind::Overhead { bytes },
+                    crate::SharingMode::Owned,
+                    crate::Lifetime::Persistent,
+                );
+                str_slots.push((idx, bytes, slot));
             } else {
                 let min_row = rows.iter().copied().min().unwrap();
                 let missing = values.has_missing();
@@ -212,19 +217,32 @@ impl DataFrame {
                     .or_insert((min_row, missing));
             }
         }
-        for (&col, &(from, has_missing)) in &fixed_prep {
-            total_bytes = total_bytes.saturating_add(self.columns[col].scatter_growth_bytes(from, has_missing)?);
+        let mut fixed_slots = Vec::with_capacity(fixed_prep.len());
+        for (col, (from, has_missing)) in fixed_prep {
+            let bytes = self.columns[col].scatter_growth_bytes(from, has_missing)?;
+            let slot = mat.push(
+                crate::BufferKind::Overhead { bytes },
+                crate::SharingMode::Owned,
+                crate::Lifetime::Persistent,
+            );
+            fixed_slots.push((col, from, has_missing, slot));
         }
         let lead_trim_bytes = if written_computed.is_empty() {
             0
         } else {
             self.lead_trim_bytes_without(|name| written_computed.contains(name))
         };
-        total_bytes = total_bytes.saturating_add(lead_trim_bytes);
-        crate::admit_bytes(validated.len(), total_bytes, "cell write bytes")?;
+        let lead_slot = mat.push(
+            crate::BufferKind::Overhead { bytes: lead_trim_bytes },
+            crate::SharingMode::Owned,
+            crate::Lifetime::Persistent,
+        );
+        let mut budget = crate::MemoryBudget::host_default();
+        let mut admitted = mat.admit(&mut budget)?;
         let next_lead = if written_computed.is_empty() {
             None
         } else {
+            admitted.claim_external(lead_slot, lead_trim_bytes);
             self.prepared_trimmed_lead(|name| written_computed.contains(name))?
         };
         let next_names = (!written_computed.is_empty() && std::sync::Arc::strong_count(&self.names) > 1)
@@ -233,9 +251,12 @@ impl DataFrame {
         // Phase 3: rebuild admitted string columns and prepare fixed-width COW +
         // validity masks fallibly so `CellWrites::land` cannot allocate or fail.
         let mut checked: Vec<CheckedWrite> = Vec::with_capacity(validated.len());
-        for (col, rows, values) in validated {
+        let mut next_str = str_slots.into_iter().peekable();
+        for (idx, (col, rows, values)) in validated.into_iter().enumerate() {
             let column = &self.columns[col];
             let action = if column.dtype() == DType::Utf8 {
+                let (_, bytes, slot) = next_str.next_if(|&(i, _, _)| i == idx).expect("planned string slot");
+                admitted.claim_external(slot, bytes);
                 let mut next = checked
                     .iter()
                     .rev()
@@ -251,11 +272,12 @@ impl DataFrame {
             };
             checked.push(CheckedWrite { col, rows, action });
         }
-        let mut staged_validity = Vec::with_capacity(fixed_prep.len());
-        for (col, (from, has_missing)) in fixed_prep {
-            let staged = self.columns[col].stage_scatter(from, has_missing)?;
+        let mut staged_validity = Vec::with_capacity(fixed_slots.len());
+        for (col, from, has_missing, slot) in fixed_slots {
+            let staged = self.columns[col].stage_scatter_admitted(from, has_missing, &mut admitted, slot)?;
             staged_validity.push((col, staged));
         }
+        admitted.finish();
         Ok(CellWrites { frame: self, writes: checked, staged_validity, next_lead, next_names })
     }
 
@@ -264,11 +286,34 @@ impl DataFrame {
     /// the frame is empty) as its fold reads it. O(columns × rows).
     pub fn data_rows(&self, start: usize, end: usize) -> Result<DataFrame> {
         let keep: Vec<usize> = (0..self.columns.len()).filter(|&j| !self.is_computed(&self.names[j])).collect();
-        let total = crate::sum_column_bytes(keep.iter().map(|&j| &self.columns[j]), |c| c.slice_bytes(start, end))
-            .saturating_add(self.index.slice_bytes(start, end));
-        crate::admit_bytes(end.saturating_sub(start), total, "frame slice bytes")?;
-        let cells = keep.iter().map(|&j| self.columns[j].slice(start, end)).collect::<Result<Vec<_>>>()?;
-        Ok(self.row_frame(&keep, cells, start, end))
+        let kept = end.saturating_sub(start);
+        let mut mat = crate::MaterializationPlan::new("frame slice bytes", kept);
+        let index_slot = mat.push(
+            self.index.slice_buffer_kind(start, end),
+            crate::SharingMode::Owned,
+            crate::Lifetime::Persistent,
+        );
+        let slots: Vec<crate::PlanSlot> = keep
+            .iter()
+            .map(|&j| {
+                mat.push(
+                    self.columns[j].slice_buffer_kind(start, end, 0),
+                    crate::SharingMode::Owned,
+                    crate::Lifetime::Persistent,
+                )
+            })
+            .collect();
+        let mut budget = crate::MemoryBudget::host_default();
+        let mut admitted = mat.admit(&mut budget)?;
+        let cells = keep
+            .iter()
+            .zip(slots)
+            .map(|(&j, slot)| self.columns[j].slice_admitted(start, end, &mut admitted, slot))
+            .collect::<Result<Vec<_>>>()?;
+        let index = self.index.try_slice_admitted(start, end, &mut admitted, index_slot)?;
+        admitted.finish();
+        let names = keep.iter().map(|&j| self.names[j].clone()).collect();
+        DataFrame::new(names, cells, Some(index))
     }
 
     /// A frame of the columns at positions `keep` holding `cells`, the rows

@@ -270,7 +270,8 @@ fn strftime_output_bytes_is_exact_and_admits_variable_directives() {
 #[test]
 fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
     use volas_core::{
-        admit_column_bytes, dtype_storage_bytes, index::RowStride, sum_column_bytes, DType, Replay,
+        admit_column_bytes, index::RowStride, sum_column_bytes, BufferKind, DType, Replay,
+        ValiditySpec,
     };
     struct NoReplay;
     impl Replay for NoReplay {
@@ -301,10 +302,29 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
     assert_eq!(s.cummin().unwrap().storage_bytes(), s.cum_extreme_bytes(false));
     assert_eq!(s.take(&[1, 0]).unwrap().storage_bytes(), s.gather_bytes([1, 0].into_iter()));
     assert!(s.gather_bytes([2, 0].into_iter()) >= s.take(&[2, 0]).unwrap().storage_bytes());
-    assert!(dtype_storage_bytes(DType::F64, 10) == 80);
-    assert!(dtype_storage_bytes(DType::F32, 10) == 40);
-    assert!(dtype_storage_bytes(DType::Bool, 10) == 10);
-    assert!(dtype_storage_bytes(DType::Utf8, 10) > 80);
+    assert_eq!(
+        BufferKind::FixedColumn { dtype: DType::F64, rows: 10, spare: 0, validity: ValiditySpec::None }.bytes(),
+        80
+    );
+    assert_eq!(
+        BufferKind::FixedColumn { dtype: DType::F32, rows: 10, spare: 0, validity: ValiditySpec::None }.bytes(),
+        40
+    );
+    assert_eq!(
+        BufferKind::FixedColumn { dtype: DType::Bool, rows: 10, spare: 0, validity: ValiditySpec::None }.bytes(),
+        10
+    );
+    assert!(
+        BufferKind::StrColumn {
+            rows: 10,
+            spare_rows: 0,
+            payload_bytes: 10,
+            spare_bytes: 0,
+            validity: ValiditySpec::None,
+        }
+        .bytes()
+            > 80
+    );
 
     // Streaming Column::cast(DType::Utf8) across every dtype + missing cells.
     let f_cast = Column::f64(vec![1.5, f64::NAN]).cast(DType::Utf8).unwrap();

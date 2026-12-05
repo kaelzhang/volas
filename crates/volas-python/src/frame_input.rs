@@ -332,7 +332,24 @@ pub(crate) fn materialize_plans<P: ColumnPlan, E: ColumnPlan>(
         let mut cast_live = prefix_retained.saturating_add(extra_retained);
         for b in &budgets {
             if b.dtype != Some(target) {
-                let target_bytes = volas_core::dtype_storage_bytes(target, b.rows);
+                let target_bytes = if target == volas_core::DType::Utf8 {
+                    volas_core::BufferKind::StrColumn {
+                        rows: b.rows,
+                        spare_rows: 0,
+                        payload_bytes: b.rows as u128,
+                        spare_bytes: 0,
+                        validity: volas_core::ValiditySpec::None,
+                    }
+                    .bytes()
+                } else {
+                    volas_core::BufferKind::FixedColumn {
+                        dtype: target,
+                        rows: b.rows,
+                        spare: 0,
+                        validity: volas_core::ValiditySpec::None,
+                    }
+                    .bytes()
+                };
                 max_peak = max_peak.max(cast_live.saturating_add(target_bytes));
                 cast_live = if b.borrowed {
                     cast_live.saturating_add(target_bytes)

@@ -92,7 +92,7 @@ impl PyDataFrame {
             let pos = match cache.get(&id) {
                 Some(&cached) => cached,
                 None => {
-                    let found = crate::series_reshape::first_mode_row(col);
+                    let found = crate::series_reshape::first_mode_row(col)?;
                     cache.insert(id, found);
                     found
                 }
@@ -110,25 +110,28 @@ impl PyDataFrame {
                 .map_err(pyerr)?,
             );
         }
-        let total_bytes = df
-            .columns()
-            .iter()
-            .zip(&winners)
-            .fold(0u128, |sum, (col, &pos)| {
-                let bytes = match pos {
-                    Some(i) => col.gather_bytes(std::iter::once(i)),
-                    None => volas_core::dtype_storage_bytes(col.dtype(), 1),
-                };
-                sum.saturating_add(bytes)
-            });
-        volas_core::admit_bytes(df.width(), total_bytes, "mode frame bytes").map_err(pyerr)?;
+        let mut mat = volas_core::MaterializationPlan::new("mode frame bytes", 1);
+        let first_slot = mat.next_slot();
+        for (col, &pos) in df.columns().iter().zip(&winners) {
+            let kind = match pos {
+                Some(i) => col.gather_buffer_kind(std::iter::once(i), 0, 0).map_err(pyerr)?,
+                None => Column::na_buffer_kind(col.dtype(), 1),
+            };
+            mat.push(kind, volas_core::SharingMode::Owned, volas_core::Lifetime::Persistent);
+        }
+        let mut budget = volas_core::MemoryBudget::host_default();
+        let mut admitted = mat.admit(&mut budget).map_err(pyerr)?;
         let mut cols = Vec::with_capacity(df.width());
-        for (col, pos) in df.columns().iter().zip(winners) {
+        for (idx, (col, pos)) in df.columns().iter().zip(winners).enumerate() {
+            let slot = first_slot.offset(idx);
             cols.push(match pos {
-                Some(i) => col.take(&[i]).map_err(pyerr)?,
-                None => Column::na_of(col.dtype(), 1).map_err(pyerr)?,
+                Some(i) => col
+                    .gather_admitted(std::iter::once(i), 0, 0, &mut admitted, slot)
+                    .map_err(pyerr)?,
+                None => Column::na_of_admitted(col.dtype(), 1, &mut admitted, slot).map_err(pyerr)?,
             });
         }
+        admitted.finish();
         PyDataFrame::plain(
             DataFrame::new(df.names().to_vec(), cols, None).map_err(pyerr)?,
         )
@@ -446,26 +449,29 @@ impl PyDataFrame {
         targets: &[(usize, CastTarget)],
         base_used: u128,
     ) -> PyResult<DataFrame> {
-        let h = df.height();
-        let mut live = base_used;
-        let mut peak = base_used;
-        for &(pos, target) in targets {
-            let to = target.target_dtype();
-            let col = &df.columns()[pos];
-            if col.dtype() != to {
-                let target_bytes = volas_core::dtype_storage_bytes(to, h);
-                peak = peak.max(live.saturating_add(target_bytes));
-                live = live.saturating_add(target_bytes);
-            }
-        }
-        volas_core::admit_bytes(h, peak, "cast frame bytes").map_err(pyerr)?;
+        let dtype_targets: Vec<(usize, volas_core::DType)> = targets
+            .iter()
+            .map(|&(pos, target)| (pos, target.target_dtype()))
+            .collect();
+        let plan = volas_core::ColumnOpPlan::for_astype(
+            df.columns(),
+            &dtype_targets,
+            base_used,
+            "cast frame bytes",
+        );
+        let mut budget = volas_core::MemoryBudget::host_default();
+        let mut admitted = plan.admit(&mut budget).map_err(pyerr)?;
         if targets.is_empty() {
-            return df.derive_data(0, h, Derivation::NewSeries).map_err(pyerr);
+            admitted.finish();
+            return df.derive_data(0, df.height(), Derivation::NewSeries).map_err(pyerr);
         }
         let mut columns = df.columns().to_vec();
-        for &(pos, target) in targets {
-            columns[pos] = target.cast(&columns[pos])?;
+        for (idx, &(pos, target)) in targets.iter().enumerate() {
+            let converted = target.cast(&columns[pos])?;
+            admitted.record_output(idx, &columns[pos], &converted);
+            columns[pos] = converted;
         }
+        admitted.finish();
         df.derive_new_series_columns(columns).map_err(pyerr)
     }
 
@@ -480,10 +486,15 @@ impl PyDataFrame {
     /// deduplicating pointer-identical columns so shared-buffer frames stay O(rows).
     fn row_duplicated(df: &Fresh<'_>, last: bool) -> PyResult<Vec<bool>> {
         use std::hash::{BuildHasher, Hash, Hasher};
+        enum RowBucket {
+            One(usize),
+            // Keeps RowBucket 16 B in the common non-colliding single-row case.
+            #[allow(clippy::box_collection)]
+            Many(Box<Vec<usize>>),
+        }
         let h = df.height();
-        let mut out = reserve_rows(h, "duplicate flags").map_err(pyerr)?;
         if df.width() == 0 {
-            out.resize(h, true);
+            let mut out = volas_core::repeat_rows(true, h, "duplicate flags").map_err(pyerr)?;
             let i = if last { h.saturating_sub(1) } else { 0 };
             if let Some(kept) = out.get_mut(i) { *kept = false; }
             return Ok(out);
@@ -494,6 +505,15 @@ impl PyDataFrame {
             .iter()
             .filter(|c| unique_ids.insert(c.storage_identity()))
             .collect();
+        if unique_cols.len() == 1 {
+            return crate::series::duplicated_mask_keep(unique_cols[0], if last { "last" } else { "first" });
+        }
+        let mut out = if last {
+            volas_core::repeat_rows(false, h, "duplicate flags").map_err(pyerr)?
+        } else {
+            reserve_rows(h, "duplicate flags").map_err(pyerr)?
+        };
+        let out_bytes = out.capacity() as u128;
         let hasher_builder = volas_core::SeededHashBuilder::default();
         let row_hash = |i: usize| -> u64 {
             let mut hasher = hasher_builder.build_hasher();
@@ -507,25 +527,70 @@ impl PyDataFrame {
                 .iter()
                 .all(|col| crate::series::cell_key(col, a) == crate::series::cell_key(col, b))
         };
-        let mut buckets: volas_core::SeededHashMap<u64, Vec<usize>> = Default::default();
-        let mut mark = |i: usize| -> bool {
+        let mut buckets: volas_core::SeededHashMap<u64, RowBucket> = Default::default();
+        let budget = volas_core::MemoryBudget::host_default();
+        let mut overflow_bytes = 0u128;
+        let mut mark = |i: usize| -> PyResult<bool> {
             let hash = row_hash(i);
-            let bucket = buckets.entry(hash).or_default();
-            if bucket.iter().any(|&prev| rows_equal(prev, i)) {
-                true
-            } else {
-                bucket.push(i);
-                false
+            let buckets_cap = buckets.capacity();
+            if let Some(bucket) = buckets.get_mut(&hash) {
+                match bucket {
+                    RowBucket::One(prev) => {
+                        let prev = *prev;
+                        if rows_equal(prev, i) {
+                            return Ok(true);
+                        }
+                        let mut list = volas_core::reserve_rows(2, "duplicate row bucket").map_err(pyerr)?;
+                        list.push(prev);
+                        list.push(i);
+                        overflow_bytes = overflow_bytes.saturating_add(
+                            (list.capacity() as u128)
+                                .saturating_mul(std::mem::size_of::<usize>() as u128),
+                        );
+                        *bucket = RowBucket::Many(Box::new(list));
+                        return Ok(false);
+                    }
+                    RowBucket::Many(list) => {
+                        if list.iter().any(|&prev| rows_equal(prev, i)) {
+                            return Ok(true);
+                        }
+                        if list.len() == list.capacity() {
+                            let before_cap = list.capacity();
+                            let base = out_bytes
+                                .saturating_add(overflow_bytes)
+                                .saturating_add(volas_core::hashmap_table_bytes::<u64, RowBucket>(buckets_cap));
+                            volas_core::grow_vec_with_base(&budget, base, list, h, "duplicate row bucket")
+                                .map_err(pyerr)?;
+                            overflow_bytes = overflow_bytes.saturating_add(
+                                (list.capacity().saturating_sub(before_cap) as u128)
+                                    .saturating_mul(std::mem::size_of::<usize>() as u128),
+                            );
+                        }
+                        list.push(i);
+                        return Ok(false);
+                    }
+                }
             }
+            if buckets.len() == buckets.capacity() {
+                volas_core::grow_hashmap_with_base(
+                    &budget,
+                    out_bytes.saturating_add(overflow_bytes),
+                    &mut buckets,
+                    h,
+                    "duplicate row table",
+                )
+                .map_err(pyerr)?;
+            }
+            buckets.insert(hash, RowBucket::One(i));
+            Ok(false)
         };
         if last {
-            out.resize(h, false);
             for i in (0..h).rev() {
-                out[i] = mark(i);
+                out[i] = mark(i)?;
             }
         } else {
             for i in 0..h {
-                out.push(mark(i));
+                out.push(mark(i)?);
             }
         }
         Ok(out)

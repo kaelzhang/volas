@@ -189,21 +189,77 @@ impl Column {
         Column { data: ColumnData::Datetime(Buffer::from_vec(v)) }
     }
 
+    /// Buffer specification for an all-missing column of `dtype` with `len` rows.
+    #[inline]
+    #[doc(hidden)]
+    pub fn na_buffer_kind(dtype: DType, len: usize) -> crate::BufferKind {
+        let validity = if len > 0 && matches!(dtype, DType::I64 | DType::I32 | DType::Bool | DType::Utf8) {
+            crate::ValiditySpec::Bitmap { rows: len }
+        } else {
+            crate::ValiditySpec::None
+        };
+        if dtype == DType::Utf8 {
+            crate::BufferKind::StrColumn {
+                rows: len,
+                spare_rows: 0,
+                payload_bytes: 0,
+                spare_bytes: 0,
+                validity,
+            }
+        } else {
+            crate::BufferKind::FixedColumn { dtype, rows: len, spare: 0, validity }
+        }
+    }
+
     /// An all-missing column of `dtype` with `len` rows — the dtype-preserving
     /// default `other` for `where` / `mask` (so a kept value stays in its dtype
     /// and a replaced one becomes NA, never an f64-funnel NaN). Admitted against
     /// host physical memory before allocating values or validity.
     pub fn na_of(dtype: DType, len: usize) -> Result<Column> {
-        crate::admit_bytes(len, crate::na_storage_bytes(dtype, len), "missing column values")?;
-        let all_na = || Validity::all_missing(len);
+        let mut budget = crate::MemoryBudget::host_default();
+        let (plan, slot) = crate::MaterializationPlan::single(
+            "missing column values",
+            len,
+            Self::na_buffer_kind(dtype, len),
+        );
+        let mut admitted = plan.admit(&mut budget)?;
+        let out = Self::na_of_admitted(dtype, len, &mut admitted, slot)?;
+        admitted.finish();
+        Ok(out)
+    }
+
+    /// Redeem an all-missing column of `dtype` with `len` rows from `admitted`.
+    #[doc(hidden)]
+    pub fn na_of_admitted(
+        dtype: DType,
+        len: usize,
+        admitted: &mut crate::AdmittedPlan,
+        slot: crate::PlanSlot,
+    ) -> Result<Column> {
         Ok(match dtype {
-            DType::F64 => Column::f64(crate::repeat_rows(f64::NAN, len, "missing column values")?),
-            DType::F32 => Column::f32(crate::repeat_rows(f32::NAN, len, "missing column values")?),
-            DType::I64 => Column::i64_masked(crate::repeat_rows(0, len, "missing column values")?, all_na()?),
-            DType::I32 => Column::i32_masked(crate::repeat_rows(0, len, "missing column values")?, all_na()?),
-            DType::Bool => Column::bool_masked(crate::repeat_rows(false, len, "missing column values")?, all_na()?),
-            DType::Utf8 => Column { data: ColumnData::Str(StrBuffer::empty_cells(len)?, all_na()?) },
-            DType::Datetime => Column::datetime(crate::repeat_rows(i64::MIN, len, "missing column values")?),
+            DType::F64 => Column::f64(admitted.alloc_repeat(slot, f64::NAN, len)?),
+            DType::F32 => Column::f32(admitted.alloc_repeat(slot, f32::NAN, len)?),
+            DType::I64 => {
+                let values = admitted.alloc_repeat(slot, 0, len)?;
+                let valid = admitted.alloc_validity_all_missing(slot, len)?;
+                Column::i64_masked(values, valid)
+            }
+            DType::I32 => {
+                let values = admitted.alloc_repeat(slot, 0, len)?;
+                let valid = admitted.alloc_validity_all_missing(slot, len)?;
+                Column::i32_masked(values, valid)
+            }
+            DType::Bool => {
+                let values = admitted.alloc_repeat(slot, false, len)?;
+                let valid = admitted.alloc_validity_all_missing(slot, len)?;
+                Column::bool_masked(values, valid)
+            }
+            DType::Utf8 => {
+                let buf = StrBuffer::empty_cells_admitted(len, admitted, slot)?;
+                let valid = admitted.alloc_validity_all_missing(slot, len)?;
+                Column { data: ColumnData::Str(buf, valid) }
+            }
+            DType::Datetime => Column::datetime(admitted.alloc_repeat(slot, i64::MIN, len)?),
         })
     }
 

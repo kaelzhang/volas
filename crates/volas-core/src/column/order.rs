@@ -1,165 +1,9 @@
-//! `Column` structural & order-based operations — slice/take, unique,
-//! sort/rank, the typed extreme/running-extreme, append, scatter, and equality.
+//! `Column` order-based operations — unique, sort/rank, the typed
+//! extreme/running-extreme, append, scatter, and equality.
 
 use super::*;
-use super::fold::collect_with_spare;
 
 impl Column {
-    /// A contiguous `[start, end)` slice (a fresh buffer, admitting and reserving fallibly).
-    pub fn slice(&self, start: usize, end: usize) -> Result<Column> {
-        Ok(match self {
-            Column { data: ColumnData::F64(v) } => Column { data: ColumnData::F64(v.slice(start, end)?) },
-            Column { data: ColumnData::F32(v) } => Column { data: ColumnData::F32(v.slice(start, end)?) },
-            Column { data: ColumnData::Bool(v, val) } => {
-                Column { data: ColumnData::Bool(v.slice(start, end)?, val.slice(start, end)?) }
-            }
-            Column { data: ColumnData::I64(v, val) } => {
-                Column { data: ColumnData::I64(v.slice(start, end)?, val.slice(start, end)?) }
-            }
-            Column { data: ColumnData::I32(v, val) } => {
-                Column { data: ColumnData::I32(v.slice(start, end)?, val.slice(start, end)?) }
-            }
-            Column { data: ColumnData::Str(v, val) } => {
-                Column { data: ColumnData::Str(v.slice(start, end)?, val.slice(start, end)?) }
-            }
-            Column { data: ColumnData::Datetime(v) } => Column { data: ColumnData::Datetime(v.slice(start, end)?) },
-        })
-    }
-
-    /// Live retention keeps float columns independently writable, with room for
-    /// the next append cycle. Other dtypes already have ordinary owned slices.
-    pub(crate) fn slice_with_spare(&self, start: usize, end: usize, spare: usize) -> Result<Column> {
-        match self {
-            Column { data: ColumnData::F64(v) } => Ok(Column { data: ColumnData::F64(v.slice_with_spare(start, end, spare)?) }),
-            Column { data: ColumnData::F32(v) } => Ok(Column { data: ColumnData::F32(v.slice_with_spare(start, end, spare)?) }),
-            _ => self.slice(start, end),
-        }
-    }
-
-    /// Prepare the fallible half of compacting `[start, end)` with `spare` live float
-    /// capacity: `Ok(None)` when the column can shift in place without allocating
-    /// (committed by [`compact_in_place`](Self::compact_in_place)), or `Ok(Some(col))`
-    /// holding a freshly allocated replacement. Never mutates `self`.
-    pub(crate) fn prepare_compact(&self, start: usize, end: usize, spare: usize) -> Result<Option<Column>> {
-        if self.can_compact_in_place(start, end, spare) {
-            Ok(None)
-        } else {
-            self.slice_with_spare(start, end, spare).map(Some)
-        }
-    }
-
-    /// Commit the allocation-free in-place half of compaction for a column where
-    /// [`prepare_compact`](Self::prepare_compact) returned `Ok(None)`.
-    pub(crate) fn compact_in_place(&mut self, start: usize, end: usize) {
-        match self {
-            Column { data: ColumnData::F64(v) } => v.compact_in_place(start, end),
-            Column { data: ColumnData::F32(v) } => v.compact_in_place(start, end),
-            _ => unreachable!("only float columns compact in place"), // LCOV_EXCL_LINE
-        }
-    }
-
-    /// Gather the given positions into a new column (fancy indexing).
-    pub fn take(&self, idx: &[usize]) -> Result<Column> {
-        self.take_with_spare(idx, 0, 0)
-    }
-
-    /// Gather into the final buffers with room for rows the builder will append.
-    pub(super) fn take_with_spare(&self, idx: &[usize], spare: usize, bytes: usize) -> Result<Column> {
-        self.gather(idx.iter().copied(), spare, bytes)
-    }
-
-    pub(crate) fn gather(&self, rows: impl ExactSizeIterator<Item = usize> + Clone, spare: usize, bytes: usize) -> Result<Column> {
-        let validity = |val: &Validity| val.take_indices(rows.clone());
-        Ok(match self {
-            Column { data: ColumnData::F64(v) } => Column::f64(collect_with_spare(rows.map(|i| v[i]), spare)?),
-            Column { data: ColumnData::F32(v) } => Column::f32(collect_with_spare(rows.map(|i| v[i]), spare)?),
-            Column { data: ColumnData::Bool(v, val) } => {
-                let valid = validity(val)?;
-                Column::bool_masked(collect_with_spare(rows.map(|i| v[i]), spare)?, valid)
-            }
-            Column { data: ColumnData::I64(v, val) } => {
-                let valid = validity(val)?;
-                Column::i64_masked(collect_with_spare(rows.map(|i| v[i]), spare)?, valid)
-            }
-            Column { data: ColumnData::I32(v, val) } => {
-                let valid = validity(val)?;
-                Column::i32_masked(collect_with_spare(rows.map(|i| v[i]), spare)?, valid)
-            }
-            // Gather straight into one contiguous `StrBuffer` (no intermediate
-            // `Vec<String>`, so no per-cell allocation), admitting total bytes first.
-            Column { data: ColumnData::Str(v, val) } => {
-                let valid = validity(val)?;
-                let size: u128 = rows.clone().map(|i| v.get(i).len() as u128).sum();
-                let (row_cap, data_cap) = str_gather_capacities(rows.len(), size, spare, bytes)?;
-                let mut builder = crate::strbuf::StrBufferBuilder::try_with_total(row_cap, data_cap)?;
-                for i in rows { builder.push(v.get(i)); }
-                Column { data: ColumnData::Str(builder.finish(), valid) }
-            }
-            Column { data: ColumnData::Datetime(v) } => Column::datetime(collect_with_spare(rows.map(|i| v[i]), spare)?),
-        })
-    }
-
-    /// Gather optional string positions with spare capacity: `Some(i)` copies `src.get(i)`,
-    /// `None` writes an empty placeholder `""` so missing cells never copy or leak payloads.
-    pub(crate) fn str_gather_optional(
-        src: &crate::StrBuffer,
-        positions: &[Option<usize>],
-        valid: Validity,
-        data_size: u128,
-        spare: usize,
-        bytes: usize,
-    ) -> Result<Column> {
-        let (row_cap, data_cap) = str_gather_capacities(positions.len(), data_size, spare, bytes)?;
-        let mut builder = crate::strbuf::StrBufferBuilder::try_with_total(row_cap, data_cap)?;
-        for &pos in positions {
-            builder.push(pos.map_or("", |i| src.get(i)));
-        }
-        Ok(Column { data: ColumnData::Str(builder.finish(), valid) })
-    }
-
-    /// Gather optional positions into a new column of the SAME dtype: `Some(i)`
-    /// reads row `i`, `None` is a missing cell (dtype-preserving NA — int/bool/str
-    /// grow a validity hole, float `NaN`, datetime `NaT`). Backs the window
-    /// `first` / `last` aggregations.
-    pub fn take_optional(&self, idx: &[Option<usize>]) -> Result<Column> {
-        let validity = || {
-            Validity::from_valid_iter(
-                idx.len(),
-                idx.iter().map(|p| p.is_some_and(|i| self.is_valid(i))),
-            )
-        };
-        Ok(match self {
-            Column { data: ColumnData::F64(v) } => {
-                Column::f64(idx.iter().map(|p| p.map_or(f64::NAN, |i| v[i])).collect())
-            }
-            Column { data: ColumnData::F32(v) } => {
-                Column::f32(idx.iter().map(|p| p.map_or(f32::NAN, |i| v[i])).collect())
-            }
-            Column { data: ColumnData::Bool(v, _) } => Column::bool_masked(
-                idx.iter().map(|p| p.is_some_and(|i| v[i])).collect(),
-                validity()?,
-            ),
-            Column { data: ColumnData::I64(v, _) } => Column::i64_masked(
-                idx.iter().map(|p| p.map_or(0, |i| v[i])).collect(),
-                validity()?,
-            ),
-            Column { data: ColumnData::I32(v, _) } => Column::i32_masked(
-                idx.iter().map(|p| p.map_or(0, |i| v[i])).collect(),
-                validity()?,
-            ),
-            // `None` → empty placeholder (the validity marks it NA); gather builds the
-            // `StrBuffer` in one pass after admitting total bytes.
-            Column { data: ColumnData::Str(v, _) } => Column {
-                data: ColumnData::Str(
-                    StrBuffer::try_from_slices(idx.iter().map(|p| p.map_or("", |i| v.get(i))))?,
-                    validity()?,
-                ),
-            },
-            Column { data: ColumnData::Datetime(v) } => Column::datetime(
-                idx.iter().map(|p| p.map_or(i64::MIN, |i| v[i])).collect(),
-            ),
-        })
-    }
 
     /// Number of present (non-missing) values (pandas `count`): `len - null_count`,
     /// reading the validity for every dtype (a float `NaN`, an int/bool/str NA, a
@@ -169,41 +13,85 @@ impl Column {
     }
 
     /// Number of distinct present values (pandas `nunique`, `dropna=True`).
-    pub fn nunique(&self) -> usize {
-        self.group_records().iter().filter(|(_, _, na)| !na).count()
+    pub fn nunique(&self) -> Result<usize> {
+        self.nunique_in_budget(&crate::MemoryBudget::host_default())
+    }
+
+    /// Number of distinct present values bounded by `budget`.
+    pub fn nunique_in_budget(&self, budget: &crate::MemoryBudget) -> Result<usize> {
+        Ok(self.group_records_in_budget(budget)?.iter().filter(|(_, _, na)| !na).count())
     }
 
     /// First-appearance index of each distinct value (pandas `unique` order),
     /// **including one missing slot** if the column has any NA — so `take`ing these
     /// indices yields the distinct values with a single `NA` where present.
-    pub fn unique_indices(&self) -> Vec<usize> {
-        self.group_records()
-            .iter()
-            .map(|(first, _, _)| *first)
-            .collect()
+    pub fn unique_indices(&self) -> Result<Vec<usize>> {
+        self.unique_indices_in_budget(&crate::MemoryBudget::host_default())
+    }
+
+    /// First-appearance indices bounded by `budget`.
+    pub fn unique_indices_in_budget(&self, budget: &crate::MemoryBudget) -> Result<Vec<usize>> {
+        let records = self.group_records_in_budget(budget)?;
+        let mut out = crate::reserve_rows(records.len(), "unique value positions")?;
+        out.extend(records.into_iter().map(|(first, _, _)| first));
+        Ok(out)
     }
 
     /// Distinct-value group records `(first_index, count, is_na)` in order of first
     /// appearance — the shared basis of `nunique` / `unique` / `value_counts`. Every
     /// missing value (`NaN` / NA / `NaT`) collapses into one `is_na = true` group.
-    pub(crate) fn group_records(&self) -> Vec<(usize, usize, bool)> {
+    #[doc(hidden)]
+    pub fn group_records_in_budget(
+        &self,
+        budget: &crate::MemoryBudget,
+    ) -> Result<Vec<(usize, usize, bool)>> {
         let len = self.len();
         match self {
-            Column { data: ColumnData::F64(v) } => group_by(len, |i| float_key(v[i])),
-            Column { data: ColumnData::F32(v) } => group_by(len, |i| float_key(v[i] as f64)),
-            Column { data: ColumnData::I64(v, val) } => group_by(len, |i| val.is_valid(i).then_some(v[i])),
-            Column { data: ColumnData::I32(v, val) } => group_by(len, |i| val.is_valid(i).then_some(v[i] as i64)),
-            Column { data: ColumnData::Bool(v, val) } => group_by(len, |i| val.is_valid(i).then_some(v[i] as i64)),
-            Column { data: ColumnData::Str(v, val) } => group_by(len, |i| val.is_valid(i).then(|| v.get(i))),
-            Column { data: ColumnData::Datetime(v) } => group_by(len, |i| (v[i] != i64::MIN).then_some(v[i])),
+            Column { data: ColumnData::F64(v) } => group_by(len, budget, |i| float_key(v[i])),
+            Column { data: ColumnData::F32(v) } => group_by(len, budget, |i| float_key(v[i] as f64)),
+            Column { data: ColumnData::I64(v, val) } => group_by(len, budget, |i| val.is_valid(i).then_some(v[i])),
+            Column { data: ColumnData::I32(v, val) } => group_by(len, budget, |i| val.is_valid(i).then_some(v[i] as i64)),
+            Column { data: ColumnData::Bool(v, val) } => group_by(len, budget, |i| val.is_valid(i).then_some(v[i] as i64)),
+            Column { data: ColumnData::Str(v, val) } => group_by(len, budget, |i| val.is_valid(i).then(|| v.get(i))),
+            Column { data: ColumnData::Datetime(v) } => group_by(len, budget, |i| (v[i] != i64::MIN).then_some(v[i])),
         }
     }
 
     /// Indices that sort the column (pandas `sort_values`), **stable**, with every
     /// missing value placed last regardless of `ascending` (pandas `na_position =
     /// 'last'`). Present values compare per dtype (float by value, str lexically).
-    pub fn argsort(&self, ascending: bool) -> Vec<usize> {
-        let mut idx: Vec<usize> = (0..self.len()).collect();
+    pub fn argsort(&self, ascending: bool) -> Result<Vec<usize>> {
+        self.argsort_in_budget(ascending, &mut crate::MemoryBudget::host_default())
+    }
+
+    /// Stable sort positions admitted against `budget`.
+    pub fn argsort_in_budget(&self, ascending: bool, budget: &mut crate::MemoryBudget) -> Result<Vec<usize>> {
+        let n = self.len();
+        let mut plan = crate::MaterializationPlan::new("sort positions", n);
+        let idx_slot = plan.push(
+            crate::BufferKind::RawWords {
+                count: n,
+                elem_bytes: std::mem::size_of::<usize>(),
+            },
+            crate::SharingMode::Owned,
+            crate::Lifetime::Persistent,
+        );
+        // Stable `slice::sort_by` allocates up to `n / 2` scratch indices.
+        let scratch_slot = plan.push(
+            crate::BufferKind::RawWords {
+                count: n / 2,
+                elem_bytes: std::mem::size_of::<usize>(),
+            },
+            crate::SharingMode::Owned,
+            crate::Lifetime::Transient { stage: 0 },
+        );
+        let mut admitted = plan.admit(budget)?;
+        let mut idx = admitted.alloc_vec::<usize>(idx_slot, n)?;
+        idx.extend(0..n);
+        admitted.claim_external(
+            scratch_slot,
+            ((n / 2) as u128).saturating_mul(std::mem::size_of::<usize>() as u128),
+        );
         idx.sort_by(|&a, &b| match (self.is_valid(a), self.is_valid(b)) {
             (false, false) => Ordering::Equal,
             (false, true) => Ordering::Greater, // NA sinks to the end
@@ -217,7 +105,8 @@ impl Column {
                 }
             }
         });
-        idx
+        admitted.finish();
+        Ok(idx)
     }
 
     /// The positions of the `n` largest (or, `smallest`, the `n` smallest) values
@@ -227,7 +116,7 @@ impl Column {
     /// not dropped for being missing, as pandas 3 keeps it.
     pub fn top_positions(&self, n: usize, smallest: bool) -> Result<Vec<usize>> {
         self.require_numeric()?;
-        let mut positions = self.argsort(smallest);
+        let mut positions = self.argsort(smallest)?;
         positions.truncate(n);
         Ok(positions)
     }
@@ -283,9 +172,9 @@ impl Column {
     /// running extreme (or itself, when missing).
     pub fn cum_extreme(&self, want_max: bool) -> Result<Column> {
         let n = self.len();
-        let mut positions: Vec<usize> = (0..n).collect(); // missing cells point at self -> stay NA
+        let mut positions = crate::reserve_rows::<usize>(n, "cumulative extreme positions")?;
         let mut best: Option<usize> = None;
-        for (i, slot) in positions.iter_mut().enumerate() {
+        for i in 0..n {
             if self.is_valid(i) {
                 best = Some(match best {
                     None => i,
@@ -300,10 +189,26 @@ impl Column {
                         }
                     }
                 });
-                *slot = best.expect("just set"); // present cell -> running extreme so far
+                positions.push(best.expect("just set"));
+            } else {
+                positions.push(i);
             }
         }
-        self.take(&positions)
+        let mut budget = crate::MemoryBudget::host_default();
+        let pos_bytes = (n as u128).saturating_mul(std::mem::size_of::<usize>() as u128);
+        let out_kind = self.gather_buffer_kind(positions.iter().copied(), 0, 0)?;
+        let mut plan = crate::MaterializationPlan::new("cumulative extreme bytes", n);
+        let pos_slot = plan.push(
+            crate::BufferKind::Overhead { bytes: pos_bytes },
+            crate::SharingMode::Owned,
+            crate::Lifetime::Transient { stage: 0 },
+        );
+        let out_slot = plan.push(out_kind, crate::SharingMode::Owned, crate::Lifetime::Persistent);
+        let mut admitted = plan.admit(&mut budget)?;
+        admitted.claim_external(pos_slot, pos_bytes);
+        let out = self.gather_admitted(positions.iter().copied(), 0, 0, &mut admitted, out_slot)?;
+        admitted.finish();
+        Ok(out)
     }
 
     /// Order-based rank (pandas `rank`, 1-based, missing -> `NaN`), dtype-aware
@@ -330,12 +235,24 @@ impl Column {
         )
     }
 
-    /// Join historical rows with their continuation in a lossless common dtype.
+    /// Join historical rows with their continuation in a lossless common dtype,
+    /// allocating exact 1x capacity in one pass.
     pub fn join_lossless(self, tail: &Column) -> Result<Column> {
-        let dtype = self.join_dtype(tail)?;
-        let mut head = if self.dtype() == dtype { self } else { self.convert_lossless(dtype)? };
-        head.append(tail)?;
-        Ok(head)
+        let segments = [
+            super::join::ColumnSegment::Slice(&self, 0..self.len()),
+            super::join::ColumnSegment::Slice(tail, 0..tail.len()),
+        ];
+        let join_plan = Column::plan_join_segments(&segments, self.dtype())?;
+        let mut budget = crate::MemoryBudget::host_default();
+        let (plan, slot) = crate::MaterializationPlan::single(
+            "joined column bytes",
+            join_plan.total_len,
+            join_plan.buffer_kind(),
+        );
+        let mut admitted = plan.admit(&mut budget)?;
+        let out = Column::join_segments_admitted(&segments, join_plan, &mut admitted, slot)?;
+        admitted.finish();
+        Ok(out)
     }
 
     /// Validate a history join without copying or converting either side.
@@ -804,61 +721,4 @@ fn scatter_str(
         next_val.set_in_bounds(p, len, sv.is_valid(pick(k)));
     }
     Ok((rebuilt, next_val))
-}
-
-/// Single owner of the `(row_cap, data_cap)` reservation plan shared by string
-/// gather, endpoint reduction, and pre-allocation byte admission.
-pub(crate) fn str_gather_capacities(
-    rows_len: usize,
-    size: u128,
-    spare: usize,
-    bytes: usize,
-) -> Result<(usize, u128)> {
-    if spare == 0 && bytes == 0 {
-        let next_rows = rows_len
-            .checked_add(1)
-            .and_then(usize::checked_next_power_of_two)
-            .unwrap_or(rows_len);
-        let next_data = usize::try_from(size)
-            .ok()
-            .and_then(|s| s.max(8).checked_next_power_of_two())
-            .map_or(size, |s| s as u128);
-        let hint_total = (next_rows as u128 + 1)
-            .saturating_mul(std::mem::size_of::<i64>() as u128)
-            .saturating_add(next_data);
-        if rows_len > 0 && hint_total <= u128::from(crate::host_memory()) {
-            Ok((next_rows, next_data))
-        } else {
-            Ok((rows_len, size))
-        }
-    } else {
-        let extra = bytes as u128;
-        let capacity = if spare == 0 {
-            size.saturating_add(extra)
-        } else {
-            size.saturating_mul(2).max(size.saturating_add(extra))
-        };
-        let capacity = if capacity == 0 || spare == 0 { capacity } else { capacity.max(8) };
-        let row_capacity = rows_len
-            .checked_add(spare)
-            .and_then(|n| n.checked_add(usize::from(spare != 0)))
-            .ok_or_else(|| crate::capacity::reservation_error(rows_len, "string offsets"))?;
-        Ok((row_capacity, capacity))
-    }
-}
-
-/// Exact reserved byte footprint of a string gather planned by [`str_gather_capacities`].
-pub(crate) fn str_gather_reserved_bytes(
-    rows_len: usize,
-    size: u128,
-    spare: usize,
-    bytes: usize,
-    has_nulls: bool,
-) -> u128 {
-    let Ok((row_cap, data_cap)) = str_gather_capacities(rows_len, size, spare, bytes) else {
-        return u128::MAX;
-    };
-    let offsets = (row_cap as u128).saturating_add(1).saturating_mul(std::mem::size_of::<i64>() as u128);
-    let valid = if has_nulls { rows_len.div_ceil(8) as u128 } else { 0 };
-    offsets.saturating_add(data_cap).saturating_add(valid)
 }

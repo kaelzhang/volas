@@ -175,8 +175,8 @@ impl PySeries {
     }
 
     /// Number of distinct non-missing values (pandas `nunique`) -> `int`.
-    pub(crate) fn nunique(&self) -> usize {
-        self.inner.data().nunique()
+    pub(crate) fn nunique(&self) -> PyResult<usize> {
+        self.inner.data().nunique().map_err(pyerr)
     }
 
     /// True if any element is truthy (NaN skipped) — pandas `any` -> `np.bool_`.

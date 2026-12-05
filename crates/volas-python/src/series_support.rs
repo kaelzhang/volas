@@ -502,17 +502,31 @@ pub(crate) fn select_output_bytes(
             }
         }
         payload = payload.saturating_add(replaced.saturating_mul(fill_bytes));
-        let offsets = (n as u128)
-            .saturating_add(1)
-            .saturating_mul(std::mem::size_of::<i64>() as u128);
-        let null_bytes = if validity.has_nulls() || fill.is_none() {
-            n.div_ceil(8) as u128
-        } else {
-            0
-        };
-        return Ok(offsets.saturating_add(payload).saturating_add(null_bytes));
+        return Ok(volas_core::BufferKind::StrColumn {
+            rows: n,
+            spare_rows: 0,
+            payload_bytes: payload,
+            spare_bytes: 0,
+            validity: if validity.has_nulls() || fill.is_none() {
+                volas_core::ValiditySpec::Bitmap { rows: n }
+            } else {
+                volas_core::ValiditySpec::None
+            },
+        }
+        .bytes());
     }
-    Ok(volas_core::dtype_storage_bytes(target, n))
+    let nullable = matches!(target, DType::I64 | DType::I32 | DType::Bool);
+    Ok(volas_core::BufferKind::FixedColumn {
+        dtype: target,
+        rows: n,
+        spare: 0,
+        validity: if nullable && (col.has_missing() || fill.is_none()) {
+            volas_core::ValiditySpec::Bitmap { rows: n }
+        } else {
+            volas_core::ValiditySpec::None
+        },
+    }
+    .bytes())
 }
 
 /// Element-wise boolean logic -> bool Series (both operands coerced to bool).

@@ -81,13 +81,48 @@ fn replace_column_bytes(
                 payload = payload.saturating_add((off[i + 1] - off[i]) as u128);
             }
         }
-        let offsets = (n as u128)
-            .saturating_add(1)
-            .saturating_mul(std::mem::size_of::<i64>() as u128);
-        let nulls = n.div_ceil(8) as u128;
-        return Ok(offsets.saturating_add(payload).saturating_add(nulls));
+        return Ok(volas_core::BufferKind::StrColumn {
+            rows: n,
+            spare_rows: 0,
+            payload_bytes: payload,
+            spare_bytes: 0,
+            validity: volas_core::ValiditySpec::Bitmap { rows: n },
+        }
+        .bytes());
     }
-    Ok(volas_core::dtype_storage_bytes(dtype, n))
+    let nullable = matches!(dtype, DType::I64 | DType::I32 | DType::Bool);
+    Ok(volas_core::BufferKind::FixedColumn {
+        dtype,
+        rows: n,
+        spare: 0,
+        validity: if nullable && (col.has_missing() || !newc.is_valid(0)) {
+            volas_core::ValiditySpec::Bitmap { rows: n }
+        } else {
+            volas_core::ValiditySpec::None
+        },
+    }
+    .bytes())
+}
+
+/// Admit a column-wise operation across `df` with a single [`volas_core::ColumnOpPlan`]
+/// and audit every produced output column against its planned slot.
+pub(crate) fn apply_column_op(
+    df: &volas_core::DataFrame,
+    op: volas_core::ColumnOp,
+    role: &'static str,
+    mut apply: impl FnMut(usize, &Column) -> PyResult<Column>,
+) -> PyResult<PyDataFrame> {
+    let plan = volas_core::ColumnOpPlan::for_columns(df.columns(), op, role);
+    let mut budget = volas_core::MemoryBudget::host_default();
+    let mut admitted = plan.admit(&mut budget).map_err(pyerr)?;
+    let mut cols = Vec::with_capacity(df.width());
+    for (pos, col) in df.columns().iter().enumerate() {
+        let out = apply(pos, col)?;
+        admitted.record_output(pos, col, &out);
+        cols.push(out);
+    }
+    admitted.finish();
+    cells(df, cols)
 }
 
 #[pymethods]
@@ -96,13 +131,9 @@ impl PyDataFrame {
     /// Element-wise membership in `values` -> a boolean frame (pandas `isin`).
     pub(crate) fn isin(&self, values: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        let bytes = (df.width() as u128)
-            .saturating_mul(volas_core::dtype_storage_bytes(DType::Bool, df.height()));
-        volas_core::admit_bytes(df.height(), bytes, "membership frame bytes").map_err(pyerr)?;
-        let cols = (0..df.width())
-            .map(|position| Ok(PySeries { inner: df.series_at(position) }.isin(values)?.inner.into_data()))
-            .collect::<PyResult<Vec<_>>>()?;
-        cells(df, cols)
+        apply_column_op(df, volas_core::ColumnOp::IsIn, "membership frame bytes", |position, _| {
+            Ok(PySeries { inner: df.series_at(position) }.isin(values)?.inner.into_data())
+        })
     }
     /// Replace cells equal to `to_replace` with `value`, per column,
     /// dtype-preserving; a matched column that cannot hold the replacement raises.
@@ -131,20 +162,9 @@ impl PyDataFrame {
     /// Linear interpolation per numeric column (pandas `interpolate`).
     pub(crate) fn interpolate(&self) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        volas_core::admit_column_bytes(
-            df.height(),
-            df.columns(),
-            "interpolated frame bytes",
-            |c| {
-                if c.require_numeric().is_ok() {
-                    volas_core::dtype_storage_bytes(DType::F64, df.height())
-                } else {
-                    0
-                }
-            },
-        )
-        .map_err(pyerr)?;
-        self.map_cols(|s| s.interpolate())
+        apply_column_op(df, volas_core::ColumnOp::Interpolate, "interpolated frame bytes", |position, _| {
+            Ok(PySeries { inner: df.series_at(position) }.interpolate()?.inner.into_data())
+        })
     }
     /// A fixed-window rolling aggregator over every numeric column (pandas
     /// `df.rolling(window, min_periods, center)`). Compatibility surface —
@@ -335,28 +355,15 @@ impl PyDataFrame {
     pub(crate) fn round(&self, decimals: DecimalPlaces) -> PyResult<PyDataFrame> {
         let decimals = decimals.0;
         let df = &self.data_view()?;
-        volas_core::admit_column_bytes(df.height(), df.columns(), "rounded frame bytes", |c| {
-            if c.dtype().is_numeric() {
-                volas_core::dtype_storage_bytes(c.dtype(), df.height())
-            } else {
-                0
-            }
-        })
-        .map_err(pyerr)?;
         // Round numeric columns dtype-preservingly; leave bool / str / datetime
         // untouched, like pandas df.round.
-        let cols = df
-            .columns()
-            .iter()
-            .map(|c| {
-                if c.dtype().is_numeric() {
-                    c.round(decimals).map_err(pyerr)
-                } else {
-                    Ok(c.clone())
-                }
-            })
-            .collect::<PyResult<Vec<_>>>()?;
-        cells(df, cols)
+        apply_column_op(df, volas_core::ColumnOp::Round { decimals }, "rounded frame bytes", |_, c| {
+            if c.dtype().is_numeric() {
+                c.round(decimals).map_err(pyerr)
+            } else {
+                Ok(c.clone())
+            }
+        })
     }
 
     // --- column-wise numeric transforms (-> a new frame, dtype-preserving per
@@ -366,65 +373,37 @@ impl PyDataFrame {
     /// Column-wise cumulative sum (pandas `cumsum`), dtype-preserving.
     pub(crate) fn cumsum(&self) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        volas_core::admit_column_bytes(df.height(), df.columns(), "cumulative frame bytes", |c| {
-            if c.dtype() != DType::Utf8 {
-                volas_core::dtype_storage_bytes(c.dtype(), df.height())
-            } else {
-                0
-            }
+        apply_column_op(df, volas_core::ColumnOp::CumSum, "cumulative frame bytes", |position, _| {
+            Ok(PySeries { inner: df.series_at(position) }.cumsum()?.inner.into_data())
         })
-        .map_err(pyerr)?;
-        self.map_cols(|s| s.cumsum())
     }
     /// Column-wise cumulative maximum (pandas `cummax`).
     pub(crate) fn cummax(&self) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        volas_core::admit_column_bytes(
-            df.height(),
-            df.columns(),
-            "cumulative frame bytes",
-            |c| c.cum_extreme_bytes(true),
-        )
-        .map_err(pyerr)?;
-        self.map_cols(|s| s.cummax())
+        apply_column_op(df, volas_core::ColumnOp::CumMax, "cumulative frame bytes", |position, _| {
+            Ok(PySeries { inner: df.series_at(position) }.cummax()?.inner.into_data())
+        })
     }
     /// Column-wise cumulative minimum (pandas `cummin`).
     pub(crate) fn cummin(&self) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        volas_core::admit_column_bytes(
-            df.height(),
-            df.columns(),
-            "cumulative frame bytes",
-            |c| c.cum_extreme_bytes(false),
-        )
-        .map_err(pyerr)?;
-        self.map_cols(|s| s.cummin())
+        apply_column_op(df, volas_core::ColumnOp::CumMin, "cumulative frame bytes", |position, _| {
+            Ok(PySeries { inner: df.series_at(position) }.cummin()?.inner.into_data())
+        })
     }
     /// Column-wise cumulative product (pandas `cumprod`).
     pub(crate) fn cumprod(&self) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        volas_core::admit_column_bytes(df.height(), df.columns(), "cumulative frame bytes", |c| {
-            if c.dtype() != DType::Utf8 {
-                volas_core::dtype_storage_bytes(c.dtype(), df.height())
-            } else {
-                0
-            }
+        apply_column_op(df, volas_core::ColumnOp::CumProd, "cumulative frame bytes", |position, _| {
+            Ok(PySeries { inner: df.series_at(position) }.cumprod()?.inner.into_data())
         })
-        .map_err(pyerr)?;
-        self.map_cols(|s| s.cumprod())
     }
     /// Column-wise absolute value (pandas `abs`), dtype-preserving.
     pub(crate) fn abs(&self) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        volas_core::admit_column_bytes(df.height(), df.columns(), "absolute frame bytes", |c| {
-            if c.dtype() != DType::Utf8 {
-                volas_core::dtype_storage_bytes(c.dtype(), df.height())
-            } else {
-                0
-            }
+        apply_column_op(df, volas_core::ColumnOp::Abs, "absolute frame bytes", |position, _| {
+            Ok(PySeries { inner: df.series_at(position) }.abs()?.inner.into_data())
         })
-        .map_err(pyerr)?;
-        self.map_cols(|s| s.abs())
     }
     /// Column-wise clip into `[lower, upper]`, promoting columns whose dtype
     /// cannot hold a bound to float64 (including bool bounds outside 0 and 1).
@@ -439,55 +418,38 @@ impl PyDataFrame {
             }
         }
         let df = &self.data_view()?;
-        volas_core::admit_column_bytes(df.height(), df.columns(), "clipped frame bytes", |c| {
-            if c.dtype() != DType::Utf8 {
-                volas_core::dtype_storage_bytes(c.dtype(), df.height())
-            } else {
-                0
-            }
-        })
-        .map_err(pyerr)?;
-        self.map_cols(|s| s.clip(lower, upper))
+        apply_column_op(
+            df,
+            volas_core::ColumnOp::Clip { lower, upper },
+            "clipped frame bytes",
+            |position, _| Ok(PySeries { inner: df.series_at(position) }.clip(lower, upper)?.inner.into_data()),
+        )
     }
     /// Column-wise discrete difference (pandas `diff`), dtype-preserving; the gap
     /// is missing (`volas.NA` for int/bool).
     #[pyo3(signature = (n = 1))]
     pub(crate) fn diff(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        volas_core::admit_column_bytes(df.height(), df.columns(), "differenced frame bytes", |c| {
-            if c.dtype() != DType::Utf8 {
-                volas_core::dtype_storage_bytes(c.dtype(), df.height())
-            } else {
-                0
-            }
+        apply_column_op(df, volas_core::ColumnOp::Diff { n }, "differenced frame bytes", |position, _| {
+            Ok(PySeries { inner: df.series_at(position) }.diff(n)?.inner.into_data())
         })
-        .map_err(pyerr)?;
-        self.map_cols(|s| s.diff(n))
     }
     /// Column-wise shift by `n` rows (pandas `shift`), dtype-preserving; the
     /// vacated cells are missing (`volas.NA` for int/bool).
     #[pyo3(signature = (n = 1))]
     pub(crate) fn shift(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        volas_core::admit_column_bytes(df.height(), df.columns(), "shifted frame bytes", |c| {
-            c.shift_bytes(n)
+        apply_column_op(df, volas_core::ColumnOp::Shift { n }, "shifted frame bytes", |_, c| {
+            c.shift(n).map_err(pyerr)
         })
-        .map_err(pyerr)?;
-        let cols = df
-            .columns()
-            .iter()
-            .map(|c| c.shift(n).map_err(pyerr))
-            .collect::<PyResult<Vec<_>>>()?;
-        cells(df, cols)
     }
     /// Column-wise rank (pandas `rank`); always float.
     #[pyo3(signature = (method = "average", ascending = true, pct = false, na_option = "keep"))]
     pub(crate) fn rank(&self, method: &str, ascending: bool, pct: bool, na_option: &str) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        let bytes = (df.width() as u128)
-            .saturating_mul(volas_core::dtype_storage_bytes(DType::F64, df.height()));
-        volas_core::admit_bytes(df.height(), bytes, "ranked frame bytes").map_err(pyerr)?;
-        self.map_cols(|s| s.rank(method, ascending, pct, na_option))
+        apply_column_op(df, volas_core::ColumnOp::Rank, "ranked frame bytes", |position, _| {
+            Ok(PySeries { inner: df.series_at(position) }.rank(method, ascending, pct, na_option)?.inner.into_data())
+        })
     }
 
     /// pandas `DataFrame.where`: keep each cell where `cond` is True, else `other`

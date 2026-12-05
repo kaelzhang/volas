@@ -150,6 +150,14 @@ impl<T: Element> Buffer<T> {
         Buffer::with(alloc.ptr(), len, Owner::Shared(Arc::new(alloc)), UNKNOWN)
     }
 
+    /// An owned buffer from a `Vec` whose values are already known to hold no NaN.
+    #[inline]
+    pub(crate) fn from_vec_no_nan(v: Vec<T>) -> Self {
+        let len = v.len();
+        let alloc = Allocation::new(v);
+        Buffer::with(alloc.ptr(), len, Owner::Shared(Arc::new(alloc)), NO_NAN)
+    }
+
     /// A zero-copy borrow of foreign memory.
     ///
     /// # Safety

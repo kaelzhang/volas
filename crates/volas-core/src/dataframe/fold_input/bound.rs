@@ -61,30 +61,51 @@ impl CheckpointFold<'_, '_, '_, '_> {
     /// Validate and publish this aggregate's single push or first-bar correction.
     pub fn land(mut self, has_before: bool) -> Result<()> { self.commit(has_before) }
 
-    /// Bind the displayed row once, check its full proposed reduction, then
-    /// publish the snapshots and displayed values without rebinding either one.
-    pub fn refold(mut self, target: &mut DataFrame, has_before: bool) -> Result<()> {
+    /// Bind the displayed row once, check its full proposed reduction, jointly
+    /// prepare `target` and both checkpoint snapshots in one materialization plan,
+    /// then commit snapshots and publish to `target` without re-admitting or allocating.
+    pub fn refold(self, target: &mut DataFrame, has_before: bool) -> Result<()> {
         self.bar.bind(target, self.bar.layout)?;
         let row = last(target)?;
         let prefix = if !self.replace { Some((&*self.current, &self.layouts.0)) }
             else if has_before { Some((&*self.before, &self.layouts.1)) } else { None };
         self.bar.check_prefix_bound(target, row, prefix)?;
-        target.prepare_refold_target(prefix.map(|(p, _)| p), &self.bar.rows, &self.bar.layout.ops)?;
-        if let Err(error) = self.commit(has_before) {
-            target.finish_fold_targets(&self.bar.layout.ops);
-            return Err(error);
+        self.check_commit(has_before)?;
+        let target_ops = &self.bar.layout.ops;
+        let current_ops = &self.layouts.0.ops;
+        let (prep_target, prep_before, prep_current) = DataFrame::prepare_refold_transaction(
+            target,
+            self.current,
+            self.before,
+            &self.bar.rows,
+            target_ops,
+            current_ops,
+            self.replace,
+            has_before,
+        )?;
+        let mut target_guard = super::super::admit_prepare::FoldCleanup::new(target, target_ops, prep_target);
+        let mut before_guard = super::super::admit_prepare::FoldCleanup::new(self.before, current_ops, prep_before);
+        let mut current_guard = super::super::admit_prepare::FoldCleanup::new(self.current, current_ops, prep_current);
+        if self.replace && !has_before {
+            current_guard.frame().refold_prepared(0, &self.bar.rows, current_ops)?;
+        } else {
+            current_guard.frame().fold_checkpoint_prepared(
+                before_guard.frame(),
+                &self.bar.rows,
+                current_ops,
+                self.missing,
+                self.replace,
+            )?;
         }
-        // The joint preflight already checked the reduced value against the
-        // displayed target (including its historical lead).
-        target.write_folded_row(self.current, &self.bar.layout.ops)
+        target_guard.frame().write_folded_row_prepared(current_guard.frame(), target_ops);
+        Ok(())
     }
 
-    fn commit(&mut self, has_before: bool) -> Result<()> {
+    fn check_commit(&self, has_before: bool) -> Result<()> {
         let bar = self.bar;
         let (current_layout, before_layout) = self.layouts;
         if self.replace && !has_before {
-            bar.check_into(self.current, self.current, current_layout, 0, true)?;
-            return self.current.refold_admitted(0, &bar.rows, &current_layout.ops, false);
+            return bar.check_into(self.current, self.current, current_layout, 0, true);
         }
         if !self.replace && self.before.has_retained_inputs() {
             for &(dst, _, _) in &before_layout.ops {
@@ -92,7 +113,16 @@ impl CheckpointFold<'_, '_, '_, '_> {
             }
         }
         let destination = if self.replace { &*self.before } else { &*self.current };
-        bar.check_into(self.current, destination, current_layout, 0, false)?;
+        bar.check_into(self.current, destination, current_layout, 0, false)
+    }
+
+    fn commit(&mut self, has_before: bool) -> Result<()> {
+        self.check_commit(has_before)?;
+        let bar = self.bar;
+        let (current_layout, _) = self.layouts;
+        if self.replace && !has_before {
+            return self.current.refold_admitted(0, &bar.rows, &current_layout.ops, false);
+        }
         self.current.fold_checkpoint_admitted(self.before, &bar.rows, &current_layout.ops, self.missing, self.replace, false)
     }
 }

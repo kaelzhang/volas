@@ -81,20 +81,30 @@ pub(crate) fn column_to_pandas<'py>(
     }
 }
 
+fn fixed_dense_bytes(dtype: volas_core::DType, rows: usize) -> u128 {
+    volas_core::BufferKind::FixedColumn {
+        dtype,
+        rows,
+        spare: 0,
+        validity: volas_core::ValiditySpec::None,
+    }
+    .bytes()
+}
+
 /// Materialized byte footprint of exporting one column to pandas.
 fn pandas_export_column_bytes(col: &Column, nullable: bool) -> u128 {
     let h = col.len();
     match col.view() {
         ColumnView::F64(_) | ColumnView::F32(_) | ColumnView::Datetime(_) => {
-            volas_core::dtype_storage_bytes(col.dtype(), h)
+            fixed_dense_bytes(col.dtype(), h)
         }
         ColumnView::I64(_, val) | ColumnView::I32(_, val) => {
             if nullable {
-                volas_core::dtype_storage_bytes(col.dtype(), h).saturating_add(h as u128)
+                fixed_dense_bytes(col.dtype(), h).saturating_add(h as u128)
             } else if val.has_nulls() {
-                volas_core::dtype_storage_bytes(volas_core::DType::F64, h)
+                fixed_dense_bytes(volas_core::DType::F64, h)
             } else {
-                volas_core::dtype_storage_bytes(col.dtype(), h)
+                fixed_dense_bytes(col.dtype(), h)
             }
         }
         ColumnView::Bool(_, val) => {

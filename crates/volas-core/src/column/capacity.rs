@@ -51,19 +51,10 @@ fn validity_id(v: &Validity) -> Option<(usize, u64)> {
 
 #[inline]
 fn validity_bytes(len: usize, has_nulls: bool) -> u128 {
-    if has_nulls { len.div_ceil(8) as u128 } else { 0 }
-}
-
-/// Exact value-storage bytes for a fixed-width dtype of `len` rows (lower bound
-/// for `DType::Utf8`: offset array plus 1 byte per cell).
-#[inline]
-pub fn dtype_storage_bytes(dtype: DType, len: usize) -> u128 {
-    let n = len as u128;
-    match dtype {
-        DType::F64 | DType::I64 | DType::Datetime => n.saturating_mul(8),
-        DType::F32 | DType::I32 => n.saturating_mul(4),
-        DType::Bool => n,
-        DType::Utf8 => (n.saturating_add(1)).saturating_mul(8).saturating_add(n),
+    if has_nulls {
+        crate::ValiditySpec::Bitmap { rows: len }.bytes()
+    } else {
+        0
     }
 }
 
@@ -71,16 +62,7 @@ pub fn dtype_storage_bytes(dtype: DType, len: usize) -> u128 {
 /// (values or string offsets plus validity words for nullable dtypes).
 #[inline]
 pub fn na_storage_bytes(dtype: DType, len: usize) -> u128 {
-    let n = len as u128;
-    let mask = if len > 0 { n.div_ceil(64).saturating_mul(8) } else { 0 };
-    match dtype {
-        DType::F64 | DType::Datetime => n.saturating_mul(8),
-        DType::F32 => n.saturating_mul(4),
-        DType::I64 => n.saturating_mul(8).saturating_add(mask),
-        DType::I32 => n.saturating_mul(4).saturating_add(mask),
-        DType::Bool => n.saturating_add(mask),
-        DType::Utf8 => n.saturating_add(1).saturating_mul(8).saturating_add(mask),
-    }
+    Column::na_buffer_kind(dtype, len).bytes()
 }
 
 /// Sum materialized bytes across `cols`, deduplicating repeated `Arc`-shared
@@ -137,36 +119,108 @@ impl Column {
         }
     }
 
+    /// Exact newly allocated bytes of `output` relative to `self`: `0` when
+    /// `output` shares `self`'s full storage identity, and excludes shared
+    /// `Arc`-cloned validity words when `output` reuses `self`'s validity mask.
+    #[inline]
+    pub(crate) fn newly_allocated_bytes(&self, output: &Column) -> u128 {
+        let in_id = self.storage_identity();
+        let out_id = output.storage_identity();
+        if in_id == out_id {
+            return 0;
+        }
+        let total = output.storage_bytes();
+        if in_id.3.is_some() && in_id.3 == out_id.3 {
+            total.saturating_sub(validity_bytes(output.len(), true))
+        } else {
+            total
+        }
+    }
+
     /// Exact byte footprint of materializing this whole column.
     #[inline]
     pub fn storage_bytes(&self) -> u128 {
+        self.slice_bytes(0, self.len())
+    }
+
+    /// Exact [`crate::BufferKind`] for materializing `[start, end)` with optional live
+    /// float `spare` capacity.
+    #[inline]
+    pub(crate) fn slice_buffer_kind(&self, start: usize, end: usize, spare: usize) -> crate::BufferKind {
+        let count = end - start;
         match &self.data {
-            ColumnData::Str(b, v) => b.storage_bytes().saturating_add(validity_bytes(b.len(), v.has_nulls())),
-            _ => dtype_storage_bytes(self.dtype(), self.len())
-                .saturating_add(validity_bytes(self.len(), self.validity().is_some_and(Validity::has_nulls))),
+            ColumnData::F64(_) => crate::BufferKind::FixedColumn {
+                dtype: DType::F64,
+                rows: count,
+                spare,
+                validity: crate::ValiditySpec::None,
+            },
+            ColumnData::F32(_) => crate::BufferKind::FixedColumn {
+                dtype: DType::F32,
+                rows: count,
+                spare,
+                validity: crate::ValiditySpec::None,
+            },
+            ColumnData::Datetime(_) => crate::BufferKind::FixedColumn {
+                dtype: DType::Datetime,
+                rows: count,
+                spare: 0,
+                validity: crate::ValiditySpec::None,
+            },
+            ColumnData::Bool(_, v) => crate::BufferKind::FixedColumn {
+                dtype: DType::Bool,
+                rows: count,
+                spare: 0,
+                validity: if v.has_nulls() {
+                    crate::ValiditySpec::Bitmap { rows: count }
+                } else {
+                    crate::ValiditySpec::None
+                },
+            },
+            ColumnData::I64(_, v) => crate::BufferKind::FixedColumn {
+                dtype: DType::I64,
+                rows: count,
+                spare: 0,
+                validity: if v.has_nulls() {
+                    crate::ValiditySpec::Bitmap { rows: count }
+                } else {
+                    crate::ValiditySpec::None
+                },
+            },
+            ColumnData::I32(_, v) => crate::BufferKind::FixedColumn {
+                dtype: DType::I32,
+                rows: count,
+                spare: 0,
+                validity: if v.has_nulls() {
+                    crate::ValiditySpec::Bitmap { rows: count }
+                } else {
+                    crate::ValiditySpec::None
+                },
+            },
+            ColumnData::Str(b, v) => crate::BufferKind::StrColumn {
+                rows: count,
+                spare_rows: 0,
+                payload_bytes: b.slice_payload_bytes(start, end),
+                spare_bytes: 0,
+                validity: if v.has_nulls() {
+                    crate::ValiditySpec::Bitmap { rows: count }
+                } else {
+                    crate::ValiditySpec::None
+                },
+            },
         }
     }
 
     /// Exact byte footprint of materializing `[start, end)`.
     #[inline]
     pub fn slice_bytes(&self, start: usize, end: usize) -> u128 {
-        let count = end - start;
-        match &self.data {
-            ColumnData::Str(b, v) => b.slice_bytes(start, end).saturating_add(validity_bytes(count, v.has_nulls())),
-            _ => dtype_storage_bytes(self.dtype(), count)
-                .saturating_add(validity_bytes(count, self.validity().is_some_and(Validity::has_nulls))),
-        }
+        self.slice_buffer_kind(start, end, 0).bytes()
     }
 
     /// Exact byte footprint of materializing `[start, end)` with `spare` live float capacity.
     #[inline]
     pub fn slice_with_spare_bytes(&self, start: usize, end: usize, spare: usize) -> u128 {
-        let count = end - start;
-        match &self.data {
-            ColumnData::F64(_) => ((count as u128).saturating_add(spare as u128)).saturating_mul(8),
-            ColumnData::F32(_) => ((count as u128).saturating_add(spare as u128)).saturating_mul(4),
-            _ => self.slice_bytes(start, end),
-        }
+        self.slice_buffer_kind(start, end, spare).bytes()
     }
 
     /// Whether live compaction can shift `[start, end)` in place without allocating.
@@ -189,9 +243,9 @@ impl Column {
         }
     }
 
-    /// Exact byte footprint of materializing [`Column::shift`].
+    /// Exact [`crate::BufferKind`] for materializing [`Column::shift`].
     #[inline]
-    pub fn shift_bytes(&self, n: isize) -> u128 {
+    pub(crate) fn shift_buffer_kind(&self, n: isize) -> crate::BufferKind {
         let len = self.len();
         match &self.data {
             ColumnData::Str(b, v) => {
@@ -204,37 +258,95 @@ impl Column {
                     let k = n.unsigned_abs().min(len);
                     (off[len] - off[k]) as u128
                 };
-                ((len as u128).saturating_add(1))
-                    .saturating_mul(std::mem::size_of::<i64>() as u128)
-                    .saturating_add(data)
-                    .saturating_add(validity_bytes(len, n != 0 || v.has_nulls()))
+                crate::BufferKind::StrColumn {
+                    rows: len,
+                    spare_rows: 0,
+                    payload_bytes: data,
+                    spare_bytes: 0,
+                    validity: if n != 0 || v.has_nulls() {
+                        crate::ValiditySpec::Bitmap { rows: len }
+                    } else {
+                        crate::ValiditySpec::None
+                    },
+                }
             }
-            _ => dtype_storage_bytes(self.dtype(), len)
-                .saturating_add(validity_bytes(len, self.validity().is_some() && (n != 0 || self.has_missing()))),
+            _ => crate::BufferKind::FixedColumn {
+                dtype: self.dtype(),
+                rows: len,
+                spare: 0,
+                validity: if self.validity().is_some() && (n != 0 || self.has_missing()) {
+                    crate::ValiditySpec::Bitmap { rows: len }
+                } else {
+                    crate::ValiditySpec::None
+                },
+            },
         }
+    }
+
+    /// Exact byte footprint of materializing [`Column::shift`].
+    #[inline]
+    pub fn shift_bytes(&self, n: isize) -> u128 {
+        self.shift_buffer_kind(n).bytes()
+    }
+
+    /// Exact [`crate::BufferKind`] for materializing a gather over `rows`.
+    #[doc(hidden)]
+    pub fn gather_buffer_kind(
+        &self,
+        rows: impl ExactSizeIterator<Item = usize>,
+        spare: usize,
+        bytes: usize,
+    ) -> Result<crate::BufferKind> {
+        let count = rows.len();
+        Ok(match &self.data {
+            ColumnData::Str(b, v) => {
+                let data: u128 = rows.map(|i| b.get(i).len() as u128).sum();
+                let (row_cap, data_cap) = super::gather::str_gather_capacities(count, data, spare, bytes)?;
+                crate::BufferKind::StrColumn {
+                    rows: count,
+                    spare_rows: row_cap.saturating_sub(count),
+                    payload_bytes: data,
+                    spare_bytes: data_cap.saturating_sub(data),
+                    validity: if v.has_nulls() {
+                        crate::ValiditySpec::Bitmap { rows: count }
+                    } else {
+                        crate::ValiditySpec::None
+                    },
+                }
+            }
+            _ => {
+                let total = count
+                    .checked_add(spare)
+                    .ok_or_else(|| crate::materialization::reservation_error(count, "column values"))?;
+                let elem = crate::materialization::fixed_elem_bytes(self.dtype());
+                let cap = if spare == 0 {
+                    total
+                } else {
+                    total.max(if elem == 1 { 8 } else { 4 })
+                };
+                crate::BufferKind::FixedColumn {
+                    dtype: self.dtype(),
+                    rows: count,
+                    spare: cap.saturating_sub(count),
+                    validity: if self.validity().is_some_and(Validity::has_nulls) {
+                        crate::ValiditySpec::Bitmap { rows: count }
+                    } else {
+                        crate::ValiditySpec::None
+                    },
+                }
+            }
+        })
     }
 
     /// Exact byte footprint of materializing a gather over `rows`.
     pub fn gather_bytes(&self, rows: impl ExactSizeIterator<Item = usize>) -> u128 {
-        let count = rows.len();
-        match &self.data {
-            ColumnData::Str(b, v) => {
-                let data: u128 = rows.map(|i| b.get(i).len() as u128).sum();
-                ((count as u128).saturating_add(1))
-                    .saturating_mul(std::mem::size_of::<i64>() as u128)
-                    .saturating_add(data)
-                    .saturating_add(validity_bytes(count, v.has_nulls()))
-            }
-            _ => dtype_storage_bytes(self.dtype(), count)
-                .saturating_add(validity_bytes(count, self.validity().is_some_and(Validity::has_nulls))),
-        }
+        self.gather_buffer_kind(rows, 0, 0).map_or(u128::MAX, crate::BufferKind::bytes)
     }
 
-    /// Exact byte footprint of materializing [`Column::fill_dir`] (`0` when no
-    /// cell is missing and the column is cloned zero-copy).
-    pub fn fill_dir_bytes(&self, forward: bool) -> u128 {
+    /// Exact [`crate::BufferKind`] for materializing [`Column::fill_dir`].
+    pub(crate) fn fill_dir_buffer_kind(&self, forward: bool) -> crate::BufferKind {
         if !self.has_missing() {
-            return 0;
+            return crate::BufferKind::Overhead { bytes: 0 };
         }
         let len = self.len();
         match &self.data {
@@ -249,17 +361,30 @@ impl Column {
                     data = data.saturating_add(last_len);
                 }
                 let has_out_nulls = len > 0 && !v.is_valid(if forward { 0 } else { len - 1 });
-                ((len as u128).saturating_add(1))
-                    .saturating_mul(std::mem::size_of::<i64>() as u128)
-                    .saturating_add(data)
-                    .saturating_add(validity_bytes(len, has_out_nulls))
+                crate::BufferKind::StrColumn {
+                    rows: len,
+                    spare_rows: 0,
+                    payload_bytes: data,
+                    spare_bytes: 0,
+                    validity: if has_out_nulls {
+                        crate::ValiditySpec::Bitmap { rows: len }
+                    } else {
+                        crate::ValiditySpec::None
+                    },
+                }
             }
-            _ => self.storage_bytes(),
+            _ => self.slice_buffer_kind(0, len, 0),
         }
     }
 
-    /// Exact byte footprint of materializing [`Column::cum_extreme`].
-    pub fn cum_extreme_bytes(&self, want_max: bool) -> u128 {
+    /// Exact byte footprint of materializing [`Column::fill_dir`] (`0` when no
+    /// cell is missing and the column is cloned zero-copy).
+    pub fn fill_dir_bytes(&self, forward: bool) -> u128 {
+        self.fill_dir_buffer_kind(forward).bytes()
+    }
+
+    /// Exact [`crate::BufferKind`] for materializing [`Column::cum_extreme`].
+    pub(crate) fn cum_extreme_buffer_kind(&self, want_max: bool) -> crate::BufferKind {
         let len = self.len();
         match &self.data {
             ColumnData::Str(b, v) => {
@@ -285,13 +410,25 @@ impl Column {
                         data = data.saturating_add(b.get(i).len() as u128);
                     }
                 }
-                ((len as u128).saturating_add(1))
-                    .saturating_mul(std::mem::size_of::<i64>() as u128)
-                    .saturating_add(data)
-                    .saturating_add(validity_bytes(len, v.has_nulls()))
+                crate::BufferKind::StrColumn {
+                    rows: len,
+                    spare_rows: 0,
+                    payload_bytes: data,
+                    spare_bytes: 0,
+                    validity: if v.has_nulls() {
+                        crate::ValiditySpec::Bitmap { rows: len }
+                    } else {
+                        crate::ValiditySpec::None
+                    },
+                }
             }
-            _ => self.storage_bytes(),
+            _ => self.slice_buffer_kind(0, len, 0),
         }
+    }
+
+    /// Exact byte footprint of materializing [`Column::cum_extreme`].
+    pub fn cum_extreme_bytes(&self, want_max: bool) -> u128 {
+        self.cum_extreme_buffer_kind(want_max).bytes()
     }
 
     /// Whether growing by `added` rows (rewriting the last one when `replaces`) needs
@@ -353,30 +490,68 @@ impl Column {
         self.prepare_growth_with(added, source_str_bytes(source, cell), missing(source, cell), replaces)
     }
 
+    pub(crate) fn prepare_growth_admitted(
+        &mut self,
+        added: usize,
+        source: Option<&Column>,
+        cell: Option<usize>,
+        replaces: bool,
+        admitted: &mut crate::AdmittedPlan,
+        slot: crate::PlanSlot,
+    ) -> Result<()> {
+        self.prepare_growth_with_admitted(
+            added,
+            source_str_bytes(source, cell),
+            missing(source, cell),
+            replaces,
+            admitted,
+            slot,
+        )
+    }
+
     pub(crate) fn prepare_growth_with(&mut self, added: usize, str_bytes: usize, has_missing: bool, replaces: bool) -> Result<()> {
         let bytes = self.growth_bytes_with(added, str_bytes, has_missing, replaces)?;
-        if bytes > 0 {
-            crate::admit_bytes(self.len().saturating_add(added), bytes, "column growth")?;
-        }
+        let mut budget = crate::MemoryBudget::host_default();
+        let (plan, slot) = crate::MaterializationPlan::single(
+            "column growth",
+            self.len().saturating_add(added),
+            crate::BufferKind::Overhead { bytes },
+        );
+        let mut admitted = plan.admit(&mut budget)?;
+        self.prepare_growth_with_admitted(added, str_bytes, has_missing, replaces, &mut admitted, slot)?;
+        admitted.finish();
+        Ok(())
+    }
+
+    pub(crate) fn prepare_growth_with_admitted(
+        &mut self,
+        added: usize,
+        str_bytes: usize,
+        has_missing: bool,
+        replaces: bool,
+        admitted: &mut crate::AdmittedPlan,
+        slot: crate::PlanSlot,
+    ) -> Result<()> {
         match &mut self.data {
-            ColumnData::F64(b) => b.try_reserve_from(written_from(b.len(), replaces), added)?,
-            ColumnData::F32(b) => b.try_reserve_from(written_from(b.len(), replaces), added)?,
-            ColumnData::Datetime(b) => b.try_reserve_from(written_from(b.len(), replaces), added)?,
+            ColumnData::F64(b) => b.try_reserve_from_admitted(written_from(b.len(), replaces), added, admitted, slot)?,
+            ColumnData::F32(b) => b.try_reserve_from_admitted(written_from(b.len(), replaces), added, admitted, slot)?,
+            ColumnData::Datetime(b) => b.try_reserve_from_admitted(written_from(b.len(), replaces), added, admitted, slot)?,
             ColumnData::Bool(b, v) => {
-                b.try_reserve_from(written_from(b.len(), replaces), added)?;
-                v.prepare_growth(b.len(), added, has_missing)?;
+                b.try_reserve_from_admitted(written_from(b.len(), replaces), added, admitted, slot)?;
+                v.prepare_growth_admitted(b.len(), added, has_missing, admitted, slot)?;
             }
             ColumnData::I64(b, v) => {
-                b.try_reserve_from(written_from(b.len(), replaces), added)?;
-                v.prepare_growth(b.len(), added, has_missing)?;
+                b.try_reserve_from_admitted(written_from(b.len(), replaces), added, admitted, slot)?;
+                v.prepare_growth_admitted(b.len(), added, has_missing, admitted, slot)?;
             }
             ColumnData::I32(b, v) => {
-                b.try_reserve_from(written_from(b.len(), replaces), added)?;
-                v.prepare_growth(b.len(), added, has_missing)?;
+                b.try_reserve_from_admitted(written_from(b.len(), replaces), added, admitted, slot)?;
+                v.prepare_growth_admitted(b.len(), added, has_missing, admitted, slot)?;
             }
             ColumnData::Str(b, v) => {
-                b.prepare_growth(added, str_net_growth(b, str_bytes, replaces), replaces)?;
-                v.prepare_growth(b.len(), added, has_missing)?;
+                let net = str_net_growth(b, str_bytes, replaces);
+                b.prepare_growth_admitted(added, net, replaces, admitted, slot)?;
+                v.prepare_growth_admitted(b.len(), added, has_missing, admitted, slot)?;
             }
         }
         Ok(())
@@ -406,24 +581,40 @@ impl Column {
     /// an all-valid bitmap on `self`, returning any staged bitmap for commit.
     pub(crate) fn stage_scatter(&mut self, from: usize, has_missing: bool) -> Result<Option<Arc<crate::Bitmap>>> {
         let bytes = self.scatter_growth_bytes(from, has_missing)?;
-        if bytes > 0 {
-            crate::admit_bytes(self.len(), bytes, "column write bytes")?;
-        }
+        let mut budget = crate::MemoryBudget::host_default();
+        let (plan, slot) = crate::MaterializationPlan::single(
+            "column write bytes",
+            self.len(),
+            crate::BufferKind::Overhead { bytes },
+        );
+        let mut admitted = plan.admit(&mut budget)?;
+        let out = self.stage_scatter_admitted(from, has_missing, &mut admitted, slot)?;
+        admitted.finish();
+        Ok(out)
+    }
+
+    pub(crate) fn stage_scatter_admitted(
+        &mut self,
+        from: usize,
+        has_missing: bool,
+        admitted: &mut crate::AdmittedPlan,
+        slot: crate::PlanSlot,
+    ) -> Result<Option<Arc<crate::Bitmap>>> {
         match &mut self.data {
-            ColumnData::F64(b) => { b.try_reserve_from(from, 0)?; Ok(None) }
-            ColumnData::F32(b) => { b.try_reserve_from(from, 0)?; Ok(None) }
-            ColumnData::Datetime(b) => { b.try_reserve_from(from, 0)?; Ok(None) }
+            ColumnData::F64(b) => { b.try_reserve_from_admitted(from, 0, admitted, slot)?; Ok(None) }
+            ColumnData::F32(b) => { b.try_reserve_from_admitted(from, 0, admitted, slot)?; Ok(None) }
+            ColumnData::Datetime(b) => { b.try_reserve_from_admitted(from, 0, admitted, slot)?; Ok(None) }
             ColumnData::Bool(b, v) => {
-                b.try_reserve_from(from, 0)?;
-                v.stage_scatter(b.len(), from, has_missing)
+                b.try_reserve_from_admitted(from, 0, admitted, slot)?;
+                v.stage_scatter_admitted(b.len(), from, has_missing, admitted, slot)
             }
             ColumnData::I64(b, v) => {
-                b.try_reserve_from(from, 0)?;
-                v.stage_scatter(b.len(), from, has_missing)
+                b.try_reserve_from_admitted(from, 0, admitted, slot)?;
+                v.stage_scatter_admitted(b.len(), from, has_missing, admitted, slot)
             }
             ColumnData::I32(b, v) => {
-                b.try_reserve_from(from, 0)?;
-                v.stage_scatter(b.len(), from, has_missing)
+                b.try_reserve_from_admitted(from, 0, admitted, slot)?;
+                v.stage_scatter_admitted(b.len(), from, has_missing, admitted, slot)
             }
             ColumnData::Str(_, _) => unreachable!("strings rebuild rather than scatter in place"), // LCOV_EXCL_LINE
         }
@@ -464,7 +655,17 @@ mod tests {
         assert!(matches!(buffer.try_reserve(usize::MAX), Err(VolasError::Overflow(_))));
         assert_eq!(buffer, before);
         let mut validity = Validity::dense();
-        assert!(matches!(validity.prepare_growth(usize::MAX, 1, true), Err(VolasError::Overflow(_))));
+        let mut budget = crate::MemoryBudget::host_default();
+        let (plan, slot) = crate::MaterializationPlan::single(
+            "validity words",
+            1,
+            crate::BufferKind::Overhead { bytes: 0 },
+        );
+        let mut admitted = plan.admit(&mut budget).unwrap();
+        assert!(matches!(
+            validity.prepare_growth_admitted(usize::MAX, 1, true, &mut admitted, slot),
+            Err(VolasError::Overflow(_))
+        ));
         assert_eq!(validity, Validity::dense());
     }
 }

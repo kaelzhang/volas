@@ -496,13 +496,7 @@ impl Index {
     /// Byte footprint of materializing `[start, end)` of this index.
     #[inline]
     pub fn slice_bytes(&self, start: usize, end: usize) -> u128 {
-        let start = start.min(self.len());
-        let end = end.max(start).min(self.len());
-        match &self.kind {
-            IndexKind::Range { .. } | IndexKind::IntRange(_) => 0,
-            IndexKind::Int64(_) | IndexKind::Datetime(_, _) => ((end - start) as u128).saturating_mul(8),
-            IndexKind::Str(v) => v.slice_bytes(start, end),
-        }
+        self.slice_buffer_kind(start, end).bytes()
     }
 
     pub fn slice(&self, start: usize, end: usize) -> Index {
@@ -926,24 +920,17 @@ fn unique_unordered_labels<R: LabelRun + ?Sized>(labels: &R, kind: &str) -> Resu
     let total = labels.count();
     crate::admit_hashset::<&R::Label>(total, "index label uniqueness table")?;
     let mut seen = crate::SeededHashSet::default();
-    crate::capacity::grow_hashset(&mut seen, total, "index label uniqueness table")?;
+    crate::materialization::grow_hashset(&mut seen, total, "index label uniqueness table")?;
     for i in 0..total {
         let label = labels.at(i);
         if seen.len() == seen.capacity() {
-            crate::capacity::grow_hashset(&mut seen, total, "index label uniqueness table")?;
+            crate::materialization::grow_hashset(&mut seen, total, "index label uniqueness table")?;
         }
         if !seen.insert(label) {
             return Err(duplicate_label_error(kind));
         }
     }
     Ok(LabelOrder::NONE)
-}
-
-/// Convert a checked implicit Range to explicit labels, reserving both its
-/// labels and any incoming tail before writing the local candidate.
-fn materialize_range(labels: RangeLabels, tail: usize) -> Result<Vec<i64>> {
-    let len = labels.len();
-    labels.materialize(crate::capacity::growth_capacity(len, len + tail))
 }
 
 /// The first label `k` unlabelled rows take after the integer labels `labels`

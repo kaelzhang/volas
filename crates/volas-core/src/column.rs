@@ -9,7 +9,6 @@
 //! (matching stock-pandas / pandas semantics).
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
 
 use crate::buffer::Buffer;
 use crate::strbuf::StrBuffer;
@@ -171,6 +170,8 @@ mod cast;
 mod fold;
 pub use fold::CombineOp;
 mod ops;
+mod gather;
+pub(crate) mod join;
 mod order;
 mod transform;
 
@@ -820,18 +821,24 @@ fn float_key(x: f64) -> Option<u64> {
 
 /// Group `0..len` by `key(i)` (a `None` key is the single NA group), returning
 /// `(first_index, count, is_na)` per distinct value in order of first appearance.
+/// Admits hash table and group vector growth progressively against `budget`.
 fn group_by<K: Eq + std::hash::Hash>(
     len: usize,
+    budget: &crate::MemoryBudget,
     key: impl Fn(usize) -> Option<K>,
-) -> Vec<(usize, usize, bool)> {
+) -> Result<Vec<(usize, usize, bool)>> {
     let mut order: Vec<(usize, usize, bool)> = Vec::new();
-    let mut seen: HashMap<K, usize> = HashMap::new();
+    let mut seen: crate::SeededHashMap<K, usize> = Default::default();
     let mut na: Option<usize> = None;
     for i in 0..len {
         match key(i) {
             None => match na {
                 Some(g) => order[g].1 += 1,
                 None => {
+                    if order.len() == order.capacity() {
+                        let map_bytes = crate::hashmap_table_bytes::<K, usize>(seen.len());
+                        crate::grow_vec_with_base(budget, map_bytes, &mut order, len, "distinct group records")?;
+                    }
                     na = Some(order.len());
                     order.push((i, 1, true));
                 }
@@ -839,13 +846,22 @@ fn group_by<K: Eq + std::hash::Hash>(
             Some(k) => match seen.get(&k) {
                 Some(&g) => order[g].1 += 1,
                 None => {
+                    if seen.len() == seen.capacity() {
+                        let vec_bytes = (order.capacity() as u128)
+                            .saturating_mul(std::mem::size_of::<(usize, usize, bool)>() as u128);
+                        crate::grow_hashmap_with_base(budget, vec_bytes, &mut seen, len, "distinct value table")?;
+                    }
+                    if order.len() == order.capacity() {
+                        let map_bytes = crate::hashmap_table_bytes::<K, usize>(seen.len());
+                        crate::grow_vec_with_base(budget, map_bytes, &mut order, len, "distinct group records")?;
+                    }
                     seen.insert(k, order.len());
                     order.push((i, 1, false));
                 }
             },
         }
     }
-    order
+    Ok(order)
 }
 
 /// Running OR (`or = true`, backs bool `cummax`) / running AND (`cummin`).
@@ -926,7 +942,13 @@ mod tests_layout;
 mod tests_arithmetic_bits;
 
 pub(crate) mod capacity;
-pub use capacity::{admit_column_bytes, dtype_storage_bytes, na_storage_bytes, sum_column_bytes, ColumnIdentity};
+pub use capacity::{admit_column_bytes, na_storage_bytes, sum_column_bytes, ColumnIdentity};
+
+pub mod plan;
+pub use plan::{
+    astype_str_payload_bytes, clip_output_dtype, plan_column_op, AdmittedColumnOps, ColumnOp,
+    ColumnOpAction, ColumnOpPlan, WindowOutputKind,
+};
 
 mod export;
 pub use export::{ColumnExport, ColumnBorrowExport, F64Export};

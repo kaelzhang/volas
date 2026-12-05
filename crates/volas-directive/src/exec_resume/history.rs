@@ -197,9 +197,13 @@ fn join_raw(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize) -> Result<O
     let held = cp.raw_rows;
     if !cp.raw.iter().all(|(_, c)| c.len() == held) { return Ok(None); }
     let Some(total) = held.checked_add(end - first) else { return Ok(None); };
-    let joined_bytes = cp.raw.iter().fold(0u128, |acc, (_, c)| {
-        acc.saturating_add(volas_core::dtype_storage_bytes(c.dtype(), total))
-    });
+    let mut joined_bytes = 0u128;
+    for (n, c) in &cp.raw {
+        let Ok(frame_col) = df.column(n) else { return Ok(None); };
+        joined_bytes = joined_bytes
+            .saturating_add(c.storage_bytes())
+            .saturating_add(frame_col.slice_bytes(first, end));
+    }
     volas_core::admit_bytes(total, joined_bytes.saturating_add(working_bytes(node, total)), "checkpoint raw rows")?;
     let names: Vec<String> = cp.raw.iter().map(|(n, _)| n.clone()).collect();
     let mut cols = Vec::with_capacity(cp.raw.len());

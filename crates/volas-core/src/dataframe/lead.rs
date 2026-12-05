@@ -10,11 +10,15 @@
 //! lossless common dtype (never rounded, never made missing), and a replacement whose
 //! dtype cannot hold the lead's values exactly is refused before it is written.
 
+use crate::column::join::{ColumnSegment, JoinSegmentPlan};
 use crate::column::ColumnData;
 use std::sync::Arc;
 
 use crate::column::Column;
 use crate::error::{Result, VolasError};
+use crate::materialization::{
+    AdmittedPlan, BufferKind, Lifetime, MaterializationPlan, MemoryBudget, PlanSlot, SharingMode,
+};
 use crate::seeded_hash::SeededHashMap;
 
 use super::{ComputedMeta, DataFrame, History};
@@ -98,36 +102,88 @@ fn wanted(computed: &SeededHashMap<Arc<str>, ComputedMeta>, first: usize) -> usi
     wanted_of(computed.values(), first)
 }
 
-/// Materialized byte footprint of joining `lead_col[lead_range]` (or missing cells when
-/// absent) ahead of `col[col_range]` in their lossless common dtype.
-fn joined_lead_bytes(
-    lead_col: Option<&Column>,
-    lead_range: std::ops::Range<usize>,
-    col: &Column,
-    col_range: std::ops::Range<usize>,
-) -> u128 {
-    let lead_len = lead_range.end - lead_range.start;
-    let col_len = col_range.end - col_range.start;
-    if lead_len == 0 {
-        return col.slice_bytes(col_range.start, col_range.end);
+/// Fixed-capacity stack list of up to 4 contiguous segments contributing to one
+/// joined lead column (`[raw_pad, raw_slice, older_lead, own_rows]`).
+struct SegmentList<'a> {
+    items: [ColumnSegment<'a>; 4],
+    len: usize,
+}
+
+impl<'a> SegmentList<'a> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            items: [const { ColumnSegment::Missing(0) }; 4],
+            len: 0,
+        }
     }
-    let total = lead_len.saturating_add(col_len);
-    if col.dtype() == crate::DType::Utf8 {
-        let lead_bytes = match lead_col {
-            Some(lc) if lc.dtype() == crate::DType::Utf8 => lc.slice_bytes(lead_range.start, lead_range.end),
-            _ => crate::na_storage_bytes(crate::DType::Utf8, lead_len),
-        };
-        let col_bytes = col.slice_bytes(col_range.start, col_range.end);
-        return lead_bytes.saturating_add(col_bytes).saturating_sub(8);
+
+    #[inline]
+    fn push(&mut self, seg: ColumnSegment<'a>) {
+        if seg.len() > 0 {
+            self.items[self.len] = seg;
+            self.len += 1;
+        }
     }
-    let dt = match lead_col {
-        Some(lc) => Column::history_join_dtype(lc.dtype(), col.dtype()).unwrap_or(col.dtype()),
-        None => col.dtype(),
-    };
-    let nullable = matches!(dt, crate::DType::I64 | crate::DType::I32 | crate::DType::Bool);
-    let has_nulls = nullable && (lead_col.is_none_or(Column::has_missing) || col.has_missing());
-    crate::dtype_storage_bytes(dt, total)
-        .saturating_add(if has_nulls { total.div_ceil(8) as u128 } else { 0 })
+
+    #[inline]
+    fn as_slice(&self) -> &[ColumnSegment<'a>] {
+        &self.items[..self.len]
+    }
+}
+
+/// Planned lead-before allocation integrated into the caller's [`MaterializationPlan`].
+pub(super) enum LeadBeforePlan {
+    Empty,
+    Shared {
+        start: usize,
+        own: usize,
+        data_count: usize,
+        raw_prefix: bool,
+    },
+    FloatSlab {
+        start: usize,
+        own: usize,
+        data_count: usize,
+        raw_prefix: bool,
+        total: usize,
+        slot: PlanSlot,
+    },
+    Segmented {
+        start: usize,
+        own: usize,
+        older: usize,
+        raw_older: usize,
+        total_len: usize,
+        columns: Vec<Option<(JoinSegmentPlan, PlanSlot)>>,
+    },
+}
+
+impl LeadBeforePlan {
+    /// Whether executing this plan will clone `frame.columns[col_idx]` into the
+    /// retained lead, making it shared before in-place compaction can run.
+    pub(super) fn shares_column(
+        &self,
+        col_idx: usize,
+        frame: &DataFrame,
+        computed: &SeededHashMap<Arc<str>, ComputedMeta>,
+    ) -> bool {
+        match *self {
+            LeadBeforePlan::Shared {
+                data_count,
+                raw_prefix,
+                ..
+            } => {
+                if raw_prefix {
+                    col_idx < data_count
+                } else {
+                    frame.first_computed.is_none_or(|first| col_idx < first)
+                        || !computed.contains_key(frame.names[col_idx].as_str())
+                }
+            }
+            _ => false,
+        }
+    }
 }
 
 impl Lead {
@@ -213,12 +269,33 @@ impl Lead {
         if 2 * rows >= self.height {
             return Ok(Some(Lead { from, ..self.clone() }));
         }
-        crate::admit_bytes(rows, self.trimmed_bytes(rows), "lead history bytes")?;
+        let mut mat = MaterializationPlan::new("lead history bytes", rows);
+        let slots: Vec<Option<PlanSlot>> = self
+            .columns
+            .iter()
+            .map(|c| {
+                c.as_ref().map(|col| {
+                    mat.push(
+                        col.slice_buffer_kind(from, self.to, 0),
+                        SharingMode::Owned,
+                        Lifetime::Persistent,
+                    )
+                })
+            })
+            .collect();
+        let mut budget = MemoryBudget::host_default();
+        let mut admitted = mat.admit(&mut budget)?;
         let columns = self
             .columns
             .iter()
-            .map(|c| c.as_ref().map(|c| c.slice(from, self.to)).transpose())
+            .zip(slots)
+            .map(|(c, slot)| {
+                c.as_ref()
+                    .map(|col| col.slice_admitted(from, self.to, &mut admitted, slot.expect("planned lead slot")))
+                    .transpose()
+            })
             .collect::<Result<Vec<_>>>()?;
+        admitted.finish();
         Ok(Some(Lead { columns, height: rows, from: 0, to: rows, ..self.clone() }))
     }
 
@@ -243,14 +320,19 @@ impl DataFrame {
     }
 
     /// Raw inputs precede the cached suffix: copy each input's adjacent lead and
-    /// visible rows together. Every column still has its own COW range and NaN fact.
-    pub(super) fn copy_float_prefix_rows(&self, start: usize, end: usize, raw: usize, lead_rows: usize) -> Result<(Vec<Column>, Lead)> {
+    /// visible rows together into one slab redeemed from `admitted`.
+    pub(super) fn copy_float_prefix_rows_admitted(
+        &self,
+        range: std::ops::Range<usize>,
+        raw: usize,
+        lead_rows: usize,
+        total: usize,
+        admitted: &mut AdmittedPlan,
+        slot: PlanSlot,
+    ) -> Result<(Vec<Column>, Lead)> {
+        let (start, end) = (range.start, range.end);
         let rows = end - start;
-        let total = rows
-            .checked_mul(self.width())
-            .and_then(|v| lead_rows.checked_mul(raw).and_then(|l| v.checked_add(l)))
-            .ok_or_else(|| crate::capacity::reservation_error(rows, "float slab values"))?;
-        let mut values = crate::reserve_rows::<f64>(total, "float slab values")?;
+        let mut values = admitted.alloc_vec::<f64>(slot, total)?;
         for (i, col) in self.columns.iter().enumerate() {
             let from = if i < raw { start - lead_rows } else { start };
             values.extend_from_slice(&col.as_f64().expect("checked floats")[from..end]);
@@ -325,125 +407,247 @@ impl DataFrame {
         (own, older, raw_older)
     }
 
-    /// Cumulative byte footprint that [`lead_before`](Self::lead_before) will allocate.
-    pub(super) fn lead_before_bytes(&self, start: usize, computed: &SeededHashMap<Arc<str>, ComputedMeta>) -> u128 {
-        let (own, older, raw_older) = self.lead_before_counts(start, computed);
-        if own + older + raw_older == 0 {
-            return 0;
-        }
-        if older == 0 && raw_older == 0 && 2 * own >= self.height {
-            return 0;
-        }
-        let data_count = self.width().saturating_sub(computed.len());
-        let raw_prefix = self.first_computed == Some(data_count);
-        let is_data = |i: usize| if raw_prefix { i < data_count } else {
-            self.first_computed.is_none_or(|first| i < first)
-                || !computed.contains_key(self.names[i].as_str())
-        };
-        if older == 0 && raw_older == 0 {
-            return crate::sum_column_bytes(
-                self.columns.iter().enumerate().filter(|&(i, _)| is_data(i)).map(|(_, c)| c),
-                |c| c.slice_bytes(start - own, start),
-            );
-        }
+    /// Build the ordered contiguous segments forming one lead column before `start`.
+    fn lead_column_segments<'a>(
+        &'a self,
+        col_idx: usize,
+        start: usize,
+        own: usize,
+        older: usize,
+        raw_older: usize,
+    ) -> SegmentList<'a> {
+        let mut segs = SegmentList::new();
+        let name = &self.names[col_idx];
+        let col = &self.columns[col_idx];
         let held = self.lead.as_ref().map_or(0, Lead::len);
-        let before_held = self.origin - held;
-        let lead_range = self.lead.as_ref().map_or(0..0, |l| (l.to - older)..l.to);
-        self.columns
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| is_data(i))
-            .fold(0u128, |sum, (i, col)| {
-                let lead_col = self.lead.as_ref().and_then(|l| l.column(&self.names[i]));
-                let mut bytes = joined_lead_bytes(lead_col, lead_range.clone(), col, (start - own)..start);
-                if raw_older > 0 {
-                    bytes = bytes.saturating_add(self.raw_checkpoint_prefix_bytes(
-                        &self.names[i],
-                        before_held - raw_older,
-                        before_held,
-                        col.dtype(),
+        if raw_older > 0 {
+            let before_held = self.origin - held;
+            let need_from = before_held - raw_older;
+            match self.find_raw_checkpoint(name, before_held) {
+                Some((raw_start, cp_col)) => {
+                    let take_from = need_from.max(raw_start);
+                    if take_from > need_from {
+                        segs.push(ColumnSegment::Missing(take_from - need_from));
+                    }
+                    segs.push(ColumnSegment::Slice(
+                        cp_col,
+                        (take_from - raw_start)..(before_held - raw_start),
                     ));
                 }
-                sum.saturating_add(bytes)
-            })
+                None => segs.push(ColumnSegment::Missing(raw_older)),
+            }
+        }
+        if older > 0 {
+            match self.lead.as_ref().and_then(|l| l.column(name).map(|c| (l.to, c))) {
+                Some((to, lc)) => segs.push(ColumnSegment::Slice(lc, (to - older)..to)),
+                None => segs.push(ColumnSegment::Missing(older)),
+            }
+        }
+        if own > 0 {
+            segs.push(ColumnSegment::Slice(col, (start - own)..start));
+        }
+        segs
     }
 
-    /// The lead of the selection starting at row `start` whose cached columns are
-    /// `computed`: the rows they read before it (see the module docs), taken from this
-    /// frame's rows before `start`, then its own lead. `None` when no column reads
-    /// before it.
-    pub(super) fn lead_before(&self, start: usize, computed: &SeededHashMap<Arc<str>, ComputedMeta>) -> Result<Option<Lead>> {
+    /// Plan the lead before `start` into the caller's [`MaterializationPlan`] so
+    /// visible columns, index, and lead are admitted as one unit and allocated
+    /// with exact 1x capacity.
+    pub(super) fn plan_lead_before(
+        &self,
+        start: usize,
+        computed: &SeededHashMap<Arc<str>, ComputedMeta>,
+        mat: &mut MaterializationPlan,
+    ) -> Result<LeadBeforePlan> {
         let (own, older, raw_older) = self.lead_before_counts(start, computed);
-        if own + older + raw_older == 0 {
-            return Ok(None);
+        let total_len = own + older + raw_older;
+        if total_len == 0 {
+            return Ok(LeadBeforePlan::Empty);
         }
-        let held = self.lead.as_ref().map_or(0, Lead::len);
         let data_count = self.width().saturating_sub(computed.len());
-        // When every raw column precedes the cached suffix, its count and the
-        // memoized first cached position agree. No per-column key lookup is needed.
         let raw_prefix = self.first_computed == Some(data_count);
-        let data = |i: usize| if raw_prefix { i < data_count } else {
-            self.first_computed.is_none_or(|first| i < first)
-                || !computed.contains_key(self.names[i].as_str())
-        };
-        let name_to_idx = Arc::clone(&self.name_to_idx);
         if older == 0 && raw_older == 0 && 2 * own >= self.height {
-            // most of this frame's rows: share its buffers rather than copy them
-            let columns = self.columns.iter().enumerate().map(|(i, c)| data(i).then(|| c.clone())).collect();
-            return Ok(Some(Lead { name_to_idx, columns, height: self.height, from: start - own, to: start }));
+            return Ok(LeadBeforePlan::Shared {
+                start,
+                own,
+                data_count,
+                raw_prefix,
+            });
         }
-        if older == 0 && raw_older == 0 && data_count > 1
+        if older == 0
+            && raw_older == 0
+            && data_count > 1
             && self.columns.iter().all(|col| matches!(col, Column { data: ColumnData::F64(_) }))
         {
-            // One bounded copy for the raw float lead, not a separate Vec and Arc
-            // per column. The visible columns remain independent value copies.
             let total = own
                 .checked_mul(data_count)
-                .ok_or_else(|| crate::capacity::reservation_error(own, "float lead values"))?;
-            let mut values = crate::reserve_rows::<f64>(total, "float lead values")?;
-            for (i, col) in self.columns.iter().enumerate() {
-                if data(i) {
-                    values.extend_from_slice(&col.as_f64().expect("checked floats")[start - own..start]);
-                }
-            }
-            let owner = Arc::new(values);
-            let mut offset = 0;
-            let columns = self.columns.iter().enumerate().map(|(i, _)| {
-                data(i).then(|| {
-                    let from = offset;
-                    offset += own;
-                    let buffer = crate::buffer::Buffer::from_shared_range(Arc::clone(&owner), from..offset)
-                        .expect("copied slab range");
-                    Column { data: ColumnData::F64(buffer) }
-                })
-            }).collect();
-            return Ok(Some(Lead { name_to_idx, columns, height: own, from: 0, to: own }));
+                .ok_or_else(|| crate::materialization::reservation_error(own, "float lead values"))?;
+            let slot = mat.push(
+                BufferKind::RawWords {
+                    count: total,
+                    elem_bytes: std::mem::size_of::<f64>(),
+                },
+                SharingMode::Owned,
+                Lifetime::Persistent,
+            );
+            return Ok(LeadBeforePlan::FloatSlab {
+                start,
+                own,
+                data_count,
+                raw_prefix,
+                total,
+                slot,
+            });
         }
-        let len = own + older + raw_older;
-        crate::admit_bytes(len, self.lead_before_bytes(start, computed), "lead history bytes")?;
-        let before_held = self.origin - held;
-        let columns = self
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(i, col)| -> Result<Option<Column>> {
-                if !data(i) {
-                    return Ok(None);
-                }
-                let own_rows = col.slice(start - own, start)?;
-                let with_lead = match &self.lead {
-                    Some(lead) if older > 0 => lead.tail(&self.names[i], older, col.dtype())?.join_lossless(&own_rows)?,
-                    _ => own_rows,
+        let is_data = |i: usize| {
+            if raw_prefix {
+                i < data_count
+            } else {
+                self.first_computed.is_none_or(|first| i < first)
+                    || !computed.contains_key(self.names[i].as_str())
+            }
+        };
+        let mut columns = Vec::with_capacity(self.columns.len());
+        for (i, col) in self.columns.iter().enumerate() {
+            if !is_data(i) {
+                columns.push(None);
+                continue;
+            }
+            let segs = self.lead_column_segments(i, start, own, older, raw_older);
+            let join_plan = Column::plan_join_segments(segs.as_slice(), col.dtype())?;
+            let slot = mat.push(
+                join_plan.buffer_kind(),
+                SharingMode::Owned,
+                Lifetime::Persistent,
+            );
+            columns.push(Some((join_plan, slot)));
+        }
+        Ok(LeadBeforePlan::Segmented {
+            start,
+            own,
+            older,
+            raw_older,
+            total_len,
+            columns,
+        })
+    }
+
+    /// Execute a planned [`LeadBeforePlan`] by redeeming every buffer from `admitted`.
+    pub(super) fn execute_lead_before(
+        &self,
+        plan: LeadBeforePlan,
+        computed: &SeededHashMap<Arc<str>, ComputedMeta>,
+        admitted: &mut AdmittedPlan,
+    ) -> Result<Option<Lead>> {
+        let name_to_idx = Arc::clone(&self.name_to_idx);
+        match plan {
+            LeadBeforePlan::Empty => Ok(None),
+            LeadBeforePlan::Shared {
+                start,
+                own,
+                data_count,
+                raw_prefix,
+            } => {
+                let data = |i: usize| {
+                    if raw_prefix {
+                        i < data_count
+                    } else {
+                        self.first_computed.is_none_or(|first| i < first)
+                            || !computed.contains_key(self.names[i].as_str())
+                    }
                 };
-                Ok(Some(if raw_older > 0 {
-                    self.raw_checkpoint_prefix(&self.names[i], before_held - raw_older, before_held, with_lead.dtype())?
-                        .join_lossless(&with_lead)?
-                } else {
-                    with_lead
+                let columns = self
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| data(i).then(|| c.clone()))
+                    .collect();
+                Ok(Some(Lead {
+                    name_to_idx,
+                    columns,
+                    height: self.height,
+                    from: start - own,
+                    to: start,
                 }))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Some(Lead { name_to_idx, columns, height: len, from: 0, to: len }))
+            }
+            LeadBeforePlan::FloatSlab {
+                start,
+                own,
+                data_count,
+                raw_prefix,
+                total,
+                slot,
+            } => {
+                let data = |i: usize| {
+                    if raw_prefix {
+                        i < data_count
+                    } else {
+                        self.first_computed.is_none_or(|first| i < first)
+                            || !computed.contains_key(self.names[i].as_str())
+                    }
+                };
+                let mut values = admitted.alloc_vec::<f64>(slot, total)?;
+                for (i, col) in self.columns.iter().enumerate() {
+                    if data(i) {
+                        values.extend_from_slice(&col.as_f64().expect("checked floats")[start - own..start]);
+                    }
+                }
+                let owner = Arc::new(values);
+                let mut offset = 0;
+                let columns = self
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, col)| {
+                        data(i).then(|| {
+                            let from = offset;
+                            offset += own;
+                            let buffer = crate::buffer::Buffer::from_shared_known_range(
+                                Arc::clone(&owner),
+                                from..offset,
+                                col.known_has_nan() == Some(false),
+                                col.known_input_fact(),
+                            )
+                            .expect("copied slab range");
+                            Column { data: ColumnData::F64(buffer) }
+                        })
+                    })
+                    .collect();
+                Ok(Some(Lead {
+                    name_to_idx,
+                    columns,
+                    height: own,
+                    from: 0,
+                    to: own,
+                }))
+            }
+            LeadBeforePlan::Segmented {
+                start,
+                own,
+                older,
+                raw_older,
+                total_len,
+                columns: planned_cols,
+            } => {
+                let mut columns = Vec::with_capacity(planned_cols.len());
+                for (i, entry) in planned_cols.into_iter().enumerate() {
+                    let Some((join_plan, slot)) = entry else {
+                        columns.push(None);
+                        continue;
+                    };
+                    let segs = self.lead_column_segments(i, start, own, older, raw_older);
+                    let built =
+                        Column::join_segments_admitted(segs.as_slice(), join_plan, admitted, slot)?;
+                    columns.push(Some(built));
+                }
+                Ok(Some(Lead {
+                    name_to_idx,
+                    columns,
+                    height: total_len,
+                    from: 0,
+                    to: total_len,
+                }))
+            }
+        }
     }
 
     /// Bytes required to trim the current lead after excluding computed columns matching
@@ -618,41 +822,6 @@ impl DataFrame {
             .min_by_key(|&(raw_start, _)| raw_start)
     }
 
-    #[cold]
-    fn raw_checkpoint_prefix_bytes(&self, name: &str, need_from: usize, before_held: usize, dtype: crate::DType) -> u128 {
-        match self.find_raw_checkpoint(name, before_held) {
-            Some((raw_start, held)) => {
-                let take_from = need_from.max(raw_start);
-                let tail_bytes = held.slice_bytes(take_from - raw_start, before_held - raw_start);
-                let pad = take_from - need_from;
-                let pad_bytes = if pad > 0 { crate::na_storage_bytes(held.dtype(), pad) } else { 0 };
-                tail_bytes.saturating_add(pad_bytes)
-            }
-            None => crate::na_storage_bytes(dtype, before_held - need_from),
-        }
-    }
-
-    #[cold]
-    fn raw_checkpoint_prefix(&self, name: &str, need_from: usize, before_held: usize, dtype: crate::DType) -> Result<Column> {
-        match self.find_raw_checkpoint(name, before_held) {
-            Some((raw_start, held)) => {
-                let take_from = need_from.max(raw_start);
-                let tail = held.slice(take_from - raw_start, before_held - raw_start)?;
-                if take_from > need_from {
-                    let pad = take_from - need_from;
-                    let total = crate::na_storage_bytes(tail.dtype(), pad).saturating_add(tail.storage_bytes());
-                    crate::admit_bytes(before_held - need_from, total, "checkpoint prefix bytes")?;
-                    let mut padded = Column::na_of(tail.dtype(), pad)?;
-                    padded.append(&tail)?;
-                    Ok(padded)
-                } else {
-                    Ok(tail)
-                }
-            }
-            None => Column::na_of(dtype, before_held - need_from),
-        }
-    }
-
     /// How many data rows before row 0 this frame keeps in its lead (see the module docs).
     pub fn lead_rows(&self) -> usize {
         self.lead.as_ref().map_or(0, Lead::len)
@@ -673,16 +842,35 @@ impl DataFrame {
             VolasError::Shape(format!("lead of {take} rows exceeds origin {}", frame.origin))
         })?;
         let lead_range = (lead.to - take)..lead.to;
-        let total_bytes = frame.names.iter().zip(&frame.columns).fold(0u128, |sum, (name, col)| {
-            sum.saturating_add(joined_lead_bytes(lead.column(name), lead_range.clone(), col, 0..col.len()))
-        });
-        crate::admit_bytes(frame.height.saturating_add(take), total_bytes, "lead history bytes")?;
-        let columns = frame
-            .names
-            .iter()
-            .zip(&frame.columns)
-            .map(|(name, col)| lead.tail(name, take, col.dtype())?.join_lossless(col))
-            .collect::<Result<Vec<_>>>()?;
+        let out_rows = frame.height.saturating_add(take);
+        let mut mat = MaterializationPlan::new("lead history bytes", out_rows);
+        let mut planned = Vec::with_capacity(frame.columns.len());
+        for (name, col) in frame.names.iter().zip(&frame.columns) {
+            let lead_seg = match lead.column(name) {
+                Some(lc) => ColumnSegment::Slice(lc, lead_range.clone()),
+                None => ColumnSegment::Missing(take),
+            };
+            let segs = [lead_seg, ColumnSegment::Slice(col, 0..col.len())];
+            let join_plan = Column::plan_join_segments(&segs, col.dtype())?;
+            let slot = mat.push(
+                join_plan.buffer_kind(),
+                SharingMode::Owned,
+                Lifetime::Persistent,
+            );
+            planned.push((join_plan, slot));
+        }
+        let mut budget = MemoryBudget::host_default();
+        let mut admitted = mat.admit(&mut budget)?;
+        let mut columns = Vec::with_capacity(frame.columns.len());
+        for ((name, col), (join_plan, slot)) in frame.names.iter().zip(&frame.columns).zip(planned) {
+            let lead_seg = match lead.column(name) {
+                Some(lc) => ColumnSegment::Slice(lc, lead_range.clone()),
+                None => ColumnSegment::Missing(take),
+            };
+            let segs = [lead_seg, ColumnSegment::Slice(col, 0..col.len())];
+            columns.push(Column::join_segments_admitted(&segs, join_plan, &mut admitted, slot)?);
+        }
+        admitted.finish();
         DataFrame::from_columns(frame.names.to_vec(), columns, frame.height + take)?.with_origin(origin)
     }
 }

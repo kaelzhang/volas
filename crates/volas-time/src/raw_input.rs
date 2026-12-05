@@ -43,13 +43,42 @@ impl RawFineInput {
         let (columns, timestamps) = if kept.len() == timestamps.len() {
             (raw.columns().to_vec(), timestamps)
         } else {
-            let total_bytes = volas_core::sum_column_bytes(raw.columns(), |c| c.gather_bytes(kept.iter().copied()))
-                .saturating_add((kept.len() as u128).saturating_mul(8));
-            volas_core::admit_bytes(kept.len(), total_bytes, "cumulated frame bytes")?;
-            (
-                raw.columns().iter().map(|c| c.take(&kept)).collect::<Result<Vec<_>>>()?,
-                kept.iter().map(|&i| timestamps[i]).collect(),
-            )
+            let mut mat = volas_core::MaterializationPlan::new("cumulated frame bytes", kept.len());
+            let ts_slot = mat.push(
+                volas_core::BufferKind::RawWords {
+                    count: kept.len(),
+                    elem_bytes: std::mem::size_of::<i64>(),
+                },
+                volas_core::SharingMode::Owned,
+                volas_core::Lifetime::Persistent,
+            );
+            let mut cache: [Option<(volas_core::ColumnIdentity, volas_core::BufferKind)>; 4] = [None; 4];
+            let mut next_cache = 0usize;
+            let first_col = mat.next_slot();
+            for col in raw.columns() {
+                let id = col.storage_identity();
+                let kind = if let Some((_, cached)) = cache.iter().flatten().find(|&&(k, _)| k == id) {
+                    *cached
+                } else {
+                    let computed = col.gather_buffer_kind(kept.iter().copied(), 0, 0)?;
+                    cache[next_cache] = Some((id, computed));
+                    next_cache = (next_cache + 1) & 3;
+                    computed
+                };
+                mat.push(kind, volas_core::SharingMode::Owned, volas_core::Lifetime::Persistent);
+            }
+            let mut budget = volas_core::MemoryBudget::host_default();
+            let mut admitted = mat.admit(&mut budget)?;
+            let mut kept_ts = admitted.alloc_vec::<i64>(ts_slot, kept.len())?;
+            kept_ts.extend(kept.iter().map(|&i| timestamps[i]));
+            let cols = raw
+                .columns()
+                .iter()
+                .enumerate()
+                .map(|(i, c)| c.gather_admitted(kept.iter().copied(), 0, 0, &mut admitted, first_col.offset(i)))
+                .collect::<Result<Vec<_>>>()?;
+            admitted.finish();
+            (cols, kept_ts)
         };
         let index = Index::new(index_name, IndexKind::Datetime(timestamps.into(), tz))?;
         Ok(Self { frame: DataFrame::new(raw.names().to_vec(), columns, Some(index))? })
